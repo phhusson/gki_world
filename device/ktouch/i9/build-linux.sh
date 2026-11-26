@@ -11,10 +11,11 @@
 #                     device DTB is required until the mainline DTS is complete)
 #   TMPDIR            scratch directory (defaults to .bootloader/tmp)
 #
-# The first bringup uses the raw arm64 Image at 0x48000000.  U-Boot cannot
-# reliably copy a kernel to 0x45000000 on this board, and 0x48000000 avoids
-# the second-stage page tables.  The boot image header addresses below are
-# hints; the second-stage U-Boot relocates the ramdisk and DTB.
+# The first bringup uses the raw arm64 Image at 0x48000000.  Keep the ramdisk
+# and DTB below the kernel (0x45000000 and 0x40f00000): the mainline Image is
+# about 40 MiB, so a ramdisk at the stock 0x4a000000 address would be
+# overwritten by the kernel load.  The second-stage U-Boot loads each piece at
+# the address encoded in the boot image header.
 
 set -eu
 
@@ -82,11 +83,11 @@ mkbootimg \
 	--kernel "$KERNEL/arch/arm64/boot/Image" \
 	--ramdisk "$TMP/initramfs.cpio.gz" \
 	--second "$DTB" \
-	--base 0x48000000 \
-	--kernel_offset 0x0 \
-	--ramdisk_offset 0x02000000 \
+	--base 0x40000000 \
+	--kernel_offset 0x08000000 \
+	--ramdisk_offset 0x05000000 \
 	--second_offset 0x00f00000 \
-	--tags_offset 0x04000000 \
+	--tags_offset 0x0f000000 \
 	--pagesize 2048 \
 	--header_version 0 \
 	--cmdline "nokaslr maxcpus=1 cpuidle.off=1 earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8" \

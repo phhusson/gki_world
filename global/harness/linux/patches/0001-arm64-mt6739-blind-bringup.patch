@@ -1,3 +1,12 @@
+diff --git a/arch/arm64/boot/dts/mediatek/Makefile b/arch/arm64/boot/dts/mediatek/Makefile
+index b50799b2a..e8854e456 100644
+--- a/arch/arm64/boot/dts/mediatek/Makefile
++++ b/arch/arm64/boot/dts/mediatek/Makefile
+@@ -114,3 +114,4 @@ DTC_FLAGS_mt7986a-bananapi-bpi-r3-mini := -@
+ DTC_FLAGS_mt7988a-bananapi-bpi-r4 := -@
+ DTC_FLAGS_mt7988a-bananapi-bpi-r4-2g5 := -@
+ DTC_FLAGS_mt8395-radxa-nio-12l := -@
++dtb-$(CONFIG_ARCH_MEDIATEK) += mt6739-ktouch-i9.dtb
 diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
 index 7b574009f..10eacf1f3 100644
 --- a/arch/arm64/kernel/Makefile
@@ -10,10 +19,10 @@ index 7b574009f..10eacf1f3 100644
 +obj-y += gkiw_bringup.o
 diff --git a/arch/arm64/kernel/gkiw_bringup.c b/arch/arm64/kernel/gkiw_bringup.c
 new file mode 100644
-index 000000000..65efae463
+index 000000000..04feea301
 --- /dev/null
 +++ b/arch/arm64/kernel/gkiw_bringup.c
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,76 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * gki_world arm64 bringup breadcrumbs.
@@ -49,15 +58,28 @@ index 000000000..65efae463
 + * the BSS clear.  The early assembly boot path writes to this through the
 + * initial identity map.
 + */
-+u32 gkiw_boot_markers[32] __aligned(8) = { 0x474b424d };
++u32 gkiw_boot_markers[64] __aligned(8) = { 0x474b424d };
 +
 +void gkiw_mark_enable(void)
 +{
 +}
 +
++static void gkiw_mark_flush(const void *start, unsigned int len)
++{
++	unsigned long a = (unsigned long)start & ~63UL;
++	unsigned long e = ((unsigned long)start + len + 63UL) & ~63UL;
++
++	while (a < e) {
++		asm volatile("dc civac, %0" :: "r"(a) : "memory");
++		a += 64;
++	}
++	asm volatile("dsb sy" ::: "memory");
++}
++
 +void gkiw_mark(const char *s)
 +{
 +	struct gkiw_mark_hdr *hdr;
++	unsigned int old;
 +
 +	hdr = (struct gkiw_mark_hdr *)gkiw_mark_buf;
 +	if (!gkiw_marks) {
@@ -67,107 +89,141 @@ index 000000000..65efae463
 +		gkiw_marks = hdr;
 +	}
 +
++	old = gkiw_marks->len;
 +	while (*s && gkiw_marks->len < GKIW_MARK_MAX - sizeof(*hdr) - 2)
 +		gkiw_marks->data[gkiw_marks->len++] = *s++;
 +	gkiw_marks->data[gkiw_marks->len++] = '\n';
 +	gkiw_marks->data[gkiw_marks->len] = '\0';
++
++	gkiw_mark_flush(gkiw_marks, sizeof(*gkiw_marks));
++	gkiw_mark_flush(gkiw_marks->data + old,
++			gkiw_marks->len - old + 1);
 +}
 diff --git a/arch/arm64/kernel/head.S b/arch/arm64/kernel/head.S
-index ca04b338c..92b8bbb2e 100644
+index ca04b338c..bc97b4a7b 100644
 --- a/arch/arm64/kernel/head.S
 +++ b/arch/arm64/kernel/head.S
-@@ -83,6 +83,11 @@
- 	 *  x21        primary_entry() .. start_kernel()        FDT pointer passed at boot in x0
- 	 */
- SYM_CODE_START(primary_entry)
-+	/* gkiw: MMU-off entry breadcrumbs at physical 0x4e000000 */
-+	movz	x9, #0x4e00, lsl #16
-+	movz	w10, #0x454e
-+	movk	w10, #0x5452, lsl #16
-+	str	w10, [x9]
- 	bl	record_mmu_state
- 	bl	preserve_boot_args
+@@ -38,6 +38,33 @@
  
-@@ -118,6 +123,10 @@ SYM_CODE_START(primary_entry)
+ #include "efi-header.S"
  
- 1:	mov	x0, x19
- 	bl	init_kernel_el			// w0=cpu_boot_mode
-+	movz	x9, #0x4e00, lsl #16
-+	movz	w10, #0x4b45
-+	movk	w10, #0x4d4c, lsl #16
-+	str	w10, [x9, #4]
- 	mov	x20, x0
- 
- 	/*
-@@ -127,6 +136,10 @@ SYM_CODE_START(primary_entry)
- 	 * the TCR will have been set.
- 	 */
- 	bl	__cpu_setup			// initialise processor
-+	movz	x9, #0x4e00, lsl #16
-+	movz	w10, #0x5743
-+	movk	w10, #0x4853, lsl #16
-+	str	w10, [x9, #8]
- 	b	__primary_switch
- SYM_CODE_END(primary_entry)
- 
-@@ -456,18 +469,55 @@ SYM_FUNC_END(set_cpu_boot_mode_flag)
-  * If it isn't, park the CPU
-  */
- 	.section ".idmap.text","a"
-+
++/*
++ * gkiw: early MMU-off breadcrumbs.  These live in initialized kernel data,
++ * which is part of the image that fastboot downloads, so a value can only
++ * come from the current boot (unlike raw scratch RAM, which survives a warm
++ * reset and can make a hung kernel look alive).
++ */
 +.macro gkiw_mark off, val
 +	adrp	x9, gkiw_boot_markers
 +	add	x9, x9, :lo12:gkiw_boot_markers
 +	mov	w10, #\val
 +	str	w10, [x9, #\off]
++	/* push the line to the PoC: the post-MMU mappings are cacheable and a
++	 * watchdog reset may discard dirty cache lines */
++	add	x11, x9, #\off
++	dc	civac, x11
++	dsb	sy
 +.endm
 +
 +.macro gkiw_mark_reg off, reg
 +	adrp	x9, gkiw_boot_markers
 +	add	x9, x9, :lo12:gkiw_boot_markers
 +	str	\reg, [x9, #\off]
++	add	x11, x9, #\off
++	dc	civac, x11
++	dsb	sy
 +.endm
 +
+ #if (PAGE_OFFSET & 0x1fffff) != 0
+ #error PAGE_OFFSET must be at least 2MB aligned
+ #endif
+@@ -83,8 +110,11 @@
+ 	 *  x21        primary_entry() .. start_kernel()        FDT pointer passed at boot in x0
+ 	 */
+ SYM_CODE_START(primary_entry)
++	gkiw_mark 0x00, 0x1001
+ 	bl	record_mmu_state
++	gkiw_mark 0x04, 0x1002
+ 	bl	preserve_boot_args
++	gkiw_mark 0x08, 0x1003
+ 
+ 	adrp	x1, early_init_stack
+ 	mov	sp, x1
+@@ -119,6 +149,7 @@ SYM_CODE_START(primary_entry)
+ 1:	mov	x0, x19
+ 	bl	init_kernel_el			// w0=cpu_boot_mode
+ 	mov	x20, x0
++	gkiw_mark 0x0c, 0x1004
+ 
+ 	/*
+ 	 * The following calls CPU setup code, see arch/arm64/mm/proc.S for
+@@ -127,6 +158,7 @@ SYM_CODE_START(primary_entry)
+ 	 * the TCR will have been set.
+ 	 */
+ 	bl	__cpu_setup			// initialise processor
++	gkiw_mark 0x20, 0x1005
+ 	b	__primary_switch
+ SYM_CODE_END(primary_entry)
+ 
+@@ -456,19 +488,48 @@ SYM_FUNC_END(set_cpu_boot_mode_flag)
+  * If it isn't, park the CPU
+  */
+ 	.section ".idmap.text","a"
++
  SYM_FUNC_START(__enable_mmu)
-+	gkiw_mark 0x20, 0x4e4d		// "NM" enter
++	mrs	x11, CurrentEL
++	gkiw_mark_reg 0x38, x11
  	mrs	x3, ID_AA64MMFR0_EL1
  	ubfx	x3, x3, #ID_AA64MMFR0_EL1_TGRAN_SHIFT, 4
  	cmp     x3, #ID_AA64MMFR0_EL1_TGRAN_SUPPORTED_MIN
  	b.lt    __no_granule_support
  	cmp     x3, #ID_AA64MMFR0_EL1_TGRAN_SUPPORTED_MAX
  	b.gt    __no_granule_support
-+	gkiw_mark 0x24, 0x4f47		// "GO" granule ok
++	gkiw_mark 0x24, 0x2001
  	phys_to_ttbr x2, x2
  	msr	ttbr0_el1, x2			// load TTBR0
-+	gkiw_mark 0x28, 0x3054		// "T0" ttbr0 loaded
++	gkiw_mark 0x28, 0x2002
  	load_ttbr1 x1, x1, x3
-+	gkiw_mark 0x2c, 0x3154		// "T1" ttbr1 loaded
++	gkiw_mark 0x2c, 0x2003
++	gkiw_mark 0x30, 0x2004
 +
-+	gkiw_mark_reg 0x50, x0		// SCTLR value
-+	gkiw_mark_reg 0x58, x2		// TTBR0
-+	gkiw_mark_reg 0x60, x1		// TTBR1
++	/* gkiw: capture the exact state we are about to enable the MMU with */
 +	mrs	x11, tcr_el1
-+	gkiw_mark_reg 0x68, x11		// TCR
++	gkiw_mark_reg 0x40, x11
++	mrs	x11, ttbr0_el1
++	gkiw_mark_reg 0x48, x11
++	mrs	x11, ttbr1_el1
++	gkiw_mark_reg 0x50, x11
 +	mrs	x11, mair_el1
-+	gkiw_mark_reg 0x70, x11		// MAIR
++	gkiw_mark_reg 0x58, x11
 +	mrs	x11, sctlr_el1
-+	gkiw_mark_reg 0x78, x11		// current SCTLR
++	gkiw_mark_reg 0x60, x11
++	mrs	x11, id_aa64mmfr0_el1
++	gkiw_mark_reg 0x68, x11
++	gkiw_mark_reg 0x70, x0
++	adr	x11, .
++	gkiw_mark_reg 0x78, x11
++	mrs	x11, sctlr_el1
++	gkiw_mark_reg 0x88, x11
++	gkiw_mark_reg 0x90, x19
  
--	set_sctlr_el1	x0
-+	msr	sctlr_el1, x0
-+	gkiw_mark 0x30, 0x3153		// "S1" msr done, MMU on
-+	isb
-+	gkiw_mark 0x34, 0x3253		// "S2" isb done
-+	ic	iallu
-+	gkiw_mark 0x38, 0x3353		// "S3" ic iallu done
-+	dsb	nsh
-+	gkiw_mark 0x3c, 0x3453		// "S4" dsb done
-+	isb
-+	gkiw_mark 0x40, 0x3553		// "S5" final isb done
+ 	set_sctlr_el1	x0
  
++	/* gkiw: first instruction fetched with the MMU on */
++	gkiw_mark 0x34, 0x2005
  	ret
  SYM_FUNC_END(__enable_mmu)
-@@ -506,10 +556,21 @@ SYM_FUNC_START_LOCAL(__no_granule_support)
+ 
+@@ -496,6 +557,8 @@ SYM_FUNC_END(__cpu_secondary_check52bitva)
+ #endif
+ 
+ SYM_FUNC_START_LOCAL(__no_granule_support)
++	/* gkiw: the 4K granule check failed */
++	gkiw_mark 0x38, 0xdead
+ 	/* Indicate that this CPU can't boot and is stuck in the kernel */
+ 	update_early_cpu_boot_status \
+ 		CPU_STUCK_IN_KERNEL | CPU_STUCK_REASON_NO_GRAN, x1, x2
+@@ -506,10 +569,21 @@ SYM_FUNC_START_LOCAL(__no_granule_support)
  SYM_FUNC_END(__no_granule_support)
  
  SYM_FUNC_START_LOCAL(__primary_switch)
@@ -189,7 +245,7 @@ index ca04b338c..92b8bbb2e 100644
  	adrp	x1, early_init_stack
  	mov	sp, x1
  	mov	x29, xzr
-@@ -517,7 +578,18 @@ SYM_FUNC_START_LOCAL(__primary_switch)
+@@ -517,7 +591,18 @@ SYM_FUNC_START_LOCAL(__primary_switch)
  	mov	x1, x21				// pass the FDT
  	bl	__pi_early_map_kernel		// Map and relocate the kernel
  
@@ -390,10 +446,10 @@ index a2ccbc508..f91e07a53 100644
 +obj-y += gkiw_earlycon.o
 diff --git a/drivers/tty/serial/gkiw_earlycon.c b/drivers/tty/serial/gkiw_earlycon.c
 new file mode 100644
-index 000000000..fa4132094
+index 000000000..2739c2f64
 --- /dev/null
 +++ b/drivers/tty/serial/gkiw_earlycon.c
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,85 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * gki_world memory earlycon.
@@ -424,9 +480,26 @@ index 000000000..fa4132094
 +static char gkiw_early_buf[256 * 1024] __aligned(4096);
 +static struct gkiw_early_hdr *gkiw_early;
 +
++/*
++ * The buffer is mapped cacheable, but a watchdog reset may drop dirty cache
++ * lines before the next stage can read DRAM.  Clean the lines we touched so
++ * the log is visible after a reset.
++ */
++static void gkiw_early_flush(const void *start, unsigned int len)
++{
++	unsigned long a = (unsigned long)start & ~63UL;
++	unsigned long e = ((unsigned long)start + len + 63UL) & ~63UL;
++
++	while (a < e) {
++		asm volatile("dc civac, %0" :: "r"(a) : "memory");
++		a += 64;
++	}
++	asm volatile("dsb sy" ::: "memory");
++}
++
 +static void gkiw_early_write(struct console *con, const char *s, unsigned int n)
 +{
-+	unsigned int room;
++	unsigned int room, old;
 +
 +	if (!gkiw_early)
 +		return;
@@ -435,10 +508,14 @@ index 000000000..fa4132094
 +	       gkiw_early->len - 1;
 +	if (n > room)
 +		n = room;
++	old = gkiw_early->len;
 +	for (unsigned int i = 0; i < n; i++)
-+		gkiw_early->data[gkiw_early->len + i] = s[i];
-+	gkiw_early->len += n;
-+	gkiw_early->data[gkiw_early->len] = '\0';
++		gkiw_early->data[old + i] = s[i];
++	gkiw_early->len = old + n;
++	gkiw_early->data[old + n] = '\0';
++
++	gkiw_early_flush(gkiw_early, sizeof(*gkiw_early));
++	gkiw_early_flush(gkiw_early->data + old, n + 1);
 +}
 +
 +static int __init gkiw_early_setup(struct earlycon_device *device,
@@ -459,15 +536,16 @@ index 000000000..fa4132094
 +{
 +}
 diff --git a/init/main.c b/init/main.c
-index 6985bf93b..2d5e6befe 100644
+index 6985bf93b..881139456 100644
 --- a/init/main.c
 +++ b/init/main.c
-@@ -867,11 +867,14 @@ static void __init early_numa_node_init(void)
+@@ -866,18 +866,25 @@ static void __init early_numa_node_init(void)
+ #endif
  }
  
- asmlinkage __visible __init __no_sanitize_address __noreturn __no_stack_protector
 +extern void gkiw_mark(const char *s);
 +
+ asmlinkage __visible __init __no_sanitize_address __noreturn __no_stack_protector
  void start_kernel(void)
  {
  	char *command_line;
@@ -476,18 +554,33 @@ index 6985bf93b..2d5e6befe 100644
 +	gkiw_mark("start_kernel: enter");
  	set_task_stack_end_magic(&init_task);
  	smp_setup_processor_id();
++	gkiw_mark("start_kernel: after smp_setup_processor_id");
  	debug_objects_early_init();
-@@ -889,7 +892,9 @@ void start_kernel(void)
++	gkiw_mark("start_kernel: after debug_objects_early_init");
+ 	init_vmlinux_build_id();
++	gkiw_mark("start_kernel: after init_vmlinux_build_id");
+ 
+ 	cgroup_init_early();
++	gkiw_mark("start_kernel: after cgroup_init_early");
+ 
+ 	local_irq_disable();
+ 	early_boot_irqs_disabled = true;
+@@ -887,9 +894,14 @@ void start_kernel(void)
+ 	 * enable them.
+ 	 */
  	boot_cpu_init();
++	gkiw_mark("start_kernel: after boot_cpu_init");
  	page_address_init();
++	gkiw_mark("start_kernel: after page_address_init");
  	pr_notice("%s", linux_banner);
++	gkiw_mark("start_kernel: after pr_notice");
 +	gkiw_mark("start_kernel: before setup_arch");
  	setup_arch(&command_line);
 +	gkiw_mark("start_kernel: after setup_arch");
  	/* Static keys and static calls are needed by LSMs */
  	jump_label_init();
  	static_call_init();
-@@ -972,8 +977,10 @@ void start_kernel(void)
+@@ -972,8 +984,10 @@ void start_kernel(void)
  
  	context_tracking_init();
  	/* init some links before init_ISA_irqs() */
@@ -498,7 +591,7 @@ index 6985bf93b..2d5e6befe 100644
  	tick_init();
  	rcu_init_nohz();
  	timers_init();
-@@ -1005,7 +1012,9 @@ void start_kernel(void)
+@@ -1005,7 +1019,9 @@ void start_kernel(void)
  	 * we've done PCI setups etc, and console_init() must be aware of
  	 * this. But we do want output early, in case something goes wrong.
  	 */
@@ -508,7 +601,7 @@ index 6985bf93b..2d5e6befe 100644
  	if (panic_later)
  		panic("Too many boot %s vars at `%s'", panic_later,
  		      panic_param);
-@@ -1068,6 +1077,7 @@ void start_kernel(void)
+@@ -1068,6 +1084,7 @@ void start_kernel(void)
  	kcsan_init();
  
  	/* Do the rest non-__init'ed, we're now alive */
