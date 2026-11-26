@@ -7,6 +7,7 @@
  * added as their drivers are ported.
  */
 
+#include <dt-bindings/clock/mediatek,mt6739-clk.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 
@@ -60,6 +61,25 @@
 		clock-frequency = <26000000>;
 	};
 
+	/*
+	 * The bootloader already selects MSDCPLL for the MSDC50 mux and keeps
+	 * the AXI clock running; model both as fixed rates until the full
+	 * topckgen/PLL tree is described.
+	 */
+	clk_axi_sel: axi_sel {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <136500000>;
+		clock-output-names = "axi_sel";
+	};
+
+	clk_msdc50_0: msdc50_0_sel {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <384000000>;
+		clock-output-names = "msdc50_0_sel";
+	};
+
 	timer {
 		compatible = "arm,armv8-timer";
 		interrupt-parent = <&gic>;
@@ -93,6 +113,30 @@
 			#interrupt-cells = <3>;
 			interrupt-parent = <&gic>;
 			reg = <0x0 0x10200620 0x0 0x20>;
+		};
+
+		infracfg: clock-controller@10001000 {
+			compatible = "mediatek,mt6739-infracfg", "syscon";
+			reg = <0x0 0x10001000 0x0 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		mmc0: mmc@11230000 {
+			compatible = "mediatek,mt6739-mmc";
+			reg = <0x0 0x11230000 0x0 0x10000>,
+			      <0x0 0x11cd0000 0x0 0x10000>;
+			interrupts = <GIC_SPI 79 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&clk_msdc50_0>,
+				 <&infracfg CLK_INFRA_MSDC0>,
+				 <&infracfg CLK_INFRA_MSDC0_SRC>;
+			clock-names = "source", "hclk", "source_cg";
+			bus-width = <8>;
+			max-frequency = <52000000>;
+			non-removable;
+			cap-mmc-highspeed;
+			no-sd;
+			no-sdio;
+			status = "okay";
 		};
 
 		uart0: serial@11002000 {

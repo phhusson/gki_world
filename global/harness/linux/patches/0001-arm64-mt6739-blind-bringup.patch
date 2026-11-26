@@ -434,6 +434,143 @@ index 23c05dc7a..313f26bd8 100644
  	if (boot_args[1] || boot_args[2] || boot_args[3]) {
  		pr_err("WARNING: x1-x3 nonzero in violation of boot protocol:\n"
  			"\tx1: %016llx\n\tx2: %016llx\n\tx3: %016llx\n"
+diff --git a/drivers/clk/mediatek/Kconfig b/drivers/clk/mediatek/Kconfig
+index e0b797687..77ee3e6d5 100644
+--- a/drivers/clk/mediatek/Kconfig
++++ b/drivers/clk/mediatek/Kconfig
+@@ -161,6 +161,14 @@ config COMMON_CLK_MT6735_VENCSYS
+ 	  This enables a driver for clocks provided by vencsys
+ 	  on the MediaTek MT6735 SoC.
+ 
++config COMMON_CLK_MT6739
++       bool "Clock driver for MediaTek MT6739"
++       depends on (ARCH_MEDIATEK && ARM64) || COMPILE_TEST
++       select COMMON_CLK_MEDIATEK
++       default ARCH_MEDIATEK && ARM64
++       help
++         This driver supports the MediaTek MT6739 infracfg clock gates.
++
+ config COMMON_CLK_MT6765
+        bool "Clock driver for MediaTek MT6765"
+        depends on (ARCH_MEDIATEK && ARM64) || COMPILE_TEST
+diff --git a/drivers/clk/mediatek/Makefile b/drivers/clk/mediatek/Makefile
+index d8736a060..b99785f6d 100644
+--- a/drivers/clk/mediatek/Makefile
++++ b/drivers/clk/mediatek/Makefile
+@@ -7,6 +7,7 @@ obj-$(CONFIG_COMMON_CLK_MT6735_IMGSYS) += clk-mt6735-imgsys.o
+ obj-$(CONFIG_COMMON_CLK_MT6735_MFGCFG) += clk-mt6735-mfgcfg.o
+ obj-$(CONFIG_COMMON_CLK_MT6735_VDECSYS) += clk-mt6735-vdecsys.o
+ obj-$(CONFIG_COMMON_CLK_MT6735_VENCSYS) += clk-mt6735-vencsys.o
++obj-$(CONFIG_COMMON_CLK_MT6739) += clk-mt6739.o
+ obj-$(CONFIG_COMMON_CLK_MT6765) += clk-mt6765.o
+ obj-$(CONFIG_COMMON_CLK_MT6765_AUDIOSYS) += clk-mt6765-audio.o
+ obj-$(CONFIG_COMMON_CLK_MT6765_CAMSYS) += clk-mt6765-cam.o
+diff --git a/drivers/clk/mediatek/clk-mt6739.c b/drivers/clk/mediatek/clk-mt6739.c
+new file mode 100644
+index 000000000..7b9c66d0a
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt6739.c
+@@ -0,0 +1,66 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6739 clock gates.
++ *
++ * The PLLs and top-level muxes are left as the bootloader programmed them (the
++ * MSDC source mux, for example, is already on MSDCPLL).  This driver only owns
++ * the infracfg gates, so the in-tree MMC driver can turn its bus and source
++ * gates on and off.
++ */
++
++#include <dt-bindings/clock/mediatek,mt6739-clk.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++
++#include "clk-gate.h"
++#include "clk-mtk.h"
++
++static const struct mtk_gate_regs infra1_cg_regs = {
++	.set_ofs = 0x88,
++	.clr_ofs = 0x8c,
++	.sta_ofs = 0x94,
++};
++
++static const struct mtk_gate_regs infra3_cg_regs = {
++	.set_ofs = 0xc0,
++	.clr_ofs = 0xc4,
++	.sta_ofs = 0xc8,
++};
++
++#define GATE_INFRA1(_id, _name, _parent, _shift)			\
++	GATE_MTK(_id, _name, _parent, &infra1_cg_regs, _shift,		\
++		 &mtk_clk_gate_ops_setclr)
++
++#define GATE_INFRA3(_id, _name, _parent, _shift)			\
++	GATE_MTK(_id, _name, _parent, &infra3_cg_regs, _shift,		\
++		 &mtk_clk_gate_ops_setclr)
++
++static const struct mtk_gate infra_gates[] = {
++	GATE_INFRA1(CLK_INFRA_MSDC0, "infra_msdc0", "axi_sel", 2),
++	GATE_INFRA3(CLK_INFRA_MSDC0_SELF, "infra_msdc0sf", "msdc50_0_sel", 0),
++	/* The vendor tree marks MSDC0_SRC as a dummy clock gate. */
++	GATE_INFRA3(CLK_INFRA_MSDC0_SRC, "infra_msdc0_clk", "msdc50_0_sel", 31),
++};
++
++static const struct mtk_clk_desc infra_desc = {
++	.clks = infra_gates,
++	.num_clks = ARRAY_SIZE(infra_gates),
++};
++
++static const struct of_device_id of_match_clk_mt6739[] = {
++	{ .compatible = "mediatek,mt6739-infracfg", .data = &infra_desc },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, of_match_clk_mt6739);
++
++static struct platform_driver clk_mt6739_drv = {
++	.probe = mtk_clk_simple_probe,
++	.driver = {
++		.name = "clk-mt6739",
++		.of_match_table = of_match_clk_mt6739,
++	},
++};
++module_platform_driver(clk_mt6739_drv);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("MediaTek MT6739 clock gates");
+diff --git a/drivers/mmc/host/mtk-sd.c b/drivers/mmc/host/mtk-sd.c
+index 69717efef..edf86d7d2 100644
+--- a/drivers/mmc/host/mtk-sd.c
++++ b/drivers/mmc/host/mtk-sd.c
+@@ -646,6 +646,21 @@ static const struct mtk_mmc_compatible mt8173_compat = {
+ 	.support_64g = false,
+ };
+ 
++static const struct mtk_mmc_compatible mt6739_compat = {
++	.clk_div_bits = 12,
++	.recheck_sdio_irq = false,
++	.hs400_tune = false,
++	.needs_top_base = true,
++	.pad_tune_reg = MSDC_PAD_TUNE0,
++	.async_fifo = true,
++	.data_tune = true,
++	.busy_check = true,
++	.stop_clk_fix = true,
++	.stop_dly_sel = 3,
++	.enhance_rx = true,
++	.support_64g = true,
++};
++
+ static const struct mtk_mmc_compatible mt8183_compat = {
+ 	.clk_div_bits = 12,
+ 	.recheck_sdio_irq = false,
+@@ -702,6 +717,7 @@ static const struct of_device_id msdc_of_ids[] = {
+ 	{ .compatible = "mediatek,mt7988-mmc", .data = &mt7986_compat},
+ 	{ .compatible = "mediatek,mt8135-mmc", .data = &mt8135_compat},
+ 	{ .compatible = "mediatek,mt8173-mmc", .data = &mt8173_compat},
++	{ .compatible = "mediatek,mt6739-mmc", .data = &mt6739_compat},
+ 	{ .compatible = "mediatek,mt8183-mmc", .data = &mt8183_compat},
+ 	{ .compatible = "mediatek,mt8196-mmc", .data = &mt8196_compat},
+ 	{ .compatible = "mediatek,mt8516-mmc", .data = &mt8516_compat},
 diff --git a/drivers/tty/serial/Makefile b/drivers/tty/serial/Makefile
 index a2ccbc508..f91e07a53 100644
 --- a/drivers/tty/serial/Makefile
@@ -535,6 +672,29 @@ index 000000000..2739c2f64
 +void gkiw_early_linear(void)
 +{
 +}
+diff --git a/include/dt-bindings/clock/mediatek,mt6739-clk.h b/include/dt-bindings/clock/mediatek,mt6739-clk.h
+new file mode 100644
+index 000000000..d8d473a5c
+--- /dev/null
++++ b/include/dt-bindings/clock/mediatek,mt6739-clk.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
++/*
++ * MediaTek MT6739 clock IDs.
++ *
++ * The IDs are local to each clock controller.  Only the clocks needed by the
++ * in-tree drivers are listed for now; add more as their consumers are ported.
++ */
++
++#ifndef _DT_BINDINGS_CLK_MT6739_H
++#define _DT_BINDINGS_CLK_MT6739_H
++
++/* INFRACFG_AO */
++#define CLK_INFRA_MSDC0		0
++#define CLK_INFRA_MSDC0_SRC	1
++#define CLK_INFRA_MSDC0_SELF	2
++
++#endif /* _DT_BINDINGS_CLK_MT6739_H */
 diff --git a/init/main.c b/init/main.c
 index 6985bf93b..881139456 100644
 --- a/init/main.c
