@@ -110,7 +110,10 @@ and Bluetooth (`qcom,wcnss-bt`) is not enabled yet.
   2160-byte stride) and the interface enable; page flips write the buffer's
   DMA address to the MDP3 primary DMA (register `0x90008`).  The MDSS
   clocks/GDSC are held on and the PM8909 LPG PWM backlight is enabled, so the
-  fbcon and `/dev/fb0` appear on the panel.
+  fbcon and `/dev/fb0` appear on the panel.  The panel wants R/B swapped
+  relative to the MDP3's RGB byte order, so `enable()` also writes
+  `DSI_RGB_SWAP_BGR` to the DSI host's video data control (0x1ac8020);
+  eight-colour bars then come out in the expected order.
 
   **The DSI host, PHY/PLL and panel init are still LK's.**  LK leaves the DSI
   PLL locked (GLB_CFG=0x0f, status bit0=1) and the controller streaming video

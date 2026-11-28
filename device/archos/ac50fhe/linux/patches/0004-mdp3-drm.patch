@@ -53,10 +53,10 @@ index 000000000..ad9b77f8c
 +obj-$(CONFIG_DRM_MDP3) += mdp3_drm.o
 diff --git a/drivers/gpu/drm/mdp3/mdp3_drm.c b/drivers/gpu/drm/mdp3/mdp3_drm.c
 new file mode 100644
-index 000000000..c416d9fdb
+index 000000000..9e712538e
 --- /dev/null
 +++ b/drivers/gpu/drm/mdp3/mdp3_drm.c
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,489 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MDP3 display controller (MSM8909).
@@ -118,12 +118,21 @@ index 000000000..c416d9fdb
 +#define MDP3_REG_DSI_VIDEO_HSYNC_SKEW	0xf0030
 +#define MDP3_REG_DSI_VIDEO_CTL_POLARITY	0xf0038
 +
++/*
++ * DSI host video-mode data control (0x1ac8000 + 0x20, inside the same
++ * mapping as the MDP3).  The panel needs R/B swapped relative to the
++ * MDP3's RGB byte order, which is the DSI_RGB_SWAP_BGR value (2 << 12).
++ */
++#define MDP3_REG_DSI_VIDEO_DATA_CTRL	0xc8020
++#define MDP3_DSI_RGB_SWAP_BGR		(2 << 12)
++
 +#define MDP3_DMA_OUT_SEL_DSI_VIDEO	(3 << 19)
 +#define MDP3_DMA_PACK_ALIGN_MSB		BIT(7)
++#define MDP3_DMA_PACK_PATTERN_RGB	(0x21 << 8)
 +#define MDP3_DMA_COMP_BITS_8		0x3f
 +#define MDP3_DMA_CONFIG_RGB888 \
 +	(MDP3_DMA_OUT_SEL_DSI_VIDEO | MDP3_DMA_PACK_ALIGN_MSB | \
-+	 MDP3_DMA_COMP_BITS_8)
++	 MDP3_DMA_PACK_PATTERN_RGB | MDP3_DMA_COMP_BITS_8)
 +
 +#define MDP3_WIDTH			720
 +#define MDP3_HEIGHT			1280
@@ -314,6 +323,8 @@ index 000000000..c416d9fdb
 +	writel(0, mdp3->base + MDP3_REG_DSI_VIDEO_HSYNC_SKEW);
 +	writel(0, mdp3->base + MDP3_REG_DSI_VIDEO_CTL_POLARITY);
 +	writel(1, mdp3->base + MDP3_REG_DSI_VIDEO_EN);
++	writel(MDP3_DSI_RGB_SWAP_BGR,
++	       mdp3->base + MDP3_REG_DSI_VIDEO_DATA_CTRL);
 +
 +	dev_info(mdp3->dev,
 +		 "mode %ux%u htotal %u vtotal %u clock %u kHz\n",
