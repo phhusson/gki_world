@@ -125,12 +125,30 @@ and Bluetooth (`qcom,wcnss-bt`) is not enabled yet.
   them into dma-bufs with `/dev/udmabuf` (`CONFIG_UDMABUF`), PRIME-imports
   them, adds framebuffers and alternates SETCRTC.  The MDP3 source register
   follows the two buffers' distinct IOVAs (`0xffc00000` / `0xff800000`).
-* **Audio/microphone**: the stock card is `msm8909-skue-snd-card` with the
-  internal "tombak" codec and the PM8909 WCD analog block at SPMI `0xf000`
-  (`qcom,msm8x16_wcd_codec`). The MSM8909 LPASS/tombak digital side is not
-  described by mainline; this needs LPASS nodes, DSP firmware (the stock
-  `modem`/NON-HLOS image), a machine driver and UCM. The stock mixer paths are
-  in `/etc/mixer_paths_skue_t302.xml` inside the dump's `system.img`.
+* **Audio (playback)**: the board uses the mainline msm8916 audio blocks
+  directly: `lpass-cpu` at `0x7708000`, the LPASS digital codec at `0x771c000`
+  (`qcom,msm8916-wcd-digital-codec`) and the PMIC analog codec at SPMI
+  `0xf000` (`qcom,pm8916-wcd-analog-codec`, CODEC version 2 = CONGA).  The
+  msm8909 GCC audio clocks are missing upstream and are added by
+  `patches/0006`; `patches/0007` renames the digital codec's PDM outputs so the
+  digital→analog PDM DAPM route is not overwritten.  The apq8016 sound card
+  registers as card 0 with `pcmC0D0p`.
+
+  Playback is driven with the initramfs tools (no alsa-lib):
+
+  ```text
+  gkiw-amixer set "RX3 Digital Volume" 84
+  gkiw-amixer set "SPK DAC Switch" 1
+  gkiw-amixer set "RX3 MIX1 INP1" 3   # route AIF1 RX1 to the RX3/speaker chain
+  gkiw-aplay 3 100                    # 100 Hz tone
+  ```
+
+  TLMM GPIO 98 is the external speaker PA enable (active low) and is held low
+  by a gpio-hog.  `gkiw-audiotest` samples the accelerometer while playing; on
+  the test unit it does not see the speaker, so audible output still needs a
+  physical check.  The PMIC analog codec currently runs the PM8916 2.0 register
+  defaults rather than the PM8909 CONGA table; capture/mic and the Q6/APR audio
+  path are not implemented.
 * **ALS/proximity**: the Epticore EM3071x at `0x24` on QUP1 is enabled by a
   minimal local IIO driver (`patches/0003-em3071x-als-prox.patch`) derived from
   the vendor driver. It reports a 12-bit ALS count with a nominal `raw * 10`
@@ -170,11 +188,10 @@ qcom,apr ...: Adding APR/GPR dev: aprsvc:service:3:8
 ```
 
 With `CONFIG_SND_SOC_QDSP6`, the APR services bind to q6core/q6afe/q6asm/q6adm
-and the AFE/ASM DAIs register.  The board DT describes primary MI2S playback
-(`PRIMARY_MI2S_RX`) and tertiary MI2S capture (`TERTIARY_MI2S_TX`), matching the
-stock machine driver (playback on MI2S0, mic on MI2S2).  There is still no
-sound card because the PMIC "Tombak" codec driver is missing; that is the next
-step for audible audio.
+and the AFE/ASM DAIs register.  This Q6/APR path is available for voice and
+telephony, but media playback uses the direct LPASS path described in the
+audio section instead; the old modem firmware rejects the mainline AFE clock
+configuration before the port is set up.
 
 ## USB console
 
