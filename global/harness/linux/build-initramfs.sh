@@ -36,6 +36,7 @@ mkdir -p "$TMP/root/bin"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-i2c" "$ROOT/global/harness/linux/gkiw-i2c.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-drmtest" "$ROOT/global/harness/linux/gkiw-drmtest.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-vib" "$ROOT/global/harness/linux/gkiw-vib.c"
+"$CC" -static -O2 -o "$TMP/root/bin/gkiw-vibtest" "$ROOT/global/harness/linux/gkiw-vibtest.c" -lm
 FW=${AC50FHE_FW:-$HOME/tmp/ac50fhe-fw}
 if [ -d "$FW/non-hlos/image" ] && [ -f "$FW/WCNSS_qcom_wlan_nv.bin" ]; then
 	mkdir -p "$TMP/root/lib/firmware/qcom"

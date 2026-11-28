@@ -93,7 +93,11 @@ and Bluetooth (`qcom,wcnss-bt`) is not enabled yet.
   1200-3100 mV in 100 mV steps), so the existing `pm8xxx-vibrator` driver
   works after enabling `&pm8909_vib`. It exposes an input device named
   `pm8xxx_vib_ffmemless` with `FF_RUMBLE`; `gkiw-vib [seconds]` plays a
-  rumble for hardware testing.
+  rumble for hardware testing. `gkiw-vibtest` validates it without touching the
+  phone: it sets the accelerometer bandwidth to 1 kHz, samples raw X/Y/Z while
+  idle and while vibrating, and compares the AC RMS.  Measured on this unit:
+  idle total RMS 2.55 vs 122.15 while vibrating (47.9x), X/Y peak-to-peak
+  248/256 LSB.
 
 ## Known gaps
 
