@@ -113,7 +113,24 @@ and Bluetooth (`qcom,wcnss-bt`) is not enabled yet.
   PM8909 LPG PWM backlight is enabled, so the fbcon and `/dev/fb0` draw on the
   panel and the initramfs colour bars are visible.  The DSI host controller,
   PHY/PLL and panel (reset + init sequence) are still initialised by LK; the
-  driver has no suspend/resume or runtime modeset path yet.  The MDP3 is
+  driver has no suspend/resume or runtime modeset path yet.
+
+  **The DSI link itself is not alive.** On the test unit the panel backlight is
+  on but the image is black. The MDP3 side is programmed correctly (DMA source
+  IOVA, 720x1280 RGB888, `DSI_VIDEO_EN=1`, timing generator matching LK), but
+  the DSI host has `DSI_VIDEO_MODE_EN` clear and writes to `DSI_CTRL` do not
+  stick; the DSI PHY registers (`0x1ac8500`) and the `mmss_misc` block
+  (`0x193e000`) read all zero, and `gcc_mdss_byte0_clk` reports 0 Hz.  LK's DSI
+  PHY/PLL setup is not preserved: the byte/pixel clocks are children of the
+  DSI PHY PLL, which only exists inside the full MSM DRM DSI stack upstream,
+  and Linux tears down the unclaimed PHY rails (the stock node uses
+  `pm8909_l2` for `vdda`, `l17` for `vdd`, `l6` for `vddio`; `l2` is disabled
+  at boot).  Making `l2` always-on does not by itself revive the PHY.
+
+  Getting a picture therefore needs a minimal DSI bring-up: program the 28LPM
+  PHY PLL for the panel's 67.796 MHz pixel clock, re-apply the DSI PHY lane/
+  timing configuration, send the otm1284a 720p video-mode init sequence (it is
+  in the stock DTB) and enable DSI video mode.  The MDP3 is
   attached to the apps SMMU (`mdp_0` context bank, SID
   `0xc00`, phandle index 4) through `CONFIG_QCOM_IOMMU`.  GEM objects are
   shmem (no CMA): the plane's `prepare_fb` exports/maps each framebuffer's
