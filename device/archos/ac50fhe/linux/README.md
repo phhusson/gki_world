@@ -52,10 +52,12 @@ phone resets about 60 s after every boot.
   and the initramfs colour bars are visible.  The DSI controller, PHY and panel
   initialisation are still done by LK; user-triggered modesetting is future
   work.  The MDP3 is attached to the apps SMMU (`mdp_0` context bank, SID
-  `0xc00`, phandle index 4) through `CONFIG_QCOM_IOMMU`, so the scanout address
-  is an IOMMU IOVA (e.g. `0xffc00000`) rather than the CMA physical address.
-  CMA is still the GEM backing allocator; the IOMMU is what makes dma-buf
-  import possible later.
+  `0xc00`, phandle index 4) through `CONFIG_QCOM_IOMMU`.  GEM objects are
+  shmem (no CMA): the plane's `prepare_fb` exports/maps each framebuffer's
+  dma-buf through the SMMU and programs the resulting IOVA, and PRIME imports
+  from another driver use their `import_attach` directly.  Export is available
+  through the standard `DRM_IOCTL_PRIME_HANDLE_TO_FD` path; import through
+  `drm_gem_shmem_prime_import_no_map`.
 * **Audio/microphone**: the stock card is `msm8909-skue-snd-card` with the
   internal "tombak" codec and the PM8909 WCD analog block at SPMI `0xf000`
   (`qcom,msm8x16_wcd_codec`). The MSM8909 LPASS/tombak digital side is not

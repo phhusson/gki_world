@@ -87,3 +87,16 @@ MDP3 primary DMA source = 0xffc00000 (IOVA)
 The context bank is `mdp_0` at 0x1e24000 (relative `0x4000` in the IOMMU
 `ranges`, SID 0xc00).  The CMA buffer is mapped through the IOMMU; the MDP3
 never sees the physical 0x98xxxxxx address.
+
+MDP3 GEM/dma-buf:
+
+```text
+platform 1a00000.display-controller: Adding to iommu group 0
+mdp3-drm 1a00000.display-controller: [drm] fb0: mdp3drmfb frame buffer device
+MDP3 primary DMA source = 0xffc00000 (dma-buf IOVA)
+```
+
+GEM is shmem-backed; `prepare_fb` exports the framebuffer to a dma-buf,
+attaches/maps it on the display device (apps SMMU, mdp_0 context) and stores
+the IOVA for the MDP3 source address.  Imported dma-bufs use their
+`import_attach` mapping instead.
