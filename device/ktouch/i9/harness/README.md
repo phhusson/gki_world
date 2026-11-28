@@ -246,8 +246,35 @@ does not enumerate it.
   (`0x11cc0800`), matching the mainline `usb-phy@800` child node.
 - **No MMC/SD, network or display.** This is a development payload, not a
   bootloader: it cannot flash itself or restore the stock image.
-- **Linux device tree.** The Linux side of the MT6739 port is not part of this
-  harness change. The 2ndstage can boot a kernel image, but a mainline
-  `mt6739.dtsi`, clock/pinctrl and USB support are still needed before that
-  kernel reaches userspace. The `bootimg.yaml` here fixes the image layout the
-  kernel must use.
+- **Linux device tree.** The Linux side is built separately; see the
+  mainline Linux section below. The `bootimg.yaml` here fixes the image layout
+  the kernel must use.
+
+## Mainline Linux bring-up
+
+The mainline 6.18 image is built with the stock vendor DTB plus a small
+overlay. The overlay adds the mainline eMMC, i2c and PMIC-wrapper descriptions
+to the stock DTB; the first stage still owns the DRAM, pinctrl and rails.
+
+```sh
+device/ktouch/i9/build-linux.sh \
+    --dtb /path/to/i9-stock-dtb.dtb \
+    --dtb-overlay device/ktouch/i9/stock-msdc-overlay.dts
+# -> .bootloader/build-ktouch-i9/boot-linux.img
+```
+
+Working on this image:
+
+- **eMMC**: mainline `mtk-sd` at HS200, `mmcblk0` 29.1 GiB with 34
+  partitions, `boot0`/`boot1`/`rpmb`. HS400 pad tuning is not ported yet, so
+  the overlay removes `mmc-hs400-1_8v`.
+- **G-sensor**: MEMSIC MC34x3 on i2c1 at `0x4c`, exposed as a standard IIO
+  accelerometer (`in_accel_x_raw`, `in_accel_y_raw`, `in_accel_z_raw`).
+- **Vibrator**: MT6357 VIBR LDO through a small pwrap regmap driver,
+  registered as the `mt6357-vibrator` input FF device.
+- **Validation**: the initramfs runs `gkiw-vibtest`; the earlycon log shows
+  the idle and vibrating accelerometer RMS. A working motor gives a clear
+  increase (about 2.4x on the i9).
+
+The mainline `mt6739.dtsi`/board DTS is still WIP; the stock DTB + overlay is
+the reliable path until the mainline DTB boot is made robust.

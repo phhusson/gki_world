@@ -75,6 +75,9 @@ int main(int argc, char **argv)
 	char path[128];
 	int fd, seconds = 2;
 
+	setvbuf(stdout, NULL, _IONBF, 0);
+	setvbuf(stderr, NULL, _IONBF, 0);
+
 	if (argc > 1)
 		seconds = atoi(argv[1]);
 	if (seconds <= 0)

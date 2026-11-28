@@ -71,8 +71,12 @@ $KBUILD -j"$JOBS" Image dtbs
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-mkdir -p "$TMP/root"
+mkdir -p "$TMP/root/bin"
 "$CC" -static -O2 -o "$TMP/root/init" "$ROOT/device/ktouch/i9/init/init.c"
+"$CC" -static -O2 -o "$TMP/root/bin/gkiw-vib" \
+	"$ROOT/global/harness/linux/gkiw-vib.c"
+"$CC" -static -O2 -o "$TMP/root/gkiw-vibtest" \
+	"$ROOT/global/harness/linux/gkiw-vibtest.c" -lm
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$TMP/initramfs.cpio.gz"
 

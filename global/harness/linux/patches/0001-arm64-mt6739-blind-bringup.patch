@@ -521,6 +521,455 @@ index 000000000..7b9c66d0a
 +
 +MODULE_LICENSE("GPL");
 +MODULE_DESCRIPTION("MediaTek MT6739 clock gates");
+diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
+index e30baf200..228f4931d 100644
+--- a/drivers/i2c/busses/i2c-mt65xx.c
++++ b/drivers/i2c/busses/i2c-mt65xx.c
+@@ -361,6 +361,19 @@ static const struct i2c_adapter_quirks mt8183_i2c_quirks = {
+ 	.flags = I2C_AQ_NO_ZERO_LEN,
+ };
+ 
++static const struct mtk_i2c_compatible mt6739_compat = {
++	.regs = mt_i2c_regs_v1,
++	.pmic_i2c = 0,
++	.dcm = 1,
++	.auto_restart = 1,
++	.aux_len_reg = 1,
++	.timing_adjust = 1,
++	.dma_sync = 0,
++	.ltiming_adjust = 0,
++	.apdma_sync = 0,
++	.max_dma_support = 32,
++};
++
+ static const struct mtk_i2c_compatible mt2712_compat = {
+ 	.regs = mt_i2c_regs_v1,
+ 	.pmic_i2c = 0,
+@@ -522,6 +535,7 @@ static const struct mtk_i2c_compatible mt8192_compat = {
+ };
+ 
+ static const struct of_device_id mtk_i2c_of_match[] = {
++	{ .compatible = "mediatek,mt6739-i2c", .data = &mt6739_compat },
+ 	{ .compatible = "mediatek,mt2712-i2c", .data = &mt2712_compat },
+ 	{ .compatible = "mediatek,mt6577-i2c", .data = &mt6577_compat },
+ 	{ .compatible = "mediatek,mt6589-i2c", .data = &mt6589_compat },
+diff --git a/drivers/iio/accel/Kconfig b/drivers/iio/accel/Kconfig
+index 8c3f7cf55..0e80530d5 100644
+--- a/drivers/iio/accel/Kconfig
++++ b/drivers/iio/accel/Kconfig
+@@ -689,3 +689,10 @@ config STK8BA50
+ 	  will be called stk8ba50.
+ 
+ endmenu
++config MC34X3
++	tristate "MEMSIC MC34x3 3-axis accelerometer"
++	depends on I2C
++	help
++	  Say yes here to build support for the MEMSIC MC34x3 3-axis
++	  accelerometer.
++
+diff --git a/drivers/iio/accel/Makefile b/drivers/iio/accel/Makefile
+index ca8569e25..588d45956 100644
+--- a/drivers/iio/accel/Makefile
++++ b/drivers/iio/accel/Makefile
+@@ -86,3 +86,4 @@ st_accel-$(CONFIG_IIO_BUFFER) += st_accel_buffer.o
+ 
+ obj-$(CONFIG_IIO_ST_ACCEL_I2C_3AXIS) += st_accel_i2c.o
+ obj-$(CONFIG_IIO_ST_ACCEL_SPI_3AXIS) += st_accel_spi.o
++obj-$(CONFIG_MC34X3) += mc34x3.o
+diff --git a/drivers/iio/accel/mc34x3.c b/drivers/iio/accel/mc34x3.c
+new file mode 100644
+index 000000000..7ac112353
+--- /dev/null
++++ b/drivers/iio/accel/mc34x3.c
+@@ -0,0 +1,170 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MEMSIC MC34x3 3-axis accelerometer.
++ *
++ * The MT6739 K-Touch i9 wires an MC34x3 (chip ID 0xa0) to i2c1 at 0x4c.
++ * It powers up in STANDBY; writing MODE.OPCON=01 switches it to continuous
++ * sampling.  X/Y/Z are 16-bit little-endian two's complement values at
++ * 0x0d..0x12, 16384 LSB/g in the default +/-2 g range.
++ */
++
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/iio/iio.h>
++#include <linux/module.h>
++
++#define MC34X3_REG_MODE		0x07
++#define MC34X3_REG_DATA		0x0d
++#define MC34X3_REG_CHIP_ID	0x18
++
++#define MC34X3_MODE_WAKE	0x01
++#define MC34X3_MODE_STANDBY	0x03
++#define MC34X3_LSB_PER_G	16384
++
++struct mc34x3_data {
++	struct i2c_client *client;
++};
++
++static int mc34x3_read_raw(struct iio_dev *indio_dev,
++			   struct iio_chan_spec const *chan,
++			   int *val, int *val2, long mask)
++{
++	struct mc34x3_data *data = iio_priv(indio_dev);
++	u8 buf[6];
++	int ret;
++
++	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++		ret = i2c_smbus_read_i2c_block_data(data->client,
++						    MC34X3_REG_DATA,
++						    sizeof(buf), buf);
++		if (ret < 0)
++			return ret;
++		*val = (s16)(buf[chan->channel * 2] |
++			     (buf[chan->channel * 2 + 1] << 8));
++		return IIO_VAL_INT;
++
++	case IIO_CHAN_INFO_SCALE:
++		/* 1 g / 16384 LSB, expressed in m/s^2. */
++		*val = 0;
++		*val2 = 598;
++		return IIO_VAL_INT_PLUS_MICRO;
++
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct iio_info mc34x3_info = {
++	.read_raw = mc34x3_read_raw,
++};
++
++#define MC34X3_CHANNEL(_axis, _index)				\
++	{							\
++		.type = IIO_ACCEL,				\
++		.modified = 1,					\
++		.channel2 = IIO_MOD_##_axis,			\
++		.channel = _index,				\
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |	\
++				      BIT(IIO_CHAN_INFO_SCALE),	\
++		.scan_index = _index,				\
++		.scan_type = {					\
++			.sign = 's',				\
++			.realbits = 16,				\
++			.storagebits = 16,			\
++			.endianness = IIO_LE,			\
++		},						\
++	}
++
++static const struct iio_chan_spec mc34x3_channels[] = {
++	MC34X3_CHANNEL(X, 0),
++	MC34X3_CHANNEL(Y, 1),
++	MC34X3_CHANNEL(Z, 2),
++};
++
++static int mc34x3_probe(struct i2c_client *client)
++{
++	struct iio_dev *indio_dev;
++	struct mc34x3_data *data;
++	int chip_id;
++	int ret;
++
++	indio_dev = devm_iio_device_alloc(&client->dev, sizeof(*data));
++	if (!indio_dev)
++		return -ENOMEM;
++
++	data = iio_priv(indio_dev);
++	data->client = client;
++
++	chip_id = i2c_smbus_read_byte_data(client, MC34X3_REG_CHIP_ID);
++	if (chip_id < 0)
++		return dev_err_probe(&client->dev, chip_id,
++				     "cannot read chip id\n");
++
++	ret = i2c_smbus_write_byte_data(client, MC34X3_REG_MODE,
++					MC34X3_MODE_WAKE);
++	if (ret < 0)
++		return dev_err_probe(&client->dev, ret,
++				     "cannot enter wake mode\n");
++
++	msleep(20);
++	{
++		u8 buf[6];
++
++		ret = i2c_smbus_read_i2c_block_data(client, MC34X3_REG_DATA,
++						    sizeof(buf), buf);
++		if (ret == sizeof(buf))
++			dev_info(&client->dev, "x=%d y=%d z=%d\n",
++				 (s16)(buf[0] | (buf[1] << 8)),
++				 (s16)(buf[2] | (buf[3] << 8)),
++				 (s16)(buf[4] | (buf[5] << 8)));
++	}
++
++	indio_dev->name = "mc34x3";
++	indio_dev->info = &mc34x3_info;
++	indio_dev->modes = INDIO_DIRECT_MODE;
++	indio_dev->channels = mc34x3_channels;
++	indio_dev->num_channels = ARRAY_SIZE(mc34x3_channels);
++
++	ret = devm_iio_device_register(&client->dev, indio_dev);
++	if (ret)
++		return ret;
++
++	dev_info(&client->dev, "MC34x3 accelerometer, chip id 0x%02x\n",
++		 chip_id);
++
++	return 0;
++}
++
++static void mc34x3_remove(struct i2c_client *client)
++{
++	i2c_smbus_write_byte_data(client, MC34X3_REG_MODE,
++				  MC34X3_MODE_STANDBY);
++}
++
++static const struct of_device_id mc34x3_of_match[] = {
++	{ .compatible = "memsic,mc34x3" },
++	{ .compatible = "mcube,mc34x3" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mc34x3_of_match);
++
++static const struct i2c_device_id mc34x3_id[] = {
++	{ "mc34x3", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, mc34x3_id);
++
++static struct i2c_driver mc34x3_driver = {
++	.driver = {
++		.name = "mc34x3",
++		.of_match_table = mc34x3_of_match,
++	},
++	.probe = mc34x3_probe,
++	.remove = mc34x3_remove,
++	.id_table = mc34x3_id,
++};
++module_i2c_driver(mc34x3_driver);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("MEMSIC MC34x3 3-axis accelerometer");
+diff --git a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
+index cc2558630..356089bad 100644
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -993,3 +993,10 @@ config INPUT_STPMIC1_ONKEY
+ 	  module will be called stpmic1_onkey.
+ 
+ endif
++config INPUT_MT6357_VIBRATOR
++	tristate "MediaTek MT6357 PMIC vibrator"
++	depends on INPUT
++	help
++	  Say yes here to drive the MT6357 VIBR LDO as a force-feedback
++	  vibrator.
++
+diff --git a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
+index f5ebfa9d9..e4e09f7cf 100644
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -95,3 +95,4 @@ obj-$(CONFIG_INPUT_WM831X_ON)		+= wm831x-on.o
+ obj-$(CONFIG_INPUT_XEN_KBDDEV_FRONTEND)	+= xen-kbdfront.o
+ obj-$(CONFIG_INPUT_YEALINK)		+= yealink.o
+ obj-$(CONFIG_INPUT_IDEAPAD_SLIDEBAR)	+= ideapad_slidebar.o
++obj-$(CONFIG_INPUT_MT6357_VIBRATOR) += mt6357-vibrator.o
+diff --git a/drivers/input/misc/mt6357-vibrator.c b/drivers/input/misc/mt6357-vibrator.c
+new file mode 100644
+index 000000000..dc1404bd8
+--- /dev/null
++++ b/drivers/input/misc/mt6357-vibrator.c
+@@ -0,0 +1,187 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6357 PMIC vibrator, driven through the PMIC-wrapper regmap.
++ *
++ * The motor is powered by the PMIC VIBR LDO:
++ *   - 0x1b08 (LDO_VIBR_CON0) bit 0       : LDO enable
++ *   - 0x1c2c (VIBR_ANA_CON0) bits 11:8   : voltage selector
++ *                                          11 = 3.0 V
++ *
++ * The input FF playback callback can run under the input spinlock, so it only
++ * schedules work; the regmap accesses happen in process context.
++ */
++
++#include <linux/input.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/workqueue.h>
++
++#define MT6357_LDO_VIBR_CON0	0x1b08
++#define MT6357_VIBR_ANA_CON0	0x1c2c
++#define MT6357_VIBR_EN		BIT(0)
++#define MT6357_VIBR_VSEL_MASK	GENMASK(11, 8)
++#define MT6357_VIBR_VSEL_3V0	(11 << 8)
++
++struct mt6357_vibra {
++	struct regmap *regmap;
++	struct input_dev *input;
++	struct work_struct enable_work;
++	struct work_struct disable_work;
++	struct delayed_work stop_work;
++	unsigned int duration_ms;
++	bool enabled;
++};
++
++static void mt6357_vibra_disable(struct mt6357_vibra *v)
++{
++	if (!v->enabled)
++		return;
++
++	regmap_update_bits(v->regmap, MT6357_LDO_VIBR_CON0,
++			   MT6357_VIBR_EN, 0);
++	v->enabled = false;
++}
++
++static void mt6357_vibra_stop_work(struct work_struct *work)
++{
++	struct mt6357_vibra *v = container_of(work, struct mt6357_vibra,
++					      stop_work.work);
++
++	mt6357_vibra_disable(v);
++}
++
++static void mt6357_vibra_disable_work(struct work_struct *work)
++{
++	struct mt6357_vibra *v = container_of(work, struct mt6357_vibra,
++					      disable_work);
++
++	cancel_delayed_work_sync(&v->stop_work);
++	mt6357_vibra_disable(v);
++}
++
++static void mt6357_vibra_enable_work(struct work_struct *work)
++{
++	struct mt6357_vibra *v = container_of(work, struct mt6357_vibra,
++					      enable_work);
++	unsigned int duration = v->duration_ms ?: 1000;
++	int ret;
++
++	if (!v->enabled) {
++		ret = regmap_update_bits(v->regmap, MT6357_VIBR_ANA_CON0,
++					 MT6357_VIBR_VSEL_MASK,
++					 MT6357_VIBR_VSEL_3V0);
++		if (ret)
++			return;
++
++		ret = regmap_update_bits(v->regmap, MT6357_LDO_VIBR_CON0,
++					 MT6357_VIBR_EN, MT6357_VIBR_EN);
++		if (ret)
++			return;
++		v->enabled = true;
++	}
++
++	schedule_delayed_work(&v->stop_work, msecs_to_jiffies(duration));
++}
++
++static int mt6357_vibra_upload(struct input_dev *dev,
++			       struct ff_effect *effect,
++			       struct ff_effect *old)
++{
++	return 0;
++}
++
++static int mt6357_vibra_play(struct input_dev *dev, int effect_id, int value)
++{
++	struct mt6357_vibra *v = input_get_drvdata(dev);
++	struct ff_effect *effect;
++
++	if (effect_id < 0 || effect_id >= dev->ff->max_effects)
++		return -EINVAL;
++
++	effect = &dev->ff->effects[effect_id];
++	if (effect->type != FF_RUMBLE)
++		return -EINVAL;
++
++	if (value > 0) {
++		v->duration_ms = effect->replay.length;
++		schedule_work(&v->enable_work);
++	} else {
++		schedule_work(&v->disable_work);
++	}
++
++	return 0;
++}
++
++static int mt6357_vibra_probe(struct platform_device *pdev)
++{
++	struct mt6357_vibra *v;
++	struct input_dev *input;
++	int ret;
++
++	v = devm_kzalloc(&pdev->dev, sizeof(*v), GFP_KERNEL);
++	if (!v)
++		return -ENOMEM;
++
++	v->regmap = dev_get_regmap(pdev->dev.parent, NULL);
++	if (!v->regmap)
++		return -EPROBE_DEFER;
++
++	INIT_WORK(&v->enable_work, mt6357_vibra_enable_work);
++	INIT_WORK(&v->disable_work, mt6357_vibra_disable_work);
++	INIT_DELAYED_WORK(&v->stop_work, mt6357_vibra_stop_work);
++
++	input = devm_input_allocate_device(&pdev->dev);
++	if (!input)
++		return -ENOMEM;
++
++	input->name = "mt6357-vibrator";
++	input->phys = "mt6357-vibrator/input0";
++	input_set_drvdata(input, v);
++	input_set_capability(input, EV_FF, FF_RUMBLE);
++
++	ret = input_ff_create(input, 1);
++	if (ret)
++		return ret;
++	input->ff->upload = mt6357_vibra_upload;
++	input->ff->playback = mt6357_vibra_play;
++
++	ret = input_register_device(input);
++	if (ret)
++		return ret;
++
++	v->input = input;
++	platform_set_drvdata(pdev, v);
++
++	return 0;
++}
++
++static void mt6357_vibra_remove(struct platform_device *pdev)
++{
++	struct mt6357_vibra *v = platform_get_drvdata(pdev);
++
++	cancel_work_sync(&v->enable_work);
++	cancel_work_sync(&v->disable_work);
++	cancel_delayed_work_sync(&v->stop_work);
++	mt6357_vibra_disable(v);
++}
++
++static const struct of_device_id mt6357_vibra_of_match[] = {
++	{ .compatible = "mediatek,mt6357-vibr" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6357_vibra_of_match);
++
++static struct platform_driver mt6357_vibra_driver = {
++	.probe = mt6357_vibra_probe,
++	.remove = mt6357_vibra_remove,
++	.driver = {
++		.name = "mt6357-vibr",
++		.of_match_table = mt6357_vibra_of_match,
++	},
++};
++module_platform_driver(mt6357_vibra_driver);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("MediaTek MT6357 PMIC vibrator");
 diff --git a/drivers/mmc/host/mtk-sd.c b/drivers/mmc/host/mtk-sd.c
 index 69717efef..fdbd60e7e 100644
 --- a/drivers/mmc/host/mtk-sd.c
@@ -676,6 +1125,54 @@ index 69717efef..fdbd60e7e 100644
  		enable_irq(host->irq);
  	}
  
+diff --git a/drivers/soc/mediatek/mtk-pmic-wrap.c b/drivers/soc/mediatek/mtk-pmic-wrap.c
+index 0bcd85826..7aa570b06 100644
+--- a/drivers/soc/mediatek/mtk-pmic-wrap.c
++++ b/drivers/soc/mediatek/mtk-pmic-wrap.c
+@@ -2289,6 +2289,17 @@ static const struct pmic_wrapper_type pwrap_mt6765 = {
+ 	.init_soc_specific = NULL,
+ };
+ 
++static const struct pmic_wrapper_type pwrap_mt6739 = {
++	.regs = mt6765_regs,
++	.type = PWRAP_MT6765,
++	.arb_en_all = 0x3fd35,
++	.int_en_all = 0xffffffff,
++	.spi_w = PWRAP_MAN_CMD_SPI_WRITE,
++	.wdt_src = PWRAP_WDT_SRC_MASK_ALL,
++	.caps = 0,
++	.init_reg_clock = pwrap_common_init_reg_clock,
++};
++
+ static const struct pmic_wrapper_type pwrap_mt6779 = {
+ 	.regs = mt6779_regs,
+ 	.type = PWRAP_MT6779,
+@@ -2446,6 +2457,7 @@ static const struct pmic_wrapper_type pwrap_mt8186 = {
+ 
+ static const struct of_device_id of_pwrap_match_tbl[] = {
+ 	{ .compatible = "mediatek,mt2701-pwrap", .data = &pwrap_mt2701 },
++	{ .compatible = "mediatek,mt6739-pwrap", .data = &pwrap_mt6739 },
+ 	{ .compatible = "mediatek,mt6765-pwrap", .data = &pwrap_mt6765 },
+ 	{ .compatible = "mediatek,mt6779-pwrap", .data = &pwrap_mt6779 },
+ 	{ .compatible = "mediatek,mt6795-pwrap", .data = &pwrap_mt6795 },
+@@ -2470,10 +2482,15 @@ static int pwrap_probe(struct platform_device *pdev)
+ 	struct pmic_wrapper *wrp;
+ 	struct clk_bulk_data *clk;
+ 	struct device_node *np = pdev->dev.of_node;
++	struct device_node *child;
+ 	const struct of_device_id *of_slave_id = NULL;
+ 
+-	if (np->child)
+-		of_slave_id = of_match_node(of_slave_match_tbl, np->child);
++	for_each_child_of_node(np, child) {
++		of_slave_id = of_match_node(of_slave_match_tbl, child);
++		if (of_slave_id)
++			break;
++	}
++	of_node_put(child);
+ 
+ 	if (!of_slave_id) {
+ 		dev_dbg(&pdev->dev, "slave pmic should be defined in dts\n");
 diff --git a/drivers/tty/serial/Makefile b/drivers/tty/serial/Makefile
 index a2ccbc508..f91e07a53 100644
 --- a/drivers/tty/serial/Makefile

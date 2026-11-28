@@ -17,6 +17,9 @@
 /plugin/;
 
 / {
+	#address-cells = <2>;
+	#size-cells = <2>;
+
 	fragment@0 {
 		target = <&msdc0>;
 		__overlay__ {
@@ -56,6 +59,85 @@
 				clock-frequency = <384000000>;
 				clock-output-names = "msdc50_0_sel";
 			};
+
+			clk_i2c_sel: clk_i2c_sel {
+				compatible = "fixed-clock";
+				#clock-cells = <0>;
+				clock-frequency = <62400000>;
+				clock-output-names = "i2c_sel";
+			};
 		};
+	};
+
+	fragment@3 {
+		target = <&i2c1>;
+		__overlay__ {
+			clock-frequency = <100000>;
+			clocks = <&clk_i2c_sel>, <&clk_i2c_sel>;
+			clock-names = "main", "dma";
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			accel@4c {
+				compatible = "memsic,mc34x3";
+				reg = <0x4c>;
+			};
+		};
+	};
+
+	fragment@4 {
+		target-path = "/";
+		__overlay__ {
+			clk26m_v: clk26m_v {
+				compatible = "fixed-clock";
+				#clock-cells = <0>;
+				clock-frequency = <26000000>;
+				clock-output-names = "clk26m_v";
+			};
+
+			pwrap_main: pwrap-main@1000d000 {
+				compatible = "mediatek,mt6739-pwrap";
+				reg = <0 0x1000d000 0 0x1000>;
+				reg-names = "pwrap";
+				interrupt-parent = <&gic>;
+				interrupts = <0 0xc0 4>;
+				clocks = <&clk26m_v>;
+				clock-names = "spi";
+
+				pmic {
+					compatible = "mediatek,mt6357";
+					status = "disabled";
+				};
+
+				vibr {
+					compatible = "mediatek,mt6357-vibr";
+				};
+			};
+		};
+	};
+
+	fragment@5 {
+		target = <&i2c0>;
+		__overlay__ { status = "disabled"; };
+	};
+
+	fragment@6 {
+		target = <&i2c2>;
+		__overlay__ { status = "disabled"; };
+	};
+
+	fragment@7 {
+		target = <&i2c3>;
+		__overlay__ { status = "disabled"; };
+	};
+
+	fragment@8 {
+		target = <&i2c4>;
+		__overlay__ { status = "disabled"; };
+	};
+
+	fragment@9 {
+		target = <&i2c5>;
+		__overlay__ { status = "disabled"; };
 	};
 };

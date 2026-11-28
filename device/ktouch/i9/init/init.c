@@ -33,8 +33,25 @@ int main(void)
 	mount("sysfs", "/sys", "sysfs", 0, NULL);
 
 	kmsg("gkiw: userspace init reached on MT6739\n");
-	kmsg("gkiw: waiting for the 2ndstage watchdog\n");
+	kmsg("gkiw: starting vibtest\n");
 
+	if (fork() == 0) {
+		int fd;
+
+		sleep(2);
+		fd = open("/dev/kmsg", O_WRONLY);
+		if (fd >= 0) {
+			write(fd, "gkiw: vibtest child running\n", 28);
+			dup2(fd, STDOUT_FILENO);
+			dup2(fd, STDERR_FILENO);
+			close(fd);
+		}
+		execl("/gkiw-vibtest", "gkiw-vibtest", NULL);
+		write(STDERR_FILENO, "gkiw: vibtest exec failed\n", 26);
+		_exit(127);
+	}
+
+	kmsg("gkiw: waiting for the 2ndstage watchdog\n");
 	for (;;)
 		sleep(3600);
 }

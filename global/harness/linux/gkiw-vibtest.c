@@ -20,6 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <signal.h>
 #include <sys/wait.h>
 
 struct stats {
@@ -205,6 +206,9 @@ int main(int argc, char **argv)
 	pid_t pid;
 	int i;
 
+	setvbuf(stdout, NULL, _IONBF, 0);
+	setvbuf(stderr, NULL, _IONBF, 0);
+
 	if (find_accel(dir, sizeof(dir))) {
 		fprintf(stderr, "no accelerometer found\n");
 		return 1;
@@ -217,20 +221,26 @@ int main(int argc, char **argv)
 
 	pid = fork();
 	if (pid == 0) {
-		int devnull = open("/dev/null", O_WRONLY);
-
-		if (devnull >= 0) {
-			dup2(devnull, STDOUT_FILENO);
-			close(devnull);
-		}
 		execl("/bin/gkiw-vib", "gkiw-vib", "3", NULL);
 		_exit(127);
 	}
 
 	printf("sampling while vibrating...\n");
 	sample(dir, 3000, &vib);
-	if (pid > 0)
-		waitpid(pid, NULL, 0);
+	if (pid > 0) {
+		int status, i;
+
+		for (i = 0; i < 50; i++) {
+			if (waitpid(pid, &status, WNOHANG) == pid)
+				break;
+			usleep(100000);
+		}
+		if (i == 50) {
+			printf("vibrator process did not exit, killing\n");
+			kill(pid, SIGKILL);
+			waitpid(pid, &status, 0);
+		}
+	}
 
 	print_stats("idle", &idle);
 	print_stats("vibrating", &vib);
