@@ -25,6 +25,20 @@ def fastboot(args, serial=None):
     return subprocess.run(cmd, text=True, capture_output=True)
 
 
+def fastboot_getvar(name, serial=None):
+    """Read one getvar from the device, or None if it is unavailable."""
+    proc = fastboot(["getvar", name], serial)
+    output = proc.stdout + proc.stderr
+    pattern = re.compile(
+        r"^(?:\(bootloader\)\s*)?" + re.escape(name) + r":\s*(\S+)"
+    )
+    for line in output.splitlines():
+        match = pattern.match(line.strip())
+        if match:
+            return match.group(1)
+    return None
+
+
 def cmd_boot(args):
     proc = fastboot(["boot", args.image], args.serial)
     sys.stdout.write(proc.stdout)
@@ -118,28 +132,50 @@ def cmd_pstore_display(args):
 
 
 def cmd_log(args):
-    addr = int(args.addr, 0)
-    size = int(args.size, 0)
-    try:
-        data = fetch_region(addr, size, args.serial)
-    except RuntimeError as err:
-        print(err, file=sys.stderr)
-        return 1
+    size = int(args.size, 0) if args.size else None
 
-    slot_size = size // 2
-    slots = [data[:slot_size], data[slot_size:slot_size * 2]]
-    order = [1, 0] if args.current else [0, 1]
-    for index in order:
-        parsed = parse_log_slot(slots[index])
-        if not parsed:
+    if args.addr:
+        addrs = [int(args.addr, 0)]
+    else:
+        # Prefer the address the bootloader advertised as a fastboot env.
+        addrs = []
+        dev_addr = fastboot_getvar("gkiw-log-addr", args.serial)
+        dev_size = fastboot_getvar("gkiw-log-size", args.serial)
+        if dev_addr:
+            addrs.append(int(dev_addr, 0))
+        if dev_size and size is None:
+            size = int(dev_size, 0)
+        # Fallbacks for second stages that do not export the variables yet.
+        for alt in (0x1c100000, 0x5c100000):
+            if alt not in addrs:
+                addrs.append(alt)
+
+    if size is None:
+        size = 0x20000
+
+    last_slots = None
+    for addr in addrs:
+        try:
+            data = fetch_region(addr, size, args.serial)
+        except RuntimeError:
             continue
-        seq, text = parsed
-        label = "current" if index else "previous"
-        print(f"--- {label} 2ndstage log (seq {seq}) ---", file=sys.stderr)
-        sys.stdout.buffer.write(text)
-        if text and not text.endswith(b"\n"):
-            sys.stdout.buffer.write(b"\n")
-        return 0
+
+        slot_size = size // 2
+        slots = [data[:slot_size], data[slot_size:slot_size * 2]]
+        last_slots = slots
+        order = [1, 0] if args.current else [0, 1]
+        for index in order:
+            parsed = parse_log_slot(slots[index])
+            if not parsed:
+                continue
+            seq, text = parsed
+            label = "current" if index else "previous"
+            print(f"--- {label} 2ndstage log (seq {seq}) at {addr:#x} ---",
+                  file=sys.stderr)
+            sys.stdout.buffer.write(text)
+            if text and not text.endswith(b"\n"):
+                sys.stdout.buffer.write(b"\n")
+            return 0
 
     def diag(slot):
         if len(slot) < 24:
@@ -147,10 +183,14 @@ def cmd_log(args):
         magic, head, used, cap, seq, _ = struct.unpack_from("<IIIIII", slot, 0)
         return f"magic={magic:#x} head={head} used={used} size={cap} seq={seq}"
 
-    print(
-        f"no 2ndstage log found; slot0 {diag(slots[0])}; slot1 {diag(slots[1])}",
-        file=sys.stderr,
-    )
+    if last_slots:
+        print(
+            f"no 2ndstage log found; slot0 {diag(last_slots[0])}; "
+            f"slot1 {diag(last_slots[1])}",
+            file=sys.stderr,
+        )
+    else:
+        print("no 2ndstage log found at any known address", file=sys.stderr)
     return 1
 
 
@@ -180,13 +220,13 @@ def main():
     log = sub.add_parser("log", help="parse the persistent 2ndstage console log")
     log.add_argument(
         "--addr",
-        default=os.environ.get("GKIW_LOG_ADDR", "0x1c100000"),
-        help="2ndstage log address",
+        default=os.environ.get("GKIW_LOG_ADDR"),
+        help="2ndstage log address (default: ask the device, then probe)",
     )
     log.add_argument(
         "--size",
-        default=os.environ.get("GKIW_LOG_SIZE", "0x20000"),
-        help="2ndstage log size (two slots)",
+        default=os.environ.get("GKIW_LOG_SIZE"),
+        help="2ndstage log size, two slots (default: ask the device)",
     )
     log.add_argument(
         "--current",

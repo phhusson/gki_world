@@ -1,0 +1,138 @@
+diff --git a/drivers/fastboot/fb_command.c b/drivers/fastboot/fb_command.c
+index c8d6249d..f574491d 100644
+--- a/drivers/fastboot/fb_command.c
++++ b/drivers/fastboot/fb_command.c
+@@ -59,6 +59,8 @@ static void oem_partconf(char *, char *);
+ static void oem_bootbus(char *, char *);
+ static void oem_console(char *, char *);
+ static void oem_board(char *, char *);
++static void oem_uboot_cmd(char *, char *);
++static void oem_uboot_cmd_next(char *);
+ #if CONFIG_IS_ENABLED(FASTBOOT_CMD_OEM_PSTORE)
+ static void oem_pstore(char *, char *);
+ static void oem_pstore_next(char *response);
+@@ -203,6 +205,10 @@ static const struct fastboot_command commands[FASTBOOT_COMMAND_COUNT] = {
+ 		.command = "oem board",
+ 		.dispatch = CONFIG_IS_ENABLED(FASTBOOT_OEM_BOARD, (oem_board), (NULL))
+ 	},
++	[FASTBOOT_COMMAND_OEM_UBOOT_CMD] = {
++		.command = "oem uboot-cmd",
++		.dispatch = oem_uboot_cmd
++	},
+ 	[FASTBOOT_COMMAND_OEM_PSTORE] = {
+ 		.command = "oem pstore",
+ 		.dispatch = CONFIG_IS_ENABLED(FASTBOOT_CMD_OEM_PSTORE, (oem_pstore), (NULL))
+@@ -299,6 +305,10 @@ void fastboot_multiresponse(int cmd, char *response)
+ 	case FASTBOOT_COMMAND_GETVAR:
+ 		fastboot_getvar_all(response);
+ 		break;
++
++	case FASTBOOT_COMMAND_OEM_UBOOT_CMD:
++		oem_uboot_cmd_next(response);
++		break;
+ 	case FASTBOOT_COMMAND_OEM_CONSOLE:
+ 		if (CONFIG_IS_ENABLED(FASTBOOT_CMD_OEM_CONSOLE)) {
+ 			char buf[FASTBOOT_RESPONSE_LEN] = { 0 };
+@@ -801,6 +811,90 @@ static void __maybe_unused oem_board(char *cmd_parameter, char *response)
+ 	fastboot_oem_board(cmd_parameter, (void *)fastboot_buf_addr, image_size, response);
+ }
+ 
++/*
++ * Run an arbitrary U-Boot command and return its console output.  This is a
++ * gki_world-wide diagnostic, independent of the board layer.  Console
++ * recording is already used by the pstore display, so reuse it instead of
++ * hooking the console path.  The output is streamed back as INFO lines
++ * because the fastboot client does not print the OKAY reason for OEM
++ * commands.
++ */
++#define UBOOT_CMD_OUT_SIZE	1024
++#define UBOOT_CMD_CHUNK		48
++
++static char uboot_cmd_out[UBOOT_CMD_OUT_SIZE];
++static size_t uboot_cmd_len;
++static size_t uboot_cmd_off;
++static bool uboot_cmd_active;
++
++static void oem_uboot_cmd(char *cmd_parameter, char *response)
++{
++	char cmd[160];
++	char line[128];
++	size_t len = 0;
++	int n, i;
++
++	if (!cmd_parameter || !*cmd_parameter) {
++		fastboot_fail("missing command", response);
++		return;
++	}
++
++	/* run_command() mutates its argument; the fastboot buffer is shared. */
++	snprintf(cmd, sizeof(cmd), "%s", cmd_parameter);
++
++	console_record_reset();
++	run_command(cmd, 0);
++
++	uboot_cmd_out[0] = '\0';
++	while (!console_record_isempty()) {
++		n = console_record_readline(line, sizeof(line));
++		if (n <= 0)
++			break;
++		while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
++			line[--n] = '\0';
++		if (!n)
++			continue;
++		if (len && len + 1 < sizeof(uboot_cmd_out))
++			uboot_cmd_out[len++] = '|';
++		for (i = 0; i < n && len + 1 < sizeof(uboot_cmd_out); i++) {
++			unsigned char c = line[i];
++
++			uboot_cmd_out[len++] = (c >= 0x20 && c < 0x7f) ? c : '.';
++		}
++		uboot_cmd_out[len] = '\0';
++	}
++	if (!len)
++		strcpy(uboot_cmd_out, "ok");
++
++	uboot_cmd_len = strlen(uboot_cmd_out);
++	uboot_cmd_off = 0;
++	uboot_cmd_active = true;
++	fastboot_response(FASTBOOT_MULTIRESPONSE_START, response, NULL);
++}
++
++static void oem_uboot_cmd_next(char *response)
++{
++	size_t n;
++
++	if (!uboot_cmd_active) {
++		fastboot_fail("no uboot command", response);
++		return;
++	}
++
++	n = uboot_cmd_len - uboot_cmd_off;
++	if (!n) {
++		uboot_cmd_active = false;
++		fastboot_okay(NULL, response);
++		return;
++	}
++	if (n > UBOOT_CMD_CHUNK)
++		n = UBOOT_CMD_CHUNK;
++
++	fastboot_response("INFO", response, "%.*s", (int)n,
++			  uboot_cmd_out + uboot_cmd_off);
++	uboot_cmd_off += n;
++}
++
+ #if CONFIG_IS_ENABLED(FASTBOOT_CMD_OEM_PSTORE)
+ #define GKIW_PSTORE_CHUNK	24
+ 
+diff --git a/include/fastboot.h b/include/fastboot.h
+index cf403478..90c1d584 100644
+--- a/include/fastboot.h
++++ b/include/fastboot.h
+@@ -51,6 +51,7 @@ enum {
+ 	FASTBOOT_COMMAND_OEM_RUN,
+ 	FASTBOOT_COMMAND_OEM_CONSOLE,
+ 	FASTBOOT_COMMAND_OEM_BOARD,
++	FASTBOOT_COMMAND_OEM_UBOOT_CMD,
+ 	FASTBOOT_COMMAND_OEM_PSTORE,
+ 	FASTBOOT_COMMAND_OEM_PSTORE_DISPLAY,
+ 	FASTBOOT_COMMAND_OEM_PSTORE_DISPLAY_CONSOLE,

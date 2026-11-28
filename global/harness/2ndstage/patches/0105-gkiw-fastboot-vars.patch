@@ -1,0 +1,131 @@
+diff --git a/drivers/fastboot/fb_getvar.c b/drivers/fastboot/fb_getvar.c
+index a85e1b09..22837e06 100644
+--- a/drivers/fastboot/fb_getvar.c
++++ b/drivers/fastboot/fb_getvar.c
+@@ -16,6 +16,22 @@
+ #include <vsprintf.h>
+ #include <linux/printk.h>
+ 
++/*
++ * Optional board-provided values.  The MT6739 second stage implements these
++ * from the RT9466 charger ADC; other boards leave the weak version.
++ */
++__weak int gkiw_fastboot_battery(const char *name, char *value, int len)
++{
++	return -ENODEV;
++}
++
++static void getvar_battery_voltage(char *var_parameter, char *response);
++static void getvar_battery_current(char *var_parameter, char *response);
++static void getvar_battery_current_sign(char *var_parameter, char *response);
++static void getvar_charger_online(char *var_parameter, char *response);
++static void getvar_gkiw_log_addr(char *var_parameter, char *response);
++static void getvar_gkiw_log_size(char *var_parameter, char *response);
++
+ static void getvar_version(char *var_parameter, char *response);
+ static void getvar_version_bootloader(char *var_parameter, char *response);
+ static void getvar_downloadsize(char *var_parameter, char *response);
+@@ -97,6 +113,30 @@ static const struct {
+ 		.dispatch = getvar_unlocked,
+ 		.list = true
+ #endif
++	}, {
++		.variable = "battery-voltage",
++		.dispatch = getvar_battery_voltage,
++		.list = true
++	}, {
++		.variable = "battery-current",
++		.dispatch = getvar_battery_current,
++		.list = true
++	}, {
++		.variable = "charger-online",
++		.dispatch = getvar_charger_online,
++		.list = true
++	}, {
++		.variable = "battery-current-sign",
++		.dispatch = getvar_battery_current_sign,
++		.list = true
++	}, {
++		.variable = "gkiw-log-addr",
++		.dispatch = getvar_gkiw_log_addr,
++		.list = true
++	}, {
++		.variable = "gkiw-log-size",
++		.dispatch = getvar_gkiw_log_size,
++		.list = true
+ 	}, {
+ 		.variable = "is-userspace",
+ 		.dispatch = getvar_is_userspace,
+@@ -104,6 +144,72 @@ static const struct {
+ 	}
+ };
+ 
++static void getvar_battery_voltage(char *var_parameter, char *response)
++{
++	char value[48];
++
++	if (gkiw_fastboot_battery("battery-voltage", value, sizeof(value)))
++		fastboot_okay("unavailable", response);
++	else
++		fastboot_okay(value, response);
++}
++
++static void getvar_battery_current(char *var_parameter, char *response)
++{
++	char value[48];
++
++	if (gkiw_fastboot_battery("battery-current", value, sizeof(value)))
++		fastboot_okay("unavailable", response);
++	else
++		fastboot_okay(value, response);
++}
++
++static void getvar_charger_online(char *var_parameter, char *response)
++{
++	char value[48];
++
++	if (gkiw_fastboot_battery("charger-online", value, sizeof(value)))
++		fastboot_okay("unavailable", response);
++	else
++		fastboot_okay(value, response);
++}
++
++static void getvar_battery_current_sign(char *var_parameter, char *response)
++{
++	char value[48];
++
++	if (gkiw_fastboot_battery("battery-current-sign", value, sizeof(value)))
++		fastboot_okay("unavailable", response);
++	else
++		fastboot_okay(value, response);
++}
++
++static void getvar_gkiw_log_addr(char *var_parameter, char *response)
++{
++#ifdef CONFIG_GKIW_LOG_ADDR
++	char value[32];
++
++	snprintf(value, sizeof(value), "0x%lx",
++		 (unsigned long)CONFIG_GKIW_LOG_ADDR);
++	fastboot_okay(value, response);
++#else
++	fastboot_okay("unavailable", response);
++#endif
++}
++
++static void getvar_gkiw_log_size(char *var_parameter, char *response)
++{
++#ifdef CONFIG_GKIW_LOG_SIZE
++	char value[32];
++
++	snprintf(value, sizeof(value), "0x%lx",
++		 (unsigned long)CONFIG_GKIW_LOG_SIZE);
++	fastboot_okay(value, response);
++#else
++	fastboot_okay("unavailable", response);
++#endif
++}
++
+ /**
+  * Get partition number and size for any storage type.
+  *
