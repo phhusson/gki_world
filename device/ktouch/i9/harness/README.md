@@ -68,11 +68,13 @@ as its first charger write after power-up, then sets a 500 mA input limit,
 4.34 V termination and clears high-Z mode.  `battery-voltage`,
 `charger-online` and `battery-current-sign` are available over fastboot.
 
-VBUS must actually reach the phone.  A USB-C to USB-C cable only gets VBUS
-after CC negotiation, and the Type-C CC controller (FUSB300) is not brought
-up by U-Boot yet, so C-to-C does not charge.  A USB-A to USB-C cable (VBUS
-always present) or a wall charger works, and the HL7005 then reports
-`STAT=01` (charging) and `VUSB_VALID=1`.
+VBUS must actually reach the phone.  The stock kernel has no Type-C CC
+driver (`CONFIG_TCPC_CLASS` is not set and there is no FUSB300/TCPCI
+driver), so CC handling is hardware-only.  A USB-C to USB-C cable only
+works when the cable and host provide CC and the host then applies VBUS;
+a USB-A to USB-C cable (VBUS always present) or a wall charger is
+reliable.  With VBUS present the HL7005 reports `STAT=01` (charging) and
+`VUSB_VALID=1`.
 
 ## Memory map
 
