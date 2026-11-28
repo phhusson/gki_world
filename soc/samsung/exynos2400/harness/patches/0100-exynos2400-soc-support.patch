@@ -1,0 +1,301 @@
+diff --git a/arch/arm/mach-exynos/Kconfig b/arch/arm/mach-exynos/Kconfig
+index b084b728..85995140 100644
+--- a/arch/arm/mach-exynos/Kconfig
++++ b/arch/arm/mach-exynos/Kconfig
+@@ -2,7 +2,7 @@ if ARCH_EXYNOS
+ 
+ config BOARD_COMMON
+ 	def_bool y
+-	depends on !TARGET_SMDKV310 && !TARGET_ARNDALE && !TARGET_EXYNOS_MOBILE && !TARGET_E850_96
++	depends on !TARGET_SMDKV310 && !TARGET_ARNDALE && !TARGET_EXYNOS_MOBILE && !TARGET_E850_96 && !TARGET_E1S
+ 
+ config SPI_BOOTING
+ 	bool
+@@ -249,6 +249,11 @@ config TARGET_E850_96
+ 	imply DM_RNG
+ 	imply RNG_EXYNOS
+ 
++config TARGET_E1S
++	bool "Samsung Galaxy S24 (SM-S921B, Exynos 2400)"
++	select ARM64
++	select OF_CONTROL
++
+ endchoice
+ endif
+ 
+@@ -285,6 +290,7 @@ source "board/samsung/smdk5420/Kconfig"
+ source "board/samsung/espresso7420/Kconfig"
+ source "board/samsung/axy17lte/Kconfig"
+ source "board/samsung/e850-96/Kconfig"
++source "board/samsung/e1s/Kconfig"
+ source "board/samsung/exynos-mobile/Kconfig"
+ 
+ endif
+diff --git a/arch/arm/mach-exynos/mmu-arm64.c b/arch/arm/mach-exynos/mmu-arm64.c
+index fdaacc70..08b57b77 100644
+--- a/arch/arm/mach-exynos/mmu-arm64.c
++++ b/arch/arm/mach-exynos/mmu-arm64.c
+@@ -136,4 +136,29 @@ static struct mm_region exynos850_mem_map[] = {
+ 
+ struct mm_region *mem_map = exynos850_mem_map;
+ 
++#elif IS_ENABLED(CONFIG_EXYNOS2400)
++
++static struct mm_region exynos2400_mem_map[] = {
++	{
++		/* Peripheral block (UART, watchdog, USB, PMU, GIC) */
++		.virt = 0x10000000UL,
++		.phys = 0x10000000UL,
++		.size = SZ_256M,
++		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
++			 PTE_BLOCK_NON_SHARE |
++			 PTE_BLOCK_PXN | PTE_BLOCK_UXN,
++	}, {
++		/* 512 MiB development window */
++		.virt = 0x80000000UL,
++		.phys = 0x80000000UL,
++		.size = SZ_512M,
++		.attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL) |
++			 PTE_BLOCK_INNER_SHARE,
++	}, {
++		/* List terminator */
++	}
++};
++
++struct mm_region *mem_map = exynos2400_mem_map;
++
+ #endif
+diff --git a/arch/arm/mach-exynos/soc.c b/arch/arm/mach-exynos/soc.c
+index be18f181..4030b3a4 100644
+--- a/arch/arm/mach-exynos/soc.c
++++ b/arch/arm/mach-exynos/soc.c
+@@ -9,6 +9,7 @@
+ #include <asm/io.h>
+ #include <asm/system.h>
+ #include <asm/arch/cpu.h>
++#include <linux/delay.h>
+ 
+ #ifdef CONFIG_TARGET_ESPRESSO7420
+ /*
+@@ -25,6 +26,14 @@ void reset_cpu(void)
+ {
+ #ifdef CONFIG_CPU_V7A
+ 	writel(0x1, samsung_get_base_swreset());
++#elif IS_ENABLED(CONFIG_EXYNOS2400)
++	/*
++	 * Exynos 2400 PMU reboot register.  The stock first stage owns the
++	 * SMC/PSCI path, so poke the PMU directly like the vendor kernel's
++	 * exynos-reboot driver does.
++	 */
++	writel(0x2, 0x12860000 + 0x3c00);
++	mdelay(1000);
+ #endif
+ }
+ #endif
+diff --git a/drivers/serial/serial_s5p.c b/drivers/serial/serial_s5p.c
+index d46a8861..3a0d6720 100644
+--- a/drivers/serial/serial_s5p.c
++++ b/drivers/serial/serial_s5p.c
+@@ -132,6 +132,13 @@ int s5p_serial_setbrg(struct udevice *dev, int baudrate)
+ 	if (ret < 0)
+ 		return ret;
+ 	uclk = clk_get_rate(&clk);
++#elif IS_ENABLED(CONFIG_EXYNOS2400)
++	/*
++	 * The Samsung first stage has already set the USI mux and the UART
++	 * source clock.  There is no clock driver for Exynos 2400 in U-Boot,
++	 * so take the rate from the devicetree instead of programming CMU.
++	 */
++	uclk = dev_read_u32_default(dev, "clock-frequency", 200000000);
+ #else
+ 	uclk = get_uart_clk(plat->port_id);
+ #endif
+diff --git a/drivers/usb/dwc3/dwc3-generic.c b/drivers/usb/dwc3/dwc3-generic.c
+index 2406f844..de9e878b 100644
+--- a/drivers/usb/dwc3/dwc3-generic.c
++++ b/drivers/usb/dwc3/dwc3-generic.c
+@@ -762,6 +762,7 @@ static const struct udevice_id dwc3_glue_ids[] = {
+ 	{ .compatible = "intel,tangier-dwc3" },
+ 	{ .compatible = "samsung,exynos7870-dwusb3" },
+ 	{ .compatible = "samsung,exynos850-dwusb3" },
++	{ .compatible = "samsung,exynos2400-dwusb3" },
+ 	{ }
+ };
+ 
+diff --git a/drivers/watchdog/Kconfig b/drivers/watchdog/Kconfig
+index 225e23ce..bf6bb09c 100644
+--- a/drivers/watchdog/Kconfig
++++ b/drivers/watchdog/Kconfig
+@@ -380,6 +380,14 @@ config WDT_ALARM_SANDBOX
+ 	  a watchdog device based on the host OS' alarm() function, which will
+ 	  kill the sandbox with SIGALRM unless properly maintained.
+ 
++config WDT_S5E9945
++	bool "Samsung Exynos 2400 watchdog timer support"
++	depends on WDT
++	help
++	  Select this to enable the watchdog timer on the Samsung Exynos 2400
++	  (S5E9945) SoC.  The block is S3C2410-compatible, with the SoC reset
++	  mask in the PMU.
++
+ config WDT_SBSA
+ 	bool "SBSA watchdog timer support"
+ 	depends on WDT
+diff --git a/drivers/watchdog/Makefile b/drivers/watchdog/Makefile
+index cfe3f3da..fd652905 100644
+--- a/drivers/watchdog/Makefile
++++ b/drivers/watchdog/Makefile
+@@ -9,7 +9,9 @@ obj-y += imx_watchdog.o
+ else
+ obj-$(CONFIG_IMX_WATCHDOG) += imx_watchdog.o
+ endif
++ifndef CONFIG_EXYNOS2400
+ obj-$(CONFIG_S5P)               += s5p_wdt.o
++endif
+ obj-$(CONFIG_XILINX_TB_WATCHDOG) += xilinx_tb_wdt.o
+ obj-$(CONFIG_OMAP_WATCHDOG) += omap_wdt.o
+ obj-$(CONFIG_DESIGNWARE_WATCHDOG) += designware_wdt.o
+@@ -45,6 +47,7 @@ obj-$(CONFIG_WDT_OCTEONTX) += octeontx_wdt.o
+ obj-$(CONFIG_WDT_OMAP3) += omap_wdt.o
+ obj-$(CONFIG_WDT_RENESAS) += renesas_wdt.o
+ obj-$(CONFIG_WDT_RENESAS_WWDT) += renesas_wwdt.o
++obj-$(CONFIG_WDT_S5E9945) += s5e9945_wdt.o
+ obj-$(CONFIG_WDT_SBSA) += sbsa_gwdt.o
+ obj-$(CONFIG_WDT_K3_RTI) += rti_wdt.o
+ obj-$(CONFIG_WDT_SIEMENS_PMIC) += siemens_pmic_wdt.o
+diff --git a/drivers/watchdog/s5e9945_wdt.c b/drivers/watchdog/s5e9945_wdt.c
+new file mode 100644
+index 00000000..ad8d944a
+--- /dev/null
++++ b/drivers/watchdog/s5e9945_wdt.c
+@@ -0,0 +1,130 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Samsung Exynos 2400 (S5E9945) watchdog
++ *
++ * The block is register-compatible with the older S3C2410 watchdog, but the
++ * SoC reset path also needs CLUSTER0_NONCPU_INT_EN unmasked in the PMU.  This
++ * driver is deliberately small: the gki_world second stage only starts the
++ * timer right before booting Linux and never services it.
++ */
++
++#include <dm.h>
++#include <dm/read.h>
++#include <linux/bitops.h>
++#include <wdt.h>
++#include <asm/io.h>
++
++#define EXYNOS2400_PMU_BASE		0x12860000
++#define EXYNOS2400_CLUSTER0_INT_EN	0x1244
++#define EXYNOS2400_CLUSTER0_WDT_MASK	BIT(2)
++
++#define WTCON				0x00
++#define WTDAT				0x04
++#define WTCNT				0x08
++#define WTCLRINT			0x0c
++
++#define WTCON_RESET			BIT(0)
++#define WTCON_INT			BIT(2)
++#define WTCON_CLKSEL_SHIFT		3
++#define WTCON_CLK_128			(0x3 << WTCON_CLKSEL_SHIFT)
++#define WTCON_EN			BIT(5)
++#define WTCON_PRE_SHIFT			8
++#define WTCON_PRE_MAX			0xff
++#define WTCNT_MAX			0xffff
++
++struct s5e9945_wdt_priv {
++	void __iomem *reg;
++	u32 rate;
++};
++
++static int s5e9945_wdt_start(struct udevice *dev, u64 timeout_ms, ulong flags)
++{
++	struct s5e9945_wdt_priv *priv = dev_get_priv(dev);
++	u64 ticks;
++	u32 prescaler = 0;
++	u32 wtcon;
++
++	if (!timeout_ms)
++		timeout_ms = 1;
++
++	/* Prescaler is applied before the fixed 1/128 divider. */
++	ticks = (timeout_ms * (priv->rate / 128)) / 1000;
++	if (!ticks)
++		ticks = 1;
++
++	if (ticks > WTCNT_MAX) {
++		prescaler = (ticks + WTCNT_MAX - 1) / WTCNT_MAX - 1;
++		if (prescaler > WTCON_PRE_MAX)
++			prescaler = WTCON_PRE_MAX;
++		ticks = (ticks + prescaler) / (prescaler + 1);
++	}
++	if (ticks > WTCNT_MAX)
++		ticks = WTCNT_MAX;
++
++	/* Unmask the cluster watchdog reset in the PMU, like the vendor kernel. */
++	setbits_le32((void __iomem *)(EXYNOS2400_PMU_BASE +
++				      EXYNOS2400_CLUSTER0_INT_EN),
++		     EXYNOS2400_CLUSTER0_WDT_MASK);
++
++	wtcon = WTCON_RESET | WTCON_EN | WTCON_CLK_128 |
++		(prescaler << WTCON_PRE_SHIFT);
++
++	writel(0, priv->reg + WTCON);
++	writel(ticks, priv->reg + WTDAT);
++	writel(ticks, priv->reg + WTCNT);
++	writel(wtcon, priv->reg + WTCON);
++
++	return 0;
++}
++
++static int s5e9945_wdt_stop(struct udevice *dev)
++{
++	struct s5e9945_wdt_priv *priv = dev_get_priv(dev);
++
++	clrbits_le32(priv->reg + WTCON, WTCON_RESET | WTCON_INT | WTCON_EN);
++
++	return 0;
++}
++
++static int s5e9945_wdt_reset(struct udevice *dev)
++{
++	struct s5e9945_wdt_priv *priv = dev_get_priv(dev);
++
++	writel(readl(priv->reg + WTDAT), priv->reg + WTCNT);
++
++	return 0;
++}
++
++static int s5e9945_wdt_probe(struct udevice *dev)
++{
++	struct s5e9945_wdt_priv *priv = dev_get_priv(dev);
++
++	priv->reg = dev_read_addr_ptr(dev);
++	if (!priv->reg)
++		return -EINVAL;
++
++	priv->rate = dev_read_u32_default(dev, "clock-frequency", 26000000);
++
++	return 0;
++}
++
++static const struct wdt_ops s5e9945_wdt_ops = {
++	.start = s5e9945_wdt_start,
++	.stop = s5e9945_wdt_stop,
++	.reset = s5e9945_wdt_reset,
++};
++
++static const struct udevice_id s5e9945_wdt_ids[] = {
++	{ .compatible = "samsung,s5e9945-v1-wdt" },
++	{ .compatible = "samsung,s5e9945-v2-wdt" },
++	{ }
++};
++
++U_BOOT_DRIVER(s5e9945_wdt) = {
++	.name = "s5e9945_wdt",
++	.id = UCLASS_WDT,
++	.of_match = s5e9945_wdt_ids,
++	.probe = s5e9945_wdt_probe,
++	.ops = &s5e9945_wdt_ops,
++	.priv_auto = sizeof(struct s5e9945_wdt_priv),
++};

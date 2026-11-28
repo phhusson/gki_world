@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Core kernel options for the Galaxy S24 (Exynos 2400) harness.  In-tree only,
+# so =y is correct.  gki_world drivers stay modules and are not selected here.
+#
+# The mainline Exynos 2400 devicetree is still to be added; these options are
+# the ones the second-stage boot loop needs once it exists.
+
+CONFIG_PSTORE=y
+CONFIG_PSTORE_RAM=y
+CONFIG_PSTORE_CONSOLE=y
+CONFIG_PSTORE_PMSG=y
+CONFIG_PSTORE_FTRACE=y
+
+CONFIG_MAGIC_SYSRQ=y
+CONFIG_DEBUG_FS=y
+
+# Keep a wedged boot from hanging the harness.
+CONFIG_PANIC_ON_OOPS=y
+CONFIG_PANIC_TIMEOUT=10
+
+# Bringup boot path
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_GZIP=y
+CONFIG_ARM_PSCI_FW=y
+CONFIG_SMP=y

@@ -1,0 +1,306 @@
+diff --git a/arch/arm/dts/Makefile b/arch/arm/dts/Makefile
+index 22f10c8e..d4262236 100644
+--- a/arch/arm/dts/Makefile
++++ b/arch/arm/dts/Makefile
+@@ -32,6 +32,7 @@ dtb-$(CONFIG_EXYNOS7420) += exynos7420-espresso7420.dtb
+ dtb-$(CONFIG_TARGET_A5Y17LTE) += exynos78x0-axy17lte.dtb
+ dtb-$(CONFIG_TARGET_A3Y17LTE) += exynos78x0-axy17lte.dtb
+ dtb-$(CONFIG_TARGET_A7Y17LTE) += exynos78x0-axy17lte.dtb
++dtb-$(CONFIG_TARGET_E1S) += e1s-gkiw.dtb
+ 
+ dtb-$(CONFIG_ARCH_DAVINCI) += \
+ 	da850-lcdk.dtb \
+diff --git a/arch/arm/dts/e1s-gkiw.dts b/arch/arm/dts/e1s-gkiw.dts
+new file mode 100644
+index 00000000..be1cd25c
+--- /dev/null
++++ b/arch/arm/dts/e1s-gkiw.dts
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
++/*
++ * gki_world development bootloader device tree for the Samsung Galaxy S24
++ * (SM-S921B, Exynos 2400).
++ *
++ * Deliberately minimal: UART, USB gadget and the watchdog only.  The stock
++ * Samsung first stage (sboot) has already configured DDR, the debug UART
++ * pinmux and the USB PHY; this tree describes just enough for U-Boot to use
++ * them and publishes the fixed 512 MiB development window.
++ */
++
++/dts-v1/;
++
++/ {
++	model = "gki_world Samsung Galaxy S24 (SM-S921B) development board";
++	compatible = "gkiw,e1s", "samsung,s5e9945";
++
++	#address-cells = <2>;
++	#size-cells = <2>;
++
++	aliases {
++		serial0 = &uart0;
++	};
++
++	chosen {
++		stdout-path = "serial0:115200n8";
++	};
++
++	memory@80000000 {
++		device_type = "memory";
++		reg = <0x0 0x80000000 0x0 0x20000000>; /* 512 MiB floor */
++	};
++
++	timer {
++		compatible = "arm,armv8-timer";
++		clock-frequency = <26000000>;
++	};
++
++	/* USI_PERIC0_DBG_UART, already muxed and clocked by sboot. */
++	uart0: serial@10840000 {
++		compatible = "samsung,exynos850-uart";
++		reg = <0x0 0x10840000 0x0 0x100>;
++		reg-io-width = <4>;
++		id = <0>;
++		clock-frequency = <200000000>;
++		status = "okay";
++	};
++
++	/* Cluster-0 watchdog (S3C2410-compatible register block). */
++	watchdog@10040000 {
++		compatible = "samsung,s5e9945-v1-wdt";
++		reg = <0x0 0x10040000 0x0 0x100>;
++		clock-frequency = <26000000>;
++		status = "okay";
++	};
++
++	/*
++	 * USB32DRD / DWC3 in HSI0.  The PHY stays configured by sboot; U-Boot
++	 * only initialises the controller and registers the fastboot gadget.
++	 */
++	usb0: usb@17900000 {
++		compatible = "samsung,exynos2400-dwusb3";
++		reg = <0x0 0x17900000 0x0 0x10000>;
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++		dr_mode = "peripheral";
++		status = "okay";
++
++		dwc3@17900000 {
++			compatible = "snps,dwc3";
++			reg = <0x0 0x17900000 0x0 0x10000>;
++			dr_mode = "peripheral";
++			status = "okay";
++		};
++	};
++};
+diff --git a/board/samsung/e1s/Kconfig b/board/samsung/e1s/Kconfig
+new file mode 100644
+index 00000000..4be69fb9
+--- /dev/null
++++ b/board/samsung/e1s/Kconfig
+@@ -0,0 +1,16 @@
++if TARGET_E1S
++
++config EXYNOS2400
++	bool "Exynos 2400 SoC support"
++	default y
++
++config SYS_BOARD
++	default "e1s"
++
++config SYS_VENDOR
++	default "samsung"
++
++config SYS_CONFIG_NAME
++	default "e1s"
++
++endif
+diff --git a/board/samsung/e1s/MAINTAINERS b/board/samsung/e1s/MAINTAINERS
+new file mode 100644
+index 00000000..e36273bc
+--- /dev/null
++++ b/board/samsung/e1s/MAINTAINERS
+@@ -0,0 +1,7 @@
++Samsung Galaxy S24 (SM-S921B) development board
++M:	Pierre-Hugues Husson <phh@phh.me>
++S:	Maintained
++F:	board/samsung/e1s/
++F:	configs/e1s_defconfig
++F:	include/configs/e1s.h
++F:	arch/arm/dts/e1s-gkiw.dts
+diff --git a/board/samsung/e1s/Makefile b/board/samsung/e1s/Makefile
+new file mode 100644
+index 00000000..d51eacc6
+--- /dev/null
++++ b/board/samsung/e1s/Makefile
+@@ -0,0 +1,5 @@
++# SPDX-License-Identifier: GPL-2.0+
++#
++# Samsung Galaxy S24 (SM-S921B, Exynos 2400) development board
++
++obj-y := e1s.o
+diff --git a/board/samsung/e1s/e1s.c b/board/samsung/e1s/e1s.c
+new file mode 100644
+index 00000000..23a691f8
+--- /dev/null
++++ b/board/samsung/e1s/e1s.c
+@@ -0,0 +1,76 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Samsung Galaxy S24 (SM-S921B, Exynos 2400) development board
++ *
++ * This is the gki_world second-stage payload.  The stock Samsung first stage
++ * (sboot) has already initialised DDR, the debug UART and the USB PHY, so the
++ * board code only publishes the fixed 512 MiB development window and the
++ * fastboot identities.
++ */
++
++#include <asm/io.h>
++#include <dm/ofnode.h>
++#include <env.h>
++#include <init.h>
++#include <linux/sizes.h>
++#include <stdio.h>
++
++DECLARE_GLOBAL_DATA_PTR;
++
++#define EXYNOS2400_CHIPID_BASE		0x10000000
++
++int timer_init(void)
++{
++	ofnode node;
++
++	/*
++	 * Some Samsung first stages leave CNTFRQ_EL0 unset.  The devicetree
++	 * always carries the real frequency, so use it instead of the register.
++	 */
++	node = ofnode_by_compatible(ofnode_null(), "arm,armv8-timer");
++	gd->arch.timer_rate_hz = ofnode_read_u32_default(node,
++							 "clock-frequency", 0);
++
++	return 0;
++}
++
++int board_init(void)
++{
++	return 0;
++}
++
++int dram_init(void)
++{
++	gd->ram_base = 0x80000000;
++	gd->ram_size = SZ_512M;
++
++	return 0;
++}
++
++int dram_init_banksize(void)
++{
++	gd->dram[0].start = 0x80000000;
++	gd->dram[0].size = SZ_512M;
++
++	return 0;
++}
++
++int board_late_init(void)
++{
++	char buf[32];
++	u32 id0, id1;
++
++	/*
++	 * The chip-id block is readable without any clock setup.  Use it as the
++	 * fastboot serial so several boards on one host stay distinguishable.
++	 */
++	id0 = readl(EXYNOS2400_CHIPID_BASE);
++	id1 = readl(EXYNOS2400_CHIPID_BASE + 4);
++	snprintf(buf, sizeof(buf), "GKIW%08x%08x", id0, id1);
++	env_set("serial#", buf);
++
++	env_set("board", "gkiw-e1s");
++	env_set("platform", "exynos2400");
++
++	return 0;
++}
+diff --git a/configs/e1s_defconfig b/configs/e1s_defconfig
+new file mode 100644
+index 00000000..bf8b5e0a
+--- /dev/null
++++ b/configs/e1s_defconfig
+@@ -0,0 +1,49 @@
++CONFIG_ARM=y
++CONFIG_ARCH_EXYNOS=y
++CONFIG_ARCH_EXYNOS9=y
++CONFIG_TARGET_E1S=y
++CONFIG_SKIP_LOWLEVEL_INIT=y
++CONFIG_POSITION_INDEPENDENT=y
++CONFIG_TEXT_BASE=0x80001000
++CONFIG_SYS_MALLOC_LEN=0x2000000
++CONFIG_SYS_MALLOC_F_LEN=0x4000
++CONFIG_HAS_CUSTOM_SYS_INIT_SP_ADDR=y
++CONFIG_CUSTOM_SYS_INIT_SP_ADDR=0x80800000
++# CONFIG_INIT_SP_RELATIVE is not set
++CONFIG_NR_DRAM_BANKS=1
++CONFIG_SYS_SDRAM_BASE=0x80000000
++CONFIG_SYS_LOAD_ADDR=0x90000000
++CONFIG_SYS_BOOTM_LEN=0x4000000
++CONFIG_DEFAULT_DEVICE_TREE="e1s-gkiw"
++CONFIG_ARMV8_CNTFRQ_BROKEN=y
++CONFIG_ARMV8_SWITCH_TO_EL1=y
++CONFIG_DEBUG_UART=y
++CONFIG_DEBUG_UART_BASE=0x10840000
++CONFIG_DEBUG_UART_CLOCK=200000000
++CONFIG_DEBUG_UART_S5P=y
++CONFIG_BAUDRATE=115200
++CONFIG_DM_SERIAL=y
++CONFIG_S5P_SERIAL=y
++CONFIG_BOARD_LATE_INIT=y
++# CONFIG_DISPLAY_CPUINFO is not set
++CONFIG_CMD_BOOTM=y
++CONFIG_ANDROID_BOOT_IMAGE=y
++CONFIG_USB=y
++CONFIG_DM_USB_GADGET=y
++CONFIG_USB_DWC3=y
++CONFIG_USB_DWC3_GENERIC=y
++CONFIG_MISC=y
++CONFIG_USB_GADGET=y
++CONFIG_USB_GADGET_VENDOR_NUM=0x04e8
++CONFIG_USB_GADGET_PRODUCT_NUM=0x6860
++CONFIG_USB_FUNCTION_FASTBOOT=y
++CONFIG_FASTBOOT_BUF_ADDR=0x90000000
++CONFIG_FASTBOOT_BUF_SIZE=0x08000000
++CONFIG_CMD_FASTBOOT=y
++CONFIG_WDT=y
++CONFIG_WDT_S5E9945=y
++CONFIG_CMD_WDT=y
++CONFIG_CMD_GKIW=y
++CONFIG_USE_BOOTCOMMAND=y
++CONFIG_BOOTCOMMAND="fastboot usb 0"
++CONFIG_BOOTDELAY=1
+diff --git a/include/configs/e1s.h b/include/configs/e1s.h
+new file mode 100644
+index 00000000..3a4e4594
+--- /dev/null
++++ b/include/configs/e1s.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Samsung Galaxy S24 (SM-S921B, Exynos 2400) development board
++ */
++
++#ifndef __CONFIG_E1S_H
++#define __CONFIG_E1S_H
++
++#define CFG_SYS_BAUDRATE_TABLE	{ 9600, 115200 }
++
++/*
++ * Addresses used by U-Boot's Android boot image parser for v3/v4 images.
++ * The v4 header has no load addresses, so these defaults are what booti uses.
++ * Keep them below the fastboot buffer at 0x90000000.
++ */
++#define CFG_EXTRA_ENV_SETTINGS \
++	"kernel_addr_r=0x80000000\0" \
++	"ramdisk_addr_r=0x84000000\0" \
++	"fdt_addr_r=0x88000000\0" \
++	"fdtfile=e1s-gkiw.dtb\0"
++
++#endif /* __CONFIG_E1S_H */

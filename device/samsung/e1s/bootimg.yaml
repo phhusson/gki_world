@@ -1,0 +1,69 @@
+# Samsung Galaxy S24 / SM-S921B (Exynos 2400) boot image data.
+#
+# Two different contracts are involved:
+#
+#  - sboot loads gkiw-2ndstage-flash.img.  That image must be header v4 with
+#    the raw ARM64 Image at offset 0x1000, because sboot loads the Image at
+#    0x80000000 and jumps to text_offset.
+#  - the gkiw second stage then loads Linux with `fastboot boot`.  That image
+#    is parsed by U-Boot, so a v0 image with explicit addresses is the least
+#    surprising choice for bringup.
+
+format: android-boot-v0
+pagesize: 4096
+cmdline: >-
+  console=ttySAC0,115200n8 earlycon=exynos4210,mmio32,0x10840000,115200n8
+  keep_bootcon ignore_loglevel
+compression: none
+avb: unknown
+
+# Image sboot chainloads.  Values are derived from the stock S24 boot.img
+# (header v4, kernel at 0x1000, raw Image text_offset 0, kernel load
+# 0x80000000) and from the stock devicetree's /chosen initrd range.
+secondstage:
+  format: android-boot-v4
+  signature_size: 0
+  header_size: 0x1000
+  kernel_addr: 0x80000000
+  text_base: 0x80001000
+  compress: none
+  ramdisk: dummy
+  cmdline: ""
+
+# Linux image loaded by the 2ndstage's fastboot.  U-Boot relocates itself to
+# the top of the 512 MiB window, so the kernel can use the stock 0x80000000.
+layout:
+  base: 0x80000000
+  kernel_addr: 0x80000000
+  kernel_offset: 0x00000000   # up to 64 MiB
+  ramdisk_addr: 0x84000000
+  ramdisk_offset: 0x04000000  # up to 64 MiB
+  second_addr: 0x88000000     # Linux DTB
+  second_offset: 0x08000000
+  tags_addr: 0x8c000000
+  tags_offset: 0x0c000000
+  # fastboot buffer: 0x90000000..0x98000000
+
+memory:
+  base: 0x80000000
+  size: 0x20000000            # 512 MiB development floor
+
+reserved_memory:
+  pstore: 0x98000000
+  pstore_size: 0x00100000
+  secondstage_log: 0x98100000
+  secondstage_log_size: 0x00020000
+
+template:
+  dump: null                  # TODO: add a stock boot.img dump name and sha256
+  sha256: null
+
+first_stage:
+  required: true
+  note: >-
+    Stock sboot must be unlocked and must accept an unsigned boot image.  The
+    2ndstage is flashed to the boot partition (or booted with fastboot if the
+    first stage supports it); it does not replace the signed BL/preloader.
+    Boot image v4 with signature_size 0 and the kernel at offset 0x1000 is the
+    layout used by the stock firmware; verify it against the exact firmware
+    before flashing.
