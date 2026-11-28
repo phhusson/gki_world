@@ -290,3 +290,16 @@ context fault and a black panel.  Detaching the MDP3 from the IOMMU and using
 geometry.  Kernel patch 0004 was updated for GEM DMA; the `iommus` property is
 commented out in the board DT.
 
+
+EM3071x ALS/proximity (iio:device1):
+
+```text
+far:      in_proximity_raw 0,    in_proximity_input 0, in_illuminance_raw 24
+covered:  in_proximity_raw 43..115 (alternating), in_proximity_input 1,
+          in_illuminance_raw 3
+lamp:     in_illuminance_raw 851  (lux = raw * 10)
+```
+
+The vendor enables PS with config register 0x01 = 0xb0 (PS-only) instead of
+the old combined 0xae sequence; ALS is re-enabled (0x01 = 0xae) after each PS
+read.  Thresholds are 30/60 for this unit (stock 80/250 never triggered).

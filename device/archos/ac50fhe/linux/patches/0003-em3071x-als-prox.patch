@@ -31,10 +31,10 @@ index c0048e0d5..9313784c4 100644
  obj-$(CONFIG_CM3323)		+= cm3323.o
 diff --git a/drivers/iio/light/em3071x.c b/drivers/iio/light/em3071x.c
 new file mode 100644
-index 000000000..2f4248569
+index 000000000..4576271fd
 --- /dev/null
 +++ b/drivers/iio/light/em3071x.c
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,251 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Epticore EM3071x ambient light and proximity sensor.
@@ -43,8 +43,8 @@ index 000000000..2f4248569
 + * chip ID register 0 returns 0x31, ALS data is a 12-bit count split over
 + * registers 9 (low byte) and 10 (high nibble), and the proximity value is
 + * the low byte of register 8.  The ALS read starts a conversion with
-+ * 5/0xf0/0xff; the proximity read applies the vendor's PS setup sequence
-+ * (2/3/4/15/5/6/7 then 1=0xae) and reads register 8.
++ * 5/0xf0/0xff and enables ALS (1=0xae); the proximity read enables
++ * PS-only mode (1=0xb0), waits for a conversion and reads register 8.
 + *
 + * The lux conversion is the vendor's nominal raw * 10; it is not calibrated.
 + * The proximity near/far thresholds default to the stock board values and can
@@ -119,16 +119,8 @@ index 000000000..2f4248569
 +	ret = em3071x_write_byte(data, 0x0f, 0x00);
 +	if (ret)
 +		return ret;
-+	ret = em3071x_write_byte(data, 0x05, 0x00);
-+	if (ret)
-+		return ret;
-+	ret = em3071x_write_byte(data, 0x06, 0x00);
-+	if (ret)
-+		return ret;
-+	ret = em3071x_write_byte(data, 0x07, 0xff);
-+	if (ret)
-+		return ret;
-+	ret = em3071x_write_byte(data, 0x01, 0xae);
++	/* PS-only mode: the vendor enables proximity with 0xb0 in reg 0x01. */
++	ret = em3071x_write_byte(data, 0x01, 0xb0);
 +	if (ret)
 +		return ret;
 +
@@ -168,6 +160,10 @@ index 000000000..2f4248569
 +	if (ret)
 +		return ret;
 +	ret = em3071x_write_byte(data, 0x07, 0xff);
++	if (ret)
++		return ret;
++	/* The proximity read leaves the chip in PS mode; re-enable ALS. */
++	ret = em3071x_write_byte(data, 0x01, 0xae);
 +	if (ret)
 +		return ret;
 +

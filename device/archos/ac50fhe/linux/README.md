@@ -131,15 +131,18 @@ and Bluetooth (`qcom,wcnss-bt`) is not enabled yet.
   until the SMMU stream mapping is understood.  The driver has no
   suspend/resume or runtime modeset path yet.
 * **ALS/proximity**: the Epticore EM3071x at `0x24` on QUP1 is enabled by a
-  minimal local IIO driver (`patches/0003-em3071x-als-prox.patch`) derived from
-  the vendor driver. It reports a 12-bit ALS count with a nominal `raw * 10`
-  lux, and the proximity count from register `0x08` (low byte) after the
-  vendor's PS setup sequence. The proximity channel exposes `in_proximity_raw`
-  and `in_proximity_input` (0 = far, 1 = near, using the stock thresholds
-  `epticore,prox_th_min = 80` / `prox_th_max = 250`). The part only answers
-  SMBus *word* reads; userspace `i2c-dev` SMBus access wedges this QUP, so the
-  read lives in the driver. Baseline on the test unit: `raw 1`, `input 0`
-  (far); near/far still needs a physical target over the sensor.
+  minimal local IIO driver (`patches/0003-em3071x-als-prox.patch`).  It
+  reports a 12-bit ALS count with a nominal `raw * 10` lux, and the proximity
+  value from register `0x08`.  The vendor enables proximity by setting
+  `0xb0` in config register `0x01`; the driver now does that (PS-only mode)
+  and re-enables ALS (`0x01 = 0xae`) after each proximity read, which gives
+  much stronger PS readings than the old combined sequence.  The proximity
+  channel exposes `in_proximity_raw` and `in_proximity_input` (0 = far,
+  1 = near).  Measured on this unit: far raw 0, a hand over the sensor rises
+  to 40-160 in an alternating pattern, and ambient light goes from raw 24
+  (~240 lux) to raw 851 with a lamp.  The thresholds are set to
+  `epticore,prox_th_min = 30` / `prox_th_max = 60` to match this unit's
+  response; the stock 80/250 values never triggered here.
 
 ## Audio
 
