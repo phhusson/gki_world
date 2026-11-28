@@ -139,3 +139,19 @@ Each imported framebuffer is mapped separately (0xffc00000 / 0xff800000), the
 MDP3 source follows the active buffer across SETCRTC, and there are no IOMMU
 faults.  The tool is `global/harness/linux/gkiw-drmtest.c`; it needs
 `CONFIG_UDMABUF` and a sealed memfd.
+
+WiFi/WCNSS (WCN3620, firmware from NON-HLOS.bin and NV from persist.img):
+
+```text
+remoteproc remoteproc0: powering up a204000.remoteproc
+remoteproc remoteproc0: Booting fw image qcom/wcnss.mdt, size 924
+remoteproc remoteproc0: remote processor a204000.remoteproc is now up
+qcom_wcnss_ctrl remoteproc0:smd-edge.WCNSS_CTRL.-1.-1: WCNSS Version 1.5 1.2
+wcn36xx: mac address: 02:00:00:00:00:01
+wcn36xx: firmware WLAN version 'WCN v2.0 RadioPhy vUnknown with 19.2MHz XO' and CRM version '00045'
+wcn36xx: firmware API 1.5.1.2, 12 stations, 2 bssids
+```
+
+`wlan0` comes up (link/ether 02:00:00:00:00:01). The WCNSS power-domain votes
+need the MSM8909 rpmpd descriptor capped at corner 4; corner 5 wedges the
+PM8909 RPM.

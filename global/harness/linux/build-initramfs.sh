@@ -7,6 +7,10 @@
 #
 # The busybox binary must be statically linked for aarch64. The result is a
 # gzip-compressed cpio archive with /init and /bin/busybox.
+#
+# AC50FHE_FW=/path/to/fw (default ~/tmp/ac50fhe-fw) adds the WCNSS firmware
+# from non-hlos/image/wcnss.* and WCNSS_qcom_wlan_nv.bin to
+# /lib/firmware/qcom. The blobs are extracted from the stock ROM dump.
 
 set -eu
 
@@ -31,6 +35,15 @@ mkdir -p "$TMP/root/bin"
 "$CC" -static -O2 -o "$TMP/root/init" "$ROOT/global/harness/linux/init.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-i2c" "$ROOT/global/harness/linux/gkiw-i2c.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-drmtest" "$ROOT/global/harness/linux/gkiw-drmtest.c"
+FW=${AC50FHE_FW:-$HOME/tmp/ac50fhe-fw}
+if [ -d "$FW/non-hlos/image" ] && [ -f "$FW/WCNSS_qcom_wlan_nv.bin" ]; then
+	mkdir -p "$TMP/root/lib/firmware/qcom"
+	cp "$FW/non-hlos/image/wcnss.mdt" "$TMP/root/lib/firmware/qcom/"
+	cp "$FW"/non-hlos/image/wcnss.b* "$TMP/root/lib/firmware/qcom/"
+	cp "$FW/WCNSS_qcom_wlan_nv.bin" "$TMP/root/lib/firmware/qcom/"
+	echo "initramfs: added WCNSS firmware from $FW"
+fi
+
 cp "$BUSYBOX" "$TMP/root/bin/busybox"
 chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-i2c" "$TMP/root/bin/busybox"
 

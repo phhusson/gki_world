@@ -1,0 +1,30 @@
+diff --git a/drivers/pmdomain/qcom/rpmpd.c b/drivers/pmdomain/qcom/rpmpd.c
+index f8580ec0f..dc6cac73a 100644
+--- a/drivers/pmdomain/qcom/rpmpd.c
++++ b/drivers/pmdomain/qcom/rpmpd.c
+@@ -688,6 +688,16 @@ static const struct rpmpd_desc msm8916_desc = {
+ 	.max_state = MAX_CORNER_RPMPD_STATE,
+ };
+ 
++/*
++ * PM8909's RPM accepts corners 0..4 only; corner 5 (super turbo) makes the
++ * RPM stop responding, wedging every other RPM user.
++ */
++static const struct rpmpd_desc msm8909_desc = {
++	.rpmpds = msm8916_rpmpds,
++	.num_pds = ARRAY_SIZE(msm8916_rpmpds),
++	.max_state = 4,
++};
++
+ static struct rpmpd *msm8917_rpmpds[] = {
+ 	[RPMPD_VDDCX] =		&cx_s2a_lvl,
+ 	[RPMPD_VDDCX_AO] =	&cx_s2a_lvl_ao,
+@@ -934,7 +944,7 @@ static const struct rpmpd_desc qcm2290_desc = {
+ static const struct of_device_id rpmpd_match_table[] = {
+ 	{ .compatible = "qcom,mdm9607-rpmpd", .data = &mdm9607_desc },
+ 	{ .compatible = "qcom,msm8226-rpmpd", .data = &msm8226_desc },
+-	{ .compatible = "qcom,msm8909-rpmpd", .data = &msm8916_desc },
++	{ .compatible = "qcom,msm8909-rpmpd", .data = &msm8909_desc },
+ 	{ .compatible = "qcom,msm8916-rpmpd", .data = &msm8916_desc },
+ 	{ .compatible = "qcom,msm8917-rpmpd", .data = &msm8917_desc },
+ 	{ .compatible = "qcom,msm8939-rpmpd", .data = &msm8939_desc },

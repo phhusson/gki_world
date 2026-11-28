@@ -2,8 +2,9 @@
 
 Base: `msm8916-mainline/linux`, branch `wip/msm8916/6.18-rc6`. The board tree
 `board.dts` is minimal: CPU/memory from the SoC dtsi, peripheral-mode USB
-(ci_hdrc + ULPI PHY), PM8909 PWM, ramoops and a reserved marker page. Storage,
-display and the modem are not enabled yet.
+(ci_hdrc + ULPI PHY), eMMC, keys, touch, sensors, display, WiFi and PM8909 PWM,
+plus ramoops and a reserved marker page. Audio, the modem and the camera are
+not enabled yet.
 
 ## RPM / regulators
 
@@ -25,6 +26,36 @@ Two things are needed for that on MSM8909:
 populates its children. Without it the `qcom,pm8916-wdt` device is never
 created, so nothing pets the PMIC watchdog armed by the second stage and the
 phone resets about 60 s after every boot.
+
+## WiFi (WCN3620)
+
+The WCNSS remoteproc, `WCNSS_CTRL` and `wcn36xx` are built in. The board enables
+`&wcnss`, sets `&wcnss_iris` to `qcom,wcn3620`, and the initramfs ships the
+stock WCNSS firmware (`wcnss.mdt`/`wcnss.b*` extracted from the dump's
+`NON-HLOS.bin`) and `WCNSS_qcom_wlan_nv.bin` from `persist.img`. The firmware
+blobs are not in git: build the initramfs with
+`AC50FHE_FW=/path/to/fw`, which expects `non-hlos/image/wcnss.*` and
+`WCNSS_qcom_wlan_nv.bin` in that directory.
+
+The PM8909 RPM only accepts voltage corners 0..4; corner 5 (super turbo) makes
+it stop answering and wedges every other RPM user. `patches/0005` adds a
+dedicated `qcom,msm8909-rpmpd` descriptor capped at corner 4 so the WCNSS power
+domain votes complete.
+
+Verified:
+
+```text
+remoteproc remoteproc0: remote processor a204000.remoteproc is now up
+qcom_wcnss_ctrl ...: WCNSS Version 1.5 1.2
+wcn36xx: firmware WLAN version 'WCN v2.0 RadioPhy vUnknown with 19.2MHz XO'
+wcn36xx: firmware API 1.5.1.2, 12 stations, 2 bssids
+wlan0: <NO-CARRIER,BROADCAST,MULTICAST,UP> ... link/ether 02:00:00:00:00:01
+```
+
+`wcn36xx` requires `local-mac-address`; the DT currently uses a placeholder
+until the factory MAC is extracted from the NV binary. Association/scan is not
+tested yet because the initramfs has no `iw`/`wpa_supplicant`, and Bluetooth
+(`qcom,wcnss-bt`) is not enabled yet.
 
 ## Storage and input
 
