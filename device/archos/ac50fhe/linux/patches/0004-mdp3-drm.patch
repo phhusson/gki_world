@@ -52,10 +52,10 @@ index 000000000..ad9b77f8c
 +obj-$(CONFIG_DRM_MDP3) += mdp3_drm.o
 diff --git a/drivers/gpu/drm/mdp3/mdp3_drm.c b/drivers/gpu/drm/mdp3/mdp3_drm.c
 new file mode 100644
-index 000000000..e92e7f68a
+index 000000000..26db56268
 --- /dev/null
 +++ b/drivers/gpu/drm/mdp3/mdp3_drm.c
-@@ -0,0 +1,476 @@
+@@ -0,0 +1,478 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MDP3 display controller (MSM8909).
@@ -68,9 +68,10 @@ index 000000000..e92e7f68a
 + * Buffers are shmem GEM objects.  The plane maps each framebuffer's dma-buf
 + * through the display's IOMMU (the apps SMMU, mdp_0 context) in prepare_fb(),
 + * so dumb buffers, PRIME imports from other drivers and PRIME exports all
-+ * reach the MDP3 as IOVAs.  The panel timing (720x1280, 950x1318, ~60 Hz,
-+ * RGB888) is programmed by the driver; the DSI host, PHY and panel
-+ * initialisation are still done by the bootloader.
++ * reach the MDP3 as IOVAs.  The panel timing (720x1280, 950x1318, ~54 Hz
++ * because LK leaves the DSI PLL at 67.796 MHz, RGB888) is programmed by the
++ * driver; the DSI host, PHY/PLL and panel initialisation are still done by
++ * the bootloader.
 + */
 +
 +#include <linux/clk.h>
@@ -132,8 +133,8 @@ index 000000000..e92e7f68a
 +#define MDP3_VFP			16
 +#define MDP3_VSPW			4
 +
-+/* 950 * 1318 * 60 Hz */
-+#define MDP3_PIXEL_CLOCK		75126
++/* DSI PLL pixel clock decoded from LK's registers: 406.775 MHz VCO / 6. */
++#define MDP3_PIXEL_CLOCK		67796
 +
 +struct mdp3_fb_map {
 +	struct drm_framebuffer *fb;
@@ -472,6 +473,7 @@ index 000000000..e92e7f68a
 +	ret = drmm_mode_config_init(drm);
 +	if (ret)
 +		return ret;
++
 +	drm->mode_config.funcs = &mdp3_mode_config_funcs;
 +	drm->mode_config.min_width = MDP3_WIDTH;
 +	drm->mode_config.max_width = MDP3_WIDTH;
