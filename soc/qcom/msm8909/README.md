@@ -17,6 +17,7 @@ patches in `linux/patches/` apply to that tree:
 | `0005` | msm8916-wcd digital PDM output rename (DAPM collision) |
 | `0006` | msm8916-wcd analog CONGA defaults |
 | `0007` | apq8016-sbc speaker sinks and card pinctrl |
+| `0008` | pm8916-bms-vm: enter normal FSM mode at probe |
 
 ## RPM / regulators
 
@@ -109,6 +110,24 @@ vs ~0.4 idle), which is also the quickest way to check the speaker headlessly.
 
 Still open: headphone/earpiece routing and jack detection, analog gain tables,
 and the Q6/AFE voice path.
+
+## Battery gauge
+
+The PM8909 VM-BMS (`pm8909_bms`, SPMI 0x4000) is driven by the mainline
+`pm8916-bms-vm` driver (`CONFIG_BATTERY_PM8916_BMS_VM`). Device layers enable
+the node and point `monitored-battery` at a `simple-battery` profile (capacity,
+design voltages and an `ocv-capacity-table-0`). The gauge exposes
+`/sys/class/power_supply/pm8916-bms-vm` with `capacity`, `voltage_now`,
+`voltage_ocv`, `health` and `status`.
+
+`patches/0008` puts the BMS FSM into normal sampling mode at probe. The
+upstream driver only does that on resume; without it the hardware samples once
+and then stops, so `voltage_now` and `capacity` never update.
+
+The VM-BMS only measures the true OCV while the system is suspended; in normal
+operation the driver estimates it from the FIFO voltage samples (up to ~157 mOhm
+of IR drop for this pack). `status` needs a charger supplier, so without the
+linear-charger driver it always reports "Discharging".
 
 ## Modem Q6 and audio services
 

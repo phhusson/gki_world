@@ -21,6 +21,32 @@
 	compatible = "archos,ac50fhe", "qcom,msm8909";
 	chassis-type = "handset";
 
+
+	battery: battery {
+		compatible = "simple-battery";
+
+		/* Stock "qrd_skuc_4v2_2000mah" profile, 25 C column. */
+		voltage-min-design-microvolt = <3400000>;
+		voltage-max-design-microvolt = <4200000>;
+		charge-full-design-microamp-hours = <2000000>;
+		energy-full-design-microwatt-hours = <7600000>;
+		charge-term-current-microamp = <100000>;
+		constant-charge-current-max-microamp = <1000000>;
+		constant-charge-voltage-max-microvolt = <4200000>;
+		factory-internal-resistance-micro-ohms = <157000>;
+
+		ocv-capacity-celsius = <20>;
+		ocv-capacity-table-0 = <4175000 100>, <4114000 95>,
+			<4071000 90>, <4016000 85>, <3972000 80>, <3949000 75>,
+			<3919000 70>, <3890000 65>, <3856000 60>, <3819000 55>,
+			<3799000 50>, <3786000 45>, <3777000 40>, <3772000 35>,
+			<3767000 30>, <3757000 25>, <3739000 20>, <3715000 16>,
+			<3693000 13>, <3685000 11>, <3683000 10>, <3681000 9>,
+			<3677000 8>, <3672000 7>, <3662000 6>, <3637000 5>,
+			<3585000 4>, <3507000 3>, <3405000 2>, <3273000 1>,
+			<3000000 0>;
+	};
+
 	backlight: backlight {
 		compatible = "pwm-backlight";
 		pwms = <&pm8909_pwm 0 100000>;
@@ -82,6 +108,11 @@
 };
 
 /* Volume Down is wired to the PMIC resin input. */
+&pm8909_bms {
+	status = "okay";
+	monitored-battery = <&battery>;
+};
+
 &pm8909_resin {
 	linux,code = <KEY_VOLUMEDOWN>;
 	status = "okay";

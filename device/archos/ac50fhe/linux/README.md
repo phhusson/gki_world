@@ -110,6 +110,22 @@ light goes from raw 24 (~240 lux) to raw 851 with a lamp. The thresholds are
 set to `epticore,prox_th_min = 30` / `prox_th_max = 60` to match this unit's
 response; the stock 80/250 values never triggered here.
 
+## Battery
+
+The board provides a `simple-battery` profile derived from the stock
+`qrd_skuc_4v2_2000mah` data (2000 mAh, 4.2 V max, 3.4 V cutoff, 100 mA
+termination, 157 mOhm internal resistance) and its 25 C OCV table, and enables
+`pm8909_bms` with `monitored-battery = <&battery>`. The gauge (SoC layer) then
+reports through `/sys/class/power_supply/pm8916-bms-vm`:
+
+```text
+status      Discharging
+health      Good
+capacity    100
+voltage_now 4122500
+voltage_ocv 4185300
+```
+
 ## Display
 
 The panel is an ILI9881C "haifei" 720p video-mode panel. LK selects the panel
