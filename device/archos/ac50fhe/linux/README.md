@@ -125,30 +125,6 @@ and Bluetooth (`qcom,wcnss-bt`) is not enabled yet.
   them into dma-bufs with `/dev/udmabuf` (`CONFIG_UDMABUF`), PRIME-imports
   them, adds framebuffers and alternates SETCRTC.  The MDP3 source register
   follows the two buffers' distinct IOVAs (`0xffc00000` / `0xff800000`).
-* **Audio (playback)**: the board uses the mainline msm8916 audio blocks
-  directly: `lpass-cpu` at `0x7708000`, the LPASS digital codec at `0x771c000`
-  (`qcom,msm8916-wcd-digital-codec`) and the PMIC analog codec at SPMI
-  `0xf000` (`qcom,pm8916-wcd-analog-codec`, CODEC version 2 = CONGA).  The
-  msm8909 GCC audio clocks are missing upstream and are added by
-  `patches/0006`; `patches/0007` renames the digital codec's PDM outputs so the
-  digital→analog PDM DAPM route is not overwritten.  The apq8016 sound card
-  registers as card 0 with `pcmC0D0p`.
-
-  Playback is driven with the initramfs tools (no alsa-lib):
-
-  ```text
-  gkiw-amixer set "RX3 Digital Volume" 84
-  gkiw-amixer set "SPK DAC Switch" 1
-  gkiw-amixer set "RX3 MIX1 INP1" 3   # route AIF1 RX1 to the RX3/speaker chain
-  gkiw-aplay 3 100                    # 100 Hz tone
-  ```
-
-  TLMM GPIO 98 is the external speaker PA enable (active low) and is held low
-  by a gpio-hog.  `gkiw-audiotest` samples the accelerometer while playing; on
-  the test unit it does not see the speaker, so audible output still needs a
-  physical check.  The PMIC analog codec currently runs the PM8916 2.0 register
-  defaults rather than the PM8909 CONGA table; capture/mic and the Q6/APR audio
-  path are not implemented.
 * **ALS/proximity**: the Epticore EM3071x at `0x24` on QUP1 is enabled by a
   minimal local IIO driver (`patches/0003-em3071x-als-prox.patch`) derived from
   the vendor driver. It reports a 12-bit ALS count with a nominal `raw * 10`
@@ -159,6 +135,63 @@ and Bluetooth (`qcom,wcnss-bt`) is not enabled yet.
   SMBus *word* reads; userspace `i2c-dev` SMBus access wedges this QUP, so the
   read lives in the driver. Baseline on the test unit: `raw 1`, `input 0`
   (far); near/far still needs a physical target over the sensor.
+
+## Audio
+
+Playback and capture use the mainline msm8916 audio blocks directly, without
+the DSP: `lpass-cpu` at `0x7708000`, the LPASS digital codec at `0x771c000`
+(`qcom,msm8916-wcd-digital-codec`) and the PM8916-compatible WCD analog block
+inside PM8909 at SPMI `0xf000` (`qcom,pm8916-wcd-analog-codec`).  The part
+reports CODEC version 2, which is Qualcomm's "CONGA" (MSM8909) variant, not the
+PM8916 2.0 register map.
+
+The bring-up needed these fixes:
+
+* `patches/0006` adds the msm8909 GCC audio clocks (upstream only had the ULT
+  reset); the codec MCLK runs at 9.6 MHz and the primary I2S bit clock at
+  1.536 MHz.
+* `patches/0007` renames the digital codec's PDM outputs so the machine-level
+  digital -> analog PDM route is not overwritten by the analog codec's
+  identically named widgets.
+* `patches/0008` adds the CONGA register defaults.  The critical one is
+  `MASTER_BIAS_CTL = 0x30`: the PM8916 defaults leave it at zero, which leaves
+  the analog block dead for both DAC and ADC even though every DAPM widget
+  reports "On".
+* `patches/0009` adds Speaker/Ext Speaker/Earpiece sinks to the machine driver
+  and applies the card pinctrl at probe.
+* The codec rails are wired in DT: `vdd-cdc-io` = `pm8909_l5`,
+  `vdd-cdc-tx-rx-cx` = `pm8909_s2`, `vdd-micbias` = `pm8909_l13`.
+* The LPASS/PMIC PDM link runs over TLMM GPIOs 59-64 (`cdc_pdm0`); the sound
+  node's `cdc_pdm_default` state muxes them.
+
+Loudspeaker playback (PMIC class-D amp, RX3 chain):
+
+```text
+gkiw-amixer set "RX3 Digital Volume" 84
+gkiw-amixer set "SPK DAC Switch" 1
+gkiw-amixer set "RX3 MIX1 INP1" 3
+gkiw-aplay 3 100          # seconds, Hz
+```
+
+The initramfs applies the three mixer settings at boot, so plain `gkiw-aplay`
+works.  `gkiw-audiotest [secs] [Hz]` plays a tone and compares the
+accelerometer RMS idle vs playing; 200 Hz gives about 3.7-4.0x on this unit.
+
+Handset capture (AMIC1 -> ADC1, mic bias 2.8 V):
+
+```text
+gkiw-amixer set "ADC1 Volume" 1
+gkiw-amixer set "DEC1 MUX" 1     # ADC1
+gkiw-arec 3                      # RMS per channel + 100 Hz/1 kHz bins
+```
+
+Capture uses a second DAI link (`WCD-Capture`, tertiary MI2S + codec DAI 1),
+matching the stock layout (playback on MI2S0, capture on MI2S2).  Recording
+1 kHz while `gkiw-aplay 6 1000` plays shows a clear 1 kHz peak (Goertzel ~660
+vs ~0.4 idle), which is also the quickest way to check the speaker headlessly.
+
+Still open: headphone/earpiece routing and jack detection, analog gain tables,
+and the Q6/AFE voice path.
 
 ## Modem Q6 and audio services
 

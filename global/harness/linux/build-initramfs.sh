@@ -39,6 +39,7 @@ mkdir -p "$TMP/root/bin"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-vibtest" "$ROOT/global/harness/linux/gkiw-vibtest.c" -lm
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-aplay" "$ROOT/global/harness/linux/gkiw-aplay.c" -lm
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-amixer" "$ROOT/global/harness/linux/gkiw-amixer.c"
+"$CC" -static -O2 -o "$TMP/root/bin/gkiw-arec" "$ROOT/global/harness/linux/gkiw-arec.c" -lm
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-audiotest" "$ROOT/global/harness/linux/gkiw-audiotest.c" -lm
 FW=${AC50FHE_FW:-$HOME/tmp/ac50fhe-fw}
 if [ -d "$FW/non-hlos/image" ] && [ -f "$FW/WCNSS_qcom_wlan_nv.bin" ]; then

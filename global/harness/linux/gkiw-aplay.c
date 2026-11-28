@@ -106,6 +106,7 @@ int main(int argc, char **argv)
 	double freq = DEFAULT_FREQ, phase = 0, step;
 	int16_t *buf;
 	unsigned long long frames = 0, total;
+	unsigned int underruns = 0;
 	char path[64];
 
 	if (argc > 1)
@@ -186,10 +187,22 @@ int main(int argc, char **argv)
 		xfer.frames = n;
 		ret = ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer);
 		if (ret < 0) {
+			if (errno == EPIPE) {
+				underruns++;
+				xioctl(fd, SNDRV_PCM_IOCTL_PREPARE, NULL,
+				       "prepare");
+				continue;
+			}
 			fprintf(stderr, "write: %s\n", strerror(errno));
 			break;
 		}
 		if (xfer.result < 0) {
+			if (xfer.result == -EPIPE) {
+				underruns++;
+				xioctl(fd, SNDRV_PCM_IOCTL_PREPARE, NULL,
+				       "prepare");
+				continue;
+			}
 			fprintf(stderr, "write: %s\n", strerror(-xfer.result));
 			break;
 		}
@@ -199,6 +212,6 @@ int main(int argc, char **argv)
 	xioctl(fd, SNDRV_PCM_IOCTL_DRAIN, NULL, "drain");
 	free(buf);
 	close(fd);
-	printf("played %llu frames\n", frames);
+	printf("played %llu frames (%u underruns)\n", frames, underruns);
 	return 0;
 }

@@ -406,6 +406,17 @@ int main(void)
 		_exit(0);
 	}
 
+	/* Route the loudspeaker once the sound card has appeared. */
+	if (fork() == 0) {
+		sleep(3);
+		execl("/bin/busybox", "busybox", "sh", "-c",
+		      "/bin/gkiw-amixer set 'RX3 Digital Volume' 84; "
+		      "/bin/gkiw-amixer set 'SPK DAC Switch' 1; "
+		      "/bin/gkiw-amixer set 'RX3 MIX1 INP1' 3",
+		      NULL);
+		_exit(0);
+	}
+
 	/* Draw the bars once the VT/fbcon has settled. */
 	if (fork() == 0) {
 		sleep(3);

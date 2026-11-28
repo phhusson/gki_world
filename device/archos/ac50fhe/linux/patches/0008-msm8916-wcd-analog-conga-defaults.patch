@@ -1,0 +1,52 @@
+diff --git a/sound/soc/codecs/msm8916-wcd-analog.c b/sound/soc/codecs/msm8916-wcd-analog.c
+index b0934faa7..c29327daf 100644
+--- a/sound/soc/codecs/msm8916-wcd-analog.c
++++ b/sound/soc/codecs/msm8916-wcd-analog.c
+@@ -699,6 +699,25 @@ static int pm8916_wcd_analog_enable_ear_pa(struct snd_soc_dapm_widget *w,
+ 	return 0;
+ }
+ 
++/* MSM8909/PM8909 (CODEC version 2 is "CONGA" on that part). */
++static const struct reg_default wcd_reg_defaults_conga[] = {
++	{CDC_D_PERPH_SUBTYPE, 0x02},
++	{CDC_D_SEC_ACCESS, 0xA5},
++	{CDC_D_PERPH_RESET_CTL3, 0x0F},
++	{CDC_A_SEC_ACCESS, 0xA5},
++	{CDC_A_PERPH_RESET_CTL3, 0x0F},
++	{CDC_A_TX_1_2_OPAMP_BIAS, 0x4C},
++	{CDC_A_NCP_FBCTRL, 0x28},
++	{CDC_A_SPKR_DRV_CTL, 0x69},
++	{CDC_A_SPKR_DRV_DBG, 0x01},
++	{CDC_A_PERPH_SUBTYPE, 0x0A},
++	{CDC_A_SPKR_DAC_CTL, 0x03},
++	{CDC_A_SPKR_OCP_CTL, 0xE1},
++	{CDC_A_MASTER_BIAS_CTL, 0x30},
++	{CDC_A_RX_COM_OCP_CTL, 0x12},
++	{CDC_A_RX_COM_OCP_COUNT, 0xFF},
++};
++
+ static const struct reg_default wcd_reg_defaults_2_0[] = {
+ 	{CDC_A_RX_COM_OCP_CTL, 0xD1},
+ 	{CDC_A_RX_COM_OCP_COUNT, 0xFF},
+@@ -741,9 +760,18 @@ static int pm8916_wcd_analog_probe(struct snd_soc_component *component)
+ 	snd_soc_component_write(component, CDC_D_PERPH_RESET_CTL4, 0x01);
+ 	snd_soc_component_write(component, CDC_A_PERPH_RESET_CTL4, 0x01);
+ 
+-	for (reg = 0; reg < ARRAY_SIZE(wcd_reg_defaults_2_0); reg++)
+-		snd_soc_component_write(component, wcd_reg_defaults_2_0[reg].reg,
+-			      wcd_reg_defaults_2_0[reg].def);
++	if (priv->codec_version == 2) {
++		/* CONGA (MSM8909): the PM8916 2.0 table is not valid. */
++		for (reg = 0; reg < ARRAY_SIZE(wcd_reg_defaults_conga); reg++)
++			snd_soc_component_write(component,
++				      wcd_reg_defaults_conga[reg].reg,
++				      wcd_reg_defaults_conga[reg].def);
++	} else {
++		for (reg = 0; reg < ARRAY_SIZE(wcd_reg_defaults_2_0); reg++)
++			snd_soc_component_write(component,
++				      wcd_reg_defaults_2_0[reg].reg,
++				      wcd_reg_defaults_2_0[reg].def);
++	}
+ 
+ 	priv->component = component;
+ 

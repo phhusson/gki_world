@@ -440,6 +440,12 @@
 				  "cdc_hphr_cnp_int",
 				  "cdc_hphl_cnp_int";
 		#sound-dai-cells = <1>;
+		qcom,micbias-lvl = <2800>;
+		qcom,micbias1-ext-cap;
+		qcom,micbias2-ext-cap;
+		vdd-cdc-io-supply = <&pm8909_l5>;
+		vdd-cdc-tx-rx-cx-supply = <&pm8909_s2>;
+		vdd-micbias-supply = <&pm8909_l13>;
 		status = "okay";
 	};
 };
@@ -480,9 +486,17 @@
 		reg = <0x7702000 0x4>, <0x7702004 0x4>;
 		reg-names = "mic-iomux", "spkr-iomux";
 		model = "Archos 50f Helium";
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&cdc_pdm_default>;
+		pinctrl-1 = <&cdc_pdm_sleep>;
 		audio-routing = "PDM_RX1", "PDM_RX1_DIG",
 				"PDM_RX2", "PDM_RX2_DIG",
-				"PDM_RX3", "PDM_RX3_DIG";
+				"PDM_RX3", "PDM_RX3_DIG",
+				"Speaker", "SPK_OUT",
+				"Ext Speaker", "HPH_L",
+				"Ext Speaker", "HPH_R",
+				"Earpiece", "EAR",
+				"AMIC1", "MIC BIAS Internal1";
 		status = "okay";
 
 		dai-link-primary {
@@ -496,10 +510,38 @@
 				sound-dai = <&lpass_codec 0>, <&pm8909_codec 0>;
 			};
 		};
+
+		dai-link-tertiary {
+			link-name = "WCD-Capture";
+
+			cpu {
+				sound-dai = <&lpass MI2S_TERTIARY>;
+			};
+
+			codec {
+				sound-dai = <&lpass_codec 1>, <&pm8909_codec 1>;
+			};
+		};
 	};
 };
 
 &tlmm {
+	cdc_pdm_default: cdc-pdm-default {
+		pins = "gpio59", "gpio60", "gpio61",
+		       "gpio62", "gpio63", "gpio64";
+		function = "cdc_pdm0";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	cdc_pdm_sleep: cdc-pdm-sleep {
+		pins = "gpio59", "gpio60", "gpio61",
+		       "gpio62", "gpio63", "gpio64";
+		function = "cdc_pdm0";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
 	spk_ext_pa: spk-ext-pa-hog {
 		gpio-hog;
 		gpios = <98 GPIO_ACTIVE_HIGH>;

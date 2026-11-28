@@ -243,3 +243,29 @@ DAPM path during playback (all On): AIF1 Playback -> I2S RX1 -> RX3 MIX1 INP1
 (RX1) -> RX3 MIX1 -> RX3 INT -> PDM_RX3_DIG -> PMIC PDM_RX3 -> SPK DAC ->
 SPK PA -> SPK_OUT.  The external speaker PA enable is TLMM GPIO 98, held low
 by a gpio-hog.
+
+Audio bring-up (direct LPASS, no DSP):
+
+```text
+snd: card 0 "Archos 50f Helium"  pcmC0D0p (playback), pcmC0D1c (capture)
+codec_digcodec_clk_src           9600000 Hz   enabled (mclk)
+gcc_ultaudio_lpaif_pri_i2s_clk   1536000 Hz   enabled (primary bit clock)
+PMIC 0xf105 (PERPH_SUBTYPE)      0x0a  -> CONGA
+PMIC 0xf146 (MASTER_BIAS_CTL)    0x30  (required; 0x00 = dead analog block)
+# gkiw-aplay 3 100
+using /dev/snd/pcmC0D0p, 48000 Hz, 2 ch, period 1024, 0 underruns
+# gkiw-audiotest 4 200
+total rms idle 2.49, playing 9.14, ratio 3.7x
+```
+
+Microphone while playing a 1 kHz tone (working speaker + working capture):
+
+```text
+# gkiw-arec 3
+ch0: rms 1094.8 peak 32768
+tone 100Hz: 3.4  tone 1kHz: 659.3
+```
+
+Root causes fixed: CONGA register defaults (master bias 0x30), codec supplies
+(l5/s2/l13), PDM pinmux on GPIO59-64 (cdc_pdm0), machine DAPM routes and the
+tertiary capture DAI link, plus the digital-codec PDM widget rename.
