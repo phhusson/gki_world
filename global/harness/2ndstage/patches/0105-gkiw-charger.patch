@@ -1,0 +1,439 @@
+diff --git a/arch/arm/dts/mt6739-ktouch-i9.dts b/arch/arm/dts/mt6739-ktouch-i9.dts
+index 2c02df2b..d02a1d98 100644
+--- a/arch/arm/dts/mt6739-ktouch-i9.dts
++++ b/arch/arm/dts/mt6739-ktouch-i9.dts
+@@ -22,6 +22,7 @@
+ 
+ 	aliases {
+ 		serial0 = &uart0;
++		i2c1 = &i2c1;
+ 	};
+ 
+ 	chosen {
+@@ -76,6 +77,16 @@
+ 		status = "okay";
+ 	};
+ 
++	i2c1: i2c@11008000 {
++		compatible = "mediatek,mt6739-i2c";
++		reg = <0x0 0x11008000 0x0 0x1000>,
++		      <0x0 0x11000180 0x0 0x80>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		clock-frequency = <100000>;
++		status = "okay";
++	};
++
+ 	usb0: usb@11200000 {
+ 		compatible = "mediatek,mt6739-usb20";
+ 		reg = <0x0 0x11200000 0x0 0x10000>,	/* MUSB */
+diff --git a/board/mediatek/mt6739/board.c b/board/mediatek/mt6739/board.c
+index 2e19c50e..2e347cad 100644
+--- a/board/mediatek/mt6739/board.c
++++ b/board/mediatek/mt6739/board.c
+@@ -14,6 +14,7 @@
+ #include <command.h>
+ #include <env.h>
+ #include <fastboot.h>
++#include <i2c.h>
+ #include <linux/libfdt.h>
+ #include <init.h>
+ #include <log.h>
+@@ -25,6 +26,7 @@
+ #include <cpu_func.h>
+ #include <linux/bitops.h>
+ #include <linux/delay.h>
++#include <linux/errno.h>
+ #include <irq_func.h>
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+@@ -83,6 +85,28 @@ static inline void gkiw_beacon(unsigned int ms) { }
+ #define MTK_INFRA_AO_BASE		0x10001000
+ #define MTK_INFRA0_CG_CLR		0x84
+ #define MTK_INFRA_UART0_BIT		22
++#define MTK_INFRA_I2C1_BIT		12
++#define MTK_INFRA2_CG_CLR		0xa8
++#define MTK_INFRA_I2C1_ARB_BIT		21
++#define MTK_INFRA_I2C1_IMM_BIT		22
++
++/*
++ * The board uses a Richtek RT9466 switch charger on i2c1 (0x11008000, 0x53).
++ * Its watchdog is enabled by the first-stage charger stack; any I2C access
++ * resets it, and nobody in U-Boot did, so charging stopped a few seconds
++ * after the second stage started.
++ */
++#define RT9466_ADDR			0x53
++#define RT9466_REG_CHG_CTRL13		0x0d
++#define RT9466_REG_CHG_ADC		0x11
++#define RT9466_REG_ADC_DATA_H		0x44
++#define RT9466_WDT_EN			BIT(7)
++#define RT9466_ADC_START		BIT(0)
++#define RT9466_ADC_IN_SEL_SHIFT		4
++#define RT9466_ADC_IN_SEL_MASK		0xf0
++#define RT9466_ADC_VBUS_DIV2		2
++#define RT9466_ADC_VBAT			4
++#define RT9466_ADC_IBAT			9
+ 
+ #define MTK_TOPCKGEN_BASE		0x10000000
+ #define MTK_CLK_CFG_UPDATE		0x04
+@@ -364,6 +388,133 @@ int fastboot_set_reboot_flag(enum fastboot_reboot_reason reason)
+ 	return ret;
+ }
+ 
++static int gkiw_charger_get(struct udevice **chip)
++{
++	int ret;
++
++	/* LK leaves these gates on, but make sure after a warm reset. */
++	writel(BIT(MTK_INFRA_I2C1_BIT),
++	       (void __iomem *)(MTK_INFRA_AO_BASE + MTK_INFRA0_CG_CLR));
++	writel(BIT(MTK_INFRA_I2C1_ARB_BIT) | BIT(MTK_INFRA_I2C1_IMM_BIT),
++	       (void __iomem *)(MTK_INFRA_AO_BASE + MTK_INFRA2_CG_CLR));
++
++	ret = i2c_get_chip_for_busnum(1, RT9466_ADDR, 1, chip);
++	if (ret)
++		ret = i2c_get_chip_for_busnum(0, RT9466_ADDR, 1, chip);
++	return ret;
++}
++
++static int gkiw_charger_wdt_disable(void)
++{
++	struct udevice *chip;
++	u8 val;
++	int ret;
++
++	ret = gkiw_charger_get(&chip);
++	if (ret) {
++		printf("gkiw: charger i2c probe failed (%d)\n", ret);
++		return ret;
++	}
++
++	ret = dm_i2c_read(chip, RT9466_REG_CHG_CTRL13, &val, 1);
++	if (ret) {
++		printf("gkiw: charger register read failed (%d)\n", ret);
++		return ret;
++	}
++	printf("gkiw: rt9466 CHG_CTRL13=0x%02x\n", val);
++	if (!(val & RT9466_WDT_EN))
++		return 0;
++
++	val &= ~RT9466_WDT_EN;
++	ret = dm_i2c_write(chip, RT9466_REG_CHG_CTRL13, &val, 1);
++	printf("gkiw: charger watchdog %s\n", ret ? "disable failed" : "disabled");
++	return ret;
++}
++
++static int gkiw_charger_read_adc(u8 sel, int *raw)
++{
++	struct udevice *chip;
++	u8 adc, data[2];
++	int i, ret;
++
++	ret = gkiw_charger_get(&chip);
++	if (ret)
++		return ret;
++
++	ret = dm_i2c_read(chip, RT9466_REG_CHG_ADC, &adc, 1);
++	if (ret)
++		return ret;
++	adc = (adc & ~RT9466_ADC_IN_SEL_MASK) |
++	      (sel << RT9466_ADC_IN_SEL_SHIFT);
++	ret = dm_i2c_write(chip, RT9466_REG_CHG_ADC, &adc, 1);
++	if (ret)
++		return ret;
++
++	/* Start a conversion and wait for the START bit to self-clear. */
++	adc |= RT9466_ADC_START;
++	ret = dm_i2c_write(chip, RT9466_REG_CHG_ADC, &adc, 1);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < 10; i++) {
++		mdelay(5);
++		ret = dm_i2c_read(chip, RT9466_REG_CHG_ADC, &adc, 1);
++		if (ret)
++			return ret;
++		if (!(adc & RT9466_ADC_START))
++			break;
++	}
++	if (i == 10)
++		return -ETIMEDOUT;
++
++	ret = dm_i2c_read(chip, RT9466_REG_ADC_DATA_H, data, 2);
++	if (ret)
++		return ret;
++
++	*raw = (data[0] << 8) | data[1];
++	return 0;
++}
++
++/*
++ * Approximate, but enough to see whether the battery is charging or draining.
++ * VBAT is 5 mV/LSB, IBAT 50 mA/LSB, VBUS_DIV2 10 mV/LSB.  The vendor applies
++ * an input-current dependent correction to IBAT; we show the raw unit.
++ */
++int gkiw_battery_get(int *mv, int *ma, int *online)
++{
++	int vbat, ibat, vbus;
++
++	if (gkiw_charger_read_adc(RT9466_ADC_VBAT, &vbat) ||
++	    gkiw_charger_read_adc(RT9466_ADC_IBAT, &ibat))
++		return -EIO;
++
++	*mv = vbat * 5;
++	*ma = ibat * 50;
++	*online = 0;
++	if (!gkiw_charger_read_adc(RT9466_ADC_VBUS_DIV2, &vbus))
++		*online = vbus * 10 >= 3500;
++	return 0;
++}
++
++int gkiw_fastboot_battery(const char *name, char *value, int len)
++{
++	int mv, ma, online;
++
++	if (gkiw_battery_get(&mv, &ma, &online))
++		return -EIO;
++
++	if (!strcmp(name, "battery-voltage"))
++		snprintf(value, len, "%d", mv);
++	else if (!strcmp(name, "battery-current"))
++		snprintf(value, len, "%d", ma);
++	else if (!strcmp(name, "charger-online"))
++		snprintf(value, len, "%d", online);
++	else
++		return -ENOENT;
++
++	return 0;
++}
++
+ /*
+  * OEM hook for the development loop.  "fastboot oem gkiw ..." runs a
+  * second-stage command and, for the watchdog, remembers the requested
+@@ -442,6 +593,31 @@ void fastboot_oem_board(char *cmd_parameter, void *data, u32 size,
+ 		return;
+ 	}
+ 
++	if (!strcmp(arg, "charger")) {
++		int mv, ma, online;
++		char buf[96];
++
++		if (!gkiw_battery_get(&mv, &ma, &online)) {
++			snprintf(buf, sizeof(buf),
++				 "vbat=%dmV ibat=%dmA vbus_online=%d",
++				 mv, ma, online);
++			fastboot_okay(buf, response);
++		} else {
++			fastboot_fail("charger read failed", response);
++		}
++		return;
++	}
++
++	if (!strcmp(arg, "charger wdt")) {
++		int ret = gkiw_charger_wdt_disable();
++		char buf[64];
++
++		snprintf(buf, sizeof(buf), "charger watchdog %s (%d)",
++			 ret ? "failed" : "disabled", ret);
++		fastboot_okay(buf, response);
++		return;
++	}
++
+ 	fastboot_fail("unsupported oem gkiw command", response);
+ }
+ 
+@@ -503,6 +679,14 @@ int board_late_init(void)
+ 		}
+ 	}
+ 
++	/*
++	 * The RT9466 watchdog is armed by the first-stage charger stack and is
++	 * only reset by I2C traffic.  U-Boot has no charger driver, so charging
++	 * would stop a few seconds after handoff.  Disable the watchdog while
++	 * the second stage owns the charger.
++	 */
++	gkiw_charger_wdt_disable();
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/fastboot/fb_getvar.c b/drivers/fastboot/fb_getvar.c
+index a85e1b09..c28685a2 100644
+--- a/drivers/fastboot/fb_getvar.c
++++ b/drivers/fastboot/fb_getvar.c
+@@ -16,6 +16,19 @@
+ #include <vsprintf.h>
+ #include <linux/printk.h>
+ 
++/*
++ * Optional board-provided values.  The MT6739 second stage implements these
++ * from the RT9466 charger ADC; other boards leave the weak version.
++ */
++__weak int gkiw_fastboot_battery(const char *name, char *value, int len)
++{
++	return -ENODEV;
++}
++
++static void getvar_battery_voltage(char *var_parameter, char *response);
++static void getvar_battery_current(char *var_parameter, char *response);
++static void getvar_charger_online(char *var_parameter, char *response);
++
+ static void getvar_version(char *var_parameter, char *response);
+ static void getvar_version_bootloader(char *var_parameter, char *response);
+ static void getvar_downloadsize(char *var_parameter, char *response);
+@@ -97,6 +110,18 @@ static const struct {
+ 		.dispatch = getvar_unlocked,
+ 		.list = true
+ #endif
++	}, {
++		.variable = "battery-voltage",
++		.dispatch = getvar_battery_voltage,
++		.list = true
++	}, {
++		.variable = "battery-current",
++		.dispatch = getvar_battery_current,
++		.list = true
++	}, {
++		.variable = "charger-online",
++		.dispatch = getvar_charger_online,
++		.list = true
+ 	}, {
+ 		.variable = "is-userspace",
+ 		.dispatch = getvar_is_userspace,
+@@ -104,6 +129,36 @@ static const struct {
+ 	}
+ };
+ 
++static void getvar_battery_voltage(char *var_parameter, char *response)
++{
++	char value[48];
++
++	if (gkiw_fastboot_battery("battery-voltage", value, sizeof(value)))
++		fastboot_okay("unavailable", response);
++	else
++		fastboot_okay(value, response);
++}
++
++static void getvar_battery_current(char *var_parameter, char *response)
++{
++	char value[48];
++
++	if (gkiw_fastboot_battery("battery-current", value, sizeof(value)))
++		fastboot_okay("unavailable", response);
++	else
++		fastboot_okay(value, response);
++}
++
++static void getvar_charger_online(char *var_parameter, char *response)
++{
++	char value[48];
++
++	if (gkiw_fastboot_battery("charger-online", value, sizeof(value)))
++		fastboot_okay("unavailable", response);
++	else
++		fastboot_okay(value, response);
++}
++
+ /**
+  * Get partition number and size for any storage type.
+  *
+diff --git a/drivers/i2c/mtk_i2c.c b/drivers/i2c/mtk_i2c.c
+index 55381dbe..2c45ee75 100644
+--- a/drivers/i2c/mtk_i2c.c
++++ b/drivers/i2c/mtk_i2c.c
+@@ -248,13 +248,17 @@ static int mtk_i2c_clk_enable(struct mtk_i2c_priv *priv)
+ {
+ 	int ret;
+ 
+-	ret = clk_enable(&priv->clk_main);
+-	if (ret)
+-		return log_msg_ret("enable clk_main", ret);
++	if (priv->clk_main.dev) {
++		ret = clk_enable(&priv->clk_main);
++		if (ret)
++			return log_msg_ret("enable clk_main", ret);
++	}
+ 
+-	ret = clk_enable(&priv->clk_dma);
+-	if (ret)
+-		return log_msg_ret("enable clk_dma", ret);
++	if (priv->clk_dma.dev) {
++		ret = clk_enable(&priv->clk_dma);
++		if (ret)
++			return log_msg_ret("enable clk_dma", ret);
++	}
+ 
+ 	if (priv->clk_arb.dev) {
+ 		ret = clk_enable(&priv->clk_arb);
+@@ -287,13 +291,17 @@ static int mtk_i2c_clk_disable(struct mtk_i2c_priv *priv)
+ 			return log_msg_ret("disable clk_arb", ret);
+ 	}
+ 
+-	ret = clk_disable(&priv->clk_dma);
+-	if (ret)
+-		return log_msg_ret("disable clk_dma", ret);
++	if (priv->clk_dma.dev) {
++		ret = clk_disable(&priv->clk_dma);
++		if (ret)
++			return log_msg_ret("disable clk_dma", ret);
++	}
+ 
+-	ret = clk_disable(&priv->clk_main);
+-	if (ret)
+-		return log_msg_ret("disable clk_main", ret);
++	if (priv->clk_main.dev) {
++		ret = clk_disable(&priv->clk_main);
++		if (ret)
++			return log_msg_ret("disable clk_main", ret);
++	}
+ 
+ 	return 0;
+ }
+@@ -432,7 +440,8 @@ static int mtk_i2c_set_speed(struct udevice *dev, uint speed)
+ 	if (mtk_i2c_clk_enable(priv))
+ 		return log_msg_ret("set_speed enable clk", -1);
+ 
+-	clk_src = clk_get_rate(&priv->clk_main) / I2C_DEFAULT_CLK_DIV;
++	clk_src = (priv->clk_main.dev ? clk_get_rate(&priv->clk_main) :
++		   62400000) / I2C_DEFAULT_CLK_DIV;
+ 	i2c_writel(priv, REG_CLOCK_DIV, (I2C_DEFAULT_CLK_DIV - 1));
+ 	if (priv->speed > MAX_FS_MODE_SPEED) {
+ 		/* Set master code speed register */
+@@ -767,17 +776,22 @@ static int mtk_i2c_of_to_plat(struct udevice *dev)
+ 
+ 	priv->base = dev_remap_addr_index(dev, 0);
+ 	priv->pdmabase = dev_remap_addr_index(dev, 1);
+-	ret = clk_get_by_index(dev, 0, &priv->clk_main);
+-	if (ret)
+-		return log_msg_ret("clk_get_by_index 0", ret);
+ 
+-	ret = clk_get_by_index(dev, 1, &priv->clk_dma);
++	/*
++	 * MT6739: the bootloader has already enabled the I2C gates and this
++	 * build has no clock driver.  Treat the clocks as optional and use
++	 * the fixed i2c_sel rate in mtk_i2c_set_speed().
++	 */
++	if (clk_get_by_index(dev, 0, &priv->clk_main))
++		priv->clk_main.dev = NULL;
++	if (clk_get_by_index(dev, 1, &priv->clk_dma))
++		priv->clk_dma.dev = NULL;
+ 
+ 	/* optional i2c clock */
+ 	clk_get_by_name(dev, "arb", &priv->clk_arb);
+ 	clk_get_by_name(dev, "pmic", &priv->clk_pmic);
+ 
+-	return ret;
++	return 0;
+ }
+ 
+ static int mtk_i2c_probe(struct udevice *dev)
+@@ -869,6 +883,9 @@ static const struct udevice_id mtk_i2c_ids[] = {
+ 	}, {
+ 		.compatible = "mediatek,mt7986-i2c",
+ 		.data = (ulong)&mt7986_soc_data,
++	}, {
++		.compatible = "mediatek,mt6739-i2c",
++		.data = (ulong)&mt76xx_soc_data,
+ 	}, {
+ 		.compatible = "mediatek,mt8183-i2c",
+ 		.data = (ulong)&mt8183_soc_data,
