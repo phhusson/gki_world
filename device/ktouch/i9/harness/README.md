@@ -60,6 +60,20 @@ The UART console is UART0 at `0x11002000`, 921600 8N1, on the phone's debug
 pads. The pinmux is inherited from LK; do not add a UART pinctrl node to the
 U-Boot or Linux devicetree.
 
+## Charging
+
+The board uses a Halo HL7005D switch charger on i2c1 at `0x6a`.  LK writes
+`REG 0x06 = 0x77` (1450 mA / 4.34 V safety); the second stage repeats that
+as its first charger write after power-up, then sets a 500 mA input limit,
+4.34 V termination and clears high-Z mode.  `battery-voltage`,
+`charger-online` and `battery-current-sign` are available over fastboot.
+
+VBUS must actually reach the phone.  A USB-C to USB-C cable only gets VBUS
+after CC negotiation, and the Type-C CC controller (FUSB300) is not brought
+up by U-Boot yet, so C-to-C does not charge.  A USB-A to USB-C cable (VBUS
+always present) or a wall charger works, and the HL7005 then reports
+`STAT=01` (charging) and `VUSB_VALID=1`.
+
 ## Memory map
 
 The phone has at least 2 GiB of RAM, but the development bootloader keeps the
