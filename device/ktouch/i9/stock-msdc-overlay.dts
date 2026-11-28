@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Add the mainline eMMC description to the vendor MT6739 DTB.
+ *
+ * The stock DTB describes the vendor MSDC driver, a VEMC regulator that the
+ * mainline MT6357 regulator driver does not provide yet, and HS400 modes whose
+ * pad tuning is not ported.  The first stage already powers VEMC and muxes the
+ * eMMC pads, so model VEMC as an always-on fixed regulator and stop at HS200.
+ *
+ * Apply with:
+ *   dtc -@ -I dts -O dtb -o overlay.dtbo stock-msdc-overlay.dts
+ *   fdtoverlay -i stock.dtb -o board.dtb overlay.dtbo
+ *   fdtput -d board.dtb /msdc@11230000 mmc-hs400-1_8v
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	fragment@0 {
+		target = <&msdc0>;
+		__overlay__ {
+			compatible = "mediatek,mt6739-mmc";
+			vmmc-supply = <&vemc>;
+			clocks = <&clk_msdc50_0>,
+				 <&infracfg_ao 0>, <&infracfg_ao 1>;
+			clock-names = "source", "hclk", "source_cg";
+			voltage-ranges = <3300 3300 1800 1800>;
+			no-sd;
+			no-sdio;
+		};
+	};
+
+	fragment@1 {
+		target = <&infracfg_ao>;
+		__overlay__ {
+			compatible = "mediatek,mt6739-infracfg",
+				     "mediatek,infracfg_ao", "syscon";
+		};
+	};
+
+	fragment@2 {
+		target-path = "/";
+		__overlay__ {
+			vemc: regulator-vemc {
+				compatible = "regulator-fixed";
+				regulator-name = "vemc";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-always-on;
+			};
+
+			clk_msdc50_0: clk_msdc50_0 {
+				compatible = "fixed-clock";
+				#clock-cells = <0>;
+				clock-frequency = <384000000>;
+				clock-output-names = "msdc50_0_sel";
+			};
+		};
+	};
+};

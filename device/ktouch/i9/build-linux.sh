@@ -5,6 +5,7 @@
 #
 # Usage:
 #   device/ktouch/i9/build-linux.sh [--kernel <dir>] [--dtb <stock.dtb>]
+#                                   [--dtb-overlay <overlay.dts>]
 #
 # Environment:
 #   GKIW_BOOTIMG_DTB  use this DTB as the boot image second stage (the stock
@@ -26,6 +27,7 @@ JOBS=${JOBS:-$(nproc)}
 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
 CC=${CC:-aarch64-linux-gnu-gcc}
 DTB=${GKIW_BOOTIMG_DTB:-}
+DTB_OVERLAY=
 TMPDIR=${TMPDIR:-$ROOT/.bootloader/tmp}
 export TMPDIR
 
@@ -33,6 +35,7 @@ while [ $# -gt 0 ]; do
 	case "$1" in
 	--kernel) KERNEL=$2; shift 2 ;;
 	--dtb) DTB=$2; shift 2 ;;
+	--dtb-overlay) DTB_OVERLAY=$2; shift 2 ;;
 	*) echo "unknown argument: $1" >&2; exit 1 ;;
 	esac
 done
@@ -77,6 +80,29 @@ if [ -z "$DTB" ]; then
 	DTB=$KERNEL/arch/arm64/boot/dts/mediatek/mt6739-ktouch-i9.dtb
 fi
 [ -f "$DTB" ] || { echo "missing DTB: $DTB" >&2; exit 1; }
+
+if [ -n "$DTB_OVERLAY" ]; then
+	case "$DTB_OVERLAY" in
+	/*) ;;
+	*) DTB_OVERLAY=$ROOT/$DTB_OVERLAY ;;
+	esac
+	[ -f "$DTB_OVERLAY" ] || {
+		echo "missing DTB overlay: $DTB_OVERLAY" >&2
+		exit 1
+	}
+	for tool in dtc fdtoverlay fdtput; do
+		command -v "$tool" >/dev/null || {
+			echo "missing $tool (device-tree-compiler)" >&2
+			exit 1
+		}
+	done
+	dtc -@ -I dts -O dtb -o "$TMP/overlay.dtbo" "$DTB_OVERLAY"
+	fdtoverlay -i "$DTB" -o "$TMP/board.dtb" "$TMP/overlay.dtbo"
+	# Boolean properties cannot be overridden by an overlay; drop HS400
+	# until the pad tuning is ported.
+	fdtput -d "$TMP/board.dtb" /msdc@11230000 mmc-hs400-1_8v
+	DTB=$TMP/board.dtb
+fi
 
 mkdir -p "$OUT"
 mkbootimg \

@@ -522,7 +522,7 @@ index 000000000..7b9c66d0a
 +MODULE_LICENSE("GPL");
 +MODULE_DESCRIPTION("MediaTek MT6739 clock gates");
 diff --git a/drivers/mmc/host/mtk-sd.c b/drivers/mmc/host/mtk-sd.c
-index 69717efef..edf86d7d2 100644
+index 69717efef..fdbd60e7e 100644
 --- a/drivers/mmc/host/mtk-sd.c
 +++ b/drivers/mmc/host/mtk-sd.c
 @@ -646,6 +646,21 @@ static const struct mtk_mmc_compatible mt8173_compat = {
@@ -555,6 +555,127 @@ index 69717efef..edf86d7d2 100644
  	{ .compatible = "mediatek,mt8183-mmc", .data = &mt8183_compat},
  	{ .compatible = "mediatek,mt8196-mmc", .data = &mt8196_compat},
  	{ .compatible = "mediatek,mt8516-mmc", .data = &mt8516_compat},
+@@ -1658,10 +1674,15 @@ static int msdc_ops_switch_volt(struct mmc_host *mmc, struct mmc_ios *ios)
+ 		}
+ 
+ 		/* Apply different pinctrl settings for different signal voltage */
+-		if (ios->signal_voltage == MMC_SIGNAL_VOLTAGE_180)
+-			pinctrl_select_state(host->pinctrl, host->pins_uhs);
+-		else
+-			pinctrl_select_state(host->pinctrl, host->pins_default);
++		if (ios->signal_voltage == MMC_SIGNAL_VOLTAGE_180) {
++			if (host->pinctrl)
++				pinctrl_select_state(host->pinctrl,
++						     host->pins_uhs);
++		} else {
++			if (host->pinctrl)
++				pinctrl_select_state(host->pinctrl,
++						     host->pins_default);
++		}
+ 	}
+ 	return 0;
+ }
+@@ -1731,6 +1752,7 @@ static void msdc_enable_sdio_irq(struct mmc_host *mmc, int enb)
+ 			 * Since the current pinstate is pins_uhs, to ensure pinctrl select take
+ 			 * affect successfully, we change the pinstate to pins_eint firstly.
+ 			 */
++			if (host->pinctrl)
+ 			pinctrl_select_state(host->pinctrl, host->pins_eint);
+ 			ret = dev_pm_set_dedicated_wake_irq_reverse(host->dev, host->eint_irq);
+ 
+@@ -1742,6 +1764,7 @@ static void msdc_enable_sdio_irq(struct mmc_host *mmc, int enb)
+ 				dev_dbg(host->dev, "SDIO eint irq: %d!\n", host->eint_irq);
+ 			}
+ 
++			if (host->pinctrl)
+ 			pinctrl_select_state(host->pinctrl, host->pins_uhs);
+ 		} else {
+ 			dev_pm_clear_wake_irq(host->dev);
+@@ -2994,6 +3017,14 @@ static int msdc_drv_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	if (!mmc->ocr_avail) {
++		u32 mask;
++
++		if (mmc_of_parse_voltage(mmc, &mask) > 0)
++			mmc->ocr_avail = mask;
++	}
++
++
+ 	ret = msdc_of_clock_parse(pdev, host);
+ 	if (ret)
+ 		return ret;
+@@ -3017,24 +3048,37 @@ static int msdc_drv_probe(struct platform_device *pdev)
+ 		return host->irq;
+ 
+ 	host->pinctrl = devm_pinctrl_get(&pdev->dev);
+-	if (IS_ERR(host->pinctrl))
+-		return dev_err_probe(&pdev->dev, PTR_ERR(host->pinctrl),
+-				     "Cannot find pinctrl");
+-
+-	host->pins_default = pinctrl_lookup_state(host->pinctrl, "default");
+-	if (IS_ERR(host->pins_default)) {
+-		dev_err(&pdev->dev, "Cannot find pinctrl default!\n");
+-		return PTR_ERR(host->pins_default);
+-	}
++	if (IS_ERR(host->pinctrl)) {
++		if (PTR_ERR(host->pinctrl) != -ENODEV)
++			return dev_err_probe(&pdev->dev, PTR_ERR(host->pinctrl),
++					     "Cannot find pinctrl");
++		/* The first stage may already have muxed the pads. */
++		host->pinctrl = NULL;
++	}
++
++	if (host->pinctrl) {
++		host->pins_default = pinctrl_lookup_state(host->pinctrl,
++							  "default");
++		if (IS_ERR(host->pins_default)) {
++			dev_err(&pdev->dev, "Cannot find pinctrl default!\n");
++			return PTR_ERR(host->pins_default);
++		}
+ 
+-	host->pins_uhs = pinctrl_lookup_state(host->pinctrl, "state_uhs");
+-	if (IS_ERR(host->pins_uhs)) {
+-		dev_err(&pdev->dev, "Cannot find pinctrl uhs!\n");
+-		return PTR_ERR(host->pins_uhs);
++		host->pins_uhs = pinctrl_lookup_state(host->pinctrl,
++						      "state_uhs");
++		if (IS_ERR(host->pins_uhs)) {
++			dev_err(&pdev->dev, "Cannot find pinctrl uhs!\n");
++			return PTR_ERR(host->pins_uhs);
++		}
++	} else {
++		host->pins_default = NULL;
++		host->pins_uhs = NULL;
+ 	}
+ 
+ 	/* Support for SDIO eint irq ? */
+-	if ((mmc->pm_caps & MMC_PM_WAKE_SDIO_IRQ) && (mmc->pm_caps & MMC_PM_KEEP_POWER)) {
++	if (host->pinctrl &&
++	    (mmc->pm_caps & MMC_PM_WAKE_SDIO_IRQ) &&
++	    (mmc->pm_caps & MMC_PM_KEEP_POWER)) {
+ 		host->eint_irq = platform_get_irq_byname_optional(pdev, "sdio_wakeup");
+ 		if (host->eint_irq > 0) {
+ 			host->pins_eint = pinctrl_lookup_state(host->pinctrl, "state_eint");
+@@ -3292,6 +3336,7 @@ static int msdc_runtime_suspend(struct device *dev)
+ 	if (sdio_irq_claimed(mmc)) {
+ 		if (host->pins_eint) {
+ 			disable_irq(host->irq);
++			if (host->pinctrl)
+ 			pinctrl_select_state(host->pinctrl, host->pins_eint);
+ 		}
+ 
+@@ -3314,7 +3359,8 @@ static int msdc_runtime_resume(struct device *dev)
+ 	msdc_restore_reg(host);
+ 
+ 	if (sdio_irq_claimed(mmc) && host->pins_eint) {
+-		pinctrl_select_state(host->pinctrl, host->pins_uhs);
++		if (host->pinctrl)
++			pinctrl_select_state(host->pinctrl, host->pins_uhs);
+ 		enable_irq(host->irq);
+ 	}
+ 
 diff --git a/drivers/tty/serial/Makefile b/drivers/tty/serial/Makefile
 index a2ccbc508..f91e07a53 100644
 --- a/drivers/tty/serial/Makefile
