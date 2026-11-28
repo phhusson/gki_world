@@ -184,14 +184,14 @@ The bring-up needed these fixes:
 Loudspeaker playback (PMIC class-D amp, RX3 chain):
 
 ```text
-gkiw-amixer set "RX3 Digital Volume" 84
+gkiw-amixer set "RX3 Digital Volume" 64   # 0 dB = 84, 1 dB/step => -20 dB
 gkiw-amixer set "SPK DAC Switch" 1
 gkiw-amixer set "RX3 MIX1 INP1" 3
 gkiw-aplay 3 100          # seconds, Hz
 ```
 
-The initramfs applies the three mixer settings at boot, so plain `gkiw-aplay`
-works.  `gkiw-audiotest [secs] [Hz]` plays a tone and compares the
+The initramfs applies the three mixer settings at boot (at -20 dB), so plain
+`gkiw-aplay` works.  `gkiw-audiotest [secs] [Hz]` plays a tone and compares the
 accelerometer RMS idle vs playing; 200 Hz gives about 3.7-4.0x on this unit.
 
 Handset capture (AMIC1 -> ADC1, mic bias 2.8 V):

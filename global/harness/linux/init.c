@@ -410,7 +410,7 @@ int main(void)
 	if (fork() == 0) {
 		sleep(3);
 		execl("/bin/busybox", "busybox", "sh", "-c",
-		      "/bin/gkiw-amixer set 'RX3 Digital Volume' 84; "
+		      "/bin/gkiw-amixer set 'RX3 Digital Volume' 64; "
 		      "/bin/gkiw-amixer set 'SPK DAC Switch' 1; "
 		      "/bin/gkiw-amixer set 'RX3 MIX1 INP1' 3",
 		      NULL);
