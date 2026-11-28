@@ -44,14 +44,18 @@ phone resets about 60 s after every boot.
 ## Known gaps
 
 * **Display**: a real MDP3 DRM/KMS driver (`patches/0004-mdp3-drm.patch`)
-  takes over the primary DMA that the bootloader left running.  It exposes a
-  fixed 720x1280 RGB888 CRTC/plane and a DPI connector, allocates shmem GEM
-  dumb buffers and page-flips by writing the mapped buffer IOVA to the MDP3
-  primary DMA (register `0x90008`).  The MDSS clocks/GDSC are held on and the PM8909
-  LPG PWM backlight is enabled, so the fbcon and `/dev/fb0` draw on the panel
-  and the initramfs colour bars are visible.  The DSI controller, PHY and panel
-  initialisation are still done by LK; user-triggered modesetting is future
-  work.  The MDP3 is attached to the apps SMMU (`mdp_0` context bank, SID
+  takes over the primary DMA and the DSI-video timing generator that the
+  bootloader left running.  It exposes a fixed 720x1280 RGB888 CRTC/plane and
+  a DPI connector, with the panel's real timing (950x1318 total, 60 Hz, pixel
+  clock 75.126 MHz) decoded from the live LK registers; `enable()` programs the
+  DSI-video timing, the DMA geometry (RGB888 output, 2160-byte stride) and the
+  interface enable, and page-flips write the mapped buffer IOVA to the MDP3
+  primary DMA (register `0x90008`).  The MDSS clocks/GDSC are held on and the
+  PM8909 LPG PWM backlight is enabled, so the fbcon and `/dev/fb0` draw on the
+  panel and the initramfs colour bars are visible.  The DSI host controller,
+  PHY/PLL and panel (reset + init sequence) are still initialised by LK; the
+  driver has no suspend/resume or runtime modeset path yet.  The MDP3 is
+  attached to the apps SMMU (`mdp_0` context bank, SID
   `0xc00`, phandle index 4) through `CONFIG_QCOM_IOMMU`.  GEM objects are
   shmem (no CMA): the plane's `prepare_fb` exports/maps each framebuffer's
   dma-buf through the SMMU and programs the resulting IOVA, and PRIME imports

@@ -101,6 +101,22 @@ attaches/maps it on the display device (apps SMMU, mdp_0 context) and stores
 the IOVA for the MDP3 source address.  Imported dma-bufs use their
 `import_attach` mapping instead.
 
+MDP3 timing generator and DMA programmed by Linux (mode 950x1318, 60 Hz):
+
+```text
+mdp3-drm 1a00000.display-controller: mode 720x1280 htotal 950 vtotal 1318 clock 75126 kHz
+DMA_P_CONFIG=0x001800BF DMA_P_SIZE=0x050002D0 DMA_P_IBUF_Y_STRIDE=0x00000870
+DSI_VIDEO_EN=1 DSI_VIDEO_HSYNC_CTL=0x03B6003C DSI_VIDEO_VSYNC_PERIOD=0x00131B04
+DSI_VIDEO_VSYNC_PULSE_WIDTH=0x00000ED8 DSI_VIDEO_DISPLAY_HCTL=0x03650096
+DSI_VIDEO_DISPLAY_V_START=0x000051A4 DSI_VIDEO_DISPLAY_V_END=0x0012DFA3
+```
+
+These are the real panel timings decoded from what LK leaves running
+(hspw 60, hbp 90, hfp 80; vspw 4, vbp 18, vfp 16).  The driver recomputes and
+rewrites all of them from the DRM mode in `enable()`, so the MDP3 pipeline no
+longer depends on LK's register contents.  The DSI host/PLL/PHY and the panel
+init sequence are still LK's.
+
 PRIME import and page flipping with two foreign dma-bufs (`udmabuf`):
 
 ```text

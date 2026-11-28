@@ -52,24 +52,25 @@ index 000000000..ad9b77f8c
 +obj-$(CONFIG_DRM_MDP3) += mdp3_drm.o
 diff --git a/drivers/gpu/drm/mdp3/mdp3_drm.c b/drivers/gpu/drm/mdp3/mdp3_drm.c
 new file mode 100644
-index 000000000..254b77986
+index 000000000..e92e7f68a
 --- /dev/null
 +++ b/drivers/gpu/drm/mdp3/mdp3_drm.c
-@@ -0,0 +1,387 @@
+@@ -0,0 +1,476 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MDP3 display controller (MSM8909).
 + *
-+ * The second stage leaves the DSI panel and the MDP3 video pipeline running,
-+ * so this driver takes over the primary DMA: a page flip is a write to
-+ * MDP3_REG_DMA_P_IBUF_ADDR and the hardware double-buffers it at vsync.
++ * The second stage leaves the DSI link and the MDP3 video pipeline running,
++ * so this driver takes over the primary DMA and the DSI-video timing
++ * generator.  A page flip is a write to MDP3_REG_DMA_P_IBUF_ADDR and the
++ * hardware double-buffers it at vsync.
 + *
 + * Buffers are shmem GEM objects.  The plane maps each framebuffer's dma-buf
 + * through the display's IOMMU (the apps SMMU, mdp_0 context) in prepare_fb(),
 + * so dumb buffers, PRIME imports from other drivers and PRIME exports all
-+ * reach the MDP3 as IOVAs.  The mode (720x1280, RGB888, 2160-byte stride)
-+ * must match what the bootloader programmed; DSI/PHY/panel modesetting is
-+ * still done by the bootloader.
++ * reach the MDP3 as IOVAs.  The panel timing (720x1280, 950x1318, ~60 Hz,
++ * RGB888) is programmed by the driver; the DSI host, PHY and panel
++ * initialisation are still done by the bootloader.
 + */
 +
 +#include <linux/clk.h>
@@ -95,10 +96,44 @@ index 000000000..254b77986
 +#include <drm/drm_probe_helper.h>
 +#include <drm/drm_simple_kms_helper.h>
 +
++#define MDP3_REG_DMA_P_CONFIG		0x90000
++#define MDP3_REG_DMA_P_SIZE		0x90004
 +#define MDP3_REG_DMA_P_IBUF_ADDR	0x90008
++#define MDP3_REG_DMA_P_IBUF_Y_STRIDE	0x9000c
++#define MDP3_REG_DMA_P_OUT_XY		0x90010
++#define MDP3_REG_DMA_P_FETCH_CFG	0x90074
++
++#define MDP3_REG_DSI_VIDEO_EN		0xf0000
++#define MDP3_REG_DSI_VIDEO_HSYNC_CTL	0xf0004
++#define MDP3_REG_DSI_VIDEO_VSYNC_PERIOD	0xf0008
++#define MDP3_REG_DSI_VIDEO_VSYNC_PULSE_WIDTH	0xf000c
++#define MDP3_REG_DSI_VIDEO_DISPLAY_HCTL	0xf0010
++#define MDP3_REG_DSI_VIDEO_DISPLAY_V_START	0xf0014
++#define MDP3_REG_DSI_VIDEO_DISPLAY_V_END	0xf0018
++#define MDP3_REG_DSI_VIDEO_ACTIVE_HCTL	0xf001c
++#define MDP3_REG_DSI_VIDEO_ACTIVE_V_START	0xf0020
++#define MDP3_REG_DSI_VIDEO_ACTIVE_V_END	0xf0024
++#define MDP3_REG_DSI_VIDEO_HSYNC_SKEW	0xf0030
++#define MDP3_REG_DSI_VIDEO_CTL_POLARITY	0xf0038
++
++#define MDP3_DMA_OUT_SEL_DSI_VIDEO	(3 << 19)
++#define MDP3_DMA_PACK_ALIGN_MSB		BIT(7)
++#define MDP3_DMA_COMP_BITS_8		0x3f
++#define MDP3_DMA_CONFIG_RGB888 \
++	(MDP3_DMA_OUT_SEL_DSI_VIDEO | MDP3_DMA_PACK_ALIGN_MSB | \
++	 MDP3_DMA_COMP_BITS_8)
 +
 +#define MDP3_WIDTH			720
 +#define MDP3_HEIGHT			1280
++#define MDP3_HTOTAL			950
++#define MDP3_VTOTAL			1318
++#define MDP3_HFP			80
++#define MDP3_HSPW			60
++#define MDP3_VFP			16
++#define MDP3_VSPW			4
++
++/* 950 * 1318 * 60 Hz */
++#define MDP3_PIXEL_CLOCK		75126
 +
 +struct mdp3_fb_map {
 +	struct drm_framebuffer *fb;
@@ -123,15 +158,15 @@ index 000000000..254b77986
 +};
 +
 +static const struct drm_display_mode mdp3_mode = {
-+	.clock = 67800,
++	.clock = MDP3_PIXEL_CLOCK,
 +	.hdisplay = MDP3_WIDTH,
-+	.hsync_start = MDP3_WIDTH + 64,
-+	.hsync_end = MDP3_WIDTH + 64 + 8,
-+	.htotal = MDP3_WIDTH + 64 + 8 + 64,
++	.hsync_start = MDP3_WIDTH + MDP3_HFP,
++	.hsync_end = MDP3_WIDTH + MDP3_HFP + MDP3_HSPW,
++	.htotal = MDP3_HTOTAL,
 +	.vdisplay = MDP3_HEIGHT,
-+	.vsync_start = MDP3_HEIGHT + 20,
-+	.vsync_end = MDP3_HEIGHT + 20 + 4,
-+	.vtotal = MDP3_HEIGHT + 20 + 4 + 16,
++	.vsync_start = MDP3_HEIGHT + MDP3_VFP,
++	.vsync_end = MDP3_HEIGHT + MDP3_VFP + MDP3_VSPW,
++	.vtotal = MDP3_VTOTAL,
 +	.width_mm = 62,
 +	.height_mm = 110,
 +	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
@@ -246,6 +281,55 @@ index 000000000..254b77986
 +	kfree(map);
 +}
 +
++static void mdp3_set_timing(struct mdp3_drm *mdp3,
++			    const struct drm_display_mode *mode)
++{
++	u32 htotal = mode->htotal;
++	u32 vsync_period = htotal * mode->vtotal;
++	u32 hspw = mode->hsync_end - mode->hsync_start;
++	u32 hfp = mode->hsync_start - mode->hdisplay;
++	u32 hbp = htotal - mode->hsync_end;
++	u32 vspw = mode->vsync_end - mode->vsync_start;
++	u32 vfp = mode->vsync_start - mode->vdisplay;
++	u32 vbp = mode->vtotal - mode->vsync_end;
++
++	writel(hspw | (htotal << 16),
++	       mdp3->base + MDP3_REG_DSI_VIDEO_HSYNC_CTL);
++	writel(vsync_period, mdp3->base + MDP3_REG_DSI_VIDEO_VSYNC_PERIOD);
++	writel(vspw * htotal,
++	       mdp3->base + MDP3_REG_DSI_VIDEO_VSYNC_PULSE_WIDTH);
++	writel((hbp + hspw) | ((htotal - hfp - 1) << 16),
++	       mdp3->base + MDP3_REG_DSI_VIDEO_DISPLAY_HCTL);
++	writel((vbp + vspw) * htotal,
++	       mdp3->base + MDP3_REG_DSI_VIDEO_DISPLAY_V_START);
++	writel(vsync_period - vfp * htotal - 1,
++	       mdp3->base + MDP3_REG_DSI_VIDEO_DISPLAY_V_END);
++
++	/* No border: the active window covers the whole display. */
++	writel(0, mdp3->base + MDP3_REG_DSI_VIDEO_ACTIVE_HCTL);
++	writel(0, mdp3->base + MDP3_REG_DSI_VIDEO_ACTIVE_V_START);
++	writel(0, mdp3->base + MDP3_REG_DSI_VIDEO_ACTIVE_V_END);
++	writel(0, mdp3->base + MDP3_REG_DSI_VIDEO_HSYNC_SKEW);
++	writel(0, mdp3->base + MDP3_REG_DSI_VIDEO_CTL_POLARITY);
++	writel(1, mdp3->base + MDP3_REG_DSI_VIDEO_EN);
++
++	dev_info(mdp3->dev,
++		 "mode %ux%u htotal %u vtotal %u clock %u kHz\n",
++		 mode->hdisplay, mode->vdisplay, htotal, mode->vtotal,
++		 mode->clock);
++}
++
++static void mdp3_set_dma(struct mdp3_drm *mdp3, struct drm_framebuffer *fb)
++{
++	/* RGB888, 8 bits per component, to the DSI video interface. */
++	writel(MDP3_DMA_CONFIG_RGB888, mdp3->base + MDP3_REG_DMA_P_CONFIG);
++	writel(fb->width | (fb->height << 16),
++	       mdp3->base + MDP3_REG_DMA_P_SIZE);
++	writel(fb->pitches[0], mdp3->base + MDP3_REG_DMA_P_IBUF_Y_STRIDE);
++	writel(0, mdp3->base + MDP3_REG_DMA_P_OUT_XY);
++	writel(0x40, mdp3->base + MDP3_REG_DMA_P_FETCH_CFG);
++}
++
 +static void mdp3_pipe_update(struct drm_simple_display_pipe *pipe,
 +			     struct drm_plane_state *old_state)
 +{
@@ -275,13 +359,18 @@ index 000000000..254b77986
 +			     struct drm_crtc_state *crtc_state,
 +			     struct drm_plane_state *plane_state)
 +{
++	struct mdp3_drm *mdp3 = container_of(pipe, struct mdp3_drm, pipe);
++
++	mdp3_set_timing(mdp3, &crtc_state->mode);
++	if (plane_state->fb)
++		mdp3_set_dma(mdp3, plane_state->fb);
 +	mdp3_pipe_update(pipe, NULL);
 +}
 +
 +static int mdp3_pipe_mode_valid(struct drm_simple_display_pipe *pipe,
 +				const struct drm_display_mode *mode)
 +{
-+	if (mode->hdisplay != MDP3_WIDTH || mode->vdisplay != MDP3_HEIGHT)
++	if (!drm_mode_equal(mode, &mdp3_mode))
 +		return MODE_BAD;
 +	return MODE_OK;
 +}
