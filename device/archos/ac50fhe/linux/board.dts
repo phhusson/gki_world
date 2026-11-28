@@ -119,7 +119,12 @@
 		compatible = "qcom,msm8909-mdp3";
 		reg = <0x1a00000 0x100000>;
 		interrupts = <GIC_SPI 72 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apps_iommu 4>;
+		/*
+		 * The apps IOMMU binds but the MDP3's SID 0xc00 fetches are not
+		 * translated (LCDC underflow, no context fault), so the display
+		 * uses physically contiguous DMA buffers instead.
+		 * iommus = <&apps_iommu 4>;
+		 */
 
 		clocks = <&gcc GCC_MDSS_AHB_CLK>,
 			 <&gcc GCC_MDSS_AXI_CLK>,

@@ -101,47 +101,32 @@ and Bluetooth (`qcom,wcnss-bt`) is not enabled yet.
 
 ## Known gaps
 
-* **Display**: a real MDP3 DRM/KMS driver (`patches/0004-mdp3-drm.patch`)
-  takes over the primary DMA and the DSI-video timing generator that the
-  bootloader left running.  It exposes a fixed 720x1280 RGB888 CRTC/plane and
-  a DPI connector, with the panel's real timing (950x1318 total, 67.796 MHz
-  pixel clock, ~54 Hz) decoded from the live LK and DSI PLL registers;
-  `enable()` programs the
-  DSI-video timing, the DMA geometry (RGB888 output, 2160-byte stride) and the
-  interface enable, and page-flips write the mapped buffer IOVA to the MDP3
-  primary DMA (register `0x90008`).  The MDSS clocks/GDSC are held on and the
-  PM8909 LPG PWM backlight is enabled, so the fbcon and `/dev/fb0` draw on the
-  panel and the initramfs colour bars are visible.  The DSI host controller,
-  PHY/PLL and panel (reset + init sequence) are still initialised by LK; the
-  driver has no suspend/resume or runtime modeset path yet.
+* **Display**: the MDP3 DRM/KMS driver (`patches/0004-mdp3-drm.patch`) takes
+  over the primary DMA and the DSI-video timing generator that the bootloader
+  left running.  It exposes a fixed 720x1280 RGB888 CRTC/plane and a DPI
+  connector with the panel's real timing (950x1318 total, 67.796 MHz pixel
+  clock, ~54 Hz) decoded from LK: hspw/hbp/hfp 60/90/80, vspw/vbp/vfp 4/18/16.
+  `enable()` programs the DSI-video timing, the DMA geometry (RGB888,
+  2160-byte stride) and the interface enable; page flips write the buffer's
+  DMA address to the MDP3 primary DMA (register `0x90008`).  The MDSS
+  clocks/GDSC are held on and the PM8909 LPG PWM backlight is enabled, so the
+  fbcon and `/dev/fb0` appear on the panel.
 
-  **The DSI link itself is not alive.** On the test unit the panel backlight is
-  on but the image is black. The MDP3 side is programmed correctly (DMA source
-  IOVA, 720x1280 RGB888, `DSI_VIDEO_EN=1`, timing generator matching LK), but
-  the DSI host has `DSI_VIDEO_MODE_EN` clear and writes to `DSI_CTRL` do not
-  stick; the DSI PHY registers (`0x1ac8500`) and the `mmss_misc` block
-  (`0x193e000`) read all zero, and `gcc_mdss_byte0_clk` reports 0 Hz.  LK's DSI
-  PHY/PLL setup is not preserved: the byte/pixel clocks are children of the
-  DSI PHY PLL, which only exists inside the full MSM DRM DSI stack upstream,
-  and Linux tears down the unclaimed PHY rails (the stock node uses
-  `pm8909_l2` for `vdda`, `l17` for `vdd`, `l6` for `vddio`; `l2` is disabled
-  at boot).  Making `l2` always-on does not by itself revive the PHY.
+  **The DSI host, PHY/PLL and panel init are still LK's.**  LK leaves the DSI
+  PLL locked (GLB_CFG=0x0f, status bit0=1) and the controller streaming video
+  mode (`DSI_CTRL` at 0x0004 = 0x1f3), which the driver leaves untouched.  The
+  live timing matches the stock `ili9881c_haifei_720p_video` panel node, not
+  the DTB's default `rm68191` entry (LK selects the panel by ID).
 
-  Getting a picture therefore needs a minimal DSI bring-up: program the 28LPM
-  PHY PLL for the panel's 67.796 MHz pixel clock, re-apply the DSI PHY lane/
-  timing configuration, send the otm1284a 720p video-mode init sequence (it is
-  in the stock DTB) and enable DSI video mode.  The MDP3 is
-  attached to the apps SMMU (`mdp_0` context bank, SID
-  `0xc00`, phandle index 4) through `CONFIG_QCOM_IOMMU`.  GEM objects are
-  shmem (no CMA): the plane's `prepare_fb` exports/maps each framebuffer's
-  dma-buf through the SMMU and programs the resulting IOVA, and PRIME imports
-  from another driver use their `import_attach` directly.  Export is available
-  through the standard `DRM_IOCTL_PRIME_HANDLE_TO_FD` path; import through
-  `drm_gem_shmem_prime_import_no_map`.  `global/harness/linux/gkiw-drmtest.c`
-  verifies the import path without any DRM library: it seals two memfds, turns
-  them into dma-bufs with `/dev/udmabuf` (`CONFIG_UDMABUF`), PRIME-imports
-  them, adds framebuffers and alternates SETCRTC.  The MDP3 source register
-  follows the two buffers' distinct IOVAs (`0xffc00000` / `0xff800000`).
+  **Framebuffers are physically contiguous (GEM DMA), not shmem behind the
+  apps SMMU.**  The `qcom,msm-iommu-v2` driver binds and allocates IOVAs, but
+  the MDP3's SID 0xc00 fetches are not translated: with `iommus` enabled the
+  MDP3 reports an LCDC underflow and no context fault, so the panel stays
+  black.  Detaching the MDP3 from the IOMMU and using `drm_gem_dma` fixes it
+  (`CONFIG_DRM_GEM_DMA_HELPER`); the DMA source register then points at a
+  contiguous DRAM buffer.  The IOMMU path is commented out in the board DT
+  until the SMMU stream mapping is understood.  The driver has no
+  suspend/resume or runtime modeset path yet.
 * **ALS/proximity**: the Epticore EM3071x at `0x24` on QUP1 is enabled by a
   minimal local IIO driver (`patches/0003-em3071x-als-prox.patch`) derived from
   the vendor driver. It reports a 12-bit ALS count with a nominal `raw * 10`

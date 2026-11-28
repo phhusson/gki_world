@@ -270,20 +270,22 @@ Root causes fixed: CONGA register defaults (master bias 0x30), codec supplies
 (l5/s2/l13), PDM pinmux on GPIO59-64 (cdc_pdm0), machine DAPM routes and the
 tertiary capture DAI link, plus the digital-codec PDM widget rename.
 
-Display (MDP3 works, DSI link is down):
+Display (working, MDP3 + LK's DSI/PHY/panel):
 
 ```text
-card0-DPI-1 connected, mode 720x1280, fb0 present, backlight on, screen black
-MDP3 @0x1a00000: DMA_P_CONFIG=0x001800BF IBUF=0xFFC00000 stride=0x870
+card0-DPI-1 connected, mode 720x1280, fb0 24bpp stride 2160
+MDP3 @0x1a00000: DMA_P_CONFIG=0x001800BF IBUF=0x96D00000 stride=0x870
                  DSI_VIDEO_EN=1 HSYNC=0x03B6003C VSYNC_PERIOD=0x00131B04
-DSI  @0x1ac8000: DSI_CTRL=0x10030001 (DSI_EN only, VIDEO_MODE_EN clear;
-                 writes to the mode bits do not stick)
-DSI PHY @0x1ac8500 and mmss_misc @0x193e000: all registers read 0
-gcc_mdss_byte0_clk / pclk0_clk: enabled but rate 0 (DSI PHY PLL not running)
-Stock DSI rails: vdda=pm8909_l2 (disabled), vdd=l17 (on), vddio=l6 (on)
+INTR_STATUS=0x0000C000  (no LCDC underflow)
+DSI  @0x1ac8000: DSI_CTRL(0x0004)=0x1f3 (enable + video mode)
+                 CLK_CTRL(0x11c)=0x23f, CLK_STATUS(0x120)=0x47cf (PLL locked)
+DSI PLL @0x1ac8300: GLB_CFG=0x0f, LKDET=0x05, CAL_CFG1=0x34, STATUS=0x01 (locked)
 ```
 
-The px clock and the byte/pixel clocks come from the DSI PHY PLL; LK's PHY
-setup does not survive into Linux, so DSI video mode cannot be enabled.  A
-minimal 28LPM PHY PLL + DSI host video-mode + otm1284a init port is the next
-step for a visible display.
+The apps IOMMU (`qcom,msm-iommu-v2`, `mdp_0`/SID 0xc00) binds and gives
+0xffc00000 IOVAs, but MDP3 fetches are not translated: LCDC underflow with no
+context fault and a black panel.  Detaching the MDP3 from the IOMMU and using
+`drm_gem_dma` (contiguous) makes the panel show the fbcon with correct
+geometry.  Kernel patch 0004 was updated for GEM DMA; the `iommus` property is
+commented out in the board DT.
+
