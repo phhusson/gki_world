@@ -53,9 +53,26 @@ wlan0: <NO-CARRIER,BROADCAST,MULTICAST,UP> ... link/ether 02:00:00:00:00:01
 ```
 
 `wcn36xx` requires `local-mac-address`; the DT currently uses a placeholder
-until the factory MAC is extracted from the NV binary. Association/scan is not
-tested yet because the initramfs has no `iw`/`wpa_supplicant`, and Bluetooth
-(`qcom,wcnss-bt`) is not enabled yet.
+until the factory MAC is extracted from the NV binary. `wlan0` starts
+rfkill-soft-blocked: in the rfkill sysfs ABI `state=0` means *blocked*, so use
+`echo 0 > /sys/class/rfkill/rfkill0/soft` (or `state=1`) before bringing the
+interface up.
+
+A statically linked `iw` can be added to the initramfs with `IW=/path/to/iw`
+(built against static libnl-3/libnl-genl-3). Verified scan:
+
+```text
+# echo 0 > /sys/class/rfkill/rfkill0/soft
+# ip link set wlan0 up
+# iw dev wlan0 scan
+BSS ...
+        freq: 2412.0
+        signal: -38.00 dBm
+        SSID: <access point>
+```
+
+Association itself is not tested yet (no `wpa_supplicant` in the initramfs),
+and Bluetooth (`qcom,wcnss-bt`) is not enabled yet.
 
 ## Storage and input
 

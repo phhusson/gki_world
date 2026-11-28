@@ -155,3 +155,13 @@ wcn36xx: firmware API 1.5.1.2, 12 stations, 2 bssids
 `wlan0` comes up (link/ether 02:00:00:00:00:01). The WCNSS power-domain votes
 need the MSM8909 rpmpd descriptor capped at corner 4; corner 5 wedges the
 PM8909 RPM.
+
+After unblocking rfkill (`echo 0 > /sys/class/rfkill/rfkill0/soft`) and
+`ip link set wlan0 up`, a scan with the static `iw` returns nearby BSSes:
+
+```text
+BSS <bssid>(on wlan0)
+        freq: 2412.0
+        signal: -38.00 dBm
+        SSID: <access point>
+```

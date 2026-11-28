@@ -47,6 +47,11 @@ fi
 cp "$BUSYBOX" "$TMP/root/bin/busybox"
 chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-i2c" "$TMP/root/bin/busybox"
 
+if [ -n "${IW:-}" ] && [ -x "$IW" ]; then
+	cp "$IW" "$TMP/root/bin/iw"
+	echo "initramfs: added iw from $IW"
+fi
+
 mkdir -p "$(dirname "$OUT")"
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) > "$OUT"
 echo "built: $OUT"
