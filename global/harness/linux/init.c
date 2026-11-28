@@ -406,14 +406,12 @@ int main(void)
 		_exit(0);
 	}
 
-	/* Route the loudspeaker once the sound card has appeared. */
+	/* Device-specific boot hook (e.g. audio routing) from the overlay. */
 	if (fork() == 0) {
-		sleep(3);
-		execl("/bin/busybox", "busybox", "sh", "-c",
-		      "/bin/gkiw-amixer set 'RX3 Digital Volume' 64; "
-		      "/bin/gkiw-amixer set 'SPK DAC Switch' 1; "
-		      "/bin/gkiw-amixer set 'RX3 MIX1 INP1' 3",
-		      NULL);
+		sleep(2);
+		if (!access("/etc/gkiw/boot.sh", R_OK))
+			execl("/bin/busybox", "busybox", "sh",
+			      "/etc/gkiw/boot.sh", NULL);
 		_exit(0);
 	}
 

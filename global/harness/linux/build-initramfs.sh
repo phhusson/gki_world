@@ -8,6 +8,9 @@
 # The busybox binary must be statically linked for aarch64. The result is a
 # gzip-compressed cpio archive with /init and /bin/busybox.
 #
+# INITRAMFS_OVERLAY=/path/to/dir copies a device-specific root overlay
+# (for example /etc/gkiw/boot.sh) into the initramfs.
+#
 # AC50FHE_FW=/path/to/fw (default ~/tmp/ac50fhe-fw) adds the WCNSS firmware
 # from non-hlos/image/wcnss.* and WCNSS_qcom_wlan_nv.bin to
 # /lib/firmware/qcom. The blobs are extracted from the stock ROM dump.
@@ -41,6 +44,15 @@ mkdir -p "$TMP/root/bin"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-amixer" "$ROOT/global/harness/linux/gkiw-amixer.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-arec" "$ROOT/global/harness/linux/gkiw-arec.c" -lm
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-audiotest" "$ROOT/global/harness/linux/gkiw-audiotest.c" -lm
+if [ -n "${INITRAMFS_OVERLAY:-}" ]; then
+	[ -d "$INITRAMFS_OVERLAY" ] || {
+		echo "build-initramfs: no such overlay: $INITRAMFS_OVERLAY" >&2
+		exit 1
+	}
+	cp -a "$INITRAMFS_OVERLAY/." "$TMP/root/"
+	echo "initramfs: added overlay $INITRAMFS_OVERLAY"
+fi
+
 FW=${AC50FHE_FW:-$HOME/tmp/ac50fhe-fw}
 if [ -d "$FW/non-hlos/image" ] && [ -f "$FW/WCNSS_qcom_wlan_nv.bin" ]; then
 	mkdir -p "$TMP/root/lib/firmware/qcom"

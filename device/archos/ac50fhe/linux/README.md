@@ -190,8 +190,9 @@ gkiw-amixer set "RX3 MIX1 INP1" 3
 gkiw-aplay 3 100          # seconds, Hz
 ```
 
-The initramfs applies the three mixer settings at boot (at -20 dB), so plain
-`gkiw-aplay` works.  `gkiw-audiotest [secs] [Hz]` plays a tone and compares the
+The device overlay (`initramfs/etc/gkiw/boot.sh`) applies the three mixer
+settings at boot (at -20 dB), so plain `gkiw-aplay` works.  The generic
+initramfs only runs that hook; the mixer names stay in the device tree.  `gkiw-audiotest [secs] [Hz]` plays a tone and compares the
 accelerometer RMS idle vs playing; 200 Hz gives about 3.7-4.0x on this unit.
 
 Handset capture (AMIC1 -> ADC1, mic bias 2.8 V):
@@ -260,6 +261,7 @@ make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- olddefconfig
 make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- -j16 zImage dtbs
 
 BUSYBOX=/path/to/armhf-static-busybox CC=arm-linux-gnueabihf-gcc \
+    INITRAMFS_OVERLAY=device/archos/ac50fhe/linux/initramfs \
     global/harness/linux/build-initramfs.sh /tmp/gkiw-acm-initramfs.cpio.gz
 ```
 
