@@ -44,6 +44,23 @@ mkdir -p "$TMP/root/bin"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-amixer" "$ROOT/global/harness/linux/gkiw-amixer.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-arec" "$ROOT/global/harness/linux/gkiw-arec.c" -lm
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-audiotest" "$ROOT/global/harness/linux/gkiw-audiotest.c" -lm
+# Optional out-of-tree modules: build the gki_world modules against KERNEL_DIR
+# and install the .ko files for the boot hook (or insmod) to load.
+if [ -n "${KERNEL_DIR:-}" ]; then
+	KARCH=${KARCH:-arm}
+	: "${CROSS_COMPILE:=arm-linux-gnueabihf-}"
+	[ -f "$KERNEL_DIR/Module.symvers" ] || {
+		echo "build-initramfs: $KERNEL_DIR/Module.symvers is missing;" >&2
+		echo "  run 'make -C $KERNEL_DIR ARCH=$KARCH CROSS_COMPILE=$CROSS_COMPILE modules' once" >&2
+		exit 1
+	}
+	make -C "$KERNEL_DIR" M="$ROOT" ARCH="$KARCH" \
+	     CROSS_COMPILE="$CROSS_COMPILE" modules
+	mkdir -p "$TMP/root/lib/modules"
+	find "$ROOT/global" -name '*.ko' -exec cp {} "$TMP/root/lib/modules/" \;
+	echo "initramfs: added modules from $ROOT/global"
+fi
+
 if [ -n "${INITRAMFS_OVERLAY:-}" ]; then
 	[ -d "$INITRAMFS_OVERLAY" ] || {
 		echo "build-initramfs: no such overlay: $INITRAMFS_OVERLAY" >&2

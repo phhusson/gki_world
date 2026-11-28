@@ -10,3 +10,4 @@
 # Kbuild descends into directories listed with a trailing slash.
 
 obj-m += global/test_module/
+obj-m += global/drivers/iio/light/

@@ -4,6 +4,9 @@
 # The digital gain control has 1 dB steps with 0 dB at value 84, so 64 is
 # -20 dB.  RX3 MIX1 INP1 = 3 selects I2S RX1 as the source.
 
+# EM3071x light/proximity sensor is an out-of-tree module.
+[ -e /lib/modules/em3071x.ko ] && insmod /lib/modules/em3071x.ko
+
 i=0
 while [ ! -e /dev/snd/pcmC0D0p ] && [ "$i" -lt 50 ]; do
 	sleep 0.2

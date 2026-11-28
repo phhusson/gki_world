@@ -303,3 +303,14 @@ lamp:     in_illuminance_raw 851  (lux = raw * 10)
 The vendor enables PS with config register 0x01 = 0xb0 (PS-only) instead of
 the old combined 0xae sequence; ALS is re-enabled (0x01 = 0xae) after each PS
 read.  Thresholds are 30/60 for this unit (stock 80/250 never triggered).
+
+EM3071x is an out-of-tree module (global/drivers/iio/light/em3071x.c), built
+against the board kernel and installed in the initramfs:
+
+```text
+[    7.312735] em3071x: loading out-of-tree module taints kernel.
+Module                  Size  Used by
+em3071x                12288  0
+/sys/bus/iio/devices/iio:device1 em3071x
+prox_raw 0  prox 0  lux_raw 15  lux 150
+```
