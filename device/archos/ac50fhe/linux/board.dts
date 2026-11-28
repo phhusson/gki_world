@@ -87,10 +87,34 @@
 };
 
 &soc {
+	apps_iommu: iommu@1ef0000 {
+		compatible = "qcom,msm-iommu-v2";
+		reg = <0x1ef0000 0x3000>;
+		ranges = <0 0x1e20000 0x20000>;
+
+		clocks = <&gcc GCC_SMMU_CFG_CLK>,
+			 <&gcc GCC_APSS_TCU_CLK>;
+		clock-names = "iface", "bus";
+
+		qcom,iommu-secure-id = <17>;
+
+		#address-cells = <1>;
+		#size-cells = <1>;
+		#iommu-cells = <1>;
+
+		/* MDP_0, SID 0xc00, context bank 0x1e24000 */
+		iommu-ctx@4000 {
+			compatible = "qcom,msm-iommu-v2-ns";
+			reg = <0x4000 0x1000>;
+			interrupts = <GIC_SPI 105 IRQ_TYPE_LEVEL_HIGH>;
+		};
+	};
+
 	mdp3: display-controller@1a00000 {
 		compatible = "qcom,msm8909-mdp3";
 		reg = <0x1a00000 0x100000>;
 		interrupts = <GIC_SPI 72 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&apps_iommu 4>;
 
 		clocks = <&gcc GCC_MDSS_AHB_CLK>,
 			 <&gcc GCC_MDSS_AXI_CLK>,

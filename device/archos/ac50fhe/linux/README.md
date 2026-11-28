@@ -51,7 +51,11 @@ phone resets about 60 s after every boot.
   LPG PWM backlight is enabled, so the fbcon and `/dev/fb0` draw on the panel
   and the initramfs colour bars are visible.  The DSI controller, PHY and panel
   initialisation are still done by LK; user-triggered modesetting is future
-  work.
+  work.  The MDP3 is attached to the apps SMMU (`mdp_0` context bank, SID
+  `0xc00`, phandle index 4) through `CONFIG_QCOM_IOMMU`, so the scanout address
+  is an IOMMU IOVA (e.g. `0xffc00000`) rather than the CMA physical address.
+  CMA is still the GEM backing allocator; the IOMMU is what makes dma-buf
+  import possible later.
 * **Audio/microphone**: the stock card is `msm8909-skue-snd-card` with the
   internal "tombak" codec and the PM8909 WCD analog block at SPMI `0xf000`
   (`qcom,msm8x16_wcd_codec`). The MSM8909 LPASS/tombak digital side is not
