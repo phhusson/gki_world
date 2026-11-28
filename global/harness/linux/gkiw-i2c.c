@@ -4,8 +4,13 @@
  *
  *   gkiw-i2c <bus> <addr> <reg> [len]
  *   gkiw-i2c <bus> <addr> w <reg> <value>
+ *   gkiw-i2c <bus> <addr> s <reg>          (SMBus word read)
+ *   gkiw-i2c <bus> <addr> sw <reg> <value> (SMBus word write)
  *
  * Prints the bytes read (or the write result) in hex.
+ *
+ * Note: the SMBus ioctl path can wedge the i2c-qup adapter (observed on the
+ * EM3071x bus); prefer plain 2-byte reads for devices that need word reads.
  */
 
 #include <errno.h>
@@ -39,6 +44,31 @@ int main(int argc, char **argv)
 		fprintf(stderr, "open %s: %s\n", path, strerror(errno));
 		return 1;
 	}
+	if (!strcmp(argv[3], "s") || !strcmp(argv[3], "sw")) {
+		union i2c_smbus_data data;
+		struct i2c_smbus_ioctl_data args;
+		int read = !strcmp(argv[3], "s");
+
+		reg = strtol(argv[4], NULL, 0);
+		if (!read)
+			data.word = strtol(argv[5], NULL, 0);
+		args.read_write = read ? I2C_SMBUS_READ : I2C_SMBUS_WRITE;
+		args.command = reg;
+		args.size = I2C_SMBUS_WORD_DATA;
+		args.data = &data;
+		n = ioctl(fd, I2C_SMBUS, &args);
+		if (n < 0) {
+			fprintf(stderr, "smbus %#x: %s\n", reg,
+				strerror(errno));
+			return 1;
+		}
+		if (read)
+			printf("%#04x: %04x\n", reg, data.word);
+		else
+			printf("swrite %#x=%#x: ok\n", reg, data.word);
+		return 0;
+	}
+
 	if (!strcmp(argv[3], "w")) {
 		struct i2c_msg msg = { .addr = addr, .flags = 0, .len = 2 };
 

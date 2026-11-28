@@ -184,3 +184,17 @@ idle      x rms 1.11  y rms 1.95  z rms 1.20  total rms 2.55
 vibrating x rms 86.54 y rms 81.73 z rms 27.41 total rms 122.15
 total rms idle 2.55, vibrating 122.15, ratio 47.9x
 ```
+
+EM3071x proximity channel (vendor PS sequence, register 0x08 low byte):
+
+```text
+# cat /sys/bus/iio/devices/iio:device1/in_proximity_raw
+1
+# cat /sys/bus/iio/devices/iio:device1/in_proximity_input
+0
+# cat /sys/bus/iio/devices/iio:device1/in_illuminance_raw
+1
+```
+
+The unit was not covered, so this is the far state.  The driver applies the
+vendor sequence (02/03/04/0f/05/06/07 then 01=0xae, 30 ms) before each read.

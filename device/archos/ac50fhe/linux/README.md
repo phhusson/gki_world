@@ -131,10 +131,16 @@ and Bluetooth (`qcom,wcnss-bt`) is not enabled yet.
   described by mainline; this needs LPASS nodes, DSP firmware (the stock
   `modem`/NON-HLOS image), a machine driver and UCM. The stock mixer paths are
   in `/etc/mixer_paths_skue_t302.xml` inside the dump's `system.img`.
-* **ALS**: the Epticore EM3071x at `0x24` on QUP1 is enabled by a minimal
-  local IIO driver (`patches/0003-em3071x-als.patch`) derived from the vendor
-  driver. It reports a 12-bit ALS count and a nominal `raw * 10` lux; proximity
-  is not implemented. The part only answers SMBus *word* reads.
+* **ALS/proximity**: the Epticore EM3071x at `0x24` on QUP1 is enabled by a
+  minimal local IIO driver (`patches/0003-em3071x-als-prox.patch`) derived from
+  the vendor driver. It reports a 12-bit ALS count with a nominal `raw * 10`
+  lux, and the proximity count from register `0x08` (low byte) after the
+  vendor's PS setup sequence. The proximity channel exposes `in_proximity_raw`
+  and `in_proximity_input` (0 = far, 1 = near, using the stock thresholds
+  `epticore,prox_th_min = 80` / `prox_th_max = 250`). The part only answers
+  SMBus *word* reads; userspace `i2c-dev` SMBus access wedges this QUP, so the
+  read lives in the driver. Baseline on the test unit: `raw 1`, `input 0`
+  (far); near/far still needs a physical target over the sensor.
 
 ## USB console
 
