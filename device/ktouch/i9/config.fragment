@@ -34,3 +34,12 @@ CONFIG_SMP=y
 # Keep the default 52-bit-capable VA/relocatable layout for now; the PI
 # code falls back to 48-bit at runtime on the Cortex-A53 and we skip the
 # relocation pass when nokaslr gives us a 2 MiB-aligned physical base.
+
+# The Cortex-A53 has no 52-bit VA/LPA2 support.  The arm64 PI code's runtime
+# fallback runs after the initial page tables are built, so keep the protocol
+# at 48-bit VA here or the first MMU enable faults before setup_arch().
+CONFIG_ARM64_VA_BITS_48=y
+# CONFIG_ARM64_VA_BITS_52 is not set
+CONFIG_ARM64_PA_BITS_48=y
+# CONFIG_ARM64_PA_BITS_52 is not set
+# CONFIG_ARM64_LPA2 is not set
