@@ -45,9 +45,9 @@ phone resets about 60 s after every boot.
 
 * **Display**: a real MDP3 DRM/KMS driver (`patches/0004-mdp3-drm.patch`)
   takes over the primary DMA that the bootloader left running.  It exposes a
-  fixed 720x1280 RGB888 CRTC/plane and a DPI connector, allocates dumb buffers
-  from CMA and page-flips by writing the buffer address to the MDP3 primary
-  DMA (register `0x90008`).  The MDSS clocks/GDSC are held on and the PM8909
+  fixed 720x1280 RGB888 CRTC/plane and a DPI connector, allocates shmem GEM
+  dumb buffers and page-flips by writing the mapped buffer IOVA to the MDP3
+  primary DMA (register `0x90008`).  The MDSS clocks/GDSC are held on and the PM8909
   LPG PWM backlight is enabled, so the fbcon and `/dev/fb0` draw on the panel
   and the initramfs colour bars are visible.  The DSI controller, PHY and panel
   initialisation are still done by LK; user-triggered modesetting is future
@@ -57,7 +57,11 @@ phone resets about 60 s after every boot.
   dma-buf through the SMMU and programs the resulting IOVA, and PRIME imports
   from another driver use their `import_attach` directly.  Export is available
   through the standard `DRM_IOCTL_PRIME_HANDLE_TO_FD` path; import through
-  `drm_gem_shmem_prime_import_no_map`.
+  `drm_gem_shmem_prime_import_no_map`.  `global/harness/linux/gkiw-drmtest.c`
+  verifies the import path without any DRM library: it seals two memfds, turns
+  them into dma-bufs with `/dev/udmabuf` (`CONFIG_UDMABUF`), PRIME-imports
+  them, adds framebuffers and alternates SETCRTC.  The MDP3 source register
+  follows the two buffers' distinct IOVAs (`0xffc00000` / `0xff800000`).
 * **Audio/microphone**: the stock card is `msm8909-skue-snd-card` with the
   internal "tombak" codec and the PM8909 WCD analog block at SPMI `0xf000`
   (`qcom,msm8x16_wcd_codec`). The MSM8909 LPASS/tombak digital side is not

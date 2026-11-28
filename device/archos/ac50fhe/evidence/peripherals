@@ -85,8 +85,8 @@ MDP3 primary DMA source = 0xffc00000 (IOVA)
 ```
 
 The context bank is `mdp_0` at 0x1e24000 (relative `0x4000` in the IOMMU
-`ranges`, SID 0xc00).  The CMA buffer is mapped through the IOMMU; the MDP3
-never sees the physical 0x98xxxxxx address.
+`ranges`, SID 0xc00).  Framebuffer dma-bufs are mapped through the IOMMU; the
+MDP3 never sees a physical address.
 
 MDP3 GEM/dma-buf:
 
@@ -100,3 +100,23 @@ GEM is shmem-backed; `prepare_fb` exports the framebuffer to a dma-buf,
 attaches/maps it on the display device (apps SMMU, mdp_0 context) and stores
 the IOVA for the MDP3 source address.  Imported dma-bufs use their
 `import_attach` mapping instead.
+
+PRIME import and page flipping with two foreign dma-bufs (`udmabuf`):
+
+```text
+resources: 1 crtcs, 1 connectors
+connector 33 type 17 connection 1 modes 1
+using connector 33 crtc 36 mode 720x1280 clock 67800 htotal 856 vtotal 1320
+buffer 0: dma-buf fd 7 handle 1 fb 40
+buffer 1: dma-buf fd 7 handle 2 fb 41
+initial MDP3 src 0xffc00000
+fb 40 scanning out, MDP3 src 0xffc00000
+fb 41 scanning out, MDP3 src 0xff800000
+fb 40 scanning out, MDP3 src 0xffc00000
+two imported dma-bufs are flipping with distinct IOVAs
+```
+
+Each imported framebuffer is mapped separately (0xffc00000 / 0xff800000), the
+MDP3 source follows the active buffer across SETCRTC, and there are no IOMMU
+faults.  The tool is `global/harness/linux/gkiw-drmtest.c`; it needs
+`CONFIG_UDMABUF` and a sealed memfd.
