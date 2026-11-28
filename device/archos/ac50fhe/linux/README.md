@@ -88,6 +88,12 @@ and Bluetooth (`qcom,wcnss-bt`) is not enabled yet.
 * **Accelerometer**: Bosch BMA222E (chip ID `0xf8`) at `0x18` on **BLSP1
   QUP1** (`0x78b5000`, GPIO 6/7), interrupt GPIO 96, L17/L6 rails. The
   `bma180` driver gets a BMA222E entry using the BMA250 register set.
+* **Vibrator**: PM8909 QPNP vibrator on SPMI USID 1 at `0xc000`. Its registers
+  match `qcom,pm8916-vib` (enable `0x46` bit 7, drive `0x41` bits 4:0,
+  1200-3100 mV in 100 mV steps), so the existing `pm8xxx-vibrator` driver
+  works after enabling `&pm8909_vib`. It exposes an input device named
+  `pm8xxx_vib_ffmemless` with `FF_RUMBLE`; `gkiw-vib [seconds]` plays a
+  rumble for hardware testing.
 
 ## Known gaps
 
