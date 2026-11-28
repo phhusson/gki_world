@@ -77,6 +77,8 @@ mkdir -p "$TMP/root/bin"
 	"$ROOT/global/harness/linux/gkiw-vib.c"
 "$CC" -static -O2 -o "$TMP/root/gkiw-vibtest" \
 	"$ROOT/global/harness/linux/gkiw-vibtest.c" -lm
+"$CC" -static -O2 -o "$TMP/root/gkiw-als" \
+	"$ROOT/global/harness/linux/gkiw-als.c"
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$TMP/initramfs.cpio.gz"
 
