@@ -198,3 +198,30 @@ EM3071x proximity channel (vendor PS sequence, register 0x08 low byte):
 
 The unit was not covered, so this is the far state.  The driver applies the
 vendor sequence (02/03/04/0f/05/06/07 then 01=0xae, 30 ms) before each read.
+
+Modem Q6 + APR audio services (firmware from NON-HLOS.bin, rmtfs serving
+modemst1/modemst2/fsc/fsg):
+
+```text
+remoteproc remoteproc0: Booting fw image qcom/msm8909/mba.mbn, size 238464
+qcom-q6v5-mss 4080000.remoteproc: MBA booted without debug policy, loading mpss
+remoteproc remoteproc0: remote processor 4080000.remoteproc is now up
+qcom,apr ...: Adding APR/GPR dev: aprsvc:service:3:3
+qcom,apr ...: Adding APR/GPR dev: aprsvc:service:3:4
+qcom,apr ...: Adding APR/GPR dev: aprsvc:service:3:7
+qcom,apr ...: Adding APR/GPR dev: aprsvc:service:3:8
+```
+
+APR domain 3 (modem) services bind to q6core/q6afe/q6asm/q6adm, and the
+ASoC components register:
+
+```text
+aprsvc:service:3:3 -> qcom-q6core
+aprsvc:service:3:4 -> qcom-q6afe
+aprsvc:service:3:7 -> qcom-q6asm
+aprsvc:service:3:8 -> qcom-q6adm
+asoc components: q6routing, q6asm-dais, q6afe-dais, snd-soc-dummy
+```
+
+Without rmtfs the modem watchdog reports "stalled initialization" and resets;
+with it the Q6 stays running.

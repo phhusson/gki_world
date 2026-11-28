@@ -9,6 +9,10 @@
 
 /dts-v1/;
 
+#include <dt-bindings/soc/qcom,apr.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
+
 #include "qcom-msm8909-pm8909.dtsi"
 
 / {
@@ -320,4 +324,83 @@
 
 &pm8909_vib {
 	status = "okay";
+};
+
+&mpss {
+	status = "okay";
+	firmware-name = "qcom/msm8909/mba.mbn", "qcom/msm8909/modem.mdt";
+};
+
+/*
+ * Audio services run on the modem Q6 on MSM8909 (the stock adsp-loader
+ * loads the "modem" image), so the APR domain is the modem domain.
+ */
+&{/soc@0/remoteproc@4080000/smd-edge} {
+	apr {
+		compatible = "qcom,apr-v2";
+		qcom,smd-channels = "apr_audio_svc";
+		qcom,domain = <APR_DOMAIN_MODEM>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		q6core: service@3 {
+			compatible = "qcom,q6core";
+			reg = <APR_SVC_ADSP_CORE>;
+		};
+
+		q6afe: service@4 {
+			compatible = "qcom,q6afe";
+			reg = <APR_SVC_AFE>;
+
+			q6afedai: dais {
+				compatible = "qcom,q6afe-dais";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				#sound-dai-cells = <1>;
+
+				dai@16 {
+					reg = <PRIMARY_MI2S_RX>;
+					qcom,sd-lines = <0 1>;
+				};
+
+				dai@21 {
+					reg = <TERTIARY_MI2S_TX>;
+					qcom,sd-lines = <0 1>;
+				};
+			};
+		};
+
+		q6asm: service@7 {
+			compatible = "qcom,q6asm";
+			reg = <APR_SVC_ASM>;
+
+			q6asmdai: dais {
+				compatible = "qcom,q6asm-dais";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				#sound-dai-cells = <1>;
+
+				dai@0 {
+					reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
+					direction = <Q6ASM_DAI_RX>;
+				};
+
+				dai@1 {
+					reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
+					direction = <Q6ASM_DAI_TX>;
+				};
+			};
+		};
+
+		q6adm: service@8 {
+			compatible = "qcom,q6adm";
+			reg = <APR_SVC_ADM>;
+
+			q6routing: routing {
+				compatible = "qcom,q6adm-routing";
+				#sound-dai-cells = <0>;
+			};
+		};
+	};
 };

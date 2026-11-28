@@ -142,6 +142,40 @@ and Bluetooth (`qcom,wcnss-bt`) is not enabled yet.
   read lives in the driver. Baseline on the test unit: `raw 1`, `input 0`
   (far); near/far still needs a physical target over the sensor.
 
+## Modem Q6 and audio services
+
+The modem Q6 also runs the audio services: the stock `adsp-loader` loads the
+`modem` image (`qcom,proc-img-to-load = "modem"`), and APR talks to
+`APR_DOMAIN_MODEM`.  The board DT enables `&mpss` with
+`firmware-name = "qcom/msm8909/mba.mbn", "qcom/msm8909/modem.mdt"` and adds the
+APR node (`apr-v2`, channel `apr_audio_svc`) with the q6core/q6afe/q6asm/q6adm
+services under the modem's SMD edge.
+
+The modem firmware is the stock `mba.mbn` + `modem.mdt`/`modem.b*` from
+`NON-HLOS.bin`; the initramfs installs them under `/lib/firmware/qcom/msm8909`
+when built with `AC50FHE_FW`.  The modem does not auto-boot.  It also needs
+`rmtfs` serving the `modemst1`/`modemst2`/`fsc`/`fsg` partitions, otherwise its
+watchdog reports "stalled initialization" and resets.  The initramfs can carry
+a static `rmtfs` (`RMTFS=/path/to/rmtfs`, built from
+https://github.com/andersson/rmtfs with `-DANDROID` and static libqrtr) and a
+helper that creates the `by-partlabel` links and starts both:
+
+```text
+# gkiw-modem-up
+# dmesg | grep -i apr
+qcom,apr ...: Adding APR/GPR dev: aprsvc:service:3:3
+qcom,apr ...: Adding APR/GPR dev: aprsvc:service:3:4
+qcom,apr ...: Adding APR/GPR dev: aprsvc:service:3:7
+qcom,apr ...: Adding APR/GPR dev: aprsvc:service:3:8
+```
+
+With `CONFIG_SND_SOC_QDSP6`, the APR services bind to q6core/q6afe/q6asm/q6adm
+and the AFE/ASM DAIs register.  The board DT describes primary MI2S playback
+(`PRIMARY_MI2S_RX`) and tertiary MI2S capture (`TERTIARY_MI2S_TX`), matching the
+stock machine driver (playback on MI2S0, mic on MI2S2).  There is still no
+sound card because the PMIC "Tombak" codec driver is missing; that is the next
+step for audible audio.
+
 ## USB console
 
 The USB PHY is driven by `ci_hdrc` in peripheral mode and the shared initramfs

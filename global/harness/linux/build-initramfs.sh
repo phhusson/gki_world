@@ -46,8 +46,24 @@ if [ -d "$FW/non-hlos/image" ] && [ -f "$FW/WCNSS_qcom_wlan_nv.bin" ]; then
 	echo "initramfs: added WCNSS firmware from $FW"
 fi
 
+if [ -f "$FW/non-hlos/image/modem.mdt" ]; then
+	mkdir -p "$TMP/root/lib/firmware/qcom/msm8909"
+	cp "$FW/non-hlos/image/mba.mbn" "$TMP/root/lib/firmware/qcom/msm8909/"
+	cp "$FW/non-hlos/image/modem.mdt" "$TMP/root/lib/firmware/qcom/msm8909/"
+	cp "$FW"/non-hlos/image/modem.b* "$TMP/root/lib/firmware/qcom/msm8909/"
+	echo "initramfs: added modem firmware from $FW"
+fi
+
 cp "$BUSYBOX" "$TMP/root/bin/busybox"
 chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-i2c" "$TMP/root/bin/busybox"
+
+cp "$ROOT/global/harness/linux/gkiw-modem-up.sh" "$TMP/root/bin/gkiw-modem-up"
+chmod +x "$TMP/root/bin/gkiw-modem-up"
+
+if [ -n "${RMTFS:-}" ] && [ -x "$RMTFS" ]; then
+	cp "$RMTFS" "$TMP/root/bin/rmtfs"
+	echo "initramfs: added rmtfs from $RMTFS"
+fi
 
 if [ -n "${IW:-}" ] && [ -x "$IW" ]; then
 	cp "$IW" "$TMP/root/bin/iw"
