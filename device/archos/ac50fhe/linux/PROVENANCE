@@ -6,19 +6,8 @@ sources:
     branch: wip/msm8916/6.18-rc6
     commit: d8595537cf7a
 patches:
-  - patches/0001-msm8909-apcs-mailbox-and-pm8916-wdt-warm.patch
-  - patches/0002-touch-and-accel-ids.patch
-  - patches/0004-mdp3-drm.patch
-  - patches/0005-rpmpd-msm8909-corner.patch
-  - patches/0006-gcc-msm8909-audio-clocks.patch
-  - patches/0007-msm8916-wcd-pdm-rename.patch
-  - patches/0008-msm8916-wcd-analog-conga-defaults.patch
-  - patches/0009-apq8016-sbc-speaker-sinks-and-pinctrl.patch
+  - patches/0001-touch-and-accel-ids.patch
 notes: >-
-  The board tree and the reserved-memory/marker nodes are local.  The patch
-  switches the MSM8909 SMD edge to the APCS mailbox, publishes the APCS regmap
-  as a syscon so the legacy SMP2P/SMSM qcom,ipc users still work, and changes
-  pm8916_wdt to warm reset so ramoops survives the PMIC watchdog.  The PON
-  driver must be enabled (CONFIG_POWER_RESET_QCOM_PON) so the watchdog child
-  gets populated, and CONFIG_QCOM_A53PLL must stay off: the block hangs this
-  SoC before console init.
+  Board-specific patches only; the shared MSM8909 support lives in
+  soc/qcom/msm8909/linux.  This patch adds the FocalTech FT6436 compatible to
+  edt-ft5x06 and a BMA222E (BMA250 register set) entry to bma180.

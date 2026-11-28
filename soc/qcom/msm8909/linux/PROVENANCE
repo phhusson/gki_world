@@ -1,0 +1,24 @@
+schema: 1
+kind: kernel
+id: soc/qcom/msm8909/linux
+sources:
+  - repo: https://github.com/msm8916-mainline/linux
+    branch: wip/msm8916/6.18-rc6
+    commit: d8595537cf7a
+patches:
+  - patches/0001-msm8909-apcs-mailbox-and-pm8916-wdt-warm.patch
+  - patches/0002-mdp3-drm.patch
+  - patches/0003-rpmpd-msm8909-corner.patch
+  - patches/0004-gcc-msm8909-audio-clocks.patch
+  - patches/0005-msm8916-wcd-pdm-rename.patch
+  - patches/0006-msm8916-wcd-analog-conga-defaults.patch
+  - patches/0007-apq8016-sbc-speaker-sinks-and-pinctrl.patch
+notes: >-
+  SoC-level patches shared by MSM8909/PM8909 boards.  The APCS patch switches
+  the MSM8909 SMD edge to the APCS mailbox and publishes the APCS regmap as a
+  syscon so the legacy SMP2P/SMSM qcom,ipc users still work; it also changes
+  pm8916_wdt to warm reset so ramoops survives the PMIC watchdog.  The PON
+  driver must be enabled (CONFIG_POWER_RESET_QCOM_PON) so the watchdog child
+  gets populated, and CONFIG_QCOM_A53PLL must stay off: the block hangs this
+  SoC before console init.  Device layers add their own DTS, config fragment
+  and board-specific patches.

@@ -1,0 +1,189 @@
+# Qualcomm MSM8909 (Snapdragon 210)
+
+Shared Linux support for MSM8909/PM8909. Device layers that require this one
+(currently `device/archos/ac50fhe`) add their own DTS, config fragment and
+initramfs overlay on top. The second-stage bootloader side of this SoC lives
+in `harness/README.md`.
+
+Kernel base: `msm8916-mainline/linux`, branch `wip/msm8916/6.18-rc6`. The
+patches in `linux/patches/` apply to that tree:
+
+| Patch | What it adds |
+|-------|--------------|
+| `0001` | APCS mailbox for SMD/RPM, APCS regmap as syscon, `pm8916_wdt` warm reset |
+| `0002` | MDP3 DRM/KMS display driver |
+| `0003` | `rpmpd` msm8909 descriptor capped at voltage corner 4 |
+| `0004` | msm8909 GCC audio clocks |
+| `0005` | msm8916-wcd digital PDM output rename (DAPM collision) |
+| `0006` | msm8916-wcd analog CONGA defaults |
+| `0007` | apq8016-sbc speaker sinks and card pinctrl |
+
+## RPM / regulators
+
+The APCS mailbox works and the RPM regulator, clock and power-domain drivers
+probe, so devices can use the real PM8909 rails from
+`qcom-msm8909-pm8909.dtsi`.
+
+`CONFIG_QCOM_A53PLL` must stay **off**. The PLL block at `0xb016000` does not
+respond on this SoC and hangs the boot before console init, even without
+`CONFIG_QCOM_CLK_APCS_MSM8916`. Without it the CPU stays at the
+bootloader-programmed rate.
+
+`CONFIG_POWER_RESET_QCOM_PON` is required: it binds the PON node, which then
+populates its children. Without it the `qcom,pm8916-wdt` device is never
+created, so nothing pets the PMIC watchdog armed by the second stage and the
+phone resets about 60 s after every boot.
+
+## Display (MDP3)
+
+The MDP3 DRM/KMS driver (`patches/0002-mdp3-drm.patch`) takes over the primary
+DMA and the DSI-video timing generator that the bootloader left running. It
+exposes a fixed RGB888 CRTC/plane and a DPI connector, and `enable()`
+programs the DSI-video timing, the DMA geometry and the interface enable;
+page flips write the buffer's DMA address to the MDP3 primary DMA (register
+`0x90008`). The MDSS clocks/GDSC are held on.
+
+Framebuffers are physically contiguous GEM DMA buffers, not shmem behind the
+apps SMMU. The `qcom,msm-iommu-v2` driver binds and allocates IOVAs, but the
+MDP3's SID 0xc00 fetches are not translated (LCDC underflow, no context
+fault), so board DTs detach the MDP3 from the IOMMU and the driver uses
+`drm_gem_dma` (`CONFIG_DRM_GEM_DMA_HELPER`). The IOMMU path is left commented
+out until the SMMU stream mapping is understood.
+
+The DSI host, PHY/PLL and panel init are still the bootloader's; device layers
+describe their panel. There is no suspend/resume or runtime modeset path yet.
+
+## Audio
+
+Playback and capture use the mainline msm8916 audio blocks directly, without
+the DSP: `lpass-cpu` at `0x7708000`, the LPASS digital codec at `0x771c000`
+(`qcom,msm8916-wcd-digital-codec`) and the PM8916-compatible WCD analog block
+inside PM8909 at SPMI `0xf000` (`qcom,pm8916-wcd-analog-codec`). The part
+reports CODEC version 2, which is Qualcomm's "CONGA" (MSM8909) variant, not
+the PM8916 2.0 register map.
+
+The bring-up needed these fixes:
+
+* `patches/0004` adds the msm8909 GCC audio clocks (upstream only had the ULT
+  reset); the codec MCLK runs at 9.6 MHz and the primary I2S bit clock at
+  1.536 MHz.
+* `patches/0005` renames the digital codec's PDM outputs so the machine-level
+  digital -> analog PDM route is not overwritten by the analog codec's
+  identically named widgets.
+* `patches/0006` adds the CONGA register defaults. The critical one is
+  `MASTER_BIAS_CTL = 0x30`: the PM8916 defaults leave it at zero, which leaves
+  the analog block dead for both DAC and ADC even though every DAPM widget
+  reports "On".
+* `patches/0007` adds Speaker/Ext Speaker/Earpiece sinks to the machine driver
+  and applies the card pinctrl at probe.
+* The codec rails are wired in the board DT: `vdd-cdc-io = pm8909_l5`,
+  `vdd-cdc-tx-rx-cx = pm8909_s2`, `vdd-micbias = pm8909_l13`.
+* The LPASS/PMIC PDM link runs over TLMM GPIOs 59-64 (`cdc_pdm0`); the sound
+  node's `cdc_pdm_default` state muxes them.
+
+Loudspeaker playback (PMIC class-D amp, RX3 chain):
+
+```text
+gkiw-amixer set "RX3 Digital Volume" 64   # 0 dB = 84, 1 dB/step => -20 dB
+gkiw-amixer set "SPK DAC Switch" 1
+gkiw-amixer set "RX3 MIX1 INP1" 3
+gkiw-aplay 3 100          # seconds, Hz
+```
+
+Device overlays can apply those at boot (ac50fhe does, at -20 dB), so plain
+`gkiw-aplay` works. `gkiw-audiotest [secs] [Hz]` plays a tone and compares the
+accelerometer RMS idle vs playing; 200 Hz gives about 3.7-4.0x on ac50fhe.
+
+Handset capture (AMIC1 -> ADC1, mic bias 2.8 V):
+
+```text
+gkiw-amixer set "ADC1 Volume" 1
+gkiw-amixer set "DEC1 MUX" 1     # ADC1
+gkiw-arec 3                      # RMS per channel + 100 Hz/1 kHz bins
+```
+
+Capture uses a second DAI link (`WCD-Capture`, tertiary MI2S + codec DAI 1),
+matching the stock layout (playback on MI2S0, capture on MI2S2). Recording
+1 kHz while `gkiw-aplay 6 1000` plays shows a clear 1 kHz peak (Goertzel ~660
+vs ~0.4 idle), which is also the quickest way to check the speaker headlessly.
+
+Still open: headphone/earpiece routing and jack detection, analog gain tables,
+and the Q6/AFE voice path.
+
+## Modem Q6 and audio services
+
+The modem Q6 also runs the audio services: the stock `adsp-loader` loads the
+`modem` image (`qcom,proc-img-to-load = "modem"`), and APR talks to
+`APR_DOMAIN_MODEM`. The board DT enables `&mpss` with
+`firmware-name = "qcom/msm8909/mba.mbn", "qcom/msm8909/modem.mdt"` and adds the
+APR node (`apr-v2`, channel `apr_audio_svc`) with the q6core/q6afe/q6asm/q6adm
+services under the modem's SMD edge.
+
+The modem firmware is the stock `mba.mbn` + `modem.mdt`/`modem.b*` from
+`NON-HLOS.bin`; the initramfs installs them under `/lib/firmware/qcom/msm8909`
+when built with `AC50FHE_FW`. The modem does not auto-boot. It also needs
+`rmtfs` serving the `modemst1`/`modemst2`/`fsc`/`fsg` partitions, otherwise its
+watchdog reports "stalled initialization" and resets. The initramfs can carry
+a static `rmtfs` (`RMTFS=/path/to/rmtfs`, built from
+https://github.com/andersson/rmtfs with `-DANDROID` and static libqrtr) and a
+helper that creates the `by-partlabel` links and starts both:
+
+```text
+# gkiw-modem-up
+# dmesg | grep -i apr
+qcom,apr ...: Adding APR/GPR dev: aprsvc:service:3:3
+qcom,apr ...: Adding APR/GPR dev: aprsvc:service:3:4
+qcom,apr ...: Adding APR/GPR dev: aprsvc:service:3:7
+qcom,apr ...: Adding APR/GPR dev: aprsvc:service:3:8
+```
+
+With `CONFIG_SND_SOC_QDSP6`, the APR services bind to q6core/q6afe/q6asm/q6adm
+and the AFE/ASM DAIs register. This Q6/APR path is available for voice and
+telephony, but media playback uses the direct LPASS path described in the
+audio section instead; the old modem firmware rejects the mainline AFE clock
+configuration before the port is set up.
+
+## USB console
+
+The USB PHY is driven by `ci_hdrc` in peripheral mode and the shared initramfs
+builds a two-port USB ACM gadget (`1b8e:fada`): `/dev/ttyACM0` on the host is
+the root shell, `/dev/ttyACM1` is the watchdog heartbeat. There is no UART
+console: the second stage hangs when it touches the debug UART.
+
+## Watchdog
+
+The second stage arms the PMIC PON watchdog for 60 s just before booting Linux.
+`pm8916_wdt` (patched to warm reset so ramoops survives in `patches/0001`)
+takes it over, but the kernel no longer pets it: `/init` forks a small daemon
+that owns `/dev/watchdog` and only sends keepalives while the host keeps
+writing to the second ACM port (`/dev/ttyACM1`, gadget `/dev/ttyGS1`).
+
+The port is not a shell, any byte counts as a heartbeat:
+
+```sh
+global/harness/2ndstage/host/gkiw-heartbeat /dev/ttyACM1
+```
+
+With the default 30 s timeout and 5 s heartbeat window, stopping the host tool,
+crashing the harness or unplugging USB resets the phone back into the second
+stage in about 35 s. ModemManager may briefly probe the new port at
+enumeration, which delays that by ~20 s but does not keep it alive.
+
+The timeout is `GKIW_WDT_TIMEOUT` in `global/harness/linux/init.c`.
+
+## Build
+
+From the kernel tree, merge this layer's fragment (and the device layer's):
+
+```sh
+make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- qcom_defconfig
+./scripts/kconfig/merge_config.sh -m .config \
+    $REPO/soc/qcom/msm8909/config.fragment \
+    $REPO/device/archos/ac50fhe/linux/config.fragment
+make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- olddefconfig
+make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- -j16 zImage dtbs
+make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- modules   # Module.symvers
+```
+
+`linux/mklinuximg.sh` wraps the zImage, DTB and initramfs in the v0 Android
+boot image with the MSM8909 load addresses the second stage expects.
