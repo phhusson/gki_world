@@ -83,31 +83,6 @@
  * switches fine), so the clocks must stay referenced for fw_devlink.
  */
 
-/*
- * Keep the CPU on GPLL0 (200-800 MHz) for now.
- *
- * The OPPs above 800 MHz are served by the A7PLL, so every crossing of the
- * 800 MHz boundary makes the clock core enable/disable the PLL and switch
- * the APCS mux.  Under rapid schedutil transitions that handoff reliably
- * hangs the CPU (both directions tested in isolation are stable).  The CPU
- * supply corner is the same (nom) for 800 MHz and 1.09 GHz, so staying on
- * GPLL0 costs little; re-enable these OPPs once the handoff is understood.
- */
-&cpu_opp_table {
-	opp-998400000 {
-		opp-supported-hw = <0x0>;
-	};
-	opp-1094400000 {
-		opp-supported-hw = <0x0>;
-	};
-	opp-1248000000 {
-		opp-supported-hw = <0x0>;
-	};
-	opp-1267200000 {
-		opp-supported-hw = <0x0>;
-	};
-};
-
 &usb {
 	extcon = <&pm8909_charger>;
 	dr_mode = "peripheral";

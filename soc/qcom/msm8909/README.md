@@ -49,14 +49,12 @@ the fragment adds `CONFIG_ARM_QCOM_CPUFREQ_NVMEM`, `CONFIG_QCOM_A53PLL` and
   writes `div - 1`), so 200/400/533/800 MHz come from GPLL0 and 998.4/1094.4
   MHz from the A7PLL.
 
-The A7PLL at `0xb016000` does work on this SoC: it locks when enabled and the
-mux can run from it. However, repeatedly crossing the 800 MHz boundary makes
-the clock core enable/disable the PLL and switch the APCS mux, and rapid
-schedutil transitions across that boundary hang the CPU (each direction is
-stable when tested in isolation). Device layers currently disable the
-PLL-based OPPs and stay on GPLL0 (200-800 MHz); VDDCX is at the same `nom`
-corner for 800 MHz and 1.09 GHz, so the cost is small. Re-enable them once the
-handoff is understood.
+The A7PLL at `0xb016000` works on this SoC: it locks when enabled and the mux
+runs from it. Crossing 800 MHz makes the clock core enable the PLL and switch
+the APCS mux (and disable it again when the CPU moves back to GPLL0); the
+APCS notifier parks the mux on GPLL0 while the PLL is reprogrammed. The full
+200 MHz..1.094 GHz range is stable, including hard schedutil flapping across
+the boundary (200 mixed transitions verified).
 
 The APCS clocks also change the probe order: the mailbox now waits for the
 A7PLL/GCC, which can be after the SMD bus probes. `qcom_smd_probe()` used to
@@ -70,13 +68,14 @@ Verified on the AC50FHE (speed bin 2):
 /sys/devices/system/cpu/cpufreq/policy0/
   scaling_driver                cpufreq-dt
   scaling_governor              schedutil
-  scaling_available_frequencies 199999 399999 533333 799999
-  scaling_cur_freq              199999 .. 799999
+  scaling_available_frequencies 199999 399999 533333 799999 998400 1094400
+  scaling_cur_freq              199999 .. 1094400
 ```
 
 `cpuinfo_cur_freq` follows, and a fixed busy loop takes 10.0 s at 200 MHz,
-4.94 s at 400 MHz and 2.45 s at 800 MHz (exact 2x steps), confirming the real
-clock changes rather than only the framework's bookkeeping.
+4.94 s at 400 MHz, 2.45 s at 800 MHz and 1.99 s at 998.4 MHz (exact steps),
+confirming the real clock changes rather than only the framework's
+bookkeeping.
 
 ## Display (MDP3)
 

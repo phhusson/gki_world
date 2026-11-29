@@ -353,14 +353,16 @@ CPU frequency scaling (qcom-cpufreq-nvmem + cpufreq-dt + schedutil):
 speedbin (QFPROM 0x5c00c bits 2..4): 2
 /sys/class/.../policy0/scaling_driver                cpufreq-dt
                           scaling_governor            schedutil
-                          scaling_available_frequencies 199999 399999 533333 799999
-                          scaling_cur_freq            199999 .. 799999
+                          scaling_available_frequencies 199999 399999 533333 799999 998400 1094400
+                          scaling_cur_freq            199999 .. 1094400
 
 busy loop, 60000 shell iterations:
-  800 MHz  2.45 s
-  400 MHz  4.94 s
-  200 MHz 10.01 s
-```
+  800 MHz    2.45 s
+  998.4 MHz  1.99 s
+  1094.4 MHz 1.80 s
+  400 MHz   4.94 s
+  200 MHz  10.01 s
 
-The 998400/1094400 OPPs are disabled in board.dts: crossing the 800 MHz
-A7PLL/GPLL0 boundary under rapid schedutil transitions hangs the CPU.
+GPLL0/A7PLL handoff stress: 25 rounds over 1094400 799999 998400 533333
+1094400 199999 799999 399999 (200 transitions, 40+ boundary crossings):
+survived, then 3+ minutes idle with schedutil on the full range.

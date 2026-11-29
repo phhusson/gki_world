@@ -17,9 +17,8 @@ The board tree uses the PM8909 rails from `qcom-msm8909-pm8909.dtsi`, so the
 USB PHY runs on the real `v1p8 = L7` / `v3p3 = L13`.
 
 The APCS node keeps its `clocks`/`clock-names`: they feed the CPU mux/divider
-used by cpufreq, and the A7PLL does work on this SoC. The board disables the
-A7PLL-based OPPs (above 800 MHz) because rapid crossings of that boundary
-hang the CPU; the CPU scales between 200 and 800 MHz on GPLL0. See the SoC
+used by cpufreq. The CPU scales over the full 200 MHz..1.094 GHz range:
+GPLL0 serves 200/400/533/800 MHz and the A7PLL the higher OPPs. See the SoC
 README's "CPU frequency scaling" section. `CONFIG_POWER_RESET_QCOM_PON` is
 enabled by the SoC fragment.
 
