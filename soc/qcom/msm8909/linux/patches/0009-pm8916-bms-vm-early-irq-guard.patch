@@ -1,0 +1,15 @@
+diff --git a/drivers/power/supply/pm8916_bms_vm.c b/drivers/power/supply/pm8916_bms_vm.c
+index 5d4f4d37b..4982e8667 100644
+--- a/drivers/power/supply/pm8916_bms_vm.c
++++ b/drivers/power/supply/pm8916_bms_vm.c
+@@ -126,6 +126,10 @@ static irqreturn_t pm8916_bms_vm_fifo_update_done_irq(int irq, void *data)
+ 	unsigned int tmp = 0;
+ 	int supplied;
+ 
++	/* The FIFO IRQ can fire during probe, before the psy is registered. */
++	if (!bat->battery)
++		return IRQ_HANDLED;
++
+ 	ret = regmap_bulk_read(bat->regmap, bat->reg + PM8916_BMS_VM_BMS_FIFO_REG_0_LSB,
+ 			       &vbat_data, PM8916_BMS_VM_FIFO_COUNT * 2);
+ 	if (ret)

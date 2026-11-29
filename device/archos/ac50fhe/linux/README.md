@@ -114,17 +114,31 @@ response; the stock 80/250 values never triggered here.
 
 The board provides a `simple-battery` profile derived from the stock
 `qrd_skuc_4v2_2000mah` data (2000 mAh, 4.2 V max, 3.4 V cutoff, 100 mA
-termination, 157 mOhm internal resistance) and its 25 C OCV table, and enables
-`pm8909_bms` with `monitored-battery = <&battery>`. The gauge (SoC layer) then
-reports through `/sys/class/power_supply/pm8916-bms-vm`:
+termination, 157 mOhm internal resistance) and its 25 C OCV table. Both power
+blocks are enabled:
+
+* `pm8909_bms` with `monitored-battery = <&battery>` and
+  `power-supplies = <&pm8909_charger>` (the charger link makes the status
+  switch to "Charging");
+* `pm8909_charger` (`qcom,pm8916-lbc`) with `monitored-battery`, 4.2 V safe
+  voltage and a 500 mA safe current — conservative because the mainline
+  driver does not set the USB input limit and the phone is normally powered
+  from a standard USB port (the stock value is 1440 mA);
+* the USB controller and PHY take their extcon from the charger, not from the
+  PMIC misc extcon (they share the VBUS IRQ).
+
+The gauge and charger report through `/sys/class/power_supply/`:
 
 ```text
-status      Discharging
-health      Good
-capacity    100
-voltage_now 4122500
-voltage_ocv 4185300
+pm8916-bms-vm:      status Charging, health Good, capacity 59,
+                    voltage_now 3850500
+pm8916-lbc-chgr:    online 1, constant_charge_voltage_max 4200000,
+                    constant_charge_current 450000
 ```
+
+With the screen off the battery rose 3.767 V -> 3.845 V in 60 s while
+charging; with the backlight at full brightness the system load exceeds the
+500 mA port budget and the pack slowly discharges.
 
 ## Display
 

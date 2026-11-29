@@ -18,6 +18,7 @@ patches in `linux/patches/` apply to that tree:
 | `0006` | msm8916-wcd analog CONGA defaults |
 | `0007` | apq8016-sbc speaker sinks and card pinctrl |
 | `0008` | pm8916-bms-vm: enter normal FSM mode at probe |
+| `0009` | pm8916-bms-vm: guard the FIFO IRQ before the psy is registered |
 
 ## RPM / regulators
 
@@ -126,8 +127,33 @@ and then stops, so `voltage_now` and `capacity` never update.
 
 The VM-BMS only measures the true OCV while the system is suspended; in normal
 operation the driver estimates it from the FIFO voltage samples (up to ~157 mOhm
-of IR drop for this pack). `status` needs a charger supplier, so without the
-linear-charger driver it always reports "Discharging".
+of IR drop for this pack).
+
+### Charger
+
+The PM8909 linear charger (`pm8909_charger`, `qcom,pm8916-lbc`,
+`CONFIG_CHARGER_PM8916_LBC`) is enabled by device layers with
+`monitored-battery` and the safe voltage/current limits. It registers a
+`pm8916-lbc-chgr` power supply and an `EXTCON_USB` provider.
+
+Two things are required on this PMIC:
+
+* The USB controller and PHY must take their extcon from the charger
+  (`extcon = <&pm8909_charger>`), not from the PMIC misc extcon
+  (`pm8909_usbin`): both use the same VBUS interrupt, so only one of them can
+  probe. With the misc extcon in use, the charger fails to get IRQ 41 and the
+  USB controller stays in deferred probe.
+* The BMS node needs `power-supplies = <&pm8909_charger>;` so
+  `power_supply_am_i_supplied()` finds the charger and `status` becomes
+  "Charging" when VBUS is present.
+
+`patches/0009` guards the BMS FIFO IRQ: with the charger enabled the IRQ can
+fire during probe, before the battery power supply is registered, and the
+upstream handler then calls `power_supply_changed(NULL)` and oopses.
+
+The mainline LBC driver does not program the USB input current limit, so board
+DTS files should keep a conservative `qcom,fast-charge-safe-current` (e.g.
+500 mA for a standard USB port; the stock 1440 mA is for a proper charger).
 
 ## Modem Q6 and audio services
 

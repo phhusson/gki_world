@@ -31,7 +31,7 @@
 		charge-full-design-microamp-hours = <2000000>;
 		energy-full-design-microwatt-hours = <7600000>;
 		charge-term-current-microamp = <100000>;
-		constant-charge-current-max-microamp = <1000000>;
+		constant-charge-current-max-microamp = <500000>;
 		constant-charge-voltage-max-microvolt = <4200000>;
 		factory-internal-resistance-micro-ohms = <157000>;
 
@@ -88,12 +88,8 @@
 	/delete-property/ clock-names;
 };
 
-&pm8909_usbin {
-	status = "okay";
-};
-
 &usb {
-	extcon = <&pm8909_usbin>;
+	extcon = <&pm8909_charger>;
 	dr_mode = "peripheral";
 	status = "okay";
 };
@@ -104,13 +100,26 @@
 
 &usb_hs_phy {
 	/* v1p8/v3p3 supplies come from qcom-msm8909-pm8909.dtsi (L7/L13). */
-	extcon = <&pm8909_usbin>;
+	extcon = <&pm8909_charger>;
 };
 
 /* Volume Down is wired to the PMIC resin input. */
+&pm8909_charger {
+	status = "okay";
+	monitored-battery = <&battery>;
+	/*
+	 * Stock vddsafe is 4.2 V, but cap the charge current at 500 mA: the
+	 * mainline driver does not program the USB input current limit, and
+	 * the stock 1440 mA trips a standard 500 mA USB port.
+	 */
+	qcom,fast-charge-safe-voltage = <4200000>;
+	qcom,fast-charge-safe-current = <500000>;
+};
+
 &pm8909_bms {
 	status = "okay";
 	monitored-battery = <&battery>;
+	power-supplies = <&pm8909_charger>;
 };
 
 &pm8909_resin {
