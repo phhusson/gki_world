@@ -77,15 +77,35 @@
 };
 
 /*
- * The APC mailbox driver only needs the IPC register window.  The "pll" and
- * "aux" clocks listed in the SoC dtsi are consumed by the APCS CPU clock
- * driver, which we do not use (the A53 PLL block does not respond on this
- * MSM8909 and hangs the boot).  Drop them so fw_devlink does not block the
- * mailbox on the a7pll supplier.
+ * The APCS "pll" and "aux" clocks feed the CPU mux/divider registered by
+ * qcom-apcs-msm8916-clk; cpufreq drives it through cpu0's clock.  The A7PLL
+ * at 0xb016000 does work on this SoC (it locks when enabled and the mux
+ * switches fine), so the clocks must stay referenced for fw_devlink.
  */
-&apcs {
-	/delete-property/ clocks;
-	/delete-property/ clock-names;
+
+/*
+ * Keep the CPU on GPLL0 (200-800 MHz) for now.
+ *
+ * The OPPs above 800 MHz are served by the A7PLL, so every crossing of the
+ * 800 MHz boundary makes the clock core enable/disable the PLL and switch
+ * the APCS mux.  Under rapid schedutil transitions that handoff reliably
+ * hangs the CPU (both directions tested in isolation are stable).  The CPU
+ * supply corner is the same (nom) for 800 MHz and 1.09 GHz, so staying on
+ * GPLL0 costs little; re-enable these OPPs once the handoff is understood.
+ */
+&cpu_opp_table {
+	opp-998400000 {
+		opp-supported-hw = <0x0>;
+	};
+	opp-1094400000 {
+		opp-supported-hw = <0x0>;
+	};
+	opp-1248000000 {
+		opp-supported-hw = <0x0>;
+	};
+	opp-1267200000 {
+		opp-supported-hw = <0x0>;
+	};
 };
 
 &usb {

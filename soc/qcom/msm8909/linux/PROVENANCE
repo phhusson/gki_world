@@ -15,12 +15,19 @@ patches:
   - patches/0007-apq8016-sbc-speaker-sinks-and-pinctrl.patch
   - patches/0008-pm8916-bms-vm-normal-mode.patch
   - patches/0009-pm8916-bms-vm-early-irq-guard.patch
+  - patches/0010-rpmsg-qcom-smd-propagate-eprobe-defer.patch
 notes: >-
   SoC-level patches shared by MSM8909/PM8909 boards.  The APCS patch switches
   the MSM8909 SMD edge to the APCS mailbox and publishes the APCS regmap as a
   syscon so the legacy SMP2P/SMSM qcom,ipc users still work; it also changes
   pm8916_wdt to warm reset so ramoops survives the PMIC watchdog.  The PON
   driver must be enabled (CONFIG_POWER_RESET_QCOM_PON) so the watchdog child
-  gets populated, and CONFIG_QCOM_A53PLL must stay off: the block hangs this
-  SoC before console init.  Device layers add their own DTS, config fragment
-  and board-specific patches.
+  gets populated.
+
+  CPU frequency scaling needs the APCS "pll"/"aux" clocks on the mailbox
+  node.  That makes the mailbox probe wait for the A7PLL and GCC, which can
+  happen after the SMD bus probes; qcom_smd_probe() used to ignore the
+  resulting -EPROBE_DEFER from qcom_smd_register_edge(), leaving the RPM dead
+  (no regulators, no rpmpd).  patches/0010 propagates the deferral so the SMD
+  bus is retried once the mailbox exists.  Device layers add their own DTS,
+  config fragment and board-specific patches.

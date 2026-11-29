@@ -16,11 +16,12 @@ and a reserved marker page. The camera is not enabled yet.
 The board tree uses the PM8909 rails from `qcom-msm8909-pm8909.dtsi`, so the
 USB PHY runs on the real `v1p8 = L7` / `v3p3 = L13`.
 
-`board.dts` drops the `clocks`/`clock-names` properties from the APCS node.
-They belong to the APCS CPU clock driver, which we do not use, and fw_devlink
-otherwise blocks the mailbox until the `a7pll` supplier probes. The SoC layer
-keeps `CONFIG_QCOM_A53PLL` off and enables `CONFIG_POWER_RESET_QCOM_PON`; see
-its README for why.
+The APCS node keeps its `clocks`/`clock-names`: they feed the CPU mux/divider
+used by cpufreq, and the A7PLL does work on this SoC. The board disables the
+A7PLL-based OPPs (above 800 MHz) because rapid crossings of that boundary
+hang the CPU; the CPU scales between 200 and 800 MHz on GPLL0. See the SoC
+README's "CPU frequency scaling" section. `CONFIG_POWER_RESET_QCOM_PON` is
+enabled by the SoC fragment.
 
 ## WiFi (WCN3620)
 
@@ -142,11 +143,16 @@ charging; with the backlight at full brightness the system load exceeds the
 
 The device overlay runs a protection daemon (`initramfs/etc/gkiw/power.sh`,
 started by the boot hook): when the gauge reports 30 % or less it turns the
-backlight off and keeps it off until the pack recovers to 60 %, logging both
-transitions to `/dev/kmsg` (visible in dmesg and ramoops). The thresholds are
-overridable with `GKIW_POWER_LOW`/`GKIW_POWER_HIGH`. This kernel has no
-cpufreq driver, so the backlight is the only significant controllable load;
-the CPUs are already limited to CPU0 and WFI idle.
+backlight off and pins the CPU to its lowest OPP
+(`scaling_max_freq = scaling_min_freq`), keeping both until the pack recovers
+to 60 %. It then restores the saved brightness and maximum frequency, logging
+both transitions to `/dev/kmsg` (visible in dmesg and ramoops). The
+thresholds are overridable with `GKIW_POWER_LOW`/`GKIW_POWER_HIGH`.
+
+CPU frequency scaling is described in the SoC README (200-800 MHz on GPLL0;
+the A7PLL OPPs are disabled for now). `/proc/cpuinfo`'s BogoMIPS is calibrated
+once at boot and does not follow the frequency; use
+`/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq`.
 
 ## Display
 

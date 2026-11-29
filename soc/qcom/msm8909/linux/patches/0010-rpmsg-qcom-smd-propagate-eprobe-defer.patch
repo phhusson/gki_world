@@ -1,0 +1,31 @@
+diff --git a/drivers/rpmsg/qcom_smd.c b/drivers/rpmsg/qcom_smd.c
+index 42594f5ee..dab5278bb 100644
+--- a/drivers/rpmsg/qcom_smd.c
++++ b/drivers/rpmsg/qcom_smd.c
+@@ -1556,14 +1556,23 @@ EXPORT_SYMBOL(qcom_smd_unregister_edge);
+ static int qcom_smd_probe(struct platform_device *pdev)
+ {
+ 	struct device_node *node;
++	int ret = 0;
+ 
+ 	if (!qcom_smem_is_available())
+ 		return -EPROBE_DEFER;
+ 
+-	for_each_available_child_of_node(pdev->dev.of_node, node)
+-		qcom_smd_register_edge(&pdev->dev, node);
++	for_each_available_child_of_node(pdev->dev.of_node, node) {
++		struct qcom_smd_edge *edge;
+ 
+-	return 0;
++		edge = qcom_smd_register_edge(&pdev->dev, node);
++		if (IS_ERR(edge)) {
++			ret = PTR_ERR(edge);
++			of_node_put(node);
++			break;
++		}
++	}
++
++	return ret;
+ }
+ 
+ static int qcom_smd_remove_edge(struct device *dev, void *data)

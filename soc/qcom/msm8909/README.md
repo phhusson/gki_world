@@ -19,6 +19,7 @@ patches in `linux/patches/` apply to that tree:
 | `0007` | apq8016-sbc speaker sinks and card pinctrl |
 | `0008` | pm8916-bms-vm: enter normal FSM mode at probe |
 | `0009` | pm8916-bms-vm: guard the FIFO IRQ before the psy is registered |
+| `0010` | qcom_smd: propagate `-EPROBE_DEFER` from edge registration |
 
 ## RPM / regulators
 
@@ -26,15 +27,56 @@ The APCS mailbox works and the RPM regulator, clock and power-domain drivers
 probe, so devices can use the real PM8909 rails from
 `qcom-msm8909-pm8909.dtsi`.
 
-`CONFIG_QCOM_A53PLL` must stay **off**. The PLL block at `0xb016000` does not
-respond on this SoC and hangs the boot before console init, even without
-`CONFIG_QCOM_CLK_APCS_MSM8916`. Without it the CPU stays at the
-bootloader-programmed rate.
-
 `CONFIG_POWER_RESET_QCOM_PON` is required: it binds the PON node, which then
 populates its children. Without it the `qcom,pm8916-wdt` device is never
 created, so nothing pets the PMIC watchdog armed by the second stage and the
 phone resets about 60 s after every boot.
+
+## CPU frequency scaling
+
+CPU frequency scaling uses the upstream `qcom-cpufreq-nvmem` driver with
+`cpufreq-dt` and `schedutil` (the latter two are already in `qcom_defconfig`;
+the fragment adds `CONFIG_ARM_QCOM_CPUFREQ_NVMEM`, `CONFIG_QCOM_A53PLL` and
+`CONFIG_QCOM_CLK_APCS_MSM8916`). The pieces are:
+
+* `cpu0..3` take their clock from the APCS mux/divider (`clocks = <&apcs>`),
+  registered by `qcom-apcs-msm8916-clk` from the mailbox device. Its
+  `clocks = <&a7pll>, <&gcc GPLL0>` must stay on the mailbox node.
+* The OPP table (`cpu_opp_table`) is filtered by the QFPROM `cpu_speedbin`
+  cell; `required-opps` scale `MSM8909_VDDCX_AO` (rpmpd corner).
+* The APCS divider is the half-integer RCG: the register field is
+  `2*parent/rate - 1`. The mainline driver handles this (`mux_div_set_src_div`
+  writes `div - 1`), so 200/400/533/800 MHz come from GPLL0 and 998.4/1094.4
+  MHz from the A7PLL.
+
+The A7PLL at `0xb016000` does work on this SoC: it locks when enabled and the
+mux can run from it. However, repeatedly crossing the 800 MHz boundary makes
+the clock core enable/disable the PLL and switch the APCS mux, and rapid
+schedutil transitions across that boundary hang the CPU (each direction is
+stable when tested in isolation). Device layers currently disable the
+PLL-based OPPs and stay on GPLL0 (200-800 MHz); VDDCX is at the same `nom`
+corner for 800 MHz and 1.09 GHz, so the cost is small. Re-enable them once the
+handoff is understood.
+
+The APCS clocks also change the probe order: the mailbox now waits for the
+A7PLL/GCC, which can be after the SMD bus probes. `qcom_smd_probe()` used to
+ignore `qcom_smd_register_edge()`'s `-EPROBE_DEFER`, leaving the RPM (and
+therefore every regulator and rpmpd) dead. `patches/0010` propagates the
+error and the SMD bus is retried.
+
+Verified on the AC50FHE (speed bin 2):
+
+```text
+/sys/devices/system/cpu/cpufreq/policy0/
+  scaling_driver                cpufreq-dt
+  scaling_governor              schedutil
+  scaling_available_frequencies 199999 399999 533333 799999
+  scaling_cur_freq              199999 .. 799999
+```
+
+`cpuinfo_cur_freq` follows, and a fixed busy loop takes 10.0 s at 200 MHz,
+4.94 s at 400 MHz and 2.45 s at 800 MHz (exact 2x steps), confirming the real
+clock changes rather than only the framework's bookkeeping.
 
 ## Display (MDP3)
 
