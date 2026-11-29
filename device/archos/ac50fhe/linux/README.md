@@ -140,6 +140,14 @@ With the screen off the battery rose 3.767 V -> 3.845 V in 60 s while
 charging; with the backlight at full brightness the system load exceeds the
 500 mA port budget and the pack slowly discharges.
 
+The device overlay runs a protection daemon (`initramfs/etc/gkiw/power.sh`,
+started by the boot hook): when the gauge reports 30 % or less it turns the
+backlight off and keeps it off until the pack recovers to 60 %, logging both
+transitions to `/dev/kmsg` (visible in dmesg and ramoops). The thresholds are
+overridable with `GKIW_POWER_LOW`/`GKIW_POWER_HIGH`. This kernel has no
+cpufreq driver, so the backlight is the only significant controllable load;
+the CPUs are already limited to CPU0 and WFI idle.
+
 ## Display
 
 The panel is an ILI9881C "haifei" 720p video-mode panel. LK selects the panel

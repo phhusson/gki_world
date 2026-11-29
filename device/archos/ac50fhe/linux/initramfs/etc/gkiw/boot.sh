@@ -7,6 +7,9 @@
 # EM3071x light/proximity sensor is an out-of-tree module.
 [ -e /lib/modules/em3071x.ko ] && insmod /lib/modules/em3071x.ko
 
+# Battery protection daemon (backlight off below 30%, restore at 60%).
+[ -x /etc/gkiw/power.sh ] && /etc/gkiw/power.sh >/dev/null 2>&1 &
+
 i=0
 while [ ! -e /dev/snd/pcmC0D0p ] && [ "$i" -lt 50 ]; do
 	sleep 0.2
