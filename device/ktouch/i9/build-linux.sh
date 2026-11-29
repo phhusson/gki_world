@@ -79,6 +79,10 @@ mkdir -p "$TMP/root/bin"
 	"$ROOT/global/harness/linux/gkiw-vibtest.c" -lm
 "$CC" -static -O2 -o "$TMP/root/gkiw-als" \
 	"$ROOT/global/harness/linux/gkiw-als.c"
+"$CC" -static -O2 -o "$TMP/root/gkiw-arec" \
+	"$ROOT/global/harness/linux/gkiw-arec.c" -lm
+"$CC" -static -O2 -o "$TMP/root/gkiw-amixer" \
+	"$ROOT/global/harness/linux/gkiw-amixer.c"
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$TMP/initramfs.cpio.gz"
 
@@ -122,7 +126,7 @@ mkbootimg \
 	--tags_offset 0x0f000000 \
 	--pagesize 2048 \
 	--header_version 0 \
-	--cmdline "nokaslr maxcpus=1 cpuidle.off=1 earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8" \
+	--cmdline "nokaslr maxcpus=1 cpuidle.off=1 earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8 clk_ignore_unused regulator_ignore_unused" \
 	--output "$OUT/boot-linux.img"
 
 echo "built: $OUT/boot-linux.img"

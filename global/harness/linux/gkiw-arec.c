@@ -12,6 +12,7 @@
 
 #define _GNU_SOURCE
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -84,17 +85,34 @@ static void set_any(struct snd_pcm_hw_params *p)
 
 static int find_pcm(char *path, size_t len)
 {
-	static const char *const names[] = {
-		"/dev/snd/pcmC0D0c", "/dev/snd/pcmC0D1c", "/dev/snd/pcmC1D0c",
-	};
-	size_t i;
+	FILE *f;
+	char line[256];
 
-	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-		if (!access(names[i], R_OK | W_OK)) {
-			snprintf(path, len, "%s", names[i]);
-			return 0;
-		}
+	/*
+	 * Use Capture_1 (the FE link wired to the ADDA capture path).  The
+	 * /dev/snd scan order is not stable and the last links are hostless.
+	 */
+	f = fopen("/proc/asound/pcm", "r");
+	if (!f) {
+		fprintf(stderr, "cannot open /proc/asound/pcm: %s\n",
+			strerror(errno));
+		return -1;
 	}
+
+	while (fgets(line, sizeof(line), f)) {
+		int card, dev;
+
+		printf("pcm: %s", line);
+		if (!strstr(line, "Capture_1") || !strstr(line, "capture"))
+			continue;
+		if (sscanf(line, "%d-%d:", &card, &dev) != 2)
+			continue;
+		snprintf(path, len, "/dev/snd/pcmC%dD%dc", card, dev);
+		fclose(f);
+		return 0;
+	}
+
+	fclose(f);
 	return -1;
 }
 
@@ -147,6 +165,9 @@ int main(int argc, char **argv)
 	int nzfound = 0, periods = 0;
 	struct goertzel tone100, tone1k;
 	char path[64];
+
+	setvbuf(stdout, NULL, _IONBF, 0);
+	setvbuf(stderr, NULL, _IONBF, 0);
 
 	if (argc > 1)
 		seconds = atoi(argv[1]);

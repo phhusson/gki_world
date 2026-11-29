@@ -451,18 +451,22 @@ index d8736a060..b99785f6d 100644
  obj-$(CONFIG_COMMON_CLK_MT6765_CAMSYS) += clk-mt6765-cam.o
 diff --git a/drivers/clk/mediatek/clk-mt6739.c b/drivers/clk/mediatek/clk-mt6739.c
 new file mode 100644
-index 000000000..7b9c66d0a
+index 000000000..e05f2e0aa
 --- /dev/null
 +++ b/drivers/clk/mediatek/clk-mt6739.c
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,172 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
-+ * MediaTek MT6739 clock gates.
++ * MediaTek MT6739 clock providers.
 + *
-+ * The PLLs and top-level muxes are left as the bootloader programmed them (the
-+ * MSDC source mux, for example, is already on MSDCPLL).  This driver only owns
-+ * the infracfg gates, so the in-tree MMC driver can turn its bus and source
-+ * gates on and off.
++ * The PLLs and top-level muxes are mostly left as the bootloader programmed
++ * them (the MSDC source mux, for example, is already on MSDCPLL).  This
++ * driver owns the infracfg gates needed by the in-tree MMC driver and the
++ * small set of audio clocks the AFE driver consumes.
++ *
++ * The audio muxes use the same CLK_CFG_4 layout as MT6797.  The system PLL
++ * dividers feeding them are modelled as fixed 26 MHz clocks for now; the
++ * ADDA capture path only needs the 26 MHz clock.
 + */
 +
 +#include <dt-bindings/clock/mediatek,mt6739-clk.h>
@@ -471,11 +475,18 @@ index 000000000..7b9c66d0a
 +
 +#include "clk-gate.h"
 +#include "clk-mtk.h"
++#include "clk-mux.h"
 +
 +static const struct mtk_gate_regs infra1_cg_regs = {
 +	.set_ofs = 0x88,
 +	.clr_ofs = 0x8c,
 +	.sta_ofs = 0x94,
++};
++
++static const struct mtk_gate_regs infra2_cg_regs = {
++	.set_ofs = 0xa4,
++	.clr_ofs = 0xa8,
++	.sta_ofs = 0xac,
 +};
 +
 +static const struct mtk_gate_regs infra3_cg_regs = {
@@ -488,6 +499,10 @@ index 000000000..7b9c66d0a
 +	GATE_MTK(_id, _name, _parent, &infra1_cg_regs, _shift,		\
 +		 &mtk_clk_gate_ops_setclr)
 +
++#define GATE_INFRA2(_id, _name, _parent, _shift)			\
++	GATE_MTK(_id, _name, _parent, &infra2_cg_regs, _shift,		\
++		 &mtk_clk_gate_ops_setclr)
++
 +#define GATE_INFRA3(_id, _name, _parent, _shift)			\
 +	GATE_MTK(_id, _name, _parent, &infra3_cg_regs, _shift,		\
 +		 &mtk_clk_gate_ops_setclr)
@@ -497,6 +512,9 @@ index 000000000..7b9c66d0a
 +	GATE_INFRA3(CLK_INFRA_MSDC0_SELF, "infra_msdc0sf", "msdc50_0_sel", 0),
 +	/* The vendor tree marks MSDC0_SRC as a dummy clock gate. */
 +	GATE_INFRA3(CLK_INFRA_MSDC0_SRC, "infra_msdc0_clk", "msdc50_0_sel", 31),
++	/* Audio bus and the 26 MHz MTKAIF clock. */
++	GATE_INFRA1(CLK_INFRA_AUDIO, "infra_sys_audio_clk", "top_clk26m_clk", 25),
++	GATE_INFRA2(CLK_INFRA_AUDIO_26M, "mtkaif_26m_clk", "top_clk26m_clk", 4),
 +};
 +
 +static const struct mtk_clk_desc infra_desc = {
@@ -504,8 +522,96 @@ index 000000000..7b9c66d0a
 +	.num_clks = ARRAY_SIZE(infra_gates),
 +};
 +
++/* Top-level audio muxes, at the same CLK_CFG_4 offsets as MT6797. */
++enum {
++	CLK_TOP_CLK26M = 0,
++	CLK_TOP_SYSPLL1_D4,
++	CLK_TOP_SYSPLL3_D4,
++	CLK_TOP_SYSPLL4_D4,
++	CLK_TOP_SYSPLL1_D16,
++	CLK_TOP_SYSPLL4_D2,
++	CLK_TOP_MUX_AUDIO,
++	CLK_TOP_MUX_AUD_INTBUS,
++	CLK_TOP_NR_CLK,
++};
++
++static const struct mtk_fixed_clk top_fixed_clks[] = {
++	FIXED_CLK(CLK_TOP_CLK26M, "top_clk26m_clk", NULL, 26000000),
++	FIXED_CLK(CLK_TOP_SYSPLL1_D4, "top_sys_pll1_d4", NULL, 26000000),
++	FIXED_CLK(CLK_TOP_SYSPLL3_D4, "top_sys_pll3_d4", NULL, 26000000),
++	FIXED_CLK(CLK_TOP_SYSPLL4_D4, "top_sys_pll4_d4", NULL, 26000000),
++	FIXED_CLK(CLK_TOP_SYSPLL1_D16, "top_sys_pll1_d16", NULL, 26000000),
++	FIXED_CLK(CLK_TOP_SYSPLL4_D2, "top_sys_pll4_d2", NULL, 26000000),
++};
++
++static const char * const audio_parents[] = {
++	"top_clk26m_clk",
++	"top_sys_pll3_d4",
++	"top_sys_pll4_d4",
++	"top_sys_pll1_d16",
++};
++
++static const char * const aud_intbus_parents[] = {
++	"top_clk26m_clk",
++	"top_sys_pll1_d4",
++	"top_sys_pll4_d2",
++	"top_clk26m_clk",
++};
++
++static const struct mtk_mux top_muxes[] = {
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_MUX_AUDIO, "top_mux_audio",
++			     audio_parents, 0x080, 0x084, 0x088,
++			     16, 2, 23, 0x004, 17),
++	MUX_CLR_SET_UPD(CLK_TOP_MUX_AUD_INTBUS, "top_mux_aud_intbus",
++			aud_intbus_parents, 0x080, 0x084, 0x088,
++			24, 2, 0x004, 18),
++};
++
++static const struct mtk_clk_desc top_desc = {
++	.fixed_clks = top_fixed_clks,
++	.num_fixed_clks = ARRAY_SIZE(top_fixed_clks),
++	.mux_clks = top_muxes,
++	.num_mux_clks = ARRAY_SIZE(top_muxes),
++};
++
++/* Audio-block gates inside the AFE register window. */
++static const struct mtk_gate_regs audio0_cg_regs = {
++	.set_ofs = 0x88,
++	.clr_ofs = 0x8c,
++	.sta_ofs = 0x94,
++};
++
++#define GATE_AUDIO0(_id, _name, _parent, _shift)			\
++	GATE_MTK(_id, _name, _parent, &audio0_cg_regs, _shift,		\
++		 &mtk_clk_gate_ops_setclr)
++
++enum {
++	CLK_AUDIO_AFE = 0,
++	CLK_AUDIO_ADC,
++	CLK_AUDIO_DAC,
++	CLK_AUDIO_DAC_PREDIS,
++	CLK_AUDIO_TML,
++	CLK_AUDIO_NR_CLK,
++};
++
++static const struct mtk_gate audio_gates[] = {
++	GATE_AUDIO0(CLK_AUDIO_AFE, "aud_afe_clk", "top_mux_audio", 2),
++	GATE_AUDIO0(CLK_AUDIO_ADC, "aud_adc_clk", "top_mux_audio", 24),
++	GATE_AUDIO0(CLK_AUDIO_DAC, "aud_dac_clk", "top_mux_audio", 25),
++	GATE_AUDIO0(CLK_AUDIO_DAC_PREDIS, "aud_dac_predis_clk",
++		    "top_mux_audio", 26),
++	GATE_AUDIO0(CLK_AUDIO_TML, "aud_tml_clk", "top_mux_audio", 27),
++};
++
++static const struct mtk_clk_desc audio_desc = {
++	.clks = audio_gates,
++	.num_clks = ARRAY_SIZE(audio_gates),
++};
++
 +static const struct of_device_id of_match_clk_mt6739[] = {
 +	{ .compatible = "mediatek,mt6739-infracfg", .data = &infra_desc },
++	{ .compatible = "mediatek,mt6739-topckgen-audio", .data = &top_desc },
++	{ .compatible = "mediatek,mt6739-audio-clk", .data = &audio_desc },
 +	{ /* sentinel */ }
 +};
 +MODULE_DEVICE_TABLE(of, of_match_clk_mt6739);
@@ -520,7 +626,7 @@ index 000000000..7b9c66d0a
 +module_platform_driver(clk_mt6739_drv);
 +
 +MODULE_LICENSE("GPL");
-+MODULE_DESCRIPTION("MediaTek MT6739 clock gates");
++MODULE_DESCRIPTION("MediaTek MT6739 clock providers");
 diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
 index e30baf200..228f4931d 100644
 --- a/drivers/i2c/busses/i2c-mt65xx.c
@@ -1571,6 +1677,18 @@ index 69717efef..fdbd60e7e 100644
  		enable_irq(host->irq);
  	}
  
+diff --git a/drivers/regulator/mt6357-regulator.c b/drivers/regulator/mt6357-regulator.c
+index 09feb454a..cdf471269 100644
+--- a/drivers/regulator/mt6357-regulator.c
++++ b/drivers/regulator/mt6357-regulator.c
+@@ -439,7 +439,6 @@ MODULE_DEVICE_TABLE(platform, mt6357_platform_ids);
+ static struct platform_driver mt6357_regulator_driver = {
+ 	.driver = {
+ 		.name = "mt6357-regulator",
+-		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ 	},
+ 	.probe = mt6357_regulator_probe,
+ 	.id_table = mt6357_platform_ids,
 diff --git a/drivers/soc/mediatek/mtk-pmic-wrap.c b/drivers/soc/mediatek/mtk-pmic-wrap.c
 index 0bcd85826..7aa570b06 100644
 --- a/drivers/soc/mediatek/mtk-pmic-wrap.c
@@ -1722,10 +1840,10 @@ index 000000000..2739c2f64
 +}
 diff --git a/include/dt-bindings/clock/mediatek,mt6739-clk.h b/include/dt-bindings/clock/mediatek,mt6739-clk.h
 new file mode 100644
-index 000000000..d8d473a5c
+index 000000000..4ea6a3551
 --- /dev/null
 +++ b/include/dt-bindings/clock/mediatek,mt6739-clk.h
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,39 @@
 +/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
 +/*
 + * MediaTek MT6739 clock IDs.
@@ -1741,6 +1859,28 @@ index 000000000..d8d473a5c
 +#define CLK_INFRA_MSDC0		0
 +#define CLK_INFRA_MSDC0_SRC	1
 +#define CLK_INFRA_MSDC0_SELF	2
++#define CLK_INFRA_AUDIO		3
++#define CLK_INFRA_AUDIO_26M	4
++
++/*
++ * TOPCKGEN audio clocks (local IDs for the mt6739-topckgen-audio provider).
++ * The AFE node uses raw cells, so keep these in sync with clk-mt6739.c.
++ */
++#define CLK_MT6739_TOP_CLK26M		0
++#define CLK_MT6739_TOP_SYSPLL1_D4	1
++#define CLK_MT6739_TOP_SYSPLL3_D4	2
++#define CLK_MT6739_TOP_SYSPLL4_D4	3
++#define CLK_MT6739_TOP_SYSPLL1_D16	4
++#define CLK_MT6739_TOP_SYSPLL4_D2	5
++#define CLK_MT6739_TOP_MUX_AUDIO	6
++#define CLK_MT6739_TOP_MUX_AUD_INTBUS	7
++
++/* AUDIO block gates (local IDs for the mt6739-audio-clk provider). */
++#define CLK_MT6739_AUD_AFE		0
++#define CLK_MT6739_AUD_ADC		1
++#define CLK_MT6739_AUD_DAC		2
++#define CLK_MT6739_AUD_DAC_PREDIS	3
++#define CLK_MT6739_AUD_TML		4
 +
 +#endif /* _DT_BINDINGS_CLK_MT6739_H */
 diff --git a/init/main.c b/init/main.c
@@ -1817,3 +1957,3500 @@ index 6985bf93b..881139456 100644
  	rest_init();
  
  	/*
+diff --git a/sound/soc/codecs/mt6357.c b/sound/soc/codecs/mt6357.c
+index 988728df1..7fc1b843a 100644
+--- a/sound/soc/codecs/mt6357.c
++++ b/sound/soc/codecs/mt6357.c
+@@ -532,6 +532,7 @@ static int mt_aif_out_event(struct snd_soc_dapm_widget *w,
+ 	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+ 	struct mt6357_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+ 
++	dev_info(cmpnt->dev, "AIF1TX event %d\n", event);
+ 	switch (event) {
+ 	case SND_SOC_DAPM_PRE_PMU:
+ 		set_capture_gpio(priv, true);
+@@ -599,6 +600,7 @@ static int mt_mic_type_event(struct snd_soc_dapm_widget *w,
+ 	struct mt6357_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+ 	unsigned int mic_type = dapm_kcontrol_get_value(w->kcontrols[0]);
+ 
++	dev_info(cmpnt->dev, "mic type event %d type %u\n", event, mic_type);
+ 	switch (event) {
+ 	case SND_SOC_DAPM_PRE_PMU:
+ 		switch (mic_type) {
+@@ -1827,10 +1829,15 @@ static int mt6357_platform_driver_probe(struct platform_device *pdev)
+ 	if (!pdev->dev.dma_mask)
+ 		pdev->dev.dma_mask = &pdev->dev.coherent_dma_mask;
+ 
+-	return devm_snd_soc_register_component(&pdev->dev,
+-					       &mt6357_soc_component_driver,
+-					       mtk_6357_dai_codecs,
+-					       ARRAY_SIZE(mtk_6357_dai_codecs));
++	ret = devm_snd_soc_register_component(&pdev->dev,
++					      &mt6357_soc_component_driver,
++					      mtk_6357_dai_codecs,
++					      ARRAY_SIZE(mtk_6357_dai_codecs));
++	if (ret)
++		return ret;
++
++	dev_info(&pdev->dev, "MT6357 codec component registered\n");
++	return 0;
+ }
+ 
+ static const struct platform_device_id mt6357_platform_ids[] = {
+@@ -1842,7 +1849,6 @@ MODULE_DEVICE_TABLE(platform, mt6357_platform_ids);
+ static struct platform_driver mt6357_platform_driver = {
+ 	.driver = {
+ 		.name = "mt6357-sound",
+-		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ 	},
+ 	.probe = mt6357_platform_driver_probe,
+ 	.id_table = mt6357_platform_ids,
+diff --git a/sound/soc/mediatek/Kconfig b/sound/soc/mediatek/Kconfig
+index 10ca8bcca..abe03352c 100644
+--- a/sound/soc/mediatek/Kconfig
++++ b/sound/soc/mediatek/Kconfig
+@@ -36,6 +36,26 @@ config SND_SOC_MT2701_WM8960
+ 	  Select Y if you have such device.
+ 	  If unsure select "N".
+ 
++config SND_SOC_MT6739
++	tristate "ASoC support for Mediatek MT6739 chip"
++	depends on ARCH_MEDIATEK
++	select SND_SOC_MEDIATEK
++	help
++	  This adds ASoC driver for Mediatek MT6739 boards
++	  that can be used with other codecs.
++	  Select Y if you have such device.
++	  If unsure select "N".
++
++config SND_SOC_MT6739_MT6357
++	tristate "ASoC Audio driver for MT6739 with MT6357 codec"
++	depends on SND_SOC_MT6739 && MTK_PMIC_WRAP
++	select SND_SOC_MT6357
++	help
++	  This adds ASoC machine driver for Mediatek MT6739 boards
++	  with the MT6357 PMIC codec.
++	  Select Y if you have such device.
++	  If unsure select "N".
++
+ config SND_SOC_MT6797
+ 	tristate "ASoC support for Mediatek MT6797 chip"
+ 	depends on ARCH_MEDIATEK
+diff --git a/sound/soc/mediatek/Makefile b/sound/soc/mediatek/Makefile
+index 4b55434f2..014130157 100644
+--- a/sound/soc/mediatek/Makefile
++++ b/sound/soc/mediatek/Makefile
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0
+ obj-$(CONFIG_SND_SOC_MEDIATEK) += common/
+ obj-$(CONFIG_SND_SOC_MT2701) += mt2701/
++obj-$(CONFIG_SND_SOC_MT6739) += mt6739/
+ obj-$(CONFIG_SND_SOC_MT6797) += mt6797/
+ obj-$(CONFIG_SND_SOC_MT7986) += mt7986/
+ obj-$(CONFIG_SND_SOC_MT8173) += mt8173/
+diff --git a/sound/soc/mediatek/common/mtk-afe-fe-dai.c b/sound/soc/mediatek/common/mtk-afe-fe-dai.c
+index ba0c9db4c..d8951eda8 100644
+--- a/sound/soc/mediatek/common/mtk-afe-fe-dai.c
++++ b/sound/soc/mediatek/common/mtk-afe-fe-dai.c
+@@ -144,6 +144,10 @@ int mtk_afe_fe_hw_params(struct snd_pcm_substream *substream,
+ 	memset_io((void __force __iomem *)substream->runtime->dma_area, 0,
+ 		  substream->runtime->dma_bytes);
+ 
++	dev_info(afe->dev, "%s %s dma_addr=%pad bytes=0x%zx\n", __func__,
++		 memif->data->name, &substream->runtime->dma_addr,
++		 substream->runtime->dma_bytes);
++
+ 	/* set addr */
+ 	ret = mtk_memif_set_addr(afe, id,
+ 				 substream->runtime->dma_area,
+@@ -221,6 +225,30 @@ int mtk_afe_fe_trigger(struct snd_pcm_substream *substream, int cmd,
+ 			return ret;
+ 		}
+ 
++		{
++			unsigned int dac_con0 = 0, base = 0, cur = 0;
++			unsigned int adda_ul = 0, mtkaif = 0, rxcfg = 0;
++			unsigned int top = 0, pad = 0, c21 = 0, c22 = 0;
++
++			regmap_read(afe->regmap, memif->data->enable_reg,
++				    &dac_con0);
++			regmap_read(afe->regmap, memif->data->reg_ofs_base,
++				    &base);
++			regmap_read(afe->regmap, memif->data->reg_ofs_cur,
++				    &cur);
++			regmap_read(afe->regmap, 0x114, &adda_ul);
++			regmap_read(afe->regmap, 0xe00, &mtkaif);
++			regmap_read(afe->regmap, 0xe20, &rxcfg);
++			regmap_read(afe->regmap, 0x000, &top);
++			regmap_read(afe->regmap, 0xe40, &pad);
++			regmap_read(afe->regmap, 0x470, &c21);
++			regmap_read(afe->regmap, 0x474, &c22);
++			dev_info(afe->dev,
++				 "trigger %s start DAC_CON0=0x%x base=0x%x cur=0x%x ADDA_UL=0x%x MTKAIF=0x%x RXCFG=0x%x TOP=0x%x PAD=0x%x C21=0x%x C22=0x%x\n",
++				 memif->data->name, dac_con0, base, cur,
++				 adda_ul, mtkaif, rxcfg, top, pad, c21, c22);
++		}
++
+ 		/* set irq counter */
+ 		mtk_regmap_update_bits(afe->regmap, irq_data->irq_cnt_reg,
+ 				       irq_data->irq_cnt_maskbit, counter,
+diff --git a/sound/soc/mediatek/common/mtk-afe-platform-driver.c b/sound/soc/mediatek/common/mtk-afe-platform-driver.c
+index 70fd05d5f..e3fff9893 100644
+--- a/sound/soc/mediatek/common/mtk-afe-platform-driver.c
++++ b/sound/soc/mediatek/common/mtk-afe-platform-driver.c
+@@ -93,14 +93,16 @@ snd_pcm_uframes_t mtk_afe_pcm_pointer(struct snd_soc_component *component,
+ 
+ 	ret = regmap_read(regmap, reg_ofs_cur, &hw_ptr);
+ 	if (ret || hw_ptr == 0) {
+-		dev_err(dev, "%s hw_ptr err\n", __func__);
++		dev_err(dev, "%s %s cur(0x%x)=0x%x ret=%d\n", __func__,
++			memif_data->name, reg_ofs_cur, hw_ptr, ret);
+ 		pcm_ptr_bytes = 0;
+ 		goto POINTER_RETURN_FRAMES;
+ 	}
+ 
+ 	ret = regmap_read(regmap, reg_ofs_base, &hw_base);
+ 	if (ret || hw_base == 0) {
+-		dev_err(dev, "%s hw_ptr err\n", __func__);
++		dev_err(dev, "%s %s base(0x%x)=0x%x ret=%d\n", __func__,
++			memif_data->name, reg_ofs_base, hw_base, ret);
+ 		pcm_ptr_bytes = 0;
+ 		goto POINTER_RETURN_FRAMES;
+ 	}
+diff --git a/sound/soc/mediatek/mt6739/Makefile b/sound/soc/mediatek/mt6739/Makefile
+new file mode 100644
+index 000000000..d4a5488f1
+--- /dev/null
++++ b/sound/soc/mediatek/mt6739/Makefile
+@@ -0,0 +1,14 @@
++# SPDX-License-Identifier: GPL-2.0
++
++# platform driver
++snd-soc-mt6739-afe-y := \
++	mt6739-afe-pcm.o \
++	mt6739-afe-clk.o \
++	mt6739-dai-pcm.o \
++	mt6739-dai-hostless.o \
++	mt6739-dai-adda.o
++
++obj-$(CONFIG_SND_SOC_MT6739) += snd-soc-mt6739-afe.o
++
++# machine driver
++obj-$(CONFIG_SND_SOC_MT6739_MT6357) += mt6739-mt6357.o
+diff --git a/sound/soc/mediatek/mt6739/mt6739-afe-clk.c b/sound/soc/mediatek/mt6739/mt6739-afe-clk.c
+new file mode 100644
+index 000000000..a5629ece7
+--- /dev/null
++++ b/sound/soc/mediatek/mt6739/mt6739-afe-clk.c
+@@ -0,0 +1,157 @@
++// SPDX-License-Identifier: GPL-2.0
++//
++// mt6739-afe-clk.c  --  Mediatek 6739 afe clock ctrl
++//
++// Copyright (c) 2018 MediaTek Inc.
++// Author: KaiChieh Chuang <kaichieh.chuang@mediatek.com>
++
++#include <linux/clk.h>
++
++#include "mt6739-afe-common.h"
++#include "mt6739-afe-clk.h"
++
++enum {
++	CLK_INFRA_SYS_AUD,
++	CLK_MTKAIF_26M,
++	CLK_TOP_MUX_AUD,
++	CLK_TOP_MUX_AUD_BUS,
++	CLK_TOP_SYSPLL3_D4,
++	CLK_TOP_SYSPLL1_D4,
++	CLK_CLK26M,
++	CLK_AUD_AFE,
++	CLK_AUD_ADC,
++	CLK_AUD_DAC,
++	CLK_AUD_DAC_PREDIS,
++	CLK_NUM
++};
++
++static const char *aud_clks[CLK_NUM] = {
++	[CLK_INFRA_SYS_AUD] = "infra_sys_audio_clk",
++	[CLK_MTKAIF_26M] = "mtkaif_26m_clk",
++	[CLK_TOP_MUX_AUD] = "top_mux_audio",
++	[CLK_TOP_MUX_AUD_BUS] = "top_mux_aud_intbus",
++	[CLK_TOP_SYSPLL3_D4] = "top_sys_pll3_d4",
++	[CLK_TOP_SYSPLL1_D4] = "top_sys_pll1_d4",
++	[CLK_CLK26M] = "top_clk26m_clk",
++	[CLK_AUD_AFE] = "aud_afe_clk",
++	[CLK_AUD_ADC] = "aud_adc_clk",
++	[CLK_AUD_DAC] = "aud_dac_clk",
++	[CLK_AUD_DAC_PREDIS] = "aud_dac_predis_clk",
++};
++
++int mt6739_init_clock(struct mtk_base_afe *afe)
++{
++	struct mt6739_afe_private *afe_priv = afe->platform_priv;
++	int i;
++
++	afe_priv->clk = devm_kcalloc(afe->dev, CLK_NUM, sizeof(*afe_priv->clk),
++				     GFP_KERNEL);
++	if (!afe_priv->clk)
++		return -ENOMEM;
++
++	for (i = 0; i < CLK_NUM; i++) {
++		afe_priv->clk[i] = devm_clk_get(afe->dev, aud_clks[i]);
++		if (IS_ERR(afe_priv->clk[i])) {
++			dev_err(afe->dev, "%s(), devm_clk_get %s fail, ret %ld\n",
++				__func__, aud_clks[i],
++				PTR_ERR(afe_priv->clk[i]));
++			return PTR_ERR(afe_priv->clk[i]);
++		}
++	}
++
++	return 0;
++}
++
++int mt6739_afe_enable_clock(struct mtk_base_afe *afe)
++{
++	struct mt6739_afe_private *afe_priv = afe->platform_priv;
++	int ret;
++
++	ret = clk_prepare_enable(afe_priv->clk[CLK_INFRA_SYS_AUD]);
++	if (ret) {
++		dev_err(afe->dev, "%s(), clk_prepare_enable %s fail %d\n",
++			__func__, aud_clks[CLK_INFRA_SYS_AUD], ret);
++		return ret;
++	}
++
++	ret = clk_prepare_enable(afe_priv->clk[CLK_MTKAIF_26M]);
++	if (ret) {
++		dev_err(afe->dev, "%s(), clk_prepare_enable %s fail %d\n",
++			__func__, aud_clks[CLK_MTKAIF_26M], ret);
++		goto CLK_INFRA_SYS_AUDIO_ERR;
++	}
++
++	ret = clk_prepare_enable(afe_priv->clk[CLK_TOP_MUX_AUD]);
++	if (ret) {
++		dev_err(afe->dev, "%s(), clk_prepare_enable %s fail %d\n",
++			__func__, aud_clks[CLK_TOP_MUX_AUD], ret);
++		goto CLK_MTKAIF_26M_ERR;
++	}
++
++	ret = clk_set_parent(afe_priv->clk[CLK_TOP_MUX_AUD],
++			     afe_priv->clk[CLK_CLK26M]);
++	if (ret) {
++		dev_err(afe->dev, "%s(), clk_set_parent %s-%s fail %d\n",
++			__func__, aud_clks[CLK_TOP_MUX_AUD],
++			aud_clks[CLK_CLK26M], ret);
++		goto CLK_MUX_AUDIO_ERR;
++	}
++
++	ret = clk_prepare_enable(afe_priv->clk[CLK_TOP_MUX_AUD_BUS]);
++	if (ret) {
++		dev_err(afe->dev, "%s(), clk_prepare_enable %s fail %d\n",
++			__func__, aud_clks[CLK_TOP_MUX_AUD_BUS], ret);
++		goto CLK_MUX_AUDIO_ERR;
++	}
++
++	ret = clk_prepare_enable(afe_priv->clk[CLK_AUD_AFE]);
++	if (ret)
++		goto CLK_AUD_AFE_ERR;
++
++	ret = clk_prepare_enable(afe_priv->clk[CLK_AUD_ADC]);
++	if (ret)
++		goto CLK_AUD_ADC_ERR;
++
++	ret = clk_prepare_enable(afe_priv->clk[CLK_AUD_DAC]);
++	if (ret)
++		goto CLK_AUD_DAC_ERR;
++
++	ret = clk_prepare_enable(afe_priv->clk[CLK_AUD_DAC_PREDIS]);
++	if (ret)
++		goto CLK_AUD_DAC_PREDIS_ERR;
++
++	return 0;
++
++CLK_AUD_DAC_PREDIS_ERR:
++	clk_disable_unprepare(afe_priv->clk[CLK_AUD_DAC]);
++CLK_AUD_DAC_ERR:
++	clk_disable_unprepare(afe_priv->clk[CLK_AUD_ADC]);
++CLK_AUD_ADC_ERR:
++	clk_disable_unprepare(afe_priv->clk[CLK_AUD_AFE]);
++CLK_AUD_AFE_ERR:
++	clk_disable_unprepare(afe_priv->clk[CLK_TOP_MUX_AUD_BUS]);
++CLK_MUX_AUDIO_ERR:
++	clk_disable_unprepare(afe_priv->clk[CLK_TOP_MUX_AUD]);
++CLK_MTKAIF_26M_ERR:
++	clk_disable_unprepare(afe_priv->clk[CLK_MTKAIF_26M]);
++CLK_INFRA_SYS_AUDIO_ERR:
++	clk_disable_unprepare(afe_priv->clk[CLK_INFRA_SYS_AUD]);
++
++	return ret;
++}
++
++int mt6739_afe_disable_clock(struct mtk_base_afe *afe)
++{
++	struct mt6739_afe_private *afe_priv = afe->platform_priv;
++
++	clk_disable_unprepare(afe_priv->clk[CLK_AUD_DAC_PREDIS]);
++	clk_disable_unprepare(afe_priv->clk[CLK_AUD_DAC]);
++	clk_disable_unprepare(afe_priv->clk[CLK_AUD_ADC]);
++	clk_disable_unprepare(afe_priv->clk[CLK_AUD_AFE]);
++	clk_disable_unprepare(afe_priv->clk[CLK_TOP_MUX_AUD_BUS]);
++	clk_disable_unprepare(afe_priv->clk[CLK_TOP_MUX_AUD]);
++	clk_disable_unprepare(afe_priv->clk[CLK_MTKAIF_26M]);
++	clk_disable_unprepare(afe_priv->clk[CLK_INFRA_SYS_AUD]);
++
++	return 0;
++}
+diff --git a/sound/soc/mediatek/mt6739/mt6739-afe-clk.h b/sound/soc/mediatek/mt6739/mt6739-afe-clk.h
+new file mode 100644
+index 000000000..086cae4d7
+--- /dev/null
++++ b/sound/soc/mediatek/mt6739/mt6739-afe-clk.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * mt6739-afe-clk.h  --  Mediatek 6739 afe clock ctrl definition
++ *
++ * Copyright (c) 2018 MediaTek Inc.
++ * Author: KaiChieh Chuang <kaichieh.chuang@mediatek.com>
++ */
++
++#ifndef _MT6739_AFE_CLK_H_
++#define _MT6739_AFE_CLK_H_
++
++struct mtk_base_afe;
++
++int mt6739_init_clock(struct mtk_base_afe *afe);
++int mt6739_afe_enable_clock(struct mtk_base_afe *afe);
++int mt6739_afe_disable_clock(struct mtk_base_afe *afe);
++#endif
+diff --git a/sound/soc/mediatek/mt6739/mt6739-afe-common.h b/sound/soc/mediatek/mt6739/mt6739-afe-common.h
+new file mode 100644
+index 000000000..1aace07df
+--- /dev/null
++++ b/sound/soc/mediatek/mt6739/mt6739-afe-common.h
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * mt6739-afe-common.h  --  Mediatek 6739 audio driver definitions
++ *
++ * Copyright (c) 2018 MediaTek Inc.
++ * Author: KaiChieh Chuang <kaichieh.chuang@mediatek.com>
++ */
++
++#ifndef _MT_6739_AFE_COMMON_H_
++#define _MT_6739_AFE_COMMON_H_
++
++#include <sound/soc.h>
++#include <linux/list.h>
++#include <linux/regmap.h>
++#include "../common/mtk-base-afe.h"
++
++enum {
++	MT6739_MEMIF_DL1,
++	MT6739_MEMIF_DL2,
++	MT6739_MEMIF_DL3,
++	MT6739_MEMIF_VUL,
++	MT6739_MEMIF_AWB,
++	MT6739_MEMIF_VUL12,
++	MT6739_MEMIF_DAI,
++	MT6739_MEMIF_MOD_DAI,
++	MT6739_MEMIF_NUM,
++	MT6739_DAI_ADDA = MT6739_MEMIF_NUM,
++	MT6739_DAI_PCM_1,
++	MT6739_DAI_PCM_2,
++	MT6739_DAI_HOSTLESS_LPBK,
++	MT6739_DAI_HOSTLESS_SPEECH,
++	MT6739_DAI_NUM,
++};
++
++enum {
++	MT6739_IRQ_1,
++	MT6739_IRQ_2,
++	MT6739_IRQ_3,
++	MT6739_IRQ_4,
++	MT6739_IRQ_7,
++	MT6739_IRQ_NUM,
++};
++
++struct clk;
++
++struct mt6739_afe_private {
++	struct clk **clk;
++};
++
++unsigned int mt6739_general_rate_transform(struct device *dev,
++					   unsigned int rate);
++unsigned int mt6739_rate_transform(struct device *dev,
++				   unsigned int rate, int aud_blk);
++
++/* dai register */
++int mt6739_dai_adda_register(struct mtk_base_afe *afe);
++int mt6739_dai_pcm_register(struct mtk_base_afe *afe);
++int mt6739_dai_hostless_register(struct mtk_base_afe *afe);
++#endif
+diff --git a/sound/soc/mediatek/mt6739/mt6739-afe-pcm.c b/sound/soc/mediatek/mt6739/mt6739-afe-pcm.c
+new file mode 100644
+index 000000000..c44add18f
+--- /dev/null
++++ b/sound/soc/mediatek/mt6739/mt6739-afe-pcm.c
+@@ -0,0 +1,934 @@
++// SPDX-License-Identifier: GPL-2.0
++//
++// Mediatek ALSA SoC AFE platform driver for 6739
++//
++// Copyright (c) 2018 MediaTek Inc.
++// Author: KaiChieh Chuang <kaichieh.chuang@mediatek.com>
++
++#include <linux/delay.h>
++#include <linux/module.h>
++#include <linux/mfd/syscon.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/pm_runtime.h>
++
++#include "mt6739-afe-common.h"
++#include "mt6739-afe-clk.h"
++#include "mt6739-interconnection.h"
++#include "mt6739-reg.h"
++#include "../common/mtk-afe-platform-driver.h"
++#include "../common/mtk-afe-fe-dai.h"
++
++enum {
++	MTK_AFE_RATE_8K = 0,
++	MTK_AFE_RATE_11K = 1,
++	MTK_AFE_RATE_12K = 2,
++	MTK_AFE_RATE_384K = 3,
++	MTK_AFE_RATE_16K = 4,
++	MTK_AFE_RATE_22K = 5,
++	MTK_AFE_RATE_24K = 6,
++	MTK_AFE_RATE_130K = 7,
++	MTK_AFE_RATE_32K = 8,
++	MTK_AFE_RATE_44K = 9,
++	MTK_AFE_RATE_48K = 10,
++	MTK_AFE_RATE_88K = 11,
++	MTK_AFE_RATE_96K = 12,
++	MTK_AFE_RATE_174K = 13,
++	MTK_AFE_RATE_192K = 14,
++	MTK_AFE_RATE_260K = 15,
++};
++
++enum {
++	MTK_AFE_DAI_MEMIF_RATE_8K = 0,
++	MTK_AFE_DAI_MEMIF_RATE_16K = 1,
++	MTK_AFE_DAI_MEMIF_RATE_32K = 2,
++};
++
++enum {
++	MTK_AFE_PCM_RATE_8K = 0,
++	MTK_AFE_PCM_RATE_16K = 1,
++	MTK_AFE_PCM_RATE_32K = 2,
++	MTK_AFE_PCM_RATE_48K = 3,
++};
++
++unsigned int mt6739_general_rate_transform(struct device *dev,
++					   unsigned int rate)
++{
++	switch (rate) {
++	case 8000:
++		return MTK_AFE_RATE_8K;
++	case 11025:
++		return MTK_AFE_RATE_11K;
++	case 12000:
++		return MTK_AFE_RATE_12K;
++	case 16000:
++		return MTK_AFE_RATE_16K;
++	case 22050:
++		return MTK_AFE_RATE_22K;
++	case 24000:
++		return MTK_AFE_RATE_24K;
++	case 32000:
++		return MTK_AFE_RATE_32K;
++	case 44100:
++		return MTK_AFE_RATE_44K;
++	case 48000:
++		return MTK_AFE_RATE_48K;
++	case 88200:
++		return MTK_AFE_RATE_88K;
++	case 96000:
++		return MTK_AFE_RATE_96K;
++	case 130000:
++		return MTK_AFE_RATE_130K;
++	case 176400:
++		return MTK_AFE_RATE_174K;
++	case 192000:
++		return MTK_AFE_RATE_192K;
++	case 260000:
++		return MTK_AFE_RATE_260K;
++	default:
++		dev_warn(dev, "%s(), rate %u invalid, use %d!!!\n",
++			 __func__, rate, MTK_AFE_RATE_48K);
++		return MTK_AFE_RATE_48K;
++	}
++}
++
++static unsigned int dai_memif_rate_transform(struct device *dev,
++					     unsigned int rate)
++{
++	switch (rate) {
++	case 8000:
++		return MTK_AFE_DAI_MEMIF_RATE_8K;
++	case 16000:
++		return MTK_AFE_DAI_MEMIF_RATE_16K;
++	case 32000:
++		return MTK_AFE_DAI_MEMIF_RATE_32K;
++	default:
++		dev_warn(dev, "%s(), rate %u invalid, use %d!!!\n",
++			 __func__, rate, MTK_AFE_DAI_MEMIF_RATE_16K);
++		return MTK_AFE_DAI_MEMIF_RATE_16K;
++	}
++}
++
++unsigned int mt6739_rate_transform(struct device *dev,
++				   unsigned int rate, int aud_blk)
++{
++	switch (aud_blk) {
++	case MT6739_MEMIF_DAI:
++	case MT6739_MEMIF_MOD_DAI:
++		return dai_memif_rate_transform(dev, rate);
++	default:
++		return mt6739_general_rate_transform(dev, rate);
++	}
++}
++
++static const struct snd_pcm_hardware mt6739_afe_hardware = {
++	.info = SNDRV_PCM_INFO_MMAP |
++		SNDRV_PCM_INFO_INTERLEAVED |
++		SNDRV_PCM_INFO_MMAP_VALID,
++	.formats = SNDRV_PCM_FMTBIT_S16_LE |
++		   SNDRV_PCM_FMTBIT_S24_LE |
++		   SNDRV_PCM_FMTBIT_S32_LE,
++	.period_bytes_min = 256,
++	.period_bytes_max = 4 * 48 * 1024,
++	.periods_min = 2,
++	.periods_max = 256,
++	.buffer_bytes_max = 8 * 48 * 1024,
++	.fifo_size = 0,
++};
++
++static int mt6739_memif_fs(struct snd_pcm_substream *substream,
++			   unsigned int rate)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_component *component =
++		snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
++	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(component);
++	int id = snd_soc_rtd_to_cpu(rtd, 0)->id;
++
++	return mt6739_rate_transform(afe->dev, rate, id);
++}
++
++static int mt6739_irq_fs(struct snd_pcm_substream *substream, unsigned int rate)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_component *component =
++		snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
++	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(component);
++
++	return mt6739_general_rate_transform(afe->dev, rate);
++}
++
++#define MTK_PCM_RATES (SNDRV_PCM_RATE_8000_48000 |\
++		       SNDRV_PCM_RATE_88200 |\
++		       SNDRV_PCM_RATE_96000 |\
++		       SNDRV_PCM_RATE_176400 |\
++		       SNDRV_PCM_RATE_192000)
++
++#define MTK_PCM_DAI_RATES (SNDRV_PCM_RATE_8000 |\
++			   SNDRV_PCM_RATE_16000 |\
++			   SNDRV_PCM_RATE_32000)
++
++#define MTK_PCM_FORMATS (SNDRV_PCM_FMTBIT_S16_LE |\
++			 SNDRV_PCM_FMTBIT_S24_LE |\
++			 SNDRV_PCM_FMTBIT_S32_LE)
++
++static struct snd_soc_dai_driver mt6739_memif_dai_driver[] = {
++	/* FE DAIs: memory intefaces to CPU */
++	{
++		.name = "DL1",
++		.id = MT6739_MEMIF_DL1,
++		.playback = {
++			.stream_name = "DL1",
++			.channels_min = 1,
++			.channels_max = 2,
++			.rates = MTK_PCM_RATES,
++			.formats = MTK_PCM_FORMATS,
++		},
++		.ops = &mtk_afe_fe_ops,
++	},
++	{
++		.name = "DL2",
++		.id = MT6739_MEMIF_DL2,
++		.playback = {
++			.stream_name = "DL2",
++			.channels_min = 1,
++			.channels_max = 2,
++			.rates = MTK_PCM_RATES,
++			.formats = MTK_PCM_FORMATS,
++		},
++		.ops = &mtk_afe_fe_ops,
++	},
++	{
++		.name = "DL3",
++		.id = MT6739_MEMIF_DL3,
++		.playback = {
++			.stream_name = "DL3",
++			.channels_min = 1,
++			.channels_max = 2,
++			.rates = MTK_PCM_RATES,
++			.formats = MTK_PCM_FORMATS,
++		},
++		.ops = &mtk_afe_fe_ops,
++	},
++	{
++		.name = "UL1",
++		/*
++		 * MT6739 has no VUL12 memif; the first uplink is the VUL
++		 * memif at 0x80 (VUL2 at 0x2f0 is not modelled yet).
++		 */
++		.id = MT6739_MEMIF_VUL,
++		.capture = {
++			.stream_name = "UL1",
++			.channels_min = 1,
++			.channels_max = 2,
++			.rates = MTK_PCM_RATES,
++			.formats = MTK_PCM_FORMATS,
++		},
++		.ops = &mtk_afe_fe_ops,
++	},
++	{
++		.name = "UL2",
++		.id = MT6739_MEMIF_AWB,
++		.capture = {
++			.stream_name = "UL2",
++			.channels_min = 1,
++			.channels_max = 2,
++			.rates = MTK_PCM_RATES,
++			.formats = MTK_PCM_FORMATS,
++		},
++		.ops = &mtk_afe_fe_ops,
++	},
++	{
++		.name = "UL3",
++		.id = MT6739_MEMIF_VUL,
++		.capture = {
++			.stream_name = "UL3",
++			.channels_min = 1,
++			.channels_max = 2,
++			.rates = MTK_PCM_RATES,
++			.formats = MTK_PCM_FORMATS,
++		},
++		.ops = &mtk_afe_fe_ops,
++	},
++	{
++		.name = "UL_MONO_1",
++		.id = MT6739_MEMIF_MOD_DAI,
++		.capture = {
++			.stream_name = "UL_MONO_1",
++			.channels_min = 1,
++			.channels_max = 1,
++			.rates = MTK_PCM_DAI_RATES,
++			.formats = MTK_PCM_FORMATS,
++		},
++		.ops = &mtk_afe_fe_ops,
++	},
++	{
++		.name = "UL_MONO_2",
++		.id = MT6739_MEMIF_DAI,
++		.capture = {
++			.stream_name = "UL_MONO_2",
++			.channels_min = 1,
++			.channels_max = 1,
++			.rates = MTK_PCM_DAI_RATES,
++			.formats = MTK_PCM_FORMATS,
++		},
++		.ops = &mtk_afe_fe_ops,
++	},
++};
++
++/* dma widget & routes*/
++static const struct snd_kcontrol_new memif_ul1_ch1_mix[] = {
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN21,
++				    I_ADDA_UL_CH1, 1, 0),
++};
++
++static const struct snd_kcontrol_new memif_ul1_ch2_mix[] = {
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN22,
++				    I_ADDA_UL_CH2, 1, 0),
++};
++
++static const struct snd_kcontrol_new memif_ul2_ch1_mix[] = {
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN5,
++				    I_ADDA_UL_CH1, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH1", AFE_CONN5,
++				    I_DL1_CH1, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH1", AFE_CONN5,
++				    I_DL2_CH1, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("DL3_CH1", AFE_CONN5,
++				    I_DL3_CH1, 1, 0),
++};
++
++static const struct snd_kcontrol_new memif_ul2_ch2_mix[] = {
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN6,
++				    I_ADDA_UL_CH2, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH2", AFE_CONN6,
++				    I_DL1_CH2, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH2", AFE_CONN6,
++				    I_DL2_CH2, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("DL3_CH2", AFE_CONN6,
++				    I_DL3_CH2, 1, 0),
++};
++
++static const struct snd_kcontrol_new memif_ul3_ch1_mix[] = {
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN9,
++				    I_ADDA_UL_CH1, 1, 0),
++};
++
++static const struct snd_kcontrol_new memif_ul3_ch2_mix[] = {
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN10,
++				    I_ADDA_UL_CH2, 1, 0),
++};
++
++static const struct snd_kcontrol_new memif_ul_mono_1_mix[] = {
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN12,
++				    I_ADDA_UL_CH1, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN12,
++				    I_ADDA_UL_CH2, 1, 0),
++};
++
++static const struct snd_kcontrol_new memif_ul_mono_2_mix[] = {
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN11,
++				    I_ADDA_UL_CH1, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN11,
++				    I_ADDA_UL_CH2, 1, 0),
++};
++
++static const struct snd_soc_dapm_widget mt6739_memif_widgets[] = {
++	/* memif */
++	SND_SOC_DAPM_MIXER("UL1_CH1", SND_SOC_NOPM, 0, 0,
++			   memif_ul1_ch1_mix, ARRAY_SIZE(memif_ul1_ch1_mix)),
++	SND_SOC_DAPM_MIXER("UL1_CH2", SND_SOC_NOPM, 0, 0,
++			   memif_ul1_ch2_mix, ARRAY_SIZE(memif_ul1_ch2_mix)),
++
++	SND_SOC_DAPM_MIXER("UL2_CH1", SND_SOC_NOPM, 0, 0,
++			   memif_ul2_ch1_mix, ARRAY_SIZE(memif_ul2_ch1_mix)),
++	SND_SOC_DAPM_MIXER("UL2_CH2", SND_SOC_NOPM, 0, 0,
++			   memif_ul2_ch2_mix, ARRAY_SIZE(memif_ul2_ch2_mix)),
++
++	SND_SOC_DAPM_MIXER("UL3_CH1", SND_SOC_NOPM, 0, 0,
++			   memif_ul3_ch1_mix, ARRAY_SIZE(memif_ul3_ch1_mix)),
++	SND_SOC_DAPM_MIXER("UL3_CH2", SND_SOC_NOPM, 0, 0,
++			   memif_ul3_ch2_mix, ARRAY_SIZE(memif_ul3_ch2_mix)),
++
++	SND_SOC_DAPM_MIXER("UL_MONO_1_CH1", SND_SOC_NOPM, 0, 0,
++			   memif_ul_mono_1_mix,
++			   ARRAY_SIZE(memif_ul_mono_1_mix)),
++
++	SND_SOC_DAPM_MIXER("UL_MONO_2_CH1", SND_SOC_NOPM, 0, 0,
++			   memif_ul_mono_2_mix,
++			   ARRAY_SIZE(memif_ul_mono_2_mix)),
++};
++
++static const struct snd_soc_dapm_route mt6739_memif_routes[] = {
++	/* capture */
++	{"UL1", NULL, "UL1_CH1"},
++	{"UL1", NULL, "UL1_CH2"},
++	{"UL1_CH1", "ADDA_UL_CH1", "ADDA Capture"},
++	{"UL1_CH2", "ADDA_UL_CH2", "ADDA Capture"},
++
++	{"UL2", NULL, "UL2_CH1"},
++	{"UL2", NULL, "UL2_CH2"},
++	{"UL2_CH1", "ADDA_UL_CH1", "ADDA Capture"},
++	{"UL2_CH2", "ADDA_UL_CH2", "ADDA Capture"},
++
++	{"UL3", NULL, "UL3_CH1"},
++	{"UL3", NULL, "UL3_CH2"},
++	{"UL3_CH1", "ADDA_UL_CH1", "ADDA Capture"},
++	{"UL3_CH2", "ADDA_UL_CH2", "ADDA Capture"},
++
++	{"UL_MONO_1", NULL, "UL_MONO_1_CH1"},
++	{"UL_MONO_1_CH1", "ADDA_UL_CH1", "ADDA Capture"},
++	{"UL_MONO_1_CH1", "ADDA_UL_CH2", "ADDA Capture"},
++
++	{"UL_MONO_2", NULL, "UL_MONO_2_CH1"},
++	{"UL_MONO_2_CH1", "ADDA_UL_CH1", "ADDA Capture"},
++	{"UL_MONO_2_CH1", "ADDA_UL_CH2", "ADDA Capture"},
++};
++
++static const struct snd_soc_component_driver mt6739_afe_pcm_dai_component = {
++	.name = "mt6739-afe-pcm-dai",
++};
++
++static const struct mtk_base_memif_data memif_data[MT6739_MEMIF_NUM] = {
++	[MT6739_MEMIF_DL1] = {
++		.name = "DL1",
++		.id = MT6739_MEMIF_DL1,
++		.reg_ofs_base = AFE_DL1_BASE,
++		.reg_ofs_cur = AFE_DL1_CUR,
++		.fs_reg = AFE_DAC_CON1,
++		.fs_shift = DL1_MODE_SFT,
++		.fs_maskbit = DL1_MODE_MASK,
++		.mono_reg = AFE_DAC_CON1,
++		.mono_shift = DL1_DATA_SFT,
++		.enable_reg = AFE_DAC_CON0,
++		.enable_shift = DL1_ON_SFT,
++		.hd_reg = AFE_MEMIF_HD_MODE,
++		.hd_shift = DL1_HD_SFT,
++		.agent_disable_reg = -1,
++		.msb_reg = -1,
++	},
++	[MT6739_MEMIF_DL2] = {
++		.name = "DL2",
++		.id = MT6739_MEMIF_DL2,
++		.reg_ofs_base = AFE_DL2_BASE,
++		.reg_ofs_cur = AFE_DL2_CUR,
++		.fs_reg = AFE_DAC_CON1,
++		.fs_shift = DL2_MODE_SFT,
++		.fs_maskbit = DL2_MODE_MASK,
++		.mono_reg = AFE_DAC_CON1,
++		.mono_shift = DL2_DATA_SFT,
++		.enable_reg = AFE_DAC_CON0,
++		.enable_shift = DL2_ON_SFT,
++		.hd_reg = AFE_MEMIF_HD_MODE,
++		.hd_shift = DL2_HD_SFT,
++		.agent_disable_reg = -1,
++		.msb_reg = -1,
++	},
++	[MT6739_MEMIF_DL3] = {
++		.name = "DL3",
++		.id = MT6739_MEMIF_DL3,
++		.reg_ofs_base = AFE_DL3_BASE,
++		.reg_ofs_cur = AFE_DL3_CUR,
++		.fs_reg = AFE_DAC_CON0,
++		.fs_shift = DL3_MODE_SFT,
++		.fs_maskbit = DL3_MODE_MASK,
++		.mono_reg = AFE_DAC_CON1,
++		.mono_shift = DL3_DATA_SFT,
++		.enable_reg = AFE_DAC_CON0,
++		.enable_shift = DL3_ON_SFT,
++		.hd_reg = AFE_MEMIF_HD_MODE,
++		.hd_shift = DL3_HD_SFT,
++		.agent_disable_reg = -1,
++		.msb_reg = -1,
++	},
++	[MT6739_MEMIF_VUL] = {
++		.name = "VUL",
++		.id = MT6739_MEMIF_VUL,
++		.reg_ofs_base = AFE_VUL_BASE,
++		.reg_ofs_cur = AFE_VUL_CUR,
++		.fs_reg = AFE_DAC_CON1,
++		.fs_shift = VUL_MODE_SFT,
++		.fs_maskbit = VUL_MODE_MASK,
++		.mono_reg = AFE_DAC_CON1,
++		.mono_shift = VUL_DATA_SFT,
++		.enable_reg = AFE_DAC_CON0,
++		.enable_shift = VUL_ON_SFT,
++		.hd_reg = AFE_MEMIF_HD_MODE,
++		.hd_shift = VUL_HD_SFT,
++		.agent_disable_reg = -1,
++		.msb_reg = -1,
++	},
++	[MT6739_MEMIF_AWB] = {
++		.name = "AWB",
++		.id = MT6739_MEMIF_AWB,
++		.reg_ofs_base = AFE_AWB_BASE,
++		.reg_ofs_cur = AFE_AWB_CUR,
++		.fs_reg = AFE_DAC_CON1,
++		.fs_shift = AWB_MODE_SFT,
++		.fs_maskbit = AWB_MODE_MASK,
++		.mono_reg = AFE_DAC_CON1,
++		.mono_shift = AWB_DATA_SFT,
++		.enable_reg = AFE_DAC_CON0,
++		.enable_shift = AWB_ON_SFT,
++		.hd_reg = AFE_MEMIF_HD_MODE,
++		.hd_shift = AWB_HD_SFT,
++		.agent_disable_reg = -1,
++		.msb_reg = -1,
++	},
++	[MT6739_MEMIF_VUL12] = {
++		.name = "VUL12",
++		.id = MT6739_MEMIF_VUL12,
++		.reg_ofs_base = AFE_VUL_D2_BASE,
++		.reg_ofs_cur = AFE_VUL_D2_CUR,
++		.fs_reg = AFE_DAC_CON0,
++		.fs_shift = VUL_DATA2_MODE_SFT,
++		.fs_maskbit = VUL_DATA2_MODE_MASK,
++		.mono_reg = AFE_DAC_CON0,
++		.mono_shift = VUL_DATA2_DATA_SFT,
++		.enable_reg = AFE_DAC_CON0,
++		.enable_shift = VUL_DATA2_ON_SFT,
++		.hd_reg = AFE_MEMIF_HD_MODE,
++		.hd_shift = VUL_DATA2_HD_SFT,
++		.agent_disable_reg = -1,
++		.msb_reg = -1,
++	},
++	[MT6739_MEMIF_DAI] = {
++		.name = "DAI",
++		.id = MT6739_MEMIF_DAI,
++		.reg_ofs_base = AFE_DAI_BASE,
++		.reg_ofs_cur = AFE_DAI_CUR,
++		.fs_reg = AFE_DAC_CON0,
++		.fs_shift = DAI_MODE_SFT,
++		.fs_maskbit = DAI_MODE_MASK,
++		.mono_reg = -1,
++		.mono_shift = 0,
++		.enable_reg = AFE_DAC_CON0,
++		.enable_shift = DAI_ON_SFT,
++		.hd_reg = AFE_MEMIF_HD_MODE,
++		.hd_shift = DAI_HD_SFT,
++		.agent_disable_reg = -1,
++		.msb_reg = -1,
++	},
++	[MT6739_MEMIF_MOD_DAI] = {
++		.name = "MOD_DAI",
++		.id = MT6739_MEMIF_MOD_DAI,
++		.reg_ofs_base = AFE_MOD_DAI_BASE,
++		.reg_ofs_cur = AFE_MOD_DAI_CUR,
++		.fs_reg = AFE_DAC_CON1,
++		.fs_shift = MOD_DAI_MODE_SFT,
++		.fs_maskbit = MOD_DAI_MODE_MASK,
++		.mono_reg = -1,
++		.mono_shift = 0,
++		.enable_reg = AFE_DAC_CON0,
++		.enable_shift = MOD_DAI_ON_SFT,
++		.hd_reg = AFE_MEMIF_HD_MODE,
++		.hd_shift = MOD_DAI_HD_SFT,
++		.agent_disable_reg = -1,
++		.msb_reg = -1,
++	},
++};
++
++static const struct mtk_base_irq_data irq_data[MT6739_IRQ_NUM] = {
++	[MT6739_IRQ_1] = {
++		.id = MT6739_IRQ_1,
++		.irq_cnt_reg = AFE_IRQ_MCU_CNT1,
++		.irq_cnt_shift = AFE_IRQ_MCU_CNT1_SFT,
++		.irq_cnt_maskbit = AFE_IRQ_MCU_CNT1_MASK,
++		.irq_fs_reg = AFE_IRQ_MCU_CON,
++		.irq_fs_shift = IRQ1_MCU_MODE_SFT,
++		.irq_fs_maskbit = IRQ1_MCU_MODE_MASK,
++		.irq_en_reg = AFE_IRQ_MCU_CON,
++		.irq_en_shift = IRQ1_MCU_ON_SFT,
++		.irq_clr_reg = AFE_IRQ_MCU_CLR,
++		.irq_clr_shift = IRQ1_MCU_CLR_SFT,
++	},
++	[MT6739_IRQ_2] = {
++		.id = MT6739_IRQ_2,
++		.irq_cnt_reg = AFE_IRQ_MCU_CNT2,
++		.irq_cnt_shift = AFE_IRQ_MCU_CNT2_SFT,
++		.irq_cnt_maskbit = AFE_IRQ_MCU_CNT2_MASK,
++		.irq_fs_reg = AFE_IRQ_MCU_CON,
++		.irq_fs_shift = IRQ2_MCU_MODE_SFT,
++		.irq_fs_maskbit = IRQ2_MCU_MODE_MASK,
++		.irq_en_reg = AFE_IRQ_MCU_CON,
++		.irq_en_shift = IRQ2_MCU_ON_SFT,
++		.irq_clr_reg = AFE_IRQ_MCU_CLR,
++		.irq_clr_shift = IRQ2_MCU_CLR_SFT,
++	},
++	[MT6739_IRQ_3] = {
++		.id = MT6739_IRQ_3,
++		.irq_cnt_reg = AFE_IRQ_MCU_CNT3,
++		.irq_cnt_shift = AFE_IRQ_MCU_CNT3_SFT,
++		.irq_cnt_maskbit = AFE_IRQ_MCU_CNT3_MASK,
++		.irq_fs_reg = AFE_IRQ_MCU_CON,
++		.irq_fs_shift = IRQ3_MCU_MODE_SFT,
++		.irq_fs_maskbit = IRQ3_MCU_MODE_MASK,
++		.irq_en_reg = AFE_IRQ_MCU_CON,
++		.irq_en_shift = IRQ3_MCU_ON_SFT,
++		.irq_clr_reg = AFE_IRQ_MCU_CLR,
++		.irq_clr_shift = IRQ3_MCU_CLR_SFT,
++	},
++	[MT6739_IRQ_4] = {
++		.id = MT6739_IRQ_4,
++		.irq_cnt_reg = AFE_IRQ_MCU_CNT4,
++		.irq_cnt_shift = AFE_IRQ_MCU_CNT4_SFT,
++		.irq_cnt_maskbit = AFE_IRQ_MCU_CNT4_MASK,
++		.irq_fs_reg = AFE_IRQ_MCU_CON,
++		.irq_fs_shift = IRQ4_MCU_MODE_SFT,
++		.irq_fs_maskbit = IRQ4_MCU_MODE_MASK,
++		.irq_en_reg = AFE_IRQ_MCU_CON,
++		.irq_en_shift = IRQ4_MCU_ON_SFT,
++		.irq_clr_reg = AFE_IRQ_MCU_CLR,
++		.irq_clr_shift = IRQ4_MCU_CLR_SFT,
++	},
++	[MT6739_IRQ_7] = {
++		.id = MT6739_IRQ_7,
++		.irq_cnt_reg = AFE_IRQ_MCU_CNT7,
++		.irq_cnt_shift = AFE_IRQ_MCU_CNT7_SFT,
++		.irq_cnt_maskbit = AFE_IRQ_MCU_CNT7_MASK,
++		.irq_fs_reg = AFE_IRQ_MCU_CON,
++		.irq_fs_shift = IRQ7_MCU_MODE_SFT,
++		.irq_fs_maskbit = IRQ7_MCU_MODE_MASK,
++		.irq_en_reg = AFE_IRQ_MCU_CON,
++		.irq_en_shift = IRQ7_MCU_ON_SFT,
++		.irq_clr_reg = AFE_IRQ_MCU_CLR,
++		.irq_clr_shift = IRQ7_MCU_CLR_SFT,
++	},
++};
++
++static const struct regmap_config mt6739_afe_regmap_config = {
++	.reg_bits = 32,
++	.reg_stride = 4,
++	.val_bits = 32,
++	/*
++	 * The MT6739 AFE window is 0x1000 bytes and the MT6357 MTKAIF/aud_pad
++	 * registers live at 0xe00+, beyond the mt6797 AFE_MAX_REGISTER.
++	 */
++	.max_register = 0xffc,
++};
++
++static irqreturn_t mt6739_afe_irq_handler(int irq_id, void *dev)
++{
++	struct mtk_base_afe *afe = dev;
++	struct mtk_base_afe_irq *irq;
++	unsigned int status;
++	unsigned int mcu_en;
++	int ret;
++	int i;
++	irqreturn_t irq_ret = IRQ_HANDLED;
++
++	/* get irq that is sent to MCU */
++	regmap_read(afe->regmap, AFE_IRQ_MCU_EN, &mcu_en);
++
++	ret = regmap_read(afe->regmap, AFE_IRQ_MCU_STATUS, &status);
++	if (ret || (status & mcu_en) == 0) {
++		dev_err(afe->dev, "%s(), irq status err, ret %d, status 0x%x, mcu_en 0x%x\n",
++			__func__, ret, status, mcu_en);
++
++		/* only clear IRQ which is sent to MCU */
++		status = mcu_en & AFE_IRQ_STATUS_BITS;
++
++		irq_ret = IRQ_NONE;
++		goto err_irq;
++	}
++
++	for (i = 0; i < MT6739_MEMIF_NUM; i++) {
++		struct mtk_base_afe_memif *memif = &afe->memif[i];
++
++		if (!memif->substream)
++			continue;
++
++		irq = &afe->irqs[memif->irq_usage];
++
++		if (status & (1 << irq->irq_data->irq_en_shift))
++			snd_pcm_period_elapsed(memif->substream);
++	}
++
++err_irq:
++	/* clear irq */
++	regmap_write(afe->regmap,
++		     AFE_IRQ_MCU_CLR,
++		     status & AFE_IRQ_STATUS_BITS);
++
++	return irq_ret;
++}
++
++static int mt6739_afe_runtime_suspend(struct device *dev)
++{
++	struct mtk_base_afe *afe = dev_get_drvdata(dev);
++	unsigned int afe_on_retm;
++	int retry = 0;
++
++	/* disable AFE */
++	regmap_update_bits(afe->regmap, AFE_DAC_CON0, AFE_ON_MASK_SFT, 0x0);
++	do {
++		regmap_read(afe->regmap, AFE_DAC_CON0, &afe_on_retm);
++		if ((afe_on_retm & AFE_ON_RETM_MASK_SFT) == 0)
++			break;
++
++		udelay(10);
++	} while (++retry < 100000);
++
++	if (retry)
++		dev_warn(afe->dev, "%s(), retry %d\n", __func__, retry);
++
++	/* make sure all irq status are cleared */
++	regmap_update_bits(afe->regmap, AFE_IRQ_MCU_CLR, 0xffff, 0xffff);
++
++	return mt6739_afe_disable_clock(afe);
++}
++
++static int mt6739_afe_runtime_resume(struct device *dev)
++{
++	struct mtk_base_afe *afe = dev_get_drvdata(dev);
++	int ret;
++
++	ret = mt6739_afe_enable_clock(afe);
++	if (ret)
++		return ret;
++
++	/* irq signal to mcu only */
++	regmap_write(afe->regmap, AFE_IRQ_MCU_EN, AFE_IRQ_MCU_EN_MASK_SFT);
++
++	/* force all memif use normal mode */
++	regmap_update_bits(afe->regmap, AFE_MEMIF_HDALIGN,
++			   0x7ff << 16, 0x7ff << 16);
++	/* force cpu use normal mode when access sram data */
++	regmap_update_bits(afe->regmap, AFE_MEMIF_MSB,
++			   CPU_COMPACT_MODE_MASK_SFT, 0);
++	/* force cpu use 8_24 format when writing 32bit data */
++	regmap_update_bits(afe->regmap, AFE_MEMIF_MSB,
++			   CPU_HD_ALIGN_MASK_SFT, 0);
++
++	/* set all output port to 24bit */
++	regmap_update_bits(afe->regmap, AFE_CONN_24BIT,
++			   0x3fffffff, 0x3fffffff);
++
++	/* enable AFE */
++	regmap_update_bits(afe->regmap, AFE_DAC_CON0,
++			   AFE_ON_MASK_SFT,
++			   0x1 << AFE_ON_SFT);
++
++	return 0;
++}
++
++static int mt6739_dai_memif_register(struct mtk_base_afe *afe)
++{
++	struct mtk_base_afe_dai *dai;
++
++	dai = devm_kzalloc(afe->dev, sizeof(*dai), GFP_KERNEL);
++	if (!dai)
++		return -ENOMEM;
++
++	list_add(&dai->list, &afe->sub_dais);
++
++	dai->dai_drivers = mt6739_memif_dai_driver;
++	dai->num_dai_drivers = ARRAY_SIZE(mt6739_memif_dai_driver);
++
++	dai->dapm_widgets = mt6739_memif_widgets;
++	dai->num_dapm_widgets = ARRAY_SIZE(mt6739_memif_widgets);
++	dai->dapm_routes = mt6739_memif_routes;
++	dai->num_dapm_routes = ARRAY_SIZE(mt6739_memif_routes);
++	return 0;
++}
++
++typedef int (*dai_register_cb)(struct mtk_base_afe *);
++static const dai_register_cb dai_register_cbs[] = {
++	mt6739_dai_adda_register,
++	mt6739_dai_pcm_register,
++	mt6739_dai_hostless_register,
++	mt6739_dai_memif_register,
++};
++
++static int mt6739_afe_pcm_dev_probe(struct platform_device *pdev)
++{
++	struct mtk_base_afe *afe;
++	struct mt6739_afe_private *afe_priv;
++	struct device *dev;
++	int i, irq_id, ret;
++
++	afe = devm_kzalloc(&pdev->dev, sizeof(*afe), GFP_KERNEL);
++	if (!afe)
++		return -ENOMEM;
++
++	afe->platform_priv = devm_kzalloc(&pdev->dev, sizeof(*afe_priv),
++					  GFP_KERNEL);
++	if (!afe->platform_priv)
++		return -ENOMEM;
++
++	afe_priv = afe->platform_priv;
++	afe->dev = &pdev->dev;
++	dev = afe->dev;
++
++	/* initial audio related clock */
++	ret = mt6739_init_clock(afe);
++	if (ret) {
++		dev_err(dev, "init clock error\n");
++		return ret;
++	}
++
++	/*
++	 * The vendor firmware writes 0xd to 0x1000629c before touching any
++	 * AFE register.  The custom boot chain does not, and without it the
++	 * AFE block reads back zeroes.
++	 */
++	{
++		void __iomem *afe_top;
++
++		afe_top = devm_ioremap(&pdev->dev, 0x1000629c, 0x4);
++		if (afe_top) {
++			writel(0xd, afe_top);
++			dev_info(dev, "AFE: power top 0x%x\n", readl(afe_top));
++		}
++	}
++
++	/* regmap init */
++	afe->base_addr = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(afe->base_addr))
++		return PTR_ERR(afe->base_addr);
++
++	afe->regmap = devm_regmap_init_mmio(&pdev->dev, afe->base_addr,
++					    &mt6739_afe_regmap_config);
++	if (IS_ERR(afe->regmap))
++		return PTR_ERR(afe->regmap);
++
++	{
++		unsigned int val = 0;
++
++		regmap_read(afe->regmap, AFE_DAC_CON0, &val);
++		dev_info(dev, "AFE: DAC_CON0=0x%x\n", val);
++	}
++
++	/* init memif */
++	afe->memif_size = MT6739_MEMIF_NUM;
++	afe->memif = devm_kcalloc(dev, afe->memif_size, sizeof(*afe->memif),
++				  GFP_KERNEL);
++	if (!afe->memif)
++		return -ENOMEM;
++
++	for (i = 0; i < afe->memif_size; i++) {
++		afe->memif[i].data = &memif_data[i];
++		afe->memif[i].irq_usage = -1;
++	}
++
++	mutex_init(&afe->irq_alloc_lock);
++
++	/* irq initialize */
++	afe->irqs_size = MT6739_IRQ_NUM;
++	afe->irqs = devm_kcalloc(dev, afe->irqs_size, sizeof(*afe->irqs),
++				 GFP_KERNEL);
++	if (!afe->irqs)
++		return -ENOMEM;
++
++	for (i = 0; i < afe->irqs_size; i++)
++		afe->irqs[i].irq_data = &irq_data[i];
++
++	/* request irq */
++	irq_id = platform_get_irq(pdev, 0);
++	if (irq_id < 0)
++		return irq_id;
++
++	ret = devm_request_irq(dev, irq_id, mt6739_afe_irq_handler,
++			       IRQF_TRIGGER_NONE, "asys-isr", (void *)afe);
++	if (ret) {
++		dev_err(dev, "could not request_irq for asys-isr\n");
++		return ret;
++	}
++
++	/* init sub_dais */
++	INIT_LIST_HEAD(&afe->sub_dais);
++
++	for (i = 0; i < ARRAY_SIZE(dai_register_cbs); i++) {
++		ret = dai_register_cbs[i](afe);
++		if (ret) {
++			dev_warn(afe->dev, "dai register i %d fail, ret %d\n",
++				 i, ret);
++			return ret;
++		}
++	}
++
++	/* init dai_driver and component_driver */
++	ret = mtk_afe_combine_sub_dai(afe);
++	if (ret) {
++		dev_warn(afe->dev, "mtk_afe_combine_sub_dai fail, ret %d\n",
++			 ret);
++		return ret;
++	}
++
++	afe->mtk_afe_hardware = &mt6739_afe_hardware;
++	afe->memif_fs = mt6739_memif_fs;
++	afe->irq_fs = mt6739_irq_fs;
++
++	afe->runtime_resume = mt6739_afe_runtime_resume;
++	afe->runtime_suspend = mt6739_afe_runtime_suspend;
++
++	platform_set_drvdata(pdev, afe);
++
++	pm_runtime_enable(dev);
++	if (!pm_runtime_enabled(dev))
++		goto err_pm_disable;
++	dev_info(dev, "AFE: runtime resume\n");
++	pm_runtime_get_sync(&pdev->dev);
++	dev_info(dev, "AFE: runtime resumed\n");
++
++	/* register component */
++	ret = devm_snd_soc_register_component(dev, &mtk_afe_pcm_platform,
++					      NULL, 0);
++	if (ret) {
++		dev_warn(dev, "err_platform\n");
++		goto err_pm_disable;
++	}
++	dev_info(dev, "AFE: platform component registered\n");
++
++	ret = devm_snd_soc_register_component(afe->dev,
++				     &mt6739_afe_pcm_dai_component,
++				     afe->dai_drivers,
++				     afe->num_dai_drivers);
++	if (ret) {
++		dev_warn(dev, "err_dai_component\n");
++		goto err_pm_disable;
++	}
++	dev_info(dev, "AFE: DAI component registered\n");
++
++	return 0;
++
++err_pm_disable:
++	pm_runtime_disable(dev);
++
++	return ret;
++}
++
++static void mt6739_afe_pcm_dev_remove(struct platform_device *pdev)
++{
++	pm_runtime_disable(&pdev->dev);
++	if (!pm_runtime_status_suspended(&pdev->dev))
++		mt6739_afe_runtime_suspend(&pdev->dev);
++	pm_runtime_put_sync(&pdev->dev);
++}
++
++static const struct of_device_id mt6739_afe_pcm_dt_match[] = {
++	{ .compatible = "mediatek,mt6739-audio", },
++	{},
++};
++MODULE_DEVICE_TABLE(of, mt6739_afe_pcm_dt_match);
++
++static const struct dev_pm_ops mt6739_afe_pm_ops = {
++	RUNTIME_PM_OPS(mt6739_afe_runtime_suspend,
++		       mt6739_afe_runtime_resume, NULL)
++};
++
++static struct platform_driver mt6739_afe_pcm_driver = {
++	.driver = {
++		   .name = "mt6739-audio",
++		   .of_match_table = mt6739_afe_pcm_dt_match,
++		   .pm = pm_ptr(&mt6739_afe_pm_ops),
++	},
++	.probe = mt6739_afe_pcm_dev_probe,
++	.remove = mt6739_afe_pcm_dev_remove,
++};
++
++module_platform_driver(mt6739_afe_pcm_driver);
++
++MODULE_DESCRIPTION("Mediatek ALSA SoC AFE platform driver for 6739");
++MODULE_AUTHOR("KaiChieh Chuang <kaichieh.chuang@mediatek.com>");
++MODULE_LICENSE("GPL v2");
+diff --git a/sound/soc/mediatek/mt6739/mt6739-dai-adda.c b/sound/soc/mediatek/mt6739/mt6739-dai-adda.c
+new file mode 100644
+index 000000000..2528db753
+--- /dev/null
++++ b/sound/soc/mediatek/mt6739/mt6739-dai-adda.c
+@@ -0,0 +1,307 @@
++// SPDX-License-Identifier: GPL-2.0
++//
++// MediaTek ALSA SoC Audio DAI ADDA Control
++//
++// Copyright (c) 2018 MediaTek Inc.
++// Author: KaiChieh Chuang <kaichieh.chuang@mediatek.com>
++
++#include <linux/regmap.h>
++#include <linux/delay.h>
++#include "mt6739-afe-common.h"
++#include "mt6739-interconnection.h"
++#include "mt6739-reg.h"
++#include "../common/mtk-dai-adda-common.h"
++
++/* dai component */
++static const struct snd_kcontrol_new mtk_adda_dl_ch1_mix[] = {
++	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH1", AFE_CONN3, I_DL1_CH1, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH1", AFE_CONN3, I_DL2_CH1, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("DL3_CH1", AFE_CONN3, I_DL3_CH1, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN3,
++				    I_ADDA_UL_CH2, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN3,
++				    I_ADDA_UL_CH1, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("PCM_1_CAP_CH1", AFE_CONN3,
++				    I_PCM_1_CAP_CH1, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH1", AFE_CONN3,
++				    I_PCM_2_CAP_CH1, 1, 0),
++};
++
++static const struct snd_kcontrol_new mtk_adda_dl_ch2_mix[] = {
++	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH1", AFE_CONN4, I_DL1_CH1, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH2", AFE_CONN4, I_DL1_CH2, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH1", AFE_CONN4, I_DL2_CH1, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH2", AFE_CONN4, I_DL2_CH2, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("DL3_CH1", AFE_CONN4, I_DL3_CH1, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("DL3_CH2", AFE_CONN4, I_DL3_CH2, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN4,
++				    I_ADDA_UL_CH2, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN4,
++				    I_ADDA_UL_CH1, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("PCM_1_CAP_CH1", AFE_CONN4,
++				    I_PCM_1_CAP_CH1, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH1", AFE_CONN4,
++				    I_PCM_2_CAP_CH1, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("PCM_1_CAP_CH2", AFE_CONN4,
++				    I_PCM_1_CAP_CH2, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH2", AFE_CONN4,
++				    I_PCM_2_CAP_CH2, 1, 0),
++};
++
++static int mtk_adda_ul_event(struct snd_soc_dapm_widget *w,
++			     struct snd_kcontrol *kcontrol,
++			     int event)
++{
++	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
++	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt);
++
++	dev_dbg(afe->dev, "%s(), name %s, event 0x%x\n",
++		__func__, w->name, event);
++
++	switch (event) {
++	case SND_SOC_DAPM_POST_PMU:
++		/*
++		 * The MTKAIF aud_pad FIFO must be enabled after the codec's
++		 * MISO clock/GPIO are up.  MT6739 talks to the MT6357 over
++		 * this pad (the mt6797 NEWIF registers are not used).
++		 */
++		regmap_write(afe->regmap, AFE_AUD_PAD_TOP_CFG, 0x31);
++		regmap_write(afe->regmap, AFE_ADDA_MTKAIF_CFG0, 0x0);
++		regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0,
++				   0x1, 0x0);
++		break;
++	case SND_SOC_DAPM_POST_PMD:
++		/* should delayed 1/fs(smallest is 8k) = 125us before afe off */
++		usleep_range(125, 135);
++		break;
++	default:
++		break;
++	}
++
++	return 0;
++}
++
++enum {
++	SUPPLY_SEQ_AUD_TOP_PDN,
++	SUPPLY_SEQ_ADDA_AFE_ON,
++	SUPPLY_SEQ_ADDA_DL_ON,
++	SUPPLY_SEQ_ADDA_UL_ON,
++};
++
++static const struct snd_soc_dapm_widget mtk_dai_adda_widgets[] = {
++	/* adda */
++	SND_SOC_DAPM_MIXER("ADDA_DL_CH1", SND_SOC_NOPM, 0, 0,
++			   mtk_adda_dl_ch1_mix,
++			   ARRAY_SIZE(mtk_adda_dl_ch1_mix)),
++	SND_SOC_DAPM_MIXER("ADDA_DL_CH2", SND_SOC_NOPM, 0, 0,
++			   mtk_adda_dl_ch2_mix,
++			   ARRAY_SIZE(mtk_adda_dl_ch2_mix)),
++
++	SND_SOC_DAPM_SUPPLY_S("ADDA Enable", SUPPLY_SEQ_ADDA_AFE_ON,
++			      AFE_ADDA_UL_DL_CON0, ADDA_AFE_ON_SFT, 0,
++			      NULL, 0),
++
++	SND_SOC_DAPM_SUPPLY_S("ADDA Playback Enable", SUPPLY_SEQ_ADDA_DL_ON,
++			      AFE_ADDA_DL_SRC2_CON0,
++			      DL_2_SRC_ON_TMP_CTL_PRE_SFT, 0,
++			      NULL, 0),
++
++	SND_SOC_DAPM_SUPPLY_S("ADDA Capture Enable", SUPPLY_SEQ_ADDA_UL_ON,
++			      AFE_ADDA_UL_SRC_CON0,
++			      UL_SRC_ON_TMP_CTL_SFT, 0,
++			      mtk_adda_ul_event,
++			      SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
++
++	SND_SOC_DAPM_SUPPLY_S("aud_dac_clk", SUPPLY_SEQ_AUD_TOP_PDN,
++			      AUDIO_TOP_CON0, PDN_DAC_SFT, 1,
++			      NULL, 0),
++	SND_SOC_DAPM_SUPPLY_S("aud_dac_predis_clk", SUPPLY_SEQ_AUD_TOP_PDN,
++			      AUDIO_TOP_CON0, PDN_DAC_PREDIS_SFT, 1,
++			      NULL, 0),
++
++	SND_SOC_DAPM_SUPPLY_S("aud_adc_clk", SUPPLY_SEQ_AUD_TOP_PDN,
++			      AUDIO_TOP_CON0, PDN_ADC_SFT, 1,
++			      NULL, 0),
++
++	SND_SOC_DAPM_CLOCK_SUPPLY("mtkaif_26m_clk"),
++};
++
++static const struct snd_soc_dapm_route mtk_dai_adda_routes[] = {
++	/* playback */
++	{"ADDA_DL_CH1", "DL1_CH1", "DL1"},
++	{"ADDA_DL_CH2", "DL1_CH1", "DL1"},
++	{"ADDA_DL_CH2", "DL1_CH2", "DL1"},
++
++	{"ADDA_DL_CH1", "DL2_CH1", "DL2"},
++	{"ADDA_DL_CH2", "DL2_CH1", "DL2"},
++	{"ADDA_DL_CH2", "DL2_CH2", "DL2"},
++
++	{"ADDA_DL_CH1", "DL3_CH1", "DL3"},
++	{"ADDA_DL_CH2", "DL3_CH1", "DL3"},
++	{"ADDA_DL_CH2", "DL3_CH2", "DL3"},
++
++	{"ADDA Playback", NULL, "ADDA_DL_CH1"},
++	{"ADDA Playback", NULL, "ADDA_DL_CH2"},
++
++	/* adda enable */
++	{"ADDA Playback", NULL, "ADDA Enable"},
++	{"ADDA Playback", NULL, "ADDA Playback Enable"},
++	{"ADDA Capture", NULL, "ADDA Enable"},
++	{"ADDA Capture", NULL, "ADDA Capture Enable"},
++
++	/* clk */
++	{"ADDA Playback", NULL, "mtkaif_26m_clk"},
++	{"ADDA Playback", NULL, "aud_dac_clk"},
++	{"ADDA Playback", NULL, "aud_dac_predis_clk"},
++
++	{"ADDA Capture", NULL, "mtkaif_26m_clk"},
++	{"ADDA Capture", NULL, "aud_adc_clk"},
++};
++
++/* dai ops */
++static int mtk_dai_adda_hw_params(struct snd_pcm_substream *substream,
++				  struct snd_pcm_hw_params *params,
++				  struct snd_soc_dai *dai)
++{
++	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
++	unsigned int rate = params_rate(params);
++
++	dev_dbg(afe->dev, "%s(), id %d, stream %d, rate %d\n",
++		__func__, dai->id, substream->stream, rate);
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++		unsigned int dl_src2_con0 = 0;
++		unsigned int dl_src2_con1 = 0;
++
++		/* clean predistortion */
++		regmap_write(afe->regmap, AFE_ADDA_PREDIS_CON0, 0);
++		regmap_write(afe->regmap, AFE_ADDA_PREDIS_CON1, 0);
++
++		/* set input sampling rate */
++		dl_src2_con0 = mtk_adda_dl_rate_transform(afe, rate) << 28;
++
++		/* set output mode */
++		switch (rate) {
++		case 192000:
++			dl_src2_con0 |= (0x1 << 24); /* UP_SAMPLING_RATE_X2 */
++			dl_src2_con0 |= 1 << 14;
++			break;
++		case 96000:
++			dl_src2_con0 |= (0x2 << 24); /* UP_SAMPLING_RATE_X4 */
++			dl_src2_con0 |= 1 << 14;
++			break;
++		default:
++			dl_src2_con0 |= (0x3 << 24); /* UP_SAMPLING_RATE_X8 */
++			break;
++		}
++
++		/* turn off mute function */
++		dl_src2_con0 |= (0x03 << 11);
++
++		/* set voice input data if input sample rate is 8k or 16k */
++		if (rate == 8000 || rate == 16000)
++			dl_src2_con0 |= 0x01 << 5;
++
++		if (rate < 96000) {
++			/* SA suggest apply -0.3db to audio/speech path */
++			dl_src2_con1 = 0xf74f0000;
++		} else {
++			/* SA suggest apply -0.3db to audio/speech path
++			 * with DL gain set to half,
++			 * 0xFFFF = 0dB -> 0x8000 = 0dB when 96k, 192k
++			 */
++			dl_src2_con1 = 0x7ba70000;
++		}
++
++		/* turn on down-link gain */
++		dl_src2_con0 = dl_src2_con0 | (0x01 << 1);
++
++		regmap_write(afe->regmap, AFE_ADDA_DL_SRC2_CON0, dl_src2_con0);
++		regmap_write(afe->regmap, AFE_ADDA_DL_SRC2_CON1, dl_src2_con1);
++	} else {
++		unsigned int voice_mode = 0;
++		unsigned int ul_src_con0 = 0;	/* default value */
++
++		/*
++		 * MT6739 uses the vendor MTKAIF/AMIC sequence.  The mt6797
++		 * NEWIF/CIC path is not wired to the MT6357, so do not set
++		 * NEWIF_CFG0/NEWIF_CFG2 or ul_use_cic_out here.
++		 */
++		regmap_update_bits(afe->regmap,
++				   AFE_ADDA_TOP_CON0,
++				   0x1 << 0,
++				   0x0 << 0);
++
++		voice_mode = mtk_adda_ul_rate_transform(afe, rate);
++		ul_src_con0 = (voice_mode << 17) & (0x7 << 17);
++
++		regmap_update_bits(afe->regmap,
++				   AFE_ADDA_UL_SRC_CON0,
++				   0xfffffffe,
++				   ul_src_con0);
++	}
++
++	return 0;
++}
++
++static const struct snd_soc_dai_ops mtk_dai_adda_ops = {
++	.hw_params = mtk_dai_adda_hw_params,
++};
++
++/* dai driver */
++#define MTK_ADDA_PLAYBACK_RATES (SNDRV_PCM_RATE_8000_48000 |\
++				 SNDRV_PCM_RATE_96000 |\
++				 SNDRV_PCM_RATE_192000)
++
++#define MTK_ADDA_CAPTURE_RATES (SNDRV_PCM_RATE_8000 |\
++				SNDRV_PCM_RATE_16000 |\
++				SNDRV_PCM_RATE_32000 |\
++				SNDRV_PCM_RATE_48000 |\
++				SNDRV_PCM_RATE_96000 |\
++				SNDRV_PCM_RATE_192000)
++
++#define MTK_ADDA_FORMATS (SNDRV_PCM_FMTBIT_S16_LE |\
++			  SNDRV_PCM_FMTBIT_S24_LE |\
++			  SNDRV_PCM_FMTBIT_S32_LE)
++
++static struct snd_soc_dai_driver mtk_dai_adda_driver[] = {
++	{
++		.name = "ADDA",
++		.id = MT6739_DAI_ADDA,
++		.playback = {
++			.stream_name = "ADDA Playback",
++			.channels_min = 1,
++			.channels_max = 2,
++			.rates = MTK_ADDA_PLAYBACK_RATES,
++			.formats = MTK_ADDA_FORMATS,
++		},
++		.capture = {
++			.stream_name = "ADDA Capture",
++			.channels_min = 1,
++			.channels_max = 2,
++			.rates = MTK_ADDA_CAPTURE_RATES,
++			.formats = MTK_ADDA_FORMATS,
++		},
++		.ops = &mtk_dai_adda_ops,
++	},
++};
++
++int mt6739_dai_adda_register(struct mtk_base_afe *afe)
++{
++	struct mtk_base_afe_dai *dai;
++
++	dai = devm_kzalloc(afe->dev, sizeof(*dai), GFP_KERNEL);
++	if (!dai)
++		return -ENOMEM;
++
++	list_add(&dai->list, &afe->sub_dais);
++
++	dai->dai_drivers = mtk_dai_adda_driver;
++	dai->num_dai_drivers = ARRAY_SIZE(mtk_dai_adda_driver);
++
++	dai->dapm_widgets = mtk_dai_adda_widgets;
++	dai->num_dapm_widgets = ARRAY_SIZE(mtk_dai_adda_widgets);
++	dai->dapm_routes = mtk_dai_adda_routes;
++	dai->num_dapm_routes = ARRAY_SIZE(mtk_dai_adda_routes);
++	return 0;
++}
+diff --git a/sound/soc/mediatek/mt6739/mt6739-dai-hostless.c b/sound/soc/mediatek/mt6739/mt6739-dai-hostless.c
+new file mode 100644
+index 000000000..b1dd6ec7a
+--- /dev/null
++++ b/sound/soc/mediatek/mt6739/mt6739-dai-hostless.c
+@@ -0,0 +1,118 @@
++// SPDX-License-Identifier: GPL-2.0
++//
++// MediaTek ALSA SoC Audio DAI Hostless Control
++//
++// Copyright (c) 2018 MediaTek Inc.
++// Author: KaiChieh Chuang <kaichieh.chuang@mediatek.com>
++
++#include "mt6739-afe-common.h"
++
++/* dai component */
++static const struct snd_soc_dapm_route mtk_dai_hostless_routes[] = {
++	/* Hostless ADDA Loopback */
++	{"ADDA_DL_CH1", "ADDA_UL_CH1", "Hostless LPBK DL"},
++	{"ADDA_DL_CH1", "ADDA_UL_CH2", "Hostless LPBK DL"},
++	{"ADDA_DL_CH2", "ADDA_UL_CH1", "Hostless LPBK DL"},
++	{"ADDA_DL_CH2", "ADDA_UL_CH2", "Hostless LPBK DL"},
++	{"Hostless LPBK UL", NULL, "ADDA Capture"},
++
++	/* Hostless Speech */
++	{"ADDA_DL_CH1", "PCM_1_CAP_CH1", "Hostless Speech DL"},
++	{"ADDA_DL_CH2", "PCM_1_CAP_CH1", "Hostless Speech DL"},
++	{"ADDA_DL_CH2", "PCM_1_CAP_CH2", "Hostless Speech DL"},
++	{"ADDA_DL_CH1", "PCM_2_CAP_CH1", "Hostless Speech DL"},
++	{"ADDA_DL_CH2", "PCM_2_CAP_CH1", "Hostless Speech DL"},
++	{"ADDA_DL_CH2", "PCM_2_CAP_CH2", "Hostless Speech DL"},
++	{"PCM_1_PB_CH1", "ADDA_UL_CH1", "Hostless Speech DL"},
++	{"PCM_1_PB_CH2", "ADDA_UL_CH2", "Hostless Speech DL"},
++	{"PCM_2_PB_CH1", "ADDA_UL_CH1", "Hostless Speech DL"},
++	{"PCM_2_PB_CH2", "ADDA_UL_CH2", "Hostless Speech DL"},
++
++	{"Hostless Speech UL", NULL, "PCM 1 Capture"},
++	{"Hostless Speech UL", NULL, "PCM 2 Capture"},
++	{"Hostless Speech UL", NULL, "ADDA Capture"},
++};
++
++/* dai ops */
++static int mtk_dai_hostless_startup(struct snd_pcm_substream *substream,
++				    struct snd_soc_dai *dai)
++{
++	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
++
++	return snd_soc_set_runtime_hwparams(substream, afe->mtk_afe_hardware);
++}
++
++static const struct snd_soc_dai_ops mtk_dai_hostless_ops = {
++	.startup = mtk_dai_hostless_startup,
++};
++
++/* dai driver */
++#define MTK_HOSTLESS_RATES (SNDRV_PCM_RATE_8000_48000 |\
++			   SNDRV_PCM_RATE_88200 |\
++			   SNDRV_PCM_RATE_96000 |\
++			   SNDRV_PCM_RATE_176400 |\
++			   SNDRV_PCM_RATE_192000)
++
++#define MTK_HOSTLESS_FORMATS (SNDRV_PCM_FMTBIT_S16_LE |\
++			     SNDRV_PCM_FMTBIT_S24_LE |\
++			     SNDRV_PCM_FMTBIT_S32_LE)
++
++static struct snd_soc_dai_driver mtk_dai_hostless_driver[] = {
++	{
++		.name = "Hostless LPBK DAI",
++		.id = MT6739_DAI_HOSTLESS_LPBK,
++		.playback = {
++			.stream_name = "Hostless LPBK DL",
++			.channels_min = 1,
++			.channels_max = 2,
++			.rates = MTK_HOSTLESS_RATES,
++			.formats = MTK_HOSTLESS_FORMATS,
++		},
++		.capture = {
++			.stream_name = "Hostless LPBK UL",
++			.channels_min = 1,
++			.channels_max = 2,
++			.rates = MTK_HOSTLESS_RATES,
++			.formats = MTK_HOSTLESS_FORMATS,
++		},
++		.ops = &mtk_dai_hostless_ops,
++	},
++	{
++		.name = "Hostless Speech DAI",
++		.id = MT6739_DAI_HOSTLESS_SPEECH,
++		.playback = {
++			.stream_name = "Hostless Speech DL",
++			.channels_min = 1,
++			.channels_max = 2,
++			.rates = MTK_HOSTLESS_RATES,
++			.formats = MTK_HOSTLESS_FORMATS,
++		},
++		.capture = {
++			.stream_name = "Hostless Speech UL",
++			.channels_min = 1,
++			.channels_max = 2,
++			.rates = MTK_HOSTLESS_RATES,
++			.formats = MTK_HOSTLESS_FORMATS,
++		},
++		.ops = &mtk_dai_hostless_ops,
++	},
++};
++
++int mt6739_dai_hostless_register(struct mtk_base_afe *afe)
++{
++	struct mtk_base_afe_dai *dai;
++
++	dai = devm_kzalloc(afe->dev, sizeof(*dai), GFP_KERNEL);
++	if (!dai)
++		return -ENOMEM;
++
++	list_add(&dai->list, &afe->sub_dais);
++
++	dai->dai_drivers = mtk_dai_hostless_driver;
++	dai->num_dai_drivers = ARRAY_SIZE(mtk_dai_hostless_driver);
++
++	dai->dapm_routes = mtk_dai_hostless_routes;
++	dai->num_dapm_routes = ARRAY_SIZE(mtk_dai_hostless_routes);
++
++	return 0;
++}
+diff --git a/sound/soc/mediatek/mt6739/mt6739-dai-pcm.c b/sound/soc/mediatek/mt6739/mt6739-dai-pcm.c
+new file mode 100644
+index 000000000..83384e8b2
+--- /dev/null
++++ b/sound/soc/mediatek/mt6739/mt6739-dai-pcm.c
+@@ -0,0 +1,319 @@
++// SPDX-License-Identifier: GPL-2.0
++//
++// MediaTek ALSA SoC Audio DAI I2S Control
++//
++// Copyright (c) 2018 MediaTek Inc.
++// Author: KaiChieh Chuang <kaichieh.chuang@mediatek.com>
++
++#include <linux/regmap.h>
++#include <sound/pcm_params.h>
++#include "mt6739-afe-common.h"
++#include "mt6739-interconnection.h"
++#include "mt6739-reg.h"
++
++enum AUD_TX_LCH_RPT {
++	AUD_TX_LCH_RPT_NO_REPEAT = 0,
++	AUD_TX_LCH_RPT_REPEAT = 1
++};
++
++enum AUD_VBT_16K_MODE {
++	AUD_VBT_16K_MODE_DISABLE = 0,
++	AUD_VBT_16K_MODE_ENABLE = 1
++};
++
++enum AUD_EXT_MODEM {
++	AUD_EXT_MODEM_SELECT_INTERNAL = 0,
++	AUD_EXT_MODEM_SELECT_EXTERNAL = 1
++};
++
++enum AUD_PCM_SYNC_TYPE {
++	/* bck sync length = 1 */
++	AUD_PCM_ONE_BCK_CYCLE_SYNC = 0,
++	/* bck sync length = PCM_INTF_CON1[9:13] */
++	AUD_PCM_EXTENDED_BCK_CYCLE_SYNC = 1
++};
++
++enum AUD_BT_MODE {
++	AUD_BT_MODE_DUAL_MIC_ON_TX = 0,
++	AUD_BT_MODE_SINGLE_MIC_ON_TX = 1
++};
++
++enum AUD_PCM_AFIFO_SRC {
++	/* slave mode & external modem uses different crystal */
++	AUD_PCM_AFIFO_ASRC = 0,
++	/* slave mode & external modem uses the same crystal */
++	AUD_PCM_AFIFO_AFIFO = 1
++};
++
++enum AUD_PCM_CLOCK_SOURCE {
++	AUD_PCM_CLOCK_MASTER_MODE = 0,
++	AUD_PCM_CLOCK_SLAVE_MODE = 1
++};
++
++enum AUD_PCM_WLEN {
++	AUD_PCM_WLEN_PCM_32_BCK_CYCLES = 0,
++	AUD_PCM_WLEN_PCM_64_BCK_CYCLES = 1
++};
++
++enum AUD_PCM_MODE {
++	AUD_PCM_MODE_PCM_MODE_8K = 0,
++	AUD_PCM_MODE_PCM_MODE_16K = 1,
++	AUD_PCM_MODE_PCM_MODE_32K = 2,
++	AUD_PCM_MODE_PCM_MODE_48K = 3,
++};
++
++enum AUD_PCM_FMT {
++	AUD_PCM_FMT_I2S = 0,
++	AUD_PCM_FMT_EIAJ = 1,
++	AUD_PCM_FMT_PCM_MODE_A = 2,
++	AUD_PCM_FMT_PCM_MODE_B = 3
++};
++
++enum AUD_BCLK_OUT_INV {
++	AUD_BCLK_OUT_INV_NO_INVERSE = 0,
++	AUD_BCLK_OUT_INV_INVERSE = 1
++};
++
++enum AUD_PCM_EN {
++	AUD_PCM_EN_DISABLE = 0,
++	AUD_PCM_EN_ENABLE = 1
++};
++
++/* dai component */
++static const struct snd_kcontrol_new mtk_pcm_1_playback_ch1_mix[] = {
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN7,
++				    I_ADDA_UL_CH1, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH1", AFE_CONN7,
++				    I_DL2_CH1, 1, 0),
++};
++
++static const struct snd_kcontrol_new mtk_pcm_1_playback_ch2_mix[] = {
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN8,
++				    I_ADDA_UL_CH2, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH2", AFE_CONN8,
++				    I_DL2_CH2, 1, 0),
++};
++
++static const struct snd_kcontrol_new mtk_pcm_1_playback_ch4_mix[] = {
++	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH1", AFE_CONN27,
++				    I_DL1_CH1, 1, 0),
++};
++
++static const struct snd_kcontrol_new mtk_pcm_2_playback_ch1_mix[] = {
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN17,
++				    I_ADDA_UL_CH1, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH1", AFE_CONN17,
++				    I_DL2_CH1, 1, 0),
++};
++
++static const struct snd_kcontrol_new mtk_pcm_2_playback_ch2_mix[] = {
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN18,
++				    I_ADDA_UL_CH2, 1, 0),
++	SOC_DAPM_SINGLE_AUTODISABLE("DL2_CH2", AFE_CONN18,
++				    I_DL2_CH2, 1, 0),
++};
++
++static const struct snd_kcontrol_new mtk_pcm_2_playback_ch4_mix[] = {
++	SOC_DAPM_SINGLE_AUTODISABLE("DL1_CH1", AFE_CONN24,
++				    I_DL1_CH1, 1, 0),
++};
++
++static const struct snd_soc_dapm_widget mtk_dai_pcm_widgets[] = {
++	/* inter-connections */
++	SND_SOC_DAPM_MIXER("PCM_1_PB_CH1", SND_SOC_NOPM, 0, 0,
++			   mtk_pcm_1_playback_ch1_mix,
++			   ARRAY_SIZE(mtk_pcm_1_playback_ch1_mix)),
++	SND_SOC_DAPM_MIXER("PCM_1_PB_CH2", SND_SOC_NOPM, 0, 0,
++			   mtk_pcm_1_playback_ch2_mix,
++			   ARRAY_SIZE(mtk_pcm_1_playback_ch2_mix)),
++	SND_SOC_DAPM_MIXER("PCM_1_PB_CH4", SND_SOC_NOPM, 0, 0,
++			   mtk_pcm_1_playback_ch4_mix,
++			   ARRAY_SIZE(mtk_pcm_1_playback_ch4_mix)),
++	SND_SOC_DAPM_MIXER("PCM_2_PB_CH1", SND_SOC_NOPM, 0, 0,
++			   mtk_pcm_2_playback_ch1_mix,
++			   ARRAY_SIZE(mtk_pcm_2_playback_ch1_mix)),
++	SND_SOC_DAPM_MIXER("PCM_2_PB_CH2", SND_SOC_NOPM, 0, 0,
++			   mtk_pcm_2_playback_ch2_mix,
++			   ARRAY_SIZE(mtk_pcm_2_playback_ch2_mix)),
++	SND_SOC_DAPM_MIXER("PCM_2_PB_CH4", SND_SOC_NOPM, 0, 0,
++			   mtk_pcm_2_playback_ch4_mix,
++			   ARRAY_SIZE(mtk_pcm_2_playback_ch4_mix)),
++
++	SND_SOC_DAPM_SUPPLY("PCM_1_EN", PCM_INTF_CON1, PCM_EN_SFT, 0,
++			    NULL, 0),
++
++	SND_SOC_DAPM_SUPPLY("PCM_2_EN", PCM2_INTF_CON, PCM2_EN_SFT, 0,
++			    NULL, 0),
++
++	SND_SOC_DAPM_INPUT("MD1_TO_AFE"),
++	SND_SOC_DAPM_INPUT("MD2_TO_AFE"),
++	SND_SOC_DAPM_OUTPUT("AFE_TO_MD1"),
++	SND_SOC_DAPM_OUTPUT("AFE_TO_MD2"),
++};
++
++static const struct snd_soc_dapm_route mtk_dai_pcm_routes[] = {
++	{"PCM 1 Playback", NULL, "PCM_1_PB_CH1"},
++	{"PCM 1 Playback", NULL, "PCM_1_PB_CH2"},
++	{"PCM 1 Playback", NULL, "PCM_1_PB_CH4"},
++	{"PCM 2 Playback", NULL, "PCM_2_PB_CH1"},
++	{"PCM 2 Playback", NULL, "PCM_2_PB_CH2"},
++	{"PCM 2 Playback", NULL, "PCM_2_PB_CH4"},
++
++	{"PCM 1 Playback", NULL, "PCM_1_EN"},
++	{"PCM 2 Playback", NULL, "PCM_2_EN"},
++	{"PCM 1 Capture", NULL, "PCM_1_EN"},
++	{"PCM 2 Capture", NULL, "PCM_2_EN"},
++
++	{"AFE_TO_MD1", NULL, "PCM 2 Playback"},
++	{"AFE_TO_MD2", NULL, "PCM 1 Playback"},
++	{"PCM 2 Capture", NULL, "MD1_TO_AFE"},
++	{"PCM 1 Capture", NULL, "MD2_TO_AFE"},
++
++	{"PCM_1_PB_CH1", "DL2_CH1", "DL2"},
++	{"PCM_1_PB_CH2", "DL2_CH2", "DL2"},
++	{"PCM_1_PB_CH4", "DL1_CH1", "DL1"},
++	{"PCM_2_PB_CH1", "DL2_CH1", "DL2"},
++	{"PCM_2_PB_CH2", "DL2_CH2", "DL2"},
++	{"PCM_2_PB_CH4", "DL1_CH1", "DL1"},
++};
++
++/* dai ops */
++static int mtk_dai_pcm_hw_params(struct snd_pcm_substream *substream,
++				 struct snd_pcm_hw_params *params,
++				 struct snd_soc_dai *dai)
++{
++	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
++	struct snd_soc_dapm_widget *p = snd_soc_dai_get_widget_playback(dai);
++	struct snd_soc_dapm_widget *c = snd_soc_dai_get_widget_capture(dai);
++	unsigned int rate = params_rate(params);
++	unsigned int rate_reg = mt6739_rate_transform(afe->dev, rate, dai->id);
++	unsigned int pcm_con = 0;
++
++	dev_dbg(afe->dev, "%s(), id %d, stream %d, rate %d, rate_reg %d, widget active p %d, c %d\n",
++		__func__,
++		dai->id,
++		substream->stream,
++		rate,
++		rate_reg,
++		p->active,
++		c->active);
++
++	if (p->active || c->active)
++		return 0;
++
++	switch (dai->id) {
++	case MT6739_DAI_PCM_1:
++		pcm_con |= AUD_BCLK_OUT_INV_NO_INVERSE << PCM_BCLK_OUT_INV_SFT;
++		pcm_con |= AUD_TX_LCH_RPT_NO_REPEAT << PCM_TX_LCH_RPT_SFT;
++		pcm_con |= AUD_VBT_16K_MODE_DISABLE << PCM_VBT_16K_MODE_SFT;
++		pcm_con |= AUD_EXT_MODEM_SELECT_INTERNAL << PCM_EXT_MODEM_SFT;
++		pcm_con |= 0 << PCM_SYNC_LENGTH_SFT;
++		pcm_con |= AUD_PCM_ONE_BCK_CYCLE_SYNC << PCM_SYNC_TYPE_SFT;
++		pcm_con |= AUD_BT_MODE_DUAL_MIC_ON_TX << PCM_BT_MODE_SFT;
++		pcm_con |= AUD_PCM_AFIFO_AFIFO << PCM_BYP_ASRC_SFT;
++		pcm_con |= AUD_PCM_CLOCK_SLAVE_MODE << PCM_SLAVE_SFT;
++		pcm_con |= rate_reg << PCM_MODE_SFT;
++		pcm_con |= AUD_PCM_FMT_PCM_MODE_B << PCM_FMT_SFT;
++
++		regmap_update_bits(afe->regmap, PCM_INTF_CON1,
++				   0xfffffffe, pcm_con);
++		break;
++	case MT6739_DAI_PCM_2:
++		pcm_con |= AUD_TX_LCH_RPT_NO_REPEAT << PCM2_TX_LCH_RPT_SFT;
++		pcm_con |= AUD_VBT_16K_MODE_DISABLE << PCM2_VBT_16K_MODE_SFT;
++		pcm_con |= AUD_BT_MODE_DUAL_MIC_ON_TX << PCM2_BT_MODE_SFT;
++		pcm_con |= AUD_PCM_AFIFO_AFIFO << PCM2_AFIFO_SFT;
++		pcm_con |= AUD_PCM_WLEN_PCM_32_BCK_CYCLES << PCM2_WLEN_SFT;
++		pcm_con |= rate_reg << PCM2_MODE_SFT;
++		pcm_con |= AUD_PCM_FMT_PCM_MODE_B << PCM2_FMT_SFT;
++
++		regmap_update_bits(afe->regmap, PCM2_INTF_CON,
++				   0xfffffffe, pcm_con);
++		break;
++	default:
++		dev_warn(afe->dev, "%s(), id %d not support\n",
++			 __func__, dai->id);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static const struct snd_soc_dai_ops mtk_dai_pcm_ops = {
++	.hw_params = mtk_dai_pcm_hw_params,
++};
++
++/* dai driver */
++#define MTK_PCM_RATES (SNDRV_PCM_RATE_8000 |\
++		       SNDRV_PCM_RATE_16000 |\
++		       SNDRV_PCM_RATE_32000 |\
++		       SNDRV_PCM_RATE_48000)
++
++#define MTK_PCM_FORMATS (SNDRV_PCM_FMTBIT_S16_LE |\
++			 SNDRV_PCM_FMTBIT_S24_LE |\
++			 SNDRV_PCM_FMTBIT_S32_LE)
++
++static struct snd_soc_dai_driver mtk_dai_pcm_driver[] = {
++	{
++		.name = "PCM 1",
++		.id = MT6739_DAI_PCM_1,
++		.playback = {
++			.stream_name = "PCM 1 Playback",
++			.channels_min = 1,
++			.channels_max = 2,
++			.rates = MTK_PCM_RATES,
++			.formats = MTK_PCM_FORMATS,
++		},
++		.capture = {
++			.stream_name = "PCM 1 Capture",
++			.channels_min = 1,
++			.channels_max = 2,
++			.rates = MTK_PCM_RATES,
++			.formats = MTK_PCM_FORMATS,
++		},
++		.ops = &mtk_dai_pcm_ops,
++		.symmetric_rate = 1,
++		.symmetric_sample_bits = 1,
++	},
++	{
++		.name = "PCM 2",
++		.id = MT6739_DAI_PCM_2,
++		.playback = {
++			.stream_name = "PCM 2 Playback",
++			.channels_min = 1,
++			.channels_max = 2,
++			.rates = MTK_PCM_RATES,
++			.formats = MTK_PCM_FORMATS,
++		},
++		.capture = {
++			.stream_name = "PCM 2 Capture",
++			.channels_min = 1,
++			.channels_max = 2,
++			.rates = MTK_PCM_RATES,
++			.formats = MTK_PCM_FORMATS,
++		},
++		.ops = &mtk_dai_pcm_ops,
++		.symmetric_rate = 1,
++		.symmetric_sample_bits = 1,
++	},
++};
++
++int mt6739_dai_pcm_register(struct mtk_base_afe *afe)
++{
++	struct mtk_base_afe_dai *dai;
++
++	dai = devm_kzalloc(afe->dev, sizeof(*dai), GFP_KERNEL);
++	if (!dai)
++		return -ENOMEM;
++
++	list_add(&dai->list, &afe->sub_dais);
++
++	dai->dai_drivers = mtk_dai_pcm_driver;
++	dai->num_dai_drivers = ARRAY_SIZE(mtk_dai_pcm_driver);
++
++	dai->dapm_widgets = mtk_dai_pcm_widgets;
++	dai->num_dapm_widgets = ARRAY_SIZE(mtk_dai_pcm_widgets);
++	dai->dapm_routes = mtk_dai_pcm_routes;
++	dai->num_dapm_routes = ARRAY_SIZE(mtk_dai_pcm_routes);
++	return 0;
++}
+diff --git a/sound/soc/mediatek/mt6739/mt6739-interconnection.h b/sound/soc/mediatek/mt6739/mt6739-interconnection.h
+new file mode 100644
+index 000000000..9d11f0961
+--- /dev/null
++++ b/sound/soc/mediatek/mt6739/mt6739-interconnection.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Mediatek MT6739 audio driver interconnection definition
++ *
++ * Copyright (c) 2018 MediaTek Inc.
++ * Author: KaiChieh Chuang <kaichieh.chuang@mediatek.com>
++ */
++
++#ifndef _MT6739_INTERCONNECTION_H_
++#define _MT6739_INTERCONNECTION_H_
++
++#define I_I2S0_CH1 0
++#define I_I2S0_CH2 1
++#define I_ADDA_UL_CH1 3
++#define I_ADDA_UL_CH2 4
++#define I_DL1_CH1 5
++#define I_DL1_CH2 6
++#define I_DL2_CH1 7
++#define I_DL2_CH2 8
++#define I_PCM_1_CAP_CH1 9
++#define I_GAIN1_OUT_CH1 10
++#define I_GAIN1_OUT_CH2 11
++#define I_GAIN2_OUT_CH1 12
++#define I_GAIN2_OUT_CH2 13
++#define I_PCM_2_CAP_CH1 14
++#define I_PCM_2_CAP_CH2 21
++#define I_PCM_1_CAP_CH2 22
++#define I_DL3_CH1 23
++#define I_DL3_CH2 24
++#define I_I2S2_CH1 25
++#define I_I2S2_CH2 26
++
++#endif
+diff --git a/sound/soc/mediatek/mt6739/mt6739-mt6357.c b/sound/soc/mediatek/mt6739/mt6739-mt6357.c
+new file mode 100644
+index 000000000..30d2537bc
+--- /dev/null
++++ b/sound/soc/mediatek/mt6739/mt6739-mt6357.c
+@@ -0,0 +1,280 @@
++// SPDX-License-Identifier: GPL-2.0
++//
++// mt6739-mt6357.c  --  MT6739 MT6357 ALSA SoC machine driver
++//
++// Copyright (c) 2018 MediaTek Inc.
++// Author: KaiChieh Chuang <kaichieh.chuang@mediatek.com>
++
++#include <linux/module.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <sound/soc.h>
++
++#include "mt6739-afe-common.h"
++
++SND_SOC_DAILINK_DEFS(playback_1,
++	DAILINK_COMP_ARRAY(COMP_CPU("DL1")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(playback_2,
++	DAILINK_COMP_ARRAY(COMP_CPU("DL2")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(playback_3,
++	DAILINK_COMP_ARRAY(COMP_CPU("DL3")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(capture_1,
++	DAILINK_COMP_ARRAY(COMP_CPU("UL1")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(capture_2,
++	DAILINK_COMP_ARRAY(COMP_CPU("UL2")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(capture_3,
++	DAILINK_COMP_ARRAY(COMP_CPU("UL3")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(capture_mono_1,
++	DAILINK_COMP_ARRAY(COMP_CPU("UL_MONO_1")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(hostless_lpbk,
++	DAILINK_COMP_ARRAY(COMP_CPU("Hostless LPBK DAI")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(hostless_speech,
++	DAILINK_COMP_ARRAY(COMP_CPU("Hostless Speech DAI")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(primary_codec,
++	DAILINK_COMP_ARRAY(COMP_CPU("ADDA")),
++	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "mt6357-snd-codec-aif1")),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(pcm1,
++	DAILINK_COMP_ARRAY(COMP_CPU("PCM 1")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(pcm2,
++	DAILINK_COMP_ARRAY(COMP_CPU("PCM 2")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++static struct snd_soc_dai_link mt6739_mt6357_dai_links[] = {
++	/* FE */
++	{
++		.name = "Playback_1",
++		.stream_name = "Playback_1",
++		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
++			    SND_SOC_DPCM_TRIGGER_PRE},
++		.dynamic = 1,
++		.playback_only = 1,
++		SND_SOC_DAILINK_REG(playback_1),
++	},
++	{
++		.name = "Playback_2",
++		.stream_name = "Playback_2",
++		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
++			    SND_SOC_DPCM_TRIGGER_PRE},
++		.dynamic = 1,
++		.playback_only = 1,
++		SND_SOC_DAILINK_REG(playback_2),
++	},
++	{
++		.name = "Playback_3",
++		.stream_name = "Playback_3",
++		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
++			    SND_SOC_DPCM_TRIGGER_PRE},
++		.dynamic = 1,
++		.playback_only = 1,
++		SND_SOC_DAILINK_REG(playback_3),
++	},
++	{
++		.name = "Capture_1",
++		.stream_name = "Capture_1",
++		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
++			    SND_SOC_DPCM_TRIGGER_PRE},
++		.dynamic = 1,
++		.capture_only = 1,
++		SND_SOC_DAILINK_REG(capture_1),
++	},
++	{
++		.name = "Capture_2",
++		.stream_name = "Capture_2",
++		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
++			    SND_SOC_DPCM_TRIGGER_PRE},
++		.dynamic = 1,
++		.capture_only = 1,
++		SND_SOC_DAILINK_REG(capture_2),
++	},
++	{
++		.name = "Capture_3",
++		.stream_name = "Capture_3",
++		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
++			    SND_SOC_DPCM_TRIGGER_PRE},
++		.dynamic = 1,
++		.capture_only = 1,
++		SND_SOC_DAILINK_REG(capture_3),
++	},
++	{
++		.name = "Capture_Mono_1",
++		.stream_name = "Capture_Mono_1",
++		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
++			    SND_SOC_DPCM_TRIGGER_PRE},
++		.dynamic = 1,
++		.capture_only = 1,
++		SND_SOC_DAILINK_REG(capture_mono_1),
++	},
++	{
++		.name = "Hostless_LPBK",
++		.stream_name = "Hostless_LPBK",
++		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
++			    SND_SOC_DPCM_TRIGGER_PRE},
++		.dynamic = 1,
++		.ignore_suspend = 1,
++		SND_SOC_DAILINK_REG(hostless_lpbk),
++	},
++	{
++		.name = "Hostless_Speech",
++		.stream_name = "Hostless_Speech",
++		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
++			    SND_SOC_DPCM_TRIGGER_PRE},
++		.dynamic = 1,
++		.ignore_suspend = 1,
++		SND_SOC_DAILINK_REG(hostless_speech),
++	},
++	/* BE */
++	{
++		.name = "Primary Codec",
++		.no_pcm = 1,
++		.ignore_suspend = 1,
++		SND_SOC_DAILINK_REG(primary_codec),
++	},
++	{
++		.name = "PCM 1",
++		.no_pcm = 1,
++		.ignore_suspend = 1,
++		SND_SOC_DAILINK_REG(pcm1),
++	},
++	{
++		.name = "PCM 2",
++		.no_pcm = 1,
++		.ignore_suspend = 1,
++		SND_SOC_DAILINK_REG(pcm2),
++	},
++};
++
++static struct snd_soc_card mt6739_mt6357_card = {
++	.name = "mt6739-mt6357",
++	.owner = THIS_MODULE,
++	.dai_link = mt6739_mt6357_dai_links,
++	.num_links = ARRAY_SIZE(mt6739_mt6357_dai_links),
++};
++
++static int mt6739_mt6357_dev_probe(struct platform_device *pdev)
++{
++	struct snd_soc_card *card = &mt6739_mt6357_card;
++	struct device_node *platform_node, *codec_node;
++	struct platform_device *afe_pdev;
++	struct snd_soc_dai_link *dai_link;
++	const char *afe_name = NULL;
++	int ret, i;
++
++	card->dev = &pdev->dev;
++
++	platform_node = of_parse_phandle(pdev->dev.of_node,
++					 "mediatek,platform", 0);
++	if (!platform_node) {
++		dev_err(&pdev->dev, "Property 'platform' missing or invalid\n");
++		return -EINVAL;
++	}
++
++	/*
++	 * The AFE registers a platform component ("mtk-afe-pcm") and a DAI
++	 * component on the same device node.  ASoC matches a platform by the
++	 * component device name, so pin the name to the AFE platform device;
++	 * this also makes the sanity check pick the right component.
++	 */
++	afe_pdev = of_find_device_by_node(platform_node);
++	if (afe_pdev) {
++		afe_name = devm_kstrdup(&pdev->dev, dev_name(&afe_pdev->dev),
++					GFP_KERNEL);
++		put_device(&afe_pdev->dev);
++		if (!afe_name) {
++			ret = -ENOMEM;
++			goto put_platform_node;
++		}
++	}
++
++	for_each_card_prelinks(card, i, dai_link) {
++		if (dai_link->platforms->name)
++			continue;
++		if (afe_name)
++			dai_link->platforms->name = afe_name;
++		else
++			dai_link->platforms->of_node = platform_node;
++	}
++
++	codec_node = of_parse_phandle(pdev->dev.of_node,
++				      "mediatek,audio-codec", 0);
++	if (!codec_node) {
++		dev_err(&pdev->dev,
++			"Property 'audio-codec' missing or invalid\n");
++		ret = -EINVAL;
++		goto put_platform_node;
++	}
++	for_each_card_prelinks(card, i, dai_link) {
++		if (dai_link->codecs->name)
++			continue;
++		dai_link->codecs->of_node = codec_node;
++	}
++
++	ret = devm_snd_soc_register_card(&pdev->dev, card);
++	if (ret)
++		dev_err(&pdev->dev, "%s snd_soc_register_card fail %d\n",
++			__func__, ret);
++
++	of_node_put(codec_node);
++put_platform_node:
++	of_node_put(platform_node);
++	return ret;
++}
++
++#ifdef CONFIG_OF
++static const struct of_device_id mt6739_mt6357_dt_match[] = {
++	{.compatible = "mediatek,mt6739-mt6357-sound",},
++	{}
++};
++MODULE_DEVICE_TABLE(of, mt6739_mt6357_dt_match);
++#endif
++
++static struct platform_driver mt6739_mt6357_driver = {
++	.driver = {
++		.name = "mt6739-mt6357",
++#ifdef CONFIG_OF
++		.of_match_table = mt6739_mt6357_dt_match,
++#endif
++	},
++	.probe = mt6739_mt6357_dev_probe,
++};
++
++module_platform_driver(mt6739_mt6357_driver);
++
++/* Module information */
++MODULE_DESCRIPTION("MT6739 MT6357 ALSA SoC machine driver");
++MODULE_AUTHOR("KaiChieh Chuang <kaichieh.chuang@mediatek.com>");
++MODULE_LICENSE("GPL v2");
++MODULE_ALIAS("mt6739 mt6357 soc card");
++
+diff --git a/sound/soc/mediatek/mt6739/mt6739-reg.h b/sound/soc/mediatek/mt6739/mt6739-reg.h
+new file mode 100644
+index 000000000..1b446d750
+--- /dev/null
++++ b/sound/soc/mediatek/mt6739/mt6739-reg.h
+@@ -0,0 +1,1019 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * mt6739-reg.h  --  Mediatek 6739 audio driver reg definition
++ *
++ * Copyright (c) 2018 MediaTek Inc.
++ * Author: KaiChieh Chuang <kaichieh.chuang@mediatek.com>
++ */
++
++#ifndef _MT6739_REG_H_
++#define _MT6739_REG_H_
++
++#define AUDIO_TOP_CON0            0x0000
++#define AUDIO_TOP_CON1            0x0004
++#define AUDIO_TOP_CON3            0x000c
++#define AFE_DAC_CON0              0x0010
++#define AFE_DAC_CON1              0x0014
++#define AFE_I2S_CON               0x0018
++#define AFE_DAIBT_CON0            0x001c
++#define AFE_CONN0                 0x0020
++#define AFE_CONN1                 0x0024
++#define AFE_CONN2                 0x0028
++#define AFE_CONN3                 0x002c
++#define AFE_CONN4                 0x0030
++#define AFE_I2S_CON1              0x0034
++#define AFE_I2S_CON2              0x0038
++#define AFE_MRGIF_CON             0x003c
++#define AFE_DL1_BASE              0x0040
++#define AFE_DL1_CUR               0x0044
++#define AFE_DL1_END               0x0048
++#define AFE_I2S_CON3              0x004c
++#define AFE_DL2_BASE              0x0050
++#define AFE_DL2_CUR               0x0054
++#define AFE_DL2_END               0x0058
++#define AFE_CONN5                 0x005c
++#define AFE_CONN_24BIT            0x006c
++#define AFE_AWB_BASE              0x0070
++#define AFE_AWB_END               0x0078
++#define AFE_AWB_CUR               0x007c
++#define AFE_VUL_BASE              0x0080
++#define AFE_VUL_END               0x0088
++#define AFE_VUL_CUR               0x008c
++#define AFE_DAI_BASE              0x0090
++#define AFE_DAI_END               0x0098
++#define AFE_DAI_CUR               0x009c
++#define AFE_CONN6                 0x00bc
++#define AFE_MEMIF_MSB             0x00cc
++#define AFE_MEMIF_MON0            0x00d0
++#define AFE_MEMIF_MON1            0x00d4
++#define AFE_MEMIF_MON2            0x00d8
++#define AFE_MEMIF_MON4            0x00e0
++#define AFE_ADDA_DL_SRC2_CON0     0x0108
++#define AFE_ADDA_DL_SRC2_CON1     0x010c
++#define AFE_ADDA_UL_SRC_CON0      0x0114
++#define AFE_ADDA_UL_SRC_CON1      0x0118
++#define AFE_ADDA_TOP_CON0         0x0120
++/* MT6739/MT6357 PMIC audio interface (vendor names). */
++#define AFE_ADDA_MTKAIF_CFG0      0x0e00
++#define AFE_ADDA_MTKAIF_RX_CFG0   0x0e20
++#define AFE_AUD_PAD_TOP_CFG       0x0e40
++#define AFE_ADDA_UL_DL_CON0       0x0124
++#define AFE_ADDA_SRC_DEBUG        0x012c
++#define AFE_ADDA_SRC_DEBUG_MON0   0x0130
++#define AFE_ADDA_SRC_DEBUG_MON1   0x0134
++#define AFE_ADDA_NEWIF_CFG0       0x0138
++#define AFE_ADDA_NEWIF_CFG1       0x013c
++#define AFE_ADDA_NEWIF_CFG2       0x0140
++#define AFE_DMA_CTL               0x0150
++#define AFE_DMA_MON0              0x0154
++#define AFE_DMA_MON1              0x0158
++#define AFE_SIDETONE_DEBUG        0x01d0
++#define AFE_SIDETONE_MON          0x01d4
++#define AFE_SIDETONE_CON0         0x01e0
++#define AFE_SIDETONE_COEFF        0x01e4
++#define AFE_SIDETONE_CON1         0x01e8
++#define AFE_SIDETONE_GAIN         0x01ec
++#define AFE_SGEN_CON0             0x01f0
++#define AFE_SINEGEN_CON_TDM       0x01fc
++#define AFE_TOP_CON0              0x0200
++#define AFE_ADDA_PREDIS_CON0      0x0260
++#define AFE_ADDA_PREDIS_CON1      0x0264
++#define AFE_MRGIF_MON0            0x0270
++#define AFE_MRGIF_MON1            0x0274
++#define AFE_MRGIF_MON2            0x0278
++#define AFE_I2S_MON               0x027c
++#define AFE_MOD_DAI_BASE          0x0330
++#define AFE_MOD_DAI_END           0x0338
++#define AFE_MOD_DAI_CUR           0x033c
++#define AFE_VUL_D2_BASE           0x0350
++#define AFE_VUL_D2_END            0x0358
++#define AFE_VUL_D2_CUR            0x035c
++#define AFE_DL3_BASE              0x0360
++#define AFE_DL3_CUR               0x0364
++#define AFE_DL3_END               0x0368
++#define AFE_HDMI_OUT_CON0         0x0370
++#define AFE_HDMI_BASE             0x0374
++#define AFE_HDMI_CUR              0x0378
++#define AFE_HDMI_END              0x037c
++#define AFE_HDMI_CONN0            0x0390
++#define AFE_IRQ3_MCU_CNT_MON      0x0398
++#define AFE_IRQ4_MCU_CNT_MON      0x039c
++#define AFE_IRQ_MCU_CON           0x03a0
++#define AFE_IRQ_MCU_STATUS        0x03a4
++#define AFE_IRQ_MCU_CLR           0x03a8
++#define AFE_IRQ_MCU_CNT1          0x03ac
++#define AFE_IRQ_MCU_CNT2          0x03b0
++#define AFE_IRQ_MCU_EN            0x03b4
++#define AFE_IRQ_MCU_MON2          0x03b8
++#define AFE_IRQ_MCU_CNT5          0x03bc
++#define AFE_IRQ1_MCU_CNT_MON      0x03c0
++#define AFE_IRQ2_MCU_CNT_MON      0x03c4
++#define AFE_IRQ1_MCU_EN_CNT_MON   0x03c8
++#define AFE_IRQ5_MCU_CNT_MON      0x03cc
++#define AFE_MEMIF_MINLEN          0x03d0
++#define AFE_MEMIF_MAXLEN          0x03d4
++#define AFE_MEMIF_PBUF_SIZE       0x03d8
++#define AFE_IRQ_MCU_CNT7          0x03dc
++#define AFE_IRQ7_MCU_CNT_MON      0x03e0
++#define AFE_IRQ_MCU_CNT3          0x03e4
++#define AFE_IRQ_MCU_CNT4          0x03e8
++#define AFE_APLL1_TUNER_CFG       0x03f0
++#define AFE_APLL2_TUNER_CFG       0x03f4
++#define AFE_MEMIF_HD_MODE         0x03f8
++#define AFE_MEMIF_HDALIGN         0x03fc
++#define AFE_GAIN1_CON0            0x0410
++#define AFE_GAIN1_CON1            0x0414
++#define AFE_GAIN1_CON2            0x0418
++#define AFE_GAIN1_CON3            0x041c
++#define AFE_CONN7                 0x0420
++#define AFE_GAIN1_CUR             0x0424
++#define AFE_GAIN2_CON0            0x0428
++#define AFE_GAIN2_CON1            0x042c
++#define AFE_GAIN2_CON2            0x0430
++#define AFE_GAIN2_CON3            0x0434
++#define AFE_CONN8                 0x0438
++#define AFE_GAIN2_CUR             0x043c
++#define AFE_CONN9                 0x0440
++#define AFE_CONN10                0x0444
++#define AFE_CONN11                0x0448
++#define AFE_CONN12                0x044c
++#define AFE_CONN13                0x0450
++#define AFE_CONN14                0x0454
++#define AFE_CONN15                0x0458
++#define AFE_CONN16                0x045c
++#define AFE_CONN17                0x0460
++#define AFE_CONN18                0x0464
++#define AFE_CONN19                0x0468
++#define AFE_CONN20                0x046c
++#define AFE_CONN21                0x0470
++#define AFE_CONN22                0x0474
++#define AFE_CONN23                0x0478
++#define AFE_CONN24                0x047c
++#define AFE_CONN_RS               0x0494
++#define AFE_CONN_DI               0x0498
++#define AFE_CONN25                0x04b0
++#define AFE_CONN26                0x04b4
++#define AFE_CONN27                0x04b8
++#define AFE_CONN28                0x04bc
++#define AFE_CONN29                0x04c0
++#define AFE_SRAM_DELSEL_CON0      0x04f0
++#define AFE_SRAM_DELSEL_CON1      0x04f4
++#define AFE_ASRC_CON0             0x0500
++#define AFE_ASRC_CON1             0x0504
++#define AFE_ASRC_CON2             0x0508
++#define AFE_ASRC_CON3             0x050c
++#define AFE_ASRC_CON4             0x0510
++#define AFE_ASRC_CON5             0x0514
++#define AFE_ASRC_CON6             0x0518
++#define AFE_ASRC_CON7             0x051c
++#define AFE_ASRC_CON8             0x0520
++#define AFE_ASRC_CON9             0x0524
++#define AFE_ASRC_CON10            0x0528
++#define AFE_ASRC_CON11            0x052c
++#define PCM_INTF_CON1             0x0530
++#define PCM_INTF_CON2             0x0538
++#define PCM2_INTF_CON             0x053c
++#define AFE_TDM_CON1              0x0548
++#define AFE_TDM_CON2              0x054c
++#define AFE_ASRC_CON13            0x0550
++#define AFE_ASRC_CON14            0x0554
++#define AFE_ASRC_CON15            0x0558
++#define AFE_ASRC_CON16            0x055c
++#define AFE_ASRC_CON17            0x0560
++#define AFE_ASRC_CON18            0x0564
++#define AFE_ASRC_CON19            0x0568
++#define AFE_ASRC_CON20            0x056c
++#define AFE_ASRC_CON21            0x0570
++#define CLK_AUDDIV_0              0x05a0
++#define CLK_AUDDIV_1              0x05a4
++#define CLK_AUDDIV_2              0x05a8
++#define CLK_AUDDIV_3              0x05ac
++#define AUDIO_TOP_DBG_CON         0x05c8
++#define AUDIO_TOP_DBG_MON0        0x05cc
++#define AUDIO_TOP_DBG_MON1        0x05d0
++#define AUDIO_TOP_DBG_MON2        0x05d4
++#define AFE_ADDA2_TOP_CON0        0x0600
++#define AFE_ASRC4_CON0            0x06c0
++#define AFE_ASRC4_CON1            0x06c4
++#define AFE_ASRC4_CON2            0x06c8
++#define AFE_ASRC4_CON3            0x06cc
++#define AFE_ASRC4_CON4            0x06d0
++#define AFE_ASRC4_CON5            0x06d4
++#define AFE_ASRC4_CON6            0x06d8
++#define AFE_ASRC4_CON7            0x06dc
++#define AFE_ASRC4_CON8            0x06e0
++#define AFE_ASRC4_CON9            0x06e4
++#define AFE_ASRC4_CON10           0x06e8
++#define AFE_ASRC4_CON11           0x06ec
++#define AFE_ASRC4_CON12           0x06f0
++#define AFE_ASRC4_CON13           0x06f4
++#define AFE_ASRC4_CON14           0x06f8
++#define AFE_ASRC2_CON0            0x0700
++#define AFE_ASRC2_CON1            0x0704
++#define AFE_ASRC2_CON2            0x0708
++#define AFE_ASRC2_CON3            0x070c
++#define AFE_ASRC2_CON4            0x0710
++#define AFE_ASRC2_CON5            0x0714
++#define AFE_ASRC2_CON6            0x0718
++#define AFE_ASRC2_CON7            0x071c
++#define AFE_ASRC2_CON8            0x0720
++#define AFE_ASRC2_CON9            0x0724
++#define AFE_ASRC2_CON10           0x0728
++#define AFE_ASRC2_CON11           0x072c
++#define AFE_ASRC2_CON12           0x0730
++#define AFE_ASRC2_CON13           0x0734
++#define AFE_ASRC2_CON14           0x0738
++#define AFE_ASRC3_CON0            0x0740
++#define AFE_ASRC3_CON1            0x0744
++#define AFE_ASRC3_CON2            0x0748
++#define AFE_ASRC3_CON3            0x074c
++#define AFE_ASRC3_CON4            0x0750
++#define AFE_ASRC3_CON5            0x0754
++#define AFE_ASRC3_CON6            0x0758
++#define AFE_ASRC3_CON7            0x075c
++#define AFE_ASRC3_CON8            0x0760
++#define AFE_ASRC3_CON9            0x0764
++#define AFE_ASRC3_CON10           0x0768
++#define AFE_ASRC3_CON11           0x076c
++#define AFE_ASRC3_CON12           0x0770
++#define AFE_ASRC3_CON13           0x0774
++#define AFE_ASRC3_CON14           0x0778
++#define AFE_GENERAL_REG0          0x0800
++#define AFE_GENERAL_REG1          0x0804
++#define AFE_GENERAL_REG2          0x0808
++#define AFE_GENERAL_REG3          0x080c
++#define AFE_GENERAL_REG4          0x0810
++#define AFE_GENERAL_REG5          0x0814
++#define AFE_GENERAL_REG6          0x0818
++#define AFE_GENERAL_REG7          0x081c
++#define AFE_GENERAL_REG8          0x0820
++#define AFE_GENERAL_REG9          0x0824
++#define AFE_GENERAL_REG10         0x0828
++#define AFE_GENERAL_REG11         0x082c
++#define AFE_GENERAL_REG12         0x0830
++#define AFE_GENERAL_REG13         0x0834
++#define AFE_GENERAL_REG14         0x0838
++#define AFE_GENERAL_REG15         0x083c
++#define AFE_CBIP_CFG0             0x0840
++#define AFE_CBIP_MON0             0x0844
++#define AFE_CBIP_SLV_MUX_MON0     0x0848
++#define AFE_CBIP_SLV_DECODER_MON0 0x084c
++
++#define AFE_MAX_REGISTER AFE_CBIP_SLV_DECODER_MON0
++#define AFE_IRQ_STATUS_BITS 0x5f
++
++/* AUDIO_TOP_CON0 */
++#define AHB_IDLE_EN_INT_SFT                                 30
++#define AHB_IDLE_EN_INT_MASK                                0x1
++#define AHB_IDLE_EN_INT_MASK_SFT                            (0x1 << 30)
++#define AHB_IDLE_EN_EXT_SFT                                 29
++#define AHB_IDLE_EN_EXT_MASK                                0x1
++#define AHB_IDLE_EN_EXT_MASK_SFT                            (0x1 << 29)
++#define PDN_TML_SFT                                         27
++#define PDN_TML_MASK                                        0x1
++#define PDN_TML_MASK_SFT                                    (0x1 << 27)
++#define PDN_DAC_PREDIS_SFT                                  26
++#define PDN_DAC_PREDIS_MASK                                 0x1
++#define PDN_DAC_PREDIS_MASK_SFT                             (0x1 << 26)
++#define PDN_DAC_SFT                                         25
++#define PDN_DAC_MASK                                        0x1
++#define PDN_DAC_MASK_SFT                                    (0x1 << 25)
++#define PDN_ADC_SFT                                         24
++#define PDN_ADC_MASK                                        0x1
++#define PDN_ADC_MASK_SFT                                    (0x1 << 24)
++#define PDN_TDM_CK_SFT                                      20
++#define PDN_TDM_CK_MASK                                     0x1
++#define PDN_TDM_CK_MASK_SFT                                 (0x1 << 20)
++#define PDN_APLL_TUNER_SFT                                  19
++#define PDN_APLL_TUNER_MASK                                 0x1
++#define PDN_APLL_TUNER_MASK_SFT                             (0x1 << 19)
++#define PDN_APLL2_TUNER_SFT                                 18
++#define PDN_APLL2_TUNER_MASK                                0x1
++#define PDN_APLL2_TUNER_MASK_SFT                            (0x1 << 18)
++#define APB3_SEL_SFT                                        14
++#define APB3_SEL_MASK                                       0x1
++#define APB3_SEL_MASK_SFT                                   (0x1 << 14)
++#define APB_R2T_SFT                                         13
++#define APB_R2T_MASK                                        0x1
++#define APB_R2T_MASK_SFT                                    (0x1 << 13)
++#define APB_W2T_SFT                                         12
++#define APB_W2T_MASK                                        0x1
++#define APB_W2T_MASK_SFT                                    (0x1 << 12)
++#define PDN_24M_SFT                                         9
++#define PDN_24M_MASK                                        0x1
++#define PDN_24M_MASK_SFT                                    (0x1 << 9)
++#define PDN_22M_SFT                                         8
++#define PDN_22M_MASK                                        0x1
++#define PDN_22M_MASK_SFT                                    (0x1 << 8)
++#define PDN_ADDA4_ADC_SFT                                   7
++#define PDN_ADDA4_ADC_MASK                                  0x1
++#define PDN_ADDA4_ADC_MASK_SFT                              (0x1 << 7)
++#define PDN_I2S_SFT                                         6
++#define PDN_I2S_MASK                                        0x1
++#define PDN_I2S_MASK_SFT                                    (0x1 << 6)
++#define PDN_AFE_SFT                                         2
++#define PDN_AFE_MASK                                        0x1
++#define PDN_AFE_MASK_SFT                                    (0x1 << 2)
++
++/* AUDIO_TOP_CON1 */
++#define PDN_ADC_HIRES_TML_SFT                               17
++#define PDN_ADC_HIRES_TML_MASK                              0x1
++#define PDN_ADC_HIRES_TML_MASK_SFT                          (0x1 << 17)
++#define PDN_ADC_HIRES_SFT                                   16
++#define PDN_ADC_HIRES_MASK                                  0x1
++#define PDN_ADC_HIRES_MASK_SFT                              (0x1 << 16)
++#define I2S4_BCLK_SW_CG_SFT                                 7
++#define I2S4_BCLK_SW_CG_MASK                                0x1
++#define I2S4_BCLK_SW_CG_MASK_SFT                            (0x1 << 7)
++#define I2S3_BCLK_SW_CG_SFT                                 6
++#define I2S3_BCLK_SW_CG_MASK                                0x1
++#define I2S3_BCLK_SW_CG_MASK_SFT                            (0x1 << 6)
++#define I2S2_BCLK_SW_CG_SFT                                 5
++#define I2S2_BCLK_SW_CG_MASK                                0x1
++#define I2S2_BCLK_SW_CG_MASK_SFT                            (0x1 << 5)
++#define I2S1_BCLK_SW_CG_SFT                                 4
++#define I2S1_BCLK_SW_CG_MASK                                0x1
++#define I2S1_BCLK_SW_CG_MASK_SFT                            (0x1 << 4)
++#define I2S_SOFT_RST2_SFT                                   2
++#define I2S_SOFT_RST2_MASK                                  0x1
++#define I2S_SOFT_RST2_MASK_SFT                              (0x1 << 2)
++#define I2S_SOFT_RST_SFT                                    1
++#define I2S_SOFT_RST_MASK                                   0x1
++#define I2S_SOFT_RST_MASK_SFT                               (0x1 << 1)
++
++/* AFE_DAC_CON0 */
++#define AFE_AWB_RETM_SFT                                    31
++#define AFE_AWB_RETM_MASK                                   0x1
++#define AFE_AWB_RETM_MASK_SFT                               (0x1 << 31)
++#define AFE_DL1_DATA2_RETM_SFT                              30
++#define AFE_DL1_DATA2_RETM_MASK                             0x1
++#define AFE_DL1_DATA2_RETM_MASK_SFT                         (0x1 << 30)
++#define AFE_DL2_RETM_SFT                                    29
++#define AFE_DL2_RETM_MASK                                   0x1
++#define AFE_DL2_RETM_MASK_SFT                               (0x1 << 29)
++#define AFE_DL1_RETM_SFT                                    28
++#define AFE_DL1_RETM_MASK                                   0x1
++#define AFE_DL1_RETM_MASK_SFT                               (0x1 << 28)
++#define AFE_ON_RETM_SFT                                     27
++#define AFE_ON_RETM_MASK                                    0x1
++#define AFE_ON_RETM_MASK_SFT                                (0x1 << 27)
++#define MOD_DAI_DUP_WR_SFT                                  26
++#define MOD_DAI_DUP_WR_MASK                                 0x1
++#define MOD_DAI_DUP_WR_MASK_SFT                             (0x1 << 26)
++#define DAI_MODE_SFT                                        24
++#define DAI_MODE_MASK                                       0x3
++#define DAI_MODE_MASK_SFT                                   (0x3 << 24)
++#define VUL_DATA2_MODE_SFT                                  20
++#define VUL_DATA2_MODE_MASK                                 0xf
++#define VUL_DATA2_MODE_MASK_SFT                             (0xf << 20)
++#define DL1_DATA2_MODE_SFT                                  16
++#define DL1_DATA2_MODE_MASK                                 0xf
++#define DL1_DATA2_MODE_MASK_SFT                             (0xf << 16)
++#define DL3_MODE_SFT                                        12
++#define DL3_MODE_MASK                                       0xf
++#define DL3_MODE_MASK_SFT                                   (0xf << 12)
++#define VUL_DATA2_R_MONO_SFT                                11
++#define VUL_DATA2_R_MONO_MASK                               0x1
++#define VUL_DATA2_R_MONO_MASK_SFT                           (0x1 << 11)
++#define VUL_DATA2_DATA_SFT                                  10
++#define VUL_DATA2_DATA_MASK                                 0x1
++#define VUL_DATA2_DATA_MASK_SFT                             (0x1 << 10)
++#define VUL_DATA2_ON_SFT                                    9
++#define VUL_DATA2_ON_MASK                                   0x1
++#define VUL_DATA2_ON_MASK_SFT                               (0x1 << 9)
++#define DL1_DATA2_ON_SFT                                    8
++#define DL1_DATA2_ON_MASK                                   0x1
++#define DL1_DATA2_ON_MASK_SFT                               (0x1 << 8)
++#define MOD_DAI_ON_SFT                                      7
++#define MOD_DAI_ON_MASK                                     0x1
++#define MOD_DAI_ON_MASK_SFT                                 (0x1 << 7)
++#define AWB_ON_SFT                                          6
++#define AWB_ON_MASK                                         0x1
++#define AWB_ON_MASK_SFT                                     (0x1 << 6)
++#define DL3_ON_SFT                                          5
++#define DL3_ON_MASK                                         0x1
++#define DL3_ON_MASK_SFT                                     (0x1 << 5)
++#define DAI_ON_SFT                                          4
++#define DAI_ON_MASK                                         0x1
++#define DAI_ON_MASK_SFT                                     (0x1 << 4)
++#define VUL_ON_SFT                                          3
++#define VUL_ON_MASK                                         0x1
++#define VUL_ON_MASK_SFT                                     (0x1 << 3)
++#define DL2_ON_SFT                                          2
++#define DL2_ON_MASK                                         0x1
++#define DL2_ON_MASK_SFT                                     (0x1 << 2)
++#define DL1_ON_SFT                                          1
++#define DL1_ON_MASK                                         0x1
++#define DL1_ON_MASK_SFT                                     (0x1 << 1)
++#define AFE_ON_SFT                                          0
++#define AFE_ON_MASK                                         0x1
++#define AFE_ON_MASK_SFT                                     (0x1 << 0)
++
++/* AFE_DAC_CON1 */
++#define MOD_DAI_MODE_SFT                                    30
++#define MOD_DAI_MODE_MASK                                   0x3
++#define MOD_DAI_MODE_MASK_SFT                               (0x3 << 30)
++#define DAI_DUP_WR_SFT                                      29
++#define DAI_DUP_WR_MASK                                     0x1
++#define DAI_DUP_WR_MASK_SFT                                 (0x1 << 29)
++#define VUL_R_MONO_SFT                                      28
++#define VUL_R_MONO_MASK                                     0x1
++#define VUL_R_MONO_MASK_SFT                                 (0x1 << 28)
++#define VUL_DATA_SFT                                        27
++#define VUL_DATA_MASK                                       0x1
++#define VUL_DATA_MASK_SFT                                   (0x1 << 27)
++#define AXI_2X1_CG_DISABLE_SFT                              26
++#define AXI_2X1_CG_DISABLE_MASK                             0x1
++#define AXI_2X1_CG_DISABLE_MASK_SFT                         (0x1 << 26)
++#define AWB_R_MONO_SFT                                      25
++#define AWB_R_MONO_MASK                                     0x1
++#define AWB_R_MONO_MASK_SFT                                 (0x1 << 25)
++#define AWB_DATA_SFT                                        24
++#define AWB_DATA_MASK                                       0x1
++#define AWB_DATA_MASK_SFT                                   (0x1 << 24)
++#define DL3_DATA_SFT                                        23
++#define DL3_DATA_MASK                                       0x1
++#define DL3_DATA_MASK_SFT                                   (0x1 << 23)
++#define DL2_DATA_SFT                                        22
++#define DL2_DATA_MASK                                       0x1
++#define DL2_DATA_MASK_SFT                                   (0x1 << 22)
++#define DL1_DATA_SFT                                        21
++#define DL1_DATA_MASK                                       0x1
++#define DL1_DATA_MASK_SFT                                   (0x1 << 21)
++#define DL1_DATA2_DATA_SFT                                  20
++#define DL1_DATA2_DATA_MASK                                 0x1
++#define DL1_DATA2_DATA_MASK_SFT                             (0x1 << 20)
++#define VUL_MODE_SFT                                        16
++#define VUL_MODE_MASK                                       0xf
++#define VUL_MODE_MASK_SFT                                   (0xf << 16)
++#define AWB_MODE_SFT                                        12
++#define AWB_MODE_MASK                                       0xf
++#define AWB_MODE_MASK_SFT                                   (0xf << 12)
++#define I2S_MODE_SFT                                        8
++#define I2S_MODE_MASK                                       0xf
++#define I2S_MODE_MASK_SFT                                   (0xf << 8)
++#define DL2_MODE_SFT                                        4
++#define DL2_MODE_MASK                                       0xf
++#define DL2_MODE_MASK_SFT                                   (0xf << 4)
++#define DL1_MODE_SFT                                        0
++#define DL1_MODE_MASK                                       0xf
++#define DL1_MODE_MASK_SFT                                   (0xf << 0)
++
++/* AFE_ADDA_DL_SRC2_CON0 */
++#define DL_2_INPUT_MODE_CTL_SFT                             28
++#define DL_2_INPUT_MODE_CTL_MASK                            0xf
++#define DL_2_INPUT_MODE_CTL_MASK_SFT                        (0xf << 28)
++#define DL_2_CH1_SATURATION_EN_CTL_SFT                      27
++#define DL_2_CH1_SATURATION_EN_CTL_MASK                     0x1
++#define DL_2_CH1_SATURATION_EN_CTL_MASK_SFT                 (0x1 << 27)
++#define DL_2_CH2_SATURATION_EN_CTL_SFT                      26
++#define DL_2_CH2_SATURATION_EN_CTL_MASK                     0x1
++#define DL_2_CH2_SATURATION_EN_CTL_MASK_SFT                 (0x1 << 26)
++#define DL_2_OUTPUT_SEL_CTL_SFT                             24
++#define DL_2_OUTPUT_SEL_CTL_MASK                            0x3
++#define DL_2_OUTPUT_SEL_CTL_MASK_SFT                        (0x3 << 24)
++#define DL_2_FADEIN_0START_EN_SFT                           16
++#define DL_2_FADEIN_0START_EN_MASK                          0x3
++#define DL_2_FADEIN_0START_EN_MASK_SFT                      (0x3 << 16)
++#define DL_DISABLE_HW_CG_CTL_SFT                            15
++#define DL_DISABLE_HW_CG_CTL_MASK                           0x1
++#define DL_DISABLE_HW_CG_CTL_MASK_SFT                       (0x1 << 15)
++#define C_DATA_EN_SEL_CTL_PRE_SFT                           14
++#define C_DATA_EN_SEL_CTL_PRE_MASK                          0x1
++#define C_DATA_EN_SEL_CTL_PRE_MASK_SFT                      (0x1 << 14)
++#define DL_2_SIDE_TONE_ON_CTL_PRE_SFT                       13
++#define DL_2_SIDE_TONE_ON_CTL_PRE_MASK                      0x1
++#define DL_2_SIDE_TONE_ON_CTL_PRE_MASK_SFT                  (0x1 << 13)
++#define DL_2_MUTE_CH1_OFF_CTL_PRE_SFT                       12
++#define DL_2_MUTE_CH1_OFF_CTL_PRE_MASK                      0x1
++#define DL_2_MUTE_CH1_OFF_CTL_PRE_MASK_SFT                  (0x1 << 12)
++#define DL_2_MUTE_CH2_OFF_CTL_PRE_SFT                       11
++#define DL_2_MUTE_CH2_OFF_CTL_PRE_MASK                      0x1
++#define DL_2_MUTE_CH2_OFF_CTL_PRE_MASK_SFT                  (0x1 << 11)
++#define DL2_ARAMPSP_CTL_PRE_SFT                             9
++#define DL2_ARAMPSP_CTL_PRE_MASK                            0x3
++#define DL2_ARAMPSP_CTL_PRE_MASK_SFT                        (0x3 << 9)
++#define DL_2_IIRMODE_CTL_PRE_SFT                            6
++#define DL_2_IIRMODE_CTL_PRE_MASK                           0x7
++#define DL_2_IIRMODE_CTL_PRE_MASK_SFT                       (0x7 << 6)
++#define DL_2_VOICE_MODE_CTL_PRE_SFT                         5
++#define DL_2_VOICE_MODE_CTL_PRE_MASK                        0x1
++#define DL_2_VOICE_MODE_CTL_PRE_MASK_SFT                    (0x1 << 5)
++#define D2_2_MUTE_CH1_ON_CTL_PRE_SFT                        4
++#define D2_2_MUTE_CH1_ON_CTL_PRE_MASK                       0x1
++#define D2_2_MUTE_CH1_ON_CTL_PRE_MASK_SFT                   (0x1 << 4)
++#define D2_2_MUTE_CH2_ON_CTL_PRE_SFT                        3
++#define D2_2_MUTE_CH2_ON_CTL_PRE_MASK                       0x1
++#define D2_2_MUTE_CH2_ON_CTL_PRE_MASK_SFT                   (0x1 << 3)
++#define DL_2_IIR_ON_CTL_PRE_SFT                             2
++#define DL_2_IIR_ON_CTL_PRE_MASK                            0x1
++#define DL_2_IIR_ON_CTL_PRE_MASK_SFT                        (0x1 << 2)
++#define DL_2_GAIN_ON_CTL_PRE_SFT                            1
++#define DL_2_GAIN_ON_CTL_PRE_MASK                           0x1
++#define DL_2_GAIN_ON_CTL_PRE_MASK_SFT                       (0x1 << 1)
++#define DL_2_SRC_ON_TMP_CTL_PRE_SFT                         0
++#define DL_2_SRC_ON_TMP_CTL_PRE_MASK                        0x1
++#define DL_2_SRC_ON_TMP_CTL_PRE_MASK_SFT                    (0x1 << 0)
++
++/* AFE_ADDA_DL_SRC2_CON1 */
++#define DL_2_GAIN_CTL_PRE_SFT                               16
++#define DL_2_GAIN_CTL_PRE_MASK                              0xffff
++#define DL_2_GAIN_CTL_PRE_MASK_SFT                          (0xffff << 16)
++#define DL_2_GAIN_MODE_CTL_SFT                              0
++#define DL_2_GAIN_MODE_CTL_MASK                             0x1
++#define DL_2_GAIN_MODE_CTL_MASK_SFT                         (0x1 << 0)
++
++/* AFE_ADDA_UL_SRC_CON0 */
++#define C_COMB_OUT_SIN_GEN_CTL_SFT                          31
++#define C_COMB_OUT_SIN_GEN_CTL_MASK                         0x1
++#define C_COMB_OUT_SIN_GEN_CTL_MASK_SFT                     (0x1 << 31)
++#define C_BASEBAND_SIN_GEN_CTL_SFT                          30
++#define C_BASEBAND_SIN_GEN_CTL_MASK                         0x1
++#define C_BASEBAND_SIN_GEN_CTL_MASK_SFT                     (0x1 << 30)
++#define C_DIGMIC_PHASE_SEL_CH1_CTL_SFT                      27
++#define C_DIGMIC_PHASE_SEL_CH1_CTL_MASK                     0x7
++#define C_DIGMIC_PHASE_SEL_CH1_CTL_MASK_SFT                 (0x7 << 27)
++#define C_DIGMIC_PHASE_SEL_CH2_CTL_SFT                      24
++#define C_DIGMIC_PHASE_SEL_CH2_CTL_MASK                     0x7
++#define C_DIGMIC_PHASE_SEL_CH2_CTL_MASK_SFT                 (0x7 << 24)
++#define C_TWO_DIGITAL_MIC_CTL_SFT                           23
++#define C_TWO_DIGITAL_MIC_CTL_MASK                          0x1
++#define C_TWO_DIGITAL_MIC_CTL_MASK_SFT                      (0x1 << 23)
++#define UL_MODE_3P25M_CH2_CTL_SFT                           22
++#define UL_MODE_3P25M_CH2_CTL_MASK                          0x1
++#define UL_MODE_3P25M_CH2_CTL_MASK_SFT                      (0x1 << 22)
++#define UL_MODE_3P25M_CH1_CTL_SFT                           21
++#define UL_MODE_3P25M_CH1_CTL_MASK                          0x1
++#define UL_MODE_3P25M_CH1_CTL_MASK_SFT                      (0x1 << 21)
++#define UL_SRC_USE_CIC_OUT_CTL_SFT                          20
++#define UL_SRC_USE_CIC_OUT_CTL_MASK                         0x1
++#define UL_SRC_USE_CIC_OUT_CTL_MASK_SFT                     (0x1 << 20)
++#define UL_VOICE_MODE_CH1_CH2_CTL_SFT                       17
++#define UL_VOICE_MODE_CH1_CH2_CTL_MASK                      0x7
++#define UL_VOICE_MODE_CH1_CH2_CTL_MASK_SFT                  (0x7 << 17)
++#define DMIC_LOW_POWER_MODE_CTL_SFT                         14
++#define DMIC_LOW_POWER_MODE_CTL_MASK                        0x3
++#define DMIC_LOW_POWER_MODE_CTL_MASK_SFT                    (0x3 << 14)
++#define DMIC_48K_SEL_CTL_SFT                                13
++#define DMIC_48K_SEL_CTL_MASK                               0x1
++#define DMIC_48K_SEL_CTL_MASK_SFT                           (0x1 << 13)
++#define UL_DISABLE_HW_CG_CTL_SFT                            12
++#define UL_DISABLE_HW_CG_CTL_MASK                           0x1
++#define UL_DISABLE_HW_CG_CTL_MASK_SFT                       (0x1 << 12)
++#define UL_IIR_ON_TMP_CTL_SFT                               10
++#define UL_IIR_ON_TMP_CTL_MASK                              0x1
++#define UL_IIR_ON_TMP_CTL_MASK_SFT                          (0x1 << 10)
++#define UL_IIRMODE_CTL_SFT                                  7
++#define UL_IIRMODE_CTL_MASK                                 0x7
++#define UL_IIRMODE_CTL_MASK_SFT                             (0x7 << 7)
++#define DIGMIC_3P25M_1P625M_SEL_CTL_SFT                     5
++#define DIGMIC_3P25M_1P625M_SEL_CTL_MASK                    0x1
++#define DIGMIC_3P25M_1P625M_SEL_CTL_MASK_SFT                (0x1 << 5)
++#define AGC_260K_SEL_CH2_CTL_SFT                            4
++#define AGC_260K_SEL_CH2_CTL_MASK                           0x1
++#define AGC_260K_SEL_CH2_CTL_MASK_SFT                       (0x1 << 4)
++#define AGC_260K_SEL_CH1_CTL_SFT                            3
++#define AGC_260K_SEL_CH1_CTL_MASK                           0x1
++#define AGC_260K_SEL_CH1_CTL_MASK_SFT                       (0x1 << 3)
++#define UL_LOOP_BACK_MODE_CTL_SFT                           2
++#define UL_LOOP_BACK_MODE_CTL_MASK                          0x1
++#define UL_LOOP_BACK_MODE_CTL_MASK_SFT                      (0x1 << 2)
++#define UL_SDM_3_LEVEL_CTL_SFT                              1
++#define UL_SDM_3_LEVEL_CTL_MASK                             0x1
++#define UL_SDM_3_LEVEL_CTL_MASK_SFT                         (0x1 << 1)
++#define UL_SRC_ON_TMP_CTL_SFT                               0
++#define UL_SRC_ON_TMP_CTL_MASK                              0x1
++#define UL_SRC_ON_TMP_CTL_MASK_SFT                          (0x1 << 0)
++
++/* AFE_ADDA_UL_SRC_CON1 */
++#define C_SDM_RESET_CTL_SFT                                 31
++#define C_SDM_RESET_CTL_MASK                                0x1
++#define C_SDM_RESET_CTL_MASK_SFT                            (0x1 << 31)
++#define ADITHON_CTL_SFT                                     30
++#define ADITHON_CTL_MASK                                    0x1
++#define ADITHON_CTL_MASK_SFT                                (0x1 << 30)
++#define ADITHVAL_CTL_SFT                                    28
++#define ADITHVAL_CTL_MASK                                   0x3
++#define ADITHVAL_CTL_MASK_SFT                               (0x3 << 28)
++#define C_DAC_EN_CTL_SFT                                    27
++#define C_DAC_EN_CTL_MASK                                   0x1
++#define C_DAC_EN_CTL_MASK_SFT                               (0x1 << 27)
++#define C_MUTE_SW_CTL_SFT                                   26
++#define C_MUTE_SW_CTL_MASK                                  0x1
++#define C_MUTE_SW_CTL_MASK_SFT                              (0x1 << 26)
++#define ASDM_SRC_SEL_CTL_SFT                                25
++#define ASDM_SRC_SEL_CTL_MASK                               0x1
++#define ASDM_SRC_SEL_CTL_MASK_SFT                           (0x1 << 25)
++#define C_AMP_DIV_CH2_CTL_SFT                               21
++#define C_AMP_DIV_CH2_CTL_MASK                              0x7
++#define C_AMP_DIV_CH2_CTL_MASK_SFT                          (0x7 << 21)
++#define C_FREQ_DIV_CH2_CTL_SFT                              16
++#define C_FREQ_DIV_CH2_CTL_MASK                             0x1f
++#define C_FREQ_DIV_CH2_CTL_MASK_SFT                         (0x1f << 16)
++#define C_SINE_MODE_CH2_CTL_SFT                             12
++#define C_SINE_MODE_CH2_CTL_MASK                            0xf
++#define C_SINE_MODE_CH2_CTL_MASK_SFT                        (0xf << 12)
++#define C_AMP_DIV_CH1_CTL_SFT                               9
++#define C_AMP_DIV_CH1_CTL_MASK                              0x7
++#define C_AMP_DIV_CH1_CTL_MASK_SFT                          (0x7 << 9)
++#define C_FREQ_DIV_CH1_CTL_SFT                              4
++#define C_FREQ_DIV_CH1_CTL_MASK                             0x1f
++#define C_FREQ_DIV_CH1_CTL_MASK_SFT                         (0x1f << 4)
++#define C_SINE_MODE_CH1_CTL_SFT                             0
++#define C_SINE_MODE_CH1_CTL_MASK                            0xf
++#define C_SINE_MODE_CH1_CTL_MASK_SFT                        (0xf << 0)
++
++/* AFE_ADDA_TOP_CON0 */
++#define C_LOOP_BACK_MODE_CTL_SFT                            12
++#define C_LOOP_BACK_MODE_CTL_MASK                           0xf
++#define C_LOOP_BACK_MODE_CTL_MASK_SFT                       (0xf << 12)
++#define C_EXT_ADC_CTL_SFT                                   0
++#define C_EXT_ADC_CTL_MASK                                  0x1
++#define C_EXT_ADC_CTL_MASK_SFT                              (0x1 << 0)
++
++/* AFE_ADDA_UL_DL_CON0 */
++#define AFE_UL_DL_CON0_RESERVED_SFT                         1
++#define AFE_UL_DL_CON0_RESERVED_MASK                        0x3fff
++#define AFE_UL_DL_CON0_RESERVED_MASK_SFT                    (0x3fff << 1)
++#define ADDA_AFE_ON_SFT                                     0
++#define ADDA_AFE_ON_MASK                                    0x1
++#define ADDA_AFE_ON_MASK_SFT                                (0x1 << 0)
++
++/* AFE_IRQ_MCU_CON */
++#define IRQ7_MCU_MODE_SFT                                   24
++#define IRQ7_MCU_MODE_MASK                                  0xf
++#define IRQ7_MCU_MODE_MASK_SFT                              (0xf << 24)
++#define IRQ4_MCU_MODE_SFT                                   20
++#define IRQ4_MCU_MODE_MASK                                  0xf
++#define IRQ4_MCU_MODE_MASK_SFT                              (0xf << 20)
++#define IRQ3_MCU_MODE_SFT                                   16
++#define IRQ3_MCU_MODE_MASK                                  0xf
++#define IRQ3_MCU_MODE_MASK_SFT                              (0xf << 16)
++#define IRQ7_MCU_ON_SFT                                     14
++#define IRQ7_MCU_ON_MASK                                    0x1
++#define IRQ7_MCU_ON_MASK_SFT                                (0x1 << 14)
++#define IRQ5_MCU_ON_SFT                                     12
++#define IRQ5_MCU_ON_MASK                                    0x1
++#define IRQ5_MCU_ON_MASK_SFT                                (0x1 << 12)
++#define IRQ2_MCU_MODE_SFT                                   8
++#define IRQ2_MCU_MODE_MASK                                  0xf
++#define IRQ2_MCU_MODE_MASK_SFT                              (0xf << 8)
++#define IRQ1_MCU_MODE_SFT                                   4
++#define IRQ1_MCU_MODE_MASK                                  0xf
++#define IRQ1_MCU_MODE_MASK_SFT                              (0xf << 4)
++#define IRQ4_MCU_ON_SFT                                     3
++#define IRQ4_MCU_ON_MASK                                    0x1
++#define IRQ4_MCU_ON_MASK_SFT                                (0x1 << 3)
++#define IRQ3_MCU_ON_SFT                                     2
++#define IRQ3_MCU_ON_MASK                                    0x1
++#define IRQ3_MCU_ON_MASK_SFT                                (0x1 << 2)
++#define IRQ2_MCU_ON_SFT                                     1
++#define IRQ2_MCU_ON_MASK                                    0x1
++#define IRQ2_MCU_ON_MASK_SFT                                (0x1 << 1)
++#define IRQ1_MCU_ON_SFT                                     0
++#define IRQ1_MCU_ON_MASK                                    0x1
++#define IRQ1_MCU_ON_MASK_SFT                                (0x1 << 0)
++
++/* AFE_IRQ_MCU_EN */
++#define AFE_IRQ_CM4_EN_SFT                                  16
++#define AFE_IRQ_CM4_EN_MASK                                 0x7f
++#define AFE_IRQ_CM4_EN_MASK_SFT                             (0x7f << 16)
++#define AFE_IRQ_MD32_EN_SFT                                 8
++#define AFE_IRQ_MD32_EN_MASK                                0x7f
++#define AFE_IRQ_MD32_EN_MASK_SFT                            (0x7f << 8)
++#define AFE_IRQ_MCU_EN_SFT                                  0
++#define AFE_IRQ_MCU_EN_MASK                                 0x7f
++#define AFE_IRQ_MCU_EN_MASK_SFT                             (0x7f << 0)
++
++/* AFE_IRQ_MCU_CLR */
++#define IRQ7_MCU_CLR_SFT                                    6
++#define IRQ7_MCU_CLR_MASK                                   0x1
++#define IRQ7_MCU_CLR_MASK_SFT                               (0x1 << 6)
++#define IRQ5_MCU_CLR_SFT                                    4
++#define IRQ5_MCU_CLR_MASK                                   0x1
++#define IRQ5_MCU_CLR_MASK_SFT                               (0x1 << 4)
++#define IRQ4_MCU_CLR_SFT                                    3
++#define IRQ4_MCU_CLR_MASK                                   0x1
++#define IRQ4_MCU_CLR_MASK_SFT                               (0x1 << 3)
++#define IRQ3_MCU_CLR_SFT                                    2
++#define IRQ3_MCU_CLR_MASK                                   0x1
++#define IRQ3_MCU_CLR_MASK_SFT                               (0x1 << 2)
++#define IRQ2_MCU_CLR_SFT                                    1
++#define IRQ2_MCU_CLR_MASK                                   0x1
++#define IRQ2_MCU_CLR_MASK_SFT                               (0x1 << 1)
++#define IRQ1_MCU_CLR_SFT                                    0
++#define IRQ1_MCU_CLR_MASK                                   0x1
++#define IRQ1_MCU_CLR_MASK_SFT                               (0x1 << 0)
++
++/* AFE_IRQ_MCU_CNT1 */
++#define AFE_IRQ_MCU_CNT1_SFT                                0
++#define AFE_IRQ_MCU_CNT1_MASK                               0x3ffff
++#define AFE_IRQ_MCU_CNT1_MASK_SFT                           (0x3ffff << 0)
++
++/* AFE_IRQ_MCU_CNT2 */
++#define AFE_IRQ_MCU_CNT2_SFT                                0
++#define AFE_IRQ_MCU_CNT2_MASK                               0x3ffff
++#define AFE_IRQ_MCU_CNT2_MASK_SFT                           (0x3ffff << 0)
++
++/* AFE_IRQ_MCU_CNT3 */
++#define AFE_IRQ_MCU_CNT3_SFT                                0
++#define AFE_IRQ_MCU_CNT3_MASK                               0x3ffff
++#define AFE_IRQ_MCU_CNT3_MASK_SFT                           (0x3ffff << 0)
++
++/* AFE_IRQ_MCU_CNT4 */
++#define AFE_IRQ_MCU_CNT4_SFT                                0
++#define AFE_IRQ_MCU_CNT4_MASK                               0x3ffff
++#define AFE_IRQ_MCU_CNT4_MASK_SFT                           (0x3ffff << 0)
++
++/* AFE_IRQ_MCU_CNT5 */
++#define AFE_IRQ_MCU_CNT5_SFT                                0
++#define AFE_IRQ_MCU_CNT5_MASK                               0x3ffff
++#define AFE_IRQ_MCU_CNT5_MASK_SFT                           (0x3ffff << 0)
++
++/* AFE_IRQ_MCU_CNT7 */
++#define AFE_IRQ_MCU_CNT7_SFT                                0
++#define AFE_IRQ_MCU_CNT7_MASK                               0x3ffff
++#define AFE_IRQ_MCU_CNT7_MASK_SFT                           (0x3ffff << 0)
++
++/* AFE_MEMIF_MSB */
++#define CPU_COMPACT_MODE_SFT                                23
++#define CPU_COMPACT_MODE_MASK                               0x1
++#define CPU_COMPACT_MODE_MASK_SFT                           (0x1 << 23)
++#define CPU_HD_ALIGN_SFT                                    22
++#define CPU_HD_ALIGN_MASK                                   0x1
++#define CPU_HD_ALIGN_MASK_SFT                               (0x1 << 22)
++
++/* AFE_MEMIF_HD_MODE */
++#define HDMI_HD_SFT                                         20
++#define HDMI_HD_MASK                                        0x3
++#define HDMI_HD_MASK_SFT                                    (0x3 << 20)
++#define MOD_DAI_HD_SFT                                      18
++#define MOD_DAI_HD_MASK                                     0x3
++#define MOD_DAI_HD_MASK_SFT                                 (0x3 << 18)
++#define DAI_HD_SFT                                          16
++#define DAI_HD_MASK                                         0x3
++#define DAI_HD_MASK_SFT                                     (0x3 << 16)
++#define VUL_DATA2_HD_SFT                                    12
++#define VUL_DATA2_HD_MASK                                   0x3
++#define VUL_DATA2_HD_MASK_SFT                               (0x3 << 12)
++#define VUL_HD_SFT                                          10
++#define VUL_HD_MASK                                         0x3
++#define VUL_HD_MASK_SFT                                     (0x3 << 10)
++#define AWB_HD_SFT                                          8
++#define AWB_HD_MASK                                         0x3
++#define AWB_HD_MASK_SFT                                     (0x3 << 8)
++#define DL3_HD_SFT                                          6
++#define DL3_HD_MASK                                         0x3
++#define DL3_HD_MASK_SFT                                     (0x3 << 6)
++#define DL2_HD_SFT                                          4
++#define DL2_HD_MASK                                         0x3
++#define DL2_HD_MASK_SFT                                     (0x3 << 4)
++#define DL1_DATA2_HD_SFT                                    2
++#define DL1_DATA2_HD_MASK                                   0x3
++#define DL1_DATA2_HD_MASK_SFT                               (0x3 << 2)
++#define DL1_HD_SFT                                          0
++#define DL1_HD_MASK                                         0x3
++#define DL1_HD_MASK_SFT                                     (0x3 << 0)
++
++/* AFE_MEMIF_HDALIGN */
++#define HDMI_NORMAL_MODE_SFT                                26
++#define HDMI_NORMAL_MODE_MASK                               0x1
++#define HDMI_NORMAL_MODE_MASK_SFT                           (0x1 << 26)
++#define MOD_DAI_NORMAL_MODE_SFT                             25
++#define MOD_DAI_NORMAL_MODE_MASK                            0x1
++#define MOD_DAI_NORMAL_MODE_MASK_SFT                        (0x1 << 25)
++#define DAI_NORMAL_MODE_SFT                                 24
++#define DAI_NORMAL_MODE_MASK                                0x1
++#define DAI_NORMAL_MODE_MASK_SFT                            (0x1 << 24)
++#define VUL_DATA2_NORMAL_MODE_SFT                           22
++#define VUL_DATA2_NORMAL_MODE_MASK                          0x1
++#define VUL_DATA2_NORMAL_MODE_MASK_SFT                      (0x1 << 22)
++#define VUL_NORMAL_MODE_SFT                                 21
++#define VUL_NORMAL_MODE_MASK                                0x1
++#define VUL_NORMAL_MODE_MASK_SFT                            (0x1 << 21)
++#define AWB_NORMAL_MODE_SFT                                 20
++#define AWB_NORMAL_MODE_MASK                                0x1
++#define AWB_NORMAL_MODE_MASK_SFT                            (0x1 << 20)
++#define DL3_NORMAL_MODE_SFT                                 19
++#define DL3_NORMAL_MODE_MASK                                0x1
++#define DL3_NORMAL_MODE_MASK_SFT                            (0x1 << 19)
++#define DL2_NORMAL_MODE_SFT                                 18
++#define DL2_NORMAL_MODE_MASK                                0x1
++#define DL2_NORMAL_MODE_MASK_SFT                            (0x1 << 18)
++#define DL1_DATA2_NORMAL_MODE_SFT                           17
++#define DL1_DATA2_NORMAL_MODE_MASK                          0x1
++#define DL1_DATA2_NORMAL_MODE_MASK_SFT                      (0x1 << 17)
++#define DL1_NORMAL_MODE_SFT                                 16
++#define DL1_NORMAL_MODE_MASK                                0x1
++#define DL1_NORMAL_MODE_MASK_SFT                            (0x1 << 16)
++#define HDMI_HD_ALIGN_SFT                                   10
++#define HDMI_HD_ALIGN_MASK                                  0x1
++#define HDMI_HD_ALIGN_MASK_SFT                              (0x1 << 10)
++#define MOD_DAI_HD_ALIGN_SFT                                9
++#define MOD_DAI_HD_ALIGN_MASK                               0x1
++#define MOD_DAI_HD_ALIGN_MASK_SFT                           (0x1 << 9)
++#define DAI_ALIGN_SFT                                       8
++#define DAI_ALIGN_MASK                                      0x1
++#define DAI_ALIGN_MASK_SFT                                  (0x1 << 8)
++#define VUL2_HD_ALIGN_SFT                                   7
++#define VUL2_HD_ALIGN_MASK                                  0x1
++#define VUL2_HD_ALIGN_MASK_SFT                              (0x1 << 7)
++#define VUL_DATA2_HD_ALIGN_SFT                              6
++#define VUL_DATA2_HD_ALIGN_MASK                             0x1
++#define VUL_DATA2_HD_ALIGN_MASK_SFT                         (0x1 << 6)
++#define VUL_HD_ALIGN_SFT                                    5
++#define VUL_HD_ALIGN_MASK                                   0x1
++#define VUL_HD_ALIGN_MASK_SFT                               (0x1 << 5)
++#define AWB_HD_ALIGN_SFT                                    4
++#define AWB_HD_ALIGN_MASK                                   0x1
++#define AWB_HD_ALIGN_MASK_SFT                               (0x1 << 4)
++#define DL3_HD_ALIGN_SFT                                    3
++#define DL3_HD_ALIGN_MASK                                   0x1
++#define DL3_HD_ALIGN_MASK_SFT                               (0x1 << 3)
++#define DL2_HD_ALIGN_SFT                                    2
++#define DL2_HD_ALIGN_MASK                                   0x1
++#define DL2_HD_ALIGN_MASK_SFT                               (0x1 << 2)
++#define DL1_DATA2_HD_ALIGN_SFT                              1
++#define DL1_DATA2_HD_ALIGN_MASK                             0x1
++#define DL1_DATA2_HD_ALIGN_MASK_SFT                         (0x1 << 1)
++#define DL1_HD_ALIGN_SFT                                    0
++#define DL1_HD_ALIGN_MASK                                   0x1
++#define DL1_HD_ALIGN_MASK_SFT                               (0x1 << 0)
++
++/* PCM_INTF_CON1 */
++#define PCM_FIX_VALUE_SEL_SFT                               31
++#define PCM_FIX_VALUE_SEL_MASK                              0x1
++#define PCM_FIX_VALUE_SEL_MASK_SFT                          (0x1 << 31)
++#define PCM_BUFFER_LOOPBACK_SFT                             30
++#define PCM_BUFFER_LOOPBACK_MASK                            0x1
++#define PCM_BUFFER_LOOPBACK_MASK_SFT                        (0x1 << 30)
++#define PCM_PARALLEL_LOOPBACK_SFT                           29
++#define PCM_PARALLEL_LOOPBACK_MASK                          0x1
++#define PCM_PARALLEL_LOOPBACK_MASK_SFT                      (0x1 << 29)
++#define PCM_SERIAL_LOOPBACK_SFT                             28
++#define PCM_SERIAL_LOOPBACK_MASK                            0x1
++#define PCM_SERIAL_LOOPBACK_MASK_SFT                        (0x1 << 28)
++#define PCM_DAI_PCM_LOOPBACK_SFT                            27
++#define PCM_DAI_PCM_LOOPBACK_MASK                           0x1
++#define PCM_DAI_PCM_LOOPBACK_MASK_SFT                       (0x1 << 27)
++#define PCM_I2S_PCM_LOOPBACK_SFT                            26
++#define PCM_I2S_PCM_LOOPBACK_MASK                           0x1
++#define PCM_I2S_PCM_LOOPBACK_MASK_SFT                       (0x1 << 26)
++#define PCM_SYNC_DELSEL_SFT                                 25
++#define PCM_SYNC_DELSEL_MASK                                0x1
++#define PCM_SYNC_DELSEL_MASK_SFT                            (0x1 << 25)
++#define PCM_TX_LR_SWAP_SFT                                  24
++#define PCM_TX_LR_SWAP_MASK                                 0x1
++#define PCM_TX_LR_SWAP_MASK_SFT                             (0x1 << 24)
++#define PCM_SYNC_OUT_INV_SFT                                23
++#define PCM_SYNC_OUT_INV_MASK                               0x1
++#define PCM_SYNC_OUT_INV_MASK_SFT                           (0x1 << 23)
++#define PCM_BCLK_OUT_INV_SFT                                22
++#define PCM_BCLK_OUT_INV_MASK                               0x1
++#define PCM_BCLK_OUT_INV_MASK_SFT                           (0x1 << 22)
++#define PCM_SYNC_IN_INV_SFT                                 21
++#define PCM_SYNC_IN_INV_MASK                                0x1
++#define PCM_SYNC_IN_INV_MASK_SFT                            (0x1 << 21)
++#define PCM_BCLK_IN_INV_SFT                                 20
++#define PCM_BCLK_IN_INV_MASK                                0x1
++#define PCM_BCLK_IN_INV_MASK_SFT                            (0x1 << 20)
++#define PCM_TX_LCH_RPT_SFT                                  19
++#define PCM_TX_LCH_RPT_MASK                                 0x1
++#define PCM_TX_LCH_RPT_MASK_SFT                             (0x1 << 19)
++#define PCM_VBT_16K_MODE_SFT                                18
++#define PCM_VBT_16K_MODE_MASK                               0x1
++#define PCM_VBT_16K_MODE_MASK_SFT                           (0x1 << 18)
++#define PCM_EXT_MODEM_SFT                                   17
++#define PCM_EXT_MODEM_MASK                                  0x1
++#define PCM_EXT_MODEM_MASK_SFT                              (0x1 << 17)
++#define PCM_24BIT_SFT                                       16
++#define PCM_24BIT_MASK                                      0x1
++#define PCM_24BIT_MASK_SFT                                  (0x1 << 16)
++#define PCM_WLEN_SFT                                        14
++#define PCM_WLEN_MASK                                       0x3
++#define PCM_WLEN_MASK_SFT                                   (0x3 << 14)
++#define PCM_SYNC_LENGTH_SFT                                 9
++#define PCM_SYNC_LENGTH_MASK                                0x1f
++#define PCM_SYNC_LENGTH_MASK_SFT                            (0x1f << 9)
++#define PCM_SYNC_TYPE_SFT                                   8
++#define PCM_SYNC_TYPE_MASK                                  0x1
++#define PCM_SYNC_TYPE_MASK_SFT                              (0x1 << 8)
++#define PCM_BT_MODE_SFT                                     7
++#define PCM_BT_MODE_MASK                                    0x1
++#define PCM_BT_MODE_MASK_SFT                                (0x1 << 7)
++#define PCM_BYP_ASRC_SFT                                    6
++#define PCM_BYP_ASRC_MASK                                   0x1
++#define PCM_BYP_ASRC_MASK_SFT                               (0x1 << 6)
++#define PCM_SLAVE_SFT                                       5
++#define PCM_SLAVE_MASK                                      0x1
++#define PCM_SLAVE_MASK_SFT                                  (0x1 << 5)
++#define PCM_MODE_SFT                                        3
++#define PCM_MODE_MASK                                       0x3
++#define PCM_MODE_MASK_SFT                                   (0x3 << 3)
++#define PCM_FMT_SFT                                         1
++#define PCM_FMT_MASK                                        0x3
++#define PCM_FMT_MASK_SFT                                    (0x3 << 1)
++#define PCM_EN_SFT                                          0
++#define PCM_EN_MASK                                         0x1
++#define PCM_EN_MASK_SFT                                     (0x1 << 0)
++
++/* PCM_INTF_CON2 */
++#define PCM1_TX_FIFO_OV_SFT                                 31
++#define PCM1_TX_FIFO_OV_MASK                                0x1
++#define PCM1_TX_FIFO_OV_MASK_SFT                            (0x1 << 31)
++#define PCM1_RX_FIFO_OV_SFT                                 30
++#define PCM1_RX_FIFO_OV_MASK                                0x1
++#define PCM1_RX_FIFO_OV_MASK_SFT                            (0x1 << 30)
++#define PCM2_TX_FIFO_OV_SFT                                 29
++#define PCM2_TX_FIFO_OV_MASK                                0x1
++#define PCM2_TX_FIFO_OV_MASK_SFT                            (0x1 << 29)
++#define PCM2_RX_FIFO_OV_SFT                                 28
++#define PCM2_RX_FIFO_OV_MASK                                0x1
++#define PCM2_RX_FIFO_OV_MASK_SFT                            (0x1 << 28)
++#define PCM1_SYNC_GLITCH_SFT                                27
++#define PCM1_SYNC_GLITCH_MASK                               0x1
++#define PCM1_SYNC_GLITCH_MASK_SFT                           (0x1 << 27)
++#define PCM2_SYNC_GLITCH_SFT                                26
++#define PCM2_SYNC_GLITCH_MASK                               0x1
++#define PCM2_SYNC_GLITCH_MASK_SFT                           (0x1 << 26)
++#define PCM1_PCM2_LOOPBACK_SFT                              15
++#define PCM1_PCM2_LOOPBACK_MASK                             0x1
++#define PCM1_PCM2_LOOPBACK_MASK_SFT                         (0x1 << 15)
++#define DAI_PCM_LOOPBACK_CH_SFT                             13
++#define DAI_PCM_LOOPBACK_CH_MASK                            0x1
++#define DAI_PCM_LOOPBACK_CH_MASK_SFT                        (0x1 << 13)
++#define I2S_PCM_LOOPBACK_CH_SFT                             12
++#define I2S_PCM_LOOPBACK_CH_MASK                            0x1
++#define I2S_PCM_LOOPBACK_CH_MASK_SFT                        (0x1 << 12)
++#define PCM_USE_MD3_SFT                                     8
++#define PCM_USE_MD3_MASK                                    0x1
++#define PCM_USE_MD3_MASK_SFT                                (0x1 << 8)
++#define TX_FIX_VALUE_SFT                                    0
++#define TX_FIX_VALUE_MASK                                   0xff
++#define TX_FIX_VALUE_MASK_SFT                               (0xff << 0)
++
++/* PCM2_INTF_CON */
++#define PCM2_TX_FIX_VALUE_SFT                                24
++#define PCM2_TX_FIX_VALUE_MASK                               0xff
++#define PCM2_TX_FIX_VALUE_MASK_SFT                           (0xff << 24)
++#define PCM2_FIX_VALUE_SEL_SFT                               23
++#define PCM2_FIX_VALUE_SEL_MASK                              0x1
++#define PCM2_FIX_VALUE_SEL_MASK_SFT                          (0x1 << 23)
++#define PCM2_BUFFER_LOOPBACK_SFT                             22
++#define PCM2_BUFFER_LOOPBACK_MASK                            0x1
++#define PCM2_BUFFER_LOOPBACK_MASK_SFT                        (0x1 << 22)
++#define PCM2_PARALLEL_LOOPBACK_SFT                           21
++#define PCM2_PARALLEL_LOOPBACK_MASK                          0x1
++#define PCM2_PARALLEL_LOOPBACK_MASK_SFT                      (0x1 << 21)
++#define PCM2_SERIAL_LOOPBACK_SFT                             20
++#define PCM2_SERIAL_LOOPBACK_MASK                            0x1
++#define PCM2_SERIAL_LOOPBACK_MASK_SFT                        (0x1 << 20)
++#define PCM2_DAI_PCM_LOOPBACK_SFT                            19
++#define PCM2_DAI_PCM_LOOPBACK_MASK                           0x1
++#define PCM2_DAI_PCM_LOOPBACK_MASK_SFT                       (0x1 << 19)
++#define PCM2_I2S_PCM_LOOPBACK_SFT                            18
++#define PCM2_I2S_PCM_LOOPBACK_MASK                           0x1
++#define PCM2_I2S_PCM_LOOPBACK_MASK_SFT                       (0x1 << 18)
++#define PCM2_SYNC_DELSEL_SFT                                 17
++#define PCM2_SYNC_DELSEL_MASK                                0x1
++#define PCM2_SYNC_DELSEL_MASK_SFT                            (0x1 << 17)
++#define PCM2_TX_LR_SWAP_SFT                                  16
++#define PCM2_TX_LR_SWAP_MASK                                 0x1
++#define PCM2_TX_LR_SWAP_MASK_SFT                             (0x1 << 16)
++#define PCM2_SYNC_IN_INV_SFT                                 15
++#define PCM2_SYNC_IN_INV_MASK                                0x1
++#define PCM2_SYNC_IN_INV_MASK_SFT                            (0x1 << 15)
++#define PCM2_BCLK_IN_INV_SFT                                 14
++#define PCM2_BCLK_IN_INV_MASK                                0x1
++#define PCM2_BCLK_IN_INV_MASK_SFT                            (0x1 << 14)
++#define PCM2_TX_LCH_RPT_SFT                                  13
++#define PCM2_TX_LCH_RPT_MASK                                 0x1
++#define PCM2_TX_LCH_RPT_MASK_SFT                             (0x1 << 13)
++#define PCM2_VBT_16K_MODE_SFT                                12
++#define PCM2_VBT_16K_MODE_MASK                               0x1
++#define PCM2_VBT_16K_MODE_MASK_SFT                           (0x1 << 12)
++#define PCM2_LOOPBACK_CH_SEL_SFT                             10
++#define PCM2_LOOPBACK_CH_SEL_MASK                            0x3
++#define PCM2_LOOPBACK_CH_SEL_MASK_SFT                        (0x3 << 10)
++#define PCM2_TX2_BT_MODE_SFT                                 8
++#define PCM2_TX2_BT_MODE_MASK                                0x1
++#define PCM2_TX2_BT_MODE_MASK_SFT                            (0x1 << 8)
++#define PCM2_BT_MODE_SFT                                     7
++#define PCM2_BT_MODE_MASK                                    0x1
++#define PCM2_BT_MODE_MASK_SFT                                (0x1 << 7)
++#define PCM2_AFIFO_SFT                                       6
++#define PCM2_AFIFO_MASK                                      0x1
++#define PCM2_AFIFO_MASK_SFT                                  (0x1 << 6)
++#define PCM2_WLEN_SFT                                        5
++#define PCM2_WLEN_MASK                                       0x1
++#define PCM2_WLEN_MASK_SFT                                   (0x1 << 5)
++#define PCM2_MODE_SFT                                        3
++#define PCM2_MODE_MASK                                       0x3
++#define PCM2_MODE_MASK_SFT                                   (0x3 << 3)
++#define PCM2_FMT_SFT                                         1
++#define PCM2_FMT_MASK                                        0x3
++#define PCM2_FMT_MASK_SFT                                    (0x3 << 1)
++#define PCM2_EN_SFT                                          0
++#define PCM2_EN_MASK                                         0x1
++#define PCM2_EN_MASK_SFT                                     (0x1 << 0)
++#endif
+diff --git a/sound/soc/soc-core.c b/sound/soc/soc-core.c
+index feecf3e4e..4953a6c94 100644
+--- a/sound/soc/soc-core.c
++++ b/sound/soc/soc-core.c
+@@ -1030,7 +1030,8 @@ static int soc_dai_link_sanity_check(struct snd_soc_card *card,
+ 	return -EINVAL;
+ 
+ component_not_found:
+-	dev_dbg(card->dev, "ASoC: Component %s not found for link %s\n", dlc->name, link->name);
++	dev_info(card->dev, "ASoC: Component %s (%pOF) not found for link %s\n",
++		 dlc->name ?: "(null)", dlc->of_node, link->name);
+ 	return -EPROBE_DEFER;
+ 
+ dai_empty:

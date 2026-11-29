@@ -357,7 +357,7 @@
 						};
 					};
 
-					sound {
+					mt6357_codec: sound {
 						compatible = "mediatek,mt6357-sound";
 					};
 				};
@@ -392,5 +392,54 @@
 	fragment@9 {
 		target = <&i2c5>;
 		__overlay__ { status = "disabled"; };
+	};
+
+	/*
+	 * Audio: the MT6739 AFE uses the MT6797/MT6757 register layout.
+	 * The top-level audio muxes live in CLK_CFG_4 (offset 0x80), the
+	 * audio-block gates in the AFE window, and the infra audio gates in
+	 * INFRACFG_AO.
+	 */
+	fragment@10 {
+		target = <&topckgen>;
+		__overlay__ {
+			compatible = "mediatek,mt6739-topckgen-audio";
+		};
+	};
+
+	fragment@11 {
+		target = <&audio>;
+		__overlay__ {
+			compatible = "mediatek,mt6739-audio-clk";
+		};
+	};
+
+	fragment@12 {
+		target = <&audgpio>;
+		__overlay__ {
+			compatible = "mediatek,mt6739-audio";
+			clocks = <&topckgen 0>, <&topckgen 1>, <&topckgen 2>,
+				 <&topckgen 6>, <&topckgen 7>,
+				 <&infracfg_ao 3>, <&infracfg_ao 4>,
+				 <&audio 0>, <&audio 1>,
+				 <&audio 2>, <&audio 3>;
+			clock-names = "top_clk26m_clk", "top_sys_pll1_d4",
+				      "top_sys_pll3_d4", "top_mux_audio",
+				      "top_mux_aud_intbus",
+				      "infra_sys_audio_clk", "mtkaif_26m_clk",
+				      "aud_afe_clk", "aud_adc_clk",
+				      "aud_dac_clk", "aud_dac_predis_clk";
+		};
+	};
+
+	fragment@13 {
+		target-path = "/";
+		__overlay__ {
+			sound {
+				compatible = "mediatek,mt6739-mt6357-sound";
+				mediatek,platform = <&audgpio>;
+				mediatek,audio-codec = <&mt6357_codec>;
+			};
+		};
 	};
 };
