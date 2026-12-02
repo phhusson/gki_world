@@ -106,10 +106,20 @@ yet.  A plane check that tried to enforce this was removed again: it rejected
 the fbdev's initial atomic commit, so the driver never programmed the DMA and
 the panel kept scanning LK's splash buffer (garbage once that memory was
 reused).
-The hardware's second DMA pipe (`DMA_S`) is not an overlay scanout pipe; the
-only general compositor is the PPP blit engine (scaling, rotation, alpha,
-CSC, dither, gamma), which writes to a memory destination.  There is no
-hardware composer: userspace has to compose all layers into a single
+The hardware's second DMA pipe (`DMA_S`) has a full source descriptor
+(format, position, size, stride), but it is the secondary-display pipe, not
+an overlay on the primary DSI path: the vendor display code allocates
+`DMA_P` (capability `ALL`) for the panel, leaves `DMA_S` (capability
+`DITHER`) for a second interface, and the MDP3 has separate primary/
+secondary vsync/start/status blocks.  The DSI-video block itself has no
+blend/mixer register; only the `DMA_P` cursor blend and the PPP blit engine
+can blend.  A direct 32-bit read of `DMA_S` at `0x1aA0000` with the
+primary-only clock setup wedged the AXI bus and reset the SoC, so do not
+touch that block until the secondary-display clocks/power are enabled.
+
+The only general compositor is the PPP blit engine (scaling, rotation,
+alpha, CSC, dither, gamma), which writes to a memory destination.  There is
+no hardware composer: userspace has to compose all layers into a single
 full-screen buffer, or use the PPP through a separate blit path that is not
 wired into DRM.
 
