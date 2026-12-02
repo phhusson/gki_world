@@ -4,6 +4,8 @@
  *
  *   gkiw-i2c <bus> <addr> <reg> [len]
  *   gkiw-i2c <bus> <addr> w <reg> <value>
+ *   gkiw-i2c <bus> <addr> raw <byte> [byte...]
+ *   gkiw-i2c <bus> <addr> r16 <reg> [len]    (16-bit register read)
  *   gkiw-i2c <bus> <addr> s <reg>          (SMBus word read)
  *   gkiw-i2c <bus> <addr> sw <reg> <value> (SMBus word write)
  *
@@ -81,6 +83,54 @@ int main(int argc, char **argv)
 		printf("write %#x=%#x: %d (%s)\n", reg, buf[1], n,
 		       n < 0 ? strerror(errno) : "ok");
 		return n < 0 ? 1 : 0;
+	}
+
+	if (!strcmp(argv[3], "raw")) {
+		struct i2c_msg msg = { .addr = addr, .flags = 0, .buf = buf };
+		int i, count = argc - 4;
+
+		if (count < 1 || count > (int)sizeof(buf)) {
+			fprintf(stderr, "bad raw length %d\n", count);
+			return 1;
+		}
+		for (i = 0; i < count; i++)
+			buf[i] = strtol(argv[4 + i], NULL, 0);
+		msg.len = count;
+		n = ioctl(fd, I2C_RDWR, &(struct i2c_rdwr_ioctl_data){
+			.msgs = &msg, .nmsgs = 1 });
+		printf("raw write (%d bytes): %d (%s)\n", count, n,
+		       n < 0 ? strerror(errno) : "ok");
+		return n < 0 ? 1 : 0;
+	}
+
+	if (!strcmp(argv[3], "r16")) {
+		unsigned char rbuf[64];
+		struct i2c_msg msgs[2];
+
+		reg = strtol(argv[4], NULL, 0);
+		len = argc > 5 ? atoi(argv[5]) : 1;
+		if (len < 1 || len > (int)sizeof(rbuf)) {
+			fprintf(stderr, "bad length %d\n", len);
+			return 1;
+		}
+		buf[0] = (reg >> 8) & 0xff;
+		buf[1] = reg & 0xff;
+		msgs[0] = (struct i2c_msg){ .addr = addr, .flags = 0,
+					    .len = 2, .buf = buf };
+		msgs[1] = (struct i2c_msg){ .addr = addr, .flags = I2C_M_RD,
+					    .len = len, .buf = rbuf };
+		n = ioctl(fd, I2C_RDWR, &(struct i2c_rdwr_ioctl_data){
+			.msgs = msgs, .nmsgs = 2 });
+		if (n < 0) {
+			fprintf(stderr, "r16 %#06x: %s\n", reg,
+				strerror(errno));
+			return 1;
+		}
+		printf("%#06x:", reg);
+		for (i = 0; i < len; i++)
+			printf(" %02x", rbuf[i]);
+		printf("\n");
+		return 0;
 	}
 
 	reg = strtol(argv[3], NULL, 0);

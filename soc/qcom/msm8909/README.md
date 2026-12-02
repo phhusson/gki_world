@@ -143,6 +143,14 @@ waits 10 s, so this is required for fbcon and compositors alike.
 The DSI host, PHY/PLL and panel init are still the bootloader's; device layers
 describe their panel. There is no suspend/resume or runtime modeset path yet.
 
+## Camera (CAMSS)
+
+The MSM8909 CAMSS is the VFE 3.2 generation (CSIPHY 3.1, CSID 3.1). Mainline
+CAMSS supports the 8x16/VFE 4.x family but not VFE 3.2, so image capture is
+not available from mainline yet. The board layer enables the camera I2C bus
+and the DW9714 focus motor; see
+[`device/archos/ac50fhe/linux/README.md`](../../../device/archos/ac50fhe/linux/README.md).
+
 ## Audio
 
 Playback and capture use the mainline msm8916 audio blocks directly, without

@@ -9,7 +9,8 @@ board-specific kernel patch and the bring-up evidence.
 Base: `msm8916-mainline/linux`, branch `wip/msm8916/6.18-rc6`. `board.dts` is
 minimal: CPU/memory from the SoC dtsi, peripheral-mode USB (ci_hdrc + ULPI
 PHY), eMMC, keys, touch, sensors, display, WiFi and PM8909 PWM, plus ramoops
-and a reserved marker page. The camera is not enabled yet.
+and a reserved marker page. The camera I2C bus and DW9714 focus motor are
+enabled; capture is not yet.
 
 ## Board DTS and RPM
 
@@ -162,6 +163,24 @@ hspw/hbp/hfp 60/90/80 and vspw/vbp/vfp 4/18/16. The PM8909 LPG PWM backlight
 is enabled, the MDP3 driver (SoC layer) shows the fbcon, and the panel's R/B
 swap is handled by the driver's DSI `rgb_swap` write. The full register
 evidence is in `../evidence/peripherals`.
+
+## Camera
+
+The camera control bus is BLSP1 QUP3 (`i2c@78b7000`, `i2c-1` in Linux,
+GPIO29/30). The back module's VANA switch is GPIO92; there is no mainline
+sensor driver to own the rail yet, so a gpio-hog drives it high at boot. The
+VCM is a DW9714 at 7-bit address `0x0c`, powered from the PM8909 L8 rail
+(shared with the SD card's vmmc). `gkiw-vcm <position> [hold_ms]` moves the
+lens (0 = rest, 1023 = closest); `gkiw-vcm --sweep` cycles it. The tool uses
+raw I2C because the dw9714 driver's V4L2 subdev is not exposed without a
+bridge.
+
+The stock ROM ships `libmmcamera_hi843_8909.so`,
+`libactuator_dw9714_hi843_8909.so` and the `hi843_8909_zhengqiao` OTP
+description, so the back sensor is expected to be an SK Hynix HI-843 at
+7-bit `0x20`. It does not ACK at `0x20` on this unit, so the actual sensor
+variant is still to be identified. Full capture additionally needs CAMSS
+VFE 3.2 support.
 
 ## Build (ARMv7)
 

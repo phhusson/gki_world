@@ -21,7 +21,6 @@
 	compatible = "archos,ac50fhe", "qcom,msm8909";
 	chassis-type = "handset";
 
-
 	battery: battery {
 		compatible = "simple-battery";
 
@@ -192,6 +191,13 @@
 };
 
 &tlmm {
+	cam_vana_hog: cam-vana-hog {
+		gpio-hog;
+		gpios = <92 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "cam-vana";
+	};
+
 	gpio_keys_default: gpio-keys-default-state {
 		pins = "gpio90";
 		function = "gpio";
@@ -236,6 +242,17 @@
 		/* Measured on this unit: far ~0-10, covered ~70-160. */
 		epticore,prox_th_min = <30>;
 		epticore,prox_th_max = <60>;
+	};
+};
+
+/* Camera I2C (sensor, EEPROM, VCM) is on BLSP1 QUP3, pins 29/30. */
+&blsp_i2c3 {
+	status = "okay";
+
+	camera-lens@c {
+		compatible = "dongwoon,dw9714";
+		reg = <0x0c>;
+		vcc-supply = <&pm8909_l8>;
 	};
 };
 
