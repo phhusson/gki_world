@@ -1,0 +1,621 @@
+From 4a2a6d4e3c9d5d1d7a8f6b2c1e9f0a3b5c7d9e11 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Wed, 2 Dec 2026 22:10:00 +0100
+Subject: [PATCH] power: add PM8998/PMI8998 battery and WLED helpers
+
+Add the SoC-level helpers the MSM8998 second stage needs to protect the
+battery and report its state:
+
+  - PM8998 VADC VBAT_SNS with VPH_PWR as a second channel, using the
+    ADC5 rev2 channel map and 1.875 V / 0x4000 scaling;
+  - PMI8998 fuel-gauge battery current, read-only, exposed with charging
+    as positive;
+  - SMB2 charger online/charging state;
+  - PMI8998 WLED4 brightness read/write and sync.
+
+Only accept a VADC result in the plausible battery range.  If neither
+channel is useful, use the PMI8998 gauge voltage instead.
+diff --git a/drivers/power/Kconfig b/drivers/power/Kconfig
+index b3fd0232..e61ba7bc 100644
+--- a/drivers/power/Kconfig
++++ b/drivers/power/Kconfig
+@@ -501,6 +501,15 @@ config POWER_I2C
+ 	  Not to be used for new designs and existing ones should be moved to
+ 	  the new PMIC interface based on driver model.
+ 
++config PMI8998_BATTERY
++	bool "Qualcomm PM8998 VADC / PMI8998 fuel gauge, charger and WLED"
++	depends on SPMI
++	help
++	  Read the battery voltage from the PM8998 VADC and the battery
++	  current from the PMI8998 fuel gauge, report the SMB2 charger state,
++	  and control the PMI8998 WLED backlight.  Used by the second-stage
++	  fastboot battery variables and the boot-time power check.
++
+ config POWER_SPI
+ 	bool "SPI-based power control for legacy power_fsl driver"
+ 	depends on POWER_FSL && !POWER_I2C
+diff --git a/drivers/power/Makefile b/drivers/power/Makefile
+index 1a54898c..1b6ce3bd 100644
+--- a/drivers/power/Makefile
++++ b/drivers/power/Makefile
+@@ -31,3 +31,4 @@ obj-$(CONFIG_POWER_FSL) += power_fsl.o
+ obj-$(CONFIG_$(PHASE_)POWER_I2C) += power_i2c.o
+ obj-$(CONFIG_POWER_SPI) += power_spi.o
+ obj-$(CONFIG_POWER_MT6323) += mt6323.o
++obj-$(CONFIG_PMI8998_BATTERY) += pmi8998_battery.o
+diff --git a/drivers/power/pmi8998_battery.c b/drivers/power/pmi8998_battery.c
+new file mode 100644
+index 00000000..3c5e0cea
+--- /dev/null
++++ b/drivers/power/pmi8998_battery.c
+@@ -0,0 +1,507 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * PM8998 VADC, PMI8998 fuel gauge, SMB2 charger and WLED helpers.
++ *
++ * The development second stage runs long enough that the battery state
++ * matters.  The PM8998 VADC gives a rough pack voltage, the PMI8998 fuel
++ * gauge gives a signed battery current, and the SMB2 charger tells whether
++ * USB is present and charging.  The PMI8998 WLED is controlled so a weak
++ * USB port can be made to charge the pack instead of only supplying the
++ * panel.
++ *
++ * Register addresses are 16-bit SPMI addresses.  U-Boot's SPMI API splits
++ * them into an 8-bit peripheral id (the high byte) and an 8-bit register
++ * offset (the low byte).
++ */
++
++#include <dm.h>
++#include <spmi/spmi.h>
++#include <linux/bitops.h>
++#include <linux/errno.h>
++#include <linux/math64.h>
++#include <power/pmi8998_battery.h>
++
++#define PM8998_SPMI_USID		0
++#define PMI8998_SPMI_USID		2
++#define PMI8998_WLED_SPMI_USID		3
++
++/* PM8998 VADC: peripheral 0x3100, ADC5 rev2 register map. */
++#define PM8998_VADC_PID			0x31
++#define PM8998_VADC_STATUS1		0x08
++#define PM8998_VADC_STATUS1_MASK	0x3
++#define PM8998_VADC_STATUS1_EOC		0x1
++
++#define PM8998_VADC_DIG_PARAM		0x42
++#define PM8998_VADC_DIG_PARAM_VAL	(0x2 << 4 | 0x2 << 2)
++#define PM8998_VADC_FAST_AVG_CTL	0x43
++#define PM8998_VADC_CH_SEL_CTL		0x44
++#define PM8998_VADC_DELAY_CTL		0x45
++#define PM8998_VADC_EN_CTL1		0x46
++#define PM8998_VADC_EN			BIT(7)
++#define PM8998_VADC_CONV_REQ		0x47
++#define PM8998_VADC_CONV_REQ_SET	BIT(7)
++#define PM8998_VADC_DATA0		0x50
++#define PM8998_VADC_DATA1		0x51
++
++#define PM8998_VADC_CH_VBAT_SNS		0x84
++#define PM8998_VADC_CH_VPH_PWR		0x83
++#define PM8998_VADC_FULL_SCALE_CODE	0x4000
++#define PM8998_VADC_VREF_UV		1875000
++#define PM8998_VADC_VBAT_PRESCALE	3
++#define PM8998_VADC_MAX_CODE		0x7fff
++#define PM8998_VADC_CONV_RETRIES	100
++
++/* PMI8998 fuel gauge: BATT_INFO at 0x4100, MEM_IF at 0x4400. */
++#define PMI8998_FG_BATT_INFO_PID	0x41
++#define PMI8998_FG_VOLTAGE		0xa0
++#define PMI8998_FG_CURRENT		0xa2
++
++#define PMI8998_FG_MEM_IF_PID		0x44
++#define PMI8998_FG_IMA_CFG		0x52
++#define PMI8998_FG_IMA_EXP_STS		0x55
++#define PMI8998_FG_IMA_HW_STS		0x56
++#define PMI8998_FG_IMA_ERR_STS		0x5f
++#define PMI8998_FG_ADDR_MSB		0x62
++#define PMI8998_FG_WR_DATA0		0x63
++#define PMI8998_FG_RD_DATA0		0x67
++#define PMI8998_FG_DMA_STS		0x70
++#define PMI8998_FG_DMA_CTL		0x71
++
++#define PMI8998_FG_IMA_SRC_SLCT		BIT(3)
++#define PMI8998_FG_IMA_CLR		BIT(2)
++#define PMI8998_FG_IMA_ERR_MASK		(BIT(0) | BIT(1) | BIT(3) | BIT(4) | \
++					 BIT(5) | BIT(6) | BIT(7))
++#define PMI8998_FG_DMA_ERR_MASK		(BIT(1) | BIT(2))
++
++#define PMI8998_FG_CURRENT_LSB_UA	488281
++#define PMI8998_FG_VOLTAGE_LSB_UV	122070
++
++/* PMI8998 SMB2 charger: peripheral 0x1000, extra registers at 0x1600. */
++#define PMI8998_CHGR_PID		0x10
++#define PMI8998_CHGR_STATUS1		0x06
++#define PMI8998_CHGR_STATUS1_MASK	GENMASK(2, 0)
++#define PMI8998_CHGR_STATUS2		0x07
++#define PMI8998_CHGR_BAT_OV		BIT(5)
++
++#define PMI8998_CHGR_STATUS2_PID	0x16
++#define PMI8998_CHGR_POWER_PATH_STATUS	0x0b
++#define PMI8998_CHGR_USE_USBIN		BIT(4)
++#define PMI8998_CHGR_VALID_INPUT	BIT(0)
++
++#define PMI8998_CHGR_TRICKLE		0
++#define PMI8998_CHGR_PRE		1
++#define PMI8998_CHGR_FAST		2
++#define PMI8998_CHGR_FULLON		3
++#define PMI8998_CHGR_TAPER		4
++#define PMI8998_CHGR_TERMINATE		5
++#define PMI8998_CHGR_INHIBIT		6
++#define PMI8998_CHGR_DISABLE		7
++
++/* PMI8998 WLED4: control at 0xd800, sink at 0xd900. */
++#define PMI8998_WLED_SINK_PID		0xd9
++#define PMI8998_WLED_SYNC		0x47
++#define PMI8998_WLED_SYNC_MASK		GENMASK(3, 0)
++#define PMI8998_WLED_BRIGHT(n)		(0x57 + (n) * 0x10)
++#define PMI8998_WLED_STRINGS		4
++#define PMI8998_WLED_BRIGHT_MAX		0x0fff
++
++static int pmi8998_pmic_read(struct udevice *bus, int usid, u8 pid, u8 reg,
++			     u8 *val)
++{
++	int ret = spmi_reg_read(bus, usid, pid, reg);
++
++	if (ret < 0)
++		return ret;
++	*val = ret;
++	return 0;
++}
++
++static int pmi8998_pmic_write(struct udevice *bus, int usid, u8 pid, u8 reg,
++			      u8 val)
++{
++	return spmi_reg_write(bus, usid, pid, reg, val);
++}
++
++static int pmi8998_spmi_get(struct udevice **bus)
++{
++	return uclass_get_device(UCLASS_SPMI, 0, bus);
++}
++
++static int pm8998_vadc_convert(struct udevice *bus, u8 channel, u16 *code)
++{
++	u8 lo, hi, status;
++	int ret, i;
++
++	ret = pmi8998_pmic_write(bus, PM8998_SPMI_USID, PM8998_VADC_PID,
++				 PM8998_VADC_DIG_PARAM,
++				 PM8998_VADC_DIG_PARAM_VAL);
++	if (ret)
++		return ret;
++	ret = pmi8998_pmic_write(bus, PM8998_SPMI_USID, PM8998_VADC_PID,
++				 PM8998_VADC_FAST_AVG_CTL, 0);
++	if (ret)
++		return ret;
++	ret = pmi8998_pmic_write(bus, PM8998_SPMI_USID, PM8998_VADC_PID,
++				 PM8998_VADC_CH_SEL_CTL, channel);
++	if (ret)
++		return ret;
++	ret = pmi8998_pmic_write(bus, PM8998_SPMI_USID, PM8998_VADC_PID,
++				 PM8998_VADC_DELAY_CTL, 0);
++	if (ret)
++		return ret;
++	ret = pmi8998_pmic_write(bus, PM8998_SPMI_USID, PM8998_VADC_PID,
++				 PM8998_VADC_EN_CTL1, PM8998_VADC_EN);
++	if (ret)
++		return ret;
++	ret = pmi8998_pmic_write(bus, PM8998_SPMI_USID, PM8998_VADC_PID,
++				 PM8998_VADC_CONV_REQ,
++				 PM8998_VADC_CONV_REQ_SET);
++	if (ret)
++		goto out;
++
++	for (i = 0; i < PM8998_VADC_CONV_RETRIES; i++) {
++		ret = pmi8998_pmic_read(bus, PM8998_SPMI_USID,
++					PM8998_VADC_PID,
++					PM8998_VADC_STATUS1, &status);
++		if (ret)
++			goto out;
++		if ((status & PM8998_VADC_STATUS1_MASK) ==
++		    PM8998_VADC_STATUS1_EOC)
++			break;
++	}
++	if (i == PM8998_VADC_CONV_RETRIES) {
++		printf("gkiw: VADC timeout status 0x%02x\n", status);
++		ret = -ETIMEDOUT;
++		goto out;
++	}
++
++	ret = pmi8998_pmic_read(bus, PM8998_SPMI_USID, PM8998_VADC_PID,
++				PM8998_VADC_DATA0, &lo);
++	if (ret)
++		goto out;
++	ret = pmi8998_pmic_read(bus, PM8998_SPMI_USID, PM8998_VADC_PID,
++				PM8998_VADC_DATA1, &hi);
++	if (ret)
++		goto out;
++	*code = ((u16)hi << 8) | lo;
++
++out:
++	pmi8998_pmic_write(bus, PM8998_SPMI_USID, PM8998_VADC_PID,
++			   PM8998_VADC_EN_CTL1, 0);
++	return ret;
++}
++
++static int pm8998_vadc_voltage_uv(struct udevice *bus, int *uv)
++{
++	static const u8 channels[] = {
++		PM8998_VADC_CH_VBAT_SNS,
++		PM8998_VADC_CH_VPH_PWR,
++	};
++	u16 code;
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(channels); i++) {
++		ret = pm8998_vadc_convert(bus, channels[i], &code);
++		if (ret) {
++			printf("gkiw: VADC ch 0x%02x failed (%d)\n",
++			       channels[i], ret);
++			continue;
++		}
++		if (!code || code > PM8998_VADC_MAX_CODE)
++			continue;
++
++		*uv = div_u64((u64)code * PM8998_VADC_VREF_UV *
++			      PM8998_VADC_VBAT_PRESCALE,
++			      PM8998_VADC_FULL_SCALE_CODE);
++		if (*uv >= 2500000 && *uv <= 5200000)
++			return 0;
++	}
++
++	return -ENODATA;
++}
++
++static int pmi8998_fg_read16(struct udevice *bus, u8 pid, u8 reg, u16 *value)
++{
++	u8 lo, hi;
++	int ret;
++
++	ret = pmi8998_pmic_read(bus, PMI8998_SPMI_USID, pid, reg, &lo);
++	if (ret)
++		return ret;
++	ret = pmi8998_pmic_read(bus, PMI8998_SPMI_USID, pid, reg + 1, &hi);
++	if (ret)
++		return ret;
++	*value = ((u16)hi << 8) | lo;
++
++	return 0;
++}
++
++static int __maybe_unused pmi8998_fg_iacs_clear(struct udevice *bus)
++{
++	u8 cfg, val;
++	int ret;
++
++	ret = pmi8998_pmic_read(bus, PMI8998_SPMI_USID, PMI8998_FG_MEM_IF_PID,
++				PMI8998_FG_IMA_CFG, &cfg);
++	if (ret)
++		return ret;
++	ret = pmi8998_pmic_write(bus, PMI8998_SPMI_USID,
++				 PMI8998_FG_MEM_IF_PID, PMI8998_FG_IMA_CFG,
++				 cfg | PMI8998_FG_IMA_CLR);
++	if (ret)
++		return ret;
++
++	ret = pmi8998_pmic_write(bus, PMI8998_SPMI_USID,
++				 PMI8998_FG_MEM_IF_PID,
++				 PMI8998_FG_ADDR_MSB, 0x04);
++	if (ret)
++		return ret;
++	ret = pmi8998_pmic_write(bus, PMI8998_SPMI_USID,
++				 PMI8998_FG_MEM_IF_PID,
++				 PMI8998_FG_WR_DATA0 + 3, 0);
++	if (ret)
++		return ret;
++	/* The read is part of the sequence, not for the value. */
++	ret = pmi8998_pmic_read(bus, PMI8998_SPMI_USID,
++				PMI8998_FG_MEM_IF_PID,
++				PMI8998_FG_RD_DATA0 + 3, &val);
++	if (ret)
++		return ret;
++
++	return pmi8998_pmic_write(bus, PMI8998_SPMI_USID,
++				  PMI8998_FG_MEM_IF_PID, PMI8998_FG_IMA_CFG,
++				  cfg & ~PMI8998_FG_IMA_CLR);
++}
++
++/*
++ * The fuel gauge is initialized by the first stage on most boots, but a cold
++ * boot can leave an IMA transaction half-finished.  Mirror the kernel
++ * driver's short recovery sequence before reading a parameter.
++ */
++static int __maybe_unused pmi8998_fg_init(struct udevice *bus)
++{
++	u8 cfg, err, exp, hw, dma;
++	bool recover = false;
++	int ret;
++
++	ret = pmi8998_pmic_read(bus, PMI8998_SPMI_USID, PMI8998_FG_MEM_IF_PID,
++				PMI8998_FG_IMA_CFG, &cfg);
++	if (ret)
++		return ret;
++	ret = pmi8998_pmic_write(bus, PMI8998_SPMI_USID,
++				 PMI8998_FG_MEM_IF_PID, PMI8998_FG_IMA_CFG,
++				 cfg | PMI8998_FG_IMA_SRC_SLCT);
++	if (ret)
++		return ret;
++
++	ret = pmi8998_pmic_read(bus, PMI8998_SPMI_USID, PMI8998_FG_MEM_IF_PID,
++				PMI8998_FG_IMA_ERR_STS, &err);
++	if (ret)
++		return ret;
++	ret = pmi8998_pmic_read(bus, PMI8998_SPMI_USID, PMI8998_FG_MEM_IF_PID,
++				PMI8998_FG_IMA_EXP_STS, &exp);
++	if (ret)
++		return ret;
++	ret = pmi8998_pmic_read(bus, PMI8998_SPMI_USID, PMI8998_FG_MEM_IF_PID,
++				PMI8998_FG_IMA_HW_STS, &hw);
++	if (ret)
++		return ret;
++
++	if ((hw & 0x0f) != (hw >> 4) || (exp & PMI8998_FG_IMA_ERR_MASK))
++		recover = true;
++
++	if (recover) {
++		ret = pmi8998_fg_iacs_clear(bus);
++		if (ret)
++			return ret;
++	}
++
++	ret = pmi8998_pmic_read(bus, PMI8998_SPMI_USID, PMI8998_FG_MEM_IF_PID,
++				PMI8998_FG_DMA_STS, &dma);
++	if (ret)
++		return ret;
++	if (dma & PMI8998_FG_DMA_ERR_MASK)
++		return pmi8998_pmic_write(bus, PMI8998_SPMI_USID,
++					  PMI8998_FG_MEM_IF_PID,
++					  PMI8998_FG_DMA_CTL, BIT(0));
++
++	return 0;
++}
++
++static int pmi8998_fg_voltage_uv(struct udevice *bus, int *uv)
++{
++	u16 raw;
++	int ret;
++
++	ret = pmi8998_fg_read16(bus, PMI8998_FG_BATT_INFO_PID,
++				PMI8998_FG_VOLTAGE, &raw);
++	if (ret)
++		return ret;
++
++	*uv = div_u64((u64)raw * PMI8998_FG_VOLTAGE_LSB_UV, 1000);
++	return 0;
++}
++
++int pmi8998_battery_voltage_uv(int *uv)
++{
++	struct udevice *bus;
++	int ret;
++
++	ret = pmi8998_spmi_get(&bus);
++	if (ret)
++		return ret;
++
++	ret = pm8998_vadc_voltage_uv(bus, uv);
++	if (!ret)
++		return 0;
++
++	/* Fall back to the gauge if the VADC is not usable on this boot. */
++	return pmi8998_fg_voltage_uv(bus, uv);
++}
++
++int pmi8998_battery_current_ua(int *ua)
++{
++	struct udevice *bus;
++	s16 raw;
++	u16 value;
++	int ret;
++
++	ret = pmi8998_spmi_get(&bus);
++	if (ret)
++		return ret;
++	/*
++	 * Read only: the first stage already initialized the gauge, and the
++	 * IMA update sequence hangs on this PMIC arbiter.
++	 */
++	ret = pmi8998_fg_read16(bus, PMI8998_FG_BATT_INFO_PID,
++				PMI8998_FG_CURRENT, &value);
++	if (ret)
++		return ret;
++
++	raw = (s16)value;
++	/* The gauge reports discharge as positive; expose charging as positive. */
++	*ua = (int)-div_s64((s64)raw * PMI8998_FG_CURRENT_LSB_UA, 1000);
++
++	return 0;
++}
++
++int pmi8998_charger_status(int *online, int *charging)
++{
++	struct udevice *bus;
++	u8 power_path, status1, status2;
++	int ret;
++
++	ret = pmi8998_spmi_get(&bus);
++	if (ret)
++		return ret;
++
++	ret = pmi8998_pmic_read(bus, PMI8998_SPMI_USID, PMI8998_CHGR_STATUS2_PID,
++				PMI8998_CHGR_POWER_PATH_STATUS, &power_path);
++	if (ret) {
++		printf("gkiw: charger power path read failed (%d)\n", ret);
++		return ret;
++	}
++	ret = pmi8998_pmic_read(bus, PMI8998_SPMI_USID, PMI8998_CHGR_PID,
++				PMI8998_CHGR_STATUS1, &status1);
++	if (ret) {
++		printf("gkiw: charger status1 read failed (%d)\n", ret);
++		return ret;
++	}
++	ret = pmi8998_pmic_read(bus, PMI8998_SPMI_USID, PMI8998_CHGR_PID,
++				PMI8998_CHGR_STATUS2, &status2);
++	if (ret) {
++		printf("gkiw: charger status2 read failed (%d)\n", ret);
++		return ret;
++	}
++
++	*online = !!(power_path & PMI8998_CHGR_USE_USBIN) &&
++		  !!(power_path & PMI8998_CHGR_VALID_INPUT);
++
++	status1 &= PMI8998_CHGR_STATUS1_MASK;
++	*charging = *online && !(status2 & PMI8998_CHGR_BAT_OV) &&
++		    (status1 == PMI8998_CHGR_TRICKLE ||
++		     status1 == PMI8998_CHGR_PRE ||
++		     status1 == PMI8998_CHGR_FAST ||
++		     status1 == PMI8998_CHGR_FULLON ||
++		     status1 == PMI8998_CHGR_TAPER);
++
++	return 0;
++}
++
++static int pmi8998_wled_write16(struct udevice *bus, u8 reg, u16 value)
++{
++	int ret;
++
++	ret = pmi8998_pmic_write(bus, PMI8998_WLED_SPMI_USID,
++				 PMI8998_WLED_SINK_PID, reg, value & 0xff);
++	if (ret)
++		return ret;
++	return pmi8998_pmic_write(bus, PMI8998_WLED_SPMI_USID,
++				  PMI8998_WLED_SINK_PID, reg + 1, value >> 8);
++}
++
++static int pmi8998_wled_sync(struct udevice *bus)
++{
++	int ret;
++
++	ret = pmi8998_pmic_write(bus, PMI8998_WLED_SPMI_USID,
++				 PMI8998_WLED_SINK_PID, PMI8998_WLED_SYNC, 0);
++	if (ret)
++		return ret;
++	return pmi8998_pmic_write(bus, PMI8998_WLED_SPMI_USID,
++				  PMI8998_WLED_SINK_PID, PMI8998_WLED_SYNC,
++				  PMI8998_WLED_SYNC_MASK);
++}
++
++int pmi8998_backlight_get(u16 *brightness)
++{
++	struct udevice *bus;
++	u8 lo, hi;
++	u16 value, max = 0;
++	int i, ret;
++
++	ret = pmi8998_spmi_get(&bus);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < PMI8998_WLED_STRINGS; i++) {
++		u8 reg = PMI8998_WLED_BRIGHT(i);
++
++		ret = pmi8998_pmic_read(bus, PMI8998_WLED_SPMI_USID,
++					PMI8998_WLED_SINK_PID, reg, &lo);
++		if (ret)
++			return ret;
++		ret = pmi8998_pmic_read(bus, PMI8998_WLED_SPMI_USID,
++					PMI8998_WLED_SINK_PID, reg + 1, &hi);
++		if (ret)
++			return ret;
++		value = (((u16)hi << 8) | lo) & PMI8998_WLED_BRIGHT_MAX;
++		if (value > max)
++			max = value;
++	}
++
++	*brightness = max;
++	return 0;
++}
++
++int pmi8998_backlight_set(u16 brightness)
++{
++	struct udevice *bus;
++	int i, ret;
++
++	if (brightness > PMI8998_WLED_BRIGHT_MAX)
++		brightness = PMI8998_WLED_BRIGHT_MAX;
++
++	ret = pmi8998_spmi_get(&bus);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < PMI8998_WLED_STRINGS; i++) {
++		ret = pmi8998_wled_write16(bus, PMI8998_WLED_BRIGHT(i),
++					   brightness);
++		if (ret)
++			return ret;
++	}
++
++	return pmi8998_wled_sync(bus);
++}
+diff --git a/include/power/pmi8998_battery.h b/include/power/pmi8998_battery.h
+new file mode 100644
+index 00000000..32ea3071
+--- /dev/null
++++ b/include/power/pmi8998_battery.h
+@@ -0,0 +1,56 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * PM8998/PMI8998 battery, charger and WLED helpers for the dev second stage.
++ */
++
++#ifndef __POWER_PMI8998_BATTERY_H
++#define __POWER_PMI8998_BATTERY_H
++
++/**
++ * pmi8998_battery_voltage_uv() - read the battery voltage
++ * @uv: returns the battery voltage in microvolts
++ *
++ * Uses the PM8998 VADC VBAT_SNS channel (1/3 prescaler), with the PMI8998
++ * fuel-gauge voltage as a fallback.
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++int pmi8998_battery_voltage_uv(int *uv);
++
++/**
++ * pmi8998_battery_current_ua() - read the battery current
++ * @ua: returns the current in microamperes, positive while charging
++ *
++ * The PMI8998 fuel gauge reports discharge current as positive.  This helper
++ * flips the sign so the value follows the power-supply convention.
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++int pmi8998_battery_current_ua(int *ua);
++
++/**
++ * pmi8998_charger_status() - read the SMB2 charger state
++ * @online: returns 1 when a valid USB input is present
++ * @charging: returns 1 when the charger is in a charging state
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++int pmi8998_charger_status(int *online, int *charging);
++
++/**
++ * pmi8998_backlight_get() - read the current WLED brightness
++ * @brightness: returns the largest per-string brightness, 0..4095
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++int pmi8998_backlight_get(u16 *brightness);
++
++/**
++ * pmi8998_backlight_set() - set all WLED strings to one brightness
++ * @brightness: 0..4095
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++int pmi8998_backlight_set(u16 brightness);
++
++#endif /* __POWER_PMI8998_BATTERY_H */

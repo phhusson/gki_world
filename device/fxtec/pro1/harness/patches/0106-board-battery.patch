@@ -1,0 +1,159 @@
+From 7b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Wed, 2 Dec 2026 22:12:00 +0100
+Subject: [PATCH] board: gkiw-msm8998: expose and protect the battery
+
+Implement the generic battery hooks on the F(x)tec Pro1:
+
+  - battery-voltage comes from the PM8998 VADC;
+  - battery-current and battery-current-sign come from the PMI8998 fuel
+    gauge, positive while charging;
+  - battery-status and charger-online come from the SMB2 charger.
+
+At boot, if USB is online and the pack is still discharging, reduce the
+PMI8998 WLED backlight step by step until the gauge reports charging
+current or the backlight is off.  This is the 500 mA-port case: the panel
+at full brightness draws more than the port can supply.
+diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
+--- a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
++++ b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
+@@ -13,10 +13,14 @@
+ #include <fastboot.h>
+ #include <fdtdec.h>
+ #include <init.h>
++#include <linux/delay.h>
++#include <linux/errno.h>
+ #include <linux/libfdt.h>
+ #include <linux/sizes.h>
+ #include <lmb.h>
+ #include <log.h>
++#include <power/pmi8998_battery.h>
++#include <vsprintf.h>
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
+@@ -89,8 +93,124 @@
+ 					   CONFIG_SYS_MALLOC_LEN + SZ_32M);
+ }
+ 
++#if CONFIG_IS_ENABLED(PMI8998_BATTERY)
++
++/*
++ * Battery hooks for the PM8998/PMI8998 driver.  The generic fastboot helper
++ * exposes these as battery-voltage, battery-current, battery-current-sign,
++ * battery-status and charger-online.
++ */
++int gkiw_board_battery_uv(int *uv)
++{
++	return pmi8998_battery_voltage_uv(uv);
++}
++
++int gkiw_fastboot_battery(const char *name, char *value, int len)
++{
++	int uv, ua, online, charging, ret;
++
++	if (!strcmp(name, "battery-voltage")) {
++		ret = pmi8998_battery_voltage_uv(&uv);
++		if (ret)
++			return ret;
++		snprintf(value, len, "%d", (uv + 500) / 1000);
++		return 0;
++	}
++
++	if (!strcmp(name, "battery-current")) {
++		ret = pmi8998_battery_current_ua(&ua);
++		if (ret)
++			return ret;
++		snprintf(value, len, "%d", (ua + 500) / 1000);
++		return 0;
++	}
++
++	ret = pmi8998_charger_status(&online, &charging);
++	if (ret)
++		return ret;
++
++	if (!strcmp(name, "charger-online")) {
++		snprintf(value, len, "%d", online);
++	} else if (!strcmp(name, "battery-status")) {
++		ret = pmi8998_battery_current_ua(&ua);
++		if (ret)
++			snprintf(value, len, "%s",
++				 charging ? "Charging" : "Discharging");
++		else
++			snprintf(value, len, "%s",
++				 ua > 0 ? "Charging" : "Discharging");
++	} else if (!strcmp(name, "battery-current-sign")) {
++		ret = pmi8998_battery_current_ua(&ua);
++		if (ret)
++			snprintf(value, len, "%d", charging ? 1 : -1);
++		else
++			snprintf(value, len, "%d",
++				 ua > 0 ? 1 : (ua < 0 ? -1 : 0));
++	} else {
++		return -ENOENT;
++	}
++
++	return 0;
++}
++
++/*
++ * A 500 mA USB port cannot both charge the pack and run the panel at full
++ * brightness.  If the gauge says the pack is still discharging, lower the
++ * WLED until the current turns positive (or the backlight is off).
++ */
++static void gkiw_power_check(void)
++{
++	int uv, ua = 0, online, charging, current_ret, ret;
++	u16 brightness;
++
++	ret = pmi8998_battery_voltage_uv(&uv);
++	if (!ret)
++		printf("gkiw: battery %d mV\n", (uv + 500) / 1000);
++	else
++		printf("gkiw: battery voltage read failed (%d)\n", ret);
++
++	current_ret = pmi8998_battery_current_ua(&ua);
++	if (!current_ret)
++		printf("gkiw: battery current %d mA\n", (ua + 500) / 1000);
++	else
++		printf("gkiw: battery current read failed (%d)\n", current_ret);
++
++	ret = pmi8998_charger_status(&online, &charging);
++	if (ret) {
++		printf("gkiw: charger read failed (%d)\n", ret);
++		return;
++	}
++	printf("gkiw: charger %s%s\n", online ? "online" : "offline",
++	       charging ? ", charging" : "");
++
++	if (!online)
++		return;
++	if (!current_ret && ua > 0)
++		return;
++	if (pmi8998_backlight_get(&brightness))
++		brightness = 0x0fff;
++
++	do {
++		brightness = brightness * 3 / 4;
++		if (pmi8998_backlight_set(brightness))
++			return;
++		mdelay(250);
++		if (!pmi8998_battery_current_ua(&ua) && ua > 0)
++			break;
++	} while (brightness);
++
++	printf("gkiw: backlight %u, battery current %d mA\n", brightness,
++	       ua / 1000);
++}
++
++#endif /* CONFIG_PMI8998_BATTERY */
++
+ void qcom_late_init(void)
+ {
++#if CONFIG_IS_ENABLED(PMI8998_BATTERY)
++	gkiw_power_check();
++#endif
++
+ #if CONFIG_IS_ENABLED(FASTBOOT)
+ 	phys_addr_t addr = CONFIG_FASTBOOT_BUF_ADDR;
+ 

@@ -1,0 +1,110 @@
+From 9c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f60718293 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Wed, 2 Dec 2026 22:30:00 +0100
+Subject: [PATCH] spmi: msm: handle PMIC arbiter v3 and bound the status poll
+
+The driver detects the MSM8998 PMIC arbiter as v3, but the read and
+write switches only handled v1, v2, v5 and v7.  A v3 transaction left
+the channel offset uninitialized and sent command word zero, which shows
+up as 0xffffffff status and makes every PMIC register access fail.
+
+Linux uses the v2 command format and channel stride for v3.  Add the
+missing case to both paths and bound the status poll, so a bad access is
+reported instead of wedging U-Boot.
+diff --git a/drivers/spmi/spmi-msm.c b/drivers/spmi/spmi-msm.c
+index a665850c..56c17a5f 100644
+--- a/drivers/spmi/spmi-msm.c
++++ b/drivers/spmi/spmi-msm.c
+@@ -52,6 +52,7 @@
+ #define SPMI_CMD_EXT_REG_READ_LONG 0x01
+ 
+ #define SPMI_STATUS_DONE 0x1
++#define SPMI_CMD_POLL_COUNT 100000
+ 
+ #define SPMI_MAX_CHANNELS 128
+ #define SPMI_MAX_CHANNELS_V5	512
+@@ -110,6 +111,7 @@ static int msm_spmi_write(struct udevice *dev, int usid, int pid, int off,
+ 	unsigned channel;
+ 	unsigned int ch_offset;
+ 	uint32_t reg = 0;
++	int i;
+ 
+ 	if (usid >= SPMI_MAX_SLAVES)
+ 		return -EIO;
+@@ -133,6 +135,7 @@ static int msm_spmi_write(struct udevice *dev, int usid, int pid, int off,
+ 		break;
+ 
+ 	case V2:
++	case V3:
+ 		ch_offset = SPMI_CH_OFFSET(channel);
+ 
+ 		reg = pmic_arb_fmt_cmd_v2(SPMI_CMD_EXT_REG_WRITE_LONG, off);
+@@ -160,15 +163,25 @@ static int msm_spmi_write(struct udevice *dev, int usid, int pid, int off,
+ 	/* Send write command */
+ 	writel(reg, priv->spmi_chnls + ch_offset + SPMI_REG_CMD0);
+ 
+-	/* Wait till CMD DONE status */
++	/*
++	 * Wait till the command leaves the busy state.  The status can be
++	 * non-DONE with an error bit set; bound the poll and report it
++	 * instead of waiting for a DONE that will never come.
++	 */
+ 	reg = 0;
+-	while (!reg) {
++	for (i = 0; i < SPMI_CMD_POLL_COUNT; i++) {
+ 		reg = readl(priv->spmi_chnls + ch_offset +
+ 			    SPMI_REG_STATUS);
++		if (reg)
++			break;
+ 	}
+ 
++	if (!reg) {
++		printf("SPMI write timeout.\n");
++		return -ETIMEDOUT;
++	}
+ 	if (reg ^ SPMI_STATUS_DONE) {
+-		printf("SPMI write failure.\n");
++		printf("SPMI write failure (status 0x%x).\n", reg);
+ 		return -EIO;
+ 	}
+ 
+@@ -181,6 +194,7 @@ static int msm_spmi_read(struct udevice *dev, int usid, int pid, int off)
+ 	unsigned channel;
+ 	unsigned int ch_offset;
+ 	uint32_t reg = 0;
++	int i;
+ 
+ 	if (usid >= SPMI_MAX_SLAVES)
+ 		return -EIO;
+@@ -203,6 +217,7 @@ static int msm_spmi_read(struct udevice *dev, int usid, int pid, int off)
+ 		break;
+ 
+ 	case V2:
++	case V3:
+ 		ch_offset = SPMI_CH_OFFSET(channel);
+ 
+ 		/* Prepare read command */
+@@ -230,14 +245,20 @@ static int msm_spmi_read(struct udevice *dev, int usid, int pid, int off)
+ 	/* Request read */
+ 	writel(reg, priv->spmi_obs + ch_offset + SPMI_REG_CMD0);
+ 
+-	/* Wait till CMD DONE status */
++	/* See the write path. */
+ 	reg = 0;
+-	while (!reg) {
++	for (i = 0; i < SPMI_CMD_POLL_COUNT; i++) {
+ 		reg = readl(priv->spmi_obs + ch_offset + SPMI_REG_STATUS);
++		if (reg)
++			break;
+ 	}
+ 
++	if (!reg) {
++		printf("SPMI read timeout.\n");
++		return -ETIMEDOUT;
++	}
+ 	if (reg ^ SPMI_STATUS_DONE) {
+-		printf("SPMI read failure.\n");
++		printf("SPMI read failure (status 0x%x).\n", reg);
+ 		return -EIO;
+ 	}
+ 

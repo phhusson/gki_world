@@ -29,6 +29,9 @@ U-Boot at the pinned commit.  The patches here add only what the harness needs:
 | `0101` | Match `qcom,gcc-msm8998` against the stub clock driver |
 | `0102` | MSM8998 QUSB2 PHY layout/table/config, optional reset, PLL override |
 | `0104` | `gkiw-msm8998` board file, env, U-Boot DTS overlay, LMB limit (device layer) |
+| `0106` | Battery hooks and backlight policy (device layer) |
+| `0109` | PM8998 VADC / PMI8998 fuel gauge, SMB2 charger and WLED helpers |
+| `0110` | PMIC arbiter v3 command support and bounded status poll |
 
 `0102` is adapted from the Linux `phy-qcom-qusb2.c` driver (GPL-2.0), which is
 the only source for the MSM8998 register layout and init table.
@@ -136,6 +139,43 @@ ceiling.  The fastboot buffer is reserved with
 `lmb_alloc_mem(LMB_MEM_ALLOC_ADDR)`, so `bootm` cannot reuse the downloaded
 image's memory.
 
+## Battery, charger and backlight
+
+The second stage can read and protect the pack before it hands over to Linux:
+
+| fastboot getvar | Meaning |
+|-----------------|---------|
+| `battery-voltage` | PM8998 VADC `VBAT_SNS`/`VPH_PWR` in mV (gauge fallback) |
+| `battery-current` | PMI8998 fuel-gauge current in mA, positive while charging |
+| `battery-current-sign` | 1 charging, -1 discharging, 0 near zero |
+| `battery-status` | `Charging` or `Discharging` from the SMB2 charger |
+| `charger-online` | 1 when a valid USB input is present |
+
+`global/harness/2ndstage/host/gkiw-fastboot battery` prints them (`--json`
+for scripting).  `gkiw battery` on the UART uses the same voltage hook.
+
+The PM8998 VADC is the ADC5 rev2 block at SPMI peripheral `0x31`, 1/3
+prescaler, scaled against the 1.875 V reference and `0x4000` full-scale code.
+On this board `VBAT_SNS` (`0x84`) reads zero/one, while `VPH_PWR` (`0x83`)
+tracks the pack (about `0x317d`, 4349 mV); the driver tries both and then
+falls back to the PMI8998 gauge voltage.  The PMI8998 fuel gauge at `0x4100`
+reports signed current in 488.281 uA units; the driver flips the sign so
+charging is positive, matching the power-supply convention.  The SMB2 charger
+at `0x1000` provides the USB-online bit (`POWER_PATH_STATUS` at `0x160b`) and
+the charge state.
+
+On a 500 mA USB port the panel can draw more than the port supplies.  At
+boot, if USB is online and the gauge still reports discharging, the board
+reduces the PMI8998 WLED4 brightness (per-string registers at `0xd900`,
+sync at `0xd947`) until the battery current turns positive or the backlight
+is off.  The transition is logged on the console.
+
+The MSM8998 PMIC arbiter reports version `0x30000000` (v3).  U-Boot's
+`spmi-msm` driver handled v1/v2/v5/v7 in the read/write paths but not v3,
+leaving the channel offset and command word unset; every register access
+returned status `0xffffffff`.  `0110` adds the v3 case (Linux uses the v2
+command format and channel stride for v3) and bounds the status poll.
+
 ## Hardware
 
 | Item | Value |
@@ -225,9 +265,14 @@ from it.
 
 ## Blocked and unverified
 
-- **Hardware status.**  U-Boot boot, display output and USB fastboot are
-  verified on a Pro1.  Pstore readback, `reboot-bootloader` to ABL and booting
-  a Linux image are not yet verified.
+- **Hardware status.**  U-Boot boot, display output, USB fastboot and the
+  battery/charger/backlight path are verified on a Pro1.  A full pack read
+  back as 4349-4350 mV with about -4 mA while the charger reported online but
+  in `INHIBIT_CHARGE`.  The boot-time backlight loop ran and left the WLED
+  brightness at `0x31` (49/4095), so it stopped when the current crossed
+  positive rather than turning the panel fully off.  `reboot-bootloader` reset the phone but came back to U-Boot rather
+  than ABL, so the IMEM restart reason is not working as intended.  Pstore
+  readback and booting a Linux image are not yet verified.
 - **No real GCC clock driver.**  The stub relies on ABL leaving the UART and
   USB clocks enabled; the 19.2 MHz UART rate is an assumption.
 - **QUSB2 reset is skipped.**  The reset provider would be the missing GCC
