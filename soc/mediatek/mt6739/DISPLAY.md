@@ -94,3 +94,5 @@ YUV).
   `mediatek,mt6739-mmsys`.
 - `drivers/gpu/drm/mediatek/mtk_disp_ovl.c`: `mediatek,mt6739-disp-ovl` with
   four layers.
+- `drivers/pmdomain/mediatek/mtk-scpsys.c` + `mediatek,mt6739-power.h`: the
+  `mm` SPM power domain (`DIS_PWR_CON`, status bit 3, top-AXI protect bit 1).
