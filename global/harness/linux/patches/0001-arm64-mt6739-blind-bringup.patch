@@ -451,7 +451,7 @@ index d8736a060..b99785f6d 100644
  obj-$(CONFIG_COMMON_CLK_MT6765_CAMSYS) += clk-mt6765-cam.o
 diff --git a/drivers/clk/mediatek/clk-mt6739.c b/drivers/clk/mediatek/clk-mt6739.c
 new file mode 100644
-index 000000000..e05f2e0aa
+index 000000000..acca7d818
 --- /dev/null
 +++ b/drivers/clk/mediatek/clk-mt6739.c
 @@ -0,0 +1,172 @@
@@ -537,11 +537,11 @@ index 000000000..e05f2e0aa
 +
 +static const struct mtk_fixed_clk top_fixed_clks[] = {
 +	FIXED_CLK(CLK_TOP_CLK26M, "top_clk26m_clk", NULL, 26000000),
-+	FIXED_CLK(CLK_TOP_SYSPLL1_D4, "top_sys_pll1_d4", NULL, 26000000),
-+	FIXED_CLK(CLK_TOP_SYSPLL3_D4, "top_sys_pll3_d4", NULL, 26000000),
-+	FIXED_CLK(CLK_TOP_SYSPLL4_D4, "top_sys_pll4_d4", NULL, 26000000),
-+	FIXED_CLK(CLK_TOP_SYSPLL1_D16, "top_sys_pll1_d16", NULL, 26000000),
-+	FIXED_CLK(CLK_TOP_SYSPLL4_D2, "top_sys_pll4_d2", NULL, 26000000),
++	FIXED_CLK(CLK_TOP_SYSPLL1_D4, "top_sys_pll1_d4", NULL, 136500000),
++	FIXED_CLK(CLK_TOP_SYSPLL3_D4, "top_sys_pll3_d4", NULL, 54600000),
++	FIXED_CLK(CLK_TOP_SYSPLL4_D4, "top_sys_pll4_d4", NULL, 54600000),
++	FIXED_CLK(CLK_TOP_SYSPLL1_D16, "top_sys_pll1_d16", NULL, 34125000),
++	FIXED_CLK(CLK_TOP_SYSPLL4_D2, "top_sys_pll4_d2", NULL, 109200000),
 +};
 +
 +static const char * const audio_parents[] = {
@@ -1958,7 +1958,7 @@ index 6985bf93b..881139456 100644
  
  	/*
 diff --git a/sound/soc/codecs/mt6357.c b/sound/soc/codecs/mt6357.c
-index 988728df1..83028197c 100644
+index 988728df1..717157056 100644
 --- a/sound/soc/codecs/mt6357.c
 +++ b/sound/soc/codecs/mt6357.c
 @@ -532,6 +532,7 @@ static int mt_aif_out_event(struct snd_soc_dapm_widget *w,
@@ -1977,7 +1977,7 @@ index 988728df1..83028197c 100644
  	switch (event) {
  	case SND_SOC_DAPM_PRE_PMU:
  		switch (mic_type) {
-@@ -1715,6 +1717,18 @@ static int mt6357_codec_probe(struct snd_soc_component *codec)
+@@ -1715,6 +1717,25 @@ static int mt6357_codec_probe(struct snd_soc_component *codec)
  	/* Enable audio part */
  	regmap_update_bits(priv->regmap, MT6357_DCXO_CW14,
  			   MT6357_XO_AUDIO_EN_M_MASK, MT6357_XO_AUDIO_EN_M_ENABLE);
@@ -1993,10 +1993,17 @@ index 988728df1..83028197c 100644
 +	/* The vendor driver enables the audio clock (bit0) for capture too. */
 +	regmap_update_bits(priv->regmap, MT6357_AUDDEC_ANA_CON11,
 +			   0x1, 0x1);
++
++	/*
++	 * Force MTKAIF protocol 1 on the PMIC side.  The mainline driver
++	 * only touches the loopback bit, leaving the protocol bits at their
++	 * reset value, which may not match the AFE.
++	 */
++	regmap_write(priv->regmap, MT6357_AFE_ADDA_MTKAIF_CFG0, 0x0);
  	/* Disable HeadphoneL/HeadphoneR short circuit protection */
  	regmap_update_bits(priv->regmap, MT6357_AUDDEC_ANA_CON0,
  			   MT6357_AUD_HPR_SC_VAUDP15_MASK |
-@@ -1827,10 +1841,15 @@ static int mt6357_platform_driver_probe(struct platform_device *pdev)
+@@ -1827,10 +1848,15 @@ static int mt6357_platform_driver_probe(struct platform_device *pdev)
  	if (!pdev->dev.dma_mask)
  		pdev->dev.dma_mask = &pdev->dev.coherent_dma_mask;
  
@@ -2016,7 +2023,7 @@ index 988728df1..83028197c 100644
  }
  
  static const struct platform_device_id mt6357_platform_ids[] = {
-@@ -1842,7 +1861,6 @@ MODULE_DEVICE_TABLE(platform, mt6357_platform_ids);
+@@ -1842,7 +1868,6 @@ MODULE_DEVICE_TABLE(platform, mt6357_platform_ids);
  static struct platform_driver mt6357_platform_driver = {
  	.driver = {
  		.name = "mt6357-sound",
@@ -2161,10 +2168,10 @@ index 000000000..d4a5488f1
 +obj-$(CONFIG_SND_SOC_MT6739_MT6357) += mt6739-mt6357.o
 diff --git a/sound/soc/mediatek/mt6739/mt6739-afe-clk.c b/sound/soc/mediatek/mt6739/mt6739-afe-clk.c
 new file mode 100644
-index 000000000..a5629ece7
+index 000000000..a44fe3678
 --- /dev/null
 +++ b/sound/soc/mediatek/mt6739/mt6739-afe-clk.c
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,185 @@
 +// SPDX-License-Identifier: GPL-2.0
 +//
 +// mt6739-afe-clk.c  --  Mediatek 6739 afe clock ctrl
@@ -2255,12 +2262,17 @@ index 000000000..a5629ece7
 +		goto CLK_MTKAIF_26M_ERR;
 +	}
 +
++	/*
++	 * MT6739 runs the AFE from syspll3_d4 (54.6 MHz), unlike MT6797
++	 * which selects clk26m.  The stock clock tree shows audio_sel on
++	 * syspll3_d4; a 26 MHz AFE clock leaves the memif DMA stalled.
++	 */
 +	ret = clk_set_parent(afe_priv->clk[CLK_TOP_MUX_AUD],
-+			     afe_priv->clk[CLK_CLK26M]);
++			     afe_priv->clk[CLK_TOP_SYSPLL3_D4]);
 +	if (ret) {
 +		dev_err(afe->dev, "%s(), clk_set_parent %s-%s fail %d\n",
 +			__func__, aud_clks[CLK_TOP_MUX_AUD],
-+			aud_clks[CLK_CLK26M], ret);
++			aud_clks[CLK_TOP_SYSPLL3_D4], ret);
 +		goto CLK_MUX_AUDIO_ERR;
 +	}
 +
@@ -2268,6 +2280,21 @@ index 000000000..a5629ece7
 +	if (ret) {
 +		dev_err(afe->dev, "%s(), clk_prepare_enable %s fail %d\n",
 +			__func__, aud_clks[CLK_TOP_MUX_AUD_BUS], ret);
++		goto CLK_MUX_AUDIO_ERR;
++	}
++
++	/*
++	 * The AFE memif/DMA runs from the audio bus clock, not from the 26M
++	 * AFE clock.  The vendor selects syspll1_d4 here; the bootloader
++	 * default is not guaranteed, and an unclocked bus leaves the VUL
++	 * pointer stuck even though the AFE registers are readable.
++	 */
++	ret = clk_set_parent(afe_priv->clk[CLK_TOP_MUX_AUD_BUS],
++			     afe_priv->clk[CLK_TOP_SYSPLL1_D4]);
++	if (ret) {
++		dev_err(afe->dev, "%s(), clk_set_parent %s-%s fail %d\n",
++			__func__, aud_clks[CLK_TOP_MUX_AUD_BUS],
++			aud_clks[CLK_TOP_SYSPLL1_D4], ret);
 +		goto CLK_MUX_AUDIO_ERR;
 +	}
 +
@@ -2286,6 +2313,14 @@ index 000000000..a5629ece7
 +	ret = clk_prepare_enable(afe_priv->clk[CLK_AUD_DAC_PREDIS]);
 +	if (ret)
 +		goto CLK_AUD_DAC_PREDIS_ERR;
++
++	dev_info(afe->dev,
++		 "clk afe=%lu adc=%lu mtkaif=%lu mux=%lu bus=%lu\n",
++		 clk_get_rate(afe_priv->clk[CLK_AUD_AFE]),
++		 clk_get_rate(afe_priv->clk[CLK_AUD_ADC]),
++		 clk_get_rate(afe_priv->clk[CLK_MTKAIF_26M]),
++		 clk_get_rate(afe_priv->clk[CLK_TOP_MUX_AUD]),
++		 clk_get_rate(afe_priv->clk[CLK_TOP_MUX_AUD_BUS]));
 +
 +	return 0;
 +
@@ -3352,7 +3387,7 @@ index 000000000..c44add18f
 +MODULE_LICENSE("GPL v2");
 diff --git a/sound/soc/mediatek/mt6739/mt6739-dai-adda.c b/sound/soc/mediatek/mt6739/mt6739-dai-adda.c
 new file mode 100644
-index 000000000..35d668a5a
+index 000000000..14f69d923
 --- /dev/null
 +++ b/sound/soc/mediatek/mt6739/mt6739-dai-adda.c
 @@ -0,0 +1,308 @@
@@ -3424,8 +3459,8 @@ index 000000000..35d668a5a
 +		 * this pad (the mt6797 NEWIF registers are not used).
 +		 */
 +		regmap_write(afe->regmap, AFE_AUD_PAD_TOP_CFG, 0x31);
-+		/* MTKAIF protocol 2, as used by the mainline MT6357 codec. */
-+		regmap_write(afe->regmap, AFE_ADDA_MTKAIF_CFG0, 0x00010000);
++		/* MTKAIF protocol 1, matching the MT6739/MT6357 vendor path. */
++		regmap_write(afe->regmap, AFE_ADDA_MTKAIF_CFG0, 0x0);
 +		regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0,
 +				   0x1, 0x0);
 +		break;
