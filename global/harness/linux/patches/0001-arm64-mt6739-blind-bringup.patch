@@ -1958,26 +1958,260 @@ index 6985bf93b..881139456 100644
  
  	/*
 diff --git a/sound/soc/codecs/mt6357.c b/sound/soc/codecs/mt6357.c
-index 988728df1..717157056 100644
+index 988728df1..7d8db7f3d 100644
 --- a/sound/soc/codecs/mt6357.c
 +++ b/sound/soc/codecs/mt6357.c
-@@ -532,6 +532,7 @@ static int mt_aif_out_event(struct snd_soc_dapm_widget *w,
+@@ -507,6 +507,9 @@ static int mt6357_set_ul_sine_gen(struct mt6357_priv *priv, bool enable)
+ 		regmap_update_bits(priv->regmap, MT6357_AFE_AUD_PAD_TOP,
+ 				   MT6357_AUD_PAD_TX_FIFO_NORMAL_PATH_MASK,
+ 				   MT6357_AUD_PAD_TX_FIFO_NORMAL_PATH_ENABLE);
++		/* sine table amplitude/enable, as the vendor debug path does */
++		regmap_write(priv->regmap, MT6357_AFE_SGEN_CFG0, 0x0080);
++		regmap_write(priv->regmap, MT6357_AFE_SGEN_CFG1, 0x0101);
+ 		/* UL turn on */
+ 		regmap_update_bits(priv->regmap, MT6357_AFE_UL_SRC_CON0_L,
+ 				   MT6357_UL_SRC_ON_TMP_CTL_MASK,
+@@ -525,6 +528,102 @@ static int mt6357_set_ul_sine_gen(struct mt6357_priv *priv, bool enable)
+ 	return 0;
+ }
+ 
++/*
++ * The PMIC audio digital block (SDM, FIFO, scrambler) is shared by the uplink
++ * and the downlink.  Both directions must have it running before the MTKAIF
++ * link carries data, so reference count its power state instead of letting
++ * either DAPM event turn it off under the other stream.
++ */
++static void mt6357_aud_digital_power(struct mt6357_priv *priv, bool enable)
++{
++	unsigned int con0 = MT6357_CCI_AUD_ANACK_INVERT |
++			    (4 << MT6357_CCI_AUDIO_FIFO_WPTR_SFT) |
++			    MT6357_CCI_SCRAMBLER_CG_ENABLE |
++			    MT6357_CCI_RAND_ENABLE |
++			    MT6357_CCI_SPLT_SCRMB_CLK_ON |
++			    MT6357_CCI_SPLT_SCRMB_ON |
++			    MT6357_CCI_ZERO_PADDING_DISABLE;
++
++	if (enable) {
++		if (priv->aud_digital_refcnt++)
++			return;
++
++		/* Audio system digital clock power down release */
++		regmap_write(priv->regmap, MT6357_AFUNC_AUD_CON2,
++			     MT6357_CCI_AUDIO_FIFO_DISABLE |
++			     MT6357_CCI_ACD_MODE_NORMAL_PATH |
++			     MT6357_CCI_AFIFO_CLK_PWDB_ON |
++			     MT6357_CCI_ACD_FUNC_RSTB_RESET);
++		/* sdm audio fifo clock power on */
++		regmap_write(priv->regmap, MT6357_AFUNC_AUD_CON0,
++			     con0 | MT6357_CCI_SCRAMBLER_ENABLE);
++		/* scrambler clock on enable */
++		regmap_write(priv->regmap, MT6357_AFUNC_AUD_CON2,
++			     MT6357_CCI_AUDIO_FIFO_DISABLE |
++			     MT6357_CCI_ACD_MODE_TEST_PATH |
++			     MT6357_CCI_AFIFO_CLK_PWDB_ON |
++			     MT6357_CCI_ACD_FUNC_RSTB_RELEASE);
++		/* sdm fifo enable */
++		regmap_write(priv->regmap, MT6357_AFUNC_AUD_CON2,
++			     MT6357_CCI_AUDIO_FIFO_ENABLE |
++			     MT6357_CCI_ACD_MODE_TEST_PATH |
++			     MT6357_CCI_AFIFO_CLK_PWDB_ON |
++			     MT6357_CCI_ACD_FUNC_RSTB_RELEASE);
++	} else {
++		if (!priv->aud_digital_refcnt ||
++		    --priv->aud_digital_refcnt)
++			return;
++
++		/* sdm fifo disable and scrambler off */
++		regmap_write(priv->regmap, MT6357_AFUNC_AUD_CON2,
++			     MT6357_CCI_AUDIO_FIFO_DISABLE |
++			     MT6357_CCI_ACD_MODE_TEST_PATH |
++			     MT6357_CCI_AFIFO_CLK_PWDB_DOWN |
++			     MT6357_CCI_ACD_FUNC_RSTB_RESET);
++		regmap_write(priv->regmap, MT6357_AFUNC_AUD_CON0,
++			     con0 | MT6357_CCI_SCRAMBLER_DISABLE);
++	}
++}
++
++static void mt6357_dump_capture_regs(struct mt6357_priv *priv, const char *tag)
++{
++	static const char *const names[] = {
++		"CkPdn", "TopCon0", "UlDl", "UlSrcH", "UlSrcL", "AfeTop",
++		"AfuCon0", "AfuCon2", "Fifo", "PadTop", "RxCfg0", "RxCfg1",
++		"RxCfg2", "Dec11", "Dec12", "Dec13", "Dcxo", "TxCfg1",
++		"TxMon0", "TxMon1", "Dec0", "Enc0", "Enc1", "Enc2", "Enc3",
++		"Enc6", "Enc8", "Enc9", "GpioMode3",
++	};
++	static const unsigned int regs[] = {
++		MT6357_AUD_TOP_CKPDN_CON0, MT6357_AUDIO_TOP_CON0,
++		MT6357_AFE_UL_DL_CON0, MT6357_AFE_UL_SRC_CON0_H,
++		MT6357_AFE_UL_SRC_CON0_L, MT6357_AFE_TOP_CON0,
++		MT6357_AFUNC_AUD_CON0, MT6357_AFUNC_AUD_CON2,
++		MT6357_AFE_ADDA_MTKAIF_FIFO_CFG0, MT6357_AFE_AUD_PAD_TOP,
++		MT6357_AFE_ADDA_MTKAIF_RX_CFG0, MT6357_AFE_ADDA_MTKAIF_RX_CFG1,
++		MT6357_AFE_ADDA_MTKAIF_RX_CFG2, MT6357_AUDDEC_ANA_CON11,
++		MT6357_AUDDEC_ANA_CON12, MT6357_AUDDEC_ANA_CON13,
++		MT6357_DCXO_CW14, MT6357_AFE_ADDA_MTKAIF_TX_CFG1,
++		0x212c, 0x212e,
++		MT6357_AUDDEC_ANA_CON0, MT6357_AUDENC_ANA_CON0,
++		MT6357_AUDENC_ANA_CON1, MT6357_AUDENC_ANA_CON2,
++		MT6357_AUDENC_ANA_CON3, MT6357_AUDENC_ANA_CON6,
++		MT6357_AUDENC_ANA_CON8, MT6357_AUDENC_ANA_CON9,
++		MT6357_GPIO_MODE3,
++	};
++	char buf[768];
++	unsigned int v;
++	int i, n = 0;
++
++	for (i = 0; i < ARRAY_SIZE(regs); i++) {
++		if (regmap_read(priv->regmap, regs[i], &v))
++			continue;
++		n += scnprintf(buf + n, sizeof(buf) - n, " %s=0x%x",
++			       names[i], v);
++	}
++	dev_dbg(priv->dev, "%s:%s\n", tag, buf);
++}
++
+ static int mt_aif_out_event(struct snd_soc_dapm_widget *w,
+ 			    struct snd_kcontrol *kcontrol,
+ 			    int event)
+@@ -532,6 +631,7 @@ static int mt_aif_out_event(struct snd_soc_dapm_widget *w,
  	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
  	struct mt6357_priv *priv = snd_soc_component_get_drvdata(cmpnt);
  
-+	dev_info(cmpnt->dev, "AIF1TX event %d\n", event);
++	dev_dbg(cmpnt->dev, "AIF1TX event %d\n", event);
  	switch (event) {
  	case SND_SOC_DAPM_PRE_PMU:
  		set_capture_gpio(priv, true);
-@@ -599,6 +600,7 @@ static int mt_mic_type_event(struct snd_soc_dapm_widget *w,
+@@ -555,6 +655,26 @@ static int mt_adc_supply_event(struct snd_soc_dapm_widget *w,
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_PRE_PMU:
++		/*
++		 * Bring up the PMIC audio digital block.  The mainline driver
++		 * only did this for playback; without it the MTKAIF uplink
++		 * has no SDM/FIFO clock and the AFE DMA never advances.
++		 */
++		mt6357_aud_digital_power(priv, true);
++
++		/* Power up the audio top clock block, as the vendor capture path does. */
++		regmap_update_bits(priv->regmap, MT6357_AUDIO_TOP_CON0,
++				   0xdfbf, 0x8000);
++
++		/*
++		 * The vendor turns on the audio 26M plus the NCP/ZCD engine
++		 * clocks for capture (writes 0 to mask 0x66).  DAPM only
++		 * powers AUD_CK/AUDIF_CK, leaving AUDNCP_CK and ZCD13M_CK
++		 * gated off, which leaves the ADC without its 26M clock.
++		 */
++		regmap_update_bits(priv->regmap, MT6357_AUD_TOP_CKPDN_CON0,
++				   0x66, 0x0);
++
+ 		/* Enable audio ADC CLKGEN  */
+ 		regmap_update_bits(priv->regmap, MT6357_AUDDEC_ANA_CON11,
+ 				   MT6357_RSTB_ENCODER_VA28_MASK, MT6357_RSTB_ENCODER_VA28_ENABLE);
+@@ -567,6 +687,17 @@ static int mt_adc_supply_event(struct snd_soc_dapm_widget *w,
+ 				   MT6357_LCLDO_ENC_REMOTE_SENSE_VA28_MASK,
+ 				   MT6357_VA28REFGEN_EN_VA28_ENABLE |
+ 				   MT6357_LCLDO_ENC_REMOTE_SENSE_VA28_ENABLE);
++		/*
++		 * The vendor enables the -1.2V NV regulator for the ADC as
++		 * well; mainline only did it on the playback path, which
++		 * leaves the encoder biased off and the samples at zero.
++		 * Keep it on across capture stop; playback owns its own
++		 * enable/disable pair.
++		 */
++		regmap_update_bits(priv->regmap, MT6357_AUDDEC_ANA_CON13,
++				   MT6357_NVREG_EN_VAUDP15_MASK,
++				   MT6357_NVREG_EN_VAUDP15_ENABLE);
++		usleep_range(100, 120);
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
+ 		/* LCLDO_ENC remote sense off */
+@@ -583,6 +714,7 @@ static int mt_adc_supply_event(struct snd_soc_dapm_widget *w,
+ 		regmap_update_bits(priv->regmap, MT6357_AUDDEC_ANA_CON11,
+ 				   MT6357_RSTB_ENCODER_VA28_MASK,
+ 				   MT6357_RSTB_ENCODER_VA28_DISABLE);
++		mt6357_aud_digital_power(priv, false);
+ 		break;
+ 	default:
+ 		break;
+@@ -599,6 +731,7 @@ static int mt_mic_type_event(struct snd_soc_dapm_widget *w,
  	struct mt6357_priv *priv = snd_soc_component_get_drvdata(cmpnt);
  	unsigned int mic_type = dapm_kcontrol_get_value(w->kcontrols[0]);
  
-+	dev_info(cmpnt->dev, "mic type event %d type %u\n", event, mic_type);
++	dev_dbg(cmpnt->dev, "mic type event %d type %u\n", event, mic_type);
  	switch (event) {
  	case SND_SOC_DAPM_PRE_PMU:
  		switch (mic_type) {
-@@ -1715,6 +1717,25 @@ static int mt6357_codec_probe(struct snd_soc_component *codec)
+@@ -773,6 +906,9 @@ static int adc_enable_event(struct snd_soc_dapm_widget *w,
+ 				   MT6357_AUDPREAMPLGAIN_MASK, lgain);
+ 		regmap_update_bits(priv->regmap, MT6357_AUDENC_ANA_CON1,
+ 				   MT6357_AUDPREAMPRGAIN_MASK, rgain);
++		/* aud_pad TX + RX fifos, as the vendor test path sets both. */
++		regmap_write(priv->regmap, MT6357_AFE_AUD_PAD_TOP, 0x3131);
++		mt6357_dump_capture_regs(priv, "adc-on");
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
+ 		/* UL turn off */
+@@ -923,54 +1059,15 @@ static int mt_audio_in_event(struct snd_soc_dapm_widget *w,
+ 		regmap_update_bits(priv->regmap, MT6357_AUDDEC_ANA_CON6,
+ 				   MT6357_HPRL_MAIN_CMFB_LOOP_MASK,
+ 				   MT6357_HPRL_MAIN_CMFB_LOOP_DISABLE);
+-		/* Audio system digital clock power down release */
+-		regmap_write(priv->regmap, MT6357_AFUNC_AUD_CON2,
+-			     MT6357_CCI_AUDIO_FIFO_DISABLE |
+-			     MT6357_CCI_ACD_MODE_NORMAL_PATH |
+-			     MT6357_CCI_AFIFO_CLK_PWDB_ON |
+-			     MT6357_CCI_ACD_FUNC_RSTB_RESET);
+-		/* sdm audio fifo clock power on */
+-		regmap_write(priv->regmap, MT6357_AFUNC_AUD_CON0,
+-			     MT6357_CCI_AUD_ANACK_INVERT |
+-			     (4 << MT6357_CCI_AUDIO_FIFO_WPTR_SFT) |
+-			     MT6357_CCI_SCRAMBLER_CG_ENABLE |
+-			     MT6357_CCI_RAND_ENABLE |
+-			     MT6357_CCI_SPLT_SCRMB_CLK_ON |
+-			     MT6357_CCI_SPLT_SCRMB_ON |
+-			     MT6357_CCI_ZERO_PADDING_DISABLE |
+-			     MT6357_CCI_SCRAMBLER_ENABLE);
+-		/* scrambler clock on enable */
+-		regmap_write(priv->regmap, MT6357_AFUNC_AUD_CON2,
+-			     MT6357_CCI_AUDIO_FIFO_DISABLE |
+-			     MT6357_CCI_ACD_MODE_TEST_PATH |
+-			     MT6357_CCI_AFIFO_CLK_PWDB_ON |
+-			     MT6357_CCI_ACD_FUNC_RSTB_RELEASE);
+-		/* sdm power on */
+-		regmap_write(priv->regmap, MT6357_AFUNC_AUD_CON2,
+-			     MT6357_CCI_AUDIO_FIFO_ENABLE |
+-			     MT6357_CCI_ACD_MODE_TEST_PATH |
+-			     MT6357_CCI_AFIFO_CLK_PWDB_ON |
+-			     MT6357_CCI_ACD_FUNC_RSTB_RELEASE);
++		/* Audio system digital clock / SDM FIFO bring-up */
++		mt6357_aud_digital_power(priv, true);
+ 
+ 		configure_downlinks(priv, true);
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
+ 		configure_downlinks(priv, false);
+ 		/* DL scrambler disabling sequence */
+-		regmap_write(priv->regmap, MT6357_AFUNC_AUD_CON2,
+-			     MT6357_CCI_AUDIO_FIFO_DISABLE |
+-			     MT6357_CCI_ACD_MODE_TEST_PATH |
+-			     MT6357_CCI_AFIFO_CLK_PWDB_DOWN |
+-			     MT6357_CCI_ACD_FUNC_RSTB_RESET);
+-		regmap_write(priv->regmap, MT6357_AFUNC_AUD_CON0,
+-			     MT6357_CCI_AUD_ANACK_INVERT |
+-			     (4 << MT6357_CCI_AUDIO_FIFO_WPTR_SFT) |
+-			     MT6357_CCI_SCRAMBLER_CG_ENABLE |
+-			     MT6357_CCI_RAND_ENABLE |
+-			     MT6357_CCI_SPLT_SCRMB_CLK_ON |
+-			     MT6357_CCI_SPLT_SCRMB_ON |
+-			     MT6357_CCI_ZERO_PADDING_DISABLE |
+-			     MT6357_CCI_SCRAMBLER_DISABLE);
++		mt6357_aud_digital_power(priv, false);
+ 
+ 		set_playback_gpio(priv, false);
+ 
+@@ -1715,6 +1812,28 @@ static int mt6357_codec_probe(struct snd_soc_component *codec)
  	/* Enable audio part */
  	regmap_update_bits(priv->regmap, MT6357_DCXO_CW14,
  			   MT6357_XO_AUDIO_EN_M_MASK, MT6357_XO_AUDIO_EN_M_ENABLE);
@@ -2000,10 +2234,13 @@ index 988728df1..717157056 100644
 +	 * reset value, which may not match the AFE.
 +	 */
 +	regmap_write(priv->regmap, MT6357_AFE_ADDA_MTKAIF_CFG0, 0x0);
++
++	/* MTKAIF FIFO enable; the vendor PMIC has 0x1 here. */
++	regmap_write(priv->regmap, 0x2128, 0x1);
  	/* Disable HeadphoneL/HeadphoneR short circuit protection */
  	regmap_update_bits(priv->regmap, MT6357_AUDDEC_ANA_CON0,
  			   MT6357_AUD_HPR_SC_VAUDP15_MASK |
-@@ -1827,10 +1848,15 @@ static int mt6357_platform_driver_probe(struct platform_device *pdev)
+@@ -1827,10 +1946,15 @@ static int mt6357_platform_driver_probe(struct platform_device *pdev)
  	if (!pdev->dev.dma_mask)
  		pdev->dev.dma_mask = &pdev->dev.coherent_dma_mask;
  
@@ -2023,7 +2260,7 @@ index 988728df1..717157056 100644
  }
  
  static const struct platform_device_id mt6357_platform_ids[] = {
-@@ -1842,7 +1868,6 @@ MODULE_DEVICE_TABLE(platform, mt6357_platform_ids);
+@@ -1842,7 +1966,6 @@ MODULE_DEVICE_TABLE(platform, mt6357_platform_ids);
  static struct platform_driver mt6357_platform_driver = {
  	.driver = {
  		.name = "mt6357-sound",
@@ -2031,6 +2268,39 @@ index 988728df1..717157056 100644
  	},
  	.probe = mt6357_platform_driver_probe,
  	.id_table = mt6357_platform_ids,
+diff --git a/sound/soc/codecs/mt6357.h b/sound/soc/codecs/mt6357.h
+index 7f6fccada..4fd1c8755 100644
+--- a/sound/soc/codecs/mt6357.h
++++ b/sound/soc/codecs/mt6357.h
+@@ -582,12 +582,20 @@
+ #define MT6357_AFUNC_AUD_CON0			0x2116
+ #define MT6357_AFUNC_AUD_CON2			0x211A
+ #define MT6357_AFE_ADDA_MTKAIF_CFG0		0x2134
++#define MT6357_AFE_ADDA_MTKAIF_RX_CFG0		0x2136
++#define MT6357_AFE_ADDA_MTKAIF_RX_CFG1		0x2138
++#define MT6357_AFE_ADDA_MTKAIF_RX_CFG2		0x213A
++#define MT6357_AFE_ADDA_MTKAIF_TX_CFG1		0x213E
++#define MT6357_AFE_ADDA_MTKAIF_FIFO_CFG0	0x2128
+ #define MT6357_AFE_SGEN_CFG0			0x2140
++#define MT6357_AFE_SGEN_CFG1			0x2142
+ #define MT6357_AFE_DCCLK_CFG0			0x2146
+ #define MT6357_AFE_DCCLK_CFG1			0x2148
+ #define MT6357_AFE_AUD_PAD_TOP			0x214C
+ #define MT6357_AUDENC_ANA_CON0			0x2188
+ #define MT6357_AUDENC_ANA_CON1			0x218A
++#define MT6357_AUDENC_ANA_CON2			0x218C
++#define MT6357_AUDENC_ANA_CON3			0x218E
+ #define MT6357_AUDENC_ANA_CON6			0x2194
+ #define MT6357_AUDENC_ANA_CON7			0x2196
+ #define MT6357_AUDENC_ANA_CON8			0x2198
+@@ -656,5 +664,7 @@ struct mt6357_priv {
+ 	struct regmap *regmap;
+ 	bool pull_down_needed;
+ 	int hp_channel_number;
++	/* Uplink and downlink share the PMIC audio digital block. */
++	int aud_digital_refcnt;
+ };
+ #endif
 diff --git a/sound/soc/mediatek/Kconfig b/sound/soc/mediatek/Kconfig
 index 10ca8bcca..abe03352c 100644
 --- a/sound/soc/mediatek/Kconfig
@@ -2075,29 +2345,42 @@ index 4b55434f2..014130157 100644
  obj-$(CONFIG_SND_SOC_MT7986) += mt7986/
  obj-$(CONFIG_SND_SOC_MT8173) += mt8173/
 diff --git a/sound/soc/mediatek/common/mtk-afe-fe-dai.c b/sound/soc/mediatek/common/mtk-afe-fe-dai.c
-index ba0c9db4c..aac5bafdf 100644
+index ba0c9db4c..91aefc8d0 100644
 --- a/sound/soc/mediatek/common/mtk-afe-fe-dai.c
 +++ b/sound/soc/mediatek/common/mtk-afe-fe-dai.c
 @@ -144,6 +144,10 @@ int mtk_afe_fe_hw_params(struct snd_pcm_substream *substream,
  	memset_io((void __force __iomem *)substream->runtime->dma_area, 0,
  		  substream->runtime->dma_bytes);
  
-+	dev_info(afe->dev, "%s %s dma_addr=%pad bytes=0x%zx\n", __func__,
++	dev_dbg(afe->dev, "%s %s dma_addr=%pad bytes=0x%zx\n", __func__,
 +		 memif->data->name, &substream->runtime->dma_addr,
 +		 substream->runtime->dma_bytes);
 +
  	/* set addr */
  	ret = mtk_memif_set_addr(afe, id,
  				 substream->runtime->dma_area,
-@@ -221,6 +225,33 @@ int mtk_afe_fe_trigger(struct snd_pcm_substream *substream, int cmd,
+@@ -214,6 +218,15 @@ int mtk_afe_fe_trigger(struct snd_pcm_substream *substream, int cmd,
+ 	switch (cmd) {
+ 	case SNDRV_PCM_TRIGGER_START:
+ 	case SNDRV_PCM_TRIGGER_RESUME:
++		/*
++		 * The MTKAIF aud_pad FIFO must be armed after the codec's MISO
++		 * clock/pads are up.  Re-program it here, at trigger time,
++		 * when the codec DAPM path is guaranteed to be powered.
++		 */
++		regmap_write(afe->regmap, 0xe40, 0x31);
++		regmap_write(afe->regmap, 0xe00, 0x0);
++		regmap_update_bits(afe->regmap, 0xe20, 0x1, 0x0);
++
+ 		ret = mtk_memif_set_enable(afe, id);
+ 		if (ret) {
+ 			dev_err(afe->dev, "%s(), error, id %d, memif enable, ret %d\n",
+@@ -221,6 +234,20 @@ int mtk_afe_fe_trigger(struct snd_pcm_substream *substream, int cmd,
  			return ret;
  		}
  
 +		{
 +			unsigned int dac_con0 = 0, base = 0, cur = 0;
-+			unsigned int adda_ul = 0, mtkaif = 0, rxcfg = 0;
-+			unsigned int top = 0, pad = 0, c21 = 0, c22 = 0;
-+			unsigned int adda_on = 0;
 +
 +			regmap_read(afe->regmap, memif->data->enable_reg,
 +				    &dac_con0);
@@ -2105,19 +2388,9 @@ index ba0c9db4c..aac5bafdf 100644
 +				    &base);
 +			regmap_read(afe->regmap, memif->data->reg_ofs_cur,
 +				    &cur);
-+			regmap_read(afe->regmap, 0x114, &adda_ul);
-+			regmap_read(afe->regmap, 0xe00, &mtkaif);
-+			regmap_read(afe->regmap, 0xe20, &rxcfg);
-+			regmap_read(afe->regmap, 0x000, &top);
-+			regmap_read(afe->regmap, 0xe40, &pad);
-+			regmap_read(afe->regmap, 0x470, &c21);
-+			regmap_read(afe->regmap, 0x474, &c22);
-+			regmap_read(afe->regmap, 0x124, &adda_on);
-+			dev_info(afe->dev,
-+				 "trigger %s start DAC_CON0=0x%x base=0x%x cur=0x%x ADDA_UL=0x%x ADDA_ON=0x%x MTKAIF=0x%x RXCFG=0x%x TOP=0x%x PAD=0x%x C21=0x%x C22=0x%x\n",
-+				 memif->data->name, dac_con0, base, cur,
-+				 adda_ul, adda_on, mtkaif, rxcfg, top, pad,
-+				 c21, c22);
++			dev_dbg(afe->dev,
++				 "trigger %s start DAC_CON0=0x%x base=0x%x cur=0x%x\n",
++				 memif->data->name, dac_con0, base, cur);
 +		}
 +
  		/* set irq counter */
@@ -2168,10 +2441,10 @@ index 000000000..d4a5488f1
 +obj-$(CONFIG_SND_SOC_MT6739_MT6357) += mt6739-mt6357.o
 diff --git a/sound/soc/mediatek/mt6739/mt6739-afe-clk.c b/sound/soc/mediatek/mt6739/mt6739-afe-clk.c
 new file mode 100644
-index 000000000..a44fe3678
+index 000000000..de173de10
 --- /dev/null
 +++ b/sound/soc/mediatek/mt6739/mt6739-afe-clk.c
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,191 @@
 +// SPDX-License-Identifier: GPL-2.0
 +//
 +// mt6739-afe-clk.c  --  Mediatek 6739 afe clock ctrl
@@ -2183,6 +2456,7 @@ index 000000000..a44fe3678
 +
 +#include "mt6739-afe-common.h"
 +#include "mt6739-afe-clk.h"
++#include "mt6739-reg.h"
 +
 +enum {
 +	CLK_INFRA_SYS_AUD,
@@ -2314,13 +2588,18 @@ index 000000000..a44fe3678
 +	if (ret)
 +		goto CLK_AUD_DAC_PREDIS_ERR;
 +
-+	dev_info(afe->dev,
++	dev_dbg(afe->dev,
 +		 "clk afe=%lu adc=%lu mtkaif=%lu mux=%lu bus=%lu\n",
 +		 clk_get_rate(afe_priv->clk[CLK_AUD_AFE]),
 +		 clk_get_rate(afe_priv->clk[CLK_AUD_ADC]),
 +		 clk_get_rate(afe_priv->clk[CLK_MTKAIF_26M]),
 +		 clk_get_rate(afe_priv->clk[CLK_TOP_MUX_AUD]),
 +		 clk_get_rate(afe_priv->clk[CLK_TOP_MUX_AUD_BUS]));
++
++	/* Enable the audio system dynamic clock management, as the vendor does. */
++	regmap_update_bits(afe->regmap, AUDIO_TOP_CON0,
++			   AHB_IDLE_EN_EXT_MASK_SFT,
++			   AHB_IDLE_EN_EXT_MASK_SFT);
 +
 +	return 0;
 +
@@ -2447,10 +2726,10 @@ index 000000000..1aace07df
 +#endif
 diff --git a/sound/soc/mediatek/mt6739/mt6739-afe-pcm.c b/sound/soc/mediatek/mt6739/mt6739-afe-pcm.c
 new file mode 100644
-index 000000000..c44add18f
+index 000000000..2e6ac1d24
 --- /dev/null
 +++ b/sound/soc/mediatek/mt6739/mt6739-afe-pcm.c
-@@ -0,0 +1,934 @@
+@@ -0,0 +1,926 @@
 +// SPDX-License-Identifier: GPL-2.0
 +//
 +// Mediatek ALSA SoC AFE platform driver for 6739
@@ -2731,12 +3010,12 @@ index 000000000..c44add18f
 +
 +/* dma widget & routes*/
 +static const struct snd_kcontrol_new memif_ul1_ch1_mix[] = {
-+	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN21,
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH1", AFE_CONN9,
 +				    I_ADDA_UL_CH1, 1, 0),
 +};
 +
 +static const struct snd_kcontrol_new memif_ul1_ch2_mix[] = {
-+	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN22,
++	SOC_DAPM_SINGLE_AUTODISABLE("ADDA_UL_CH2", AFE_CONN10,
 +				    I_ADDA_UL_CH2, 1, 0),
 +};
 +
@@ -2982,70 +3261,77 @@ index 000000000..c44add18f
 +};
 +
 +static const struct mtk_base_irq_data irq_data[MT6739_IRQ_NUM] = {
++	/*
++	 * MT6739 keeps the IRQ enable bits in AFE_IRQ_MCU_CON (0x3a0) but the
++	 * 4-bit mode fields in AFE_IRQ_MCU_CON1 (0x2e4), at 4 * irq.  The
++	 * mt6797 layout that this driver was copied from packed both into one
++	 * register, so writing the mode into 0x3a0 used to turn on unrelated
++	 * IRQs and leave their status bits set (an interrupt storm).
++	 */
 +	[MT6739_IRQ_1] = {
 +		.id = MT6739_IRQ_1,
 +		.irq_cnt_reg = AFE_IRQ_MCU_CNT1,
 +		.irq_cnt_shift = AFE_IRQ_MCU_CNT1_SFT,
 +		.irq_cnt_maskbit = AFE_IRQ_MCU_CNT1_MASK,
-+		.irq_fs_reg = AFE_IRQ_MCU_CON,
-+		.irq_fs_shift = IRQ1_MCU_MODE_SFT,
-+		.irq_fs_maskbit = IRQ1_MCU_MODE_MASK,
++		.irq_fs_reg = AFE_IRQ_MCU_CON1,
++		.irq_fs_shift = 4,
++		.irq_fs_maskbit = 0xf,
 +		.irq_en_reg = AFE_IRQ_MCU_CON,
-+		.irq_en_shift = IRQ1_MCU_ON_SFT,
++		.irq_en_shift = 1,
 +		.irq_clr_reg = AFE_IRQ_MCU_CLR,
-+		.irq_clr_shift = IRQ1_MCU_CLR_SFT,
++		.irq_clr_shift = 1,
 +	},
 +	[MT6739_IRQ_2] = {
 +		.id = MT6739_IRQ_2,
 +		.irq_cnt_reg = AFE_IRQ_MCU_CNT2,
 +		.irq_cnt_shift = AFE_IRQ_MCU_CNT2_SFT,
 +		.irq_cnt_maskbit = AFE_IRQ_MCU_CNT2_MASK,
-+		.irq_fs_reg = AFE_IRQ_MCU_CON,
-+		.irq_fs_shift = IRQ2_MCU_MODE_SFT,
-+		.irq_fs_maskbit = IRQ2_MCU_MODE_MASK,
++		.irq_fs_reg = AFE_IRQ_MCU_CON1,
++		.irq_fs_shift = 8,
++		.irq_fs_maskbit = 0xf,
 +		.irq_en_reg = AFE_IRQ_MCU_CON,
-+		.irq_en_shift = IRQ2_MCU_ON_SFT,
++		.irq_en_shift = 2,
 +		.irq_clr_reg = AFE_IRQ_MCU_CLR,
-+		.irq_clr_shift = IRQ2_MCU_CLR_SFT,
++		.irq_clr_shift = 2,
 +	},
 +	[MT6739_IRQ_3] = {
 +		.id = MT6739_IRQ_3,
 +		.irq_cnt_reg = AFE_IRQ_MCU_CNT3,
 +		.irq_cnt_shift = AFE_IRQ_MCU_CNT3_SFT,
 +		.irq_cnt_maskbit = AFE_IRQ_MCU_CNT3_MASK,
-+		.irq_fs_reg = AFE_IRQ_MCU_CON,
-+		.irq_fs_shift = IRQ3_MCU_MODE_SFT,
-+		.irq_fs_maskbit = IRQ3_MCU_MODE_MASK,
++		.irq_fs_reg = AFE_IRQ_MCU_CON1,
++		.irq_fs_shift = 12,
++		.irq_fs_maskbit = 0xf,
 +		.irq_en_reg = AFE_IRQ_MCU_CON,
-+		.irq_en_shift = IRQ3_MCU_ON_SFT,
++		.irq_en_shift = 3,
 +		.irq_clr_reg = AFE_IRQ_MCU_CLR,
-+		.irq_clr_shift = IRQ3_MCU_CLR_SFT,
++		.irq_clr_shift = 3,
 +	},
 +	[MT6739_IRQ_4] = {
 +		.id = MT6739_IRQ_4,
 +		.irq_cnt_reg = AFE_IRQ_MCU_CNT4,
 +		.irq_cnt_shift = AFE_IRQ_MCU_CNT4_SFT,
 +		.irq_cnt_maskbit = AFE_IRQ_MCU_CNT4_MASK,
-+		.irq_fs_reg = AFE_IRQ_MCU_CON,
-+		.irq_fs_shift = IRQ4_MCU_MODE_SFT,
-+		.irq_fs_maskbit = IRQ4_MCU_MODE_MASK,
++		.irq_fs_reg = AFE_IRQ_MCU_CON1,
++		.irq_fs_shift = 16,
++		.irq_fs_maskbit = 0xf,
 +		.irq_en_reg = AFE_IRQ_MCU_CON,
-+		.irq_en_shift = IRQ4_MCU_ON_SFT,
++		.irq_en_shift = 4,
 +		.irq_clr_reg = AFE_IRQ_MCU_CLR,
-+		.irq_clr_shift = IRQ4_MCU_CLR_SFT,
++		.irq_clr_shift = 4,
 +	},
 +	[MT6739_IRQ_7] = {
 +		.id = MT6739_IRQ_7,
-+		.irq_cnt_reg = AFE_IRQ_MCU_CNT7,
-+		.irq_cnt_shift = AFE_IRQ_MCU_CNT7_SFT,
-+		.irq_cnt_maskbit = AFE_IRQ_MCU_CNT7_MASK,
-+		.irq_fs_reg = AFE_IRQ_MCU_CON,
-+		.irq_fs_shift = IRQ7_MCU_MODE_SFT,
-+		.irq_fs_maskbit = IRQ7_MCU_MODE_MASK,
++		.irq_cnt_reg = AFE_IRQ_MCU_CNT5,
++		.irq_cnt_shift = AFE_IRQ_MCU_CNT5_SFT,
++		.irq_cnt_maskbit = AFE_IRQ_MCU_CNT5_MASK,
++		.irq_fs_reg = AFE_IRQ_MCU_CON1,
++		.irq_fs_shift = 20,
++		.irq_fs_maskbit = 0xf,
 +		.irq_en_reg = AFE_IRQ_MCU_CON,
-+		.irq_en_shift = IRQ7_MCU_ON_SFT,
++		.irq_en_shift = 5,
 +		.irq_clr_reg = AFE_IRQ_MCU_CLR,
-+		.irq_clr_shift = IRQ7_MCU_CLR_SFT,
++		.irq_clr_shift = 5,
 +	},
 +};
 +
@@ -3065,25 +3351,9 @@ index 000000000..c44add18f
 +	struct mtk_base_afe *afe = dev;
 +	struct mtk_base_afe_irq *irq;
 +	unsigned int status;
-+	unsigned int mcu_en;
-+	int ret;
 +	int i;
-+	irqreturn_t irq_ret = IRQ_HANDLED;
 +
-+	/* get irq that is sent to MCU */
-+	regmap_read(afe->regmap, AFE_IRQ_MCU_EN, &mcu_en);
-+
-+	ret = regmap_read(afe->regmap, AFE_IRQ_MCU_STATUS, &status);
-+	if (ret || (status & mcu_en) == 0) {
-+		dev_err(afe->dev, "%s(), irq status err, ret %d, status 0x%x, mcu_en 0x%x\n",
-+			__func__, ret, status, mcu_en);
-+
-+		/* only clear IRQ which is sent to MCU */
-+		status = mcu_en & AFE_IRQ_STATUS_BITS;
-+
-+		irq_ret = IRQ_NONE;
-+		goto err_irq;
-+	}
++	regmap_read(afe->regmap, AFE_IRQ_MCU_STATUS, &status);
 +
 +	for (i = 0; i < MT6739_MEMIF_NUM; i++) {
 +		struct mtk_base_afe_memif *memif = &afe->memif[i];
@@ -3097,13 +3367,14 @@ index 000000000..c44add18f
 +			snd_pcm_period_elapsed(memif->substream);
 +	}
 +
-+err_irq:
-+	/* clear irq */
-+	regmap_write(afe->regmap,
-+		     AFE_IRQ_MCU_CLR,
-+		     status & AFE_IRQ_STATUS_BITS);
++	/*
++	 * Clear the IRQ status bits and the matching "miss" bits (bit 16 +
++	 * IRQ number).  The miss bits are level-triggered too: leaving one
++	 * set keeps the AFE interrupt asserted forever.
++	 */
++	regmap_write(afe->regmap, AFE_IRQ_MCU_CLR, status & 0x1fff1fff);
 +
-+	return irq_ret;
++	return IRQ_HANDLED;
 +}
 +
 +static int mt6739_afe_runtime_suspend(struct device *dev)
@@ -3231,7 +3502,7 @@ index 000000000..c44add18f
 +		afe_top = devm_ioremap(&pdev->dev, 0x1000629c, 0x4);
 +		if (afe_top) {
 +			writel(0xd, afe_top);
-+			dev_info(dev, "AFE: power top 0x%x\n", readl(afe_top));
++			dev_dbg(dev, "AFE: power top 0x%x\n", readl(afe_top));
 +		}
 +	}
 +
@@ -3249,7 +3520,7 @@ index 000000000..c44add18f
 +		unsigned int val = 0;
 +
 +		regmap_read(afe->regmap, AFE_DAC_CON0, &val);
-+		dev_info(dev, "AFE: DAC_CON0=0x%x\n", val);
++		dev_dbg(dev, "AFE: DAC_CON0=0x%x\n", val);
 +	}
 +
 +	/* init memif */
@@ -3320,9 +3591,9 @@ index 000000000..c44add18f
 +	pm_runtime_enable(dev);
 +	if (!pm_runtime_enabled(dev))
 +		goto err_pm_disable;
-+	dev_info(dev, "AFE: runtime resume\n");
++	dev_dbg(dev, "AFE: runtime resume\n");
 +	pm_runtime_get_sync(&pdev->dev);
-+	dev_info(dev, "AFE: runtime resumed\n");
++	dev_dbg(dev, "AFE: runtime resumed\n");
 +
 +	/* register component */
 +	ret = devm_snd_soc_register_component(dev, &mtk_afe_pcm_platform,
@@ -3331,7 +3602,7 @@ index 000000000..c44add18f
 +		dev_warn(dev, "err_platform\n");
 +		goto err_pm_disable;
 +	}
-+	dev_info(dev, "AFE: platform component registered\n");
++	dev_dbg(dev, "AFE: platform component registered\n");
 +
 +	ret = devm_snd_soc_register_component(afe->dev,
 +				     &mt6739_afe_pcm_dai_component,
@@ -3341,7 +3612,7 @@ index 000000000..c44add18f
 +		dev_warn(dev, "err_dai_component\n");
 +		goto err_pm_disable;
 +	}
-+	dev_info(dev, "AFE: DAI component registered\n");
++	dev_dbg(dev, "AFE: DAI component registered\n");
 +
 +	return 0;
 +
@@ -4475,10 +4746,10 @@ index 000000000..30d2537bc
 +
 diff --git a/sound/soc/mediatek/mt6739/mt6739-reg.h b/sound/soc/mediatek/mt6739/mt6739-reg.h
 new file mode 100644
-index 000000000..1b446d750
+index 000000000..d3ebbf688
 --- /dev/null
 +++ b/sound/soc/mediatek/mt6739/mt6739-reg.h
-@@ -0,0 +1,1019 @@
+@@ -0,0 +1,1020 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * mt6739-reg.h  --  Mediatek 6739 audio driver reg definition
@@ -4580,6 +4851,7 @@ index 000000000..1b446d750
 +#define AFE_IRQ3_MCU_CNT_MON      0x0398
 +#define AFE_IRQ4_MCU_CNT_MON      0x039c
 +#define AFE_IRQ_MCU_CON           0x03a0
++#define AFE_IRQ_MCU_CON1          0x02e4
 +#define AFE_IRQ_MCU_STATUS        0x03a4
 +#define AFE_IRQ_MCU_CLR           0x03a8
 +#define AFE_IRQ_MCU_CNT1          0x03ac

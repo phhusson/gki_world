@@ -70,6 +70,8 @@ int main(void)
 				     "PGA L Mux", "1", NULL };
 		char *set_pgar[] = { "/gkiw-amixer", "set",
 				     "PGA R Mux", "1", NULL };
+		char *set_micvol[] = { "/gkiw-amixer", "set",
+				      "Mic Volume", "4", NULL };
 		char *arec[] = { "/gkiw-arec", "2", NULL };
 
 		/* The ASoC card probe is deferred until the codec is ready. */
@@ -97,6 +99,7 @@ int main(void)
 		run("/gkiw-amixer", set_mic);
 		run("/gkiw-amixer", set_pgal);
 		run("/gkiw-amixer", set_pgar);
+		run("/gkiw-amixer", set_micvol);
 		run("/gkiw-arec", arec);
 	}
 

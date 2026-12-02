@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <sys/ioctl.h>
@@ -70,7 +71,7 @@ static void set_any(struct snd_pcm_hw_params *p)
 	int i;
 
 	memset(p, 0, sizeof(*p));
-	p->flags = SNDRV_PCM_HW_PARAMS_NORESAMPLE;
+	p->flags = 0;
 
 	for (i = 0; i <= SNDRV_PCM_HW_PARAM_LAST_MASK -
 			SNDRV_PCM_HW_PARAM_FIRST_MASK; i++)
@@ -101,19 +102,26 @@ static int find_pcm(char *path, size_t len)
 
 	while (fgets(line, sizeof(line), f)) {
 		int card, dev;
+		char candidate[64];
 
-		printf("pcm: %s", line);
-		if (!strstr(line, "Capture_1") || !strstr(line, "capture"))
+		if (!strstr(line, "capture"))
 			continue;
 		if (sscanf(line, "%d-%d:", &card, &dev) != 2)
 			continue;
-		snprintf(path, len, "/dev/snd/pcmC%dD%dc", card, dev);
-		fclose(f);
-		return 0;
+		snprintf(candidate, sizeof(candidate),
+			 "/dev/snd/pcmC%dD%dc", card, dev);
+		if (strstr(line, "Capture_1")) {
+			snprintf(path, len, "%s", candidate);
+			fclose(f);
+			return 0;
+		}
+		/* Remember the first capture PCM as a fallback. */
+		if (path[0] == '\0')
+			snprintf(path, len, "%s", candidate);
 	}
 
 	fclose(f);
-	return -1;
+	return path[0] ? 0 : -1;
 }
 
 /* Streaming single-bin Goertzel detector. */
@@ -153,7 +161,7 @@ int main(int argc, char **argv)
 	struct snd_pcm_hw_params params;
 	struct snd_xferi xfer;
 	unsigned int period_size = 1024, channels = 2;
-	int fd, seconds = 3, ret;
+	int fd, seconds = 3, ret, fix_channels = 0;
 	int16_t *buf;
 	unsigned long long frames = 0, total;
 	double *sumsq;
@@ -165,6 +173,7 @@ int main(int argc, char **argv)
 	int nzfound = 0, periods = 0;
 	struct goertzel tone100, tone1k;
 	char path[64];
+	time_t deadline;
 
 	setvbuf(stdout, NULL, _IONBF, 0);
 	setvbuf(stderr, NULL, _IONBF, 0);
@@ -175,6 +184,10 @@ int main(int argc, char **argv)
 		seconds = 1;
 	if (seconds > MAX_SECONDS)
 		seconds = MAX_SECONDS;
+	if (argc > 2)
+		fix_channels = atoi(argv[2]);
+	if (fix_channels > MAX_CHANNELS)
+		fix_channels = MAX_CHANNELS;
 
 	if (find_pcm(path, sizeof(path))) {
 		fprintf(stderr, "no capture PCM found\n");
@@ -182,7 +195,7 @@ int main(int argc, char **argv)
 	}
 	printf("using %s\n", path);
 
-	fd = open(path, O_RDWR);
+	fd = open(path, O_RDWR | O_NONBLOCK);
 	if (fd < 0) {
 		perror(path);
 		return 1;
@@ -200,8 +213,10 @@ int main(int argc, char **argv)
 		     SNDRV_PCM_SUBFORMAT_STD);
 	param_interval(&params, SNDRV_PCM_HW_PARAM_RATE)->min = RATE;
 	param_interval(&params, SNDRV_PCM_HW_PARAM_RATE)->max = RATE;
-	param_interval(&params, SNDRV_PCM_HW_PARAM_CHANNELS)->min = 1;
-	param_interval(&params, SNDRV_PCM_HW_PARAM_CHANNELS)->max = 2;
+	param_interval(&params, SNDRV_PCM_HW_PARAM_CHANNELS)->min =
+		fix_channels ? (unsigned int)fix_channels : 1;
+	param_interval(&params, SNDRV_PCM_HW_PARAM_CHANNELS)->max =
+		fix_channels ? (unsigned int)fix_channels : 2;
 
 	if (xioctl(fd, SNDRV_PCM_IOCTL_HW_REFINE, &params, "hw_refine"))
 		return 1;
@@ -228,6 +243,7 @@ int main(int argc, char **argv)
 		return 1;
 
 	total = (unsigned long long)seconds * RATE;
+	deadline = time(NULL) + seconds + 1;
 
 	goertzel_init(&tone100, 100.0, RATE);
 	goertzel_init(&tone1k, 1000.0, RATE);
@@ -235,6 +251,11 @@ int main(int argc, char **argv)
 	while (frames < total) {
 		unsigned int n = period_size, c;
 		size_t i;
+
+		if (time(NULL) > deadline) {
+			printf("timeout after %llu frames\n", frames);
+			break;
+		}
 
 		if (total - frames < n)
 			n = total - frames;
@@ -244,6 +265,10 @@ int main(int argc, char **argv)
 		xfer.frames = n;
 		ret = ioctl(fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer);
 		if (ret < 0) {
+			if (errno == EAGAIN) {
+				usleep(10000);
+				continue;
+			}
 			if (errno == EPIPE) {
 				xioctl(fd, SNDRV_PCM_IOCTL_PREPARE, NULL,
 				       "prepare");
@@ -265,10 +290,6 @@ int main(int argc, char **argv)
 		for (i = 0; i < (size_t)xfer.result; i++) {
 			int32_t v0 = buf[i * channels];
 
-			if (v0 && nzfound < 12) {
-				printf("nz %llu:%d\n", idx_base + i, v0);
-				nzfound++;
-			}
 
 			goertzel_feed(&tone100, v0);
 			goertzel_feed(&tone1k, v0);
@@ -293,15 +314,6 @@ int main(int argc, char **argv)
 				}
 			}
 		}
-		if (periods < 20) {
-			unsigned long long nz = 0;
-
-			for (i = 0; i < (size_t)xfer.result; i++)
-				if (buf[i * channels])
-					nz++;
-			printf("period %d: %llu nonzero\n", periods, nz);
-			periods++;
-		}
 
 		frames += xfer.result;
 		idx_base += xfer.result;
@@ -311,13 +323,6 @@ int main(int argc, char **argv)
 		printf("ch%u: rms %.1f peak %llu\n", c,
 		       frames ? sqrt(sumsq[c] / frames) : 0.0, peak[c]);
 
-	printf("ch0 stats: mean %.1f min %d max %d zeros %llu clipped %llu\n",
-	       frames ? mean / frames : 0.0, vmin, vmax, zeros, clipped);
-	printf("first frames:");
-	if (frames > 0)
-		for (unsigned int k = 0; k < 8 && k < frames; k++)
-			printf(" %d", buf[k * channels]);
-	printf("\n");
 	printf("\n");
 	printf("tone 100Hz: %.1f  tone 1kHz: %.1f\n",
 	       goertzel_rms(&tone100), goertzel_rms(&tone1k));
