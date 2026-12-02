@@ -50,6 +50,7 @@ the stock boot image by itself because the dev loader has no storage backend.
 | Patch | What it adds |
 |-------|--------------|
 | `0101` | ARMv7 MSM8909 machine, stub GCC binding, Snapdragon LMB ceiling |
+| `0109` | PM8909 VADC battery voltage and linear-charger status driver |
 
 U-Boot's existing `ARCH_SNAPDRAGON` selects `ARM64`, which is unusable here:
 MSM8909 is four Cortex-A7 cores and has no AArch64 mode. The patch therefore
@@ -205,6 +206,42 @@ backlight LPG is switched off in `board_late_init()` as well.
 `fastboot reboot-bootloader` resets and boots `boot` again. LK fastboot is
 reached with the hardware key combo (or `adb reboot bootloader` when Android is
 installed).
+
+## Battery
+
+The second stage exposes a rough battery voltage and the linear-charger state,
+so a host-side harness can protect the pack:
+
+| fastboot getvar | Meaning |
+|-----------------|---------|
+| `battery-voltage` | battery voltage in mV (PM8909 VADC VBAT_SNS, 1/3 prescaler) |
+| `charger-online` | 1 when USB VBUS is valid |
+| `battery-status` | `Charging` when VBUS is valid and the charger is enabled, else `Discharging` |
+| `battery-current` | `unavailable` (no current ADC in use) |
+| `battery-current-sign` | 1 while charging, -1 otherwise |
+
+`global/harness/2ndstage/host/gkiw-fastboot battery` prints voltage, status
+and online (`--json` for scripting).
+
+`drivers/power/pm8909_battery.c` (patch `0109`) reads the legacy VADC at SPMI
+peripheral `0x31`: VBAT_SNS is channel 6 and the absolute calibration uses the
+internal 625 mV / 1.25 V reference channels, like the Linux `qcom-spmi-vadc`
+driver, then multiplies the 1/3 prescaler back.  The charger state is the
+USBIN-valid bit in the USB charge path (peripheral `0x13`, `INT_RT_STS` bit 1)
+and the charge-enable bit in `CHG_CTRL` (peripheral `0x10`, `0x49` bit 7).
+
+The status is power-path based, not a current measurement: a full pack still
+reads `Charging`, and a weak port can still drain the pack, so use the voltage
+trend for that.
+
+Verified on the AC50FHE with the USB cable attached, while in fastboot:
+
+```text
+$ gkiw-fastboot battery
+voltage: 3966 mV
+status:  Charging
+online:  1
+```
 
 ## Hardware
 

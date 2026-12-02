@@ -7,6 +7,7 @@ INFO lines produced by `oem pstore:<addr>:<size>`; each line is one chunk.
 """
 
 import argparse
+import json
 import os
 import re
 import struct
@@ -131,6 +132,36 @@ def cmd_pstore_display(args):
     return 0
 
 
+def cmd_battery(args):
+    names = (
+        "battery-voltage",
+        "battery-status",
+        "charger-online",
+        "battery-current",
+        "battery-current-sign",
+    )
+    values = {name: fastboot_getvar(name, args.serial) for name in names}
+
+    if values["battery-voltage"] is None:
+        print(
+            "battery variables not available (second stage too old?)",
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.json:
+        json.dump(values, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
+    print(f"voltage: {values['battery-voltage']} mV")
+    print(f"status:  {values['battery-status']}")
+    print(f"online:  {values['charger-online']}")
+    if values["battery-current"] not in (None, "unavailable"):
+        print(f"current: {values['battery-current']} mA")
+    return 0
+
+
 def cmd_log(args):
     size = int(args.size, 0) if args.size else None
 
@@ -216,6 +247,14 @@ def main():
     )
     pstore.add_argument("-o", "--output", default="pstore.bin")
     pstore.set_defaults(func=cmd_pstore)
+
+    battery = sub.add_parser(
+        "battery", help="read battery voltage and charger status"
+    )
+    battery.add_argument(
+        "--json", action="store_true", help="print the raw getvars as JSON"
+    )
+    battery.set_defaults(func=cmd_battery)
 
     log = sub.add_parser("log", help="parse the persistent 2ndstage console log")
     log.add_argument(

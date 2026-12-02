@@ -68,6 +68,25 @@ existing `ARCH_SNAPDRAGON` targets are AArch64, which cannot run on this
 Cortex-A7 SoC. The MSM8909 fragment adds USB fastboot, pstore and the watchdog;
 the device patch adds the board DTS, board hooks, defconfig and env.
 
+## Battery
+
+The second stage reads the PM8909 VADC battery voltage and the linear-charger
+state, so a host-side harness can keep the pack out of trouble:
+
+```text
+$ global/harness/2ndstage/host/gkiw-fastboot battery
+voltage: 3966 mV
+status:  Charging
+online:  1
+```
+
+The raw fastboot getvars are `battery-voltage` (mV), `charger-online`,
+`battery-status` and `battery-current-sign`; `battery-current` is
+`unavailable` (the linear charger has no current ADC in use).  The status is
+based on VBUS and the charge-enable bit, not a current measurement, so a full
+pack still says `Charging`; use the voltage trend to see whether the pack is
+actually gaining charge.
+
 ## Memory map and host helpers
 
 | Region | Address | Size |

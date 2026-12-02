@@ -1,0 +1,295 @@
+diff --git a/drivers/power/Kconfig b/drivers/power/Kconfig
+index b3fd0232938..7e0bc81429f 100644
+--- a/drivers/power/Kconfig
++++ b/drivers/power/Kconfig
+@@ -501,6 +501,14 @@ config POWER_I2C
+ 	  Not to be used for new designs and existing ones should be moved to
+ 	  the new PMIC interface based on driver model.
+ 
++config PM8909_BATTERY
++	bool "Qualcomm PM8909/PM8916 battery voltage and charger status"
++	depends on SPMI
++	help
++	  Read the battery voltage from the PMIC VADC and the linear
++	  charger's USB/charge-enable state.  Used by the second-stage
++	  fastboot battery variables.
++
+ config POWER_SPI
+ 	bool "SPI-based power control for legacy power_fsl driver"
+ 	depends on POWER_FSL && !POWER_I2C
+diff --git a/drivers/power/Makefile b/drivers/power/Makefile
+index 1a54898c874..85d687b0379 100644
+--- a/drivers/power/Makefile
++++ b/drivers/power/Makefile
+@@ -31,3 +31,4 @@ obj-$(CONFIG_POWER_FSL) += power_fsl.o
+ obj-$(CONFIG_$(PHASE_)POWER_I2C) += power_i2c.o
+ obj-$(CONFIG_POWER_SPI) += power_spi.o
+ obj-$(CONFIG_POWER_MT6323) += mt6323.o
++obj-$(CONFIG_PM8909_BATTERY) += pm8909_battery.o
+diff --git a/drivers/power/pm8909_battery.c b/drivers/power/pm8909_battery.c
+new file mode 100644
+index 00000000000..67dbf599f3f
+--- /dev/null
++++ b/drivers/power/pm8909_battery.c
+@@ -0,0 +1,229 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * PM8909/PM8916 battery voltage and linear-charger status.
++ *
++ * The VADC is the legacy (pre-ADC5) block at SPMI peripheral 0x31.  VBAT_SNS
++ * is channel 6 with a 1/3 prescaler.  Absolute calibration uses the internal
++ * 625 mV and 1.25 V reference channels, the same way the Linux
++ * qcom-spmi-vadc driver does:
++ *
++ *     mV = (code - ref625) * 625 / (ref1250 - ref625) + 625
++ *     uV = mV * 1000 * 3
++ *
++ * The linear battery charger is at peripheral 0x10 and its USB charge path at
++ * 0x13.  USBIN valid is the real-time USBIN bit; "charging" additionally
++ * requires the charge-enable bit in CHG_CTRL.
++ */
++
++#include <dm.h>
++#include <spmi/spmi.h>
++#include <power/pm8909_battery.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++
++#define PM8909_SPMI_USID		0
++
++#define PM8909_VADC_PID			0x31
++#define PM8909_VADC_PERPH_TYPE		0x04
++#define PM8909_VADC_PERPH_SUBTYPE	0x05
++#define PM8909_VADC_PERPH_TYPE_VADC	8
++
++#define PM8909_VADC_STATUS1		0x08
++#define PM8909_VADC_STATUS1_MASK	0x3
++#define PM8909_VADC_STATUS1_EOC		0x1
++
++#define PM8909_VADC_MODE_CTL		0x40
++#define PM8909_VADC_OP_MODE_NORMAL	0x0
++#define PM8909_VADC_OP_MODE_SHIFT	3
++#define PM8909_VADC_AMUX_TRIM_EN	BIT(1)
++#define PM8909_VADC_ADC_TRIM_EN		BIT(0)
++#define PM8909_VADC_EN_CTL1		0x46
++#define PM8909_VADC_EN			BIT(7)
++#define PM8909_VADC_CH_SEL_CTL		0x48
++#define PM8909_VADC_DIG_PARAM		0x50
++#define PM8909_VADC_HW_SETTLE_DELAY	0x51
++#define PM8909_VADC_CONV_REQ		0x52
++#define PM8909_VADC_CONV_REQ_SET	BIT(7)
++#define PM8909_VADC_FAST_AVG_CTL	0x5a
++#define PM8909_VADC_FAST_AVG_EN		0x5b
++#define PM8909_VADC_DATA		0x60
++
++#define PM8909_VADC_CH_VBAT_SNS		0x06
++#define PM8909_VADC_CH_REF_625MV	0x09
++#define PM8909_VADC_CH_REF_1250MV	0x0a
++
++#define PM8909_VADC_VBAT_PRESCALE	3
++#define PM8909_VADC_ABS_RANGE_MV	625
++
++#define PM8909_VADC_CONV_RETRIES	400
++#define PM8909_VADC_CONV_DELAY_US	500
++
++#define PM8909_CHGR_PID			0x10
++#define PM8909_CHGR_CHG_CTRL		0x49
++#define PM8909_CHGR_CHG_EN		BIT(7)
++
++#define PM8909_USB_PID			0x13
++#define PM8909_USB_INT_RT_STS		0x10
++#define PM8909_USB_USBIN_VALID		BIT(1)
++
++static int pm8909_pmic_read(struct udevice *bus, u8 pid, u8 reg, u8 *val)
++{
++	int ret = spmi_reg_read(bus, PM8909_SPMI_USID, pid, reg);
++
++	if (ret < 0)
++		return ret;
++	*val = ret;
++	return 0;
++}
++
++static int pm8909_pmic_write(struct udevice *bus, u8 pid, u8 reg, u8 val)
++{
++	return spmi_reg_write(bus, PM8909_SPMI_USID, pid, reg, val);
++}
++
++static int pm8909_get_spmi(struct udevice **bus)
++{
++	return uclass_get_device(UCLASS_SPMI, 0, bus);
++}
++
++static int pm8909_vadc_convert(struct udevice *bus, u8 channel, u16 *code)
++{
++	u8 lo, hi, status;
++	int ret, i;
++
++	ret = pm8909_pmic_write(bus, PM8909_VADC_PID, PM8909_VADC_MODE_CTL,
++				(PM8909_VADC_OP_MODE_NORMAL <<
++				 PM8909_VADC_OP_MODE_SHIFT) |
++				PM8909_VADC_ADC_TRIM_EN |
++				PM8909_VADC_AMUX_TRIM_EN);
++	if (ret)
++		return ret;
++	ret = pm8909_pmic_write(bus, PM8909_VADC_PID,
++				PM8909_VADC_CH_SEL_CTL, channel);
++	if (ret)
++		return ret;
++	ret = pm8909_pmic_write(bus, PM8909_VADC_PID,
++				PM8909_VADC_DIG_PARAM, 0);	/* 512 samples */
++	if (ret)
++		return ret;
++	ret = pm8909_pmic_write(bus, PM8909_VADC_PID,
++				PM8909_VADC_HW_SETTLE_DELAY, 0);
++	if (ret)
++		return ret;
++	ret = pm8909_pmic_write(bus, PM8909_VADC_PID,
++				PM8909_VADC_FAST_AVG_CTL, 0);
++	if (ret)
++		return ret;
++	ret = pm8909_pmic_write(bus, PM8909_VADC_PID,
++				PM8909_VADC_FAST_AVG_EN, 0);
++	if (ret)
++		return ret;
++	ret = pm8909_pmic_write(bus, PM8909_VADC_PID, PM8909_VADC_EN_CTL1,
++				PM8909_VADC_EN);
++	if (ret)
++		return ret;
++	ret = pm8909_pmic_write(bus, PM8909_VADC_PID, PM8909_VADC_CONV_REQ,
++				PM8909_VADC_CONV_REQ_SET);
++	if (ret)
++		goto out;
++
++	for (i = 0; i < PM8909_VADC_CONV_RETRIES; i++) {
++		ret = pm8909_pmic_read(bus, PM8909_VADC_PID,
++				       PM8909_VADC_STATUS1, &status);
++		if (ret)
++			goto out;
++		if ((status & PM8909_VADC_STATUS1_MASK) ==
++		    PM8909_VADC_STATUS1_EOC)
++			break;
++		udelay(PM8909_VADC_CONV_DELAY_US);
++	}
++	if (i == PM8909_VADC_CONV_RETRIES) {
++		ret = -ETIMEDOUT;
++		goto out;
++	}
++
++	ret = pm8909_pmic_read(bus, PM8909_VADC_PID, PM8909_VADC_DATA, &lo);
++	if (ret)
++		goto out;
++	ret = pm8909_pmic_read(bus, PM8909_VADC_PID, PM8909_VADC_DATA + 1,
++			       &hi);
++	if (ret)
++		goto out;
++	*code = ((u16)hi << 8) | lo;
++
++out:
++	pm8909_pmic_write(bus, PM8909_VADC_PID, PM8909_VADC_EN_CTL1, 0);
++	return ret;
++}
++
++int pm8909_battery_voltage_uv(int *uv)
++{
++	struct udevice *bus;
++	u8 type, subtype;
++	u16 ref1, ref625, code;
++	s32 mv;
++	int ret;
++
++	ret = pm8909_get_spmi(&bus);
++	if (ret)
++		return ret;
++
++	ret = pm8909_pmic_read(bus, PM8909_VADC_PID,
++			       PM8909_VADC_PERPH_TYPE, &type);
++	if (ret)
++		return ret;
++	ret = pm8909_pmic_read(bus, PM8909_VADC_PID,
++			       PM8909_VADC_PERPH_SUBTYPE, &subtype);
++	if (ret)
++		return ret;
++	if (type != PM8909_VADC_PERPH_TYPE_VADC)
++		return -ENODEV;
++
++	ret = pm8909_vadc_convert(bus, PM8909_VADC_CH_REF_1250MV, &ref1);
++	if (ret)
++		return ret;
++	ret = pm8909_vadc_convert(bus, PM8909_VADC_CH_REF_625MV, &ref625);
++	if (ret)
++		return ret;
++	ret = pm8909_vadc_convert(bus, PM8909_VADC_CH_VBAT_SNS, &code);
++	if (ret)
++		return ret;
++
++	if (ref1 <= ref625)
++		return -EIO;
++
++	/* Work in millivolts so the 32-bit ARM build needs no 64-bit div. */
++	mv = ((s32)code - (s32)ref625) * PM8909_VADC_ABS_RANGE_MV /
++	     ((s32)ref1 - (s32)ref625) + PM8909_VADC_ABS_RANGE_MV;
++	if (mv < 0)
++		mv = 0;
++
++	*uv = mv * 1000 * PM8909_VADC_VBAT_PRESCALE;
++
++	return 0;
++}
++
++int pm8909_charger_status(int *online, int *charging)
++{
++	struct udevice *bus;
++	u8 usb_rt_sts, chg_ctrl;
++	int ret;
++
++	ret = pm8909_get_spmi(&bus);
++	if (ret)
++		return ret;
++
++	ret = pm8909_pmic_read(bus, PM8909_USB_PID, PM8909_USB_INT_RT_STS,
++			       &usb_rt_sts);
++	if (ret)
++		return ret;
++	ret = pm8909_pmic_read(bus, PM8909_CHGR_PID, PM8909_CHGR_CHG_CTRL,
++			       &chg_ctrl);
++	if (ret)
++		return ret;
++
++	*online = !!(usb_rt_sts & PM8909_USB_USBIN_VALID);
++	*charging = *online && !!(chg_ctrl & PM8909_CHGR_CHG_EN);
++
++	return 0;
++}
+diff --git a/include/power/pm8909_battery.h b/include/power/pm8909_battery.h
+new file mode 100644
+index 00000000000..92eda965034
+--- /dev/null
++++ b/include/power/pm8909_battery.h
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * PM8909/PM8916 battery voltage and linear-charger status.
++ */
++
++#ifndef __POWER_PM8909_BATTERY_H
++#define __POWER_PM8909_BATTERY_H
++
++/**
++ * pm8909_battery_voltage_uv() - read the battery voltage
++ * @uv: returns the battery voltage in microvolts
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++int pm8909_battery_voltage_uv(int *uv);
++
++/**
++ * pm8909_charger_status() - read the linear charger state
++ * @online: returns 1 when USB VBUS is valid, 0 otherwise
++ * @charging: returns 1 when VBUS is valid and charging is enabled
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++int pm8909_charger_status(int *online, int *charging);
++
++#endif /* __POWER_PM8909_BATTERY_H */
