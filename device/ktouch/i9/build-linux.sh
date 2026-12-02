@@ -113,6 +113,10 @@ if [ -n "$DTB_OVERLAY" ]; then
 	# Boolean properties cannot be overridden by an overlay; drop HS400
 	# until the pad tuning is ported.
 	fdtput -d "$TMP/board.dtb" /msdc@11230000 mmc-hs400-1_8v
+	# The stock mmsys node lists itself as its own CAM_MDP clock, which
+	# makes the clock core report a dependency cycle once mainline binds it.
+	fdtput -d "$TMP/board.dtb" /mmsys_config@14000000 clocks || true
+	fdtput -d "$TMP/board.dtb" /mmsys_config@14000000 clock-names || true
 	DTB=$TMP/board.dtb
 fi
 

@@ -1,9 +1,9 @@
 # MT6739 display / hardware composer
 
-Status: **scaffolding**. The SoC plumbing for mainline DRM/KMS and the OVL
-composer data is in place; the display power/clock/SMI and DSI bring-up are
-still missing, so the pipeline does not probe on hardware yet. This note is the
-working map for the port.
+Status: **wired, not lit**. The SoC plumbing, the MM power domain, the mmsys
+clock gates, the OVL composer data and the stock-DTB overlay for the DDP
+components are in place and boot cleanly. The DSI controller/PHY and the panel
+node are the remaining blockers before the pipeline can bind and scan out.
 
 ## Hardware
 
@@ -120,3 +120,8 @@ MIPITX PHY and replay the panel init sequence.
 - `drivers/clk/mediatek/clk-mt6739-mm.c`: the mmsys gate bank
   (0x100/0x104/0x108) with `mm_sel` as a fixed placeholder parent until the
   real CLK_CFG_0 mux is modelled.
+- `device/ktouch/i9/stock-msdc-overlay.dts`: the stock `scpsys`/`mmsys` nodes
+  are re-pointed at the mainline drivers, and OVL0/RDMA0/COLOR0/CCORR0/AAL0/
+  GAMMA0/DITHER0/mutex get the mainline compatibles, MM clock and `mm` power
+  domain.  The board still boots and records microphone audio with this
+  overlay.

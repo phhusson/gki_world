@@ -442,4 +442,98 @@
 			};
 		};
 	};
+
+	/* Display power domain: the SPM lives in the second stock reg. */
+	fragment@14 {
+		target = <&scpsys>;
+		__overlay__ {
+			compatible = "mediatek,mt6739-scpsys";
+			reg = <0 0x10006000 0 0x1000>;
+			infracfg = <&infracfg_ao>;
+			#power-domain-cells = <1>;
+		};
+	};
+
+	/* mmsys: mainline driver + the clk-mt6739-mm gate provider. */
+	fragment@15 {
+		target = <&mmsys_config>;
+		__overlay__ {
+			compatible = "mediatek,mt6739-mmsys", "syscon";
+			#clock-cells = <1>;
+			#reset-cells = <1>;
+		};
+	};
+
+	/* OVL0: the 4-layer hardware composer. */
+	fragment@16 {
+		target = <&disp_ovl0>;
+		__overlay__ {
+			compatible = "mediatek,mt6739-disp-ovl";
+			clocks = <&mmsys_config 12>;
+			power-domains = <&scpsys 0>;
+		};
+	};
+
+	/* Remaining DDP components of the primary path. */
+	fragment@17 {
+		target-path = "/disp_rdma0@1400b000";
+		__overlay__ {
+			compatible = "mediatek,mt8173-disp-rdma";
+			clocks = <&mmsys_config 13>;
+			power-domains = <&scpsys 0>;
+		};
+	};
+
+	fragment@18 {
+		target-path = "/disp_color0@1400d000";
+		__overlay__ {
+			compatible = "mediatek,mt8173-disp-color";
+			clocks = <&mmsys_config 15>;
+			power-domains = <&scpsys 0>;
+		};
+	};
+
+	fragment@19 {
+		target-path = "/disp_ccorr0@1400e000";
+		__overlay__ {
+			compatible = "mediatek,mt8183-disp-ccorr";
+			clocks = <&mmsys_config 16>;
+			power-domains = <&scpsys 0>;
+		};
+	};
+
+	fragment@20 {
+		target = <&disp_aal0>;
+		__overlay__ {
+			compatible = "mediatek,mt8173-disp-aal";
+			clocks = <&mmsys_config 17>;
+			power-domains = <&scpsys 0>;
+		};
+	};
+
+	fragment@21 {
+		target-path = "/disp_gamma0@14010000";
+		__overlay__ {
+			compatible = "mediatek,mt8173-disp-gamma";
+			clocks = <&mmsys_config 18>;
+			power-domains = <&scpsys 0>;
+		};
+	};
+
+	fragment@22 {
+		target-path = "/disp_dither0@14011000";
+		__overlay__ {
+			compatible = "mediatek,mt8183-disp-dither";
+			clocks = <&mmsys_config 19>;
+			power-domains = <&scpsys 0>;
+		};
+	};
+
+	fragment@23 {
+		target = <&disp_mutex>;
+		__overlay__ {
+			compatible = "mediatek,mt6795-disp-mutex";
+			power-domains = <&scpsys 0>;
+		};
+	};
 };
