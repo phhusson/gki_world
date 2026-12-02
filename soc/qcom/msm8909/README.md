@@ -81,10 +81,28 @@ bookkeeping.
 
 The MDP3 DRM/KMS driver (`patches/0002-mdp3-drm.patch`) takes over the primary
 DMA and the DSI-video timing generator that the bootloader left running. It
-exposes a fixed RGB888 CRTC/plane and a DPI connector, and `enable()`
-programs the DSI-video timing, the DMA geometry and the interface enable;
-page flips write the buffer's DMA address to the MDP3 primary DMA (register
-`0x90008`). The MDSS clocks/GDSC are held on.
+exposes one primary plane and a DPI connector; `enable()` programs the
+DSI-video timing, the DMA geometry and the interface enable, and page flips
+write the buffer's DMA address to the MDP3 primary DMA (register `0x90008`).
+The MDSS clocks/GDSC are held on.
+
+The primary plane accepts RGB888, XRGB8888 and RGB565 framebuffers; the DMA
+unpacks the input format and always outputs 8-bit RGB to the DSI video
+interface.  The fbdev client format can be selected at boot with
+`mdp3_drm.client_format=rgb888` (default), `xrgb8888` or `rgb565`; the three
+paths have been verified with fb0 at 24/32/16 bpp and 2160/2880/1440 byte
+strides.
+
+Framebuffers may be larger than the panel: the plane's source rectangle
+selects the scanned-out 720x1280 window and `fb->pitches[0]` is the stride.
+The destination must still be the whole panel and the source window exactly
+720x1280; the plane check rejects out-of-bounds sources, smaller windows and
+sub-panel destinations.  Scaling, placement, rotation, alpha/blending,
+YUV/CSC, cursor, gamma/dither, overlay planes and vblank events are not
+implemented yet.  The hardware also has a second DMA pipe and a PPP blit
+engine (scaling, rotation, alpha, CSC, dither, gamma), but they are not wired
+into the DRM plane model.  There is no hardware composer: userspace has to
+compose all layers into a single full-screen buffer.
 
 Framebuffers are physically contiguous GEM DMA buffers, not shmem behind the
 apps SMMU. The `qcom,msm-iommu-v2` driver binds and allocates IOVAs, but the
