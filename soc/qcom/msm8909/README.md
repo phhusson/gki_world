@@ -101,8 +101,8 @@ byte strides; the RGB888 path is the one verified end-to-end on the panel.
 
 The primary plane scans out the framebuffer at its native 720x1280 size;
 primary-plane scaling, placement/panning, rotation, alpha/blending, YUV/CSC,
-gamma/dither, general overlay planes and vblank events are not implemented
-yet.  A plane check that tried to enforce this was removed again: it rejected
+gamma/dither and general overlay planes are not implemented yet.  A plane check
+that tried to enforce this was removed again: it rejected
 the fbdev's initial atomic commit, so the driver never programmed the DMA and
 the panel kept scanning LK's splash buffer (garbage once that memory was
 reused).
@@ -129,6 +129,16 @@ MDP3's SID 0xc00 fetches are not translated (LCDC underflow, no context
 fault), so board DTs detach the MDP3 from the IOMMU and the driver uses
 `drm_gem_dma` (`CONFIG_DRM_GEM_DMA_HELPER`). The IOMMU path is left commented
 out until the SMMU stream mapping is understood.
+
+Vblank and page-flip completion use the MDP3 interrupt (GIC SPI 72).  The
+driver requests the line, enables the LCDC start-of-frame bit in the pipe's
+`enable_vblank` callback, calls `drm_crtc_handle_vblank()` from the handler and
+arms the pending atomic event after programming the DMA address;
+`drm_crtc_vblank_on/off()` bracket the pipe enable/disable.  The interrupt runs
+only while a client holds a vblank reference (the DRM core's disable timer),
+so the idle `/proc/interrupts` count stops rising.  Without the event arming,
+the atomic helper's per-commit `flip_done` never fires and every later commit
+waits 10 s, so this is required for fbcon and compositors alike.
 
 The DSI host, PHY/PLL and panel init are still the bootloader's; device layers
 describe their panel. There is no suspend/resume or runtime modeset path yet.

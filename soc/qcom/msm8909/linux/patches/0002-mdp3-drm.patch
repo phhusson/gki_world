@@ -53,10 +53,10 @@ index 000000000..ad9b77f8c
 +obj-$(CONFIG_DRM_MDP3) += mdp3_drm.o
 diff --git a/drivers/gpu/drm/mdp3/mdp3_drm.c b/drivers/gpu/drm/mdp3/mdp3_drm.c
 new file mode 100644
-index 000000000..6cd49ba5d
+index 000000000..c187681d0
 --- /dev/null
 +++ b/drivers/gpu/drm/mdp3/mdp3_drm.c
-@@ -0,0 +1,704 @@
+@@ -0,0 +1,815 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MDP3 display controller (MSM8909).
@@ -101,6 +101,7 @@ index 000000000..6cd49ba5d
 +#include <drm/drm_modes.h>
 +#include <drm/drm_probe_helper.h>
 +#include <drm/drm_simple_kms_helper.h>
++#include <drm/drm_vblank.h>
 +
 +#define MDP3_REG_DMA_P_CONFIG		0x90000
 +#define MDP3_REG_DMA_P_SIZE		0x90004
@@ -108,6 +109,12 @@ index 000000000..6cd49ba5d
 +#define MDP3_REG_DMA_P_IBUF_Y_STRIDE	0x9000c
 +#define MDP3_REG_DMA_P_OUT_XY		0x90010
 +#define MDP3_REG_DMA_P_FETCH_CFG	0x90074
++
++#define MDP3_REG_INTR_ENABLE		0x0020
++#define MDP3_REG_INTR_STATUS		0x0024
++#define MDP3_REG_INTR_CLEAR		0x0028
++#define MDP3_INTR_LCDC_START_OF_FRAME	BIT(15)
++#define MDP3_INTR_LCDC_UNDERFLOW	BIT(16)
 +
 +#define MDP3_REG_DMA_P_CURSOR_FORMAT	0x90040
 +#define MDP3_REG_DMA_P_CURSOR_SIZE	0x90044
@@ -189,6 +196,7 @@ index 000000000..6cd49ba5d
 +	struct drm_simple_display_pipe pipe;
 +	struct drm_plane cursor;
 +	struct drm_connector connector;
++	int irq;
 +	struct mutex map_lock;
 +	struct list_head maps;
 +};
@@ -336,6 +344,46 @@ index 000000000..6cd49ba5d
 +	mdp3_unmap_fb(mdp3, state->fb);
 +}
 +
++static irqreturn_t mdp3_irq_handler(int irq, void *data)
++{
++	struct mdp3_drm *mdp3 = data;
++	u32 status = readl(mdp3->base + MDP3_REG_INTR_STATUS);
++	u32 handled = status & (MDP3_INTR_LCDC_START_OF_FRAME |
++				MDP3_INTR_LCDC_UNDERFLOW);
++
++	/* The status register is only cleared through INTR_CLEAR. */
++	writel(status, mdp3->base + MDP3_REG_INTR_CLEAR);
++
++	if (!handled)
++		return IRQ_NONE;
++
++	if (handled & MDP3_INTR_LCDC_START_OF_FRAME)
++		drm_crtc_handle_vblank(&mdp3->pipe.crtc);
++	if (handled & MDP3_INTR_LCDC_UNDERFLOW)
++		dev_warn_ratelimited(mdp3->dev, "LCDC underflow\n");
++
++	return IRQ_HANDLED;
++}
++
++static int mdp3_pipe_enable_vblank(struct drm_simple_display_pipe *pipe)
++{
++	struct mdp3_drm *mdp3 = container_of(pipe, struct mdp3_drm, pipe);
++	u32 mask = readl(mdp3->base + MDP3_REG_INTR_ENABLE);
++
++	writel(mask | MDP3_INTR_LCDC_START_OF_FRAME,
++	       mdp3->base + MDP3_REG_INTR_ENABLE);
++	return 0;
++}
++
++static void mdp3_pipe_disable_vblank(struct drm_simple_display_pipe *pipe)
++{
++	struct mdp3_drm *mdp3 = container_of(pipe, struct mdp3_drm, pipe);
++	u32 mask = readl(mdp3->base + MDP3_REG_INTR_ENABLE);
++
++	writel(mask & ~MDP3_INTR_LCDC_START_OF_FRAME,
++	       mdp3->base + MDP3_REG_INTR_ENABLE);
++}
++
 +static void mdp3_set_timing(struct mdp3_drm *mdp3,
 +			    const struct drm_display_mode *mode)
 +{
@@ -406,6 +454,24 @@ index 000000000..6cd49ba5d
 +	writel(0x40, mdp3->base + MDP3_REG_DMA_P_FETCH_CFG);
 +}
 +
++static void mdp3_finish_vblank_event(struct drm_simple_display_pipe *pipe)
++{
++	struct drm_crtc *crtc = &pipe->crtc;
++	struct drm_pending_vblank_event *event;
++
++	if (!crtc->state || !crtc->state->event)
++		return;
++
++	event = crtc->state->event;
++	crtc->state->event = NULL;
++	spin_lock_irq(&crtc->dev->event_lock);
++	if (drm_crtc_vblank_get(crtc) == 0)
++		drm_crtc_arm_vblank_event(crtc, event);
++	else
++		drm_crtc_send_vblank_event(crtc, event);
++	spin_unlock_irq(&crtc->dev->event_lock);
++}
++
 +static void mdp3_pipe_update(struct drm_simple_display_pipe *pipe,
 +			     struct drm_plane_state *old_state)
 +{
@@ -429,6 +495,13 @@ index 000000000..6cd49ba5d
 +	addr += (state->src.x1 >> 16) * fb->format->cpp[0];
 +
 +	writel((u32)addr, mdp3->base + MDP3_REG_DMA_P_IBUF_ADDR);
++
++	/*
++	 * The simple-pipe helper does not consume the pending vblank event;
++	 * arm it after the DMA address has been written so the next vsync both
++	 * latches the new buffer and completes the flip.
++	 */
++	mdp3_finish_vblank_event(pipe);
 +}
 +
 +static void mdp3_pipe_enable(struct drm_simple_display_pipe *pipe,
@@ -440,7 +513,19 @@ index 000000000..6cd49ba5d
 +	mdp3_set_timing(mdp3, &crtc_state->mode);
 +	if (plane_state->fb)
 +		mdp3_set_dma(mdp3, plane_state->fb);
++	drm_crtc_vblank_on(&pipe->crtc);
 +	mdp3_pipe_update(pipe, NULL);
++}
++
++static void mdp3_pipe_disable(struct drm_simple_display_pipe *pipe)
++{
++	struct mdp3_drm *mdp3 = container_of(pipe, struct mdp3_drm, pipe);
++	u32 mask;
++
++	drm_crtc_vblank_off(&pipe->crtc);
++	mask = readl(mdp3->base + MDP3_REG_INTR_ENABLE);
++	writel(mask & ~MDP3_INTR_LCDC_START_OF_FRAME,
++	       mdp3->base + MDP3_REG_INTR_ENABLE);
 +}
 +
 +static int mdp3_pipe_mode_valid(struct drm_simple_display_pipe *pipe,
@@ -454,7 +539,10 @@ index 000000000..6cd49ba5d
 +static const struct drm_simple_display_pipe_funcs mdp3_pipe_funcs = {
 +	.mode_valid = mdp3_pipe_mode_valid,
 +	.enable = mdp3_pipe_enable,
++	.disable = mdp3_pipe_disable,
 +	.update = mdp3_pipe_update,
++	.enable_vblank = mdp3_pipe_enable_vblank,
++	.disable_vblank = mdp3_pipe_disable_vblank,
 +	.prepare_fb = mdp3_prepare_fb,
 +	.cleanup_fb = mdp3_cleanup_fb,
 +};
@@ -548,6 +636,7 @@ index 000000000..6cd49ba5d
 +				       struct drm_atomic_state *state)
 +{
 +	struct mdp3_drm *mdp3 = to_mdp3(plane->dev);
++
 +
 +	writel(0, mdp3->base + MDP3_REG_DMA_P_CURSOR_SIZE);
 +	writel(0, mdp3->base + MDP3_REG_DMA_P_CURSOR_BUF_ADDR);
@@ -722,6 +811,28 @@ index 000000000..6cd49ba5d
 +	mdp3->pipe.crtc.cursor = &mdp3->cursor;
 +	drm->mode_config.cursor_width = MDP3_CURSOR_MAX;
 +	drm->mode_config.cursor_height = MDP3_CURSOR_MAX;
++
++	ret = drm_vblank_init(drm, 1);
++	if (ret)
++		return ret;
++
++	/*
++	 * The bootloader may have left the LCDC interrupt pending; mask and
++	 * clear it before requesting the line.
++	 */
++	writel(readl(mdp3->base + MDP3_REG_INTR_ENABLE) &
++	       ~MDP3_INTR_LCDC_START_OF_FRAME,
++	       mdp3->base + MDP3_REG_INTR_ENABLE);
++	writel(~0, mdp3->base + MDP3_REG_INTR_CLEAR);
++
++	mdp3->irq = platform_get_irq(pdev, 0);
++	if (mdp3->irq < 0)
++		return mdp3->irq;
++
++	ret = devm_request_irq(&pdev->dev, mdp3->irq, mdp3_irq_handler, 0,
++			       dev_name(&pdev->dev), mdp3);
++	if (ret)
++		return ret;
 +
 +	drm_mode_config_reset(drm);
 +
