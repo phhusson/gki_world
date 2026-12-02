@@ -59,6 +59,27 @@ MT6739 data (`mt6739_ovl_driver_data`) uses four layers, the MT8173 address
 layout, RGB565 format 0 and the same `mt8173_formats` list (ARGB/XRGB/RGB565,
 YUV).
 
+## Panel
+
+The stock kernel config (`k39tv1_64_bsp_defconfig`, also used by the i9)
+selects `CONFIG_CUSTOM_KERNEL_LCM="nt35521_hd_dsi_vdo_truly_nt50358"` with a
+720x1280 panel.  The vendor LCM driver gives:
+
+| | |
+|---|---|
+| Panel | NT35521 (Truly), DSI video mode |
+| Resolution | 720 x 1280 |
+| Lanes | 4 |
+| Format | RGB888, packed 24-bit |
+| HS / HBP / HFP | 50 / 50 / 50 |
+| VS / VBP / VFP | 2 / 6 / 50 |
+| Bit clock | 224 MHz |
+| CLK_HS_POST | 36 |
+
+LK leaves this panel initialized and running; the mainline port can either
+program only the DSI video timing and reuse the LK PHY/PLL, or port the
+MIPITX PHY and replay the panel init sequence.
+
 ## Features to expose
 
 - Four OVL layers as DRM planes, with `zpos`, `alpha`, `pixel blend mode`,
