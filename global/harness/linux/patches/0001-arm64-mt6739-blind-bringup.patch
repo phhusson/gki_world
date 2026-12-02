@@ -627,6 +627,83 @@ index 000000000..acca7d818
 +
 +MODULE_LICENSE("GPL");
 +MODULE_DESCRIPTION("MediaTek MT6739 clock providers");
+diff --git a/drivers/gpu/drm/mediatek/mtk_disp_ovl.c b/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
+index e0236353d..d982eeed6 100644
+--- a/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
++++ b/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
+@@ -680,6 +680,19 @@ static const struct mtk_disp_ovl_data mt8173_ovl_driver_data = {
+ 	.num_formats = ARRAY_SIZE(mt8173_formats),
+ };
+ 
++static const struct mtk_disp_ovl_data mt6739_ovl_driver_data = {
++	.addr = DISP_REG_OVL_ADDR_MT8173,
++	.gmc_bits = 8,
++	.layer_nr = 4,
++	.fmt_rgb565_is_0 = true,
++	.smi_id_en = true,
++	.blend_modes = BIT(DRM_MODE_BLEND_PREMULTI) |
++		       BIT(DRM_MODE_BLEND_COVERAGE) |
++		       BIT(DRM_MODE_BLEND_PIXEL_NONE),
++	.formats = mt8173_formats,
++	.num_formats = ARRAY_SIZE(mt8173_formats),
++};
++
+ static const struct mtk_disp_ovl_data mt8183_ovl_driver_data = {
+ 	.addr = DISP_REG_OVL_ADDR_MT8173,
+ 	.gmc_bits = 10,
+@@ -744,6 +757,8 @@ static const struct of_device_id mtk_disp_ovl_driver_dt_match[] = {
+ 	  .data = &mt2701_ovl_driver_data},
+ 	{ .compatible = "mediatek,mt8173-disp-ovl",
+ 	  .data = &mt8173_ovl_driver_data},
++	{ .compatible = "mediatek,mt6739-disp-ovl",
++	  .data = &mt6739_ovl_driver_data},
+ 	{ .compatible = "mediatek,mt8183-disp-ovl",
+ 	  .data = &mt8183_ovl_driver_data},
+ 	{ .compatible = "mediatek,mt8183-disp-ovl-2l",
+diff --git a/drivers/gpu/drm/mediatek/mtk_drm_drv.c b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
+index 32fe57474..a8cf0a018 100644
+--- a/drivers/gpu/drm/mediatek/mtk_drm_drv.c
++++ b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
+@@ -140,6 +140,17 @@ static const unsigned int mt8173_mtk_ddp_ext[] = {
+ 	DDP_COMPONENT_DPI0,
+ };
+ 
++static const unsigned int mt6739_mtk_ddp_main[] = {
++	DDP_COMPONENT_OVL0,
++	DDP_COMPONENT_COLOR0,
++	DDP_COMPONENT_CCORR,
++	DDP_COMPONENT_AAL0,
++	DDP_COMPONENT_GAMMA,
++	DDP_COMPONENT_DITHER0,
++	DDP_COMPONENT_RDMA0,
++	DDP_COMPONENT_DSI0,
++};
++
+ static const unsigned int mt8183_mtk_ddp_main[] = {
+ 	DDP_COMPONENT_OVL0,
+ 	DDP_COMPONENT_OVL_2L0,
+@@ -272,6 +283,12 @@ static const struct mtk_mmsys_driver_data mt8173_mmsys_driver_data = {
+ 	.mmsys_dev_num = 1,
+ };
+ 
++static const struct mtk_mmsys_driver_data mt6739_mmsys_driver_data = {
++	.main_path = mt6739_mtk_ddp_main,
++	.main_len = ARRAY_SIZE(mt6739_mtk_ddp_main),
++	.mmsys_dev_num = 1,
++};
++
+ static const struct mtk_mmsys_driver_data mt8183_mmsys_driver_data = {
+ 	.main_path = mt8183_mtk_ddp_main,
+ 	.main_len = ARRAY_SIZE(mt8183_mtk_ddp_main),
+@@ -341,6 +358,8 @@ static const struct of_device_id mtk_drm_of_ids[] = {
+ 	  .data = &mt8167_mmsys_driver_data},
+ 	{ .compatible = "mediatek,mt8173-mmsys",
+ 	  .data = &mt8173_mmsys_driver_data},
++	{ .compatible = "mediatek,mt6739-mmsys",
++	  .data = &mt6739_mmsys_driver_data},
+ 	{ .compatible = "mediatek,mt8183-mmsys",
+ 	  .data = &mt8183_mmsys_driver_data},
+ 	{ .compatible = "mediatek,mt8186-mmsys",
 diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
 index e30baf200..228f4931d 100644
 --- a/drivers/i2c/busses/i2c-mt65xx.c
@@ -1689,6 +1766,92 @@ index 09feb454a..cdf471269 100644
  	},
  	.probe = mt6357_regulator_probe,
  	.id_table = mt6357_platform_ids,
+diff --git a/drivers/soc/mediatek/mt6739-mmsys.h b/drivers/soc/mediatek/mt6739-mmsys.h
+new file mode 100644
+index 000000000..828e409d2
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6739-mmsys.h
+@@ -0,0 +1,46 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * MT6739 display routing.
++ *
++ * The primary display path is
++ *
++ *   OVL0 -> COLOR0 -> CCORR0 -> AAL0 -> GAMMA0 -> DITHER0 -> RDMA0 -> DSI0
++ *
++ * The links between COLOR/CCORR/AAL/GAMMA/DITHER are fixed; only the OVL,
++ * DITHER and RDMA/DSI muxes are programmable.
++ */
++
++#ifndef __SOC_MEDIATEK_MT6739_MMSYS_H
++#define __SOC_MEDIATEK_MT6739_MMSYS_H
++
++#define MT6739_DISP_OVL0_MOUT_EN		0xf0c
++#define MT6739_DISP_RDMA0_SOUT_SEL_IN		0xf20
++#define MT6739_DISP_COLOR_SEL_IN		0xf24
++#define MT6739_DISP_DSI0_SEL_IN			0xf30
++#define MT6739_DISP_DITHER_MOUT_EN		0xf4c
++
++#define MT6739_OVL0_MOUT_EN_COLOR0		BIT(0)
++#define MT6739_DITHER0_MOUT_EN_RDMA0		BIT(0)
++#define MT6739_COLOR_SEL_IN_OVL0		0x1
++#define MT6739_RDMA0_SOUT_DSI0			0x2
++#define MT6739_DSI0_SEL_IN_RDMA0		0x1
++
++static const struct mtk_mmsys_routes mt6739_mmsys_routing_table[] = {
++	MMSYS_ROUTE(OVL0, COLOR0,
++		    MT6739_DISP_OVL0_MOUT_EN, MT6739_OVL0_MOUT_EN_COLOR0,
++		    MT6739_OVL0_MOUT_EN_COLOR0),
++	MMSYS_ROUTE(OVL0, COLOR0,
++		    MT6739_DISP_COLOR_SEL_IN, MT6739_COLOR_SEL_IN_OVL0,
++		    MT6739_COLOR_SEL_IN_OVL0),
++	MMSYS_ROUTE(DITHER0, RDMA0,
++		    MT6739_DISP_DITHER_MOUT_EN, MT6739_DITHER0_MOUT_EN_RDMA0,
++		    MT6739_DITHER0_MOUT_EN_RDMA0),
++	MMSYS_ROUTE(RDMA0, DSI0,
++		    MT6739_DISP_RDMA0_SOUT_SEL_IN, 0x3,
++		    MT6739_RDMA0_SOUT_DSI0),
++	MMSYS_ROUTE(RDMA0, DSI0,
++		    MT6739_DISP_DSI0_SEL_IN, MT6739_DSI0_SEL_IN_RDMA0,
++		    MT6739_DSI0_SEL_IN_RDMA0),
++};
++
++#endif /* __SOC_MEDIATEK_MT6739_MMSYS_H */
+diff --git a/drivers/soc/mediatek/mtk-mmsys.c b/drivers/soc/mediatek/mtk-mmsys.c
+index bb4639ca0..7bdc73e7a 100644
+--- a/drivers/soc/mediatek/mtk-mmsys.c
++++ b/drivers/soc/mediatek/mtk-mmsys.c
+@@ -22,6 +22,7 @@
+ #include "mt8192-mmsys.h"
+ #include "mt8195-mmsys.h"
+ #include "mt8365-mmsys.h"
++#include "mt6739-mmsys.h"
+ 
+ #define MMSYS_SW_RESET_PER_REG 32
+ 
+@@ -41,6 +42,13 @@ static const struct mtk_mmsys_driver_data mt6779_mmsys_driver_data = {
+ 	.clk_driver = "clk-mt6779-mm",
+ };
+ 
++static const struct mtk_mmsys_driver_data mt6739_mmsys_driver_data = {
++	.routes = mt6739_mmsys_routing_table,
++	.num_routes = ARRAY_SIZE(mt6739_mmsys_routing_table),
++	.sw0_rst_offset = MT8183_MMSYS_SW0_RST_B,
++	.num_resets = 64,
++};
++
+ static const struct mtk_mmsys_driver_data mt6795_mmsys_driver_data = {
+ 	.clk_driver = "clk-mt6795-mm",
+ 	.routes = mt8173_mmsys_routing_table,
+@@ -459,6 +467,7 @@ static const struct of_device_id of_match_mtk_mmsys[] = {
+ 	{ .compatible = "mediatek,mt2701-mmsys", .data = &mt2701_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt2712-mmsys", .data = &mt2712_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt6779-mmsys", .data = &mt6779_mmsys_driver_data },
++	{ .compatible = "mediatek,mt6739-mmsys", .data = &mt6739_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt6795-mmsys", .data = &mt6795_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt6797-mmsys", .data = &mt6797_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt8167-mmsys", .data = &mt8167_mmsys_driver_data },
 diff --git a/drivers/soc/mediatek/mtk-pmic-wrap.c b/drivers/soc/mediatek/mtk-pmic-wrap.c
 index 0bcd85826..7aa570b06 100644
 --- a/drivers/soc/mediatek/mtk-pmic-wrap.c

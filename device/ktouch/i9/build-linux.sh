@@ -83,6 +83,8 @@ mkdir -p "$TMP/root/bin"
 	"$ROOT/global/harness/linux/gkiw-arec.c" -lm
 "$CC" -static -O2 -o "$TMP/root/gkiw-amixer" \
 	"$ROOT/global/harness/linux/gkiw-amixer.c"
+"$CC" -static -O2 -o "$TMP/root/gkiw-memdump" \
+	"$ROOT/global/harness/linux/gkiw-memdump.c"
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$TMP/initramfs.cpio.gz"
 

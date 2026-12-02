@@ -54,6 +54,18 @@ int main(void)
 
 	kmsg("gkiw: userspace init reached on MT6739\n");
 
+	/* Keep the golden-state dump and the audio test from being rate limited. */
+	{
+		int fd = open("/proc/sys/kernel/printk_ratelimit", O_WRONLY);
+
+		if (fd >= 0) {
+			write(fd, "0", 1);
+			close(fd);
+		}
+	}
+
+
+
 	{
 		char *list_all[] = { "/gkiw-amixer", "list", NULL };
 		char *list_ul1[] = { "/gkiw-amixer", "list", "UL1", NULL };
