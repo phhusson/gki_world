@@ -438,23 +438,106 @@ index e0b797687..77ee3e6d5 100644
         bool "Clock driver for MediaTek MT6765"
         depends on (ARCH_MEDIATEK && ARM64) || COMPILE_TEST
 diff --git a/drivers/clk/mediatek/Makefile b/drivers/clk/mediatek/Makefile
-index d8736a060..b99785f6d 100644
+index d8736a060..abe2fb0cb 100644
 --- a/drivers/clk/mediatek/Makefile
 +++ b/drivers/clk/mediatek/Makefile
-@@ -7,6 +7,7 @@ obj-$(CONFIG_COMMON_CLK_MT6735_IMGSYS) += clk-mt6735-imgsys.o
+@@ -7,6 +7,8 @@ obj-$(CONFIG_COMMON_CLK_MT6735_IMGSYS) += clk-mt6735-imgsys.o
  obj-$(CONFIG_COMMON_CLK_MT6735_MFGCFG) += clk-mt6735-mfgcfg.o
  obj-$(CONFIG_COMMON_CLK_MT6735_VDECSYS) += clk-mt6735-vdecsys.o
  obj-$(CONFIG_COMMON_CLK_MT6735_VENCSYS) += clk-mt6735-vencsys.o
 +obj-$(CONFIG_COMMON_CLK_MT6739) += clk-mt6739.o
++obj-$(CONFIG_COMMON_CLK_MT6739) += clk-mt6739-mm.o
  obj-$(CONFIG_COMMON_CLK_MT6765) += clk-mt6765.o
  obj-$(CONFIG_COMMON_CLK_MT6765_AUDIOSYS) += clk-mt6765-audio.o
  obj-$(CONFIG_COMMON_CLK_MT6765_CAMSYS) += clk-mt6765-cam.o
+diff --git a/drivers/clk/mediatek/clk-mt6739-mm.c b/drivers/clk/mediatek/clk-mt6739-mm.c
+new file mode 100644
+index 000000000..23b462d42
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt6739-mm.c
+@@ -0,0 +1,76 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6739 mmsys (MM) clock gates.
++ *
++ * The gate bank lives in the mmsys window (0x14000000) at 0x100/0x104/0x108.
++ * This is the child clock device created by the mtk-mmsys driver.
++ */
++
++#include <dt-bindings/clock/mediatek,mt6739-clk.h>
++#include <linux/clk-provider.h>
++#include <linux/platform_device.h>
++
++#include "clk-gate.h"
++#include "clk-mtk.h"
++
++static const struct mtk_gate_regs mm0_cg_regs = {
++	.set_ofs = 0x104,
++	.clr_ofs = 0x108,
++	.sta_ofs = 0x100,
++};
++
++#define GATE_MM0(_id, _name, _parent, _shift)				\
++	GATE_MTK(_id, _name, _parent, &mm0_cg_regs, _shift,		\
++		 &mtk_clk_gate_ops_setclr)
++
++static const struct mtk_gate mm_clks[] = {
++	GATE_MM0(CLK_MM_SMI_COMMON, "mm_smi_common", "mm_sel", 0),
++	GATE_MM0(CLK_MM_SMI_LARB0, "mm_smi_larb0", "mm_sel", 1),
++	GATE_MM0(CLK_MM_GALS_COMM0, "mm_gals_comm0", "mm_sel", 2),
++	GATE_MM0(CLK_MM_GALS_COMM1, "mm_gals_comm1", "mm_sel", 3),
++	GATE_MM0(CLK_MM_ISP_DL, "mm_isp_dl", "mm_sel", 4),
++	GATE_MM0(CLK_MM_MDP_RDMA0, "mm_mdp_rdma0", "mm_sel", 5),
++	GATE_MM0(CLK_MM_MDP_RSZ0, "mm_mdp_rsz0", "mm_sel", 6),
++	GATE_MM0(CLK_MM_MDP_RSZ1, "mm_mdp_rsz1", "mm_sel", 7),
++	GATE_MM0(CLK_MM_MDP_TDSHP, "mm_mdp_tdshp", "mm_sel", 8),
++	GATE_MM0(CLK_MM_MDP_WROT0, "mm_mdp_wrot0", "mm_sel", 9),
++	GATE_MM0(CLK_MM_MDP_WDMA0, "mm_mdp_wdma0", "mm_sel", 10),
++	GATE_MM0(CLK_MM_FAKE_ENG, "mm_fake_eng", "mm_sel", 11),
++	GATE_MM0(CLK_MM_DISP_OVL0, "mm_disp_ovl0", "mm_sel", 12),
++	GATE_MM0(CLK_MM_DISP_RDMA0, "mm_disp_rdma0", "mm_sel", 13),
++	GATE_MM0(CLK_MM_DISP_WDMA0, "mm_disp_wdma0", "mm_sel", 14),
++	GATE_MM0(CLK_MM_DISP_COLOR0, "mm_disp_color0", "mm_sel", 15),
++	GATE_MM0(CLK_MM_DISP_CCORR0, "mm_disp_ccorr0", "mm_sel", 16),
++	GATE_MM0(CLK_MM_DISP_AAL0, "mm_disp_aal0", "mm_sel", 17),
++	GATE_MM0(CLK_MM_DISP_GAMMA0, "mm_disp_gamma0", "mm_sel", 18),
++	GATE_MM0(CLK_MM_DISP_DITHER0, "mm_disp_dither0", "mm_sel", 19),
++	GATE_MM0(CLK_MM_DSI_MM_CLOCK, "mm_dsi_mm_clock", "mm_sel", 20),
++	GATE_MM0(CLK_MM_DSI_INTERF, "mm_dsi_interf", "mm_sel", 21),
++	GATE_MM0(CLK_MM_DBI_MM_CLOCK, "mm_dbi_mm_clock", "mm_sel", 22),
++	GATE_MM0(CLK_MM_DBI_INTERF, "mm_dbi_interf", "mm_sel", 23),
++	GATE_MM0(CLK_MM_F26M_HRT, "mm_f26m_hrt", "top_clk26m_clk", 24),
++};
++
++static const struct mtk_clk_desc mm_desc = {
++	.clks = mm_clks,
++	.num_clks = ARRAY_SIZE(mm_clks),
++};
++
++static const struct platform_device_id clk_mt6739_mm_id_table[] = {
++	{ .name = "clk-mt6739-mm", .driver_data = (kernel_ulong_t)&mm_desc },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(platform, clk_mt6739_mm_id_table);
++
++static struct platform_driver clk_mt6739_mm_drv = {
++	.probe = mtk_clk_pdev_probe,
++	.remove = mtk_clk_pdev_remove,
++	.driver = {
++		.name = "clk-mt6739-mm",
++	},
++	.id_table = clk_mt6739_mm_id_table,
++};
++module_platform_driver(clk_mt6739_mm_drv);
++
++MODULE_DESCRIPTION("MediaTek MT6739 mmsys clocks driver");
++MODULE_LICENSE("GPL");
 diff --git a/drivers/clk/mediatek/clk-mt6739.c b/drivers/clk/mediatek/clk-mt6739.c
 new file mode 100644
-index 000000000..acca7d818
+index 000000000..5552ddf26
 --- /dev/null
 +++ b/drivers/clk/mediatek/clk-mt6739.c
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,175 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MediaTek MT6739 clock providers.
@@ -532,6 +615,7 @@ index 000000000..acca7d818
 +	CLK_TOP_SYSPLL4_D2,
 +	CLK_TOP_MUX_AUDIO,
 +	CLK_TOP_MUX_AUD_INTBUS,
++	CLK_TOP_MM_SEL,
 +	CLK_TOP_NR_CLK,
 +};
 +
@@ -542,6 +626,8 @@ index 000000000..acca7d818
 +	FIXED_CLK(CLK_TOP_SYSPLL4_D4, "top_sys_pll4_d4", NULL, 54600000),
 +	FIXED_CLK(CLK_TOP_SYSPLL1_D16, "top_sys_pll1_d16", NULL, 34125000),
 +	FIXED_CLK(CLK_TOP_SYSPLL4_D2, "top_sys_pll4_d2", NULL, 109200000),
++	/* Placeholder until the real CLK_CFG_0 mm_sel mux is modelled. */
++	FIXED_CLK(CLK_TOP_MM_SEL, "mm_sel", NULL, 136500000),
 +};
 +
 +static const char * const audio_parents[] = {
@@ -1873,7 +1959,7 @@ index 000000000..828e409d2
 +
 +#endif /* __SOC_MEDIATEK_MT6739_MMSYS_H */
 diff --git a/drivers/soc/mediatek/mtk-mmsys.c b/drivers/soc/mediatek/mtk-mmsys.c
-index bb4639ca0..7bdc73e7a 100644
+index bb4639ca0..47af57fb8 100644
 --- a/drivers/soc/mediatek/mtk-mmsys.c
 +++ b/drivers/soc/mediatek/mtk-mmsys.c
 @@ -22,6 +22,7 @@
@@ -1884,11 +1970,12 @@ index bb4639ca0..7bdc73e7a 100644
  
  #define MMSYS_SW_RESET_PER_REG 32
  
-@@ -41,6 +42,13 @@ static const struct mtk_mmsys_driver_data mt6779_mmsys_driver_data = {
+@@ -41,6 +42,14 @@ static const struct mtk_mmsys_driver_data mt6779_mmsys_driver_data = {
  	.clk_driver = "clk-mt6779-mm",
  };
  
 +static const struct mtk_mmsys_driver_data mt6739_mmsys_driver_data = {
++	.clk_driver = "clk-mt6739-mm",
 +	.routes = mt6739_mmsys_routing_table,
 +	.num_routes = ARRAY_SIZE(mt6739_mmsys_routing_table),
 +	.sw0_rst_offset = MT8183_MMSYS_SW0_RST_B,
@@ -1898,7 +1985,7 @@ index bb4639ca0..7bdc73e7a 100644
  static const struct mtk_mmsys_driver_data mt6795_mmsys_driver_data = {
  	.clk_driver = "clk-mt6795-mm",
  	.routes = mt8173_mmsys_routing_table,
-@@ -459,6 +467,7 @@ static const struct of_device_id of_match_mtk_mmsys[] = {
+@@ -459,6 +468,7 @@ static const struct of_device_id of_match_mtk_mmsys[] = {
  	{ .compatible = "mediatek,mt2701-mmsys", .data = &mt2701_mmsys_driver_data },
  	{ .compatible = "mediatek,mt2712-mmsys", .data = &mt2712_mmsys_driver_data },
  	{ .compatible = "mediatek,mt6779-mmsys", .data = &mt6779_mmsys_driver_data },
@@ -2057,10 +2144,10 @@ index 000000000..2739c2f64
 +}
 diff --git a/include/dt-bindings/clock/mediatek,mt6739-clk.h b/include/dt-bindings/clock/mediatek,mt6739-clk.h
 new file mode 100644
-index 000000000..4ea6a3551
+index 000000000..d5e3babe6
 --- /dev/null
 +++ b/include/dt-bindings/clock/mediatek,mt6739-clk.h
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,66 @@
 +/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
 +/*
 + * MediaTek MT6739 clock IDs.
@@ -2091,6 +2178,33 @@ index 000000000..4ea6a3551
 +#define CLK_MT6739_TOP_SYSPLL4_D2	5
 +#define CLK_MT6739_TOP_MUX_AUDIO	6
 +#define CLK_MT6739_TOP_MUX_AUD_INTBUS	7
++
++/* MMSYS gates (local IDs for the clk-mt6739-mm provider). */
++#define CLK_MM_SMI_COMMON		0
++#define CLK_MM_SMI_LARB0		1
++#define CLK_MM_GALS_COMM0		2
++#define CLK_MM_GALS_COMM1		3
++#define CLK_MM_ISP_DL			4
++#define CLK_MM_MDP_RDMA0		5
++#define CLK_MM_MDP_RSZ0			6
++#define CLK_MM_MDP_RSZ1			7
++#define CLK_MM_MDP_TDSHP		8
++#define CLK_MM_MDP_WROT0		9
++#define CLK_MM_MDP_WDMA0		10
++#define CLK_MM_FAKE_ENG			11
++#define CLK_MM_DISP_OVL0		12
++#define CLK_MM_DISP_RDMA0		13
++#define CLK_MM_DISP_WDMA0		14
++#define CLK_MM_DISP_COLOR0		15
++#define CLK_MM_DISP_CCORR0		16
++#define CLK_MM_DISP_AAL0		17
++#define CLK_MM_DISP_GAMMA0		18
++#define CLK_MM_DISP_DITHER0		19
++#define CLK_MM_DSI_MM_CLOCK		20
++#define CLK_MM_DSI_INTERF		21
++#define CLK_MM_DBI_MM_CLOCK		22
++#define CLK_MM_DBI_INTERF		23
++#define CLK_MM_F26M_HRT			24
 +
 +/* AUDIO block gates (local IDs for the mt6739-audio-clk provider). */
 +#define CLK_MT6739_AUD_AFE		0

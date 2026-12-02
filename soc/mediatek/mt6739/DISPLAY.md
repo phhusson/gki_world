@@ -96,3 +96,6 @@ YUV).
   four layers.
 - `drivers/pmdomain/mediatek/mtk-scpsys.c` + `mediatek,mt6739-power.h`: the
   `mm` SPM power domain (`DIS_PWR_CON`, status bit 3, top-AXI protect bit 1).
+- `drivers/clk/mediatek/clk-mt6739-mm.c`: the mmsys gate bank
+  (0x100/0x104/0x108) with `mm_sel` as a fixed placeholder parent until the
+  real CLK_CFG_0 mux is modelled.
