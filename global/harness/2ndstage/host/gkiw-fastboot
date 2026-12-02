@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -17,12 +18,32 @@ import sys
 INFO_RE = re.compile(r"^\(bootloader\) ([0-9a-fA-F]+):([0-9a-fA-F]+)\s*$")
 LINE_RE = re.compile(r"^\(bootloader\) ([0-9a-fA-F]+):(.*)$")
 
+DEVICE = None
+
+
+def gkiw_device_bin():
+    explicit = os.environ.get("GKIW_DEVICE_BIN")
+    if explicit:
+        return explicit
+    here = os.path.dirname(os.path.realpath(__file__))
+    repo = os.path.abspath(os.path.join(here, "..", "..", "..", ".."))
+    candidate = os.path.join(repo, "global", "tools", "gkiw-device")
+    if os.access(candidate, os.X_OK):
+        return candidate
+    found = shutil.which("gkiw-device")
+    if found:
+        return found
+    raise RuntimeError("gkiw-device not found; set GKIW_DEVICE_BIN or add it to PATH")
+
 
 def fastboot(args, serial=None):
-    cmd = [os.environ.get("FASTBOOT", "fastboot")]
     if serial:
-        cmd += ["-s", serial]
-    cmd += args
+        cmd = [os.environ.get("FASTBOOT", "fastboot"), "-s", serial] + args
+    else:
+        cmd = [gkiw_device_bin()]
+        if DEVICE:
+            cmd += ["-d", DEVICE]
+        cmd += ["fastboot"] + args
     return subprocess.run(cmd, text=True, capture_output=True)
 
 
@@ -226,8 +247,15 @@ def cmd_log(args):
 
 
 def main():
+    global DEVICE
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--serial", help="fastboot serial number")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--serial", help="fastboot serial number (escape hatch)")
+    target.add_argument(
+        "-d",
+        "--device",
+        help="claim name; default: the active claim for this context",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     boot = sub.add_parser("boot", help="send an Android boot image")
@@ -288,7 +316,12 @@ def main():
     display.set_defaults(func=cmd_pstore_display)
 
     args = parser.parse_args()
-    sys.exit(args.func(args))
+    DEVICE = args.device
+    try:
+        sys.exit(args.func(args))
+    except RuntimeError as err:
+        print(err, file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

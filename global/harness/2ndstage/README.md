@@ -465,7 +465,16 @@ fastboot flash boot gkiw-2ndstage-flash.img
 fastboot reboot-bootloader
 ```
 
-After it enumerates:
+After it enumerates, claim the physical port with the host helper. The claim is
+what makes the next commands follow the board across resets:
+
+```sh
+global/tools/gkiw-device list
+global/tools/gkiw-device claim ktouch-i9 --port 8-5
+```
+
+`gkiw-fastboot` uses the active claim when no target is given. `-d <name>`
+selects a claim explicitly; `--serial <serial>` is the direct escape hatch.
 
 ```sh
 # boot a kernel + DT + initramfs packed as an Android boot image

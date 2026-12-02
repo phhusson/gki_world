@@ -1,0 +1,845 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Host helper for finding and claiming gki_world devices.
+
+The physical USB port is the claim key: a claim remembers "name -> port" and
+never stores a serial, a stage or a device profile.  Commands resolve the
+current serial or tty from the claimed port each time they run.
+"""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+
+SYS_USB = "/sys/bus/usb/devices"
+SYS_TTY = "/sys/class/tty"
+
+ADB = ("ff", "42", "01")
+FASTBOOT = ("ff", "42", "03")
+ACM = ("02", "02")
+
+DEFAULT_TTL = 600
+
+
+def read(path, default=""):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def is_device(name):
+    return ":" not in name and os.path.exists(os.path.join(SYS_USB, name, "idVendor"))
+
+
+def device_names():
+    try:
+        names = os.listdir(SYS_USB)
+    except OSError:
+        return []
+    return [n for n in names if is_device(n)]
+
+
+def canonical_port(path, devpath):
+    """Return the stable topology path (the udev ID_PATH shape)."""
+    cur = os.path.realpath(path)
+    while True:
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        subsystem = os.path.join(parent, "subsystem")
+        kind = os.path.basename(os.path.realpath(subsystem))
+        if kind in ("pci", "platform"):
+            return f"{kind}-{os.path.basename(parent)}-usb-0:{devpath}"
+        cur = parent
+    return f"usb-0:{devpath}"
+
+
+def interface_names(devname):
+    prefix = devname + ":"
+    try:
+        names = os.listdir(SYS_USB)
+    except OSError:
+        return []
+    return sorted(n for n in names if n.startswith(prefix))
+
+
+def tty_for_interface(iface_path):
+    tty_dir = os.path.join(iface_path, "tty")
+    if os.path.isdir(tty_dir):
+        for entry in sorted(os.listdir(tty_dir)):
+            if entry.startswith("ttyACM"):
+                return "/dev/" + entry
+
+    iface = os.path.realpath(iface_path)
+    try:
+        ttys = os.listdir(SYS_TTY)
+    except OSError:
+        return None
+    for entry in sorted(ttys):
+        if not entry.startswith("ttyACM"):
+            continue
+        link = os.path.join(SYS_TTY, entry, "device")
+        target = os.path.realpath(link)
+        if target == iface or target.startswith(iface + os.sep):
+            return "/dev/" + entry
+    return None
+
+
+def classify(devname):
+    caps = set()
+    tty = None
+    for ifname in interface_names(devname):
+        path = os.path.join(SYS_USB, ifname)
+        iface = (
+            read(os.path.join(path, "bInterfaceClass")),
+            read(os.path.join(path, "bInterfaceSubClass")),
+            read(os.path.join(path, "bInterfaceProtocol")),
+        )
+        if iface == ADB:
+            caps.add("adb")
+        if iface == FASTBOOT:
+            caps.add("fastboot")
+        if iface[:2] == ACM:
+            caps.add("acm")
+            tty = tty or tty_for_interface(path)
+    return caps, tty
+
+
+def natural_port(name):
+    parts = []
+    for chunk in name.replace("-", ".").split("."):
+        parts.append((0, int(chunk)) if chunk.isdigit() else (1, chunk))
+    return parts
+
+
+def probe(name):
+    path = os.path.join(SYS_USB, name)
+    devpath = read(os.path.join(path, "devpath"), "0")
+    caps, tty = classify(name)
+    return {
+        "port": name,
+        "id": canonical_port(path, devpath),
+        "bus": read(os.path.join(path, "busnum")),
+        "devnum": read(os.path.join(path, "devnum")),
+        "vid": read(os.path.join(path, "idVendor")),
+        "pid": read(os.path.join(path, "idProduct")),
+        "manufacturer": read(os.path.join(path, "manufacturer")),
+        "product": read(os.path.join(path, "product")),
+        "serial": read(os.path.join(path, "serial")),
+        "capabilities": sorted(caps),
+        "tty": tty,
+    }
+
+
+def discover(include_all):
+    devices = []
+    for name in device_names():
+        path = os.path.join(SYS_USB, name)
+        if read(os.path.join(path, "devpath"), "0") == "0":
+            continue
+        # Hubs and root hubs are topology, not targets.
+        if read(os.path.join(path, "bDeviceClass")) == "09":
+            continue
+        entry = probe(name)
+        if not include_all and not entry["capabilities"]:
+            continue
+        devices.append(entry)
+    devices.sort(key=lambda d: natural_port(d["port"]))
+    return devices
+
+
+def state_dir():
+    explicit = os.environ.get("GKIW_STATE_DIR")
+    if explicit:
+        return explicit
+    xdg = os.environ.get("XDG_STATE_HOME")
+    if xdg:
+        return os.path.join(xdg, "gkiw")
+    return os.path.expanduser("~/.local/state/gkiw")
+
+
+def ensure_state():
+    root = state_dir()
+    for sub in ("claims", "active", "locks"):
+        path = os.path.join(root, sub)
+        os.makedirs(path, mode=0o700, exist_ok=True)
+    return root
+
+
+def digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def git_root():
+    cur = os.path.realpath(os.getcwd())
+    while True:
+        if os.path.exists(os.path.join(cur, ".git")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def context_id():
+    session = os.environ.get("OPENCODE_SESSION_ID")
+    if session:
+        return "session:" + session
+    root = git_root()
+    if root:
+        return "worktree:" + digest(root)
+    return "cwd:" + digest(os.path.realpath(os.getcwd()))
+
+
+def now():
+    return time.time()
+
+
+def iso(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts))
+
+
+def ttl():
+    try:
+        return float(os.environ.get("GKIW_CLAIM_TTL", DEFAULT_TTL))
+    except ValueError:
+        return DEFAULT_TTL
+
+
+def claim_file(port_id):
+    return os.path.join(state_dir(), "claims", digest(port_id) + ".json")
+
+
+def active_file(context):
+    return os.path.join(state_dir(), "active", digest(context) + ".json")
+
+
+def lock_file(port_id):
+    return os.path.join(state_dir(), "locks", digest(port_id) + ".lock")
+
+
+def write_json(path, data):
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def load_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def all_claims():
+    root = os.path.join(state_dir(), "claims")
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return []
+    claims = []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        claim = load_json(os.path.join(root, name))
+        if claim:
+            claims.append(claim)
+    return claims
+
+
+def claim_is_live(claim):
+    return now() - float(claim.get("heartbeat", 0)) <= ttl()
+
+
+def live_claim_for_port(port_id):
+    for claim in all_claims():
+        if claim.get("port_id") == port_id and claim_is_live(claim):
+            return claim
+    return None
+
+
+def claim_by_name(name):
+    for claim in all_claims():
+        if claim.get("name") == name and claim_is_live(claim):
+            return claim
+    return None
+
+
+def touch_claim(claim):
+    claim["heartbeat"] = now()
+    write_json(claim_file(claim["port_id"]), claim)
+
+
+def read_active(context):
+    data = load_json(active_file(context))
+    return data.get("name") if data else None
+
+
+def write_active(context, name):
+    write_json(
+        active_file(context),
+        {"context": context, "name": name, "updated": now()},
+    )
+
+
+def clear_active_for_name(name):
+    root = os.path.join(state_dir(), "active")
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    for entry in names:
+        if not entry.endswith(".json"):
+            continue
+        path = os.path.join(root, entry)
+        data = load_json(path)
+        if data and data.get("name") == name:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def log_event(kind, **fields):
+    ensure_state()
+    event = {"time": iso(now()), "event": kind}
+    event.update(fields)
+    line = json.dumps(event, sort_keys=True) + "\n"
+    with open(os.path.join(state_dir(), "events.jsonl"), "a", encoding="utf-8") as f:
+        f.write(line)
+
+
+class PortLock:
+    def __init__(self, port_id):
+        self.path = lock_file(port_id)
+        self.fd = None
+
+    def __enter__(self):
+        ensure_state()
+        self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            os.close(self.fd)
+        return False
+
+
+def die(message):
+    sys.stderr.write("gkiw-device: " + message + "\n")
+    raise SystemExit(1)
+
+
+def find_port(arg):
+    devices = discover(include_all=True)
+    exact = [d for d in devices if d["port"] == arg or d["id"] == arg]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        die(f"port {arg!r} matches more than one USB device")
+
+    matches = [d for d in devices if arg in d["port"] or arg in d["id"]]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        die(f"no USB port matches {arg!r}; run 'gkiw-device list --all'")
+    ports = ", ".join(d["port"] for d in matches)
+    die(f"port {arg!r} is ambiguous; candidates: {ports}")
+
+
+def find_port_by_id(port_id):
+    for device in discover(include_all=True):
+        if device["id"] == port_id:
+            return device
+    return None
+
+
+def active_name(args):
+    explicit = args.device or os.environ.get("GKIW_DEVICE")
+    if explicit:
+        return explicit
+    context = context_id()
+    name = read_active(context)
+    if not name:
+        die(
+            f"no active claim for {context}; "
+            "run 'gkiw-device claim <name> --port <port>' or pass -d <name>"
+        )
+    return name
+
+
+def resolve_claim(args):
+    name = active_name(args)
+    claim = claim_by_name(name)
+    if not claim:
+        die(f"claim {name!r} does not exist or is stale")
+    device = find_port_by_id(claim["port_id"])
+    if not device:
+        die(f"claim {name!r} owns {claim['port_id']}, which is not present")
+    return claim, device
+
+
+def transport_serial(device, capability):
+    serial = device["serial"]
+    if not serial:
+        die(f"{device['port']} has no USB serial; cannot address {capability}")
+    peers = [
+        d
+        for d in discover(include_all=True)
+        if capability in d["capabilities"] and d["serial"] == serial
+    ]
+    if len(peers) > 1:
+        ports = ", ".join(d["port"] for d in peers)
+        die(
+            f"refusing: {len(peers)} {capability} ports report serial {serial}: "
+            f"{ports}; boot one into another stage, use a separate host, "
+            "or isolate a port"
+        )
+    return serial
+
+
+def reject_overrides(argv, options):
+    for token in argv:
+        for option in options:
+            if token == option or token.startswith(option + "="):
+                die(f"do not pass {option}; the claim selects the device")
+
+
+def cmd_fastboot(args):
+    argv = list(args.args)
+    if argv and argv[0] == "--":
+        argv = argv[1:]
+    reject_overrides(argv, ("-s", "--serial"))
+
+    claim, device = resolve_claim(args)
+    if "fastboot" not in device["capabilities"]:
+        die(
+            f"{claim['name']} is on {device['port']} but is not in fastboot "
+            f"(stages: {'+'.join(device['capabilities']) or '-'})"
+        )
+    serial = transport_serial(device, "fastboot")
+
+    touch_claim(claim)
+    log_event("fastboot", name=claim["name"], port=device["port"], serial=serial)
+    binary = os.environ.get("FASTBOOT", "fastboot")
+    try:
+        os.execvpe(binary, [binary, "-s", serial] + argv, os.environ)
+    except FileNotFoundError:
+        die(f"{binary}: not found")
+
+
+def adb_transport(serial):
+    binary = os.environ.get("ADB", "adb")
+    try:
+        proc = subprocess.run(
+            [binary, "devices", "-l"],
+            text=True,
+            capture_output=True,
+        )
+    except FileNotFoundError:
+        die(f"{binary}: not found")
+    output = proc.stdout + proc.stderr
+    if proc.returncode != 0:
+        die(f"{binary} devices failed: {output.strip()}")
+
+    entries = []
+    for line in output.splitlines():
+        line = line.strip()
+        if not line or line.startswith("List of devices"):
+            continue
+        fields = line.split()
+        if not fields or fields[0] != serial:
+            continue
+        if "no permissions" in line:
+            die(
+                f"{binary} cannot access {serial}: no permissions; "
+                "install the adb udev rule or fix the device node"
+            )
+        transport_id = None
+        for field in fields[1:]:
+            if field.startswith("transport_id:"):
+                try:
+                    transport_id = int(field.split(":", 1)[1])
+                except ValueError:
+                    pass
+        entries.append((transport_id, line))
+
+    if not entries:
+        die(f"{binary} does not list serial {serial}; run '{binary} devices -l'")
+    if len(entries) > 1:
+        die(f"{binary} lists {len(entries)} entries for serial {serial}; refusing")
+    return binary, entries[0][0]
+
+
+def cmd_adb(args):
+    argv = list(args.args)
+    if argv and argv[0] == "--":
+        argv = argv[1:]
+    reject_overrides(argv, ("-s", "--serial", "-t", "--transport-id"))
+
+    claim, device = resolve_claim(args)
+    if "adb" not in device["capabilities"]:
+        die(
+            f"{claim['name']} is on {device['port']} but is not in adb "
+            f"(stages: {'+'.join(device['capabilities']) or '-'})"
+        )
+    serial = transport_serial(device, "adb")
+    binary, transport_id = adb_transport(serial)
+
+    touch_claim(claim)
+    log_event("adb", name=claim["name"], port=device["port"], serial=serial)
+    if transport_id is None:
+        command = [binary, "-s", serial] + argv
+    else:
+        command = [binary, "-t", str(transport_id)] + argv
+    try:
+        os.execvpe(binary, command, os.environ)
+    except FileNotFoundError:
+        die(f"{binary}: not found")
+
+
+def cmd_console(args):
+    claim, device = resolve_claim(args)
+    if "acm" not in device["capabilities"] or not device["tty"]:
+        die(
+            f"{claim['name']} is on {device['port']} but has no ACM tty "
+            f"(stages: {'+'.join(device['capabilities']) or '-'})"
+        )
+
+    touch_claim(claim)
+    log_event("console", name=claim["name"], port=device["port"], tty=device["tty"])
+    binary = os.environ.get("SOCAT", "socat")
+    command = [binary, "-", f"{device['tty']},raw,echo=0"]
+    try:
+        os.execvpe(binary, command, os.environ)
+    except FileNotFoundError:
+        die(f"{binary}: not found")
+
+
+def cmd_list(args):
+    devices = discover(args.all)
+    claims = {}
+    for claim in all_claims():
+        if claim_is_live(claim):
+            claims[claim["port_id"]] = claim
+
+    for device in devices:
+        claim = claims.get(device["id"])
+        device["claim"] = claim.get("name") if claim else None
+
+    if args.json:
+        json.dump(devices, sys.stdout, indent=2, sort_keys=True)
+        sys.stdout.write("\n")
+        return 0
+
+    if not devices:
+        if args.all:
+            print("no USB devices found")
+        else:
+            print("no gkiw-capable USB devices found (use --all to show every device)")
+        return 0
+
+    print_table(devices, args.long)
+    print()
+    print("Claim with: gkiw-device claim <name> --port <PORT>")
+    return 0
+
+
+def print_table(devices, long):
+    headers = ["PORT", "CAPS", "VID:PID", "SERIAL", "PRODUCT", "CLAIM"]
+    if long:
+        headers.insert(1, "ID")
+    rows = []
+    for d in devices:
+        row = [
+            d["port"],
+            "+".join(d["capabilities"]) or "-",
+            f'{d["vid"]}:{d["pid"]}',
+            d["serial"] or "-",
+            d["product"] or d["manufacturer"] or "-",
+            d.get("claim") or "-",
+        ]
+        if long:
+            row.insert(1, d["id"])
+        rows.append(row)
+
+    widths = [len(h) for h in headers]
+    for row in rows:
+        widths = [max(w, len(cell)) for w, cell in zip(widths, row)]
+
+    out = sys.stdout
+    out.write("  ".join(h.ljust(w) for h, w in zip(headers, widths)).rstrip() + "\n")
+    for row in rows:
+        out.write("  ".join(c.ljust(w) for c, w in zip(row, widths)).rstrip() + "\n")
+
+
+def cmd_claim(args):
+    if args.port:
+        device = find_port(args.port)
+    else:
+        candidates = [
+            d
+            for d in discover(include_all=False)
+            if not live_claim_for_port(d["id"])
+        ]
+        if len(candidates) != 1:
+            if candidates:
+                print_table(candidates, False)
+                die("more than one unclaimed device; pass --port <PORT>")
+            die("no unclaimed gkiw-capable device found")
+        device = candidates[0]
+
+    existing = claim_by_name(args.name)
+    if existing:
+        if existing["port_id"] == device["id"]:
+            write_active(context_id(), args.name)
+            print(f"{args.name} is already claimed on {device['port']}")
+            return 0
+        die(f"name {args.name!r} is already claimed on {existing.get('port', 'another port')}")
+
+    with PortLock(device["id"]):
+        current = live_claim_for_port(device["id"])
+        if current and not args.force:
+            die(
+                f"{device['port']} is already claimed by {current['name']!r} "
+                f"({current.get('owner', {}).get('context', 'unknown context')})"
+            )
+
+        context = context_id()
+        claim = {
+            "name": args.name,
+            "port_id": device["id"],
+            "port": device["port"],
+            "created": now(),
+            "heartbeat": now(),
+            "owner": {
+                "context": context,
+                "pid": os.getpid(),
+                "cwd": os.getcwd(),
+                "repo": git_root(),
+            },
+        }
+        write_json(claim_file(device["id"]), claim)
+        write_active(context, args.name)
+        log_event("claim", name=args.name, port=device["port"], port_id=device["id"])
+
+    print(f"claimed {args.name} on {device['port']} (active for {context_id()})")
+    return 0
+
+
+def cmd_use(args):
+    claim = claim_by_name(args.name)
+    if not claim:
+        die(f"claim {args.name!r} does not exist or is stale")
+    write_active(context_id(), args.name)
+    print(f"active claim is now {args.name}")
+    return 0
+
+
+def cmd_release(args):
+    name = args.name or active_name(args)
+    claim = claim_by_name(name)
+    if not claim:
+        die(f"claim {name!r} does not exist or is stale")
+    with PortLock(claim["port_id"]):
+        path = claim_file(claim["port_id"])
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        clear_active_for_name(name)
+        log_event("release", name=name, port=claim.get("port"), port_id=claim["port_id"])
+    print(f"released {name}")
+    return 0
+
+
+def cmd_wait(args):
+    name = active_name(args)
+    claim = claim_by_name(name)
+    if not claim:
+        die(f"claim {name!r} does not exist or is stale")
+
+    deadline = now() + args.timeout if args.timeout > 0 else None
+    last_state = None
+    last_touch = now()
+
+    while True:
+        device = find_port_by_id(claim["port_id"])
+        if device is None:
+            state = "absent"
+            ready = False
+            label = claim["port_id"]
+        else:
+            caps = set(device["capabilities"])
+            state = "+".join(device["capabilities"]) or "unknown"
+            label = device["port"]
+            if args.stage is None:
+                ready = True
+            elif args.stage == "acm":
+                ready = "acm" in caps and bool(device["tty"])
+            else:
+                ready = args.stage in caps
+
+        if ready:
+            touch_claim(claim)
+            log_event(
+                "wait",
+                name=claim["name"],
+                port_id=claim["port_id"],
+                stage=args.stage or "any",
+                result="ok",
+            )
+            print(device["port"])
+            return 0
+
+        if state != last_state:
+            sys.stderr.write(
+                f"gkiw-device: {claim['name']} on {label}: {state}\n"
+            )
+            sys.stderr.flush()
+            last_state = state
+
+        if deadline is not None and now() >= deadline:
+            touch_claim(claim)
+            log_event(
+                "wait",
+                name=claim["name"],
+                port_id=claim["port_id"],
+                stage=args.stage or "any",
+                result="timeout",
+                last=state,
+            )
+            die(
+                f"timed out waiting for {args.stage or 'enumeration'} "
+                f"on {label} (last state: {state})"
+            )
+
+        if now() - last_touch > 10:
+            touch_claim(claim)
+            last_touch = now()
+        time.sleep(0.2)
+
+
+def cmd_status(args):
+    claim, device = resolve_claim(args)
+    touch_claim(claim)
+    print(f"name:    {claim['name']}")
+    print(f"port:    {device['port']}")
+    print(f"id:      {device['id']}")
+    print(f"stage:   {'+'.join(device['capabilities']) or '-'}")
+    print(f"serial:  {device['serial'] or '-'}")
+    print(f"product: {device['product'] or device['manufacturer'] or '-'}")
+    print(f"tty:     {device['tty'] or '-'}")
+    print(f"context: {context_id()}")
+    return 0
+
+
+def cmd_tty(args):
+    claim, device = resolve_claim(args)
+    touch_claim(claim)
+    if "acm" not in device["capabilities"] or not device["tty"]:
+        die(
+            f"{claim['name']} is on {device['port']} but has no ACM tty "
+            f"(stages: {'+'.join(device['capabilities']) or '-'})"
+        )
+    print(device["tty"])
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="gkiw-device",
+        description="Find the physical USB port of a gki_world device.",
+    )
+    parser.add_argument(
+        "-d",
+        "--device",
+        help="use this claim instead of the active claim for this context",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("list", help="list USB ports and their current stages")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument(
+        "--all",
+        action="store_true",
+        help="show every non-hub USB device, not only adb/fastboot/acm",
+    )
+    p.add_argument(
+        "--long",
+        action="store_true",
+        help="show the stable topology id as well as the short port name",
+    )
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("claim", help="bind a name to a physical port")
+    p.add_argument("name")
+    p.add_argument("--port", help="short port name (8-5), topology id, or unique match")
+    p.add_argument("--force", action="store_true", help="take over a live claim")
+    p.set_defaults(func=cmd_claim)
+
+    p = sub.add_parser("use", help="make an existing claim active in this context")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_use)
+
+    p = sub.add_parser("release", help="drop a claim")
+    p.add_argument("name", nargs="?")
+    p.set_defaults(func=cmd_release)
+
+    p = sub.add_parser("status", help="show the claimed port and its current transport")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("fastboot", help="run fastboot against the claimed port")
+    p.add_argument("args", nargs=argparse.REMAINDER)
+    p.set_defaults(func=cmd_fastboot)
+
+    p = sub.add_parser("adb", help="run adb against the claimed port")
+    p.add_argument("args", nargs=argparse.REMAINDER)
+    p.set_defaults(func=cmd_adb)
+
+    p = sub.add_parser("console", help="open socat on the claimed port's tty")
+    p.set_defaults(func=cmd_console)
+
+    p = sub.add_parser("wait", help="wait for the claimed port to reach a stage")
+    p.add_argument(
+        "--stage",
+        choices=["adb", "fastboot", "acm"],
+        help="capability to wait for; omit to wait for any enumeration",
+    )
+    p.add_argument(
+        "--timeout",
+        type=float,
+        default=120.0,
+        help="seconds to wait; 0 waits forever (default: 120)",
+    )
+    p.set_defaults(func=cmd_wait)
+
+    p = sub.add_parser("tty", help="print the claimed port's current ttyACM node")
+    p.set_defaults(func=cmd_tty)
+
+    args, extra = parser.parse_known_args()
+    if args.command in ("fastboot", "adb"):
+        # Leading options such as `fastboot --slot a flash` are unknown to
+        # argparse's subparser but belong to the wrapped tool.
+        args.args = extra + args.args
+    elif extra:
+        parser.error("unrecognized arguments: " + " ".join(extra))
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
