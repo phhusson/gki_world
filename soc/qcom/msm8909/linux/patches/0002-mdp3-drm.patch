@@ -53,10 +53,10 @@ index 000000000..ad9b77f8c
 +obj-$(CONFIG_DRM_MDP3) += mdp3_drm.o
 diff --git a/drivers/gpu/drm/mdp3/mdp3_drm.c b/drivers/gpu/drm/mdp3/mdp3_drm.c
 new file mode 100644
-index 000000000..9daf19cea
+index 000000000..6cd49ba5d
 --- /dev/null
 +++ b/drivers/gpu/drm/mdp3/mdp3_drm.c
-@@ -0,0 +1,531 @@
+@@ -0,0 +1,704 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MDP3 display controller (MSM8909).
@@ -86,7 +86,9 @@ index 000000000..9daf19cea
 +#include <linux/pm_runtime.h>
 +
 +#include <drm/clients/drm_client_setup.h>
++#include <drm/drm_atomic.h>
 +#include <drm/drm_atomic_helper.h>
++#include <drm/drm_blend.h>
 +#include <drm/drm_connector.h>
 +#include <drm/drm_drv.h>
 +#include <drm/drm_fbdev_dma.h>
@@ -95,6 +97,7 @@ index 000000000..9daf19cea
 +#include <drm/drm_gem_framebuffer_helper.h>
 +#include <drm/drm_gem_dma_helper.h>
 +#include <drm/drm_mode_config.h>
++#include <drm/drm_plane.h>
 +#include <drm/drm_modes.h>
 +#include <drm/drm_probe_helper.h>
 +#include <drm/drm_simple_kms_helper.h>
@@ -105,6 +108,19 @@ index 000000000..9daf19cea
 +#define MDP3_REG_DMA_P_IBUF_Y_STRIDE	0x9000c
 +#define MDP3_REG_DMA_P_OUT_XY		0x90010
 +#define MDP3_REG_DMA_P_FETCH_CFG	0x90074
++
++#define MDP3_REG_DMA_P_CURSOR_FORMAT	0x90040
++#define MDP3_REG_DMA_P_CURSOR_SIZE	0x90044
++#define MDP3_REG_DMA_P_CURSOR_BUF_ADDR	0x90048
++#define MDP3_REG_DMA_P_CURSOR_POS	0x9004c
++#define MDP3_REG_DMA_P_CURSOR_BLEND_CONFIG	0x90060
++#define MDP3_REG_DMA_P_CURSOR_BLEND_PARAM	0x90064
++#define MDP3_REG_DMA_P_CURSOR_BLEND_TRANS_MASK	0x90068
++
++#define MDP3_CURSOR_FORMAT_ARGB888	0
++#define MDP3_CURSOR_BLEND_PER_PIXEL_ALPHA	0x3
++#define MDP3_CURSOR_BLEND_CONSTANT_ALPHA	0x5
++#define MDP3_CURSOR_MAX			64
 +
 +#define MDP3_REG_DSI_VIDEO_EN		0xf0000
 +#define MDP3_REG_DSI_VIDEO_HSYNC_CTL	0xf0004
@@ -160,6 +176,7 @@ index 000000000..9daf19cea
 +	struct sg_table *sgt;
 +	dma_addr_t iova;
 +	bool own_attach;
++	unsigned int refs;
 +	struct list_head node;
 +};
 +
@@ -170,10 +187,16 @@ index 000000000..9daf19cea
 +	struct clk_bulk_data *clks;
 +	int num_clks;
 +	struct drm_simple_display_pipe pipe;
++	struct drm_plane cursor;
 +	struct drm_connector connector;
 +	struct mutex map_lock;
 +	struct list_head maps;
 +};
++
++static inline struct mdp3_drm *to_mdp3(struct drm_device *drm)
++{
++	return container_of(drm, struct mdp3_drm, drm);
++}
 +
 +static const struct drm_display_mode mdp3_mode = {
 +	.clock = MDP3_PIXEL_CLOCK,
@@ -202,11 +225,8 @@ index 000000000..9daf19cea
 +	return NULL;
 +}
 +
-+static int mdp3_prepare_fb(struct drm_simple_display_pipe *pipe,
-+			   struct drm_plane_state *state)
++static int mdp3_map_fb(struct mdp3_drm *mdp3, struct drm_framebuffer *fb)
 +{
-+	struct mdp3_drm *mdp3 = container_of(pipe, struct mdp3_drm, pipe);
-+	struct drm_framebuffer *fb = state->fb;
 +	struct drm_gem_object *obj;
 +	struct mdp3_fb_map *map;
 +	struct sg_table *sgt;
@@ -216,7 +236,9 @@ index 000000000..9daf19cea
 +		return 0;
 +
 +	mutex_lock(&mdp3->map_lock);
-+	if (mdp3_find_map(mdp3, fb)) {
++	map = mdp3_find_map(mdp3, fb);
++	if (map) {
++		map->refs++;
 +		mutex_unlock(&mdp3->map_lock);
 +		return 0;
 +	}
@@ -227,6 +249,7 @@ index 000000000..9daf19cea
 +		return -ENOMEM;
 +
 +	map->fb = fb;
++	map->refs = 1;
 +	obj = fb->obj[0];
 +
 +	if (obj->import_attach) {
@@ -274,29 +297,43 @@ index 000000000..9daf19cea
 +	return ret;
 +}
 +
-+static void mdp3_cleanup_fb(struct drm_simple_display_pipe *pipe,
-+			    struct drm_plane_state *state)
++static void mdp3_unmap_fb(struct mdp3_drm *mdp3, struct drm_framebuffer *fb)
 +{
-+	struct mdp3_drm *mdp3 = container_of(pipe, struct mdp3_drm, pipe);
 +	struct mdp3_fb_map *map;
 +
-+	if (!state->fb)
++	if (!fb)
 +		return;
 +
 +	mutex_lock(&mdp3->map_lock);
-+	map = mdp3_find_map(mdp3, state->fb);
-+	if (map)
-+		list_del(&map->node);
-+	mutex_unlock(&mdp3->map_lock);
-+
-+	if (!map)
++	map = mdp3_find_map(mdp3, fb);
++	if (!map || --map->refs > 0) {
++		mutex_unlock(&mdp3->map_lock);
 +		return;
++	}
++	list_del(&map->node);
++	mutex_unlock(&mdp3->map_lock);
 +
 +	dma_buf_unmap_attachment(map->attach, map->sgt, DMA_BIDIRECTIONAL);
 +	if (map->own_attach)
 +		dma_buf_detach(map->dma_buf, map->attach);
 +	dma_buf_put(map->dma_buf);
 +	kfree(map);
++}
++
++static int mdp3_prepare_fb(struct drm_simple_display_pipe *pipe,
++			   struct drm_plane_state *state)
++{
++	struct mdp3_drm *mdp3 = container_of(pipe, struct mdp3_drm, pipe);
++
++	return mdp3_map_fb(mdp3, state->fb);
++}
++
++static void mdp3_cleanup_fb(struct drm_simple_display_pipe *pipe,
++			    struct drm_plane_state *state)
++{
++	struct mdp3_drm *mdp3 = container_of(pipe, struct mdp3_drm, pipe);
++
++	mdp3_unmap_fb(mdp3, state->fb);
 +}
 +
 +static void mdp3_set_timing(struct mdp3_drm *mdp3,
@@ -422,6 +459,123 @@ index 000000000..9daf19cea
 +	.cleanup_fb = mdp3_cleanup_fb,
 +};
 +
++static int mdp3_cursor_prepare_fb(struct drm_plane *plane,
++				  struct drm_plane_state *state)
++{
++	struct mdp3_drm *mdp3 = to_mdp3(plane->dev);
++
++	return mdp3_map_fb(mdp3, state->fb);
++}
++
++static void mdp3_cursor_cleanup_fb(struct drm_plane *plane,
++				   struct drm_plane_state *state)
++{
++	struct mdp3_drm *mdp3 = to_mdp3(plane->dev);
++
++	mdp3_unmap_fb(mdp3, state->fb);
++}
++
++static int mdp3_cursor_atomic_check(struct drm_plane *plane,
++				    struct drm_atomic_state *state)
++{
++	struct drm_plane_state *new_state =
++		drm_atomic_get_new_plane_state(state, plane);
++	struct drm_crtc_state *crtc_state;
++	int ret;
++
++	if (!new_state->crtc)
++		return 0;
++
++	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
++	ret = drm_atomic_helper_check_plane_state(new_state, crtc_state,
++						  DRM_PLANE_NO_SCALING,
++						  DRM_PLANE_NO_SCALING,
++						  true, false);
++	if (ret || !new_state->visible)
++		return ret;
++
++	if (new_state->fb->width > MDP3_CURSOR_MAX ||
++	    new_state->fb->height > MDP3_CURSOR_MAX) {
++		return -EINVAL;
++	}
++	if (new_state->crtc_x < 0 || new_state->crtc_y < 0 ||
++	    new_state->crtc_x + new_state->fb->width > MDP3_WIDTH ||
++	    new_state->crtc_y + new_state->fb->height > MDP3_HEIGHT) {
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static void mdp3_cursor_atomic_update(struct drm_plane *plane,
++				      struct drm_atomic_state *state)
++{
++	struct drm_plane_state *new_state =
++		drm_atomic_get_new_plane_state(state, plane);
++	struct mdp3_drm *mdp3 = to_mdp3(plane->dev);
++	struct drm_framebuffer *fb = new_state->fb;
++	struct mdp3_fb_map *map;
++	u32 blend = MDP3_CURSOR_BLEND_PER_PIXEL_ALPHA;
++	u32 param = 0;
++
++	if (!fb)
++		return;
++
++	mutex_lock(&mdp3->map_lock);
++	map = mdp3_find_map(mdp3, fb);
++	mutex_unlock(&mdp3->map_lock);
++	if (!map)
++		return;
++
++	if (new_state->alpha != DRM_BLEND_ALPHA_OPAQUE) {
++		blend = MDP3_CURSOR_BLEND_CONSTANT_ALPHA;
++		param = (new_state->alpha >> 8) << 24;
++	}
++
++	writel(MDP3_CURSOR_FORMAT_ARGB888,
++	       mdp3->base + MDP3_REG_DMA_P_CURSOR_FORMAT);
++	writel(fb->width | (fb->height << 16),
++	       mdp3->base + MDP3_REG_DMA_P_CURSOR_SIZE);
++	writel((u32)map->iova, mdp3->base + MDP3_REG_DMA_P_CURSOR_BUF_ADDR);
++	writel(new_state->crtc_x | (new_state->crtc_y << 16),
++	       mdp3->base + MDP3_REG_DMA_P_CURSOR_POS);
++	writel(blend, mdp3->base + MDP3_REG_DMA_P_CURSOR_BLEND_CONFIG);
++	writel(param, mdp3->base + MDP3_REG_DMA_P_CURSOR_BLEND_PARAM);
++	writel(0, mdp3->base + MDP3_REG_DMA_P_CURSOR_BLEND_TRANS_MASK);
++}
++
++static void mdp3_cursor_atomic_disable(struct drm_plane *plane,
++				       struct drm_atomic_state *state)
++{
++	struct mdp3_drm *mdp3 = to_mdp3(plane->dev);
++
++	writel(0, mdp3->base + MDP3_REG_DMA_P_CURSOR_SIZE);
++	writel(0, mdp3->base + MDP3_REG_DMA_P_CURSOR_BUF_ADDR);
++	writel(0, mdp3->base + MDP3_REG_DMA_P_CURSOR_FORMAT);
++	writel(0, mdp3->base + MDP3_REG_DMA_P_CURSOR_BLEND_CONFIG);
++}
++
++static const struct drm_plane_funcs mdp3_cursor_plane_funcs = {
++	.update_plane = drm_atomic_helper_update_plane,
++	.disable_plane = drm_atomic_helper_disable_plane,
++	.destroy = drm_plane_cleanup,
++	.reset = drm_atomic_helper_plane_reset,
++	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
++};
++
++static const struct drm_plane_helper_funcs mdp3_cursor_plane_helper_funcs = {
++	.prepare_fb = mdp3_cursor_prepare_fb,
++	.cleanup_fb = mdp3_cursor_cleanup_fb,
++	.atomic_check = mdp3_cursor_atomic_check,
++	.atomic_update = mdp3_cursor_atomic_update,
++	.atomic_disable = mdp3_cursor_atomic_disable,
++};
++
++static const u32 mdp3_cursor_formats[] = {
++	DRM_FORMAT_ARGB8888,
++};
++
 +static const u32 mdp3_formats[] = {
 +	DRM_FORMAT_RGB888,
 +	DRM_FORMAT_XRGB8888,
@@ -529,10 +683,14 @@ index 000000000..9daf19cea
 +		return ret;
 +
 +	drm->mode_config.funcs = &mdp3_mode_config_funcs;
-+	drm->mode_config.min_width = MDP3_WIDTH;
-+	drm->mode_config.max_width = MDP3_WIDTH;
-+	drm->mode_config.min_height = MDP3_HEIGHT;
-+	drm->mode_config.max_height = MDP3_HEIGHT;
++	/*
++	 * The CRTC mode is fixed by mdp3_pipe_mode_valid(); the framebuffer
++	 * limits must still admit the small cursor buffers.
++	 */
++	drm->mode_config.min_width = 1;
++	drm->mode_config.max_width = 4096;
++	drm->mode_config.min_height = 1;
++	drm->mode_config.max_height = 4096;
 +	drm->mode_config.preferred_depth = 24;
 +	drm->mode_config.prefer_shadow = false;
 +
@@ -549,6 +707,21 @@ index 000000000..9daf19cea
 +					   NULL, &mdp3->connector);
 +	if (ret)
 +		return ret;
++
++	ret = drm_universal_plane_init(drm, &mdp3->cursor,
++				       drm_crtc_mask(&mdp3->pipe.crtc),
++				       &mdp3_cursor_plane_funcs,
++				       mdp3_cursor_formats,
++				       ARRAY_SIZE(mdp3_cursor_formats),
++				       NULL, DRM_PLANE_TYPE_CURSOR, NULL);
++	if (ret)
++		return ret;
++
++	drm_plane_helper_add(&mdp3->cursor, &mdp3_cursor_plane_helper_funcs);
++	drm_plane_create_alpha_property(&mdp3->cursor);
++	mdp3->pipe.crtc.cursor = &mdp3->cursor;
++	drm->mode_config.cursor_width = MDP3_CURSOR_MAX;
++	drm->mode_config.cursor_height = MDP3_CURSOR_MAX;
 +
 +	drm_mode_config_reset(drm);
 +

@@ -81,10 +81,16 @@ bookkeeping.
 
 The MDP3 DRM/KMS driver (`patches/0002-mdp3-drm.patch`) takes over the primary
 DMA and the DSI-video timing generator that the bootloader left running. It
-exposes one primary plane and a DPI connector; `enable()` programs the
-DSI-video timing, the DMA geometry and the interface enable, and page flips
-write the buffer's DMA address to the MDP3 primary DMA (register `0x90008`).
-The MDSS clocks/GDSC are held on.
+exposes one primary plane, one cursor plane and a DPI connector; `enable()`
+programs the DSI-video timing, the DMA geometry and the interface enable, and
+page flips write the buffer's DMA address to the MDP3 primary DMA (register
+`0x90008`). The MDSS clocks/GDSC are held on.
+
+The cursor plane is the DMA_P cursor blend block: DRM_FORMAT_ARGB8888, up to
+64x64, positioned through the standard cursor ioctl, with per-pixel alpha (or
+constant alpha through the plane alpha property). It is a real second
+hardware plane, but only for a pointer; the MDP3 has no general overlay
+scanout layer.
 
 The primary plane accepts RGB888, XRGB8888 and RGB565 framebuffers; the DMA
 unpacks the input format and always outputs 8-bit RGB to the DSI video
@@ -93,16 +99,19 @@ interface.  The fbdev client format can be selected at boot with
 paths have been verified to configure fb0 at 24/32/16 bpp with 2160/2880/1440
 byte strides; the RGB888 path is the one verified end-to-end on the panel.
 
-The plane currently scans out the framebuffer at its native 720x1280 size;
-scaling, placement/panning, rotation, alpha/blending, YUV/CSC, cursor,
-gamma/dither, overlay planes and vblank events are not implemented yet.  A
-plane check that tried to enforce this was removed again: it rejected the
-fbdev's initial atomic commit, so the driver never programmed the DMA and the
-panel kept scanning LK's splash buffer (garbage once that memory was reused).
-The hardware also has a second DMA pipe and a PPP blit engine (scaling,
-rotation, alpha, CSC, dither, gamma), but they are not wired into the DRM
-plane model.  There is no hardware composer: userspace has to compose all
-layers into a single full-screen buffer.
+The primary plane scans out the framebuffer at its native 720x1280 size;
+primary-plane scaling, placement/panning, rotation, alpha/blending, YUV/CSC,
+gamma/dither, general overlay planes and vblank events are not implemented
+yet.  A plane check that tried to enforce this was removed again: it rejected
+the fbdev's initial atomic commit, so the driver never programmed the DMA and
+the panel kept scanning LK's splash buffer (garbage once that memory was
+reused).
+The hardware's second DMA pipe (`DMA_S`) is not an overlay scanout pipe; the
+only general compositor is the PPP blit engine (scaling, rotation, alpha,
+CSC, dither, gamma), which writes to a memory destination.  There is no
+hardware composer: userspace has to compose all layers into a single
+full-screen buffer, or use the PPP through a separate blit path that is not
+wired into DRM.
 
 Framebuffers are physically contiguous GEM DMA buffers, not shmem behind the
 apps SMMU. The `qcom,msm-iommu-v2` driver binds and allocates IOVAs, but the
