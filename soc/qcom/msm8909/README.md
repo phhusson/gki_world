@@ -90,19 +90,19 @@ The primary plane accepts RGB888, XRGB8888 and RGB565 framebuffers; the DMA
 unpacks the input format and always outputs 8-bit RGB to the DSI video
 interface.  The fbdev client format can be selected at boot with
 `mdp3_drm.client_format=rgb888` (default), `xrgb8888` or `rgb565`; the three
-paths have been verified with fb0 at 24/32/16 bpp and 2160/2880/1440 byte
-strides.
+paths have been verified to configure fb0 at 24/32/16 bpp with 2160/2880/1440
+byte strides; the RGB888 path is the one verified end-to-end on the panel.
 
-Framebuffers may be larger than the panel: the plane's source rectangle
-selects the scanned-out 720x1280 window and `fb->pitches[0]` is the stride.
-The destination must still be the whole panel and the source window exactly
-720x1280; the plane check rejects out-of-bounds sources, smaller windows and
-sub-panel destinations.  Scaling, placement, rotation, alpha/blending,
-YUV/CSC, cursor, gamma/dither, overlay planes and vblank events are not
-implemented yet.  The hardware also has a second DMA pipe and a PPP blit
-engine (scaling, rotation, alpha, CSC, dither, gamma), but they are not wired
-into the DRM plane model.  There is no hardware composer: userspace has to
-compose all layers into a single full-screen buffer.
+The plane currently scans out the framebuffer at its native 720x1280 size;
+scaling, placement/panning, rotation, alpha/blending, YUV/CSC, cursor,
+gamma/dither, overlay planes and vblank events are not implemented yet.  A
+plane check that tried to enforce this was removed again: it rejected the
+fbdev's initial atomic commit, so the driver never programmed the DMA and the
+panel kept scanning LK's splash buffer (garbage once that memory was reused).
+The hardware also has a second DMA pipe and a PPP blit engine (scaling,
+rotation, alpha, CSC, dither, gamma), but they are not wired into the DRM
+plane model.  There is no hardware composer: userspace has to compose all
+layers into a single full-screen buffer.
 
 Framebuffers are physically contiguous GEM DMA buffers, not shmem behind the
 apps SMMU. The `qcom,msm-iommu-v2` driver binds and allocates IOVAs, but the

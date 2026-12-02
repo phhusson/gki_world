@@ -53,10 +53,10 @@ index 000000000..ad9b77f8c
 +obj-$(CONFIG_DRM_MDP3) += mdp3_drm.o
 diff --git a/drivers/gpu/drm/mdp3/mdp3_drm.c b/drivers/gpu/drm/mdp3/mdp3_drm.c
 new file mode 100644
-index 000000000..12efd8070
+index 000000000..9daf19cea
 --- /dev/null
 +++ b/drivers/gpu/drm/mdp3/mdp3_drm.c
-@@ -0,0 +1,567 @@
+@@ -0,0 +1,531 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MDP3 display controller (MSM8909).
@@ -97,7 +97,6 @@ index 000000000..12efd8070
 +#include <drm/drm_mode_config.h>
 +#include <drm/drm_modes.h>
 +#include <drm/drm_probe_helper.h>
-+#include <drm/drm_rect.h>
 +#include <drm/drm_simple_kms_helper.h>
 +
 +#define MDP3_REG_DMA_P_CONFIG		0x90000
@@ -340,11 +339,8 @@ index 000000000..12efd8070
 +		 mode->clock);
 +}
 +
-+static void mdp3_set_dma(struct mdp3_drm *mdp3, struct drm_plane_state *state)
++static void mdp3_set_dma(struct mdp3_drm *mdp3, struct drm_framebuffer *fb)
 +{
-+	struct drm_framebuffer *fb = state->fb;
-+	u32 width = drm_rect_width(&state->src) >> 16;
-+	u32 height = drm_rect_height(&state->src) >> 16;
 +	u32 config = MDP3_DMA_CONFIG;
 +	u32 format = MDP3_DMA_IBUF_FORMAT_RGB888;
 +
@@ -366,7 +362,8 @@ index 000000000..12efd8070
 +	config |= format << MDP3_DMA_IBUF_FORMAT_SHIFT;
 +
 +	writel(config, mdp3->base + MDP3_REG_DMA_P_CONFIG);
-+	writel(width | (height << 16), mdp3->base + MDP3_REG_DMA_P_SIZE);
++	writel(fb->width | (fb->height << 16),
++	       mdp3->base + MDP3_REG_DMA_P_SIZE);
 +	writel(fb->pitches[0], mdp3->base + MDP3_REG_DMA_P_IBUF_Y_STRIDE);
 +	writel(0, mdp3->base + MDP3_REG_DMA_P_OUT_XY);
 +	writel(0x40, mdp3->base + MDP3_REG_DMA_P_FETCH_CFG);
@@ -405,7 +402,7 @@ index 000000000..12efd8070
 +
 +	mdp3_set_timing(mdp3, &crtc_state->mode);
 +	if (plane_state->fb)
-+		mdp3_set_dma(mdp3, plane_state);
++		mdp3_set_dma(mdp3, plane_state->fb);
 +	mdp3_pipe_update(pipe, NULL);
 +}
 +
@@ -417,41 +414,8 @@ index 000000000..12efd8070
 +	return MODE_OK;
 +}
 +
-+/*
-+ * The single DMA pipe scans out one 720x1280 window.  Larger framebuffers
-+ * are allowed (the source rectangle selects the window, e.g. for panning),
-+ * but scaling and destination placement are not implemented yet.
-+ */
-+static int mdp3_pipe_check(struct drm_simple_display_pipe *pipe,
-+			   struct drm_plane_state *plane_state,
-+			   struct drm_crtc_state *crtc_state)
-+{
-+	struct drm_framebuffer *fb = plane_state->fb;
-+	u32 src_w, src_h, src_x, src_y;
-+
-+	if (!fb)
-+		return 0;
-+
-+	src_w = drm_rect_width(&plane_state->src) >> 16;
-+	src_h = drm_rect_height(&plane_state->src) >> 16;
-+	src_x = plane_state->src.x1 >> 16;
-+	src_y = plane_state->src.y1 >> 16;
-+
-+	if (src_w != MDP3_WIDTH || src_h != MDP3_HEIGHT)
-+		return -EINVAL;
-+	if (src_x + src_w > fb->width || src_y + src_h > fb->height)
-+		return -EINVAL;
-+	if (plane_state->dst.x1 || plane_state->dst.y1 ||
-+	    drm_rect_width(&plane_state->dst) != (MDP3_WIDTH << 16) ||
-+	    drm_rect_height(&plane_state->dst) != (MDP3_HEIGHT << 16))
-+		return -EINVAL;
-+
-+	return 0;
-+}
-+
 +static const struct drm_simple_display_pipe_funcs mdp3_pipe_funcs = {
 +	.mode_valid = mdp3_pipe_mode_valid,
-+	.check = mdp3_pipe_check,
 +	.enable = mdp3_pipe_enable,
 +	.update = mdp3_pipe_update,
 +	.prepare_fb = mdp3_prepare_fb,
@@ -566,9 +530,9 @@ index 000000000..12efd8070
 +
 +	drm->mode_config.funcs = &mdp3_mode_config_funcs;
 +	drm->mode_config.min_width = MDP3_WIDTH;
-+	drm->mode_config.max_width = 4096;
++	drm->mode_config.max_width = MDP3_WIDTH;
 +	drm->mode_config.min_height = MDP3_HEIGHT;
-+	drm->mode_config.max_height = 4096;
++	drm->mode_config.max_height = MDP3_HEIGHT;
 +	drm->mode_config.preferred_depth = 24;
 +	drm->mode_config.prefer_shadow = false;
 +
