@@ -1958,7 +1958,7 @@ index 6985bf93b..881139456 100644
  
  	/*
 diff --git a/sound/soc/codecs/mt6357.c b/sound/soc/codecs/mt6357.c
-index 988728df1..7fc1b843a 100644
+index 988728df1..83028197c 100644
 --- a/sound/soc/codecs/mt6357.c
 +++ b/sound/soc/codecs/mt6357.c
 @@ -532,6 +532,7 @@ static int mt_aif_out_event(struct snd_soc_dapm_widget *w,
@@ -1977,7 +1977,26 @@ index 988728df1..7fc1b843a 100644
  	switch (event) {
  	case SND_SOC_DAPM_PRE_PMU:
  		switch (mic_type) {
-@@ -1827,10 +1829,15 @@ static int mt6357_platform_driver_probe(struct platform_device *pdev)
+@@ -1715,6 +1717,18 @@ static int mt6357_codec_probe(struct snd_soc_component *codec)
+ 	/* Enable audio part */
+ 	regmap_update_bits(priv->regmap, MT6357_DCXO_CW14,
+ 			   MT6357_XO_AUDIO_EN_M_MASK, MT6357_XO_AUDIO_EN_M_ENABLE);
++
++	/*
++	 * Power on the PMIC audio top clock.  The vendor MT6357 driver
++	 * always writes 0x8000 here; without it the MTKAIF MISO clock never
++	 * starts and capture receives no data.
++	 */
++	regmap_update_bits(priv->regmap, MT6357_AUDIO_TOP_CON0,
++			   0x8000, 0x8000);
++
++	/* The vendor driver enables the audio clock (bit0) for capture too. */
++	regmap_update_bits(priv->regmap, MT6357_AUDDEC_ANA_CON11,
++			   0x1, 0x1);
+ 	/* Disable HeadphoneL/HeadphoneR short circuit protection */
+ 	regmap_update_bits(priv->regmap, MT6357_AUDDEC_ANA_CON0,
+ 			   MT6357_AUD_HPR_SC_VAUDP15_MASK |
+@@ -1827,10 +1841,15 @@ static int mt6357_platform_driver_probe(struct platform_device *pdev)
  	if (!pdev->dev.dma_mask)
  		pdev->dev.dma_mask = &pdev->dev.coherent_dma_mask;
  
@@ -1997,7 +2016,7 @@ index 988728df1..7fc1b843a 100644
  }
  
  static const struct platform_device_id mt6357_platform_ids[] = {
-@@ -1842,7 +1849,6 @@ MODULE_DEVICE_TABLE(platform, mt6357_platform_ids);
+@@ -1842,7 +1861,6 @@ MODULE_DEVICE_TABLE(platform, mt6357_platform_ids);
  static struct platform_driver mt6357_platform_driver = {
  	.driver = {
  		.name = "mt6357-sound",
@@ -2049,7 +2068,7 @@ index 4b55434f2..014130157 100644
  obj-$(CONFIG_SND_SOC_MT7986) += mt7986/
  obj-$(CONFIG_SND_SOC_MT8173) += mt8173/
 diff --git a/sound/soc/mediatek/common/mtk-afe-fe-dai.c b/sound/soc/mediatek/common/mtk-afe-fe-dai.c
-index ba0c9db4c..d8951eda8 100644
+index ba0c9db4c..aac5bafdf 100644
 --- a/sound/soc/mediatek/common/mtk-afe-fe-dai.c
 +++ b/sound/soc/mediatek/common/mtk-afe-fe-dai.c
 @@ -144,6 +144,10 @@ int mtk_afe_fe_hw_params(struct snd_pcm_substream *substream,
@@ -2063,7 +2082,7 @@ index ba0c9db4c..d8951eda8 100644
  	/* set addr */
  	ret = mtk_memif_set_addr(afe, id,
  				 substream->runtime->dma_area,
-@@ -221,6 +225,30 @@ int mtk_afe_fe_trigger(struct snd_pcm_substream *substream, int cmd,
+@@ -221,6 +225,33 @@ int mtk_afe_fe_trigger(struct snd_pcm_substream *substream, int cmd,
  			return ret;
  		}
  
@@ -2071,6 +2090,7 @@ index ba0c9db4c..d8951eda8 100644
 +			unsigned int dac_con0 = 0, base = 0, cur = 0;
 +			unsigned int adda_ul = 0, mtkaif = 0, rxcfg = 0;
 +			unsigned int top = 0, pad = 0, c21 = 0, c22 = 0;
++			unsigned int adda_on = 0;
 +
 +			regmap_read(afe->regmap, memif->data->enable_reg,
 +				    &dac_con0);
@@ -2085,10 +2105,12 @@ index ba0c9db4c..d8951eda8 100644
 +			regmap_read(afe->regmap, 0xe40, &pad);
 +			regmap_read(afe->regmap, 0x470, &c21);
 +			regmap_read(afe->regmap, 0x474, &c22);
++			regmap_read(afe->regmap, 0x124, &adda_on);
 +			dev_info(afe->dev,
-+				 "trigger %s start DAC_CON0=0x%x base=0x%x cur=0x%x ADDA_UL=0x%x MTKAIF=0x%x RXCFG=0x%x TOP=0x%x PAD=0x%x C21=0x%x C22=0x%x\n",
++				 "trigger %s start DAC_CON0=0x%x base=0x%x cur=0x%x ADDA_UL=0x%x ADDA_ON=0x%x MTKAIF=0x%x RXCFG=0x%x TOP=0x%x PAD=0x%x C21=0x%x C22=0x%x\n",
 +				 memif->data->name, dac_con0, base, cur,
-+				 adda_ul, mtkaif, rxcfg, top, pad, c21, c22);
++				 adda_ul, adda_on, mtkaif, rxcfg, top, pad,
++				 c21, c22);
 +		}
 +
  		/* set irq counter */
@@ -3330,10 +3352,10 @@ index 000000000..c44add18f
 +MODULE_LICENSE("GPL v2");
 diff --git a/sound/soc/mediatek/mt6739/mt6739-dai-adda.c b/sound/soc/mediatek/mt6739/mt6739-dai-adda.c
 new file mode 100644
-index 000000000..2528db753
+index 000000000..35d668a5a
 --- /dev/null
 +++ b/sound/soc/mediatek/mt6739/mt6739-dai-adda.c
-@@ -0,0 +1,307 @@
+@@ -0,0 +1,308 @@
 +// SPDX-License-Identifier: GPL-2.0
 +//
 +// MediaTek ALSA SoC Audio DAI ADDA Control
@@ -3402,7 +3424,8 @@ index 000000000..2528db753
 +		 * this pad (the mt6797 NEWIF registers are not used).
 +		 */
 +		regmap_write(afe->regmap, AFE_AUD_PAD_TOP_CFG, 0x31);
-+		regmap_write(afe->regmap, AFE_ADDA_MTKAIF_CFG0, 0x0);
++		/* MTKAIF protocol 2, as used by the mainline MT6357 codec. */
++		regmap_write(afe->regmap, AFE_ADDA_MTKAIF_CFG0, 0x00010000);
 +		regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0,
 +				   0x1, 0x0);
 +		break;
