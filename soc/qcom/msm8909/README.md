@@ -172,11 +172,11 @@ Bring-up status: the driver probes to firmware authentication and then
 fails. TrustZone accepts `PAS_INIT_IMAGE` and `PAS_MEM_SETUP` for PAS 9 but
 `PAS_AUTH_AND_RESET` returns `-EINVAL` (secure-world `-2`), so the ARM9 is
 never released and `/dev/video*` never appears. The only venus firmware on
-the stock system image (`/system/etc/firmware/venus.mbn`, md5-identical to
-the split `venus.mdt` + `venus.bXX` files) is signed by the test
-**attestation** CA, unlike the QPSA-signed modem/WCNSS images, and no
-`vidc` node exists in the phone's stock DT - the stock Android never loads
-this image either. The non-TZ fallback is also impossible on this unit: the
+the stock system image (`/system/etc/firmware/venus.mbn`, byte-identical to
+the concatenated split `venus.mdt` + `venus.bXX` files) is signed by the
+test **attestation** CA, unlike the QPSA-signed modem/WCNSS images, and the
+decompiled stock DT used during this bring-up does not describe `vidc` at
+all, so we have no evidence of a working stock venus authentication. The non-TZ fallback is also impossible on this unit: the
 wrapper's `FW/CPA` window (`wrapper+0x1000`) is behind the secure VBIF block,
 and any read or write there stalls the NoC (confirmed with the clocks and
 both GDSCs powered; clearing `WRAPPER_CLOCK_CONFIG` and the VBIF clock/halt
