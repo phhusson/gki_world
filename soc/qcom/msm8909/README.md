@@ -198,8 +198,14 @@ because the second stage does not program the LK `qcom,iommu-ctx-sids`
 tables and mainline `qcom_iommu` has no SMR/S2CR programming.  The MDP3 has
 exactly the same gap (its DT keeps the IOMMU disconnected and uses physical
 DMA).  Programming the SMR/S2CR table from the DTS `qcom,iommu-ctx-sids`
-property, and then re-checking whether the VCODEC core clock (`core0`) also
-needs to be enabled after auth, is the next step.
+property is the next step.  A first attempt from Linux stalls the bus: the
+apps SMMU global register block (the stock DT maps it at `0x1e00000`,
+context banks at `+0x20000`) does not answer with only the GCC iface/core
+clocks enabled, even with the `1ef0000.iommu` device forced runtime-active.
+The stock driver programs the S2CR table while its msm_bus and regulator
+votes are held, so the tables should be programmed from the second stage
+(the way LK does it) or after adding the missing SMMU/NoC power vote.  The
+VCODEC `core0` clock remains the second suspect for the engine itself.
 
 The node is enabled: probe and idle runtime suspend work; only a failed
 decode session wedges the firmware until the next reboot.
