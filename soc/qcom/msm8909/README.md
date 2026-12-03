@@ -20,7 +20,7 @@ patches in `linux/patches/` apply to that tree:
 | `0008` | pm8916-bms-vm: enter normal FSM mode at probe |
 | `0009` | pm8916-bms-vm: guard the FIFO IRQ before the psy is registered |
 | `0010` | qcom_smd: propagate `-EPROBE_DEFER` from edge registration |
-| `0011` | Venus VPU resources for msm8909, wrapper clock-ungate for the non-TZ path |
+| `0011` | Venus VPU resources for msm8909, pre-auth secure-IOMMU setup, wrapper clock-ungate |
 
 ## RPM / regulators
 
@@ -168,25 +168,41 @@ Hardware capabilities, from the stock `msm_vidc` data for this SoC:
   userspace needs a stateful client (ffmpeg `h264_v4l2m2m`, GStreamer's
   `v4l2h264dec`), not the stateless `v4l2codecs` plugin.
 
-Bring-up status: the driver probes to firmware authentication and then
-fails. TrustZone accepts `PAS_INIT_IMAGE` and `PAS_MEM_SETUP` for PAS 9 but
-`PAS_AUTH_AND_RESET` returns `-EINVAL` (secure-world `-2`), so the ARM9 is
-never released and `/dev/video*` never appears. The only venus firmware on
-the stock system image (`/system/etc/firmware/venus.mbn`, byte-identical to
-the concatenated split `venus.mdt` + `venus.bXX` files) is signed by the
-test **attestation** CA, unlike the QPSA-signed modem/WCNSS images, and the
-decompiled stock DT used during this bring-up does not describe `vidc` at
-all, so we have no evidence of a working stock venus authentication. The non-TZ fallback is also impossible on this unit: the
-wrapper's `FW/CPA` window (`wrapper+0x1000`) is behind the secure VBIF block,
-and any read or write there stalls the NoC (confirmed with the clocks and
-both GDSCs powered; clearing `WRAPPER_CLOCK_CONFIG` and the VBIF clock/halt
-registers does not unlock it). The board DTS therefore keeps the venus node
-`status = "disabled"`; flip it to `"okay"` to retry once a TrustZone-signed
-`venus.mbn` for this unit is available.
+Bring-up status: the firmware now boots and both video nodes appear.
 
-The probe path also leaves the Venus clocks enabled on failure (upstream
-error path uses `pm_runtime_put_noidle()` before `pm_runtime_disable()`);
-that is another reason the node stays disabled.
+The missing step was not the firmware image.  The stock ROM's
+`/system/etc/firmware/venus.mbn` is byte-identical to the concatenated
+`venus.mdt` + `venus.bXX` files and authenticates as-is, once the secure
+IOMMU state is set up the way the stock vidc driver does it before
+`subsystem_get("venus")`:
+
+1. `qcom_scm_iommu_secure_ptbl_size/init` (94 KiB of secure page tables);
+2. `qcom_scm_restore_sec_cfg(0x11, asid)` for the four Venus secure context
+   banks (`0x13..0x16`).
+
+With that, `PAS_AUTH_AND_RESET` returns 0, HFI initialises, and
+`/dev/video0` (`qcom-venus-decoder`) and `/dev/video1`
+(`qcom-venus-encoder`) exist.  The same test loads and authenticates the
+WCNSS image (PAS 6) through the identical SCM path, so the TZ/SMC plumbing
+is confirmed.  The non-TZ fallback is still impossible: the wrapper's
+`FW/CPA` window (`wrapper+0x1000`) is behind the secure VBIF block and any
+access there stalls the NoC.
+
+Decoding itself still produces zero frames.  ffmpeg 7.0.2 (static armhf,
+`-c:v h264_v4l2m2m`) opens the decoder, sets H.264 1280x720 output and NV12
+capture, then loops on `VIDIOC_G_FMT` and returns EOF without a frame;
+afterwards the firmware fails its power-collapse request (`-110`).  The
+remaining gap is the apps IOMMU stream-ID routing: the Venus SIDs
+(`0x800`, `0x807`, `0x808`, `0x811`) are not mapped to context bank 5,
+because the second stage does not program the LK `qcom,iommu-ctx-sids`
+tables and mainline `qcom_iommu` has no SMR/S2CR programming.  The MDP3 has
+exactly the same gap (its DT keeps the IOMMU disconnected and uses physical
+DMA).  Programming the SMR/S2CR table from the DTS `qcom,iommu-ctx-sids`
+property, and then re-checking whether the VCODEC core clock (`core0`) also
+needs to be enabled after auth, is the next step.
+
+The node is enabled: probe and idle runtime suspend work; only a failed
+decode session wedges the firmware until the next reboot.
 
 ## Camera (CAMSS)
 

@@ -47,7 +47,7 @@ index abf959b8f..1efe89dea 100644
  	{ .compatible = "qcom,msm8998-venus", .data = &msm8998_res, },
  	{ .compatible = "qcom,qcm2290-venus", .data = &qcm2290_res, },
 diff --git a/drivers/media/platform/qcom/venus/firmware.c b/drivers/media/platform/qcom/venus/firmware.c
-index af0ac40be..556be3588 100644
+index af0ac40be..57cf34f7a 100644
 --- a/drivers/media/platform/qcom/venus/firmware.c
 +++ b/drivers/media/platform/qcom/venus/firmware.c
 @@ -3,6 +3,7 @@
@@ -87,3 +87,83 @@ index af0ac40be..556be3588 100644
  
  		/* Bring ARM9 out of reset */
  		writel(0, wrapper_base + WRAPPER_A9SS_SW_RESET);
+@@ -79,6 +93,47 @@ int venus_set_hw_state(struct venus_core *core, bool resume)
+ 	return 0;
+ }
+ 
++/*
++ * The stock vidc driver attaches the Venus secure IOMMU domains before
++ * TZ authenticates the firmware.  That initialises the secure page tables
++ * and restores the Venus context bank configuration (XPU), which this TZ
++ * requires before PAS_AUTH_AND_RESET will succeed.
++ */
++static int venus_secure_iommu_init(struct venus_core *core)
++{
++	struct platform_device *pdev;
++	void *va;
++	dma_addr_t pa;
++	size_t psize = 0;
++	int ret, i;
++
++	ret = qcom_scm_iommu_secure_ptbl_size(0, &psize);
++	if (ret || !psize)
++		return ret;
++
++	pdev = platform_device_register_simple("venus-sec-iommu", -1, NULL, 0);
++	if (IS_ERR(pdev))
++		return PTR_ERR(pdev);
++	pdev->dev.coherent_dma_mask = DMA_BIT_MASK(32);
++	pdev->dev.dma_mask = &pdev->dev.coherent_dma_mask;
++	va = dma_alloc_coherent(&pdev->dev, psize, &pa, GFP_KERNEL);
++	if (!va)
++		return -ENOMEM;
++
++	ret = qcom_scm_iommu_secure_ptbl_init(pa, psize, 0);
++	if (ret)
++		return ret;
++
++	/* apps_iommu secure-id 0x11, Venus secure context banks 0x13..0x16 */
++	for (i = 0x13; i <= 0x16; i++) {
++		ret = qcom_scm_restore_sec_cfg(0x11, i);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
+ static int venus_load_fw(struct venus_core *core, const char *fwname,
+ 			 phys_addr_t *mem_phys, size_t *mem_size)
+ {
+@@ -132,10 +187,10 @@ static int venus_load_fw(struct venus_core *core, const char *fwname,
+ 		goto err_release_fw;
+ 	}
+ 
+-	if (core->use_tz)
++	if (core->use_tz) {
+ 		ret = qcom_mdt_load(dev, mdt, fwname, VENUS_PAS_ID,
+ 				    mem_va, *mem_phys, *mem_size, NULL);
+-	else
++	} else
+ 		ret = qcom_mdt_load_no_init(dev, mdt, fwname, mem_va,
+ 					    *mem_phys, *mem_size, NULL);
+ 
+@@ -244,10 +299,16 @@ int venus_boot(struct venus_core *core)
+ 	core->fw.mem_size = mem_size;
+ 	core->fw.mem_phys = mem_phys;
+ 
+-	if (core->use_tz)
++	if (core->use_tz) {
++		ret = venus_secure_iommu_init(core);
++		if (ret) {
++			dev_err(dev, "secure iommu init failed (%d)\n", ret);
++			return ret;
++		}
+ 		ret = qcom_scm_pas_auth_and_reset(VENUS_PAS_ID);
+-	else
++	} else {
+ 		ret = venus_boot_no_tz(core, mem_phys, mem_size);
++	}
+ 
+ 	if (ret)
+ 		return ret;

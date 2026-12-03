@@ -176,14 +176,14 @@
 		iommus = <&apps_iommu 5>;
 		memory-region = <&venus_mem>;
 		/*
-		 * The VPU needs a TrustZone-authenticated venus.mbn.  The only
-		 * firmware on the stock system image is signed by the test
-		 * attestation CA and TZ rejects it at PAS_AUTH_AND_RESET with
-		 * -EINVAL, so the ARM9 never starts.  Keep the node disabled
-		 * until a signed venus.mbn for this unit is available; the
-		 * driver, clocks and IOMMU context are ready for it.
+		 * The stock venus.mbn authenticates once the secure IOMMU page
+		 * tables and the Venus secure contexts are restored before PAS
+		 * auth; /dev/video0 (decoder) and /dev/video1 (encoder) appear.
+		 * Decoding does not produce frames yet because the Venus stream
+		 * IDs are not routed to context bank 5 by the second stage (the
+		 * same SMMU gap that keeps the MDP3 on physical DMA).
 		 */
-		status = "disabled";
+		status = "okay";
 	};
 
 	mdp3: display-controller@1a00000 {
