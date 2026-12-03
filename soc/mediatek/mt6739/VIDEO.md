@@ -58,7 +58,26 @@ evidence.
    VP8/VP9 as the firmware supports them. A small initramfs V4L2 test client is
    enough for the first bring-up.
 
+## Firmware
+
+The SCP image is not part of the kernel tree.  On the stock device it lives in
+the `scp` partition (or `/vendor/firmware/scp.img`); the VDEC task is part of
+that image on MTK's SCP design.  Extract it from TWRP with:
+
+```sh
+ls -l /vendor/firmware /system/etc/firmware
+cat /proc/partitions            # find the scp partition
+dd if=/dev/block/by-name/scp of=/tmp/scp.img
+```
+
+Keep the blob under the gki_world `firmware.yaml`/PROVENANCE rules.
+
 ## Status
 
 - `ven` power domain: added to the MT6739 SCPSYS data.
-- VDEC/VENC/GCON/SMI DT and the coprocessor/firmware: not yet.
+- `clk-mt6739-venc`: VENC_GCON gate provider (LARB 0, VENC 4, JPGENC 8,
+  VDEC 12) using the vendor register map (`0x0/0x4/0x8`).
+- VDEC decoder platform data, SCP/VPU remoteproc, firmware and the V4L2 test:
+  not yet.  The MT8173 decoder sub-block offsets (misc/ld/top/cm/ad/av/pp/
+  hwd/hwq/hwb/hwg) are the likely layout for the `0x17040000` window and
+  should be verified against the vendor register headers.

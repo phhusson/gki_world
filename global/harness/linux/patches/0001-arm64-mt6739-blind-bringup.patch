@@ -438,15 +438,16 @@ index e0b797687..77ee3e6d5 100644
         bool "Clock driver for MediaTek MT6765"
         depends on (ARCH_MEDIATEK && ARM64) || COMPILE_TEST
 diff --git a/drivers/clk/mediatek/Makefile b/drivers/clk/mediatek/Makefile
-index d8736a060..abe2fb0cb 100644
+index d8736a060..6469c804a 100644
 --- a/drivers/clk/mediatek/Makefile
 +++ b/drivers/clk/mediatek/Makefile
-@@ -7,6 +7,8 @@ obj-$(CONFIG_COMMON_CLK_MT6735_IMGSYS) += clk-mt6735-imgsys.o
+@@ -7,6 +7,9 @@ obj-$(CONFIG_COMMON_CLK_MT6735_IMGSYS) += clk-mt6735-imgsys.o
  obj-$(CONFIG_COMMON_CLK_MT6735_MFGCFG) += clk-mt6735-mfgcfg.o
  obj-$(CONFIG_COMMON_CLK_MT6735_VDECSYS) += clk-mt6735-vdecsys.o
  obj-$(CONFIG_COMMON_CLK_MT6735_VENCSYS) += clk-mt6735-vencsys.o
 +obj-$(CONFIG_COMMON_CLK_MT6739) += clk-mt6739.o
 +obj-$(CONFIG_COMMON_CLK_MT6739) += clk-mt6739-mm.o
++obj-$(CONFIG_COMMON_CLK_MT6739) += clk-mt6739-venc.o
  obj-$(CONFIG_COMMON_CLK_MT6765) += clk-mt6765.o
  obj-$(CONFIG_COMMON_CLK_MT6765_AUDIOSYS) += clk-mt6765-audio.o
  obj-$(CONFIG_COMMON_CLK_MT6765_CAMSYS) += clk-mt6765-cam.o
@@ -531,6 +532,67 @@ index 000000000..23b462d42
 +module_platform_driver(clk_mt6739_mm_drv);
 +
 +MODULE_DESCRIPTION("MediaTek MT6739 mmsys clocks driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/clk/mediatek/clk-mt6739-venc.c b/drivers/clk/mediatek/clk-mt6739-venc.c
+new file mode 100644
+index 000000000..e49e80350
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt6739-venc.c
+@@ -0,0 +1,55 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6739 VENC_GCON clock gates.
++ *
++ * The VDEC/VENC/JPEG gates live in the venc_global_con block at 0x17000000:
++ * 0x000 status, 0x004 set, 0x008 clear.
++ */
++
++#include <dt-bindings/clock/mediatek,mt6739-clk.h>
++#include <linux/clk-provider.h>
++#include <linux/platform_device.h>
++
++#include "clk-gate.h"
++#include "clk-mtk.h"
++
++static const struct mtk_gate_regs venc_cg_regs = {
++	.set_ofs = 0x0004,
++	.clr_ofs = 0x0008,
++	.sta_ofs = 0x0000,
++};
++
++#define GATE_VENC(_id, _name, _parent, _shift)				\
++	GATE_MTK(_id, _name, _parent, &venc_cg_regs, _shift,		\
++		 &mtk_clk_gate_ops_setclr)
++
++static const struct mtk_gate venc_clks[] = {
++	GATE_VENC(CLK_VENC_LARB, "venc_larb", "mm_sel", 0),
++	GATE_VENC(CLK_VENC_VENC, "venc_venc", "mm_sel", 4),
++	GATE_VENC(CLK_VENC_JPGENC, "venc_jpgenc", "mm_sel", 8),
++	GATE_VENC(CLK_VENC_VDEC, "venc_vdec", "mm_sel", 12),
++};
++
++static const struct mtk_clk_desc venc_desc = {
++	.clks = venc_clks,
++	.num_clks = ARRAY_SIZE(venc_clks),
++};
++
++static const struct of_device_id of_match_clk_mt6739_venc[] = {
++	{ .compatible = "mediatek,mt6739-venc-gcon", .data = &venc_desc },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, of_match_clk_mt6739_venc);
++
++static struct platform_driver clk_mt6739_venc_drv = {
++	.probe = mtk_clk_simple_probe,
++	.remove = mtk_clk_simple_remove,
++	.driver = {
++		.name = "clk-mt6739-venc",
++		.of_match_table = of_match_clk_mt6739_venc,
++	},
++};
++module_platform_driver(clk_mt6739_venc_drv);
++
++MODULE_DESCRIPTION("MediaTek MT6739 VENC_GCON clocks driver");
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/clk/mediatek/clk-mt6739.c b/drivers/clk/mediatek/clk-mt6739.c
 new file mode 100644
@@ -2152,10 +2214,10 @@ index 000000000..2739c2f64
 +}
 diff --git a/include/dt-bindings/clock/mediatek,mt6739-clk.h b/include/dt-bindings/clock/mediatek,mt6739-clk.h
 new file mode 100644
-index 000000000..d5e3babe6
+index 000000000..a211de5a1
 --- /dev/null
 +++ b/include/dt-bindings/clock/mediatek,mt6739-clk.h
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,72 @@
 +/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
 +/*
 + * MediaTek MT6739 clock IDs.
@@ -2213,6 +2275,12 @@ index 000000000..d5e3babe6
 +#define CLK_MM_DBI_MM_CLOCK		22
 +#define CLK_MM_DBI_INTERF		23
 +#define CLK_MM_F26M_HRT			24
++
++/* VENC_GCON gates (local IDs for the clk-mt6739-venc provider). */
++#define CLK_VENC_LARB			0
++#define CLK_VENC_VENC			1
++#define CLK_VENC_JPGENC			2
++#define CLK_VENC_VDEC			3
 +
 +/* AUDIO block gates (local IDs for the mt6739-audio-clk provider). */
 +#define CLK_MT6739_AUD_AFE		0
