@@ -20,7 +20,7 @@ patches in `linux/patches/` apply to that tree:
 | `0008` | pm8916-bms-vm: enter normal FSM mode at probe |
 | `0009` | pm8916-bms-vm: guard the FIFO IRQ before the psy is registered |
 | `0010` | qcom_smd: propagate `-EPROBE_DEFER` from edge registration |
-| `0011` | Venus VPU resources for msm8909, pre-auth secure-IOMMU setup, wrapper clock-ungate |
+| `0011` | Venus VPU resources for msm8909 (core0 clock/domain), pre-auth secure-IOMMU setup, resume restore, runtime-PM links |
 
 ## RPM / regulators
 
@@ -146,13 +146,16 @@ describe their panel. There is no suspend/resume or runtime modeset path yet.
 
 ## Video (Venus)
 
-The MSM8909 has Qualcomm's Venus VPU at `0x1d00000` (IRQ 44, `venus` and
-`venus_core0` GDSCs, `core`/`iface`/`bus` clocks). The stock firmware is
-Venus 1.8 (`venus.mbn`, HFI 1xx). `patches/0011` adds the `qcom,msm8909-venus`
-resource (1080p30 load/frequency table, register presets) and clears the
-wrapper clock auto-gating before the non-TZ boot sequence touches the
-FW/CPA window. The driver itself is upstream `qcom-venus`; the fragment
-enables `CONFIG_VIDEO_QCOM_VENUS` and `CONFIG_V4L_MEM2MEM_DRIVERS`.
+The MSM8909 has Qualcomm's Venus VPU at `0x1d00000` (IRQ 44).  Unlike the
+msm8916 Venus it has two power domains (`venus` and the hardware-triggered
+`venus_core0`) and four clocks (`core`, `core0`, `iface`, `bus`); the VCODEC
+core runs at 266.67 MHz for 1080p30 decode and 307.2 MHz for encode.
+`patches/0011` adds the `qcom,msm8909-venus` resource (1080p30
+load/frequency table, register presets), the core0 clock/domain handling,
+the pre-auth secure-IOMMU setup, the resume-time secure-cfg restore and the
+runtime-PM device links.  The driver is upstream `qcom-venus`; the fragment
+enables `CONFIG_VIDEO_QCOM_VENUS` and `CONFIG_V4L_MEM2MEM_DRIVERS`.  The
+stock firmware is `VIDEO.VE.3.0-00044` (HFI 1xx).
 
 Hardware capabilities, from the stock `msm_vidc` data for this SoC:
 
@@ -162,53 +165,78 @@ Hardware capabilities, from the stock `msm_vidc` data for this SoC:
   133.33 MHz;
 * the firmware advertises H.264, MPEG-4, H.263 and VP8 sessions; HEVC/VP9
   are compiled into some Venus builds but the firmware gates them on the
-  core ("HEVC is not supported in this core"), so this 1.x core should be
+  core ("HEVC is not supported in this core"), so this core should be
   treated as H.264/MPEG-4/H.263/VP8;
 * the VPU is stateful V4L2 M2M (`video-decoder`/`video-encoder`), so
   userspace needs a stateful client (ffmpeg `h264_v4l2m2m`, GStreamer's
   `v4l2h264dec`), not the stateless `v4l2codecs` plugin.
 
-Bring-up status: the firmware now boots and both video nodes appear.
-
-The missing step was not the firmware image.  The stock ROM's
-`/system/etc/firmware/venus.mbn` is byte-identical to the concatenated
-`venus.mdt` + `venus.bXX` files and authenticates as-is, once the secure
-IOMMU state is set up the way the stock vidc driver does it before
-`subsystem_get("venus")`:
+The firmware authenticates once the secure IOMMU state is set up the way the
+stock vidc driver does it before `subsystem_get("venus")`:
 
 1. `qcom_scm_iommu_secure_ptbl_size/init` (94 KiB of secure page tables);
 2. `qcom_scm_restore_sec_cfg(0x11, asid)` for the four Venus secure context
    banks (`0x13..0x16`).
 
-With that, `PAS_AUTH_AND_RESET` returns 0, HFI initialises, and
+With that, `PAS_AUTH_AND_RESET` returns 0, HFI initialises,
 `/dev/video0` (`qcom-venus-decoder`) and `/dev/video1`
-(`qcom-venus-encoder`) exist.  The same test loads and authenticates the
-WCNSS image (PAS 6) through the identical SCM path, so the TZ/SMC plumbing
-is confirmed.  The non-TZ fallback is still impossible: the wrapper's
-`FW/CPA` window (`wrapper+0x1000`) is behind the secure VBIF block and any
-access there stalls the NoC.
+(`qcom-venus-encoder`) exist, and the codec list is enumerated.  The same
+SCM path also loads and authenticates WCNSS (PAS 6), so the TZ/SMC plumbing
+is confirmed.  The non-TZ fallback is impossible: the wrapper's FW/CPA
+window (`wrapper+0x1000`) is behind the secure VBIF block and any access
+there stalls the NoC.
 
-Decoding itself still produces zero frames.  ffmpeg 7.0.2 (static armhf,
-`-c:v h264_v4l2m2m`) opens the decoder, sets H.264 1280x720 output and NV12
-capture, then loops on `VIDIOC_G_FMT` and returns EOF without a frame;
-afterwards the firmware fails its power-collapse request (`-110`).  The
-remaining gap is the apps IOMMU stream-ID routing: the Venus SIDs
-(`0x800`, `0x807`, `0x808`, `0x811`) are not mapped to context bank 5,
-because the second stage does not program the LK `qcom,iommu-ctx-sids`
-tables and mainline `qcom_iommu` has no SMR/S2CR programming.  The MDP3 has
-exactly the same gap (its DT keeps the IOMMU disconnected and uses physical
-DMA).  Programming the SMR/S2CR table from the DTS `qcom,iommu-ctx-sids`
-property is the next step.  A first attempt from Linux stalls the bus: the
-apps SMMU global register block (the stock DT maps it at `0x1e00000`,
-context banks at `+0x20000`) does not answer with only the GCC iface/core
-clocks enabled, even with the `1ef0000.iommu` device forced runtime-active.
-The stock driver programs the S2CR table while its msm_bus and regulator
-votes are held, so the tables should be programmed from the second stage
-(the way LK does it) or after adding the missing SMMU/NoC power vote.  The
-VCODEC `core0` clock remains the second suspect for the engine itself.
+Three non-obvious pieces are needed for the mainline driver on this SoC:
 
-The node is enabled: probe and idle runtime suspend work; only a failed
-decode session wedges the firmware until the next reboot.
+* **core0**: the `venus_core0` GDSC gates the `core0` clock, so the clock is
+  stuck off until the domain is powered.  The GDSC must stay under software
+  control (the mainline V1 PM path does not use the hardware trigger);
+  otherwise `gcc_venus0_core0_vcodec0_clk status stuck at 'off'` aborts
+  probe with `-EBUSY`.  The clocks also have to be enabled after the
+  domains.
+* **resume**: a power collapse loses the secure SMMU configuration, so
+  `venus_set_hw_state(resume=true)` re-runs
+  `qcom_scm_restore_sec_cfg(0x11, 5)` before the TZ video resume.
+* **runtime PM**: the video nodes are children of the Venus core device but
+  do not resume it by themselves.  Without a
+  `device_link_add(..., DL_FLAG_PM_RUNTIME)` link the first
+  `VIDIOC_REQBUFS` touches a suspended HFI and fails with `-ETIMEDOUT`.
+
+Decoding still produces zero frames.  ffmpeg 7.0.2 (static armhf,
+`-c:v h264_v4l2m2m`) now opens the decoder, negotiates H.264 1280x720 /
+NV12, runs `SESSION_INIT`, `SESSION_LOAD_RESOURCES`, `SESSION_START`, and
+queues the first 16 `SESSION_EMPTY_BUFFER` packets.  The firmware then stops
+responding (no `SESSION_EMPTY_BUFFER_DONE`, flush, stop or release), ffmpeg
+loops on `VIDIOC_G_FMT` because no source-change event arrives, and the
+failed session leaves the firmware wedged (`prepare for power collapse fail
+-110`) until the next reboot.
+
+The remaining gap is the apps-SMMU stream-ID routing for the video core.
+The NS Venus SIDs (`0x800`, `0x807`, `0x808`, `0x811`) have to map to
+context bank 5, and the firmware SID that carries HFI is already routed (the
+queues work), but the video-core SIDs are not.  This cannot be fixed from
+Linux on this boot chain:
+
+* the apps SMMU is a secure/XPU-protected IOMMU (`qcom,iommu-secure-id
+  = <0x11>`).  Reading its global register block at `0x1e00000` stalls the
+  NoC even with `gcc_smmu_cfg_clk`, `gcc_apss_tcu_clk` and the Venus TBU
+  clock enabled and `1ef0000.iommu` forced runtime-active.  That is why both
+  the direct SMR/S2CR write attempts and the earlier `0x1ef0000` alias
+  attempt hung the phone.
+* the stock kernel never writes that block either.  Its `msm_iommu` driver
+  takes the secure path for this node and calls
+  `qcom_scm_restore_sec_cfg()` per context; `program_all_m2v_tables()`
+  (SMR/S2CR) only runs for a non-secure IOMMU.  The NS SID table is
+  programmed by the stock second stage (LK) before Linux.
+* a TZ fault-register dump (`SCM_SVC_UTIL/0x0c`) returns an empty dump for
+  every context bank after the hang, i.e. the video-core SIDs are
+  unmatched rather than faulting in CB5.
+
+The next step is therefore to program the SMR/S2CR table for
+`0x800/0x807/0x808/0x811 -> CB5` (and `0xc00 -> CB4` for MDP) in the second
+stage, before the kernel boots, or to find a TZ SCM call that installs NS
+stream mappings.  The MDP3 has exactly the same gap (its DT keeps the IOMMU
+disconnected and uses physical DMA).
 
 ## Camera (CAMSS)
 

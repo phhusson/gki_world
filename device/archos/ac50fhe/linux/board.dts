@@ -147,11 +147,17 @@
 		#size-cells = <1>;
 		#iommu-cells = <1>;
 
+		/*
+		 * The qcom,iommu-ctx-sids properties document the stream
+		 * mappings that the second stage has to install in the secure
+		 * apps SMMU; mainline qcom_iommu does not program them.
+		 */
 		/* MDP_0, SID 0xc00, context bank 0x1e24000 */
 		iommu-ctx@4000 {
 			compatible = "qcom,msm-iommu-v2-ns";
 			reg = <0x4000 0x1000>;
 			interrupts = <GIC_SPI 105 IRQ_TYPE_LEVEL_HIGH>;
+			qcom,iommu-ctx-sids = <0xc00>;
 		};
 
 		/* VENUS_NS, context bank 0x1e25000 */
@@ -159,6 +165,8 @@
 			compatible = "qcom,msm-iommu-v2-ns";
 			reg = <0x5000 0x1000>;
 			interrupts = <GIC_SPI 105 IRQ_TYPE_LEVEL_HIGH>;
+			qcom,iommu-ctx-sids = <0x800 0x807 0x808 0x811>;
+			qcom,iommu-sid-mask = <0x0 0x0 0x27 0x220>;
 		};
 	};
 
@@ -166,11 +174,13 @@
 		compatible = "qcom,msm8909-venus";
 		reg = <0x1d00000 0xff000>;
 		interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&gcc VENUS_GDSC>;
+		power-domains = <&gcc VENUS_GDSC>, <&gcc VENUS_CORE0_GDSC>;
+		power-domain-names = "venus", "vcodec0";
 		clocks = <&gcc GCC_VENUS0_VCODEC0_CLK>,
+			 <&gcc GCC_VENUS0_CORE0_VCODEC0_CLK>,
 			 <&gcc GCC_VENUS0_AHB_CLK>,
 			 <&gcc GCC_VENUS0_AXI_CLK>;
-		clock-names = "core", "iface", "bus";
+		clock-names = "core", "core0", "iface", "bus";
 		assigned-clocks = <&gcc GCC_VENUS0_VCODEC0_CLK>;
 		assigned-clock-rates = <266670000>;
 		iommus = <&apps_iommu 5>;
@@ -178,10 +188,12 @@
 		/*
 		 * The stock venus.mbn authenticates once the secure IOMMU page
 		 * tables and the Venus secure contexts are restored before PAS
-		 * auth; /dev/video0 (decoder) and /dev/video1 (encoder) appear.
-		 * Decoding does not produce frames yet because the Venus stream
-		 * IDs are not routed to context bank 5 by the second stage (the
-		 * same SMMU gap that keeps the MDP3 on physical DMA).
+		 * auth; /dev/video0 (decoder) and /dev/video1 (encoder) appear
+		 * and a session reaches SESSION_START.  The video-core SIDs
+		 * 0x807/0x808/0x811 are not routed to context bank 5 by the
+		 * second stage, so the firmware hangs on the first bitstream
+		 * buffer (the same SMMU gap that keeps the MDP3 on physical
+		 * DMA).
 		 */
 		status = "okay";
 	};

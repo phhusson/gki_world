@@ -1,8 +1,8 @@
 diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
-index abf959b8f..1efe89dea 100644
+index abf959b8f..e3d52083b 100644
 --- a/drivers/media/platform/qcom/venus/core.c
 +++ b/drivers/media/platform/qcom/venus/core.c
-@@ -702,6 +702,35 @@ static const struct reg_val msm8996_reg_preset[] = {
+@@ -702,6 +702,37 @@ static const struct reg_val msm8996_reg_preset[] = {
  	{ 0x8001C, 0x00001556 },
  };
  
@@ -22,8 +22,10 @@ index abf959b8f..1efe89dea 100644
 +	.freq_tbl_size = ARRAY_SIZE(msm8909_freq_table),
 +	.reg_tbl = msm8909_reg_preset,
 +	.reg_tbl_size = ARRAY_SIZE(msm8909_reg_preset),
-+	.clks = { "core", "iface", "bus", },
-+	.clks_num = 3,
++	.clks = { "core", "core0", "iface", "bus", },
++	.clks_num = 4,
++	.vcodec_pmdomains = (const char *[]) { "venus", "vcodec0" },
++	.vcodec_pmdomains_num = 2,
 +	.max_load = 244800, /* 1080p@30 */
 +	.hfi_version = HFI_VERSION_1XX,
 +	.vmem_id = VIDC_RESOURCE_NONE,
@@ -38,7 +40,7 @@ index abf959b8f..1efe89dea 100644
  static const struct venus_resources msm8996_res = {
  	.freq_tbl = msm8996_freq_table,
  	.freq_tbl_size = ARRAY_SIZE(msm8996_freq_table),
-@@ -1121,6 +1150,7 @@ static const struct venus_resources qcm2290_res = {
+@@ -1121,6 +1152,7 @@ static const struct venus_resources qcm2290_res = {
  
  static const struct of_device_id venus_dt_match[] = {
  	{ .compatible = "qcom,msm8916-venus", .data = &msm8916_res, },
@@ -47,7 +49,7 @@ index abf959b8f..1efe89dea 100644
  	{ .compatible = "qcom,msm8998-venus", .data = &msm8998_res, },
  	{ .compatible = "qcom,qcm2290-venus", .data = &qcm2290_res, },
 diff --git a/drivers/media/platform/qcom/venus/firmware.c b/drivers/media/platform/qcom/venus/firmware.c
-index af0ac40be..57cf34f7a 100644
+index af0ac40be..5b3b2b330 100644
 --- a/drivers/media/platform/qcom/venus/firmware.c
 +++ b/drivers/media/platform/qcom/venus/firmware.c
 @@ -3,6 +3,7 @@
@@ -87,7 +89,34 @@ index af0ac40be..57cf34f7a 100644
  
  		/* Bring ARM9 out of reset */
  		writel(0, wrapper_base + WRAPPER_A9SS_SW_RESET);
-@@ -79,6 +93,47 @@ int venus_set_hw_state(struct venus_core *core, bool resume)
+@@ -59,6 +73,26 @@ int venus_set_hw_state(struct venus_core *core, bool resume)
+ 	int ret;
+ 
+ 	if (core->use_tz) {
++		/*
++		 * The apps SMMU context (and its stream mappings) is restored
++		 * by TZ; the stock vidc driver redoes this on every power-on
++		 * because the SMMU state does not survive a power collapse.
++		 */
++		if (resume) {
++			struct iommu_fwspec *fwspec =
++				dev_iommu_fwspec_get(core->dev);
++			u32 asid = 5;
++
++			if (fwspec && fwspec->num_ids)
++				asid = fwspec->ids[0];
++
++			ret = qcom_scm_restore_sec_cfg(0x11, asid);
++			if (ret)
++				dev_warn(core->dev,
++					 "iommu restore on resume failed (%d)\n",
++					 ret);
++		}
++
+ 		ret = qcom_scm_set_remote_state(resume, 0);
+ 		if (resume && ret == -EINVAL)
+ 			ret = 0;
+@@ -79,6 +113,57 @@ int venus_set_hw_state(struct venus_core *core, bool resume)
  	return 0;
  }
  
@@ -99,25 +128,35 @@ index af0ac40be..57cf34f7a 100644
 + */
 +static int venus_secure_iommu_init(struct venus_core *core)
 +{
-+	struct platform_device *pdev;
-+	void *va;
-+	dma_addr_t pa;
-+	size_t psize = 0;
++	static struct platform_device *pdev;
++	static void *va;
++	static dma_addr_t pa;
++	static size_t psize;
 +	int ret, i;
 +
-+	ret = qcom_scm_iommu_secure_ptbl_size(0, &psize);
-+	if (ret || !psize)
-+		return ret;
++	if (!pdev) {
++		size_t size = 0;
 +
-+	pdev = platform_device_register_simple("venus-sec-iommu", -1, NULL, 0);
-+	if (IS_ERR(pdev))
-+		return PTR_ERR(pdev);
-+	pdev->dev.coherent_dma_mask = DMA_BIT_MASK(32);
-+	pdev->dev.dma_mask = &pdev->dev.coherent_dma_mask;
-+	va = dma_alloc_coherent(&pdev->dev, psize, &pa, GFP_KERNEL);
-+	if (!va)
-+		return -ENOMEM;
++		ret = qcom_scm_iommu_secure_ptbl_size(0, &size);
++		if (ret || !size)
++			return ret;
 +
++		pdev = platform_device_register_simple("venus-sec-iommu", -1,
++						       NULL, 0);
++		if (IS_ERR(pdev)) {
++			ret = PTR_ERR(pdev);
++			pdev = NULL;
++			return ret;
++		}
++		pdev->dev.coherent_dma_mask = DMA_BIT_MASK(32);
++		pdev->dev.dma_mask = &pdev->dev.coherent_dma_mask;
++		va = dma_alloc_coherent(&pdev->dev, size, &pa, GFP_KERNEL);
++		if (!va)
++			return -ENOMEM;
++		psize = size;
++	}
++
++	/* The secure page tables have to survive for the firmware's lifetime. */
 +	ret = qcom_scm_iommu_secure_ptbl_init(pa, psize, 0);
 +	if (ret)
 +		return ret;
@@ -135,7 +174,7 @@ index af0ac40be..57cf34f7a 100644
  static int venus_load_fw(struct venus_core *core, const char *fwname,
  			 phys_addr_t *mem_phys, size_t *mem_size)
  {
-@@ -132,10 +187,10 @@ static int venus_load_fw(struct venus_core *core, const char *fwname,
+@@ -132,10 +217,10 @@ static int venus_load_fw(struct venus_core *core, const char *fwname,
  		goto err_release_fw;
  	}
  
@@ -148,7 +187,7 @@ index af0ac40be..57cf34f7a 100644
  		ret = qcom_mdt_load_no_init(dev, mdt, fwname, mem_va,
  					    *mem_phys, *mem_size, NULL);
  
-@@ -244,10 +299,16 @@ int venus_boot(struct venus_core *core)
+@@ -244,10 +329,16 @@ int venus_boot(struct venus_core *core)
  	core->fw.mem_size = mem_size;
  	core->fw.mem_phys = mem_phys;
  
@@ -167,3 +206,123 @@ index af0ac40be..57cf34f7a 100644
  
  	if (ret)
  		return ret;
+diff --git a/drivers/media/platform/qcom/venus/pm_helpers.c b/drivers/media/platform/qcom/venus/pm_helpers.c
+index f0269524a..8d0cb4910 100644
+--- a/drivers/media/platform/qcom/venus/pm_helpers.c
++++ b/drivers/media/platform/qcom/venus/pm_helpers.c
+@@ -23,6 +23,8 @@
+ 
+ static bool legacy_binding;
+ 
++static int vcodec_domains_get(struct venus_core *core);
++
+ static int core_clks_get(struct venus_core *core)
+ {
+ 	const struct venus_resources *res = core->res;
+@@ -305,6 +307,10 @@ static int core_get_v1(struct venus_core *core)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = vcodec_domains_get(core);
++	if (ret)
++		return ret;
++
+ 	ret = devm_pm_opp_set_clkname(core->dev, "core");
+ 	if (ret)
+ 		return ret;
+@@ -318,13 +324,43 @@ static void core_put_v1(struct venus_core *core)
+ 
+ static int core_power_v1(struct venus_core *core, int on)
+ {
+-	int ret = 0;
++	struct dev_pm_domain_list *pds = core->pmdomains;
++	int ret = 0, i;
++
++	if (on == POWER_ON) {
++		/*
++		 * Power the domains before the clocks: the vcodec0 domain
++		 * gates the core0 clock, so enabling that clock first leaves
++		 * it stuck off.
++		 */
++		if (pds) {
++			for (i = 0; i < pds->num_pds; i++) {
++				ret = pm_runtime_resume_and_get(pds->pd_devs[i]);
++				if (ret < 0) {
++					while (i--)
++						pm_runtime_put(pds->pd_devs[i]);
++					return ret;
++				}
++			}
++		}
+ 
+-	if (on == POWER_ON)
+ 		ret = core_clks_enable(core);
+-	else
++		if (ret) {
++			if (pds) {
++				for (i = pds->num_pds; i--; )
++					pm_runtime_put(pds->pd_devs[i]);
++			}
++			return ret;
++		}
++	} else {
+ 		core_clks_disable(core);
+ 
++		if (pds) {
++			for (i = pds->num_pds; i--; )
++				pm_runtime_put(pds->pd_devs[i]);
++		}
++	}
++
+ 	return ret;
+ }
+ 
+diff --git a/drivers/media/platform/qcom/venus/vdec.c b/drivers/media/platform/qcom/venus/vdec.c
+index 55c27345b..7c3131c36 100644
+--- a/drivers/media/platform/qcom/venus/vdec.c
++++ b/drivers/media/platform/qcom/venus/vdec.c
+@@ -1813,6 +1813,11 @@ static int vdec_probe(struct platform_device *pdev)
+ 	core->dev_dec = dev;
+ 
+ 	video_set_drvdata(vdev, core);
++	/* Resume the HFI/core device whenever this video node is active. */
++	if (!device_link_add(dev, core->dev,
++			     DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_CONSUMER))
++		dev_warn(dev, "failed to link the Venus core device\n");
++
+ 	pm_runtime_set_autosuspend_delay(dev, 2000);
+ 	pm_runtime_use_autosuspend(dev);
+ 	pm_runtime_enable(dev);
+diff --git a/drivers/media/platform/qcom/venus/venc.c b/drivers/media/platform/qcom/venus/venc.c
+index fba07557a..977d3385b 100644
+--- a/drivers/media/platform/qcom/venus/venc.c
++++ b/drivers/media/platform/qcom/venus/venc.c
+@@ -1595,6 +1595,11 @@ static int venc_probe(struct platform_device *pdev)
+ 	core->dev_enc = dev;
+ 
+ 	video_set_drvdata(vdev, core);
++	/* Resume the HFI/core device whenever this video node is active. */
++	if (!device_link_add(dev, core->dev,
++			     DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_CONSUMER))
++		dev_warn(dev, "failed to link the Venus core device\n");
++
+ 	pm_runtime_set_autosuspend_delay(dev, 2000);
+ 	pm_runtime_use_autosuspend(dev);
+ 	pm_runtime_enable(dev);
+diff --git a/drivers/clk/qcom/gcc-msm8909.c b/drivers/clk/qcom/gcc-msm8909.c
+--- a/drivers/clk/qcom/gcc-msm8909.c
++++ b/drivers/clk/qcom/gcc-msm8909.c
+@@ -2473,7 +2509,12 @@ static struct gdsc venus_core0_gdsc = {
+ 	.pd = {
+ 		.name = "venus_core0_gdsc",
+ 	},
+-	.flags = HW_CTRL,
++	/*
++	 * The mainline Venus V1 power path does not use the hardware trigger,
++	 * and the core0 clock gates it.  Leaving the domain in HW_CTRL mode
++	 * makes the clock come up stuck off, so keep it under software
++	 * control (the stock vidc driver does the same while powering up).
++	 */
+ 	.pwrsts = PWRSTS_OFF_ON,
+ };
+ 
