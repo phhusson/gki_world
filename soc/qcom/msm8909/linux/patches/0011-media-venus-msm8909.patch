@@ -1,0 +1,89 @@
+diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
+index abf959b8f..1efe89dea 100644
+--- a/drivers/media/platform/qcom/venus/core.c
++++ b/drivers/media/platform/qcom/venus/core.c
+@@ -702,6 +702,35 @@ static const struct reg_val msm8996_reg_preset[] = {
+ 	{ 0x8001C, 0x00001556 },
+ };
+ 
++static const struct freq_tbl msm8909_freq_table[] = {
++	{ 244800, 266670000 },	/* 1080p30 decode */
++	{ 108000, 133330000 },	/* 720p30 decode */
++};
++
++static const struct reg_val msm8909_reg_preset[] = {
++	{ 0xE0020, 0x05555556 },
++	{ 0xE0024, 0x05555556 },
++	{ 0x80124, 0x00000003 },
++};
++
++static const struct venus_resources msm8909_res = {
++	.freq_tbl = msm8909_freq_table,
++	.freq_tbl_size = ARRAY_SIZE(msm8909_freq_table),
++	.reg_tbl = msm8909_reg_preset,
++	.reg_tbl_size = ARRAY_SIZE(msm8909_reg_preset),
++	.clks = { "core", "iface", "bus", },
++	.clks_num = 3,
++	.max_load = 244800, /* 1080p@30 */
++	.hfi_version = HFI_VERSION_1XX,
++	.vmem_id = VIDC_RESOURCE_NONE,
++	.vmem_size = 0,
++	.vmem_addr = 0,
++	.dma_mask = 0xddc00000 - 1,
++	.fwname = "qcom/venus-1.8/venus.mbn",
++	.dec_nodename = "video-decoder",
++	.enc_nodename = "video-encoder",
++};
++
+ static const struct venus_resources msm8996_res = {
+ 	.freq_tbl = msm8996_freq_table,
+ 	.freq_tbl_size = ARRAY_SIZE(msm8996_freq_table),
+@@ -1121,6 +1150,7 @@ static const struct venus_resources qcm2290_res = {
+ 
+ static const struct of_device_id venus_dt_match[] = {
+ 	{ .compatible = "qcom,msm8916-venus", .data = &msm8916_res, },
++	{ .compatible = "qcom,msm8909-venus", .data = &msm8909_res, },
+ 	{ .compatible = "qcom,msm8996-venus", .data = &msm8996_res, },
+ 	{ .compatible = "qcom,msm8998-venus", .data = &msm8998_res, },
+ 	{ .compatible = "qcom,qcm2290-venus", .data = &qcm2290_res, },
+diff --git a/drivers/media/platform/qcom/venus/firmware.c b/drivers/media/platform/qcom/venus/firmware.c
+index af0ac40be..556be3588 100644
+--- a/drivers/media/platform/qcom/venus/firmware.c
++++ b/drivers/media/platform/qcom/venus/firmware.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2017 Linaro Ltd.
+  */
+ 
++#include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/firmware.h>
+ #include <linux/kernel.h>
+@@ -35,6 +36,20 @@ static void venus_reset_cpu(struct venus_core *core)
+ 	else
+ 		wrapper_base = core->wrapper_base;
+ 
++	/*
++	 * The wrapper powers on with internal clock auto-gating enabled,
++	 * which makes the FW/CPA window (wrapper+0x1000 and above) unable to
++	 * answer the config bus.  Any access there then stalls the NoC.
++	 * The vendor clears both registers on every power-on, before its
++	 * first wrapper access.
++	 */
++	if (!IS_IRIS2(core) && !IS_IRIS2_1(core)) {
++		writel(0, wrapper_base + WRAPPER_CLOCK_CONFIG);
++		writel(0, wrapper_base + WRAPPER_CPU_CLOCK_CONFIG);
++		mb();
++		udelay(1);
++	}
++
+ 	writel(0, wrapper_base + WRAPPER_FW_START_ADDR);
+ 	writel(fw_size, wrapper_base + WRAPPER_FW_END_ADDR);
+ 	writel(0, wrapper_base + WRAPPER_CPA_START_ADDR);
+@@ -47,7 +62,6 @@ static void venus_reset_cpu(struct venus_core *core)
+ 		writel(0, wrapper_base + WRAPPER_TZ_XTSS_SW_RESET);
+ 	} else {
+ 		writel(0x0, wrapper_base + WRAPPER_CPU_CGC_DIS);
+-		writel(0x0, wrapper_base + WRAPPER_CPU_CLOCK_CONFIG);
+ 
+ 		/* Bring ARM9 out of reset */
+ 		writel(0, wrapper_base + WRAPPER_A9SS_SW_RESET);

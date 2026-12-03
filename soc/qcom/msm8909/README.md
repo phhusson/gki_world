@@ -20,6 +20,7 @@ patches in `linux/patches/` apply to that tree:
 | `0008` | pm8916-bms-vm: enter normal FSM mode at probe |
 | `0009` | pm8916-bms-vm: guard the FIFO IRQ before the psy is registered |
 | `0010` | qcom_smd: propagate `-EPROBE_DEFER` from edge registration |
+| `0011` | Venus VPU resources for msm8909, wrapper clock-ungate for the non-TZ path |
 
 ## RPM / regulators
 
@@ -142,6 +143,50 @@ waits 10 s, so this is required for fbcon and compositors alike.
 
 The DSI host, PHY/PLL and panel init are still the bootloader's; device layers
 describe their panel. There is no suspend/resume or runtime modeset path yet.
+
+## Video (Venus)
+
+The MSM8909 has Qualcomm's Venus VPU at `0x1d00000` (IRQ 44, `venus` and
+`venus_core0` GDSCs, `core`/`iface`/`bus` clocks). The stock firmware is
+Venus 1.8 (`venus.mbn`, HFI 1xx). `patches/0011` adds the `qcom,msm8909-venus`
+resource (1080p30 load/frequency table, register presets) and clears the
+wrapper clock auto-gating before the non-TZ boot sequence touches the
+FW/CPA window. The driver itself is upstream `qcom-venus`; the fragment
+enables `CONFIG_VIDEO_QCOM_VENUS` and `CONFIG_V4L_MEM2MEM_DRIVERS`.
+
+Hardware capabilities, from the stock `msm_vidc` data for this SoC:
+
+* max load 244800 (1920x1088 @ 30 fps) for decode and encode;
+* load/frequency points: 1080p30 decode 266.67 MHz, 1080p30 encode
+  307.2 MHz, 720p30 decode 133.33 MHz, 2x VGA60 266.67 MHz, HVGA90 encode
+  133.33 MHz;
+* the firmware advertises H.264, MPEG-4, H.263 and VP8 sessions; HEVC/VP9
+  are compiled into some Venus builds but the firmware gates them on the
+  core ("HEVC is not supported in this core"), so this 1.x core should be
+  treated as H.264/MPEG-4/H.263/VP8;
+* the VPU is stateful V4L2 M2M (`video-decoder`/`video-encoder`), so
+  userspace needs a stateful client (ffmpeg `h264_v4l2m2m`, GStreamer's
+  `v4l2h264dec`), not the stateless `v4l2codecs` plugin.
+
+Bring-up status: the driver probes to firmware authentication and then
+fails. TrustZone accepts `PAS_INIT_IMAGE` and `PAS_MEM_SETUP` for PAS 9 but
+`PAS_AUTH_AND_RESET` returns `-EINVAL` (secure-world `-2`), so the ARM9 is
+never released and `/dev/video*` never appears. The only venus firmware on
+the stock system image (`/system/etc/firmware/venus.mbn`, md5-identical to
+the split `venus.mdt` + `venus.bXX` files) is signed by the test
+**attestation** CA, unlike the QPSA-signed modem/WCNSS images, and no
+`vidc` node exists in the phone's stock DT - the stock Android never loads
+this image either. The non-TZ fallback is also impossible on this unit: the
+wrapper's `FW/CPA` window (`wrapper+0x1000`) is behind the secure VBIF block,
+and any read or write there stalls the NoC (confirmed with the clocks and
+both GDSCs powered; clearing `WRAPPER_CLOCK_CONFIG` and the VBIF clock/halt
+registers does not unlock it). The board DTS therefore keeps the venus node
+`status = "disabled"`; flip it to `"okay"` to retry once a TrustZone-signed
+`venus.mbn` for this unit is available.
+
+The probe path also leaves the Venus clocks enabled on failure (upstream
+error path uses `pm_runtime_put_noidle()` before `pm_runtime_disable()`);
+that is another reason the node stays disabled.
 
 ## Camera (CAMSS)
 

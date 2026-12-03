@@ -73,6 +73,12 @@
 	gkiw_marker@9c000000 {
 		reg = <0x9c000000 0x1000>;
 	};
+
+	/* Venus firmware (loaded by the venus driver into this region). */
+	venus_mem: venus@8e000000 {
+		reg = <0x8e000000 0x500000>;
+		no-map;
+	};
 };
 
 /*
@@ -147,6 +153,37 @@
 			reg = <0x4000 0x1000>;
 			interrupts = <GIC_SPI 105 IRQ_TYPE_LEVEL_HIGH>;
 		};
+
+		/* VENUS_NS, context bank 0x1e25000 */
+		iommu-ctx@5000 {
+			compatible = "qcom,msm-iommu-v2-ns";
+			reg = <0x5000 0x1000>;
+			interrupts = <GIC_SPI 105 IRQ_TYPE_LEVEL_HIGH>;
+		};
+	};
+
+	venus: video-codec@1d00000 {
+		compatible = "qcom,msm8909-venus";
+		reg = <0x1d00000 0xff000>;
+		interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&gcc VENUS_GDSC>;
+		clocks = <&gcc GCC_VENUS0_VCODEC0_CLK>,
+			 <&gcc GCC_VENUS0_AHB_CLK>,
+			 <&gcc GCC_VENUS0_AXI_CLK>;
+		clock-names = "core", "iface", "bus";
+		assigned-clocks = <&gcc GCC_VENUS0_VCODEC0_CLK>;
+		assigned-clock-rates = <266670000>;
+		iommus = <&apps_iommu 5>;
+		memory-region = <&venus_mem>;
+		/*
+		 * The VPU needs a TrustZone-authenticated venus.mbn.  The only
+		 * firmware on the stock system image is signed by the test
+		 * attestation CA and TZ rejects it at PAS_AUTH_AND_RESET with
+		 * -EINVAL, so the ARM9 never starts.  Keep the node disabled
+		 * until a signed venus.mbn for this unit is available; the
+		 * driver, clocks and IOMMU context are ready for it.
+		 */
+		status = "disabled";
 	};
 
 	mdp3: display-controller@1a00000 {
