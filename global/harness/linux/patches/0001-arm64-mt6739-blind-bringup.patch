@@ -1841,7 +1841,7 @@ index 69717efef..fdbd60e7e 100644
  	}
  
 diff --git a/drivers/pmdomain/mediatek/mtk-scpsys.c b/drivers/pmdomain/mediatek/mtk-scpsys.c
-index 1a80c1537..1c4ed1e04 100644
+index 1a80c1537..1c76b08c9 100644
 --- a/drivers/pmdomain/mediatek/mtk-scpsys.c
 +++ b/drivers/pmdomain/mediatek/mtk-scpsys.c
 @@ -16,6 +16,7 @@
@@ -1852,7 +1852,7 @@ index 1a80c1537..1c4ed1e04 100644
  #include <dt-bindings/power/mt7622-power.h>
  #include <dt-bindings/power/mt7623a-power.h>
  #include <dt-bindings/power/mt8173-power.h>
-@@ -1031,6 +1032,31 @@ static const struct scp_soc_data mt2712_data = {
+@@ -1031,6 +1032,39 @@ static const struct scp_soc_data mt2712_data = {
  	.bus_prot_reg_update = false,
  };
  
@@ -1865,6 +1865,14 @@ index 1a80c1537..1c4ed1e04 100644
 +		.sram_pdn_ack_bits = GENMASK(12, 12),
 +		.clk_id = {CLK_NONE},
 +		.bus_prot_mask = BIT(1),
++	},
++	[MT6739_POWER_DOMAIN_VEN] = {
++		.name = "ven",
++		.sta_mask = BIT(7),
++		.ctl_offs = 0x300,
++		.sram_pdn_bits = BIT(5),
++		.sram_pdn_ack_bits = BIT(6),
++		.clk_id = {CLK_NONE},
 +	},
 +};
 +
@@ -1884,7 +1892,7 @@ index 1a80c1537..1c4ed1e04 100644
  static const struct scp_soc_data mt6797_data = {
  	.domains = scp_domain_data_mt6797,
  	.num_domains = ARRAY_SIZE(scp_domain_data_mt6797),
-@@ -1086,6 +1112,9 @@ static const struct of_device_id of_scpsys_match_tbl[] = {
+@@ -1086,6 +1120,9 @@ static const struct of_device_id of_scpsys_match_tbl[] = {
  	}, {
  		.compatible = "mediatek,mt2712-scpsys",
  		.data = &mt2712_data,
@@ -2216,15 +2224,16 @@ index 000000000..d5e3babe6
 +#endif /* _DT_BINDINGS_CLK_MT6739_H */
 diff --git a/include/dt-bindings/power/mediatek,mt6739-power.h b/include/dt-bindings/power/mediatek,mt6739-power.h
 new file mode 100644
-index 000000000..eebb89866
+index 000000000..3eefb8f21
 --- /dev/null
 +++ b/include/dt-bindings/power/mediatek,mt6739-power.h
-@@ -0,0 +1,7 @@
+@@ -0,0 +1,8 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _DT_BINDINGS_POWER_MEDIATEK_MT6739_POWER_H
 +#define _DT_BINDINGS_POWER_MEDIATEK_MT6739_POWER_H
 +
 +#define MT6739_POWER_DOMAIN_MM		0
++#define MT6739_POWER_DOMAIN_VEN		1
 +
 +#endif
 diff --git a/init/main.c b/init/main.c
