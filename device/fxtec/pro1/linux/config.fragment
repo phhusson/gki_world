@@ -87,3 +87,9 @@ CONFIG_MAILBOX=y
 CONFIG_QCOM_APCS_IPC=y
 CONFIG_RPMSG_QCOM_GLINK_SMEM=y
 CONFIG_RPMSG_QCOM_SMD=y
+
+# QMI is carried over the QRTR IPC router.  Both the core and the SMD
+# transport must be built in: QMI handle creation fails at boot if the
+# AF_QIPCRTR socket family is only a module that was never loaded.
+CONFIG_QRTR=y
+CONFIG_QRTR_SMD=y

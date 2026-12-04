@@ -82,17 +82,27 @@ Working:
 - NXP NCI NFC (`/dev/nfc0`, `nxp-nci_i2c` bound);
 - AW9523B pinctrl/GPIO expander (`0x58` bound);
 - I2C inventory: `c179000` empty, `c17a000` NFC + AW9523B, `c1b5000`
-  SMB138X (`0x08`/`0x09`, no mainline driver) + Goodix.
+  SMB138X (`0x08`/`0x09`, no mainline driver) + Goodix;
+- QMI over QRTR (`CONFIG_QRTR` + `CONFIG_QRTR_SMD`) — the Q6V5 and ath10k
+  QMI handle errors are gone;
+- MSS, ADSP and SLPI boot from the stock firmware partition
+  (`/dev/sde5/image`), mounted by init and exposed through `/lib/firmware`;
+  the ADSP SLIMbus service and the SLPI are now visible over QRTR;
+- the WCN3990 rails (`l5`, `l7`, `l17`, `l25`) and `rf_clk2_pin` are held on.
 
 Blocked / next:
 
-- **WiFi**: `ath10k_snoc` and the WCN3990 firmware are present, but the
-  `wlfw` QMI client never appears (`-EPROBE_DEFER`).  The MSM8998 device tree
-  has no WCN3990 QMI/GLINK transport node; the downstream `icnss` driver uses
-  a different path.  This needs a QMI transport (or the MSS/WCN3990 bring-up).
-- **Microphone/audio**: no sound card, SLIMbus/WCD934x machine nodes or ADSP
-  firmware in the image yet.
-- **Gsensor**: behind SLPI; needs SLPI firmware and the sensor QMI stack.
+- **WiFi**: `ath10k_snoc` now binds and the `wlfw` QMI client registers, but
+  the WCN3990 boot ROM never announces QRTR service `0x45` (`wlfw`).  The
+  WCN3990 rails and `rf_clk2_pin` are on and MSS/ADSP/SLPI are running.  The
+  remaining suspects are the `qcom,wcn3990-pmu` power sequencer (the driver is
+  a module and the Pro1 DT has no PMU node), a missing WCN3990 QRTR/GLINK
+  endpoint, or the disabled SMMU.  The QRTR service list currently has no
+  `wlfw` entry.
+- **Microphone/audio**: the ADSP is now running and exposes the SLIMbus
+  service; the WCD934x codec, SLIMbus controller and sound-card machine nodes
+  are still missing.
+- **Gsensor**: the SLPI is now running; the sensor QMI stack is still missing.
 - **Front camera**: no mainline `s5k4h7` driver; CAMSS/CCI/CSIPHY nodes are
   still disabled.
 - **CPU DVFS**: CPRh/OSM hangs the board; nodes kept disabled.

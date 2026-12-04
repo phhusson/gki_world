@@ -68,17 +68,19 @@ def usb_devices():
 
 def detect():
     rows = usb_devices()
-    vidpids = {r["vidpid"] for r in rows}
-    # Match only the phone's own VID:PIDs: unrelated serial devices can also
-    # advertise the generic "acm" capability (the monitor controls do).
-    if UBOOT_VIDPID in vidpids:
-        return "uboot"
-    if ABL_VIDPID in vidpids:
-        return "abl"
-    if EDL_VIDPID in vidpids:
-        return "edl"
-    if ACM_VIDPID in vidpids:
-        return "acm"
+    # Match the phone's serials as well as its VID:PIDs.  Other devices in
+    # the lab use the generic Google fastboot IDs (the Hi3650 does), and
+    # flashing the Pro1 boot image to one of them would be very wrong.
+    for r in rows:
+        if r["vidpid"] == UBOOT_VIDPID and r["serial"] == UBOOT_SERIAL:
+            return "uboot"
+        if r["vidpid"] == ABL_VIDPID and r["serial"] == ABL_SERIAL:
+            return "abl"
+    for r in rows:
+        if r["vidpid"] == EDL_VIDPID:
+            return "edl"
+        if r["vidpid"] == ACM_VIDPID:
+            return "acm"
     return "none"
 
 

@@ -316,6 +316,44 @@ static void setup_gadget(void)
 		logmsg("gkiw: ACM gadget bound to %s\n", udc);
 }
 
+/*
+ * The stock firmware partition is a vfat image on the UFS.  Mount it and
+ * expose the modem/ADSP/SLPI/WCN blobs through /lib/firmware, so the
+ * remoteproc drivers can boot from the stock firmware without copying tens
+ * of megabytes into the initramfs.  Then start the coprocessors whose first
+ * probe ran before the firmware was available.
+ */
+static void stock_firmware(void)
+{
+	int ret;
+
+	make_dir("/mnt/sde5");
+	ret = mount("/dev/sde5", "/mnt/sde5", "vfat", MS_RDONLY, NULL);
+	if (ret) {
+		logmsg("gkiw: mount /dev/sde5: %s\n", strerror(errno));
+		return;
+	}
+	make_dir("/lib/firmware");
+
+	ret = system(
+		"for f in /mnt/sde5/image/*; do "
+		"b=${f##*/}; "
+		"case \"$b\" in "
+		"modem.*|mba.*|adsp.*|slpi.*|wlanmdsp.*|bdwlan.*|adspr.*|adspua.*) "
+		"ln -sf \"$f\" \"/lib/firmware/$b\";; "
+		"esac; "
+		"done; "
+		"for f in /mnt/sde5/image/slpi_v2.*; do "
+		"b=${f##*/}; "
+		"ln -sf \"$f\" \"/lib/firmware/slpi.${b#slpi_v2.}\"; "
+		"done; "
+		"for r in /sys/class/remoteproc/remoteproc*; do "
+		"[ -e \"$r/state\" ] && echo start > \"$r/state\"; "
+		"done");
+	if (ret)
+		logmsg("gkiw: stock firmware setup returned %d\n", ret);
+}
+
 static void install_applets(void)
 {
 	pid_t pid = fork();
@@ -641,6 +679,7 @@ int main(void)
 	dup2(fd, 2);
 
 	install_applets();
+	stock_firmware();
 	gkiw_mark(0x474b0004);
 
 	/* Start the watchdog owner before the shell takes over the console. */

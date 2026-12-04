@@ -49,7 +49,37 @@ and is being debugged separately.
  	};
  
  	ts_vio_vreg: ts-vio-vreg {
-@@ -714,3 +722,103 @@
+@@ -700,6 +708,29 @@
+ 	vdda-pll-supply = <&vreg_l2a_1p2>;
+ };
+ 
++
++/*
++ * Keep the WCN3990 core and XO rails alive before ath10k powers the chip.
++ * The boot ROM has to answer the wlfw QMI lookup before the driver can run
++ * its own power-up sequence, so the regulators cannot be left to the
++ * late_initcall cleanup.
++ */
++&vreg_l5a_0p8 {
++	regulator-always-on;
++};
++
++&vreg_l7a_1p8 {
++	regulator-always-on;
++};
++
++&vreg_l17a_1p3 {
++	regulator-always-on;
++};
++
++&vreg_l25a_3p3 {
++	regulator-always-on;
++};
++
+ /* GT9286 analog supply */
+ &vreg_l28_3p0 {
+ 	regulator-min-microvolt = <2800000>;
+@@ -714,3 +745,103 @@
  	vdd-1.3-rfa-supply = <&vreg_l17a_1p3>;
  	vdd-3.3-ch0-supply = <&vreg_l25a_3p3>;
  };
