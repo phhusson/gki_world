@@ -85,28 +85,28 @@ Working:
   SMB138X (`0x08`/`0x09`, no mainline driver) + Goodix;
 - QMI over QRTR (`CONFIG_QRTR` + `CONFIG_QRTR_SMD`) — the Q6V5 and ath10k
   QMI handle errors are gone;
-- MSS, ADSP and SLPI boot from the stock firmware partition
-  (`/dev/sde5/image`), mounted by init and exposed through `/lib/firmware`;
-  the ADSP SLIMbus service and the SLPI are now visible over QRTR;
+- MSS, ADSP and SLPI boot from the monolithic
+  `qcom/msm8998/fxtec/*.mbn` firmware exposed through `/lib/firmware` (the
+  stock `/dev/sde5/image` `.mdt`/`.b*` files remain as a fallback); the ADSP
+  SLIMbus, DIAG, EFS, voice and network services are visible over QRTR;
+- FastRPC/rfsa: `adsprpcd`, `rmtfs`, `diag-router`, `libqrtr` and the FastRPC
+  userspace libraries are in the initramfs; `/dev/fastrpc-adsp` exists;
 - the WCN3990 rails (`l5`, `l7`, `l17`, `l25`) and `rf_clk2_pin` are held on.
 
 Blocked / next:
 
-- **WiFi**: `ath10k_snoc` now binds and the `wlfw` QMI client registers, but
-  the WCN3990 boot ROM never announces QRTR service `0x45` (`wlfw`).  The
-  WCN3990 rails and `rf_clk2_pin` are on and MSS/ADSP/SLPI are running.  The
-  `anoc2` SMMU was enabled as a test: it probes and the board survives, but
-  the `wlfw` service is still absent (the GPU/camera SMMUs fail with `-110`,
-  so that build was reverted).  The pmaports Pro1 recipe was then replicated:
-  `diag-router`, `rmtfs`, `libqrtr`, the Pro1 `board-2.bin` and the generic
-  `wlanmdsp.mbn` are now in the initramfs, and `diag-router`/`rmtfs` run from
-  init.  `wlfw` is still absent.  Next suspects are the kernel-side
-  `qcom_rmtfs_mem`/FastRPC/rfsa stack (the modem file service, currently a
-  module and without an `adsprpcd`/rfsa userspace) and the `.mdt`/`.mbn`
-  firmware split: pmaports uses the monolithic `qcom/msm8998/fxtec/*.mbn`
-  files and `firmware-name` properties, while this image uses the stock
-  `sde5/image` `.mdt` + `.b*` payloads.  Using the msm8998-mainline kernel
-  instead of v7.3.6 is the other remaining option.
+- **WiFi**: `ath10k_snoc` binds, but the WCN3990 never announces QRTR service
+  `0x45` (`wlfw`).  FastRPC/rfsa, `adsprpcd`, `rmtfs`, `diag-router`,
+  `libqrtr` and the monolithic `qcom/msm8998/fxtec/*.mbn` firmware are now in
+  place; the modem's DIAG/EFS/voice/network services come up and
+  `/dev/fastrpc-adsp` exists, but `wlfw` is still absent.  Adding the
+  `/firmware/image` and `/vendor/firmware_mnt/image` symlinks in init makes
+  the stock modem load the WCN3990 and hangs the board (the same symlinks
+  added at runtime do not), so they were removed.  The next test is the
+  `qcom/msm8998/fxtec/` rfsa path with `adsprpcd` cwd `/lib/firmware`; the
+  remaining suspects are the WCN3990 firmware load itself and the `anoc2`
+  SMMU (enabling it made `anoc2` probe but did not produce `wlfw`, and the
+  GPU/camera SMMUs fail with `-110`).
 - **Microphone/audio**: the ADSP is now running and exposes the SLIMbus
   service; the WCD934x codec, SLIMbus controller and sound-card machine nodes
   are still missing.

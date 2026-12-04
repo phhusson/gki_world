@@ -343,7 +343,17 @@ static void start_rmtfs(void)
 	       "ln -sf /dev/sdf3 /mnt/efs/modem_fsc; "
 	       "ln -sf /dev/sdf4 /mnt/efs/modem_fsg");
 	if (fork() == 0) {
-		execl("/usr/bin/rmtfs", "rmtfs", "-s", "/mnt/efs", NULL);
+		execl("/usr/bin/rmtfs", "rmtfs", "-o", "/mnt/efs", NULL);
+		_exit(127);
+	}
+}
+
+static void start_adsprpcd(void)
+{
+	if (fork() == 0) {
+		/* rfsa resolves qcom/msm8998/fxtec/... relative to this. */
+		chdir("/lib/firmware");
+		execl("/usr/sbin/adsprpcd", "adsprpcd", NULL);
 		_exit(127);
 	}
 }
@@ -351,6 +361,15 @@ static void start_rmtfs(void)
 static void stock_firmware(void)
 {
 	int ret;
+
+	make_dir("/mnt/sde18");
+	if (mount("/dev/sde18", "/mnt/sde18", "ext4", MS_RDONLY, NULL)) {
+		logmsg("gkiw: mount /dev/sde18: %s\n", strerror(errno));
+	} else {
+		system("mkdir -p /usr/lib/rfsa /vendor/lib/rfsa; "
+		       "ln -sf /mnt/sde18/lib/rfsa/adsp /usr/lib/rfsa/adsp; "
+		       "ln -sf /mnt/sde18/lib/rfsa/adsp /vendor/lib/rfsa/adsp");
+	}
 
 	make_dir("/mnt/sde5");
 	ret = mount("/dev/sde5", "/mnt/sde5", "vfat", MS_RDONLY, NULL);
@@ -707,6 +726,7 @@ int main(void)
 	start_diag_router();
 	start_rmtfs();
 	stock_firmware();
+	start_adsprpcd();
 	gkiw_mark(0x474b0004);
 
 	/* Start the watchdog owner before the shell takes over the console. */
