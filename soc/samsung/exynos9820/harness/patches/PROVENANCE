@@ -1,0 +1,47 @@
+schema: 1
+license: GPL-2.0-or-later
+sources:
+  - kind: other
+    url: https://github.com/gangg111/S10Plus_Linux
+    tag: port-2026-09-28
+    license: GPL-2.0-or-later
+    derived:
+      - 0001-pinctrl-exynos-add-exynos9820-pin-controller.patch
+      - 0002-clk-exynos-add-exynos9820-pll-types.patch
+      - 0003-clk-exynos-add-exynos9820-clock-driver.patch
+      - 0004-board-samsung-stop-requiring-emmc.patch
+      - 0005-dts-exynos-add-exynos9820-and-galaxy-s10.patch
+      - 0006-board-samsung-add-galaxy-s10.patch
+      - 0007-dts-exynos-sync-exynos9820-trees.patch
+      - 0008-clk-exynos-add-remaining-cmu-blocks.patch
+      - 0009-clk-exynos-register-peric0-dividers.patch
+      - 0010-serial-s5p-leave-divider-alone.patch
+      - 0011-phy-exynos-add-exynos9820-usb-drd-phy.patch
+  - kind: vendor
+    url: https://github.com/LineageOS/android_kernel_samsung_exynos9820
+    commit: 7d08ec364a0659edcf90a8dae4453b21e4542311
+    license: GPL-2.0-only
+    derived:
+      - 0015-exynos9820-muic-and-dlmode.patch
+    note: >-
+      Register map and sequences for the MAX77705 MUIC/CCIC, the USI-v2 I2C
+      controller and the exynos5 USB DRD PHY.  Used for the polled I2C
+      transfer, the MUIC switch value and the download-mode reset word; the
+      code itself is written for this loader.
+notes: >-
+  The first eleven patches are the independent Exynos 9820 U-Boot port from
+  gangg111/S10Plus_Linux, kept verbatim and only renumbered.  They apply to
+  the pinned upstream U-Boot commit in global/harness/2ndstage/uboot.conf.
+  0012 is original gki_world work and adds the Galaxy S10e (beyond0lte)
+  second-stage tree, defconfig and board hooks.  It also carries reduced
+  forms of ideas from the source series' 0020 (fixed fastboot buffer),
+  0029 (reserved-window ceiling) and 0030 (LMB limit); those patches were
+  not imported as-is because they assume the S10+ menu, storage and Linux
+  bringup.  The S10+ UFS, display, bootmenu and sparse-flash patches from
+  the source series are not imported; see
+  soc/samsung/exynos9820/harness/README.md for the reasons.
+
+  0013, 0014 and 0015 are original gki_world work from the first hardware
+  run on an SM-G970F: the framebuffer console, the panic renderer and the
+  board hooks, and the MAX77705/USI-v2 I2C bring-up with the automatic
+  return to download mode.

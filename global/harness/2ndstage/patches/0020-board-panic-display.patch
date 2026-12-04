@@ -1,0 +1,44 @@
+--- a/lib/panic.c
++++ b/lib/panic.c
+@@ -15,6 +15,7 @@
+ #endif
+ #include <linux/delay.h>
+ #include <stdio.h>
++#include <vsprintf.h>
+ 
+ static void panic_finish(void) __attribute__ ((noreturn));
+ 
+@@ -39,19 +40,32 @@
+ 		;
+ }
+ 
++/*
++ * A board may draw the message somewhere that does not depend on the console
++ * that is likely to be the thing that failed.  The weak default does nothing.
++ */
++__weak void board_panic_display(const char *msg)
++{
++}
++
+ void panic_str(const char *str)
+ {
+ 	puts(str);
++	board_panic_display(str);
+ 	panic_finish();
+ }
+ 
+ void panic(const char *fmt, ...)
+ {
+ #if CONFIG_IS_ENABLED(PRINTF)
++	char buf[256];
+ 	va_list args;
++
+ 	va_start(args, fmt);
+-	vprintf(fmt, args);
++	vsnprintf(buf, sizeof(buf), fmt, args);
+ 	va_end(args);
++	puts(buf);
++	board_panic_display(buf);
+ #endif
+ 	panic_finish();
+ }

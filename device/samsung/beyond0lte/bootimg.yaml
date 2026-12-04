@@ -1,0 +1,30 @@
+# Data for the shared boot image tool (global/tools, planned).
+#
+# These are the values the S10+ port of the same SoC uses.  They have not been
+# re-checked against an S10e stock image; treat an Odin/heimdall rejection as a
+# signal to measure again.
+
+format: android-boot-v1
+pagesize: 2048
+cmdline: ""                    # S-Boot ignores the boot image cmdline.
+compression: none
+avb: unknown                   # TODO: check whether vbmeta flags are needed
+
+template:
+  dump: null                   # beyond0lte is not on dumps.tadiphone.dev
+  sha256: null
+
+samsung:
+  trailer: SEANDROIDENFORCE    # some S10 units refuse an image without it
+  base: 0x10000000
+  kernel_offset: 0x00008000
+  ramdisk_offset: 0x01000000
+  second_offset: 0xf0000000
+  tags_offset: 0x00000100
+  os_version: 12.0.0
+  os_patch_level: 2021-12
+
+secondstage:
+  note: >-
+    S-Boot loads the raw u-boot.bin payload.  The first stage is the
+    phone's own S-Boot; there is no separate lk2nd stage on this port.

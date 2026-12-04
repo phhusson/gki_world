@@ -1,0 +1,16 @@
+--- a/lib/panic.c
++++ b/lib/panic.c
+@@ -22,6 +22,13 @@
+ {
+ 	putc('\n');
+ #if defined(CONFIG_PANIC_HANG)
++	/*
++	 * On a board whose only console is a delayed-flush one (a video
++	 * console behind the cyclic framework), hanging without this leaves
++	 * the panic message in the stdio buffer and the screen shows nothing
++	 * but the boot logo.  Draw it before stopping.
++	 */
++	flush();
+ 	hang();
+ #else
+ 	flush();  /* flush the panic message before reset */

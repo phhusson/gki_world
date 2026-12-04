@@ -1,0 +1,73 @@
+--- a/dts/upstream/src/arm64/exynos/exynos9820-beyond0lte.dts
++++ b/dts/upstream/src/arm64/exynos/exynos9820-beyond0lte.dts
+@@ -4,9 +4,10 @@
+  *
+  * This is the second-stage bootloader's view of the board, not a Linux
+  * device tree.  Linux gets its tree from the boot image, so only the parts
+- * U-Boot itself needs are described here: DRAM, the debug UART, and the
+- * memory regions shared with the kernel.  The USB nodes live in the SoC
+- * tree and are enabled by exynos9820-beyond0lte-u-boot.dtsi.
++ * U-Boot itself needs are described here: DRAM, the debug UART, the
++ * framebuffer S-Boot handed over, and the memory regions shared with the
++ * kernel.  The USB nodes live in the SoC tree and are enabled by
++ * exynos9820-beyond0lte-u-boot.dtsi.
+  */
+ 
+ /dts-v1/;
+@@ -51,6 +52,24 @@
+ 	};
+ 
+ 	/*
++	 * The framebuffer S-Boot set up for the boot logo, from
++	 * s3cfb.bootloaderfb in the kernel bootargs.  The decon is left
++	 * scanning it out, so this loader can draw on it: the simplefb
++	 * driver renders the console here and the board paints its sign of
++	 * life band before relocation.  Format is 32 bpp BGRX (Samsung
++	 * ARGB8888), one 1080x2280 screen at the base address; the region
++	 * below reserves room for the extra buffers S-Boot may have used.
++	 */
++	framebuffer {
++		compatible = "simple-framebuffer";
++		reg = <0x0 0xca000000 0x2000000>;
++		width = <1080>;
++		height = <2280>;
++		stride = <4320>;
++		format = "a8b8g8r8";
++	};
++
++	/*
+ 	 * The same reservations the Linux tree must carry.  They are here so
+ 	 * that this tree documents the contract and so that a boot that uses
+ 	 * it directly still protects the regions; the kernel booted from an
+@@ -84,6 +103,17 @@
+ 			reg = <0x0 0xfdb10000 0x20000>;
+ 			no-map;
+ 		};
++
++		/*
++		 * The framebuffer S-Boot handed over.  It is inside the second
++		 * DRAM bank, so it must be kept out of the allocator's way:
++		 * U-Boot's own relocation and heap stay far above it today,
++		 * but bootm must never pick it for a kernel or ramdisk.
++		 */
++		gkiw-fb@ca000000 {
++			reg = <0x0 0xca000000 0x2000000>;
++			no-map;
++		};
+ 	};
+ };
+ 
+--- a/board/samsung/exynos-mobile/gkiw-exynos9820.env
++++ b/board/samsung/exynos-mobile/gkiw-exynos9820.env
+@@ -1,8 +1,8 @@
+ stdin=serial
+-stdout=serial
+-stderr=serial
++stdout=serial,vidconsole
++stderr=serial,vidconsole
+ 
+-bootdelay=1
++bootdelay=0
+ bootcmd=fastboot usb 0
+ 
+ fastbootcmd=echo "Fastboot Mode"; fastboot usb 0

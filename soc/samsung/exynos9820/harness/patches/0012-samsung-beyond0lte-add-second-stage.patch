@@ -1,0 +1,533 @@
+From f1fa4e9778f245c9c9b6ec537186ccf30682a0f8 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Wed, 25 Nov 2026 20:21:34 +0100
+Subject: [PATCH] board: samsung: exynos-mobile: add the Galaxy S10e dev second
+ stage
+
+Add a development second stage for the Galaxy S10e (SM-G970F,
+beyond0lte, Exynos 9820).  It is built from the same pinned U-Boot tree
+as the Exynos 9820 S10+ port, with only the parts the harness needs:
+
+  - the three lower DRAM banks, which are common to the 6 GiB and 8 GiB
+    variants, so U-Boot and the DWC3 controller stay below 4 GiB;
+  - a fixed 128 MiB fastboot buffer at 0xe1900000, reserved in LMB so
+    bootm cannot reuse the downloaded image's memory;
+  - the debug UART inherited from S-Boot, with no pinctrl override;
+  - the DWC3 controller and the Exynos 9820 USB DRD PHY, peripheral
+    only, because there is no Type-C role switch in this loader;
+  - ramoops at 0xfd910000 and a 128 KiB second-stage log at 0xfdb10000,
+    both reserved in the tree;
+  - a board environment that boots fastboot on a serial-only console,
+    instead of the S10+ EFI and bootmenu path.
+
+The board hook that keeps the loader below 4 GiB now also walks
+/reserved-memory and stops below any window it would otherwise erase.
+That is what keeps the previous boot's pstore and this loader's own log
+intact.  LMB is limited below the same line as well, so bootm's kernel
+and ramdisk cannot land above it: on this SoC an entry point above
+4 GiB cannot start a secondary core and resets the phone.
+
+No block device is expected: fastboot boots from RAM and streams
+pstore, and a reset goes back through S-Boot.
+
+The legacy S5P watchdog object is ARM32-only; it reads s5p_cpu_id,
+which does not exist on ARM64, so do not build it there.  The Exynos
+9820 watchdog driver is still missing, so arming the watchdog reports
+the missing device rather than resetting the phone.
+
+Nothing here has been run on an S10e.
+---
+ MAINTAINERS                                   |   2 +
+ .../arm/dts/exynos9820-beyond0lte-u-boot.dtsi |  27 ++++
+ board/samsung/exynos-mobile/Kconfig           |   9 ++
+ board/samsung/exynos-mobile/exynos-mobile.c   | 141 ++++++++++++++++--
+ .../samsung/exynos-mobile/gkiw-exynos9820.env |   8 +
+ configs/exynos9820-beyond0lte_defconfig       |  40 +++++
+ drivers/watchdog/Makefile                     |   3 +
+ .../arm64/exynos/exynos9820-beyond0lte.dts    | 110 ++++++++++++++
+ 8 files changed, 324 insertions(+), 16 deletions(-)
+ create mode 100644 arch/arm/dts/exynos9820-beyond0lte-u-boot.dtsi
+ create mode 100644 board/samsung/exynos-mobile/gkiw-exynos9820.env
+ create mode 100644 configs/exynos9820-beyond0lte_defconfig
+ create mode 100644 dts/upstream/src/arm64/exynos/exynos9820-beyond0lte.dts
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index f224a428..9419403e 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -603,7 +603,9 @@ M:	Artur Szafraniec <ganggg111@gmail.com>
+ S:	Maintained
+ F:	arch/arm/dts/exynos9820-*
+ F:	board/samsung/exynos-mobile/debug-exynos9820.config
++F:	configs/exynos9820-beyond0lte_defconfig
+ F:	configs/exynos9820-beyond2lte_defconfig
++F:	dts/upstream/src/arm64/exynos/exynos9820-beyond0lte.dts
+ F:	drivers/clk/exynos/clk-exynos9820.c
+ F:	drivers/phy/phy-exynos9820-ufs.c
+ F:	drivers/phy/phy-samsung-ufs.*
+diff --git a/arch/arm/dts/exynos9820-beyond0lte-u-boot.dtsi b/arch/arm/dts/exynos9820-beyond0lte-u-boot.dtsi
+new file mode 100644
+index 00000000..bd6898b9
+--- /dev/null
++++ b/arch/arm/dts/exynos9820-beyond0lte-u-boot.dtsi
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * U-Boot-only additions for the Galaxy S10e dev second stage.
++ *
++ * The SoC tree describes the USB controller and its PHY but leaves them
++ * disabled, because a Linux tree would enable them per board.  This loader
++ * has no Type-C driver to switch roles, so the port is peripheral only:
++ * that is the direction a plain cable to a PC needs, and it is the only
++ * direction this second stage uses.
++ */
++
++&usbdrd {
++	status = "okay";
++};
++
++&usbdrd_phy {
++	status = "okay";
++};
++
++&usbdrd_dwc3 {
++	dr_mode = "peripheral";
++	/*
++	 * Only the USB 2.0 window of the PHY is described, so do not let the
++	 * core negotiate a SuperSpeed link that has no calibration tables.
++	 */
++	maximum-speed = "high-speed";
++};
+diff --git a/board/samsung/exynos-mobile/Kconfig b/board/samsung/exynos-mobile/Kconfig
+index ed7d16b8..65040ef9 100644
+--- a/board/samsung/exynos-mobile/Kconfig
++++ b/board/samsung/exynos-mobile/Kconfig
+@@ -1,5 +1,14 @@
+ if TARGET_EXYNOS_MOBILE
+ 
++# Everything this board hands to an operating system has to live below the
++# line board_get_usable_ram_top() stops at.  Without this the allocator
++# serves memory from the top of the highest bank, and on a phone whose banks
++# reach past 4 GiB the kernel image lands above it: the firmware cannot start
++# a secondary core at an entry point that high, and the memory above the
++# stop is where pstore and the 2ndstage log live.  Keep LMB below the line.
++config LMB_LIMIT_DMA_BELOW_RAM_TOP
++	default y
++
+ config ENV_SOURCE_FILE
+ 	default "exynos-mobile"
+ 
+diff --git a/board/samsung/exynos-mobile/exynos-mobile.c b/board/samsung/exynos-mobile/exynos-mobile.c
+index dd8a3ff1..be1dade3 100644
+--- a/board/samsung/exynos-mobile/exynos-mobile.c
++++ b/board/samsung/exynos-mobile/exynos-mobile.c
+@@ -15,7 +15,10 @@
+ #include <efi_loader.h>
+ #include <env.h>
+ #include <errno.h>
++#include <fastboot.h>
++#include <fdtdec.h>
+ #include <init.h>
++#include <linux/libfdt.h>
+ #include <linux/sizes.h>
+ #include <lmb.h>
+ #include <part.h>
+@@ -24,8 +27,58 @@
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
+-#define lmb_alloc(size, addr) \
+-	lmb_alloc_mem(LMB_MEM_ALLOC_ANY, SZ_2M, addr, size, LMB_NONE)
++/* How many times the ceiling may be lowered before the tree is wrong. */
++#define EXYNOS_RESERVED_PASSES	8
++
++/*
++ * The highest address this loader may end on, given how much room it needs.
++ *
++ * Stopping at 4 GiB is not enough by itself.  This phone reserves windows
++ * just under that line, and the loader relocates itself, its heap and its
++ * stack downwards from wherever it is told to stop.  One of those windows is
++ * the ramoops buffer the kernel leaves its last words in, and another is this
++ * loader's own console log; landing on either turns the next boot's pstore
++ * read into silence.  Walk the reserved windows and pull the stop below any
++ * that the loader would otherwise reach.  Pulling it down can uncover another
++ * one, hence the loop; each pass either lowers the stop or finishes.
++ */
++static phys_addr_t exynos_ram_top_below_reserved(phys_addr_t top,
++						 phys_size_t needed)
++{
++	const void *fdt = gd->fdt_blob;
++	int parent, node, pass;
++
++	if (!fdt)
++		return top;
++
++	parent = fdt_path_offset(fdt, "/reserved-memory");
++	if (parent < 0)
++		return top;
++
++	for (pass = 0; pass < EXYNOS_RESERVED_PASSES; pass++) {
++		phys_addr_t was = top;
++
++		fdt_for_each_subnode(node, fdt, parent) {
++			fdt_size_t size;
++			fdt_addr_t start;
++
++			start = fdtdec_get_addr_size_auto_parent(fdt, parent,
++								 node, "reg", 0,
++								 &size, false);
++			if (start == FDT_ADDR_T_NONE || !size)
++				continue;
++
++			/* Does what the loader would take reach this window? */
++			if (start < top && start + size > top - needed)
++				top = start;
++		}
++
++		if (top == was)
++			break;
++	}
++
++	return top;
++}
+ 
+ struct efi_fw_image fw_images[] = {
+ 	{
+@@ -234,7 +287,7 @@ static int exynos_blk_env_setup(void)
+ 
+ 	blk_desc = exynos_get_boot_blk(&blk_ifname, blk_dev);
+ 	if (!blk_desc) {
+-		log_err("%s: no block device to boot from\n", __func__);
++		log_info("%s: no block device, storage disabled\n", __func__);
+ 		return -ENODEV;
+ 	}
+ 
+@@ -280,24 +333,39 @@ static int exynos_fastboot_setup(void)
+ 	struct blk_desc *blk_dev;
+ 	struct disk_partition info = {0};
+ 	char buf[128];
+-	phys_addr_t addr;
++	phys_addr_t addr = CONFIG_FASTBOOT_BUF_ADDR;
+ 	int offset, i, j;
+ 
+-	/* Allocate and define buffer address for fastboot interface. */
+-	if (lmb_alloc(CONFIG_FASTBOOT_BUF_SIZE, &addr)) {
+-		log_err("%s: failed to allocate fastboot buffer\n", __func__);
++	/*
++	 * The dev second stage uses a fixed buffer below four gigabytes.
++	 * Two reasons: this SoC's DWC3 controller cannot address memory
++	 * above that line, and the LMB allocator would place the buffer at
++	 * the bottom of the largest bank, which is where the secure firmware
++	 * keeps its magic page and the KASLR seed.  The address is part of
++	 * the harness memory map, so keep it in step with the SoC data.
++	 * Reserve it in LMB as well, or bootm could hand the source image's
++	 * memory to the kernel it is unpacking.
++	 */
++	if (lmb_alloc_mem(LMB_MEM_ALLOC_ADDR, 0, &addr,
++			  CONFIG_FASTBOOT_BUF_SIZE, LMB_NONE)) {
++		log_err("%s: failed to reserve fastboot buffer\n", __func__);
+ 		return -ENOMEM;
+ 	}
+ 	env_set_hex("fastboot_addr_r", addr);
+ 
+ 	/*
+ 	 * Flashing over fastboot goes to eMMC, so a phone that has none gets
+-	 * fastboot without it rather than no boot at all.
++	 * fastboot without it rather than no boot at all.  The dev second
++	 * stage does not enable the MMC backend at all.
+ 	 */
++#if CONFIG_IS_ENABLED(FASTBOOT_FLASH_MMC)
+ 	blk_dev = blk_get_dev("mmc", CONFIG_FASTBOOT_FLASH_MMC_DEV);
++#else
++	blk_dev = NULL;
++#endif
+ 	if (!blk_dev) {
+-		log_warning("%s: no mmc device, fastboot cannot flash\n",
+-			    __func__);
++		log_info("%s: no mmc device, fastboot cannot flash\n",
++			 __func__);
+ 		return 0;
+ 	}
+ 
+@@ -326,6 +394,16 @@ static int exynos_fastboot_setup(void)
+ 
+ 	return 0;
+ }
++
++/*
++ * There is no BCB storage in the dev second stage.  A reset makes S-Boot
++ * reload the flashed boot image, which is this loader again, so the flag
++ * only has to be accepted.
++ */
++int fastboot_set_reboot_flag(enum fastboot_reboot_reason reason)
++{
++	return 0;
++}
+ #else
+ static int exynos_fastboot_setup(void)
+ {
+@@ -396,10 +474,19 @@ static void exynos_show_sign_of_life(const void *fdt)
+ 	u32 height, stride, rows, *pixel;
+ 	fdt_addr_t base;
+ 	fdt_size_t size;
+-	int node, parent;
++	int fb_node, node, parent;
+ 	u64 offset;
+ 	u32 i, words;
+ 
++	/*
++	 * No framebuffer means this tree does not describe a display.  Do not
++	 * touch the controller at all: on a headless development build its
++	 * clocks and power domain are not set up, and the write is unverified.
++	 */
++	fb_node = fdt_node_offset_by_compatible(fdt, -1, "simple-framebuffer");
++	if (fb_node < 0)
++		return;
++
+ 	node = fdt_node_offset_by_compatible(fdt, -1, "samsung,exynos9820-decon");
+ 	if (node >= 0) {
+ 		parent = fdt_parent_offset(fdt, node);
+@@ -411,10 +498,7 @@ static void exynos_show_sign_of_life(const void *fdt)
+ 			       EXYNOS_DECON_HW_SW_TRIG_CONTROL);
+ 	}
+ 
+-	node = fdt_node_offset_by_compatible(fdt, -1, "simple-framebuffer");
+-	if (node < 0)
+-		return;
+-
++	node = fb_node;
+ 	parent = fdt_parent_offset(fdt, node);
+ 	base = fdtdec_get_addr_size_auto_parent(fdt, parent, node, "reg", 0,
+ 						&size, false);
+@@ -449,6 +533,26 @@ int board_early_init_f(void)
+ 	return 0;
+ }
+ 
++/*
++ * Keep U-Boot and its heap below the four gigabyte line and out of the
++ * reserved windows.
++ *
++ * The storage and USB controllers of this SoC give DMA a 32-bit address
++ * mask.  Left to itself U-Boot settles at the top of the highest memory
++ * bank, which on the phones with six or eight gigabytes is above that
++ * line, and then the controller cannot fetch a descriptor from the memory
++ * the loader allocated it.  The device tree used by this second stage
++ * describes only the lower banks and they end exactly on the line, so
++ * there is real memory immediately below it.  What is passed in is the
++ * length of the monitor alone; add the heap and a margin for the page
++ * tables and stack before asking for the ceiling.
++ */
++phys_addr_t board_get_usable_ram_top(phys_size_t total_size)
++{
++	return exynos_ram_top_below_reserved(SZ_4G, total_size +
++					     CONFIG_SYS_MALLOC_LEN + SZ_32M);
++}
++
+ int dram_init(void)
+ {
+ 	unsigned int i;
+@@ -488,7 +592,12 @@ int misc_init_r(void)
+ 	exynos_env_setup();
+ 
+ 	ret = exynos_blk_env_setup();
+-	if (ret)
++	/*
++	 * The dev second stage has no storage of its own.  A missing block
++	 * device is expected there, not fatal: fastboot still boots an image
++	 * from the download buffer and still streams pstore back.
++	 */
++	if (ret && ret != -ENODEV)
+ 		return ret;
+ 
+ 	return exynos_fastboot_setup();
+diff --git a/board/samsung/exynos-mobile/gkiw-exynos9820.env b/board/samsung/exynos-mobile/gkiw-exynos9820.env
+new file mode 100644
+index 00000000..79780724
+--- /dev/null
++++ b/board/samsung/exynos-mobile/gkiw-exynos9820.env
+@@ -0,0 +1,8 @@
++stdin=serial
++stdout=serial
++stderr=serial
++
++bootdelay=1
++bootcmd=fastboot usb 0
++
++fastbootcmd=echo "Fastboot Mode"; fastboot usb 0
+diff --git a/configs/exynos9820-beyond0lte_defconfig b/configs/exynos9820-beyond0lte_defconfig
+new file mode 100644
+index 00000000..ada25874
+--- /dev/null
++++ b/configs/exynos9820-beyond0lte_defconfig
+@@ -0,0 +1,40 @@
++CONFIG_ARM=y
++CONFIG_SKIP_LOWLEVEL_INIT=y
++CONFIG_COUNTER_FREQUENCY=26000000
++CONFIG_POSITION_INDEPENDENT=y
++CONFIG_ARCH_EXYNOS=y
++CONFIG_SYS_MALLOC_LEN=0x2000000
++CONFIG_SYS_MALLOC_F_LEN=0x16000
++CONFIG_TARGET_EXYNOS_MOBILE=y
++CONFIG_ENV_SOURCE_FILE="gkiw-exynos9820"
++CONFIG_NR_DRAM_BANKS=3
++CONFIG_DEFAULT_DEVICE_TREE="exynos/exynos9820-beyond0lte"
++CONFIG_SYS_BOOTM_LEN=0x2000000
++CONFIG_SYS_LOAD_ADDR=0x80000000
++CONFIG_ARMV8_CNTFRQ_BROKEN=y
++# CONFIG_PSCI_RESET is not set
++CONFIG_SAVE_PREV_BL_FDT_ADDR=y
++CONFIG_SAVE_PREV_BL_INITRAMFS_START_ADDR=y
++CONFIG_SYS_PBSIZE=1024
++CONFIG_BOARD_TYPES=y
++# CONFIG_DISPLAY_CPUINFO is not set
++CONFIG_MISC_INIT_R=y
++CONFIG_HUSH_PARSER=y
++CONFIG_CMD_CLK=y
++CONFIG_CMD_DM=y
++CONFIG_CMD_FDT=y
++CONFIG_CMD_PINMUX=y
++CONFIG_CMD_POWEROFF=y
++CONFIG_EFI_PARTITION=y
++CONFIG_OF_UPSTREAM=y
++CONFIG_OF_UPSTREAM_BUILD_VENDOR=y
++CONFIG_OF_BOARD=y
++CONFIG_CLK_EXYNOS9820=y
++CONFIG_MISC=y
++CONFIG_PINCTRL=y
++CONFIG_PINCTRL_EXYNOS9820=y
++CONFIG_SOC_SAMSUNG=y
++CONFIG_EXYNOS_PMU=y
++CONFIG_SYSRESET=y
++CONFIG_SYSRESET_CMD_POWEROFF=y
++CONFIG_SYSRESET_SYSCON=y
+diff --git a/drivers/watchdog/Makefile b/drivers/watchdog/Makefile
+index cfe3f3da..7b93a237 100644
+--- a/drivers/watchdog/Makefile
++++ b/drivers/watchdog/Makefile
+@@ -9,7 +9,10 @@ obj-y += imx_watchdog.o
+ else
+ obj-$(CONFIG_IMX_WATCHDOG) += imx_watchdog.o
+ endif
++# The legacy S5P watchdog reads s5p_cpu_id, which only exists on ARM32.
++ifneq ($(CONFIG_ARM64),y)
+ obj-$(CONFIG_S5P)               += s5p_wdt.o
++endif
+ obj-$(CONFIG_XILINX_TB_WATCHDOG) += xilinx_tb_wdt.o
+ obj-$(CONFIG_OMAP_WATCHDOG) += omap_wdt.o
+ obj-$(CONFIG_DESIGNWARE_WATCHDOG) += designware_wdt.o
+diff --git a/dts/upstream/src/arm64/exynos/exynos9820-beyond0lte.dts b/dts/upstream/src/arm64/exynos/exynos9820-beyond0lte.dts
+new file mode 100644
+index 00000000..94e7a4d4
+--- /dev/null
++++ b/dts/upstream/src/arm64/exynos/exynos9820-beyond0lte.dts
+@@ -0,0 +1,110 @@
++// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
++/*
++ * Samsung Galaxy S10e (SM-G970F, beyond0lte) device tree source
++ *
++ * This is the second-stage bootloader's view of the board, not a Linux
++ * device tree.  Linux gets its tree from the boot image, so only the parts
++ * U-Boot itself needs are described here: DRAM, the debug UART, and the
++ * memory regions shared with the kernel.  The USB nodes live in the SoC
++ * tree and are enabled by exynos9820-beyond0lte-u-boot.dtsi.
++ */
++
++/dts-v1/;
++#include "exynos9820.dtsi"
++
++/ {
++	model = "Samsung Galaxy S10e (SM-G970F)";
++	compatible = "samsung,beyond0lte", "samsung,exynos9820";
++	chassis-type = "handset";
++
++	/*
++	 * The lower three DRAM banks are common to the 6 GiB and 8 GiB
++	 * variants.  The banks above 4 GiB are deliberately left out: the
++	 * DWC3 controller of this SoC cannot address them, and U-Boot picks
++	 * the largest bank for itself.  Linux is given the full map by the
++	 * device tree inside the boot image, not by this one.
++	 *
++	 * The two gaps below 4 GiB are memory the secure firmware keeps:
++	 * 0xbab00000..0xbfffffff and 0xe0000000..0xe18fffff.  The fastboot
++	 * buffer starts at 0xe1900000, immediately after the second gap.
++	 */
++	memory@80000000 {
++		device_type = "memory";
++		reg = <0x0 0x80000000 0x3ab00000>;
++	};
++
++	memory@c0000000 {
++		device_type = "memory";
++		reg = <0x0 0xc0000000 0x20000000>;
++	};
++
++	memory@e1900000 {
++		device_type = "memory";
++		reg = <0x0 0xe1900000 0x1e700000>;
++	};
++
++	chosen {
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
++		stdout-path = &serial0;
++	};
++
++	/*
++	 * The same reservations the Linux tree must carry.  They are here so
++	 * that this tree documents the contract and so that a boot that uses
++	 * it directly still protects the regions; the kernel booted from an
++	 * Android image uses the reservations in that image instead.
++	 */
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
++
++		/*
++		 * Linux ramoops.  The address and sizes are the ones the S10+
++		 * kernel port uses on the same SoC; the S10e vendor kernel also
++		 * keeps its debug log in this bank.  The Linux device tree must
++		 * reserve the same region with no-map.
++		 */
++		ramoops@fd910000 {
++			compatible = "ramoops";
++			reg = <0x0 0xfd910000 0x200000>;
++			console-size = <0x100000>;
++			record-size = <0x20000>;
++			pmsg-size = <0x20000>;
++			no-map;
++		};
++
++		/*
++		 * Persistent 2ndstage console log: two slots of 64 KiB.  It
++		 * must not overlap ramoops, and Linux must not hand it out.
++		 */
++		gkiw-log@fdb10000 {
++			reg = <0x0 0xfdb10000 0x20000>;
++			no-map;
++		};
++	};
++};
++
++&oscclk {
++	clock-frequency = <26000000>;
++};
++
++/*
++ * The SoC tree links its DSI output to a panel endpoint that only a full
++ * board tree defines.  This loader does not drive the display, so drop the
++ * link rather than invent a panel node for it.
++ */
++&dsim0_out {
++	/delete-property/ remote-endpoint;
++};
++
++/*
++ * The debug UART.  Its pinmux is configured by S-Boot before this loader
++ * runs, so no pinctrl node is added here: re-applying the reference board's
++ * pins is how a working console turns into TX-only output.
++ */
++&serial0 {
++	status = "okay";
++};

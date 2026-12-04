@@ -1,0 +1,52 @@
+--- a/drivers/fastboot/fb_command.c
++++ b/drivers/fastboot/fb_command.c
+@@ -271,11 +271,16 @@
+  *
+  * Return: Executed command, or -1 if not recognized
+  */
++__weak void gkiw_fastboot_activity(void)
++{
++}
++
+ int fastboot_handle_command(char *cmd_string, char *response)
+ {
+ 	int i;
+ 	char *cmd_parameter;
+ 
++	gkiw_fastboot_activity();
+ 	cmd_parameter = cmd_string;
+ 	strsep(&cmd_parameter, ":");
+ 
+--- a/lib/hang.c
++++ b/lib/hang.c
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include <bootstage.h>
++#include <gkiw.h>
+ #include <hang.h>
+ #include <stdio.h>
+ #include <os.h>
+@@ -27,6 +28,7 @@
+ 		 CONFIG_IS_ENABLED(SERIAL))
+ 	puts("### ERROR ### Please RESET the board ###\n");
+ #endif
++	gkiw_board_hang();
+ 	bootstage_error(BOOTSTAGE_ID_NEED_RESET);
+ 	if (IS_ENABLED(CONFIG_SANDBOX))
+ 		os_exit(1);
+--- a/include/gkiw.h
++++ b/include/gkiw.h
+@@ -12,6 +12,12 @@
+ /* Board hook: arm board-specific recovery watchdogs before booting an OS. */
+ void gkiw_board_preboot(void);
+ 
++/* Board hook: called for every fastboot command received from the host. */
++void gkiw_fastboot_activity(void);
++
++/* Board hook: called before hang() stops the loader. */
++void gkiw_board_hang(void);
++
+ /* Board hook: read the battery voltage in microvolts.  Returns 0 on success. */
+ int gkiw_board_battery_uv(int *uv);
+ 

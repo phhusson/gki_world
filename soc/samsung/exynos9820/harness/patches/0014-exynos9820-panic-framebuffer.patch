@@ -1,0 +1,249 @@
+--- a/board/samsung/exynos-mobile/exynos-mobile.c
++++ b/board/samsung/exynos-mobile/exynos-mobile.c
+@@ -9,6 +9,7 @@
+ #include <asm/io.h>
+ #include <blk.h>
+ #include <bootflow.h>
++#include <cpu_func.h>
+ #include <ctype.h>
+ #include <dm/ofnode.h>
+ #include <efi.h>
+@@ -21,9 +22,11 @@
+ #include <linux/libfdt.h>
+ #include <linux/sizes.h>
+ #include <lmb.h>
++#include <membuf.h>
+ #include <part.h>
+ #include <stdbool.h>
+ #include <string.h>
++#include <video_font.h>
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
+@@ -469,12 +472,35 @@
+ #define EXYNOS_SIGN_OF_LIFE_ROWS		128
+ #define EXYNOS_SIGN_OF_LIFE_COLOUR		0xffff00ff	/* opaque magenta */
+ 
++/*
++ * Push the current framebuffer to the panel.  Panels of these phones are
++ * command mode, so writing pixels is not enough: the controller has to be
++ * told to send a frame.  Does nothing when the tree has no controller node.
++ */
++static void exynos_decon_trigger(const void *fdt)
++{
++	fdt_addr_t base;
++	int node, parent;
++
++	node = fdt_node_offset_by_compatible(fdt, -1,
++					     "samsung,exynos9820-decon");
++	if (node < 0)
++		return;
++	parent = fdt_parent_offset(fdt, node);
++	base = fdtdec_get_addr_size_auto_parent(fdt, parent, node, "reg", 0,
++						NULL, false);
++	if (base != FDT_ADDR_T_NONE)
++		writel(EXYNOS_DECON_SW_TRIG_ON,
++		       (void __iomem *)(uintptr_t)base +
++		       EXYNOS_DECON_HW_SW_TRIG_CONTROL);
++}
++
+ static void exynos_show_sign_of_life(const void *fdt)
+ {
+ 	u32 height, stride, rows, *pixel;
+ 	fdt_addr_t base;
+ 	fdt_size_t size;
+-	int fb_node, node, parent;
++	int fb_node, parent;
+ 	u64 offset;
+ 	u32 i, words;
+ 
+@@ -487,26 +513,16 @@
+ 	if (fb_node < 0)
+ 		return;
+ 
+-	node = fdt_node_offset_by_compatible(fdt, -1, "samsung,exynos9820-decon");
+-	if (node >= 0) {
+-		parent = fdt_parent_offset(fdt, node);
+-		base = fdtdec_get_addr_size_auto_parent(fdt, parent, node, "reg",
+-							0, NULL, false);
+-		if (base != FDT_ADDR_T_NONE)
+-			writel(EXYNOS_DECON_SW_TRIG_ON,
+-			       (void __iomem *)(uintptr_t)base +
+-			       EXYNOS_DECON_HW_SW_TRIG_CONTROL);
+-	}
++	exynos_decon_trigger(fdt);
+ 
+-	node = fb_node;
+-	parent = fdt_parent_offset(fdt, node);
+-	base = fdtdec_get_addr_size_auto_parent(fdt, parent, node, "reg", 0,
++	parent = fdt_parent_offset(fdt, fb_node);
++	base = fdtdec_get_addr_size_auto_parent(fdt, parent, fb_node, "reg", 0,
+ 						&size, false);
+ 	if (base == FDT_ADDR_T_NONE)
+ 		return;
+ 
+-	height = fdtdec_get_int(fdt, node, "height", 0);
+-	stride = fdtdec_get_int(fdt, node, "stride", 0);
++	height = fdtdec_get_int(fdt, fb_node, "height", 0);
++	stride = fdtdec_get_int(fdt, fb_node, "stride", 0);
+ 	if (!height || !stride || stride % sizeof(*pixel))
+ 		return;
+ 
+@@ -525,6 +541,157 @@
+ 		pixel[i] = EXYNOS_SIGN_OF_LIFE_COLOUR;
+ }
+ 
++#if defined(CONFIG_VIDEO_FONT_16X32)
++/*
++ * Last-resort console: draw straight into the handover framebuffer and push
++ * one frame, without stdio, the video uclass or DM.
++ *
++ * panic() calls this before it stops.  On a phone the screen is the only
++ * channel that exists before USB enumerates, and a panic is exactly the case
++ * where the normal console is the thing that is broken, so it must not go
++ * through it.  The font is the same 8x16 one the video console uses, drawn at
++ * 2x for a 1080-wide screen.
++ */
++/*
++ * Copy the last @max-1 characters out of the console record ring, without
++ * disturbing it.  Returns the number copied and NUL-terminates.
++ */
++static int exynos_console_tail(char *dst, int max)
++{
++	struct membuf *mb = &gd->console_out;
++	int avail, size, skip, i, j = 0;
++	char *p;
++
++	if (!mb->start || !mb->end || mb->head == mb->tail)
++		return 0;
++	size = mb->end - mb->start;
++	avail = mb->head >= mb->tail ? mb->head - mb->tail
++				     : size - (mb->tail - mb->head);
++	skip = avail > max - 1 ? avail - (max - 1) : 0;
++	for (i = skip; i < avail && j < max - 1; i++) {
++		p = mb->tail + i;
++		if (p >= mb->end)
++			p -= size;
++		dst[j++] = *p;
++	}
++	dst[j] = '\0';
++
++	return j;
++}
++
++/*
++ * Last-resort console: draw straight into the handover framebuffer and push
++ * one frame, without stdio, the video uclass or DM.
++ *
++ * panic() calls this before it stops.  On a phone the screen is the only
++ * channel that exists before USB enumerates, and a panic is exactly the case
++ * where the normal console is the thing that is broken, so it must not go
++ * through it.  What is drawn is the tail of the console record, so an ARM64
++ * exception leaves its ESR, ELR and register dump on the screen, not just
++ * the final panic line.  The font is the 8x16 bitmap the video console uses.
++ */
++void board_panic_display(const char *msg)
++{
++	static char text[4224];
++	const void *fdt = gd->fdt_blob;
++	struct video_fontdata *font = &fonts[0];
++	u32 height, stride, width, *fb, x, y, gx, gy;
++	fdt_addr_t base;
++	fdt_size_t size;
++	const char *line_start;
++	int line = 0, col = 0, cols, node, parent;
++	int scale = 1, maxlines;
++
++	if (!fdt || !font->video_fontdata || !font->byte_width)
++		return;
++
++	node = fdt_node_offset_by_compatible(fdt, -1, "simple-framebuffer");
++	if (node < 0)
++		return;
++	parent = fdt_parent_offset(fdt, node);
++	base = fdtdec_get_addr_size_auto_parent(fdt, parent, node, "reg", 0,
++						&size, false);
++	width = fdtdec_get_int(fdt, node, "width", 0);
++	height = fdtdec_get_int(fdt, node, "height", 0);
++	stride = fdtdec_get_int(fdt, node, "stride", 0);
++	if (base == FDT_ADDR_T_NONE || !width || !stride || !height)
++		return;
++	if ((u64)stride * height > size)
++		return;
++
++	fb = (u32 *)(uintptr_t)base;
++	if (!exynos_console_tail(text, sizeof(text)))
++		strncpy(text, msg, sizeof(text) - 1);
++	{
++		/*
++		 * A runtime program counter is useless without the relocation
++		 * offset; print both so the dumped ELR can be resolved against
++		 * the link-time map without a serial console.
++		 */
++		char hdr[96], body[4096];
++		int n;
++
++		strncpy(body, text, sizeof(body) - 1);
++		body[sizeof(body) - 1] = '\0';
++		n = snprintf(hdr, sizeof(hdr), "reloc=%08lx off=%08lx\n",
++			     (ulong)gd->relocaddr, (ulong)gd->reloc_off);
++		if (n > 0 && n < (int)sizeof(text)) {
++			memcpy(text, hdr, n);
++			strncpy(text + n, body, sizeof(text) - n - 1);
++			text[sizeof(text) - 1] = '\0';
++		}
++	}
++
++	/* The whole screen is ours; the normal console is not coming back. */
++	for (y = 0; y < height; y++)
++		memset(&fb[y * stride / 4], 0, stride);
++
++	cols = width / (font->width * scale);
++	maxlines = height / (font->height * scale);
++	line_start = text;
++
++	for (; *line_start && line < maxlines; line_start++) {
++		const unsigned char *glyph;
++
++		if (*line_start == '\n') {
++			line++;
++			col = 0;
++			continue;
++		}
++		if (col >= cols) {
++			line++;
++			col = 0;
++		}
++		if (line >= maxlines)
++			break;
++		glyph = (u8)*line_start >= 0x20 ?
++			font->video_fontdata +
++			(u8)*line_start * font->char_pixel_bytes : NULL;
++		if (glyph) {
++			for (gy = 0; gy < font->height * scale; gy++) {
++				const u8 *row = glyph + (gy / scale) *
++						font->byte_width;
++				int bit;
++
++				for (gx = 0; gx < font->width * scale; gx++) {
++					bit = gx / scale;
++					if (!(row[bit / 8] &
++					      (0x80 >> (bit % 8))))
++						continue;
++					x = col * font->width * scale + gx;
++					y = line * font->height * scale + gy;
++					fb[y * stride / 4 + x] = 0x00ffffff;
++				}
++			}
++		}
++		col++;
++	}
++
++	flush_dcache_range((ulong)base, (ulong)base + (u64)stride * height);
++	exynos_decon_trigger(fdt);
++}
++#endif
++
+ int board_early_init_f(void)
+ {
+ 	exynos_show_sign_of_life(gd->fdt_blob);
