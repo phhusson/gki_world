@@ -233,7 +233,7 @@ handling of 0x1006, not an unmatched SID.
 The secure/non-secure split is not an HFI field.  `session_domain` in
 `SYS_SESSION_INIT` is `HAL_VIDEO_DOMAIN_DECODER`/`ENCODER`, and the HFI
 buffer flags have no secure bit.  Security is selected out of band: the
-`_sec` device node loads the secure firmware and the driver allocates the
+`_sec` device node selects the secure session and the driver allocates the
 buffers with `SMEM_SECURE` from the secure ION/CP heap.  The SID (`0x8xx`
 non-secure, `0x9xx` secure) is a fixed property of the Venus master port and
 the transaction, so the firmware does not choose it.
