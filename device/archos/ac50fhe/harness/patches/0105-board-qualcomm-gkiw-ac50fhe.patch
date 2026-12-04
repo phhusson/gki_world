@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000000..0617408797
 --- /dev/null
 +++ b/arch/arm/dts/msm8909-archos-ac50fhe.dts
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,148 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * U-Boot dev second stage for the Archos 50f Helium (AC50FHE, MSM8909).
@@ -37,6 +37,11 @@ index 0000000000..0617408797
 +	memory@80000000 {
 +		device_type = "memory";
 +		reg = <0x80000000 0x80000000>;
++	};
++
++	smem@87d00000 {
++		compatible = "qcom,smem";
++		reg = <0x87d00000 0x100000>;
 +	};
 +
 +	reserved-memory {
@@ -160,7 +165,7 @@ new file mode 100644
 index 0000000000..9be7624a7a
 --- /dev/null
 +++ b/board/qualcomm/gkiw-msm8909/gkiw-msm8909.c
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,438 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * gki_world development second stage for the Archos 50f Helium (MSM8909).
@@ -173,6 +178,8 @@ index 0000000000..9be7624a7a
 +#include <g_dnl.h>
 +#include <gkiw.h>
 +#include <fastboot.h>
++#include <soc/qcom/smem.h>
++#include "../../../arch/arm/mach-snapdragon/rampart.h"
 +#include <init.h>
 +#include <lmb.h>
 +#include <log.h>
@@ -334,17 +341,109 @@ index 0000000000..9be7624a7a
 +	return 0;
 +}
 +
++struct gkiw_ddr_bank {
++	phys_addr_t start;
++	phys_size_t size;
++};
++
++static struct gkiw_ddr_bank gkiw_ddr_banks[CONFIG_NR_DRAM_BANKS]
++	__attribute__((section(".data")));
++static int gkiw_ddr_banks_count __attribute__((section(".data")));
++
++#define rampart_entry(v, e, field) \
++	(v == 0 ? ((struct ram_partition_entry_v0 *)(e))->field : \
++	 (v == 1 ? ((struct ram_partition_entry_v1 *)(e))->field : \
++	  ((struct ram_partition_entry_v3 *)(e))->field))
++
++/*
++ * Parse the real DRAM layout from the SMEM RAM partition table written by
++ * the first stage.  The table has separate entries for the modem, TZ and
++ * other processors; only SDRAM/SYS_MEMORY entries are Linux-usable.
++ */
 +int dram_init(void)
 +{
-+	gd->ram_base = GKIW_DRAM_BASE;
-+	gd->ram_size = GKIW_PSTORE_ADDR - GKIW_DRAM_BASE;
++	struct usable_ram_partition_table_header *hdr;
++	phys_addr_t ram_end = 0;
++	void *entry;
++	u32 version, entry_size;
++	size_t size;
++	int i, j = 0;
++
++	if (qcom_smem_init())
++		goto fallback;
++
++	hdr = qcom_smem_get(QCOM_SMEM_HOST_ANY,
++			    SMEM_USABLE_RAM_PARTITION_TABLE, &size);
++	if (!hdr)
++		goto fallback;
++
++	version = hdr->version;
++	switch (version) {
++	case 0:
++		entry_size = sizeof(struct ram_partition_entry_v0);
++		entry = ((struct usable_ram_partition_table_v0 *)hdr)->entries;
++		break;
++	case 1:
++		entry_size = sizeof(struct ram_partition_entry_v1);
++		entry = ((struct usable_ram_partition_table_v1 *)hdr)->entries;
++		break;
++	default:
++		entry_size = sizeof(struct ram_partition_entry_v3);
++		entry = ((struct usable_ram_partition_table_v3 *)hdr)->entries;
++		break;
++	}
++
++	for (i = 0; i < hdr->num_partitions && j < CONFIG_NR_DRAM_BANKS;
++	     i++, entry += entry_size) {
++		u64 start = rampart_entry(version, entry, start_address);
++		u64 len = (version > 1) ?
++			((struct ram_partition_entry_v3 *)entry)->available_length :
++			rampart_entry(version, entry, length);
++
++		if (rampart_entry(version, entry, partition_category) !=
++		    RAM_PARTITION_SDRAM)
++			continue;
++		if (rampart_entry(version, entry, partition_type) !=
++		    RAM_PARTITION_SYS_MEMORY)
++			continue;
++		if (!start && !len)
++			break;
++		if (!len)
++			continue;
++
++		gkiw_ddr_banks[j].start = start;
++		gkiw_ddr_banks[j].size = len;
++		if (start + len > ram_end)
++			ram_end = start + len;
++		j++;
++	}
++
++	if (!j)
++		goto fallback;
++
++	gkiw_ddr_banks_count = j;
++	gd->ram_base = gkiw_ddr_banks[0].start;
++	gd->ram_size = ram_end - gd->ram_base;
++	return 0;
++
++fallback:
++	gkiw_ddr_banks[0].start = GKIW_DRAM_BASE;
++	gkiw_ddr_banks[0].size = GKIW_PSTORE_ADDR - GKIW_DRAM_BASE;
++	gkiw_ddr_banks_count = 1;
++	gd->ram_base = gkiw_ddr_banks[0].start;
++	gd->ram_size = gkiw_ddr_banks[0].size;
 +	return 0;
 +}
 +
 +int dram_init_banksize(void)
 +{
-+	gd->dram[0].start = GKIW_DRAM_BASE;
-+	gd->dram[0].size = GKIW_PSTORE_ADDR - GKIW_DRAM_BASE;
++	int i;
++
++	for (i = 0; i < gkiw_ddr_banks_count; i++) {
++		gd->dram[i].start = gkiw_ddr_banks[i].start;
++		gd->dram[i].size = gkiw_ddr_banks[i].size;
++	}
++
 +	return 0;
 +}
 +
@@ -427,6 +526,11 @@ index 0000000000..9be7624a7a
 + * pings it, so a hung kernel still gets a warm reset.
 + * PON base 0x800 on PMIC USID 0.
 + */
++/* Called before hang(); the board has no extra state to save. */
++void gkiw_board_hang(void)
++{
++}
++
 +void gkiw_board_preboot(void)
 +{
 +	struct udevice *bus;
@@ -505,7 +609,7 @@ new file mode 100644
 index 0000000000..e0a1b9ced9
 --- /dev/null
 +++ b/board/qualcomm/gkiw-msm8909/gkiw-msm8909.env
-@@ -0,0 +1,11 @@
+@@ -0,0 +1,10 @@
 +stdin=serial
 +stdout=serial
 +stderr=serial
@@ -516,7 +620,6 @@ index 0000000000..e0a1b9ced9
 +
 +fastbootcmd=echo "Fastboot Mode"; fastboot usb 0
 +serial#=ac50fhe
-+
 diff --git a/configs/gkiw-msm8909_defconfig b/configs/gkiw-msm8909_defconfig
 new file mode 100644
 index 0000000000..46666dc3e3

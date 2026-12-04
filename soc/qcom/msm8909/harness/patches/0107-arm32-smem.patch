@@ -1,0 +1,39 @@
+diff --git a/drivers/soc/qcom/Kconfig b/drivers/soc/qcom/Kconfig
+index cdd9e30f43e..503fdc1f47c 100644
+--- a/drivers/soc/qcom/Kconfig
++++ b/drivers/soc/qcom/Kconfig
+@@ -4,7 +4,7 @@
+ #
+ menuconfig SOC_QCOM
+ 	bool "Qualcomm SOC drivers support"
+-	depends on ARM64
++	depends on ARM64 || ARM
+ 	help
+ 	  Say Y here if you want to enable Qualcomm SOC drivers support.
+ 
+diff --git a/drivers/soc/qcom/smem.c b/drivers/soc/qcom/smem.c
+index e20523e2cec..83b2e50a32f 100644
+--- a/drivers/soc/qcom/smem.c
++++ b/drivers/soc/qcom/smem.c
+@@ -973,8 +973,10 @@ static int qcom_smem_map_toc(struct qcom_smem *smem, struct smem_region *region)
+ 	if (!region->virt_base || !smem->ptable)
+ 		return -ENOMEM;
+ 
++#ifdef CONFIG_ARM64
+ 	if (dcache_status())
+ 		mmu_map_region(region->aux_base, region->size, false);
++#endif
+ 
+ 	return 0;
+ }
+@@ -1029,8 +1031,10 @@ int qcom_smem_init(void)
+ 	int ret;
+ 	int i;
+ 
++#ifdef CONFIG_ARM64
+ 	if (dcache_status() && smem)
+ 		mmu_map_region(smem->regions[0].aux_base, smem->regions[0].size, false);
++#endif
+ 
+ 	if (smem)
+ 		return 0;
