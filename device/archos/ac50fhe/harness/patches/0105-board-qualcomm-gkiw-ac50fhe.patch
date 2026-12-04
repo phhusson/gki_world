@@ -36,7 +36,7 @@ index 0000000000..0617408797
 +
 +	memory@80000000 {
 +		device_type = "memory";
-+		reg = <0x80000000 0x80000000>;
++		reg = <0x80000000 0x40000000>;
 +	};
 +
 +	smem@87d00000 {
@@ -165,7 +165,7 @@ new file mode 100644
 index 0000000000..9be7624a7a
 --- /dev/null
 +++ b/board/qualcomm/gkiw-msm8909/gkiw-msm8909.c
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,437 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * gki_world development second stage for the Archos 50f Helium (MSM8909).
@@ -422,16 +422,15 @@ index 0000000000..9be7624a7a
 +		goto fallback;
 +
 +	gkiw_ddr_banks_count = j;
-+	gd->ram_base = gkiw_ddr_banks[0].start;
-+	gd->ram_size = ram_end - gd->ram_base;
++	printf("gkiw: DRAM %d bank(s), %#llx..%#llx\n", j,
++	       (u64)gkiw_ddr_banks[0].start, (u64)ram_end);
++
 +	return 0;
 +
 +fallback:
 +	gkiw_ddr_banks[0].start = GKIW_DRAM_BASE;
 +	gkiw_ddr_banks[0].size = GKIW_PSTORE_ADDR - GKIW_DRAM_BASE;
 +	gkiw_ddr_banks_count = 1;
-+	gd->ram_base = gkiw_ddr_banks[0].start;
-+	gd->ram_size = gkiw_ddr_banks[0].size;
 +	return 0;
 +}
 +
