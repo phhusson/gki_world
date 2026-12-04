@@ -1,0 +1,218 @@
+--- a/board/samsung/exynos-mobile/exynos-mobile.c
++++ b/board/samsung/exynos-mobile/exynos-mobile.c
+@@ -20,6 +20,7 @@
+ #include <errno.h>
+ #include <fastboot.h>
+ #include <fdtdec.h>
++#include <gkiw.h>
+ #include <init.h>
+ #include <linux/delay.h>
+ #include <linux/libfdt.h>
+@@ -920,6 +921,164 @@
+ 	printf("gkiw: cc status1 rd %d val %02x\n", ret2, buf[0]);
+ }
+ 
++/*
++ * MAX17042-compatible fuel gauge.
++ *
++ * The gauge shares the CMGP3 I2C bus with the MUIC, so the bus is already up
++ * by the time these run.  The current register is signed and the sign is the
++ * charge direction: that is what a fastboot session needs to tell whether the
++ * phone is gaining or losing energy on the cable.
++ */
++#define EXYNOS_FUEL_GAUGE_ADDR		0x36
++#define EXYNOS_FUEL_GAUGE_VCELL		0x09
++#define EXYNOS_FUEL_GAUGE_CURRENT	0x0a
++#define EXYNOS_HSI2C_IPCLK		200000000
++
++static int exynos_fuel_gauge_read(u8 reg, u16 *val)
++{
++	u8 buf[2];
++	int ret;
++
++	ret = exynos_hsi2c_read_reg(EXYNOS_FUEL_GAUGE_ADDR, reg, buf, 2,
++				    EXYNOS_HSI2C_IPCLK);
++	if (ret)
++		return ret;
++
++	/*
++	 * The MAX77705 fuel gauge returns the low byte first, as Samsung's
++	 * max77705_fuelgauge.c reads it: (data[1] << 8) | data[0].
++	 */
++	*val = (buf[1] << 8) | buf[0];
++	return 0;
++}
++
++int gkiw_board_battery_uv(int *uv)
++{
++	u16 raw;
++	int ret;
++
++	ret = exynos_fuel_gauge_read(EXYNOS_FUEL_GAUGE_VCELL, &raw);
++	if (ret)
++		return ret;
++
++	/*
++	 * 78.125 uV per LSB; the four lowest bits of VCELL are unused, so
++	 * the register is already shifted.  Same conversion as
++	 * MAX17042_VOLTAGE_LSB() in the mainline driver.
++	 */
++	*uv = (int)(((u32)raw * 625) / 8);
++	return 0;
++}
++
++int gkiw_board_battery_current(int *ua)
++{
++	u16 raw;
++	int ret;
++
++	ret = exynos_fuel_gauge_read(EXYNOS_FUEL_GAUGE_CURRENT, &raw);
++	if (ret)
++		return ret;
++
++	/*
++	 * Signed 16-bit value in 1.5625 mV across the sense resistor.  With
++	 * the board's 10 mOhm resistor that is 156.25 uA per LSB; only the
++	 * sign is independent of that value.
++	 */
++	*ua = (int)(((s32)(s16)raw * 15625) / 100);
++	return 0;
++}
++
++/*
++ * Fastboot getvar battery interface, called through the weak
++ * gkiw_fastboot_battery() hook in drivers/fastboot/fb_getvar.c.
++ */
++int gkiw_fastboot_battery(const char *name, char *value, int len)
++{
++	int uv, ua, ret;
++
++	if (!strcmp(name, "battery-voltage")) {
++		ret = gkiw_board_battery_uv(&uv);
++		if (ret)
++			return ret;
++		snprintf(value, len, "%d", (uv + 500) / 1000);
++		return 0;
++	}
++
++	if (!strcmp(name, "charger-online")) {
++		u8 vbus = 0;
++
++		ret = exynos_hsi2c_read_reg(0x25, 0x06, &vbus, 1,
++					    EXYNOS_HSI2C_IPCLK);
++		if (ret)
++			return ret;
++		/* USBC_STATUS1[7:4] is the VBUS ADC range, 0 = under 3.8 V. */
++		snprintf(value, len, "%d", ((vbus >> 4) & 0xf) != 0);
++		return 0;
++	}
++
++	if (strcmp(name, "battery-current") &&
++	    strcmp(name, "battery-status") &&
++	    strcmp(name, "battery-current-sign"))
++		return -ENOENT;
++
++	ret = gkiw_board_battery_current(&ua);
++	if (ret)
++		return ret;
++
++	if (!strcmp(name, "battery-current"))
++		snprintf(value, len, "%d", ua);
++	else if (!strcmp(name, "battery-current-sign"))
++		snprintf(value, len, "%d", ua >= 0 ? 1 : -1);
++	else
++		snprintf(value, len, "%s",
++			 ua > 0 ? "Charging" : ua < 0 ? "Discharging" : "Idle");
++
++	return 0;
++}
++
++/*
++ * Blank the panel once fastboot is ready.
++ *
++ * S-Boot leaves its boot logo on the framebuffer and the decon keeps
++ * scanning it out for the whole session.  On this AMOLED panel a lit pixel is
++ * the largest load the loader still controls, and a phone on a USB port has
++ * to charge from it, so turn the frame black.  Later console output still
++ * draws over the black when it has something to say.
++ */
++static void exynos_display_blank(void)
++{
++	const void *fdt = gd->fdt_blob;
++	fdt_addr_t base;
++	fdt_size_t size;
++	u32 height, stride, *fb, y;
++	int node, parent;
++
++	if (!fdt)
++		return;
++
++	node = fdt_node_offset_by_compatible(fdt, -1, "simple-framebuffer");
++	if (node < 0)
++		return;
++
++	parent = fdt_parent_offset(fdt, node);
++	base = fdtdec_get_addr_size_auto_parent(fdt, parent, node, "reg", 0,
++						&size, false);
++	height = fdtdec_get_int(fdt, node, "height", 0);
++	stride = fdtdec_get_int(fdt, node, "stride", 0);
++	if (base == FDT_ADDR_T_NONE || !height || !stride ||
++	    stride % sizeof(*fb))
++		return;
++	if ((u64)stride * height > size)
++		return;
++
++	fb = (u32 *)(uintptr_t)base;
++	for (y = 0; y < height; y++)
++		memset(&fb[(u64)y * stride / sizeof(*fb)], 0, stride);
++
++	flush_dcache_range((ulong)base, (ulong)base + (u64)stride * height);
++	exynos_decon_trigger(fdt);
++}
++
+ /* Fastboot calls this around each step of bringing the gadget up. */
+ void gkiw_usb_stage(int stage)
+ {
+@@ -935,6 +1094,9 @@
+ 		printf("gkiw: phy soft reset released\n");
+ 	}
+ 
++	if (stage == 5)
++		exynos_display_blank();
++
+ 	/* Print the controller state at each step of bringing the gadget up. */
+ 	printf("gkiw: usb stage %d gctl %08x dctl %08x dsts %08x phycfg %08x\n",
+ 	       stage, readl(dwc3 + 0xc110), readl(dwc3 + 0xc704),
+@@ -958,7 +1120,7 @@
+  */
+ #define EXYNOS_BOOT_MODE_REG		0x1586080c
+ #define EXYNOS_BOOT_MODE_DOWNLOAD	0x12345671
+-#define EXYNOS_DLMODE_BOOT_MS		60000
++#define EXYNOS_DLMODE_BOOT_MS		120000
+ #define EXYNOS_DLMODE_IDLE_MS		120000
+ #define EXYNOS_DLMODE_SHOW_MS		20000
+ 
+@@ -1229,6 +1391,23 @@
+ 	exynos_usb_clocks();
+ 	exynos_muic_usb_ap();
+ 
++	{
++		u16 vraw = 0, iraw = 0;
++		int uv, ua;
++		int vret = gkiw_board_battery_uv(&uv);
++		int iret = gkiw_board_battery_current(&ua);
++
++		exynos_fuel_gauge_read(EXYNOS_FUEL_GAUGE_VCELL, &vraw);
++		exynos_fuel_gauge_read(EXYNOS_FUEL_GAUGE_CURRENT, &iraw);
++
++		if (!vret && !iret)
++			printf("gkiw: battery %d mV, current %d uA (raw %04x %04x)\n",
++			       (uv + 500) / 1000, ua, vraw, iraw);
++		else
++			printf("gkiw: battery read failed (%d, %d)\n",
++			       vret, iret);
++	}
++
+ 	ret = exynos_blk_env_setup();
+ 	/*
+ 	 * The dev second stage has no storage of its own.  A missing block

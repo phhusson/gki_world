@@ -1,0 +1,46 @@
+--- a/cmd/gkiw.c
++++ b/cmd/gkiw.c
+@@ -302,9 +302,15 @@
+ 	return -ENOSYS;
+ }
+ 
++/* Board hook: read the battery current in microamps, signed. */
++int __weak gkiw_board_battery_current(int *ua)
++{
++	return -ENOSYS;
++}
++
+ static int gkiw_do_battery(int argc, char *const argv[])
+ {
+-	int uv;
++	int uv, ua;
+ 	int ret;
+ 
+ 	if (argc != 1)
+@@ -316,7 +322,12 @@
+ 		return CMD_RET_FAILURE;
+ 	}
+ 
+-	printf("gkiw: battery %d mV\n", (uv + 500) / 1000);
++	printf("gkiw: battery %d mV", (uv + 500) / 1000);
++	if (!gkiw_board_battery_current(&ua))
++		printf(", current %s%d uA (%s)", ua < 0 ? "-" : "",
++		       ua < 0 ? -ua : ua,
++		       ua < 0 ? "discharging" : ua > 0 ? "charging" : "idle");
++	printf("\n");
+ 
+ 	return 0;
+ }
+--- a/include/gkiw.h
++++ b/include/gkiw.h
+@@ -21,4 +21,10 @@
+ /* Board hook: read the battery voltage in microvolts.  Returns 0 on success. */
+ int gkiw_board_battery_uv(int *uv);
+ 
++/*
++ * Board hook: read the battery current in microamps, signed.  Positive is
++ * charging, negative is discharging.  Returns 0 on success.
++ */
++int gkiw_board_battery_current(int *ua);
++
+ #endif /* __GKIW_H */
