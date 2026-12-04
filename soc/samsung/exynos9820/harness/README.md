@@ -277,7 +277,7 @@ response.
   framebuffer and triggers the DECON, so a synchronous abort leaves ESR, ELR
   and the register dump on the panel.
 - `0x1586080c = 0x12345671` asks S-Boot for Odin mode on the next reset.  A
-  cyclic watchdog uses it for the 60 s no-fastboot timeout, panics (20 s) and
+  cyclic watchdog uses it for the 120 s no-fastboot timeout, panics (20 s) and
   hangs (20 s), which keeps the flash/test loop usable without a UART.
 
 ### USB attach
@@ -285,7 +285,7 @@ response.
 Status: working deterministically; fastboot comes up 20-30 s after the
 loader starts, with no replug and either cable orientation.
 
-Three things had to be fixed, and all three were recovered from S-Boot's
+Four things had to be fixed, and all four were recovered from S-Boot's
 own binary (`sdb.bin`, AArch64, linked near `0x02000000`):
 
 - **PHY reset ordering.** S-Boot asserts `GUSB2PHYCFG.PHYSOFTRST`
@@ -302,6 +302,12 @@ own binary (`sdb.bin`, AArch64, linked near `0x02000000`):
   `request ... was not queued to ep1in-bulk` flood, which also overwrote
   the 128 KiB RAM log.  The clone is gone and the `dev_err` is demoted to
   debug (0022), so the log survives.
+- **MUIC data-switch latch.**  The data switch can still be closed where
+  S-Boot left it, so the host keeps the previous Odin enumeration: D+
+  never visibly drops and it sees no connect event.  At fastboot stage 5
+  the board opens the switch (`CONTROL1 = 0x3f`) for 100 ms and routes it
+  back to the AP (`0x09`).  That is the electrical equivalent of a
+  replug and only touches D+/D-, so VBUS and charging are unaffected.
 
 The clocks are healthy and explicitly enabled: `bus_early` 133.333 MHz,
 DWC3 `ref` 66.666 MHz, PHY 133.333 MHz, PHY `ref` 26.000 MHz.
@@ -318,6 +324,6 @@ gkiw: usb stage 3 ... dctl 80000000
 Note that `CC_STATUS1` stays at `NO_DETERMINATION` even when USB works:
 the Type-C/CC block is not on the USB 2.0 device path, which is what the
 S10+ port's notes say as well.  Forcing a CC re-detect in software
-(`CCCTRL2 = 0x84`, clear, plus a `CCDetEn` toggle) changed nothing, so the
-earlier replug requirement was a symptom of the PHY reset ordering, not
-of CC.
+(`CCCTRL2 = 0x84`, clear, plus a `CCDetEn` toggle) changed nothing: the
+replug requirement came from the PHY reset ordering and the latched data
+switch, not from CC.

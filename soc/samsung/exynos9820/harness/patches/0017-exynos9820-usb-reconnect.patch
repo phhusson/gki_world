@@ -1,0 +1,41 @@
+--- a/board/samsung/exynos-mobile/exynos-mobile.c
++++ b/board/samsung/exynos-mobile/exynos-mobile.c
+@@ -578,6 +578,11 @@
+ #define EXYNOS_USI_OPTION_CLKREQ_ON	(1u << 1)
+ #define EXYNOS_USI_OPTION_CLKSTOP_ON	(1u << 2)
+ 
++/* MUIC CONTROL1: route both data-line halves to the AP (COM_USB) or open. */
++#define EXYNOS_MUIC_CTRL1		0x06
++#define EXYNOS_MUIC_CTRL1_COM_OPEN	0x3f
++#define EXYNOS_MUIC_CTRL1_COM_USB	0x09
++
+ #define EXYNOS_HSI2C_BASE		0x15d60000
+ #define HSI2C_CTL			0x00
+ #define HSI2C_FIFO_CTL			0x04
+@@ -1094,8 +1099,25 @@
+ 		printf("gkiw: phy soft reset released\n");
+ 	}
+ 
+-	if (stage == 5)
++	if (stage == 5) {
++		/*
++		 * The host can still be holding the enumeration from S-Boot:
++		 * the D+ pull-up did not visibly drop across the reset, so it
++		 * sees no connect event and waits for a cable replug.  Opening
++		 * and closing the MUIC data switch gives it that disconnect,
++		 * now that the gadget is running and the pull-up is on.  This
++		 * only touches D+/D-, so VBUS and charging are unaffected.
++		 */
++		exynos_muic_op(EXYNOS_MUIC_CTRL1, EXYNOS_MUIC_CTRL1_COM_OPEN,
++			       EXYNOS_HSI2C_IPCLK);
++		mdelay(100);
++		exynos_muic_op(EXYNOS_MUIC_CTRL1, EXYNOS_MUIC_CTRL1_COM_USB,
++			       EXYNOS_HSI2C_IPCLK);
++		mdelay(100);
++		printf("gkiw: usb data switch reconnected\n");
++
+ 		exynos_display_blank();
++	}
+ 
+ 	/* Print the controller state at each step of bringing the gadget up. */
+ 	printf("gkiw: usb stage %d gctl %08x dctl %08x dsts %08x phycfg %08x\n",
