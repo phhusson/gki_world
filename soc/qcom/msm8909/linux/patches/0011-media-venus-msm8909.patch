@@ -1,8 +1,8 @@
 diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
-index abf959b8f..e3d52083b 100644
+index abf959b8f..f8776fe31 100644
 --- a/drivers/media/platform/qcom/venus/core.c
 +++ b/drivers/media/platform/qcom/venus/core.c
-@@ -702,6 +702,37 @@ static const struct reg_val msm8996_reg_preset[] = {
+@@ -702,6 +702,46 @@ static const struct reg_val msm8996_reg_preset[] = {
  	{ 0x8001C, 0x00001556 },
  };
  
@@ -32,6 +32,15 @@ index abf959b8f..e3d52083b 100644
 +	.vmem_size = 0,
 +	.vmem_addr = 0,
 +	.dma_mask = 0xddc00000 - 1,
++	/*
++	 * Content-protection VA ranges from the stock msm8909 iommu-domains:
++	 * cp_size is the start of the non-secure pool (an address, not a
++	 * size), the non-pixel pool starts at 0x1000000.
++	 */
++	.cp_start = 0,
++	.cp_size = 0x5dc00000,
++	.cp_nonpixel_start = 0x1000000,
++	.cp_nonpixel_size = 0x24800000,
 +	.fwname = "qcom/venus-1.8/venus.mbn",
 +	.dec_nodename = "video-decoder",
 +	.enc_nodename = "video-encoder",
@@ -40,7 +49,7 @@ index abf959b8f..e3d52083b 100644
  static const struct venus_resources msm8996_res = {
  	.freq_tbl = msm8996_freq_table,
  	.freq_tbl_size = ARRAY_SIZE(msm8996_freq_table),
-@@ -1121,6 +1152,7 @@ static const struct venus_resources qcm2290_res = {
+@@ -1121,6 +1161,7 @@ static const struct venus_resources qcm2290_res = {
  
  static const struct of_device_id venus_dt_match[] = {
  	{ .compatible = "qcom,msm8916-venus", .data = &msm8916_res, },
@@ -49,7 +58,7 @@ index abf959b8f..e3d52083b 100644
  	{ .compatible = "qcom,msm8998-venus", .data = &msm8998_res, },
  	{ .compatible = "qcom,qcm2290-venus", .data = &qcm2290_res, },
 diff --git a/drivers/media/platform/qcom/venus/firmware.c b/drivers/media/platform/qcom/venus/firmware.c
-index af0ac40be..5b3b2b330 100644
+index af0ac40be..a7b7d548b 100644
 --- a/drivers/media/platform/qcom/venus/firmware.c
 +++ b/drivers/media/platform/qcom/venus/firmware.c
 @@ -3,6 +3,7 @@
@@ -116,7 +125,7 @@ index af0ac40be..5b3b2b330 100644
  		ret = qcom_scm_set_remote_state(resume, 0);
  		if (resume && ret == -EINVAL)
  			ret = 0;
-@@ -79,6 +113,57 @@ int venus_set_hw_state(struct venus_core *core, bool resume)
+@@ -79,6 +113,64 @@ int venus_set_hw_state(struct venus_core *core, bool resume)
  	return 0;
  }
  
@@ -161,8 +170,15 @@ index af0ac40be..5b3b2b330 100644
 +	if (ret)
 +		return ret;
 +
-+	/* apps_iommu secure-id 0x11, Venus secure context banks 0x13..0x16 */
-+	for (i = 0x13; i <= 0x16; i++) {
++	/*
++	 * The secure page-table init resets the SMMU global configuration,
++	 * so the non-secure Venus context (bank 5) has to be restored after
++	 * it, not just when qcom_iommu attaches the device earlier.  Then
++	 * restore the four Venus secure contexts (0x13..0x16).
++	 */
++	for (i = 5; i <= 0x16; i++) {
++		if (i > 5 && i < 0x13)
++			continue;
 +		ret = qcom_scm_restore_sec_cfg(0x11, i);
 +		if (ret)
 +			return ret;
@@ -174,7 +190,7 @@ index af0ac40be..5b3b2b330 100644
  static int venus_load_fw(struct venus_core *core, const char *fwname,
  			 phys_addr_t *mem_phys, size_t *mem_size)
  {
-@@ -132,10 +217,10 @@ static int venus_load_fw(struct venus_core *core, const char *fwname,
+@@ -132,10 +224,10 @@ static int venus_load_fw(struct venus_core *core, const char *fwname,
  		goto err_release_fw;
  	}
  
@@ -187,7 +203,7 @@ index af0ac40be..5b3b2b330 100644
  		ret = qcom_mdt_load_no_init(dev, mdt, fwname, mem_va,
  					    *mem_phys, *mem_size, NULL);
  
-@@ -244,10 +329,16 @@ int venus_boot(struct venus_core *core)
+@@ -244,10 +336,16 @@ int venus_boot(struct venus_core *core)
  	core->fw.mem_size = mem_size;
  	core->fw.mem_phys = mem_phys;
  

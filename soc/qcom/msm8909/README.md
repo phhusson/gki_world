@@ -232,10 +232,33 @@ Linux on this boot chain:
   every context bank after the hang, i.e. the video-core SIDs are
   unmatched rather than faulting in CB5.
 
-The next step is therefore to program the SMR/S2CR table for
-`0x800/0x807/0x808/0x811 -> CB5` (and `0xc00 -> CB4` for MDP) in the second
-stage, before the kernel boots, or to find a TZ SCM call that installs NS
-stream mappings.  The MDP3 has exactly the same gap (its DT keeps the IOMMU
+The TZ SMC handler table in this `tz.mbn` was extracted and checked: it has
+**no handler that writes SMR/S2CR**.  The relevant entries are:
+
+* `tzbsp_sec_cfg_restore` (SCM_MP cmd 2) only handles the secure Venus
+  contexts `0x12..0x15`; context bank 5 is a no-op (the stock kernel's
+  `restore_sec_cfg(0x11, 5)` therefore does nothing in TZ);
+* `tzbsp_smmu_set_pt_mem` only installs the secure page-table buffer;
+* `tzbsp_vmidmt_set_memtype` is a stub returning `-3`.
+
+So the NS SID table is not installable through any SCM call exposed by this
+TZ.  It is either static in TZ or programmed by the pre-TZ boot chain
+(SBL1); a QSEECom app/service would be needed for any other path, and none
+is present in this ROM's TZ or system images.  This also explains why
+`iommu.passthrough=1` does not help: unmatched SIDs still terminate.
+
+The CP/VA-range call was also implemented and tested
+(`qcom_scm_mem_protect_video_var(0, 0x5dc00000, 0x1000000, 0x24800000)`,
+matching the stock `venus_ns`/`venus_sec_non_pixel` pools).  A custom
+stateful client that queues per-frame bitstream buffers **and pre-queues
+all 18 capture buffers** (bypassing ffmpeg's source-change/G_FMT path)
+still gets 0 frames: the firmware never consumes the first output buffer.
+The capture-buffer deadlock and the VA ranges are therefore ruled out.
+
+The next step is either to find the QSEECom call/app that installs the NS
+stream mappings (if this TZ has one) or to have the pre-TZ stage program
+`0x800/0x807/0x808/0x811 -> CB5` (and `0xc00 -> CB4` for MDP).  Linux cannot
+do it.  The MDP3 has exactly the same gap (its DT keeps the IOMMU
 disconnected and uses physical DMA).
 
 ## Camera (CAMSS)
