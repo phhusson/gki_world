@@ -1,5 +1,5 @@
 diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
-index abf959b8f..f8776fe31 100644
+index abf959b8f..94890a611 100644
 --- a/drivers/media/platform/qcom/venus/core.c
 +++ b/drivers/media/platform/qcom/venus/core.c
 @@ -702,6 +702,46 @@ static const struct reg_val msm8996_reg_preset[] = {
@@ -22,8 +22,8 @@ index abf959b8f..f8776fe31 100644
 +	.freq_tbl_size = ARRAY_SIZE(msm8909_freq_table),
 +	.reg_tbl = msm8909_reg_preset,
 +	.reg_tbl_size = ARRAY_SIZE(msm8909_reg_preset),
-+	.clks = { "core", "core0", "iface", "bus", },
-+	.clks_num = 4,
++	.clks = { "core", "core0", "iface", "bus", "tbu" },
++	.clks_num = 5,
 +	.vcodec_pmdomains = (const char *[]) { "venus", "vcodec0" },
 +	.vcodec_pmdomains_num = 2,
 +	.max_load = 244800, /* 1080p@30 */
@@ -57,8 +57,21 @@ index abf959b8f..f8776fe31 100644
  	{ .compatible = "qcom,msm8996-venus", .data = &msm8996_res, },
  	{ .compatible = "qcom,msm8998-venus", .data = &msm8998_res, },
  	{ .compatible = "qcom,qcm2290-venus", .data = &qcm2290_res, },
+diff --git a/drivers/media/platform/qcom/venus/core.h b/drivers/media/platform/qcom/venus/core.h
+index 7506f5d0f..69840c472 100644
+--- a/drivers/media/platform/qcom/venus/core.h
++++ b/drivers/media/platform/qcom/venus/core.h
+@@ -23,7 +23,7 @@
+ #define VDBGH	"VenusHigh: "
+ #define VDBGFW	"VenusFW  : "
+ 
+-#define VIDC_CLKS_NUM_MAX		4
++#define VIDC_CLKS_NUM_MAX		5
+ #define VIDC_VCODEC_CLKS_NUM_MAX	2
+ #define VIDC_RESETS_NUM_MAX		2
+ #define VIDC_MAX_HIER_CODING_LAYER 6
 diff --git a/drivers/media/platform/qcom/venus/firmware.c b/drivers/media/platform/qcom/venus/firmware.c
-index af0ac40be..a7b7d548b 100644
+index af0ac40be..e03a7c86f 100644
 --- a/drivers/media/platform/qcom/venus/firmware.c
 +++ b/drivers/media/platform/qcom/venus/firmware.c
 @@ -3,6 +3,7 @@
@@ -203,7 +216,7 @@ index af0ac40be..a7b7d548b 100644
  		ret = qcom_mdt_load_no_init(dev, mdt, fwname, mem_va,
  					    *mem_phys, *mem_size, NULL);
  
-@@ -244,10 +336,16 @@ int venus_boot(struct venus_core *core)
+@@ -244,14 +336,22 @@ int venus_boot(struct venus_core *core)
  	core->fw.mem_size = mem_size;
  	core->fw.mem_phys = mem_phys;
  
@@ -222,8 +235,26 @@ index af0ac40be..a7b7d548b 100644
  
  	if (ret)
  		return ret;
+ 
++	if (core->use_tz)
++
+ 	if (core->use_tz && res->cp_size) {
+ 		/*
+ 		 * Clues for porting using downstream data:
+diff --git a/drivers/media/platform/qcom/venus/hfi_msgs.c b/drivers/media/platform/qcom/venus/hfi_msgs.c
+index 47b99d5b5..6f047c8ac 100644
+--- a/drivers/media/platform/qcom/venus/hfi_msgs.c
++++ b/drivers/media/platform/qcom/venus/hfi_msgs.c
+@@ -209,6 +209,7 @@ event_session_error(struct venus_core *core, struct venus_inst *inst,
+ 	case HFI_ERR_SESSION_UNSUPPORT_BUFFERTYPE:
+ 	case HFI_ERR_SESSION_UNSUPPORTED_SETTING:
+ 	case HFI_ERR_SESSION_UPSCALE_NOT_SUPPORTED:
++	case HFI_ERR_SESSION_INCORRECT_STATE_OPERATION:
+ 		inst->error = HFI_ERR_NONE;
+ 		break;
+ 	default:
 diff --git a/drivers/media/platform/qcom/venus/pm_helpers.c b/drivers/media/platform/qcom/venus/pm_helpers.c
-index f0269524a..8d0cb4910 100644
+index f0269524a..b15d91953 100644
 --- a/drivers/media/platform/qcom/venus/pm_helpers.c
 +++ b/drivers/media/platform/qcom/venus/pm_helpers.c
 @@ -23,6 +23,8 @@
@@ -246,7 +277,7 @@ index f0269524a..8d0cb4910 100644
  	ret = devm_pm_opp_set_clkname(core->dev, "core");
  	if (ret)
  		return ret;
-@@ -318,13 +324,43 @@ static void core_put_v1(struct venus_core *core)
+@@ -318,13 +324,57 @@ static void core_put_v1(struct venus_core *core)
  
  static int core_power_v1(struct venus_core *core, int on)
  {
@@ -262,6 +293,9 @@ index f0269524a..8d0cb4910 100644
 +		 */
 +		if (pds) {
 +			for (i = 0; i < pds->num_pds; i++) {
++				if (i)
++					dev_pm_genpd_set_hwmode(pds->pd_devs[i],
++								false);
 +				ret = pm_runtime_resume_and_get(pds->pd_devs[i]);
 +				if (ret < 0) {
 +					while (i--)
@@ -281,7 +315,18 @@ index f0269524a..8d0cb4910 100644
 +			}
 +			return ret;
 +		}
++
++		/* Hand the hardware-triggered sub-domains back to HW. */
++		if (pds) {
++			for (i = 1; i < pds->num_pds; i++)
++				dev_pm_genpd_set_hwmode(pds->pd_devs[i], true);
++		}
 +	} else {
++		if (pds) {
++			for (i = pds->num_pds; i-- > 1; )
++				dev_pm_genpd_set_hwmode(pds->pd_devs[i], false);
++		}
++
  		core_clks_disable(core);
  
 +		if (pds) {
@@ -326,6 +371,7 @@ index fba07557a..977d3385b 100644
  	pm_runtime_use_autosuspend(dev);
  	pm_runtime_enable(dev);
 diff --git a/drivers/clk/qcom/gcc-msm8909.c b/drivers/clk/qcom/gcc-msm8909.c
+index cc36e81bc..f690833d2 100644
 --- a/drivers/clk/qcom/gcc-msm8909.c
 +++ b/drivers/clk/qcom/gcc-msm8909.c
 @@ -2473,7 +2509,12 @@ static struct gdsc venus_core0_gdsc = {
@@ -334,11 +380,11 @@ diff --git a/drivers/clk/qcom/gcc-msm8909.c b/drivers/clk/qcom/gcc-msm8909.c
  	},
 -	.flags = HW_CTRL,
 +	/*
-+	 * The mainline Venus V1 power path does not use the hardware trigger,
-+	 * and the core0 clock gates it.  Leaving the domain in HW_CTRL mode
-+	 * makes the clock come up stuck off, so keep it under software
-+	 * control (the stock vidc driver does the same while powering up).
++	 * The stock vidc driver powers the domain in SW mode, enables the
++	 * core0 clock, then hands the domain to the hardware trigger.  Use
++	 * HW_CTRL_TRIGGER so the clock can come up before the hand-off.
 +	 */
++	.flags = HW_CTRL_TRIGGER,
  	.pwrsts = PWRSTS_OFF_ON,
  };
  
