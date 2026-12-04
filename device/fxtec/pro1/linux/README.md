@@ -95,10 +95,12 @@ Blocked / next:
 - **WiFi**: `ath10k_snoc` now binds and the `wlfw` QMI client registers, but
   the WCN3990 boot ROM never announces QRTR service `0x45` (`wlfw`).  The
   WCN3990 rails and `rf_clk2_pin` are on and MSS/ADSP/SLPI are running.  The
-  remaining suspects are the `qcom,wcn3990-pmu` power sequencer (the driver is
-  a module and the Pro1 DT has no PMU node), a missing WCN3990 QRTR/GLINK
-  endpoint, or the disabled SMMU.  The QRTR service list currently has no
-  `wlfw` entry.
+  `anoc2` SMMU was enabled as a test: it probes and the board survives, but
+  the `wlfw` service is still absent (the GPU/camera SMMUs fail with `-110`,
+  so that build was reverted).  The remaining suspects are the
+  `qcom,wcn3990-pmu` power sequencer (the driver is a module and the Pro1 DT
+  has no PMU node) and a missing WCN3990 QRTR/GLINK endpoint.  The QRTR
+  service list currently has no `wlfw` entry.
 - **Microphone/audio**: the ADSP is now running and exposes the SLIMbus
   service; the WCD934x codec, SLIMbus controller and sound-card machine nodes
   are still missing.
