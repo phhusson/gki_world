@@ -1,0 +1,23 @@
+From 5f60718293a4b5c6d7e8f90a1b2c3d4e5f607182 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Fri, 4 Dec 2026 12:55:00 +0100
+Subject: [PATCH] gkiw: pet the fastboot watchdog while receiving image data
+
+The 20 s idle timeout is driven by fastboot commands, but a 27 MiB image is
+received as data after the download command.  Pet the watchdog for every
+received transfer so a slow or stuck host does not reset U-Boot halfway
+through the image.
+
+diff --git a/drivers/fastboot/fb_command.c b/drivers/fastboot/fb_command.c
+--- a/drivers/fastboot/fb_command.c
++++ b/drivers/fastboot/fb_command.c
+@@ -481,6 +481,9 @@
+ #define BYTES_PER_DOT	0x20000
+ 	u32 pre_dot_num, now_dot_num;
+ 
++	/* A long image transfer must not trip the fastboot idle timer. */
++	gkiw_board_fastboot_pet();
++
+ 	if (fastboot_data_len == 0 ||
+ 	    (fastboot_bytes_received + fastboot_data_len) >
+ 	    fastboot_bytes_expected) {

@@ -12,8 +12,12 @@ Implement the generic battery hooks on the F(x)tec Pro1:
 
 At boot, if USB is online and the pack is still discharging, reduce the
 PMI8998 WLED backlight step by step until the gauge reports charging
-current or the backlight is off.  This is the 500 mA-port case: the panel
-at full brightness draws more than the port can supply.
+current or the backlight is off.
+
+Before booting an OS, arm the PM8998 PON watchdog.  If Linux hangs before
+its watchdog driver probes, the PMIC resets the SoC and ABL reloads the
+second stage; if Linux probes it, the userspace owner only pets it while
+the host sends heartbeats.
 diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
 --- a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
 +++ b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
@@ -32,7 +36,7 @@ diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-ms
  
  DECLARE_GLOBAL_DATA_PTR;
  
-@@ -89,8 +93,124 @@
+@@ -89,8 +93,142 @@
  					   CONFIG_SYS_MALLOC_LEN + SZ_32M);
  }
  
@@ -101,6 +105,24 @@ diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-ms
 + * brightness.  If the gauge says the pack is still discharging, lower the
 + * WLED until the current turns positive (or the backlight is off).
 + */
++/*
++ * Arm the PM8998 PON watchdog before handing control to Linux.  If Linux
++ * hangs before its watchdog driver probes, the PON block resets the SoC and
++ * ABL reloads the second stage.  If Linux does probe it, the userspace
++ * watchdog only pets it while the host sends heartbeats.
++ */
++void gkiw_board_preboot(void)
++{
++	int seconds = CONFIG_GKIW_WDT_TIMEOUT_MS / 1000;
++	int ret;
++
++	ret = pmi8998_watchdog_arm(seconds);
++	if (ret)
++		printf("gkiw: PMIC watchdog arm failed (%d)\n", ret);
++	else
++		printf("gkiw: PMIC watchdog armed for %d s\n", seconds);
++}
++
 +static void gkiw_power_check(void)
 +{
 +	int uv, ua = 0, online, charging, current_ret, ret;

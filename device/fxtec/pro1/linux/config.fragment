@@ -30,3 +30,60 @@ CONFIG_PSTORE_PMSG=y
 CONFIG_PSTORE_FTRACE=y
 CONFIG_MAGIC_SYSRQ=y
 CONFIG_DEBUG_FS=y
+
+# PM8998 PON watchdog for the host-barked userspace owner.
+CONFIG_PM8916_WATCHDOG=y
+
+# UFS: the Pro1 root disk, and the way to rewrite the second stage from Linux.
+CONFIG_SCSI=y
+CONFIG_BLK_DEV_SD=y
+CONFIG_SCSI_UFSHCD=y
+CONFIG_SCSI_UFSHCD_PLATFORM=y
+CONFIG_SCSI_UFS_QCOM=y
+CONFIG_SCSI_UFS_BSG=y
+CONFIG_PHY_QCOM_QMP_UFS=y
+
+# USB3 PHY built in so the initramfs gadget does not defer waiting for a module.
+CONFIG_PHY_QCOM_QMP=y
+CONFIG_PHY_QCOM_QMP_USB=y
+
+# Diagnostic: the bootloader leaves the SMMUs active; skip the reset path.
+# CONFIG_ARM_SMMU is not set
+# CONFIG_QCOM_IOMMU is not set
+
+# Qualcomm PON MFD: it populates the PON children (pwrkey/resin/watchdog).
+# Without it the PM8916 watchdog device is never created and the PMIC
+# backstop U-Boot arms before the handoff resets a healthy Linux session.
+CONFIG_POWER_RESET_QCOM_PON=y
+
+# Pro1 peripherals on the stock I2C buses.
+CONFIG_TOUCHSCREEN_GOODIX=y
+CONFIG_PINCTRL_AW9523=y
+CONFIG_RFKILL=y
+CONFIG_NFC=y
+CONFIG_NFC_NCI=y
+CONFIG_NFC_NXP_NCI=y
+CONFIG_NFC_NXP_NCI_I2C=y
+
+# WCN3990 WiFi (ath10k SNOC).  Firmware lives in the initramfs at
+# /lib/firmware/ath10k/WCN3990/hw1.0/.
+CONFIG_CFG80211=y
+CONFIG_MAC80211=y
+CONFIG_ATH10K=y
+CONFIG_ATH10K_SNOC=y
+CONFIG_QCOM_RPROC_COMMON=y
+CONFIG_QCOM_QMI_HELPERS=y
+
+# Remoteproc cores for ADSP/MSS/SLPI (audio, modem, sensors and camera) and
+# to keep QCOM_RPROC_COMMON built in for ath10k SNOC.
+CONFIG_QCOM_Q6V5_COMMON=y
+CONFIG_QCOM_Q6V5_ADSP=y
+CONFIG_QCOM_Q6V5_MSS=y
+CONFIG_QCOM_Q6V5_PAS=y
+CONFIG_QCOM_Q6V5_WCSS=y
+
+# SMEM/GLINK/SMD transports used by the Q6V5 remoteprocs and WCN3990 QMI.
+CONFIG_MAILBOX=y
+CONFIG_QCOM_APCS_IPC=y
+CONFIG_RPMSG_QCOM_GLINK_SMEM=y
+CONFIG_RPMSG_QCOM_SMD=y

@@ -1,0 +1,23 @@
+From 2b8c1d4e6f7a8091b2c3d4e5f60718293a4b5c6d Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Thu, 3 Dec 2026 00:35:00 +0100
+Subject: [PATCH] usb: dwc3: quiet a stale request on fastboot teardown
+
+The fastboot gadget routinely tears down while a request is still queued.
+The controller then reports it as not queued, and dev_err() floods the
+second stage's 64 KiB console ring, overwriting the boot messages we need
+to diagnose a failed kernel handoff.  This is expected during teardown, so
+log it at debug level instead.
+
+diff --git a/drivers/usb/dwc3/gadget.c b/drivers/usb/dwc3/gadget.c
+--- a/drivers/usb/dwc3/gadget.c
++++ b/drivers/usb/dwc3/gadget.c
+@@ -1168,7 +1168,7 @@ static int dwc3_gadget_ep_queue(struct usb_ep *ep,
+ 			dwc3_stop_active_transfer(dwc, dep->number, true);
+ 			goto out1;
+ 		}
+-		dev_err(dwc->dev, "request %p was not queued to %s\n",
++		dev_dbg(dwc->dev, "request %p was not queued to %s\n",
+ 				request, ep->name);
+ 		ret = -EINVAL;
+ 		goto out0;

@@ -1,0 +1,33 @@
+From 60718293a4b5c6d7e8f90a1b2c3d4e5f60718293 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Fri, 4 Dec 2026 13:05:00 +0100
+Subject: [PATCH] gkiw: keep the AP watchdog alive from the fastboot tick
+
+The 20 s idle timer could fire before the host had even started a transfer,
+and the AP watchdog was only petted by complete fastboot commands.  Pet the
+AP watchdog on every poll-loop tick so it is a backstop for a stuck loop, and
+raise the clean-reset idle timeout to 60 s so a host has time to connect and
+start a download.  The data-transfer pet from the previous patch keeps a long
+download from counting as idle.
+
+diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
+--- a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
++++ b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
+@@ -50,7 +50,7 @@
+ #define QCOM_AP_WDT_MAX_TICKS		0xfffff
+ 
+ /* Reset U-Boot if the host stops talking to fastboot for this long. */
+-#define GKIW_FASTBOOT_IDLE_MS		20000
++#define GKIW_FASTBOOT_IDLE_MS		60000
+ static ulong gkiw_fastboot_last;
+ 
+ static inline void gkiw_ap_wdt_wr(u32 off, u32 val)
+@@ -110,6 +110,8 @@
+  */
+ void gkiw_board_fastboot_tick(void)
+ {
++	/* Keep the hardware backstop alive while this poll loop runs. */
++	gkiw_ap_wdt_pet();
+ 	if (!gkiw_fastboot_last) {
+ 		gkiw_fastboot_last = get_timer(0);
+ 		return;

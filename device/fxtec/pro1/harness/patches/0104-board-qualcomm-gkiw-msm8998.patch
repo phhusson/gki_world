@@ -331,7 +331,7 @@ new file mode 100644
 index 00000000..8e56bdf2
 --- /dev/null
 +++ b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.env
-@@ -0,0 +1,9 @@
+@@ -0,0 +1,16 @@
 +stdin=serial
 +stdout=serial,vidconsole
 +stderr=serial,vidconsole
@@ -341,6 +341,13 @@ index 00000000..8e56bdf2
 +bootcmd=fastboot usb 0
 +
 +fastbootcmd=echo "Fastboot Mode"; fastboot usb 0
++
++# Android image decompression targets.  ARCH_QCOM selects
++# ANDROID_BOOT_IMAGE_IGNORE_BLOB_ADDR, so these, not the boot image header,
++# decide where the kernel, ramdisk and DTB are placed.
++kernel_addr_r=0x88000000
++ramdisk_addr_r=0x90000000
++fdt_addr_r=0x8f000000
 diff --git a/lib/Kconfig b/lib/Kconfig
 index e8654898..6f8f1f08 100644
 --- a/lib/Kconfig

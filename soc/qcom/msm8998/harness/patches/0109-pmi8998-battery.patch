@@ -1,7 +1,7 @@
 From 4a2a6d4e3c9d5d1d7a8f6b2c1e9f0a3b5c7d9e11 Mon Sep 17 00:00:00 2001
 From: Pierre-Hugues Husson <phh@phh.me>
 Date: Wed, 2 Dec 2026 22:10:00 +0100
-Subject: [PATCH] power: add PM8998/PMI8998 battery and WLED helpers
+Subject: [PATCH] power: add PM8998/PMI8998 battery, charger and WLED helpers
 
 Add the SoC-level helpers the MSM8998 second stage needs to protect the
 battery and report its state:
@@ -11,7 +11,9 @@ battery and report its state:
   - PMI8998 fuel-gauge battery current, read-only, exposed with charging
     as positive;
   - SMB2 charger online/charging state;
-  - PMI8998 WLED4 brightness read/write and sync.
+  - PMI8998 WLED4 brightness read/write and sync;
+  - PM8998 PON watchdog arm, so a hung Linux returns to the second stage
+    without a manual power cycle.
 
 Only accept a VADC result in the plausible battery range.  If neither
 channel is useful, use the PMI8998 gauge voltage instead.
@@ -46,10 +48,10 @@ index 1a54898c..1b6ce3bd 100644
 +obj-$(CONFIG_PMI8998_BATTERY) += pmi8998_battery.o
 diff --git a/drivers/power/pmi8998_battery.c b/drivers/power/pmi8998_battery.c
 new file mode 100644
-index 00000000..3c5e0cea
+index 00000000..6e8a0c89
 --- /dev/null
 +++ b/drivers/power/pmi8998_battery.c
-@@ -0,0 +1,507 @@
+@@ -0,0 +1,551 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * PM8998 VADC, PMI8998 fuel gauge, SMB2 charger and WLED helpers.
@@ -127,6 +129,14 @@ index 00000000..3c5e0cea
 +
 +#define PMI8998_FG_CURRENT_LSB_UA	488281
 +#define PMI8998_FG_VOLTAGE_LSB_UV	122070
++
++/* PM8998 PON watchdog: peripheral 0x0800. */
++#define PM8998_PON_PID			0x08
++#define PM8998_PON_S1_TIMER		0x54
++#define PM8998_PON_S2_TIMER		0x55
++#define PM8998_PON_RESET_TYPE		0x56
++#define PM8998_PON_S2_RESET_EN		0x57
++#define PM8998_PON_PET			0x58
 +
 +/* PMI8998 SMB2 charger: peripheral 0x1000, extra registers at 0x1600. */
 +#define PMI8998_CHGR_PID		0x10
@@ -437,6 +447,42 @@ index 00000000..3c5e0cea
 +	return 0;
 +}
 +
++int pmi8998_watchdog_arm(int seconds)
++{
++	struct udevice *bus;
++	int ret;
++
++	if (seconds < 1)
++		seconds = 1;
++	if (seconds > 0x7f)
++		seconds = 0x7f;
++
++	ret = pmi8998_spmi_get(&bus);
++	if (ret)
++		return ret;
++
++	ret = pmi8998_pmic_write(bus, PM8998_SPMI_USID, PM8998_PON_PID,
++				 PM8998_PON_S1_TIMER, seconds);
++	if (ret)
++		return ret;
++	ret = pmi8998_pmic_write(bus, PM8998_SPMI_USID, PM8998_PON_PID,
++				 PM8998_PON_S2_TIMER, 0);
++	if (ret)
++		return ret;
++	ret = pmi8998_pmic_write(bus, PM8998_SPMI_USID, PM8998_PON_PID,
++				 PM8998_PON_RESET_TYPE, 0x01);
++	if (ret)
++		return ret;
++	ret = pmi8998_pmic_write(bus, PM8998_SPMI_USID, PM8998_PON_PID,
++				 PM8998_PON_S2_RESET_EN, 0x80);
++	if (ret)
++		return ret;
++
++	/* Pet once so the watchdog is running with the full timeout. */
++	return pmi8998_pmic_write(bus, PM8998_SPMI_USID, PM8998_PON_PID,
++				  PM8998_PON_PET, 0x01);
++}
++
 +int pmi8998_charger_status(int *online, int *charging)
 +{
 +	struct udevice *bus;
@@ -559,10 +605,10 @@ index 00000000..3c5e0cea
 +}
 diff --git a/include/power/pmi8998_battery.h b/include/power/pmi8998_battery.h
 new file mode 100644
-index 00000000..32ea3071
+index 00000000..d479083e
 --- /dev/null
 +++ b/include/power/pmi8998_battery.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,67 @@
 +/* SPDX-License-Identifier: GPL-2.0+ */
 +/*
 + * PM8998/PMI8998 battery, charger and WLED helpers for the dev second stage.
@@ -601,6 +647,17 @@ index 00000000..32ea3071
 + * Return: 0 on success, negative errno otherwise.
 + */
 +int pmi8998_charger_status(int *online, int *charging);
++
++/**
++ * pmi8998_watchdog_arm() - arm the PM8998 PON watchdog
++ * @seconds: timeout in seconds
++ *
++ * Arms the PON S1 watchdog with a warm reset and pets it once.  The Linux
++ * pm8916_wdt driver can take the same block over later.
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++int pmi8998_watchdog_arm(int seconds);
 +
 +/**
 + * pmi8998_backlight_get() - read the current WLED brightness

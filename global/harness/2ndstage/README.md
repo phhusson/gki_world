@@ -49,6 +49,8 @@ global/harness/2ndstage/patches/          # mechanism, shared by every SoC
 soc/amlogic/g12a/harness/patches/         # G12A devicetree/board hooks
 soc/mediatek/mt6739/harness/patches/      # MT6739 mach/board/MUSB support
 device/ktouch/i9/harness/patches/         # K-Touch i9 devicetree/defconfig
+soc/hisilicon/hi3670/harness/patches/     # Kirin 970 DWC3 glue
+device/honor/berkeley/harness/patches/    # Honor View 10 DTS/defconfig
 ```
 
 `UBOOT_PATCH_DIRS` in the target's `2ndstage.conf` lists the extra directories;
@@ -357,10 +359,13 @@ stale stock AVB footer.
 `scripts/mkbootimg.sh` defaults to the Amlogic layout: a 4 KiB ARM64 Image
 header in front of `u-boot-dtb.bin`, Android header v0 and no trailer.  Setting
 `GKIW_BOOTIMG_HEADER_SIZE=0` uses the payload as-is; a first stage that loads a
-raw `u-boot.bin` or a gzipped `u-boot-nodtb.bin` selects that.  Header v1,
-the stock offsets and a trailer such as `SEANDROIDENFORCE` are just data in the
-target config.  The MediaTek i9 and Qualcomm Pro1 layers are examples; see
-their harness READMEs.
+raw `u-boot.bin` or a gzipped `u-boot-nodtb.bin` selects that.  The 4 KiB
+header's `text_offset` and `flags` fields default to 0 and `0x8`;
+`GKIW_BOOTIMG_IMAGE_TEXT_OFFSET` and `GKIW_BOOTIMG_IMAGE_FLAGS` override them
+when the first stage inspects the ARM64 header.  Header v1, the stock offsets
+and a trailer such as `SEANDROIDENFORCE` are just data in the target config.
+The MediaTek i9 and Qualcomm Pro1 layers are examples; see their harness
+READMEs.
 
 ### Boot image
 
@@ -443,6 +448,9 @@ soc/amlogic/g12a/harness/patches/          # G12A DTS, memsize and board hooks
 device/ktouch/i9/harness/2ndstage.conf     # MT6739 phone: addresses and patches
 device/ktouch/i9/harness/patches/          # K-Touch i9 DTS and defconfig
 soc/mediatek/mt6739/harness/patches/       # MT6739 mach/board/MUSB support
+device/honor/berkeley/harness/2ndstage.conf # Kirin 970 phone: addresses and patches
+device/honor/berkeley/harness/patches/      # Honor View 10 DTS and defconfig
+soc/hisilicon/hi3670/harness/patches/       # Kirin 970 DWC3 glue
 ```
 
 The base is `u200_defconfig`, the S905X2 reference board. The fragment switches

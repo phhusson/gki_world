@@ -42,6 +42,8 @@ RAMDISK=$(mktemp)
 trap 'rm -f "$KERNEL" "$KERNEL".gz "$RAMDISK"' EXIT
 
 : "${GKIW_BOOTIMG_HEADER_SIZE:=0x1000}"
+: "${GKIW_BOOTIMG_IMAGE_TEXT_OFFSET:=0}"
+: "${GKIW_BOOTIMG_IMAGE_FLAGS:=0x8}"
 : "${GKIW_BOOTIMG_PAGESIZE:=2048}"
 : "${GKIW_BOOTIMG_BASE:=0x01000000}"
 : "${GKIW_BOOTIMG_HEADER_VERSION:=0}"
@@ -56,6 +58,8 @@ trap 'rm -f "$KERNEL" "$KERNEL".gz "$RAMDISK"' EXIT
 : "${GKIW_BOOTIMG_APPEND_DTB:=0}"
 : "${GKIW_BOOTIMG_TRAILER:=}"
 export GKIW_BOOTIMG_HEADER_SIZE
+export GKIW_BOOTIMG_IMAGE_TEXT_OFFSET
+export GKIW_BOOTIMG_IMAGE_FLAGS
 
 python3 - "$PAYLOAD" "$KERNEL" <<'PY'
 import os
@@ -64,6 +68,8 @@ import sys
 
 payload_path, kernel_path = sys.argv[1], sys.argv[2]
 header_size = int(os.environ["GKIW_BOOTIMG_HEADER_SIZE"], 0)
+text_offset = int(os.environ.get("GKIW_BOOTIMG_IMAGE_TEXT_OFFSET", "0"), 0)
+flags = int(os.environ.get("GKIW_BOOTIMG_IMAGE_FLAGS", "0x8"), 0)
 payload_size = os.path.getsize(payload_path)
 image_size = header_size + payload_size
 
@@ -73,16 +79,16 @@ if header_size:
 
     header = bytearray(header_size)
     # code0, code1 (nop), text_offset, image_size, flags (bit 3: do not
-    # relocate), res2, res3, res4, magic ("ARM\x64"), res5.
+    # relocate by default), res2, res3, res4, magic ("ARM\x64"), res5.
     struct.pack_into(
         "<IIQQQQQQII",
         header,
         0,
         code0,
         0xD503201F,
-        0,
+        text_offset,
         image_size,
-        0x8,
+        flags,
         0,
         0,
         0,

@@ -1,0 +1,60 @@
+From 718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Fri, 4 Dec 2026 13:25:00 +0100
+Subject: [PATCH] gkiw: use the PMIC watchdog as the stuck-loop backstop
+
+The AP watchdog register write on every poll tick stalled the DWC3
+fastboot data path on this platform, which made image downloads hang.
+Use the PMIC PON watchdog instead: arm it for 90 s, leaving the 60 s
+software idle timer to do the clean PSCI reset to U-Boot first.  If the
+USB poll loop itself is stuck, the PMIC watchdog eventually resets to
+ABL's fastboot/EDL, which the host can recover with qdl.  Do not touch the
+AP watchdog in the fastboot path.
+
+diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
+--- a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
++++ b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
+@@ -91,15 +91,20 @@
+ void gkiw_board_late_init(void)
+ {
+ 	gkiw_fastboot_last = get_timer(0);
+-	gkiw_ap_wdt_arm(30);
+-	printf("gkiw: AP watchdog armed for 30 s\n");
++	/*
++	 * The PMIC watchdog is the reliable backstop for a stuck USB poll
++	 * loop.  Its reset lands in ABL's fastboot/EDL, which the host can
++	 * recover with qdl; the software idle timer below is the clean
++	 * reset to U-Boot when the host simply goes away.
++	 */
++	pmi8998_watchdog_arm(90);
++	printf("gkiw: PMIC watchdog armed for 90 s\n");
+ }
+ 
+ /* Called from the fastboot command loop so an active host keeps U-Boot alive. */
+ void gkiw_board_fastboot_pet(void)
+ {
+ 	gkiw_fastboot_last = get_timer(0);
+-	gkiw_ap_wdt_pet();
+ }
+ 
+ /*
+@@ -110,8 +115,6 @@
+  */
+ void gkiw_board_fastboot_tick(void)
+ {
+-	/* Keep the hardware backstop alive while this poll loop runs. */
+-	gkiw_ap_wdt_pet();
+ 	if (!gkiw_fastboot_last) {
+ 		gkiw_fastboot_last = get_timer(0);
+ 		return;
+@@ -263,8 +266,8 @@
+ 	if (seconds > 30)
+ 		seconds = 30;
+ 
+-	gkiw_ap_wdt_arm(seconds);
+-	printf("gkiw: AP watchdog armed for %d s\n", seconds);
++	pmi8998_watchdog_arm(90);
++	printf("gkiw: PMIC watchdog armed for 90 s\n");
+ }
+ 
+ static void gkiw_power_check(void)

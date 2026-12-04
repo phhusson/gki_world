@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Keep the Pro1 test loop moving without manual power cycles.
+
+Watches the USB state of the phone and reacts to the states the development
+loop can land in:
+
+  U-Boot fastboot   boot the newest test image automatically
+  ABL fastboot      optionally install the U-Boot image, then reboot
+  EDL               ``qdl reset`` back to ABL
+  ACM               a Linux session is alive; wait quietly
+
+A kernel that hangs before its watchdog driver is covered by the PM8998 PON
+watchdog that U-Boot 0118 leaves armed for 90 s.  The hard reset comes back to
+ABL, which boots the flashed U-Boot, and this daemon boots the next image.
+
+Example:
+
+  global/tools/gkiw-recover --image /home/phh/tmp-build/pro1/pro1-stable2.img
+
+Run it in its own terminal (or as a systemd user unit) for the whole session.
+"""
+
+import argparse
+import glob
+import os
+import re
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DEVICE_TOOL = os.path.join(ROOT, "global", "tools", "gkiw-device")
+
+UBOOT_SERIAL = "3611017500"
+ABL_SERIAL = "530e1917"
+UBOOT_VIDPID = "18d1:4ee0"
+ABL_VIDPID = "18d1:d00d"
+EDL_VIDPID = "05c6:900e"
+ACM_VIDPID = "1b8e:fada"
+
+
+def log(msg):
+    print("%s %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+
+
+def usb_devices():
+    """Return the fastboot/acm rows from gkiw-device, or [] on error."""
+    try:
+        out = subprocess.run(
+            [DEVICE_TOOL, "list", "--all", "--long"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows = []
+    for line in out.splitlines():
+        m = re.match(r"^(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+", line)
+        if m:
+            rows.append({
+                "port": m.group(1),
+                "caps": m.group(3),
+                "vidpid": m.group(4),
+                "serial": m.group(5),
+            })
+    return rows
+
+
+def detect():
+    rows = usb_devices()
+    vidpids = {r["vidpid"] for r in rows}
+    # Match only the phone's own VID:PIDs: unrelated serial devices can also
+    # advertise the generic "acm" capability (the monitor controls do).
+    if UBOOT_VIDPID in vidpids:
+        return "uboot"
+    if ABL_VIDPID in vidpids:
+        return "abl"
+    if EDL_VIDPID in vidpids:
+        return "edl"
+    if ACM_VIDPID in vidpids:
+        return "acm"
+    return "none"
+
+
+def phone_acm_ports():
+    """Return the phone's /dev/ttyACM* nodes, console first."""
+    ports = []
+    for tty in glob.glob("/sys/class/tty/ttyACM*"):
+        node = os.path.realpath(os.path.join(tty, "device"))
+        found = None
+        for _ in range(8):
+            if os.path.exists(os.path.join(node, "idVendor")):
+                found = node
+                break
+            parent = os.path.dirname(node)
+            if parent == node:
+                break
+            node = parent
+        if not found:
+            continue
+        try:
+            with open(os.path.join(found, "idVendor")) as f:
+                vid = f.read().strip()
+            with open(os.path.join(found, "idProduct")) as f:
+                pid = f.read().strip()
+        except OSError:
+            continue
+        if "%s:%s" % (vid, pid) == ACM_VIDPID:
+            ports.append("/dev/" + os.path.basename(tty))
+
+    def number(path):
+        m = re.search(r"(\d+)$", path)
+        return int(m.group(1)) if m else 0
+
+    return sorted(ports, key=number)
+
+
+def heartbeat(state, hbfd):
+    """Pet the phone's heartbeat ACM while a Linux session is up."""
+    ports = phone_acm_ports()
+    if len(ports) < 2:
+        if hbfd[0] is not None:
+            hbfd[0].close()
+            hbfd[:] = [None, None]
+        return
+    path = ports[-1]
+    if hbfd[1] != path:
+        if hbfd[0] is not None:
+            hbfd[0].close()
+        try:
+            fd = open(path, "wb", buffering=0)
+        except OSError:
+            hbfd[:] = [None, None]
+            return
+        hbfd[:] = [fd, path]
+        log("heartbeat on %s" % path)
+    try:
+        hbfd[0].write(b"P")
+    except OSError:
+        try:
+            hbfd[0].close()
+        except OSError:
+            pass
+        hbfd[:] = [None, None]
+
+
+def newest_image(image_dir, explicit):
+    if explicit:
+        return explicit
+    candidates = []
+    for path in glob.glob(os.path.join(image_dir, "*.img")):
+        base = os.path.basename(path)
+        if base.startswith("vbmeta") or "uboot" in base:
+            continue
+        candidates.append(path)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: os.path.getmtime(p))
+
+
+def image_sig(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (os.path.realpath(path), st.st_mtime_ns, st.st_size)
+
+
+def run(cmd, timeout):
+    log("run: %s" % " ".join(cmd))
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        log("timeout: %s" % " ".join(cmd))
+        return False
+    if p.returncode != 0:
+        tail = (p.stdout + p.stderr).strip().splitlines()[-3:]
+        log("failed (%d): %s" % (p.returncode, " | ".join(tail)))
+        return False
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--image", help="image to boot from U-Boot")
+    ap.add_argument("--image-dir", default="/home/phh/tmp-build/pro1",
+                    help="directory to pick the newest image from")
+    ap.add_argument("--uboot", help="U-Boot image to install when ABL appears")
+    ap.add_argument("--qdl", default="/tmp/opencode/qdl/build/qdl",
+                    help="qdl binary used to reset EDL")
+    ap.add_argument("--max-retries", type=int, default=3,
+                    help="consecutive boots of one image before backing off")
+    ap.add_argument("--retry-window", type=int, default=600,
+                    help="seconds before the retry budget resets")
+    ap.add_argument("--good-window", type=int, default=20,
+                    help="seconds in ACM that count as a healthy boot")
+    ap.add_argument("--interval", type=float, default=1.0)
+    ap.add_argument("--no-heartbeat", action="store_true",
+                    help="do not pet the heartbeat ACM automatically")
+    args = ap.parse_args()
+
+    last_state = None
+    last_sig = None
+    last_boot = 0.0
+    retries = 0
+    retry_start = 0.0
+    acm_since = None
+    healthy = False
+    hbfd = [None, None]
+    last_uboot_sig = None
+    last_abl_action = 0.0
+
+    log("watching; Ctrl-C to stop")
+    if args.image:
+        log("fixed image: %s" % args.image)
+    else:
+        log("newest image in: %s" % args.image_dir)
+
+    while True:
+        state = detect()
+        now = time.time()
+
+        if state != last_state:
+            log("state: %s" % state)
+            last_state = state
+            if state == "acm":
+                acm_since = now
+            else:
+                acm_since = None
+
+        if state == "acm":
+            if not args.no_heartbeat:
+                heartbeat(state, hbfd)
+            if acm_since is not None and now - acm_since >= args.good_window:
+                if not healthy:
+                    log("Linux session is up; retry budget reset")
+                    healthy = True
+                    retries = 0
+            time.sleep(args.interval)
+            continue
+
+        if hbfd[0] is not None:
+            hbfd[0].close()
+            hbfd[:] = [None, None]
+        healthy = False
+
+        if state == "uboot":
+            image = newest_image(args.image_dir, args.image)
+            sig = image_sig(image)
+            if not image or sig is None:
+                log("no bootable image found")
+                time.sleep(args.interval)
+                continue
+            if retries == 0 or now - retry_start > args.retry_window:
+                retry_start = now
+                retries = 0
+            if retries >= args.max_retries:
+                if retries == args.max_retries:
+                    log("%s hung %d times in %ds; waiting for a new image"
+                        % (os.path.basename(image), retries, args.retry_window))
+                    retries += 1
+                time.sleep(args.interval)
+                continue
+            retries += 1
+            last_sig = sig
+            last_boot = now
+            log("booting %s (attempt %d/%d)"
+                % (os.path.basename(image), retries, args.max_retries))
+            run(["fastboot", "-s", UBOOT_SERIAL, "boot", image], 180)
+            time.sleep(2)
+            continue
+
+        if state == "abl":
+            # A PMIC watchdog hard reset lands here, not in U-Boot.  Install
+            # the U-Boot image only when it changed; otherwise just reboot,
+            # which boots the already-flashed boot_a.
+            if now - last_abl_action > 5:
+                last_abl_action = now
+                if args.uboot:
+                    sig = image_sig(args.uboot)
+                    if sig != last_uboot_sig:
+                        log("installing U-Boot: %s" % os.path.basename(args.uboot))
+                        if run(["fastboot", "-s", ABL_SERIAL, "flash", "boot_a",
+                                args.uboot], 180):
+                            last_uboot_sig = sig
+                log("ABL fastboot; rebooting to U-Boot")
+                run(["fastboot", "-s", ABL_SERIAL, "reboot"], 30)
+            time.sleep(args.interval)
+            continue
+
+        if state == "edl":
+            if os.path.exists(args.qdl):
+                log("EDL; resetting")
+                run([args.qdl, "reset"], 60)
+            else:
+                log("EDL; qdl not found at %s" % args.qdl)
+            time.sleep(3)
+            continue
+
+        time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

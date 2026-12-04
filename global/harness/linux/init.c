@@ -20,6 +20,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -38,6 +39,9 @@
  */
 #define GKIW_WDT_TIMEOUT 120
 #define GKIW_WDT_HEARTBEAT 5
+#define GKIW_WDT_REBOOT 10
+/* Give the host time to notice and attach before requiring heartbeats. */
+#define GKIW_WDT_ATTACH_GRACE 60
 
 /*
  * Some boards hand a running watchdog over from the second stage but have no
@@ -136,13 +140,33 @@ static void gkiw_mark(unsigned int value)
 	*gkiw_marker = value;
 }
 
+/*
+ * Log to both the current console and /dev/kmsg.  The console may be the
+ * gadget TTY that never appeared, while /dev/kmsg always ends up in the
+ * pstore console buffer for the next U-Boot boot.
+ */
 static void logmsg(const char *fmt, ...)
 {
+	char buf[512];
 	va_list ap;
+	int fd, len;
 
 	va_start(ap, fmt);
-	vfprintf(stderr, fmt, ap);
+	len = vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
+	if (len <= 0)
+		return;
+	if (len >= (int)sizeof(buf))
+		len = sizeof(buf) - 1;
+
+	fwrite(buf, 1, len, stderr);
+	fflush(stderr);
+
+	fd = open("/dev/kmsg", O_WRONLY);
+	if (fd < 0)
+		return;
+	write(fd, buf, len);
+	close(fd);
 }
 
 /* Log from the detached watchdog daemon; stderr may be the console tty. */
@@ -164,6 +188,23 @@ static void klog(const char *fmt, ...)
 		return;
 	write(fd, buf, len);
 	close(fd);
+}
+
+/*
+ * A failed bring-up must not sit in an infinite sleep until the PMIC
+ * watchdog bites: that reset lands in the crash-dump loader.  Log what we
+ * know and ask the SoC for a normal reboot, which returns to the second
+ * stage with the boot-progress page and the pstore console intact.
+ */
+static void diag_reboot(const char *why)
+{
+	klog("gkiw: %s; rebooting for diagnostics\n", why);
+	sync();
+	reboot(RB_AUTOBOOT);
+	sleep(5);
+	reboot(RB_AUTOBOOT);
+	for (;;)
+		sleep(3600);
 }
 
 static int write_file(const char *path, const char *fmt, ...)
@@ -358,8 +399,9 @@ static void watchdog_daemon(void)
 	unsigned int timeout = GKIW_WDT_TIMEOUT;
 	struct termios tio;
 	int beating = -1;
+	int ever_beating = 0;
 	unsigned int heartbeats = 0;
-	time_t last, last_report, last_arm;
+	time_t attached, last, last_report, last_arm;
 	int wdt, hb;
 	int mmio = 0;
 	int i;
@@ -387,7 +429,7 @@ static void watchdog_daemon(void)
 		ioctl(wdt, WDIOC_GETTIMEOUT, &timeout);
 	}
 
-	for (i = 0; i < 200; i++) {
+	for (i = 0; i < 600; i++) {
 		hb = open(HBTTY, O_RDONLY | O_NOCTTY | O_NONBLOCK);
 		if (hb >= 0)
 			break;
@@ -404,7 +446,8 @@ static void watchdog_daemon(void)
 		tcsetattr(hb, TCSANOW, &tio);
 	}
 
-	last = time(NULL);
+	attached = time(NULL);
+	last = attached;
 	last_report = last;
 	last_arm = last;
 
@@ -462,13 +505,19 @@ static void watchdog_daemon(void)
 		}
 
 		now_beating = time(NULL) - last <= GKIW_WDT_HEARTBEAT;
+		if (now_beating)
+			ever_beating = 1;
 		if (now_beating != beating) {
 			klog("gkiw-wdt: host heartbeat %s\n",
 			     now_beating ? "started" : "lost");
 			beating = now_beating;
 		}
-		if (now_beating) {
+		if (now_beating || !ever_beating) {
 			/*
+			 * Before the first heartbeat, keep the hardware alive
+			 * while the host attaches.  The attach grace then
+			 * returns an unattended phone to the bootloader.
+			 *
 			 * The pm8916 watchdog driver disables the reset on
 			 * suspend and only re-enables it on resume, without
 			 * reloading the stage timers.  Re-program the timeout
@@ -490,7 +539,29 @@ static void watchdog_daemon(void)
 			if (ioctl(wdt, WDIOC_KEEPALIVE, 0))
 				klog("gkiw-wdt: keepalive failed: %s\n",
 				     strerror(errno));
-			heartbeats++;
+			if (now_beating)
+				heartbeats++;
+		} else if (time(NULL) - last > GKIW_WDT_REBOOT) {
+			/*
+			 * Do not wait for the hardware watchdog: its reset
+			 * path can land in ABL's fastboot.  A normal reboot
+			 * goes through PSCI and ABL boots the second stage.
+			 */
+			klog("gkiw-wdt: host lost for %ds, rebooting\n",
+			     GKIW_WDT_REBOOT);
+			sync();
+			reboot(RB_AUTOBOOT);
+			sleep(5);
+			reboot(RB_AUTOBOOT);
+		}
+		if (!ever_beating &&
+		    time(NULL) - attached > GKIW_WDT_ATTACH_GRACE) {
+			klog("gkiw-wdt: no host heartbeat in %ds, rebooting\n",
+			     GKIW_WDT_ATTACH_GRACE);
+			sync();
+			reboot(RB_AUTOBOOT);
+			sleep(5);
+			reboot(RB_AUTOBOOT);
 		}
 		if (time(NULL) - last_report >= 10) {
 			klog("gkiw-wdt: %d heartbeats, %s\n", heartbeats,
@@ -552,7 +623,7 @@ int main(void)
 	setup_gadget();
 	gkiw_mark(0x474b0003);
 
-	for (i = 0; i < 200; i++) {
+	for (i = 0; i < 600; i++) {
 		fd = open(TTY, O_RDWR);
 		if (fd >= 0)
 			break;
@@ -560,8 +631,7 @@ int main(void)
 	}
 	if (fd < 0) {
 		logmsg("gkiw: %s did not appear: %s\n", TTY, strerror(errno));
-		for (;;)
-			sleep(3600);
+		diag_reboot("USB ACM tty did not appear");
 	}
 
 	setsid();

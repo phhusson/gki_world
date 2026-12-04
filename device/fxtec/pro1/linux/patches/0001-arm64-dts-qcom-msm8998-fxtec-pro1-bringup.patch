@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Fri, 4 Dec 2026 15:30:00 +0100
+Subject: [PATCH] arm64: dts: qcom: msm8998-fxtec-pro1: bring up the Pro1 base
+
+The upstream Pro1 DTS enables the full CoreSight topology (ETF, ETM1-8,
+ETR, funnels, replicator and STM), which hangs this board/kernel at
+late_initcall.  Disable it, matching the stock DTB.
+
+Use the proven USB2-only DWC3 path: the QMP USB3 PHY has no working setup
+here, so the gadget runs on QUSB2 high speed.  This is what makes the USB
+ACM console enumerate reliably.
+
+Add the AP watchdog, move ramoops away from 0xffc00000 (U-Boot's pstore
+fixup deletes a same-named node), and reserve the harness marker page and
+the second-stage console log.  Add the PM8998 PON watchdog child so the
+kernel takes over the backstop U-Boot arms before the handoff.
+
+Bring up the stock I2C peripherals: the NXP NCI controller and the AW9523B
+key expander on blsp1_i2c6 (c17a000), and the Goodix GT9286 on blsp2_i2c1.
+The CPRh/OSM cpufreq nodes stay disabled: enabling them hangs this board
+and is being debugged separately.
+
+--- a/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
++++ b/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
+@@ -171,15 +171,23 @@
+ 			no-map;
+ 		};
+ 
+-		ramoops@ffc00000 {
++		ramoops@fc000000 {
+ 			compatible = "ramoops";
+-			reg = <0x0 0xffc00000 0x0 0x100000>;
++			reg = <0x0 0xfc000000 0x0 0x100000>;
+ 			console-size = <0x60000>;
+ 			ecc-size = <16>;
+ 			ftrace-size = <0x10000>;
+ 			pmsg-size = <0x20000>;
+ 			record-size = <0x10000>;
+ 		};
++
++		gkiw_marker: memory@9c000000 {
++			reg = <0x0 0x9c000000 0x0 0x1000>;
++		};
++
++		gkiw_uboot_log: memory@ffd00000 {
++			reg = <0x0 0xffd00000 0x0 0x20000>;
++		};
+ 	};
+ 
+ 	ts_vio_vreg: ts-vio-vreg {
+@@ -714,3 +722,103 @@
+ 	vdd-1.3-rfa-supply = <&vreg_l17a_1p3>;
+ 	vdd-3.3-ch0-supply = <&vreg_l25a_3p3>;
+ };
++
++
++/* The second stock-enabled bus: NXP NCI and the AW9523B key expander. */
++&blsp1_i2c6 {
++	status = "okay";
++
++	nfc@28 {
++		compatible = "nxp,nxp-nci-i2c";
++		reg = <0x28>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <92 IRQ_TYPE_EDGE_RISING>;
++		enable-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;
++		firmware-gpios = <&tlmm 93 GPIO_ACTIVE_HIGH>;
++	};
++
++	aw9523: gpio-expander@58 {
++		compatible = "awinic,aw9523-pinctrl";
++		reg = <0x58>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <50 IRQ_TYPE_EDGE_FALLING>;
++		gpio-controller;
++		#gpio-cells = <2>;
++		gpio-ranges = <&tlmm 0 0 16>;
++		interrupt-controller;
++		#interrupt-cells = <2>;
++		reset-gpios = <&tlmm 51 GPIO_ACTIVE_HIGH>;
++	};
++};
++
++/*
++ * Keep CoreSight disabled: the upstream Pro1 topology (ETF/ETM/ETR/funnel/
++ * replicator/STM) hangs this board at late_initcall.  The stock DTB leaves
++ * it disabled, and the DTS itself carries a FIXME about a CoreSight clock
++ * late_initcall crashing the board.
++ */
++&etf { status = "disabled"; };
++&etr { status = "disabled"; };
++&etm1 { status = "disabled"; };
++&etm2 { status = "disabled"; };
++&etm3 { status = "disabled"; };
++&etm4 { status = "disabled"; };
++&etm5 { status = "disabled"; };
++&etm6 { status = "disabled"; };
++&etm7 { status = "disabled"; };
++&etm8 { status = "disabled"; };
++&funnel1 { status = "disabled"; };
++&funnel2 { status = "disabled"; };
++&funnel3 { status = "disabled"; };
++&funnel4 { status = "disabled"; };
++&funnel5 { status = "disabled"; };
++&replicator1 { status = "disabled"; };
++&stm { status = "disabled"; };
++
++/* Use the proven OnePlus-style USB2-only gadget path. */
++&usb3 {
++	qcom,select-utmi-as-pipe-clk;
++};
++&usb3_dwc3 {
++	/delete-property/ extcon;
++	phys = <&qusb2phy>;
++	phy-names = "usb2-phy";
++	maximum-speed = "high-speed";
++	dr_mode = "peripheral";
++};
++&usb3phy { status = "disabled"; };
++
++/* Real Pro1 base: the AP watchdog. */
++/ {
++	watchdog@17817000 {
++		compatible = "qcom,kpss-wdt";
++		reg = <0x0 0x17817000 0x0 0x1000>;
++		clocks = <&sleep_clk>;
++		clock-names = "sleep";
++		interrupts = <GIC_SPI 3 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SPI 4 IRQ_TYPE_LEVEL_HIGH>;
++		timeout-sec = <25>;
++	};
++};
++
++/*
++ * The PM8998 PON watchdog is the pre-driver backstop: U-Boot leaves it
++ * armed for 90 s across the handoff, and the kernel's watchdog core keeps
++ * petting it (WATCHDOG_HANDLE_BOOT_ENABLED) once this driver probes.
++ */
++&pm8998_pon {
++	watchdog {
++		compatible = "qcom,pm8916-wdt";
++		interrupts = <0x0 0x8 0x6 IRQ_TYPE_EDGE_RISING>;
++		timeout-sec = <90>;
++	};
++};
++
++/* Stable base first; the CPRh/OSM layer hangs this board and is debugged separately. */
++&apc_cprh {
++	status = "disabled";
++};
++
++&cpufreq_hw {
++	status = "disabled";
++};

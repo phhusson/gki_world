@@ -1,0 +1,153 @@
+From 3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Fri, 4 Dec 2026 12:30:00 +0100
+Subject: [PATCH] gkiw: use the AP watchdog for the self-recovering loop
+
+The PMIC PON watchdog is the wrong recovery timer on this platform: ABL
+interprets its reset as a crash dump and lands in EDL, so a hung kernel or
+a wedged fastboot session needs a human with a key combo.
+
+Switch to the MSM8998 AP/KPSS watchdog at 0x17817000.  A bite there is a
+normal SoC reset, so ABL loads the second stage again.  Arm it for 30 s in
+board_late_init(), pet it from the fastboot command loop while the host is
+active, and re-arm it in fastboot_preboot() before handing off to Linux.
+The Linux qcom-wdt driver can take the same block over once it probes.
+
+diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
+--- a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
++++ b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
+@@ -33,6 +33,67 @@
+ #define QCOM_RESTART_BOOTLOADER		0x77665500
+ #define QCOM_RESTART_RECOVERY		0x77665502
+ 
++/*
++ * MSM8998 AP/KPSS watchdog.  Unlike the PMIC PON watchdog, a bite here is a
++ * normal SoC reset: ABL comes up and boots the second stage again.  The
++ * sleep clock is 32764 Hz and the counter is 20 bits, so the hardware maximum
++ * is about 32 seconds.
++ */
++#define QCOM_AP_WDT_BASE		0x17817000
++#define QCOM_AP_WDT_RST			0x04
++#define QCOM_AP_WDT_EN			0x08
++#define QCOM_AP_WDT_BARK		0x10
++#define QCOM_AP_WDT_BITE		0x14
++#define QCOM_AP_WDT_RATE		32764
++#define QCOM_AP_WDT_MAX_TICKS		0xfffff
++
++static inline void gkiw_ap_wdt_wr(u32 off, u32 val)
++{
++	writel(val, (void __iomem *)(QCOM_AP_WDT_BASE + off));
++}
++
++/*
++ * Arm the AP watchdog with a bark one second before the bite.  The Linux
++ * qcom-wdt driver can take the same block over once it probes.
++ */
++void gkiw_ap_wdt_arm(int seconds)
++{
++	u32 ticks;
++
++	if (seconds < 1)
++		seconds = 1;
++	if (seconds > 30)
++		seconds = 30;
++	ticks = (u32)seconds * QCOM_AP_WDT_RATE;
++	if (ticks > QCOM_AP_WDT_MAX_TICKS)
++		ticks = QCOM_AP_WDT_MAX_TICKS;
++
++	gkiw_ap_wdt_wr(QCOM_AP_WDT_EN, 0);
++	gkiw_ap_wdt_wr(QCOM_AP_WDT_RST, 1);
++	gkiw_ap_wdt_wr(QCOM_AP_WDT_BARK,
++		       ticks > QCOM_AP_WDT_RATE ? ticks - QCOM_AP_WDT_RATE : ticks);
++	gkiw_ap_wdt_wr(QCOM_AP_WDT_BITE, ticks);
++	gkiw_ap_wdt_wr(QCOM_AP_WDT_EN, 1);
++}
++
++void gkiw_ap_wdt_pet(void)
++{
++	gkiw_ap_wdt_wr(QCOM_AP_WDT_RST, 1);
++}
++
++/* Called from the generic Snapdragon board_late_init(). */
++void gkiw_board_late_init(void)
++{
++	gkiw_ap_wdt_arm(30);
++	printf("gkiw: AP watchdog armed for 30 s\n");
++}
++
++/* Called from the fastboot command loop so an active host keeps U-Boot alive. */
++void gkiw_board_fastboot_pet(void)
++{
++	gkiw_ap_wdt_pet();
++}
++
+ /* How many times the ceiling may be lowered before the tree is wrong. */
+ #define GKIW_RESERVED_PASSES	8
+ 
+@@ -167,13 +228,14 @@
+ void gkiw_board_preboot(void)
+ {
+ 	int seconds = CONFIG_GKIW_WDT_TIMEOUT_MS / 1000;
+-	int ret;
+ 
+-	ret = pmi8998_watchdog_arm(seconds);
+-	if (ret)
+-		printf("gkiw: PMIC watchdog arm failed (%d)\n", ret);
+-	else
+-		printf("gkiw: PMIC watchdog armed for %d s\n", seconds);
++	if (seconds < 1)
++		seconds = 1;
++	if (seconds > 30)
++		seconds = 30;
++
++	gkiw_ap_wdt_arm(seconds);
++	printf("gkiw: AP watchdog armed for %d s\n", seconds);
+ }
+ 
+ static void gkiw_power_check(void)
+diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
+--- a/arch/arm/mach-snapdragon/board.c
++++ b/arch/arm/mach-snapdragon/board.c
+@@ -28,6 +28,12 @@
+ 
+ #include "qcom-priv.h"
+ 
++/* Board hook: start the recovery watchdog as early as possible. */
++void __weak gkiw_board_late_init(void)
++{
++}
++
++
+ enum qcom_boot_source qcom_boot_source __section(".data") = 0;
+ enum qcom_memmap_source qcom_memmap_source __section(".data") = 0;
+ 
+@@ -465,5 +471,7 @@
+ 	/* Configure the dfu_string for capsule updates */
+ 	qcom_configure_capsule_updates();
+ 
++	gkiw_board_late_init();
++
+ 	return 0;
+ }
+diff --git a/drivers/fastboot/fb_command.c b/drivers/fastboot/fb_command.c
+--- a/drivers/fastboot/fb_command.c
++++ b/drivers/fastboot/fb_command.c
+@@ -271,11 +271,18 @@
+  *
+  * Return: Executed command, or -1 if not recognized
+  */
++/* Board hook: pet a recovery watchdog while the host is talking to us. */
++void __weak gkiw_board_fastboot_pet(void)
++{
++}
++
+ int fastboot_handle_command(char *cmd_string, char *response)
+ {
+ 	int i;
+ 	char *cmd_parameter;
+ 
++	gkiw_board_fastboot_pet();
++
+ 	cmd_parameter = cmd_string;
+ 	strsep(&cmd_parameter, ":");
+ 

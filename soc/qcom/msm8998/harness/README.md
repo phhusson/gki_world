@@ -263,6 +263,32 @@ boots the flashed 2ndstage image again.
 The second stage has no storage backend, so `fastboot flash` is not available
 from it.
 
+## Linux handoff and recovery loop
+
+`0117` disarmed the PMIC watchdog before Linux, so a kernel that hung before
+its watchdog driver left the phone wedged behind the stale U-Boot USB gadget.
+`0118` reverses that part of the handoff:
+
+- `gkiw_board_preboot()` keeps the PM8998 PON watchdog armed for 90 s;
+- every complete fastboot command re-arms the same 90 s backstop;
+- the AP watchdog arm remains as a second attempt;
+- Linux's `qcom-pon` + `pm8916_wdt` drivers take the PON block over, and
+  `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y` makes the watchdog core pet it until
+  userspace opens `/dev/watchdog`.
+
+If Linux never reaches the watchdog driver, the PMIC hard reset lands in EDL
+or ABL.  The host-side `global/tools/gkiw-recover` daemon detects that state,
+resets EDL with `qdl reset`, boots the flashed U-Boot from ABL, and then boots
+the newest test image from U-Boot.  It also pets the heartbeat ACM while the
+Linux session is up.  A pre-driver hang therefore recovers without a human
+power cycle.
+
+The initramfs init waits up to 60 s for the first host heartbeat before it
+starts the 10 s heartbeat-loss reboot, so the host has time to attach after
+enumeration.
+
+The Pro1 example is in `device/fxtec/pro1/linux/README.md`.
+
 ## Blocked and unverified
 
 - **Hardware status.**  U-Boot boot, display output, USB fastboot and the
@@ -271,19 +297,25 @@ from it.
   in `INHIBIT_CHARGE`.  The boot-time backlight loop ran and left the WLED
   brightness at `0x31` (49/4095), so it stopped when the current crossed
   positive rather than turning the panel fully off.  `reboot-bootloader` reset the phone but came back to U-Boot rather
-  than ABL, so the IMEM restart reason is not working as intended.  Pstore
-  readback and booting a Linux image are not yet verified.
+  than ABL, so the IMEM restart reason is not working as intended.  Booting a
+  mainline Linux image from U-Boot is verified (USB ACM, UFS, touchscreen,
+  NFC, both watchdogs).  Pstore readback is still not exercised end to end.
 - **No real GCC clock driver.**  The stub relies on ABL leaving the UART and
   USB clocks enabled; the 19.2 MHz UART rate is an assumption.
 - **QUSB2 reset is skipped.**  The reset provider would be the missing GCC
   driver.  ABL is assumed to leave the PHY out of reset.
-- **No watchdog node.**  MSM8998's DTS has no `qcom,kpss-wdt` node in this
-  tree, so `gkiw watchdog` reports the missing device.
+- **No U-Boot watchdog node.**  The loader programs the AP/KPSS block at
+  `0x17817000` directly (`0112`); the U-Boot DTS does not carry a
+  `qcom,kpss-wdt` node.
 - **No USB3.**  The QMP USB3 PHY is disabled; only USB2 high speed is used.
-- **No storage, PCIe or PMIC.**  They are disabled on purpose.  `fastboot
-  flash` and UFS/SD access are not available.
+- **No storage, PCIe or PMIC in U-Boot.**  They are disabled on purpose, so
+  `fastboot flash` and UFS/SD access are not available from the second stage.
+  Linux has UFS and can rewrite the U-Boot boot partition from the recovery
+  initramfs.
 - **Framebuffer geometry.**  The address comes from the stock DTB and the
   panel does show output, but the geometry is not tuned yet.  If the console is
   rotated, stretched or offset, adjust the `framebuffer@9d600000` node.
-- **No Linux port.**  The Pro1 mainline DT exists, but the Linux side of this
-  device is out of scope here.
+- **Linux port.**  The Pro1 mainline DT boots and the recovery loop above is
+  verified.  WiFi, audio, gsensor and camera still depend on the missing
+  firmware/QMI or mainline driver work listed in
+  `device/fxtec/pro1/linux/README.md`.

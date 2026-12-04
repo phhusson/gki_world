@@ -1,0 +1,104 @@
+From 4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Fri, 4 Dec 2026 12:45:00 +0100
+Subject: [PATCH] gkiw: clean-reset a stalled fastboot session
+
+An AP watchdog bite resets through the watchdog path, which ABL treats as a
+recovery reset and lands in its own fastboot.  That is not the development
+loop we want when the host disappears.
+
+Add a soft idle timeout to the USB fastboot poll loop: after 20 s without a
+fastboot command, call do_reset(), which goes through PSCI and lets ABL boot
+the second stage normally.  The AP watchdog stays armed as a backstop for
+the case where the poll loop itself is stuck.
+
+diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
+--- a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
++++ b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
+@@ -9,6 +9,7 @@
+  */
+ 
+ #include <asm/io.h>
++#include <command.h>
+ #include <env.h>
+ #include <fastboot.h>
+ #include <fdtdec.h>
+@@ -20,6 +21,7 @@
+ #include <lmb.h>
+ #include <log.h>
+ #include <power/pmi8998_battery.h>
++#include <time.h>
+ #include <vsprintf.h>
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+@@ -47,6 +49,10 @@
+ #define QCOM_AP_WDT_RATE		32764
+ #define QCOM_AP_WDT_MAX_TICKS		0xfffff
+ 
++/* Reset U-Boot if the host stops talking to fastboot for this long. */
++#define GKIW_FASTBOOT_IDLE_MS		20000
++static ulong gkiw_fastboot_last;
++
+ static inline void gkiw_ap_wdt_wr(u32 off, u32 val)
+ {
+ 	writel(val, (void __iomem *)(QCOM_AP_WDT_BASE + off));
+@@ -84,6 +90,7 @@
+ /* Called from the generic Snapdragon board_late_init(). */
+ void gkiw_board_late_init(void)
+ {
++	gkiw_fastboot_last = get_timer(0);
+ 	gkiw_ap_wdt_arm(30);
+ 	printf("gkiw: AP watchdog armed for 30 s\n");
+ }
+@@ -91,9 +98,29 @@
+ /* Called from the fastboot command loop so an active host keeps U-Boot alive. */
+ void gkiw_board_fastboot_pet(void)
+ {
++	gkiw_fastboot_last = get_timer(0);
+ 	gkiw_ap_wdt_pet();
+ }
+ 
++/*
++ * Called from the USB fastboot poll loop.  A normal do_reset() goes through
++ * PSCI and ABL boots the second stage again, unlike an AP watchdog bite which
++ * ABL treats as a recovery reset and lands in its own fastboot.  The AP
++ * watchdog remains the backstop if this loop itself stops running.
++ */
++void gkiw_board_fastboot_tick(void)
++{
++	if (!gkiw_fastboot_last) {
++		gkiw_fastboot_last = get_timer(0);
++		return;
++	}
++	if (get_timer(gkiw_fastboot_last) > GKIW_FASTBOOT_IDLE_MS) {
++		printf("gkiw: fastboot idle for %d s, resetting\n",
++		       GKIW_FASTBOOT_IDLE_MS / 1000);
++		do_reset(NULL, 0, 0, NULL);
++	}
++}
++
+ /* How many times the ceiling may be lowered before the tree is wrong. */
+ #define GKIW_RESERVED_PASSES	8
+ 
+diff --git a/drivers/fastboot/fb_usb.c b/drivers/fastboot/fb_usb.c
+--- a/drivers/fastboot/fb_usb.c
++++ b/drivers/fastboot/fb_usb.c
+@@ -20,6 +20,10 @@
+ {
+ }
+ 
++void __weak gkiw_board_fastboot_tick(void)
++{
++}
++
+ int fastboot_usb_run(int controller_index, void *buf_addr, u32 buf_size)
+ {
+ 	struct udevice *udc;
+@@ -64,6 +68,7 @@
+ 			break;
+ 		}
+ #endif
++		gkiw_board_fastboot_tick();
+ 		schedule();
+ 		dm_usb_gadget_handle_interrupts(udc);
+ 	}

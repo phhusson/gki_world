@@ -1,0 +1,31 @@
+From 6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e8f9 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Thu, 3 Dec 2026 08:45:00 +0100
+Subject: [PATCH] pstore: do not rewrite the boot image's device tree
+
+The Linux device tree in the boot image already carries the ramoops
+node.  fdt_fixup_pstore() adds a second ramoops node and then deletes it
+again.  When the boot image has little slack, the add/delete sequence
+corrupts the flattened tree, and the kernel cannot unflatten it: it hangs
+before init with no console output.
+
+Keep the command-line pstore reader, but stop modifying the DT that is
+handed to the kernel.  A board that needs the fixup can still add the
+node in its own DT.
+
+diff --git a/cmd/pstore.c b/cmd/pstore.c
+--- a/cmd/pstore.c
++++ b/cmd/pstore.c
+@@ -582,3 +582,12 @@
+ void fdt_fixup_pstore(void *blob)
+ {
++	/*
++	 * The boot image's DT already describes the ramoops region.  Adding
++	 * and deleting a node here corrupts the blob when the image has
++	 * little slack, and the kernel then fails to unflatten it.  Keep
++	 * the command-line reader only.
++	 */
++	(void)blob;
++	return;
++
+ 	char node[32];

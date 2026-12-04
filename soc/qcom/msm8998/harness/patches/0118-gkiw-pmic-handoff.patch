@@ -1,0 +1,77 @@
+From 93a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Fri, 4 Dec 2026 14:40:00 +0100
+Subject: [PATCH] gkiw: keep the PMIC watchdog armed across the Linux handoff
+
+The AP watchdog arm from U-Boot does not bite on this platform, and 0117
+disarmed the PMIC watchdog before booting Linux.  A kernel hang before the
+Linux watchdog driver therefore left the phone wedged with a stale U-Boot
+gadget and needed a human power cycle.
+
+Keep the PMIC watchdog armed for 90 s across the handoff (Linux pets the same
+block once pm8916-wdt probes), re-arm it for each complete fastboot command,
+and keep the AP watchdog arm.  A pre-driver hang now resets to EDL/ABL, where
+the host-side recovery daemon can bring the phone back automatically.
+
+diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
+--- a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
++++ b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
+@@ -259,24 +259,25 @@
+  */
+ void gkiw_board_preboot(void)
+ {
+-	int ret;
+-
+ 	/*
+-	 * The PMIC watchdog is only the U-Boot-session backstop.  Disarm it
+-	 * before Linux, otherwise its 90 s reset cuts a healthy userspace
+-	 * session short.  Keep a single AP-watchdog arm for the handoff; the
+-	 * Linux qcom-wdt driver takes the same block over once it probes.
++	 * Keep the PMIC watchdog armed across the handoff: if Linux hangs
++	 * before its watchdog driver probes, the PMIC still resets the SoC
++	 * and the host-side recovery daemon can bring it back.  Linux pets
++	 * the same block once pm8916-wdt/qcom-wdt probe.
+ 	 */
+-	ret = pmi8998_watchdog_disarm();
+-	if (ret)
+-		printf("gkiw: PMIC watchdog disarm failed (%d)\n", ret);
+-	else
+-		printf("gkiw: PMIC watchdog disarmed\n");
++	pmi8998_watchdog_arm(90);
++	printf("gkiw: PMIC watchdog armed for 90 s\n");
+ 
+ 	gkiw_ap_wdt_arm(30);
+ 	printf("gkiw: AP watchdog armed for 30 s\n");
+ }
+ 
++/* Called only for complete fastboot commands; keep the PMIC backstop live. */
++void gkiw_board_fastboot_command(void)
++{
++	pmi8998_watchdog_arm(90);
++}
++
+ static void gkiw_power_check(void)
+ {
+ 	int uv, ua = 0, online, charging, current_ret, ret;
+diff --git a/drivers/fastboot/fb_command.c b/drivers/fastboot/fb_command.c
+--- a/drivers/fastboot/fb_command.c
++++ b/drivers/fastboot/fb_command.c
+@@ -276,12 +276,18 @@
+ {
+ }
+ 
++/* Board hook: re-arm a slow backstop for the lifetime of a command. */
++void __weak gkiw_board_fastboot_command(void)
++{
++}
++
+ int fastboot_handle_command(char *cmd_string, char *response)
+ {
+ 	int i;
+ 	char *cmd_parameter;
+ 
+ 	gkiw_board_fastboot_pet();
++	gkiw_board_fastboot_command();
+ 
+ 	cmd_parameter = cmd_string;
+ 	strsep(&cmd_parameter, ":");
