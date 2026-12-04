@@ -636,25 +636,77 @@
  	return 0;
  }
  #else
-@@ -1156,6 +1174,18 @@
+@@ -1133,17 +1151,23 @@
+  * Android writes for "reboot download", at the same register, and the value
+  * the S10+ port's own boot menu uses (`mw.l 0x1586080c 0x12345671; reset`).
+  *
+- * Two things use it.  A fastboot session that never gets a command resets
+- * after a timeout, so a loader whose USB does not come up returns to a state
+- * the host can flash without a finger on the volume key.  A panic or a hang
+- * resets the same way after a pause long enough to read the message off the
+- * panel.  A received fastboot command restarts the idle timer, so a working
++ * Two timeouts, and they now go different ways.
++ *
++ * A fastboot session that never gets a command, or one that goes idle for
++ * long enough, resets with a normal boot: S-Boot reloads the boot partition,
++ * which is this loader again, and fastboot comes back without Odin in the
++ * middle.  A received fastboot command restarts the idle timer, so a working
+  * session is never interrupted mid-debug.
++ *
++ * A panic or a hang still asks S-Boot for download mode after a pause long
++ * enough to read the message off the panel.  That is deliberate: a build
++ * whose USB or storage is broken would otherwise reboot into itself forever,
++ * and download mode is the state the host can flash from.
+  */
+ #define EXYNOS_BOOT_MODE_REG		0x1586080c
+ #define EXYNOS_BOOT_MODE_DOWNLOAD	0x12345671
+-#define EXYNOS_DLMODE_BOOT_MS		120000
+-#define EXYNOS_DLMODE_IDLE_MS		120000
++#define EXYNOS_BOOT_TIMEOUT_MS		120000
++#define EXYNOS_IDLE_TIMEOUT_MS		120000
+ #define EXYNOS_DLMODE_SHOW_MS		20000
+ 
+ 
+@@ -1156,6 +1180,22 @@
  	do_reset(NULL, 0, 0, NULL);
  }
  
 +/*
-+ * A plain reset, for fastboot reboot and reboot-bootloader.  The boot-mode
-+ * word is cleared first: if the idle watchdog had asked for download mode,
-+ * leaving the word set would take this reset there as well.
++ * A normal reset, back into this loader.  The boot-mode word is cleared
++ * first: leaving a download-mode request set would take the reset to Odin.
 + */
-+void gkiw_fastboot_reboot(void)
++static void exynos_reboot_loader(void)
 +{
 +	printf("gkiw: rebooting back to the loader\n");
 +	writel(0, (void __iomem *)EXYNOS_BOOT_MODE_REG);
 +	do_reset(NULL, 0, 0, NULL);
 +}
 +
++void gkiw_fastboot_reboot(void)
++{
++	exynos_reboot_loader();
++}
++
  void gkiw_fastboot_activity(void)
  {
  	gkiw_activity_seen = true;
+@@ -1167,13 +1207,13 @@
+ 	ulong now = get_timer(0);
+ 
+ 	if (gkiw_activity_seen) {
+-		if (now - gkiw_last_activity < EXYNOS_DLMODE_IDLE_MS)
++		if (now - gkiw_last_activity < EXYNOS_IDLE_TIMEOUT_MS)
+ 			return;
+-	} else if (now < EXYNOS_DLMODE_BOOT_MS) {
++	} else if (now < EXYNOS_BOOT_TIMEOUT_MS) {
+ 		return;
+ 	}
+ 
+-	exynos_download_mode();
++	exynos_reboot_loader();
+ }
+ 
+ void gkiw_board_hang(void)
 --- /dev/null
 +++ b/drivers/phy/phy-exynos9820-ufs.c
 @@ -0,0 +1,285 @@

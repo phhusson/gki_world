@@ -308,9 +308,11 @@ response.
 - `board_panic_display()` draws the console record directly into the
   framebuffer and triggers the DECON, so a synchronous abort leaves ESR, ELR
   and the register dump on the panel.
-- `0x1586080c = 0x12345671` asks S-Boot for Odin mode on the next reset.  A
-  cyclic watchdog uses it for the 120 s no-fastboot timeout, panics (20 s) and
-  hangs (20 s), which keeps the flash/test loop usable without a UART.
+- `0x1586080c = 0x12345671` asks S-Boot for Odin mode on the next reset.
+  The 120 s idle watchdog instead clears that word and resets normally, so
+  S-Boot reloads the loader and fastboot comes back.  Panics and hangs still
+  set the word and return to Odin after a 20 s pause, so a loader whose USB
+  is broken remains flashable.
 
 ### USB attach
 

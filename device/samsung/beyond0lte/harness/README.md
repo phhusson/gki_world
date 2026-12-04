@@ -111,12 +111,10 @@ The loader now boots on hardware and gives evidence without a UART.
   `SYS_CONSOLE_IS_IN_ENV` takes the "scan the stdio list" `console_init_r()`
   path, whose `console_devices_set()` writes through the never-allocated
   `console_devices[file]` pointer.
-- Automatic return to Odin mode: writing `0x12345671` to `0x1586080c` and
-  resetting makes S-Boot enter its download mode (the S10+ boot menu uses the
-  same word).  The board arms a cyclic watchdog: no fastboot command for
-  120 s, a panic, or a hang resets back to download mode.  This makes a
-  loader whose USB does not come up recoverable without a finger on the
-  volume key.
+- Idle watchdog: no fastboot command for 120 s clears the boot-mode word and
+  resets normally, so S-Boot reloads the loader and fastboot returns.  Panics
+  and hangs still write `0x12345671` and return to Odin after a 20 s pause,
+  which keeps a loader whose USB is broken flashable.
 - MAX77705 MUIC I2C: the Type-C/charger chip is on the CMGP3 USI block
   (`0x15d60000`, MUIC half at 7-bit `0x25`).  A small polled driver using the
   vendor register map reads and writes it; `USB path to AP ok` means the
