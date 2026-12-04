@@ -323,6 +323,31 @@ static void setup_gadget(void)
  * of megabytes into the initramfs.  Then start the coprocessors whose first
  * probe ran before the firmware was available.
  */
+/* The WCN3990 firmware crashes without the DIAG router on QRTR. */
+static void start_diag_router(void)
+{
+	pid_t pid = fork();
+
+	if (pid == 0) {
+		execl("/usr/bin/diag-router", "diag-router", NULL);
+		_exit(127);
+	}
+}
+
+/* The modem reads its EFS partitions through rmtfs over QRTR. */
+static void start_rmtfs(void)
+{
+	make_dir("/mnt/efs");
+	system("ln -sf /dev/sdf1 /mnt/efs/modem_fs1; "
+	       "ln -sf /dev/sdf2 /mnt/efs/modem_fs2; "
+	       "ln -sf /dev/sdf3 /mnt/efs/modem_fsc; "
+	       "ln -sf /dev/sdf4 /mnt/efs/modem_fsg");
+	if (fork() == 0) {
+		execl("/usr/bin/rmtfs", "rmtfs", "-s", "/mnt/efs", NULL);
+		_exit(127);
+	}
+}
+
 static void stock_firmware(void)
 {
 	int ret;
@@ -679,6 +704,8 @@ int main(void)
 	dup2(fd, 2);
 
 	install_applets();
+	start_diag_router();
+	start_rmtfs();
 	stock_firmware();
 	gkiw_mark(0x474b0004);
 

@@ -97,10 +97,16 @@ Blocked / next:
   WCN3990 rails and `rf_clk2_pin` are on and MSS/ADSP/SLPI are running.  The
   `anoc2` SMMU was enabled as a test: it probes and the board survives, but
   the `wlfw` service is still absent (the GPU/camera SMMUs fail with `-110`,
-  so that build was reverted).  The remaining suspects are the
-  `qcom,wcn3990-pmu` power sequencer (the driver is a module and the Pro1 DT
-  has no PMU node) and a missing WCN3990 QRTR/GLINK endpoint.  The QRTR
-  service list currently has no `wlfw` entry.
+  so that build was reverted).  The pmaports Pro1 recipe was then replicated:
+  `diag-router`, `rmtfs`, `libqrtr`, the Pro1 `board-2.bin` and the generic
+  `wlanmdsp.mbn` are now in the initramfs, and `diag-router`/`rmtfs` run from
+  init.  `wlfw` is still absent.  Next suspects are the kernel-side
+  `qcom_rmtfs_mem`/FastRPC/rfsa stack (the modem file service, currently a
+  module and without an `adsprpcd`/rfsa userspace) and the `.mdt`/`.mbn`
+  firmware split: pmaports uses the monolithic `qcom/msm8998/fxtec/*.mbn`
+  files and `firmware-name` properties, while this image uses the stock
+  `sde5/image` `.mdt` + `.b*` payloads.  Using the msm8998-mainline kernel
+  instead of v7.3.6 is the other remaining option.
 - **Microphone/audio**: the ADSP is now running and exposes the SLIMbus
   service; the WCD934x codec, SLIMbus controller and sound-card machine nodes
   are still missing.
