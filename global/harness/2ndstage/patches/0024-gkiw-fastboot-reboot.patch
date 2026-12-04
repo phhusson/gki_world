@@ -1,0 +1,52 @@
+--- a/drivers/fastboot/fb_command.c
++++ b/drivers/fastboot/fb_command.c
+@@ -46,6 +46,7 @@
+ static u32 fastboot_bytes_expected;
+ 
+ static void okay(char *, char *);
++static void reboot_normal(char *, char *);
+ static void boot_image(char *, char *);
+ static void getvar(char *, char *);
+ static void download(char *, char *);
+@@ -113,7 +114,7 @@
+ 	},
+ 	[FASTBOOT_COMMAND_REBOOT] =  {
+ 		.command = "reboot",
+-		.dispatch = CONFIG_IS_ENABLED(FASTBOOT_REBOOT, (okay), (NULL))
++		.dispatch = CONFIG_IS_ENABLED(FASTBOOT_REBOOT, (reboot_normal), (NULL))
+ 	},
+ 	[FASTBOOT_COMMAND_REBOOT_BOOTLOADER] =  {
+ 		.command = "reboot-bootloader",
+@@ -163,7 +164,7 @@
+ 	},
+ 	[FASTBOOT_COMMAND_REBOOT] =  {
+ 		.command = "reboot",
+-		.dispatch = okay
++		.dispatch = reboot_normal
+ 	},
+ 	[FASTBOOT_COMMAND_REBOOT_BOOTLOADER] =  {
+ 		.command = "reboot-bootloader",
+@@ -369,6 +370,23 @@
+ 	fastboot_okay(NULL, response);
+ }
+ 
++/*
++ * The fastboot "reboot" command has to actually reset the board.  Upstream
++ * dispatches it to okay(), which only acknowledges: on a board whose next
++ * stage is another bootloader that means the host waits for a device that
++ * never goes away until the idle watchdog fires.  The board overrides the
++ * hook to clear the boot-mode word and reset.
++ */
++__weak void gkiw_fastboot_reboot(void)
++{
++}
++
++static void reboot_normal(char *cmd_parameter, char *response)
++{
++	fastboot_okay(NULL, response);
++	gkiw_fastboot_reboot();
++}
++
+ /**
+  * boot_image() - accept "boot"; the downloaded image is started afterwards
+  *

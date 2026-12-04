@@ -1,0 +1,2514 @@
+--- a/drivers/phy/Kconfig
++++ b/drivers/phy/Kconfig
+@@ -269,6 +269,24 @@
+ 
+ 	  This PHY is found on MT76x8 devices supporting USB.
+ 
++config PHY_SAMSUNG_UFS
++	bool "Samsung SoC series UFS PHY driver"
++	depends on PHY && CLK
++	depends on ARCH_EXYNOS
++	select REGMAP
++	select SYSCON
++	help
++	  Enable the UFS PHY of the Samsung Exynos SoC series.  This is the
++	  part shared by every SoC of the family; the calibration data of a
++	  given SoC comes with the option for that SoC below.
++
++config PHY_EXYNOS9820_UFS
++	bool "Samsung Exynos9820 UFS PHY calibration data"
++	depends on PHY_SAMSUNG_UFS
++	help
++	  Add the UFS PHY calibration data of the Samsung Exynos9820 SoC,
++	  which is what the embedded storage of that SoC is reached over.
++
+ config PHY_EXYNOS_USBDRD
+ 	bool "Exynos SoC series USB DRD PHY driver"
+ 	depends on PHY && CLK
+--- a/drivers/phy/Makefile
++++ b/drivers/phy/Makefile
+@@ -38,6 +38,8 @@
+ obj-$(CONFIG_MESON_AXG_MIPI_DPHY) += meson-axg-mipi-dphy.o
+ obj-$(CONFIG_MESON_AXG_MIPI_PCIE_ANALOG_PHY) += meson-axg-mipi-pcie-analog.o
+ obj-$(CONFIG_OMAP_USB2_PHY) += omap-usb2-phy.o
++obj-$(CONFIG_PHY_SAMSUNG_UFS) += phy-samsung-ufs.o
++obj-$(CONFIG_PHY_EXYNOS9820_UFS) += phy-exynos9820-ufs.o
+ obj-$(CONFIG_KEYSTONE_USB_PHY) += keystone-usb-phy.o
+ obj-$(CONFIG_MT7620_USB_PHY) += mt7620-usb-phy.o
+ obj-$(CONFIG_MT76X8_USB_PHY) += mt76x8-usb-phy.o
+--- a/drivers/soc/samsung/exynos-pmu.c
++++ b/drivers/soc/samsung/exynos-pmu.c
+@@ -92,6 +92,9 @@
+ 		.compatible = "samsung,exynos850-pmu",
+ 		.data = (ulong)&exynos850_pmu_data
+ 	},
++	{
++		.compatible = "samsung,exynos9820-pmu",
++	},
+ 	{ /* sentinel */ }
+ };
+ 
+--- a/drivers/ufs/Kconfig
++++ b/drivers/ufs/Kconfig
+@@ -73,6 +73,21 @@
+ 	  platform driver. UFS host on Renesas needs some vendor
+ 	  specific configuration before accessing the hardware.
+ 
++config UFS_EXYNOS
++	bool "Samsung Exynos specific hooks to the UFS controller driver"
++	depends on UFS
++	depends on CLK
++	depends on PHY_EXYNOS9820_UFS
++	select BOUNCE_BUFFER
++	help
++	  This selects the Samsung Exynos additions to the UFS host controller
++	  driver: the vendor's own register block, the clock the link periods
++	  are computed from, and the four calibration steps the link of this
++	  controller has to be taken through.
++
++	  Select this if you boot from the embedded storage of an Exynos SoC.
++	  If unsure, say N.
++
+ config UFS_ROCKCHIP
+ 	bool "Rockchip specific hooks to UFS controller platform driver"
+ 	depends on UFS
+--- a/drivers/ufs/Makefile
++++ b/drivers/ufs/Makefile
+@@ -6,6 +6,7 @@
+ obj-$(CONFIG_UFS) += ufs-uclass.o
+ obj-$(CONFIG_UFS_AMD_VERSAL2) += ufs-amd-versal2.o ufshcd-dwc.o
+ obj-$(CONFIG_UFS_CADENCE) += cdns-platform.o
++obj-$(CONFIG_UFS_EXYNOS) += ufs-exynos.o
+ obj-$(CONFIG_UFS_MEDIATEK) += ufs-mediatek.o
+ obj-$(CONFIG_UFS_PCI) += ufs-pci.o
+ obj-$(CONFIG_UFS_QCOM) += ufs-qcom.o
+--- a/drivers/ufs/ufs-uclass.c
++++ b/drivers/ufs/ufs-uclass.c
+@@ -43,6 +43,14 @@
+ #define QUERY_REQ_RETRIES 3
+ /* Query request timeout */
+ #define QUERY_REQ_TIMEOUT 1500 /* 1.5 seconds */
++/*
++ * A command bound for a logical unit gets more room than a query does, but not
++ * the thirty seconds an operating system hands out.  Measured on the phone this
++ * was written for, a device that answers at all answers in under fifty
++ * milliseconds, so a wait that runs into seconds is a fault and not patience,
++ * and a long limit only draws the fault out.
++ */
++#define SCSI_CMD_TIMEOUT 5000 /* 5 seconds, a hundred times the measured wait */
+ 
+ /* maximum timeout in ms for a general UIC command */
+ #define UFS_UIC_CMD_TIMEOUT	1000
+@@ -671,9 +679,26 @@
+ 	response_offset = offsetof(struct utp_transfer_cmd_desc, response_upiu);
+ 	prdt_offset = offsetof(struct utp_transfer_cmd_desc, prd_table);
+ 
+-	utrdlp->response_upiu_offset = cpu_to_le16(response_offset >> 2);
+-	utrdlp->prd_table_offset = cpu_to_le16(prdt_offset >> 2);
+-	utrdlp->response_upiu_length = cpu_to_le16(ALIGNED_UPIU_SIZE >> 2);
++	/*
++	 * These three are counted in double words, except on hosts that count
++	 * them in bytes and say so with the quirk below.  Getting it wrong
++	 * costs nothing at the time: the request is laid out, the host takes
++	 * it and finishes it, and the response is simply written somewhere
++	 * other than where it is read back from, so what comes back is
++	 * whatever was in that memory before.
++	 */
++	if (hba->quirks & UFSHCD_QUIRK_PRDT_BYTE_GRAN) {
++		utrdlp->response_upiu_offset = cpu_to_le16(response_offset);
++		utrdlp->prd_table_offset = cpu_to_le16(prdt_offset);
++		utrdlp->response_upiu_length =
++					cpu_to_le16(ALIGNED_UPIU_SIZE);
++	} else {
++		utrdlp->response_upiu_offset =
++					cpu_to_le16(response_offset >> 2);
++		utrdlp->prd_table_offset = cpu_to_le16(prdt_offset >> 2);
++		utrdlp->response_upiu_length =
++					cpu_to_le16(ALIGNED_UPIU_SIZE >> 2);
++	}
+ 
+ 	hba->ucd_req_ptr = (struct utp_upiu_req *)hba->ucdl;
+ 	hba->ucd_rsp_ptr =
+@@ -709,6 +734,18 @@
+ 		return -ENOMEM;
+ 	}
+ 
++	/*
++	 * Handed to the controller as it stands, so none of it may start as
++	 * whatever was in this memory before.  The descriptor of a data
++	 * segment has a field this driver never writes, which the standard
++	 * requires to be zero, and a controller that checks it refuses the
++	 * whole command.
++	 */
++	memset(hba->utrdl, 0, ALIGN(sizeof(struct utp_transfer_req_desc),
++				    ARCH_DMA_MINALIGN));
++	memset(hba->ucdl, 0, ALIGN(sizeof(struct utp_transfer_cmd_desc),
++				   ARCH_DMA_MINALIGN));
++
+ 	return 0;
+ }
+ 
+@@ -895,6 +932,7 @@
+ 	hba->dev_cmd.type = cmd_type;
+ 
+ 	ufshcd_prepare_req_desc_hdr(hba, &upiu_flags, DMA_NONE);
++	ufshcd_ops_setup_xfer_req(hba, TASK_TAG, false);
+ 	switch (cmd_type) {
+ 	case DEV_CMD_TYPE_QUERY:
+ 		ufshcd_prepare_utp_query_req_upiu(hba, upiu_flags);
+@@ -909,13 +947,40 @@
+ 	return ret;
+ }
+ 
+-static int ufshcd_send_command(struct ufs_hba *hba, unsigned int task_tag)
++static int ufshcd_send_command(struct ufs_hba *hba, unsigned int task_tag,
++			       unsigned long timeout_ms)
+ {
++	u32 mask = 1 << task_tag;
+ 	unsigned long start;
+ 	u32 intr_status;
+ 	u32 enabled_intr_status;
+ 
+-	ufshcd_writel(hba, 1 << task_tag, REG_UTP_TRANSFER_REQ_DOOR_BELL);
++	/*
++	 * The slot is claimed by writing its bit and given back by the
++	 * controller once it is done with it.  Claiming a slot that is still
++	 * held does nothing whatever, so one request that never finished would
++	 * otherwise take down every request after it.  Take the slot back
++	 * first.  The register that releases it is written twice, with the
++	 * mask and with its complement, because only one slot is ever in use
++	 * here and that way it does not matter which way round the register
++	 * reads.
++	 */
++	if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) & mask) {
++		dev_err(hba->dev, "slot %u was still held, taking it back\n",
++			task_tag);
++
++		ufshcd_writel(hba, mask, REG_UTP_TRANSFER_REQ_LIST_CLEAR);
++		ufshcd_writel(hba, ~mask, REG_UTP_TRANSFER_REQ_LIST_CLEAR);
++
++		if (ufshcd_wait_for_register(hba,
++					     REG_UTP_TRANSFER_REQ_DOOR_BELL,
++					     mask, 0, 100)) {
++			dev_err(hba->dev, "the slot would not come back\n");
++			return -EBUSY;
++		}
++	}
++
++	ufshcd_writel(hba, mask, REG_UTP_TRANSFER_REQ_DOOR_BELL);
+ 
+ 	/* Make sure doorbell reg is updated before reading interrupt status */
+ 	wmb();
+@@ -928,9 +993,15 @@
+ 
+ 		if (hba->max_pwr_info.info.pwr_rx != SLOWAUTO_MODE &&
+ 		    hba->max_pwr_info.info.pwr_tx != SLOWAUTO_MODE) {
+-			if (get_timer(start) > QUERY_REQ_TIMEOUT) {
++			if (get_timer(start) > timeout_ms) {
+ 				dev_err(hba->dev,
+ 					"Timedout waiting for UTP response\n");
++				dev_err(hba->dev,
++					"  doorbell %08x, run %08x, status %08x, irq %08x\n",
++					ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL),
++					ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_LIST_RUN_STOP),
++					ufshcd_readl(hba, REG_CONTROLLER_STATUS),
++					intr_status);
+ 				return -ETIMEDOUT;
+ 			}
+ 		}
+@@ -1034,7 +1105,7 @@
+ 	if (err)
+ 		return err;
+ 
+-	err = ufshcd_send_command(hba, TASK_TAG);
++	err = ufshcd_send_command(hba, TASK_TAG, QUERY_REQ_TIMEOUT);
+ 	if (err)
+ 		return err;
+ 
+@@ -1614,21 +1685,32 @@
+ 	ufshcd_cache_flush(hba->ucd_rsp_ptr, sizeof(*hba->ucd_rsp_ptr));
+ }
+ 
++/*
++ * How much of a transfer a single descriptor entry may cover.  A host that
++ * asks for nothing in particular gets the largest the field itself can hold.
++ */
++static u32 ufshcd_segment_size(struct ufs_hba *hba)
++{
++	return hba->max_segment_size ? hba->max_segment_size : MAX_PRDT_ENTRY;
++}
++
+ static inline void prepare_prdt_desc(struct ufs_hba *hba,
+ 				     struct ufshcd_sg_entry *entry,
+ 				     unsigned char *buf, ulong len)
+ {
+ 	dma_addr_t da = dev_phys_to_bus(hba->dev, (phys_addr_t)(uintptr_t)buf);
+ 
++	memset(entry, 0, sizeof(*entry));
+ 	entry->size = cpu_to_le32(len) | GENMASK(1, 0);
+ 	entry->base_addr = cpu_to_le32(lower_32_bits(da));
+ 	entry->upper_addr = cpu_to_le32(upper_32_bits(da));
+ }
+ 
+-static void prepare_prdt_table(struct ufs_hba *hba, struct scsi_cmd *pccb)
++static int prepare_prdt_table(struct ufs_hba *hba, struct scsi_cmd *pccb)
+ {
+ 	struct utp_transfer_req_desc *req_desc = hba->utrdl;
+ 	struct ufshcd_sg_entry *prd_table = hba->ucd_prdt_ptr;
++	u32 segment = ufshcd_segment_size(hba);
+ 	ulong datalen = pccb->datalen;
+ 	int table_length;
+ 	u8 *buf;
+@@ -1637,24 +1719,37 @@
+ 	if (!datalen) {
+ 		req_desc->prd_table_length = 0;
+ 		ufshcd_cache_flush(req_desc, sizeof(*req_desc));
+-		return;
++		return 0;
++	}
++
++	table_length = DIV_ROUND_UP(pccb->datalen, segment);
++	if (table_length > MAX_BUFF) {
++		dev_err(hba->dev,
++			"%lu bytes need %d table entries and there are %d\n",
++			datalen, table_length, MAX_BUFF);
++		return -EINVAL;
+ 	}
+ 
+-	table_length = DIV_ROUND_UP(pccb->datalen, MAX_PRDT_ENTRY);
+ 	buf = pccb->pdata;
+ 	i = table_length;
+ 	while (--i) {
+ 		prepare_prdt_desc(hba, &prd_table[table_length - i - 1], buf,
+-				  MAX_PRDT_ENTRY - 1);
+-		buf += MAX_PRDT_ENTRY;
+-		datalen -= MAX_PRDT_ENTRY;
++				  segment - 1);
++		buf += segment;
++		datalen -= segment;
+ 	}
+ 
+ 	prepare_prdt_desc(hba, &prd_table[table_length - i - 1], buf, datalen - 1);
+ 
+-	req_desc->prd_table_length = table_length;
++	/* Counted in entries, or in bytes on hosts that ask for bytes. */
++	if (hba->quirks & UFSHCD_QUIRK_PRDT_BYTE_GRAN)
++		req_desc->prd_table_length = table_length * sizeof(*prd_table);
++	else
++		req_desc->prd_table_length = table_length;
+ 	ufshcd_cache_flush(prd_table, sizeof(*prd_table) * table_length);
+ 	ufshcd_cache_flush(req_desc, sizeof(*req_desc));
++
++	return 0;
+ }
+ 
+ /*
+@@ -1673,27 +1768,46 @@
+ 	pccb->sensedatalen = len;
+ }
+ 
+-static int ufs_scsi_exec(struct udevice *scsi_dev, struct scsi_cmd *pccb)
++static int ufs_scsi_exec_once(struct udevice *scsi_dev, struct scsi_cmd *pccb)
+ {
+ 	struct ufs_hba *hba = dev_get_uclass_priv(scsi_dev->parent);
+ 	u32 upiu_flags;
+-	int ocs, result = 0;
++	int ocs, ret, result = 0;
+ 	u8 scsi_status;
+ 
+ 	pccb->status = 0;
+ 	pccb->sensedatalen = 0;
+ 
+ 	ufshcd_prepare_req_desc_hdr(hba, &upiu_flags, pccb->dma_dir);
++	ufshcd_ops_setup_xfer_req(hba, TASK_TAG, true);
+ 	ufshcd_prepare_utp_scsi_cmd_upiu(hba, pccb, upiu_flags);
+-	prepare_prdt_table(hba, pccb);
++	ret = prepare_prdt_table(hba, pccb);
++	if (ret)
++		return ret;
+ 
+ 	ufshcd_cache_flush(pccb->pdata, pccb->datalen);
+ 
+-	ufshcd_send_command(hba, TASK_TAG);
++	ret = ufshcd_send_command(hba, TASK_TAG, SCSI_CMD_TIMEOUT);
++	if (ret)
++		return ret;
+ 
+ 	ufshcd_cache_invalidate(pccb->pdata, pccb->datalen);
+ 
+ 	ocs = ufshcd_get_tr_ocs(hba);
++
++	/*
++	 * Some hosts report a fatal error of their own where there is none.
++	 * Where the device sent a response frame back, the command did reach
++	 * it and did come back, so what the device said is what counts and
++	 * the host's complaint is discarded.
++	 */
++	if ((hba->quirks & UFSHCD_QUIRK_BROKEN_OCS_FATAL_ERROR) &&
++	    ocs == OCS_FATAL_ERROR &&
++	    ufshcd_get_req_rsp(hba->ucd_rsp_ptr) == UPIU_TRANSACTION_RESPONSE) {
++		dev_dbg(hba->dev, "host claimed a fatal error, device answered\n");
++		ocs = OCS_SUCCESS;
++	}
++
+ 	switch (ocs) {
+ 	case OCS_SUCCESS:
+ 		result = ufshcd_get_req_rsp(hba->ucd_rsp_ptr);
+@@ -1704,8 +1818,13 @@
+ 			scsi_status = result & MASK_SCSI_STATUS;
+ 			if (scsi_status) {
+ 				pccb->status = scsi_status;
+-				if (scsi_status == S_CHECK_COND)
++				if (scsi_status == S_CHECK_COND) {
+ 					ufs_scsi_copy_sense(hba, pccb);
++					return -EAGAIN;
++				}
++				dev_err(hba->dev,
++					"device refused the command: result %08x, status %02x\n",
++					result, scsi_status);
+ 				return -EINVAL;
+ 			}
+ 
+@@ -2212,7 +2331,14 @@
+ 
+ 	scsi_plat = dev_get_uclass_plat(scsi_dev);
+ 	scsi_plat->max_id = UFSHCD_MAX_ID;
+-	scsi_plat->max_lun = UFS_MAX_LUNS;
++	/*
++	 * Everything this board boots from lives on the first logical unit.
++	 * The identifier can go as high as UFS_MAX_LUNS, but a unit that the
++	 * device has not been given does not answer at all rather than saying
++	 * so, and every one of them then costs a full command timeout, which
++	 * is minutes of waiting after the disk has already been found.
++	 */
++	scsi_plat->max_lun = 1;
+ 	scsi_plat->max_bytes_per_req = UFS_MAX_BYTES;
+ 
+ 	hba->dev = ufs_dev;
+@@ -2235,6 +2361,14 @@
+ 		return err;
+ 	}
+ 
++	/*
++	 * How much one descriptor entry may cover is the host's to say, and it
++	 * has just said it.  The table holds a fixed number of entries, so the
++	 * largest request that can be laid out follows from the two.
++	 */
++	scsi_plat->max_bytes_per_req = (unsigned long)MAX_BUFF *
++				       ufshcd_segment_size(hba);
++
+ 	/* Read capabilities registers */
+ 	hba->capabilities = ufshcd_readl(hba, REG_CONTROLLER_CAPABILITIES);
+ 	if (hba->quirks & UFSHCD_QUIRK_BROKEN_64BIT_ADDRESS)
+@@ -2299,23 +2433,67 @@
+ #if IS_ENABLED(CONFIG_BOUNCE_BUFFER)
+ static int ufs_scsi_buffer_aligned(struct udevice *scsi_dev, struct bounce_buffer *state)
+ {
+-#ifdef CONFIG_PHYS_64BIT
+ 	struct ufs_hba *hba = dev_get_uclass_priv(scsi_dev->parent);
+ 	uintptr_t ubuf = (uintptr_t)state->user_buffer;
+-	size_t len = state->len_aligned;
+ 
+-	/* Check if below 32bit boundary */
+-	if ((hba->quirks & UFSHCD_QUIRK_BROKEN_64BIT_ADDRESS) &&
+-	    ((ubuf >> 32) || (ubuf + len) >> 32)) {
+-		dev_dbg(scsi_dev, "Buffer above 32bit boundary %lx-%lx\n",
+-			ubuf, ubuf + len);
++	/*
++	 * A host that is told the size of a descriptor entry as a power of two
++	 * works in whole units of that size, and a buffer beginning anywhere
++	 * else leaves it with a transfer it cannot express.  It does not say
++	 * so: it keeps the slot, raises no interrupt and never finishes.
++	 */
++	if (hba->dma_alignment && (ubuf & (hba->dma_alignment - 1))) {
++		static int powiedziane;
++
++		if (powiedziane < 3) {
++			powiedziane++;
++			dev_info(scsi_dev,
++				 "buffer %lx is off the %u byte boundary, going through one that is not\n",
++				 ubuf, hba->dma_alignment);
++		}
+ 		return 0;
+ 	}
++
++#ifdef CONFIG_PHYS_64BIT
++	{
++		size_t len = state->len_aligned;
++
++		/* Check if below 32bit boundary */
++		if ((hba->quirks & UFSHCD_QUIRK_BROKEN_64BIT_ADDRESS) &&
++		    ((ubuf >> 32) || (ubuf + len) >> 32)) {
++			dev_dbg(scsi_dev, "Buffer above 32bit boundary %lx-%lx\n",
++				ubuf, ubuf + len);
++			return 0;
++		}
++	}
+ #endif
+ 	return 1;
+ }
+ #endif	/* CONFIG_BOUNCE_BUFFER */
+ 
++/*
++ * A device fresh out of reset answers the first command it is given with a
++ * check condition, its way of saying that it has just been reset.  Asking it
++ * for the detail clears the condition, and the command is then given again.
++ * A handful of goes is plenty, and the count is there so that a device that
++ * complains about everything cannot hold the boot forever.
++ */
++#define UFS_CHECK_COND_TRIES	4
++
++static int ufs_scsi_exec(struct udevice *scsi_dev, struct scsi_cmd *pccb)
++{
++	int ret, i;
++
++	for (i = 0; i < UFS_CHECK_COND_TRIES; i++) {
++		ret = ufs_scsi_exec_once(scsi_dev, pccb);
++		if (ret != -EAGAIN)
++			return ret;
++
++	}
++
++	return ret;
++}
++
+ static struct scsi_ops ufs_ops = {
+ 	.exec		= ufs_scsi_exec,
+ #if IS_ENABLED(CONFIG_BOUNCE_BUFFER)
+--- a/drivers/ufs/ufs.h
++++ b/drivers/ufs/ufs.h
+@@ -531,6 +531,13 @@
+ 				   enum ufs_notify_change_status);
+ 	int (*phy_initialization)(struct ufs_hba *hba);
+ 	int (*device_reset)(struct ufs_hba *hba);
++	/*
++	 * Called once a request has been laid out and before the doorbell is
++	 * rung, for hosts that have to be told what kind of request sits in a
++	 * slot.  @is_scsi_cmd separates a command meant for a logical unit
++	 * from a request meant for the device itself.
++	 */
++	void (*setup_xfer_req)(struct ufs_hba *hba, int tag, bool is_scsi_cmd);
+ };
+ 
+ enum ufshcd_quirks {
+@@ -706,6 +713,15 @@
+ 	u32			intr_mask;
+ 	enum ufshcd_quirks	quirks;
+ 
++	/*
++	 * What the host demands of the buffer a transfer is read into or
++	 * written from: the most that one descriptor entry may cover, and the
++	 * boundary the buffer has to begin on.  A host that demands neither
++	 * leaves both at zero, and the core then keeps to its own limits.
++	 */
++	u32			max_segment_size;
++	u32			dma_alignment;
++
+ 	/* Virtual memory reference */
+ 	struct utp_transfer_cmd_desc *ucdl;
+ 	struct utp_transfer_req_desc *utrdl;
+@@ -741,6 +757,13 @@
+ 	return 0;
+ }
+ 
++static inline void ufshcd_ops_setup_xfer_req(struct ufs_hba *hba, int tag,
++					    bool is_scsi_cmd)
++{
++	if (hba->ops && hba->ops->setup_xfer_req)
++		hba->ops->setup_xfer_req(hba, tag, is_scsi_cmd);
++}
++
+ static inline int ufshcd_ops_hce_enable_notify(struct ufs_hba *hba,
+ 					       bool status)
+ {
+--- a/dts/upstream/src/arm64/exynos/exynos9820.dtsi
++++ b/dts/upstream/src/arm64/exynos/exynos9820.dtsi
+@@ -546,8 +546,9 @@
+ 			reg = <0x13d60000 0x200>,
+ 			      <0x13d61100 0x200>,
+ 			      <0x13d50000 0x8000>,
+-			      <0x13d70000 0x100>;
+-			reg-names = "hci", "vs_hci", "unipro", "ufsp";
++			      <0x13d70000 0x100>,
++			      <0x13c10700 0x4>;
++			reg-names = "hci", "vs_hci", "unipro", "ufsp", "iocc";
+ 			interrupts = <GIC_SPI 249 IRQ_TYPE_LEVEL_HIGH>;
+ 
+ 			clocks = <&cmu_fsys1 CLK_GOUT_FSYS1_UFS_EMBD_I_ACLK>,
+--- a/dts/upstream/src/arm64/exynos/exynos9820-beyond0lte.dts
++++ b/dts/upstream/src/arm64/exynos/exynos9820-beyond0lte.dts
+@@ -138,3 +138,8 @@
+ &serial0 {
+ 	status = "okay";
+ };
++
++/* Embedded storage: the loader reads it, and fastboot writes it. */
++&ufs_0 {
++	status = "okay";
++};
+--- a/drivers/fastboot/fb_block.c
++++ b/drivers/fastboot/fb_block.c
+@@ -147,7 +147,7 @@
+ 	}
+ 
+ 	*dev_desc = blk_get_dev(interface, device);
+-	if (!dev_desc) {
++	if (!*dev_desc) {
+ 		fastboot_fail("no such device", response);
+ 		return -ENODEV;
+ 	}
+--- a/drivers/fastboot/fb_getvar.c
++++ b/drivers/fastboot/fb_getvar.c
+@@ -371,8 +371,12 @@
+ 	struct blk_desc *dev_desc;
+ 	struct disk_partition part_info;
+ 
+-	r = fastboot_mmc_get_part_info(part_name, &dev_desc, &part_info,
+-				       response);
++	if (CONFIG_IS_ENABLED(FASTBOOT_FLASH_BLOCK))
++		r = fastboot_block_get_part_info(part_name, &dev_desc, &part_info,
++						 response);
++	else
++		r = fastboot_mmc_get_part_info(part_name, &dev_desc, &part_info,
++					       response);
+ 	if (r >= 0) {
+ #ifdef CONFIG_XPL_BUILD
+ 		/* SPL does not pull in filesystem probing just for this getvar. */
+--- a/board/samsung/exynos-mobile/exynos-mobile.c
++++ b/board/samsung/exynos-mobile/exynos-mobile.c
+@@ -28,6 +28,7 @@
+ #include <lmb.h>
+ #include <membuf.h>
+ #include <part.h>
++#include <scsi.h>
+ #include <stdbool.h>
+ #include <string.h>
+ #include <video_font.h>
+@@ -296,6 +297,14 @@
+ 	static char dfu_string[32];
+ 	int i;
+ 
++	/*
++	 * The embedded storage is UFS, and U-Boot reaches it through the SCSI
++	 * uclass: the host driver binds a SCSI device, but the block device
++	 * only exists once the bus is scanned.  Do that here so the partition
++	 * walk below and fastboot find it.
++	 */
++	scsi_scan(true);
++
+ 	blk_desc = exynos_get_boot_blk(&blk_ifname, blk_dev);
+ 	if (!blk_desc) {
+ 		log_info("%s: no block device, storage disabled\n", __func__);
+@@ -330,6 +339,8 @@
+ 			    __func__);
+ 	}
+ 
++	printf("gkiw: storage ready on %s %d\n", blk_ifname, blk_dev);
++
+ 	return 0;
+ }
+ 
+@@ -369,7 +380,10 @@
+ 	 * fastboot without it rather than no boot at all.  The dev second
+ 	 * stage does not enable the MMC backend at all.
+ 	 */
+-#if CONFIG_IS_ENABLED(FASTBOOT_FLASH_MMC)
++#if CONFIG_IS_ENABLED(FASTBOOT_FLASH_BLOCK)
++	blk_dev = blk_get_dev(CONFIG_FASTBOOT_FLASH_BLOCK_INTERFACE_NAME,
++			      CONFIG_FASTBOOT_FLASH_BLOCK_DEVICE_ID);
++#elif CONFIG_IS_ENABLED(FASTBOOT_FLASH_MMC)
+ 	blk_dev = blk_get_dev("mmc", CONFIG_FASTBOOT_FLASH_MMC_DEV);
+ #else
+ 	blk_dev = NULL;
+@@ -409,10 +423,14 @@
+ /*
+  * There is no BCB storage in the dev second stage.  A reset makes S-Boot
+  * reload the flashed boot image, which is this loader again, so the flag
+- * only has to be accepted.
++ * only has to be accepted -- and acted on, or fastboot reboot-bootloader
++ * leaves the host waiting for a reset that never comes.
+  */
++void gkiw_fastboot_reboot(void);
++
+ int fastboot_set_reboot_flag(enum fastboot_reboot_reason reason)
+ {
++	gkiw_fastboot_reboot();
+ 	return 0;
+ }
+ #else
+@@ -1156,6 +1174,18 @@
+ 	do_reset(NULL, 0, 0, NULL);
+ }
+ 
++/*
++ * A plain reset, for fastboot reboot and reboot-bootloader.  The boot-mode
++ * word is cleared first: if the idle watchdog had asked for download mode,
++ * leaving the word set would take this reset there as well.
++ */
++void gkiw_fastboot_reboot(void)
++{
++	printf("gkiw: rebooting back to the loader\n");
++	writel(0, (void __iomem *)EXYNOS_BOOT_MODE_REG);
++	do_reset(NULL, 0, 0, NULL);
++}
++
+ void gkiw_fastboot_activity(void)
+ {
+ 	gkiw_activity_seen = true;
+--- /dev/null
++++ b/drivers/phy/phy-exynos9820-ufs.c
+@@ -0,0 +1,285 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * UFS PHY calibration data for the Samsung Exynos9820 SoC.
++ *
++ * Copyright (c) 2026 Artur Szafraniec <ganggg111@gmail.com>
++ *
++ * Every value below is the one the vendor's own calibration layer writes,
++ * drivers/scsi/ufs/ufs-cal-9820.c of the Samsung kernel for this SoC, and each
++ * line names the line it came from.  That file gives byte offsets into the PMA
++ * block while the tables here use register numbers, so a vendor offset of
++ * 0x6d8 appears as 0x1b6; the gate scripts/check-ufs-phy-cal.py does the
++ * conversion the other way and compares the two tables entry by entry.
++ *
++ * Which of the vendor's tables apply is decided by the board, and the board
++ * says so in its device tree: evt-ver = [01] picks the tables for the second
++ * revision of the silicon, ufs,pmd-attr-gear = [03] picks the gear 3 variant
++ * of the post link table, and brd-for-cal = [01] is BRD_ALL, which drops the
++ * lines marked BRD_ZEBU for the emulator.  The tables for a UFS card are
++ * absent because this SoC's card port is not wired on this phone.
++ *
++ * The vendor keeps separate tables for the two high speed series, rate A and
++ * rate B.  For this SoC they are identical byte for byte, ufs-cal-9820.c:517
++ * against :549 and :542 against :574, so there is one table here and the
++ * series only decides what .set_mode records.
++ */
++
++#include <dm.h>
++#include <generic-phy.h>
++#include <asm/io.h>
++#include <dm/device_compat.h>
++#include <linux/delay.h>
++
++#include "phy-samsung-ufs.h"
++
++/*
++ * Offset of the PMU register that isolates this PHY's pads, and the field in
++ * it.  Taken from the vendor host driver, drivers/scsi/ufs/ufs-exynos.h:390
++ * "#define EXYNOS_PMU_UFS_PHY_OFFSET 0x0724", written by ufs-exynos.c:270
++ * "exynos_pmu_update(EXYNOS_PMU_UFS_PHY_OFFSET, 0x1 << 0, (en ? 1 : 0) << 0)".
++ */
++#define EXYNOS9820_PHY_CTRL			0x724
++#define EXYNOS9820_PHY_CTRL_MASK		0x1
++#define EXYNOS9820_PHY_CTRL_EN			BIT(0)
++
++/*
++ * Distance between the two per lane register banks.  The vendor writes it as
++ * a byte figure, ufs-cal-9820.c:66 "PHY_PMA_TRSV_ADDR(reg, lane) ((reg) +
++ * (0x400 * (lane)))"; here it counts registers, so it is that over four.
++ *
++ * Note that ufs-exynos.h:388 defines the same macro name with 0x140, which is
++ * a leftover: nothing in that tree calls it, every call goes to the 9820 copy
++ * above.  Taking the leftover would put every lane 1 write in the wrong place.
++ */
++#define EXYNOS9820_LANE_STRIDE			(0x400 / 4)
++
++/*
++ * How far the tables reach.  The highest register any of them touches is 0x1ee
++ * on lane 1, which is byte 0x7b8 + 0x400, so the PMA window has to be at least
++ * this long.
++ */
++#define EXYNOS9820_PMA_SPAN			0xc00
++
++#define PHY_TRSV_CFG(o, v)					\
++	PHY_TRSV_REG_CFG_GEAR(o, v, PHY_GEAR_ANY, EXYNOS9820_LANE_STRIDE)
++
++#define PHY_TRSV_CFG_GEAR(o, v, g)				\
++	PHY_TRSV_REG_CFG_GEAR(o, v, g, EXYNOS9820_LANE_STRIDE)
++
++/*
++ * Before the link is started.  Vendor table init_cfg_evt1, ufs-cal-9820.c:226.
++ * The lines of that table that go through the link itself, the PCS and UniPro
++ * attributes, are not here: they are written over DME by the host controller
++ * driver and never reach the PMA block.
++ */
++static const struct samsung_ufs_phy_cfg exynos9820_pre_link_cfg[] = {
++	PHY_COMN_REG_CFG(0x3f, 0x10),		/* :256  0x0fc */
++
++	PHY_TRSV_CFG(0x1b6, 0x40),		/* :258  0x6d8 */
++
++	PHY_TRSV_CFG(0x1c2, 0x25),		/* :260  0x708 */
++	PHY_TRSV_CFG(0x10c, 0x04),		/* :261  0x430 */
++	PHY_TRSV_CFG(0x18a, 0x13),		/* :262  0x628 */
++	PHY_TRSV_CFG(0x19f, 0x19),		/* :263  0x67c */
++	PHY_TRSV_CFG(0x1a2, 0x30),		/* :264  0x688 */
++
++	/* These three are what the second revision of the silicon added. */
++	PHY_TRSV_CFG(0x168, 0x40),		/* :266  0x5a0 */
++	PHY_TRSV_CFG(0x169, 0x38),		/* :267  0x5a4 */
++	PHY_TRSV_CFG(0x1b9, 0x18),		/* :268  0x6e4 */
++
++	PHY_COMN_REG_CFG(0x3f, 0x18),		/* :270  0x0fc */
++	PHY_COMN_REG_CFG(0x3f, 0x00),		/* :271  0x0fc */
++	PHY_DELAY_CFG(200),			/* :272  COMMON_WAIT 0xc8 */
++
++	PHY_CFG_TABLE_END,
++};
++
++/*
++ * After the link has come up.  Vendor table post_init_cfg_evt1_g3,
++ * ufs-cal-9820.c:388.
++ *
++ * The vendor brackets this whole block with a pair of UniPro debug writes,
++ * attribute 0xa006 set to 0x80000000 before it and back to 0 after it,
++ * ufs-cal-9820.c:396 and :447.  Those go over DME, so the host controller
++ * driver owns them and has to keep this call between them.
++ */
++static const struct samsung_ufs_phy_cfg exynos9820_post_link_cfg[] = {
++	PHY_DELAY_CFG(2000),			/* :397  COMMON_WAIT 0x7d0 */
++
++	PHY_COMN_REG_CFG(0x3f, 0x10),		/* :399  0x0fc */
++
++	PHY_TRSV_CFG(0x1b6, 0xc0),		/* :401  0x6d8 */
++	PHY_TRSV_CFG(0x101, 0x06),		/* :402  0x404 */
++	PHY_TRSV_CFG(0x102, 0x06),		/* :403  0x408 */
++	PHY_TRSV_CFG(0x104, 0x01),		/* :404  0x410 */
++	PHY_TRSV_CFG(0x105, 0x11),		/* :405  0x414 */
++
++	PHY_TRSV_CFG(0x193, 0x06),		/* :407  0x64c */
++	PHY_TRSV_CFG(0x19a, 0x00),		/* :408  0x668 */
++	PHY_TRSV_CFG(0x19c, 0x00),		/* :409  0x670 */
++
++	PHY_TRSV_CFG(0x12f, 0x12),		/* :411  0x4bc */
++	PHY_TRSV_CFG(0x131, 0x12),		/* :412  0x4c4 */
++	PHY_TRSV_CFG(0x133, 0x00),		/* :413  0x4cc */
++	PHY_TRSV_CFG(0x135, 0x00),		/* :414  0x4d4 */
++
++	PHY_COMN_REG_CFG(0x27, 0x11),		/* :416  0x09c */
++	PHY_COMN_REG_CFG(0x28, 0x11),		/* :417  0x0a0 */
++	PHY_COMN_REG_CFG(0x43, 0x00),		/* :418  0x10c */
++	PHY_TRSV_CFG(0x119, 0x33),		/* :419  0x464 */
++	PHY_TRSV_CFG(0x11a, 0x37),		/* :420  0x468 */
++	PHY_TRSV_CFG(0x11b, 0x31),		/* :421  0x46c */
++	PHY_TRSV_CFG(0x11c, 0x00),		/* :422  0x470 */
++
++	PHY_TRSV_CFG(0x181, 0x00),		/* :424  0x604 */
++	PHY_TRSV_CFG(0x182, 0x82),		/* :425  0x608 */
++	PHY_TRSV_CFG(0x183, 0x00),		/* :426  0x60c */
++	PHY_TRSV_CFG(0x184, 0x98),		/* :427  0x610 */
++	PHY_TRSV_CFG(0x186, 0x60),		/* :428  0x618 */
++	PHY_TRSV_CFG(0x188, 0x70),		/* :429  0x620 */
++
++	PHY_TRSV_CFG(0x11d, 0x33),		/* :431  0x474 */
++	PHY_TRSV_CFG(0x11e, 0x37),		/* :432  0x478 */
++	PHY_TRSV_CFG(0x11f, 0x31),		/* :433  0x47c */
++	PHY_TRSV_CFG(0x120, 0x00),		/* :434  0x480 */
++
++	PHY_TRSV_CFG(0x126, 0x00),		/* :436  0x498 */
++	PHY_TRSV_CFG(0x127, 0x00),		/* :437  0x49c */
++
++	PHY_TRSV_CFG(0x152, 0x2d),		/* :439  0x548 */
++	PHY_TRSV_CFG(0x153, 0xb7),		/* :440  0x54c */
++	PHY_TRSV_CFG(0x154, 0x00),		/* :441  0x550 */
++
++	PHY_COMN_REG_CFG(0x3f, 0x18),		/* :443  0x0fc */
++	PHY_COMN_REG_CFG(0x3f, 0x00),		/* :444  0x0fc */
++
++	/*
++	 * The wait belongs here, at the end of the table, because what it
++	 * waits for is what the lines above it set going.
++	 */
++	PHY_WAIT_CAL_CFG(0x1ed, 0x08),		/* :445  0x7b4 */
++
++	PHY_CFG_TABLE_END,
++};
++
++/*
++ * Before the move to a high speed gear.  Vendor table calib_of_hs_rate_b,
++ * ufs-cal-9820.c:549.  One register is given two values, one for gear 1 and
++ * one for everything faster, so both lines are kept and the gear decides.
++ */
++static const struct samsung_ufs_phy_cfg exynos9820_pre_pwr_hs_cfg[] = {
++	PHY_TRSV_CFG_GEAR(0x106, 0x10, PHY_GEAR(1)),	/* :568  0x418 */
++	PHY_TRSV_CFG_GEAR(0x106, 0x3c, PHY_GEAR_2_TO_4),/* :569  0x418 */
++	PHY_TRSV_CFG(0x13a, 0x03),			/* :570  0x4e8 */
++
++	PHY_CFG_TABLE_END,
++};
++
++/*
++ * After that move.  Vendor table post_calib_of_hs_rate_b, ufs-cal-9820.c:574.
++ */
++static const struct samsung_ufs_phy_cfg exynos9820_post_pwr_hs_cfg[] = {
++	PHY_WAIT_CDR_CFG(0x1ee, 0x08),		/* :576  0x7b8 */
++	PHY_TRSV_CFG(0x13a, 0x01),		/* :577  0x4e8 */
++
++	PHY_CFG_TABLE_END,
++};
++
++/*
++ * Waiting for the PHY to report that its own calibration has finished.  The
++ * vendor polls a hundred times, forty microseconds apart, ufs-cal-9820.c:969
++ * to :984, function ufs30_cal_done_wait.
++ *
++ * That function returns success even when the bit never appears, :983
++ * "return UFS_CAL_NO_ERROR;" on the way out of the loop, so the vendor treats
++ * this as advisory rather than a reason to give up on the link.  The same is
++ * done here, and the timeout is only reported, because refusing to boot from
++ * storage over a bit the vendor itself does not insist on would be a worse
++ * failure than carrying on.  A first bring-up on real hardware should watch
++ * for this message.
++ */
++#define EXYNOS9820_CAL_TRIES			100
++#define EXYNOS9820_CAL_POLL_US			40
++
++static int exynos9820_phy_wait_for_cal(struct samsung_ufs_phy *phy, u8 lane,
++				       u32 off, u32 mask)
++{
++	unsigned int i;
++	u32 reg;
++
++	for (i = 0; i < EXYNOS9820_CAL_TRIES; i++) {
++		udelay(EXYNOS9820_CAL_POLL_US);
++
++		reg = samsung_ufs_phy_trsv_read(phy, lane, off);
++		if ((reg & mask) == mask)
++			return 0;
++	}
++
++	dev_warn(phy->dev, "lane %u did not report calibration done\n", lane);
++
++	return 0;
++}
++
++/*
++ * Waiting for the receiver of one lane to lock onto the incoming data.  The
++ * vendor polls a hundred times, forty microseconds apart, and after each miss
++ * takes the clock recovery block down and back up, ufs-cal-9820.c:915 to :940,
++ * function ufs30_cal_wait_cdr_lock, whose retry writes 0x10 and then 0x18 to
++ * byte 0x460, register 0x118.
++ *
++ * Unlike the calibration wait above, this one really does fail: :939
++ * "return UFS_CAL_ERROR;" once the tries run out.
++ */
++#define EXYNOS9820_CDR_TRIES			100
++#define EXYNOS9820_CDR_POLL_US			40
++#define EXYNOS9820_CDR_SETTLE_US		1
++#define EXYNOS9820_CDR_RESTART_REG		0x118
++#define EXYNOS9820_CDR_RESTART_DOWN		0x10
++#define EXYNOS9820_CDR_RESTART_UP		0x18
++
++static int exynos9820_phy_wait_for_cdr(struct samsung_ufs_phy *phy, u8 lane,
++				       u32 off, u32 mask)
++{
++	unsigned int i;
++	u32 reg;
++
++	for (i = 0; i < EXYNOS9820_CDR_TRIES; i++) {
++		udelay(EXYNOS9820_CDR_POLL_US);
++
++		reg = samsung_ufs_phy_trsv_read(phy, lane, off);
++		if ((reg & mask) == mask)
++			return 0;
++
++		udelay(EXYNOS9820_CDR_SETTLE_US);
++
++		samsung_ufs_phy_trsv_write(phy, lane,
++					   EXYNOS9820_CDR_RESTART_REG,
++					   EXYNOS9820_CDR_RESTART_DOWN);
++		samsung_ufs_phy_trsv_write(phy, lane,
++					   EXYNOS9820_CDR_RESTART_REG,
++					   EXYNOS9820_CDR_RESTART_UP);
++	}
++
++	dev_err(phy->dev, "lane %u never locked onto the data\n", lane);
++
++	return -ETIMEDOUT;
++}
++
++const struct samsung_ufs_phy_drvdata exynos9820_ufs_phy = {
++	.cfg = {
++		[UFS_PHY_PRE_LINK]	= exynos9820_pre_link_cfg,
++		[UFS_PHY_POST_LINK]	= exynos9820_post_link_cfg,
++		[UFS_PHY_PRE_PWR_HS]	= exynos9820_pre_pwr_hs_cfg,
++		[UFS_PHY_POST_PWR_HS]	= exynos9820_post_pwr_hs_cfg,
++	},
++	.isol = {
++		.offset	= EXYNOS9820_PHY_CTRL,
++		.mask	= EXYNOS9820_PHY_CTRL_MASK,
++		.en	= EXYNOS9820_PHY_CTRL_EN,
++	},
++	.lane_stride	= EXYNOS9820_LANE_STRIDE,
++	.pma_span	= EXYNOS9820_PMA_SPAN,
++	.wait_for_cal	= exynos9820_phy_wait_for_cal,
++	.wait_for_cdr	= exynos9820_phy_wait_for_cdr,
++};
+--- /dev/null
++++ b/drivers/phy/phy-samsung-ufs.c
+@@ -0,0 +1,303 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Samsung SoC series UFS PHY driver, common part.
++ *
++ * Copyright (c) 2026 Artur Szafraniec <ganggg111@gmail.com>
++ *
++ * Based on the Linux driver drivers/phy/samsung/phy-samsung-ufs.c; see
++ * phy-samsung-ufs.h for the two places where a boot loader has to differ.
++ */
++
++#include <clk.h>
++#include <dm.h>
++#include <generic-phy.h>
++#include <regmap.h>
++#include <samsung-ufs-phy.h>
++#include <syscon.h>
++#include <asm/io.h>
++#include <dm/device_compat.h>
++#include <linux/delay.h>
++#include <linux/err.h>
++
++#include "phy-samsung-ufs.h"
++
++static void samsung_ufs_phy_ctrl_isol(struct samsung_ufs_phy *phy, bool isol)
++{
++	regmap_update_bits(phy->reg_pmu, phy->isol.offset, phy->isol.mask,
++			   isol ? 0 : phy->isol.en);
++}
++
++static u32 samsung_ufs_phy_trsv_off(struct samsung_ufs_phy *phy, u8 lane,
++				    u32 off)
++{
++	return PHY_APB_ADDR(off + lane * phy->drvdata->lane_stride);
++}
++
++u32 samsung_ufs_phy_trsv_read(struct samsung_ufs_phy *phy, u8 lane, u32 off)
++{
++	return readl(phy->reg_pma + samsung_ufs_phy_trsv_off(phy, lane, off));
++}
++
++void samsung_ufs_phy_trsv_write(struct samsung_ufs_phy *phy, u8 lane, u32 off,
++				u32 val)
++{
++	writel(val, phy->reg_pma + samsung_ufs_phy_trsv_off(phy, lane, off));
++}
++
++/*
++ * A line of a calibration table that names no gear applies to every gear, and
++ * so does every line of the two steps that run before a gear has been picked,
++ * where @gear is zero.
++ */
++static bool samsung_ufs_phy_cfg_applies(const struct samsung_ufs_phy_cfg *cfg,
++					unsigned int gear)
++{
++	if (cfg->gear == PHY_GEAR_ANY || !gear)
++		return true;
++
++	return !!(cfg->gear & PHY_GEAR(gear));
++}
++
++static int samsung_ufs_phy_cfg_one(struct samsung_ufs_phy *phy,
++				   const struct samsung_ufs_phy_cfg *cfg,
++				   u8 lane)
++{
++	switch (cfg->id) {
++	case PHY_CFG_COMN:
++		/* One register for both lanes, so write it once. */
++		if (lane == 0)
++			writel(cfg->val, phy->reg_pma + cfg->off_0);
++		return 0;
++	case PHY_CFG_TRSV:
++		writel(cfg->val,
++		       phy->reg_pma + (lane == 0 ? cfg->off_0 : cfg->off_1));
++		return 0;
++	case PHY_CFG_DELAY:
++		if (lane == 0)
++			udelay(cfg->val);
++		return 0;
++	case PHY_CFG_WAIT_CAL:
++		if (!phy->drvdata->wait_for_cal)
++			return 0;
++		return phy->drvdata->wait_for_cal(phy, lane, cfg->off_0,
++						  cfg->val);
++	case PHY_CFG_WAIT_CDR:
++		if (!phy->drvdata->wait_for_cdr)
++			return 0;
++		return phy->drvdata->wait_for_cdr(phy, lane, cfg->off_0,
++						  cfg->val);
++	default:
++		dev_err(phy->dev, "unknown calibration entry %u\n", cfg->id);
++		return -EINVAL;
++	}
++}
++
++static int samsung_ufs_phy_calibrate(struct samsung_ufs_phy *phy,
++				     const struct samsung_ufs_phy_params *param)
++{
++	const struct samsung_ufs_phy_cfg *cfg;
++	u8 lane;
++	int err;
++
++	if (param->step >= UFS_PHY_STEP_COUNT) {
++		dev_err(phy->dev, "no such calibration step %d\n", param->step);
++		return -EINVAL;
++	}
++
++	/*
++	 * Both of the checks below would otherwise turn a caller's mistake
++	 * into a calibration that quietly does nothing, or writes the wrong
++	 * half of a table, and says so nowhere.
++	 */
++	if (!phy->lane_cnt) {
++		dev_err(phy->dev, "no lane count, was the phy initialised?\n");
++		return -EINVAL;
++	}
++
++	if ((param->step == UFS_PHY_PRE_PWR_HS ||
++	     param->step == UFS_PHY_POST_PWR_HS) &&
++	    (param->gear < 1 || param->gear > 4)) {
++		dev_err(phy->dev, "gear %u asked for, tables cover 1 to 4\n",
++			param->gear);
++		return -EINVAL;
++	}
++
++	cfg = phy->drvdata->cfg[param->step];
++	if (!cfg)
++		return 0;
++
++	/*
++	 * Entry by entry rather than lane by lane, because a table is a
++	 * sequence the hardware is meant to see in order, and a wait in the
++	 * middle of it waits for what the lines above it started.
++	 */
++	for (; cfg->id != PHY_CFG_END; cfg++) {
++		if (!samsung_ufs_phy_cfg_applies(cfg, param->gear))
++			continue;
++
++		for (lane = 0; lane < phy->lane_cnt; lane++) {
++			err = samsung_ufs_phy_cfg_one(phy, cfg, lane);
++			if (err)
++				return err;
++		}
++	}
++
++	return 0;
++}
++
++static int samsung_ufs_phy_configure(struct phy *gen_phy, void *params)
++{
++	struct samsung_ufs_phy *phy = dev_get_priv(gen_phy->dev);
++	struct samsung_ufs_phy_params *param = params;
++
++	if (!param)
++		return -EINVAL;
++
++	if (param->lane_cnt > PHY_MAX_LANES) {
++		dev_err(phy->dev, "%u lanes asked for, %u addressable\n",
++			param->lane_cnt, PHY_MAX_LANES);
++		return -EINVAL;
++	}
++
++	if (param->lane_cnt)
++		phy->lane_cnt = param->lane_cnt;
++
++	return samsung_ufs_phy_calibrate(phy, param);
++}
++
++static int samsung_ufs_phy_init(struct phy *gen_phy)
++{
++	struct samsung_ufs_phy *phy = dev_get_priv(gen_phy->dev);
++
++	phy->lane_cnt = PHY_DEF_LANE_CNT;
++
++	return 0;
++}
++
++static int samsung_ufs_phy_power_on(struct phy *gen_phy)
++{
++	struct samsung_ufs_phy *phy = dev_get_priv(gen_phy->dev);
++	int err;
++
++	samsung_ufs_phy_ctrl_isol(phy, false);
++
++	err = clk_enable_bulk(&phy->clks);
++	if (err) {
++		dev_err(phy->dev, "failed to enable the phy clocks: %d\n", err);
++		samsung_ufs_phy_ctrl_isol(phy, true);
++		return err;
++	}
++
++	return 0;
++}
++
++static int samsung_ufs_phy_power_off(struct phy *gen_phy)
++{
++	struct samsung_ufs_phy *phy = dev_get_priv(gen_phy->dev);
++
++	clk_disable_bulk(&phy->clks);
++	samsung_ufs_phy_ctrl_isol(phy, true);
++
++	return 0;
++}
++
++static int samsung_ufs_phy_set_mode(struct phy *gen_phy, enum phy_mode mode,
++				    int submode)
++{
++	struct samsung_ufs_phy *phy = dev_get_priv(gen_phy->dev);
++
++	if (mode != PHY_MODE_UFS_HS_A && mode != PHY_MODE_UFS_HS_B) {
++		dev_err(phy->dev, "not a UFS high speed mode: %d\n", mode);
++		return -EINVAL;
++	}
++
++	phy->mode = mode;
++
++	return 0;
++}
++
++static const struct phy_ops samsung_ufs_phy_ops = {
++	.init		= samsung_ufs_phy_init,
++	.power_on	= samsung_ufs_phy_power_on,
++	.power_off	= samsung_ufs_phy_power_off,
++	.configure	= samsung_ufs_phy_configure,
++	.set_mode	= samsung_ufs_phy_set_mode,
++};
++
++static int samsung_ufs_phy_probe(struct udevice *dev)
++{
++	struct samsung_ufs_phy *phy = dev_get_priv(dev);
++	fdt_addr_t base, size;
++	u32 isol_offset;
++	int err;
++
++	phy->dev = dev;
++	phy->drvdata = (const struct samsung_ufs_phy_drvdata *)
++			dev_get_driver_data(dev);
++	if (!phy->drvdata)
++		return -EINVAL;
++
++	base = dev_read_addr_size(dev, &size);
++	if (base == FDT_ADDR_T_NONE) {
++		dev_err(dev, "no PMA register window\n");
++		return -EINVAL;
++	}
++
++	/*
++	 * The calibration tables address both lanes, and the second lane sits
++	 * a fixed distance above the first, so the window has to cover the
++	 * higher one too.  The vendor's own device tree gives this node half
++	 * of what its tables reach, which only goes unnoticed because an
++	 * operating system maps whole pages.
++	 */
++	if (size < phy->drvdata->pma_span) {
++		dev_err(dev, "PMA window is %llu bytes, tables reach %u\n",
++			(unsigned long long)size, phy->drvdata->pma_span);
++		return -EINVAL;
++	}
++
++	phy->reg_pma = map_physmem(base, size, MAP_NOCACHE);
++	if (!phy->reg_pma)
++		return -ENOMEM;
++
++	phy->reg_pmu = syscon_regmap_lookup_by_phandle(dev,
++						       "samsung,pmu-syscon");
++	if (IS_ERR(phy->reg_pmu)) {
++		dev_err(dev, "no PMU syscon to control isolation with\n");
++		return PTR_ERR(phy->reg_pmu);
++	}
++
++	phy->isol = phy->drvdata->isol;
++	if (!dev_read_u32_index(dev, "samsung,pmu-syscon", 1, &isol_offset))
++		phy->isol.offset = isol_offset;
++
++	/*
++	 * Clocks are optional here.  On the SoCs whose vendor tree puts every
++	 * UFS clock on the host controller node there is nothing to take, and
++	 * saying so is not an error.
++	 */
++	err = clk_get_bulk(dev, &phy->clks);
++	if (err == -ENOSYS || err == -ENOENT)
++		phy->clks.count = 0;
++	else if (err)
++		return err;
++
++	return 0;
++}
++
++static const struct udevice_id samsung_ufs_phy_ids[] = {
++	{
++		.compatible = "samsung,exynos9820-ufs-phy",
++		.data = (ulong)&exynos9820_ufs_phy,
++	},
++	{ /* sentinel */ }
++};
++
++U_BOOT_DRIVER(samsung_ufs_phy) = {
++	.name		= "samsung-ufs-phy",
++	.id		= UCLASS_PHY,
++	.of_match	= samsung_ufs_phy_ids,
++	.ops		= &samsung_ufs_phy_ops,
++	.probe		= samsung_ufs_phy_probe,
++	.priv_auto	= sizeof(struct samsung_ufs_phy),
++};
+--- /dev/null
++++ b/drivers/phy/phy-samsung-ufs.h
+@@ -0,0 +1,193 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Samsung SoC series UFS PHY driver, common part.
++ *
++ * Copyright (c) 2026 Artur Szafraniec <ganggg111@gmail.com>
++ *
++ * The shape of this driver follows the Linux one,
++ * drivers/phy/samsung/phy-samsung-ufs.c, because the hardware is the same and
++ * the split it makes between a common part and a per SoC calibration table is
++ * the right one.  Two things are deliberately different, both forced by what a
++ * boot loader has:
++ *
++ *   - Linux carries the calibration point in a state machine inside the PHY
++ *     and advances it from a .calibrate operation.  The PHY uclass here has no
++ *     such operation, so the point travels the other way, from the host
++ *     controller into .configure, which also removes the guesswork about which
++ *     point a given call is for.
++ *
++ *   - A wait for the hardware is an entry of the calibration table here, not a
++ *     callback run after the whole table.  The vendor's own tables put those
++ *     waits in the middle of a sequence, so running them at the end changes the
++ *     order in which the hardware sees things.
++ */
++
++#ifndef __PHY_SAMSUNG_UFS_H__
++#define __PHY_SAMSUNG_UFS_H__
++
++#include <clk.h>
++#include <regmap.h>
++#include <samsung-ufs-phy.h>
++#include <linux/bitops.h>
++#include <linux/types.h>
++
++/*
++ * The vendor's calibration tables give byte offsets into the PMA block, while
++ * every register in it is a word apart.  Tables here are written with the
++ * vendor's own register numbers and this turns them into offsets, which keeps
++ * a table line comparable to the vendor line it came from.
++ */
++#define PHY_APB_ADDR(off)		((off) << 2)
++
++/* Kind of a calibration table entry. */
++enum {
++	PHY_CFG_END = 0,	/* end of the table, must stay zero */
++	PHY_CFG_COMN,		/* write to a register shared by both lanes */
++	PHY_CFG_TRSV,		/* write to a per lane register */
++	PHY_CFG_DELAY,		/* wait a fixed number of microseconds */
++	PHY_CFG_WAIT_CAL,	/* wait for the PHY to report calibration done */
++	PHY_CFG_WAIT_CDR,	/* wait for the receiver to lock onto the data */
++};
++
++/*
++ * Gears a table line applies to.  A line with no gear named applies to every
++ * gear; this matters for exactly one register of the high speed tables, whose
++ * value differs between gear 1 and the faster gears.
++ */
++#define PHY_GEAR_ANY			0
++#define PHY_GEAR(n)			BIT(n)
++#define PHY_GEAR_2_TO_4			(PHY_GEAR(2) | PHY_GEAR(3) | PHY_GEAR(4))
++
++/**
++ * struct samsung_ufs_phy_cfg - one line of a calibration table
++ *
++ * @off_0:	offset of the register for lane 0, or the register polled by a
++ *		wait entry; unused by a delay entry
++ * @off_1:	offset of the same register for lane 1
++ * @val:	value to write, the mask to wait for, or the number of
++ *		microseconds to wait, depending on @id
++ * @gear:	gears this line applies to, see PHY_GEAR_ANY
++ * @id:	kind of the entry, one of the PHY_CFG_* values above
++ */
++struct samsung_ufs_phy_cfg {
++	u32 off_0;
++	u32 off_1;
++	u32 val;
++	u8 gear;
++	u8 id;
++};
++
++#define PHY_CFG_TABLE_END		{ .id = PHY_CFG_END }
++
++#define PHY_COMN_REG_CFG(o, v) {			\
++	.off_0	= PHY_APB_ADDR(o),			\
++	.val	= (v),					\
++	.gear	= PHY_GEAR_ANY,				\
++	.id	= PHY_CFG_COMN,				\
++}
++
++#define PHY_TRSV_REG_CFG_GEAR(o, v, g, stride) {	\
++	.off_0	= PHY_APB_ADDR(o),			\
++	.off_1	= PHY_APB_ADDR((o) + (stride)),		\
++	.val	= (v),					\
++	.gear	= (g),					\
++	.id	= PHY_CFG_TRSV,				\
++}
++
++#define PHY_DELAY_CFG(us) {				\
++	.val	= (us),					\
++	.gear	= PHY_GEAR_ANY,				\
++	.id	= PHY_CFG_DELAY,			\
++}
++
++#define PHY_WAIT_CAL_CFG(o, m) {			\
++	.off_0	= (o),					\
++	.val	= (m),					\
++	.gear	= PHY_GEAR_ANY,				\
++	.id	= PHY_CFG_WAIT_CAL,			\
++}
++
++#define PHY_WAIT_CDR_CFG(o, m) {			\
++	.off_0	= (o),					\
++	.val	= (m),					\
++	.gear	= PHY_GEAR_ANY,				\
++	.id	= PHY_CFG_WAIT_CDR,			\
++}
++
++/**
++ * struct samsung_ufs_phy_pmu_isol - how the PMU isolates this PHY
++ *
++ * @offset:	register offset inside the PMU
++ * @mask:	field within that register
++ * @en:	value of that field that lets the PHY drive its pads
++ */
++struct samsung_ufs_phy_pmu_isol {
++	u32 offset;
++	u32 mask;
++	u32 en;
++};
++
++struct samsung_ufs_phy;
++
++/**
++ * struct samsung_ufs_phy_drvdata - everything that differs between SoCs
++ *
++ * @cfg:	calibration table per step, a NULL entry means nothing to do
++ * @isol:	PMU isolation control, see above
++ * @lane_stride: distance between the per lane register banks, in registers
++ *		rather than bytes, which is what the table macros take
++ * @pma_span:	how far into the PMA block the tables reach, counting both
++ *		lanes; the probe refuses a register window shorter than this
++ *		rather than writing past its end
++ * @wait_for_cal: wait for calibration to finish on one lane
++ * @wait_for_cdr: wait for the receiver to lock on one lane
++ */
++struct samsung_ufs_phy_drvdata {
++	const struct samsung_ufs_phy_cfg *cfg[UFS_PHY_STEP_COUNT];
++	struct samsung_ufs_phy_pmu_isol isol;
++	u32 lane_stride;
++	u32 pma_span;
++	int (*wait_for_cal)(struct samsung_ufs_phy *phy, u8 lane,
++			    u32 off, u32 mask);
++	int (*wait_for_cdr)(struct samsung_ufs_phy *phy, u8 lane,
++			    u32 off, u32 mask);
++};
++
++/**
++ * struct samsung_ufs_phy - state of one UFS PHY
++ *
++ * @dev:	the PHY device
++ * @reg_pma:	base of the PMA register block
++ * @reg_pmu:	the PMU, reached through its syscon
++ * @clks:	clocks named on the PHY node, if any
++ * @drvdata:	the per SoC data above
++ * @isol:	isolation control, taken from @drvdata and possibly overridden
++ *		by a second cell of samsung,pmu-syscon
++ * @lane_cnt:	lanes the last .configure asked for
++ * @mode:	mode the last .set_mode asked for
++ */
++struct samsung_ufs_phy {
++	struct udevice *dev;
++	void __iomem *reg_pma;
++	struct regmap *reg_pmu;
++	struct clk_bulk clks;
++	const struct samsung_ufs_phy_drvdata *drvdata;
++	struct samsung_ufs_phy_pmu_isol isol;
++	u8 lane_cnt;
++	int mode;
++};
++
++/*
++ * Only two lanes are addressable, because a table line carries one offset per
++ * lane.  Every Exynos UFS host so far has at most two.
++ */
++#define PHY_MAX_LANES			2
++#define PHY_DEF_LANE_CNT		1
++
++u32 samsung_ufs_phy_trsv_read(struct samsung_ufs_phy *phy, u8 lane, u32 off);
++void samsung_ufs_phy_trsv_write(struct samsung_ufs_phy *phy, u8 lane, u32 off,
++				u32 val);
++
++extern const struct samsung_ufs_phy_drvdata exynos9820_ufs_phy;
++
++#endif /* __PHY_SAMSUNG_UFS_H__ */
+--- /dev/null
++++ b/include/samsung-ufs-phy.h
+@@ -0,0 +1,52 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Calibration interface of the Samsung UFS PHY.
++ *
++ * Copyright (c) 2026 Artur Szafraniec <ganggg111@gmail.com>
++ *
++ * The PHY of this family is not configured once and left alone.  It is
++ * calibrated at four points of the link bring-up, and the host controller
++ * driver is the only party that knows when those points are reached, so it
++ * hands the point over to the PHY through generic_phy_configure().
++ */
++
++#ifndef __SAMSUNG_UFS_PHY_H__
++#define __SAMSUNG_UFS_PHY_H__
++
++/**
++ * enum samsung_ufs_phy_step - the point of the bring-up being calibrated for
++ *
++ * @UFS_PHY_PRE_LINK:	before the link is started, while the lanes are idle
++ * @UFS_PHY_POST_LINK:	after the link has come up in the slowest mode
++ * @UFS_PHY_PRE_PWR_HS:	before the link is asked to move to a high speed gear
++ * @UFS_PHY_POST_PWR_HS: after that move, once the receiver has data to lock on
++ * @UFS_PHY_STEP_COUNT:	number of steps, not a step itself
++ */
++enum samsung_ufs_phy_step {
++	UFS_PHY_PRE_LINK,
++	UFS_PHY_POST_LINK,
++	UFS_PHY_PRE_PWR_HS,
++	UFS_PHY_POST_PWR_HS,
++	UFS_PHY_STEP_COUNT,
++};
++
++/**
++ * struct samsung_ufs_phy_params - what generic_phy_configure() is handed
++ *
++ * @step:	which of the four points above this call is for
++ * @lane_cnt:	how many lanes to calibrate, 1 or 2
++ * @gear:	the high speed gear being prepared for, 1 to 4; ignored for
++ *		the two steps that run before a gear has been chosen
++ *
++ * The lane count has to be passed in rather than discovered here, because the
++ * PHY has no way of its own to learn it: the attribute that carries it,
++ * PA_AVAILRXDATALANES, is read over the link, which at UFS_PHY_PRE_LINK does
++ * not exist yet.
++ */
++struct samsung_ufs_phy_params {
++	enum samsung_ufs_phy_step step;
++	unsigned int lane_cnt;
++	unsigned int gear;
++};
++
++#endif /* __SAMSUNG_UFS_PHY_H__ */
+--- /dev/null
++++ b/drivers/ufs/ufs-exynos.c
+@@ -0,0 +1,900 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * UFS host controller driver for the Samsung Exynos9820 SoC.
++ *
++ * Copyright (c) 2026 Artur Szafraniec <ganggg111@gmail.com>
++ *
++ * The link of this controller is brought up in four steps, and at each of them
++ * a table of attributes has to be written.  Those tables come from the vendor's
++ * calibration layer for this SoC, drivers/scsi/ufs/ufs-cal-9820.c of the
++ * Samsung kernel, and each line below names the line it came from.
++ *
++ * That calibration layer writes two kinds of things at each step: attributes of
++ * the link, which go out over DME or straight into the UniPro window, and
++ * registers of the PHY's analogue block.  The second kind belongs to the PHY
++ * driver, phy-exynos9820-ufs.c, and is reached from here through the generic
++ * PHY configure call.  So a table entry of kind UFS_CFG_PHY stands exactly
++ * where the vendor's own table has its block of PHY writes, which keeps the
++ * order the hardware sees the same as the vendor's.
++ *
++ * Which of the vendor's tables apply is decided by the board: evt-ver = [01]
++ * takes the second revision of the silicon, ufs,pmd-attr-gear = [03] the gear 3
++ * variant of the post link table, and brd-for-cal = [01] is BRD_ALL, which
++ * drops the lines meant for the emulator.  One such emulator line sits in the
++ * middle of the pre link table, at ufs-cal-9820.c:237, and is absent here.
++ */
++
++#include <clk.h>
++#include <dm.h>
++#include <generic-phy.h>
++#include <samsung-ufs-phy.h>
++#include <asm/io.h>
++#include <dm/device_compat.h>
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/kernel.h>
++#include <linux/log2.h>
++
++#include "ufs.h"
++#include "ufshci.h"
++#include "unipro.h"
++#include "ufs-exynos.h"
++
++/* Kind of a calibration table entry. */
++enum {
++	UFS_CFG_END = 0,	/* end of the table, must stay zero */
++	UFS_CFG_DME,		/* attribute of the link, written once */
++	UFS_CFG_DME_RX,		/* attribute of one receive lane */
++	UFS_CFG_DME_TX,		/* attribute of one transmit lane */
++	UFS_CFG_DME_RX_PRD,	/* receive lane, value is the clock period */
++	UFS_CFG_DME_TX_PRD,	/* transmit lane, value is the clock period */
++	UFS_CFG_DME_RX_LR,	/* receive lane, three bytes of a period */
++	UFS_CFG_DME_TX_LR,	/* transmit lane, three bytes of a period */
++	UFS_CFG_UNIPRO,		/* straight into the UniPro window */
++	UFS_CFG_UNIPRO_PRD,	/* the same, value is the clock period */
++	UFS_CFG_ADAPT_LEN,	/* read, round up, write back */
++	UFS_CFG_PHY,		/* hand over to the PHY driver */
++};
++
++/**
++ * struct exynos_ufs_cfg - one line of a calibration table
++ *
++ * @addr:	attribute or register the line is about; for UFS_CFG_PHY it is
++ *		the calibration step being asked for
++ * @val:	value to write, where the line carries one
++ * @id:		kind of the entry, one of the UFS_CFG_* values above
++ */
++struct exynos_ufs_cfg {
++	u32 addr;
++	u32 val;
++	u8 id;
++};
++
++#define UFS_CFG_TABLE_END	{ .id = UFS_CFG_END }
++#define DME_CFG(a, v)		{ .addr = (a), .val = (v), .id = UFS_CFG_DME }
++#define DME_RX_CFG(a, v)	{ .addr = (a), .val = (v), .id = UFS_CFG_DME_RX }
++#define DME_TX_CFG(a, v)	{ .addr = (a), .val = (v), .id = UFS_CFG_DME_TX }
++#define DME_RX_PRD_CFG(a)	{ .addr = (a), .id = UFS_CFG_DME_RX_PRD }
++#define DME_TX_PRD_CFG(a)	{ .addr = (a), .id = UFS_CFG_DME_TX_PRD }
++#define DME_RX_LR_CFG(a)	{ .addr = (a), .id = UFS_CFG_DME_RX_LR }
++#define DME_TX_LR_CFG(a)	{ .addr = (a), .id = UFS_CFG_DME_TX_LR }
++#define UNIPRO_CFG(a, v)	{ .addr = (a), .val = (v), .id = UFS_CFG_UNIPRO }
++#define UNIPRO_PRD_CFG(a)	{ .addr = (a), .id = UFS_CFG_UNIPRO_PRD }
++#define ADAPT_LEN_CFG(a)	{ .addr = (a), .id = UFS_CFG_ADAPT_LEN }
++#define PHY_CFG(step)		{ .addr = (step), .id = UFS_CFG_PHY }
++
++/*
++ * Before the link is started.  Vendor table init_cfg_evt1, ufs-cal-9820.c:226.
++ */
++static const struct exynos_ufs_cfg exynos9820_pre_link_cfg[] = {
++	UNIPRO_PRD_CFG(0x44),			/* :227 */
++
++	DME_CFG(0x200, 0x40),			/* :229 */
++	DME_RX_PRD_CFG(0x12),			/* :230 */
++	DME_TX_PRD_CFG(0xaa),			/* :231 */
++	DME_TX_CFG(0xa9, 0x02),			/* :232 */
++	DME_TX_LR_CFG(0xab),			/* :233 */
++	DME_RX_CFG(0x11, 0x00),			/* :234 */
++	DME_RX_LR_CFG(0x1b),			/* :235 */
++	DME_RX_CFG(0x2f, 0x79),			/* :236 */
++	/* :237 is for the emulator only and is deliberately absent */
++	DME_RX_CFG(0x84, 0x01),			/* :238 */
++	DME_TX_CFG(0x04, 0x01),			/* :239 */
++	DME_RX_CFG(0x25, 0xf6),			/* :240 */
++	DME_CFG(0x200, 0x00),			/* :241 */
++
++	DME_CFG(0x155e, 0x0),			/* :243 */
++	DME_CFG(0x3000, 0x0),			/* :244 */
++	DME_CFG(0x3001, 0x1),			/* :245 */
++	DME_CFG(0x4021, 0x1),			/* :246 */
++	DME_CFG(0x4020, 0x1),			/* :247 */
++
++	/* The rest of the vendor table is the PHY's analogue block. */
++	PHY_CFG(UFS_PHY_PRE_LINK),
++
++	UFS_CFG_TABLE_END,
++};
++
++/*
++ * After the link has come up.  Vendor table post_init_cfg_evt1_g3,
++ * ufs-cal-9820.c:388.  The pair of writes to attribute 0xa006 brackets the
++ * PHY's block, so the hand-over sits between them, exactly as it does there.
++ */
++static const struct exynos_ufs_cfg exynos9820_post_link_cfg[] = {
++	ADAPT_LEN_CFG(0x15d2),			/* :389 */
++	ADAPT_LEN_CFG(0x15d3),			/* :390 */
++
++	DME_CFG(0x9529, 0x01),			/* :392 */
++	DME_CFG(0x15a4, 0x3e8),			/* :393 */
++	DME_CFG(0x9529, 0x00),			/* :394 */
++
++	DME_CFG(0xa006, 0x80000000),		/* :396 */
++	PHY_CFG(UFS_PHY_POST_LINK),
++	DME_CFG(0xa006, 0x0),			/* :447 */
++
++	UFS_CFG_TABLE_END,
++};
++
++/*
++ * Before the link is moved to a high speed gear.  Vendor table
++ * calib_of_hs_rate_b, ufs-cal-9820.c:549.  The six timer values are written
++ * twice, once as link attributes and once straight into the UniPro window;
++ * both halves are the vendor's and both are kept.
++ */
++static const struct exynos_ufs_cfg exynos9820_pre_pwr_cfg[] = {
++	DME_CFG(0x15d4, 0x1),			/* :550 */
++
++	DME_CFG(0x2041, 8064),			/* :552 */
++	DME_CFG(0x2042, 28224),			/* :553 */
++	DME_CFG(0x2043, 20160),			/* :554 */
++	DME_CFG(0x15b0, 12000),			/* :555 */
++	DME_CFG(0x15b1, 32000),			/* :556 */
++	DME_CFG(0x15b2, 16000),			/* :557 */
++
++	UNIPRO_CFG(0x7888, 8064),		/* :559 */
++	UNIPRO_CFG(0x788c, 28224),		/* :560 */
++	UNIPRO_CFG(0x7890, 20160),		/* :561 */
++	UNIPRO_CFG(0x78b8, 12000),		/* :562 */
++	UNIPRO_CFG(0x78bc, 32000),		/* :563 */
++	UNIPRO_CFG(0x78c0, 16000),		/* :564 */
++
++	PHY_CFG(UFS_PHY_PRE_PWR_HS),
++
++	UFS_CFG_TABLE_END,
++};
++
++/*
++ * After that move.  Vendor table post_calib_of_hs_rate_b, ufs-cal-9820.c:574,
++ * which for this board holds nothing but the PHY's own work.
++ */
++static const struct exynos_ufs_cfg exynos9820_post_pwr_cfg[] = {
++	PHY_CFG(UFS_PHY_POST_PWR_HS),
++
++	UFS_CFG_TABLE_END,
++};
++
++/**
++ * struct exynos_ufs - state of one Exynos UFS host
++ *
++ * @hba:	the controller this belongs to
++ * @dev:	the host device
++ * @reg_hci:	the vendor's own register block
++ * @reg_unipro:	the UniPro register block
++ * @reg_ufsp:	the protector block, whose security unit gates memory
++ * @reg_iocc:	the one register that says whether the host snoops caches
++ * @phy:	the PHY of the link
++ * @clks:	every clock named on the node
++ * @clk_unipro:	the UniPro clock, whose rate the periods are computed from
++ * @mclk_rate:	that rate, in hertz
++ * @lane_cnt:	lanes the link offers, learnt before the link is started
++ */
++/* No UniPro reference on this family runs anywhere near this. */
++#define EXYNOS_UFS_MCLK_MAX	1000000000UL
++
++struct exynos_ufs {
++	struct ufs_hba *hba;
++	struct udevice *dev;
++	void __iomem *reg_hci;
++	void __iomem *reg_unipro;
++	void __iomem *reg_ufsp;
++	void __iomem *reg_iocc;
++	struct phy phy;
++	struct clk_bulk clks;
++	struct clk clk_unipro;
++	u32 mclk_rate;
++	u8 lane_cnt;
++};
++
++static inline void hci_writel(struct exynos_ufs *ufs, u32 val, u32 reg)
++{
++	writel(val, ufs->reg_hci + reg);
++}
++
++static inline u32 hci_readl(struct exynos_ufs *ufs, u32 reg)
++{
++	return readl(ufs->reg_hci + reg);
++}
++
++static inline void ufsp_writel(struct exynos_ufs *ufs, u32 val, u32 reg)
++{
++	writel(val, ufs->reg_ufsp + reg);
++}
++
++static inline u32 ufsp_readl(struct exynos_ufs *ufs, u32 reg)
++{
++	return readl(ufs->reg_ufsp + reg);
++}
++
++static inline void hci_rmw(struct exynos_ufs *ufs, u32 reg, u32 clr, u32 set)
++{
++	hci_writel(ufs, (hci_readl(ufs, reg) & ~clr) | set, reg);
++}
++
++static inline void unipro_writel(struct exynos_ufs *ufs, u32 val, u32 reg)
++{
++	writel(val, ufs->reg_unipro + reg);
++}
++
++/*
++ * The four periods the link is told about are all derived from the rate of the
++ * UniPro clock.  The vendor spells them out twice, once for a boot loader and
++ * once for an operating system, in floating point and in integers; the two
++ * come to the same number, so only the integer form is here.
++ *
++ * ufs-cal-9820.c:38 gives the clock period in nanoseconds, :42 the same rounded
++ * to nearest, :47 the period a sixteenth of a nanosecond at a time, and :56 to
++ * :62 the two line reset periods, whose constants are 32 and 10 tenths of a
++ * microsecond.
++ */
++static u32 exynos_ufs_mclk_period(struct exynos_ufs *ufs)
++{
++	return DIV_ROUND_CLOSEST(1000000000L, ufs->mclk_rate);
++}
++
++static u32 exynos_ufs_unipro18_period(struct exynos_ufs *ufs)
++{
++	return 16 * 1000 * 1000000L / ufs->mclk_rate;
++}
++
++static u32 exynos_ufs_tx_line_reset_period(struct exynos_ufs *ufs)
++{
++	return DIV_ROUND_CLOSEST(32 * (ufs->mclk_rate / 10), 1000);
++}
++
++static u32 exynos_ufs_rx_line_reset_period(struct exynos_ufs *ufs)
++{
++	return DIV_ROUND_CLOSEST(10 * (ufs->mclk_rate / 10), 1000);
++}
++
++/*
++ * A line reset period does not fit an attribute, so it goes out a byte at a
++ * time into three attributes in a row, most significant first.
++ */
++static int exynos_ufs_set_lr_period(struct exynos_ufs *ufs, u32 attr, u8 lane,
++				    u32 period)
++{
++	unsigned int i;
++	int err;
++
++	for (i = 0; i < 3; i++) {
++		err = ufshcd_dme_set(ufs->hba,
++				     UIC_ARG_MIB_SEL(attr + i, lane),
++				     (period >> (16 - 8 * i)) & 0xff);
++		if (err)
++			return err;
++	}
++
++	return 0;
++}
++
++/*
++ * The vendor rounds this attribute up so that one more than it divides by
++ * four, unless the hardware has already reported a value of its own, in which
++ * case only a too small one is corrected.  ufs-cal-9820.c:1015 to :1031.
++ */
++static int exynos_ufs_set_adapt_length(struct exynos_ufs *ufs, u32 attr)
++{
++	u32 val;
++	int err;
++
++	err = ufshcd_dme_get(ufs->hba, UIC_ARG_MIB(attr), &val);
++	if (err)
++		return err;
++
++	if (val & 0x80) {
++		if ((val & 0x7f) >= 2)
++			return 0;
++		val = 0x82;
++	} else {
++		while (((val + 1) % 4) != 0)
++			val++;
++	}
++
++	return ufshcd_dme_set(ufs->hba, UIC_ARG_MIB(attr), val);
++}
++
++static int exynos_ufs_phy_step(struct exynos_ufs *ufs,
++			       enum samsung_ufs_phy_step step, unsigned int gear)
++{
++	struct samsung_ufs_phy_params param = {
++		.step		= step,
++		.lane_cnt	= ufs->lane_cnt,
++		.gear		= gear,
++	};
++
++	return generic_phy_configure(&ufs->phy, &param);
++}
++
++/* The kinds of entry that are written once per lane of the link. */
++static int exynos_ufs_cfg_lane(struct exynos_ufs *ufs,
++			       const struct exynos_ufs_cfg *cfg, u8 lane)
++{
++	struct ufs_hba *hba = ufs->hba;
++	u32 rx = UIC_ARG_MIB_SEL(cfg->addr, RX_LANE_0 + lane);
++	u32 tx = UIC_ARG_MIB_SEL(cfg->addr, TX_LANE_0 + lane);
++
++	switch (cfg->id) {
++	case UFS_CFG_DME_RX:
++		return ufshcd_dme_set(hba, rx, cfg->val);
++	case UFS_CFG_DME_TX:
++		return ufshcd_dme_set(hba, tx, cfg->val);
++	case UFS_CFG_DME_RX_PRD:
++		return ufshcd_dme_set(hba, rx, exynos_ufs_mclk_period(ufs));
++	case UFS_CFG_DME_TX_PRD:
++		return ufshcd_dme_set(hba, tx, exynos_ufs_mclk_period(ufs));
++	case UFS_CFG_DME_RX_LR:
++		return exynos_ufs_set_lr_period(ufs, cfg->addr,
++				RX_LANE_0 + lane,
++				exynos_ufs_rx_line_reset_period(ufs));
++	case UFS_CFG_DME_TX_LR:
++		return exynos_ufs_set_lr_period(ufs, cfg->addr,
++				TX_LANE_0 + lane,
++				exynos_ufs_tx_line_reset_period(ufs));
++	default:
++		dev_err(ufs->dev, "unknown calibration entry %u\n", cfg->id);
++		return -EINVAL;
++	}
++}
++
++static int exynos_ufs_calibrate(struct exynos_ufs *ufs,
++				const struct exynos_ufs_cfg *cfg,
++				unsigned int gear)
++{
++	struct ufs_hba *hba = ufs->hba;
++	u8 lane;
++	int err;
++
++	for (; cfg->id != UFS_CFG_END; cfg++) {
++		switch (cfg->id) {
++		case UFS_CFG_DME:
++			err = ufshcd_dme_set(hba, UIC_ARG_MIB(cfg->addr),
++					     cfg->val);
++			break;
++		case UFS_CFG_UNIPRO:
++			unipro_writel(ufs, cfg->val, cfg->addr);
++			err = 0;
++			break;
++		case UFS_CFG_UNIPRO_PRD:
++			unipro_writel(ufs, exynos_ufs_unipro18_period(ufs),
++				      cfg->addr);
++			err = 0;
++			break;
++		case UFS_CFG_ADAPT_LEN:
++			err = exynos_ufs_set_adapt_length(ufs, cfg->addr);
++			break;
++		case UFS_CFG_PHY:
++			err = exynos_ufs_phy_step(ufs, cfg->addr, gear);
++			break;
++		default:
++			err = 0;
++			for (lane = 0; lane < ufs->lane_cnt && !err; lane++)
++				err = exynos_ufs_cfg_lane(ufs, cfg, lane);
++			break;
++		}
++
++		if (err) {
++			dev_err(ufs->dev,
++				"calibration entry %u for 0x%x failed: %d\n",
++				cfg->id, cfg->addr, err);
++			return err;
++		}
++	}
++
++	return 0;
++}
++
++/*
++ * How many lanes there are has to be known before the link is started, because
++ * the tables above are written per lane.  The controller reports it over DME
++ * once it is enabled, which is early enough; the core only reads the connected
++ * count, and only after the link is up.
++ */
++static int exynos_ufs_read_lane_count(struct exynos_ufs *ufs)
++{
++	u32 rx, tx;
++	int err;
++
++	if (ufs->lane_cnt)
++		return 0;
++
++	err = ufshcd_dme_get(ufs->hba, UIC_ARG_MIB(PA_AVAILRXDATALANES), &rx);
++	if (err)
++		return err;
++
++	err = ufshcd_dme_get(ufs->hba, UIC_ARG_MIB(PA_AVAILTXDATALANES), &tx);
++	if (err)
++		return err;
++
++	ufs->lane_cnt = min_t(u32, rx, tx);
++	if (!ufs->lane_cnt) {
++		dev_err(ufs->dev, "the link reports no lanes at all\n");
++		return -ENODEV;
++	}
++
++	return 0;
++}
++
++static void exynos_ufs_config_host(struct exynos_ufs *ufs)
++{
++	/* Let nothing gate a clock away while the link is being brought up. */
++	hci_rmw(ufs, HCI_FORCE_HCS, HCI_CORECLK_STOP_EN, 0);
++	hci_rmw(ufs, HCI_CLKSTOP_CTRL, CLK_STOP_MASK, 0);
++	hci_rmw(ufs, HCI_UFS_ACG_DISABLE, 0, HCI_UFS_ACG_DISABLE_EN);
++	hci_rmw(ufs, HCI_IOP_ACG_DISABLE, HCI_IOP_ACG_DISABLE_EN, 0);
++
++	/*
++	 * The counter the controller measures microseconds with, and the
++	 * choice to feed interrupt aggregation from it.
++	 */
++	hci_rmw(ufs, HCI_UFSHCI_V2P1_CTRL, 0, IA_TICK_SEL);
++	hci_writel(ufs, (ufs->mclk_rate / 1000000) & CNT_VAL_1US_MASK,
++		   HCI_1US_TO_CNT_VAL);
++}
++
++static int exynos_ufs_sw_reset(struct exynos_ufs *ufs)
++{
++	unsigned int i;
++
++	hci_rmw(ufs, HCI_FORCE_HCS, HCI_CORECLK_STOP_EN, 0);
++	hci_writel(ufs, UFS_SW_RST_MASK, HCI_SW_RST);
++
++	/* The vendor gives this one millisecond, ufs-exynos.c:656. */
++	for (i = 0; i < 1000; i++) {
++		if (!(hci_readl(ufs, HCI_SW_RST) & UFS_SW_RST_MASK))
++			return 0;
++		udelay(1);
++	}
++
++	dev_err(ufs->dev, "the host did not come out of reset\n");
++
++	return -ETIMEDOUT;
++}
++
++/* Bit 0 of this register is the reset pin of the storage device. */
++static void exynos_ufs_dev_hw_reset(struct exynos_ufs *ufs)
++{
++	hci_writel(ufs, 0, HCI_GPIO_OUT);
++	udelay(5);
++	hci_writel(ufs, 1, HCI_GPIO_OUT);
++}
++
++/*
++ * The core asks for this before it asks for anything else, which on this host
++ * is too early to be of any use: the software reset of the controller, done
++ * from the notifier below, clears the very register this pulse is made with.
++ * The pulse is therefore repeated there, once the host is configured, and the
++ * vendor driver does the same thing in the same order.
++ */
++static int exynos_ufs_device_reset(struct ufs_hba *hba)
++{
++	exynos_ufs_dev_hw_reset(dev_get_priv(hba->dev));
++
++	return 0;
++}
++
++/* The two bits of the system register that make the host snoop the caches. */
++#define EXYNOS_UFS_IOCC_MASK	0x00c00000
++
++/*
++ * Take the host off the coherent path.
++ *
++ * This loader keeps its descriptors in ordinary cacheable memory and cleans
++ * and invalidates them around every request by hand, which is the arrangement
++ * for a host that does not snoop.  Whatever runs before us leaves the host
++ * snooping, because the system it starts is built the other way round, and the
++ * two arrangements do not mix: a host that writes its completion status
++ * coherently has that write thrown away by the invalidate that follows, and
++ * what is read back is the value this side wrote before the request.
++ *
++ * Upstream Linux draws the same line, disabling these bits whenever the device
++ * tree does not claim the controller is coherent.
++ */
++static void exynos_ufs_config_iocc(struct exynos_ufs *ufs)
++{
++	u32 reg = readl(ufs->reg_iocc);
++
++	writel(reg & ~EXYNOS_UFS_IOCC_MASK, ufs->reg_iocc);
++
++	dev_info(ufs->dev, "coherency: %08x -> %08x\n", reg,
++		 readl(ufs->reg_iocc));
++}
++
++/*
++ * Report the state of the protector, and leave it alone.
++ *
++ * The region descriptors of this block, which say what of memory the
++ * controller may reach, are not ours to write.  Measured on this phone: the
++ * security register at the bottom of the block reads and writes without
++ * complaint, and the first write to a region descriptor comes back as an
++ * SError, which is how a write the bus refuses arrives.  The window the
++ * vendor's device tree declares, a bare 0x100, is therefore not an
++ * understatement but an exact description of the part we may touch, and the
++ * vendor's own driver goes through firmware for the rest.
++ *
++ * Nothing here needs them opened anyway: whatever ran before us left the
++ * regions set the way it reads storage itself.
++ */
++static void exynos_ufs_report_smu(struct exynos_ufs *ufs)
++{
++	dev_dbg(ufs->dev, "protector: security %08x, region %08x..%08x\n",
++		ufsp_readl(ufs, UFSPRSECURITY), ufsp_readl(ufs, UFSPSBEGIN0),
++		ufsp_readl(ufs, UFSPSEND0));
++}
++
++static int exynos_ufs_hce_enable_notify(struct ufs_hba *hba,
++					enum ufs_notify_change_status status)
++{
++	struct exynos_ufs *ufs = dev_get_priv(hba->dev);
++	int err;
++
++	if (status != PRE_CHANGE)
++		return 0;
++
++	err = exynos_ufs_sw_reset(ufs);
++	if (err)
++		return err;
++
++	exynos_ufs_config_host(ufs);
++	exynos_ufs_report_smu(ufs);
++	exynos_ufs_config_iocc(ufs);
++
++	/*
++	 * Last, not first.  The software reset above clears the register this
++	 * pulse is made with, so a reset given where the core asks for one is
++	 * undone a moment later and the device stays held for the whole link
++	 * start-up.  The vendor driver resets the device at the end of its own
++	 * host reset, after the host is configured, which is what this is.
++	 *
++	 * Measured both ways on this phone: with the pulse the link comes up
++	 * and the device answers, without it the start-up ends with the
++	 * device-present bit clear and -ENXIO.  It is not optional, and the
++	 * unit attention it makes the device report afterwards is simply part
++	 * of the bargain.
++	 */
++	exynos_ufs_dev_hw_reset(ufs);
++
++	return 0;
++}
++
++/*
++ * The settings the data path runs on, written once the link is up.
++ *
++ * They are not written earlier because the core enables the controller after
++ * it asks for the configuration before it, and taking the enable bit from
++ * zero to one resets the controller, which is where anything written before
++ * it goes.  Upstream Linux writes the same set in its own post-link step for
++ * the same reason.  What has to be in place before the link can come up at
++ * all, the clock gating and the microsecond counter, stays where it was.
++ */
++static void exynos_ufs_config_data_path(struct exynos_ufs *ufs)
++{
++	hci_writel(ufs, 0xa, HCI_DATA_REORDER);
++
++	/*
++	 * Descriptor entries count bytes rather than blocks, which is what the
++	 * matching quirk tells the core.  The two have to be set together.
++	 */
++	/*
++	 * The size here is the data unit the host counts in, as a power of
++	 * two: twelve is four kilobytes.
++	 *
++	 * Prefetching of the descriptor table is deliberately left off.  The
++	 * host only prefetches correctly when the hardware encryption unit is
++	 * in use, because that unit gives the table a wider entry than the
++	 * standard one, and a host prefetching wide entries out of a table
++	 * written with narrow ones finds no usable segment at all.  Upstream
++	 * Linux ties the bit to encryption being enabled for the same reason.
++	 * Nothing here enables encryption, and the descriptor type field of
++	 * the protector reads as zero on this phone, which is the narrow
++	 * entry, so the bit has to stay clear.
++	 */
++	hci_writel(ufs, PRDT_SET_SIZE(ilog2(DATA_UNIT_SIZE)), HCI_TXPRDT_ENTRY_SIZE);
++	hci_writel(ufs, PRDT_SET_SIZE(ilog2(DATA_UNIT_SIZE)), HCI_RXPRDT_ENTRY_SIZE);
++
++	hci_writel(ufs, 0xffffffff, HCI_UTRL_NEXUS_TYPE);
++	hci_writel(ufs, 0xffffffff, HCI_UTMRL_NEXUS_TYPE);
++
++	hci_writel(ufs, WLU_EN | BURST_LEN(3), HCI_AXIDMA_RWDATA_BURST_LEN);
++}
++
++static int exynos_ufs_link_startup_notify(struct ufs_hba *hba,
++					  enum ufs_notify_change_status status)
++{
++	struct exynos_ufs *ufs = dev_get_priv(hba->dev);
++	u32 status_reg, val;
++	int err;
++
++	if (status == PRE_CHANGE) {
++		/*
++		 * The core calls this again for every retry of the link
++		 * start-up, so everything below has to survive being done
++		 * twice.  Reading the lane count is the one part that does
++		 * not, because the second time round the link may already be
++		 * partly up, so it is kept from the first pass.
++		 */
++		err = exynos_ufs_read_lane_count(ufs);
++		if (err)
++			return err;
++
++		err = exynos_ufs_calibrate(ufs, exynos9820_pre_link_cfg, 0);
++		if (err)
++			return err;
++
++		/*
++		 * The one reading that tells the two possible faults apart.
++		 * A timed out UIC command says only that the controller never
++		 * reported the command done; it does not say whether the
++		 * controller was ready to take one at all.  That is what the
++		 * ready bit below is: clear means this side is not running,
++		 * which is a clock or a reset, and set means the command was
++		 * taken and the fault lies further out, in the link, the PHY
++		 * or the device.
++		 */
++		status_reg = ufshcd_readl(hba, REG_CONTROLLER_STATUS);
++		dev_info(ufs->dev,
++			 "link start-up: status %08x, UIC ready %u, irq %08x, PA error %08x\n",
++			 status_reg, !!(status_reg & UIC_COMMAND_READY),
++			 ufshcd_readl(hba, REG_INTERRUPT_STATUS),
++			 ufshcd_readl(hba,
++				      REG_UIC_ERROR_CODE_PHY_ADAPTER_LAYER));
++
++		return 0;
++	}
++
++	err = exynos_ufs_calibrate(ufs, exynos9820_post_link_cfg, 0);
++	if (err)
++		return err;
++
++	exynos_ufs_config_data_path(ufs);
++
++	/*
++	 * Whatever ran before this loader left the link free to put itself to
++	 * sleep after a spell of doing nothing, and there is nothing here that
++	 * would wake it again.  A request handed to a sleeping link is simply
++	 * not taken up: no error, no interrupt, and the slot stays claimed
++	 * until somebody takes it back.  The first request after the power
++	 * mode change still goes through, because the link has not had time to
++	 * drop off yet, which is exactly the shape of the fault seen here.
++	 */
++	val = ufshcd_readl(hba, REG_AUTO_HIBERNATE_IDLE_TIMER);
++	dev_info(ufs->dev, "idle timer %08x, switching it off\n", val);
++	ufshcd_writel(hba, 0, REG_AUTO_HIBERNATE_IDLE_TIMER);
++
++	return 0;
++}
++
++/*
++ * The last thing the core does before it asks the link to change speed, and so
++ * the only place the table for that change can be written from: this driver
++ * has no hook of its own after the change, and the core has none either.
++ */
++static int exynos_ufs_get_max_pwr_mode(struct ufs_hba *hba,
++				       struct ufs_pwr_mode_info *max_pwr_info)
++{
++	struct exynos_ufs *ufs = dev_get_priv(hba->dev);
++
++	return exynos_ufs_calibrate(ufs, exynos9820_pre_pwr_cfg,
++				    max_pwr_info->info.gear_rx);
++}
++
++static int exynos_ufs_init(struct ufs_hba *hba)
++{
++	struct exynos_ufs *ufs = dev_get_priv(hba->dev);
++
++	ufs->hba = hba;
++
++	/*
++	 * Descriptor offsets and lengths are counted in bytes here, and the
++	 * host reports a fatal error of its own on commands that the device
++	 * answered perfectly well.  Both are what upstream Linux marks on
++	 * every member of this family.  The core reads this while it sets the
++	 * controller up, which is after this call and before anything is
++	 * transferred.
++	 */
++	hba->quirks |= UFSHCD_QUIRK_PRDT_BYTE_GRAN |
++		       UFSHCD_QUIRK_BROKEN_OCS_FATAL_ERROR;
++
++	/*
++	 * This host counts a transfer in units of four kilobytes: the size of
++	 * a descriptor entry is given to it as a power of two and it works in
++	 * whole units of that.  So no entry may cover more than one unit, and
++	 * the buffer itself has to begin on a unit boundary.  Upstream Linux
++	 * states both, and says of the second that it follows directly from
++	 * the first.  A buffer that begins elsewhere is not refused: the host
++	 * keeps the slot, raises no interrupt, and the command never returns.
++	 */
++	hba->max_segment_size = DATA_UNIT_SIZE;
++	hba->dma_alignment = DATA_UNIT_SIZE;
++
++	return 0;
++}
++
++/*
++ * Tell the host what kind of request is sitting in a slot.
++ *
++ * This register is not a one time setting.  A bit set marks its slot as
++ * carrying a command for a logical unit, a bit clear marks it as carrying a
++ * request for the device itself, and the host will not finish a request whose
++ * bit says the wrong thing.  Setting every bit once, which is what this driver
++ * did at first, therefore stops the very first request the core sends, a NOP
++ * OUT, which is a request of the second kind.  Measured on this phone: the
++ * link came up, the device-present bit was set, both lists reported ready and
++ * the descriptors sat in memory the controller could reach, and the NOP OUT
++ * still ran out of time.  The vendor driver rewrites this register for every
++ * request, which is what this does.
++ */
++static void exynos_ufs_setup_xfer_req(struct ufs_hba *hba, int tag,
++				      bool is_scsi_cmd)
++{
++	struct exynos_ufs *ufs = dev_get_priv(hba->dev);
++	u32 type;
++
++	type = hci_readl(ufs, HCI_UTRL_NEXUS_TYPE);
++
++	if (is_scsi_cmd)
++		type |= BIT(tag);
++	else
++		type &= ~BIT(tag);
++
++	hci_writel(ufs, type, HCI_UTRL_NEXUS_TYPE);
++}
++
++static struct ufs_hba_ops exynos_ufs_hba_ops = {
++	.init			= exynos_ufs_init,
++	.device_reset		= exynos_ufs_device_reset,
++	.hce_enable_notify	= exynos_ufs_hce_enable_notify,
++	.link_startup_notify	= exynos_ufs_link_startup_notify,
++	.get_max_pwr_mode	= exynos_ufs_get_max_pwr_mode,
++	.setup_xfer_req		= exynos_ufs_setup_xfer_req,
++};
++
++static int exynos_ufs_probe(struct udevice *dev)
++{
++	struct exynos_ufs *ufs = dev_get_priv(dev);
++	ulong rate;
++	int err;
++
++	ufs->dev = dev;
++
++	/*
++	 * The first window is the standard controller one and belongs to the
++	 * UFS core, which takes it itself.  The other three are the vendor's
++	 * own block, the UniPro block and the protector.
++	 *
++	 * The protector was read here at first as nothing but a hardware
++	 * encryption unit, and left alone on the grounds that a boot loader
++	 * has no use for one.  That was wrong: the same block holds the unit
++	 * that decides what of memory the controller may reach, and with it
++	 * shut the link comes up and then every transfer request times out,
++	 * because the controller cannot fetch the request from memory.
++	 */
++	ufs->reg_hci = dev_read_addr_index_ptr(dev, 1);
++	ufs->reg_unipro = dev_read_addr_index_ptr(dev, 2);
++	ufs->reg_ufsp = dev_read_addr_index_ptr(dev, 3);
++	ufs->reg_iocc = dev_read_addr_index_ptr(dev, 4);
++	if (!ufs->reg_hci || !ufs->reg_unipro || !ufs->reg_ufsp ||
++	    !ufs->reg_iocc) {
++		dev_err(dev, "not all four windows of the node are there\n");
++		return -EINVAL;
++	}
++
++	err = clk_get_bulk(dev, &ufs->clks);
++	if (err) {
++		dev_err(dev, "no clocks for the controller: %d\n", err);
++		return err;
++	}
++
++	err = clk_enable_bulk(&ufs->clks);
++	if (err) {
++		dev_err(dev, "failed to enable the clocks: %d\n", err);
++		return err;
++	}
++
++	/*
++	 * Everything the link is told about time is computed from this one
++	 * rate, so a wrong value here does not fail loudly, it just produces a
++	 * link that does not work.  It is printed for that reason.
++	 */
++	err = clk_get_by_name(dev, "unipro", &ufs->clk_unipro);
++	if (err)
++		/* The kernel trees name it after the UniPro symbol. */
++		err = clk_get_by_name(dev, "sclk_unipro_main",
++				      &ufs->clk_unipro);
++	if (err) {
++		dev_err(dev, "no UniPro clock to take the rate from: %d\n", err);
++		return err;
++	}
++
++	rate = clk_get_rate(&ufs->clk_unipro);
++
++	/*
++	 * Checked for being an error and not only for being zero: the rate
++	 * comes back as an unsigned long, so a failure arrives as a value
++	 * near the top of the range, which would otherwise be taken for a
++	 * frequency and quietly ruin every period computed from it.
++	 */
++	if (IS_ERR_VALUE(rate) || !rate || rate > EXYNOS_UFS_MCLK_MAX) {
++		dev_err(dev, "the UniPro clock has no usable rate: %#lx\n",
++			rate);
++		return -EINVAL;
++	}
++
++	ufs->mclk_rate = rate;
++	dev_info(dev, "clocks: controller %lu Hz, UniPro %u Hz\n",
++		 ufs->clks.count ? clk_get_rate(&ufs->clks.clks[0]) : 0,
++		 ufs->mclk_rate);
++
++	err = generic_phy_get_by_name(dev, "ufs-phy", &ufs->phy);
++	if (err) {
++		dev_err(dev, "no PHY on this node: %d\n", err);
++		return err;
++	}
++
++	err = generic_phy_init(&ufs->phy);
++	if (err)
++		return err;
++
++	/* Both series call for the same calibration on this SoC. */
++	err = generic_phy_set_mode(&ufs->phy, PHY_MODE_UFS_HS_B, 0);
++	if (err)
++		return err;
++
++	err = generic_phy_power_on(&ufs->phy);
++	if (err)
++		return err;
++
++	err = ufshcd_probe(dev, &exynos_ufs_hba_ops);
++	if (err)
++		return err;
++
++	/*
++	 * The core has no hook after the change of speed, so the last step of
++	 * the calibration is done here.  It only applies if the link really did
++	 * move to a high speed gear: when the core fails to work out the best
++	 * mode it says so, skips the change and still reports success, which
++	 * would otherwise leave storage running at the slowest speed with
++	 * nothing in the log to say so.
++	 */
++	if (ufs->hba->pwr_info.pwr_rx != FAST_MODE &&
++	    ufs->hba->pwr_info.pwr_rx != FASTAUTO_MODE) {
++		dev_err(dev, "the link stayed in a slow mode, gear %u\n",
++			ufs->hba->pwr_info.gear_rx);
++		return -EIO;
++	}
++
++	return exynos_ufs_calibrate(ufs, exynos9820_post_pwr_cfg,
++				    ufs->hba->pwr_info.gear_rx);
++}
++
++static const struct udevice_id exynos_ufs_ids[] = {
++	{ .compatible = "samsung,exynos9820-ufs" },
++	{ /* sentinel */ }
++};
++
++U_BOOT_DRIVER(exynos_ufs) = {
++	.name		= "exynos-ufs",
++	.id		= UCLASS_UFS,
++	.of_match	= exynos_ufs_ids,
++	.probe		= exynos_ufs_probe,
++	.priv_auto	= sizeof(struct exynos_ufs),
++};
+--- /dev/null
++++ b/drivers/ufs/ufs-exynos.h
+@@ -0,0 +1,106 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * UFS host controller driver for Samsung Exynos SoCs.
++ *
++ * Copyright (c) 2026 Artur Szafraniec <ganggg111@gmail.com>
++ *
++ * Offsets and field names follow the vendor header for this SoC,
++ * drivers/scsi/ufs/ufs-exynos.h of the Samsung kernel, and the mainline Linux
++ * driver drivers/ufs/host/ufs-exynos.c, which agree on all of them.
++ */
++
++#ifndef __UFS_EXYNOS_H__
++#define __UFS_EXYNOS_H__
++
++#include <linux/bitops.h>
++
++/*
++ * Registers of the vendor's own block, which sits in its own window next to
++ * the standard host controller one.  The standard window belongs to the UFS
++ * uclass and is not touched here.
++ */
++#define HCI_TXPRDT_ENTRY_SIZE		0x00
++#define HCI_RXPRDT_ENTRY_SIZE		0x04
++#define PRDT_PREFETCH_EN		BIT(31)
++#define PRDT_SET_SIZE(x)		((x) & 0x1f)
++
++/* The unit this host counts a transfer in, and so the boundary a buffer
++ * has to begin on.  Upstream Linux calls it DATA_UNIT_SIZE and uses it for
++ * both, the second following directly from the first.
++ */
++#define DATA_UNIT_SIZE			4096
++
++#define HCI_1US_TO_CNT_VAL		0x0c
++#define CNT_VAL_1US_MASK		0x3ff
++
++#define HCI_UTRL_NEXUS_TYPE		0x40
++#define HCI_UTMRL_NEXUS_TYPE		0x44
++
++#define HCI_SW_RST			0x50
++#define UFS_LINK_SW_RST			BIT(0)
++#define UFS_UNIPRO_SW_RST		BIT(1)
++#define UFS_SW_RST_MASK			(UFS_UNIPRO_SW_RST | UFS_LINK_SW_RST)
++
++#define HCI_DATA_REORDER		0x60
++
++#define HCI_AXIDMA_RWDATA_BURST_LEN	0x6c
++#define WLU_EN				BIT(31)
++#define BURST_LEN(x)			(((x) << 27) | (x))
++
++/* Bit 0 drives the reset pin of the storage device. */
++#define HCI_GPIO_OUT			0x70
++
++#define HCI_UFSHCI_V2P1_CTRL		0x8c
++#define IA_TICK_SEL			BIT(16)
++
++/*
++ * Which clocks the hardware is allowed to stop on its own.  Every bit here is
++ * cleared for the whole of bring-up, including the one that gates the APB
++ * clock of the PHY: without it the PHY driver cannot reach its own registers.
++ *
++ * The vendor leaves that one bit out of its bulk mask and instead clears and
++ * restores it around every single access to the PHY, which needs the PHY
++ * driver to reach into this window.  Mainline Linux puts the bit in the bulk
++ * mask and clears it once, which keeps the two drivers apart, so that is what
++ * is done here.
++ */
++#define HCI_CLKSTOP_CTRL		0xb0
++#define REFCLKOUT_STOP			BIT(4)
++#define MPHY_APBCLK_STOP		BIT(3)
++#define REFCLK_STOP			BIT(2)
++#define UNIPRO_MCLK_STOP		BIT(1)
++#define UNIPRO_PCLK_STOP		BIT(0)
++#define CLK_STOP_MASK			(REFCLKOUT_STOP | MPHY_APBCLK_STOP | \
++					 REFCLK_STOP | UNIPRO_MCLK_STOP | \
++					 UNIPRO_PCLK_STOP)
++
++#define HCI_FORCE_HCS			0xb4
++#define HCI_CORECLK_STOP_EN		BIT(4)
++
++/* Automatic clock gating, switched off for the whole of bring-up. */
++#define HCI_UFS_ACG_DISABLE		0xfc
++#define HCI_UFS_ACG_DISABLE_EN		BIT(0)
++#define HCI_IOP_ACG_DISABLE		0x100
++#define HCI_IOP_ACG_DISABLE_EN		BIT(0)
++
++/*
++ * Lane selectors of the PCS attributes.  The transmit lanes are numbered from
++ * zero and the receive lanes from four.
++ */
++#define TX_LANE_0			0
++#define RX_LANE_0			4
++
++/*
++ * The protector block.  Its security unit decides what of memory the
++ * controller may reach, and until region zero is opened it may reach none of
++ * it, so a transfer request is fetched from nowhere and never completes.
++ * Offsets are the vendor's own for this SoC.
++ */
++#define UFSPRSECURITY			0x010
++#define NSSMU				BIT(14)
++#define UFSPSBEGIN0			0x200
++#define UFSPSEND0			0x204
++#define UFSPSLUN0			0x208
++#define UFSPSCTRL0			0x20c
++
++#endif /* __UFS_EXYNOS_H__ */

@@ -113,9 +113,10 @@ The loader now boots on hardware and gives evidence without a UART.
   `console_devices[file]` pointer.
 - Automatic return to Odin mode: writing `0x12345671` to `0x1586080c` and
   resetting makes S-Boot enter its download mode (the S10+ boot menu uses the
-  same word).  The board arms a cyclic watchdog: no fastboot command for 60 s,
-  a panic, or a hang resets back to download mode.  This makes a loader whose
-  USB does not come up recoverable without a finger on the volume key.
+  same word).  The board arms a cyclic watchdog: no fastboot command for
+  120 s, a panic, or a hang resets back to download mode.  This makes a
+  loader whose USB does not come up recoverable without a finger on the
+  volume key.
 - MAX77705 MUIC I2C: the Type-C/charger chip is on the CMGP3 USI block
   (`0x15d60000`, MUIC half at 7-bit `0x25`).  A small polled driver using the
   vendor register map reads and writes it; `USB path to AP ok` means the
@@ -123,14 +124,27 @@ The loader now boots on hardware and gives evidence without a UART.
 
 ### Flashing workflow
 
-- From download mode, `heimdall flash --BOOT boot.img` writes the image, but
-  the loader that boots afterwards **never enumerates USB**, even though its
-  gadget, PHY and DCTL state match a working Android kernel's (checked against
-  `/sys/kernel/debug/10b00000.phy` and `10c00000.dwc3` on the running phone).
+The loader brings up the UFS device and exposes its GPT over fastboot, so it
+can write its own boot partition:
+
+```sh
+fastboot flash boot boot.img
+```
+
+`getvar partition-size:boot` reports the 55 MiB window and the write goes
+through the SCSI block device.  Odin is now only the recovery path, needed
+when USB or fastboot itself is broken.
+
+- From download mode, `heimdall flash --BOOT boot.img` is that recovery path.
+  The Odin session is one-shot per cable event: after a failed attempt,
+  replug before retrying.
+- The loader's own USB now enumerates without a replug: at fastboot stage 5
+  the board opens and re-closes the MUIC data switch so the host sees the
+  disconnect it needs to re-enumerate.
 - If the loader is instead written from Android (`su -c dd .../sda14` then
   `adb reboot`), fastboot comes up at `04e8:6602` within seconds.
-- `adb shell su -c "reboot download"` goes straight to Odin mode, which makes
-  the flash loop scriptable.
+- `adb shell su -c "reboot download"` goes straight to Odin mode, which is
+  still the scriptable way into recovery.
 
 ### USB fastboot
 

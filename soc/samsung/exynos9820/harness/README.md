@@ -30,22 +30,28 @@ messages, authors and dates are kept verbatim so the provenance stays visible.
 | `0010` | `0014` | Serial: keep S-Boot's divider when the rate makes no sense |
 | `0011` | `0019` | Exynos 9820 variant of the USB DRD PHY |
 | `0012` | new | Galaxy S10e dev second stage: tree, defconfig and board hooks |
+| `0018` | new | UFS host, PHY and block-device fastboot flashing |
 
 Deliberately **not** imported:
 
-- `0004`/`0005` (UFS PHY and host), `0012`/`0013` (UFS bounce buffers and
-  protector): the second stage has no storage.  It does not need UFS, and the
-  board's `misc_init_r()` now treats a missing block device as expected.
 - `0015`-`0018` (display font, framebuffer takeover, board menu): the console
   is UART and there is no menu.
 - `0020` (fastboot over the cable) as a whole: its board changes are mixed
   with the menu work.  `0012` carries the parts this loader needs, namely the
   fixed buffer below 4 GiB and `board_get_usable_ram_top()`.
-- `0021` (128 MiB heap for sparse flashing): no storage, no sparse writes.
+- `0021` (128 MiB heap for sparse flashing): the download buffer is 128 MiB,
+  but only whole boot images have been written so far; a full sparse image
+  may still need that heap.
 - Most of `0022`-`0041`: panel, PMIC, thermal, modem and reboot-mode work that
   belongs to a Linux bringup.  Two ideas from that range are carried in `0012`
   instead: the reserved-window ceiling from `0029` and the LMB limit from
   `0030`, both reduced to what a loader with no Linux port needs.
+
+`0018` takes the S10+ port's UFS pieces (`0004`, `0005`, `0012` and `0013`
+there) and adjusts them to the kernel-synced tree: the node carries the
+I/O-coherency window the driver reads, the driver accepts the tree's
+`sclk_unipro_main` clock name, and upstream's `fastboot_block_get_part_info()`
+NULL check is fixed so a missing device returns `FAILED` instead of aborting.
 
 The S10+ board and defconfig still arrive with `0006`; `0012` adds the
 `beyond0lte` ones next to them.  Building the S10+ target is not part of this
@@ -214,9 +220,35 @@ global/harness/2ndstage/host/gkiw-fastboot pstore \
 ```
 
 `fastboot reboot-bootloader` resets.  S-Boot then reloads the flashed
-`boot.img`, which is this loader again.  The second stage has no storage
-backend, so `fastboot flash` is not available from it; a new loader image goes
-through download mode again.
+`boot.img`, which is this loader again, so the loader can update itself:
+
+```sh
+fastboot flash boot boot.img
+```
+
+`partition-size:boot` reports the 55 MiB window and the write goes through
+the UFS block device, so Odin is only needed when USB or fastboot itself is
+broken.
+
+### Storage
+
+The phone has no eMMC: its storage is a UFS 2.1 device behind the Exynos 9820
+host controller, reached through U-Boot's SCSI uclass.
+
+- The host driver and PHY arrive with `0018`.  The host node in the SoC tree
+  must carry five windows (`hci`, `vs_hci`, `unipro`, `ufsp`, `iocc`); the
+  last one is the register that says whether the controller snoops caches,
+  and the driver clears those bits because the loader maps memory uncached.
+- The kernel trees spell the UniPro clock `sclk_unipro_main`; the driver
+  accepts both that and the port's older `unipro` name.
+- `exynos_blk_env_setup()` scans the SCSI bus before walking partitions, so
+  the block device exists when fastboot is set up.
+- Fastboot uses `CONFIG_FASTBOOT_FLASH_BLOCK` on interface `scsi`, device 0;
+  `exynos_fastboot_setup()` builds the partition aliases from that device.
+
+Observed on the S10e: `SAMSUNG KLUDG4U1EA-B0C1`, 119.1 GB, 4096-byte blocks,
+link `gear=[3, 3], lane[2, 2]`, FAST mode both ways, and
+`fastboot flash boot boot.img` reports `Writing 'boot' OKAY`.
 
 ## Blocked and unverified
 
