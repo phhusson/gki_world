@@ -161,8 +161,9 @@ not hardware-tested; on this S10e the debug bring-up found: `samsung,pll-clock-
 frequency` is required in `&dsim0`; with `CONFIG_EXYNOS_IOMMU` off the DECON
 `iommus` property defers the probe (remove it); the DRM master bind then hangs
 in `drm_vblank_init()`'s kthread worker, and with that skipped the card's
-`renderD128` device_add hangs in the devtmpfs/sysfs part of `device_add()`,
-while the panel DSI `device_add()` hangs at `bus_probe`.
+`renderD128` device_add queues a devtmpfs request that the devtmpfsd never
+dequeues, while the panel DSI `device_add()` hangs at `bus_probe`.  These are
+kthread/scheduler/device-core problems, not Exynos display register code.
 The console remains the S-Boot `simple-framebuffer` through simpledrm; the
 S2DOS05 rails are registered.
 

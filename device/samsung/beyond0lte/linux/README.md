@@ -138,14 +138,17 @@ hardware, and this board reproduces that in several layers:
 - The master DRM bind then hangs in `drm_vblank_init()` creating the vblank
   kthread worker (`kthread_run_worker()`/`sched_set_fifo()`); skipping the
   worker lets it reach `drm_dev_register()`.
-- `drm_dev_register()` then creates the card's `renderD128` device, whose
-  `device_add()` hangs right after the `pm` step and before `bus_probe`, in
-  the devtmpfs/sysfs node creation path.
+- `drm_dev_register()` then creates the card's `renderD128` device.  Its
+  `device_add()` queues a devtmpfs request and waits, but the devtmpfsd
+  handles earlier nodes and never dequeues the render node, so the master
+  bind blocks in the render-node registration.
 - The panel DSI `device_add()` separately hangs at `bus_probe` before the
   panel driver's probe is called.
 
-These look like device-core/devtmpfs/kthread/PM issues, not the S6E3FA7
-driver or the DECON/DSIM registers themselves.
+The vblank-worker and devtmpfsd failures are both kthread/scheduler-class
+problems; together with the render-node and panel device_add waits, they point
+at device-core/kthread integration rather than the S6E3FA7 driver or the
+DECON/DSIM registers themselves.
 
 The working display remains S-Boot's `simple-framebuffer` via simpledrm, and
 the S2DOS05 regulators are described and registered.  The port's
