@@ -150,6 +150,12 @@ problems; together with the render-node and panel device_add waits, they point
 at device-core/kthread integration rather than the S6E3FA7 driver or the
 DECON/DSIM registers themselves.
 
+The ordering is also timing-sensitive: adding devtmpfsd instrumentation moved
+the hang earlier, into the DSI probe/master-bind path before `renderD128`.
+Extra printk changes the race, so the remaining work is a dedicated
+device-core/component/PM bring-up with a stable baseline, not more
+instrumentation on this image.
+
 The working display remains S-Boot's `simple-framebuffer` via simpledrm, and
 the S2DOS05 regulators are described and registered.  The port's
 `exynos9820-dsim-lcd` driver (`CONFIG_LCD_EXYNOS9820_DSIM`) is the documented

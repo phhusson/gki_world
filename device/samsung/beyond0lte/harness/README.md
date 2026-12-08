@@ -163,7 +163,10 @@ frequency` is required in `&dsim0`; with `CONFIG_EXYNOS_IOMMU` off the DECON
 in `drm_vblank_init()`'s kthread worker, and with that skipped the card's
 `renderD128` device_add queues a devtmpfs request that the devtmpfsd never
 dequeues, while the panel DSI `device_add()` hangs at `bus_probe`.  These are
-kthread/scheduler/device-core problems, not Exynos display register code.
+kthread/scheduler/device-core problems, not Exynos display register code.  The
+ordering is timing-sensitive: extra devtmpfsd instrumentation moves the hang
+earlier into the DSI probe/master bind, so this needs a dedicated stable
+device-core/component/PM bring-up.
 The console remains the S-Boot `simple-framebuffer` through simpledrm; the
 S2DOS05 rails are registered.
 
