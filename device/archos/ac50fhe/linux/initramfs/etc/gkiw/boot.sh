@@ -25,6 +25,10 @@
 	done
 ) &
 
+# Bring up the modem Q6 (rmtfs serves its EFS).  The QMI services appear a
+# few seconds later; gkiw-modem-scan brings the modem online and scans.
+[ -x /bin/gkiw-modem-up ] && /bin/gkiw-modem-up
+
 # Battery protection daemon (backlight off below 30%, restore at 60%).
 [ -x /etc/gkiw/power.sh ] && /etc/gkiw/power.sh >/dev/null 2>&1 &
 

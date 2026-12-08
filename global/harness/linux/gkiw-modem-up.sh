@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Bring up the MSM8909 modem Q6 and its APR audio services.
+# Bring up the MSM8909 modem Q6.
 #
 # The modem firmware lives on the "modem" partition and its EFS lives on the
 # modemst1/modemst2/fsc/fsg partitions.  rmtfs serves those to the Q6; without
@@ -23,11 +23,22 @@ for spec in modemst1:11 modemst2:12 fsc:14 fsg:18; do
 	fi
 done
 
-if [ -c /dev/qcom_rmtfs_mem1 ]; then
-	setsid /bin/rmtfs -P >/dev/null 2>&1 &
+RMTFS_BIN=
+for b in /usr/bin/rmtfs /bin/rmtfs; do
+	[ -x "$b" ] && { RMTFS_BIN=$b; break; }
+done
+
+if [ -n "$RMTFS_BIN" ] && [ -c /dev/qcom_rmtfs_mem1 ]; then
+	setsid "$RMTFS_BIN" -P >/dev/null 2>&1 &
 	sleep 1
 fi
 
-if [ -w /sys/class/remoteproc/remoteproc0/state ]; then
-	echo start > /sys/class/remoteproc/remoteproc0/state
-fi
+# Find the modem by name: the WCNSS is another remoteproc and the enumeration
+# order is not fixed.
+for r in /sys/class/remoteproc/remoteproc*; do
+	[ -e "$r/name" ] || continue
+	if [ "$(cat "$r/name")" = "4080000.remoteproc" ]; then
+		echo start > "$r/state"
+		exit 0
+	fi
+done

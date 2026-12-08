@@ -99,6 +99,34 @@ placeholder, and an 8 s LE scan reports nearby advertisers (e.g.
 `rssi=-58`). Classic (BR/EDR) inquiry is available too (`CONFIG_BT_BREDR=y`)
 but bluez tools are not in the initramfs yet.
 
+## Modem (Q6)
+
+The modem Q6 is a separate remoteproc (`4080000.remoteproc`) with the stock
+`mba.mbn` + `modem.mdt`/`modem.b*` firmware. `gkiw-modem-up` (run by the boot
+hook) serves its EFS through `rmtfs` on the `modemst1`/`modemst2`/`fsc`/`fsg`
+partitions and starts the remoteproc. QMI is then available over QRTR: the
+control service and all the QMI services are published on **QRTR node 0**
+(`qmicli -d qrtr://0`, not node 1).
+
+A freshly booted modem reports `shutting-down`; `gkiw-modem-scan` brings it
+online and runs a NAS network scan. With no SIM the UIM reports
+`no-atr-received` and the serving system is `not-registered-searching`, but
+the modem still performs a full PLMN scan. Verified on this unit (France):
+
+```text
+Network [0]: MCC 208 MNC 1  RAT lte   (Orange)
+Network [1]: MCC 208 MNC 15 RAT lte
+Network [2]: MCC 208 MNC 10 RAT lte   (SFR)
+Network [3]: MCC 208 MNC 20 RAT umts  (BYTEL)
+...
+Network scan result: success
+```
+
+The dynamic userspace (`qmicli`, `rmtfs`, `qrtr-lookup`) is an armhf Debian
+runtime; build it with `global/harness/linux/fetch-armv7-root.sh` and pass
+`ARMV7_ROOT=~/armhf-root` to the initramfs builder. The scan can take up to a
+minute, so keep the host heartbeat running.
+
 ## Storage and input
 
 * **eMMC**: `&sdhc_1` (8-bit, HS200) on the PM8909 L5/L8 rails. The stock

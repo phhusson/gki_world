@@ -49,6 +49,21 @@ BUSYBOX=/path/to/aarch64-static-busybox \
     global/harness/linux/build-initramfs.sh
 ```
 
+Some boards need a dynamic armv7 userspace for tools that are impractical to
+build statically against glib (the MSM8909 modem uses `qmicli`/`rmtfs` over
+QRTR). `fetch-armv7-root.sh` downloads a minimal Debian armhf runtime and
+`ARMV7_ROOT` installs it (loader, libraries, `qmicli`, `rmtfs`,
+`qrtr-lookup`):
+
+```sh
+global/harness/linux/fetch-armv7-root.sh          # -> ~/armhf-root
+ARMV7_ROOT=~/armhf-root BUSYBOX=/path/to/busybox \
+    global/harness/linux/build-initramfs.sh
+```
+
+That initramfs also ships `gkiw-modem-up` and `gkiw-modem-scan` (see the
+MSM8909 board README for the QMI/QRTR details).
+
 Pack it with a Linux `Image` and the dev DT as usual (see
 `docs/bringup.md`). The resulting boot image is a development image; the
 watchdog policy still applies.

@@ -73,6 +73,18 @@ if [ -n "${INITRAMFS_OVERLAY:-}" ]; then
 	echo "initramfs: added overlay $INITRAMFS_OVERLAY"
 fi
 
+# Optional armv7 userspace tree (Debian/Ubuntu armhf root with the dynamic
+# loader and libraries).  Used for qmicli/rmtfs, which are not practical to
+# build statically against glib.
+if [ -n "${ARMV7_ROOT:-}" ]; then
+	[ -d "$ARMV7_ROOT" ] || {
+		echo "build-initramfs: no such armv7 root: $ARMV7_ROOT" >&2
+		exit 1
+	}
+	cp -a "$ARMV7_ROOT/." "$TMP/root/"
+	echo "initramfs: added armv7 root $ARMV7_ROOT"
+fi
+
 FW=${AC50FHE_FW:-$HOME/tmp/ac50fhe-fw}
 if [ -d "$FW/non-hlos/image" ] && [ -f "$FW/WCNSS_qcom_wlan_nv.bin" ]; then
 	mkdir -p "$TMP/root/lib/firmware/qcom"
@@ -94,7 +106,8 @@ cp "$BUSYBOX" "$TMP/root/bin/busybox"
 chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-i2c" "$TMP/root/bin/busybox"
 
 cp "$ROOT/global/harness/linux/gkiw-modem-up.sh" "$TMP/root/bin/gkiw-modem-up"
-chmod +x "$TMP/root/bin/gkiw-modem-up"
+cp "$ROOT/global/harness/linux/gkiw-modem-scan.sh" "$TMP/root/bin/gkiw-modem-scan"
+chmod +x "$TMP/root/bin/gkiw-modem-up" "$TMP/root/bin/gkiw-modem-scan"
 
 if [ -n "${RMTFS:-}" ] && [ -x "$RMTFS" ]; then
 	cp "$RMTFS" "$TMP/root/bin/rmtfs"

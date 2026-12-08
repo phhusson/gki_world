@@ -405,6 +405,17 @@ telephony, but media playback uses the direct LPASS path described in the
 audio section instead; the old modem firmware rejects the mainline AFE clock
 configuration before the port is set up.
 
+QMI runs over QRTR (`CONFIG_QRTR` + `CONFIG_QRTR_SMD`, the `IPCRTR` rpmsg
+channel). The modem publishes the QMI control and every QMI service on **QRTR
+node 0**, so the client device is `qrtr://0` (node 1 is a different node).
+`qmicli -d qrtr://0 --dms-get-operating-mode` works as soon as the Q6 is up;
+a freshly booted modem is in `shutting-down` mode, and `--dms-set-operating-
+mode=online` is needed before a NAS scan. With no SIM the UIM reports
+`no-atr-received`, the serving system is `not-registered-searching`, and a
+full `--nas-network-scan` still returns the surrounding PLMNs (verified:
+MCC 208, MNC 1/10/15/20 with Orange/SFR/BYTEL). A scan can take up to a
+minute.
+
 ## SMP2P and the remote processors
 
 The current kernel's `qcom_smp2p` and `qcom_smd` drivers only accept the
