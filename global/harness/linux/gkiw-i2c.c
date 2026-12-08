@@ -69,17 +69,16 @@ int main(int argc, char **argv)
 		}
 		printf("bus %d (%s):", bus, name);
 		for (addr = first; addr <= last; addr++) {
-			union i2c_smbus_data data;
-			struct i2c_smbus_ioctl_data args = {
-				.read_write = I2C_SMBUS_READ,
-				.command = 0,
-				.size = I2C_SMBUS_BYTE,
-				.data = &data,
+			unsigned char reg = 0, val;
+			struct i2c_msg msgs[2] = {
+				{ .addr = addr, .flags = 0, .len = 1, .buf = &reg },
+				{ .addr = addr, .flags = I2C_M_RD, .len = 1,
+				  .buf = &val },
 			};
 
-			if (ioctl(fd, I2C_SLAVE, addr) < 0)
-				continue;
-			if (ioctl(fd, I2C_SMBUS, &args) == 0)
+			if (ioctl(fd, I2C_RDWR,
+				  &(struct i2c_rdwr_ioctl_data){
+					  .msgs = msgs, .nmsgs = 2 }) == 2)
 				printf(" 0x%02x", addr);
 		}
 		printf("\n");
