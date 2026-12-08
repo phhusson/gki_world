@@ -123,6 +123,25 @@ They currently report `disabled`: `regulator-boot-on` only records the boot
 state, and the panel/DSI driver will enable them when it takes over the
 regulators.
 
+## Panel/DSI (blocked on the controller bring-up)
+
+The S10e panel is the **S6E3FA7** (`AMS559NK06`); mainline already has
+`panel-samsung-s6e3fa7.c`.  The Exynos9820 DECON/DSIM source and DT nodes are
+present in the port, but the port's own notes say the image does not start on
+hardware, and this board reproduces that:
+
+- with `&decon0`, `&dsim0` and the panel enabled, `exynos-dsi` gets past its
+  regulator setup, then the kernel hard-locks CPU0 before userspace;
+- pstore shows `watchdog: CPU7: Watchdog detected hard LOCKUP on cpu 0`;
+- adding `samsung,pll-clock-frequency` fixed the earlier `-ENOENT` in
+  `samsung_dsim_parse_dt`, but not the lockup.
+
+The working display remains S-Boot's `simple-framebuffer` via simpledrm, and
+the S2DOS05 regulators are described and registered.  The port's
+`exynos9820-dsim-lcd` driver (`CONFIG_LCD_EXYNOS9820_DSIM`) is the documented
+workaround for display on/off over the bootloader's DSIM link; the full
+DECON/DSIM KMS path needs the separate hardware bring-up the port describes.
+
 ## USB ACM shell and watchdog leash
 
 `global/harness/linux/init.c` builds the initramfs init.  It creates a

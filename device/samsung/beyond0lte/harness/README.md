@@ -156,6 +156,12 @@ They stay disabled until the panel/DSI driver claims them.
 Both CS35L40 amplifiers still NAK at `0x40`/`0x41` until their reset lines and
 rails are brought up.
 
+The S6E3FA7 panel/DSI path is also blocked: the port's DECON/DSIM source is
+not hardware-tested, and enabling `&decon0`/`&dsim0` plus the panel on this
+S10e hard-locks CPU0 after `exynos-dsi` probes.  The console remains the
+S-Boot `simple-framebuffer` through simpledrm; the S2DOS05 rails are
+registered.
+
 ## Still missing
 
 - No panel, touch, PMIC, modem or high-DRAM-bank support in the second stage.
