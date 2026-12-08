@@ -123,6 +123,62 @@ They currently report `disabled`: `regulator-boot-on` only records the boot
 state, and the panel/DSI driver will enable them when it takes over the
 regulators.
 
+## Sensor hub (BCM47752)
+
+Every motion and environment sensor of the S10e sits behind the Cortex-M4
+sensor hub of the BCM47752 GNSS receiver, the vendor's `BCM4773`, on USI16 in
+PERIC1.  The board tree enables USI16 in SPI mode and the SPI master at
+`0x10970000` (vendor `spi_17`), with a GPIO chip select and the vendor
+handshake lines: `host-req` (GPA1-7, the hub's interrupt), `mcu-req`
+(GPG4-1), `mcu-resp` (GPG4-2), `batch-wake` (GPA0-5), `shub-int` (GPA4-0) and
+`gps-pwr-en`/nStdby (GPG0-2).  The hub core is LDO21M of the main PMIC,
+`vdd_mcu_1p8`, kept `regulator-always-on`; after boot it reads
+`vdd_mcu_1p8=enabled 1800000`.  Without that rail the hub never answers.
+
+The board data is the **S10e** vendor tree's, not the S10+ one: `brcm,acc-position = <7>`,
+`brcm,ap-type = <0>`, the S10e magnetometer matrix and thermistor tables.
+The port's `tools/phone/hub-modul` out-of-tree module (`brcm_sensorhub.ko`)
+matches `brcm,bcm47752`; the mainline `samsung,sensorhub-rinato/thermostat`
+driver in `drivers/iio/common/ssp_sensors` is an older, different protocol and
+does not bind here.  The userspace side is the port's `tools/phone/hubd`
+daemon (Python 3).
+
+Build the module against the same tree (the module needs `scripts/module.lds`,
+so run `make modules_prepare` once), then put `brcm_sensorhub.ko`, `hubd.py`
+and a Python 3 runtime in the initramfs:
+
+```sh
+cp vmlinux.symvers Module.symvers
+make -C $LINUX ARCH=arm64 M=$HUBMOD W=1 KBUILD_EXTRA_SYMBOLS= modules
+aarch64-none-linux-gnu-strip --strip-debug brcm_sensorhub.ko
+insmod /lib/modules/brcm_sensorhub.ko
+python3 /usr/local/lib/hubd/hubd.py --statystyki 5 &
+sh /usr/local/lib/hubd/czujniki-wlacz.sh
+```
+
+Verified on the S10e (8 CPUs, heartbeat running):
+
+```text
+[SSPBBD]: Probe OK. ssp-host-req=665, irq=116
+[SSP] acc-posi[7] mag-posi[7]  ap-type = 0  ap-rev = 26
+hubd: patch bcm_sensorhub_a1: 486 rekordow, asic 0x004775b0, Crc 236 zgodne
+hubd: patch wgrany: 486 RPC, 445094 B bloba w 0.9 s
+hubd: ROM: asic 0x004775b0 rom 0x0004527c
+hubd: APP: asic 0x004775b0 rom 0x00085166
+hubd: hub gotowy po 1.2 s od startu
+[SSP]: debug_work_func - Sensor state: 0x50f773f07f6bf
+accel_3d: in_accel_x_raw=228 in_accel_y_raw=65 in_accel_z_raw=4027
+          in_accel_scale=0.002394
+```
+
+`/sys/class/sensors/ssp_sensor/enable` accepts mask `513` (accelerometer +
+light); the friendly `accel_3d` IIO device then reports live samples at
+4096 counts per g.  The raw `accelerometer_sensor` device uses the vendor's
+timestamp channel and has no direct `in_accel_*` attributes.
+
+The initramfs with Python 3 is about 23 MiB, so the hub test image moves the
+DTB to `0x90000000` (`--dtb_offset 0x10000000`) instead of `0x89000000`.
+
 ## Panel/DSI (blocked on the controller bring-up)
 
 The S10e panel is the **S6E3FA7** (`AMS559NK06`); mainline already has

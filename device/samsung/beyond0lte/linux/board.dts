@@ -14,6 +14,7 @@
 
 /dts-v1/;
 #include "exynos9820.dtsi"
+#include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/soc/samsung,exynos-usi.h>
 
 / {
@@ -186,6 +187,7 @@
  * controller the i2c-exynos5 driver binds.
  *
  *    usi3      / hsi2c10  0x104b0000  touchscreen
+ *    usi16     / spi_17   0x10970000  sensor hub (SPI mode)
  *    usi17_i2c / hsi2c38  0x109a0000  speaker amplifiers
  *    usi_cmgp2 / hsi2c2   0x15d50000  display PMIC
  *    usi_cmgp3 / hsi2c45  0x15d60000  charger / fuel gauge
@@ -207,6 +209,15 @@
 
 &usi_cmgp3 {
 	samsung,mode = <USI_V2_I2C>;
+	status = "okay";
+};
+
+/*
+ * USI16 is wired as the SPI master of the BCM47752 sensor hub, the vendor
+ * spi_17.  Selecting SPI mode also releases the block from reset.
+ */
+&usi16 {
+	samsung,mode = <USI_V2_SPI>;
 	status = "okay";
 };
 
@@ -336,6 +347,52 @@
 		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
 	};
+
+	ssp_batch_wake_pins: ssp-batch-wake-pins {
+		samsung,pins = "gpa0-5";
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+	};
+
+	ssp_host_req_pins: ssp-host-req-pins {
+		samsung,pins = "gpa1-7";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
+	};
+
+	ssp_shub_int_pins: ssp-shub-int-pins {
+		samsung,pins = "gpa4-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
+	};
+};
+
+&pinctrl_peric0 {
+	ssp_gps_pwr_en_pins: ssp-gps-pwr-en-pins {
+		samsung,pins = "gpg0-2";
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+	};
+
+	ssp_mcu_req_pins: ssp-mcu-req-pins {
+		samsung,pins = "gpg4-1";
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+	};
+
+	ssp_mcu_resp_pins: ssp-mcu-resp-pins {
+		samsung,pins = "gpg4-2";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+	};
 };
 
 &acpm_ipc {
@@ -360,6 +417,18 @@
 				regulator-max-microvolt = <3000000>;
 				regulator-boot-on;
 			};
+
+			/*
+			 * The sensor hub core, vdd_mcu_1p8 in the vendor tree.  The
+			 * vendor keeps it always on; without it the hub never
+			 * answers on SPI.
+			 */
+			ldo21m: LDO21M {
+				regulator-name = "vdd_mcu_1p8";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-always-on;
+			};
 		};
 	};
 };
@@ -375,6 +444,65 @@
 		interrupts-extended = <&gpa1 0 IRQ_TYPE_LEVEL_LOW>;
 		pinctrl-0 = <&ts_int>;
 		pinctrl-names = "default";
+	};
+};
+
+/*
+ * The sensor hub and GNSS receiver, a Broadcom BCM47752 the vendor tree still
+ * calls BCM4773, answers on the vendor spi_17.  Every motion and environment
+ * sensor sits behind its Cortex-M4.  The chip select is a GPIO, as in the
+ * vendor tree; the board data below is the S10e vendor tree's (acc-position
+ * 7, the S10+ values differ), and LDO21M keeps the hub core alive.
+ */
+&spi_17 {
+	cs-gpios = <&gph0 3 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	sensorhub@0 {
+		compatible = "brcm,bcm47752";
+		reg = <0>;
+		spi-max-frequency = <25000000>;
+		spi-cpol;
+		spi-cpha;
+
+		host-req-gpios = <&gpa1 7 GPIO_ACTIVE_HIGH>;
+		mcu-req-gpios = <&gpg4 1 GPIO_ACTIVE_HIGH>;
+		mcu-resp-gpios = <&gpg4 2 GPIO_ACTIVE_HIGH>;
+		batch-wake-gpios = <&gpa0 5 GPIO_ACTIVE_HIGH>;
+		shub-int-gpios = <&gpa4 0 GPIO_ACTIVE_HIGH>;
+		gps-pwr-en-gpios = <&gpg0 2 GPIO_ACTIVE_HIGH>;
+
+		interrupts-extended = <&gpa1 7 IRQ_TYPE_LEVEL_HIGH>,
+				      <&gpa4 0 IRQ_TYPE_EDGE_FALLING>;
+		interrupt-names = "host-req", "shub-int";
+
+		pinctrl-0 = <&ssp_host_req_pins>, <&ssp_mcu_req_pins>,
+			    <&ssp_mcu_resp_pins>, <&ssp_batch_wake_pins>,
+			    <&ssp_shub_int_pins>, <&ssp_gps_pwr_en_pins>;
+		pinctrl-names = "default";
+
+		ssp-vdd-mcu-1p8 = "vdd_mcu_1p8";
+		vdd_mcu_1p8-supply = <&ldo21m>;
+
+		brcm,ap-type = <0>;
+		brcm,acc-position = <7>;
+		brcm,mag-position = <7>;
+		brcm,mag-type = <1>;
+		brcm,glass-type = <0>;
+		brcm,mag-array = /bits/ 8 <0x86 0x54 0x5b 0x3f 0xed 0xde 0x00 0x45
+					  0xd2 0x36 0x98 0x7b 0xf0 0xa4 0x00 0xf9
+					  0xff 0x1e 0x3e 0x29 0xbe 0xfc 0x5f 0xfd
+					  0x0a 0xb8 0xf9>;
+		brcm,thermi-up = /bits/ 16 <0x0c9e 0x0c82 0x0c5a 0x0c28 0x0be9
+					   0x0b9c 0x0b40 0x0acc 0x0a54 0x09c7
+					   0x0933 0x0897 0x07ee 0x0747 0x0693
+					   0x05cf 0x052b 0x04a2 0x041a 0x0393
+					   0x0325 0x02bb 0x0262>;
+		brcm,thermi-sub = /bits/ 16 <0x0ca2 0x0c85 0x0c5f 0x0c2d 0x0bed
+					    0x0ba2 0x0b47 0x0acc 0x0a5a 0x09d0
+					    0x0936 0x089d 0x07f2 0x0747 0x0696
+					    0x05c0 0x0521 0x04ac 0x0421 0x03a8
+					    0x0331 0x02ca 0x0271>;
 	};
 };
 

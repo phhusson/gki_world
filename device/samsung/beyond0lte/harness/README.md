@@ -153,6 +153,18 @@ The S2DOS05 display PMIC binds at `i2c-2` (`0x60`) and registers the panel
 rails `panel_vddr` (1.6 V), `panel_vdd3` (1.8 V) and `panel_vci` (3.0 V).
 They stay disabled until the panel/DSI driver claims them.
 
+The BCM47752 sensor hub is up on USI16/SPI17 (`0x10970000`).  The board tree
+powers its core from LDO21M (`vdd_mcu_1p8`, 1.8 V, always on) and describes
+the vendor handshake lines.  The port's out-of-tree `brcm_sensorhub.ko` binds
+`spi0.0` (`spi:bcm47752`), creates `/dev/ttyBCM`, `/dev/bbd_*` and the
+`/sys/class/sensors` devices; the port's `hubd` daemon then loads the 486-RPC
+firmware patch (445 KB in 0.9 s) and reaches `hub ready after 1.2 s`.  With
+mask 513 enabled, `accel_3d` reports live samples (`x=228 y=65 z=4027`,
+scale `0.002394 m/s²`).  The mainline `samsung,sensorhub-rinato/thermostat`
+driver is an older protocol and does not bind; see
+[`../linux/README.md`](../linux/README.md#sensor-hub-bcm47752) for the module
+and daemon build/run steps.
+
 Both CS35L40 amplifiers still NAK at `0x40`/`0x41` until their reset lines and
 rails are brought up.
 
