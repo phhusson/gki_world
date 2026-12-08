@@ -128,6 +128,26 @@ Linux (none) 7.2.0-gabddec696bc3-dirty #1 SMP PREEMPT aarch64 Linux
 Stopping the host heartbeat resets the board in about 60 s plus the S-Boot
 reload; measured 75 s to fastboot at `04e8:6602`.
 
+## I2C and charger
+
+Four USI/HSI2C buses are enabled in the board tree.  `i2c-3`
+(`15d60000.i2c`) carries the MAX77705, and both the fuel gauge and charger
+bind:
+
+```text
+i2c-3: max77705 @ 0x66, fuel-gauge @ 0x36, charger @ 0x69
+/sys/class/power_supply/max170xx_battery
+/sys/class/power_supply/max77705-charger
+```
+
+The fuel gauge reports live `VOLTAGE_NOW=4327500` and `CURRENT_NOW=-8125`;
+the charger reports `ONLINE=1 STATUS=Full`.  The S10e board tree uses the
+vendor's 3000 mAh / 4.35 V cell values.
+
+The display PMIC answers at `i2c-2` (`0x60`).  The touchscreen bus currently
+times out and both CS35L40 amplifiers NAK until their PMIC rails/reset lines
+are brought up.
+
 ## Still missing
 
 - No panel, touch, PMIC, modem or high-DRAM-bank support in the second stage.

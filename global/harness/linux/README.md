@@ -75,6 +75,15 @@ dmesg
 lsmod
 ```
 
+The initramfs also carries `gkiw-i2c`.  It can scan a bus or read/write one
+device:
+
+```sh
+gkiw-i2c 3 scan 0x30 0x70
+gkiw-i2c 3 0x36 0x00          # register read
+gkiw-i2c 3 0x36 0x00 4        # four-byte register read
+```
+
 The shell answering is the gate. Until it does, the 60 s hardware watchdog armed
 by the 2ndstage is the recovery path and Linux must not take over the watchdog.
 Once the ACM shell is reliable, you can enable `MESON_WATCHDOG` and a petting

@@ -3,10 +3,10 @@
  * Samsung Galaxy S10e (SM-G970F, beyond0lte) device tree source
  *
  * Development tree: enough of the board for a mainline kernel to reach a
- * framebuffer console, a USB ACM gadget and an initramfs.  The display,
- * touch, audio and modem blocks of the S10+ tree are deliberately left out;
- * this boots on the simple-framebuffer S-Boot hands over and keeps the rest
- * of the hardware for later.
+ * framebuffer console, a USB ACM gadget, the four I2C buses and the MAX77705
+ * charger/fuel gauge.  The display panel, touch, audio and modem device
+ * bring-up is left for later; this boots on the simple-framebuffer S-Boot
+ * hands over.
  *
  * Copy to arch/arm64/boot/dts/exynos/exynos9820-beyond0lte.dts and add the
  * matching dtb to the exynos Makefile when building.
@@ -14,6 +14,7 @@
 
 /dts-v1/;
 #include "exynos9820.dtsi"
+#include <dt-bindings/soc/samsung,exynos-usi.h>
 
 / {
 	model = "Samsung Galaxy S10e (SM-G970F)";
@@ -187,4 +188,110 @@
 
 &usbdrd_phy {
 	status = "okay";
+};
+
+/*
+ * The four I2C buses of this board.  Each USI parent has to pick I2C mode
+ * (which also releases the block from reset); the hsi2c child is the actual
+ * controller the i2c-exynos5 driver binds.
+ *
+ *    usi3      / hsi2c10  0x104b0000  touchscreen
+ *    usi17_i2c / hsi2c38  0x109a0000  speaker amplifiers
+ *    usi_cmgp2 / hsi2c2   0x15d50000  display PMIC
+ *    usi_cmgp3 / hsi2c45  0x15d60000  charger / fuel gauge
+ */
+&usi3 {
+	samsung,mode = <USI_V2_I2C>;
+	status = "okay";
+};
+
+&usi17_i2c {
+	samsung,mode = <USI_V2_I2C>;
+	status = "okay";
+};
+
+&usi_cmgp2 {
+	samsung,mode = <USI_V2_I2C>;
+	status = "okay";
+};
+
+&usi_cmgp3 {
+	samsung,mode = <USI_V2_I2C>;
+	status = "okay";
+};
+
+&hsi2c10 {
+	clock-frequency = <400000>;
+	status = "okay";
+};
+
+&hsi2c38 {
+	clock-frequency = <400000>;
+	status = "okay";
+};
+
+&hsi2c2 {
+	status = "okay";
+};
+
+
+/*
+ * The MAX77705 companion: PMIC core at 0x66, fuel gauge at 0x36 and charger
+ * at 0x69.  The PMIC IRQ is GPA1-6, the same line the vendor tree uses; the
+ * fuel gauge/charger interrupts come from the PMIC's own IRQ controller.
+ */
+&pinctrl_alive {
+	pmic_irq: pmic-irq-pins {
+		samsung,pins = "gpa1-6";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+};
+
+/ {
+	/*
+	 * S10e EB-BG970ABU: 3000 mAh typical, 4.35 V charge limit.  The vendor
+	 * tree gives 0xbb8 (3000) mAh, 0x8ca (2250) mA and 0x10fe (4350) mV.
+	 */
+	battery: battery {
+		compatible = "simple-battery";
+		device-chemistry = "lithium-ion";
+		charge-full-design-microamp-hours = <3000000>;
+		voltage-max-design-microvolt = <4350000>;
+		constant-charge-voltage-max-microvolt = <4350000>;
+		constant-charge-current-max-microamp = <2250000>;
+		charge-term-current-microamp = <400000>;
+	};
+};
+
+&hsi2c45 {
+	status = "okay";
+
+	max77705: pmic@66 {
+		compatible = "maxim,max77705";
+		reg = <0x66>;
+		interrupt-parent = <&gpa1>;
+		interrupts = <6 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		pinctrl-0 = <&pmic_irq>;
+		pinctrl-names = "default";
+	};
+
+	fuel-gauge@36 {
+		compatible = "maxim,max77705-battery";
+		reg = <0x36>;
+		maxim,rsns-microohm = <5000>;
+		interrupt-parent = <&max77705>;
+		interrupts = <2>;
+	};
+
+	charger@69 {
+		compatible = "maxim,max77705-charger";
+		reg = <0x69>;
+		monitored-battery = <&battery>;
+		interrupt-parent = <&max77705>;
+		interrupts = <0>;
+	};
 };

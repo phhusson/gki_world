@@ -59,6 +59,42 @@ The port's original SMP failure was different: the second stage loaded the
 kernel image above 4 GiB, and the firmware wedged on `CPU_ON`.  This loader
 loads the image at `0x80200000`, so that failure does not occur here.
 
+## I2C
+
+The four board I2C buses use the Exynos USI and HSI2C drivers already in the
+port tree.  The board tree picks I2C mode on each USI parent and enables the
+matching `hsi2c` child:
+
+| Linux bus | Controller | Device |
+|---|---|---|
+| `i2c-0` | `104b0000.i2c` | S6SY761 touchscreen @ `0x48` |
+| `i2c-1` | `109a0000.i2c` | CS35L40 amplifiers @ `0x40`, `0x41` |
+| `i2c-2` | `15d50000.i2c` | S2DOS05 display PMIC @ `0x60` |
+| `i2c-3` | `15d60000.i2c` | MAX77705 @ `0x66`, fuel gauge @ `0x36`, charger @ `0x69` |
+
+`gkiw-i2c` from the initramfs can scan and probe them:
+
+```sh
+gkiw-i2c 3 scan 0x30 0x70
+gkiw-i2c 3 0x36 0x00
+```
+
+The MAX77705 is up and gives live battery data:
+
+```text
+/sys/class/power_supply/max170xx_battery:
+  VOLTAGE_NOW=4327500  CURRENT_NOW=-8125  CAPACITY=100
+  CHARGE_FULL_DESIGN=3000000  CHARGE_FULL=2742000
+
+/sys/class/power_supply/max77705-charger:
+  STATUS=Full  ONLINE=1  VOLTAGE_MAX_DESIGN=4350000
+  CONSTANT_CHARGE_CURRENT=2250000
+```
+
+The touchscreen bus currently times out, and both amplifier addresses NAK:
+those parts need their PMIC rails/reset lines, which is the next step.  The
+display PMIC answers at `0x60`.
+
 ## USB ACM shell and watchdog leash
 
 `global/harness/linux/init.c` builds the initramfs init.  It creates a
