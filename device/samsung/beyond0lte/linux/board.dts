@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S10e (SM-G970F, beyond0lte) device tree source
+ *
+ * Development tree: enough of the board for a mainline kernel to reach a
+ * framebuffer console, a USB ACM gadget and an initramfs.  The display,
+ * touch, audio and modem blocks of the S10+ tree are deliberately left out;
+ * this boots on the simple-framebuffer S-Boot hands over and keeps the rest
+ * of the hardware for later.
+ *
+ * Copy to arch/arm64/boot/dts/exynos/exynos9820-beyond0lte.dts and add the
+ * matching dtb to the exynos Makefile when building.
+ */
+
+/dts-v1/;
+#include "exynos9820.dtsi"
+
+/ {
+	model = "Samsung Galaxy S10e (SM-G970F)";
+	compatible = "samsung,beyond0lte", "samsung,exynos9820";
+	chassis-type = "handset";
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x3ab00000>;
+	};
+
+	memory@c0000000 {
+		device_type = "memory";
+		reg = <0x0 0xc0000000 0x20000000>;
+	};
+
+	memory@e1900000 {
+		device_type = "memory";
+		reg = <0x0 0xe1900000 0x1e700000>;
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <1>;
+		ranges;
+		stdout-path = &serial0;
+		bootargs = "console=tty0 earlycon keep_bootcon maxcpus=1 nokaslr clk_ignore_unused";
+
+		framebuffer0: framebuffer@ca000000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0 0xca000000 (1080 * 2280 * 4)>;
+			width = <1080>;
+			height = <2280>;
+			stride = <(1080 * 4)>;
+			format = "a8b8g8r8";
+		};
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <1>;
+		ranges;
+
+		sec_debug_magic@80000000 {
+			reg = <0x0 0x80000000 0x1000>;
+			no-map;
+		};
+
+		kaslr_seed@80001000 {
+			reg = <0x0 0x80001000 0x1000>;
+			no-map;
+		};
+
+		el2_code@87000000 {
+			reg = <0x0 0x87000000 0x200000>;
+			no-map;
+		};
+
+		mm_debug@91200000 {
+			reg = <0x0 0x91200000 0x1000>;
+			no-map;
+		};
+
+		secure_camera@96000000 {
+			reg = <0x0 0x96000000 0x2200000>;
+			no-map;
+		};
+
+		seclog_mem@c0000000 {
+			reg = <0x0 0xc0000000 0x80000>;
+			no-map;
+		};
+
+		framebuffer@ca000000 {
+			reg = <0x0 0xca000000 0x2000000>;
+			no-map;
+		};
+
+		modem_spare@d0000000 {
+			reg = <0x0 0xd0000000 0x1600000>;
+			no-map;
+		};
+
+		modem_if@f0000000 {
+			reg = <0x0 0xf0000000 0xb900000>;
+			no-map;
+		};
+
+		cp_ram_logging@fb900000 {
+			reg = <0x0 0xfb900000 0x2000000>;
+			no-map;
+		};
+
+		ramoops@fd910000 {
+			compatible = "ramoops";
+			reg = <0x0 0xfd910000 0x200000>;
+			console-size = <0x100000>;
+			record-size = <0x20000>;
+			pmsg-size = <0x20000>;
+		};
+
+		gkiw_log@fdb10000 {
+			reg = <0x0 0xfdb10000 0x20000>;
+			no-map;
+		};
+	};
+};
+
+/*
+ * The SoC tree's DSI endpoint points at a panel node that only a full board
+ * tree defines.  The console here is the simple framebuffer, so give the
+ * phandle a home instead of enabling the display pipeline.
+ */
+/ {
+	panel_in: endpoint {
+	};
+};
+
+&oscclk {
+	clock-frequency = <26000000>;
+};
+
+&serial0 {
+	status = "okay";
+};
+
+/*
+ * The USB supplies really come from rails of the main PMIC, which is behind
+ * the ACPM mailbox and not reachable from this tree.  The driver only needs
+ * the supplies to exist; name them honestly as a stand-in.
+ */
+/ {
+	reg_usb_dummy: regulator-usb-dummy {
+		compatible = "regulator-fixed";
+		regulator-name = "usb_dummy";
+	};
+};
+
+/*
+ * Dual-role DWC3 with no Type-C controller: start as a peripheral, which is
+ * the direction that enumerates against the host that boots the phone.
+ */
+&usbdrd {
+	status = "okay";
+	vdd10-supply = <&reg_usb_dummy>;
+	vdd33-supply = <&reg_usb_dummy>;
+};
+
+&usbdrd_dwc3 {
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+};
+
+&usbdrd_phy {
+	status = "okay";
+};

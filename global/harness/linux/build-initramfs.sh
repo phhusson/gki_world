@@ -21,6 +21,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 OUT=${1:-$ROOT/.bootloader/build-g12a/gkiw-acm-initramfs.cpio.gz}
 BUSYBOX=${BUSYBOX:-}
 CC=${CC:-aarch64-linux-gnu-gcc}
+CFLAGS=${CFLAGS:-}
 
 [ -n "$BUSYBOX" ] || {
 	echo "build-initramfs: set BUSYBOX to a static aarch64 busybox" >&2
@@ -35,7 +36,7 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/root/bin"
 
-"$CC" -static -O2 -o "$TMP/root/init" "$ROOT/global/harness/linux/init.c"
+"$CC" -static -O2 $CFLAGS -o "$TMP/root/init" "$ROOT/global/harness/linux/init.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-i2c" "$ROOT/global/harness/linux/gkiw-i2c.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-drmtest" "$ROOT/global/harness/linux/gkiw-drmtest.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-vib" "$ROOT/global/harness/linux/gkiw-vib.c"

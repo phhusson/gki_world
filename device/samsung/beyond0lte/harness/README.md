@@ -1,9 +1,8 @@
 # Galaxy S10e (beyond0lte) harness notes
 
-This device currently has only the development second stage.  There is no
-mainline Linux device tree or kernel config for the S10e in this repository
-yet, so `bootimg.yaml` describes the boot image wrapper, not a full Linux
-port.
+This device has the development second stage and a mainline Linux board layer
+in [`../linux`](../linux/README.md).  `bootimg.yaml` describes the boot image
+wrapper; the board tree, config and bring-up notes live in that directory.
 
 ## First stage
 
@@ -81,18 +80,56 @@ leave for the next boot.
 
 ## Watchdog
 
-There is no Exynos 9820 watchdog driver in this U-Boot yet.  A hung Linux boot
-is not guaranteed to reset.  S-Boot may leave a watchdog running, but that has
-not been measured.  Do not enable an Exynos watchdog in Linux until the USB
-ACM shell is reliable; a watchdog that Linux pets with no way back in turns a
-hung boot into a phone that needs a physical power cycle.
+The second stage arms the Exynos9 watchdog at `0x10050000` for 60 s just
+before booting a kernel.  There is no Linux watchdog driver for the Exynos9820
+in the port tree, so the Linux userspace owner reloads `WTCNT` through
+`/dev/mem` (see [`../linux`](../linux/README.md)).  It only pets while the host
+keeps writing to the second USB ACM port.
+
+This is now the normal recovery path: a hung kernel, a crashed host harness or
+an unplugged cable resets the SoC, S-Boot reloads the flashed second stage and
+fastboot comes back by itself.  Odin is still only the hardware key combo.
+
+The PMU reset gate (`CLUSTER0_NONCPU_INT_EN`, `0x1244` bit 2) is unmasked by
+the second stage.  Do not map the PMU page through `/dev/mem` in Linux: the
+kernel already maps it Device, and the Normal-NC alias faults with `SIGBUS` on
+first access.
+
+## Linux bring-up (2026-12-08)
+
+A mainline image now reaches Alpine userspace and exposes two USB ACM ports:
+`/dev/ttyACM0` is a root shell, `/dev/ttyACM1` is the watchdog heartbeat.  See
+[`../linux/README.md`](../linux/README.md) for the kernel base, the port-patch
+series, the board DTS, the working command line and the host commands.
+
+Working command line:
+
+```text
+console=tty0 earlycon keep_bootcon maxcpus=1 nokaslr clk_ignore_unused
+```
+
+`clk_ignore_unused` avoids the `clk_disable_unused` initcall hang, and
+`maxcpus=1` avoids the secondary-CPU bring-up that stops in `edac_init`.
+Proof from the shell:
+
+```text
+~ # uname -a
+Linux (none) 7.2.0-gabddec696bc3-dirty #1 SMP PREEMPT aarch64 Linux
+~ # ls /sys/class/udc
+10c00000.usb
+```
+
+Stopping the host heartbeat resets the board in about 60 s plus the S-Boot
+reload; measured 75 s to fastboot at `04e8:6602`.
 
 ## Still missing
 
-- No hardware run of any kind; see `soc/samsung/exynos9820/harness/README.md`.
-- No Linux device tree for `beyond0lte`.
 - No panel, touch, PMIC, modem or high-DRAM-bank support in the second stage.
-- No Exynos 9820 watchdog driver.
+- No mainline Linux watchdog driver for the Exynos9820; userspace owns the
+  timer via `/dev/mem` for now.
+- SMP bring-up still stops in `edac_init`; `maxcpus=1` is the workaround.
+- The `clk_disable_unused` hang still needs a real fix instead of the
+  `clk_ignore_unused` workaround.
 
 ## Bringup log (2026-12-02/03, SM-G970F)
 

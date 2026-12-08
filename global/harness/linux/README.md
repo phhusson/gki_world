@@ -22,8 +22,25 @@ CONFIG_USB_DWC2=y
 CONFIG_USB_DWC2_DUAL_ROLE=y
 ```
 
-`init.c` mounts configfs, creates an ACM function, binds the first UDC, opens
-`/dev/ttyGS0` and execs a busybox shell on it.
+`init.c` mounts configfs, creates a two-port ACM gadget, binds the first UDC,
+starts the watchdog owner on `/dev/ttyGS1` and execs a busybox shell on
+`/dev/ttyGS0`.  Host `/dev/ttyACM0` is the shell, `/dev/ttyACM1` the heartbeat.
+
+## Watchdog backend
+
+The owner prefers `/dev/watchdog`.  Boards whose loader arms a watchdog but
+which have no Linux driver (the Exynos9820) can build `init.c` with the MMIO
+fallback; it reloads the counter through `/dev/mem` instead:
+
+```sh
+CC=aarch64-none-linux-gnu-gcc \
+CFLAGS=-DGKIW_WDT_MMIO_BASE=0x10050000UL \
+    global/harness/linux/build-initramfs.sh
+```
+
+Only the watchdog page is mapped.  The second stage has already unmasked the
+PMU reset gate, and the PMU page must not be mapped here: it is Device memory
+in the kernel, and the Normal-NC `/dev/mem` alias faults with `SIGBUS`.
 
 ## Build
 

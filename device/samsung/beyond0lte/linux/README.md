@@ -1,0 +1,110 @@
+# Samsung Galaxy S10e (beyond0lte) Linux bringup
+
+Board layer for the SM-G970F (Exynos9820).  It takes the working S10+ port and
+reduces it to a development image that reaches userspace over USB:
+
+- mainline Linux `v7.2.0` at `1200d84f4c0a929a0780180d25063d93773be79c`;
+- the 151-patch series from
+  [`gangg111/S10Plus_Linux`](https://github.com/gangg111/S10Plus_Linux), branch
+  `port-2026-09-28`;
+- `board.dts` here, copied in as
+  `arch/arm64/boot/dts/exynos/exynos9820-beyond0lte.dts` (also add
+  `exynos9820-beyond0lte.dtb` to the exynos `Makefile`);
+- the config in `config.fragment`, merged after the SoC fragment in
+  [`soc/samsung/exynos9820/harness`](../../../../soc/samsung/exynos9820/harness/README.md).
+
+The board tree describes only CPU/memory, the S-Boot framebuffer, the USB
+DWC3/PHY pair, the serial console, pstore/ramoops and the reserved regions.
+Panel, touch, audio, UFS and modem are still left to later work.
+
+## Boot arguments
+
+```text
+console=tty0 earlycon keep_bootcon maxcpus=1 nokaslr clk_ignore_unused
+```
+
+- `clk_ignore_unused`: without it, the late `clk_disable_unused` initcall
+  wedges the board on this clock tree.
+- `maxcpus=1`: bringing secondary CPUs up is still broken; without it the
+  boot stops in `edac_init` and never reaches userspace.
+- `console=tty0` + `simpledrm`: S-Boot leaves the panel scanout running, so the
+  boot console is the simple framebuffer at `0xca000000` (1080x2280, BGRX).
+
+The boot image is header v2, base `0x80000000`, kernel `0x80200000`, ramdisk
+`0x88000000`, DTB `0x89000000`, tags `0x80000100`.
+
+## USB ACM shell and watchdog leash
+
+`global/harness/linux/init.c` builds the initramfs init.  It creates a
+two-port CDC-ACM gadget (`1b8e:fada`):
+
+| host | gadget | purpose |
+|------|--------|---------|
+| `/dev/ttyACM0` | `/dev/ttyGS0` | unauthenticated root shell |
+| `/dev/ttyACM1` | `/dev/ttyGS1` | watchdog heartbeat |
+
+Build `init.c` for this board with the Exynos9820 MMIO watchdog backend:
+
+```sh
+aarch64-none-linux-gnu-gcc -static -O2 \
+    -DGKIW_WDT_MMIO_BASE=0x10050000UL \
+    -o initramfs/init global/harness/linux/init.c
+```
+
+Pack it with a static aarch64 busybox at `/bin/busybox` and an otherwise empty
+root, then wrap `Image`, initramfs and DTB with `mkbootimg`.
+
+On the host:
+
+```sh
+# root shell
+socat - /dev/ttyACM0,raw,echo=0
+
+# heartbeat: any byte keeps the phone alive; losing it resets the phone
+global/harness/2ndstage/host/gkiw-heartbeat
+```
+
+The second stage arms the Exynos9 watchdog for 60 s immediately before
+`bootm`.  There is no Linux driver for it on the Exynos9820, so `init.c` falls
+back to `/dev/mem` and reloads `WTCNT` from `WTDAT` on the watchdog page.  The
+second stage has already unmasked the PMU reset gate.
+
+Do **not** touch the PMU page through `/dev/mem`: the kernel maps it Device,
+while a `/dev/mem` mapping is Normal-NC, and the first access of the mismatched
+alias faults with `SIGBUS`.  Only the watchdog page is mapped.
+
+## Verified
+
+With the heartbeat running, the phone stayed up for several minutes at the
+shell and answered commands:
+
+```text
+~ # uname -a
+Linux (none) 7.2.0-gabddec696bc3-dirty #1 SMP PREEMPT aarch64 Linux
+~ # ls /sys/class/udc
+10c00000.usb
+~ # dmesg | grep gkiw
+[    2.330531] gkiw-wdt: mmio watchdog at 0x10050000, count 47607
+[    2.330738] gkiw-wdt: 60s timeout, heartbeat on /dev/ttyGS1
+[    3.332044] gkiw-wdt: host heartbeat started
+```
+
+Killing `gkiw-heartbeat` resets the board after the 60 s watchdog plus the
+S-Boot/U-Boot reload; measured 75 s from the last heartbeat to fastboot
+enumeration at `04e8:6602`.  S-Boot then reloads the flashed second stage, so
+the board comes back to fastboot without a key press.
+
+## Notes and limitations
+
+- ModemManager probes new CDC-ACM ports and can hold `/dev/ttyACM1` for a few
+  seconds after enumeration.  `gkiw-heartbeat` retries, but a first heartbeat
+  can be delayed by ~20 s; the 60 s watchdog leaves enough room.
+- `reboot -f` from Linux does not reset this board; stop the heartbeat (or let
+  a crash stop the petting) to return to the loader.
+- `maxcpus=1` is a workaround, not a fix.  The SMP failure needs its own
+  investigation.
+- `clk_disable_unused` and the late clock cleanup still need a real fix; the
+  command line only bypasses them.
+- The marker instrumentation used to debug early boot is not part of this
+  board layer: it patched `head.S`, `setup.c` and `main.c` to store progress in
+  a buffer inside the kernel image and read it back from fastboot.

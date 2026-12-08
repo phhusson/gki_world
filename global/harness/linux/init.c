@@ -40,6 +40,77 @@
 #define GKIW_WDT_HEARTBEAT 5
 
 /*
+ * Some boards hand a running watchdog over from the second stage but have no
+ * Linux driver for it (the Exynos9820 is one).  A build can define
+ * GKIW_WDT_MMIO_BASE to let the daemon reload the counter through /dev/mem
+ * instead; the second stage has already unmasked the PMU reset gate.
+ *
+ * Only the watchdog page is touched.  Its MMIO page has no kernel mapping on
+ * these boards, while the PMU page does: mapping the PMU through /dev/mem
+ * creates a Normal-NC alias of an existing Device mapping and the first access
+ * faults with SIGBUS.
+ */
+#ifdef GKIW_WDT_MMIO_BASE
+#ifndef GKIW_WDT_MMIO_COUNT
+#define GKIW_WDT_MMIO_COUNT 47607	/* 26 MHz * 60 s / (256 * 128) */
+#endif
+#ifndef GKIW_WDT_MMIO_TIMEOUT
+#define GKIW_WDT_MMIO_TIMEOUT 60
+#endif
+
+#define GKIW_WTCON	0x00
+#define GKIW_WTDAT	0x04
+#define GKIW_WTCNT	0x08
+#define GKIW_WTCLRINT	0x0c
+#define GKIW_WTCON_RSTEN	(1u << 0)
+#define GKIW_WTCON_ENABLE	(1u << 5)
+#define GKIW_WTCON_DIV128	(3u << 3)
+#define GKIW_WTCON_PRESCALE(x)	((x) << 8)
+
+static void klog(const char *fmt, ...);
+
+static volatile unsigned char *wdt_mmio;
+static unsigned int wdt_mmio_count;
+
+static void mmio_wdt_ping(void)
+{
+	*(volatile unsigned int *)(wdt_mmio + GKIW_WTCNT) = wdt_mmio_count;
+	*(volatile unsigned int *)(wdt_mmio + GKIW_WTCLRINT) = 1;
+}
+
+static int mmio_wdt_init(void)
+{
+	unsigned int wtcon;
+	void *p;
+	int fd;
+
+	fd = open("/dev/mem", O_RDWR | O_SYNC);
+	if (fd < 0)
+		return -1;
+	p = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+		 GKIW_WDT_MMIO_BASE);
+	close(fd);
+	if (p == MAP_FAILED)
+		return -1;
+
+	wdt_mmio = p;
+	wdt_mmio_count = *(volatile unsigned int *)(wdt_mmio + GKIW_WTDAT);
+	if (!wdt_mmio_count)
+		wdt_mmio_count = GKIW_WDT_MMIO_COUNT;
+
+	*(volatile unsigned int *)(wdt_mmio + GKIW_WTDAT) = wdt_mmio_count;
+	wtcon = *(volatile unsigned int *)(wdt_mmio + GKIW_WTCON);
+	wtcon |= GKIW_WTCON_ENABLE | GKIW_WTCON_RSTEN | GKIW_WTCON_DIV128 |
+		 GKIW_WTCON_PRESCALE(0xff);
+	*(volatile unsigned int *)(wdt_mmio + GKIW_WTCON) = wtcon;
+	mmio_wdt_ping();
+	klog("gkiw-wdt: mmio watchdog at %#lx, count %u\n",
+	     (unsigned long)GKIW_WDT_MMIO_BASE, wdt_mmio_count);
+	return 0;
+}
+#endif /* GKIW_WDT_MMIO_BASE */
+
+/*
  * Boot-progress marker for the 2ndstage.  The page is reserved (but mapped)
  * in the Linux DT; /dev/mem writes it uncached so it survives a watchdog
  * reset and can be read with `fastboot oem pstore:...` from U-Boot.
@@ -147,6 +218,7 @@ static int first_udc(char *name, size_t size)
 static void setup_gadget(void)
 {
 	char udc[64];
+	int i;
 
 	make_dir("/sys/kernel/config");
 	mount("configfs", "/sys/kernel/config", "configfs", 0, NULL);
@@ -188,7 +260,12 @@ static void setup_gadget(void)
 			logmsg("gkiw: symlink acm.gs1: %s\n", strerror(errno));
 	}
 
-	if (first_udc(udc, sizeof(udc))) {
+	for (i = 0; i < 200; i++) {
+		if (!first_udc(udc, sizeof(udc)))
+			break;
+		usleep(50000);
+	}
+	if (i == 200) {
 		logmsg("gkiw: no UDC found\n");
 		return;
 	}
@@ -270,10 +347,11 @@ static void fb_test_pattern(void)
 }
 
 /*
- * Own /dev/watchdog and only ping it while heartbeats are arriving on the
- * second ACM port.  The kernel stops its own keepalive as soon as the device
- * is opened, so a host that stops pinging (harness crash, USB unplug, host
- * reboot) gets a reset after GKIW_WDT_TIMEOUT seconds.
+ * Own the watchdog and only ping it while heartbeats are arriving on the
+ * second ACM port.  With a /dev/watchdog driver, opening the device stops the
+ * kernel's own keepalive; with the MMIO fallback, the second stage's timer is
+ * simply reloaded here.  Either way a host that stops pinging (harness crash,
+ * USB unplug, host reboot) gets a reset.
  */
 static void watchdog_daemon(void)
 {
@@ -283,6 +361,7 @@ static void watchdog_daemon(void)
 	unsigned int heartbeats = 0;
 	time_t last, last_report;
 	int wdt, hb;
+	int mmio = 0;
 	int i;
 
 	/* The console may go away while we are still supposed to reset. */
@@ -291,12 +370,22 @@ static void watchdog_daemon(void)
 
 	wdt = open("/dev/watchdog", O_WRONLY);
 	if (wdt < 0) {
-		klog("gkiw-wdt: no /dev/watchdog: %s\n", strerror(errno));
-		return;
+#ifdef GKIW_WDT_MMIO_BASE
+		if (!mmio_wdt_init()) {
+			mmio = 1;
+			timeout = GKIW_WDT_MMIO_TIMEOUT;
+		} else
+#endif
+		{
+			klog("gkiw-wdt: no /dev/watchdog: %s\n", strerror(errno));
+			return;
+		}
 	}
-	if (ioctl(wdt, WDIOC_SETTIMEOUT, &timeout))
-		klog("gkiw-wdt: set timeout failed: %s\n", strerror(errno));
-	ioctl(wdt, WDIOC_GETTIMEOUT, &timeout);
+	if (!mmio) {
+		if (ioctl(wdt, WDIOC_SETTIMEOUT, &timeout))
+			klog("gkiw-wdt: set timeout failed: %s\n", strerror(errno));
+		ioctl(wdt, WDIOC_GETTIMEOUT, &timeout);
+	}
 
 	for (i = 0; i < 200; i++) {
 		hb = open(HBTTY, O_RDONLY | O_NOCTTY | O_NONBLOCK);
@@ -319,6 +408,11 @@ static void watchdog_daemon(void)
 	last_report = last;
 
 	/* Reload the hardware timer with our timeout before waiting. */
+#ifdef GKIW_WDT_MMIO_BASE
+	if (mmio)
+		mmio_wdt_ping();
+	else
+#endif
 	if (ioctl(wdt, WDIOC_KEEPALIVE, 0))
 		klog("gkiw-wdt: initial keepalive failed: %s\n", strerror(errno));
 	klog("gkiw-wdt: %us timeout, heartbeat on %s\n", timeout, HBTTY);
@@ -350,6 +444,11 @@ static void watchdog_daemon(void)
 			beating = now_beating;
 		}
 		if (now_beating) {
+#ifdef GKIW_WDT_MMIO_BASE
+			if (mmio)
+				mmio_wdt_ping();
+			else
+#endif
 			if (ioctl(wdt, WDIOC_KEEPALIVE, 0))
 				klog("gkiw-wdt: keepalive failed: %s\n",
 				     strerror(errno));

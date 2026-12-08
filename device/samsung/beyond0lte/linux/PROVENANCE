@@ -1,0 +1,25 @@
+schema: 1
+license: GPL-2.0-only
+sources:
+  - kind: other
+    url: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
+    derived:
+      - board.dts
+    note: >-
+      Base v7.2.0 commit 1200d84f4c0a929a0780180d25063d93773be79c.  The board
+      tree takes the Exynos9820 SoC description from that tree.
+  - kind: other
+    url: https://github.com/gangg111/S10Plus_Linux
+    derived:
+      - board.dts
+      - config.fragment
+    note: >-
+      Branch port-2026-09-28.  Its 151 patches are applied on top of the
+      mainline base; they add the Exynos9820 clock, PHY, DMA and display
+      support and the S10+ board trees this file is reduced from.
+notes: >-
+  Board layer only.  board.dts is copied into the patched tree as
+  arch/arm64/boot/dts/exynos/exynos9820-beyond0lte.dts; config.fragment is
+  merged after soc/samsung/exynos9820/harness/gkiw-exynos9820.config.  The
+  kernel-side USB/watchdog harness lives in global/harness/linux/init.c and is
+  built with -DGKIW_WDT_MMIO_BASE=0x10050000UL.
