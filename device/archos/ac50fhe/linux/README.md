@@ -219,8 +219,17 @@ by ID, so the live timing does not match the DTB's default `rm68191` entry:
 720x1280, htotal 950, vtotal 1318, 67.796 MHz pixel clock (~54 Hz),
 hspw/hbp/hfp 60/90/80 and vspw/vbp/vfp 4/18/16. The PM8909 LPG PWM backlight
 is enabled, the MDP3 driver (SoC layer) shows the fbcon, and the panel's R/B
-swap is handled by the driver's DSI `rgb_swap` write. The full register
-evidence is in `../evidence/peripherals`.
+swap is handled by the driver's DSI `rgb_swap` write.
+
+The MDP3 driver also takes over the DSI host, the 28 nm LP PLL and the
+D-PHY on every pipe enable: it locks the 406.776 MHz VCO, reprograms the
+lane timing and re-enables the burst RGB888 video link with Linux writes
+instead of inheriting that state from LK. After the takeover the PLL status
+reads `0x1`, the lanes are in HS and the fbcon keeps scanning on the panel.
+The panel power-on and ILI9881C init sequence are still LK's; capturing
+those needs the panel reset GPIO and supplies described in
+`../evidence/dsi-abl-state` and the SoC README. The full register evidence
+is in `../evidence/peripherals`.
 
 ## Camera
 

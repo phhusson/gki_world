@@ -25,10 +25,10 @@ index da2565e6d..76a16abef 100644
  obj-$(CONFIG_DRM_XEN) += xen/
 diff --git a/drivers/gpu/drm/mdp3/Kconfig b/drivers/gpu/drm/mdp3/Kconfig
 new file mode 100644
-index 000000000..dc3085d93
+index 000000000..9f7b2f76b
 --- /dev/null
 +++ b/drivers/gpu/drm/mdp3/Kconfig
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,16 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +config DRM_MDP3
 +	tristate "Qualcomm MDP3 display controller"
@@ -39,11 +39,12 @@ index 000000000..dc3085d93
 +	select DRM_CLIENT_SELECTION
 +	help
 +	  DRM/KMS driver for the Qualcomm MDP3 display controller found on
-+	  MSM8909.  It takes over the primary DMA programmed by the bootloader
-+	  and supports dumb buffers and page flips on the fixed panel mode.
++	  MSM8909.  It takes over the primary DMA, the DSI-video timing
++	  generator and the DSI host/28 nm LP PHY/PLL, and supports dumb
++	  buffers and page flips on the fixed panel mode.
 +
-+	  The DSI controller, PHY and panel are still set up by the bootloader;
-+	  this driver does not implement modesetting yet.
++	  The bootloader still powers on and initialises the panel; this driver
++	  does not implement panel init or runtime modesetting yet.
 diff --git a/drivers/gpu/drm/mdp3/Makefile b/drivers/gpu/drm/mdp3/Makefile
 new file mode 100644
 index 000000000..ad9b77f8c
@@ -54,30 +55,34 @@ index 000000000..ad9b77f8c
 +obj-$(CONFIG_DRM_MDP3) += mdp3_drm.o
 diff --git a/drivers/gpu/drm/mdp3/mdp3_drm.c b/drivers/gpu/drm/mdp3/mdp3_drm.c
 new file mode 100644
-index 000000000..c187681d0
+index 000000000..d307c4206
 --- /dev/null
 +++ b/drivers/gpu/drm/mdp3/mdp3_drm.c
-@@ -0,0 +1,815 @@
+@@ -0,0 +1,1262 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MDP3 display controller (MSM8909).
 + *
-+ * The second stage leaves the DSI link and the MDP3 video pipeline running,
-+ * so this driver takes over the primary DMA and the DSI-video timing
-+ * generator.  A page flip is a write to MDP3_REG_DMA_P_IBUF_ADDR and the
-+ * hardware double-buffers it at vsync.
++ * The second stage leaves the panel initialised and the DSI link and the MDP3
++ * video pipeline running, so this driver takes over the primary DMA, the
++ * DSI-video timing generator and the DSI host/PHY/PLL.  A page flip is a
++ * write to MDP3_REG_DMA_P_IBUF_ADDR and the hardware double-buffers it at
++ * vsync.
 + *
 + * Buffers are shmem GEM objects.  The plane maps each framebuffer's dma-buf
 + * for the display device in prepare_fb() and uses the resulting DMA address;
 + * the display is detached from the apps IOMMU, so the buffers must be
-+ * physically contiguous.  The panel timing (720x1280, 950x1318, ~54 Hz
-+ * because LK leaves the DSI PLL at 67.796 MHz) is programmed by the driver;
-+ * the DSI host, PHY/PLL and panel initialisation are still done by the
-+ * bootloader.  The DMA can unpack RGB888, XRGB8888 or RGB565 sources; the
-+ * output to the DSI video interface is always 8-bit RGB.
++ * physically contiguous.  The panel timing (720x1280, 950x1318, ~54 Hz,
++ * 67.796 MHz pixel clock) is programmed by the driver.  The DSI host
++ * controller, the 28 nm LP D-PHY and its PLL are programmed from Linux as
++ * well, with the same frequencies the bootloader used, so the GCC byte/pixel
++ * clock muxes keep working; the bootloader remains responsible for the panel
++ * power-on/init sequence.  The DMA can unpack RGB888, XRGB8888 or RGB565
++ * sources; the output to the DSI video interface is always 8-bit RGB.
 + */
 +
 +#include <linux/clk.h>
++#include <linux/delay.h>
 +#include <linux/dma-buf.h>
 +#include <linux/dma-mapping.h>
 +#include <linux/module.h>
@@ -144,12 +149,169 @@ index 000000000..c187681d0
 +#define MDP3_REG_DSI_VIDEO_CTL_POLARITY	0xf0038
 +
 +/*
-+ * DSI host video-mode data control (0x1ac8000 + 0x20, inside the same
-+ * mapping as the MDP3).  The panel needs R/B swapped relative to the
-+ * MDP3's RGB byte order, which is the DSI_RGB_SWAP_BGR value (2 << 12).
++ * DSI controller/PLL/PHY.  The controller is the msm8916-class 6G v1.3.1
++ * (the HW version register reads 0x10030001) and its registers are shifted
++ * by four bytes: register 0x000 is the version, the real CTRL is at 0x004.
++ * The PLL sits at +0x300 and the 28 nm LP D-PHY at +0x500.
 + */
-+#define MDP3_REG_DSI_VIDEO_DATA_CTRL	0xc8020
-+#define MDP3_DSI_RGB_SWAP_BGR		(2 << 12)
++#define MDP3_DSI_CTRL			0xc8004
++#define MDP3_DSI_PLL			0xc8300
++#define MDP3_DSI_PHY			0xc8500
++
++#define DSI_6G_HW_VERSION		0x000
++#define DSI_CTRL			0x000
++#define DSI_CTRL_ENABLE			BIT(0)
++#define DSI_CTRL_VID_MODE_EN		BIT(1)
++#define DSI_CTRL_LANE0			BIT(4)
++#define DSI_CTRL_LANE1			BIT(5)
++#define DSI_CTRL_LANE2			BIT(6)
++#define DSI_CTRL_LANE3			BIT(7)
++#define DSI_CTRL_CLK_EN			BIT(8)
++#define DSI_STATUS0			0x004
++#define DSI_STATUS0_VIDEO_MODE_ENGINE_BUSY	BIT(3)
++#define DSI_VID_CFG0			0x00c
++#define DSI_VID_CFG0_DST_FORMAT_RGB888	(3 << 4)
++#define DSI_VID_CFG0_TRAFFIC_MODE_BURST	(2 << 8)
++#define DSI_VID_CFG0_BLLP_POWER_STOP	BIT(12)
++#define DSI_VID_CFG0_EOF_BLLP_POWER_STOP	BIT(15)
++#define DSI_VID_CFG1			0x01c
++#define DSI_VID_CFG1_RGB_SWAP_BGR	(2 << 12)
++#define DSI_ACTIVE_H			0x020
++#define DSI_ACTIVE_V			0x024
++#define DSI_TOTAL			0x028
++#define DSI_ACTIVE_HSYNC		0x02c
++#define DSI_ACTIVE_VSYNC_HPOS		0x030
++#define DSI_ACTIVE_VSYNC_VPOS		0x034
++#define DSI_CMD_DMA_CTRL		0x038
++#define DSI_CMD_DMA_CTRL_FROM_FRAME_BUFFER	BIT(28)
++#define DSI_CMD_DMA_CTRL_LOW_POWER	BIT(26)
++#define DSI_TRIG_CTRL			0x080
++#define DSI_TRIG_CTRL_DMA_TRIGGER_SW	4
++#define DSI_LANE_CTRL			0x0a8
++#define DSI_LANE_CTRL_CLKLN_HS_FORCE_REQUEST	BIT(28)
++#define DSI_LANE_SWAP_CTRL		0x0ac
++#define DSI_CLKOUT_TIMING_CTRL		0x0c0
++#define DSI_EOT_PACKET_CTRL		0x0c8
++#define DSI_ERR_INT_MASK0		0x108
++#define DSI_INTR_CTRL			0x10c
++#define DSI_RESET			0x114
++#define DSI_CLK_CTRL			0x118
++#define DSI_CLK_CTRL_AHBS_HCLK_ON	BIT(0)
++#define DSI_CLK_CTRL_AHBM_SCLK_ON	BIT(1)
++#define DSI_CLK_CTRL_PCLK_ON		BIT(2)
++#define DSI_CLK_CTRL_DSICLK_ON		BIT(3)
++#define DSI_CLK_CTRL_BYTECLK_ON		BIT(4)
++#define DSI_CLK_CTRL_ESCCLK_ON		BIT(5)
++#define DSI_CLK_CTRL_FORCE_ON_DYN_AHBM_HCLK	BIT(9)
++#define DSI_CLK_CTRL_ENABLE_CLKS (DSI_CLK_CTRL_AHBS_HCLK_ON | \
++				  DSI_CLK_CTRL_AHBM_SCLK_ON | \
++				  DSI_CLK_CTRL_PCLK_ON | \
++				  DSI_CLK_CTRL_DSICLK_ON | \
++				  DSI_CLK_CTRL_BYTECLK_ON | \
++				  DSI_CLK_CTRL_ESCCLK_ON | \
++				  DSI_CLK_CTRL_FORCE_ON_DYN_AHBM_HCLK)
++
++/* DSI PLL (28 nm, register window at MDP3_DSI_PLL). */
++#define DSI_PLL_REFCLK_CFG		0x000
++#define DSI_PLL_POSTDIV1_CFG		0x004
++#define DSI_PLL_CHGPUMP_CFG		0x008
++#define DSI_PLL_VCOLPF_CFG		0x00c
++#define DSI_PLL_VREG_CFG		0x010
++#define DSI_PLL_PWRGEN_CFG		0x014
++#define DSI_PLL_GLB_CFG			0x020
++#define DSI_PLL_GLB_CFG_PLL_PWRDN_B	BIT(0)
++#define DSI_PLL_GLB_CFG_PLL_LDO_PWRDN_B	BIT(1)
++#define DSI_PLL_GLB_CFG_PLL_PWRGEN_PWRDN_B	BIT(2)
++#define DSI_PLL_GLB_CFG_PLL_ENABLE	BIT(3)
++#define DSI_PLL_POSTDIV2_CFG		0x024
++#define DSI_PLL_POSTDIV3_CFG		0x028
++#define DSI_PLL_LPFR_CFG		0x02c
++#define DSI_PLL_LPFC1_CFG		0x030
++#define DSI_PLL_LPFC2_CFG		0x034
++#define DSI_PLL_SDM_CFG0		0x038
++#define DSI_PLL_SDM_CFG1		0x03c
++#define DSI_PLL_SDM_CFG2		0x040
++#define DSI_PLL_SDM_CFG3		0x044
++#define DSI_PLL_SDM_CFG4		0x048
++#define DSI_PLL_SSC_CFG0		0x04c
++#define DSI_PLL_LKDET_CFG0		0x05c
++#define DSI_PLL_LKDET_CFG1		0x060
++#define DSI_PLL_LKDET_CFG2		0x064
++#define DSI_PLL_TEST_CFG		0x068
++#define DSI_PLL_TEST_CFG_PLL_SW_RESET	BIT(0)
++#define DSI_PLL_CAL_CFG0		0x06c
++#define DSI_PLL_CAL_CFG1		0x070
++#define DSI_PLL_CAL_CFG2		0x074
++#define DSI_PLL_CAL_CFG3		0x078
++#define DSI_PLL_CAL_CFG4		0x07c
++#define DSI_PLL_CAL_CFG5		0x080
++#define DSI_PLL_CAL_CFG6		0x084
++#define DSI_PLL_CAL_CFG8		0x08c
++#define DSI_PLL_CAL_CFG10		0x094
++#define DSI_PLL_CAL_CFG11		0x098
++#define DSI_PLL_EFUSE_CFG		0x09c
++#define DSI_PLL_STATUS			0x0c0
++#define DSI_PLL_STATUS_PLL_RDY		BIT(0)
++
++/* 28 nm LP D-PHY (register window at MDP3_DSI_PHY). */
++#define DSI_PHY_LN_CFG_0(n)		(0x000 + 0x40 * (n))
++#define DSI_PHY_LN_CFG_1(n)		(0x004 + 0x40 * (n))
++#define DSI_PHY_LN_CFG_2(n)		(0x008 + 0x40 * (n))
++#define DSI_PHY_LN_CFG_3(n)		(0x00c + 0x40 * (n))
++#define DSI_PHY_LN_CFG_4(n)		(0x010 + 0x40 * (n))
++#define DSI_PHY_LN_TEST_DATAPATH(n)	(0x014 + 0x40 * (n))
++#define DSI_PHY_LN_DEBUG_SEL(n)		(0x018 + 0x40 * (n))
++#define DSI_PHY_LN_TEST_STR_0(n)	(0x01c + 0x40 * (n))
++#define DSI_PHY_LN_TEST_STR_1(n)	(0x020 + 0x40 * (n))
++#define DSI_PHY_LNCK_CFG_1		0x104
++#define DSI_PHY_LNCK_CFG_4		0x110
++#define DSI_PHY_LNCK_TEST_STR0		0x11c
++#define DSI_PHY_LNCK_TEST_STR1		0x120
++#define DSI_PHY_TIMING_CTRL_0		0x140
++#define DSI_PHY_TIMING_CTRL_1		0x144
++#define DSI_PHY_TIMING_CTRL_2		0x148
++#define DSI_PHY_TIMING_CTRL_3		0x14c
++#define DSI_PHY_TIMING_CTRL_4		0x150
++#define DSI_PHY_TIMING_CTRL_5		0x154
++#define DSI_PHY_TIMING_CTRL_6		0x158
++#define DSI_PHY_TIMING_CTRL_7		0x15c
++#define DSI_PHY_TIMING_CTRL_8		0x160
++#define DSI_PHY_TIMING_CTRL_9		0x164
++#define DSI_PHY_TIMING_CTRL_10		0x168
++#define DSI_PHY_TIMING_CTRL_11		0x16c
++#define DSI_PHY_CTRL_0			0x170
++#define DSI_PHY_CTRL_1			0x174
++#define DSI_PHY_STRENGTH_0		0x184
++#define DSI_PHY_STRENGTH_1		0x188
++#define DSI_PHY_GLBL_TEST_CTRL		0x1d4
++#define DSI_PHY_GLBL_TEST_CTRL_BITCLK_HS_SEL	BIT(0)
++#define DSI_PHY_LDO_CNTRL		0x1dc
++#define DSI_PHY_REGULATOR_CTRL_0	0x280
++#define DSI_PHY_REGULATOR_CTRL_1	0x284
++#define DSI_PHY_REGULATOR_CTRL_2	0x288
++#define DSI_PHY_REGULATOR_CTRL_3	0x28c
++#define DSI_PHY_REGULATOR_CTRL_4	0x290
++#define DSI_PHY_REGULATOR_CTRL_5	0x294
++#define DSI_PHY_REGULATOR_CAL_PWR_CFG	0x298
++
++/*
++ * D-PHY timings, identical to the stock panel's qcom,mdss-dsi-panel-timings
++ * (0x921a1200 0x3e42165a 0x14030400) and to what the bootloader programmed.
++ */
++#define MDP3_DSI_CLK_ZERO		0x92
++#define MDP3_DSI_CLK_TRAIL		0x1a
++#define MDP3_DSI_CLK_PREPARE		0x12
++#define MDP3_DSI_HS_EXIT		0x3e
++#define MDP3_DSI_HS_ZERO		0x42
++#define MDP3_DSI_HS_PREPARE		0x16
++#define MDP3_DSI_HS_TRAIL		0x5a
++#define MDP3_DSI_HS_RQST		0x14
++#define MDP3_DSI_TA_GO			3
++#define MDP3_DSI_TA_SURE		0
++#define MDP3_DSI_TA_GET			4
++/* qcom,mdss-dsi-t-clk-post / qcom,mdss-dsi-t-clk-pre. */
++#define MDP3_DSI_CLK_POST		0x04
++#define MDP3_DSI_CLK_PRE		0x1c
 +
 +#define MDP3_DMA_OUT_SEL_DSI_VIDEO	(3 << 19)
 +#define MDP3_DMA_PACK_ALIGN_MSB		BIT(7)
@@ -174,7 +336,7 @@ index 000000000..c187681d0
 +#define MDP3_VFP			16
 +#define MDP3_VSPW			4
 +
-+/* DSI PLL pixel clock decoded from LK's registers: 406.775 MHz VCO / 6. */
++/* DSI PLL: 406.776 MHz VCO / 6 = 67.796 MHz pixel clock. */
 +#define MDP3_PIXEL_CLOCK		67796
 +
 +struct mdp3_fb_map {
@@ -221,6 +383,293 @@ index 000000000..c187681d0
 +	.height_mm = 110,
 +	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
 +};
++
++static inline u32 mdp3_dsi_read(struct mdp3_drm *mdp3, u32 reg)
++{
++	return readl(mdp3->base + MDP3_DSI_CTRL + reg);
++}
++
++static inline void mdp3_dsi_write(struct mdp3_drm *mdp3, u32 reg, u32 val)
++{
++	writel(val, mdp3->base + MDP3_DSI_CTRL + reg);
++}
++
++static inline u32 mdp3_dsi_pll_read(struct mdp3_drm *mdp3, u32 reg)
++{
++	return readl(mdp3->base + MDP3_DSI_PLL + reg);
++}
++
++static inline void mdp3_dsi_pll_write(struct mdp3_drm *mdp3, u32 reg, u32 val)
++{
++	writel(val, mdp3->base + MDP3_DSI_PLL + reg);
++}
++
++static inline u32 mdp3_dsi_phy_read(struct mdp3_drm *mdp3, u32 reg)
++{
++	return readl(mdp3->base + MDP3_DSI_PHY + reg);
++}
++
++static inline void mdp3_dsi_phy_write(struct mdp3_drm *mdp3, u32 reg, u32 val)
++{
++	writel(val, mdp3->base + MDP3_DSI_PHY + reg);
++}
++
++/*
++ * PLL configuration for a 406.776 MHz VCO, i.e. 4-lane RGB888 at the
++ * panel's 67.796 MHz pixel clock.  The values are the 28 nm LP programming
++ * guide's, and reproduce exactly what the bootloader leaves behind
++ * (POSTDIV3 = 5 -> /6 pixel clock, POSTDIV1 bypassed + VREG bit 1 -> the
++ * /2 then /4 byte-clock path the GCC muxes expect, i.e. 50.847 MHz).  The
++ * VCO reference is XO doubled to 38.4 MHz, fractional divider 0x97ce.
++ */
++static const struct {
++	u16 reg;
++	u32 val;
++} mdp3_dsi_pll_cfg[] = {
++	{ DSI_PLL_REFCLK_CFG,	0x01 },	/* XO doubler */
++	{ DSI_PLL_POSTDIV1_CFG,	0x00 },	/* bypassed; analog_postdiv = VCO */
++	{ DSI_PLL_CHGPUMP_CFG,	0x02 },
++	{ DSI_PLL_VCOLPF_CFG,	0x71 },
++	{ DSI_PLL_VREG_CFG,	0x02 },
++	{ DSI_PLL_PWRGEN_CFG,	0x00 },
++	{ DSI_PLL_POSTDIV2_CFG,	0x03 },	/* div-4 */
++	{ DSI_PLL_POSTDIV3_CFG,	0x05 },	/* div-6 = pixel clock */
++	{ DSI_PLL_LPFR_CFG,	0x08 },
++	{ DSI_PLL_LPFC1_CFG,	0x70 },
++	{ DSI_PLL_LPFC2_CFG,	0x15 },
++	{ DSI_PLL_SDM_CFG0,	0x00 },	/* fractional mode */
++	{ DSI_PLL_SDM_CFG1,	0x09 },	/* DC offset */
++	{ DSI_PLL_SDM_CFG2,	0xce },	/* seed 7:0 */
++	{ DSI_PLL_SDM_CFG3,	0x97 },	/* seed 15:8 */
++	{ DSI_PLL_SDM_CFG4,	0x00 },
++	{ DSI_PLL_SSC_CFG0,	0x9a },
++	{ DSI_PLL_LKDET_CFG0,	0x10 },
++	{ DSI_PLL_LKDET_CFG1,	0x1a },
++	{ DSI_PLL_LKDET_CFG2,	0x05 },
++	{ DSI_PLL_CAL_CFG0,	0x0a },
++	{ DSI_PLL_CAL_CFG1,	0x34 },
++	{ DSI_PLL_CAL_CFG2,	0x04 },
++	{ DSI_PLL_CAL_CFG3,	0x2b },
++	{ DSI_PLL_CAL_CFG4,	0x66 },
++	{ DSI_PLL_CAL_CFG5,	0x06 },
++	{ DSI_PLL_CAL_CFG6,	0x30 },
++	{ DSI_PLL_CAL_CFG8,	0x60 },
++	{ DSI_PLL_CAL_CFG10,	0x96 },
++	{ DSI_PLL_CAL_CFG11,	0x01 },
++	{ DSI_PLL_EFUSE_CFG,	0x20 },
++};
++
++static int mdp3_dsi_pll_enable(struct mdp3_drm *mdp3)
++{
++	u32 val;
++	int i, ret;
++
++	/* Power the PLL down, program it, then run the LP power-up. */
++	mdp3_dsi_pll_write(mdp3, DSI_PLL_GLB_CFG, 0);
++	udelay(10);
++
++	for (i = 0; i < ARRAY_SIZE(mdp3_dsi_pll_cfg); i++)
++		mdp3_dsi_pll_write(mdp3, mdp3_dsi_pll_cfg[i].reg,
++				   mdp3_dsi_pll_cfg[i].val);
++
++	mdp3_dsi_pll_write(mdp3, DSI_PLL_TEST_CFG,
++			   DSI_PLL_TEST_CFG_PLL_SW_RESET);
++	udelay(1);
++	mdp3_dsi_pll_write(mdp3, DSI_PLL_TEST_CFG, 0);
++	udelay(1);
++
++	mdp3_dsi_pll_write(mdp3, DSI_PLL_GLB_CFG,
++			   DSI_PLL_GLB_CFG_PLL_PWRDN_B);
++	udelay(1);
++	mdp3_dsi_pll_write(mdp3, DSI_PLL_GLB_CFG,
++			   DSI_PLL_GLB_CFG_PLL_PWRDN_B |
++			   DSI_PLL_GLB_CFG_PLL_PWRGEN_PWRDN_B);
++	udelay(1);
++	mdp3_dsi_pll_write(mdp3, DSI_PLL_GLB_CFG,
++			   DSI_PLL_GLB_CFG_PLL_PWRDN_B |
++			   DSI_PLL_GLB_CFG_PLL_PWRGEN_PWRDN_B |
++			   DSI_PLL_GLB_CFG_PLL_LDO_PWRDN_B |
++			   DSI_PLL_GLB_CFG_PLL_ENABLE);
++	udelay(1);
++
++	/* Toggle lock detect and wait for the PLL to report lock. */
++	mdp3_dsi_pll_write(mdp3, DSI_PLL_LKDET_CFG2, 0x04);
++	udelay(1);
++	mdp3_dsi_pll_write(mdp3, DSI_PLL_LKDET_CFG2, 0x05);
++	udelay(512);
++
++	for (ret = 0; ret < 10; ret++) {
++		val = mdp3_dsi_pll_read(mdp3, DSI_PLL_STATUS);
++		if (val & DSI_PLL_STATUS_PLL_RDY)
++			return 0;
++		udelay(50);
++	}
++
++	dev_err(mdp3->dev, "DSI PLL failed to lock (status %#x)\n", val);
++	return -ETIMEDOUT;
++}
++
++static void mdp3_dsi_phy_regulator_enable(struct mdp3_drm *mdp3)
++{
++	/* The PHY's internal LDO; register names follow the 28 nm LP block. */
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_REGULATOR_CTRL_0, 0);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_REGULATOR_CAL_PWR_CFG, 0);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_REGULATOR_CTRL_5, 0x7);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_REGULATOR_CTRL_3, 0);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_REGULATOR_CTRL_2, 0x1);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_REGULATOR_CTRL_1, 0x1);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_REGULATOR_CTRL_4, 0x20);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_LDO_CNTRL, 0x05);
++}
++
++static void mdp3_dsi_phy_timing(struct mdp3_drm *mdp3)
++{
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_0, MDP3_DSI_CLK_ZERO);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_1, MDP3_DSI_CLK_TRAIL);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_2, MDP3_DSI_CLK_PREPARE);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_3, 0);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_4, MDP3_DSI_HS_EXIT);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_5, MDP3_DSI_HS_ZERO);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_6, MDP3_DSI_HS_PREPARE);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_7, MDP3_DSI_HS_TRAIL);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_8, MDP3_DSI_HS_RQST);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_9,
++			   MDP3_DSI_TA_GO | (MDP3_DSI_TA_SURE << 4));
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_10, MDP3_DSI_TA_GET);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_11, 0);
++}
++
++static void mdp3_dsi_phy_enable(struct mdp3_drm *mdp3)
++{
++	/*
++	 * The bootloader leaves a different LN_CFG_4 value on every lane;
++	 * they look like per-lane delay trims and the working link uses them.
++	 */
++	static const u8 lane_cfg4[4] = { 0x00, 0x05, 0x0a, 0x0f };
++	u32 val;
++	int i;
++
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_STRENGTH_0, 0xff);
++	mdp3_dsi_phy_regulator_enable(mdp3);
++	mdp3_dsi_phy_timing(mdp3);
++
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_CTRL_1, 0x00);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_CTRL_0, 0x5f);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_STRENGTH_1, 0x06);
++
++	for (i = 0; i < 4; i++) {
++		mdp3_dsi_phy_write(mdp3, DSI_PHY_LN_CFG_0(i), 0);
++		mdp3_dsi_phy_write(mdp3, DSI_PHY_LN_CFG_1(i), 0);
++		mdp3_dsi_phy_write(mdp3, DSI_PHY_LN_CFG_2(i), 0);
++		mdp3_dsi_phy_write(mdp3, DSI_PHY_LN_CFG_3(i), 0);
++		mdp3_dsi_phy_write(mdp3, DSI_PHY_LN_CFG_4(i), lane_cfg4[i]);
++		mdp3_dsi_phy_write(mdp3, DSI_PHY_LN_TEST_DATAPATH(i), 0);
++		mdp3_dsi_phy_write(mdp3, DSI_PHY_LN_DEBUG_SEL(i), 0);
++		mdp3_dsi_phy_write(mdp3, DSI_PHY_LN_TEST_STR_0(i), 0x01);
++		mdp3_dsi_phy_write(mdp3, DSI_PHY_LN_TEST_STR_1(i), 0x97);
++	}
++
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_LNCK_CFG_4, 0);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_LNCK_CFG_1, 0xc0);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_LNCK_TEST_STR0, 0x01);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_LNCK_TEST_STR1, 0xbb);
++
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_CTRL_0, 0x5f);
++
++	val = mdp3_dsi_phy_read(mdp3, DSI_PHY_GLBL_TEST_CTRL);
++	val |= DSI_PHY_GLBL_TEST_CTRL_BITCLK_HS_SEL;
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_GLBL_TEST_CTRL, val);
++}
++
++/*
++ * Program the DSI controller for the panel's burst video mode.  The timing
++ * values are derived from the mode exactly like the vendor's
++ * dsi_timing_setup(): the active window is measured from the end of the
++ * frame, and the sync widths are relative.  The register reset only clears
++ * the protocol engine, so the timing registers are written first and the
++ * controller is enabled last, as the mainline msm DSI host does.
++ */
++static void mdp3_dsi_host_enable(struct mdp3_drm *mdp3,
++				 const struct drm_display_mode *mode)
++{
++	u32 hsync_start = mode->hsync_start;
++	u32 ha_start = mode->htotal - hsync_start;
++	u32 va_start = mode->vtotal - mode->vsync_start;
++	u32 ctrl;
++
++	/* Disable video mode and the controller before touching anything. */
++	ctrl = mdp3_dsi_read(mdp3, DSI_CTRL);
++	mdp3_dsi_write(mdp3, DSI_CTRL, ctrl & ~(DSI_CTRL_ENABLE |
++						 DSI_CTRL_VID_MODE_EN));
++	wmb();
++
++	mdp3_dsi_write(mdp3, DSI_ACTIVE_H,
++		       ha_start | ((ha_start + mode->hdisplay) << 16));
++	mdp3_dsi_write(mdp3, DSI_ACTIVE_V,
++		       va_start | ((va_start + mode->vdisplay) << 16));
++	mdp3_dsi_write(mdp3, DSI_TOTAL,
++		       (mode->htotal - 1) | ((mode->vtotal - 1) << 16));
++	mdp3_dsi_write(mdp3, DSI_ACTIVE_HSYNC,
++		       0 | ((mode->hsync_end - hsync_start) << 16));
++	mdp3_dsi_write(mdp3, DSI_ACTIVE_VSYNC_HPOS, 0);
++	mdp3_dsi_write(mdp3, DSI_ACTIVE_VSYNC_VPOS,
++		       0 | ((mode->vsync_end - mode->vsync_start) << 16));
++
++	/* The controller can only be reset while its clocks are running. */
++	mdp3_dsi_write(mdp3, DSI_CLK_CTRL, DSI_CLK_CTRL_ENABLE_CLKS);
++	wmb();
++	mdp3_dsi_write(mdp3, DSI_RESET, 1);
++	msleep(1);
++	mdp3_dsi_write(mdp3, DSI_RESET, 0);
++	wmb();
++
++	mdp3_dsi_write(mdp3, DSI_VID_CFG0,
++		       DSI_VID_CFG0_DST_FORMAT_RGB888 |
++		       DSI_VID_CFG0_TRAFFIC_MODE_BURST |
++		       DSI_VID_CFG0_BLLP_POWER_STOP |
++		       DSI_VID_CFG0_EOF_BLLP_POWER_STOP);
++	mdp3_dsi_write(mdp3, DSI_VID_CFG1, DSI_VID_CFG1_RGB_SWAP_BGR);
++	mdp3_dsi_write(mdp3, DSI_CMD_DMA_CTRL,
++		       DSI_CMD_DMA_CTRL_FROM_FRAME_BUFFER |
++		       DSI_CMD_DMA_CTRL_LOW_POWER);
++	mdp3_dsi_write(mdp3, DSI_TRIG_CTRL,
++		       DSI_TRIG_CTRL_DMA_TRIGGER_SW);
++	mdp3_dsi_write(mdp3, DSI_CLKOUT_TIMING_CTRL,
++		       (MDP3_DSI_CLK_POST << 8) | MDP3_DSI_CLK_PRE);
++	mdp3_dsi_write(mdp3, DSI_EOT_PACKET_CTRL, 0);
++	mdp3_dsi_write(mdp3, DSI_ERR_INT_MASK0, 0x03f03be0);
++	mdp3_dsi_write(mdp3, DSI_LANE_SWAP_CTRL, 0);
++	mdp3_dsi_write(mdp3, DSI_LANE_CTRL, 0);
++	mdp3_dsi_write(mdp3, DSI_INTR_CTRL, 0);
++
++	mdp3_dsi_write(mdp3, DSI_CLK_CTRL, DSI_CLK_CTRL_ENABLE_CLKS);
++	mdp3_dsi_write(mdp3, DSI_CTRL,
++		       DSI_CTRL_CLK_EN |
++		       DSI_CTRL_LANE0 | DSI_CTRL_LANE1 |
++		       DSI_CTRL_LANE2 | DSI_CTRL_LANE3 |
++		       DSI_CTRL_VID_MODE_EN | DSI_CTRL_ENABLE);
++	wmb();
++}
++
++static void mdp3_dsi_enable(struct mdp3_drm *mdp3,
++			    const struct drm_display_mode *mode)
++{
++	/*
++	 * Stop the MDP3 DSI-video block while the link is re-initialised; it
++	 * is restarted from mdp3_set_timing() once the controller is ready,
++	 * so both sides start on a fresh frame boundary.
++	 */
++	writel(0, mdp3->base + MDP3_REG_DSI_VIDEO_EN);
++
++	if (mdp3_dsi_pll_enable(mdp3))
++		return;
++
++	mdp3_dsi_phy_enable(mdp3);
++	mdp3_dsi_host_enable(mdp3, mode);
++
++	dev_info(mdp3->dev, "DSI PLL locked (%#x), host enabled\n",
++		 mdp3_dsi_pll_read(mdp3, DSI_PLL_STATUS));
++}
 +
 +static struct mdp3_fb_map *mdp3_find_map(struct mdp3_drm *mdp3,
 +					 struct drm_framebuffer *fb)
@@ -416,8 +865,6 @@ index 000000000..c187681d0
 +	writel(0, mdp3->base + MDP3_REG_DSI_VIDEO_HSYNC_SKEW);
 +	writel(0, mdp3->base + MDP3_REG_DSI_VIDEO_CTL_POLARITY);
 +	writel(1, mdp3->base + MDP3_REG_DSI_VIDEO_EN);
-+	writel(MDP3_DSI_RGB_SWAP_BGR,
-+	       mdp3->base + MDP3_REG_DSI_VIDEO_DATA_CTRL);
 +
 +	dev_info(mdp3->dev,
 +		 "mode %ux%u htotal %u vtotal %u clock %u kHz\n",
@@ -511,6 +958,7 @@ index 000000000..c187681d0
 +{
 +	struct mdp3_drm *mdp3 = container_of(pipe, struct mdp3_drm, pipe);
 +
++	mdp3_dsi_enable(mdp3, &crtc_state->mode);
 +	mdp3_set_timing(mdp3, &crtc_state->mode);
 +	if (plane_state->fb)
 +		mdp3_set_dma(mdp3, plane_state->fb);

@@ -141,8 +141,48 @@ so the idle `/proc/interrupts` count stops rising.  Without the event arming,
 the atomic helper's per-commit `flip_done` never fires and every later commit
 waits 10 s, so this is required for fbcon and compositors alike.
 
-The DSI host, PHY/PLL and panel init are still the bootloader's; device layers
-describe their panel. There is no suspend/resume or runtime modeset path yet.
+The DSI host, PLL and PHY are programmed by the MDP3 driver as part of
+`pipe.enable()`, before the DSI-video timing generator.  The hardware is the
+standard 28 nm LP D-PHY plus the ILI9881C "haifei" 720x1280 video panel
+(htotal 950, vtotal 1318, 67.796 MHz, 4 lanes, burst mode).  The DSI
+controller (`0x1ac8000`), PLL (`0x1ac8300`) and PHY (`0x1ac8500`) sit inside
+the MDP3 driver's `0x1a00000..0x1b00000` mapping and the MDSS clocks/GDSC are
+already on, so the driver can program them directly.
+
+The controller is the msm8916-class 6G v1.3.1 block (the HW version register
+at `0x1ac8000` reads `0x10030001`) whose register window is shifted by four
+bytes; the real CTRL register is at `0x1ac8004`.  The driver disables the
+video engine, powers the PLL down, programs its 406.776 MHz VCO (XO doubled
+to 38.4 MHz, fractional divider, `/6` pixel and the divided byte-clock path
+the GCC muxes expect), runs the LP power-up and lock-detect sequence, enables
+the D-PHY (internal LDO, lane timing from the stock panel timings, four data
+lanes), then resets and enables the controller in burst RGB888 video mode
+with the panel's R/B swap.  Two details are essential for the byte clock:
+`POSTDIV1_CFG` is left bypassed (`0`) so the analog divider output is the
+VCO itself, and the D-PHY's per-lane `LN_CFG_4` delay trims are
+`{0, 5, 10, 15}` as the bootloader sets them.  Getting either wrong leaves
+the link clocking at the wrong rate (DSI FIFO overflow/underflow and a dead
+panel).
+
+The state ABL leaves was captured from the running kernel with `devmem` and
+is kept in `../../../../device/archos/ac50fhe/evidence/dsi-abl-state`; the
+driver's registers match it (`CAL_CFG1 = 0x34`, `0x97`/`0xbb`/`0xc0` lane
+strengths, `TIMING_CTRL_*` equal to the stock
+`qcom,mdss-dsi-panel-timings`).  After the takeover the PLL status reads
+`0x1`, `DSI_CTRL` reads `0x1f3` (clocks, four lanes, video mode, enable),
+the lanes report HS (`LANE_STATUS = 0x1f00`) and the fbcon keeps scanning on
+the panel across the takeover.  The DSI video-FIFO status can retain an
+underflow bit from the hand-over; it has not affected the visible output.
+
+Panel power-on and the ILI9881C init sequence are still the first stage's:
+the driver only re-programs the link with the same frequencies, so the GCC
+byte/pixel clock dividers left by ABL stay valid.  Remaining work for a fully
+bootloader-independent display is the panel reset GPIO, its supplies, and
+sending the DCS init sequence over the DSI command engine.  The mainline
+`msm` DSI host/PHY cannot be reused as-is: it is a component of the msm KMS
+(MDP5/DPU), while this SoC uses the standalone MDP3 pipe.
+
+There is no suspend/resume or runtime modeset path yet.
 
 ## Video (Venus)
 
