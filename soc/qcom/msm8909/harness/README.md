@@ -133,16 +133,23 @@ fastboot flash boot .bootloader/build-msm8909/gkiw-2ndstage-ac50fhe.img
 
 ## Memory map
 
-The phone has 2 GiB of DRAM starting at `0x80000000` (`MemTotal` reports about 1.9 GiB). U-Boot is told about all
-of it in its internal DTB, but its usable top is capped below the windows it
-must not overwrite:
+The phone has 2 GiB of DRAM starting at `0x80000000` (`MemTotal` reports about
+1.9 GiB). The stock SMEM RAM partition table (item 402) reports it as two
+1 GiB `SYS_MEMORY` banks: `0x80000000..0xc0000000` and
+`0xc0000000..0x100000000`. U-Boot keeps both banks in `gd->dram[]` so the
+Linux `/memory` node gets the full 2 GiB, but caps its own `gd->ram_size` at
+496 MiB (`GKIW_PSTORE_ADDR - GKIW_DRAM_BASE`) in `dram_init()` so it never
+relocates above the windows it must not overwrite:
 
 | Region | Address | Size | Notes |
 |--------|---------|------|-------|
 | fastboot download buffer | `0x90000000` | 128 MiB | reserved in LMB |
-| U-Boot ceiling | below `0x9f000000` | — | `board_get_usable_ram_top()` |
-| Linux pstore (ramoops) | `0x9f000000` | 1 MiB | `no-map`, survives reset |
+| U-Boot ceiling | below `0x9f000000` | — | `gd->ram_size` in `dram_init()` |
+| U-Boot pstore (ramoops) | `0x9f000000` | 1 MiB | `no-map`, survives reset |
 | 2ndstage console log | `0x9f100000` | 128 KiB | two 64 KiB slots |
+
+The Linux DT's own ramoops lives at `0x9d000000` (matching
+`CONFIG_CMD_PSTORE_MEM_ADDR`), separate from U-Boot's `0x9f000000` region.
 
 The stock LK puts its own fastboot scratch buffer at `0x90100000`; that memory
 is free once U-Boot runs. The pstore/log pair is high enough to stay out of the
@@ -279,9 +286,18 @@ global/harness/2ndstage/host/gkiw-fastboot pstore \
 `fastboot reboot-bootloader` does not reach this LK build; use the hardware key
 combo to get back to stock fastboot.
 
-## Unverified
+## Status / unverified
 
-- Booting a Linux image through U-Boot's fastboot is the next milestone.
+- Booting a Linux image through U-Boot's fastboot works and reports the full
+  2 GiB (`Memory: 1878752K/2097148K available`). The ramdisk/FDT LMB
+  allocation only works because `gd->ram_size` stays at 496 MiB; setting it
+  to the full 2 GiB overflows `low + mapsize` on 32-bit and breaks the boot.
+- eMMC / `fastboot flash` is a work in progress and is **disabled by default**
+  in `gkiw-msm8909.config`. Enabling the MMC/SDHCI block makes U-Boot stop
+  enumerating even with the SDHCI node disabled at boot and no boot-time GCC
+  gate writes; the `gkiw_mmc_init` OEM command and the deferred probe are
+  already in place (patch `0110-gkiw-emmc-defer.patch`). Next step is a config
+  bisect (`CONFIG_MMC_SDHCI_MSM=y` alone, then add the fastboot-flash block).
 - The watchdog is not re-armed yet for a Linux payload beyond the existing
   `fastboot_preboot()` hook.
-- No storage, display or PMIC support.
+- No display support.

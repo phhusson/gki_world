@@ -129,7 +129,9 @@ is missing, the board falls back to a CPU-ID-derived string.
   controller.
 - Watchdog: APCS at `0xb017000`, 32.768 kHz. The 15 s timeout is below the
   32 s counter ceiling.
-- DRAM: `0x80000000`, 1 GiB.
+- DRAM: `0x80000000`, 2 GiB, reported by SMEM as two 1 GiB
+  `SYS_MEMORY` banks. U-Boot itself is capped at 496 MiB; Linux gets both
+  banks through `gd->dram[]`.
 
 ## Status
 

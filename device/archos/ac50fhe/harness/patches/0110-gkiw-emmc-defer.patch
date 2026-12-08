@@ -1,0 +1,171 @@
+diff --git a/arch/arm/dts/msm8909-archos-ac50fhe.dts b/arch/arm/dts/msm8909-archos-ac50fhe.dts
+--- a/arch/arm/dts/msm8909-archos-ac50fhe.dts
++++ b/arch/arm/dts/msm8909-archos-ac50fhe.dts
+@@ -117,7 +117,7 @@
+ 			non-removable;
+ 			mmc-ddr-1_8v;
+ 			max-frequency = <52000000>;
+-			status = "okay";
++			status = "disabled";
+ 		};
+ 
+ 		/*
+diff --git a/board/qualcomm/gkiw-msm8909/gkiw-msm8909.c b/board/qualcomm/gkiw-msm8909/gkiw-msm8909.c
+--- a/board/qualcomm/gkiw-msm8909/gkiw-msm8909.c
++++ b/board/qualcomm/gkiw-msm8909/gkiw-msm8909.c
+@@ -5,6 +5,10 @@
+ 
+ #include <asm/io.h>
+ #include <dm.h>
++#include <dm/device.h>
++#include <dm/lists.h>
++#include <dm/uclass.h>
++#include <dm/ofnode.h>
+ #include <asm/ptrace.h>
+ #include <env.h>
+ #include <g_dnl.h>
+@@ -22,6 +26,7 @@
+ #include <linux/string.h>
+ #include <linux/sizes.h>
+ #include <time.h>
++#include <command.h>
+ #include <vsprintf.h>
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+@@ -170,18 +175,90 @@
+ 	return 0;
+ }
+ 
+-int board_init(void)
++static bool gkiw_mmc_ready_flag;
++
++bool gkiw_mmc_ready(void)
++{
++	return gkiw_mmc_ready_flag;
++}
++
++static void gkiw_sdcc_clock_init(void)
+ {
+ 	void __iomem *gcc = (void __iomem *)QCOM_GCC_BASE;
+-
+-	/*
+-	 * LK may have gated SDCC1 after loading the boot image, and the eMMC
+-	 * probe hangs on the gated block.  Enable its AHB/apps gates before
+-	 * the DM scan.
+-	 */
++	u32 cfg;
++	int i;
++
++	setbits_le32(gcc + QCOM_GCC_GPLL0_VOTE, BIT(0));
++	for (i = 0; i < 1000; i++) {
++		if (readl(gcc + QCOM_GCC_GPLL0_STATUS) & QCOM_GCC_GPLL0_LOCKED)
++			break;
++		gkiw_delay_us(10);
++	}
++
++	/* SDCC1 apps: GPLL0 / 4 = 200 MHz. */
++	writel(0, gcc + 0x42004 + QCOM_RCG_M_REG);
++	writel(0, gcc + 0x42004 + QCOM_RCG_N_REG);
++	writel(0, gcc + 0x42004 + QCOM_RCG_D_REG);
++	cfg = readl(gcc + 0x42004 + QCOM_RCG_CFG_REG);
++	cfg &= ~(QCOM_CFG_SRC_SEL_MASK | QCOM_CFG_MODE_MASK |
++		 QCOM_CFG_HW_CTRL | QCOM_CFG_DIV_MASK);
++	cfg |= QCOM_CFG_SRC_GPLL0 | 4;
++	writel(cfg, gcc + 0x42004 + QCOM_RCG_CFG_REG);
++	setbits_le32(gcc + 0x42004, QCOM_RCG_UPDATE);
++	for (i = 0; i < 1000; i++) {
++		if (!(readl(gcc + 0x42004) & QCOM_RCG_UPDATE))
++			break;
++		gkiw_delay_us(10);
++	}
++
+ 	setbits_le32(gcc + 0x42018, BIT(0));
+ 	setbits_le32(gcc + 0x4201c, BIT(0));
+-
++}
++
++void gkiw_mmc_init(void)
++{
++	gkiw_sdcc_clock_init();
++	gkiw_mmc_ready_flag = true;
++	printf("gkiw: SDCC1 clocks up, probing eMMC\n");
++}
++
++static int do_gkiw_mmc_init(struct cmd_tbl *cmdtp, int flag, int argc,
++			    char *const argv[])
++{
++	struct udevice *dev = NULL;
++	ofnode node;
++	int ret;
++
++	gkiw_mmc_init();
++
++	node = ofnode_by_compatible(ofnode_null(), "qcom,sdhci-msm-v4");
++	if (!ofnode_valid(node)) {
++		printf("gkiw: no SDHCI node\n");
++		return CMD_RET_FAILURE;
++	}
++
++	ret = device_bind_driver_to_node(gd->dm_root, "msm_sdc",
++					 "sdhci@7824900", node, &dev);
++	if (ret && ret != -EEXIST) {
++		printf("gkiw: SDHCI bind failed: %d\n", ret);
++		return CMD_RET_FAILURE;
++	}
++
++	ret = uclass_get_device_by_ofnode(UCLASS_MMC, node, &dev);
++	if (ret) {
++		printf("gkiw: eMMC probe failed: %d\n", ret);
++		return CMD_RET_FAILURE;
++	}
++
++	printf("gkiw: eMMC probed\n");
++	return run_command("mmc dev 0", 0);
++}
++
++U_BOOT_CMD(gkiw_mmc_init, 1, 1, do_gkiw_mmc_init,
++	   "init SDCC1 and probe the eMMC", "");
++
++int board_init(void)
++{
+ 	return 0;
+ }
+ 
+@@ -269,6 +346,12 @@
+ 	printf("gkiw: DRAM %d bank(s), %#llx..%#llx\n", j,
+ 	       (u64)gkiw_ddr_banks[0].start, (u64)ram_end);
+ 
++	/*
++	 * The banks above describe the real DRAM (used to build the Linux
++	 * /memory node), but U-Boot must stay below the windows it shares
++	 * with the fastboot download buffer, the pstore and the 2ndstage
++	 * log.  Keep the usable size at the known-good 496 MiB.
++	 */
+ 	gd->ram_base = GKIW_DRAM_BASE;
+ 	gd->ram_size = GKIW_PSTORE_ADDR - GKIW_DRAM_BASE;
+ 	return 0;
+diff --git a/drivers/mmc/msm_sdhci.c b/drivers/mmc/msm_sdhci.c
+--- a/drivers/mmc/msm_sdhci.c
++++ b/drivers/mmc/msm_sdhci.c
+@@ -176,6 +176,11 @@
+ 	.config_dll = &msm_sdhci_config_dll,
+ 	.set_control_reg = &sdhci_set_control_reg,
+ };
++
++__weak bool gkiw_mmc_ready(void)
++{
++	return true;
++}
+ 
+ static int msm_sdc_probe(struct udevice *dev)
+ {
+@@ -189,6 +194,9 @@
+ 	struct blk_desc *bdesc;
+ 	u32 caps;
+ 	int ret;
++
++	if (!gkiw_mmc_ready())
++		return -ENODEV;
+ 
+ 	ret = reset_get_by_index(dev, 0, &bcr_rst);
+ 	if (!ret) {
