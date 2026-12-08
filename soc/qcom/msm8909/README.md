@@ -405,6 +405,21 @@ telephony, but media playback uses the direct LPASS path described in the
 audio section instead; the old modem firmware rejects the mainline AFE clock
 configuration before the port is set up.
 
+## SMP2P and the remote processors
+
+The current kernel's `qcom_smp2p` and `qcom_smd` drivers only accept the
+mailbox binding (`mboxes = <&apcs N>`); the deprecated `qcom,ipc` syscon
+binding was removed. The MSM8909 dtsi still used `qcom,ipc` on the hexagon
+(modem), WCNSS and SMSM nodes and on the two SMD edges, so the modem, WCNSS,
+irq-router and APR deferred forever (`mbox_request_channel: can't parse
+"mboxes" property`). Patch `0012` converts them to the `msm8916.dtsi`
+channels (`14`, `18`, `12`, `17`, and `<0>, <13>, <0>, <19>` for SMSM).
+
+The WCNSS additionally needs its iris regulators (the board maps
+`vddxo/vddrfa/vddpa/vdddig`) and must be started **after** the deferred-probe
+storm: auto-booting it at probe hangs `wait_for_device_probe`, so boards can
+set `qcom,no-auto-boot` (patch `0013`) and start it from userspace.
+
 ## USB console
 
 The USB PHY is driven by `ci_hdrc` in peripheral mode and the shared initramfs

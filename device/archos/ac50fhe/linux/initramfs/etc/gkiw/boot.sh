@@ -7,6 +7,24 @@
 # EM3071x light/proximity sensor is an out-of-tree module.
 [ -e /lib/modules/em3071x.ko ] && insmod /lib/modules/em3071x.ko
 
+# Bring up the WCNSS (WiFi + Bluetooth).  It is marked qcom,no-auto-boot in
+# the DT: auto-booting it during the deferred-probe storm hangs the boot in
+# wait_for_device_probe, while starting it here completes in ~1.5 s.
+(
+	i=0
+	while [ "$i" -lt 300 ]; do
+		for r in /sys/class/remoteproc/remoteproc*; do
+			[ -e "$r/name" ] || continue
+			if [ "$(cat "$r/name")" = "a204000.remoteproc" ]; then
+				echo start > "$r/state"
+				exit 0
+			fi
+		done
+		sleep 0.1
+		i=$((i + 1))
+	done
+) &
+
 # Battery protection daemon (backlight off below 30%, restore at 60%).
 [ -x /etc/gkiw/power.sh ] && /etc/gkiw/power.sh >/dev/null 2>&1 &
 

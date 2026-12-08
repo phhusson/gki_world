@@ -416,6 +416,8 @@
 &wcnss {
 	status = "okay";
 	firmware-name = "qcom/wcnss.mdt";
+	/* Bring the WCNSS up from userspace once RPM is settled. */
+	qcom,no-auto-boot;
 };
 
 &wcnss_ctrl {
@@ -424,11 +426,26 @@
 
 &wcnss_iris {
 	compatible = "qcom,wcn3620";
+
+	/* Stock mapping: pm8909_l7/l10/l9/l5 (see the stock DT). */
+	vddxo-supply = <&pm8909_l7>;
+	vddrfa-supply = <&pm8909_l10>;
+	vddpa-supply = <&pm8909_l9>;
+	vdddig-supply = <&pm8909_l5>;
 };
 
 /* wcn36xx needs a valid address; TODO: use the factory MAC from persist NV */
 &wcnss_wifi {
 	local-mac-address = [02 00 00 00 00 01];
+};
+
+/*
+ * btqcomsmd sets HCI_QUIRK_USE_BDADDR_PROPERTY, so the controller takes its
+ * address from here.  This is a placeholder until the factory address is
+ * extracted from the stock NV (BT NVM is part of the WCNSS firmware image).
+ */
+&wcnss_bt {
+	local-bd-address = [02 00 00 00 00 02];
 };
 
 &pm8909_vib {

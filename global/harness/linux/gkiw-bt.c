@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Tiny Bluetooth bring-up check for the gki_world initramfs.
+ *
+ * Opens hci0 through the raw HCI socket, brings it up (which runs the
+ * driver's setup/HCI reset), reads the local version and BD address, then
+ * optionally performs an LE scan and prints advertising reports.
+ *
+ * Usage: gkiw-bt [info|scan [seconds]]
+ */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef AF_BLUETOOTH
+#define AF_BLUETOOTH 31
+#endif
+
+#define BTPROTO_HCI	1
+#define HCI_CHANNEL_RAW	0
+
+#define SOL_HCI		0
+#define HCI_FILTER	2
+
+struct sockaddr_hci {
+	sa_family_t hci_family;
+	unsigned short hci_dev;
+	unsigned short hci_channel;
+};
+
+/* Must match include/net/bluetooth/hci_sock.h (32-bit: unsigned long = 4). */
+struct hci_filter {
+	unsigned long type_mask;
+	unsigned long event_mask[2];
+	unsigned short opcode;
+};
+
+#define HCIDEVUP	_IOW('H', 201, int)
+
+#define HCI_COMMAND_PKT	0x01
+#define HCI_EVENT_PKT	0x04
+
+#define HCI_EV_CMD_COMPLETE	0x0e
+#define HCI_EV_CMD_STATUS	0x0f
+#define HCI_EV_LE_META		0x3e
+#define HCI_EV_LE_ADV_REPORT	0x02
+
+#define HCI_OP_READ_LOCAL_VERSION	0x1001
+#define HCI_OP_READ_BD_ADDR		0x1009
+#define HCI_OP_LE_SET_SCAN_PARAM	0x200b
+#define HCI_OP_LE_SET_SCAN_ENABLE	0x200c
+
+static int hci_open(int dev)
+{
+	struct sockaddr_hci sa;
+	int fd;
+
+	fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
+	if (fd < 0) {
+		perror("socket");
+		return -1;
+	}
+
+	memset(&sa, 0, sizeof(sa));
+	sa.hci_family = AF_BLUETOOTH;
+	sa.hci_dev = dev;
+	sa.hci_channel = HCI_CHANNEL_RAW;
+
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		perror("bind");
+		close(fd);
+		return -1;
+	}
+
+	/*
+	 * The default raw-socket filter accepts nothing, so install one that
+	 * passes every HCI event.  Without this the command responses are
+	 * silently dropped and every command times out.
+	 */
+	{
+		struct hci_filter flt = {
+			.type_mask = 1UL << HCI_EVENT_PKT,
+			.event_mask = { ~0UL, ~0UL },
+			.opcode = 0,
+		};
+
+		if (setsockopt(fd, SOL_HCI, HCI_FILTER, &flt,
+			       sizeof(flt)) < 0)
+			perror("HCI_FILTER");
+	}
+
+	if (ioctl(fd, HCIDEVUP, dev) < 0 && errno != EALREADY) {
+		perror("HCIDEVUP");
+		close(fd);
+		return -1;
+	}
+
+	return fd;
+}
+
+static int hci_read_event(int fd, unsigned char *buf, size_t len, int timeout_ms)
+{
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	int n;
+
+	if (poll(&pfd, 1, timeout_ms) <= 0)
+		return -1;
+	n = read(fd, buf, len);
+	return n < 0 ? -1 : n;
+}
+
+/*
+ * Send an HCI command and wait for its Command Complete, copying the
+ * command-specific return parameters (without the leading status byte).
+ */
+static int hci_cmd(int fd, uint16_t op, const unsigned char *param,
+		   unsigned char plen, unsigned char *ret, int ret_max)
+{
+	unsigned char cmd[64];
+	unsigned char ev[256];
+	int i, n;
+
+	if (plen + 4 > sizeof(cmd))
+		return -1;
+	cmd[0] = HCI_COMMAND_PKT;
+	cmd[1] = op & 0xff;
+	cmd[2] = op >> 8;
+	cmd[3] = plen;
+	memcpy(cmd + 4, param, plen);
+
+	if (write(fd, cmd, plen + 4) != plen + 4) {
+		perror("write HCI cmd");
+		return -1;
+	}
+
+	for (i = 0; i < 10; i++) {
+		n = hci_read_event(fd, ev, sizeof(ev), 1000);
+		if (n < 0)
+			return -1;
+		if (n < 7 || ev[0] != HCI_EVENT_PKT)
+			continue;
+		if (ev[1] != HCI_EV_CMD_COMPLETE)
+			continue;
+		/* ev[3] = num_cmds, ev[4..5] = opcode, ev[6] = status. */
+		if (ev[4] != (op & 0xff) || ev[5] != (op >> 8))
+			continue;
+
+		if (ret && ret_max > 0) {
+			int rlen = n - 7;
+			if (rlen > ret_max)
+				rlen = ret_max;
+			if (rlen > 0)
+				memcpy(ret, ev + 7, rlen);
+		}
+		return ev[6];
+	}
+
+	return -1;
+}
+
+static void print_bdaddr(const unsigned char *a)
+{
+	/* HCI reports little-endian: a[0] is the LAP low byte. */
+	printf("%02x:%02x:%02x:%02x:%02x:%02x",
+	       a[5], a[4], a[3], a[2], a[1], a[0]);
+}
+
+static int show_info(int fd)
+{
+	unsigned char r[16];
+	int rc;
+
+	rc = hci_cmd(fd, HCI_OP_READ_LOCAL_VERSION, NULL, 0, r, sizeof(r));
+	if (rc < 0) {
+		printf("READ_LOCAL_VERSION: no response (rc=%d)\n", rc);
+		return -1;
+	}
+	printf("status=%d hci_version=0x%02x hci_rev=0x%04x "
+	       "lmp_version=0x%02x manufacturer=0x%04x lmp_subver=0x%04x\n",
+	       rc, r[0], r[1] | (r[2] << 8), r[3], r[4] | (r[5] << 8),
+	       r[6] | (r[7] << 8));
+
+	rc = hci_cmd(fd, HCI_OP_READ_BD_ADDR, NULL, 0, r, sizeof(r));
+	if (rc < 0) {
+		printf("READ_BD_ADDR: no response (rc=%d)\n", rc);
+		return -1;
+	}
+	printf("bd_addr=");
+	print_bdaddr(r);
+	printf(" (status=%d)\n", rc);
+
+	return 0;
+}
+
+static int le_scan(int fd, int seconds)
+{
+	unsigned char p[16], ev[256];
+	time_t end = time(NULL) + seconds;
+	int rc, n;
+
+	p[0] = 0x01;		/* active scan */
+	p[1] = 0x60; p[2] = 0x00;	/* interval 60 ms */
+	p[3] = 0x30; p[4] = 0x00;	/* window 30 ms */
+	p[5] = 0x00;		/* public address */
+	p[6] = 0x00;		/* accept all */
+	rc = hci_cmd(fd, HCI_OP_LE_SET_SCAN_PARAM, p, 7, NULL, 0);
+	printf("LE_SET_SCAN_PARAM: status=%d\n", rc);
+	if (rc)
+		return -1;
+
+	p[0] = 0x01; p[1] = 0x01;
+	rc = hci_cmd(fd, HCI_OP_LE_SET_SCAN_ENABLE, p, 2, NULL, 0);
+	printf("LE_SET_SCAN_ENABLE: status=%d\n", rc);
+	if (rc)
+		return -1;
+
+	while (time(NULL) < end) {
+		n = hci_read_event(fd, ev, sizeof(ev), 1000);
+		if (n < 0)
+			continue;
+		if (n < 5 || ev[0] != HCI_EVENT_PKT ||
+		    ev[1] != HCI_EV_LE_META || ev[3] != HCI_EV_LE_ADV_REPORT)
+			continue;
+
+		/* ev[4] = num_reports, ev[5] = event_type, ev[6] = addr_type,
+		 * ev[7..12] = addr, ev[13] = data_len, then data, then RSSI.
+		 */
+		if (ev[4] < 1 || n < 15)
+			continue;
+		printf("adv type=0x%02x addr_type=%u addr=",
+		       ev[5], ev[6]);
+		print_bdaddr(ev + 7);
+		printf(" rssi=%d", (int)(signed char)ev[14 + ev[13]]);
+		if (ev[13] > 0) {
+			int i;
+			printf(" data=");
+			for (i = 0; i < ev[13]; i++)
+				printf("%02x", ev[14 + i]);
+		}
+		printf("\n");
+	}
+
+	p[0] = 0x00; p[1] = 0x00;
+	hci_cmd(fd, HCI_OP_LE_SET_SCAN_ENABLE, p, 2, NULL, 0);
+
+	return 0;
+}
+
+int main(int argc, char **argv)
+{
+	const char *mode = argc > 1 ? argv[1] : "info";
+	int seconds = argc > 2 ? atoi(argv[2]) : 8;
+	int fd;
+
+	fd = hci_open(0);
+	if (fd < 0)
+		return 1;
+
+	if (!strcmp(mode, "info"))
+		return show_info(fd) ? 1 : 0;
+
+	if (!strcmp(mode, "scan")) {
+		if (show_info(fd))
+			return 1;
+		return le_scan(fd, seconds) ? 1 : 0;
+	}
+
+	fprintf(stderr, "usage: %s [info|scan [seconds]]\n", argv[0]);
+	return 1;
+}

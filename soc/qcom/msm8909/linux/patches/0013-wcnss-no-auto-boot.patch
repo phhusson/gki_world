@@ -1,0 +1,18 @@
+diff --git a/drivers/remoteproc/qcom_wcnss.c b/drivers/remoteproc/qcom_wcnss.c
+index 2c7e519a2..35adaab5b 100644
+--- a/drivers/remoteproc/qcom_wcnss.c
++++ b/drivers/remoteproc/qcom_wcnss.c
+@@ -583,6 +583,13 @@ static int wcnss_probe(struct platform_device *pdev)
+ 	}
+ 	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
+ 
++	/*
++	 * Allow a board to skip the probe-time auto-boot so userspace can
++	 * bring the WCNSS up after the RPM regulators have settled.
++	 */
++	rproc->auto_boot = !of_property_read_bool(pdev->dev.of_node,
++						  "qcom,no-auto-boot");
++
+ 	wcnss = rproc->priv;
+ 	wcnss->dev = &pdev->dev;
+ 	wcnss->rproc = rproc;

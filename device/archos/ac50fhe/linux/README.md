@@ -66,8 +66,38 @@ BSS ...
         SSID: <access point>
 ```
 
-Association itself is not tested yet (no `wpa_supplicant` in the initramfs),
-and Bluetooth (`qcom,wcnss-bt`) is not enabled yet.
+Association itself is not tested yet (no `wpa_supplicant` in the initramfs).
+Bluetooth runs on the same WCNSS; see below.
+
+The WCNSS must **not** auto-boot at probe time on this kernel: doing so hangs
+the boot inside `wait_for_device_probe` (the modem/WCNSS deferred probes never
+settle). `&wcnss` carries `qcom,no-auto-boot` (patch `0013` adds the property
+handling), and `initramfs/etc/gkiw/boot.sh` starts the remoteproc once
+userspace is up. With that the WCNSS is up ~1.5 s later and reports
+`WCNSS Version 1.5 1.2`. The iris supplies come from the stock mapping
+(`vddxo=L7`, `vddrfa=L10`, `vddpa=L9`, `vdddig=L5`), otherwise the probe
+defers forever.
+
+## Bluetooth (WCN3620)
+
+`btqcomsmd` bridges HCI over the WCNSS `APPS_RIVA_BT_ACL`/`CMD` rpmsg
+channels. It is built in (`CONFIG_BT=y`, `CONFIG_BT_QCOMSMD=y`), and
+`&wcnss_bt` gets a placeholder `local-bd-address` (the driver uses
+`HCI_QUIRK_USE_BDADDR_PROPERTY`; replace it with the factory address from the
+stock NV later).
+
+Once the WCNSS is up, `hci0` appears under `/sys/class/bluetooth`. The
+initramfs ships `gkiw-bt` (raw HCI socket, no bluez needed):
+
+```sh
+gkiw-bt info        # controller version + BD address
+gkiw-bt scan 8      # LE scan, prints advertising reports
+```
+
+Verified on this unit: `READ_LOCAL_VERSION` returns, `bd_addr` is the DT
+placeholder, and an 8 s LE scan reports nearby advertisers (e.g.
+`rssi=-58`). Classic (BR/EDR) inquiry is available too (`CONFIG_BT_BREDR=y`)
+but bluez tools are not in the initramfs yet.
 
 ## Storage and input
 

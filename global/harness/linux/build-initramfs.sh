@@ -46,6 +46,7 @@ mkdir -p "$TMP/root/bin"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-arec" "$ROOT/global/harness/linux/gkiw-arec.c" -lm
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-audiotest" "$ROOT/global/harness/linux/gkiw-audiotest.c" -lm
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-vcm" "$ROOT/global/harness/linux/gkiw-vcm.c"
+"$CC" -static -O2 -o "$TMP/root/bin/gkiw-bt" "$ROOT/global/harness/linux/gkiw-bt.c"
 # Optional out-of-tree modules: build the gki_world modules against KERNEL_DIR
 # and install the .ko files for the boot hook (or insmod) to load.
 if [ -n "${KERNEL_DIR:-}" ]; then
