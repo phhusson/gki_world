@@ -149,8 +149,12 @@ The S6SY761 touchscreen is also up on `i2c-0` (`0x48`).  The main PMIC
 `tsp_avdd` on LDO27M at 3.0 V, both enabled.  The driver registers
 `/dev/input/event0` as `s6sy761`.
 
-The display PMIC answers at `i2c-2` (`0x60`).  Both CS35L40 amplifiers still
-NAK at `0x40`/`0x41` until their reset lines and rails are brought up.
+The S2DOS05 display PMIC binds at `i2c-2` (`0x60`) and registers the panel
+rails `panel_vddr` (1.6 V), `panel_vdd3` (1.8 V) and `panel_vci` (3.0 V).
+They stay disabled until the panel/DSI driver claims them.
+
+Both CS35L40 amplifiers still NAK at `0x40`/`0x41` until their reset lines and
+rails are brought up.
 
 ## Still missing
 

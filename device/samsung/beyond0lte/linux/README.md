@@ -108,7 +108,20 @@ i2c-0 scan 0x40-0x50: 0x48
 ```
 
 The two CS35L40 amplifiers still NAK at `0x40`/`0x41`; they need their reset
-lines and rails.  The S2DOS05 display PMIC answers at `0x60`.
+lines and rails.
+
+The S2DOS05 display PMIC binds at `0x60` on `i2c-2` and registers its three
+panel rails:
+
+```text
+panel_vddr   1.6 V   (buck)
+panel_vdd3   1.8 V   (ldo1)
+panel_vci    3.0 V   (ldo4)
+```
+
+They currently report `disabled`: `regulator-boot-on` only records the boot
+state, and the panel/DSI driver will enable them when it takes over the
+regulators.
 
 ## USB ACM shell and watchdog leash
 
