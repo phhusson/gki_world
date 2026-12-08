@@ -105,16 +105,22 @@ series, the board DTS, the working command line and the host commands.
 Working command line:
 
 ```text
-console=tty0 earlycon keep_bootcon maxcpus=1 nokaslr clk_ignore_unused
+console=tty0 earlycon keep_bootcon nokaslr clk_ignore_unused
 ```
 
-`clk_ignore_unused` avoids the `clk_disable_unused` initcall hang, and
-`maxcpus=1` avoids the secondary-CPU bring-up that stops in `edac_init`.
-Proof from the shell:
+`clk_ignore_unused` avoids the `clk_disable_unused` initcall hang.  All eight
+cores now come up; the board tree must describe the two DRAM banks above 4 GiB
+and reserve the EL2 firmware window at the top of the last bank.  With only
+the low 2 GiB, the SMP kernel crashes in the SLUB/page allocator before
+userspace.  Proof from the shell:
 
 ```text
 ~ # uname -a
 Linux (none) 7.2.0-gabddec696bc3-dirty #1 SMP PREEMPT aarch64 Linux
+~ # nproc
+8
+~ # cat /sys/devices/system/cpu/online
+0-7
 ~ # ls /sys/class/udc
 10c00000.usb
 ```
@@ -127,7 +133,6 @@ reload; measured 75 s to fastboot at `04e8:6602`.
 - No panel, touch, PMIC, modem or high-DRAM-bank support in the second stage.
 - No mainline Linux watchdog driver for the Exynos9820; userspace owns the
   timer via `/dev/mem` for now.
-- SMP bring-up still stops in `edac_init`; `maxcpus=1` is the workaround.
 - The `clk_disable_unused` hang still needs a real fix instead of the
   `clk_ignore_unused` workaround.
 

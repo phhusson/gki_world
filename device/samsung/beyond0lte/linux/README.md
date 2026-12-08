@@ -20,18 +20,44 @@ Panel, touch, audio, UFS and modem are still left to later work.
 ## Boot arguments
 
 ```text
-console=tty0 earlycon keep_bootcon maxcpus=1 nokaslr clk_ignore_unused
+console=tty0 earlycon keep_bootcon nokaslr clk_ignore_unused
 ```
 
 - `clk_ignore_unused`: without it, the late `clk_disable_unused` initcall
   wedges the board on this clock tree.
-- `maxcpus=1`: bringing secondary CPUs up is still broken; without it the
-  boot stops in `edac_init` and never reaches userspace.
 - `console=tty0` + `simpledrm`: S-Boot leaves the panel scanout running, so the
   boot console is the simple framebuffer at `0xca000000` (1080x2280, BGRX).
 
 The boot image is header v2, base `0x80000000`, kernel `0x80200000`, ramdisk
 `0x88000000`, DTB `0x89000000`, tags `0x80000100`.
+
+## Memory and SMP
+
+The S10e has 6 GiB, and all three DRAM windows must be in the board tree:
+the two low windows and the two banks above 4 GiB (`0x8_80000000` and
+`0x9_00000000`).  The top 30 MiB of the last bank is the EL2 firmware window
+and must stay reserved with `no-map`.
+
+Describing only the low 2 GiB still boots, but the page allocator then puts
+its node and per-CPU data in a region that does not survive; the SMP kernel
+crashes in the SLUB/page allocator (`__rmqueue_pcplist`) before userspace.
+With the full map and the EL2 reservation, all eight cores come up:
+
+```text
+~ # nproc
+8
+~ # cat /sys/devices/system/cpu/online
+0-7
+~ # grep MemTotal /proc/meminfo
+MemTotal:        5585732 kB
+~ # dmesg | grep -E "smp:|SMP:"
+smp: Brought up 1 node, 8 CPUs
+SMP: Total of 8 processors activated.
+```
+
+The port's original SMP failure was different: the second stage loaded the
+kernel image above 4 GiB, and the firmware wedged on `CPU_ON`.  This loader
+loads the image at `0x80200000`, so that failure does not occur here.
 
 ## USB ACM shell and watchdog leash
 
@@ -75,19 +101,22 @@ alias faults with `SIGBUS`.  Only the watchdog page is mapped.
 
 ## Verified
 
-With the heartbeat running, the phone stayed up for several minutes at the
-shell and answered commands:
+With the heartbeat running, the phone stayed up at the shell and answered
+commands:
 
 ```text
 ~ # uname -a
 Linux (none) 7.2.0-gabddec696bc3-dirty #1 SMP PREEMPT aarch64 Linux
+~ # nproc
+8
 ~ # ls /sys/class/udc
 10c00000.usb
 ~ # dmesg | grep gkiw
-[    2.330531] gkiw-wdt: mmio watchdog at 0x10050000, count 47607
-[    2.330738] gkiw-wdt: 60s timeout, heartbeat on /dev/ttyGS1
-[    3.332044] gkiw-wdt: host heartbeat started
+[    2.123574] gkiw-wdt: host heartbeat started
+[   11.159355] gkiw-wdt: 17 heartbeats, beating
 ```
+
+Eight busy loops for 15 s kept `online = 0-7`, with no Oops or panic.
 
 Killing `gkiw-heartbeat` resets the board after the 60 s watchdog plus the
 S-Boot/U-Boot reload; measured 75 s from the last heartbeat to fastboot
@@ -101,8 +130,6 @@ the board comes back to fastboot without a key press.
   can be delayed by ~20 s; the 60 s watchdog leaves enough room.
 - `reboot -f` from Linux does not reset this board; stop the heartbeat (or let
   a crash stop the petting) to return to the loader.
-- `maxcpus=1` is a workaround, not a fix.  The SMP failure needs its own
-  investigation.
 - `clk_disable_unused` and the late clock cleanup still need a real fix; the
   command line only bypasses them.
 - The marker instrumentation used to debug early boot is not part of this

@@ -35,12 +35,23 @@
 		reg = <0x0 0xe1900000 0x1e700000>;
 	};
 
+	/* The two banks above 4 GiB; the S10e SM-G970F has 6 GiB. */
+	memory@880000000 {
+		device_type = "memory";
+		reg = <0x8 0x80000000 0x80000000>;
+	};
+
+	memory@900000000 {
+		device_type = "memory";
+		reg = <0x9 0x00000000 0x80000000>;
+	};
+
 	chosen {
 		#address-cells = <2>;
 		#size-cells = <1>;
 		ranges;
 		stdout-path = &serial0;
-		bootargs = "console=tty0 earlycon keep_bootcon maxcpus=1 nokaslr clk_ignore_unused";
+		bootargs = "console=tty0 earlycon keep_bootcon nokaslr clk_ignore_unused";
 
 		framebuffer0: framebuffer@ca000000 {
 			compatible = "simple-framebuffer";
@@ -117,6 +128,12 @@
 
 		gkiw_log@fdb10000 {
 			reg = <0x0 0xfdb10000 0x20000>;
+			no-map;
+		};
+
+		/* EL2 firmware sits at the top of the last S10e DRAM bank. */
+		el2_earlymem@97e200000 {
+			reg = <0x9 0x7e200000 0x1e00000>;
 			no-map;
 		};
 	};
