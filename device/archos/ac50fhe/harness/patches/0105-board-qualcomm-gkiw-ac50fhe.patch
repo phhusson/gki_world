@@ -189,7 +189,7 @@ new file mode 100644
 index 0000000000..9be7624a7a
 --- /dev/null
 +++ b/board/qualcomm/gkiw-msm8909/gkiw-msm8909.c
-@@ -0,0 +1,441 @@
+@@ -0,0 +1,451 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * gki_world development second stage for the Archos 50f Helium (MSM8909).
@@ -362,6 +362,16 @@ index 0000000000..9be7624a7a
 +
 +int board_init(void)
 +{
++	void __iomem *gcc = (void __iomem *)QCOM_GCC_BASE;
++
++	/*
++	 * LK may have gated SDCC1 after loading the boot image, and the eMMC
++	 * probe hangs on the gated block.  Enable its AHB/apps gates before
++	 * the DM scan.
++	 */
++	setbits_le32(gcc + 0x42018, BIT(0));
++	setbits_le32(gcc + 0x4201c, BIT(0));
++
 +	return 0;
 +}
 +
