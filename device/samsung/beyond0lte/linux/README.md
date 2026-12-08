@@ -128,19 +128,27 @@ regulators.
 The S10e panel is the **S6E3FA7** (`AMS559NK06`); mainline already has
 `panel-samsung-s6e3fa7.c`.  The Exynos9820 DECON/DSIM source and DT nodes are
 present in the port, but the port's own notes say the image does not start on
-hardware, and this board reproduces that:
+hardware, and this board reproduces that in several layers:
 
-- with `&decon0`, `&dsim0` and the panel enabled, `exynos-dsi` gets past its
-  regulator setup, then the kernel hard-locks CPU0 before userspace;
-- pstore shows `watchdog: CPU7: Watchdog detected hard LOCKUP on cpu 0`;
-- adding `samsung,pll-clock-frequency` fixed the earlier `-ENOENT` in
-  `samsung_dsim_parse_dt`, but not the lockup.
+- `samsung,pll-clock-frequency` is needed in `&dsim0`, otherwise
+  `samsung_dsim_parse_dt()` fails with `-ENOENT` on the missing `sclk_mipi`
+  clock.
+- With `CONFIG_EXYNOS_IOMMU` off, the `iommus` property on `&decon0` makes the
+  DECON device defer forever.  Deleting the property lets DECON probe and bind.
+- The master DRM bind then hangs in `drm_vblank_init()` creating the vblank
+  kthread worker (`kthread_run_worker()`/`sched_set_fifo()`); skipping the
+  worker lets it reach `drm_dev_register()`.
+- `drm_dev_register()` then hangs after its start, and the panel DSI
+  `device_add()` separately hangs at `bus_probe` before the panel driver's
+  probe is called.  Both look like device-core/device-link/PM reentrancy
+  problems, not the S6E3FA7 driver itself.
 
 The working display remains S-Boot's `simple-framebuffer` via simpledrm, and
 the S2DOS05 regulators are described and registered.  The port's
 `exynos9820-dsim-lcd` driver (`CONFIG_LCD_EXYNOS9820_DSIM`) is the documented
 workaround for display on/off over the bootloader's DSIM link; the full
-DECON/DSIM KMS path needs the separate hardware bring-up the port describes.
+DECON/DSIM KMS path needs a dedicated device-core/PM bring-up on top of the
+panel and controller work.
 
 ## USB ACM shell and watchdog leash
 

@@ -156,11 +156,14 @@ They stay disabled until the panel/DSI driver claims them.
 Both CS35L40 amplifiers still NAK at `0x40`/`0x41` until their reset lines and
 rails are brought up.
 
-The S6E3FA7 panel/DSI path is also blocked: the port's DECON/DSIM source is
-not hardware-tested, and enabling `&decon0`/`&dsim0` plus the panel on this
-S10e hard-locks CPU0 after `exynos-dsi` probes.  The console remains the
-S-Boot `simple-framebuffer` through simpledrm; the S2DOS05 rails are
-registered.
+The S6E3FA7 panel/DSI path is also blocked.  The port's DECON/DSIM source is
+not hardware-tested; on this S10e the debug bring-up found: `samsung,pll-clock-
+frequency` is required in `&dsim0`; with `CONFIG_EXYNOS_IOMMU` off the DECON
+`iommus` property defers the probe (remove it); the DRM master bind then hangs
+in `drm_vblank_init()`'s kthread worker, and with that skipped it hangs in
+`drm_dev_register()`, while the panel DSI `device_add()` hangs at `bus_probe`.
+The console remains the S-Boot `simple-framebuffer` through simpledrm; the
+S2DOS05 rails are registered.
 
 ## Still missing
 
