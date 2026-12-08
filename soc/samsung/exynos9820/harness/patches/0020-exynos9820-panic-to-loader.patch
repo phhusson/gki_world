@@ -1,0 +1,62 @@
+--- a/board/samsung/exynos-mobile/exynos-mobile.c
++++ b/board/samsung/exynos-mobile/exynos-mobile.c
+@@ -1159,27 +1159,20 @@
+  * middle.  A received fastboot command restarts the idle timer, so a working
+  * session is never interrupted mid-debug.
+  *
+- * A panic or a hang still asks S-Boot for download mode after a pause long
+- * enough to read the message off the panel.  That is deliberate: a build
+- * whose USB or storage is broken would otherwise reboot into itself forever,
+- * and download mode is the state the host can flash from.
++ * A panic or a hang resets back into this loader after a pause long enough to
++ * read the message off the panel.  Download mode is no longer the automatic
++ * answer: a missing FDT or a driver that refuses to probe should land in
++ * fastboot again, where the next image can be flashed without a cable dance.
++ * The hardware key combo remains the way to Odin if the loader itself is so
++ * broken that it cannot get back here.
+  */
+ #define EXYNOS_BOOT_MODE_REG		0x1586080c
+-#define EXYNOS_BOOT_MODE_DOWNLOAD	0x12345671
+ #define EXYNOS_BOOT_TIMEOUT_MS		120000
+ #define EXYNOS_IDLE_TIMEOUT_MS		120000
+ #define EXYNOS_DLMODE_SHOW_MS		20000
+ 
+ 
+ 
+-static void exynos_download_mode(void)
+-{
+-	printf("gkiw: asking S-Boot for download mode\n");
+-	writel(EXYNOS_BOOT_MODE_DOWNLOAD,
+-	       (void __iomem *)EXYNOS_BOOT_MODE_REG);
+-	do_reset(NULL, 0, 0, NULL);
+-}
+-
+ /*
+  * A normal reset, back into this loader.  The boot-mode word is cleared
+  * first: leaving a download-mode request set would take the reset to Odin.
+@@ -1221,10 +1214,10 @@
+ 	if (!(gd->flags & GD_FLG_RELOC))
+ 		return;
+ 
+-	printf("gkiw: reboot to download mode in %d s\n",
++	printf("gkiw: rebooting to the loader in %d s\n",
+ 	       EXYNOS_DLMODE_SHOW_MS / 1000);
+ 	mdelay(EXYNOS_DLMODE_SHOW_MS);
+-	exynos_download_mode();
++	exynos_reboot_loader();
+ }
+ 
+ #if defined(CONFIG_VIDEO_FONT_16X32)
+@@ -1376,10 +1369,10 @@
+ 	flush_dcache_range((ulong)base, (ulong)base + (u64)stride * height);
+ 	exynos_decon_trigger(fdt);
+ 
+-	printf("gkiw: reboot to download mode in %d s\n",
++	printf("gkiw: rebooting to the loader in %d s\n",
+ 	       EXYNOS_DLMODE_SHOW_MS / 1000);
+ 	mdelay(EXYNOS_DLMODE_SHOW_MS);
+-	exynos_download_mode();
++	exynos_reboot_loader();
+ }
+ #endif
+ 

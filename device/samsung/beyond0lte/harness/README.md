@@ -111,10 +111,9 @@ The loader now boots on hardware and gives evidence without a UART.
   `SYS_CONSOLE_IS_IN_ENV` takes the "scan the stdio list" `console_init_r()`
   path, whose `console_devices_set()` writes through the never-allocated
   `console_devices[file]` pointer.
-- Idle watchdog: no fastboot command for 120 s clears the boot-mode word and
-  resets normally, so S-Boot reloads the loader and fastboot returns.  Panics
-  and hangs still write `0x12345671` and return to Odin after a 20 s pause,
-  which keeps a loader whose USB is broken flashable.
+- Idle and panic recovery: no fastboot command for 120 s, or a panic/hang,
+  clears the boot-mode word and resets normally, so the loader comes back on
+  its own.  Odin is only the hardware key combo now.
 - Kernel boot watchdog: the Exynos9 hardware WDT at `0x10050000` is armed for
   60 s by `fastboot_preboot()` before a kernel boot.  If the kernel (or
   `bootm`) hangs, the SoC resets and S-Boot reloads this loader; measured at
