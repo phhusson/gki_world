@@ -144,9 +144,13 @@ The fuel gauge reports live `VOLTAGE_NOW=4327500` and `CURRENT_NOW=-8125`;
 the charger reports `ONLINE=1 STATUS=Full`.  The S10e board tree uses the
 vendor's 3000 mAh / 4.35 V cell values.
 
-The display PMIC answers at `i2c-2` (`0x60`).  The touchscreen bus currently
-times out and both CS35L40 amplifiers NAK until their PMIC rails/reset lines
-are brought up.
+The S6SY761 touchscreen is also up on `i2c-0` (`0x48`).  The main PMIC
+(S2MPS19 behind ACPM) provides its rails: `tsp_io` on LDO19M at 1.8 V and
+`tsp_avdd` on LDO27M at 3.0 V, both enabled.  The driver registers
+`/dev/input/event0` as `s6sy761`.
+
+The display PMIC answers at `i2c-2` (`0x60`).  Both CS35L40 amplifiers still
+NAK at `0x40`/`0x41` until their reset lines and rails are brought up.
 
 ## Still missing
 

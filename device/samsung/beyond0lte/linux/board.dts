@@ -295,3 +295,64 @@
 		interrupts = <0>;
 	};
 };
+
+/*
+ * The main PMIC is behind the ACPM firmware, not on an I2C bus.  Only the
+ * two touchscreen rails are described here: LDO19M is 1.8 V tsp_io and
+ * LDO27M is 3.0 V tsp_avdd, matching the vendor S10e tree.
+ */
+&pinctrl_alive {
+	main_pmic_irq: main-pmic-irq-pins {
+		samsung,pins = "gpa0-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
+	};
+
+	ts_int: ts-int-pins {
+		samsung,pins = "gpa1-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+};
+
+&acpm_ipc {
+	pmic-1 {
+		compatible = "samsung,s2mps19-pmic";
+		interrupts-extended = <&gpa0 1 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&main_pmic_irq>;
+		wakeup-source;
+
+		regulators {
+			ldo19m: LDO19M {
+				regulator-name = "tsp_io";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-boot-on;
+			};
+
+			ldo27m: LDO27M {
+				regulator-name = "tsp_avdd";
+				regulator-min-microvolt = <3000000>;
+				regulator-max-microvolt = <3000000>;
+				regulator-boot-on;
+			};
+		};
+	};
+};
+
+&hsi2c10 {
+	status = "okay";
+
+	touchscreen@48 {
+		compatible = "samsung,s6sy761";
+		reg = <0x48>;
+		avdd-supply = <&ldo27m>;
+		vdd-supply = <&ldo19m>;
+		interrupts-extended = <&gpa1 0 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-0 = <&ts_int>;
+		pinctrl-names = "default";
+	};
+};

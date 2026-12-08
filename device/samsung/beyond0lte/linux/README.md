@@ -91,9 +91,24 @@ The MAX77705 is up and gives live battery data:
   CONSTANT_CHARGE_CURRENT=2250000
 ```
 
-The touchscreen bus currently times out, and both amplifier addresses NAK:
-those parts need their PMIC rails/reset lines, which is the next step.  The
-display PMIC answers at `0x60`.
+The touchscreen is up.  The main PMIC is an S2MPS19 behind ACPM, not on an
+I2C bus; the board tree describes only its two touch rails:
+
+```text
+tsp_io    = LDO19M  1.8 V   enabled
+tsp_avdd  = LDO27M  3.0 V   enabled
+```
+
+With those rails on, `0x48` answers on `i2c-0` and the driver registers an
+input device:
+
+```text
+input: s6sy761 as /devices/.../i2c-0/0-0048/input/input0
+i2c-0 scan 0x40-0x50: 0x48
+```
+
+The two CS35L40 amplifiers still NAK at `0x40`/`0x41`; they need their reset
+lines and rails.  The S2DOS05 display PMIC answers at `0x60`.
 
 ## USB ACM shell and watchdog leash
 
