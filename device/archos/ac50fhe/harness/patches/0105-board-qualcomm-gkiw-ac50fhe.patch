@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000000..0617408797
 --- /dev/null
 +++ b/arch/arm/dts/msm8909-archos-ac50fhe.dts
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,172 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * U-Boot dev second stage for the Archos 50f Helium (AC50FHE, MSM8909).
@@ -76,6 +76,17 @@ index 0000000000..0617408797
 +		#clock-cells = <0>;
 +		clock-frequency = <32768>;
 +	};
++	sdcc1_apps_clk: sdcc1-apps-clk {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <200000000>;
++	};
++
++	sdcc1_ahb_clk: sdcc1-ahb-clk {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <100000000>;
++	};
 +
 +	soc {
 +		compatible = "simple-bus";
@@ -99,6 +110,19 @@ index 0000000000..0617408797
 +			/* LK programs the UART for 7.3728 MHz / 115200. */
 +			clock-frequency = <7372800>;
 +			bootph-all;
++			status = "okay";
++		};
++
++		sdhci@7824900 {
++			compatible = "qcom,sdhci-msm-v4";
++			reg = <0x07824900 0x11c>, <0x07824000 0x800>;
++			reg-names = "hc_mem", "core_mem";
++			clocks = <&sdcc1_apps_clk>, <&sdcc1_ahb_clk>;
++			clock-names = "core", "iface";
++			bus-width = <8>;
++			non-removable;
++			mmc-ddr-1_8v;
++			max-frequency = <52000000>;
 +			status = "okay";
 +		};
 +
@@ -165,7 +189,7 @@ new file mode 100644
 index 0000000000..9be7624a7a
 --- /dev/null
 +++ b/board/qualcomm/gkiw-msm8909/gkiw-msm8909.c
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,441 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * gki_world development second stage for the Archos 50f Helium (MSM8909).
@@ -425,12 +449,16 @@ index 0000000000..9be7624a7a
 +	printf("gkiw: DRAM %d bank(s), %#llx..%#llx\n", j,
 +	       (u64)gkiw_ddr_banks[0].start, (u64)ram_end);
 +
++	gd->ram_base = GKIW_DRAM_BASE;
++	gd->ram_size = GKIW_PSTORE_ADDR - GKIW_DRAM_BASE;
 +	return 0;
 +
 +fallback:
 +	gkiw_ddr_banks[0].start = GKIW_DRAM_BASE;
 +	gkiw_ddr_banks[0].size = GKIW_PSTORE_ADDR - GKIW_DRAM_BASE;
 +	gkiw_ddr_banks_count = 1;
++	gd->ram_base = GKIW_DRAM_BASE;
++	gd->ram_size = GKIW_PSTORE_ADDR - GKIW_DRAM_BASE;
 +	return 0;
 +}
 +
@@ -608,7 +636,7 @@ new file mode 100644
 index 0000000000..e0a1b9ced9
 --- /dev/null
 +++ b/board/qualcomm/gkiw-msm8909/gkiw-msm8909.env
-@@ -0,0 +1,10 @@
+@@ -0,0 +1,12 @@
 +stdin=serial
 +stdout=serial
 +stderr=serial
@@ -619,6 +647,8 @@ index 0000000000..e0a1b9ced9
 +
 +fastbootcmd=echo "Fastboot Mode"; fastboot usb 0
 +serial#=ac50fhe
++board=ac50fhe
++platform=msm8909
 diff --git a/configs/gkiw-msm8909_defconfig b/configs/gkiw-msm8909_defconfig
 new file mode 100644
 index 0000000000..46666dc3e3
