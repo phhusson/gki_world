@@ -286,18 +286,45 @@ global/harness/2ndstage/host/gkiw-fastboot pstore \
 `fastboot reboot-bootloader` does not reach this LK build; use the hardware key
 combo to get back to stock fastboot.
 
+### Flashing the boot partition without LK
+
+The standard `fastboot flash` backend is not built (see below), but the eMMC
+works from U-Boot, so the `boot` partition can be written with `mmc write`.
+`fastboot boot` is used only to download the image into the fastboot buffer at
+`0x90000000`; it overwrites the first four bytes of the buffer (the `ANDROID!`
+magic) with `0x81e00000`, so restore them before writing. MMC state is lost
+when the download attempt resets the board, so re-run `gkiw_mmc_init` after it.
+
+```sh
+# The boot partition starts at LBA 0x60c60 (32 MiB, from the stock GPT).
+BLOCKS=$(( (IMAGE_SIZE + 511) / 512 ))   # e.g. 836 for a 428032-byte image
+
+global/harness/2ndstage/host/gkiw-fastboot boot new.img   # download only
+fastboot oem uboot-cmd:gkiw_mmc_init
+fastboot oem uboot-cmd:mw 0x90000000 0x52444e41           # "ANDR"
+fastboot oem uboot-cmd:mmc write 0x90000000 0x60c60 $BLOCKS
+fastboot reboot
+```
+
 ## Status / unverified
 
 - Booting a Linux image through U-Boot's fastboot works and reports the full
   2 GiB (`Memory: 1878752K/2097148K available`). The ramdisk/FDT LMB
   allocation only works because `gd->ram_size` stays at 496 MiB; setting it
   to the full 2 GiB overflows `low + mapsize` on 32-bit and breaks the boot.
-- eMMC / `fastboot flash` is a work in progress and is **disabled by default**
-  in `gkiw-msm8909.config`. Enabling the MMC/SDHCI block makes U-Boot stop
-  enumerating even with the SDHCI node disabled at boot and no boot-time GCC
-  gate writes; the `gkiw_mmc_init` OEM command and the deferred probe are
-  already in place (patch `0110-gkiw-emmc-defer.patch`). Next step is a config
-  bisect (`CONFIG_MMC_SDHCI_MSM=y` alone, then add the fastboot-flash block).
+- eMMC works. The SDHCI node is disabled at boot and brought up with
+  `fastboot oem uboot-cmd:gkiw_mmc_init`, which programs the SDCC1 clocks/gates
+  and binds/probes the controller. On hardware it reports `HBG4a2`, 29.1 GiB,
+  8-bit DDR52 at 52 MHz. Two driver issues had to be fixed (patch
+  `0110-gkiw-emmc-defer.patch`): bind by compatible via `lists_bind_fdt()` so
+  `dev_get_driver_data()` carries `msm_sdhc_variant_info` (the by-name bind
+  passed NULL), and treat a fixed-clock `clk_set_rate()` `-ENOSYS` as "keep the
+  rate" instead of failing the probe.
+- The standard `fastboot flash` backend (`CONFIG_FASTBOOT_FLASH(_MMC)` plus the
+  partition/sparse layer) is **not enabled**: it makes U-Boot stop enumerating
+  before the console, and this reproduces even with the SDHCI node disabled and
+  at the same image size as a working build. Until that is diagnosed, write the
+  boot partition with `mmc write` (see below).
 - The watchdog is not re-armed yet for a Linux payload beyond the existing
   `fastboot_preboot()` hook.
 - No display support.

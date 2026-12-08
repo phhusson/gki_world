@@ -32,7 +32,7 @@ diff --git a/board/qualcomm/gkiw-msm8909/gkiw-msm8909.c b/board/qualcomm/gkiw-ms
  #include <vsprintf.h>
  
  DECLARE_GLOBAL_DATA_PTR;
-@@ -170,18 +175,90 @@
+@@ -170,18 +175,95 @@
  	return 0;
  }
  
@@ -106,8 +106,13 @@ diff --git a/board/qualcomm/gkiw-msm8909/gkiw-msm8909.c b/board/qualcomm/gkiw-ms
 +		return CMD_RET_FAILURE;
 +	}
 +
-+	ret = device_bind_driver_to_node(gd->dm_root, "msm_sdc",
-+					 "sdhci@7824900", node, &dev);
++	/*
++	 * Match by compatible (not by driver name): the SDHCI driver's
++	 * of_match carries the msm_sdhc_variant_info in driver_data, and
++	 * device_bind_driver_to_node() would pass driver_data = 0, making
++	 * dev_get_driver_data() return NULL inside of_to_plat/probe.
++	 */
++	ret = lists_bind_fdt(gd->dm_root, node, &dev, NULL, false);
 +	if (ret && ret != -EEXIST) {
 +		printf("gkiw: SDHCI bind failed: %d\n", ret);
 +		return CMD_RET_FAILURE;
@@ -131,7 +136,7 @@ diff --git a/board/qualcomm/gkiw-msm8909/gkiw-msm8909.c b/board/qualcomm/gkiw-ms
  	return 0;
  }
  
-@@ -269,6 +346,12 @@
+@@ -269,6 +351,12 @@
  	printf("gkiw: DRAM %d bank(s), %#llx..%#llx\n", j,
  	       (u64)gkiw_ddr_banks[0].start, (u64)ram_end);
  
@@ -147,7 +152,33 @@ diff --git a/board/qualcomm/gkiw-msm8909/gkiw-msm8909.c b/board/qualcomm/gkiw-ms
 diff --git a/drivers/mmc/msm_sdhci.c b/drivers/mmc/msm_sdhci.c
 --- a/drivers/mmc/msm_sdhci.c
 +++ b/drivers/mmc/msm_sdhci.c
-@@ -176,6 +176,11 @@
+@@ -108,9 +108,23 @@
+ 
+ 	/* The clock is already enabled by the clk_bulk above */
+ 	clk_rate = clk_set_rate(&prv->clks.clks[i], clk_rate);
++	/*
++	 * A fixed-clock provider cannot change its rate.  gkiw_sdcc_clock_init()
++	 * has already programmed the real SDCC1 clock, so fall back to the
++	 * provider's fixed rate instead of failing the probe.
++	 */
++	if (IS_ERR((void *)clk_rate)) {
++		if (PTR_ERR((void *)clk_rate) == -ENOSYS)
++			clk_rate = clk_get_rate(&prv->clks.clks[i]);
++		else {
++			log_warning("Couldn't set MMC core clock rate: %dE\n",
++				    (int)PTR_ERR((void *)clk_rate));
++			return -EINVAL;
++		}
++	}
+ 	/* If we get a rate of 0 then something has probably gone wrong. */
+-	if (clk_rate == 0 || IS_ERR((void *)clk_rate)) {
+-		log_warning("Couldn't set MMC core clock rate: %dE\n", clk_rate ? (int)PTR_ERR((void *)clk_rate) : 0);
++	if (clk_rate == 0) {
++		log_warning("Couldn't set MMC core clock rate: 0\n");
+ 		return -EINVAL;
+ 	}
+ 
+@@ -176,6 +190,11 @@
  	.config_dll = &msm_sdhci_config_dll,
  	.set_control_reg = &sdhci_set_control_reg,
  };
@@ -159,13 +190,24 @@ diff --git a/drivers/mmc/msm_sdhci.c b/drivers/mmc/msm_sdhci.c
  
  static int msm_sdc_probe(struct udevice *dev)
  {
-@@ -189,6 +194,9 @@
- 	struct blk_desc *bdesc;
+@@ -190,6 +209,10 @@
  	u32 caps;
  	int ret;
-+
-+	if (!gkiw_mmc_ready())
-+		return -ENODEV;
  
++	if (!gkiw_mmc_ready()) {
++		return -ENODEV;
++	}
++
  	ret = reset_get_by_index(dev, 0, &bcr_rst);
  	if (!ret) {
+ 		reset_assert(&bcr_rst);
+@@ -266,7 +289,8 @@
+ 	host->mmc->priv = &prv->host;
+ 	upriv->mmc = host->mmc;
+ 
+-	return sdhci_probe(dev);
++	ret = sdhci_probe(dev);
++	return ret;
+ }
+ 
+ static int msm_sdc_remove(struct udevice *dev)
