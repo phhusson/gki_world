@@ -115,6 +115,10 @@ The loader now boots on hardware and gives evidence without a UART.
   resets normally, so S-Boot reloads the loader and fastboot returns.  Panics
   and hangs still write `0x12345671` and return to Odin after a 20 s pause,
   which keeps a loader whose USB is broken flashable.
+- Kernel boot watchdog: the Exynos9 hardware WDT at `0x10050000` is armed for
+  60 s by `fastboot_preboot()` before a kernel boot.  If the kernel (or
+  `bootm`) hangs, the SoC resets and S-Boot reloads this loader; measured at
+  60 s with no cable or key interaction.
 - MAX77705 MUIC I2C: the Type-C/charger chip is on the CMGP3 USI block
   (`0x15d60000`, MUIC half at 7-bit `0x25`).  A small polled driver using the
   vendor register map reads and writes it; `USB path to AP ok` means the

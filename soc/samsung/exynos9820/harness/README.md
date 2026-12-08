@@ -250,6 +250,27 @@ Observed on the S10e: `SAMSUNG KLUDG4U1EA-B0C1`, 119.1 GB, 4096-byte blocks,
 link `gear=[3, 3], lane[2, 2]`, FAST mode both ways, and
 `fastboot flash boot boot.img` reports `Writing 'boot' OKAY`.
 
+### Watchdog
+
+The cluster-0 WDT at `0x10050000` (`samsung,exynos9-v1-wdt`) is driven by a
+small DM driver in `0019`.  Two details matter on this SoC:
+
+- The node's `reg` must carry the SoC tree's two address cells:
+  `<0x0 0x10050000 0x100>`, not `<0x10050000 0x100>`.  The latter makes the
+  driver compute a base of `0x10050000_00000100` and abort on the first WTCON
+  write (ESR `0x96000044`, FAR the shifted address).
+- The reset output is gated by the PMU: `CLUSTER0_NONCPU_INT_EN` (PMU offset
+  `0x1244`) bit 2 has to be set.  The driver does that before starting the
+  counter.
+
+Autostart is off: the WDT is armed only by `fastboot_preboot()` before a
+kernel boot, at 60 s.  The fastboot loop therefore has no hardware watchdog,
+so an idle host never resets the loader.  Once a kernel is started, a hang
+(the kernel or `bootm`) resets the SoC and S-Boot reloads this loader.
+
+Measured: a hanging vendor-kernel boot returns to fastboot in 60 s with no
+cable or key interaction.
+
 ## Blocked and unverified
 
 - **No hardware run.**  UART output, USB enumeration, fastboot and pstore have
