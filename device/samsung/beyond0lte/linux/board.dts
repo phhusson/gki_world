@@ -258,10 +258,12 @@
 
 /*
  * Camera I2C: the front sensor (S5K3J1, address 0x10) answers on the PERIC1
- * camera I2C block hsi2c3 at 0x10890000.  There is no mainline FIMC-IS/CSIS
- * stack, so this only brings the bus and the sensor's clock/reset up for a
- * sensor-ID probe.  The MCLK pin (gpc1-5) is muxed by the I2C node's pinctrl;
- * the CIS clock itself is already gated on by the CMU driver.
+ * camera I2C block hsi2c2 at 0x10880000 (vendor hsi2c2, pins gpc0-4/5).  The
+ * vendor tree puts the S5K3J1 node under this bus, while hsi2c3 is a rear
+ * camera bus.  There is no mainline FIMC-IS/CSIS stack, so this only brings
+ * the bus and the sensor's clock/reset up for a sensor-ID probe.  The MCLK
+ * pin (gpc1-5) is muxed by the I2C node's pinctrl; the ID probe works with
+ * that in place and does not need a mainline CIS clock driver.
  */
 &soc {
 	usi10_i2c: usi@109200c0 {
@@ -272,10 +274,17 @@
 		#address-cells = <1>;
 		#size-cells = <1>;
 
-		clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI10_I2C_PCLK>,
-			 <&cmu_peric1 CLK_GOUT_PERIC1_USI10_I2C_IPCLK>;
+		/*
+		 * USI10 is a full USI block (the vendor has both a usi_10
+		 * and a usi_10_i2c alias), unlike the I2C-only blocks.  The
+		 * vendor drives hsi2c24 from the USI core clocks, and the
+		 * working touchscreen bus (full USI usi3) selects I2C through
+		 * the primary usi_N register rather than the usi_N_i2c one.
+		 */
+		clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI10_USI_PCLK>,
+			 <&cmu_peric1 CLK_GOUT_PERIC1_USI10_USI_IPCLK>;
 		clock-names = "pclk", "ipclk";
-		samsung,sysreg = <&sysreg_peric1 0x103c>;
+		samsung,sysreg = <&sysreg_peric1 0x1038>;
 		samsung,mode = <USI_V2_I2C>;
 		samsung,clkreq-on;
 		status = "okay";
@@ -289,46 +298,46 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 
-			clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI10_I2C_IPCLK>,
-				 <&cmu_peric1 CLK_GOUT_PERIC1_USI10_I2C_PCLK>;
+			clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI10_USI_IPCLK>,
+				 <&cmu_peric1 CLK_GOUT_PERIC1_USI10_USI_PCLK>;
 			clock-names = "hsi2c", "hsi2c_pclk";
 			pinctrl-0 = <&hsi2c24_bus>;
 			pinctrl-names = "default";
-			clock-frequency = <400000>;
+			clock-frequency = <100000>;
 			status = "okay";
 		};
 	};
 
-	usi_i2c_cam3: usi@108900c0 {
+	usi_i2c_cam2: usi@108800c0 {
 		compatible = "samsung,exynos9820-usi",
 			     "samsung,exynos850-usi";
-		reg = <0x108900c0 0x20>;
+		reg = <0x108800c0 0x20>;
 		ranges;
 		#address-cells = <1>;
 		#size-cells = <1>;
 
-		clocks = <&cmu_peric1 CLK_GOUT_PERIC1_I2C_CAM3_IPCLK>,
-			 <&cmu_peric1 CLK_GOUT_PERIC1_I2C_CAM3_PCLK>;
+		clocks = <&cmu_peric1 CLK_GOUT_PERIC1_I2C_CAM2_PCLK>,
+			 <&cmu_peric1 CLK_GOUT_PERIC1_I2C_CAM2_IPCLK>;
 		clock-names = "pclk", "ipclk";
-		samsung,sysreg = <&sysreg_peric1 0x1014>;
+		samsung,sysreg = <&sysreg_peric1 0x1010>;
 		samsung,mode = <USI_V2_I2C>;
 		samsung,clkreq-on;
 		status = "okay";
 
-		hsi2c3: i2c@10890000 {
+		hsi2c_cam2: i2c@10880000 {
 			compatible = "samsung,exynos9820-hsi2c",
 				     "samsung,exynosautov9-hsi2c";
-			reg = <0x10890000 0xc0>;
-			interrupts = <GIC_SPI 413 IRQ_TYPE_LEVEL_HIGH>;
+			reg = <0x10880000 0xc0>;
+			interrupts = <GIC_SPI 412 IRQ_TYPE_LEVEL_HIGH>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 
-			clocks = <&cmu_peric1 CLK_GOUT_PERIC1_I2C_CAM3_IPCLK>,
-				 <&cmu_peric1 CLK_GOUT_PERIC1_I2C_CAM3_PCLK>;
+			clocks = <&cmu_peric1 CLK_GOUT_PERIC1_I2C_CAM2_IPCLK>,
+				 <&cmu_peric1 CLK_GOUT_PERIC1_I2C_CAM2_PCLK>;
 			clock-names = "hsi2c", "hsi2c_pclk";
-			pinctrl-0 = <&hsi2c3_bus>, <&sensor_mclk1_fn>;
+			pinctrl-0 = <&hsi2c_cam2_bus>, <&sensor_mclk1_fn>;
 			pinctrl-names = "default";
-			clock-frequency = <400000>;
+			clock-frequency = <100000>;
 			status = "okay";
 		};
 	};
@@ -649,11 +658,16 @@
 };
 
 &pinctrl_peric1 {
-	/* camera I2C hsi2c3, and the front sensor's MCLK1 */
-	hsi2c3_bus: hsi2c3-bus-pins {
-		samsung,pins = "gpc0-6", "gpc0-7";
+	/* camera I2C hsi2c2 and the front sensor's MCLK1 */
+	hsi2c_cam2_bus: hsi2c-cam2-bus-pins {
+		samsung,pins = "gpc0-4", "gpc0-5";
 		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
-		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		/*
+		 * Internal pull-ups: the camera I2C rails are not up yet, so
+		 * without them the pads have no idle high level and every
+		 * transfer aborts without driving a clock.
+		 */
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
 	};
 
@@ -668,7 +682,8 @@
 	hsi2c24_bus: hsi2c24-bus-pins {
 		samsung,pins = "gpp6-0", "gpp6-1";
 		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
-		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		/* Internal pull-ups while the camera rails are unpowered. */
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
 	};
 };
@@ -682,6 +697,19 @@
 		wakeup-source;
 
 		regulators {
+			/*
+			 * The vendor keeps BUCK12M always on at 2.0 V;
+			 * describe it so the regulator core matches the
+			 * vendor tree's state.
+			 */
+			buck12m: BUCK12M {
+				regulator-name = "m_vdd_buck12";
+				regulator-min-microvolt = <2000000>;
+				regulator-max-microvolt = <2000000>;
+				regulator-always-on;
+				regulator-boot-on;
+			};
+
 			ldo19m: LDO19M {
 				regulator-name = "tsp_io";
 				regulator-min-microvolt = <1800000>;

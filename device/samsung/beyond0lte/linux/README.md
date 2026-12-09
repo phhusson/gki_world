@@ -282,34 +282,64 @@ takes the device down and uses `HCI_CHANNEL_USER` (`gkiw-bt down`, then
 `gkiw-bt uscan 8`).  The firmware is a vendor blob on the `vendor` partition;
 the initramfs carries a copy of it under `/lib/firmware/brcm/`.
 
-## Front camera probe (S5K3J1, scaffold only)
+## Front camera probe (S5K3J1)
 
 The front camera is the Samsung **S5K3J1** at I2C `0x10` on the PERIC1 camera
-bus `hsi2c@10890000` (hsi2c3).  Its MCLK1 is `gpc1-5` (the CIS clock tree runs
-at 26 MHz) and its reset is `gpg2-5`.
+bus `hsi2c@10880000` (hsi2c2, the vendor's `fimc-is-3j1@10` parent).  It is
+*not* on `hsi2c@10890000`; that is a rear-camera bus.  Its MCLK1 is `gpc1-5`
+(the CIS clock tree runs at 26 MHz) and its reset is `gpg2-5`.
 
-The board now brings up the pieces needed to probe the sensor without any
-camera driver: `hsi2c3` (USI camera-3, mode register `0x1014`, pins
-`gpc0-6/7`) as `/dev/i2c-4`; the reset line as
-`/sys/class/leds/cam-rst` (0 = reset, 1 = release); and the camera-PMIC bus
-`hsi2c24` (USI10, mode `0x103c`, pins `gpp6-0/1`) as `/dev/i2c-5`.
+The board brings up the pieces needed to probe the sensor without any camera
+driver:
+
+- the front bus `hsi2c2` (USI camera-2, mode register `0x1010`, pins
+  `gpc0-4/5`) as `/dev/i2c-5`, with the MCLK1 pinmux;
+- the reset line as `/sys/class/leds/cam-rst` (0 = reset, 1 = release);
+- the camera-PMIC bus `hsi2c24` (USI10, mode `0x1038`, pins `gpp6-0/1`) as
+  `/dev/i2c-4`.
+
+USI10 is a **full** USI block, not an I2C-only one.  Its I2C mode is selected
+through the primary `usi_10` register at `0x1038`, the same way the working
+touchscreen bus (`usi3`) selects I2C through `0x101c`.  The I2C-only camera
+blocks instead use their `_i2c` registers (`0x1010`/`0x1014`); USI10's
+companion register is `0x103c`.  USI10 is also clocked from the USI core gates
+(`CLK_GOUT_PERIC1_USI10_USI_*`), matching the vendor.
 
 The sensor rails are on a separate **S2MPB02** camera PMIC at `0x59`, not the
-main PMIC.  The 3J1 sequence (from the vendor module driver) is:
+main PMIC.  There is no mainline S2MPB02 driver, so the rails are written
+directly; the vendor order is:
 
 ```text
-VDDAF_2.8V_VT (LDO16) -> VDDA_2.95V_VT (LDO13) ->
-VDDIO_1.8V_VT (LDO6) -> VDDD_1.05V_VT (LDO5)
-then on_i2c, reset high, MCLK 26 MHz
+VDDAF_2.8V_VT  LDO16  reg 0x2d = 0xd8  (2.80 V)
+VDDA_2.95V_VT  LDO13  reg 0x2a = 0xde  (2.95 V)
+VDDIO_1.8V_VT  LDO6   reg 0x23 = 0xb0  (1.80 V)
+VDDD_1.05V_VT  LDO5   reg 0x22 = 0xa4  (1.05 V)
+then reset high and MCLK 26 MHz
 ```
 
-The probe stops here: the S2MPB02 does not ACK on `/dev/i2c-5` even with the
-bus fully clocked (200 MHz IPCLK / 66.7 MHz PCLK) and the USI mode set.  The
-camera PMIC is uninitialised — mainline has no S2MPB02 driver — and its I2C
-pull-ups/rails are not up, so enabling the four LDOs and reading the 3J1 ID is
-the next step.  Actual capture additionally needs FIMC-IS2, CSIS/MIPI D-PHY
-and the ISP, which mainline does not have; the port used the vendor kernel and
-Android camera HAL under Droidian.
+The vendor additionally enables a 26 MHz CIS clock (`CIS_CLK1`, an
+ACPM-managed virtual clock on this SoC).  Mainline only muxes the MCLK pad;
+the ID probe succeeds without a mainline CIS clock driver.
+
+`gkiw-cam.sh` performs this sequence (rails, reset, ID read) on the running
+phone.
+
+The LDO value is `0x80 | selector`, with `selector = (mV - 600) /
+(12.5 or 25 mV)`.  The S2MPB02 uses the `USI10_USI` clocks and is probed at
+100 kHz; the camera buses carry internal pull-ups while the rails are down.
+
+Verified on the phone, after writing the four rails and toggling reset:
+
+```text
+i2c-4 0x59 0x00  -> 00          (S2MPB02 ACKs)
+i2c-5 0x10 0x00  -> 30          (S5K3J1 page/ID byte)
+i2c-5 0x10 r16 0x0002 2 -> a1 01  (ID 0xA101, the vendor rev_reg)
+```
+
+Actual capture still needs FIMC-IS2, CSIS/MIPI D-PHY and the ISP, which
+mainline does not have; the port used the vendor kernel and Android camera HAL
+under Droidian.  The `gkiw-gpio` helper can sample a pad (for example
+`gkiw-gpio 10 0 1` for `gpp6-0/1`) without changing its pinmux.
 
 ## Panel/DSI (blocked on the controller bring-up)
 
