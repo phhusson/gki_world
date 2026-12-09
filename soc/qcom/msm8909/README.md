@@ -751,17 +751,26 @@ recovers it.  Verified at the WFI:
   `msm_pm_wait_cpu_shutdown`) is added so the boot CPU does not collapse
   before the secondaries park; still `Count: 0`.
 
-At this point every APSS-side and mainline-reachable condition is satisfied,
-yet `qcom_stats/vlow`/`vmin` still read `Count: 0` (`Client Votes:
-0x7030703`) and the RTC never wakes the AP.  The sleep-set flag is confirmed
-to be `1` (same as the downstream `MSM_RPM_CTX_SLEEP_SET`), and the 8909
-vendor stack has no separate `RPM_CTL`/halt vote (that is 8960-only).  So the
-gap is inside the RPM firmware contract itself: either the RPM needs a sleep
-state trigger that is not visible in the public vendor sources, or the
-PMIC/SPMI sleep wake-IRQ path the RPM needs to see the RTC is still not
-programmed.  Progressing further needs the stock M SM8909 kernel/DTS for
-this exact product or a way to observe the RPM sleep state machine; the
-mainline-reachable pieces are exhausted.
+**Stock-kernel cross-check (from the `~/tmp/ac50fhe` dump).**  The stock
+`boot.img` was unpacked and its DTB decompiled; it is the same 8916
+`lpm-levels`/`msm-pm`/`mpm-of`/`rpm-smd` stack.  Its exact suspend setup:
+* `qcom,lpm-levels` cluster level `l2-pc` has `qcom,notify-rpm`;
+* a separate **`qcom,spm@0xb012000` system L2 SPM** (`qcom,name =
+  "system-l2"`) is set to `pc` before the RPM is asked to sleep; the
+  sequences lay out as `ret@0`, `gdhs@4`, `pc@26`;
+* `qcom,lpm-workarounds { qcom,lpm-wa-skip-l2-spm; }` (TZ sets the L2 SPM
+  enable bit) and `qcom,pm { qcom,pc-mode = "tz_l2_int"; qcom,use-sync-timer;
+  qcom,synced-clocks; qcom,tz-flushes-cache; }` (`pc-mode` is not parsed by
+  this kernel at all);
+* the stock cmdline carries `lpm_levels.sleep_disabled=1` (this only gates
+  idle, not `lpm_suspend_enter`).
+
+The L2 SPM PC programming was implemented (verified `L2 SPM in PC (idx 26)`),
+but `vlow`/`vmin` still stay at 0.  The one remaining vendor step is
+`ramp_down_last_cpu()`, which drops the vendor `acpuclock` CPU/L2 *rate
+votes*; mainline's CPU clock is the APCS PLL (part of the CPU operating
+point) and cannot be gated the same way.  Everything the APSS can express is
+in place; the RPM's Vlow/wake decision is the last gap.
 
 The `s2idle` path remains the supported, reliable suspend state.
 

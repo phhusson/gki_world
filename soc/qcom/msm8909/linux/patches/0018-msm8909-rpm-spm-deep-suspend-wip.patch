@@ -3,11 +3,11 @@ Subject: [WIP] msm8909: RPM/SPM deep-suspend attempts
 
 Experimental.  Vendor-faithful deep-suspend port: RPM sleep-set flush
 with the SMD edge IRQ masked, correct vMPM layout/timer/pin, SCM
-terminate-PC with the cpu_resume warm vector, all four SPMs in
-PC_MODE|SLP_CMD, an explicit XO/PCNOC sleep-vote release, and a
+terminate-PC with the cpu_resume warm vector, all four SPMs plus the
+system L2 SPM in PC_MODE|SLP_CMD, XO/PCNOC sleep-vote release, and a
 cpu_kill park wait.  The AP genuinely power-collapses; the RPM still
-never enters Vlow and the RTC cannot wake it.  All mainline-reachable
-hypotheses are exhausted.  See soc/qcom/msm8909/README.md.
+never enters Vlow and the RTC cannot wake it.  See
+soc/qcom/msm8909/README.md for the stock-kernel cross-check.
 ---
 diff --git a/arch/arm/mach-qcom/platsmp.c b/arch/arm/mach-qcom/platsmp.c
 index eca2fe0f4..82d564127 100644
@@ -244,7 +244,7 @@ index 8d569f7c5..869b64fd5 100644
  
  remove_domain:
 diff --git a/drivers/soc/qcom/smd-rpm.c b/drivers/soc/qcom/smd-rpm.c
-index f2b3e02ab..bea9bb921 100644
+index f2b3e02ab..e8a73d8fb 100644
 --- a/drivers/soc/qcom/smd-rpm.c
 +++ b/drivers/soc/qcom/smd-rpm.c
 @@ -6,14 +6,30 @@
@@ -286,7 +286,7 @@ index f2b3e02ab..bea9bb921 100644
   */
  struct qcom_smd_rpm {
  	struct rpmsg_endpoint *rpm_channel;
-@@ -31,8 +48,269 @@ struct qcom_smd_rpm {
+@@ -31,8 +48,326 @@ struct qcom_smd_rpm {
  	struct completion ack;
  	struct mutex lock;
  	int ack_status;
@@ -300,8 +300,8 @@ index f2b3e02ab..bea9bb921 100644
 +	u32 id;
 +	size_t len;
 +	u8 data[];
- };
- 
++};
++
 +/*
 + * Minimal MSM8909 vMPM hand-off.  The AP owns a vMPM slice (64 pins) at the
 + * start of the RPM message RAM.  Before the SCM power-down it is programmed
@@ -429,6 +429,59 @@ index f2b3e02ab..bea9bb921 100644
 +		pin, stride);
 +}
 +
++/*
++ * MSM8909 system-level L2 SPM at 0xb012000.  The downstream LPM cluster sets
++ * it to "pc" (with notify-rpm) before asking the RPM to sleep; mainline never
++ * touches it, so the L2 stays active and the RPM refuses to enter Vlow.  The
++ * sequence and static SPM_CFG/SPM_DLY/SPM_CTL values are from the stock QRD
++ * DTB (`qcom,spm@0xb012000`, `qcom,name = "system-l2"`).
++ */
++static void __iomem *qcom_rpm_l2_spm;
++static const u8 qcom_rpm_l2_ret_seq[]  = { 0x00, 0x03, 0x00, 0x0f };
++static const u8 qcom_rpm_l2_gdhs_seq[] = {
++	0x00, 0x20, 0x32, 0x6b, 0xc0, 0xe0, 0xd0, 0x42, 0x03, 0x50, 0x4e,
++	0x02, 0x02, 0xd0, 0xe0, 0xc0, 0x22, 0x6b, 0x02, 0x32, 0x50, 0x0f,
++};
++static const u8 qcom_rpm_l2_pc_seq[] = {
++	0x00, 0x32, 0xb0, 0x10, 0xe0, 0xd0, 0x6b, 0xc0,
++	0x42, 0xf0, 0x07, 0xb0, 0x50, 0x4e, 0x02, 0x02,
++	0xc0, 0xd0, 0x12, 0xe0, 0x6b, 0x02, 0x32, 0x50,
++	0xf0, 0x0f,
+ };
+ 
++/* Layout mirrors spm_devices.c: ret@0, gdhs@4, pc@26 (byte offsets). */
++#define QCOM_RPM_L2_PC_START	26
++
++static void qcom_rpm_l2_spm_sleep(void)
++{
++	void __iomem *base = qcom_rpm_l2_spm;
++	u8 buf[4 + sizeof(qcom_rpm_l2_gdhs_seq) + sizeof(qcom_rpm_l2_pc_seq)];
++	u32 word;
++	int i;
++
++	if (!base)
++		return;
++
++	memcpy(buf, qcom_rpm_l2_ret_seq, sizeof(qcom_rpm_l2_ret_seq));
++	memcpy(buf + 4, qcom_rpm_l2_gdhs_seq, sizeof(qcom_rpm_l2_gdhs_seq));
++	memcpy(buf + 4 + sizeof(qcom_rpm_l2_gdhs_seq), qcom_rpm_l2_pc_seq,
++	       sizeof(qcom_rpm_l2_pc_seq));
++
++	for (i = 0; i < sizeof(buf); i += 4) {
++		word = buf[i] | (buf[i + 1] << 8) | (buf[i + 2] << 16) |
++		       (buf[i + 3] << 24);
++		writel(word, base + 0x400 + i);
++	}
++
++	writel(0x14, base + 0x08);		/* SPM_CFG */
++	writel(0x3c102800, base + 0x34);	/* SPM_DLY */
++	wmb();
++	writel(0x30000 | (QCOM_RPM_L2_PC_START << 4) | 0xf, base + 0x30);
++	wmb();
++
++	pr_info("qcom_smd_rpm: L2 SPM in PC (idx %d)\n", QCOM_RPM_L2_PC_START);
++}
++
 +static void qcom_rpm_sleep_setup(struct device *dev)
 +{
 +	struct device_node *np;
@@ -445,6 +498,10 @@ index f2b3e02ab..bea9bb921 100644
 +	if (np && !of_address_to_resource(np, 0, &res))
 +		qcom_rpm_gicd = devm_ioremap(dev, res.start, resource_size(&res));
 +	of_node_put(np);
++
++	qcom_rpm_l2_spm = devm_ioremap(dev, 0xb012000, 0x1000);
++	if (!qcom_rpm_l2_spm)
++		dev_warn(dev, "L2 SPM ioremap failed\n");
 +
 +	/*
 +	 * SCM terminate-PC resumes through the warm boot vector, so point it
@@ -556,7 +613,7 @@ index f2b3e02ab..bea9bb921 100644
  /**
   * struct qcom_rpm_header - header for all rpm requests and responses
   * @service_type:	identifier of the service
-@@ -82,22 +360,39 @@ struct qcom_rpm_message {
+@@ -82,22 +417,39 @@ struct qcom_rpm_message {
  #define RPM_MSG_TYPE_ERR		0x00727265 /* "err\0" */
  #define RPM_MSG_TYPE_MSG_ID		0x2367736d /* "msg#" */
  
@@ -611,7 +668,7 @@ index f2b3e02ab..bea9bb921 100644
  	int left;
  	int ret;
  	struct {
-@@ -115,12 +410,14 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
+@@ -115,12 +467,14 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
  	if (!pkt)
  		return -ENOMEM;
  
@@ -628,7 +685,7 @@ index f2b3e02ab..bea9bb921 100644
  	pkt->req.flags = cpu_to_le32(state);
  	pkt->req.type = cpu_to_le32(type);
  	pkt->req.id = cpu_to_le32(id);
-@@ -128,7 +425,7 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
+@@ -128,7 +482,7 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
  	memcpy(pkt->payload, buf, count);
  
  	ret = rpmsg_send(rpm->rpm_channel, pkt, size);
@@ -637,7 +694,7 @@ index f2b3e02ab..bea9bb921 100644
  		goto out;
  
  	left = wait_for_completion_timeout(&rpm->ack, RPM_REQUEST_TIMEOUT);
-@@ -139,11 +436,204 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
+@@ -139,11 +493,205 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
  
  out:
  	kfree(pkt);
@@ -788,6 +845,7 @@ index f2b3e02ab..bea9bb921 100644
 +		disable_irq_nosync(qcom_rpm_smd_irq);
 +	qcom_rpm_dump_pending("pre");
 +
++	qcom_rpm_l2_spm_sleep();
 +	if (qcom_rpm_suspend_rpm) {
 +		qcom_rpm_flush_sleep_set(qcom_rpm_suspend_rpm);
 +		qcom_rpm_release_xo(qcom_rpm_suspend_rpm);
@@ -842,7 +900,7 @@ index f2b3e02ab..bea9bb921 100644
  static int qcom_smd_rpm_callback(struct rpmsg_device *rpdev,
  				 void *data,
  				 int count,
-@@ -202,11 +692,21 @@ static int qcom_smd_rpm_probe(struct rpmsg_device *rpdev)
+@@ -202,11 +750,21 @@ static int qcom_smd_rpm_probe(struct rpmsg_device *rpdev)
  
  	mutex_init(&rpm->lock);
  	init_completion(&rpm->ack);
