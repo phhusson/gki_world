@@ -207,6 +207,13 @@ to 60 %. It then restores the saved brightness and maximum frequency, logging
 both transitions to `/dev/kmsg` (visible in dmesg and ramoops). The
 thresholds are overridable with `GKIW_POWER_LOW`/`GKIW_POWER_HIGH`.
 
+The daemon also cross-checks `voltage_now` against the board OCV table
+(3.767 V low, 3.856 V high, overridable with `GKIW_POWER_LOW_MV`/
+`GKIW_POWER_HIGH_MV`): the VM-BMS capacity estimate can get stuck at 100 %
+while charging if the OCV register held a stale full-battery value. SoC
+patch `0014` also clamps the charging OCV to the measured pack voltage so
+the capacity itself tracks the real level.
+
 CPU frequency scaling is described in the SoC README (200-800 MHz on GPLL0;
 the A7PLL OPPs are disabled for now). `/proc/cpuinfo`'s BogoMIPS is calibrated
 once at boot and does not follow the frequency; use

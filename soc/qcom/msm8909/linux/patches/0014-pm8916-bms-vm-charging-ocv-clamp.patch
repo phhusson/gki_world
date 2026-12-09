@@ -1,0 +1,18 @@
+--- a/drivers/power/supply/pm8916_bms_vm.c
++++ b/drivers/power/supply/pm8916_bms_vm.c
+@@ -177,6 +177,15 @@
+ 	if (!supplied && bat->fake_ocv < bat->vbat_now)
+ 		bat->fake_ocv = bat->vbat_now;
+ 
++	/*
++	 * While charging, vbat is OCV + I*R, so the estimated OCV must not
++	 * stay above the measured pack voltage.  Without this clamp a stale
++	 * full-battery OCV read at boot keeps capacity at 100% even when the
++	 * pack is nearly empty and the charger is connected.
++	 */
++	if (supplied && bat->fake_ocv > bat->vbat_now)
++		bat->fake_ocv = bat->vbat_now;
++
+ 	regmap_write(bat->regmap, bat->reg + PM8916_BMS_VM_STATUS1, 0);
+ 	regmap_read(bat->regmap, bat->reg + PM8916_BMS_VM_STATUS1, &tmp);
+ 

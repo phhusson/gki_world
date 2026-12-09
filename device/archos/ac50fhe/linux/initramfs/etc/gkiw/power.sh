@@ -12,6 +12,11 @@ BAT=${GKIW_POWER_BAT:-/sys/class/power_supply/pm8916-bms-vm}
 CPUFREQ=${GKIW_POWER_CPUFREQ:-/sys/devices/system/cpu/cpufreq/policy0}
 LOW=${GKIW_POWER_LOW:-30}
 HIGH=${GKIW_POWER_HIGH:-60}
+# The VM-BMS capacity estimate can be wrong (e.g. a stale OCV read at boot
+# keeps it at 100% while charging).  Cross-check the pack voltage against the
+# board's OCV table: 30% = 3.767 V and 60% = 3.856 V.
+LOW_MV=${GKIW_POWER_LOW_MV:-3767000}
+HIGH_MV=${GKIW_POWER_HIGH_MV:-3856000}
 POLL=${GKIW_POWER_POLL:-10}
 
 BL=$(ls -d /sys/class/backlight/*/brightness 2>/dev/null | head -1)
@@ -34,7 +39,7 @@ protect_on() {
 		[ -n "$min" ] && echo "$min" > "$CPUFREQ/scaling_max_freq" 2>/dev/null
 	fi
 	protected=1
-	log "battery low, backlight off (was ${saved_bl:-?}), cpu max ${saved_max:-?} -> ${min:-?}"
+	log "battery low (${cap:-?}%, ${mv:-?}uV), backlight off (was ${saved_bl:-?}), cpu max ${saved_max:-?} -> ${min:-?}"
 }
 
 protect_off() {
@@ -45,22 +50,32 @@ protect_off() {
 		echo "$saved_max" > "$CPUFREQ/scaling_max_freq" 2>/dev/null
 	fi
 	protected=0
-	log "battery recovered, backlight ${saved_bl:-?}, cpu max ${saved_max:-?}"
+	log "battery recovered (${cap:-?}%, ${mv:-?}uV), backlight ${saved_bl:-?}, cpu max ${saved_max:-?}"
 }
 
 while :; do
 	cap=$(cat "$BAT/capacity" 2>/dev/null)
-	case "$cap" in
-	''|*[!0-9]*)
+	mv=$(cat "$BAT/voltage_now" 2>/dev/null)
+	cap_ok=0
+	mv_ok=0
+	case "$cap" in ''|*[!0-9]*) ;; *) cap_ok=1 ;; esac
+	case "$mv" in ''|*[!0-9]*) ;; *) mv_ok=1 ;; esac
+
+	if [ "$cap_ok" -eq 0 ] && [ "$mv_ok" -eq 0 ]; then
 		sleep "$POLL"
 		continue
-		;;
-	esac
+	fi
 
-	if [ "$protected" -eq 0 ] && [ "$cap" -le "$LOW" ]; then
-		protect_on
-	elif [ "$protected" -eq 1 ] && [ "$cap" -ge "$HIGH" ]; then
-		protect_off
+	if [ "$protected" -eq 0 ]; then
+		low=0
+		[ "$cap_ok" -eq 1 ] && [ "$cap" -le "$LOW" ] && low=1
+		[ "$mv_ok" -eq 1 ] && [ "$mv" -le "$LOW_MV" ] && low=1
+		[ "$low" -eq 1 ] && protect_on
+	else
+		recovered=1
+		[ "$cap_ok" -eq 1 ] && [ "$cap" -lt "$HIGH" ] && recovered=0
+		[ "$mv_ok" -eq 1 ] && [ "$mv" -lt "$HIGH_MV" ] && recovered=0
+		[ "$recovered" -eq 1 ] && protect_off
 	fi
 
 	sleep "$POLL"
