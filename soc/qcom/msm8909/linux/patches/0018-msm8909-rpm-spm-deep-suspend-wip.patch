@@ -1,17 +1,65 @@
 From: gki_world <gkiw@example.com>
 Subject: [WIP] msm8909: RPM/SPM deep-suspend attempts
 
-Experimental.  Ported the vendor sequence (RPM sleep-set flush,
-SPM PC_MODE|SLP_CMD + static SPM_CTL, late vMPM handoff).  The
-mainline PM core offlines the secondary CPUs before enter, which
-the vendor msm_pm does not; the SPM-PC resume therefore panics.
-See soc/qcom/msm8909/README.md for the full analysis.
+Experimental.  Faithful port of the vendor deep-suspend sequence:
+RPM sleep-set flush with the SMD edge IRQ masked, correct vMPM
+layout (2-word arrays, ~0 timer, pin 62 level-high), SCM terminate-PC
+with the warm-boot vector, and secondaries parked in SPM PC.
+The AP now power-collapses and stays asleep, but the RPM still
+never enters Vlow, so the RTC cannot wake it.  See
+soc/qcom/msm8909/README.md for the full analysis.
 ---
 diff --git a/arch/arm/mach-qcom/platsmp.c b/arch/arm/mach-qcom/platsmp.c
-index eca2fe0f4..98c936dce 100644
+index eca2fe0f4..42b33d22f 100644
 --- a/arch/arm/mach-qcom/platsmp.c
 +++ b/arch/arm/mach-qcom/platsmp.c
-@@ -317,8 +317,12 @@ static int qcom_boot_secondary(unsigned int cpu, int (*func)(unsigned int))
+@@ -44,10 +44,44 @@
+ 
+ extern void secondary_startup_arm(void);
+ 
++static DEFINE_PER_CPU(int, qcom_cpu_kick_gen);
++
++extern bool qcom_rpm_suspending;
++extern int qcom_rpm_spm_sleep_cpu(int cpu);
++
+ #ifdef CONFIG_HOTPLUG_CPU
+ static void qcom_cpu_die(unsigned int cpu)
+ {
+-	wfi();
++	int gen = per_cpu(qcom_cpu_kick_gen, cpu);
++
++	/*
++	 * System suspend: park this core in RPM-assisted power collapse so
++	 * the RPM sees the whole APSS cluster asleep and can enter Vlow.
++	 * qcom_smp_reset_cold_boot() makes the next CPU up cold-boot it.
++	 */
++	if (qcom_rpm_suspending) {
++		for (;;) {
++			qcom_rpm_spm_sleep_cpu(cpu);
++			wfi();
++			if (per_cpu(qcom_cpu_kick_gen, cpu) != gen)
++				break;
++		}
++	}
++
++	/*
++	 * The generic ARM idle-dead path treats a return from cpu_die() as a
++	 * failed shutdown and "resuscitates" the CPU.  During system suspend
++	 * that CPU comes back online while the boot CPU is entering
++	 * RPM-assisted power collapse, which aborts its WFI and corrupts the
++	 * idle/timekeeping state.  Stay parked in WFI until
++	 * smp_boot_secondary() explicitly kicks us; that is the equivalent of
++	 * the downstream platform_do_lowpower()/pen_release loop.
++	 */
++	for (;;) {
++		wfi();
++		if (per_cpu(qcom_cpu_kick_gen, cpu) != gen)
++			break;
++	}
+ }
+ #endif
+ 
+@@ -317,12 +351,22 @@ static int qcom_boot_secondary(unsigned int cpu, int (*func)(unsigned int))
  {
  	int ret = 0;
  
@@ -24,7 +72,17 @@ index eca2fe0f4..98c936dce 100644
  		if (!ret)
  			per_cpu(cold_boot_done, cpu) = true;
  	}
-@@ -338,6 +342,23 @@ static int msm8660_boot_secondary(unsigned int cpu, struct task_struct *idle)
+ 
++	/*
++	 * Tell a CPU parked in qcom_cpu_die() that this is a real wakeup
++	 * (as opposed to a spurious WFI return) before kicking it out of WFI.
++	 */
++	per_cpu(qcom_cpu_kick_gen, cpu)++;
++
+ 	/*
+ 	 * Send the secondary CPU a soft interrupt, thereby causing
+ 	 * the boot monitor to read the system wide flags register,
+@@ -338,6 +382,23 @@ static int msm8660_boot_secondary(unsigned int cpu, struct task_struct *idle)
  	return qcom_boot_secondary(cpu, scss_release_secondary);
  }
  
@@ -128,7 +186,7 @@ index 8d569f7c5..869b64fd5 100644
  
  remove_domain:
 diff --git a/drivers/soc/qcom/smd-rpm.c b/drivers/soc/qcom/smd-rpm.c
-index f2b3e02ab..290d3d973 100644
+index f2b3e02ab..42834df3b 100644
 --- a/drivers/soc/qcom/smd-rpm.c
 +++ b/drivers/soc/qcom/smd-rpm.c
 @@ -6,14 +6,30 @@
@@ -170,7 +228,7 @@ index f2b3e02ab..290d3d973 100644
   */
  struct qcom_smd_rpm {
  	struct rpmsg_endpoint *rpm_channel;
-@@ -31,7 +48,149 @@ struct qcom_smd_rpm {
+@@ -31,7 +48,268 @@ struct qcom_smd_rpm {
  	struct completion ack;
  	struct mutex lock;
  	int ack_status;
@@ -200,6 +258,15 @@ index f2b3e02ab..290d3d973 100644
 +	int irq;
  };
 +static struct qcom_rpm_mpm_v2 *qcom_rpm_mpm_v2;
++
++/*
++ * The RPM SMD edge IRQ fires when the RPM acks the sleep-set messages we
++ * flush right before the WFI.  That pending IRQ would abort the SPM power
++ * collapse, so it is masked around the sleep just like the downstream
++ * smd_mask_receive_interrupt() does.
++ */
++static int qcom_rpm_smd_irq = -1;
++static void __iomem *qcom_rpm_gicd;
 +
 +static irqreturn_t qcom_rpm_mpm_v2_isr(int irq, void *data)
 +{
@@ -258,8 +325,8 @@ index f2b3e02ab..290d3d973 100644
 +{
 +	struct qcom_rpm_mpm_v2 *mpm = qcom_rpm_mpm_v2;
 +	const u32 pin = 62;	/* SPMI summary / PMIC RTC alarm */
-+	const u32 stride = 4;	/* 128 vMPM pins */
-+	u32 idx, en, reg, i;
++	const u32 stride = 2;	/* MSM_MPM_NR_MPM_IRQS = 64 -> 2 words */
++	u32 idx, en, i;
 +
 +	if (!mpm)
 +		return;
@@ -267,20 +334,32 @@ index f2b3e02ab..290d3d973 100644
 +	idx = pin / 32;
 +	en = BIT(pin % 32);
 +
-+	/* 64-bit wake timer; the PMIC RTC alarm is the actual wake source. */
-+	__raw_writel(0, mpm->vmpm + 0x0);
-+	__raw_writel(0, mpm->vmpm + 0x4);
++	/*
++	 * The vMPM register block is six arrays of MSM_MPM_REG_WIDTH (=2)
++	 * 32-bit words each, in this order: wakeup timer (64-bit), enable,
++	 * falling, rising, polarity, status.  The port used to assume a
++	 * 4-word stride, which put enable/falling/polarity in the wrong
++	 * registers and made the RPM see a bogus falling-edge pin.
++	 *
++	 * There is no arch-timer wakeup here (the PMIC RTC alarm is a pin),
++	 * so program the timer to "never", exactly like the downstream
++	 * msm_mpm_enter_sleep() does with sclk_count == 0.
++	 */
++	__raw_writel(0xffffffff, mpm->vmpm + 0);
++	__raw_writel(0xffffffff, mpm->vmpm + 4);
 +
-+	/* reg: 0 enable, 1 falling, 2 rising, 3 polarity, 4 status */
-+	for (reg = 0; reg < 5; reg++) {
-+		for (i = 0; i < stride; i++) {
-+			u32 val = 0;
++	/*
++	 * The SPMI summary line is level-high: enable + polarity set, no
++	 * edge detect, and clear the status word.
++	 */
++	for (i = 0; i < stride; i++) {
++		u32 val = (i == idx) ? en : 0;
 +
-+			if ((reg == 0 || reg == 3) && i == idx)
-+				val = en;
-+			__raw_writel(val,
-+				     mpm->vmpm + (reg * stride + i + 2) * 4);
-+		}
++		__raw_writel(val, mpm->vmpm + (1 * stride + i) * 4);
++		__raw_writel(0, mpm->vmpm + (2 * stride + i) * 4);
++		__raw_writel(0, mpm->vmpm + (3 * stride + i) * 4);
++		__raw_writel(val, mpm->vmpm + (4 * stride + i) * 4);
++		__raw_writel(0, mpm->vmpm + (5 * stride + i) * 4);
 +	}
 +	wmb();
 +
@@ -292,35 +371,133 @@ index f2b3e02ab..290d3d973 100644
 +		pin, stride);
 +}
 +
++static void qcom_rpm_sleep_setup(struct device *dev)
++{
++	struct device_node *np;
++	struct resource res;
++
++	/* /smd/rpm carries the RPM SMD edge interrupt (SPI 168). */
++	np = of_find_node_by_path("/smd/rpm");
++	if (np) {
++		qcom_rpm_smd_irq = of_irq_get(np, 0);
++		of_node_put(np);
++	}
++
++	np = of_find_compatible_node(NULL, NULL, "qcom,msm-qgic2");
++	if (np && !of_address_to_resource(np, 0, &res))
++		qcom_rpm_gicd = devm_ioremap(dev, res.start, resource_size(&res));
++	of_node_put(np);
++
++	/*
++	 * SCM terminate-PC resumes through the warm boot vector, so point it
++	 * at the ARM cpu_resume trampoline before the first deep suspend.
++	 */
++	if (qcom_scm_is_available()) {
++		int ret = qcom_scm_set_warm_boot_addr(cpu_resume_arm);
++
++		if (ret)
++			dev_warn(dev, "warm boot addr: %d\n", ret);
++	}
++
++	dev_info(dev, "sleep irq %d, gicd %p\n",
++		 qcom_rpm_smd_irq, qcom_rpm_gicd);
++}
++
++static void qcom_rpm_clear_pending(void)
++{
++	u32 pend;
++	int word;
++
++	if (!qcom_rpm_gicd)
++		return;
++
++	/* GICD_ICPENDRn = 0x280 + 4n; one must write 1 to clear. */
++	for (word = 1; word < 12; word++) {
++		pend = readl_relaxed(qcom_rpm_gicd + 0x200 + word * 4);
++		if (pend)
++			writel_relaxed(pend, qcom_rpm_gicd + 0x280 + word * 4);
++	}
++	wmb();
++}
++
++static void qcom_rpm_dump_pending(const char *tag)
++{
++	u32 pend, en;
++	int word, bit;
++
++	if (!qcom_rpm_gicd)
++		return;
++
++	/* GICD_ISPENDn: word 0 is SGIs/PPIs; SPIs start at word 1. */
++	for (word = 0; word < 12; word++) {
++		pend = readl_relaxed(qcom_rpm_gicd + 0x200 + word * 4);
++		en = readl_relaxed(qcom_rpm_gicd + 0x100 + word * 4);
++		if (!pend)
++			continue;
++		for (bit = 0; bit < 32; bit++)
++			if (pend & BIT(bit))
++				pr_info("qcom_smd_rpm: %s pend hwirq %d en=%d\n",
++					tag, word * 32 + bit,
++					!!(en & BIT(bit)));
++	}
++}
++
 +/*
-+ * Locate the boot CPU's SPM so the deep path can put it in the RPM-assisted
-+ * power-collapse mode (PC_MODE|SLP_CMD) right before the WFI.
++ * Locate every CPU's SPM so the deep path can put each core in the
++ * RPM-assisted power-collapse mode (PC_MODE|SLP_CMD).  The RPM only enters
++ * Vlow once the whole APSS cluster is parked, not just the boot CPU.
 + */
 +static struct spm_driver_data *qcom_rpm_spm;
++static struct spm_driver_data *qcom_rpm_spm_cpu[NR_CPUS];
++
++/* Set by suspend prepare, cleared on finish; read by qcom_cpu_die(). */
++bool qcom_rpm_suspending;
 +
 +static void qcom_rpm_find_spm(void)
 +{
-+	struct device_node *cpu_node, *saw_node;
-+	struct platform_device *pdev;
++	int cpu;
 +
-+	cpu_node = of_get_cpu_node(0, NULL);
-+	if (!cpu_node)
-+		return;
-+	saw_node = of_parse_phandle(cpu_node, "qcom,saw", 0);
-+	of_node_put(cpu_node);
-+	if (!saw_node)
-+		return;
-+	pdev = of_find_device_by_node(saw_node);
-+	of_node_put(saw_node);
-+	if (!pdev)
-+		return;
-+	qcom_rpm_spm = dev_get_drvdata(&pdev->dev);
-+	put_device(&pdev->dev);
++	for_each_possible_cpu(cpu) {
++		struct device_node *cpu_node, *saw_node;
++		struct platform_device *pdev;
++
++		cpu_node = of_get_cpu_node(cpu, NULL);
++		if (!cpu_node)
++			continue;
++		saw_node = of_parse_phandle(cpu_node, "qcom,saw", 0);
++		of_node_put(cpu_node);
++		if (!saw_node)
++			continue;
++		pdev = of_find_device_by_node(saw_node);
++		of_node_put(saw_node);
++		if (!pdev)
++			continue;
++		qcom_rpm_spm_cpu[cpu] = dev_get_drvdata(&pdev->dev);
++		put_device(&pdev->dev);
++	}
++
++	qcom_rpm_spm = qcom_rpm_spm_cpu[0];
 +}
++
++int qcom_rpm_spm_sleep_cpu(int cpu)
++{
++	struct spm_driver_data *drv;
++
++	if (cpu < 0 || cpu >= NR_CPUS)
++		return -EINVAL;
++
++	drv = qcom_rpm_spm_cpu[cpu];
++	if (!drv)
++		return -ENODEV;
++
++	spm_set_system_sleep(drv);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(qcom_rpm_spm_sleep_cpu);
  
  /**
   * struct qcom_rpm_header - header for all rpm requests and responses
-@@ -82,22 +241,39 @@ struct qcom_rpm_message {
+@@ -82,22 +360,39 @@ struct qcom_rpm_message {
  #define RPM_MSG_TYPE_ERR		0x00727265 /* "err\0" */
  #define RPM_MSG_TYPE_MSG_ID		0x2367736d /* "msg#" */
  
@@ -375,7 +552,7 @@ index f2b3e02ab..290d3d973 100644
  	int left;
  	int ret;
  	struct {
-@@ -115,12 +291,14 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
+@@ -115,12 +410,14 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
  	if (!pkt)
  		return -ENOMEM;
  
@@ -392,7 +569,7 @@ index f2b3e02ab..290d3d973 100644
  	pkt->req.flags = cpu_to_le32(state);
  	pkt->req.type = cpu_to_le32(type);
  	pkt->req.id = cpu_to_le32(id);
-@@ -128,7 +306,7 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
+@@ -128,7 +425,7 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
  	memcpy(pkt->payload, buf, count);
  
  	ret = rpmsg_send(rpm->rpm_channel, pkt, size);
@@ -401,7 +578,7 @@ index f2b3e02ab..290d3d973 100644
  		goto out;
  
  	left = wait_for_completion_timeout(&rpm->ack, RPM_REQUEST_TIMEOUT);
-@@ -139,11 +317,133 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
+@@ -139,11 +436,170 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
  
  out:
  	kfree(pkt);
@@ -502,40 +679,77 @@ index f2b3e02ab..290d3d973 100644
 +static int qcom_rpm_suspend_finish(unsigned long arg)
 +{
 +	/*
-+	 * SPM is in RPM-assisted PC mode (PC_MODE|SLP_CMD + static SPM_CTL
-+	 * bits); a plain WFI lets the SPM sequence the collapse and signal
-+	 * the RPM.  The offlined secondary CPUs stay in STBY (no XO here), so
-+	 * they must be resumed with the normal warm path.
++	 * Let TZ perform the actual core power-down, exactly like the
++	 * downstream msm_pm_collapse()/SCM_CMD_TERMINATE_PC.  The SPM is
++	 * already in RPM-assisted PC mode, so its sequence signals the RPM.
++	 * This returns only if a pending interrupt prevented the collapse.
 +	 */
-+	cpu_do_idle();
-+	return 0;
++	qcom_scm_cpu_power_down(QCOM_SCM_CPU_PWR_DOWN_L2_ON);
++	return -1;
 +}
 +
 +static int qcom_rpm_suspend_enter(suspend_state_t state)
 +{
 +	pr_info("qcom_smd_rpm: entering RPM deep sleep\n");
++
++	/* Keep the RPM ack edge from aborting the SPM power collapse. */
++	if (qcom_rpm_smd_irq > 0)
++		disable_irq_nosync(qcom_rpm_smd_irq);
++	qcom_rpm_dump_pending("pre");
++
 +	if (qcom_rpm_suspend_rpm)
 +		qcom_rpm_flush_sleep_set(qcom_rpm_suspend_rpm);
 +	qcom_rpm_mpm_v2_sleep();
 +	if (qcom_rpm_spm)
 +		spm_set_system_sleep(qcom_rpm_spm);
++
++	/* Drop any edge latched while flushing, then report what remains. */
++	if (qcom_rpm_smd_irq > 0)
++		irq_set_irqchip_state(qcom_rpm_smd_irq,
++				      IRQCHIP_STATE_PENDING, false);
++	qcom_rpm_dump_pending("post");
++	qcom_rpm_clear_pending();
++
 +	cpu_suspend(0, qcom_rpm_suspend_finish);
 +	if (qcom_rpm_spm)
 +		spm_set_low_power_mode(qcom_rpm_spm, PM_SLEEP_MODE_STBY);
++	if (qcom_rpm_smd_irq > 0)
++		enable_irq(qcom_rpm_smd_irq);
++#ifdef CONFIG_ARM
++	qcom_smp_reset_cold_boot();
++#endif
 +	pr_info("qcom_smd_rpm: woke from RPM deep sleep\n");
 +
 +	return 0;
 +}
 +
++static int qcom_rpm_suspend_prepare(void)
++{
++	/*
++	 * The PM core offlines the secondary CPUs after ->prepare, before
++	 * ->enter.  Tell qcom_cpu_die() to park them in SPM power collapse
++	 * instead of a plain WFI, so the RPM sees the whole cluster asleep.
++	 */
++	qcom_rpm_suspending = true;
++	return 0;
++}
++
++static void qcom_rpm_suspend_finish_ops(void)
++{
++	qcom_rpm_suspending = false;
++}
++
 +static const struct platform_suspend_ops qcom_rpm_suspend_ops = {
 +	.valid = suspend_valid_only_mem,
++	.prepare = qcom_rpm_suspend_prepare,
 +	.enter = qcom_rpm_suspend_enter,
++	.finish = qcom_rpm_suspend_finish_ops,
 +};
 +
  static int qcom_smd_rpm_callback(struct rpmsg_device *rpdev,
  				 void *data,
  				 int count,
-@@ -202,11 +502,20 @@ static int qcom_smd_rpm_probe(struct rpmsg_device *rpdev)
+@@ -202,11 +658,21 @@ static int qcom_smd_rpm_probe(struct rpmsg_device *rpdev)
  
  	mutex_init(&rpm->lock);
  	init_completion(&rpm->ack);
@@ -547,6 +761,7 @@ index f2b3e02ab..290d3d973 100644
  
 +	qcom_rpm_mpm_v2_setup(&rpdev->dev);
 +	qcom_rpm_find_spm();
++	qcom_rpm_sleep_setup(&rpdev->dev);
 +
 +	if (!qcom_rpm_suspend_rpm) {
 +		qcom_rpm_suspend_rpm = rpm;

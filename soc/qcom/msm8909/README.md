@@ -711,61 +711,45 @@ There is no `deep` state out of the box, and no generic firmware path:
 * After a plain `s2idle`, the RPM `vlow`/`vmin` counters
   (`/sys/kernel/debug/qcom_stats/`) stay **0**, so the RPM never sleeps.
 
-Experimental WIP (uncommitted at the time of writing):
+Experimental WIP (branch `experimental/deep-suspend`):
 
 * `qcom_smd-rpm`: cache every `QCOM_SMD_RPM_SLEEP_STATE` vote and, in a
   `platform_suspend_ops` `.enter`, re-send the sleep set atomically
-  (`rpmsg_trysend`, no ack wait) right before idling, then power the boot CPU
-  down with `qcom_scm_cpu_power_down()`.  This makes the SoC genuinely enter a
-  low-power state (the run no longer resets immediately); the log shows
-  `PM: suspend entry (deep)` and `flushed 12 sleep reqs (0 failed)`.
-* `platsmp.c`: `qcom_smp_reset_cold_boot()` clears `cold_boot_done` and
-  re-registers the SCM cold-boot address after the wake, so the secondary
-  CPUs are cold-booted instead of relying on a warm IPI.
+  (`rpmsg_trysend`, no ack wait).  The RPM SMD edge IRQ (GIC SPI 168, the
+  `/proc/interrupts` "rpm" line) is masked around the flush so its ack does
+  not abort the collapse.
+* vMPM hand-off: the AP slice at RPM-msg-RAM `0x601d0` is **six arrays of
+  2 words** (`MSM_MPM_NR_MPM_IRQS = 64`): timer(0), enable(1), falling(2),
+  rising(3), polarity(4), status(5).  The earlier stride-4 layout wrote
+  enable/polarity into the wrong registers.  With the correct layout, a
+  timer of `~0ULL` (no arch-timer wake) and pin 62 (SPMI summary, level-high)
+  enabled, the slice is handed to the RPM with an APCS IPC write (bit 1);
+  the RPM wake IRQ (GIC SPI 171) is requested with `IRQF_NO_SUSPEND` and
+  wake-enabled.
+* Power collapse: `.enter` sets the boot CPU's SPM to `PC_MODE|SLP_CMD`
+  (`spm_set_system_sleep`) and calls `qcom_scm_cpu_power_down()` from
+  `cpu_suspend()`, with `qcom_scm_set_warm_boot_addr(cpu_resume_arm)` (the
+  vendor's `SCM_CMD_TERMINATE_PC` path).  A plain WFI was the earlier bug:
+  it returned immediately.
+* `platsmp.c`: during suspend (a flag set from `platform_suspend_ops.prepare`)
+  the secondary CPUs are parked in their own SPM power collapse too, via
+  `qcom_rpm_spm_sleep_cpu()`, instead of a bare hotplug WFI, so the RPM sees
+  the whole cluster asleep.  `qcom_smp_reset_cold_boot()` re-registers the
+  cold-boot vector so they come back through the ACC release.
 
-**Blocker: the wake.**  The RTC alarm does not bring the SoC back; the 120 s
-PMIC watchdog recovers it.  The wake has to go through the always-on MPM
-(vMPM in the RPM message RAM).  The downstream data is known:
-
-* vMPM at RPM-msg-RAM `0x601d0`, **128 pins (register stride 4)**, RPM wake
-  IRQ GIC SPI 171, RPM kick via the APCS IPC at `0xb011008` (bit 1); wake map
-  `<2 216> <48 168> <49 172> <53 104> <58 166> <62 222>` (pin 62 = SPMI
-  summary, the RTC/PMIC path).
-* Wiring the upstream `qcom,mpm` irqchip driver **hangs the boot**: it probes
-  early and touches the vMPM before the SMD/RPM is up (the downstream MPM is a
-  late platform device).
-* A minimal late hand-off in the RPM driver (program the vMPM with stride 4,
-  enable pin 62, kick the IPC, request/wake-enable SPI 171) does make the SoC
-  sleep cleanly and log `vMPM handed to RPM (pin 62, stride 4)`, but the RPM
-  still never asserts the wake IRQ.  The missing piece is the PMIC/SPMI
-  **sleep IRQ routing** (the PMIC wakeup IRQ mask that the downstream
-  `msm_pm`/SPMI driver programs so the RPM sees the RTC alarm), plus the RPM
-  sleep-state trigger and the GCC/rail restore for the secondary cores.
-* The SPM `PC_MODE|SLP_CMD` path (the downstream RPM-assisted power collapse)
-  was also tried: with those `SPM_CTL` bits set and a plain WFI, the WFI
-  returns immediately and the offlined CPUs oops in `arch_cpu_idle_dead`, so
-  it needs the CPU park/resume rework as well.
-* Definitive: the RPM `vlow`/`vmin` `Count` in `/sys/kernel/debug/qcom_stats/`
-  stays **0** after every attempt (SCM collapse, vMPM handoff, SPM
-  `PC_MODE|SLP_CMD`, static `SPM_CTL=0xe`).  The RPM never enters its own
-  sleep state, so it is never monitoring the MPM to wake the AP.  The missing
-  trigger is the downstream RPM/APSS sleep handshake (`msm_pm`/`rpm-smd`),
-  not the MPM wiring.
-* Likely the exact trigger: the downstream `smp2p_sleepstate.c` clears bit 12
-  ("PROC_AWAKE") of the RPM "sleepstate" SMP2P entry on `PM_SUSPEND_PREPARE`
-  and sets it again on `PM_POST_SUSPEND`.  Until the APSS clears it the RPM
-  believes the AP is awake and will not enter Vlow.  The MSM8909 DTS here has
-  no RPM SMP2P "sleepstate" node (the root node only defines modem/WCNSS
-  SMP2P), so wiring it needs the RPM SMP2P SMEM item IDs from the downstream
-  product DTS plus a tiny PM notifier; that is the next concrete step.
-* Fundamental blocker found: the mainline PM core calls
-  `disable_nonboot_cpus()` before `suspend_ops->enter`, hotplug-offlining the
-  secondary CPUs (`qcom_cpu_die()` -> WFI/STBY).  The vendor `msm_pm` does
-  not offline them; it parks each CPU in the SPM power-collapse and lets the
-  RPM own the cluster.  With the mainline model the SPM-PC + WFI resume
-  oopses the offlined CPUs (cold boot) or panics in the idle path (warm
-  boot).  Fixing this needs the suspend path to park CPUs in the SPM instead
-  of hotplug-offlining them -- a PM-core/suspend change, not a driver fix.
+**Current state / remaining blocker: the RPM still never enters Vlow.**
+With the above, a `deep` + 10 s RTC alarm run no longer resets at ~20 s: the
+AP genuinely power-collapses and stays asleep until the 120 s PMIC watchdog
+recovers it.  But `qcom_stats/vlow` and `vmin` still read `Count: 0`
+(`Client Votes: 0x7030703`), so the RPM is not monitoring the MPM and the RTC
+alarm cannot wake the AP.  The remaining suspects are RPM-side sleep
+conditions that the vendor stack sets and mainline does not:
+* the PXO/NOC clocks are `CLK_IS_CRITICAL` in `clk-smd-rpm.c` (the vendor
+  releases the XO in `msm_mpm_suspend_prepare()`), so the APSS may be voting
+  the XO "on" and blocking Vlow;
+* RPM Vlow is a global master state; the modem (MPSS) and WCNSS remoteprocs
+  are running and may need to vote sleep too (the vendor coordinates them);
+* completeness of the 12 flushed APSS sleep votes.
 
 The `s2idle` path remains the supported, reliable suspend state.
 
