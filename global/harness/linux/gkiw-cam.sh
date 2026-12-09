@@ -22,6 +22,9 @@ CAM=$(bus_of 10880000)
 
 echo "S2MPB02 on i2c-$PMIC, front camera on i2c-$CAM"
 
+# The s2mpb02 module normally enables these rails at boot; rewriting them is
+# harmless and keeps this script usable without the module.
+
 # VDDAF 2.8 V, VDDA 2.95 V, VDDIO 1.8 V, VDDD 1.05 V
 # (S2MPB02 LDO16/LDO13/LDO6/LDO5: 0x80 | voltage selector).
 gkiw-i2c "$PMIC" 0x59 w 0x2d 0xd8

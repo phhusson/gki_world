@@ -198,6 +198,11 @@ After writing the four 3J1 rails through the S2MPB02, the sensor answers at
 full sequence are documented in
 [`../linux/README.md`](../linux/README.md#front-camera-probe-s5k3j1).
 
+The S2MPB02 rails are managed by the out-of-tree `s2mpb02` module
+(`global/drivers/mfd/s2mpb02/`).  The board overlay's `/etc/gkiw/boot.sh`
+loads it at boot, so the rails are already enabled before `gkiw-cam.sh` reads
+the sensor.
+
 The S6E3FA7 panel/DSI path is also blocked.  The port's DECON/DSIM source is
 not hardware-tested; on this S10e the debug bring-up found: `samsung,pll-clock-
 frequency` is required in `&dsim0`; with `CONFIG_EXYNOS_IOMMU` off the DECON

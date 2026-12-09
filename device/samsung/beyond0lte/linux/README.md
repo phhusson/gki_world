@@ -322,7 +322,13 @@ ACPM-managed virtual clock on this SoC).  Mainline only muxes the MCLK pad;
 the ID probe succeeds without a mainline CIS clock driver.
 
 `gkiw-cam.sh` performs this sequence (rails, reset, ID read) on the running
-phone.
+phone; the rails are already up when the `s2mpb02` module has loaded.
+
+The `s2mpb02` out-of-tree module (`global/drivers/mfd/s2mpb02/`) registers
+the same five rails with the regulator framework from the DT node under
+`hsi2c24`.  The board boot hook
+(`harness/overlay/etc/gkiw/boot.sh`) insmods it, so a normal boot leaves the
+rails enabled and `gkiw-cam.sh` only has to toggle reset and read the ID.
 
 The LDO value is `0x80 | selector`, with `selector = (mV - 600) /
 (12.5 or 25 mV)`.  The S2MPB02 uses the `USI10_USI` clocks and is probed at

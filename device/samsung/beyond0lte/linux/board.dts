@@ -344,6 +344,60 @@
 };
 
 /*
+ * The S2MPB02 camera PMIC on the camera-PMIC bus.  Only the rails used by
+ * the front S5K3J1 are described for now; they are kept on so the sensor
+ * can be probed without a camera driver.
+ */
+&hsi2c24 {
+	s2mpb02: pmic@59 {
+		compatible = "samsung,s2mpb02";
+		reg = <0x59>;
+
+		regulators {
+			s2mpb02_buck2: s2mpb02-buck2 {
+				regulator-name = "VDD_EXT_1P3_PB02";
+				regulator-min-microvolt = <1300000>;
+				regulator-max-microvolt = <1300000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			s2mpb02_ldo5: s2mpb02-ldo5 {
+				regulator-name = "VDDD_1.05V_VT";
+				regulator-min-microvolt = <1050000>;
+				regulator-max-microvolt = <1050000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			s2mpb02_ldo6: s2mpb02-ldo6 {
+				regulator-name = "VDDIO_1.8V_VT";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			s2mpb02_ldo13: s2mpb02-ldo13 {
+				regulator-name = "VDDA_2.95V_VT";
+				regulator-min-microvolt = <2950000>;
+				regulator-max-microvolt = <2950000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			s2mpb02_ldo16: s2mpb02-ldo16 {
+				regulator-name = "VDDAF_2.8V_VT";
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+		};
+	};
+};
+
+/*
  * USI1 is the SPI master the CS47L93 audio codec answers on, the vendor
  * spi_2.  The chip select is a GPIO (gpp0-7) so it stays asserted across
  * both the address and the data of a register access; the controller's own
