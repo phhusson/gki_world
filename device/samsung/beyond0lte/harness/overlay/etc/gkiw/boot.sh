@@ -12,3 +12,7 @@ fi
 if [ -f /lib/modules/s5k3j1.ko ]; then
 	insmod /lib/modules/s5k3j1.ko
 fi
+
+if [ -f /lib/modules/exynos-csis.ko ]; then
+	insmod /lib/modules/exynos-csis.ko
+fi

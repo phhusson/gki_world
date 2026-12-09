@@ -335,8 +335,24 @@ checks the ID, and registers a source pad with the vendor's default mode
 (3648x2736, SGRBG10, 4 lanes).  Its MCLK is `&cmu_top CLK_DOUT_CMU_CIS_CLK1`
 (26 MHz); the driver enables it together with the rails.  The same boot hook
 loads it; `gkiw-cam.sh` power-cycles the sensor through
-`/sys/bus/i2c/devices/5-0010/power_state` and reads `chip_id`.  Streaming is
-a no-op until the FIMC-IS/CSIS receiver side exists.
+`/sys/bus/i2c/devices/5-0010/power_state` and reads `chip_id`.
+
+### Capture stack: CSIS
+
+The CSIS0 receiver (`csi@17030000`) is up and reports **v5.2.0**
+(`0x05020000`).  It sits in `PD_ISPPRE` (`0x15862500`, bit 0); the board DT
+describes `pd_isppre` and links the S5K3J1 endpoint to `csis0`.  The
+out-of-tree `exynos-csis` module
+(`global/drivers/media/platform/exynos-csis/`) powers the domain, requests
+the CSIS IRQ, and registers a sink/source V4L2 subdev; the board boot hook
+loads it.
+
+The vendor CAL-IF also performs an EL3 TZPC restore (`need_smc =
+0x17010204`, `SMC_CMD_PREAPRE_PD_ONOFF`).  That SMC **hangs** on this setup
+because the ACPM/secure firmware is not running; the bootloader leaves the
+TZPC open, so the plain PMU power bit is sufficient for the CSIS registers.
+The driver keeps ISPPRE on until the D-PHY/VCDMA path exists.  Next: the
+m4s4 D-PHY and the v5.2 VCDMA/DMAOUT capture path.
 
 The LDO value is `0x80 | selector`, with `selector = (mV - 600) /
 (12.5 or 25 mV)`.  The S2MPB02 uses the `USI10_USI` clocks and is probed at
@@ -350,10 +366,11 @@ i2c-5 0x10 0x00  -> 30          (S5K3J1 page/ID byte)
 i2c-5 0x10 r16 0x0002 2 -> a1 01  (ID 0xA101, the vendor rev_reg)
 ```
 
-Actual capture still needs FIMC-IS2, CSIS/MIPI D-PHY and the ISP, which
-mainline does not have; the port used the vendor kernel and Android camera HAL
-under Droidian.  The `gkiw-gpio` helper can sample a pad (for example
-`gkiw-gpio 10 0 1` for `gpp6-0/1`) without changing its pinmux.
+Actual capture still needs the CSIS D-PHY/VCDMA/DMAOUT path and the
+FIMC-IS/ISP stack, which mainline does not have; the port used the vendor
+kernel and Android camera HAL under Droidian.  The `gkiw-gpio` helper can
+sample a pad (for example `gkiw-gpio 10 0 1` for `gpp6-0/1`) without
+changing its pinmux.
 
 ## Panel/DSI (blocked on the controller bring-up)
 

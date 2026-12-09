@@ -205,6 +205,11 @@ the sensor.  The S5K3J1 itself is a minimal V4L2 subdev
 (`global/drivers/media/i2c/s5k3j1/`); the same boot hook loads it and
 `gkiw-cam.sh` reads `/sys/bus/i2c/devices/5-0010/chip_id`.
 
+The capture stack is also started: the boot hook loads `exynos-csis.ko`,
+which powers `PD_ISPPRE` and reports `CSIS version 0x05020000 (v5.2.0)`.
+The D-PHY and VCDMA/DMAOUT path are the next steps; see
+[`../linux/README.md`](../linux/README.md#capture-stack-csis).
+
 The S6E3FA7 panel/DSI path is also blocked.  The port's DECON/DSIM source is
 not hardware-tested; on this S10e the debug bring-up found: `samsung,pll-clock-
 frequency` is required in `&dsim0`; with `CONFIG_EXYNOS_IOMMU` off the DECON

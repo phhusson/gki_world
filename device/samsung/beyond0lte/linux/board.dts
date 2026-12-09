@@ -417,9 +417,51 @@
 
 		port {
 			s5k3j1_ep: endpoint {
+				remote-endpoint = <&csis0_ep>;
 				clock-lanes = <0>;
 				data-lanes = <1 2 3 4>;
 				link-frequencies = /bits/ 64 <1807000000>;
+			};
+		};
+	};
+};
+
+/*
+ * ISPPRE feeds the CSIS/ISP-prefront blocks.  The vendor CAL-IF also does
+ * an EL3 TZPC restore (need_smc = 0x17010204); that SMC hangs when the
+ * ACPM/secure firmware is not running, but the bootloader leaves the TZPC
+ * open and the PMU power bit alone is enough to reach the CSIS registers.
+ */
+&soc {
+	pd_isppre: power-domain@15862500 {
+		compatible = "samsung,exynos9820-pd";
+		reg = <0x15862500 0x20>;
+		#power-domain-cells = <0>;
+		label = "ISPPRE";
+	};
+
+	/*
+	 * CSIS0: MIPI CSI-2 receiver for the front sensor, v5.2.  The
+	 * version/IRQ bring-up is verified; the D-PHY and VCDMA/DMAOUT
+	 * path are the next capture-stack steps.
+	 */
+	csis0: csi@17030000 {
+		compatible = "samsung,exynos9820-csis";
+		reg = <0x17030000 0x1000>, <0x19160b00 0x500>;
+		reg-names = "csi", "phy";
+		interrupts = <GIC_SPI 309 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "csi";
+		clocks = <&cmu_top CLK_GOUT_CMU_ISPPRE_BUS>,
+			 <&cmu_top CLK_DOUT_CMU_CIS_CLK1>;
+		clock-names = "bus", "cis";
+		power-domains = <&pd_isppre>;
+		status = "okay";
+
+		port {
+			csis0_ep: endpoint {
+				remote-endpoint = <&s5k3j1_ep>;
+				clock-lanes = <0>;
+				data-lanes = <1 2 3 4>;
 			};
 		};
 	};
