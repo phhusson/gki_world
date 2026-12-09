@@ -73,11 +73,13 @@ MMU_CTRL = 0x5 (enable), PT_BASE_PPN = table_phys >> 12, MMU_CFG = 0x20000
 The CSIS DMA still does not write the buffer with that map in place.  The
 CSIS transactions are on the **secure** side: the secure SMMU at
 `0x17200000` reads `MMU_CTRL = 0x7` (`CTRL_BLOCK`) with
-`PT_BASE_PPN = 0`, and it is read-only through `SMC_DRM_SEC_SMMU_INFO`.
-The secure camera/TEE firmware normally builds that page table; it is not
-running here.  ACPM is not the blocker: it is already up (the S2MPS19 PMIC
-and CPU DVFS use the mainline `exynos-acpm` stack) and the upstream ACPM
-protocol has no QCH operation.
+`PT_BASE_PPN = 0`, and it is read-only through `SMC_DRM_SEC_SMMU_INFO`;
+the generic secure SFR access (`SMC_CMD_REG`) is also rejected with `-1`
+for both reads and writes.  The secure camera/TEE firmware normally builds
+that page table; it is not running here.  ACPM is not the blocker: it is
+already up (the S2MPS19 PMIC and CPU DVFS use the mainline
+`exynos-acpm` stack) and the upstream ACPM protocol has no QCH
+operation.
 
 The next project is therefore the secure-camera path: either a TEE that
 maps the camera buffers into the secure SMMU, or making the CSIS
