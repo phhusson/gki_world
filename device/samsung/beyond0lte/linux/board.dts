@@ -459,6 +459,22 @@
 	};
 
 	/*
+	 * System MMU for the ISPPRE camera ports ("3AA0, 3AA1, CSIS,
+	 * PDP_STAT").  The CSIS VCDMA is one of its masters; the IOMMU
+	 * driver maps the capture buffer and the VCDMA programs the IOVA.
+	 */
+	sysmmu_cam: iommu@17210000 {
+		compatible = "samsung,exynos-sysmmu";
+		reg = <0x17210000 0x9000>;
+		interrupts = <GIC_SPI 323 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&cmu_top CLK_GOUT_CMU_ISPPRE_BUS>;
+		clock-names = "sysmmu";
+		#iommu-cells = <0>;
+		power-domains = <&pd_isppre>;
+		status = "okay";
+	};
+
+	/*
 	 * CSIS2: MIPI CSI-2 receiver for the front sensor, v5.2.  The front
 	 * S5K3J1 is wired to CSI2 (vendor csi_ch = 2), with the m0s4s4s4-mod
 	 * D-PHY at 0x19162300 and the VCDMA at 0x170c0000.  The D-PHY is
@@ -476,6 +492,7 @@
 			 <&cmu_top CLK_DOUT_CMU_CIS_CLK2>;
 		clock-names = "bus", "cis";
 		power-domains = <&pd_isppre>;
+		iommus = <&sysmmu_cam>;
 		samsung,pmu-syscon = <&pmu_system_controller>;
 		samsung,isppre-sysreg = <&sysreg_isppre>;
 		samsung,pmu-iso-offset = <0x730>;

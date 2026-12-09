@@ -209,6 +209,62 @@ reimplement the minimal TEE socket + TEEC message layer (rather than run
 the bionic vendor daemons) and then reverse the camera TA/RTA buffer
 mapping command.
 
+## Secure-camera SMC interface (SECCAM)
+
+The vendor does not drive the secure camera through a TA for normal
+capture.  It has a dedicated SMC API (`include/linux/smc.h`):
+
+```text
+SMC_SECCAM_SETENV       0x82002130   (channel mask, heap id)
+SMC_SECCAM_INIT         0x82002131   (secure heap addr, size)
+SMC_SECCAM_INIT_NSBUF   0x82002134   (non-secure heap addr, size)
+SMC_SECCAM_PREPARE      0x82002135
+SMC_SECCAM_UNPREPARE    0x82002136
+SMC_SECCAM_GETSTATUS    0x82002137
+```
+
+All of these work from the mainline kernel with the S10e heaps already
+reserved in `board.dts` (secure 34 MB at `0x96000000`, non-secure CMA at
+`0x98200000`):
+
+```text
+SETENV(0x14, 11)                  -> 0
+INIT(0x96000000, 0x2200000)       -> 0
+INIT_NSBUF(0x98200000, 0xe00000)  -> 0
+PREPARE / UNPREPARE               -> 0
+GETSTATUS                         -> 0x9102
+```
+
+A second call returns `0x1001` (already initialised).  This is the whole
+vendor secure-camera bring-up, with no `tzdaemon`, TA or RTA.
+
+It does **not** unblock the CSIS VCDMA, though: the CSIS still counts
+frames (90 in the test) while the 10-20 MB capture buffer keeps the
+`0xAA` fill pattern.  `INIT_NSBUF` maps the heaps for the secure-camera
+(ISP) path, not for the CSIS port.
+
+The CSIS2 VCDMA is a master of the **non-secure** SMMU at
+`0x17210000` (port name `3AA0, 3AA1, CSIS, PDP_STAT`); the vendor CSIS
+node has `iommus = <0x35>` pointing at it.  `sysmmu,secure_base =
+<0x17200000>` is only for the secure fault interrupt, not the data
+path.  The DT now has this SMMU node and the CSIS `iommus` link.
+
+Mainline's `exynos-iommu` driver cannot be used as-is here: with
+`CONFIG_EXYNOS_IOMMU` enabled it hangs while probing the SMMU (a bus
+stall on the SMMU registers, even with PD_ISPPRE powered by the CSIS
+probe).  The vendor `drivers/iommu/exynos-iommu.c` fork is the one that
+knows the Exynos9820 sequencing (`sysmmu,secure_base`,
+`sysmmu,tlb_property`, explicit power/TZPC handling).  Porting that
+fork, or replicating its context-bank setup in this driver, is the next
+step; the earlier hand-programmed flat identity map missed the CSIS
+context bank.
+
+For completeness, the TA/RTA route is not the CSIS SMMU: `PROCA`
+(`...0050524f4341`) is a Trustonic driver TA with `GetFunctionCallTableIsp`,
+`...000000020081` is the TUI display TA (DECON/IDMA/SMMU/FB), and
+`fimc_is_rta.bin` is the FIMC-IS algorithm firmware (AF/PDP), not the
+camera page-table builder.
+
 ## Vendor references
 
 - `fimc-is2/sensor/csi2/fimc-is-hw-csi-v5_2.{c,h}`: CSIS v5.2 registers,
