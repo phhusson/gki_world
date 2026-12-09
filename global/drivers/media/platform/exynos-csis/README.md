@@ -105,6 +105,14 @@ driver, the TEE client (`tzdaemon`, `libteecl` and the TA images on
 `/vendor/tee`) and the camera RTA (`fimc_is_rta.bin`), which builds the
 secure SMMU page table and drives the secure camera.
 
+The TEE client is the standard GlobalPlatform `libteecl` on `/dev/tzdev`;
+the camera TA/RTA is selected by the vendor HAL from `/vendor/tee`, and
+the secure page table is built inside the TA.  The kernel side is the
+`tzdev` driver (about 8.5k lines, with ION, crypto and Exynos IWI
+dependencies).  There is no small extractable snippet: the secure camera
+is the vendor TEE + camera TA/RTA + FIMC-IS pipeline, a separate
+secure-world project rather than a kernel patch.
+
 The `SMC_DRM_*` secure-buffer APIs (`MAKE_PGTABLE`, `SECMEM_INFO`,
 `SECBUF_PROT`) are therefore TEE/RTA operations, not raw kernel SMCs; a
 direct `SMC_DRM_SECMEM_INFO` probe hung because the TEE client/RTA was
