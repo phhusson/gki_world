@@ -1,12 +1,12 @@
 From: gki_world <gkiw@example.com>
 Subject: [WIP] msm8909: RPM/SPM deep-suspend attempts
 
-Experimental.  Faithful port of the vendor deep-suspend sequence:
-RPM sleep-set flush with the SMD edge IRQ masked, correct vMPM
-layout (2-word arrays, ~0 timer, pin 62 level-high), SCM terminate-PC
-with the warm-boot vector, and secondaries parked in SPM PC.
-The AP now power-collapses and stays asleep, but the RPM still
-never enters Vlow, so the RTC cannot wake it.  See
+Experimental.  Vendor-faithful deep-suspend port: RPM sleep-set flush
+with the SMD edge IRQ masked, correct vMPM layout/timer/pin, SCM
+terminate-PC with the cpu_resume warm vector, all four SPMs in
+PC_MODE|SLP_CMD, and an explicit XO/PCNOC sleep-vote release.
+The AP genuinely power-collapses; the RPM still never enters Vlow and
+the RTC cannot wake it (XO/NOC and MPSS/WCNSS ruled out).  See
 soc/qcom/msm8909/README.md for the full analysis.
 ---
 diff --git a/arch/arm/mach-qcom/platsmp.c b/arch/arm/mach-qcom/platsmp.c
@@ -186,7 +186,7 @@ index 8d569f7c5..869b64fd5 100644
  
  remove_domain:
 diff --git a/drivers/soc/qcom/smd-rpm.c b/drivers/soc/qcom/smd-rpm.c
-index f2b3e02ab..42834df3b 100644
+index f2b3e02ab..bea9bb921 100644
 --- a/drivers/soc/qcom/smd-rpm.c
 +++ b/drivers/soc/qcom/smd-rpm.c
 @@ -6,14 +6,30 @@
@@ -228,7 +228,7 @@ index f2b3e02ab..42834df3b 100644
   */
  struct qcom_smd_rpm {
  	struct rpmsg_endpoint *rpm_channel;
-@@ -31,7 +48,268 @@ struct qcom_smd_rpm {
+@@ -31,8 +48,269 @@ struct qcom_smd_rpm {
  	struct completion ack;
  	struct mutex lock;
  	int ack_status;
@@ -242,8 +242,8 @@ index f2b3e02ab..42834df3b 100644
 +	u32 id;
 +	size_t len;
 +	u8 data[];
-+};
-+
+ };
+ 
 +/*
 + * Minimal MSM8909 vMPM hand-off.  The AP owns a vMPM slice (64 pins) at the
 + * start of the RPM message RAM.  Before the SCM power-down it is programmed
@@ -256,7 +256,7 @@ index f2b3e02ab..42834df3b 100644
 +	void __iomem *vmpm;
 +	void __iomem *ipc;
 +	int irq;
- };
++};
 +static struct qcom_rpm_mpm_v2 *qcom_rpm_mpm_v2;
 +
 +/*
@@ -494,9 +494,10 @@ index f2b3e02ab..42834df3b 100644
 +	return 0;
 +}
 +EXPORT_SYMBOL_GPL(qcom_rpm_spm_sleep_cpu);
- 
++
  /**
   * struct qcom_rpm_header - header for all rpm requests and responses
+  * @service_type:	identifier of the service
 @@ -82,22 +360,39 @@ struct qcom_rpm_message {
  #define RPM_MSG_TYPE_ERR		0x00727265 /* "err\0" */
  #define RPM_MSG_TYPE_MSG_ID		0x2367736d /* "msg#" */
@@ -578,7 +579,7 @@ index f2b3e02ab..42834df3b 100644
  		goto out;
  
  	left = wait_for_completion_timeout(&rpm->ack, RPM_REQUEST_TIMEOUT);
-@@ -139,11 +436,170 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
+@@ -139,11 +436,204 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
  
  out:
  	kfree(pkt);
@@ -676,6 +677,36 @@ index f2b3e02ab..42834df3b 100644
 +		sent, failed);
 +}
 +
++/*
++ * The clock framework keeps the main bi_tcxo (XO) and pcnoc clocks enabled
++ * while the AP is up, so their cached sleep votes carry the active rate and
++ * stop the RPM from gating the XO.  The downstream msm_mpm_suspend_prepare()
++ * releases the XO explicitly; do the same by voting them off in the sleep
++ * set just before the collapse.
++ */
++static void qcom_rpm_release_xo(struct qcom_smd_rpm *rpm)
++{
++	struct {
++		__le32 key;
++		__le32 nbytes;
++		__le32 value;
++	} req = {
++		.key = cpu_to_le32(QCOM_RPM_SMD_KEY_ENABLE),
++		.nbytes = cpu_to_le32(sizeof(u32)),
++		.value = cpu_to_le32(0),
++	};
++	int xo, pcnoc;
++
++	xo = __qcom_rpm_try_send(rpm, QCOM_SMD_RPM_SLEEP_STATE,
++				 QCOM_SMD_RPM_MISC_CLK, 0, &req, sizeof(req));
++
++	req.key = cpu_to_le32(QCOM_RPM_SMD_KEY_RATE);
++	pcnoc = __qcom_rpm_try_send(rpm, QCOM_SMD_RPM_SLEEP_STATE,
++				    QCOM_SMD_RPM_BUS_CLK, 0, &req, sizeof(req));
++
++	pr_info("qcom_smd_rpm: xo off %d, pcnoc off %d\n", xo, pcnoc);
++}
++
 +static int qcom_rpm_suspend_finish(unsigned long arg)
 +{
 +	/*
@@ -690,15 +721,19 @@ index f2b3e02ab..42834df3b 100644
 +
 +static int qcom_rpm_suspend_enter(suspend_state_t state)
 +{
-+	pr_info("qcom_smd_rpm: entering RPM deep sleep\n");
++	pr_info("qcom_smd_rpm: entering RPM deep sleep (spm %px [%px %px %px %px])\n",
++		qcom_rpm_spm, qcom_rpm_spm_cpu[0], qcom_rpm_spm_cpu[1],
++		qcom_rpm_spm_cpu[2], qcom_rpm_spm_cpu[3]);
 +
 +	/* Keep the RPM ack edge from aborting the SPM power collapse. */
 +	if (qcom_rpm_smd_irq > 0)
 +		disable_irq_nosync(qcom_rpm_smd_irq);
 +	qcom_rpm_dump_pending("pre");
 +
-+	if (qcom_rpm_suspend_rpm)
++	if (qcom_rpm_suspend_rpm) {
 +		qcom_rpm_flush_sleep_set(qcom_rpm_suspend_rpm);
++		qcom_rpm_release_xo(qcom_rpm_suspend_rpm);
++	}
 +	qcom_rpm_mpm_v2_sleep();
 +	if (qcom_rpm_spm)
 +		spm_set_system_sleep(qcom_rpm_spm);
@@ -749,7 +784,7 @@ index f2b3e02ab..42834df3b 100644
  static int qcom_smd_rpm_callback(struct rpmsg_device *rpdev,
  				 void *data,
  				 int count,
-@@ -202,11 +658,21 @@ static int qcom_smd_rpm_probe(struct rpmsg_device *rpdev)
+@@ -202,11 +692,21 @@ static int qcom_smd_rpm_probe(struct rpmsg_device *rpdev)
  
  	mutex_init(&rpm->lock);
  	init_completion(&rpm->ack);
@@ -772,7 +807,7 @@ index f2b3e02ab..42834df3b 100644
  }
  
 diff --git a/drivers/soc/qcom/spm.c b/drivers/soc/qcom/spm.c
-index f75659fff..eb92db8df 100644
+index f75659fff..6a4bda9a2 100644
 --- a/drivers/soc/qcom/spm.c
 +++ b/drivers/soc/qcom/spm.c
 @@ -69,6 +69,7 @@ struct spm_reg_data {
@@ -797,7 +832,7 @@ index f75659fff..eb92db8df 100644
  };
  
  /* SPM register data for 8916 */
-@@ -301,6 +304,26 @@ void spm_set_low_power_mode(struct spm_driver_data *drv,
+@@ -301,6 +304,28 @@ void spm_set_low_power_mode(struct spm_driver_data *drv,
  	ctl_val |= SPM_CTL_EN;
  	spm_register_write_sync(drv, SPM_REG_SPM_CTL, ctl_val);
  }
@@ -818,13 +853,15 @@ index f75659fff..eb92db8df 100644
 +	ctl_val |= start_index << SPM_CTL_INDEX_SHIFT;
 +	ctl_val |= SPM_CTL_EN;
 +	ctl_val |= BIT(16) | BIT(17);	/* PC_MODE | SLP_CMD */
++	pr_info("spm: %s sleeping ctl=%#x (was %#x)\n",
++		dev_name(drv->dev), ctl_val, spm_register_read(drv, SPM_REG_SPM_CTL));
 +	spm_register_write_sync(drv, SPM_REG_SPM_CTL, ctl_val);
 +}
 +EXPORT_SYMBOL_GPL(spm_set_system_sleep);
  
  static int spm_set_voltage_sel(struct regulator_dev *rdev, unsigned int selector)
  {
-@@ -548,6 +571,10 @@ static int spm_dev_probe(struct platform_device *pdev)
+@@ -548,6 +573,10 @@ static int spm_dev_probe(struct platform_device *pdev)
  	spm_register_write(drv, SPM_REG_PMIC_DATA_1,
  				drv->reg_data->pmic_data[1]);
  

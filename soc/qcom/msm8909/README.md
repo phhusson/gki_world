@@ -740,16 +740,21 @@ Experimental WIP (branch `experimental/deep-suspend`):
 **Current state / remaining blocker: the RPM still never enters Vlow.**
 With the above, a `deep` + 10 s RTC alarm run no longer resets at ~20 s: the
 AP genuinely power-collapses and stays asleep until the 120 s PMIC watchdog
-recovers it.  But `qcom_stats/vlow` and `vmin` still read `Count: 0`
-(`Client Votes: 0x7030703`), so the RPM is not monitoring the MPM and the RTC
-alarm cannot wake the AP.  The remaining suspects are RPM-side sleep
-conditions that the vendor stack sets and mainline does not:
-* the PXO/NOC clocks are `CLK_IS_CRITICAL` in `clk-smd-rpm.c` (the vendor
-  releases the XO in `msm_mpm_suspend_prepare()`), so the APSS may be voting
-  the XO "on" and blocking Vlow;
-* RPM Vlow is a global master state; the modem (MPSS) and WCNSS remoteprocs
-  are running and may need to vote sleep too (the vendor coordinates them);
-* completeness of the 12 flushed APSS sleep votes.
+recovers it.  Verified at the WFI:
+* all four SPMs hold `SPM_CTL=0x3005f` (`PC_MODE|SLP_CMD|index5|0xf`);
+* the vMPM hand-off and the RPM SMD IRQ masking run;
+* the XO (`MISC_CLK` 0) and PCNOC (`BUS_CLK` 0) sleep votes are explicitly
+  pushed to 0 (the RPM send succeeds);
+* with both MPSS and WCNSS remoteprocs stopped (`offline`) the result is
+  unchanged.
+
+Yet `qcom_stats/vlow`/`vmin` still read `Count: 0` (`Client Votes:
+0x7030703`) and the RTC never wakes the AP.  So the remaining piece is the
+RPM/PMIC sleep handshake, not the APSS side: either the RPM needs a sleep
+state trigger mainline does not send, or the PMIC sleep/SPMI wake IRQ
+routing (what the downstream SPMI/`msm_pm` code programs so the RPM sees the
+RTC alarm) is missing.  The `vlow`/`vmin` counters may also be a stats
+artifact; the hard symptom is that the RPM never wakes the AP.
 
 The `s2idle` path remains the supported, reliable suspend state.
 
