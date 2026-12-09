@@ -127,10 +127,47 @@ runtime; build it with `global/harness/linux/fetch-armv7-root.sh` and pass
 `ARMV7_ROOT=~/armhf-root` to the initramfs builder. The scan can take up to a
 minute, so keep the host heartbeat running.
 
+## GNSS
+
+The modem Q6 exposes the QMI Location service (`Location service (~ PDS v2)`,
+QRTR port 50). `qmicli -d qrtr://0 --loc-get-nmea-types` returns
+`gga, rmc, gsv, gsa, vtg, pqxfi`. The `gkiw-gnss` helper
+(`global/harness/linux/gkiw-gnss.c`) opens `qrtr://0`, allocates a LOC client,
+registers the NMEA event, connects the `nmea` signal, then starts the engine
+(`LOC_START`, session 0, periodic fixes at 1 s):
+
+```text
+# gkiw-gnss
+NMEA registered
+LOC started
+$GPVTG,,T,,M,,N,,K,N*2C
+$GPGSA,A,1,,,,,,,,,,,,,,,*1E
+$GPGGA,,,,,,0,,,,,,,,*66
+$GPRMC,,V,,,,,,,,,,N*53
+...
+```
+
+The sentences stream at 1 Hz. Indoors the GGA fix quality is 0 and RMC is
+void, which is expected; the engine itself is running. Outdoors it should
+produce a fix (not verified on this unit yet). The helper needs the armhf
+`libqmi-glib`, `libqrtr-glib` and `glib` development headers at build time.
+
 ## Storage and input
 
 * **eMMC**: `&sdhc_1` (8-bit, HS200) on the PM8909 L5/L8 rails. The stock
   Android GPT is readable as `mmcblk0` with 29 partitions.
+* **microSD**: `&sdhc_2` (4-bit) on the same PM8909 L8 (vmmc) / L5 (vqmmc)
+  rails, card-detect on TLMM GPIO 38 (active high, pull-down). Linux
+  registers the host and acquires the CD GPIO:
+
+  ```text
+  sdhci_msm 7864900.sdhci: Got CD GPIO
+  mmc1: SDHCI controller on 7864900.sdhci [7864900.sdhci] using ADMA
+  ```
+
+  No card was available to verify enumeration; inserting one should create
+  `mmcblk1`. If it is not detected, flip the `cd-gpios` polarity (the stock
+  pinctrl pulls the pin down, so active-high is the current guess).
 * **Keys**: PMIC `pwrkey` (power) and `resin` (volume down, `KEY_VOLUMEDOWN`),
   plus TLMM GPIO 90 as `gpio-keys` volume up (active low).
 * **Touchscreen**: FocalTech FT6436 at I2C address `0x38` on **BLSP1 QUP5**
@@ -262,6 +299,24 @@ description, so the back sensor is expected to be an SK Hynix HI-843 at
 7-bit `0x20`. It does not ACK at `0x20` on this unit, so the actual sensor
 variant is still to be identified. Full capture additionally needs CAMSS
 VFE 3.2 support.
+
+## Suspend
+
+The RTC alarm wake works from `s2idle`: set
+`echo +20 > /sys/class/rtc/rtc0/wakealarm` and `echo mem > /sys/power/state`,
+and `rtc-pm8xxx` wakes the SoC (`PM: suspend exit`, `suspend_stats/success`
+increments) with the console and heartbeat coming back afterwards.
+
+The ~20 s post-resume hard reset that used to follow was the APCS watchdog at
+`0xb017000`, armed by U-Boot and never taken over by Linux; `/init` now
+disarms it at boot.  The full analysis, the other eliminated causes and the
+PMIC-watchdog safety-net test are in `soc/qcom/msm8909/README.md` under
+"Suspend (s2idle)".
+
+There is no `deep` state on this firmware: it reports no PSCI `SYSTEM_SUSPEND`
+(`PSCIv65535.65518`), and the RPM `vlow`/`vmin` counters stay 0 across
+`s2idle`, so the RPM/XO low-power path is not entered.  See the SoC README
+for the RPM/SPM work that a real `deep` state would need.
 
 ## Build (ARMv7)
 

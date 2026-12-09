@@ -39,6 +39,7 @@ mkdir -p "$TMP/root/bin"
 "$CC" -static -O2 $CFLAGS -o "$TMP/root/init" "$ROOT/global/harness/linux/init.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-i2c" "$ROOT/global/harness/linux/gkiw-i2c.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-drmtest" "$ROOT/global/harness/linux/gkiw-drmtest.c"
+"$CC" -static -O2 -o "$TMP/root/bin/gkiw-gputest" "$ROOT/global/harness/linux/gkiw-gputest.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-vib" "$ROOT/global/harness/linux/gkiw-vib.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-vibtest" "$ROOT/global/harness/linux/gkiw-vibtest.c" -lm
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-aplay" "$ROOT/global/harness/linux/gkiw-aplay.c" -lm
@@ -47,6 +48,18 @@ mkdir -p "$TMP/root/bin"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-audiotest" "$ROOT/global/harness/linux/gkiw-audiotest.c" -lm
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-vcm" "$ROOT/global/harness/linux/gkiw-vcm.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-bt" "$ROOT/global/harness/linux/gkiw-bt.c"
+
+# QMI LOC GNSS helper (needs an armhf libqmi/libqrtr/glib dev sysroot).
+if [ -n "${QMI_SYSROOT:-}" ]; then
+	QMI_ROOTFS=${QMI_ROOTFS:-$QMI_SYSROOT}
+	QMI_PC_LIBDIR=${QMI_PC_LIBDIR:-$QMI_SYSROOT/usr/lib/arm-linux-gnueabihf/pkgconfig:$QMI_SYSROOT/usr/share/pkgconfig}
+	QMI_CFLAGS=$(PKG_CONFIG_SYSROOT_DIR=$QMI_SYSROOT PKG_CONFIG_LIBDIR=$QMI_PC_LIBDIR pkg-config --cflags qmi-glib qrtr-glib)
+	QMI_LIBS=$(PKG_CONFIG_SYSROOT_DIR=$QMI_SYSROOT PKG_CONFIG_LIBDIR=$QMI_PC_LIBDIR pkg-config --libs qmi-glib qrtr-glib)
+	"$CC" --sysroot=$QMI_SYSROOT -Wl,--sysroot=$QMI_SYSROOT $QMI_CFLAGS \
+		-O2 -o "$TMP/root/bin/gkiw-gnss" "$ROOT/global/harness/linux/gkiw-gnss.c" \
+		$QMI_LIBS -L"$QMI_ROOTFS/usr/lib/arm-linux-gnueabihf"
+	echo "initramfs: added gkiw-gnss"
+fi
 # Optional out-of-tree modules: build the gki_world modules against KERNEL_DIR
 # and install the .ko files for the boot hook (or insmod) to load.
 if [ -n "${KERNEL_DIR:-}" ]; then
@@ -101,6 +114,20 @@ if [ -f "$FW/non-hlos/image/modem.mdt" ]; then
 	cp "$FW"/non-hlos/image/modem.b* "$TMP/root/lib/firmware/qcom/msm8909/"
 	echo "initramfs: added modem firmware from $FW"
 fi
+
+# Adreno a3xx firmware, needed for the GPU render node.
+GPU_FW=${GPU_FW:-/usr/lib/firmware/qcom}
+for f in a300_pfp.fw a300_pm4.fw; do
+	if [ -f "$GPU_FW/$f" ]; then
+		mkdir -p "$TMP/root/lib/firmware/qcom"
+		cp "$GPU_FW/$f" "$TMP/root/lib/firmware/qcom/"
+	elif [ -f "$GPU_FW/$f.zst" ] && command -v zstd >/dev/null 2>&1; then
+		mkdir -p "$TMP/root/lib/firmware/qcom"
+		zstd -d -q -o "$TMP/root/lib/firmware/qcom/$f" "$GPU_FW/$f.zst"
+	else
+		echo "initramfs: $f not found, GPU will not load" >&2
+	fi
+done
 
 cp "$BUSYBOX" "$TMP/root/bin/busybox"
 chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-i2c" "$TMP/root/bin/busybox"

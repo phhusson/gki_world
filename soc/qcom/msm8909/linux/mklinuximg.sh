@@ -26,7 +26,7 @@ OUTPUT=$4
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 MKBOOTIMG=$HERE/../../../../global/harness/2ndstage/scripts/mkbootimg.sh
 
-CMDLINE=${GKIW_CMDLINE:-ignore_loglevel panic=10 oops=panic}
+CMDLINE=${GKIW_CMDLINE:-ignore_loglevel panic=10 oops=panic msm.separate_gpu_kms=1}
 
 GKIW_BOOTIMG_HEADER_SIZE=0 \
 GKIW_BOOTIMG_COMPRESS=none \

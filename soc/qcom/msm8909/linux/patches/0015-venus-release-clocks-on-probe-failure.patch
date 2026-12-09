@@ -1,0 +1,18 @@
+diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
+--- a/drivers/media/platform/qcom/venus/core.c
++++ b/drivers/media/platform/qcom/venus/core.c
+@@ -516,6 +516,14 @@
+ err_firmware_deinit:
+ 	venus_firmware_deinit(core);
+ err_runtime_disable:
++	/*
++	 * pm_runtime_get_sync() above resumed the core (clocks and power
++	 * domains) before the firmware was loaded.  hfi_core_suspend() cannot
++	 * run because HFI was never initialised, so release the hardware here
++	 * instead of leaving the clocks running after a failed probe.
++	 */
++	if (pm_runtime_active(dev) && core->pm_ops->core_power)
++		core->pm_ops->core_power(core, POWER_OFF);
+ 	pm_runtime_put_noidle(dev);
+ 	pm_runtime_disable(dev);
+ 	pm_runtime_set_suspended(dev);

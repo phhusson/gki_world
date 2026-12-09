@@ -1,0 +1,15 @@
+diff --git a/drivers/gpu/drm/msm/adreno/a3xx_gpu.c b/drivers/gpu/drm/msm/adreno/a3xx_gpu.c
+--- a/drivers/gpu/drm/msm/adreno/a3xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a3xx_gpu.c
+@@ -584,7 +584,10 @@
+ 	icc_path = devm_of_icc_get(&pdev->dev, "gfx-mem");
+ 	if (IS_ERR(icc_path)) {
+ 		ret = PTR_ERR(icc_path);
+-		goto fail;
++		/* allow -ENODATA, the GPU memory path is optional */
++		if (ret != -ENODATA)
++			goto fail;
++		icc_path = NULL;
+ 	}
+ 
+ 	ocmem_icc_path = devm_of_icc_get(&pdev->dev, "ocmem");

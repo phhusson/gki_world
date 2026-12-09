@@ -98,6 +98,16 @@
 	status = "okay";
 };
 
+&sdhc_2 {
+	status = "okay";
+	vmmc-supply = <&pm8909_l8>;
+	vqmmc-supply = <&pm8909_l5>;
+	cd-gpios = <&tlmm 38 GPIO_ACTIVE_HIGH>;
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&sdc2_clk_on &sdc2_cmd_on &sdc2_data_on &sdc2_cd_on>;
+	pinctrl-1 = <&sdc2_clk_off &sdc2_cmd_off &sdc2_data_off &sdc2_cd_off>;
+};
+
 &usb_hs_phy {
 	/* v1p8/v3p3 supplies come from qcom-msm8909-pm8909.dtsi (L7/L13). */
 	extcon = <&pm8909_charger>;
@@ -197,6 +207,69 @@
 		 * DMA).
 		 */
 		status = "okay";
+	};
+
+	gpu_iommu: iommu@1f08000 {
+		compatible = "qcom,msm-iommu-v2";
+		reg = <0x1f08000 0x1000>;
+		ranges = <0 0x1f08000 0x10000>;
+
+		clocks = <&gcc GCC_SMMU_CFG_CLK>,
+			 <&gcc GCC_GFX_TCU_CLK>;
+		clock-names = "iface", "bus";
+
+		qcom,iommu-secure-id = <18>;
+
+		#address-cells = <1>;
+		#size-cells = <1>;
+		#iommu-cells = <1>;
+
+		/* GFX3D_USER */
+		iommu-ctx@1000 {
+			compatible = "qcom,msm-iommu-v2-ns";
+			reg = <0x1000 0x1000>;
+			interrupts = <GIC_SPI 241 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		/* GFX3D_PRIV */
+		iommu-ctx@2000 {
+			compatible = "qcom,msm-iommu-v2-ns";
+			reg = <0x2000 0x1000>;
+			interrupts = <GIC_SPI 242 IRQ_TYPE_LEVEL_HIGH>;
+		};
+	};
+
+	gpu: gpu@1c00000 {
+		compatible = "qcom,adreno-306.0", "qcom,adreno";
+		reg = <0x1c00000 0x20000>;
+		reg-names = "kgsl_3d0_reg_memory";
+		interrupts = <GIC_SPI 33 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "kgsl_3d0_irq";
+
+		clocks = <&gcc GCC_OXILI_GFX3D_CLK>,
+			 <&gcc GCC_OXILI_AHB_CLK>,
+			 <&gcc GCC_BIMC_GFX_CLK>,
+			 <&gcc GCC_BIMC_GPU_CLK>,
+			 <&gcc GFX3D_CLK_SRC>;
+		clock-names = "core", "iface", "mem_iface",
+			      "alt_mem_iface", "gfx3d";
+
+		power-domains = <&gcc OXILI_GDSC>;
+		operating-points-v2 = <&gpu_opp_table>;
+		iommus = <&gpu_iommu 1>, <&gpu_iommu 2>;
+		#cooling-cells = <2>;
+		status = "okay";
+
+		gpu_opp_table: opp-table {
+			compatible = "operating-points-v2";
+
+			opp-409600000 {
+				opp-hz = /bits/ 64 <409600000>;
+			};
+			opp-19200000 {
+				opp-hz = /bits/ 64 <19200000>;
+			};
+		};
 	};
 
 	mdp3: display-controller@1a00000 {
@@ -333,6 +406,20 @@
 		function = "gpio";
 		drive-strength = <6>;
 		bias-pull-up;
+	};
+
+	sdc2_cd_on: sdc2-cd-on-state {
+		pins = "gpio38";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	sdc2_cd_off: sdc2-cd-off-state {
+		pins = "gpio38";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
 	};
 };
 

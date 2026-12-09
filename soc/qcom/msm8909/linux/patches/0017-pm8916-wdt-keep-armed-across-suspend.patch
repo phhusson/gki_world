@@ -1,0 +1,58 @@
+From: gki_world <gkiw@example.com>
+Subject: [PATCH] watchdog: pm8916: keep armed across suspend, log PON reasons
+
+Keep the PMIC PON watchdog enabled while the system is in s2idle so a
+failed RTC wake still resets the device, and decode the PON reason
+registers at probe for reset-cause debugging.
+---
+--- a/drivers/watchdog/pm8916_wdt.c
++++ b/drivers/watchdog/pm8916_wdt.c
+@@ -192,7 +192,17 @@
+ 		return err;
+ 	}
+ 
+-	dev_dbg(dev, "POFF reason: %#x %#x\n", poff[0], poff[1]);
++	dev_info(dev, "POFF reason: %#x %#x\n", poff[0], poff[1]);
++	{
++		u8 rsn[8];
++		int e = regmap_bulk_read(wdt->regmap, wdt->baseaddr + 0x08,
++					 rsn, sizeof(rsn));
++
++		if (!e)
++			dev_info(dev, "PON reasons: reason=%02x/%02x warm=%02x/%02x poff=%02x/%02x soft=%02x/%02x\n",
++				 rsn[0], rsn[1], rsn[2], rsn[3], rsn[4], rsn[5],
++				 rsn[6], rsn[7]);
++	}
+ 	if (poff[0] & PON_POFF_REASON1_PMIC_WD)
+ 		wdt->wdev.bootstatus |= WDIOF_CARDRESET;
+ 	if (poff[1] & PON_POFF_REASON2_UVLO)
+@@ -237,9 +247,14 @@
+ {
+ 	struct pm8916_wdt *wdt = dev_get_drvdata(dev);
+ 
+-	if (watchdog_active(&wdt->wdev))
+-		return pm8916_wdt_stop(&wdt->wdev);
+-
++	/*
++	 * Keep the PMIC watchdog armed across s2idle.  It counts during
++	 * suspend, so a failed RTC wake still resets the device, and there
++	 * is no resume path that re-enables the reset without reloading the
++	 * stage-1 timer.
++	 */
++	dev_info(dev, "suspend: active=%d timeout=%u (keeping armed)\n",
++		 watchdog_active(&wdt->wdev), wdt->wdev.timeout);
+ 	return 0;
+ }
+ 
+@@ -247,9 +262,8 @@
+ {
+ 	struct pm8916_wdt *wdt = dev_get_drvdata(dev);
+ 
+-	if (watchdog_active(&wdt->wdev))
+-		return pm8916_wdt_start(&wdt->wdev);
+-
++	dev_info(dev, "resume: active=%d timeout=%u\n",
++		 watchdog_active(&wdt->wdev), wdt->wdev.timeout);
+ 	return 0;
+ }
+ 

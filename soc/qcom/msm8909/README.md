@@ -21,6 +21,8 @@ patches in `linux/patches/` apply to that tree:
 | `0009` | pm8916-bms-vm: guard the FIFO IRQ before the psy is registered |
 | `0010` | qcom_smd: propagate `-EPROBE_DEFER` from edge registration |
 | `0011` | Venus VPU resources for msm8909 (core0 clock/domain, non-fatal HFI 0x1006), pre-auth secure-IOMMU setup, resume restore, runtime-PM links; 720p H.264 decode works with the stock firmware |
+| `0015` | Venus: release clocks and power domains when probe fails before HFI init (avoids leaving the VPU clocks running when the firmware is missing) |
+| `0016` | a3xx: make the `gfx-mem` interconnect path optional (MSM8909 has no ICC provider yet) |
 
 ## RPM / regulators
 
@@ -230,7 +232,10 @@ load/frequency table, register presets), the core0 clock/domain handling,
 the pre-auth secure-IOMMU setup, the resume-time secure-cfg restore and the
 runtime-PM device links.  The driver is upstream `qcom-venus`; the fragment
 enables `CONFIG_VIDEO_QCOM_VENUS` and `CONFIG_V4L_MEM2MEM_DRIVERS`.  The
-stock firmware is `VIDEO.VE.3.0-00044` (HFI 1xx).
+stock firmware is `VIDEO.VE.3.0-00044` (HFI 1xx).  If the firmware is not
+installed, `venus_probe()` fails before HFI is initialised; `patches/0015`
+releases the clocks and power domains on that path so the VPU does not stay
+clocked while the device sits idle.
 
 Hardware capabilities, from the stock `msm_vidc` data for this SoC:
 
@@ -339,6 +344,56 @@ The CP/secure video buffers come from the secure ION heap, not from
 `venus_qseecom_mem`; the CP/VA ranges are programmed with
 `qcom_scm_mem_protect_video_var(0, 0x5dc00000, 0x1000000, 0x24800000)`.
 
+## GPU (Adreno)
+
+The MSM8909 Adreno 304 (a306) is brought up with the mainline `msm` DRM
+driver in render-only mode. The GPU node is at `0x1c00000` (IRQ 33), with the
+GPU IOMMU at `0x1f08000`, the `OXILI_GDSC`, and the `gfx3d`/`ahb`/`bimc`
+clocks. Because the display is the separate MDP3 driver, the kernel is booted
+with `msm.separate_gpu_kms=1` so the GPU probes standalone instead of waiting
+for a display master; `/dev/dri/renderD128` is the resulting render node.
+`patches/0016` makes the `gfx-mem` interconnect path optional (MSM8909 has no
+mainline interconnect provider yet). The `a300_pfp.fw`/`a300_pm4.fw` firmware
+must be in the initramfs under `/lib/firmware/qcom/`.
+
+Current state: the GPU probes, loads its firmware, creates its IOMMU group
+and exposes `renderD128`. `gkiw-gputest` reports `msm 1.13.0`,
+`gpu_id=0x133`, `chip_id=0x3000600` (Adreno 304/a306), `max_freq=409.6 MHz`
+and successfully allocates/frees a GEM buffer.
+
+Devfreq works with the `simple_ondemand` governor (`19200000` /
+`409600000` Hz). The GPU runs at 409.6 MHz while a client is active and
+runtime-suspends when idle: `power/runtime_status` becomes `suspended`,
+`gcc_oxili_gfx3d_clk` gates and `oxili_gdsc` turns off. `MSM_PARAM_SUSPENDS`
+increments across `gkiw-gputest` runs.
+
+A real command-submission test (Mesa/kmscube or a submit ioctl) is still
+needed; `MSM_PARAM_VA_START`/`VA_SIZE` return `EINVAL` on this setup, which
+only matters once VM_BIND is used.
+
+Mesa 22.3.6 (Debian bookworm armhf) renders through the surfaceless EGL
+platform on `renderD128`:
+
+```
+EGL 1.5 vendor=Mesa Project version=1.5 apis=OpenGL OpenGL_ES
+GL_VENDOR=freedreno
+GL_RENDERER=FD307
+GL_VERSION=OpenGL ES 3.0 Mesa 22.3.6
+clear ok
+```
+
+`global/harness/linux/gkiw-egltest.c` does
+`eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA)` +
+`eglCreateContext` + `glClear`/`glFinish`. The initramfs needs the Mesa
+runtime (`libEGL`/`libGLESv2`/`libGLdispatch`/`libglapi`/`libgbm`,
+`dri/msm_dri.so`), `libLLVM-15` and the GLVND vendor JSON
+(`/usr/share/glvnd/egl_vendor.d/50_mesa.json`); the set is ~83 MB
+compressed, which fits the 112 MB fastboot buffer. `es2_info`/`eglinfo`
+without a platform override use the default X11 display and fail; use the
+surfaceless test above. `fastboot flash userdata` is unsupported by the
+second-stage U-Boot (only `boot`), so the Mesa rootfs has to live in the
+initramfs (or be written from Linux).
+
 ## Camera (CAMSS)
 
 The MSM8909 CAMSS is the VFE 3.2 generation (CSIPHY 3.1, CSID 3.1). Mainline
@@ -403,6 +458,28 @@ vs ~0.4 idle), which is also the quickest way to check the speaker headlessly.
 
 Still open: headphone/earpiece routing and jack detection, analog gain tables,
 and the Q6/AFE voice path.
+
+### Audio power management
+
+Gating the LPASS/codec clocks from Linux is not safe while the Q6 modem is
+running. The modem's `apr_audio_svc` firmware accesses the LPASS/codec and
+expects `gcc_ultaudio_ahbfabric_ixfabric_clk` and
+`gcc_ultaudio_codec_digcodec_clk` to stay enabled; disabling either (or the
+LPASS PCNOC clocks) makes it report `ABTimeout: AHB Bus hang is detected` and
+crash/recover in a loop. The audio clocks and codec rails are therefore left
+always-on. A proper audio idle policy needs the modem audio service to be
+quiesced or disabled first.
+
+A stale build made this show up in a confusing way. Restoring the baseline
+audio sources with `cp -a` preserved their old mtimes, so `make` reused the
+object files from the earlier bias-level PM experiment. Those gated the codec
+MCLK and the analog rails, and the modem then hit the same `ABTimeout: AHB
+Bus hang` on its first AFE access. Touching/rebuilding the audio objects
+(`msm8916-wcd-digital.o`, `msm8916-wcd-analog.o`, `apq8016_sbc.o`) fixes it:
+with the codec MCLK back on, the modem boots and the APR services
+(`aprsvc:service:3:3/4/7/8`) come up cleanly. The stock QoS for the modem's
+`mas-snoc-bimc-1` master is `bypass` too, so the hang was not a missing RAM
+controller priority.
 
 ## Battery gauge
 
@@ -527,12 +604,125 @@ The port is not a shell, any byte counts as a heartbeat:
 global/harness/2ndstage/host/gkiw-heartbeat /dev/ttyACM1
 ```
 
-With the default 30 s timeout and 5 s heartbeat window, stopping the host tool,
-crashing the harness or unplugging USB resets the phone back into the second
-stage in about 35 s. ModemManager may briefly probe the new port at
-enumeration, which delays that by ~20 s but does not keep it alive.
+The image uses a 120 s timeout (`GKIW_WDT_TIMEOUT` in
+`global/harness/linux/init.c`, 5 s heartbeat window).  With the host tool
+stopped, the heartbeat drops and the PMIC watchdog resets the phone back into
+the second stage in about 130 s (120 s timeout plus enumeration).
 
-The timeout is `GKIW_WDT_TIMEOUT` in `global/harness/linux/init.c`.
+`/init` stays PID 1 and supervises the console shell as a child, so a console
+hangup (including the gadget disappearing across suspend) cannot panic the
+kernel with "Attempted to kill init".  The daemon also:
+
+* reopens `/dev/ttyGS1` when the gadget tty is re-created after a resume;
+* re-issues `WDIOC_SETTIMEOUT` every 30 s (and therefore right after a
+  resume), because the driver's resume path does not reload the stage-1
+  timer;
+* keeps the PMIC watchdog armed across `s2idle` (the driver's
+  `pm8916_wdt_suspend()`/`pm8916_wdt_resume()` are no-ops here).  This is what
+  makes it a real safety net: if the RTC wake does not happen the watchdog
+  still fires while suspended.
+
+A reset comes back with `POFF reason 0x2` and an empty `bootstatus`; the
+`PON reasons:` line is logged at probe.  Across runs the `warm=` field showed
+both `02` (`PS_HOLD`) and `04` (`PMIC_WD`), so it is a hint, not a reliable
+discriminator; the reset timing (and, now, whether the APCS watchdog is
+disarmed) identifies the source.
+
+## Suspend (s2idle)
+
+`/sys/power/state` advertises `freeze mem`, but `/sys/power/mem_sleep` only has
+`[s2idle]`; there is no `deep` state yet.  The RTC alarm wake path works:
+
+```sh
+echo 0 > /sys/class/rtc/rtc0/wakealarm
+echo +20 > /sys/class/rtc/rtc0/wakealarm
+echo mem > /sys/power/state
+```
+
+The log shows `PM: suspend entry (s2idle)`, a 15-36 s gap, then
+`PM: suspend exit` driven by `pm8xxx_rtc_alarm` (`/proc/interrupts` shows the
+IRQ firing), and `/sys/power/suspend_stats/success` increments.
+
+### The post-resume reset (APCS watchdog)
+
+U-Boot arms the **APCS watchdog** at `0xb017000` before booting Linux and
+expects the OS to take it over.  This build has no `qcom-wdt` driver
+(`CONFIG_QCOM_WDT` is off) and no DTS node, so nothing petted it, and its
+clock keeps running across `s2idle`.  It bit the SoC about 20 s after every
+resume, with no kernel message.
+
+The fix is in `/init`: `apcs_wdt_disarm()` maps the register through `/dev/mem`
+and writes 0 to `0xb017008` (`EN`) at boot.  Linux keeps using the PMIC PON
+watchdog as its safety net.
+
+Before this was found, the reset was narrowed down on the a300/GPU image:
+
+* PMIC watchdog: keeping it armed across the suspend and petting it
+  continuously (120 s) does not change it; the reset is far below 120 s.
+* Kernel panic: `panic=0` (a panic hangs instead of rebooting) still resets.
+* CPU idle / SPC: four post-resume busy loops and disabling `cpu-sleep-0` do
+  not change it.
+* Modem and WCNSS: stopping `remoteproc0`/`remoteproc1` does not change it.
+* Display / GPU: blanking `fb0` does not change it.  (Unbinding `mdp3-drm`
+  hangs the kernel and is recovered by the watchdog, so the MDP3 remove path
+  is fragile, but it is not the resume reset.)
+* USB gadget: unbinding the UDC so the host cannot re-enumerate it still
+  resets.
+* `gkiw-power` low-battery protection: earlier resets predate the 3.767 V
+  threshold.
+* Reading the APCS watchdog registers (`devmem 0xb017008`, `0xb017014`)
+  showed `EN=1`, BITE=30 s; writing `EN=0` made the resume stable for the
+  first time, which identified it.
+
+### Console across resume
+
+The USB gadget is re-created across suspend, so the `ttyGS0` fd opened at boot
+goes stale.  `/init` now reopens `/dev/ttyGS0` and re-attaches it as the
+controlling tty before each console shell, so the console comes back after a
+resume (the heartbeat daemon does the same for `/dev/ttyGS1`).
+
+### Safety net
+
+The PMIC watchdog is kept armed across `s2idle` (see "Watchdog").  With a long
+RTC alarm and no host heartbeats, a suspended device is reset by the PMIC
+watchdog at ~124 s (120 s timeout) and returns to U-Boot fastboot; this was
+verified end-to-end.
+
+Verified on the a300 image:
+
+```text
+PM: suspend entry (s2idle)   # 31.6 s
+PM: suspend exit             # 47.4 s, pm8xxx_rtc_alarm count 1
+suspend_stats/success = 1
+gkiw: APCS watchdog disarmed   # and EN=0 after the resume
+```
+
+### Deep suspend is not available on this firmware
+
+There is no generic `deep` state to enable:
+
+* The SoC boots CPUs with `qcom,msm8909-smp`, not PSCI.  Adding a
+  `psci { compatible = "arm,psci-1.0"; method = "smc"; }` node makes the
+  probe read `PSCIv65535.65518` (`0xFFFFFFFF` = not supported) and then oops
+  in the SCM/IOMMU path, so the firmware has no PSCI `SYSTEM_SUSPEND`.
+* Mainline has no RPM/SPM system-suspend driver for MSM8909: `spm.c` only
+  exposes STBY/SPC cpuidle states, `qcom_smd-rpm` sends regulator/clock votes
+  but no RPM "sleep" request, and there is no `suspend_ops` outside the PSCI
+  path.
+* Measured with `qcom_stats` (`CONFIG_QCOM_STATS`,
+  `/sys/kernel/debug/qcom_stats/`): after a successful `s2idle`, the RPM
+  `vlow` and `vmin` sleep-state counters are still **0**, so the RPM never
+  enters Vlow/Vmin and the XO is not shut down.  `s2idle` here is CPU SPC
+  only, not a system low-power state.
+
+A real `deep` state therefore needs the downstream `msm_pm`/RPM-sleep work:
+send the RPM "system" sleep request (Vlow/Vmin) with the next wakeup, program
+the SPM sleep mode, and add a `suspend_ops` that coordinates them.  That is a
+separate, larger project.
+
+Next steps: the `s2idle` path is usable as-is (and the APCS watchdog is
+disarmed, so decide later whether it should instead be managed by a
+`qcom-wdt` driver).  A `deep` state is the RPM/SPM work above.
 
 ## Build
 

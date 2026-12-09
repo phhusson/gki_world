@@ -36,7 +36,7 @@
  * sending heartbeats on the second ACM port, so losing the USB link (or the
  * host test harness) resets the phone back into the second stage.
  */
-#define GKIW_WDT_TIMEOUT 30
+#define GKIW_WDT_TIMEOUT 120
 #define GKIW_WDT_HEARTBEAT 5
 
 /*
@@ -359,7 +359,7 @@ static void watchdog_daemon(void)
 	struct termios tio;
 	int beating = -1;
 	unsigned int heartbeats = 0;
-	time_t last, last_report;
+	time_t last, last_report, last_arm;
 	int wdt, hb;
 	int mmio = 0;
 	int i;
@@ -406,6 +406,7 @@ static void watchdog_daemon(void)
 
 	last = time(NULL);
 	last_report = last;
+	last_arm = last;
 
 	/* Reload the hardware timer with our timeout before waiting. */
 #ifdef GKIW_WDT_MMIO_BASE
@@ -418,13 +419,34 @@ static void watchdog_daemon(void)
 	klog("gkiw-wdt: %us timeout, heartbeat on %s\n", timeout, HBTTY);
 
 	for (;;) {
-		struct pollfd pfd = {
-			.fd = hb,
-			.events = POLLIN,
-		};
+		struct pollfd pfd;
 		int now_beating;
 		int ret;
 
+		/*
+		 * The USB gadget tty is re-created across suspend/resume; the
+		 * old fd gets POLLHUP.  Reopen it so the host heartbeat can
+		 * resume instead of letting the PMIC watchdog expire.
+		 */
+		if (hb < 0) {
+			for (i = 0; i < 200; i++) {
+				hb = open(HBTTY, O_RDONLY | O_NOCTTY | O_NONBLOCK);
+				if (hb >= 0)
+					break;
+				usleep(50000);
+			}
+			if (hb >= 0) {
+				if (!tcgetattr(hb, &tio)) {
+					cfmakeraw(&tio);
+					tcsetattr(hb, TCSANOW, &tio);
+				}
+				klog("gkiw-wdt: reconnected heartbeat on %s\n",
+				     HBTTY);
+			}
+		}
+
+		pfd.fd = hb;
+		pfd.events = POLLIN;
 		ret = poll(&pfd, 1, 1000);
 		if (ret > 0) {
 			if (pfd.revents & POLLIN) {
@@ -433,8 +455,10 @@ static void watchdog_daemon(void)
 				if (read(hb, buf, sizeof(buf)) > 0)
 					last = time(NULL);
 			}
-			if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))
-				usleep(200000);
+			if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+				close(hb);
+				hb = -1;
+			}
 		}
 
 		now_beating = time(NULL) - last <= GKIW_WDT_HEARTBEAT;
@@ -444,6 +468,20 @@ static void watchdog_daemon(void)
 			beating = now_beating;
 		}
 		if (now_beating) {
+			/*
+			 * The pm8916 watchdog driver disables the reset on
+			 * suspend and only re-enables it on resume, without
+			 * reloading the stage timers.  Re-program the timeout
+			 * periodically (and thus right after a resume) so a
+			 * stale timer cannot bite before the next heartbeat.
+			 */
+			if (time(NULL) - last_arm >= 30) {
+				unsigned int t = GKIW_WDT_TIMEOUT;
+
+				if (!mmio)
+					ioctl(wdt, WDIOC_SETTIMEOUT, &t);
+				last_arm = time(NULL);
+			}
 #ifdef GKIW_WDT_MMIO_BASE
 			if (mmio)
 				mmio_wdt_ping();
@@ -462,6 +500,40 @@ static void watchdog_daemon(void)
 	}
 }
 
+/*
+ * U-Boot arms the APCS watchdog (0xb017000) before booting Linux and expects
+ * the OS to take it over.  There is no driver for it in this build, and its
+ * clock keeps running across s2idle, so it bites the SoC about 20 s after a
+ * resume.  Linux uses the PMIC PON watchdog as its safety net, so disarm the
+ * APCS one for good.
+ */
+#define APCS_WDT_BASE	0xb017000
+#define APCS_WDT_EN	0x08
+
+static void apcs_wdt_disarm(void)
+{
+	volatile unsigned int *en;
+	void *base;
+	int fd = open("/dev/mem", O_RDWR | O_SYNC);
+
+	if (fd < 0) {
+		klog("gkiw: no /dev/mem to disarm APCS wdt: %s\n",
+		     strerror(errno));
+		return;
+	}
+	base = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+		    APCS_WDT_BASE);
+	if (base == MAP_FAILED) {
+		klog("gkiw: cannot map APCS wdt: %s\n", strerror(errno));
+	} else {
+		en = (volatile unsigned int *)((char *)base + APCS_WDT_EN);
+		*en = 0;
+		klog("gkiw: APCS watchdog disarmed\n");
+		munmap(base, 0x1000);
+	}
+	close(fd);
+}
+
 int main(void)
 {
 	int fd = -1;
@@ -474,6 +546,8 @@ int main(void)
 	mount("proc", "/proc", "proc", 0, NULL);
 	mount("sysfs", "/sys", "sysfs", 0, NULL);
 	gkiw_mark(0x474b0002);
+
+	apcs_wdt_disarm();
 
 	setup_gadget();
 	gkiw_mark(0x474b0003);
@@ -542,8 +616,48 @@ int main(void)
 	logmsg("gkiw: heartbeat: write to /dev/ttyACM1 or the phone resets in %ds\n\n",
 	       GKIW_WDT_TIMEOUT);
 
-	execl("/bin/busybox", "busybox", "sh", "-i", NULL);
-	logmsg("gkiw: exec busybox failed: %s\n", strerror(errno));
-	for (;;)
-		sleep(3600);
+	/*
+	 * Keep the init as PID 1 and run the console shell as a child.  The
+	 * USB console hangs up across suspend/resume; if the shell were PID 1
+	 * its exit would panic the kernel.  Restart it instead, so the device
+	 * stays alive and the watchdog can do its job.
+	 */
+	for (;;) {
+		pid_t p;
+		int cfd = -1;
+		int j;
+
+		/*
+		 * The gadget console is re-created across suspend/resume, so
+		 * the fd opened at boot goes stale.  Reopen the current
+		 * /dev/ttyGS0 before each shell so the console comes back
+		 * after a resume.
+		 */
+		for (j = 0; j < 200; j++) {
+			cfd = open(TTY, O_RDWR | O_NOCTTY);
+			if (cfd >= 0)
+				break;
+			usleep(50000);
+		}
+		if (cfd >= 0) {
+			ioctl(cfd, TIOCSCTTY, 1);
+			dup2(cfd, 0);
+			dup2(cfd, 1);
+			dup2(cfd, 2);
+			if (cfd > 2)
+				close(cfd);
+		}
+
+		p = fork();
+		if (p == 0) {
+			signal(SIGHUP, SIG_IGN);
+			signal(SIGPIPE, SIG_IGN);
+			execl("/bin/busybox", "busybox", "sh", "-i", NULL);
+			_exit(1);
+		}
+		if (p > 0)
+			waitpid(p, NULL, 0);
+		else
+			sleep(1);
+	}
 }
