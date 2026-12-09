@@ -337,26 +337,42 @@ the RAW10 mode on command (`echo 1 > .../stream`).  Its MCLK is
 rails.  The camera bus runs at 1 MHz with the external pull-ups.  The same
 boot hook loads it; `gkiw-cam.sh` power-cycles the sensor and reads `chip_id`.
 
-The vendor's 200-word firmware burst at `0x6F12` stalls the mainline hsi2c
-controller as one 400-byte TX, so the driver writes those command words
-individually; the sensor accepts them and streams normally.
+The vendor's 200-word firmware burst at `0x6F12` is a single 400-byte TX.
+The mainline hsi2c driver never primed its TX FIFO, so that transfer
+stalled.  The patch `i2c-exynos5-long-tx.patch` (in this directory) makes
+long writes poll the FIFO like the vendor driver; the sensor then receives
+the patch as one contiguous transfer and streams.
 
-### Capture stack: CSIS
+### Capture stack: CSIS2
 
-The CSIS0 receiver (`csi@17030000`) is up and reports **v5.2.0**
-(`0x05020000`).  It sits in `PD_ISPPRE` (`0x15862500`, bit 0); the board DT
-describes `pd_isppre` and links the S5K3J1 endpoint to `csis0`.  The
-out-of-tree `exynos-csis` module
-(`global/drivers/media/platform/exynos-csis/`) powers the domain, requests
-the CSIS IRQ, and registers a sink/source V4L2 subdev; the board boot hook
-loads it.
+The front sensor is on **CSIS2**, not CSIS0: the vendor front module
+(`id = 1`) uses `csi_ch = 2`.  The receiver is `csi@17050000` (v5.2.0,
+`0x05020000`), its D-PHY is the `m0s4s4s4-mod` block at `0x19162300`
+(PMU isolation `0x730` bit 0, ISPPRE reset bit 1), and its VCDMA is at
+`0x170c0000` / `0x170c0400`.  The board DT links the S5K3J1 endpoint to
+`csis2`.
 
-The vendor CAL-IF also performs an EL3 TZPC restore (`need_smc =
-0x17010204`, `SMC_CMD_PREAPRE_PD_ONOFF`).  That SMC **hangs** on this setup
-because the ACPM/secure firmware is not running; the bootloader leaves the
-TZPC open, so the plain PMU power bit is sufficient for the CSIS registers.
-The driver keeps ISPPRE on until the D-PHY/VCDMA path exists.  Next: the
-m4s4 D-PHY and the v5.2 VCDMA/DMAOUT capture path.
+The out-of-tree `exynos-csis` module
+(`global/drivers/media/platform/exynos-csis/`) powers `PD_ISPPRE`, brings
+the D-PHY out of isolation/reset, programs the CSIS for 4-lane RAW10 and
+drives the VCDMA into a contiguous buffer.  It registers a sink/source V4L2
+subdev and exposes `stream`, `frames`, `regs`, `buf` and `fill` under
+`/sys/devices/platform/soc@0/17050000.csi/`.
+
+The receiver works: `phy_status = 0` (all lanes in HS), the CSIS frame
+counter advances, and the VCDMA reports frame start/end.  Raw capture is
+blocked one step later: the CSIS DMA is behind the camera SMMU at
+`0x17210000`, which is TZPC-protected (register reads return an external
+abort) and whose ISPPRE QCH block hangs on access.  The vendor configures
+it through ACPM/secure firmware, which is not running here; the DMA writes
+are dropped, and the capture buffer keeps its `fill` pattern.  A vendor
+IOMMU/ACPM port is the next project.
+
+The vendor CAL-IF's EL3 TZPC restore (`need_smc = 0x17010204`,
+`SMC_CMD_PREAPRE_PD_ONOFF`) also **hangs** without that firmware; the
+bootloader leaves the CSIS TZPC open, so the plain PMU power bit is enough
+for the receiver.  Do not power-cycle `PD_ISPPRE`: the QCH gates are lost
+and the CSIS register block wedges.
 
 The LDO value is `0x80 | selector`, with `selector = (mV - 600) /
 (12.5 or 25 mV)`.  The S2MPB02 uses the `USI10_USI` clocks and is probed at
@@ -370,11 +386,11 @@ i2c-5 0x10 0x00  -> 30          (S5K3J1 page/ID byte)
 i2c-5 0x10 r16 0x0002 2 -> a1 01  (ID 0xA101, the vendor rev_reg)
 ```
 
-Actual capture still needs the CSIS D-PHY/VCDMA/DMAOUT path and the
-FIMC-IS/ISP stack, which mainline does not have; the port used the vendor
-kernel and Android camera HAL under Droidian.  The `gkiw-gpio` helper can
-sample a pad (for example `gkiw-gpio 10 0 1` for `gpp6-0/1`) without
-changing its pinmux.
+The receiver path is now verified end to end up to the VCDMA; storing RAW10
+frames additionally needs the camera SMMU/ACPM port described above.  The
+FIMC-IS/ISP stack is still absent, but it is not needed for the RAW stream
+once the DMA can write.  The `gkiw-gpio` helper can sample a pad (for
+example `gkiw-gpio 10 0 1` for `gpp6-0/1`) without changing its pinmux.
 
 ## Panel/DSI (blocked on the controller bring-up)
 

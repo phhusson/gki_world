@@ -118,25 +118,33 @@ static int s5k3j1_write16(struct s5k3j1 *sensor, u16 reg, u16 val)
 static int s5k3j1_write_burst(struct s5k3j1 *sensor, u16 reg,
 			      const u32 *records, int count)
 {
+	int len = 2 + count * 2;
+	struct i2c_msg msg;
+	u8 *buf;
 	int i, ret;
 
-	/*
-	 * The vendor writes the whole patch as one long I2C transfer.  The
-	 * mainline hsi2c controller stalls on that 400-byte TX against this
-	 * sensor, so issue the command words individually instead; the
-	 * sensor's 0x6F12 command port accepts them sequentially.
-	 */
+	buf = kmalloc(len, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	buf[0] = reg >> 8;
+	buf[1] = reg & 0xff;
 	for (i = 0; i < count; i++) {
 		u16 val = records[i * 3 + 1] & 0xffff;
 
-		ret = s5k3j1_write16(sensor, reg, val);
-		if (ret)
-			return ret;
-		if ((i & 0x1f) == 0x1f)
-			usleep_range(1000, 1000);
+		buf[2 + i * 2] = val >> 8;
+		buf[3 + i * 2] = val & 0xff;
 	}
 
-	return 0;
+	msg.addr = sensor->client->addr;
+	msg.flags = 0;
+	msg.len = len;
+	msg.buf = buf;
+	ret = i2c_transfer(sensor->client->adapter, &msg, 1);
+	kfree(buf);
+	if (ret < 0)
+		return ret;
+	return ret == 1 ? 0 : -EIO;
 }
 
 static int s5k3j1_write_table(struct s5k3j1 *sensor, const u32 *regs,
@@ -273,6 +281,12 @@ static int s5k3j1_start_stream(struct s5k3j1 *sensor)
 		if (ret)
 			return ret;
 		sensor->tables_loaded = true;
+		/*
+		 * The global table downloads the sensor firmware.  The vendor
+		 * does this at camera-open and only changes the mode later, so
+		 * let the firmware come up before programming the mode/PLL.
+		 */
+		msleep(50);
 	}
 
 	ret = s5k3j1_write_table(sensor,
@@ -280,6 +294,7 @@ static int s5k3j1_start_stream(struct s5k3j1 *sensor)
 				 ARRAY_SIZE(sensor_3j1_setfile_A_3648x2736_30fps));
 	if (ret)
 		return ret;
+	usleep_range(5000, 6000);
 
 	/* Full-resolution crop/output on the 3976x2736 array. */
 	ret = s5k3j1_write16(sensor, 0x6028, 0x2000);

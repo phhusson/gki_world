@@ -1,37 +1,143 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Samsung Exynos9820 CSIS (MIPI CSI-2 receiver) - bring-up skeleton.
+ * Samsung Exynos9820 CSIS (MIPI CSI-2 receiver) - bring-up driver.
  *
- * This first step powers the CSIS through PD_ISPPRE, reads the hardware
- * version, and registers a V4L2 subdev with a sink and a source pad.  The
- * D-PHY programming and the VCDMA/DMAOUT capture path come next; streaming
- * is a no-op for now.
+ * This powers CSIS0 through PD_ISPPRE, brings the m4s4 D-PHY out of
+ * isolation/reset, programs the v5.2 receiver for 4-lane RAW10 and drives
+ * the VCDMA into a contiguous buffer.  A V4L2 subdev with a sink and a
+ * source pad is registered; a sysfs interface is used to start/stop the
+ * receiver and inspect the captured data while the media graph is built.
+ *
+ * The register programming follows the vendor
+ * fimc-is2/sensor/csi2/fimc-is-hw-csi-v5_2.c and the m4s4 D-PHY tables
+ * from drivers/phy/samsung/phy-exynos-mipi.c (GPL-2.0).
  */
 
 #include <linux/clk.h>
+#include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/regmap.h>
+#include <linux/sysfs.h>
 #include <media/media-entity.h>
 #include <media/v4l2-async.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-subdev.h>
 
-#define CSIS_REG_VERSION	0x0000
-#define CSIS_REG_INT_SRC0	0x0014
-#define CSIS_REG_INT_SRC1	0x001c
+/* CSIS core */
+#define CSIS_REG_VERSION		0x0000
+#define CSIS_REG_CMN_CTRL		0x0004
+#define CSIS_REG_INT_MSK0		0x0010
+#define CSIS_REG_INT_SRC0		0x0014
+#define CSIS_REG_INT_MSK1		0x0018
+#define CSIS_REG_INT_SRC1		0x001c
+#define CSIS_REG_ISP_CONFIG_CH0		0x0040
+#define CSIS_REG_ISP_RESOL_CH0		0x0044
+#define CSIS_REG_FRM_CNT_CH0		0x0100
+#define CSIS_REG_DEBUG_OPTION		0x0500
+#define CSIS_REG_PHY_STATUS		0x0700
+#define CSIS_REG_PHY_CMN_CTRL		0x0704
 
-#define CSIS_DEFAULT_MBUS	MEDIA_BUS_FMT_SGRBG10_1X10
-#define CSIS_DEFAULT_WIDTH	3648
-#define CSIS_DEFAULT_HEIGHT	2736
+/* CSIS core fields */
+#define CSIS_CMN_CSI_EN			BIT(0)
+#define CSIS_CMN_SW_RESET		BIT(1)
+#define CSIS_CMN_LANE_NUMBER(v)		((v) << 8)
+#define CSIS_CMN_LANE_MASK		(0x3 << 8)
+#define CSIS_CMN_INTERLEAVE(v)		((v) << 10)
+#define CSIS_CMN_INTERLEAVE_MASK	(0x3 << 10)
+#define CSIS_CMN_UPDATE_SHADOW(v)	((v) << 16)
+#define CSIS_CMN_UPDATE_SHADOW_MASK	(0xf << 16)
+#define CSIS_CMN_PHY_SEL		BIT(21)
+
+#define CSIS_PHY_ENABLE_CLK		BIT(0)
+#define CSIS_PHY_ENABLE_DAT(v)		((v) << 1)
+#define CSIS_PHY_ENABLE_DAT_MASK	(0xf << 1)
+
+#define CSIS_INT_MASK0			0x011fff1f
+/* Mask the line-end and resolution-error sources; frames use SRC0. */
+#define CSIS_INT_MASK1			0x0000ffff
+
+/* VCDMA (per virtual channel) */
+#define VCDMA_REG_CTRL			0x0000
+#define VCDMA_REG_FMT			0x0004
+#define VCDMA_REG_ADDR1			0x0010
+#define VCDMA_REG_ACT_CTRL		0x0090
+#define VCDMA_REG_RESOL			0x00a4
+#define VCDMA_REG_FCNTSEQ		0x00b0
+#define VCDMA_REG_FCNTSEQ_STAT		0x00b4
+
+#define VCDMA_CTRL_ENABLE		BIT(0)
+#define VCDMA_CTRL_UPDT_PTR_EN		BIT(1)
+
+/* VCDMA common */
+#define VCDMA_CMN_REG_DATA_CTRL		0x0000
+#define VCDMA_CMN_REG_INT_MASK		0x0004
+#define VCDMA_CMN_REG_INT_SRC		0x0008
+#define VCDMA_CMN_REG_CTRL		0x0014
+#define VCDMA_CMN_REG_OTF_FORMAT	0x001c
+#define VCDMA_CMN_INT_MASK		0x00f11f00
+
+/* CSIS common DMA */
+#define CSIS_DMA_REG_ARB_PRI		0x0000
+#define CSIS_DMA_REG_CTRL		0x0008
+#define CSIS_DMA_REG_SRAM_SPLIT		0x000c
+#define CSIS_DMA_REG_MATRIX		0x0010
+
+/* PHY (m4s4 top, base 0x19160b00) */
+#define CSIS_PHY_SC_GNR_CON0		0x0000
+#define CSIS_PHY_SC_GNR_CON1		0x0004
+#define CSIS_PHY_SC_ANA_CON0		0x0008
+#define CSIS_PHY_SC_ANA_CON1		0x000c
+#define CSIS_PHY_SC_ANA_CON2		0x0010
+#define CSIS_PHY_SC_ANA_CON3		0x0014
+#define CSIS_PHY_SC_TIME_CON0		0x0030
+
+#define CSIS_PHY_SD_GNR_CON0		0x0000
+#define CSIS_PHY_SD_GNR_CON1		0x0004
+#define CSIS_PHY_SD_ANA_CON0		0x0008
+#define CSIS_PHY_SD_ANA_CON1		0x000c
+#define CSIS_PHY_SD_ANA_CON2		0x0010
+#define CSIS_PHY_SD_ANA_CON3		0x0014
+#define CSIS_PHY_SD_ANA_CON7		0x0024
+#define CSIS_PHY_SD_TIME_CON0		0x0030
+#define CSIS_PHY_SD_TIME_CON1		0x0034
+#define CSIS_PHY_SD_DESKEW_CON0		0x0040
+#define CSIS_PHY_SD_DESKEW_CON4		0x0050
+#define CSIS_PHY_SD_LANE_STRIDE		0x0100
+
+/* PMU / ISPPRE sysreg */
+#define CSIS_PMU_ISO_OFFSET		0x70c
+#define CSIS_PMU_ISO_BYPASS		BIT(0)
+
+#define CSIS_DEFAULT_MBUS		MEDIA_BUS_FMT_SGRBG10_1X10
+#define CSIS_DEFAULT_WIDTH		3648
+#define CSIS_DEFAULT_HEIGHT		2736
+#define CSIS_DEFAULT_LANES		4
+#define CSIS_DEFAULT_SPEED		1807
+#define CSIS_DEFAULT_SETTLE		9
+
+/*
+ * The RAW10 frame is at most width * height * 2 bytes in the 16-bit
+ * container, so leave enough room even if the DMA unpacks it.
+ */
+#define CSIS_BUF_SIZE			(CSIS_DEFAULT_WIDTH * CSIS_DEFAULT_HEIGHT * 2)
 
 struct exynos_csis {
 	struct device *dev;
 	void __iomem *csi;
 	void __iomem *phy;
+	void __iomem *vcdma;
+	void __iomem *vcdma_cmn;
+	void __iomem *dma;
+	struct regmap *pmu;
+	struct regmap *isppre;
 	struct clk *bus_clk;
 	struct clk *cis_clk;
 	struct v4l2_subdev sd;
@@ -39,21 +145,269 @@ struct exynos_csis {
 	struct mutex lock;
 	u32 version;
 	u32 frames;
+	u32 irq_frames;
+	u32 pmu_iso_offset;
+	u32 phy_reset_bit;
+	bool streaming;
+
+	void *buf;
+	dma_addr_t buf_phys;
+	size_t buf_size;
 };
+
+static inline u32 csis_read(struct exynos_csis *csis, u32 reg)
+{
+	return readl(csis->csi + reg);
+}
+
+static inline void csis_write(struct exynos_csis *csis, u32 reg, u32 val)
+{
+	writel(val, csis->csi + reg);
+}
+
+static inline u32 csis_update(struct exynos_csis *csis, u32 reg, u32 mask,
+			      u32 val)
+{
+	u32 v = csis_read(csis, reg);
+
+	v = (v & ~mask) | (val & mask);
+	csis_write(csis, reg, v);
+	return v;
+}
+
+static inline void csis_phy_write(struct exynos_csis *csis, u32 reg, u32 val)
+{
+	writel(val, csis->phy + reg);
+}
+
+static int exynos_csis_phy_power(struct exynos_csis *csis, bool on)
+{
+	if (!csis->pmu || !csis->isppre)
+		return -ENODEV;
+
+	if (on) {
+		/* De-isolate the PHY, then pulse its reset. */
+		regmap_update_bits(csis->pmu, csis->pmu_iso_offset,
+				   CSIS_PMU_ISO_BYPASS, CSIS_PMU_ISO_BYPASS);
+		regmap_update_bits(csis->isppre, 0, BIT(csis->phy_reset_bit), 0);
+		udelay(10);
+		regmap_update_bits(csis->isppre, 0, BIT(csis->phy_reset_bit),
+				   BIT(csis->phy_reset_bit));
+	} else {
+		regmap_update_bits(csis->isppre, 0, BIT(csis->phy_reset_bit), 0);
+		regmap_update_bits(csis->pmu, csis->pmu_iso_offset,
+				   CSIS_PMU_ISO_BYPASS, 0);
+	}
+
+	dev_dbg(csis->dev, "PHY %s (isppre=%d)\n", on ? "on" : "off", on);
+	return 0;
+}
+
+/*
+ * m4s4 D-PHY programming, equivalent to the vendor
+ * __set_phy_cfg_0502_0002_dphy() for a 0xDC (m4s4 top) PHY.
+ */
+static void exynos_csis_phy_config(struct exynos_csis *csis, u32 lanes,
+				   u32 speed, u32 settle)
+{
+	u32 settle_clk_sel = 1;
+	u32 skew_delay_sel = 0;
+	u32 skew_cal_en = 0;
+	u32 lane, i;
+	u32 v;
+
+	if (speed >= 1500) {
+		settle_clk_sel = 0;
+		skew_cal_en = 1;
+	}
+
+	if (speed >= 1500 && speed < 4000) {
+		if (speed >= 3000)
+			skew_delay_sel = 1;
+		else if (speed >= 2000)
+			skew_delay_sel = 2;
+		else
+			skew_delay_sel = 3;
+	}
+
+	/* Clock lane. */
+	csis_phy_write(csis, CSIS_PHY_SC_GNR_CON0, 0x00000001);
+	csis_phy_write(csis, CSIS_PHY_SC_GNR_CON1, 0x00001450);
+	csis_phy_write(csis, CSIS_PHY_SC_ANA_CON0,
+		       speed > 4500 ? 0x00000000 : 0x00000004);
+	csis_phy_write(csis, CSIS_PHY_SC_ANA_CON1,
+		       speed > 4500 ? 0x00008000 : 0x00009000);
+	csis_phy_write(csis, CSIS_PHY_SC_ANA_CON2, 0x00000005);
+	csis_phy_write(csis, CSIS_PHY_SC_ANA_CON3, 0x00000600);
+	csis_phy_write(csis, CSIS_PHY_SC_TIME_CON0, 0x00000301);
+
+	/* Data lanes (zero-based). */
+	for (i = 0; i < lanes; i++) {
+		lane = CSIS_PHY_SD_LANE_STRIDE * (i + 1);
+
+		csis_phy_write(csis, lane + CSIS_PHY_SD_GNR_CON0, 0x00000001);
+		csis_phy_write(csis, lane + CSIS_PHY_SD_GNR_CON1, 0x00001450);
+		csis_phy_write(csis, lane + CSIS_PHY_SD_ANA_CON0,
+			       speed > 4500 ? 0x00000000 : 0x00000004);
+		csis_phy_write(csis, lane + CSIS_PHY_SD_ANA_CON1,
+			       speed > 4500 ? 0x00008260 :
+			       speed == 4500 ? 0x00009260 : 0x00009000);
+		v = 0x00000005;
+		v |= (skew_delay_sel & 0x3) << 8;
+		csis_phy_write(csis, lane + CSIS_PHY_SD_ANA_CON2, v);
+		csis_phy_write(csis, lane + CSIS_PHY_SD_ANA_CON3, 0x00000600);
+
+		/* The top m4s4 PHY is a DC combo for lanes 0..2. */
+		if (i < 3)
+			csis_phy_write(csis, lane + CSIS_PHY_SD_ANA_CON7,
+				       0x00000040);
+
+		v = settle & 0xff;
+		if (settle_clk_sel)
+			v |= BIT(8);
+		csis_phy_write(csis, lane + CSIS_PHY_SD_TIME_CON0, v);
+		csis_phy_write(csis, lane + CSIS_PHY_SD_TIME_CON1, 0x00000003);
+		csis_phy_write(csis, lane + CSIS_PHY_SD_DESKEW_CON0,
+			       skew_cal_en);
+		csis_phy_write(csis, lane + CSIS_PHY_SD_DESKEW_CON4, 0x0000081a);
+	}
+}
+
+static int exynos_csis_reset(struct exynos_csis *csis)
+{
+	int i;
+
+	csis_update(csis, CSIS_REG_CMN_CTRL, CSIS_CMN_SW_RESET,
+		    CSIS_CMN_SW_RESET);
+	for (i = 0; i < 10; i++) {
+		udelay(10);
+		if (!(csis_read(csis, CSIS_REG_CMN_CTRL) & CSIS_CMN_SW_RESET))
+			return 0;
+	}
+
+	return -ETIMEDOUT;
+}
+
+static int exynos_csis_start(struct exynos_csis *csis)
+{
+	int ret;
+
+	if (csis->streaming)
+		return 0;
+
+	if (!csis->buf) {
+		csis->buf_size = CSIS_BUF_SIZE;
+		csis->buf = dma_alloc_attrs(csis->dev, csis->buf_size,
+					    &csis->buf_phys, GFP_KERNEL,
+					    DMA_ATTR_FORCE_CONTIGUOUS);
+		if (!csis->buf)
+			return -ENOMEM;
+		dev_info(csis->dev, "capture buffer %zu bytes at %pad\n",
+			 csis->buf_size, &csis->buf_phys);
+	}
+
+	ret = exynos_csis_phy_power(csis, true);
+	if (ret)
+		return ret;
+
+	exynos_csis_phy_config(csis, CSIS_DEFAULT_LANES, CSIS_DEFAULT_SPEED,
+			       CSIS_DEFAULT_SETTLE);
+
+	/* Bring the receiver out of reset before programming it. */
+	ret = exynos_csis_reset(csis);
+	if (ret)
+		return ret;
+
+	/* Mask the supported interrupt sources. */
+	csis_write(csis, CSIS_REG_INT_MSK0, CSIS_INT_MASK0);
+	csis_write(csis, CSIS_REG_INT_MSK1, CSIS_INT_MASK1);
+
+	/* 4 data lanes, single VC, D-PHY, disabled until the end. */
+	csis_update(csis, CSIS_REG_CMN_CTRL,
+		    CSIS_CMN_LANE_MASK | CSIS_CMN_INTERLEAVE_MASK |
+		    CSIS_CMN_PHY_SEL | CSIS_CMN_CSI_EN,
+		    CSIS_CMN_LANE_NUMBER(CSIS_DEFAULT_LANES - 1));
+
+	csis_write(csis, CSIS_REG_DEBUG_OPTION, 0x1);
+	csis_update(csis, CSIS_REG_PHY_CMN_CTRL, CSIS_PHY_ENABLE_DAT_MASK,
+		    CSIS_PHY_ENABLE_DAT(0xf));
+
+	/*
+	 * ISP_CONFIG_CH0: VC0, RAW10, no decompression, dual pixel mode
+	 * (the vendor default), matching the S5K3J1 output.
+	 */
+	csis_write(csis, CSIS_REG_ISP_CONFIG_CH0, BIT(12) | (0x2b << 2));
+	csis_write(csis, CSIS_REG_ISP_RESOL_CH0,
+		   (CSIS_DEFAULT_HEIGHT << 16) | CSIS_DEFAULT_WIDTH);
+
+	/* VCDMA: 2D, legacy RAW10, one contiguous frame buffer. */
+	writel(0, csis->vcdma + VCDMA_REG_FMT);
+	writel(CSIS_DEFAULT_WIDTH, csis->vcdma + VCDMA_REG_RESOL);
+	writel(0, csis->vcdma + VCDMA_REG_FCNTSEQ);
+	writel(lower_32_bits(csis->buf_phys), csis->vcdma + VCDMA_REG_ADDR1);
+	writel(BIT(0), csis->vcdma + VCDMA_REG_FCNTSEQ);
+	writel(VCDMA_CTRL_ENABLE | VCDMA_CTRL_UPDT_PTR_EN,
+	       csis->vcdma + VCDMA_REG_CTRL);
+
+	/* VCDMA common: OTF path, RAW10. */
+	writel(0, csis->vcdma_cmn + VCDMA_CMN_REG_DATA_CTRL);
+	writel(0, csis->vcdma_cmn + VCDMA_CMN_REG_OTF_FORMAT);
+	writel(VCDMA_CMN_INT_MASK, csis->vcdma_cmn + VCDMA_CMN_REG_INT_MASK);
+
+	/* Common CSIS DMA arbitration/SRAM. */
+	writel(0x6, csis->dma + CSIS_DMA_REG_ARB_PRI);
+	writel(readl(csis->dma + CSIS_DMA_REG_CTRL) | BIT(1),
+	       csis->dma + CSIS_DMA_REG_CTRL);
+	writel(0x04800480, csis->dma + CSIS_DMA_REG_SRAM_SPLIT);
+	writel(0, csis->dma + CSIS_DMA_REG_MATRIX);
+
+	/* PHY clock on, then enable the receiver. */
+	csis_update(csis, CSIS_REG_PHY_CMN_CTRL, CSIS_PHY_ENABLE_CLK,
+		    CSIS_PHY_ENABLE_CLK);
+	csis_update(csis, CSIS_REG_CMN_CTRL,
+		    CSIS_CMN_UPDATE_SHADOW_MASK | CSIS_CMN_PHY_SEL |
+		    CSIS_CMN_CSI_EN,
+		    CSIS_CMN_UPDATE_SHADOW(0xf) | CSIS_CMN_CSI_EN);
+
+	csis->frames = 0;
+	csis->irq_frames = 0;
+	csis->streaming = true;
+	return 0;
+}
+
+static void exynos_csis_stop(struct exynos_csis *csis)
+{
+	u32 v;
+
+	if (!csis->streaming)
+		return;
+
+	csis_update(csis, CSIS_REG_CMN_CTRL, CSIS_CMN_CSI_EN, 0);
+
+	v = readl(csis->vcdma + VCDMA_REG_CTRL);
+	v &= ~(VCDMA_CTRL_ENABLE | VCDMA_CTRL_UPDT_PTR_EN);
+	writel(v, csis->vcdma + VCDMA_REG_CTRL);
+
+	csis_update(csis, CSIS_REG_PHY_CMN_CTRL,
+		    CSIS_PHY_ENABLE_CLK | CSIS_PHY_ENABLE_DAT_MASK, 0);
+
+	exynos_csis_phy_power(csis, false);
+	csis->streaming = false;
+}
 
 static irqreturn_t exynos_csis_irq(int irq, void *data)
 {
 	struct exynos_csis *csis = data;
 	u32 src0, src1;
 
-	src0 = readl(csis->csi + CSIS_REG_INT_SRC0);
-	src1 = readl(csis->csi + CSIS_REG_INT_SRC1);
+	src0 = csis_read(csis, CSIS_REG_INT_SRC0);
+	src1 = csis_read(csis, CSIS_REG_INT_SRC1);
 	if (src0)
-		writel(src0, csis->csi + CSIS_REG_INT_SRC0);
+		csis_write(csis, CSIS_REG_INT_SRC0, src0);
 	if (src1)
-		writel(src1, csis->csi + CSIS_REG_INT_SRC1);
+		csis_write(csis, CSIS_REG_INT_SRC1, src1);
 
-	csis->frames++;
+	csis->irq_frames++;
 	dev_dbg(csis->dev, "CSIS irq src0=0x%08x src1=0x%08x\n", src0, src1);
 
 	return IRQ_HANDLED;
@@ -130,14 +484,16 @@ static int exynos_csis_init_state(struct v4l2_subdev *sd,
 static int exynos_csis_s_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct exynos_csis *csis = container_of(sd, struct exynos_csis, sd);
+	int ret = 0;
 
-	/*
-	 * No D-PHY/DMAOUT programming yet.  ISPPRE and the CSIS clocks stay
-	 * on from probe, so streaming is a no-op until the capture path is
-	 * implemented.
-	 */
-	dev_dbg(csis->dev, "CSIS stream %d (not implemented yet)\n", enable);
-	return 0;
+	mutex_lock(&csis->lock);
+	if (enable)
+		ret = exynos_csis_start(csis);
+	else
+		exynos_csis_stop(csis);
+	mutex_unlock(&csis->lock);
+
+	return ret;
 }
 
 static const struct v4l2_subdev_video_ops exynos_csis_video_ops = {
@@ -162,6 +518,153 @@ static const struct v4l2_subdev_internal_ops exynos_csis_internal_ops = {
 
 static const struct media_entity_operations exynos_csis_entity_ops = {
 	.link_validate = v4l2_subdev_link_validate,
+};
+
+static ssize_t stream_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	struct exynos_csis *csis = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", csis->streaming);
+}
+
+static ssize_t stream_store(struct device *dev, struct device_attribute *attr,
+			    const char *buf, size_t count)
+{
+	struct exynos_csis *csis = dev_get_drvdata(dev);
+	bool on;
+	int ret;
+
+	ret = kstrtobool(buf, &on);
+	if (ret)
+		return ret;
+
+	mutex_lock(&csis->lock);
+	if (on)
+		ret = exynos_csis_start(csis);
+	else
+		exynos_csis_stop(csis);
+	mutex_unlock(&csis->lock);
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(stream);
+
+static ssize_t frames_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	struct exynos_csis *csis = dev_get_drvdata(dev);
+	u32 hw = csis->streaming ? csis_read(csis, CSIS_REG_FRM_CNT_CH0) : 0;
+	u32 dma = csis->streaming ?
+		readl(csis->vcdma + VCDMA_REG_FCNTSEQ_STAT) : 0;
+
+	return sysfs_emit(buf, "irq=%u hw=%u dma=0x%08x\n",
+			  csis->irq_frames, hw, dma);
+}
+static DEVICE_ATTR_RO(frames);
+
+static ssize_t regs_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	struct exynos_csis *csis = dev_get_drvdata(dev);
+	int pos = 0;
+
+	pos += sysfs_emit_at(buf, pos,
+			     "version=0x%08x cmn=0x%08x phy=0x%08x\n",
+			     csis->version, csis_read(csis, CSIS_REG_CMN_CTRL),
+			     csis_read(csis, CSIS_REG_PHY_CMN_CTRL));
+	pos += sysfs_emit_at(buf, pos,
+			     "phy_status=0x%08x config=0x%08x resol=0x%08x\n",
+			     csis_read(csis, CSIS_REG_PHY_STATUS),
+			     csis_read(csis, CSIS_REG_ISP_CONFIG_CH0),
+			     csis_read(csis, CSIS_REG_ISP_RESOL_CH0));
+	pos += sysfs_emit_at(buf, pos,
+			     "vcdma_fmt=0x%08x ctrl=0x%08x stat=0x%08x\n",
+			     readl(csis->vcdma + VCDMA_REG_FMT),
+			     readl(csis->vcdma + VCDMA_REG_CTRL),
+			     readl(csis->vcdma + VCDMA_REG_FCNTSEQ_STAT));
+	pos += sysfs_emit_at(buf, pos,
+			     "dma_ctrl=0x%08x split=0x%08x\n",
+			     readl(csis->dma + CSIS_DMA_REG_CTRL),
+			     readl(csis->dma + CSIS_DMA_REG_SRAM_SPLIT));
+
+	return pos;
+}
+static DEVICE_ATTR_RO(regs);
+
+static ssize_t buf_show(struct device *dev, struct device_attribute *attr,
+			char *buf)
+{
+	struct exynos_csis *csis = dev_get_drvdata(dev);
+	u8 *p;
+	size_t i, n;
+	unsigned long nonzero = 0;
+	unsigned long min = 0xff, max = 0;
+	int pos = 0;
+
+	if (!csis->buf)
+		return sysfs_emit(buf, "no buffer\n");
+
+	p = csis->buf;
+	for (i = 0; i < csis->buf_size; i++) {
+		if (p[i])
+			nonzero++;
+		if (p[i] < min)
+			min = p[i];
+		if (p[i] > max)
+			max = p[i];
+	}
+
+	pos += sysfs_emit_at(buf, pos,
+			     "size=%zu nonzero=%lu min=0x%02lx max=0x%02lx\n",
+			     csis->buf_size, nonzero, min, max);
+	pos += sysfs_emit_at(buf, pos, "dma_phys=%pad\n", &csis->buf_phys);
+
+	/* First 256 bytes as a hex dump. */
+	n = min_t(size_t, csis->buf_size, 256);
+	for (i = 0; i < n; i += 16) {
+		int j;
+
+		pos += sysfs_emit_at(buf, pos, "%04zx:", i);
+		for (j = 0; j < 16 && i + j < n; j++)
+			pos += sysfs_emit_at(buf, pos, " %02x", p[i + j]);
+		pos += sysfs_emit_at(buf, pos, "\n");
+	}
+
+	return pos;
+}
+static DEVICE_ATTR_RO(buf);
+
+static ssize_t fill_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct exynos_csis *csis = dev_get_drvdata(dev);
+	unsigned long val;
+	int ret;
+
+	ret = kstrtoul(buf, 0, &val);
+	if (ret)
+		return ret;
+
+	if (!csis->buf)
+		return -ENODEV;
+
+	memset(csis->buf, val & 0xff, csis->buf_size);
+	return count;
+}
+static DEVICE_ATTR_WO(fill);
+
+static struct attribute *exynos_csis_attrs[] = {
+	&dev_attr_stream.attr,
+	&dev_attr_frames.attr,
+	&dev_attr_regs.attr,
+	&dev_attr_buf.attr,
+	&dev_attr_fill.attr,
+	NULL,
+};
+
+static const struct attribute_group exynos_csis_attr_group = {
+	.attrs = exynos_csis_attrs,
 };
 
 static int exynos_csis_runtime_resume(struct device *dev)
@@ -217,6 +720,37 @@ static int exynos_csis_probe(struct platform_device *pdev)
 	if (IS_ERR(csis->phy))
 		return PTR_ERR(csis->phy);
 
+	csis->vcdma = devm_platform_ioremap_resource_byname(pdev, "vcdma");
+	if (IS_ERR(csis->vcdma))
+		return PTR_ERR(csis->vcdma);
+
+	csis->vcdma_cmn = devm_platform_ioremap_resource_byname(pdev, "vcdma_cmn");
+	if (IS_ERR(csis->vcdma_cmn))
+		return PTR_ERR(csis->vcdma_cmn);
+
+	csis->dma = devm_platform_ioremap_resource_byname(pdev, "dma");
+	if (IS_ERR(csis->dma))
+		return PTR_ERR(csis->dma);
+
+	csis->pmu = syscon_regmap_lookup_by_phandle(dev->of_node,
+						    "samsung,pmu-syscon");
+	if (IS_ERR(csis->pmu))
+		return dev_err_probe(dev, PTR_ERR(csis->pmu),
+				     "failed to get PMU syscon\n");
+
+	csis->isppre = syscon_regmap_lookup_by_phandle(dev->of_node,
+						       "samsung,isppre-sysreg");
+	if (IS_ERR(csis->isppre))
+		return dev_err_probe(dev, PTR_ERR(csis->isppre),
+				     "failed to get ISPPRE sysreg\n");
+
+	if (of_property_read_u32(dev->of_node, "samsung,pmu-iso-offset",
+				 &csis->pmu_iso_offset))
+		csis->pmu_iso_offset = CSIS_PMU_ISO_OFFSET;
+	if (of_property_read_u32(dev->of_node, "samsung,phy-reset-bit",
+				 &csis->phy_reset_bit))
+		csis->phy_reset_bit = 0;
+
 	csis->bus_clk = devm_clk_get_optional(dev, "bus");
 	if (IS_ERR(csis->bus_clk))
 		return dev_err_probe(dev, PTR_ERR(csis->bus_clk),
@@ -237,7 +771,7 @@ static int exynos_csis_probe(struct platform_device *pdev)
 		goto err_pm;
 	}
 
-	csis->version = readl(csis->csi + CSIS_REG_VERSION);
+	csis->version = csis_read(csis, CSIS_REG_VERSION);
 	dev_info(dev, "CSIS version 0x%08x (v%u.%u.%u)\n", csis->version,
 		 (csis->version >> 24) & 0xff,
 		 (csis->version >> 16) & 0xff,
@@ -276,9 +810,15 @@ static int exynos_csis_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_subdev;
 
-	/* Keep ISPPRE and the CSIS clocks on; the D-PHY/DMA path needs them. */
+	ret = sysfs_create_group(&dev->kobj, &exynos_csis_attr_group);
+	if (ret)
+		goto err_unregister;
+
+	/* Keep ISPPRE and the CSIS clocks on for the capture path. */
 	return 0;
 
+err_unregister:
+	v4l2_async_unregister_subdev(&csis->sd);
 err_subdev:
 	v4l2_subdev_cleanup(&csis->sd);
 err_media:
@@ -294,6 +834,11 @@ static void exynos_csis_remove(struct platform_device *pdev)
 {
 	struct exynos_csis *csis = platform_get_drvdata(pdev);
 
+	sysfs_remove_group(&pdev->dev.kobj, &exynos_csis_attr_group);
+	exynos_csis_stop(csis);
+	if (csis->buf)
+		dma_free_attrs(csis->dev, csis->buf_size, csis->buf,
+			       csis->buf_phys, DMA_ATTR_FORCE_CONTIGUOUS);
 	v4l2_async_unregister_subdev(&csis->sd);
 	v4l2_subdev_cleanup(&csis->sd);
 	media_entity_cleanup(&csis->sd.entity);
@@ -319,6 +864,6 @@ static struct platform_driver exynos_csis_driver = {
 };
 module_platform_driver(exynos_csis_driver);
 
-MODULE_DESCRIPTION("Samsung Exynos9820 CSIS bring-up");
+MODULE_DESCRIPTION("Samsung Exynos9820 CSIS capture bring-up");
 MODULE_AUTHOR("gki_world");
 MODULE_LICENSE("GPL");

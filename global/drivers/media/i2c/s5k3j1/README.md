@@ -21,9 +21,11 @@ the sensor on (`0x0100 = 0x01`); `echo 0` stops it.  The camera I2C bus runs
 at 1 MHz with the external pull-ups (the internal pull-up is too weak).
 
 The vendor writes the 200-word firmware patch at `0x6F12` as one 400-byte
-I2C burst; the mainline hsi2c controller stalls on that long TX against this
-sensor.  The driver writes those command words individually instead, which
-the sensor's `0x6F12` command port accepts.  The setfile is in
+I2C burst.  The mainline hsi2c driver used to stall on that long TX because
+its TX FIFO was never primed; the kernel patch in
+`device/samsung/beyond0lte/linux/i2c-exynos5-long-tx.patch` makes long writes
+poll the FIFO (the same approach as the vendor driver), so the patch is now
+sent as one contiguous transfer as the sensor expects.  The setfile is in
 `s5k3j1-setA.h` (extracted from the vendor `fimc-is-cis-3j1-setA.h`,
 GPL-2.0).
 
