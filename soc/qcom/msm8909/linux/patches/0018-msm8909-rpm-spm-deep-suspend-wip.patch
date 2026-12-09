@@ -4,25 +4,49 @@ Subject: [WIP] msm8909: RPM/SPM deep-suspend attempts
 Experimental.  Vendor-faithful deep-suspend port: RPM sleep-set flush
 with the SMD edge IRQ masked, correct vMPM layout/timer/pin, SCM
 terminate-PC with the cpu_resume warm vector, all four SPMs in
-PC_MODE|SLP_CMD, and an explicit XO/PCNOC sleep-vote release.
-The AP genuinely power-collapses; the RPM still never enters Vlow and
-the RTC cannot wake it (XO/NOC and MPSS/WCNSS ruled out).  See
-soc/qcom/msm8909/README.md for the full analysis.
+PC_MODE|SLP_CMD, an explicit XO/PCNOC sleep-vote release, and a
+cpu_kill park wait.  The AP genuinely power-collapses; the RPM still
+never enters Vlow and the RTC cannot wake it.  All mainline-reachable
+hypotheses are exhausted.  See soc/qcom/msm8909/README.md.
 ---
 diff --git a/arch/arm/mach-qcom/platsmp.c b/arch/arm/mach-qcom/platsmp.c
-index eca2fe0f4..42b33d22f 100644
+index eca2fe0f4..82d564127 100644
 --- a/arch/arm/mach-qcom/platsmp.c
 +++ b/arch/arm/mach-qcom/platsmp.c
-@@ -44,10 +44,44 @@
+@@ -44,10 +44,70 @@
  
  extern void secondary_startup_arm(void);
  
 +static DEFINE_PER_CPU(int, qcom_cpu_kick_gen);
++static DEFINE_PER_CPU(atomic_t, qcom_cpu_parked);
 +
 +extern bool qcom_rpm_suspending;
 +extern int qcom_rpm_spm_sleep_cpu(int cpu);
 +
  #ifdef CONFIG_HOTPLUG_CPU
++static int qcom_cpu_kill(unsigned int cpu)
++{
++	int i;
++
++	/*
++	 * The downstream msm_cpu_kill() waits for the offlined core's SPM to
++	 * report power collapse before letting the boot CPU continue.  Without
++	 * this the boot CPU can collapse before the secondaries have parked,
++	 * and the RPM never sees a quiescent cluster.
++	 */
++	if (!qcom_rpm_suspending)
++		return 1;
++
++	for (i = 0; i < 200; i++) {
++		if (atomic_read(&per_cpu(qcom_cpu_parked, cpu)))
++			return 1;
++		udelay(50);
++	}
++
++	pr_warn("qcom_smp: cpu%u did not park before suspend\n", cpu);
++	return 1;
++}
++
  static void qcom_cpu_die(unsigned int cpu)
  {
 -	wfi();
@@ -34,8 +58,10 @@ index eca2fe0f4..42b33d22f 100644
 +	 * qcom_smp_reset_cold_boot() makes the next CPU up cold-boot it.
 +	 */
 +	if (qcom_rpm_suspending) {
++		atomic_set(&per_cpu(qcom_cpu_parked, cpu), 0);
 +		for (;;) {
 +			qcom_rpm_spm_sleep_cpu(cpu);
++			atomic_set(&per_cpu(qcom_cpu_parked, cpu), 1);
 +			wfi();
 +			if (per_cpu(qcom_cpu_kick_gen, cpu) != gen)
 +				break;
@@ -59,7 +85,7 @@ index eca2fe0f4..42b33d22f 100644
  }
  #endif
  
-@@ -317,12 +351,22 @@ static int qcom_boot_secondary(unsigned int cpu, int (*func)(unsigned int))
+@@ -317,12 +377,22 @@ static int qcom_boot_secondary(unsigned int cpu, int (*func)(unsigned int))
  {
  	int ret = 0;
  
@@ -82,7 +108,7 @@ index eca2fe0f4..42b33d22f 100644
  	/*
  	 * Send the secondary CPU a soft interrupt, thereby causing
  	 * the boot monitor to read the system wide flags register,
-@@ -338,6 +382,23 @@ static int msm8660_boot_secondary(unsigned int cpu, struct task_struct *idle)
+@@ -338,6 +408,23 @@ static int msm8660_boot_secondary(unsigned int cpu, struct task_struct *idle)
  	return qcom_boot_secondary(cpu, scss_release_secondary);
  }
  
@@ -106,6 +132,38 @@ index eca2fe0f4..42b33d22f 100644
  static int cortex_a7_boot_secondary(unsigned int cpu, struct task_struct *idle)
  {
  	return qcom_boot_secondary(cpu, cortex_a7_release_secondary);
+@@ -372,6 +459,7 @@ static const struct smp_operations smp_msm8660_ops __initconst = {
+ 	.smp_boot_secondary	= msm8660_boot_secondary,
+ #ifdef CONFIG_HOTPLUG_CPU
+ 	.cpu_die		= qcom_cpu_die,
++	.cpu_kill		= qcom_cpu_kill,
+ #endif
+ };
+ CPU_METHOD_OF_DECLARE(qcom_smp, "qcom,gcc-msm8660", &smp_msm8660_ops);
+@@ -381,6 +469,7 @@ static const struct smp_operations qcom_smp_cortex_a7_ops __initconst = {
+ 	.smp_boot_secondary	= cortex_a7_boot_secondary,
+ #ifdef CONFIG_HOTPLUG_CPU
+ 	.cpu_die		= qcom_cpu_die,
++	.cpu_kill		= qcom_cpu_kill,
+ #endif
+ };
+ CPU_METHOD_OF_DECLARE(qcom_smp_msm8226, "qcom,msm8226-smp", &qcom_smp_cortex_a7_ops);
+@@ -392,6 +481,7 @@ static const struct smp_operations qcom_smp_kpssv1_ops __initconst = {
+ 	.smp_boot_secondary	= kpssv1_boot_secondary,
+ #ifdef CONFIG_HOTPLUG_CPU
+ 	.cpu_die		= qcom_cpu_die,
++	.cpu_kill		= qcom_cpu_kill,
+ #endif
+ };
+ CPU_METHOD_OF_DECLARE(qcom_smp_kpssv1, "qcom,kpss-acc-v1", &qcom_smp_kpssv1_ops);
+@@ -401,6 +491,7 @@ static const struct smp_operations qcom_smp_kpssv2_ops __initconst = {
+ 	.smp_boot_secondary	= kpssv2_boot_secondary,
+ #ifdef CONFIG_HOTPLUG_CPU
+ 	.cpu_die		= qcom_cpu_die,
++	.cpu_kill		= qcom_cpu_kill,
+ #endif
+ };
+ CPU_METHOD_OF_DECLARE(qcom_smp_kpssv2, "qcom,kpss-acc-v2", &qcom_smp_kpssv2_ops);
 diff --git a/drivers/irqchip/irq-qcom-mpm.c b/drivers/irqchip/irq-qcom-mpm.c
 index 8d569f7c5..869b64fd5 100644
 --- a/drivers/irqchip/irq-qcom-mpm.c

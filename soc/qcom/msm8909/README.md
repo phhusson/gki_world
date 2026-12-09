@@ -746,15 +746,22 @@ recovers it.  Verified at the WFI:
 * the XO (`MISC_CLK` 0) and PCNOC (`BUS_CLK` 0) sleep votes are explicitly
   pushed to 0 (the RPM send succeeds);
 * with both MPSS and WCNSS remoteprocs stopped (`offline`) the result is
-  unchanged.
+  unchanged;
+* a `.cpu_kill` wait (the analogue of the downstream
+  `msm_pm_wait_cpu_shutdown`) is added so the boot CPU does not collapse
+  before the secondaries park; still `Count: 0`.
 
-Yet `qcom_stats/vlow`/`vmin` still read `Count: 0` (`Client Votes:
-0x7030703`) and the RTC never wakes the AP.  So the remaining piece is the
-RPM/PMIC sleep handshake, not the APSS side: either the RPM needs a sleep
-state trigger mainline does not send, or the PMIC sleep/SPMI wake IRQ
-routing (what the downstream SPMI/`msm_pm` code programs so the RPM sees the
-RTC alarm) is missing.  The `vlow`/`vmin` counters may also be a stats
-artifact; the hard symptom is that the RPM never wakes the AP.
+At this point every APSS-side and mainline-reachable condition is satisfied,
+yet `qcom_stats/vlow`/`vmin` still read `Count: 0` (`Client Votes:
+0x7030703`) and the RTC never wakes the AP.  The sleep-set flag is confirmed
+to be `1` (same as the downstream `MSM_RPM_CTX_SLEEP_SET`), and the 8909
+vendor stack has no separate `RPM_CTL`/halt vote (that is 8960-only).  So the
+gap is inside the RPM firmware contract itself: either the RPM needs a sleep
+state trigger that is not visible in the public vendor sources, or the
+PMIC/SPMI sleep wake-IRQ path the RPM needs to see the RTC is still not
+programmed.  Progressing further needs the stock M SM8909 kernel/DTS for
+this exact product or a way to observe the RPM sleep state machine; the
+mainline-reachable pieces are exhausted.
 
 The `s2idle` path remains the supported, reliable suspend state.
 
