@@ -88,8 +88,14 @@ operation.
 
 The next project is therefore the secure-camera path: either a TEE that
 maps the camera buffers into the secure SMMU, or making the CSIS
-non-secure (the TZPC camera DECPROT / secure-scenario interface).  The EL3
-SEH setup and the identity-map experiment are the groundwork for both.
+non-secure (the TZPC camera DECPROT / secure-scenario interface).  The
+`SMC_DRM_*` secure-buffer APIs (`MAKE_PGTABLE`, `SECMEM_INFO`,
+`SECBUF_PROT`) are not used by any kernel driver; they are the TEE /
+secure-buffer userspace interface.  A safe probe of `SMC_DRM_SECMEM_INFO`
+hung the monitor, so that service is not usable from the non-secure
+kernel without the proper TEE client.  Capture is therefore a TEE /
+secure-buffer userspace stack, not a kernel-only fix.  The EL3 SEH setup
+and the non-secure SMMU identity map are the groundwork for that stack.
 
 ## Sysfs bring-up interface
 
