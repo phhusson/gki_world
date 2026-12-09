@@ -232,6 +232,31 @@
 };
 
 /*
+ * Bluetooth: the BCM4375 answers on the serial port of the PERIC1 USI block.
+ * The chip powers up from BT_EN (gpm8-0), the host pokes BT_WAKE (gpg2-0) to
+ * wake it, and it pokes HOST_WAKE (gpa2-3) to wake the host.
+ */
+&usi_uart_bt {
+	samsung,mode = <USI_V2_UART>;
+	status = "okay";
+};
+
+&serial1 {
+	status = "okay";
+
+	bluetooth {
+		compatible = "brcm,bcm4375-bt";
+		pinctrl-names = "default";
+		pinctrl-0 = <&bt_en_pins>, <&bt_btwake_pins>,
+			    <&bt_hostwake_pins>;
+		shutdown-gpios = <&gpm8 0 GPIO_ACTIVE_HIGH>;
+		device-wakeup-gpios = <&gpg2 0 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&gpa2 3 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "host-wakeup";
+	};
+};
+
+/*
  * USI1 is the SPI master the CS47L93 audio codec answers on, the vendor
  * spi_2.  The chip select is a GPIO (gpp0-7) so it stays asserted across
  * both the address and the data of a register access; the controller's own

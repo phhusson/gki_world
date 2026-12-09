@@ -183,6 +183,13 @@ after `gkiw-mic-on` selects the internal DMICs (`AIF1TX1/2 = IN3L/IN4L`); a
 samples, i.e. broadband ambient/fan noise.  The speaker path was not
 exercised on purpose.
 
+Bluetooth (BCM4375) is also up on the PERIC1 serial port (`serial1`,
+`0x10840000`).  After loading the vendor `bcm4375B1_murata.hcd` as
+`/lib/firmware/brcm/BCM.hcd`, the controller reports `BCM4375B1 ... build
+0157` and HCI 5.0 with BD address `43:75:b1:00:1f:ac`.  `gkiw-bt down` followed
+by `gkiw-bt uscan 8` scans over the HCI user channel; the legacy raw channel
+does not deliver command events on this kernel.
+
 The S6E3FA7 panel/DSI path is also blocked.  The port's DECON/DSIM source is
 not hardware-tested; on this S10e the debug bring-up found: `samsung,pll-clock-
 frequency` is required in `&dsim0`; with `CONFIG_EXYNOS_IOMMU` off the DECON

@@ -27,6 +27,10 @@
 
 #define BTPROTO_HCI	1
 #define HCI_CHANNEL_RAW	0
+#define HCI_CHANNEL_USER	1
+
+static int use_user_channel;
+static int use_down;
 
 #define SOL_HCI		0
 #define HCI_FILTER	2
@@ -45,6 +49,7 @@ struct hci_filter {
 };
 
 #define HCIDEVUP	_IOW('H', 201, int)
+#define HCIDEVDOWN	_IOW('H', 202, int)
 
 #define HCI_COMMAND_PKT	0x01
 #define HCI_EVENT_PKT	0x04
@@ -73,7 +78,7 @@ static int hci_open(int dev)
 	memset(&sa, 0, sizeof(sa));
 	sa.hci_family = AF_BLUETOOTH;
 	sa.hci_dev = dev;
-	sa.hci_channel = HCI_CHANNEL_RAW;
+	sa.hci_channel = use_user_channel ? HCI_CHANNEL_USER : HCI_CHANNEL_RAW;
 
 	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
 		perror("bind");
@@ -84,9 +89,10 @@ static int hci_open(int dev)
 	/*
 	 * The default raw-socket filter accepts nothing, so install one that
 	 * passes every HCI event.  Without this the command responses are
-	 * silently dropped and every command times out.
+	 * silently dropped and every command times out.  The user channel
+	 * delivers every event by itself and rejects the filter.
 	 */
-	{
+	if (!use_user_channel) {
 		struct hci_filter flt = {
 			.type_mask = 1UL << HCI_EVENT_PKT,
 			.event_mask = { ~0UL, ~0UL },
@@ -98,7 +104,17 @@ static int hci_open(int dev)
 			perror("HCI_FILTER");
 	}
 
-	if (ioctl(fd, HCIDEVUP, dev) < 0 && errno != EALREADY) {
+	if (use_down) {
+		if (ioctl(fd, HCIDEVDOWN, dev) < 0 && errno != EALREADY) {
+			perror("HCIDEVDOWN");
+			close(fd);
+			return -1;
+		}
+		return fd;
+	}
+
+	if (!use_user_channel &&
+	    ioctl(fd, HCIDEVUP, dev) < 0 && errno != EALREADY) {
 		perror("HCIDEVUP");
 		close(fd);
 		return -1;
@@ -127,7 +143,8 @@ static int hci_cmd(int fd, uint16_t op, const unsigned char *param,
 {
 	unsigned char cmd[64];
 	unsigned char ev[256];
-	int i, n;
+	const char *dbg = getenv("GKIW_BT_DEBUG");
+	int i, n, k;
 
 	if (plen + 4 > sizeof(cmd))
 		return -1;
@@ -146,6 +163,12 @@ static int hci_cmd(int fd, uint16_t op, const unsigned char *param,
 		n = hci_read_event(fd, ev, sizeof(ev), 1000);
 		if (n < 0)
 			return -1;
+		if (dbg) {
+			fprintf(stderr, "ev[%d]:", n);
+			for (k = 0; k < n; k++)
+				fprintf(stderr, " %02x", ev[k]);
+			fprintf(stderr, "\n");
+		}
 		if (n < 7 || ev[0] != HCI_EVENT_PKT)
 			continue;
 		if (ev[1] != HCI_EV_CMD_COMPLETE)
@@ -261,11 +284,25 @@ int main(int argc, char **argv)
 	int seconds = argc > 2 ? atoi(argv[2]) : 8;
 	int fd;
 
+	if (!strcmp(mode, "user"))
+		use_user_channel = 1;
+	if (!strcmp(mode, "uscan")) {
+		use_user_channel = 1;
+		mode = "scan";
+	}
+	if (!strcmp(mode, "down"))
+		use_down = 1;
+
 	fd = hci_open(0);
 	if (fd < 0)
 		return 1;
 
-	if (!strcmp(mode, "info"))
+	if (use_down) {
+		close(fd);
+		return 0;
+	}
+
+	if (!strcmp(mode, "info") || !strcmp(mode, "user"))
 		return show_info(fd) ? 1 : 0;
 
 	if (!strcmp(mode, "scan")) {

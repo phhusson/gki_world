@@ -16,7 +16,7 @@ reduces it to a development image that reaches userspace over USB:
 The board tree describes only CPU/memory, the S-Boot framebuffer, the USB
 DWC3/PHY pair, the serial console, pstore/ramoops and the reserved regions.
 Panel and modem are still left to later work; touch, the PMICs, the sensor hub,
-the vibrator, the embedded UFS storage and audio capture are now up.
+the vibrator, the embedded UFS storage, audio capture and Bluetooth are now up.
 
 ## Boot arguments
 
@@ -260,6 +260,27 @@ for ambient internal-mic capture.
 The speaker path was deliberately not exercised: the amplifiers are bound but
 no playback stream is opened, and the per-board speaker-protection tuning is
 not shipped, so they would run at their conservative gain.
+
+## Bluetooth (BCM4375)
+
+The Bluetooth half of the BCM4375 combo chip answers on the PERIC1 USI serial
+port (`0x10840000`, `serial1`) and needs no PCIe.  The board describes the
+three control lines: BT_EN (`gpm8-0`), BT_WAKE (`gpg2-0`) and HOST_WAKE
+(`gpa2-3`, the `host-wakeup` interrupt).
+
+The chip comes out of ROM (`BCM4362A2 000.017.017 build 0000`) and the host
+loads the vendor patch, here `/vendor/firmware/bcm4375B1_murata.hcd`, installed
+as `/lib/firmware/brcm/BCM.hcd` — the driver's fallback name, because `btbcm`
+does not know BCM4375.  After the patch the controller reports
+`BCM4375B1 Beyond 1RH Ant0 [Baseline: 0157]`.
+
+Verified over the exclusive HCI user channel: HCI 5.0 (`hci_version 0x09`,
+manufacturer Broadcom `0x000f`, `lmp_subver 0x1111`), BD address
+`43:75:b1:00:1f:ac`, and an LE scan returns advertising reports.  The legacy
+raw HCI channel does not deliver command events on this kernel, so `gkiw-bt`
+takes the device down and uses `HCI_CHANNEL_USER` (`gkiw-bt down`, then
+`gkiw-bt uscan 8`).  The firmware is a vendor blob on the `vendor` partition;
+the initramfs carries a copy of it under `/lib/firmware/brcm/`.
 
 ## Panel/DSI (blocked on the controller bring-up)
 
