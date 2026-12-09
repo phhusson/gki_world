@@ -53,7 +53,8 @@ static int find_vib(char *path, size_t pathlen)
 		name[n] = '\0';
 		name[strcspn(name, "\n")] = '\0';
 
-		if (!strstr(name, "pm8xxx_vib") && !strstr(name, "vibrator"))
+		if (!strstr(name, "pm8xxx_vib") && !strstr(name, "vibrator") &&
+		    !strstr(name, "haptic"))
 			continue;
 
 		printf("vibrator input: %s (%s)\n", name, de->d_name);

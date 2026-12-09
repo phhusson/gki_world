@@ -192,6 +192,19 @@ type/revision, positions, glass, magnetometer matrix) comes from DT.  It is
 built out of tree by the repository `Kbuild`; the firmware is generated with
 `mkfirmware.py`.
 
+## Vibrator (MAX77705 haptic)
+
+The linear resonant actuator is driven by the MAX77705 haptic block from PERIC0
+PWM channel 1 on `gpp3-1`, with the `MOTOR_BOOST_EN` rail on `gpg1-7`.  The
+mainline `max77693-haptic` driver already handles the MAX77705 type, and the
+`maxim,max77705-haptic` MFD cell is enumerated from the PMIC node, so the board
+tree only adds the `haptic` child (`haptic-supply`, `pwms`), the `vdd_motor`
+fixed regulator, the PWM node and the two pin groups.
+
+Validation with `gkiw-vibtest` while the BCM47752 accelerometer streams: idle
+RMS 4.24 versus 11.50 while vibrating (2.7x) on the same three axes, and
+`vdd_motor` reports a use count of 1 at 3300 mV for the length of the effect.
+
 ## Panel/DSI (blocked on the controller bring-up)
 
 The S10e panel is the **S6E3FA7** (`AMS559NK06`); mainline already has

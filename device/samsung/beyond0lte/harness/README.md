@@ -165,8 +165,15 @@ driver is an older protocol and does not bind; see
 [`../linux/README.md`](../linux/README.md#sensor-hub-bcm47752) for the module
 and daemon build/run steps.  A mainline-API replacement also exists in
 `global/drivers/iio/imu/bcm47752/`: it loads the patch with
-`request_firmware()` and exposes a standard IIO accelerometer, with no
-`/dev/bbd_*`, `/dev/ttyBCM` or `sec` class; it is WIP for the other sensors.
+`request_firmware()` and exposes all sensors (accelerometer, gyroscope,
+magnetometer, barometer, temperature, ambient light, proximity) as standard IIO
+channels, with no `/dev/bbd_*`, `/dev/ttyBCM` or `sec` class.
+
+The MAX77705 haptic block drives the vibration motor from PERIC0 PWM channel 1
+(`gpp3-1`) with the `vdd_motor` boost on `gpg1-7`; the mainline
+`max77693-haptic` driver registers an input/FF device.  `gkiw-vibtest` plays a
+3 s effect and compares accelerometer RMS idle versus vibrating (4.24 ->
+11.50, 2.7x).
 
 Both CS35L40 amplifiers still NAK at `0x40`/`0x41` until their reset lines and
 rails are brought up.

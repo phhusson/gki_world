@@ -393,6 +393,21 @@
 		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
 		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
 	};
+
+	vib_pwm: vib-pwm-pins {
+		samsung,pins = "gpp3-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	motor_boost_en: motor-boost-en-pins {
+		samsung,pins = "gpg1-7";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_OUT0>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+	};
 };
 
 &acpm_ipc {
@@ -505,6 +520,39 @@
 					    0x0936 0x089d 0x07f2 0x0747 0x0696
 					    0x05c0 0x0521 0x04ac 0x0421 0x03a8
 					    0x0331 0x02ca 0x0271>;
+	};
+};
+
+/*
+ * Vibration: the linear resonant actuator is driven by the max77705 haptic
+ * block from PERIC0 PWM channel 1 on gpp3-1.  The S10e vendor period is
+ * 37741 ns; the chip divides it by 128 to about 207 Hz.  The haptic supply is
+ * MOTOR_BOOST_EN on gpg1-7, raised while the input device is open.
+ */
+&pwm {
+	pinctrl-names = "default";
+	pinctrl-0 = <&vib_pwm>;
+	status = "okay";
+};
+
+&max77705 {
+	haptic {
+		compatible = "maxim,max77705-haptic";
+		haptic-supply = <&vdd_motor>;
+		pwms = <&pwm 1 37741 0>;
+	};
+};
+
+/ {
+	vdd_motor: regulator-vdd-motor {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd_motor";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&gpg1 7 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-names = "default";
+		pinctrl-0 = <&motor_boost_en>;
 	};
 };
 
