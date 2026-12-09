@@ -751,6 +751,13 @@ PMIC watchdog recovers it.  The wake has to go through the always-on MPM
   sleep state, so it is never monitoring the MPM to wake the AP.  The missing
   trigger is the downstream RPM/APSS sleep handshake (`msm_pm`/`rpm-smd`),
   not the MPM wiring.
+* Likely the exact trigger: the downstream `smp2p_sleepstate.c` clears bit 12
+  ("PROC_AWAKE") of the RPM "sleepstate" SMP2P entry on `PM_SUSPEND_PREPARE`
+  and sets it again on `PM_POST_SUSPEND`.  Until the APSS clears it the RPM
+  believes the AP is awake and will not enter Vlow.  The MSM8909 DTS here has
+  no RPM SMP2P "sleepstate" node (the root node only defines modem/WCNSS
+  SMP2P), so wiring it needs the RPM SMP2P SMEM item IDs from the downstream
+  product DTS plus a tiny PM notifier; that is the next concrete step.
 
 The `s2idle` path remains the supported, reliable suspend state.
 
