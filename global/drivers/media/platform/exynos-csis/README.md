@@ -46,27 +46,43 @@ both advance.  The interrupt sources are masked and the frame counter is
 polled: with only VC0 configured, the unconfigured VCs raise resolution
 errors continuously and would otherwise storm the IRQ line.
 
-## Blocker: the camera SMMU
+## Blocker: the camera SMMU is on the secure path
 
 The VCDMA is enabled and accepts the buffer address, but the buffer stays
-untouched.  The CSIS DMA is behind the camera SMMU at `0x17210000`
-(`sysmmu@17210000`, port name `3AA0, 3AA1, CSIS, PDP_STAT`, secure base
-`0x17200000`).  In this boot:
+untouched.  The CSIS DMA is behind the camera SMMU (`sysmmu@17210000`,
+port name `3AA0, 3AA1, CSIS, PDP_STAT`, secure base `0x17200000`).
 
-- reading the SMMU registers returns an external abort (TZPC-protected);
-- the ISPPRE QCH/CMU block at `0x17003000` hangs the bus on access;
-- power-cycling `PD_ISPPRE` loses the QCH gates and wedges the CSIS block.
+The first obstacle was EL3: the vendor's TZPC restore
+(`SMC_CMD_PREAPRE_PD_ONOFF`, `0x82000410`) hangs unless the smart
+exception handler address is installed first
+(`SMC_CMD_SET_SEH_ADDRESS`, `-123`).  Mainline never does this.  With a
+small probe that calls `SMC_CMD_SET_SEH_ADDRESS` first, the TZPC restore
+returns 0, and it opens:
 
-The vendor kernel configures the SMMU through ACPM/secure firmware, which is
-not running here, so the DMA cannot be pointed at a buffer or put into
-bypass.  Moving the capture buffer into the vendor's non-secure camera heap
-(`0x98200000`) and into the top-of-RAM CMA both stay untouched, confirming
-that the writes are dropped by the SMMU rather than a stale cache or a bad
-address.
+- the ISPPRE CMU/QCH block at `0x17003000` (`QCH_CON_SYSMMU = 0x003f0002`,
+  the same value as the working CSIS2 gate);
+- the non-secure SMMU at `0x17210000` (direct register access works).
 
-Raw capture therefore stops at the receiver for now: the CSIS sees the
-frames, but the VCDMA cannot store them until the camera SMMU can be
-configured (a vendor IOMMU/ACPM port is the next project).
+The non-secure SMMU can then be programmed.  An identity map with a
+16 KiB level-1 table of 1 MiB sections works:
+
+```text
+MMU_CTRL = 0x5 (enable), PT_BASE_PPN = table_phys >> 12, MMU_CFG = 0x20000
+```
+
+The CSIS DMA still does not write the buffer with that map in place.  The
+CSIS transactions are on the **secure** side: the secure SMMU at
+`0x17200000` reads `MMU_CTRL = 0x7` (`CTRL_BLOCK`) with
+`PT_BASE_PPN = 0`, and it is read-only through `SMC_DRM_SEC_SMMU_INFO`.
+The secure camera/TEE firmware normally builds that page table; it is not
+running here.  ACPM is not the blocker: it is already up (the S2MPS19 PMIC
+and CPU DVFS use the mainline `exynos-acpm` stack) and the upstream ACPM
+protocol has no QCH operation.
+
+The next project is therefore the secure-camera path: either a TEE that
+maps the camera buffers into the secure SMMU, or making the CSIS
+non-secure (the TZPC camera DECPROT / secure-scenario interface).  The EL3
+SEH setup and the identity-map experiment are the groundwork for both.
 
 ## Sysfs bring-up interface
 
