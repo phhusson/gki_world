@@ -96,15 +96,23 @@ the vendor's normal camera works because its TEE builds the secure SMMU
 page table for the (non-secure) buffers; the `SECURE_CAMERA_FACE`/IRIS
 scenario is an additional biometric feature, not the only secure path.
 
+The TEEgris secure OS itself is **alive** under this boot.  Its
+check_version call (`CREATE_SMC_CMD(SMC_TYPE_FAST, SMC_AARCH_32,
+SMC_TOS0_SERVICE_MASK, 13)` = `0xB200000D`) returns `-EINVAL`
+(version mismatch), not `-1` (not supported); the vendor driver treats
+`-EINVAL` as non-fatal.  The missing pieces are the `tzdev` kernel
+driver, the TEE client (`tzdaemon`, `libteecl` and the TA images on
+`/vendor/tee`) and the camera RTA (`fimc_is_rta.bin`), which builds the
+secure SMMU page table and drives the secure camera.
+
 The `SMC_DRM_*` secure-buffer APIs (`MAKE_PGTABLE`, `SECMEM_INFO`,
-`SECBUF_PROT`) are not used by any kernel driver; they are the TEE /
-secure-buffer userspace interface.  A safe probe of `SMC_DRM_SECMEM_INFO`
-hung the monitor, so that service is not usable from the non-secure
-kernel without the proper TEE client.  Capture is therefore a TEE /
-secure-buffer userspace stack, not a kernel-only fix: a TEE that builds
-the secure SMMU page table for a non-secure capture buffer is what
-unblocks all cameras.  The EL3 SEH setup and the non-secure SMMU
-identity map are the groundwork for that stack.
+`SECBUF_PROT`) are therefore TEE/RTA operations, not raw kernel SMCs; a
+direct `SMC_DRM_SECMEM_INFO` probe hung because the TEE client/RTA was
+not there.  Capture is a TEE / secure-buffer userspace stack, not a
+kernel-only fix: the TEE that builds the secure SMMU page table for a
+non-secure capture buffer is what unblocks all cameras.  The EL3 SEH
+setup and the non-secure SMMU identity map are the groundwork for that
+stack.
 
 ## Sysfs bring-up interface
 
