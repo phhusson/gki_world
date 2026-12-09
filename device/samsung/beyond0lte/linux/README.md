@@ -332,10 +332,11 @@ rails enabled and `gkiw-cam.sh` only has to toggle reset and read the ID.
 
 The `s5k3j1` subdev (`global/drivers/media/i2c/s5k3j1/`) powers the sensor,
 checks the ID, and registers a source pad with the vendor's default mode
-(3648x2736, SGRBG10, 4 lanes).  The same boot hook loads it; `gkiw-cam.sh`
-now power-cycles the sensor through `/sys/bus/i2c/devices/5-0010/power_state`
-and reads `chip_id`.  Streaming is a no-op until the FIMC-IS/CSIS receiver
-side exists.
+(3648x2736, SGRBG10, 4 lanes).  Its MCLK is `&cmu_top CLK_DOUT_CMU_CIS_CLK1`
+(26 MHz); the driver enables it together with the rails.  The same boot hook
+loads it; `gkiw-cam.sh` power-cycles the sensor through
+`/sys/bus/i2c/devices/5-0010/power_state` and reads `chip_id`.  Streaming is
+a no-op until the FIMC-IS/CSIS receiver side exists.
 
 The LDO value is `0x80 | selector`, with `selector = (mV - 600) /
 (12.5 or 25 mV)`.  The S2MPB02 uses the `USI10_USI` clocks and is probed at

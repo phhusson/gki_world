@@ -23,6 +23,8 @@ tables will be added with the capture stack.
 		compatible = "samsung,s5k3j1";
 		reg = <0x10>;
 		reset-gpios = <&gpg2 5 GPIO_ACTIVE_HIGH>;
+		clocks = <&cmu_top CLK_DOUT_CMU_CIS_CLK1>;
+		clock-names = "mclk";
 		vddaf-supply = <&s2mpb02_ldo16>;
 		vdda-supply = <&s2mpb02_ldo13>;
 		vddio-supply = <&s2mpb02_ldo6>;
@@ -43,6 +45,10 @@ tables will be added with the capture stack.
 The S2MPB02 rails are described in the board DT and are currently
 `regulator-always-on` for the probe.  The board no longer has the `cam-rst`
 LED; the driver owns `gpg2-5` through `reset-gpios`.
+
+The MCLK on this board is `&cmu_top CLK_DOUT_CMU_CIS_CLK1`, which the mainline
+CMU_TOP driver already leaves running at 26 MHz.  The driver enables it with
+the rails; no separate CIS clock driver is needed.
 
 ## Kernel config
 
