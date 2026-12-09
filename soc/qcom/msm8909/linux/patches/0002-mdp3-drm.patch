@@ -56,10 +56,10 @@ index 000000000..ad9b77f8c
 +obj-$(CONFIG_DRM_MDP3) += mdp3_drm.o
 diff --git a/drivers/gpu/drm/mdp3/mdp3_drm.c b/drivers/gpu/drm/mdp3/mdp3_drm.c
 new file mode 100644
-index 000000000..5ca264489
+index 000000000..1db69ee48
 --- /dev/null
 +++ b/drivers/gpu/drm/mdp3/mdp3_drm.c
-@@ -0,0 +1,1615 @@
+@@ -0,0 +1,1667 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MDP3 display controller (MSM8909).
@@ -890,8 +890,21 @@ index 000000000..5ca264489
 +	if (!mdp3->dsi_on)
 +		return;
 +
-+	/* Stop the MDP3 video source, then the DSI video engine. */
++	/*
++	 * Stop the primary and cursor DMA before the video block and before
++	 * runtime suspend gates the AXI/MDP clocks: an in-flight fetch can
++	 * wedge the bus once its clock is removed.
++	 */
++	writel(0, mdp3->base + MDP3_REG_DMA_P_CONFIG);
++	writel(0, mdp3->base + MDP3_REG_DMA_P_IBUF_ADDR);
++	writel(0, mdp3->base + MDP3_REG_DMA_P_CURSOR_SIZE);
++	writel(0, mdp3->base + MDP3_REG_DMA_P_CURSOR_BUF_ADDR);
++	writel(0, mdp3->base + MDP3_REG_DMA_P_CURSOR_FORMAT);
++	writel(0, mdp3->base + MDP3_REG_DMA_P_CURSOR_BLEND_CONFIG);
 +	writel(0, mdp3->base + MDP3_REG_DSI_VIDEO_EN);
++	usleep_range(1000, 2000);
++
++	/* Stop the DSI video engine. */
 +	ctrl = mdp3_dsi_read(mdp3, DSI_CTRL);
 +	mdp3_dsi_write(mdp3, DSI_CTRL, ctrl & ~(DSI_CTRL_ENABLE |
 +						 DSI_CTRL_VID_MODE_EN |
@@ -915,32 +928,71 @@ index 000000000..5ca264489
 +	mdp3->dsi_on = false;
 +}
 +
++static unsigned int clk_gate_mask;
++module_param(clk_gate_mask, uint, 0444);
++MODULE_PARM_DESC(clk_gate_mask,
++		 "MDSS clock gates to disable on runtime suspend (bit per clock, 0 = keep all)");
++
++static bool mdp3_is_dsi_clk(const char *id)
++{
++	return !strcmp(id, "byte0") || !strcmp(id, "pclk0");
++}
++
++static int mdp3_clk_enable(struct mdp3_drm *mdp3)
++{
++	int i, ret;
++
++	for (i = 0; i < mdp3->num_clks; i++) {
++		if (mdp3->dsi_clks_on && mdp3_is_dsi_clk(mdp3->clks[i].id))
++			continue;
++		if (mdp3->dsi_clks_on && !(clk_gate_mask & BIT(i)))
++			continue;
++		ret = clk_prepare_enable(mdp3->clks[i].clk);
++		if (ret) {
++			while (--i >= 0) {
++				if (mdp3->dsi_clks_on &&
++				    mdp3_is_dsi_clk(mdp3->clks[i].id))
++					continue;
++				if (mdp3->dsi_clks_on &&
++				    !(clk_gate_mask & BIT(i)))
++					continue;
++				clk_disable_unprepare(mdp3->clks[i].clk);
++			}
++			return ret;
++		}
++	}
++	mdp3->dsi_clks_on = true;
++	return 0;
++}
++
++static void mdp3_clk_disable(struct mdp3_drm *mdp3)
++{
++	int i;
++
++	for (i = mdp3->num_clks - 1; i >= 0; i--) {
++		if (mdp3_is_dsi_clk(mdp3->clks[i].id))
++			continue;
++		if (!(clk_gate_mask & BIT(i)))
++			continue;
++		clk_disable_unprepare(mdp3->clks[i].clk);
++	}
++}
++
 +static int mdp3_runtime_suspend(struct device *dev)
 +{
 +	struct mdp3_drm *mdp3 = dev_get_drvdata(dev);
 +
 +	mdp3_dsi_disable(mdp3);
++	mdp3_clk_disable(mdp3);
++
 +	return 0;
 +}
 +
 +static int mdp3_runtime_resume(struct device *dev)
 +{
 +	struct mdp3_drm *mdp3 = dev_get_drvdata(dev);
-+	int ret;
 +
-+	/*
-+	 * The MDSS clocks stay on across a blank for now: re-enabling them
-+	 * after a runtime suspend wedges this display path.  Keep the video
-+	 * pipeline stopped instead, and enable the clocks once on first
-+	 * resume.
-+	 */
-+	if (!mdp3->dsi_clks_on) {
-+		ret = clk_bulk_prepare_enable(mdp3->num_clks, mdp3->clks);
-+		if (ret)
-+			return ret;
-+		mdp3->dsi_clks_on = true;
-+	}
-+	return 0;
++	return mdp3_clk_enable(mdp3);
 +}
 +
 +static const struct dev_pm_ops mdp3_pm_ops = {

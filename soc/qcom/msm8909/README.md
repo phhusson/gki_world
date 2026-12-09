@@ -194,7 +194,10 @@ engine, masks the MDP3 interrupts and drops the reference.  The DSI
 PLL/PHY and panel are kept powered and initialised across a runtime
 suspend, and the MDSS clocks stay on: re-enabling those clocks after gating
 them wedges this display path, so the current safe blank only stops the
-video/DMA traffic.  The fbdev blank path (`fb0/blank` 4/0) drives this, and
+video/DMA traffic.  The driver stops the primary and cursor DMA before
+dropping the runtime-PM reference; a `mdp3_drm.clk_gate_mask` module
+parameter (bit per MDSS clock, default 0 = keep all) is left for
+experiments with individual gates.  The fbdev blank path (`fb0/blank` 4/0) drives this, and
 the battery daemon blanks the fb together with the backlight after a 30 s
 startup delay so the first blank does not race the modem/WCNSS boot and the
 GCC sync_state.  Gating the MDSS clocks and the `mdss_gdsc` (which still
