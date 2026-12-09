@@ -188,7 +188,21 @@ on it.
 The mainline `msm` DSI host/PHY cannot be reused as-is: it is a component of
 the msm KMS (MDP5/DPU), while this SoC uses the standalone MDP3 pipe.
 
-There is no suspend/resume or runtime modeset path yet.
+The MDP3 device is runtime-PM managed.  `pipe_enable()` takes a runtime PM
+reference, and `pipe_disable()` stops the MDP3 video block and the DSI video
+engine, masks the MDP3 interrupts and drops the reference.  The DSI
+PLL/PHY and panel are kept powered and initialised across a runtime
+suspend, and the MDSS clocks stay on: re-enabling those clocks after gating
+them wedges this display path, so the current safe blank only stops the
+video/DMA traffic.  The fbdev blank path (`fb0/blank` 4/0) drives this, and
+the battery daemon blanks the fb together with the backlight after a 30 s
+startup delay so the first blank does not race the modem/WCNSS boot and the
+GCC sync_state.  Gating the MDSS clocks and the `mdss_gdsc` (which still
+reports on; its genpd exposes only S0), and powering down the DSI
+PLL/PHY/panel, are the next power items.  The panel rails are shared with
+the touchscreen and sensors, so they stay on.
+
+There is no system suspend/resume path yet.
 
 ## Video (Venus)
 

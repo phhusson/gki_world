@@ -200,12 +200,15 @@ charging; with the backlight at full brightness the system load exceeds the
 500 mA port budget and the pack slowly discharges.
 
 The device overlay runs a protection daemon (`initramfs/etc/gkiw/power.sh`,
-started by the boot hook): when the gauge reports 30 % or less it turns the
-backlight off and pins the CPU to its lowest OPP
-(`scaling_max_freq = scaling_min_freq`), keeping both until the pack recovers
-to 60 %. It then restores the saved brightness and maximum frequency, logging
-both transitions to `/dev/kmsg` (visible in dmesg and ramoops). The
-thresholds are overridable with `GKIW_POWER_LOW`/`GKIW_POWER_HIGH`.
+started by the boot hook): after a 30 s startup delay (so the first blank
+does not race the modem/WCNSS boot), when the gauge reports 30 % or less it
+turns the backlight off, blanks `fb0` (which stops the MDP3/DSI video
+pipeline) and pins the CPU to its lowest OPP
+(`scaling_max_freq = scaling_min_freq`), keeping all three until the pack
+recovers to 60 %. It then unblanks the fb, restores the saved brightness and
+maximum frequency, logging both transitions to `/dev/kmsg` (visible in dmesg
+and ramoops). The thresholds and startup delay are overridable with
+`GKIW_POWER_LOW`/`GKIW_POWER_HIGH`/`GKIW_POWER_STARTUP`.
 
 The daemon also cross-checks `voltage_now` against the board OCV table
 (3.767 V low, 3.856 V high, overridable with `GKIW_POWER_LOW_MV`/

@@ -18,8 +18,12 @@ HIGH=${GKIW_POWER_HIGH:-60}
 LOW_MV=${GKIW_POWER_LOW_MV:-3767000}
 HIGH_MV=${GKIW_POWER_HIGH_MV:-3856000}
 POLL=${GKIW_POWER_POLL:-10}
+# Let the modem/WCNSS and the GCC sync_state settle before blanking the fb;
+# an early blank races the boot and can wedge the display/AXI path.
+STARTUP=${GKIW_POWER_STARTUP:-30}
 
 BL=$(ls -d /sys/class/backlight/*/brightness 2>/dev/null | head -1)
+FB=${GKIW_POWER_FB:-/sys/class/graphics/fb0/blank}
 protected=0
 saved_bl=
 saved_max=
@@ -33,16 +37,21 @@ protect_on() {
 		saved_bl=$(cat "$BL" 2>/dev/null)
 		echo 0 > "$BL" 2>/dev/null
 	fi
+	# Blank the fb as well so the DRM driver stops the display video/DMA;
+	# the backlight alone leaves the display pipeline running.
+	[ -w "$FB" ] && echo 4 > "$FB" 2>/dev/null
 	if [ -e "$CPUFREQ/scaling_max_freq" ]; then
 		saved_max=$(cat "$CPUFREQ/scaling_max_freq" 2>/dev/null)
 		min=$(cat "$CPUFREQ/scaling_min_freq" 2>/dev/null)
 		[ -n "$min" ] && echo "$min" > "$CPUFREQ/scaling_max_freq" 2>/dev/null
 	fi
 	protected=1
-	log "battery low (${cap:-?}%, ${mv:-?}uV), backlight off (was ${saved_bl:-?}), cpu max ${saved_max:-?} -> ${min:-?}"
+	log "battery low (${cap:-?}%, ${mv:-?}uV), backlight off (was ${saved_bl:-?}), fb blanked, cpu max ${saved_max:-?} -> ${min:-?}"
 }
 
 protect_off() {
+	# Unblank first so the backlight does not flash on a dark panel.
+	[ -w "$FB" ] && echo 0 > "$FB" 2>/dev/null
 	if [ -n "$BL" ] && [ -n "$saved_bl" ]; then
 		echo "$saved_bl" > "$BL" 2>/dev/null
 	fi
@@ -50,8 +59,10 @@ protect_off() {
 		echo "$saved_max" > "$CPUFREQ/scaling_max_freq" 2>/dev/null
 	fi
 	protected=0
-	log "battery recovered (${cap:-?}%, ${mv:-?}uV), backlight ${saved_bl:-?}, cpu max ${saved_max:-?}"
+	log "battery recovered (${cap:-?}%, ${mv:-?}uV), fb unblanked, backlight ${saved_bl:-?}, cpu max ${saved_max:-?}"
 }
+
+sleep "$STARTUP"
 
 while :; do
 	cap=$(cat "$BAT/capacity" 2>/dev/null)

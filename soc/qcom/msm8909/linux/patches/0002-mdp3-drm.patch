@@ -25,10 +25,10 @@ index da2565e6d..76a16abef 100644
  obj-$(CONFIG_DRM_XEN) += xen/
 diff --git a/drivers/gpu/drm/mdp3/Kconfig b/drivers/gpu/drm/mdp3/Kconfig
 new file mode 100644
-index 000000000..ac0fa3238
+index 000000000..ddba9d1ee
 --- /dev/null
 +++ b/drivers/gpu/drm/mdp3/Kconfig
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,17 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +config DRM_MDP3
 +	tristate "Qualcomm MDP3 display controller"
@@ -42,7 +42,8 @@ index 000000000..ac0fa3238
 +	  MSM8909.  It takes over the primary DMA, the DSI-video timing
 +	  generator, the DSI host/28 nm LP PHY/PLL, and powers, resets and
 +	  initialises the panel from the board DT.  It supports dumb buffers
-+	  and page flips on the fixed panel mode.
++	  and page flips on the fixed panel mode, and stops the display video
++	  pipeline when the fbdev is blanked.
 +
 +	  Runtime modesetting is not implemented yet.
 diff --git a/drivers/gpu/drm/mdp3/Makefile b/drivers/gpu/drm/mdp3/Makefile
@@ -55,10 +56,10 @@ index 000000000..ad9b77f8c
 +obj-$(CONFIG_DRM_MDP3) += mdp3_drm.o
 diff --git a/drivers/gpu/drm/mdp3/mdp3_drm.c b/drivers/gpu/drm/mdp3/mdp3_drm.c
 new file mode 100644
-index 000000000..903e551e1
+index 000000000..5ca264489
 --- /dev/null
 +++ b/drivers/gpu/drm/mdp3/mdp3_drm.c
-@@ -0,0 +1,1511 @@
+@@ -0,0 +1,1615 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MDP3 display controller (MSM8909).
@@ -67,8 +68,11 @@ index 000000000..903e551e1
 + * so this driver takes over the primary DMA, the DSI-video timing generator
 + * and the DSI host/PHY/PLL.  It also powers the panel rails, resets the
 + * panel and replays its DCS init sequence, so the display is brought up
-+ * entirely from Linux.  A page flip is a write to
-+ * MDP3_REG_DMA_P_IBUF_ADDR and the hardware double-buffers it at vsync.
++ * entirely from Linux.  The device is runtime-PM managed: blanking stops the
++ * video pipeline and the DSI engine (the MDSS clocks and DSI PLL/PHY stay on
++ * for now because re-enabling the clocks wedges this display path).  A page
++ * flip is a write to MDP3_REG_DMA_P_IBUF_ADDR and the hardware double-buffers
++ * it at vsync.
 + *
 + * Buffers are shmem GEM objects.  The plane maps each framebuffer's dma-buf
 + * for the display device in prepare_fb() and uses the resulting DMA address;
@@ -383,6 +387,9 @@ index 000000000..903e551e1
 +	size_t panel_init_len;
 +	u8 *dsi_cmd_buf;
 +	dma_addr_t dsi_cmd_paddr;
++	bool dsi_on;
++	bool dsi_clks_on;
++	bool panel_ready;
 +};
 +
 +static inline struct mdp3_drm *to_mdp3(struct drm_device *drm)
@@ -571,7 +578,6 @@ index 000000000..903e551e1
 +	int i;
 +
 +	mdp3_dsi_phy_write(mdp3, DSI_PHY_STRENGTH_0, 0xff);
-+	mdp3_dsi_phy_regulator_enable(mdp3);
 +	mdp3_dsi_phy_timing(mdp3);
 +
 +	mdp3_dsi_phy_write(mdp3, DSI_PHY_CTRL_1, 0x00);
@@ -822,7 +828,8 @@ index 000000000..903e551e1
 +static void mdp3_dsi_enable(struct mdp3_drm *mdp3,
 +			    const struct drm_display_mode *mode)
 +{
-+	int ret;
++	bool first = !mdp3->panel_ready;
++	int ret = 0;
 +
 +	/*
 +	 * Stop the MDP3 DSI-video block while the link is re-initialised; it
@@ -831,34 +838,114 @@ index 000000000..903e551e1
 +	 */
 +	writel(0, mdp3->base + MDP3_REG_DSI_VIDEO_EN);
 +
-+	if (mdp3_dsi_pll_enable(mdp3))
-+		return;
++	/*
++	 * The PLL/PHY/panel are kept alive across a runtime suspend: this
++	 * hardware does not reliably re-lock the PLL and re-init the panel
++	 * after the PHY LDO has been powered down.  Only the first enable
++	 * does the full power-up; later enables just restart the host video
++	 * path.  The MDSS core clocks are still gated on runtime suspend.
++	 */
++	if (first) {
++		/* The PLL needs the PHY's internal LDO before it can lock. */
++		mdp3_dsi_phy_regulator_enable(mdp3);
++		if (mdp3_dsi_pll_enable(mdp3))
++			return;
 +
-+	mdp3_dsi_phy_enable(mdp3);
++		mdp3_dsi_phy_enable(mdp3);
 +
-+	ret = 0;
-+	if (mdp3->panel_init) {
-+		/*
-+		 * Reset the panel only once the link is idle in command mode;
-+		 * the first stage leaves it running in video mode, and a reset
-+		 * pulse released into that stream confuses the panel.
-+		 */
-+		mdp3_dsi_cmd_mode(mdp3);
-+		mdp3_panel_reset(mdp3);
-+		if (mdp3->panel_init_delay_us)
-+			usleep_range(mdp3->panel_init_delay_us,
-+				     mdp3->panel_init_delay_us + 1000);
-+		ret = mdp3_dsi_send_init(mdp3);
-+		if (ret)
-+			dev_err(mdp3->dev, "panel init failed: %d\n", ret);
++		if (mdp3->panel_init) {
++			/*
++			 * Reset the panel only once the link is idle in command
++			 * mode; the first stage leaves it running in video mode,
++			 * and a reset pulse released into that stream confuses
++			 * the panel.
++			 */
++			mdp3_dsi_cmd_mode(mdp3);
++			mdp3_panel_reset(mdp3);
++			if (mdp3->panel_init_delay_us)
++				usleep_range(mdp3->panel_init_delay_us,
++					     mdp3->panel_init_delay_us + 1000);
++			ret = mdp3_dsi_send_init(mdp3);
++			if (ret)
++				dev_err(mdp3->dev, "panel init failed: %d\n",
++					ret);
++		}
++		mdp3->panel_ready = true;
 +	}
 +
 +	mdp3_dsi_host_enable(mdp3, mode);
++	mdp3->dsi_on = true;
 +
 +	dev_info(mdp3->dev, "DSI PLL locked (%#x), %s, host enabled\n",
 +		 mdp3_dsi_pll_read(mdp3, DSI_PLL_STATUS),
-+		 ret ? "panel init failed" : "panel initialised");
++		 first ? (ret ? "panel init failed" : "panel initialised") :
++			 "panel kept");
 +}
++
++static void mdp3_dsi_disable(struct mdp3_drm *mdp3)
++{
++	u32 ctrl;
++	int i;
++
++	if (!mdp3->dsi_on)
++		return;
++
++	/* Stop the MDP3 video source, then the DSI video engine. */
++	writel(0, mdp3->base + MDP3_REG_DSI_VIDEO_EN);
++	ctrl = mdp3_dsi_read(mdp3, DSI_CTRL);
++	mdp3_dsi_write(mdp3, DSI_CTRL, ctrl & ~(DSI_CTRL_ENABLE |
++						 DSI_CTRL_VID_MODE_EN |
++						 DSI_CTRL_CMD_MODE_EN));
++	wmb();
++
++	for (i = 0; i < 20; i++) {
++		if (!(mdp3_dsi_read(mdp3, DSI_STATUS0) &
++		      DSI_STATUS0_VIDEO_MODE_ENGINE_BUSY))
++			break;
++		usleep_range(1000, 2000);
++	}
++
++	/*
++	 * Keep the PLL, PHY and panel powered and initialised: this hardware
++	 * does not reliably re-lock the PLL / re-init the panel after a full
++	 * PHY power-down yet.  Runtime suspend still gates the MDSS core
++	 * clocks, which is the bulk of the idle display clock power.
++	 */
++	mdp3_dsi_write(mdp3, DSI_CLK_CTRL, 0);
++	mdp3->dsi_on = false;
++}
++
++static int mdp3_runtime_suspend(struct device *dev)
++{
++	struct mdp3_drm *mdp3 = dev_get_drvdata(dev);
++
++	mdp3_dsi_disable(mdp3);
++	return 0;
++}
++
++static int mdp3_runtime_resume(struct device *dev)
++{
++	struct mdp3_drm *mdp3 = dev_get_drvdata(dev);
++	int ret;
++
++	/*
++	 * The MDSS clocks stay on across a blank for now: re-enabling them
++	 * after a runtime suspend wedges this display path.  Keep the video
++	 * pipeline stopped instead, and enable the clocks once on first
++	 * resume.
++	 */
++	if (!mdp3->dsi_clks_on) {
++		ret = clk_bulk_prepare_enable(mdp3->num_clks, mdp3->clks);
++		if (ret)
++			return ret;
++		mdp3->dsi_clks_on = true;
++	}
++	return 0;
++}
++
++static const struct dev_pm_ops mdp3_pm_ops = {
++	SET_RUNTIME_PM_OPS(mdp3_runtime_suspend, mdp3_runtime_resume, NULL)
++};
 +
 +static struct mdp3_fb_map *mdp3_find_map(struct mdp3_drm *mdp3,
 +					 struct drm_framebuffer *fb)
@@ -1146,6 +1233,13 @@ index 000000000..903e551e1
 +			     struct drm_plane_state *plane_state)
 +{
 +	struct mdp3_drm *mdp3 = container_of(pipe, struct mdp3_drm, pipe);
++	int ret;
++
++	ret = pm_runtime_get_sync(mdp3->dev);
++	if (ret < 0) {
++		dev_err(mdp3->dev, "failed to resume: %d\n", ret);
++		return;
++	}
 +
 +	mdp3_dsi_enable(mdp3, &crtc_state->mode);
 +	mdp3_set_timing(mdp3, &crtc_state->mode);
@@ -1158,12 +1252,12 @@ index 000000000..903e551e1
 +static void mdp3_pipe_disable(struct drm_simple_display_pipe *pipe)
 +{
 +	struct mdp3_drm *mdp3 = container_of(pipe, struct mdp3_drm, pipe);
-+	u32 mask;
 +
 +	drm_crtc_vblank_off(&pipe->crtc);
-+	mask = readl(mdp3->base + MDP3_REG_INTR_ENABLE);
-+	writel(mask & ~MDP3_INTR_LCDC_START_OF_FRAME,
-+	       mdp3->base + MDP3_REG_INTR_ENABLE);
++	writel(0, mdp3->base + MDP3_REG_INTR_ENABLE);
++	writel(~0, mdp3->base + MDP3_REG_INTR_CLEAR);
++	mdp3_dsi_disable(mdp3);
++	pm_runtime_put_autosuspend(mdp3->dev);
 +}
 +
 +static int mdp3_pipe_mode_valid(struct drm_simple_display_pipe *pipe,
@@ -1382,6 +1476,8 @@ index 000000000..903e551e1
 +		return PTR_ERR(mdp3);
 +	drm = &mdp3->drm;
 +	mdp3->dev = &pdev->dev;
++	/* Needed by the runtime-PM callbacks before probe finishes. */
++	platform_set_drvdata(pdev, mdp3);
 +	mutex_init(&mdp3->map_lock);
 +	INIT_LIST_HEAD(&mdp3->maps);
 +
@@ -1456,11 +1552,12 @@ index 000000000..903e551e1
 +		return dev_err_probe(&pdev->dev, ret, "failed to get clocks\n");
 +	mdp3->num_clks = ret;
 +
-+	ret = clk_bulk_prepare_enable(mdp3->num_clks, mdp3->clks);
-+	if (ret)
-+		return ret;
-+
++	pm_runtime_set_suspended(&pdev->dev);
 +	devm_pm_runtime_enable(&pdev->dev);
++	pm_runtime_set_autosuspend_delay(&pdev->dev, 1000);
++	pm_runtime_use_autosuspend(&pdev->dev);
++
++	/* The resume callback enables the MDSS clocks. */
 +	ret = pm_runtime_get_sync(&pdev->dev);
 +	if (ret < 0)
 +		return ret;
@@ -1515,12 +1612,10 @@ index 000000000..903e551e1
 +		return ret;
 +
 +	/*
-+	 * The bootloader may have left the LCDC interrupt pending; mask and
-+	 * clear it before requesting the line.
++	 * The bootloader may have left MDP3 interrupts pending; mask and
++	 * clear them before requesting the line.
 +	 */
-+	writel(readl(mdp3->base + MDP3_REG_INTR_ENABLE) &
-+	       ~MDP3_INTR_LCDC_START_OF_FRAME,
-+	       mdp3->base + MDP3_REG_INTR_ENABLE);
++	writel(0, mdp3->base + MDP3_REG_INTR_ENABLE);
 +	writel(~0, mdp3->base + MDP3_REG_INTR_CLEAR);
 +
 +	mdp3->irq = platform_get_irq(pdev, 0);
@@ -1538,18 +1633,27 @@ index 000000000..903e551e1
 +	if (ret)
 +		return ret;
 +
-+	platform_set_drvdata(pdev, drm);
 +	drm_client_setup(drm, mdp3_client_format_info());
++
++	/*
++	 * The client setup may have enabled the pipe (which took its own
++	 * reference); drop the probe's reference and let runtime PM gate the
++	 * MDSS clocks/GDSC when the display is blanked.
++	 */
++	pm_runtime_put_autosuspend(&pdev->dev);
 +
 +	return 0;
 +}
 +
 +static void mdp3_remove(struct platform_device *pdev)
 +{
-+	struct drm_device *drm = platform_get_drvdata(pdev);
++	struct mdp3_drm *mdp3 = platform_get_drvdata(pdev);
++	struct drm_device *drm = &mdp3->drm;
 +
++	pm_runtime_get_sync(&pdev->dev);
 +	drm_dev_unplug(drm);
 +	drm_atomic_helper_shutdown(drm);
++	pm_runtime_put_sync(&pdev->dev);
 +}
 +
 +static const struct of_device_id mdp3_of_match[] = {
@@ -1564,6 +1668,7 @@ index 000000000..903e551e1
 +	.driver = {
 +		.name = "mdp3-drm",
 +		.of_match_table = mdp3_of_match,
++		.pm = &mdp3_pm_ops,
 +	},
 +};
 +module_platform_driver(mdp3_platform_driver);
