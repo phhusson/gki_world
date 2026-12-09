@@ -60,9 +60,13 @@
 #define CSIS_PHY_ENABLE_DAT(v)		((v) << 1)
 #define CSIS_PHY_ENABLE_DAT_MASK	(0xf << 1)
 
-#define CSIS_INT_MASK0			0x011fff1f
-/* Mask the line-end and resolution-error sources; frames use SRC0. */
-#define CSIS_INT_MASK1			0x0000ffff
+/*
+ * The driver polls the frame counter, so mask every source.  With 1 =
+ * unmask, leaving the resolution/CRC error bits enabled makes the
+ * unconfigured VCs storm the IRQ line.
+ */
+#define CSIS_INT_MASK0			0x00000000
+#define CSIS_INT_MASK1			0x00000000
 
 /* VCDMA (per virtual channel) */
 #define VCDMA_REG_CTRL			0x0000

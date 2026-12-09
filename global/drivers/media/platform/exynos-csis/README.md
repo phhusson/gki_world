@@ -36,13 +36,15 @@ version=0x05020000 cmn=0x00004301 phy=0x0000001f
 phy_status=0x00000000 config=0x000010ac resol=0x0ab00e40
 vcdma_fmt=0x00000000 ctrl=0x00000001 stat=0x00000101
 dma_ctrl=0x00000006 split=0x04800480
-irq=<frame irqs> hw=<frames> dma=0x00000101
+irq=0 hw=<frames> dma=0x00000101
 ```
 
 `phy_status = 0` means every lane, including the clock lane, is in HS:
 the D-PHY is receiving the S5K3J1's 4-lane RAW10 stream.  The CSIS frame
 counter and the VCDMA frame-start/frame-end source (`DMA_INT_SRC = 0x110`)
-both advance.
+both advance.  The interrupt sources are masked and the frame counter is
+polled: with only VC0 configured, the unconfigured VCs raise resolution
+errors continuously and would otherwise storm the IRQ line.
 
 ## Blocker: the camera SMMU
 
