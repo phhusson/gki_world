@@ -70,15 +70,20 @@ The non-secure SMMU can then be programmed.  An identity map with a
 MMU_CTRL = 0x5 (enable), PT_BASE_PPN = table_phys >> 12, MMU_CFG = 0x20000
 ```
 
-The CSIS DMA still does not write the buffer with that map in place.  The
-CSIS transactions are on the **secure** side: the secure SMMU at
+The CSIS DMA still does not write the buffer with that map in place, and
+neither SMMU reports a fault (`INT_STATUS`, `FAULT_ADDR` and
+`FAULT_TRANS_INFO` all read 0).  Giving the VCDMA two frame slots that
+point at the same buffer (`FCNTSEQ = 0x3`, two `ADDR` registers) changes
+nothing: it processes one frame and the buffer keeps its fill pattern.
+The CSIS transactions are on the **secure** side: the secure SMMU at
 `0x17200000` reads `MMU_CTRL = 0x7` (`CTRL_BLOCK`) with
 `PT_BASE_PPN = 0`, and it is read-only through `SMC_DRM_SEC_SMMU_INFO`;
 the generic secure SFR access (`SMC_CMD_REG`) is also rejected with `-1`
-for both reads and writes.  The secure camera/TEE firmware normally builds
-that page table; it is not running here.  ACPM is not the blocker: it is
-already up (the S2MPS19 PMIC and CPU DVFS use the mainline
-`exynos-acpm` stack) and the upstream ACPM protocol has no QCH
+for both reads and writes, and a direct read of the secure SMMU faults
+with an external abort.  The secure camera/TEE firmware normally builds
+that page table and unblocks the SMMU; it is not running here.  ACPM is
+not the blocker: it is already up (the S2MPS19 PMIC and CPU DVFS use the
+mainline `exynos-acpm` stack) and the upstream ACPM protocol has no QCH
 operation.
 
 The next project is therefore the secure-camera path: either a TEE that
