@@ -1,0 +1,635 @@
+From: gki_world <gkiw@example.com>
+Subject: [WIP] msm8909: RPM/SPM deep-suspend attempts
+
+Experimental deep-suspend work.  The SoC powers down (RPM sleep-set
+flush, SCM collapse/SPM PC bits, late vMPM handoff, secondary-CPU
+cold-boot reset) but the RPM never enters Vlow/Vmin, so the RTC
+alarm cannot wake it.  See soc/qcom/msm8909/README.md
+("Deep suspend (experimental WIP)") for the full analysis.
+---
+diff --git a/arch/arm/mach-qcom/platsmp.c b/arch/arm/mach-qcom/platsmp.c
+index eca2fe0f4..98c936dce 100644
+--- a/arch/arm/mach-qcom/platsmp.c
++++ b/arch/arm/mach-qcom/platsmp.c
+@@ -317,8 +317,12 @@ static int qcom_boot_secondary(unsigned int cpu, int (*func)(unsigned int))
+ {
+ 	int ret = 0;
+ 
++	pr_info("qcom_smp: boot cpu%u cold_boot_done=%d\n", cpu,
++		per_cpu(cold_boot_done, cpu));
++
+ 	if (!per_cpu(cold_boot_done, cpu)) {
+ 		ret = func(cpu);
++		pr_info("qcom_smp: cpu%u release=%d\n", cpu, ret);
+ 		if (!ret)
+ 			per_cpu(cold_boot_done, cpu) = true;
+ 	}
+@@ -338,6 +342,23 @@ static int msm8660_boot_secondary(unsigned int cpu, struct task_struct *idle)
+ 	return qcom_boot_secondary(cpu, scss_release_secondary);
+ }
+ 
++/*
++ * After an RPM-assisted deep sleep the secondary CPUs lose power and their
++ * context, so a warm-boot IPI can no longer bring them back.  Clear
++ * cold_boot_done and re-register the cold boot entry so the next CPU_ON
++ * re-runs the APCS/ACC power-up sequence.
++ */
++void qcom_smp_reset_cold_boot(void)
++{
++	int cpu, ret;
++
++	ret = qcom_scm_set_cold_boot_addr(secondary_startup_arm);
++	pr_info("qcom_smp: reset cold boot, scm=%d\n", ret);
++	for_each_possible_cpu(cpu)
++		per_cpu(cold_boot_done, cpu) = 0;
++}
++EXPORT_SYMBOL_GPL(qcom_smp_reset_cold_boot);
++
+ static int cortex_a7_boot_secondary(unsigned int cpu, struct task_struct *idle)
+ {
+ 	return qcom_boot_secondary(cpu, cortex_a7_release_secondary);
+diff --git a/drivers/irqchip/irq-qcom-mpm.c b/drivers/irqchip/irq-qcom-mpm.c
+index 8d569f7c5..869b64fd5 100644
+--- a/drivers/irqchip/irq-qcom-mpm.c
++++ b/drivers/irqchip/irq-qcom-mpm.c
+@@ -87,6 +87,8 @@ struct qcom_mpm_priv {
+ 	struct generic_pm_domain genpd;
+ };
+ 
++static struct qcom_mpm_priv *qcom_mpm;
++
+ static u32 qcom_mpm_read(struct qcom_mpm_priv *priv, unsigned int reg,
+ 			 unsigned int index)
+ {
+@@ -309,6 +311,56 @@ static int mpm_pd_power_off(struct generic_pm_domain *genpd)
+ 	return 0;
+ }
+ 
++/*
++ * Let a system-suspend driver hand the vMPM to the RPM at the right point.
++ * The ARM32 qcom,msm8909-smp machines have no cluster genpd consumer to
++ * trigger this automatically.
++ */
++int qcom_mpm_enter_sleep(void)
++{
++	if (!qcom_mpm)
++		return -ENODEV;
++
++	return mpm_pd_power_off(&qcom_mpm->genpd);
++}
++EXPORT_SYMBOL_GPL(qcom_mpm_enter_sleep);
++
++/*
++ * Enable/disable a single vMPM pin.  Some wake paths (e.g. the SPMI summary
++ * IRQ the RTC alarm raises) are not modelled as Linux IRQ users here, so the
++ * suspend path enables the pin explicitly.
++ */
++int qcom_mpm_enable_pin(unsigned int pin, unsigned int type, bool enable)
++{
++	struct qcom_mpm_priv *priv = qcom_mpm;
++	unsigned int index, shift;
++	unsigned long flags, val;
++
++	if (!priv)
++		return -ENODEV;
++	if (pin >= priv->reg_stride * 32)
++		return -EINVAL;
++
++	index = pin / 32;
++	shift = pin % 32;
++
++	raw_spin_lock_irqsave(&priv->lock, flags);
++	val = qcom_mpm_read(priv, MPM_REG_ENABLE, index);
++	__assign_bit(shift, &val, enable);
++	qcom_mpm_write(priv, MPM_REG_ENABLE, index, val);
++	raw_spin_unlock_irqrestore(&priv->lock, flags);
++
++	mpm_set_type(priv, enable && (type & IRQ_TYPE_LEVEL_HIGH),
++		     MPM_REG_POLARITY, index, shift);
++	mpm_set_type(priv, enable && (type & IRQ_TYPE_EDGE_RISING),
++		     MPM_REG_RISING_EDGE, index, shift);
++	mpm_set_type(priv, enable && (type & IRQ_TYPE_EDGE_FALLING),
++		     MPM_REG_FALLING_EDGE, index, shift);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(qcom_mpm_enable_pin);
++
+ static bool gic_hwirq_is_mapped(struct mpm_gic_map *maps, int cnt, u32 hwirq)
+ {
+ 	int i;
+@@ -466,6 +518,8 @@ static int qcom_mpm_init(struct device_node *np, struct device_node *parent)
+ 		goto remove_domain;
+ 	}
+ 
++	qcom_mpm = priv;
++
+ 	return 0;
+ 
+ remove_domain:
+diff --git a/drivers/soc/qcom/smd-rpm.c b/drivers/soc/qcom/smd-rpm.c
+index f2b3e02ab..4b4fec300 100644
+--- a/drivers/soc/qcom/smd-rpm.c
++++ b/drivers/soc/qcom/smd-rpm.c
+@@ -6,14 +6,30 @@
+ 
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_irq.h>
+ #include <linux/of_platform.h>
+ #include <linux/io.h>
+ #include <linux/interrupt.h>
++#include <linux/list.h>
+ #include <linux/slab.h>
++#include <linux/suspend.h>
+ 
+ #include <linux/rpmsg.h>
+ #include <linux/soc/qcom/smd-rpm.h>
+ 
++#include <linux/firmware/qcom/qcom_scm.h>
++
++#include <soc/qcom/spm.h>
++
++#include <asm/proc-fns.h>
++#include <asm/suspend.h>
++
++#ifdef CONFIG_ARM
++void qcom_smp_reset_cold_boot(void);
++#endif
++
+ #define RPM_REQUEST_TIMEOUT     (5 * HZ)
+ 
+ /**
+@@ -23,6 +39,7 @@
+  * @ack:		completion for acks
+  * @lock:		mutual exclusion around the send/complete pair
+  * @ack_status:		result of the rpm request
++ * @sleep_reqs:		latest sleep-state votes, flushed on deep suspend
+  */
+ struct qcom_smd_rpm {
+ 	struct rpmsg_endpoint *rpm_channel;
+@@ -31,7 +48,149 @@ struct qcom_smd_rpm {
+ 	struct completion ack;
+ 	struct mutex lock;
+ 	int ack_status;
++
++	struct list_head sleep_reqs;
++};
++
++struct qcom_rpm_sleep_req {
++	struct list_head node;
++	u32 type;
++	u32 id;
++	size_t len;
++	u8 data[];
++};
++
++/*
++ * Minimal MSM8909 vMPM hand-off.  The AP owns a vMPM slice (64 pins) at the
++ * start of the RPM message RAM.  Before the SCM power-down it is programmed
++ * with the wakeup pins and handed to the RPM with an APCS IPC write; the RPM
++ * then wakes the AP on the SPMI summary IRQ (GIC SPI 222, vMPM pin 62), which
++ * is what the PMIC RTC alarm raises.  The upstream qcom,mpm irqchip driver
++ * probes too early for this SoC, so the RPM driver does this itself.
++ */
++struct qcom_rpm_mpm_v2 {
++	void __iomem *vmpm;
++	void __iomem *ipc;
++	int irq;
+ };
++static struct qcom_rpm_mpm_v2 *qcom_rpm_mpm_v2;
++
++static irqreturn_t qcom_rpm_mpm_v2_isr(int irq, void *data)
++{
++	return IRQ_HANDLED;
++}
++
++static void qcom_rpm_mpm_v2_setup(struct device *dev)
++{
++	struct qcom_rpm_mpm_v2 *mpm;
++	struct device_node *np;
++	struct resource vmpm, ipc;
++	int ret;
++
++	np = of_find_compatible_node(NULL, NULL, "qcom,mpm-v2");
++	if (!np)
++		return;
++
++	if (of_address_to_resource(np, 0, &vmpm) ||
++	    of_address_to_resource(np, 1, &ipc)) {
++		of_node_put(np);
++		return;
++	}
++
++	mpm = devm_kzalloc(dev, sizeof(*mpm), GFP_KERNEL);
++	if (!mpm) {
++		of_node_put(np);
++		return;
++	}
++
++	mpm->vmpm = devm_ioremap(dev, vmpm.start, resource_size(&vmpm));
++	mpm->ipc = devm_ioremap(dev, ipc.start, resource_size(&ipc));
++	if (!mpm->vmpm || !mpm->ipc) {
++		of_node_put(np);
++		return;
++	}
++
++	mpm->irq = of_irq_get(np, 0);
++	of_node_put(np);
++	if (mpm->irq > 0) {
++		ret = devm_request_irq(dev, mpm->irq, qcom_rpm_mpm_v2_isr,
++				       IRQF_TRIGGER_RISING | IRQF_NO_SUSPEND,
++				       "qcom_mpm_v2", NULL);
++		if (ret) {
++			dev_warn(dev, "vMPM wake irq %d: %d\n", mpm->irq, ret);
++			mpm->irq = -1;
++		} else {
++			irq_set_irq_wake(mpm->irq, 1);
++		}
++	}
++
++	qcom_rpm_mpm_v2 = mpm;
++	dev_info(dev, "vMPM hand-off enabled (irq %d)\n", mpm->irq);
++}
++
++static void qcom_rpm_mpm_v2_sleep(void)
++{
++	struct qcom_rpm_mpm_v2 *mpm = qcom_rpm_mpm_v2;
++	const u32 pin = 62;	/* SPMI summary / PMIC RTC alarm */
++	const u32 stride = 4;	/* 128 vMPM pins */
++	u32 idx, en, reg, i;
++
++	if (!mpm)
++		return;
++
++	idx = pin / 32;
++	en = BIT(pin % 32);
++
++	/* 64-bit wake timer; the PMIC RTC alarm is the actual wake source. */
++	__raw_writel(0, mpm->vmpm + 0x0);
++	__raw_writel(0, mpm->vmpm + 0x4);
++
++	/* reg: 0 enable, 1 falling, 2 rising, 3 polarity, 4 status */
++	for (reg = 0; reg < 5; reg++) {
++		for (i = 0; i < stride; i++) {
++			u32 val = 0;
++
++			if ((reg == 0 || reg == 3) && i == idx)
++				val = en;
++			__raw_writel(val,
++				     mpm->vmpm + (reg * stride + i + 2) * 4);
++		}
++	}
++	wmb();
++
++	/* Hand the vMPM to the RPM (APCS IPC bit 1). */
++	__raw_writel(BIT(1), mpm->ipc);
++	wmb();
++
++	pr_info("qcom_smd_rpm: vMPM handed to RPM (pin %u, stride %u)\n",
++		pin, stride);
++}
++
++/*
++ * Locate the boot CPU's SPM so the deep path can put it in the RPM-assisted
++ * power-collapse mode (PC_MODE|SLP_CMD) right before the WFI.
++ */
++static struct spm_driver_data *qcom_rpm_spm;
++
++static void qcom_rpm_find_spm(void)
++{
++	struct device_node *cpu_node, *saw_node;
++	struct platform_device *pdev;
++
++	cpu_node = of_get_cpu_node(0, NULL);
++	if (!cpu_node)
++		return;
++	saw_node = of_parse_phandle(cpu_node, "qcom,saw", 0);
++	of_node_put(cpu_node);
++	if (!saw_node)
++		return;
++	pdev = of_find_device_by_node(saw_node);
++	of_node_put(saw_node);
++	if (!pdev)
++		return;
++	qcom_rpm_spm = dev_get_drvdata(&pdev->dev);
++	put_device(&pdev->dev);
++}
+ 
+ /**
+  * struct qcom_rpm_header - header for all rpm requests and responses
+@@ -82,22 +241,39 @@ struct qcom_rpm_message {
+ #define RPM_MSG_TYPE_ERR		0x00727265 /* "err\0" */
+ #define RPM_MSG_TYPE_MSG_ID		0x2367736d /* "msg#" */
+ 
+-/**
+- * qcom_rpm_smd_write - write @buf to @type:@id
+- * @rpm:	rpm handle
+- * @state:	active/sleep state flags
+- * @type:	resource type
+- * @id:		resource identifier
+- * @buf:	the data to be written
+- * @count:	number of bytes in @buf
+- */
+-int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
+-		       int state,
+-		       u32 type, u32 id,
+-		       void *buf,
+-		       size_t count)
++static unsigned qcom_rpm_msg_id = 1;
++static struct qcom_smd_rpm *qcom_rpm_suspend_rpm;
++
++static void qcom_rpm_cache_sleep(struct qcom_smd_rpm *rpm, u32 type, u32 id,
++				 const void *buf, size_t count)
++{
++	struct qcom_rpm_sleep_req *r;
++
++	list_for_each_entry(r, &rpm->sleep_reqs, node) {
++		if (r->type != type || r->id != id)
++			continue;
++		if (r->len == count) {
++			memcpy(r->data, buf, count);
++			return;
++		}
++		list_del(&r->node);
++		kfree(r);
++		break;
++	}
++
++	r = kmalloc(sizeof(*r) + count, GFP_KERNEL);
++	if (!r)
++		return;
++	r->type = type;
++	r->id = id;
++	r->len = count;
++	memcpy(r->data, buf, count);
++	list_add(&r->node, &rpm->sleep_reqs);
++}
++
++static int __qcom_rpm_smd_send(struct qcom_smd_rpm *rpm, int state, u32 type,
++			       u32 id, void *buf, size_t count, bool wait_ack)
+ {
+-	static unsigned msg_id = 1;
+ 	int left;
+ 	int ret;
+ 	struct {
+@@ -115,12 +291,14 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
+ 	if (!pkt)
+ 		return -ENOMEM;
+ 
+-	mutex_lock(&rpm->lock);
++	/* Remember the latest sleep vote for the deep-suspend flush. */
++	if (state == QCOM_SMD_RPM_SLEEP_STATE)
++		qcom_rpm_cache_sleep(rpm, type, id, buf, count);
+ 
+ 	pkt->hdr.service_type = cpu_to_le32(RPM_SERVICE_TYPE_REQUEST);
+ 	pkt->hdr.length = cpu_to_le32(sizeof(struct qcom_rpm_request) + count);
+ 
+-	pkt->req.msg_id = cpu_to_le32(msg_id++);
++	pkt->req.msg_id = cpu_to_le32(qcom_rpm_msg_id++);
+ 	pkt->req.flags = cpu_to_le32(state);
+ 	pkt->req.type = cpu_to_le32(type);
+ 	pkt->req.id = cpu_to_le32(id);
+@@ -128,7 +306,7 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
+ 	memcpy(pkt->payload, buf, count);
+ 
+ 	ret = rpmsg_send(rpm->rpm_channel, pkt, size);
+-	if (ret)
++	if (ret || !wait_ack)
+ 		goto out;
+ 
+ 	left = wait_for_completion_timeout(&rpm->ack, RPM_REQUEST_TIMEOUT);
+@@ -139,11 +317,135 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
+ 
+ out:
+ 	kfree(pkt);
++	return ret;
++}
++
++/**
++ * qcom_rpm_smd_write - write @buf to @type:@id
++ * @rpm:	rpm handle
++ * @state:	active/sleep state flags
++ * @type:	resource type
++ * @id:		resource identifier
++ * @buf:	the data to be written
++ * @count:	number of bytes in @buf
++ */
++int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
++		       int state,
++		       u32 type, u32 id,
++		       void *buf,
++		       size_t count)
++{
++	int ret;
++
++	mutex_lock(&rpm->lock);
++	ret = __qcom_rpm_smd_send(rpm, state, type, id, buf, count, true);
+ 	mutex_unlock(&rpm->lock);
++
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(qcom_rpm_smd_write);
+ 
++/*
++ * Deep suspend: re-send the cached sleep votes right before the CPU idles.
++ * The RPM only treats the APSS sleep set as complete, and enters Vlow/Vmin,
++ * once it has seen these at sleep time; sending them when the vote changes
++ * is not enough.  Acks are not waited for, they are drained when the SMD
++ * channel resumes.
++ */
++static int __qcom_rpm_try_send(struct qcom_smd_rpm *rpm, int state, u32 type,
++			       u32 id, void *buf, size_t count)
++{
++	int ret;
++	struct {
++		struct qcom_rpm_header hdr;
++		struct qcom_rpm_request req;
++		u8 payload[];
++	} *pkt;
++	size_t size = sizeof(*pkt) + count;
++
++	if (WARN_ON(size >= 256))
++		return -EINVAL;
++
++	pkt = kmalloc(size, GFP_ATOMIC);
++	if (!pkt)
++		return -ENOMEM;
++
++	pkt->hdr.service_type = cpu_to_le32(RPM_SERVICE_TYPE_REQUEST);
++	pkt->hdr.length = cpu_to_le32(sizeof(struct qcom_rpm_request) + count);
++	pkt->req.msg_id = cpu_to_le32(qcom_rpm_msg_id++);
++	pkt->req.flags = cpu_to_le32(state);
++	pkt->req.type = cpu_to_le32(type);
++	pkt->req.id = cpu_to_le32(id);
++	pkt->req.data_len = cpu_to_le32(count);
++	memcpy(pkt->payload, buf, count);
++
++	ret = rpmsg_trysend(rpm->rpm_channel, pkt, size);
++	kfree(pkt);
++
++	return ret;
++}
++
++/*
++ * Deep suspend: re-send the cached sleep votes after the secondary CPUs are
++ * offline and immediately before WFI.  This runs with IRQs disabled, so the
++ * send must not sleep, and it must not wait for the RPM ack; the acks are
++ * drained when the SMD channel resumes.  Flushing earlier lets the RPM shut
++ * the XO down while the AP is still running, which resets the SoC.
++ */
++static void qcom_rpm_flush_sleep_set(struct qcom_smd_rpm *rpm)
++{
++	struct qcom_rpm_sleep_req *r;
++	int sent = 0, failed = 0;
++
++	list_for_each_entry(r, &rpm->sleep_reqs, node) {
++		int err;
++
++		err = __qcom_rpm_try_send(rpm, QCOM_SMD_RPM_SLEEP_STATE,
++					  r->type, r->id, r->data, r->len);
++		if (!err)
++			sent++;
++		else
++			failed++;
++	}
++	pr_info("qcom_smd_rpm: flushed %d sleep reqs (%d failed)\n",
++		sent, failed);
++}
++
++static int qcom_rpm_suspend_finish(unsigned long arg)
++{
++	/*
++	 * Keep the SCM power collapse: the SPM PC_MODE|SLP_CMD + static
++	 * SPM_CTL=0xe variant still does not make the RPM enter Vlow and
++	 * oopses the offlined CPUs on resume.
++	 */
++	qcom_scm_cpu_power_down(QCOM_SCM_CPU_PWR_DOWN_L2_ON);
++	return -1;
++}
++
++static int qcom_rpm_suspend_enter(suspend_state_t state)
++{
++	pr_info("qcom_smd_rpm: entering RPM deep sleep\n");
++	if (qcom_rpm_suspend_rpm)
++		qcom_rpm_flush_sleep_set(qcom_rpm_suspend_rpm);
++	qcom_rpm_mpm_v2_sleep();
++	cpu_suspend(0, qcom_rpm_suspend_finish);
++#ifdef CONFIG_ARM
++	/*
++	 * RPM/XO sleep powers down the secondary CPUs; redo their cold boot
++	 * instead of relying on a warm-boot IPI that cannot work.
++	 */
++	qcom_smp_reset_cold_boot();
++#endif
++	pr_info("qcom_smd_rpm: woke from RPM deep sleep\n");
++
++	return 0;
++}
++
++static const struct platform_suspend_ops qcom_rpm_suspend_ops = {
++	.valid = suspend_valid_only_mem,
++	.enter = qcom_rpm_suspend_enter,
++};
++
+ static int qcom_smd_rpm_callback(struct rpmsg_device *rpdev,
+ 				 void *data,
+ 				 int count,
+@@ -202,11 +504,20 @@ static int qcom_smd_rpm_probe(struct rpmsg_device *rpdev)
+ 
+ 	mutex_init(&rpm->lock);
+ 	init_completion(&rpm->ack);
++	INIT_LIST_HEAD(&rpm->sleep_reqs);
+ 
+ 	rpm->dev = &rpdev->dev;
+ 	rpm->rpm_channel = rpdev->ept;
+ 	dev_set_drvdata(&rpdev->dev, rpm);
+ 
++	qcom_rpm_mpm_v2_setup(&rpdev->dev);
++	qcom_rpm_find_spm();
++
++	if (!qcom_rpm_suspend_rpm) {
++		qcom_rpm_suspend_rpm = rpm;
++		suspend_set_ops(&qcom_rpm_suspend_ops);
++	}
++
+ 	return of_platform_populate(rpdev->dev.of_node, NULL, NULL, &rpdev->dev);
+ }
+ 
+diff --git a/drivers/soc/qcom/spm.c b/drivers/soc/qcom/spm.c
+index f75659fff..eb92db8df 100644
+--- a/drivers/soc/qcom/spm.c
++++ b/drivers/soc/qcom/spm.c
+@@ -69,6 +69,7 @@ struct spm_reg_data {
+ 	u32 pmic_data[MAX_PMIC_DATA];
+ 	u32 avs_ctl;
+ 	u32 avs_limit;
++	u32 spm_ctl;		/* static SPM_CTL bits (ISAR etc.) */
+ 	u8 seq[MAX_SEQ_DATA];
+ 	u8 start_index[PM_SLEEP_MODE_NR];
+ 
+@@ -128,11 +129,13 @@ static const struct spm_reg_data spm_reg_8909_cpu = {
+ 	.reg_offset = spm_reg_offset_v3_0,
+ 	.spm_cfg = 0x1,
+ 	.spm_dly = 0x3C102800,
++	.spm_ctl = 0xe,		/* static SPM_CTL bits, as the downstream SPM */
+ 	.seq = { 0x60, 0x03, 0x60, 0x0B, 0x0F, 0x20, 0x10, 0x80, 0x30, 0x90,
+ 		0x5B, 0x60, 0x03, 0x60, 0x76, 0x76, 0x0B, 0x94, 0x5B, 0x80,
+ 		0x10, 0x26, 0x30, 0x0F },
+ 	.start_index[PM_SLEEP_MODE_STBY] = 0,
+ 	.start_index[PM_SLEEP_MODE_SPC] = 5,
++	.start_index[PM_SLEEP_MODE_PC] = 5,
+ };
+ 
+ /* SPM register data for 8916 */
+@@ -301,6 +304,26 @@ void spm_set_low_power_mode(struct spm_driver_data *drv,
+ 	ctl_val |= SPM_CTL_EN;
+ 	spm_register_write_sync(drv, SPM_REG_SPM_CTL, ctl_val);
+ }
++EXPORT_SYMBOL_GPL(spm_set_low_power_mode);
++
++/*
++ * RPM-assisted power collapse: the SPC sequence plus PC_MODE and SLP_CMD, so
++ * the SPM signals the RPM when the CPU hits WFI and the RPM takes over the
++ * sleep state and the vMPM.  The mainline driver never sets these bits.
++ */
++void spm_set_system_sleep(struct spm_driver_data *drv)
++{
++	u32 start_index = drv->reg_data->start_index[PM_SLEEP_MODE_PC];
++	u32 ctl_val;
++
++	ctl_val = spm_register_read(drv, SPM_REG_SPM_CTL);
++	ctl_val &= ~(SPM_CTL_INDEX << SPM_CTL_INDEX_SHIFT);
++	ctl_val |= start_index << SPM_CTL_INDEX_SHIFT;
++	ctl_val |= SPM_CTL_EN;
++	ctl_val |= BIT(16) | BIT(17);	/* PC_MODE | SLP_CMD */
++	spm_register_write_sync(drv, SPM_REG_SPM_CTL, ctl_val);
++}
++EXPORT_SYMBOL_GPL(spm_set_system_sleep);
+ 
+ static int spm_set_voltage_sel(struct regulator_dev *rdev, unsigned int selector)
+ {
+@@ -548,6 +571,10 @@ static int spm_dev_probe(struct platform_device *pdev)
+ 	spm_register_write(drv, SPM_REG_PMIC_DATA_1,
+ 				drv->reg_data->pmic_data[1]);
+ 
++	/* Static SPM_CTL bits (ISAR etc.) before any low-power mode. */
++	if (drv->reg_data->spm_ctl)
++		spm_register_write(drv, SPM_REG_SPM_CTL, drv->reg_data->spm_ctl);
++
+ 	/* Set up Standby as the default low power mode */
+ 	if (drv->reg_data->reg_offset[SPM_REG_SPM_CTL])
+ 		spm_set_low_power_mode(drv, PM_SLEEP_MODE_STBY);
+diff --git a/include/soc/qcom/spm.h b/include/soc/qcom/spm.h
+index 5b263c685..d5508b8d4 100644
+--- a/include/soc/qcom/spm.h
++++ b/include/soc/qcom/spm.h
+@@ -18,5 +18,6 @@ enum pm_sleep_mode {
+ struct spm_driver_data;
+ void spm_set_low_power_mode(struct spm_driver_data *drv,
+ 			    enum pm_sleep_mode mode);
++void spm_set_system_sleep(struct spm_driver_data *drv);
+ 
+ #endif /* __SPM_H__ */

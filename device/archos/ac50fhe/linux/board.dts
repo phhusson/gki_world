@@ -21,6 +21,18 @@
 	compatible = "archos,ac50fhe", "qcom,msm8909";
 	chassis-type = "handset";
 
+	/*
+	 * MSM8909 vMPM: the AP-owned slice of the RPM message RAM.  The RPM
+	 * takes it over on suspend and wakes the AP on the SPMI summary IRQ.
+	 */
+	mpm_v2: mpm@601d0 {
+		compatible = "qcom,mpm-v2";
+		reg = <0x601d0 0x1000>, <0xb011008 0x4>;
+		reg-names = "vmpm", "ipc";
+		interrupt-parent = <&intc>;
+		interrupts = <GIC_SPI 171 IRQ_TYPE_EDGE_RISING>;
+	};
+
 	battery: battery {
 		compatible = "simple-battery";
 
