@@ -2,10 +2,10 @@
 /*
  * Tiny ALSA PCM recorder for the gki_world initramfs.
  *
- * Records the first capture PCM (usually /dev/snd/pcmC0D0c) for N seconds,
- * then reports per-channel RMS and the level of a couple of test tones
- * (100 Hz / 1 kHz) so a headless setup can still tell "silence" from
- * "the speaker is actually playing into the microphone".
+ * Records a capture PCM (usually /dev/snd/pcmC0D0c, or the codec link when
+ * the card names it) for N seconds, then reports per-channel RMS and the level
+ * of a couple of test tones (100 Hz / 1 kHz) so a headless setup can still
+ * tell "silence" from "a live microphone".  GKIW_AREC_PCM overrides the path.
  *
  *   gkiw-arec [seconds]
  */
@@ -88,11 +88,19 @@ static int find_pcm(char *path, size_t len)
 {
 	FILE *f;
 	char line[256];
+	const char *env = getenv("GKIW_AREC_PCM");
 
 	/*
-	 * Use Capture_1 (the FE link wired to the ADDA capture path).  The
-	 * /dev/snd scan order is not stable and the last links are hostless.
+	 * An explicit path wins, for boards whose capture PCMs are ambiguous.
+	 * Otherwise use Capture_1 (the FE link wired to the ADDA capture path),
+	 * then the codec link by name.  The /dev/snd scan order is not stable
+	 * and the last links are hostless.
 	 */
+	if (env && env[0]) {
+		snprintf(path, len, "%s", env);
+		return 0;
+	}
+
 	f = fopen("/proc/asound/pcm", "r");
 	if (!f) {
 		fprintf(stderr, "cannot open /proc/asound/pcm: %s\n",
@@ -110,7 +118,7 @@ static int find_pcm(char *path, size_t len)
 			continue;
 		snprintf(candidate, sizeof(candidate),
 			 "/dev/snd/pcmC%dD%dc", card, dev);
-		if (strstr(line, "Capture_1")) {
+		if (strstr(line, "Capture_1") || strstr(line, "Codec")) {
 			snprintf(path, len, "%s", candidate);
 			fclose(f);
 			return 0;
@@ -322,6 +330,12 @@ int main(int argc, char **argv)
 	for (unsigned int c = 0; c < channels; c++)
 		printf("ch%u: rms %.1f peak %llu\n", c,
 		       frames ? sqrt(sumsq[c] / frames) : 0.0, peak[c]);
+
+	/* DC, spread and how much of the stream is exactly silent. */
+	printf("ch0: mean %.1f  min %d max %d  zeros %.2f%%  clipped %.2f%%\n",
+	       frames ? mean / frames : 0.0, vmin, vmax,
+	       frames ? 100.0 * zeros / frames : 0.0,
+	       frames ? 100.0 * clipped / frames : 0.0);
 
 	printf("\n");
 	printf("tone 100Hz: %.1f  tone 1kHz: %.1f\n",

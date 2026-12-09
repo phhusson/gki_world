@@ -107,7 +107,9 @@ chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-i2c" "$TMP/root/bin/busybox"
 
 cp "$ROOT/global/harness/linux/gkiw-modem-up.sh" "$TMP/root/bin/gkiw-modem-up"
 cp "$ROOT/global/harness/linux/gkiw-modem-scan.sh" "$TMP/root/bin/gkiw-modem-scan"
-chmod +x "$TMP/root/bin/gkiw-modem-up" "$TMP/root/bin/gkiw-modem-scan"
+cp "$ROOT/global/harness/linux/gkiw-mic-on.sh" "$TMP/root/bin/gkiw-mic-on"
+chmod +x "$TMP/root/bin/gkiw-modem-up" "$TMP/root/bin/gkiw-modem-scan" \
+	"$TMP/root/bin/gkiw-mic-on"
 
 if [ -n "${RMTFS:-}" ] && [ -x "$RMTFS" ]; then
 	cp "$RMTFS" "$TMP/root/bin/rmtfs"

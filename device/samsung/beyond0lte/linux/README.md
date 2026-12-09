@@ -15,8 +15,8 @@ reduces it to a development image that reaches userspace over USB:
 
 The board tree describes only CPU/memory, the S-Boot framebuffer, the USB
 DWC3/PHY pair, the serial console, pstore/ramoops and the reserved regions.
-Panel, audio and modem are still left to later work; touch, the PMICs, the
-sensor hub, the vibrator and the embedded UFS storage are now up.
+Panel and modem are still left to later work; touch, the PMICs, the sensor hub,
+the vibrator, the embedded UFS storage and audio capture are now up.
 
 ## Boot arguments
 
@@ -108,8 +108,9 @@ input: s6sy761 as /devices/.../i2c-0/0-0048/input/input0
 i2c-0 scan 0x40-0x50: 0x48
 ```
 
-The two CS35L40 amplifiers still NAK at `0x40`/`0x41`; they need their reset
-lines and rails.
+The two CS35L40 amplifiers bind at `0x40`/`0x41` as CS35L41 revision A0 once
+the `hsi2c38` bus and their reset lines are described; they belong to the
+audio card and are only used for playback.
 
 The S2DOS05 display PMIC binds at `0x60` on `i2c-2` and registers its three
 panel rails:
@@ -223,6 +224,42 @@ GPT is intact with 31 partitions, including the boot chain
 misc partitions (`efs`, `steady`, `uhcfg`, `persistent`, `misc`, `keyrefuge`,
 `keydata`) and `system`, `vendor`, `product`, `userdata`.  Block reads through
 the layer work (the protective MBR reads as `0xee`).
+
+## Audio and microphone
+
+The ABOX (`18c50000.audio-controller`) is enabled and the `beyond-audio` card
+binds two ports:
+
+- UAIF1 to the two CS35L41 amplifiers (`0x40` bottom/right, `0x41`
+  earpiece/left) on `i2c-1` (`hsi2c38`), 48 kHz I2S;
+- UAIF0 to the CS47L93 codec on SPI2 (`usi1`/`spi_2`, chip select on
+  `gpp0-7`), with the internal DMICs on IN3/IN4 and the headset jack on IN1.
+
+The codec runs from LDO17M (1.8 V, always on) and LDO18M (1.2 V, switched
+through ACPM), resets on `gpg1-0`, and takes its system clock from FLL1 locked
+to the UAIF0 bit clock (there is no CMU_AUD/MCLK driver).  The codec's `aif1`
+pin group is required, or it leaves its I2S pins idle and captures zeros.
+
+Capture is verified on PCM `00-01` (`cs47l92-aif1`), 48 kHz stereo through the
+ABOX WDMA2 path.  The codec leaves the AIF1TX mixers on `None`, so userspace
+must select a source; `gkiw-mic-on` sets `AIF1TX1 Input 1 = IN3L` and
+`AIF1TX2 Input 1 = IN4L` (the internal mics, the routing the vendor UCM uses).
+A 30 s room capture:
+
+```text
+ch0: rms 60.5 peak 662
+ch1: rms 52.2 peak 579
+ch0: mean -41.0  min -662 max 169  zeros 0.07%  clipped 0.00%
+tone 100Hz: 0.5  tone 1kHz: 0.0
+```
+
+i.e. broadband ambient/fan noise, no tone or hum, almost no silent samples and
+different per channel.  For scale, the project's MT6739 board reports RMS 34.5
+for ambient internal-mic capture.
+
+The speaker path was deliberately not exercised: the amplifiers are bound but
+no playback stream is opened, and the per-board speaker-protection tuning is
+not shipped, so they would run at their conservative gain.
 
 ## Panel/DSI (blocked on the controller bring-up)
 

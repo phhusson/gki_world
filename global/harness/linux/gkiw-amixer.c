@@ -4,7 +4,7 @@
  *
  *   gkiw-amixer list [substring]
  *   gkiw-amixer get <name>
- *   gkiw-amixer set <name> <value>
+ *   gkiw-amixer set <name> <value|item-name>
  *
  * Uses the kernel UAPI directly; no alsa-lib.
  */
@@ -132,14 +132,21 @@ out:
 	return ret;
 }
 
-static int set_control(int fd, const char *name, long value)
+static int set_control(int fd, const char *name, const char *valstr)
 {
 	struct snd_ctl_elem_list list;
 	struct snd_ctl_elem_id *ids;
 	struct snd_ctl_elem_info info;
 	struct snd_ctl_elem_value val;
+	long value;
+	char *end;
+	int want_name, found, j;
 	unsigned int i;
 	int ret = -1;
+
+	/* A bare number is written as-is; anything else names an enum item. */
+	value = strtol(valstr, &end, 0);
+	want_name = valstr[0] && *end != '\0';
 
 	memset(&list, 0, sizeof(list));
 	if (xioctl(fd, SNDRV_CTL_IOCTL_ELEM_LIST, &list, "elem_list"))
@@ -164,6 +171,32 @@ static int set_control(int fd, const char *name, long value)
 		if (xioctl(fd, SNDRV_CTL_IOCTL_ELEM_INFO, &info, "elem_info"))
 			goto out;
 
+		if (want_name) {
+			if (info.type != SNDRV_CTL_ELEM_TYPE_ENUMERATED) {
+				fprintf(stderr, "control '%s' is not an enum\n",
+					name);
+				goto out;
+			}
+			found = -1;
+			for (j = 0; j < (int)info.value.enumerated.items; j++) {
+				info.value.enumerated.item = j;
+				if (xioctl(fd, SNDRV_CTL_IOCTL_ELEM_INFO, &info,
+					   "elem_info"))
+					goto out;
+				if (!strcmp((char *)info.value.enumerated.name,
+					    valstr)) {
+					found = j;
+					break;
+				}
+			}
+			if (found < 0) {
+				fprintf(stderr, "enum item '%s' not found\n",
+					valstr);
+				goto out;
+			}
+			value = found;
+		}
+
 		memset(&val, 0, sizeof(val));
 		val.id = ids[i];
 		if (xioctl(fd, SNDRV_CTL_IOCTL_ELEM_READ, &val, "elem_read"))
@@ -173,8 +206,7 @@ static int set_control(int fd, const char *name, long value)
 		if (xioctl(fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &val, "elem_write"))
 			goto out;
 
-		printf("set '%s' = %ld (type %u, count %u)\n", name, value,
-		       info.type, info.count);
+		printf("set '%s' = %s (%ld)\n", name, valstr, value);
 		ret = 0;
 		break;
 	}
@@ -191,7 +223,7 @@ int main(int argc, char **argv)
 	int fd, ret;
 
 	if (argc < 2) {
-		fprintf(stderr, "usage: %s list [substr] | set <name> <value>\n",
+		fprintf(stderr, "usage: %s list [substr] | get <name> | set <name> <value|item>\n",
 			argv[0]);
 		return 1;
 	}
@@ -205,7 +237,7 @@ int main(int argc, char **argv)
 	else if (!strcmp(argv[1], "get") && argc > 2)
 		ret = get_control(fd, argv[2]);
 	else if (!strcmp(argv[1], "set") && argc > 3)
-		ret = set_control(fd, argv[2], strtol(argv[3], NULL, 0));
+		ret = set_control(fd, argv[2], argv[3]);
 	else
 		ret = -1;
 

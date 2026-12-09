@@ -231,6 +231,74 @@
 	status = "okay";
 };
 
+/*
+ * USI1 is the SPI master the CS47L93 audio codec answers on, the vendor
+ * spi_2.  The chip select is a GPIO (gpp0-7) so it stays asserted across
+ * both the address and the data of a register access; the controller's own
+ * select releases after each transfer.
+ */
+&usi1 {
+	samsung,mode = <USI_V2_SPI>;
+	status = "okay";
+};
+
+&spi_2 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&spi2_bus>;
+	cs-gpios = <&gpp0 7 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	audio_codec: audio-codec@0 {
+		compatible = "cirrus,cs47l93";
+		reg = <0>;
+		spi-max-frequency = <25000000>;
+		#sound-dai-cells = <1>;
+
+		/*
+		 * The two digital microphones run from MICBIAS1 on the inputs the
+		 * vendor S10e tree selects; the AIF1 pin group below is what makes
+		 * the codec drive its I2S pins instead of leaving them free, which
+		 * otherwise records zeros.
+		 */
+		cirrus,dmic-ref = <0 0 1 1>;
+		cirrus,inmode = <0 0 0 0 0 0 1 1>;
+		cirrus,out-mono = <0 0 0 1 0 0>;
+
+		interrupts-extended = <&gpa2 2 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		gpio-controller;
+		#gpio-cells = <2>;
+
+		reset-gpios = <&gpg1 0 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&codec_irq>, <&codec_pins>;
+
+		AVDD-supply = <&ldo17m>;
+		DBVDD1-supply = <&ldo17m>;
+		CPVDD1-supply = <&ldo17m>;
+		CPVDD2-supply = <&ldo18m>;
+		DCVDD-supply = <&ldo18m>;
+
+		codec_pins: pin-settings {
+			aif1-pins {
+				groups = "aif1";
+				function = "aif1";
+				bias-bus-hold;
+			};
+		};
+
+		micvdd {
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3000000>;
+		};
+
+		controller-data {
+			samsung,spi-feedback-delay = <1>;
+		};
+	};
+};
+
 &hsi2c10 {
 	clock-frequency = <400000>;
 	status = "okay";
@@ -239,6 +307,48 @@
 &hsi2c38 {
 	clock-frequency = <400000>;
 	status = "okay";
+
+	/*
+	 * The bottom speaker (0x40, the right channel) and the earpiece (0x41,
+	 * the left channel).  These are only used for playback; the capture test
+	 * below never opens that stream, so they stay silent.  No subsystem-id:
+	 * without the S10e protection tuning the driver keeps the conservative
+	 * analog gain rather than failing to find a firmware file.
+	 */
+	speaker_bottom: amplifier@40 {
+		compatible = "cirrus,cs35l40";
+		reg = <0x40>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "Bottom";
+		cirrus,right-channel-amp;
+		pinctrl-names = "default";
+		pinctrl-0 = <&amp_int_pins>;
+		interrupts-extended = <&gpm24 0 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&gph1 1 GPIO_ACTIVE_HIGH>;
+		cirrus,boost-type = <0>;
+		cirrus,boost-peak-milliamp = <4100>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <2>;
+		cirrus,gpio2-output-enable;
+	};
+
+	speaker_top: amplifier@41 {
+		compatible = "cirrus,cs35l40";
+		reg = <0x41>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "Top";
+		interrupts-extended = <&gpm24 0 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&gph1 2 GPIO_ACTIVE_HIGH>;
+		cirrus,boost-type = <0>;
+		cirrus,boost-peak-milliamp = <4100>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <2>;
+		cirrus,gpio2-output-enable;
+	};
 };
 
 &hsi2c2 {
@@ -376,6 +486,21 @@
 		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
 	};
+
+	codec_irq: codec-irq-pins {
+		samsung,pins = "gpa2-2";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+	};
+};
+
+&pinctrl_cmgp {
+	amp_int_pins: amp-int-pins {
+		samsung,pins = "gpm24-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
 };
 
 &pinctrl_peric0 {
@@ -453,6 +578,26 @@
 				regulator-min-microvolt = <1800000>;
 				regulator-max-microvolt = <1800000>;
 				regulator-always-on;
+			};
+
+			/*
+			 * The audio codec rails.  LDO17M is always on; LDO18M is
+			 * switched through ACPM when the codec is probed and needs
+			 * the 5 ms ramp the vendor tree specifies.
+			 */
+			ldo17m: LDO17M {
+				regulator-name = "vdd_pmic_codec_1p8";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-always-on;
+				regulator-boot-on;
+			};
+
+			ldo18m: LDO18M {
+				regulator-name = "vdd_codec_1p2";
+				regulator-min-microvolt = <1200000>;
+				regulator-max-microvolt = <1200000>;
+				regulator-enable-ramp-delay = <5000>;
 			};
 		};
 	};
@@ -564,6 +709,52 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&motor_boost_en>;
 	};
+};
+
+/*
+ * Audio.  The card binds the ABOX to both of its ports: UAIF1 drives the two
+ * speaker amplifiers, UAIF0 carries the CS47L93 codec with the microphones.
+ * The capture side is the one being brought up here; the speaker stream is
+ * never opened, so the amplifiers stay silent.
+ */
+/ {
+	sound {
+		compatible = "samsung,beyond-audio";
+		model = "Samsung Galaxy S10e";
+
+		audio-routing = "Receiver", "Top SPK",
+				"Speaker", "Bottom SPK",
+				"DMIC1", "MICBIAS1A", "IN1ARN", "DMIC1",
+				"IN1ARP", "DMIC1",
+				"DMIC2", "MICBIAS1B", "IN2ARN", "DMIC2",
+				"IN2ARP", "DMIC2",
+				"Headset Mic", "MICBIAS2A", "IN1BLN", "Headset Mic",
+				"IN1BLP", "Headset Mic",
+				"Headphone", "HPOUT2L", "Headphone", "HPOUT2R";
+
+		cpu {
+			sound-dai = <&abox 1>;
+		};
+
+		codec {
+			sound-dai = <&speaker_top 0>, <&speaker_bottom 0>;
+		};
+
+		/* the microphones and the headset jack, on UAIF0 */
+		codec-link {
+			cpu {
+				sound-dai = <&abox 0>;
+			};
+
+			codec {
+				sound-dai = <&audio_codec 0>;
+			};
+		};
+	};
+};
+
+&abox {
+	status = "okay";
 };
 
 /*

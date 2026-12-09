@@ -175,8 +175,13 @@ The MAX77705 haptic block drives the vibration motor from PERIC0 PWM channel 1
 3 s effect and compares accelerometer RMS idle versus vibrating (4.24 ->
 11.50, 2.7x).
 
-Both CS35L40 amplifiers still NAK at `0x40`/`0x41` until their reset lines and
-rails are brought up.
+Both CS35L40 amplifiers bind at `0x40`/`0x41` as CS35L41 revision A0 on the
+`hsi2c38` bus.  The audio card is up: the ABOX drives the amplifiers on UAIF1
+and the CS47L93 codec on UAIF0/SPI2.  Microphone capture works on PCM `00-01`
+after `gkiw-mic-on` selects the internal DMICs (`AIF1TX1/2 = IN3L/IN4L`); a
+30 s room capture reads RMS 60.5/52.2 with peaks around 600 and 0.07% silent
+samples, i.e. broadband ambient/fan noise.  The speaker path was not
+exercised on purpose.
 
 The S6E3FA7 panel/DSI path is also blocked.  The port's DECON/DSIM source is
 not hardware-tested; on this S10e the debug bring-up found: `samsung,pll-clock-
