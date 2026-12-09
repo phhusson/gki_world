@@ -294,7 +294,7 @@ driver:
 
 - the front bus `hsi2c2` (USI camera-2, mode register `0x1010`, pins
   `gpc0-4/5`) as `/dev/i2c-5`, with the MCLK1 pinmux;
-- the reset line as `/sys/class/leds/cam-rst` (0 = reset, 1 = release);
+- the reset line as the sensor's `reset-gpios` (`gpg2-5`, high = release);
 - the camera-PMIC bus `hsi2c24` (USI10, mode `0x1038`, pins `gpp6-0/1`) as
   `/dev/i2c-4`.
 
@@ -329,6 +329,13 @@ the same five rails with the regulator framework from the DT node under
 `hsi2c24`.  The board boot hook
 (`harness/overlay/etc/gkiw/boot.sh`) insmods it, so a normal boot leaves the
 rails enabled and `gkiw-cam.sh` only has to toggle reset and read the ID.
+
+The `s5k3j1` subdev (`global/drivers/media/i2c/s5k3j1/`) powers the sensor,
+checks the ID, and registers a source pad with the vendor's default mode
+(3648x2736, SGRBG10, 4 lanes).  The same boot hook loads it; `gkiw-cam.sh`
+now power-cycles the sensor through `/sys/bus/i2c/devices/5-0010/power_state`
+and reads `chip_id`.  Streaming is a no-op until the FIMC-IS/CSIS receiver
+side exists.
 
 The LDO value is `0x80 | selector`, with `selector = (mV - 600) /
 (12.5 or 25 mV)`.  The S2MPB02 uses the `USI10_USI` clocks and is probed at

@@ -201,7 +201,9 @@ full sequence are documented in
 The S2MPB02 rails are managed by the out-of-tree `s2mpb02` module
 (`global/drivers/mfd/s2mpb02/`).  The board overlay's `/etc/gkiw/boot.sh`
 loads it at boot, so the rails are already enabled before `gkiw-cam.sh` reads
-the sensor.
+the sensor.  The S5K3J1 itself is a minimal V4L2 subdev
+(`global/drivers/media/i2c/s5k3j1/`); the same boot hook loads it and
+`gkiw-cam.sh` reads `/sys/bus/i2c/devices/5-0010/chip_id`.
 
 The S6E3FA7 panel/DSI path is also blocked.  The port's DECON/DSIM source is
 not hardware-tested; on this S10e the debug bring-up found: `samsung,pll-clock-

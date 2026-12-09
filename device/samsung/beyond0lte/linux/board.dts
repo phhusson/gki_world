@@ -398,6 +398,32 @@
 };
 
 /*
+ * The S5K3J1 front camera on the corrected camera bus.  The rails come from
+ * the S2MPB02 and the reset is gpg2-5 (high = release).  The port is a
+ * placeholder for the FIMC-IS/CSIS receiver; the sensor is 4-lane RAW10.
+ */
+&hsi2c_cam2 {
+	s5k3j1: sensor@10 {
+		compatible = "samsung,s5k3j1";
+		reg = <0x10>;
+		reset-gpios = <&gpg2 5 GPIO_ACTIVE_HIGH>;
+		vddaf-supply = <&s2mpb02_ldo16>;
+		vdda-supply = <&s2mpb02_ldo13>;
+		vddio-supply = <&s2mpb02_ldo6>;
+		vddd-supply = <&s2mpb02_ldo5>;
+		status = "okay";
+
+		port {
+			s5k3j1_ep: endpoint {
+				clock-lanes = <0>;
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <1807000000>;
+			};
+		};
+	};
+};
+
+/*
  * USI1 is the SPI master the CS47L93 audio codec answers on, the vendor
  * spi_2.  The chip select is a GPIO (gpp0-7) so it stays asserted across
  * both the address and the data of a register access; the controller's own
@@ -918,22 +944,6 @@
 		enable-active-high;
 		pinctrl-names = "default";
 		pinctrl-0 = <&motor_boost_en>;
-	};
-};
-
-/*
- * The front sensor's reset line, exposed as an LED so userspace can pulse it
- * without a camera driver: writing 0 asserts reset (active low), writing 1
- * releases it.
- */
-/ {
-	leds {
-		compatible = "gpio-leds";
-
-		cam_rst: cam-rst {
-			gpios = <&gpg2 5 GPIO_ACTIVE_HIGH>;
-			default-state = "off";
-		};
 	};
 };
 

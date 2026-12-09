@@ -8,3 +8,7 @@
 if [ -f /lib/modules/s2mpb02.ko ]; then
 	insmod /lib/modules/s2mpb02.ko
 fi
+
+if [ -f /lib/modules/s5k3j1.ko ]; then
+	insmod /lib/modules/s5k3j1.ko
+fi
