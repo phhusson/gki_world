@@ -182,6 +182,16 @@
 };
 
 /*
+ * The embedded UFS storage.  The SoC node describes the controller, its PHY,
+ * the two clocks and the reset/reference pins; the board only turns it on.
+ * Its vcc comes from a fixed regulator that the boot loader leaves enabled
+ * (Android boots from the same device), so nothing here switches it.
+ */
+&ufs_0 {
+	status = "okay";
+};
+
+/*
  * The four I2C buses of this board.  Each USI parent has to pick I2C mode
  * (which also releases the block from reset); the hsi2c child is the actual
  * controller the i2c-exynos5 driver binds.

@@ -192,6 +192,17 @@ device-core/component/PM bring-up.
 The console remains the S-Boot `simple-framebuffer` through simpledrm; the
 S2DOS05 rails are registered.
 
+The embedded UFS storage also comes up.  The SoC tree already has the host
+(`13d60000.ufs`), its PHY (`13d64000`) and the reset/reference pins, so the
+board only enables `&ufs_0`; the boot loader leaves the storage rail on, so no
+regulator is switched.  The link trains at `FAST series_B G_3 L_2` (HS-G3, two
+lanes) and the device is a Samsung `KLUDG4U1EA-B0C1` (~128 GB) on `host0`,
+exposed as `/dev/sda` with the stock GPT and its 31 partitions
+(`bota0/1/2/3`, `efs`, `steady`, `uhcfg`, `dtb`, `dtbo`, `boot`, `recovery`,
+`radio`, `persistent`, `misc`, `keyrefuge`, `keydata`, `vbmeta`, `system`,
+`vendor`, `product`, `userdata`).  Reading and writing through the block layer
+works.
+
 ## Still missing
 
 - No panel, touch, PMIC, modem or high-DRAM-bank support in the second stage.

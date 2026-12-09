@@ -15,7 +15,8 @@ reduces it to a development image that reaches userspace over USB:
 
 The board tree describes only CPU/memory, the S-Boot framebuffer, the USB
 DWC3/PHY pair, the serial console, pstore/ramoops and the reserved regions.
-Panel, touch, audio, UFS and modem are still left to later work.
+Panel, audio and modem are still left to later work; touch, the PMICs, the
+sensor hub, the vibrator and the embedded UFS storage are now up.
 
 ## Boot arguments
 
@@ -204,6 +205,24 @@ fixed regulator, the PWM node and the two pin groups.
 Validation with `gkiw-vibtest` while the BCM47752 accelerometer streams: idle
 RMS 4.24 versus 11.50 while vibrating (2.7x) on the same three axes, and
 `vdd_motor` reports a use count of 1 at 3300 mV for the length of the effect.
+
+## Embedded storage (UFS)
+
+The SoC tree already describes the UFS host (`13d60000.ufs`), its PHY
+(`13d64000`), the two clocks and the reset/reference pins; the board only
+enables `&ufs_0`.  The boot loader leaves the storage rail enabled (Android
+boots from the same device), so no regulator is switched, and the driver's
+optional `vdd-hba`/`vcc`/`vccq` supplies are left unnamed (the core assumes
+them on).
+
+Verified on the S10e: the link trains at `FAST series_B G_3 L_2` (HS-G3, two
+lanes).  The device is a Samsung `KLUDG4U1EA-B0C1` of about 128 GB on
+`13d60000.ufs/host0`, exposed as `/dev/sda` (249,888,768 sectors).  The stock
+GPT is intact with 31 partitions, including the boot chain
+(`bota0/1/2/3`, `dtb`, `dtbo`, `boot`, `recovery`, `vbmeta`), the identity and
+misc partitions (`efs`, `steady`, `uhcfg`, `persistent`, `misc`, `keyrefuge`,
+`keydata`) and `system`, `vendor`, `product`, `userdata`.  Block reads through
+the layer work (the protective MBR reads as `0xee`).
 
 ## Panel/DSI (blocked on the controller bring-up)
 
