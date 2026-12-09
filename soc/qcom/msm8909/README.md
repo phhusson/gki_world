@@ -758,6 +758,14 @@ PMIC watchdog recovers it.  The wake has to go through the always-on MPM
   no RPM SMP2P "sleepstate" node (the root node only defines modem/WCNSS
   SMP2P), so wiring it needs the RPM SMP2P SMEM item IDs from the downstream
   product DTS plus a tiny PM notifier; that is the next concrete step.
+* Fundamental blocker found: the mainline PM core calls
+  `disable_nonboot_cpus()` before `suspend_ops->enter`, hotplug-offlining the
+  secondary CPUs (`qcom_cpu_die()` -> WFI/STBY).  The vendor `msm_pm` does
+  not offline them; it parks each CPU in the SPM power-collapse and lets the
+  RPM own the cluster.  With the mainline model the SPM-PC + WFI resume
+  oopses the offlined CPUs (cold boot) or panics in the idle path (warm
+  boot).  Fixing this needs the suspend path to park CPUs in the SPM instead
+  of hotplug-offlining them -- a PM-core/suspend change, not a driver fix.
 
 The `s2idle` path remains the supported, reliable suspend state.
 

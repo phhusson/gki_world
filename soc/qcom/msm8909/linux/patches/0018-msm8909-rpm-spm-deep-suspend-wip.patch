@@ -1,11 +1,11 @@
 From: gki_world <gkiw@example.com>
 Subject: [WIP] msm8909: RPM/SPM deep-suspend attempts
 
-Experimental deep-suspend work.  The SoC powers down (RPM sleep-set
-flush, SCM collapse/SPM PC bits, late vMPM handoff, secondary-CPU
-cold-boot reset) but the RPM never enters Vlow/Vmin, so the RTC
-alarm cannot wake it.  See soc/qcom/msm8909/README.md
-("Deep suspend (experimental WIP)") for the full analysis.
+Experimental.  Ported the vendor sequence (RPM sleep-set flush,
+SPM PC_MODE|SLP_CMD + static SPM_CTL, late vMPM handoff).  The
+mainline PM core offlines the secondary CPUs before enter, which
+the vendor msm_pm does not; the SPM-PC resume therefore panics.
+See soc/qcom/msm8909/README.md for the full analysis.
 ---
 diff --git a/arch/arm/mach-qcom/platsmp.c b/arch/arm/mach-qcom/platsmp.c
 index eca2fe0f4..98c936dce 100644
@@ -128,7 +128,7 @@ index 8d569f7c5..869b64fd5 100644
  
  remove_domain:
 diff --git a/drivers/soc/qcom/smd-rpm.c b/drivers/soc/qcom/smd-rpm.c
-index f2b3e02ab..4b4fec300 100644
+index f2b3e02ab..290d3d973 100644
 --- a/drivers/soc/qcom/smd-rpm.c
 +++ b/drivers/soc/qcom/smd-rpm.c
 @@ -6,14 +6,30 @@
@@ -401,7 +401,7 @@ index f2b3e02ab..4b4fec300 100644
  		goto out;
  
  	left = wait_for_completion_timeout(&rpm->ack, RPM_REQUEST_TIMEOUT);
-@@ -139,11 +317,135 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
+@@ -139,11 +317,133 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
  
  out:
  	kfree(pkt);
@@ -502,12 +502,13 @@ index f2b3e02ab..4b4fec300 100644
 +static int qcom_rpm_suspend_finish(unsigned long arg)
 +{
 +	/*
-+	 * Keep the SCM power collapse: the SPM PC_MODE|SLP_CMD + static
-+	 * SPM_CTL=0xe variant still does not make the RPM enter Vlow and
-+	 * oopses the offlined CPUs on resume.
++	 * SPM is in RPM-assisted PC mode (PC_MODE|SLP_CMD + static SPM_CTL
++	 * bits); a plain WFI lets the SPM sequence the collapse and signal
++	 * the RPM.  The offlined secondary CPUs stay in STBY (no XO here), so
++	 * they must be resumed with the normal warm path.
 +	 */
-+	qcom_scm_cpu_power_down(QCOM_SCM_CPU_PWR_DOWN_L2_ON);
-+	return -1;
++	cpu_do_idle();
++	return 0;
 +}
 +
 +static int qcom_rpm_suspend_enter(suspend_state_t state)
@@ -516,14 +517,11 @@ index f2b3e02ab..4b4fec300 100644
 +	if (qcom_rpm_suspend_rpm)
 +		qcom_rpm_flush_sleep_set(qcom_rpm_suspend_rpm);
 +	qcom_rpm_mpm_v2_sleep();
++	if (qcom_rpm_spm)
++		spm_set_system_sleep(qcom_rpm_spm);
 +	cpu_suspend(0, qcom_rpm_suspend_finish);
-+#ifdef CONFIG_ARM
-+	/*
-+	 * RPM/XO sleep powers down the secondary CPUs; redo their cold boot
-+	 * instead of relying on a warm-boot IPI that cannot work.
-+	 */
-+	qcom_smp_reset_cold_boot();
-+#endif
++	if (qcom_rpm_spm)
++		spm_set_low_power_mode(qcom_rpm_spm, PM_SLEEP_MODE_STBY);
 +	pr_info("qcom_smd_rpm: woke from RPM deep sleep\n");
 +
 +	return 0;
@@ -537,7 +535,7 @@ index f2b3e02ab..4b4fec300 100644
  static int qcom_smd_rpm_callback(struct rpmsg_device *rpdev,
  				 void *data,
  				 int count,
-@@ -202,11 +504,20 @@ static int qcom_smd_rpm_probe(struct rpmsg_device *rpdev)
+@@ -202,11 +502,20 @@ static int qcom_smd_rpm_probe(struct rpmsg_device *rpdev)
  
  	mutex_init(&rpm->lock);
  	init_completion(&rpm->ack);
