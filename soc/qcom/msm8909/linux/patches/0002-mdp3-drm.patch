@@ -25,7 +25,7 @@ index da2565e6d..76a16abef 100644
  obj-$(CONFIG_DRM_XEN) += xen/
 diff --git a/drivers/gpu/drm/mdp3/Kconfig b/drivers/gpu/drm/mdp3/Kconfig
 new file mode 100644
-index 000000000..9f7b2f76b
+index 000000000..ac0fa3238
 --- /dev/null
 +++ b/drivers/gpu/drm/mdp3/Kconfig
 @@ -0,0 +1,16 @@
@@ -40,11 +40,11 @@ index 000000000..9f7b2f76b
 +	help
 +	  DRM/KMS driver for the Qualcomm MDP3 display controller found on
 +	  MSM8909.  It takes over the primary DMA, the DSI-video timing
-+	  generator and the DSI host/28 nm LP PHY/PLL, and supports dumb
-+	  buffers and page flips on the fixed panel mode.
++	  generator, the DSI host/28 nm LP PHY/PLL, and powers, resets and
++	  initialises the panel from the board DT.  It supports dumb buffers
++	  and page flips on the fixed panel mode.
 +
-+	  The bootloader still powers on and initialises the panel; this driver
-+	  does not implement panel init or runtime modesetting yet.
++	  Runtime modesetting is not implemented yet.
 diff --git a/drivers/gpu/drm/mdp3/Makefile b/drivers/gpu/drm/mdp3/Makefile
 new file mode 100644
 index 000000000..ad9b77f8c
@@ -55,41 +55,44 @@ index 000000000..ad9b77f8c
 +obj-$(CONFIG_DRM_MDP3) += mdp3_drm.o
 diff --git a/drivers/gpu/drm/mdp3/mdp3_drm.c b/drivers/gpu/drm/mdp3/mdp3_drm.c
 new file mode 100644
-index 000000000..d307c4206
+index 000000000..903e551e1
 --- /dev/null
 +++ b/drivers/gpu/drm/mdp3/mdp3_drm.c
-@@ -0,0 +1,1262 @@
+@@ -0,0 +1,1511 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MDP3 display controller (MSM8909).
 + *
-+ * The second stage leaves the panel initialised and the DSI link and the MDP3
-+ * video pipeline running, so this driver takes over the primary DMA, the
-+ * DSI-video timing generator and the DSI host/PHY/PLL.  A page flip is a
-+ * write to MDP3_REG_DMA_P_IBUF_ADDR and the hardware double-buffers it at
-+ * vsync.
++ * The second stage leaves the DSI link and the MDP3 video pipeline running,
++ * so this driver takes over the primary DMA, the DSI-video timing generator
++ * and the DSI host/PHY/PLL.  It also powers the panel rails, resets the
++ * panel and replays its DCS init sequence, so the display is brought up
++ * entirely from Linux.  A page flip is a write to
++ * MDP3_REG_DMA_P_IBUF_ADDR and the hardware double-buffers it at vsync.
 + *
 + * Buffers are shmem GEM objects.  The plane maps each framebuffer's dma-buf
 + * for the display device in prepare_fb() and uses the resulting DMA address;
 + * the display is detached from the apps IOMMU, so the buffers must be
 + * physically contiguous.  The panel timing (720x1280, 950x1318, ~54 Hz,
 + * 67.796 MHz pixel clock) is programmed by the driver.  The DSI host
-+ * controller, the 28 nm LP D-PHY and its PLL are programmed from Linux as
-+ * well, with the same frequencies the bootloader used, so the GCC byte/pixel
-+ * clock muxes keep working; the bootloader remains responsible for the panel
-+ * power-on/init sequence.  The DMA can unpack RGB888, XRGB8888 or RGB565
-+ * sources; the output to the DSI video interface is always 8-bit RGB.
++ * controller, the 28 nm LP D-PHY and its PLL use the same frequencies the
++ * bootloader used, so the GCC byte/pixel clock muxes keep working.  The
++ * panel init sequence and reset timing come from the board DT.  The DMA can
++ * unpack RGB888, XRGB8888 or RGB565 sources; the output to the DSI video
++ * interface is always 8-bit RGB.
 + */
 +
 +#include <linux/clk.h>
 +#include <linux/delay.h>
 +#include <linux/dma-buf.h>
 +#include <linux/dma-mapping.h>
++#include <linux/gpio/consumer.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
 +#include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
 +
 +#include <drm/clients/drm_client_setup.h>
 +#include <drm/drm_atomic.h>
@@ -162,6 +165,7 @@ index 000000000..d307c4206
 +#define DSI_CTRL			0x000
 +#define DSI_CTRL_ENABLE			BIT(0)
 +#define DSI_CTRL_VID_MODE_EN		BIT(1)
++#define DSI_CTRL_CMD_MODE_EN		BIT(2)
 +#define DSI_CTRL_LANE0			BIT(4)
 +#define DSI_CTRL_LANE1			BIT(5)
 +#define DSI_CTRL_LANE2			BIT(6)
@@ -185,8 +189,13 @@ index 000000000..d307c4206
 +#define DSI_CMD_DMA_CTRL		0x038
 +#define DSI_CMD_DMA_CTRL_FROM_FRAME_BUFFER	BIT(28)
 +#define DSI_CMD_DMA_CTRL_LOW_POWER	BIT(26)
++#define DSI_CMD_CFG0			0x03c
++#define DSI_CMD_CFG1			0x040
++#define DSI_DMA_BASE			0x044
++#define DSI_DMA_LEN			0x048
 +#define DSI_TRIG_CTRL			0x080
 +#define DSI_TRIG_CTRL_DMA_TRIGGER_SW	4
++#define DSI_TRIG_DMA			0x08c
 +#define DSI_LANE_CTRL			0x0a8
 +#define DSI_LANE_CTRL_CLKLN_HS_FORCE_REQUEST	BIT(28)
 +#define DSI_LANE_SWAP_CTRL		0x0ac
@@ -194,6 +203,8 @@ index 000000000..d307c4206
 +#define DSI_EOT_PACKET_CTRL		0x0c8
 +#define DSI_ERR_INT_MASK0		0x108
 +#define DSI_INTR_CTRL			0x10c
++#define DSI_IRQ_CMD_DMA_DONE		BIT(0)
++#define DSI_IRQ_MASK_CMD_DMA_DONE	BIT(1)
 +#define DSI_RESET			0x114
 +#define DSI_CLK_CTRL			0x118
 +#define DSI_CLK_CTRL_AHBS_HCLK_ON	BIT(0)
@@ -362,6 +373,16 @@ index 000000000..d307c4206
 +	int irq;
 +	struct mutex map_lock;
 +	struct list_head maps;
++	struct gpio_desc *panel_reset;
++	u32 panel_reset_seq[8];
++	int panel_reset_seq_len;
++	u32 panel_init_delay_us;
++	struct regulator_bulk_data panel_supplies[2];
++	int num_panel_supplies;
++	const u8 *panel_init;
++	size_t panel_init_len;
++	u8 *dsi_cmd_buf;
++	dma_addr_t dsi_cmd_paddr;
 +};
 +
 +static inline struct mdp3_drm *to_mdp3(struct drm_device *drm)
@@ -651,9 +672,158 @@ index 000000000..d307c4206
 +	wmb();
 +}
 +
++static void mdp3_panel_reset(struct mdp3_drm *mdp3)
++{
++	int i;
++
++	if (!mdp3->panel_reset)
++		return;
++
++	/* The stock sequence is (level, delay_ms) pairs: high, low, high. */
++	for (i = 0; i + 1 < mdp3->panel_reset_seq_len; i += 2) {
++		gpiod_set_value_cansleep(mdp3->panel_reset,
++					 mdp3->panel_reset_seq[i]);
++		if (mdp3->panel_reset_seq[i + 1])
++			msleep(mdp3->panel_reset_seq[i + 1]);
++	}
++}
++
++static void mdp3_dsi_cmd_mode(struct mdp3_drm *mdp3)
++{
++	u32 ctrl = mdp3_dsi_read(mdp3, DSI_CTRL);
++
++	mdp3_dsi_write(mdp3, DSI_CTRL, ctrl & ~(DSI_CTRL_ENABLE |
++						 DSI_CTRL_VID_MODE_EN |
++						 DSI_CTRL_CMD_MODE_EN));
++	wmb();
++
++	mdp3_dsi_write(mdp3, DSI_CLK_CTRL, DSI_CLK_CTRL_ENABLE_CLKS);
++	wmb();
++	mdp3_dsi_write(mdp3, DSI_RESET, 1);
++	msleep(1);
++	mdp3_dsi_write(mdp3, DSI_RESET, 0);
++	wmb();
++
++	mdp3_dsi_write(mdp3, DSI_CMD_CFG0, 0);
++	mdp3_dsi_write(mdp3, DSI_CMD_CFG1, 0x3c2c);	/* WR_MEM start/continue */
++	/*
++	 * FROM_FRAME_BUFFER is the command-DMA engine enable (mainline sets it
++	 * for every command-mode transfer); LOW_POWER makes the packets go out
++	 * in LP mode, as the stock panel init requires.
++	 */
++	mdp3_dsi_write(mdp3, DSI_CMD_DMA_CTRL,
++		       DSI_CMD_DMA_CTRL_FROM_FRAME_BUFFER |
++		       DSI_CMD_DMA_CTRL_LOW_POWER);
++	mdp3_dsi_write(mdp3, DSI_TRIG_CTRL, DSI_TRIG_CTRL_DMA_TRIGGER_SW);
++	mdp3_dsi_write(mdp3, DSI_ERR_INT_MASK0, 0x03f03be0);
++	mdp3_dsi_write(mdp3, DSI_EOT_PACKET_CTRL, 0);
++	mdp3_dsi_write(mdp3, DSI_LANE_SWAP_CTRL, 0);
++	mdp3_dsi_write(mdp3, DSI_LANE_CTRL, 0);
++	mdp3_dsi_write(mdp3, DSI_INTR_CTRL, 0);
++
++	mdp3_dsi_write(mdp3, DSI_CLK_CTRL, DSI_CLK_CTRL_ENABLE_CLKS);
++	mdp3_dsi_write(mdp3, DSI_CTRL,
++		       DSI_CTRL_CLK_EN |
++		       DSI_CTRL_LANE0 | DSI_CTRL_LANE1 |
++		       DSI_CTRL_LANE2 | DSI_CTRL_LANE3 |
++		       DSI_CTRL_CMD_MODE_EN | DSI_CTRL_ENABLE);
++	wmb();
++}
++
++/*
++ * The command DMA reads Qualcomm's in-memory packet format: a 4-byte header
++ * (word count low/high, data type, last/long flags) followed by the payload,
++ * padded to a word with 0xff.  A transfer completes when the command-DMA-done
++ * status bit is set; poll it instead of wiring the DSI interrupt.
++ */
++static int mdp3_dsi_cmd_tx(struct mdp3_drm *mdp3, u8 type, const u8 *payload,
++			   size_t plen)
++{
++	size_t len = 4 + plen;
++	u32 isr;
++	int i;
++
++	if (len > 4096)
++		return -EINVAL;
++
++	mdp3->dsi_cmd_buf[0] = plen & 0xff;
++	mdp3->dsi_cmd_buf[1] = (plen >> 8) & 0xff;
++	mdp3->dsi_cmd_buf[2] = type;
++	mdp3->dsi_cmd_buf[3] = BIT(7);	/* last packet */
++	if (type == 0x29 || type == 0x39)
++		mdp3->dsi_cmd_buf[3] |= BIT(6);	/* long packet */
++	memcpy(mdp3->dsi_cmd_buf + 4, payload, plen);
++	for (i = 4 + plen; i < ALIGN(len, 4); i++)
++		mdp3->dsi_cmd_buf[i] = 0xff;
++	len = ALIGN(len, 4);
++
++	isr = mdp3_dsi_read(mdp3, DSI_INTR_CTRL);
++	mdp3_dsi_write(mdp3, DSI_INTR_CTRL, isr);
++	mdp3_dsi_write(mdp3, DSI_INTR_CTRL, isr | DSI_IRQ_MASK_CMD_DMA_DONE);
++
++	mdp3_dsi_write(mdp3, DSI_DMA_BASE, (u32)mdp3->dsi_cmd_paddr);
++	mdp3_dsi_write(mdp3, DSI_DMA_LEN, len);
++	mdp3_dsi_write(mdp3, DSI_TRIG_DMA, 1);
++	wmb();
++
++	for (i = 0; i < 200; i++) {
++		isr = mdp3_dsi_read(mdp3, DSI_INTR_CTRL);
++		if (isr & DSI_IRQ_CMD_DMA_DONE)
++			break;
++		usleep_range(500, 1000);
++	}
++	mdp3_dsi_write(mdp3, DSI_INTR_CTRL,
++		       isr & ~DSI_IRQ_MASK_CMD_DMA_DONE);
++
++	if (!(isr & DSI_IRQ_CMD_DMA_DONE)) {
++		dev_err(mdp3->dev, "DSI cmd %#x timed out (status %#x)\n",
++			type, isr);
++		return -ETIMEDOUT;
++	}
++	return 0;
++}
++
++static int mdp3_dsi_send_init(struct mdp3_drm *mdp3)
++{
++	const u8 *p = mdp3->panel_init;
++	size_t left = mdp3->panel_init_len;
++	int ret;
++
++	while (left) {
++		u8 type, len;
++		u16 wait;
++
++		if (left < 7)
++			return -EINVAL;
++		type = p[0];
++		wait = p[4] | (p[5] << 8);
++		len = p[6];
++		if (left < 7 + len)
++			return -EINVAL;
++
++		/*
++		 * The command engine hangs on DCS short packets (0x05); send
++		 * the two no-parameter commands as DCS long writes instead.
++		 * They carry the same command byte, which the panel accepts.
++		 */
++		ret = mdp3_dsi_cmd_tx(mdp3, type == 0x05 ? 0x29 : type,
++				      p + 7, len);
++		if (ret)
++			return ret;
++		if (wait)
++			msleep(wait);
++
++		p += 7 + len;
++		left -= 7 + len;
++	}
++	return 0;
++}
++
 +static void mdp3_dsi_enable(struct mdp3_drm *mdp3,
 +			    const struct drm_display_mode *mode)
 +{
++	int ret;
++
 +	/*
 +	 * Stop the MDP3 DSI-video block while the link is re-initialised; it
 +	 * is restarted from mdp3_set_timing() once the controller is ready,
@@ -665,10 +835,29 @@ index 000000000..d307c4206
 +		return;
 +
 +	mdp3_dsi_phy_enable(mdp3);
++
++	ret = 0;
++	if (mdp3->panel_init) {
++		/*
++		 * Reset the panel only once the link is idle in command mode;
++		 * the first stage leaves it running in video mode, and a reset
++		 * pulse released into that stream confuses the panel.
++		 */
++		mdp3_dsi_cmd_mode(mdp3);
++		mdp3_panel_reset(mdp3);
++		if (mdp3->panel_init_delay_us)
++			usleep_range(mdp3->panel_init_delay_us,
++				     mdp3->panel_init_delay_us + 1000);
++		ret = mdp3_dsi_send_init(mdp3);
++		if (ret)
++			dev_err(mdp3->dev, "panel init failed: %d\n", ret);
++	}
++
 +	mdp3_dsi_host_enable(mdp3, mode);
 +
-+	dev_info(mdp3->dev, "DSI PLL locked (%#x), host enabled\n",
-+		 mdp3_dsi_pll_read(mdp3, DSI_PLL_STATUS));
++	dev_info(mdp3->dev, "DSI PLL locked (%#x), %s, host enabled\n",
++		 mdp3_dsi_pll_read(mdp3, DSI_PLL_STATUS),
++		 ret ? "panel init failed" : "panel initialised");
 +}
 +
 +static struct mdp3_fb_map *mdp3_find_map(struct mdp3_drm *mdp3,
@@ -1181,9 +1370,11 @@ index 000000000..d307c4206
 +
 +static int mdp3_probe(struct platform_device *pdev)
 +{
++	struct device_node *np = pdev->dev.of_node;
 +	struct mdp3_drm *mdp3;
 +	struct drm_device *drm;
-+	int ret;
++	u32 *cells;
++	int n, i, ret;
 +
 +	mdp3 = devm_drm_dev_alloc(&pdev->dev, &mdp3_driver,
 +				  struct mdp3_drm, drm);
@@ -1201,6 +1392,64 @@ index 000000000..d307c4206
 +	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
 +	if (ret)
 +		return ret;
++
++	mdp3->panel_reset = devm_gpiod_get_optional(&pdev->dev, "reset",
++						    GPIOD_OUT_HIGH);
++	if (IS_ERR(mdp3->panel_reset))
++		return dev_err_probe(&pdev->dev, PTR_ERR(mdp3->panel_reset),
++				     "failed to get panel reset GPIO\n");
++
++	mdp3->panel_supplies[0].supply = "vdd";
++	mdp3->panel_supplies[1].supply = "vddio";
++	ret = devm_regulator_bulk_get(&pdev->dev, 2, mdp3->panel_supplies);
++	if (ret == -EPROBE_DEFER) {
++		return ret;
++	} else if (ret && ret != -ENODEV) {
++		dev_warn(&pdev->dev, "panel supplies unavailable: %d\n", ret);
++	} else if (!ret) {
++		mdp3->num_panel_supplies = 2;
++		ret = regulator_bulk_enable(mdp3->num_panel_supplies,
++					    mdp3->panel_supplies);
++		if (ret)
++			return ret;
++	}
++
++	n = of_property_count_u32_elems(np, "qcom,panel-reset-sequence");
++	if (n > 0 && n <= ARRAY_SIZE(mdp3->panel_reset_seq)) {
++		of_property_read_u32_array(np, "qcom,panel-reset-sequence",
++					   mdp3->panel_reset_seq, n);
++		mdp3->panel_reset_seq_len = n;
++	}
++	of_property_read_u32(np, "qcom,panel-init-delay-us",
++			     &mdp3->panel_init_delay_us);
++
++	n = of_property_count_u32_elems(np, "qcom,panel-init-sequence");
++	if (n > 0) {
++		u8 *bytes;
++
++		cells = devm_kcalloc(&pdev->dev, n, sizeof(*cells),
++				     GFP_KERNEL);
++		bytes = devm_kcalloc(&pdev->dev, n, 4, GFP_KERNEL);
++		if (!cells || !bytes)
++			return -ENOMEM;
++		of_property_read_u32_array(np, "qcom,panel-init-sequence",
++					   cells, n);
++		for (i = 0; i < n; i++) {
++			bytes[i * 4 + 0] = cells[i] >> 24;
++			bytes[i * 4 + 1] = cells[i] >> 16;
++			bytes[i * 4 + 2] = cells[i] >> 8;
++			bytes[i * 4 + 3] = cells[i];
++		}
++		mdp3->panel_init = bytes;
++		mdp3->panel_init_len = n * 4;
++	}
++
++	/* The DSI command engine reads packets from this buffer. */
++	mdp3->dsi_cmd_buf = dmam_alloc_coherent(&pdev->dev, 4096,
++						&mdp3->dsi_cmd_paddr,
++						GFP_KERNEL);
++	if (!mdp3->dsi_cmd_buf)
++		return -ENOMEM;
 +
 +	ret = devm_clk_bulk_get_all(&pdev->dev, &mdp3->clks);
 +	if (ret < 0)

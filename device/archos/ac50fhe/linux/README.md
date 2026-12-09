@@ -226,10 +226,14 @@ D-PHY on every pipe enable: it locks the 406.776 MHz VCO, reprograms the
 lane timing and re-enables the burst RGB888 video link with Linux writes
 instead of inheriting that state from LK. After the takeover the PLL status
 reads `0x1`, the lanes are in HS and the fbcon keeps scanning on the panel.
-The panel power-on and ILI9881C init sequence are still LK's; capturing
-those needs the panel reset GPIO and supplies described in
-`../evidence/dsi-abl-state` and the SoC README. The full register evidence
-is in `../evidence/peripherals`.
+
+The panel itself is also brought up from Linux. The board DTS describes the
+reset line (TLMM GPIO 25), the 2.85 V VDD (PM8909 L17) and 1.8 V VDDIO
+(PM8909 L6) rails, the reset timing and the stock 188-command ILI9881C
+`dsi_lp_mode` init sequence. The driver enables the rails, idles the link in
+command mode, pulses reset and replays the sequence over the DSI command
+DMA, so a panel reset no longer needs LK's display init. The full register
+evidence is in `../evidence/peripherals` and `../evidence/dsi-abl-state`.
 
 ## Camera
 

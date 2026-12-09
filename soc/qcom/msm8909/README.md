@@ -170,17 +170,23 @@ driver's registers match it (`CAL_CFG1 = 0x34`, `0x97`/`0xbb`/`0xc0` lane
 strengths, `TIMING_CTRL_*` equal to the stock
 `qcom,mdss-dsi-panel-timings`).  After the takeover the PLL status reads
 `0x1`, `DSI_CTRL` reads `0x1f3` (clocks, four lanes, video mode, enable),
-the lanes report HS (`LANE_STATUS = 0x1f00`) and the fbcon keeps scanning on
-the panel across the takeover.  The DSI video-FIFO status can retain an
-underflow bit from the hand-over; it has not affected the visible output.
+the lanes report HS (`LANE_STATUS = 0x1f00`) and the fbcon scans on the panel
+after the Linux re-init.  The DSI video-FIFO status can retain an underflow
+bit from the hand-over; it has not affected the visible output.
 
-Panel power-on and the ILI9881C init sequence are still the first stage's:
-the driver only re-programs the link with the same frequencies, so the GCC
-byte/pixel clock dividers left by ABL stay valid.  Remaining work for a fully
-bootloader-independent display is the panel reset GPIO, its supplies, and
-sending the DCS init sequence over the DSI command engine.  The mainline
-`msm` DSI host/PHY cannot be reused as-is: it is a component of the msm KMS
-(MDP5/DPU), while this SoC uses the standalone MDP3 pipe.
+Panel power-on/reset and the ILI9881C init sequence are also Linux's now.
+The board DT carries the reset GPIO (TLMM 25), the VDD/VDDIO rails (PM8909
+L17/L6), the reset timing and the stock 188-command DCS init list.  The
+driver enables the rails, puts the link in idle command mode, pulses reset,
+and replays the list over the command DMA in LP mode.  Two controller quirks
+matter: the command DMA needs `FROM_FRAME_BUFFER` set (it is the DMA-engine
+enable), and the command engine hangs on DCS short packets (`0x05`), so the
+two no-parameter commands (exit sleep and display on) are sent as DCS long
+writes.  With that the panel comes up from a Linux reset and the fbcon scans
+on it.
+
+The mainline `msm` DSI host/PHY cannot be reused as-is: it is a component of
+the msm KMS (MDP5/DPU), while this SoC uses the standalone MDP3 pipe.
 
 There is no suspend/resume or runtime modeset path yet.
 
