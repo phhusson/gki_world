@@ -45,15 +45,14 @@ in_magn_x/y/z    = -750 / 723 / -2899    scale 0.000714
 in_pressure_raw  = 4185711               scale 0.000024414 kPa
 in_temp_raw      = 3386                  scale 0.010000
 in_illuminance   = 95                    scale 1
-in_proximity     = 255 (hub change flag)
+in_proximity     = 0 (near/far; hub flag 255 mapped through brcm,prox-near)
 ```
 
 All six sensors are added to the hub from one IIO device.  Board data comes
 from DT: `brcm,ap-type`, `brcm,ap-rev`, `brcm,acc-position`,
-`brcm,mag-position`, `brcm,glass-type` and `brcm,mag-array`.
+`brcm,mag-position`, `brcm,glass-type`, `brcm,mag-array` and
+`brcm,prox-near`.
 
 ## Limits
 
-- Proximity is the hub's change flag (`0/1`, `255` until the first change);
-  mapping the raw ADC against the near threshold is still to be added.
 - No suspend/resume handling yet.

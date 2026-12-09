@@ -205,6 +205,8 @@ struct bcm47752 {
 	s16 temperature;
 	u32 lux;
 	u8 prox;
+	u16 prox_adc;
+	u16 prox_near;
 	u64 accel_ts;
 	u64 gyro_ts;
 	u64 mag_ts;

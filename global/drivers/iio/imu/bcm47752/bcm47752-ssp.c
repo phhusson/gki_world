@@ -265,6 +265,7 @@ static void ssp_parse(struct bcm47752 *priv, const u8 *p, size_t len)
 			if (i + 7 > len)
 				return;
 			priv->prox = p[i];
+			priv->prox_adc = get_unaligned_le16(p + i + 1);
 			i += 7;
 			if (i + 8 > len)
 				return;

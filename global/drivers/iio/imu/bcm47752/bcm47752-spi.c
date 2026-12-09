@@ -332,6 +332,8 @@ static void bcm47752_parse_board(struct bcm47752 *priv)
 		priv->formation[2] = v;
 	if (!of_property_read_u32(np, "brcm,glass-type", &v))
 		priv->glass = v;
+	if (!of_property_read_u32(np, "brcm,prox-near", &v))
+		priv->prox_near = v;
 	of_property_read_u8_array(np, "brcm,mag-array", priv->mag_array, 27);
 }
 
@@ -429,6 +431,7 @@ static int bcm47752_probe(struct spi_device *spi)
 	priv->ap_info[1] = 26;
 	priv->formation[0] = priv->formation[1] = priv->formation[2] = 7;
 	priv->glass = 0;
+	priv->prox_near = 3200;
 	memcpy(priv->mag_array, bcm47752_default_mag,
 	       sizeof(priv->mag_array));
 	bcm47752_parse_board(priv);

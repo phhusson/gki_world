@@ -66,7 +66,10 @@ static int bcm47752_read_raw(struct iio_dev *indio,
 		case IIO_PROXIMITY:
 			if (!priv->prox_valid)
 				return -ENODATA;
-			*val = priv->prox;
+			/* detect 0 = far, 1 = near, 255 = use the ADC. */
+			*val = priv->prox == 1 ||
+			       (priv->prox != 0 &&
+				priv->prox_adc >= priv->prox_near);
 			return IIO_VAL_INT;
 		default:
 			return -EINVAL;
