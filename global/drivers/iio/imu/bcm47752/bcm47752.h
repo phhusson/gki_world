@@ -54,7 +54,11 @@
 
 /* Sensor ids used by the SSP layer. */
 #define BCM_SSP_ACCEL		0
-#define BCM_SSP_GYRO		4
+#define BCM_SSP_GYRO		1
+#define BCM_SSP_MAG		4
+#define BCM_SSP_PRESSURE	5
+#define BCM_SSP_PROX		7
+#define BCM_SSP_LIGHT		9
 #define BCM_SSP_SENSOR_MAX	50
 
 /* SSP command bytes. */
@@ -186,13 +190,33 @@ struct bcm47752 {
 	} ssp;
 
 	struct iio_dev *indio;
+	/* board data from DT */
+	u8 ap_info[2];		/* ap-type, ap-rev */
+	u8 formation[3];	/* accel x/y, mag */
+	u8 glass;
+	u8 mag_array[27];
+
 	/* latest sensor samples */
 	s16 accel[3];
-	s16 gyro[3];
+	s32 gyro[3];
+	s16 mag[3];
+	u8 mag_accuracy;
+	s32 pressure;
+	s16 temperature;
+	u32 lux;
+	u8 prox;
 	u64 accel_ts;
 	u64 gyro_ts;
+	u64 mag_ts;
+	u64 pressure_ts;
+	u64 light_ts;
+	u64 prox_ts;
 	bool accel_valid;
 	bool gyro_valid;
+	bool mag_valid;
+	bool pressure_valid;
+	bool light_valid;
+	bool prox_valid;
 	unsigned int dbg_tx;
 	unsigned int dbg_rx;
 	unsigned int dbg_ssp;

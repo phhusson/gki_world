@@ -56,22 +56,26 @@ struct ssp_cmd {
 	const u8 *data;
 };
 
-static const u8 ssp_mag_matrix[27] = {
+static u8 ssp_mag_matrix[27] = {
 	0x86, 0x54, 0x5b, 0x3f, 0xed, 0xde, 0x00, 0x45, 0xd2, 0x36, 0x98, 0x7b,
 	0xf0, 0xa4, 0x00, 0xf9, 0xff, 0x1e, 0x3e, 0x29, 0xbe, 0xfc, 0x5f, 0xfd,
 	0x0a, 0xb8, 0xf9,
 };
-static const u8 ssp_ap_info[2] = { 0, 26 };
-static const u8 ssp_formation[3] = { 7, 7, 7 };
-static const u8 ssp_zero1[1] = { 0 };
+static u8 ssp_ap_info[2] = { 0, 26 };
+static u8 ssp_formation[3] = { 7, 7, 7 };
+static u8 ssp_zero1[1] = { 0 };
 static const u8 ssp_mag_cal[13] = { 0 };
 static const u8 ssp_thermi[4] = { 0x1a, 0x04, 0x21, 0x04 };
 static const u8 ssp_gyro_cal[12] = { 0 };
 static const u8 ssp_accel_cal[6] = { 0 };
 static const u8 ssp_prox[8] = { 0 };
 static const u8 ssp_light_coef[28] = { 0 };
-static const u8 ssp_accel_add[10] = { BCM_SSP_ACCEL, 200, 0, 0, 0, 0, 0, 0, 0, 0 };
-static const u8 ssp_light_add[10] = { 9, 200, 0, 0, 0, 0, 0, 0, 0, 0 };
+static u8 ssp_accel_add[10] = { BCM_SSP_ACCEL, 200, 0, 0, 0, 0, 0, 0, 0, 0 };
+static u8 ssp_gyro_add[10] = { BCM_SSP_GYRO, 100, 0, 0, 0, 0, 0, 0, 0, 0 };
+static u8 ssp_mag_add[10] = { BCM_SSP_MAG, 200, 0, 0, 0, 0, 0, 0, 0, 0 };
+static u8 ssp_pressure_add[10] = { BCM_SSP_PRESSURE, 200, 0, 0, 0, 0, 0, 0, 0, 0 };
+static u8 ssp_light_add[10] = { BCM_SSP_LIGHT, 200, 0, 0, 0, 0, 0, 0, 0, 0 };
+static u8 ssp_prox_add[10] = { BCM_SSP_PROX, 200, 0, 0, 0, 0, 0, 0, 0, 0 };
 
 static const struct ssp_cmd ssp_init_cmds[] = {
 	{ SSP_AP_WHOAMI,		SSP_OPT_READ,  1, NULL },
@@ -96,7 +100,11 @@ static const struct ssp_cmd ssp_init_cmds[] = {
 static const struct ssp_cmd ssp_enable_cmds[] = {
 	{ SSP_AP_SET_ACCEL_CAL,		SSP_OPT_WRITE, 6, ssp_accel_cal },
 	{ SSP_INST_SENSOR_ADD,		SSP_OPT_WRITE, 10, ssp_accel_add },
+	{ SSP_INST_SENSOR_ADD,		SSP_OPT_WRITE, 10, ssp_gyro_add },
+	{ SSP_INST_SENSOR_ADD,		SSP_OPT_WRITE, 10, ssp_mag_add },
+	{ SSP_INST_SENSOR_ADD,		SSP_OPT_WRITE, 10, ssp_pressure_add },
 	{ SSP_INST_SENSOR_ADD,		SSP_OPT_WRITE, 10, ssp_light_add },
+	{ SSP_INST_SENSOR_ADD,		SSP_OPT_WRITE, 10, ssp_prox_add },
 	{ SSP_AP_STATUS_WAKEUP,		SSP_OPT_WRITE, 0, NULL },
 };
 
@@ -189,7 +197,8 @@ static void ssp_parse(struct bcm47752 *priv, const u8 *p, size_t len)
 		if (i >= len)
 			return;
 		type = p[i++];
-		if (type == BCM_SSP_ACCEL) {
+		switch (type) {
+		case BCM_SSP_ACCEL:
 			if (i + 6 > len)
 				return;
 			priv->accel[0] = get_unaligned_le16(p + i);
@@ -201,7 +210,8 @@ static void ssp_parse(struct bcm47752 *priv, const u8 *p, size_t len)
 			priv->accel_ts = get_unaligned_le64(p + i);
 			i += 8;
 			priv->accel_valid = true;
-		} else if (type == BCM_SSP_GYRO) {
+			break;
+		case BCM_SSP_GYRO:
 			if (i + 12 > len)
 				return;
 			priv->gyro[0] = get_unaligned_le32(p + i);
@@ -213,7 +223,56 @@ static void ssp_parse(struct bcm47752 *priv, const u8 *p, size_t len)
 			priv->gyro_ts = get_unaligned_le64(p + i);
 			i += 8;
 			priv->gyro_valid = true;
-		} else {
+			break;
+		case BCM_SSP_MAG:
+			if (i + 8 > len)
+				return;
+			priv->mag[0] = get_unaligned_le16(p + i);
+			priv->mag[1] = get_unaligned_le16(p + i + 2);
+			priv->mag[2] = get_unaligned_le16(p + i + 4);
+			priv->mag_accuracy = p[i + 6];
+			i += 8;
+			if (i + 8 > len)
+				return;
+			priv->mag_ts = get_unaligned_le64(p + i);
+			i += 8;
+			priv->mag_valid = true;
+			break;
+		case BCM_SSP_PRESSURE:
+			if (i + 6 > len)
+				return;
+			priv->pressure = get_unaligned_le32(p + i);
+			priv->temperature = get_unaligned_le16(p + i + 4);
+			i += 6;
+			if (i + 8 > len)
+				return;
+			priv->pressure_ts = get_unaligned_le64(p + i);
+			i += 8;
+			priv->pressure_valid = true;
+			break;
+		case BCM_SSP_LIGHT:
+			if (i + 21 > len)
+				return;
+			priv->lux = get_unaligned_le32(p + i);
+			i += 21;
+			if (i + 8 > len)
+				return;
+			priv->light_ts = get_unaligned_le64(p + i);
+			i += 8;
+			priv->light_valid = true;
+			break;
+		case BCM_SSP_PROX:
+			if (i + 7 > len)
+				return;
+			priv->prox = p[i];
+			i += 7;
+			if (i + 8 > len)
+				return;
+			priv->prox_ts = get_unaligned_le64(p + i);
+			i += 8;
+			priv->prox_valid = true;
+			break;
+		default:
 			return;
 		}
 	}
@@ -292,6 +351,13 @@ void bcm47752_ssp_rpc(struct bcm47752 *priv, const u8 *data, u16 len)
 
 int bcm47752_ssp_start(struct bcm47752 *priv)
 {
+	memcpy(ssp_ap_info, priv->ap_info, sizeof(ssp_ap_info));
+	ssp_formation[0] = priv->formation[0];
+	ssp_formation[1] = priv->formation[1];
+	ssp_formation[2] = priv->formation[2];
+	ssp_zero1[0] = priv->glass;
+	memcpy(ssp_mag_matrix, priv->mag_array, sizeof(ssp_mag_matrix));
+
 	priv->ssp.ready = true;
 	priv->ssp.phase = 0;
 	priv->ssp.cmd_idx = 0;

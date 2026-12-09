@@ -2,9 +2,9 @@
 /*
  * Standard IIO exposure for the BCM47752 sensor hub.
  *
- * Only the sensors the driver has a parser for are exposed; the channels are
- * ordinary IIO channels with raw values and a scale, so iio-sensor-proxy and
- * the usual tools work without vendor sysfs.
+ * One IIO device carries the accelerometer, gyroscope, magnetometer,
+ * barometer, ambient light and proximity channels; each read returns the
+ * latest hub sample with a scale, so no vendor sysfs is needed.
  */
 
 #include <linux/iio/iio.h>
@@ -12,12 +12,16 @@
 
 #include "bcm47752.h"
 
-/* 4096 counts per g. */
-#define BCM47752_ACCEL_SCALE_VAL	0
-#define BCM47752_ACCEL_SCALE_MICRO	2394
-/* The hub reports about 603.6 nrad/s per count. */
-#define BCM47752_GYRO_SCALE_VAL		0
-#define BCM47752_GYRO_SCALE_NANO	604
+/* Accelerometer: 4096 counts per g, in m/s^2. */
+#define ACCEL_SCALE_MICRO	2394
+/* Gyroscope: ~603.6 nrad/s per count. */
+#define GYRO_SCALE_NANO		604
+/* Magnetometer: ~0.0714 uT = 0.000714 G per count. */
+#define MAG_SCALE_MICRO		714
+/* Barometer: 1/4096 hPa = 2.4414e-5 kPa per count. */
+#define PRESS_SCALE_NANO	24414
+/* Temperature: 1/100 C = 0.010 C per count. */
+#define TEMP_SCALE_MICRO	10000
 
 static int bcm47752_read_raw(struct iio_dev *indio,
 			     struct iio_chan_spec const *chan,
@@ -28,8 +32,6 @@ static int bcm47752_read_raw(struct iio_dev *indio,
 
 	switch (mask) {
 	case IIO_CHAN_INFO_RAW:
-		if (axis < 0 || axis > 2)
-			return -EINVAL;
 		switch (chan->type) {
 		case IIO_ACCEL:
 			if (!priv->accel_valid)
@@ -41,21 +43,64 @@ static int bcm47752_read_raw(struct iio_dev *indio,
 				return -ENODATA;
 			*val = priv->gyro[axis];
 			return IIO_VAL_INT;
+		case IIO_MAGN:
+			if (!priv->mag_valid)
+				return -ENODATA;
+			*val = priv->mag[axis];
+			return IIO_VAL_INT;
+		case IIO_PRESSURE:
+			if (!priv->pressure_valid)
+				return -ENODATA;
+			*val = priv->pressure;
+			return IIO_VAL_INT;
+		case IIO_TEMP:
+			if (!priv->pressure_valid)
+				return -ENODATA;
+			*val = priv->temperature;
+			return IIO_VAL_INT;
+		case IIO_LIGHT:
+			if (!priv->light_valid)
+				return -ENODATA;
+			*val = priv->lux;
+			return IIO_VAL_INT;
+		case IIO_PROXIMITY:
+			if (!priv->prox_valid)
+				return -ENODATA;
+			*val = priv->prox;
+			return IIO_VAL_INT;
 		default:
 			return -EINVAL;
 		}
 	case IIO_CHAN_INFO_SCALE:
-		if (chan->type == IIO_ACCEL) {
-			*val = BCM47752_ACCEL_SCALE_VAL;
-			*val2 = BCM47752_ACCEL_SCALE_MICRO;
+		switch (chan->type) {
+		case IIO_ACCEL:
+			*val = 0;
+			*val2 = ACCEL_SCALE_MICRO;
 			return IIO_VAL_INT_PLUS_MICRO;
-		}
-		if (chan->type == IIO_ANGL_VEL) {
-			*val = BCM47752_GYRO_SCALE_VAL;
-			*val2 = BCM47752_GYRO_SCALE_NANO;
+		case IIO_ANGL_VEL:
+			*val = 0;
+			*val2 = GYRO_SCALE_NANO;
 			return IIO_VAL_INT_PLUS_NANO;
+		case IIO_MAGN:
+			*val = 0;
+			*val2 = MAG_SCALE_MICRO;
+			return IIO_VAL_INT_PLUS_MICRO;
+		case IIO_PRESSURE:
+			*val = 0;
+			*val2 = PRESS_SCALE_NANO;
+			return IIO_VAL_INT_PLUS_NANO;
+		case IIO_TEMP:
+			*val = 0;
+			*val2 = TEMP_SCALE_MICRO;
+			return IIO_VAL_INT_PLUS_MICRO;
+		case IIO_LIGHT:
+		case IIO_PROXIMITY:
+			*val = 1;
+			*val2 = 0;
+			return IIO_VAL_INT;
+		default:
+			return -EINVAL;
 		}
-		return -EINVAL;
 	default:
 		return -EINVAL;
 	}
@@ -65,31 +110,38 @@ static const struct iio_info bcm47752_iio_info = {
 	.read_raw = bcm47752_read_raw,
 };
 
-#define BCM47752_ACCEL_CHAN(_mod) {					\
-	.type = IIO_ACCEL,						\
+#define BCM47752_AXIS(_type, _mod, _bits, _sign) {			\
+	.type = (_type),						\
 	.modified = 1,							\
 	.channel2 = (_mod),						\
 	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |			\
 			      BIT(IIO_CHAN_INFO_SCALE),			\
-	.scan_type = { .sign = 's', .realbits = 16, .storagebits = 16 }, \
+	.scan_type = { .sign = (_sign), .realbits = (_bits),		\
+		       .storagebits = (_bits) },			\
 }
 
-#define BCM47752_GYRO_CHAN(_mod) {					\
-	.type = IIO_ANGL_VEL,						\
-	.modified = 1,							\
-	.channel2 = (_mod),						\
+#define BCM47752_SINGLE(_type, _bits, _sign) {				\
+	.type = (_type),						\
 	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |			\
 			      BIT(IIO_CHAN_INFO_SCALE),			\
-	.scan_type = { .sign = 's', .realbits = 32, .storagebits = 32 }, \
+	.scan_type = { .sign = (_sign), .realbits = (_bits),		\
+		       .storagebits = (_bits) },			\
 }
 
 static const struct iio_chan_spec bcm47752_channels[] = {
-	BCM47752_ACCEL_CHAN(IIO_MOD_X),
-	BCM47752_ACCEL_CHAN(IIO_MOD_Y),
-	BCM47752_ACCEL_CHAN(IIO_MOD_Z),
-	BCM47752_GYRO_CHAN(IIO_MOD_X),
-	BCM47752_GYRO_CHAN(IIO_MOD_Y),
-	BCM47752_GYRO_CHAN(IIO_MOD_Z),
+	BCM47752_AXIS(IIO_ACCEL, IIO_MOD_X, 16, 's'),
+	BCM47752_AXIS(IIO_ACCEL, IIO_MOD_Y, 16, 's'),
+	BCM47752_AXIS(IIO_ACCEL, IIO_MOD_Z, 16, 's'),
+	BCM47752_AXIS(IIO_ANGL_VEL, IIO_MOD_X, 32, 's'),
+	BCM47752_AXIS(IIO_ANGL_VEL, IIO_MOD_Y, 32, 's'),
+	BCM47752_AXIS(IIO_ANGL_VEL, IIO_MOD_Z, 32, 's'),
+	BCM47752_AXIS(IIO_MAGN, IIO_MOD_X, 16, 's'),
+	BCM47752_AXIS(IIO_MAGN, IIO_MOD_Y, 16, 's'),
+	BCM47752_AXIS(IIO_MAGN, IIO_MOD_Z, 16, 's'),
+	BCM47752_SINGLE(IIO_PRESSURE, 32, 's'),
+	BCM47752_SINGLE(IIO_TEMP, 16, 's'),
+	BCM47752_SINGLE(IIO_LIGHT, 32, 'u'),
+	BCM47752_SINGLE(IIO_PROXIMITY, 8, 'u'),
 };
 
 int bcm47752_iio_register(struct bcm47752 *priv)

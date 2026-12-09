@@ -183,13 +183,14 @@ DTB to `0x90000000` (`--dtb_offset 0x10000000`) instead of `0x89000000`.
 
 `global/drivers/iio/imu/bcm47752/` is a self-contained driver with no vendor
 interfaces: SPI driver model, `request_firmware()` for the patch, and standard
-IIO.  It uploads the same 486-record patch, starts the hub, and exposes
-`in_accel_{x,y,z}_{raw,scale}` (`scale = 0.002394 m/s²`).  The SSP command
-sequence was captured from the working vendor driver with `SSP:DEBUG=1`; the
-commands are paced one at a time because the hub ignores a burst.  The
-accelerometer is verified; the other sensors are still to be added, and the
-board constants should move to DT properties.  It is built out of tree by the
-repository `Kbuild`; the firmware is generated with `mkfirmware.py`.
+IIO.  It uploads the same 486-record patch, starts the hub, and exposes one
+standard IIO device with accelerometer, gyroscope, magnetometer, barometer,
+temperature, ambient light and proximity channels.  The SSP command sequence
+was captured from the working vendor driver with `SSP:DEBUG=1`; the commands
+are paced one at a time because the hub ignores a burst.  Board data (AP
+type/revision, positions, glass, magnetometer matrix) comes from DT.  It is
+built out of tree by the repository `Kbuild`; the firmware is generated with
+`mkfirmware.py`.
 
 ## Panel/DSI (blocked on the controller bring-up)
 

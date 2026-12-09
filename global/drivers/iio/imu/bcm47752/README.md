@@ -38,15 +38,22 @@ On the SM-G970F (S10e), with the hub powered from LDO21M:
 ROM: asic 0x004775b0 rom 0x0004527c patch 0
 APP: asic 0x004775b0 rom 0x00085166 patch 0
 hub ready, firmware bcm_sensorhub_a1
-in_accel_x_raw=213  in_accel_y_raw=-53  in_accel_z_raw=4035
-in_accel_x_scale=0.002394
+
+in_accel_x/y/z   = 223 / -47 / 4026      scale 0.002394
+in_anglvel_x/y/z = -293 / -762 / -238    scale 0.000000604
+in_magn_x/y/z    = -750 / 723 / -2899    scale 0.000714
+in_pressure_raw  = 4185711               scale 0.000024414 kPa
+in_temp_raw      = 3386                  scale 0.010000
+in_illuminance   = 95                    scale 1
+in_proximity     = 255 (hub change flag)
 ```
+
+All six sensors are added to the hub from one IIO device.  Board data comes
+from DT: `brcm,ap-type`, `brcm,ap-rev`, `brcm,acc-position`,
+`brcm,mag-position`, `brcm,glass-type` and `brcm,mag-array`.
 
 ## Limits
 
-- The board constants (AP type/revision, sensor positions, glass type,
-  magnetometer matrix) are the S10e vendor values; they should move to DT
-  properties (`brcm,acc-position`, `brcm,mag-array`, …) next.
-- Only the accelerometer is added to the hub; gyro, magnetometer, pressure,
-  light and proximity still need their add commands and parsers.
+- Proximity is the hub's change flag (`0/1`, `255` until the first change);
+  mapping the raw ADC against the near threshold is still to be added.
 - No suspend/resume handling yet.

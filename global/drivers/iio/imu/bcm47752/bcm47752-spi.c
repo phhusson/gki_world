@@ -12,6 +12,7 @@
 #include <linux/interrupt.h>
 #include <linux/kfifo.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/regulator/consumer.h>
 #include <linux/spi/spi.h>
 #include <linux/unaligned.h>
@@ -23,6 +24,12 @@
 #define SSI_WRITE_TRANS		0x00
 #define SSI_READ_TRANS		0x20
 #define SSI_PCKT_2B_LENGTH	0x10
+
+static const u8 bcm47752_default_mag[27] = {
+	0x86, 0x54, 0x5b, 0x3f, 0xed, 0xde, 0x00, 0x45, 0xd2, 0x36, 0x98, 0x7b,
+	0xf0, 0xa4, 0x00, 0xf9, 0xff, 0x1e, 0x3e, 0x29, 0xbe, 0xfc, 0x5f, 0xfd,
+	0x0a, 0xb8, 0xf9,
+};
 #define SSI_FLOW_CONTROL	0x08
 
 /* Same defaults as the vendor driver: full duplex, 2-byte length, 3 FC
@@ -308,6 +315,26 @@ static void bcm47752_timer_work(struct work_struct *work)
 	schedule_delayed_work(&priv->timer_work, msecs_to_jiffies(20));
 }
 
+static void bcm47752_parse_board(struct bcm47752 *priv)
+{
+	struct device_node *np = priv->dev->of_node;
+	u32 v;
+
+	if (!np)
+		return;
+	if (!of_property_read_u32(np, "brcm,ap-type", &v))
+		priv->ap_info[0] = v;
+	if (!of_property_read_u32(np, "brcm,ap-rev", &v))
+		priv->ap_info[1] = v;
+	if (!of_property_read_u32(np, "brcm,acc-position", &v))
+		priv->formation[0] = priv->formation[1] = v;
+	if (!of_property_read_u32(np, "brcm,mag-position", &v))
+		priv->formation[2] = v;
+	if (!of_property_read_u32(np, "brcm,glass-type", &v))
+		priv->glass = v;
+	of_property_read_u8_array(np, "brcm,mag-array", priv->mag_array, 27);
+}
+
 static int bcm47752_probe(struct spi_device *spi)
 {
 	struct bcm47752 *priv;
@@ -397,6 +424,14 @@ static int bcm47752_probe(struct spi_device *spi)
 		ret = -ENOMEM;
 		goto err_free_fifo;
 	}
+
+	priv->ap_info[0] = 0;
+	priv->ap_info[1] = 26;
+	priv->formation[0] = priv->formation[1] = priv->formation[2] = 7;
+	priv->glass = 0;
+	memcpy(priv->mag_array, bcm47752_default_mag,
+	       sizeof(priv->mag_array));
+	bcm47752_parse_board(priv);
 
 	priv->tl.priv = priv;
 	priv->fw.priv = priv;
