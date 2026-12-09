@@ -78,6 +78,18 @@ Verified on the AC50FHE (speed bin 2):
 confirming the real clock changes rather than only the framework's
 bookkeeping.
 
+## CPU idle (SPC)
+
+The fragment enables the SAW/SPM cpuidle driver (`CONFIG_QCOM_SPM` and
+`CONFIG_ARM_QCOM_SPM_CPUIDLE`); the DT's `qcom,idle-state-spc`
+(`CPU_SLEEP_0`) is backed by the per-CPU SAW and ACC nodes and the SCM
+power-down call.  With `cpuidle.off=0` the kernel registers `qcom_spm` with
+a WFI state and the `cpu-sleep-0` standalone power-collapse state; on an
+idle AC50FHE the SPC state is entered hundreds of times in the first
+minute.  The image builder's default cmdline no longer disables cpuidle or
+limits the kernel to one CPU: all four CPUs come up with
+`qcom,msm8909-smp` and each enters SPC independently.
+
 ## Display (MDP3)
 
 The MDP3 DRM/KMS driver (`patches/0002-mdp3-drm.patch`) takes over the primary
