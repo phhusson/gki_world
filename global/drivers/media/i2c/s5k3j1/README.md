@@ -5,15 +5,27 @@ CSI-2, RAW10) on the S10e.
 
 The driver:
 
-- powers the sensor through the four S2MPB02 rails, the reset GPIO and an
-  optional MCLK;
+- powers the sensor through the four S2MPB02 rails, the reset GPIO and the
+  26 MHz CIS clock;
 - reads the 16-bit chip-ID register `0x0002` and requires `0xA101`;
+- loads the vendor Global and 3648x2736@30 setfiles, programs the crop and
+  starts/stop the MIPI stream (`0x0100`);
 - registers a source pad with the vendor's default mode
-  (3648x2736, `MEDIA_BUS_FMT_SGRBG10_1X10`);
-- exposes `chip_id` and `power_state` sysfs attributes for bring-up.
+  (3648x2736, `MEDIA_BUS_FMT_SGRBG10_1X10`, 4 lanes);
+- exposes `chip_id`, `power_state` and `stream` sysfs attributes.
 
-Streaming is a no-op for now: the FIMC-IS/CSIS receiver and the sensor mode
-tables will be added with the capture stack.
+## Streaming
+
+`echo 1 > /sys/bus/i2c/devices/5-0010/stream` applies the setfiles and turns
+the sensor on (`0x0100 = 0x01`); `echo 0` stops it.  The camera I2C bus runs
+at 1 MHz with the external pull-ups (the internal pull-up is too weak).
+
+The vendor writes the 200-word firmware patch at `0x6F12` as one 400-byte
+I2C burst; the mainline hsi2c controller stalls on that long TX against this
+sensor.  The driver writes those command words individually instead, which
+the sensor's `0x6F12` command port accepts.  The setfile is in
+`s5k3j1-setA.h` (extracted from the vendor `fimc-is-cis-3j1-setA.h`,
+GPL-2.0).
 
 ## Device tree
 
@@ -81,6 +93,10 @@ insmod /lib/modules/s5k3j1.ko
 Then:
 
 ```sh
-echo 1 > /sys/bus/i2c/devices/5-0010/power_state
-cat /sys/bus/i2c/devices/5-0010/chip_id   # 0xa101
+echo 1 > /sys/bus/i2c/devices/5-0010/stream
+cat /sys/bus/i2c/devices/5-0010/stream          # 1
+gkiw-i2c 5 0x10 r16 0x0100 1                   # 01
+echo 0 > /sys/bus/i2c/devices/5-0010/stream
 ```
+
+`chip_id` should read `0xa101`.

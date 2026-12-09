@@ -331,11 +331,15 @@ the same five rails with the regulator framework from the DT node under
 rails enabled and `gkiw-cam.sh` only has to toggle reset and read the ID.
 
 The `s5k3j1` subdev (`global/drivers/media/i2c/s5k3j1/`) powers the sensor,
-checks the ID, and registers a source pad with the vendor's default mode
-(3648x2736, SGRBG10, 4 lanes).  Its MCLK is `&cmu_top CLK_DOUT_CMU_CIS_CLK1`
-(26 MHz); the driver enables it together with the rails.  The same boot hook
-loads it; `gkiw-cam.sh` power-cycles the sensor through
-`/sys/bus/i2c/devices/5-0010/power_state` and reads `chip_id`.
+checks the ID, loads the vendor Global + 3648x2736@30 setfiles, and streams
+the RAW10 mode on command (`echo 1 > .../stream`).  Its MCLK is
+`&cmu_top CLK_DOUT_CMU_CIS_CLK1` (26 MHz); the driver enables it with the
+rails.  The camera bus runs at 1 MHz with the external pull-ups.  The same
+boot hook loads it; `gkiw-cam.sh` power-cycles the sensor and reads `chip_id`.
+
+The vendor's 200-word firmware burst at `0x6F12` stalls the mainline hsi2c
+controller as one 400-byte TX, so the driver writes those command words
+individually; the sensor accepts them and streams normally.
 
 ### Capture stack: CSIS
 

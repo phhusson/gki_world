@@ -337,7 +337,7 @@
 			clock-names = "hsi2c", "hsi2c_pclk";
 			pinctrl-0 = <&hsi2c_cam2_bus>, <&sensor_mclk1_fn>;
 			pinctrl-names = "default";
-			clock-frequency = <100000>;
+			clock-frequency = <1000000>;
 			status = "okay";
 		};
 	};
@@ -787,11 +787,10 @@
 		samsung,pins = "gpc0-4", "gpc0-5";
 		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
 		/*
-		 * Internal pull-ups: the camera I2C rails are not up yet, so
-		 * without them the pads have no idle high level and every
-		 * transfer aborts without driving a clock.
+		 * The external pull-ups are powered once the S2MPB02 rails are
+		 * up; the internal ~50k pull-up is too weak for 400 kHz.
 		 */
-		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
 	};
 

@@ -2,10 +2,10 @@
 /*
  * Samsung S5K3J1 front camera sensor (10 MP, 4-lane MIPI CSI-2).
  *
- * This is the first, minimal V4L2 subdev for the S10e front camera: it
- * powers the sensor, checks the chip ID, and exposes the default RAW10 mode
- * as a source pad.  Stream enable is a no-op until the FIMC-IS/CSIS receiver
- * side exists; the sensor register settings will be added with that stack.
+ * This is the mainline-shaped V4L2 subdev for the S10e front camera: it
+ * powers the sensor, checks the chip ID, loads the vendor Global and
+ * 3648x2736@30 setfiles, and exposes the default RAW10 mode as a source pad.
+ * The CSIS receiver side is brought up separately.
  */
 
 #include <linux/clk.h>
@@ -20,6 +20,8 @@
 #include <media/v4l2-async.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-subdev.h>
+
+#include "s5k3j1-setA.h"
 
 #define S5K3J1_REG_CHIP_ID	0x0002
 #define S5K3J1_CHIP_ID		0xa101
@@ -48,6 +50,8 @@ struct s5k3j1 {
 	struct gpio_desc *reset;
 	struct regulator_bulk_data supplies[S5K3J1_NUM_SUPPLIES];
 	bool powered;
+	bool tables_loaded;
+	bool streaming;
 	u16 chip_id;
 };
 
@@ -75,6 +79,121 @@ static int s5k3j1_read(struct s5k3j1 *sensor, u16 reg, u8 *buf, int len)
 	if (ret < 0)
 		return ret;
 	return ret == ARRAY_SIZE(msgs) ? 0 : -EIO;
+}
+
+static int s5k3j1_write8(struct s5k3j1 *sensor, u16 reg, u8 val)
+{
+	u8 buf[3] = { reg >> 8, reg & 0xff, val };
+	struct i2c_msg msg = {
+		.addr = sensor->client->addr,
+		.flags = 0,
+		.len = sizeof(buf),
+		.buf = buf,
+	};
+	int ret;
+
+	ret = i2c_transfer(sensor->client->adapter, &msg, 1);
+	if (ret < 0)
+		return ret;
+	return ret == 1 ? 0 : -EIO;
+}
+
+static int s5k3j1_write16(struct s5k3j1 *sensor, u16 reg, u16 val)
+{
+	u8 buf[4] = { reg >> 8, reg & 0xff, val >> 8, val & 0xff };
+	struct i2c_msg msg = {
+		.addr = sensor->client->addr,
+		.flags = 0,
+		.len = sizeof(buf),
+		.buf = buf,
+	};
+	int ret;
+
+	ret = i2c_transfer(sensor->client->adapter, &msg, 1);
+	if (ret < 0)
+		return ret;
+	return ret == 1 ? 0 : -EIO;
+}
+
+static int s5k3j1_write_burst(struct s5k3j1 *sensor, u16 reg,
+			      const u32 *records, int count)
+{
+	int i, ret;
+
+	/*
+	 * The vendor writes the whole patch as one long I2C transfer.  The
+	 * mainline hsi2c controller stalls on that 400-byte TX against this
+	 * sensor, so issue the command words individually instead; the
+	 * sensor's 0x6F12 command port accepts them sequentially.
+	 */
+	for (i = 0; i < count; i++) {
+		u16 val = records[i * 3 + 1] & 0xffff;
+
+		ret = s5k3j1_write16(sensor, reg, val);
+		if (ret)
+			return ret;
+		if ((i & 0x1f) == 0x1f)
+			usleep_range(1000, 1000);
+	}
+
+	return 0;
+}
+
+static int s5k3j1_write_table(struct s5k3j1 *sensor, const u32 *regs,
+			      u32 size)
+{
+	u32 i = 0;
+	int ret = 0;
+
+	while (i + 2 < size) {
+		u32 addr = regs[i];
+		u32 data = regs[i + 1];
+		u32 byte = regs[i + 2];
+
+		if (addr == I2C_MODE_BURST_ADDR) {
+			int count = 0;
+
+			while (i + 3 + count * 3 + 2 < size &&
+			       regs[i + 3 + count * 3] == I2C_MODE_BURST_DATA)
+				count++;
+			if (!count) {
+				i += 3;
+				continue;
+			}
+
+			ret = s5k3j1_write_burst(sensor, data & 0xffff,
+						 &regs[i + 3], count);
+			if (ret) {
+				dev_err(sensor->dev,
+					"burst 0x%04x count %d failed: %d\n",
+					data & 0xffff, count, ret);
+				return ret;
+			}
+			i += 3 + count * 3;
+			continue;
+		}
+
+		if (addr == I2C_MODE_DELAY) {
+			if (data)
+				usleep_range(data, data);
+			i += 3;
+			continue;
+		}
+
+		if (byte == 0x1)
+			ret = s5k3j1_write8(sensor, addr, data);
+		else if (byte == 0x2)
+			ret = s5k3j1_write16(sensor, addr, data);
+		if (ret) {
+			dev_err(sensor->dev,
+				"write fail at %u: addr 0x%04x data 0x%04x byte %u: %d\n",
+				i, addr, data, byte, ret);
+			return ret;
+		}
+		i += 3;
+	}
+
+	return 0;
 }
 
 static int s5k3j1_power_on(struct s5k3j1 *sensor)
@@ -110,6 +229,12 @@ static void s5k3j1_power_off(struct s5k3j1 *sensor)
 	if (!sensor->powered)
 		return;
 
+	if (sensor->streaming) {
+		s5k3j1_write8(sensor, 0x0100, 0x00);
+		sensor->streaming = false;
+	}
+	sensor->tables_loaded = false;
+
 	gpiod_set_value_cansleep(sensor->reset, 0);
 	if (sensor->mclk)
 		clk_disable_unprepare(sensor->mclk);
@@ -133,6 +258,78 @@ static int s5k3j1_read_id(struct s5k3j1 *sensor)
 	return 0;
 }
 
+static int s5k3j1_start_stream(struct s5k3j1 *sensor)
+{
+	int ret;
+
+	ret = s5k3j1_power_on(sensor);
+	if (ret)
+		return ret;
+
+	if (!sensor->tables_loaded) {
+		ret = s5k3j1_write_table(sensor,
+					 sensor_3j1_setfile_A_Global,
+					 ARRAY_SIZE(sensor_3j1_setfile_A_Global));
+		if (ret)
+			return ret;
+		sensor->tables_loaded = true;
+	}
+
+	ret = s5k3j1_write_table(sensor,
+				 sensor_3j1_setfile_A_3648x2736_30fps,
+				 ARRAY_SIZE(sensor_3j1_setfile_A_3648x2736_30fps));
+	if (ret)
+		return ret;
+
+	/* Full-resolution crop/output on the 3976x2736 array. */
+	ret = s5k3j1_write16(sensor, 0x6028, 0x2000);
+	if (!ret)
+		ret = s5k3j1_write16(sensor, 0x0344, 164);
+	if (!ret)
+		ret = s5k3j1_write16(sensor, 0x0346, 0);
+	if (!ret)
+		ret = s5k3j1_write16(sensor, 0x0348, 3811);
+	if (!ret)
+		ret = s5k3j1_write16(sensor, 0x034A, 2735);
+	if (!ret)
+		ret = s5k3j1_write16(sensor, 0x034C, S5K3J1_DEFAULT_WIDTH);
+	if (!ret)
+		ret = s5k3j1_write16(sensor, 0x034E, S5K3J1_DEFAULT_HEIGHT);
+	if (!ret)
+		ret = s5k3j1_write16(sensor, 0x0400, 0x0000);
+	if (!ret)
+		ret = s5k3j1_write16(sensor, 0x0404, 0x0010);
+	if (ret)
+		return ret;
+
+	/* Release group hold, dual-sync master, then sensor stream on. */
+	ret = s5k3j1_write8(sensor, 0x0104, 0x00);
+	if (ret)
+		return ret;
+	msleep(8);
+	ret = s5k3j1_write16(sensor, 0x0A70, 0x0001);
+	if (!ret)
+		ret = s5k3j1_write16(sensor, 0x0A72, 0x0100);
+	if (!ret)
+		ret = s5k3j1_write8(sensor, 0x0100, 0x01);
+	if (!ret)
+		ret = s5k3j1_write8(sensor, 0x021E, 0x00);
+	if (ret)
+		return ret;
+
+	sensor->streaming = true;
+	return 0;
+}
+
+static void s5k3j1_stop_stream(struct s5k3j1 *sensor)
+{
+	if (!sensor->streaming)
+		return;
+
+	s5k3j1_write8(sensor, 0x0100, 0x00);
+	sensor->streaming = false;
+}
+
 /* ------------------------------------------------------------------ */
 /* V4L2 subdev                                                         */
 /* ------------------------------------------------------------------ */
@@ -154,12 +351,17 @@ static int s5k3j1_s_power(struct v4l2_subdev *sd, int on)
 
 static int s5k3j1_s_stream(struct v4l2_subdev *sd, int enable)
 {
-	/*
-	 * No sensor mode registers yet: the FIMC-IS/CSIS side that consumes
-	 * the MIPI stream is not in mainline.  Keep the power state in sync
-	 * so the rest of the pipeline can be built on top.
-	 */
-	return s5k3j1_s_power(sd, enable);
+	struct s5k3j1 *sensor = to_s5k3j1(sd);
+	int ret = 0;
+
+	mutex_lock(&sensor->lock);
+	if (enable)
+		ret = s5k3j1_start_stream(sensor);
+	else
+		s5k3j1_stop_stream(sensor);
+	mutex_unlock(&sensor->lock);
+
+	return ret;
 }
 
 static int s5k3j1_enum_mbus_code(struct v4l2_subdev *sd,
@@ -306,9 +508,42 @@ static ssize_t power_state_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(power_state);
 
+static ssize_t stream_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct s5k3j1 *sensor = to_s5k3j1(sd);
+
+	return sysfs_emit(buf, "%d\n", sensor->streaming);
+}
+
+static ssize_t stream_store(struct device *dev, struct device_attribute *attr,
+			    const char *buf, size_t count)
+{
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct s5k3j1 *sensor = to_s5k3j1(sd);
+	bool on;
+	int ret;
+
+	ret = kstrtobool(buf, &on);
+	if (ret)
+		return ret;
+
+	mutex_lock(&sensor->lock);
+	if (on)
+		ret = s5k3j1_start_stream(sensor);
+	else
+		s5k3j1_stop_stream(sensor);
+	mutex_unlock(&sensor->lock);
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(stream);
+
 static struct attribute *s5k3j1_attrs[] = {
 	&dev_attr_chip_id.attr,
 	&dev_attr_power_state.attr,
+	&dev_attr_stream.attr,
 	NULL,
 };
 
