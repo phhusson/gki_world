@@ -154,6 +154,61 @@ make -C .bootloader/linux-exynos9820 ARCH=arm64 \
 
 The board boot hook (`harness/overlay/etc/gkiw/boot.sh`) loads the module.
 
+## TEEgris secure-camera bring-up
+
+The TEEgris normal-world driver (`drivers/misc/tzdev`, Trustonic) is now
+ported to this 7.2 tree and works.  The port lives in
+`device/samsung/beyond0lte/linux/tzdev-mainline-port.patch`; it applies
+on top of the vendor `drivers/misc/tzdev` copied into the kernel tree.
+The main fixes:
+
+- 7.2 API drift: `crypto/sha1.h`, single-argument `class_create`,
+  `timespec64`/`ktime_get_real_ts64`, `vm_flags_set/clear`,
+  `get_user_pages_remote`, `vfs_getattr`, `sched_set_fifo`, the removed
+  `CPU_*_FROZEN` states, and the `asm/segment.h` include.
+- Build as one composite object (`tzdev_core.o`) so it works built-in or
+  as a module; the per-file `module_init`/`early_initcall` are folded into
+  `init_tzdev()`.
+- `check_version` is a hard gate, not advisory.  The Secure OS accepts a
+  Linux version in the 4.9..4.14.1 range and exactly driver code 3.0.0;
+  reporting `LINUX_VERSION_CODE` (7.2) makes every later call fail.  The
+  driver reports 4.14.0 (`TZDEV_COMPAT_LINUX_VERSION`) because the code
+  implements that ABI.
+- The Secure OS associates the aux channel (`CONNECT_AUX`) with the
+  calling CPU and `CONNECT` reads the aux page of the *current* CPU.
+  The init sequence and every `CONNECT` are pinned to CPU 0; without
+  this the kthread that opens the TEE socket runs on another CPU and
+  `CONNECT` returns -1.
+- The aux and IW pages are allocated zeroed, and the aux page is cleaned
+  before `CONNECT`.
+- `TZIO_FD` errors (`ERR_PTR`) are handled instead of being stored as a
+  valid `iw_channel`.
+- The DT node is needed to map the inter-world interrupts:
+
+  ```dts
+  tee {
+          compatible = "samsung,teegris";
+          interrupts = <GIC_SPI 468 IRQ_TYPE_LEVEL_HIGH>,
+                       <GIC_SPI 469 IRQ_TYPE_LEVEL_HIGH>;
+  };
+  ```
+
+  The vendor's config uses Linux IRQs 500/501, i.e. SPI 468/469.
+
+With this, `tzdev` completes its init sequence: `check_version`, the
+service channel, `SYSCONF`, `SCHEDULE`, the socket-events and socket
+channels, the IWI interrupt, and the umem device.  Userspace gets
+`/dev/tzdev`, `/dev/tziwsock` and `/dev/tziwshmem`; `/proc/interrupts`
+shows `tzdev_iwi_event` on GIC 500.
+
+The next piece is no longer kernel-side: the camera TA/RTA.  The
+GlobalPlatform client (`libteecl`) talks to `/dev/tziwsock`, the camera
+TA/RTA (`/vendor/tee/*`, `fimc_is_rta.bin`) builds the secure SMMU page
+table, and the vendor FIMC-IS pipeline drives it.  The plan is to
+reimplement the minimal TEE socket + TEEC message layer (rather than run
+the bionic vendor daemons) and then reverse the camera TA/RTA buffer
+mapping command.
+
 ## Vendor references
 
 - `fimc-is2/sensor/csi2/fimc-is-hw-csi-v5_2.{c,h}`: CSIS v5.2 registers,

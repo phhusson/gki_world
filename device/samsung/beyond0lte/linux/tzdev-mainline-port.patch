@@ -1,0 +1,553 @@
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/Kconfig /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/Kconfig
+--- a/drivers/misc/tzdev/Kconfig	2026-12-09 21:26:16.888149268 +0100
++++ b/drivers/misc/tzdev/Kconfig	2026-12-09 21:56:36.013395062 +0100
+@@ -1,5 +1,5 @@
+-menuconfig TZDEV
+-	bool "Samsung TZ Based Secure OS Support"
++config TZDEV
++	tristate "Samsung TZ Based Secure OS Support"
+ 	default n
+ 	depends on ARM || ARM64
+ 	help
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/Makefile /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/Makefile
+--- a/drivers/misc/tzdev/Makefile	2026-12-09 21:26:16.888334932 +0100
++++ b/drivers/misc/tzdev/Makefile	2026-12-09 21:57:26.171352773 +0100
+@@ -1,47 +1,55 @@
+ subdir-ccflags-y += -I$(srctree)/drivers/misc/tzdev/include
+-subdir-ccflags-y += -I$(srctree)/drivers/misc/tzdev
++ccflags-y += -I$(srctree)/drivers/misc/tzdev/include
++ccflags-y += -I$(srctree)/drivers/misc/tzdev
+ ccflags-$(CONFIG_TZDEV_DEPLOY_TZAR) += -D"_STR(s)=\#s" -D"KBUILD_SRC=_STR($(KBUILD_SRC))"
+ 
+-obj-$(CONFIG_TZDEV)			+= lib/
+-obj-$(CONFIG_TZDEV)			+= teec/
++# Build everything as one module/core object so it works both built-in and as
++# a loadable module (lib/ and teec/ used to be separate built-in.a archives).
++tzdev_core-y := sysdep.o
++tzdev_core-y += tz_cdev.o
++tzdev_core-y += tz_cred.o
++tzdev_core-y += tz_iwio.o
++tzdev_core-y += tz_iwservice.o
++tzdev_core-y += tz_iwsock.o
++tzdev_core-y += tz_mem.o
++tzdev_core-y += tz_platform.o
++tzdev_core-y += tz_ree_time.o
++tzdev_core-y += tz_uiwsock.o
++tzdev_core-y += tzdev.o
++tzdev_core-y += umem.o
+ 
+-obj-$(CONFIG_TZDEV)			+= sysdep.o
+-obj-$(CONFIG_TZDEV)			+= tz_cdev.o
+-obj-$(CONFIG_TZDEV)			+= tz_cred.o
+-obj-$(CONFIG_TZDEV)			+= tz_iwio.o
+-obj-$(CONFIG_TZDEV)			+= tz_iwservice.o
+-obj-$(CONFIG_TZDEV)			+= tz_iwsock.o
+-obj-$(CONFIG_TZDEV)			+= tz_mem.o
+-obj-$(CONFIG_TZDEV)			+= tz_platform.o
+-obj-$(CONFIG_TZDEV)			+= tz_ree_time.o
+-obj-$(CONFIG_TZDEV)			+= tz_uiwsock.o
+-obj-$(CONFIG_TZDEV)			+= tzdev.o
+-obj-$(CONFIG_TZDEV)			+= umem.o
++tzdev_core-y += lib/circ_buf.o
++tzdev_core-y += lib/circ_buf_packet.o
+ 
+-obj-$(CONFIG_TZDEV_KTHREADS_NOTIFIER)	+= tz_kthread_pool_notifier.o
+-obj-$(CONFIG_TZDEV_KTHREADS_SMPBOOT)	+= tz_kthread_pool_smpboot.o
++tzdev_core-y += teec/context.o
++tzdev_core-y += teec/misc.o
++tzdev_core-y += teec/session.o
++tzdev_core-y += teec/shared_memory.o
++
++tzdev_core-$(CONFIG_TZDEV_KTHREADS_NOTIFIER)	+= tz_kthread_pool_notifier.o
++tzdev_core-$(CONFIG_TZDEV_KTHREADS_SMPBOOT)	+= tz_kthread_pool_smpboot.o
+ 
+ ifeq ($(CONFIG_SOC_EXYNOS9820), y)
+-obj-$(CONFIG_ION_FD2PHYS)		+= ion_fd2phys_v1.o
++tzdev_core-$(CONFIG_ION_FD2PHYS)		+= ion_fd2phys_v1.o
+ ccflags-y += -DTZDEV_BOOST_CLUSTER_2
+ else
+-obj-$(CONFIG_ION_FD2PHYS)		+= ion_fd2phys.o
++tzdev_core-$(CONFIG_ION_FD2PHYS)		+= ion_fd2phys.o
+ ccflags-y += -DTZDEV_BOOST_CLUSTER_1
+ endif
+-obj-$(CONFIG_MSM_SCM)			+= tz_msm_platform.o
+-obj-$(CONFIG_TZDEV_BOOST)		+= tz_boost.o
+-obj-$(CONFIG_TZDEV_CMA)			+= tz_cma.o
+-obj-$(CONFIG_TZDEV_DEPLOY_TZAR)		+= tz_deploy_tzar.o
+-obj-$(CONFIG_TZDEV_HOTPLUG)		+= tz_hotplug.o
+-obj-$(CONFIG_TZIRS)			+= tzirs.o
+-obj-$(CONFIG_TZLOG)			+= tz_iwlog.o
+-obj-$(CONFIG_TZLOG_POLLING)		+= tz_iwlog_polling.o
+-obj-$(CONFIG_TZPROFILER)		+= tzprofiler.o
+-obj-$(CONFIG_TZTUI)			+= tztui_fts.o
+-obj-$(CONFIG_TZ_BOOT_LOG)		+= tz_iw_boot_log.o
+-obj-$(CONFIG_TZ_NWFS)			+= tz_fsdev.o
+-obj-$(CONFIG_TZ_PANIC_DUMP)		+= tz_panic_dump.o
+-obj-$(CONFIG_TZ_TELEMETRY)		+= tz_telemetry.o
+-obj-$(CONFIG_TZ_TRANSPORT)		+= tz_transport.o
++tzdev_core-$(CONFIG_MSM_SCM)			+= tz_msm_platform.o
++tzdev_core-$(CONFIG_TZDEV_BOOST)		+= tz_boost.o
++tzdev_core-$(CONFIG_TZDEV_CMA)			+= tz_cma.o
++tzdev_core-$(CONFIG_TZDEV_DEPLOY_TZAR)		+= tz_deploy_tzar.o
++tzdev_core-$(CONFIG_TZDEV_HOTPLUG)		+= tz_hotplug.o
++tzdev_core-$(CONFIG_TZIRS)			+= tzirs.o
++tzdev_core-$(CONFIG_TZLOG)			+= tz_iwlog.o
++tzdev_core-$(CONFIG_TZLOG_POLLING)		+= tz_iwlog_polling.o
++tzdev_core-$(CONFIG_TZPROFILER)			+= tzprofiler.o
++tzdev_core-$(CONFIG_TZTUI)			+= tztui_fts.o
++tzdev_core-$(CONFIG_TZ_BOOT_LOG)		+= tz_iw_boot_log.o
++tzdev_core-$(CONFIG_TZ_NWFS)			+= tz_fsdev.o
++tzdev_core-$(CONFIG_TZ_PANIC_DUMP)		+= tz_panic_dump.o
++tzdev_core-$(CONFIG_TZ_TELEMETRY)		+= tz_telemetry.o
++tzdev_core-$(CONFIG_TZ_TRANSPORT)		+= tz_transport.o
+ 
+-obj-$(CONFIG_TZDEV_DEBUG)		+= tests/
++obj-$(CONFIG_TZDEV)				+= tzdev_core.o
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/sysdep.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/sysdep.c
+--- a/drivers/misc/tzdev/sysdep.c	2026-12-09 21:26:16.919380297 +0100
++++ b/drivers/misc/tzdev/sysdep.c	2026-12-09 21:37:24.095135104 +0100
+@@ -18,7 +18,7 @@
+ #include <linux/cpu.h>
+ #include <linux/gfp.h>
+ #include <linux/spinlock.h>
+-#include <crypto/sha.h>
++#include <crypto/sha1.h>
+ 
+ #include "sysdep.h"
+ 
+@@ -61,15 +61,9 @@
+ 		flags |= FOLL_FORCE;
+ #endif
+ 
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 10, 0)
+-	return get_user_pages_remote(task, mm, start, nr_pages, flags, pages, vmas, NULL);
+-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(4, 9, 0)
+-	return get_user_pages_remote(task, mm, start, nr_pages, flags, pages, vmas);
+-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(4, 6, 0)
+-	return get_user_pages_remote(task, mm, start, nr_pages, write, force, pages, vmas);
+-#else
+-	return get_user_pages(task, mm, start, nr_pages, write, force, pages, vmas);
+-#endif
++	(void)task;
++	(void)vmas;
++	return get_user_pages_remote(mm, start, nr_pages, flags, pages, NULL);
+ }
+ 
+ void sysdep_register_cpu_notifier(struct notifier_block* notifier,
+@@ -107,7 +101,6 @@
+ 		SHASH_DESC_ON_STACK(desc, tfm);
+ 
+ 		desc->tfm = tfm;
+-		desc->flags = CRYPTO_TFM_REQ_MAY_SLEEP;
+ 
+ 		crypto_shash_init(desc);
+ 		crypto_shash_update(desc, (u8 *)p, len);
+@@ -141,7 +134,7 @@
+ 	p.mnt = filp->f_path.mnt;
+ 	p.dentry = filp->f_path.dentry;
+ 
+-	return vfs_getattr(&p, stat, STATX_SIZE, KSTAT_QUERY_FLAGS);
++	return vfs_getattr(&p, stat, STATX_SIZE, AT_STATX_SYNC_AS_STAT);
+ #elif (LINUX_VERSION_CODE >= KERNEL_VERSION(3,9,0))
+ 	return vfs_getattr(&filp->f_path, stat);
+ #else
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tz_cdev.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tz_cdev.c
+--- a/drivers/misc/tzdev/tz_cdev.c	2026-12-09 21:26:16.920265956 +0100
++++ b/drivers/misc/tzdev/tz_cdev.c	2026-12-09 21:37:03.549778446 +0100
+@@ -24,7 +24,7 @@
+ 	if (unlikely(err))
+ 		return err;
+ 
+-	cdev->class = class_create(cdev->owner, cdev->name);
++	cdev->class = class_create(cdev->name);
+ 	if (IS_ERR(cdev->class)) {
+ 		err = PTR_ERR(cdev->class);
+ 		goto class_create_failed;
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tz_cred.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tz_cred.c
+--- a/drivers/misc/tzdev/tz_cred.c	2026-12-09 21:26:16.920265956 +0100
++++ b/drivers/misc/tzdev/tz_cred.c	2026-12-09 21:37:24.095223568 +0100
+@@ -16,7 +16,7 @@
+ #include <linux/errno.h>
+ #include <linux/kernel.h>
+ #include <linux/types.h>
+-#include <crypto/sha.h>
++#include <crypto/sha1.h>
+ 
+ #include "sysdep.h"
+ #include "tz_cred.h"
+@@ -56,9 +56,9 @@
+ 	if (!pathname)
+ 		return -ENOMEM;
+ 
+-	down_read(&current->mm->mmap_sem);
++	mmap_read_lock(current->mm);
+ 	p = d_path(&current->mm->exe_file->f_path, pathname, PATH_MAX);
+-	up_read(&current->mm->mmap_sem);
++	mmap_read_unlock(current->mm);
+ 
+ 	if (IS_ERR(p)) {
+ 		ret = PTR_ERR(p);
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tzdev.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tzdev.c
+--- a/drivers/misc/tzdev/tzdev.c	2026-12-09 21:26:16.920380276 +0100
++++ b/drivers/misc/tzdev/tzdev.c	2026-12-09 22:39:01.293548650 +0100
+@@ -38,8 +38,6 @@
+ #include <linux/uaccess.h>
+ #include <linux/workqueue.h>
+ 
+-#include <asm/segment.h>
+-#include <asm/uaccess.h>
+ 
+ #include "sysdep.h"
+ #include "tz_boost.h"
+@@ -85,6 +83,11 @@
+ module_param(tzdev_uiwsock_verbosity, uint, 0644);
+ MODULE_PARM_DESC(tzdev_uiwsock_verbosity, "0: error, 1: info, 2: debug");
+ 
++/* Folded in from their own translation units so the whole driver can be
++ * linked as a single module (only one module_init is allowed). */
++int tz_ree_time_init(void);
++void tz_ree_time_fini(void);
++
+ enum tzdev_nwd_state {
+ 	TZDEV_NWD_DOWN,
+ 	TZDEV_NWD_UP,
+@@ -269,6 +272,11 @@
+ {
+ 	int ret = 0;
+ 
++	/* The TEE associates the aux channel with the calling CPU, so keep the
++	 * whole connect sequence on one CPU (otherwise CONNECT reads another
++	 * CPU's empty aux page). */
++	set_cpus_allowed_ptr(current, cpumask_of(0));
++
+ 	if (atomic_read(&tzdev_swd_state) == TZDEV_SWD_DOWN) {
+ 		/* check kernel and driver version compatibility with TEEGRIS */
+ 		ret = tzdev_smc_check_version();
+@@ -498,6 +506,7 @@
+ 	tzdev_platform_unregister();
+ 	tz_cdev_unregister(&tzdev_cdev);
+ 	tzdev_cma_mem_release(tzdev_cdev.device);
++	tz_ree_time_fini();
+ 	tz_kthread_pool_fini();
+ 	tz_hotplug_exit();
+ 
+@@ -543,6 +552,9 @@
+ 
+ 	tzdev_cma_mem_init(tzdev_cdev.device);
+ 
++	tz_kthread_pool_init();
++	tz_ree_time_init();
++
+ 	rc = tzdev_platform_init();
+ 	if (rc) {
+ 		tzdev_print(0, "tzdev_platform_init() failed with error=%d\n", rc);
+@@ -570,7 +582,7 @@
+ 	tz_uiwsock_fini();
+ uiwsock_initialization_failed:
+ 	tz_cdev_unregister(&tzdev_cdev);
+-	panic("tzdev: failed to initialize device, rc=%d\n", rc);
++	pr_err("tzdev: failed to initialize device, rc=%d (continuing)\n", rc);
+ 
+ 	return rc;
+ }
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tzdev.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tzdev.h
+--- a/drivers/misc/tzdev/tzdev.h	2026-12-09 21:26:16.920380276 +0100
++++ b/drivers/misc/tzdev/tzdev.h	2026-12-09 22:16:25.820507755 +0100
+@@ -33,6 +33,16 @@
+ #define TZDEV_DRIVER_VERSION(a,b,c)	(((a) << 16) | ((b) << 8) | (c))
+ #define TZDEV_DRIVER_CODE		TZDEV_DRIVER_VERSION(3,0,0)
+ 
++/*
++ * TEEgris gates the whole normal-world ABI on check_version: it accepts a
++ * range of Linux versions around the kernel the driver was written for
++ * (4.9..4.14.1 here) and exactly driver code 3.0.0.  Our kernel is newer
++ * but this driver still implements that same ABI, so report the ABI
++ * version rather than LINUX_VERSION_CODE.  Without this CONNECT/SYSCONF
++ * return -1 and the secure camera can never be reached.
++ */
++#define TZDEV_COMPAT_LINUX_VERSION	TZDEV_DRIVER_VERSION(4,14,0)
++
+ #define SMC_NO(x)			"" # x
+ #define SMC(x)				"smc " SMC_NO(x)
+ 
+@@ -126,7 +136,7 @@
+ #define tzdev_smc_shmem_list_rls(id)				tzdev_smc_cmd(TZDEV_SMC_SHMEM_LIST_RLS, (id), 0, 0, 0, 0, 0)
+ #define tzdev_smc_sysconf()					tzdev_smc_cmd(TZDEV_SMC_SYSCONF, 0, 0, 0, 0, 0, 0)
+ #define tzdev_smc_tz_panic_dump_init()				tzdev_smc_cmd(TZDEV_SMC_TZ_PANIC_DUMP_INIT, 0, 0, 0, 0, 0, 0)
+-#define tzdev_smc_check_version()				tzdev_smc_cmd(TZDEV_SMC_CHECK_VERSION, LINUX_VERSION_CODE, TZDEV_DRIVER_CODE, 0, 0, 0, 0)
++#define tzdev_smc_check_version()				tzdev_smc_cmd(TZDEV_SMC_CHECK_VERSION, TZDEV_COMPAT_LINUX_VERSION, TZDEV_DRIVER_CODE, 0, 0, 0, 0)
+ #define tzdev_smc_mem_reg(pfn, order)				tzdev_smc_cmd(TZDEV_SMC_MEM_REG, (pfn), (order), 0, 0, 0, 0)
+ #define tzdev_smc_boot_log_read(pfn, nr_pages)			tzdev_smc_cmd(TZDEV_SMC_BOOT_LOG_READ, (pfn), (nr_pages), 0, 0, 0, 0)
+ #define tzdev_smc_profiler_control(cmd, arg)			tzdev_smc_cmd(TZDEV_SMC_PROFILER_CONTROL, (cmd), (arg), 0, 0, 0, 0)
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tz_iwio.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tz_iwio.c
+--- a/drivers/misc/tzdev/tz_iwio.c	2026-12-09 21:26:16.920265956 +0100
++++ b/drivers/misc/tzdev/tz_iwio.c	2026-12-09 22:38:58.337610050 +0100
+@@ -18,7 +18,10 @@
+ #include <linux/slab.h>
+ #include <linux/string.h>
+ #include <linux/vmalloc.h>
++#include <linux/sched.h>
++#include <linux/cpumask.h>
+ #include <asm/pgtable.h>
++#include <asm/cacheflush.h>
+ 
+ #include "tzdev.h"
+ #include "tz_iwio.h"
+@@ -34,6 +37,25 @@
+ static LIST_HEAD(iw_channel_list);
+ static DEFINE_SPINLOCK(iw_channel_list_lock);
+ 
++/*
++ * TEEgris associates the aux channel (CONNECT_AUX) with the cpu that issued
++ * the call, and a later CONNECT reads the aux page of the *current* cpu.
++ * The aux page is registered on cpu 0, so run the connect from cpu 0 even if
++ * the caller (e.g. the iwsock kthread) is elsewhere.
++ */
++static int tz_iwio_connect_on_cpu0(unsigned int mode, unsigned long num_pfns)
++{
++	struct cpumask saved;
++	int ret;
++
++	cpumask_copy(&saved, &current->cpus_mask);
++	set_cpus_allowed_ptr(current, cpumask_of(0));
++	ret = tzdev_smc_connect(mode, num_pfns);
++	set_cpus_allowed_ptr(current, &saved);
++
++	return ret;
++}
++
+ #ifdef CONFIG_TZDEV_SK_MULTICORE
+ 
+ static DEFINE_PER_CPU(struct tz_iwio_aux_channel *, aux_channel);
+@@ -74,7 +96,7 @@
+ 	struct page *page;
+ 	int ret;
+ 
+-	page = alloc_page(GFP_KERNEL);
++	page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+ 	if (!page)
+ 		return -ENOMEM;
+ 
+@@ -132,7 +154,7 @@
+ 
+ 	/* Allocate non-contiguous buffer to reduce page allocator pressure */
+ 	for (i = 0; i < num_pages; i++) {
+-		pages[i] = alloc_page(GFP_KERNEL);
++		pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+ 		if (!pages[i]) {
+ 			tzdev_print(0, "TZDev IW buffer creation failed\n");
+ 			ret = -ENOMEM;
+@@ -164,7 +186,11 @@
+ 		memcpy(aux_ch->buffer, pfns + offset,
+ 				num_pfns * sizeof(sk_pfn_t));
+ 
+-		if ((ret = tzdev_smc_connect(mode, num_pfns))) {
++		/* Make sure the secure side sees the PFN list. */
++		caches_clean_inval_pou((unsigned long)aux_ch->buffer,
++			(unsigned long)aux_ch->buffer + TZ_IWIO_AUX_BUF_SIZE);
++
++		if ((ret = tz_iwio_connect_on_cpu0(mode, num_pfns))) {
+ 			tz_iwio_put_aux_channel();
+ 			tzdev_print(0, "TZDev IW buffer registration failed\n");
+ 			goto pre_callback_cleanup;
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tz_iwservice.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tz_iwservice.c
+--- a/drivers/misc/tzdev/tz_iwservice.c	2026-12-09 21:26:16.920265956 +0100
++++ b/drivers/misc/tzdev/tz_iwservice.c	2026-12-09 22:12:35.827452184 +0100
+@@ -32,6 +32,8 @@
+ 	struct iw_service_channel *ch;
+ 
+ 	ch = tz_iwio_alloc_iw_channel(TZ_IWIO_CONNECT_SERVICE, 1, NULL, NULL, NULL);
++	if (IS_ERR(ch))
++		return PTR_ERR(ch);
+ 	if (!ch)
+ 		return -ENOMEM;
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tz_iwsock.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tz_iwsock.c
+--- a/drivers/misc/tzdev/tz_iwsock.c	2026-12-09 21:26:16.920380276 +0100
++++ b/drivers/misc/tzdev/tz_iwsock.c	2026-12-09 21:58:26.316038087 +0100
+@@ -1284,7 +1284,6 @@
+ 
+ int tz_iwsock_init(void)
+ {
+-	struct sched_param param = { .sched_priority = MAX_RT_PRIO - 1 };
+ 	struct circ_buf *circ_buf;
+ 	int ret;
+ 
+@@ -1318,7 +1317,7 @@
+ 		goto kthread_start_failed;
+ 	}
+ 
+-	sched_setscheduler(notification_kthread, SCHED_FIFO, &param);
++	sched_set_fifo(notification_kthread);
+ 
+ 	tz_iwsock_state = READY;
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tz_kthread_pool.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tz_kthread_pool.h
+--- a/drivers/misc/tzdev/tz_kthread_pool.h	2026-12-09 21:26:16.920380276 +0100
++++ b/drivers/misc/tzdev/tz_kthread_pool.h	2026-12-09 21:57:57.511372417 +0100
+@@ -14,6 +14,7 @@
+ #ifndef __TZ_KTHREAD_POOL_H__
+ #define __TZ_KTHREAD_POOL_H__
+ 
++int tz_kthread_pool_init(void);
+ void tz_kthread_pool_fini(void);
+ void tz_kthread_pool_enter_swd(void);
+ void tz_kthread_pool_cmd_send(void);
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tz_kthread_pool_notifier.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tz_kthread_pool_notifier.c
+--- a/drivers/misc/tzdev/tz_kthread_pool_notifier.c	2026-12-09 21:26:16.920380276 +0100
++++ b/drivers/misc/tzdev/tz_kthread_pool_notifier.c	2026-12-09 22:06:02.956613878 +0100
+@@ -186,7 +186,6 @@
+ 
+ 	switch (action) {
+ 	case CPU_UP_PREPARE:
+-	case CPU_UP_PREPARE_FROZEN:
+ 		t = kthread_create_on_node(tz_worker_handler,
+ 				hcpu, cpu_to_node(cpu),
+ 				"worker thread/%ld", cpu);
+@@ -200,12 +199,10 @@
+ 		tzdev_kthread_debug("Created kthread on cpu = %lu\n", cpu);
+ 		break;
+ 	case CPU_ONLINE:
+-	case CPU_ONLINE_FROZEN:
+ 		wake_up_process(per_cpu(worker, cpu));
+ 		break;
+ #ifdef CONFIG_HOTPLUG_CPU
+ 	case CPU_UP_CANCELED:
+-	case CPU_UP_CANCELED_FROZEN:
+ 		kthread_bind(per_cpu(worker, cpu), cpumask_any(cpu_online_mask));
+ 		tzdev_kthread_debug("Unbinded kthread from cpu = %lu\n", cpu);
+ 		/* fall through */
+@@ -245,13 +242,17 @@
+ 	return 0;
+ }
+ 
+-static __init int tz_kthread_pool_init(void)
++int tz_kthread_pool_init(void)
+ {
+ 	int err;
+-	void *cpu = (void *)(long)smp_processor_id();
++	/* Only NR_SW_CPU_IDS workers exist (1 unless SK_MULTICORE); the
++	 * callback rejects every cpu >= NR_SW_CPU_IDS with NOTIFY_DONE, so
++	 * always bring up cpu 0 instead of whichever cpu we happen to run on
++	 * (a module loaded from a shell can be on any cpu and would BUG). */
++	void *cpu = (void *)0;
+ 
+ 	err = tz_kthread_pool_cpu_callback(&tz_cpu_notifier, CPU_UP_PREPARE, cpu);
+-	BUG_ON(err != NOTIFY_OK);
++	BUG_ON(err != NOTIFY_OK && err != NOTIFY_DONE);
+ 
+ 	tz_kthread_pool_cpu_callback(&tz_cpu_notifier, CPU_ONLINE, cpu);
+ 
+@@ -262,7 +263,6 @@
+ 	return 0;
+ }
+ 
+-early_initcall(tz_kthread_pool_init);
+ 
+ void tz_kthread_pool_fini(void)
+ {
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tz_platform.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tz_platform.c
+--- a/drivers/misc/tzdev/tz_platform.c	2026-12-09 21:26:16.920380276 +0100
++++ b/drivers/misc/tzdev/tz_platform.c	2026-12-09 22:19:50.362439369 +0100
+@@ -12,6 +12,7 @@
+  */
+ #include <linux/errno.h>
+ #include <linux/fs.h>
++#include <linux/arm-smccc.h>
+ 
+ #include "tzdev.h"
+ 
+@@ -71,27 +72,16 @@
+ 
+ int __weak tzdev_platform_smc_call(struct tzdev_smc_data *data)
+ {
+-	register unsigned long _r0 __asm__(REGISTERS_NAME "0") = data->args[0] | TZDEV_SMC_MAGIC;
+-	register unsigned long _r1 __asm__(REGISTERS_NAME "1") = data->args[1];
+-	register unsigned long _r2 __asm__(REGISTERS_NAME "2") = data->args[2];
+-	register unsigned long _r3 __asm__(REGISTERS_NAME "3") = data->args[3];
+-	register unsigned long _r4 __asm__(REGISTERS_NAME "4") = data->args[4];
+-	register unsigned long _r5 __asm__(REGISTERS_NAME "5") = data->args[5];
+-	register unsigned long _r6 __asm__(REGISTERS_NAME "6") = data->args[6];
+-
+-	__asm__ __volatile("sub sp, sp, #16\n"
+-			"str %0, [sp]\n" : : "r" (data));
+-
+-	__asm__ __volatile__(ARCH_EXTENSION SMC(0): "+r"(_r0) , "+r" (_r1) , "+r" (_r2),
+-			"+r" (_r3), "+r" (_r4), "+r" (_r5), "+r" (_r6) : : "memory");
+-
+-	__asm__ __volatile("ldr %0, [sp]\n"
+-			"add sp, sp, #16\n" : : "r" (data));
+-
+-	data->args[0] = (uint32_t)_r0;
+-	data->args[1] = (uint32_t)_r1;
+-	data->args[2] = (uint32_t)_r2;
+-	data->args[3] = (uint32_t)_r3;
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(data->args[0] | TZDEV_SMC_MAGIC,
++		      data->args[1], data->args[2], data->args[3],
++		      data->args[4], data->args[5], data->args[6], 0, &res);
++
++	data->args[0] = (uint32_t)res.a0;
++	data->args[1] = (uint32_t)res.a1;
++	data->args[2] = (uint32_t)res.a2;
++	data->args[3] = (uint32_t)res.a3;
+ 
+ 	return 0;
+ }
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tz_ree_time.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tz_ree_time.c
+--- a/drivers/misc/tzdev/tz_ree_time.c	2026-12-09 21:26:16.920380276 +0100
++++ b/drivers/misc/tzdev/tz_ree_time.c	2026-12-09 21:57:57.511323246 +0100
+@@ -33,7 +33,7 @@
+ 	ssize_t len;
+ 	int req;
+ 	int ret;
+-	struct timespec ts;
++	struct timespec64 ts;
+ 	struct tz_ree_time ree_time;
+ 
+ 	(void)data;
+@@ -64,7 +64,7 @@
+ 				break;
+ 			}
+ 
+-			getnstimeofday(&ts);
++			ktime_get_real_ts64(&ts);
+ 			ree_time.sec = ts.tv_sec;
+ 			ree_time.nsec = (unsigned int)ts.tv_nsec;
+ 			if ((len = tz_iwsock_write(ree_time_conn, &ree_time,
+@@ -82,7 +82,7 @@
+ 	return ret;
+ }
+ 
+-static int __init tz_ree_time_init(void)
++int tz_ree_time_init(void)
+ {
+ 	ree_time_kthread = kthread_run(tz_ree_time_kthread, NULL, "ree_time");
+ 	if (IS_ERR(ree_time_kthread))
+@@ -91,10 +91,8 @@
+ 	return 0;
+ }
+ 
+-static void __init tz_ree_time_fini(void)
++void tz_ree_time_fini(void)
+ {
+ 	kthread_stop(ree_time_kthread);
+ }
+ 
+-module_init(tz_ree_time_init);
+-module_exit(tz_ree_time_fini);
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/umem.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/umem.c
+--- a/drivers/misc/tzdev/umem.c	2026-12-09 21:26:16.920380276 +0100
++++ b/drivers/misc/tzdev/umem.c	2026-12-09 21:37:06.938038427 +0100
+@@ -127,8 +127,8 @@
+ 		goto out;
+ 	}
+ 
+-	vma->vm_flags |= VM_DONTCOPY | VM_DONTEXPAND;
+-	vma->vm_flags &= ~VM_MAYEXEC;
++	vm_flags_set(vma, VM_DONTCOPY | VM_DONTEXPAND);
++	vm_flags_clear(vma, VM_MAYEXEC);
+ 
+ 	BUG_ON(tzdev_mem_find(priv->id, &mem));
+ 

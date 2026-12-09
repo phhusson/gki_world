@@ -1070,3 +1070,17 @@
 	panel_in: endpoint {
 	};
 };
+
+/*
+ * Trustonic TEEgris.  The secure OS is already resident under this boot; the
+ * tzdev driver binds by compatible and takes the two IWI (inter-world
+ * interrupt) lines that the secure world raises for normal-world service
+ * requests.  The numbers are the vendor's (SPI 468 and 469).
+ */
+/ {
+	tee {
+		compatible = "samsung,teegris";
+		interrupts = <GIC_SPI 468 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 469 IRQ_TYPE_LEVEL_HIGH>;
+	};
+};
