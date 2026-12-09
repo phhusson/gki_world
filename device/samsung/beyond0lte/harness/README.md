@@ -190,6 +190,12 @@ Bluetooth (BCM4375) is also up on the PERIC1 serial port (`serial1`,
 by `gkiw-bt uscan 8` scans over the HCI user channel; the legacy raw channel
 does not deliver command events on this kernel.
 
+The front camera (S5K3J1) is at a scaffold stage: its I2C bus (`/dev/i2c-4`),
+MCLK1 and reset (`cam-rst`) are up, and the separate S2MPB02 camera-PMIC bus is
+up as `/dev/i2c-5`, but the PMIC does not ACK (no mainline S2MPB02 driver, its
+pull-ups/rails are down).  The rails and 3J1 sequence are documented in
+[`../linux/README.md`](../linux/README.md#front-camera-probe-s5k3j1-scaffold-only).
+
 The S6E3FA7 panel/DSI path is also blocked.  The port's DECON/DSIM source is
 not hardware-tested; on this S10e the debug bring-up found: `samsung,pll-clock-
 frequency` is required in `&dsim0`; with `CONFIG_EXYNOS_IOMMU` off the DECON

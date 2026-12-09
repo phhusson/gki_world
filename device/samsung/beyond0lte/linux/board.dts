@@ -257,6 +257,84 @@
 };
 
 /*
+ * Camera I2C: the front sensor (S5K3J1, address 0x10) answers on the PERIC1
+ * camera I2C block hsi2c3 at 0x10890000.  There is no mainline FIMC-IS/CSIS
+ * stack, so this only brings the bus and the sensor's clock/reset up for a
+ * sensor-ID probe.  The MCLK pin (gpc1-5) is muxed by the I2C node's pinctrl;
+ * the CIS clock itself is already gated on by the CMU driver.
+ */
+&soc {
+	usi10_i2c: usi@109200c0 {
+		compatible = "samsung,exynos9820-usi",
+			     "samsung,exynos850-usi";
+		reg = <0x109200c0 0x20>;
+		ranges;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI10_I2C_PCLK>,
+			 <&cmu_peric1 CLK_GOUT_PERIC1_USI10_I2C_IPCLK>;
+		clock-names = "pclk", "ipclk";
+		samsung,sysreg = <&sysreg_peric1 0x103c>;
+		samsung,mode = <USI_V2_I2C>;
+		samsung,clkreq-on;
+		status = "okay";
+
+		/* The camera PMIC bus (S2MPB02 at 0x59). */
+		hsi2c24: i2c@10920000 {
+			compatible = "samsung,exynos9820-hsi2c",
+				     "samsung,exynosautov9-hsi2c";
+			reg = <0x10920000 0xc0>;
+			interrupts = <GIC_SPI 422 IRQ_TYPE_LEVEL_HIGH>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI10_I2C_IPCLK>,
+				 <&cmu_peric1 CLK_GOUT_PERIC1_USI10_I2C_PCLK>;
+			clock-names = "hsi2c", "hsi2c_pclk";
+			pinctrl-0 = <&hsi2c24_bus>;
+			pinctrl-names = "default";
+			clock-frequency = <400000>;
+			status = "okay";
+		};
+	};
+
+	usi_i2c_cam3: usi@108900c0 {
+		compatible = "samsung,exynos9820-usi",
+			     "samsung,exynos850-usi";
+		reg = <0x108900c0 0x20>;
+		ranges;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		clocks = <&cmu_peric1 CLK_GOUT_PERIC1_I2C_CAM3_IPCLK>,
+			 <&cmu_peric1 CLK_GOUT_PERIC1_I2C_CAM3_PCLK>;
+		clock-names = "pclk", "ipclk";
+		samsung,sysreg = <&sysreg_peric1 0x1014>;
+		samsung,mode = <USI_V2_I2C>;
+		samsung,clkreq-on;
+		status = "okay";
+
+		hsi2c3: i2c@10890000 {
+			compatible = "samsung,exynos9820-hsi2c",
+				     "samsung,exynosautov9-hsi2c";
+			reg = <0x10890000 0xc0>;
+			interrupts = <GIC_SPI 413 IRQ_TYPE_LEVEL_HIGH>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			clocks = <&cmu_peric1 CLK_GOUT_PERIC1_I2C_CAM3_IPCLK>,
+				 <&cmu_peric1 CLK_GOUT_PERIC1_I2C_CAM3_PCLK>;
+			clock-names = "hsi2c", "hsi2c_pclk";
+			pinctrl-0 = <&hsi2c3_bus>, <&sensor_mclk1_fn>;
+			pinctrl-names = "default";
+			clock-frequency = <400000>;
+			status = "okay";
+		};
+	};
+};
+
+/*
  * USI1 is the SPI master the CS47L93 audio codec answers on, the vendor
  * spi_2.  The chip select is a GPIO (gpp0-7) so it stays asserted across
  * both the address and the data of a register access; the controller's own
@@ -570,6 +648,31 @@
 	};
 };
 
+&pinctrl_peric1 {
+	/* camera I2C hsi2c3, and the front sensor's MCLK1 */
+	hsi2c3_bus: hsi2c3-bus-pins {
+		samsung,pins = "gpc0-6", "gpc0-7";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	sensor_mclk1_fn: sensor-mclk1-fn-pins {
+		samsung,pins = "gpc1-5";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	/* camera PMIC I2C on hsi2c24 */
+	hsi2c24_bus: hsi2c24-bus-pins {
+		samsung,pins = "gpp6-0", "gpp6-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+};
+
 &acpm_ipc {
 	pmic-1 {
 		compatible = "samsung,s2mps19-pmic";
@@ -733,6 +836,22 @@
 		enable-active-high;
 		pinctrl-names = "default";
 		pinctrl-0 = <&motor_boost_en>;
+	};
+};
+
+/*
+ * The front sensor's reset line, exposed as an LED so userspace can pulse it
+ * without a camera driver: writing 0 asserts reset (active low), writing 1
+ * releases it.
+ */
+/ {
+	leds {
+		compatible = "gpio-leds";
+
+		cam_rst: cam-rst {
+			gpios = <&gpg2 5 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
 	};
 };
 

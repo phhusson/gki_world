@@ -282,6 +282,35 @@ takes the device down and uses `HCI_CHANNEL_USER` (`gkiw-bt down`, then
 `gkiw-bt uscan 8`).  The firmware is a vendor blob on the `vendor` partition;
 the initramfs carries a copy of it under `/lib/firmware/brcm/`.
 
+## Front camera probe (S5K3J1, scaffold only)
+
+The front camera is the Samsung **S5K3J1** at I2C `0x10` on the PERIC1 camera
+bus `hsi2c@10890000` (hsi2c3).  Its MCLK1 is `gpc1-5` (the CIS clock tree runs
+at 26 MHz) and its reset is `gpg2-5`.
+
+The board now brings up the pieces needed to probe the sensor without any
+camera driver: `hsi2c3` (USI camera-3, mode register `0x1014`, pins
+`gpc0-6/7`) as `/dev/i2c-4`; the reset line as
+`/sys/class/leds/cam-rst` (0 = reset, 1 = release); and the camera-PMIC bus
+`hsi2c24` (USI10, mode `0x103c`, pins `gpp6-0/1`) as `/dev/i2c-5`.
+
+The sensor rails are on a separate **S2MPB02** camera PMIC at `0x59`, not the
+main PMIC.  The 3J1 sequence (from the vendor module driver) is:
+
+```text
+VDDAF_2.8V_VT (LDO16) -> VDDA_2.95V_VT (LDO13) ->
+VDDIO_1.8V_VT (LDO6) -> VDDD_1.05V_VT (LDO5)
+then on_i2c, reset high, MCLK 26 MHz
+```
+
+The probe stops here: the S2MPB02 does not ACK on `/dev/i2c-5` even with the
+bus fully clocked (200 MHz IPCLK / 66.7 MHz PCLK) and the USI mode set.  The
+camera PMIC is uninitialised — mainline has no S2MPB02 driver — and its I2C
+pull-ups/rails are not up, so enabling the four LDOs and reading the 3J1 ID is
+the next step.  Actual capture additionally needs FIMC-IS2, CSIS/MIPI D-PHY
+and the ISP, which mainline does not have; the port used the vendor kernel and
+Android camera HAL under Droidian.
+
 ## Panel/DSI (blocked on the controller bring-up)
 
 The S10e panel is the **S6E3FA7** (`AMS559NK06`); mainline already has
