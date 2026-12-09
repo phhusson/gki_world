@@ -163,7 +163,10 @@ mask 513 enabled, `accel_3d` reports live samples (`x=228 y=65 z=4027`,
 scale `0.002394 m/s²`).  The mainline `samsung,sensorhub-rinato/thermostat`
 driver is an older protocol and does not bind; see
 [`../linux/README.md`](../linux/README.md#sensor-hub-bcm47752) for the module
-and daemon build/run steps.
+and daemon build/run steps.  A mainline-API replacement also exists in
+`global/drivers/iio/imu/bcm47752/`: it loads the patch with
+`request_firmware()` and exposes a standard IIO accelerometer, with no
+`/dev/bbd_*`, `/dev/ttyBCM` or `sec` class; it is WIP for the other sensors.
 
 Both CS35L40 amplifiers still NAK at `0x40`/`0x41` until their reset lines and
 rails are brought up.

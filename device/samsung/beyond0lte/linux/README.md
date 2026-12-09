@@ -179,6 +179,18 @@ timestamp channel and has no direct `in_accel_*` attributes.
 The initramfs with Python 3 is about 23 MiB, so the hub test image moves the
 DTB to `0x90000000` (`--dtb_offset 0x10000000`) instead of `0x89000000`.
 
+### Mainline-API driver
+
+`global/drivers/iio/imu/bcm47752/` is a self-contained driver with no vendor
+interfaces: SPI driver model, `request_firmware()` for the patch, and standard
+IIO.  It uploads the same 486-record patch, starts the hub, and exposes
+`in_accel_{x,y,z}_{raw,scale}` (`scale = 0.002394 m/s²`).  The SSP command
+sequence was captured from the working vendor driver with `SSP:DEBUG=1`; the
+commands are paced one at a time because the hub ignores a burst.  The
+accelerometer is verified; the other sensors are still to be added, and the
+board constants should move to DT properties.  It is built out of tree by the
+repository `Kbuild`; the firmware is generated with `mkfirmware.py`.
+
 ## Panel/DSI (blocked on the controller bring-up)
 
 The S10e panel is the **S6E3FA7** (`AMS559NK06`); mainline already has

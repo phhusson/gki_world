@@ -11,3 +11,4 @@
 
 obj-m += global/test_module/
 obj-m += global/drivers/iio/light/
+obj-m += global/drivers/iio/imu/bcm47752/
