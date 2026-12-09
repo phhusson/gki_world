@@ -86,16 +86,25 @@ not the blocker: it is already up (the S2MPS19 PMIC and CPU DVFS use the
 mainline `exynos-acpm` stack) and the upstream ACPM protocol has no QCH
 operation.
 
-The next project is therefore the secure-camera path: either a TEE that
-maps the camera buffers into the secure SMMU, or making the CSIS
-non-secure (the TZPC camera DECPROT / secure-scenario interface).  The
-`SMC_DRM_*` secure-buffer APIs (`MAKE_PGTABLE`, `SECMEM_INFO`,
+The next project is therefore the secure-camera path.  The TZPC DECPROT
+writes (both `0x17010218` and `0x17020218`) are rejected with `-1` by the
+monitor, so the non-secure kernel cannot make the CSIS DMA master
+non-secure either.  The CSIS register slave is non-secure (this driver
+programs it), but the DMA master is in the secure TZPC group.  That
+applies to **every CSIS instance**, i.e. all cameras, not just the front:
+the vendor's normal camera works because its TEE builds the secure SMMU
+page table for the (non-secure) buffers; the `SECURE_CAMERA_FACE`/IRIS
+scenario is an additional biometric feature, not the only secure path.
+
+The `SMC_DRM_*` secure-buffer APIs (`MAKE_PGTABLE`, `SECMEM_INFO`,
 `SECBUF_PROT`) are not used by any kernel driver; they are the TEE /
 secure-buffer userspace interface.  A safe probe of `SMC_DRM_SECMEM_INFO`
 hung the monitor, so that service is not usable from the non-secure
 kernel without the proper TEE client.  Capture is therefore a TEE /
-secure-buffer userspace stack, not a kernel-only fix.  The EL3 SEH setup
-and the non-secure SMMU identity map are the groundwork for that stack.
+secure-buffer userspace stack, not a kernel-only fix: a TEE that builds
+the secure SMMU page table for a non-secure capture buffer is what
+unblocks all cameras.  The EL3 SEH setup and the non-secure SMMU
+identity map are the groundwork for that stack.
 
 ## Sysfs bring-up interface
 
