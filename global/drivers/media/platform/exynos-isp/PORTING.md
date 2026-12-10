@@ -233,60 +233,61 @@ Fixes that got there:
   logs `v4l2_csi_call(s_power) is fail(-515)` because the mainline
   CSIS has no `s_power`; this is expected and non-fatal.
 
-### First stream attempt (same day)
+### First stream attempt and the 3AA/ISP chain
 
-- A static `/bin/v4l2stream` is in the initramfs; it issues
-  `VIDIOC_S_INPUT`, `S_FMT`, `REQBUFS`, `QBUF` and `STREAMON` on
-  `/dev/video102`.
-- The video state machine overwrote `S_INPUT`/`S_BUFS`; use `|=` and
-  accept `S_INPUT`/`S_FORMAT` for `S_FMT`.
-- `VIDIOC_S_INPUT` needs the packed front position (`1 << 16`) and the
-  vender node's `front_sensor_id = 38` (`S5K3J1`).  A minimal `vender`
-  child is now in the fimc-is node and the lookup uses
-  `of_get_child_by_name()`.
-- The sensor power sequence starts (S2MPB02 rails, reset, MCLK), but:
-  - `v4l2_csi_call(init)` returns -515; the mainline CSIS has no
-    vendor `core.init`/`s_power` ops.  Add no-op stubs.
-  - `fimc_is_enable("CIS_CLK1")` fails because the FIMC-IS clock
-    getter stops at the first missing clock.  Add the CIS clocks to the
-    fimc-is node and make the getter continue past missing entries.
-  - `_regulator_put` warns because the module leaves a rail enabled;
-    cosmetic for now.
-- After the CSIS core stubs and the CIS clocks, `S_INPUT` powers the
-  sensor and reads the revision (`0xA101`).  The 3J1 mode is
-  3648x2736, not the sensor's 3968x2736 active size.
-- `sensor_module_s_format` needs `subdev_format.which =
-  V4L2_SUBDEV_FORMAT_ACTIVE` (7.2 wrapper), and the vendor CSI
-  internal s_format must be skipped for the mainline CSIS.  With those,
-  `S_FMT` succeeds and the 3J1 global + mode setfiles write
-  (`set_registers ret=0`).
-- `REQBUFS` is now the blocker: the sensor-node 12 MB CSIS/VCDMA
-  buffer gets `-ENOMEM` from swiotlb with the default 32-bit mask and
-  `-EINVAL` with 36/64-bit masks.  These buffers are not used by the
-  OTF path; the next test should either skip them (`REQBUFS 0` /
-  streamon) or map them through `sysmmu_cam`.
+- `S_FMT`, `REQBUFS` and `QBUF` now work on the sensor leader node
+  (2 planes: 12 MB image + 32 KB meta) after the sensor platform device
+  uses a 36-bit DMA mask and the tool passes the full planes array.
+- The vendor HAL sequence was reconstructed from
+  `android_hardware_samsung_slsi-linaro_camera` (N23): open the sensor,
+  3AA and ISP nodes; send `V4L2_CID_IS_END_OF_STREAM` to the 3AA node
+  (this is what finalizes `fimc_is_ischain_open`); send
+  `V4L2_CID_IS_HAL_VERSION = IS_HAL_VER_3_2`; `S_INPUT` on all three;
+  `S_FMT`, `REQBUFS`, `QBUF`; `STREAMON` the 3AA, ISP and sensor nodes;
+  then `V4L2_CID_IS_S_STREAM` on the sensor node.
+- In `CONFIG_USE_SENSOR_GROUP` mode the sensor node is the stream
+  leader: `fimc_is_sensor_s_input()` calls
+  `fimc_is_group_init(..., video_id, true)`, and
+  `fimc_is_sensor_back_start()` starts the whole chain through
+  `fimc_is_devicemgr_start()`.
+- Mainline-CSIS guards: the CAMIF config, the CAMIF fix-up/PDP, and
+  the vendor CSI VCDMA internal start/stop/free-buffer paths are
+  skipped when `device->mainline_csi` is set.  The sensor back/front
+  start then runs with the mainline CSIS.
+- The initramfs boot hook mounts `/dev/sda26` at `/mnt/v` and sets
+  `/sys/module/firmware_class/parameters/path` to `/mnt/v/firmware`,
+  so `fimc_is_lib.bin` is found.
+- `V4L2_CID_IS_END_OF_STREAM` now reaches
+  `fimc_is_ischain_open()` -> `fimc_is_resource_get()` ->
+  `fimc_is_load_bin()` -> `fimc_is_load_ddk_bin()`.  The ISP library is
+  found and loaded, but the ioctl never returns: the hang is in the
+  library copy / memory-attribute / `start_up` path.  Marker prints
+  were added around the copy, `fimc_is_memory_attribute_nxrw/rox` and
+  `start_up` (`DDK lib size/copied/rox/calling start_up`).
+- Capturing the hang log: the foreground ioctl blocks the shell, so
+  run `/bin/fimcis &` and read `dmesg` from the still-responsive
+  shell.  `console=ttyGS0` did not forward the kernel log to the
+  gadget and `pstore` is empty on this kernel.
 - Cosmetic: `_regulator_put`/`_regulator_disable` warnings because the
   module leaves always-on rails; the vendor `on_i2c`/`off_i2c`
   pinctrl states are missing on the mainline I2C bus.
 
 ## Next blockers (in order)
 
-1. **Sensor-node buffers**: the 12 MB VCDMA buffers are unnecessary
-   for OTF.  Try `REQBUFS` count 0 + `STREAMON`, or add
-   `iommus = <&sysmmu_cam>` to the sensor platform node so the vb2
-   dma-sg mapping uses the IOMMU.
-2. **Vendor I2C pinctrl states**: add `on_i2c`/`off_i2c` states to the
-   camera I2C node or make the module tolerate their absence; the
-   warning is not fatal but should be cleaned up.
-3. **3AA/ISP clocks**: the mainline `exynos9820` clock driver only
-   models the CMU-level camera gates, not the IP gates
-   (`GATE_IS_ISPHQ_ISPHQ`, `GATE_IS_ISPPRE_3AA0`, …).  Verify the
-   bootloader leaves them on or add the IP gates.
-4. **RTA/MCU firmware stack**: after streamon, watch
-   `fimc_is_vender_request_binary` load `fimc_is_lib.bin`/RTA and the
-   3AA/ISP object create.
-5. **DMA capture** through the non-secure SMMU (0x17210000).
+1. **Library `start_up` hang**: rerun `/bin/fimcis &`, wait, read
+   `dmesg`; the new markers show whether `memcpy`,
+   `fimc_is_memory_attribute_*`, or `start_up` is stuck.  If it is
+   `start_up`, audit the `os_system_funcs` callbacks it invokes
+   (`fimc-is-interface-library.c:set_os_system_funcs`) and the
+   library/RTA handshake.
+2. **3AA/ISP clocks**: the mainline `exynos9820` clock driver lacks the
+   IP gates (`GATE_IS_ISPHQ_ISPHQ`, `GATE_IS_ISPPRE_3AA0`, ...); the
+   driver logs `clk_target_list is NULL` but continues.
+3. **RTA/MCU firmware and ISP parameters**: after the library
+   `start_up`, the RTA/MCU boot and the 3AA/ISP object create need
+   `fimc_is_rta.bin` and `fimc_is_fw_mcu.bin`.
+4. **DMA capture** through the non-secure SMMU (0x17210000).
 
-The probe, the video nodes, the video open, the 3J1 module/CIS, the
-mainline-CSIS bridge and the first sensor-node stream attempt are in
-place; 1-5 are the remaining capture work.
+The probe, the video nodes, the mainline-CSIS bridge, the sensor
+setfile write, the 3AA/ISP open sequence and the ISP library load are
+in place; 1-4 are the remaining capture work.
