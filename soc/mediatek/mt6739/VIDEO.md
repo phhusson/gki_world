@@ -85,6 +85,65 @@ There is **no firmware blob**:
 - The stock kernel has no `request_firmware()` for a codec and no VPU
   remoteproc; the only codec driver is the shim above.
 
+## Decompiled stock driver
+
+The real decoder driver is the **32-bit** `libvcodecdrv.so` (875 KB, ARMv7,
+stripped). It exports a complete, named register HAL:
+
+- H.264: 64 `H264_HAL_*` functions, ~19.4 KB of Thumb-2 (`ResetHW`,
+  `DecStart`, `SetSPSAVLD`, `SetPPSAVLD`, `SetSHDRAVLD1`, `SetPOC`,
+  `SetPRefPicListReg`, `SetBRefPicListReg`, `PredWeightTable`,
+  `WriteScalingList`, `B1ListSwap`, `InitH264BarrelShifter`, `WaitISR`, ...).
+- HEVC: `H265_HAL_*` with the same shape (`SetSPSHEVLD`, `SetPPSHEVLD`,
+  `SetSHDRHEVLD`, `SetTilesInfo`, `RPL_Modification`, `PredWeightTable`, ...).
+- VP9: `VP9_HAL_*`.
+
+The CPU parses the bitstream (`H264_HAL_UeCodeNum`/`SeCodeNum`,
+`GetRealBitStream`, `InitH264BarrelShifter`), then programs the reconstruction
+registers. The 64-bit `libvcodecdrv.so` only carries the encoder HAL; the
+decode path is the 32-bit one.
+
+### Register blocks (MT6739)
+
+The H.264 HAL's window constants and the stock kernel agree on
+`MISC = VDEC + 0x5000`. Base is `0x17040000`:
+
+| Block | Offset |
+|-------|--------|
+| VLD | `0x0000` |
+| VLD_TOP | `0x0800` |
+| MC | `0x1000` |
+| AVC_VLD | `0x2000` |
+| AVC_MV | `0x3000` |
+| PP | `0x4000` |
+| MISC | `0x5000` |
+| HEVC_VLD | `0x8000` (candidate) |
+| GCON | separate node at `0x17000000` |
+
+This is the MT8173/MT6797 block set in a **different order**: MT6797 puts
+MISC at the base, then VLD `+0x1000`, VLD_TOP `+0x1800`, MC `+0x2000`, ...,
+HEVC_VLD `+0x8000`.
+
+### The register contract is already recovered
+
+`H265_HAL_ResetHW` writes exactly the same *in-block* offsets as the public
+MT6797 driver: `VLD+0x108 = 0x101`, `MISC+0xf4 = 0`,
+`MISC+0xc8/0xcc/0x178`, `MISC+0x84`, `MISC+0xec = 1`, `MISC+0x04 = 0x100`.
+Only the block bases differ.
+
+### Public reference driver
+
+`ixoo/gemini-pda-mainline` has a working mainline V4L2 **stateless** decoder
+for this VDEC generation (`drivers/media/platform/mediatek/mt6797-vdec/`,
+patches 0727 HEVC / 0729 H.264 / 0733 VP9, with follow-ups 0731/0738/0740/
+0744/0748/0750-0753). It programs the registers in-kernel, decodes bit-exact
+on MT6797, and is about 3.9 k lines. Porting it is mostly:
+
+1. a per-SoC block-offset table (above),
+2. the MT6739 power/clock/SMI resources (already in this tree),
+3. a DT node, and
+4. a read-only probe to confirm the block bases and reset values.
+
 ## Mainline framework
 
 `drivers/media/platform/mediatek/vcodec/` has a V4L2 stateful/stateless
@@ -109,11 +168,11 @@ has not been verified; do not assume it.
 
 1. **Stop at the hardware map** (current state). No blob-free hardware
    decode is reachable without the closed register sequences.
-2. **Reimplement the hybrid decode engine** (h264bsd-style VLD plus the
-   VDEC RISC/REC protocol and register writes, and the same for HEVC) as a
-   mainline V4L2 driver. `libvcodec_utility.so` has a `mtk.vdec.regdump`
-   feature and `VCodecDrvRegSync*` helpers; `libvcodecdrv.so` holds the
-   H.264/HEVC register writes. This is a large, open-ended effort.
+2. **Port the MT6797 stateless driver** (`ixoo/gemini-pda-mainline`) with an
+   MT6739 block-offset table. This is the realistic route: the in-block
+   register contract is identical, and the driver already decodes
+   H.264/HEVC/VP9 bit-exact on the sibling SoC. It needs a read-only probe
+   to fix the block bases first.
 3. **Port the vendor shim as an out-of-tree driver** and run the vendor
    Android userspace (bionic/ION/ashmem) on top. Works only with the closed
    stack, so it is not mainline-shaped.
