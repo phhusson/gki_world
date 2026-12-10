@@ -1,0 +1,21 @@
+diff --git a/drivers/gpu/drm/mediatek/mtk_dsi.c b/drivers/gpu/drm/mediatek/mtk_dsi.c
+index 6845bb804..0cd6b2f79 100644
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -646,10 +646,15 @@ static irqreturn_t mtk_dsi_irq(int irq, void *dev_id)
+ 	status = readl(dsi->regs + DSI_INTSTA) & flag;
+ 
+ 	if (status) {
++		unsigned int retry = 1000;
++
+ 		do {
+ 			mtk_dsi_mask(dsi, DSI_RACK, RACK, RACK);
+ 			tmp = readl(dsi->regs + DSI_INTSTA);
+-		} while (tmp & DSI_BUSY);
++		} while ((tmp & DSI_BUSY) && --retry);
++		if (!retry)
++			dev_err(dsi->host.dev,
++				"DSI busy did not clear (INTSTA=%#x)\n", tmp);
+ 
+ 		mtk_dsi_mask(dsi, DSI_INTSTA, status, 0);
+ 		mtk_dsi_irq_data_set(dsi, status);
