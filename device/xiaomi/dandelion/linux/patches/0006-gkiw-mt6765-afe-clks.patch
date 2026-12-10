@@ -1,23 +1,30 @@
 diff --git a/sound/soc/mediatek/mt8365/mt8365-afe-clk.c b/sound/soc/mediatek/mt8365/mt8365-afe-clk.c
-index 7078c01ba..7f974faa8 100644
+index 7078c01ba..deac2952b 100644
 --- a/sound/soc/mediatek/mt8365/mt8365-afe-clk.c
 +++ b/sound/soc/mediatek/mt8365/mt8365-afe-clk.c
-@@ -29,6 +29,8 @@ static const char *aud_clks[MT8365_CLK_NUM] = {
+@@ -29,6 +29,15 @@ static const char *aud_clks[MT8365_CLK_NUM] = {
  	[MT8365_CLK_I2S2_M_SEL] = "i2s2_m_sel",
  	[MT8365_CLK_I2S3_M_SEL] = "i2s3_m_sel",
  	[MT8365_CLK_CLK26M] = "top_clk26m_clk",
++	[MT8365_CLK_AUD_GATE_AFE] = "aud_afe",
++	[MT8365_CLK_AUD_GATE_22M] = "aud_22m",
++	[MT8365_CLK_AUD_GATE_APLL_TUNER] = "aud_apll_tuner",
++	[MT8365_CLK_AUD_GATE_ADC] = "aud_adc",
++	[MT8365_CLK_AUD_GATE_DAC] = "aud_dac",
++	[MT8365_CLK_AUD_GATE_DAC_PREDIS] = "aud_dac_predis",
++	[MT8365_CLK_AUD_GATE_TML] = "aud_tml",
 +	[MT8365_CLK_IFR_AUDIO] = "audio_ifr",
 +	[MT8365_CLK_IFR_AUDIO_26M] = "audio_ifr_26m",
  };
  
  int mt8365_afe_init_audio_clk(struct mtk_base_afe *afe)
-@@ -37,7 +39,13 @@ int mt8365_afe_init_audio_clk(struct mtk_base_afe *afe)
+@@ -37,7 +46,13 @@ int mt8365_afe_init_audio_clk(struct mtk_base_afe *afe)
  	struct mt8365_afe_private *afe_priv = afe->platform_priv;
  
  	for (i = 0; i < ARRAY_SIZE(aud_clks); i++) {
 -		afe_priv->clocks[i] = devm_clk_get(afe->dev, aud_clks[i]);
-+		if (i == MT8365_CLK_IFR_AUDIO ||
-+		    i == MT8365_CLK_IFR_AUDIO_26M)
++		/* The audsys/infracfg audio gates only exist on MT6765. */
++		if (i >= MT8365_CLK_AUD_GATE_AFE)
 +			afe_priv->clocks[i] = devm_clk_get_optional(afe->dev,
 +								    aud_clks[i]);
 +		else
@@ -26,53 +33,54 @@ index 7078c01ba..7f974faa8 100644
  		if (IS_ERR(afe_priv->clocks[i])) {
  			dev_err(afe->dev, "%s devm_clk_get %s fail\n",
  				__func__, aud_clks[i]);
-@@ -233,9 +241,24 @@ int mt8365_afe_enable_main_clk(struct mtk_base_afe *afe)
+@@ -231,8 +246,14 @@ int mt8365_afe_disable_top_cg(struct mtk_base_afe *afe, unsigned int cg_type)
+ int mt8365_afe_enable_main_clk(struct mtk_base_afe *afe)
+ {
  	struct mt8365_afe_private *afe_priv = afe->platform_priv;
++	size_t i;
  
  	clk_prepare_enable(afe_priv->clocks[MT8365_CLK_TOP_AUD_SEL]);
-+	if (!IS_ERR_OR_NULL(afe_priv->clocks[MT8365_CLK_IFR_AUDIO]))
-+		clk_prepare_enable(afe_priv->clocks[MT8365_CLK_IFR_AUDIO]);
-+	if (!IS_ERR_OR_NULL(afe_priv->clocks[MT8365_CLK_IFR_AUDIO_26M]))
-+		clk_prepare_enable(afe_priv->clocks[MT8365_CLK_IFR_AUDIO_26M]);
++	for (i = MT8365_CLK_AUD_GATE_AFE; i < MT8365_CLK_NUM; i++)
++		if (!IS_ERR_OR_NULL(afe_priv->clocks[i]))
++			clk_prepare_enable(afe_priv->clocks[i]);
 +	clk_prepare_enable(afe_priv->clocks[MT8365_CLK_ENGEN1]);
 +	clk_prepare_enable(afe_priv->clocks[MT8365_CLK_AUD1]);
  	mt8365_afe_enable_top_cg(afe, MT8365_TOP_CG_AFE);
  	mt8365_afe_enable_afe_on(afe);
  
-+	/*
-+	 * MT6765 audio-syscon clock gates at 0x11220000+0x0: AFE, ADC,
-+	 * DAC, DAC_PREDIS and TML.  Unlike the MediaTek gate registers,
-+	 * these are active-low (0 = clock on).
-+	 */
-+	regmap_update_bits(afe->regmap, 0x0,
-+			   BIT(2) | BIT(8) | BIT(19) | BIT(24) | BIT(25) |
-+			   BIT(26) | BIT(27), 0);
-+
- 	return 0;
- }
- 
-@@ -245,6 +268,12 @@ int mt8365_afe_disable_main_clk(struct mtk_base_afe *afe)
+@@ -242,9 +263,15 @@ int mt8365_afe_enable_main_clk(struct mtk_base_afe *afe)
+ int mt8365_afe_disable_main_clk(struct mtk_base_afe *afe)
+ {
+ 	struct mt8365_afe_private *afe_priv = afe->platform_priv;
++	size_t i;
  
  	mt8365_afe_disable_afe_on(afe);
  	mt8365_afe_disable_top_cg(afe, MT8365_TOP_CG_AFE);
 +	clk_disable_unprepare(afe_priv->clocks[MT8365_CLK_AUD1]);
 +	clk_disable_unprepare(afe_priv->clocks[MT8365_CLK_ENGEN1]);
-+	if (!IS_ERR_OR_NULL(afe_priv->clocks[MT8365_CLK_IFR_AUDIO_26M]))
-+		clk_disable_unprepare(afe_priv->clocks[MT8365_CLK_IFR_AUDIO_26M]);
-+	if (!IS_ERR_OR_NULL(afe_priv->clocks[MT8365_CLK_IFR_AUDIO]))
-+		clk_disable_unprepare(afe_priv->clocks[MT8365_CLK_IFR_AUDIO]);
++	for (i = MT8365_CLK_NUM; i-- > MT8365_CLK_AUD_GATE_AFE;)
++		if (!IS_ERR_OR_NULL(afe_priv->clocks[i]))
++			clk_disable_unprepare(afe_priv->clocks[i]);
  	mt8365_afe_disable_clk(afe, afe_priv->clocks[MT8365_CLK_TOP_AUD_SEL]);
  
  	return 0;
 diff --git a/sound/soc/mediatek/mt8365/mt8365-afe-common.h b/sound/soc/mediatek/mt8365/mt8365-afe-common.h
-index 731406e15..f0f5d30c3 100644
+index 731406e15..db989ce00 100644
 --- a/sound/soc/mediatek/mt8365/mt8365-afe-common.h
 +++ b/sound/soc/mediatek/mt8365/mt8365-afe-common.h
-@@ -114,6 +114,9 @@ enum {
+@@ -114,6 +114,17 @@ enum {
  	MT8365_CLK_I2S2_M_SEL,
  	MT8365_CLK_I2S3_M_SEL,
  	MT8365_CLK_CLK26M,
-+	/* MT6765-style audio bus/26M gates; optional on MT8365. */
++	/* MT6765 audsys gate clocks (optional on MT8365). */
++	MT8365_CLK_AUD_GATE_AFE,
++	MT8365_CLK_AUD_GATE_22M,
++	MT8365_CLK_AUD_GATE_APLL_TUNER,
++	MT8365_CLK_AUD_GATE_ADC,
++	MT8365_CLK_AUD_GATE_DAC,
++	MT8365_CLK_AUD_GATE_DAC_PREDIS,
++	MT8365_CLK_AUD_GATE_TML,
++	/* MT6765 infracfg audio bus/26M gates. */
 +	MT8365_CLK_IFR_AUDIO,
 +	MT8365_CLK_IFR_AUDIO_26M,
  	MT8365_CLK_NUM

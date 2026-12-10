@@ -185,6 +185,13 @@
 			reg = <0x0 0x10200a80 0x0 0x50>;
 		};
 
+		audsys: clock-controller@11220000 {
+			compatible = "mediatek,mt6765-audsys", "syscon";
+			reg = <0x0 0x11220000 0x0 0x1000>;
+			#clock-cells = <1>;
+			status = "okay";
+		};
+
 		afe: audio-controller@11220000 {
 			compatible = "mediatek,mt8365-afe-pcm";
 			/* AFE regs + the 36 KiB AFE SRAM used for memif buffers. */
@@ -203,7 +210,14 @@
 				 <&clk26m>,
 				 <&clk26m>, <&clk26m>, <&clk26m>, <&clk26m>,
 				 <&infracfg CLK_IFR_AUDIO>,
-				 <&infracfg CLK_IFR_AUDIO_26M_BCLK>;
+				 <&infracfg CLK_IFR_AUDIO_26M_BCLK>,
+				 <&audsys CLK_AUDIO_AFE>,
+				 <&audsys CLK_AUDIO_22M>,
+				 <&audsys CLK_AUDIO_APLL_TUNER>,
+				 <&audsys CLK_AUDIO_ADC>,
+				 <&audsys CLK_AUDIO_DAC>,
+				 <&audsys CLK_AUDIO_DAC_PREDIS>,
+				 <&audsys CLK_AUDIO_TML>;
 			clock-names = "top_clk26m_clk",
 				      "top_audio_sel",
 				      "audio_i2s0_m", "audio_i2s1_m",
@@ -212,7 +226,10 @@
 				      "aud1", "aud2",
 				      "i2s0_m_sel", "i2s1_m_sel",
 				      "i2s2_m_sel", "i2s3_m_sel",
-				      "audio_ifr", "audio_ifr_26m";
+				      "audio_ifr", "audio_ifr_26m",
+				      "aud_afe", "aud_22m", "aud_apll_tuner",
+				      "aud_adc", "aud_dac", "aud_dac_predis",
+				      "aud_tml";
 			status = "okay";
 		};
 
