@@ -784,6 +784,23 @@ Vlow entry is decided inside its NPA/rail sleep state machine from votes that
 mainline does not reproduce (vendor `acpuclock`/CPR and RPM-internal
 resources); the APSS-visible side is exhausted.
 
+**Forgotten sleep votes (cross-check against the stock clients).**
+* `CONFIG_INTERCONNECT_QCOM_MSM8909` is **off** and the DT has no interconnect
+  nodes, so the APSS never votes the BIMC/NoC **bus master/slave bandwidth** at
+  all; the RPM keeps the bootloader's (active) bandwidth votes, which keeps
+  BIMC/EBI and VDD_BIMC active.
+* `qcom_smd-regulator` only ever writes `QCOM_SMD_RPM_ACTIVE_STATE`; the vendor
+  keeps separate active+sleep requests (`qcom,set = <0x03>`), so the PMIC
+  regulator **sleep** voltages are never set by the APSS.
+* The CX/MX corners are covered: `rpmpd` sends the sleep corner (0 for the
+  active-only CPU/MX rails).
+
+A blind withdrawal of the bus votes to 0 (hardcoded APSS/BIMC/SNOC/EBI IDs)
+crashes the AP a few seconds into suspend -- the RPM applies them while the AP
+is still running.  The correct fix is to enable the msm8909 interconnect
+provider and let it vote the sleep context (or implement the regulator sleep
+set), not to poke the bus resources directly.
+
 The `s2idle` path remains the supported, reliable suspend state.
 
 ## Build
