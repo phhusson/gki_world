@@ -373,12 +373,21 @@ static void handle(const char *line)
 	} else if (!strcmp(line, "probe")) {
 		run_sndtest("probe");
 	} else if (!strcmp(line, "batt")) {
-		cat_to_tty("/sys/class/power_supply/bq256xx-charger/status");
-		cat_to_tty("/sys/class/power_supply/bq256xx-charger/online");
-		cat_to_tty("/sys/class/power_supply/bq256xx-charger/voltage_now");
-		cat_to_tty("/sys/class/power_supply/bq256xx-charger/current_now");
-		cat_to_tty("/sys/bus/iio/devices/iio:device0/in_voltage0_raw");
-		cat_to_tty("/sys/bus/iio/devices/iio:device0/in_voltage0_scale");
+		static const char *const props[] = {
+			"status", "online", "health", "charge_type",
+			"usb_type", "input_current_limit",
+			"input_voltage_limit", "constant_charge_current",
+			"constant_charge_voltage",
+		};
+		char path[128];
+		int i;
+
+		for (i = 0; i < (int)(sizeof(props) / sizeof(props[0])); i++) {
+			snprintf(path, sizeof(path),
+				 "/sys/class/power_supply/bq256xx-charger/%s",
+				 props[i]);
+			cat_to_tty(path);
+		}
 	} else if (!strcmp(line, "reset")) {
 		tty_puts("resetting...\r\n");
 		sync();
