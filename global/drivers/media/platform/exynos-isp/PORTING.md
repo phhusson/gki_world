@@ -182,25 +182,59 @@ A safety snapshot of the current vendor tree and core changes is in
   `/mnt/v/firmware` (plus the setfile path) before opening a node; the
   driver loads them lazily.
 
+### 3J1 sensor module/CIS (same day)
+
+The vendor 3J1 module and CIS now probe:
+
+```text
+sensor_module_3j1_probe pdta->id(1), module_enum id = 0
+sensor_module_3j1_probe done
+cis_3j1_probe sensor_id 1
+cis_3j1_probe setfile_A
+cis_3j1_probe done
+```
+
+Fixes that got there:
+
+- `vendor-include/linux/of_gpio.h` was a deliberate `-ENODEV` stub.
+  Export `of_get_named_gpio_number()` from `gpiolib-of.c` (over the
+  private `of_get_named_gpiod_flags()`) and call it from the shim.
+- The module's `af`/`flash`/`ois`/`mcu`/`aperture` lookups used
+  `of_find_node_by_name()` (the same full-tree traversal that hung the
+  FIMC-IS parse); use `of_get_child_by_name()`.
+- Convert the 3J1 module driver from `platform_driver_probe()` (no
+  deferred probe) to a normal `platform_driver_register()` and
+  propagate `fimc_is_module_parse_dt()` errors.
+- Move `sensor_mclk1_fn` ownership from the I2C node to the module
+  node (the pinctrl pin was already claimed by `10880000.i2c`).
+- Set `gpio_mclk`/`gpio_reset` from the mainline GPIOs and mark the
+  S2MPB02 rails `regulator-always-on` (already in board.dts).
+- The CIS needs `device->resourcemgr`; initialise the
+  `core->sensor[]` shared pointers in the FIMC-IS core probe (the
+  vendor sensor platform normally does this).
+
 ## Next blockers (in order)
 
-1. **Sensor integration**: the S5K3J1 is a standalone mainline subdev;
-   the FIMC-IS stack expects its own sensor module (`samsung,sensor-
-   module-3j1`) and CIS (`samsung,exynos5-fimc-is-cis-3j1`) on its
-   I2C bus.  Port the vendor 3J1 node (GPIOs, pinctrl states, S2MPB02
-   rails) and enable `CAMERA_CIS_3J1_OBJ`, then keep the leader node
-   open through streamon.
-2. **Clocks**: `exynos9820_fimc_is_get_clk()` stops at the first
-   missing clock (`GATE_ISPHQ_CMU_ISPHQ`), so no ISP/3AA/VRA clock is
-   enabled.  The mainline `exynos9820` clock driver only models the
-   CMU-level gates, not the IP gates; either add the IP gates or verify
-   the bootloader leaves them on (the earlier ISPPROBE test read the
-   3AA/ISP registers without enabling them).
-3. **RTA/MCU firmware stack**: the library region is mapped but the
-   blobs are only loaded on open/stream; after the sensor chain starts,
-   watch `fimc_is_vender_request_binary` and the RTA object create.
-4. **DMA capture** through the non-secure SMMU (0x17210000) plus a
-   sysfs/userspace trigger.
+1. **Vendor sensor platform / CSIS bridge**: the module and CIS are
+   registered, but the vendor `fimc-is-sensor` platform device (which
+   creates the sensor video node and sets `device->subdev_csi`) is
+   still absent.  The mainline CSIS defers and then times out on the
+   sensor subdev dependency.  Either add the stock
+   `fimc_is_sensor@17050000` node and use the vendor CSIS driver, or
+   write a small bridge so the mainline CSIS is the sensor's CSI
+   subdev.
+2. **Stream on**: keep the leader fd open, set the sensor format,
+   `REQBUFS`/`STREAMON`; this is where the RTA/ISP library and the
+   3AA/ISP hardware are first exercised.
+3. **Clocks**: the mainline `exynos9820` clock driver only models the
+   CMU-level camera gates, not the IP gates
+   (`GATE_IS_ISPHQ_ISPHQ`, `GATE_IS_ISPPRE_3AA0`, …).  Verify the
+   bootloader leaves them on (the earlier ISPPROBE test read the
+   3AA/ISP registers) or add the IP gates.
+4. **RTA/MCU firmware stack**: after streamon, watch
+   `fimc_is_vender_request_binary` load `fimc_is_lib.bin`/RTA and the
+   3AA/ISP object create.
+5. **DMA capture** through the non-secure SMMU (0x17210000).
 
-The probe, the video nodes and the video open are in place; 1-4 are
-the functional capture work.
+The probe, the video nodes, the video open and the 3J1 module/CIS are
+in place; 1-5 are the functional capture work.
