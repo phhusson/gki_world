@@ -1,0 +1,574 @@
+diff --git a/sound/soc/mediatek/mt8365/mt8365-afe-common.h b/sound/soc/mediatek/mt8365/mt8365-afe-common.h
+index db989ce00..5913fbd70 100644
+--- a/sound/soc/mediatek/mt8365/mt8365-afe-common.h
++++ b/sound/soc/mediatek/mt8365/mt8365-afe-common.h
+@@ -18,6 +18,25 @@
+ #include "../common/mtk-base-afe.h"
+ #include "mt8365-reg.h"
+ 
++/*
++ * Per-SoC differences for the AFE IP.  MT8365 boards leave the overrides at
++ * zero and keep the mt8365-reg.h values; MT6765 supplies its own connection
++ * registers, IRQ table, memif map and ADDA rate codes.
++ */
++struct mt8365_afe_soc_data {
++	const char *name;
++	u32 conn7;
++	u32 conn8;
++	u32 conn9;
++	u32 conn10;
++	bool reset_irq;
++	bool clear_irq_miss;
++	const struct mtk_base_irq_data *irq_data;
++	const int *memif_irqs;
++	const u8 *ul_rate_codes;
++	const u8 *dl_rate_codes;
++};
++
+ enum {
+ 	MT8365_AFE_MEMIF_DL1,
+ 	MT8365_AFE_MEMIF_DL2,
+@@ -341,6 +360,7 @@ struct mt8365_gasrc_data {
+ };
+ 
+ struct mt8365_afe_private {
++	const struct mt8365_afe_soc_data *soc_data;
+ 	struct clk *clocks[MT8365_CLK_NUM];
+ 	struct regmap *topckgen;
+ 	struct mt8365_fe_dai_data fe_data[MT8365_AFE_MEMIF_NUM];
+diff --git a/sound/soc/mediatek/mt8365/mt6765-reg.h b/sound/soc/mediatek/mt8365/mt6765-reg.h
+new file mode 100644
+index 000000000..3ba2e4e8b
+--- /dev/null
++++ b/sound/soc/mediatek/mt8365/mt6765-reg.h
+@@ -0,0 +1,64 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * MediaTek MT6765 AFE register offsets that differ from MT8365.
++ *
++ * The MT6765 reuses the MT8365 AFE driver, but several register blocks are
++ * laid out differently.  Keep the MT8365 names in mt8365-reg.h and use these
++ * overrides for the MT6765 SoC data so both SoCs can be built into one kernel.
++ */
++
++#ifndef _MT6765_REG_H_
++#define _MT6765_REG_H_
++
++/*
++ * Connection matrix.  The MT8365 has CONN7..CONN10 at 0x0460..0x046c;
++ * MT6765 moves them to the addresses below (the MT8365 addresses are
++ * undefined there).  Only the outputs the driver actually routes are listed.
++ */
++#define MT6765_AFE_CONN7		0x0420
++#define MT6765_AFE_CONN8		0x0438
++#define MT6765_AFE_CONN9		0x0440
++#define MT6765_AFE_CONN10		0x0444
++
++/*
++ * IRQ controller.  MT6765 has IRQ0..IRQ12 enabled from CON0 bit N, while the
++ * per-IRQ mode fields live in CON1 (IRQ0..7) / CON2 (IRQ11+).  The miss bit
++ * for IRQ N is bit N+16 of the clear register.
++ */
++#define MT6765_AFE_IRQ_MCU_CON		0x03a0
++#define MT6765_AFE_IRQ_MCU_CON1		0x02e4
++#define MT6765_AFE_IRQ_MCU_CON2		0x02e8
++#define MT6765_AFE_IRQ_MCU_STATUS	0x03a4
++#define MT6765_AFE_IRQ_MCU_CLR		0x03a8
++#define MT6765_AFE_IRQ_MCU_EN		0x03b4
++
++#define MT6765_AFE_IRQ_MCU_CNT0		0x0300
++#define MT6765_AFE_IRQ_MCU_CNT1		0x03ac
++#define MT6765_AFE_IRQ_MCU_CNT2		0x03b0
++#define MT6765_AFE_IRQ_MCU_CNT3		0x03e4
++#define MT6765_AFE_IRQ_MCU_CNT4		0x03e8
++#define MT6765_AFE_IRQ_MCU_CNT5		0x03bc
++#define MT6765_AFE_IRQ_MCU_CNT6		0x0304
++#define MT6765_AFE_IRQ_MCU_CNT7		0x03dc
++#define MT6765_AFE_IRQ_MCU_CNT11	0x03ec
++#define MT6765_AFE_IRQ_MCU_CNT12	0x040c
++
++/*
++ * Memif address high words.  These differ from MT8365, but are only used by
++ * 32-bit memif formats; the 16-bit capture/playback paths use the low words,
++ * which are identical on both SoCs.
++ */
++#define MT6765_AFE_DL1_BASE_MSB		0x0b00
++#define MT6765_AFE_DL1_CUR_MSB		0x0b04
++#define MT6765_AFE_DL1_END_MSB		0x0b08
++#define MT6765_AFE_DL2_BASE_MSB		0x0b10
++#define MT6765_AFE_DL2_CUR_MSB		0x0b14
++#define MT6765_AFE_DL2_END_MSB		0x0b18
++#define MT6765_AFE_AWB_BASE_MSB		0x0b20
++#define MT6765_AFE_AWB_CUR_MSB		0x0b2c
++#define MT6765_AFE_AWB_END_MSB		0x0b28
++#define MT6765_AFE_VUL_BASE_MSB		0x0b30
++#define MT6765_AFE_VUL_CUR_MSB		0x0b3c
++#define MT6765_AFE_VUL_END_MSB		0x0b38
++
++#endif /* _MT6765_REG_H_ */
+diff --git a/sound/soc/mediatek/mt8365/mt8365-afe-pcm.c b/sound/soc/mediatek/mt8365/mt8365-afe-pcm.c
+index 880266509..147803ca4 100644
+--- a/sound/soc/mediatek/mt8365/mt8365-afe-pcm.c
++++ b/sound/soc/mediatek/mt8365/mt8365-afe-pcm.c
+@@ -11,6 +11,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
++#include <linux/of_device.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/pm_runtime.h>
+ #include <sound/soc.h>
+@@ -18,6 +19,7 @@
+ #include "mt8365-afe-common.h"
+ #include "mt8365-afe-clk.h"
+ #include "mt8365-reg.h"
++#include "mt6765-reg.h"
+ #include "../common/mtk-base-afe.h"
+ #include "../common/mtk-afe-platform-driver.h"
+ #include "../common/mtk-afe-fe-dai.h"
+@@ -1065,17 +1067,17 @@ static const struct snd_kcontrol_new mt8365_afe_o06_mix[] = {
+ 	SOC_DAPM_SINGLE_AUTODISABLE("I11L Switch", AFE_CONN6, 11, 1, 0),
+ };
+ 
+-static const struct snd_kcontrol_new mt8365_afe_o07_mix[] = {
++static struct snd_kcontrol_new mt8365_afe_o07_mix[] = {
+ 	SOC_DAPM_SINGLE_AUTODISABLE("I05 Switch", AFE_CONN7, 5, 1, 0),
+ 	SOC_DAPM_SINGLE_AUTODISABLE("I07 Switch", AFE_CONN7, 7, 1, 0),
+ };
+ 
+-static const struct snd_kcontrol_new mt8365_afe_o08_mix[] = {
++static struct snd_kcontrol_new mt8365_afe_o08_mix[] = {
+ 	SOC_DAPM_SINGLE_AUTODISABLE("I06 Switch", AFE_CONN8, 6, 1, 0),
+ 	SOC_DAPM_SINGLE_AUTODISABLE("I08 Switch", AFE_CONN8, 8, 1, 0),
+ };
+ 
+-static const struct snd_kcontrol_new mt8365_afe_o09_mix[] = {
++static struct snd_kcontrol_new mt8365_afe_o09_mix[] = {
+ 	SOC_DAPM_SINGLE_AUTODISABLE("I00 Switch", AFE_CONN9, 0, 1, 0),
+ 	SOC_DAPM_SINGLE_AUTODISABLE("I03 Switch", AFE_CONN9, 3, 1, 0),
+ 	SOC_DAPM_SINGLE_AUTODISABLE("I09 Switch", AFE_CONN9, 9, 1, 0),
+@@ -1085,7 +1087,7 @@ static const struct snd_kcontrol_new mt8365_afe_o09_mix[] = {
+ 	SOC_DAPM_SINGLE_AUTODISABLE("I20 Switch", AFE_CONN9, 20, 1, 0),
+ };
+ 
+-static const struct snd_kcontrol_new mt8365_afe_o10_mix[] = {
++static struct snd_kcontrol_new mt8365_afe_o10_mix[] = {
+ 	SOC_DAPM_SINGLE_AUTODISABLE("I01 Switch", AFE_CONN10, 1, 1, 0),
+ 	SOC_DAPM_SINGLE_AUTODISABLE("I04 Switch", AFE_CONN10, 4, 1, 0),
+ 	SOC_DAPM_SINGLE_AUTODISABLE("I22 Switch", AFE_CONN10, 22, 1, 0),
+@@ -1770,7 +1772,7 @@ static const struct mtk_base_memif_data memif_data[MT8365_AFE_MEMIF_NUM] = {
+ 	},
+ };
+ 
+-static const struct mtk_base_irq_data irq_data[MT8365_AFE_IRQ_NUM] = {
++static const struct mtk_base_irq_data mt8365_irq_data[MT8365_AFE_IRQ_NUM] = {
+ 	{
+ 		.id = MT8365_AFE_IRQ1,
+ 		.irq_cnt_reg = AFE_IRQ_MCU_CNT1,
+@@ -1894,7 +1896,137 @@ static const struct mtk_base_irq_data irq_data[MT8365_AFE_IRQ_NUM] = {
+ 	},
+ };
+ 
+-static int memif_specified_irqs[MT8365_AFE_MEMIF_NUM] = {
++/*
++ * MT6765 IRQ slots.  The mt8365 driver slot names are kept as indices, but
++ * the registers and bit positions follow the MT6765 IRQ controller.  The
++ * VUL memif uses IRQ11 and is mapped onto the second slot.
++ */
++static const struct mtk_base_irq_data mt6765_irq_data[MT8365_AFE_IRQ_NUM] = {
++	{
++		.id = MT8365_AFE_IRQ1,
++		.irq_cnt_reg = MT6765_AFE_IRQ_MCU_CNT1,
++		.irq_cnt_shift = 0,
++		.irq_cnt_maskbit = 0x3ffff,
++		.irq_en_reg = MT6765_AFE_IRQ_MCU_CON,
++		.irq_en_shift = 1,
++		.irq_fs_reg = MT6765_AFE_IRQ_MCU_CON1,
++		.irq_fs_shift = 4,
++		.irq_fs_maskbit = 0xf,
++		.irq_clr_reg = MT6765_AFE_IRQ_MCU_CLR,
++		.irq_clr_shift = 1,
++	}, {
++		/* VUL: MT6765 IRQ11. */
++		.id = MT8365_AFE_IRQ2,
++		.irq_cnt_reg = MT6765_AFE_IRQ_MCU_CNT11,
++		.irq_cnt_shift = 0,
++		.irq_cnt_maskbit = 0x3ffff,
++		.irq_en_reg = MT6765_AFE_IRQ_MCU_CON,
++		.irq_en_shift = 11,
++		.irq_fs_reg = MT6765_AFE_IRQ_MCU_CON2,
++		.irq_fs_shift = 0,
++		.irq_fs_maskbit = 0,
++		.irq_clr_reg = MT6765_AFE_IRQ_MCU_CLR,
++		.irq_clr_shift = 11,
++	}, {
++		.id = MT8365_AFE_IRQ3,
++		.irq_cnt_reg = MT6765_AFE_IRQ_MCU_CNT3,
++		.irq_cnt_shift = 0,
++		.irq_cnt_maskbit = 0x3ffff,
++		.irq_en_reg = MT6765_AFE_IRQ_MCU_CON,
++		.irq_en_shift = 3,
++		.irq_fs_reg = MT6765_AFE_IRQ_MCU_CON1,
++		.irq_fs_shift = 8,
++		.irq_fs_maskbit = 0xf,
++		.irq_clr_reg = MT6765_AFE_IRQ_MCU_CLR,
++		.irq_clr_shift = 3,
++	}, {
++		.id = MT8365_AFE_IRQ4,
++		.irq_cnt_reg = MT6765_AFE_IRQ_MCU_CNT4,
++		.irq_cnt_shift = 0,
++		.irq_cnt_maskbit = 0x3ffff,
++		.irq_en_reg = MT6765_AFE_IRQ_MCU_CON,
++		.irq_en_shift = 4,
++		.irq_fs_reg = MT6765_AFE_IRQ_MCU_CON1,
++		.irq_fs_shift = 12,
++		.irq_fs_maskbit = 0xf,
++		.irq_clr_reg = MT6765_AFE_IRQ_MCU_CLR,
++		.irq_clr_shift = 4,
++	}, {
++		.id = MT8365_AFE_IRQ5,
++		.irq_cnt_reg = MT6765_AFE_IRQ_MCU_CNT5,
++		.irq_cnt_shift = 0,
++		.irq_cnt_maskbit = 0x3ffff,
++		.irq_en_reg = MT6765_AFE_IRQ_MCU_CON,
++		.irq_en_shift = 5,
++		.irq_fs_reg = MT6765_AFE_IRQ_MCU_CON1,
++		.irq_fs_shift = 16,
++		.irq_fs_maskbit = 0xf,
++		.irq_clr_reg = MT6765_AFE_IRQ_MCU_CLR,
++		.irq_clr_shift = 5,
++	}, {
++		.id = MT8365_AFE_IRQ6,
++		.irq_cnt_reg = MT6765_AFE_IRQ_MCU_CNT6,
++		.irq_cnt_shift = 0,
++		.irq_cnt_maskbit = 0x3ffff,
++		.irq_en_reg = MT6765_AFE_IRQ_MCU_CON,
++		.irq_en_shift = 6,
++		.irq_fs_reg = MT6765_AFE_IRQ_MCU_CON1,
++		.irq_fs_shift = 20,
++		.irq_fs_maskbit = 0xf,
++		.irq_clr_reg = MT6765_AFE_IRQ_MCU_CLR,
++		.irq_clr_shift = 6,
++	}, {
++		.id = MT8365_AFE_IRQ7,
++		.irq_cnt_reg = MT6765_AFE_IRQ_MCU_CNT7,
++		.irq_cnt_shift = 0,
++		.irq_cnt_maskbit = 0x3ffff,
++		.irq_en_reg = MT6765_AFE_IRQ_MCU_CON,
++		.irq_en_shift = 7,
++		.irq_fs_reg = MT6765_AFE_IRQ_MCU_CON1,
++		.irq_fs_shift = 24,
++		.irq_fs_maskbit = 0xf,
++		.irq_clr_reg = MT6765_AFE_IRQ_MCU_CLR,
++		.irq_clr_shift = 7,
++	}, {
++		.id = MT8365_AFE_IRQ8,
++		.irq_cnt_reg = -1,
++		.irq_cnt_shift = 0,
++		.irq_cnt_maskbit = 0x0,
++		.irq_en_reg = MT6765_AFE_IRQ_MCU_CON,
++		.irq_en_shift = 8,
++		.irq_fs_reg = -1,
++		.irq_fs_shift = 0,
++		.irq_fs_maskbit = 0x0,
++		.irq_clr_reg = MT6765_AFE_IRQ_MCU_CLR,
++		.irq_clr_shift = 8,
++	}, {
++		.id = MT8365_AFE_IRQ9,
++		.irq_cnt_reg = -1,
++		.irq_cnt_shift = 0,
++		.irq_cnt_maskbit = 0x0,
++		.irq_en_reg = MT6765_AFE_IRQ_MCU_CON,
++		.irq_en_shift = 9,
++		.irq_fs_reg = -1,
++		.irq_fs_shift = 0,
++		.irq_fs_maskbit = 0x0,
++		.irq_clr_reg = MT6765_AFE_IRQ_MCU_CLR,
++		.irq_clr_shift = 9,
++	}, {
++		.id = MT8365_AFE_IRQ10,
++		.irq_cnt_reg = -1,
++		.irq_cnt_shift = 0,
++		.irq_cnt_maskbit = 0x0,
++		.irq_en_reg = MT6765_AFE_IRQ_MCU_CON,
++		.irq_en_shift = 10,
++		.irq_fs_reg = -1,
++		.irq_fs_shift = 0,
++		.irq_fs_maskbit = 0x0,
++		.irq_clr_reg = MT6765_AFE_IRQ_MCU_CLR,
++		.irq_clr_shift = 10,
++	},
++};
++
++static const int mt8365_memif_irqs[MT8365_AFE_MEMIF_NUM] = {
+ 	[MT8365_AFE_MEMIF_DL1] = MT8365_AFE_IRQ1,
+ 	[MT8365_AFE_MEMIF_DL2] = MT8365_AFE_IRQ2,
+ 	[MT8365_AFE_MEMIF_TDM_OUT] = MT8365_AFE_IRQ5,
+@@ -1905,6 +2037,40 @@ static int memif_specified_irqs[MT8365_AFE_MEMIF_NUM] = {
+ 	[MT8365_AFE_MEMIF_TDM_IN] = MT8365_AFE_IRQ10,
+ };
+ 
++/* MT6765 frees DL2/AWB for other paths and captures on IRQ11. */
++static const int mt6765_memif_irqs[MT8365_AFE_MEMIF_NUM] = {
++	[MT8365_AFE_MEMIF_DL1] = MT8365_AFE_IRQ1,
++	[MT8365_AFE_MEMIF_TDM_OUT] = MT8365_AFE_IRQ5,
++	[MT8365_AFE_MEMIF_VUL] = MT8365_AFE_IRQ2,
++	[MT8365_AFE_MEMIF_VUL2] = MT8365_AFE_IRQ7,
++	[MT8365_AFE_MEMIF_VUL3] = MT8365_AFE_IRQ8,
++	[MT8365_AFE_MEMIF_TDM_IN] = MT8365_AFE_IRQ10,
++};
++
++/* ADDA sample-rate codes, indexed by mt8365_rate_index(). */
++static const u8 mt6765_ul_rate_codes[] = { 0, 4, 0, 2, 4, 6 };
++static const u8 mt6765_dl_rate_codes[] = { 0, 4, 0, 2, 4, 6 };
++
++static const struct mt8365_afe_soc_data mt8365_soc_data = {
++	.name = "mt8365",
++	.irq_data = mt8365_irq_data,
++	.memif_irqs = mt8365_memif_irqs,
++};
++
++static const struct mt8365_afe_soc_data mt6765_soc_data = {
++	.name = "mt6765",
++	.conn7 = MT6765_AFE_CONN7,
++	.conn8 = MT6765_AFE_CONN8,
++	.conn9 = MT6765_AFE_CONN9,
++	.conn10 = MT6765_AFE_CONN10,
++	.reset_irq = true,
++	.clear_irq_miss = true,
++	.irq_data = mt6765_irq_data,
++	.memif_irqs = mt6765_memif_irqs,
++	.ul_rate_codes = mt6765_ul_rate_codes,
++	.dl_rate_codes = mt6765_dl_rate_codes,
++};
++
+ static const struct regmap_config mt8365_afe_regmap_config = {
+ 	.reg_bits = 32,
+ 	.reg_stride = 4,
+@@ -1916,8 +2082,11 @@ static const struct regmap_config mt8365_afe_regmap_config = {
+ static irqreturn_t mt8365_afe_irq_handler(int irq, void *dev_id)
+ {
+ 	struct mtk_base_afe *afe = dev_id;
++	struct mt8365_afe_private *afe_priv = afe->platform_priv;
++	const struct mt8365_afe_soc_data *soc_data = afe_priv->soc_data;
+ 	unsigned int reg_value;
+ 	unsigned int mcu_irq_mask;
++	u32 clr = 0;
+ 	int i, ret;
+ 
+ 	ret = regmap_read(afe->regmap, AFE_IRQ_MCU_STATUS, &reg_value);
+@@ -1949,13 +2118,25 @@ static irqreturn_t mt8365_afe_irq_handler(int irq, void *dev_id)
+ 		if (!(reg_value & (1 << mcu_irq->irq_data->irq_clr_shift)))
+ 			continue;
+ 
++		clr |= 1 << mcu_irq->irq_data->irq_clr_shift;
+ 		snd_pcm_period_elapsed(memif->substream);
+ 	}
+ 
+ err_irq:
+-	/* clear irq */
+-	regmap_write(afe->regmap, AFE_IRQ_MCU_CLR,
+-		     reg_value & AFE_IRQ_STATUS_BITS);
++	if (soc_data->clear_irq_miss) {
++		/*
++		 * MT6765 shares a level IRQ line: also clear the miss bit
++		 * (bit N+16) of every IRQ we just handled, otherwise the line
++		 * stays asserted and the handler storms.
++		 */
++		if (!clr)
++			clr = reg_value & AFE_IRQ_STATUS_BITS;
++		clr |= clr << 16;
++		regmap_write(afe->regmap, AFE_IRQ_MCU_CLR, clr);
++	} else {
++		regmap_write(afe->regmap, AFE_IRQ_MCU_CLR,
++			     reg_value & AFE_IRQ_STATUS_BITS);
++	}
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -2098,10 +2279,62 @@ static const dai_register_cb dai_register_cbs[] = {
+ 	mt8365_dai_memif_register,
+ };
+ 
++/*
++ * The connection-matrix registers differ between MT8365 and MT6765.  The DAPM
++ * mixers encode the register in the kcontrol private data, so give the four
++ * affected mixers private copies that point at the SoC-specific register.
++ */
++static void mt8365_afe_fixup_conn_mix(struct device *dev,
++				      struct snd_kcontrol_new *mix, int num,
++				      u32 reg)
++{
++	int i;
++
++	if (!reg)
++		return;
++
++	for (i = 0; i < num; i++) {
++		struct soc_mixer_control *mc;
++		const struct soc_mixer_control *old;
++
++		old = (const void *)mix[i].private_value;
++		if (!old)
++			continue;
++
++		mc = devm_kmemdup(dev, old, sizeof(*mc), GFP_KERNEL);
++		if (!mc)
++			return;
++
++		mc->reg = reg;
++		mc->rreg = reg;
++		mix[i].private_value = (unsigned long)mc;
++	}
++}
++
++static void mt8365_afe_apply_soc_data(struct mtk_base_afe *afe)
++{
++	struct mt8365_afe_private *afe_priv = afe->platform_priv;
++	const struct mt8365_afe_soc_data *soc_data = afe_priv->soc_data;
++
++	mt8365_afe_fixup_conn_mix(afe->dev, mt8365_afe_o07_mix,
++				  ARRAY_SIZE(mt8365_afe_o07_mix),
++				  soc_data->conn7);
++	mt8365_afe_fixup_conn_mix(afe->dev, mt8365_afe_o08_mix,
++				  ARRAY_SIZE(mt8365_afe_o08_mix),
++				  soc_data->conn8);
++	mt8365_afe_fixup_conn_mix(afe->dev, mt8365_afe_o09_mix,
++				  ARRAY_SIZE(mt8365_afe_o09_mix),
++				  soc_data->conn9);
++	mt8365_afe_fixup_conn_mix(afe->dev, mt8365_afe_o10_mix,
++				  ARRAY_SIZE(mt8365_afe_o10_mix),
++				  soc_data->conn10);
++}
++
+ static int mt8365_afe_pcm_dev_probe(struct platform_device *pdev)
+ {
+ 	struct mtk_base_afe *afe;
+ 	struct mt8365_afe_private *afe_priv;
++	const struct mt8365_afe_soc_data *soc_data;
+ 	struct device *dev;
+ 	int ret, i, sel_irq;
+ 	unsigned int irq_id;
+@@ -2121,6 +2354,11 @@ static int mt8365_afe_pcm_dev_probe(struct platform_device *pdev)
+ 	afe->dev = &pdev->dev;
+ 	dev = afe->dev;
+ 
++	soc_data = of_device_get_match_data(dev);
++	if (!soc_data)
++		return -EINVAL;
++	afe_priv->soc_data = soc_data;
++
+ 	spin_lock_init(&afe_priv->afe_ctrl_lock);
+ 	mutex_init(&afe_priv->afe_clk_mutex);
+ 
+@@ -2164,7 +2402,16 @@ static int mt8365_afe_pcm_dev_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	for (i = 0; i < afe->irqs_size; i++)
+-		afe->irqs[i].irq_data = &irq_data[i];
++		afe->irqs[i].irq_data = &soc_data->irq_data[i];
++
++	/* MT6765 vendor manager starts from a clean IRQ/MCU state. */
++	if (soc_data->reset_irq) {
++		regmap_write(afe->regmap, MT6765_AFE_IRQ_MCU_CON, 0);
++		regmap_write(afe->regmap, MT6765_AFE_IRQ_MCU_CON1, 0);
++		regmap_write(afe->regmap, MT6765_AFE_IRQ_MCU_CON2, 0);
++		regmap_write(afe->regmap, MT6765_AFE_IRQ_MCU_EN, 0);
++		regmap_write(afe->regmap, MT6765_AFE_IRQ_MCU_CLR, 0xffffffff);
++	}
+ 
+ 	ret = platform_get_irq(pdev, 0);
+ 	if (ret < 0)
+@@ -2198,7 +2445,7 @@ static int mt8365_afe_pcm_dev_probe(struct platform_device *pdev)
+ 
+ 	for (i = 0; i < afe->memif_size; i++) {
+ 		afe->memif[i].data = &memif_data[i];
+-		sel_irq = memif_specified_irqs[i];
++		sel_irq = soc_data->memif_irqs[i];
+ 		if (sel_irq >= 0) {
+ 			afe->memif[i].irq_usage = sel_irq;
+ 			afe->memif[i].const_irq = 1;
+@@ -2230,6 +2477,8 @@ static int mt8365_afe_pcm_dev_probe(struct platform_device *pdev)
+ 				  afe_priv->clocks[MT8365_CLK_TOP_AUD_SEL],
+ 				  afe_priv->clocks[MT8365_CLK_CLK26M]);
+ 
++	mt8365_afe_apply_soc_data(afe);
++
+ 	ret = devm_snd_soc_register_component(&pdev->dev,
+ 					      &mtk_afe_pcm_platform,
+ 					      afe->dai_drivers,
+@@ -2255,7 +2504,8 @@ static void mt8365_afe_pcm_dev_remove(struct platform_device *pdev)
+ }
+ 
+ static const struct of_device_id mt8365_afe_pcm_dt_match[] = {
+-	{ .compatible = "mediatek,mt8365-afe-pcm", },
++	{ .compatible = "mediatek,mt8365-afe-pcm", .data = &mt8365_soc_data },
++	{ .compatible = "mediatek,mt6765-afe-pcm", .data = &mt6765_soc_data },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, mt8365_afe_pcm_dt_match);
+diff --git a/sound/soc/mediatek/mt8365/mt8365-dai-adda.c b/sound/soc/mediatek/mt8365/mt8365-dai-adda.c
+index a04c24bbf..a2261f6e3 100644
+--- a/sound/soc/mediatek/mt8365/mt8365-dai-adda.c
++++ b/sound/soc/mediatek/mt8365/mt8365-dai-adda.c
+@@ -16,6 +16,42 @@
+ 
+ static int adda_afe_on_ref_cnt;
+ 
++/* Index ADDA rate-code tables in ascending sample-rate order. */
++static int mt8365_rate_index(unsigned int rate)
++{
++	switch (rate) {
++	case 8000:
++		return 0;
++	case 16000:
++		return 1;
++	case 32000:
++		return 2;
++	case 48000:
++		return 3;
++	case 96000:
++		return 4;
++	case 192000:
++		return 5;
++	default:
++		return 3;
++	}
++}
++
++static unsigned int mt8365_adda_rate_code(struct mtk_base_afe *afe,
++					  unsigned int rate, bool dl)
++{
++	struct mt8365_afe_private *afe_priv = afe->platform_priv;
++	const struct mt8365_afe_soc_data *soc_data = afe_priv->soc_data;
++	const u8 *codes = dl ? soc_data->dl_rate_codes
++			     : soc_data->ul_rate_codes;
++
++	if (codes)
++		return codes[mt8365_rate_index(rate)];
++
++	return dl ? mtk_adda_dl_rate_transform(afe, rate)
++		  : mtk_adda_ul_rate_transform(afe, rate);
++}
++
+ /* DAI Drivers */
+ 
+ static int mt8365_dai_set_adda_out(struct mtk_base_afe *afe, unsigned int rate)
+@@ -28,7 +64,7 @@ static int mt8365_dai_set_adda_out(struct mtk_base_afe *afe, unsigned int rate)
+ 		val = 0;
+ 
+ 	val |= FIELD_PREP(AFE_ADDA_DL_SAMPLING_RATE,
+-		mtk_adda_dl_rate_transform(afe, rate));
++			  mt8365_adda_rate_code(afe, rate, true));
+ 	val |= AFE_ADDA_DL_8X_UPSAMPLE |
+ 	       AFE_ADDA_DL_MUTE_OFF_CH1 |
+ 	       AFE_ADDA_DL_MUTE_OFF_CH2 |
+@@ -52,7 +88,7 @@ static int mt8365_dai_set_adda_in(struct mtk_base_afe *afe, unsigned int rate)
+ 	unsigned int val;
+ 
+ 	val = FIELD_PREP(AFE_ADDA_UL_SAMPLING_RATE,
+-			 mtk_adda_ul_rate_transform(afe, rate));
++			 mt8365_adda_rate_code(afe, rate, false));
+ 	regmap_update_bits(afe->regmap, AFE_ADDA_UL_SRC_CON0,
+ 			   AFE_ADDA_UL_SAMPLING_RATE, val);
+ 	/* Using Internal ADC */
