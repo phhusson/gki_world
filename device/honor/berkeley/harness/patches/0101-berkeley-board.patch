@@ -1,0 +1,884 @@
+diff --git a/arch/arm/Kconfig b/arch/arm/Kconfig
+index 93a0c663..93024439 100644
+--- a/arch/arm/Kconfig
++++ b/arch/arm/Kconfig
+@@ -1648,6 +1648,19 @@ config TARGET_HIKEY960
+ 	  Support for HiKey960 96boards platform. It features a HI3660
+ 	  SoC, with 4xA73 CPU, 4xA53 CPU, MALI-G71 GPU, and 3GB RAM.
+ 
++config TARGET_BERKELEY
++	bool "Support Honor View 10 (BKL, Kirin 970)"
++	select ARM64
++	select DM
++	select DM_SERIAL
++	select OF_CONTROL
++	select PL01X_SERIAL
++	imply CMD_DM
++	help
++	  Support for the Honor View 10 (BKL-AL00/BKL-L09/BKL-L04), a
++	  Kirin 970 (hi3670) phone.  This is a development-only second-stage
++	  payload that chainloads from the stock Huawei first stage.
++
+ config TARGET_POPLAR
+ 	bool "Support Poplar 96boards Enterprise Edition Platform"
+ 	select ARM64
+@@ -2507,6 +2520,7 @@ source "board/grinn/chiliboard/Kconfig"
+ source "board/hisilicon/hikey/Kconfig"
+ source "board/hisilicon/hikey960/Kconfig"
+ source "board/hisilicon/poplar/Kconfig"
++source "board/honor/berkeley/Kconfig"
+ source "board/isee/igep003x/Kconfig"
+ source "board/kontron/sl28/Kconfig"
+ source "board/myir/mys_6ulx/Kconfig"
+diff --git a/arch/arm/dts/Makefile b/arch/arm/dts/Makefile
+index 22f10c8e..6b21e35c 100644
+--- a/arch/arm/dts/Makefile
++++ b/arch/arm/dts/Makefile
+@@ -17,6 +17,7 @@ dtb-$(CONFIG_ARCH_EXYNOS4) += exynos4210-origen.dtb \
+ 
+ dtb-$(CONFIG_TARGET_HIKEY) += hi6220-hikey.dtb
+ dtb-$(CONFIG_TARGET_HIKEY960) += hi3660-hikey960.dtb
++dtb-$(CONFIG_TARGET_BERKELEY) += hi3670-berkeley.dtb
+ 
+ dtb-$(CONFIG_TARGET_POPLAR) += hi3798cv200-poplar.dtb
+ 
+diff --git a/arch/arm/dts/hi3670-berkeley.dts b/arch/arm/dts/hi3670-berkeley.dts
+new file mode 100644
+index 00000000..9ead68a8
+--- /dev/null
++++ b/arch/arm/dts/hi3670-berkeley.dts
+@@ -0,0 +1,128 @@
++// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
++/*
++ * gki_world development bootloader device tree for the Honor View 10
++ * (BKL-AL00/BKL-L09/BKL-L04, Kirin 970 / hi3670).
++ *
++ * Deliberately minimal: UART, USB gadget and the watchdog only.  The stock
++ * Huawei first stage (fastboot) has already configured DDR, the debug UART
++ * pinmux/baud and the USB PHY; this tree describes just enough for U-Boot to
++ * use them and publishes the two clean DRAM windows that avoid the stock
++ * firmware reserved island (HHEE, secos, bl31, sensorhub).
++ */
++
++/dts-v1/;
++
++/ {
++	model = "gki_world Honor View 10 (BKL) development board";
++	compatible = "gkiw,berkeley", "hisilicon,hi3670";
++
++	#address-cells = <2>;
++	#size-cells = <2>;
++
++	aliases {
++		serial0 = &nulldev_serial;
++	};
++
++	chosen {
++		stdout-path = "serial0";
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		/*
++		 * The stock first stage leaves the Kirin display controller
++		 * scanning the 48 MiB logo buffer at 0x10600000.  Continue
++		 * using the first 1080x2160x4 frame so the U-Boot console is
++		 * visible on the phone screen without reinitialising the panel.
++		 * The vendor kernel keeps the same buffer for its own
++		 * fastboot-to-kernel transition.
++		 */
++		framebuffer0: framebuffer@10600000 {
++			compatible = "simple-framebuffer";
++			reg = <0x0 0x10600000 0x0 0x008e6000>;
++			width = <1080>;
++			height = <2160>;
++			stride = <((1080) * 4)>;
++			format = "a8r8g8b8";
++			rot = <0>;
++		};
++	};
++
++	memory@0 {
++		device_type = "memory";
++		reg = <0x0 0x0 0x0 0x10000000
++		       0x0 0x22000000 0x0 0x16000000>;
++	};
++
++	psci {
++		compatible = "arm,psci-0.2";
++		/*
++		 * The stock bootloader loads HHEE at 0x14200000 and reports
++		 * "new psci_method is hvc".  U-Boot runs at EL1 under that
++		 * hypervisor, so PSCI must use HVC, not SMC.
++		 */
++		method = "hvc";
++	};
++
++	/* SP805 AP watchdog.  The first stage leaves it stopped. */
++	wdt_clk: wdt-clk {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <32768>;
++	};
++
++	/*
++	 * Production Huawei bootloaders gate UART0 (0xfdf02000) before handing
++	 * off to the kernel, so any PL011 register read/TX-FIFO poll hangs
++	 * display_options().  Use U-Boot's nulldev serial sink here; console
++	 * output still goes to CONSOLE_RECORD, ramoops and vidconsole.
++	 */
++	nulldev_serial: serial-nulldev {
++		compatible = "nulldev-serial";
++		status = "okay";
++	};
++
++	uart0: serial@fdf02000 {
++		compatible = "arm,pl011", "arm,primecell";
++		reg = <0x0 0xfdf02000 0x0 0x1000>;
++		skip-init;
++		status = "disabled";
++	};
++
++	watchdog@e8a06000 {
++		compatible = "arm,sp805";
++		reg = <0x0 0xe8a06000 0x0 0x1000>;
++		clocks = <&wdt_clk>;
++		status = "okay";
++	};
++
++	/*
++	 * Kirin 970 USB3 OTG wrapper at 0xff200000 and the DWC3 core at
++	 * 0xff100000.  The first stage already powers the controller and PHY
++	 * because it uses the same port for fastboot; U-Boot only reinitialises
++	 * the core and registers the fastboot gadget.
++	 */
++	usb0: usb@ff200000 {
++		compatible = "hisilicon,hi3670-dwc3";
++		reg = <0x0 0xff200000 0x0 0x1000>;
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++		dr_mode = "peripheral";
++		status = "okay";
++
++		dwc3@ff100000 {
++			compatible = "snps,dwc3";
++			reg = <0x0 0xff100000 0x0 0x100000>;
++			dr_mode = "peripheral";
++			phy_type = "utmi";
++			snps,dis_u2_susphy_quirk;
++			snps,dis_u3_susphy_quirk;
++			snps,dis-del-phy-power-chg-quirk;
++			snps,tx_de_emphasis_quirk;
++			snps,tx_de_emphasis = <1>;
++			maximum-speed = "high-speed";
++			status = "okay";
++		};
++	};
++};
+diff --git a/board/honor/berkeley/Kconfig b/board/honor/berkeley/Kconfig
+new file mode 100644
+index 00000000..db081569
+--- /dev/null
++++ b/board/honor/berkeley/Kconfig
+@@ -0,0 +1,15 @@
++if TARGET_BERKELEY
++
++config SYS_BOARD
++	default "berkeley"
++
++config SYS_VENDOR
++	default "honor"
++
++config SYS_SOC
++	default "hi3670"
++
++config SYS_CONFIG_NAME
++	default "berkeley"
++
++endif
+diff --git a/board/honor/berkeley/MAINTAINERS b/board/honor/berkeley/MAINTAINERS
+new file mode 100644
+index 00000000..f38f4b50
+--- /dev/null
++++ b/board/honor/berkeley/MAINTAINERS
+@@ -0,0 +1,7 @@
++Honor View 10 (BKL) development board
++M:	Pierre-Hugues Husson <phh@phh.me>
++S:	Maintained
++F:	board/honor/berkeley/
++F:	configs/berkeley_defconfig
++F:	include/configs/berkeley.h
++F:	arch/arm/dts/hi3670-berkeley.dts
+diff --git a/board/honor/berkeley/Makefile b/board/honor/berkeley/Makefile
+new file mode 100644
+index 00000000..7b8d6939
+--- /dev/null
++++ b/board/honor/berkeley/Makefile
+@@ -0,0 +1,5 @@
++# SPDX-License-Identifier: GPL-2.0+
++#
++# Honor View 10 (BKL, Kirin 970) development board
++
++obj-y := berkeley.o
+diff --git a/board/honor/berkeley/berkeley.c b/board/honor/berkeley/berkeley.c
+new file mode 100644
+index 00000000..2eefca89
+--- /dev/null
++++ b/board/honor/berkeley/berkeley.c
+@@ -0,0 +1,561 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Honor View 10 (BKL, Kirin 970 / hi3670) development board
++ *
++ * This is the gki_world second-stage payload.  The stock Huawei first stage
++ * has already initialised DDR, the debug UART and the USB PHY, so the board
++ * code only publishes the two clean DRAM windows (low 256 MiB plus the high
++ * fastboot window) and the fastboot identities.  The stock firmware reserved
++ * island (HHEE, secos, bl31, sensorhub and friends) is deliberately left out
++ * of both the memory map and the published DRAM banks.
++ */
++
++#include <asm/armv8/mmu.h>
++#include <asm/global_data.h>
++#include <asm/io.h>
++#include <cpu_func.h>
++#include <cyclic.h>
++#include <dm/device.h>
++#include <dm/uclass.h>
++#include <env.h>
++#include <init.h>
++#include <linux/delay.h>
++#include <linux/kernel.h>
++#include <linux/sizes.h>
++#include <linux/string.h>
++#include <stdio.h>
++#include <sysreset.h>
++#include <video.h>
++#include <video_console.h>
++
++DECLARE_GLOBAL_DATA_PTR;
++
++/*
++ * Bringup log handoff.  There is no reachable UART or video console on the
++ * BKL yet, so mirror the gkiw 2ndstage console ring into the kernel's
++ * ramoops console zone at 0x20a00000.  The stock kernel exposes it through
++ * /sys/fs/pstore after the next normal boot.
++ */
++#define GKIW_LOG_MAGIC			0x474c4b32
++#define GKIW_RAMOOPS_CONSOLE		0x20a60000UL
++#define GKIW_RAMOOPS_CONSOLE_SIZE	0x00080000UL
++
++struct gkiw_log_hdr {
++	u32 magic;
++	u32 head;
++	u32 used;
++	u32 size;
++	u32 seq;
++	u32 reserved;
++};
++
++struct persistent_ram_hdr {
++	u32 sig;
++	u32 start;
++	u32 size;
++};
++
++static struct cyclic_info gkiw_ramoops_cyclic;
++
++static void gkiw_ramoops_sync(struct cyclic_info *c)
++{
++	struct gkiw_log_hdr *hdr = (struct gkiw_log_hdr *)
++		(CONFIG_GKIW_LOG_ADDR + CONFIG_GKIW_LOG_SIZE / 2);
++	struct persistent_ram_hdr *pr =
++		(struct persistent_ram_hdr *)GKIW_RAMOOPS_CONSOLE;
++	char *src = (char *)(hdr + 1);
++	char *dst = (char *)(pr + 1);
++	u32 used, head, size, first, cap;
++
++	if (hdr->magic != GKIW_LOG_MAGIC)
++		return;
++
++	used = hdr->used;
++	head = hdr->head;
++	size = hdr->size;
++	if (!used || !size || used > size)
++		return;
++
++	cap = GKIW_RAMOOPS_CONSOLE_SIZE - sizeof(*pr);
++	if (used > cap)
++		used = cap;
++
++	first = (head + size - used) % size;
++	if (first + used <= size) {
++		memcpy(dst, src + first, used);
++	} else {
++		u32 n = size - first;
++
++		memcpy(dst, src + first, n);
++		memcpy(dst + n, src, used - n);
++	}
++
++	pr->sig = 0x43474244;	/* persistent_ram PERSISTENT_RAM_SIG */
++	pr->start = 0;
++	pr->size = used;
++	flush_dcache_range(GKIW_RAMOOPS_CONSOLE,
++			   GKIW_RAMOOPS_CONSOLE + sizeof(*pr) + used);
++}
++
++/*
++ * USB bring-up for the Kirin 970 DWC3 block.
++ *
++ * The first stage uses this same controller for its own fastboot, but it
++ * gates the USB clocks and re-muxes the combo PHY before handing off.  What
++ * follows is a direct port of the vendor dwc3-feb driver (feb_usb3phy_init,
++ * feb_shared_phy_init, dwc3_release and config_usb_phy_controller) so the
++ * generic U-Boot DWC3 driver finds a powered, clocked USB2 PHY.
++ *
++ * Clock topology (from the stock DT and mainline clk-hi3670):
++ *   CRG 0x000 bit 25     gt_hclk_usb3otg_misc
++ *   CRG 0x000 bits 27/28 ppll3_en_cpu/mdm
++ *   CRG 0x040 bit 0      gt_clk_usb3otg_ref   (clk_usb3phy_ref, 19.2 MHz)
++ *   CRG 0x040 bit 1      gt_aclk_usb3otg
++ *   CRG 0x410 bit 19     gt_clk_usb2phy_ref
++ *   CRG 0x460 bits 20/21 ppll3_gt_cpu/mdm
++ *   CRG 0x148 bit 25     drop usb refclk isolation
++ *   PCTRL 0x010 bit 1    USB TCXO enable (ABB 192 MHz into the PHY)
++ */
++#define HI3670_PERI_CRG_BASE	0xfff35000UL
++#define HI3670_PCTRL_BASE	0xe8a09000UL
++#define HI3670_SCTRL_BASE	0xfff0a000UL
++#define HI3670_USB_WRAPPER	0xff200000UL
++
++/* Vendor PHY-CR bit-banged interface (misc 0x54 control, 0x58 data). */
++#define USB_CR_CTRL		0x54
++#define USB_CR_DATA		0x58
++#define USB_CR_ACK		(1 << 7)
++#define USB_CR_WR_EN		(1 << 5)
++#define USB_CR_RD_EN		(1 << 3)
++#define USB_CR_SEL		(1 << 4)
++#define USB_CR_CLK		(1 << 2)
++
++static void usb_cr_clk(void __iomem *base)
++{
++	u32 v = readl(base + USB_CR_CTRL);
++
++	writel(v | USB_CR_CLK, base + USB_CR_CTRL);
++	writel(v & ~USB_CR_CLK, base + USB_CR_CTRL);
++}
++
++static void usb_cr_wait_ack(void __iomem *base)
++{
++	int i = 1000;
++
++	while (!(readl(base + USB_CR_CTRL) & USB_CR_ACK) && i--)
++		usb_cr_clk(base);
++}
++
++static u16 usb_cr_read(void __iomem *base, u32 addr)
++{
++	u32 v;
++	int i;
++
++	for (i = 0; i < 100; i++)
++		usb_cr_clk(base);
++
++	v = readl(base + USB_CR_CTRL) | USB_CR_SEL;
++	writel(v, base + USB_CR_CTRL);
++
++	v = (readl(base + USB_CR_CTRL) & 0xffff) | (addr << 16);
++	writel(v, base + USB_CR_CTRL);
++
++	v = readl(base + USB_CR_CTRL) | USB_CR_RD_EN;
++	writel(v, base + USB_CR_CTRL);
++	usb_cr_clk(base);
++	writel(v & ~USB_CR_RD_EN, base + USB_CR_CTRL);
++
++	usb_cr_wait_ack(base);
++
++	return (readl(base + USB_CR_DATA) >> 16) & 0xffff;
++}
++
++static void usb_cr_write(void __iomem *base, u32 addr, u16 val)
++{
++	u32 v;
++	int i;
++
++	for (i = 0; i < 100; i++)
++		usb_cr_clk(base);
++
++	v = readl(base + USB_CR_CTRL) | USB_CR_SEL;
++	writel(v, base + USB_CR_CTRL);
++
++	v = (readl(base + USB_CR_CTRL) & 0xffff) | (addr << 16);
++	writel(v, base + USB_CR_CTRL);
++
++	writel(val, base + USB_CR_DATA);
++
++	v = readl(base + USB_CR_CTRL) | USB_CR_WR_EN;
++	writel(v, base + USB_CR_CTRL);
++	usb_cr_clk(base);
++	writel(v & ~USB_CR_WR_EN, base + USB_CR_CTRL);
++
++	usb_cr_wait_ack(base);
++}
++
++/*
++ * dwc3_set_highspeed_only(): force the combo PHY into USB2-only mode.  The
++ * first stage's panel/DP usage can leave it in DP/SS mode, in which case a
++ * high-speed fastboot gadget never trains.
++ */
++static void gkiw_usb_highspeed_only(void __iomem *base)
++{
++	u16 v;
++	int i;
++
++	for (i = 0; i < 10; i++) {
++		if (usb_cr_read(base, 0) == 0x74cd)
++			break;
++		udelay(1);
++	}
++
++	v = usb_cr_read(base, 5);
++	usb_cr_write(base, 5, v | (1 << 15) | 1);
++
++	setbits_le32(base + 0x04, 1 << 1);	/* disable SS port */
++	clrbits_le32(base + 0x7c, 0xf0);
++	udelay(100);
++}
++
++/* dwc3_hisi_lscdtimer_set(): core link-training timers. */
++static void gkiw_usb_lscd_timers(void)
++{
++	void __iomem *c = (void __iomem *)0xff100000UL;
++	u32 v;
++
++	writel(0x47e1f4, c + 0xd02c);
++	writel(0x753546, c + 0xd030);
++
++	v = readl(c + 0xd024);
++	v &= ~(0x1f << 16);
++	v |= (11 << 16);
++	writel(v, c + 0xd024);
++	writel(readl(c + 0xd024) | (1 << 15), c + 0xd024);
++
++	writel(0x940060, c + 0xd004);
++
++	v = readl(c + 0xc12c) & ~(1 << 13);
++	writel(v, c + 0xc12c);
++
++	v = readl(c + 0xd020);
++	v &= ~(0xff << 20);
++	v |= (0xd9 << 20);
++	writel(v, c + 0xd020);
++
++	writel(readl(c + 0xc11c) | (1 << 13), c + 0xc11c);
++}
++
++static void gkiw_usb_init(void)
++{
++	void __iomem *crg = (void __iomem *)HI3670_PERI_CRG_BASE;
++	void __iomem *pctrl = (void __iomem *)HI3670_PCTRL_BASE;
++	void __iomem *sctrl = (void __iomem *)HI3670_SCTRL_BASE;
++	void __iomem *base = (void __iomem *)HI3670_USB_WRAPPER;
++	u32 temp;
++
++	/*
++	 * 1. dwc3_misc_ctrl_get(): open hclk_usb3otg_misc (CRG PEREN0 bit 25)
++	 *    then assert and release the misc + 32K resets (PERRSTEN4/DIS4).
++	 */
++	writel((1 << 25) | (1 << 27) | (1 << 28), crg + 0x000);
++	writel((1 << 20) | (1 << 21), crg + 0x460);
++	writel((1 << 6) | (1 << 7), crg + 0x090);
++	udelay(100);
++	writel((1 << 6) | (1 << 7), crg + 0x094);
++	udelay(100);
++
++	/*
++	 * 2. dwc3_phy_release(): unreset BOTH USB2 PHY (bit 0) and USB31
++	 *    combo PHY (bit 1), then configure the combo PHY reference clock.
++	 */
++	setbits_le32(base + 0xa0, (1 << 0) | (1 << 1));
++	udelay(100);
++
++	/* set_combophy_clk(): SCTRL_SCDEEPSLEEPED bit 20 == 0 -> ABB clock. */
++	if (!(readl(sctrl + 0x08) & (1 << 20))) {
++		writel(1 << 25, crg + 0x148);		/* ISODIS: USB_REFCLK_ISO_EN */
++		writel((1 << 1) | (1 << 17), pctrl + 0x010); /* clk_usb_tcxo_en */
++		mdelay(10);
++		clrbits_le32(pctrl + 0x64, 1 << 25);	/* PCTRL_PERI_CTRL24: ABB */
++	} else {
++		setbits_le32(base + 0x54, 1 << 12);	/* pad clock */
++		setbits_le32(base + 0xa0, 1 << 4);
++		temp = readl(base + 0x1c);
++		temp &= ~(0x3 << 3);
++		temp |= (0x2 << 3);
++		writel(temp, base + 0x1c);
++		writel(1 << 19, crg + 0x410);		/* PEREN6: usb2phy_ref */
++	}
++
++	/*
++	 * 3. dwc3_open_controller_clk(): open aclk_usb3otg (bit 1) and
++	 *    clk_usb3otg_ref (bit 0) in PEREN4, and switch PHY to controller.
++	 */
++	writel((1 << 0) | (1 << 1), crg + 0x040);
++	writel(1 << 19, crg + 0x410);
++	clrbits_le32(base + 0xa0, (1 << 4) | (1 << 5));
++	setbits_le32(base + 0x1c, (1 << 3) | (1 << 4));
++
++	/* 4. config_usb_phy_controller(): PHY power and TCA mux. */
++	clrbits_le32(base + 0x14, 1);
++	clrbits_le32(base + 0x50, 1 << 23);
++	setbits_le32(base + 0x54, (1 << 1) | (1 << 9) | (1 << 11));
++	writel(0xffff, base + 0x208);
++	writel(0x3, base + 0x204);
++	clrbits_le32(base + 0x200, (1 << 0) | (1 << 1));
++	setbits_le32(base + 0x210, 1 << 4);
++	temp = readl(base + 0x214);
++	temp &= ~(0x3 | (0x3 << 3));
++	temp |= 0x1 | (0x2 << 3);
++	writel(temp, base + 0x214);
++	setbits_le32(base + 0x240, 0x3 | (0x3 << 2));
++	setbits_le32(base + 0x5c, 1 << 1);
++
++	/* 5. dwc3_release(): release USB2 PHY, force HS, unreset controller. */
++	setbits_le32(base + 0xa0, 1 << 0);
++	gkiw_usb_highspeed_only(base);
++	setbits_le32(base + 0x7c, 1 << 30);
++	setbits_le32(base + 0xa0, (1 << 8) | (1 << 9));
++	udelay(100);
++
++	/* "set vbus valid" as written by the vendor driver. */
++	setbits_le32(base + 0x00, (1 << 6) | (1 << 7));
++	setbits_le32(base + 0x0c, (1 << 5) | (1 << 6));
++	udelay(100);
++
++	/* Ensure BC1.2 charger-detection mode is off so D+/D- belong to DWC3. */
++	clrbits_le32(base + 0x34, 1);
++
++	/* Device-mode high-speed PHY eye diagram from stock BKL DT. */
++	writel(0x023de7e7, base + 0x10);
++
++	gkiw_usb_lscd_timers();
++}
++
++/*
++ * Diagnostic markers for the stock ramoops layout.  The console zone is
++ * expected at 0x20a60000; also mark 0x20a00000 (the record area if the zone
++ * order is different) and 0x20ae0000 (pmsg).  The next stock boot will show
++ * which marker, if any, survives in /sys/fs/pstore.
++ */
++static void gkiw_pstore_markers(void)
++{
++	static const struct {
++		ulong addr;
++		const char *msg;
++	} marks[] = {
++		{ 0x20a00000UL, "GKIW-MARK-20A00000\n" },
++		{ 0x20ae0000UL, "GKIW-MARK-20AE0000\n" },
++	};
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(marks); i++) {
++		struct persistent_ram_hdr *pr =
++			(struct persistent_ram_hdr *)marks[i].addr;
++		int len = strlen(marks[i].msg);
++
++		memcpy(pr + 1, marks[i].msg, len);
++		pr->sig = 0x43474244;
++		pr->start = 0;
++		pr->size = len;
++		flush_dcache_range(marks[i].addr,
++				   marks[i].addr + sizeof(*pr) + len);
++	}
++}
++
++/*
++ * The first stage's overlay is alpha-blended over its own boot warning at the
++ * same physical buffer.  U-Boot's default 32bpp background is transparent, so
++ * the warning shows through and the console looks like garbage.  Force an
++ * opaque black background and clear/restart the console once video is up.
++ */
++#if CONFIG_IS_ENABLED(VIDEO)
++static void gkiw_video_opaque(void)
++{
++	struct udevice *vdev, *cons;
++	struct video_priv *priv;
++
++	if (uclass_first_device_err(UCLASS_VIDEO, &vdev))
++		return;
++
++	priv = dev_get_uclass_priv(vdev);
++	priv->colour_fg = 0xffffffff;
++	priv->colour_bg = 0xff000000;
++
++	if (!uclass_first_device_err(UCLASS_VIDEO_CONSOLE, &cons))
++		vidconsole_clear_and_reset(cons);
++}
++#endif
++
++/*
++ * Split memory map that skips the stock firmware reserved island at
++ * 0x13600000..0x20c00000 (supersonic, iommu_pgtable, HHEE, ivp, secos,
++ * bl31, sensorhub and dp-dhcp).  Only the low normal RAM window, the
++ * bootloader logo buffer, the stock ramoops window and the high fastboot
++ * window are mapped.  The peripheral block covers the UART, USB, watchdog
++ * and the CRG/PCTRL/SCTRL registers.
++ *
++ * The logo buffer at 0x10600000 is mapped uncached (MT_NORMAL_NC) because
++ * the display controller is not cache-coherent; leaving it cached meant the
++ * panel never saw the console writes.
++ */
++static struct mm_region hi3670_mem_map[] = {
++	{
++		/* Low normal RAM below logo-buffer (U-Boot, kernel/ramdisk/DTB) */
++		.virt = 0x00000000UL,
++		.phys = 0x00000000UL,
++		.size = 0x10600000UL,
++		.attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL) |
++			 PTE_BLOCK_INNER_SHARE,
++	}, {
++		/* Bootloader logo-buffer framebuffer, uncached for panel coherency */
++		.virt = 0x10600000UL,
++		.phys = 0x10600000UL,
++		.size = 0x03000000UL,
++		.attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL_NC) |
++			 PTE_BLOCK_NON_SHARE |
++			 PTE_BLOCK_PXN | PTE_BLOCK_UXN,
++	}, {
++		/* Stock ramoops console/pstore window */
++		.virt = 0x20a00000UL,
++		.phys = 0x20a00000UL,
++		.size = 0x00100000UL,
++		.attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL) |
++			 PTE_BLOCK_INNER_SHARE |
++			 PTE_BLOCK_PXN | PTE_BLOCK_UXN,
++	}, {
++		/* High normal RAM: gkiw pstore/log (0x21000000) and fastboot buffer (0x22000000) */
++		.virt = 0x21000000UL,
++		.phys = 0x21000000UL,
++		.size = 0x17000000UL,
++		.attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL) |
++			 PTE_BLOCK_INNER_SHARE |
++			 PTE_BLOCK_PXN | PTE_BLOCK_UXN,
++	}, {
++		/* SoC MMIO: UART, USB, watchdog, CRG/PCTRL/SCTRL */
++		.virt = 0xe0000000UL,
++		.phys = 0xe0000000UL,
++		.size = 0x20000000UL,
++		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
++			 PTE_BLOCK_NON_SHARE |
++			 PTE_BLOCK_PXN | PTE_BLOCK_UXN,
++	}, {
++		/* List terminator */
++		0,
++	}
++};
++
++struct mm_region *mem_map = hi3670_mem_map;
++
++int dram_init(void)
++{
++	gd->ram_base = 0x00000000;
++	gd->ram_size = SZ_256M;
++
++	return 0;
++}
++
++int dram_init_banksize(void)
++{
++	gd->dram[0].start = 0x00000000;
++	gd->dram[0].size = SZ_256M;
++	gd->dram[1].start = 0x22000000;
++	gd->dram[1].size = 0x16000000;
++
++	return 0;
++}
++
++phys_addr_t board_get_usable_ram_top(phys_size_t total_size)
++{
++	/* Keep U-Boot relocation, stack, heap and TLB below logo-buffer. */
++	return SZ_256M;
++}
++
++#define HI3670_LOGO_BUFFER	0x10600000UL
++#define HI3670_WDT_BASE		0xe8a06000UL
++
++/*
++ * Stop the SP805 the first stage (or U-Boot's autostart) left running.  With
++ * CONFIG_WATCHDOG off nothing feeds it, so it otherwise resets the SoC after
++ * the programmed timeout while fastboot is idle.
++ */
++static void gkiw_wdt_stop(void)
++{
++	void __iomem *w = (void __iomem *)HI3670_WDT_BASE;
++
++	writel(0x1ACCE551, w + 0xC00);	/* unlock */
++	writel(0, w + 0x008);		/* WDTCONTROL = disable */
++	writel(1, w + 0xC00);		/* lock */
++}
++
++void mmu_setup(void)
++{
++	u64 mmfr0, ips, tcr;
++
++	if (!gd->arch.tlb_fillptr) {
++		u64 tlb_addr = gd->arch.tlb_addr;
++		u64 tlb_size = gd->arch.tlb_size;
++
++		gd->arch.tlb_fillptr = tlb_addr;
++		setup_pgtables();
++		gd->arch.tlb_size -= (uintptr_t)gd->arch.tlb_fillptr -
++				     (uintptr_t)gd->arch.tlb_addr;
++		gd->arch.tlb_addr = gd->arch.tlb_fillptr;
++		setup_pgtables();
++		gd->arch.tlb_emerg = gd->arch.tlb_addr;
++		gd->arch.tlb_addr = tlb_addr;
++		gd->arch.tlb_size = tlb_size;
++	}
++
++	/*
++	 * Kirin 970 HHEE rejects U-Boot's default TCR_EL1 (0x80803520, which
++	 * has A1=0, EPD1=1, T1SZ=0).  Matching the stock kernel's TTBR1/ASID
++	 * bits (A1=1, T1SZ=25, AS=1, TBI0=1, IPS=id_aa64mmfr0_el1[2:0]) with
++	 * T0SZ=32 is accepted by HHEE and matches U-Boot's 32-bit L1 table.
++	 */
++	asm volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(mmfr0));
++	ips = mmfr0 & 0x7ULL;
++	tcr = 0x00000030b5593520ULL | (ips << 32);
++
++	set_ttbr_tcr_mair(1, gd->arch.tlb_addr, tcr, 0x0000bbff440c0400ULL);
++}
++
++int board_early_init_f(void)
++{
++	return 0;
++}
++
++int board_init(void)
++{
++	return 0;
++}
++
++int board_late_init(void)
++{
++	/*
++	 * The Huawei efuse/die-id path is not implemented.  The USB topology
++	 * claim (gkiw-device) is the real identity; this serial just keeps
++	 * fastboot and a human able to tell this loader from the stock one.
++	 */
++	gkiw_wdt_stop();
++#if CONFIG_IS_ENABLED(VIDEO)
++	gd->flags &= ~GD_FLG_SILENT;
++	gkiw_video_opaque();
++	printf("\nGKIW berkeley (hi3670)\n");
++	video_sync_all();
++#endif
++	env_set("serial#", "GKIWBERKELEY");
++	env_set("board", "gkiw-berkeley");
++	env_set("platform", "hi3670");
++
++	gkiw_ramoops_sync(NULL);
++	cyclic_register(&gkiw_ramoops_cyclic, gkiw_ramoops_sync, 1000000,
++			"gkiw-ramoops");
++	gkiw_usb_init();
++	gkiw_pstore_markers();
++
++	return 0;
++}
++
++
+diff --git a/configs/berkeley_defconfig b/configs/berkeley_defconfig
+new file mode 100644
+index 00000000..d29581a2
+--- /dev/null
++++ b/configs/berkeley_defconfig
+@@ -0,0 +1,56 @@
++CONFIG_ARM=y
++CONFIG_COUNTER_FREQUENCY=19200000
++CONFIG_TARGET_BERKELEY=y
++CONFIG_SKIP_LOWLEVEL_INIT=y
++CONFIG_POSITION_INDEPENDENT=y
++CONFIG_TEXT_BASE=0x00081000
++CONFIG_SYS_MALLOC_LEN=0x2000000
++CONFIG_SYS_MALLOC_F_LEN=0x4000
++CONFIG_HAS_CUSTOM_SYS_INIT_SP_ADDR=y
++CONFIG_CUSTOM_SYS_INIT_SP_ADDR=0x0f000000
++# CONFIG_INIT_SP_RELATIVE is not set
++CONFIG_NR_DRAM_BANKS=2
++CONFIG_SYS_SDRAM_BASE=0x0
++CONFIG_SYS_LOAD_ADDR=0x22000000
++CONFIG_SYS_BOOTM_LEN=0x08000000
++CONFIG_DEFAULT_DEVICE_TREE="hi3670-berkeley"
++CONFIG_ARMV8_SWITCH_TO_EL1=y
++CONFIG_BAUDRATE=115200
++CONFIG_CLK=y
++CONFIG_DM_SERIAL=y
++CONFIG_NULLDEV_SERIAL=y
++# CONFIG_PL01X_SERIAL is not set
++CONFIG_BOARD_LATE_INIT=y
++CONFIG_BOARD_EARLY_INIT_F=y
++# CONFIG_DISPLAY_CPUINFO is not set
++CONFIG_VIDEO=y
++CONFIG_VIDEO_SIMPLE=y
++CONFIG_VIDEO_BPP32=y
++# CONFIG_VIDEO_FONT_8X16 is not set
++CONFIG_VIDEO_FONT_16X32=y
++CONFIG_CMD_SELECT_FONT=y
++# CONFIG_VIDEO_LOGO is not set
++CONFIG_CMD_BOOTM=y
++CONFIG_ANDROID_BOOT_IMAGE=y
++CONFIG_USB=y
++CONFIG_DM_USB_GADGET=y
++CONFIG_USB_DWC3=y
++CONFIG_USB_DWC3_GENERIC=y
++CONFIG_MISC=y
++CONFIG_USB_GADGET=y
++CONFIG_USB_GADGET_VENDOR_NUM=0x12d1
++CONFIG_USB_GADGET_PRODUCT_NUM=0x107e
++CONFIG_USB_FUNCTION_FASTBOOT=y
++CONFIG_FASTBOOT_BUF_ADDR=0x22000000
++CONFIG_FASTBOOT_BUF_SIZE=0x08000000
++CONFIG_CMD_FASTBOOT=y
++CONFIG_WDT=y
++CONFIG_WDT_SP805=y
++CONFIG_CMD_WDT=y
++CONFIG_ARM_PSCI_FW=y
++CONFIG_SYSRESET=y
++CONFIG_SYSRESET_PSCI=y
++CONFIG_CMD_GKIW=y
++CONFIG_USE_BOOTCOMMAND=y
++CONFIG_BOOTCOMMAND="fastboot usb 0"
++CONFIG_BOOTDELAY=1
+diff --git a/include/configs/berkeley.h b/include/configs/berkeley.h
+new file mode 100644
+index 00000000..04911851
+--- /dev/null
++++ b/include/configs/berkeley.h
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Honor View 10 (BKL, Kirin 970) development board
++ */
++
++#ifndef __CONFIG_BERKELEY_H
++#define __CONFIG_BERKELEY_H
++
++#define CFG_SYS_BAUDRATE_TABLE	{ 9600, 115200 }
++
++/*
++ * Addresses used by U-Boot's Android boot image parser for v3/v4 images and
++ * for the board's own boot images.  They are all inside the clean 256 MiB low
++ * window (0x00000000..0x10000000) and well below the high fastboot buffer at
++ * 0x22000000..0x2a000000.
++ */
++#define CFG_EXTRA_ENV_SETTINGS \
++	"stdin=serial\0" \
++	"stdout=serial,vidconsole\0" \
++	"stderr=serial,vidconsole\0" \
++	"kernel_addr_r=0x04000000\0" \
++	"ramdisk_addr_r=0x08000000\0" \
++	"fdt_addr_r=0x0c000000\0" \
++	"fdtfile=hi3670-berkeley.dtb\0"
++
++#endif /* __CONFIG_BERKELEY_H */

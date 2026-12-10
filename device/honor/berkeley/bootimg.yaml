@@ -1,0 +1,102 @@
+# Honor View 10 / BKL (Kirin 970) boot image data.
+#
+# Two different contracts are involved:
+#
+#  - the stock Huawei first stage loads gkiw-2ndstage-berkeley.img from the
+#    `kernel` partition.  That image must match the stock kernel image:
+#    header v1, page size 2048, kernel at 0x00080000, Image.gz.
+#  - the gkiw second stage then loads Linux with `fastboot boot`.  That image
+#    is parsed by U-Boot, so a v0 image with explicit addresses in the 256 MiB
+#    low development window is the least surprising choice for bringup.
+
+format: android-boot-v0
+pagesize: 2048
+cmdline: >-
+  console=ttyAMA0,115200 earlycon=pl011,0xfdf02000 keep_bootcon
+  ignore_loglevel
+compression: none
+avb: unknown
+
+# Image the stock first stage chainloads.  Values come from the decoded stock
+# BKL KERNEL.img (EMUI 9): header v1, header_size 0x670, base 0x00078000,
+# kernel 0x00080000, ramdisk 0x07c00000, second 0x00f00000, tags 0x07a00000.
+# `second` is empty: the Huawei first stage uses its own `dts` partition and
+# U-Boot carries its own appended devicetree.
+secondstage:
+  partition: kernel
+  format: android-boot-v1
+  android_header_size: 0x670
+  base: 0x00078000
+  kernel_offset: 0x00008000
+  kernel_addr: 0x00080000
+  image_header_size: 0x1000
+  image_text_offset: 0x80000
+  image_flags: 0xa
+  text_base: 0x00081000
+  compress: gzip
+  ramdisk: none
+  ramdisk_offset: 0x07b88000
+  ramdisk_addr: 0x07c00000
+  second_offset: 0x00e88000
+  tags_offset: 0x07988000
+  os_version: 9.0.0
+  os_patch_level: 2018-11
+  image_pad_size: 0x1800000   # 24 MiB stock kernel_a partition, overwrite AVB
+  cmdline: >-
+    loglevel=4 initcall_debug=n page_tracker=on
+    unmovable_isolate1=2:192M,3:224M,4:256M
+    printktimer=0xfff0a000,0x534,0x538
+    androidboot.selinux=enforcing buildvariant=user
+
+# Linux image loaded by the 2ndstage's fastboot.  U-Boot relocates itself to
+# the top of the 256 MiB low window, so the kernel can use the low part of it.
+# The DTB goes in the `second` section; U-Boot passes it to Linux.
+layout:
+  base: 0x0
+  kernel_addr: 0x04000000
+  kernel_offset: 0x04000000   # up to 64 MiB
+  ramdisk_addr: 0x08000000
+  ramdisk_offset: 0x08000000  # up to 64 MiB
+  second_addr: 0x0c000000     # Linux DTB
+  second_offset: 0x0c000000
+  tags_addr: 0x0d000000
+  tags_offset: 0x0d000000
+  fastboot_addr: 0x22000000
+  fastboot_size: 0x08000000   # 0x22000000..0x2a000000
+
+memory:
+  base: 0x0
+  size: 0x10000000            # 256 MiB low development window
+  note: >-
+    The phone has 4 or 6 GiB.  The vendor devicetree publishes roughly
+    0x00400000..0xc0200000; the harness deliberately claims only the first
+    256 MiB and reports that size to U-Boot.  The stock firmware reserved
+    island at 0x13600000..0x20c00000 (hhee, secos, bl31, sensorhub) stays
+    unmapped, and a second DRAM bank at 0x22000000..0x38000000 is used for
+    fastboot downloads.
+
+reserved_memory:
+  pstore: 0x21000000
+  pstore_size: 0x00100000
+  secondstage_log: 0x21100000
+  secondstage_log_size: 0x00020000
+  framebuffer: 0x10600000
+  framebuffer_size: 0x03000000
+
+template:
+  dump: "BKL-L09 EMUI 9 KERNEL_a"
+  sha256: 178286eff9fd802a33d8b96d3a76bdf6a7e4ebc3a7141fd9af38ea9da1cd260d
+  # Optional reference hashes for the stock partitions this contract was
+  # decoded from.
+  dts_sha256: d7eed99b72af09c0c31fe4bbec18b47e39996d23d0f40f0e61a73c82f305446b
+  fdt_sha256: d0060c832add12ecb4ed06482cd5c3c956ed74a8deaf3e97cd810c47bacaf16c
+
+first_stage:
+  required: true
+  note: >-
+    The stock Huawei first stage must be unlocked and must accept an unsigned
+    kernel image.  Flash the 2ndstage to the active `kernel`/`kernel_a`
+    partition (EMUI 9 naming; older layouts call it `boot`).  Do not flash it
+    to `recovery_ramdisk`: TWRP uses that partition as a ramdisk-only image
+    with a dummy kernel, and the first stage does not execute a kernel from
+    it.  The signed xloader/fastboot partitions are never touched.
