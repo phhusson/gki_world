@@ -162,7 +162,7 @@ The fixes that got there, all in the vendor tree unless noted:
   (it is shared with the mainline CSIS receiver); use `devm_ioremap()`.
 
 A safety snapshot of the current vendor tree and core changes is in
-`.bootloader/fimc-is2-wip-20261210e.tar.gz` (not committed, latest).
+`.bootloader/fimc-is2-wip-20261210f.tar.gz` (not committed, latest).
 
 ### Video-node open (same day)
 
@@ -252,17 +252,24 @@ Fixes that got there:
     fimc-is node and make the getter continue past missing entries.
   - `_regulator_put` warns because the module leaves a rail enabled;
     cosmetic for now.
-- `S_FMT` then fails because the sensor mode/`subdev_module` was not
-  set by the failed `S_INPUT`; it should pass once the two items above
-  are fixed.
+- After the CSIS core stubs and the CIS clocks, `S_INPUT` powers the
+  sensor and reads the revision (`0xA101`).  `S_FMT` now finds the
+  right mode (`3648x2736@30`, mode 0), but the module `s_format`
+  returns -22 inside the CIS mode change / setfile write
+  (`sensor_cis_set_registers`).  The 3J1 mode is 3648x2736, not the
+  sensor's 3968x2736 active size.
+- Cosmetic: `_regulator_put`/`_regulator_disable` warnings because the
+  module leaves always-on rails; the vendor `on_i2c`/`off_i2c`
+  pinctrl states are missing on the mainline I2C bus.
 
 ## Next blockers (in order)
 
-1. **Mainline-CSIS core stubs**: add `core.init`/`s_power` no-ops to
-   `exynos-csis` so the vendor sensor `s_input`/runtime-resume runs.
-2. **Sensor MCLK clocks**: add `CIS_CLK1`/`MUX_CIS_CLK1` to the
-   fimc-is DT node and make `exynos9820_fimc_is_get_clk()` continue
-   past missing clocks; then `S_FMT` and `STREAMON` can run.
+1. **CIS setfile write**: `sensor_cis_set_registers()` returns -22 for
+   mode 0.  Check the setfile index/size selection and the 3J1 I2C
+   page/register write (the revision read works, so power/MCLK are up).
+2. **Vendor I2C pinctrl states**: add `on_i2c`/`off_i2c` states to the
+   camera I2C node or make the module tolerate their absence; the
+   warning is not fatal but should be cleaned up.
 3. **3AA/ISP clocks**: the mainline `exynos9820` clock driver only
    models the CMU-level camera gates, not the IP gates
    (`GATE_IS_ISPHQ_ISPHQ`, `GATE_IS_ISPPRE_3AA0`, …).  Verify the
