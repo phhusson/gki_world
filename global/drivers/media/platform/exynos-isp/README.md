@@ -50,6 +50,20 @@ The RTA loader (`fimc-is-interface-library.c`) copies the RTA to
 mapping attributes, and talks to it through `is_region`.  There is no
 small register-only bypass in the vendor code.
 
+## Status so far
+
+- CSIS `otf=1` mode is implemented and verified on the phone:
+  `ISP_CONFIG_CH0` reads back `0x18ac` (POTF_ONLY bit 11 set), the
+  VCDMA `CTRL` is 0, and the CSIS still counts frames (`hw` advances).
+- `SMC_CMD_PREAPRE_PD_ONOFF(1, 0x17710204/0x17410204, 2)` returns 0 for
+  ISPHQ and ISPLP, and the 3AA (`0x17190000`) and ISP (`0x172a0000`)
+  registers are readable afterwards without a bus stall.  So the
+  PD/QCH power-on works.
+- The 3AA/ISP version register is not in the kernel SFR tables (they
+  only map ISP BCROP at `0x4104`); the RTA owns the register map, so
+  "block alive" is proven by the readable/deadbeef-free register space,
+  not by a version ID.
+
 ## Staged plan
 
 1. **Power/clocks/SMMU groundwork** - add ISPPRE/ISPHQ/ISPLP power
