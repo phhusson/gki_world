@@ -1,0 +1,43 @@
+--- a/sound/soc/mediatek/mt8365/mt8365-afe-pcm.c
++++ b/sound/soc/mediatek/mt8365/mt8365-afe-pcm.c
+@@ -728,7 +728,6 @@
+ 	switch (cmd) {
+ 	case SNDRV_PCM_TRIGGER_START:
+ 	case SNDRV_PCM_TRIGGER_RESUME:
+-		regmap_update_bits(afe->regmap, 0x2e4, 0xf << 8, 1 << 8);
+ 		/* enable channel merge */
+ 		if (dai_id == MT8365_AFE_MEMIF_VUL2 &&
+ 		    !ctrl_data->bypass_cm1) {
+@@ -1786,16 +1785,17 @@
+ 		.irq_clr_shift = 0,
+ 	}, {
+ 		.id = MT8365_AFE_IRQ2,
+-		.irq_cnt_reg = AFE_IRQ_MCU_CNT2,
++		/* MT6765 VUL memif uses IRQ11 (bit 11) and CNT11. */
++		.irq_cnt_reg = 0x03ec,
+ 		.irq_cnt_shift = 0,
+ 		.irq_cnt_maskbit = 0x3ffff,
+ 		.irq_en_reg = AFE_IRQ_MCU_CON,
+-		.irq_en_shift = 2,
+-		.irq_fs_reg = AFE_IRQ_MCU_CON,
+-		.irq_fs_shift = 8,
+-		.irq_fs_maskbit = 0xf,
++		.irq_en_shift = 11,
++		.irq_fs_reg = AFE_IRQ_MCU_CON2,
++		.irq_fs_shift = 0,
++		.irq_fs_maskbit = 0,
+ 		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+-		.irq_clr_shift = 2,
++		.irq_clr_shift = 11,
+ 	}, {
+ 		.id = MT8365_AFE_IRQ3,
+ 		.irq_cnt_reg = AFE_IRQ_MCU_CNT3,
+@@ -1956,7 +1956,7 @@
+ err_irq:
+ 	/* clear irq and miss bits (shared level IRQ line) */
+ 	regmap_write(afe->regmap, AFE_IRQ_MCU_CLR,
+-		     AFE_IRQ_STATUS_BITS | (AFE_IRQ_STATUS_BITS << 16));
++		     (1 << 11) | (1 << 27));
+ 
+ 	return IRQ_HANDLED;
+ }

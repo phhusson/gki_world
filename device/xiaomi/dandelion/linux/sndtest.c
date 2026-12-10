@@ -493,7 +493,10 @@ int sndtest_run(const char *mode)
 
 	printf("mic path setup:\n");
 	/* Codec ADC: analog main mic on AIN0 (MICBIAS0 follows the route). */
-	set_enum("Mic Type Mux", "ACC");
+	if (mode && !strcmp(mode, "sine"))
+		set_enum("Mic Type Mux", "Sine Generator");
+	else
+		set_enum("Mic Type Mux", "ACC");
 	set_enum("PGA L Mux", "AIN0");
 	set_enum("PGA R Mux", "AIN0");
 	/* AFE: feed the VUL memif from the internal ADDA capture, not I2S. */
