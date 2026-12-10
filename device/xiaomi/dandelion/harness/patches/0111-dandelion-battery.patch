@@ -1,0 +1,394 @@
+--- a/arch/arm/dts/mt6765-dandelion.dts
++++ b/arch/arm/dts/mt6765-dandelion.dts
+@@ -57,6 +57,29 @@
+ 		status = "okay";
+ 	};
+ 
++	/*
++	 * I2C5 carries the BQ2560x switch charger at 0x6b.  LK has already
++	 * set the pins and the 124.8 MHz i2c_sel mux; U-Boot needs a fixed
++	 * source clock and the controller gate (enabled in board.c).
++	 */
++	clk_i2c: i2c_clk {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <124800000>;
++	};
++
++	i2c5: i2c@11016000 {
++		compatible = "mediatek,mt6765-i2c";
++		reg = <0x0 0x11016000 0x0 0x1000>,
++		      <0x0 0x11000580 0x0 0x80>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		clocks = <&clk_i2c>, <&clk_i2c>;
++		clock-names = "main", "dma";
++		clock-frequency = <100000>;
++		status = "okay";
++	};
++
+ 	cpus {
+ 		#address-cells = <1>;
+ 		#size-cells = <0>;
+--- a/board/mediatek/mt6765/board.c
++++ b/board/mediatek/mt6765/board.c
+@@ -13,6 +13,7 @@
+ #include <dm.h>
+ #include <env.h>
+ #include <fastboot.h>
++#include <i2c.h>
+ #include <linux/libfdt.h>
+ #include <init.h>
+ #include <log.h>
+@@ -22,6 +23,8 @@
+ #include <asm/io.h>
+ #include <cpu_func.h>
+ #include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/errno.h>
+ #include <linux/string.h>
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+@@ -292,21 +295,34 @@
+  * 7 orange (USB connect).
+  */
+ /*
+- * Best-effort display backlight off.  DISP_PWM0 is at 0x1100e000; the
+- * vendor BLS path disables PWM_EN and sets duty 0.  If this panel uses the
+- * LCM/DSI backlight path instead, this is a no-op.
++ * LCD backlight.  LK exposes the panel brightness through DISP_PWM0; the
++ * vendor LK disp_pwm_set_backlight() writes the same registers: CON0 holds
++ * the divider, CON1 the 10-bit period/duty, then toggling COMMIT latches it.
++ * Writing EN=0 here is what the old gkiw_backlight_off() did.
+  */
+-static void gkiw_backlight_off(void)
++static void gkiw_backlight_set(int level_1024)
+ {
+ 	void __iomem *pwm = (void __iomem *)0x1100e000;
+ 
+-	writel(0, pwm + 0x00);	/* EN = 0 */
+-	writel(0, pwm + 0x0c);	/* commit */
+-	writel(0, pwm + 0x1c);	/* duty = 0 */
+-	writel(1, pwm + 0x0c);	/* commit 1 */
++	if (level_1024 < 0)
++		level_1024 = 0;
++	if (level_1024 > 1023)
++		level_1024 = 1023;
++
++	writel(0, pwm + 0x18);	/* CON0: divider 0 */
++	writel(0, pwm + 0x0c);	/* COMMIT = 0 */
++	writel(((u32)level_1024 << 16) | 0x3ff, pwm + 0x1c); /* CON1 */
++	writel(level_1024 ? 1 : 0, pwm + 0x00);	/* EN */
++	writel(1, pwm + 0x0c);	/* COMMIT = 1 */
+ 	writel(0, pwm + 0x0c);
+ }
+ 
++int gkiw_board_backlight(int level_1024)
++{
++	gkiw_backlight_set(level_1024);
++	return 0;
++}
++
+ static void gkiw_fb_fill(u32 color)
+ {
+ 	volatile u32 *p, *end;
+@@ -346,9 +362,9 @@
+ 	default: break;
+ 	}
+ 
+-	/* Fastboot is up: stop burning the backlight while waiting. */
++	/* Fastboot is up: light the panel so charger/current tests have load. */
+ 	if (stage == 5)
+-		gkiw_backlight_off();
++		gkiw_backlight_set(1023);
+ 
+ 	/*
+ 	 * Also encode the stage in the watchdog timeout.  This survives even if
+@@ -413,6 +429,268 @@
+ }
+ 
+ /*
++ * Battery, charger and backlight.
++ *
++ * The Redmi 9A uses a BQ2560x switch charger on I2C5 at 0x6b.  On this
++ * design the MT6357 ISENSE pin is the battery-voltage divider (1/3), while
++ * the battery current comes from the MT6357 fuel-gauge ADC, exactly like the
++ * vendor kernel's gauge_get_current().  LK has already initialised the PMIC
++ * wrapper and the I2C5 pins; U-Boot only re-enables the gates and reads.
++ */
++#define MTK_INFRA_AO_BASE	0x10001000
++#define MTK_INFRA_IFR4_CG_CLR	0xa8
++#define MTK_INFRA_I2C5_BIT	18
++#define MTK_INFRA_I2C5_ARB_BIT	19
++#define MTK_INFRA_I2C5_IMM_BIT	20
++
++#define MT6357_AUXADC_RQST0	0x110e
++#define MT6357_AUXADC_RQST0_CLR	0x1112
++#define MT6357_AUXADC_ISENSE	0x10ba	/* ADC27, ch1 BY_AP */
++#define MT6357_AUXADC_ISENSE_BIT 1
++#define MT6357_AUXADC_READY	BIT(15)
++#define MT6357_AUXADC_DATA	0x7fff
++
++#define MT6357_FGADC_CON1	0xd0a
++#define MT6357_FGADC_CUR_CON0	0xd8a
++#define MT6357_FG_LATCHDATA_ST	BIT(15)
++#define MT6357_FG_SW_READ_PRE	BIT(0)
++#define MT6357_FG_SW_CLEAR	BIT(3)
++
++#define BQ2560X_ADDR		0x6b
++#define BQ2560X_REG_STATUS	0x08
++#define BQ2560X_VBUS_MASK	0xe0
++#define BQ2560X_VBUS_SHIFT	5
++#define BQ2560X_CHRG_MASK	0x18
++#define BQ2560X_CHRG_SHIFT	3
++#define BQ2560X_PG_STAT		BIT(2)
++
++static int mt6357_auxadc_isense(u16 *raw)
++{
++	u32 val = 0;
++	int i;
++
++	mt6357_pwrap_write(MT6357_AUXADC_RQST0, BIT(MT6357_AUXADC_ISENSE_BIT));
++	udelay(200);
++	for (i = 0; i < 100; i++) {
++		val = mt6357_pwrap_read(MT6357_AUXADC_ISENSE);
++		if (val != 0xffff && (val & MT6357_AUXADC_READY))
++			break;
++		mdelay(1);
++	}
++	mt6357_pwrap_write(MT6357_AUXADC_RQST0_CLR,
++			   BIT(MT6357_AUXADC_ISENSE_BIT));
++
++	if (val == 0xffff || !(val & MT6357_AUXADC_READY))
++		return -ETIMEDOUT;
++
++	*raw = val & MT6357_AUXADC_DATA;
++	return 0;
++}
++
++static int mt6357_fg_current_ua(int *ua)
++{
++	u32 val;
++	s32 raw;
++	int i;
++
++	/* Same sequence as mt6357_gauge.c fgauge_read_current(). */
++	mt6357_pwrap_write(MT6357_FGADC_CON1, MT6357_FG_SW_READ_PRE);
++	for (i = 0; i < 1000; i++) {
++		val = mt6357_pwrap_read(MT6357_FGADC_CON1);
++		if (val != 0xffff && (val & MT6357_FG_LATCHDATA_ST))
++			break;
++		udelay(100);
++	}
++
++	val = mt6357_pwrap_read(MT6357_FGADC_CUR_CON0);
++
++	mt6357_pwrap_write(MT6357_FGADC_CON1, MT6357_FG_SW_CLEAR);
++	for (i = 0; i < 1000; i++) {
++		u32 st = mt6357_pwrap_read(MT6357_FGADC_CON1);
++
++		if (st != 0xffff && !(st & MT6357_FG_LATCHDATA_ST))
++			break;
++		udelay(100);
++	}
++	mt6357_pwrap_write(MT6357_FGADC_CON1, 0);
++
++	if (val == 0xffff)
++		return -ETIMEDOUT;
++
++	raw = (s16)val;
++	/*
++	 * UNIT_FGCURRENT (314331) / 100000, then the vendor's R_FG_VALUE=10
++	 * and CAR_TUNE_VALUE=100 cancel out: mA == |raw| * 3.14331.
++	 */
++	{
++		long long mag = raw < 0 ? -(long long)raw : raw;
++		int ma = (int)(mag * 314331 / 100000);
++
++		*ua = (raw < 0 ? -ma : ma) * 1000;
++	}
++
++	return 0;
++}
++
++static int bq2560x_read(u8 reg, u8 *val)
++{
++	struct udevice *bus, *chip;
++	int ret;
++
++	/* LK leaves these gates on; make sure after a warm reset. */
++	writel(BIT(MTK_INFRA_I2C5_BIT) | BIT(MTK_INFRA_I2C5_ARB_BIT) |
++	       BIT(MTK_INFRA_I2C5_IMM_BIT),
++	       (void __iomem *)(MTK_INFRA_AO_BASE + MTK_INFRA_IFR4_CG_CLR));
++
++	ret = uclass_get_device_by_name(UCLASS_I2C, "i2c@11016000", &bus);
++	if (ret)
++		ret = uclass_get_device(UCLASS_I2C, 0, &bus);
++	if (ret)
++		return ret;
++
++	ret = i2c_get_chip(bus, BQ2560X_ADDR, 1, &chip);
++	if (ret)
++		return ret;
++
++	/* The chip may already be bound with an offset length of 0. */
++	ret = i2c_set_chip_offset_len(chip, 1);
++	if (ret)
++		return ret;
++
++	ret = dm_i2c_read(chip, reg, val, 1);
++
++	return ret;
++}
++
++static int gkiw_charger_status(u8 *status, int *online)
++{
++	u8 st = 0;
++	int ret, i;
++
++	/* The first access after a warm reset sometimes reads zero. */
++	for (i = 0; i < 3; i++) {
++		ret = bq2560x_read(BQ2560X_REG_STATUS, &st);
++		if (ret)
++			return ret;
++		if (st)
++			break;
++		mdelay(5);
++	}
++
++	if (status)
++		*status = st;
++	if (online)
++		*online = !!(st & BQ2560X_PG_STAT) &&
++			   ((st & BQ2560X_VBUS_MASK) >> BQ2560X_VBUS_SHIFT);
++	return 0;
++}
++
++int gkiw_board_battery_uv(int *uv)
++{
++	u16 raw;
++	int ret = mt6357_auxadc_isense(&raw);
++
++	if (ret)
++		return ret;
++
++	*uv = (int)((u64)raw * 1800 * 3 * 1000 / 32768);
++	return 0;
++}
++
++int gkiw_board_battery_current(int *ua)
++{
++	return mt6357_fg_current_ua(ua);
++}
++
++/*
++ * +1 charging, -1 discharging, 0 idle/full.  Prefer the measured gauge
++ * current; fall back to the charger state when the gauge register is stale.
++ */
++static int gkiw_battery_current_sign(int have_ma, int ma)
++{
++	u8 st = 0;
++	int online = 0;
++
++	if (have_ma) {
++		if (ma > 0)
++			return 1;
++		if (ma < 0)
++			return -1;
++	}
++
++	if (!gkiw_charger_status(&st, &online)) {
++		u8 chrg = (st & BQ2560X_CHRG_MASK) >> BQ2560X_CHRG_SHIFT;
++
++		if (!online)
++			return -1;
++		if (chrg == 1 || chrg == 2)
++			return 1;
++		if (chrg == 3)
++			return 0;
++	}
++
++	return 0;
++}
++
++int gkiw_fastboot_battery(const char *name, char *value, int len)
++{
++	int uv, ua = 0, have_ma = 0;
++	u8 st = 0;
++	int online = 0;
++
++	if (!strcmp(name, "battery-voltage")) {
++		if (gkiw_board_battery_uv(&uv))
++			return -ENODATA;
++		snprintf(value, len, "%d", (uv + 500) / 1000);
++		return 0;
++	}
++
++	if (!strcmp(name, "battery-current")) {
++		if (gkiw_board_battery_current(&ua))
++			return -ENODATA;
++		snprintf(value, len, "%d", ua / 1000);
++		return 0;
++	}
++
++	if (!strcmp(name, "battery-current-sign")) {
++		have_ma = !gkiw_board_battery_current(&ua);
++		snprintf(value, len, "%d",
++			 gkiw_battery_current_sign(have_ma, ua / 1000));
++		return 0;
++	}
++
++	if (!strcmp(name, "charger-online")) {
++		if (gkiw_charger_status(&st, &online))
++			return -ENODATA;
++		snprintf(value, len, "%d", online);
++		return 0;
++	}
++
++	if (!strcmp(name, "battery-status")) {
++		int sign;
++		int st_ok = !gkiw_charger_status(&st, &online);
++		u8 chrg = (st & BQ2560X_CHRG_MASK) >> BQ2560X_CHRG_SHIFT;
++
++		if (st_ok && online && chrg == 3) {
++			snprintf(value, len, "full");
++			return 0;
++		}
++
++		have_ma = !gkiw_board_battery_current(&ua);
++		sign = gkiw_battery_current_sign(have_ma, ua / 1000);
++		if (sign > 0)
++			snprintf(value, len, "charging");
++		else if (sign < 0)
++			snprintf(value, len, "discharging");
++		else
++			snprintf(value, len, "idle");
++		return 0;
++	}
++
++	return -ENOENT;
++}
++
++/*
+  * Internal eMMC (MSDC0).  LK has already set the MSDC pins, MSDCPLL and the
+  * clock muxes, but it may have gated the controller clock.  The eMMC gate is
+  * active-low in INFRA_AO: clear it before initr_mmc() probes the eMMC.
+@@ -482,6 +760,18 @@
+ 			env_set("serial#", "0123456789ABCDEF");
+ 	}
+ 
++	/*
++	 * U-Boot relocates to the top of the 512 MiB window, leaving the
++	 * stock kernel's 0x40080000 load address free, so the bootm path can
++	 * use the addresses in the Android image exactly like LK does.
++	 */
++	if (!env_get("bootargs"))
++		env_set("bootargs",
++			"console=tty0 console=ttyS0,921600n1 vmalloc=400M "
++			"swiotlb=noforce androidboot.hardware=mt6765 maxcpus=8 "
++			"loop.max_part=7 firmware_class.path=/vendor/firmware "
++			"androidboot.selinux=permissive");
++
+ 	/* Beacon 4s: reached board_late_init. */
+ 	gkiw_beacon(4000);
+ 

@@ -1,0 +1,116 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Build the gki_world mainline Linux image for the Redmi 9A (dandelion).
+#
+# Usage:
+#   device/xiaomi/dandelion/build-linux.sh [--kernel <dir>]
+#
+# The result is a standard Android v2 boot image with the raw arm64 Image at
+# 0x48000000, the initramfs at 0x45000000, the board DTB at 0x47880000 and
+# tags at 0x4f000000.  U-Boot's bootm copies the raw Image down and starts it
+# from 0x48000000, leaving the ramdisk and DTB below it.
+
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+KERNEL=$ROOT/.kernel/linux-6.18.y
+OUT=$ROOT/.bootloader/build-dandelion-linux
+JOBS=${JOBS:-$(nproc)}
+CROSS_COMPILE=${CROSS_COMPILE:-aarch64-none-linux-gnu-}
+CC=${CC:-${CROSS_COMPILE}gcc}
+export PATH=$ROOT/.bootloader/host/usr/bin:$ROOT/.bootloader/toolchain/bin:$ROOT/.bootloader/host/bin:$PATH
+export BISON_PKGDATADIR=$ROOT/.bootloader/host/usr/share/bison
+export M4=$ROOT/.bootloader/host/usr/bin/m4
+export CROSS_COMPILE
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--kernel) KERNEL=$2; shift 2 ;;
+	*) echo "unknown argument: $1" >&2; exit 1 ;;
+	esac
+done
+
+[ -x "$KERNEL/scripts/kconfig/merge_config.sh" ] || {
+	echo "missing mainline tree: $KERNEL" >&2
+	exit 1
+}
+
+KBUILD="make -C $KERNEL ARCH=arm64 CROSS_COMPILE=$CROSS_COMPILE"
+
+$KBUILD defconfig
+"$KERNEL/scripts/kconfig/merge_config.sh" -m -O "$KERNEL" \
+	"$KERNEL/.config" \
+	"$ROOT/soc/mediatek/mt6765/config.fragment" \
+	"$ROOT/device/xiaomi/dandelion/linux/config.fragment" >/dev/null
+$KBUILD olddefconfig
+
+# Generic early-boot breadcrumbs and the memory earlycon.  The MT6739 patch
+# also carries that SoC's drivers; include only the arm64-generic files.
+PATCH=$ROOT/global/harness/linux/patches/0001-arm64-mt6739-blind-bringup.patch
+if git -C "$KERNEL" apply --check \
+	--include='arch/arm64/kernel/Makefile' \
+	--include='arch/arm64/kernel/gkiw_bringup.c' \
+	--include='arch/arm64/kernel/head.S' \
+	--include='arch/arm64/kernel/pi/map_kernel.c' \
+	--include='arch/arm64/kernel/setup.c' \
+	--include='init/main.c' \
+	--include='drivers/tty/serial/Makefile' \
+	--include='drivers/tty/serial/gkiw_earlycon.c' \
+	"$PATCH" 2>/dev/null; then
+	echo "applying arm64 gkiw bringup instrumentation"
+	git -C "$KERNEL" apply \
+		--include='arch/arm64/kernel/Makefile' \
+		--include='arch/arm64/kernel/gkiw_bringup.c' \
+		--include='arch/arm64/kernel/head.S' \
+		--include='arch/arm64/kernel/pi/map_kernel.c' \
+		--include='arch/arm64/kernel/setup.c' \
+		--include='init/main.c' \
+		--include='drivers/tty/serial/Makefile' \
+		--include='drivers/tty/serial/gkiw_earlycon.c' \
+		"$PATCH"
+fi
+
+# Dandelion-specific kernel bringup patches (preserved RAM markers).
+for patch in "$ROOT"/device/xiaomi/dandelion/linux/patches/*.patch; do
+	[ -e "$patch" ] || continue
+	if git -C "$KERNEL" apply --check "$patch" 2>/dev/null; then
+		echo "applying $(basename "$patch")"
+		git -C "$KERNEL" apply "$patch"
+	fi
+done
+
+cp "$ROOT/soc/mediatek/mt6765/mt6765.dtsi" \
+   "$ROOT/device/xiaomi/dandelion/linux/mt6765-dandelion.dts" \
+   "$KERNEL/arch/arm64/boot/dts/mediatek/"
+if ! grep -q mt6765-dandelion "$KERNEL/arch/arm64/boot/dts/mediatek/Makefile"; then
+	echo 'dtb-$(CONFIG_ARCH_MEDIATEK) += mt6765-dandelion.dtb' \
+		>> "$KERNEL/arch/arm64/boot/dts/mediatek/Makefile"
+fi
+
+$KBUILD -j"$JOBS" Image dtbs
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$TMP/root/dev" "$TMP/root/proc"
+"$CC" -static -O2 -o "$TMP/root/init" \
+	"$ROOT/device/xiaomi/dandelion/linux/init.c"
+(cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
+	> "$TMP/initramfs.cpio.gz"
+
+mkdir -p "$OUT"
+"$ROOT/.bootloader/host/bin/mkbootimg" \
+	--kernel "$KERNEL/arch/arm64/boot/Image" \
+	--ramdisk "$TMP/initramfs.cpio.gz" \
+	--dtb "$KERNEL/arch/arm64/boot/dts/mediatek/mt6765-dandelion.dtb" \
+	--base 0x40000000 \
+	--kernel_offset 0x08000000 \
+	--ramdisk_offset 0x05000000 \
+	--tags_offset 0x0f000000 \
+	--dtb_offset 0x07880000 \
+	--pagesize 2048 \
+	--header_version 2 \
+	--cmdline "console=ttyS0,921600n1 earlycon=gkiw keep_bootcon console=ttyGS0 ignore_loglevel loglevel=8 nokaslr maxcpus=1 clk_ignore_unused regulator_ignore_unused" \
+	--output "$OUT/boot-linux.img"
+
+echo "built: $OUT/boot-linux.img"

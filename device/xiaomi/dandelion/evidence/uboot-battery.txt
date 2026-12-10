@@ -1,0 +1,97 @@
+=== dandelion v17 battery/backlight test ===
+$ oem uboot-cmd:gkiw watchdog off
+(bootloader) ok
+OKAY [  0.000s]
+Finished. Total time: 0.000s
+--- identity ---
+product: gkiw-dandelion
+Finished. Total time: 0.000s
+serialno: e3b098cfa8e9bc7d10b62e0988a08a89
+Finished. Total time: 0.000s
+--- initial (backlight auto-on at fastboot) ---
+$ getvar charger-online
+charger-online: 1
+Finished. Total time: 0.000s
+$ oem uboot-cmd:gkiw battery
+(bootloader) gkiw: battery 4362 mV, current -15000 uA (discha
+(bootloader) rging).
+OKAY [  0.003s]
+Finished. Total time: 0.003s
+$ getvar battery-voltage
+battery-voltage: 4362
+Finished. Total time: 0.002s
+$ getvar battery-current
+battery-current: -15
+Finished. Total time: 0.000s
+$ getvar battery-current-sign
+battery-current-sign: -1
+Finished. Total time: 0.000s
+$ getvar battery-status
+battery-status: full
+Finished. Total time: 0.000s
+--- backlight off, wait 3s ---
+$ oem uboot-cmd:gkiw backlight off
+(bootloader) gkiw: backlight 0/1023.
+OKAY [  0.000s]
+Finished. Total time: 0.000s
+$ oem uboot-cmd:gkiw battery
+(bootloader) gkiw: battery 4361 mV, current 6000 uA (charging
+(bootloader) ).
+OKAY [  0.003s]
+Finished. Total time: 0.003s
+$ getvar battery-current-sign
+battery-current-sign: 1
+Finished. Total time: 0.000s
+--- backlight on, wait 3s ---
+$ oem uboot-cmd:gkiw backlight on
+(bootloader) gkiw: backlight 1023/1023.
+OKAY [  0.001s]
+Finished. Total time: 0.001s
+$ oem uboot-cmd:gkiw battery
+(bootloader) gkiw: battery 4361 mV, current 15000 uA (chargin
+(bootloader) g).
+OKAY [  0.003s]
+Finished. Total time: 0.003s
+$ getvar battery-current-sign
+battery-current-sign: 1
+Finished. Total time: 0.000s
+--- BQ2560x status (REG08, REG01) ---
+$ oem uboot-cmd:i2c dev 0
+(bootloader) Setting bus to 0.
+OKAY [  0.000s]
+Finished. Total time: 0.000s
+$ oem uboot-cmd:i2c md 0x6b 0x08 1
+(bootloader) 0008: 5c    \.
+OKAY [  0.000s]
+Finished. Total time: 0.000s
+$ oem uboot-cmd:i2c md 0x6b 0x01 1
+(bootloader) 0001: 1a    ..
+OKAY [  0.000s]
+Finished. Total time: 0.000s
+--- restart charge (REG01 0x0a -> 0x1a), wait 3s ---
+$ oem uboot-cmd:i2c mw 0x6b 0x01 0x0a 1
+(bootloader) ok
+OKAY [  0.011s]
+Finished. Total time: 0.011s
+$ oem uboot-cmd:i2c mw 0x6b 0x01 0x1a 1
+(bootloader) ok
+OKAY [  0.011s]
+Finished. Total time: 0.011s
+$ oem uboot-cmd:gkiw battery
+(bootloader) gkiw: battery 4367 mV, current 672000 uA (chargi
+(bootloader) ng).
+OKAY [  0.003s]
+Finished. Total time: 0.003s
+$ getvar battery-current
+battery-current: 685
+Finished. Total time: 0.000s
+$ getvar battery-current-sign
+battery-current-sign: 1
+Finished. Total time: 0.000s
+$ getvar battery-status
+battery-status: charging
+Finished. Total time: 0.000s
+$ oem uboot-cmd:i2c md 0x6b 0x08 1
+(bootloader) 0008: 54    T.
+OKAY [  0.000s]
+Finished. Total time: 0.000s

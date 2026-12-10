@@ -1,0 +1,54 @@
+# Fetch-only blobs for this device.  Firmware is never committed.
+#
+# Pulled read-only from the live device with adb root (dd from
+# /dev/block/by-name/...).  Partition dumps are kept in
+# evidence/raw/ locally and are ignored by git.
+
+firmware:
+  - purpose: stock boot image (kernel 4.9.190 + LK device DTB + ramdisk)
+    device_path: /dev/block/by-name/boot
+    dump: xiaomi-dandelion-V12.0.16.0.QCDEUXM-boot.img
+    size: 67108864
+    sha256: 02b67d0cadeb51de169827396a659f0b5249c7fe2c0426b36c761d889cf39a7f
+
+  - purpose: dandelion DTBO overlay (panel, touch, charger, pinctrl)
+    device_path: /dev/block/by-name/dtbo
+    dump: xiaomi-dandelion-V12.0.16.0.QCDEUXM-dtbo.img
+    size: 8388608
+    sha256: e1f4ed86b06e319474aadfadeb6ef80af554b4ea284ee79c5bee650525d7d8b4
+
+  - purpose: AVB metadata
+    device_path: /dev/block/by-name/vbmeta
+    dump: xiaomi-dandelion-V12.0.16.0.QCDEUXM-vbmeta.img
+    size: 8388608
+    sha256: 60791d715787286eb862aff54affdded28bc8f57f6e53aace733bdde845449d1
+
+  - purpose: stock recovery image (restore point for recovery-partition tests)
+    device_path: /dev/block/by-name/recovery
+    dump: xiaomi-dandelion-V12.0.16.0.QCDEUXM-recovery.img
+    size: 67108864
+    sha256: 4f5f3c89efc3d52ac73af1c1884e80abbcc10de2e410f49f62146a0b3e8649f9
+
+  - purpose: stock Little Kernel (bootloader)
+    device_path: /dev/block/by-name/lk
+    dump: xiaomi-dandelion-V12.0.16.0.QCDEUXM-lk.img
+    size: 2097152
+    sha256: 2e32ef48daccb6fbb8e8a9d7cdcbb394ef155d6b5ceac3bd6b4a5c33488610a8
+
+  - purpose: LK mirror slot (identical to lk on this unit)
+    device_path: /dev/block/by-name/lk2
+    dump: xiaomi-dandelion-V12.0.16.0.QCDEUXM-lk2.img
+    size: 2097152
+    sha256: 2e32ef48daccb6fbb8e8a9d7cdcbb394ef155d6b5ceac3bd6b4a5c33488610a8
+
+  - purpose: boot parameter block
+    device_path: /dev/block/by-name/boot_para
+    dump: xiaomi-dandelion-V12.0.16.0.QCDEUXM-boot_para.img
+    size: 1048576
+    sha256: 7a07c5cada77fbdaa7dcdc3083ab0681439dcf80734778c06fc90c0ae289f962
+
+  - purpose: proinfo / product info partition
+    device_path: /dev/block/by-name/proinfo
+    dump: xiaomi-dandelion-V12.0.16.0.QCDEUXM-proinfo.img
+    size: 3145728
+    sha256: 56d87d9e0b2c164976a224bc1735598a0c0efb53b6abc081b15fdec918b174d8

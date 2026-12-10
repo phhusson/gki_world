@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Core kernel options for the Redmi 9A bringup harness.  In-tree options only;
+# gki_world drivers stay modules and are selected separately.
+#
+# The MT6765 Linux devicetree is still a skeleton, so this fragment is the
+# second-stage boot loop contract rather than a full device config.
+
+CONFIG_PSTORE=y
+CONFIG_PSTORE_RAM=y
+CONFIG_PSTORE_CONSOLE=y
+CONFIG_PSTORE_PMSG=y
+CONFIG_PSTORE_FTRACE=y
+
+CONFIG_MAGIC_SYSRQ=y
+CONFIG_DEBUG_FS=y
+
+# Keep a wedged boot from hanging the harness.
+CONFIG_PANIC_ON_OOPS=y
+CONFIG_PANIC_TIMEOUT=10
+
+# The 2ndstage watchdog is the recovery path until the USB ACM shell works.
+# Do not let Linux take over the MTK TOPRGU yet.
+# CONFIG_MEDIATEK_WATCHDOG is not set
+
+# Bringup boot path
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_GZIP=y
+CONFIG_ARM_PSCI_FW=y
+CONFIG_SMP=y
+
+# Cortex-A53: no 52-bit VA/LPA2.
+CONFIG_ARM64_VA_BITS_48=y
+# CONFIG_ARM64_VA_BITS_52 is not set
+CONFIG_ARM64_PA_BITS_48=y
+# CONFIG_ARM64_PA_BITS_52 is not set
+# CONFIG_ARM64_LPA2 is not set
+
+# The initramfs harness talks over USB ACM, not Android gadget.
+CONFIG_USB_GADGET=y
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_ACM=y

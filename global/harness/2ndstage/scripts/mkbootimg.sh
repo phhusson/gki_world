@@ -181,6 +181,16 @@ fi
 if [ -n "${GKIW_BOOTIMG_TAGS_OFFSET:-}" ]; then
 	set -- "$@" --tags_offset "$GKIW_BOOTIMG_TAGS_OFFSET"
 fi
+# Header v2 has a separate dtb section.  MTK stock images carry the same
+# device DTB both appended after Image.gz and in this section, so pass the
+# third argument here when the target asks for v2.
+if [ "${GKIW_BOOTIMG_HEADER_VERSION:-0}" -ge 2 ] 2>/dev/null &&
+   [ -n "$DTB" ] && [ -f "$DTB" ]; then
+	set -- "$@" --dtb "$DTB"
+	if [ -n "${GKIW_BOOTIMG_DTB_OFFSET:-}" ]; then
+		set -- "$@" --dtb_offset "$GKIW_BOOTIMG_DTB_OFFSET"
+	fi
+fi
 if [ -n "${GKIW_BOOTIMG_CMDLINE:-}" ]; then
 	set -- "$@" --cmdline "$GKIW_BOOTIMG_CMDLINE"
 fi

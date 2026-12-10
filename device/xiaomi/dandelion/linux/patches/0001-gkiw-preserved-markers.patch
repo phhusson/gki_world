@@ -1,0 +1,264 @@
+--- a/arch/arm64/kernel/head.S
++++ b/arch/arm64/kernel/head.S
+@@ -45,8 +45,8 @@
+  * reset and can make a hung kernel look alive).
+  */
+ .macro gkiw_mark off, val
+-	adrp	x9, gkiw_boot_markers
+-	add	x9, x9, :lo12:gkiw_boot_markers
++	movz	x9, #0x47d6, lsl #16
++	movk	x9, #0x0010, lsl #0
+ 	mov	w10, #\val
+ 	str	w10, [x9, #\off]
+ 	/* push the line to the PoC: the post-MMU mappings are cacheable and a
+@@ -57,8 +57,8 @@
+ .endm
+ 
+ .macro gkiw_mark_reg off, reg
+-	adrp	x9, gkiw_boot_markers
+-	add	x9, x9, :lo12:gkiw_boot_markers
++	movz	x9, #0x47d6, lsl #16
++	movk	x9, #0x0010, lsl #0
+ 	str	\reg, [x9, #\off]
+ 	add	x11, x9, #\off
+ 	dc	civac, x11
+@@ -582,16 +582,16 @@
+ 	mov	x1, x21				// pass the FDT
+ 	bl	__pi_early_map_kernel		// Map and relocate the kernel
+ 
+-	adrp	x9, gkiw_boot_markers
+-	add	x9, x9, :lo12:gkiw_boot_markers
++	movz	x9, #0x47d6, lsl #16
++	movk	x9, #0x0010, lsl #0
+ 	movz	w10, #0x4d41
+ 	movk	w10, #0x5032, lsl #16
+ 	str	w10, [x9, #0x14]
+ 
+ 	ldr	x8, =__primary_switched
+ 	adrp	x0, KERNEL_START		// __pa(KERNEL_START)
+-	adrp	x9, gkiw_boot_markers
+-	add	x9, x9, :lo12:gkiw_boot_markers
++	movz	x9, #0x47d6, lsl #16
++	movk	x9, #0x0010, lsl #0
+ 	movz	w10, #0x4a4d
+ 	movk	w10, #0x5033, lsl #16
+ 	str	w10, [x9, #0x18]
+--- a/arch/arm64/kernel/gkiw_bringup.c
++++ b/arch/arm64/kernel/gkiw_bringup.c
+@@ -15,9 +15,11 @@
+ #include <linux/kernel.h>
+ #include <linux/string.h>
+ #include <linux/sizes.h>
++#include <asm/memory.h>
+ 
+ #define GKIW_MARK_MAGIC		0x474b4d31	/* "GKM1" */
+-#define GKIW_MARK_MAX		SZ_64K
++#define GKIW_MARK_MAX		0x2f00
++#define GKIW_MARK_PHYS		0x47d60100UL
+ 
+ struct gkiw_mark_hdr {
+ 	u32 magic;
+@@ -25,20 +27,31 @@
+ 	char data[];
+ };
+ 
+-static char gkiw_mark_buf[GKIW_MARK_MAX] __aligned(4096);
+-static struct gkiw_mark_hdr *gkiw_marks;
++static bool gkiw_mark_linear;
++static bool gkiw_mark_inited;
+ 
+ /*
+- * Initialised data, so it is present in the loaded image and is not wiped by
+- * the BSS clear.  The early assembly boot path writes to this through the
+- * initial identity map.
++ * The preserved page is reachable at its physical address through the initial
++ * idmap until setup_arch() installs the linear map; after that the linear
++ * alias is used.
+  */
+-u32 gkiw_boot_markers[64] __aligned(8) = { 0x474b424d };
++void *gkiw_preserved_ptr(unsigned long phys)
++{
++	return gkiw_mark_linear ? (void *)__va(phys) : (void *)phys;
++}
+ 
+ void gkiw_mark_enable(void)
+ {
++	gkiw_mark_linear = true;
+ }
+ 
++/*
++ * Initialised data, so it is present in the loaded image and is not wiped by
++ * the BSS clear.  The early assembly boot path writes to this through the
++ * initial identity map.
++ */
++u32 gkiw_boot_markers[64] __aligned(8) = { 0x474b424d };
++
+ static void gkiw_mark_flush(const void *start, unsigned int len)
+ {
+ 	unsigned long a = (unsigned long)start & ~63UL;
+@@ -56,21 +69,20 @@
+ 	struct gkiw_mark_hdr *hdr;
+ 	unsigned int old;
+ 
+-	hdr = (struct gkiw_mark_hdr *)gkiw_mark_buf;
+-	if (!gkiw_marks) {
++	hdr = gkiw_preserved_ptr(GKIW_MARK_PHYS);
++	if (!gkiw_mark_inited) {
+ 		hdr->magic = GKIW_MARK_MAGIC;
+ 		hdr->len = 0;
+ 		hdr->data[0] = '\0';
+-		gkiw_marks = hdr;
++		gkiw_mark_inited = true;
+ 	}
+ 
+-	old = gkiw_marks->len;
+-	while (*s && gkiw_marks->len < GKIW_MARK_MAX - sizeof(*hdr) - 2)
+-		gkiw_marks->data[gkiw_marks->len++] = *s++;
+-	gkiw_marks->data[gkiw_marks->len++] = '\n';
+-	gkiw_marks->data[gkiw_marks->len] = '\0';
+-
+-	gkiw_mark_flush(gkiw_marks, sizeof(*gkiw_marks));
+-	gkiw_mark_flush(gkiw_marks->data + old,
+-			gkiw_marks->len - old + 1);
++	old = hdr->len;
++	while (*s && hdr->len < GKIW_MARK_MAX - sizeof(*hdr) - 2)
++		hdr->data[hdr->len++] = *s++;
++	hdr->data[hdr->len++] = '\n';
++	hdr->data[hdr->len] = '\0';
++
++	gkiw_mark_flush(hdr, sizeof(*hdr));
++	gkiw_mark_flush(hdr->data + old, hdr->len - old + 1);
+ }
+--- a/arch/arm64/kernel/pi/map_kernel.c
++++ b/arch/arm64/kernel/pi/map_kernel.c
+@@ -20,9 +20,16 @@
+ 
+ extern void idmap_cpu_replace_ttbr1(phys_addr_t pgdir);
+ 
+-static volatile u32 gkiw_pi_markers[16] = { 0x474b5049 };
+-
+-#define GKIW_PI_MARK(i, v)	(gkiw_pi_markers[(i)] = (v))
++/*
++ * gkiw: the PI markers live in the LK-preserved pstore tail (kept in the
++ * initial idmap) so they survive a watchdog reset.
++ */
++#define GKIW_PI_MARK_BASE	0x47d600c0UL
++#define GKIW_PI_MARK(i, v)	do {						\
++	volatile u32 *__m = (volatile u32 *)(GKIW_PI_MARK_BASE + 4 * (i)); \
++	*__m = (v);							\
++	asm volatile("dc civac, %0" :: "r"(__m) : "memory");		\
++} while (0)
+ 
+ static void __init map_segment(pgd_t *pg_dir, phys_addr_t *pgd, u64 va_offset,
+ 			       void *start, void *end, pgprot_t prot,
+--- a/arch/arm64/kernel/pi/map_range.c
++++ b/arch/arm64/kernel/pi/map_range.c
+@@ -105,5 +105,13 @@
+ 		  (phys_addr_t)__initdata_begin, data_prot, IDMAP_ROOT_LEVEL,
+ 		  (pte_t *)pg_dir, false, 0);
+ 
++	/*
++	 * gkiw: keep the LK-preserved pstore tail identity mapped.  The
++	 * early bringup breadcrumbs and the memory earlycon write into its
++	 * spare tail while the initial idmap is still the active TTBR0.
++	 */
++	map_range(&ptep, 0x47d60000UL, 0x47d70000UL, 0x47d60000UL,
++		  data_prot, IDMAP_ROOT_LEVEL, (pte_t *)pg_dir, false, 0);
++
+ 	return ptep;
+ }
+--- a/arch/arm64/kernel/setup.c
++++ b/arch/arm64/kernel/setup.c
+@@ -323,10 +323,10 @@
+ 	local_daif_restore(DAIF_PROCCTX_NOIRQ);
+ 
+ 	/*
+-	 * TTBR0 is only used for the identity mapping at this stage. Make it
+-	 * point to zero page to avoid speculatively fetching new entries.
++	 * gkiw: cpu_uninstall_idmap() is deferred until after paging_init()
++	 * so the bringup breadcrumbs/earlycon can keep using the preserved
++	 * page at its identity-mapped physical address.
+ 	 */
+-	cpu_uninstall_idmap();
+ 
+ 	xen_early_init();
+ 	efi_init();
+@@ -343,6 +343,8 @@
+ 	gkiw_mark("setup_arch: before paging_init");
+ 	paging_init();
+ 	gkiw_mark_enable();
++	/* The linear map is live; drop the idmap now. */
++	cpu_uninstall_idmap();
+ 	gkiw_early_linear();
+ 	gkiw_mark("setup_arch: after paging_init");
+ 
+--- a/drivers/tty/serial/gkiw_earlycon.c
++++ b/drivers/tty/serial/gkiw_earlycon.c
+@@ -16,8 +16,11 @@
+ #include <linux/kernel.h>
+ #include <linux/serial_core.h>
+ #include <linux/string.h>
++#include <asm/memory.h>
+ 
+ #define GKIW_EARLY_MAGIC	0x474b5731	/* "GKW1" */
++#define GKIW_EARLY_SIZE		0xc000
++#define GKIW_EARLY_PHYS		0x47d64000UL
+ 
+ struct gkiw_early_hdr {
+ 	u32 magic;
+@@ -25,8 +28,7 @@
+ 	char data[];
+ };
+ 
+-static char gkiw_early_buf[256 * 1024] __aligned(4096);
+-static struct gkiw_early_hdr *gkiw_early;
++extern void *gkiw_preserved_ptr(unsigned long phys);
+ 
+ /*
+  * The buffer is mapped cacheable, but a watchdog reset may drop dirty cache
+@@ -47,32 +49,30 @@
+ 
+ static void gkiw_early_write(struct console *con, const char *s, unsigned int n)
+ {
++	struct gkiw_early_hdr *early = gkiw_preserved_ptr(GKIW_EARLY_PHYS);
+ 	unsigned int room, old;
+ 
+-	if (!gkiw_early)
+-		return;
+-
+-	room = sizeof(gkiw_early_buf) - sizeof(*gkiw_early) -
+-	       gkiw_early->len - 1;
++	room = GKIW_EARLY_SIZE - sizeof(*early) - early->len - 1;
+ 	if (n > room)
+ 		n = room;
+-	old = gkiw_early->len;
++	old = early->len;
+ 	for (unsigned int i = 0; i < n; i++)
+-		gkiw_early->data[old + i] = s[i];
+-	gkiw_early->len = old + n;
+-	gkiw_early->data[old + n] = '\0';
++		early->data[old + i] = s[i];
++	early->len = old + n;
++	early->data[old + n] = '\0';
+ 
+-	gkiw_early_flush(gkiw_early, sizeof(*gkiw_early));
+-	gkiw_early_flush(gkiw_early->data + old, n + 1);
++	gkiw_early_flush(early, sizeof(*early));
++	gkiw_early_flush(early->data + old, n + 1);
+ }
+ 
+ static int __init gkiw_early_setup(struct earlycon_device *device,
+ 				   const char *opt)
+ {
+-	gkiw_early = (struct gkiw_early_hdr *)gkiw_early_buf;
+-	gkiw_early->magic = GKIW_EARLY_MAGIC;
+-	gkiw_early->len = 0;
+-	gkiw_early->data[0] = '\0';
++	struct gkiw_early_hdr *early = gkiw_preserved_ptr(GKIW_EARLY_PHYS);
++
++	early->magic = GKIW_EARLY_MAGIC;
++	early->len = 0;
++	early->data[0] = '\0';
+ 
+ 	device->con->write = gkiw_early_write;
+ 	return 0;

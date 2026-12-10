@@ -1,0 +1,75 @@
+schema: 1
+license: GPL-2.0-only
+sources:
+  - kind: vendor
+    url: https://github.com/MiCode/Xiaomi_Kernel_OpenSource
+    commit: 8974b9164af90d94603900b229264ae879a83a83
+    path: arch/arm64/boot/dts/mediatek
+    license: GPL-2.0-only
+    derived:
+      - soc/mediatek/mt6765/mt6765.dtsi
+      - device/xiaomi/dandelion/board.dts
+    note: >-
+      mt6765.dts + dandelion.dts overlay were flattened into a mainline-shaped
+      board tree; register addresses, IRQs and reserved-memory windows were
+      cross-checked against the live FDT and the Redmi 9A DTBO.
+
+  - kind: vendor
+    url: https://github.com/MiCode/Xiaomi_Kernel_OpenSource
+    commit: 8974b9164af90d94603900b229264ae879a83a83
+    path: drivers/clk/mediatek/clk-mt6765.c
+    license: GPL-2.0-only
+    derived:
+      - soc/mediatek/mt6765/harness/patches/0100-mt6765-soc-support.patch
+    note: >-
+      UART/USB gate and mux bits in the second-stage board code come from the
+      MT6765 clock driver tables.
+
+  - kind: vendor
+    url: https://github.com/MiCode/Xiaomi_Kernel_OpenSource
+    commit: 8974b9164af90d94603900b229264ae879a83a83
+    path: drivers/misc/mediatek/usb20/mt6765
+    license: GPL-2.0-only
+    derived:
+      - soc/mediatek/mt6765/harness/patches/0100-mt6765-soc-support.patch
+    note: >-
+      MUSB glue and PHY recovery sequence for the U-Boot fastboot gadget,
+      reduced to the peripheral-only bringup path.
+
+  - kind: vendor
+    url: https://github.com/svoboda18/lk
+    commit: 37ec8bcbc4361c0e267617f517d154656804c17a
+    path: platform/mt6765
+    license: MIT
+    derived:
+      - soc/mediatek/mt6765/harness/patches/0100-mt6765-soc-support.patch
+      - global/harness/2ndstage/patches/0025-gkiw-fastboot-reset.patch
+      - device/xiaomi/dandelion/evidence/lk-validation.md
+    note: >-
+      Public MTK LK tree used to decode the stock lk.img: memory layout,
+      boot-image parser, mblock address asserts, MUSB PHY sequence and the
+      RGU NONRST2 fastboot flag.
+
+blobs:
+  - purpose: stock boot image (kernel, ramdisk, device DTB)
+    device_path: /dev/block/by-name/boot
+    dump: xiaomi-dandelion-V12.0.16.0.QCDEUXM-boot.img
+    sha256: 02b67d0cadeb51de169827396a659f0b5249c7fe2c0426b36c761d889cf39a7f
+    redistributable: false
+
+  - purpose: dandelion DTBO overlay
+    device_path: /dev/block/by-name/dtbo
+    dump: xiaomi-dandelion-V12.0.16.0.QCDEUXM-dtbo.img
+    sha256: e1f4ed86b06e319474aadfadeb6ef80af554b4ea284ee79c5bee650525d7d8b4
+    redistributable: false
+
+  - purpose: AVB metadata
+    device_path: /dev/block/by-name/vbmeta
+    dump: xiaomi-dandelion-V12.0.16.0.QCDEUXM-vbmeta.img
+    sha256: 60791d715787286eb862aff54affdded28bc8f57f6e53aace733bdde845449d1
+    redistributable: false
+
+notes: >-
+  The device-layer DTS and 2ndstage board data are derived from Xiaomi's
+  GPL-2.0 kernel source; the U-Boot mechanism patches are the existing
+  gki_world ones.  No proprietary blobs are committed.

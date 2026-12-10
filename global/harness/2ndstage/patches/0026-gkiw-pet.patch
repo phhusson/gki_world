@@ -1,0 +1,48 @@
+diff --git a/cmd/gkiw.c b/cmd/gkiw.c
+index d70e430f..aca98bce 100644
+--- a/cmd/gkiw.c
++++ b/cmd/gkiw.c
+@@ -433,6 +433,27 @@ static int gkiw_do_fastboot(int argc, char *const argv[])
+ 	return 0;
+ }
+ 
++static int gkiw_do_pet(int argc, char *const argv[])
++{
++	struct udevice *dev;
++	int ret;
++
++	if (argc != 1)
++		return CMD_RET_USAGE;
++
++	ret = gkiw_wdt_get(&dev);
++	if (ret)
++		return CMD_RET_FAILURE;
++
++	ret = wdt_reset(dev);
++	if (ret) {
++		printf("gkiw: watchdog pet failed: %d\n", ret);
++		return CMD_RET_FAILURE;
++	}
++
++	return 0;
++}
++
+ static int do_gkiw(struct cmd_tbl *cmdtp, int flag, int argc,
+ 		   char *const argv[])
+ {
+@@ -449,6 +470,8 @@ static int do_gkiw(struct cmd_tbl *cmdtp, int flag, int argc,
+ 		return gkiw_do_log(argc - 1, argv + 1);
+ 	if (!strcmp(argv[1], "fastboot"))
+ 		return gkiw_do_fastboot(argc - 1, argv + 1);
++	if (!strcmp(argv[1], "pet"))
++		return gkiw_do_pet(argc - 1, argv + 1);
+ 
+ 	return CMD_RET_USAGE;
+ }
+@@ -460,4 +483,5 @@ U_BOOT_CMD(gkiw, 6, 1, do_gkiw,
+ 	   " ms) or stop the watchdog\n"
+ 	   "gkiw battery - print the PMIC battery voltage\n"
+ 	   "gkiw log [previous|current|clear] - show or clear the 2ndstage console log\n"
+-	   "gkiw fastboot - set the persistent flag and reset into LK fastboot");
++	   "gkiw fastboot - set the persistent flag and reset into LK fastboot\n"
++	   "gkiw pet - kick the running watchdog");

@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * MediaTek MT6765 family (MT6762/MT6762G/MT6765/MT6765G)
+ *
+ * Minimal mainline-shaped skeleton: CPUs, PSCI, GICv3, arch timer, UART,
+ * watchdog and the USB device controller.  MT6765 is not upstream yet, so
+ * clock, pinctrl, MMC, display and PMIC nodes are added only as their
+ * drivers are ported.  Where the vendor tree uses topckgen/PLL phandles this
+ * file uses fixed-clock placeholders, clearly marked.
+ */
+
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/phy/phy.h>
+
+/ {
+	compatible = "mediatek,mt6765";
+	interrupt-parent = <&sysirq>;
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	psci {
+		compatible = "arm,psci-0.2";
+		method = "smc";
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0x0>;
+			enable-method = "psci";
+		};
+
+		cpu1: cpu@1 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0x1>;
+			enable-method = "psci";
+		};
+
+		cpu2: cpu@2 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0x2>;
+			enable-method = "psci";
+		};
+
+		cpu3: cpu@3 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0x3>;
+			enable-method = "psci";
+		};
+
+		cpu4: cpu@4 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0x4>;
+			enable-method = "psci";
+		};
+
+		cpu5: cpu@5 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0x5>;
+			enable-method = "psci";
+		};
+
+		cpu6: cpu@6 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0x6>;
+			enable-method = "psci";
+		};
+
+		cpu7: cpu@7 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0x7>;
+			enable-method = "psci";
+		};
+
+		cpu-map {
+			cluster0 {
+				core0 {
+					cpu = <&cpu0>;
+				};
+				core1 {
+					cpu = <&cpu1>;
+				};
+				core2 {
+					cpu = <&cpu2>;
+				};
+				core3 {
+					cpu = <&cpu3>;
+				};
+			};
+
+			cluster1 {
+				core0 {
+					cpu = <&cpu4>;
+				};
+				core1 {
+					cpu = <&cpu5>;
+				};
+				core2 {
+					cpu = <&cpu6>;
+				};
+				core3 {
+					cpu = <&cpu7>;
+				};
+			};
+		};
+	};
+
+	clk26m: clk26m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <26000000>;
+		clock-output-names = "clk26m";
+	};
+
+	/*
+	 * The bootloader has already programmed MSDCPLL and the eMMC mux.
+	 * Model the resulting rate as a fixed clock until the MT6765 clock
+	 * driver exists.
+	 */
+	clk_msdc50_0: msdc50_0 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <400000000>;
+		clock-output-names = "msdc50_0";
+	};
+
+	/*
+	 * U-Boot already selects the USB top mux and enables the USB gate.
+	 * The USB controller and PHY only need a 48 MHz reference here.
+	 */
+	clk48m: clk48m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <48000000>;
+		clock-output-names = "clk48m";
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_PPI 13 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_PPI 14 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_PPI 11 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_PPI 10 IRQ_TYPE_LEVEL_LOW>;
+		clock-frequency = <13000000>;
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		gic: interrupt-controller@c000000 {
+			compatible = "arm,gic-v3";
+			interrupt-parent = <&gic>;
+			#interrupt-cells = <3>;
+			#address-cells = <2>;
+			#size-cells = <2>;
+			#redistributor-regions = <1>;
+			interrupt-controller;
+			reg = <0x0 0x0c000000 0x0 0x40000>,	/* GICD */
+			      <0x0 0x0c100000 0x0 0x200000>;	/* GICR */
+			interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		sysirq: interrupt-controller@10200a80 {
+			compatible = "mediatek,mt6577-sysirq";
+			interrupt-controller;
+			#interrupt-cells = <3>;
+			interrupt-parent = <&gic>;
+			reg = <0x0 0x10200a80 0x0 0x50>;
+		};
+
+		topckgen: clock-controller@10000000 {
+			compatible = "mediatek,mt6765-topckgen", "syscon";
+			reg = <0x0 0x10000000 0x0 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		infracfg: clock-controller@10001000 {
+			compatible = "mediatek,mt6765-infracfg", "syscon";
+			reg = <0x0 0x10001000 0x0 0x1000>;
+			#clock-cells = <1>;
+			#reset-cells = <1>;
+		};
+
+		pio: pinctrl@1000b000 {
+			compatible = "mediatek,mt6765-pinctrl";
+			reg = <0x0 0x1000b000 0x0 0x1000>;
+			interrupts = <GIC_SPI 147 IRQ_TYPE_LEVEL_HIGH>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+		};
+
+		uart0: serial@11002000 {
+			compatible = "mediatek,mt6577-uart";
+			reg = <0x0 0x11002000 0x0 0x1000>;
+			interrupts = <GIC_SPI 91 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&clk26m>, <&clk26m>;
+			clock-names = "baud", "bus";
+			status = "disabled";
+		};
+
+		watchdog: watchdog@10007000 {
+			compatible = "mediatek,mt6765-wdt", "mediatek,mt6589-wdt";
+			reg = <0x0 0x10007000 0x0 0x1000>;
+			interrupts = <GIC_SPI 139 IRQ_TYPE_LEVEL_HIGH>;
+			#reset-cells = <1>;
+			status = "disabled";
+		};
+
+		usb0: usb@11200000 {
+			compatible = "mediatek,mt6765-musb", "mediatek,mtk-musb";
+			reg = <0x0 0x11200000 0x0 0x10000>;
+			interrupts = <GIC_SPI 73 IRQ_TYPE_LEVEL_LOW>;
+			interrupt-names = "mc";
+			dr_mode = "peripheral";
+			phys = <&u2port0 PHY_TYPE_USB2>;
+			phy-names = "usb";
+			clocks = <&clk48m>, <&clk48m>, <&clk48m>;
+			clock-names = "main", "mcu", "univpll";
+			status = "disabled";
+		};
+
+		/*
+		 * MediaTek T-PHY v1: the shared SIF bank lives at the parent
+		 * address and the U2 port bank at +0x800.
+		 */
+		usb_phy: t-phy@11cc0000 {
+			compatible = "mediatek,mt6765-tphy", "mediatek,generic-tphy-v1";
+			reg = <0x0 0x11cc0000 0x0 0x800>;
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges;
+			status = "disabled";
+
+			u2port0: usb-phy@11cc0800 {
+				reg = <0x0 0x11cc0800 0x0 0x100>;
+				clocks = <&clk48m>;
+				clock-names = "ref";
+				#phy-cells = <1>;
+			};
+		};
+
+		mmc0: mmc@11230000 {
+			compatible = "mediatek,mt6765-mmc";
+			reg = <0x0 0x11230000 0x0 0x10000>;
+			interrupts = <GIC_SPI 79 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&clk_msdc50_0>, <&clk_msdc50_0>, <&clk26m>;
+			clock-names = "source", "hclk", "source_cg";
+			bus-width = <8>;
+			non-removable;
+			mmc-hs400-1_8v;
+			status = "disabled";
+		};
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * LK's ram_console / pstore / minirdump / ATF window.  It is
+		 * inside the low DRAM range and must not be handed to Linux.
+		 */
+		/*
+		 * LK keeps its ram_console/pstore in this window.  The
+		 * bringup markers/earlycon write into its spare tail, so it
+		 * must stay mapped (reserved, but not no-map).
+		 */
+		lk-log@47c80000 {
+			reg = <0x0 0x47c80000 0x0 0x150000>;
+		};
+
+		/* gki_world harness ramoops and 2ndstage console log. */
+		ramoops@5c000000 {
+			compatible = "ramoops";
+			reg = <0x0 0x5c000000 0x0 0x00100000>;
+			record-size = <0x20000>;
+			console-size = <0x80000>;
+			pmsg-size = <0x10000>;
+			ftrace-size = <0x10000>;
+			no-map;
+		};
+
+		gkiw-log@5c100000 {
+			reg = <0x0 0x5c100000 0x0 0x00020000>;
+			no-map;
+		};
+
+		/* Vendor firmware windows from the stock device tree. */
+		teei@70000000 {
+			reg = <0x0 0x70000000 0x0 0x3c00000>;
+			no-map;
+		};
+
+		spm@77ff0000 {
+			reg = <0x0 0x77ff0000 0x0 0x10000>;
+			no-map;
+		};
+
+		md-smem@78000000 {
+			reg = <0x0 0x78000000 0x0 0x170000>;
+			no-map;
+		};
+
+		ccci@7c000000 {
+			reg = <0x0 0x7c000000 0x0 0x1600000>;
+			no-map;
+		};
+
+		framebuffer@7ef50000 {
+			reg = <0x0 0x7ef50000 0x0 0xfb0000>;
+			no-map;
+		};
+
+		sspm@7ff00000 {
+			reg = <0x0 0x7ff00000 0x0 0xc0000>;
+			no-map;
+		};
+
+		log-store@7ffc0000 {
+			reg = <0x0 0x7ffc0000 0x0 0x40000>;
+			no-map;
+		};
+	};
+};

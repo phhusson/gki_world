@@ -1,0 +1,33 @@
+diff --git a/board/mediatek/mt6765/board.c b/board/mediatek/mt6765/board.c
+index ea251266..4c1ae60b 100644
+--- a/board/mediatek/mt6765/board.c
++++ b/board/mediatek/mt6765/board.c
+@@ -412,6 +412,20 @@ static const char *gkiw_devinfo_serial(void)
+ 	return pos ? serial : NULL;
+ }
+ 
++/*
++ * Internal eMMC (MSDC0).  LK has already set the MSDC pins, MSDCPLL and the
++ * clock muxes, but it may have gated the controller clock.  The eMMC gate is
++ * active-low in INFRA_AO: clear it before initr_mmc() probes the eMMC.
++ */
++#define MTK_INFRA0_MSDC0_CG_CLR	0x8c
++#define MTK_INFRA0_MSDC0_BIT	2
++
++static void mt6765_storage_clocks_enable(void)
++{
++	writel(BIT(MTK_INFRA0_MSDC0_BIT),
++	       (void __iomem *)(0x10001000 + MTK_INFRA0_MSDC0_CG_CLR));
++}
++
+ /*
+  * Earliest practical C hook: called after arch_cpu_init() and before
+  * initf_dm()/serial/USB.  Set the persistent LK-fastboot flag and arm the
+@@ -421,6 +435,7 @@ static const char *gkiw_devinfo_serial(void)
+ int mach_cpu_init(void)
+ {
+ 	mt6765_early_recovery_init();
++	mt6765_storage_clocks_enable();
+ 	return 0;
+ }
+ 

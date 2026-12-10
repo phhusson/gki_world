@@ -1,0 +1,19 @@
+--- a/drivers/usb/musb/musb_core.c
++++ b/drivers/usb/musb/musb_core.c
+@@ -1211,7 +1211,15 @@
+ 	 * (b) vbus present/connect IRQ, peripheral mode;
+ 	 * (c) peripheral initiates, using SRP
+ 	 */
+-	if (musb->port_mode != MUSB_HOST &&
++	if (musb->port_mode == MUSB_PERIPHERAL) {
++		/*
++		 * gkiw: MediaTek's MUSB does not report VBUS through DEVCTL.
++		 * Force the session bit and mark the device active so the
++		 * gadget pulls up D+ and enumerates.
++		 */
++		devctl |= MUSB_DEVCTL_SESSION;
++		musb->is_active = 1;
++	} else if (musb->port_mode != MUSB_HOST &&
+ 	    musb_get_state(musb) != OTG_STATE_A_WAIT_BCON &&
+ 	    (devctl & MUSB_DEVCTL_VBUS) == MUSB_DEVCTL_VBUS) {
+ 		musb->is_active = 1;

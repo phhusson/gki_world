@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Mainline bringup options for the Redmi 9A harness.
+
+CONFIG_PSTORE=y
+CONFIG_PSTORE_RAM=y
+CONFIG_PSTORE_CONSOLE=y
+CONFIG_PSTORE_PMSG=y
+CONFIG_PSTORE_FTRACE=y
+
+CONFIG_MAGIC_SYSRQ=y
+CONFIG_DEBUG_FS=y
+
+# A wedged boot should reset rather than hang the harness.
+CONFIG_PANIC_ON_OOPS=y
+CONFIG_PANIC_TIMEOUT=10
+
+# Keep the 2ndstage watchdog as the recovery path; do not let Linux stop it.
+# CONFIG_MEDIATEK_WATCHDOG is not set
+
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_GZIP=y
+CONFIG_ARM_PSCI_FW=y
+CONFIG_SMP=y
+
+# Cortex-A53: keep the 48-bit VA/PA protocol.
+CONFIG_ARM64_VA_BITS_48=y
+# CONFIG_ARM64_VA_BITS_52 is not set
+CONFIG_ARM64_PA_BITS_48=y
+# CONFIG_ARM64_PA_BITS_52 is not set
+# CONFIG_ARM64_LPA2 is not set
+
+# USB device/gadget bringup: MUSB controller + T-PHY v1, exposed as a
+# CDC-ACM serial console (ttyGS0).
+CONFIG_USB=y
+CONFIG_USB_GADGET=y
+CONFIG_USB_MUSB_HDRC=y
+CONFIG_USB_MUSB_GADGET=y
+CONFIG_USB_MUSB_MEDIATEK=y
+CONFIG_USB_INVENTRA_DMA=y
+CONFIG_NOP_USB_XCEIV=y
+CONFIG_GENERIC_PHY=y
+CONFIG_PHY_MTK_TPHY=y
+CONFIG_USB_G_SERIAL=y
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_ACM=y

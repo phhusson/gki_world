@@ -75,7 +75,8 @@ boards the bootloader and Linux trees must not add a UART pinctrl node.
 | reset on hang | watchdog armed in `fastboot_preboot()` |
 | manual watchdog | `gkiw watchdog [ms\|off]` on the UART |
 | battery voltage / charger | `fastboot getvar battery-voltage`, `battery-current`, `battery-current-sign`, `charger-online`, `battery-status`; host `gkiw-fastboot battery` |
-| battery voltage (UART) | `gkiw battery` (also logged at boot) |
+| battery voltage/current (UART) | `gkiw battery` (also logged at boot) |
+| LCD backlight | `gkiw backlight [on\|off\|0-1023]`, or `fastboot oem uboot-cmd:gkiw backlight ...` |
 
 `oem pstore` uses U-Boot's multiresponse machinery: the device sends `INFO`
 lines of `<offset>:<hex>`, 24 bytes per line, then `OKAY`. The stock `fastboot`
@@ -483,6 +484,11 @@ global/harness/2ndstage/host/gkiw-fastboot boot boot.img
 # after it crashes/resets, pull the previous boot's pstore
 global/harness/2ndstage/host/gkiw-fastboot pstore \
     --addr 0x1c000000 --size 0x100000 -o pstore.bin
+
+# A target can re-arm the watchdog after fastboot is up and require the host
+# to keep it alive.  Pet once, or loop every few seconds; stop petting and the
+# target resets back to the first stage.
+global/harness/2ndstage/host/gkiw-fastboot --serial <serial> pet --interval 5
 ```
 
 `fastboot` must be in `PATH`; override with `FASTBOOT=/path/to/fastboot`.

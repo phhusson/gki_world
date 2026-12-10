@@ -14,6 +14,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 
 INFO_RE = re.compile(r"^\(bootloader\) ([0-9a-fA-F]+):([0-9a-fA-F]+)\s*$")
 LINE_RE = re.compile(r"^\(bootloader\) ([0-9a-fA-F]+):(.*)$")
@@ -36,7 +37,7 @@ def gkiw_device_bin():
     raise RuntimeError("gkiw-device not found; set GKIW_DEVICE_BIN or add it to PATH")
 
 
-def fastboot(args, serial=None):
+def fastboot(args, serial=None, timeout=None):
     if serial:
         cmd = [os.environ.get("FASTBOOT", "fastboot"), "-s", serial] + args
     else:
@@ -44,7 +45,9 @@ def fastboot(args, serial=None):
         if DEVICE:
             cmd += ["-d", DEVICE]
         cmd += ["fastboot"] + args
-    return subprocess.run(cmd, text=True, capture_output=True)
+    return subprocess.run(
+        cmd, text=True, capture_output=True, timeout=timeout
+    )
 
 
 def fastboot_getvar(name, serial=None):
@@ -66,6 +69,28 @@ def cmd_boot(args):
     sys.stdout.write(proc.stdout)
     sys.stderr.write(proc.stderr)
     return proc.returncode
+
+
+def cmd_pet(args):
+    """Pet U-Boot's watchdog once, or every --interval seconds."""
+    interval = max(1.0, args.interval)
+    while True:
+        try:
+            proc = fastboot(
+                ["oem", "uboot-cmd:gkiw pet"], args.serial, timeout=args.timeout
+            )
+        except subprocess.TimeoutExpired:
+            print("pet timed out; is the device still in fastboot?", file=sys.stderr)
+            return 1
+        output = (proc.stdout + proc.stderr).strip()
+        if proc.returncode != 0 or "OKAY" not in output:
+            print(output or "pet failed", file=sys.stderr)
+            return 1
+        if args.verbose:
+            print("petted")
+        if args.once:
+            return 0
+        time.sleep(interval)
 
 
 def fetch_region(addr, size, serial=None):
@@ -261,6 +286,27 @@ def main():
     boot = sub.add_parser("boot", help="send an Android boot image")
     boot.add_argument("image")
     boot.set_defaults(func=cmd_boot)
+
+    pet = sub.add_parser(
+        "pet", help="pet U-Boot's watchdog (loop by default)"
+    )
+    pet.add_argument(
+        "--interval",
+        type=float,
+        default=5.0,
+        help="seconds between pets (default: 5)",
+    )
+    pet.add_argument(
+        "--once", action="store_true", help="pet once and exit"
+    )
+    pet.add_argument(
+        "--timeout",
+        type=float,
+        default=10.0,
+        help="per-pet fastboot timeout in seconds (default: 10)",
+    )
+    pet.add_argument("-v", "--verbose", action="store_true")
+    pet.set_defaults(func=cmd_pet)
 
     pstore = sub.add_parser("pstore", help="dump a pstore/ramoops region")
     pstore.add_argument(

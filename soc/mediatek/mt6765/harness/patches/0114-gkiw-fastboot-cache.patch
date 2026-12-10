@@ -1,0 +1,33 @@
+--- a/board/mediatek/mt6765/board.c
++++ b/board/mediatek/mt6765/board.c
+@@ -13,6 +13,7 @@
+ #include <dm.h>
+ #include <env.h>
+ #include <fastboot.h>
++#include <fastboot-internal.h>
+ #include <i2c.h>
+ #include <linux/libfdt.h>
+ #include <init.h>
+@@ -237,6 +238,22 @@
+ void gkiw_board_preboot(void)
+ {
+ 	const char *opt = env_get("gkiw_fastboot_on_reset");
++	ulong fb_addr = (ulong)fastboot_buf_addr;
++	ulong fb_size = env_get_ulong("filesize", 16, 0);
++
++	/*
++	 * The fastboot download buffer is filled by the CPU (memcpy from
++	 * the USB request buffer), so it may still be dirty in the dcache
++	 * when bootm() starts parsing the Android image.  Clean it out to
++	 * DRAM and then drop the lines so the boot code reads exactly the
++	 * bytes the host sent.
++	 */
++	if (fb_addr && fb_size) {
++		ulong fb_end = ALIGN(fb_addr + fb_size, ARCH_DMA_MINALIGN);
++
++		flush_dcache_range(fb_addr, fb_end);
++		invalidate_dcache_range(fb_addr, fb_end);
++	}
+ 
+ 	if (opt && !strcmp(opt, "0")) {
+ 		mt6765_wdt_fastboot_set(0);

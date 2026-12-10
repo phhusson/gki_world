@@ -1,0 +1,101 @@
+# Xiaomi Redmi 9A (dandelion) boot image data.
+#
+# Verified against the stock boot image pulled from the live device:
+#   Redmi/dandelion_eea/dandelion:10/QP1A.190711.020/V12.0.16.0.QCDEUXM
+#   kernel 4.9.190-perf-gd805e34
+#
+# The stock image is Android header v2, page size 2048, Image.gz, with the
+# same device DTB both appended after the gzip stream and in the v2 dtb
+# section.  LK takes bootopt=64S3,32N2,64N2 and overlays the dandelion DTBO
+# before jumping.
+#
+# The gki_world second stage copies this contract but moves the Linux kernel
+# and ramdisk above U-Boot and below the fastboot buffer.
+
+format: android-boot-v2
+pagesize: 2048
+cmdline: >-
+  bootopt=64S3,32N2,64N2 buildvariant=user
+compression: gzip
+avb: true
+
+stock:
+  fingerprint: Redmi/dandelion_eea/dandelion:10/QP1A.190711.020/V12.0.16.0.QCDEUXM:user/release-keys
+  bootimg:
+    kernel_addr: 0x40080000
+    ramdisk_addr: 0x51b00000
+    second_addr: 0x40f00000
+    tags_addr: 0x47880000
+    dtb_addr: 0x47880000
+    kernel_size: 9946296
+    ramdisk_size: 756731
+    dtb_size: 97185
+    pagesize: 2048
+    header_version: 2
+    os_version: 10.0.0
+  dtbo:
+    entries: 1
+    dtb_size: 143001
+    compatible: mediatek,MT6765
+    lcmname: hx83012d_vdo_hdp_boe_tongxingda
+    touch: novatek (live input name NVTCapacitiveTouchScreen)
+
+# The 2ndstage image is what LK loads when the boot partition is replaced.
+secondstage:
+  base: 0x40078000
+  kernel_offset: 0x00008000    # kernel at 0x40080000, same as stock
+  ramdisk_offset: 0x11a88000   # LK_RAMDISK_BASE 0x51b00000 (mblock asserts it)
+  second_offset: 0x00e88000    # stock second address 0x40f00000, empty
+  tags_offset: 0x07808000      # stock tags address 0x47880000
+  kernel_addr: 0x40080000
+  header_size: 0x1000
+  text_base: 0x40081000
+  compress: gzip
+  header_version: 2
+  append_dtb: true
+  dtb_addr: 0x47880000
+  cmdline: "bootopt=64S3,32N2,64N2 androidboot.selinux=permissive"
+  note: >-
+    LK uses tags_addr as the final DTB address and, for header v2, reads the
+    dtb section at page + ROUNDUP(kernel) + ROUNDUP(ramdisk) + ROUNDUP(second)
+    + ROUNDUP(recovery_dtbo).  Its mblock allocator asserts kernel_addr,
+    tags_addr and ramdisk_addr against LK_KERNEL_64_BASE (0x40080000),
+    LK_DT_BASE (0x47880000) and LK_RAMDISK_BASE (0x51b00000).  The appended
+    DTB is only a fallback for v0 images; v2 uses the dtb section.  Do not pass
+    u-boot.dtb as the device DTB for a real chainload; use the stock dtb from
+    boot.img.  See evidence/lk-validation.md.
+
+# Linux image passed to `fastboot boot` from the second stage.  U-Boot owns
+# 0x40081000..~0x41000000, so the kernel moves to 0x45000000.
+layout:
+  base: 0x40078000
+  kernel_offset: 0x04f88000   # 0x45000000, up to 80 MiB
+  ramdisk_offset: 0x09f88000  # 0x4a000000, up to 80 MiB
+  second_offset: 0x00e88000   # 0x40f00000
+  tags_offset: 0x07808000     # 0x47880000
+  dtb_offset: 0x0ef88000      # 0x4f000000
+
+memory:
+  base: 0x40000000
+  size: 0x20000000            # 512 MiB second-stage floor
+  total: 0x80000000           # 2 GiB installed
+
+reserved_memory:
+  lk_log: 0x47c80000
+  lk_log_size: 0x00150000
+  pstore: 0x5c000000
+  pstore_size: 0x00100000
+  secondstage_log: 0x5c100000
+  secondstage_log_size: 0x00020000
+
+template:
+  dump: xiaomi-dandelion-V12.0.16.0.QCDEUXM-boot.img
+  sha256: 02b67d0cadeb51de169827396a659f0b5249c7fe2c0426b36c761d889cf39a7f
+
+first_stage:
+  required: true
+  note: >-
+    Stock MTK preloader + LK.  The bootloader is unlocked
+    (ro.boot.verifiedbootstate=orange, ro.boot.flash.locked=0) but AVB is
+    still described by vbmeta; the second stage does not replace the signed
+    preloader or LK.

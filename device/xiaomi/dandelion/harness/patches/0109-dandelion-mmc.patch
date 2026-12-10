@@ -1,0 +1,34 @@
+diff --git a/arch/arm/dts/mt6765-dandelion.dts b/arch/arm/dts/mt6765-dandelion.dts
+index 45053552..284f07de 100644
+--- a/arch/arm/dts/mt6765-dandelion.dts
++++ b/arch/arm/dts/mt6765-dandelion.dts
+@@ -34,6 +34,29 @@
+ 		reg = <0x0 0x40000000 0x0 0x20000000>; /* 512 MiB floor */
+ 	};
+ 
++	/*
++	 * The first stage has already configured the eMMC pins, MSDCPLL and
++	 * the MSDC clock muxes.  U-Boot only needs a fixed source clock and the
++	 * controller gate (enabled in board/mediatek/mt6765/board.c).
++	 */
++	clk_msdc: msdc_clk {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <400000000>;
++	};
++
++	mmc0: mmc@11230000 {
++		compatible = "mediatek,mt6765-mmc";
++		reg = <0x0 0x11230000 0x0 0x10000>;
++		clocks = <&clk_msdc>, <&clk_msdc>;
++		clock-names = "source", "hclk";
++		bus-width = <8>;
++		non-removable;
++		cap-mmc-highspeed;
++		max-frequency = <200000000>;
++		status = "okay";
++	};
++
+ 	cpus {
+ 		#address-cells = <1>;
+ 		#size-cells = <0>;

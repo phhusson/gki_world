@@ -1,0 +1,188 @@
+# Second-stage build and recovery-test record (boot not flashed)
+
+Built on 2026-12-09 with the repository toolchain and U-Boot at the pinned
+`uboot.conf` commit.  The image was produced from the same patches that are in
+`soc/mediatek/mt6765/harness/patches/` and
+`device/xiaomi/dandelion/harness/patches/`.
+
+The final image uses the **stock device DTB** extracted from the `boot`
+partition, in both the v2 dtb section and appended after Image.gz, matching
+the stock layout exactly.  The U-Boot payload sets the RTC PDN1 bit 13
+fastboot flag (the flag this LK actually honors), keeps the RGU NONRST2 bit 2
+as a best-effort extra, and arms the TOPRGU watchdog in `mach_cpu_init()`,
+before serial and USB, so a failed early U-Boot comes back to LK fastboot.
+The MT6765 TOPRGU maximum is 15.984 s (1023 counts x 15.625 ms), so 30 s is
+not possible in hardware; after USB the watchdog is re-armed for 15.984 s and
+the host keeps it alive by petting.
+
+```text
+output        /tmp/opencode/build-dandelion-v17/gkiw-2ndstage-flash.img
+size          397312 bytes
+sha256        443f0f8deef8b5917f592aebeb1773e35aba2d08d743f833ec97879362b26663
+u-boot-dtb    412304 bytes (AArch64)
+embedded dtb  97185 bytes, sha256 d92e918a8c24045e71e607eae15035f59bc8eadcdc52bdb244fe27c3b6ea50c3
+              (identical to the stock boot-image DTB)
+```
+
+Boot image header decoded from the output:
+
+```text
+magic           ANDROID!
+kernel_size     293949      (gzip stream + appended 97185-byte DTB + pad)
+kernel_addr     0x40080000
+ramdisk_size    48
+ramdisk_addr    0x51b00000   (LK_RAMDISK_BASE)
+second_size     0
+second_addr     0x40f00000
+tags_addr       0x47880000
+pagesize        2048
+header_version  2
+dtb_size        97185
+dtb_addr        0x47880000
+cmdline         bootopt=64S3,32N2,64N2 androidboot.selinux=permissive
+kernel magic    1f 8b 08 00 (gzip)
+```
+
+Build command:
+
+```sh
+PATH=$PWD/.bootloader/host/usr/bin:$PWD/.bootloader/toolchain/bin:$PWD/.bootloader/host/bin:$PATH \
+BISON_PKGDATADIR=$PWD/.bootloader/host/usr/share/bison \
+M4=$PWD/.bootloader/host/usr/bin/m4 \
+CROSS_COMPILE=aarch64-none-linux-gnu- \
+GKIW_BOOTIMG_DTB=$PWD/device/xiaomi/dandelion/evidence/raw/boot-dtb.dtb \
+global/harness/2ndstage/scripts/build.sh \
+    --soc device/xiaomi/dandelion/harness/2ndstage.conf \
+    --src /tmp/opencode/u-boot-mt6765 \
+    --build /tmp/opencode/build-dandelion-v17
+```
+
+Without `GKIW_BOOTIMG_DTB` the build still succeeds but puts `u-boot.dtb` in
+the dtb section; that is only suitable for a `fastboot boot` experiment, not
+for LK to chainload.  Nothing was flashed.
+
+
+## Recovery-partition test (proven on hardware)
+
+The same image was written to the **recovery** partition (after verifying the
+stock recovery dump) and booted with `fastboot reboot recovery`.  This
+exercises the real LK storage-boot path: DTBO/dconfig overlay, decompression,
+and jump, without touching the `boot` partition.
+
+U-Boot enumerated as fastboot:
+
+```text
+VID:PID   0e8d:201c
+product   gkiw-dandelion
+serial    e3b098cfa8e9bc7d10b62e0988a08a89  (MTK HRID from atag,devinfo)
+version   U-Boot 2027.01-rc3-g9d67454e920b-dirty
+```
+
+`fastboot oem uboot-cmd:gkiw log` returned the U-Boot boot log.  Then the
+host petted the watchdog with:
+
+```sh
+global/harness/2ndstage/host/gkiw-fastboot --serial <HRID> pet --interval 5
+```
+
+U-Boot stayed alive for the full 45 s pet loop, far beyond the 15.984 s
+hardware maximum.  When the pet loop stopped, the watchdog fired and the phone
+came back as **LK fastboot** (serial `HQ7D8HDMT4RKW8R8`), not Android.  This
+proves the RTC PDN1 bit 13 flag, the re-armed watchdog and the host pet path.
+
+Stock recovery was restored afterwards and verified byte-for-byte
+(`sha256 4f5f3c89efc3d52ac73af1c1884e80abbcc10de2e410f49f62146a0b3e8649f9`).
+The `boot` partition was never written; its hash is still
+`02b67d0cadeb51de169827396a659f0b5249c7fe2c0426b36c761d889cf39a7f`.
+
+Note: `fastboot boot` on this LK is **not usable**; it ends with
+`ro.boot.bootreason=lk_crash`.  The storage-boot path above is the relevant
+test for a flashed `boot` image.
+
+
+## Internal storage (eMMC) test
+
+U-Boot now probes the internal eMMC through the upstream `mtk-sd` driver,
+a fixed MSDC source clock in the U-Boot DTS, and the MSDC0 gate enabled from
+`mach_cpu_init()`.  The test was read-only:
+
+```text
+mmc list             mmc@11230000: 0
+mmc info             BJTD4R, 29.1 GiB, 8-bit, MMC High Speed (52 MHz)
+                     eMMC 5.1, boot 4 MiB, RPMB 4 MiB
+part list mmc 0      EFI GPT: boot_para, recovery, para, expdb, gsort, ...
+mmc read 0x4e000000 1 1
+md.b 0x4e000000 16   "EFI PART" at LBA 1
+```
+
+No write command was issued.  `CONFIG_MMC_WRITE` is compiled for future work,
+but the test only read the GPT header.  HS200/HS400 are not enabled yet; the
+card currently runs at high-speed 52 MHz.  The host must keep petting the
+watchdog while using the `mmc` commands.
+
+
+## Fastboot flash from the 2ndstage
+
+U-Boot's own fastboot flash backend was enabled (`CONFIG_FASTBOOT_FLASH`,
+`CONFIG_FASTBOOT_FLASH_MMC`, device 0) and tested by writing the same image to
+the `recovery` partition **from U-Boot**:
+
+```text
+host md5                                          39e433fda6a4dd8de196fa9f87835781
+fastboot -s e3b098... flash recovery gkiw-...img  Writing 'recovery' OKAY
+mmc read 0x4e000000 0x840 0x2f8                   760 blocks read: OK
+md5sum 0x4e000000 0x5f000                          39e433fda6a4dd8de196fa9f87835781
+```
+
+The read-back MD5 matches the host image exactly, so the write path is real,
+not just a "Writing ... OKAY".  The GPT gives `recovery` start LBA `0x840`;
+760 sectors were written/read.  Stock recovery was restored afterwards and
+verified; `boot` was never touched.
+
+The host must pet the watchdog while flashing; the 16 s hardware window is
+enough for a small image, but a large one should be flashed while a pet loop
+is running.
+
+
+## Battery, charger and backlight
+
+U-Boot exposes the battery and charger over fastboot:
+
+- `battery-voltage` — mV, read from the MT6357 ISENSE divider (1/3) on
+  PMIC AUXADC channel 1;
+- `battery-current` — mA, signed, read from the MT6357 fuel-gauge ADC with
+  the vendor `UNIT_FGCURRENT` conversion;
+- `battery-current-sign` — `-1`, `0` or `+1`;
+- `battery-status` — `full`, `charging`, `discharging` or `idle`;
+- `charger-online` — BQ2560x power-good/VBUS state.
+
+The BQ2560x is on I2C5 (`0x11016000`) at address `0x6b`; U-Boot enables the
+I2C5 gates and uses a fixed 124.8 MHz source clock.  The LCD backlight is
+DISP_PWM0 at `0x1100e000`, using the same CON0/CON1/EN/COMMIT sequence as
+LK's `disp_pwm_set_backlight()`.  It is switched on at 1023/1023 when
+fastboot becomes ready, and can be changed with
+`fastboot oem uboot-cmd:gkiw backlight [on|off|0-1023]`.
+
+Measured on the recovery-partition boot, phone on the host USB port:
+
+```text
+fastboot getvar battery-voltage       4362
+fastboot getvar battery-current       -15     (charger terminated, full)
+fastboot getvar battery-current-sign  -1
+fastboot getvar charger-online        1
+fastboot getvar battery-status        full
+
+gkiw backlight off; gkiw battery      4361 mV, current +6 mA  (charging)
+gkiw backlight on;  gkiw battery      4361 mV, current +15 mA (charging)
+
+# restart a full charge cycle: BQ2560x REG01 0x0a -> 0x1a
+gkiw battery                          4367 mV, current +672 mA (charging)
+fastboot getvar battery-current       +685 mA, sign +1, status charging
+```
+
+The first block is the charger's terminated "full" state.  Turning the
+backlight on moves the net battery current positive, and restarting the
+BQ2560x charge cycle gives the expected +0.7 A fast-charge current.
+`i2c md 0x6b 0x08 1` reads `0x5c` when charge is done and `0x54` in fast
+charge.  Stock recovery was restored and verified after the test; `boot`
+was never touched.

@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Xiaomi Redmi 9A (dandelion), MT6762G / MT6765 family.
+ *
+ * Mainline bringup board tree.  The SoC skeleton is in
+ * soc/mediatek/mt6765/mt6765.dtsi; this file adds only the board memory,
+ * console and the reserved windows that LK leaves behind.
+ */
+
+/dts-v1/;
+
+#include "mt6765.dtsi"
+
+/ {
+	model = "Xiaomi Redmi 9A (dandelion)";
+	compatible = "xiaomi,dandelion", "mediatek,mt6765";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		stdout-path = "serial0:921600n8";
+		bootargs = "console=ttyS0,921600n1 earlycon=gkiw keep_bootcon console=ttyGS0 ignore_loglevel loglevel=8 nokaslr maxcpus=1 clk_ignore_unused regulator_ignore_unused";
+	};
+
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0x0 0x40000000 0x0 0x80000000>; /* 2 GiB */
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&usb0 {
+	status = "okay";
+};
+
+&usb_phy {
+	status = "okay";
+};
