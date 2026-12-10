@@ -162,7 +162,7 @@ The fixes that got there, all in the vendor tree unless noted:
   (it is shared with the mainline CSIS receiver); use `devm_ioremap()`.
 
 A safety snapshot of the current vendor tree and core changes is in
-`.bootloader/fimc-is2-wip-20261210f.tar.gz` (not committed, latest).
+`.bootloader/fimc-is2-wip-20261210g.tar.gz` (not committed, latest).
 
 ### Video-node open (same day)
 
@@ -253,20 +253,28 @@ Fixes that got there:
   - `_regulator_put` warns because the module leaves a rail enabled;
     cosmetic for now.
 - After the CSIS core stubs and the CIS clocks, `S_INPUT` powers the
-  sensor and reads the revision (`0xA101`).  `S_FMT` now finds the
-  right mode (`3648x2736@30`, mode 0), but the module `s_format`
-  returns -22 inside the CIS mode change / setfile write
-  (`sensor_cis_set_registers`).  The 3J1 mode is 3648x2736, not the
-  sensor's 3968x2736 active size.
+  sensor and reads the revision (`0xA101`).  The 3J1 mode is
+  3648x2736, not the sensor's 3968x2736 active size.
+- `sensor_module_s_format` needs `subdev_format.which =
+  V4L2_SUBDEV_FORMAT_ACTIVE` (7.2 wrapper), and the vendor CSI
+  internal s_format must be skipped for the mainline CSIS.  With those,
+  `S_FMT` succeeds and the 3J1 global + mode setfiles write
+  (`set_registers ret=0`).
+- `REQBUFS` is now the blocker: the sensor-node 12 MB CSIS/VCDMA
+  buffer gets `-ENOMEM` from swiotlb with the default 32-bit mask and
+  `-EINVAL` with 36/64-bit masks.  These buffers are not used by the
+  OTF path; the next test should either skip them (`REQBUFS 0` /
+  streamon) or map them through `sysmmu_cam`.
 - Cosmetic: `_regulator_put`/`_regulator_disable` warnings because the
   module leaves always-on rails; the vendor `on_i2c`/`off_i2c`
   pinctrl states are missing on the mainline I2C bus.
 
 ## Next blockers (in order)
 
-1. **CIS setfile write**: `sensor_cis_set_registers()` returns -22 for
-   mode 0.  Check the setfile index/size selection and the 3J1 I2C
-   page/register write (the revision read works, so power/MCLK are up).
+1. **Sensor-node buffers**: the 12 MB VCDMA buffers are unnecessary
+   for OTF.  Try `REQBUFS` count 0 + `STREAMON`, or add
+   `iommus = <&sysmmu_cam>` to the sensor platform node so the vb2
+   dma-sg mapping uses the IOMMU.
 2. **Vendor I2C pinctrl states**: add `on_i2c`/`off_i2c` states to the
    camera I2C node or make the module tolerate their absence; the
    warning is not fatal but should be cleaned up.
