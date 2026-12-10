@@ -295,6 +295,25 @@ non-secure; that DECPROT state is the remaining blocker, and it belongs
 to the boot chain (U-Boot / S-Boot TZPC setup), not to an IOMMU or TA
 driver.
 
+Decompiling S-Boot (the UFS boot LUN, `/dev/sdb`, a 4 MB AArch64 image)
+confirms it.  It contains a TZPC driver (`DtzpcER`, `tzpcSV+/-`,
+`tzpcRS+/-`) and the secure-camera path
+`set_tzpc_secureport`/`set_tzpc_secure_camera`, and it configures the
+camera TZPC through **TEEgris fastcalls** rather than direct register
+writes:
+
+```text
+0xB2000201(0x64, 1)   0xB2000201(0x64, 6)   0xB2000201(0x14, 0)
+0xB2000202(addr, len)      "Secure camera - invalid fastcall id"
+```
+
+The same `0xB2000201` call issued from the normal-world kernel returns
+`-1`: the fastcall is bootloader-only.  So the secure-camera DECPROT
+state is set by S-Boot and cannot be changed from Linux.  The next work
+is therefore in the boot chain: match the stock S-Boot TZPC configuration
+(or add the fastcall to the bootloader), after which the non-secure SMMU
+set up above will translate the CSIS VCDMA writes.
+
 ## Vendor references
 
 - `fimc-is2/sensor/csi2/fimc-is-hw-csi-v5_2.{c,h}`: CSIS v5.2 registers,
