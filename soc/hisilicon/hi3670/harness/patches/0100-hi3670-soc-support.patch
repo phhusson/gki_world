@@ -208,3 +208,42 @@ index 24ae0c23..1396cb39 100644
  		if (next == DWC3_LINK_STATE_U0) {
  			u32	u1u2;
  			u32	reg;
+diff --git a/drivers/watchdog/sp805_wdt.c b/drivers/watchdog/sp805_wdt.c
+index 10fe3e28..a971d2c1 100644
+--- a/drivers/watchdog/sp805_wdt.c
++++ b/drivers/watchdog/sp805_wdt.c
+@@ -37,13 +37,22 @@ DECLARE_GLOBAL_DATA_PTR;
+ struct sp805_wdt_priv {
+ 	void __iomem *reg;
+ 	unsigned long clk_rate;
++	u32 load_value;
+ };
+ 
+ static int sp805_wdt_reset(struct udevice *dev)
+ {
+ 	struct sp805_wdt_priv *priv = dev_get_priv(dev);
+ 
++	/*
++	 * Clearing the interrupt alone does not reload the counter.  Write
++	 * WDTLOAD again, like Linux does when it pets the watchdog, so a
++	 * serviced watchdog with INTEN such as CONFIG_WATCHDOG does not
++	 * expire while the loader is still alive.
++	 */
+ 	writel(UNLOCK, priv->reg + WDTLOCK);
++	if (priv->load_value)
++		writel(priv->load_value, priv->reg + WDTLOAD);
+ 	writel(INT_MASK, priv->reg + WDTINTCLR);
+ 	writel(LOCK, priv->reg + WDTLOCK);
+ 	readl(priv->reg + WDTLOCK);
+@@ -74,6 +83,11 @@ static int sp805_wdt_start(struct udevice *dev, u64 timeout, ulong flags)
+ 		load_value = (timeout / 2) * (priv->clk_rate / 1000);
+ 	}
+ 
++	/* A load of zero would underflow and take 2^32 cycles to expire. */
++	if (!load_value)
++		load_value = 1;
++	priv->load_value = load_value;
++
+ 	writel(UNLOCK, priv->reg + WDTLOCK);
+ 	writel(load_value, priv->reg + WDTLOAD);
+ 	writel(INT_MASK, priv->reg + WDTINTCLR);

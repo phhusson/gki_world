@@ -44,10 +44,10 @@ index 22f10c8e..6b21e35c 100644
  
 diff --git a/arch/arm/dts/hi3670-berkeley.dts b/arch/arm/dts/hi3670-berkeley.dts
 new file mode 100644
-index 00000000..9ead68a8
+index 00000000..2a1b0f21
 --- /dev/null
 +++ b/arch/arm/dts/hi3670-berkeley.dts
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,137 @@
 +// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 +/*
 + * gki_world development bootloader device tree for the Honor View 10
@@ -112,6 +112,15 @@ index 00000000..9ead68a8
 +		 * hypervisor, so PSCI must use HVC, not SMC.
 +		 */
 +		method = "hvc";
++	};
++
++	/*
++	 * Reset through SCTRL_SCSYSSTAT (0xdeadbeef).  HHEE's PSCI
++	 * SYSTEM_RESET can return without resetting the AP, so the board
++	 * sysreset driver in berkeley.c uses the SoC soft reset instead.
++	 */
++	reboot {
++		compatible = "gkiw,berkeley-reboot";
 +	};
 +
 +	/* SP805 AP watchdog.  The first stage leaves it stopped. */
@@ -223,20 +232,22 @@ index 00000000..7b8d6939
 +obj-y := berkeley.o
 diff --git a/board/honor/berkeley/berkeley.c b/board/honor/berkeley/berkeley.c
 new file mode 100644
-index 00000000..2eefca89
+index 00000000..7006de2f
 --- /dev/null
 +++ b/board/honor/berkeley/berkeley.c
-@@ -0,0 +1,561 @@
+@@ -0,0 +1,670 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * Honor View 10 (BKL, Kirin 970 / hi3670) development board
 + *
 + * This is the gki_world second-stage payload.  The stock Huawei first stage
-+ * has already initialised DDR, the debug UART and the USB PHY, so the board
-+ * code only publishes the two clean DRAM windows (low 256 MiB plus the high
-+ * fastboot window) and the fastboot identities.  The stock firmware reserved
-+ * island (HHEE, secos, bl31, sensorhub and friends) is deliberately left out
-+ * of both the memory map and the published DRAM banks.
++ * has already initialised DDR and the debug UART, but it gates the USB clocks
++ * and PHY before handoff, so the board code brings those back up before the
++ * generic DWC3 gadget binds.  It also publishes the two clean DRAM windows
++ * (low 256 MiB plus the high fastboot window) and the fastboot identities.
++ * The stock firmware reserved island (HHEE, secos, bl31, sensorhub and
++ * friends) is deliberately left out of both the memory map and the published
++ * DRAM banks.
 + */
 +
 +#include <asm/armv8/mmu.h>
@@ -247,6 +258,8 @@ index 00000000..2eefca89
 +#include <dm/device.h>
 +#include <dm/uclass.h>
 +#include <env.h>
++#include <fastboot.h>
++#include <gkiw.h>
 +#include <init.h>
 +#include <linux/delay.h>
 +#include <linux/kernel.h>
@@ -260,9 +273,9 @@ index 00000000..2eefca89
 +DECLARE_GLOBAL_DATA_PTR;
 +
 +/*
-+ * Bringup log handoff.  There is no reachable UART or video console on the
-+ * BKL yet, so mirror the gkiw 2ndstage console ring into the kernel's
-+ * ramoops console zone at 0x20a00000.  The stock kernel exposes it through
++ * Bringup log handoff.  The vidconsole and the persistent gkiw log are the
++ * live debug paths; also mirror the gkiw console ring into the kernel's
++ * ramoops console zone at 0x20a00000 so the stock kernel exposes it through
 + * /sys/fs/pstore after the next normal boot.
 + */
 +#define GKIW_LOG_MAGIC			0x474c4b32
@@ -703,19 +716,125 @@ index 00000000..2eefca89
 +
 +#define HI3670_LOGO_BUFFER	0x10600000UL
 +#define HI3670_WDT_BASE		0xe8a06000UL
++#define HI3670_SCTRL_BASE	0xfff0a000UL
++
++#define SCTRL_DDR_BYPASS	0x170
++#define SCTRL_SYSSTAT		0x004
++#define SCTRL_SOFT_RESET	0xdeadbeef
++
++#define SP805_WDTLOAD		0x000
++#define SP805_WDTCONTROL	0x008
++#define SP805_WDTINTCLR		0x00C
++#define SP805_WDTLOCK		0xC00
++#define SP805_UNLOCK		0x1ACCE551
++#define SP805_LOCK		0x00000001
++#define SP805_INT_ENABLE	(1 << 0)
++#define SP805_RESET_ENABLE	(1 << 1)
 +
 +/*
-+ * Stop the SP805 the first stage (or U-Boot's autostart) left running.  With
-+ * CONFIG_WATCHDOG off nothing feeds it, so it otherwise resets the SoC after
-+ * the programmed timeout while fastboot is idle.
++ * Reset the SoC through the AP watchdog.
++ *
++ * Kirin 970 HHEE advertises PSCI 0.2, but its SYSTEM_RESET HVC can return
++ * without resetting the AP (U-Boot then falls through to hang()).  The SP805
++ * is clocked from the always-on 32.768 kHz reference and is independent of
++ * HHEE, so it is the one reset path that always works from EL1.
++ *
++ * Writing WDTLOAD loads the down-counter; a small value makes the reset
++ * assert after a few 32.768 kHz cycles instead of the seconds a normal
++ * timeout would take.
 + */
-+static void gkiw_wdt_stop(void)
++static void gkiw_wdt_reset_now(void)
 +{
 +	void __iomem *w = (void __iomem *)HI3670_WDT_BASE;
 +
-+	writel(0x1ACCE551, w + 0xC00);	/* unlock */
-+	writel(0, w + 0x008);		/* WDTCONTROL = disable */
-+	writel(1, w + 0xC00);		/* lock */
++	writel(SP805_UNLOCK, w + SP805_WDTLOCK);
++	writel(0x10, w + SP805_WDTLOAD);
++	writel(SP805_INT_ENABLE | SP805_RESET_ENABLE, w + SP805_WDTCONTROL);
++	writel(SP805_INT_ENABLE, w + SP805_WDTINTCLR);
++	writel(SP805_LOCK, w + SP805_WDTLOCK);
++	readl(w + SP805_WDTLOCK);
++
++	/* The SoC resets in well under a millisecond; never return. */
++	for (;;)
++		;
++}
++
++/*
++ * The HiSilicon soft reset.  SCTRL_SCSYSSTAT takes a magic value instead of
++ * a bit; setting the DDR bypass first means the reset does not need DDR
++ * self-refresh.
++ *
++ * HHEE's PSCI SYSTEM_RESET over HVC was tried here first, but on this phone
++ * it returns without cycling the AP, so the SoC register is the reset that
++ * actually works.  `reboot` still re-runs the stock first stage, like any
++ * other warm reset.
++ */
++static void gkiw_soc_reset(void)
++{
++	void __iomem *s = (void __iomem *)HI3670_SCTRL_BASE;
++
++	setbits_le32(s + SCTRL_DDR_BYPASS, 1U << 31);
++	udelay(1);
++
++	/* The reset asserts before the first write returns; loop for safety. */
++	for (;;)
++		writel(SCTRL_SOFT_RESET, s + SCTRL_SYSSTAT);
++}
++
++/*
++ * Sysreset provider for `fastboot reboot`, `reboot-bootloader`, `reset` and
++ * `gkiw` resets.
++ */
++static int gkiw_sysreset_request(struct udevice *dev, enum sysreset_t type)
++{
++	switch (type) {
++	case SYSRESET_COLD:
++	case SYSRESET_WARM:
++		gkiw_soc_reset();
++		break;
++	default:
++		return -EPROTONOSUPPORT;
++	}
++
++	return -EINPROGRESS;
++}
++
++static struct sysreset_ops gkiw_sysreset_ops = {
++	.request = gkiw_sysreset_request,
++};
++
++static const struct udevice_id gkiw_sysreset_ids[] = {
++	{ .compatible = "gkiw,berkeley-reboot" },
++	{ }
++};
++
++U_BOOT_DRIVER(gkiw_sysreset) = {
++	.name = "gkiw_sysreset",
++	.id = UCLASS_SYSRESET,
++	.of_match = gkiw_sysreset_ids,
++	.ops = &gkiw_sysreset_ops,
++};
++
++/*
++ * hang() runs on a panic or after a sysreset provider fails.  Use the SP805
++ * rather than the soft-reset register so a hang caused by broken SoC state
++ * still gets a hardware reset; the serviced watchdog is the backstop if even
++ * this write is wedged.
++ */
++void gkiw_board_hang(void)
++{
++	gkiw_wdt_reset_now();
++}
++
++/*
++ * There is no BCB/misc partition in this development image, and `kernel`
++ * already holds this loader, so every fastboot reboot flavour resets to the
++ * same place.  Accept the flag instead of failing the command; the actual
++ * reset happens in fastboot_handle_boot() through the sysreset driver above.
++ */
++int fastboot_set_reboot_flag(enum fastboot_reboot_reason reason)
++{
++	return 0;
 +}
 +
 +void mmu_setup(void)
@@ -767,7 +886,6 @@ index 00000000..2eefca89
 +	 * claim (gkiw-device) is the real identity; this serial just keeps
 +	 * fastboot and a human able to tell this loader from the stock one.
 +	 */
-+	gkiw_wdt_stop();
 +#if CONFIG_IS_ENABLED(VIDEO)
 +	gd->flags &= ~GD_FLG_SILENT;
 +	gkiw_video_opaque();

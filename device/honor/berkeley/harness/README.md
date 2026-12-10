@@ -10,8 +10,11 @@ This directory only carries what is specific to this phone.
 
 **Status: hardware-verified on Honor View 10 (BKL-L09, EMUI 9).** U-Boot runs
 at EL1 under Huawei's HHEE hypervisor with MMU/caches enabled, renders a live
-1080x2160 `vidconsole` on the inherited `logo-buffer`, and enumerates DWC31
-USB fastboot (`12d1:107e`, serial `GKIWBERKELEY`, `getvar all` verified).
+1080x2160 `vidconsole` on the inherited `logo-buffer`, enumerates DWC31 USB
+fastboot (`12d1:107e`, serial `GKIWBERKELEY`, `getvar all` verified), and
+resets through the board sysreset driver for `fastboot reboot` and
+`reboot-bootloader`.  The SP805 is autostarted and serviced by the cyclic
+framework while fastboot is idle.
 
 ## What the port adds
 
@@ -142,9 +145,12 @@ not erase the console while it receives an image.
 ## USB
 
 The DWC3 core is at `0xff100000`, inside the Huawei wrapper at `0xff200000`.
-The first stage has already powered the controller and PHY, so the U-Boot
-devicetree has no clock, reset or PHY properties.  If fastboot does not
-enumerate, the next step is a Kirin 970 clock/PHY patch, not a board change.
+The first stage uses the same port for its own fastboot but gates the USB
+clocks and re-muxes the combo PHY before handoff.  `berkeley.c` therefore
+ports the vendor `feb_usb3phy_init()` sequence (CRG/PCTRL/SCTRL clocks, PHY
+resets and HS-only mode) before the generic DWC3 gadget binds.  The SoC patch
+also guards DWC3 revision comparisons so DWC31 rev 1.60a is not mistaken for a
+pre-2.20a DWC3 and forced into SuperSpeed.
 
 ## Boot image contract
 
@@ -239,28 +245,33 @@ reserved-memory {
 };
 ```
 
-## Watchdog
+## Reset and watchdog
+
+`fastboot reboot`, `fastboot reboot-bootloader` and U-Boot's `reset` command
+go through the board sysreset driver `gkiw,berkeley-reboot`.  It writes the
+HiSilicon soft-reset magic to `SCTRL_SCSYSSTAT` (`0xfff0a004`, after setting
+the DDR bypass in `SCPEREN1`).
+
+HHEE advertises PSCI 0.2 over HVC, but on this phone its SYSTEM_RESET returns
+without cycling the AP.  The board driver uses the SCTRL register instead.
+`fastboot_set_reboot_flag()` is a no-op because there is no BCB/misc partition
+in the development image; accepting the flag lets `reboot-bootloader` reach the
+same reset.
 
 The AP watchdog is an ARM SP805 at `0xe8a06000`, clocked from the 32.768 kHz
-oscillator.  The U-Boot devicetree supplies it as a fixed clock;
-`CONFIG_GKIW_WDT_TIMEOUT_MS=15000` is deliberately short for bringup.
+oscillator.  The fragment enables `CONFIG_WATCHDOG`, so U-Boot starts it at
+init and services it from the cyclic framework while fastboot is idle.  The
+SP805 ping must rewrite `WDTLOAD`; clearing the interrupt alone does not reload
+the counter (the soc patch fixes that).  A hang that stops `schedule()` resets
+the phone after 30 s, and `hang()` additionally resets immediately through the
+SP805.
 
-During bringup, **U-Boot must not service the watchdog**.  The fragment has:
-
-```text
-# CONFIG_WATCHDOG is not set
-CONFIG_WATCHDOG_AUTOSTART=y
-CONFIG_WATCHDOG_TIMEOUT_MSECS=15000
-```
-
-U-Boot starts the timer at init but never pets it, so a hang in DWC3/fastboot
-initialisation resets the phone instead of hanging silently.  Once
-`fastboot devices` shows the phone, `CONFIG_WATCHDOG=y` lets U-Boot service it
-while sitting in fastboot.
-
-The first stage/ATF is also the PSCI provider; the U-Boot tree has a `psci`
-node and `CONFIG_SYSRESET_PSCI=y`, so `fastboot reboot` and
-`fastboot reboot-bootloader` reset through it.
+The first stage keeps a boot-failure counter in the `bootfail_info` partition
+and enters eRecovery after several boots that never reach Android.  A
+U-Boot-only chainload never sets that counter's success state, so after a few
+reset/boot cycles the phone can come up in eRecovery instead of U-Boot.
+Power-cycle into LK fastboot and reflash to continue; booting the stock
+Android kernel once also clears it.
 
 ## Fastboot serial
 
