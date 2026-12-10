@@ -21,7 +21,7 @@ the vibrator, the embedded UFS storage, audio capture and Bluetooth are now up.
 ## Boot arguments
 
 ```text
-console=tty0 earlycon keep_bootcon nokaslr clk_ignore_unused
+console=tty0 earlycon keep_bootcon nokaslr clk_ignore_unused reserve-fimc=
 ```
 
 - `clk_ignore_unused`: without it, the late `clk_disable_unused` initcall

@@ -491,6 +491,32 @@
 	};
 
 	/*
+	 * FIMC-IS / ISP.  The vendor platform device owns the 3AA/ISP/VRA/
+	 * MCSC register windows; resource 0 (0x170e0000) is the CSIS DMAOUT
+	 * common block, also mapped by the CSIS receiver.  The resource and
+	 * interrupt order is the vendor's (and what the v7.0.0 ischain maps).
+	 */
+	fimc_is: fimc-is@170e0000 {
+		compatible = "samsung,exynos5-fimc-is";
+		reg = <0x170e0000 0x100>, <0x17190000 0x10000>,
+		      <0x172a0000 0x10000>, <0x17430000 0x10000>,
+		      <0x17730000 0x10000>, <0x17440000 0x10000>,
+		      <0x17630000 0x10000>, <0x17140000 0x100>;
+		interrupts = <GIC_SPI 319 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 320 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 321 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 322 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 296 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 297 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 294 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 295 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 299 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 300 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 429 IRQ_TYPE_LEVEL_HIGH>;
+		status = "okay";
+	};
+
+	/*
 	 * CSIS2: MIPI CSI-2 receiver for the front sensor, v5.2.  The front
 	 * S5K3J1 is wired to CSI2 (vendor csi_ch = 2), with the m0s4s4s4-mod
 	 * D-PHY at 0x19162300 and the VCDMA at 0x170c0000.  The D-PHY is
