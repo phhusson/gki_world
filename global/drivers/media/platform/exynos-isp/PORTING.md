@@ -60,8 +60,15 @@ vendor tree and reports **143 errors**, all expected drift:
     soc/samsung/exynos-bcm_dbg.h)
 ```
 
-Next: V4L2 ioctl/callback migration (the largest single item), ION /
-iovmm replacement, removed-API shims, the two SoC headers, then the
+After a first V4L2/API batch (mplane enum renames, dropped
+`s_ctrl`/`g_ctrl`/`cropcap` initialisers, common vmalloc/string/pinctrl
+includes) the count is **99**: 26 callback-type mismatches, 33 struct
+member changes, 16+ removed-API calls (ION/iovmm, `dma_buf_kmap`,
+`__dma_map_area`, `ktime_to_timeval`, ...), and the two vendor SoC
+headers.
+
+Next: V4L2 callback/struct migration (the largest single item), ION /
+iovmm replacement, the removed-API shims, the two SoC headers, then the
 RTA/MCU firmware stack.
 
 ## Next blockers (in order)

@@ -18,6 +18,623 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  	if (!core->regs) {
  		probe_err("Failed to remap io region(%p)", core->regs);
  		goto p_err2;
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aa.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aa.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aa.c	2026-12-09 17:25:24.604023650 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aa.c	2026-12-10 12:03:35.830722418 +0100
+@@ -745,8 +745,8 @@
+ const struct v4l2_ioctl_ops fimc_is_3aa_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_3aa_video_querycap,
+ 
+-	.vidioc_enum_fmt_vid_out_mplane	= fimc_is_3aa_video_enum_fmt_mplane,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_3aa_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_out	= fimc_is_3aa_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_3aa_video_enum_fmt_mplane,
+ 
+ 	.vidioc_g_fmt_vid_out_mplane	= fimc_is_3aa_video_get_format_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_3aa_video_get_format_mplane,
+@@ -768,12 +768,9 @@
+ 	.vidioc_g_input			= fimc_is_3aa_video_g_input,
+ 	.vidioc_s_input			= fimc_is_3aa_video_s_input,
+ 
+-	.vidioc_s_ctrl			= fimc_is_3aa_video_s_ctrl,
+-	.vidioc_g_ctrl			= fimc_is_3aa_video_g_ctrl,
+ 	.vidioc_s_ext_ctrls		= fimc_is_3aa_video_s_ext_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_3aa_video_g_ext_ctrl,
+ 
+-	.vidioc_cropcap			= fimc_is_3aa_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_3aa_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_3aa_video_set_crop,
+ };
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aac.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aac.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aac.c	2026-12-09 17:25:24.604023650 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aac.c	2026-12-10 12:03:35.843014756 +0100
+@@ -568,11 +568,10 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_3xc_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_3xc_video_querycap,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_3xc_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_3xc_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_3xc_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_cap_mplane	= fimc_is_3xc_video_set_format_mplane,
+ 	.vidioc_try_fmt_vid_cap_mplane	= fimc_is_3xc_video_try_format_mplane,
+-	.vidioc_cropcap			= fimc_is_3xc_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_3xc_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_3xc_video_set_crop,
+ 	.vidioc_reqbufs			= fimc_is_3xc_video_reqbufs,
+@@ -585,8 +584,6 @@
+ 	.vidioc_enum_input		= fimc_is_3xc_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_3xc_video_g_input,
+ 	.vidioc_s_input			= fimc_is_3xc_video_s_input,
+-	.vidioc_g_ctrl			= fimc_is_3xc_video_g_ctrl,
+-	.vidioc_s_ctrl			= fimc_is_3xc_video_s_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_3xc_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aaf.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aaf.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aaf.c	2026-12-09 17:25:24.604023650 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aaf.c	2026-12-10 12:03:35.852426314 +0100
+@@ -568,11 +568,10 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_3xf_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_3xf_video_querycap,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_3xf_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_3xf_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_3xf_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_cap_mplane	= fimc_is_3xf_video_set_format_mplane,
+ 	.vidioc_try_fmt_vid_cap_mplane	= fimc_is_3xf_video_try_format_mplane,
+-	.vidioc_cropcap			= fimc_is_3xf_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_3xf_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_3xf_video_set_crop,
+ 	.vidioc_reqbufs			= fimc_is_3xf_video_reqbufs,
+@@ -585,8 +584,6 @@
+ 	.vidioc_enum_input		= fimc_is_3xf_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_3xf_video_g_input,
+ 	.vidioc_s_input			= fimc_is_3xf_video_s_input,
+-	.vidioc_g_ctrl			= fimc_is_3xf_video_g_ctrl,
+-	.vidioc_s_ctrl			= fimc_is_3xf_video_s_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_3xf_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aag.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aag.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aag.c	2026-12-09 17:25:24.604023650 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aag.c	2026-12-10 12:03:35.852185487 +0100
+@@ -568,11 +568,10 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_3xg_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_3xg_video_querycap,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_3xg_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_3xg_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_3xg_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_cap_mplane	= fimc_is_3xg_video_set_format_mplane,
+ 	.vidioc_try_fmt_vid_cap_mplane	= fimc_is_3xg_video_try_format_mplane,
+-	.vidioc_cropcap			= fimc_is_3xg_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_3xg_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_3xg_video_set_crop,
+ 	.vidioc_reqbufs			= fimc_is_3xg_video_reqbufs,
+@@ -585,8 +584,6 @@
+ 	.vidioc_enum_input		= fimc_is_3xg_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_3xg_video_g_input,
+ 	.vidioc_s_input			= fimc_is_3xg_video_s_input,
+-	.vidioc_g_ctrl			= fimc_is_3xg_video_g_ctrl,
+-	.vidioc_s_ctrl			= fimc_is_3xg_video_s_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_3xg_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aap.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aap.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aap.c	2026-12-09 17:25:24.604023650 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-3aap.c	2026-12-10 12:03:35.840598757 +0100
+@@ -601,11 +601,10 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_3xp_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_3xp_video_querycap,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_3xp_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_3xp_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_3xp_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_cap_mplane	= fimc_is_3xp_video_set_format_mplane,
+ 	.vidioc_try_fmt_vid_cap_mplane	= fimc_is_3xp_video_try_format_mplane,
+-	.vidioc_cropcap			= fimc_is_3xp_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_3xp_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_3xp_video_set_crop,
+ 	.vidioc_reqbufs			= fimc_is_3xp_video_reqbufs,
+@@ -618,8 +617,6 @@
+ 	.vidioc_enum_input		= fimc_is_3xp_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_3xp_video_g_input,
+ 	.vidioc_s_input			= fimc_is_3xp_video_s_input,
+-	.vidioc_g_ctrl			= fimc_is_3xp_video_g_ctrl,
+-	.vidioc_s_ctrl			= fimc_is_3xp_video_s_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_3xp_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-dcp.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-dcp.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-dcp.c	2026-12-09 17:25:24.604023650 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-dcp.c	2026-12-10 12:03:35.833035927 +0100
+@@ -530,7 +530,7 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_dcpxs_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_dcpxs_video_querycap,
+-	.vidioc_enum_fmt_vid_out_mplane	= fimc_is_dcpxs_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_out	= fimc_is_dcpxs_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_out_mplane	= fimc_is_dcpxs_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_out_mplane	= fimc_is_dcpxs_video_set_format_mplane,
+ 	.vidioc_reqbufs			= fimc_is_dcpxs_video_reqbufs,
+@@ -543,8 +543,6 @@
+ 	.vidioc_enum_input		= fimc_is_dcpxs_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_dcpxs_video_g_input,
+ 	.vidioc_s_input			= fimc_is_dcpxs_video_s_input,
+-	.vidioc_s_ctrl			= fimc_is_dcpxs_video_s_ctrl,
+-	.vidioc_g_ctrl			= fimc_is_dcpxs_video_g_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_dcpxs_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-dcpc.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-dcpc.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-dcpc.c	2026-12-09 17:25:24.604023650 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-dcpc.c	2026-12-10 12:03:35.841864764 +0100
+@@ -668,11 +668,10 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_dcpxc_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_dcpxc_video_querycap,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_dcpxc_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_dcpxc_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_dcpxc_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_cap_mplane	= fimc_is_dcpxc_video_set_format_mplane,
+ 	.vidioc_try_fmt_vid_cap_mplane	= fimc_is_dcpxc_video_try_format_mplane,
+-	.vidioc_cropcap			= fimc_is_dcpxc_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_dcpxc_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_dcpxc_video_set_crop,
+ 	.vidioc_reqbufs			= fimc_is_dcpxc_video_reqbufs,
+@@ -685,8 +684,6 @@
+ 	.vidioc_enum_input		= fimc_is_dcpxc_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_dcpxc_video_g_input,
+ 	.vidioc_s_input			= fimc_is_dcpxc_video_s_input,
+-	.vidioc_g_ctrl			= fimc_is_dcpxc_video_g_ctrl,
+-	.vidioc_s_ctrl			= fimc_is_dcpxc_video_s_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_dcpxc_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-dcps.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-dcps.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-dcps.c	2026-12-09 17:25:24.604023650 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-dcps.c	2026-12-10 12:03:35.845861343 +0100
+@@ -516,7 +516,7 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_dcp1s_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_dcp1s_video_querycap,
+-	.vidioc_enum_fmt_vid_out_mplane	= fimc_is_dcp1s_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_out	= fimc_is_dcp1s_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_out_mplane	= fimc_is_dcp1s_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_out_mplane	= fimc_is_dcp1s_video_set_format_mplane,
+ 	.vidioc_try_fmt_vid_out_mplane	= fimc_is_dcp1s_video_try_format_mplane,
+@@ -530,8 +530,6 @@
+ 	.vidioc_enum_input		= fimc_is_dcp1s_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_dcp1s_video_g_input,
+ 	.vidioc_s_input			= fimc_is_dcp1s_video_s_input,
+-	.vidioc_g_ctrl			= fimc_is_dcp1s_video_g_ctrl,
+-	.vidioc_s_ctrl			= fimc_is_dcp1s_video_s_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_dcp1s_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-dis.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-dis.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-dis.c	2026-12-09 17:25:24.604023650 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-dis.c	2026-12-10 12:03:35.833358105 +0100
+@@ -564,7 +564,7 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_dxs_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_dxs_video_querycap,
+-	.vidioc_enum_fmt_vid_out_mplane	= fimc_is_dxs_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_out	= fimc_is_dxs_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_out_mplane	= fimc_is_dxs_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_out_mplane	= fimc_is_dxs_video_set_format_mplane,
+ 	.vidioc_reqbufs			= fimc_is_dxs_video_reqbufs,
+@@ -577,8 +577,6 @@
+ 	.vidioc_enum_input		= fimc_is_dxs_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_dxs_video_g_input,
+ 	.vidioc_s_input			= fimc_is_dxs_video_s_input,
+-	.vidioc_s_ctrl			= fimc_is_dxs_video_s_ctrl,
+-	.vidioc_g_ctrl			= fimc_is_dxs_video_g_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_dxs_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-disc.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-disc.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-disc.c	2026-12-09 17:25:24.604023650 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-disc.c	2026-12-10 12:03:35.835420247 +0100
+@@ -568,11 +568,10 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_dxc_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_dxc_video_querycap,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_dxc_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_dxc_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_dxc_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_cap_mplane	= fimc_is_dxc_video_set_format_mplane,
+ 	.vidioc_try_fmt_vid_cap_mplane	= fimc_is_dxc_video_try_format_mplane,
+-	.vidioc_cropcap			= fimc_is_dxc_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_dxc_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_dxc_video_set_crop,
+ 	.vidioc_reqbufs			= fimc_is_dxc_video_reqbufs,
+@@ -585,8 +584,6 @@
+ 	.vidioc_enum_input		= fimc_is_dxc_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_dxc_video_g_input,
+ 	.vidioc_s_input			= fimc_is_dxc_video_s_input,
+-	.vidioc_g_ctrl			= fimc_is_dxc_video_g_ctrl,
+-	.vidioc_s_ctrl			= fimc_is_dxc_video_s_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_dxc_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-isp.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-isp.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-isp.c	2026-12-09 17:25:24.604023650 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-isp.c	2026-12-10 12:03:35.841494057 +0100
+@@ -638,10 +638,9 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_ixs_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_ixs_video_querycap,
+-	.vidioc_enum_fmt_vid_out_mplane	= fimc_is_ixs_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_out	= fimc_is_ixs_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_out_mplane	= fimc_is_ixs_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_out_mplane	= fimc_is_ixs_video_set_format_mplane,
+-	.vidioc_cropcap			= fimc_is_ixs_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_ixs_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_ixs_video_set_crop,
+ 	.vidioc_reqbufs			= fimc_is_ixs_video_reqbufs,
+@@ -654,8 +653,6 @@
+ 	.vidioc_enum_input		= fimc_is_ixs_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_ixs_video_g_input,
+ 	.vidioc_s_input			= fimc_is_ixs_video_s_input,
+-	.vidioc_s_ctrl			= fimc_is_ixs_video_s_ctrl,
+-	.vidioc_g_ctrl			= fimc_is_ixs_video_g_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_ixs_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ispc.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ispc.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ispc.c	2026-12-09 17:25:24.604023650 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ispc.c	2026-12-10 12:03:35.849814582 +0100
+@@ -568,11 +568,10 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_ixc_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_ixc_video_querycap,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_ixc_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_ixc_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_ixc_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_cap_mplane	= fimc_is_ixc_video_set_format_mplane,
+ 	.vidioc_try_fmt_vid_cap_mplane	= fimc_is_ixc_video_try_format_mplane,
+-	.vidioc_cropcap			= fimc_is_ixc_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_ixc_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_ixc_video_set_crop,
+ 	.vidioc_reqbufs			= fimc_is_ixc_video_reqbufs,
+@@ -585,8 +584,6 @@
+ 	.vidioc_enum_input		= fimc_is_ixc_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_ixc_video_g_input,
+ 	.vidioc_s_input			= fimc_is_ixc_video_s_input,
+-	.vidioc_g_ctrl			= fimc_is_ixc_video_g_ctrl,
+-	.vidioc_s_ctrl			= fimc_is_ixc_video_s_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_ixc_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ispp.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ispp.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ispp.c	2026-12-09 17:25:24.604023650 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ispp.c	2026-12-10 12:03:35.846201564 +0100
+@@ -568,11 +568,10 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_ixp_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_ixp_video_querycap,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_ixp_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_ixp_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_ixp_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_cap_mplane	= fimc_is_ixp_video_set_format_mplane,
+ 	.vidioc_try_fmt_vid_cap_mplane	= fimc_is_ixp_video_try_format_mplane,
+-	.vidioc_cropcap			= fimc_is_ixp_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_ixp_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_ixp_video_set_crop,
+ 	.vidioc_reqbufs			= fimc_is_ixp_video_reqbufs,
+@@ -585,8 +584,6 @@
+ 	.vidioc_enum_input		= fimc_is_ixp_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_ixp_video_g_input,
+ 	.vidioc_s_input			= fimc_is_ixp_video_s_input,
+-	.vidioc_g_ctrl			= fimc_is_ixp_video_g_ctrl,
+-	.vidioc_s_ctrl			= fimc_is_ixp_video_s_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_ixp_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-mcs.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-mcs.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-mcs.c	2026-12-09 17:25:24.604023650 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-mcs.c	2026-12-10 12:03:35.840171034 +0100
+@@ -581,8 +581,8 @@
+ const struct v4l2_ioctl_ops fimc_is_mcs_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_mcs_video_querycap,
+ 
+-	.vidioc_enum_fmt_vid_out_mplane	= fimc_is_mcs_video_enum_fmt_mplane,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_mcs_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_out	= fimc_is_mcs_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_mcs_video_enum_fmt_mplane,
+ 
+ 	.vidioc_g_fmt_vid_out_mplane	= fimc_is_mcs_video_get_format_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_mcs_video_get_format_mplane,
+@@ -604,11 +604,8 @@
+ 	.vidioc_g_input			= fimc_is_mcs_video_g_input,
+ 	.vidioc_s_input			= fimc_is_mcs_video_s_input,
+ 
+-	.vidioc_s_ctrl			= fimc_is_mcs_video_s_ctrl,
+-	.vidioc_g_ctrl			= fimc_is_mcs_video_g_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_mcs_video_g_ext_ctrl,
+ 
+-	.vidioc_cropcap			= fimc_is_mcs_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_mcs_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_mcs_video_set_crop,
+ };
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-mcsp.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-mcsp.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-mcsp.c	2026-12-09 17:25:24.605023632 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-mcsp.c	2026-12-10 12:03:35.844751846 +0100
+@@ -672,11 +672,10 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_mxp_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_mxp_video_querycap,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_mxp_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_mxp_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_mxp_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_cap_mplane	= fimc_is_mxp_video_set_format_mplane,
+ 	.vidioc_try_fmt_vid_cap_mplane	= fimc_is_mxp_video_try_format_mplane,
+-	.vidioc_cropcap			= fimc_is_mxp_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_mxp_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_mxp_video_set_crop,
+ 	.vidioc_reqbufs			= fimc_is_mxp_video_reqbufs,
+@@ -688,8 +687,6 @@
+ 	.vidioc_enum_input		= fimc_is_mxp_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_mxp_video_g_input,
+ 	.vidioc_s_input			= fimc_is_mxp_video_s_input,
+-	.vidioc_g_ctrl			= fimc_is_mxp_video_g_ctrl,
+-	.vidioc_s_ctrl			= fimc_is_mxp_video_s_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_mxp_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-mec.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-mec.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-mec.c	2026-12-09 17:25:24.605023632 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-mec.c	2026-12-10 12:03:35.850051161 +0100
+@@ -568,11 +568,10 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_mexc_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_mexc_video_querycap,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_mexc_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_mexc_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_mexc_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_cap_mplane	= fimc_is_mexc_video_set_format_mplane,
+ 	.vidioc_try_fmt_vid_cap_mplane	= fimc_is_mexc_video_try_format_mplane,
+-	.vidioc_cropcap			= fimc_is_mexc_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_mexc_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_mexc_video_set_crop,
+ 	.vidioc_reqbufs			= fimc_is_mexc_video_reqbufs,
+@@ -585,8 +584,6 @@
+ 	.vidioc_enum_input		= fimc_is_mexc_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_mexc_video_g_input,
+ 	.vidioc_s_input			= fimc_is_mexc_video_s_input,
+-	.vidioc_g_ctrl			= fimc_is_mexc_video_g_ctrl,
+-	.vidioc_s_ctrl			= fimc_is_mexc_video_s_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_mexc_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-pafrdma.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-pafrdma.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-pafrdma.c	2026-12-09 17:25:24.605023632 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-pafrdma.c	2026-12-10 12:03:35.843272254 +0100
+@@ -620,8 +620,8 @@
+ const struct v4l2_ioctl_ops fimc_is_paf_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_paf_video_querycap,
+ 
+-	.vidioc_enum_fmt_vid_out_mplane	= fimc_is_paf_video_enum_fmt_mplane,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_paf_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_out	= fimc_is_paf_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_paf_video_enum_fmt_mplane,
+ 
+ 	.vidioc_g_fmt_vid_out_mplane	= fimc_is_paf_video_get_format_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_paf_video_get_format_mplane,
+@@ -643,12 +643,9 @@
+ 	.vidioc_g_input			= fimc_is_paf_video_g_input,
+ 	.vidioc_s_input			= fimc_is_paf_video_s_input,
+ 
+-	.vidioc_s_ctrl			= fimc_is_paf_video_s_ctrl,
+-	.vidioc_g_ctrl			= fimc_is_paf_video_g_ctrl,
+ 	.vidioc_s_ext_ctrls		= fimc_is_paf_video_s_ext_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_paf_video_g_ext_ctrl,
+ 
+-	.vidioc_cropcap			= fimc_is_paf_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_paf_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_paf_video_set_crop,
+ };
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-scc.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-scc.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-scc.c	2026-12-09 17:25:24.605023632 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-scc.c	2026-12-10 12:03:35.831972115 +0100
+@@ -503,11 +503,10 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_scc_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_scc_video_querycap,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_scc_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_scc_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_scc_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_cap_mplane	= fimc_is_scc_video_set_format_mplane,
+ 	.vidioc_try_fmt_vid_cap_mplane	= fimc_is_scc_video_try_format_mplane,
+-	.vidioc_cropcap			= fimc_is_scc_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_scc_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_scc_video_set_crop,
+ 	.vidioc_reqbufs			= fimc_is_scc_video_reqbufs,
+@@ -519,8 +518,6 @@
+ 	.vidioc_enum_input		= fimc_is_scc_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_scc_video_g_input,
+ 	.vidioc_s_input			= fimc_is_scc_video_s_input,
+-	.vidioc_g_ctrl			= fimc_is_scc_video_g_ctrl,
+-	.vidioc_s_ctrl			= fimc_is_scc_video_s_ctrl,
+ };
+ 
+ static int fimc_is_scc_queue_setup(struct vb2_queue *vbq,
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-scp.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-scp.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-scp.c	2026-12-09 17:25:24.605023632 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-scp.c	2026-12-10 12:03:35.845042796 +0100
+@@ -508,11 +508,10 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_scp_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_scp_video_querycap,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_scp_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_scp_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_scp_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_cap_mplane	= fimc_is_scp_video_set_format_mplane,
+ 	.vidioc_try_fmt_vid_cap_mplane	= fimc_is_scp_video_try_format_mplane,
+-	.vidioc_cropcap			= fimc_is_scp_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_scp_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_scp_video_set_crop,
+ 	.vidioc_reqbufs			= fimc_is_scp_video_reqbufs,
+@@ -524,8 +523,6 @@
+ 	.vidioc_enum_input		= fimc_is_scp_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_scp_video_g_input,
+ 	.vidioc_s_input			= fimc_is_scp_video_s_input,
+-	.vidioc_g_ctrl			= fimc_is_scp_video_g_ctrl,
+-	.vidioc_s_ctrl			= fimc_is_scp_video_s_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_scp_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-sensor.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-sensor.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-sensor.c	2026-12-09 17:25:24.605023632 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-sensor.c	2026-12-10 12:03:35.841262728 +0100
+@@ -897,13 +897,12 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_ssx_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_ssx_video_querycap,
+-	.vidioc_enum_fmt_vid_out_mplane	= fimc_is_ssx_video_enum_fmt_mplane,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_ssx_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_out	= fimc_is_ssx_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_ssx_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_out_mplane	= fimc_is_ssx_video_get_format_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_ssx_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_out_mplane	= fimc_is_ssx_video_set_format_mplane,
+ 	.vidioc_s_fmt_vid_cap_mplane	= fimc_is_ssx_video_set_format_mplane,
+-	.vidioc_cropcap			= fimc_is_ssx_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_ssx_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_ssx_video_set_crop,
+ 	.vidioc_reqbufs			= fimc_is_ssx_video_reqbufs,
+@@ -916,9 +915,7 @@
+ 	.vidioc_enum_input		= fimc_is_ssx_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_ssx_video_g_input,
+ 	.vidioc_s_input			= fimc_is_ssx_video_s_input,
+-	.vidioc_s_ctrl			= fimc_is_ssx_video_s_ctrl,
+ 	.vidioc_s_ext_ctrls		= fimc_is_ssx_video_s_ext_ctrls,
+-	.vidioc_g_ctrl			= fimc_is_ssx_video_g_ctrl,
+ 	.vidioc_g_parm			= fimc_is_ssx_video_g_parm,
+ 	.vidioc_s_parm			= fimc_is_ssx_video_s_parm,
+ };
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ssvc0.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ssvc0.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ssvc0.c	2026-12-09 17:25:24.605023632 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ssvc0.c	2026-12-10 12:03:35.844057690 +0100
+@@ -654,11 +654,10 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_ssxvc0_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_ssxvc0_video_querycap,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_ssxvc0_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_ssxvc0_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_ssxvc0_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_cap_mplane	= fimc_is_ssxvc0_video_set_format_mplane,
+ 	.vidioc_try_fmt_vid_cap_mplane	= fimc_is_ssxvc0_video_try_format_mplane,
+-	.vidioc_cropcap			= fimc_is_ssxvc0_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_ssxvc0_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_ssxvc0_video_set_crop,
+ 	.vidioc_reqbufs			= fimc_is_ssxvc0_video_reqbufs,
+@@ -671,8 +670,6 @@
+ 	.vidioc_enum_input		= fimc_is_ssxvc0_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_ssxvc0_video_g_input,
+ 	.vidioc_s_input			= fimc_is_ssxvc0_video_s_input,
+-	.vidioc_g_ctrl			= fimc_is_ssxvc0_video_g_ctrl,
+-	.vidioc_s_ctrl			= fimc_is_ssxvc0_video_s_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_ssxvc0_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ssvc1.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ssvc1.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ssvc1.c	2026-12-09 17:25:24.605023632 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ssvc1.c	2026-12-10 12:03:35.832275287 +0100
+@@ -577,11 +577,10 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_ssxvc1_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_ssxvc1_video_querycap,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_ssxvc1_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_ssxvc1_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_ssxvc1_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_cap_mplane	= fimc_is_ssxvc1_video_set_format_mplane,
+ 	.vidioc_try_fmt_vid_cap_mplane	= fimc_is_ssxvc1_video_try_format_mplane,
+-	.vidioc_cropcap			= fimc_is_ssxvc1_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_ssxvc1_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_ssxvc1_video_set_crop,
+ 	.vidioc_reqbufs			= fimc_is_ssxvc1_video_reqbufs,
+@@ -594,8 +593,6 @@
+ 	.vidioc_enum_input		= fimc_is_ssxvc1_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_ssxvc1_video_g_input,
+ 	.vidioc_s_input			= fimc_is_ssxvc1_video_s_input,
+-	.vidioc_g_ctrl			= fimc_is_ssxvc1_video_g_ctrl,
+-	.vidioc_s_ctrl			= fimc_is_ssxvc1_video_s_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_ssxvc1_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ssvc2.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ssvc2.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ssvc2.c	2026-12-09 17:25:24.605023632 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ssvc2.c	2026-12-10 12:03:35.830040825 +0100
+@@ -577,11 +577,10 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_ssxvc2_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_ssxvc2_video_querycap,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_ssxvc2_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_ssxvc2_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_ssxvc2_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_cap_mplane	= fimc_is_ssxvc2_video_set_format_mplane,
+ 	.vidioc_try_fmt_vid_cap_mplane	= fimc_is_ssxvc2_video_try_format_mplane,
+-	.vidioc_cropcap			= fimc_is_ssxvc2_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_ssxvc2_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_ssxvc2_video_set_crop,
+ 	.vidioc_reqbufs			= fimc_is_ssxvc2_video_reqbufs,
+@@ -594,8 +593,6 @@
+ 	.vidioc_enum_input		= fimc_is_ssxvc2_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_ssxvc2_video_g_input,
+ 	.vidioc_s_input			= fimc_is_ssxvc2_video_s_input,
+-	.vidioc_g_ctrl			= fimc_is_ssxvc2_video_g_ctrl,
+-	.vidioc_s_ctrl			= fimc_is_ssxvc2_video_s_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_ssxvc2_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ssvc3.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ssvc3.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ssvc3.c	2026-12-09 17:25:24.605023632 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-ssvc3.c	2026-12-10 12:03:35.839638547 +0100
+@@ -577,11 +577,10 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_ssxvc3_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_ssxvc3_video_querycap,
+-	.vidioc_enum_fmt_vid_cap_mplane	= fimc_is_ssxvc3_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_cap	= fimc_is_ssxvc3_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_cap_mplane	= fimc_is_ssxvc3_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_cap_mplane	= fimc_is_ssxvc3_video_set_format_mplane,
+ 	.vidioc_try_fmt_vid_cap_mplane	= fimc_is_ssxvc3_video_try_format_mplane,
+-	.vidioc_cropcap			= fimc_is_ssxvc3_video_cropcap,
+ 	.vidioc_g_crop			= fimc_is_ssxvc3_video_get_crop,
+ 	.vidioc_s_crop			= fimc_is_ssxvc3_video_set_crop,
+ 	.vidioc_reqbufs			= fimc_is_ssxvc3_video_reqbufs,
+@@ -594,8 +593,6 @@
+ 	.vidioc_enum_input		= fimc_is_ssxvc3_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_ssxvc3_video_g_input,
+ 	.vidioc_s_input			= fimc_is_ssxvc3_video_s_input,
+-	.vidioc_g_ctrl			= fimc_is_ssxvc3_video_g_ctrl,
+-	.vidioc_s_ctrl			= fimc_is_ssxvc3_video_s_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_ssxvc3_video_g_ext_ctrl,
+ };
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-vra.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-vra.c
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-video-vra.c	2026-12-09 17:25:24.605023632 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-video-vra.c	2026-12-10 12:03:35.834646984 +0100
+@@ -579,7 +579,7 @@
+ 
+ const struct v4l2_ioctl_ops fimc_is_vra_video_ioctl_ops = {
+ 	.vidioc_querycap		= fimc_is_vra_video_querycap,
+-	.vidioc_enum_fmt_vid_out_mplane	= fimc_is_vra_video_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_out	= fimc_is_vra_video_enum_fmt_mplane,
+ 	.vidioc_g_fmt_vid_out_mplane	= fimc_is_vra_video_get_format_mplane,
+ 	.vidioc_s_fmt_vid_out_mplane	= fimc_is_vra_video_set_format_mplane,
+ 	.vidioc_reqbufs			= fimc_is_vra_video_reqbufs,
+@@ -592,8 +592,6 @@
+ 	.vidioc_enum_input		= fimc_is_vra_video_enum_input,
+ 	.vidioc_g_input			= fimc_is_vra_video_g_input,
+ 	.vidioc_s_input			= fimc_is_vra_video_s_input,
+-	.vidioc_s_ctrl			= fimc_is_vra_video_s_ctrl,
+-	.vidioc_g_ctrl			= fimc_is_vra_video_g_ctrl,
+ 	.vidioc_s_ext_ctrls		= fimc_is_vra_video_s_ext_ctrl,
+ 	.vidioc_g_ext_ctrls		= fimc_is_vra_video_g_ext_ctrl,
+ };
 diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/ischain/Kconfig /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/ischain/Kconfig
 --- s10vendor/drivers/media/platform/exynos/fimc-is2/ischain/Kconfig	2026-12-09 17:25:24.610609776 +0100
 +++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/ischain/Kconfig	2026-12-10 12:02:00.845373818 +0100
