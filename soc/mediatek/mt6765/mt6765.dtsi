@@ -187,7 +187,9 @@
 
 		afe: audio-controller@11220000 {
 			compatible = "mediatek,mt8365-afe-pcm";
-			reg = <0x0 0x11220000 0x0 0x1000>;
+			/* AFE regs + the 36 KiB AFE SRAM used for memif buffers. */
+			reg = <0x0 0x11220000 0x0 0x1000>,
+			      <0x0 0x11221000 0x0 0x9000>;
 			#sound-dai-cells = <0>;
 			interrupts = <GIC_SPI 153 IRQ_TYPE_LEVEL_LOW>;
 			/* MT6765 audio muxes/APLL; I2S M clocks are not wired
