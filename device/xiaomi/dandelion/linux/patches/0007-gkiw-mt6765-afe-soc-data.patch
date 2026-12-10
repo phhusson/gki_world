@@ -38,10 +38,10 @@ index db989ce00..5913fbd70 100644
  	struct mt8365_fe_dai_data fe_data[MT8365_AFE_MEMIF_NUM];
 diff --git a/sound/soc/mediatek/mt8365/mt6765-reg.h b/sound/soc/mediatek/mt8365/mt6765-reg.h
 new file mode 100644
-index 000000000..3ba2e4e8b
+index 000000000..ddf39b2de
 --- /dev/null
 +++ b/sound/soc/mediatek/mt8365/mt6765-reg.h
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,73 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * MediaTek MT6765 AFE register offsets that differ from MT8365.
@@ -88,6 +88,15 @@ index 000000000..3ba2e4e8b
 +#define MT6765_AFE_IRQ_MCU_CNT12	0x040c
 +
 +/*
++ * Playback path audit (DL1/DL2 -> O03/O04 -> ADDA DL -> MTKAIF):
++ *  - AFE_DAC_CON0, AFE_DAC_CON1, the DL1/DL2 base/cur/end low words, the ADDA
++ *    DL registers, AFE_CONN3/CONN4 (O03/O04) and AFE_MEMIF_MSB are identical to
++ *    MT8365, so the speaker path needs no connection remap.
++ *  - Only the per-memif address high words below differ; those are used only
++ *    by 32-bit memif formats.
++ *  - The IRQ mode for DL1/DL2 lives in MT6765_AFE_IRQ_MCU_CON1, handled by the
++ *    MT6765 soc_data IRQ table.
++ *
 + * Memif address high words.  These differ from MT8365, but are only used by
 + * 32-bit memif formats; the 16-bit capture/playback paths use the low words,
 + * which are identical on both SoCs.
@@ -107,7 +116,7 @@ index 000000000..3ba2e4e8b
 +
 +#endif /* _MT6765_REG_H_ */
 diff --git a/sound/soc/mediatek/mt8365/mt8365-afe-pcm.c b/sound/soc/mediatek/mt8365/mt8365-afe-pcm.c
-index 880266509..147803ca4 100644
+index 880266509..864cec7af 100644
 --- a/sound/soc/mediatek/mt8365/mt8365-afe-pcm.c
 +++ b/sound/soc/mediatek/mt8365/mt8365-afe-pcm.c
 @@ -11,6 +11,7 @@
@@ -304,13 +313,14 @@ index 880266509..147803ca4 100644
  	[MT8365_AFE_MEMIF_DL1] = MT8365_AFE_IRQ1,
  	[MT8365_AFE_MEMIF_DL2] = MT8365_AFE_IRQ2,
  	[MT8365_AFE_MEMIF_TDM_OUT] = MT8365_AFE_IRQ5,
-@@ -1905,6 +2037,40 @@ static int memif_specified_irqs[MT8365_AFE_MEMIF_NUM] = {
+@@ -1905,6 +2037,41 @@ static int memif_specified_irqs[MT8365_AFE_MEMIF_NUM] = {
  	[MT8365_AFE_MEMIF_TDM_IN] = MT8365_AFE_IRQ10,
  };
  
-+/* MT6765 frees DL2/AWB for other paths and captures on IRQ11. */
++/* MT6765 captures on IRQ11; DL2 uses the free IRQ4 slot so the FE runs. */
 +static const int mt6765_memif_irqs[MT8365_AFE_MEMIF_NUM] = {
 +	[MT8365_AFE_MEMIF_DL1] = MT8365_AFE_IRQ1,
++	[MT8365_AFE_MEMIF_DL2] = MT8365_AFE_IRQ4,
 +	[MT8365_AFE_MEMIF_TDM_OUT] = MT8365_AFE_IRQ5,
 +	[MT8365_AFE_MEMIF_VUL] = MT8365_AFE_IRQ2,
 +	[MT8365_AFE_MEMIF_VUL2] = MT8365_AFE_IRQ7,
@@ -345,7 +355,7 @@ index 880266509..147803ca4 100644
  static const struct regmap_config mt8365_afe_regmap_config = {
  	.reg_bits = 32,
  	.reg_stride = 4,
-@@ -1916,8 +2082,11 @@ static const struct regmap_config mt8365_afe_regmap_config = {
+@@ -1916,8 +2083,11 @@ static const struct regmap_config mt8365_afe_regmap_config = {
  static irqreturn_t mt8365_afe_irq_handler(int irq, void *dev_id)
  {
  	struct mtk_base_afe *afe = dev_id;
@@ -357,7 +367,7 @@ index 880266509..147803ca4 100644
  	int i, ret;
  
  	ret = regmap_read(afe->regmap, AFE_IRQ_MCU_STATUS, &reg_value);
-@@ -1949,13 +2118,25 @@ static irqreturn_t mt8365_afe_irq_handler(int irq, void *dev_id)
+@@ -1949,13 +2119,25 @@ static irqreturn_t mt8365_afe_irq_handler(int irq, void *dev_id)
  		if (!(reg_value & (1 << mcu_irq->irq_data->irq_clr_shift)))
  			continue;
  
@@ -386,7 +396,7 @@ index 880266509..147803ca4 100644
  
  	return IRQ_HANDLED;
  }
-@@ -2098,10 +2279,62 @@ static const dai_register_cb dai_register_cbs[] = {
+@@ -2098,10 +2280,62 @@ static const dai_register_cb dai_register_cbs[] = {
  	mt8365_dai_memif_register,
  };
  
@@ -449,7 +459,7 @@ index 880266509..147803ca4 100644
  	struct device *dev;
  	int ret, i, sel_irq;
  	unsigned int irq_id;
-@@ -2121,6 +2354,11 @@ static int mt8365_afe_pcm_dev_probe(struct platform_device *pdev)
+@@ -2121,6 +2355,11 @@ static int mt8365_afe_pcm_dev_probe(struct platform_device *pdev)
  	afe->dev = &pdev->dev;
  	dev = afe->dev;
  
@@ -461,7 +471,7 @@ index 880266509..147803ca4 100644
  	spin_lock_init(&afe_priv->afe_ctrl_lock);
  	mutex_init(&afe_priv->afe_clk_mutex);
  
-@@ -2164,7 +2402,16 @@ static int mt8365_afe_pcm_dev_probe(struct platform_device *pdev)
+@@ -2164,7 +2403,16 @@ static int mt8365_afe_pcm_dev_probe(struct platform_device *pdev)
  		return -ENOMEM;
  
  	for (i = 0; i < afe->irqs_size; i++)
@@ -479,7 +489,7 @@ index 880266509..147803ca4 100644
  
  	ret = platform_get_irq(pdev, 0);
  	if (ret < 0)
-@@ -2198,7 +2445,7 @@ static int mt8365_afe_pcm_dev_probe(struct platform_device *pdev)
+@@ -2198,7 +2446,7 @@ static int mt8365_afe_pcm_dev_probe(struct platform_device *pdev)
  
  	for (i = 0; i < afe->memif_size; i++) {
  		afe->memif[i].data = &memif_data[i];
@@ -488,7 +498,7 @@ index 880266509..147803ca4 100644
  		if (sel_irq >= 0) {
  			afe->memif[i].irq_usage = sel_irq;
  			afe->memif[i].const_irq = 1;
-@@ -2230,6 +2477,8 @@ static int mt8365_afe_pcm_dev_probe(struct platform_device *pdev)
+@@ -2230,6 +2478,8 @@ static int mt8365_afe_pcm_dev_probe(struct platform_device *pdev)
  				  afe_priv->clocks[MT8365_CLK_TOP_AUD_SEL],
  				  afe_priv->clocks[MT8365_CLK_CLK26M]);
  
@@ -497,7 +507,7 @@ index 880266509..147803ca4 100644
  	ret = devm_snd_soc_register_component(&pdev->dev,
  					      &mtk_afe_pcm_platform,
  					      afe->dai_drivers,
-@@ -2255,7 +2504,8 @@ static void mt8365_afe_pcm_dev_remove(struct platform_device *pdev)
+@@ -2255,7 +2505,8 @@ static void mt8365_afe_pcm_dev_remove(struct platform_device *pdev)
  }
  
  static const struct of_device_id mt8365_afe_pcm_dt_match[] = {
