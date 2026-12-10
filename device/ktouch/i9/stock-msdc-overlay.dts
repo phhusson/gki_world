@@ -545,17 +545,14 @@
 		};
 	};
 
-	/* Read-only VDEC probe: confirm the block bases and reset values. */
+	/* VDEC: V4L2 stateless H.264/HEVC/VP9 decoder. */
 	fragment@25 {
 		target-path = "/vdec@17040000";
 		__overlay__ {
-			compatible = "mediatek,mt6739-vdec-probe";
-			reg = <0 0x17040000 0 0x10000>,
-			      <0 0x17000000 0 0x1000>,
-			      <0 0x17010000 0 0x1000>;
-			reg-names = "vdec", "gcon", "larb";
-			clocks = <&venc_global_con 0>, <&venc_global_con 3>;
-			clock-names = "larb", "vdec";
+			compatible = "mediatek,mt6739-vcodec-dec";
+			reg = <0 0x17000000 0 0x50000>;
+			clocks = <&venc_global_con 3>, <&venc_global_con 0>;
+			clock-names = "vdec", "larb";
 			power-domains = <&scpsys 0>, <&scpsys 1>;
 			power-domain-names = "mm", "ven";
 		};

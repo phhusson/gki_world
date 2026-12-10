@@ -213,5 +213,9 @@ them. Keep any future blob under the repo `firmware.yaml`/PROVENANCE rules.
   (`0x0/0x4/0x8`) and the vendor's **inverted** gate ops.
 - `mt6739-vdec-probe`: powers MM+VEN, enables the VDEC/LARB gates and reads
   the block signatures.  Confirmed the layout above on the device.
-- Next: port the MT6797 stateless H.264 driver with this block table, add the
-  VDEC DT node, and test a V4L2 stream.
+- `mt6739-vdec`: the MT6797 stateless driver ported with the MT6739 block
+  table (`drivers/media/platform/mediatek/mt6739-vdec/`, core plus H.264,
+  HEVC and VP9).  It probes and registers `/dev/video0`; the VDEC clock is
+  the 136.5 MHz `mm_sel` placeholder.
+- Next: a userspace stateless H.264 client (request API) to decode a known
+  stream and check the output frame; then the real VDEC clock/parent.
