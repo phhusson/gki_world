@@ -44,66 +44,74 @@ The driver is now wired into the mainline media tree
   `FIMC_IS_V7_0_0`, `VENDER_MCD`, `USE_SENSOR_GROUP`,
   `EXYNOS_DEVICE_MIPI_CSIS_VER4`.
 
-`make drivers/media/platform/exynos/fimc-is2/` now compiles the whole
-vendor tree and reports **143 errors**, all expected drift:
+## Full build status: clean
 
-```text
-46  removed/renamed v4l2_ioctl_ops (enum_fmt_vid_out_mplane,
-    s_ctrl/g_ctrl, cropcap, ...)          -> V4L2 ioctl migration
-44  incompatible V4L2 callback types      -> same migration
-16  implicit declarations (vfree/vmalloc/vzalloc/vfree_atomic,
-    strncpy, ktime_to_timeval, dma_buf_kmap/kunmap, ion_iovmm_*,
-    __dma_map_area, pm_qos_request_active, fpsimd_set_task_using,
-    vb2_dma_sg_plane_dma_addr)
-13  struct member changes (semaphore.wait_list, V4L2 structs)
- 2  missing vendor SoC headers (soc/samsung/tmu.h,
-    soc/samsung/exynos-bcm_dbg.h)
-```
+`make drivers/media/platform/exynos/fimc-is2/` now **completes with 0
+errors** (only warnings such as unused vendor sysfs helpers).  The
+entire vendor stack builds: core, `interface/`, `hardware/`,
+`ischain/fimc-is-v7_0_0`, `sensor/` and `vendor/mcd`.
 
-After a first V4L2/API batch (mplane enum renames, dropped
-`s_ctrl`/`g_ctrl`/`cropcap` initialisers, common vmalloc/string/pinctrl
-includes) the count is **99**: 26 callback-type mismatches, 33 struct
-member changes, 16+ removed-API calls (ION/iovmm, `dma_buf_kmap`,
-`__dma_map_area`, `ktime_to_timeval`, ...), and the two vendor SoC
-headers.
+The error count went down in waves:
 
-The first waves are now fixed: the video/3aa/isp nodes, `fimc-is-mem`,
-`fimc-is-groupmgr`, `fimc-is-video`, the vendor CSIS glue and the
-vendor-include SoC headers compile.  With the fatal headers gone the
-build reaches the **rest** of the tree and reports a second wave of 153
-errors in the previously-unreached files:
+| Stage | Errors | What was fixed |
+|---|---|---|
+| initial | 143 | — |
+| V4L2 batch | 99 | mplane enum renames, dropped `s_ctrl`/`g_ctrl`/`cropcap` |
+| nodes + CSIS glue | 19 | video/3aa/isp nodes, `fimc-is-mem`, `groupmgr`, vendor CSIS, SoC-header shims |
+| rest of tree | 153 | *revealed* once the fatal headers compiled |
+| mechanical pass | 14 | time/ktime, `in_irq`, `map_vm_area`, `vmalloc`, `sec_debug` |
+| ischain/sock/dt | 44 | `set_fs` removal, `of_property_for_each_u32`, `kernel_bind`, sock timers |
+| interface/mcd | 46 | legacy timers, `apply_to_page_range`, kernel file I/O |
+| final | 0 | `class_create`, last `set_fs`, `vmalloc_noprof` |
 
-```text
-fimc-is-time.c        timeval/do_gettimeofday/ktime_get_ts
-fimc-is-binary.c      vmalloc include, KSTAT_QUERY_FLAGS
-fimc-is-work.c        in_irq -> in_hardirq
-sec_debug.h           vendor header conflicts with 7.2 (alloc_tag,
-                      auto_comment) -> should be stubbed
-resourcemgr.c         map_vm_area, phys_addr_t from void*
-dt.c                  pinctrl include
-setup-fimc-is-module  __gpio_set_value
-interface-wrap.c      fpsimd_get/put
-```
+## Compatibility approach
 
-Next: the same mechanical API pass over the remaining files, then the
-ION/iovmm replacement, the RTA/MCU firmware stack and DMA capture.
+Most drift is handled in
+`fimc-is2/vendor-include/linux/exynos-fimc-compat.h`, included from
+every vendor `.c`:
+
+- removed/renamed APIs: `pr_warning`, `vfree_atomic`, `del_timer*`,
+  `setup_timer`, `in_irq`, `strlcpy`, `get_random_int`,
+  `__flush_dcache_area`, `ioremap_nocache`, `__gpio_set_value`,
+  `devm_ioremap_nocache`;
+- `dma_buf_kmap`/`kunmap` over `dma_buf_vmap` + `iosys_map`, and
+  `vb2_dma_sg_plane_dma_addr` over `vb2_dma_sg_plane_desc`;
+- `fpsimd_get/put` -> `kernel_neon_begin/end(NULL)`;
+- PM-QoS and vendor thermal notifications are no-ops until the
+  mainline equivalents are wired.
+
+Real code changes (not shims):
+
+- `fimc-is-time.c`: `struct timeval`/`do_gettimeofday` ->
+  `struct timespec64`/`ktime_get_real_ts64`;
+- `ion_exynos.h`: `ion_iovmm_map*` now uses
+  `dma_buf_map_attachment` (the unmap side still needs the sg-table
+  tracked and detached);
+- legacy `struct timer_list` users: the `data` field is gone, so the
+  dtp/shot/flash/actuator/interface timers use `container_of` or a
+  small `fimc_is_legacy_timer` wrapper around `timer_setup`;
+- `fimc-is-sec-define.c` / `fimc-is-sysfs.c`: `sys_open`/`sys_read`/
+  `sys_write` -> `filp_open`/`kernel_read`/`kernel_write`; `set_fs`
+  removed; `sys_unlink`-based firmware cleanup is skipped (deletion has
+  no simple in-kernel API);
+- `fimc-is-binary.c`: `&vmalloc` -> `&vmalloc_noprof`;
+- `fimc-is-vender.c`: the RIL-bridge clock variation (`dev_ril_bridge`)
+  is compiled out;
+- `soc/samsung/*` vendor headers are replaced by minimal stubs
+  (`tmu.h`, `bts.h`, `exynos-bcm_dbg.h`, `exynos-pmu.h`,
+  `exynos-pd.h`).
 
 ## Next blockers (in order)
 
-1. Build the full composite (core + `interface/`, `hardware/`,
-   `ischain/fimc-is-v7_0_0`, `sensor/`, `vendor/mcd`).  The vendor tree
-   uses `obj-y` subdirs, so the final form is either built-in or a
-   single composite module; the per-subdir Makefiles need the same
-   treatment as `tzdev`.
-2. Framework ports/stubs: ION (`ion_exynos.h`), `exynos_iovmm`,
-   EHMP/EMS/busmon/debug-snapshot/isp_cooling.  The camera path needs
-   buffers (ION -> dma-buf heaps), SMMU (iovmm -> iommu/DMA API), and
-   the rest can be no-op stubs if unused.
-3. V4L2/mediabus API drift (7.2 vs 4.14).
-4. RTA/interface: the 32 MB FIMC-IS FW region, `RTA_LIB_ADDR`, the
-   MCU/DDK/VRA/RTA firmware load, `is_region`/`is_shot`, 3AA/ISP
-   object create, and the userspace loader.
-5. DMA capture through the non-secure SMMU and a sysfs trigger.
+1. **Link check + boot**: confirm the full `vmlinux` links and the
+   composite probes on the phone.
+2. **ION -> dma-buf heaps / iovmm -> iommu**: the driver still goes
+   through `ion_exynos` and `exynos_iovmm`; the buffers must come from
+   dma-buf heaps and be mapped on the non-secure SMMU (0x17210000).
+3. **RTA/MCU firmware stack**: the 32 MB FIMC-IS FW region,
+   `RTA_LIB_ADDR`, the MCU/DDK/VRA/RTA load, `is_region`/`is_shot`,
+   3AA/ISP object create, and the userspace loader
+   (`fimc_is_vender_request_binary`).
+4. **DMA capture** through the non-secure SMMU plus a sysfs trigger.
 
-Steps 1-3 are mechanical but large; step 4 is the firmware stack; step 5
-is then small.
+Step 1 is small; steps 2-4 are the functional bring-up.
