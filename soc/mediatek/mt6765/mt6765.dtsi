@@ -11,6 +11,7 @@
 
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/clock/mt6765-clk.h>
 #include <dt-bindings/phy/phy.h>
 
 / {
@@ -184,6 +185,12 @@
 			reg = <0x0 0x10200a80 0x0 0x50>;
 		};
 
+		apmixedsys: clock-controller@1000c000 {
+			compatible = "mediatek,mt6765-apmixedsys", "syscon";
+			reg = <0x0 0x1000c000 0x0 0x1000>;
+			#clock-cells = <1>;
+		};
+
 		topckgen: clock-controller@10000000 {
 			compatible = "mediatek,mt6765-topckgen", "syscon";
 			reg = <0x0 0x10000000 0x0 0x1000>;
@@ -199,12 +206,22 @@
 
 		pio: pinctrl@1000b000 {
 			compatible = "mediatek,mt6765-pinctrl";
-			reg = <0x0 0x1000b000 0x0 0x1000>;
-			interrupts = <GIC_SPI 147 IRQ_TYPE_LEVEL_HIGH>;
+			reg = <0x0 0x10005000 0x0 0x1000>,
+			      <0x0 0x10002c00 0x0 0x100>,
+			      <0x0 0x10002800 0x0 0x100>,
+			      <0x0 0x10002a00 0x0 0x100>,
+			      <0x0 0x10002000 0x0 0x100>,
+			      <0x0 0x10002200 0x0 0x100>,
+			      <0x0 0x10002500 0x0 0x100>,
+			      <0x0 0x10002600 0x0 0x100>;
+			reg-names = "iocfg0", "iocfg1", "iocfg2", "iocfg3",
+				    "iocfg4", "iocfg5", "iocfg6", "iocfg7";
+			interrupts = <GIC_SPI 171 IRQ_TYPE_LEVEL_HIGH>;
 			gpio-controller;
 			#gpio-cells = <2>;
 			interrupt-controller;
 			#interrupt-cells = <2>;
+			pins-are-numbered;
 		};
 
 		uart0: serial@11002000 {
@@ -259,13 +276,21 @@
 
 		mmc0: mmc@11230000 {
 			compatible = "mediatek,mt6765-mmc";
-			reg = <0x0 0x11230000 0x0 0x10000>;
+			reg = <0x0 0x11230000 0x0 0x10000>,
+			      <0x0 0x11cd0000 0x0 0x1000>;
 			interrupts = <GIC_SPI 79 IRQ_TYPE_LEVEL_LOW>;
-			clocks = <&clk_msdc50_0>, <&clk_msdc50_0>, <&clk26m>;
+			clocks = <&topckgen CLK_TOP_MSDC50_0_SEL>,
+				 <&infracfg CLK_IFR_MSDC0_SELF>,
+				 <&infracfg CLK_IFR_MSDC0_SRC>;
 			clock-names = "source", "hclk", "source_cg";
 			bus-width = <8>;
 			non-removable;
-			mmc-hs400-1_8v;
+			no-sd;
+			no-sdio;
+			cap-mmc-highspeed;
+			max-frequency = <200000000>;
+			mmc-ddr-1_8v;
+			mmc-hs200-1_8v;
 			status = "disabled";
 		};
 	};

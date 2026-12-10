@@ -28,6 +28,27 @@
 		device_type = "memory";
 		reg = <0x0 0x40000000 0x0 0x80000000>; /* 2 GiB */
 	};
+
+	/*
+	 * The PMIC LDOs are already enabled by LK/U-Boot.  Model their
+	 * voltages so the MMC core can negotiate the card OCR and 1.8 V
+	 * HS400 signaling; the real MT6357 regulator driver comes later.
+	 */
+	vmmc_3v3: regulator-vmmc {
+		compatible = "regulator-fixed";
+		regulator-name = "vmmc";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+	};
+
+	vqmmc_1v8: regulator-vqmmc {
+		compatible = "regulator-fixed";
+		regulator-name = "vqmmc";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+	};
 };
 
 &uart0 {
@@ -39,5 +60,35 @@
 };
 
 &usb_phy {
+	status = "okay";
+};
+
+/*
+ * MSDC0 uses GPIO122..133 in function 1.  The 8-bit bus and DS/RSTB pins
+ * are already muxed by LK/U-Boot; these states also let the mainline
+ * pinctrl driver re-apply the same mux and satisfy the mtk-sd driver.
+ */
+&pio {
+	mmc0_pins_default: mmc0-pins-default {
+		pins-cmd-dat {
+			pinmux = <0x7a01 0x7b01 0x7c01 0x7d01 0x7e01 0x7f01
+				  0x8001 0x8101 0x8201 0x8301 0x8401 0x8501>;
+		};
+	};
+
+	mmc0_pins_uhs: mmc0-pins-uhs {
+		pins-cmd-dat {
+			pinmux = <0x7a01 0x7b01 0x7c01 0x7d01 0x7e01 0x7f01
+				  0x8001 0x8101 0x8201 0x8301 0x8401 0x8501>;
+		};
+	};
+};
+
+&mmc0 {
+	pinctrl-names = "default", "state_uhs";
+	pinctrl-0 = <&mmc0_pins_default>;
+	pinctrl-1 = <&mmc0_pins_uhs>;
+	vmmc-supply = <&vmmc_3v3>;
+	vqmmc-supply = <&vqmmc_1v8>;
 	status = "okay";
 };

@@ -24,8 +24,9 @@ The extracted reference files live in `evidence/`:
 ## Status and build
 
 Mainline 6.18.y boots on the Redmi 9A from the U-Boot secondstage, to
-userspace in the initramfs, with a CDC-ACM USB gadget and a small command
-console on `/dev/ttyGS0`.
+userspace in the initramfs, with a CDC-ACM USB gadget, a small command
+console on `/dev/ttyGS0`, and eMMC (MSDC0) at HS200 (`/dev/mmcblk0`,
+29.1 GiB, stock partition table).
 
 The board tree is `soc/mediatek/mt6765/mt6765.dtsi` plus
 `linux/mt6765-dandelion.dts` (kept in sync with `../board.dts` for the generic
@@ -33,6 +34,8 @@ layer).  `patches/` carries the Linux-side bringup changes:
 
 - `0001-gkiw-preserved-markers.patch` — preserved-RAM markers/earlycon.
 - `0002-gkiw-musb-session.patch` — MediaTek MUSB peripheral session.
+- `0003-gkiw-mt6765-mmc.patch` — MT6765 MSDC compatible (HS200; HS400
+  DS tuning still pending).
 
 Build the image with:
 

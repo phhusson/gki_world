@@ -5,18 +5,20 @@ family id in the vendor tree is `mt6765`; the live Redmi 9A reports
 `ro.board.platform=mt6762`, `ro.hardware=mt6762` and
 `/proc/device-tree/model = "MT6762G"`.
 
-This layer is a **skeleton**.  As of the 6.18 LTS there is no upstream
-`mt6765.dtsi`, clock driver or pinctrl driver, so `mt6765.dtsi` describes only
-the blocks needed to reach a console, a watchdog and USB, using fixed-clock
-placeholders where the vendor tree uses the full topckgen/PLL tree.
+This layer started as a **skeleton**.  There is still no upstream
+`mt6765.dtsi`, but mainline has the MT6765 clock and pinctrl drivers; the SoC
+dtsi uses them for eMMC and keeps fixed-clock placeholders only for the
+remaining consumers.
 
 ## Status
 
 Mainline 6.18 boots to userspace on the Redmi 9A from the U-Boot
 secondstage, with a working CDC-ACM gadget on the MUSB controller and the
 T-PHY v1.  The GIC/sysirq hierarchy, MUSB peripheral session handling and
-the fastboot download-buffer cache maintenance are fixed.  Clocks,
-pinctrl, eMMC and a real UART console remain to be brought up.
+the fastboot download-buffer cache maintenance are fixed.  The mainline
+topckgen/infracfg/apmixedsys and pinctrl drivers are enabled; eMMC (MSDC0)
+comes up at HS200 with `/dev/mmcblk0` and the stock partition table.  HS400
+DS tuning, a real UART console and the PMIC/charger remain.
 
 ## Hardware inventory
 

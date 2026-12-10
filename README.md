@@ -12,7 +12,7 @@ module work. The first device (Archos 50b Helium, MSM8916) is scaffolded but
 does not boot yet. The development second stage builds for Amlogic G12A,
 MediaTek MT6739 and MediaTek MT6765; the K-Touch i9 is scaffolded, and the
 Redmi 9A (dandelion) boots mainline 6.18 from the second stage with a working
-USB CDC-ACM gadget. The normative design is
+USB CDC-ACM gadget and eMMC (HS200). The normative design is
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and the hands-on workflow is
 [docs/bringup.md](docs/bringup.md).
 
