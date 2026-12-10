@@ -240,6 +240,10 @@ static void handle(const char *line)
 		run_sndtest("loopback");
 	} else if (!strcmp(line, "play")) {
 		run_sndtest("play");
+	} else if (!strcmp(line, "hp")) {
+		run_sndtest("hp");
+	} else if (!strcmp(line, "earpiece")) {
+		run_sndtest("earpiece");
 	} else if (!strcmp(line, "probe")) {
 		run_sndtest("probe");
 	} else if (!strcmp(line, "batt")) {

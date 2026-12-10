@@ -1,0 +1,154 @@
+diff --git a/sound/soc/codecs/mt6357.c b/sound/soc/codecs/mt6357.c
+index 988728df1..464e80f4f 100644
+--- a/sound/soc/codecs/mt6357.c
++++ b/sound/soc/codecs/mt6357.c
+@@ -185,22 +185,128 @@ static const DECLARE_TLV_DB_SCALE(playback_tlv, -1000, 100, 0);
+ static const DECLARE_TLV_DB_SCALE(capture_tlv, 0, 600, 0);
+ static const DECLARE_TLV_DB_SCALE(hp_degain_tlv, -1200, 1200, 0);
+ 
++/*
++ * Lineout/handset have 19 one-dB steps (+8..-10 dB) plus a separate -40 dB
++ * code (register value 31).  Headphone has the full 5-bit ramp (+8..-22 dB)
++ * plus the same -40 dB code.
++ */
++static const DECLARE_TLV_DB_RANGE(lineout_gain_tlv,
++	0, 0, TLV_DB_SCALE_ITEM(-4000, 0, 0),
++	1, 19, TLV_DB_SCALE_ITEM(-1000, 100, 0),
++);
++
++static const DECLARE_TLV_DB_RANGE(handset_gain_tlv,
++	0, 0, TLV_DB_SCALE_ITEM(-4000, 0, 0),
++	1, 19, TLV_DB_SCALE_ITEM(-1000, 100, 0),
++);
++
++static const DECLARE_TLV_DB_RANGE(hp_gain_tlv,
++	0, 0, TLV_DB_SCALE_ITEM(-4000, 0, 0),
++	1, 31, TLV_DB_SCALE_ITEM(-2200, 100, 0),
++);
++
++static int lineout_gain_get(struct snd_kcontrol *kcontrol,
++			    struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *cmpnt = snd_soc_kcontrol_component(kcontrol);
++	struct mt6357_priv *priv = snd_soc_component_get_drvdata(cmpnt);
++	unsigned int reg, l, r;
++
++	regmap_read(priv->regmap, MT6357_ZCD_CON1, &reg);
++	l = reg & MT6357_AUD_LOL_GAIN_MASK;
++	r = (reg & MT6357_AUD_LOR_GAIN_MASK) >> MT6357_AUD_LOR_GAIN_SFT;
++	ucontrol->value.integer.value[0] = l == 31 ? 0 : 19 - l;
++	ucontrol->value.integer.value[1] = r == 31 ? 0 : 19 - r;
++	return 0;
++}
++
++static int lineout_gain_put(struct snd_kcontrol *kcontrol,
++			    struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *cmpnt = snd_soc_kcontrol_component(kcontrol);
++	struct mt6357_priv *priv = snd_soc_component_get_drvdata(cmpnt);
++	long vl = ucontrol->value.integer.value[0];
++	long vr = ucontrol->value.integer.value[1];
++	unsigned int l, r;
++
++	if (vl < 0 || vl > 19 || vr < 0 || vr > 19)
++		return -EINVAL;
++	l = vl == 0 ? 31 : 19 - vl;
++	r = vr == 0 ? 31 : 19 - vr;
++	regmap_update_bits(priv->regmap, MT6357_ZCD_CON1,
++			   MT6357_AUD_LOL_GAIN_MASK |
++			   MT6357_AUD_LOR_GAIN_MASK,
++			   (l << MT6357_AUD_LOL_GAIN_SFT) |
++			   (r << MT6357_AUD_LOR_GAIN_SFT));
++	return 0;
++}
++
++static int handset_gain_get(struct snd_kcontrol *kcontrol,
++			    struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *cmpnt = snd_soc_kcontrol_component(kcontrol);
++	struct mt6357_priv *priv = snd_soc_component_get_drvdata(cmpnt);
++	unsigned int reg, h;
++
++	regmap_read(priv->regmap, MT6357_ZCD_CON3, &reg);
++	h = reg & MT6357_AUD_HS_GAIN_MASK;
++	ucontrol->value.integer.value[0] = h == 31 ? 0 : 19 - h;
++	return 0;
++}
++
++static int handset_gain_put(struct snd_kcontrol *kcontrol,
++			    struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *cmpnt = snd_soc_kcontrol_component(kcontrol);
++	struct mt6357_priv *priv = snd_soc_component_get_drvdata(cmpnt);
++	long v = ucontrol->value.integer.value[0];
++	unsigned int h;
++
++	if (v < 0 || v > 19)
++		return -EINVAL;
++	h = v == 0 ? 31 : 19 - v;
++	regmap_update_bits(priv->regmap, MT6357_ZCD_CON3,
++			   MT6357_AUD_HS_GAIN_MASK,
++			   h << MT6357_AUD_HS_GAIN_SFT);
++	return 0;
++}
++
+ static const struct snd_kcontrol_new mt6357_controls[] = {
+ 	/* dl pga gain */
+ 	SOC_DOUBLE_TLV("Headphone Volume",
+ 		       MT6357_ZCD_CON2, MT6357_AUD_HPL_GAIN_SFT,
+ 		       MT6357_AUD_HPR_GAIN_SFT, MT6357_AUD_HP_GAIN_MAX,
+-		       1, playback_tlv),
++		       1, hp_gain_tlv),
+ 	SOC_SINGLE_TLV("Headphone Vin Volume",
+ 		       MT6357_AUDDEC_ANA_CON7, MT6357_HP_IVBUF_DEGAIN_SFT,
+ 		       MT6357_HP_IVBUF_DEGAIN_MAX, 1, hp_degain_tlv),
+-	SOC_DOUBLE_TLV("Lineout Volume",
+-		       MT6357_ZCD_CON1, MT6357_AUD_LOL_GAIN_SFT,
+-		       MT6357_AUD_LOR_GAIN_SFT, MT6357_AUD_LO_GAIN_MAX,
+-		       1, playback_tlv),
+-	SOC_SINGLE_TLV("Handset Volume",
+-		       MT6357_ZCD_CON3, MT6357_AUD_HS_GAIN_SFT,
+-		       MT6357_AUD_HS_GAIN_MAX, 1, playback_tlv),
++	{
++		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
++		.name = "Lineout Volume",
++		.info = snd_soc_info_volsw,
++		.get = lineout_gain_get,
++		.put = lineout_gain_put,
++		.private_value = SOC_DOUBLE_VALUE(MT6357_ZCD_CON1,
++						  MT6357_AUD_LOL_GAIN_SFT,
++						  MT6357_AUD_LOR_GAIN_SFT,
++						  0, 19, 0, 0),
++		.access = SNDRV_CTL_ELEM_ACCESS_READWRITE |
++			  SNDRV_CTL_ELEM_ACCESS_TLV_READ,
++		.tlv.p = lineout_gain_tlv,
++	},
++	{
++		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
++		.name = "Handset Volume",
++		.info = snd_soc_info_volsw,
++		.get = handset_gain_get,
++		.put = handset_gain_put,
++		.private_value = SOC_SINGLE_VALUE(MT6357_ZCD_CON3,
++						  MT6357_AUD_HS_GAIN_SFT,
++						  0, 19, 0, 0),
++		.access = SNDRV_CTL_ELEM_ACCESS_READWRITE |
++			  SNDRV_CTL_ELEM_ACCESS_TLV_READ,
++		.tlv.p = handset_gain_tlv,
++	},
+ 	/* ul pga gain */
+ 	SOC_DOUBLE_R_TLV("Mic Volume",
+ 			 MT6357_AUDENC_ANA_CON0, MT6357_AUDENC_ANA_CON1,
+diff --git a/sound/soc/codecs/mt6357.h b/sound/soc/codecs/mt6357.h
+index 7f6fccada..4d05d7181 100644
+--- a/sound/soc/codecs/mt6357.h
++++ b/sound/soc/codecs/mt6357.h
+@@ -546,7 +546,7 @@
+ #define MT6357_AUD_HPL_GAIN_SFT			0
+ #define MT6357_AUD_HPR_GAIN_MASK		GENMASK(11, 7)
+ #define MT6357_AUD_HPR_GAIN_SFT			7
+-#define MT6357_AUD_HP_GAIN_MAX			0x12
++#define MT6357_AUD_HP_GAIN_MAX			0x1f
+ 
+ /* MT6357_ZCD_CON3 */
+ #define MT6357_AUD_HS_GAIN_MASK			GENMASK(4, 0)

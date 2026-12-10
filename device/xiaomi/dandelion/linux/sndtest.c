@@ -99,6 +99,9 @@ static void list_controls(void)
 
 		printf("  %u %-28s type=%u", ids[i].numid, ids[i].name,
 		       info.type);
+		if (info.type == SNDRV_CTL_ELEM_TYPE_INTEGER)
+			printf(" min=%ld max=%ld", info.value.integer.min,
+			       info.value.integer.max);
 		if (info.type == SNDRV_CTL_ELEM_TYPE_ENUMERATED) {
 			unsigned int j;
 
@@ -618,23 +621,49 @@ static const short play_sine[48] = {
 	0, 413, 818, 1210, 1581, 1925, 2236, 2509, 2738, 2921, 3054, 3135, 3162, 3135, 3054, 2921, 2738, 2509, 2236, 1925, 1581, 1210, 818, 413, 0, -413, -818, -1210, -1581, -1925, -2236, -2509, -2738, -2921, -3054, -3135, -3162, -3135, -3054, -2921, -2738, -2509, -2236, -1925, -1581, -1210, -818, -413
 };
 
-static int play_tone(void)
+enum play_output {
+	PLAY_SPEAKER,
+	PLAY_HEADPHONE,
+	PLAY_EARPIECE,
+};
+
+static int play_tone(enum play_output out)
 {
 	struct snd_pcm_hw_params hw;
 	unsigned char *buf;
 	const unsigned int period = 1024, periods = 4, ch = 2;
 	const unsigned int bytes = period * ch * 2;
+	const char *name = out == PLAY_HEADPHONE ? "headphone" :
+			   out == PLAY_EARPIECE ? "earpiece" : "speaker";
 	unsigned int written = 0;
 	int pb, i, j, n;
 
-	printf("speaker path setup (-30 dB):\n");
+	printf("%s path setup (-30 dB):\n", name);
 	set_enum("DAC Mux", "Normal Path");
-	set_enum("Line Out Source", "Playback");
-	/* -10 dB analog gain; the tone below is -20 dBFS. */
-	set_int("Lineout Volume", 0);
 	set_bool("INT ADDA O03_O04 Switch", 1);
 	set_bool("O03 I05 Switch", 1);
 	set_bool("O04 I06 Switch", 1);
+	switch (out) {
+	case PLAY_HEADPHONE:
+		set_enum("Headphone Left Source", "DAC");
+		set_enum("Headphone Right Source", "DAC");
+		/* -12 dB analog gain; the tone below is -20 dBFS. */
+		set_int("Headphone Volume", 11);
+		show_int_range("Headphone Volume");
+		break;
+	case PLAY_EARPIECE:
+		set_enum("Handset Source", "Playback");
+		set_int("Handset Volume", 1);
+		show_int_range("Handset Volume");
+		break;
+	case PLAY_SPEAKER:
+	default:
+		set_enum("Line Out Source", "Playback");
+		/* -10 dB analog gain; the tone below is -20 dBFS. */
+		set_int("Lineout Volume", 1);
+		show_int_range("Lineout Volume");
+		break;
+	}
 
 	pb = open("/dev/snd/pcmC0D0p", O_WRONLY | O_NONBLOCK);
 	if (pb < 0) {
@@ -693,7 +722,13 @@ int sndtest_run(const char *mode)
 		return loopback();
 
 	if (mode && !strcmp(mode, "play"))
-		return play_tone();
+		return play_tone(PLAY_SPEAKER);
+
+	if (mode && !strcmp(mode, "hp"))
+		return play_tone(PLAY_HEADPHONE);
+
+	if (mode && !strcmp(mode, "earpiece"))
+		return play_tone(PLAY_EARPIECE);
 
 	if (mode && !strcmp(mode, "probe")) {
 		probe_pcms();
