@@ -1,13 +1,14 @@
 From: gki_world <gkiw@example.com>
 Subject: [WIP] msm8909: RPM/SPM deep-suspend attempts
 
-Experimental.  Vendor-faithful deep-suspend port: RPM sleep-set flush
-with the SMD edge IRQ masked, correct vMPM layout/timer/pin, SCM
-terminate-PC with the cpu_resume warm vector, all four SPMs plus the
-system L2 SPM in PC_MODE|SLP_CMD, XO/PCNOC/NoC/DDR sleep votes off, a
-cpu_kill park wait, and CPU0 at the retention OPP.  The AP genuinely
-power-collapses; the RPM still never enters Vlow.  See
-soc/qcom/msm8909/README.md (stock DTB + rpm.mbn analysis).
+Experimental.  Vendor-faithful deep-suspend port plus the RPM client
+fixes found against the stock kernel: correct vMPM layout/timer/pin,
+SCM terminate-PC with the cpu_resume warm vector, all four SPMs plus
+the system L2 SPM in PC_MODE|SLP_CMD, XO/NoC/DDR sleep votes off, a
+cpu_kill park wait, CPU0 at the retention OPP, the msm8909 RPM
+interconnect provider, and the regulator sleep set.  The AP genuinely
+power-collapses but the RPM still never enters Vlow.  See
+soc/qcom/msm8909/README.md.
 ---
 diff --git a/arch/arm/mach-qcom/platsmp.c b/arch/arm/mach-qcom/platsmp.c
 index eca2fe0f4..82d564127 100644
@@ -243,6 +244,50 @@ index 8d569f7c5..869b64fd5 100644
  	return 0;
  
  remove_domain:
+diff --git a/drivers/regulator/qcom_smd-regulator.c b/drivers/regulator/qcom_smd-regulator.c
+index 25ed9f713..f6e0d90c6 100644
+--- a/drivers/regulator/qcom_smd-regulator.c
++++ b/drivers/regulator/qcom_smd-regulator.c
+@@ -39,11 +39,10 @@ struct rpm_regulator_req {
+ #define RPM_KEY_UV	0x00007675 /* "uv" */
+ #define RPM_KEY_MA	0x0000616d /* "ma" */
+ 
+-static int rpm_reg_write_active(struct qcom_rpm_reg *vreg)
++static int rpm_reg_write_state(struct qcom_rpm_reg *vreg, int state)
+ {
+ 	struct rpm_regulator_req req[3];
+ 	int reqlen = 0;
+-	int ret;
+ 
+ 	if (vreg->enabled_updated) {
+ 		req[reqlen].key = cpu_to_le32(RPM_KEY_SWEN);
+@@ -69,9 +68,23 @@ static int rpm_reg_write_active(struct qcom_rpm_reg *vreg)
+ 	if (!reqlen)
+ 		return 0;
+ 
+-	ret = qcom_rpm_smd_write(smd_vreg_rpm, QCOM_SMD_RPM_ACTIVE_STATE,
+-				 vreg->type, vreg->id,
+-				 req, sizeof(req[0]) * reqlen);
++	return qcom_rpm_smd_write(smd_vreg_rpm, state, vreg->type, vreg->id,
++				  req, sizeof(req[0]) * reqlen);
++}
++
++/*
++ * The vendor rpm-smd-regulator keeps separate active and sleep requests
++ * (qcom,set = <0x03>) and votes the current voltage to both.  Mainline only
++ * wrote the active set, leaving the RPM's sleep voltage at the bootloader
++ * default.  Mirror the active request into the sleep set as well.
++ */
++static int rpm_reg_write_active(struct qcom_rpm_reg *vreg)
++{
++	int ret;
++
++	ret = rpm_reg_write_state(vreg, QCOM_SMD_RPM_ACTIVE_STATE);
++	if (!ret)
++		ret = rpm_reg_write_state(vreg, QCOM_SMD_RPM_SLEEP_STATE);
+ 	if (!ret) {
+ 		vreg->enabled_updated = 0;
+ 		vreg->uv_updated = 0;
 diff --git a/drivers/soc/qcom/smd-rpm.c b/drivers/soc/qcom/smd-rpm.c
 index f2b3e02ab..62f614efa 100644
 --- a/drivers/soc/qcom/smd-rpm.c

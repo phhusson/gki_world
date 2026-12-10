@@ -809,6 +809,14 @@ from the RPM, harmless), and a deep suspend now enters and exits -- but
 trigger Vlow; the remaining forgotten vote is the PMIC regulator sleep set
 (the mainline `qcom_smd-regulator` never writes it).
 
+The regulator sleep set was then mirrored in `qcom_smd-regulator`: every
+active write also programs `QCOM_SMD_RPM_SLEEP_STATE`, like the vendor's
+`qcom,set = <0x03>`.  It boots and a deep suspend enters/exits, but
+`vlow`/`vmin` still stay 0.  So the APSS-visible sleep votes (bus and
+regulator) are now all present, yet the RPM still refuses Vlow -- the last
+gap is the RPM's own Vlow state machine / the DDR rail's retention corner,
+which mainline does not drive.
+
 The `s2idle` path remains the supported, reliable suspend state.
 
 ## Build
