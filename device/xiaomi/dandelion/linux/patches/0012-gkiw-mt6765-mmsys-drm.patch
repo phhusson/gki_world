@@ -34,7 +34,7 @@ index e525919f9..78457aa60 100644
  module_platform_driver(clk_mt6765_mm_drv);
  
 diff --git a/drivers/gpu/drm/mediatek/mtk_drm_drv.c b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
-index 32fe57474..061154b23 100644
+index 32fe57474..f22bc10bb 100644
 --- a/drivers/gpu/drm/mediatek/mtk_drm_drv.c
 +++ b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
 @@ -359,6 +359,8 @@ static const struct of_device_id mtk_drm_of_ids[] = {
@@ -61,56 +61,66 @@ index 32fe57474..061154b23 100644
  	private->mtk_drm_bound = true;
  	private->dev = dev;
  
+@@ -770,6 +780,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
+ 	  .data = (void *)MTK_DISP_MUTEX },
+ 	{ .compatible = "mediatek,mt8365-disp-mutex",
+ 	  .data = (void *)MTK_DISP_MUTEX },
++	{ .compatible = "mediatek,mt6765-disp-mutex",
++	  .data = (void *)MTK_DISP_MUTEX },
+ 	{ .compatible = "mediatek,mt8173-disp-od",
+ 	  .data = (void *)MTK_DISP_OD },
+ 	{ .compatible = "mediatek,mt2701-disp-ovl",
 diff --git a/drivers/soc/mediatek/mt6765-mmsys.h b/drivers/soc/mediatek/mt6765-mmsys.h
 new file mode 100644
-index 000000000..c4f1ed14c
+index 000000000..50a715358
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-mmsys.h
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,48 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef __SOC_MEDIATEK_MT6765_MMSYS_H
 +#define __SOC_MEDIATEK_MT6765_MMSYS_H
 +
++/*
++ * MT6765 display routing.  The pipeline is:
++ *   OVL0 -> RDMA0 -> COLOR0 -> CCORR0 -> AAL0 -> GAMMA0 -> DITHER0 -> DSI0
++ * Only the muxes below are software controllable; the PQ chain
++ * (COLOR0 -> CCORR0 -> AAL0 -> GAMMA0 -> DITHER0) is hardwired.
++ */
 +#define MT6765_DISP_REG_CONFIG_DISP_OVL0_MOUT_EN	0xf3c
 +#define MT6765_DISP_REG_CONFIG_DISP_RDMA0_SOUT_SEL	0xf4c
 +#define MT6765_DISP_REG_CONFIG_DISP_DITHER0_MOUT_EN	0xf50
-+#define MT6765_DISP_REG_CONFIG_DISP_RDMA0_SEL_IN	0xf54
-+#define MT6765_DISP_REG_CONFIG_DISP_RDMA0_RSZ0_SEL_IN	0xf60
-+#define MT6765_DISP_REG_CONFIG_DISP_COLOR0_SEL_IN	0xf64
++#define MT6765_DISP_REG_CONFIG_DISP_PATH0_SEL_IN	0xf54
++#define MT6765_DISP_REG_CONFIG_DISP_COLOR0_OUT_SEL_IN	0xf30
 +#define MT6765_DISP_REG_CONFIG_DISP_DSI0_SEL_IN		0xf68
 +
 +#define MT6765_DISP_MS_IN_OUT_MASK			GENMASK(3, 0)
-+#define MT6765_RDMA0_SOUT_COLOR0			0x1
-+#define MT6765_DITHER_MOUT_EN_DSI0			BIT(0)
-+#define MT6765_DSI0_SEL_IN_DITHER			0x1
++#define MT6765_OVL0_MOUT_RDMA0				BIT(0)
 +#define MT6765_RDMA0_SEL_IN_OVL0			0x0
-+#define MT6765_RDMA0_RSZ0_SEL_IN_RDMA0			0x0
-+#define MT6765_DISP_COLOR_SEL_IN_COLOR0			0x0
-+#define MT6765_OVL0_MOUT_PATH0_SEL			BIT(0)
++#define MT6765_RDMA0_SOUT_COLOR0			0x1
++#define MT6765_COLOR0_OUT_SEL_IN_COLOR0			0x0
++#define MT6765_DITHER0_MOUT_DSI0			BIT(0)
++#define MT6765_DSI0_SEL_IN_DITHER0			0x1
 +
 +static const struct mtk_mmsys_routes mt6765_mmsys_routing_table[] = {
 +	MMSYS_ROUTE(OVL0, RDMA0,
 +		    MT6765_DISP_REG_CONFIG_DISP_OVL0_MOUT_EN,
-+		    MT6765_DISP_MS_IN_OUT_MASK, MT6765_OVL0_MOUT_PATH0_SEL),
++		    MT6765_DISP_MS_IN_OUT_MASK, MT6765_OVL0_MOUT_RDMA0),
 +	MMSYS_ROUTE(OVL0, RDMA0,
-+		    MT6765_DISP_REG_CONFIG_DISP_RDMA0_SEL_IN,
++		    MT6765_DISP_REG_CONFIG_DISP_PATH0_SEL_IN,
 +		    MT6765_DISP_MS_IN_OUT_MASK, MT6765_RDMA0_SEL_IN_OVL0),
 +	MMSYS_ROUTE(RDMA0, COLOR0,
 +		    MT6765_DISP_REG_CONFIG_DISP_RDMA0_SOUT_SEL,
 +		    MT6765_DISP_MS_IN_OUT_MASK, MT6765_RDMA0_SOUT_COLOR0),
 +	MMSYS_ROUTE(COLOR0, CCORR,
-+		    MT6765_DISP_REG_CONFIG_DISP_COLOR0_SEL_IN,
-+		    MT6765_DISP_MS_IN_OUT_MASK, MT6765_DISP_COLOR_SEL_IN_COLOR0),
++		    MT6765_DISP_REG_CONFIG_DISP_COLOR0_OUT_SEL_IN,
++		    MT6765_DISP_MS_IN_OUT_MASK, MT6765_COLOR0_OUT_SEL_IN_COLOR0),
 +	MMSYS_ROUTE(DITHER0, DSI0,
 +		    MT6765_DISP_REG_CONFIG_DISP_DITHER0_MOUT_EN,
-+		    MT6765_DISP_MS_IN_OUT_MASK, MT6765_DITHER_MOUT_EN_DSI0),
++		    MT6765_DISP_MS_IN_OUT_MASK, MT6765_DITHER0_MOUT_DSI0),
 +	MMSYS_ROUTE(DITHER0, DSI0,
 +		    MT6765_DISP_REG_CONFIG_DISP_DSI0_SEL_IN,
-+		    MT6765_DISP_MS_IN_OUT_MASK, MT6765_DSI0_SEL_IN_DITHER),
-+	MMSYS_ROUTE(RDMA0, COLOR0,
-+		    MT6765_DISP_REG_CONFIG_DISP_RDMA0_RSZ0_SEL_IN,
-+		    MT6765_DISP_MS_IN_OUT_MASK, MT6765_RDMA0_RSZ0_SEL_IN_RDMA0),
++		    MT6765_DISP_MS_IN_OUT_MASK, MT6765_DSI0_SEL_IN_DITHER0),
 +};
 +
 +#endif /* __SOC_MEDIATEK_MT6765_MMSYS_H */

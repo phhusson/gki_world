@@ -299,6 +299,10 @@ static void drm_to_tty(void)
 {
 	list_to_tty("/dev/dri");
 	list_to_tty("/sys/class/drm");
+	cat_to_tty("/sys/class/drm/card0-DSI-1/status");
+	cat_to_tty("/sys/class/drm/card0-DSI-1/enabled");
+	cat_to_tty("/sys/kernel/debug/dri/0/summary");
+	cat_to_tty("/sys/kernel/debug/dri/0/state");
 }
 
 static void report(void)

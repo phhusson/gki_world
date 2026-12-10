@@ -249,14 +249,14 @@
 		compatible = "ti,tps65132";
 		reg = <0x3e>;
 
-		outp {
+		lcd_bias_p: outp {
 			regulator-name = "lcd-bias-p";
 			enable-gpios = <&pio 168 GPIO_ACTIVE_HIGH>;
 			regulator-boot-on;
 			regulator-always-on;
 		};
 
-		outn {
+		lcd_bias_n: outn {
 			regulator-name = "lcd-bias-n";
 			enable-gpios = <&pio 173 GPIO_ACTIVE_HIGH>;
 			regulator-boot-on;
@@ -334,8 +334,10 @@
 		compatible = "boe,hx83012d";
 		reg = <0>;
 		status = "okay";
-		reset-gpios = <&pio 45 GPIO_ACTIVE_LOW>;
-		power-supply = <&lcd_ldo18>;
+		enable-gpios = <&pio 45 GPIO_ACTIVE_HIGH>;
+		pp1800-supply = <&lcd_ldo18>;
+		avdd-supply = <&lcd_bias_p>;
+		avee-supply = <&lcd_bias_n>;
 
 		port {
 			#address-cells = <1>;

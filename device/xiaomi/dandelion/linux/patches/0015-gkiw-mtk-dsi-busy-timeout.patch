@@ -1,5 +1,5 @@
 diff --git a/drivers/gpu/drm/mediatek/mtk_dsi.c b/drivers/gpu/drm/mediatek/mtk_dsi.c
-index 6845bb804..0cd6b2f79 100644
+index 6845bb804..93cba2327 100644
 --- a/drivers/gpu/drm/mediatek/mtk_dsi.c
 +++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
 @@ -646,10 +646,15 @@ static irqreturn_t mtk_dsi_irq(int irq, void *dev_id)
@@ -19,3 +19,30 @@ index 6845bb804..0cd6b2f79 100644
  
  		mtk_dsi_mask(dsi, DSI_INTSTA, status, 0);
  		mtk_dsi_irq_data_set(dsi, status);
+@@ -718,6 +723,8 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+ 		       dsi->regs + dsi->driver_data->reg_shadow_dbg_off);
+ 
+ 	mtk_dsi_reset_engine(dsi);
++	/* Start in command mode so the panel's DCS init can run before video. */
++	mtk_dsi_set_cmd_mode(dsi);
+ 	mtk_dsi_phy_timconfig(dsi);
+ 
+ 	mtk_dsi_ps_control(dsi, true);
+@@ -1125,7 +1132,7 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
+ 	int ret, i;
+ 
+ 	dsi_mode = readl(dsi->regs + DSI_MODE_CTRL);
+-	if (dsi_mode & MODE) {
++	if (dsi->enabled && (dsi_mode & MODE)) {
+ 		mtk_dsi_stop(dsi);
+ 		ret = mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
+ 		if (ret)
+@@ -1175,7 +1182,7 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
+ 		 recv_cnt, *((u8 *)(msg->tx_buf)));
+ 
+ restore_dsi_mode:
+-	if (dsi_mode & MODE) {
++	if (dsi->enabled && (dsi_mode & MODE)) {
+ 		mtk_dsi_set_mode(dsi);
+ 		mtk_dsi_start(dsi);
+ 	}
