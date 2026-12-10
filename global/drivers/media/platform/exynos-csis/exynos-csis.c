@@ -133,6 +133,10 @@
  */
 #define CSIS_BUF_SIZE			(CSIS_DEFAULT_WIDTH * CSIS_DEFAULT_HEIGHT * 2)
 
+static bool otf;
+module_param(otf, bool, 0644);
+MODULE_PARM_DESC(otf, "Route the CSIS output OTF to the ISP (VCDMA off)");
+
 struct exynos_csis {
 	struct device *dev;
 	void __iomem *csi;
@@ -338,20 +342,28 @@ static int exynos_csis_start(struct exynos_csis *csis)
 
 	/*
 	 * ISP_CONFIG_CH0: VC0, RAW10, no decompression, dual pixel mode
-	 * (the vendor default), matching the S5K3J1 output.
+	 * (the vendor default), matching the S5K3J1 output.  In OTF mode the
+	 * POTF_ONLY bit (11) hands the stream to the ISP bus instead of the
+	 * local VCDMA.
 	 */
-	csis_write(csis, CSIS_REG_ISP_CONFIG_CH0, BIT(12) | (0x2b << 2));
+	csis_write(csis, CSIS_REG_ISP_CONFIG_CH0,
+		   BIT(12) | (0x2b << 2) | (otf ? BIT(11) : 0));
 	csis_write(csis, CSIS_REG_ISP_RESOL_CH0,
 		   (CSIS_DEFAULT_HEIGHT << 16) | CSIS_DEFAULT_WIDTH);
 
-	/* VCDMA: 2D, legacy RAW10, one contiguous frame buffer. */
-	writel(0, csis->vcdma + VCDMA_REG_FMT);
-	writel(CSIS_DEFAULT_WIDTH, csis->vcdma + VCDMA_REG_RESOL);
-	writel(0, csis->vcdma + VCDMA_REG_FCNTSEQ);
-	writel(lower_32_bits(csis->buf_phys), csis->vcdma + VCDMA_REG_ADDR1);
-	writel(BIT(0), csis->vcdma + VCDMA_REG_FCNTSEQ);
-	writel(VCDMA_CTRL_ENABLE | VCDMA_CTRL_UPDT_PTR_EN,
-	       csis->vcdma + VCDMA_REG_CTRL);
+	if (!otf) {
+		/* VCDMA: 2D, legacy RAW10, one contiguous frame buffer. */
+		writel(0, csis->vcdma + VCDMA_REG_FMT);
+		writel(CSIS_DEFAULT_WIDTH, csis->vcdma + VCDMA_REG_RESOL);
+		writel(0, csis->vcdma + VCDMA_REG_FCNTSEQ);
+		writel(lower_32_bits(csis->buf_phys),
+		       csis->vcdma + VCDMA_REG_ADDR1);
+		writel(BIT(0), csis->vcdma + VCDMA_REG_FCNTSEQ);
+		writel(VCDMA_CTRL_ENABLE | VCDMA_CTRL_UPDT_PTR_EN,
+		       csis->vcdma + VCDMA_REG_CTRL);
+	} else {
+		dev_info(csis->dev, "OTF output to the ISP (VCDMA disabled)\n");
+	}
 
 	/* VCDMA common: OTF path, RAW10. */
 	writel(0, csis->vcdma_cmn + VCDMA_CMN_REG_DATA_CTRL);
