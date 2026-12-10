@@ -1,0 +1,88 @@
+diff --git a/sound/soc/mediatek/mt8365/mt8365-mt6357.c b/sound/soc/mediatek/mt8365/mt8365-mt6357.c
+index e008826ab..de96cfe99 100644
+--- a/sound/soc/mediatek/mt8365/mt8365-mt6357.c
++++ b/sound/soc/mediatek/mt8365/mt8365-mt6357.c
+@@ -62,24 +62,54 @@ enum {
+ 	DAI_LINK_NUM
+ };
+ 
++static int mt8365_mt6357_extamp_event(struct snd_soc_dapm_widget *w,
++				      struct snd_kcontrol *kcontrol, int event)
++{
++	struct snd_soc_card *card = w->dapm->card;
++	struct mtk_soc_card_data *soc_card_data;
++	struct mt8365_mt6357_priv *priv;
++
++	if (!card)
++		return 0;
++	soc_card_data = snd_soc_card_get_drvdata(card);
++	if (!soc_card_data)
++		return 0;
++	priv = soc_card_data->mach_priv;
++	if (!priv || !priv->extamp)
++		return 0;
++
++	switch (event) {
++	case SND_SOC_DAPM_PRE_PMU:
++		/* Match the vendor's low->high sequence to avoid a pop. */
++		gpiod_set_value_cansleep(priv->extamp, 0);
++		usleep_range(1000, 2000);
++		gpiod_set_value_cansleep(priv->extamp, 1);
++		usleep_range(5000, 10000);
++		break;
++	case SND_SOC_DAPM_POST_PMD:
++		gpiod_set_value_cansleep(priv->extamp, 0);
++		break;
++	default:
++		break;
++	}
++	return 0;
++}
++
+ static const struct snd_soc_dapm_widget mt8365_mt6357_widgets[] = {
+ 	SND_SOC_DAPM_OUTPUT("HDMI Out"),
++	SND_SOC_DAPM_OUTPUT("Speaker"),
++	SND_SOC_DAPM_SUPPLY("Ext Amp", SND_SOC_NOPM, 0, 0,
++			    mt8365_mt6357_extamp_event,
++			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+ };
+ 
+ static const struct snd_soc_dapm_route mt8365_mt6357_routes[] = {
+ 	{"HDMI Out", NULL, "2ND I2S Playback"},
+ 	{"DMIC In", NULL, "MICBIAS0"},
++	{"Speaker", NULL, "Line out"},
++	{"Speaker", NULL, "Ext Amp"},
+ };
+ 
+-static void mt8365_mt6357_extamp_enable(struct mt8365_mt6357_priv *priv)
+-{
+-	/* Match the vendor's low->high sequence so the amp does not pop. */
+-	gpiod_set_value_cansleep(priv->extamp, 0);
+-	usleep_range(1000, 2000);
+-	gpiod_set_value_cansleep(priv->extamp, 1);
+-	usleep_range(5000, 10000);
+-}
+-
+ static int mt8365_mt6357_int_adda_startup(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+@@ -89,9 +119,6 @@ static int mt8365_mt6357_int_adda_startup(struct snd_pcm_substream *substream)
+ 	int ret = 0;
+ 
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+-		if (priv->extamp)
+-			mt8365_mt6357_extamp_enable(priv);
+-
+ 		if (IS_ERR_OR_NULL(priv->pin_states[PIN_STATE_MOSI_ON]))
+ 			return ret;
+ 
+@@ -125,9 +152,6 @@ static void mt8365_mt6357_int_adda_shutdown(struct snd_pcm_substream *substream)
+ 	int ret = 0;
+ 
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+-		if (priv->extamp)
+-			gpiod_set_value_cansleep(priv->extamp, 0);
+-
+ 		if (IS_ERR_OR_NULL(priv->pin_states[PIN_STATE_MOSI_OFF]))
+ 			return;
+ 
