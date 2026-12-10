@@ -14,13 +14,32 @@ Honor View 10 (`BKL`, `device/honor/berkeley`); the shared mechanism is in
   SuperSpeed mode.  It also makes the SP805 `reset` op rewrite `WDTLOAD`;
   clearing the interrupt alone does not reload the counter, so a serviced
   watchdog would still expire.
-- `gkiw-hi3670.config`: fastboot, the serviced SP805 watchdog, board sysreset
-  and the gkiw pstore/log commands.
+- `drivers/ufs/ufs-hisi.c`: the Kirin UFS host glue (same patch).  It opens
+  the UFSIO_REF/UFS_SUBSYS/TCXO clocks, pulses the CRG reset, runs the
+  HiSilicon PSW/PHY sequence and hooks the generic UFS core into the SCSI
+  block layer.  The BKL's main Android GPT is on UFS LUN 3.
+- `gkiw-hi3670.config`: fastboot, the serviced SP805 watchdog, UFS/SCSI/GPT
+  storage, board sysreset and the gkiw pstore/log commands.
 
 The UART is a PL011 at `0xfdf02000` (UART0).  The board devicetree sets
 `skip-init`, because the vendor kernel uses HiSilicon 8x oversampling and the
 stock PL011 baud-divider calculation does not match it.  The first stage's
 pinmux and baud rate are inherited; U-Boot never reprograms them.
+
+## UFS
+
+The Kirin 970 UFS host is at `0xff3c0000` and its sysctrl/PHY block at
+`0xff3e0000`.  The first stage boots from UFS but gates the UFSIO_REF,
+UFS_SUBSYS and TCXO clocks before handoff.  `drivers/ufs/ufs-hisi.c` re-opens
+those gates (SCTRL PEREN1 bits 12/14 and PCTRL 0x10), pulses the CRG UFS reset
+(`0x84`/`0x88` bit 12), runs the HiSilicon PSW/PHY sequence and then hands the
+controller to U-Boot's generic UFS core.
+
+The BKL exposes four SCSI LUNs; the main Android GPT (`kernel_a`, `system_a`,
+`userdata`, `bootfail_info`, ...) is on LUN 3.  Fastboot therefore uses
+`CONFIG_FASTBOOT_FLASH_BLOCK_INTERFACE_NAME="scsi"` and
+`CONFIG_FASTBOOT_FLASH_BLOCK_DEVICE_ID=3`.  `scsi_scan()` runs from
+`board_late_init()` so partition lookup works before fastboot starts.
 
 The AP watchdog is the standard ARM SP805 at `0xe8a06000`, clocked from the
 32.768 kHz oscillator.  U-Boot's `sp805_wdt` driver only needs a fixed-clock
@@ -40,8 +59,8 @@ HiSilicon soft-reset magic to `SCTRL_SCSYSSTAT`.
 - USB PHY, clocks and power rails: the board layer ports the vendor
   `feb_usb3phy_init()` register sequence; the first stage gates them before
   handoff, so they are not inherited.
-- Storage, display, networking: deliberately absent from the development
-  payload.
+- SD, display and networking: deliberately absent from the development
+  payload.  UFS is provided by this layer for fastboot flashing.
 
 A second Kirin 970 phone should reuse this layer and add only a device layer
 with its own boot image contract, memory window and U-Boot board tree.

@@ -11,26 +11,30 @@ This directory only carries what is specific to this phone.
 **Status: hardware-verified on Honor View 10 (BKL-L09, EMUI 9).** U-Boot runs
 at EL1 under Huawei's HHEE hypervisor with MMU/caches enabled, renders a live
 1080x2160 `vidconsole` on the inherited `logo-buffer`, enumerates DWC31 USB
-fastboot (`12d1:107e`, serial `GKIWBERKELEY`, `getvar all` verified), and
-resets through the board sysreset driver for `fastboot reboot` and
-`reboot-bootloader`.  The SP805 is autostarted and serviced by the cyclic
-framework while fastboot is idle.
+fastboot (`12d1:107e`, serial `GKIWBERKELEY`, `getvar all` verified), resets
+through the board sysreset driver for `fastboot reboot`/`reboot-bootloader`,
+and brings up the Kirin UFS controller (HS-Gear3, 2 lanes, rate B).  The SP805
+is autostarted and serviced by the cyclic framework while fastboot is idle.
+
+U-Boot reads the UFS GPT and can flash partitions itself:
+`fastboot flash kernel_a ...` over the 2ndstage's own USB fastboot was verified
+on hardware, including a reboot from the newly written image.
 
 ## What the port adds
 
 - `soc/hisilicon/hi3670/harness/patches/0100-hi3670-soc-support.patch`:
-  the `hisilicon,hi3670-dwc3` glue compatible for U-Boot's generic DWC3
-  driver.  The Huawei wrapper is otherwise transparent; the first stage leaves
-  the USB controller, PHY and clocks running because it uses the same port for
-  its own fastboot.
+  the `hisilicon,hi3670-dwc3` glue and DWC3 revision guards, the SP805 ping
+  fix, and the `hisilicon,hi3670-ufs` host driver for U-Boot's UFS/SCSI
+  stack.
 - `patches/0101-berkeley-board.patch`: the `berkeley_defconfig`, the minimal
-  U-Boot devicetree and the board hooks.
+  U-Boot devicetree (UFS and sysreset nodes), the USB PHY bring-up, the board
+  reset driver and the watchdog hooks.
 - `2ndstage.conf`: addresses, patch directories and host-helper defaults.
 - `bootimg.yaml`: the stock Huawei kernel image and Linux boot image layouts.
 
 The stock first stage (Huawei `fastboot` + ATF) still owns DDR, the PSCI
-monitor, the UART pinmux/baud and the USB PHY.  U-Boot does not reinitialise
-any of them.
+monitor and the UART pinmux/baud.  U-Boot reinitialises USB (the first stage
+gates it) and UFS (the first stage gates its clocks before handoff).
 
 ## Build
 
@@ -54,11 +58,13 @@ fastboot flash kernel gkiw-2ndstage-berkeley.img
 ```
 
 The image is padded to the 24 MiB `kernel` partition (the size of the stock
-`kernel_a` dump) so it overwrites the stock AVB footer.  The stock device is
-A/B (`androidboot.slot_suffix=_a`); if your fastboot does not resolve `kernel`
-to the active slot, flash `kernel_a` (or `kernel_b`) explicitly.  If the
-bootloader still enforces AVB, disable verification on the `vbmeta` partition
-before flashing:
+`kernel_a` dump) so it overwrites the stock AVB footer.  For flashing over the
+stock first stage's USB, an unpadded image (`GKIW_BOOTIMG_IMAGE_PAD_SIZE=0`)
+is more reliable; from the 2ndstage itself either form works.  The stock
+device is A/B (`androidboot.slot_suffix=_a`); if your fastboot does not resolve
+`kernel` to the active slot, flash `kernel_a` (or `kernel_b`) explicitly.  If
+the bootloader still enforces AVB, disable verification on the `vbmeta`
+partition before flashing:
 
 ```sh
 fastboot --disable-verity --disable-verification flash vbmeta vbmeta.img
@@ -77,6 +83,14 @@ kernel from it, so a chainload payload there would never run.
 The stock first stage still loads the stock `ramdisk` (normal boot) or
 `recovery_ramdisk` (recovery boot) and then jumps to the 2ndstage kernel.  Both
 are fine: U-Boot ignores the incoming ramdisk and DTB pointer.
+
+Once the 2ndstage enumerates, it can re-flash itself from its own fastboot
+without returning to the stock LK fastboot:
+
+```sh
+fastboot flash kernel_a gkiw-2ndstage-berkeley.img
+fastboot reboot
+```
 
 After the 2ndstage enumerates:
 
@@ -151,6 +165,47 @@ ports the vendor `feb_usb3phy_init()` sequence (CRG/PCTRL/SCTRL clocks, PHY
 resets and HS-only mode) before the generic DWC3 gadget binds.  The SoC patch
 also guards DWC3 revision comparisons so DWC31 rev 1.60a is not mistaken for a
 pre-2.20a DWC3 and forced into SuperSpeed.
+
+## Internal storage (UFS)
+
+The BKL has a Toshiba `THGAF4T0N8LBAIRB0` UFS 2.1 device, not eMMC.  The Kirin
+UFS host is at `0xff3c0000`, with its PHY/power sysctrl at `0xff3e0000`.
+`drivers/ufs/ufs-hisi.c` re-opens the UFSIO_REF/UFS_SUBSYS/TCXO clocks, pulses
+the CRG UFS reset, runs the HiSilicon PSW/PHY sequence, and then lets U-Boot's
+generic UFS core train the link.  Hardware reports HS-Gear3, 2 lanes, rate B.
+
+`scsi_scan()` runs at the end of `board_late_init()`.  The device exposes four
+SCSI LUNs:
+
+| SCSI dev | Size | Contents |
+|----------|------|----------|
+| `scsi 0` | 4 MiB | bootloader LUN (no GPT) |
+| `scsi 1` | 4 MiB | bootloader/vrl LUN |
+| `scsi 2` | 8 MiB | frp/persist/reserved1 GPT |
+| `scsi 3` | ~119 GiB | main Android GPT: `kernel_a`, `system_a`, `userdata`, `bootfail_info`, ... |
+
+Fastboot's block backend is therefore configured for LUN 3:
+
+```text
+CONFIG_FASTBOOT_FLASH_BLOCK_INTERFACE_NAME="scsi"
+CONFIG_FASTBOOT_FLASH_BLOCK_DEVICE_ID=3
+```
+
+From the 2ndstage's own fastboot:
+
+```sh
+fastboot getvar partition-size:kernel_a      # 0x1800000
+fastboot getvar partition-size:system_a      # 0x13b000000
+fastboot flash kernel_a gkiw-2ndstage-berkeley.img
+fastboot reboot
+```
+
+That self-flash path was verified on hardware.  The bootloader LUNs
+(`scsi 0..2`) are deliberately not exposed to fastboot; keep flashing them
+from the stock first stage.
+
+`fastboot oem uboot-cmd:` is also available for U-Boot commands such as
+`part list scsi 3`, `part number scsi 3 kernel_a pnum`, or `scsi info`.
 
 ## Boot image contract
 
@@ -271,7 +326,9 @@ and enters eRecovery after several boots that never reach Android.  A
 U-Boot-only chainload never sets that counter's success state, so after a few
 reset/boot cycles the phone can come up in eRecovery instead of U-Boot.
 Power-cycle into LK fastboot and reflash to continue; booting the stock
-Android kernel once also clears it.
+Android kernel once also clears it.  Now that UFS flashing works from the
+2ndstage, the stock `kernel_a`/`vbmeta_a` can be flashed there too before
+rebooting to Android.
 
 ## Fastboot serial
 
@@ -290,13 +347,12 @@ claim for identity; the serial is only a transport handle.
   LineageOS Android 9 device tree.  A different firmware generation can move
   the ramdisk/tags fields; decode the exact stock `KERNEL.img` before blaming
   U-Boot.  A mismatch usually shows as "boot logo, then nothing".
-- **USB clocks and PHY.** U-Boot has no Kirin 970 clock or USB PHY driver.  It
-  relies on the first stage having left them enabled.  If the port resets at
-  DWC3 probe, that assumption is wrong for the firmware in use.
-- **No MMC/SD, network or display driver.** This is a development payload, not a
-  bootloader: it cannot flash itself or restore the stock image.  The video
-  console only reuses the inherited `logo-buffer`; there is no panel/DSI
-  driver.
+- **USB clocks and PHY.** U-Boot re-runs the vendor `feb_usb3phy_init()`
+  sequence before binding DWC3; it no longer relies on the first stage
+  leaving the PHY clocked.
+- **Storage.** UFS is supported and fastboot flashes the main Android GPT on
+  LUN 3.  SD, network and a panel/DSI driver are still absent; the video
+  console only reuses the inherited `logo-buffer`.
 - **Linux side.** The mainline `hi3670.dtsi` and `hi3670-hikey970.dts` are the
   starting point, but the BKL board tree, its regulators, pinctrl and the
   pstore/log reservations still have to be added.  The 2ndstage can boot a

@@ -44,10 +44,10 @@ index 22f10c8e..6b21e35c 100644
  
 diff --git a/arch/arm/dts/hi3670-berkeley.dts b/arch/arm/dts/hi3670-berkeley.dts
 new file mode 100644
-index 00000000..2a1b0f21
+index 00000000..d0dadedc
 --- /dev/null
 +++ b/arch/arm/dts/hi3670-berkeley.dts
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,150 @@
 +// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 +/*
 + * gki_world development bootloader device tree for the Honor View 10
@@ -156,6 +156,19 @@ index 00000000..2a1b0f21
 +	};
 +
 +	/*
++	 * Kirin 970 UFS controller.  The first stage boots from this device
++	 * but may gate its clocks before handoff; drivers/ufs/ufs-hisi.c
++	 * re-opens the UFSIO_REF/UFS_SUBSYS/TCXO gates, resets the host and
++	 * brings the MPHY up before the generic UFS core probes LUNs.
++	 */
++	ufs: ufs@ff3c0000 {
++		compatible = "hisilicon,hi3670-ufs";
++		reg = <0x0 0xff3c0000 0x0 0x1000>,
++		      <0x0 0xff3e0000 0x0 0x1000>;
++		status = "okay";
++	};
++
++	/*
 +	 * Kirin 970 USB3 OTG wrapper at 0xff200000 and the DWC3 core at
 +	 * 0xff100000.  The first stage already powers the controller and PHY
 +	 * because it uses the same port for fastboot; U-Boot only reinitialises
@@ -232,10 +245,10 @@ index 00000000..7b8d6939
 +obj-y := berkeley.o
 diff --git a/board/honor/berkeley/berkeley.c b/board/honor/berkeley/berkeley.c
 new file mode 100644
-index 00000000..7006de2f
+index 00000000..a3d91235
 --- /dev/null
 +++ b/board/honor/berkeley/berkeley.c
-@@ -0,0 +1,670 @@
+@@ -0,0 +1,681 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * Honor View 10 (BKL, Kirin 970 / hi3670) development board
@@ -265,6 +278,7 @@ index 00000000..7006de2f
 +#include <linux/kernel.h>
 +#include <linux/sizes.h>
 +#include <linux/string.h>
++#include <scsi.h>
 +#include <stdio.h>
 +#include <sysreset.h>
 +#include <video.h>
@@ -900,6 +914,16 @@ index 00000000..7006de2f
 +	cyclic_register(&gkiw_ramoops_cyclic, gkiw_ramoops_sync, 1000000,
 +			"gkiw-ramoops");
 +	gkiw_usb_init();
++
++	/*
++	 * Bring up UFS and enumerate its LUNs before entering fastboot.  The
++	 * SCSI scan also parses the GPT, so `fastboot flash <partition>`
++	 * resolves the A/B partition names directly.
++	 */
++#if CONFIG_IS_ENABLED(SCSI)
++	scsi_scan(false);
++#endif
++
 +	gkiw_pstore_markers();
 +
 +	return 0;

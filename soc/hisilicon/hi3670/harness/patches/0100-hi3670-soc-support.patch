@@ -1,3 +1,502 @@
+diff --git a/drivers/ufs/Kconfig b/drivers/ufs/Kconfig
+index f174ca08..39d6a6e1 100644
+--- a/drivers/ufs/Kconfig
++++ b/drivers/ufs/Kconfig
+@@ -23,6 +23,15 @@ config UFS_CADENCE
+ 	  This selects the platform driver for the Cadence UFS host
+ 	  controller present on present TI's J721e devices.
+ 
++config UFS_HISI
++	bool "HiSilicon UFS Host Controller Driver"
++	depends on UFS
++	help
++	  This selects the HiSilicon UFS host controller glue for the
++	  Kirin 960/970 (hi3660/hi3670) SoCs.  It brings the UFS sysctrl,
++	  PHY reference clock and reset out of the state left by the first
++	  stage, then uses U-Boot's generic UFS/SCSI core.
++
+ config UFS_MEDIATEK
+ 	bool "MediaTek UFS Host Controller Driver"
+ 	depends on UFS && ARCH_MEDIATEK
+diff --git a/drivers/ufs/Makefile b/drivers/ufs/Makefile
+index d60440ca..877e4901 100644
+--- a/drivers/ufs/Makefile
++++ b/drivers/ufs/Makefile
+@@ -6,6 +6,7 @@
+ obj-$(CONFIG_UFS) += ufs-uclass.o
+ obj-$(CONFIG_UFS_AMD_VERSAL2) += ufs-amd-versal2.o ufshcd-dwc.o
+ obj-$(CONFIG_UFS_CADENCE) += cdns-platform.o
++obj-$(CONFIG_UFS_HISI) += ufs-hisi.o
+ obj-$(CONFIG_UFS_MEDIATEK) += ufs-mediatek.o
+ obj-$(CONFIG_UFS_PCI) += ufs-pci.o
+ obj-$(CONFIG_UFS_QCOM) += ufs-qcom.o
+diff --git a/drivers/ufs/ufs-hisi.c b/drivers/ufs/ufs-hisi.c
+new file mode 100644
+index 00000000..a4f5167c
+--- /dev/null
++++ b/drivers/ufs/ufs-hisi.c
+@@ -0,0 +1,358 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * HiSilicon Hixxxx UFS driver
++ *
++ * Ported from Linux drivers/ufs/host/ufs-hisi.c to U-Boot's UFS uclass.
++ *
++ * Copyright (c) 2016-2017 Linaro Ltd.
++ * Copyright (c) 2016-2017 HiSilicon Technologies Co., Ltd.
++ */
++
++#include <asm/io.h>
++#include <dm.h>
++#include <dm/device_compat.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/sizes.h>
++#include <time.h>
++
++#include "ufs.h"
++#include "unipro.h"
++#include "ufs-hisi.h"
++
++#define HI3670_CRG_BASE		0xfff35000UL
++#define HI3670_SCTRL_BASE	0xfff0a000UL
++#define HI3670_PCTRL_BASE	0xe8a09000UL
++
++/* CRG UFS reset: assert at 0x84, deassert at 0x88, bit 12. */
++#define HI3670_UFS_RESET_BIT	BIT(12)
++#define HI3670_UFS_RSTEN	0x84
++#define HI3670_UFS_RSTDIS	0x88
++
++/* SCTRL peripheral clock gates for UFSIO_REF and UFS_SUBSYS. */
++#define HI3670_SCTRL_PEREN1	0x1b0
++#define HI3670_UFSIO_REF_EN	BIT(12)
++#define HI3670_UFS_SUBSYS_EN	BIT(14)
++
++/* PCTRL UFS TCXO enable (hiword gate: enable bit and its 16-bit mirror). */
++#define HI3670_PCTRL_UFS_TCXO	0x10
++#define HI3670_UFS_TCXO_EN	(BIT(0) | BIT(16))
++
++static void ufs_hisi_clk_init(struct ufs_hba *hba)
++{
++	struct ufs_hisi_host *host = dev_get_priv(hba->dev);
++
++	setbits_le32(host->sctrl + HI3670_SCTRL_PEREN1,
++		     HI3670_UFSIO_REF_EN | HI3670_UFS_SUBSYS_EN);
++	setbits_le32(host->pctrl + HI3670_PCTRL_UFS_TCXO,
++		     HI3670_UFS_TCXO_EN);
++
++	/* Use the ABB clock and open the MPHY reference clock. */
++	ufs_sys_ctrl_clr_bits(host, BIT_SYSCTRL_REF_CLOCK_EN, PHY_CLK_CTRL);
++	if (ufs_sys_ctrl_readl(host, PHY_CLK_CTRL) & BIT_SYSCTRL_REF_CLOCK_EN)
++		mdelay(1);
++	ufs_sys_ctrl_clr_bits(host, BIT_UFS_REFCLK_SRC_SEl, UFS_SYSCTRL);
++	ufs_sys_ctrl_clr_bits(host, BIT_UFS_REFCLK_ISO_EN, PHY_ISO_EN);
++	ufs_sys_ctrl_set_bits(host, BIT_SYSCTRL_REF_CLOCK_EN, PHY_CLK_CTRL);
++}
++
++static void ufs_hisi_soc_init(struct ufs_hba *hba)
++{
++	struct ufs_hisi_host *host = dev_get_priv(hba->dev);
++	u32 reg;
++
++	/* Hold the controller in reset while the PHY and power come up. */
++	writel(HI3670_UFS_RESET_BIT, host->crg + HI3670_UFS_RSTEN);
++	udelay(10);
++
++	/* HC_PSW powerup */
++	ufs_sys_ctrl_set_bits(host, BIT_UFS_PSW_MTCMOS_EN, PSW_POWER_CTRL);
++	udelay(10);
++	ufs_sys_ctrl_set_bits(host, BIT_SYSCTRL_PWR_READY, HC_LP_CTRL);
++	ufs_sys_ctrl_writel(host, MASK_UFS_DEVICE_RESET, UFS_DEVICE_RESET_CTRL);
++
++	reg = ufs_sys_ctrl_readl(host, PHY_CLK_CTRL);
++	reg = (reg & ~MASK_SYSCTRL_CFG_CLOCK_FREQ) | UFS_FREQ_CFG_CLK;
++	ufs_sys_ctrl_writel(host, reg, PHY_CLK_CTRL);
++	ufs_sys_ctrl_clr_bits(host, MASK_SYSCTRL_REF_CLOCK_SEL, PHY_CLK_CTRL);
++	ufs_sys_ctrl_set_bits(host, MASK_UFS_CLK_GATE_BYPASS,
++			      CLOCK_GATE_BYPASS);
++	ufs_sys_ctrl_set_bits(host, MASK_UFS_SYSCRTL_BYPASS, UFS_SYSCTRL);
++
++	ufs_sys_ctrl_set_bits(host, BIT_SYSCTRL_PSW_CLK_EN, PSW_CLK_CTRL);
++	ufs_sys_ctrl_clr_bits(host, BIT_UFS_PSW_ISO_CTRL, PSW_POWER_CTRL);
++	ufs_sys_ctrl_clr_bits(host, BIT_UFS_PHY_ISO_CTRL, PHY_ISO_EN);
++	ufs_sys_ctrl_clr_bits(host, BIT_SYSCTRL_LP_ISOL_EN, HC_LP_CTRL);
++
++	/* Release the UFS LP reset, then pulse the device reset. */
++	ufs_sys_ctrl_set_bits(host, BIT_SYSCTRL_LP_RESET_N, RESET_CTRL_EN);
++	mdelay(1);
++	ufs_sys_ctrl_writel(host, MASK_UFS_DEVICE_RESET | BIT_UFS_DEVICE_RESET,
++			    UFS_DEVICE_RESET_CTRL);
++	mdelay(20);
++	ufs_sys_ctrl_writel(host, 0x03300330, UFS_DEVICE_RESET_CTRL);
++
++	writel(HI3670_UFS_RESET_BIT, host->crg + HI3670_UFS_RSTDIS);
++}
++
++static int ufs_hisi_check_hibern8(struct ufs_hba *hba)
++{
++	u32 tx_fsm_val_0 = 0, tx_fsm_val_1 = 0;
++	unsigned long start = get_timer(0);
++	int err;
++
++	do {
++		err = ufshcd_dme_get(hba,
++				     UIC_ARG_MIB_SEL(MPHY_TX_FSM_STATE, 0),
++				     &tx_fsm_val_0);
++		err |= ufshcd_dme_get(hba,
++				      UIC_ARG_MIB_SEL(MPHY_TX_FSM_STATE, 1),
++				      &tx_fsm_val_1);
++		if (err || (tx_fsm_val_0 == TX_FSM_HIBERN8 &&
++			    tx_fsm_val_1 == TX_FSM_HIBERN8))
++			break;
++		udelay(200);
++	} while (get_timer(start) < HBRN8_POLL_TOUT_MS);
++
++	if (err) {
++		dev_err(hba->dev, "unable to get TX_FSM_STATE: %d\n", err);
++	} else if (tx_fsm_val_0 != TX_FSM_HIBERN8 ||
++		   tx_fsm_val_1 != TX_FSM_HIBERN8) {
++		err = -EIO;
++		dev_err(hba->dev, "invalid TX_FSM_STATE: lane0=%d lane1=%d\n",
++			tx_fsm_val_0, tx_fsm_val_1);
++	}
++
++	return err;
++}
++
++static int ufs_hisi_link_startup_pre_change(struct ufs_hba *hba)
++{
++	struct ufs_hisi_host *host = dev_get_priv(hba->dev);
++	u32 value;
++	u32 reg;
++
++	/* Unipro VS_mphy_disable */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0xD0C1, 0x0), 0x1);
++	/* PA_HSSeries */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x156A, 0x0), 0x2);
++	/* MPHY CBRATESEL */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x8114, 0x0), 0x1);
++	/* MPHY CBOVRCTRL2 */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x8121, 0x0), 0x2D);
++	/* MPHY CBOVRCTRL3 */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x8122, 0x0), 0x1);
++
++	if (host->caps & UFS_HISI_CAP_PHY10nm) {
++		/* MPHY CBOVRCTRL4 */
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x8127, 0x0), 0x98);
++		/* MPHY CBOVRCTRL5 */
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x8128, 0x0), 0x1);
++	}
++
++	/* Unipro VS_MphyCfgUpdt */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0xD085, 0x0), 0x1);
++	/* MPHY RXOVRCTRL4 rx0 */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x800D, 0x4), 0x58);
++	/* MPHY RXOVRCTRL4 rx1 */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x800D, 0x5), 0x58);
++	/* MPHY RXOVRCTRL5 rx0 */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x800E, 0x4), 0xB);
++	/* MPHY RXOVRCTRL5 rx1 */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x800E, 0x5), 0xB);
++	/* MPHY RXSQCONTROL rx0 */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x8009, 0x4), 0x1);
++	/* MPHY RXSQCONTROL rx1 */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x8009, 0x5), 0x1);
++	/* Unipro VS_MphyCfgUpdt */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0xD085, 0x0), 0x1);
++
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x8113, 0x0), 0x1);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0xD085, 0x0), 0x1);
++
++	if (host->caps & UFS_HISI_CAP_PHY10nm) {
++		/* RX_Hibern8Time_Capability */
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x0092, 0x4), 0xA);
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x0092, 0x5), 0xA);
++		/* RX_Min_ActivateTime */
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x008f, 0x4), 0xA);
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x008f, 0x5), 0xA);
++	} else {
++		/* Tactive RX */
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x008F, 0x4), 0x7);
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x008F, 0x5), 0x7);
++	}
++
++	/* Gear3/2/1 Synclength */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x0095, 0x4), 0x4F);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x0095, 0x5), 0x4F);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x0094, 0x4), 0x4F);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x0094, 0x5), 0x4F);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x008B, 0x4), 0x4F);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x008B, 0x5), 0x4F);
++	/* Thibernate Tx */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x000F, 0x0), 0x5);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x000F, 0x1), 0x5);
++
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0xD085, 0x0), 0x1);
++
++	/* Unipro VS_mphy_disable must have been applied. */
++	ufshcd_dme_get(hba, UIC_ARG_MIB_SEL(0xD0C1, 0x0), &value);
++	if (value != 0x1)
++		dev_info(hba->dev, "warning: VS_mphy_disable is 0x%x\n", value);
++
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0xD0C1, 0x0), 0x0);
++	ufs_hisi_check_hibern8(hba);
++
++	if (!(host->caps & UFS_HISI_CAP_PHY10nm))
++		ufshcd_writel(hba, UFS_HCLKDIV_NORMAL_VALUE, UFS_REG_HCLKDIV);
++
++	/* Disable auto H8. */
++	reg = ufshcd_readl(hba, REG_AUTO_HIBERNATE_IDLE_TIMER);
++	reg &= ~UFS_AHIT_AH8ITV_MASK;
++	ufshcd_writel(hba, reg, REG_AUTO_HIBERNATE_IDLE_TIMER);
++
++	/* PA_Local_TX_LCC_Enable */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_LOCAL_TX_LCC_ENABLE), 0);
++	/* Close Unipro VS_Mk2ExtnSupport. */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0xD0AB, 0x0), 0x0);
++	ufshcd_dme_get(hba, UIC_ARG_MIB_SEL(0xD0AB, 0x0), &value);
++	if (value != 0)
++		dev_info(hba->dev, "warning: close VS_Mk2ExtnSupport failed\n");
++
++	return 0;
++}
++
++static int ufs_hisi_link_startup_post_change(struct ufs_hba *hba)
++{
++	struct ufs_hisi_host *host = dev_get_priv(hba->dev);
++
++	/* Unipro DL_AFC0CreditThreshold */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x2044), 0x0);
++	/* Unipro DL_TC0OutAckThreshold */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x2045), 0x0);
++	/* Unipro DL_TC0TXFCThreshold */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x2040), 0x9);
++
++	/* Not bypass the UFS clock gates any more. */
++	ufs_sys_ctrl_clr_bits(host, MASK_UFS_CLK_GATE_BYPASS,
++			      CLOCK_GATE_BYPASS);
++	ufs_sys_ctrl_clr_bits(host, MASK_UFS_SYSCRTL_BYPASS, UFS_SYSCTRL);
++
++	/* Select received symbol cnt */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0xd09a), 0x80000000);
++	/* Reset counter0 and enable */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0xd09c), 0x00000005);
++
++	return 0;
++}
++
++static int ufs_hisi_link_startup_notify(struct ufs_hba *hba,
++					enum ufs_notify_change_status status)
++{
++	switch (status) {
++	case PRE_CHANGE:
++		return ufs_hisi_link_startup_pre_change(hba);
++	case POST_CHANGE:
++		return ufs_hisi_link_startup_post_change(hba);
++	default:
++		return 0;
++	}
++}
++
++/*
++ * The core reads the device's maximum gears and then calls this hook before
++ * changing the power mode.  Apply the vendor power-mode timing/sync settings
++ * here, since U-Boot's UFS core has no separate pwr_change_notify hook.
++ */
++static int ufs_hisi_get_max_pwr_mode(struct ufs_hba *hba,
++				     struct ufs_pwr_mode_info *max_pwr_info)
++{
++	struct ufs_hisi_host *host = dev_get_priv(hba->dev);
++
++	if (host->caps & UFS_HISI_CAP_PHY10nm) {
++		/* VS_DebugSaveConfigTime */
++		ufshcd_dme_set(hba, UIC_ARG_MIB(0xD0A0), 0x13);
++		/* g1/g2/g3 sync length */
++		ufshcd_dme_set(hba, UIC_ARG_MIB(0x1552), 0x4f);
++		ufshcd_dme_set(hba, UIC_ARG_MIB(0x1554), 0x4f);
++		ufshcd_dme_set(hba, UIC_ARG_MIB(0x1556), 0x4f);
++		/* PA_Hibern8Time */
++		ufshcd_dme_set(hba, UIC_ARG_MIB(0x15a7), 0xA);
++		/* PA_Tactivate */
++		ufshcd_dme_set(hba, UIC_ARG_MIB(0x15a8), 0xA);
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0xd085, 0x0), 0x01);
++	}
++
++	/* Update */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x15A8), 0x1);
++	/* PA_TxSkip */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x155c), 0x0);
++	/* PA_PWRModeUserData0..2 */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x15b0), SZ_8K - 1);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x15b1), SZ_64K - 1);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x15b2), SZ_32K - 1);
++	/* DME_FC0/TC0/AFC0 timeouts */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0xd041), SZ_8K - 1);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0xd042), SZ_64K - 1);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0xd043), SZ_32K - 1);
++	/* PA_PWRModeUserData3..5 */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x15b3), SZ_8K - 1);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x15b4), SZ_64K - 1);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x15b5), SZ_32K - 1);
++	/* DME_FC1/TC1/AFC1 timeouts */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0xd044), SZ_8K - 1);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0xd045), SZ_64K - 1);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0xd046), SZ_32K - 1);
++
++	return 0;
++}
++
++static int ufs_hisi_init(struct ufs_hba *hba)
++{
++	struct ufs_hisi_host *host = dev_get_priv(hba->dev);
++
++	host->hba = hba;
++	host->caps = UFS_HISI_CAP_PHY10nm;
++
++	ufs_hisi_clk_init(hba);
++	ufs_hisi_soc_init(hba);
++
++	return 0;
++}
++
++static const struct ufs_hba_ops ufs_hisi_hba_ops = {
++	.init = ufs_hisi_init,
++	.link_startup_notify = ufs_hisi_link_startup_notify,
++	.get_max_pwr_mode = ufs_hisi_get_max_pwr_mode,
++};
++
++static int ufs_hisi_probe(struct udevice *dev)
++{
++	struct ufs_hisi_host *host = dev_get_priv(dev);
++
++	host->ufs_sys_ctrl = dev_read_addr_index_ptr(dev, 1);
++	if (!host->ufs_sys_ctrl)
++		return -EINVAL;
++
++	host->crg = (void __iomem *)HI3670_CRG_BASE;
++	host->sctrl = (void __iomem *)HI3670_SCTRL_BASE;
++	host->pctrl = (void __iomem *)HI3670_PCTRL_BASE;
++
++	return ufshcd_probe(dev, (struct ufs_hba_ops *)&ufs_hisi_hba_ops);
++}
++
++static const struct udevice_id ufs_hisi_ids[] = {
++	{ .compatible = "hisilicon,hi3670-ufs" },
++	{ .compatible = "hisilicon,hi3660-ufs" },
++	{ }
++};
++
++U_BOOT_DRIVER(ufs_hisi) = {
++	.name = "ufs_hisi",
++	.id = UCLASS_UFS,
++	.of_match = ufs_hisi_ids,
++	.probe = ufs_hisi_probe,
++	.priv_auto = sizeof(struct ufs_hisi_host),
++};
+diff --git a/drivers/ufs/ufs-hisi.h b/drivers/ufs/ufs-hisi.h
+new file mode 100644
+index 00000000..7d82f67b
+--- /dev/null
++++ b/drivers/ufs/ufs-hisi.h
+@@ -0,0 +1,97 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (c) 2017, HiSilicon. All rights reserved.
++ */
++
++#ifndef UFS_HISI_H_
++#define UFS_HISI_H_
++
++#define HBRN8_POLL_TOUT_MS	1000
++
++/*
++ * ufs sysctrl specific define
++ */
++#define PSW_POWER_CTRL		(0x04)
++#define PHY_ISO_EN		(0x08)
++#define HC_LP_CTRL		(0x0C)
++#define PHY_CLK_CTRL		(0x10)
++#define PSW_CLK_CTRL		(0x14)
++#define CLOCK_GATE_BYPASS	(0x18)
++#define RESET_CTRL_EN		(0x1C)
++#define UFS_SYSCTRL		(0x5C)
++#define UFS_DEVICE_RESET_CTRL	(0x60)
++
++#define BIT_UFS_PSW_ISO_CTRL		(1 << 16)
++#define BIT_UFS_PSW_MTCMOS_EN		(1 << 0)
++#define BIT_UFS_REFCLK_ISO_EN		(1 << 16)
++#define BIT_UFS_PHY_ISO_CTRL		(1 << 0)
++#define BIT_SYSCTRL_LP_ISOL_EN		(1 << 16)
++#define BIT_SYSCTRL_PWR_READY		(1 << 8)
++#define BIT_SYSCTRL_REF_CLOCK_EN	(1 << 24)
++#define MASK_SYSCTRL_REF_CLOCK_SEL	(0x3 << 8)
++#define MASK_SYSCTRL_CFG_CLOCK_FREQ	(0xFF)
++#define UFS_FREQ_CFG_CLK		(0x39)
++#define BIT_SYSCTRL_PSW_CLK_EN		(1 << 4)
++#define MASK_UFS_CLK_GATE_BYPASS	(0x3F)
++#define BIT_SYSCTRL_LP_RESET_N		(1 << 0)
++#define BIT_UFS_REFCLK_SRC_SEl		(1 << 0)
++#define MASK_UFS_SYSCRTL_BYPASS		(0x3F << 16)
++#define MASK_UFS_DEVICE_RESET		(0x1 << 16)
++#define BIT_UFS_DEVICE_RESET		(0x1)
++
++/*
++ * M-TX Configuration Attributes for Hixxxx
++ */
++#define MPHY_TX_FSM_STATE	0x41
++#define TX_FSM_HIBERN8		0x1
++
++/*
++ * Hixxxx UFS HC specific Registers
++ */
++enum {
++	UFS_REG_OCPTHRTL = 0xc0,
++	UFS_REG_OOCPR    = 0xc4,
++
++	UFS_REG_CDACFG   = 0xd0,
++	UFS_REG_CDATX1   = 0xd4,
++	UFS_REG_CDATX2   = 0xd8,
++	UFS_REG_CDARX1   = 0xdc,
++	UFS_REG_CDARX2   = 0xe0,
++	UFS_REG_CDASTA   = 0xe4,
++
++	UFS_REG_LBMCFG   = 0xf0,
++	UFS_REG_LBMSTA   = 0xf4,
++	UFS_REG_UFSMODE  = 0xf8,
++
++	UFS_REG_HCLKDIV  = 0xfc,
++};
++
++/* AHIT - Auto-Hibernate Idle Timer */
++#define UFS_AHIT_AH8ITV_MASK	0x3FF
++
++/* REG UFS_REG_OCPTHRTL definition */
++#define UFS_HCLKDIV_NORMAL_VALUE	0xE4
++
++#define UFS_HISI_CAP_PHY10nm		BIT(1)
++
++struct ufs_hisi_host {
++	struct ufs_hba *hba;
++	void __iomem *ufs_sys_ctrl;
++	void __iomem *crg;
++	void __iomem *sctrl;
++	void __iomem *pctrl;
++	u64 caps;
++	bool in_suspend;
++};
++
++#define ufs_sys_ctrl_writel(host, val, reg)					\
++	writel((val), (host)->ufs_sys_ctrl + (reg))
++#define ufs_sys_ctrl_readl(host, reg)	readl((host)->ufs_sys_ctrl + (reg))
++#define ufs_sys_ctrl_set_bits(host, mask, reg)					\
++	ufs_sys_ctrl_writel((host),						\
++		((mask) | (ufs_sys_ctrl_readl((host), (reg)))), (reg))
++#define ufs_sys_ctrl_clr_bits(host, mask, reg)					\
++	ufs_sys_ctrl_writel((host),						\
++		((~(mask)) & (ufs_sys_ctrl_readl((host), (reg)))), (reg))
++
++#endif /* UFS_HISI_H_ */
 diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
 index be198041..0248030d 100644
 --- a/drivers/usb/dwc3/core.c
