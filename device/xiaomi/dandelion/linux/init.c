@@ -23,6 +23,7 @@
 
 /* Minimal i2c-dev ABI (avoids pulling non-uapi headers). */
 #define I2C_RDWR	0x0707
+#define I2C_M_RD	0x0001
 struct i2c_msg {
 	unsigned short addr;
 	unsigned short flags;
@@ -217,6 +218,82 @@ static void i2c_scan(void)
 	}
 }
 
+
+static void i2c_read_probe(void)
+{
+	static const int addrs[] = { 0x6b };
+	char path[32];
+	int bus, i, fd;
+
+	for (bus = 0; bus < 16; bus++) {
+		snprintf(path, sizeof(path), "/dev/i2c-%d", bus);
+		fd = open(path, O_RDWR);
+		if (fd < 0)
+			continue;
+		tty_printf("i2c-%d:", bus);
+		for (i = 0; i < (int)(sizeof(addrs) / sizeof(addrs[0])); i++) {
+			unsigned char reg = 0x00, val = 0;
+			struct i2c_msg msgs[2] = {
+				{ .addr = addrs[i], .flags = 0, .len = 1,
+				  .buf = &reg },
+				{ .addr = addrs[i], .flags = I2C_M_RD, .len = 1,
+				  .buf = &val },
+			};
+			struct i2c_rdwr_ioctl_data args = {
+				.msgs = msgs, .nmsgs = 2,
+			};
+
+			errno = 0;
+			if (ioctl(fd, I2C_RDWR, &args) == 2)
+				tty_printf(" %02x=%02x", addrs[i], val);
+			else
+				tty_printf(" %02x=err%d", addrs[i], errno);
+		}
+		tty_puts("\r\n");
+		close(fd);
+	}
+}
+
+
+static void pinmux_to_tty(void)
+{
+	static const int want[] = { 48, 49, 50, 51, 153, 161, 162 };
+	char line[256];
+	FILE *f;
+	int i, pin, n;
+
+	static const char *const paths[] = {
+		"/sys/kernel/debug/pinctrl/10005000.pinctrl-pinctrl_paris/pinmux-pins",
+		"/sys/kernel/debug/pinctrl/1000b000.pinctrl/pinmux-pins",
+		"/sys/kernel/debug/pinctrl/pinctrl-mt6765/pinmux-pins",
+	};
+	int pi;
+
+	f = NULL;
+	for (pi = 0; pi < (int)(sizeof(paths) / sizeof(paths[0])); pi++) {
+		f = fopen(paths[pi], "r");
+		if (f)
+			break;
+	}
+	if (!f) {
+		tty_printf("pinmux: %d\r\n", errno);
+		list_to_tty("/sys/kernel/debug/pinctrl");
+		return;
+	}
+	while (fgets(line, sizeof(line), f)) {
+		if (sscanf(line, "pin %d", &pin) != 1)
+			continue;
+		for (i = 0; i < (int)(sizeof(want) / sizeof(want[0])); i++) {
+			if (pin == want[i]) {
+				n = strlen(line);
+				tty_write_all(line, n);
+				break;
+			}
+		}
+	}
+	fclose(f);
+}
+
 static void report(void)
 {
 	DIR *d;
@@ -259,6 +336,10 @@ static void handle(const char *line)
 		list_to_tty("/sys/bus/i2c/devices");
 	} else if (!strcmp(line, "i2cscan")) {
 		i2c_scan();
+	} else if (!strcmp(line, "i2cread")) {
+		i2c_read_probe();
+	} else if (!strcmp(line, "pinmux")) {
+		pinmux_to_tty();
 	} else if (!strcmp(line, "power")) {
 		list_to_tty("/sys/class/power_supply");
 	} else if (!strcmp(line, "reg")) {
