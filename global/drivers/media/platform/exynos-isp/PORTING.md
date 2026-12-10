@@ -235,9 +235,9 @@ Fixes that got there:
 
 ### First stream attempt and the 3AA/ISP chain
 
-- `S_FMT`, `REQBUFS` and `QBUF` now work on the sensor leader node
-  (2 planes: 12 MB image + 32 KB meta) after the sensor platform device
-  uses a 36-bit DMA mask and the tool passes the full planes array.
+- `S_FMT`, `REQBUFS` and `QBUF` work on the sensor leader node (2 planes:
+  12 MB image + 32 KB meta) after the sensor platform device uses a
+  36-bit DMA mask and the tool passes the full planes array.
 - The vendor HAL sequence was reconstructed from
   `android_hardware_samsung_slsi-linaro_camera` (N23): open the sensor,
   3AA and ISP nodes; send `V4L2_CID_IS_END_OF_STREAM` to the 3AA node
@@ -247,47 +247,60 @@ Fixes that got there:
   then `V4L2_CID_IS_S_STREAM` on the sensor node.
 - In `CONFIG_USE_SENSOR_GROUP` mode the sensor node is the stream
   leader: `fimc_is_sensor_s_input()` calls
-  `fimc_is_group_init(..., video_id, true)`, and
+  `fimc_is_group_init(..., video_id, true)` and
   `fimc_is_sensor_back_start()` starts the whole chain through
   `fimc_is_devicemgr_start()`.
-- Mainline-CSIS guards: the CAMIF config, the CAMIF fix-up/PDP, and
-  the vendor CSI VCDMA internal start/stop/free-buffer paths are
-  skipped when `device->mainline_csi` is set.  The sensor back/front
-  start then runs with the mainline CSIS.
+- Mainline-CSIS guards: the CAMIF config, the CAMIF fix-up/PDP and the
+  vendor CSI VCDMA internal start/stop/free-buffer paths are skipped
+  when `device->mainline_csi` is set.  The sensor back/front start then
+  runs with the mainline CSIS.
 - The initramfs boot hook mounts `/dev/sda26` at `/mnt/v` and sets
-  `/sys/module/firmware_class/parameters/path` to `/mnt/v/firmware`,
-  so `fimc_is_lib.bin` is found.
-- `V4L2_CID_IS_END_OF_STREAM` now reaches
-  `fimc_is_ischain_open()` -> `fimc_is_resource_get()` ->
-  `fimc_is_load_bin()` -> `fimc_is_load_ddk_bin()`.  The ISP library is
-  found and loaded, but the ioctl never returns: the hang is in the
-  library copy / memory-attribute / `start_up` path.  Marker prints
-  were added around the copy, `fimc_is_memory_attribute_nxrw/rox` and
-  `start_up` (`DDK lib size/copied/rox/calling start_up`).
-- Capturing the hang log: the foreground ioctl blocks the shell, so
-  run `/bin/fimcis &` and read `dmesg` from the still-responsive
-  shell.  `console=ttyGS0` did not forward the kernel log to the
-  gadget and `pstore` is empty on this kernel.
-- Cosmetic: `_regulator_put`/`_regulator_disable` warnings because the
-  module leaves always-on rails; the vendor `on_i2c`/`off_i2c`
-  pinctrl states are missing on the mainline I2C bus.
+  `/sys/module/firmware_class/parameters/path` to `/mnt/v/firmware`, so
+  `fimc_is_lib.bin` is found.
+
+### ISP library and full 3AA/ISP init
+
+- With the vendor DDK/RTA `start_up` calls **temporarily skipped** for
+  bring-up, `V4L2_CID_IS_END_OF_STREAM` returns, the HAL version is
+  accepted, and `S_INPUT` succeeds on SS1 and 3AA.
+- `S_INPUT` on the ISP (or a 3AA-only run, where the 3AA S_INPUT is the
+  second group) triggers the full `fimc_is_ischain_init()` and returns
+  `-EINVAL`.  The error path then wedges the shell (log flood and/or
+  3AA/ISP register access), so the exact `merr` is not readable from
+  `dmesg`; a 3AA-only run reproduces it.
+- Closing the ISP node after that failure crashes in
+  `fimc_is_itf_power_down()` because the library function table is
+  uninitialized (the `start_up` was skipped).  The test tool now keeps
+  the video nodes open so the shell can still read `dmesg`.
+- The library `start_up` itself hard-hangs the system.  The
+  `fimc_is_lib.bin` binary contains no `smc` instructions, and the
+  `os_system_funcs` table layout matches the S10e `fimc-is2-f62`
+  source, so the hang is in a callback/hardware wait rather than an
+  SMC/ABI mismatch.  The library console callback is a no-op and the
+  `start_up` calls are stubbed to get past it.
+- Marker prints are in `fimc_is_load_ddk_bin()` around the copy,
+  `fimc_is_memory_attribute_nxrw/rox` and `start_up`.
 
 ## Next blockers (in order)
 
-1. **Library `start_up` hang**: rerun `/bin/fimcis &`, wait, read
-   `dmesg`; the new markers show whether `memcpy`,
-   `fimc_is_memory_attribute_*`, or `start_up` is stuck.  If it is
-   `start_up`, audit the `os_system_funcs` callbacks it invokes
-   (`fimc-is-interface-library.c:set_os_system_funcs`) and the
-   library/RTA handshake.
-2. **3AA/ISP clocks**: the mainline `exynos9820` clock driver lacks the
-   IP gates (`GATE_IS_ISPHQ_ISPHQ`, `GATE_IS_ISPPRE_3AA0`, ...); the
-   driver logs `clk_target_list is NULL` but continues.
-3. **RTA/MCU firmware and ISP parameters**: after the library
-   `start_up`, the RTA/MCU boot and the 3AA/ISP object create need
-   `fimc_is_rta.bin` and `fimc_is_fw_mcu.bin`.
-4. **DMA capture** through the non-secure SMMU (0x17210000).
+1. **3AA/ISP IP clocks**: the mainline `exynos9820` clock driver lacks
+   the IP gates (`GATE_IS_ISPHQ_ISPHQ`, `GATE_IS_ISPPRE_3AA0`,
+   `GATE_IS_ISPLP_ISPLP`, ...).  The driver logs
+   `clk_target_list is NULL` and continues, but the full init then
+   fails/wedges.  Port the vendor gate table entries and verify they
+   are enabled before the full init.
+2. **Locate the `-EINVAL` step** in `fimc_is_ischain_init()` without
+   relying on `dmesg`: return distinct error codes or stash the step in
+   a persistent buffer.  Likely candidates are
+   `fimc_is_vender_cal_load()` (the front 3J1 has no EEPROM) and
+   `fimc_is_vender_setfile_sel()`.
+3. **Library `start_up`**: once the clocks and init path are stable,
+   reintroduce the DDK/RTA `start_up` and audit the
+   `os_system_funcs` callbacks it blocks in (timer/interrupt/task
+   setup).
+4. **RTA/MCU firmware and DMA capture** through the non-secure SMMU
+   (0x17210000).
 
 The probe, the video nodes, the mainline-CSIS bridge, the sensor
-setfile write, the 3AA/ISP open sequence and the ISP library load are
-in place; 1-4 are the remaining capture work.
+setfile write, the 3AA/ISP open sequence and the firmware load are in
+place; 1-4 are the remaining capture work.
