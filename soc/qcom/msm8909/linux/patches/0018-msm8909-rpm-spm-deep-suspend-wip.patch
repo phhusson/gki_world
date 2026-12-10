@@ -4,10 +4,10 @@ Subject: [WIP] msm8909: RPM/SPM deep-suspend attempts
 Experimental.  Vendor-faithful deep-suspend port: RPM sleep-set flush
 with the SMD edge IRQ masked, correct vMPM layout/timer/pin, SCM
 terminate-PC with the cpu_resume warm vector, all four SPMs plus the
-system L2 SPM in PC_MODE|SLP_CMD, XO/PCNOC sleep-vote release, and a
-cpu_kill park wait.  The AP genuinely power-collapses; the RPM still
-never enters Vlow and the RTC cannot wake it.  See
-soc/qcom/msm8909/README.md for the stock-kernel cross-check.
+system L2 SPM in PC_MODE|SLP_CMD, XO/PCNOC sleep-vote release, a
+cpu_kill park wait, and CPU0 forced to the retention OPP.  The AP
+genuinely power-collapses; the RPM still never enters Vlow and the
+RTC cannot wake it.  See soc/qcom/msm8909/README.md.
 ---
 diff --git a/arch/arm/mach-qcom/platsmp.c b/arch/arm/mach-qcom/platsmp.c
 index eca2fe0f4..82d564127 100644
@@ -244,10 +244,10 @@ index 8d569f7c5..869b64fd5 100644
  
  remove_domain:
 diff --git a/drivers/soc/qcom/smd-rpm.c b/drivers/soc/qcom/smd-rpm.c
-index f2b3e02ab..e8a73d8fb 100644
+index f2b3e02ab..1aeed26e2 100644
 --- a/drivers/soc/qcom/smd-rpm.c
 +++ b/drivers/soc/qcom/smd-rpm.c
-@@ -6,14 +6,30 @@
+@@ -6,14 +6,32 @@
  
  #include <linux/module.h>
  #include <linux/platform_device.h>
@@ -260,6 +260,8 @@ index f2b3e02ab..e8a73d8fb 100644
 +#include <linux/list.h>
  #include <linux/slab.h>
 +#include <linux/suspend.h>
++#include <linux/pm_opp.h>
++#include <linux/cpu.h>
  
  #include <linux/rpmsg.h>
  #include <linux/soc/qcom/smd-rpm.h>
@@ -278,7 +280,7 @@ index f2b3e02ab..e8a73d8fb 100644
  #define RPM_REQUEST_TIMEOUT     (5 * HZ)
  
  /**
-@@ -23,6 +39,7 @@
+@@ -23,6 +41,7 @@
   * @ack:		completion for acks
   * @lock:		mutual exclusion around the send/complete pair
   * @ack_status:		result of the rpm request
@@ -286,7 +288,7 @@ index f2b3e02ab..e8a73d8fb 100644
   */
  struct qcom_smd_rpm {
  	struct rpmsg_endpoint *rpm_channel;
-@@ -31,8 +48,326 @@ struct qcom_smd_rpm {
+@@ -31,8 +50,326 @@ struct qcom_smd_rpm {
  	struct completion ack;
  	struct mutex lock;
  	int ack_status;
@@ -300,8 +302,8 @@ index f2b3e02ab..e8a73d8fb 100644
 +	u32 id;
 +	size_t len;
 +	u8 data[];
-+};
-+
+ };
+ 
 +/*
 + * Minimal MSM8909 vMPM hand-off.  The AP owns a vMPM slice (64 pins) at the
 + * start of the RPM message RAM.  Before the SCM power-down it is programmed
@@ -447,8 +449,8 @@ index f2b3e02ab..e8a73d8fb 100644
 +	0x42, 0xf0, 0x07, 0xb0, 0x50, 0x4e, 0x02, 0x02,
 +	0xc0, 0xd0, 0x12, 0xe0, 0x6b, 0x02, 0x32, 0x50,
 +	0xf0, 0x0f,
- };
- 
++};
++
 +/* Layout mirrors spm_devices.c: ret@0, gdhs@4, pc@26 (byte offsets). */
 +#define QCOM_RPM_L2_PC_START	26
 +
@@ -613,7 +615,7 @@ index f2b3e02ab..e8a73d8fb 100644
  /**
   * struct qcom_rpm_header - header for all rpm requests and responses
   * @service_type:	identifier of the service
-@@ -82,22 +417,39 @@ struct qcom_rpm_message {
+@@ -82,22 +419,39 @@ struct qcom_rpm_message {
  #define RPM_MSG_TYPE_ERR		0x00727265 /* "err\0" */
  #define RPM_MSG_TYPE_MSG_ID		0x2367736d /* "msg#" */
  
@@ -668,7 +670,7 @@ index f2b3e02ab..e8a73d8fb 100644
  	int left;
  	int ret;
  	struct {
-@@ -115,12 +467,14 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
+@@ -115,12 +469,14 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
  	if (!pkt)
  		return -ENOMEM;
  
@@ -685,7 +687,7 @@ index f2b3e02ab..e8a73d8fb 100644
  	pkt->req.flags = cpu_to_le32(state);
  	pkt->req.type = cpu_to_le32(type);
  	pkt->req.id = cpu_to_le32(id);
-@@ -128,7 +482,7 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
+@@ -128,7 +484,7 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
  	memcpy(pkt->payload, buf, count);
  
  	ret = rpmsg_send(rpm->rpm_channel, pkt, size);
@@ -694,7 +696,7 @@ index f2b3e02ab..e8a73d8fb 100644
  		goto out;
  
  	left = wait_for_completion_timeout(&rpm->ack, RPM_REQUEST_TIMEOUT);
-@@ -139,11 +493,205 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
+@@ -139,11 +495,233 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
  
  out:
  	kfree(pkt);
@@ -885,6 +887,33 @@ index f2b3e02ab..e8a73d8fb 100644
 +	return 0;
 +}
 +
++static int qcom_rpm_suspend_prepare_late(void)
++{
++	struct device *cpu_dev = get_cpu_device(0);
++	struct dev_pm_opp *opp;
++	unsigned long freq = 0;
++
++	/*
++	 * The downstream ramp_down_last_cpu() drops the acpuclock CPU vote
++	 * right before the collapse.  Mainline's CPU OPP table maps the
++	 * lowest OPP to rpmpd_opp_ret, so forcing CPU0 there drops the
++	 * VDDCX/VDD_CORE vote to retention -- the closest equivalent.
++	 */
++	if (!cpu_dev)
++		return 0;
++
++	opp = dev_pm_opp_find_freq_ceil(cpu_dev, &freq);
++	if (IS_ERR(opp))
++		return 0;
++
++	freq = dev_pm_opp_get_freq(opp);
++	dev_pm_opp_put(opp);
++	dev_pm_opp_set_rate(cpu_dev, freq);
++	pr_info("qcom_smd_rpm: cpu0 OPP -> %lu Hz for suspend\n", freq);
++
++	return 0;
++}
++
 +static void qcom_rpm_suspend_finish_ops(void)
 +{
 +	qcom_rpm_suspending = false;
@@ -893,6 +922,7 @@ index f2b3e02ab..e8a73d8fb 100644
 +static const struct platform_suspend_ops qcom_rpm_suspend_ops = {
 +	.valid = suspend_valid_only_mem,
 +	.prepare = qcom_rpm_suspend_prepare,
++	.prepare_late = qcom_rpm_suspend_prepare_late,
 +	.enter = qcom_rpm_suspend_enter,
 +	.finish = qcom_rpm_suspend_finish_ops,
 +};
@@ -900,7 +930,7 @@ index f2b3e02ab..e8a73d8fb 100644
  static int qcom_smd_rpm_callback(struct rpmsg_device *rpdev,
  				 void *data,
  				 int count,
-@@ -202,11 +750,21 @@ static int qcom_smd_rpm_probe(struct rpmsg_device *rpdev)
+@@ -202,11 +780,21 @@ static int qcom_smd_rpm_probe(struct rpmsg_device *rpdev)
  
  	mutex_init(&rpm->lock);
  	init_completion(&rpm->ack);

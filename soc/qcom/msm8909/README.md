@@ -766,11 +766,15 @@ recovers it.  Verified at the WFI:
   idle, not `lpm_suspend_enter`).
 
 The L2 SPM PC programming was implemented (verified `L2 SPM in PC (idx 26)`),
-but `vlow`/`vmin` still stay at 0.  The one remaining vendor step is
-`ramp_down_last_cpu()`, which drops the vendor `acpuclock` CPU/L2 *rate
-votes*; mainline's CPU clock is the APCS PLL (part of the CPU operating
-point) and cannot be gated the same way.  Everything the APSS can express is
-in place; the RPM's Vlow/wake decision is the last gap.
+and `ramp_down_last_cpu()` was approximated by forcing CPU0 to the lowest OPP
+in `prepare_late` (verified `cpu0 OPP -> 199999951 Hz`, whose `required-opps`
+is `rpmpd_opp_ret`), but `vlow`/`vmin` still stay at 0.
+
+Everything the APSS can express is now in place: all four CPU SPMs plus the
+system L2 SPM in `PC_MODE|SLP_CMD`, vMPM hand-off, XO/PCNOC sleep votes off,
+CPU OPP at retention, modem/WCNSS offline.  The RPM's Vlow/wake decision is
+the last gap; it appears to depend on the vendor `acpuclock`/CPR vote or an
+RPM firmware condition that is not expressible from the mainline APSS side.
 
 The `s2idle` path remains the supported, reliable suspend state.
 
