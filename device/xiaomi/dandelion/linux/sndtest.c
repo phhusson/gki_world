@@ -613,9 +613,9 @@ static int loopback(void)
 	return count ? 0 : -1;
 }
 
-/* 1 kHz, -30 dBFS (amplitude 1000); lineout adds -10 dB for -40 dB. */
+/* 1 kHz, -20 dBFS (amplitude 3162); lineout adds -10 dB for -30 dB. */
 static const short play_sine[48] = {
-	0, 131, 259, 383, 500, 609, 707, 793, 866, 924, 966, 991, 1000, 991, 966, 924, 866, 793, 707, 609, 500, 383, 259, 131, 0, -131, -259, -383, -500, -609, -707, -793, -866, -924, -966, -991, -1000, -991, -966, -924, -866, -793, -707, -609, -500, -383, -259, -131
+	0, 413, 818, 1210, 1581, 1925, 2236, 2509, 2738, 2921, 3054, 3135, 3162, 3135, 3054, 2921, 2738, 2509, 2236, 1925, 1581, 1210, 818, 413, 0, -413, -818, -1210, -1581, -1925, -2236, -2509, -2738, -2921, -3054, -3135, -3162, -3135, -3054, -2921, -2738, -2509, -2236, -1925, -1581, -1210, -818, -413
 };
 
 static int play_tone(void)
@@ -627,10 +627,10 @@ static int play_tone(void)
 	unsigned int written = 0;
 	int pb, i, j, n;
 
-	printf("speaker path setup (-40 dB):\n");
+	printf("speaker path setup (-30 dB):\n");
 	set_enum("DAC Mux", "Normal Path");
 	set_enum("Line Out Source", "Playback");
-	/* -10 dB analog gain; the tone below is -30 dBFS. */
+	/* -10 dB analog gain; the tone below is -20 dBFS. */
 	set_int("Lineout Volume", 0);
 	set_bool("INT ADDA O03_O04 Switch", 1);
 	set_bool("O03 I05 Switch", 1);
@@ -662,7 +662,7 @@ static int play_tone(void)
 		((short *)buf)[2 * i] = v;
 		((short *)buf)[2 * i + 1] = v;
 	}
-	for (j = 0; j < 300; j++) {
+	for (j = 0; j < 450; j++) {
 		struct pollfd po = { .fd = pb, .events = POLLOUT };
 
 		if (poll(&po, 1, 100) <= 0)
@@ -671,7 +671,7 @@ static int play_tone(void)
 		if (n > 0)
 			written += n;
 	}
-	printf("played %u bytes (~%u ms) at -40 dB\n", written,
+	printf("played %u bytes (~%u ms) at -30 dB\n", written,
 	       written / (2 * ch * 48));
 	free(buf);
 	ioctl(pb, SNDRV_PCM_IOCTL_DROP);
