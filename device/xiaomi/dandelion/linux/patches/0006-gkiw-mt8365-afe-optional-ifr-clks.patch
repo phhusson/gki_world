@@ -1,5 +1,5 @@
 diff --git a/sound/soc/mediatek/mt8365/mt8365-afe-clk.c b/sound/soc/mediatek/mt8365/mt8365-afe-clk.c
-index 7078c01ba..7789ad63d 100644
+index 7078c01ba..7f974faa8 100644
 --- a/sound/soc/mediatek/mt8365/mt8365-afe-clk.c
 +++ b/sound/soc/mediatek/mt8365/mt8365-afe-clk.c
 @@ -29,6 +29,8 @@ static const char *aud_clks[MT8365_CLK_NUM] = {
@@ -26,7 +26,7 @@ index 7078c01ba..7789ad63d 100644
  		if (IS_ERR(afe_priv->clocks[i])) {
  			dev_err(afe->dev, "%s devm_clk_get %s fail\n",
  				__func__, aud_clks[i]);
-@@ -233,6 +241,10 @@ int mt8365_afe_enable_main_clk(struct mtk_base_afe *afe)
+@@ -233,9 +241,24 @@ int mt8365_afe_enable_main_clk(struct mtk_base_afe *afe)
  	struct mt8365_afe_private *afe_priv = afe->platform_priv;
  
  	clk_prepare_enable(afe_priv->clocks[MT8365_CLK_TOP_AUD_SEL]);
@@ -34,13 +34,29 @@ index 7078c01ba..7789ad63d 100644
 +		clk_prepare_enable(afe_priv->clocks[MT8365_CLK_IFR_AUDIO]);
 +	if (!IS_ERR_OR_NULL(afe_priv->clocks[MT8365_CLK_IFR_AUDIO_26M]))
 +		clk_prepare_enable(afe_priv->clocks[MT8365_CLK_IFR_AUDIO_26M]);
++	clk_prepare_enable(afe_priv->clocks[MT8365_CLK_ENGEN1]);
++	clk_prepare_enable(afe_priv->clocks[MT8365_CLK_AUD1]);
  	mt8365_afe_enable_top_cg(afe, MT8365_TOP_CG_AFE);
  	mt8365_afe_enable_afe_on(afe);
  
-@@ -245,6 +257,10 @@ int mt8365_afe_disable_main_clk(struct mtk_base_afe *afe)
++	/*
++	 * MT6765 audio-syscon clock gates at 0x11220000+0x0: AFE, ADC,
++	 * DAC, DAC_PREDIS and TML.  Unlike the MediaTek gate registers,
++	 * these are active-low (0 = clock on).
++	 */
++	regmap_update_bits(afe->regmap, 0x0,
++			   BIT(2) | BIT(8) | BIT(19) | BIT(24) | BIT(25) |
++			   BIT(26) | BIT(27), 0);
++
+ 	return 0;
+ }
+ 
+@@ -245,6 +268,12 @@ int mt8365_afe_disable_main_clk(struct mtk_base_afe *afe)
  
  	mt8365_afe_disable_afe_on(afe);
  	mt8365_afe_disable_top_cg(afe, MT8365_TOP_CG_AFE);
++	clk_disable_unprepare(afe_priv->clocks[MT8365_CLK_AUD1]);
++	clk_disable_unprepare(afe_priv->clocks[MT8365_CLK_ENGEN1]);
 +	if (!IS_ERR_OR_NULL(afe_priv->clocks[MT8365_CLK_IFR_AUDIO_26M]))
 +		clk_disable_unprepare(afe_priv->clocks[MT8365_CLK_IFR_AUDIO_26M]);
 +	if (!IS_ERR_OR_NULL(afe_priv->clocks[MT8365_CLK_IFR_AUDIO]))

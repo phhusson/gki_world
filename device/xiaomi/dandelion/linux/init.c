@@ -16,6 +16,7 @@
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <termios.h>
 #include <unistd.h>
 
 static int kmsg = -1;
@@ -309,6 +310,15 @@ int main(void)
 		klog("gkiw: no /dev/ttyGS0 (%d)\n", errno);
 		for (;;)
 			sleep(3600);
+	}
+
+	{
+		struct termios tio;
+
+		if (!tcgetattr(tty, &tio)) {
+			cfmakeraw(&tio);
+			tcsetattr(tty, TCSANOW, &tio);
+		}
 	}
 
 	report();

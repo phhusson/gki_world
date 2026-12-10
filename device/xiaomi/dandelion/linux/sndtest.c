@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -34,6 +35,23 @@
 #ifndef ARRAY_SIZE
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #endif
+
+static void out_all(const char *s)
+{
+	while (*s) {
+		ssize_t n = write(STDOUT_FILENO, s, strlen(s));
+
+		if (n > 0)
+			s += n;
+		else if (errno == EAGAIN || errno == EINTR)
+			usleep(1000);
+		else
+			break;
+	}
+}
+
+static void klog_line(const char *line);
+static void klog_afe_irq(void);
 
 #define CTL_DEV "/dev/snd/controlC0"
 #define PCM_DEV "/dev/snd/pcmC0D3c"
@@ -385,6 +403,8 @@ static int capture(void)
 	if (count) {
 		long rms = 0;
 		long long acc = sum;
+		char msg[160];
+		int k;
 
 		while (acc > 0) { /* integer sqrt of the mean */
 			long long guess = rms + 1;
@@ -393,11 +413,23 @@ static int capture(void)
 				break;
 			rms = guess;
 		}
-		printf("captured %u samples peak=%u rms=%ld nonzero=%u\n",
-		       count, peak, rms, nonzero);
+		snprintf(msg, sizeof(msg),
+			 "captured %u samples peak=%u rms=%ld nonzero=%u\n",
+			 count, peak, rms, nonzero);
+		out_all(msg);
+		snprintf(msg, sizeof(msg),
+			 "gkiw: capture count=%u peak=%u rms=%ld nonzero=%u\n",
+			 count, peak, rms, nonzero);
+		k = open("/dev/kmsg", O_WRONLY);
+		if (k >= 0) {
+			write(k, msg, strlen(msg));
+			close(k);
+		}
 	} else {
-		printf("captured no samples\n");
+		out_all("captured no samples\n");
+		klog_line("gkiw: capture no samples\n");
 	}
+	klog_afe_irq();
 
 	free(buf);
 	ioctl(fd, SNDRV_PCM_IOCTL_DROP);
@@ -405,9 +437,44 @@ static int capture(void)
 	return count ? 0 : -1;
 }
 
+static void klog_line(const char *line)
+{
+	char buf[600];
+	int k, n;
+
+	n = snprintf(buf, sizeof(buf), "<1>%s", line);
+	k = open("/dev/kmsg", O_WRONLY);
+	if (k >= 0) {
+		write(k, buf, n);
+		close(k);
+	}
+}
+
+static void klog_afe_irq(void)
+{
+	char buf[512], *p;
+	FILE *f = fopen("/proc/interrupts", "r");
+
+	if (!f)
+		return;
+	while (fgets(buf, sizeof(buf), f)) {
+		if (strstr(buf, "Afe_ISR")) {
+			p = strchr(buf, '\n');
+			if (p)
+				*p = '\0';
+			klog_line("gkiw: ");
+			klog_line(buf);
+			klog_line("\n");
+			break;
+		}
+	}
+	fclose(f);
+}
+
 /* Called from init after stdout/stderr have been pointed at the USB tty. */
 int sndtest_run(const char *mode)
 {
+	setvbuf(stdout, NULL, _IONBF, 0);
 	ctl_fd = open(CTL_DEV, O_RDWR);
 	if (ctl_fd < 0) {
 		printf("open %s: %s\n", CTL_DEV, strerror(errno));
