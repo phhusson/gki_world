@@ -771,10 +771,18 @@ in `prepare_late` (verified `cpu0 OPP -> 199999951 Hz`, whose `required-opps`
 is `rpmpd_opp_ret`), but `vlow`/`vmin` still stay at 0.
 
 Everything the APSS can express is now in place: all four CPU SPMs plus the
-system L2 SPM in `PC_MODE|SLP_CMD`, vMPM hand-off, XO/PCNOC sleep votes off,
-CPU OPP at retention, modem/WCNSS offline.  The RPM's Vlow/wake decision is
-the last gap; it appears to depend on the vendor `acpuclock`/CPR vote or an
-RPM firmware condition that is not expressible from the mainline APSS side.
+system L2 SPM in `PC_MODE|SLP_CMD`, vMPM hand-off, XO/PCNOC/NoC/DDR sleep
+votes off, CPU OPP at retention, modem/WCNSS offline.  The RPM still never
+enters Vlow.
+
+The stock `rpm.mbn` was also disassembled: the `vlow`/`vmin` names belong to
+the **VDD_BIMC (DDR) rail** voltage corners (the function at code vaddr
+`0x185ac` initializes "VDD_BIMC" with those state names), and the firmware
+contains `HAL_MPM_V2` plus the NPA rail/clock resource tree.  Voting the
+DDR/NoC clocks off at sleep did not change the counter either.  So the RPM's
+Vlow entry is decided inside its NPA/rail sleep state machine from votes that
+mainline does not reproduce (vendor `acpuclock`/CPR and RPM-internal
+resources); the APSS-visible side is exhausted.
 
 The `s2idle` path remains the supported, reliable suspend state.
 

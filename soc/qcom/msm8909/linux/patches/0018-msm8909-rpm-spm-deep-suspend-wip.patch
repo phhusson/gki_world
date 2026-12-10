@@ -4,10 +4,10 @@ Subject: [WIP] msm8909: RPM/SPM deep-suspend attempts
 Experimental.  Vendor-faithful deep-suspend port: RPM sleep-set flush
 with the SMD edge IRQ masked, correct vMPM layout/timer/pin, SCM
 terminate-PC with the cpu_resume warm vector, all four SPMs plus the
-system L2 SPM in PC_MODE|SLP_CMD, XO/PCNOC sleep-vote release, a
-cpu_kill park wait, and CPU0 forced to the retention OPP.  The AP
-genuinely power-collapses; the RPM still never enters Vlow and the
-RTC cannot wake it.  See soc/qcom/msm8909/README.md.
+system L2 SPM in PC_MODE|SLP_CMD, XO/PCNOC/NoC/DDR sleep votes off, a
+cpu_kill park wait, and CPU0 at the retention OPP.  The AP genuinely
+power-collapses; the RPM still never enters Vlow.  See
+soc/qcom/msm8909/README.md (stock DTB + rpm.mbn analysis).
 ---
 diff --git a/arch/arm/mach-qcom/platsmp.c b/arch/arm/mach-qcom/platsmp.c
 index eca2fe0f4..82d564127 100644
@@ -244,7 +244,7 @@ index 8d569f7c5..869b64fd5 100644
  
  remove_domain:
 diff --git a/drivers/soc/qcom/smd-rpm.c b/drivers/soc/qcom/smd-rpm.c
-index f2b3e02ab..1aeed26e2 100644
+index f2b3e02ab..62f614efa 100644
 --- a/drivers/soc/qcom/smd-rpm.c
 +++ b/drivers/soc/qcom/smd-rpm.c
 @@ -6,14 +6,32 @@
@@ -696,7 +696,7 @@ index f2b3e02ab..1aeed26e2 100644
  		goto out;
  
  	left = wait_for_completion_timeout(&rpm->ack, RPM_REQUEST_TIMEOUT);
-@@ -139,11 +495,233 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
+@@ -139,11 +495,254 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
  
  out:
  	kfree(pkt);
@@ -812,16 +812,37 @@ index f2b3e02ab..1aeed26e2 100644
 +		.nbytes = cpu_to_le32(sizeof(u32)),
 +		.value = cpu_to_le32(0),
 +	};
-+	int xo, pcnoc;
++	int i, n = 0;
 +
-+	xo = __qcom_rpm_try_send(rpm, QCOM_SMD_RPM_SLEEP_STATE,
-+				 QCOM_SMD_RPM_MISC_CLK, 0, &req, sizeof(req));
++	/* XO */
++	if (!__qcom_rpm_try_send(rpm, QCOM_SMD_RPM_SLEEP_STATE,
++				 QCOM_SMD_RPM_MISC_CLK, 0, &req, sizeof(req)))
++		n++;
 +
++	/*
++	 * NoC, DDR/BIMC and aggregator clocks.  The RPM's Vlow/Vmin states
++	 * are the VDD_BIMC/VDD_CX rail corners (confirmed in the rpm.mbn
++	 * firmware), so vote the DDR/NoC clocks off at sleep or the RPM
++	 * keeps those rails active and never enters Vlow.
++	 */
 +	req.key = cpu_to_le32(QCOM_RPM_SMD_KEY_RATE);
-+	pcnoc = __qcom_rpm_try_send(rpm, QCOM_SMD_RPM_SLEEP_STATE,
-+				    QCOM_SMD_RPM_BUS_CLK, 0, &req, sizeof(req));
++	for (i = 0; i <= 5; i++)
++		if (!__qcom_rpm_try_send(rpm, QCOM_SMD_RPM_SLEEP_STATE,
++					 QCOM_SMD_RPM_BUS_CLK, i, &req,
++					 sizeof(req)))
++			n++;
++	for (i = 0; i <= 2; i++)
++		if (!__qcom_rpm_try_send(rpm, QCOM_SMD_RPM_SLEEP_STATE,
++					 QCOM_SMD_RPM_MEM_CLK, i, &req,
++					 sizeof(req)))
++			n++;
++	for (i = 1; i <= 2; i++)
++		if (!__qcom_rpm_try_send(rpm, QCOM_SMD_RPM_SLEEP_STATE,
++					 QCOM_SMD_RPM_AGGR_CLK, i, &req,
++					 sizeof(req)))
++			n++;
 +
-+	pr_info("qcom_smd_rpm: xo off %d, pcnoc off %d\n", xo, pcnoc);
++	pr_info("qcom_smd_rpm: released %d XO/NoC/DDR sleep votes\n", n);
 +}
 +
 +static int qcom_rpm_suspend_finish(unsigned long arg)
@@ -930,7 +951,7 @@ index f2b3e02ab..1aeed26e2 100644
  static int qcom_smd_rpm_callback(struct rpmsg_device *rpdev,
  				 void *data,
  				 int count,
-@@ -202,11 +780,21 @@ static int qcom_smd_rpm_probe(struct rpmsg_device *rpdev)
+@@ -202,11 +801,21 @@ static int qcom_smd_rpm_probe(struct rpmsg_device *rpdev)
  
  	mutex_init(&rpm->lock);
  	init_completion(&rpm->ack);
