@@ -34,7 +34,7 @@ index e525919f9..78457aa60 100644
  module_platform_driver(clk_mt6765_mm_drv);
  
 diff --git a/drivers/gpu/drm/mediatek/mtk_drm_drv.c b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
-index 32fe57474..800d481e6 100644
+index 32fe57474..061154b23 100644
 --- a/drivers/gpu/drm/mediatek/mtk_drm_drv.c
 +++ b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
 @@ -359,6 +359,8 @@ static const struct of_device_id mtk_drm_of_ids[] = {
@@ -46,6 +46,21 @@ index 32fe57474..800d481e6 100644
  	{ }
  };
  MODULE_DEVICE_TABLE(of, mtk_drm_of_ids);
+@@ -649,6 +651,14 @@ static int mtk_drm_bind(struct device *dev)
+ 	}
+ 
+ 	private->mutex_dev = &pdev->dev;
++
++	/* The mutex is a separate platform driver; make sure it probed. */
++	if (!dev_get_drvdata(private->mutex_dev)) {
++		dev_info(dev, "Waiting for disp-mutex driver\n");
++		put_device(private->mutex_dev);
++		return -EPROBE_DEFER;
++	}
++
+ 	private->mtk_drm_bound = true;
+ 	private->dev = dev;
+ 
 diff --git a/drivers/soc/mediatek/mt6765-mmsys.h b/drivers/soc/mediatek/mt6765-mmsys.h
 new file mode 100644
 index 000000000..c4f1ed14c

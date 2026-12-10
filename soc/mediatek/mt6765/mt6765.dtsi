@@ -12,6 +12,7 @@
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/clock/mt6765-clk.h>
+#include <dt-bindings/power/mt6765-power.h>
 #include <dt-bindings/phy/phy.h>
 
 / {
@@ -259,6 +260,7 @@
 		};
 
 		disp_mutex0: mutex@14001000 {
+			power-domains = <&spm MT6765_POWER_DOMAIN_MM>;
 			compatible = "mediatek,mt8365-disp-mutex";
 			reg = <0x0 0x14001000 0x0 0x1000>;
 			interrupts = <GIC_SPI 210 IRQ_TYPE_LEVEL_LOW>;
@@ -266,6 +268,7 @@
 		};
 
 		disp_ovl0: ovl@1400b000 {
+			power-domains = <&spm MT6765_POWER_DOMAIN_MM>;
 			compatible = "mediatek,mt8192-disp-ovl";
 			reg = <0x0 0x1400b000 0x0 0x1000>;
 			clocks = <&mmsys CLK_MM_DISP_OVL0>;
@@ -294,6 +297,7 @@
 		};
 
 		disp_rdma0: rdma@1400d000 {
+			power-domains = <&spm MT6765_POWER_DOMAIN_MM>;
 			compatible = "mediatek,mt8183-disp-rdma";
 			reg = <0x0 0x1400d000 0x0 0x1000>;
 			clocks = <&mmsys CLK_MM_DISP_RDMA0>;
@@ -323,6 +327,7 @@
 		};
 
 		disp_color0: color@1400f000 {
+			power-domains = <&spm MT6765_POWER_DOMAIN_MM>;
 			compatible = "mediatek,mt8173-disp-color";
 			reg = <0x0 0x1400f000 0x0 0x1000>;
 			clocks = <&mmsys CLK_MM_DISP_COLOR0>;
@@ -351,6 +356,7 @@
 		};
 
 		disp_ccorr0: ccorr@14010000 {
+			power-domains = <&spm MT6765_POWER_DOMAIN_MM>;
 			compatible = "mediatek,mt8183-disp-ccorr";
 			reg = <0x0 0x14010000 0x0 0x1000>;
 			clocks = <&mmsys CLK_MM_DISP_CCORR0>;
@@ -379,6 +385,7 @@
 		};
 
 		disp_aal0: aal@14011000 {
+			power-domains = <&spm MT6765_POWER_DOMAIN_MM>;
 			compatible = "mediatek,mt8183-disp-aal";
 			reg = <0x0 0x14011000 0x0 0x1000>;
 			clocks = <&mmsys CLK_MM_DISP_AAL0>;
@@ -407,6 +414,7 @@
 		};
 
 		disp_gamma0: gamma@14012000 {
+			power-domains = <&spm MT6765_POWER_DOMAIN_MM>;
 			compatible = "mediatek,mt8183-disp-gamma";
 			reg = <0x0 0x14012000 0x0 0x1000>;
 			clocks = <&mmsys CLK_MM_DISP_GAMMA0>;
@@ -435,6 +443,7 @@
 		};
 
 		disp_dither0: dither@14013000 {
+			power-domains = <&spm MT6765_POWER_DOMAIN_MM>;
 			compatible = "mediatek,mt8183-disp-dither";
 			reg = <0x0 0x14013000 0x0 0x1000>;
 			clocks = <&mmsys CLK_MM_DISP_DITHER0>;
@@ -463,6 +472,7 @@
 		};
 
 		dsi0: dsi@14014000 {
+			power-domains = <&spm MT6765_POWER_DOMAIN_MM>;
 			compatible = "mediatek,mt8183-dsi";
 			reg = <0x0 0x14014000 0x0 0x1000>;
 			clock-names = "engine", "digital", "hs";
@@ -473,6 +483,31 @@
 			phy-names = "dphy";
 			phys = <&mipi_tx0>;
 			status = "disabled";
+		};
+
+		scpsys: syscon@10006000 {
+			compatible = "mediatek,mt6765-scpsys", "syscon", "simple-mfd";
+			reg = <0x0 0x10006000 0x0 0x1000>;
+
+			spm: power-controller {
+				compatible = "mediatek,mt6765-power-controller";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				#power-domain-cells = <1>;
+
+				power-domain@MT6765_POWER_DOMAIN_MM {
+					reg = <MT6765_POWER_DOMAIN_MM>;
+					clocks = <&topckgen CLK_TOP_MM_SEL>,
+						 <&mmsys CLK_MM_SMI_COMMON>,
+						 <&mmsys CLK_MM_SMI_COMM0>,
+						 <&mmsys CLK_MM_SMI_COMM1>,
+						 <&mmsys CLK_MM_SMI_LARB0>;
+					clock-names = "mm", "mm-0", "mm-1",
+						      "mm-2", "mm-3";
+					#power-domain-cells = <0>;
+					mediatek,infracfg = <&infracfg>;
+				};
+			};
 		};
 
 		pwrap: pwrap@1000d000 {

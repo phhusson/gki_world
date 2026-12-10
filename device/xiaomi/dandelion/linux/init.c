@@ -294,6 +294,13 @@ static void pinmux_to_tty(void)
 	fclose(f);
 }
 
+
+static void drm_to_tty(void)
+{
+	list_to_tty("/dev/dri");
+	list_to_tty("/sys/class/drm");
+}
+
 static void report(void)
 {
 	DIR *d;
@@ -332,6 +339,8 @@ static void handle(const char *line)
 		list_to_tty("/sys/class/udc");
 	} else if (!strcmp(line, "deferred")) {
 		cat_to_tty("/sys/kernel/debug/devices_deferred");
+	} else if (!strcmp(line, "drm")) {
+		drm_to_tty();
 	} else if (!strcmp(line, "i2c")) {
 		list_to_tty("/sys/bus/i2c/devices");
 	} else if (!strcmp(line, "i2cscan")) {

@@ -1,0 +1,59 @@
+diff --git a/drivers/pmdomain/mediatek/mt6765-pm-domains.h b/drivers/pmdomain/mediatek/mt6765-pm-domains.h
+new file mode 100644
+index 000000000..4ab0faf67
+--- /dev/null
++++ b/drivers/pmdomain/mediatek/mt6765-pm-domains.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef __SOC_MEDIATEK_MT6765_PM_DOMAINS_H
++#define __SOC_MEDIATEK_MT6765_PM_DOMAINS_H
++
++#include "mtk-pm-domains.h"
++#include <dt-bindings/power/mt6765-power.h>
++
++/*
++ * MT6765 power domains.  The MM (display) domain is the one needed by the
++ * DRM pipeline; register offsets follow the SPM layout used by MT8183/MT8365.
++ */
++static const struct scpsys_domain_data scpsys_domain_data_mt6765[] = {
++	[MT6765_POWER_DOMAIN_MM] = {
++		.name = "mm",
++		.sta_mask = PWR_STATUS_DISP,
++		.ctl_offs = 0x30c,
++		.pwr_sta_offs = 0x0180,
++		.pwr_sta2nd_offs = 0x0184,
++		.sram_pdn_bits = GENMASK(8, 8),
++		.sram_pdn_ack_bits = GENMASK(12, 12),
++	},
++};
++
++static const struct scpsys_soc_data mt6765_scpsys_data = {
++	.domains_data = scpsys_domain_data_mt6765,
++	.num_domains = ARRAY_SIZE(scpsys_domain_data_mt6765),
++};
++
++#endif /* __SOC_MEDIATEK_MT6765_PM_DOMAINS_H */
+diff --git a/drivers/pmdomain/mediatek/mtk-pm-domains.c b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+index 5b3752043..73ac9a3ac 100644
+--- a/drivers/pmdomain/mediatek/mtk-pm-domains.c
++++ b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+@@ -27,6 +27,7 @@
+ #include "mt8192-pm-domains.h"
+ #include "mt8195-pm-domains.h"
+ #include "mt8365-pm-domains.h"
++#include "mt6765-pm-domains.h"
+ 
+ #define MTK_POLL_DELAY_US		10
+ #define MTK_POLL_TIMEOUT		USEC_PER_SEC
+@@ -930,6 +931,10 @@ static const struct of_device_id scpsys_of_match[] = {
+ 		.compatible = "mediatek,mt8365-power-controller",
+ 		.data = &mt8365_scpsys_data,
+ 	},
++	{
++		.compatible = "mediatek,mt6765-power-controller",
++		.data = &mt6765_scpsys_data,
++	},
+ 	{ }
+ };
+ 
