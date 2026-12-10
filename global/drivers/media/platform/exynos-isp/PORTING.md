@@ -162,26 +162,45 @@ The fixes that got there, all in the vendor tree unless noted:
   (it is shared with the mainline CSIS receiver); use `devm_ioremap()`.
 
 A safety snapshot of the current vendor tree and core changes is in
-`.bootloader/fimc-is2-wip-20261210.tar.gz` (not committed).
+`.bootloader/fimc-is2-wip-20261210b.tar.gz` (not committed).
+
+### Video-node open (same day)
+
+- 7.2's `vb2_core_queue_init()` requires `q->lock`; set
+  `vbq->lock = &video->lock` in the vendor queue init.
+- 7.2 also requires `V4L2_FL_USES_V4L2_FH`.  Embed a `struct v4l2_fh`
+  in `fimc_is_video_ctx`, `v4l2_fh_init/add()` it in `open_vctx()`, and
+  `del/exit()` it in `close_vctx()`.
+- With those, the ISP capture node (`i0c`) opens.  The 3AA leader node
+  (`30s`) also opens, but closing a leader without a started sensor
+  chain blocks in the close path; keep the leader fd open while
+  starting the chain.
+- The stock firmware is on the `vendor` partition (`/dev/sda26`,
+  ext4): `fimc_is_lib.bin` (4.4 MB), `fimc_is_rta.bin` (4.0 MB),
+  `fimc_is_fw_mcu.bin` (33 KB), `setfile_3j1.bin` (3.9 MB).  Mount it
+  read-only and symlink `/system/vendor/firmware` to
+  `/mnt/v/firmware` (plus the setfile path) before opening a node; the
+  driver loads them lazily.
 
 ## Next blockers (in order)
 
-1. **Clocks**: `exynos9820_fimc_is_get_clk()` stops at the first
+1. **Sensor integration**: the S5K3J1 is a standalone mainline subdev;
+   the FIMC-IS stack expects its own sensor module (`samsung,sensor-
+   module-3j1`) and CIS (`samsung,exynos5-fimc-is-cis-3j1`) on its
+   I2C bus.  Port the vendor 3J1 node (GPIOs, pinctrl states, S2MPB02
+   rails) and enable `CAMERA_CIS_3J1_OBJ`, then keep the leader node
+   open through streamon.
+2. **Clocks**: `exynos9820_fimc_is_get_clk()` stops at the first
    missing clock (`GATE_ISPHQ_CMU_ISPHQ`), so no ISP/3AA/VRA clock is
-   enabled.  Add the clock list to the DT node with the mainline
-   `exynos9820` clock macros (the vendor names are only labels) and
-   make the getter continue past missing optional clocks.
-2. **Sensor integration**: the S5K3J1 is a standalone mainline subdev;
-   the FIMC-IS stack expects its own sensor/module subdev and I2C
-   device.  Either port the vendor 3J1 module or adapt the sensor
-   bridge so a stream can bind.
-3. **RTA/MCU firmware stack**: the library region is mapped, but the
-   actual `fimc_is_lib_isp.bin`/RTA/DDK/VRA blobs are not loaded.  The
-   `vendor/mcd` loader now compiles; install the firmware from the
-   stock vendor partition and see whether 3AA/ISP object creation
-   succeeds.
+   enabled.  The mainline `exynos9820` clock driver only models the
+   CMU-level gates, not the IP gates; either add the IP gates or verify
+   the bootloader leaves them on (the earlier ISPPROBE test read the
+   3AA/ISP registers without enabling them).
+3. **RTA/MCU firmware stack**: the library region is mapped but the
+   blobs are only loaded on open/stream; after the sensor chain starts,
+   watch `fimc_is_vender_request_binary` and the RTA object create.
 4. **DMA capture** through the non-secure SMMU (0x17210000) plus a
-   sysfs trigger.
+   sysfs/userspace trigger.
 
-The video nodes and the probe are in place; 1-3 are the functional
-capture work.
+The probe, the video nodes and the video open are in place; 1-4 are
+the functional capture work.
