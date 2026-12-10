@@ -817,6 +817,25 @@ regulator) are now all present, yet the RPM still refuses Vlow -- the last
 gap is the RPM's own Vlow state machine / the DDR rail's retention corner,
 which mainline does not drive.
 
+**RTC wake test.**  The RTC alarm itself is fine: while awake, setting
+`/sys/class/rtc/rtc0/wakealarm` to `+10` raises `pm8xxx_rtc_alarm`
+(IRQ 36, count 0 -> 1) and the device's RTC `power/wakeup` is `enabled`.
+But a `deep` suspend with that alarm does not wake: the console (USB) is
+suspended by the suspend itself, the alarm fires while the AP is
+collapsed, and the device stays down until the 120 s PMIC watchdog resets
+it.  So the RTC cannot wake the power-collapsed AP: without RPM Vlow the
+RPM never monitors the vMPM (pin 62, the SPMI summary), and the alarm has
+no path back to the core.  The earlier "wakes at ~20 s" runs were the USB
+gadget, not the RTC.  Unbinding the USB controller to isolate the RTC is
+not viable either: it is the console, and the suspend entry panics when
+its `ttyGS` disappears.
+
+The bus votes are also no longer re-flushed at suspend: the interconnect
+provider already voted them to 0 at boot, and re-sending the full set
+overflowed the SMD ring (75 requests, 46 failed) and wedged the RPM.
+Skipping `QCOM_SMD_RPM_BUS_MASTER/SLAVE` in the flush gives 21 requests,
+0 failed.
+
 The `s2idle` path remains the supported, reliable suspend state.
 
 ## Build

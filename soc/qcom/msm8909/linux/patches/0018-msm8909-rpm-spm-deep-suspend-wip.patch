@@ -6,8 +6,10 @@ fixes found against the stock kernel: correct vMPM layout/timer/pin,
 SCM terminate-PC with the cpu_resume warm vector, all four SPMs plus
 the system L2 SPM in PC_MODE|SLP_CMD, XO/NoC/DDR sleep votes off, a
 cpu_kill park wait, CPU0 at the retention OPP, the msm8909 RPM
-interconnect provider, and the regulator sleep set.  The AP genuinely
-power-collapses but the RPM still never enters Vlow.  See
+interconnect provider, and the regulator sleep set.  The bus votes are
+not re-flushed at suspend (they overflow the SMD ring); the flush is
+now 21 requests, 0 failed.  The AP genuinely power-collapses but the
+RPM still never enters Vlow, so an RTC alarm cannot wake it.  See
 soc/qcom/msm8909/README.md.
 ---
 diff --git a/arch/arm/mach-qcom/platsmp.c b/arch/arm/mach-qcom/platsmp.c
@@ -289,7 +291,7 @@ index 25ed9f713..f6e0d90c6 100644
  		vreg->enabled_updated = 0;
  		vreg->uv_updated = 0;
 diff --git a/drivers/soc/qcom/smd-rpm.c b/drivers/soc/qcom/smd-rpm.c
-index f2b3e02ab..62f614efa 100644
+index f2b3e02ab..513664127 100644
 --- a/drivers/soc/qcom/smd-rpm.c
 +++ b/drivers/soc/qcom/smd-rpm.c
 @@ -6,14 +6,32 @@
@@ -741,7 +743,7 @@ index f2b3e02ab..62f614efa 100644
  		goto out;
  
  	left = wait_for_completion_timeout(&rpm->ack, RPM_REQUEST_TIMEOUT);
-@@ -139,11 +495,254 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
+@@ -139,11 +495,264 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
  
  out:
  	kfree(pkt);
@@ -827,6 +829,16 @@ index f2b3e02ab..62f614efa 100644
 +
 +	list_for_each_entry(r, &rpm->sleep_reqs, node) {
 +		int err;
++
++		/*
++		 * The interconnect provider already voted every bus
++		 * master/slave to 0 at boot, so re-sending them here just
++		 * overflows the SMD ring (75 requests, ~46 fail) and wedges
++		 * the RPM.  Only re-flush the clock/regulator votes.
++		 */
++		if (r->type == QCOM_SMD_RPM_BUS_MASTER ||
++		    r->type == QCOM_SMD_RPM_BUS_SLAVE)
++			continue;
 +
 +		err = __qcom_rpm_try_send(rpm, QCOM_SMD_RPM_SLEEP_STATE,
 +					  r->type, r->id, r->data, r->len);
@@ -996,7 +1008,7 @@ index f2b3e02ab..62f614efa 100644
  static int qcom_smd_rpm_callback(struct rpmsg_device *rpdev,
  				 void *data,
  				 int count,
-@@ -202,11 +801,21 @@ static int qcom_smd_rpm_probe(struct rpmsg_device *rpdev)
+@@ -202,11 +811,21 @@ static int qcom_smd_rpm_probe(struct rpmsg_device *rpdev)
  
  	mutex_init(&rpm->lock);
  	init_completion(&rpm->ack);
