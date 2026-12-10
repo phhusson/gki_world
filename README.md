@@ -7,14 +7,16 @@ The name is a joke at GKI's expense: GKI wanted a stable kernel with
 out-of-tree drivers. gki_world is the version where the out-of-tree drivers are
 the ones you would actually send upstream.
 
-**Status: early scaffold.** The LTS and latest-release builds and the test
-module work. The first device (Archos 50b Helium, MSM8916) is scaffolded but
-does not boot yet. The development second stage builds for Amlogic G12A,
-MediaTek MT6739 and MediaTek MT6765; the K-Touch i9 is scaffolded, and the
-Redmi 9A (dandelion) boots mainline 6.18 from the second stage with a working
-USB CDC-ACM gadget, eMMC (HS200), the BQ25601 charger and the MT6357 PMIC regulators. The normative design is
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and the hands-on workflow is
-[docs/bringup.md](docs/bringup.md).
+**Status: early, but several targets boot end to end.** The LTS and
+latest-release builds and the test module work. The first device (Archos 50b
+Helium, MSM8916) is scaffolded but does not boot yet. The development second
+stage runs on Amlogic G12A, HiSilicon Kirin 970, MediaTek MT6739/MT6765,
+Qualcomm MSM8909/MSM8998 and Samsung Exynos 9820, with Exynos 2400
+scaffolded. Mainline Linux reaches userspace on the Archos 50f Helium,
+F(x)tec Pro1, Galaxy S10e, K-Touch i9 and Redmi 9A (dandelion). The feature
+matrices in [Support](#support) are the authoritative summary. The normative
+design is [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and the hands-on
+workflow is [docs/bringup.md](docs/bringup.md).
 
 ## Layers
 
@@ -32,6 +34,69 @@ All gki_world code is built as modules (`=m`).
 SoC-scoped userspace (Mesa/OpenGL/Vulkan, video decoders) is not vendored. Each
 SoC layer references a maintainer-owned git tree at an immutable commit, and
 device layers cannot fork it.
+
+## Support
+
+Legend: **Yes** works on hardware, **WIP** present but incomplete, **No** not
+supported, **Untested** scaffolded but not run on hardware, **—** no support at
+all.
+
+### Second stage
+
+The development second stage (`global/harness/2ndstage/`) has board data for
+these SoCs. "Internal storage" means U-Boot can reach the phone's eMMC or UFS;
+"Display" means a console on the panel.
+
+| SoC | Reference board | USB fastboot | Watchdog | Internal storage | Display | Hardware |
+|-----|-----------------|--------------|----------|------------------|---------|----------|
+| Amlogic G12A (S905X2) | G12A dev board | Yes | Yes | No | No | Verified |
+| HiSilicon Kirin 970 (hi3670) | Honor View 10 | Yes | Yes | Yes (UFS) | Yes (simplefb) | Verified |
+| MediaTek MT6739 | K-Touch i9 | Yes | Yes | No | No | Verified |
+| MediaTek MT6765 | Redmi 9A | Yes | Yes | Yes (eMMC) | No | Verified |
+| Qualcomm MSM8909 | Archos 50f Helium | Yes | Yes | Yes (eMMC) | No | Verified |
+| Qualcomm MSM8998 | F(x)tec Pro1 | Yes | Yes (PMIC/AP) | No | Yes (simplefb) | Verified |
+| Samsung Exynos 9820 | Galaxy S10e | Yes | Yes | Yes (UFS) | Yes (simplefb) | Verified |
+| Samsung Exynos 2400 | Galaxy S24 | Untested | Untested | No | No | Scaffolded |
+
+`Yes (eMMC)` on MSM8909 means U-Boot can read and write the eMMC with `mmc`
+commands, but its fastboot flash backend is not enabled. The other storage
+entries also support `fastboot flash` from the second stage.
+
+### Linux
+
+Mainline Linux support by SoC. "Kernel" is the tree the layer is tested
+against and **State** is how far the bring-up goes. "Watchdog" means Linux
+owns the timer; MT6739 and MT6765 keep the second-stage watchdog as the
+recovery path, and Exynos 9820 uses a userspace `/dev/mem` owner rather than a
+mainline driver.
+
+| SoC | Kernel | State | USB | Watchdog | Internal storage | Display | Notes |
+|-----|--------|-------|-----|----------|------------------|---------|-------|
+| Amlogic G12A (S905X2) | — | Config only | No | No | No | No | Second stage only; no Linux board tree |
+| HiSilicon Kirin 970 (hi3670) | — | Config only | No | No | No | No | Berkeley board tree still to be written |
+| MediaTek MT6739 | 6.18.y | Userspace | No | No | Yes (eMMC) | WIP | Stock DTB + overlay; sensors, audio capture, VDEC WIP |
+| MediaTek MT6765 | 6.18.y | Userspace | Yes | No | Yes (eMMC HS200) | Yes | DSI panel, charger/PMIC, audio, I2C |
+| Qualcomm MSM8909 | 6.18-rc6 | Userspace | Yes | Yes | Yes (eMMC) | Yes | MDP3/DSI, WiFi/BT, modem, GNSS, audio |
+| Qualcomm MSM8916 | — | Config only | No | No | No | No | Device still scaffolded |
+| Qualcomm MSM8998 | v7.3.6 | Userspace | Yes | Yes | Yes (UFS) | No | Touch, NFC, QMI; WiFi/audio/camera/DVFS blocked |
+| Samsung Exynos 9820 | v7.2.0 | Userspace | Yes | Yes* | Yes (UFS) | WIP | simpledrm only; panel/DSI blocked; touch, sensors, audio, BT |
+| Samsung Exynos 2400 | — | Config only | No | No | No | No | No Linux bring-up yet |
+
+\* Exynos 9820 has no mainline watchdog driver; `init` reloads `WTCNT` through
+`/dev/mem` while the host heartbeat is alive.
+
+### Smartphones
+
+| Device | SoC | Kernel | State | USB | Watchdog | Internal storage | Display | Notes |
+|--------|-----|--------|-------|-----|----------|------------------|---------|-------|
+| Archos 50b Helium (`ac50bhe`) | MSM8916 | — | None | — | — | — | — | Needs lk2nd first stage; no stock dump or board tree yet |
+| Archos 50f Helium (`ac50fhe`) | MSM8909 | 6.18-rc6 | Userspace | Yes | Yes | Yes (eMMC) | Yes | WiFi/BT, modem, GNSS, audio, sensors |
+| F(x)tec Pro1 (`pro1`) | MSM8998 | v7.3.6 | Userspace | Yes | Yes | Yes (UFS) | No | Touch/NFC/QMI; WiFi/audio/camera/DVFS blocked |
+| Honor View 10 (`berkeley`) | Kirin 970 | — | None | — | — | — | — | Second stage verified; no mainline BKL board tree yet |
+| K-Touch i9 (`i9`) | MT6739 | 6.18.y | Userspace | No | No | Yes (eMMC) | WIP | Stock DTB + overlay; g-sensor/vibrator/ALS, audio capture |
+| Samsung Galaxy S10e (`beyond0lte`) | Exynos 9820 | v7.2.0 | Userspace | Yes | Yes* | Yes (UFS) | WIP | Touch/sensors/audio/BT; simpledrm only, panel and modem missing |
+| Samsung Galaxy S24 (`e1s`) | Exynos 2400 | — | None | — | — | — | — | Scaffolded second stage only |
+| Xiaomi Redmi 9A (`dandelion`) | MT6765 | 6.18.y | Userspace | Yes | No | Yes (eMMC HS200) | Yes | DSI panel, charger/PMIC, audio, I2C |
 
 ## Kernel targets
 
