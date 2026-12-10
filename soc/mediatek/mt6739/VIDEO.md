@@ -124,6 +124,26 @@ This is the MT8173/MT6797 block set in a **different order**: MT6797 puts
 MISC at the base, then VLD `+0x1000`, VLD_TOP `+0x1800`, MC `+0x2000`, ...,
 HEVC_VLD `+0x8000`.
 
+### Probe result (first hardware bring-up)
+
+A read-only probe (power MM+VEN, enable the VDEC/LARB gates, read the
+signatures) confirms the map on the device:
+
+- SPM `PWR_STATUS = 0x300043cc`: MM (bit 3) and VEN (bit 7) are on.
+- `VENC_GCON` status after enabling: `0x1001` (LARB and VDEC gates).
+- `MISC+0x04/0x84/0xA4 = 0`, `MISC+0xC8/0xCC/0x178 = 0xffffffff`: the
+  MT6797 reset signature, so MISC is indeed at `+0x5000`.
+- VLD, VLD_TOP, MC and PP come up at zero.
+
+Two bugs were found and fixed on the way:
+
+- the blind-bring-up early map read a hardcoded `0x5df62000` outside the
+  mapped FDT range and aborted the kernel before `start_kernel`; the debug
+  read is gone;
+- `clk-mt6739-venc` used `mtk_clk_gate_ops_setclr`, but the vendor uses the
+  inverted ops (`setclr_inv`).  With the wrong polarity the gates stayed
+  off and the VDEC registers read zero.
+
 ### The register contract is already recovered
 
 `H265_HAL_ResetHW` writes exactly the same *in-block* offsets as the public
@@ -190,6 +210,8 @@ them. Keep any future blob under the repo `firmware.yaml`/PROVENANCE rules.
   added to the MT6739 SCPSYS data.
 - `clk-mt6739-venc`: `VENC_GCON` gate provider (`mediatek,mt6739-venc-gcon`,
   LARB 0, VENC 4, JPGENC 8, VDEC 12) using the vendor register map
-  (`0x0/0x4/0x8`).
-- VDEC/VENC DT nodes, a mainline decoder driver, SCP/VPU remoteproc and the
-  V4L2 test: not applicable until a register-level decode driver exists.
+  (`0x0/0x4/0x8`) and the vendor's **inverted** gate ops.
+- `mt6739-vdec-probe`: powers MM+VEN, enables the VDEC/LARB gates and reads
+  the block signatures.  Confirmed the layout above on the device.
+- Next: port the MT6797 stateless H.264 driver with this block table, add the
+  VDEC DT node, and test a V4L2 stream.

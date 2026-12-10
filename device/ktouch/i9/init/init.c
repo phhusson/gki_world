@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -54,7 +55,10 @@ int main(void)
 
 	kmsg("gkiw: userspace init reached on MT6739\n");
 
-	/* Keep the golden-state dump and the audio test from being rate limited. */
+	/*
+	 * Bring-up diagnostic: leave a warm reboot after the drivers have
+	 * probed so the in-kernel early console buffer survives in DRAM.
+	 */
 	{
 		int fd = open("/proc/sys/kernel/printk_ratelimit", O_WRONLY);
 
@@ -63,6 +67,11 @@ int main(void)
 			close(fd);
 		}
 	}
+	sleep(6);
+	kmsg("gkiw: warm reboot to keep the early log\n");
+	reboot(RB_AUTOBOOT);
+	for (;;)
+		sleep(3600);
 
 
 

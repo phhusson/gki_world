@@ -249,7 +249,7 @@ index ca04b338c..1993081d7 100644
  	br	x8
  SYM_FUNC_END(__primary_switch)
 diff --git a/arch/arm64/kernel/pi/map_kernel.c b/arch/arm64/kernel/pi/map_kernel.c
-index 659297f87..f8b1978f9 100644
+index 659297f87..12af5214b 100644
 --- a/arch/arm64/kernel/pi/map_kernel.c
 +++ b/arch/arm64/kernel/pi/map_kernel.c
 @@ -20,6 +20,10 @@ extern const u8 __eh_frame_start[], __eh_frame_end[];
@@ -303,7 +303,7 @@ index 659297f87..f8b1978f9 100644
  }
  
  static void noinline __section(".idmap.text") set_ttbr0_for_lpa2(phys_addr_t ttbr)
-@@ -246,14 +257,24 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
+@@ -246,14 +257,23 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
  	int root_level = 4 - CONFIG_PGTABLE_LEVELS;
  	int va_bits = VA_BITS;
  	int chosen;
@@ -314,7 +314,6 @@ index 659297f87..f8b1978f9 100644
 +	GKIW_PI_MARK(8, (u32)(unsigned long)fdt);
 +	fdt_mapped = map_fdt(fdt);
 +	GKIW_PI_MARK(1, 0x31465446);
-+	GKIW_PI_MARK(9, *(volatile unsigned char *)0x5df62000UL);
 +	GKIW_PI_MARK(7, *(volatile unsigned char *)fdt_mapped);
  
  	/* Clear BSS and the initial page tables */
@@ -329,7 +328,7 @@ index 659297f87..f8b1978f9 100644
  
  	if (IS_ENABLED(CONFIG_ARM64_64K_PAGES) && !cpu_has_lva()) {
  		va_bits = VA_BITS_MIN;
-@@ -285,5 +306,7 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
+@@ -285,5 +305,7 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
  		remap_idmap_for_lpa2();
  
  	va_base = KIMAGE_VADDR + kaslr_offset;
@@ -535,7 +534,7 @@ index 000000000..23b462d42
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/clk/mediatek/clk-mt6739-venc.c b/drivers/clk/mediatek/clk-mt6739-venc.c
 new file mode 100644
-index 000000000..e49e80350
+index 000000000..287a4dd5f
 --- /dev/null
 +++ b/drivers/clk/mediatek/clk-mt6739-venc.c
 @@ -0,0 +1,55 @@
@@ -562,7 +561,7 @@ index 000000000..e49e80350
 +
 +#define GATE_VENC(_id, _name, _parent, _shift)				\
 +	GATE_MTK(_id, _name, _parent, &venc_cg_regs, _shift,		\
-+		 &mtk_clk_gate_ops_setclr)
++		 &mtk_clk_gate_ops_setclr_inv)
 +
 +static const struct mtk_gate venc_clks[] = {
 +	GATE_VENC(CLK_VENC_LARB, "venc_larb", "mm_sel", 0),
@@ -2061,67 +2060,45 @@ index 000000000..828e409d2
 +#endif /* __SOC_MEDIATEK_MT6739_MMSYS_H */
 diff --git a/drivers/soc/mediatek/mt6739-vdec-probe.c b/drivers/soc/mediatek/mt6739-vdec-probe.c
 new file mode 100644
-index 000000000..a014d1379
+index 000000000..a89accd41
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6739-vdec-probe.c
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,135 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MediaTek MT6739 VDEC read-only reset probe.
 + *
 + * Bring-up aid for the register-level VDEC: power the VDEC (and MM, its
-+ * hardware parent) power domains, enable the VDEC/LARB gates, read the
-+ * candidate register blocks and log their reset values.  It writes no
-+ * decoder register and starts no decode.
++ * hardware parent) power domains, enable the VDEC/LARB gates, then read the
++ * safe signature registers of the MISC/VLD/VLD_TOP/MC/PP blocks.  It writes
++ * no decoder register and starts no decode.
 + */
 +
 +#include <linux/clk.h>
++#include <linux/delay.h>
 +#include <linux/io.h>
 +#include <linux/module.h>
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
 +#include <linux/pm_runtime.h>
 +
++#define MT6739_SPM_BASE		0x10006000
++#define MT6739_SPM_PWR_STATUS	0x0180
++#define MT6739_SPM_PWR_STATUS2	0x0184
++
 +struct mt6739_vdec_probe {
 +	struct device *dev;
 +	void __iomem *vdec;
 +	void __iomem *gcon;
 +	void __iomem *larb;
++	void __iomem *spm;
 +	struct clk *vdec_clk;
 +	struct clk *larb_clk;
-+};
-+
-+struct vdec_block {
-+	const char *name;
-+	u32 off;
-+};
-+
-+/*
-+ * Candidate block bases inside the 0x17040000 window, from the vendor
-+ * H.264 HAL.  MT6739 orders them differently from MT8173/MT6797, so the
-+ * probe reads the same signature offsets at every candidate and lets the
-+ * reset values identify each block.
-+ */
-+static const struct vdec_block vdec_blocks[] = {
-+	{ "vld",      0x0000 },
-+	{ "vld_top",  0x0800 },
-+	{ "mc",       0x1000 },
-+	{ "avc_vld",  0x2000 },
-+	{ "avc_mv",   0x3000 },
-+	{ "pp",       0x4000 },
-+	{ "misc",     0x5000 },
-+	{ "hevc_vld", 0x8000 },
-+};
-+
-+/* Offsets that identify a block from the vendor reset sequence. */
-+static const u32 signature_offs[] = {
-+	0x04, 0x84, 0xa4, 0xc8, 0xcc, 0xf4, 0x108, 0x178,
 +};
 +
 +static int mt6739_vdec_probe_probe(struct platform_device *pdev)
 +{
 +	struct mt6739_vdec_probe *p;
-+	unsigned int i, j;
 +	int ret;
 +
 +	p = devm_kzalloc(&pdev->dev, sizeof(*p), GFP_KERNEL);
@@ -2138,6 +2115,9 @@ index 000000000..a014d1379
 +	p->larb = devm_platform_ioremap_resource_byname(pdev, "larb");
 +	if (IS_ERR(p->larb))
 +		return PTR_ERR(p->larb);
++	p->spm = devm_ioremap(&pdev->dev, MT6739_SPM_BASE, 0x1000);
++	if (!p->spm)
++		return -ENOMEM;
 +
 +	p->vdec_clk = devm_clk_get(&pdev->dev, "vdec");
 +	if (IS_ERR(p->vdec_clk))
@@ -2148,6 +2128,10 @@ index 000000000..a014d1379
 +		return dev_err_probe(&pdev->dev, PTR_ERR(p->larb_clk),
 +				     "cannot get the LARB clock\n");
 +
++	dev_info(p->dev, "SPM PWR_STATUS=%08x 2ND=%08x (mm bit3, ven bit7)\n",
++		 readl(p->spm + MT6739_SPM_PWR_STATUS),
++		 readl(p->spm + MT6739_SPM_PWR_STATUS2));
++
 +	pm_runtime_enable(&pdev->dev);
 +	ret = pm_runtime_resume_and_get(&pdev->dev);
 +	if (ret) {
@@ -2156,42 +2140,45 @@ index 000000000..a014d1379
 +				     "VDEC domain did not power on\n");
 +	}
 +
++	dev_info(p->dev, "after domain: SPM=%08x/%08x GCON=%08x\n",
++		 readl(p->spm + MT6739_SPM_PWR_STATUS),
++		 readl(p->spm + MT6739_SPM_PWR_STATUS2),
++		 readl(p->gcon + 0x00));
++
 +	ret = clk_prepare_enable(p->vdec_clk);
-+	if (ret)
-+		dev_err(p->dev, "cannot enable the VDEC clock: %d\n", ret);
++	dev_info(p->dev, "vdec clk enable=%d GCON=%08x\n", ret,
++		 readl(p->gcon + 0x00));
 +	ret = clk_prepare_enable(p->larb_clk);
-+	if (ret)
-+		dev_err(p->dev, "cannot enable the LARB clock: %d\n", ret);
++	dev_info(p->dev, "larb clk enable=%d GCON=%08x\n", ret,
++		 readl(p->gcon + 0x00));
 +
-+	dev_info(p->dev, "VDEC probe: vdec %lu Hz, larb %lu Hz\n",
-+		 clk_get_rate(p->vdec_clk), clk_get_rate(p->larb_clk));
++	udelay(1000);
++	dev_info(p->dev, "settled: SPM=%08x/%08x GCON=%08x LARB=%08x\n",
++		 readl(p->spm + MT6739_SPM_PWR_STATUS),
++		 readl(p->spm + MT6739_SPM_PWR_STATUS2),
++		 readl(p->gcon + 0x00), readl(p->larb + 0x00));
 +
-+	dev_info(p->dev, "GCON 00=%08x 04=%08x 08=%08x 10=%08x 14=%08x 18=%08x 1c=%08x\n",
-+		 readl(p->gcon + 0x00), readl(p->gcon + 0x04),
-+		 readl(p->gcon + 0x08), readl(p->gcon + 0x10),
-+		 readl(p->gcon + 0x14), readl(p->gcon + 0x18),
-+		 readl(p->gcon + 0x1c));
-+	dev_info(p->dev, "LARB 00=%08x fc0=%08x\n",
-+		 readl(p->larb + 0x00), readl(p->larb + 0xfc0));
-+
-+	for (i = 0; i < ARRAY_SIZE(vdec_blocks); i++) {
-+		const struct vdec_block *b = &vdec_blocks[i];
-+		char line[256];
-+		int n = 0;
-+
-+		for (j = 0; j < ARRAY_SIZE(signature_offs); j++)
-+			n += scnprintf(line + n, sizeof(line) - n, " %02x=%08x",
-+				       signature_offs[j],
-+				       readl(p->vdec + b->off + signature_offs[j]));
-+		dev_info(p->dev, "VDEC %-8s +0x%04x:%s\n", b->name, b->off, line);
-+	}
++	dev_info(p->dev, "MISC +0x5000: 04=%08x 84=%08x a4=%08x c8=%08x cc=%08x 178=%08x\n",
++		 readl(p->vdec + 0x5000 + 0x04),
++		 readl(p->vdec + 0x5000 + 0x84),
++		 readl(p->vdec + 0x5000 + 0xa4),
++		 readl(p->vdec + 0x5000 + 0xc8),
++		 readl(p->vdec + 0x5000 + 0xcc),
++		 readl(p->vdec + 0x5000 + 0x178));
++	dev_info(p->dev, "VLD +0x0000: f4=%08x 108=%08x\n",
++		 readl(p->vdec + 0x00f4), readl(p->vdec + 0x0108));
++	dev_info(p->dev, "VLD_TOP +0x0800: 00=%08x 68=%08x 100=%08x\n",
++		 readl(p->vdec + 0x0800), readl(p->vdec + 0x0868),
++		 readl(p->vdec + 0x0900));
++	dev_info(p->dev, "MC +0x1000: 208=%08x   PP +0x4000: 40=%08x\n",
++		 readl(p->vdec + 0x1208), readl(p->vdec + 0x4040));
++	dev_info(p->dev, "VDEC probe: done\n");
 +
 +	clk_disable_unprepare(p->larb_clk);
 +	clk_disable_unprepare(p->vdec_clk);
 +	pm_runtime_put_sync(&pdev->dev);
 +	pm_runtime_disable(&pdev->dev);
 +
-+	dev_info(p->dev, "VDEC probe: done\n");
 +	return 0;
 +}
 +
