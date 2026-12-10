@@ -213,28 +213,41 @@ Fixes that got there:
   `core->sensor[]` shared pointers in the FIMC-IS core probe (the
   vendor sensor platform normally does this).
 
+### Mainline-CSIS bridge (same day)
+
+- `exynos-csis` is now built in-tree (`CONFIG_VIDEO_EXYNOS_CSIS`,
+  `drivers/media/platform/exynos/exynos-csis.c`) and exports
+  `exynos_csis_get_subdev()`.  The mainline CSIS probes early
+  (`CSIS version 0x05020000 (v5.2.0)`).
+- The vendor sensor platform (`fimc-is-device-sensor_v2.c`) now uses
+  `pdata->id` (not `pdev->id`), takes the mainline CSIS subdev, skips
+  the vendor CSI probe/open/close and the vendor CAMIF open, and is a
+  normal platform driver so `-EPROBE_DEFER` works.
+- DT: the sensor platform node (`fimc-is-sensor1`, id 1, csi_ch 2)
+  creates `/dev/video102 exynos-fimc-is-ss1` plus the SSVC nodes.
+  `iommus` was removed from the CSIS node (the OTF path does not use
+  the VCDMA/SMMU) and the unused S2MPB02 `vdd*-supply` links were
+  removed from the CIS node (they deferred the CIS until the s2mpb02
+  module loaded).
+- The sensor node opens (`fimc_is_sensor_open():0`).  Runtime resume
+  logs `v4l2_csi_call(s_power) is fail(-515)` because the mainline
+  CSIS has no `s_power`; this is expected and non-fatal.
+
 ## Next blockers (in order)
 
-1. **Vendor sensor platform / CSIS bridge**: the module and CIS are
-   registered, but the vendor `fimc-is-sensor` platform device (which
-   creates the sensor video node and sets `device->subdev_csi`) is
-   still absent.  The mainline CSIS defers and then times out on the
-   sensor subdev dependency.  Either add the stock
-   `fimc_is_sensor@17050000` node and use the vendor CSIS driver, or
-   write a small bridge so the mainline CSIS is the sensor's CSI
-   subdev.
-2. **Stream on**: keep the leader fd open, set the sensor format,
-   `REQBUFS`/`STREAMON`; this is where the RTA/ISP library and the
-   3AA/ISP hardware are first exercised.
-3. **Clocks**: the mainline `exynos9820` clock driver only models the
+1. **Stream on**: a small userspace tool to `S_FMT`/`REQBUFS`/`QBUF`/
+   `STREAMON` the sensor node (`/dev/video102`), then the 3AA/ISP
+   nodes; this exercises the sensor power sequence, the mainline CSIS
+   OTF stream and the first RTA/ISP library load.
+2. **Clocks**: the mainline `exynos9820` clock driver only models the
    CMU-level camera gates, not the IP gates
    (`GATE_IS_ISPHQ_ISPHQ`, `GATE_IS_ISPPRE_3AA0`, …).  Verify the
    bootloader leaves them on (the earlier ISPPROBE test read the
    3AA/ISP registers) or add the IP gates.
-4. **RTA/MCU firmware stack**: after streamon, watch
+3. **RTA/MCU firmware stack**: after streamon, watch
    `fimc_is_vender_request_binary` load `fimc_is_lib.bin`/RTA and the
    3AA/ISP object create.
-5. **DMA capture** through the non-secure SMMU (0x17210000).
+4. **DMA capture** through the non-secure SMMU (0x17210000).
 
-The probe, the video nodes, the video open and the 3J1 module/CIS are
-in place; 1-5 are the functional capture work.
+The probe, the video nodes, the video open, the 3J1 module/CIS and the
+mainline-CSIS bridge are in place; 1-4 are the functional capture work.

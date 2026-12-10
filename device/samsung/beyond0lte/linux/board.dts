@@ -428,10 +428,6 @@
 		reset-gpios = <&gpg2 5 GPIO_ACTIVE_HIGH>;
 		clocks = <&cmu_top CLK_DOUT_CMU_CIS_CLK1>;
 		clock-names = "mclk";
-		vddaf-supply = <&s2mpb02_ldo16>;
-		vdda-supply = <&s2mpb02_ldo13>;
-		vddio-supply = <&s2mpb02_ldo6>;
-		vddd-supply = <&s2mpb02_ldo5>;
 		status = "okay";
 
 		port {
@@ -494,6 +490,24 @@
 		clock-names = "sysmmu";
 		#iommu-cells = <0>;
 		power-domains = <&pd_isppre>;
+		status = "okay";
+	};
+
+	/*
+	 * Vendor sensor platform for the front 3J1.  It uses the mainline
+	 * CSIS subdev (no regs here) and creates the sensor video node.
+	 */
+	fimc_is_sensor1: fimc-is-sensor1 {
+		compatible = "samsung,exynos5-fimc-is-sensor";
+		id = <1>;
+		scenario = <0>;
+		csi_ch = <2>;
+		dma_ch = <2 2 2 2>;
+		vc_ch = <0 1 2 3>;
+		flite_ch = <0x64>;
+		is_bns = <0>;
+		use_ssvc2_internal;
+		use_ssvc3_internal;
 		status = "okay";
 	};
 
@@ -562,7 +576,6 @@
 			 <&cmu_top CLK_DOUT_CMU_CIS_CLK2>;
 		clock-names = "bus", "cis";
 		power-domains = <&pd_isppre>;
-		iommus = <&sysmmu_cam>;
 		samsung,pmu-syscon = <&pmu_system_controller>;
 		samsung,isppre-sysreg = <&sysreg_isppre>;
 		samsung,pmu-iso-offset = <0x730>;
