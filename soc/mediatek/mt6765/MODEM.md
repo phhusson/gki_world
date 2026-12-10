@@ -138,6 +138,30 @@ recovery path.
    - With the RPC/AT channel up, issue `AT+COPS=?` (or the vendor RPC
      equivalent) and parse the operator list into MCC/MNC + name.
 
+## Progress log
+
+- `mdpower` (initramfs) now powers MD1, releases the AP->MD AXI protection
+  (`INFRACFG` 0x2A4/0x2AC masks 0x18/0x40/0x80), enables the
+  `infra-ccif*`/`infra-cldmabclk` gates and initialises the MD PLL.
+  Observed: MD PLL version `0x20160627`, PLL ctrl `0x100010`, CLKSW
+  `0x8201`, MTCMOS `PWR_STATUS` bit0 set.
+- Without releasing the AXI protection every MD-space read returns 0, so
+  that step is mandatory before touching `MD1_PWR_CON`/the PLL.
+- `mdboot` loads the `md1rom` section (22.6 MiB, at 0x8e000000) and the
+  `CHECK_HEADER` modem image (25.3 MiB, +0x1700000), disables the MD WDT and
+  writes `MD_BOOT_VECTOR_EN` (0x20000024).  The MD boot stats then change
+  from `0/0` to `0x54430007/0x53320000`, so the MD boot ROM is executing.
+  The CCIF SRAM is still empty: the AP-side CCCI/CLDMA setup (ring buffers,
+  channel enable, interrupts) is the next missing piece.
+
+## Immediate next steps
+
+1. Determine the exact image layout the MD ROM expects (base vs top of the
+   256 MiB bank, md1rom vs CHECK_HEADER image) by comparing boot stats.
+2. Initialise the AP CCIF: channel enable, SRAM handshake, IRQ 148, and the
+   `md-smem` ring buffers (`ccci_md_clear_smem` + `md_ccif_ring_buf_init`).
+3. Then bring up the CCCI FSM / port layer and issue `AT+COPS=?`.
+
 ## Decision points for the owner
 
 - Is a **from-scratch** CCCI/CLDMA implementation acceptable, or must this be a

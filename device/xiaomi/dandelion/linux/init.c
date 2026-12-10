@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/klog.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -300,6 +301,365 @@ static unsigned int le32(const unsigned char *p)
 	return p[0] | (p[1] << 8) | (p[2] << 16) | ((unsigned int)p[3] << 24);
 }
 
+static volatile unsigned char *phys_map(unsigned long long phys, size_t size)
+{
+	void *p;
+	int fd = open("/dev/mem", O_RDWR);
+
+	if (fd < 0)
+		return NULL;
+	p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)phys);
+	close(fd);
+	return p == MAP_FAILED ? NULL : (volatile unsigned char *)p;
+}
+
+#define MR(p, off) (*(volatile unsigned int *)((volatile unsigned char *)(p) + (off)))
+
+static int md_poll_bit(volatile unsigned char *p, unsigned int off,
+		       unsigned int mask, unsigned int want, int ms)
+{
+	int i;
+
+	for (i = 0; i < ms; i++) {
+		if ((MR(p, off) & mask) == want)
+			return 0;
+		usleep(1000);
+	}
+	return -1;
+}
+
+/*
+ * Stage-1 modem bring-up: power on the MD1 MTCMOS domain, release the
+ * AP<->MD bus protection and initialise the MD PLL.  This mirrors
+ * vendor clk-mt6765-pg.c / md_sys1_platform.c.  Everything is timeout
+ * guarded so a failure leaves the AP alive for the watchdog.
+ */
+static int md_power_on(void)
+{
+	volatile unsigned char *spm = phys_map(0x10006000, 0x1000);
+	volatile unsigned char *infra = phys_map(0x10001000, 0x1000);
+	volatile unsigned char *top = phys_map(0x10000000, 0x100);
+	volatile unsigned char *apmix = phys_map(0x1000c000, 0x100);
+	volatile unsigned char *pll = phys_map(0x20140000, 0x1000);
+	volatile unsigned char *clksw = phys_map(0x20150000, 0x1000);
+	volatile unsigned char *stats = phys_map(0x1020e000, 0x1000);
+	volatile unsigned char *mdreg = phys_map(0x20000000, 0x1000);
+	volatile unsigned char *rgu = phys_map(0x200f0000, 0x1000);
+	unsigned int v;
+	int i;
+
+	if (!spm || !infra || !top || !apmix || !pll || !clksw || !mdreg || !rgu) {
+		tty_puts("mdpower: mmap failed\r\n");
+		return -1;
+	}
+
+	tty_printf("mdpower: before status=%#x/%#x pwrcon=%#x\r\n",
+		   MR(spm, 0x180), MR(spm, 0x184), MR(spm, 0x320));
+
+	/* Release the AP->MD AXI bus protection (MD1_sys_prepare_op). */
+	MR(infra, 0x2a4) = 0x18u;	/* clear PROTECTEN step2_0 */
+	MR(infra, 0x2ac) = 0x40u;	/* clear PROTECTEN_1 step2_1 */
+	MR(infra, 0x2a4) = 0x80u;	/* clear PROTECTEN step1_0 */
+	tty_printf("mdpower: bus prot sta=%#x/%#x\r\n",
+		   MR(infra, 0x228), MR(infra, 0x258));
+
+	/* MD1 MTCMOS power-on sequence (clk-mt6765-pg.c). */
+	v = MR(spm, 0x320);
+	MR(spm, 0x320) = v & ~0x1u;		/* RST_B = 0 */
+	MR(spm, 0x320) = MR(spm, 0x320) | 0x4u | 0x8u;	/* ON, ON_2ND */
+	if (md_poll_bit(spm, 0x180, 0x1, 0x1, 1000) ||
+	    md_poll_bit(spm, 0x184, 0x1, 0x1, 1000)) {
+		tty_printf("mdpower: MTCMOS ack timeout status=%#x/%#x\r\n",
+			   MR(spm, 0x180), MR(spm, 0x184));
+		return -1;
+	}
+	MR(spm, 0x320) = MR(spm, 0x320) & ~(1u << 8);	/* SRAM_PDN = 0 */
+	MR(spm, 0x394) = MR(spm, 0x394) | 0x1u;		/* MD_SRAM_ISO_CON */
+	MR(spm, 0x320) = MR(spm, 0x320) & ~0x2u;	/* ISO = 0 */
+	MR(spm, 0x320) = MR(spm, 0x320) & ~0x10u;	/* CLK_DIS = 0 */
+	MR(spm, 0x320) = MR(spm, 0x320) | 0x1u;	/* RST_B = 1 */
+	MR(spm, 0x398) = MR(spm, 0x398) & ~0x1u;	/* MD_EXTRA_PWR_CON */
+	tty_printf("mdpower: MTCMOS on status=%#x/%#x pwrcon=%#x\r\n",
+		   MR(spm, 0x180), MR(spm, 0x184), MR(spm, 0x320));
+
+	/* Enable the infra CCIF/CLDMA clock gates (stock has them on). */
+	MR(infra, 0x88) = (1u << 12) | (1u << 13) | (1u << 23) | (1u << 26);
+	MR(infra, 0xa4) = (1u << 3);
+	MR(infra, 0xc0) = (1u << 8) | (1u << 17) | (1u << 18) |
+			 (1u << 19) | (1u << 20) | (1u << 21);
+	tty_printf("mdpower: gates sta=%#x/%#x/%#x\r\n",
+		   MR(infra, 0x94), MR(infra, 0xac), MR(infra, 0xc8));
+
+	/* topclkgen: clear md1 clock mux bits 8/9. */
+	v = MR(top, 0) & ~((1u << 8) | (1u << 9));
+	MR(top, 0) = v;
+	tty_printf("mdpower: topclkgen0=%#x\r\n", MR(top, 0));
+
+	/* AP<->MD bus protection. */
+	MR(infra, 0x370) = MR(infra, 0x370) & ~0x1u;
+	MR(infra, 0x2a8) = 1u << 6;
+	if (md_poll_bit(infra, 0x258, 1u << 6, 1u << 6, 1000))
+		tty_printf("mdpower: md2peri prot ack timeout en=%#x rdy=%#x\r\n",
+			   MR(infra, 0x250), MR(infra, 0x258));
+	MR(infra, 0xf0c) = (MR(infra, 0xf0c) & ~0xffu) | 0x21u;
+	tty_printf("mdpower: infra prot en=%#x rdy=%#x srcclkena=%#x dummy=%#x\r\n",
+		   MR(infra, 0x250), MR(infra, 0x258), MR(infra, 0xf0c),
+		   MR(infra, 0x370));
+	tty_printf("mdpower: mdreg boot=%#x gcon0=%#x rgu=%#x pll0=%#x\r\n",
+		   MR(mdreg, 0x24), MR(mdreg, 0x450), MR(rgu, 0x100), MR(pll, 0));
+
+	/* MD PLL init (md_sys1_platform.c md1_pll_init). */
+	for (i = 0; i < 200; i++) {
+		v = MR(pll, 0);
+		if (v)
+			break;
+		usleep(20000);
+	}
+	tty_printf("mdpower: pll ver=%#x (waited %d)\r\n", MR(pll, 0), i);
+	if (!MR(pll, 0)) {
+		tty_printf("mdpower: PLL did not come out of reset; abort\r\n");
+		return -1;
+	}
+
+	MR(apmix, 0) = MR(apmix, 0) | 0x2u;
+	usleep(100);
+	MR(pll, 0x4) = 0x02020E88;
+	MR(pll, 0x60) = 0x801713B1;
+	MR(pll, 0x58) = 0x80171400;
+	MR(pll, 0x50) = 0x80229E00;
+	MR(pll, 0x48) = 0x80204E00;
+	MR(pll, 0x40) = 0x80213C00;
+	for (i = 0; i < 2000 && ((MR(pll, 0xC00) >> 14) & 1); i++)
+		usleep(10);
+	MR(pll, 0x64) = MR(pll, 0x64) & ~0x80u;
+	MR(pll, 0x104) = 0x04C43100;
+	MR(pll, 0x10) = 0x00100010;
+	for (i = 0; i < 500; i++) {
+		if (MR(pll, 0x10) == 0x00100010)
+			break;
+		usleep(20000);
+	}
+	tty_printf("mdpower: pll ctrl=%#x (i=%d)\r\n", MR(pll, 0x10), i);
+	for (i = 0; i < 500; i++) {
+		if ((MR(clksw, 0x84) & 0x8000u) == 0x8000u)
+			break;
+		usleep(20000);
+	}
+	tty_printf("mdpower: clksw84=%#x (i=%d)\r\n", MR(clksw, 0x84), i);
+
+	MR(clksw, 0x24) = MR(clksw, 0x24) | 0x3u;
+	MR(clksw, 0x24) = MR(clksw, 0x24) | 0x58103FCu;
+	MR(clksw, 0x28) = MR(clksw, 0x28) | 0x10u;
+	MR(clksw, 0x20) = 0x1u;
+	MR(pll, 0x314) = 0xFFFFu;
+	MR(pll, 0x318) = 0xFFFFu;
+	MR(pll, 0xF00) = 0x62930000u;
+
+	if (stats)
+		tty_printf("mdpower: boot stats %#x %#x\r\n",
+			   MR(stats, 0x300), MR(stats, 0x304));
+	tty_printf("mdpower: done status=%#x/%#x pll=%#x\r\n",
+		   MR(spm, 0x180), MR(spm, 0x184), MR(pll, 0xF00));
+	return 0;
+}
+
+static void mdpower_to_tty(void)
+{
+	md_power_on();
+}
+
+static int md_load_region(int fd, unsigned long long phys,
+			  unsigned long long src, unsigned long long len)
+{
+	static unsigned char buf[1 << 20];
+	volatile unsigned char *p = phys_map(phys, len);
+	unsigned long long off;
+
+	if (!p) {
+		tty_printf("mdboot: map %#llx (%#llx) failed\r\n", phys, len);
+		return -1;
+	}
+	for (off = 0; off < len; off += sizeof(buf)) {
+		size_t want = sizeof(buf);
+		ssize_t n;
+
+		if (want > len - off)
+			want = len - off;
+		n = pread(fd, buf, want, src + off);
+		if (n <= 0) {
+			tty_printf("mdboot: pread %#llx failed %d\r\n",
+				   src + off, (int)n);
+			return -1;
+		}
+		memcpy((void *)((volatile unsigned char *)p + off), buf, n);
+	}
+	munmap((void *)p, len);
+	return 0;
+}
+
+static void mdboot_to_tty(void)
+{
+	static unsigned char hdr[0x200];
+	volatile unsigned char *mdreg, *stats, *ccif;
+	unsigned int dsize, hsz, mdsize, dsp_off, dsp_size;
+	unsigned long long rom_src, rom_len, md_src, md_off = 0x1700000ull;
+	unsigned int last = 0xffffffff;
+	int fd, i;
+
+	if (md_power_on()) {
+		tty_puts("mdboot: power-on failed\r\n");
+		return;
+	}
+
+	mdreg = phys_map(0x20000000, 0x1000);
+	stats = phys_map(0x1020e000, 0x1000);
+	ccif = phys_map(0x10209000, 0x1000);
+	fd = open("/dev/mmcblk0p22", O_RDONLY);
+	if (!mdreg || !stats || !ccif || fd < 0) {
+		tty_puts("mdboot: map/open failed\r\n");
+		return;
+	}
+
+	if (pread(fd, hdr, sizeof(hdr), 4) != (ssize_t)sizeof(hdr)) {
+		tty_puts("mdboot: no section header\r\n");
+		return;
+	}
+	dsize = le32(hdr + 0);
+	hsz = le32(hdr + 48);
+	rom_src = 4 + hsz;
+	rom_len = dsize - rom_src;
+	tty_printf("mdboot: rom src=%#llx len=%#llx dsize=%#x hdr=%u\r\n",
+		   rom_src, rom_len, dsize, hsz);
+	if (rom_len > 0x2000000ull) {
+		tty_puts("mdboot: rom size looks wrong\r\n");
+		return;
+	}
+
+	/* Disable the MD watchdog before releasing it. */
+	MR((phys_map(0x200f0000, 0x1000)), 0x100) = 0x55000030u;
+
+	if (md_load_region(fd, 0x8e000000ull, rom_src, rom_len))
+		return;
+
+	/* CHECK_HEADER image starts at the end of the md1rom section. */
+	if (pread(fd, hdr, sizeof(hdr), dsize) != (ssize_t)sizeof(hdr)) {
+		tty_puts("mdboot: no check header\r\n");
+		return;
+	}
+	mdsize = le32(hdr + 176);
+	dsp_off = le32(hdr + 184);
+	dsp_size = le32(hdr + 188);
+	md_src = (unsigned long long)dsize + 0x200;
+	tty_printf("mdboot: md src=%#llx len=%u dsp=%#x/%#x -> +%#llx\r\n",
+		   md_src, mdsize, dsp_off, dsp_size, md_off);
+	if (mdsize == 0 || mdsize > 0x4000000) {
+		tty_puts("mdboot: md size looks wrong\r\n");
+		return;
+	}
+	if (md_load_region(fd, 0x8e000000ull + md_off, md_src, mdsize))
+		return;
+	close(fd);
+
+	tty_printf("mdboot: releasing boot vector (before %#x)\r\n",
+		   MR(mdreg, 0x24));
+	MR(mdreg, 0x24) = 1u;
+
+	for (i = 0; i < 40; i++) {
+		unsigned int s0 = MR(stats, 0x300), s1 = MR(stats, 0x304);
+		unsigned int c0 = MR(ccif, 0x100), c1 = MR(ccif, 0x104);
+
+		if (s0 != last) {
+			tty_printf("mdboot: stats %#x %#x ccif %#x %#x\r\n",
+				   s0, s1, c0, c1);
+			last = s0;
+		}
+		usleep(100000);
+	}
+	tty_printf("mdboot: final stats %#x %#x ccif %#x %#x\r\n",
+		   MR(stats, 0x300), MR(stats, 0x304),
+		   MR(ccif, 0x100), MR(ccif, 0x104));
+}
+
+static void md_dump(const char *name, unsigned long long phys, size_t size,
+		    const unsigned int *offs, int n)
+{
+	volatile unsigned char *p;
+	int fd, i;
+
+	fd = open("/dev/mem", O_RDONLY);
+	if (fd < 0) {
+		tty_printf("%s: open /dev/mem: %d\r\n", name, errno);
+		return;
+	}
+	p = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, (off_t)phys);
+	if (p == MAP_FAILED) {
+		tty_printf("%s: mmap %#llx: %d\r\n", name, phys, errno);
+		close(fd);
+		return;
+	}
+	tty_printf("%s@%#llx:", name, phys);
+	for (i = 0; i < n; i++)
+		tty_printf(" %03x=%08x", offs[i],
+			   *(volatile unsigned int *)(p + offs[i]));
+	tty_printf("\r\n");
+	munmap((void *)p, size);
+	close(fd);
+}
+
+static void md_words(const char *name, unsigned long long phys, size_t size,
+		     unsigned int start, int words)
+{
+	volatile unsigned char *p;
+	int fd, i;
+
+	fd = open("/dev/mem", O_RDONLY);
+	if (fd < 0) {
+		tty_printf("%s: open /dev/mem: %d\r\n", name, errno);
+		return;
+	}
+	p = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, (off_t)phys);
+	if (p == MAP_FAILED) {
+		tty_printf("%s: mmap %#llx: %d\r\n", name, phys, errno);
+		close(fd);
+		return;
+	}
+	tty_printf("%s@%#llx+%#x:", name, phys, start);
+	for (i = 0; i < words; i++)
+		tty_printf(" %08x",
+			   *(volatile unsigned int *)(p + start + i * 4));
+	tty_printf("\r\n");
+	munmap((void *)p, size);
+	close(fd);
+}
+
+static void mdstate_to_tty(void)
+{
+	static const unsigned int spm_offs[] = {
+		0x180, 0x184, 0x30c, 0x320, 0x394, 0x398,
+	};
+	static const unsigned int ccif_offs[] = {
+		0x000, 0x004, 0x008, 0x00c, 0x010, 0x014,
+	};
+	static const unsigned int cldma_offs[] = {
+		0x000, 0x014, 0x028, 0x030, 0x040, 0x400, 0x414, 0x418,
+	};
+
+	md_dump("spm", 0x10006000, 0x1000, spm_offs,
+		sizeof(spm_offs) / sizeof(spm_offs[0]));
+	md_dump("ccif_ap", 0x10209000, 0x1000, ccif_offs,
+		sizeof(ccif_offs) / sizeof(ccif_offs[0]));
+	md_dump("ccif_md", 0x1020a000, 0x1000, ccif_offs,
+		sizeof(ccif_offs) / sizeof(ccif_offs[0]));
+	md_words("ccif_ap.sram", 0x10209000, 0x1000, 0x100, 16);
+	md_words("ccif_md.sram", 0x1020a000, 0x1000, 0x100, 16);
+	md_dump("cldma_ao", 0x10014000, 0x1000, cldma_offs,
+		sizeof(cldma_offs) / sizeof(cldma_offs[0]));
+	md_dump("cldma_pdn", 0x1021b000, 0x1000, cldma_offs,
+		sizeof(cldma_offs) / sizeof(cldma_offs[0]));
+	md_words("md_smem", 0x78000000, 0x1000, 0x000, 24);
+	md_words("ccci", 0x7c000000, 0x1000, 0x000, 16);
+}
+
 /*
  * Decode the CHECK_HEADER records in the modem image partition
  * (/dev/mmcblk0p22, "md1img").  The vendor ccci_util loader walks the same
@@ -320,6 +680,47 @@ static void mdimg_to_tty(void)
 		return;
 	}
 
+	/* MediaTek md1img container: [magic 0x58881688][header][data][pad]... */
+	{
+		unsigned char hb[0x200];
+		unsigned long long off = 0;
+		int n;
+
+		for (n = 0; n < 32; n++) {
+			unsigned int m, dsize, maddr, mode, hsz, ver, itype, lend, align;
+			char name[33];
+
+			if (pread(fd, hb, 4, off) != 4 || le32(hb) != 0x58881688)
+				break;
+			if (pread(fd, hb, sizeof(hb), off + 4) != (ssize_t)sizeof(hb))
+				break;
+			dsize = le32(hb + 0);
+			memcpy(name, hb + 4, 32);
+			name[32] = '\0';
+			maddr = le32(hb + 36);
+			mode = le32(hb + 40);
+			hsz = le32(hb + 48);
+			ver = le32(hb + 52);
+			itype = le32(hb + 56);
+			lend = le32(hb + 60);
+			align = le32(hb + 64);
+			m = le32(hb + 44);
+			tty_printf("sec @%#llx %-16s dsize=%#x maddr=%#x mode=%#x hdr=%u v=%u type=%u align=%#x end=%u ext=%#x\r\n",
+				   off, name, dsize, maddr, mode, hsz, ver, itype,
+				   align, lend, m);
+			if (hsz < 0x50 || hsz > 0x1000)
+				break;
+			off += 4 + hsz + dsize;
+			if (align) {
+				unsigned int pad = (align - (dsize % align)) % align;
+
+				off += pad;
+			}
+			if (lend)
+				break;
+		}
+	}
+
 	for (;;) {
 		ssize_t n = pread(fd, buf, sizeof(buf), pos);
 
@@ -335,7 +736,7 @@ static void mdimg_to_tty(void)
 			plat[16] = '\0';
 			memcpy(ver, h + 104, 32);
 			ver[32] = '\0';
-			tty_printf("mdimg @0x%llx: verno=%u type=%u plat=%s mem=%u img=%u ver=%s\r\n",
+			tty_printf("chk @0x%llx: verno=%u type=%u plat=%s mem=%u img=%u ver=%s\r\n",
 				   (unsigned long long)(pos + i), le32(h + 12),
 				   le32(h + 20), plat, le32(h + 172),
 				   le32(h + 176), ver);
@@ -346,7 +747,61 @@ static void mdimg_to_tty(void)
 		pos += n - 11;
 	}
 	close(fd);
-	tty_printf("mdimg headers: %d\r\n", found);
+	tty_printf("mdimg check headers: %d\r\n", found);
+}
+
+static void regs_to_tty(void)
+{
+	static const char *const base = "/sys/class/regulator";
+	DIR *d = opendir(base);
+	struct dirent *de;
+
+	if (!d) {
+		tty_printf("%s: %d\r\n", base, errno);
+		return;
+	}
+	while ((de = readdir(d))) {
+		char path[160], name[64] = "?", mv[32] = "?", st[16] = "?";
+		int fd, n;
+
+		if (de->d_name[0] == '.')
+			continue;
+		snprintf(path, sizeof(path), "%s/%s/name", base, de->d_name);
+		fd = open(path, O_RDONLY);
+		if (fd >= 0) {
+			n = read(fd, name, sizeof(name) - 1);
+			if (n > 0) {
+				name[n] = '\0';
+				if (name[n - 1] == '\n')
+					name[n - 1] = '\0';
+			}
+			close(fd);
+		}
+		snprintf(path, sizeof(path), "%s/%s/microvolts", base, de->d_name);
+		fd = open(path, O_RDONLY);
+		if (fd >= 0) {
+			n = read(fd, mv, sizeof(mv) - 1);
+			if (n > 0) {
+				mv[n] = '\0';
+				if (mv[n - 1] == '\n')
+					mv[n - 1] = '\0';
+			}
+			close(fd);
+		}
+		snprintf(path, sizeof(path), "%s/%s/state", base, de->d_name);
+		fd = open(path, O_RDONLY);
+		if (fd >= 0) {
+			n = read(fd, st, sizeof(st) - 1);
+			if (n > 0) {
+				st[n] = '\0';
+				if (st[n - 1] == '\n')
+					st[n - 1] = '\0';
+			}
+			close(fd);
+		}
+		tty_printf("  %-20s %-10s %s\r\n", name, mv, st);
+	}
+	closedir(d);
 }
 
 static void drm_to_tty(void)
@@ -388,7 +843,7 @@ static void report(void)
 static void handle(const char *line)
 {
 	if (!strcmp(line, "help")) {
-		tty_puts("commands: help uname ls udc deferred i2c i2cscan power reg batt sound irq clk pstore dmesg sndlist rec probe mdimg reset\r\n");
+		tty_puts("commands: help uname ls udc deferred i2c i2cscan power reg batt sound irq clk pstore dmesg sndlist rec probe regs mdpower mdboot mdstate mdimg reset\r\n");
 	} else if (!strcmp(line, "uname")) {
 		cat_to_tty("/proc/version");
 	} else if (!strcmp(line, "ls")) {
@@ -455,6 +910,14 @@ static void handle(const char *line)
 				 props[i]);
 			cat_to_tty(path);
 		}
+	} else if (!strcmp(line, "regs")) {
+		regs_to_tty();
+	} else if (!strcmp(line, "mdboot")) {
+		mdboot_to_tty();
+	} else if (!strcmp(line, "mdpower")) {
+		mdpower_to_tty();
+	} else if (!strcmp(line, "mdstate")) {
+		mdstate_to_tty();
 	} else if (!strcmp(line, "mdimg")) {
 		mdimg_to_tty();
 	} else if (!strcmp(line, "reset")) {
