@@ -17,8 +17,11 @@ secondstage, with a working CDC-ACM gadget on the MUSB controller and the
 T-PHY v1.  The GIC/sysirq hierarchy, MUSB peripheral session handling and
 the fastboot download-buffer cache maintenance are fixed.  The mainline
 topckgen/infracfg/apmixedsys and pinctrl drivers are enabled; eMMC (MSDC0)
-comes up at HS200 with `/dev/mmcblk0` and the stock partition table.  HS400
-DS tuning, a real UART console and the PMIC/charger remain.
+comes up at HS200 with `/dev/mmcblk0` and the stock partition table.  I2C5
+and the BQ25601 charger register `bq256xx-charger`/`bq256xx-battery`
+(status Full/online), and the MT6357 PMIC regulators probe through the
+pwrap.  HS400 DS tuning, a real UART console, PMIC RTC/keys IRQs and clean
+battery telemetry remain.
 
 ## Hardware inventory
 

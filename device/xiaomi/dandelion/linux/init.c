@@ -119,7 +119,7 @@ static void report(void)
 static void handle(const char *line)
 {
 	if (!strcmp(line, "help")) {
-		tty_puts("commands: help uname ls udc deferred reset\r\n");
+		tty_puts("commands: help uname ls udc deferred i2c power reg batt reset\r\n");
 	} else if (!strcmp(line, "uname")) {
 		cat_to_tty("/proc/version");
 	} else if (!strcmp(line, "ls")) {
@@ -128,6 +128,19 @@ static void handle(const char *line)
 		list_to_tty("/sys/class/udc");
 	} else if (!strcmp(line, "deferred")) {
 		cat_to_tty("/sys/kernel/debug/devices_deferred");
+	} else if (!strcmp(line, "i2c")) {
+		list_to_tty("/sys/bus/i2c/devices");
+	} else if (!strcmp(line, "power")) {
+		list_to_tty("/sys/class/power_supply");
+	} else if (!strcmp(line, "reg")) {
+		list_to_tty("/sys/class/regulator");
+	} else if (!strcmp(line, "batt")) {
+		cat_to_tty("/sys/class/power_supply/bq256xx-charger/status");
+		cat_to_tty("/sys/class/power_supply/bq256xx-charger/online");
+		cat_to_tty("/sys/class/power_supply/bq256xx-charger/voltage_now");
+		cat_to_tty("/sys/class/power_supply/bq256xx-charger/current_now");
+		cat_to_tty("/sys/bus/iio/devices/iio:device0/in_voltage0_raw");
+		cat_to_tty("/sys/bus/iio/devices/iio:device0/in_voltage0_scale");
 	} else if (!strcmp(line, "reset")) {
 		tty_puts("resetting...\r\n");
 		sync();

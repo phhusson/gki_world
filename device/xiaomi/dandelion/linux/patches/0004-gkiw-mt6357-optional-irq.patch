@@ -1,0 +1,45 @@
+--- a/drivers/mfd/mt6397-core.c
++++ b/drivers/mfd/mt6397-core.c
+@@ -172,9 +172,6 @@
+ 		.resources = mt6357_rtc_resources,
+ 		.of_compatible = "mediatek,mt6357-rtc",
+ 	}, {
+-		.name = "mt6357-sound",
+-		.of_compatible = "mediatek,mt6357-sound"
+-	}, {
+ 		.name = "mt6357-keys",
+ 		.num_resources = ARRAY_SIZE(mt6357_keys_resources),
+ 		.resources = mt6357_keys_resources,
+@@ -378,19 +375,24 @@
+ 
+ 	platform_set_drvdata(pdev, pmic);
+ 
+-	pmic->irq = platform_get_irq(pdev, 0);
+-	if (pmic->irq <= 0)
+-		return pmic->irq;
+-
+-	ret = pmic_core->irq_init(pmic);
+-	if (ret)
+-		return ret;
++	pmic->irq = platform_get_irq_optional(pdev, 0);
++	if (pmic->irq > 0) {
++		ret = pmic_core->irq_init(pmic);
++		if (ret)
++			return ret;
++	}
+ 
++	/*
++	 * gkiw: the MT6357 IRQ line is owned by the pwrap on this board.
++	 * The regulator/auxadc children work without the PMIC IRQ domain,
++	 * so do not fail the whole MFD when the child has no IRQ.
++	 */
+ 	ret = devm_mfd_add_devices(&pdev->dev, PLATFORM_DEVID_NONE,
+ 				   pmic_core->cells, pmic_core->cell_size,
+ 				   NULL, 0, pmic->irq_domain);
+ 	if (ret) {
+-		irq_domain_remove(pmic->irq_domain);
++		if (pmic->irq_domain)
++			irq_domain_remove(pmic->irq_domain);
+ 		dev_err(&pdev->dev, "failed to add child devices: %d\n", ret);
+ 	}
+ 

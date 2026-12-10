@@ -185,6 +185,17 @@
 			reg = <0x0 0x10200a80 0x0 0x50>;
 		};
 
+		pwrap: pwrap@1000d000 {
+			compatible = "mediatek,mt6765-pwrap";
+			reg = <0x0 0x1000d000 0x0 0x1000>;
+			reg-names = "pwrap";
+			interrupts = <GIC_SPI 179 IRQ_TYPE_LEVEL_HIGH>;
+			/* The pwrap gate is left on by LK; keep a valid clock
+			 * so the driver's clk_bulk_get_all() succeeds. */
+			clocks = <&clk26m>;
+			clock-names = "spi";
+		};
+
 		apmixedsys: clock-controller@1000c000 {
 			compatible = "mediatek,mt6765-apmixedsys", "syscon";
 			reg = <0x0 0x1000c000 0x0 0x1000>;
@@ -222,6 +233,20 @@
 			interrupt-controller;
 			#interrupt-cells = <2>;
 			pins-are-numbered;
+		};
+
+		i2c5: i2c@11016000 {
+			compatible = "mediatek,mt6765-i2c", "mediatek,mt8168-i2c";
+			reg = <0x0 0x11016000 0x0 0xa0>,
+			      <0x0 0x11000580 0x0 0x80>;
+			interrupts = <GIC_SPI 130 IRQ_TYPE_LEVEL_LOW>;
+			clock-div = <5>;
+			clocks = <&infracfg CLK_IFR_I2C5>,
+				 <&infracfg CLK_IFR_AP_DMA>;
+			clock-names = "main", "dma";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
 		};
 
 		uart0: serial@11002000 {
