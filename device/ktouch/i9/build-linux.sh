@@ -85,8 +85,10 @@ mkdir -p "$TMP/root/bin"
 	"$ROOT/global/harness/linux/gkiw-amixer.c"
 "$CC" -static -O2 -o "$TMP/root/gkiw-memdump" \
 	"$ROOT/global/harness/linux/gkiw-memdump.c"
-(cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
-	> "$TMP/initramfs.cpio.gz"
+"$CC" -static -O2 -o "$TMP/root/gkiw-v4l2h264" \
+	"$ROOT/global/harness/linux/gkiw-v4l2h264.c"
+(cd "$TMP/root" && printf './init\n./gkiw-v4l2h264\n' | cpio -o -H newc 2>/dev/null) \
+	> "$TMP/initramfs.cpio"
 
 if [ -z "$DTB" ]; then
 	DTB=$KERNEL/arch/arm64/boot/dts/mediatek/mt6739-ktouch-i9.dtb
@@ -123,7 +125,7 @@ fi
 mkdir -p "$OUT"
 mkbootimg \
 	--kernel "$KERNEL/arch/arm64/boot/Image" \
-	--ramdisk "$TMP/initramfs.cpio.gz" \
+	--ramdisk "$TMP/initramfs.cpio" \
 	--second "$DTB" \
 	--base 0x40000000 \
 	--kernel_offset 0x08000000 \

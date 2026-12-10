@@ -67,6 +67,14 @@ int main(void)
 			close(fd);
 		}
 	}
+	{
+		char *v4l2[] = { "/gkiw-v4l2h264", NULL };
+
+		kmsg("gkiw: vdec test start\n");
+		run("/gkiw-v4l2h264", v4l2);
+		kmsg("gkiw: vdec test done\n");
+	}
+
 	sleep(6);
 	kmsg("gkiw: warm reboot to keep the early log\n");
 	reboot(RB_AUTOBOOT);

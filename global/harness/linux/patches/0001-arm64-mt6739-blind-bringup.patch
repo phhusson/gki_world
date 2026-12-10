@@ -1804,10 +1804,10 @@ index 000000000..fc388ffa9
 +		 mt6739-vdec-vp9.o
 diff --git a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c
 new file mode 100644
-index 000000000..be0a7081b
+index 000000000..fe74cdce2
 --- /dev/null
 +++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c
-@@ -0,0 +1,852 @@
+@@ -0,0 +1,862 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MT6739 video decoder (VDEC), V4L2 stateless prototype.
@@ -2319,6 +2319,7 @@ index 000000000..be0a7081b
 +
 +	if (!ctx)
 +		return;
++	dev_info(vdev->dev, "VDEC job done state %d\n", state);
 +	vdev->running = NULL;
 +	clk_disable_unprepare(vdev->larb_clk);
 +	clk_disable_unprepare(vdev->vdec_clk);
@@ -2377,6 +2378,12 @@ index 000000000..be0a7081b
 +		goto err_vdec;
 +	/* The domain power-up resets LARB1 to translated ports. */
 +	writel(0, vdev->larb + MVDEC_LARB_MMU_EN);
++	/* Bring-up: open the mmsys SMI-common gate (0x14000104 bit 0). */
++	writel(BIT(0), vdev->mmsys + 0x104);
++	dev_info(vdev->dev, "mmsys 00=%08x 100=%08x 104=%08x 108=%08x larb %08x fc0=%08x\n",
++		 readl(vdev->mmsys), readl(vdev->mmsys + 0x100),
++		 readl(vdev->mmsys + 0x104), readl(vdev->mmsys + 0x108),
++		 readl(vdev->larb), readl(vdev->larb + MVDEC_LARB_MMU_EN));
 +
 +	vdev->running = ctx;
 +	if (vp9)
@@ -2387,7 +2394,7 @@ index 000000000..be0a7081b
 +		ret = mvdec_hevc_run(ctx, src, dst, &run);
 +	v4l2_ctrl_request_complete(src->vb2_buf.req_obj.req, &ctx->hdl);
 +	if (ret) {
-+		dev_dbg(vdev->dev, "decode not started: %d\n", ret);
++		dev_info(vdev->dev, "decode not started: %d\n", ret);
 +		mvdec_job_done(vdev, VB2_BUF_STATE_ERROR);
 +		return;
 +	}
@@ -2410,6 +2417,7 @@ index 000000000..be0a7081b
 +	struct mvdec_dev *vdev = data;
 +	u32 cfg = MVDEC_MISC + MVDEC_MISC_IRQ_CFG;
 +
++	dev_info(vdev->dev, "VDEC irq status %08x\n", mvdec_read(vdev, cfg));
 +	/* The CPU clears the decoder interrupt through MISC+0xA4. */
 +	mvdec_write(vdev, cfg, mvdec_read(vdev, cfg) | 0x11);
 +	mvdec_write(vdev, cfg, mvdec_read(vdev, cfg) & ~0x10);
@@ -2545,7 +2553,9 @@ index 000000000..be0a7081b
 +
 +	vdev->base = devm_ioremap(dev, MVDEC_WIN_BASE, MVDEC_WIN_SIZE);
 +	vdev->larb = devm_ioremap(dev, MVDEC_LARB1_BASE, SZ_4K);
-+	if (!vdev->base || !vdev->larb)
++	/* Bring-up: the mmsys SMI-common gate lives in the MM clock provider. */
++	vdev->mmsys = devm_ioremap(dev, 0x14000000, SZ_4K);
++	if (!vdev->base || !vdev->larb || !vdev->mmsys)
 +		return -ENOMEM;
 +	vdev->vdec_clk = devm_clk_get(dev, "vdec");
 +	if (IS_ERR(vdev->vdec_clk))
@@ -2662,10 +2672,10 @@ index 000000000..be0a7081b
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-h264.c b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-h264.c
 new file mode 100644
-index 000000000..25acd2078
+index 000000000..33ba5b50a
 --- /dev/null
 +++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-h264.c
-@@ -0,0 +1,811 @@
+@@ -0,0 +1,825 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MT6739 VDEC: H.264 register programming.
@@ -3034,6 +3044,12 @@ index 000000000..25acd2078
 +	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0);
 +	mvdec_write(vdev, MVDEC_VLD + 0xcc, 0);
 +	mvdec_write(vdev, MVDEC_VLD + 0x8c, 0x100000);	/* initial fetch */
++	dev_info(vdev->dev, "fetch: vld f4=%08x e8=%08x c0=%08x b0=%08x 110=%08x\n",
++		 readl(vdev->base + MVDEC_VLD + 0xf4),
++		 readl(vdev->base + MVDEC_VLD + 0xe8),
++		 readl(vdev->base + MVDEC_VLD + 0xc0),
++		 readl(vdev->base + MVDEC_VLD + 0xb0),
++		 readl(vdev->base + MVDEC_VLD + 0x110));
 +	ret = mvdec_poll(vdev, MVDEC_VLD + VLD_FETCH_STATUS, BIT(0), BIT(0), 50000);
 +	if (ret)
 +		return ret;
@@ -3418,7 +3434,7 @@ index 000000000..25acd2078
 +
 +	ret = mvdec_h264_check(ctx, run);
 +	if (ret) {
-+		dev_dbg(vdev->dev, "unsupported H.264 stream\n");
++		dev_info(vdev->dev, "unsupported H.264 stream\n");
 +		return ret;
 +	}
 +	for (i = 0; i < ARRAY_SIZE(h264_aux_size); i++)
@@ -3451,19 +3467,27 @@ index 000000000..25acd2078
 +		goto out;
 +
 +	ret = mvdec_h264_sram_wait(vdev);
-+	if (ret)
++	if (ret) {
++		dev_info(vdev->dev, "step sram_wait %d\n", ret);
 +		goto out;
++	}
 +	mvdec_h264_reset(vdev);
 +	ret = mvdec_h264_bitstream(p, lower_32_bits(src_pa), len,
 +				   lower_32_bits(ctx->aux[H264_AUX_PRED].dma));
-+	if (ret)
++	if (ret) {
++		dev_info(vdev->dev, "step bitstream %d\n", ret);
 +		goto out;
++	}
 +	ret = mvdec_h264_walk_head(p);
-+	if (ret)
++	if (ret) {
++		dev_info(vdev->dev, "step walk_head %d\n", ret);
 +		goto out;
++	}
 +	ret = mvdec_h264_write_lists(p);
-+	if (ret)
++	if (ret) {
++		dev_info(vdev->dev, "step write_lists %d\n", ret);
 +		goto out;
++	}
 +	if (pps_flag(p, V4L2_H264_PPS_FLAG_SCALING_MATRIX_PRESENT))
 +		mvdec_h264_write_scaling(vdev, run->scaling);
 +	mvdec_h264_write_params(p, pps_flag(p, V4L2_H264_PPS_FLAG_SCALING_MATRIX_PRESENT));
@@ -3473,7 +3497,7 @@ index 000000000..25acd2078
 +	ret = mvdec_h264_decode(ctx, p);
 +out:
 +	if (ret)
-+		dev_dbg(vdev->dev, "H.264 picture not started: %d\n", ret);
++		dev_info(vdev->dev, "H.264 picture not started: %d\n", ret);
 +	kfree(p);
 +	return ret;
 +}
@@ -5894,10 +5918,10 @@ index 000000000..e8541a025
 +}
 diff --git a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec.h b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec.h
 new file mode 100644
-index 000000000..565831838
+index 000000000..230188ff1
 --- /dev/null
 +++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec.h
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,199 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * MT6739 video decoder (VDEC), V4L2 stateless prototype.
@@ -5954,6 +5978,7 @@ index 000000000..565831838
 +	struct device *dev;
 +	void __iomem *base;
 +	void __iomem *larb;
++	void __iomem *mmsys;
 +	struct clk *vdec_clk;
 +	struct clk *larb_clk;
 +	int irq;
