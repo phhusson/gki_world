@@ -1,0 +1,134 @@
+diff --git a/drivers/clk/mediatek/clk-mt6765-mm.c b/drivers/clk/mediatek/clk-mt6765-mm.c
+index e525919f9..78457aa60 100644
+--- a/drivers/clk/mediatek/clk-mt6765-mm.c
++++ b/drivers/clk/mediatek/clk-mt6765-mm.c
+@@ -60,23 +60,19 @@ static const struct mtk_clk_desc mm_desc = {
+ 	.num_clks = ARRAY_SIZE(mm_clks),
+ };
+ 
+-static const struct of_device_id of_match_clk_mt6765_mm[] = {
+-	{
+-		.compatible = "mediatek,mt6765-mmsys",
+-		.data = &mm_desc,
+-	}, {
+-		/* sentinel */
+-	}
++static const struct platform_device_id mt6765_mm_id_table[] = {
++	{ .name = "clk-mt6765-mm", .driver_data = (kernel_ulong_t)&mm_desc },
++	{ /* sentinel */ }
+ };
+-MODULE_DEVICE_TABLE(of, of_match_clk_mt6765_mm);
++MODULE_DEVICE_TABLE(platform, mt6765_mm_id_table);
+ 
+ static struct platform_driver clk_mt6765_mm_drv = {
+-	.probe = mtk_clk_simple_probe,
+-	.remove = mtk_clk_simple_remove,
++	.probe = mtk_clk_pdev_probe,
++	.remove = mtk_clk_pdev_remove,
+ 	.driver = {
+ 		.name = "clk-mt6765-mm",
+-		.of_match_table = of_match_clk_mt6765_mm,
+ 	},
++	.id_table = mt6765_mm_id_table,
+ };
+ module_platform_driver(clk_mt6765_mm_drv);
+ 
+diff --git a/drivers/gpu/drm/mediatek/mtk_drm_drv.c b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
+index 32fe57474..800d481e6 100644
+--- a/drivers/gpu/drm/mediatek/mtk_drm_drv.c
++++ b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
+@@ -359,6 +359,8 @@ static const struct of_device_id mtk_drm_of_ids[] = {
+ 	  .data = &mt8195_vdosys1_driver_data},
+ 	{ .compatible = "mediatek,mt8365-mmsys",
+ 	  .data = &mt8365_mmsys_driver_data},
++	{ .compatible = "mediatek,mt6765-mmsys",
++	  .data = &mt8365_mmsys_driver_data},
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, mtk_drm_of_ids);
+diff --git a/drivers/soc/mediatek/mt6765-mmsys.h b/drivers/soc/mediatek/mt6765-mmsys.h
+new file mode 100644
+index 000000000..c4f1ed14c
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6765-mmsys.h
+@@ -0,0 +1,47 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef __SOC_MEDIATEK_MT6765_MMSYS_H
++#define __SOC_MEDIATEK_MT6765_MMSYS_H
++
++#define MT6765_DISP_REG_CONFIG_DISP_OVL0_MOUT_EN	0xf3c
++#define MT6765_DISP_REG_CONFIG_DISP_RDMA0_SOUT_SEL	0xf4c
++#define MT6765_DISP_REG_CONFIG_DISP_DITHER0_MOUT_EN	0xf50
++#define MT6765_DISP_REG_CONFIG_DISP_RDMA0_SEL_IN	0xf54
++#define MT6765_DISP_REG_CONFIG_DISP_RDMA0_RSZ0_SEL_IN	0xf60
++#define MT6765_DISP_REG_CONFIG_DISP_COLOR0_SEL_IN	0xf64
++#define MT6765_DISP_REG_CONFIG_DISP_DSI0_SEL_IN		0xf68
++
++#define MT6765_DISP_MS_IN_OUT_MASK			GENMASK(3, 0)
++#define MT6765_RDMA0_SOUT_COLOR0			0x1
++#define MT6765_DITHER_MOUT_EN_DSI0			BIT(0)
++#define MT6765_DSI0_SEL_IN_DITHER			0x1
++#define MT6765_RDMA0_SEL_IN_OVL0			0x0
++#define MT6765_RDMA0_RSZ0_SEL_IN_RDMA0			0x0
++#define MT6765_DISP_COLOR_SEL_IN_COLOR0			0x0
++#define MT6765_OVL0_MOUT_PATH0_SEL			BIT(0)
++
++static const struct mtk_mmsys_routes mt6765_mmsys_routing_table[] = {
++	MMSYS_ROUTE(OVL0, RDMA0,
++		    MT6765_DISP_REG_CONFIG_DISP_OVL0_MOUT_EN,
++		    MT6765_DISP_MS_IN_OUT_MASK, MT6765_OVL0_MOUT_PATH0_SEL),
++	MMSYS_ROUTE(OVL0, RDMA0,
++		    MT6765_DISP_REG_CONFIG_DISP_RDMA0_SEL_IN,
++		    MT6765_DISP_MS_IN_OUT_MASK, MT6765_RDMA0_SEL_IN_OVL0),
++	MMSYS_ROUTE(RDMA0, COLOR0,
++		    MT6765_DISP_REG_CONFIG_DISP_RDMA0_SOUT_SEL,
++		    MT6765_DISP_MS_IN_OUT_MASK, MT6765_RDMA0_SOUT_COLOR0),
++	MMSYS_ROUTE(COLOR0, CCORR,
++		    MT6765_DISP_REG_CONFIG_DISP_COLOR0_SEL_IN,
++		    MT6765_DISP_MS_IN_OUT_MASK, MT6765_DISP_COLOR_SEL_IN_COLOR0),
++	MMSYS_ROUTE(DITHER0, DSI0,
++		    MT6765_DISP_REG_CONFIG_DISP_DITHER0_MOUT_EN,
++		    MT6765_DISP_MS_IN_OUT_MASK, MT6765_DITHER_MOUT_EN_DSI0),
++	MMSYS_ROUTE(DITHER0, DSI0,
++		    MT6765_DISP_REG_CONFIG_DISP_DSI0_SEL_IN,
++		    MT6765_DISP_MS_IN_OUT_MASK, MT6765_DSI0_SEL_IN_DITHER),
++	MMSYS_ROUTE(RDMA0, COLOR0,
++		    MT6765_DISP_REG_CONFIG_DISP_RDMA0_RSZ0_SEL_IN,
++		    MT6765_DISP_MS_IN_OUT_MASK, MT6765_RDMA0_RSZ0_SEL_IN_RDMA0),
++};
++
++#endif /* __SOC_MEDIATEK_MT6765_MMSYS_H */
+diff --git a/drivers/soc/mediatek/mtk-mmsys.c b/drivers/soc/mediatek/mtk-mmsys.c
+index bb4639ca0..8c67bf7ed 100644
+--- a/drivers/soc/mediatek/mtk-mmsys.c
++++ b/drivers/soc/mediatek/mtk-mmsys.c
+@@ -22,6 +22,7 @@
+ #include "mt8192-mmsys.h"
+ #include "mt8195-mmsys.h"
+ #include "mt8365-mmsys.h"
++#include "mt6765-mmsys.h"
+ 
+ #define MMSYS_SW_RESET_PER_REG 32
+ 
+@@ -150,6 +151,12 @@ static const struct mtk_mmsys_driver_data mt8365_mmsys_driver_data = {
+ 	.num_routes = ARRAY_SIZE(mt8365_mmsys_routing_table),
+ };
+ 
++static const struct mtk_mmsys_driver_data mt6765_mmsys_driver_data = {
++	.clk_driver = "clk-mt6765-mm",
++	.routes = mt6765_mmsys_routing_table,
++	.num_routes = ARRAY_SIZE(mt6765_mmsys_routing_table),
++};
++
+ struct mtk_mmsys {
+ 	void __iomem *regs;
+ 	const struct mtk_mmsys_driver_data *data;
+@@ -477,6 +484,7 @@ static const struct of_device_id of_match_mtk_mmsys[] = {
+ 	{ .compatible = "mediatek,mt8195-vppsys0", .data = &mt8195_vppsys0_driver_data },
+ 	{ .compatible = "mediatek,mt8195-vppsys1", .data = &mt8195_vppsys1_driver_data },
+ 	{ .compatible = "mediatek,mt8365-mmsys", .data = &mt8365_mmsys_driver_data },
++	{ .compatible = "mediatek,mt6765-mmsys", .data = &mt6765_mmsys_driver_data },
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, of_match_mtk_mmsys);

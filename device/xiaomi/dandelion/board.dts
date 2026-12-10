@@ -59,6 +59,18 @@
 		extamp-gpios = <&pio 153 GPIO_ACTIVE_HIGH>;
 	};
 
+
+	lcd_ldo18: regulator-lcd-ldo18 {
+		compatible = "regulator-fixed";
+		regulator-name = "lcd-ldo18";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&pio 178 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+		regulator-always-on;
+	};
+
 	battery: battery {
 		compatible = "simple-battery";
 		charge-full-design-microamp-hours = <5000000>;
@@ -87,6 +99,13 @@
  * pinctrl driver re-apply the same mux and satisfy the mtk-sd driver.
  */
 &pio {
+
+	backlight_en: backlight-en {
+		gpio-hog;
+		gpios = <154 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "lcd-backlight-en";
+	};
 
 	i2c0_pins: i2c0-pins {
 		pins {
@@ -232,12 +251,14 @@
 
 		outp {
 			regulator-name = "lcd-bias-p";
+			enable-gpios = <&pio 168 GPIO_ACTIVE_HIGH>;
 			regulator-boot-on;
 			regulator-always-on;
 		};
 
 		outn {
 			regulator-name = "lcd-bias-n";
+			enable-gpios = <&pio 173 GPIO_ACTIVE_HIGH>;
 			regulator-boot-on;
 			regulator-always-on;
 		};
@@ -266,4 +287,84 @@
 
 &spi5 {
 	status = "okay";
+};
+
+&mipi_tx0 {
+	status = "disabled";
+};
+
+&disp_mutex0 {
+	status = "disabled";
+};
+
+&disp_ovl0 {
+	status = "disabled";
+};
+
+&disp_rdma0 {
+	status = "disabled";
+};
+
+&disp_color0 {
+	status = "disabled";
+};
+
+&disp_ccorr0 {
+	status = "disabled";
+};
+
+&disp_aal0 {
+	status = "disabled";
+};
+
+&disp_gamma0 {
+	status = "disabled";
+};
+
+&disp_dither0 {
+	status = "disabled";
+};
+
+&dsi0 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "disabled";
+
+	panel@0 {
+		compatible = "boe,hx83012d";
+		reg = <0>;
+		status = "disabled";
+		reset-gpios = <&pio 45 GPIO_ACTIVE_LOW>;
+		power-supply = <&lcd_ldo18>;
+
+		port {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			panel_in: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dsi0_out>;
+			};
+		};
+	};
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dsi0_in: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dither0_out>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			dsi0_out: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&panel_in>;
+			};
+		};
+	};
 };

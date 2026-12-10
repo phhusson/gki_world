@@ -1,0 +1,47 @@
+diff --git a/drivers/gpu/drm/panel/panel-simple.c b/drivers/gpu/drm/panel/panel-simple.c
+index c784f67f5..5895df52e 100644
+--- a/drivers/gpu/drm/panel/panel-simple.c
++++ b/drivers/gpu/drm/panel/panel-simple.c
+@@ -5740,10 +5740,42 @@ static const struct panel_desc_dsi osd101t2045_53ts = {
+ 	.lanes = 4,
+ };
+ 
++static const struct drm_display_mode boe_hx83012d_mode = {
++	.clock = 86000,
++	.hdisplay = 720,
++	.hsync_start = 720 + 50,
++	.hsync_end = 720 + 50 + 44,
++	.htotal = 720 + 50 + 44 + 50,
++	.vdisplay = 1600,
++	.vsync_start = 1600 + 42,
++	.vsync_end = 1600 + 42 + 2,
++	.vtotal = 1600 + 42 + 2 + 16,
++	.flags = DRM_MODE_FLAG_NVSYNC | DRM_MODE_FLAG_NHSYNC,
++};
++
++static const struct panel_desc_dsi boe_hx83012d = {
++	.desc = {
++		.modes = &boe_hx83012d_mode,
++		.num_modes = 1,
++		.bpc = 8,
++		.size = {
++			.width = 68,
++			.height = 151,
++		},
++		.connector_type = DRM_MODE_CONNECTOR_DSI,
++	},
++	.flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_SYNC_PULSE,
++	.format = MIPI_DSI_FMT_RGB888,
++	.lanes = 4,
++};
++
+ static const struct of_device_id dsi_of_match[] = {
+ 	{
+ 		.compatible = "auo,b080uan01",
+ 		.data = &auo_b080uan01
++	}, {
++		.compatible = "boe,hx83012d",
++		.data = &boe_hx83012d
+ 	}, {
+ 		.compatible = "boe,tv080wum-nl0",
+ 		.data = &boe_tv080wum_nl0
