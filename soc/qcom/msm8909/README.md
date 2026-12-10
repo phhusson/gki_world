@@ -826,13 +826,18 @@ collapsed, and the device stays down until the 120 s PMIC watchdog resets
 it.  So the RTC cannot wake the power-collapsed AP: without RPM Vlow the
 RPM never monitors the vMPM (pin 62, the SPMI summary), and the alarm has
 no path back to the core.  The earlier "wakes at ~20 s" runs were the USB
-gadget, not the RTC.  Unbinding the USB controller to isolate the RTC is
-not viable either: it is the console, and the suspend entry panics when
-its `ttyGS` disappears.
+gadget, not the RTC.  Unbinding the USB controller (`ci_hdrc.0`) and
+suspending also leaves the RTC alarm unable to wake the AP: the device
+sleeps the full ~120 s to the PMIC watchdog.  (An earlier note here
+blamed that unbind crash on the kernel console disappearing; that was
+wrong -- the kernel console is `tty0`, not the gadget `ttyGS`.  The real
+cause of the early resets was the sleep-flush overflow below.)
 
 The bus votes are also no longer re-flushed at suspend: the interconnect
 provider already voted them to 0 at boot, and re-sending the full set
-overflowed the SMD ring (75 requests, 46 failed) and wedged the RPM.
+overflowed the SMD ring (75 requests, 46 failed) and wedged the RPM,
+which reset the SoC a few seconds into the collapse.  With the overflow
+gone the same unbind test sleeps cleanly to the 120 s watchdog.
 Skipping `QCOM_SMD_RPM_BUS_MASTER/SLAVE` in the flush gives 21 requests,
 0 failed.
 
