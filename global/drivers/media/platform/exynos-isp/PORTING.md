@@ -290,14 +290,29 @@ Fixes that got there:
   `start_up` calls are stubbed to get past it.
 - Marker prints are in `fimc_is_load_ddk_bin()` around the copy,
   `fimc_is_memory_attribute_nxrw/rox` and `start_up`.
+- Restoring only the RTA `start_up` (DDK still skipped) makes the
+  `END_OF_STREAM` ioctl hang in the RTA `start_up`.  The timer callback
+  wrapper was changed to pass the timer handle (as the f62 source does)
+  instead of `data`; the RTA `start_up` still hangs.  Neither
+  `fimc_is_lib.bin` nor `fimc_is_rta.bin` contains an `smc`
+  instruction.
+- Firmware inventory: `/dev/sda26/firmware` has `fimc_is_lib.bin`,
+  `fimc_is_rta.bin`, `fimc_is_fw_mcu.bin` and the setfiles.  The main
+  ISP/MCU firmware (`fimc_is_fw2.bin`, the name the driver requests via
+  `vender->request_fw_path`) is **not** on sda26/27/28/29 (searched to
+  depth 4).  It is likely in the stock boot/vendor image or another
+  partition.
 
 ## Next blockers (in order)
 
-1. **RTA/MCU firmware boot**: the 3AA `S_INPUT` now hangs in
-   `fimc_is_itf_open()`.  Load/boot `fimc_is_fw_mcu.bin` (and the RTA
-   image) before the full ischain init, and check the MCU mailbox/IRQ
-   path.  The firmware partition is already mounted and the firmware
-   path set.
+1. **Main ISP/MCU firmware**: locate the stock `fimc_is_fw2.bin` (or
+   the S10e's equivalent) and make it available to
+   `request_firmware()`.  Without it the RTA/MCU `start_up` and
+   `fimc_is_itf_open()` cannot complete.  The vendor partition only
+   has the library, RTA and OIS-MCU images.
+2. **RTA/MCU interface**: once the main firmware is present, boot it
+   before the full ischain init and check the mailbox/IRQ path; the
+   RTA `start_up` is the first thing that blocks.
 2. **Library `start_up`**: once the MCU interface is alive, reintroduce
    the DDK/RTA `start_up` and audit the `os_system_funcs` callbacks it
    blocks in (timer/interrupt/task setup).
