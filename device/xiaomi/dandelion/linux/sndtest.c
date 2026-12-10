@@ -471,6 +471,141 @@ static void klog_afe_irq(void)
 	fclose(f);
 }
 
+static int loopback(void)
+{
+	struct snd_pcm_hw_params hw;
+	unsigned char *pbbuf, *capbuf;
+	long long sum = 0;
+	unsigned int count = 0, peak = 0, nonzero = 0;
+	const unsigned int period = 1024, periods = 4, ch = 2;
+	const unsigned int bytes = period * ch * 2;
+	int pb, cap, i, j, n, ret;
+
+	printf("loopback path setup:\n");
+	/* Capture side: VUL from the internal ADDA, codec loopback source. */
+	set_enum("Mic Type Mux", "Loopback");
+	set_enum("AIN Mux", "INT ADC");
+	set_bool("O09 I03 Switch", 1);
+	set_bool("O10 I04 Switch", 1);
+	/* Playback side: DL1 -> O03/O04 -> INT ADDA playback -> codec AIF RX. */
+	set_bool("INT ADDA O03_O04 Switch", 1);
+	set_bool("O03 I05 Switch", 1);
+	set_bool("O04 I06 Switch", 1);
+
+	pb = open("/dev/snd/pcmC0D0p", O_WRONLY | O_NONBLOCK);
+	if (pb < 0) {
+		printf("loopback: open playback: %s\n", strerror(errno));
+		return -1;
+	}
+	fill_hw(&hw, 48000, 2, period, periods,
+		SNDRV_PCM_FORMAT_S16_LE, 16);
+	if (ioctl(pb, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) < 0) {
+		printf("loopback: playback hw_params: %s\n", strerror(errno));
+		close(pb);
+		return -1;
+	}
+	ioctl(pb, SNDRV_PCM_IOCTL_PREPARE);
+	ioctl(pb, SNDRV_PCM_IOCTL_START);
+
+	cap = open("/dev/snd/pcmC0D3c", O_RDONLY | O_NONBLOCK);
+	if (cap < 0) {
+		printf("loopback: open capture: %s\n", strerror(errno));
+		close(pb);
+		return -1;
+	}
+	fill_hw(&hw, 48000, 2, period, periods,
+		SNDRV_PCM_FORMAT_S16_LE, 16);
+	if (ioctl(cap, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) < 0) {
+		printf("loopback: capture hw_params: %s\n", strerror(errno));
+		close(pb);
+		close(cap);
+		return -1;
+	}
+	ioctl(cap, SNDRV_PCM_IOCTL_PREPARE);
+	ioctl(cap, SNDRV_PCM_IOCTL_START);
+
+	pbbuf = malloc(bytes);
+	capbuf = malloc(bytes);
+	if (!pbbuf || !capbuf) {
+		free(pbbuf);
+		free(capbuf);
+		close(pb);
+		close(cap);
+		return -1;
+	}
+
+	/* 1 kHz square, 48 samples per cycle, stereo interleaved. */
+	for (i = 0; i < (int)period; i++) {
+		short v = ((i / 24) & 1) ? -12000 : 12000;
+
+		((short *)pbbuf)[2 * i] = v;
+		((short *)pbbuf)[2 * i + 1] = v;
+	}
+
+	for (j = 0; j < 100; j++) {
+		struct pollfd po = { .fd = pb, .events = POLLOUT };
+		struct pollfd pc = { .fd = cap, .events = POLLIN };
+
+		if (poll(&po, 1, 0) > 0) {
+			ret = write(pb, pbbuf, bytes);
+			(void)ret;
+		}
+		if (poll(&pc, 1, 20) > 0) {
+			n = read(cap, capbuf, bytes);
+			if (n > 0) {
+				short *s = (short *)capbuf;
+				int frames = n / 2;
+
+				for (i = 0; i < frames; i++) {
+					int val = s[i];
+
+					if (val < 0)
+						val = -val;
+					if ((unsigned int)val > peak)
+						peak = val;
+					sum += (long long)s[i] * s[i];
+					count++;
+					if (s[i])
+						nonzero++;
+				}
+			}
+		}
+	}
+
+	if (count) {
+		long rms = 0;
+		long long acc = sum;
+		char msg[200];
+
+		while (acc > 0) {
+			long long guess = rms + 1;
+
+			if (guess * guess > acc / count)
+				break;
+			rms = guess;
+		}
+		snprintf(msg, sizeof(msg),
+			 "captured %u samples peak=%u rms=%ld nonzero=%u\n",
+			 count, peak, rms, nonzero);
+		out_all(msg);
+		snprintf(msg, sizeof(msg),
+			 "gkiw: loopback count=%u peak=%u rms=%ld nonzero=%u\n",
+			 count, peak, rms, nonzero);
+		klog_line(msg);
+	} else {
+		out_all("loopback captured no samples\n");
+		klog_line("gkiw: loopback no samples\n");
+	}
+
+	free(pbbuf);
+	free(capbuf);
+	ioctl(pb, SNDRV_PCM_IOCTL_DROP);
+	close(pb);
+	ioctl(cap, SNDRV_PCM_IOCTL_DROP);
+	close(cap);
+	return count ? 0 : -1;
+}
+
 /* Called from init after stdout/stderr have been pointed at the USB tty. */
 int sndtest_run(const char *mode)
 {
@@ -480,6 +615,9 @@ int sndtest_run(const char *mode)
 		printf("open %s: %s\n", CTL_DEV, strerror(errno));
 		return 1;
 	}
+
+	if (mode && !strcmp(mode, "loopback"))
+		return loopback();
 
 	if (mode && !strcmp(mode, "probe")) {
 		probe_pcms();

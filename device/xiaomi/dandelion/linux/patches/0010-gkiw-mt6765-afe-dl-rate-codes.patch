@@ -1,0 +1,42 @@
+--- a/sound/soc/mediatek/mt8365/mt8365-dai-adda.c
++++ b/sound/soc/mediatek/mt8365/mt8365-dai-adda.c
+@@ -20,15 +20,36 @@
+ 
+ static int mt8365_dai_set_adda_out(struct mtk_base_afe *afe, unsigned int rate)
+ {
+-	unsigned int val;
++	unsigned int val, code;
+ 
+ 	if (rate == 8000 || rate == 16000)
+ 		val = AFE_ADDA_DL_VOICE_DATA;
+ 	else
+ 		val = 0;
+ 
+-	val |= FIELD_PREP(AFE_ADDA_DL_SAMPLING_RATE,
+-		mtk_adda_dl_rate_transform(afe, rate));
++	/* MT6765 ADDA DL rate = low 3 bits of the I2S enum (48k = 2). */
++	switch (rate) {
++	case 8000:
++		code = 0;
++		break;
++	case 16000:
++		code = 4;
++		break;
++	case 32000:
++		code = 0;
++		break;
++	case 96000:
++		code = 4;
++		break;
++	case 192000:
++		code = 6;
++		break;
++	case 48000:
++	default:
++		code = 2;
++		break;
++	}
++	val |= FIELD_PREP(AFE_ADDA_DL_SAMPLING_RATE, code);
+ 	val |= AFE_ADDA_DL_8X_UPSAMPLE |
+ 	       AFE_ADDA_DL_MUTE_OFF_CH1 |
+ 	       AFE_ADDA_DL_MUTE_OFF_CH2 |
