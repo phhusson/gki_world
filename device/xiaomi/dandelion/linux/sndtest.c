@@ -635,10 +635,12 @@ static int play_tone(enum play_output out)
 	const unsigned int bytes = period * ch * 2;
 	const char *name = out == PLAY_HEADPHONE ? "headphone" :
 			   out == PLAY_EARPIECE ? "earpiece" : "speaker";
+	const char *level = out == PLAY_HEADPHONE ? "-32 dB" :
+			    out == PLAY_EARPIECE ? "-20 dB" : "-30 dB";
 	unsigned int written = 0;
 	int pb, i, j, n;
 
-	printf("%s path setup (-30 dB):\n", name);
+	printf("%s path setup (%s):\n", name, level);
 	set_enum("DAC Mux", "Normal Path");
 	set_bool("INT ADDA O03_O04 Switch", 1);
 	set_bool("O03 I05 Switch", 1);
@@ -653,7 +655,8 @@ static int play_tone(enum play_output out)
 		break;
 	case PLAY_EARPIECE:
 		set_enum("Handset Source", "Playback");
-		set_int("Handset Volume", 1);
+		/* Earpiece is a small driver: 0 dB analog, -20 dBFS tone. */
+		set_int("Handset Volume", 11);
 		show_int_range("Handset Volume");
 		break;
 	case PLAY_SPEAKER:
@@ -700,8 +703,8 @@ static int play_tone(enum play_output out)
 		if (n > 0)
 			written += n;
 	}
-	printf("played %u bytes (~%u ms) at -30 dB\n", written,
-	       written / (2 * ch * 48));
+	printf("played %u bytes (~%u ms) at %s\n", written,
+	       written / (2 * ch * 48), level);
 	free(buf);
 	ioctl(pb, SNDRV_PCM_IOCTL_DROP);
 	close(pb);
