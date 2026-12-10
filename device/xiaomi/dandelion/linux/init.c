@@ -295,6 +295,60 @@ static void pinmux_to_tty(void)
 }
 
 
+static unsigned int le32(const unsigned char *p)
+{
+	return p[0] | (p[1] << 8) | (p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+/*
+ * Decode the CHECK_HEADER records in the modem image partition
+ * (/dev/mmcblk0p22, "md1img").  The vendor ccci_util loader walks the same
+ * records; dumping them here avoids needing the vendor driver just to inspect
+ * the firmware.
+ */
+static void mdimg_to_tty(void)
+{
+	static const char magic[] = "CHECK_HEADER";
+	static unsigned char buf[1 << 20];
+	const char *path = "/dev/mmcblk0p22";
+	off_t pos = 0;
+	int fd, i, found = 0;
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		tty_printf("%s: %d\r\n", path, errno);
+		return;
+	}
+
+	for (;;) {
+		ssize_t n = pread(fd, buf, sizeof(buf), pos);
+
+		if (n <= 0)
+			break;
+		for (i = 0; i + 12 <= n; i++) {
+			const unsigned char *h = buf + i;
+			char plat[17], ver[33];
+
+			if (memcmp(h, magic, 12))
+				continue;
+			memcpy(plat, h + 24, 16);
+			plat[16] = '\0';
+			memcpy(ver, h + 104, 32);
+			ver[32] = '\0';
+			tty_printf("mdimg @0x%llx: verno=%u type=%u plat=%s mem=%u img=%u ver=%s\r\n",
+				   (unsigned long long)(pos + i), le32(h + 12),
+				   le32(h + 20), plat, le32(h + 172),
+				   le32(h + 176), ver);
+			found++;
+		}
+		if (n < (ssize_t)sizeof(buf))
+			break;
+		pos += n - 11;
+	}
+	close(fd);
+	tty_printf("mdimg headers: %d\r\n", found);
+}
+
 static void drm_to_tty(void)
 {
 	list_to_tty("/dev/dri");
@@ -334,7 +388,7 @@ static void report(void)
 static void handle(const char *line)
 {
 	if (!strcmp(line, "help")) {
-		tty_puts("commands: help uname ls udc deferred i2c i2cscan power reg batt sound irq clk pstore dmesg sndlist rec probe reset\r\n");
+		tty_puts("commands: help uname ls udc deferred i2c i2cscan power reg batt sound irq clk pstore dmesg sndlist rec probe mdimg reset\r\n");
 	} else if (!strcmp(line, "uname")) {
 		cat_to_tty("/proc/version");
 	} else if (!strcmp(line, "ls")) {
@@ -401,6 +455,8 @@ static void handle(const char *line)
 				 props[i]);
 			cat_to_tty(path);
 		}
+	} else if (!strcmp(line, "mdimg")) {
+		mdimg_to_tty();
 	} else if (!strcmp(line, "reset")) {
 		tty_puts("resetting...\r\n");
 		sync();

@@ -1,0 +1,149 @@
+# MT6765 modem (CCCI) status and plan
+
+Status: **not started in mainline; no upstream driver exists.**  This document
+records what the modem is, what the vendor stack does, what already exists in
+this tree, and a staged plan.  It is intentionally written before any risky
+work, because a naive "just load the firmware" attempt will fail on the secure
+boot path and can leave the MD core wedged.
+
+## Short version
+
+- The MT6765 application processor talks to the integrated modem (MD) over
+  **CCCI**: a control mailbox (**CCIF**) plus a DMA data path (**CLDMA**),
+  backed by shared DRAM (`md-smem`, `ccci` reserved-memory windows).
+- Mainline Linux has **no** MediaTek CCCI/CLDMA/modem driver.  Neither does the
+  `dandelion64-Archives` MT6762 mainline fork.
+- The vendor driver (`drivers/misc/mediatek/eccci` + `ccci_util`, ~27k lines)
+  is tightly coupled to vendor-only subsystems: MASP secure firmware loading,
+  SPM/MTCMOS, PMIC buck control, EMI bandwidth, SCP, AEE, and vendor clkbuf.
+  It cannot be built as-is against 6.18.
+- The modem images in `md1img` are **signed** (`CHECK_HEADER` v6).  Boot
+  requires the MASP/secure path, which mainline does not have either.
+- Consequence: scanning for networks (`AT+COPS=?`) requires a working
+  CCCI/CLDMA + MD boot stack first.  This is a multi-stage project, not a
+  one-evening change.  The display was easy by comparison.
+
+## Hardware / firmware facts (verified on this unit)
+
+Memory map (already reserved in `soc/mediatek/mt6765/mt6765.dtsi`):
+
+| window        | address      | size       | purpose                     |
+|---------------|--------------|------------|-----------------------------|
+| `md-smem`     | `0x78000000` | `0x170000` | AP<->MD shared memory       |
+| `ccci`        | `0x7c000000` | `0x1600000`| MD runtime / CCCI region    |
+
+Register blocks (vendor `mt6765.dts`):
+
+| block          | base         | notes                                  |
+|----------------|--------------|----------------------------------------|
+| `mdcldma`      | `0x10014000` | AP CLDMA (AO)                          |
+| `mdcldmain`    | `0x1021b000` | AP CLDMA (PDN)                         |
+| `ap_ccif0`     | `0x10209000` | AP CCIF0 (IRQ 148)                     |
+| `md_ccif0`     | `0x1020a000` | MD CCIF0                               |
+| `ap_ccif1`     | `0x1020b000` | AP CCIF1 (IRQ 150)                     |
+| `md_ccif1`     | `0x1020c000` | MD CCIF1                               |
+| `ap_ccif2/3`   | `0x1023c000/0x1023e000` | CCIF2/3 (IRQ 147/146)        |
+| `md_ccif2/3`   | `0x1023d000/0x1023f000` |                              |
+| CLDMA IRQ      | SPI 165 (high), 149 (low), MD WDT SPI 261 |
+
+Clocks (gates already exist in `drivers/clk/mediatek/clk-mt6765.c`):
+`ifr_cldmabclk`, `ifr_ccif_ap/md`, `ifr_ccif1_ap/md`, `ifr_ccif2_ap/md`,
+`ifr_ccif3_ap/md`, `md_32k`, `md_26m`, plus `SCP_SYS_MD1` (MTCMOS).
+
+Firmware partition: `/dev/block/by-name/md1img` = `mmcblk0p22` (~100 MiB).
+Decoded with the new `mdimg` shell command (reads the `CHECK_HEADER` records):
+
+```
+mdimg @0x0159eb64: verno=6 type=12 plat=MT6765_S00 mem=132120576 img=26558400 ver=MOLY.LR12A.R3.MP.V107.5.P111
+mdimg @0x01fee590: verno=3 type=0  plat=MT6293_S00  mem=14680064  img=7340032  ver=
+```
+
+- First image: the LTE modem itself, platform `MT6765_S00`, ~25.3 MB,
+  version `MOLY.LR12A.R3.MP.V107.5.P111`.
+- Second image: `MT6293_S00` DSP image (~7 MB).  `MD_GENERATION` in
+  `eccci/mt6765/ccci_config.h` is 6293, matching the DSP/platform id.
+- Header version 6 carries region/domain/security attributes and is what the
+  secure loader validates; the images are signed.
+
+## What already exists in this tree
+
+- Reserved memory for `md-smem` and `ccci` (in `mt6765.dtsi`).
+- All CCIF/CLDMA/MD clock gates in the mainline MT6765 clock driver.
+- `mdimg` shell command in the initramfs (decodes the firmware headers).
+- MD power domain is **not** modelled: mainline `mt6765-power.h` lists
+  CONN/MM/MFG/ISP/CAM/VCODEC but not MD1.  The vendor clock binding uses
+  `SCP_SYS_MD1 == 0`, but that numbering is the vendor clock-controller's, not
+  the mainline power-domain numbering, so the SPM bit/ctl offset must be taken
+  from the vendor MTCMOS tables before adding it.
+
+## Why the vendor driver cannot simply be dropped in
+
+`eccci` includes vendor headers that do not exist in mainline, e.g.:
+
+```
+mach/mt6605.h, mach/mtk_pbm.h, mtk_clkbuf_ctl.h, mtk_spm_sleep.h,
+mt-plat/aee.h, mt-plat/hw_watchpoint.h, mt-plat/mtk_boot_common.h,
+mt-plat/mtk_lpae.h, mt-plat/mtk_meminfo.h, mt-plat/mtk_rtc.h,
+mt-plat/upmu_common.h, emi_mbw.h, helio-dvfsrc-opp.h, scp_helper.h,
+include/pmic_api_buck.h
+```
+
+and it calls into MASP for image authentication.  Stubbing all of this would
+still leave the secure-boot problem unsolved.
+
+## Staged plan
+
+Each stage should be independently testable, and the watchdog remains the
+recovery path.
+
+1. **Modem inventory / power state (low risk).**
+   - Add the MD1 power domain.  Verified vendor data:
+     - `PWR_STATUS` `0x180` / `PWR_STATUS_2ND` `0x184`, MD1 = `BIT(0)`.
+     - `MD1_PWR_CON` = SPM `0x320`: `PWR_RST_B` BIT(0), `PWR_ISO` BIT(1),
+       `PWR_ON` BIT(2), `PWR_ON_2ND` BIT(3), `PWR_CLK_DIS` BIT(4),
+       `SRAM_PDN` BIT(8).
+     - `MD_SRAM_ISO_CON` = SPM `0x394` bit0; `MD_EXTRA_PWR_CON` = SPM `0x398`
+       bit0.
+     - Vendor power-on order: `RST_B=0`; `ON=1`, `ON_2ND=1`; poll both
+       status bits; `SRAM_PDN=0`; `MD_SRAM_ISO_CON[0]=1`; `ISO=0`,
+       `CLK_DIS=0`; `RST_B=1`.  This does not match the generic or the
+       `MTK_SCPD_MODEM_PWRSEQ` path, so it needs a small MT6765-specific
+       sequence in `mtk-pm-domains.c`.
+   - Add a debugfs/sysfs "md status" reader for `PWR_STATUS`, CCIF SRAM
+     signature, and CLDMA `GLOBAL_CON`/`START`.
+   - Goal: know whether the MD core is powered and whether LK/U-Boot left it
+     running.
+
+2. **CCIF control channel (medium risk).**
+   - Minimal driver: map the four AP CCIF banks, request the CCIF IRQs, reset
+     the CCIF, program the AP/MD channel bits, and exchange a known handshake
+     word through the CCIF SRAM.
+   - Goal: bidirectional mailbox with the MD, no DMA yet.
+
+3. **MD boot / image load (high risk, security).**
+   - Reproduce the vendor loader: locate the `CHECK_HEADER` regions, copy the
+     ROM/RAM/DSP images to the MD memory windows, set the boot vector, release
+     MD reset.
+   - If secure boot is enforced, this needs MASP.  Determine first whether the
+     efuse/SBC state allows an unsigned/unauthenticated load; if not, MASP
+     support is a prerequisite and should be scoped separately.
+   - Goal: MD reaches its "ready" signature and the FSM handshake completes.
+
+4. **CLDMA data path (medium/high risk).**
+   - Ring buffers, channel tables, IRQs, and the CCCI port layer (net, RPC,
+     AT/ctlmsg).
+   - Goal: bring up the RPC channel used by the modem control daemon.
+
+5. **Network scan.**
+   - With the RPC/AT channel up, issue `AT+COPS=?` (or the vendor RPC
+     equivalent) and parse the operator list into MCC/MNC + name.
+
+## Decision points for the owner
+
+- Is a **from-scratch** CCCI/CLDMA implementation acceptable, or must this be a
+  port of the vendor `eccci` with stubs?  The former is cleaner upstream but
+  slower; the latter is faster but drags in vendor assumptions.
+- Is secure-boot/MASP work in scope?  If the MD image must be authenticated,
+  stage 3 is blocked until MASP is available in mainline.
+- Is the goal just a one-off `AT+COPS=?` for bring-up evidence, or a full
+  WWAN stack (data, calls, SMS)?
