@@ -265,6 +265,36 @@ For completeness, the TA/RTA route is not the CSIS SMMU: `PROCA`
 `fimc_is_rta.bin` is the FIMC-IS algorithm firmware (AF/PDP), not the
 camera page-table builder.
 
+## Mainline SMMU on the 9820
+
+The vendor IOMMU driver is the *same hardware* as mainline's
+`exynos-iommu` (0x17210000, same registers); it makes no SMC calls.  It
+differs only in using Samsung's old `exynos_iovmm` layer and in its probe
+ordering.  The mainline driver needed three fixes to work here:
+
+- Open the ISPPRE TZPC/QCH before touching the SMMU:
+  `SMC_CMD_SET_SEH_ADDRESS(-123)` then
+  `SMC_CMD_PREAPRE_PD_ONOFF(0x82000410, 1, 0x17010204, 2)`.  Without
+  this the first SMMU register read stalls the bus.
+- Read `REG_MMU_VERSION` with the `sysmmu` clock enabled (the driver
+  reads it before `pm_runtime_enable`, while the gate is still off).
+- `exynos_iommu_ops.owner = THIS_MODULE` for module builds.
+
+With that the SMMU reports v7.3, registers, and the CSIS device joins
+IOMMU group 0.  `dma_alloc` returns an IOVA (`0xfe000000`), the SMMU is
+enabled (`CTRL=0x5`, `PT_BASE` set), and the VCDMA is programmed with the
+IOVA.
+
+The capture buffer still keeps the `0xAA` fill, though.  The CSIS DMA
+master remains **secure** at the TZPC level, so its transactions go to
+the secure SMMU bank (`0x17200000`, blocked) and bypass the non-secure
+one.  `SMC_CMD_REG` TZPC writes are rejected, and
+`SMC_SECCAM_SYSREG_PROT` returns 0 for every argument without changing
+it.  On the stock device the boot chain leaves the CSIS master
+non-secure; that DECPROT state is the remaining blocker, and it belongs
+to the boot chain (U-Boot / S-Boot TZPC setup), not to an IOMMU or TA
+driver.
+
 ## Vendor references
 
 - `fimc-is2/sensor/csi2/fimc-is-hw-csi-v5_2.{c,h}`: CSIS v5.2 registers,
