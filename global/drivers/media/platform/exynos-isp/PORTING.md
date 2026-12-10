@@ -162,7 +162,7 @@ The fixes that got there, all in the vendor tree unless noted:
   (it is shared with the mainline CSIS receiver); use `devm_ioremap()`.
 
 A safety snapshot of the current vendor tree and core changes is in
-`.bootloader/fimc-is2-wip-20261210b.tar.gz` (not committed).
+`.bootloader/fimc-is2-wip-20261210e.tar.gz` (not committed, latest).
 
 ### Video-node open (same day)
 
@@ -233,21 +233,45 @@ Fixes that got there:
   logs `v4l2_csi_call(s_power) is fail(-515)` because the mainline
   CSIS has no `s_power`; this is expected and non-fatal.
 
+### First stream attempt (same day)
+
+- A static `/bin/v4l2stream` is in the initramfs; it issues
+  `VIDIOC_S_INPUT`, `S_FMT`, `REQBUFS`, `QBUF` and `STREAMON` on
+  `/dev/video102`.
+- The video state machine overwrote `S_INPUT`/`S_BUFS`; use `|=` and
+  accept `S_INPUT`/`S_FORMAT` for `S_FMT`.
+- `VIDIOC_S_INPUT` needs the packed front position (`1 << 16`) and the
+  vender node's `front_sensor_id = 38` (`S5K3J1`).  A minimal `vender`
+  child is now in the fimc-is node and the lookup uses
+  `of_get_child_by_name()`.
+- The sensor power sequence starts (S2MPB02 rails, reset, MCLK), but:
+  - `v4l2_csi_call(init)` returns -515; the mainline CSIS has no
+    vendor `core.init`/`s_power` ops.  Add no-op stubs.
+  - `fimc_is_enable("CIS_CLK1")` fails because the FIMC-IS clock
+    getter stops at the first missing clock.  Add the CIS clocks to the
+    fimc-is node and make the getter continue past missing entries.
+  - `_regulator_put` warns because the module leaves a rail enabled;
+    cosmetic for now.
+- `S_FMT` then fails because the sensor mode/`subdev_module` was not
+  set by the failed `S_INPUT`; it should pass once the two items above
+  are fixed.
+
 ## Next blockers (in order)
 
-1. **Stream on**: a small userspace tool to `S_FMT`/`REQBUFS`/`QBUF`/
-   `STREAMON` the sensor node (`/dev/video102`), then the 3AA/ISP
-   nodes; this exercises the sensor power sequence, the mainline CSIS
-   OTF stream and the first RTA/ISP library load.
-2. **Clocks**: the mainline `exynos9820` clock driver only models the
-   CMU-level camera gates, not the IP gates
+1. **Mainline-CSIS core stubs**: add `core.init`/`s_power` no-ops to
+   `exynos-csis` so the vendor sensor `s_input`/runtime-resume runs.
+2. **Sensor MCLK clocks**: add `CIS_CLK1`/`MUX_CIS_CLK1` to the
+   fimc-is DT node and make `exynos9820_fimc_is_get_clk()` continue
+   past missing clocks; then `S_FMT` and `STREAMON` can run.
+3. **3AA/ISP clocks**: the mainline `exynos9820` clock driver only
+   models the CMU-level camera gates, not the IP gates
    (`GATE_IS_ISPHQ_ISPHQ`, `GATE_IS_ISPPRE_3AA0`, …).  Verify the
-   bootloader leaves them on (the earlier ISPPROBE test read the
-   3AA/ISP registers) or add the IP gates.
-3. **RTA/MCU firmware stack**: after streamon, watch
+   bootloader leaves them on or add the IP gates.
+4. **RTA/MCU firmware stack**: after streamon, watch
    `fimc_is_vender_request_binary` load `fimc_is_lib.bin`/RTA and the
    3AA/ISP object create.
-4. **DMA capture** through the non-secure SMMU (0x17210000).
+5. **DMA capture** through the non-secure SMMU (0x17210000).
 
-The probe, the video nodes, the video open, the 3J1 module/CIS and the
-mainline-CSIS bridge are in place; 1-4 are the functional capture work.
+The probe, the video nodes, the video open, the 3J1 module/CIS, the
+mainline-CSIS bridge and the first sensor-node stream attempt are in
+place; 1-5 are the remaining capture work.
