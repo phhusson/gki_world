@@ -11,6 +11,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/klog.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
@@ -18,6 +19,20 @@
 #include <sys/types.h>
 #include <termios.h>
 #include <unistd.h>
+
+
+/* Minimal i2c-dev ABI (avoids pulling non-uapi headers). */
+#define I2C_RDWR	0x0707
+struct i2c_msg {
+	unsigned short addr;
+	unsigned short flags;
+	unsigned short len;
+	unsigned char *buf;
+};
+struct i2c_rdwr_ioctl_data {
+	struct i2c_msg *msgs;
+	unsigned int nmsgs;
+};
 
 static int kmsg = -1;
 static int tty = -1;
@@ -174,6 +189,34 @@ static void dmesg_to_tty(void)
 	tty_write_all(buf + off, n - off);
 }
 
+
+static void i2c_scan(void)
+{
+	char path[32];
+	int bus, addr, fd;
+
+	for (bus = 0; bus < 16; bus++) {
+		snprintf(path, sizeof(path), "/dev/i2c-%d", bus);
+		fd = open(path, O_RDWR);
+		if (fd < 0)
+			continue;
+		tty_printf("i2c-%d:", bus);
+		for (addr = 0x03; addr <= 0x77; addr++) {
+			struct i2c_msg msg = {
+				.addr = addr, .flags = 0, .len = 0,
+			};
+			struct i2c_rdwr_ioctl_data args = {
+				.msgs = &msg, .nmsgs = 1,
+			};
+
+			if (ioctl(fd, I2C_RDWR, &args) == 0)
+				tty_printf(" %02x", addr);
+		}
+		tty_puts("\r\n");
+		close(fd);
+	}
+}
+
 static void report(void)
 {
 	DIR *d;
@@ -203,7 +246,7 @@ static void report(void)
 static void handle(const char *line)
 {
 	if (!strcmp(line, "help")) {
-		tty_puts("commands: help uname ls udc deferred i2c power reg batt sound irq clk pstore dmesg sndlist rec probe reset\r\n");
+		tty_puts("commands: help uname ls udc deferred i2c i2cscan power reg batt sound irq clk pstore dmesg sndlist rec probe reset\r\n");
 	} else if (!strcmp(line, "uname")) {
 		cat_to_tty("/proc/version");
 	} else if (!strcmp(line, "ls")) {
@@ -214,6 +257,8 @@ static void handle(const char *line)
 		cat_to_tty("/sys/kernel/debug/devices_deferred");
 	} else if (!strcmp(line, "i2c")) {
 		list_to_tty("/sys/bus/i2c/devices");
+	} else if (!strcmp(line, "i2cscan")) {
+		i2c_scan();
 	} else if (!strcmp(line, "power")) {
 		list_to_tty("/sys/class/power_supply");
 	} else if (!strcmp(line, "reg")) {

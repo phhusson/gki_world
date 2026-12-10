@@ -87,6 +87,55 @@
  * pinctrl driver re-apply the same mux and satisfy the mtk-sd driver.
  */
 &pio {
+
+	i2c0_pins: i2c0-pins {
+		pins {
+			pinmux = <0x5301 0x5201>;
+			bias-pull-up;
+		};
+	};
+
+	i2c1_pins: i2c1-pins {
+		pins {
+			pinmux = <0x5401 0x5101>;
+			bias-pull-up;
+		};
+	};
+
+	i2c2_pins: i2c2-pins {
+		pins {
+			pinmux = <0x6701 0x6801>;
+			bias-pull-up;
+		};
+	};
+
+	i2c3_pins: i2c3-pins {
+		pins {
+			pinmux = <0x3201 0x3301>;
+			bias-pull-up;
+		};
+	};
+
+	i2c4_pins: i2c4-pins {
+		pins {
+			pinmux = <0x6901 0x6a01>;
+			bias-pull-up;
+		};
+	};
+
+	i2c5_pins: i2c5-pins {
+		pins {
+			pinmux = <0x3001 0x3101>;
+			bias-pull-up;
+		};
+	};
+
+	i2c6_pins: i2c6-pins {
+		pins {
+			pinmux = <0xa101 0xa201>;
+			bias-pull-up;
+		};
+	};
 	mmc0_pins_default: mmc0-pins-default {
 		pins-cmd-dat {
 			pinmux = <0x7a01 0x7b01 0x7c01 0x7d01 0x7e01 0x7f01
@@ -123,6 +172,8 @@
 };
 
 &i2c5 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c5_pins>;
 	status = "okay";
 
 	battery_charger: charger@6b {
@@ -130,4 +181,89 @@
 		reg = <0x6b>;
 		monitored-battery = <&battery>;
 	};
+};
+
+&i2c0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c0_pins>;
+	status = "okay";
+};
+
+&i2c1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c1_pins>;
+	status = "okay";
+};
+
+&i2c2 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c2_pins>;
+	status = "okay";
+};
+
+&i2c3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c3_pins>;
+	status = "okay";
+
+	/* MT6660 smart speaker amplifier (vendor speaker_amp@34). */
+	speaker_amp: speaker-amp@34 {
+		compatible = "mediatek,mt6660";
+		reg = <0x34>;
+		#sound-dai-cells = <0>;
+	};
+};
+
+&i2c4 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c4_pins>;
+	status = "okay";
+};
+
+&i2c6 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c6_pins>;
+	status = "okay";
+
+	/* TI TPS65132 LCD bias (vendor i2c_lcd_bias@3e). */
+	lcd_bias: regulator@3e {
+		compatible = "ti,tps65132";
+		reg = <0x3e>;
+
+		outp {
+			regulator-name = "lcd-bias-p";
+			regulator-boot-on;
+			regulator-always-on;
+		};
+
+		outn {
+			regulator-name = "lcd-bias-n";
+			regulator-boot-on;
+			regulator-always-on;
+		};
+	};
+};
+
+&spi0 {
+	status = "okay";
+};
+
+&spi1 {
+	status = "okay";
+};
+
+&spi2 {
+	status = "okay";
+};
+
+&spi3 {
+	status = "okay";
+};
+
+&spi4 {
+	status = "okay";
+};
+
+&spi5 {
+	status = "okay";
 };
