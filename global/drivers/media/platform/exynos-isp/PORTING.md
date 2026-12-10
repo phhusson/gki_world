@@ -303,24 +303,43 @@ Fixes that got there:
   depth 4).  It is likely in the stock boot/vendor image or another
   partition.
 
+## Secure clock/QCH blocker (ACPM/Calliope)
+
+- The mainline CSIS works, but the 3AA/ISP CMU blocks
+  (CMU_ISPPRE/ISPHQ/ISPLP at 0x17000000/0x17700000/0x17400000) are not
+  accessible from the non-secure kernel: a `readl()` of the 3AA0 QCH
+  (`CMU_ISPPRE + 0x3034`) hard-hangs immediately after
+  `FIMCISQCH: maps ...`.  The CMU's own QCH registers
+  (`0x3030`/`0x3024`/`0x3038`) are secure; the vendor `cal-if` opens
+  them through the Exynos ACPM ("Calliope") M4 firmware.
+- The mainline DT now maps `UMUX_CLKCMU_ISPHQ/ISPLP/ISPPRE_BUS` to the
+  `cmu_top` muxes, but that only clocks the CMU bus; the secure
+  CMU/QCH access still hangs.  The QCH helper is compiled in the
+  `CONFIG_USE_DIRECT_IS_CONTROL` power path (the `ENABLE_IS_CORE`
+  variant is not built).
+- The stock vendor kernel has `CONFIG_EXYNOS_ACPM=y`, `CAL_IF`,
+  `CMUCAL`, `ACPM_DVFS` and `CMUCAL_QCH_IGNORE_SUPPORT`.  The ACPM
+  firmware is on the vendor partition: `calliope_sram.bin`,
+  `calliope_dram.bin` and `calliope2.dt`.  The stock kernel has
+  `CONFIG_KEXEC` **not set**, so booting Android and kexec'ing the
+  mainline kernel to keep the ACPM alive is not possible.
+- Remaining paths:
+  1. Port the vendor ACPM/cal-if/cmucal stack to 7.2, load the
+     Calliope firmware and use its QCH command to open the ISP clocks.
+  2. Implement a TEEgris TA that writes the secure CMU/QCH registers
+     and call it from the QCH helper (the TEE is already up).
+
 ## Next blockers (in order)
 
-1. **Main ISP/MCU firmware**: locate the stock `fimc_is_fw2.bin` (or
-   the S10e's equivalent) and make it available to
-   `request_firmware()`.  Without it the RTA/MCU `start_up` and
-   `fimc_is_itf_open()` cannot complete.  The vendor partition only
-   has the library, RTA and OIS-MCU images.
-2. **RTA/MCU interface**: once the main firmware is present, boot it
-   before the full ischain init and check the mailbox/IRQ path; the
-   RTA `start_up` is the first thing that blocks.
-2. **Library `start_up`**: once the MCU interface is alive, reintroduce
-   the DDK/RTA `start_up` and audit the `os_system_funcs` callbacks it
-   blocks in (timer/interrupt/task setup).
-3. **3AA/ISP IP clocks**: the mainline `exynos9820` clock driver lacks
-   the IP gates (`GATE_IS_ISPHQ_ISPHQ`, `GATE_IS_ISPPRE_3AA0`, ...);
-   the driver logs `clk_target_list is NULL` but continues.
-4. **DMA capture** through the non-secure SMMU (0x17210000).
+1. **Secure CMU/QCH (ACPM/Calliope)**: port the ACPM/cal-if/cmucal or
+   add a TEEgris TA; without one of them the 3AA/ISP cannot be
+   clocked/accessed.
+2. **RTA/MCU interface**: once the ISP clocks are on, reintroduce the
+   DDK/RTA `start_up` and audit the `os_system_funcs` callbacks it
+   blocks in; then `fimc_is_itf_open()`.
+3. **DMA capture** through the non-secure SMMU (0x17210000).
 
 The probe, the video nodes, the mainline-CSIS bridge, the sensor
 setfile write, the 3AA/ISP open sequence, the group-leader fix and the
-firmware load are in place; 1-4 are the remaining capture work.
+firmware load are in place; the secure ACPM/QCH access is the current
+hard blocker.
