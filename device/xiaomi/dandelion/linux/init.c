@@ -238,6 +238,8 @@ static void handle(const char *line)
 		run_sndtest("sine");
 	} else if (!strcmp(line, "loopback")) {
 		run_sndtest("loopback");
+	} else if (!strcmp(line, "play")) {
+		run_sndtest("play");
 	} else if (!strcmp(line, "probe")) {
 		run_sndtest("probe");
 	} else if (!strcmp(line, "batt")) {

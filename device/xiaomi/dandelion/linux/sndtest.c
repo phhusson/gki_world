@@ -613,6 +613,72 @@ static int loopback(void)
 	return count ? 0 : -1;
 }
 
+/* 1 kHz, -30 dBFS (amplitude 1000); lineout adds -10 dB for -40 dB. */
+static const short play_sine[48] = {
+	0, 131, 259, 383, 500, 609, 707, 793, 866, 924, 966, 991, 1000, 991, 966, 924, 866, 793, 707, 609, 500, 383, 259, 131, 0, -131, -259, -383, -500, -609, -707, -793, -866, -924, -966, -991, -1000, -991, -966, -924, -866, -793, -707, -609, -500, -383, -259, -131
+};
+
+static int play_tone(void)
+{
+	struct snd_pcm_hw_params hw;
+	unsigned char *buf;
+	const unsigned int period = 1024, periods = 4, ch = 2;
+	const unsigned int bytes = period * ch * 2;
+	unsigned int written = 0;
+	int pb, i, j, n;
+
+	printf("speaker path setup (-40 dB):\n");
+	set_enum("DAC Mux", "Normal Path");
+	set_enum("Line Out Source", "Playback");
+	/* -10 dB analog gain; the tone below is -30 dBFS. */
+	set_int("Lineout Volume", 0);
+	set_bool("INT ADDA O03_O04 Switch", 1);
+	set_bool("O03 I05 Switch", 1);
+	set_bool("O04 I06 Switch", 1);
+
+	pb = open("/dev/snd/pcmC0D0p", O_WRONLY | O_NONBLOCK);
+	if (pb < 0) {
+		printf("play: open playback: %s\n", strerror(errno));
+		return -1;
+	}
+	fill_hw(&hw, 48000, 2, period, periods,
+		SNDRV_PCM_FORMAT_S16_LE, 16);
+	if (ioctl(pb, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) < 0) {
+		printf("play: hw_params: %s\n", strerror(errno));
+		close(pb);
+		return -1;
+	}
+	ioctl(pb, SNDRV_PCM_IOCTL_PREPARE);
+	ioctl(pb, SNDRV_PCM_IOCTL_START);
+
+	buf = malloc(bytes);
+	if (!buf) {
+		close(pb);
+		return -1;
+	}
+	for (i = 0; i < (int)period; i++) {
+		short v = play_sine[i % 48];
+
+		((short *)buf)[2 * i] = v;
+		((short *)buf)[2 * i + 1] = v;
+	}
+	for (j = 0; j < 300; j++) {
+		struct pollfd po = { .fd = pb, .events = POLLOUT };
+
+		if (poll(&po, 1, 100) <= 0)
+			continue;
+		n = write(pb, buf, bytes);
+		if (n > 0)
+			written += n;
+	}
+	printf("played %u bytes (~%u ms) at -40 dB\n", written,
+	       written / (2 * ch * 48));
+	free(buf);
+	ioctl(pb, SNDRV_PCM_IOCTL_DROP);
+	close(pb);
+	return written ? 0 : -1;
+}
+
 /* Called from init after stdout/stderr have been pointed at the USB tty. */
 int sndtest_run(const char *mode)
 {
@@ -625,6 +691,9 @@ int sndtest_run(const char *mode)
 
 	if (mode && !strcmp(mode, "loopback"))
 		return loopback();
+
+	if (mode && !strcmp(mode, "play"))
+		return play_tone();
 
 	if (mode && !strcmp(mode, "probe")) {
 		probe_pcms();

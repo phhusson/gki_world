@@ -1,0 +1,92 @@
+diff --git a/sound/soc/mediatek/mt8365/mt8365-mt6357.c b/sound/soc/mediatek/mt8365/mt8365-mt6357.c
+index 65e7265ea..e008826ab 100644
+--- a/sound/soc/mediatek/mt8365/mt8365-mt6357.c
++++ b/sound/soc/mediatek/mt8365/mt8365-mt6357.c
+@@ -8,7 +8,9 @@
+ 
+ #include <linux/array_size.h>
+ #include <linux/dev_printk.h>
++#include <linux/delay.h>
+ #include <linux/err.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/pinctrl/consumer.h>
+@@ -44,6 +46,7 @@ static const char * const mt8365_mt6357_pin_str[PIN_STATE_MAX] = {
+ struct mt8365_mt6357_priv {
+ 	struct pinctrl *pinctrl;
+ 	struct pinctrl_state *pin_states[PIN_STATE_MAX];
++	struct gpio_desc *extamp;
+ };
+ 
+ enum {
+@@ -68,13 +71,27 @@ static const struct snd_soc_dapm_route mt8365_mt6357_routes[] = {
+ 	{"DMIC In", NULL, "MICBIAS0"},
+ };
+ 
++static void mt8365_mt6357_extamp_enable(struct mt8365_mt6357_priv *priv)
++{
++	/* Match the vendor's low->high sequence so the amp does not pop. */
++	gpiod_set_value_cansleep(priv->extamp, 0);
++	usleep_range(1000, 2000);
++	gpiod_set_value_cansleep(priv->extamp, 1);
++	usleep_range(5000, 10000);
++}
++
+ static int mt8365_mt6357_int_adda_startup(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct mt8365_mt6357_priv *priv = snd_soc_card_get_drvdata(rtd->card);
++	struct mtk_soc_card_data *soc_card_data =
++		snd_soc_card_get_drvdata(rtd->card);
++	struct mt8365_mt6357_priv *priv = soc_card_data->mach_priv;
+ 	int ret = 0;
+ 
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++		if (priv->extamp)
++			mt8365_mt6357_extamp_enable(priv);
++
+ 		if (IS_ERR_OR_NULL(priv->pin_states[PIN_STATE_MOSI_ON]))
+ 			return ret;
+ 
+@@ -102,10 +119,15 @@ static int mt8365_mt6357_int_adda_startup(struct snd_pcm_substream *substream)
+ static void mt8365_mt6357_int_adda_shutdown(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct mt8365_mt6357_priv *priv = snd_soc_card_get_drvdata(rtd->card);
++	struct mtk_soc_card_data *soc_card_data =
++		snd_soc_card_get_drvdata(rtd->card);
++	struct mt8365_mt6357_priv *priv = soc_card_data->mach_priv;
+ 	int ret = 0;
+ 
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++		if (priv->extamp)
++			gpiod_set_value_cansleep(priv->extamp, 0);
++
+ 		if (IS_ERR_OR_NULL(priv->pin_states[PIN_STATE_MOSI_OFF]))
+ 			return;
+ 
+@@ -246,7 +268,9 @@ static struct snd_soc_dai_link mt8365_mt6357_dais[] = {
+ 
+ static int mt8365_mt6357_gpio_probe(struct snd_soc_card *card)
+ {
+-	struct mt8365_mt6357_priv *priv = snd_soc_card_get_drvdata(card);
++	struct mtk_soc_card_data *soc_card_data =
++		snd_soc_card_get_drvdata(card);
++	struct mt8365_mt6357_priv *priv = soc_card_data->mach_priv;
+ 	int ret, i;
+ 
+ 	/* Boards that only use the internal codec need no pin states. */
+@@ -321,6 +345,12 @@ static int mt8365_mt6357_dev_probe(struct mtk_soc_card_data *soc_card_data, bool
+ 				 GFP_KERNEL);
+ 	if (!mach_priv)
+ 		return -ENOMEM;
++	mach_priv->extamp = devm_gpiod_get_optional(dev, "extamp",
++						    GPIOD_OUT_LOW);
++	if (IS_ERR(mach_priv->extamp)) {
++		ret = PTR_ERR(mach_priv->extamp);
++		goto err;
++	}
+ 	soc_card_data->mach_priv = mach_priv;
+ 	snd_soc_card_set_drvdata(card, soc_card_data);
+ 	mt8365_mt6357_gpio_probe(card);
