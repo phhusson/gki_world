@@ -323,23 +323,60 @@ Fixes that got there:
   `calliope_dram.bin` and `calliope2.dt`.  The stock kernel has
   `CONFIG_KEXEC` **not set**, so booting Android and kexec'ing the
   mainline kernel to keep the ACPM alive is not possible.
-- Remaining paths:
-  1. Port the vendor ACPM/cal-if/cmucal stack to 7.2, load the
-     Calliope firmware and use its QCH command to open the ISP clocks.
-  2. Implement a TEEgris TA that writes the secure CMU/QCH registers
-     and call it from the QCH helper (the TEE is already up).
+- The QCH is **not** ACPM-only: the vendor power-domain driver unlocks
+  the CMU's dynamic TZPC through the EL3 monitor before touching the QCH
+  page.  The SMC is `SMC_CMD_PREAPRE_PD_ONOFF (0x82000410)` with
+  `(EXYNOS_WAKEUP_PD_DOWN=1, dtzpc_addr, RUNTIME_PM_TZPC_GROUP=2)`;
+  `dtzpc_addr` is `CMU_<block> + 0x10204` (ISPPRE 0x17010204, ISPHQ
+  0x17710204, ISPLP 0x17410204).
+- The PD CONFIGURATION register must be written with a read-modify-write
+  of bit 0; writing the whole word clears the CMU/retention bits and the
+  next QCH access stalls.  `exynos-pm-domains.c` now does the RMW.
+- The QCH page is opened after the PDs and the D-TZPC SMC: the CMU's own
+  gate first (`ISPPRE 0x3030`, `ISPHQ 0x3024`, `ISPLP 0x3038`), then the
+  IP gates, with ENABLE=1, CLOCK_REQ=0, IGNORE_FORCE_PM=0.  The helper
+  also powers the three domains explicitly from the PMU, because the
+  fimc-is device is the only consumer.
+- Verified on the phone: `PD ISPPRE=0x1/0x1 ISPHQ=0x1/0x1 ISPLP=0x1/0x1`,
+  all three `tz_restore` SMCs return 0, and
+  `3AA0=ISPHQ=ISPLP=0x3f0001`.
+
+## DDK/RTA binaries (same session)
+
+- The vendor DDK is prelinked against the vendor's **zero-based** 39-bit
+  linear map (`__va(x) = PAGE_OFFSET + x`) and a fixed library region at
+  physical 0xfa400000.  The kernel is now built with `VA_BITS=39` and
+  `memstart_addr = 0`, and `fimc_is_lib_mem_alloc()` allocates the
+  library at 0xfa400000.  The `modem_if`/`cp_ram_logging` reservations
+  are dropped from the board DT to match the stock
+  `androidboot.cp_reserved_mem=off`.
+- The DDK's `.data` ends at the heap base; `HEAP_START` is
+  `LIB_START + SZ_16M + CDH_SIZE`, and the library vmap is
+  `SZ_16M + CDH_SIZE`, so the DDK's prelinked heap pointer lands inside
+  the mapping.
+- 7.2's `kernel_neon_begin()` needs a caller buffer; the compat shim
+  passed NULL, which tripped the `fpsimd_thread_switch` BUG.  It now
+  passes `fimc_is_fpsimd_state`.
+- The DDK `start_up` now runs through `start_up_ddk:` and prints its
+  `.text/.rodata/.bss/.data/heap` sizes.  It then NULL-derefs in its
+  heap allocator, using a list at `LIB_START + 0xf878` (the CDH header).
+  The VRA loader (`fimc_is_load_vra_bin()`) is what copies the library
+  header, but the load order is DDK → VRA, so the CDH is still zero when
+  the DDK start-up runs.  Next: initialise the CDH/VRA header before the
+  DDK start-up (or confirm the vendor's boot-time load order).
 
 ## Next blockers (in order)
 
-1. **Secure CMU/QCH (ACPM/Calliope)**: port the ACPM/cal-if/cmucal or
-   add a TEEgris TA; without one of them the 3AA/ISP cannot be
-   clocked/accessed.
-2. **RTA/MCU interface**: once the ISP clocks are on, reintroduce the
-   DDK/RTA `start_up` and audit the `os_system_funcs` callbacks it
-   blocks in; then `fimc_is_itf_open()`.
+1. **DDK CDH/heap init**: seed the CDH header at `LIB_START` before the
+   DDK `start_up`, then re-run and see whether the RTA `start_up` also
+   completes.
+2. **RTA/MCU interface**: reintroduce the RTA `start_up` and audit the
+   `os_system_funcs` callbacks; the main ISP firmware `fimc_is_fw2.bin`
+   is still missing from the vendor partition, so the front 3J1 may be
+   the only path that can produce a frame.
 3. **DMA capture** through the non-secure SMMU (0x17210000).
 
 The probe, the video nodes, the mainline-CSIS bridge, the sensor
-setfile write, the 3AA/ISP open sequence, the group-leader fix and the
-firmware load are in place; the secure ACPM/QCH access is the current
-hard blocker.
+setfile write, the 3AA/ISP open sequence, the group-leader fix, the
+QCH/CMU clocks and the prelinked DDK layout are in place; the DDK
+start-up's CDH/heap initialisation is the current hard blocker.

@@ -122,15 +122,13 @@
 			no-map;
 		};
 
-		modem_if@f0000000 {
-			reg = <0x0 0xf0000000 0xb900000>;
-			no-map;
-		};
-
-		cp_ram_logging@fb900000 {
-			reg = <0x0 0xfb900000 0x2000000>;
-			no-map;
-		};
+		/*
+		 * modem_if@f0000000 and cp_ram_logging@fb900000 are not reserved
+		 * here: the stock bootargs pass androidboot.cp_reserved_mem=off,
+		 * and the vendor FIMC-IS library is prelinked at physical
+		 * 0xfa400000, inside that window.  The mainline port has no modem
+		 * or CP logging driver, so the region is left to the ISP.
+		 */
 
 		ramoops@fd910000 {
 			compatible = "ramoops";
@@ -573,6 +571,9 @@
 			      "MUX_CIS_CLK2", "MUX_CIS_CLK3", "MUX_CIS_CLK4",
 			      "UMUX_CLKCMU_ISPHQ_BUS", "UMUX_CLKCMU_ISPLP_BUS",
 			      "UMUX_CLKCMU_ISPPRE_BUS";
+		/* The 3AA/ISP live in ISPPRE/ISPHQ/ISPLP; pm_runtime_get_sync()
+		 * in fimc_is_ischain_power() must bring all three up. */
+		power-domains = <&pd_isppre>, <&pd_isphq>, <&pd_isplp>;
 		status = "okay";
 
 		vender {
