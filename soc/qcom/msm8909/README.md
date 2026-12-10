@@ -801,6 +801,14 @@ is still running.  The correct fix is to enable the msm8909 interconnect
 provider and let it vote the sleep context (or implement the regulator sleep
 set), not to poke the bus resources directly.
 
+The msm8909 interconnect provider was then enabled
+(`CONFIG_INTERCONNECT_QCOM_MSM8909=y` plus the `qcom,msm8909-{bimc,pcnoc,snoc}`
+DT nodes).  It boots and votes the bus (some peripheral IDs return `-ENXIO`
+from the RPM, harmless), and a deep suspend now enters and exits -- but
+`vlow`/`vmin` are still 0.  So withdrawing the bus bandwidth alone does not
+trigger Vlow; the remaining forgotten vote is the PMIC regulator sleep set
+(the mainline `qcom_smd-regulator` never writes it).
+
 The `s2idle` path remains the supported, reliable suspend state.
 
 ## Build

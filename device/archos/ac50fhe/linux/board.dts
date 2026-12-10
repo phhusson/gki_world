@@ -21,18 +21,6 @@
 	compatible = "archos,ac50fhe", "qcom,msm8909";
 	chassis-type = "handset";
 
-	/*
-	 * MSM8909 vMPM: the AP-owned slice of the RPM message RAM.  The RPM
-	 * takes it over on suspend and wakes the AP on the SPMI summary IRQ.
-	 */
-	mpm_v2: mpm@601d0 {
-		compatible = "qcom,mpm-v2";
-		reg = <0x601d0 0x1000>, <0xb011008 0x4>;
-		reg-names = "vmpm", "ipc";
-		interrupt-parent = <&intc>;
-		interrupts = <GIC_SPI 171 IRQ_TYPE_EDGE_RISING>;
-	};
-
 	battery: battery {
 		compatible = "simple-battery";
 
@@ -837,5 +825,31 @@
 		gpios = <98 GPIO_ACTIVE_HIGH>;
 		output-low;
 		line-name = "spk-ext-pa";
+	};
+};
+
+/*
+ * RPM interconnect providers.  Mainline had these disabled, so the APSS never
+ * voted the BIMC/NoC bus bandwidth and the RPM kept the bootloader's active
+ * votes.  Registering the providers lets icc_sync_state push the (zero) bus
+ * votes, which is what the RPM needs to lower VDD_BIMC for Vlow.
+ */
+&soc {
+	bimc: interconnect@400000 {
+		compatible = "qcom,msm8909-bimc";
+		reg = <0x00400000 0x62000>;
+		#interconnect-cells = <1>;
+	};
+
+	pcnoc: interconnect@500000 {
+		compatible = "qcom,msm8909-pcnoc";
+		reg = <0x00500000 0x11000>;
+		#interconnect-cells = <1>;
+	};
+
+	snoc: interconnect@580000 {
+		compatible = "qcom,msm8909-snoc";
+		reg = <0x00580000 0x14000>;
+		#interconnect-cells = <1>;
 	};
 };
