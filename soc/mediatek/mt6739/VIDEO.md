@@ -66,6 +66,16 @@ The vendor kernel source is available from the `k39tv1_64_bsp` BSP:
   `libvp8dec_sa.ca7.so`, `libvp9dec_sa.ca7.so`, `libvc1dec_sa.ca7.so`).
   The H.264/HEVC *encoder* register code is exported there
   (`H264_WriteHW`, `H264_ReadHW`, `H264_WaitVENCDone`, ...).
+- **H.264 and HEVC decode are hybrid, not a self-contained hardware
+  decoder.** The cores say so: `libh264dec_sa.ca7.so` carries
+  `h264bsdDecodeSliceData_VLD_REC_*` and `libHEVCdec_sa.ca7.android.so`
+  carries `LCU_VLD_REC_thread` / `hevcd_decode_partition_row_VLD`. The CPU
+  library does the variable-length/entropy decode (`VLD`) and the VDEC
+  block does reconstruction (`REC`), synchronised through the
+  `VCodecDrvRegSync*` / `RISCWrite_VLD` helpers in
+  `libvcodec_utility.so` (`Prepare32BitsForH264`, `RISCRead_VDEC_TOP`,
+  ...). VP8 also queries the hardware (`vp8_query_HW_info`); the VP9 core
+  is pure NEON software.
 
 There is **no firmware blob**:
 
@@ -99,10 +109,11 @@ has not been verified; do not assume it.
 
 1. **Stop at the hardware map** (current state). No blob-free hardware
    decode is reachable without the closed register sequences.
-2. **Reverse-engineer the userspace VDEC sequences** into a mainline V4L2
-   driver. `libvcodec_utility.so` has a `mtk.vdec.regdump` feature and
-   `VCodecDrvRegSync*` helpers; `libvcodecdrv.so` holds the actual H.264/
-   HEVC decode register writes. This is a large, open-ended effort.
+2. **Reimplement the hybrid decode engine** (h264bsd-style VLD plus the
+   VDEC RISC/REC protocol and register writes, and the same for HEVC) as a
+   mainline V4L2 driver. `libvcodec_utility.so` has a `mtk.vdec.regdump`
+   feature and `VCodecDrvRegSync*` helpers; `libvcodecdrv.so` holds the
+   H.264/HEVC register writes. This is a large, open-ended effort.
 3. **Port the vendor shim as an out-of-tree driver** and run the vendor
    Android userspace (bionic/ION/ashmem) on top. Works only with the closed
    stack, so it is not mainline-shaped.
