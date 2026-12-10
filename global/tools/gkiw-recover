@@ -36,7 +36,7 @@ UBOOT_SERIAL = "3611017500"
 ABL_SERIAL = "530e1917"
 UBOOT_VIDPID = "18d1:4ee0"
 ABL_VIDPID = "18d1:d00d"
-EDL_VIDPID = "05c6:900e"
+EDL_VIDPIDS = ("05c6:900e", "05c6:9008")
 ACM_VIDPID = "1b8e:fada"
 
 
@@ -76,11 +76,11 @@ def detect():
             return "uboot"
         if r["vidpid"] == ABL_VIDPID and r["serial"] == ABL_SERIAL:
             return "abl"
-    for r in rows:
-        if r["vidpid"] == EDL_VIDPID:
-            return "edl"
-        if r["vidpid"] == ACM_VIDPID:
-            return "acm"
+    vidpids = {r["vidpid"] for r in rows}
+    if any(v in vidpids for v in EDL_VIDPIDS):
+        return "edl"
+    if ACM_VIDPID in vidpids:
+        return "acm"
     return "none"
 
 
@@ -122,25 +122,27 @@ def heartbeat(state, hbfd):
     ports = phone_acm_ports()
     if len(ports) < 2:
         if hbfd[0] is not None:
-            hbfd[0].close()
+            os.close(hbfd[0])
             hbfd[:] = [None, None]
         return
     path = ports[-1]
     if hbfd[1] != path:
         if hbfd[0] is not None:
-            hbfd[0].close()
+            os.close(hbfd[0])
         try:
-            fd = open(path, "wb", buffering=0)
+            fd = os.open(path, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
         except OSError:
             hbfd[:] = [None, None]
             return
         hbfd[:] = [fd, path]
         log("heartbeat on %s" % path)
     try:
-        hbfd[0].write(b"P")
+        os.write(hbfd[0], b"P")
+    except BlockingIOError:
+        pass
     except OSError:
         try:
-            hbfd[0].close()
+            os.close(hbfd[0])
         except OSError:
             pass
         hbfd[:] = [None, None]
@@ -158,6 +160,18 @@ def newest_image(image_dir, explicit):
     if not candidates:
         return None
     return max(candidates, key=lambda p: os.path.getmtime(p))
+
+
+def fastboot_getvar(serial, name):
+    """Read one fastboot variable, or None when it is unsupported."""
+    try:
+        p = subprocess.run(["fastboot", "-s", serial, "getvar", name],
+                           capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"^%s:\s*(\S+)" % re.escape(name),
+                  p.stdout + p.stderr, re.MULTILINE)
+    return m.group(1) if m else None
 
 
 def image_sig(path):
@@ -191,6 +205,10 @@ def main():
     ap.add_argument("--uboot", help="U-Boot image to install when ABL appears")
     ap.add_argument("--qdl", default="/tmp/opencode/qdl/build/qdl",
                     help="qdl binary used to reset EDL")
+    ap.add_argument("--programmer",
+                    help="Firehose programmer used for the qdl EDL reset")
+    ap.add_argument("--edl-cooldown", type=float, default=30.0,
+                    help="seconds between qdl reset attempts")
     ap.add_argument("--max-retries", type=int, default=3,
                     help="consecutive boots of one image before backing off")
     ap.add_argument("--retry-window", type=int, default=600,
@@ -210,8 +228,8 @@ def main():
     acm_since = None
     healthy = False
     hbfd = [None, None]
-    last_uboot_sig = None
     last_abl_action = 0.0
+    last_edl_try = 0.0
 
     log("watching; Ctrl-C to stop")
     if args.image:
@@ -243,7 +261,7 @@ def main():
             continue
 
         if hbfd[0] is not None:
-            hbfd[0].close()
+            os.close(hbfd[0])
             hbfd[:] = [None, None]
         healthy = False
 
@@ -274,27 +292,50 @@ def main():
             continue
 
         if state == "abl":
-            # A PMIC watchdog hard reset lands here, not in U-Boot.  Install
-            # the U-Boot image only when it changed; otherwise just reboot,
-            # which boots the already-flashed boot_a.
+            # This ABL has no `fastboot boot`; the supported path is
+            # `fastboot flash boot` (the active slot) and reboot.  A single
+            # 64 MiB download is silently rejected by this ABL even though
+            # getvar max-download-size reports more, so send sparse 512 KiB
+            # chunks and let UFS settle before the reset.
             if now - last_abl_action > 5:
                 last_abl_action = now
                 if args.uboot:
-                    sig = image_sig(args.uboot)
-                    if sig != last_uboot_sig:
-                        log("installing U-Boot: %s" % os.path.basename(args.uboot))
-                        if run(["fastboot", "-s", ABL_SERIAL, "flash", "boot_a",
-                                args.uboot], 180):
-                            last_uboot_sig = sig
-                log("ABL fastboot; rebooting to U-Boot")
-                run(["fastboot", "-s", ABL_SERIAL, "reboot"], 30)
+                    slot = fastboot_getvar(ABL_SERIAL, "current-slot")
+                    if slot:
+                        log("ABL current slot: %s" % slot)
+                    targets = ["boot"]
+                    if slot in ("a", "b"):
+                        targets.append("boot_" + slot)
+                    else:
+                        targets.append("boot_a")
+                    flashed = False
+                    for target in targets:
+                        log("ABL fastboot; flashing U-Boot to %s" % target)
+                        if run(["fastboot", "-s", ABL_SERIAL, "-S", "512K",
+                                "flash", target, args.uboot], 300):
+                            flashed = True
+                            break
+                    if flashed:
+                        time.sleep(2)
+                    log("ABL fastboot; rebooting to U-Boot")
+                    run(["fastboot", "-s", ABL_SERIAL, "reboot"], 30)
+                else:
+                    log("ABL fastboot; pass --uboot to flash it")
             time.sleep(args.interval)
             continue
 
         if state == "edl":
+            if now - last_edl_try < args.edl_cooldown:
+                time.sleep(args.interval)
+                continue
+            last_edl_try = now
             if os.path.exists(args.qdl):
-                log("EDL; resetting")
-                run([args.qdl, "reset"], 60)
+                if args.programmer:
+                    log("EDL; Firehose reset")
+                    run([args.qdl, "-s", "ufs", args.programmer, "reset"], 180)
+                else:
+                    log("EDL; resetting")
+                    run([args.qdl, "reset"], 60)
             else:
                 log("EDL; qdl not found at %s" % args.qdl)
             time.sleep(3)

@@ -1,83 +1,125 @@
 # MT6739 video decode / encode
 
-Status: **hardware mapped, power domain started**. The VDEC/VENC block exists
-and the mainline MediaTek vcodec framework is close, but MT6739 drives the
-codec through a coprocessor firmware (VPU/SCP) that is not yet ported and whose
-blob is not in the kernel tree.
+Status: **hardware mapped, VDEC/VENC power and clock gates in place, stock
+architecture identified.** MT6739 does *not* run the codec on the SCP/VPU
+with a firmware image. The VDEC is a register-level block; the vendor kernel
+driver is only a power/clock/IRQ/mmap shim and all decode register
+programming lives in MediaTek's closed Android userspace libraries. There is
+no firmware blob to load, so mainline `mtk-vcodec` cannot drive the block
+without reimplementing those register sequences.
 
 ## Hardware
 
 | Block | Base | IRQ | Notes |
 |-------|------|-----|-------|
-| VENC_GCON | `0x17000000` | | gate bits: 0 LARB, 1 VENC, 2 JPGENC, 3 VDEC |
-| SMI LARB3 | `0x17010000` | 231 | VDEC/VENC local arbiter |
-| VENC | `0x17020000` | 212 | H.264 encoder |
+| VENC_GCON | `0x17000000` | | `venc_global_con` syscon, 64 KiB; gate bits 0 LARB, 4 VENC, 8 JPGENC, 12 VDEC |
+| SMI LARB (VENCSYS) | `0x17010000` | 213/231 | vendor calls it `smi_larb1` / `smi_larb3` |
+| VENC | `0x17020000` | 212 | H.264/HEVC encoder; DT node `venc@17020000` |
 | JPEG | `0x17030000` | 214 | JPEG encoder |
-| VDEC | `0x17040000` | 215 | hardware decoder |
-| SCP SRAM | `0x10000000` | | coprocessor SRAM |
-| SCP | `0x10030000` | | coprocessor control |
+| VDEC | `0x17040000` | 215 | hardware decoder, 64 KiB window |
+| SCP SRAM | `0x10000000` | | *not* used by the codec path |
 
-The vendor `vdec_gcon` node uses `MT_CG_VDEC`, `MT_CG_VENC` (the GCON gates)
-and `MT_SCP_SYS_VDE`, `MT_SCP_SYS_VEN` (SCPSYS power/clock domains). The
-`venc_global_con` syscon is the clock provider for the three GCON gates.
+The stock device DTB describes the blocks as:
+
+```
+venc_global_con@17000000 { compatible = "mediatek,venc_global_con","syscon";
+                            reg = <0 0x17000000 0 0x10000>; #clock-cells = <1>; };
+vdec_gcon@17000000       { compatible = "mediatek,vdec_gcon";
+                            reg = <0 0x17000000 0 0x1000>;
+                            clocks = <&venc_global_con CLK_VENC_SET3_VDEC>,
+                                     <&venc_global_con CLK_VENC_SET1_VENC>,
+                                     <&scpsys SCP_SYS_VDE>, <&scpsys SCP_SYS_VEN>; };
+vdec@17040000            { compatible = "mediatek,vdec";
+                            reg = <0 0x17040000 0 0x10000>; interrupts = <GIC_SPI 215 ...>; };
+venc@17020000            { compatible = "mediatek,venc";
+                            reg = <0 0x17020000 0 0x1000>; interrupts = <GIC_SPI 212 ...>; };
+venc_jpg@17030000        { compatible = "mediatek,venc_jpg";
+                            reg = <0 0x17030000 0 0x1000>; interrupts = <GIC_SPI 214 ...>; };
+```
+
+VDEC register windows used by the stock driver:
+
+- `MISC = VDEC + 0x0000`, `VLD = VDEC + 0x1000`.
+- `VDEC_GCON + 0x10` enable, `+0x20` sub-core select (H.264/VP8/...),
+  `+0x24` deblocking.
+- IRQ is level-low; the ISR reads `MISC + 0xA4`, tests bit 16
+  (`0x10000` dec-done), then clears with `| 0x11` and `& ~0x10`. This is the
+  same protocol as mainline `VDEC_IRQ_CFG_REG = 0xa4`, `VDEC_IRQ_CFG = 0x11`,
+  `VDEC_IRQ_CLR = 0x10` in `decoder/mtk_vcodec_dec_hw.h`.
+
+## Stock architecture
+
+The vendor kernel source is available from the `k39tv1_64_bsp` BSP:
+
+- `fukehan/kernel-4.4` (and the OrangePi 4G-IOT Android 8.1 BSP,
+  `iscle/OrangePi_4G-IOT_Android_8.1_BSP`, `kernel-4.4/`), under
+  `drivers/misc/mediatek/videocodec/mt6739/`.
+- `videocodec_kernel_driver.c` (2.6 kLOC) is a *shim*: it powers the SMI LARB,
+  the `SCP_SYS_VDE`/`SCP_SYS_VEN` SCP-domain clocks and the `VENC_GCON` gates,
+  handles the decoder/encoder IRQs, HW-locking, non-cache buffer allocation
+  and `mmap()` of the physical `0x17000000` window. It never parses a
+  bitstream and never programs a decode register.
+- The register programming is in the Android userspace stack:
+  `libMtkOmxVdecEx.so` -> `libvcodecdrv.so` (`eVDecDrv*`) ->
+  `libvcodec_utility.so` / `libvcodec_oal.so` and the codec cores
+  (`libh264dec_sa.ca7.so`, `libHEVCdec_sa.ca7.android.so`,
+  `libvp8dec_sa.ca7.so`, `libvp9dec_sa.ca7.so`, `libvc1dec_sa.ca7.so`).
+  The H.264/HEVC *encoder* register code is exported there
+  (`H264_WriteHW`, `H264_ReadHW`, `H264_WaitVENCDone`, ...).
+
+There is **no firmware blob**:
+
+- No `scp` partition on the device (`/proc/partitions`, `/dev/block/by-name`).
+- No `scp.img`, `vdec_fw.bin` or similar in the stock `vendor`/`system`
+  images; `vendor/firmware` only contains WiFi/BT/FM/GPU blobs.
+- The stock kernel has no `request_firmware()` for a codec and no VPU
+  remoteproc; the only codec driver is the shim above.
 
 ## Mainline framework
 
-`drivers/media/platform/mediatek/vcodec/` already provides a V4L2 stateful and
-stateless decoder for MT8173/MT8183/MT8192/MT8195/MT8186/MT8188. It does not
-touch the codec registers directly: the decode runs on a firmware coprocessor
-and the kernel exchanges IPI messages (`vdec_ipi_msg.h`, `vdec_vpu_if.c`).
+`drivers/media/platform/mediatek/vcodec/` has a V4L2 stateful/stateless
+decoder for MT8173/MT8183/MT8192/MT8195/MT8186/MT8188, but for H.264, HEVC
+and VP9 it does **not** touch the codec registers: decode runs on a
+coprocessor firmware and the kernel exchanges IPI messages
+(`vdec_ipi_msg.h`, `vdec_vpu_if.c`). Only the VP8 decoder
+(`decoder/vdec/vdec_vp8_if.c`) programs VDEC registers directly in-kernel,
+and that is for the MT8173 register layout:
 
-Two coprocessor paths exist upstream:
-
-- **VPU** (`drivers/media/platform/mediatek/vpu/`, `mediatek,mt8173-vpu`) — the
-  MT8173-era path, closest to MT6739's generation.
-- **SCP** (`drivers/remoteproc/mtk_scp.c`, MT8183+) — the newer path; mainline
-  has no MT6739 SCP data.
-
-MT6739 has an SCP at `0x10030000` and SCP SRAM at `0x10000000`, and the vendor
-codec stack drives the VDEC through it. The first task is therefore to decide
-whether the MT6739 firmware speaks the MT8173 VPU protocol or the MT8183 SCP
-protocol; the stock `vdec_fw.bin`/SCP image and the vendor logs are the
-evidence.
-
-## Plan
-
-1. **Power/clock.** Add the `ven` (VCODEC) SCPSYS domain (SPM `0x300`, status
-   bit 7, SRAM PDN bits 5/6), the `venc_gcon` gate provider (bits 0..3) and the
-   SMI LARB3 description.
-2. **Coprocessor.** Extract the stock SCP/VDEC firmware from the `vendor`
-   partition (TWRP) and bring up the matching remoteproc path. MT6739's SCP
-   register layout has to be compared with `mtk_scp.c`; if it is the older
-   MT8173 VPU, use `mediatek/vpu`.
-3. **Decoder.** Add the MT6739 decoder platform data (`vdec_pdata`, core
-   layout, register bases) to `mtk_vcodec_dec_drv.c` and a DT node with the
-   `mediatek,mt6739-vcodec-dec` compatible, `mediatek,scp` or
-   `mediatek,vpu` phandle, clocks, power domains and SMI.
-4. **Validate.** A V4L2 stateful H.264 stream through the decoder, then HEVC/
-   VP8/VP9 as the firmware supports them. A small initramfs V4L2 test client is
-   enough for the first bring-up.
-
-## Firmware
-
-The SCP image is not part of the kernel tree.  On the stock device it lives in
-the `scp` partition (or `/vendor/firmware/scp.img`); the VDEC task is part of
-that image on MTK's SCP design.  Extract it from TWRP with:
-
-```sh
-ls -l /vendor/firmware /system/etc/firmware
-cat /proc/partitions            # find the scp partition
-dd if=/dev/block/by-name/scp of=/tmp/scp.img
+```
+MISC 0x16020000  LD 0x16021000  TOP 0x16021800  CM 0x16022000
+AD   0x16023000  AV 0x16024000  PP  0x16025000  HWD 0x16026800
+HWQ  0x16027000  HWB 0x16027800 HWG 0x16028400
 ```
 
-Keep the blob under the gki_world `firmware.yaml`/PROVENANCE rules.
+MT6739 exposes a single 64 KiB VDEC window at `0x17040000` with MISC at +0
+and VLD at +0x1000. Whether the remaining sub-blocks match the MT8173 layout
+has not been verified; do not assume it.
+
+## Options
+
+1. **Stop at the hardware map** (current state). No blob-free hardware
+   decode is reachable without the closed register sequences.
+2. **Reverse-engineer the userspace VDEC sequences** into a mainline V4L2
+   driver. `libvcodec_utility.so` has a `mtk.vdec.regdump` feature and
+   `VCodecDrvRegSync*` helpers; `libvcodecdrv.so` holds the actual H.264/
+   HEVC decode register writes. This is a large, open-ended effort.
+3. **Port the vendor shim as an out-of-tree driver** and run the vendor
+   Android userspace (bionic/ION/ashmem) on top. Works only with the closed
+   stack, so it is not mainline-shaped.
+
+## Firmware extraction notes
+
+The stock ROM was dumped through TWRP; `system`, `vendor`, `boot`, `lk`,
+`tee`, `md1img`, `spmfw`, `mcupmfw` and the rest of the non-userdata
+partitions are available locally. There is nothing codec-firmware-shaped in
+them. Keep any future blob under the repo `firmware.yaml`/PROVENANCE rules.
 
 ## Status
 
-- `ven` power domain: added to the MT6739 SCPSYS data.
-- `clk-mt6739-venc`: VENC_GCON gate provider (LARB 0, VENC 4, JPGENC 8,
-  VDEC 12) using the vendor register map (`0x0/0x4/0x8`).
-- VDEC decoder platform data, SCP/VPU remoteproc, firmware and the V4L2 test:
-  not yet.  The MT8173 decoder sub-block offsets (misc/ld/top/cm/ad/av/pp/
-  hwd/hwq/hwb/hwg) are the likely layout for the `0x17040000` window and
-  should be verified against the vendor register headers.
+- `ven` power domain (`MT6739_POWER_DOMAIN_VEN`, SPM `0x300`, status bit 7):
+  added to the MT6739 SCPSYS data.
+- `clk-mt6739-venc`: `VENC_GCON` gate provider (`mediatek,mt6739-venc-gcon`,
+  LARB 0, VENC 4, JPGENC 8, VDEC 12) using the vendor register map
+  (`0x0/0x4/0x8`).
+- VDEC/VENC DT nodes, a mainline decoder driver, SCP/VPU remoteproc and the
+  V4L2 test: not applicable until a register-level decode driver exists.
