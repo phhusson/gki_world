@@ -153,14 +153,28 @@ recovery path.
   from `0/0` to `0x54430007/0x53320000`, so the MD boot ROM is executing.
   The CCIF SRAM is still empty: the AP-side CCCI/CLDMA setup (ring buffers,
   channel enable, interrupts) is the next missing piece.
+- `0x54430007` is decoded by the vendor as **HS1 fail**
+  (`mdee_dumper_v3.c` `md_HS1_Fail_dump()` for MD_GENERATION < 6295).  In
+  other words the MD boot ROM is alive and waiting for the **AP-side
+  handshake**; it is not an image/auth failure.
+- The AP must therefore implement the CCCI boot handshake: request CCIF IRQ
+  148, reset/clear CCIF, exchange the `md_query_ap_feature` /
+  `ap_query_md_feature` runtime data (SRAM channel 15, `MD_INIT_CHK_ID
+  0x5555FFFF`) and drive the FSM through HS1/HS2 before the MD leaves the
+  boot ROM.
 
 ## Immediate next steps
 
-1. Determine the exact image layout the MD ROM expects (base vs top of the
-   256 MiB bank, md1rom vs CHECK_HEADER image) by comparing boot stats.
-2. Initialise the AP CCIF: channel enable, SRAM handshake, IRQ 148, and the
-   `md-smem` ring buffers (`ccci_md_clear_smem` + `md_ccif_ring_buf_init`).
-3. Then bring up the CCCI FSM / port layer and issue `AT+COPS=?`.
+1. Write a minimal in-kernel CCCI boot driver: map AP/MD CCIF
+   (0x10209000/0x1020a000), request IRQ 148, enable the CCIF/CLDMA gates,
+   clear the SRAM, publish the magic + MD-view smem address
+   (`0x40000800`/`0x2800`) and handle `RCHNUM`/`ACK`.
+2. Implement the runtime-data exchange and HS1/HS2 state machine.
+3. Then port the CCCI port layer (net + RPC/AT) and issue `AT+COPS=?`.
+
+Note: writing `md-smem`/the MD-side CCIF bank from `/dev/mem` faults
+(SIGBUS kills init), so the remaining work must live in a kernel driver that
+maps these regions with `memremap`/`ioremap`.
 
 ## Decision points for the owner
 

@@ -472,7 +472,9 @@ static int md_load_region(int fd, unsigned long long phys,
 			  unsigned long long src, unsigned long long len)
 {
 	static unsigned char buf[1 << 20];
-	volatile unsigned char *p = phys_map(phys, len);
+	unsigned long long base = phys & ~0xfffull;
+	unsigned long long delta = phys - base;
+	volatile unsigned char *p = phys_map(base, delta + len);
 	unsigned long long off;
 
 	if (!p) {
@@ -491,19 +493,22 @@ static int md_load_region(int fd, unsigned long long phys,
 				   src + off, (int)n);
 			return -1;
 		}
-		memcpy((void *)((volatile unsigned char *)p + off), buf, n);
+		memcpy((void *)((volatile unsigned char *)p + delta + off),
+		       buf, n);
 	}
-	munmap((void *)p, len);
+	munmap((void *)p, delta + len);
 	return 0;
 }
+
+static int md_boot_layout;
 
 static void mdboot_to_tty(void)
 {
 	static unsigned char hdr[0x200];
 	volatile unsigned char *mdreg, *stats, *ccif;
+	volatile unsigned char *infra, *smem;
 	unsigned int dsize, hsz, mdsize, dsp_off, dsp_size;
 	unsigned long long rom_src, rom_len, md_src, md_off = 0x1700000ull;
-	unsigned int last = 0xffffffff;
 	int fd, i;
 
 	if (md_power_on()) {
@@ -514,11 +519,26 @@ static void mdboot_to_tty(void)
 	mdreg = phys_map(0x20000000, 0x1000);
 	stats = phys_map(0x1020e000, 0x1000);
 	ccif = phys_map(0x10209000, 0x1000);
+	infra = phys_map(0x10001000, 0x1000);
+	smem = phys_map(0x78000000, 0x170000);
 	fd = open("/dev/mmcblk0p22", O_RDONLY);
-	if (!mdreg || !stats || !ccif || fd < 0) {
+	if (!mdreg || !stats || !ccif || !infra || fd < 0) {
 		tty_puts("mdboot: map/open failed\r\n");
 		return;
 	}
+
+	/* CCIF reset and SRAM handshake (ccci_reset_ccif_hw). */
+	MR(infra, 0x150) = 1u << 8;
+	MR(infra, 0x154) = 1u << 8;
+	for (i = 0; i < 128; i++)
+		MR(ccif, 0x100 + i * 4) = 0;
+	/* magic "nbt r" / md-view smem addr / size at the SRAM tail */
+	MR(ccif, 0x2f4) = 0x7274626eu;
+	MR(ccif, 0x2f8) = 0x40000800u;
+	MR(ccif, 0x2fc) = 0x00002800u;
+	tty_printf("mdboot: ccif sram tail %#x/%#x/%#x con=%#x\r\n",
+		   MR(ccif, 0x2f4), MR(ccif, 0x2f8), MR(ccif, 0x2fc),
+		   MR(ccif, 0x0));
 
 	if (pread(fd, hdr, sizeof(hdr), 4) != (ssize_t)sizeof(hdr)) {
 		tty_puts("mdboot: no section header\r\n");
@@ -538,9 +558,6 @@ static void mdboot_to_tty(void)
 	/* Disable the MD watchdog before releasing it. */
 	MR((phys_map(0x200f0000, 0x1000)), 0x100) = 0x55000030u;
 
-	if (md_load_region(fd, 0x8e000000ull, rom_src, rom_len))
-		return;
-
 	/* CHECK_HEADER image starts at the end of the md1rom section. */
 	if (pread(fd, hdr, sizeof(hdr), dsize) != (ssize_t)sizeof(hdr)) {
 		tty_puts("mdboot: no check header\r\n");
@@ -550,34 +567,66 @@ static void mdboot_to_tty(void)
 	dsp_off = le32(hdr + 184);
 	dsp_size = le32(hdr + 188);
 	md_src = (unsigned long long)dsize + 0x200;
-	tty_printf("mdboot: md src=%#llx len=%u dsp=%#x/%#x -> +%#llx\r\n",
-		   md_src, mdsize, dsp_off, dsp_size, md_off);
+	tty_printf("mdboot: layout=%d md src=%#llx len=%u dsp=%#x/%#x\r\n",
+		   md_boot_layout, md_src, mdsize, dsp_off, dsp_size);
 	if (mdsize == 0 || mdsize > 0x4000000) {
 		tty_puts("mdboot: md size looks wrong\r\n");
 		return;
 	}
-	if (md_load_region(fd, 0x8e000000ull + md_off, md_src, mdsize))
-		return;
+
+	switch (md_boot_layout) {
+	case 1:
+		if (md_load_region(fd, 0x8e000000ull, md_src, mdsize))
+			return;
+		if (md_load_region(fd, 0x8e000000ull + 0x10000000ull - rom_len,
+				   rom_src, rom_len))
+			return;
+		break;
+	case 2:
+		if (md_load_region(fd, 0x8e000000ull, md_src, mdsize))
+			return;
+		break;
+	case 3:
+		if (md_load_region(fd, 0x8e000000ull, rom_src, rom_len))
+			return;
+		break;
+	default:
+		if (md_load_region(fd, 0x8e000000ull, rom_src, rom_len))
+			return;
+		if (md_load_region(fd, 0x8e000000ull + md_off, md_src, mdsize))
+			return;
+		break;
+	}
 	close(fd);
 
 	tty_printf("mdboot: releasing boot vector (before %#x)\r\n",
 		   MR(mdreg, 0x24));
 	MR(mdreg, 0x24) = 1u;
 
-	for (i = 0; i < 40; i++) {
-		unsigned int s0 = MR(stats, 0x300), s1 = MR(stats, 0x304);
-		unsigned int c0 = MR(ccif, 0x100), c1 = MR(ccif, 0x104);
+	{
+		unsigned int lp0 = 0xffffffff, lp1 = 0xffffffff;
 
-		if (s0 != last) {
-			tty_printf("mdboot: stats %#x %#x ccif %#x %#x\r\n",
-				   s0, s1, c0, c1);
-			last = s0;
+		for (i = 0; i < 15; i++) {
+			unsigned int s0 = MR(stats, 0x300), s1 = MR(stats, 0x304);
+			unsigned int con = MR(ccif, 0x0), busy = MR(ccif, 0x4);
+			unsigned int rch = MR(ccif, 0x10);
+			unsigned int c0 = MR(ccif, 0x100), c1 = MR(ccif, 0x104);
+			unsigned int m0 = smem ? MR(smem, 0x0) : 0;
+			unsigned int m1 = smem ? MR(smem, 0x4) : 0;
+
+			if (s0 != lp0 || s1 != lp1) {
+				tty_printf("mdboot: stat=%#x/%#x ccif=%#x/%#x rch=%#x sram=%#x/%#x smem=%#x/%#x\r\n",
+					   s0, s1, con, busy, rch, c0, c1, m0, m1);
+				lp0 = s0;
+				lp1 = s1;
+			}
+			usleep(200000);
 		}
-		usleep(100000);
 	}
-	tty_printf("mdboot: final stats %#x %#x ccif %#x %#x\r\n",
-		   MR(stats, 0x300), MR(stats, 0x304),
-		   MR(ccif, 0x100), MR(ccif, 0x104));
+	tty_printf("mdboot: final stat=%#x/%#x ccif=%#x/%#x rch=%#x sram=%#x/%#x\r\n",
+		   MR(stats, 0x300), MR(stats, 0x304), MR(ccif, 0x0),
+		   MR(ccif, 0x4), MR(ccif, 0x10), MR(ccif, 0x100),
+		   MR(ccif, 0x104));
 }
 
 static void md_dump(const char *name, unsigned long long phys, size_t size,
@@ -913,6 +962,16 @@ static void handle(const char *line)
 	} else if (!strcmp(line, "regs")) {
 		regs_to_tty();
 	} else if (!strcmp(line, "mdboot")) {
+		md_boot_layout = 0;
+		mdboot_to_tty();
+	} else if (!strcmp(line, "mdbootmd")) {
+		md_boot_layout = 1;
+		mdboot_to_tty();
+	} else if (!strcmp(line, "mdbootmdonly")) {
+		md_boot_layout = 2;
+		mdboot_to_tty();
+	} else if (!strcmp(line, "mdbootromonly")) {
+		md_boot_layout = 3;
 		mdboot_to_tty();
 	} else if (!strcmp(line, "mdpower")) {
 		mdpower_to_tty();
