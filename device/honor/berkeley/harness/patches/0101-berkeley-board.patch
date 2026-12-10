@@ -44,10 +44,10 @@ index 22f10c8e..6b21e35c 100644
  
 diff --git a/arch/arm/dts/hi3670-berkeley.dts b/arch/arm/dts/hi3670-berkeley.dts
 new file mode 100644
-index 00000000..d0dadedc
+index 00000000..670d06b3
 --- /dev/null
 +++ b/arch/arm/dts/hi3670-berkeley.dts
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,166 @@
 +// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 +/*
 + * gki_world development bootloader device tree for the Honor View 10
@@ -71,6 +71,7 @@ index 00000000..d0dadedc
 +
 +	aliases {
 +		serial0 = &nulldev_serial;
++		i2c3 = &i2c3;
 +	};
 +
 +	chosen {
@@ -168,6 +169,21 @@ index 00000000..d0dadedc
 +		status = "okay";
 +	};
 +
++	/* i2c3 carries the LM36923 backlight controller at 0x36. */
++	i2c_clk: i2c-clk {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <111000000>;
++	};
++
++	i2c3: i2c@fdf0c000 {
++		compatible = "snps,designware-i2c";
++		reg = <0x0 0xfdf0c000 0x0 0x1000>;
++		clocks = <&i2c_clk>;
++		clock-frequency = <100000>;
++		status = "okay";
++	};
++
 +	/*
 +	 * Kirin 970 USB3 OTG wrapper at 0xff200000 and the DWC3 core at
 +	 * 0xff100000.  The first stage already powers the controller and PHY
@@ -245,10 +261,10 @@ index 00000000..7b8d6939
 +obj-y := berkeley.o
 diff --git a/board/honor/berkeley/berkeley.c b/board/honor/berkeley/berkeley.c
 new file mode 100644
-index 00000000..a3d91235
+index 00000000..80a05241
 --- /dev/null
 +++ b/board/honor/berkeley/berkeley.c
-@@ -0,0 +1,681 @@
+@@ -0,0 +1,956 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * Honor View 10 (BKL, Kirin 970 / hi3670) development board
@@ -272,10 +288,15 @@ index 00000000..a3d91235
 +#include <dm/uclass.h>
 +#include <env.h>
 +#include <fastboot.h>
++#include <fdt_support.h>
++#include <fdtdec.h>
 +#include <gkiw.h>
++#include <i2c.h>
 +#include <init.h>
++#include <linux/bitops.h>
 +#include <linux/delay.h>
 +#include <linux/kernel.h>
++#include <linux/math64.h>
 +#include <linux/sizes.h>
 +#include <linux/string.h>
 +#include <scsi.h>
@@ -851,6 +872,273 @@ index 00000000..a3d91235
 +	return 0;
 +}
 +
++/*
++ * Battery gauge and backlight.
++ *
++ * The BKL fuel gauge is inside the Hi6421v600 PMIC on SPMI: the coulomb
++ * counter exposes VBAT at 0x384 and the signed battery current at 0x382.
++ * The main backlight is an LM36923 on i2c3/0x36; the first stage leaves it
++ * on for the boot logo, so U-Boot only needs to write the enable/brightness
++ * registers to blank it.
++ */
++#define HI3670_SPMI_BASE	0xfff24000UL
++#define HI3670_SPMI_CHANNEL	2
++#define HI3670_SPMI_CH_OFFSET	0x300
++#define HI3670_SPMI_SLAVE_OFFSET 0x20
++#define HI3670_SPMI_CMD		0x100
++#define HI3670_SPMI_STATUS	0x200
++#define HI3670_SPMI_RDATA0	0x204
++#define HI3670_SPMI_CMD_EN	BIT(31)
++#define HI3670_SPMI_CMD_EXT_READ_L 6
++#define HI3670_SPMI_DONE	BIT(0)
++#define HI3670_SPMI_FAIL	BIT(2)
++
++#define HI6421V600_COUL_CURRENT	0x382
++#define HI6421V600_COUL_VOLTAGE	0x384
++
++#define LM36923_I2C_BUS		3
++#define LM36923_I2C_ADDR	0x36
++#define LM36923_REG_ENABLE	0x10
++#define LM36923_REG_BRT_L	0x18
++#define LM36923_REG_BRT_M	0x19
++
++int gkiw_fastboot_battery(const char *name, char *value, int len);
++
++static int gkiw_spmi_read_byte(u8 sid, u16 addr, u8 *val)
++{
++	void __iomem *base = (void __iomem *)(HI3670_SPMI_BASE +
++		HI3670_SPMI_CH_OFFSET * HI3670_SPMI_CHANNEL +
++		HI3670_SPMI_SLAVE_OFFSET * sid);
++	u32 cmd, status = 0;
++	int i;
++
++	cmd = HI3670_SPMI_CMD_EN |
++	      (HI3670_SPMI_CMD_EXT_READ_L << 24) |
++	      (sid << 16) | addr;
++	writel(cmd, base + HI3670_SPMI_CMD);
++
++	for (i = 0; i < 1000; i++) {
++		status = readl(base + HI3670_SPMI_STATUS);
++		if (status & HI3670_SPMI_DONE)
++			break;
++		udelay(1);
++	}
++
++	if (i == 1000 || (status & HI3670_SPMI_FAIL))
++		return -EIO;
++
++	/* The controller returns the byte in the high byte of RDATA0. */
++	*val = readl(base + HI3670_SPMI_RDATA0) >> 24;
++	return 0;
++}
++
++static int gkiw_coul_read16(u16 addr, s16 *val)
++{
++	u8 lo, hi;
++
++	if (gkiw_spmi_read_byte(0, addr, &lo) ||
++	    gkiw_spmi_read_byte(0, addr + 1, &hi))
++		return -EIO;
++
++	*val = (s16)(lo | (hi << 8));
++	return 0;
++}
++
++int gkiw_board_battery_uv(int *uv)
++{
++	s16 raw;
++	s64 t;
++
++	if (gkiw_coul_read16(HI6421V600_COUL_VOLTAGE, &raw))
++		return -EIO;
++
++	/* INVALID_TO_UPDATE_FCC is bit 15 in the vendor conversion. */
++	raw &= ~(s16)0x8000;
++
++	t = (s64)raw * 2400000;
++	t = div64_s64(t, 10661);
++	t = t * 1014000;
++	t = div64_s64(t, 1000000);
++
++	*uv = (int)t;
++	return 0;
++}
++
++int gkiw_board_battery_current(int *ua)
++{
++	s16 raw;
++	s64 t;
++
++	if (gkiw_coul_read16(HI6421V600_COUL_CURRENT, &raw))
++		return -EIO;
++
++	t = (s64)raw * 5000000;
++	t = div64_s64(t, 10661);
++
++	/*
++	 * The PMIC reports negative current while charging (bit 15 set).
++	 * Expose the gkiw convention instead: positive is charging.
++	 */
++	*ua = -(int)t;
++	return 0;
++}
++
++int gkiw_fastboot_battery(const char *name, char *value, int len)
++{
++	int uv, ua;
++
++	if (!strcmp(name, "battery-voltage")) {
++		if (gkiw_board_battery_uv(&uv))
++			return -ENODATA;
++		snprintf(value, len, "%d", (uv + 500) / 1000);
++		return 0;
++	}
++
++	if (gkiw_board_battery_current(&ua))
++		return -ENODATA;
++
++	if (!strcmp(name, "battery-current")) {
++		snprintf(value, len, "%d", ua / 1000);
++	} else if (!strcmp(name, "battery-current-sign")) {
++		snprintf(value, len, "%d", ua > 0 ? 1 : ua < 0 ? -1 : 0);
++	} else if (!strcmp(name, "charger-online")) {
++		snprintf(value, len, "%d", ua > 0);
++	} else if (!strcmp(name, "battery-status")) {
++		snprintf(value, len, "%s",
++			 ua > 0 ? "charging" : ua < 0 ? "discharging" : "idle");
++	} else {
++		return -ENOENT;
++	}
++
++	return 0;
++}
++
++static void gkiw_i2c3_init(void)
++{
++	void __iomem *pmx0 = (void __iomem *)0xe896c000UL;
++	void __iomem *pmx2 = (void __iomem *)0xe896c800UL;
++
++	/* Release the i2c3 clock gate and reset. */
++	setbits_le32((void __iomem *)HI3670_PERI_CRG_BASE + 0x20, 1 << 7);
++	writel(BIT(7), (void __iomem *)HI3670_PERI_CRG_BASE + 0x7c);
++
++	/* GPIO006/007 function 1, drive strength 0x20 (I2C3 SCL/SDA). */
++	writel(0x01, pmx0 + 0x10);
++	writel(0x01, pmx0 + 0x14);
++	writel(0x20, pmx2 + 0x14);
++	writel(0x20, pmx2 + 0x18);
++}
++
++static int gkiw_i2c_reg_write(u8 bus, u8 addr, u8 reg, u8 val)
++{
++	struct udevice *dev;
++	int ret;
++
++	ret = i2c_get_chip_for_busnum(bus, addr, 1, &dev);
++	if (ret)
++		return ret;
++
++	return dm_i2c_write(dev, reg, &val, 1);
++}
++
++int gkiw_board_backlight(int level_1024)
++{
++	u16 level;
++	int ret;
++
++	gkiw_i2c3_init();
++
++	if (level_1024 <= 0)
++		return gkiw_i2c_reg_write(LM36923_I2C_BUS, LM36923_I2C_ADDR,
++					  LM36923_REG_ENABLE, 0x00);
++
++	if (level_1024 > 1023)
++		level_1024 = 1023;
++
++	level = (u16)((level_1024 * 2047) / 1023);
++	ret = gkiw_i2c_reg_write(LM36923_I2C_BUS, LM36923_I2C_ADDR,
++				 LM36923_REG_ENABLE, 0x0f);
++	if (ret)
++		return ret;
++	ret = gkiw_i2c_reg_write(LM36923_I2C_BUS, LM36923_I2C_ADDR,
++				 LM36923_REG_BRT_L, level & 0x07);
++	if (ret)
++		return ret;
++
++	return gkiw_i2c_reg_write(LM36923_I2C_BUS, LM36923_I2C_ADDR,
++				  LM36923_REG_BRT_M, level >> 3);
++}
++
++/*
++ * On a weak USB port the phone can still be discharging while plugged in.
++ * Turn the panel backlight off in that case; the fastboot link and the
++ * persistent log stay alive.
++ */
++static void gkiw_power_check(void)
++{
++	int uv = 0, ua = 0;
++	bool have_current = !gkiw_board_battery_current(&ua);
++
++	if (!gkiw_board_battery_uv(&uv))
++		printf("gkiw: battery %d mV", (uv + 500) / 1000);
++	if (have_current)
++		printf(", %d mA (%s)",
++		       (ua < 0 ? -ua : ua) / 1000,
++		       ua < 0 ? "discharging" : ua > 0 ? "charging" : "idle");
++	printf("\n");
++
++	/*
++	 * Near full the gauge can show a small discharge current just from
++	 * the AP load even while the pack is effectively topped off.  Only
++	 * save panel power when the pack is actually low enough to matter.
++	 */
++	if (have_current && ua < 0 && uv < 4200000) {
++		printf("gkiw: discharging below 4.2 V, turning display off\n");
++#if CONFIG_IS_ENABLED(VIDEO)
++		video_sync_all();
++#endif
++		if (gkiw_board_backlight(0))
++			printf("gkiw: backlight off failed\n");
++	}
++}
++
++/*
++ * The stock first stage passes its vendor DTB in x0.  U-Boot keeps that
++ * pointer, and its /chosen/bootargs carries androidboot.serialno=..., so use
++ * the real phone serial for the USB gadget instead of the gkiw placeholder.
++ */
++static void gkiw_set_serial_from_prev_fdt(void)
++{
++	phys_addr_t addr = get_prev_bl_fdt_addr();
++	struct fdt_header *fdt = (struct fdt_header *)addr;
++	const char *bootargs, *p;
++	char serial[32];
++	int node, len, i;
++
++	if (!addr || !fdt_valid(&fdt))
++		return;
++
++	node = fdt_path_offset(fdt, "/chosen");
++	if (node < 0)
++		return;
++
++	bootargs = fdt_getprop(fdt, node, "bootargs", &len);
++	if (!bootargs)
++		return;
++
++	p = strstr(bootargs, "androidboot.serialno=");
++	if (!p)
++		return;
++	p += strlen("androidboot.serialno=");
++
++	for (i = 0; i < (int)sizeof(serial) - 1 && p[i] && p[i] != ' '; i++)
++		serial[i] = p[i];
++	serial[i] = '\0';
++
++	if (serial[0])
++		env_set("serial#", serial);
++}
++
 +void mmu_setup(void)
 +{
 +	u64 mmfr0, ips, tcr;
@@ -909,6 +1197,7 @@ index 00000000..a3d91235
 +	env_set("serial#", "GKIWBERKELEY");
 +	env_set("board", "gkiw-berkeley");
 +	env_set("platform", "hi3670");
++	gkiw_set_serial_from_prev_fdt();
 +
 +	gkiw_ramoops_sync(NULL);
 +	cyclic_register(&gkiw_ramoops_cyclic, gkiw_ramoops_sync, 1000000,
@@ -925,6 +1214,8 @@ index 00000000..a3d91235
 +#endif
 +
 +	gkiw_pstore_markers();
++	gkiw_i2c3_init();
++	gkiw_power_check();
 +
 +	return 0;
 +}

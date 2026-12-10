@@ -199,7 +199,6 @@ static void klog(const char *fmt, ...)
 static void diag_reboot(const char *why)
 {
 	klog("gkiw: %s; rebooting for diagnostics\n", why);
-	sync();
 	reboot(RB_AUTOBOOT);
 	sleep(5);
 	reboot(RB_AUTOBOOT);
@@ -377,6 +376,9 @@ static void stock_firmware(void)
 		logmsg("gkiw: mount /dev/sde5: %s\n", strerror(errno));
 		return;
 	}
+	system("mkdir -p /firmware /vendor/firmware_mnt; "
+	       "ln -sf /mnt/sde5/image /firmware/image; "
+	       "ln -sf /mnt/sde5/image /vendor/firmware_mnt/image");
 	make_dir("/lib/firmware");
 
 	ret = system(
@@ -492,7 +494,14 @@ static void watchdog_daemon(void)
 	signal(SIGHUP, SIG_IGN);
 	signal(SIGPIPE, SIG_IGN);
 
-	wdt = open("/dev/watchdog", O_WRONLY);
+	/*
+	 * Prefer the PM8998 PON watchdog (watchdog1): the AP/KPSS block is
+	 * the one that does not bite reliably on this board.  The PMIC
+	 * hard reset lands in EDL/ABL, which the host loop can recover.
+	 */
+	wdt = open("/dev/watchdog1", O_WRONLY);
+	if (wdt < 0)
+		wdt = open("/dev/watchdog", O_WRONLY);
 	if (wdt < 0) {
 #ifdef GKIW_WDT_MMIO_BASE
 		if (!mmio_wdt_init()) {
@@ -501,7 +510,7 @@ static void watchdog_daemon(void)
 		} else
 #endif
 		{
-			klog("gkiw-wdt: no /dev/watchdog: %s\n", strerror(errno));
+			klog("gkiw-wdt: no /dev/watchdog1/0: %s\n", strerror(errno));
 			return;
 		}
 	}
@@ -631,8 +640,7 @@ static void watchdog_daemon(void)
 			 */
 			klog("gkiw-wdt: host lost for %ds, rebooting\n",
 			     GKIW_WDT_REBOOT);
-			sync();
-			reboot(RB_AUTOBOOT);
+					reboot(RB_AUTOBOOT);
 			sleep(5);
 			reboot(RB_AUTOBOOT);
 		}
@@ -640,8 +648,7 @@ static void watchdog_daemon(void)
 		    time(NULL) - attached > GKIW_WDT_ATTACH_GRACE) {
 			klog("gkiw-wdt: no host heartbeat in %ds, rebooting\n",
 			     GKIW_WDT_ATTACH_GRACE);
-			sync();
-			reboot(RB_AUTOBOOT);
+					reboot(RB_AUTOBOOT);
 			sleep(5);
 			reboot(RB_AUTOBOOT);
 		}
