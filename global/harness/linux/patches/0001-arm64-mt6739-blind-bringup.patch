@@ -1976,6 +1976,37 @@ index 09feb454a..cdf471269 100644
  	},
  	.probe = mt6357_regulator_probe,
  	.id_table = mt6357_platform_ids,
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+index d7293977f..676819e56 100644
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -69,6 +69,15 @@ config MTK_MMSYS
+ 	  Say yes here to add support for the MediaTek Multimedia
+ 	  Subsystem (MMSYS).
+ 
++config MTK_MT6739_VDEC_PROBE
++	tristate "MediaTek MT6739 VDEC read-only reset probe"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on COMMON_CLK
++	help
++	  Bring-up probe for the MT6739 video decoder.  It powers the VDEC
++	  and MM power domains, enables the VDEC/LARB gates and logs the
++	  register blocks' reset values.  It writes no decoder register.
++
+ config MTK_SVS
+ 	tristate "MediaTek Smart Voltage Scaling(SVS)"
+ 	depends on NVMEM_MTK_EFUSE && NVMEM
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index 0665573e3..fdba7eac4 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -7,5 +7,6 @@ obj-$(CONFIG_MTK_PMIC_WRAP) += mtk-pmic-wrap.o
+ obj-$(CONFIG_MTK_REGULATOR_COUPLER) += mtk-regulator-coupler.o
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
++obj-$(CONFIG_MTK_MT6739_VDEC_PROBE) += mt6739-vdec-probe.o
+ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
+ obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
 diff --git a/drivers/soc/mediatek/mt6739-mmsys.h b/drivers/soc/mediatek/mt6739-mmsys.h
 new file mode 100644
 index 000000000..828e409d2
@@ -2028,6 +2059,159 @@ index 000000000..828e409d2
 +};
 +
 +#endif /* __SOC_MEDIATEK_MT6739_MMSYS_H */
+diff --git a/drivers/soc/mediatek/mt6739-vdec-probe.c b/drivers/soc/mediatek/mt6739-vdec-probe.c
+new file mode 100644
+index 000000000..a014d1379
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6739-vdec-probe.c
+@@ -0,0 +1,147 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6739 VDEC read-only reset probe.
++ *
++ * Bring-up aid for the register-level VDEC: power the VDEC (and MM, its
++ * hardware parent) power domains, enable the VDEC/LARB gates, read the
++ * candidate register blocks and log their reset values.  It writes no
++ * decoder register and starts no decode.
++ */
++
++#include <linux/clk.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++
++struct mt6739_vdec_probe {
++	struct device *dev;
++	void __iomem *vdec;
++	void __iomem *gcon;
++	void __iomem *larb;
++	struct clk *vdec_clk;
++	struct clk *larb_clk;
++};
++
++struct vdec_block {
++	const char *name;
++	u32 off;
++};
++
++/*
++ * Candidate block bases inside the 0x17040000 window, from the vendor
++ * H.264 HAL.  MT6739 orders them differently from MT8173/MT6797, so the
++ * probe reads the same signature offsets at every candidate and lets the
++ * reset values identify each block.
++ */
++static const struct vdec_block vdec_blocks[] = {
++	{ "vld",      0x0000 },
++	{ "vld_top",  0x0800 },
++	{ "mc",       0x1000 },
++	{ "avc_vld",  0x2000 },
++	{ "avc_mv",   0x3000 },
++	{ "pp",       0x4000 },
++	{ "misc",     0x5000 },
++	{ "hevc_vld", 0x8000 },
++};
++
++/* Offsets that identify a block from the vendor reset sequence. */
++static const u32 signature_offs[] = {
++	0x04, 0x84, 0xa4, 0xc8, 0xcc, 0xf4, 0x108, 0x178,
++};
++
++static int mt6739_vdec_probe_probe(struct platform_device *pdev)
++{
++	struct mt6739_vdec_probe *p;
++	unsigned int i, j;
++	int ret;
++
++	p = devm_kzalloc(&pdev->dev, sizeof(*p), GFP_KERNEL);
++	if (!p)
++		return -ENOMEM;
++	p->dev = &pdev->dev;
++
++	p->vdec = devm_platform_ioremap_resource_byname(pdev, "vdec");
++	if (IS_ERR(p->vdec))
++		return PTR_ERR(p->vdec);
++	p->gcon = devm_platform_ioremap_resource_byname(pdev, "gcon");
++	if (IS_ERR(p->gcon))
++		return PTR_ERR(p->gcon);
++	p->larb = devm_platform_ioremap_resource_byname(pdev, "larb");
++	if (IS_ERR(p->larb))
++		return PTR_ERR(p->larb);
++
++	p->vdec_clk = devm_clk_get(&pdev->dev, "vdec");
++	if (IS_ERR(p->vdec_clk))
++		return dev_err_probe(&pdev->dev, PTR_ERR(p->vdec_clk),
++				     "cannot get the VDEC clock\n");
++	p->larb_clk = devm_clk_get(&pdev->dev, "larb");
++	if (IS_ERR(p->larb_clk))
++		return dev_err_probe(&pdev->dev, PTR_ERR(p->larb_clk),
++				     "cannot get the LARB clock\n");
++
++	pm_runtime_enable(&pdev->dev);
++	ret = pm_runtime_resume_and_get(&pdev->dev);
++	if (ret) {
++		pm_runtime_disable(&pdev->dev);
++		return dev_err_probe(&pdev->dev, ret,
++				     "VDEC domain did not power on\n");
++	}
++
++	ret = clk_prepare_enable(p->vdec_clk);
++	if (ret)
++		dev_err(p->dev, "cannot enable the VDEC clock: %d\n", ret);
++	ret = clk_prepare_enable(p->larb_clk);
++	if (ret)
++		dev_err(p->dev, "cannot enable the LARB clock: %d\n", ret);
++
++	dev_info(p->dev, "VDEC probe: vdec %lu Hz, larb %lu Hz\n",
++		 clk_get_rate(p->vdec_clk), clk_get_rate(p->larb_clk));
++
++	dev_info(p->dev, "GCON 00=%08x 04=%08x 08=%08x 10=%08x 14=%08x 18=%08x 1c=%08x\n",
++		 readl(p->gcon + 0x00), readl(p->gcon + 0x04),
++		 readl(p->gcon + 0x08), readl(p->gcon + 0x10),
++		 readl(p->gcon + 0x14), readl(p->gcon + 0x18),
++		 readl(p->gcon + 0x1c));
++	dev_info(p->dev, "LARB 00=%08x fc0=%08x\n",
++		 readl(p->larb + 0x00), readl(p->larb + 0xfc0));
++
++	for (i = 0; i < ARRAY_SIZE(vdec_blocks); i++) {
++		const struct vdec_block *b = &vdec_blocks[i];
++		char line[256];
++		int n = 0;
++
++		for (j = 0; j < ARRAY_SIZE(signature_offs); j++)
++			n += scnprintf(line + n, sizeof(line) - n, " %02x=%08x",
++				       signature_offs[j],
++				       readl(p->vdec + b->off + signature_offs[j]));
++		dev_info(p->dev, "VDEC %-8s +0x%04x:%s\n", b->name, b->off, line);
++	}
++
++	clk_disable_unprepare(p->larb_clk);
++	clk_disable_unprepare(p->vdec_clk);
++	pm_runtime_put_sync(&pdev->dev);
++	pm_runtime_disable(&pdev->dev);
++
++	dev_info(p->dev, "VDEC probe: done\n");
++	return 0;
++}
++
++static const struct of_device_id mt6739_vdec_probe_of_match[] = {
++	{ .compatible = "mediatek,mt6739-vdec-probe" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, mt6739_vdec_probe_of_match);
++
++static struct platform_driver mt6739_vdec_probe_driver = {
++	.probe = mt6739_vdec_probe_probe,
++	.driver = {
++		.name = "mt6739-vdec-probe",
++		.of_match_table = mt6739_vdec_probe_of_match,
++	},
++};
++module_platform_driver(mt6739_vdec_probe_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6739 VDEC read-only reset probe");
++MODULE_LICENSE("GPL");
 diff --git a/drivers/soc/mediatek/mtk-mmsys.c b/drivers/soc/mediatek/mtk-mmsys.c
 index bb4639ca0..47af57fb8 100644
 --- a/drivers/soc/mediatek/mtk-mmsys.c
