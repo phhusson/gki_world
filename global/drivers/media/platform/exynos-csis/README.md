@@ -309,10 +309,18 @@ writes:
 
 The same `0xB2000201` call issued from the normal-world kernel returns
 `-1`: the fastcall is bootloader-only.  So the secure-camera DECPROT
-state is set by S-Boot and cannot be changed from Linux.  The next work
-is therefore in the boot chain: match the stock S-Boot TZPC configuration
-(or add the fastcall to the bootloader), after which the non-secure SMMU
-set up above will translate the CSIS VCDMA writes.
+state is set by S-Boot and cannot be changed from Linux.  The receiver itself is the committed deliverable for now
+(**receiver-only**: CSIS2 locks, counts frames, and exposes D-PHY/CSIS
+registers via sysfs; no DMA into memory).
+
+The VCDMA looks like it is reserved for the secure-camera feature: the
+normal camera path is CSIS -> 3AA (ISP) on-the-fly, with the ISP's own
+DMA (3AA0/3AA1, on the same non-secure SMMU at 0x17210000) writing to a
+normal buffer.  The next work is therefore the ISP path: bring up the
+ISPPRE/ISPHQ domains and clocks, switch CSIS2 to OTF output, program
+3AA0, and capture from the ISP DMA.  The SMMU/QCH groundwork above
+(mainline exynos-iommu with the ISPPRE QCH SMC) is what the ISP DMA
+needs too.
 
 ## Vendor references
 
