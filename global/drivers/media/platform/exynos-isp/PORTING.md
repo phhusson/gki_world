@@ -263,15 +263,25 @@ Fixes that got there:
 - With the vendor DDK/RTA `start_up` calls **temporarily skipped** for
   bring-up, `V4L2_CID_IS_END_OF_STREAM` returns, the HAL version is
   accepted, and `S_INPUT` succeeds on SS1 and 3AA.
-- `S_INPUT` on the ISP (or a 3AA-only run, where the 3AA S_INPUT is the
-  second group) triggers the full `fimc_is_ischain_init()` and returns
-  `-EINVAL`.  The error path then wedges the shell (log flood and/or
-  3AA/ISP register access), so the exact `merr` is not readable from
-  `dmesg`; a 3AA-only run reproduces it.
-- Closing the ISP node after that failure crashes in
+- The sensor `device->instance` is 1, because
+  `fimc_is_sensor_probe()` seeds `v4l2_device_set_name()` with the DT
+  `id` (`1`).  The ischain instance is 0.  The sensor group therefore
+  lands in `groupmgr->leader[1]`, while the ischain looks at
+  `leader[0]`.  The 3AA `S_INPUT` must set the stream-leader bit
+  (`input = (1 << 16) | (0x72 << 8) | (1 << 4) | 1`) so the 3AA group
+  becomes `leader[0]`.
+- With `leader=0`, the second group `S_INPUT` fails with `-EINVAL`
+  from `fimc_is_groupmgr_init()` ("stream leader is not selected") and
+  the error path wedges the shell.  Distinct errnos were added to
+  `fimc_is_ischain_init()` to identify later failures without `dmesg`.
+- With `leader=1`, the 3AA `S_INPUT` gets past the group manager and
+  the ioctl **does not return**: it hangs in the MCU/`fimc_is_itf_open`
+  path because the RTA/MCU firmware is not booted.  The shell is
+  blocked in the ioctl.
+- Closing the ISP node after a failed init crashes in
   `fimc_is_itf_power_down()` because the library function table is
-  uninitialized (the `start_up` was skipped).  The test tool now keeps
-  the video nodes open so the shell can still read `dmesg`.
+  uninitialized (the `start_up` was skipped).  The test tool keeps the
+  video nodes open so the shell can still read `dmesg`.
 - The library `start_up` itself hard-hangs the system.  The
   `fimc_is_lib.bin` binary contains no `smc` instructions, and the
   `os_system_funcs` table layout matches the S10e `fimc-is2-f62`
@@ -283,24 +293,19 @@ Fixes that got there:
 
 ## Next blockers (in order)
 
-1. **3AA/ISP IP clocks**: the mainline `exynos9820` clock driver lacks
-   the IP gates (`GATE_IS_ISPHQ_ISPHQ`, `GATE_IS_ISPPRE_3AA0`,
-   `GATE_IS_ISPLP_ISPLP`, ...).  The driver logs
-   `clk_target_list is NULL` and continues, but the full init then
-   fails/wedges.  Port the vendor gate table entries and verify they
-   are enabled before the full init.
-2. **Locate the `-EINVAL` step** in `fimc_is_ischain_init()` without
-   relying on `dmesg`: return distinct error codes or stash the step in
-   a persistent buffer.  Likely candidates are
-   `fimc_is_vender_cal_load()` (the front 3J1 has no EEPROM) and
-   `fimc_is_vender_setfile_sel()`.
-3. **Library `start_up`**: once the clocks and init path are stable,
-   reintroduce the DDK/RTA `start_up` and audit the
-   `os_system_funcs` callbacks it blocks in (timer/interrupt/task
-   setup).
-4. **RTA/MCU firmware and DMA capture** through the non-secure SMMU
-   (0x17210000).
+1. **RTA/MCU firmware boot**: the 3AA `S_INPUT` now hangs in
+   `fimc_is_itf_open()`.  Load/boot `fimc_is_fw_mcu.bin` (and the RTA
+   image) before the full ischain init, and check the MCU mailbox/IRQ
+   path.  The firmware partition is already mounted and the firmware
+   path set.
+2. **Library `start_up`**: once the MCU interface is alive, reintroduce
+   the DDK/RTA `start_up` and audit the `os_system_funcs` callbacks it
+   blocks in (timer/interrupt/task setup).
+3. **3AA/ISP IP clocks**: the mainline `exynos9820` clock driver lacks
+   the IP gates (`GATE_IS_ISPHQ_ISPHQ`, `GATE_IS_ISPPRE_3AA0`, ...);
+   the driver logs `clk_target_list is NULL` but continues.
+4. **DMA capture** through the non-secure SMMU (0x17210000).
 
 The probe, the video nodes, the mainline-CSIS bridge, the sensor
-setfile write, the 3AA/ISP open sequence and the firmware load are in
-place; 1-4 are the remaining capture work.
+setfile write, the 3AA/ISP open sequence, the group-leader fix and the
+firmware load are in place; 1-4 are the remaining capture work.
