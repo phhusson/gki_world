@@ -67,9 +67,26 @@ member changes, 16+ removed-API calls (ION/iovmm, `dma_buf_kmap`,
 `__dma_map_area`, `ktime_to_timeval`, ...), and the two vendor SoC
 headers.
 
-Next: V4L2 callback/struct migration (the largest single item), ION /
-iovmm replacement, the removed-API shims, the two SoC headers, then the
-RTA/MCU firmware stack.
+The first waves are now fixed: the video/3aa/isp nodes, `fimc-is-mem`,
+`fimc-is-groupmgr`, `fimc-is-video`, the vendor CSIS glue and the
+vendor-include SoC headers compile.  With the fatal headers gone the
+build reaches the **rest** of the tree and reports a second wave of 153
+errors in the previously-unreached files:
+
+```text
+fimc-is-time.c        timeval/do_gettimeofday/ktime_get_ts
+fimc-is-binary.c      vmalloc include, KSTAT_QUERY_FLAGS
+fimc-is-work.c        in_irq -> in_hardirq
+sec_debug.h           vendor header conflicts with 7.2 (alloc_tag,
+                      auto_comment) -> should be stubbed
+resourcemgr.c         map_vm_area, phys_addr_t from void*
+dt.c                  pinctrl include
+setup-fimc-is-module  __gpio_set_value
+interface-wrap.c      fpsimd_get/put
+```
+
+Next: the same mechanical API pass over the remaining files, then the
+ION/iovmm replacement, the RTA/MCU firmware stack and DMA capture.
 
 ## Next blockers (in order)
 
