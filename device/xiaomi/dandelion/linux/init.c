@@ -11,6 +11,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/klog.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -33,10 +34,26 @@ static void klog(const char *fmt, ...)
 		write(kmsg, buf, n);
 }
 
+static void tty_write_all(const char *s, size_t len)
+{
+	while (len && tty >= 0) {
+		ssize_t n = write(tty, s, len);
+
+		if (n > 0) {
+			s += n;
+			len -= n;
+		} else if (errno == EAGAIN || errno == EINTR) {
+			usleep(1000);
+		} else {
+			break;
+		}
+	}
+}
+
 static void tty_puts(const char *s)
 {
 	if (tty >= 0)
-		write(tty, s, strlen(s));
+		tty_write_all(s, strlen(s));
 }
 
 static void tty_printf(const char *fmt, ...)
@@ -90,6 +107,72 @@ static void list_to_tty(const char *path)
 	closedir(d);
 }
 
+extern int sndtest_run(const char *mode);
+
+static void run_sndtest(const char *mode)
+{
+	/* Keep the initramfs small: the ALSA test is linked into init rather
+	 * than shipped as a second static (and therefore large) executable. */
+	dup2(tty, STDOUT_FILENO);
+	dup2(tty, STDERR_FILENO);
+	sndtest_run(mode);
+}
+
+static void stream_to_tty(const char *path)
+{
+	char buf[4096];
+	ssize_t n;
+	int fd = open(path, O_RDONLY);
+
+	if (fd < 0) {
+		tty_printf("%s: %d\r\n", path, errno);
+		return;
+	}
+	while ((n = read(fd, buf, sizeof(buf))) > 0)
+		tty_write_all(buf, n);
+	close(fd);
+}
+
+static void pstore_to_tty(void)
+{
+	static const char *const path = "/sys/fs/pstore/console-ramoops-0";
+	char buf[4096];
+
+	list_to_tty("/sys/fs/pstore");
+	ssize_t n;
+	off_t size, off;
+	int fd;
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		tty_printf("%s: %d\r\n", path, errno);
+		return;
+	}
+	size = lseek(fd, 0, SEEK_END);
+	off = size > 32768 ? size - 32768 : 0;
+	lseek(fd, off, SEEK_SET);
+	while ((n = read(fd, buf, sizeof(buf))) > 0)
+		tty_write_all(buf, n);
+	close(fd);
+}
+
+static void dmesg_to_tty(void)
+{
+	static char buf[1 << 20];
+	int n, off;
+
+	klog("gkiw: dmesg marker\n");
+	n = klogctl(3 /* SYSLOG_ACTION_READ_ALL */, buf, sizeof(buf));
+	if (n <= 0) {
+		tty_printf("klogctl: %d\r\n", n);
+		return;
+	}
+	tty_printf("dmesg bytes: %d\r\n", n);
+	/* The interesting ASoC errors are at the tail. */
+	off = n > 65536 ? n - 65536 : 0;
+	tty_write_all(buf + off, n - off);
+}
+
 static void report(void)
 {
 	DIR *d;
@@ -119,7 +202,7 @@ static void report(void)
 static void handle(const char *line)
 {
 	if (!strcmp(line, "help")) {
-		tty_puts("commands: help uname ls udc deferred i2c power reg batt reset\r\n");
+		tty_puts("commands: help uname ls udc deferred i2c power reg batt sound irq clk pstore dmesg sndlist rec probe reset\r\n");
 	} else if (!strcmp(line, "uname")) {
 		cat_to_tty("/proc/version");
 	} else if (!strcmp(line, "ls")) {
@@ -134,6 +217,24 @@ static void handle(const char *line)
 		list_to_tty("/sys/class/power_supply");
 	} else if (!strcmp(line, "reg")) {
 		list_to_tty("/sys/class/regulator");
+	} else if (!strcmp(line, "sound")) {
+		cat_to_tty("/proc/asound/cards");
+		cat_to_tty("/proc/asound/pcm");
+		list_to_tty("/dev/snd");
+	} else if (!strcmp(line, "clk")) {
+		stream_to_tty("/sys/kernel/debug/clk/clk_summary");
+	} else if (!strcmp(line, "irq")) {
+		stream_to_tty("/proc/interrupts");
+	} else if (!strcmp(line, "pstore")) {
+		pstore_to_tty();
+	} else if (!strcmp(line, "dmesg")) {
+		dmesg_to_tty();
+	} else if (!strcmp(line, "sndlist")) {
+		run_sndtest("list");
+	} else if (!strcmp(line, "rec")) {
+		run_sndtest("rec");
+	} else if (!strcmp(line, "probe")) {
+		run_sndtest("probe");
 	} else if (!strcmp(line, "batt")) {
 		cat_to_tty("/sys/class/power_supply/bq256xx-charger/status");
 		cat_to_tty("/sys/class/power_supply/bq256xx-charger/online");
@@ -191,6 +292,8 @@ int main(void)
 	mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
 	mount("proc", "/proc", "proc", 0, NULL);
 	mount("sysfs", "/sys", "sysfs", 0, NULL);
+	mkdir("/sys/fs/pstore", 0755);
+	mount("pstore", "/sys/fs/pstore", "pstore", 0, NULL);
 	mount("debugfs", "/sys/kernel/debug", "debugfs", 0, NULL);
 
 	kmsg = open("/dev/kmsg", O_WRONLY);

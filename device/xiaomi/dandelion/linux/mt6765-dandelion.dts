@@ -51,6 +51,18 @@
 		regulator-always-on;
 	};
 
+	sound: sound {
+		compatible = "mediatek,mt8365-mt6357";
+		mediatek,platform = <&afe>;
+		/*
+		 * mt8365_mt6357_int_adda_startup() unconditionally calls
+		 * pinctrl_select_state(), so provide an empty default state
+		 * even though the internal MT6357 codec uses no SoC I2S pins.
+		 */
+		pinctrl-names = "default";
+		pinctrl-0 = <&aud_pins_default>;
+	};
+
 	battery: battery {
 		compatible = "simple-battery";
 		charge-full-design-microamp-hours = <5000000>;
@@ -79,6 +91,14 @@
  * pinctrl driver re-apply the same mux and satisfy the mtk-sd driver.
  */
 &pio {
+	/* Pin 0 function 0: keeps the internal-codec card's pinctrl handle
+	 * valid; no SoC pin is actually used by the MT6357 codec. */
+	aud_pins_default: aud-pins-default {
+		pins {
+			pinmux = <0x0000>;
+		};
+	};
+
 	mmc0_pins_default: mmc0-pins-default {
 		pins-cmd-dat {
 			pinmux = <0x7a01 0x7b01 0x7c01 0x7d01 0x7e01 0x7f01
@@ -101,6 +121,17 @@
 	vmmc-supply = <&vmmc_3v3>;
 	vqmmc-supply = <&vqmmc_1v8>;
 	status = "okay";
+};
+
+&mt6357_pmic {
+	/* Main mic on AIN0/MICBIAS0, headset mic on AIN1/MICBIAS1. */
+	mediatek,micbias0-microvolt = <1900000>;
+	mediatek,micbias1-microvolt = <1900000>;
+
+	sound {
+		compatible = "mediatek,mt6357-sound";
+		vaud28-supply = <&mt6357_vaud28_reg>;
+	};
 };
 
 &i2c5 {

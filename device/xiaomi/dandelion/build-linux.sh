@@ -39,10 +39,15 @@ done
 KBUILD="make -C $KERNEL ARCH=arm64 CROSS_COMPILE=$CROSS_COMPILE"
 
 $KBUILD defconfig
-"$KERNEL/scripts/kconfig/merge_config.sh" -m -O "$KERNEL" \
+# Merge into a separate output: merge_config.sh -O on the same .config it
+# uses as the base drops the fragment values on some kconfig versions.
+CONF_TMP=$(mktemp -d)
+"$KERNEL/scripts/kconfig/merge_config.sh" -m -O "$CONF_TMP" \
 	"$KERNEL/.config" \
 	"$ROOT/soc/mediatek/mt6765/config.fragment" \
 	"$ROOT/device/xiaomi/dandelion/linux/config.fragment" >/dev/null
+cp "$CONF_TMP/.config" "$KERNEL/.config"
+rm -rf "$CONF_TMP"
 $KBUILD olddefconfig
 
 # Generic early-boot breadcrumbs and the memory earlycon.  The MT6739 patch
@@ -93,8 +98,13 @@ $KBUILD -j"$JOBS" Image dtbs
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/root/dev" "$TMP/root/proc"
-"$CC" -static -O2 -o "$TMP/root/init" \
-	"$ROOT/device/xiaomi/dandelion/linux/init.c"
+# The 2ndstage bootm has a small initrd window, so keep everything in one
+# stripped static init binary instead of a second 3 MB test executable.
+"$CC" -static -O2 -s \
+	-I"$KERNEL/arch/arm64/include/uapi" -I"$KERNEL/include/uapi" \
+	-o "$TMP/root/init" \
+	"$ROOT/device/xiaomi/dandelion/linux/init.c" \
+	"$ROOT/device/xiaomi/dandelion/linux/sndtest.c"
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$TMP/initramfs.cpio.gz"
 
@@ -110,7 +120,7 @@ mkdir -p "$OUT"
 	--dtb_offset 0x07880000 \
 	--pagesize 2048 \
 	--header_version 2 \
-	--cmdline "console=ttyS0,921600n1 earlycon=gkiw keep_bootcon console=ttyGS0 ignore_loglevel loglevel=8 nokaslr maxcpus=1 clk_ignore_unused regulator_ignore_unused" \
+	--cmdline "console=ttyS0,921600n1 earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8 nokaslr maxcpus=1 clk_ignore_unused regulator_ignore_unused" \
 	--output "$OUT/boot-linux.img"
 
 echo "built: $OUT/boot-linux.img"

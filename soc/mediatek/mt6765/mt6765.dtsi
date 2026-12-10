@@ -185,6 +185,35 @@
 			reg = <0x0 0x10200a80 0x0 0x50>;
 		};
 
+		afe: audio-controller@11220000 {
+			compatible = "mediatek,mt8365-afe-pcm";
+			reg = <0x0 0x11220000 0x0 0x1000>;
+			#sound-dai-cells = <0>;
+			interrupts = <GIC_SPI 153 IRQ_TYPE_LEVEL_LOW>;
+			/* MT6765 audio muxes/APLL; I2S M clocks are not wired
+			 * on this board and use the fixed 26 MHz placeholder. */
+			clocks = <&clk26m>,
+				 <&topckgen CLK_TOP_AUDIO_SEL>,
+				 <&clk26m>, <&clk26m>, <&clk26m>, <&clk26m>,
+				 <&topckgen CLK_TOP_AUD_ENGEN1_SEL>,
+				 <&clk26m>,
+				 <&topckgen CLK_TOP_AUD_1_SEL>,
+				 <&clk26m>,
+				 <&clk26m>, <&clk26m>, <&clk26m>, <&clk26m>,
+				 <&infracfg CLK_IFR_AUDIO>,
+				 <&infracfg CLK_IFR_AUDIO_26M_BCLK>;
+			clock-names = "top_clk26m_clk",
+				      "top_audio_sel",
+				      "audio_i2s0_m", "audio_i2s1_m",
+				      "audio_i2s2_m", "audio_i2s3_m",
+				      "engen1", "engen2",
+				      "aud1", "aud2",
+				      "i2s0_m_sel", "i2s1_m_sel",
+				      "i2s2_m_sel", "i2s3_m_sel",
+				      "audio_ifr", "audio_ifr_26m";
+			status = "okay";
+		};
+
 		pwrap: pwrap@1000d000 {
 			compatible = "mediatek,mt6765-pwrap";
 			reg = <0x0 0x1000d000 0x0 0x1000>;
