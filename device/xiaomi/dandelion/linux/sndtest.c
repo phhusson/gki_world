@@ -309,7 +309,7 @@ static int capture(void)
 	unsigned int period_frames = PERIOD_FRAMES, ch = CHANNELS;
 	unsigned int period_bytes;
 	unsigned char *buf;
-	long long sum = 0;
+	long long sum = 0, sumv = 0;
 	unsigned int count = 0, peak = 0, nonzero = 0;
 	int fd, ret, i, blocks;
 	unsigned int ri, ci, pi, ni;
@@ -388,6 +388,7 @@ static int capture(void)
 			if ((unsigned int)v > peak)
 				peak = v;
 			sum += (long long)s[i] * s[i];
+			sumv += s[i];
 			count++;
 			if (s[i])
 				nonzero++;
@@ -401,11 +402,15 @@ static int capture(void)
 	}
 
 	if (count) {
-		long rms = 0;
+		long rms = 0, acrms = 0;
+		long long mean = sumv / (long long)count;
+		long long acpow = sum / count - mean * mean;
 		long long acc = sum;
-		char msg[160];
+		char msg[200];
 		int k;
 
+		if (acpow < 0)
+			acpow = 0;
 		while (acc > 0) { /* integer sqrt of the mean */
 			long long guess = rms + 1;
 
@@ -413,13 +418,15 @@ static int capture(void)
 				break;
 			rms = guess;
 		}
+		while ((long long)(acrms + 1) * (acrms + 1) <= acpow)
+			acrms++;
 		snprintf(msg, sizeof(msg),
-			 "captured %u samples peak=%u rms=%ld nonzero=%u\n",
-			 count, peak, rms, nonzero);
+			 "captured %u samples peak=%u rms=%ld mean=%lld ac_rms=%ld nonzero=%u\n",
+			 count, peak, rms, mean, acrms, nonzero);
 		out_all(msg);
 		snprintf(msg, sizeof(msg),
-			 "gkiw: capture count=%u peak=%u rms=%ld nonzero=%u\n",
-			 count, peak, rms, nonzero);
+			 "gkiw: capture count=%u peak=%u rms=%ld mean=%lld ac_rms=%ld nonzero=%u\n",
+			 count, peak, rms, mean, acrms, nonzero);
 		k = open("/dev/kmsg", O_WRONLY);
 		if (k >= 0) {
 			write(k, msg, strlen(msg));
@@ -637,6 +644,8 @@ int sndtest_run(const char *mode)
 		set_enum("Mic Type Mux", "ACC");
 	set_enum("PGA L Mux", "AIN0");
 	set_enum("PGA R Mux", "AIN0");
+	/* The vendor capture path uses 24 dB PGA gain (Mic Volume = 4). */
+	set_int("Mic Volume", 4);
 	/* AFE: feed the VUL memif from the internal ADDA capture, not I2S. */
 	set_enum("AIN Mux", "INT ADC");
 	set_bool("O09 I03 Switch", 1);
