@@ -29,6 +29,41 @@ copied into the kernel tree.
 
 Checkpoint: `fimc-is-core.o` compiles cleanly against 7.2.
 
+## Full build checkpoint
+
+The driver is now wired into the mainline media tree
+(`fimc-is-mainline-build.patch`):
+
+- `drivers/media/platform/exynos/Kconfig` + `Makefile`
+- `VIDEO_EXYNOS` (depends on `ARCH_EXYNOS`), `MEDIA_EXYNOS`,
+  `SOC_EXYNOS9820`, and the vendor `fimc-is2/Kconfig`;
+- parent `drivers/media/platform/Kconfig`/`Makefile` hooks;
+- vendor Kconfig ported for 7.2 (`---help---` -> `help`, `source`
+  removed from the `choice` around the FIMC-IS versions);
+- enabled `VIDEO_EXYNOS_FIMC_IS2`, `EXYNOS_FIMC_IS`, `USE_DIRECT_IS_CONTROL`,
+  `FIMC_IS_V7_0_0`, `VENDER_MCD`, `USE_SENSOR_GROUP`,
+  `EXYNOS_DEVICE_MIPI_CSIS_VER4`.
+
+`make drivers/media/platform/exynos/fimc-is2/` now compiles the whole
+vendor tree and reports **143 errors**, all expected drift:
+
+```text
+46  removed/renamed v4l2_ioctl_ops (enum_fmt_vid_out_mplane,
+    s_ctrl/g_ctrl, cropcap, ...)          -> V4L2 ioctl migration
+44  incompatible V4L2 callback types      -> same migration
+16  implicit declarations (vfree/vmalloc/vzalloc/vfree_atomic,
+    strncpy, ktime_to_timeval, dma_buf_kmap/kunmap, ion_iovmm_*,
+    __dma_map_area, pm_qos_request_active, fpsimd_set_task_using,
+    vb2_dma_sg_plane_dma_addr)
+13  struct member changes (semaphore.wait_list, V4L2 structs)
+ 2  missing vendor SoC headers (soc/samsung/tmu.h,
+    soc/samsung/exynos-bcm_dbg.h)
+```
+
+Next: V4L2 ioctl/callback migration (the largest single item), ION /
+iovmm replacement, removed-API shims, the two SoC headers, then the
+RTA/MCU firmware stack.
+
 ## Next blockers (in order)
 
 1. Build the full composite (core + `interface/`, `hardware/`,

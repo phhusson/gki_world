@@ -1,0 +1,57 @@
+diff --git a/drivers/media/platform/Kconfig b/drivers/media/platform/Kconfig
+index 0b33e927b..f39e762c4 100644
+--- a/drivers/media/platform/Kconfig
++++ b/drivers/media/platform/Kconfig
+@@ -93,4 +93,6 @@ source "drivers/media/platform/verisilicon/Kconfig"
+ source "drivers/media/platform/via/Kconfig"
+ source "drivers/media/platform/xilinx/Kconfig"
+ 
++source "drivers/media/platform/exynos/Kconfig"
++
+ endif # MEDIA_PLATFORM_DRIVERS
+diff --git a/drivers/media/platform/Makefile b/drivers/media/platform/Makefile
+index 16c185752..c69c6495f 100644
+--- a/drivers/media/platform/Makefile
++++ b/drivers/media/platform/Makefile
+@@ -35,6 +35,7 @@ obj-y += ti/
+ obj-y += verisilicon/
+ obj-y += via/
+ obj-y += xilinx/
++obj-$(CONFIG_VIDEO_EXYNOS)	+= exynos/
+ 
+ # Please place here only ancillary drivers that aren't SoC-specific
+ # Please keep it alphabetically sorted by Kconfig name
+diff --git a/drivers/media/platform/exynos/Kconfig b/drivers/media/platform/exynos/Kconfig
+new file mode 100644
+index 000000000..e1d0d5810
+--- /dev/null
++++ b/drivers/media/platform/exynos/Kconfig
+@@ -0,0 +1,21 @@
++# Exynos multimedia (mainline port of the vendor FIMC-IS2 stack)
++config VIDEO_EXYNOS
++	bool "Exynos Multimedia Devices"
++	depends on ARCH_EXYNOS
++	default n
++	help
++	  Exynos multimedia device drivers, including the FIMC-IS2 camera stack.
++
++if VIDEO_EXYNOS
++source "drivers/media/platform/exynos/fimc-is2/Kconfig"
++endif
++
++config MEDIA_EXYNOS
++	bool
++	depends on VIDEO_EXYNOS
++	default y
++
++config SOC_EXYNOS9820
++	bool
++	depends on ARCH_EXYNOS
++	default y
+diff --git a/drivers/media/platform/exynos/Makefile b/drivers/media/platform/exynos/Makefile
+new file mode 100644
+index 000000000..489562543
+--- /dev/null
++++ b/drivers/media/platform/exynos/Makefile
+@@ -0,0 +1 @@
++obj-$(CONFIG_VIDEO_EXYNOS_FIMC_IS2) += fimc-is2/

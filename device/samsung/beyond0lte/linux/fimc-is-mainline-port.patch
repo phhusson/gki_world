@@ -1,4 +1,4 @@
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-core.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-core.c
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-core.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-core.c
 --- s10vendor/drivers/media/platform/exynos/fimc-is2/fimc-is-core.c	2026-12-09 17:25:24.603149337 +0100
 +++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/fimc-is-core.c	2026-12-10 11:59:27.794920939 +0100
 @@ -17,6 +17,7 @@
@@ -18,26 +18,36 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  	if (!core->regs) {
  		probe_err("Failed to remap io region(%p)", core->regs);
  		goto p_err2;
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/Kbuild /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/Kbuild
---- s10vendor/drivers/media/platform/exynos/fimc-is2/Kbuild	1970-01-01 01:00:00.000000000 +0100
-+++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/Kbuild	2026-12-10 11:58:40.368738060 +0100
-@@ -0,0 +1,15 @@
-+ccflags-y += -I$(srctree)/drivers/media/platform/exynos/fimc-is2/sensor/csi
-+ccflags-y += -I$(srctree)/drivers/media/platform/exynos/fimc-is2/vendor/mcd/preprocessor
-+ccflags-y += -I$(srctree)/drivers/media/platform/exynos/fimc-is2/vendor/default
-+ccflags-y += -I$(srctree)/drivers/media/platform/exynos/fimc-is2/vendor-include
-+ccflags-y += -I$(srctree)/drivers/media/platform/exynos/fimc-is2/ischain/fimc-is-v7_0_0
-+ccflags-y += -DCONFIG_FIMC_IS_V7_0_0
-+ccflags-y += -I$(srctree)/drivers/media/platform/exynos/fimc-is2
-+ccflags-y += -I$(srctree)/drivers/media/platform/exynos/fimc-is2/include
-+ccflags-y += -I$(srctree)/drivers/media/platform/exynos/fimc-is2/interface
-+ccflags-y += -I$(srctree)/drivers/media/platform/exynos/fimc-is2/hardware
-+ccflags-y += -I$(srctree)/drivers/media/platform/exynos/fimc-is2/hardware/api
-+ccflags-y += -I$(srctree)/drivers/media/platform/exynos/fimc-is2/vendor
-+ccflags-y += -I$(srctree)/drivers/media/platform/exynos/fimc-is2/vendor/mcd
-+ccflags-y += -I$(srctree)/drivers/media/platform/exynos/fimc-is2/sensor/module_framework
-+obj-m += fimc-is-core.o
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/fimc-is-device-sensor-peri.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/fimc-is-device-sensor-peri.c
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/ischain/Kconfig /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/ischain/Kconfig
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/ischain/Kconfig	2026-12-09 17:25:24.610609776 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/ischain/Kconfig	2026-12-10 12:02:00.845373818 +0100
+@@ -5,12 +5,6 @@
+         help
+           This config abstracts driver source folder.
+ 
+-choice
+-	prompt "Select FIMC-IS Version"
+-	depends on EXYNOS_FIMC_IS
+-	help
+-	  Select FIMC-IS Version.
+-
+ source "drivers/media/platform/exynos/fimc-is2/ischain/fimc-is-v5_2_0/Kconfig"
+ source "drivers/media/platform/exynos/fimc-is2/ischain/fimc-is-v4_3_0/Kconfig"
+ source "drivers/media/platform/exynos/fimc-is2/ischain/fimc-is-v4_0_0/Kconfig"
+@@ -23,4 +17,3 @@
+ source "drivers/media/platform/exynos/fimc-is2/ischain/fimc-is-v6_10_0/Kconfig"
+ source "drivers/media/platform/exynos/fimc-is2/ischain/fimc-is-v7_0_0/Kconfig"
+ 
+-endchoice
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/Makefile /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/Makefile
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/Makefile	2026-12-09 17:25:24.603149337 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/Makefile	2026-12-10 12:01:35.442334132 +0100
+@@ -94,3 +94,4 @@
+ 
+ subdir-ccflags-$(CONFIG_VENDER_DEFAULT) += -Idrivers/media/platform/exynos/fimc-is2/vendor/default
+ subdir-ccflags-$(CONFIG_VENDER_MCD) += -Idrivers/media/platform/exynos/fimc-is2/vendor/mcd
++subdir-ccflags-y += -Idrivers/media/platform/exynos/fimc-is2/vendor-include
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/fimc-is-device-sensor-peri.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/fimc-is-device-sensor-peri.c
 --- s10vendor/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/fimc-is-device-sensor-peri.c	2026-12-09 17:25:24.628744956 +0100
 +++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/fimc-is-device-sensor-peri.c	2026-12-10 11:59:27.794764649 +0100
 @@ -1079,7 +1079,7 @@
@@ -67,7 +77,7 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  				actuator->valid_time = cal_dur_time(actuator->start_time, actuator->end_time);
  			}
  		}
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/fimc-is-device-sensor-peri.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/fimc-is-device-sensor-peri.h
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/fimc-is-device-sensor-peri.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/fimc-is-device-sensor-peri.h
 --- s10vendor/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/fimc-is-device-sensor-peri.h	2026-12-09 17:25:24.628744956 +0100
 +++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/fimc-is-device-sensor-peri.h	2026-12-10 11:59:27.794472497 +0100
 @@ -14,6 +14,7 @@
@@ -89,7 +99,17 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  	u32					valid_flag;
  	ulong					valid_time;
  
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/dt-bindings/camera/fimc_is.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/dt-bindings/camera/fimc_is.h
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor/default/Kconfig /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor/default/Kconfig
+--- s10vendor/drivers/media/platform/exynos/fimc-is2/vendor/default/Kconfig	2026-12-09 17:25:24.632350885 +0100
++++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor/default/Kconfig	2026-12-10 12:02:00.861422139 +0100
+@@ -7,5 +7,5 @@
+ 	bool "Use secure camera"
+ 	depends on VENDER_DEFAULT
+ 	default n
+-	---help---
++	help
+ 	  Use secure camera.
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/dt-bindings/camera/fimc_is.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/dt-bindings/camera/fimc_is.h
 --- s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/dt-bindings/camera/fimc_is.h	1970-01-01 01:00:00.000000000 +0100
 +++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/dt-bindings/camera/fimc_is.h	2026-12-10 11:58:33.590065802 +0100
 @@ -0,0 +1,110 @@
@@ -203,7 +223,7 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
 +#define SP_VIRTUAL	101
 +
 +#endif
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/debug-snapshot.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/debug-snapshot.h
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/debug-snapshot.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/debug-snapshot.h
 --- s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/debug-snapshot.h	1970-01-01 01:00:00.000000000 +0100
 +++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/debug-snapshot.h	2026-12-10 11:57:43.178145352 +0100
 @@ -0,0 +1,323 @@
@@ -530,7 +550,7 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
 +#define DSS_DEBUG_LEVEL_MID	(1)
 +
 +#endif
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/dma-buf-container.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/dma-buf-container.h
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/dma-buf-container.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/dma-buf-container.h
 --- s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/dma-buf-container.h	1970-01-01 01:00:00.000000000 +0100
 +++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/dma-buf-container.h	2026-12-10 11:57:43.176145392 +0100
 @@ -0,0 +1,37 @@
@@ -571,7 +591,7 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
 +#endif
 +
 +#endif /* _LINUX_DMA_BUF_CONTAINER_H_ */
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/ems.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/ems.h
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/ems.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/ems.h
 --- s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/ems.h	1970-01-01 01:00:00.000000000 +0100
 +++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/ems.h	2026-12-10 11:57:43.180145312 +0100
 @@ -0,0 +1,220 @@
@@ -795,7 +815,7 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
 +	/* CPU's boost group locking */
 +	raw_spinlock_t lock;
 +};
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/exynos_iovmm.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/exynos_iovmm.h
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/exynos_iovmm.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/exynos_iovmm.h
 --- s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/exynos_iovmm.h	1970-01-01 01:00:00.000000000 +0100
 +++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/exynos_iovmm.h	2026-12-10 11:57:43.173145451 +0100
 @@ -0,0 +1,317 @@
@@ -1116,7 +1136,7 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
 +
 +#endif
 +#endif /*__ASM_PLAT_IOVMM_H*/
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/exynos-pci-ctrl.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/exynos-pci-ctrl.h
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/exynos-pci-ctrl.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/exynos-pci-ctrl.h
 --- s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/exynos-pci-ctrl.h	1970-01-01 01:00:00.000000000 +0100
 +++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/exynos-pci-ctrl.h	2026-12-10 11:57:43.182145273 +0100
 @@ -0,0 +1,29 @@
@@ -1149,7 +1169,7 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
 +#endif
 +
 +#endif
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/ion_exynos.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/ion_exynos.h
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/ion_exynos.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/ion_exynos.h
 --- s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/ion_exynos.h	1970-01-01 01:00:00.000000000 +0100
 +++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/ion_exynos.h	2026-12-10 11:57:43.175853070 +0100
 @@ -0,0 +1,83 @@
@@ -1236,7 +1256,7 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
 +#endif
 +
 +#endif /* __LINUX_ION_EXYNOS_H__ */
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/isp_cooling.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/isp_cooling.h
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/isp_cooling.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/isp_cooling.h
 --- s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/isp_cooling.h	1970-01-01 01:00:00.000000000 +0100
 +++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/isp_cooling.h	2026-12-10 11:57:43.188816783 +0100
 @@ -0,0 +1,138 @@
@@ -1378,7 +1398,7 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
 +#endif	/* CONFIG_ISP_THERMAL */
 +
 +#endif /* __ISP_COOLING_H__ */
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/of_gpio.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/of_gpio.h
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/of_gpio.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/of_gpio.h
 --- s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/of_gpio.h	1970-01-01 01:00:00.000000000 +0100
 +++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/of_gpio.h	2026-12-10 11:58:23.664350714 +0100
 @@ -0,0 +1,12 @@
@@ -1394,7 +1414,7 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
 +	return -ENODEV;
 +}
 +#endif
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/videodev2_exynos_camera.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/videodev2_exynos_camera.h
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/videodev2_exynos_camera.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/videodev2_exynos_camera.h
 --- s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/videodev2_exynos_camera.h	1970-01-01 01:00:00.000000000 +0100
 +++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/videodev2_exynos_camera.h	2026-12-10 11:57:53.652434913 +0100
 @@ -0,0 +1,853 @@
@@ -2251,7 +2271,7 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
 +#define VIDIOC_G_RECOGNITION	_IOR('V', 86, struct v4l2_recognition)
 +
 +#endif /* __LINUX_VIDEODEV2_EXYNOS_CAMERA_H */
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/videodev2_exynos_media.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/videodev2_exynos_media.h
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/videodev2_exynos_media.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/videodev2_exynos_media.h
 --- s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/videodev2_exynos_media.h	1970-01-01 01:00:00.000000000 +0100
 +++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/videodev2_exynos_media.h	2026-12-10 11:57:53.653599512 +0100
 @@ -0,0 +1,105 @@
@@ -2360,7 +2380,7 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
 +#define S10B_2B_STRIDE(w)		(__ALIGN_UP((w / 4), 16))
 +
 +#endif /* __LINUX_VIDEODEV2_EXYNOS_MEDIA_H */
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/video/videonode.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/video/videonode.h
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=*.d' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/video/videonode.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/video/videonode.h
 --- s10vendor/drivers/media/platform/exynos/fimc-is2/vendor-include/video/videonode.h	1970-01-01 01:00:00.000000000 +0100
 +++ /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/media/platform/exynos/fimc-is2/vendor-include/video/videonode.h	2026-12-10 11:57:43.168985740 +0100
 @@ -0,0 +1,29 @@
