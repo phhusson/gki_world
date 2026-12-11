@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..512ec0370
+index 000000000..05bbfc946
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,1307 @@
+@@ -0,0 +1,1476 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -161,6 +161,15 @@ index 000000000..512ec0370
 +#define CCCI_SMEM_MD_BASE	0x40000000
 +#define CCCI_AP_RT_OFF		0xe800
 +#define CCCI_RT_SIZE		0x800
++/* Cacheable bank4 (DT ccci@0x7c000000, 22 MiB): md view 0x4e000000. */
++#define CCCI_CACHE_MD_BASE	0x4e000000
++#define CCCI_CACHE_SIZE		0x1600000
++/* ap_query_md_feature / _v2_1 sizes (without the 16-byte ccci_header). */
++#define AP_RT_V2_SIZE		0xdc
++#define AP_RT_V2_1_SIZE		0x9c
++#define FEATURE_MULTI_MD_MPU	27
++#define RT_MINIMAL		0	/* bisect: send only BOOT_INFO */
++#define FORCE_V2		0	/* bisect: use the v2 capability packet */
 +#define CCCI_SMEM_SIZE_DBM	160
 +#define CCCI_SMEM_SIZE_DBM_GUARD 8
 +
@@ -440,21 +449,41 @@ index 000000000..512ec0370
 +	}
 +}
 +
-+static void ccci_fill_ap_rt(struct mtk_ccci *c)
++/* AP capability packet in the CCIF SRAM (up_header + ap_query_md_feature).
++ *
++ * The MD's HS1 query marks MULTI_MD_MPU (feature 27) as OPTIONAL and the AP
++ * supports it, so the vendor includes that feature, sets
++ * md->multi_md_mpu_support and replies with the v2_1 layout: the cached /
++ * noncached MPU ranges and a tail pattern at 0x98 instead of 0x60.  Sending
++ * the v2 layout makes the MD read a bad tail and raise an exception.
++ */
++static void ccci_fill_ap_rt(struct mtk_ccci *c, bool v21)
 +{
 +	u32 rt = CCIF_CHDATA + 0x100;	/* ap_query_md_feature = 0x200 */
++	u32 i;
++
++	for (i = 0; i < 0xe0 / 4; i++)
++		wr(c, c->ccif_ap, rt + i * 4, 0);
 +
 +	wr(c, c->ccif_ap, rt + 0x00, AP_FEATURE_QUERY_PATTERN);
 +	wr(c, c->ccif_ap, rt + 0x04, 0x00001000); /* feature_set[1].ver=1 */
-+	wr(c, c->ccif_ap, rt + 0x44, 1);	/* INTERNAL_MODEM */
++	wr(c, c->ccif_ap, rt + 0x44, v21 ? 2 : 1); /* MULTI_MD_MPU / INTERNAL */
 +	wr(c, c->ccif_ap, rt + 0x48, CCCI_SMEM_MD_BASE + CCCI_AP_RT_OFF);
 +	wr(c, c->ccif_ap, rt + 0x4c, CCCI_RT_SIZE);
 +	wr(c, c->ccif_ap, rt + 0x50, CCCI_SMEM_MD_BASE + CCCI_AP_RT_OFF +
 +	   CCCI_RT_SIZE);
 +	wr(c, c->ccif_ap, rt + 0x54, CCCI_RT_SIZE);
-+	wr(c, c->ccif_ap, rt + 0x58, CCCI_SMEM_MD_BASE);
-+	wr(c, c->ccif_ap, rt + 0x5c, CCCI_SMEM_SIZE);
-+	wr(c, c->ccif_ap, rt + 0x60, AP_FEATURE_QUERY_PATTERN);
++	if (v21) {
++		wr(c, c->ccif_ap, rt + 0x58, CCCI_SMEM_MD_BASE); /* noncached */
++		wr(c, c->ccif_ap, rt + 0x5c, CCCI_SMEM_SIZE);
++		wr(c, c->ccif_ap, rt + 0x60, CCCI_CACHE_MD_BASE); /* cached */
++		wr(c, c->ccif_ap, rt + 0x64, CCCI_CACHE_SIZE);
++		wr(c, c->ccif_ap, rt + 0x98, AP_FEATURE_QUERY_PATTERN);
++	} else {
++		wr(c, c->ccif_ap, rt + 0x58, CCCI_SMEM_MD_BASE);
++		wr(c, c->ccif_ap, rt + 0x5c, CCCI_SMEM_SIZE);
++		wr(c, c->ccif_ap, rt + 0x60, AP_FEATURE_QUERY_PATTERN);
++	}
 +}
 +
 +#define MTK_SIP_KERNEL_EMIMPU_READ	0xC2000261UL
@@ -557,108 +586,126 @@ index 000000000..512ec0370
 +{
 +	u32 d[4];
 +	u32 off = 0xe800;
++	u32 i;
 +
 +	memset_io(c->smem + 0xe800, 0, 0x800);
 +
-+	/* 0 BOOT_INFO: boot_channel=CCCI_CONTROL_RX(0), NORMAL_BOOT_ID. */
++	/* The MD walks this list sequentially, one entry per feature id from
++	 * 0 to 63, so every id must be present: unsupported ids carry a
++	 * NOT_SUPPORT/NOT_EXIST support byte and data_len 0.  Values mirror
++	 * the stock kernel's dump_runtime_data_v2_1 on this device.
++	 */
++
++	/* 0 BOOT_INFO: boot_channel=CCCI_CONTROL_RX(0), booting_start_id. */
 +	memset(d, 0, sizeof(d));
++	d[1] = 0x000f0000;
 +	off = ccci_rt_add(c, off, 0, 0x02, d, 16);
 +
-+	/* 1 EXCEPTION_SHARE_MEMORY: EE/debug region, md view 0x40000000. */
++	/* 1 EXCEPTION_SHARE_MEMORY. */
 +	d[0] = 0x40000000;
 +	d[1] = 0x00010000;
 +	off = ccci_rt_add(c, off, 1, 0x02, d, 8);
 +
-+	/* 2 CCIF_SHARE_MEMORY: CCISM_MCU, md view 0x40028000, 721 KiB. */
++	/* 2 CCIF_SHARE_MEMORY. */
 +	d[0] = 0x40028000;
-+	d[1] = 0x000b4400;
++	d[1] = 0x000b0140;
 +	off = ccci_rt_add(c, off, 2, 0x02, d, 8);
 +
-+	/* 5 MISC_INFO_HIF_DMA_REMAP. */
++	/* 3,4 not supported. */
++	off = ccci_rt_add(c, off, 3, 0x01, NULL, 0);
++	off = ccci_rt_add(c, off, 4, 0x01, NULL, 0);
++
++	/* 5 MISC_INFO_HIF_DMA_REMAP / 6 RTC_32K_LESS / 7 RANDOM_SEED. */
 +	memset(d, 0, sizeof(d));
 +	off = ccci_rt_add(c, off, 5, 0x02, d, 16);
-+
-+	/* 6 MISC_INFO_RTC_32K_LESS. */
 +	off = ccci_rt_add(c, off, 6, 0x02, d, 16);
-+
-+	/* 7 MISC_INFO_RANDOM_SEED_NUM. */
 +	d[0] = 0x12345678;
-+	d[1] = 0;
-+	d[2] = 0;
-+	d[3] = 0;
 +	off = ccci_rt_add(c, off, 7, 0x02, d, 16);
 +
 +	/* 8 GPS_COCLOCK / 9 SBP_ID / 10 CCCI / 11 CLIB_TIME / 12 C2K. */
 +	memset(d, 0, sizeof(d));
 +	off = ccci_rt_add(c, off, 8, 0x02, d, 16);
++	d[1] = 0x39;
 +	off = ccci_rt_add(c, off, 9, 0x02, d, 16);
++	memset(d, 0, sizeof(d));
++	d[0] = 3;	/* sequence check + poll MD status */
 +	off = ccci_rt_add(c, off, 10, 0x02, d, 16);
++	memset(d, 0, sizeof(d));
 +	off = ccci_rt_add(c, off, 11, 0x02, d, 16);
 +	off = ccci_rt_add(c, off, 12, 0x02, d, 16);
 +
-+	/* 13 MD_IMAGE_START_MEMORY: LK-loaded md1rom at 0x8e000000. */
++	/* 13 MD_IMAGE_START_MEMORY (main image at 0x8e000000). */
 +	d[0] = 0x8e000000;
-+	d[1] = 0x0159eb64;
++	d[1] = 0x01953fc0;
 +	off = ccci_rt_add(c, off, 13, 0x02, d, 8);
 +
-+	/* 14 CCISM_SHARE_MEMORY: CCISM_SCP, md view 0x40010000, 32 KiB. */
++	/* 14 CCISM_SHARE_MEMORY. */
 +	d[0] = 0x40010000;
 +	d[1] = 0x00008000;
 +	off = ccci_rt_add(c, off, 14, 0x02, d, 8);
 +
-+	/* 15 CCB_SHARE_MEMORY: ctrl + 2 MiB CCB data at 0x4e000000. */
++	/* 15 CCB_SHARE_MEMORY: ctrl + used CCB data (0x17c000). */
 +	d[0] = 0x40018000;
 +	d[1] = 0x00001000;
 +	d[2] = 0x4e000000;
-+	d[3] = 0x00200000;
++	d[3] = 0x0017c000;
 +	off = ccci_rt_add(c, off, 15, 0x02, d, 16);
 +
-+	/* 16 DHL_RAW_SHARE_MEMORY: 20 MiB at 0x4e200000 (CCB 22 MiB total). */
++	/* 16 DHL_RAW_SHARE_MEMORY. */
 +	d[0] = 0x4e200000;
 +	d[1] = 0x01400000;
 +	off = ccci_rt_add(c, off, 16, 0x02, d, 8);
 +
-+	/* 17 DT_NETD_SHARE_MEMORY. */
++	/* 17 DT_NETD / 18 DT_USB. */
 +	d[0] = 0x40019000;
 +	d[1] = 0x00001000;
 +	off = ccci_rt_add(c, off, 17, 0x02, d, 8);
-+
-+	/* 18 DT_USB_SHARE_MEMORY. */
 +	d[0] = 0x4001a000;
 +	d[1] = 0x00001000;
 +	off = ccci_rt_add(c, off, 18, 0x02, d, 8);
 +
-+	/* 19 EE_AFTER_EPOF / 20 AP_CCMNI_MTU. */
++	/* 19 EE_AFTER_EPOF / 20 AP_CCMNI_MTU (4-byte MTU). */
 +	memset(d, 0, sizeof(d));
 +	off = ccci_rt_add(c, off, 19, 0x02, d, 16);
-+	off = ccci_rt_add(c, off, 20, 0x02, d, 16);
++	d[0] = 0xdf0;
++	off = ccci_rt_add(c, off, 20, 0x02, d, 4);
 +
-+	/* 25 LWA_SHARE_MEMORY (disabled region, size 0). */
-+	d[0] = 0x401c0000;
++	/* 21..24 not supported. */
++	for (i = 21; i <= 24; i++)
++		off = ccci_rt_add(c, off, i, 0x01, NULL, 0);
++
++	/* 25 LWA_SHARE_MEMORY / 26 AUDIO_RAW / 27 MULTI_MD_MPU / 28 EXP. */
++	d[0] = 0x40100000;
 +	d[1] = 0;
 +	off = ccci_rt_add(c, off, 25, 0x02, d, 8);
-+
-+	/* 26 AUDIO_RAW_SHARE_MEMORY. */
 +	d[0] = 0x4001b000;
 +	d[1] = 0x0000d000;
 +	off = ccci_rt_add(c, off, 26, 0x02, d, 8);
-+
-+	/* 27 MULTI_MD_MPU (header only). */
 +	off = ccci_rt_add(c, off, 27, 0x02, NULL, 0);
-+
-+	/* 28 CCISM_SHARE_MEMORY_EXP. */
 +	d[0] = 0x400dc400;
 +	d[1] = 0x0001e400;
 +	off = ccci_rt_add(c, off, 28, 0x02, d, 8);
 +
-+	/* 30 MD_CONSYS_SHARE_MEMORY (cacheable, size 0 for now). */
++	/* 29 not supported. */
++	off = ccci_rt_add(c, off, 29, 0x01, NULL, 0);
++
++	/* 30 MD_CONSYS_SHARE_MEMORY (20 MiB cacheable). */
 +	d[0] = 0x4e000000;
-+	d[1] = 0;
++	d[1] = 0x01400000;
 +	off = ccci_rt_add(c, off, 30, 0x02, d, 8);
 +
-+	/* 32 MD_MTEE_SHARE_MEMORY_ENABLE. */
++	/* 31 not supported. */
++	off = ccci_rt_add(c, off, 31, 0x01, NULL, 0);
++
++	/* 32 MD_MTEE_SHARE_MEMORY_ENABLE (4-byte value). */
 +	memset(d, 0, sizeof(d));
-+	off = ccci_rt_add(c, off, 32, 0x02, d, 16);
++	off = ccci_rt_add(c, off, 32, 0x02, d, 4);
++
++	/* 33,34 not supported; 35..63 not exist. */
++	off = ccci_rt_add(c, off, 33, 0x01, NULL, 0);
++	off = ccci_rt_add(c, off, 34, 0x01, NULL, 0);
++	for (i = 35; i < 64; i++)
++		off = ccci_rt_add(c, off, i, 0x00, NULL, 0);
 +
 +	dev_info(c->dev, "rt_data filled to %#x\n", off);
 +}
@@ -680,15 +727,27 @@ index 000000000..512ec0370
 +
 +static void ccci_send_runtime(struct mtk_ccci *c)
 +{
++	/* The MD's HS1 query lives at CHDATA+0x10 (md_query_ap_feature).
++	 * feature_set[] starts at +0x14, one byte per feature; decide the
++	 * reply format exactly like the vendor's MULTI_MD_MPU case.
++	 */
++	u32 w = rd(c, c->ccif_ap,
++		   CCIF_CHDATA + 0x10 + 4 + (FEATURE_MULTI_MD_MPU & ~3u));
++	u8 f27 = (w >> ((FEATURE_MULTI_MD_MPU & 3u) * 8)) & 0xff;
++	bool v21 = (f27 & 0x0f) >= 2 && !FORCE_V2;
++	u32 pkt = (v21 ? AP_RT_V2_1_SIZE : AP_RT_V2_SIZE) + 16;
++
 +	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x0, 0);
-+	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x4, 236);
++	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x4, pkt);
 +	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x8, CCCI_CONTROL_TX);
 +	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0xc, MD_INIT_CHK_ID);
-+	ccci_fill_ap_rt(c);
++	ccci_fill_ap_rt(c, v21);
 +	ccci_fill_rt_data(c);
 +	ccci_dbm_init(c);
 +	wr(c, c->ccif_ap, CCIF_BUSY, BIT(H2D_SRAM));
 +	wr(c, c->ccif_ap, CCIF_TCHNUM, H2D_SRAM);
++	dev_info(c->dev, "runtime sent: format v2%s f27=%#x pkt=%u\n",
++		 v21 ? "_1" : "", f27, pkt);
 +}
 +
 +static void ccci_cldma_hw_reset(struct mtk_ccci *c)
@@ -848,6 +907,40 @@ index 000000000..512ec0370
 +	pr_cont("\n");
 +}
 +
++static void ccci_dump_ascii(struct mtk_ccci *c, u32 off, u32 len, const char *tag)
++{
++	char run[72];
++	unsigned int n = 0, i;
++	u32 base = 0;
++
++	for (i = 0; i < len; i += 4) {
++		u32 v = rd(c, c->smem, off + i);
++		int k;
++
++		for (k = 0; k < 4; k++) {
++			u8 ch = (v >> (k * 8)) & 0xff;
++
++			if (ch >= 32 && ch < 127) {
++				if (n == 0)
++					base = i + k;
++				if (n < sizeof(run) - 1)
++					run[n++] = ch;
++			} else {
++				if (n >= 6) {
++					run[n] = 0;
++					dev_info(c->dev, "  %s+%#x: %s\n",
++						 tag, base, run);
++				}
++				n = 0;
++			}
++		}
++	}
++	if (n >= 6) {
++		run[n] = 0;
++		dev_info(c->dev, "  %s+%#x: %s\n", tag, base, run);
++	}
++}
++
 +static void ccci_wait_hs1(struct mtk_ccci *c)
 +{
 +	u32 rch = 0, d1 = 0, res = 0, feat = 0, head = 0, tail = 0;
@@ -927,14 +1020,90 @@ index 000000000..512ec0370
 +	/* Answer HS1 with the AP runtime feature packet. */
 +	ccci_send_runtime(c);
 +
-+	/* HS2: the MD acks the runtime data with a fresh D2H_SRAM packet
-+	 * or, after HS1, on the CLDMA control queue.
++	/* HS2: after the runtime data the MD either sends a control packet on
++	 * ring 0 (normal) or starts the EE handshake on channel 16.  Complete
++	 * the EE handshake faithfully (ACK 16, INIT_DONE, CLEARQ_DONE ->
++	 * reset+ACK 17, ALLQ_RESET) and watch what the MD does next.
 +	 */
 +	{
 +		int cld = 0;
++		int ee_dumped = 0, ee_acked = 0, clearq_acked = 0;
++		int allq_seen = 0;
++		u32 last = 0xffffffffu;
 +
-+		for (i = 0; i < 400; i++) {
++		for (i = 0; i < 700; i++) {
++			u32 rxw0;
++
 +			rch = rd(c, c->ccif_ap, CCIF_RCHNUM);
++			if (rch != last) {
++				dev_info(c->dev,
++					 "hs2 rch %#x -> %#x at %d ms irq=%u stats=%#x\n",
++					 last, rch, i * 5, c->irq_count,
++					 rd(c, c->stats, 0x300));
++				last = rch;
++			}
++			if ((rch & BIT(16)) && !ee_dumped) {
++				ee_dumped = 1;
++				dev_info(c->dev, "D2H_EXCEPTION_INIT (ch16)\n");
++				dev_info(c->dev,
++					 "ap ccif con=%#x busy=%#x start=%#x tch=%#x rch=%#x ack=%#x\n",
++					 rd(c, c->ccif_ap, CCIF_CON),
++					 rd(c, c->ccif_ap, CCIF_BUSY),
++					 rd(c, c->ccif_ap, CCIF_START),
++					 rd(c, c->ccif_ap, CCIF_TCHNUM),
++					 rd(c, c->ccif_ap, CCIF_RCHNUM),
++					 rd(c, c->ccif_ap, CCIF_ACK));
++				dev_info(c->dev,
++					 "md ccif con=%#x busy=%#x start=%#x tch=%#x rch=%#x ack=%#x\n",
++					 rd(c, c->ccif_md, CCIF_CON),
++					 rd(c, c->ccif_md, CCIF_BUSY),
++					 rd(c, c->ccif_md, CCIF_START),
++					 rd(c, c->ccif_md, CCIF_TCHNUM),
++					 rd(c, c->ccif_md, CCIF_RCHNUM),
++					 rd(c, c->ccif_md, CCIF_ACK));
++				ccci_dump_ascii(c, 0, 0x800, "ee");
++				ccci_dump_ascii(c, 0x800, 0x2800, "mdss");
++			}
++			if ((rch & BIT(16)) && ee_dumped && !ee_acked) {
++				ee_acked = 1;
++				wr(c, c->ccif_ap, CCIF_BUSY, BIT(16));
++				wr(c, c->ccif_ap, CCIF_TCHNUM, 16);
++				wr(c, c->ccif_ap, CCIF_ACK, BIT(16));
++				dev_info(c->dev, "sent H2D_EXCEPTION_ACK\n");
++			}
++			if ((rch & BIT(17)) && ee_acked && !clearq_acked)
++				wr(c, c->ccif_ap, CCIF_ACK, BIT(17));
++			if ((rch & BIT(18)) && !clearq_acked) {
++				clearq_acked = 1;
++				dev_info(c->dev, "D2H_EXCEPTION_CLEARQ_DONE\n");
++				msleep(2000);
++				ccci_ccif_reset(c);
++				ccci_ring_init(c);
++				wr(c, c->ccif_ap, CCIF_BUSY, BIT(17));
++				wr(c, c->ccif_ap, CCIF_TCHNUM, 17);
++				wr(c, c->ccif_ap, CCIF_ACK, BIT(17) | BIT(18));
++				dev_info(c->dev,
++					 "sent H2D_EXCEPTION_CLEARQ_ACK stats=%#x\n",
++					 rd(c, c->stats, 0x300));
++			}
++			if ((rch & BIT(19)) && !allq_seen) {
++				allq_seen = 1;
++				wr(c, c->ccif_ap, CCIF_ACK, BIT(19));
++				dev_info(c->dev,
++					 "D2H_EXCEPTION_ALLQ_RESET stats=%#x\n",
++					 rd(c, c->stats, 0x300));
++			}
++
++			rxw0 = rd(c, c->smem, 0x2800c);
++			if (rxw0) {
++				dev_info(c->dev,
++					 "ring0 rx write=%#x hdr=%#x/%#x/%#x/%#x\n",
++					 rxw0, rd(c, c->smem, 0x28020),
++					 rd(c, c->smem, 0x28024),
++					 rd(c, c->smem, 0x28028),
++					 rd(c, c->smem, 0x2802c));
++				break;
++			}
 +			cld = ccci_cldma_poll(c);
 +			if (cld || (rch & BIT(D2H_SRAM)))
 +				break;
@@ -944,9 +1113,9 @@ index 000000000..512ec0370
 +		res = rd(c, c->ccif_ap, CCIF_CHDATA + 0xc);
 +		dev_info(c->dev,
 +			 "HS2 %s after %d ms: cldma=%d irq=%u rch=%#x data1=%#x res=%#x\n",
-+			 (cld || i < 400) ? "seen" : "TIMEOUT", i * 5, cld,
++			 (cld || i < 700) ? "seen" : "TIMEOUT", i * 5, cld,
 +			 c->irq_count, rch, d1, res);
-+		if (i < 400)
++		if (i < 700)
 +			wr(c, c->ccif_ap, CCIF_ACK, rch & 0xffffu);
 +	}
 +	ccci_cldma_dump(c);

@@ -553,3 +553,48 @@ A 4-byte literal scan for the rodata address (`0x00d35e98`,
 PC-relative addressing.  Locating the HS1 handler therefore requires a
 full disassembly/RE of the 22 MiB Thumb-2 firmware (or a symbol source
 for `ccci_hs.c`), which is a larger effort than the AP-side work.
+
+## Ground truth: stock kernel runtime data (HS2 fix)
+
+Flashed the stock `boot.img` (device is unlocked, `secure: no`), booted
+the stock kernel, confirmed the modem was fully up (RPC/FS/tty ports
+opened), and read the vendor's AP runtime dump from `/proc/ccci_dump`.
+The stock capability packet is byte-identical to ours
+(`share_memory_support=2`, ap rt `0x4000e800/0x800`, md rt
+`0x4000f000/0x800`, noncached `0x40000000/0x170000`, cached
+`0x4e000000/0x1600000`, tail `0x43434349`).
+
+The important discovery is the **runtime feature list format**: the MD
+walks it sequentially and expects **one entry for every feature id 0..63,
+in order**.  Unsupported ids are still present with support byte
+`NOT_SUPPORT (1)` or `NOT_EXIST (0)` and `data_len = 0`.  Our sparse
+list (skipping ids) made the parser misread the stream and raise
+`D2H_EXCEPTION_INIT`.
+
+Exact stock values that differ from our earlier hand-built list
+(list length `0x310`):
+
+| id | support | data |
+|----|---------|------|
+| 0  | 2 | `boot_channel=0`, `booting_start_id=0xF0000` |
+| 2  | 2 | `0x40028000/0xB0140` (not `0xB4400`) |
+| 9  | 2 | `{0, 0x39, 0, 0}` |
+| 13 | 2 | `0x8E000000/0x01953FC0` (CHECK_HEADER md_img_size) |
+| 15 | 2 | `0x40018000/0x1000`, `0x4E000000/0x0017C000` |
+| 16 | 2 | `0x4E200000/0x01400000` |
+| 20 | 2 | `{0xDF0}` (4 bytes) |
+| 25 | 2 | `0x40100000/0` |
+| 30 | 2 | `0x4E000000/0x01400000` (not size 0) |
+| 32 | 2 | `{0}` (4 bytes, not 16) |
+| 3,4,21-24,29,31,33,34 | 1 | `data_len=0` |
+| 35..63 | 0 | `data_len=0` |
+
+`ccci_fill_rt_data()` now emits exactly this list.  The MD's
+`D2H_EXCEPTION_INIT` after a bad list also explains the earlier
+"rch=0x10000": channel 16 is the EE init interrupt, and the EE
+handshake (ACK 16 -> INIT_DONE/CLEARQ_DONE -> CLEARQ_ACK 17 ->
+ALLQ_RESET) was the modem recovering, not an HS2 ACK.
+
+Test-harness note: the second-stage U-Boot arms a ~16 s TOPRGU watchdog
+in fastboot.  If it fires mid-command the gadget wedges; disarm it with
+`oem uboot-cmd:gkiw watchdog off` before long fastboot operations.
