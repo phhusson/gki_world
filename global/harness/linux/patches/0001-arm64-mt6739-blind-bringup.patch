@@ -1,3 +1,180 @@
+diff --git a/arch/arm64/boot/dts/hisilicon/Makefile b/arch/arm64/boot/dts/hisilicon/Makefile
+index f4d68caeb..931e2d747 100644
+--- a/arch/arm64/boot/dts/hisilicon/Makefile
++++ b/arch/arm64/boot/dts/hisilicon/Makefile
+@@ -6,3 +6,4 @@ dtb-$(CONFIG_ARCH_HISI) += hi6220-hikey.dtb
+ dtb-$(CONFIG_ARCH_HISI) += hip05-d02.dtb
+ dtb-$(CONFIG_ARCH_HISI) += hip06-d03.dtb
+ dtb-$(CONFIG_ARCH_HISI) += hip07-d05.dtb
++dtb-$(CONFIG_ARCH_HISI) += hi3670-berkeley.dtb
+diff --git a/arch/arm64/boot/dts/hisilicon/hi3670-berkeley.dts b/arch/arm64/boot/dts/hisilicon/hi3670-berkeley.dts
+new file mode 100644
+index 000000000..552468468
+--- /dev/null
++++ b/arch/arm64/boot/dts/hisilicon/hi3670-berkeley.dts
+@@ -0,0 +1,162 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Honor View 10 (BKL-L09/BKL-L04), Kirin 970 / hi3670.
++ *
++ * First mainline bring-up tree: the SoC skeleton comes from hi3670.dtsi, the
++ * PMIC/pinctrl from the HiKey970 files, and this file adds the BKL memory
++ * windows, the inherited framebuffer, PSCI-over-HVC and the DWC3 gadget.
++ *
++ * Copy to arch/arm64/boot/dts/hisilicon/hi3670-berkeley.dts and add the DTB
++ * to that directory's Makefile when building.
++ */
++
++/dts-v1/;
++
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/interrupt-controller/arm-gic.h>
++
++#include "hi3670.dtsi"
++#include "hikey970-pinctrl.dtsi"
++#include "hikey970-pmic.dtsi"
++
++/ {
++	model = "gki_world Honor View 10 (BKL)";
++	compatible = "gkiw,berkeley", "hisilicon,hi3670";
++	chassis-type = "handset";
++
++	aliases {
++		serial0 = &uart0;
++	};
++
++	chosen {
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
++		stdout-path = "serial0:115200n8";
++		bootargs = "console=tty0 console=ttyAMA0,115200 earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8 nokaslr";
++
++		/*
++		 * The stock first stage/U-Boot leaves the Kirin display
++		 * controller scanning this buffer.  simpledrm/simplefb can
++		 * keep drawing the Linux console there without a panel driver.
++		 */
++		framebuffer0: framebuffer@10600000 {
++			compatible = "simple-framebuffer";
++			reg = <0x0 0x10600000 (1080 * 2160 * 4)>;
++			width = <1080>;
++			height = <2160>;
++			stride = <(1080 * 4)>;
++			format = "a8r8g8b8";
++		};
++	};
++
++	/*
++	 * U-Boot claims the low 256 MiB and the second bank above the stock
++	 * firmware island.  The island (0x13600000..0x20c00000) contains
++	 * HHEE/secos/bl31 and must never be described as normal memory.
++	 */
++	memory@0 {
++		device_type = "memory";
++		reg = <0x0 0x00000000 0x0 0x10000000>;
++	};
++
++	memory@22000000 {
++		device_type = "memory";
++		reg = <0x0 0x22000000 0x0 0x16000000>;
++	};
++
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		/* 2ndstage pstore/log windows, shared with U-Boot. */
++		ramoops@21000000 {
++			compatible = "ramoops";
++			reg = <0x0 0x21000000 0x0 0x00100000>;
++			record-size = <0x20000>;
++			console-size = <0x80000>;
++			pmsg-size = <0x10000>;
++			ftrace-size = <0x10000>;
++			no-map;
++		};
++
++		gkiw-log@21100000 {
++			reg = <0x0 0x21100000 0x0 0x00020000>;
++			no-map;
++		};
++	};
++
++	/* HHEE only forwards PSCI over HVC on this phone. */
++	psci {
++		compatible = "arm,psci-0.2";
++		method = "hvc";
++	};
++
++	/*
++	 * USB3 OTG wrapper at 0xff200000.  The PHY is a child of the syscon
++	 * so the hi3670 PHY driver can find its parent regmap, like the
++	 * hi3660 tree does.
++	 */
++	usb3_otg_bc: usb3_otg_bc@ff200000 {
++		compatible = "hisilicon,hi3670-usb3-otg-bc", "syscon", "simple-mfd";
++		reg = <0x0 0xff200000 0x0 0x1000>;
++
++		usb_phy: usb-phy {
++			compatible = "hisilicon,hi3670-usb-phy";
++			#phy-cells = <0>;
++			hisilicon,pericrg-syscon = <&crg_ctrl>;
++			hisilicon,pctrl-syscon = <&pctrl>;
++			hisilicon,sctrl-syscon = <&sctrl>;
++		};
++	};
++
++	usb3: usb3@ff100000 {
++		compatible = "hisilicon,hi3670-dwc3";
++		reg = <0x0 0xff100000 0x0 0x100000>;
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		dwc3: dwc3@ff100000 {
++			compatible = "snps,dwc3";
++			reg = <0x0 0xff100000 0x0 0x100000>;
++			interrupts = <GIC_SPI 159 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 161 IRQ_TYPE_LEVEL_HIGH>;
++			phys = <&usb_phy>;
++			phy-names = "usb3-phy";
++			dr_mode = "peripheral";
++			maximum-speed = "high-speed";
++			snps,dis_u2_susphy_quirk;
++			snps,dis_u3_susphy_quirk;
++			snps,dis-del-phy-power-chg-quirk;
++			snps,tx_de_emphasis_quirk;
++			snps,tx_de_emphasis = <1>;
++		};
++	};
++
++	/* SP805 AP watchdog at 0xe8a06000, 32.768 kHz reference. */
++	wdt_clk: wdt-clk {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <32768>;
++	};
++
++	watchdog@e8a06000 {
++		compatible = "arm,sp805", "arm,primecell";
++		reg = <0x0 0xe8a06000 0x0 0x1000>;
++		interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&wdt_clk>;
++		clock-names = "apb_pclk";
++	};
++};
++
++/* UART0 is the inherited debug UART at 0xfdf02000. */
++&uart0 {
++	status = "okay";
++};
++
++/* Keep the first Linux boot away from the UFS reinit path. */
++&ufs {
++	status = "disabled";
++};
 diff --git a/arch/arm64/boot/dts/mediatek/Makefile b/arch/arm64/boot/dts/mediatek/Makefile
 index b50799b2a..e8854e456 100644
 --- a/arch/arm64/boot/dts/mediatek/Makefile
@@ -1804,20 +1981,18 @@ index 000000000..fc388ffa9
 +		 mt6739-vdec-vp9.o
 diff --git a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c
 new file mode 100644
-index 000000000..3cc72d987
+index 000000000..af785ac75
 --- /dev/null
 +++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c
-@@ -0,0 +1,885 @@
+@@ -0,0 +1,904 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MT6739 video decoder (VDEC), V4L2 stateless prototype.
 + *
 + * The VDEC has no firmware: the CPU programs its registers for every
 + * picture. This driver exposes it as a stateless memory-to-memory decoder
-+ * (HEVC or H.264 slices or VP9 frames in, MM21 frames out). Without an IOMMU
-+ * on this platform the decoder uses physical addresses, so LARB1's per-port
-+ * MMU enable is cleared after every power-up and buffers are allocated below
-+ * 4 GiB.
++ * (HEVC or H.264 slices or VP9 frames in, MM21 frames out).  The decoder
++ * fetches through LARB1 and the M4U, so all buffers use DMA (IOVA) addresses.
 + */
 +
 +#include <linux/delay.h>
@@ -2321,6 +2496,7 @@ index 000000000..3cc72d987
 +		return;
 +	dev_info(vdev->dev, "VDEC job done state %d\n", state);
 +	vdev->running = NULL;
++	clk_disable_unprepare(vdev->venc_clk);
 +	clk_disable_unprepare(vdev->larb_clk);
 +	clk_disable_unprepare(vdev->vdec_clk);
 +	pm_runtime_put_autosuspend(vdev->dev);
@@ -2391,21 +2567,34 @@ index 000000000..3cc72d987
 +	ret = clk_prepare_enable(vdev->larb_clk);
 +	if (ret)
 +		goto err_vdec;
-+	/* The domain power-up resets LARB1 to translated ports. */
-+	writel(0, vdev->larb + MVDEC_LARB_MMU_EN);
++	ret = clk_prepare_enable(vdev->venc_clk);
++	if (ret)
++		goto err_larb;
++	/*
++	 * MT6739 enables translation per LARB port in the NON_SEC_CONx
++	 * registers (0x380 + 4 * port, bit 0), unlike MT8167's 0xfc0
++	 * mask.  Ports 0..10 are the VDEC/VENC ports (M4U ids 32..42).
++	 * mtk-smi's resume callback is too early or never runs with the
++	 * larb already active, so program them here as well.
++	 */
++	for (i = 0; i < 11; i++)
++		writel(readl(vdev->larb + 0x380 + 4 * i) | BIT(0),
++		       vdev->larb + 0x380 + 4 * i);
 +	/* MT6739 LARB1 basic + port VC (vendor smi_configuration_mt6739). */
 +	writel(0x1, vdev->larb + 0x40);
 +	for (i = 0; i < 11; i++)
 +		writel(larb1_vc[i], vdev->larb + 0x200 + 4 * i);
++	dev_info(vdev->dev, "topckgen cfg0=%08x\n",
++		 readl(vdev->topckgen + 0x40));
 +	for (i = 0; i < ARRAY_SIZE(smi_common_init); i++)
 +		writel(smi_common_init[i].val,
 +		       vdev->smi_common + smi_common_init[i].off);
 +	/* Bring-up: open the mmsys SMI-common gate (0x14000104 bit 0). */
 +	writel(BIT(0), vdev->mmsys + 0x104);
-+	dev_info(vdev->dev, "mmsys 00=%08x 100=%08x 104=%08x 108=%08x larb %08x fc0=%08x\n",
-+		 readl(vdev->mmsys), readl(vdev->mmsys + 0x100),
-+		 readl(vdev->mmsys + 0x104), readl(vdev->mmsys + 0x108),
-+		 readl(vdev->larb), readl(vdev->larb + MVDEC_LARB_MMU_EN));
++	dev_info(vdev->dev, "gcon=%08x larb 380=%08x 384=%08x iommu=%d\n",
++		 readl(vdev->base + MVDEC_GCON),
++		 readl(vdev->larb + 0x380), readl(vdev->larb + 0x384),
++		 device_iommu_mapped(vdev->dev));
 +
 +	vdev->running = ctx;
 +	if (vp9)
@@ -2424,6 +2613,8 @@ index 000000000..3cc72d987
 +			      msecs_to_jiffies(MVDEC_TIMEOUT_MS));
 +	return;
 +
++err_larb:
++	clk_disable_unprepare(vdev->larb_clk);
 +err_vdec:
 +	clk_disable_unprepare(vdev->vdec_clk);
 +err_pm:
@@ -2578,7 +2769,9 @@ index 000000000..3cc72d987
 +	/* Bring-up: the mmsys SMI-common gate lives in the MM clock provider. */
 +	vdev->mmsys = devm_ioremap(dev, 0x14000000, SZ_4K);
 +	vdev->smi_common = devm_ioremap(dev, 0x14002000, SZ_4K);
-+	if (!vdev->base || !vdev->larb || !vdev->mmsys || !vdev->smi_common)
++	vdev->topckgen = devm_ioremap(dev, 0x10000000, SZ_4K);
++	if (!vdev->base || !vdev->larb || !vdev->mmsys || !vdev->smi_common ||
++	    !vdev->topckgen)
 +		return -ENOMEM;
 +	vdev->vdec_clk = devm_clk_get(dev, "vdec");
 +	if (IS_ERR(vdev->vdec_clk))
@@ -2586,6 +2779,9 @@ index 000000000..3cc72d987
 +	vdev->larb_clk = devm_clk_get(dev, "larb");
 +	if (IS_ERR(vdev->larb_clk))
 +		return PTR_ERR(vdev->larb_clk);
++	vdev->venc_clk = devm_clk_get(dev, "venc");
++	if (IS_ERR(vdev->venc_clk))
++		return PTR_ERR(vdev->venc_clk);
 +	rate = clk_get_rate(vdev->vdec_clk);
 +	if (!rate || rate > MVDEC_MAX_RATE)
 +		return dev_err_probe(dev, -ERANGE, "vdec clock %lu Hz\n", rate);
@@ -2695,10 +2891,10 @@ index 000000000..3cc72d987
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-h264.c b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-h264.c
 new file mode 100644
-index 000000000..e585e1052
+index 000000000..b76db0f24
 --- /dev/null
 +++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-h264.c
-@@ -0,0 +1,830 @@
+@@ -0,0 +1,848 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MT6739 VDEC: H.264 register programming.
@@ -2725,6 +2921,8 @@ index 000000000..e585e1052
 + */
 +
 +#include <linux/bits.h>
++#include <linux/dma-mapping.h>
++#include <linux/iommu.h>
 +#include <linux/iopoll.h>
 +#include <linux/limits.h>
 +#include <linux/math.h>
@@ -3007,20 +3205,28 @@ index 000000000..e585e1052
 +
 +static void mvdec_h264_reset(struct mvdec_dev *vdev)
 +{
++	u32 val;
++
++	/*
++	 * Straight transcription of H264_HAL_ResetHW from the MT6739
++	 * vendor driver.  These are MISC-block offsets; the MT6797 reset
++	 * values (0xfff7 / 0x51e30182 / 0xfffffe60) differ and leave the
++	 * VLD sub-block powered down on MT6739.
++	 */
++	/* MT6797-style VLD block reset; MT6739's ResetForError uses it. */
 +	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0x101);
-+	mvdec_write(vdev, MVDEC_GCON + 0x00, 1);
-+	mvdec_write(vdev, MVDEC_GCON + 0x3c, 1);	/* MT6739 VDEC reset */
-+	mvdec_write(vdev, MVDEC_MISC + 0x84, 2);
-+	/* Sub-module power-down bits; the top bits are kept. */
-+	mvdec_rmw(vdev, MVDEC_MISC + 0x00, GENMASK(21, 0), 0x801ff0);
-+	mvdec_write(vdev, MVDEC_MISC + 0xc8, 0xfff7);
-+	/* Sub-module clock gates, non-compressed output. */
-+	mvdec_write(vdev, MVDEC_MISC + 0xcc, 0x51e30182);
-+	mvdec_write(vdev, MVDEC_MISC + 0x178, 0xfffffe60);
-+	mvdec_write(vdev, MVDEC_MISC + 0xf4, 0);
-+	mvdec_write(vdev, MVDEC_MISC + 0x84, 2);
 +	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0);
 +	mvdec_write(vdev, MVDEC_GCON + 0x18, 1);
++	mvdec_write(vdev, MVDEC_MISC + 0x108, 0x101);
++	mvdec_write(vdev, MVDEC_MISC + 0x84, 2);
++	val = (mvdec_read(vdev, MVDEC_MISC + 0x00) & 0xff400000) | 0x00801ff0;
++	mvdec_write(vdev, MVDEC_MISC + 0x00, val);
++	mvdec_write(vdev, MVDEC_MISC + 0xc8, 0x1f7);
++	mvdec_write(vdev, MVDEC_MISC + 0xcc, 0x53e30180);
++	mvdec_write(vdev, MVDEC_MISC + 0x178, 0xffffffe1);
++	mvdec_write(vdev, MVDEC_MISC + 0xf4, 0);
++	mvdec_write(vdev, MVDEC_MISC + 0x84, 2);
++	mvdec_write(vdev, MVDEC_MISC + 0x108, 0);
 +	mvdec_write(vdev, MVDEC_MISC + 0xec, 1);
 +	mvdec_write(vdev, MVDEC_MISC + 0x04, 0x10);
 +	mvdec_write(vdev, MVDEC_MISC + 0x160, 0x65ff10);
@@ -3052,9 +3258,9 @@ index 000000000..e585e1052
 +	mvdec_write(vdev, MVDEC_MC + 0x24, 6);		/* H.264 */
 +	mvdec_write(vdev, MVDEC_VLD + 0xb4, pa >> 6);	/* VFIFO start */
 +	mvdec_write(vdev, MVDEC_VLD + 0xb8, end >> 6);	/* VFIFO end */
-+	mvdec_rmw(vdev, MVDEC_VLD + 0xec, 0, 0x10000000);	/* fetch enable */
-+	dev_info(vdev->dev, "vld ec=%08x\n", readl(vdev->base + MVDEC_VLD + 0xec));
-+	mvdec_rmw(vdev, MVDEC_VLD + 0xec, 0, 0x10000000);	/* fetch enable */
++	/* VLD+0xec bit 28 selects the M4U/virtual fetch path.  The MT6739
++	 * M4U port table has no VDEC ports, so leave it clear and fetch
++	 * with physical addresses. */
 +	mvdec_write(vdev, MVDEC_VLD_TOP + 0x28, pred);
 +	avld_write(vdev, AVLD_SHIFTER_RESET, 1);
 +	avld_write(vdev, AVLD_SHIFTER_RESET, 0);
@@ -3071,14 +3277,15 @@ index 000000000..e585e1052
 +	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0);
 +	mvdec_write(vdev, MVDEC_VLD + 0xcc, 0);
 +	mvdec_write(vdev, MVDEC_VLD + 0x8c, 0x100000);	/* initial fetch */
-+	dev_info(vdev->dev, "fetch: vld f4=%08x e8=%08x c0=%08x b0=%08x 110=%08x\n",
++	ret = mvdec_poll(vdev, MVDEC_VLD + 0xe8, BIT(0), BIT(0), 100000);
++	dev_info(vdev->dev, "fetch: vld f4=%08x e8=%08x c0=%08x b0=%08x 110=%08x ret=%d\n",
 +		 readl(vdev->base + MVDEC_VLD + 0xf4),
 +		 readl(vdev->base + MVDEC_VLD + 0xe8),
 +		 readl(vdev->base + MVDEC_VLD + 0xc0),
 +		 readl(vdev->base + MVDEC_VLD + 0xb0),
-+		 readl(vdev->base + MVDEC_VLD + 0x110));
-+	/* Bring-up: the MT6739 VLD fetch status did not settle; proceed. */
-+	ret = 0;
++		 readl(vdev->base + MVDEC_VLD + 0x110), ret);
++	if (ret)
++		return ret;
 +	mvdec_write(vdev, MVDEC_VLD + 0x8c, 0x800000);	/* load the shifter */
 +	avld_write(vdev, AVLD_SHIFTER_RESET, 0);
 +
@@ -3470,6 +3677,13 @@ index 000000000..e585e1052
 +	/* The OUTPUT buffer must cover the window end the decoder may fetch. */
 +	src_pa = vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0);
 +	len = vb2_get_plane_payload(&src->vb2_buf, 0);
++	/*
++	 * The OUTPUT buffer is written by userspace through a cacheable
++	 * mapping; clean it to DRAM before the decoder fetches it.
++	 */
++	dma_sync_single_for_device(vdev->dev, src_pa,
++				   vb2_plane_size(&src->vb2_buf, 0),
++				   DMA_TO_DEVICE);
 +	dev_info(vdev->dev, "bs pa=%08x len=%u first=%08x\n", src_pa, len,
 +		 *(u32 *)vb2_plane_vaddr(&src->vb2_buf, 0));
 +	if (!len || src_pa & 0x3f ||
@@ -5946,10 +6160,10 @@ index 000000000..e8541a025
 +}
 diff --git a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec.h b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec.h
 new file mode 100644
-index 000000000..c3a209171
+index 000000000..f4dbbd979
 --- /dev/null
 +++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec.h
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,202 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * MT6739 video decoder (VDEC), V4L2 stateless prototype.
@@ -6008,8 +6222,10 @@ index 000000000..c3a209171
 +	void __iomem *larb;
 +	void __iomem *mmsys;
 +	void __iomem *smi_common;
++	void __iomem *topckgen;
 +	struct clk *vdec_clk;
 +	struct clk *larb_clk;
++	struct clk *venc_clk;
 +	int irq;
 +	struct mutex lock;		/* serialises ioctls */
 +	struct delayed_work watchdog;
@@ -6306,7 +6522,7 @@ index 69717efef..fdbd60e7e 100644
  	}
  
 diff --git a/drivers/pmdomain/mediatek/mtk-scpsys.c b/drivers/pmdomain/mediatek/mtk-scpsys.c
-index 1a80c1537..1c76b08c9 100644
+index 1a80c1537..efe99b0b6 100644
 --- a/drivers/pmdomain/mediatek/mtk-scpsys.c
 +++ b/drivers/pmdomain/mediatek/mtk-scpsys.c
 @@ -16,6 +16,7 @@
@@ -6317,7 +6533,7 @@ index 1a80c1537..1c76b08c9 100644
  #include <dt-bindings/power/mt7622-power.h>
  #include <dt-bindings/power/mt7623a-power.h>
  #include <dt-bindings/power/mt8173-power.h>
-@@ -1031,6 +1032,39 @@ static const struct scp_soc_data mt2712_data = {
+@@ -1031,6 +1032,40 @@ static const struct scp_soc_data mt2712_data = {
  	.bus_prot_reg_update = false,
  };
  
@@ -6335,8 +6551,9 @@ index 1a80c1537..1c76b08c9 100644
 +		.name = "ven",
 +		.sta_mask = BIT(7),
 +		.ctl_offs = 0x300,
-+		.sram_pdn_bits = BIT(5),
-+		.sram_pdn_ack_bits = BIT(6),
++		/* Same VDEC SRAM power controls as MT8167/MT6797. */
++		.sram_pdn_bits = GENMASK(8, 8),
++		.sram_pdn_ack_bits = GENMASK(12, 12),
 +		.clk_id = {CLK_NONE},
 +	},
 +};
@@ -6357,7 +6574,7 @@ index 1a80c1537..1c76b08c9 100644
  static const struct scp_soc_data mt6797_data = {
  	.domains = scp_domain_data_mt6797,
  	.num_domains = ARRAY_SIZE(scp_domain_data_mt6797),
-@@ -1086,6 +1120,9 @@ static const struct of_device_id of_scpsys_match_tbl[] = {
+@@ -1086,6 +1121,9 @@ static const struct of_device_id of_scpsys_match_tbl[] = {
  	}, {
  		.compatible = "mediatek,mt2712-scpsys",
  		.data = &mt2712_data,

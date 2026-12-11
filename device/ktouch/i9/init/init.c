@@ -5,6 +5,7 @@
  * console captures for the next 2ndstage boot.
  */
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
@@ -22,6 +23,26 @@ static void kmsg(const char *s)
 		write(fd, s, strlen(s));
 		close(fd);
 	}
+}
+
+static void dump_dir(const char *tag, const char *path)
+{
+	DIR *d = opendir(path);
+	struct dirent *de;
+	char b[256];
+
+	if (!d) {
+		snprintf(b, sizeof(b), "gkiw: %s: missing %s\n", tag, path);
+		kmsg(b);
+		return;
+	}
+	while ((de = readdir(d))) {
+		if (de->d_name[0] == '.')
+			continue;
+		snprintf(b, sizeof(b), "gkiw: %s: %s\n", tag, de->d_name);
+		kmsg(b);
+	}
+	closedir(d);
 }
 
 static void run(const char *path, char *const argv[])
@@ -66,6 +87,26 @@ int main(void)
 			write(fd, "0", 1);
 			close(fd);
 		}
+	}
+	mount("debugfs", "/sys/kernel/debug", "debugfs", 0, NULL);
+	sleep(3);
+	dump_dir("deferred", "/sys/kernel/debug/devices_deferred");
+	dump_dir("smi-common", "/sys/bus/platform/drivers/mtk-smi-common");
+	dump_dir("smi-larb", "/sys/bus/platform/drivers/mtk-smi-larb");
+	dump_dir("iommu", "/sys/bus/platform/drivers/mtk-iommu");
+	dump_dir("vdec-drv", "/sys/bus/platform/drivers/mt6739-vdec");
+	{
+		int i, ok = 0;
+
+		for (i = 0; i < 80; i++) {
+			if (access("/dev/video0", F_OK) == 0) {
+				ok = 1;
+				break;
+			}
+			usleep(100000);
+		}
+		kmsg(ok ? "gkiw: /dev/video0 ready\n"
+			: "gkiw: /dev/video0 still missing\n");
 	}
 	{
 		char *v4l2[] = { "/gkiw-v4l2h264", NULL };

@@ -551,10 +551,72 @@
 		__overlay__ {
 			compatible = "mediatek,mt6739-vcodec-dec";
 			reg = <0 0x17000000 0 0x50000>;
-			clocks = <&venc_global_con 3>, <&venc_global_con 0>;
-			clock-names = "vdec", "larb";
+			clocks = <&venc_global_con 3>, <&venc_global_con 0>,
+				 <&venc_global_con 1>;
+			clock-names = "vdec", "larb", "venc";
 			power-domains = <&scpsys 0>, <&scpsys 1>;
 			power-domain-names = "mm", "ven";
+			iommus = <&m4u 32>, <&m4u 33>, <&m4u 34>, <&m4u 35>,
+				 <&m4u 36>, <&m4u 37>, <&m4u 38>, <&m4u 39>,
+				 <&m4u 40>, <&m4u 41>, <&m4u 42>;
+		};
+	};
+
+	/* SMI common: mainline gen2 (no GALS). */
+	fragment@27 {
+		target-path = "/smi_common@14002000";
+		smi: __overlay__ {
+			compatible = "mediatek,mt8167-smi-common";
+			/* The mmsys gate provider probes late; use a fixed clock
+			 * so the SMI/IOMMU chain is not held behind it. */
+			clocks = <&clk26m_v>, <&clk26m_v>;
+			clock-names = "apb", "smi";
+			power-domains = <&scpsys 0>;
+		};
+	};
+
+	fragment@28 {
+		target = <&smi_larb0>;
+		__overlay__ {
+			compatible = "mediatek,mt8167-smi-larb";
+			mediatek,larb-id = <0>;
+			mediatek,smi = <&smi>;
+			clocks = <&clk26m_v>, <&clk26m_v>;
+			clock-names = "apb", "smi";
+			power-domains = <&scpsys 0>;
+		};
+	};
+
+	fragment@29 {
+		target = <&smi_larb1>;
+		__overlay__ {
+			compatible = "mediatek,mt8167-smi-larb";
+			mediatek,larb-id = <1>;
+			mediatek,smi = <&smi>;
+			clocks = <&venc_global_con 0>, <&venc_global_con 1>;
+			clock-names = "apb", "smi";
+			power-domains = <&scpsys 1>;
+		};
+	};
+
+	fragment@30 {
+		target = <&smi_larb2>;
+		__overlay__ {
+			compatible = "mediatek,mt8167-smi-larb";
+			mediatek,larb-id = <2>;
+			mediatek,smi = <&smi>;
+			clocks = <&clk26m_v>, <&clk26m_v>;
+			clock-names = "apb", "smi";
+			power-domains = <&scpsys 0>;
+		};
+	};
+
+	fragment@31 {
+		target-path = "/m4u@10205000";
+		m4u: __overlay__ {
+			compatible = "mediatek,mt8167-m4u";
+			mediatek,larbs = <&smi_larb0 &smi_larb1 &smi_larb2>;
+			#iommu-cells = <1>;
 		};
 	};
 
