@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..ab2def17c
+index 000000000..274c94bf6
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,484 @@
+@@ -0,0 +1,489 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -250,6 +250,11 @@ index 000000000..ab2def17c
 +	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x8, CCCI_CONTROL_TX);
 +	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0xc, MD_INIT_CHK_ID);
 +
++	/* Queue the AP-ready packet on the SRAM channel before MD1 powers up,
++	 * while the CCIF control registers are still accessible.
++	 */
++	wr(c, c->ccif_ap, CCIF_BUSY, BIT(H2D_SRAM));
++	wr(c, c->ccif_ap, CCIF_TCHNUM, H2D_SRAM);
 +}
 +
 +static void ccci_send_runtime(struct mtk_ccci *c)
