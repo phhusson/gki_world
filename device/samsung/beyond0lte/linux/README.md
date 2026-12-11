@@ -392,45 +392,58 @@ FIMC-IS/ISP stack is still absent, but it is not needed for the RAW stream
 once the DMA can write.  The `gkiw-gpio` helper can sample a pad (for
 example `gkiw-gpio 10 0 1` for `gpp6-0/1`) without changing its pinmux.
 
-## Panel/DSI (blocked on the controller bring-up)
+## Panel/DSI (S6E3FA7, bring-up in progress)
 
-The S10e panel is the **S6E3FA7** (`AMS559NK06`); mainline already has
-`panel-samsung-s6e3fa7.c`.  The Exynos9820 DECON/DSIM source and DT nodes are
-present in the port, but the port's own notes say the image does not start on
-hardware, and this board reproduces that in several layers:
+The S10e panel is the **S6E3FA7** (`AMS559NK06`).  A dedicated driver,
+`panel-samsung-s6e3fa7-beyond0.c`, carries the vendor's command sequence
+(1080x2280, four lanes, command mode, no DSC), and `&decon0`/`&dsim0` are
+wired to it.  The bring-up now reaches the panel: the DECON and DSIM bind, the
+D-PHY PLL locks, the link comes up, and the DCS init writes complete without
+timeouts.  The panel still stays black, so the remaining work is in the
+physical link or the panel's power/init timing rather than the controller.
 
-- `samsung,pll-clock-frequency` is needed in `&dsim0`, otherwise
-  `samsung_dsim_parse_dt()` fails with `-ENOENT` on the missing `sclk_mipi`
-  clock.
-- With `CONFIG_EXYNOS_IOMMU` off, the `iommus` property on `&decon0` makes the
-  DECON device defer forever.  Deleting the property lets DECON probe and bind.
-- The master DRM bind then hangs in `drm_vblank_init()` creating the vblank
-  kthread worker (`kthread_run_worker()`/`sched_set_fifo()`); skipping the
-  worker lets it reach `drm_dev_register()`.
-- `drm_dev_register()` then creates the card's `renderD128` device.  Its
-  `device_add()` queues a devtmpfs request and waits, but the devtmpfsd
-  handles earlier nodes and never dequeues the render node, so the master
-  bind blocks in the render-node registration.
-- The panel DSI `device_add()` separately hangs at `bus_probe` before the
-  panel driver's probe is called.
+What the bring-up needed, in order:
 
-The vblank-worker and devtmpfsd failures are both kthread/scheduler-class
-problems; together with the render-node and panel device_add waits, they point
-at device-core/kthread integration rather than the S6E3FA7 driver or the
-DECON/DSIM registers themselves.
+- `samsung,pll-clock-frequency` in `&dsim0`, or `samsung_dsim_parse_dt()`
+  fails on the missing `sclk_mipi` clock.
+- The DPU power domain has a vendor `need_smc = <0x191b0204>`; the EL3
+  D-TZPC restore is now called from `exynos-pm-domains.c` (same SMC the ISP
+  path uses).
+- The DECON input channel is a DPP/IDMA pair: the DPP GF0 block at
+  `0x19021000` has to be mapped and reset together with the IDMA, and the
+  reset is a read-modify-write, otherwise `IDMA_SRESET` never clears.
+- The DECON's internal clock gates (`CLOCK_CONTROL_0`) must be opened before
+  the IDMA reset, and the bootloader's scanout must be stopped first.
+- The display SMMUs are not usable on this silicon: `iommus` is removed from
+  `&decon0`, and `exynos_drm_register_dma()` now tolerates a missing IOMMU
+  domain, so the DECON runs from physical addresses.  Loading the exynos
+  IOMMU module instead faults the bus.
+- The 9820 DSIM needs `CLKCTRL` bit 26 (`CLOCK_SEL`) set, the header-FIFO-empty
+  interrupt (`BIT(28)`) treated as the transfer completion source, and the
+  D-PHY lanes enabled (`PHY_ENABLE`, wait `PHY_READY`) after the PLL locks and
+  before the block reset is released.
+- The fbdev buffer is taken from the reserved `0xca000000` region
+  (`exynosdrm.fb_phys=0xca000000`) instead of a CMA allocation, which
+  deadlocks on this kernel.
 
-The ordering is also timing-sensitive: adding devtmpfsd instrumentation moved
-the hang earlier, into the DSI probe/master-bind path before `renderD128`.
-Extra printk changes the race, so the remaining work is a dedicated
-device-core/component/PM bring-up with a stable baseline, not more
-instrumentation on this image.
+Current test invocation (modules live in `/lib/drm` on the initramfs):
 
-The working display remains S-Boot's `simple-framebuffer` via simpledrm, and
-the S2DOS05 regulators are described and registered.  The port's
-`exynos9820-dsim-lcd` driver (`CONFIG_LCD_EXYNOS9820_DSIM`) is the documented
-workaround for display on/off over the bootloader's DSIM link; the full
-DECON/DSIM KMS path needs a dedicated device-core/PM bring-up on top of the
-panel and controller work.
+```text
+insmod samsung-dsim.ko
+insmod phy-exynos9820-dsim.ko
+insmod panel-samsung-s6e3fa7-beyond0.ko skip_te=1
+insmod exynosdrm.ko fb_phys=0xca000000
+```
+
+`skip_te=1` leaves out the panel's `0x35 00` TE command: with it, the DCS
+stream stalls right after it (the next long writes time out); without it the
+whole init completes, but the DECON then cannot get a TE-triggered shadow
+update (`previous shadow update was not taken`) and the panel stays black.
+The next steps are a DCS panel-ID read to prove the DDIC receives commands,
+lane/clock polarity checks, and restoring the TE protocol.
+
+The working display remains S-Boot's `simple-framebuffer` via simpledrm; the
+S2DOS05 panel rails are described and registered.
 
 ## USB ACM shell and watchdog leash
 

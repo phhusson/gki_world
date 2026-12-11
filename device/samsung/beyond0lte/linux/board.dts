@@ -1194,12 +1194,42 @@
 };
 
 /*
- * The SoC tree's DSI endpoint points at a panel node that only a full board
- * tree defines.  The console here is the simple framebuffer, so give the
- * phandle a home instead of enabling the display pipeline.
+ * Display: DECON0 -> DSIM0 -> the S6E3FA7 panel.  The S10e panel is a
+ * command-mode 1080x2280 part with four lanes and no DSC; its three rails are
+ * the S2DOS05 outputs described above.
  */
-/ {
-	panel_in: endpoint {
+&decon0 {
+	status = "okay";
+};
+
+&dsim0 {
+	status = "okay";
+
+	/* No DSC on this panel, so the link runs at the uncompressed rate. */
+	samsung,burst-clock-frequency = <1143000000>;
+
+	/*
+	 * The PLL sits in the D-PHY on this SoC, so the link ignores this
+	 * rate, but samsung_dsim_parse_dt() still wants either it or a
+	 * "sclk_mipi" clock to fall back to.  The oscillator runs at 26 MHz.
+	 */
+	samsung,pll-clock-frequency = <26000000>;
+
+	panel@0 {
+		compatible = "samsung,s6e3fa7-beyond0";
+		reg = <0>;
+
+		vci-supply = <&panel_vci>;
+		vdd3-supply = <&panel_vdd3>;
+		vddr-supply = <&panel_vddr>;
+
+		reset-gpios = <&gpa3 4 GPIO_ACTIVE_LOW>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dsim0_out>;
+			};
+		};
 	};
 };
 
