@@ -483,3 +483,63 @@ the VLD is never started because the vendor never runs H.264 on the block
 missing init step in this driver; it is a dead hardware path.  Validate the
 driver with **HEVC**, where `Vdec_Drv_H265_decode` really does program the
 VLD and wait for the same `VLD+0xe8` handshake.
+
+### HEVC fetch probe sweep (all negative)
+
+A temporary in-driver probe swept the remaining suspects in single boots
+(removed after use).  The fetch still never starts
+(`VLD+0xe8=0x81030410` first frame, `0x80040410` later frames, `-110`):
+
+* **Clock parent**: every `mm_sel` parent (CLK_CFG_0[26:24] = 0..7:
+  clk26m, vencpll/mfgpll 570 MHz, syspll1_d2, syspll_d5, syspll1_d4,
+  univpll_d5, syspll2_d2, univpll2_d2).  All PLLs read enabled with sane
+  PCW values (main 1092 MHz, mfg 570 MHz, mm 300 MHz, univ 624 MHz).
+* **LARB1 port registers**: NON_SEC_CON (0x380) ∈ {0,1,3}, SEC_CON (0xf80)
+  ∈ {0,1,0x40,0x41} (DOMN=4 with/without MMU_EN), the old MMU_EN mask at
+  0xf00, OSTDL_EN (0x60) ∈ {0,0x7ff}, port registers (0x200) ∈ {VC,0x1f},
+  throttle bits[7:4]=5, EMI_CON (0x2c)=4, sleep handshake on 0xc.
+* **GCON**: +0x18 ∈ {0,1} (LK leaves 1), all VENC gates via the SET
+  register (only bits 0/4/8/12 exist), clock-gate cycling.
+* **SMI common**: BUS_SEL (0x220) ∈ {0, MMU1-for-larb1}, L1_ARB (0x200)=0x1b,
+  DCM (0x300) ∈ {0x4f1,0}, DUMMY (0x444) ∈ {0,1}, plus an A/B boot with
+  *none* of the SMI-common/LARB1 writes at all (LK defaults only).
+* **Clocks/power sequencing**: all MMSYS gates on, all infra CG0-CG3 gates
+  on (incl. XIU bit19, DEVICE_APC bit20, DVFSRC), GALS gates written
+  before `pm_runtime_resume`, full VEN+MM power cycle
+  (`pm_runtime_put_sync` + resume; LARB registers read back identical).
+* **Address**: original vb2 buffer (0x5a070000), a fresh
+  `dma_alloc_coherent` buffer (0x5a100000) and unused RAM (0x41000000).
+* **M4U**: vendor `m4u_hw_init` writes (CTRL TF_PROT_SEL, COHERENCE_EN,
+  STANDARD_AXI_MODE=0, IN_ORDER_WR=0, DCM_DIS, TABLE_WALK_DIS) and
+  PROG_EN ∈ {0,1,3} (the PROG_EN write does not stick).
+
+Diagnostics gathered along the way (all exonerating their block):
+
+* LARB1 monitor (port 7): exactly one 16-byte request is issued;
+  `EXT_ONGOING`/`REQ_MASK`/`MON_REQ` bit7 set, no violation bits anywhere.
+* EMI MPU (0x10226000): only LK's modem/ccci regions plus ATF r1 are
+  programmed (no AP region 23, which the stock kernel sets via SMC);
+  after clearing violations the vendor way, a fetch attempt records
+  *no* new violation (`EMI_MPUS` stays 0, `MPUD_ST` all zero).
+* DEVAPC (0x10207000): violation status and DBG0/DBG1 unchanged by a
+  fetch attempt, with its clock on or off.
+* TOPAXI bus protection: DISP ack bit (STA1 bit1) is released; the
+  remaining set bits are MD1's, as in stock.
+* eMMC DMA works in the same boot (HS200 card, partitions enumerated),
+  so XIU→EMI generally works; the hang is specific to the
+  VDEC→LARB1→SMI-common path.
+* Block map re-verified against the vendor HAL: `Vdec_Drv_H265_open`
+  maps VLD+0, VLD_TOP+0x800, MC+0x1000, AVC_VLD+0x2000, HEVC_MV+0x3000,
+  PP+0x4000, MISC+0x5000, HEVC_VLD+0x8000 — as the driver has them.
+
+A stock-kernel reference boot (stock 4.4.95 Image + a minimal initramfs
+dumper that issues `VCODEC_LOCKHW` for HEVC_DEC) was attempted to capture
+the stock register state, but the stock kernel does not reach init in
+this environment (dies or stalls during probe; with the 15 s U-Boot
+watchdog disarmed via `gkiw_wdt_preboot=off` it stayed hung and needed a
+physical power-button reset).  It remains the most direct next reference
+if the logging problem (LK overwrites the MTK ram_console/pstore area at
+0x44400000 on every boot; `/dev/mem` to DRAM works since the stock
+kernel has `CONFIG_STRICT_DEVMEM` off) can be solved, e.g. by having the
+dumper write its log to 0x5c000000 and reboot *without* waiting on the
+LOCKHW child.
