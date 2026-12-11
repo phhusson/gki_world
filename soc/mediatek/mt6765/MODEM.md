@@ -255,3 +255,12 @@ by address**; they are consumed by the secure loader (MASP/asfv2), which
 verifies the signed `md1rom` before the MD boot ROM jumps to it.  `img_type
 0x2000000` marks the cert section.  Reproducing the LK/MASP order requires
 porting the device-keyed secure-boot path; mainline has no such driver.
+
+## CCIF ring layout (implemented)
+
+`mt6765-ccci.c` now initialises the vendor CCIF ring layout in md-smem:
+`CCISM_MCU` at 0x28000 and `CCISM_MCU_EXP` at 0xdc400, 8 queues each with
+the gen-6293 sizes, header `0xEE0000EE`, control (read/write/length) and
+footer `0xFF0000FF`.  Verified on device: no fault, but smem still reads
+0/0/0/0 after release and IRQ 148 stays at 0 hits -- the MD never uses the
+rings because its boot ROM still does not execute the signed firmware.

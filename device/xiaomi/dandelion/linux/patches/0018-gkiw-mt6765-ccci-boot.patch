@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..b9a6fac49
+index 000000000..a0b90c3e5
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,495 @@
+@@ -0,0 +1,541 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -231,6 +231,51 @@ index 000000000..b9a6fac49
 +	return 0;
 +}
 +
++static void ccci_ring_one(struct mtk_ccci *c, u32 off, u32 rx, u32 tx)
++{
++	u32 len = 40 + rx + tx;	/* 8 hdr + 24 ctl + data + 8 ftr */
++
++	wr(c, c->smem, off + 0, 0xee0000eeu);
++	wr(c, c->smem, off + 4, 0xee0000eeu);
++	wr(c, c->smem, off + 8, 0);
++	wr(c, c->smem, off + 12, 0);
++	wr(c, c->smem, off + 16, rx);
++	wr(c, c->smem, off + 20, 0);
++	wr(c, c->smem, off + 24, 0);
++	wr(c, c->smem, off + 28, tx);
++	wr(c, c->smem, off + len - 8, 0xff0000ffu);
++	wr(c, c->smem, off + len - 4, 0xff0000ffu);
++}
++
++/* CCIF ring layout: CCISM_MCU at 0x28000, CCISM_MCU_EXP at 0xdc400. */
++static void ccci_ring_init(struct mtk_ccci *c)
++{
++	static const u32 rxq[8] = { 80 * 1024, 80 * 1024, 40 * 1024, 80 * 1024,
++				    20 * 1024, 20 * 1024, 64 * 1024, 0 };
++	static const u32 txq[8] = { 128 * 1024, 40 * 1024, 8 * 1024, 40 * 1024,
++				    20 * 1024, 20 * 1024, 64 * 1024, 0 };
++	static const u32 rxe[8] = { 12 * 1024, 32 * 1024, 8 * 1024, 0,
++				    0, 0, 8 * 1024, 0 };
++	static const u32 txe[8] = { 12 * 1024, 32 * 1024, 8 * 1024, 0,
++				    0, 0, 8 * 1024, 0 };
++	u32 off, i;
++
++	off = 0x28000;
++	for (i = 0; i < 8; i++) {
++		u32 len = 40 + rxq[i] + txq[i];
++
++		ccci_ring_one(c, off, rxq[i], txq[i]);
++		off += len;
++	}
++	off = 0xdc400;
++	for (i = 0; i < 8; i++) {
++		u32 len = 40 + rxe[i] + txe[i];
++
++		ccci_ring_one(c, off, rxe[i], txe[i]);
++		off += len;
++	}
++}
++
 +static void ccci_fill_ap_rt(struct mtk_ccci *c)
 +{
 +	u32 rt = CCIF_CHDATA + 0x100;	/* ap_query_md_feature = 0x200 */
@@ -418,6 +463,7 @@ index 000000000..b9a6fac49
 +
 +	ccci_gates_on(c);
 +	memset_io(c->smem, 0, CCCI_SMEM_SIZE);
++	ccci_ring_init(c);
 +	ccci_publish_handshake(c);
 +	ret = ccci_md_power_on(c);
 +	if (ret) {
