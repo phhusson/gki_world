@@ -261,10 +261,10 @@ index 00000000..7b8d6939
 +obj-y := berkeley.o
 diff --git a/board/honor/berkeley/berkeley.c b/board/honor/berkeley/berkeley.c
 new file mode 100644
-index 00000000..1786e99c
+index 00000000..eabb28e4
 --- /dev/null
 +++ b/board/honor/berkeley/berkeley.c
-@@ -0,0 +1,1014 @@
+@@ -0,0 +1,1192 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * Honor View 10 (BKL, Kirin 970 / hi3670) development board
@@ -302,6 +302,7 @@ index 00000000..1786e99c
 +#include <scsi.h>
 +#include <stdio.h>
 +#include <sysreset.h>
++#include <time.h>
 +#include <video.h>
 +#include <video_console.h>
 +#include <wdt.h>
@@ -817,6 +818,34 @@ index 00000000..1786e99c
 +		writel(SCTRL_SOFT_RESET, s + SCTRL_SYSSTAT);
 +}
 +
++static int gkiw_boot_keypoint_mark_success(void);
++
++static u64 gkiw_last_pet;
++static struct cyclic_info gkiw_pet_cyclic;
++
++/*
++ * The SP805 is the last resort, but its reset reason is treated as a crash by
++ * the stock first stage and can land in eRecovery.  When the fastboot loop is
++ * still alive but the host stopped petting, do an SoC soft reset instead; the
++ * first stage boots kernel_a (this loader) again.  The SP805 still fires if
++ * the loop itself is wedged and this callback never runs.
++ */
++static void gkiw_pet_timeout(struct cyclic_info *c)
++{
++	u64 now = get_timer(0);
++
++	if (!gkiw_last_pet) {
++		gkiw_last_pet = now;
++		return;
++	}
++
++	if (now - gkiw_last_pet > 50000) {
++		printf("gkiw: host stopped petting, soft-resetting\n");
++		gkiw_boot_keypoint_mark_success();
++		gkiw_soc_reset();
++	}
++}
++
 +/*
 + * Sysreset provider for `fastboot reboot`, `reboot-bootloader`, `reset` and
 + * `gkiw` resets.
@@ -826,6 +855,7 @@ index 00000000..1786e99c
 +	switch (type) {
 +	case SYSRESET_COLD:
 +	case SYSRESET_WARM:
++		gkiw_boot_keypoint_mark_success();
 +		gkiw_soc_reset();
 +		break;
 +	default:
@@ -870,11 +900,39 @@ index 00000000..1786e99c
 +int gkiw_board_pet(void)
 +{
 +	struct udevice *dev;
++	int ret;
 +
-+	if (uclass_get_device(UCLASS_WDT, 0, &dev))
-+		return -ENODEV;
++	ret = uclass_get_device(UCLASS_WDT, 0, &dev);
++	if (ret)
++		return ret;
 +
-+	return wdt_reset(dev);
++	ret = wdt_reset(dev);
++	if (!ret)
++		gkiw_last_pet = get_timer(0);
++
++	return ret;
++}
++
++/*
++ * Called from the fastboot USB poll loop.  Relying on the cyclic framework
++ * alone was not enough: the timeout sometimes never ran and the SP805 fired
++ * first, which the first stage treats as a crash.  Polling here guarantees
++ * the soft reset happens before the hardware watchdog expires.
++ */
++void gkiw_fastboot_poll(void)
++{
++	u64 now = get_timer(0);
++
++	if (!gkiw_last_pet) {
++		gkiw_last_pet = now;
++		return;
++	}
++
++	if (now - gkiw_last_pet > 50000) {
++		printf("gkiw: host stopped petting, soft-resetting\n");
++		gkiw_boot_keypoint_mark_success();
++		gkiw_soc_reset();
++	}
 +}
 +
 +/*
@@ -902,15 +960,35 @@ index 00000000..1786e99c
 +#define HI3670_SPMI_CH_OFFSET	0x300
 +#define HI3670_SPMI_SLAVE_OFFSET 0x20
 +#define HI3670_SPMI_CMD		0x100
++#define HI3670_SPMI_WDATA0	0x104
 +#define HI3670_SPMI_STATUS	0x200
 +#define HI3670_SPMI_RDATA0	0x204
 +#define HI3670_SPMI_CMD_EN	BIT(31)
 +#define HI3670_SPMI_CMD_EXT_READ_L 6
++#define HI3670_SPMI_CMD_EXT_WRITE_L 5
 +#define HI3670_SPMI_DONE	BIT(0)
 +#define HI3670_SPMI_FAIL	BIT(2)
 +
 +#define HI6421V600_COUL_CURRENT	0x382
 +#define HI6421V600_COUL_VOLTAGE	0x384
++
++/*
++ * Huawei's first stage records how far the last boot got in the PMIC's
++ * historic-reset scratch register (hisi_bootup_keypoint: "BOOTUP_KEYPOINT").
++ * It sets STAGE_FASTBOOT_BOOT_KERNEL_START (35) before handing off, and the
++ * stock kernel advances it to STAGE_ANDROID_BOOT_SUCCESS (250).  If the value
++ * is still below 250 on the next boot the boot is counted as failed and,
++ * after enough failures, the first stage diverts to eRecovery.  Mainline
++ * never advances it, so mark success ourselves before any reset.
++ *
++ * Kirin 970 (unlike hi3660) defines the keypoint as PMIC_HRST_REG14 (0x25b)
++ * and the reset reason as PMIC_HRST_REG13 (0x25a).  The PMIC registers are
++ * also visible through the PMU-SSI window at the pmic@fff34000 base, four
++ * bytes apart; the kernel uses that path in hisi_pmic_reg_{read,write}().
++ */
++#define HI3670_PMUSSI_BASE		0xfff34000UL
++#define HI6421V600_BOOT_KEYPOINT	0x25b
++#define HI6421V600_BOOT_SUCCESS		0xfa
 +
 +#define LM36923_I2C_BUS		3
 +#define LM36923_I2C_ADDR	0x36
@@ -946,6 +1024,77 @@ index 00000000..1786e99c
 +	/* The controller returns the byte in the high byte of RDATA0. */
 +	*val = readl(base + HI3670_SPMI_RDATA0) >> 24;
 +	return 0;
++}
++
++static int gkiw_spmi_write_byte(u8 sid, u16 addr, u8 val)
++{
++	void __iomem *base = (void __iomem *)(HI3670_SPMI_BASE +
++		HI3670_SPMI_CH_OFFSET * HI3670_SPMI_CHANNEL +
++		HI3670_SPMI_SLAVE_OFFSET * sid);
++	u32 cmd, status = 0;
++	int i;
++
++	cmd = HI3670_SPMI_CMD_EN |
++	      (HI3670_SPMI_CMD_EXT_WRITE_L << 24) |
++	      (sid << 16) | addr;
++
++	/* The controller moves the payload in the high byte of the word. */
++	writel((u32)val << 24, base + HI3670_SPMI_WDATA0);
++	writel(cmd, base + HI3670_SPMI_CMD);
++
++	for (i = 0; i < 1000; i++) {
++		status = readl(base + HI3670_SPMI_STATUS);
++		if (status & HI3670_SPMI_DONE)
++			break;
++		udelay(1);
++	}
++
++	if (i == 1000 || (status & HI3670_SPMI_FAIL))
++		return -EIO;
++
++	return 0;
++}
++
++/*
++ * Tell the stock first stage that this boot is good.  Called on startup and
++ * immediately before every software reset (including the host-pet timeout),
++ * so a reset from U-Boot never accumulates boot-failure counts and returns
++ * to U-Boot instead of eRecovery.
++ */
++static int gkiw_boot_keypoint_mark_success(void)
++{
++	void __iomem *kp = (void __iomem *)(HI3670_PMUSSI_BASE +
++				(HI6421V600_BOOT_KEYPOINT << 2));
++	u8 pmu_old, pmu_now, spmi_old = 0xff, spmi_now = 0xff;
++	int spmi_ok;
++
++	pmu_old = readb(kp);
++	spmi_ok = !gkiw_spmi_read_byte(0, HI6421V600_BOOT_KEYPOINT, &spmi_old);
++	printf("gkiw: boot keypoint pmu=0x%02x spmi=0x%02x\n",
++	       pmu_old, spmi_old);
++
++	/* The kernel's keypoint path is PMIC_HRST_REG14 through PMU-SSI. */
++	writeb(HI6421V600_BOOT_SUCCESS, kp);
++
++	/* SPMI is the other view; keep both in sync when it works. */
++	if (spmi_ok &&
++	    !gkiw_spmi_write_byte(0, HI6421V600_BOOT_KEYPOINT,
++				  HI6421V600_BOOT_SUCCESS) &&
++	    !gkiw_spmi_read_byte(0, HI6421V600_BOOT_KEYPOINT, &spmi_now))
++		;
++	else
++		spmi_now = spmi_old;
++
++	pmu_now = readb(kp);
++	printf("gkiw: boot keypoint -> pmu=0x%02x spmi=0x%02x\n",
++	       pmu_now, spmi_now);
++
++	if (pmu_now == HI6421V600_BOOT_SUCCESS ||
++	    spmi_now == HI6421V600_BOOT_SUCCESS)
++		return 0;
++
++	printf("gkiw: boot keypoint did not stick\n");
++	return -EIO;
 +}
 +
 +static int gkiw_coul_read16(u16 addr, s16 *val)
@@ -1224,6 +1373,15 @@ index 00000000..1786e99c
 +
 +int board_early_init_f(void)
 +{
++	/*
++	 * The stock first stage leaves group-0 FIQ unmasked.  U-Boot has no
++	 * real FIQ source handling: do_fiq() prints a dump and panics, and
++	 * panic resets through the SP805, which the first stage records as a
++	 * crash and answers with eRecovery.  The SP805 interrupt and the PMIC
++	 * are both candidates here, so mask FIQ at the CPU; the SP805 reset
++	 * output still works.
++	 */
++	asm volatile("msr daifset, #0x1" ::: "memory");
 +	return 0;
 +}
 +
@@ -1260,6 +1418,8 @@ index 00000000..1786e99c
 +	gkiw_ramoops_sync(NULL);
 +	cyclic_register(&gkiw_ramoops_cyclic, gkiw_ramoops_sync, 1000000,
 +			"gkiw-ramoops");
++	cyclic_register(&gkiw_pet_cyclic, gkiw_pet_timeout, 1000000,
++			"gkiw-pet");
 +	gkiw_usb_init();
 +
 +	/*
@@ -1274,6 +1434,24 @@ index 00000000..1786e99c
 +	gkiw_pstore_markers();
 +	gkiw_i2c3_init();
 +	gkiw_power_check();
++
++	/*
++	 * The WDT uclass starts the SP805 with both INTEN and RESEN.  Leave
++	 * the reset output armed but stop the interrupt: this SoC routes the
++	 * SP805 interrupt as a group-0 FIQ, and U-Boot's FIQ handler would
++	 * panic instead of letting the host-petted timeout do a clean reset.
++	 */
++	{
++		void __iomem *w = (void __iomem *)HI3670_WDT_BASE;
++
++		writel(SP805_UNLOCK, w + SP805_WDTLOCK);
++		writel(SP805_INT_ENABLE, w + SP805_WDTINTCLR);
++		writel(SP805_RESET_ENABLE, w + SP805_WDTCONTROL);
++		writel(SP805_LOCK, w + SP805_WDTLOCK);
++		readl(w + SP805_WDTLOCK);
++	}
++
++	gkiw_boot_keypoint_mark_success();
 +
 +	return 0;
 +}

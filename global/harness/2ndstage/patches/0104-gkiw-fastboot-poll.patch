@@ -1,0 +1,25 @@
+--- a/drivers/fastboot/fb_usb.c
++++ b/drivers/fastboot/fb_usb.c
+@@ -20,6 +20,14 @@
+ {
+ }
+ 
++/*
++ * Board hook run on every fastboot USB poll.  Cyclics are not reliable in
++ * this loop, so the host-petted watchdog timeout is checked here directly.
++ */
++void __weak gkiw_fastboot_poll(void)
++{
++}
++
+ int fastboot_usb_run(int controller_index, void *buf_addr, u32 buf_size)
+ {
+ 	struct udevice *udc;
+@@ -64,6 +72,7 @@
+ 			break;
+ 		}
+ #endif
++		gkiw_fastboot_poll();
+ 		schedule();
+ 		dm_usb_gadget_handle_interrupts(udc);
+ 	}
