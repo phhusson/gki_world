@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..b6ce462ca
+index 000000000..eb870501e
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,816 @@
+@@ -0,0 +1,871 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -52,6 +52,7 @@ index 000000000..b6ce462ca
 +#include <linux/string.h>
 +#include <linux/uaccess.h>
 +#include <linux/unaligned.h>
++#include <linux/arm-smccc.h>
 +
 +#define SPM_BASE		0x10006000
 +#define INFRA_BASE		0x10001000
@@ -342,6 +343,51 @@ index 000000000..b6ce462ca
 +	wr(c, c->ccif_ap, rt + 0x58, CCCI_SMEM_MD_BASE);
 +	wr(c, c->ccif_ap, rt + 0x5c, CCCI_SMEM_SIZE);
 +	wr(c, c->ccif_ap, rt + 0x60, AP_FEATURE_QUERY_PATTERN);
++}
++
++#define MTK_SIP_KERNEL_EMIMPU_READ	0xC2000261UL
++
++static u32 ccci_emim_read(u32 off)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(MTK_SIP_KERNEL_EMIMPU_READ, off, 0, 0, 0, 0, 0, 0,
++		      &res);
++	return (u32)res.a0;
++}
++
++static int ccci_emim_set(struct mtk_ccci *c, int region, u64 pstart, u64 pend,
++			 u32 apc0, u32 apc1)
++{
++	struct arm_smccc_res r0, r1;
++	u32 start = (region << 24) | ((u32)(pstart >> 16) & 0xffffff);
++	u32 end0 = (0u << 24) | ((u32)(pend >> 16) & 0xffffff);
++	u32 end1 = (1u << 24) | ((u32)(pend >> 16) & 0xffffff);
++
++	arm_smccc_smc(0xC2000262UL, start, end0, apc0, 0, 0, 0, 0, &r0);
++	arm_smccc_smc(0xC2000262UL, start, end1, apc1, 0, 0, 0, 0, &r1);
++	dev_info(c->dev,
++		 "emim set region %d: start=%#x end=%#x/%#x apc=%#x/%#x ret=%#lx/%#lx\n",
++		 region, start, end0, end1, apc0, apc1, r0.a0, r1.a0);
++	return 0;
++}
++
++static void ccci_emim_probe(struct mtk_ccci *c)
++{
++	unsigned int r;
++
++	for (r = 0; r < 32; r++) {
++		u32 sa = ccci_emim_read(0x100 + r * 4);
++		u32 ea = ccci_emim_read(0x200 + r * 4);
++		u32 apc0 = ccci_emim_read(0x300 + r * 4);
++		u32 apc1 = ccci_emim_read(0x400 + r * 4);
++
++		if (!sa && !ea)
++			continue;
++		dev_info(c->dev,
++			 "emim[%d] sa=%#x(addr=%#x) ea=%#x apc0=%#x apc1=%#x\n",
++			 r, sa, (sa & 0xffffff) << 16, ea, apc0, apc1);
++	}
 +}
 +
 +static void ccci_write_ccif_magic(struct mtk_ccci *c)
@@ -695,11 +741,20 @@ index 000000000..b6ce462ca
 +	memset_io(c->smem, 0, CCCI_SMEM_SIZE);
 +	ccci_ring_init(c);
 +	ccci_ccif_reset(c);
++	ccci_emim_probe(c);
 +	{
 +		u32 before = rd(c, c->mdram, 0x3000000);
 +
 +		wr(c, c->mdram, 0x3000000, 0x5a5a5a5au);
 +		dev_info(dev, "mdram rw test @+0x3000000: before=%#x after=%#x\n",
++			 before, rd(c, c->mdram, 0x3000000));
++	}
++	ccci_emim_set(c, 30, 0x8e000000, 0x9dff0000, 0xba8b70, 0xb6db6d);
++	{
++		u32 before = rd(c, c->mdram, 0x3000000);
++
++		wr(c, c->mdram, 0x3000000, 0xa5a5a5a5u);
++		dev_info(dev, "mdram rw after emim unprotect: before=%#x after=%#x\n",
 +			 before, rd(c, c->mdram, 0x3000000));
 +	}
 +	{

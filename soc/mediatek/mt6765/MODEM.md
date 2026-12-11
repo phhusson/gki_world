@@ -322,9 +322,58 @@ So the main modem image is *not* loaded, and the MD parks at stage 7
 | `0x1fee590` | `CHECK_HEADER` **MT6293_S00** DSP (7 MiB) |
 
 The main image belongs at `img_info[IMG_MD].address` (the MD image base,
-0x8e000000) and the DSP at base+0x7000000; the vendor copies them with
-**CLDMA**, which has permission to write MD DRAM.  A direct AP memcpy
-cannot.
+0x8e000000) and the DSP at base+0x7000000.  The vendor loader does **not**
+use DMA: `ccci_load_firmware()` writes with a plain
+`memcpy(ioremap_nocache(load_addr), ...)`.  So the intended mechanism is a
+CPU write; the reason ours is dropped is a TrustZone/EMI-MPU region
+permission (below), not CLDMA.
+
+### Decisive finding: it is the TrustZone EMI MPU, not CLDMA
+
+Read-only EMI-MPU probe through the ATF SMC `MTK_SIP_KERNEL_EMIMPU_READ`
+(`0xC2000261`) found the region covering md-ram (EMI space is offset by
+`DRAM_OFFSET 0x40000000`):
+
+```
+emim[30] sa=0x4e00(addr=0x4e000000) ea=0x5dff apc0=0xba8b60 apc1=0xb6db6d
+  physical: (0x4e000000+0x40000000)=0x8e000000 .. (0x5dff0000+0x40000000)=0x9dff0000
+```
+
+That is exactly the 256 MiB `md-ram` reservation.  Decoding `apc0`
+(3 bits per domain, d0..d7 = `[0,4,5,5,0,5,6,5]`, perms:
+0=NO_PROTECTION,4=S_R_NS_R,5=FORBIDDEN,6=SEC_R_NSEC_RW):
+the AP's access is read-only (`S_R_NS_R`), which is why reads work and
+writes are dropped.
+
+Writing the fixed permission through the ATF SMC
+`MTK_SIP_KERNEL_EMIMPU_SET` (`0xC2000262`, both a full unprotect and the
+minimal domain1 4->6 change) was **refused by the secure world**:
+
+```
+emim set region 30: ... ret=0xfffffffffffffffc / 0xfffffffffffffffc
+```
+
+`0xfffffffffffffffc` = `SIP_SVC_E_PERMISSION_DENY` (-4).  The non-secure
+kernel cannot relax the MD image region; only the secure world (ATF/LK)
+may.  This also explains why the vendor kernel's `memcpy` works: in the
+stock flow the secure stage has already loaded/placed the image and set
+the protection; the kernel load is a bypass.
+
+### Remaining work (corrected)
+
+The modem image cannot be placed from non-secure mainline Linux while the
+EMI MPU owns region 30.  Options, in order of likelihood:
+
+1. Reproduce the bootloader/secure load order: load `md1rom` + the MT6765
+   main image (and DSP at +0x7000000) **before** the secure stage locks
+   region 30 (LK/ATF path), then boot.
+2. Find the secure call LK uses for the modem image (`set_addr/get_addr`
+   in the LK strings) and use that same SMC, if it is permitted to the
+   non-secure world.
+3. Port/replace the ATF EMI-MPU configuration for the MD region.
+
+Only after the image is actually loaded can HS1/HS2 and `AT+COPS=?` run.
+No MCC/MNC yet.
 
 ### CCIF SRAM window fix (verified)
 
@@ -349,12 +398,3 @@ magic after power: 0x7274626e 0x40000800 0x2800
   the boot ROM stop at 0x54430002 instead of 0x54430007.
 - The MD does **not** send its HS1 query: `irq=0 rch=0 data1=0 res=0`,
   all CCIF/SMEM words zero, regardless of runtime pre-publish/kick.
-
-### Remaining work
-
-1. Implement a minimal CLDMA TX path to copy md1rom + the MT6765 main
-   image (and DSP at +0x7000000) into MD DRAM.
-2. Then complete HS1/HS2 (CCIF runtime exchange) and the control/RPC
-   channel, and issue `AT+COPS=?` to read MCC/MNC.
-
-Until the image can be loaded with CLDMA, HS1 cannot be reached.
