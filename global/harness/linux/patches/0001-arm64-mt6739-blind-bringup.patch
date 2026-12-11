@@ -1981,10 +1981,10 @@ index 000000000..fc388ffa9
 +		 mt6739-vdec-vp9.o
 diff --git a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c
 new file mode 100644
-index 000000000..d7cb1faf8
+index 000000000..4b3f95907
 --- /dev/null
 +++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c
-@@ -0,0 +1,943 @@
+@@ -0,0 +1,946 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MT6739 video decoder (VDEC), V4L2 stateless prototype.
@@ -2510,11 +2510,11 @@ index 000000000..d7cb1faf8
 +/* Vendor smi_configuration_mt6739: common init + profile. */
 +static const struct { u32 off, val; } smi_common_init[] = {
 +	{0x100, 0xb}, {0x220, 0x0},
-+	{0x228, 0x1861861}, {0x22c, 0x186},
-+	{0x308, 0x1861861}, {0x30c, 0x186},
-+	{0x310, 0x1861861}, {0x314, 0x186},
-+	{0x318, 0x1861861}, {0x31c, 0x186},
-+	{0x320, 0x1861861}, {0x324, 0x186},
++	{0x228, 0x6186186}, {0x22c, 0x6186},
++	{0x308, 0x6186186}, {0x30c, 0x6186},
++	{0x310, 0x6186186}, {0x314, 0x6186},
++	{0x318, 0x6186186}, {0x31c, 0x6186},
++	{0x320, 0x6186186}, {0x324, 0x6186},
 +	{0x300, 0x4f1}, {0x444, 0x1},
 +	{0x104, 0x12f6}, {0x108, 0x1000}, {0x10c, 0x1000},
 +};
@@ -2613,6 +2613,9 @@ index 000000000..d7cb1faf8
 +	for (i = 0; i < ARRAY_SIZE(smi_common_init); i++)
 +		writel(smi_common_init[i].val,
 +		       vdev->smi_common + smi_common_init[i].off);
++	/* The stock kernel clears the whole secure M4U translation bank. */
++	for (i = 0; i < 32; i++)
++		writel(0, vdev->smi_common + 0xf80 + 4 * i);
 +	/*
 +	 * The vendor SMI driver (SMI_ZIO) enables the SMI-common gate *and*
 +	 * both GALS bridges for this SoC (smi-common-gals0/gals1).  The VDEC

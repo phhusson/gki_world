@@ -395,11 +395,16 @@ kernel (next section), and it shows that the decoder is *not* disabled:
   words 12..15 (`57a565b2 b8426d78 31f65f2b 884ca8e8`); word 4 is
   `0x00008000`.
 
-So the eFuse data does not explain the VLD fetch stall; the remaining
-suspects are the VDEC core clock/power state or the secure/EMI state set up
-before Linux.  A stock `logcat` with `mtk.omx.vdec.log=1` (`AVC
-meDecodeType`, `InitVideoDecodeHW`) would still tell us which path the stock
-OMX picked at runtime.
+So the eFuse data does not explain the VLD fetch stall.  The SMI common QoS
+programming was also wrong in the port (`0x1861861`/`0x186` instead of the
+stock `0x06186186`/`0x06186`) and the secure M4U bank (`0xf80..`) was left
+uncleared; both now match the stock kernel's `smi_basic_common_setting`
+table (verified against the i9 `gkiw-stock.elf`), but the fetch is still
+`e8=0x81030410` / `-110`.  The remaining suspects are the VDEC core
+clock/power state or the secure/EMI/DEVAPC state set up before Linux.  A
+stock `logcat` with `mtk.omx.vdec.log=1` (`AVC meDecodeType`,
+`InitVideoDecodeHW`) would still tell us which path the stock OMX picked at
+runtime.
 
 The vendor userspace headers (`vdec_drv_if_public.h`) confirm
 `VDEC_DRV_VIDEO_FORMAT_H264=0x100`, `H265=0x200`,
@@ -434,6 +439,14 @@ The log store is mapped from `/proc/lk` and starts with the preloader
 region is outside the 512 MiB bring-up memory node and is reserved by LK, so
 Linux does not reuse it.
 
+It also documents the security state that Linux inherits: secure boot
+reports `sboot_state=0x0`, `lock_state=0x3`, LK programs EMI MPU regions
+only for the modem/secure windows (`0x62000000..0x76bfffff`) and calls
+`[DEVAPC] sec_post_init` through ATF.  There is no EMI MPU region covering
+the VDEC buffers around `0x5a000000`, so the MPU table itself does not
+explain the fetch failure, but DEVAPC and the pre-Linux secure state remain
+suspects.
+
 Typical boot output:
 
 ```
@@ -456,7 +469,7 @@ cat /proc/lk | head
 | Area | Stock kernel | Mainline driver | Result |
 |---|---|---|---|
 | Power-on | `smi_bus_enable(SMI_LARB_VENCSYS, 1)`, `clk_MT_SCP_SYS_VDE`, `clk_MT_CG_VDEC` | `pm_runtime` MM+VEN, `venc_gcon` VDEC/LARB/VENC/JPG, SMI/IOMMU | gates read `gcon=0x1111`; no missing gate |
-| SMI common/LARB1 | `smi_basic_common_setting`, `smi_profile_setting_larb1_init`, `0x40=1` | `smi_common_init`, `larb1_vc`, `0x40=1` | byte-identical |
+| SMI common/LARB1 | `smi_basic_common_setting`, `smi_profile_setting_larb1_init`, `0x40=1` | `smi_common_init`, `larb1_vc`, `0x40=1` | now byte-identical; the QoS words were initially `0x1861861`/`0x186` instead of the stock `0x06186186`/`0x06186`, and the secure M4U bank (`0xf80..`) was not cleared |
 | GALS | `smi-common-gals0/gals1` enabled | `mmsys+0x104` bits 0/2/3 (status `ffc04ffd`) | matched (new fix) |
 | M4U | no VDEC `iommus`; `pmem_user_v2p_video()` physical; no VDEC ports in the vendor M4U table | originally `iommus 32..42` + LARB MMU_EN | now physical/no IOMMU, LARB 0x7ff bypassed; fetch unchanged |
 | Reset | kernel does no MMIO reset; userspace `H264_HAL_ResetHW` | same sequence, `MISC+0x160` after reset | matched (vendor trace) |
