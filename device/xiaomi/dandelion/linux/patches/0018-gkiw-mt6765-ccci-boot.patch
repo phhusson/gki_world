@@ -1,0 +1,502 @@
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+index d7293977f..6fd69c653 100644
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -90,3 +90,11 @@ config MTK_SOCINFO
+ 	  manufacturer name, marketing name and soc name.
+ 
+ endmenu
++
++config MTK_MT6765_CCCI
++	tristate "MediaTek MT6765 CCCI boot support"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	help
++	  Minimal CCCI boot scaffolding for the MT6765 integrated modem:
++	  powers MD1, publishes the CCIF handshake, loads the firmware and
++	  services the CCIF interrupt for the HS1/HS2 handshake.
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index 0665573e3..325c4a54b 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -9,3 +9,4 @@ obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
+ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
+ obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
++obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
+diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
+new file mode 100644
+index 000000000..d75699fca
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6765-ccci.c
+@@ -0,0 +1,471 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Minimal MT6765 CCCI boot driver.
++ *
++ * Brings up the MD1 core, publishes the CCIF SRAM handshake, releases the
++ * boot vector and services the CCIF interrupt so the APSYS side can complete
++ * HS1/HS2 (the vendor FSM protocol).  This is intentionally small: it is the
++ * scaffolding needed before the full CCCI port/CLDMA layer.
++ */
++
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/fs.h>
++#include <linux/io.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/unaligned.h>
++
++#define SPM_BASE		0x10006000
++#define INFRA_BASE		0x10001000
++#define TOP_BASE		0x10000000
++#define APMIX_BASE		0x1000c000
++#define CCIF_AP_BASE		0x10209000
++#define CCIF_MD_BASE		0x1020a000
++#define MDPLL_BASE		0x20140000
++#define MDCLKSW_BASE		0x20150000
++#define MDREG_BASE		0x20000000
++#define MDRAM_BASE		0x8e000000
++#define MDRAM_SIZE		0x4000000	/* 64 MiB load window */
++#define STATS_BASE		0x1020e000
++
++#define SPM_PWR_STATUS		0x180
++#define SPM_PWR_STATUS_2ND	0x184
++#define SPM_MD1_PWR_CON		0x320
++#define SPM_MD_SRAM_ISO_CON	0x394
++#define SPM_MD_EXTRA_PWR_CON	0x398
++
++#define INFRA_IFR3_SET		0x88
++#define INFRA_IFR4_SET		0xa4
++#define INFRA_IFR5_SET		0xc0
++#define INFRA_AP2MD_DUMMY	0x370
++#define INFRA_MD2PERI_SET	0x2a8
++#define INFRA_MD2PERI_CLR	0x2ac
++#define INFRA_PERI2MD_CLR	0x2a4
++#define INFRA_PROT_CLR		0x2a4
++
++#define CCIF_CON		0x00
++#define CCIF_BUSY		0x04
++#define CCIF_START		0x08
++#define CCIF_TCHNUM		0x0c
++#define CCIF_RCHNUM		0x10
++#define CCIF_ACK		0x14
++#define CCIF_CHDATA		0x100
++#define CCIF_SRAM_SIZE		0x200
++#define H2D_SRAM		15
++
++#define MD_BOOT_VECTOR_EN	0x24
++#define MD_RGU_WDT		0x100
++#define MD_WDT_KEY		0x55000030u
++#define MD_PLL_MARKER		0x62930000u
++
++#define MD_INIT_CHK_ID		0x5555ffffu
++#define MD_INIT_START_BOOT	0x00000000u
++#define AP_FEATURE_QUERY_PATTERN 0x43434349u
++#define CCCI_CONTROL_TX		1
++#define CCCI_SMEM_SIZE		0x170000
++#define CCCI_SMEM_MD_BASE	0x40000000
++#define CCCI_AP_RT_OFF		0xe800
++#define CCCI_RT_SIZE		0x800
++
++struct mtk_ccci {
++	struct device *dev;
++	void __iomem *spm;
++	void __iomem *infra;
++	void __iomem *top;
++	void __iomem *apmix;
++	void __iomem *ccif_ap;
++	void __iomem *ccif_md;
++	void __iomem *mdpll;
++	void __iomem *mdclksw;
++	void __iomem *mdreg;
++	void __iomem *stats;
++	void __iomem *smem;
++	void __iomem *mdram;
++	int irq;
++	bool booted;
++};
++
++static inline u32 rd(struct mtk_ccci *c, void __iomem *base, u32 off)
++{
++	return readl(base + off);
++}
++
++static inline void wr(struct mtk_ccci *c, void __iomem *base, u32 off, u32 v)
++{
++	writel(v, base + off);
++}
++
++static int ccci_poll(struct mtk_ccci *c, void __iomem *base, u32 off,
++		     u32 mask, u32 want, int ms)
++{
++	int i;
++
++	for (i = 0; i < ms; i++) {
++		if ((rd(c, base, off) & mask) == want)
++			return 0;
++		usleep_range(1000, 1500);
++	}
++	return -ETIMEDOUT;
++}
++
++static void ccci_gates_on(struct mtk_ccci *c)
++{
++	/* Only the CLDMA/MCU bus clocks, matching what keeps the AP CCIF
++	 * window alive across the MD1 power-on on this unit.
++	 */
++	wr(c, c->infra, INFRA_IFR4_SET, BIT(3));
++	wr(c, c->infra, INFRA_IFR5_SET, BIT(17));
++	/* Full CCIF clock set now that the AP uses the IRQ/channel path
++	 * instead of touching the MD's SRAM half directly.
++	 */
++	wr(c, c->infra, INFRA_IFR3_SET, BIT(12) | BIT(13) | BIT(23) | BIT(26));
++}
++
++static int ccci_md_power_on(struct mtk_ccci *c)
++{
++	u32 v;
++	int i;
++
++	/* AP->MD AXI protection release. */
++	wr(c, c->infra, INFRA_PROT_CLR, 0x18);
++	wr(c, c->infra, INFRA_MD2PERI_CLR, 0x40);
++	wr(c, c->infra, INFRA_PROT_CLR, 0x80);
++
++	/* MD1 MTCMOS. */
++	v = rd(c, c->spm, SPM_MD1_PWR_CON);
++	wr(c, c->spm, SPM_MD1_PWR_CON, (v & ~0x1u) | 0x4u | 0x8u);
++	if (ccci_poll(c, c->spm, SPM_PWR_STATUS, 0x1, 0x1, 1000) ||
++	    ccci_poll(c, c->spm, SPM_PWR_STATUS_2ND, 0x1, 0x1, 1000))
++		return -ETIMEDOUT;
++	wr(c, c->spm, SPM_MD1_PWR_CON,
++	   rd(c, c->spm, SPM_MD1_PWR_CON) & ~(1u << 8));
++	wr(c, c->spm, SPM_MD_SRAM_ISO_CON,
++	   rd(c, c->spm, SPM_MD_SRAM_ISO_CON) | 0x1u);
++	wr(c, c->spm, SPM_MD1_PWR_CON,
++	   rd(c, c->spm, SPM_MD1_PWR_CON) & ~0x2u);
++	wr(c, c->spm, SPM_MD1_PWR_CON,
++	   rd(c, c->spm, SPM_MD1_PWR_CON) & ~0x10u);
++	wr(c, c->spm, SPM_MD1_PWR_CON,
++	   rd(c, c->spm, SPM_MD1_PWR_CON) | 0x1u);
++	wr(c, c->spm, SPM_MD_EXTRA_PWR_CON,
++	   rd(c, c->spm, SPM_MD_EXTRA_PWR_CON) & ~0x1u);
++
++	/* AP2MD bus + MD clock source. */
++	wr(c, c->infra, INFRA_AP2MD_DUMMY,
++	   rd(c, c->infra, INFRA_AP2MD_DUMMY) & ~0x1u);
++	wr(c, c->infra, INFRA_MD2PERI_SET, BIT(6));
++	wr(c, c->infra, 0xf0c, (rd(c, c->infra, 0xf0c) & ~0xffu) | 0x21u);
++
++	/* topclkgen MD mux. */
++	wr(c, c->top, 0, rd(c, c->top, 0) & ~((1u << 8) | (1u << 9)));
++
++	/* MD PLL init. */
++	for (i = 0; i < 200 && !rd(c, c->mdpll, 0); i++)
++		usleep_range(20000, 21000);
++	if (!rd(c, c->mdpll, 0))
++		return -ETIMEDOUT;
++
++	wr(c, c->apmix, 0, rd(c, c->apmix, 0) | 0x2u);
++	usleep_range(100, 150);
++	wr(c, c->mdpll, 0x4, 0x02020E88);
++	wr(c, c->mdpll, 0x60, 0x801713B1);
++	wr(c, c->mdpll, 0x58, 0x80171400);
++	wr(c, c->mdpll, 0x50, 0x80229E00);
++	wr(c, c->mdpll, 0x48, 0x80204E00);
++	wr(c, c->mdpll, 0x40, 0x80213C00);
++	for (i = 0; i < 2000 && ((rd(c, c->mdpll, 0xc00) >> 14) & 1); i++)
++		usleep_range(10, 20);
++	wr(c, c->mdpll, 0x64, rd(c, c->mdpll, 0x64) & ~0x80u);
++	wr(c, c->mdpll, 0x104, 0x04C43100);
++	wr(c, c->mdpll, 0x10, 0x00100010);
++	for (i = 0; i < 500 && rd(c, c->mdpll, 0x10) != 0x00100010; i++)
++		usleep_range(20000, 21000);
++	for (i = 0; i < 500 &&
++	     (rd(c, c->mdclksw, 0x84) & 0x8000u) != 0x8000u; i++)
++		usleep_range(20000, 21000);
++	wr(c, c->mdclksw, 0x24, rd(c, c->mdclksw, 0x24) | 0x3u);
++	wr(c, c->mdclksw, 0x24, rd(c, c->mdclksw, 0x24) | 0x58103FCu);
++	wr(c, c->mdclksw, 0x28, rd(c, c->mdclksw, 0x28) | 0x10u);
++	wr(c, c->mdclksw, 0x20, 0x1u);
++	wr(c, c->mdpll, 0x314, 0xffffu);
++	wr(c, c->mdpll, 0x318, 0xffffu);
++	wr(c, c->mdpll, 0xf00, MD_PLL_MARKER);
++	return 0;
++}
++
++static void ccci_publish_handshake(struct mtk_ccci *c)
++{
++	int i;
++
++	for (i = 0; i < (int)(CCIF_SRAM_SIZE / 4); i++)
++		wr(c, c->ccif_ap, CCIF_CHDATA + i * 4, 0);
++	wr(c, c->ccif_ap, CCIF_CHDATA + CCIF_SRAM_SIZE - 12, 0x7274626eu);
++	wr(c, c->ccif_ap, CCIF_CHDATA + CCIF_SRAM_SIZE - 8,
++	   CCCI_SMEM_MD_BASE + 0x800);
++	wr(c, c->ccif_ap, CCIF_CHDATA + CCIF_SRAM_SIZE - 4, 0x2800);
++}
++
++static void ccci_send_runtime(struct mtk_ccci *c)
++{
++	u32 base = CCIF_CHDATA;
++	u32 rt = base + 0xf0 + 0x10;	/* up_header = 0x1f0, ap_rt = 0x200 */
++
++	wr(c, c->ccif_ap, base + 0xf0 + 0x0, 0);
++	wr(c, c->ccif_ap, base + 0xf0 + 0x4, 236);
++	wr(c, c->ccif_ap, base + 0xf0 + 0x8, CCCI_CONTROL_TX);
++	wr(c, c->ccif_ap, base + 0xf0 + 0xc, MD_INIT_CHK_ID);
++
++	wr(c, c->ccif_ap, rt + 0x00, AP_FEATURE_QUERY_PATTERN);
++	wr(c, c->ccif_ap, rt + 0x05, 0x10);	/* feature_set[1].version=1 */
++	wr(c, c->ccif_ap, rt + 0x44, 1);	/* INTERNAL_MODEM */
++	wr(c, c->ccif_ap, rt + 0x48, CCCI_SMEM_MD_BASE + CCCI_AP_RT_OFF);
++	wr(c, c->ccif_ap, rt + 0x4c, CCCI_RT_SIZE);
++	wr(c, c->ccif_ap, rt + 0x50, CCCI_SMEM_MD_BASE + CCCI_AP_RT_OFF +
++	   CCCI_RT_SIZE);
++	wr(c, c->ccif_ap, rt + 0x54, CCCI_RT_SIZE);
++	wr(c, c->ccif_ap, rt + 0x58, CCCI_SMEM_MD_BASE);
++	wr(c, c->ccif_ap, rt + 0x5c, CCCI_SMEM_SIZE);
++	wr(c, c->ccif_ap, rt + 0x60, AP_FEATURE_QUERY_PATTERN);
++
++	wr(c, c->ccif_ap, CCIF_BUSY, BIT(H2D_SRAM));
++	wr(c, c->ccif_ap, CCIF_TCHNUM, H2D_SRAM);
++}
++
++static irqreturn_t ccci_irq(int irq, void *data)
++{
++	struct mtk_ccci *c = data;
++	u32 rch = rd(c, c->ccif_ap, CCIF_RCHNUM);
++	u32 d0 = rd(c, c->ccif_ap, CCIF_CHDATA + 0x4);
++	u32 ch = rd(c, c->ccif_ap, CCIF_CHDATA + 0x8);
++	u32 res = rd(c, c->ccif_ap, CCIF_CHDATA + 0xc);
++
++	dev_info(c->dev, "CCIF irq: rch=0x%x dl data1=0x%x chan=0x%x reserved=0x%x\n",
++		 rch, d0, ch, res);
++	wr(c, c->ccif_ap, CCIF_ACK, rch & 0xffffu);
++
++	if ((rch & BIT(H2D_SRAM)) || res == MD_INIT_CHK_ID) {
++		dev_info(c->dev, "HS1 from MD, sending runtime data\n");
++		ccci_send_runtime(c);
++	}
++	return IRQ_HANDLED;
++}
++
++static int ccci_read_image(struct mtk_ccci *c)
++{
++	struct file *f;
++	loff_t pos = 0;
++	u8 *buf;
++	ssize_t n;
++	int ret = 0;
++
++	f = filp_open("/dev/mmcblk0p22", O_RDONLY, 0);
++	if (IS_ERR(f))
++		return PTR_ERR(f);
++
++	buf = kvmalloc(1 << 20, GFP_KERNEL);
++	if (!buf) {
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	/* md1rom section: header at 4, data at 0x204, size from dsize. */
++	{
++		u8 hdr[0x200];
++		u32 dsize, hsz, mdsize;
++		u64 rom_src, rom_len;
++
++		n = kernel_read(f, hdr, 0x200, &pos);
++		if (n != 0x200) {
++			ret = -EIO;
++			goto free;
++		}
++		pos = 4;
++		n = kernel_read(f, hdr, 0x200, &pos);
++		if (n != 0x200) {
++			ret = -EIO;
++			goto free;
++		}
++		dsize = get_unaligned_le32(hdr + 0);
++		hsz = get_unaligned_le32(hdr + 48);
++		rom_src = 4 + hsz;
++		rom_len = dsize - rom_src;
++		dev_info(c->dev, "image: dsize=%#x hdr=%u rom=%#llx\n",
++			 dsize, hsz, rom_len);
++		if (rom_len > MDRAM_SIZE) {
++			ret = -EINVAL;
++			goto free;
++		}
++		{
++			u64 off = 0;
++
++			pos = rom_src;
++			while (off < rom_len) {
++				size_t want = (rom_len - off) > (1 << 20) ?
++					(1 << 20) : (rom_len - off);
++
++				n = kernel_read(f, buf, want, &pos);
++				if (n <= 0) {
++					ret = -EIO;
++					goto free;
++				}
++				memcpy_toio(c->mdram + off, buf, n);
++				off += n;
++			}
++		}
++
++		/* CHECK_HEADER modem image at dsize, data at +0x200. */
++		pos = dsize;
++		n = kernel_read(f, hdr, 0x200, &pos);
++		if (n != 0x200) {
++			ret = -EIO;
++			goto free;
++		}
++		mdsize = get_unaligned_le32(hdr + 176);
++		if (mdsize == 0 || mdsize > 0x4000000) {
++			ret = -EINVAL;
++			goto free;
++		}
++		{
++			u64 off = 0;
++
++			pos = (loff_t)dsize + 0x200;
++			while (off < mdsize) {
++				size_t want = (mdsize - off) > (1 << 20) ?
++					(1 << 20) : (mdsize - off);
++
++				n = kernel_read(f, buf, want, &pos);
++				if (n <= 0) {
++					ret = -EIO;
++					goto free;
++				}
++				memcpy_toio(c->mdram + 0x1700000 + off, buf, n);
++				off += n;
++			}
++		}
++	}
++free:
++	kvfree(buf);
++out:
++	filp_close(f, NULL);
++	return ret;
++}
++
++static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t count)
++{
++	struct mtk_ccci *c = dev_get_drvdata(dev);
++	u32 st0, st1;
++	int ret;
++
++	if (c->booted)
++		return count;
++
++	ccci_gates_on(c);
++	ccci_publish_handshake(c);
++	ret = ccci_md_power_on(c);
++	if (ret) {
++		dev_err(dev, "MD1 power-on failed: %d\n", ret);
++		return ret;
++	}
++	dev_info(dev, "MD alive: PWR=%#x PLL=%#x marker=%#x\n",
++		 rd(c, c->spm, SPM_PWR_STATUS), rd(c, c->mdpll, 0),
++		 rd(c, c->mdpll, 0xf00));
++
++	ret = ccci_read_image(c);
++	if (ret)
++		dev_err(dev, "image load failed: %d\n", ret);
++
++	wr(c, c->mdreg, MD_RGU_WDT, MD_WDT_KEY);
++	st0 = rd(c, c->stats, 0x300);
++	st1 = rd(c, c->stats, 0x304);
++	wr(c, c->mdreg, MD_BOOT_VECTOR_EN, 1);
++	{
++		int k;
++		u32 n0 = st0, n1 = st1;
++
++		for (k = 0; k < 200; k++) {
++			n0 = rd(c, c->stats, 0x300);
++			n1 = rd(c, c->stats, 0x304);
++			if (n0 != st0 || n1 != st1)
++				break;
++			usleep_range(10000, 11000);
++		}
++		dev_info(dev, "released MD; stats %#x/%#x -> %#x/%#x (%d ms)\n",
++			 st0, st1, n0, n1, k * 10);
++	}
++
++	c->booted = true;
++	return count;
++}
++static DEVICE_ATTR_WO(boot);
++
++static struct attribute *ccci_attrs[] = {
++	&dev_attr_boot.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(ccci);
++
++static int mtk_ccci_probe(struct platform_device *pdev)
++{
++	struct mtk_ccci *c;
++	int ret;
++
++	c = devm_kzalloc(&pdev->dev, sizeof(*c), GFP_KERNEL);
++	if (!c)
++		return -ENOMEM;
++	c->dev = &pdev->dev;
++
++	c->spm = devm_ioremap(&pdev->dev, SPM_BASE, 0x1000);
++	c->infra = devm_ioremap(&pdev->dev, INFRA_BASE, 0x1000);
++	c->top = devm_ioremap(&pdev->dev, TOP_BASE, 0x100);
++	c->apmix = devm_ioremap(&pdev->dev, APMIX_BASE, 0x100);
++	c->ccif_ap = devm_ioremap(&pdev->dev, CCIF_AP_BASE, 0x1000);
++	c->ccif_md = devm_ioremap(&pdev->dev, CCIF_MD_BASE, 0x1000);
++	c->mdpll = devm_ioremap(&pdev->dev, MDPLL_BASE, 0x1000);
++	c->mdclksw = devm_ioremap(&pdev->dev, MDCLKSW_BASE, 0x1000);
++	c->mdreg = devm_ioremap(&pdev->dev, MDREG_BASE, 0x1000);
++	c->stats = devm_ioremap(&pdev->dev, STATS_BASE, 0x1000);
++	c->smem = devm_ioremap(&pdev->dev, 0x78000000, CCCI_SMEM_SIZE);
++	c->mdram = devm_ioremap(&pdev->dev, MDRAM_BASE, MDRAM_SIZE);
++	if (!c->spm || !c->infra || !c->ccif_ap || !c->ccif_md ||
++	    !c->mdpll || !c->mdreg || !c->stats || !c->mdram)
++		return -ENOMEM;
++
++	c->irq = platform_get_irq(pdev, 0);
++	if (c->irq < 0)
++		return c->irq;
++	ret = devm_request_irq(&pdev->dev, c->irq, ccci_irq,
++			       IRQF_TRIGGER_NONE, "mtk-ccci", c);
++	if (ret)
++		return ret;
++
++	platform_set_drvdata(pdev, c);
++	ret = sysfs_create_groups(&pdev->dev.kobj, ccci_groups);
++	if (ret)
++		return ret;
++	dev_info(&pdev->dev, "MT6765 CCCI boot driver ready (irq %d)\n", c->irq);
++	return 0;
++}
++
++static const struct of_device_id mtk_ccci_of_match[] = {
++	{ .compatible = "mediatek,mt6765-ccci" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mtk_ccci_of_match);
++
++static struct platform_driver mtk_ccci_driver = {
++	.probe = mtk_ccci_probe,
++	.driver = {
++		.name = "mtk-ccci",
++		.of_match_table = mtk_ccci_of_match,
++	},
++};
++module_platform_driver(mtk_ccci_driver);
++MODULE_LICENSE("GPL");

@@ -676,6 +676,19 @@ static void mdboot_to_tty(void)
 		   MR(ccif, 0x104));
 }
 
+static void write_file(const char *path, const char *val)
+{
+	int fd = open(path, O_WRONLY);
+
+	if (fd < 0) {
+		tty_printf("%s: %d\r\n", path, errno);
+		return;
+	}
+	tty_printf("%s: write %s -> %zd\r\n", path, val,
+		   write(fd, val, strlen(val)));
+	close(fd);
+}
+
 static void mdalive_to_tty(void)
 {
 	volatile unsigned char *spm = phys_map(0x10006000, 0x1000);
@@ -1002,7 +1015,7 @@ static void report(void)
 static void handle(const char *line)
 {
 	if (!strcmp(line, "help")) {
-		tty_puts("commands: help uname ls udc deferred i2c i2cscan power reg batt sound irq clk pstore dmesg sndlist rec probe regs mdpower mdboot mdalive mdsram mdstate mdimg reset\r\n");
+		tty_puts("commands: help uname ls udc deferred i2c i2cscan power reg batt sound irq clk pstore dmesg sndlist rec probe regs mdpower mdboot mdk mdalive mdsram mdstate mdimg reset\r\n");
 	} else if (!strcmp(line, "uname")) {
 		cat_to_tty("/proc/version");
 	} else if (!strcmp(line, "ls")) {
@@ -1071,6 +1084,8 @@ static void handle(const char *line)
 		}
 	} else if (!strcmp(line, "regs")) {
 		regs_to_tty();
+	} else if (!strcmp(line, "mdk")) {
+		write_file("/sys/bus/platform/devices/md-ccci/boot", "1");
 	} else if (!strcmp(line, "mdalive")) {
 		mdalive_to_tty();
 	} else if (!strcmp(line, "mdsram")) {
