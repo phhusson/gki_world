@@ -455,6 +455,10 @@ insmod panel-samsung-s6e3fa7-beyond0.ko
 insmod exynosdrm.ko fb_phys=0xca000000
 ```
 
+Until the fbcon lockup below is fixed, boot with
+`drm_kms_helper.fbdev_emulation=0` so `exynosdrm` registers without the
+fbdev client taking over the console.
+
 Useful bring-up knobs: `panel...minimal_init=1` stops after sleep-out and
 TE-on; `panel...keep_panel=1` leaves the panel exactly as S-Boot left it;
 `sw_trig=1` makes the DECON use its software trigger instead of TE;
@@ -479,19 +483,36 @@ confirms the pin: `decon_f_te_on` is `gpd0-0` function 0xf with the EINT
 register at `0x10830a14`.
 
 Loading `samsung-dsim.ko keep_dsim=1`, the D-PHY and the panel driver with
-`keep_panel=1` leaves the live scanout and the TE counter untouched.  Loading
-`exynosdrm.ko` on top of that hangs the kernel (the PMIC watchdog does not
-bite while the userspace heartbeat keeps running, so the board stays hung).
+`keep_panel=1` leaves the live scanout and the TE counter untouched.
 
-`exynosdrm keep_decon=1`, a complete no-op on the DECON registers, still
-hangs.  It also hangs with the panel enable/disable skipped
-(`keep_panel=1`), with the DSI host untouched (`keep_dsim=1`), with the
-modeset-path printks removed, with simpledrm enabled or disabled, and with
-`drm_kms_helper.fbdev_emulation=0`.  The DECON register takeover is therefore
-not the cause: the hang is in the exynos DRM device/fbdev/console
-registration itself.  The next test is to reproduce the load against the
-minimal initramfs used earlier in the bring-up and bisect the DRM
-registration path, rather than the display registers.
+`exynosdrm keep_decon=1` (a complete no-op on the DECON registers) also
+leaves the panel and DSI host untouched with `keep_panel=1`/`keep_dsim=1`.
+Boundary markers (`gkiw_log_mark` stages `0x3b00`+) were added across the
+driver registration, DECON/DSIM/panel probes, component bind and
+`drm_client_setup()` to locate the hang without relying on printk.
+
+With `drm_kms_helper.fbdev_emulation=0` (verified as `N` in
+`/sys/module/drm_kms_helper/parameters/fbdev_emulation`) the load now
+completes: all registration markers are present, including
+`component_bind_all`, `drm_vblank_init`, `drm_dev_register` and
+`drm_client_setup`, and the device appears as card1 with a DSI connector
+and render node.  The DECON probe/bind, DSIM probe, panel probe (including
+`mipi_dsi_attach`) and bridge attach all complete.  So neither the DECON
+takeover nor the DSIM/panel paths are the blocker; the failure is in the
+fbdev client setup that runs after registration.
+
+With fbdev emulation on, the exynos fbdev does register (`fb1`, or `fb0`
+when it becomes the console) and the console switches to it
+(`Console: switching to colour frame buffer device 135x142`), but the
+kernel then hard-lockups across CPUs within about ten seconds (watchdog
+and RCU stall reports in the pstore console, `console-ramoops-0`).
+`fb.lockless_register_fb=1` lockups the same way and should not be used.
+The next step is to debug the fbcon-on-exynos-fb path (redraw/cursor and
+printk through the new fb after takeover), or keep
+`drm_kms_helper.fbdev_emulation=0` and drive card1 from userspace.  Note
+that the `gkiw_log` marker window is overwritten by the bootloader log on
+reset; use pstore (`mount -t pstore pstore /sys/fs/pstore`, then read
+`console-ramoops-0`) for post-mortem logs.
 
 A software-triggered frame on a fully reinitialized DSIM leaves the DSIM in
 `FRM_PROCESSING` with abnormal cause 4 and an underrun, even after matching
@@ -510,9 +531,12 @@ DDIC can be told to output TE.  Copies are kept in `.bootloader/`
 `sboot-s10e.bin.gz`).
 
 The working display is S-Boot's `simple-framebuffer` via simpledrm, now with
-the S6E3FA7 panel and the S2DOS05 rails described and registered.  The next
-step is a DECON takeover mode that leaves the running scanout and the DSIM
-alone, or fixes the hang in the current stop/reset path.
+the S6E3FA7 panel and the S2DOS05 rails described and registered.  With
+fbdev emulation off, `exynosdrm` registers cleanly with the bootloader's
+DECON/DSIM/panel state left alone (`keep_decon`/`keep_dsim`/`keep_panel`);
+the remaining blockers, in order, are the fbcon lockup after takeover to
+the exynos fb, and then validating the real DECON takeover (stop/reset
+while S-Boot's scanout is still running).
 
 ## USB ACM shell and watchdog leash
 
