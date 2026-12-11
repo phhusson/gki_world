@@ -253,3 +253,24 @@ writes to VLD/MISC/GCON and reads of `VLD+0xe8/0xf4` work.  The next useful
 measurement is a register trace from a working vendor H.264 decode (stock
 `lk` + `boot.img` with ADB), to see which clock/power bit the stock HAL sets
 that we still miss.
+
+Additional negative results (all still `e8=0x81030410`, fetch `-110`):
+
+- H.264 masks, the Bianco masks, a mix, and setting all three sub-block
+  masks (`c8/cc/178`) to zero.
+- Omitting `MISC+0x160` entirely.
+- Selecting `clk26m` for `mm_sel` (26 MHz) instead of `vencpll_ck`.
+- IOVA + `VLD+0xec` bit 28, and physical address + bit 28 clear, with the
+  LARB translation enable both set and cleared.
+- Clearing `VLD+0xe8` before the fetch.
+
+The TWRP image (`twrp-uboot.img`) was tried as a way to get a stock-kernel
+shell: U-Boot boots it (`musb-hdrc` runs), but the SoC resets and no ADB
+appears, even after `gkiw watchdog off` via
+`oem uboot-cmd:gkiw watchdog off`.  TWRP also has no media stack, so it is
+not a path to a vendor decode.
+
+If the hardware VLD really is absent from the MT6739 H.264 path, the vendor's
+**hybrid** design (CPU VLD in `libh264dec_sa.ca7.so` + hardware REC) is the
+only working architecture, and the in-kernel MT6797 H.264 path cannot be
+made to work by register tweaks alone.
