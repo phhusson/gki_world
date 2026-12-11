@@ -66,16 +66,16 @@ The vendor kernel source is available from the `k39tv1_64_bsp` BSP:
   `libvp8dec_sa.ca7.so`, `libvp9dec_sa.ca7.so`, `libvc1dec_sa.ca7.so`).
   The H.264/HEVC *encoder* register code is exported there
   (`H264_WriteHW`, `H264_ReadHW`, `H264_WaitVENCDone`, ...).
-- **H.264 and HEVC decode are hybrid, not a self-contained hardware
-  decoder.** The cores say so: `libh264dec_sa.ca7.so` carries
-  `h264bsdDecodeSliceData_VLD_REC_*` and `libHEVCdec_sa.ca7.android.so`
-  carries `LCU_VLD_REC_thread` / `hevcd_decode_partition_row_VLD`. The CPU
-  library does the variable-length/entropy decode (`VLD`) and the VDEC
-  block does reconstruction (`REC`), synchronised through the
-  `VCodecDrvRegSync*` / `RISCWrite_VLD` helpers in
-  `libvcodec_utility.so` (`Prepare32BitsForH264`, `RISCRead_VDEC_TOP`,
-  ...). VP8 also queries the hardware (`vp8_query_HW_info`); the VP9 core
-  is pure NEON software.
+- **H.264 decode is pure software; HEVC uses the VDEC block.**  The
+  `libh264dec_*` cores carry `h264bsdDecodeSliceData_VLD_REC_*`, but those
+  are the CPU parse+reconstruct loop (no register access); the decoder
+  library `dlopen`s them ("pure sw mode").  HEVC's
+  `libHEVCdec_sa.ca7.android.so` carries `LCU_VLD_REC_thread` /
+  `hevcd_decode_partition_row_VLD`, but the HEVC decoder path also calls the
+  `H265_HAL_*`/VLD register handshake in `libvcodecdrv.so`, so HEVC really
+  drives the hardware.  VP8 uses `vp8_sw_dec_*`, VP9 is pure NEON software,
+  and MPEG4/VC1 have no HAL call either.  See "H.264 is software-only on
+  this SoC" below for the evidence.
 
 There is **no firmware blob**:
 
@@ -192,9 +192,10 @@ follow the MT6797 relative layout (VLD_TOP +0x800, MC +0x1000, AVC_VLD
    decode is reachable without the closed register sequences.
 2. **Port the MT6797 stateless driver** (`ixoo/gemini-pda-mainline`) with an
    MT6739 block-offset table. This is the realistic route: the in-block
-   register contract is identical, and the driver already decodes
-   H.264/HEVC/VP9 bit-exact on the sibling SoC. It needs a read-only probe
-   to fix the block bases first.
+   register contract is identical, and the driver already decodes bit-exact
+   on the sibling SoC. On MT6739 only HEVC drives the VDEC block (see
+   below), so validate with HEVC first. It needs a read-only probe to fix
+   the block bases first.
 3. **Port the vendor shim as an out-of-tree driver** and run the vendor
    Android userspace (bionic/ION/ashmem) on top. Works only with the closed
    stack, so it is not mainline-shaped.
@@ -219,10 +220,13 @@ them. Keep any future blob under the repo `firmware.yaml`/PROVENANCE rules.
   table (`drivers/media/platform/mediatek/mt6739-vdec/`, core plus H.264,
   HEVC and VP9).  It probes and registers `/dev/video0`; the VDEC clock is
   the 136.5 MHz `mm_sel` placeholder.
-- Next: a userspace stateless H.264 client (request API) to decode a known
-  stream and check the output frame; then the real VDEC clock/parent.
+- **H.264 is software-only on this SoC**: the vendor's H.264 decoder is the
+  `libh264dec_*` CPU core, and the `H264_HAL_*` register path is dead code.
+  The VDEC block is used by HEVC only.  See "H.264 is software-only" below.
+- Next: a userspace stateless **HEVC** client (request API) to decode a
+  known stream and check the output frame; then the real VDEC clock/parent.
 
-### H.264 bring-up evidence (current blocker)
+### H.264 bring-up evidence (historical; H.264 is not the hardware codec)
 
 The stateless driver now reaches the VLD fetch but no frame decodes.  The
 following vendor behaviours were recovered and are implemented:
@@ -270,10 +274,9 @@ appears, even after `gkiw watchdog off` via
 `oem uboot-cmd:gkiw watchdog off`.  TWRP also has no media stack, so it is
 not a path to a vendor decode.
 
-If the hardware VLD really is absent from the MT6739 H.264 path, the vendor's
-**hybrid** design (CPU VLD in `libh264dec_sa.ca7.so` + hardware REC) is the
-only working architecture, and the in-kernel MT6797 H.264 path cannot be
-made to work by register tweaks alone.
+The register-level search above is now considered closed: the vendor's
+H.264 decoder is entirely on the CPU (`libh264dec_*`), so there is no
+missing hardware step to find.  See "H.264 is software-only on this SoC".
 
 ### Vendor-library trace (qemu-user)
 
@@ -286,23 +289,68 @@ SYS/GCON or clock/power writes.  The GCON mux and the power/SMI setup are
 therefore entirely in the vendor kernel shim, which the driver already
 mirrors.
 
-The trace is of the **hardware** H.264 path.  The vendor's
-`gH264_DRV_IF` table (`.data:0x74020`) points at the `h264_dec_*` functions
-from `libh264dec_sa.ca7.so`; that is the **software fallback**
-(`OMX.google.h264.decoder`-style), not the MTK hardware component.  The MTK
-`OMX.MTK.VIDEO.DECODER.AVC` hardware path is separate and calls the
-`H264_HAL_*` functions from `parseSliceHeaderHW`, `Vdec_Drv_setDecPicInfo`,
-and the ~10 KB hardware-decode function at `0x185a8`
-(`H264_HAL_InitVDecHW`, `InitH264BarrelShift`, `DecStart`, `WaitISR`,
-`GetStartCode`, `HWLock`).  The hardware decoder is the MT6739 VDEC at
-`0x17040000` (AVC_VLD/AVC_MV/MC/PP/VLD sub-blocks).  The stateless driver is
-therefore on the right hardware; the remaining problem is the setup around
-the HAL sequence (M4U/GCON/clock/HWLock), not a switch to software.
+The trace is of the register sequence in the `H264_HAL_*` functions, but
+those functions are **not** what the i9 decodes H.264 with.  `gH264_DRV_IF`
+(`.data:0x74020`) is the *software* H.264 decoder interface: its `init` and
+`decode` slots point at `h264_dec_init`/`h264_dec_decode` inside
+`libvcodecdrv.so`, which drive the CPU core loaded from
+`libh264dec_{sd,sa,se}.ca7.so`.  The only caller of `H264_HAL_InitVDecHW`,
+`InitH264BarrelShift`, `DecStart`, `WaitISR`, `GetStartCode`, `parseSliceHeaderHW`
+and `Vdec_Drv_setDecPicInfo` is a local function at `0x185a8`, and nothing
+references it.  See the next section.
 
 One real SMI fix came out of the vendor source: this SoC uses the `SMI_ZIO`
 table, which enables `smi-common-gals0` and `smi-common-gals1` in addition
 to the SMI-common gate.  The driver now sets `mmsys+0x104` bits 0, 2 and 3
 (status `0xffc04ff0 -> 0xffc04ffd`).  The fetch still times out.
+
+### H.264 is software-only on this SoC (the real blocker)
+
+The VLD fetch cannot be made to start because **MT6739 never runs H.264 on
+the VDEC block**.  The H.264 decoder is the H.264 software fallback; the
+`H264_HAL_*` register path is dead code in the i9 library.  This was read
+out of the stock 32-bit `libvcodecdrv.so` (md5
+`2602625b4a60235c5a16847b36d3fd1f`, byte-identical in the i9 `vendor/lib`):
+
+- `eVDecDrvCreate` maps codec id `0x100` to the `gH264_DRV_IF` vtable
+  (`.data:0x74020`).  Its decode entry is `h264_dec_decode`, which calls
+  `Vdec_Drv_H264_decode`.  Both `eVDecDrvDecode` and `eVDecDrvDecodeEx`
+  dispatch through that same `handle+8` slot, so the `Ex` name does not
+  select a hardware decoder.
+- `Vdec_Drv_H264_decode` and `Vdec_Drv_H264_decodeEx` only call
+  `parseSliceHeaderInfo` (which is `RBSPGetUE`/`RBSPGetBits`),
+  `FindNextSync`, `H264PutFrameBufferTo*` and `memcpy`.  No `H264_HAL_*`
+  call in either function.
+- The only code that calls `H264_HAL_InitVDecHW`,
+  `H264_HAL_InitH264BarrelShift`, `parseSliceHeaderHW` and
+  `Vdec_Drv_setDecPicInfo` is an unnamed local function at `0x185a8`.
+  Nothing references it: there is no branch to it and the address never
+  appears in the image; `parseSliceHeaderHW` is only reachable from it.
+- `H264_CheckHWParameter` is only called by `h264_enc_setParameter`, i.e.
+  the H.264 *encoder*, never by a decoder.
+- `Vdec_Drv_H264_init` `dlopen`s `libh264dec_sd.ca7.so` ("@@ pure sw
+  mode: use h.264 dec, so dlopen ..."), `libh264dec_sa.ca7.so` (interlace
+  single thread) or `libh264dec_se.ca7.so` (interlace multi-thread), then
+  `dlsym`s the software core.  The core libraries contain no VDEC register
+  access (`h264bsdDecodeSliceData_VLD_REC_*` is the CPU parse+reconstruct
+  loop, not a hardware hand-off).
+- The stock vendor `media_codecs_mediatek_video.xml` does advertise
+  `OMX.MTK.VIDEO.DECODER.AVC`, but that MTK component is exactly this
+  software decoder (`libMtkOmxVdecEx.so` -> `eVDecDrvDecodeEx` ->
+  `h264_dec_decode`).  H.264 is "MTK" only in the component name.
+
+By contrast, HEVC really is hardware: `gH265_DRV_IF`'s decode entry
+(`h265_dec_decode` -> `Vdec_Drv_H265_decode`) calls `H265_HAL_HWLock`,
+`H265_HAL_InitVDecHW`, `H265_HAL_InitH265BarrelShift`,
+`H265_HAL_Read_VldRPtr` and `H265_HAL_HWUnLock`, and
+`OMX.MTK.VIDEO.DECODER.HEVC` is in the stock XML.  The other decoders are
+software too: `gVP8_DRV_IF` uses `vp8_sw_dec_*`, VP9 is the NEON core,
+and `mpeg4_dec_decode`/`vc1_dec_decode` have no HAL call.  **HEVC is the
+only decoder that drives the VDEC block on this SoC.**
+
+Consequence: the mainline `mt6739-vdec` H.264 path (ported from MT6797)
+cannot be validated on this device.  The next hardware target must be
+HEVC; the H.264 code is kept for the sibling MT6797 port.
 
 ### Kernel init comparison: stock shim vs mainline
 
@@ -317,8 +365,9 @@ to the SMI-common gate.  The driver now sets `mmsys+0x104` bits 0, 2 and 3
 | HWLock | `H264_HAL_HWLock` -> `eHalCmdProc`/`VCODEC_LOCKHW` | mux done directly; no ioctl | GCON effect matched |
 | SPM/VDE bits | `spm_mtcmos_ctrl_vcodec`: set bit5, wait bit6, set bit1/4, clear bit0/2/3, wait status bit7 | generic `scpsys_power_on` (BIT(2)/BIT(3) on, BIT(4)/BIT(1)/BIT(0) off) | running the vendor bit sequence directly turned the domain off (`spm 300=0x72`, status bit7 clear, `gcon=0`); reverted. The generic domain keeps the gates on, so it is the working state |
 
-The compared kernel init paths therefore match; after M4U removal and full LARB
-bypass the VLD fetch still returns `e8=0x81030410` / `-110`.  The remaining
-difference is outside the kernel shim: the userspace `H264_ConfigM4UPort` /
-`eVideoSetParam` step, or the VLD/AVC internal SRAM/`0x160` state, or the local
-hardware-decode entry (needs the full vendor `VDecDrv` handle).
+The compared kernel init paths therefore match.  For H.264 that is moot:
+the VLD is never started because the vendor never runs H.264 on the block
+(see above).  The H.264 fetch `e8=0x81030410` / `-110` is therefore not a
+missing init step in this driver; it is a dead hardware path.  Validate the
+driver with **HEVC**, where `Vdec_Drv_H265_decode` really does program the
+VLD and wait for the same `VLD+0xe8` handshake.
