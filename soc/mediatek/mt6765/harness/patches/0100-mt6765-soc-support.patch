@@ -171,7 +171,7 @@ new file mode 100644
 index 00000000..ea251266
 --- /dev/null
 +++ b/board/mediatek/mt6765/board.c
-@@ -0,0 +1,516 @@
+@@ -0,0 +1,522 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Redmi 9A dandelion (MT6765) development board.
@@ -530,6 +530,12 @@ index 00000000..ea251266
 +	 */
 +	if (CONFIG_IS_ENABLED(GKIW_BRINGUP_BEACONS) && stage > 0)
 +		gkiw_beacon(4000 + stage * 1000);
++
++	/* The fastboot gadget is up: stop the early watchdog so host
++	 * transfers are not interrupted every ~16s.  fastboot_preboot()
++	 * re-arms it before booting Linux, preserving kernel recovery. */
++	if (stage == 5)
++		mt6765_wdt_stop_early();
 +}
 +
 +/*
