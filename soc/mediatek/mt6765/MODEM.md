@@ -538,3 +538,18 @@ LK's default `md1_ccb_cap_gear = 1` gives a **22 MiB CCB data buffer**:
 now sends `CCB_SHARE_MEMORY` data size 2 MiB and `DHL_RAW_SHARE_MEMORY`
 size 20 MiB.  HS2 still times out, so the CCB/DHL sizes are not the gate
 either.
+
+## Modem firmware RE (rodata / ISA)
+
+Dumped `md1img` around `0x1360000`: the `0x43434349` hit is in the
+`common/service/hif/ccci/src/ccci_hs.c` **string table**, immediately
+followed by the modem's default feature table (`02 03 03 03 ...`), not
+code.  The `md1rom` reset vector is `0x00c00008` and the code
+disassembles plausibly as **Thumb-2** with base ~`0x00c00000`.
+
+A 4-byte literal scan for the rodata address (`0x00d35e98`,
+`0x00d35e70`, `0x00d35ea0`) and for alternate bases (`0`,
+`0x40000000`, `0x8e000000`) found **no hits**, so the firmware uses
+PC-relative addressing.  Locating the HS1 handler therefore requires a
+full disassembly/RE of the 22 MiB Thumb-2 firmware (or a symbol source
+for `ccci_hs.c`), which is a larger effort than the AP-side work.

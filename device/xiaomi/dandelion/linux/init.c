@@ -814,6 +814,13 @@ static void mdconst_to_tty(void)
 		0x53320000,	/* boot trace */
 		0x8e000000,	/* md-ram AP view */
 		0x40000000,	/* md-ram MD view */
+		0x00d35e98,	/* &ICCC in ccci_hs.c rodata */
+		0x00d35e70,	/* &"ccci_hs.c" rodata */
+		0x00d35ea0,	/* &default feature table */
+		0x00135e98,	/* base 0 */
+		0x40135e98,	/* base 0x40000000 */
+		0x8f35e98,	/* base 0x8e000000 */
+		0x0135ea0,	/* base 0, table */
 	};
 	static unsigned char buf[256 * 1024];
 	const char *path = "/dev/mmcblk0p22";
