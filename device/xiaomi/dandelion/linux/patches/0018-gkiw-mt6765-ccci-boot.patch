@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..d75699fca
+index 000000000..ab2def17c
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,471 @@
+@@ -0,0 +1,484 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -241,6 +241,15 @@ index 000000000..d75699fca
 +	wr(c, c->ccif_ap, CCIF_CHDATA + CCIF_SRAM_SIZE - 8,
 +	   CCCI_SMEM_MD_BASE + 0x800);
 +	wr(c, c->ccif_ap, CCIF_CHDATA + CCIF_SRAM_SIZE - 4, 0x2800);
++
++	/* up_header at 0x1f0 + ap_query_md_feature at 0x200, published while
++	 * the whole SRAM is still writable (before MD1 power-on).
++	 */
++	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x0, 0);
++	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x4, 236);
++	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x8, CCCI_CONTROL_TX);
++	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0xc, MD_INIT_CHK_ID);
++
 +}
 +
 +static void ccci_send_runtime(struct mtk_ccci *c)
@@ -399,6 +408,7 @@ index 000000000..d75699fca
 +		return count;
 +
 +	ccci_gates_on(c);
++	memset_io(c->smem, 0, CCCI_SMEM_SIZE);
 +	ccci_publish_handshake(c);
 +	ret = ccci_md_power_on(c);
 +	if (ret) {
@@ -430,6 +440,9 @@ index 000000000..d75699fca
 +		}
 +		dev_info(dev, "released MD; stats %#x/%#x -> %#x/%#x (%d ms)\n",
 +			 st0, st1, n0, n1, k * 10);
++		dev_info(dev, "smem %#x/%#x/%#x/%#x\n",
++			 rd(c, c->smem, 0), rd(c, c->smem, 4),
++			 rd(c, c->smem, 8), rd(c, c->smem, 0xc));
 +	}
 +
 +	c->booted = true;
