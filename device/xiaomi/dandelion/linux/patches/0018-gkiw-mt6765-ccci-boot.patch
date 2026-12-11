@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..28af091ca
+index 000000000..504aa8491
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,974 @@
+@@ -0,0 +1,1193 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -53,6 +53,7 @@ index 000000000..28af091ca
 +#include <linux/uaccess.h>
 +#include <linux/unaligned.h>
 +#include <linux/arm-smccc.h>
++#include <linux/dma-mapping.h>
 +
 +#define SPM_BASE		0x10006000
 +#define INFRA_BASE		0x10001000
@@ -90,6 +91,43 @@ index 000000000..28af091ca
 +#define MD_RGU_BASE		0x200f0000
 +#define MD_RGU_WDT_OFF		0x100
 +
++/* CLDMA AP registers (DT: 0x10014000 AO, 0x1021b000 PDN). */
++#define CLDMA_AO_BASE		0x10014000
++#define CLDMA_PDN_BASE		0x1021b000
++#define CLDMA_SO_CFG		0x0400
++#define CLDMA_SO_START_ADDR_0	0x0404
++#define CLDMA_SO_START_CMD	0x0404	/* PDN */
++#define CLDMA_SO_RESUME_CMD	0x0408	/* PDN */
++#define CLDMA_SO_START_ADDR_4MSB 0x040c
++#define CLDMA_DL_MTU_SIZE	0x0418
++#define CLDMA_UL_START_ADDR_0	0x0000	/* PDN */
++#define CLDMA_UL_START_ADDR_BK_0 0x0004	/* AO */
++#define CLDMA_Q_N		4
++#define CLDMA_RX_GPD_N		8
++#define CLDMA_RX_BUF_SIZE	4096
++
++struct cldma_rgpd {
++	u8 gpd_flags;
++	u8 non_used;
++	u16 data_allow_len;
++	u32 next_gpd_ptr;
++	u32 data_buff_bd_ptr;
++	u16 data_buff_len;
++	u8 msb;
++	u8 non_used2;
++} __packed;
++
++struct cldma_tgpd {
++	u8 gpd_flags;
++	u8 non_used;
++	u8 msb;
++	u8 netif;
++	u32 next_gpd_ptr;
++	u32 data_buff_bd_ptr;
++	u16 data_buff_len;
++	u16 psn;
++} __packed;
++
 +#define CCIF_CON		0x00
 +#define CCIF_BUSY		0x04
 +#define CCIF_START		0x08
@@ -121,6 +159,8 @@ index 000000000..28af091ca
 +#define CCCI_SMEM_MD_BASE	0x40000000
 +#define CCCI_AP_RT_OFF		0xe800
 +#define CCCI_RT_SIZE		0x800
++#define CCCI_SMEM_SIZE_DBM	160
++#define CCCI_SMEM_SIZE_DBM_GUARD 8
 +
 +struct mtk_ccci {
 +	struct device *dev;
@@ -135,6 +175,15 @@ index 000000000..28af091ca
 +	void __iomem *mdreg;
 +	void __iomem *mdrgu;
 +	void __iomem *stats;
++	void __iomem *cldma_ao;
++	void __iomem *cldma_pdn;
++	void *cldma_rx_gpd;
++	dma_addr_t cldma_rx_gpd_dma;
++	void *cldma_rx_buf;
++	dma_addr_t cldma_rx_buf_dma;
++	void *cldma_tx_gpd;
++	dma_addr_t cldma_tx_gpd_dma;
++	bool cldma_started;
 +	void __iomem *smem;
 +	void __iomem *mdram;
 +	int irq;
@@ -497,7 +546,7 @@ index 000000000..28af091ca
 +
 +	/* MD_IMAGE_START_MEMORY: the LK-loaded md1rom at 0x8e000000. */
 +	d[0] = 0x8e000000;
-+	d[1] = 0x01953fc0;
++	d[1] = 0x0159eb64;
 +	off = ccci_rt_add(c, off, 13, 0x02, d, 8);
 +
 +	/* CCISM_SHARE_MEMORY: CCISM_SCP, md view 0x40010000, 32 KiB. */
@@ -521,6 +570,21 @@ index 000000000..28af091ca
 +	dev_info(c->dev, "rt_data filled to %#x\n", off);
 +}
 +
++static void ccci_dbm_init(struct mtk_ccci *c)
++{
++	u32 off = 0x10000 -
++		  (CCCI_SMEM_SIZE_DBM + 2 * CCCI_SMEM_SIZE_DBM_GUARD);
++	u32 i;
++
++	wr(c, c->smem, off + 0, 0x44444444);
++	wr(c, c->smem, off + 4, 0x44444444);
++	for (i = 2; i < CCCI_SMEM_SIZE_DBM / 4 + 2; i++)
++		wr(c, c->smem, off + i * 4, 0);
++	wr(c, c->smem, off + i * 4, 0x44444444);
++	i++;
++	wr(c, c->smem, off + i * 4, 0x44444444);
++}
++
 +static void ccci_send_runtime(struct mtk_ccci *c)
 +{
 +	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x0, 0);
@@ -529,8 +593,143 @@ index 000000000..28af091ca
 +	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0xc, MD_INIT_CHK_ID);
 +	ccci_fill_ap_rt(c);
 +	ccci_fill_rt_data(c);
++	ccci_dbm_init(c);
 +	wr(c, c->ccif_ap, CCIF_BUSY, BIT(H2D_SRAM));
 +	wr(c, c->ccif_ap, CCIF_TCHNUM, H2D_SRAM);
++}
++
++static void ccci_cldma_hw_reset(struct mtk_ccci *c)
++{
++	/* md_cldma_hw_reset(): the RST0/RST1 bits are write-only. */
++	wr(c, c->infra, 0x140, BIT(6));	/* assert AO CLDMA reset */
++	wr(c, c->infra, 0x144, BIT(6));	/* release AO CLDMA reset */
++	wr(c, c->infra, 0x150, BIT(2));	/* assert PD CLDMA reset */
++	wr(c, c->infra, 0x154, BIT(2));	/* release PD CLDMA reset */
++	wr(c, c->infra, 0xc00, rd(c, c->infra, 0xc00) | BIT(1));
++}
++
++static void ccci_cldma_start(struct mtk_ccci *c)
++{
++	struct cldma_tgpd *tbase;
++	struct cldma_rgpd *rbase;
++	int q, i;
++
++	if (c->cldma_started)
++		return;
++	c->cldma_rx_gpd = dma_alloc_coherent(c->dev,
++		CLDMA_Q_N * CLDMA_RX_GPD_N * sizeof(struct cldma_rgpd),
++		&c->cldma_rx_gpd_dma, GFP_KERNEL);
++	c->cldma_rx_buf = dma_alloc_coherent(c->dev,
++		CLDMA_Q_N * CLDMA_RX_GPD_N * CLDMA_RX_BUF_SIZE,
++		&c->cldma_rx_buf_dma, GFP_KERNEL);
++	c->cldma_tx_gpd = dma_alloc_coherent(c->dev,
++		CLDMA_Q_N * CLDMA_RX_GPD_N * sizeof(struct cldma_tgpd),
++		&c->cldma_tx_gpd_dma, GFP_KERNEL);
++	if (!c->cldma_rx_gpd || !c->cldma_rx_buf || !c->cldma_tx_gpd) {
++		dev_err(c->dev, "cldma alloc failed\n");
++		return;
++	}
++	rbase = c->cldma_rx_gpd;
++	tbase = c->cldma_tx_gpd;
++	for (q = 0; q < CLDMA_Q_N; q++) {
++		struct cldma_rgpd *gpd = rbase + q * CLDMA_RX_GPD_N;
++		struct cldma_tgpd *tgpd = tbase + q * CLDMA_RX_GPD_N;
++
++		for (i = 0; i < CLDMA_RX_GPD_N; i++) {
++			memset(&gpd[i], 0, sizeof(gpd[i]));
++			gpd[i].gpd_flags = 0x81;	/* IOC | HWO */
++			gpd[i].data_allow_len = CLDMA_RX_BUF_SIZE;
++			gpd[i].next_gpd_ptr = (u32)(c->cldma_rx_gpd_dma +
++				(q * CLDMA_RX_GPD_N +
++				 (i + 1) % CLDMA_RX_GPD_N) * sizeof(gpd[i]));
++			gpd[i].data_buff_bd_ptr = (u32)(c->cldma_rx_buf_dma +
++				(q * CLDMA_RX_GPD_N + i) * CLDMA_RX_BUF_SIZE);
++
++			memset(&tgpd[i], 0, sizeof(tgpd[i]));
++			tgpd[i].next_gpd_ptr = (u32)(c->cldma_tx_gpd_dma +
++				(q * CLDMA_RX_GPD_N +
++				 (i + 1) % CLDMA_RX_GPD_N) * sizeof(tgpd[i]));
++		}
++	}
++	wmb();
++
++	/* gen-6293 reset: MTU + enable OUT DMA. */
++	wr(c, c->cldma_ao, CLDMA_SO_CFG,
++	   rd(c, c->cldma_ao, CLDMA_SO_CFG) | 0x1);
++	wr(c, c->cldma_ao, CLDMA_DL_MTU_SIZE, CLDMA_RX_BUF_SIZE);
++	for (q = 0; q < CLDMA_Q_N; q++) {
++		u32 rgpd = (u32)(c->cldma_rx_gpd_dma +
++			q * CLDMA_RX_GPD_N * sizeof(struct cldma_rgpd));
++		u32 tgpd = (u32)(c->cldma_tx_gpd_dma +
++			q * CLDMA_RX_GPD_N * sizeof(struct cldma_tgpd));
++
++		wr(c, c->cldma_ao, CLDMA_SO_START_ADDR_0 + 4 * q, rgpd);
++		wr(c, c->cldma_pdn, CLDMA_UL_START_ADDR_0 + 4 * q, tgpd);
++		wr(c, c->cldma_ao, CLDMA_UL_START_ADDR_BK_0 + 4 * q, tgpd);
++	}
++	wr(c, c->cldma_ao, CLDMA_SO_START_ADDR_4MSB, 0);
++	wmb();
++	/* Start all four RX queues, like the vendor's ALL_QUEUE bitmap. */
++	wr(c, c->cldma_pdn, CLDMA_SO_START_CMD, 0xf);
++	(void)rd(c, c->cldma_pdn, CLDMA_SO_START_CMD);
++	c->cldma_started = true;
++	dev_info(c->dev,
++		 "CLDMA 4RXq started gpd=%pad buf=%pad ao_sar0=%#x ao_cur0=%#x pdn_tx=%#x ao_txbk=%#x\n",
++		 &c->cldma_rx_gpd_dma, &c->cldma_rx_buf_dma,
++		 rd(c, c->cldma_ao, CLDMA_SO_START_ADDR_0),
++		 rd(c, c->cldma_ao, 0x0408),
++		 rd(c, c->cldma_pdn, CLDMA_UL_START_ADDR_0),
++		 rd(c, c->cldma_ao, CLDMA_UL_START_ADDR_BK_0));
++}
++
++static void ccci_cldma_dump(struct mtk_ccci *c)
++{
++	struct cldma_rgpd *gpd = c->cldma_rx_gpd;
++
++	if (!c->cldma_started)
++		return;
++	dev_info(c->dev,
++		 "cldma: cfg=%#x so_status=%#x cur0=%#x ul_status=%#x gpd0=%#x len0=%u\n",
++		 rd(c, c->cldma_ao, CLDMA_SO_CFG),
++		 rd(c, c->cldma_ao, 0x0414),
++		 rd(c, c->cldma_ao, 0x0408),
++		 rd(c, c->cldma_pdn, 0x0028),
++		 gpd ? gpd[0].gpd_flags : 0,
++		 gpd ? gpd[0].data_buff_len : 0);
++}
++
++static int ccci_cldma_poll(struct mtk_ccci *c)
++{
++	struct cldma_rgpd *rbase = c->cldma_rx_gpd;
++	u8 *buf = c->cldma_rx_buf;
++	int q, i, found = 0;
++
++	if (!c->cldma_started)
++		return 0;
++	for (q = 0; q < CLDMA_Q_N; q++) {
++		struct cldma_rgpd *gpd = rbase + q * CLDMA_RX_GPD_N;
++
++		for (i = 0; i < CLDMA_RX_GPD_N; i++) {
++			u16 len;
++			u32 *p;
++
++			if (gpd[i].gpd_flags & 0x80)
++				continue;
++			len = gpd[i].data_buff_len;
++			p = (u32 *)(buf + (q * CLDMA_RX_GPD_N + i) *
++				    CLDMA_RX_BUF_SIZE);
++			dev_info(c->dev,
++				 "CLDMA rx q%d gpd%d len=%u flags=%#x: %08x %08x %08x %08x\n",
++				 q, i, len, gpd[i].gpd_flags, p[0], p[1],
++				 p[2], p[3]);
++			gpd[i].data_buff_len = 0;
++			gpd[i].gpd_flags = 0x81;
++			wmb();
++			wr(c, c->cldma_pdn, CLDMA_SO_RESUME_CMD, 1 << q);
++			found++;
++		}
++	}
++	return found;
 +}
 +
 +static void ccci_dump_state(struct mtk_ccci *c, const char *tag)
@@ -635,20 +834,35 @@ index 000000000..28af091ca
 +	/* Answer HS1 with the AP runtime feature packet. */
 +	ccci_send_runtime(c);
 +
-+	/* HS2: the MD acks the runtime data with a fresh D2H_SRAM packet. */
-+	for (i = 0; i < 400; i++) {
-+		rch = rd(c, c->ccif_ap, CCIF_RCHNUM);
-+		if (rch & BIT(D2H_SRAM))
-+			break;
-+		usleep_range(5000, 6000);
++	/* HS2: the MD acks the runtime data with a fresh D2H_SRAM packet
++	 * or, after HS1, on the CLDMA control queue.
++	 */
++	{
++		int cld = 0;
++
++		for (i = 0; i < 400; i++) {
++			rch = rd(c, c->ccif_ap, CCIF_RCHNUM);
++			cld = ccci_cldma_poll(c);
++			if (cld || (rch & BIT(D2H_SRAM)))
++				break;
++			usleep_range(5000, 6000);
++		}
++		d1 = rd(c, c->ccif_ap, CCIF_CHDATA + 0x4);
++		res = rd(c, c->ccif_ap, CCIF_CHDATA + 0xc);
++		dev_info(c->dev,
++			 "HS2 %s after %d ms: cldma=%d irq=%u rch=%#x data1=%#x res=%#x\n",
++			 (cld || i < 400) ? "seen" : "TIMEOUT", i * 5, cld,
++			 c->irq_count, rch, d1, res);
++		if (i < 400)
++			wr(c, c->ccif_ap, CCIF_ACK, rch & 0xffffu);
 +	}
-+	d1 = rd(c, c->ccif_ap, CCIF_CHDATA + 0x4);
-+	res = rd(c, c->ccif_ap, CCIF_CHDATA + 0xc);
-+	dev_info(c->dev, "HS2 %s after %d ms: irq=%u rch=%#x data1=%#x res=%#x\n",
-+		 (i < 400) ? "seen" : "TIMEOUT", i * 5, c->irq_count, rch, d1,
-+		 res);
-+	if (i < 400)
-+		wr(c, c->ccif_ap, CCIF_ACK, rch & 0xffffu);
++	ccci_cldma_dump(c);
++	dev_info(c->dev,
++		 "hs2 stats %#x/%#x ring0 rx=%#x/%#x tx=%#x/%#x rch=%#x\n",
++		 rd(c, c->stats, 0x300), rd(c, c->stats, 0x304),
++		 rd(c, c->smem, 0x28008), rd(c, c->smem, 0x2800c),
++		 rd(c, c->smem, 0x28014), rd(c, c->smem, 0x28018),
++		 rd(c, c->ccif_ap, CCIF_RCHNUM));
 +}
 +
 +static irqreturn_t ccci_irq(int irq, void *data)
@@ -880,6 +1094,7 @@ index 000000000..28af091ca
 +		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x1f4),
 +		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x1f8),
 +		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x1fc));
++	ccci_cldma_hw_reset(c);
 +	ret = ccci_md_power_on(c);
 +	if (ret) {
 +		dev_err(dev, "MD1 power-on failed: %d\n", ret);
@@ -914,6 +1129,7 @@ index 000000000..28af091ca
 +	st1 = rd(c, c->stats, 0x304);
 +	wr(c, c->mdreg, MD_BOOT_VECTOR_EN, 1);
 +	ccci_md_post_access(c);
++	ccci_cldma_start(c);
 +	{
 +		int k;
 +		u32 n0 = st0, n1 = st1;
@@ -966,10 +1182,13 @@ index 000000000..28af091ca
 +	c->mdreg = devm_ioremap(&pdev->dev, MDREG_BASE, 0x1000);
 +	c->mdrgu = devm_ioremap(&pdev->dev, MD_RGU_BASE, 0x1000);
 +	c->stats = devm_ioremap(&pdev->dev, STATS_BASE, 0x1000);
++	c->cldma_ao = devm_ioremap(&pdev->dev, CLDMA_AO_BASE, 0x1000);
++	c->cldma_pdn = devm_ioremap(&pdev->dev, CLDMA_PDN_BASE, 0x1000);
 +	c->smem = devm_ioremap(&pdev->dev, 0x78000000, CCCI_SMEM_SIZE);
 +	c->mdram = devm_ioremap(&pdev->dev, MDRAM_BASE, MDRAM_SIZE);
 +	if (!c->spm || !c->infra || !c->ccif_ap || !c->ccif_md ||
-+	    !c->mdpll || !c->mdreg || !c->mdrgu || !c->stats || !c->mdram)
++	    !c->mdpll || !c->mdreg || !c->mdrgu || !c->stats ||
++	    !c->cldma_ao || !c->cldma_pdn || !c->mdram)
 +		return -ENOMEM;
 +
 +	c->irq = platform_get_irq(pdev, 0);

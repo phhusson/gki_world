@@ -438,3 +438,30 @@ arrives (`HS2 TIMEOUT ... rch=0x10000`, which is the MD's ack of the AP's
 H2D_SRAM packet, not a new D2H packet).  The next port step is the minimal
 CLDMA queue-0 RX/TX setup and its IRQ (SPI 165), then the control/RPC channel
 and `AT+COPS=?`.
+
+## HS2 transport corrected: CCIF ring 0, not CLDMA
+
+`port/port_cfg.c` maps the control port (`CCCI_CONTROL_TX/RX`) to
+`CCIF_HIF_ID`, queue 0.  So HS2 is delivered on the **CCIF ring queue 0**
+(`D2H_RINGQ0`, RCHNUM bit 0), not on CLDMA.  The CLDMA scaffolding added in
+`mt6765-ccci.c` (4 coherent GPD rings + AO/PD reset) is therefore not needed
+for HS2; it is kept only as the future data-path groundwork.
+
+Current verified state after HS1:
+- AP replies on the CCIF SRAM with `ap_query_md_feature` + the smem runtime
+  feature list (BOOT_INFO, CCIF/CCISM/CCISM_EXP share memory,
+  MD_IMAGE_START_MEMORY, MULTI_MD_MPU, misc) and initialises the DBM guard
+  region.
+- The MD stays at boot stage `0x54430007`, writes nothing to CCIF ring 0
+  (`rx=0/0 tx=0/0`), and raises no ring-0 IRQ (`irq=1` total).
+- `rch=0x10000` is the MD's acknowledgement of the AP's H2D_SRAM packet, not
+  a new D2H packet.
+
+So HS2 is gated on something still missing from the HS1 response.  The
+vendor's `ccci_md_prepare_runtime_data()` appends many more AP-supported
+features than we currently do, notably CCB/DHL/NETD/USB/AUDIO/LWA
+share-memory entries (including the cacheable `ccci@7c000000` region mapped
+at md view `0x4e000000`) and `MISC_INFO_RTC_32K_LESS` (feature 6).  The next
+step is to reproduce that list exactly and see whether the MD leaves HS1.
+
+No MCC/MNC yet.
