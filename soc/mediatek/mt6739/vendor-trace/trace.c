@@ -24,6 +24,8 @@ typedef unsigned long u64;
 #define BUFINFO     0x31100000u
 #define BUF         0x31200000u
 #define PREDINFO    0x31300000u
+#define ARG1        0x31400000u
+#define ARG2        0x31500000u
 #define RELOCBUF    0x32000000u
 #define RELOC_MAX   0x100000u
 
@@ -160,7 +162,7 @@ static u32 r_common(u32 b, u32 off, u32 *out, const char *name, u32 bofs, u32 v)
 	put("  R "); put(name); put(" +"); puthex(off); put(" -> "); puthex(v); put("\n");
 	return 0;
 }
-static u32 r_misc(u32 b, u32 o, u32 *p, u32 m) { (void)m; return r_common(b, o, p, "MISC", 0x8, 0); }
+static u32 r_misc(u32 b, u32 o, u32 *p, u32 m) { (void)m; return r_common(b, o, p, "MISC", 0x8, o == 0xa4 ? 0x10000 : 0); }
 static u32 r_vldtop(u32 b, u32 o, u32 *p, u32 m) { (void)m; return r_common(b, o, p, "VLDTOP", 0x10, 0); }
 static u32 r_mc(u32 b, u32 o, u32 *p, u32 m) { (void)m; return r_common(b, o, p, "MC", 0x14, 0); }
 static u32 r_avcmv(u32 b, u32 o, u32 *p, u32 m) { (void)m; return r_common(b, o, p, "AVCMV", 0x1c, 0); }
@@ -186,6 +188,7 @@ static u32 r_avcvld(u32 b, u32 o, u32 *p, u32 m)
 	else if (o == 0x84) v = 0;
 	else if (o == 0x2d8) v = 1;        /* shifter ready */
 	else if (o == 0x2c8) v = 0x800;
+	else if (o == 0x274) v = 1;        /* decode finished */
 	else { u32 base = rd32(b + 0x18); v = base ? rd32(base + o) : 0; }
 	*p = v;
 	put("  R AVCVLD +"); puthex(o); put(" -> "); puthex(v); put("\n");
@@ -328,6 +331,24 @@ void _start(void)
 	put("\n=== H264_HAL_GetStartCode_8530 ===\n");
 	r = ((u32 (*)(u32, u32))ADDR_H264_HAL_GetStartCode_8530)(CTX, 0);
 	put("  -> "); puthex(r); put("\n");
+
+	wr32(ARG1 + 0x08, 0x20000000);
+	wr32(ARG1 + 0x10, 0x1000);
+	wr32(ARG1 + 0x18, 0x20000000);
+	wr32(ARG1 + 0x20, 0x1000);
+	wr32(ARG2 + 0x00, 0x22000000);
+	wr32(ARG2 + 0x04, 0x00000000);
+	wr32(CTX + 0xc4, 0x42);       /* Baseline profile */
+	wr32(CTX + 0x700, 0);
+	wr32(CTX + 0x764, 9);
+
+	put("\n=== H264_CheckHWParameter ===\n");
+	r = ((u32 (*)(u32))ADDR_H264_CheckHWParameter)(CTX);
+	put("  check -> "); puthex(r); put("\n");
+
+	put("\n=== HW decode entry 0x185a8 ===\n");
+	r = ((u32 (*)(u32, u32, u32))(VENDOR_BASE + 0x185a9))(CTX, ARG1, ARG2);
+	put("  hw -> "); puthex(r); put("\n");
 
 	put("\n=== done ===\n");
 	sys_exit(0);

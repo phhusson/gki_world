@@ -74,23 +74,25 @@ the SMI LARB/common clocks).
 
 ## Architecture conclusion
 
-`libvcodecdrv.so` exports a `gH264_DRV_IF` table at `0x74020`.  Its entries
-are the **software** decoder functions from `libh264dec_sa.ca7.so`:
+The trace above is the **hardware** H.264 path.  The vendor's
+`gH264_DRV_IF` table at `0x74020` points at the `h264_dec_*` functions from
+`libh264dec_sa.ca7.so`:
 
 ```
 h264_dec_init, h264_dec_decode, h264_dec_decodeEx, h264_dec_getFreeBuffer,
 h264_dec_getDisplayBuffer, h264_dec_setParameter, ...
 ```
 
-The H.264 entry points therefore drive the `h264bsd` software decoder
-(`libh264dec_sa.ca7.so` exports `h264bsdDecode`, `h264bsdDecodeNalUnit`,
-`h264bsdDecodeSliceData_VLD_REC_CleanUp`, ...).  The `H264_HAL_*` VLD and
-barrel-shifter functions are exported but are not part of that interface;
-the AVC_VLD block is not clocked by the stock H.264 path, which is why the
-in-kernel stateless H.264 path never sees `VLD+0xe8` bit 0 set.
+That is the **software fallback** (`h264bsd`, the
+`OMX.google.h264.decoder`-style path), not the MTK hardware component.  The
+MTK `OMX.MTK.VIDEO.DECODER.AVC` path calls the `H264_HAL_*` functions from
+`parseSliceHeaderHW`, `Vdec_Drv_setDecPicInfo`, and the ~10 KB hardware
+decode function at `0x185a8` (`InitVDecHW`, `InitH264BarrelShift`,
+`DecStart`, `WaitISR`, `GetStartCode`, `HWLock`).
 
-The hardware VDEC may still be used for reconstruction in the hybrid path
-(the software core talks to the OAL/utility libraries), but the entropy/VLD
-stage is software.  A blob-free mainline H.264 decoder would have to port
-that hybrid split (or run the software core), not simply program the
-MT6797-style hardware VLD.
+The hardware decoder is the MT6739 VDEC at `0x17040000`
+(AVC_VLD/AVC_MV/MC/PP/VLD).  `H264_CheckHWParameter` returns 1 for the
+Baseline test stream, so the vendor really does select this hardware path
+(`hwcheck.txt`).  The stateless mainline driver is programming the right
+hardware; the unresolved part is the setup around the HAL sequence
+(M4U/GCON/clock/HWLock), not an architecture switch to software.

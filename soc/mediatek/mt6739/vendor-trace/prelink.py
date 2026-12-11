@@ -107,7 +107,7 @@ want = [
     "H264_HAL_DecStart",
     "H264_HAL_HWLock",
     "H264_HAL_HWUnLock",
-    "H264_ConfigM4UPort",
+    "H264_ConfigM4UPort", "H264_CheckHWParameter",
     "H264_HAL_WaitISR",
     "H264_HAL_DecPicComplete",
 ]

@@ -286,16 +286,20 @@ SYS/GCON or clock/power writes.  The GCON mux and the power/SMI setup are
 therefore entirely in the vendor kernel shim, which the driver already
 mirrors.
 
-The trace also answers the architecture question.  The vendor's H.264
-interface table `gH264_DRV_IF` (`.data:0x74020`) points at the **software**
-`h264_dec_*` entry points from `libh264dec_sa.ca7.so`
-(`h264bsdDecode`, `h264bsdDecodeNalUnit`,
-`h264bsdDecodeSliceData_VLD_REC_CleanUp`, ...), not at the `H264_HAL_*`
-VLD/barrel-shifter functions.  The stock H.264 decode is the hybrid software
-VLD path; the AVC_VLD hardware block is not clocked by it.
+The trace is of the **hardware** H.264 path.  The vendor's
+`gH264_DRV_IF` table (`.data:0x74020`) points at the `h264_dec_*` functions
+from `libh264dec_sa.ca7.so`; that is the **software fallback**
+(`OMX.google.h264.decoder`-style), not the MTK hardware component.  The MTK
+`OMX.MTK.VIDEO.DECODER.AVC` hardware path is separate and calls the
+`H264_HAL_*` functions from `parseSliceHeaderHW`, `Vdec_Drv_setDecPicInfo`,
+and the ~10 KB hardware-decode function at `0x185a8`
+(`H264_HAL_InitVDecHW`, `InitH264BarrelShift`, `DecStart`, `WaitISR`,
+`GetStartCode`, `HWLock`).  The hardware decoder is the MT6739 VDEC at
+`0x17040000` (AVC_VLD/AVC_MV/MC/PP/VLD sub-blocks).  The stateless driver is
+therefore on the right hardware; the remaining problem is the setup around
+the HAL sequence (M4U/GCON/clock/HWLock), not a switch to software.
 
 One real SMI fix came out of the vendor source: this SoC uses the `SMI_ZIO`
 table, which enables `smi-common-gals0` and `smi-common-gals1` in addition
 to the SMI-common gate.  The driver now sets `mmsys+0x104` bits 0, 2 and 3
-(status `0xffc04ff0 -> 0xffc04ffd`).  The fetch still times out, which is
-consistent with the hardware VLD not being used for H.264 on this device.
+(status `0xffc04ff0 -> 0xffc04ffd`).  The fetch still times out.
