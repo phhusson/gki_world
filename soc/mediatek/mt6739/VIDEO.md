@@ -274,3 +274,28 @@ If the hardware VLD really is absent from the MT6739 H.264 path, the vendor's
 **hybrid** design (CPU VLD in `libh264dec_sa.ca7.so` + hardware REC) is the
 only working architecture, and the in-kernel MT6797 H.264 path cannot be
 made to work by register tweaks alone.
+
+### Vendor-library trace (qemu-user)
+
+`soc/mediatek/mt6739/vendor-trace/` contains a freestanding ARM harness that
+prelinks the stock 32-bit `libvcodecdrv.so` at a fixed base and routes every
+`H264_HAL_Write*/Read*` helper through a logging stub.  The reproduced trace
+(`h264-trace.txt`) is byte-for-byte the same as the driver's
+`mvdec_h264_reset` + `mvdec_h264_bitstream` sequence, and contains **no**
+SYS/GCON or clock/power writes.  The GCON mux and the power/SMI setup are
+therefore entirely in the vendor kernel shim, which the driver already
+mirrors.
+
+The trace also answers the architecture question.  The vendor's H.264
+interface table `gH264_DRV_IF` (`.data:0x74020`) points at the **software**
+`h264_dec_*` entry points from `libh264dec_sa.ca7.so`
+(`h264bsdDecode`, `h264bsdDecodeNalUnit`,
+`h264bsdDecodeSliceData_VLD_REC_CleanUp`, ...), not at the `H264_HAL_*`
+VLD/barrel-shifter functions.  The stock H.264 decode is the hybrid software
+VLD path; the AVC_VLD hardware block is not clocked by it.
+
+One real SMI fix came out of the vendor source: this SoC uses the `SMI_ZIO`
+table, which enables `smi-common-gals0` and `smi-common-gals1` in addition
+to the SMI-common gate.  The driver now sets `mmsys+0x104` bits 0, 2 and 3
+(status `0xffc04ff0 -> 0xffc04ffd`).  The fetch still times out, which is
+consistent with the hardware VLD not being used for H.264 on this device.

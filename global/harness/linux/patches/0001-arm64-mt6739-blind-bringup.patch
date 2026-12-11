@@ -1981,10 +1981,10 @@ index 000000000..fc388ffa9
 +		 mt6739-vdec-vp9.o
 diff --git a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c
 new file mode 100644
-index 000000000..32050abc4
+index 0000000..1111111
 --- /dev/null
 +++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c
-@@ -0,0 +1,921 @@
+@@ -0,0 +1,930 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MT6739 video decoder (VDEC), V4L2 stateless prototype.
@@ -2600,8 +2600,17 @@ index 000000000..32050abc4
 +	for (i = 0; i < ARRAY_SIZE(smi_common_init); i++)
 +		writel(smi_common_init[i].val,
 +		       vdev->smi_common + smi_common_init[i].off);
-+	/* Bring-up: open the mmsys SMI-common gate (0x14000104 bit 0). */
-+	writel(BIT(0), vdev->mmsys + 0x104);
++	/*
++	 * The vendor SMI driver (SMI_ZIO) enables the SMI-common gate *and*
++	 * both GALS bridges for this SoC (smi-common-gals0/gals1).  The VDEC
++	 * data path crosses them; with only bit 0 on, register accesses work
++	 * but the VLD fetch stalls forever.
++	 */
++	dev_info(vdev->dev, "mmsys cg before=%08x set=%08x\n",
++		 readl(vdev->mmsys + 0x100), readl(vdev->mmsys + 0x104));
++	writel(BIT(0) | BIT(2) | BIT(3), vdev->mmsys + 0x104);
++	dev_info(vdev->dev, "mmsys cg after=%08x set=%08x\n",
++		 readl(vdev->mmsys + 0x100), readl(vdev->mmsys + 0x104));
 +	dev_info(vdev->dev, "gcon=%08x larb 380=%08x 384=%08x iommu=%d\n",
 +		 readl(vdev->base + MVDEC_GCON),
 +		 readl(vdev->larb + 0x380), readl(vdev->larb + 0x384),
