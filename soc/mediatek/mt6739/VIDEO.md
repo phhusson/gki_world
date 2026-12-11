@@ -546,7 +546,14 @@ rebooted), but the stock kernel leaves musb-hdrc wedged across warm
 reboots, so bulk fastboot transfers (`oem pstore`, `getvar`) hang and
 the DRAM log at 0x5c000000 could not be read before a cold reset
 scrambled it.  Stock-boot experiments were stopped there; each attempt
-cost a physical power-button reset.
+cost a physical power-button reset.  Booting the flashed LineageOS
+boot.img as-is (the "stock" 4.4.95 elf used above is in fact the
+Lineage kernel) fails the same way: it returns to 2ndstage fastboot
+without reaching Android init/adb, with or without the watchdog
+preboot override, and likewise wedges the musb gadget for data
+transfers afterwards.  The 4.4 kernels apparently depend on LK boot
+state (load address, ATAGs appended by LK, or similar) that the
+2ndstage U-Boot boot does not reproduce.
 
 The mainline IOMMU path was also tried end-to-end (new
 `mediatek,mt6739-smi-larb` gen2_general LARB config in `mtk-smi.c` —
