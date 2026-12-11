@@ -485,44 +485,45 @@ register at `0x10830a14`.
 Loading `samsung-dsim.ko keep_dsim=1`, the D-PHY and the panel driver with
 `keep_panel=1` leaves the live scanout and the TE counter untouched.
 
-`exynosdrm keep_decon=1` (a complete no-op on the DECON registers) also
-leaves the panel and DSI host untouched with `keep_panel=1`/`keep_dsim=1`.
-Boundary markers (`gkiw_log_mark` stages `0x3b00`+) were added across the
-driver registration, DECON/DSIM/panel probes, component bind and
-`drm_client_setup()` to locate the hang without relying on printk.
+The registration wedge that used to follow was not in the probes or in
+fbdev setup at all: it was `pd_dpu` being powered off underneath the
+running scanout.  Once the DECON/DSIM/D-PHY had probed, genpd
+`sync_state` completed for the domain and, with every consumer still
+runtime-suspended, powered it off via SMC while S-Boot scanout was
+still running (hard lockup in the SMC call, pstore
+`console-ramoops-0`).  Holding runtime-PM references from the DECON
+and DSIM probes (`pm_runtime_resume_and_get`) keeps the domain on and
+the load now completes reliably, with fbdev emulation on or off
+(card1 + DSI connector appear and stay alive; `fb.lockless_register_fb=1`
+still lockups and should not be used).
 
-With `drm_kms_helper.fbdev_emulation=0` (verified as `N` in
-`/sys/module/drm_kms_helper/parameters/fbdev_emulation`) the load now
-completes: all registration markers are present, including
-`component_bind_all`, `drm_vblank_init`, `drm_dev_register` and
-`drm_client_setup`, and the device appears as card1 with a DSI connector
-and render node.  The DECON probe/bind, DSIM probe, panel probe (including
-`mipi_dsi_attach`) and bridge attach all complete.  So neither the DECON
-takeover nor the DSIM/panel paths are the blocker; the failure is in the
-fbdev client setup that runs after registration.
+Two probe-time side effects also killed TE and had to be fixed before
+any takeover could work: the panel reset GPIO was requested
+`GPIOD_OUT_HIGH`, which for this active-low reset held the DDIC in
+reset from probe time (`GPIOD_OUT_LOW` now), and the DECON probe
+requested the TE pin as a GPIO, re-muxing `gpd0-0` away from its
+EINT/TE function (the request is gone; TE is counted via
+`HW_TE_CNT`).  `decon_setup_output()` also left
+`DECON_CLOCK_CONTROL_0` cleared, gating the TE counter/DPP clocks;
+it now restores S-Boot's measured `0x11011101` after configuring.
+For fixed `fb_phys` GEM buffers, `dma_mmap_attrs()` with a NULL
+cookie does not reliably map the reserved pages userspace renders
+into, so the fixed-buffer mmap path now `remap_pfn_range()`s the
+physical pages explicitly.  The DSIM config written by
+`samsung_dsim_init_link()` now also matches S-Boot's measured
+`0x04807cff` (bits 26/23/7) on the 9820.
 
-With fbdev emulation on, the load wedges the kernel (hard lockup across
-CPUs, watchdog/RCU reports in the pstore console `console-ramoops-0`, then
-a watchdog reset).  The exact point varies between runs: sometimes the
-exynos fbdev registers and the console switches to it
-(`Console: switching to colour frame buffer device 135x142`) before the
-lockup, sometimes it wedges earlier during the fbdev initial-config
-modeset/bind.  `fb.lockless_register_fb=1` lockups the same way and should
-not be used.  Keeping fbcon on simpledrm (`fbcon=map:0`) and skipping the
-DECON TE interrupt request in keep mode did not avoid the wedge, so it is
-not isolated to console takeover or to the TE line; it looks like a race
-in the fbdev initial-config path.  Until that is understood, keep
-`drm_kms_helper.fbdev_emulation=0` and drive card1 from userspace.  Note
-that the `gkiw_log` marker window is overwritten by the bootloader log on
-reset; use pstore (`mount -t pstore pstore /sys/fs/pstore`, then read
-`console-ramoops-0`) for post-mortem logs.
-
-A software-triggered frame on a fully reinitialized DSIM leaves the DSIM in
-`FRM_PROCESSING` with abnormal cause 4 and an underrun, even after matching
-S-Boot's `CONFIG=0x04807cff` (EOTP, burst/HSE bits) and pre-filling the DECON
-OUTFIFO for 30 ms.  When the DSIM is left alone (S-Boot's state), its last
-frame completed with `CMD_STATUS` cause 0, so the DSIM configuration is not
-the problem; the remaining difference is how the DECON feeds it.
+With those in place, a DECON-only takeover works: load with
+`keep_dsim=1`/`keep_panel=1`/`keep_decon=1`, flip `keep_decon` to 0
+via sysfs, and modeset from userspace (the test helper used a raw
+`SETCRTC` on card1).  TE keeps moving after the takeover and the
+test pattern displays, except for a stale strip at the bottom of
+the panel (the old U-Boot log): the first TE-triggered frame
+underruns on the DSIM (`CMD_STATUS` cause 4) and does not reach
+the bottom rows.  Fixing that prefill/underrun is the remaining
+display blocker, after which the fbdev console on the exynos fb
+can be revisited.  Note the `gkiw_log` marker window is overwritten
+by the bootloader log on reset; use pstore for post-mortem logs.
 
 The stock partitions were pulled from the phone to settle the wiring question:
 the stock base DT (`dtb` partition) has `decon_f_te_on` on `gpd0-0`
@@ -534,12 +535,11 @@ DDIC can be told to output TE.  Copies are kept in `.bootloader/`
 `sboot-s10e.bin.gz`).
 
 The working display is S-Boot's `simple-framebuffer` via simpledrm, now with
-the S6E3FA7 panel and the S2DOS05 rails described and registered.  With
-fbdev emulation off, `exynosdrm` registers cleanly with the bootloader's
-DECON/DSIM/panel state left alone (`keep_decon`/`keep_dsim`/`keep_panel`);
-the remaining blockers, in order, are the fbcon lockup after takeover to
-the exynos fb, and then validating the real DECON takeover (stop/reset
-while S-Boot's scanout is still running).
+the S6E3FA7 panel and the S2DOS05 rails described and registered.  The
+DECON-only takeover above now displays Linux-rendered frames (test
+pattern) with the DSIM/panel left in S-Boot state; the remaining work
+is the partial first frame (DSIM underrun at the bottom rows) and
+then enabling the fbdev console on the exynos fb.
 
 ## USB ACM shell and watchdog leash
 
@@ -550,6 +550,15 @@ two-port CDC-ACM gadget (`1b8e:fada`):
 |------|--------|---------|
 | `/dev/ttyACM0` | `/dev/ttyGS0` | unauthenticated root shell |
 | `/dev/ttyACM1` | `/dev/ttyGS1` | watchdog heartbeat |
+
+The same gadget also carries `ffs.adb` (Google `18d1:4ee7`) served by
+`gkiw-adbd` when the current `init.c`/`adbd.c` are built in; when adbd
+starts, the ACM functions are dropped from the composite and the
+shell/heartbeat go over adb instead (`adb shell`/`exec-out`, heartbeat
+via `adb exec-out pet-wdt` every few seconds, which stamps
+`/gkiw-heartbeat`).  The APCS watchdog disarm in `init.c` is QCOM-only
+(runtime-detected from the DT compatible): poking `0xb017000` through
+`/dev/mem` on this SoC panics PID 1 with an SError during early init.
 
 Build `init.c` for this board with the Exynos9820 MMIO watchdog backend:
 
