@@ -676,6 +676,63 @@ static void mdboot_to_tty(void)
 		   MR(ccif, 0x104));
 }
 
+static void mdcert_to_tty(void)
+{
+	static unsigned char hdr[0x200], b[4];
+	const char *path = "/dev/mmcblk0p22";
+	unsigned long long off = 0x159ed64ull;
+	int fd, n = 0;
+	unsigned long long p;
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		tty_printf("%s: %d\r\n", path, errno);
+		return;
+	}
+	for (p = off; p < off + 0x2000; p++) {
+		if (pread(fd, b, 4, p) != 4)
+			break;
+		if (le32(b) == 0x58881688u)
+			break;
+	}
+	tty_printf("mdcert: first magic @%#llx\r\n", p);
+	while (n < 20) {
+		unsigned int dsize, maddr, mode, ext, hsz, ver, itype, lend, align;
+		char name[33];
+
+		if (pread(fd, b, 4, p) != 4 ||
+		    le32(b) != 0x58881688u) {
+			tty_printf("mdcert: no magic @%#llx\r\n", p);
+			break;
+		}
+		if (pread(fd, hdr, sizeof(hdr), p + 4) != (ssize_t)sizeof(hdr))
+			break;
+		dsize = le32(hdr + 0);
+		memcpy(name, hdr + 4, 32);
+		name[32] = '\0';
+		maddr = le32(hdr + 36);
+		mode = le32(hdr + 40);
+		ext = le32(hdr + 44);
+		hsz = le32(hdr + 48);
+		ver = le32(hdr + 52);
+		itype = le32(hdr + 56);
+		lend = le32(hdr + 60);
+		align = le32(hdr + 64);
+		tty_printf("mdcert[%d] @%#llx %-12s dsize=%#x maddr=%#x mode=%#x hdr=%u v=%u type=%#x align=%#x end=%u ext=%#x\r\n",
+			   n, p, name, dsize, maddr, mode, hsz, ver, itype,
+			   align, lend, ext);
+		if (hsz < 0x50 || hsz > 0x1000 || dsize > 0x4000000)
+			break;
+		p += 4 + hsz + dsize;
+		if (align)
+			p += (align - (dsize % align)) % align;
+		if (lend)
+			break;
+		n++;
+	}
+	close(fd);
+}
+
 static void mdbin_to_tty(void)
 {
 	static const unsigned long long offs[] = { 0x204, 0x159ed64, 0x1fee590 };
@@ -1112,6 +1169,8 @@ static void handle(const char *line)
 		}
 	} else if (!strcmp(line, "regs")) {
 		regs_to_tty();
+	} else if (!strcmp(line, "mdcert")) {
+		mdcert_to_tty();
 	} else if (!strcmp(line, "mdbin")) {
 		mdbin_to_tty();
 	} else if (!strcmp(line, "mdk")) {

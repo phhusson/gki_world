@@ -239,3 +239,19 @@ the core stays in the ROM (boot stats 0x54430007, smem untouched).
 
 This is the real blocker for MCC/MNC: it is not just the CCCI port, it is
 the signed/secure boot path for the modem image.
+
+## Certificate container decode (`mdcert`)
+
+```
+mdcert: first magic @0x159ed70
+mdcert[0] @0x159ed70 cert1 dsize=0x6ad maddr=0x12345678 mode=0xffffffff \
+          hdr=512 v=1 type=0x2000000 align=0x10 end=0 ext=0x58891689
+mdcert: no magic @0x159f624
+```
+
+The `cert1` entry carries `maddr = 0x12345678` (the vendor's certificate
+sentinel) and `mode = 0xffffffff`.  Certificates are therefore **not loaded
+by address**; they are consumed by the secure loader (MASP/asfv2), which
+verifies the signed `md1rom` before the MD boot ROM jumps to it.  `img_type
+0x2000000` marks the cert section.  Reproducing the LK/MASP order requires
+porting the device-keyed secure-boot path; mainline has no such driver.
