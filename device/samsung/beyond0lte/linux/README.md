@@ -516,14 +516,19 @@ physical pages explicitly.  The DSIM config written by
 With those in place, a DECON-only takeover works: load with
 `keep_dsim=1`/`keep_panel=1`/`keep_decon=1`, flip `keep_decon` to 0
 via sysfs, and modeset from userspace (the test helper used a raw
-`SETCRTC` on card1).  TE keeps moving after the takeover and the
-test pattern displays, except for a stale strip at the bottom of
-the panel (the old U-Boot log): the first TE-triggered frame
-underruns on the DSIM (`CMD_STATUS` cause 4) and does not reach
-the bottom rows.  Fixing that prefill/underrun is the remaining
-display blocker, after which the fbdev console on the exynos fb
-can be revisited.  Note the `gkiw_log` marker window is overwritten
-by the bootloader log on reset; use pstore for post-mortem logs.
+`SETCRTC` on card1).  The HW trigger EN bit self-clears when a
+frame starts, so `decon_irq()` now re-arms it on frame-done;
+without that exactly one (partial) frame was sent.  With the
+re-arm, TE keeps moving after the takeover and the test pattern
+displays full-screen.  Booting with fbdev emulation on and loading
+the same way (no `keep_decon`) also works end to end: the fbdev
+initial modeset performs the DECON takeover and the kernel console
+comes up on the exynos fb.  A fully reinitialized DSIM/panel (no
+`keep_*` at all) still stays blank: after the panel reset+init
+sequence TE never resumes, so the init writes (TEON/display-on)
+apparently do not take effect as sent.  Note the `gkiw_log` marker
+window is overwritten by the bootloader log on reset; use pstore
+for post-mortem logs.
 
 The stock partitions were pulled from the phone to settle the wiring question:
 the stock base DT (`dtb` partition) has `decon_f_te_on` on `gpd0-0`
@@ -536,10 +541,11 @@ DDIC can be told to output TE.  Copies are kept in `.bootloader/`
 
 The working display is S-Boot's `simple-framebuffer` via simpledrm, now with
 the S6E3FA7 panel and the S2DOS05 rails described and registered.  The
-DECON-only takeover above now displays Linux-rendered frames (test
-pattern) with the DSIM/panel left in S-Boot state; the remaining work
-is the partial first frame (DSIM underrun at the bottom rows) and
-then enabling the fbdev console on the exynos fb.
+DECON-only takeover above displays Linux-rendered frames full-screen
+(test pattern, and the fbdev console with emulation on) with the
+DSIM/panel left in S-Boot state; making the fully reinitialized
+DSIM/panel path work (init writes taking effect after reset) is the
+remaining display item.
 
 ## USB ACM shell and watchdog leash
 
