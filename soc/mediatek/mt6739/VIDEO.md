@@ -353,6 +353,43 @@ Consequence: the mainline `mt6739-vdec` H.264 path (ported from MT6797)
 cannot be validated on this device.  The next hardware target must be
 HEVC; the H.264 code is kept for the sibling MT6797 port.
 
+### HEVC bring-up: the MT6739 HAL is not the MT6797 sequence
+
+`soc/mediatek/mt6739/vendor-trace/` was extended to call
+`H265_HAL_InitVDecHW` / `H265_HAL_InitH265BarrelShift` through the same
+prelinked `libvcodecdrv.so`.  The MT6739 H.265 reset is *not* the MT6797
+sequence:
+
+| register | MT6797 port | stock MT6739 H.265 |
+|---|---|---|
+| `MISC+0xc8` | `0xfeff` | `0xff` |
+| `MISC+0xcc` | `0x77e30182` | `0x77e30180` |
+| `MISC+0x178` | `0xfffffa60` | `0x60` |
+| `GCON+0x18` | `1` | not written |
+
+`MISC+0x178 = 0xfffffa60` powers the HEVC/VLD sub-blocks down; the port now
+uses the stock MT6739 values.  The rest of the fetch already matched:
+`HEVCVLD+0x84=1`, `VLD+0xec=0x10000000`, `b4/b8`, `b0=start`,
+`110=end&~0x3f`, `108=0x100/0`, `8c=0x100000`, wait `e8` bit0,
+`8c=0x800000`.  The HEVC run also selects the VCODEC mux (`GCON+0x20=2`,
+`+0x10=1`) itself now.
+
+The HEVC fetch still returns `e8=0x81030410` / `-110` with the domain on
+(`SPM 0x300=0x0d`, `SPM 0x180=0x300043cc`), `GCON=0x1111`, mux=2, physical
+address, and `mm_sel` forced to `syspll1_d4` (136.5 MHz) as a test.  So the
+blocker is below the HAL.  The stock library contains `"HEVC disabled by
+eFuse"` and `"1080p disabled by eFuse"`; an eFuse-disabled VDEC (or a
+TEE/EMI-MPU state) would explain a fetch that never starts for either
+codec.  A stock `logcat` with `mtk.omx.vdec.log=1` (`AVC meDecodeType`,
+`InitVideoDecodeHW`) or the eFuse bits would settle it.
+
+The vendor userspace headers (`vdec_drv_if_public.h`) confirm
+`VDEC_DRV_VIDEO_FORMAT_H264=0x100`, `H265=0x200`,
+`VDEC_DRV_DECODER_MTK_HARDWARE=0`, `_MTK_SOFTWARE=1`,
+`_GOOGLE_SOFTWARE=2` (the comments in the header are swapped), and the
+`VDEC_DRV_QUERY_TYPE_VIDEO_FORMAT` query.  The qemu capability query returns
+`eDecodeType=0` for both, but that is a capability, not the runtime path.
+
 ### Kernel init comparison: stock shim vs mainline
 
 | Area | Stock kernel | Mainline driver | Result |

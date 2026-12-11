@@ -4685,16 +4685,21 @@ index 000000000..340df5784
 +
 +static void mvdec_hevc_reset(struct mvdec_dev *vdev)
 +{
++	/*
++	 * H265_HAL_InitVDecHW from the stock MT6739 libvcodecdrv.so.  The
++	 * masks are MT6739-specific: MISC+0x178 is 0x60, not the MT6797
++	 * 0xfffffa60 (which powers the HEVC/VLD sub-blocks down), and
++	 * MISC+0xc8/0xcc are 0xff/0x77e30180.  Do not add GCON+0x18 here;
++	 * the vendor H265 reset does not touch it.
++	 */
 +	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0x101);
 +	mvdec_write(vdev, MVDEC_MISC + 0xf4, 0);
 +	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0x101);
-+	mvdec_write(vdev, MVDEC_MISC + 0xc8, 0xfeff);
-+	/* Sub-module clock gates, non-UFO output. */
-+	mvdec_write(vdev, MVDEC_MISC + 0xcc, 0x77e30182);
-+	mvdec_write(vdev, MVDEC_MISC + 0x178, 0xfffffa60);
++	mvdec_write(vdev, MVDEC_MISC + 0xc8, 0xff);
++	mvdec_write(vdev, MVDEC_MISC + 0xcc, 0x77e30180);
++	mvdec_write(vdev, MVDEC_MISC + 0x178, 0x60);
 +	mvdec_write(vdev, MVDEC_MISC + 0x84, 2);
 +	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0);
-+	mvdec_write(vdev, MVDEC_GCON + 0x18, 1);
 +	mvdec_write(vdev, MVDEC_MISC + 0xec, 1);
 +	mvdec_write(vdev, MVDEC_MISC + 0x04, 0x100);
 +}
@@ -4732,6 +4737,14 @@ index 000000000..340df5784
 +	mvdec_write(vdev, MVDEC_VLD + 0x8c, 0x100000);	/* initial fetch */
 +	ret = mvdec_poll(vdev, MVDEC_VLD + VLD_FETCH_STATUS, BIT(0), BIT(0),
 +			 50000);
++	dev_info(vdev->dev,
++		 "hevc fetch: vld f4=%08x e8=%08x c0=%08x b0=%08x 110=%08x ec=%08x ret=%d\n",
++		 readl(vdev->base + MVDEC_VLD + 0xf4),
++		 readl(vdev->base + MVDEC_VLD + VLD_FETCH_STATUS),
++		 readl(vdev->base + MVDEC_VLD + 0xc0),
++		 readl(vdev->base + MVDEC_VLD + 0xb0),
++		 readl(vdev->base + MVDEC_VLD + 0x110),
++		 readl(vdev->base + MVDEC_VLD + 0xec), ret);
 +	if (ret)
 +		return ret;
 +	mvdec_write(vdev, MVDEC_VLD + 0x8c, 0x800000);	/* load the shifter */
@@ -5026,6 +5039,20 @@ index 000000000..340df5784
 +	ret = mvdec_hevc_sram_wait(vdev);
 +	if (ret)
 +		goto out;
++	{
++		u32 sel = mvdec_read(vdev, MVDEC_GCON + 0x20);
++
++		if (sel == 0) {
++			mvdec_write(vdev, MVDEC_GCON + 0x20, 0x2);
++			ret = mvdec_poll(vdev, MVDEC_GCON + 0x20, 0x2, 0x2,
++					 10000);
++			if (ret)
++				goto out;
++		}
++		mvdec_write(vdev, MVDEC_GCON + 0x10, 1);
++		dev_info(vdev->dev, "hevc vcodec sel %08x -> %08x\n",
++			 sel, mvdec_read(vdev, MVDEC_GCON + 0x20));
++	}
 +	mvdec_hevc_reset(vdev);
 +	ret = mvdec_hevc_bitstream(p, lower_32_bits(src_pa), len);
 +	if (ret)
@@ -6671,8 +6698,8 @@ index 1a80c1537..efe99b0b6 100644
 +		.name = "mm",
 +		.sta_mask = BIT(3),
 +		.ctl_offs = 0x30C,
-+		.sram_pdn_bits = GENMASK(8, 8),
-+		.sram_pdn_ack_bits = GENMASK(12, 12),
++		.sram_pdn_bits = BIT(5),
++		.sram_pdn_ack_bits = BIT(6),
 +		.clk_id = {CLK_NONE},
 +		.bus_prot_mask = BIT(1),
 +	},
@@ -6680,9 +6707,14 @@ index 1a80c1537..efe99b0b6 100644
 +		.name = "ven",
 +		.sta_mask = BIT(7),
 +		.ctl_offs = 0x300,
-+		/* Same VDEC SRAM power controls as MT8167/MT6797. */
-+		.sram_pdn_bits = GENMASK(8, 8),
-+		.sram_pdn_ack_bits = GENMASK(12, 12),
++		/*
++		 * MT6739 uses the common SPM power layout (RST_B bit0, ISO
++		 * bit1, ON bit2, ON_2ND bit3, CLK_DIS bit4, SRAM_PDN bit5,
++		 * SRAM_PDN_ACK bit6), not the MT6797 8/12 SRAM bits.  The
++		 * vendor clk-mt6739-pg.c clears/waits exactly bit 5/6.
++		 */
++		.sram_pdn_bits = BIT(5),
++		.sram_pdn_ack_bits = BIT(6),
 +		.clk_id = {CLK_NONE},
 +	},
 +};
