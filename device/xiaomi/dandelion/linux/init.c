@@ -20,6 +20,7 @@
 #include <sys/types.h>
 #include <termios.h>
 #include <unistd.h>
+#include <stdlib.h>
 
 
 /* Minimal i2c-dev ABI (avoids pulling non-uapi headers). */
@@ -798,6 +799,167 @@ static void mdscan_to_tty(void)
 	close(fd);
 }
 
+static void mdconst_to_tty(void)
+{
+	static const unsigned int consts[] = {
+		0x10209000,	/* CCIF AP */
+		0x1020a000,	/* CCIF MD */
+		0x200f0000,	/* CLDMA AP */
+		0x200e0000,	/* CLDMA MD */
+		0x1020e300,	/* MD boot stats */
+		0x7274626e,	/* md-smem magic */
+		0x43434349,	/* AP feature pattern */
+		0x5555ffff,	/* MD_INIT_CHK_ID */
+		0x54430007,	/* HS1 stage */
+		0x53320000,	/* boot trace */
+		0x8e000000,	/* md-ram AP view */
+		0x40000000,	/* md-ram MD view */
+	};
+	static unsigned char buf[256 * 1024];
+	const char *path = "/dev/mmcblk0p22";
+	unsigned long long off = 0, limit = 0x6400000ull;
+	int fd, cnt[sizeof(consts) / sizeof(consts[0])] = { 0 };
+	ssize_t n;
+	size_t i, j;
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		tty_printf("%s: %d\r\n", path, errno);
+		return;
+	}
+	while (off < limit && (n = pread(fd, buf, sizeof(buf), off)) > 0) {
+		for (i = 0; i + 4 <= (size_t)n; i += 4) {
+			unsigned int w;
+
+			memcpy(&w, buf + i, 4);
+			for (j = 0; j < sizeof(consts) / sizeof(consts[0]); j++) {
+				if (w == consts[j] && cnt[j] < 6) {
+					tty_printf("const %#x @%#llx\r\n",
+						   consts[j], off + i);
+					cnt[j]++;
+				}
+			}
+		}
+		off += n;
+	}
+	tty_puts("mdconst done\r\n");
+	close(fd);
+}
+
+static void mdstrings_to_tty(void)
+{
+	static unsigned char buf[65536];
+	const char *path = "/dev/mmcblk0p22";
+	char str[160];
+	unsigned long long off = 0;
+	ssize_t n;
+	size_t i;
+	int slen = 0, fd, printed = 0;
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		tty_printf("%s: %d\r\n", path, errno);
+		return;
+	}
+	while ((n = pread(fd, buf, sizeof(buf), off)) > 0) {
+		for (i = 0; i < (size_t)n; i++) {
+			unsigned char c = buf[i];
+
+			if (c >= 0x20 && c < 0x7f) {
+				if (slen < (int)sizeof(str) - 1)
+					str[slen++] = c;
+			} else {
+				if (slen >= 6) {
+					str[slen] = '\0';
+					tty_printf("%#llx: %s\r\n",
+						   off + i - slen, str);
+					if (++printed >= 6000)
+						break;
+				}
+				slen = 0;
+			}
+		}
+		if (printed >= 6000)
+			break;
+		off += n;
+	}
+	tty_printf("mdstrings done: %d\r\n", printed);
+	close(fd);
+}
+
+static const char b64tab[] =
+	"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static void mddump_to_tty(const char *args)
+{
+	const char *path = "/dev/mmcblk0p22";
+	static unsigned char buf[4095];	/* multiple of 3 */
+	char line[88];
+	unsigned long long off, len;
+	char *end;
+	int fd, n, li = 0, i;
+
+	off = strtoull(args, &end, 16);
+	if (end == args) {
+		tty_puts("usage: mddump <hex_off> <hex_len>\r\n");
+		return;
+	}
+	while (*end == ' ')
+		end++;
+	len = strtoull(end, NULL, 16);
+	if (!len) {
+		tty_puts("mddump: zero length\r\n");
+		return;
+	}
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		tty_printf("%s: %d\r\n", path, errno);
+		return;
+	}
+	while (len) {
+		size_t want = len < sizeof(buf) ? (size_t)len : sizeof(buf);
+
+		n = pread(fd, buf, want, off);
+		if (n <= 0)
+			break;
+		for (i = 0; i + 2 < n; i += 3) {
+			unsigned int v = ((unsigned int)buf[i] << 16) |
+					 ((unsigned int)buf[i + 1] << 8) |
+					 buf[i + 2];
+
+			line[li++] = b64tab[(v >> 18) & 63];
+			line[li++] = b64tab[(v >> 12) & 63];
+			line[li++] = b64tab[(v >> 6) & 63];
+			line[li++] = b64tab[v & 63];
+			if (li >= 76) {
+				line[li++] = '\n';
+				line[li] = '\0';
+				tty_puts(line);
+				li = 0;
+			}
+		}
+		if (i < n) {
+			unsigned int v = (unsigned int)buf[i] << 16;
+
+			if (i + 1 < n)
+				v |= (unsigned int)buf[i + 1] << 8;
+			line[li++] = b64tab[(v >> 18) & 63];
+			line[li++] = b64tab[(v >> 12) & 63];
+			line[li++] = (i + 1 < n) ? b64tab[(v >> 6) & 63] : '=';
+			line[li++] = '=';
+		}
+		off += n;
+		len -= n;
+	}
+	if (li) {
+		line[li++] = '\n';
+		line[li] = '\0';
+		tty_puts(line);
+	}
+	tty_puts("MDDUMP-END\r\n");
+	close(fd);
+}
+
 static void write_file(const char *path, const char *val)
 {
 	int fd = open(path, O_WRONLY);
@@ -1211,6 +1373,12 @@ static void handle(const char *line)
 		mdcert_to_tty();
 	} else if (!strcmp(line, "mdscan")) {
 		mdscan_to_tty();
+	} else if (!strcmp(line, "mdstrings")) {
+		mdstrings_to_tty();
+	} else if (!strcmp(line, "mdconst")) {
+		mdconst_to_tty();
+	} else if (!strncmp(line, "mddump ", 7)) {
+		mddump_to_tty(line + 7);
 	} else if (!strcmp(line, "mdbin")) {
 		mdbin_to_tty();
 	} else if (!strcmp(line, "mdk")) {
