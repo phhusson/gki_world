@@ -157,24 +157,36 @@ recovery path.
   (`mdee_dumper_v3.c` `md_HS1_Fail_dump()` for MD_GENERATION < 6295).  In
   other words the MD boot ROM is alive and waiting for the **AP-side
   handshake**; it is not an image/auth failure.
-- The AP must therefore implement the CCCI boot handshake: request CCIF IRQ
-  148, reset/clear CCIF, exchange the `md_query_ap_feature` /
-  `ap_query_md_feature` runtime data (SRAM channel 15, `MD_INIT_CHK_ID
-  0x5555FFFF`) and drive the FSM through HS1/HS2 before the MD leaves the
-  boot ROM.
+- CCIF experiments:
+  - with MD1 off, the AP can read **and write** the CCIF SRAM at
+    `0x10209000+0x100` (verified with a `0xdeadbeef` pattern);
+  - the vendor-order handshake (magic `0x7274626E`, MD-view smem
+    `0x40000800`, size `0x2800` at SRAM tail `0x2f4..0x2fc`) lands when
+    written **before** power-on;
+  - after the MD1 MTCMOS power-on, the AP's CCIF view reads 0 (the MD owns
+    the SRAM / it is cleared), so userspace cannot drive the handshake.
+- The AP must therefore implement the CCCI boot handshake in a kernel
+  driver: request CCIF IRQ 148, publish the magic before power-on, exchange
+  the `md_query_ap_feature` / `ap_query_md_feature` runtime data (SRAM
+  channel 15, `MD_INIT_CHK_ID 0x5555FFFF`) and drive the FSM through
+  HS1/HS2.
 
 ## Immediate next steps
 
 1. Write a minimal in-kernel CCCI boot driver: map AP/MD CCIF
-   (0x10209000/0x1020a000), request IRQ 148, enable the CCIF/CLDMA gates,
-   clear the SRAM, publish the magic + MD-view smem address
-   (`0x40000800`/`0x2800`) and handle `RCHNUM`/`ACK`.
-2. Implement the runtime-data exchange and HS1/HS2 state machine.
+   (0x10209000/0x1020a000) and SPM/INFRA, request IRQ 148, enable the
+   CCIF/CLDMA gates, clear the SRAM, publish the magic + MD-view smem
+   address (`0x40000800`/`0x2800`) **before** powering MD1, then power on
+   and handle `RCHNUM`/`ACK`.
+2. Implement the runtime-data exchange and HS1/HS2 state machine (the MD
+   sends a control packet with `data[1]=MD_INIT_START_BOOT` and
+   `reserved=MD_INIT_CHK_ID`).
 3. Then port the CCCI port layer (net + RPC/AT) and issue `AT+COPS=?`.
 
-Note: writing `md-smem`/the MD-side CCIF bank from `/dev/mem` faults
-(SIGBUS kills init), so the remaining work must live in a kernel driver that
-maps these regions with `memremap`/`ioremap`.
+Note: `/dev/mem` cannot drive this reliably (the MD1 power-on changes the
+CCIF access and writes to `md-smem`/the MD CCIF bank SIGBUS), so the
+remaining work must live in a kernel driver that maps these regions with
+`memremap`/`ioremap` and owns IRQ 148.
 
 ## Decision points for the owner
 
