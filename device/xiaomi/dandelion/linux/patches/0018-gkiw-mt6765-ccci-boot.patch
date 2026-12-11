@@ -1,34 +1,9 @@
-diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
-index d7293977f..6fd69c653 100644
---- a/drivers/soc/mediatek/Kconfig
-+++ b/drivers/soc/mediatek/Kconfig
-@@ -90,3 +90,11 @@ config MTK_SOCINFO
- 	  manufacturer name, marketing name and soc name.
- 
- endmenu
-+
-+config MTK_MT6765_CCCI
-+	tristate "MediaTek MT6765 CCCI boot support"
-+	depends on ARCH_MEDIATEK || COMPILE_TEST
-+	help
-+	  Minimal CCCI boot scaffolding for the MT6765 integrated modem:
-+	  powers MD1, publishes the CCIF handshake, loads the firmware and
-+	  services the CCIF interrupt for the HS1/HS2 handshake.
-diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
-index 0665573e3..325c4a54b 100644
---- a/drivers/soc/mediatek/Makefile
-+++ b/drivers/soc/mediatek/Makefile
-@@ -9,3 +9,4 @@ obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o
- obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
- obj-$(CONFIG_MTK_SVS) += mtk-svs.o
- obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
-+obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..05bbfc946
+index 000000000..1e37e396a
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,1476 @@
+@@ -0,0 +1,1869 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -197,10 +172,24 @@ index 000000000..05bbfc946
 +	bool cldma_started;
 +	void __iomem *smem;
 +	void __iomem *mdram;
++	void __iomem *ap_wdt;
 +	int irq;
 +	unsigned int irq_count;
 +	bool booted;
 +};
++
++/*
++ * Pet the AP TOPRGU watchdog that the 2ndstage armed before jumping to
++ * Linux.  The initramfs init pets it from its console loop, but it is
++ * blocked in the mdk sysfs write for the whole HS1/HS2 wait below (which
++ * the vendor allows 30 s for, longer than the 16 s hardware window), so
++ * the wait loops pet it themselves while they are making progress.
++ */
++static void ccci_pet_ap_wdt(struct mtk_ccci *c)
++{
++	if (c->ap_wdt)
++		writel(0x1971, c->ap_wdt + 0x08);
++}
 +
 +static inline u32 rd(struct mtk_ccci *c, void __iomem *base, u32 off)
 +{
@@ -421,12 +410,48 @@ index 000000000..05bbfc946
 +}
 +
 +/* CCIF ring layout: CCISM_MCU at 0x28000, CCISM_MCU_EXP at 0xdc400. */
++static const u32 ccci_rxq_sz[8] = { 80 * 1024, 80 * 1024, 40 * 1024, 80 * 1024,
++				    20 * 1024, 20 * 1024, 64 * 1024, 0 };
++static const u32 ccci_txq_sz[8] = { 128 * 1024, 40 * 1024, 8 * 1024, 40 * 1024,
++				    20 * 1024, 20 * 1024, 64 * 1024, 0 };
++
++static void ccci_dump_ascii(struct mtk_ccci *c, u32 off, u32 len, const char *tag);
++
++static u32 ccci_ring_base(int q)
++{
++	u32 off = 0x28000;
++	int i;
++
++	for (i = 0; i < q; i++)
++		off += 40 + ccci_rxq_sz[i] + ccci_txq_sz[i];
++	return off;
++}
++
++static void ccci_dump_ring(struct mtk_ccci *c, int q)
++{
++	u32 b = ccci_ring_base(q);
++	u32 rxr = rd(c, c->smem, b + 8);
++	u32 rxw = rd(c, c->smem, b + 12);
++	int i;
++
++	dev_info(c->dev,
++		 "ring%d base=%#x rx r/w/len=%#x/%#x/%#x tx r/w/len=%#x/%#x/%#x\n",
++		 q, b, rxr, rxw, rd(c, c->smem, b + 16),
++		 rd(c, c->smem, b + 20), rd(c, c->smem, b + 24),
++		 rd(c, c->smem, b + 28));
++	if (rxr == rxw)
++		return;
++	dev_info(c->dev, "ring%d rx head:", q);
++	for (i = 0; i < 16; i++)
++		pr_cont(" %08x", rd(c, c->smem, b + 32 + i * 4));
++	pr_cont("\n");
++	ccci_dump_ascii(c, b + 32, 0x100, "ringrx");
++}
++
 +static void ccci_ring_init(struct mtk_ccci *c)
 +{
-+	static const u32 rxq[8] = { 80 * 1024, 80 * 1024, 40 * 1024, 80 * 1024,
-+				    20 * 1024, 20 * 1024, 64 * 1024, 0 };
-+	static const u32 txq[8] = { 128 * 1024, 40 * 1024, 8 * 1024, 40 * 1024,
-+				    20 * 1024, 20 * 1024, 64 * 1024, 0 };
++	const u32 *rxq = ccci_rxq_sz;
++	const u32 *txq = ccci_txq_sz;
 +	static const u32 rxe[8] = { 12 * 1024, 32 * 1024, 8 * 1024, 0,
 +				    0, 0, 8 * 1024, 0 };
 +	static const u32 txe[8] = { 12 * 1024, 32 * 1024, 8 * 1024, 0,
@@ -941,6 +966,320 @@ index 000000000..05bbfc946
 +	}
 +}
 +
++/*
++ * Ring-1 RPC responder (bringup subset).
++ *
++ * After HS1 the MD sends an RPC request on CCIF ring queue 1 and blocks
++ * waiting for the AP reply before it sends HS2 on ring 0.  The first such
++ * request is IPC_RPC_GET_EINT_ATTR_OP (0x4005) for
++ * "MD1_SIM1_HOT_PLUG_EINT": the MD cannot initialise its SIM hot-plug EINT
++ * without the AP's DT values.  Reply format mirrors the vendor
++ * rpc_msg_handler(): op_id | 0xFFFF0000, channel = CCCI_RPC_TX (33),
++ * parameters as {u32 len, data padded to 4 bytes} entries.
++ */
++#define CCCI_RPC_TX_CH		33
++#define RPC_OP_GET_EINT_ATTR	0x4005
++#define RPC_RESP_FLAG		0xFFFF0000u
++#define CCCI_PKG_HDR_MAGIC	0xaabbaabbu
++#define CCCI_PKG_FTR_MAGIC	0xccddeeFFu
++
++static void ccci_rb_read(struct mtk_ccci *c, u32 buf, u32 rb_len, u32 pos,
++			 void *dst, u32 len)
++{
++	u8 *d = dst;
++	u32 i;
++
++	for (i = 0; i < len; i++)
++		d[i] = readb(c->smem + buf + ((pos + i) % rb_len));
++}
++
++static void ccci_rb_write(struct mtk_ccci *c, u32 buf, u32 rb_len, u32 pos,
++			  const void *src, u32 len)
++{
++	const u8 *s = src;
++	u32 i;
++
++	for (i = 0; i < len; i++)
++		writeb(s[i], c->smem + buf + ((pos + i) % rb_len));
++}
++
++static void ccci_ring1_send(struct mtk_ccci *c, const u8 *pkt, u32 pkt_len)
++{
++	u32 b = ccci_ring_base(1);
++	u32 txbuf = b + 32 + rd(c, c->smem, b + 16);
++	u32 txlen = rd(c, c->smem, b + 28);
++	u32 w = rd(c, c->smem, b + 24);
++	u32 hdr[2] = { CCCI_PKG_HDR_MAGIC, pkt_len };
++	u32 ftr[2] = { CCCI_PKG_FTR_MAGIC, CCCI_PKG_FTR_MAGIC };
++	u32 aligned = (pkt_len + 7) & ~7u;
++	u8 zero[8] = { 0 };
++
++	ccci_rb_write(c, txbuf, txlen, w, hdr, sizeof(hdr));
++	ccci_rb_write(c, txbuf, txlen, w + 8, pkt, pkt_len);
++	if (aligned > pkt_len)
++		ccci_rb_write(c, txbuf, txlen, w + 8 + pkt_len, zero,
++			      aligned - pkt_len);
++	ccci_rb_write(c, txbuf, txlen, w + 8 + aligned, ftr, sizeof(ftr));
++	wmb();
++	wr(c, c->smem, b + 24, (w + 8 + aligned + 8) % txlen);
++	if (!(rd(c, c->ccif_ap, CCIF_BUSY) & BIT(1))) {
++		wr(c, c->ccif_ap, CCIF_BUSY, BIT(1));
++		wr(c, c->ccif_ap, CCIF_TCHNUM, 1);
++	}
++}
++
++/* Vendor get_eint_attr() values: ERR_QUERY_TYPE=-12, ERR_QUERY_STRING=-11. */
++static int ccci_eint_attr(struct mtk_ccci *c, const char *name, u32 type,
++			  u32 *out)
++{
++	static const char *const names[] = {
++		"MD1_SIM1_HOT_PLUG_EINT",
++		"MD1_SIM2_HOT_PLUG_EINT",
++	};
++	static const char *const compats[] = {
++		"mediatek,md1_sim1_hot_plug_eint-eint",
++		"mediatek,md1_sim2_hot_plug_eint-eint",
++	};
++	struct device_node *node;
++	u32 v, trig;
++	int i, ret;
++
++	if (type >= 7)
++		return -12;
++	for (i = 0; i < 2; i++) {
++		if (!strcmp(name, names[i]))
++			break;
++	}
++	if (i == 2)
++		return -11;
++	node = of_find_compatible_node(NULL, NULL, compats[i]);
++	if (!node)
++		return -11;
++
++	ret = -11;
++	switch (type) {
++	case 0:	/* NUMBER: interrupts[0] */
++		if (!of_property_read_u32_index(node, "interrupts", 0, &v)) {
++			*out = v;
++			ret = 0;
++		}
++		break;
++	case 1:	/* DEBOUNCETIME: debounce[1] usec -> ms */
++		if (!of_property_read_u32_index(node, "debounce", 1, &v)) {
++			*out = v / 1000;
++			ret = 0;
++		}
++		break;
++	case 2:	/* POLARITY / 3: SENSITIVITY, from interrupts[1] */
++	case 3:
++		if (!of_property_read_u32_index(node, "interrupts", 1,
++						&trig))
++			break;
++		switch (trig) {
++		case 1:	/* EDGE_RISING */
++		case 2:	/* LEVEL_LOW */
++		case 4:	/* LEVEL_HIGH */
++		case 8:	/* EDGE_FALLING */
++			*out = (type == 2) ? ((trig & 0x5) ? 1 : 0)
++					   : ((trig & 0x3) ? 1 : 0);
++			ret = 0;
++			break;
++		default:
++			ret = -11;
++			break;
++		}
++		break;
++	case 4:	/* SOCKETTYPE */
++		if (!of_property_read_u32_index(node, "sockettype", 1, &v)) {
++			*out = v;
++			ret = 0;
++		}
++		break;
++	case 5:	/* DEDICATEDEN */
++		if (!of_property_read_u32_index(node, "dedicated", 1, &v)) {
++			*out = v;
++			ret = 0;
++		}
++		break;
++	case 6:	/* SRCPIN */
++		if (!of_property_read_u32_index(node, "src_pin", 1, &v)) {
++			*out = v;
++			ret = 0;
++		}
++		break;
++	}
++	of_node_put(node);
++	return ret;
++}
++
++static void ccci_handle_ring1(struct mtk_ccci *c)
++{
++	static u8 pkt[2048];
++	static u8 reply[2048];
++	u32 b = ccci_ring_base(1);
++	u32 rxbuf = b + 32;
++	u32 rxlen = rd(c, c->smem, b + 16);
++	u32 rxr = rd(c, c->smem, b + 8);
++	u32 rxw = rd(c, c->smem, b + 12);
++	u32 avail, phdr[2], data_len, aligned, off;
++	u32 op_id, para_num, i;
++	u32 plens[6];
++	const u8 *pdatas[6];
++	u32 rvals[2];
++	u32 rpara;
++	char name[64];
++
++	if (!rxlen)
++		return;
++	avail = (rxw >= rxr) ? rxw - rxr : rxlen - (rxr - rxw);
++	if (avail < 8 + 16 + 8)
++		return;
++	ccci_rb_read(c, rxbuf, rxlen, rxr, phdr, sizeof(phdr));
++	if (phdr[0] != CCCI_PKG_HDR_MAGIC) {
++		dev_warn(c->dev, "ring1 bad pkg magic %#x, dropping %u bytes\n",
++			 phdr[0], avail);
++		wr(c, c->smem, b + 8, rxw);
++		return;
++	}
++	data_len = phdr[1];
++	aligned = (data_len + 7) & ~7u;
++	if (data_len < 24 || data_len > sizeof(pkt) ||
++	    8 + aligned + 8 > avail) {
++		dev_info(c->dev, "ring1 incomplete pkg len=%u avail=%u\n",
++			 data_len, avail);
++		return;
++	}
++	ccci_rb_read(c, rxbuf, rxlen, rxr + 8, pkt, data_len);
++	wr(c, c->smem, b + 8, (rxr + 8 + aligned + 8) % rxlen);
++
++	op_id = get_unaligned_le32(pkt + 16);
++	para_num = get_unaligned_le32(pkt + 20);
++	dev_info(c->dev,
++		 "ring1 RPC op=%#x para=%u ch=%#x data0=%#x data1=%#x res=%#x\n",
++		 op_id, para_num, get_unaligned_le32(pkt + 8),
++		 get_unaligned_le32(pkt + 0), get_unaligned_le32(pkt + 4),
++		 get_unaligned_le32(pkt + 12));
++	if (para_num > 6)
++		para_num = 6;
++	off = 24;
++	for (i = 0; i < para_num; i++) {
++		if (off + 4 > data_len)
++			break;
++		plens[i] = get_unaligned_le32(pkt + off);
++		pdatas[i] = pkt + off + 4;
++		off += 4 + ((plens[i] + 3) & ~3u);
++	}
++	para_num = i;
++
++	rpara = 0;
++	if (op_id == RPC_OP_GET_EINT_ATTR) {
++		u32 type, val = 0;
++		int ret;
++
++		if (para_num < 3 || plens[2] < 4) {
++			rvals[0] = (u32)-2;	/* FS_PARAM_ERROR */
++			rvals[1] = (u32)-2;
++			rpara = 2;
++		} else {
++			u32 nlen = plens[0] < sizeof(name) - 1 ?
++				   plens[0] : sizeof(name) - 1;
++
++			memcpy(name, pdatas[0], nlen);
++			name[nlen] = '\0';
++			type = get_unaligned_le32(pdatas[2]);
++			ret = ccci_eint_attr(c, name, type, &val);
++			dev_info(c->dev,
++				 "EINT_ATTR name=%s type=%u ret=%d val=%u\n",
++				 name, type, ret, val);
++			if (ret) {
++				rvals[0] = (u32)ret;
++				rvals[1] = (u32)ret;
++			} else {
++				rvals[0] = 0;
++				rvals[1] = val;
++			}
++			rpara = 2;
++		}
++	} else {
++		dev_info(c->dev, "ring1 RPC op %#x not implemented, FS_NO_OP\n",
++			 op_id);
++		rvals[0] = (u32)-1;	/* FS_NO_OP */
++		rpara = 1;
++	}
++
++	memset(reply, 0, sizeof(reply));
++	put_unaligned_le32(get_unaligned_le32(pkt + 0), reply + 0);
++	put_unaligned_le32(CCCI_RPC_TX_CH, reply + 8);
++	put_unaligned_le32(get_unaligned_le32(pkt + 12), reply + 12);
++	put_unaligned_le32(op_id | RPC_RESP_FLAG, reply + 16);
++	put_unaligned_le32(rpara, reply + 20);
++	off = 24;
++	for (i = 0; i < rpara; i++) {
++		put_unaligned_le32(4, reply + off);
++		put_unaligned_le32(rvals[i], reply + off + 4);
++		off += 8;
++	}
++	put_unaligned_le32(off, reply + 4);
++	ccci_ring1_send(c, reply, off);
++	dev_info(c->dev, "ring1 RPC reply op=%#x para=%u len=%u\n",
++		 op_id | RPC_RESP_FLAG, rpara, off);
++}
++
++/* Dump and consume one packet from ring q (protocol not yet handled). */
++static void ccci_dump_packet(struct mtk_ccci *c, int q)
++{
++	static u8 pkt[2048];
++	u32 b = ccci_ring_base(q);
++	u32 rxbuf = b + 32;
++	u32 rxlen = rd(c, c->smem, b + 16);
++	u32 rxr = rd(c, c->smem, b + 8);
++	u32 rxw = rd(c, c->smem, b + 12);
++	u32 avail, phdr[2], data_len, aligned, i, shown;
++
++	if (!rxlen)
++		return;
++	avail = (rxw >= rxr) ? rxw - rxr : rxlen - (rxr - rxw);
++	if (avail < 8 + 16 + 8)
++		return;
++	ccci_rb_read(c, rxbuf, rxlen, rxr, phdr, sizeof(phdr));
++	if (phdr[0] != CCCI_PKG_HDR_MAGIC) {
++		dev_warn(c->dev, "ring%d bad pkg magic %#x, dropping %u\n",
++			 q, phdr[0], avail);
++		wr(c, c->smem, b + 8, rxw);
++		return;
++	}
++	data_len = phdr[1];
++	aligned = (data_len + 7) & ~7u;
++	if (data_len > sizeof(pkt) || 8 + aligned + 8 > avail) {
++		dev_info(c->dev, "ring%d incomplete pkg len=%u avail=%u\n",
++			 q, data_len, avail);
++		return;
++	}
++	ccci_rb_read(c, rxbuf, rxlen, rxr + 8, pkt, data_len);
++	wr(c, c->smem, b + 8, (rxr + 8 + aligned + 8) % rxlen);
++	dev_info(c->dev, "ring%d packet len=%u words:", q, data_len);
++	shown = data_len < 64 ? data_len : 64;
++	for (i = 0; i + 4 <= shown; i += 4)
++		pr_cont(" %08x", get_unaligned_le32(pkt + i));
++	pr_cont("\n");
++	{
++		u32 a;
++
++		dev_info(c->dev, "ring%d ascii:", q);
++		for (a = 0; a + 4 <= shown; a += 4) {
++			u32 v = get_unaligned_le32(pkt + a);
++			int k;
++
++			for (k = 0; k < 4; k++) {
++				u8 ch = (v >> (k * 8)) & 0xff;
++
++				pr_cont("%c", ch >= 32 && ch < 127 ? ch : '.');
++			}
++		}
++		pr_cont("\n");
++	}
++}
++
 +static void ccci_wait_hs1(struct mtk_ccci *c)
 +{
 +	u32 rch = 0, d1 = 0, res = 0, feat = 0, head = 0, tail = 0;
@@ -948,6 +1287,7 @@ index 000000000..05bbfc946
 +	int i;
 +
 +	for (i = 0; i < 400; i++) {
++		ccci_pet_ap_wdt(c);
 +		rch = rd(c, c->ccif_ap, CCIF_RCHNUM);
 +		d1 = rd(c, c->ccif_ap, CCIF_CHDATA + 0x4);
 +		res = rd(c, c->ccif_ap, CCIF_CHDATA + 0xc);
@@ -1031,9 +1371,14 @@ index 000000000..05bbfc946
 +		int allq_seen = 0;
 +		u32 last = 0xffffffffu;
 +
-+		for (i = 0; i < 700; i++) {
++		/* The vendor FSM allows 30 s for HS1+HS2; the MD sends
++		 * other notifications (e.g. SIM hot-plug IPC on ring 1)
++		 * well before the ring-0 HS2 control packet.
++		 */
++		for (i = 0; i < 5000; i++) {
 +			u32 rxw0;
 +
++			ccci_pet_ap_wdt(c);
 +			rch = rd(c, c->ccif_ap, CCIF_RCHNUM);
 +			if (rch != last) {
 +				dev_info(c->dev,
@@ -1094,6 +1439,23 @@ index 000000000..05bbfc946
 +					 rd(c, c->stats, 0x300));
 +			}
 +
++			{
++				int q;
++
++				for (q = 1; q < 8; q++) {
++					u32 bq = ccci_ring_base(q);
++
++					if (!rd(c, c->smem, bq + 16))
++						continue;
++					if (rd(c, c->smem, bq + 12) ==
++					    rd(c, c->smem, bq + 8))
++						continue;
++					if (q == 1)
++						ccci_handle_ring1(c);
++					else
++						ccci_dump_packet(c, q);
++				}
++			}
 +			rxw0 = rd(c, c->smem, 0x2800c);
 +			if (rxw0) {
 +				dev_info(c->dev,
@@ -1113,12 +1475,17 @@ index 000000000..05bbfc946
 +		res = rd(c, c->ccif_ap, CCIF_CHDATA + 0xc);
 +		dev_info(c->dev,
 +			 "HS2 %s after %d ms: cldma=%d irq=%u rch=%#x data1=%#x res=%#x\n",
-+			 (cld || i < 700) ? "seen" : "TIMEOUT", i * 5, cld,
++			 (cld || i < 5000) ? "seen" : "TIMEOUT", i * 5, cld,
 +			 c->irq_count, rch, d1, res);
-+		if (i < 700)
++		if (i < 5000)
 +			wr(c, c->ccif_ap, CCIF_ACK, rch & 0xffffu);
 +	}
 +	ccci_cldma_dump(c);
++	ccci_dump_ring(c, 0);
++	ccci_dump_ring(c, 1);
++	ccci_dump_ring(c, 2);
++	ccci_dump_ring(c, 3);
++	ccci_dump_ring(c, 4);
 +	dev_info(c->dev,
 +		 "hs2 stats %#x/%#x ring0 rx=%#x/%#x tx=%#x/%#x rch=%#x\n",
 +		 rd(c, c->stats, 0x300), rd(c, c->stats, 0x304),
@@ -1467,6 +1834,7 @@ index 000000000..05bbfc946
 +	c->stats = devm_ioremap(&pdev->dev, STATS_BASE, 0x1000);
 +	c->cldma_ao = devm_ioremap(&pdev->dev, CLDMA_AO_BASE, 0x1000);
 +	c->cldma_pdn = devm_ioremap(&pdev->dev, CLDMA_PDN_BASE, 0x1000);
++	c->ap_wdt = devm_ioremap(&pdev->dev, 0x10007000, 0x1000);
 +	c->smem = devm_ioremap(&pdev->dev, 0x78000000, CCCI_SMEM_SIZE);
 +	c->mdram = devm_ioremap(&pdev->dev, MDRAM_BASE, MDRAM_SIZE);
 +	if (!c->spm || !c->infra || !c->ccif_ap || !c->ccif_md ||

@@ -1,0 +1,84 @@
+diff --git a/drivers/usb/musb-new/mt6765.c b/drivers/usb/musb-new/mt6765.c
+--- a/drivers/usb/musb-new/mt6765.c
++++ b/drivers/usb/musb-new/mt6765.c
+@@ -26,6 +26,10 @@
+ #include "musb_uboot.h"
+ 
+ extern void gkiw_usb_stage(int stage);
++
++/* Bumped by mt6765_musb_interrupt() on any USB interrupt activity.
++ * The board fastboot poll pets the watchdog only when this moves. */
++unsigned long gkiw_usb_activity;
+ 
+ struct mt6765_musb_glue {
+ 	struct musb_host_data mdata;
+@@ -146,6 +150,8 @@
+ 	if (musb->int_rx)
+ 		musb_writew(musb->mregs, MUSB_INTRRX, musb->int_rx);
+ 
++	if (musb->int_usb || musb->int_tx || musb->int_rx)
++		gkiw_usb_activity++;
+ 	if (musb->int_usb || musb->int_tx || musb->int_rx)
+ 		retval = musb_interrupt(musb);
+ 
+diff --git a/board/mediatek/mt6765/board.c b/board/mediatek/mt6765/board.c
+--- a/board/mediatek/mt6765/board.c
++++ b/board/mediatek/mt6765/board.c
+@@ -192,9 +192,10 @@
+ }
+ 
+ /*
+- * Once the fastboot gadget is up, the watchdog has done its job for the
+- * early-boot failure case.  Stop it so the host can wait at the fastboot
+- * prompt; fastboot_preboot() re-arms it before booting Linux.
++ * Explicitly stop the DM watchdog.  The fastboot loop deliberately does not
++ * call this anymore: it pets the TOPRGU only on new USB activity (see
++ * gkiw_fastboot_poll() below), so a wedged gadget still resets to LK
++ * fastboot instead of hanging with the watchdog stopped.
+  */
+ static void __maybe_unused mt6765_wdt_stop_early(void)
+ {
+@@ -202,6 +203,43 @@
+ 
+ 	if (!uclass_get_device(UCLASS_WDT, 0, &dev))
+ 		wdt_stop(dev);
++}
++
++/* Incremented by the MT6765 MUSB interrupt handler on any USB activity. */
++extern unsigned long gkiw_usb_activity;
++
++static unsigned long gkiw_activity_seen;
++
++static void mt6765_wdt_pet(void)
++{
++	void __iomem *wdt = (void __iomem *)MTK_WDT_BASE;
++
++	writel(WDT_RESTART_KEY, wdt + MTK_WDT_RESTART);
++}
++
++/*
++ * Called on every fastboot USB poll (the loop in fb_usb.c).  Pet the
++ * watchdog only when the MUSB handler saw new interrupt activity since the
++ * last poll: a progressing download keeps the board alive indefinitely,
++ * while a stalled transfer, a vanished host or a wedged gadget lets the
++ * TOPRGU expire and reset into LK fastboot.
++ */
++void gkiw_fastboot_poll(void)
++{
++	unsigned long activity = gkiw_usb_activity;
++
++	if (activity != gkiw_activity_seen) {
++		gkiw_activity_seen = activity;
++		mt6765_wdt_pet();
++	}
++}
++
++/* Host-petted watchdog (fastboot getvar gkiw-pet). */
++int gkiw_board_pet(void)
++{
++	mt6765_wdt_pet();
++	gkiw_activity_seen = gkiw_usb_activity;
++	return 0;
+ }
+ 
+ #if CONFIG_IS_ENABLED(GKIW_BRINGUP_BEACONS)

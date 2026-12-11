@@ -1421,6 +1421,35 @@ static void handle(const char *line)
 	}
 }
 
+/*
+ * The 2ndstage arms the TOPRGU watchdog (16 s max) before jumping to Linux
+ * and nothing in the kernel pets it (CONFIG_MEDIATEK_WATCHDOG is unset), so
+ * without this the board resets to LK fastboot ~16 s after preboot, in the
+ * middle of a long mdk/dmesg capture.  Pet it from the console loop: while
+ * init is alive and dispatching commands the watchdog is fed, and a hung
+ * kernel/init still resets as intended.
+ */
+static volatile unsigned int *ap_wdt_restart;
+
+static void ap_wdt_init(void)
+{
+	int fd = open("/dev/mem", O_RDWR);
+	void *p;
+
+	if (fd < 0)
+		return;
+	p = mmap(NULL, 0x1000, PROT_WRITE, MAP_SHARED, fd, 0x10007000);
+	close(fd);
+	if (p != MAP_FAILED)
+		ap_wdt_restart = (volatile unsigned int *)((char *)p + 0x08);
+}
+
+static void ap_wdt_pet(void)
+{
+	if (ap_wdt_restart)
+		*ap_wdt_restart = 0x1971;	/* WDT_RESTART key */
+}
+
 static void console_loop(void)
 {
 	char line[128];
@@ -1431,6 +1460,7 @@ static void console_loop(void)
 		ssize_t n = read(tty, &c, 1);
 
 		if (n < 0) {
+			ap_wdt_pet();
 			usleep(100000);
 			continue;
 		}
@@ -1440,7 +1470,9 @@ static void console_loop(void)
 			continue;
 		if (c == '\n') {
 			line[len] = '\0';
+			ap_wdt_pet();
 			handle(line);
+			ap_wdt_pet();
 			len = 0;
 			tty_puts("gkiw> ");
 			continue;
@@ -1467,6 +1499,8 @@ int main(void)
 	mount("debugfs", "/sys/kernel/debug", "debugfs", 0, NULL);
 
 	kmsg = open("/dev/kmsg", O_WRONLY);
+	ap_wdt_init();
+	ap_wdt_pet();
 
 	/* The gadget binds during device init; wait for its tty to appear. */
 	for (i = 0; i < 50; i++) {

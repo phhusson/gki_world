@@ -10,14 +10,24 @@ capture the initramfs USB console.
 - `ub-boot.sh` — from U-Boot fastboot: boot the mainline image and run the
   reader.
 
-## U-Boot watchdog fix
+## U-Boot watchdog: pet on USB activity
 
-`board/mediatek/mt6765/board.c` defines `mt6765_wdt_stop_early()` but never
-called it.  The early TOPRGU watchdog therefore kept resetting the fastboot
-session every ~16 s, which wedged the MUSB gadget (it enumerates but stops
-answering commands).  It is now called from `gkiw_usb_stage(5)` (the fastboot
-loop) so fastboot stays alive.  `fastboot_preboot()` re-arms the watchdog
-before booting Linux, so a hung kernel still recovers to LK fastboot.
+The TOPRGU watchdog is armed with the hardware maximum window (~16 s) and
+stays armed in the fastboot loop.  `gkiw_fastboot_poll()` (called every
+fastboot USB poll) pets it **only when the MUSB interrupt handler saw new
+USB activity** (`gkiw_usb_activity` counter in `mt6765_musb_interrupt()`),
+and `gkiw_board_pet()` pets it on an explicit host request
+(`fastboot getvar gkiw-pet`).  A progressing download therefore keeps the
+board alive indefinitely, while a stalled transfer, a vanished host or a
+wedged gadget lets the watchdog expire and reset into LK fastboot instead
+of hanging forever with the watchdog stopped.  Note there is no background
+petted idle state: at an idle fastboot prompt the board resets to LK after
+~16 s unless the host pets it.
+
+`fastboot_preboot()` re-arms the watchdog before booting Linux.  The
+initramfs init and the CCCI HS1/HS2 wait loops pet the same TOPRGU from
+Linux, so a healthy kernel session is not cut at 16 s, while a hung kernel
+still recovers to LK fastboot.
 
 Rebuild the second stage with the repo host tools:
 

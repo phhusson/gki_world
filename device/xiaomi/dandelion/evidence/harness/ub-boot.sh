@@ -8,9 +8,10 @@ devs() { timeout 5 fastboot devices 2>/dev/null; }
 
 if ! devs | grep -q "$UB"; then echo "need U-Boot fastboot (e3b098...)"; devs; exit 1; fi
 
-# Stop the ~16s reset cycle before any long fastboot transfer.
-timeout 6 fastboot -s "$UB" oem uboot-cmd:gkiw watchdog off >/dev/null 2>&1
-timeout 6 fastboot -s "$UB" oem uboot-cmd:setenv gkiw_wdt_preboot off >/dev/null 2>&1
+# The watchdog stays armed: the fastboot poll pets it on new USB activity
+# (and on this explicit pet), so long transfers are safe but a wedged gadget
+# resets to LK fastboot instead of hanging.  Do not turn it off here.
+timeout 6 fastboot -s "$UB" getvar gkiw-pet >/dev/null 2>&1
 timeout 6 fastboot -s "$UB" oem uboot-cmd:setenv fastboot_bootcmd >/dev/null 2>&1
 
 rm -f "$H/console.txt"

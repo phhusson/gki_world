@@ -598,3 +598,43 @@ ALLQ_RESET) was the modem recovering, not an HS2 ACK.
 Test-harness note: the second-stage U-Boot arms a ~16 s TOPRGU watchdog
 in fastboot.  If it fires mid-command the gadget wedges; disarm it with
 `oem uboot-cmd:gkiw watchdog off` before long fastboot operations.
+
+## Post-HS1 RPC gate: the MD blocks on AP replies before HS2
+
+With the exact stock runtime list the EE (`rch=0x10000`) is gone.  The MD
+now answers HS1 in ~35 ms, then ~105 ms after our runtime packet it sends
+an **RPC request on CCIF ring queue 1** and blocks waiting for the AP
+reply.  HS2 (ring 0 control packet) never comes until the AP answers.
+Packet: pkg header `0xaabbaabb`/len 68, ccci_header
+`{data0=0, data1=68, channel=0x80000020 (CCCI_RPC_RX|req flag), reserved=0}`,
+then `rpc_buffer {op_id=0x4005, para_num=3, params...}`:
+
+- `IPC_RPC_GET_EINT_ATTR_OP (0x4005)`, params
+  `{name="MD1_SIM1_HOT_PLUG_EINT"(23B incl NUL), u32, type u32}`.
+- Types: 0 NUMBER=`interrupts[0]`, 1 DEBOUNCE=`debounce[1]`/1000 (us->ms),
+  2 POLARITY / 3 SENSITIVITY from `interrupts[1]` trigger bits,
+  4 SOCKETTYPE, 5 DEDICATEDEN, 6 SRCPIN (all `[1]` of the named property).
+- The MD queries types 6, 0, 5 for SIM1..SIM4 in turn (12 requests).  SIM3/4
+  have no DT node on stock either and get error replies, which the MD
+  accepts and moves on.
+
+Reply format (vendor `rpc_msg_handler()`): same buffer, `op_id |= 0xFFFF0000`,
+`channel = CCCI_RPC_TX (33)`, `data[1] = total len`, params
+`{len, data padded to 4}` = `{0, value}` on success (`{ret, ret}` on error,
+ret = -11 query-string / -12 query-type).  Sent back on ring 1 TX +
+CCIF H2D channel 1.  Implemented in `mt6765-ccci.c`
+(`ccci_handle_ring1()` / `ccci_eint_attr()`), reading the new
+`md1_sim{1,2}_hot_plug_eint` DT nodes (stock values) in the dandelion DTS.
+
+After the 12 EINT replies the MD sends one packet on **ring queue 4**
+(`rch=0x10`, channel `CCCI_FS_RX=14`): an FS request, op `0x100e`,
+params `{UTF16 "Z:\\", u32 3}`, len 44.  That is verified next; the FS
+protocol lives in stock userspace (mdinit), not in the kernel tree.
+HS2 wait extended 3.5 s -> 25 s (vendor FSM allows 30 s for HS1+HS2) and
+the CCCI wait loops + initramfs init now pet the AP TOPRGU, since the
+2ndstage arms it before jumping to Linux.
+
+Test-harness note (supersedes the previous one): do not disarm the
+watchdog.  The fastboot poll pets the TOPRGU only on new USB activity, so
+long transfers are safe and a wedged gadget resets to LK fastboot.
+`fastboot getvar gkiw-pet` pets explicitly.

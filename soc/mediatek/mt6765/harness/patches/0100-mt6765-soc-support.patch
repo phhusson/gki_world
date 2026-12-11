@@ -531,11 +531,11 @@ index 00000000..ea251266
 +	if (CONFIG_IS_ENABLED(GKIW_BRINGUP_BEACONS) && stage > 0)
 +		gkiw_beacon(4000 + stage * 1000);
 +
-+	/* The fastboot gadget is up: stop the early watchdog so host
-+	 * transfers are not interrupted every ~16s.  fastboot_preboot()
-+	 * re-arms it before booting Linux, preserving kernel recovery. */
++	/* Fastboot loop up: (re)arm the full watchdog window.  The poll
++	 * hook below pets it only on new USB activity (or an explicit host
++	 * pet), so a stalled transfer resets to LK instead of wedging. */
 +	if (stage == 5)
-+		mt6765_wdt_stop_early();
++		mt6765_wdt_start_early(CONFIG_GKIW_WDT_TIMEOUT_MS);
 +}
 +
 +/*

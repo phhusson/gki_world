@@ -5,7 +5,7 @@ LK=HQ7D8HDMT4RKW8R8
 UB=e3b098cfa8e9bc7d10b62e0988a08a89
 IMG=.bootloader/build-dandelion-linux/boot-linux.img
 H=/home/phh/Git/gki_world/device/xiaomi/dandelion/evidence/harness
-UBOOT=device/xiaomi/dandelion/evidence/raw/gkiw-2ndstage-flash.img
+UBOOT=.bootloader/build-dandelion-uboot/gkiw-2ndstage-flash.img
 devs() { timeout 5 fastboot devices 2>/dev/null; }
 waitfor() { local s=$1 n=${2:-60}; for _ in $(seq 1 "$n"); do devs | grep -q "$s" && return 0; sleep 0.3; done; return 1; }
 
@@ -17,8 +17,9 @@ timeout 10 fastboot -s "$LK" reboot >/dev/null 2>&1
 waitfor "$UB" || { echo "no U-Boot"; exit 1; }
 echo "ub up"
 
-timeout 6 fastboot -s "$UB" oem uboot-cmd:gkiw watchdog off >/dev/null 2>&1
-timeout 6 fastboot -s "$UB" oem uboot-cmd:setenv gkiw_wdt_preboot off >/dev/null 2>&1
+# Watchdog stays armed and is petted on USB activity / explicit pet; a
+# stalled transfer resets to LK fastboot instead of wedging.
+timeout 6 fastboot -s "$UB" getvar gkiw-pet >/dev/null 2>&1
 timeout 6 fastboot -s "$UB" oem uboot-cmd:setenv fastboot_bootcmd >/dev/null 2>&1
 
 rm -f "$H/console.txt"
