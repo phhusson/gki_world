@@ -180,9 +180,11 @@ AD   0x16023000  AV 0x16024000  PP  0x16025000  HWD 0x16026800
 HWQ  0x16027000  HWB 0x16027800 HWG 0x16028400
 ```
 
-MT6739 exposes a single 64 KiB VDEC window at `0x17040000` with MISC at +0
-and VLD at +0x1000. Whether the remaining sub-blocks match the MT8173 layout
-has not been verified; do not assume it.
+MT6739 exposes a single 64 KiB VDEC window at `0x17040000` with VLD at +0
+and MISC at +0x5000 (confirmed by the vendor driver's
+`KVA_VDEC_MISC_BASE = KVA_VDEC_BASE + 0x5000`).  The remaining sub-blocks
+follow the MT6797 relative layout (VLD_TOP +0x800, MC +0x1000, AVC_VLD
++0x2000, AVC_MV +0x3000, PP +0x4000).
 
 ## Options
 
@@ -219,3 +221,35 @@ them. Keep any future blob under the repo `firmware.yaml`/PROVENANCE rules.
   the 136.5 MHz `mm_sel` placeholder.
 - Next: a userspace stateless H.264 client (request API) to decode a known
   stream and check the output frame; then the real VDEC clock/parent.
+
+### H.264 bring-up evidence (current blocker)
+
+The stateless driver now reaches the VLD fetch but no frame decodes.  The
+following vendor behaviours were recovered and are implemented:
+
+- **Codec mux select is mandatory.**  The vendor kernel's `VCODEC_LOCKHW`
+  writes `GCON+0x20 = 2` (VCODEC_SEL = decoder) and `GCON+0x10 = 1`.  Without
+  it every VLD write still lands but the fetch status stays
+  `VLD+0xe8 = 0x80040410`; with it the status changes to `0x81030410`
+  (bit 24 appears), so the mux really does reach the decoder.
+- **Init order.**  `H264_HAL_InitVDecHW` calls `H264_HAL_ResetHW` first and
+  *then* writes `MISC+0x160 = 0x65ff10`; the reset must not overwrite it.
+- **Physical addressing.**  The stock kernel does not attach VDEC to the
+  M4U.  It resolves buffers with `pmem_user_v2p_video()` and feeds the VLD
+  physical addresses.  The driver therefore resolves the IOMMU IOVA with
+  `iommu_iova_to_phys()` and retries the fetch with the physical address
+  after clearing the per-port LARB translation bit.
+- **"Bianco/Zion PDN setting".**  `H265_HAL_GetPDNSetting` returns a table
+  the HAL itself labels `Bianco/Zion PDN setting` (MT6739/MT6765):
+  `MISC+0xc8=0xff`, `+0xcc=0x77e30180`, `+0x178=0x60`, `+0x84=2`,
+  `+0x04=0x100`, and it does **not** write `MISC+0x00`.  The H.264 reset
+  hardcodes older masks (`0x1f7 / 0x53e30180 / 0xffffffe1 / 0x10`) and a
+  `MISC+0x00` power mask.  Both variants were tried; neither starts the
+  fetch.
+
+Current evidence points at an unclocked/unpowered **AVC_VLD** sub-block:
+reading `AVC_VLD+0x00` after a failed fetch hangs the interconnect, while
+writes to VLD/MISC/GCON and reads of `VLD+0xe8/0xf4` work.  The next useful
+measurement is a register trace from a working vendor H.264 decode (stock
+`lk` + `boot.img` with ADB), to see which clock/power bit the stock HAL sets
+that we still miss.

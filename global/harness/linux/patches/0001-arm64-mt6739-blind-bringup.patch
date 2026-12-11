@@ -2908,10 +2908,10 @@ index 000000000..32050abc4
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-h264.c b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-h264.c
 new file mode 100644
-index 000000000..b76db0f24
+index 0000000..1111111
 --- /dev/null
 +++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-h264.c
-@@ -0,0 +1,848 @@
+@@ -0,0 +1,920 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MT6739 VDEC: H.264 register programming.
@@ -3225,16 +3225,13 @@ index 000000000..b76db0f24
 +	u32 val;
 +
 +	/*
-+	 * Straight transcription of H264_HAL_ResetHW from the MT6739
-+	 * vendor driver.  These are MISC-block offsets; the MT6797 reset
-+	 * values (0xfff7 / 0x51e30182 / 0xfffffe60) differ and leave the
-+	 * VLD sub-block powered down on MT6739.
++	 * H264_HAL_ResetHW from the MT6739 vendor HAL.  Note that the HAL
++	 * also carries a "Bianco/Zion PDN setting" table used by the HEVC
++	 * reset (c8=0xff, cc=0x77e30180, 178=0x60, 04=0x100); the H.264
++	 * path uses the older masks below.  Neither makes AVC_VLD readable
++	 * on this device yet, see VIDEO.md.
 +	 */
-+	/* MT6797-style VLD block reset; MT6739's ResetForError uses it. */
 +	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0x101);
-+	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0);
-+	mvdec_write(vdev, MVDEC_GCON + 0x18, 1);
-+	mvdec_write(vdev, MVDEC_MISC + 0x108, 0x101);
 +	mvdec_write(vdev, MVDEC_MISC + 0x84, 2);
 +	val = (mvdec_read(vdev, MVDEC_MISC + 0x00) & 0xff400000) | 0x00801ff0;
 +	mvdec_write(vdev, MVDEC_MISC + 0x00, val);
@@ -3243,10 +3240,36 @@ index 000000000..b76db0f24
 +	mvdec_write(vdev, MVDEC_MISC + 0x178, 0xffffffe1);
 +	mvdec_write(vdev, MVDEC_MISC + 0xf4, 0);
 +	mvdec_write(vdev, MVDEC_MISC + 0x84, 2);
-+	mvdec_write(vdev, MVDEC_MISC + 0x108, 0);
++	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0);
 +	mvdec_write(vdev, MVDEC_MISC + 0xec, 1);
 +	mvdec_write(vdev, MVDEC_MISC + 0x04, 0x10);
-+	mvdec_write(vdev, MVDEC_MISC + 0x160, 0x65ff10);
++}
++
++/*
++ * Vendor VCODEC_LOCKHW: route the shared VDEC/VENC/JPEG codec mux to the
++ * decoder before touching the decode engine.  Without VCODEC_SEL=2 the
++ * register bus still answers, but the VLD never fetches (its status stays
++ * e8=0x80040410 and bit 0 never sets).  The vendor kernel driver does this
++ * from the LOCKHW ioctl, once per session; it is idempotent.
++ */
++static int mvdec_h264_lockhw(struct mvdec_dev *vdev)
++{
++	u32 sel = mvdec_read(vdev, MVDEC_GCON + 0x20);
++	int ret;
++
++	if (sel == 0) {
++		mvdec_write(vdev, MVDEC_GCON + 0x20, 0x2);
++		ret = mvdec_poll(vdev, MVDEC_GCON + 0x20, 0x2, 0x2, 10000);
++		dev_info(vdev->dev, "vcodec sel %08x -> %08x ret=%d\n",
++			 sel, mvdec_read(vdev, MVDEC_GCON + 0x20), ret);
++		if (ret)
++			return ret;
++	} else {
++		dev_info(vdev->dev, "vcodec sel already %08x\n", sel);
++	}
++	/* Vendor writes 1 here for every decoder (0 for the encoders). */
++	mvdec_write(vdev, MVDEC_GCON + 0x10, 1);
++	return 0;
 +}
 +
 +/* Wait for the VLD SRAM: when bit 15 is set, until bit 0 is set. */
@@ -3262,7 +3285,7 @@ index 000000000..b76db0f24
 + * byte, then past the start code and the NAL header.
 + */
 +static int mvdec_h264_bitstream(struct mvdec_h264_pic *p, u32 pa, u32 len,
-+				u32 pred)
++				u32 pred, bool phys)
 +{
 +	struct mvdec_dev *vdev = p->vdev;
 +	u32 end = pa + len + H264_BS_MARGIN;
@@ -3275,9 +3298,13 @@ index 000000000..b76db0f24
 +	mvdec_write(vdev, MVDEC_MC + 0x24, 6);		/* H.264 */
 +	mvdec_write(vdev, MVDEC_VLD + 0xb4, pa >> 6);	/* VFIFO start */
 +	mvdec_write(vdev, MVDEC_VLD + 0xb8, end >> 6);	/* VFIFO end */
-+	/* VLD+0xec bit 28 selects the M4U/virtual fetch path.  The MT6739
-+	 * M4U port table has no VDEC ports, so leave it clear and fetch
-+	 * with physical addresses. */
++	/* Bit 28 selects the M4U path.  The vendor HAL actually programs
++	 * physical addresses (it resolves them in the kernel), so the retry
++	 * clears it and uses the physical address instead. */
++	if (phys)
++		mvdec_rmw(vdev, MVDEC_VLD + 0xec, BIT(28), 0);
++	else
++		mvdec_rmw(vdev, MVDEC_VLD + 0xec, 0, BIT(28));
 +	mvdec_write(vdev, MVDEC_VLD_TOP + 0x28, pred);
 +	avld_write(vdev, AVLD_SHIFTER_RESET, 1);
 +	avld_write(vdev, AVLD_SHIFTER_RESET, 0);
@@ -3295,12 +3322,14 @@ index 000000000..b76db0f24
 +	mvdec_write(vdev, MVDEC_VLD + 0xcc, 0);
 +	mvdec_write(vdev, MVDEC_VLD + 0x8c, 0x100000);	/* initial fetch */
 +	ret = mvdec_poll(vdev, MVDEC_VLD + 0xe8, BIT(0), BIT(0), 100000);
-+	dev_info(vdev->dev, "fetch: vld f4=%08x e8=%08x c0=%08x b0=%08x 110=%08x ret=%d\n",
++	dev_info(vdev->dev, "fetch%s: vld f4=%08x e8=%08x c0=%08x b0=%08x 110=%08x ec=%08x ret=%d\n",
++		 phys ? " phys" : " iova",
 +		 readl(vdev->base + MVDEC_VLD + 0xf4),
 +		 readl(vdev->base + MVDEC_VLD + 0xe8),
 +		 readl(vdev->base + MVDEC_VLD + 0xc0),
 +		 readl(vdev->base + MVDEC_VLD + 0xb0),
-+		 readl(vdev->base + MVDEC_VLD + 0x110), ret);
++		 readl(vdev->base + MVDEC_VLD + 0x110),
++		 readl(vdev->base + MVDEC_VLD + 0xec), ret);
 +	if (ret)
 +		return ret;
 +	mvdec_write(vdev, MVDEC_VLD + 0x8c, 0x800000);	/* load the shifter */
@@ -3730,9 +3759,52 @@ index 000000000..b76db0f24
 +		dev_info(vdev->dev, "step sram_wait %d\n", ret);
 +		goto out;
 +	}
++	ret = mvdec_h264_lockhw(vdev);
++	if (ret) {
++		dev_info(vdev->dev, "step lockhw %d\n", ret);
++		goto out;
++	}
 +	mvdec_h264_reset(vdev);
-+	ret = mvdec_h264_bitstream(p, lower_32_bits(src_pa), len,
-+				   lower_32_bits(ctx->aux[H264_AUX_PRED].dma));
++	/*
++	 * H264_HAL_InitVDecHW runs H264_HAL_ResetHW and only *then* writes
++	 * MISC+0x160, so the sub-block enable must not be overwritten by
++	 * the reset.  We reset every picture, so redo it every picture.
++	 */
++	mvdec_write(vdev, MVDEC_MISC + 0x160, 0x65ff10);
++	/* H264_HAL_InitVDecHW sleeps after enabling the sub-blocks. */
++	usleep_range(1000, 2000);
++	{
++		struct iommu_domain *dom = iommu_get_domain_for_dev(vdev->dev);
++		phys_addr_t src_phys = dom ? iommu_iova_to_phys(dom, src_pa) : 0;
++
++		dev_info(vdev->dev, "bs iova=%08llx phys=%08llx\n",
++			 (u64)src_pa, (u64)src_phys);
++		ret = mvdec_h264_bitstream(p, lower_32_bits(src_pa), len,
++					   lower_32_bits(ctx->aux[H264_AUX_PRED].dma),
++					   false);
++		if (ret && src_phys) {
++			/*
++			 * The stock kernel does not put VDEC behind the M4U:
++			 * it resolves buffers with pmem_user_v2p_video() and
++			 * feeds the VLD physical addresses.  Our SMI init
++			 * forces translation on every LARB port, so clear
++			 * those enables before retrying physically, otherwise
++			 * the VLD still goes through the IOMMU and sees the
++			 * physical address as an unmapped IOVA.
++			 */
++			dev_info(vdev->dev, "iova fetch failed, retry with phys\n");
++			for (i = 0; i < 11; i++)
++				writel(readl(vdev->larb + 0x380 + 4 * i) & ~BIT(0),
++				       vdev->larb + 0x380 + 4 * i);
++			dev_info(vdev->dev, "larb 380=%08x 384=%08x\n",
++				 readl(vdev->larb + 0x380),
++				 readl(vdev->larb + 0x384));
++			mvdec_h264_reset(vdev);
++			ret = mvdec_h264_bitstream(p, lower_32_bits(src_phys), len,
++						   lower_32_bits(ctx->aux[H264_AUX_PRED].dma),
++						   true);
++		}
++	}
 +	if (ret) {
 +		dev_info(vdev->dev, "step bitstream %d\n", ret);
 +		goto out;
@@ -6177,7 +6249,7 @@ index 000000000..e8541a025
 +}
 diff --git a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec.h b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec.h
 new file mode 100644
-index 000000000..b5c1ae8bb
+index 0000000..1111111
 --- /dev/null
 +++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec.h
 @@ -0,0 +1,210 @@
