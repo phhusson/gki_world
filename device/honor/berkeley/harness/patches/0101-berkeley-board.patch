@@ -261,10 +261,10 @@ index 00000000..7b8d6939
 +obj-y := berkeley.o
 diff --git a/board/honor/berkeley/berkeley.c b/board/honor/berkeley/berkeley.c
 new file mode 100644
-index 00000000..80a05241
+index 00000000..1786e99c
 --- /dev/null
 +++ b/board/honor/berkeley/berkeley.c
-@@ -0,0 +1,956 @@
+@@ -0,0 +1,1014 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * Honor View 10 (BKL, Kirin 970 / hi3670) development board
@@ -304,6 +304,7 @@ index 00000000..80a05241
 +#include <sysreset.h>
 +#include <video.h>
 +#include <video_console.h>
++#include <wdt.h>
 +
 +DECLARE_GLOBAL_DATA_PTR;
 +
@@ -862,6 +863,21 @@ index 00000000..80a05241
 +}
 +
 +/*
++ * Host-petted watchdog hook.  `getvar gkiw-pet` and `gkiw pet` both come
++ * here; the SP805 reset op reloads WDTLOAD (see the soc patch), so a host
++ * pet really does restart the timeout.
++ */
++int gkiw_board_pet(void)
++{
++	struct udevice *dev;
++
++	if (uclass_get_device(UCLASS_WDT, 0, &dev))
++		return -ENODEV;
++
++	return wdt_reset(dev);
++}
++
++/*
 + * There is no BCB/misc partition in this development image, and `kernel`
 + * already holds this loader, so every fastboot reboot flavour resets to the
 + * same place.  Accept the flag instead of failing the command; the actual
@@ -1103,40 +1119,75 @@ index 00000000..80a05241
 +}
 +
 +/*
-+ * The stock first stage passes its vendor DTB in x0.  U-Boot keeps that
-+ * pointer, and its /chosen/bootargs carries androidboot.serialno=..., so use
-+ * the real phone serial for the USB gadget instead of the gkiw placeholder.
++ * The stock first stage passes its vendor DTB in x0 and also leaves the
++ * kernel tags/DTB in the boot image windows.  Its androidboot.serialno=...
++ * is the real phone serial; scan the blobs for it so the USB gadget exposes
++ * the real identity instead of the gkiw placeholder.
 + */
-+static void gkiw_set_serial_from_prev_fdt(void)
++static bool gkiw_find_serial(const void *start, size_t len, char *serial,
++			     int serial_len)
 +{
++	static const char key[] = "androidboot.serialno=";
++	const char *p = start, *end = p + len;
++	int i;
++
++	for (; p + sizeof(key) < end; p++) {
++		if (*p != 'a' || memcmp(p, key, sizeof(key) - 1))
++			continue;
++
++		p += sizeof(key) - 1;
++		for (i = 0; i < serial_len - 1 && p + i < end && p[i] &&
++		     p[i] != ' '; i++)
++			serial[i] = p[i];
++		serial[i] = '\0';
++		return i > 0;
++	}
++
++	return false;
++}
++
++static bool gkiw_fdt_addr_ok(phys_addr_t addr)
++{
++	return addr < 0x13600000 ||
++	       (addr >= 0x20a00000 && addr < 0x20b00000) ||
++	       (addr >= 0x21000000 && addr < 0x38000000);
++}
++
++static void gkiw_set_serial_from_bootargs(void)
++{
++	static const ulong windows[] = {
++		0x07988000UL,	/* tags from the stock BKL boot header */
++		0x07a00000UL,	/* Linux tags window */
++		0x0c000000UL,	/* Linux DTB window */
++	};
 +	phys_addr_t addr = get_prev_bl_fdt_addr();
-+	struct fdt_header *fdt = (struct fdt_header *)addr;
-+	const char *bootargs, *p;
 +	char serial[32];
-+	int node, len, i;
++	int i;
 +
-+	if (!addr || !fdt_valid(&fdt))
-+		return;
++	printf("gkiw: prev fdt 0x%lx\n", (unsigned long)addr);
 +
-+	node = fdt_path_offset(fdt, "/chosen");
-+	if (node < 0)
-+		return;
++	/* The previous FDT can live in the unmapped firmware island. */
++	if (addr && gkiw_fdt_addr_ok(addr)) {
++		struct fdt_header *fdt = (struct fdt_header *)addr;
 +
-+	bootargs = fdt_getprop(fdt, node, "bootargs", &len);
-+	if (!bootargs)
-+		return;
++		if (fdt_valid(&fdt) &&
++		    gkiw_find_serial(fdt, fdt_totalsize(fdt), serial,
++				     sizeof(serial))) {
++			printf("gkiw: serial %s\n", serial);
++			env_set("serial#", serial);
++			return;
++		}
++	}
 +
-+	p = strstr(bootargs, "androidboot.serialno=");
-+	if (!p)
-+		return;
-+	p += strlen("androidboot.serialno=");
-+
-+	for (i = 0; i < (int)sizeof(serial) - 1 && p[i] && p[i] != ' '; i++)
-+		serial[i] = p[i];
-+	serial[i] = '\0';
-+
-+	if (serial[0])
-+		env_set("serial#", serial);
++	for (i = 0; i < (int)ARRAY_SIZE(windows); i++) {
++		if (gkiw_find_serial((const void *)windows[i], 0x100000,
++				     serial, sizeof(serial))) {
++			printf("gkiw: serial %s (window 0x%lx)\n", serial,
++			       windows[i]);
++			env_set("serial#", serial);
++			return;
++		}
++	}
 +}
 +
 +void mmu_setup(void)
@@ -1194,10 +1245,17 @@ index 00000000..80a05241
 +	printf("\nGKIW berkeley (hi3670)\n");
 +	video_sync_all();
 +#endif
-+	env_set("serial#", "GKIWBERKELEY");
 +	env_set("board", "gkiw-berkeley");
 +	env_set("platform", "hi3670");
-+	gkiw_set_serial_from_prev_fdt();
++
++	/*
++	 * serial# is a write-once environment variable.  Set the real serial
++	 * first and only use the gkiw placeholder when the first stage did
++	 * not leave its bootargs behind.
++	 */
++	gkiw_set_serial_from_bootargs();
++	if (!env_get("serial#"))
++		env_set("serial#", "GKIWBERKELEY");
 +
 +	gkiw_ramoops_sync(NULL);
 +	cyclic_register(&gkiw_ramoops_cyclic, gkiw_ramoops_sync, 1000000,

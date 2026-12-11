@@ -11,10 +11,12 @@ This directory only carries what is specific to this phone.
 **Status: hardware-verified on Honor View 10 (BKL-L09, EMUI 9).** U-Boot runs
 at EL1 under Huawei's HHEE hypervisor with MMU/caches enabled, renders a live
 1080x2160 `vidconsole` on the inherited `logo-buffer`, enumerates DWC31 USB
-fastboot (`12d1:107e`, serial `GKIWBERKELEY`, `getvar all` verified), resets
-through the board sysreset driver for `fastboot reboot`/`reboot-bootloader`,
-and brings up the Kirin UFS controller (HS-Gear3, 2 lanes, rate B).  The SP805
-is autostarted and serviced by the cyclic framework while fastboot is idle.
+fastboot (`12d1:107e`, real serial from the first stage, `getvar all`
+verified), resets through the board sysreset driver for `fastboot
+reboot`/`reboot-bootloader`, and brings up the Kirin UFS controller (HS-Gear3,
+2 lanes, rate B).  It reads the Hi6421v600 PMIC coulomb counter for battery
+voltage/current, controls the LM36923 backlight, and autostarts a 60 s SP805
+that is petted by the host, not by U-Boot itself.
 
 U-Boot reads the UFS GPT and can flash partitions itself:
 `fastboot flash kernel_a ...` over the 2ndstage's own USB fastboot was verified
@@ -27,8 +29,11 @@ on hardware, including a reboot from the newly written image.
   fix, and the `hisilicon,hi3670-ufs` host driver for U-Boot's UFS/SCSI
   stack.
 - `patches/0101-berkeley-board.patch`: the `berkeley_defconfig`, the minimal
-  U-Boot devicetree (UFS and sysreset nodes), the USB PHY bring-up, the board
-  reset driver and the watchdog hooks.
+  U-Boot devicetree (UFS, i2c3 and sysreset nodes), the USB PHY bring-up, the
+  board reset driver, the PMIC coulomb-counter readout, the LM36923 backlight
+  control and the watchdog hooks.
+- `global/harness/2ndstage/patches/0108-gkiw-wdt-getvar.patch`: the
+  `getvar gkiw-pet` host hook used by `gkiw-fastboot pet`.
 - `2ndstage.conf`: addresses, patch directories and host-helper defaults.
 - `bootimg.yaml`: the stock Huawei kernel image and Linux boot image layouts.
 
@@ -300,6 +305,27 @@ reserved-memory {
 };
 ```
 
+## Battery, charger and display
+
+The fuel gauge is inside the Hi6421v600 PMIC on SPMI.  U-Boot reads the
+coulomb-counter registers `0x382` (current) and `0x384` (voltage) through the
+Kirin SPMI controller at `0xfff24000` (channel 2, SID 0), using the vendor
+conversion constants (v_offset_a 1.014, r_coul 10 mohm).
+
+Fastboot exposes:
+
+- `battery-voltage` in mV
+- `battery-current` in mA, positive while charging
+- `battery-current-sign` (+1 charging, -1 discharging, 0 idle)
+- `battery-status` (`charging`, `discharging`, `idle`)
+- `charger-online` (derived from the current sign)
+
+If the pack is discharging and below 4.2 V at boot, U-Boot turns the LM36923
+backlight off (`i2c3`, address `0x36`) to save power.  The current sign alone
+is not used near full because a topped-off pack can show a small discharge
+current from AP load.  `gkiw backlight on|off|<0-1023>` restores or changes
+the brightness.
+
 ## Reset and watchdog
 
 `fastboot reboot`, `fastboot reboot-bootloader` and U-Boot's `reset` command
@@ -314,12 +340,21 @@ in the development image; accepting the flag lets `reboot-bootloader` reach the
 same reset.
 
 The AP watchdog is an ARM SP805 at `0xe8a06000`, clocked from the 32.768 kHz
-oscillator.  The fragment enables `CONFIG_WATCHDOG`, so U-Boot starts it at
-init and services it from the cyclic framework while fastboot is idle.  The
-SP805 ping must rewrite `WDTLOAD`; clearing the interrupt alone does not reload
-the counter (the soc patch fixes that).  A hang that stops `schedule()` resets
-the phone after 30 s, and `hang()` additionally resets immediately through the
-SP805.
+oscillator.  U-Boot autostarts it but **does not service it from its own
+cyclic framework**; the host must pet it.  Run:
+
+```sh
+global/harness/2ndstage/host/gkiw-fastboot pet
+```
+
+The tool calls `fastboot getvar gkiw-pet` every few seconds (default 5 s).
+The board hook rewrites the SP805 `WDTLOAD`; clearing the interrupt alone does
+not reload the counter (the soc patch fixes that).  If the host stops petting,
+or a wedged fastboot command handler stops answering, the phone resets after
+60 s.  `hang()` additionally resets immediately through the SP805.
+
+A dedicated `getvar gkiw-pet` is used instead of `oem uboot-cmd:gkiw pet`
+because the `oem` multiresponse path can wedge the gadget after a few calls.
 
 The first stage keeps a boot-failure counter in the `bootfail_info` partition
 and enters eRecovery after several boots that never reach Android.  A
@@ -332,9 +367,12 @@ rebooting to Android.
 
 ## Fastboot serial
 
-The Huawei efuse/die-id path is not implemented.  `serial#` is the fixed
-`GKIWBERKELEY`, and `board` is `gkiw-berkeley`.  Use the `gkiw-device` port
-claim for identity; the serial is only a transport handle.
+The stock first stage leaves its kernel bootargs containing
+`androidboot.serialno=...` in the boot image window at `0x07988000`.  U-Boot
+scans the previous FDT/tags windows and sets the write-once `serial#` to the
+real phone serial, so `fastboot devices` shows e.g. `M2HDU17B12000282`
+instead of the `GKIWBERKELEY` placeholder.  If the scan fails it falls back to
+`GKIWBERKELEY`; `board` is still `gkiw-berkeley`.
 
 ## Limitations and next steps
 

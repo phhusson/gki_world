@@ -203,6 +203,22 @@ fastboot indefinitely, a kernel that panics or wedges comes back on its own, and
 a boot that must not be interrupted can use `gkiw watchdog off` from the UART
 before booting.
 
+### Host-petted fastboot watchdog
+
+A board can leave `CONFIG_WATCHDOG` unset but still keep a live fastboot gadget
+by letting the host pet the timer:
+
+```sh
+global/harness/2ndstage/host/gkiw-fastboot pet
+```
+
+The tool sends `fastboot getvar gkiw-pet` every few seconds; the board hook
+reloads the hardware watchdog. If the host stops, or the fastboot command
+handler itself wedges, the board resets after the configured timeout. The
+Honor View 10 (`device/honor/berkeley`) uses this with a 60 s timeout. Use the
+dedicated `getvar` rather than `oem uboot-cmd:gkiw pet`, because the `oem`
+multiresponse path can wedge the gadget after a few calls.
+
 ### Bringup: do not service the watchdog in U-Boot yet
 
 `CONFIG_WATCHDOG` makes U-Boot pet the watchdog from `schedule()`. During

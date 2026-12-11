@@ -43,10 +43,23 @@ The BKL exposes four SCSI LUNs; the main Android GPT (`kernel_a`, `system_a`,
 
 The AP watchdog is the standard ARM SP805 at `0xe8a06000`, clocked from the
 32.768 kHz oscillator.  U-Boot's `sp805_wdt` driver only needs a fixed-clock
-node; the board devicetree provides one.  `CONFIG_WATCHDOG` autostarts it and
-services it from the cyclic framework, so a hang that stops `schedule()`
-resets the phone after 30 s.  The SP805 ping reloads `WDTLOAD` (the soc patch
-fixes the stock driver, which only cleared the interrupt).
+node; the board devicetree provides one.  U-Boot autostarts it with
+`CONFIG_WATCHDOG_AUTOSTART`, but deliberately does **not** enable
+`CONFIG_WATCHDOG`'s cyclic servicing: the host must run
+
+```sh
+global/harness/2ndstage/host/gkiw-fastboot pet
+```
+
+which sends `getvar gkiw-pet` every few seconds.  If the host stops, or a
+wedged fastboot handler stops answering, the SP805 resets the phone after
+60 s.  The SP805 ping reloads `WDTLOAD` (the soc patch fixes the stock driver,
+which only cleared the interrupt).
+
+The battery gauge is read directly over the Kirin SPMI controller at
+`0xfff24000` (channel 2, SID 0): the Hi6421v600 exposes current at `0x382`
+and voltage at `0x384`.  The board code in the device layer converts those to
+the fastboot battery variables and drives the LM36923 backlight over i2c3.
 
 The reset provider is board-specific: HHEE's PSCI SYSTEM_RESET over HVC
 returns without cycling the AP, so the Honor View 10 board writes the

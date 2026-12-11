@@ -76,14 +76,15 @@ def cmd_pet(args):
     interval = max(1.0, args.interval)
     while True:
         try:
-            proc = fastboot(
-                ["oem", "uboot-cmd:gkiw pet"], args.serial, timeout=args.timeout
-            )
+            proc = fastboot(["getvar", "gkiw-pet"], args.serial,
+                            timeout=args.timeout)
         except subprocess.TimeoutExpired:
             print("pet timed out; is the device still in fastboot?", file=sys.stderr)
             return 1
         output = (proc.stdout + proc.stderr).strip()
-        if proc.returncode != 0 or "OKAY" not in output:
+        # getvar exits non-zero on FAIL; a successful pet prints
+        # "gkiw-pet: 1" rather than an OKAY line.
+        if proc.returncode != 0:
             print(output or "pet failed", file=sys.stderr)
             return 1
         if args.verbose:

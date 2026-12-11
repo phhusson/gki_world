@@ -1,0 +1,52 @@
+--- a/drivers/fastboot/fb_getvar.c
++++ b/drivers/fastboot/fb_getvar.c
+@@ -26,6 +26,13 @@
+ 	return -ENODEV;
+ }
+ 
++/* Board hook for the host-petted watchdog. */
++__weak int gkiw_board_pet(void)
++{
++	return -ENOSYS;
++}
++
++static void getvar_gkiw_pet(char *var_parameter, char *response);
+ static void getvar_battery_voltage(char *var_parameter, char *response);
+ static void getvar_battery_current(char *var_parameter, char *response);
+ static void getvar_battery_current_sign(char *var_parameter, char *response);
+@@ -144,6 +151,10 @@
+ 		.dispatch = getvar_gkiw_log_size,
+ 		.list = true
+ 	}, {
++		.variable = "gkiw-pet",
++		.dispatch = getvar_gkiw_pet,
++		.list = false
++	}, {
+ 		.variable = "is-userspace",
+ 		.dispatch = getvar_is_userspace,
+ 		.list = true
+@@ -226,6 +237,14 @@
+ #endif
+ }
+ 
++static void getvar_gkiw_pet(char *var_parameter, char *response)
++{
++	if (gkiw_board_pet())
++		fastboot_fail("watchdog pet failed", response);
++	else
++		fastboot_okay("1", response);
++}
++
+ /**
+  * Get partition number and size for any storage type.
+  *
+--- a/include/gkiw.h
++++ b/include/gkiw.h
+@@ -33,4 +33,7 @@
+ /* Board hook: set the LCD backlight, 0 = off, 1023 = full. */
+ int gkiw_board_backlight(int level_1024);
+ 
++/* Board hook: pet the board watchdog.  Returns 0 on success. */
++int gkiw_board_pet(void);
++
+ #endif /* __GKIW_H */
