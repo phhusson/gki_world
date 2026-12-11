@@ -431,16 +431,28 @@ Current test invocation (modules live in `/lib/drm` on the initramfs):
 ```text
 insmod samsung-dsim.ko
 insmod phy-exynos9820-dsim.ko
-insmod panel-samsung-s6e3fa7-beyond0.ko skip_te=1
+insmod panel-samsung-s6e3fa7-beyond0.ko
 insmod exynosdrm.ko fb_phys=0xca000000
 ```
 
-`skip_te=1` leaves out the panel's `0x35 00` TE command: with it, the DCS
-stream stalls right after it (the next long writes time out); without it the
-whole init completes, but the DECON then cannot get a TE-triggered shadow
-update (`previous shadow update was not taken`) and the panel stays black.
-The next steps are a DCS panel-ID read to prove the DDIC receives commands,
-lane/clock polarity checks, and restoring the TE protocol.
+The panel init now runs to the end.  The DDIC answers DCS reads
+(`0x04 -> 0x1c`, `0xda -> 1c 03 00`), so the link is bidirectional and the
+panel is awake.  Two DSIM details were needed for that: the vendor does not
+wait for the header-FIFO-empty interrupt on a normal write
+(`dsim_fifo_empty_needed()`), so a missed completion on a write is treated
+as success, and the FIFO readiness checks use the FULL bits, not the EMPTY
+bits, which are not reliable on this block.  The brightness (`0x51`) is sent
+after the display-on (`0x29`), since it is ignored while the DDIC sleeps.
+
+What is left is the scanout, not the panel.  The DECON is put in command mode
+(`GLOBAL_CONTROL` bit 8) and its trigger is armed from DDI0 TE, but the
+DECON's `HW_TE_CNT` does not move and `FRAME_COUNT` stays zero: the panel's
+TE is not reaching the DECON, so the shadow update is never taken
+(`previous shadow update was not taken`) and the AMOLED stays black (a black
+frame is off pixels, so there is no backlight glow to tell them apart).  The
+board uses the S10+'s `gpd0-0` function 0xf for the TE pin; the next step is
+to confirm the S10e's own TE routing and that the DDIC's `0x35` TE output is
+actually enabled, then the TE-triggered scanout should start.
 
 The working display remains S-Boot's `simple-framebuffer` via simpledrm; the
 S2DOS05 panel rails are described and registered.
