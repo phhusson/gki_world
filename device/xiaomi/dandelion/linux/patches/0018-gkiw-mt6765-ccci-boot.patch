@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..274c94bf6
+index 000000000..b9a6fac49
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,489 @@
+@@ -0,0 +1,495 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -231,6 +231,23 @@ index 000000000..274c94bf6
 +	return 0;
 +}
 +
++static void ccci_fill_ap_rt(struct mtk_ccci *c)
++{
++	u32 rt = CCIF_CHDATA + 0x100;	/* ap_query_md_feature = 0x200 */
++
++	wr(c, c->ccif_ap, rt + 0x00, AP_FEATURE_QUERY_PATTERN);
++	wr(c, c->ccif_ap, rt + 0x04, 0x00001000); /* feature_set[1].ver=1 */
++	wr(c, c->ccif_ap, rt + 0x44, 1);	/* INTERNAL_MODEM */
++	wr(c, c->ccif_ap, rt + 0x48, CCCI_SMEM_MD_BASE + CCCI_AP_RT_OFF);
++	wr(c, c->ccif_ap, rt + 0x4c, CCCI_RT_SIZE);
++	wr(c, c->ccif_ap, rt + 0x50, CCCI_SMEM_MD_BASE + CCCI_AP_RT_OFF +
++	   CCCI_RT_SIZE);
++	wr(c, c->ccif_ap, rt + 0x54, CCCI_RT_SIZE);
++	wr(c, c->ccif_ap, rt + 0x58, CCCI_SMEM_MD_BASE);
++	wr(c, c->ccif_ap, rt + 0x5c, CCCI_SMEM_SIZE);
++	wr(c, c->ccif_ap, rt + 0x60, AP_FEATURE_QUERY_PATTERN);
++}
++
 +static void ccci_publish_handshake(struct mtk_ccci *c)
 +{
 +	int i;
@@ -250,6 +267,8 @@ index 000000000..274c94bf6
 +	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x8, CCCI_CONTROL_TX);
 +	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0xc, MD_INIT_CHK_ID);
 +
++	ccci_fill_ap_rt(c);
++
 +	/* Queue the AP-ready packet on the SRAM channel before MD1 powers up,
 +	 * while the CCIF control registers are still accessible.
 +	 */
@@ -259,26 +278,11 @@ index 000000000..274c94bf6
 +
 +static void ccci_send_runtime(struct mtk_ccci *c)
 +{
-+	u32 base = CCIF_CHDATA;
-+	u32 rt = base + 0xf0 + 0x10;	/* up_header = 0x1f0, ap_rt = 0x200 */
-+
-+	wr(c, c->ccif_ap, base + 0xf0 + 0x0, 0);
-+	wr(c, c->ccif_ap, base + 0xf0 + 0x4, 236);
-+	wr(c, c->ccif_ap, base + 0xf0 + 0x8, CCCI_CONTROL_TX);
-+	wr(c, c->ccif_ap, base + 0xf0 + 0xc, MD_INIT_CHK_ID);
-+
-+	wr(c, c->ccif_ap, rt + 0x00, AP_FEATURE_QUERY_PATTERN);
-+	wr(c, c->ccif_ap, rt + 0x05, 0x10);	/* feature_set[1].version=1 */
-+	wr(c, c->ccif_ap, rt + 0x44, 1);	/* INTERNAL_MODEM */
-+	wr(c, c->ccif_ap, rt + 0x48, CCCI_SMEM_MD_BASE + CCCI_AP_RT_OFF);
-+	wr(c, c->ccif_ap, rt + 0x4c, CCCI_RT_SIZE);
-+	wr(c, c->ccif_ap, rt + 0x50, CCCI_SMEM_MD_BASE + CCCI_AP_RT_OFF +
-+	   CCCI_RT_SIZE);
-+	wr(c, c->ccif_ap, rt + 0x54, CCCI_RT_SIZE);
-+	wr(c, c->ccif_ap, rt + 0x58, CCCI_SMEM_MD_BASE);
-+	wr(c, c->ccif_ap, rt + 0x5c, CCCI_SMEM_SIZE);
-+	wr(c, c->ccif_ap, rt + 0x60, AP_FEATURE_QUERY_PATTERN);
-+
++	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x0, 0);
++	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x4, 236);
++	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x8, CCCI_CONTROL_TX);
++	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0xc, MD_INIT_CHK_ID);
++	ccci_fill_ap_rt(c);
 +	wr(c, c->ccif_ap, CCIF_BUSY, BIT(H2D_SRAM));
 +	wr(c, c->ccif_ap, CCIF_TCHNUM, H2D_SRAM);
 +}
@@ -429,6 +433,8 @@ index 000000000..274c94bf6
 +		dev_err(dev, "image load failed: %d\n", ret);
 +
 +	wr(c, c->mdreg, MD_RGU_WDT, MD_WDT_KEY);
++	wr(c, c->mdreg, 0x450, rd(c, c->mdreg, 0x450) | BIT(12));
++	dev_info(dev, "MD global_con0=%#x\n", rd(c, c->mdreg, 0x450));
 +	st0 = rd(c, c->stats, 0x300);
 +	st1 = rd(c, c->stats, 0x304);
 +	wr(c, c->mdreg, MD_BOOT_VECTOR_EN, 1);
