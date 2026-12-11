@@ -553,7 +553,21 @@ without reaching Android init/adb, with or without the watchdog
 preboot override, and likewise wedges the musb gadget for data
 transfers afterwards.  The 4.4 kernels apparently depend on LK boot
 state (load address, ATAGs appended by LK, or similar) that the
-2ndstage U-Boot boot does not reproduce.
+2ndstage U-Boot boot does not reproduce.  Flashing the Lineage
+boot.img to the boot partition via stock LK fastboot (Vol-Down at
+power-on; LK reports serial 0123456789ABCDEF, product K39TV1_64_BSP,
+unlocked=yes) and rebooting also fell back to LK fastboot without
+reaching Android/adb, as did a temporary `fastboot boot` from LK;
+with no UART capture the failure point (AVB/footer rejection vs
+early kernel death) is unobservable.  2ndstage was restored to the
+boot partition afterwards.  Separately, mainline eMMC writes are
+unreliable: a flash from mainline Linux lost dirty pages beyond
+~64 KiB on reboot (`Buffer I/O error ... lost async page write`,
+fsync failure) — reads work (HS200 enumeration and partition scans
+are fine), writes do not persist.  Partition identification from
+mainline: `/sys/class/block/mmcblk0pN/uevent` PARTNAME (p25 = boot,
+24 MiB; the `partition_name` attribute does not exist on this
+kernel).
 
 The mainline IOMMU path was also tried end-to-end (new
 `mediatek,mt6739-smi-larb` gen2_general LARB config in `mtk-smi.c` —
