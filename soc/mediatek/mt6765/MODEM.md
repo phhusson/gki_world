@@ -486,3 +486,27 @@ No MCC/MNC yet.
 - Next: capture the stock kernel's CCCI boot log (from stock `boot.img`)
   to diff the exact HS1/HS2 sequence, or locate the prebuilt mem-protect
   code.  No MCC/MNC yet.
+
+## Stock-kernel RE (offline)
+
+Recovered kallsyms/ELF from `evidence/raw/kernel.Image` (vmlinux-to-elf,
+base `0xffffff8008080000`) and disassembled the boot path.
+
+Findings:
+- `md_start_platform` is only a debug/log no-op.
+- `md_cd_power_on` calls `vmd1_pmic_setting_on()`, which programs
+  `PMIC_RG_BUCK_VMODEM_VOSEL` (register `0x15aa`) to `0x30` (0.8 V).
+  Implemented in the driver through the MT6357 regmap (verified
+  `vmodem 0x15aa=0x30 ret=0`).  HS2 still times out, so the rail was not
+  the gate.
+- `clk_buf_set_by_flightmode()` -> `clk_buf_ctrl_bblpm_hw()` is a no-op.
+- `kicker_pbm_by_md()` -> `mtk_power_budget_manager()` is bookkeeping
+  (mutex/state/wake_up_process), not a direct rail write.
+- `ccci_set_mem_access_protection_1st/2nd_stage` have no symbols and are
+  inlined/empty in this build, so they are not the missing step.
+- `md_cd_let_md_go` writes `MD_BOOT_VECTOR_EN=1`, then the post-access
+  (same as our driver).
+
+So the remaining difference is most likely in the **scpsys MD1 power-on
+path** (`clk_prepare_enable(SCP_SYS_MD1)` vs our manual SPM sequence) or
+in the exact runtime-feature values (cacheable CCB/DHL addresses).

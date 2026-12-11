@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..5e60820f2
+index 000000000..9b6ee437c
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,1262 @@
+@@ -0,0 +1,1300 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -54,6 +54,8 @@ index 000000000..5e60820f2
 +#include <linux/unaligned.h>
 +#include <linux/arm-smccc.h>
 +#include <linux/dma-mapping.h>
++#include <linux/regmap.h>
++#include <linux/of_platform.h>
 +
 +#define SPM_BASE		0x10006000
 +#define INFRA_BASE		0x10001000
@@ -264,6 +266,39 @@ index 000000000..5e60820f2
 +	   rd(c, c->infra, INFRA_AP2MD_DUMMY) | BIT(0));
 +}
 +
++static void ccci_pmic_setting_on(struct mtk_ccci *c)
++{
++	struct device_node *np;
++	struct platform_device *pdev;
++	struct regmap *regmap;
++	int ret;
++
++	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6357");
++	if (!np) {
++		dev_warn(c->dev, "no mt6357 node\n");
++		return;
++	}
++	pdev = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!pdev) {
++		dev_warn(c->dev, "no mt6357 device\n");
++		return;
++	}
++	regmap = dev_get_regmap(pdev->dev.parent, NULL);
++	if (!regmap)
++		regmap = dev_get_regmap(&pdev->dev, NULL);
++	if (!regmap) {
++		dev_warn(c->dev, "no mt6357 regmap (parent %p)\n",
++			 pdev->dev.parent);
++		platform_device_put(pdev);
++		return;
++	}
++	/* PMIC_RG_BUCK_VMODEM_VOSEL = 0x30 (0.8 V), as stock. */
++	ret = regmap_update_bits(regmap, 0x15aa, 0x7f, 0x30);
++	dev_info(c->dev, "vmodem 0x15aa=0x30 ret=%d\n", ret);
++	platform_device_put(pdev);
++}
++
 +static int ccci_md_power_on(struct mtk_ccci *c)
 +{
 +	u32 v;
@@ -271,6 +306,9 @@ index 000000000..5e60820f2
 +
 +	/* Vendor step 1: topclkgen MD mux. */
 +	wr(c, c->top, 0, rd(c, c->top, 0) & ~((1u << 8) | (1u << 9)));
++
++	/* Vendor step 2: VMODEM rail to 0.8V. */
++	ccci_pmic_setting_on(c);
 +
 +	/* Vendor step 3: scpsys MD1 = MTCMOS power-up + bus-protect
 +	 * release, in the vendor's exact order (PWR_RST_B=0, PWR_ON,
