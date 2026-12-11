@@ -501,14 +501,17 @@ and render node.  The DECON probe/bind, DSIM probe, panel probe (including
 takeover nor the DSIM/panel paths are the blocker; the failure is in the
 fbdev client setup that runs after registration.
 
-With fbdev emulation on, the exynos fbdev does register (`fb1`, or `fb0`
-when it becomes the console) and the console switches to it
-(`Console: switching to colour frame buffer device 135x142`), but the
-kernel then hard-lockups across CPUs within about ten seconds (watchdog
-and RCU stall reports in the pstore console, `console-ramoops-0`).
-`fb.lockless_register_fb=1` lockups the same way and should not be used.
-The next step is to debug the fbcon-on-exynos-fb path (redraw/cursor and
-printk through the new fb after takeover), or keep
+With fbdev emulation on, the load wedges the kernel (hard lockup across
+CPUs, watchdog/RCU reports in the pstore console `console-ramoops-0`, then
+a watchdog reset).  The exact point varies between runs: sometimes the
+exynos fbdev registers and the console switches to it
+(`Console: switching to colour frame buffer device 135x142`) before the
+lockup, sometimes it wedges earlier during the fbdev initial-config
+modeset/bind.  `fb.lockless_register_fb=1` lockups the same way and should
+not be used.  Keeping fbcon on simpledrm (`fbcon=map:0`) and skipping the
+DECON TE interrupt request in keep mode did not avoid the wedge, so it is
+not isolated to console takeover or to the TE line; it looks like a race
+in the fbdev initial-config path.  Until that is understood, keep
 `drm_kms_helper.fbdev_emulation=0` and drive card1 from userspace.  Note
 that the `gkiw_log` marker window is overwritten by the bootloader log on
 reset; use pstore (`mount -t pstore pstore /sys/fs/pstore`, then read
