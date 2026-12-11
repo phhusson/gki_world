@@ -3,7 +3,16 @@
 Scripts used to boot the mainline image through the second-stage U-Boot and
 capture the initramfs USB console.
 
-- `tty-run.py` — connect to the mainline CDC-ACM tty (USB vid `0525`),
+- `adb-run.sh` — primary transport: the initramfs gadget is now a
+  configfs composite with FunctionFS `ffs.adb` (gkiw-adbd, Google
+  18d1:4ee7) plus ACM fallback.  Triggers the modem boot over
+  `adb exec-out`, pets the watchdog via `exec-out pet-wdt`, and polls
+  `adb exec-out dmesg` until HS2 resolves.  Never use `adb shell`
+  (pty service): it hangs on exit with busybox sh and wedges adbd.
+  Device commands are /init dispatch symlinks in /bin (mdk, mdstate,
+  …, plus `/init reset`).
+- `tty-run.py` — fallback for ACM-only boots (adbd failed to come
+  up): connect to the mainline CDC-ACM tty (USB vid `0525`),
   run `mdk` then `dmesg`, and finally `reset`.
 - `full.sh` — from LK fastboot: restore U-Boot to `boot`, reboot into
   U-Boot, boot the mainline image, run the reader.

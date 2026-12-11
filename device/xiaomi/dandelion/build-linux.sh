@@ -97,7 +97,8 @@ $KBUILD -j"$JOBS" Image dtbs
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-mkdir -p "$TMP/root/dev" "$TMP/root/proc"
+mkdir -p "$TMP/root/dev" "$TMP/root/proc" "$TMP/root/bin" "$TMP/root/lib" \
+	"$TMP/root/tmp"
 # The 2ndstage bootm has a small initrd window, so keep everything in one
 # stripped static init binary instead of a second 3 MB test executable.
 "$CC" -static -O2 -s \
@@ -105,6 +106,31 @@ mkdir -p "$TMP/root/dev" "$TMP/root/proc"
 	-o "$TMP/root/init" \
 	"$ROOT/device/xiaomi/dandelion/linux/init.c" \
 	"$ROOT/device/xiaomi/dandelion/linux/sndtest.c"
+# adb transport (global harness): gkiw-adbd daemon + busybox shell.
+"$CC" -static -O2 -s \
+	-o "$TMP/root/bin/gkiw-adbd" \
+	"$ROOT/global/harness/linux/adbd.c"
+cp "$ROOT/.bootloader/alpine-root/bin/busybox" "$TMP/root/bin/busybox"
+cp "$ROOT/.bootloader/alpine-root/lib/ld-musl-aarch64.so.1" \
+   "$ROOT/.bootloader/alpine-root/lib/libc.musl-aarch64.so.1" \
+   "$TMP/root/lib/"
+cp "$ROOT/global/harness/linux/pet-wdt.sh" "$TMP/root/bin/pet-wdt"
+cp "$ROOT/global/harness/linux/logcat.sh" "$TMP/root/bin/logcat"
+chmod +x "$TMP/root/bin/gkiw-adbd" "$TMP/root/bin/busybox" \
+	"$TMP/root/bin/pet-wdt" "$TMP/root/bin/logcat"
+# Busybox applet symlinks (also refreshed by init's --install at boot).
+for app in sh uname cat ls dmesg head echo sleep date touch sync mount \
+	umount ln mkdir rm cp mv grep stty awk sed tail wc hexdump od \
+	printf test env kill ps top free df du; do
+	ln -sf busybox "$TMP/root/bin/$app"
+done
+# Initramfs command dispatch: /bin/<cmd> -> /init (argv[0] dispatch).
+for cmd in batt clk deferred drm earpiece hp i2c i2cread i2cscan irq \
+	loopback mdalive mdbin mdboot mdbootmd mdbootmdonly mdbootromonly \
+	mdcert mdconst mddump mdimg mdk mdpower mdscan mdsram mdstate \
+	mdstrings pinmux play power probe rec reg regs sine sndlist sound; do
+	ln -s ../init "$TMP/root/bin/$cmd"
+done
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$TMP/initramfs.cpio.gz"
 

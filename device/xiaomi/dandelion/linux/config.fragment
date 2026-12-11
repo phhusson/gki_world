@@ -43,6 +43,11 @@ CONFIG_USB_INVENTRA_DMA=y
 CONFIG_NOP_USB_XCEIV=y
 CONFIG_GENERIC_PHY=y
 CONFIG_PHY_MTK_TPHY=y
-CONFIG_USB_G_SERIAL=y
+# Legacy g_serial binds the UDC before configfs can; the gadget is now
+# set up from initramfs (configfs ACM + FunctionFS adbd, like the
+# global harness).  Keep it off so configfs owns the UDC.
+# CONFIG_USB_G_SERIAL is not set
 CONFIG_USB_CONFIGFS=y
 CONFIG_USB_CONFIGFS_ACM=y
+CONFIG_USB_F_FS=y
+CONFIG_USB_CONFIGFS_F_FS=y

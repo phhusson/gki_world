@@ -15,17 +15,22 @@ timeout 6 fastboot -s "$UB" getvar gkiw-pet >/dev/null 2>&1
 timeout 6 fastboot -s "$UB" oem uboot-cmd:setenv fastboot_bootcmd >/dev/null 2>&1
 
 rm -f "$H/console.txt"
-( python3 "$H/tty-run.py" > "$H/console.txt" 2>&1 ) &
+( python3 "$H/tty-run.py" > "$H/console-tty.txt" 2>&1 ) &
 READER=$!
 sleep 0.3
 echo "booting via U-Boot: $(basename "$IMG")"
 timeout 60 fastboot -s "$UB" boot "$IMG" 2>&1 | tail -3
-wait $READER 2>/dev/null
 
-echo "=== console key ==="
-grep -aE "gkiw>|mainline USB|mtk-ccci|HS1|HS2|hs2 rch|D2H_EXCEPTION|runtime sent|rt_data filled|MD feat|md_rt|ring0|reset|panic|Oops|Unable|Call trace" "$H/console.txt" 2>/dev/null | sed 's/\r//' | tail -80
-echo "=== raw tail ==="
-tail -c 3000 "$H/console.txt" 2>/dev/null | cat -v
+# Primary host transport is adb; ttyACM reader above is the fallback.
+if timeout 300 "$H/adb-run.sh"; then
+	kill $READER 2>/dev/null
+else
+	wait $READER 2>/dev/null
+	echo "=== console key ==="
+	grep -aE "gkiw>|mainline USB|mtk-ccci|HS1|HS2|hs2 rch|D2H_EXCEPTION|runtime sent|rt_data filled|MD feat|md_rt|ring0|reset|panic|Oops|Unable|Call trace" "$H/console-tty.txt" 2>/dev/null | sed 's/\r//' | tail -80
+	echo "=== raw tail ==="
+	tail -c 3000 "$H/console-tty.txt" 2>/dev/null | cat -v
+fi
 echo "=== state ==="
 devs
 lsusb 2>/dev/null | grep -iE "18d1|2717|0e8d|0525" | head
