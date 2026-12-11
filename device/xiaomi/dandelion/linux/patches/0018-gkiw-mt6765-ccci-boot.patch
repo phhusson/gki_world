@@ -1,9 +1,9 @@
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..1e37e396a
+index 000000000..1e4d54d61
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,1869 @@
+@@ -0,0 +1,2129 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -1003,9 +1003,10 @@ index 000000000..1e37e396a
 +		writeb(s[i], c->smem + buf + ((pos + i) % rb_len));
 +}
 +
-+static void ccci_ring1_send(struct mtk_ccci *c, const u8 *pkt, u32 pkt_len)
++static void ccci_ring_send(struct mtk_ccci *c, int q, const u8 *pkt,
++			   u32 pkt_len)
 +{
-+	u32 b = ccci_ring_base(1);
++	u32 b = ccci_ring_base(q);
 +	u32 txbuf = b + 32 + rd(c, c->smem, b + 16);
 +	u32 txlen = rd(c, c->smem, b + 28);
 +	u32 w = rd(c, c->smem, b + 24);
@@ -1022,10 +1023,15 @@ index 000000000..1e37e396a
 +	ccci_rb_write(c, txbuf, txlen, w + 8 + aligned, ftr, sizeof(ftr));
 +	wmb();
 +	wr(c, c->smem, b + 24, (w + 8 + aligned + 8) % txlen);
-+	if (!(rd(c, c->ccif_ap, CCIF_BUSY) & BIT(1))) {
-+		wr(c, c->ccif_ap, CCIF_BUSY, BIT(1));
-+		wr(c, c->ccif_ap, CCIF_TCHNUM, 1);
++	if (!(rd(c, c->ccif_ap, CCIF_BUSY) & BIT(q))) {
++		wr(c, c->ccif_ap, CCIF_BUSY, BIT(q));
++		wr(c, c->ccif_ap, CCIF_TCHNUM, q);
 +	}
++}
++
++static void ccci_ring1_send(struct mtk_ccci *c, const u8 *pkt, u32 pkt_len)
++{
++	ccci_ring_send(c, 1, pkt, pkt_len);
 +}
 +
 +/* Vendor get_eint_attr() values: ERR_QUERY_TYPE=-12, ERR_QUERY_STRING=-11. */
@@ -1200,6 +1206,25 @@ index 000000000..1e37e396a
 +			}
 +			rpara = 2;
 +		}
++	} else if (op_id == 0x4009) {
++		/* GET_GPIO_ADC: log request, reply handled below. */
++		if (para_num >= 1) {
++			u32 j;
++
++			dev_info(c->dev, "RPC GPIO_ADC p0len=%u head:", plens[0]);
++			for (j = 0; j + 4 <= plens[0] && j < 64; j += 4)
++				pr_cont(" %08x",
++					get_unaligned_le32(pdatas[0] + j));
++			pr_cont("\n");
++			if (plens[0] >= 384)
++				dev_info(c->dev, "RPC GPIO_ADC adcname=\"%.33s\" num=%u cnt=%u\n",
++					 pdatas[0] + 384,
++					 plens[0] >= 421 ?
++					 get_unaligned_le32(pdatas[0] + 417) : 0,
++					 plens[0] >= 425 ?
++					 get_unaligned_le32(pdatas[0] + 421) : 0);
++		}
++		rpara = 2;	/* [status, output struct] */
 +	} else {
 +		dev_info(c->dev, "ring1 RPC op %#x not implemented, FS_NO_OP\n",
 +			 op_id);
@@ -1213,11 +1238,49 @@ index 000000000..1e37e396a
 +	put_unaligned_le32(get_unaligned_le32(pkt + 12), reply + 12);
 +	put_unaligned_le32(op_id | RPC_RESP_FLAG, reply + 16);
 +	put_unaligned_le32(rpara, reply + 20);
-+	off = 24;
-+	for (i = 0; i < rpara; i++) {
-+		put_unaligned_le32(4, reply + off);
-+		put_unaligned_le32(rvals[i], reply + off + 4);
-+		off += 8;
++	if (op_id == 0x4009) {
++		/* para2: [status=0, output struct filled 0x0F (vendor
++		 * failure fill), except the ADC fields: channel number
++		 * looked up by name (stock DT: FDD RF params = AUXADC 3)
++		 * and a zero measurement sum.
++		 */
++		u32 outlen = (para_num && plens[0] < 200) ? 32 : 88;
++		u32 adcnum = 0x0f0f0f0fu;
++
++		if (para_num >= 1 && plens[0] >= (outlen == 88 ? 417 : 149)) {
++			struct device_node *anode;
++
++			anode = of_find_compatible_node(NULL, NULL,
++							"mediatek,adc_channel");
++			if (anode) {
++				if (!strcmp((const char *)pdatas[0] +
++					    (outlen == 88 ? 384 : 116),
++					    "ADC_FDD_Rf_Params_Dynamic_Custom"))
++					of_property_read_u32(anode,
++						"mediatek,adc_fdd_rf_params_dynamic_custom_ch",
++						&adcnum);
++				of_node_put(anode);
++			}
++			if (adcnum == 0x0f0f0f0fu &&
++			    !strncmp((const char *)pdatas[0] +
++				     (outlen == 88 ? 384 : 116),
++				     "ADC_FDD_Rf_Params_Dynamic_Custom", 32))
++				adcnum = 3;	/* stock DT value */
++		}
++		put_unaligned_le32(4, reply + 24);
++		put_unaligned_le32(0, reply + 28);
++		put_unaligned_le32(outlen, reply + 32);
++		memset(reply + 36, 0x0f, outlen);
++		put_unaligned_le32(adcnum, reply + 36 + outlen - 8);
++		put_unaligned_le32(0, reply + 36 + outlen - 4);
++		off = 36 + outlen;
++	} else {
++		off = 24;
++		for (i = 0; i < rpara; i++) {
++			put_unaligned_le32(4, reply + off);
++			put_unaligned_le32(rvals[i], reply + off + 4);
++			off += 8;
++		}
 +	}
 +	put_unaligned_le32(off, reply + 4);
 +	ccci_ring1_send(c, reply, off);
@@ -1225,10 +1288,201 @@ index 000000000..1e37e396a
 +		 op_id | RPC_RESP_FLAG, rpara, off);
 +}
 +
++/*
++ * Ring-4 FS request handler (bringup subset).
++ *
++ * After the EINT RPCs the MD sends an FS packet on queue 4
++ * (CCCI_FS_RX=14): op 0x100e, params {UTF-16LE "Z:\\", u32 3}.  The stock
++ * FS protocol lives in userspace (mdinit); the packet framing is the same
++ * {len, pad4} param encoding as RPC.  Reply empirically: channel
++ * CCCI_FS_TX (15), op | 0xFFFF0000, a single status param (0 = success).
++ */
++#define CCCI_FS_TX_CH	15
++
++static void ccci_handle_ring4(struct mtk_ccci *c)
++{
++	static u8 pkt[2048];
++	static u8 reply[2048];
++	u32 b = ccci_ring_base(4);
++	u32 rxbuf = b + 32;
++	u32 rxlen = rd(c, c->smem, b + 16);
++	u32 rxr = rd(c, c->smem, b + 8);
++	u32 rxw = rd(c, c->smem, b + 12);
++	u32 avail, phdr[2], data_len, aligned, off;
++	u32 op_id, para_num, i;
++	u32 plens[6];
++	const u8 *pdatas[6];
++	u32 total;
++
++	if (!rxlen)
++		return;
++	avail = (rxw >= rxr) ? rxw - rxr : rxlen - (rxr - rxw);
++	if (avail < 8 + 16 + 8)
++		return;
++	ccci_rb_read(c, rxbuf, rxlen, rxr, phdr, sizeof(phdr));
++	if (phdr[0] != CCCI_PKG_HDR_MAGIC) {
++		dev_warn(c->dev, "ring4 bad pkg magic %#x, dropping %u\n",
++			 phdr[0], avail);
++		wr(c, c->smem, b + 8, rxw);
++		return;
++	}
++	data_len = phdr[1];
++	aligned = (data_len + 7) & ~7u;
++	if (data_len < 24 || data_len > sizeof(pkt) ||
++	    8 + aligned + 8 > avail) {
++		static int incomplete_logged;
++
++		if (!incomplete_logged) {
++			incomplete_logged = 1;
++			dev_info(c->dev, "ring4 incomplete pkg len=%u avail=%u\n",
++				 data_len, avail);
++		}
++		return;
++	}
++	ccci_rb_read(c, rxbuf, rxlen, rxr + 8, pkt, data_len);
++	wr(c, c->smem, b + 8, (rxr + 8 + aligned + 8) % rxlen);
++
++	op_id = get_unaligned_le32(pkt + 16);
++	para_num = get_unaligned_le32(pkt + 20);
++	/* Log each op only on first sight: printk to the 921600-baud
++	 * UART throttles the HS2 wait loop when the MD floods requests.
++	 */
++	{
++		static u64 fs_seen;
++		bool lg = false;
++
++		dev_info(c->dev, "ring4 FS op=%#x para=%u ch=%#x len=%u\n",
++			 op_id, para_num,
++			 get_unaligned_le32(pkt + 8), data_len);
++		if (op_id >= 0x1000 && op_id < 0x1040 &&
++		    !(fs_seen & (1ull << (op_id - 0x1000)))) {
++			fs_seen |= 1ull << (op_id - 0x1000);
++			lg = true;
++		}
++		if (op_id == 0x1001)
++			lg = true;	/* log every OPEN path+mode */
++		if (para_num > 6)
++			para_num = 6;
++		off = 24;
++		for (i = 0; i < para_num; i++) {
++			char path[96];
++			u32 j;
++
++			if (off + 4 > data_len)
++				break;
++			plens[i] = get_unaligned_le32(pkt + off);
++			pdatas[i] = pkt + off + 4;
++			if (off + 4 + plens[i] > data_len)
++				break;
++			if (lg) {
++				dev_info(c->dev, "  param%u len=%u", i,
++					 plens[i]);
++				if (plens[i] >= 4)
++					dev_info(c->dev, " w0=%#x",
++						 get_unaligned_le32(pdatas[i]));
++				if (plens[i] >= 2 && !(plens[i] & 1) &&
++				    plens[i] / 2 < sizeof(path)) {
++					for (j = 0; j < plens[i] / 2; j++) {
++						u16 wc = get_unaligned_le16(
++							pdatas[i] + j * 2);
++
++						path[j] = wc && wc < 128 ?
++							  (char)wc : '?';
++					}
++					path[plens[i] / 2] = '\0';
++					dev_info(c->dev, " utf16=\"%s\"",
++						 path);
++				}
++				dev_info(c->dev, "\n");
++			}
++			off += 4 + ((plens[i] + 3) & ~3u);
++		}
++		para_num = i;
++	}
++
++	memset(reply, 0, sizeof(reply));
++	put_unaligned_le32(get_unaligned_le32(pkt + 0), reply + 0);
++	put_unaligned_le32(CCCI_FS_TX_CH, reply + 8);
++	put_unaligned_le32(get_unaligned_le32(pkt + 12), reply + 12);
++	put_unaligned_le32(op_id | RPC_RESP_FLAG, reply + 16);
++	/* Reply shape per stock ccci_fsd: most ops go through the
++	 * common tail (para=1, [status]).  0x100e (disk info) is
++	 * para=2 [status, 32B blob].  Both verified accepted.
++	 */
++	if (op_id == 0x100e) {
++		put_unaligned_le32(2, reply + 20);
++		put_unaligned_le32(4, reply + 24);
++		put_unaligned_le32(0, reply + 28);
++		put_unaligned_le32(32, reply + 32);
++		total = 68;
++	} else if (op_id == 0x1012) {
++		/* Find-first: para3 [status, 52B fileinfo, name].
++		 * No backup files in initramfs: status -19, empty name.
++		 */
++		put_unaligned_le32(3, reply + 20);
++		put_unaligned_le32(4, reply + 24);
++		put_unaligned_le32((u32)-19, reply + 28);
++		put_unaligned_le32(52, reply + 32);
++		/* 52 zero bytes (memset above) */
++		put_unaligned_le32(0, reply + 88);
++		total = 92;
++	} else if (op_id == 0x1004) {
++		/* WRITE(handle, data, len): para2 [status, written]. */
++		put_unaligned_le32(2, reply + 20);
++		put_unaligned_le32(4, reply + 24);
++		put_unaligned_le32(0, reply + 28);
++		put_unaligned_le32(4, reply + 32);
++		put_unaligned_le32(para_num > 1 ? plens[1] : 0, reply + 36);
++		total = 40;
++	} else if (op_id == 0x1003) {
++		/* READ(handle, len): para3 [status, bytes, data]. */
++		u32 want = 0;
++
++		if (para_num > 1 && plens[1] >= 4)
++			want = get_unaligned_le32(pdatas[1]);
++		if (want > 2000)
++			want = 2000;
++		put_unaligned_le32(3, reply + 20);
++		put_unaligned_le32(4, reply + 24);
++		put_unaligned_le32(0, reply + 28);
++		put_unaligned_le32(4, reply + 32);
++		put_unaligned_le32(want, reply + 36);
++		put_unaligned_le32(want, reply + 40);
++		/* data zeroed by memset */
++		total = 44 + want;
++	} else if (op_id == 0x1022) {
++		/* para4: [8B, 4B, 4B, 0B] (stat-like reply, zeroed). */
++		put_unaligned_le32(4, reply + 20);
++		put_unaligned_le32(8, reply + 24);
++		put_unaligned_le32(4, reply + 36);
++		put_unaligned_le32(4, reply + 44);
++		put_unaligned_le32(4, reply + 52);
++		put_unaligned_le32(0, reply + 60);
++		total = 64;
++	} else if (op_id == 0x1021) {
++		/* NVM restore-one-file: daemon replies -19 when there
++		 * was nothing to restore; claiming success makes the
++		 * MD retry forever because the file never appears.
++		 */
++		put_unaligned_le32(1, reply + 20);
++		put_unaligned_le32(4, reply + 24);
++		put_unaligned_le32((u32)-19, reply + 28);
++		total = 32;
++	} else {
++		put_unaligned_le32(1, reply + 20);
++		put_unaligned_le32(4, reply + 24);
++		put_unaligned_le32(0, reply + 28);
++		total = 32;
++	}
++	put_unaligned_le32(total, reply + 4);
++	ccci_ring_send(c, 4, reply, total);
++}
++
 +/* Dump and consume one packet from ring q (protocol not yet handled). */
 +static void ccci_dump_packet(struct mtk_ccci *c, int q)
 +{
 +	static u8 pkt[2048];
++	static u32 dumped_mask;
 +	u32 b = ccci_ring_base(q);
 +	u32 rxbuf = b + 32;
 +	u32 rxlen = rd(c, c->smem, b + 16);
@@ -1257,6 +1511,9 @@ index 000000000..1e37e396a
 +	}
 +	ccci_rb_read(c, rxbuf, rxlen, rxr + 8, pkt, data_len);
 +	wr(c, c->smem, b + 8, (rxr + 8 + aligned + 8) % rxlen);
++	if (dumped_mask & (1u << q))
++		return;
++	dumped_mask |= 1u << q;
 +	dev_info(c->dev, "ring%d packet len=%u words:", q, data_len);
 +	shown = data_len < 64 ? data_len : 64;
 +	for (i = 0; i + 4 <= shown; i += 4)
@@ -1407,7 +1664,7 @@ index 000000000..1e37e396a
 +					 rd(c, c->ccif_md, CCIF_RCHNUM),
 +					 rd(c, c->ccif_md, CCIF_ACK));
 +				ccci_dump_ascii(c, 0, 0x800, "ee");
-+				ccci_dump_ascii(c, 0x800, 0x2800, "mdss");
++				ccci_dump_ascii(c, 0x800, 0xf800, "mdss");
 +			}
 +			if ((rch & BIT(16)) && ee_dumped && !ee_acked) {
 +				ee_acked = 1;
@@ -1452,6 +1709,8 @@ index 000000000..1e37e396a
 +						continue;
 +					if (q == 1)
 +						ccci_handle_ring1(c);
++					else if (q == 4)
++						ccci_handle_ring4(c);
 +					else
 +						ccci_dump_packet(c, q);
 +				}
@@ -1523,8 +1782,9 @@ index 000000000..1e37e396a
 +	u32 res = rd(c, c->ccif_ap, CCIF_CHDATA + 0xc);
 +
 +	c->irq_count++;
-+	dev_info(c->dev, "CCIF irq#%u: rch=0x%x dl data1=0x%x reserved=0x%x\n",
-+		 c->irq_count, rch, d1, res);
++	if (c->irq_count <= 32 || !(c->irq_count % 1000))
++		dev_info(c->dev, "CCIF irq#%u: rch=0x%x dl data1=0x%x reserved=0x%x\n",
++			 c->irq_count, rch, d1, res);
 +	wr(c, c->ccif_ap, CCIF_ACK, rch & 0xffffu);
 +	return IRQ_HANDLED;
 +}

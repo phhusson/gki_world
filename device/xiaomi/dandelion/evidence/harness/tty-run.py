@@ -71,19 +71,35 @@ while time.time() < end:
     if b"gkiw> " in buf:
         break
 
+def wr(b):
+    global fd
+    try:
+        os.write(fd, b)
+    except OSError:
+        # Gadget may have re-enumerated (new ttyACM index): reopen once.
+        cand = find_phone()
+        if cand:
+            try:
+                nfd = os.open("/dev/" + cand, os.O_RDWR | os.O_NOCTTY)
+                tty.setraw(nfd)
+                fd = nfd
+                os.write(fd, b)
+            except OSError:
+                pass
+
 time.sleep(0.5)
-os.write(fd, b"\x03")
+wr(b"\x03")
 time.sleep(0.2)
-os.write(fd, b"\n")
+wr(b"\n")
 time.sleep(0.2)
-os.write(fd, b"mdk\n")
-drain(30)
-os.write(fd, b"\x03")
+wr(b"mdk\n")
+drain(120)
+wr(b"\x03")
 time.sleep(0.2)
-os.write(fd, b"\n")
+wr(b"\n")
 time.sleep(0.2)
-os.write(fd, b"dmesg\n")
-drain(8)
+wr(b"dmesg\n")
+drain(20)
 try:
     os.write(fd, b"reset\n")
 except OSError:
