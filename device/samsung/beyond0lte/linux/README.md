@@ -458,6 +458,8 @@ insmod exynosdrm.ko fb_phys=0xca000000
 Useful bring-up knobs: `panel...minimal_init=1` stops after sleep-out and
 TE-on; `panel...keep_panel=1` leaves the panel exactly as S-Boot left it;
 `sw_trig=1` makes the DECON use its software trigger instead of TE;
+`keep_dsim=1` leaves the DSI host untouched, but it currently hangs the
+first modeset and is not usable yet;
 `/sys/kernel/debug/decon_regs` dumps the DECON, IDMA, DSIM connection and a
 live TE count, `/sys/kernel/debug/dsim_regs` dumps the DSIM, and
 `/sys/kernel/debug/decon_timer`, `decon_kick` and `dsim_underrun` are
