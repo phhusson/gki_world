@@ -529,3 +529,12 @@ Live stock DT confirms the runtime feature addresses:
 
 HS2 still times out after these fixes; the remaining gap is not the
 clock/power sequence or the feature addresses.
+
+## CCB/DHL runtime sizes (LK gear 1)
+
+LK's default `md1_ccb_cap_gear = 1` gives a **22 MiB CCB data buffer**:
+2 MiB CCB at md view `0x4e000000`, raw DHL 20 MiB at `0x4e200000`
+(`CCCI_SMEM_SIZE_CCB_DHL 2M + CCCI_SMEM_SIZE_RAW_DHL 20M`).  The driver
+now sends `CCB_SHARE_MEMORY` data size 2 MiB and `DHL_RAW_SHARE_MEMORY`
+size 20 MiB.  HS2 still times out, so the CCB/DHL sizes are not the gate
+either.

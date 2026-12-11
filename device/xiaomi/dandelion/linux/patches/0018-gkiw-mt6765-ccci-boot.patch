@@ -25,7 +25,7 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..8b2857efd
+index 000000000..512ec0370
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
 @@ -0,0 +1,1307 @@
@@ -606,16 +606,16 @@ index 000000000..8b2857efd
 +	d[1] = 0x00008000;
 +	off = ccci_rt_add(c, off, 14, 0x02, d, 8);
 +
-+	/* 15 CCB_SHARE_MEMORY: ctrl + data (misc element). */
++	/* 15 CCB_SHARE_MEMORY: ctrl + 2 MiB CCB data at 0x4e000000. */
 +	d[0] = 0x40018000;
 +	d[1] = 0x00001000;
 +	d[2] = 0x4e000000;
-+	d[3] = 0x00000000;
++	d[3] = 0x00200000;
 +	off = ccci_rt_add(c, off, 15, 0x02, d, 16);
 +
-+	/* 16 DHL_RAW_SHARE_MEMORY (cacheable region, md view 0x4e200000). */
++	/* 16 DHL_RAW_SHARE_MEMORY: 20 MiB at 0x4e200000 (CCB 22 MiB total). */
 +	d[0] = 0x4e200000;
-+	d[1] = 0x00000000;
++	d[1] = 0x01400000;
 +	off = ccci_rt_add(c, off, 16, 0x02, d, 8);
 +
 +	/* 17 DT_NETD_SHARE_MEMORY. */
