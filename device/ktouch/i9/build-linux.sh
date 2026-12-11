@@ -42,15 +42,10 @@ done
 
 KBUILD="make -C $KERNEL ARCH=arm64 CROSS_COMPILE=$CROSS_COMPILE"
 
-$KBUILD defconfig
-"$KERNEL/scripts/kconfig/merge_config.sh" -m -O "$KERNEL" \
-	"$KERNEL/.config" \
-	"$ROOT/soc/mediatek/mt6739/config.fragment" \
-	"$ROOT/device/ktouch/i9/config.fragment" >/dev/null
-$KBUILD olddefconfig
-
 # Blind-bringup instrumentation: memory earlycon, breadcrumbs and the
-# entry-point markers.  It must be applied to a pristine kernel checkout.
+# entry-point markers.  Apply this before configuring: the patch also
+# adds Kconfig symbols (the VDEC driver), and olddefconfig would drop
+# their fragment values if the Kconfig entries did not exist yet.
 for patch in "$ROOT"/global/harness/linux/patches/*.patch; do
 	[ -e "$patch" ] || continue
 	if git -C "$KERNEL" apply --check "$patch" 2>/dev/null; then
@@ -58,6 +53,13 @@ for patch in "$ROOT"/global/harness/linux/patches/*.patch; do
 		git -C "$KERNEL" apply "$patch"
 	fi
 done
+
+$KBUILD defconfig
+"$KERNEL/scripts/kconfig/merge_config.sh" -m -O "$KERNEL" \
+	"$KERNEL/.config" \
+	"$ROOT/soc/mediatek/mt6739/config.fragment" \
+	"$ROOT/device/ktouch/i9/config.fragment" >/dev/null
+$KBUILD olddefconfig
 
 cp "$ROOT/soc/mediatek/mt6739/mt6739.dtsi" \
    "$ROOT/device/ktouch/i9/mt6739-ktouch-i9.dts" \
