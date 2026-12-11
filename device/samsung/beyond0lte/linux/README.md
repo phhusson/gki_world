@@ -480,12 +480,18 @@ register at `0x10830a14`.
 
 Loading `samsung-dsim.ko keep_dsim=1`, the D-PHY and the panel driver with
 `keep_panel=1` leaves the live scanout and the TE counter untouched.  Loading
-`exynosdrm.ko` on top of that still hangs the kernel (the PMIC watchdog then
-resets the board), even with the modeset-path printks removed.  The DECON
-takeover is therefore the last piece: `decon_atomic_enable()` stops the
-bootloader scanout and resets/reprograms the IDMA/DPP before restarting the
-block, and that sequence does not survive a display the bootloader is still
-driving.
+`exynosdrm.ko` on top of that hangs the kernel (the PMIC watchdog does not
+bite while the userspace heartbeat keeps running, so the board stays hung).
+
+`exynosdrm keep_decon=1`, a complete no-op on the DECON registers, still
+hangs.  It also hangs with the panel enable/disable skipped
+(`keep_panel=1`), with the DSI host untouched (`keep_dsim=1`), with the
+modeset-path printks removed, with simpledrm enabled or disabled, and with
+`drm_kms_helper.fbdev_emulation=0`.  The DECON register takeover is therefore
+not the cause: the hang is in the exynos DRM device/fbdev/console
+registration itself.  The next test is to reproduce the load against the
+minimal initramfs used earlier in the bring-up and bisect the DRM
+registration path, rather than the display registers.
 
 A software-triggered frame on a fully reinitialized DSIM leaves the DSIM in
 `FRM_PROCESSING` with abnormal cause 4 and an underrun, even after matching
