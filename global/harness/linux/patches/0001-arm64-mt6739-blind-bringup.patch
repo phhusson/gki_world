@@ -1981,10 +1981,10 @@ index 000000000..fc388ffa9
 +		 mt6739-vdec-vp9.o
 diff --git a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c
 new file mode 100644
-index 000000000..af785ac75
+index 000000000..32050abc4
 --- /dev/null
 +++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c
-@@ -0,0 +1,904 @@
+@@ -0,0 +1,921 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MT6739 video decoder (VDEC), V4L2 stateless prototype.
@@ -2496,6 +2496,7 @@ index 000000000..af785ac75
 +		return;
 +	dev_info(vdev->dev, "VDEC job done state %d\n", state);
 +	vdev->running = NULL;
++	clk_disable_unprepare(vdev->jpg_clk);
 +	clk_disable_unprepare(vdev->venc_clk);
 +	clk_disable_unprepare(vdev->larb_clk);
 +	clk_disable_unprepare(vdev->vdec_clk);
@@ -2564,12 +2565,19 @@ index 000000000..af785ac75
 +	ret = clk_prepare_enable(vdev->vdec_clk);
 +	if (ret)
 +		goto err_pm;
-+	ret = clk_prepare_enable(vdev->larb_clk);
-+	if (ret)
-+		goto err_vdec;
 +	ret = clk_prepare_enable(vdev->venc_clk);
 +	if (ret)
++		goto err_vdec;
++	ret = clk_prepare_enable(vdev->larb_clk);
++	if (ret)
 +		goto err_larb;
++	ret = clk_prepare_enable(vdev->jpg_clk);
++	if (ret)
++		goto err_larb2;
++	/* The vendor powers the codec clocks at open, seconds before the
++	 * first register write.  Give the clock/power domains time to
++	 * settle before resetting the core. */
++	usleep_range(2000, 3000);
 +	/*
 +	 * MT6739 enables translation per LARB port in the NON_SEC_CONx
 +	 * registers (0x380 + 4 * port, bit 0), unlike MT8167's 0xfc0
@@ -2584,8 +2592,11 @@ index 000000000..af785ac75
 +	writel(0x1, vdev->larb + 0x40);
 +	for (i = 0; i < 11; i++)
 +		writel(larb1_vc[i], vdev->larb + 0x200 + 4 * i);
-+	dev_info(vdev->dev, "topckgen cfg0=%08x\n",
-+		 readl(vdev->topckgen + 0x40));
++	dev_info(vdev->dev,
++		 "topckgen cfg0=%08x mfgpll con0=%08x pwr=%08x mmpll con0=%08x pwr=%08x\n",
++		 readl(vdev->topckgen + 0x40),
++		 readl(vdev->apmixed + 0x240), readl(vdev->apmixed + 0x24c),
++		 readl(vdev->apmixed + 0x270), readl(vdev->apmixed + 0x27c));
 +	for (i = 0; i < ARRAY_SIZE(smi_common_init); i++)
 +		writel(smi_common_init[i].val,
 +		       vdev->smi_common + smi_common_init[i].off);
@@ -2613,8 +2624,10 @@ index 000000000..af785ac75
 +			      msecs_to_jiffies(MVDEC_TIMEOUT_MS));
 +	return;
 +
-+err_larb:
++err_larb2:
 +	clk_disable_unprepare(vdev->larb_clk);
++err_larb:
++	clk_disable_unprepare(vdev->venc_clk);
 +err_vdec:
 +	clk_disable_unprepare(vdev->vdec_clk);
 +err_pm:
@@ -2770,8 +2783,9 @@ index 000000000..af785ac75
 +	vdev->mmsys = devm_ioremap(dev, 0x14000000, SZ_4K);
 +	vdev->smi_common = devm_ioremap(dev, 0x14002000, SZ_4K);
 +	vdev->topckgen = devm_ioremap(dev, 0x10000000, SZ_4K);
++	vdev->apmixed = devm_ioremap(dev, 0x1000c000, SZ_4K);
 +	if (!vdev->base || !vdev->larb || !vdev->mmsys || !vdev->smi_common ||
-+	    !vdev->topckgen)
++	    !vdev->topckgen || !vdev->apmixed)
 +		return -ENOMEM;
 +	vdev->vdec_clk = devm_clk_get(dev, "vdec");
 +	if (IS_ERR(vdev->vdec_clk))
@@ -2782,6 +2796,9 @@ index 000000000..af785ac75
 +	vdev->venc_clk = devm_clk_get(dev, "venc");
 +	if (IS_ERR(vdev->venc_clk))
 +		return PTR_ERR(vdev->venc_clk);
++	vdev->jpg_clk = devm_clk_get(dev, "jpgenc");
++	if (IS_ERR(vdev->jpg_clk))
++		return PTR_ERR(vdev->jpg_clk);
 +	rate = clk_get_rate(vdev->vdec_clk);
 +	if (!rate || rate > MVDEC_MAX_RATE)
 +		return dev_err_probe(dev, -ERANGE, "vdec clock %lu Hz\n", rate);
@@ -6160,10 +6177,10 @@ index 000000000..e8541a025
 +}
 diff --git a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec.h b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec.h
 new file mode 100644
-index 000000000..f4dbbd979
+index 000000000..b5c1ae8bb
 --- /dev/null
 +++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec.h
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,210 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * MT6739 video decoder (VDEC), V4L2 stateless prototype.
@@ -6223,9 +6240,11 @@ index 000000000..f4dbbd979
 +	void __iomem *mmsys;
 +	void __iomem *smi_common;
 +	void __iomem *topckgen;
++	void __iomem *apmixed;
 +	struct clk *vdec_clk;
 +	struct clk *larb_clk;
 +	struct clk *venc_clk;
++	struct clk *jpg_clk;
 +	int irq;
 +	struct mutex lock;		/* serialises ioctls */
 +	struct delayed_work watchdog;
@@ -6343,6 +6362,12 @@ index 000000000..f4dbbd979
 +static inline void mvdec_write(struct mvdec_dev *vdev, u32 off, u32 val)
 +{
 +	writel(val, vdev->base + off);
++	/*
++	 * The vendor HAL executes dsb sy after every register write.  The
++	 * reset pulse and the VLD fetch trigger in particular need the
++	 * store to have completed before the next access.
++	 */
++	mb();
 +}
 +
 +/* mt6739-vdec-hevc.c */
