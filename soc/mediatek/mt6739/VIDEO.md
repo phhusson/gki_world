@@ -537,9 +537,36 @@ dumper that issues `VCODEC_LOCKHW` for HEVC_DEC) was attempted to capture
 the stock register state, but the stock kernel does not reach init in
 this environment (dies or stalls during probe; with the 15 s U-Boot
 watchdog disarmed via `gkiw_wdt_preboot=off` it stayed hung and needed a
-physical power-button reset).  It remains the most direct next reference
-if the logging problem (LK overwrites the MTK ram_console/pstore area at
-0x44400000 on every boot; `/dev/mem` to DRAM works since the stock
-kernel has `CONFIG_STRICT_DEVMEM` off) can be solved, e.g. by having the
-dumper write its log to 0x5c000000 and reboot *without* waiting on the
-LOCKHW child.
+physical power-button reset).  A second dumper version (disables the
+TOPRGU watchdog itself via `/dev/mem` once init runs, dumps idle and
+locked state, reboots unconditionally without waiting on the LOCKHW
+child) with the watchdog left armed reset before init; with it disarmed
+the device returned to fastboot in ~15-25 s (init likely ran and
+rebooted), but the stock kernel leaves musb-hdrc wedged across warm
+reboots, so bulk fastboot transfers (`oem pstore`, `getvar`) hang and
+the DRAM log at 0x5c000000 could not be read before a cold reset
+scrambled it.  Stock-boot experiments were stopped there; each attempt
+cost a physical power-button reset.
+
+The mainline IOMMU path was also tried end-to-end (new
+`mediatek,mt6739-smi-larb` gen2_general LARB config in `mtk-smi.c` —
+NON_SEC_CON MMU_EN + BANK_SEL instead of mt8167's 0xf00/0xfc0 mask,
+which is the wrong register generation for MT6739 and likely why the
+historical IOVA attempt failed — plus `iommus = <&m4u 32..42>` on the
+VDEC node).  The domain attached, buffers got IOVAs (e.g. 0xff7f0000),
+LARB1 NON_SEC_CON read back 1, no M4U fault was logged — and the fetch
+still timed out identically.  Together with the physical-address
+attempts this confirms the hang is in the shared
+VDEC→LARB1→SMI-common segment, before the M4U.  The experiment was
+reverted; the tree keeps the stock physical-addressing model.
+
+Remaining suspects for the LARB1→SMI-common hang, none yet tested:
+SMI-common registers the vendor never writes in its basic/profile
+tables (0x200 L1_ARB=0x1b was tried; 0x230/0x234/0x238 FIFO thresholds
+and 0x400-series monitor regs are LK defaults in both boots), DVFSRC /
+MMDVFS clock sequencing beyond the mm_sel parent sweep (stock
+SMI_ZIO params: bus_optimization=0x7, freq-mux allowed, MMDVFS on), and
+whatever the stock kernel's `smi_bus_optimization` clock control does
+at LOCKHW time that the register-level comparison has not captured.
+A working stock register dump (idle and after LOCKHW) remains the
+single most direct way to diff against the mainline state.
