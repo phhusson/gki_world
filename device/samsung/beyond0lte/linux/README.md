@@ -468,9 +468,13 @@ bit 8) and armed from DDI0 TE, but `HW_TE_CNT` does not move and the gpd0 EINT
 pending register stays zero, including with `minimal_init=1` and with the
 bootloader's panel left alone.  The panel has answered a read after sleep-out,
 so the link and the DDIC are alive; `0x35 0x00` and `0x29` were both sent.
-The next steps are to confirm whether this S6E3FA7 needs a first frame before
-it starts emitting TE (the vendor's bootloader may do a software-triggered
-frame first), or whether the S10e routes TE somewhere other than `gpd0-0`.
+The vendor's DSU sequence (`0x2A`/`0x2B`/`0xBA`, the frame size the DDIC has
+to time) is now replicated as well; it did not change the TE behaviour.  A
+runtime read of RDDSM (`0x0A`, bit 7 is TE mode) still times out, so the
+DDIC's post-init state cannot be inspected that way.  The next steps are to
+confirm whether this S6E3FA7 needs a first frame before it starts emitting TE
+(the vendor's bootloader may do a software-triggered frame first), or whether
+the S10e routes TE somewhere other than `gpd0-0`.
 A software-triggered frame currently leaves the DSIM in `FRM_PROCESSING` with
 abnormal cause 4 and an underrun, which is consistent with the DSIM waiting
 for TE before it sends the queued frame.
