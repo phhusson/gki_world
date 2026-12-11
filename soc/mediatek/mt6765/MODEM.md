@@ -264,3 +264,22 @@ the gen-6293 sizes, header `0xEE0000EE`, control (read/write/length) and
 footer `0xFF0000FF`.  Verified on device: no fault, but smem still reads
 0/0/0/0 after release and IRQ 148 stays at 0 hits -- the MD never uses the
 rings because its boot ROM still does not execute the signed firmware.
+
+## Secure-boot state (definitive)
+
+The stock boot evidence shows the SoC secure-boot config is **on**:
+
+```
+evidence/cmdline.txt: androidboot.secureboot=1
+evidence/props.txt:  ro.boot.secureboot = 1
+evidence/cmdline.txt: androidboot.verifiedbootstate=orange
+```
+
+`secureboot=1` is the SBC/efuse state, so the modem image authentication is
+enforced.  The kernel-side CCCI loader does **not** authenticate the image
+(`ccci_init_security()` is a log-only stub); the signed load is done by
+LK/MASP (asfv2) via the cert container, whose entries carry the
+`maddr=0x12345678` MASP sentinel.  Booting via U-Boot skips that load, and
+mainline has no MASP/asfv2 or ATF SMC interface, so `md1rom` is not
+authenticated and the MD boot ROM never executes it.  This cannot be
+completed in mainline without porting the vendor secure-boot path.
