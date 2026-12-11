@@ -479,6 +479,17 @@ A software-triggered frame currently leaves the DSIM in `FRM_PROCESSING` with
 abnormal cause 4 and an underrun, which is consistent with the DSIM waiting
 for TE before it sends the queued frame.
 
+A live dump of S-Boot's display state (done with `gkiw-decon-poke.ko`, before
+any mainline display driver runs) shows the bootloader scans the same
+`0xca000000` framebuffer with the same DECON trigger (`0x1001`) and a working
+command-mode DSIM: `CONFIG=0x04807cff`, `SFRCTRL=0x2`, and a completed frame
+(`INTSRC` frame-done set, `CMD_STATUS` cause 0).  Matching that `CONFIG`
+(EOTP, burst/HSE bits) in `samsung-dsim.c` does not change our result: a
+software-triggered frame still ends in `FRM_PROCESSING`, abnormal cause 4 and
+an underrun, even with a 30 ms DECON OUTFIFO pre-fill.  The remaining
+difference is in how the DECON feeds the DSIM, not in the DSIM config or the
+TE pin.
+
 The stock partitions were pulled from the phone to settle the wiring question:
 the stock base DT (`dtb` partition) has `decon_f_te_on` on `gpd0-0`
 function 0xf and `te_eint` at `0x10830a14`, exactly as the board DT here, and
