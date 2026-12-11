@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..504aa8491
+index 000000000..5e60820f2
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,1193 @@
+@@ -0,0 +1,1262 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -216,9 +216,8 @@ index 000000000..504aa8491
 +
 +static void ccci_gates_on(struct mtk_ccci *c)
 +{
-+	/* Only the CLDMA/MCU bus clocks.  Enabling the full ifr_ccif* set
-+	 * disconnects the AP CCIF SRAM window, so the handshake magic and
-+	 * the MD's SRAM writes would read back as zero.
++	/* Only the CLDMA/MCU gates.  Enabling ifr_ccif_ap/md disconnects the
++	 * AP CCIF SRAM window (verified: the magic reads 0 and HS1 stops).
 +	 */
 +	wr(c, c->infra, INFRA_IFR4_SET, BIT(3));
 +	wr(c, c->infra, INFRA_IFR5_SET, BIT(17));
@@ -516,27 +515,35 @@ index 000000000..504aa8491
 +
 +	memset_io(c->smem + 0xe800, 0, 0x800);
 +
-+	/* BOOT_INFO: boot_channel=CCCI_CONTROL_RX(0), NORMAL_BOOT_ID(0). */
++	/* 0 BOOT_INFO: boot_channel=CCCI_CONTROL_RX(0), NORMAL_BOOT_ID. */
 +	memset(d, 0, sizeof(d));
 +	off = ccci_rt_add(c, off, 0, 0x02, d, 16);
 +
-+	/* CCIF_SHARE_MEMORY: CCISM_MCU, md view 0x40028000, 721 KiB. */
++	/* 1 EXCEPTION_SHARE_MEMORY: EE/debug region, md view 0x40000000. */
++	d[0] = 0x40000000;
++	d[1] = 0x00010000;
++	off = ccci_rt_add(c, off, 1, 0x02, d, 8);
++
++	/* 2 CCIF_SHARE_MEMORY: CCISM_MCU, md view 0x40028000, 721 KiB. */
 +	d[0] = 0x40028000;
 +	d[1] = 0x000b4400;
 +	off = ccci_rt_add(c, off, 2, 0x02, d, 8);
 +
-+	/* MISC_INFO_HIF_DMA_REMAP. */
++	/* 5 MISC_INFO_HIF_DMA_REMAP. */
 +	memset(d, 0, sizeof(d));
 +	off = ccci_rt_add(c, off, 5, 0x02, d, 16);
 +
-+	/* MISC_INFO_RANDOM_SEED_NUM. */
++	/* 6 MISC_INFO_RTC_32K_LESS. */
++	off = ccci_rt_add(c, off, 6, 0x02, d, 16);
++
++	/* 7 MISC_INFO_RANDOM_SEED_NUM. */
 +	d[0] = 0x12345678;
 +	d[1] = 0;
 +	d[2] = 0;
 +	d[3] = 0;
 +	off = ccci_rt_add(c, off, 7, 0x02, d, 16);
 +
-+	/* MISC_INFO_GPS_COCLOCK / SBP_ID / CCCI / CLIB_TIME / C2K. */
++	/* 8 GPS_COCLOCK / 9 SBP_ID / 10 CCCI / 11 CLIB_TIME / 12 C2K. */
 +	memset(d, 0, sizeof(d));
 +	off = ccci_rt_add(c, off, 8, 0x02, d, 16);
 +	off = ccci_rt_add(c, off, 9, 0x02, d, 16);
@@ -544,28 +551,69 @@ index 000000000..504aa8491
 +	off = ccci_rt_add(c, off, 11, 0x02, d, 16);
 +	off = ccci_rt_add(c, off, 12, 0x02, d, 16);
 +
-+	/* MD_IMAGE_START_MEMORY: the LK-loaded md1rom at 0x8e000000. */
++	/* 13 MD_IMAGE_START_MEMORY: LK-loaded md1rom at 0x8e000000. */
 +	d[0] = 0x8e000000;
 +	d[1] = 0x0159eb64;
 +	off = ccci_rt_add(c, off, 13, 0x02, d, 8);
 +
-+	/* CCISM_SHARE_MEMORY: CCISM_SCP, md view 0x40010000, 32 KiB. */
++	/* 14 CCISM_SHARE_MEMORY: CCISM_SCP, md view 0x40010000, 32 KiB. */
 +	d[0] = 0x40010000;
 +	d[1] = 0x00008000;
 +	off = ccci_rt_add(c, off, 14, 0x02, d, 8);
 +
-+	/* EE_AFTER_EPOF / AP_CCMNI_MTU. */
++	/* 15 CCB_SHARE_MEMORY: ctrl + data (misc element). */
++	d[0] = 0x40018000;
++	d[1] = 0x00001000;
++	d[2] = 0x4e000000;
++	d[3] = 0x00000000;
++	off = ccci_rt_add(c, off, 15, 0x02, d, 16);
++
++	/* 16 DHL_RAW_SHARE_MEMORY (cacheable region, md view 0x4e200000). */
++	d[0] = 0x4e200000;
++	d[1] = 0x00000000;
++	off = ccci_rt_add(c, off, 16, 0x02, d, 8);
++
++	/* 17 DT_NETD_SHARE_MEMORY. */
++	d[0] = 0x40019000;
++	d[1] = 0x00001000;
++	off = ccci_rt_add(c, off, 17, 0x02, d, 8);
++
++	/* 18 DT_USB_SHARE_MEMORY. */
++	d[0] = 0x4001a000;
++	d[1] = 0x00001000;
++	off = ccci_rt_add(c, off, 18, 0x02, d, 8);
++
++	/* 19 EE_AFTER_EPOF / 20 AP_CCMNI_MTU. */
 +	memset(d, 0, sizeof(d));
 +	off = ccci_rt_add(c, off, 19, 0x02, d, 16);
 +	off = ccci_rt_add(c, off, 20, 0x02, d, 16);
 +
-+	/* MULTI_MD_MPU (header only). */
++	/* 25 LWA_SHARE_MEMORY (disabled region, size 0). */
++	d[0] = 0x401c0000;
++	d[1] = 0;
++	off = ccci_rt_add(c, off, 25, 0x02, d, 8);
++
++	/* 26 AUDIO_RAW_SHARE_MEMORY. */
++	d[0] = 0x4001b000;
++	d[1] = 0x0000d000;
++	off = ccci_rt_add(c, off, 26, 0x02, d, 8);
++
++	/* 27 MULTI_MD_MPU (header only). */
 +	off = ccci_rt_add(c, off, 27, 0x02, NULL, 0);
 +
-+	/* CCISM_SHARE_MEMORY_EXP: md view 0x400dc400, 121 KiB. */
++	/* 28 CCISM_SHARE_MEMORY_EXP. */
 +	d[0] = 0x400dc400;
 +	d[1] = 0x0001e400;
 +	off = ccci_rt_add(c, off, 28, 0x02, d, 8);
++
++	/* 30 MD_CONSYS_SHARE_MEMORY (cacheable, size 0 for now). */
++	d[0] = 0x4e000000;
++	d[1] = 0;
++	off = ccci_rt_add(c, off, 30, 0x02, d, 8);
++
++	/* 32 MD_MTEE_SHARE_MEMORY_ENABLE. */
++	memset(d, 0, sizeof(d));
++	off = ccci_rt_add(c, off, 32, 0x02, d, 16);
 +
 +	dev_info(c->dev, "rt_data filled to %#x\n", off);
 +}
@@ -863,6 +911,27 @@ index 000000000..504aa8491
 +		 rd(c, c->smem, 0x28008), rd(c, c->smem, 0x2800c),
 +		 rd(c, c->smem, 0x28014), rd(c, c->smem, 0x28018),
 +		 rd(c, c->ccif_ap, CCIF_RCHNUM));
++	dev_info(c->dev,
++		 "ring0 hdr=%#x/%#x ctl=%#x/%#x/%#x %#x/%#x/%#x\n",
++		 rd(c, c->smem, 0x28000), rd(c, c->smem, 0x28004),
++		 rd(c, c->smem, 0x28008), rd(c, c->smem, 0x2800c),
++		 rd(c, c->smem, 0x28010), rd(c, c->smem, 0x28014),
++		 rd(c, c->smem, 0x28018), rd(c, c->smem, 0x2801c));
++	dev_info(c->dev,
++		 "gates ifr3=%#x ifr4=%#x ifr5=%#x magic=%#x mdss=%#x/%#x/%#x/%#x\n",
++		 rd(c, c->infra, 0x88), rd(c, c->infra, 0xa4),
++		 rd(c, c->infra, 0xc0),
++		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x1f4),
++		 rd(c, c->smem, 0x800), rd(c, c->smem, 0x804),
++		 rd(c, c->smem, 0x808), rd(c, c->smem, 0x80c));
++	dev_info(c->dev, "mdss trace:");
++	for (i = 0; i < 32; i++)
++		pr_cont(" %08x", rd(c, c->smem, 0x800 + i * 4));
++	pr_cont("\n");
++	dev_info(c->dev, "md_rt=%#x/%#x/%#x/%#x/%#x/%#x\n",
++		 rd(c, c->smem, 0xf000), rd(c, c->smem, 0xf004),
++		 rd(c, c->smem, 0xf008), rd(c, c->smem, 0xf00c),
++		 rd(c, c->smem, 0xf010), rd(c, c->smem, 0xf014));
 +}
 +
 +static irqreturn_t ccci_irq(int irq, void *data)

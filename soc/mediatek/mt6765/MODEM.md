@@ -465,3 +465,24 @@ at md view `0x4e000000`) and `MISC_INFO_RTC_32K_LESS` (feature 6).  The next
 step is to reproduce that list exactly and see whether the MD leaves HS1.
 
 No MCC/MNC yet.
+
+## HS2 diagnostics (after HS1 works)
+
+- Enabling the CCIF AP/MD clock gates (INFRA_IFR3 bits 23/26) makes the
+  AP CCIF SRAM magic read 0 and HS1 stops.  They must stay off; only the
+  CLDMA/MCU gates (IFR4 bit3, IFR5 bit17) are enabled.
+- The MD **can** write DDR: its boot trace appears at md-smem+0x800
+  (`0xab000002`, `"MCU"`, `"USIP0_USIP0"`, `"SCQ0_SCQ16"`, `"MD32_RAK"`).
+  The "SRAM-only" theory is disproven.
+- CCIF ring 0 header/control are intact (`0xee0000ee`, rx `0x14000`,
+  tx `0x20000`) but the read/write pointers stay 0/0; the MD writes
+  nothing to ring 0 and leaves the md runtime region (0xf000) zero.
+- The full runtime feature list (features 0..32, vendor order) was filled
+  in per `ccci_md_prepare_runtime_data`; HS2 still times out.
+- `ccci_set_mem_access_protection_1st_stage()` /
+  `..._second_stage()` are declared in the vendor tree but not defined
+  (prebuilt/weak).  Their EMI-MPU staging around power-on/HS1 is the
+  likely remaining boot-time gate we cannot reproduce from source.
+- Next: capture the stock kernel's CCCI boot log (from stock `boot.img`)
+  to diff the exact HS1/HS2 sequence, or locate the prebuilt mem-protect
+  code.  No MCC/MNC yet.
