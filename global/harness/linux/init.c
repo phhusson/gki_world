@@ -802,7 +802,8 @@ static void watchdog_daemon(void)
 	int ever_beating = 0;
 	unsigned int heartbeats = 0;
 	time_t attached, last, last_report, last_arm;
-	int wdt, hb;
+	int wdt, hb, wdt2 = -1;
+	const char *wdt2_path = "/dev/watchdog";
 	int mmio = 0;
 	int i;
 
@@ -816,8 +817,10 @@ static void watchdog_daemon(void)
 	 * hard reset lands in EDL/ABL, which the host loop can recover.
 	 */
 	wdt = open("/dev/watchdog1", O_WRONLY);
-	if (wdt < 0)
+	if (wdt < 0) {
 		wdt = open("/dev/watchdog", O_WRONLY);
+		wdt2_path = "/dev/watchdog1";
+	}
 	if (wdt < 0) {
 #ifdef GKIW_WDT_MMIO_BASE
 		if (!mmio_wdt_init()) {
@@ -871,6 +874,11 @@ static void watchdog_daemon(void)
 #endif
 	if (ioctl(wdt, WDIOC_KEEPALIVE, 0))
 		klog("gkiw-wdt: initial keepalive failed: %s\n", strerror(errno));
+	/* Also feed the APCS watchdog if the kernel claimed it: it re-arms
+	 * across s2idle power collapse and bites ~20s after resume. */
+	wdt2 = open(wdt2_path, O_WRONLY);
+	if (wdt2 >= 0)
+		ioctl(wdt2, WDIOC_KEEPALIVE, 0);
 	klog("gkiw-wdt: %us timeout, heartbeat on %s\n", timeout, HBTTY);
 
 	for (;;) {
@@ -922,6 +930,8 @@ static void watchdog_daemon(void)
 			if (stat("/gkiw-heartbeat", &st) == 0)
 				last = st.st_mtime;
 		}
+		if (wdt2 >= 0)
+			ioctl(wdt2, WDIOC_KEEPALIVE, 0);
 		/*
 		 * The APCS wdt enable resets with its power domain across
 		 * s2idle and bites ~20s after resume; disarm it every loop
@@ -1003,11 +1013,38 @@ static void watchdog_daemon(void)
 #define APCS_WDT_BASE	0xb017000
 #define APCS_WDT_EN	0x08
 
+static int apcs_wdt_is_qcom(void)
+{
+	char buf[256];
+	int fd, n, i;
+
+	fd = open("/proc/device-tree/compatible", O_RDONLY);
+	if (fd < 0)
+		return 0;
+	n = read(fd, buf, sizeof(buf));
+	close(fd);
+	if (n < 4)
+		return 0;
+	for (i = 0; i + 4 <= n; i++)
+		if (!memcmp(buf + i, "qcom", 4))
+			return 1;
+	return 0;
+}
+
 static void apcs_wdt_disarm(void)
 {
+	static int disarm_logged;
 	volatile unsigned int *en;
 	void *base;
-	int fd = open("/dev/mem", O_RDWR | O_SYNC);
+	int fd;
+
+	/* The APCS block only exists on QCOM; poking 0xb017000 via
+	 * /dev/mem on other SoCs (e.g. exynos9820) raises an SError
+	 * and panics PID 1 during early init. */
+	if (!apcs_wdt_is_qcom())
+		return;
+
+	fd = open("/dev/mem", O_RDWR | O_SYNC);
 
 	if (fd < 0) {
 		klog("gkiw: no /dev/mem to disarm APCS wdt: %s\n",
@@ -1021,7 +1058,10 @@ static void apcs_wdt_disarm(void)
 	} else {
 		en = (volatile unsigned int *)((char *)base + APCS_WDT_EN);
 		*en = 0;
-		klog("gkiw: APCS watchdog disarmed\n");
+		if (!disarm_logged) {
+			disarm_logged = 1;
+			klog("gkiw: APCS watchdog disarmed\n");
+		}
 		munmap(base, 0x1000);
 	}
 	close(fd);
