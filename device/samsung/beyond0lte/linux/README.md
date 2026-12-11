@@ -479,6 +479,15 @@ A software-triggered frame currently leaves the DSIM in `FRM_PROCESSING` with
 abnormal cause 4 and an underrun, which is consistent with the DSIM waiting
 for TE before it sends the queued frame.
 
+The stock partitions were pulled from the phone to settle the wiring question:
+the stock base DT (`dtb` partition) has `decon_f_te_on` on `gpd0-0`
+function 0xf and `te_eint` at `0x10830a14`, exactly as the board DT here, and
+the board overlay (`dtbo`, EUR OPEN 25) matches the vendor source.  S-Boot
+itself (the `sdb` partition) has the panel table with `0x35 0x00`, so the
+DDIC can be told to output TE.  Copies are kept in `.bootloader/`
+(`stock-exynos9820-base.dts`, `stock-beyond0-25.dts`,
+`sboot-s10e.bin.gz`).
+
 The working display remains S-Boot's `simple-framebuffer` via simpledrm; the
 S2DOS05 panel rails are described and registered.
 
