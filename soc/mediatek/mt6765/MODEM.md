@@ -218,3 +218,24 @@ but still needs the AP-side CCCI handshake before it can run the firmware.
   stage 3 is blocked until MASP is available in mainline.
 - Is the goal just a one-off `AT+COPS=?` for bring-up evidence, or a full
   WWAN stack (data, calls, SMS)?
+
+## Image-format finding (decisive)
+
+`mdbin` on `/dev/mmcblk0p22` shows the `md1rom` payload and the following
+container:
+
+```
+bin @0x204:     f8 9b c6 24 08 00 c0 00 00 48 80 40 00 65 ...
+bin @0x159ed64: 00 00 00 00 00 00 00 00 00 00 00 00 88 16 88 58
+                ad 06 00 00 63 65 72 74 31 ...   ("cert1")
+bin @0x1fee590: 43 48 45 43 4b 5f 48 45 41 44 45 52 ... "MT6293_S"
+```
+
+So `md1rom` is the raw firmware at 0x8e000000, and the `CHECK_HEADER`
+image is a **`prt_img_hdr` certificate container** (`cert1`, `cert2`, ...).
+The MD boot ROM/secure boot needs those certificates (vendor MASP path) to
+authenticate and jump to the firmware.  Mainline has no MASP, which is why
+the core stays in the ROM (boot stats 0x54430007, smem untouched).
+
+This is the real blocker for MCC/MNC: it is not just the CCCI port, it is
+the signed/secure boot path for the modem image.

@@ -676,6 +676,34 @@ static void mdboot_to_tty(void)
 		   MR(ccif, 0x104));
 }
 
+static void mdbin_to_tty(void)
+{
+	static const unsigned long long offs[] = { 0x204, 0x159ed64, 0x1fee590 };
+	static unsigned char b[32];
+	const char *path = "/dev/mmcblk0p22";
+	int fd, i, k;
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		tty_printf("%s: %d\r\n", path, errno);
+		return;
+	}
+	for (i = 0; i < (int)(sizeof(offs) / sizeof(offs[0])); i++) {
+		if (pread(fd, b, sizeof(b), offs[i]) != (ssize_t)sizeof(b)) {
+			tty_printf("off %#llx: read fail\r\n", offs[i]);
+			continue;
+		}
+		tty_printf("bin @%#llx:", offs[i]);
+		for (k = 0; k < (int)sizeof(b); k++)
+			tty_printf(" %02x", b[k]);
+		tty_printf(" | ");
+		for (k = 0; k < (int)sizeof(b); k++)
+			tty_printf("%c", b[k] >= 32 && b[k] < 127 ? b[k] : '.');
+		tty_puts("\r\n");
+	}
+	close(fd);
+}
+
 static void write_file(const char *path, const char *val)
 {
 	int fd = open(path, O_WRONLY);
@@ -1084,6 +1112,8 @@ static void handle(const char *line)
 		}
 	} else if (!strcmp(line, "regs")) {
 		regs_to_tty();
+	} else if (!strcmp(line, "mdbin")) {
+		mdbin_to_tty();
 	} else if (!strcmp(line, "mdk")) {
 		write_file("/sys/bus/platform/devices/md-ccci/boot", "1");
 	} else if (!strcmp(line, "mdalive")) {
