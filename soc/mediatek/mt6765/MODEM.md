@@ -283,3 +283,78 @@ LK/MASP (asfv2) via the cert container, whose entries carry the
 mainline has no MASP/asfv2 or ATF SMC interface, so `md1rom` is not
 authenticated and the MD boot ROM never executes it.  This cannot be
 completed in mainline without porting the vendor secure-boot path.
+
+## Decisive finding: AP cannot write MD DRAM directly (mainline test)
+
+A direct write test in the boot driver:
+
+```
+mdram rw test @+0x3000000: before=0xd0cdd225 after=0xd0cdd225
+```
+
+The `writel` to the md-ram aperture (0x8e000000, `no-map`) is silently
+dropped: the region is read-only from the AP (bus/DEVAPC permission).  This
+means every in-kernel `memcpy_toio()` image load so far never landed.  The
+bytes at 0x8e000000 are LK's preloaded copy (file offset 0x200), not ours.
+
+An mdram survey confirms only `md1rom` is present:
+
+```
+mdram[0x0]       = 0x3c060154   (md1rom vector/prefix)
+mdram[0x1590000] = 0x200000     (end of md1rom)
+mdram[0x1600000] = 0x0
+mdram[0x1700000] = 0x0
+mdram[0x1800000] = 0x0
+mdram[0x2000000] = 0xd0ccd225   (uninitialised DRAM)
+mdram[0x3000000] = 0xd0cdd225
+mdram[0x3f00000] = 0xf3cfe966
+```
+
+So the main modem image is *not* loaded, and the MD parks at stage 7
+(0x54430007/0x53320000), never writing CCIF.
+
+### md1img layout (from the partition)
+
+| file offset | content |
+|---|---|
+| `0x0` | `md1rom` (prt_img_hdr, 22.6 MiB) |
+| `0x159eb64` | `CHECK_HEADER` **MT6765_S00** main modem, `md_img_size=0x1953fc0` (25.3 MiB), `dsp_off=0x7000000`, `dsp_size=0xe00000` |
+| `0x1fee590` | `CHECK_HEADER` **MT6293_S00** DSP (7 MiB) |
+
+The main image belongs at `img_info[IMG_MD].address` (the MD image base,
+0x8e000000) and the DSP at base+0x7000000; the vendor copies them with
+**CLDMA**, which has permission to write MD DRAM.  A direct AP memcpy
+cannot.
+
+### CCIF SRAM window fix (verified)
+
+The magic at CHDATA+0x1f4 was reading 0 because `ccci_gates_on()` enabled
+the full `ifr_ccif*` set (IFR3 bits 12/13/23/26).  Only the CLDMA/MCU gates
+(IFR4 bit3, IFR5 bit17) may be set.  With those:
+
+```
+magic after reset: 0x7274626e 0x40000800 0x2800
+magic after power: 0x7274626e 0x40000800 0x2800
+```
+
+### Other verified fixes
+
+- CCIF1 reset (INFRA_AO 0x150/0x154 bit 8) and clearing both AP/MD SRAM
+  views, before power.
+- MD WDT disabled at the real MD_RGU register 0x200f0100 (the previous
+  0x20000100 write was a no-op).
+- AP/MD protection sequence: the sequence that reaches HS1 is
+  PERI2MD clear 0x18/0x80, MD2PERI clear bit6, then `AP2MD dummy` clear +
+  MD2PERI set bit6 before the boot vector; setting them differently makes
+  the boot ROM stop at 0x54430002 instead of 0x54430007.
+- The MD does **not** send its HS1 query: `irq=0 rch=0 data1=0 res=0`,
+  all CCIF/SMEM words zero, regardless of runtime pre-publish/kick.
+
+### Remaining work
+
+1. Implement a minimal CLDMA TX path to copy md1rom + the MT6765 main
+   image (and DSP at +0x7000000) into MD DRAM.
+2. Then complete HS1/HS2 (CCIF runtime exchange) and the control/RPC
+   channel, and issue `AT+COPS=?` to read MCC/MNC.
+
+Until the image can be loaded with CLDMA, HS1 cannot be reached.

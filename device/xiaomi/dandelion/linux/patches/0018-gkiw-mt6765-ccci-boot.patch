@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..a0b90c3e5
+index 000000000..b6ce462ca
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,541 @@
+@@ -0,0 +1,816 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -78,8 +78,16 @@ index 000000000..a0b90c3e5
 +#define INFRA_AP2MD_DUMMY	0x370
 +#define INFRA_MD2PERI_SET	0x2a8
 +#define INFRA_MD2PERI_CLR	0x2ac
++#define INFRA_MD2PERI_RDY	0x258
++#define INFRA_PERI2MD_SET	0x2a0
 +#define INFRA_PERI2MD_CLR	0x2a4
++#define INFRA_PERI2MD_RDY	0x228
++#define INFRA_MD2PERI_BIT	6
++#define INFRA_PERI2MD_BIT	7
 +#define INFRA_PROT_CLR		0x2a4
++
++#define MD_RGU_BASE		0x200f0000
++#define MD_RGU_WDT_OFF		0x100
 +
 +#define CCIF_CON		0x00
 +#define CCIF_BUSY		0x04
@@ -90,6 +98,14 @@ index 000000000..a0b90c3e5
 +#define CCIF_CHDATA		0x100
 +#define CCIF_SRAM_SIZE		0x200
 +#define H2D_SRAM		15
++#define D2H_SRAM		15
++
++/* INFRA_AO CCIF1 reset: set/clear bit 8.  Clears CCIF busy/ch/irq but
++ * leaves the SRAM contents intact (vendor ccci_reset_ccif_hw).
++ */
++#define INFRA_CCIF_RST_SET	0x150
++#define INFRA_CCIF_RST_CLR	0x154
++#define INFRA_CCIF1_RST		BIT(8)
 +
 +#define MD_BOOT_VECTOR_EN	0x24
 +#define MD_RGU_WDT		0x100
@@ -116,10 +132,12 @@ index 000000000..a0b90c3e5
 +	void __iomem *mdpll;
 +	void __iomem *mdclksw;
 +	void __iomem *mdreg;
++	void __iomem *mdrgu;
 +	void __iomem *stats;
 +	void __iomem *smem;
 +	void __iomem *mdram;
 +	int irq;
++	unsigned int irq_count;
 +	bool booted;
 +};
 +
@@ -148,15 +166,46 @@ index 000000000..a0b90c3e5
 +
 +static void ccci_gates_on(struct mtk_ccci *c)
 +{
-+	/* Only the CLDMA/MCU bus clocks, matching what keeps the AP CCIF
-+	 * window alive across the MD1 power-on on this unit.
++	/* Only the CLDMA/MCU bus clocks.  Enabling the full ifr_ccif* set
++	 * disconnects the AP CCIF SRAM window, so the handshake magic and
++	 * the MD's SRAM writes would read back as zero.
 +	 */
 +	wr(c, c->infra, INFRA_IFR4_SET, BIT(3));
 +	wr(c, c->infra, INFRA_IFR5_SET, BIT(17));
-+	/* Full CCIF clock set now that the AP uses the IRQ/channel path
-+	 * instead of touching the MD's SRAM half directly.
++}
++
++static void ccci_md_pre_access(struct mtk_ccci *c)
++{
++	int i;
++
++	/* Keep the AP<->MD register windows open while the AP sets up the
++	 * MD clocks/PLL (the previous working behaviour).  Only the AP2MD
++	 * dummy flag is cleared so the AP can reach the MD register bank.
 +	 */
-+	wr(c, c->infra, INFRA_IFR3_SET, BIT(12) | BIT(13) | BIT(23) | BIT(26));
++	wr(c, c->infra, INFRA_AP2MD_DUMMY,
++	   rd(c, c->infra, INFRA_AP2MD_DUMMY) & ~BIT(0));
++	wr(c, c->infra, INFRA_PERI2MD_CLR, BIT(INFRA_PERI2MD_BIT));
++	for (i = 0; i < 1000; i++) {
++		if (!(rd(c, c->infra, INFRA_PERI2MD_RDY) & BIT(INFRA_PERI2MD_BIT)))
++			break;
++		udelay(1);
++	}
++	wr(c, c->infra, INFRA_MD2PERI_CLR, BIT(INFRA_MD2PERI_BIT));
++	for (i = 0; i < 1000; i++) {
++		if (!(rd(c, c->infra, INFRA_MD2PERI_RDY) & BIT(INFRA_MD2PERI_BIT)))
++			break;
++		udelay(1);
++	}
++}
++
++static void ccci_md_post_access(struct mtk_ccci *c)
++{
++	/* md1_post_access_md_reg(): let the booted MD reach the AP.  Keep
++	 * the MD->AP protection exactly as the pre-power sequence left it
++	 * (enabled via the original path) and only raise the dummy flag.
++	 */
++	wr(c, c->infra, INFRA_AP2MD_DUMMY,
++	   rd(c, c->infra, INFRA_AP2MD_DUMMY) | BIT(0));
 +}
 +
 +static int ccci_md_power_on(struct mtk_ccci *c)
@@ -164,10 +213,12 @@ index 000000000..a0b90c3e5
 +	u32 v;
 +	int i;
 +
-+	/* AP->MD AXI protection release. */
-+	wr(c, c->infra, INFRA_PROT_CLR, 0x18);
-+	wr(c, c->infra, INFRA_MD2PERI_CLR, 0x40);
-+	wr(c, c->infra, INFRA_PROT_CLR, 0x80);
++	/* Open the AP<->MD bus windows before power-on (the sequence that
++	 * previously reached the MD's HS1 stage).
++	 */
++	wr(c, c->infra, INFRA_PERI2MD_CLR, 0x18);
++	wr(c, c->infra, INFRA_MD2PERI_CLR, BIT(INFRA_MD2PERI_BIT));
++	wr(c, c->infra, INFRA_PERI2MD_CLR, BIT(INFRA_PERI2MD_BIT));
 +
 +	/* MD1 MTCMOS. */
 +	v = rd(c, c->spm, SPM_MD1_PWR_CON);
@@ -293,32 +344,32 @@ index 000000000..a0b90c3e5
 +	wr(c, c->ccif_ap, rt + 0x60, AP_FEATURE_QUERY_PATTERN);
 +}
 +
-+static void ccci_publish_handshake(struct mtk_ccci *c)
++static void ccci_write_ccif_magic(struct mtk_ccci *c)
 +{
-+	int i;
-+
-+	for (i = 0; i < (int)(CCIF_SRAM_SIZE / 4); i++)
-+		wr(c, c->ccif_ap, CCIF_CHDATA + i * 4, 0);
++	/* Tell the MD where the AP modem-shared region lives (MD view). */
 +	wr(c, c->ccif_ap, CCIF_CHDATA + CCIF_SRAM_SIZE - 12, 0x7274626eu);
 +	wr(c, c->ccif_ap, CCIF_CHDATA + CCIF_SRAM_SIZE - 8,
 +	   CCCI_SMEM_MD_BASE + 0x800);
 +	wr(c, c->ccif_ap, CCIF_CHDATA + CCIF_SRAM_SIZE - 4, 0x2800);
++}
 +
-+	/* up_header at 0x1f0 + ap_query_md_feature at 0x200, published while
-+	 * the whole SRAM is still writable (before MD1 power-on).
++static void ccci_ccif_reset(struct mtk_ccci *c)
++{
++	int i;
++
++	/* Reset CCIF1: the vendor does this at every modem start to clear
++	 * busy/ch/IRQ (but not the SRAM).  Without it the MD's D2H_SRAM
++	 * interrupt never reaches the AP.
 +	 */
-+	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x0, 0);
-+	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x4, 236);
-+	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x8, CCCI_CONTROL_TX);
-+	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0xc, MD_INIT_CHK_ID);
++	wr(c, c->infra, INFRA_CCIF_RST_SET, INFRA_CCIF1_RST);
++	wr(c, c->infra, INFRA_CCIF_RST_CLR, INFRA_CCIF1_RST);
 +
-+	ccci_fill_ap_rt(c);
++	for (i = 0; i < (int)(CCIF_SRAM_SIZE / 4); i++) {
++		wr(c, c->ccif_ap, CCIF_CHDATA + i * 4, 0);
++		wr(c, c->ccif_md, CCIF_CHDATA + i * 4, 0);
++	}
 +
-+	/* Queue the AP-ready packet on the SRAM channel before MD1 powers up,
-+	 * while the CCIF control registers are still accessible.
-+	 */
-+	wr(c, c->ccif_ap, CCIF_BUSY, BIT(H2D_SRAM));
-+	wr(c, c->ccif_ap, CCIF_TCHNUM, H2D_SRAM);
++	ccci_write_ccif_magic(c);
 +}
 +
 +static void ccci_send_runtime(struct mtk_ccci *c)
@@ -332,22 +383,131 @@ index 000000000..a0b90c3e5
 +	wr(c, c->ccif_ap, CCIF_TCHNUM, H2D_SRAM);
 +}
 +
++static void ccci_dump_state(struct mtk_ccci *c, const char *tag)
++{
++	u32 i;
++
++	dev_info(c->dev, "%s ccif_ap:", tag);
++	for (i = 0; i < 8; i++)
++		pr_cont(" %#x", rd(c, c->ccif_ap, CCIF_CHDATA + i * 4));
++	pr_cont(" | up:");
++	for (i = 0; i < 8; i++)
++		pr_cont(" %#x", rd(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + i * 4));
++	pr_cont(" | magic:");
++	for (i = 0; i < 4; i++)
++		pr_cont(" %#x", rd(c, c->ccif_ap, CCIF_CHDATA + 0x1f0 + i * 4));
++	pr_cont("\n");
++	dev_info(c->dev, "%s ccif_md:", tag);
++	for (i = 0; i < 8; i++)
++		pr_cont(" %#x", rd(c, c->ccif_md, CCIF_CHDATA + i * 4));
++	pr_cont(" | smem+0x800:");
++	for (i = 0; i < 8; i++)
++		pr_cont(" %#x", rd(c, c->smem, 0x800 + i * 4));
++	pr_cont("\n");
++}
++
++static void ccci_wait_hs1(struct mtk_ccci *c)
++{
++	u32 rch = 0, d1 = 0, res = 0, feat = 0, head = 0, tail = 0;
++	bool md2ap_open = false;
++	int i;
++
++	for (i = 0; i < 400; i++) {
++		rch = rd(c, c->ccif_ap, CCIF_RCHNUM);
++		d1 = rd(c, c->ccif_ap, CCIF_CHDATA + 0x4);
++		res = rd(c, c->ccif_ap, CCIF_CHDATA + 0xc);
++		if ((rch & BIT(D2H_SRAM)) ||
++		    (d1 == MD_INIT_START_BOOT && res == MD_INIT_CHK_ID))
++			break;
++		if (!md2ap_open && i >= 40) {
++			/* The MD boot ROM is parked at HS1.  Open the MD->AP
++			 * window now that the ROM has finished its early boot
++			 * (doing this before the vector makes it fail at
++			 * stats 0x54430002).
++			 */
++			dev_info(c->dev,
++				 "opening MD->AP at HS1: rdy_before=%#x stats=%#x/%#x\n",
++				 rd(c, c->infra, INFRA_MD2PERI_RDY),
++				 rd(c, c->stats, 0x300),
++				 rd(c, c->stats, 0x304));
++			wr(c, c->infra, INFRA_MD2PERI_CLR,
++			   BIT(INFRA_MD2PERI_BIT));
++			{
++				int k;
++
++				for (k = 0; k < 1000; k++) {
++					if (!(rd(c, c->infra,
++						 INFRA_MD2PERI_RDY) &
++					      BIT(INFRA_MD2PERI_BIT)))
++						break;
++					udelay(1);
++				}
++				dev_info(c->dev,
++					 "MD->AP opened: rdy_after=%#x\n",
++					 rd(c, c->infra, INFRA_MD2PERI_RDY));
++			}
++			md2ap_open = true;
++		}
++		if ((i % 100) == 0)
++			dev_info(c->dev, "HS1 wait %d ms: stats %#x/%#x\n",
++				 i * 5, rd(c, c->stats, 0x300),
++				 rd(c, c->stats, 0x304));
++		usleep_range(5000, 6000);
++	}
++
++	head = rd(c, c->ccif_ap, CCIF_CHDATA + 0x10);
++	feat = (rd(c, c->ccif_ap, CCIF_CHDATA + 0x14) >> 8) & 0xff;
++	tail = rd(c, c->ccif_ap, CCIF_CHDATA + 0x10 + 0x44);
++	dev_info(c->dev,
++		 "HS1 %s after %d ms: irq=%u rch=%#x data1=%#x res=%#x head=%#x feat1=%#x tail=%#x\n",
++		 (i < 400) ? "seen" : "TIMEOUT", i * 5, c->irq_count, rch, d1,
++		 res, head, feat, tail);
++	dev_info(c->dev, "post: stats %#x/%#x ap2md=%#x md2peri=%#x peri2md=%#x\n",
++		 rd(c, c->stats, 0x300), rd(c, c->stats, 0x304),
++		 rd(c, c->infra, INFRA_AP2MD_DUMMY),
++		 rd(c, c->infra, INFRA_MD2PERI_RDY),
++		 rd(c, c->infra, INFRA_PERI2MD_RDY));
++	ccci_dump_state(c, "post");
++	if (i >= 400)
++		return;
++
++	wr(c, c->ccif_ap, CCIF_ACK, rch & 0xffffu);
++	dev_info(c->dev, "MD query words: %#x %#x %#x %#x\n",
++		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x10),
++		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x14),
++		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x50),
++		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x54));
++
++	/* Answer HS1 with the AP runtime feature packet. */
++	ccci_send_runtime(c);
++
++	/* HS2: the MD acks the runtime data with a fresh D2H_SRAM packet. */
++	for (i = 0; i < 400; i++) {
++		rch = rd(c, c->ccif_ap, CCIF_RCHNUM);
++		if (rch & BIT(D2H_SRAM))
++			break;
++		usleep_range(5000, 6000);
++	}
++	d1 = rd(c, c->ccif_ap, CCIF_CHDATA + 0x4);
++	res = rd(c, c->ccif_ap, CCIF_CHDATA + 0xc);
++	dev_info(c->dev, "HS2 %s after %d ms: irq=%u rch=%#x data1=%#x res=%#x\n",
++		 (i < 400) ? "seen" : "TIMEOUT", i * 5, c->irq_count, rch, d1,
++		 res);
++	if (i < 400)
++		wr(c, c->ccif_ap, CCIF_ACK, rch & 0xffffu);
++}
++
 +static irqreturn_t ccci_irq(int irq, void *data)
 +{
 +	struct mtk_ccci *c = data;
 +	u32 rch = rd(c, c->ccif_ap, CCIF_RCHNUM);
-+	u32 d0 = rd(c, c->ccif_ap, CCIF_CHDATA + 0x4);
-+	u32 ch = rd(c, c->ccif_ap, CCIF_CHDATA + 0x8);
++	u32 d1 = rd(c, c->ccif_ap, CCIF_CHDATA + 0x4);
 +	u32 res = rd(c, c->ccif_ap, CCIF_CHDATA + 0xc);
 +
-+	dev_info(c->dev, "CCIF irq: rch=0x%x dl data1=0x%x chan=0x%x reserved=0x%x\n",
-+		 rch, d0, ch, res);
++	c->irq_count++;
++	dev_info(c->dev, "CCIF irq#%u: rch=0x%x dl data1=0x%x reserved=0x%x\n",
++		 c->irq_count, rch, d1, res);
 +	wr(c, c->ccif_ap, CCIF_ACK, rch & 0xffffu);
-+
-+	if ((rch & BIT(H2D_SRAM)) || res == MD_INIT_CHK_ID) {
-+		dev_info(c->dev, "HS1 from MD, sending runtime data\n");
-+		ccci_send_runtime(c);
-+	}
 +	return IRQ_HANDLED;
 +}
 +
@@ -451,6 +611,76 @@ index 000000000..a0b90c3e5
 +	return ret;
 +}
 +
++static int ccci_load_main_image(struct mtk_ccci *c)
++{
++	struct file *f;
++	loff_t pos;
++	u8 hdr[0x200];
++	u8 *buf;
++	ssize_t n;
++	u32 mdsize, total;
++	u64 off;
++	int ret = 0;
++
++	f = filp_open("/dev/mmcblk0p22", O_RDONLY, 0);
++	if (IS_ERR(f))
++		return PTR_ERR(f);
++
++	/* The main modem image in md1img: a CHECK_HEADER section at
++	 * 0x159eb64 (platform MT6765_S00).  Its 0x200-byte header is
++	 * followed by the image; the vendor copies the whole thing to
++	 * img_info[IMG_MD].address (the MD image base, 0x8e000000).
++	 */
++	pos = 0x159eb64;
++	n = kernel_read(f, hdr, sizeof(hdr), &pos);
++	if (n != (ssize_t)sizeof(hdr)) {
++		ret = -EIO;
++		goto out;
++	}
++	if (memcmp(hdr, "CHECK_HEADER", 12)) {
++		dev_err(c->dev, "main image: bad magic %*phN\n", 12, hdr);
++		ret = -EINVAL;
++		goto out;
++	}
++	mdsize = get_unaligned_le32(hdr + 176);
++	dev_info(c->dev,
++		 "MT6765 hdr: platform=%.16s img_size=%#x dsp_off=%#x dsp_size=%#x\n",
++		 hdr + 24, mdsize, get_unaligned_le32(hdr + 184),
++		 get_unaligned_le32(hdr + 188));
++	if (mdsize == 0 || mdsize > 0x3000000) {
++		ret = -EINVAL;
++		goto out;
++	}
++	total = 0x200 + mdsize;
++
++	buf = kvmalloc(1 << 20, GFP_KERNEL);
++	if (!buf) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	pos = 0x159eb64;	/* include the CHECK_HEADER itself */
++	off = 0;
++	while (off < total) {
++		size_t want = (total - off) > (1 << 20) ? (1 << 20) :
++			      (total - off);
++
++		n = kernel_read(f, buf, want, &pos);
++		if (n <= 0) {
++			ret = -EIO;
++			break;
++		}
++		memcpy_toio(c->mdram + off, buf, n);
++		off += n;
++	}
++	kvfree(buf);
++	if (!ret)
++		dev_info(c->dev, "main image loaded @0x8e000000 (%#llx bytes)\n",
++			 off);
++out:
++	filp_close(f, NULL);
++	return ret;
++}
++
 +static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
 +			  const char *buf, size_t count)
 +{
@@ -464,26 +694,68 @@ index 000000000..a0b90c3e5
 +	ccci_gates_on(c);
 +	memset_io(c->smem, 0, CCCI_SMEM_SIZE);
 +	ccci_ring_init(c);
-+	ccci_publish_handshake(c);
++	ccci_ccif_reset(c);
++	{
++		u32 before = rd(c, c->mdram, 0x3000000);
++
++		wr(c, c->mdram, 0x3000000, 0x5a5a5a5au);
++		dev_info(dev, "mdram rw test @+0x3000000: before=%#x after=%#x\n",
++			 before, rd(c, c->mdram, 0x3000000));
++	}
++	{
++		static const u32 offs[] = {
++			0, 0x1000, 0x100000, 0x1000000, 0x1590000, 0x1600000,
++			0x1700000, 0x1800000, 0x2000000, 0x3000000, 0x3f00000,
++		};
++		unsigned int oi;
++
++		for (oi = 0; oi < sizeof(offs) / sizeof(offs[0]); oi++)
++			dev_info(dev, "mdram[%#x]=%#x\n", offs[oi],
++				 rd(c, c->mdram, offs[oi]));
++	}
++	dev_info(dev, "magic after reset: %#x %#x %#x\n",
++		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x1f4),
++		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x1f8),
++		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x1fc));
 +	ret = ccci_md_power_on(c);
 +	if (ret) {
 +		dev_err(dev, "MD1 power-on failed: %d\n", ret);
 +		return ret;
 +	}
++	/* The manual MTCMOS/SRAM sequence clears the CCIF SRAM, so restore
++	 * the md-smem pointer before the MD is released.
++	 */
++	ccci_write_ccif_magic(c);
++	dev_info(dev, "magic after power: %#x %#x %#x\n",
++		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x1f4),
++		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x1f8),
++		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x1fc));
++	/* Publish the AP runtime packet now that the SRAM is really
++	 * writable, and tell the MD it is ready on the SRAM channel.
++	 */
++	ccci_send_runtime(c);
++	dev_info(dev, "published runtime + H2D_SRAM kick\n");
 +	dev_info(dev, "MD alive: PWR=%#x PLL=%#x marker=%#x\n",
 +		 rd(c, c->spm, SPM_PWR_STATUS), rd(c, c->mdpll, 0),
 +		 rd(c, c->mdpll, 0xf00));
 +
-+	ret = ccci_read_image(c);
-+	if (ret)
-+		dev_err(dev, "image load failed: %d\n", ret);
++	/* LK already loaded/authenticated the modem in fastboot_init; do not
++	 * overwrite it.  Just confirm the preloaded image is present.
++	 */
++	dev_info(dev, "preloaded image @0x8e000000: %#x %#x %#x\n",
++		 rd(c, c->mdram, 0), rd(c, c->mdram, 4), rd(c, c->mdram, 8));
++	dev_info(dev, "mdram +0x1700000: %#x %#x %#x %#x | +0x1000: %#x\n",
++		 rd(c, c->mdram, 0x1700000), rd(c, c->mdram, 0x1700004),
++		 rd(c, c->mdram, 0x1700008), rd(c, c->mdram, 0x1700200),
++		 rd(c, c->mdram, 0x1000));
 +
++	/* Disable the MD watchdog (vendor uses MD_RGU 0x200f0100). */
 +	wr(c, c->mdreg, MD_RGU_WDT, MD_WDT_KEY);
-+	wr(c, c->mdreg, 0x450, rd(c, c->mdreg, 0x450) | BIT(12));
 +	dev_info(dev, "MD global_con0=%#x\n", rd(c, c->mdreg, 0x450));
 +	st0 = rd(c, c->stats, 0x300);
 +	st1 = rd(c, c->stats, 0x304);
 +	wr(c, c->mdreg, MD_BOOT_VECTOR_EN, 1);
++	ccci_md_post_access(c);
 +	{
 +		int k;
 +		u32 n0 = st0, n1 = st1;
@@ -501,6 +773,8 @@ index 000000000..a0b90c3e5
 +			 rd(c, c->smem, 0), rd(c, c->smem, 4),
 +			 rd(c, c->smem, 8), rd(c, c->smem, 0xc));
 +	}
++
++	ccci_wait_hs1(c);
 +
 +	c->booted = true;
 +	return count;
@@ -532,11 +806,12 @@ index 000000000..a0b90c3e5
 +	c->mdpll = devm_ioremap(&pdev->dev, MDPLL_BASE, 0x1000);
 +	c->mdclksw = devm_ioremap(&pdev->dev, MDCLKSW_BASE, 0x1000);
 +	c->mdreg = devm_ioremap(&pdev->dev, MDREG_BASE, 0x1000);
++	c->mdrgu = devm_ioremap(&pdev->dev, MD_RGU_BASE, 0x1000);
 +	c->stats = devm_ioremap(&pdev->dev, STATS_BASE, 0x1000);
 +	c->smem = devm_ioremap(&pdev->dev, 0x78000000, CCCI_SMEM_SIZE);
 +	c->mdram = devm_ioremap(&pdev->dev, MDRAM_BASE, MDRAM_SIZE);
 +	if (!c->spm || !c->infra || !c->ccif_ap || !c->ccif_md ||
-+	    !c->mdpll || !c->mdreg || !c->stats || !c->mdram)
++	    !c->mdpll || !c->mdreg || !c->mdrgu || !c->stats || !c->mdram)
 +		return -ENOMEM;
 +
 +	c->irq = platform_get_irq(pdev, 0);

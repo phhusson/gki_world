@@ -761,6 +761,43 @@ static void mdbin_to_tty(void)
 	close(fd);
 }
 
+static void mdscan_to_tty(void)
+{
+	static unsigned char buf[256 * 1024];
+	static const char *const marks[] = {
+		"CHECK_HEADER", "MT6765_S00", "MT6293_S00", "MOLY.LR12A",
+		"cert1", "cert2",
+	};
+	const char *path = "/dev/mmcblk0p22";
+	int fd, found[6] = { 0 };
+	unsigned long long off = 0;
+	ssize_t n;
+	size_t i, m;
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		tty_printf("%s: %d\r\n", path, errno);
+		return;
+	}
+	while ((n = pread(fd, buf, sizeof(buf), off)) > 0) {
+		for (i = 0; i + 12 <= (size_t)n; i++) {
+			for (m = 0; m < sizeof(marks) / sizeof(marks[0]); m++) {
+				size_t len = strlen(marks[m]);
+
+				if (found[m] < 3 &&
+				    !memcmp(buf + i, marks[m], len)) {
+					tty_printf("mark %s @%#llx\r\n",
+						   marks[m], off + i);
+					found[m]++;
+				}
+			}
+		}
+		off += n;
+	}
+	tty_printf("scan done\r\n");
+	close(fd);
+}
+
 static void write_file(const char *path, const char *val)
 {
 	int fd = open(path, O_WRONLY);
@@ -913,6 +950,7 @@ static void mdstate_to_tty(void)
 		sizeof(cldma_offs) / sizeof(cldma_offs[0]));
 	md_dump("cldma_pdn", 0x1021b000, 0x1000, cldma_offs,
 		sizeof(cldma_offs) / sizeof(cldma_offs[0]));
+	md_words("mdram", 0x8e000000, 0x1000, 0x000, 16);
 	md_words("md_smem", 0x78000000, 0x1000, 0x000, 24);
 	md_words("ccci", 0x7c000000, 0x1000, 0x000, 16);
 }
@@ -1171,6 +1209,8 @@ static void handle(const char *line)
 		regs_to_tty();
 	} else if (!strcmp(line, "mdcert")) {
 		mdcert_to_tty();
+	} else if (!strcmp(line, "mdscan")) {
+		mdscan_to_tty();
 	} else if (!strcmp(line, "mdbin")) {
 		mdbin_to_tty();
 	} else if (!strcmp(line, "mdk")) {
