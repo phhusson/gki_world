@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..eb870501e
+index 000000000..28af091ca
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,871 @@
+@@ -0,0 +1,974 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -179,15 +179,30 @@ index 000000000..eb870501e
 +{
 +	int i;
 +
-+	/* Keep the AP<->MD register windows open while the AP sets up the
-+	 * MD clocks/PLL (the previous working behaviour).  Only the AP2MD
-+	 * dummy flag is cleared so the AP can reach the MD register bank.
++	/* Vendor md1_pre_access_md_reg(): AP may reach the MD register
++	 * bank, but keep the MD from touching the AP until it is released.
 +	 */
 +	wr(c, c->infra, INFRA_AP2MD_DUMMY,
 +	   rd(c, c->infra, INFRA_AP2MD_DUMMY) & ~BIT(0));
-+	wr(c, c->infra, INFRA_PERI2MD_CLR, BIT(INFRA_PERI2MD_BIT));
++	wr(c, c->infra, INFRA_MD2PERI_SET, BIT(INFRA_MD2PERI_BIT));
 +	for (i = 0; i < 1000; i++) {
-+		if (!(rd(c, c->infra, INFRA_PERI2MD_RDY) & BIT(INFRA_PERI2MD_BIT)))
++		if (rd(c, c->infra, INFRA_MD2PERI_RDY) & BIT(INFRA_MD2PERI_BIT))
++			break;
++		udelay(1);
++	}
++}
++
++static void ccci_md_post_access(struct mtk_ccci *c)
++{
++	int i;
++
++	/* Vendor md1_post_access_md_reg(): stop the AP from poking MD
++	 * registers, let the booted MD reach the AP, then raise the AP2MD
++	 * dummy flag.
++	 */
++	wr(c, c->infra, INFRA_PERI2MD_SET, BIT(INFRA_PERI2MD_BIT));
++	for (i = 0; i < 1000; i++) {
++		if (rd(c, c->infra, INFRA_PERI2MD_RDY) & BIT(INFRA_PERI2MD_BIT))
 +			break;
 +		udelay(1);
 +	}
@@ -197,14 +212,6 @@ index 000000000..eb870501e
 +			break;
 +		udelay(1);
 +	}
-+}
-+
-+static void ccci_md_post_access(struct mtk_ccci *c)
-+{
-+	/* md1_post_access_md_reg(): let the booted MD reach the AP.  Keep
-+	 * the MD->AP protection exactly as the pre-power sequence left it
-+	 * (enabled via the original path) and only raise the dummy flag.
-+	 */
 +	wr(c, c->infra, INFRA_AP2MD_DUMMY,
 +	   rd(c, c->infra, INFRA_AP2MD_DUMMY) | BIT(0));
 +}
@@ -214,16 +221,20 @@ index 000000000..eb870501e
 +	u32 v;
 +	int i;
 +
-+	/* Open the AP<->MD bus windows before power-on (the sequence that
-+	 * previously reached the MD's HS1 stage).
-+	 */
-+	wr(c, c->infra, INFRA_PERI2MD_CLR, 0x18);
-+	wr(c, c->infra, INFRA_MD2PERI_CLR, BIT(INFRA_MD2PERI_BIT));
-+	wr(c, c->infra, INFRA_PERI2MD_CLR, BIT(INFRA_PERI2MD_BIT));
++	/* Vendor step 1: topclkgen MD mux. */
++	wr(c, c->top, 0, rd(c, c->top, 0) & ~((1u << 8) | (1u << 9)));
 +
-+	/* MD1 MTCMOS. */
++	/* Vendor step 3: scpsys MD1 = MTCMOS power-up + bus-protect
++	 * release, in the vendor's exact order (PWR_RST_B=0, PWR_ON,
++	 * PWR_ON_2ND, wait, SRAM_PDN=0, SRAM_ISO=1, ISO=0, CLK_DIS=0,
++	 * RST_B=1, EXTRA=0).
++	 */
 +	v = rd(c, c->spm, SPM_MD1_PWR_CON);
-+	wr(c, c->spm, SPM_MD1_PWR_CON, (v & ~0x1u) | 0x4u | 0x8u);
++	wr(c, c->spm, SPM_MD1_PWR_CON, v & ~0x1u);
++	wr(c, c->spm, SPM_MD1_PWR_CON,
++	   rd(c, c->spm, SPM_MD1_PWR_CON) | 0x4u);
++	wr(c, c->spm, SPM_MD1_PWR_CON,
++	   rd(c, c->spm, SPM_MD1_PWR_CON) | 0x8u);
 +	if (ccci_poll(c, c->spm, SPM_PWR_STATUS, 0x1, 0x1, 1000) ||
 +	    ccci_poll(c, c->spm, SPM_PWR_STATUS_2ND, 0x1, 0x1, 1000))
 +		return -ETIMEDOUT;
@@ -240,16 +251,24 @@ index 000000000..eb870501e
 +	wr(c, c->spm, SPM_MD_EXTRA_PWR_CON,
 +	   rd(c, c->spm, SPM_MD_EXTRA_PWR_CON) & ~0x1u);
 +
-+	/* AP2MD bus + MD clock source. */
-+	wr(c, c->infra, INFRA_AP2MD_DUMMY,
-+	   rd(c, c->infra, INFRA_AP2MD_DUMMY) & ~0x1u);
-+	wr(c, c->infra, INFRA_MD2PERI_SET, BIT(6));
++	/* scpsys bus-protect release: step2:0 (0x18), step2:1 (0x40),
++	 * step1:0 (0x80), exactly as spm_mtcmos_ctrl_md1_bus_prot().
++	 */
++	wr(c, c->infra, INFRA_PERI2MD_CLR, 0x18);
++	wr(c, c->infra, INFRA_MD2PERI_CLR, BIT(INFRA_MD2PERI_BIT));
++	wr(c, c->infra, INFRA_PERI2MD_CLR, BIT(INFRA_PERI2MD_BIT));
++	dev_info(c->dev, "topaxi after release: sta1=%#x sta1_1=%#x\n",
++		 rd(c, c->infra, INFRA_PERI2MD_RDY),
++		 rd(c, c->infra, INFRA_MD2PERI_RDY));
++
++	/* Vendor md1_pre_access_md_reg(), then MD SRCCLKENA. */
++	ccci_md_pre_access(c);
++	dev_info(c->dev, "topaxi after pre: sta1=%#x sta1_1=%#x\n",
++		 rd(c, c->infra, INFRA_PERI2MD_RDY),
++		 rd(c, c->infra, INFRA_MD2PERI_RDY));
 +	wr(c, c->infra, 0xf0c, (rd(c, c->infra, 0xf0c) & ~0xffu) | 0x21u);
 +
-+	/* topclkgen MD mux. */
-+	wr(c, c->top, 0, rd(c, c->top, 0) & ~((1u << 8) | (1u << 9)));
-+
-+	/* MD PLL init. */
++	/* Vendor step 5: MD PLL init. */
 +	for (i = 0; i < 200 && !rd(c, c->mdpll, 0); i++)
 +		usleep_range(20000, 21000);
 +	if (!rd(c, c->mdpll, 0))
@@ -418,6 +437,90 @@ index 000000000..eb870501e
 +	ccci_write_ccif_magic(c);
 +}
 +
++static u32 ccci_rt_add(struct mtk_ccci *c, u32 off, u8 id, u8 support,
++		       const void *data, u32 len)
++{
++	u32 i;
++
++	wr(c, c->smem, off + 0,
++	   (u32)id | ((u32)support << 8));
++	wr(c, c->smem, off + 4, len);
++	for (i = 0; data && i < len; i += 4) {
++		u32 v = 0;
++		u32 n = (len - i) >= 4 ? 4 : (len - i);
++
++		memcpy(&v, (const u8 *)data + i, n);
++		wr(c, c->smem, off + 8 + i, v);
++	}
++	return off + 8 + len;
++}
++
++/* Fill the AP->MD runtime feature list in the md-smem runtime region
++ * (md view 0x4000e800).  Mirrors the vendor's
++ * ccci_md_prepare_runtime_data() for the features the MD needs to leave
++ * HS1 and send HS2.
++ */
++static void ccci_fill_rt_data(struct mtk_ccci *c)
++{
++	u32 d[4];
++	u32 off = 0xe800;
++
++	memset_io(c->smem + 0xe800, 0, 0x800);
++
++	/* BOOT_INFO: boot_channel=CCCI_CONTROL_RX(0), NORMAL_BOOT_ID(0). */
++	memset(d, 0, sizeof(d));
++	off = ccci_rt_add(c, off, 0, 0x02, d, 16);
++
++	/* CCIF_SHARE_MEMORY: CCISM_MCU, md view 0x40028000, 721 KiB. */
++	d[0] = 0x40028000;
++	d[1] = 0x000b4400;
++	off = ccci_rt_add(c, off, 2, 0x02, d, 8);
++
++	/* MISC_INFO_HIF_DMA_REMAP. */
++	memset(d, 0, sizeof(d));
++	off = ccci_rt_add(c, off, 5, 0x02, d, 16);
++
++	/* MISC_INFO_RANDOM_SEED_NUM. */
++	d[0] = 0x12345678;
++	d[1] = 0;
++	d[2] = 0;
++	d[3] = 0;
++	off = ccci_rt_add(c, off, 7, 0x02, d, 16);
++
++	/* MISC_INFO_GPS_COCLOCK / SBP_ID / CCCI / CLIB_TIME / C2K. */
++	memset(d, 0, sizeof(d));
++	off = ccci_rt_add(c, off, 8, 0x02, d, 16);
++	off = ccci_rt_add(c, off, 9, 0x02, d, 16);
++	off = ccci_rt_add(c, off, 10, 0x02, d, 16);
++	off = ccci_rt_add(c, off, 11, 0x02, d, 16);
++	off = ccci_rt_add(c, off, 12, 0x02, d, 16);
++
++	/* MD_IMAGE_START_MEMORY: the LK-loaded md1rom at 0x8e000000. */
++	d[0] = 0x8e000000;
++	d[1] = 0x01953fc0;
++	off = ccci_rt_add(c, off, 13, 0x02, d, 8);
++
++	/* CCISM_SHARE_MEMORY: CCISM_SCP, md view 0x40010000, 32 KiB. */
++	d[0] = 0x40010000;
++	d[1] = 0x00008000;
++	off = ccci_rt_add(c, off, 14, 0x02, d, 8);
++
++	/* EE_AFTER_EPOF / AP_CCMNI_MTU. */
++	memset(d, 0, sizeof(d));
++	off = ccci_rt_add(c, off, 19, 0x02, d, 16);
++	off = ccci_rt_add(c, off, 20, 0x02, d, 16);
++
++	/* MULTI_MD_MPU (header only). */
++	off = ccci_rt_add(c, off, 27, 0x02, NULL, 0);
++
++	/* CCISM_SHARE_MEMORY_EXP: md view 0x400dc400, 121 KiB. */
++	d[0] = 0x400dc400;
++	d[1] = 0x0001e400;
++	off = ccci_rt_add(c, off, 28, 0x02, d, 8);
++
++	dev_info(c->dev, "rt_data filled to %#x\n", off);
++}
++
 +static void ccci_send_runtime(struct mtk_ccci *c)
 +{
 +	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x0, 0);
@@ -425,6 +528,7 @@ index 000000000..eb870501e
 +	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x8, CCCI_CONTROL_TX);
 +	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0xc, MD_INIT_CHK_ID);
 +	ccci_fill_ap_rt(c);
++	ccci_fill_rt_data(c);
 +	wr(c, c->ccif_ap, CCIF_BUSY, BIT(H2D_SRAM));
 +	wr(c, c->ccif_ap, CCIF_TCHNUM, H2D_SRAM);
 +}
@@ -523,6 +627,10 @@ index 000000000..eb870501e
 +		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x14),
 +		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x50),
 +		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x54));
++	dev_info(c->dev, "MD feat:");
++	for (i = 0; i < 16; i++)
++		pr_cont(" %08x", rd(c, c->ccif_ap, CCIF_CHDATA + 0x14 + i * 4));
++	pr_cont("\n");
 +
 +	/* Answer HS1 with the AP runtime feature packet. */
 +	ccci_send_runtime(c);
@@ -785,11 +893,6 @@ index 000000000..eb870501e
 +		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x1f4),
 +		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x1f8),
 +		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x1fc));
-+	/* Publish the AP runtime packet now that the SRAM is really
-+	 * writable, and tell the MD it is ready on the SRAM channel.
-+	 */
-+	ccci_send_runtime(c);
-+	dev_info(dev, "published runtime + H2D_SRAM kick\n");
 +	dev_info(dev, "MD alive: PWR=%#x PLL=%#x marker=%#x\n",
 +		 rd(c, c->spm, SPM_PWR_STATUS), rd(c, c->mdpll, 0),
 +		 rd(c, c->mdpll, 0xf00));

@@ -398,3 +398,43 @@ magic after power: 0x7274626e 0x40000800 0x2800
   the boot ROM stop at 0x54430002 instead of 0x54430007.
 - The MD does **not** send its HS1 query: `irq=0 rch=0 data1=0 res=0`,
   all CCIF/SMEM words zero, regardless of runtime pre-publish/kick.
+
+## HS1 reached (verified)
+
+The missing kernel-side piece was the vendor's **scpsys MD1 power/bus-protect
+order**, not the image load (LK loads the modem in fastboot, before
+`platform_sec_post_init()` locks DEVAPC/EMI-MPU):
+
+1. topclkgen MD mux
+2. MTCMOS: RST_B=0, PWR_ON, PWR_ON_2ND, wait, SRAM_PDN=0, SRAM_ISO=1,
+   ISO=0, CLK_DIS=0, RST_B=1, EXTRA=0
+3. bus-protect release: `TOPAXI_PROTECTEN_CLR(0x2a4)=0x18`,
+   `TOPAXI_PROTECTEN_1_CLR(0x2ac)=0x40`, `0x2a4=0x80`
+4. `md1_pre_access_md_reg`: AP2MD dummy=0, set `0x2a8=0x40` (MD->AP off),
+   wait RDY
+5. SRCCLKENA=0x21, PLL, WDT
+6. `MD_BOOT_VECTOR_EN=1`, then `md1_post_access_md_reg`: set `0x2a0=0x80`
+   (AP->MD off), clear `0x2ac=0x40` (MD->AP on), set AP2MD dummy=1
+
+Result:
+
+```
+CCIF irq#1: rch=0x8000 data1=0x0 reserved=0x5555ffff
+HS1 seen after 30 ms: head=0x49434343 (MD_FEATURE_QUERY_PATTERN)
+MD feat: 03030302 03030303 ... (feature0 BOOT_INFO=MUST, rest optional)
+```
+
+The AP now answers HS1 through the CCIF SRAM with `ap_query_md_feature` and a
+runtime-feature list at md-smem `0x4000e800` (BOOT_INFO, CCIF/CCISM/CCISM_EXP
+share memory, MD_IMAGE_START_MEMORY, MULTI_MD_MPU, misc elements).
+
+## HS2 transport (next)
+
+After the CCIF boot handshake the MD's HS2/control packet is delivered on the
+**CLDMA control queue (queue 0)**, which the vendor initialises in
+`ccci_md_hif_start(stage 1)` and starts after the boot vector
+(`cldma_reset`/`cldma_start`).  Our driver does not set up CLDMA, so HS2 never
+arrives (`HS2 TIMEOUT ... rch=0x10000`, which is the MD's ack of the AP's
+H2D_SRAM packet, not a new D2H packet).  The next port step is the minimal
+CLDMA queue-0 RX/TX setup and its IRQ (SPI 165), then the control/RPC channel
+and `AT+COPS=?`.
