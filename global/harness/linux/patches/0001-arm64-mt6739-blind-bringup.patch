@@ -1981,7 +1981,7 @@ index 000000000..fc388ffa9
 +		 mt6739-vdec-vp9.o
 diff --git a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c
 new file mode 100644
-index 0000000..1111111
+index 000000000..d7cb1faf8
 --- /dev/null
 +++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c
 @@ -0,0 +1,943 @@
@@ -2930,10 +2930,10 @@ index 0000000..1111111
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-h264.c b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-h264.c
 new file mode 100644
-index 0000000..1111111
+index 000000000..a8d699fc8
 --- /dev/null
 +++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-h264.c
-@@ -0,0 +1,930 @@
+@@ -0,0 +1,932 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MT6739 VDEC: H.264 register programming.
@@ -3320,13 +3320,15 @@ index 0000000..1111111
 +	mvdec_write(vdev, MVDEC_MC + 0x24, 6);		/* H.264 */
 +	mvdec_write(vdev, MVDEC_VLD + 0xb4, pa >> 6);	/* VFIFO start */
 +	mvdec_write(vdev, MVDEC_VLD + 0xb8, end >> 6);	/* VFIFO end */
-+	/* Bit 28 selects the M4U path.  The vendor HAL actually programs
-+	 * physical addresses (it resolves them in the kernel), so the retry
-+	 * clears it and uses the physical address instead. */
-+	if (phys)
-+		mvdec_rmw(vdev, MVDEC_VLD + 0xec, BIT(28), 0);
-+	else
-+		mvdec_rmw(vdev, MVDEC_VLD + 0xec, 0, BIT(28));
++	/*
++	 * H264_HAL_InitH264BarrelShift always ORs bit 28 into VLD+0xec, even
++	 * though the stock kernel feeds physical addresses (the VDEC is not
++	 * behind the M4U).  On MT6739 the bit is therefore part of the fetch
++	 * setup, not an "IOVA" selector: set it for both address modes and
++	 * let the LARB translation bit decide whether the address is
++	 * translated.
++	 */
++	mvdec_rmw(vdev, MVDEC_VLD + 0xec, 0, BIT(28));
 +	mvdec_write(vdev, MVDEC_VLD_TOP + 0x28, pred);
 +	avld_write(vdev, AVLD_SHIFTER_RESET, 1);
 +	avld_write(vdev, AVLD_SHIFTER_RESET, 0);
@@ -3866,10 +3868,10 @@ index 0000000..1111111
 +}
 diff --git a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-hevc.c b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-hevc.c
 new file mode 100644
-index 000000000..340df5784
+index 000000000..069cd08ae
 --- /dev/null
 +++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-hevc.c
-@@ -0,0 +1,1182 @@
+@@ -0,0 +1,1209 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MT6739 VDEC: HEVC register programming.
@@ -6308,7 +6310,7 @@ index 000000000..e8541a025
 +}
 diff --git a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec.h b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec.h
 new file mode 100644
-index 0000000..1111111
+index 000000000..b5c1ae8bb
 --- /dev/null
 +++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec.h
 @@ -0,0 +1,210 @@
@@ -6678,7 +6680,7 @@ index 69717efef..fdbd60e7e 100644
  	}
  
 diff --git a/drivers/pmdomain/mediatek/mtk-scpsys.c b/drivers/pmdomain/mediatek/mtk-scpsys.c
-index 1a80c1537..efe99b0b6 100644
+index 1a80c1537..f017123ce 100644
 --- a/drivers/pmdomain/mediatek/mtk-scpsys.c
 +++ b/drivers/pmdomain/mediatek/mtk-scpsys.c
 @@ -16,6 +16,7 @@
@@ -6689,7 +6691,7 @@ index 1a80c1537..efe99b0b6 100644
  #include <dt-bindings/power/mt7622-power.h>
  #include <dt-bindings/power/mt7623a-power.h>
  #include <dt-bindings/power/mt8173-power.h>
-@@ -1031,6 +1032,40 @@ static const struct scp_soc_data mt2712_data = {
+@@ -1031,6 +1032,45 @@ static const struct scp_soc_data mt2712_data = {
  	.bus_prot_reg_update = false,
  };
  
@@ -6735,7 +6737,7 @@ index 1a80c1537..efe99b0b6 100644
  static const struct scp_soc_data mt6797_data = {
  	.domains = scp_domain_data_mt6797,
  	.num_domains = ARRAY_SIZE(scp_domain_data_mt6797),
-@@ -1086,6 +1121,9 @@ static const struct of_device_id of_scpsys_match_tbl[] = {
+@@ -1086,6 +1126,9 @@ static const struct of_device_id of_scpsys_match_tbl[] = {
  	}, {
  		.compatible = "mediatek,mt2712-scpsys",
  		.data = &mt2712_data,
@@ -6758,10 +6760,10 @@ index 09feb454a..cdf471269 100644
  	.probe = mt6357_regulator_probe,
  	.id_table = mt6357_platform_ids,
 diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
-index d7293977f..676819e56 100644
+index d7293977f..1876f0151 100644
 --- a/drivers/soc/mediatek/Kconfig
 +++ b/drivers/soc/mediatek/Kconfig
-@@ -69,6 +69,15 @@ config MTK_MMSYS
+@@ -69,6 +69,33 @@ config MTK_MMSYS
  	  Say yes here to add support for the MediaTek Multimedia
  	  Subsystem (MMSYS).
  
@@ -6774,20 +6776,453 @@ index d7293977f..676819e56 100644
 +	  and MM power domains, enables the VDEC/LARB gates and logs the
 +	  register blocks' reset values.  It writes no decoder register.
 +
++config MTK_MT6739_DEVINFO
++	tristate "MediaTek MT6739 efuse devinfo"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on OF
++	help
++	  Read the efuse segments that the MTK preloader/LK pass to the
++	  kernel in /chosen/atag,devinfo and expose them through
++	  /proc/efuse and /dev/devmap.  The driver can also fall back to
++	  the LK device tree left at tags_addr.
++
++config MTK_MT6739_LOGSTORE
++	tristate "MediaTek MT6739 preloader/LK log store"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on OF
++	help
++	  Expose the reserved DRAM region where the MTK preloader and LK
++	  keep their console as /proc/lk.
++
  config MTK_SVS
  	tristate "MediaTek Smart Voltage Scaling(SVS)"
  	depends on NVMEM_MTK_EFUSE && NVMEM
 diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
-index 0665573e3..fdba7eac4 100644
+index 0665573e3..d356f6e10 100644
 --- a/drivers/soc/mediatek/Makefile
 +++ b/drivers/soc/mediatek/Makefile
-@@ -7,5 +7,6 @@ obj-$(CONFIG_MTK_PMIC_WRAP) += mtk-pmic-wrap.o
+@@ -7,5 +7,8 @@ obj-$(CONFIG_MTK_PMIC_WRAP) += mtk-pmic-wrap.o
  obj-$(CONFIG_MTK_REGULATOR_COUPLER) += mtk-regulator-coupler.o
  obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o
  obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
 +obj-$(CONFIG_MTK_MT6739_VDEC_PROBE) += mt6739-vdec-probe.o
++obj-$(CONFIG_MTK_MT6739_DEVINFO) += mt6739-devinfo.o
++obj-$(CONFIG_MTK_MT6739_LOGSTORE) += mt6739-logstore.o
  obj-$(CONFIG_MTK_SVS) += mtk-svs.o
  obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
+diff --git a/drivers/soc/mediatek/mt6739-devinfo.c b/drivers/soc/mediatek/mt6739-devinfo.c
+new file mode 100644
+index 000000000..f2bce549a
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6739-devinfo.c
+@@ -0,0 +1,307 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6739 efuse devinfo.
++ *
++ * LK reads the SoC efuse map and passes the decoded segments to the kernel
++ * as /chosen/atag,devinfo in the device tree it leaves at tags_addr.  On the
++ * K-Touch i9 that tree is at 0x44000000, which this driver maps when no
++ * atag,devinfo property is present in the kernel's own device tree.
++ *
++ * The layout is the one used by the vendor devinfo driver:
++ *
++ *	struct devinfo_tag {
++ *		u32 data_size;
++ *		u32 data[];
++ *	};
++ *
++ * with data[10] holding 0x56ab0000 | hrid_words and the HRID starting at
++ * data[12].  /proc/efuse prints everything; /dev/devmap implements the
++ * vendor READ_DEV_DATA ioctl so existing userspace helpers keep working.
++ */
++
++#include <linux/compat.h>
++#include <linux/device.h>
++#include <linux/io.h>
++#include <linux/libfdt.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++
++#define DEVINFO_MAX_WORDS	300
++#define DEVINFO_SEGCODE_INDEX	30
++#define HRID_SIZE_INDEX		10
++#define HRID_FIRST_WORD		12
++#define HRID_MAGIC		0x56ab0000
++#define HRID_DEFAULT_WORDS	2
++#define HRID_MAX_WORDS		8
++
++#define DEV_IOC_MAGIC		'd'
++#define READ_DEV_DATA		_IOR(DEV_IOC_MAGIC, 1, unsigned int)
++
++struct mtk_devinfo {
++	struct device *dev;
++	void *lk_fdt;
++	void __iomem *efuse_dbg;
++	u32 *data;
++	u32 size;
++	u32 hrid_words;
++	bool misc_registered;
++};
++
++static int mtk_devinfo_parse_blob(struct mtk_devinfo *di, const void *blob,
++				  int len)
++{
++	const u32 *p = blob;
++	u32 size;
++
++	if (len < 4)
++		return -EINVAL;
++
++	memcpy(&size, p, sizeof(size));
++	if (size > DEVINFO_MAX_WORDS || 4 + size * 4 > len) {
++		dev_warn(di->dev, "bad devinfo size %u (property %d bytes)\n",
++			 size, len);
++		return -EINVAL;
++	}
++
++	di->data = kcalloc(size, sizeof(*di->data), GFP_KERNEL);
++	if (!di->data)
++		return -ENOMEM;
++	memcpy(di->data, p + 1, size * 4);
++	di->size = size;
++
++	di->hrid_words = HRID_DEFAULT_WORDS;
++	if (size > HRID_SIZE_INDEX) {
++		u32 tag = di->data[HRID_SIZE_INDEX];
++
++		if ((tag & 0xffff0000) == HRID_MAGIC) {
++			u32 n = tag & 0xffff;
++
++			di->hrid_words = clamp(n, HRID_DEFAULT_WORDS,
++					       HRID_MAX_WORDS);
++		}
++	}
++
++	return 0;
++}
++
++static int mtk_devinfo_parse(struct mtk_devinfo *di)
++{
++	struct device_node *chosen;
++	const void *prop;
++	int len, off;
++
++	/* First try the device tree the kernel was booted with. */
++	chosen = of_find_node_by_path("/chosen");
++	if (chosen) {
++		prop = of_get_property(chosen, "atag,devinfo", &len);
++		of_node_put(chosen);
++		if (prop && !mtk_devinfo_parse_blob(di, prop, len))
++			return 0;
++	}
++
++	/* Fall back to the FDT that LK left at tags_addr. */
++	if (!di->lk_fdt)
++		return -ENOENT;
++	if (fdt_check_header(di->lk_fdt)) {
++		dev_warn(di->dev, "no FDT at the lk-fdt region\n");
++		return -EINVAL;
++	}
++	off = fdt_path_offset(di->lk_fdt, "/chosen");
++	if (off < 0) {
++		dev_warn(di->dev, "lk FDT has no /chosen\n");
++		return -ENOENT;
++	}
++	prop = fdt_getprop(di->lk_fdt, off, "atag,devinfo", &len);
++	if (!prop)
++		return -ENOENT;
++
++	return mtk_devinfo_parse_blob(di, prop, len);
++}
++
++static int mtk_devinfo_show(struct seq_file *m, void *v)
++{
++	struct mtk_devinfo *di = m->private;
++	unsigned int i;
++
++	seq_printf(m, "MT6739 efuse devinfo: %u words\n", di->size);
++	seq_printf(m, "segment code: 0x%08x\n",
++		   di->size > DEVINFO_SEGCODE_INDEX ?
++		   di->data[DEVINFO_SEGCODE_INDEX] : 0);
++
++	seq_puts(m, "hrid:");
++	if (di->size >= HRID_FIRST_WORD + di->hrid_words) {
++		for (i = 0; i < di->hrid_words; i++)
++			seq_printf(m, " %08x", di->data[HRID_FIRST_WORD + i]);
++	} else {
++		seq_puts(m, " (missing)");
++	}
++	seq_puts(m, "\n\n");
++
++	seq_puts(m, "index  value\n");
++	for (i = 0; i < di->size; i++)
++		seq_printf(m, "%5u  %08x%s\n", i, di->data[i],
++			   di->data[i] ? "" : " .");
++
++	seq_puts(m, "\nraw:");
++	for (i = 0; i < di->size; i++) {
++		if (!(i % 8))
++			seq_puts(m, "\n");
++		seq_printf(m, " %08x", di->data[i]);
++	}
++	seq_puts(m, "\n");
++
++	if (di->efuse_dbg) {
++		seq_puts(m, "\nefuse_dbg@10004000 (first 256 bytes):\n");
++		for (i = 0; i < 0x100; i += 16) {
++			seq_printf(m, "%03x: %08x %08x %08x %08x\n", i,
++				   readl(di->efuse_dbg + i),
++				   readl(di->efuse_dbg + i + 4),
++				   readl(di->efuse_dbg + i + 8),
++				   readl(di->efuse_dbg + i + 12));
++		}
++	}
++
++	return 0;
++}
++
++static long mtk_devinfo_ioctl(struct file *file, unsigned int cmd,
++			      unsigned long arg)
++{
++	struct mtk_devinfo *di = file->private_data;
++	unsigned int index, value;
++
++	if (cmd != READ_DEV_DATA)
++		return -ENOTTY;
++	if (copy_from_user(&index, (void __user *)arg, sizeof(index)))
++		return -EFAULT;
++	if (index >= di->size)
++		return -EINVAL;
++
++	value = di->data[index];
++	if (copy_to_user((void __user *)arg, &value, sizeof(value)))
++		return -EFAULT;
++
++	return 0;
++}
++
++static int mtk_devinfo_open(struct inode *inode, struct file *file)
++{
++	file->private_data = inode->i_private;
++	return 0;
++}
++
++#ifdef CONFIG_COMPAT
++static long mtk_devinfo_compat_ioctl(struct file *file, unsigned int cmd,
++				     unsigned long arg)
++{
++	return mtk_devinfo_ioctl(file, cmd, (unsigned long)compat_ptr(arg));
++}
++#endif
++
++static const struct file_operations mtk_devinfo_fops = {
++	.owner = THIS_MODULE,
++	.open = mtk_devinfo_open,
++	.unlocked_ioctl = mtk_devinfo_ioctl,
++#ifdef CONFIG_COMPAT
++	.compat_ioctl = mtk_devinfo_compat_ioctl,
++#endif
++	.llseek = noop_llseek,
++};
++
++static struct miscdevice mtk_devinfo_misc = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "devmap",
++	.fops = &mtk_devinfo_fops,
++	.mode = 0444,
++};
++
++static int mtk_devinfo_probe(struct platform_device *pdev)
++{
++	struct mtk_devinfo *di;
++	struct resource *res;
++	int ret;
++
++	di = devm_kzalloc(&pdev->dev, sizeof(*di), GFP_KERNEL);
++	if (!di)
++		return -ENOMEM;
++	di->dev = &pdev->dev;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "fdt");
++	if (!res)
++		res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (res) {
++		di->lk_fdt = devm_memremap(&pdev->dev, res->start,
++					   resource_size(res), MEMREMAP_WB);
++		if (!di->lk_fdt)
++			return -ENOMEM;
++	}
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "efuse-dbg");
++	if (res) {
++		di->efuse_dbg = devm_memremap(&pdev->dev, res->start,
++					      resource_size(res), MEMREMAP_WB);
++		if (!di->efuse_dbg)
++			return -ENOMEM;
++	}
++
++	ret = mtk_devinfo_parse(di);
++	if (ret) {
++		dev_err(&pdev->dev, "cannot read the efuse devinfo: %d\n", ret);
++		return ret;
++	}
++
++	platform_set_drvdata(pdev, di);
++
++	proc_create_single_data("efuse", 0444, NULL, mtk_devinfo_show, di);
++
++	mtk_devinfo_misc.parent = &pdev->dev;
++	mtk_devinfo_misc.fops = &mtk_devinfo_fops;
++	ret = misc_register(&mtk_devinfo_misc);
++	if (ret)
++		dev_warn(&pdev->dev, "cannot register /dev/devmap: %d\n", ret);
++	else
++		di->misc_registered = true;
++
++	dev_info(&pdev->dev,
++		 "efuse devinfo: %u words, segment code 0x%08x, %u HRID words\n",
++		 di->size,
++		 di->size > DEVINFO_SEGCODE_INDEX ?
++		 di->data[DEVINFO_SEGCODE_INDEX] : 0,
++		 di->hrid_words);
++
++	return 0;
++}
++
++static void mtk_devinfo_remove(struct platform_device *pdev)
++{
++	struct mtk_devinfo *di = platform_get_drvdata(pdev);
++
++	if (di->misc_registered)
++		misc_deregister(&mtk_devinfo_misc);
++	remove_proc_entry("efuse", NULL);
++}
++
++static const struct of_device_id mtk_devinfo_of_match[] = {
++	{ .compatible = "gkiw,mt6739-devinfo" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mtk_devinfo_of_match);
++
++static struct platform_driver mtk_devinfo_driver = {
++	.probe = mtk_devinfo_probe,
++	.remove = mtk_devinfo_remove,
++	.driver = {
++		.name = "mtk6739-devinfo",
++		.of_match_table = mtk_devinfo_of_match,
++	},
++};
++module_platform_driver(mtk_devinfo_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6739 efuse devinfo");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/mediatek/mt6739-logstore.c b/drivers/soc/mediatek/mt6739-logstore.c
+new file mode 100644
+index 000000000..b73cb838e
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6739-logstore.c
+@@ -0,0 +1,94 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6739 preloader/LK log store.
++ *
++ * The MTK boot chain keeps the preloader and LK console in a reserved DRAM
++ * region (mblock-2-log_store) that is still intact when Linux boots.  On the
++ * K-Touch i9 it lives at 0x7ff7f000 and is described by the boot device tree
++ * as a "gkiw,mt6739-logstore" node.  Expose it as /proc/lk, the counterpart
++ * of the vendor kernel's /proc/last_kmsg bootloader section.
++ */
++
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++
++struct mtk_logstore {
++	const void *base;
++	size_t size;
++};
++
++static int mtk_logstore_show(struct seq_file *m, void *v)
++{
++	struct mtk_logstore *ls = m->private;
++	const u8 *p = ls->base;
++	size_t len = ls->size;
++
++	/* The region starts with a small zeroed header. */
++	while (len && !p[0]) {
++		p++;
++		len--;
++	}
++	while (len && !p[len - 1])
++		len--;
++
++	seq_write(m, p, len);
++	return 0;
++}
++
++static int mtk_logstore_probe(struct platform_device *pdev)
++{
++	struct mtk_logstore *ls;
++	struct resource *res;
++
++	ls = devm_kzalloc(&pdev->dev, sizeof(*ls), GFP_KERNEL);
++	if (!ls)
++		return -ENOMEM;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "lk");
++	if (!res)
++		res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -ENODEV;
++
++	ls->size = resource_size(res);
++	ls->base = devm_memremap(&pdev->dev, res->start, ls->size,
++				 MEMREMAP_WB);
++	if (!ls->base)
++		return -ENOMEM;
++
++	platform_set_drvdata(pdev, ls);
++	proc_create_single_data("lk", 0444, NULL, mtk_logstore_show, ls);
++
++	dev_info(&pdev->dev, "LK/preloader log at %pa, %zu bytes\n",
++		 &res->start, ls->size);
++
++	return 0;
++}
++
++static void mtk_logstore_remove(struct platform_device *pdev)
++{
++	remove_proc_entry("lk", NULL);
++}
++
++static const struct of_device_id mtk_logstore_of_match[] = {
++	{ .compatible = "gkiw,mt6739-logstore" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mtk_logstore_of_match);
++
++static struct platform_driver mtk_logstore_driver = {
++	.probe = mtk_logstore_probe,
++	.remove = mtk_logstore_remove,
++	.driver = {
++		.name = "mtk6739-logstore",
++		.of_match_table = mtk_logstore_of_match,
++	},
++};
++module_platform_driver(mtk_logstore_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6739 preloader/LK log store");
++MODULE_LICENSE("GPL");
 diff --git a/drivers/soc/mediatek/mt6739-mmsys.h b/drivers/soc/mediatek/mt6739-mmsys.h
 new file mode 100644
 index 000000000..828e409d2

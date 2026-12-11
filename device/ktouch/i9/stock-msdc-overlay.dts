@@ -638,4 +638,36 @@
 			};
 		};
 	};
+
+	/*
+	 * LK leaves its device tree (with /chosen/atag,devinfo) at
+	 * tags_addr 0x44000000, and the preloader/LK console in the
+	 * mblock-2-log_store region at 0x7ff7f000.
+	 */
+	fragment@32 {
+		target = <&reserved_memory>;
+		__overlay__ {
+			lk-fdt@44000000 {
+				reg = <0 0x44000000 0 0x40000>;
+			};
+		};
+	};
+
+	fragment@33 {
+		target-path = "/";
+		__overlay__ {
+			mtk_devinfo: mtk-devinfo@44000000 {
+				compatible = "gkiw,mt6739-devinfo";
+				reg = <0 0x44000000 0 0x40000>,
+				      <0 0x10004000 0 0x1000>;
+				reg-names = "fdt", "efuse-dbg";
+			};
+
+			mtk_logstore: mtk-logstore@7ff7f000 {
+				compatible = "gkiw,mt6739-logstore";
+				reg = <0 0x7ff7f000 0 0x80000>;
+				reg-names = "lk";
+			};
+		};
+	};
 };

@@ -378,10 +378,28 @@ The HEVC fetch still returns `e8=0x81030410` / `-110` with the domain on
 (`SPM 0x300=0x0d`, `SPM 0x180=0x300043cc`), `GCON=0x1111`, mux=2, physical
 address, and `mm_sel` forced to `syspll1_d4` (136.5 MHz) as a test.  So the
 blocker is below the HAL.  The stock library contains `"HEVC disabled by
-eFuse"` and `"1080p disabled by eFuse"`; an eFuse-disabled VDEC (or a
-TEE/EMI-MPU state) would explain a fetch that never starts for either
-codec.  A stock `logcat` with `mtk.omx.vdec.log=1` (`AVC meDecodeType`,
-`InitVideoDecodeHW`) or the eFuse bits would settle it.
+eFuse"`, `"DIVX disabled by eFuse"` and `"1080p disabled by eFuse"`; an
+eFuse-disabled VDEC (or a TEE/EMI-MPU state) would explain a fetch that never
+starts for either codec.  The efuse devinfo is now exposed by the mainline
+kernel (next section), and it shows that the decoder is *not* disabled:
+
+* `checkEFUSE()` in `libvcodecdrv.so` (Thumb, `0x102d0`) reads
+  `/proc/device-tree/chosen/atag,devinfo`, takes word 3 (file offset 0x10)
+  and tests bit 15.  Our word 3 is `0x00000001`, so the `1080p` eFuse limit
+  is **not** asserted.
+* The `"HEVC disabled by eFuse"` / `"DIVX disabled by eFuse"` strings are
+  referenced from the encoder path (`h264_enc_set_Scenario`,
+  `H264_CommonMMRSetting_RateCtrl`), not from `Vdec_Drv_H265_decode` or the
+  decoder capability query.
+* The devinfo itself is 200 words with segment code `0x80` and the HRID in
+  words 12..15 (`57a565b2 b8426d78 31f65f2b 884ca8e8`); word 4 is
+  `0x00008000`.
+
+So the eFuse data does not explain the VLD fetch stall; the remaining
+suspects are the VDEC core clock/power state or the secure/EMI state set up
+before Linux.  A stock `logcat` with `mtk.omx.vdec.log=1` (`AVC
+meDecodeType`, `InitVideoDecodeHW`) would still tell us which path the stock
+OMX picked at runtime.
 
 The vendor userspace headers (`vdec_drv_if_public.h`) confirm
 `VDEC_DRV_VIDEO_FORMAT_H264=0x100`, `H265=0x200`,
@@ -389,6 +407,49 @@ The vendor userspace headers (`vdec_drv_if_public.h`) confirm
 `_GOOGLE_SOFTWARE=2` (the comments in the header are swapped), and the
 `VDEC_DRV_QUERY_TYPE_VIDEO_FORMAT` query.  The qemu capability query returns
 `eDecodeType=0` for both, but that is a capability, not the runtime path.
+
+### efuse devinfo and preloader/LK logs in mainline
+
+LK reads the MT6739 efuse map and passes the decoded segments to the kernel
+in `/chosen/atag,devinfo`.  It also leaves its own device tree at
+`tags_addr` (`0x44000000`) and the preloader/LK console in the
+`mblock-2-log_store` region (`0x7ff7f000`, 512 KiB).  Both are now available
+to mainline Linux:
+
+| Driver | Node | Interface |
+|---|---|---|
+| `MTK_MT6739_DEVINFO` | `gkiw,mt6739-devinfo` | `/proc/efuse`, `/dev/devmap` (`READ_DEV_DATA` ioctl), efuse_dbg snapshot |
+| `MTK_MT6739_LOGSTORE` | `gkiw,mt6739-logstore` | `/proc/lk` (preloader + LK console) |
+
+The devinfo driver first looks for `atag,devinfo` in the device tree Linux
+was booted with and otherwise parses the LK FDT at 0x44000000 (reserved as
+`lk-fdt@44000000`, 256 KiB, in the board DTS).  `/proc/efuse` prints the
+200 words, the segment code, the HRID and the first 256 bytes of
+`efuse_dbg@10004000`; `/dev/devmap` keeps the vendor ioctl so existing
+userspace efuse helpers can be reused.
+
+The log store is mapped from `/proc/lk` and starts with the preloader
+(`Pll init start...`, PMIC/PWRAP init, segment code `0x80`) followed by LK
+(`[LK] fdt setup addr:0x44000000`, mblock layout, partition scan).  The
+region is outside the 512 MiB bring-up memory node and is reserved by LK, so
+Linux does not reuse it.
+
+Typical boot output:
+
+```
+mtk6739-devinfo 44000000.mtk-devinfo: efuse devinfo: 200 words, segment code 0x00000080, 4 HRID words
+mtk6739-logstore 7ff7f000.mtk-logstore: LK/preloader log at 0x000000007ff7f000, 524288 bytes
+```
+
+To read the devinfo from userspace:
+
+```sh
+cat /proc/efuse
+# or, with the vendor ioctl:
+#   struct { u32 index; } arg = { 3 };
+#   ioctl(fd, _IOR('d', 1, unsigned int), &arg);
+cat /proc/lk | head
+```
 
 ### Kernel init comparison: stock shim vs mainline
 

@@ -45,6 +45,50 @@ static void dump_dir(const char *tag, const char *path)
 	closedir(d);
 }
 
+static void dump_file(const char *tag, const char *path, size_t max)
+{
+	static char buf[16384];
+	int fd, kfd, off;
+	ssize_t n;
+	char b[160];
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		snprintf(b, sizeof(b), "gkiw: %s: missing %s\n", tag, path);
+		kmsg(b);
+		return;
+	}
+	if (max > sizeof(buf) - 1)
+		max = sizeof(buf) - 1;
+	n = read(fd, buf, max);
+	close(fd);
+	if (n < 0) {
+		snprintf(b, sizeof(b), "gkiw: %s: read failed\n", tag);
+		kmsg(b);
+		return;
+	}
+	buf[n] = 0;
+	snprintf(b, sizeof(b), "gkiw: %s: %zd bytes\n", tag, n);
+	kmsg(b);
+
+	kfd = open("/dev/kmsg", O_WRONLY);
+	for (off = 0; off < n;) {
+		char pre[64];
+		char *nl = memchr(buf + off, '\n', n - off);
+		int len = nl ? (int)(nl - (buf + off)) + 1 : (int)(n - off);
+
+		if (kfd >= 0) {
+			int plen = snprintf(pre, sizeof(pre), "gkiw: %s: ", tag);
+
+			write(kfd, pre, plen);
+			write(kfd, buf + off, len);
+		}
+		off += len;
+	}
+	if (kfd >= 0)
+		close(kfd);
+}
+
 static void run(const char *path, char *const argv[])
 {
 	pid_t pid = fork();
@@ -87,6 +131,11 @@ int main(void)
 			write(fd, "0", 1);
 			close(fd);
 		}
+		fd = open("/proc/sys/kernel/printk_ratelimit_burst", O_WRONLY);
+		if (fd >= 0) {
+			write(fd, "100000", 6);
+			close(fd);
+		}
 	}
 	mount("debugfs", "/sys/kernel/debug", "debugfs", 0, NULL);
 	sleep(3);
@@ -95,6 +144,8 @@ int main(void)
 	dump_dir("smi-larb", "/sys/bus/platform/drivers/mtk-smi-larb");
 	dump_dir("iommu", "/sys/bus/platform/drivers/mtk-iommu");
 	dump_dir("vdec-drv", "/sys/bus/platform/drivers/mt6739-vdec");
+	dump_file("efuse", "/proc/efuse", 16384);
+	dump_file("lk", "/proc/lk", 4096);
 	{
 		int i, ok = 0;
 
@@ -110,9 +161,10 @@ int main(void)
 	}
 	{
 		char *v4l2[] = { "/gkiw-v4l2h264", NULL };
+		char *v4l2h[] = { "/gkiw-v4l2hevc", NULL };
 
 		kmsg("gkiw: vdec test start\n");
-		run("/gkiw-v4l2h264", v4l2);
+		run("/gkiw-v4l2hevc", v4l2h);
 		kmsg("gkiw: vdec test done\n");
 	}
 

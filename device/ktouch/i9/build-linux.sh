@@ -89,7 +89,9 @@ mkdir -p "$TMP/root/bin"
 	"$ROOT/global/harness/linux/gkiw-memdump.c"
 "$CC" -static -O2 -o "$TMP/root/gkiw-v4l2h264" \
 	"$ROOT/global/harness/linux/gkiw-v4l2h264.c"
-(cd "$TMP/root" && printf './init\n./gkiw-v4l2h264\n' | cpio -o -H newc 2>/dev/null) \
+"$CC" -static -O2 -o "$TMP/root/gkiw-v4l2hevc" \
+	"$ROOT/global/harness/linux/gkiw-v4l2hevc.c"
+(cd "$TMP/root" && printf './init\n./gkiw-v4l2h264\n./gkiw-v4l2hevc\n' | cpio -o -H newc 2>/dev/null) \
 	> "$TMP/initramfs.cpio"
 
 if [ -z "$DTB" ]; then
