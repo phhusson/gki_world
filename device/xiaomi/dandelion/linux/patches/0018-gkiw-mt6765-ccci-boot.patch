@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..9b6ee437c
+index 000000000..8b2857efd
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,1300 @@
+@@ -0,0 +1,1307 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -309,6 +309,13 @@ index 000000000..9b6ee437c
 +
 +	/* Vendor step 2: VMODEM rail to 0.8V. */
 +	ccci_pmic_setting_on(c);
++
++	/* scpsys prepare: release the bus protect before the MTCMOS
++	 * power-up (MD1_sys_prepare_op), then again after it.
++	 */
++	wr(c, c->infra, INFRA_PERI2MD_CLR, 0x18);
++	wr(c, c->infra, INFRA_MD2PERI_CLR, BIT(INFRA_MD2PERI_BIT));
++	wr(c, c->infra, INFRA_PERI2MD_CLR, BIT(INFRA_PERI2MD_BIT));
 +
 +	/* Vendor step 3: scpsys MD1 = MTCMOS power-up + bus-protect
 +	 * release, in the vendor's exact order (PWR_RST_B=0, PWR_ON,

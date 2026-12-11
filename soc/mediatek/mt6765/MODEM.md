@@ -510,3 +510,22 @@ Findings:
 So the remaining difference is most likely in the **scpsys MD1 power-on
 path** (`clk_prepare_enable(SCP_SYS_MD1)` vs our manual SPM sequence) or
 in the exact runtime-feature values (cacheable CCB/DHL addresses).
+
+## Clock path verified against stock, feature addresses confirmed
+
+Disassembled `spm_mtcmos_ctrl_md1_pwr`, `MD1_sys_prepare_op`,
+`MD1_sys_enable_op`, `spm_mtcmos_ctrl_md1_bus_prot`:
+- MTCMOS bit order matches ours exactly (RST_B=0, ON, ON_2ND, wait,
+  SRAM_PDN=0, SRAM_ISO=1, ISO=0, CLK_DIS=0, RST_B=1, EXTRA=0).
+- Bus-protect release (`0x2a4=0x18`, `0x2ac=0x40`, `0x2a4=0x80`) is done
+  in scpsys **prepare** (before MTCMOS) and again after.  The driver now
+  does both.
+- `MD1_sys_enable_op` just calls `spm_mtcmos_ctrl_md1_pwr(1)`.
+
+Live stock DT confirms the runtime feature addresses:
+`md_smem_ncache 0x78000000/0x170000` (md view `0x40000000`),
+`ccci 0x7c000000/0x1600000` (cacheable md view `0x4e000000`),
+`md image 0x8e000000/0x10000000`.  Our feature values match.
+
+HS2 still times out after these fixes; the remaining gap is not the
+clock/power sequence or the feature addresses.
