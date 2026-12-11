@@ -340,10 +340,11 @@ static void md_gates_on(void)
 
 	if (!infra)
 		return;
-	MR(infra, 0x88) = (1u << 12) | (1u << 13) | (1u << 23) | (1u << 26);
+	/* Only the CLDMA/MCU bus clocks; leave the CCIF AP gate alone so
+	 * the AP's direct SRAM window keeps working.
+	 */
 	MR(infra, 0xa4) = (1u << 3);
-	MR(infra, 0xc0) = (1u << 8) | (1u << 17) | (1u << 18) |
-			 (1u << 19) | (1u << 20) | (1u << 21);
+	MR(infra, 0xc0) = (1u << 17);
 }
 
 static int md_power_on(void)
@@ -560,18 +561,11 @@ static void mdboot_to_tty(void)
 	tty_printf("mdboot: post-access md2peri en=%#x rdy=%#x\r\n",
 		   MR(infra, 0x250), MR(infra, 0x258));
 
-	/* Re-publish the handshake after MTCMOS power-on: the power-on clears
-	 * the CCIF SRAM on this unit, so write it again before releasing MD.
+	/* CCIF AP gate left alone -> the SRAM survives the MTCMOS power-on.
+	 * Do not touch the downlink header (0x100..): the MD writes HS1 there.
 	 */
-	for (i = 0; i < 128; i++)
-		MR(ccif, 0x100 + i * 4) = 0;
-	MR(ccif, 0x100) = 0xfeedfaceu;
-	MR(ccif, 0x2f4) = 0x7274626eu;
-	MR(ccif, 0x2f8) = 0x40000800u;
-	MR(ccif, 0x2fc) = 0x00002800u;
-	tty_printf("mdboot: post-power sram=%#x tail=%#x/%#x/%#x\r\n",
-		   MR(ccif, 0x100), MR(ccif, 0x2f4), MR(ccif, 0x2f8),
-		   MR(ccif, 0x2fc));
+	tty_printf("mdboot: post-power tail=%#x/%#x/%#x\r\n",
+		   MR(ccif, 0x2f4), MR(ccif, 0x2f8), MR(ccif, 0x2fc));
 
 	if (pread(fd, hdr, sizeof(hdr), 4) != (ssize_t)sizeof(hdr)) {
 		tty_puts("mdboot: no section header\r\n");
@@ -641,17 +635,17 @@ static void mdboot_to_tty(void)
 		unsigned int rch = 0, c0 = 0, c1 = 0;
 		int hit = 0;
 
-		for (i = 0; i < 2000; i++) {
+		for (i = 0; i < 1000; i++) {
 			rch = MR(ccif, 0x10);
-			c0 = MR(ccif, 0x100);
+			c0 = MR(ccif, 0x10c);
 			c1 = MR(ccif, 0x104);
-			if (rch || c0 || c1) {
+			if (rch || c0 == 0x5555ffffu) {
 				hit = 1;
 				break;
 			}
 			usleep(1000);
 		}
-		tty_printf("mdboot: fast %d ms hit=%d rch=%#x sram=%#x/%#x\r\n",
+		tty_printf("mdboot: fast %d ms hit=%d rch=%#x reserved=%#x data1=%#x\r\n",
 			   i, hit, rch, c0, c1);
 		MR(ccif, 0x14) = rch & 0xffffu;	/* ack any channel */
 	}
@@ -663,12 +657,12 @@ static void mdboot_to_tty(void)
 			unsigned int s0 = MR(stats, 0x300), s1 = MR(stats, 0x304);
 			unsigned int con = MR(ccif, 0x0), busy = MR(ccif, 0x4);
 			unsigned int rch = MR(ccif, 0x10);
-			unsigned int c0 = MR(ccif, 0x100), c1 = MR(ccif, 0x104);
+			unsigned int c0 = MR(ccif, 0x10c), c1 = MR(ccif, 0x110);
 			unsigned int m0 = smem ? MR(smem, 0x0) : 0;
 			unsigned int m1 = smem ? MR(smem, 0x4) : 0;
 
 			if (s0 != lp0 || s1 != lp1) {
-				tty_printf("mdboot: stat=%#x/%#x ccif=%#x/%#x rch=%#x sram=%#x/%#x smem=%#x/%#x\r\n",
+				tty_printf("mdboot: stat=%#x/%#x ccif=%#x/%#x rch=%#x dl=%#x/%#x smem=%#x/%#x\r\n",
 					   s0, s1, con, busy, rch, c0, c1, m0, m1);
 				lp0 = s0;
 				lp1 = s1;

@@ -160,11 +160,17 @@ recovery path.
 - CCIF experiments:
   - with MD1 off, the AP can read **and write** the CCIF SRAM at
     `0x10209000+0x100` (verified with a `0xdeadbeef` pattern);
-  - the vendor-order handshake (magic `0x7274626E`, MD-view smem
-    `0x40000800`, size `0x2800` at SRAM tail `0x2f4..0x2fc`) lands when
-    written **before** power-on;
-  - after the MD1 MTCMOS power-on, the AP's CCIF view reads 0 (the MD owns
-    the SRAM / it is cleared), so userspace cannot drive the handshake.
+  - enabling **only** the CLDMA/MCU gates (`INFRACFG` 0xa4 bit3, 0xc0
+    bit17) instead of the full `ifr_ccif*` set keeps the AP CCIF SRAM window
+    alive across the MD1 power-on, and the MD PLL still comes up;
+  - the vendor magic (`0x7274626E`, MD-view smem `0x40000800`, size
+    `0x2800` at SRAM tail `0x2f4..0x2fc`) then survives the power-on;
+  - the AP can write the `up_header` half (`0x1f0..0x1ff`) but **any write
+    to the `ap_rt_data` half (`0x200+`) bus-errors** (SIGBUS) once MD1 is
+    powered: the MD firewalls its SRAM half until the CCCI handshake runs.
+- So the runtime-data exchange cannot be driven from userspace; it needs
+  the CCIF channel protocol (`APCCIF_BUSY`/`TCHNUM`/`RCHNUM`/`ACK`) owned by
+  a kernel driver, plus the MD's HS1 packet.
 - The AP must therefore implement the CCCI boot handshake in a kernel
   driver: request CCIF IRQ 148, publish the magic before power-on, exchange
   the `md_query_ap_feature` / `ap_query_md_feature` runtime data (SRAM
