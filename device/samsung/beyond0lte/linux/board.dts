@@ -1200,6 +1200,8 @@
  */
 &decon0 {
 	status = "okay";
+	/* the external TE line, watched as an interrupt (see decon_te_irq) */
+	gpios = <&gpd0 0 GPIO_ACTIVE_HIGH>;
 };
 
 &dsim0 {
@@ -1207,6 +1209,13 @@
 
 	/* No DSC on this panel, so the link runs at the uncompressed rate. */
 	samsung,burst-clock-frequency = <1143000000>;
+
+	/*
+	 * Vendor value for the 1143 Mbit/s link (fragment@mipi_freq,
+	 * freq_1143 in the stock DT), fed to the DSIM's command-mode
+	 * underrun controller.
+	 */
+	cmd_underrun_lp_ref = <0x57f>;
 
 	/*
 	 * The PLL sits in the D-PHY on this SoC, so the link ignores this

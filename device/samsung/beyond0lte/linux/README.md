@@ -394,13 +394,14 @@ example `gkiw-gpio 10 0 1` for `gpp6-0/1`) without changing its pinmux.
 
 ## Panel/DSI (S6E3FA7, bring-up in progress)
 
-The S10e panel is the **S6E3FA7** (`AMS559NK06`).  A dedicated driver,
+The S10e panel is the **S6E3FA7**.  A dedicated driver,
 `panel-samsung-s6e3fa7-beyond0.c`, carries the vendor's command sequence
 (1080x2280, four lanes, command mode, no DSC), and `&decon0`/`&dsim0` are
-wired to it.  The bring-up now reaches the panel: the DECON and DSIM bind, the
-D-PHY PLL locks, the link comes up, and the DCS init writes complete without
-timeouts.  The panel still stays black, so the remaining work is in the
-physical link or the panel's power/init timing rather than the controller.
+wired to it.  The link, the D-PHY and the DDIC all work: the DDIC answers a
+DCS read with its ID (`0x04 -> 1c 03 00`), and the init packets were diffed
+against the vendor tables byte for byte.  What is still missing is the
+tearing-effect line: the panel does not drive it in this state, so the DECON
+never starts a frame.
 
 What the bring-up needed, in order:
 
@@ -418,13 +419,32 @@ What the bring-up needed, in order:
   `&decon0`, and `exynos_drm_register_dma()` now tolerates a missing IOMMU
   domain, so the DECON runs from physical addresses.  Loading the exynos
   IOMMU module instead faults the bus.
+- **The display D-PHY is isolated by the PMU.**  The vendor's generic MIPI
+  PHY driver clears bit 0 of PMU offsets `0x70c` (M4S4 top) and `0x710`
+  (M4S0 link).  Without that the PLL locks and the lanes report ready while
+  nothing reaches the pads: the DDIC ignored every command and the DECON saw
+  no TE.  `phy-exynos9820-dsim.c` now releases both on power-on through
+  `samsung,pmu-syscon`.
 - The 9820 DSIM needs `CLKCTRL` bit 26 (`CLOCK_SEL`) set, the header-FIFO-empty
   interrupt (`BIT(28)`) treated as the transfer completion source, and the
   D-PHY lanes enabled (`PHY_ENABLE`, wait `PHY_READY`) after the PLL locks and
   before the block reset is released.
+- The DSIM's interrupt mask is programmed directly after the reset.  The
+  mainline flow only writes it from the SW-reset-release interrupt; on this
+  block that status is easy to miss, which leaves RX-done masked and makes
+  every DCS read time out.
+- A read needs a bus turnaround: the packet header's bit 24
+  (`DSIM_PKTHDR_BTA_TYPE`) has to be set for a read.  The mainline DCS read
+  path never sets `MIPI_DSI_MSG_REQ_ACK`, so `FORCE_BTA` was never issued.
+  The vendor also sends `DSIM_SET_MAXIMUM_RETURN_PACKET_SIZE` (`0x37`) before
+  each read; the host does that now too.
 - The fbdev buffer is taken from the reserved `0xca000000` region
   (`exynosdrm.fb_phys=0xca000000`) instead of a CMA allocation, which
   deadlocks on this kernel.
+- A single SW-triggered frame used to abort in the DSIM (`MIPI_STATUS`
+  `FRM_PROCESSING`, `CMD_STATUS` abnormal cause 4, underrun) because the
+  D-PHY was still isolated.  With the isolation released the DSIM really
+  transmits; the remaining issue is pacing by TE.
 
 Current test invocation (modules live in `/lib/drm` on the initramfs):
 
@@ -435,24 +455,25 @@ insmod panel-samsung-s6e3fa7-beyond0.ko
 insmod exynosdrm.ko fb_phys=0xca000000
 ```
 
-The panel init now runs to the end.  The DDIC answers DCS reads
-(`0x04 -> 0x1c`, `0xda -> 1c 03 00`), so the link is bidirectional and the
-panel is awake.  Two DSIM details were needed for that: the vendor does not
-wait for the header-FIFO-empty interrupt on a normal write
-(`dsim_fifo_empty_needed()`), so a missed completion on a write is treated
-as success, and the FIFO readiness checks use the FULL bits, not the EMPTY
-bits, which are not reliable on this block.  The brightness (`0x51`) is sent
-after the display-on (`0x29`), since it is ignored while the DDIC sleeps.
+Useful bring-up knobs: `panel...minimal_init=1` stops after sleep-out and
+TE-on; `panel...keep_panel=1` leaves the panel exactly as S-Boot left it;
+`sw_trig=1` makes the DECON use its software trigger instead of TE;
+`/sys/kernel/debug/decon_regs` dumps the DECON, IDMA, DSIM connection and a
+live TE count, `/sys/kernel/debug/dsim_regs` dumps the DSIM, and
+`/sys/kernel/debug/decon_timer`, `decon_kick` and `dsim_underrun` are
+scratch knobs.
 
-What is left is the scanout, not the panel.  The DECON is put in command mode
-(`GLOBAL_CONTROL` bit 8) and its trigger is armed from DDI0 TE, but the
-DECON's `HW_TE_CNT` does not move and `FRAME_COUNT` stays zero: the panel's
-TE is not reaching the DECON, so the shadow update is never taken
-(`previous shadow update was not taken`) and the AMOLED stays black (a black
-frame is off pixels, so there is no backlight glow to tell them apart).  The
-board uses the S10+'s `gpd0-0` function 0xf for the TE pin; the next step is
-to confirm the S10e's own TE routing and that the DDIC's `0x35` TE output is
-actually enabled, then the TE-triggered scanout should start.
+What is left is TE.  The DECON is put in command mode (`GLOBAL_CONTROL`
+bit 8) and armed from DDI0 TE, but `HW_TE_CNT` does not move and the gpd0 EINT
+pending register stays zero, including with `minimal_init=1` and with the
+bootloader's panel left alone.  The panel has answered a read after sleep-out,
+so the link and the DDIC are alive; `0x35 0x00` and `0x29` were both sent.
+The next steps are to confirm whether this S6E3FA7 needs a first frame before
+it starts emitting TE (the vendor's bootloader may do a software-triggered
+frame first), or whether the S10e routes TE somewhere other than `gpd0-0`.
+A software-triggered frame currently leaves the DSIM in `FRM_PROCESSING` with
+abnormal cause 4 and an underrun, which is consistent with the DSIM waiting
+for TE before it sends the queued frame.
 
 The working display remains S-Boot's `simple-framebuffer` via simpledrm; the
 S2DOS05 panel rails are described and registered.
