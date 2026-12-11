@@ -465,32 +465,34 @@ live TE count, `/sys/kernel/debug/dsim_regs` dumps the DSIM, and
 `/sys/kernel/debug/decon_timer`, `decon_kick` and `dsim_underrun` are
 scratch knobs.
 
-What is left is TE.  The DECON is put in command mode (`GLOBAL_CONTROL`
-bit 8) and armed from DDI0 TE, but `HW_TE_CNT` does not move and the gpd0 EINT
-pending register stays zero, including with `minimal_init=1` and with the
-bootloader's panel left alone.  The panel has answered a read after sleep-out,
-so the link and the DDIC are alive; `0x35 0x00` and `0x29` were both sent.
-The vendor's DSU sequence (`0x2A`/`0x2B`/`0xBA`, the frame size the DDIC has
-to time) is now replicated as well; it did not change the TE behaviour.  A
-runtime read of RDDSM (`0x0A`, bit 7 is TE mode) still times out, so the
-DDIC's post-init state cannot be inspected that way.  The next steps are to
-confirm whether this S6E3FA7 needs a first frame before it starts emitting TE
-(the vendor's bootloader may do a software-triggered frame first), or whether
-the S10e routes TE somewhere other than `gpd0-0`.
-A software-triggered frame currently leaves the DSIM in `FRM_PROCESSING` with
-abnormal cause 4 and an underrun, which is consistent with the DSIM waiting
-for TE before it sends the queued frame.
+The panel now displays Linux.  If the mainline display modules are not
+loaded, S-Boot's DECON/DSIM/panel state is still live: the DECON scans
+`0xca000000` (the same buffer simpledrm uses), TE runs at ~60 Hz, and the
+kernel console scrolls on the AMOLED.  This is the state to preserve while
+taking the display over.
 
-A live dump of S-Boot's display state (done with `gkiw-decon-poke.ko`, before
-any mainline display driver runs) shows the bootloader scans the same
-`0xca000000` framebuffer with the same DECON trigger (`0x1001`) and a working
-command-mode DSIM: `CONFIG=0x04807cff`, `SFRCTRL=0x2`, and a completed frame
-(`INTSRC` frame-done set, `CMD_STATUS` cause 0).  Matching that `CONFIG`
-(EOTP, burst/HSE bits) in `samsung-dsim.c` does not change our result: a
-software-triggered frame still ends in `FRM_PROCESSING`, abnormal cause 4 and
-an underrun, even with a 30 ms DECON OUTFIFO pre-fill.  The remaining
-difference is in how the DECON feeds the DSIM, not in the DSIM config or the
-TE pin.
+The TE question is settled: `HW_TE_CNT` moves (`0x759d -> 0x7655`, about 60
+counts per second) whenever the DECON is RUN.  Earlier readings that looked
+static were taken with the DECON idle, and the gpd0 EINT pending register is
+not a reliable TE indicator here.  The stock base DT (`dtb` partition)
+confirms the pin: `decon_f_te_on` is `gpd0-0` function 0xf with the EINT
+register at `0x10830a14`.
+
+Loading `samsung-dsim.ko keep_dsim=1`, the D-PHY and the panel driver with
+`keep_panel=1` leaves the live scanout and the TE counter untouched.  Loading
+`exynosdrm.ko` on top of that still hangs the kernel (the PMIC watchdog then
+resets the board), even with the modeset-path printks removed.  The DECON
+takeover is therefore the last piece: `decon_atomic_enable()` stops the
+bootloader scanout and resets/reprograms the IDMA/DPP before restarting the
+block, and that sequence does not survive a display the bootloader is still
+driving.
+
+A software-triggered frame on a fully reinitialized DSIM leaves the DSIM in
+`FRM_PROCESSING` with abnormal cause 4 and an underrun, even after matching
+S-Boot's `CONFIG=0x04807cff` (EOTP, burst/HSE bits) and pre-filling the DECON
+OUTFIFO for 30 ms.  When the DSIM is left alone (S-Boot's state), its last
+frame completed with `CMD_STATUS` cause 0, so the DSIM configuration is not
+the problem; the remaining difference is how the DECON feeds it.
 
 The stock partitions were pulled from the phone to settle the wiring question:
 the stock base DT (`dtb` partition) has `decon_f_te_on` on `gpd0-0`
@@ -501,8 +503,10 @@ DDIC can be told to output TE.  Copies are kept in `.bootloader/`
 (`stock-exynos9820-base.dts`, `stock-beyond0-25.dts`,
 `sboot-s10e.bin.gz`).
 
-The working display remains S-Boot's `simple-framebuffer` via simpledrm; the
-S2DOS05 panel rails are described and registered.
+The working display is S-Boot's `simple-framebuffer` via simpledrm, now with
+the S6E3FA7 panel and the S2DOS05 rails described and registered.  The next
+step is a DECON takeover mode that leaves the running scanout and the DSIM
+alone, or fixes the hang in the current stop/reset path.
 
 ## USB ACM shell and watchdog leash
 
