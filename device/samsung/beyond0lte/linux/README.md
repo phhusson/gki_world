@@ -526,7 +526,11 @@ initial modeset performs the DECON takeover and the kernel console
 comes up on the exynos fb.  A fully reinitialized DSIM/panel (no
 `keep_*` at all) still stays blank: after the panel reset+init
 sequence TE never resumes, so the init writes (TEON/display-on)
-apparently do not take effect as sent.  Note the `gkiw_log` marker
+apparently do not take effect as sent.  Sending the init commands
+in LP mode and lengthening the reset pulse also did not revive
+it (DCS reads time out in both modes; the PHY PLL registers after
+our init differ from S-Boot's in con3/4/6/7/8 despite identical
+con0/con1).  Note the `gkiw_log` marker
 window is overwritten by the bootloader log on reset; use pstore
 for post-mortem logs.
 
