@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Build the gki_world USB ACM shell initramfs.
+# Build the gki_world USB ACM shell initramfs (plus the unauthenticated
+# gkiw-adbd daemon for adb shell/exec-out/push/pull over FunctionFS).
 #
 # Usage: BUSYBOX=/path/to/aarch64-static-busybox build-initramfs.sh [output]
 #
@@ -37,6 +38,7 @@ trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/root/bin"
 
 "$CC" -static -O2 $CFLAGS -o "$TMP/root/init" "$ROOT/global/harness/linux/init.c"
+"$CC" -static -O2 -o "$TMP/root/bin/gkiw-adbd" "$ROOT/global/harness/linux/adbd.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-i2c" "$ROOT/global/harness/linux/gkiw-i2c.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-drmtest" "$ROOT/global/harness/linux/gkiw-drmtest.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-gputest" "$ROOT/global/harness/linux/gkiw-gputest.c"
@@ -130,13 +132,16 @@ for f in a300_pfp.fw a300_pm4.fw; do
 done
 
 cp "$BUSYBOX" "$TMP/root/bin/busybox"
-chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-i2c" "$TMP/root/bin/busybox"
+chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-i2c" "$TMP/root/bin/gkiw-adbd" "$TMP/root/bin/busybox"
 
 cp "$ROOT/global/harness/linux/gkiw-modem-up.sh" "$TMP/root/bin/gkiw-modem-up"
 cp "$ROOT/global/harness/linux/gkiw-modem-scan.sh" "$TMP/root/bin/gkiw-modem-scan"
+cp "$ROOT/global/harness/linux/gkiw-smd-prealloc.sh" "$TMP/root/bin/gkiw-smd-prealloc"
 cp "$ROOT/global/harness/linux/gkiw-mic-on.sh" "$TMP/root/bin/gkiw-mic-on"
+cp "$ROOT/global/harness/linux/pet-wdt.sh" "$TMP/root/bin/pet-wdt"
+cp "$ROOT/global/harness/linux/logcat.sh" "$TMP/root/bin/logcat"
 chmod +x "$TMP/root/bin/gkiw-modem-up" "$TMP/root/bin/gkiw-modem-scan" \
-	"$TMP/root/bin/gkiw-mic-on"
+	"$TMP/root/bin/gkiw-smd-prealloc" "$TMP/root/bin/gkiw-mic-on" "$TMP/root/bin/pet-wdt" "$TMP/root/bin/logcat"
 
 if [ -n "${RMTFS:-}" ] && [ -x "$RMTFS" ]; then
 	cp "$RMTFS" "$TMP/root/bin/rmtfs"

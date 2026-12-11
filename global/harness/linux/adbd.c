@@ -1,0 +1,1751 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Minimal unauthenticated adbd for the gki_world initramfs.
+ *
+ * Speaks just enough of the ADB wire protocol over a FunctionFS gadget
+ * (see the "ffs.adb" function created by init.c) for the stock host
+ * tools: `adb shell`, `adb exec-out` and `adb push`/`adb pull`.
+ *
+ * Deliberately much smaller than AOSP adbd: no AUTH (we answer CNXN
+ * directly), no forwarding, no screencopy.  The ACM shell and the
+ * host heartbeat in init.c remain the recovery path; if this daemon
+ * dies, only adb stops working.
+ *
+ * Services: shell (v1 raw/pty and v2), exec: (raw), sync: (v1).
+ * Unknown services are refused with CLSE.
+ *
+ * For host-side testing without a gadget, set GKIW_ADBD_FDS="a,b,c"
+ * to pass already-open ep0/ep1/ep2 fds (e.g. socketpairs) and
+ * GKIW_ADBD_SHELL=/bin/sh to override the shell binary.
+ */
+
+#define _GNU_SOURCE
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <pty.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+#include <utime.h>
+
+#define MAX_PAYLOAD_ADVERTISE (256 * 1024)
+#define MAX_PAYLOAD_HARD (1024 * 1024)
+#define CHUNK (32 * 1024)
+#define MAX_SERVICES 8
+#define MAX_DEST_LEN 8192
+#define SYNC_MAXPATH 8192
+
+#define FFS_DIR_DEFAULT "/dev/usb-ffs/adb"
+
+/* ADB packet commands, as little-endian fourccs on the wire. */
+#define PKT_CNXN 0x4e584e43u /* 'CNXN' */
+#define PKT_AUTH 0x48545541u /* 'AUTH' */
+#define PKT_OPEN 0x4e45504fu /* 'OPEN' */
+#define PKT_OKAY 0x59414b4fu /* 'OKAY' */
+#define PKT_CLSE 0x45534c43u /* 'CLSE' */
+#define PKT_WRTE 0x45545257u /* 'WRTE' */
+
+/* Sync protocol ids. */
+#define SYNC_OKAY 0x59414b4fu
+#define SYNC_FAIL 0x4c494146u
+#define SYNC_STAT 0x54415453u
+#define SYNC_LIST 0x5453494cu
+#define SYNC_DENT 0x544e4544u
+#define SYNC_SEND 0x444e4553u
+#define SYNC_RECV 0x56434552u
+#define SYNC_DATA 0x41544144u
+#define SYNC_DONE 0x454e4f44u
+#define SYNC_QUIT 0x54495551u
+
+/* Shell v2 packet ids. */
+enum {
+	SH_OUT_STDIN = 0,
+	SH_OUT_STDOUT = 1,
+	SH_OUT_STDERR = 2,
+	SH_OUT_EXIT = 3,
+	SH_OUT_CLOSE_STDIO = 4,
+	SH_OUT_WINDOWSIZE = 5,
+};
+
+static int adbd_log_fd = -1;
+
+static void logmsg(const char *fmt, ...)
+{
+	char buf[512];
+	va_list ap;
+	int len;
+
+	va_start(ap, fmt);
+	len = vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (len <= 0)
+		return;
+	if (len >= (int)sizeof(buf))
+		len = sizeof(buf) - 1;
+
+	/*
+	 * Log to /adbd.log (pulled over sync) and /dev/kmsg (fbcon).
+	 * Keep call sites sparse: per-packet logging stalls the loop.
+	 */
+	if (adbd_log_fd < 0)
+		adbd_log_fd = open("/adbd.log", O_WRONLY | O_CREAT | O_APPEND,
+				   0644);
+	if (adbd_log_fd >= 0) {
+		ssize_t ignored = write(adbd_log_fd, buf, len);
+
+		(void)ignored;
+	}
+}
+
+static void put_le16(unsigned char *p, uint16_t v)
+{
+	p[0] = v & 0xff;
+	p[1] = (v >> 8) & 0xff;
+}
+
+static void put_le32(unsigned char *p, uint32_t v)
+{
+	p[0] = v & 0xff;
+	p[1] = (v >> 8) & 0xff;
+	p[2] = (v >> 16) & 0xff;
+	p[3] = (v >> 24) & 0xff;
+}
+
+static uint32_t get_le32(const unsigned char *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint32_t payload_cksum(const unsigned char *p, size_t len)
+{
+	uint32_t sum = 0;
+
+	while (len--)
+		sum += *p++;
+	return sum;
+}
+
+static int write_all(int fd, const void *buf, size_t len)
+{
+	const unsigned char *p = buf;
+
+	while (len) {
+		ssize_t n = write(fd, p, len);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (n == 0)
+			return -1;
+		p += n;
+		len -= n;
+	}
+	return 0;
+}
+
+static void set_nonblock(int fd, bool on)
+{
+	int flags = fcntl(fd, F_GETFL, 0);
+
+	if (flags < 0)
+		return;
+	if (on)
+		flags |= O_NONBLOCK;
+	else
+		flags &= ~O_NONBLOCK;
+	fcntl(fd, F_SETFL, flags);
+}
+
+/* ------------------------------------------------------------------ */
+/* FunctionFS setup                                                    */
+/* ------------------------------------------------------------------ */
+
+static int ep0_fd = -1, ep_out_fd = -1, ep_in_fd = -1;
+static int ep_pipe[2] = { -1, -1 };
+static int hb_stamp_fd = -1;
+static time_t hb_last_stamp;
+static bool ext_fds;	/* ep fds provided by the caller (tests) */
+static bool ep_broken;	/* a write to ep_in or read of ep_out failed */
+static bool enabled;	/* FUNCTIONFS_ENABLE seen */
+static bool got_cnx;
+static uint32_t peer_max_payload = 4096;
+static uint32_t next_local_id = 1;
+
+static char ep_out_path[256], ep_in_path[256], ep0_path[256];
+
+static void ensure_eps_open(void)
+{
+	if (ext_fds)
+		return;
+	if (ep_out_fd < 0) {
+		ep_out_fd = open(ep_out_path, O_RDONLY | O_NONBLOCK);
+		if (ep_out_fd < 0)
+			logmsg("open %s: %s\n", ep_out_path, strerror(errno));
+	}
+	if (ep_in_fd < 0) {
+		ep_in_fd = open(ep_in_path, O_WRONLY | O_NONBLOCK);
+		/* ep_in stays nonblocking: send_packet polls with a timeout. */
+		if (ep_in_fd < 0)
+			logmsg("open %s: %s\n", ep_in_path, strerror(errno));
+	}
+}
+
+/*
+ * FFS synchronous reads queue a URB and wait for completion regardless
+ * of O_NONBLOCK (and epfiles have no .poll), so a blocking reader thread
+ * forwards ep_out bytes into ep_pipe for the main loop to poll.
+ */
+static void *ep_reader_main(void *arg)
+{
+	unsigned char buf[8192];
+
+	(void)arg;
+	for (;;) {
+		ssize_t n;
+
+		if (ep_out_fd < 0) {
+			ensure_eps_open();
+			if (ep_out_fd < 0) {
+				usleep(50000);
+				continue;
+			}
+		}
+		n = read(ep_out_fd, buf, sizeof(buf));
+		if (n > 0) {
+			size_t off = 0;
+
+			while (off < (size_t)n) {
+				ssize_t w = write(ep_pipe[1], buf + off, n - off);
+
+				if (w < 0) {
+					if (errno == EINTR)
+						continue;
+					break;
+				}
+				off += w;
+			}
+			continue;
+		}
+		if (n < 0 && errno == EINTR)
+			continue;
+		close(ep_out_fd);
+		ep_out_fd = -1;
+		usleep(50000);
+	}
+	return NULL;
+}
+
+/*
+ * Descriptors: FUNCTIONFS_DESCRIPTORS_MAGIC_V2 header with FS and HS
+ * sets (interface + bulk OUT ep1 + bulk IN ep2), then the strings.
+ * All devices targeted here are USB2, so no SS set.
+ */
+static int write_descriptors(void)
+{
+	static unsigned char descs[12 + 8 + 2 * (9 + 7 + 7)];
+	static const char iface_name[] = "ADB Interface";
+	static unsigned char strs[16 + 2 + sizeof(iface_name)];
+	size_t off = 0;
+	int rates[2] = { 64, 512 }; /* FS, HS wMaxPacketSize */
+	int i;
+
+	put_le32(descs + off, 3);			/* magic V2 */
+	off += 4;
+	put_le32(descs + off, sizeof(descs));		/* length */
+	off += 4;
+	put_le32(descs + off, 1 | 2);			/* HAS_FS | HAS_HS */
+	off += 4;
+	put_le32(descs + off, 3);			/* fs_count */
+	off += 4;
+	put_le32(descs + off, 3);			/* hs_count */
+	off += 4;
+
+	for (i = 0; i < 2; i++) {
+		/* interface descriptor */
+		descs[off++] = 9;
+		descs[off++] = 4;	/* USB_DT_INTERFACE */
+		descs[off++] = 0;	/* bInterfaceNumber */
+		descs[off++] = 0;	/* bAlternateSetting */
+		descs[off++] = 2;	/* bNumEndpoints */
+		descs[off++] = 0xff;	/* bInterfaceClass: vendor */
+		descs[off++] = 0x42;	/* bInterfaceSubClass: adb */
+		descs[off++] = 0x01;	/* bInterfaceProtocol */
+		descs[off++] = 1;	/* iInterface */
+		/* OUT endpoint (ep1) */
+		descs[off++] = 7;
+		descs[off++] = 5;	/* USB_DT_ENDPOINT */
+		descs[off++] = 0x01;
+		descs[off++] = 2;	/* bulk */
+		put_le16(descs + off, rates[i]);
+		off += 2;
+		descs[off++] = 0;
+		/* IN endpoint (ep2) */
+		descs[off++] = 7;
+		descs[off++] = 5;
+		descs[off++] = 0x82;
+		descs[off++] = 2;
+		put_le16(descs + off, rates[i]);
+		off += 2;
+		descs[off++] = 0;
+	}
+
+	put_le32(strs, 2);				/* strings magic */
+	put_le32(strs + 4, sizeof(strs));
+	put_le32(strs + 8, 1);				/* str_count */
+	put_le32(strs + 12, 1);				/* lang_count */
+	/* language headers follow: code is after the 16-byte header */
+	put_le16(strs + 16, 0x0409);
+	memcpy(strs + 18, iface_name, sizeof(iface_name));
+
+	if (write_all(ep0_fd, descs, sizeof(descs)) < 0) {
+		logmsg("write descriptors: %s\n", strerror(errno));
+		return -1;
+	}
+	if (write_all(ep0_fd, strs, sizeof(strs)) < 0) {
+		logmsg("write strings: %s\n", strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Packet I/O                                                          */
+/* ------------------------------------------------------------------ */
+
+static unsigned char rx_packet[24 + MAX_PAYLOAD_ADVERTISE];
+static size_t rx_have;
+static uint32_t rx_cmd, rx_arg0, rx_arg1, rx_len;
+static bool rx_got_header;
+
+static int ep_write_all(int fd, const unsigned char *buf, size_t len)
+{
+	size_t off = 0;
+
+	while (off < len) {
+		struct pollfd p = { .fd = fd, .events = POLLOUT };
+		ssize_t n;
+
+		if (poll(&p, 1, 3000) <= 0) {
+			logmsg("usb write timeout (%zu/%zu)\n", off, len);
+			errno = ETIMEDOUT;
+			return -1;
+		}
+		n = write(fd, buf + off, len - off);
+		if (n < 0) {
+			if (errno == EAGAIN || errno == EINTR)
+				continue;
+			return -1;
+		}
+		off += n;
+	}
+	return 0;
+}
+
+static int send_packet(uint32_t cmd, uint32_t arg0, uint32_t arg1,
+		       const void *payload, uint32_t len)
+{
+	unsigned char hdr[24];
+	const unsigned char *p = payload;
+	uint32_t cksum = 0, i;
+
+	if (ep_in_fd < 0)
+		return -1;
+	for (i = 0; i < len; i++)
+		cksum += p[i];
+
+	put_le32(hdr, cmd);
+	put_le32(hdr + 4, arg0);
+	put_le32(hdr + 8, arg1);
+	put_le32(hdr + 12, len);
+	put_le32(hdr + 16, cksum);
+	put_le32(hdr + 20, ~cmd);
+
+	if (ep_write_all(ep_in_fd, hdr, sizeof(hdr)) ||
+	    (len && ep_write_all(ep_in_fd, p, len))) {
+		logmsg("usb write len %u: %s\n", len, strerror(errno));
+		ep_broken = true;
+		return -1;
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Services                                                            */
+/* ------------------------------------------------------------------ */
+
+enum svc_kind {
+	SVC_SHELL,
+	SVC_EXEC,
+	SVC_SYNC,
+};
+
+enum sync_state {
+	SYNC_REQ,	/* waiting for id+len */
+	SYNC_SEND_HDR,	/* waiting for DATA/DONE frame header */
+	SYNC_SEND_DATA,	/* streaming DATA payload into the file */
+};
+
+struct service {
+	bool used;
+	bool closing;		/* we sent CLSE, waiting for the peer's */
+	enum svc_kind kind;
+	uint32_t local_id, remote_id;
+
+	/* shell/exec child */
+	pid_t pid;
+	bool child_exited;
+	int exit_status;
+	int fd_in;		/* write to child (may == fd_out) */
+	int fd_out;		/* read from child */
+	int fd_err;		/* read from child stderr, -1 = merged */
+	bool out_eof, err_eof;
+	time_t eof_since;	/* first EOF seen (for the kill timeout) */
+	bool v2;
+	bool is_pty;
+	unsigned char *inbuf;	/* host -> daemon queue (front consumed) */
+	size_t in_len, in_cap;
+	/* v2 inbound frame parser */
+	int v2_state;		/* 0 = header, 1 = body */
+	int v2_cmd;
+	uint32_t v2_remaining;
+	bool stdin_closed;
+
+	/* sync */
+	enum sync_state sync_state;
+	int sync_fd;
+	uint32_t sync_data_remaining;
+};
+
+static struct service services[MAX_SERVICES];
+
+static struct service *find_service_by_local(uint32_t local_id)
+{
+	int i;
+
+	for (i = 0; i < MAX_SERVICES; i++)
+		if (services[i].used && services[i].local_id == local_id)
+			return &services[i];
+	return NULL;
+}
+
+static int svc_send_wrte(struct service *svc, const void *payload, uint32_t len)
+{
+	int ret;
+
+	ret = send_packet(PKT_WRTE, svc->local_id, svc->remote_id,
+			  payload, len);
+	return ret;
+}
+
+static void svc_append(struct service *svc, const unsigned char *data, size_t len)
+{
+	if (svc->in_len + len > svc->in_cap) {
+		size_t cap = svc->in_cap ? svc->in_cap : 8192;
+
+		while (cap < svc->in_len + len)
+			cap *= 2;
+		svc->inbuf = realloc(svc->inbuf, cap);
+		if (!svc->inbuf) {
+			logmsg("oom queueing %zu bytes\n", len);
+			return;
+		}
+		svc->in_cap = cap;
+	}
+	memcpy(svc->inbuf + svc->in_len, data, len);
+	svc->in_len += len;
+}
+
+static void svc_consume(struct service *svc, size_t n)
+{
+	if (n > svc->in_len)
+		n = svc->in_len;
+	memmove(svc->inbuf, svc->inbuf + n, svc->in_len - n);
+	svc->in_len -= n;
+}
+
+/* Flush queued host input to the child stdin.  Returns bytes written. */
+static ssize_t svc_flush_child(struct service *svc)
+{
+	ssize_t n;
+
+	if (svc->fd_in < 0 || svc->stdin_closed || !svc->in_len)
+		return 0;
+	n = write(svc->fd_in, svc->inbuf, svc->in_len);
+	if (n < 0) {
+		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+			return 0;
+		/* EIO on a dead pty: drop the input */
+		if (errno == EIO) {
+			svc->in_len = 0;
+			return 0;
+		}
+		return -1;
+	}
+	svc_consume(svc, n);
+	return n;
+}
+
+static void kill_child(struct service *svc)
+{
+	if (svc->pid > 0 && !svc->child_exited) {
+		kill(svc->pid, SIGKILL);
+		if (waitpid(svc->pid, NULL, WNOHANG) == 0) {
+			/* reap properly; SIGKILL makes this quick */
+			waitpid(svc->pid, NULL, 0);
+		}
+		svc->child_exited = true;
+		svc->pid = -1;
+	}
+}
+
+static void destroy_service(struct service *svc)
+{
+	if (svc->used)
+		logmsg("destroy svc kind=%d id=%u pid=%d out_eof=%d child_exited=%d\n", svc->kind, svc->local_id, (int)svc->pid, svc->out_eof, svc->child_exited);
+	if (!svc->used)
+		return;
+	kill_child(svc);
+	if (svc->fd_out >= 0 && svc->fd_out != svc->fd_in)
+		close(svc->fd_out);
+	if (svc->fd_err >= 0)
+		close(svc->fd_err);
+	if (svc->fd_in >= 0)
+		close(svc->fd_in);
+	free(svc->inbuf);
+	if (svc->sync_fd >= 0)
+		close(svc->sync_fd);
+	memset(svc, 0, sizeof(*svc));
+	svc->fd_in = svc->fd_out = svc->fd_err = svc->sync_fd = -1;
+	svc->pid = -1;
+}
+
+static void transport_reset(void)
+{
+	int i;
+
+	for (i = 0; i < MAX_SERVICES; i++)
+		destroy_service(&services[i]);
+	got_cnx = false;
+	rx_have = 0;
+	rx_got_header = false;
+	peer_max_payload = 4096;
+	if (!ext_fds) {
+		if (ep_in_fd >= 0)
+			close(ep_in_fd);
+		ep_in_fd = -1;
+		/* ep_out_fd stays open: the reader thread owns it.  Drop any
+		 * pipe bytes buffered before the reset. */
+		if (ep_pipe[0] >= 0) {
+			unsigned char dump[4096];
+
+			while (read(ep_pipe[0], dump, sizeof(dump)) > 0)
+				;
+		}
+	}
+	enabled = false;
+	ep_broken = false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Child spawning (shell / exec)                                       */
+/* ------------------------------------------------------------------ */
+
+static void close_fds_above(int maxkeep)
+{
+	int fd, maxfd = sysconf(_SC_OPEN_MAX);
+
+	if (maxfd < 0 || maxfd > 65536)
+		maxfd = 65536;
+	for (fd = maxkeep + 1; fd < maxfd; fd++)
+		close(fd);
+}
+
+static void set_child_env(const char *term)
+{
+	setenv("PATH", "/bin:/usr/bin:/sbin:/usr/sbin", 1);
+	setenv("HOME", "/", 1);
+	setenv("USER", "root", 1);
+	setenv("LOGNAME", "root", 1);
+	setenv("SHELL", "/bin/sh", 1);
+	if (term && *term)
+		setenv("TERM", term, 1);
+	else if (!getenv("TERM"))
+		setenv("TERM", "xterm", 1);
+}
+
+/* Runs in the child.  mode: 0 = interactive sh, 1 = sh -c cmd */
+static void exec_the_shell(int mode, const char *cmd)
+{
+	const char *env_shell = getenv("GKIW_ADBD_SHELL");
+	int lfd = open("/adbd.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+
+	if (lfd >= 0) {
+		char b[128];
+		int n = snprintf(b, sizeof(b), "child: exec mode=%d cmd='%s'\n",
+				 mode, cmd ? cmd : "");
+
+		if (n > 0) {
+			ssize_t ignored;
+
+			if (n >= (int)sizeof(b))
+				n = sizeof(b) - 1;
+			ignored = write(lfd, b, n);
+			(void)ignored;
+		}
+		close(lfd);
+	}
+
+	if (env_shell && *env_shell) {
+		if (mode)
+			execl(env_shell, "sh", "-c", cmd, (char *)NULL);
+		else
+			execl(env_shell, "sh", (char *)NULL);
+	}
+	if (mode)
+		execl("/bin/busybox", "busybox", "sh", "-c", cmd, (char *)NULL);
+	else
+		execl("/bin/busybox", "busybox", "sh", "-i", (char *)NULL);
+	if (mode)
+		execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+	else
+		execl("/bin/sh", "sh", "-i", (char *)NULL);
+	if (mode)
+		execl("/usr/bin/busybox", "busybox", "sh", "-c", cmd,
+		      (char *)NULL);
+	else
+		execl("/usr/bin/busybox", "busybox", "sh", "-i", (char *)NULL);
+	_exit(127);
+}
+
+/*
+ * Spawn the shell child.  pty!=0: one pty fd for stdio.
+ * !pty: socketpair for stdin/stdout; separate_pair!=0 also gives a
+ * socketpair for stderr.  Returns 0 on success.
+ */
+static int spawn_child(struct service *svc, bool pty, bool separate_err,
+		       bool interactive, const char *cmd, const char *term)
+{
+	int mode = interactive ? 0 : 1;
+
+	if (pty) {
+		struct winsize ws;
+		char *slave_name;
+		int master, slave;
+		pid_t pid;
+
+		master = posix_openpt(O_RDWR | O_NOCTTY);
+		if (master < 0)
+			return -1;
+		if (grantpt(master) || unlockpt(master)) {
+			close(master);
+			return -1;
+		}
+		slave_name = ptsname(master);
+		slave = open(slave_name, O_RDWR | O_NOCTTY);
+		if (slave < 0) {
+			close(master);
+			return -1;
+		}
+		memset(&ws, 0, sizeof(ws));
+		ws.ws_row = 24;
+		ws.ws_col = 80;
+		ioctl(master, TIOCSWINSZ, &ws);
+
+		pid = fork();
+		if (pid == 0) {
+			close(master);
+			setsid();
+			ioctl(slave, TIOCSCTTY, 0);
+			dup2(slave, 0);
+			dup2(slave, 1);
+			dup2(slave, 2);
+			close_fds_above(2);
+			set_child_env(term);
+			exec_the_shell(mode, cmd);
+		}
+		close(slave);
+		if (pid < 0) {
+			close(master);
+			return -1;
+		}
+		set_nonblock(master, true);
+		logmsg("spawned pty pid=%d fd=%d\n", pid, master);
+		svc->pid = pid;
+		svc->fd_in = svc->fd_out = master;
+		svc->fd_err = -1;
+		svc->is_pty = true;
+		return 0;
+	}
+
+	{
+		int sv[2], se[2] = { -1, -1 };
+		pid_t pid;
+
+		if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv))
+			return -1;
+		if (separate_err && socketpair(AF_UNIX, SOCK_STREAM, 0, se)) {
+			close(sv[0]);
+			close(sv[1]);
+			return -1;
+		}
+		pid = fork();
+		if (pid == 0) {
+			setsid();
+			dup2(sv[1], 0);
+			dup2(sv[1], 1);
+			dup2(se[1] >= 0 ? se[1] : sv[1], 2);
+			close_fds_above(2);
+			set_child_env(term);
+			exec_the_shell(mode, cmd);
+		}
+		close(sv[1]);
+		if (se[1] >= 0)
+			close(se[1]);
+		if (pid < 0) {
+			close(sv[0]);
+			if (se[0] >= 0)
+				close(se[0]);
+			return -1;
+		}
+		set_nonblock(sv[0], true);
+		logmsg("spawned pid=%d fd_out=%d\n", pid, sv[0]);
+		svc->pid = pid;
+		svc->fd_in = svc->fd_out = sv[0];
+		svc->fd_err = se[0];
+		svc->is_pty = false;
+		return 0;
+	}
+}
+
+/* Send child output to the host, v2-framed if needed. */
+static void svc_child_output(struct service *svc, int is_err,
+			     const unsigned char *data, uint32_t len)
+{
+	static unsigned char frame[5 + CHUNK];
+	uint32_t off;
+
+	if (!svc->v2) {
+		svc_send_wrte(svc, data, len);
+		return;
+	}
+	off = 0;
+	while (off < len) {
+		uint32_t n = len - off;
+
+		if (n > CHUNK)
+			n = CHUNK;
+		frame[0] = is_err ? SH_OUT_STDERR : SH_OUT_STDOUT;
+		put_le32(frame + 1, n);
+		memcpy(frame + 5, data + off, n);
+		if (svc_send_wrte(svc, frame, 5 + n))
+			return;
+		off += n;
+	}
+}
+
+/* Close a shell/exec stream: EXIT frame in v2, then CLSE. */
+static void finish_service(struct service *svc)
+{
+	bool alive = svc->used;
+
+	if (svc->v2 && svc->kind == SVC_SHELL) {
+		unsigned char payload[5 + 4];
+
+		payload[0] = SH_OUT_EXIT;
+		put_le32(payload + 1, 4);
+		put_le32(payload + 5, (uint32_t)svc->exit_status);
+		svc_send_wrte(svc, payload, sizeof(payload));
+	}
+	if (alive && !svc->closing) {
+		send_packet(PKT_CLSE, svc->local_id, svc->remote_id, NULL, 0);
+		svc->closing = true;
+	}
+	/* The peer replies CLSE; destroy now, children are rewritten
+	 * by kill_child inside destroy_service. */
+	destroy_service(svc);
+}
+
+/*
+ * Feed queued host input into the service.  For shell/exec this
+ * forwards to the child (after v2 de-framing); for sync it runs the
+ * sync state machine.  Returns false if the service was destroyed.
+ */
+static bool process_service_input(struct service *svc)
+{
+	if (svc->kind == SVC_SYNC) {
+		/* handled by sync_machine below via include order */
+		return true;
+	}
+	if (!svc->v2) {
+		svc_flush_child(svc);
+		return svc->used;
+	}
+	/* v2 framing: [id byte][le32 len][payload] */
+	for (;;) {
+		if (svc->v2_state == 0) {
+			if (svc->in_len < 5)
+				return svc->used;
+			svc->v2_cmd = svc->inbuf[0];
+			svc->v2_remaining = get_le32(svc->inbuf + 1);
+			svc_consume(svc, 5);
+			svc->v2_state = 1;
+			continue;
+		}
+		if (svc->v2_cmd == SH_OUT_STDIN) {
+			size_t n = svc->v2_remaining < svc->in_len ?
+				   svc->v2_remaining : svc->in_len;
+
+			if (n) {
+				ssize_t w = svc->fd_in >= 0 && !svc->stdin_closed ?
+					    write(svc->fd_in, svc->inbuf, n) : (ssize_t)n;
+
+				if (w < 0) {
+					if (errno != EAGAIN && errno != EINTR)
+						w = n; /* drop on EIO etc. */
+					else
+						return svc->used; /* retry when writable */
+				}
+				svc_consume(svc, w);
+				svc->v2_remaining -= w;
+			}
+			if (svc->v2_remaining)
+				return svc->used;
+			svc->v2_state = 0;
+			continue;
+		}
+		if (svc->v2_cmd == SH_OUT_WINDOWSIZE) {
+			char text[64];
+			struct winsize ws;
+			int rows, cols, xpix, ypix;
+
+			if (svc->in_len < svc->v2_remaining)
+				return svc->used;
+			if (svc->v2_remaining >= sizeof(text))
+				svc->v2_remaining = sizeof(text) - 1;
+			memcpy(text, svc->inbuf, svc->v2_remaining);
+			text[svc->v2_remaining] = '\0';
+			svc_consume(svc, svc->v2_remaining);
+			svc->v2_remaining = 0;
+			svc->v2_state = 0;
+			if (sscanf(text, "%d,%d,%d,%d", &rows, &cols,
+				   &xpix, &ypix) == 4 && svc->fd_out >= 0) {
+				memset(&ws, 0, sizeof(ws));
+				ws.ws_row = rows;
+				ws.ws_col = cols;
+				ws.ws_xpixel = xpix;
+				ws.ws_ypixel = ypix;
+				ioctl(svc->fd_out, TIOCSWINSZ, &ws);
+			}
+			continue;
+		}
+		/* CLOSE_STDIO and anything else: discard the payload. */
+		if (svc->v2_cmd == SH_OUT_CLOSE_STDIO && !svc->stdin_closed) {
+			svc->stdin_closed = true;
+			if (svc->fd_out >= 0 && !svc->is_pty)
+				shutdown(svc->fd_out, SHUT_WR);
+		}
+		{
+			size_t n = svc->v2_remaining < svc->in_len ?
+				   svc->v2_remaining : svc->in_len;
+
+			svc_consume(svc, n);
+			svc->v2_remaining -= n;
+			if (svc->v2_remaining)
+				return svc->used;
+			svc->v2_state = 0;
+		}
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Sync service                                                        */
+/* ------------------------------------------------------------------ */
+
+static void sync_status(struct service *svc, uint32_t id, const char *msg)
+{
+	unsigned char payload[8 + 512];
+	uint32_t msglen = msg ? strlen(msg) : 0;
+
+	if (msglen > 500)
+		msglen = 500;
+	put_le32(payload, id);
+	put_le32(payload + 4, msglen);
+	if (msglen)
+		memcpy(payload + 8, msg, msglen);
+	svc_send_wrte(svc, payload, 8 + msglen);
+}
+
+static void sync_fail_close(struct service *svc, const char *msg)
+{
+	logmsg("sync: %s\n", msg);
+	sync_status(svc, SYNC_FAIL, msg);
+	send_packet(PKT_CLSE, svc->local_id, svc->remote_id, NULL, 0);
+	destroy_service(svc);
+}
+
+/* Process sync input.  Returns false if the service was destroyed. */
+static bool sync_machine(struct service *svc)
+{
+	static unsigned char chunkbuf[8 + CHUNK];
+
+	for (;;) {
+		if (svc->sync_state == SYNC_REQ) {
+			uint32_t id, len;
+			char path[SYNC_MAXPATH + 1];
+
+			if (svc->in_len < 8)
+				return true;
+			id = get_le32(svc->inbuf);
+			len = get_le32(svc->inbuf + 4);
+			if (len > SYNC_MAXPATH) {
+				sync_fail_close(svc, "path too long");
+				return false;
+			}
+			if (svc->in_len < 8 + len)
+				return true;
+			memcpy(path, svc->inbuf + 8, len);
+			path[len] = '\0';
+			svc_consume(svc, 8 + len);
+
+			if (id == SYNC_QUIT) {
+				destroy_service(svc);
+				return false;
+			} else if (id == SYNC_STAT) {
+				struct stat st;
+				unsigned char reply[16];
+
+				memset(reply, 0, sizeof(reply));
+				put_le32(reply, SYNC_STAT);
+				if (!lstat(path, &st)) {
+					put_le32(reply + 4, (uint32_t)st.st_mode);
+					put_le32(reply + 8, (uint32_t)st.st_size);
+					put_le32(reply + 12, (uint32_t)st.st_mtime);
+				}
+				svc_send_wrte(svc, reply, sizeof(reply));
+			} else if (id == SYNC_LIST) {
+				unsigned char reply[20 + 256];
+				struct dirent *de;
+				DIR *dir = opendir(path[0] ? path : ".");
+
+				if (dir) {
+					while ((de = readdir(dir)) != NULL) {
+						struct stat st;
+						char full[SYNC_MAXPATH + 256];
+						size_t nlen;
+
+						if (!strcmp(de->d_name, ".") ||
+						    !strcmp(de->d_name, ".."))
+							continue;
+						if (path[0] && strcmp(path, "."))
+							snprintf(full, sizeof(full),
+								 "%s/%s", path, de->d_name);
+						else
+							snprintf(full, sizeof(full), "%s", de->d_name);
+						if (lstat(full, &st))
+							memset(&st, 0, sizeof(st));
+						nlen = strlen(de->d_name);
+						if (nlen >= 256)
+							continue;
+						put_le32(reply, SYNC_DENT);
+						put_le32(reply + 4, (uint32_t)st.st_mode);
+						put_le32(reply + 8, (uint32_t)st.st_size);
+						put_le32(reply + 12, (uint32_t)st.st_mtime);
+						put_le32(reply + 16, nlen);
+						memcpy(reply + 20, de->d_name, nlen);
+						svc_send_wrte(svc, reply, 20 + nlen);
+						if (ep_broken)
+							break;
+					}
+					closedir(dir);
+				}
+				put_le32(reply, SYNC_DONE);
+				put_le32(reply + 4, 0);
+				svc_send_wrte(svc, reply, 8);
+			} else if (id == SYNC_SEND) {
+				char *comma = strrchr(path, ',');
+				unsigned long mode = 0644;
+				int fd;
+
+				if (comma && comma[1]) {
+					*comma = '\0';
+					mode = strtoul(comma + 1, NULL, 10);
+				}
+				fd = open(path, O_WRONLY | O_CREAT | O_TRUNC,
+					  0644);
+				if (fd < 0) {
+					char msg[256];
+
+					snprintf(msg, sizeof(msg),
+						 "cannot create %s: %s",
+						 path, strerror(errno));
+					sync_fail_close(svc, msg);
+					return false;
+				}
+				fchmod(fd, mode & 07777);
+				svc->sync_fd = fd;
+				svc->sync_state = SYNC_SEND_HDR;
+				sync_status(svc, SYNC_OKAY, NULL);
+			} else if (id == SYNC_RECV) {
+				struct stat st;
+				int fd = open(path, O_RDONLY);
+				uint32_t done_time = 0;
+
+				if (fd < 0 || fstat(fd, &st) || S_ISDIR(st.st_mode)) {
+					char msg[256];
+
+					snprintf(msg, sizeof(msg),
+						 "cannot open %s: %s", path,
+						 fd < 0 ? strerror(errno) :
+						 "is a directory");
+					if (fd >= 0)
+						close(fd);
+					sync_fail_close(svc, msg);
+					return false;
+				}
+				done_time = (uint32_t)st.st_mtime;
+				for (;;) {
+					ssize_t n = read(fd, chunkbuf + 8, CHUNK);
+
+					if (n < 0) {
+						if (errno == EINTR)
+							continue;
+						break;
+					}
+					if (n == 0)
+						break;
+					put_le32(chunkbuf, SYNC_DATA);
+					put_le32(chunkbuf + 4, n);
+					svc_send_wrte(svc, chunkbuf, 8 + n);
+					if (ep_broken)
+						break;
+				}
+				close(fd);
+				put_le32(chunkbuf, SYNC_DONE);
+				put_le32(chunkbuf + 4, done_time);
+				svc_send_wrte(svc, chunkbuf, 8);
+				if (ep_broken)
+					return svc->used;
+			} else {
+				sync_fail_close(svc, "unknown sync request");
+				return false;
+			}
+			continue;
+		}
+
+		if (svc->sync_state == SYNC_SEND_HDR) {
+			uint32_t id, len;
+
+			if (svc->in_len < 8)
+				return true;
+			id = get_le32(svc->inbuf);
+			len = get_le32(svc->inbuf + 4);
+			if (id == SYNC_DATA) {
+				svc_consume(svc, 8);
+				svc->sync_data_remaining = len;
+				svc->sync_state = SYNC_SEND_DATA;
+				continue;
+			}
+			if (id == SYNC_DONE) {
+				struct timespec times[2];
+
+				svc_consume(svc, 8);
+				if (len) {
+					times[0].tv_sec = len;
+					times[0].tv_nsec = 0;
+					times[1] = times[0];
+					futimens(svc->sync_fd, times);
+				}
+				close(svc->sync_fd);
+				svc->sync_fd = -1;
+				svc->sync_state = SYNC_REQ;
+				sync_status(svc, SYNC_OKAY, NULL);
+				continue;
+			}
+			sync_fail_close(svc, "expected DATA/DONE");
+			return false;
+		}
+
+		/* SYNC_SEND_DATA */
+		if (!svc->in_len)
+			return true;
+		{
+			size_t n = svc->sync_data_remaining < svc->in_len ?
+				   svc->sync_data_remaining : svc->in_len;
+			ssize_t w = write(svc->sync_fd, svc->inbuf, n);
+
+			if (w < 0) {
+				if (errno == EINTR)
+					continue;
+				sync_fail_close(svc, "write failed");
+				return false;
+			}
+			svc_consume(svc, w);
+			svc->sync_data_remaining -= w;
+			if (!svc->sync_data_remaining)
+				svc->sync_state = SYNC_SEND_HDR;
+		}
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Service creation from OPEN                                          */
+/* ------------------------------------------------------------------ */
+
+static struct service *alloc_service(void)
+{
+	int i;
+
+	for (i = 0; i < MAX_SERVICES; i++) {
+		if (!services[i].used) {
+			memset(&services[i], 0, sizeof(services[i]));
+			services[i].used = true;
+			services[i].fd_in = services[i].fd_out =
+				services[i].fd_err = services[i].sync_fd = -1;
+			services[i].pid = -1;
+			services[i].local_id = next_local_id++;
+			logmsg("alloc svc slot %d id=%u\n", i, services[i].local_id);
+			return &services[i];
+		}
+	}
+	return NULL;
+}
+
+static struct service *open_service(const char *dest, uint32_t remote_id)
+{
+	struct service *svc = alloc_service();
+
+	if (!svc)
+		return NULL;
+	svc->remote_id = remote_id;
+
+	if (!strcmp(dest, "sync:")) {
+		svc->kind = SVC_SYNC;
+		svc->sync_state = SYNC_REQ;
+		logmsg("open sync\n");
+		return svc;
+	}
+
+	if (!strncmp(dest, "exec:", 5)) {
+		const char *cmd = dest + 5;
+
+		svc->kind = SVC_EXEC;
+		if (spawn_child(svc, false, false, false, cmd, NULL)) {
+			logmsg("exec spawn failed: %s\n", strerror(errno));
+			destroy_service(svc);
+			return NULL;
+		}
+		logmsg("open exec: %s\n", cmd);
+		return svc;
+	}
+
+	if (!strncmp(dest, "logcat", 6) &&
+	    (dest[6] == '\0' || dest[6] == ':' || dest[6] == ' ')) {
+		/* adb logcat: stream the kernel log (-d = dump and exit). */
+		const char *cmd = strstr(dest, "-d") ? "dmesg" : "cat /dev/kmsg";
+
+		svc->kind = SVC_EXEC;
+		if (spawn_child(svc, false, false, false, cmd, NULL)) {
+			logmsg("logcat spawn failed: %s\n", strerror(errno));
+			destroy_service(svc);
+			return NULL;
+		}
+		logmsg("open logcat: %s\n", cmd);
+		return svc;
+	}
+
+	if (!strncmp(dest, "shell", 5) &&
+	    (dest[5] == '\0' || dest[5] == ':' || dest[5] == ',')) {
+		char buf[MAX_DEST_LEN + 1];
+		char *cmd, *p, *term = NULL;
+		bool want_pty = false, want_raw = false;
+
+		snprintf(buf, sizeof(buf), "%s", dest);
+		svc->kind = SVC_SHELL;
+
+		/* "[,tokens]:command" */
+		cmd = strchr(buf, ':');
+		if (cmd) {
+			*cmd++ = '\0';
+		} else {
+			cmd = (char *)"";
+		}
+		p = buf + 5; /* skip "shell" */
+		while (p && *p == ',') {
+			char *comma = strchr(p + 1, ',');
+			size_t tlen = comma ? (size_t)(comma - (p + 1)) :
+					      strlen(p + 1);
+			char tok[128];
+
+			if (tlen >= sizeof(tok))
+				tlen = sizeof(tok) - 1;
+			memcpy(tok, p + 1, tlen);
+			tok[tlen] = '\0';
+			if (!strcmp(tok, "v2"))
+				svc->v2 = true;
+			else if (!strcmp(tok, "pty"))
+				want_pty = true;
+			else if (!strcmp(tok, "raw"))
+				want_raw = true;
+			else if (!strncmp(tok, "TERM=", 5))
+				term = strdup(tok + 5);
+			p = comma;
+		}
+
+		{
+			bool interactive = (cmd[0] == '\0');
+			bool pty = want_pty ||
+				   (!want_raw && interactive);
+
+			if (spawn_child(svc, pty, svc->v2 && !pty,
+					interactive, cmd, term)) {
+				logmsg("shell spawn failed: %s\n",
+				       strerror(errno));
+				free(term);
+				destroy_service(svc);
+				return NULL;
+			}
+		}
+		free(term);
+		logmsg("open shell v2=%d pty=%d cmd='%s'\n", svc->v2,
+		       svc->is_pty, cmd);
+		return svc;
+	}
+
+	destroy_service(svc);
+	return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Packet dispatch                                                     */
+/* ------------------------------------------------------------------ */
+
+static void send_cnx(void)
+{
+	static char banner[1024];
+	const char *serial = getenv("GKIW_ADBD_SERIAL");
+
+	if (serial && !*serial)
+		serial = NULL;
+	snprintf(banner, sizeof(banner),
+		     "device::ro.product.name=gkiw;"
+		     "ro.product.model=gki_world Linux;"
+		     "ro.product.device=gkiw;"
+		     "ro.debuggable=1;"
+		     "features=shell_v2,cmd,logcat;");
+	if (serial) {
+		size_t len = strlen(banner);
+
+		snprintf(banner + len, sizeof(banner) - len,
+			 "ro.serialno=%s;", serial);
+	}
+	got_cnx = true;
+	send_packet(PKT_CNXN, 0x01000000, MAX_PAYLOAD_ADVERTISE,
+		    banner, strlen(banner) + 1);
+}
+
+static void handle_packet(uint32_t cmd, uint32_t arg0, uint32_t arg1,
+			  const unsigned char *payload, uint32_t len)
+{
+	struct service *svc;
+
+	/* Any incoming packet is proof of host liveness: stamp the
+	 * watchdog heartbeat file (init's watchdog_daemon pets on it). */
+	if (hb_stamp_fd < 0)
+		hb_stamp_fd = open("/gkiw-heartbeat", O_WRONLY | O_CREAT | O_APPEND, 0644);
+	if (hb_stamp_fd >= 0 && time(NULL) != hb_last_stamp) {
+		struct timespec ts[2];
+
+		hb_last_stamp = time(NULL);
+		ts[0].tv_sec = ts[1].tv_sec = hb_last_stamp;
+		ts[0].tv_nsec = ts[1].tv_nsec = 0;
+		futimens(hb_stamp_fd, ts);
+	}
+
+	if (cmd == PKT_CNXN) {
+		int i;
+
+		/* A fresh CNXN means the previous session is gone. */
+		for (i = 0; i < MAX_SERVICES; i++)
+			destroy_service(&services[i]);
+		peer_max_payload = arg1;
+		if (peer_max_payload < 4096)
+			peer_max_payload = 4096;
+		if (peer_max_payload > MAX_PAYLOAD_HARD)
+			peer_max_payload = MAX_PAYLOAD_HARD;
+		logmsg("CNXN version=%08x max=%u\n", arg0, peer_max_payload);
+		send_cnx();
+		return;
+	}
+	if (cmd == PKT_AUTH || cmd == PKT_OKAY) {
+		/* unauthenticated daemon; host flow-control acks ignored */
+		return;
+	}
+	if (!got_cnx)
+		return;
+
+	switch (cmd) {
+	case PKT_OPEN: {
+		char dest[MAX_DEST_LEN + 1];
+		uint32_t n = len;
+
+		if (n > MAX_DEST_LEN)
+			n = MAX_DEST_LEN;
+		memcpy(dest, payload, n);
+		dest[n] = '\0';
+
+		svc = open_service(dest, arg0);
+		if (!svc) {
+			logmsg("open rejected: %s\n", dest);
+			send_packet(PKT_CLSE, 0, arg0, NULL, 0);
+			return;
+		}
+		send_packet(PKT_OKAY, svc->local_id, arg0, NULL, 0);
+		break;
+	}
+	case PKT_WRTE: {
+		bool is_sync;
+
+		svc = find_service_by_local(arg1);
+		if (!svc) {
+			send_packet(PKT_CLSE, 0, arg0, NULL, 0);
+			return;
+		}
+		svc_append(svc, payload, len);
+		is_sync = svc->kind == SVC_SYNC;
+		/* OKAY before processing: a sync RECV runs a whole
+		 * transfer below, and the host must not be waiting on
+		 * this OKAY to read the DATA that follows.  If the
+		 * processing destroys the service (QUIT, FAIL) it
+		 * sends its own CLSE. */
+		send_packet(PKT_OKAY, svc->local_id, arg0, NULL, 0);
+		if (is_sync)
+			sync_machine(svc);
+		else
+			process_service_input(svc);
+		break;
+	}
+	case PKT_CLSE:
+		svc = find_service_by_local(arg1);
+		if (svc) {
+			if (!svc->closing)
+				send_packet(PKT_CLSE, svc->local_id, arg0,
+					    NULL, 0);
+			destroy_service(svc);
+		}
+		break;
+	default:
+		logmsg("unknown packet cmd %08x\n", cmd);
+		break;
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* ep0 events                                                          */
+/* ------------------------------------------------------------------ */
+
+/* struct usb_functionfs_event: 8-byte setup union, then type, 3 pad. */
+#define FFS_EVENT_SIZE 12
+enum {
+	FFS_BIND = 0,
+	FFS_UNBIND = 1,
+	FFS_ENABLE = 2,
+	FFS_DISABLE = 3,
+	FFS_SETUP = 4,
+	FFS_SUSPEND = 5,
+	FFS_RESUME = 6,
+};
+
+static void handle_ep0_events(const unsigned char *buf, ssize_t len)
+{
+	ssize_t off;
+
+	for (off = 0; off + FFS_EVENT_SIZE <= len; off += FFS_EVENT_SIZE) {
+		int type = buf[off + 8];
+
+		switch (type) {
+		case FFS_ENABLE:
+			logmsg("enabled\n");
+			enabled = true;
+			ensure_eps_open();
+			break;
+		case FFS_DISABLE:
+		case FFS_UNBIND:
+			logmsg("disabled\n");
+			transport_reset();
+			break;
+		default:
+			break;
+		}
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Main loop                                                           */
+/* ------------------------------------------------------------------ */
+
+static void reap_children(void)
+{
+	int status;
+	pid_t pid;
+
+	while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+		int i;
+
+		for (i = 0; i < MAX_SERVICES; i++) {
+			struct service *svc = &services[i];
+
+			if (svc->used && svc->pid == pid) {
+				svc->child_exited = true;
+				svc->pid = -1;
+				if (WIFEXITED(status))
+					svc->exit_status = WEXITSTATUS(status);
+				else if (WIFSIGNALED(status))
+					svc->exit_status = 128 + WTERMSIG(status);
+				else
+					svc->exit_status = 1;
+			}
+		}
+	}
+}
+
+static void check_service_done(struct service *svc)
+{
+	bool out_done = svc->out_eof;
+	bool err_done = svc->fd_err < 0 || svc->err_eof;
+
+	if (!out_done || !err_done)
+		return;
+	if (!svc->eof_since)
+		svc->eof_since = time(NULL);
+	if (svc->child_exited) {
+		finish_service(svc);
+		return;
+	}
+	/* Child closed its stdio but is still running: bounded wait. */
+	if (time(NULL) - svc->eof_since >= 2) {
+		logmsg("killing stuck child pid %d\n", (int)svc->pid);
+		kill_child(svc);
+		svc->exit_status = 137;
+		finish_service(svc);
+	}
+}
+
+static unsigned char io_buf[CHUNK];
+
+int main(int argc, char **argv)
+{
+	const char *ffs_dir = getenv("GKIW_FFS_DIR");
+	const char *ext = getenv("GKIW_ADBD_FDS");
+	int ready_fd = -1;
+	int i;
+
+	if (argc > 1)
+		ready_fd = atoi(argv[1]);
+
+	signal(SIGPIPE, SIG_IGN);
+	signal(SIGHUP, SIG_IGN);
+
+	for (i = 0; i < MAX_SERVICES; i++) {
+		services[i].fd_in = services[i].fd_out =
+			services[i].fd_err = services[i].sync_fd = -1;
+		services[i].pid = -1;
+	}
+
+	if (!ffs_dir || !*ffs_dir)
+		ffs_dir = FFS_DIR_DEFAULT;
+	snprintf(ep0_path, sizeof(ep0_path), "%s/ep0", ffs_dir);
+	snprintf(ep_out_path, sizeof(ep_out_path), "%s/ep1", ffs_dir);
+	snprintf(ep_in_path, sizeof(ep_in_path), "%s/ep2", ffs_dir);
+
+	if (ext && *ext) {
+		int a, b, c;
+
+		if (sscanf(ext, "%d,%d,%d", &a, &b, &c) != 3) {
+			logmsg("bad GKIW_ADBD_FDS: %s\n", ext);
+			return 1;
+		}
+		ext_fds = true;
+		ep0_fd = a;
+		ep_out_fd = b;
+		ep_in_fd = c;
+	} else {
+		ep0_fd = open(ep0_path, O_RDWR);
+		if (ep0_fd < 0) {
+			logmsg("open %s: %s\n", ep0_path, strerror(errno));
+			return 1;
+		}
+	}
+
+	if (write_descriptors()) {
+		logmsg("cannot initialise functionfs, exiting\n");
+		return 1;
+	}
+	set_nonblock(ep0_fd, true);
+	if (ext_fds) {
+		set_nonblock(ep_out_fd, true);
+		set_nonblock(ep_in_fd, true);
+	} else {
+		/* Pre-open endpoints while FFS_ACTIVE; the host's
+		 * SET_INTERFACE completes against these. */
+		ensure_eps_open();
+		if (pipe2(ep_pipe, O_NONBLOCK) == 0) {
+			pthread_t tid;
+			int fl = fcntl(ep_pipe[1], F_GETFL, 0);
+
+			if (fl >= 0)
+				fcntl(ep_pipe[1], F_SETFL, fl & ~O_NONBLOCK);
+			if (pthread_create(&tid, NULL, ep_reader_main, NULL) == 0)
+				pthread_detach(tid);
+		}
+	}
+	enabled = false; /* until FUNCTIONFS_ENABLE arrives */
+
+	/* Tell init it may bind the UDC now. */
+	if (ready_fd > 2) {
+		unsigned char byte = 1;
+
+		if (write(ready_fd, &byte, 1) < 0)
+			logmsg("ready signal: %s\n", strerror(errno));
+		close(ready_fd);
+	}
+	logmsg("ready (serial=%s)\n",
+	       getenv("GKIW_ADBD_SERIAL") ? getenv("GKIW_ADBD_SERIAL") : "?");
+
+	for (;;) {
+		struct pollfd pfds[3 + MAX_SERVICES * 3];
+		struct service *svcmap[sizeof(pfds) / sizeof(pfds[0])];
+		int nfds = 0, pfd_ep0 = -1, pfd_epout = -1;
+		int ret, j;
+
+		memset(svcmap, 0, sizeof(svcmap));
+
+		reap_children();
+		if (ep_broken)
+			transport_reset();
+		if (enabled && !ext_fds &&
+		    (ep_out_fd < 0 || ep_in_fd < 0))
+			ensure_eps_open();
+
+		pfds[nfds].fd = ep0_fd;
+		pfds[nfds].events = POLLIN;
+		pfd_ep0 = nfds++;
+		pfds[pfd_ep0].revents = 0;
+
+		if (enabled && (ext_fds ? ep_out_fd >= 0 : ep_pipe[0] >= 0)) {
+			pfds[nfds].fd = ext_fds ? ep_out_fd : ep_pipe[0];
+			pfds[nfds].events = POLLIN;
+			pfd_epout = nfds++;
+		}
+
+		for (i = 0; i < MAX_SERVICES; i++) {
+			struct service *svc = &services[i];
+			int want_in = 0, want_out = 0, want_err = 0;
+
+			svcmap[nfds] = NULL;
+			if (!svc->used)
+				continue;
+			if (svc->kind == SVC_SYNC)
+				continue;
+			if (svc->fd_out >= 0 && !svc->out_eof)
+				want_in = 1;
+			if (svc->fd_err >= 0 && !svc->err_eof)
+				want_err = 1;
+			if (svc->in_len && svc->fd_in >= 0 && !svc->stdin_closed)
+				want_out = 1;
+			/* fd_in == fd_out for the children spawned here
+			 * (pty master or socketpair), so one entry covers
+			 * both directions; stderr gets its own if split. */
+			if (svc->fd_out >= 0 && (want_in || want_out)) {
+				pfds[nfds].fd = svc->fd_out;
+				pfds[nfds].events = (want_in ? POLLIN : 0) |
+						    (want_out ? POLLOUT : 0);
+				svcmap[nfds] = svc;
+				nfds++;
+			}
+			if (want_err && svc->fd_err >= 0 &&
+			    svc->fd_err != svc->fd_out) {
+				pfds[nfds].fd = svc->fd_err;
+				pfds[nfds].events = POLLIN;
+				svcmap[nfds] = svc;
+				nfds++;
+			}
+		}
+
+		ret = poll(pfds, nfds, 100);
+		if (ret < 0) {
+			if (errno == EINTR)
+				continue;
+			logmsg("poll: %s\n", strerror(errno));
+			continue;
+		}
+
+		/* ep0 events */
+		if (pfd_ep0 >= 0 && (pfds[pfd_ep0].revents & POLLIN)) {
+			unsigned char evbuf[FFS_EVENT_SIZE * 16];
+
+			for (;;) {
+				ssize_t n = read(ep0_fd, evbuf, sizeof(evbuf));
+
+				if (n > 0) {
+					handle_ep0_events(evbuf, n);
+					if (n < (ssize_t)sizeof(evbuf))
+						break;
+					continue;
+				}
+				if (n < 0 && errno == EINTR)
+					continue;
+				break; /* EAGAIN or error */
+			}
+		}
+
+		/* transport input */
+		if (enabled && pfd_epout >= 0 &&
+		    (pfds[pfd_epout].revents & (POLLIN | POLLHUP | POLLERR))) {
+			bool dead = (pfds[pfd_epout].revents & (POLLHUP | POLLERR)) &&
+				    !(pfds[pfd_epout].revents & POLLIN);
+
+			for (;;) {
+				size_t want;
+				ssize_t n;
+
+				if (dead)
+					break;
+				if (!rx_got_header)
+					want = 24 - rx_have;
+				else
+					want = 24 + rx_len - rx_have;
+				n = read(ext_fds ? ep_out_fd : ep_pipe[0],
+					 rx_packet + rx_have, want);
+				if (n < 0) {
+					if (errno == EINTR)
+						continue;
+					if (errno == EAGAIN || errno == EWOULDBLOCK)
+						break;
+					logmsg("ep1 read: %s\n",
+					       strerror(errno));
+					dead = true;
+					break;
+				}
+				if (n == 0) {
+					dead = true;
+					break;
+				}
+				rx_have += n;
+				if (!rx_got_header && rx_have == 24) {
+					rx_cmd = get_le32(rx_packet);
+					rx_arg0 = get_le32(rx_packet + 4);
+					rx_arg1 = get_le32(rx_packet + 8);
+					rx_len = get_le32(rx_packet + 12);
+					if (get_le32(rx_packet + 20) != ~rx_cmd ||
+					    rx_len > MAX_PAYLOAD_ADVERTISE) {
+						logmsg("bad packet cmd=%08x len=%u\n",
+						       rx_cmd, rx_len);
+						dead = true;
+						break;
+					}
+					rx_got_header = true;
+				}
+				if (rx_got_header && rx_have == 24 + rx_len) {
+					if (payload_cksum(rx_packet + 24, rx_len) !=
+					    get_le32(rx_packet + 16)) {
+						logmsg("bad checksum\n");
+						dead = true;
+						break;
+					}
+					handle_packet(rx_cmd, rx_arg0, rx_arg1,
+						      rx_packet + 24, rx_len);
+					rx_have = 0;
+					rx_got_header = false;
+					if (ep_broken)
+						break;
+				}
+			}
+			if (dead)
+				transport_reset();
+		}
+
+		/* service fds */
+		for (j = 0; j < nfds; j++) {
+			struct service *svc = svcmap[j];
+			short rev = pfds[j].revents;
+			bool is_err_fd;
+
+			if (!svc || !svc->used || !rev)
+				continue;
+			is_err_fd = svc->fd_err >= 0 &&
+				    pfds[j].fd == svc->fd_err &&
+				    svc->fd_err != svc->fd_out;
+			if (rev & POLLOUT) {
+				process_service_input(svc);
+				if (!svc->used)
+					continue;
+				if (!svc->v2)
+					svc_flush_child(svc);
+			}
+			if (rev & (POLLIN | POLLHUP | POLLERR)) {
+				ssize_t n = read(pfds[j].fd, io_buf, sizeof(io_buf));
+
+				if (n > 0) {
+					logmsg("svc %u child read %zd (err=%d)\n", svc->local_id, n, is_err_fd);
+					svc_child_output(svc, is_err_fd,
+							 io_buf, n);
+				} else if (n == 0 ||
+					   (n < 0 && errno != EAGAIN &&
+					    errno != EINTR && errno != EWOULDBLOCK)) {
+					/* pty EOF surfaces as EIO */
+					if (is_err_fd)
+						svc->err_eof = true;
+					else
+						svc->out_eof = true;
+				}
+			}
+		}
+
+		/* reap-based completion (fds may EOF before waitpid) */
+		reap_children();
+		for (i = 0; i < MAX_SERVICES; i++) {
+			struct service *svc = &services[i];
+
+			if (!svc->used || svc->kind == SVC_SYNC)
+				continue;
+			/* A dead child with unread output still in the
+			 * pipe: give the read side a few loops via eof
+			 * flags only — POLLHUP drives out_eof above. */
+			if (svc->child_exited && !svc->out_eof &&
+			    svc->fd_out >= 0) {
+				/* try one more read */
+				ssize_t n = read(svc->fd_out, io_buf,
+						 sizeof(io_buf));
+
+				if (n > 0)
+					svc_child_output(svc, 0, io_buf, n);
+				else if (n == 0 ||
+					 (n < 0 && errno != EAGAIN &&
+					  errno != EINTR))
+					svc->out_eof = true;
+			}
+			if (svc->used)
+				check_service_done(svc);
+		}
+	}
+}

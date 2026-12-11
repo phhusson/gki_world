@@ -2,10 +2,16 @@
 /*
  * Minimal gki_world Linux init: expose a USB ACM serial gadget and hand the
  * console to a shell. No network, no sshd, no auth. Development images only.
+ *
+ * The gadget also carries a FunctionFS "ffs.adb" function served by the
+ * unauthenticated gkiw-adbd daemon (adbd.c): adb shell / exec-out / push /
+ * pull.  If that fails to come up the gadget binds ACM-only and the shell
+ * plus host heartbeat below remain the recovery path.
  */
 
 #define _GNU_SOURCE
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -255,10 +261,261 @@ static int first_udc(char *name, size_t size)
 	return -1;
 }
 
+static int adbd_started;
+
+/*
+ * Read a small text file, cut at the first NUL (DT strings), strip
+ * trailing whitespace, and sanitize in place to [A-Za-z0-9._-].
+ * Returns the length, or -1 when there is no usable content.
+ */
+static int read_sanitized(const char *path, char *buf, size_t size)
+{
+	char raw[1024];
+	int fd, n, i, out = 0;
+
+	if (size < 2)
+		return -1;
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return -1;
+	n = read(fd, raw, sizeof(raw) - 1);
+	close(fd);
+	if (n <= 0)
+		return -1;
+	raw[n] = '\0';
+
+	for (i = 0; i < n && raw[i] && out < (int)size - 1; i++) {
+		unsigned char c = raw[i];
+
+		if (isspace(c))
+			break;
+		if (!isalnum(c) && c != '.' && c != '_' && c != '-')
+			c = '-';
+		buf[out++] = c;
+	}
+	while (out > 0 && buf[out - 1] == '-')
+		out--;
+	buf[out] = '\0';
+	if (!out)
+		return -1;
+	/* skip leading dashes from sanitization */
+	if (buf[0] == '-') {
+		int skip = 0;
+
+		while (buf[skip] == '-')
+			skip++;
+		memmove(buf, buf + skip, out - skip + 1);
+		out -= skip;
+	}
+	return out > 0 ? out : -1;
+}
+
+/*
+ * Derive a unique USB serial: bootloader cmdline first
+ * (androidboot.serialno, the standard Android location), then the
+ * device tree, then the SoC serial, then /proc/cpuinfo.  A constant
+ * fallback keeps old boards working (single device per port).
+ */
+static void gkiw_serial(char *out, size_t size)
+{
+	static const char *dt_paths[] = {
+		"/sys/firmware/devicetree/base/chosen/serial-number",
+		"/sys/firmware/devicetree/base/serial-number",
+		"/proc/device-tree/chosen/serial-number",
+		"/proc/device-tree/serial-number",
+		NULL,
+	};
+	char buf[1024];
+	int fd, n, i;
+
+	fd = open("/proc/cmdline", O_RDONLY);
+	if (fd >= 0) {
+		n = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (n > 0) {
+			static const char *keys[] = {
+				"androidboot.serialno=",
+				"gkiw.serialno=",
+				NULL,
+			};
+			int k;
+
+			buf[n] = '\0';
+			for (k = 0; keys[k]; k++) {
+				char *p = strstr(buf, keys[k]);
+				size_t j = 0;
+
+				if (!p)
+					continue;
+				p += strlen(keys[k]);
+				while (p[j] && !isspace((unsigned char)p[j]) &&
+				       j < size - 1) {
+					unsigned char c = p[j];
+
+					if (!isalnum(c) && c != '.' && c != '_' &&
+					    c != '-')
+						c = '-';
+					out[j++] = c;
+				}
+				out[j] = '\0';
+				if (j)
+					return;
+			}
+		}
+	}
+
+	for (i = 0; dt_paths[i]; i++)
+		if (read_sanitized(dt_paths[i], out, size) > 0)
+			return;
+
+	{
+		struct dirent *de;
+		DIR *dir = opendir("/sys/devices");
+
+		if (dir) {
+			while ((de = readdir(dir)) != NULL) {
+				char path[256];
+
+				if (strncmp(de->d_name, "soc", 3))
+					continue;
+				snprintf(path, sizeof(path),
+					 "/sys/devices/%s/serial_number", de->d_name);
+				if (read_sanitized(path, out, size) > 0) {
+					closedir(dir);
+					return;
+				}
+			}
+			closedir(dir);
+		}
+	}
+
+	fd = open("/proc/cpuinfo", O_RDONLY);
+	if (fd >= 0) {
+		n = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (n > 0) {
+			char *p;
+
+			buf[n] = '\0';
+			p = strstr(buf, "\nSerial");
+			if (p && (p = strchr(p, ':')) != NULL) {
+				char cand[128];
+				size_t j = 0;
+
+				p++;
+				while (*p && isspace((unsigned char)*p))
+					p++;
+				while (p[j] && !isspace((unsigned char)p[j]) &&
+				       j < sizeof(cand) - 1) {
+					cand[j] = p[j];
+					j++;
+				}
+				cand[j] = '\0';
+				for (i = 0; cand[i] && (size_t)i < size - 1; i++)
+					out[i] = cand[i];
+				out[i] = '\0';
+				if (i)
+					return;
+			}
+		}
+	}
+
+	snprintf(out, size, "gkiw");
+}
+
+static volatile sig_atomic_t gkiw_adbd_stop;
+
+static void gkiw_adbd_sigterm(int sig)
+{
+	(void)sig;
+	gkiw_adbd_stop = 1;
+}
+
+/* Supervisor: respawn gkiw-adbd until told to stop with SIGTERM. */
+static void adbd_supervisor(const char *serial, int pipefds[2])
+{
+	signal(SIGTERM, gkiw_adbd_sigterm);
+	signal(SIGPIPE, SIG_DFL);
+	setenv("GKIW_ADBD_SERIAL", serial, 1);
+	close(pipefds[0]);
+
+	while (!gkiw_adbd_stop) {
+		char fdstr[16];
+		pid_t pid;
+		int status;
+		pid_t w;
+
+		snprintf(fdstr, sizeof(fdstr), "%d", pipefds[1]);
+		pid = fork();
+		if (pid == 0) {
+			execl("/bin/gkiw-adbd", "gkiw-adbd", fdstr,
+			      (char *)NULL);
+			_exit(127);
+		}
+		if (pid < 0) {
+			sleep(1);
+			continue;
+		}
+		do {
+			w = waitpid(pid, &status, 0);
+		} while (w < 0 && errno == EINTR && !gkiw_adbd_stop);
+		if (gkiw_adbd_stop) {
+			kill(pid, SIGTERM);
+			waitpid(pid, &status, 0);
+			break;
+		}
+		logmsg("gkiw: gkiw-adbd exited (status %#x), restarting\n",
+		       status);
+		sleep(1);
+	}
+	_exit(0);
+}
+
+/*
+ * Start the adbd supervisor and wait (bounded) for the daemon to
+ * report that its FunctionFS descriptors are in.  Returns 0 when
+ * the daemon is ready to have the UDC bound.
+ */
+static int start_adbd(const char *serial, pid_t *sup_out)
+{
+	int pfd[2], r;
+	struct pollfd p;
+	char byte;
+	ssize_t n;
+	pid_t sup;
+
+	*sup_out = -1;
+	if (pipe(pfd))
+		return -1;
+	sup = fork();
+	if (sup == 0) {
+		adbd_supervisor(serial, pfd);
+		_exit(127);
+	}
+	close(pfd[1]);
+	if (sup < 0) {
+		close(pfd[0]);
+		return -1;
+	}
+	*sup_out = sup;
+
+	p.fd = pfd[0];
+	p.events = POLLIN;
+	r = poll(&p, 1, 3000);
+	n = r > 0 ? read(pfd[0], &byte, 1) : 0;
+	close(pfd[0]);
+	return n == 1 ? 0 : -1;
+}
+
 static void setup_gadget(void)
 {
 	char udc[64];
+	char serial[64];
 	int i;
+	int ffs_ok = 0;
+	pid_t adbd_sup = -1;
+
+	gkiw_serial(serial, sizeof(serial));
 
 	make_dir("/sys/kernel/config");
 	mount("configfs", "/sys/kernel/config", "configfs", 0, NULL);
@@ -267,15 +524,19 @@ static void setup_gadget(void)
 	make_dir(GADGET "/functions");
 	make_dir(GADGET "/configs");
 	make_dir(GADGET "/strings");
-	write_file(GADGET "/idVendor", "0x1b8e");
-	write_file(GADGET "/idProduct", "0xfada");
+	/*
+	 * Google VID/PID for adb (18d1:4ee7): stock 51-android.rules
+	 * already grants plugdev access, so hosts need no local rule.
+	 */
+	write_file(GADGET "/idVendor", "0x18d1");
+	write_file(GADGET "/idProduct", "0x4ee7");
 	write_file(GADGET "/bcdUSB", "0x0200");
 	write_file(GADGET "/bcdDevice", "0x0100");
 
 	make_dir(GADGET "/strings/0x409");
 	write_file(GADGET "/strings/0x409/manufacturer", "gki_world");
 	write_file(GADGET "/strings/0x409/product", "gkiw ACM");
-	write_file(GADGET "/strings/0x409/serialnumber", "gkiw");
+	write_file(GADGET "/strings/0x409/serialnumber", "%s", serial);
 
 	make_dir(GADGET "/configs/c.1");
 	make_dir(GADGET "/configs/c.1/strings/0x409");
@@ -286,12 +547,65 @@ static void setup_gadget(void)
 	make_dir(GADGET "/functions/acm.gs1");
 
 	/*
+	 * FunctionFS for adbd.  The mountpoint name ("adb") must match
+	 * the function instance ("ffs.adb").  Failure here (e.g. a
+	 * kernel without CONFIG_USB_F_FS) only loses adb; the ACM
+	 * gadget below still binds.
+	 */
+	make_dir("/dev/usb-ffs");
+	make_dir("/dev/usb-ffs/adb");
+	/*
+	 * 6.x kernels look the ffs dev up by name at mount time
+	 * (ffs_acquire_dev): the configfs instance must exist first.
+	 */
+	make_dir(GADGET "/functions/ffs.adb");
+	if (mount("adb", "/dev/usb-ffs/adb", "functionfs", 0, NULL) == 0) {
+		ffs_ok = 1;
+	} else {
+		logmsg("gkiw: mount functionfs: %s (no adb gadget)\n",
+		       strerror(errno));
+	}
+
+	/*
 	 * configfs resolves the symlink target relative to the caller's cwd.
 	 * Stand in the gadget root, as the usual shell setup does.
 	 */
 	if (chdir(GADGET)) {
 		logmsg("gkiw: chdir %s: %s\n", GADGET, strerror(errno));
 	} else {
+		/*
+		 * acm.gs0 (the shell) links only as the no-adb fallback
+		 * below: 2xACM+FFS needs 5 IN endpoints, more than this
+		 * UDC has.  gs1 (heartbeat) always links.
+		 */
+		/* acm.gs0/gs1 link only in the no-adb fallback below. */
+		if (ffs_ok &&
+		    symlink("functions/ffs.adb", "configs/c.1/ffs.adb") &&
+		    errno != EEXIST)
+			logmsg("gkiw: symlink ffs.adb: %s\n", strerror(errno));
+	}
+
+	/*
+	 * Start adbd and wait for its FunctionFS descriptors before
+	 * binding the UDC: enumeration must not happen against a
+	 * function whose endpoints are not ready.  On failure drop
+	 * the function and bind ACM-only (the recovery path).
+	 */
+	if (ffs_ok) {
+		if (!start_adbd(serial, &adbd_sup)) {
+			adbd_started = 1;
+			logmsg("gkiw: adbd ready (serial %s)\n", serial);
+		} else {
+			logmsg("gkiw: adbd not ready, continuing ACM-only\n");
+			unlink(GADGET "/configs/c.1/ffs.adb");
+			if (adbd_sup > 0) {
+				kill(adbd_sup, SIGTERM);
+				waitpid(adbd_sup, NULL, 0);
+			}
+			ffs_ok = 0;
+		}
+	}
+	if (!ffs_ok && chdir(GADGET) == 0) {
 		if (symlink("functions/acm.gs0", "configs/c.1/acm.gs0") &&
 		    errno != EEXIST)
 			logmsg("gkiw: symlink acm.gs0: %s\n", strerror(errno));
@@ -478,6 +792,8 @@ static void fb_test_pattern(void)
  * simply reloaded here.  Either way a host that stops pinging (harness crash,
  * USB unplug, host reboot) gets a reset.
  */
+static void apcs_wdt_disarm(void);
+
 static void watchdog_daemon(void)
 {
 	unsigned int timeout = GKIW_WDT_TIMEOUT;
@@ -520,13 +836,18 @@ static void watchdog_daemon(void)
 		ioctl(wdt, WDIOC_GETTIMEOUT, &timeout);
 	}
 
-	for (i = 0; i < 600; i++) {
-		hb = open(HBTTY, O_RDONLY | O_NOCTTY | O_NONBLOCK);
-		if (hb >= 0)
-			break;
-		usleep(50000);
+	if (adbd_started) {
+		/* Heartbeat via /gkiw-heartbeat stamps (host: adb exec-out pet-wdt). */
+		hb = -1;
+	} else {
+		for (i = 0; i < 600; i++) {
+			hb = open(HBTTY, O_RDONLY | O_NOCTTY | O_NONBLOCK);
+			if (hb >= 0)
+				break;
+			usleep(50000);
+		}
 	}
-	if (hb < 0) {
+	if (!adbd_started && hb < 0) {
 		klog("gkiw-wdt: %s missing: %s (watchdog left to the kernel)\n",
 		     HBTTY, strerror(errno));
 		return;
@@ -562,7 +883,7 @@ static void watchdog_daemon(void)
 		 * old fd gets POLLHUP.  Reopen it so the host heartbeat can
 		 * resume instead of letting the PMIC watchdog expire.
 		 */
-		if (hb < 0) {
+		if (!adbd_started && hb < 0) {
 			for (i = 0; i < 200; i++) {
 				hb = open(HBTTY, O_RDONLY | O_NOCTTY | O_NONBLOCK);
 				if (hb >= 0)
@@ -595,6 +916,18 @@ static void watchdog_daemon(void)
 			}
 		}
 
+		if (adbd_started) {
+			struct stat st;
+
+			if (stat("/gkiw-heartbeat", &st) == 0)
+				last = st.st_mtime;
+		}
+		/*
+		 * The APCS wdt enable resets with its power domain across
+		 * s2idle and bites ~20s after resume; disarm it every loop
+		 * (incl. the first post-thaw iteration, before beating).
+		 */
+		apcs_wdt_disarm();
 		now_beating = time(NULL) - last <= GKIW_WDT_HEARTBEAT;
 		if (now_beating)
 			ever_beating = 1;
@@ -703,8 +1036,13 @@ int main(void)
 	make_dir("/proc");
 	make_dir("/sys");
 	mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+	/* adbd needs devpts for forkpty shells. */
+	make_dir("/dev/pts");
+	mount("devpts", "/dev/pts", "devpts", 0, NULL);
 	mount("proc", "/proc", "proc", 0, NULL);
 	mount("sysfs", "/sys", "sysfs", 0, NULL);
+	make_dir("/sys/fs/pstore");
+	mount("pstore", "/sys/fs/pstore", "pstore", 0, NULL);
 	gkiw_mark(0x474b0002);
 
 	apcs_wdt_disarm();
@@ -712,28 +1050,40 @@ int main(void)
 	setup_gadget();
 	gkiw_mark(0x474b0003);
 
-	for (i = 0; i < 600; i++) {
-		fd = open(TTY, O_RDWR);
-		if (fd >= 0)
-			break;
-		usleep(50000);
-	}
-	if (fd < 0) {
-		logmsg("gkiw: %s did not appear: %s\n", TTY, strerror(errno));
-		diag_reboot("USB ACM tty did not appear");
-	}
+	if (!adbd_started) {
+		for (i = 0; i < 600; i++) {
+			fd = open(TTY, O_RDWR);
+			if (fd >= 0)
+				break;
+			usleep(50000);
+		}
+		if (fd < 0) {
+			logmsg("gkiw: %s did not appear: %s\n", TTY, strerror(errno));
+			diag_reboot("USB ACM tty did not appear");
+		}
 
-	setsid();
-	ioctl(fd, TIOCSCTTY, 1);
-	dup2(fd, 0);
-	dup2(fd, 1);
-	dup2(fd, 2);
+		setsid();
+		ioctl(fd, TIOCSCTTY, 1);
+		dup2(fd, 0);
+		dup2(fd, 1);
+		dup2(fd, 2);
+	}
 
 	install_applets();
-	start_diag_router();
+#if 0
+	start_diag_router(); /* AC50FHE: suspected modem SSR trigger, keep off */
+#endif
+	/*
+	 * Modem ownership stays with the device boot hook
+	 * (/etc/gkiw/boot.sh -> gkiw-modem-up): a second rmtfs here, or
+	 * stock-firmware symlinks over /lib/firmware, races the hook and
+	 * puts the modem into an SSR loop.  (AC50FHE, verified)
+	 */
+#if 0
 	start_rmtfs();
 	stock_firmware();
 	start_adsprpcd();
+#endif
 	gkiw_mark(0x474b0004);
 
 	/* Start the watchdog owner before the shell takes over the console. */
@@ -774,10 +1124,21 @@ int main(void)
 
 	chdir("/");
 
-	logmsg("\n\ngkiw: USB ACM shell ready on /dev/ttyGS0\n");
-	logmsg("gkiw: host: socat - /dev/ttyACM0,raw,echo=0\n");
+	if (!adbd_started) {
+		logmsg("\n\ngkiw: USB ACM shell ready on /dev/ttyGS0\n");
+		logmsg("gkiw: host: socat - /dev/ttyACM0,raw,echo=0\n");
+	}
 	logmsg("gkiw: heartbeat: write to /dev/ttyACM1 or the phone resets in %ds\n\n",
 	       GKIW_WDT_TIMEOUT);
+	if (adbd_started)
+		logmsg("gkiw: adb available (unauthenticated, dev only): "
+		       "adb shell / exec-out / push / pull\n\n");
+
+	if (adbd_started) {
+		/* No ACM shell in this composite: adbd is the console. */
+		for (;;)
+			sleep(3600);
+	}
 
 	/*
 	 * Keep the init as PID 1 and run the console shell as a child.  The
