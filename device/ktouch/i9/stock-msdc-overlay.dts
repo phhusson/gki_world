@@ -556,9 +556,13 @@
 			clock-names = "vdec", "larb", "venc", "jpgenc";
 			power-domains = <&scpsys 0>, <&scpsys 1>;
 			power-domain-names = "mm", "ven";
-			iommus = <&m4u 32>, <&m4u 33>, <&m4u 34>, <&m4u 35>,
-				 <&m4u 36>, <&m4u 37>, <&m4u 38>, <&m4u 39>,
-				 <&m4u 40>, <&m4u 41>, <&m4u 42>;
+			/*
+			 * The stock MT6739 VDEC is not behind the M4U: the
+			 * vendor kernel resolves buffers with
+			 * pmem_user_v2p_video() and feeds physical addresses,
+			 * and the vendor M4U port table has no VDEC ports.
+			 * Do not attach an IOMMU here.
+			 */
 		};
 	};
 

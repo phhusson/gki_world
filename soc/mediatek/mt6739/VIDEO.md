@@ -303,3 +303,22 @@ One real SMI fix came out of the vendor source: this SoC uses the `SMI_ZIO`
 table, which enables `smi-common-gals0` and `smi-common-gals1` in addition
 to the SMI-common gate.  The driver now sets `mmsys+0x104` bits 0, 2 and 3
 (status `0xffc04ff0 -> 0xffc04ffd`).  The fetch still times out.
+
+### Kernel init comparison: stock shim vs mainline
+
+| Area | Stock kernel | Mainline driver | Result |
+|---|---|---|---|
+| Power-on | `smi_bus_enable(SMI_LARB_VENCSYS, 1)`, `clk_MT_SCP_SYS_VDE`, `clk_MT_CG_VDEC` | `pm_runtime` MM+VEN, `venc_gcon` VDEC/LARB/VENC/JPG, SMI/IOMMU | gates read `gcon=0x1111`; no missing gate |
+| SMI common/LARB1 | `smi_basic_common_setting`, `smi_profile_setting_larb1_init`, `0x40=1` | `smi_common_init`, `larb1_vc`, `0x40=1` | byte-identical |
+| GALS | `smi-common-gals0/gals1` enabled | `mmsys+0x104` bits 0/2/3 (status `ffc04ffd`) | matched (new fix) |
+| M4U | no VDEC `iommus`; `pmem_user_v2p_video()` physical; no VDEC ports in the vendor M4U table | originally `iommus 32..42` + LARB MMU_EN | now physical/no IOMMU, LARB 0x7ff bypassed; fetch unchanged |
+| Reset | kernel does no MMIO reset; userspace `H264_HAL_ResetHW` | same sequence, `MISC+0x160` after reset | matched (vendor trace) |
+| GCON | `GCON+0x20=2`, `+0x10=1` in `VCODEC_LOCKHW` | same, per frame | matched |
+| HWLock | `H264_HAL_HWLock` -> `eHalCmdProc`/`VCODEC_LOCKHW` | mux done directly; no ioctl | GCON effect matched |
+| SPM/VDE bits | `spm_mtcmos_ctrl_vcodec`: set bit5, wait bit6, set bit1/4, clear bit0/2/3, wait status bit7 | generic `scpsys_power_on` (BIT(2)/BIT(3) on, BIT(4)/BIT(1)/BIT(0) off) | running the vendor bit sequence directly turned the domain off (`spm 300=0x72`, status bit7 clear, `gcon=0`); reverted. The generic domain keeps the gates on, so it is the working state |
+
+The compared kernel init paths therefore match; after M4U removal and full LARB
+bypass the VLD fetch still returns `e8=0x81030410` / `-110`.  The remaining
+difference is outside the kernel shim: the userspace `H264_ConfigM4UPort` /
+`eVideoSetParam` step, or the VLD/AVC internal SRAM/`0x160` state, or the local
+hardware-decode entry (needs the full vendor `VDecDrv` handle).

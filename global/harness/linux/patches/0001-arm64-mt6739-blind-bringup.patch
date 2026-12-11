@@ -1984,7 +1984,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c
-@@ -0,0 +1,930 @@
+@@ -0,0 +1,943 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MT6739 video decoder (VDEC), V4L2 stateless prototype.
@@ -2000,6 +2000,7 @@ index 0000000..1111111
 +#include <linux/interrupt.h>
 +#include <linux/module.h>
 +#include <linux/of.h>
++#include <linux/of_address.h>
 +#include <linux/platform_device.h>
 +#include <linux/pm_runtime.h>
 +#include <linux/slab.h>
@@ -2518,6 +2519,7 @@ index 0000000..1111111
 +	{0x104, 0x12f6}, {0x108, 0x1000}, {0x10c, 0x1000},
 +};
 +
++
 +static void mvdec_device_run(void *priv)
 +{
 +	struct mvdec_ctx *ctx = priv;
@@ -2585,9 +2587,20 @@ index 0000000..1111111
 +	 * mtk-smi's resume callback is too early or never runs with the
 +	 * larb already active, so program them here as well.
 +	 */
-+	for (i = 0; i < 11; i++)
-+		writel(readl(vdev->larb + 0x380 + 4 * i) | BIT(0),
-+		       vdev->larb + 0x380 + 4 * i);
++	{
++		bool mapped = device_iommu_mapped(vdev->dev);
++
++		for (i = 0; i < 11; i++) {
++			u32 v = readl(vdev->larb + 0x380 + 4 * i);
++
++			/* Stock VDEC uses physical addresses: keep MMU_EN off. */
++			if (mapped)
++				v |= BIT(0);
++			else
++				v &= ~BIT(0);
++			writel(v, vdev->larb + 0x380 + 4 * i);
++		}
++	}
 +	/* MT6739 LARB1 basic + port VC (vendor smi_configuration_mt6739). */
 +	writel(0x1, vdev->larb + 0x40);
 +	for (i = 0; i < 11; i++)
@@ -2920,7 +2933,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-h264.c
-@@ -0,0 +1,920 @@
+@@ -0,0 +1,930 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MT6739 VDEC: H.264 register programming.
@@ -3785,9 +3798,17 @@ index 0000000..1111111
 +	{
 +		struct iommu_domain *dom = iommu_get_domain_for_dev(vdev->dev);
 +		phys_addr_t src_phys = dom ? iommu_iova_to_phys(dom, src_pa) : 0;
++		bool mapped = device_iommu_mapped(vdev->dev);
 +
-+		dev_info(vdev->dev, "bs iova=%08llx phys=%08llx\n",
-+			 (u64)src_pa, (u64)src_phys);
++		dev_info(vdev->dev, "bs dma=%08llx phys=%08llx mapped=%d\n",
++			 (u64)src_pa, (u64)src_phys, mapped);
++		if (!mapped) {
++			/* Stock-style physical fetch: no M4U, bit 28 clear. */
++			ret = mvdec_h264_bitstream(p, lower_32_bits(src_pa), len,
++						   lower_32_bits(ctx->aux[H264_AUX_PRED].dma),
++						   true);
++			goto fetch_done;
++		}
 +		ret = mvdec_h264_bitstream(p, lower_32_bits(src_pa), len,
 +					   lower_32_bits(ctx->aux[H264_AUX_PRED].dma),
 +					   false);
@@ -3813,6 +3834,8 @@ index 0000000..1111111
 +						   lower_32_bits(ctx->aux[H264_AUX_PRED].dma),
 +						   true);
 +		}
++fetch_done:
++		;
 +	}
 +	if (ret) {
 +		dev_info(vdev->dev, "step bitstream %d\n", ret);
