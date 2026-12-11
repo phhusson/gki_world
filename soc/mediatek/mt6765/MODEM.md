@@ -188,6 +188,21 @@ CCIF access and writes to `md-smem`/the MD CCIF bank SIGBUS), so the
 remaining work must live in a kernel driver that maps these regions with
 `memremap`/`ioremap` and owns IRQ 148.
 
+## Liveness result (verified)
+
+`device/xiaomi/dandelion/evidence/modem-alive.txt` (captured from the
+`mdalive` shell command on the device) shows:
+
+- SPM `PWR_STATUS` bit0 (MD1) `0x434c -> 0x434d`: the modem power domain is on.
+- MD PLL version `0x20160627`, init marker `0x62930000`: the MD core is
+  clocked and initialised.
+- Boot stats `0/0 -> 0x54430007/0x53320000` within 10 ms of writing
+  `MD_BOOT_VECTOR_EN`: the MD boot ROM is executing code.
+
+So **the modem is alive**: the MD1 core is powered, clocked, and running its
+boot ROM.  `0x54430007` is the vendor HS1-wait code, i.e. the core is alive
+but still needs the AP-side CCCI handshake before it can run the firmware.
+
 ## Decision points for the owner
 
 - Is a **from-scratch** CCCI/CLDMA implementation acceptable, or must this be a

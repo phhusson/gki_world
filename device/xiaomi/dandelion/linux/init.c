@@ -513,7 +513,7 @@ static void mdboot_to_tty(void)
 {
 	static unsigned char hdr[0x200];
 	volatile unsigned char *mdreg, *stats, *ccif;
-	volatile unsigned char *smem;
+	volatile unsigned char *smem, *infra;
 	unsigned int dsize, hsz, mdsize, dsp_off, dsp_size;
 	unsigned long long rom_src, rom_len, md_src, md_off = 0x1700000ull;
 	int fd, i;
@@ -521,9 +521,10 @@ static void mdboot_to_tty(void)
 	mdreg = phys_map(0x20000000, 0x1000);
 	stats = phys_map(0x1020e000, 0x1000);
 	ccif = phys_map(0x10209000, 0x1000);
+	infra = phys_map(0x10001000, 0x1000);
 	smem = phys_map(0x78000000, 0x170000);
 	fd = open("/dev/mmcblk0p22", O_RDONLY);
-	if (!mdreg || !stats || !ccif || fd < 0) {
+	if (!mdreg || !stats || !ccif || !infra || fd < 0) {
 		tty_puts("mdboot: map/open failed\r\n");
 		return;
 	}
@@ -550,6 +551,14 @@ static void mdboot_to_tty(void)
 		tty_puts("mdboot: power-on failed\r\n");
 		return;
 	}
+	/* Vendor post-access: enable MD->AP and AP->MD again.  Leaving
+	 * MD2PERI_PROT set (as the pre-access does) blocks the MD's HS1
+	 * packet/IRQ from reaching the AP.
+	 */
+	MR(infra, 0x2ac) = 1u << 6;	/* clear MD2PERI_PROT */
+	MR(infra, 0x2a4) = 1u << 7;	/* clear PERI2MD_PROT */
+	tty_printf("mdboot: post-access md2peri en=%#x rdy=%#x\r\n",
+		   MR(infra, 0x250), MR(infra, 0x258));
 
 	/* Re-publish the handshake after MTCMOS power-on: the power-on clears
 	 * the CCIF SRAM on this unit, so write it again before releasing MD.
@@ -671,6 +680,50 @@ static void mdboot_to_tty(void)
 		   MR(stats, 0x300), MR(stats, 0x304), MR(ccif, 0x0),
 		   MR(ccif, 0x4), MR(ccif, 0x10), MR(ccif, 0x100),
 		   MR(ccif, 0x104));
+}
+
+static void mdalive_to_tty(void)
+{
+	volatile unsigned char *spm = phys_map(0x10006000, 0x1000);
+	volatile unsigned char *pll = phys_map(0x20140000, 0x1000);
+	volatile unsigned char *mdreg = phys_map(0x20000000, 0x1000);
+	volatile unsigned char *stats = phys_map(0x1020e000, 0x1000);
+	unsigned int pwr0, pwr1, pv, mk, st0, st1, n0, n1;
+	int i, moved = 0;
+
+	if (!spm || !pll || !mdreg || !stats) {
+		tty_puts("mdalive: map failed\r\n");
+		return;
+	}
+	pwr0 = MR(spm, 0x180);
+	if (md_power_on()) {
+		tty_puts("mdalive: power-on failed\r\n");
+		return;
+	}
+	pwr1 = MR(spm, 0x180);
+	pv = MR(pll, 0);
+	mk = MR(pll, 0xF00);
+	st0 = MR(stats, 0x300);
+	st1 = MR(stats, 0x304);
+
+	MR(mdreg, 0x24) = 1u;	/* MD_BOOT_VECTOR_EN */
+	for (i = 0; i < 300; i++) {
+		n0 = MR(stats, 0x300);
+		n1 = MR(stats, 0x304);
+		if (n0 != st0 || n1 != st1) {
+			moved = 1;
+			break;
+		}
+		usleep(10000);
+	}
+	n0 = MR(stats, 0x300);
+	n1 = MR(stats, 0x304);
+	tty_printf("mdalive: pwr %#x->%#x md1=%d pll=%#x marker=%#x stats %#x/%#x -> %#x/%#x (%d ms)\r\n",
+		   pwr0, pwr1, !!(pwr1 & 1), pv, mk, st0, st1, n0, n1, i * 10);
+	if ((pwr1 & 1) && pv != 0 && mk == 0x62930000u && moved)
+		tty_puts("mdalive: MODEM ALIVE\r\n");
+	else
+		tty_puts("mdalive: NOT ALIVE\r\n");
 }
 
 static void md_dump(const char *name, unsigned long long phys, size_t size,
@@ -955,7 +1008,7 @@ static void report(void)
 static void handle(const char *line)
 {
 	if (!strcmp(line, "help")) {
-		tty_puts("commands: help uname ls udc deferred i2c i2cscan power reg batt sound irq clk pstore dmesg sndlist rec probe regs mdpower mdboot mdsram mdstate mdimg reset\r\n");
+		tty_puts("commands: help uname ls udc deferred i2c i2cscan power reg batt sound irq clk pstore dmesg sndlist rec probe regs mdpower mdboot mdalive mdsram mdstate mdimg reset\r\n");
 	} else if (!strcmp(line, "uname")) {
 		cat_to_tty("/proc/version");
 	} else if (!strcmp(line, "ls")) {
@@ -1024,6 +1077,8 @@ static void handle(const char *line)
 		}
 	} else if (!strcmp(line, "regs")) {
 		regs_to_tty();
+	} else if (!strcmp(line, "mdalive")) {
+		mdalive_to_tty();
 	} else if (!strcmp(line, "mdsram")) {
 		mdsram_to_tty();
 	} else if (!strcmp(line, "mdboot")) {

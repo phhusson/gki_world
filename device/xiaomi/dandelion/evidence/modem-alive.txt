@@ -1,0 +1,18 @@
+MT6765 modem liveness evidence
+captured: 2026-12-11T07:27:45Z
+kernel: fcbdda4 (dandelion mainline 6.18.y)
+command: initramfs shell 'mdalive'
+
+gkiw> gkiw> mdalivemdpower: before status=0x434c/0x434c pwrcon=0x112^M
+mdpower: pll ver=0x20160627 (waited 1)^M
+mdpower: pll ctrl=0x100010 (i=0)^M
+mdpower: clksw84=0x8201 (i=0)^M
+mdpower: done status=0x434d/0x434d pll=0x62930000^M
+mdalive: pwr 0x434c->0x434d md1=1 pll=0x20160627 marker=0x62930000 stats 0/0 -> 0x54430007/0x53320000 (10 ms)^M
+mdalive: MODEM ALIVE^M
+
+Interpretation:
+- SPM PWR_STATUS bit0 (MD1) goes 0 -> 1: the modem power domain is on.
+- MD PLL version 0x20160627 and our init marker 0x62930000: the MD core is clocked and initialised.
+- boot stats 0/0 -> 0x54430007/0x53320000 within 10 ms of MD_BOOT_VECTOR_EN: the MD boot ROM is executing code.
+- 0x54430007 is the vendor's HS1-wait code, i.e. the core is alive but still needs the AP-side CCCI handshake before it can run the firmware.
