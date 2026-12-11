@@ -326,8 +326,9 @@ out of the stock 32-bit `libvcodecdrv.so` (md5
   `Vdec_Drv_setDecPicInfo` is an unnamed local function at `0x185a8`.
   Nothing references it: there is no branch to it and the address never
   appears in the image; `parseSliceHeaderHW` is only reachable from it.
-- `H264_CheckHWParameter` is only called by `h264_enc_setParameter`, i.e.
-  the H.264 *encoder*, never by a decoder.
+- `H264_CheckHWParameter` and `H264_SetHWModeSel` are only used by the
+  H.264 **encoder** (`h264_enc_setParameter`/`H264_WriteHW`), never by a
+  decoder; the "HW" in their names is the encoder side.
 - `Vdec_Drv_H264_init` `dlopen`s `libh264dec_sd.ca7.so` ("@@ pure sw
   mode: use h.264 dec, so dlopen ..."), `libh264dec_sa.ca7.so` (interlace
   single thread) or `libh264dec_se.ca7.so` (interlace multi-thread), then
