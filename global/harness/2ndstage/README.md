@@ -76,7 +76,7 @@ boards the bootloader and Linux trees must not add a UART pinctrl node.
 | decode Linux pstore | `fastboot oem pstore-display:console` |
 | reset on hang | watchdog armed in `fastboot_preboot()` |
 | manual watchdog | `gkiw watchdog [ms\|off]` on the UART |
-| battery voltage / charger | `fastboot getvar battery-voltage`, `battery-current`, `battery-current-sign`, `charger-online`, `battery-status`; host `gkiw-fastboot battery` |
+| battery voltage / charger | `fastboot getvar battery-voltage`, `battery-current`, `battery-current-sign`, `battery-temp` (deci-degrees C), `charger-online`, `battery-status`; host `gkiw-fastboot battery` |
 | battery voltage/current (UART) | `gkiw battery` (also logged at boot) |
 | LCD backlight | `gkiw backlight [on\|off\|0-1023]`, or `fastboot oem uboot-cmd:gkiw backlight ...` |
 

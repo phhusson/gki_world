@@ -1,0 +1,42 @@
+--- a/drivers/fastboot/fb_getvar.c
++++ b/drivers/fastboot/fb_getvar.c
+@@ -35,8 +35,9 @@
+ static void getvar_gkiw_pet(char *var_parameter, char *response);
+ static void getvar_battery_voltage(char *var_parameter, char *response);
+ static void getvar_battery_current(char *var_parameter, char *response);
+ static void getvar_battery_current_sign(char *var_parameter, char *response);
+ static void getvar_charger_online(char *var_parameter, char *response);
+ static void getvar_battery_status(char *var_parameter, char *response);
++static void getvar_battery_temp(char *var_parameter, char *response);
+ static void getvar_gkiw_log_addr(char *var_parameter, char *response);
+ static void getvar_gkiw_log_size(char *var_parameter, char *response);
+@@ -141,7 +142,11 @@
+ 	}, {
+ 		.variable = "battery-current-sign",
+ 		.dispatch = getvar_battery_current_sign,
+ 		.list = true
++	}, {
++		.variable = "battery-temp",
++		.dispatch = getvar_battery_temp,
++		.list = true
+ 	}, {
+ 		.variable = "gkiw-log-addr",
+ 		.dispatch = getvar_gkiw_log_addr,
+@@ -208,7 +213,17 @@
+ 	if (gkiw_fastboot_battery("battery-current-sign", value, sizeof(value)))
+ 		fastboot_okay("unavailable", response);
+ 	else
+ 		fastboot_okay(value, response);
+ }
+ 
++static void getvar_battery_temp(char *var_parameter, char *response)
++{
++	char value[48];
++
++	if (gkiw_fastboot_battery("battery-temp", value, sizeof(value)))
++		fastboot_okay("unavailable", response);
++	else
++		fastboot_okay(value, response);
++}
++
+ static void getvar_gkiw_log_addr(char *var_parameter, char *response)
