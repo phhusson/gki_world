@@ -1,0 +1,50 @@
+--- a/board/samsung/exynos-mobile/exynos-mobile.c
++++ b/board/samsung/exynos-mobile/exynos-mobile.c
+@@ -24,4 +24,5 @@
+ #define EXYNOS_FUEL_GAUGE_ADDR		0x36
+ #define EXYNOS_FUEL_GAUGE_VCELL		0x09
+ #define EXYNOS_FUEL_GAUGE_CURRENT	0x0a
++#define EXYNOS_FUEL_GAUGE_TEMP		0x08
+ #define EXYNOS_HSI2C_IPCLK		200000000
+@@ -80,7 +81,24 @@
+ 	*ua = (int)(((s32)(s16)raw * 15625) / 100);
+ 	return 0;
+ }
+ 
++int gkiw_board_battery_temp(int *deci_c)
++{
++	u16 raw;
++	int ret;
++
++	ret = exynos_fuel_gauge_read(EXYNOS_FUEL_GAUGE_TEMP, &raw);
++	if (ret)
++		return ret;
++
++	/*
++	 * TEMP is signed, 1/256 deg C per LSB (MAX17042 register
++	 * map); report deci-degrees, the power-supply units.
++	 */
++	*deci_c = (int)(s16)raw * 10 / 256;
++	return 0;
++}
++
+ /*
+  * Fastboot getvar battery interface, called through the weak
+  * gkiw_fastboot_battery() hook in drivers/fastboot/fb_getvar.c.
+@@ -95,6 +113,16 @@
+ 		snprintf(value, len, "%d", (uv + 500) / 1000);
+ 		return 0;
+ 	}
+ 
++	if (!strcmp(name, "battery-temp")) {
++		int deci_c;
++
++		ret = gkiw_board_battery_temp(&deci_c);
++		if (ret)
++			return ret;
++		snprintf(value, len, "%d", deci_c);
++		return 0;
++	}
++
+ 	if (!strcmp(name, "charger-online")) {
+ 		u8 vbus = 0;

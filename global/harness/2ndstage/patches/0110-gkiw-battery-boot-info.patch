@@ -1,0 +1,80 @@
+--- a/include/gkiw.h
++++ b/include/gkiw.h
+@@ -28,8 +28,11 @@
+  * Board hook: read the battery current in microamps, signed.  Positive is
+  * charging, negative is discharging.  Returns 0 on success.
+  */
+ int gkiw_board_battery_current(int *ua);
+ 
++/* Fastboot battery getvar hook; weak default in fb_getvar.c. */
++int gkiw_fastboot_battery(const char *name, char *value, int len);
++
+ /* Board hook: set the LCD backlight, 0 = off, 1023 = full. */
+ int gkiw_board_backlight(int level_1024);
+ 
+--- a/drivers/fastboot/fb_command.c
++++ b/drivers/fastboot/fb_command.c
+@@ -308,6 +308,26 @@
+ void fastboot_multiresponse(int cmd, char *response)
+ {
+ 	switch (cmd) {
++	case FASTBOOT_COMMAND_BOOT: {
++		static bool battery_sent;
++		char voltage[48], temp[48];
++
++		if (!battery_sent) {
++			battery_sent = true;
++			if (!gkiw_fastboot_battery("battery-voltage", voltage,
++						   sizeof(voltage)) &&
++			    !gkiw_fastboot_battery("battery-temp", temp,
++						   sizeof(temp))) {
++				fastboot_response("INFO", response,
++						  "battery: voltage: %s; temp: %s",
++						  voltage, temp);
++				break;
++			}
++		}
++		battery_sent = false;
++		fastboot_okay(NULL, response);
++		break;
++	}
+ 	case FASTBOOT_COMMAND_GETVAR:
+ 		fastboot_getvar_all(response);
+ 		break;
+@@ -395,7 +415,16 @@
+ static void __maybe_unused boot_image(char *cmd_parameter, char *response)
+ {
+ 	if (flashing_refuse_if_locked(response))
+ 		return;
+ 
+-	fastboot_okay(NULL, response);
++#if CONFIG_IS_ENABLED(USB_FUNCTION_FASTBOOT)
++	/*
++	 * Go through the multiresponse path so the boot can send an
++	 * INFO line (battery state) before the final OKAY; the gadget
++	 * layer starts bootm when that OKAY completes.
++	 */
++	fastboot_response(FASTBOOT_MULTIRESPONSE_START, response, NULL);
++#else
++	fastboot_okay(NULL, response);
++#endif
+ }
+--- a/drivers/usb/gadget/f_fastboot.c
++++ b/drivers/usb/gadget/f_fastboot.c
+@@ -512,5 +512,16 @@
+ 	/* If response is final OKAY/FAIL response disconnect this handler and unset cmd */
+ 	if (!strncmp("OKAY", response, 4) || !strncmp("FAIL", response, 4)) {
++		int cmd = multiresponse_cmd;
++
+ 		multiresponse_cmd = -1;
++#ifndef CONFIG_XPL_BUILD
++		/*
++		 * A multiresponse boot ends in OKAY like a plain one:
++		 * keep the bootm-on-complete action.
++		 */
++		if (cmd == FASTBOOT_COMMAND_BOOT && !strncmp("OKAY", response, 4))
++			fastboot_func->in_req->complete = do_bootm_on_complete;
++		else
++#endif
+ 		fastboot_func->in_req->complete = fastboot_complete;
+ 	}

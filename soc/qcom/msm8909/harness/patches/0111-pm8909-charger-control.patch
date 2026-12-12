@@ -1,0 +1,209 @@
+--- a/drivers/power/pm8909_battery.c
++++ b/drivers/power/pm8909_battery.c
+@@ -59,12 +59,20 @@
+ #define PM8909_VADC_CONV_DELAY_US	500
+ 
+ #define PM8909_CHGR_PID			0x10
++#define PM8909_CHGR_VDD_MAX		0x40
++#define PM8909_CHGR_IBAT_MAX		0x44
+ #define PM8909_CHGR_CHG_CTRL		0x49
+ #define PM8909_CHGR_CHG_EN		BIT(7)
++#define PM8909_CHGR_PSTG_EN		BIT(5)
++#define PM8909_CHGR_VDD_MAX_4V2		8	/* (4200-4000)/25 */
++#define PM8909_CHGR_CURRENT_STEP_MA	90
++#define PM8909_CHGR_CURRENT_MAX_CODE	15	/* 1440 mA */
+ 
+ #define PM8909_USB_PID			0x13
+ #define PM8909_USB_INT_RT_STS		0x10
+ #define PM8909_USB_USBIN_VALID		BIT(1)
++#define PM8909_USB_CFG_BASE		0x40
++#define PM8909_USB_IMAX_REG		0x44
+ 
+ static int pm8909_pmic_read(struct udevice *bus, u8 pid, u8 reg, u8 *val)
+ {
+@@ -227,3 +235,129 @@
+ 
+ 	return 0;
+ }
++
++int pm8909_charger_enable(int enable)
++{
++	struct udevice *bus;
++	u8 chg_ctrl;
++	int ret;
++
++	ret = pm8909_get_spmi(&bus);
++	if (ret)
++		return ret;
++
++	ret = pm8909_pmic_read(bus, PM8909_CHGR_PID, PM8909_CHGR_CHG_CTRL,
++			       &chg_ctrl);
++	if (ret)
++		return ret;
++
++	if (enable)
++		chg_ctrl |= PM8909_CHGR_CHG_EN;
++	else
++		chg_ctrl &= ~PM8909_CHGR_CHG_EN;
++
++	return pm8909_pmic_write(bus, PM8909_CHGR_PID, PM8909_CHGR_CHG_CTRL,
++				 chg_ctrl);
++}
++
++int pm8909_charger_regs(unsigned char *usbin_rt_sts, unsigned char *chg_ctrl,
++			unsigned char *ibat_max, unsigned char *vdd_max)
++{
++	struct udevice *bus;
++	u8 sts, ctrl, ibat, vdd;
++	int ret;
++
++	ret = pm8909_get_spmi(&bus);
++	if (ret)
++		return ret;
++
++	ret = pm8909_pmic_read(bus, PM8909_USB_PID, PM8909_USB_INT_RT_STS,
++			       &sts);
++	if (ret)
++		return ret;
++	ret = pm8909_pmic_read(bus, PM8909_CHGR_PID, PM8909_CHGR_CHG_CTRL,
++			       &ctrl);
++	if (ret)
++		return ret;
++	ret = pm8909_pmic_read(bus, PM8909_CHGR_PID, PM8909_CHGR_IBAT_MAX,
++			       &ibat);
++	if (ret)
++		return ret;
++	ret = pm8909_pmic_read(bus, PM8909_CHGR_PID, PM8909_CHGR_VDD_MAX,
++			       &vdd);
++	if (ret)
++		return ret;
++
++	if (usbin_rt_sts)
++		*usbin_rt_sts = sts;
++	if (chg_ctrl)
++		*chg_ctrl = ctrl;
++	if (ibat_max)
++		*ibat_max = ibat;
++	if (vdd_max)
++		*vdd_max = vdd;
++	return 0;
++}
++
++int pm8909_charger_program(int ichg_ma, int iusb_ma)
++{
++	struct udevice *bus;
++	u8 chg_ctrl;
++	int code, ret;
++
++	ret = pm8909_get_spmi(&bus);
++	if (ret)
++		return ret;
++
++	ret = pm8909_pmic_write(bus, PM8909_CHGR_PID, PM8909_CHGR_VDD_MAX,
++				PM8909_CHGR_VDD_MAX_4V2);
++	if (ret)
++		return ret;
++
++	code = ichg_ma / PM8909_CHGR_CURRENT_STEP_MA - 1;
++	if (code < 0)
++		code = 0;
++	if (code > PM8909_CHGR_CURRENT_MAX_CODE)
++		code = PM8909_CHGR_CURRENT_MAX_CODE;
++	ret = pm8909_pmic_write(bus, PM8909_CHGR_PID, PM8909_CHGR_IBAT_MAX,
++				code);
++	if (ret)
++		return ret;
++
++	/* USBIN input current limit: code = mA/100 (100 mA -> 0, 150 mA -> 1). */
++	if (iusb_ma <= 100)
++		code = 0;
++	else if (iusb_ma <= 150)
++		code = 1;
++	else
++		code = iusb_ma / 100;
++	ret = pm8909_pmic_write(bus, PM8909_USB_PID, PM8909_USB_IMAX_REG,
++				code);
++	if (ret)
++		return ret;
++
++	ret = pm8909_pmic_read(bus, PM8909_CHGR_PID, PM8909_CHGR_CHG_CTRL,
++			       &chg_ctrl);
++	if (ret)
++		return ret;
++	chg_ctrl |= PM8909_CHGR_CHG_EN | PM8909_CHGR_PSTG_EN;
++	return pm8909_pmic_write(bus, PM8909_CHGR_PID, PM8909_CHGR_CHG_CTRL,
++				 chg_ctrl);
++}
++
++int pm8909_usb_cfg_regs(unsigned char *cfg)
++{
++	struct udevice *bus;
++	int i, ret;
++
++	ret = pm8909_get_spmi(&bus);
++	if (ret)
++		return ret;
++	for (i = 0; i < 5; i++) {
++		ret = pm8909_pmic_read(bus, PM8909_USB_PID,
++				       PM8909_USB_CFG_BASE + i, &cfg[i]);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
+--- a/include/power/pm8909_battery.h
++++ b/include/power/pm8909_battery.h
+@@ -23,4 +23,53 @@
+  */
+ int pm8909_charger_status(int *online, int *charging);
+ 
++/**
++ * pm8909_charger_enable() - set the linear charger enable bit
++ * @enable: non-zero to enable charging (CHG_CTRL CHG_EN), 0 to disable
++ *
++ * Other CHG_CTRL bits (current limit, JEITA thresholds, ...) are left as
++ * the first stage programmed them.  Enabling has no effect while VBUS
++ * is absent.
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++int pm8909_charger_enable(int enable);
++
++/**
++ * pm8909_charger_regs() - read the raw charger status registers
++ * @usbin_rt_sts: returns USB peripheral INT_RT_STS (may be NULL)
++ * @chg_ctrl: returns charger CHG_CTRL (may be NULL)
++ * @ibat_max: returns charger IBAT_MAX (charge current code, may be NULL)
++ * @vdd_max: returns charger VDD_MAX (charge voltage code, may be NULL)
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++int pm8909_charger_regs(unsigned char *usbin_rt_sts, unsigned char *chg_ctrl,
++			unsigned char *ibat_max, unsigned char *vdd_max);
++
++/**
++ * pm8909_charger_program() - program charge voltage/current and enable
++ * @ichg_ma: desired charge current in mA (rounded down to 90 mA steps)
++ * @iusb_ma: desired USB input current limit in mA (100 mA steps)
++ *
++ * Sets VDD_MAX for 4.2 V, IBAT_MAX for @ichg_ma, the USBIN input limit
++ * (USB peripheral IMAX register, as in the vendor qpnp-charger driver)
++ * for @iusb_ma and CHG_EN|PSTG_EN in CHG_CTRL (other CHG_CTRL bits
++ * preserved).  The first stage may leave IBAT_MAX at a trickle level
++ * that cannot keep up with the display load, and the USBIN limit at
++ * the 500 mA SDP default.
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++int pm8909_charger_program(int ichg_ma, int iusb_ma);
++
++/**
++ * pm8909_usb_cfg_regs() - read USB peripheral config registers 0x40..0x44
++ * @cfg: returns the five register values (the last is the input
++ *       current limit code, units of 100 mA)
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++int pm8909_usb_cfg_regs(unsigned char *cfg);
++
+ #endif /* __POWER_PM8909_BATTERY_H */

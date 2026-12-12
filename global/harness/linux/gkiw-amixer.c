@@ -86,7 +86,7 @@ static int get_control(int fd, const char *name)
 	struct snd_ctl_elem_info info;
 	struct snd_ctl_elem_value val;
 	unsigned int i;
-	int ret = -1;
+	int j, ret = -1;
 
 	memset(&list, 0, sizeof(list));
 	if (xioctl(fd, SNDRV_CTL_IOCTL_ELEM_LIST, &list, "elem_list"))
@@ -116,10 +116,14 @@ static int get_control(int fd, const char *name)
 		if (xioctl(fd, SNDRV_CTL_IOCTL_ELEM_READ, &val, "elem_read"))
 			goto out;
 
-		printf("'%s' type %u count %u value %ld", name, info.type,
-		       info.count, val.value.integer.value[0]);
+		printf("'%s' type %u count %u value", name, info.type,
+		       info.count);
+		for (j = 0; j < (int)info.count; j++)
+			printf("%s%ld", j ? "," : " ",
+			       val.value.integer.value[j]);
 		if (info.type == SNDRV_CTL_ELEM_TYPE_ENUMERATED)
-			printf(" (enum item %ld)", val.value.enumerated.item[0]);
+			printf(" (enum item %ld)",
+			       val.value.enumerated.item[0]);
 		printf("\n");
 		ret = 0;
 		break;
@@ -202,7 +206,9 @@ static int set_control(int fd, const char *name, const char *valstr)
 		if (xioctl(fd, SNDRV_CTL_IOCTL_ELEM_READ, &val, "elem_read"))
 			goto out;
 
-		val.value.integer.value[0] = value;
+		/* set every channel, not just the first */
+		for (j = 0; j < (int)info.count; j++)
+			val.value.integer.value[j] = value;
 		if (xioctl(fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &val, "elem_write"))
 			goto out;
 

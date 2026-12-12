@@ -257,6 +257,28 @@ i.e. broadband ambient/fan noise, no tone or hum, almost no silent samples and
 different per channel.  For scale, the project's MT6739 board reports RMS 34.5
 for ambient internal-mic capture.
 
+The 3.5 mm jack is sensed by the codec's MICD: both JD pins feed the clamp
+(clamp mode `JD1L_JD2L`, vendor `accdet` constants), insertion is classified by
+the impedance measured on the mic contact through MICBIAS2A (below 1257 ohm is
+headphones, otherwise a headset, whose remote button then reads in MICD level
+mode).  The clamp override must stay off: setting it at the end of a measure
+drives the clamp pin regardless of the plug and made the driver report a seated
+plug as removed a fraction of a millisecond after reporting the insert.
+
+Headphone playback is on HPOUT2 (HPOUT1 is not the jack on this board).  The
+codec resets its mixer inputs to the noise generator and its DACs muted, so
+nothing reaches the jack until `HPOUT2L/R Input 1` select AIF1RX1/2 and the
+HPOUT2 digital switch unmutes; `beyond-audio` now sets those defaults at probe
+through the kcontrols.  Verified with `gkiw-aplay 6 1000 segment` (left, right,
+then both): correct stereo in the earbuds with no manual mixer setup.
+`GKIW_APLAY_PCM=/dev/snd/pcmC0D1p` selects the codec playback PCM there.
+
+Headset microphone capture is not proven: the one headset tried here reads a
+3 ohm short on the mic contact and delivers no signal to IN1L or IN2L, which
+fits an OMTP-wired plug (mic on the tip/L contact, sleeve grounded) in the
+CTIA jack.  A CTIA headset still needs testing; internal DMIC capture above is
+unaffected either way.
+
 The speaker path was deliberately not exercised: the amplifiers are bound but
 no playback stream is opened, and the per-board speaker-protection tuning is
 not shipped, so they would run at their conservative gain.
@@ -485,44 +507,54 @@ register at `0x10830a14`.
 Loading `samsung-dsim.ko keep_dsim=1`, the D-PHY and the panel driver with
 `keep_panel=1` leaves the live scanout and the TE counter untouched.
 
-`exynosdrm keep_decon=1` (a complete no-op on the DECON registers) also
-leaves the panel and DSI host untouched with `keep_panel=1`/`keep_dsim=1`.
-Boundary markers (`gkiw_log_mark` stages `0x3b00`+) were added across the
-driver registration, DECON/DSIM/panel probes, component bind and
-`drm_client_setup()` to locate the hang without relying on printk.
+The registration wedge that used to follow was not in the probes or in
+fbdev setup at all: it was `pd_dpu` being powered off underneath the
+running scanout.  Once the DECON/DSIM/D-PHY had probed, genpd
+`sync_state` completed for the domain and, with every consumer still
+runtime-suspended, powered it off via SMC while S-Boot scanout was
+still running (hard lockup in the SMC call, pstore
+`console-ramoops-0`).  Holding runtime-PM references from the DECON
+and DSIM probes (`pm_runtime_resume_and_get`) keeps the domain on and
+the load now completes reliably, with fbdev emulation on or off
+(card1 + DSI connector appear and stay alive; `fb.lockless_register_fb=1`
+still lockups and should not be used).
 
-With `drm_kms_helper.fbdev_emulation=0` (verified as `N` in
-`/sys/module/drm_kms_helper/parameters/fbdev_emulation`) the load now
-completes: all registration markers are present, including
-`component_bind_all`, `drm_vblank_init`, `drm_dev_register` and
-`drm_client_setup`, and the device appears as card1 with a DSI connector
-and render node.  The DECON probe/bind, DSIM probe, panel probe (including
-`mipi_dsi_attach`) and bridge attach all complete.  So neither the DECON
-takeover nor the DSIM/panel paths are the blocker; the failure is in the
-fbdev client setup that runs after registration.
+Two probe-time side effects also killed TE and had to be fixed before
+any takeover could work: the panel reset GPIO was requested
+`GPIOD_OUT_HIGH`, which for this active-low reset held the DDIC in
+reset from probe time (`GPIOD_OUT_LOW` now), and the DECON probe
+requested the TE pin as a GPIO, re-muxing `gpd0-0` away from its
+EINT/TE function (the request is gone; TE is counted via
+`HW_TE_CNT`).  `decon_setup_output()` also left
+`DECON_CLOCK_CONTROL_0` cleared, gating the TE counter/DPP clocks;
+it now restores S-Boot's measured `0x11011101` after configuring.
+For fixed `fb_phys` GEM buffers, `dma_mmap_attrs()` with a NULL
+cookie does not reliably map the reserved pages userspace renders
+into, so the fixed-buffer mmap path now `remap_pfn_range()`s the
+physical pages explicitly.  The DSIM config written by
+`samsung_dsim_init_link()` now also matches S-Boot's measured
+`0x04807cff` (bits 26/23/7) on the 9820.
 
-With fbdev emulation on, the load wedges the kernel (hard lockup across
-CPUs, watchdog/RCU reports in the pstore console `console-ramoops-0`, then
-a watchdog reset).  The exact point varies between runs: sometimes the
-exynos fbdev registers and the console switches to it
-(`Console: switching to colour frame buffer device 135x142`) before the
-lockup, sometimes it wedges earlier during the fbdev initial-config
-modeset/bind.  `fb.lockless_register_fb=1` lockups the same way and should
-not be used.  Keeping fbcon on simpledrm (`fbcon=map:0`) and skipping the
-DECON TE interrupt request in keep mode did not avoid the wedge, so it is
-not isolated to console takeover or to the TE line; it looks like a race
-in the fbdev initial-config path.  Until that is understood, keep
-`drm_kms_helper.fbdev_emulation=0` and drive card1 from userspace.  Note
-that the `gkiw_log` marker window is overwritten by the bootloader log on
-reset; use pstore (`mount -t pstore pstore /sys/fs/pstore`, then read
-`console-ramoops-0`) for post-mortem logs.
-
-A software-triggered frame on a fully reinitialized DSIM leaves the DSIM in
-`FRM_PROCESSING` with abnormal cause 4 and an underrun, even after matching
-S-Boot's `CONFIG=0x04807cff` (EOTP, burst/HSE bits) and pre-filling the DECON
-OUTFIFO for 30 ms.  When the DSIM is left alone (S-Boot's state), its last
-frame completed with `CMD_STATUS` cause 0, so the DSIM configuration is not
-the problem; the remaining difference is how the DECON feeds it.
+With those in place, a DECON-only takeover works: load with
+`keep_dsim=1`/`keep_panel=1`/`keep_decon=1`, flip `keep_decon` to 0
+via sysfs, and modeset from userspace (the test helper used a raw
+`SETCRTC` on card1).  The HW trigger EN bit self-clears when a
+frame starts, so `decon_irq()` now re-arms it on frame-done;
+without that exactly one (partial) frame was sent.  With the
+re-arm, TE keeps moving after the takeover and the test pattern
+displays full-screen.  Booting with fbdev emulation on and loading
+the same way (no `keep_decon`) also works end to end: the fbdev
+initial modeset performs the DECON takeover and the kernel console
+comes up on the exynos fb.  A fully reinitialized DSIM/panel (no
+`keep_*` at all) still stays blank: after the panel reset+init
+sequence TE never resumes, so the init writes (TEON/display-on)
+apparently do not take effect as sent.  Sending the init commands
+in LP mode and lengthening the reset pulse also did not revive
+it (DCS reads time out in both modes; the PHY PLL registers after
+our init differ from S-Boot's in con3/4/6/7/8 despite identical
+con0/con1).  Note the `gkiw_log` marker
+window is overwritten by the bootloader log on reset; use pstore
+for post-mortem logs.
 
 The stock partitions were pulled from the phone to settle the wiring question:
 the stock base DT (`dtb` partition) has `decon_f_te_on` on `gpd0-0`
@@ -534,12 +566,12 @@ DDIC can be told to output TE.  Copies are kept in `.bootloader/`
 `sboot-s10e.bin.gz`).
 
 The working display is S-Boot's `simple-framebuffer` via simpledrm, now with
-the S6E3FA7 panel and the S2DOS05 rails described and registered.  With
-fbdev emulation off, `exynosdrm` registers cleanly with the bootloader's
-DECON/DSIM/panel state left alone (`keep_decon`/`keep_dsim`/`keep_panel`);
-the remaining blockers, in order, are the fbcon lockup after takeover to
-the exynos fb, and then validating the real DECON takeover (stop/reset
-while S-Boot's scanout is still running).
+the S6E3FA7 panel and the S2DOS05 rails described and registered.  The
+DECON-only takeover above displays Linux-rendered frames full-screen
+(test pattern, and the fbdev console with emulation on) with the
+DSIM/panel left in S-Boot state; making the fully reinitialized
+DSIM/panel path work (init writes taking effect after reset) is the
+remaining display item.
 
 ## USB ACM shell and watchdog leash
 
@@ -550,6 +582,15 @@ two-port CDC-ACM gadget (`1b8e:fada`):
 |------|--------|---------|
 | `/dev/ttyACM0` | `/dev/ttyGS0` | unauthenticated root shell |
 | `/dev/ttyACM1` | `/dev/ttyGS1` | watchdog heartbeat |
+
+The same gadget also carries `ffs.adb` (Google `18d1:4ee7`) served by
+`gkiw-adbd` when the current `init.c`/`adbd.c` are built in; when adbd
+starts, the ACM functions are dropped from the composite and the
+shell/heartbeat go over adb instead (`adb shell`/`exec-out`, heartbeat
+via `adb exec-out pet-wdt` every few seconds, which stamps
+`/gkiw-heartbeat`).  The APCS watchdog disarm in `init.c` is QCOM-only
+(runtime-detected from the DT compatible): poking `0xb017000` through
+`/dev/mem` on this SoC panics PID 1 with an SError during early init.
 
 Build `init.c` for this board with the Exynos9820 MMIO watchdog backend:
 

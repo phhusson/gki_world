@@ -6,9 +6,12 @@ def is_phone(name):
     while d != "/" and not os.path.exists(os.path.join(d, "idVendor")):
         d = os.path.dirname(d)
     try:
-        return open(os.path.join(d, "idVendor")).read().strip() == "0525"
+        vid = open(os.path.join(d, "idVendor")).read().strip()
+        pid = open(os.path.join(d, "idProduct")).read().strip()
     except OSError:
         return False
+    # Legacy g_serial (0525) or our configfs ACM+ADB gadget (18d1:4ee7).
+    return vid == "0525" or (vid == "18d1" and pid == "4ee7")
 
 def find_phone():
     for t in sorted(glob.glob("/sys/class/tty/ttyACM*")):
@@ -35,6 +38,25 @@ if fd is None:
     sys.exit(1)
 tty.setraw(fd)
 out = sys.stdout.buffer
+
+if len(sys.argv) > 2 and sys.argv[1] == "--passive":
+    # Black-box capture only (init's /proc/kmsg -> ttyGS0 logger):
+    # send nothing, just stream to stdout for N seconds.
+    end = time.time() + float(sys.argv[2])
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.5)
+        if not r:
+            continue
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            break
+        if not data:
+            break
+        out.write(data)
+        out.flush()
+    os.close(fd)
+    sys.exit(0)
 
 
 def drain(seconds):

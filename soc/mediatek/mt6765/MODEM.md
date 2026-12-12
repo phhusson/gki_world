@@ -638,3 +638,131 @@ Test-harness note (supersedes the previous one): do not disarm the
 watchdog.  The fastboot poll pets the TOPRGU only on new USB activity, so
 long transfers are safe and a wedged gadget resets to LK fastboot.
 `fastboot getvar gkiw-pet` pets explicitly.
+
+## Post-HS1 progress: RPC + FS phase runs; EE after FS completes
+
+With the exact runtime list the MD proceeds through, in order:
+
+1. Ring-1 RPC `IPC_RPC_GET_EINT_ATTR_OP (0x4005)` x12 (SIM1..4 x types
+   6/0/5), answered from the `md1_sim{1,2}_hot_plug_eint` DT nodes.
+2. Ring-1 RPC `IPC_RPC_GET_GPIO_ADC_OP (0x4009)` (FDD RF params):
+   para2 `[0, output]` with the ADC channel from DT (`3`).
+3. Ring-4 FS ops: disk-info `0x100e`, `0x1010` (stock replies `-9` for
+   the FAT log file, `16` for directories), INFO_FILE read, stream
+   reads `0x1022`, and the NVRAM backup writes (open/seek/getsize/
+   write/close cycles for hundreds of files incl. the X:/Y: NA77_005
+   pair).  Drive letters map Z=`/nvdata/md`, X=`/protect_f/md`,
+   Y=`/protect_s/md`, W=`/vendor/firmware`, V=`/nvdata/md_cmn`
+   (stock fsd drive table); writes go to a per-drive ramfs mirror
+   under `/tmp/<drive>/`, reads prefer the mirror.
+4. Ring-1 RPC `IPC_RPC_DTSI_QUERY_OP (0x400e)`: MD reads
+   `mediatek,md_product_name_model_id` from node
+   `mediatek,md_attr_node` (added to the board DTS with stock values);
+   reply para2 `[0, {retValue=0x0f0f0f0f, str=0x0F...}]`.  Leaving
+   this unimplemented (generic FS_NO_OP para1) makes the MD fault in
+   `ccci_rpc_data.c` after a 3 s RPC timeout.
+5. `0x1022` is an FS **stream read**, not GetFolderSize: request
+   `[path, 40B blob]` with the read offset at blob+20 and byte cap at
+   blob+32; reply para4 `[blob[0..8], total_size u32, returned_len
+   u32, data]`.  Replies are capped at 3400 B (below the 3476 B HIF
+   fragment MTU; stock fragments big replies, we return partial
+   chunks and the MD re-requests).  Verified against a stock
+   `ccci_fsd` strace captured over a modem restart (airplane toggle /
+   `CCCI_IOC_MD_RESET` with a start-time-keyed strace watcher).
+
+Fragmented MD->AP writes (MF flag in `data[0]`) are reassembled
+(first frag payload from +24, middle from +20, final from +28);
+content-verified against the backing files (exact match).
+
+Current blocker: after the FS phase completes (~400-500 files), the
+MD goes silent for ~3.02 s and asserts
+(`D2H_EXCEPTION_INIT`, offender varies by run: `ccci_shm_bm.c` pc
+`0x90166059`, `nvram_io.c`, `ccci_fs.c`) instead of sending HS2.
+Stock timing for comparison (stock dmesg): HS1 at 29.921 s, HS2 at
+30.349 s (0.43 s later; the second DTSI query, `md_drdi_rf_set_idx`,
+only comes after HS2 at 30.478 s).
+
+Ruled out by experiment: CLIB time-sync IPC (periodic post-DTSI
+sends also go unconsumed, ring-1 busy stuck at EE — the MD IPC task
+starts at/after HS2; stock mdinit sends time after READY), 0x1022
+reply forms, 0x1021 restore replies (stock warm boot never calls
+0x1021; exists-based 0/-19 makes no difference), fragment
+corruption (verified byte-exact vs backing), seek/pos desync
+(fixed), 0x100e disk-info (now the stock 84-byte statfs blob;
+no change).  The MD appears to wait ~3 s for an AP->MD signal after
+FS before HS2, or its bootinit watchdog fires on a reply-content
+detail not yet identified.  Next steps: firmware RE at the fault PC
+once the MD-view load base is pinned from LK, or a stock capture
+including ring-0/ring-1 traffic around HS2 (kernel CCCI log at
+debug level across a modem restart).  No MCC/MNC yet.
+
+## HS2 + MCC/MNC achieved (2026-12-12, mainline)
+
+The ~3 s post-FS assert above was the uninitialized CCB control
+region (smem+96K): stock mdinit fills the 20x64B config structs
+(guards `0xaabbccdd`/`0xeeff0011`, page/buffer sizes from vendor
+`ccb_configs[]`) before MD release; `ccci_ccb_ctrl_init()` now does
+the same in the driver.  HS2 then arrives promptly; the AP replies
+`CCISM_SHM_INIT` (0x119 on SYSTEM_TX) and serves post-HS2.
+
+AT bring-up (ring 5) that actually registers, mirrored from stock
+`mtkfusionrild` (strace of stock boot / MD-reset re-init /
+airplane toggle):
+
+1. `AT` sync;
+2. wait for SIM-ready (`+EIND: 128`, `+ESIMAPP: 1,0,"260","01"`);
+3. `AT+ERAT=6,4` once — without it the modem never camps
+   (COPS -> +CME ERROR: 3, CSQ 99,99).  Stock derives this from
+   the persisted preferred-network-type setting.
+4. `AT+CFUN=1`, wait ~6 s, `AT+COPS=3,2`;
+5. poll `AT+COPS?` / `AT+EOPS?` every 6 s.  Do NOT send
+   `AT+COPS=?`: it triggers a PLMN scan that asserts in
+   `errc_chm`.  `AT+EFUN=*` is rejected on ring 5
+   (ERROR + `+ENVSIGERR: 1`) despite stock accepting it on its
+   voice channel.
+
+Result (reproduced 4x): `+EOPS: 0,2,"20801",1` ~55 s after HS2,
+i.e. MCC=208 MNC=01 (Orange F, roaming LTE on the inserted Play PL
+SIM).  `AT+COPS?` only ever returns `+COPS: 0` on this firmware
+even when registered — the reason stock RIL polls EOPS?.
+
+Remaining issue: the MD asserts in `errc_chm_main.c` (USIP0 task,
+error_pc `0x904fcda9`, identical EE overview every run) almost
+exactly 23 s after registration completes, in every run since
+ERAT landed.  Diagnosis (2026-12-12, 9+ captures):
+
+- Anchored to camp completion, not HS2/CFUN: delaying ERAT by
+  15 s shifted the EE by the same amount; swapping ERAT/CFUN
+  order did not move it relative to camp.  Without ERAT (never
+  camps) there is no EE at all (116 s capture).
+- Zero modem->AP traffic (FS/RPC/IPC/CLDMA) between camp and
+  the assert; the last FS activity is the modem's own NA77_005
+  NV rewrite burst at registration.  It is a purely internal
+  modem timer/state assert ~30 s after that burst.
+- Ruled out by experiment: IPC time sync after HS2 (now sent,
+  stock-style; no change), `CFUN=0` immediately after camp
+  (EE still fires on schedule), APN activation ATs on the
+  voice port (EAPNSET accepted, EAPNACT -> ERROR both before
+  and after camp), X:/Y: drive swap for NA77_005 (differs in
+  only 2 bytes between protect_f/s; no change), avoiding
+  `AT+COPS=?` (EE happens with autocamp alone).
+
+Leading hypothesis: stock activates the IMS+default PDNs on
+its data AT channel at radio init (`EAPNACT` -> `+CGEV ME PDN
+ACT`, `+EPDN ... "10.194..."` in the rild trace) and services
+the CLDMA net port; we reject EAPNACT on the voice ring-5
+port and never service CLDMA, so NAS/ERRC runs into its
+~23 s appear to be unloadable.  Next steps if pursued: pin
+down which CCCI channel stock's data AT (fd25 in traces)
+really is, and/or firmware RE at PC 0x904fcda9 (MD-view load
+base still unpinned).  EE recovery restarts the modem and
+the driver re-arms the AT sequence at the next HS2, so the
+MCC/MNC readout remains repeatable.
+
+Watchdog/adbd side effects fixed along the way: post-HS2 CCCI
+loop no longer pets TOPRGU unconditionally (heartbeat file stamps
+on activity only; `watchdog_daemon` is sole post-boot petter);
+init clears the Android BCB (`para` partition) so warm resets stop
+landing in LK fastboot; gkiw-adbd FFS writes are now deadline-
+interruptible (see `global/harness/linux/adbd.c` watchdog thread)
+instead of wedging in-kernel on a non-draining host.
