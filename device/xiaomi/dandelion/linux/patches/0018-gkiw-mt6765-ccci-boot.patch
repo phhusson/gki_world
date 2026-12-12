@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..ae74d8195
+index 000000000..8aac40763
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,3506 @@
+@@ -0,0 +1,3539 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -52,6 +52,7 @@ index 000000000..ae74d8195
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
 +#include <linux/slab.h>
++#include <linux/statfs.h>
 +#include <linux/string.h>
 +#include <linux/uaccess.h>
 +#include <linux/unaligned.h>
@@ -2441,11 +2442,41 @@ index 000000000..ae74d8195
 +		put_unaligned_le32(sz, reply + 36);
 +		total = 40;
 +	} else if (op_id == 0x100e) {
++		/* Disk info (stock trace): para2 [0, 84B blob] with
++		 * sector=512 @48, sectors-per-cluster=f_bsize/512 @52,
++		 * free blocks @56, 512 @64 (statfs of the drive root).
++		 */
++		char rel[512], drive = 0;
++		struct path kp;
++
++		if (para_num >= 1)
++			ccci_fs_path(pdatas[0], plens[0], rel,
++				     sizeof(rel), &drive);
 +		put_unaligned_le32(2, reply + 20);
 +		put_unaligned_le32(4, reply + 24);
 +		put_unaligned_le32(0, reply + 28);
-+		put_unaligned_le32(32, reply + 32);
-+		total = 68;
++		put_unaligned_le32(84, reply + 32);
++		put_unaligned_le32(512, reply + 36 + 48);
++		put_unaligned_le32(8, reply + 36 + 52);
++		put_unaligned_le32(512, reply + 36 + 64);
++		{
++			int idx = ccci_fs_drive_index(drive);
++
++			if (idx >= 0 &&
++			    kern_path(ccci_fs_drive_roots[idx], 0, &kp) == 0) {
++				struct kstatfs st;
++
++				if (!vfs_statfs(&kp, &st)) {
++					put_unaligned_le32(
++						(u32)(st.f_bsize >> 9),
++						reply + 36 + 52);
++					put_unaligned_le32((u32)st.f_bfree,
++							   reply + 36 + 56);
++				}
++				path_put(&kp);
++			}
++		}
++		total = 120;
 +	} else if (op_id == 0x1012) {
 +		/* Find-first: para3 [status, 52B fileinfo, name].
 +		 * No backup files in initramfs: status -19, empty name.
@@ -2661,15 +2692,14 @@ index 000000000..ae74d8195
 +		}
 +		put_unaligned_le32(1, reply + 20);
 +		put_unaligned_le32(4, reply + 24);
-+		/* Always claim "nothing restored" (-19): replying 0
-+		 * for merely-existing files (without copying a bin
-+		 * backup over them) makes the MD repeat restore
-+		 * batches, while -19 (stock -18/-19 family) lets it
-+		 * proceed with the existing nvdata files.  `exists`
-+		 * is still computed for the summary counters.
++		/* Stock: 0 when restored (file present in bin
++		 * region), negative (-18/-19) otherwise.  We do not
++		 * copy from the bin region; existing backing files
++		 * already have the content, so reply 0 iff the file
++		 * exists.  (Always-negative also lets the MD proceed
++		 * but may leave its restore task waiting.)
 +		 */
-+		(void)exists;
-+		put_unaligned_le32((u32)-19, reply + 28);
++		put_unaligned_le32(exists ? 0 : (u32)-19, reply + 28);
 +		total = 32;
 +	} else if (op_id == 0x1010) {
 +		/* Stock trace: para1 = 16 for directories,
@@ -2942,7 +2972,7 @@ index 000000000..ae74d8195
 +		int ee_dumped = 0, ee_acked = 0, clearq_acked = 0;
 +		int allq_seen = 0;
 +		int idle_iters = 0;
-+		bool time_sent = false;
++		int next_time_i = 0;
 +		u32 last = 0xffffffffu;
 +
 +		/* The vendor FSM allows 30 s for HS1+HS2 on stock;
@@ -3061,12 +3091,15 @@ index 000000000..ae74d8195
 +					usleep_range(1000, 2000);
 +				idle_iters = worked ? 0 : idle_iters + 1;
 +			}
-+			/* One-shot CLIB time sync after DTSI+idle was
-+			 * tried: the MD does not consume it pre-HS2
-+			 * (ring-1 busy stuck) and still asserts, so it
-+			 * stays disabled until HS2.
++			/* CLIB time sync stays disabled pre-HS2: periodic
++			 * sends after DTSI also go unconsumed (ring-1
++			 * busy stuck at EE), so the MD IPC task only
++			 * starts at/after HS2 (stock mdinit sends time
++			 * after READY).  ccci_send_time() is ready for
++			 * post-HS2 use.
 +			 */
-+			(void)time_sent;
++			(void)next_time_i;
++			(void)idle_iters;
 +			rxw0 = rd(c, c->smem, 0x2800c);
 +			if (rxw0) {
 +				dev_info(c->dev,

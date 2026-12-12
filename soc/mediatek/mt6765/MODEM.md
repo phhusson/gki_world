@@ -678,13 +678,20 @@ Current blocker: after the FS phase completes (~400-500 files), the
 MD goes silent for ~3.02 s and asserts
 (`D2H_EXCEPTION_INIT`, offender varies by run: `ccci_shm_bm.c` pc
 `0x90166059`, `nvram_io.c`, `ccci_fs.c`) instead of sending HS2.
-Ruled out by experiment: CLIB time-sync IPC (the MD does not consume
-ring-1 IPC packets pre-HS2; sending them head-of-line-blocks later
-RPC replies), 0x1022 reply forms (zeros / signed -2 / u64 sizes all
-reach the same end-of-FS assert when the backup task runs first),
-0x1021 restore replies (stock boot does not call 0x1021 at all),
-fragment corruption (verified exact), seek/pos desync (fixed).
-The MD appears to wait ~3 s for an AP->MD signal after FS before
-HS2; identifying it (firmware RE at the fault PC with the correct
-load base, or a fuller stock capture including ring-0/ring-1 traffic
-around HS2) is the next step.  No MCC/MNC yet.
+Stock timing for comparison (stock dmesg): HS1 at 29.921 s, HS2 at
+30.349 s (0.43 s later; the second DTSI query, `md_drdi_rf_set_idx`,
+only comes after HS2 at 30.478 s).
+
+Ruled out by experiment: CLIB time-sync IPC (periodic post-DTSI
+sends also go unconsumed, ring-1 busy stuck at EE — the MD IPC task
+starts at/after HS2; stock mdinit sends time after READY), 0x1022
+reply forms, 0x1021 restore replies (stock warm boot never calls
+0x1021; exists-based 0/-19 makes no difference), fragment
+corruption (verified byte-exact vs backing), seek/pos desync
+(fixed), 0x100e disk-info (now the stock 84-byte statfs blob;
+no change).  The MD appears to wait ~3 s for an AP->MD signal after
+FS before HS2, or its bootinit watchdog fires on a reply-content
+detail not yet identified.  Next steps: firmware RE at the fault PC
+once the MD-view load base is pinned from LK, or a stock capture
+including ring-0/ring-1 traffic around HS2 (kernel CCCI log at
+debug level across a modem restart).  No MCC/MNC yet.
