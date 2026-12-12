@@ -1,0 +1,594 @@
+--- a/board/qualcomm/gkiw-msm8909/gkiw-msm8909.c
++++ b/board/qualcomm/gkiw-msm8909/gkiw-msm8909.c
+@@ -26,7 +26,12 @@
+ #include <linux/string.h>
+ #include <linux/sizes.h>
+ #include <time.h>
++#include <timer.h>
+ #include <command.h>
++#include <video.h>
++#include <stdio.h>
++#include <fdtdec.h>
++#include <linux/delay.h>
+ #include <vsprintf.h>
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+@@ -85,6 +90,8 @@
+ 		;
+ }
+ 
++
++
+ /*
+  * LK jumps to `fastboot boot` payloads with its USB clocks and PHY still
+  * running, but runs target_usb_exit() before a normal boot from a flashed
+@@ -395,14 +402,9 @@
+  * that pointer at GKIW_PRIOR_FDT_ADDR; /chosen/bootargs carries the factory
+  * serial number as androidboot.serialno=.
+  */
+-static void gkiw_set_usb_serial(void)
++static const char *gkiw_prior_bootargs(void)
+ {
+ 	const void *fdt = (const void *)readl((void __iomem *)GKIW_PRIOR_FDT_ADDR);
+-	const char *bootargs = NULL;
+-	const char *p;
+-	char serial[32];
+-	size_t len;
+-	u32 midr;
+ 
+ 	if ((unsigned long)fdt >= 0x80000000UL &&
+ 	    (unsigned long)fdt < 0x9f000000UL &&
+@@ -410,8 +412,18 @@
+ 		int off = fdt_path_offset(fdt, "/chosen");
+ 
+ 		if (off >= 0)
+-			bootargs = fdt_getprop(fdt, off, "bootargs", NULL);
++			return fdt_getprop(fdt, off, "bootargs", NULL);
+ 	}
++	return NULL;
++}
++
++static void gkiw_set_usb_serial(void)
++{
++	const char *bootargs = gkiw_prior_bootargs();
++	const char *p;
++	char serial[32];
++	size_t len;
++	u32 midr;
+ 
+ 	if (bootargs) {
+ 		p = strstr(bootargs, "androidboot.serialno=");
+@@ -436,23 +448,60 @@
+ }
+ 
+ /*
+- * LK leaves the PM8909 LPG/PWM driving the panel backlight.  U-Boot's
+- * fastboot session can last a long time, so switch the LPG output off.
+- * PMIC USID 1, LPG channel 0 base 0xbc00.
++ * LK leaves the PM8909 LPG/PWM driving the panel backlight.  LPG channel
++ * 0, PMIC USID 1, base 0xbc00.  The frequency configuration LK programmed
++ * is left alone; only the duty value and the enable control are touched.
++ * PWM_VALUE is a little-endian u16 at offset 0x44, PWM_ENABLE_CONTROL at
++ * 0x46.  On this LPG variant only the OUTPUT bit (0x80) of the enable
++ * control exists -- the TRISTATE/SRC_PWM bits the Linux leds-qcom-lpg
++ * driver writes for other PMICs read back as zero -- and the value must
++ * be written before enabling (rewriting it afterwards clears the
++ * enable).  LK itself leaves the control at exactly 0x80.  LK also
++ * leaves the channel at 6-bit resolution (SIZE_CLK selector 0), so
++ * the duty value saturates at 63; the level mapping below accounts
++ * for that instead of the 8-bit range used by other PMICs.
+  */
+-static void gkiw_backlight_off(void)
++int gkiw_board_backlight(int level_1024)
+ {
+ 	struct udevice *bus;
++	unsigned int value;
++	int ret;
+ 
+-	if (uclass_get_device(UCLASS_SPMI, 0, &bus)) {
+-		printf("gkiw: SPMI unavailable, backlight left on\n");
+-		return;
++	ret = uclass_get_device(UCLASS_SPMI, 0, &bus);
++	if (ret)
++		return ret;
++
++	if (level_1024 < 0)
++		level_1024 = 0;
++	if (level_1024 > 1023)
++		level_1024 = 1023;
++	value = level_1024 * 63 / 1023;
++
++	if (!value) {
++		spmi_reg_write(bus, 1, 0xbc, 0x46, 0);
++		spmi_reg_write(bus, 1, 0xbc, 0x44, 0);
++		spmi_reg_write(bus, 1, 0xbc, 0x45, 0);
++		return 0;
+ 	}
+ 
+-	spmi_reg_write(bus, 1, 0xbc, 0x46, 0);	/* PWM_ENABLE_CONTROL */
+-	spmi_reg_write(bus, 1, 0xbc, 0x44, 0);	/* PWM_VALUE low */
+-	spmi_reg_write(bus, 1, 0xbc, 0x45, 0);	/* PWM_VALUE high */
+-	printf("gkiw: backlight off\n");
++	spmi_reg_write(bus, 1, 0xbc, 0x44, value & 0xff);
++	spmi_reg_write(bus, 1, 0xbc, 0x45, value >> 8);
++	spmi_reg_write(bus, 1, 0xbc, 0x46, 0x80);
++	/* Commit the enable with the sync pulse (see leds-qcom-lpg). */
++	spmi_reg_write(bus, 1, 0xbc, 0x47, 0x01);
++	return 0;
++}
++
++/*
++ * LK leaves the LPG driving the panel backlight.  U-Boot's fastboot
++ * session can last a long time, so switch the LPG output off.
++ */
++static void gkiw_backlight_off(void)
++{
++	if (gkiw_board_backlight(0))
++		printf("gkiw: SPMI unavailable, backlight left on\n");
++	else
++		printf("gkiw: backlight off\n");
+ }
+ 
+ /*
+@@ -524,9 +573,422 @@
+ 	return 0;
+ }
+ 
++/*
++ * Offline charging mode.
++ *
++ * Entered when the first stage booted us with androidboot.mode=charger
++ * in the kernel command line (the stock charger boot), or explicitly
++ * with the `gkiw_charger` command for testing.  ABL leaves MDP3
++ * scanning its splash framebuffer; we take that framebuffer over with
++ * the simplefb driver, enable the PMIC linear charger (ABL does not
++ * appear to leave it running), and show battery/charger state.  The
++ * backlight stays on for 10 s after entry and after any wake event
++ * (VOL+ on TLMM GPIO90, VOL- on the PMIC RESIN key, POWER on the PMIC
++ * KPDPWR key, or a VBUS plug), then goes off.  The APCS watchdog is
++ * disarmed: this loop is expected to run unattended for hours.  There
++ * is no exit path; power-cycle the device to leave.
++ */
++#define GKIW_MDP3_BASE		0x1a00000
++#define MDP3_DMA_P_CONFIG	0x90000
++#define MDP3_DMA_P_SIZE		0x90004
++#define MDP3_DMA_P_IBUF_ADDR	0x90008
++#define MDP3_DMA_P_IBUF_Y_STRIDE 0x9000c
++
++#define GKIW_TLMM_BASE		0x1000000
++#define GKIW_VOLUP_GPIO		90	/* DT: key-volume-up, active low */
++
++#define GKIW_BL_TIMEOUT_MS	10000
++#define GKIW_BL_LEVEL		256
++
++
++static struct udevice *gkiw_chg_vdev;
++static u32 gkiw_fb_addr, gkiw_fb_w, gkiw_fb_h, gkiw_fb_stride;
++static u32 gkiw_fb_cfg, gkiw_fb_size_reg;
++static const char *gkiw_fb_fmtstr;
++static int gkiw_fb_ret;
++static int gkiw_chg_bl_on;
++static unsigned long gkiw_chg_bl_deadline;
++static unsigned char gkiw_chg_pon;
++static int gkiw_chg_volup;
++
++static int gkiw_batt_percent(int mv)
++{
++	static const struct {
++		int mv;
++		int pct;
++	} curve[] = {
++		{ 3000, 0 }, { 3200, 2 }, { 3300, 5 }, { 3400, 10 },
++		{ 3500, 15 }, { 3600, 22 }, { 3700, 32 }, { 3800, 45 },
++		{ 3900, 60 }, { 4000, 75 }, { 4050, 82 }, { 4100, 88 },
++		{ 4150, 94 }, { 4200, 100 },
++	};
++	int i;
++
++	if (mv <= curve[0].mv)
++		return curve[0].pct;
++	for (i = 1; i < (int)(sizeof(curve) / sizeof(curve[0])); i++) {
++		if (mv <= curve[i].mv) {
++			int span_mv = curve[i].mv - curve[i - 1].mv;
++			int span_pct = curve[i].pct - curve[i - 1].pct;
++
++			if (!span_mv)
++				return curve[i].pct;
++			return curve[i - 1].pct +
++			       (mv - curve[i - 1].mv) * span_pct / span_mv;
++		}
++	}
++	return 100;
++}
++
++/* 1 = pressed (active low in the DT), 0 = released. */
++static int gkiw_volup_active(void)
++{
++	u32 val = readl((void __iomem *)(GKIW_TLMM_BASE + 0x4 +
++					GKIW_VOLUP_GPIO * 0x1000));
++
++	return !(val & 1);
++}
++
++/*
++ * PMIC PON real-time status, peripheral 0x08 (PON base 0x800 on USID 0),
++ * register 0x10: BIT(0) = KPDPWR (power key), BIT(1) = RESIN (volume-).
++ */
++static int gkiw_pon_status(unsigned char *sts)
++{
++	struct udevice *bus;
++	int ret;
++
++	ret = uclass_get_device(UCLASS_SPMI, 0, &bus);
++	if (ret)
++		return ret;
++	ret = spmi_reg_read(bus, 0, 0x08, 0x10);
++	if (ret < 0)
++		return ret;
++	*sts = ret;
++	return 0;
++}
++
++/*
++ * Take over the framebuffer ABL left programmed in MDP3.  The
++ * framebuffer node in the DTS is disabled with placeholder values; the
++ * live properties are patched here from the MDP3 DMA registers ABL left
++ * behind and the node is bound/probed on demand, exactly like the SDHCI
++ * node in gkiw_mmc_init.
++ */
++static int gkiw_fb_setup(void)
++{
++	void __iomem *mdp = (void __iomem *)GKIW_MDP3_BASE;
++	void *blob = gd->fdt_blob;
++	struct udevice *dev;
++	ofnode node;
++	__be32 reg[2];
++	u32 fmt;
++	int bpp, off, ret;
++
++	gkiw_fb_cfg = readl(mdp + MDP3_DMA_P_CONFIG);
++	gkiw_fb_size_reg = readl(mdp + MDP3_DMA_P_SIZE);
++	gkiw_fb_addr = readl(mdp + MDP3_DMA_P_IBUF_ADDR);
++	gkiw_fb_stride = readl(mdp + MDP3_DMA_P_IBUF_Y_STRIDE);
++	gkiw_fb_w = gkiw_fb_size_reg & 0xffff;
++	gkiw_fb_h = gkiw_fb_size_reg >> 16;
++	fmt = (gkiw_fb_cfg >> 25) & 3;	/* MDP3_DMA_IBUF_FORMAT */
++
++	printf("gkiw: MDP3 DMA cfg=%#x size=%#x (%ux%u) addr=%#x stride=%u fmt=%u\n",
++	       gkiw_fb_cfg, gkiw_fb_size_reg, gkiw_fb_w, gkiw_fb_h,
++	       gkiw_fb_addr, gkiw_fb_stride, fmt);
++
++	if (fmt == 2) {		/* XRGB8888: take over ABL's buffer as-is */
++		gkiw_fb_fmtstr = "x8b8g8r8";
++		bpp = 4;
++	} else if (fmt == 1) {	/* RGB565 */
++		gkiw_fb_fmtstr = "r5g6b5";
++		bpp = 2;
++	} else if (fmt == 0) {	/* RGB888: no simplefb format for 24bpp */
++		/*
++		 * ABL leaves a 24bpp splash (720x1280, stride 2160)
++		 * in the buffer at gkiw_fb_addr.  Keep that buffer --
++		 * it is proven writable/fetchable for the full
++		 * 32bpp size -- clear it, and reprogram only the
++		 * MDP3 DMA_P fetch registers (stride + format; the
++		 * address itself does not change).  DSI timing is
++		 * untouched, so the panel stays in sync and goes
++		 * straight to the cleared buffer.
++		 */
++		u32 new_stride = gkiw_fb_w * 4;
++		u64 new_size = (u64)new_stride * gkiw_fb_h;
++
++		if (gkiw_fb_w < 16 || gkiw_fb_w > 4096 || gkiw_fb_h < 16 ||
++		    gkiw_fb_h > 4096 || new_size > 16ULL * 1024 * 1024) {
++			printf("gkiw: MDP3 geometry unsuitable for conversion\n");
++			return -EINVAL;
++		}
++		memset((void *)(ulong)gkiw_fb_addr, 0, new_size);
++		writel(new_stride, mdp + MDP3_DMA_P_IBUF_Y_STRIDE);
++		writel((gkiw_fb_cfg & ~(3u << 25)) | (2u << 25),
++		       mdp + MDP3_DMA_P_CONFIG);
++		printf("gkiw: MDP3 converted RGB888 -> XRGB8888 at %#x\n",
++		       gkiw_fb_addr);
++		gkiw_fb_stride = new_stride;
++		gkiw_fb_fmtstr = "x8b8g8r8";
++		bpp = 4;
++	} else {
++		printf("gkiw: MDP3 format %u unsupported\n", fmt);
++		return -ENOTSUPP;
++	}
++
++	if (gkiw_fb_w < 16 || gkiw_fb_w > 4096 || gkiw_fb_h < 16 ||
++	    gkiw_fb_h > 4096 || (gkiw_fb_addr & 3) ||
++	    gkiw_fb_addr < 0x80000000UL || gkiw_fb_addr >= 0xb0000000UL ||
++	    gkiw_fb_stride < gkiw_fb_w * bpp || gkiw_fb_stride > 0x10000 ||
++	    (u64)gkiw_fb_stride * gkiw_fb_h > 64ULL * 1024 * 1024) {
++		printf("gkiw: MDP3 framebuffer parameters implausible\n");
++		return -EINVAL;
++	}
++
++	off = fdt_path_offset(blob, "/framebuffer");
++	if (off < 0) {
++		printf("gkiw: no /framebuffer node (%d)\n", off);
++		return off;
++	}
++
++	reg[0] = cpu_to_fdt32(gkiw_fb_addr);
++	reg[1] = cpu_to_fdt32(gkiw_fb_stride * gkiw_fb_h);
++	ret = fdt_setprop(blob, off, "reg", reg, sizeof(reg));
++	ret = ret ?: fdt_setprop_u32(blob, off, "width", gkiw_fb_w);
++	ret = ret ?: fdt_setprop_u32(blob, off, "height", gkiw_fb_h);
++	ret = ret ?: fdt_setprop_u32(blob, off, "stride", gkiw_fb_stride);
++	ret = ret ?: fdt_setprop(blob, off, "format", gkiw_fb_fmtstr,
++				 strlen(gkiw_fb_fmtstr) + 1);
++	ret = ret ?: fdt_setprop(blob, off, "status", "okay", 5);
++	if (ret) {
++		printf("gkiw: framebuffer fdt fixup failed: %d\n", ret);
++		return ret;
++	}
++
++
++	node = ofnode_path("/framebuffer");
++	ret = lists_bind_fdt(gd->dm_root, node, &dev, NULL, false);
++	if (ret && ret != -EEXIST) {
++		printf("gkiw: framebuffer bind failed: %d\n", ret);
++		return ret;
++	}
++
++
++
++	ret = uclass_get_device_by_ofnode(UCLASS_VIDEO, node, &gkiw_chg_vdev);
++	if (ret) {
++		printf("gkiw: simplefb probe failed: %d\n", ret);
++		return ret;
++	}
++
++	/* The uclass post-probe already cleared with default colours. */
++	video_clear(gkiw_chg_vdev);
++	/*
++	 * White-on-black, and join the vidconsole to stdout: it registers
++	 * itself long after console_init_r() ran, so without this all
++	 * printfs would keep going to the serial console only.
++	 */
++	video_set_white_on_black(gkiw_chg_vdev, true);
++	console_assign(stdout, "vidconsole");
++	printf("gkiw: simplefb %ux%u stride %u %s at %#x\n", gkiw_fb_w,
++	       gkiw_fb_h, gkiw_fb_stride, gkiw_fb_fmtstr, gkiw_fb_addr);
++	return 0;
++}
++
++static void gkiw_charger_report(void)
++{
++	static char buf[2048];
++	static int first = 1;
++	unsigned char usbin = 0, chg = 0, ibat = 0, vdd = 0, ucfg[5] = {0};
++	int uv, online, charging, mv, ret, len = 0;
++
++	ret = pm8909_battery_voltage_uv(&uv);
++	if (!ret)
++		mv = (uv + 500) / 1000;
++	if (pm8909_charger_status(&online, &charging))
++		online = charging = 0;
++	pm8909_charger_regs(&usbin, &chg, &ibat, &vdd);
++	pm8909_usb_cfg_regs(ucfg);
++
++	/*
++	 * Build the whole report first, then emit it in one go.  On
++	 * refreshes only the text is rewritten in place (home + clear
++	 * each line), so the panel never shows a cleared frame.
++	 */
++#define APP(...) do { \
++	if (len < (int)sizeof(buf) - 1) \
++		len += snprintf(buf + len, sizeof(buf) - len, __VA_ARGS__); \
++} while (0)
++	APP("gkiw offline charging (2ndstage)\033[K\n");
++	APP("--------------------------------\033[K\n");
++	if (!ret)
++		APP("Battery: %d mV (~%d%%, rough estimate)\033[K\n", mv,
++		    gkiw_batt_percent(mv));
++	else
++		APP("Battery: voltage read failed (%d)\033[K\n", ret);
++	APP("Charger: VBUS %s, charging %s\033[K\n",
++	    online ? "online" : "absent",
++	    charging ? "enabled" : "disabled");
++	APP("USBIN_RT_STS=0x%02x CHG_CTRL=0x%02x IBAT_MAX=0x%02x VDD_MAX=0x%02x\033[K\n", usbin, chg, ibat, vdd);
++	APP("USB_CFG: %02x %02x %02x %02x %02x\033[K\n", ucfg[0], ucfg[1], ucfg[2], ucfg[3], ucfg[4]);
++	APP("PON_RT_STS=0x%02x VOL+ GPIO%d: %s\033[K\n", gkiw_chg_pon,
++	    GKIW_VOLUP_GPIO, gkiw_chg_volup ? "pressed" : "released");
++	if (gkiw_fb_ret)
++		APP("simplefb: unavailable (%d), serial console only\033[K\n",
++		    gkiw_fb_ret);
++	else
++		APP("simplefb: %#x %ux%u stride %u %s\033[K\n", gkiw_fb_addr,
++		    gkiw_fb_w, gkiw_fb_h, gkiw_fb_stride, gkiw_fb_fmtstr);
++	APP("MDP3 DMA: cfg=%#x size=%#x addr=%#x stride=%u\033[K\n",
++	    gkiw_fb_cfg, gkiw_fb_size_reg, gkiw_fb_addr, gkiw_fb_stride);
++	if (gkiw_chg_bl_on) {
++		unsigned long remain = gkiw_chg_bl_deadline - get_timer(0);
++
++		APP("Backlight: ON (off in %lu s)\033[K\n",
++		    (long)remain > 0 ? remain / 1000 : 0);
++	} else {
++		APP("Backlight: OFF\033[K\n");
++	}
++	APP("Press VOL+/VOL-/POWER or plug a charger to wake the display.\033[K\n");
++	APP("Power-cycle the device to exit charger mode.\n");
++#undef APP
++
++	if (gkiw_chg_vdev && gkiw_chg_bl_on) {
++		if (first)
++			printf("\033[2J");
++		else
++			printf("\033[H");
++	}
++	first = 0;
++	printf("%s", buf);
++}
++
++static void gkiw_charger_loop(void)
++{
++	unsigned char usbin = 0, chg = 0, ibat = 0, vdd = 0, pon = 0;
++	unsigned long now, last_refresh = 0;
++	int online = 0, charging = 0, was_online = 0, ret;
++
++	printf("gkiw: entering offline charging mode\n");
++
++	ret = pm8909_charger_regs(&usbin, &chg, &ibat, &vdd);
++	printf("gkiw: charger regs before program: ret=%d USBIN_RT_STS=0x%02x CHG_CTRL=0x%02x IBAT_MAX=0x%02x VDD_MAX=0x%02x\n",
++	       ret, usbin, chg, ibat, vdd);
++	ret = pm8909_charger_program(800, 1000);
++	printf("gkiw: charger program(800mA IBAT, 1000mA IUSB): %d\n", ret);
++	ret = pm8909_charger_regs(&usbin, &chg, &ibat, &vdd);
++	printf("gkiw: charger regs after program: ret=%d USBIN_RT_STS=0x%02x CHG_CTRL=0x%02x IBAT_MAX=0x%02x VDD_MAX=0x%02x\n",
++	       ret, usbin, chg, ibat, vdd);
++
++	gkiw_fb_ret = gkiw_fb_setup();
++	if (gkiw_fb_ret)
++		printf("gkiw: display unavailable, continuing on serial\n");
++
++	/* This loop runs unattended; do not let the APCS watchdog stop it. */
++	gkiw_wdt_disarm();
++
++	/* Baseline: discard any PON status latched by the boot key press. */
++	gkiw_pon_status(&pon);
++	gkiw_chg_pon = pon;
++	if (!pm8909_charger_status(&online, &charging))
++		was_online = online;
++	gkiw_chg_volup = gkiw_volup_active();
++
++	gkiw_board_backlight(GKIW_BL_LEVEL);
++	gkiw_chg_bl_on = 1;
++	gkiw_chg_bl_deadline = get_timer(0) + GKIW_BL_TIMEOUT_MS;
++
++	for (;;) {
++		int wake = 0;
++		const char *why = NULL;
++		int volup;
++
++		volup = gkiw_volup_active();
++		if (volup && !gkiw_chg_volup) {
++			wake = 1;
++			why = "VOL+";
++		}
++		gkiw_chg_volup = volup;
++
++		if (!gkiw_pon_status(&pon)) {
++			gkiw_chg_pon = pon;
++			if (pon & BIT(0)) {
++				wake = 1;
++				why = "POWER";
++			} else if (pon & BIT(1)) {
++				wake = 1;
++				why = "VOL- (RESIN)";
++			}
++		}
++
++		if (!pm8909_charger_status(&online, &charging)) {
++			if (online && !was_online) {
++				wake = 1;
++				why = "charger plug (VBUS)";
++			}
++			was_online = online;
++		}
++
++		now = get_timer(0);
++		if (wake) {
++			printf("gkiw: charger wake: %s\n", why);
++			if (!gkiw_chg_bl_on) {
++				gkiw_board_backlight(GKIW_BL_LEVEL);
++				gkiw_chg_bl_on = 1;
++			}
++			gkiw_chg_bl_deadline = now + GKIW_BL_TIMEOUT_MS;
++			last_refresh = 0;	/* redraw promptly */
++		}
++		if (gkiw_chg_bl_on && (long)(now - gkiw_chg_bl_deadline) >= 0) {
++			gkiw_board_backlight(0);
++			gkiw_chg_bl_on = 0;
++			printf("gkiw: charger backlight off\n");
++		}
++
++		if (!last_refresh || now - last_refresh >= 2000) {
++			last_refresh = now;
++			gkiw_charger_report();
++		}
++
++		mdelay(100);
++	}
++}
++
++static int do_gkiw_charger(struct cmd_tbl *cmdtp, int flag, int argc,
++			   char *const argv[])
++{
++	/* For testing via `fastboot oem uboot-cmd:gkiw_charger`. */
++	gkiw_charger_loop();
++	return 0;
++}
++
++U_BOOT_CMD(gkiw_charger, 1, 1, do_gkiw_charger,
++	   "enter the offline charging loop (test)", "");
++
++static int gkiw_bootargs_has_token(const char *args, const char *tok)
++{
++	size_t len = strlen(tok);
++	const char *p = args;
++
++	while ((p = strstr(p, tok)) != NULL) {
++		if ((p == args || p[-1] == ' ' || p[-1] == '\n') &&
++		    (p[len] == ' ' || p[len] == '\n' || p[len] == '\0'))
++			return 1;
++		p += len;
++	}
++	return 0;
++}
++
+ int board_late_init(void)
+ {
+ 	int uv, online, charging;
++	const char *bootargs = gkiw_prior_bootargs();
++
++	if (bootargs &&
++	    gkiw_bootargs_has_token(bootargs, "androidboot.mode=charger")) {
++		printf("gkiw: androidboot.mode=charger in bootargs\n");
++		gkiw_charger_loop();
++	}
+ 
+ 	gkiw_set_usb_serial();
+ 	gkiw_usb_clock_init();
+@@ -555,6 +1017,11 @@
+ 	 * unattended APCS watchdog would reset the board mid-fastboot.
+ 	 */
+ 	gkiw_wdt_disarm();
++
++	/* Bring up eMMC now so `fastboot flash` works without a manual
++	 * mmc init step.  Failure is non-fatal: fastboot still serves
++	 * getvar/boot/pstore, and gkiw_mmc_init can be retried later. */
++	run_command("gkiw_mmc_init", 0);
+ 	return 0;
+ }
+ 
+--- a/arch/arm/dts/msm8909-archos-ac50fhe.dts
++++ b/arch/arm/dts/msm8909-archos-ac50fhe.dts
+@@ -28,6 +28,24 @@
+ 		stdout-path = "serial0:115200n8";
+ 	};
+ 
++	/*
++	 * ABL leaves MDP3 scanning its splash framebuffer.  The offline
++	 * charger mode patches reg/width/height/stride/format from the live
++	 * MDP3 DMA registers and binds this node on demand (the same pattern
++	 * as the disabled SDHCI node below).  It must stay disabled for
++	 * ordinary fastboot boots, which never probe it.  The placeholder
++	 * values are never used by a probe.
++	 */
++	framebuffer {
++		compatible = "simple-framebuffer";
++		reg = <0 0>;
++		width = <720>;
++		height = <1280>;
++		stride = <2880>;
++		format = "x8b8g8r8";
++		status = "disabled";
++	};
++
+ 	memory@80000000 {
+ 		device_type = "memory";
+ 		reg = <0x80000000 0x40000000>;
