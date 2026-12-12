@@ -726,10 +726,38 @@ i.e. MCC=208 MNC=01 (Orange F, roaming LTE on the inserted Play PL
 SIM).  `AT+COPS?` only ever returns `+COPS: 0` on this firmware
 even when registered — the reason stock RIL polls EOPS?.
 
-Remaining issue: ~20 s after registration the MD asserts again
-(`D2H_EXCEPTION_INIT`, offender `errc_chm_main.c`, USIP0 task);
-EE recovery restarts the modem and the driver re-arms the AT
-sequence at the next HS2.  No FS/IPC traffic precedes the assert.
+Remaining issue: the MD asserts in `errc_chm_main.c` (USIP0 task,
+error_pc `0x904fcda9`, identical EE overview every run) almost
+exactly 23 s after registration completes, in every run since
+ERAT landed.  Diagnosis (2026-12-12, 9+ captures):
+
+- Anchored to camp completion, not HS2/CFUN: delaying ERAT by
+  15 s shifted the EE by the same amount; swapping ERAT/CFUN
+  order did not move it relative to camp.  Without ERAT (never
+  camps) there is no EE at all (116 s capture).
+- Zero modem->AP traffic (FS/RPC/IPC/CLDMA) between camp and
+  the assert; the last FS activity is the modem's own NA77_005
+  NV rewrite burst at registration.  It is a purely internal
+  modem timer/state assert ~30 s after that burst.
+- Ruled out by experiment: IPC time sync after HS2 (now sent,
+  stock-style; no change), `CFUN=0` immediately after camp
+  (EE still fires on schedule), APN activation ATs on the
+  voice port (EAPNSET accepted, EAPNACT -> ERROR both before
+  and after camp), X:/Y: drive swap for NA77_005 (differs in
+  only 2 bytes between protect_f/s; no change), avoiding
+  `AT+COPS=?` (EE happens with autocamp alone).
+
+Leading hypothesis: stock activates the IMS+default PDNs on
+its data AT channel at radio init (`EAPNACT` -> `+CGEV ME PDN
+ACT`, `+EPDN ... "10.194..."` in the rild trace) and services
+the CLDMA net port; we reject EAPNACT on the voice ring-5
+port and never service CLDMA, so NAS/ERRC runs into its
+~23 s appear to be unloadable.  Next steps if pursued: pin
+down which CCCI channel stock's data AT (fd25 in traces)
+really is, and/or firmware RE at PC 0x904fcda9 (MD-view load
+base still unpinned).  EE recovery restarts the modem and
+the driver re-arms the AT sequence at the next HS2, so the
+MCC/MNC readout remains repeatable.
 
 Watchdog/adbd side effects fixed along the way: post-HS2 CCCI
 loop no longer pets TOPRGU unconditionally (heartbeat file stamps

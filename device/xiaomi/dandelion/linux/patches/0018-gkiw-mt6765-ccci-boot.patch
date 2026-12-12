@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..e91cf698d
+index 000000000..5f51739ff
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,3896 @@
+@@ -0,0 +1,3912 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -2442,8 +2442,9 @@ index 000000000..e91cf698d
 +			ccci_fs_last_open_idx++;
 +		}
 +		if (ccci_fs_open_total <= 32 || ret)
-+			dev_info(c->dev, "FS OPEN rel=\"%s\" ret=%d handle=%u\n",
-+				 para_num >= 1 ? rel : "", ret, handle);
++			dev_info(c->dev, "FS OPEN %c:\"%s\" mode=%#x ret=%d handle=%u\n",
++				 drive ? drive : '?',
++				 para_num >= 1 ? rel : "", mode, ret, handle);
 +		put_unaligned_le32(1, reply + 20);
 +		put_unaligned_le32(4, reply + 24);
 +		put_unaligned_le32(ret ? (u32)-19 : handle, reply + 28);
@@ -3171,6 +3172,7 @@ index 000000000..e91cf698d
 +		int hs2_iters = 0;
 +		bool hs2_done = false;
 +		int at_sent = 0;
++		bool time_sent = false;
 +		int stage_iters = 0;
 +		int cops_tries = 0;
 +		u64 last_cops_ns = 0;
@@ -3304,13 +3306,18 @@ index 000000000..e91cf698d
 +				if (hs2_done && worked)
 +					ccci_stamp_heartbeat(c);
 +			}
-+			/* CLIB time sync stays disabled pre-HS2: periodic
-+			 * sends after DTSI also go unconsumed (ring-1
-+			 * busy stuck at EE), so the MD IPC task only
-+			 * starts at/after HS2 (stock mdinit sends time
-+			 * after READY).  ccci_send_time() is ready for
-+			 * post-HS2 use.
++			/* CLIB time sync: stock mdinit sends it after
++			 * READY (HS2); pre-HS2 sends go unconsumed.
++			 * Send once per HS2 (re-sent after an EE
++			 * restart via the HS2 re-arm above): without
++			 * it the MD asserts in errc_chm ~60 s after
++			 * HS2.
 +			 */
++			if (hs2_done && !time_sent) {
++				ccci_send_time(c);
++				time_sent = true;
++				dev_info(c->dev, "sent IPC time sync\n");
++			}
 +			(void)next_time_i;
 +			(void)idle_iters;
 +			/* Ring0 control packets: HS2 first (ACK it like
@@ -3362,6 +3369,7 @@ index 000000000..e91cf698d
 +						 * from the previous boot). */
 +						if (at_sent >= 4) {
 +							at_sent = 0;
++							time_sent = false;
 +							ccci_at_eind128 = false;
 +							ccci_at_cops_seen = false;
 +						}
@@ -3402,7 +3410,15 @@ index 000000000..e91cf698d
 +				 * for it to complete, COPS=3,2
 +				 * (numeric), then rotate COPS? /
 +				 * EOPS? until an operator (MCC/MNC)
-+				 * comes back.
++				 * comes back.  Note: the modem then
++				 * asserts in errc_chm ~23 s after
++				 * registration (deterministic,
++				 * PC 0x904fcda9) — apparently because
++				 * PDN activation (EAPNACT on stock's
++				 * data AT channel + CLDMA servicing)
++				 * never happens here; EAPNACT on this
++				 * voice port returns ERROR.  See
++				 * MODEM.md.
 +				 */
 +				if (!at_sent && hs2_iters > 200) {
 +					ccci_send_at(c, "AT\r");
