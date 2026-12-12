@@ -31,26 +31,25 @@ diff --git a/drivers/mmc/mtk-sd.c b/drivers/mmc/mtk-sd.c
  
  	clk_get_by_name(dev, "source_cg", &host->src_clk_cg); /* optional */
  
-@@ -1920,6 +1924,18 @@
+@@ -1920,6 +1924,17 @@
  	.enhance_rx = false,
  };
  
-+/* MT6739 MSDC is the mt65xx-generation enhanced controller; the mt7623
-+ * flag set (no busy_check/stop_clk_fix/enhance_rx) matches it. */
++/* Mirror the kernel's mt6739_compat flag set. */
 +static const struct msdc_compatible mt6739_compat = {
 +	.clk_div_bits = 12,
 +	.pad_tune0 = true,
 +	.async_fifo = true,
 +	.data_tune = true,
-+	.busy_check = false,
-+	.stop_clk_fix = false,
-+	.enhance_rx = false,
++	.busy_check = true,
++	.stop_clk_fix = true,
++	.enhance_rx = true,
 +};
 +
  static const struct msdc_compatible mt7986_compat = {
  	.clk_div_bits = 12,
  	.pad_tune0 = true,
-@@ -1996,6 +2012,7 @@
+@@ -1996,6 +2011,7 @@
  	{ .compatible = "mediatek,mt7621-mmc", .data = (ulong)&mt7621_compat },
  	{ .compatible = "mediatek,mt7622-mmc", .data = (ulong)&mt7622_compat },
  	{ .compatible = "mediatek,mt7623-mmc", .data = (ulong)&mt7623_compat },
@@ -80,13 +79,14 @@ diff --git a/board/mediatek/mt6739/board.c b/board/mediatek/mt6739/board.c
 diff --git a/arch/arm/dts/mt6739-ktouch-i9.dts b/arch/arm/dts/mt6739-ktouch-i9.dts
 --- a/arch/arm/dts/mt6739-ktouch-i9.dts
 +++ b/arch/arm/dts/mt6739-ktouch-i9.dts
-@@ -87,6 +87,13 @@
+@@ -87,6 +87,14 @@
  		status = "okay";
  	};
  
 +	mmc0: mmc@11230000 {
 +		compatible = "mediatek,mt6739-mmc";
-+		reg = <0x0 0x11230000 0x0 0x10000>;
++		reg = <0x0 0x11230000 0x0 0x10000>,
++		      <0x0 0x11cd0000 0x0 0x1000>;
 +		bus-width = <1>;
 +		status = "okay";
 +	};
