@@ -1,16 +1,35 @@
 diff --git a/drivers/mmc/mtk-sd.c b/drivers/mmc/mtk-sd.c
 --- a/drivers/mmc/mtk-sd.c
 +++ b/drivers/mmc/mtk-sd.c
-@@ -1749,6 +1749,8 @@
+@@ -642,6 +642,8 @@
+ 	u32 chksz;
+ 	int ret = 0;
+ 
++	pr_info("msdc: pio_read %u bytes\n", size);
++
+ 	while (1) {
+ 		status = readl(&host->base->msdc_int);
+ 		writel(status, &host->base->msdc_int);
+@@ -675,6 +677,7 @@
+ 		}
+ 	}
+ 
++	pr_info("msdc: pio_read done ret=%d left=%u\n", ret, size);
+ 	return ret;
+ }
+ 
+@@ -1749,6 +1752,10 @@
  		host->builtin_cd = 1;
  
  	host->src_clk_freq = clk_get_rate(&host->src_clk);
 +	if (!host->src_clk_freq)
 +		host->src_clk_freq = 384000000;
++	pr_info("msdc: src_clk_freq=%u dma=%d\n", host->src_clk_freq,
++		host->dev_comp->use_dma_mode);
  
  	if (host->dev_comp->clk_div_bits == 8)
  		cfg->f_min = host->src_clk_freq / (4 * 255);
-@@ -1803,13 +1805,15 @@
+@@ -1803,13 +1810,15 @@
  	if (ret)
  		return ret;
  
@@ -31,7 +50,7 @@ diff --git a/drivers/mmc/mtk-sd.c b/drivers/mmc/mtk-sd.c
  
  	clk_get_by_name(dev, "source_cg", &host->src_clk_cg); /* optional */
  
-@@ -1920,6 +1924,17 @@
+@@ -1920,6 +1929,17 @@
  	.enhance_rx = false,
  };
  
@@ -49,7 +68,7 @@ diff --git a/drivers/mmc/mtk-sd.c b/drivers/mmc/mtk-sd.c
  static const struct msdc_compatible mt7986_compat = {
  	.clk_div_bits = 12,
  	.pad_tune0 = true,
-@@ -1996,6 +2011,7 @@
+@@ -1996,6 +2016,7 @@
  	{ .compatible = "mediatek,mt7621-mmc", .data = (ulong)&mt7621_compat },
  	{ .compatible = "mediatek,mt7622-mmc", .data = (ulong)&mt7622_compat },
  	{ .compatible = "mediatek,mt7623-mmc", .data = (ulong)&mt7623_compat },
