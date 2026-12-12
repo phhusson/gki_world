@@ -1,0 +1,96 @@
+diff --git a/drivers/mmc/mtk-sd.c b/drivers/mmc/mtk-sd.c
+--- a/drivers/mmc/mtk-sd.c
++++ b/drivers/mmc/mtk-sd.c
+@@ -1749,6 +1749,8 @@
+ 		host->builtin_cd = 1;
+ 
+ 	host->src_clk_freq = clk_get_rate(&host->src_clk);
++	if (!host->src_clk_freq)
++		host->src_clk_freq = 384000000;
+ 
+ 	if (host->dev_comp->clk_div_bits == 8)
+ 		cfg->f_min = host->src_clk_freq / (4 * 255);
+@@ -1803,13 +1805,15 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * MT6739 has no U-Boot clock driver: LK leaves the MSDC source mux
++	 * on MSDCPLL (384 MHz, the stock fixed-clock rate) and the infra
++	 * gates on (board_late_init re-enables them).  Tolerate the missing
++	 * clocks; msdc_drv_probe falls back to the known rate.
++	 */
+ 	ret = clk_get_by_name(dev, "source", &host->src_clk);
+ 	if (ret < 0)
+-		return ret;
+-
+-	ret = clk_get_by_name(dev, "hclk", &host->h_clk);
+-	if (ret < 0)
+-		return ret;
++		ret = clk_get_by_name(dev, "hclk", &host->h_clk);
+ 
+ 	clk_get_by_name(dev, "source_cg", &host->src_clk_cg); /* optional */
+ 
+@@ -1920,6 +1924,18 @@
+ 	.enhance_rx = false,
+ };
+ 
++/* MT6739 MSDC is the mt65xx-generation enhanced controller; the mt7623
++ * flag set (no busy_check/stop_clk_fix/enhance_rx) matches it. */
++static const struct msdc_compatible mt6739_compat = {
++	.clk_div_bits = 12,
++	.pad_tune0 = true,
++	.async_fifo = true,
++	.data_tune = true,
++	.busy_check = false,
++	.stop_clk_fix = false,
++	.enhance_rx = false,
++};
++
+ static const struct msdc_compatible mt7986_compat = {
+ 	.clk_div_bits = 12,
+ 	.pad_tune0 = true,
+@@ -1996,6 +2012,7 @@
+ 	{ .compatible = "mediatek,mt7621-mmc", .data = (ulong)&mt7621_compat },
+ 	{ .compatible = "mediatek,mt7622-mmc", .data = (ulong)&mt7622_compat },
+ 	{ .compatible = "mediatek,mt7623-mmc", .data = (ulong)&mt7623_compat },
++	{ .compatible = "mediatek,mt6739-mmc", .data = (ulong)&mt6739_compat },
+ 	{ .compatible = "mediatek,mt7986-mmc", .data = (ulong)&mt7986_compat },
+ 	{ .compatible = "mediatek,mt7987-mmc", .data = (ulong)&mt7987_compat },
+ 	{ .compatible = "mediatek,mt7981-mmc", .data = (ulong)&mt7981_compat },
+diff --git a/board/mediatek/mt6739/board.c b/board/mediatek/mt6739/board.c
+--- a/board/mediatek/mt6739/board.c
++++ b/board/mediatek/mt6739/board.c
+@@ -791,6 +791,15 @@
+ 		}
+ 	}
+ 
++	/*
++	 * MSDC0 infra gates (active-low in the CG_CLR regs): infra1 hclk
++	 * bit2, infra3 self bit0 + source bit31.  U-Boot has no MT6739
++	 * clock driver, so enable them here for the mtk-sd probe that
++	 * fastboot flashing triggers.
++	 */
++	writel(BIT(2), (void __iomem *)(MTK_INFRA_AO_BASE + 0x8c));
++	writel(BIT(0) | BIT(31), (void __iomem *)(MTK_INFRA_AO_BASE + 0xc4));
++
+ 	/* LK programs the same HL7005; do it again after a warm reset. */
+ 	gkiw_charger_init();
+ 	{
+diff --git a/arch/arm/dts/mt6739-ktouch-i9.dts b/arch/arm/dts/mt6739-ktouch-i9.dts
+--- a/arch/arm/dts/mt6739-ktouch-i9.dts
++++ b/arch/arm/dts/mt6739-ktouch-i9.dts
+@@ -87,6 +87,13 @@
+ 		status = "okay";
+ 	};
+ 
++	mmc0: mmc@11230000 {
++		compatible = "mediatek,mt6739-mmc";
++		reg = <0x0 0x11230000 0x0 0x10000>;
++		bus-width = <1>;
++		status = "okay";
++	};
++
+ 	usb0: usb@11200000 {
+ 		compatible = "mediatek,mt6739-usb20";
+ 		reg = <0x0 0x11200000 0x0 0x10000>,	/* MUSB */
