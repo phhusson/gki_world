@@ -770,8 +770,18 @@ pointer scans was inconclusive across sub-images).
 Next: find the modem-internal gate for PS activation
 (CLMA net-port IPC/readiness beyond HW queue start, or
 registration RAT state — EOPS rat field is 1 here vs
-stock's LTE camp), or pin sub-image bases from LK to
-finish the RE at line 8832.  EE recovery restarts the
+stock's LTE camp), or finish the RE at line 8832.
+Sub-image bases are now pinned from the md1img headers
+(every sub-image: 0x200-byte header, payload size at +4,
+section descriptor at +0x30 with file offset 0x200 and
+load field; md1rom load field 0x01000000 + payload at
+file 0x200 => MD-view base 0x01000000, AP-view
+0x90000000, matching the string-pointer Δ=0x8ffffe00).
+The assert LR 0x904fcda9 thus lands at fileoff
+0x4fcfa8 in md1rom; Thumb disassembly there is plausible
+but no BL-at-LR-4 (inline assert macro / LR semantics
+unclear), so the exact code path at line 8832 is still
+open.  EE recovery restarts the
 modem and the driver re-arms the AT/mux sequence at the
 next HS2, so the MCC/MNC readout remains repeatable.
 
