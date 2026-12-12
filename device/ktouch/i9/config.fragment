@@ -23,7 +23,12 @@ CONFIG_PANIC_TIMEOUT=10
 # sends heartbeats (adb packets / /gkiw-heartbeat stamps); until it runs,
 # the kernel driver stopping the second-stage-armed watchdog at probe
 # leaves no recovery path for a hung boot.
-CONFIG_MEDIATEK_WATCHDOG=y
+# Bringup policy (2ndstage README): keep the kernel TOPRGU driver OFF
+# until the adb shell works reliably.  The 2ndstage-armed TOPRGU
+# (~15s) is the recovery path: a hung kernel resets into the 2ndstage
+# fastboot where pstore is readable, instead of needing a physical
+# power cycle.  Re-enable with the generic init as owner once adb is up.
+# CONFIG_MEDIATEK_WATCHDOG is not set
 
 # Bringup boot path
 CONFIG_DEVTMPFS=y

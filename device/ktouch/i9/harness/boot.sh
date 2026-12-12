@@ -2,12 +2,10 @@
 # i9 boot-time diagnostics.  Writes are spaced: a burst to /dev/kmsg gets
 # printk-ratelimited and the interesting lines vanish from pstore.
 # NOTE: the pro1 busybox has no ls/head/tail applets; use echo globs.
-say() { echo "DIAG: $*" > /dev/kmsg; sleep 0.3; }
-# Bringup crutch: stamp the watchdog heartbeat for ~30s so the generic
-# init's watchdog daemon does not reboot the phone mid-diag; afterwards
-# it reboots into the 2ndstage and pstore stays readable.  Remove once
-# the host holder pets properly.
-( for i in $(seq 1 10); do touch /gkiw-heartbeat; sleep 3; done ) &
+say() { echo "DIAG: $*" > /dev/kmsg; sleep 0.15; }
+# No toucher: the kernel wdt driver is off (bringup policy), so the
+# 2ndstage TOPRGU resets the box ~15s after jump.  Diag must fit in
+# that window; pstore then stays readable from the 2ndstage.
 say "start"
 for d in /sys/bus/platform/devices/*; do
 	case "$d" in *10007000*|*11200000*|*11cc*) say "plat: $d";; esac
