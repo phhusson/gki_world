@@ -70,7 +70,7 @@ boards the bootloader and Linux trees must not add a UART pinctrl node.
 
 | Need | Mechanism |
 |------|-----------|
-| boot a kernel | `fastboot boot boot.img` |
+| boot a kernel | `fastboot boot boot.img` (logs `(bootloader) battery: voltage: ...; temp: ...` as an INFO line first, when the board hook provides both) |
 | read pstore | `fastboot oem pstore:<addr>:<size>` |
 | read 2ndstage console log | `gkiw log` or host `gkiw-fastboot log` |
 | decode Linux pstore | `fastboot oem pstore-display:console` |
