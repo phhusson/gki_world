@@ -1,0 +1,46 @@
+diff --git a/board/mediatek/mt6739/board.c b/board/mediatek/mt6739/board.c
+--- a/board/mediatek/mt6739/board.c
++++ b/board/mediatek/mt6739/board.c
+@@ -517,8 +517,14 @@
+ 	mdelay(50);
+ 	gkiw_hl7005_read(chip, HL7005_REG_STATUS, &status);
+ 	gkiw_hl7005_read(chip, HL7005_REG_MONITOR, &monitor);
+-	printf("gkiw: hl7005 status=0x%02x monitor=0x%02x\n",
+-	       status, monitor);
++	{
++		u8 c0 = 0, sf = 0, og = 0;
++		gkiw_hl7005_read(chip, HL7005_REG_CTRL0, &c0);
++		gkiw_hl7005_read(chip, HL7005_REG_SAFETY, &sf);
++		gkiw_hl7005_read(chip, HL7005_REG_OREG, &og);
++		printf("gkiw: hl7005 status=0x%02x monitor=0x%02x ctrl0=0x%02x safety=0x%02x oreg=0x%02x\n",
++		       status, monitor, c0, sf, og);
++	}
+ 	gkiw_charger_ok = true;
+ 
+ 	return 0;
+@@ -526,16 +532,11 @@
+ 
+ static int gkiw_pmic_auxadc_read(u8 bit, u16 reg, int res, u16 *out)
+ {
+-	u16 val = 0, dbg = 0;
++	u16 val = 0;
+ 	int i, ret;
+ 
+ 	gkiw_pwrap_init();
+ 
+-	/* HK_TOP clock/reset state; reads are safe without the write key. */
+-	if (!gkiw_pwrap_read(0x0f8e, &dbg))
+-		printf("gkiw: auxadc clk_con1=0x%04x\n", dbg);
+-	if (!gkiw_pwrap_read(0x0f90, &dbg))
+-		printf("gkiw: auxadc rst_con0=0x%04x\n", dbg);
+ 
+ 	ret = gkiw_pwrap_write(MT6357_AUXADC_RQST0, BIT(bit));
+ 	if (ret)
+@@ -544,7 +545,6 @@
+ 	udelay(1000);
+ 	for (i = 0; i < 10; i++) {
+ 		ret = gkiw_pwrap_read(reg, &val);
+-		printf("gkiw: auxadc[%d]=0x%04x\n", i, val);
+ 		if (!ret && (val & AUXADC_RDY))
+ 			break;
+ 		mdelay(1);
