@@ -257,6 +257,28 @@ i.e. broadband ambient/fan noise, no tone or hum, almost no silent samples and
 different per channel.  For scale, the project's MT6739 board reports RMS 34.5
 for ambient internal-mic capture.
 
+The 3.5 mm jack is sensed by the codec's MICD: both JD pins feed the clamp
+(clamp mode `JD1L_JD2L`, vendor `accdet` constants), insertion is classified by
+the impedance measured on the mic contact through MICBIAS2A (below 1257 ohm is
+headphones, otherwise a headset, whose remote button then reads in MICD level
+mode).  The clamp override must stay off: setting it at the end of a measure
+drives the clamp pin regardless of the plug and made the driver report a seated
+plug as removed a fraction of a millisecond after reporting the insert.
+
+Headphone playback is on HPOUT2 (HPOUT1 is not the jack on this board).  The
+codec resets its mixer inputs to the noise generator and its DACs muted, so
+nothing reaches the jack until `HPOUT2L/R Input 1` select AIF1RX1/2 and the
+HPOUT2 digital switch unmutes; `beyond-audio` now sets those defaults at probe
+through the kcontrols.  Verified with `gkiw-aplay 6 1000 segment` (left, right,
+then both): correct stereo in the earbuds with no manual mixer setup.
+`GKIW_APLAY_PCM=/dev/snd/pcmC0D1p` selects the codec playback PCM there.
+
+Headset microphone capture is not proven: the one headset tried here reads a
+3 ohm short on the mic contact and delivers no signal to IN1L or IN2L, which
+fits an OMTP-wired plug (mic on the tip/L contact, sleeve grounded) in the
+CTIA jack.  A CTIA headset still needs testing; internal DMIC capture above is
+unaffected either way.
+
 The speaker path was deliberately not exercised: the amplifiers are bound but
 no playback stream is opened, and the per-board speaker-protection tuning is
 not shipped, so they would run at their conservative gain.

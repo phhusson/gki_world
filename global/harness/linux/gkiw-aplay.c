@@ -6,7 +6,12 @@
  * for N seconds.  It talks to the kernel UAPI directly, so it needs no
  * alsa-lib.
  *
- *   gkiw-aplay [seconds]
+ *   gkiw-aplay [seconds] [freq] [segment]
+ *
+ * With "segment", the tone plays left-only for the first second,
+ * right-only for the second, then both, so channel wiring can be
+ * told apart by ear.  GKIW_APLAY_PCM overrides the PCM path (boards
+ * whose headphone output is not the first playback PCM).
  */
 
 #define _GNU_SOURCE
@@ -86,7 +91,13 @@ static int find_pcm(char *path, size_t len)
 	static const char *const names[] = {
 		"/dev/snd/pcmC0D0p", "/dev/snd/pcmC0D1p", "/dev/snd/pcmC1D0p",
 	};
+	const char *env = getenv("GKIW_APLAY_PCM");
 	size_t i;
+
+	if (env && env[0]) {
+		snprintf(path, len, "%s", env);
+		return 0;
+	}
 
 	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
 		if (!access(names[i], R_OK | W_OK)) {
@@ -102,7 +113,7 @@ int main(int argc, char **argv)
 	struct snd_pcm_hw_params params;
 	struct snd_xferi xfer;
 	unsigned int period_size = 1024, channels = CHANNELS;
-	int fd, seconds = 3, ret;
+	int fd, seconds = 3, ret, segment = 0;
 	double freq = DEFAULT_FREQ, phase = 0, step;
 	int16_t *buf;
 	unsigned long long frames = 0, total;
@@ -117,6 +128,8 @@ int main(int argc, char **argv)
 		freq = atof(argv[2]);
 	if (freq <= 0)
 		freq = DEFAULT_FREQ;
+	if (argc > 3 && !strcmp(argv[3], "segment"))
+		segment = 1;
 
 	if (find_pcm(path, sizeof(path))) {
 		fprintf(stderr, "no playback PCM found\n");
@@ -174,12 +187,18 @@ int main(int argc, char **argv)
 
 		for (i = 0; i < n; i++) {
 			int16_t sample = (int16_t)(sin(phase) * 28000);
+			unsigned int seg = (frames + i) / RATE;
 
 			phase += step;
 			if (phase >= 2.0 * M_PI)
 				phase -= 2.0 * M_PI;
-			buf[2 * i] = sample;
-			buf[2 * i + 1] = sample;
+			if (segment) {
+				buf[2 * i] = (seg == 0 || seg >= 2) ? sample : 0;
+				buf[2 * i + 1] = (seg == 1 || seg >= 2) ? sample : 0;
+			} else {
+				buf[2 * i] = sample;
+				buf[2 * i + 1] = sample;
+			}
 		}
 
 		memset(&xfer, 0, sizeof(xfer));
