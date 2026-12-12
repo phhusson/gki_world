@@ -638,3 +638,53 @@ Test-harness note (supersedes the previous one): do not disarm the
 watchdog.  The fastboot poll pets the TOPRGU only on new USB activity, so
 long transfers are safe and a wedged gadget resets to LK fastboot.
 `fastboot getvar gkiw-pet` pets explicitly.
+
+## Post-HS1 progress: RPC + FS phase runs; EE after FS completes
+
+With the exact runtime list the MD proceeds through, in order:
+
+1. Ring-1 RPC `IPC_RPC_GET_EINT_ATTR_OP (0x4005)` x12 (SIM1..4 x types
+   6/0/5), answered from the `md1_sim{1,2}_hot_plug_eint` DT nodes.
+2. Ring-1 RPC `IPC_RPC_GET_GPIO_ADC_OP (0x4009)` (FDD RF params):
+   para2 `[0, output]` with the ADC channel from DT (`3`).
+3. Ring-4 FS ops: disk-info `0x100e`, `0x1010` (stock replies `-9` for
+   the FAT log file, `16` for directories), INFO_FILE read, stream
+   reads `0x1022`, and the NVRAM backup writes (open/seek/getsize/
+   write/close cycles for hundreds of files incl. the X:/Y: NA77_005
+   pair).  Drive letters map Z=`/nvdata/md`, X=`/protect_f/md`,
+   Y=`/protect_s/md`, W=`/vendor/firmware`, V=`/nvdata/md_cmn`
+   (stock fsd drive table); writes go to a per-drive ramfs mirror
+   under `/tmp/<drive>/`, reads prefer the mirror.
+4. Ring-1 RPC `IPC_RPC_DTSI_QUERY_OP (0x400e)`: MD reads
+   `mediatek,md_product_name_model_id` from node
+   `mediatek,md_attr_node` (added to the board DTS with stock values);
+   reply para2 `[0, {retValue=0x0f0f0f0f, str=0x0F...}]`.  Leaving
+   this unimplemented (generic FS_NO_OP para1) makes the MD fault in
+   `ccci_rpc_data.c` after a 3 s RPC timeout.
+5. `0x1022` is an FS **stream read**, not GetFolderSize: request
+   `[path, 40B blob]` with the read offset at blob+20 and byte cap at
+   blob+32; reply para4 `[blob[0..8], total_size u32, returned_len
+   u32, data]`.  Replies are capped at 3400 B (below the 3476 B HIF
+   fragment MTU; stock fragments big replies, we return partial
+   chunks and the MD re-requests).  Verified against a stock
+   `ccci_fsd` strace captured over a modem restart (airplane toggle /
+   `CCCI_IOC_MD_RESET` with a start-time-keyed strace watcher).
+
+Fragmented MD->AP writes (MF flag in `data[0]`) are reassembled
+(first frag payload from +24, middle from +20, final from +28);
+content-verified against the backing files (exact match).
+
+Current blocker: after the FS phase completes (~400-500 files), the
+MD goes silent for ~3.02 s and asserts
+(`D2H_EXCEPTION_INIT`, offender varies by run: `ccci_shm_bm.c` pc
+`0x90166059`, `nvram_io.c`, `ccci_fs.c`) instead of sending HS2.
+Ruled out by experiment: CLIB time-sync IPC (the MD does not consume
+ring-1 IPC packets pre-HS2; sending them head-of-line-blocks later
+RPC replies), 0x1022 reply forms (zeros / signed -2 / u64 sizes all
+reach the same end-of-FS assert when the backup task runs first),
+0x1021 restore replies (stock boot does not call 0x1021 at all),
+fragment corruption (verified exact), seek/pos desync (fixed).
+The MD appears to wait ~3 s for an AP->MD signal after FS before
+HS2; identifying it (firmware RE at the fault PC with the correct
+load base, or a fuller stock capture including ring-0/ring-1 traffic
+around HS2) is the next step.  No MCC/MNC yet.

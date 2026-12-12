@@ -1,14 +1,16 @@
 #!/bin/bash
 # Drive the mainline kernel over adb (FunctionFS gkiw-adbd in the
 # initramfs): trigger the modem boot in the background (its sysfs
-# write blocks for the whole HS1/HS2+FS sequence), wait out the HS2
-# window, then capture dmesg.
+# write blocks for the whole HS1/HS2+FS sequence), then poll dmesg
+# until HS2 resolves.
 #
 # Never use `adb shell` here: the pty shell service hangs on exit
 # with busybox sh in this initramfs and wedges adbd.  exec-out only.
-# No pet-wdt loop during the modem boot either: concurrent exec
-# sessions wedge adbd then; the 60 s attach grace plus the kernel
-# CCCI driver's own TOPRGU petting cover the HS2 window.
+# Concurrent exec sessions wedge adbd during the FS flood, so:
+# pet-wdt loop only before the trigger (kernel CCCI loops pet the
+# TOPRGU themselves during HS2), trigger once the kernel has
+# settled (~40 s uptime), then dmesg polls (each poll also stamps
+# /gkiw-heartbeat via adbd receipt).
 set -u
 cd /home/phh/Git/gki_world
 H=/home/phh/Git/gki_world/device/xiaomi/dandelion/evidence/harness
@@ -29,6 +31,11 @@ if [ -z "$S" ]; then
 fi
 echo "adb serial: $S"
 
+# Watchdog heartbeat loop until the trigger (see header note).
+( while true; do timeout 8 adb -s "$S" exec-out pet-wdt >/dev/null 2>&1; sleep 3; done ) &
+PETPID=$!
+trap 'kill $PETPID 2>/dev/null' EXIT
+
 # exec-out can hang on close even when the command ran; judge by output.
 OUT_OK=$(timeout 15 adb -s "$S" exec-out "ls /bin/mdk >/dev/null && echo adb-ok" 2>/dev/null)
 case "$OUT_OK" in
@@ -36,14 +43,20 @@ case "$OUT_OK" in
 *) echo "adb exec-out not responding"; exit 1 ;;
 esac
 
+echo "waiting for kernel to settle before trigger..."
+sleep 30
 echo "triggering modem boot (background sysfs write)"
 timeout 15 adb -s "$S" exec-out "mdk >/dev/null 2>&1 &" >/dev/null 2>&1
-echo "mdk trigger sent (rc ignored), waiting out HS2 window..."
-sleep 45
-
+kill $PETPID 2>/dev/null
+trap - EXIT
+echo "mdk trigger sent (rc ignored), polling dmesg..."
 OUT=$H/console.txt
 : > "$OUT"
-for try in 1 2 3 4 5 6; do
+# Stay silent through the early FS flood (concurrent exec sessions
+# wedge adbd then), then poll: each poll also stamps the heartbeat.
+sleep 20
+DEADLINE=$(( $(date +%s) + 300 ))
+while [ "$(date +%s)" -lt "$DEADLINE" ]; do
 	timeout 30 adb -s "$S" exec-out dmesg > "$OUT.tmp" 2>/dev/null
 	if [ -s "$OUT.tmp" ]; then
 		mv "$OUT.tmp" "$OUT"
@@ -51,8 +64,7 @@ for try in 1 2 3 4 5 6; do
 			break
 		fi
 	fi
-	echo "dmesg poll $try empty/unresolved, retrying..."
-	sleep 10
+	sleep 5
 done
 
 echo "=== console key ==="
@@ -65,3 +77,6 @@ sleep 2
 echo "=== state ==="
 timeout 5 fastboot devices 2>/dev/null
 adb devices 2>/dev/null
+# Nonzero when HS2 never resolved over adb (full.sh may still
+# have it in the passive ACM capture).
+grep -aqE "HS2 (seen|TIMEOUT)" "$OUT" 2>/dev/null

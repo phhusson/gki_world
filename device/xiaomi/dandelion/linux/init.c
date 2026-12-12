@@ -1799,7 +1799,12 @@ static void setup_gadget(void)
 			ffs_ok = 0;
 		}
 	}
-	if (!ffs_ok && chdir(GADGET) == 0) {
+	/* Always link ACM alongside FunctionFS: adbd stays the
+	 * command path, but the ACM console + kmsg logger (forked
+	 * in main) remain an independent capture path if adbd
+	 * wedges under host load during modem boot.
+	 */
+	if (chdir(GADGET) == 0) {
 		if (symlink("functions/acm.gs0", "configs/c.1/acm.gs0") &&
 		    errno != EEXIST)
 			klog("gkiw: symlink acm.gs0: %s\n",
@@ -1879,6 +1884,71 @@ static void watchdog_daemon(void)
 		if (now - last <= 5 || now - boot < 60)
 			ap_wdt_pet();
 		sleep(1);
+	}
+}
+
+/*
+ * Passive kernel-log stream to the ACM gadget.  adbd remains
+ * the command path; this is only an independent black-box
+ * capture for boots where adbd wedges under host load (its
+ * output is also what the tty fallback harness reads).
+ *
+ * Polls klogctl(READ_ALL) and forwards the new suffix.  A
+ * /proc/kmsg stream reader proved unreliable here (it went
+ * silent at modem trigger time); the ring only wraps after
+ * ~1 MB, and a wrap between polls just re-sends the buffer.
+ * Nonblocking writes retry briefly, then drop, when no host
+ * reader is attached instead of stalling the logger.
+ */
+static void kmsg_logger(void)
+{
+	static char buf[1 << 20];
+	int out;
+	size_t sent = 0;
+
+	signal(SIGHUP, SIG_IGN);
+	signal(SIGPIPE, SIG_IGN);
+
+	out = open("/dev/ttyGS0", O_WRONLY | O_NONBLOCK);
+	if (out < 0)
+		_exit(1);
+	for (;;) {
+		int n = klogctl(3 /* SYSLOG_ACTION_READ_ALL */, buf,
+				sizeof(buf));
+		size_t have;
+
+		if (n < 0) {
+			usleep(200000);
+			continue;
+		}
+		/* n < sent means the ring wrapped: resend all. */
+		have = (size_t)n >= sent ? sent : 0;
+		{
+			int tries = 0;
+
+			while ((size_t)n > have) {
+				ssize_t w = write(out, buf + have,
+						  (size_t)n - have);
+
+				if (w > 0) {
+					have += (size_t)w;
+					continue;
+				}
+				if (errno != EAGAIN && errno != EINTR) {
+					close(out);
+					out = open("/dev/ttyGS0",
+						   O_WRONLY | O_NONBLOCK);
+					if (out < 0)
+						break;
+					continue;
+				}
+				if (++tries > 20) /* ~200 ms, drop */
+					break;
+				usleep(10000);
+			}
+		}
+		sent = (size_t)n;
+		usleep(200000);
 	}
 }
 
@@ -1968,6 +2038,12 @@ int main(int argc, char **argv)
 	mount("/dev/mmcblk0p15", "/protect_f", "ext4", MS_RDONLY, NULL);
 	mount("/dev/mmcblk0p16", "/protect_s", "ext4", MS_RDONLY, NULL);
 	mkdir("/tmp", 0755);
+	/* CCCI FS mirror roots (per MD drive letter). */
+	mkdir("/tmp/Z", 0755);
+	mkdir("/tmp/X", 0755);
+	mkdir("/tmp/Y", 0755);
+	mkdir("/tmp/W", 0755);
+	mkdir("/tmp/V", 0755);
 	mkdir("/tmp/NVRAM", 0755);
 	mkdir("/tmp/NVRAM/NVD_DATA", 0755);
 	mkdir("/tmp/NVRAM/NVD_IMEI", 0755);
@@ -1986,40 +2062,59 @@ int main(int argc, char **argv)
 	setup_gadget();
 	install_applets();
 
-	if (adbd_started) {
-		if (fork() == 0) {
-			watchdog_daemon();
-			_exit(0);
-		}
-		/* adbd is the console now; PID 1 just supervises. */
-		for (;;)
-			sleep(3600);
-	}
-
-	/* ACM fallback console: wait for its tty to appear. */
+	/* ACM console tty (linked alongside adbd; see setup_gadget):
+	 * wait briefly for it to appear.  Absence is not fatal when
+	 * adbd is up (adb-only mode), only without any transport.
+	 */
 	for (i = 0; i < 50; i++) {
 		tty = open("/dev/ttyGS0", O_RDWR | O_NONBLOCK);
 		if (tty >= 0)
 			break;
 		usleep(100000);
 	}
-	if (tty < 0) {
+	if (tty < 0 && !adbd_started) {
 		klog("gkiw: no /dev/ttyGS0 (%d)\n", errno);
 		for (;;)
 			sleep(3600);
 	}
-
-	{
+	if (tty >= 0) {
 		struct termios tio;
 
 		if (!tcgetattr(tty, &tio)) {
 			cfmakeraw(&tio);
 			tcsetattr(tty, TCSANOW, &tio);
 		}
+		report();
+		tty_puts("gkiw> ");
 	}
 
-	report();
-	tty_puts("gkiw> ");
+	if (adbd_started) {
+		if (fork() == 0) {
+			watchdog_daemon();
+			_exit(0);
+		}
+		if (tty >= 0 && fork() == 0) {
+			console_loop();
+			_exit(0);
+		}
+		if (tty >= 0 && fork() == 0) {
+			kmsg_logger();
+			_exit(0);
+		}
+		/* adbd is the command console; PID 1 supervises the
+		 * watchdog, ACM console and kmsg logger children.
+		 */
+		for (;;)
+			sleep(3600);
+	}
+
+	/* ACM-only fallback: PID 1 runs the console (and the
+	 * passive kmsg logger alongside it).
+	 */
+	if (tty >= 0 && fork() == 0) {
+		kmsg_logger();
+		_exit(0);
+	}
 	console_loop();
 	return 0;
 }

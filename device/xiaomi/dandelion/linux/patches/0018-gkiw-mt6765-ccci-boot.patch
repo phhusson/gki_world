@@ -1,9 +1,34 @@
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+index d7293977f..6fd69c653 100644
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -90,3 +90,11 @@ config MTK_SOCINFO
+ 	  manufacturer name, marketing name and soc name.
+ 
+ endmenu
++
++config MTK_MT6765_CCCI
++	tristate "MediaTek MT6765 CCCI boot support"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	help
++	  Minimal CCCI boot scaffolding for the MT6765 integrated modem:
++	  powers MD1, publishes the CCIF handshake, loads the firmware and
++	  services the CCIF interrupt for the HS1/HS2 handshake.
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index 0665573e3..325c4a54b 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -9,3 +9,4 @@ obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
+ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
+ obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
++obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..388b99688
+index 000000000..ae74d8195
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,2519 @@
+@@ -0,0 +1,3506 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -19,6 +44,7 @@ index 000000000..388b99688
 +#include <linux/device.h>
 +#include <linux/fs.h>
 +#include <linux/file.h>
++#include <linux/ktime.h>
 +#include <linux/namei.h>
 +#include <linux/io.h>
 +#include <linux/interrupt.h>
@@ -178,6 +204,7 @@ index 000000000..388b99688
 +	int irq;
 +	unsigned int irq_count;
 +	bool booted;
++	bool ee_seen;
 +};
 +
 +/*
@@ -985,6 +1012,13 @@ index 000000000..388b99688
 +#define CCCI_PKG_HDR_MAGIC	0xaabbaabbu
 +#define CCCI_PKG_FTR_MAGIC	0xccddeeFFu
 +
++/* Set once the MD's DTSI_QUERY RPC has been answered or its
++ * first FS READ (INFO_FILE) has been served (used to gate
++ * pre-HS2 IPC time-sync sends: earlier sends wedge ring 1).
++ */
++static bool ccci_dtsi_done;
++static bool ccci_time_gate;
++
 +static void ccci_rb_read(struct mtk_ccci *c, u32 buf, u32 rb_len, u32 pos,
 +			 void *dst, u32 len)
 +{
@@ -1135,6 +1169,8 @@ index 000000000..388b99688
 +	const u8 *pdatas[6];
 +	u32 rvals[2];
 +	u32 rpara;
++	u32 dtsi_value = 0;
++	bool dtsi_hit = false;
 +	char name[64];
 +
 +	if (!rxlen)
@@ -1167,6 +1203,12 @@ index 000000000..388b99688
 +		 op_id, para_num, get_unaligned_le32(pkt + 8),
 +		 get_unaligned_le32(pkt + 0), get_unaligned_le32(pkt + 4),
 +		 get_unaligned_le32(pkt + 12));
++	if ((get_unaligned_le32(pkt + 8) & 0x7fffffffu) == 34) {
++		/* CCCI_IPC_RX packet from MD: consume, no RPC reply. */
++		dev_info(c->dev, "ring1 IPC packet msg=%#x (consumed)\n",
++			 op_id);
++		return;
++	}
 +	if (para_num > 6)
 +		para_num = 6;
 +	off = 24;
@@ -1227,6 +1269,39 @@ index 000000000..388b99688
 +					 get_unaligned_le32(pdatas[0] + 421) : 0);
 +		}
 +		rpara = 2;	/* [status, output struct] */
++	} else if (op_id == 0x400e) {
++		/* IPC_RPC_DTSI_QUERY_OP: input {u8 req, u8 index,
++		 * char name[64]}; reply para2 [0, output{u32 ret,
++		 * char str[64]}] with output prefilled 0x0F (vendor
++		 * get_md_dtsi_val: node "mediatek,md_attr_node",
++		 * req==1 reads a u32 property by name).
++		 */
++		char qname[65];
++		u8 req = 0;
++		int rret = -1;
++
++		qname[0] = '\0';
++		if (para_num >= 1 && plens[0] >= 66) {
++			struct device_node *node;
++
++			req = pdatas[0][0];
++			memcpy(qname, pdatas[0] + 2, 64);
++			qname[64] = '\0';
++			node = of_find_compatible_node(NULL, NULL,
++						"mediatek,md_attr_node");
++			if (node) {
++				if (req == 1)
++					rret = of_property_read_u32(node,
++								    qname,
++								    &dtsi_value);
++				of_node_put(node);
++			}
++		}
++		dtsi_hit = !rret;
++		ccci_dtsi_done = true;
++		dev_info(c->dev, "RPC DTSI_QUERY req=%u name=%s ret=%d val=%u\n",
++			 req, qname, rret, dtsi_value);
++		rpara = 2;
 +	} else {
 +		dev_info(c->dev, "ring1 RPC op %#x not implemented, FS_NO_OP\n",
 +			 op_id);
@@ -1277,6 +1352,17 @@ index 000000000..388b99688
 +		put_unaligned_le32(adcnum, reply + 36 + outlen - 8);
 +		put_unaligned_le32(0, reply + 36 + outlen - 4);
 +		off = 36 + outlen;
++	} else if (op_id == 0x400e) {
++		/* para2: [status=0, 68B output (0x0F fill, retValue
++		 * set on a successful property read)].
++		 */
++		put_unaligned_le32(4, reply + 24);
++		put_unaligned_le32(0, reply + 28);
++		put_unaligned_le32(68, reply + 32);
++		memset(reply + 36, 0x0f, 68);
++		if (dtsi_hit)
++			put_unaligned_le32(dtsi_value, reply + 36);
++		off = 36 + 68;
 +	} else {
 +		off = 24;
 +		for (i = 0; i < rpara; i++) {
@@ -1302,20 +1388,12 @@ index 000000000..388b99688
 +	struct file *filp;
 +	loff_t pos;
 +	bool used;
++	char rel[256];
++	char drive;
 +};
 +
 +#define CCCI_FS_MAX_HANDLES	64
 +static struct ccci_fs_handle ccci_fs_handles[CCCI_FS_MAX_HANDLES];
-+
-+static const char *const ccci_fs_bases[] = {
-+	"/nvdata/md/",
-+	"/nvdata/md_cmn/",
-+	"/nvdata/",
-+	"/protect_f/md/",
-+	"/protect_s/md/",
-+	"/protect_f/",
-+	"/protect_s/",
-+};
 +
 +static int ccci_fs_mkdir_one(const char *path)
 +{
@@ -1348,23 +1426,30 @@ index 000000000..388b99688
 +		return ret;
 +	}
 +	q = QSTR_LEN(name + 1, strlen(name + 1));
++	/* lookup_one() and vfs_mkdir() require the parent inode locked. */
++	inode_lock(parent.dentry->d_inode);
 +	dentry = lookup_one(mnt_idmap(parent.mnt), &q, parent.dentry);
 +	if (IS_ERR(dentry)) {
 +		pr_info("fs_mkdir_one lookup %s ret=%ld\n", path,
 +			PTR_ERR(dentry));
++		inode_unlock(parent.dentry->d_inode);
 +		path_put(&parent);
 +		return PTR_ERR(dentry);
 +	}
 +	newd = vfs_mkdir(mnt_idmap(parent.mnt), parent.dentry->d_inode,
 +			 dentry, 0755);
-+	dput(dentry);
++	inode_unlock(parent.dentry->d_inode);
++	/* vfs_mkdir consumes the input dentry on error (and when it
++	 * returns an alternate on success); dput only the result.
++	 */
++	if (!IS_ERR(newd))
++		dput(newd);
 +	path_put(&parent);
 +	if (IS_ERR(newd)) {
 +		pr_info("fs_mkdir_one mkdir %s ret=%ld\n", path,
 +			PTR_ERR(newd));
 +		return PTR_ERR(newd) == -EEXIST ? 0 : PTR_ERR(newd);
 +	}
-+	dput(newd);
 +	return 0;
 +}
 +
@@ -1384,11 +1469,38 @@ index 000000000..388b99688
 +	ccci_fs_mkdir_one(buf);
 +}
 +
-+/* Decode an MD UTF-16LE path to a relative ASCII path (no drive prefix). */
-+static int ccci_fs_path(const u8 *data, u32 len, char *out, u32 outsz)
++/* Drive roots in fsd drive-table order (Z,X,Y,W,V). */
++static const char *const ccci_fs_drive_roots[] = {
++	"/nvdata/md/",		/* Z: */
++	"/protect_f/md/",	/* X: */
++	"/protect_s/md/",	/* Y: */
++	"/vendor/firmware/",	/* W: */
++	"/nvdata/md_cmn/",	/* V: */
++};
++static const char ccci_fs_drive_letters[] = { 'Z', 'X', 'Y', 'W', 'V' };
++
++static int ccci_fs_drive_index(char letter)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(ccci_fs_drive_letters); i++)
++		if (ccci_fs_drive_letters[i] == letter)
++			return i;
++	return -1;
++}
++
++/*
++ * Decode an MD UTF-16LE path to a relative ASCII path (no drive
++ * prefix).  Returns length or -ENAMETOOLONG; *drive (if non-NULL)
++ * gets the drive letter or 0.
++ */
++static int ccci_fs_path(const u8 *data, u32 len, char *out, u32 outsz,
++			char *drive)
 +{
 +	u32 i, n = 0;
 +
++	if (drive)
++		*drive = 0;
 +	for (i = 0; i + 1 < len; i += 2) {
 +		u16 wc = get_unaligned_le16(data + i);
 +
@@ -1400,6 +1512,8 @@ index 000000000..388b99688
 +	}
 +	out[n] = '\0';
 +	if (n > 2 && out[1] == ':') {	/* strip drive "Z:" */
++		if (drive)
++			*drive = out[0];
 +		memmove(out, out + 2, n - 1);
 +		n -= 2;
 +		out[n] = '\0';
@@ -1408,7 +1522,7 @@ index 000000000..388b99688
 +		if (out[i] == '\\')
 +			out[i] = '/';
 +	}
-+	if (n && out[0] == '/') {
++	while (n && out[0] == '/') {
 +		memmove(out, out + 1, n);
 +		n--;
 +	}
@@ -1444,24 +1558,242 @@ index 000000000..388b99688
 +	return r < 0 ? r : 0;
 +}
 +
-+static void ccci_fs_mirror_path(const char *rel, char *out, u32 outsz)
++static void ccci_fs_mirror_path(const char *rel, char drive, char *out,
++				u32 outsz)
 +{
 +	const char *slash = strrchr(rel, '/');
 +	char dir[512];
++	char prefix[16];
 +
-+	if (strscpy(out, "/tmp/", outsz) < 0)
++	snprintf(prefix, sizeof(prefix), "/tmp/%c/",
++		 drive ? drive : 'Z');
++	if (strscpy(out, prefix, outsz) < 0)
 +		return;
 +	if (slash) {
 +		size_t dn = slash - rel;
++		size_t plen = strlen(prefix);
 +
-+		if (sizeof(dir) < dn + 6)
++		if (sizeof(dir) < dn + plen + 1)
 +			return;
-+		memcpy(dir, "/tmp/", 5);
-+		memcpy(dir + 5, rel, dn);
-+		dir[5 + dn] = '\0';
++		memcpy(dir, prefix, plen);
++		memcpy(dir + plen, rel, dn);
++		dir[plen + dn] = '\0';
++		ccci_fs_mkdir_p(dir);
++	} else {
++		/* Root-level file: the per-drive mirror dir itself
++		 * is the parent and must exist.
++		 */
++		size_t plen = strlen(prefix);
++
++		if (plen && prefix[plen - 1] == '/')
++			plen--;
++		if (plen >= sizeof(dir))
++			return;
++		memcpy(dir, prefix, plen);
++		dir[plen] = '\0';
 +		ccci_fs_mkdir_p(dir);
 +	}
 +	strlcat(out, rel, outsz);
++}
++
++/* Ordered candidate roots for a drive: its own root first. */
++static int ccci_fs_candidates(int drive_idx, const char *cands[],
++			      int max)
++{
++	int n = 0, i;
++
++	if (drive_idx >= 0 && n < max)
++		cands[n++] = ccci_fs_drive_roots[drive_idx];
++	for (i = 0; i < ARRAY_SIZE(ccci_fs_drive_roots) && n < max; i++) {
++		if (i == drive_idx)
++			continue;
++		cands[n++] = ccci_fs_drive_roots[i];
++	}
++	if (n < max)
++		cands[n++] = "/nvdata/md_cmn/";
++	if (n < max)
++		cands[n++] = "/nvdata/";
++	if (n < max)
++		cands[n++] = "/protect_f/";
++	if (n < max)
++		cands[n++] = "/protect_s/";
++	return n;
++}
++
++/* Existence cache: the MD walks a manifest of thousands of files;
++ * a multi-root kern_path scan per file (each ext4 negative lookup
++ * costs ms on eMMC) makes the restore phase take minutes.  Cache
++ * by (drive, rel) after the first check. */
++#define CCCI_FS_EXISTS_CACHE_N	1024
++static struct {
++	u32 hash;
++	char drive;
++	bool exists;
++	char rel[160];
++} ccci_fs_exists_cache[CCCI_FS_EXISTS_CACHE_N];
++static int ccci_fs_exists_next;
++
++static u32 ccci_fs_hash(const char *s, char drive)
++{
++	u32 h = 2166136261u ^ (u8)drive;
++
++	while (*s) {
++		h ^= (u8)*s++;
++		h *= 16777619u;
++	}
++	return h;
++}
++
++/* Shadow-delete set: backing partitions are read-only, so a
++ * DELETE of a backing file is recorded here and treated as
++ * gone by exists/open for the rest of this boot.
++ */
++#define CCCI_FS_DELETED_N	32
++static struct {
++	char drive;
++	char rel[200];
++} ccci_fs_deleted[CCCI_FS_DELETED_N];
++static int ccci_fs_deleted_next;
++
++static bool ccci_fs_is_deleted(const char *rel, char drive)
++{
++	int i;
++
++	for (i = 0; i < CCCI_FS_DELETED_N; i++) {
++		const char *d = ccci_fs_deleted[i].rel;
++		size_t n;
++
++		if (!d[0] || drive != ccci_fs_deleted[i].drive)
++			continue;
++		if (!strcmp(d, rel))
++			return true;
++		/* Recursive delete: everything under a deleted
++		 * directory is gone too.
++		 */
++		n = strlen(d);
++		if (rel[n] == '/' && !strncmp(rel, d, n))
++			return true;
++	}
++	return false;
++}
++
++static void ccci_fs_mark_deleted(const char *rel, char drive)
++{
++	int slot = ccci_fs_deleted_next;
++	int i;
++
++	ccci_fs_deleted_next = (slot + 1) % CCCI_FS_DELETED_N;
++	ccci_fs_deleted[slot].drive = drive;
++	strscpy(ccci_fs_deleted[slot].rel, rel,
++		sizeof(ccci_fs_deleted[slot].rel));
++	/* Invalidate cached existence for this path. */
++	for (i = 0; i < CCCI_FS_EXISTS_CACHE_N; i++)
++		if (ccci_fs_exists_cache[i].drive == drive &&
++		    !strcmp(ccci_fs_exists_cache[i].rel, rel))
++			ccci_fs_exists_cache[i].exists = false;
++}
++
++static int ccci_fs_unlink_mirror(const char *rel, char drive)
++{
++	char mirror[512], parentpath[512];
++	struct path parent, kp;
++	struct dentry *dentry;
++	struct inode *delegate = NULL;
++	const char *name;
++	size_t n;
++	int ret;
++
++	snprintf(mirror, sizeof(mirror), "/tmp/%c/%s", drive ? drive : 'Z',
++		 rel);
++	ret = kern_path(mirror, 0, &kp);
++	if (ret)
++		return ret;
++	path_put(&kp);
++	name = strrchr(mirror, '/');
++	if (!name || !name[1])
++		return -EINVAL;
++	n = name - mirror;
++	if (n >= sizeof(parentpath))
++		return -ENAMETOOLONG;
++	memcpy(parentpath, mirror, n);
++	parentpath[n] = '\0';
++	ret = kern_path(parentpath, 0, &parent);
++	if (ret)
++		return ret;
++	{
++		struct qstr q = QSTR_LEN(name + 1, strlen(name + 1));
++
++		inode_lock(parent.dentry->d_inode);
++		dentry = lookup_one(mnt_idmap(parent.mnt), &q,
++				    parent.dentry);
++		if (!IS_ERR(dentry)) {
++			ret = vfs_unlink(mnt_idmap(parent.mnt),
++					 parent.dentry->d_inode, dentry,
++					 &delegate);
++			dput(dentry);
++		} else {
++			ret = PTR_ERR(dentry);
++		}
++		inode_unlock(parent.dentry->d_inode);
++	}
++	path_put(&parent);
++	return ret;
++}
++
++static bool ccci_fs_exists(const char *rel, char drive)
++{
++	struct path kp;
++	char full[512];
++	u32 h;
++	int slot, drive_idx;
++
++	if (strlen(rel) >= sizeof(ccci_fs_exists_cache[0].rel))
++		return false;
++	if (ccci_fs_is_deleted(rel, drive))
++		return false;
++	h = ccci_fs_hash(rel, drive);
++	for (slot = 0; slot < CCCI_FS_EXISTS_CACHE_N; slot++) {
++		if (ccci_fs_exists_cache[slot].hash == h &&
++		    ccci_fs_exists_cache[slot].drive == drive &&
++		    !strcmp(ccci_fs_exists_cache[slot].rel, rel))
++			return ccci_fs_exists_cache[slot].exists;
++	}
++
++	/* Cheap check only: the drive's own root, then the mirror
++	 * (files the MD generated this boot live there; no mkdir
++	 * side effects on this hot path). */
++	drive_idx = ccci_fs_drive_index(drive);
++	if (drive_idx >= 0 &&
++	    snprintf(full, sizeof(full), "%s%s",
++		     ccci_fs_drive_roots[drive_idx], rel) <
++		(int)sizeof(full) &&
++	    kern_path(full, 0, &kp) == 0) {
++		path_put(&kp);
++		goto hit;
++	}
++	snprintf(full, sizeof(full), "/tmp/%c/%s", drive ? drive : 'Z',
++		 rel);
++	if (kern_path(full, 0, &kp) == 0) {
++		path_put(&kp);
++		goto hit;
++	}
++	slot = ccci_fs_exists_next;
++	ccci_fs_exists_next = (slot + 1) % CCCI_FS_EXISTS_CACHE_N;
++	ccci_fs_exists_cache[slot].hash = h;
++	ccci_fs_exists_cache[slot].drive = drive;
++	ccci_fs_exists_cache[slot].exists = false;
++	strscpy(ccci_fs_exists_cache[slot].rel, rel,
++		sizeof(ccci_fs_exists_cache[slot].rel));
++	return false;
++hit:
++	slot = ccci_fs_exists_next;
++	ccci_fs_exists_next = (slot + 1) % CCCI_FS_EXISTS_CACHE_N;
++	ccci_fs_exists_cache[slot].hash = h;
++	ccci_fs_exists_cache[slot].drive = drive;
++	ccci_fs_exists_cache[slot].exists = true;
++	strscpy(ccci_fs_exists_cache[slot].rel, rel,
++		sizeof(ccci_fs_exists_cache[slot].rel));
++	return true;
 +}
 +
 +/*
@@ -1470,11 +1802,24 @@ index 000000000..388b99688
 + * copied to the ramfs mirror when the partition is read-only; missing
 + * files are created in the mirror.
 + */
-+static int ccci_fs_open(const char *rel, u32 *handle_out)
++static void ccci_fs_clear_deleted(const char *rel, char drive)
++{
++	int i;
++
++	for (i = 0; i < CCCI_FS_DELETED_N; i++)
++		if (drive == ccci_fs_deleted[i].drive &&
++		    !strcmp(ccci_fs_deleted[i].rel, rel))
++			ccci_fs_deleted[i].rel[0] = '\0';
++}
++
++static int ccci_fs_open(const char *rel, char drive, u32 mode,
++			u32 *handle_out)
 +{
 +	struct file *f = ERR_PTR(-ENOENT);
++	const char *cands[12];
 +	char full[512], mirror[512];
-+	int slot = -1, i, ret;
++	bool deleted = ccci_fs_is_deleted(rel, drive);
++	int slot = -1, i, ret, nc;
 +
 +	for (i = 0; i < CCCI_FS_MAX_HANDLES; i++) {
 +		if (!ccci_fs_handles[i].used) {
@@ -1485,16 +1830,57 @@ index 000000000..388b99688
 +	if (slot < 0)
 +		return -19;
 +
-+	for (i = 0; i < ARRAY_SIZE(ccci_fs_bases); i++) {
++	nc = ccci_fs_candidates(ccci_fs_drive_index(drive), cands,
++				ARRAY_SIZE(cands));
++	for (i = 0; i < nc; i++) {
 +		if (snprintf(full, sizeof(full), "%s%s",
-+			     ccci_fs_bases[i], rel) >= (int)sizeof(full))
++			     cands[i], rel) >= (int)sizeof(full))
 +			continue;
++		/* Mirror first if a previous open created it there. */
++		ccci_fs_mirror_path(rel, drive, mirror, sizeof(mirror));
++		{
++			struct path kp;
++
++			if (kern_path(mirror, 0, &kp) == 0) {
++				bool isdir = S_ISDIR(kp.dentry->d_inode->i_mode);
++
++				path_put(&kp);
++				/* Recreated after a delete: live again. */
++				ccci_fs_clear_deleted(rel, drive);
++				deleted = false;
++				/* The MD opens directories read-only
++				 * (e.g. "Z:\NVRAM"); hand back a dir
++				 * handle instead of failing/creating a file.
++				 */
++				f = filp_open(mirror, isdir ? O_RDONLY : O_RDWR, 0);
++				if (!IS_ERR(f))
++					break;
++			}
++		}
++		if (deleted)
++			continue;	/* backing copy shadow-deleted */
++		{
++			struct path kp;
++
++			if (kern_path(full, 0, &kp) == 0) {
++				bool isdir = S_ISDIR(kp.dentry->d_inode->i_mode);
++
++				path_put(&kp);
++				if (isdir) {
++					/* Directory open (read-only handle). */
++					f = filp_open(full, O_RDONLY, 0);
++					if (!IS_ERR(f))
++						break;
++					f = ERR_PTR(-ENOENT);
++					continue;
++				}
++			}
++		}
 +		f = filp_open(full, O_RDWR, 0);
 +		if (!IS_ERR(f))
 +			break;
 +		ret = PTR_ERR(f);
 +		if (ret == -EROFS || ret == -EACCES) {
-+			ccci_fs_mirror_path(rel, mirror, sizeof(mirror));
 +			ret = ccci_fs_copy_to_mirror(full, mirror);
 +			if (!ret) {
 +				f = filp_open(mirror, O_RDWR, 0);
@@ -1505,17 +1891,37 @@ index 000000000..388b99688
 +		f = ERR_PTR(-ENOENT);
 +	}
 +	if (IS_ERR(f)) {
-+		ccci_fs_mirror_path(rel, mirror, sizeof(mirror));
-+		f = filp_open(mirror, O_RDWR | O_CREAT, 0644);
++		ccci_fs_mirror_path(rel, drive, mirror, sizeof(mirror));
++		/* Read-only opens (stock flag decode: bit16 clear,
++		 * bit8 set) of a deleted/not-yet-backed directory
++		 * recreate it empty in the mirror.
++		 */
++		if (deleted && !(mode & 0x10000u) && (mode & 0x100u)) {
++			ccci_fs_mkdir_p(mirror);
++			f = filp_open(mirror, O_RDONLY, 0);
++			if (!IS_ERR(f))
++				ccci_fs_clear_deleted(rel, drive);
++		}
++		if (IS_ERR(f))
++			f = filp_open(mirror, O_RDWR | O_CREAT, 0644);
 +		if (IS_ERR(f)) {
 +			pr_info("fs_open mirror %s ret=%ld\n", mirror,
 +				PTR_ERR(f));
 +			return -19;
 +		}
++		ccci_fs_clear_deleted(rel, drive);
 +	}
++	/* FS open mode bit 0x20000 = truncate (stock fsd maps it to
++	 * O_TRUNC|O_CREAT|O_RDWR; see flags decode in the handler).
++	 */
++	if (mode & 0x20000u)
++		vfs_truncate(&f->f_path, 0);
 +	ccci_fs_handles[slot].filp = f;
 +	ccci_fs_handles[slot].pos = 0;
 +	ccci_fs_handles[slot].used = true;
++	strscpy(ccci_fs_handles[slot].rel, rel,
++		sizeof(ccci_fs_handles[slot].rel));
++	ccci_fs_handles[slot].drive = drive;
 +	*handle_out = slot + 1;
 +	return 0;
 +}
@@ -1527,6 +1933,221 @@ index 000000000..388b99688
 +	if (!ccci_fs_handles[handle - 1].used)
 +		return NULL;
 +	return &ccci_fs_handles[handle - 1];
++}
++
++/* Recursive folder statistics for FS GetFolderSize (0x1022). */
++struct ccci_fs_stats {
++	u64 size;
++	u32 nfiles;
++	u32 ndirs;
++};
++
++static void ccci_fs_stats_tree(const char *pathstr,
++			       struct ccci_fs_stats *st, int depth);
++
++struct ccci_fs_walk {
++	struct dir_context ctx;
++	struct ccci_fs_stats *st;
++	char path[512];
++	int depth;
++};
++
++static bool ccci_fs_walk_actor(struct dir_context *ctx, const char *name,
++			       int namlen, loff_t off, u64 ino, unsigned type)
++{
++	struct ccci_fs_walk *w = container_of(ctx, struct ccci_fs_walk, ctx);
++	char child[512];
++	size_t pl;
++
++	if ((namlen == 1 && name[0] == '.') ||
++	    (namlen == 2 && name[0] == '.' && name[1] == '.'))
++		return false;
++	pl = strlen(w->path);
++	if (pl + 1 + (size_t)namlen >= sizeof(child))
++		return false;
++	memcpy(child, w->path, pl);
++	child[pl] = '/';
++	memcpy(child + pl + 1, name, namlen);
++	child[pl + 1 + namlen] = '\0';
++	ccci_fs_stats_tree(child, w->st, w->depth + 1);
++	return false;
++}
++
++static void ccci_fs_stats_tree(const char *pathstr,
++			       struct ccci_fs_stats *st, int depth)
++{
++	struct path kp;
++	struct inode *inode;
++
++	if (kern_path(pathstr, 0, &kp))
++		return;
++	inode = kp.dentry->d_inode;
++	if (S_ISREG(inode->i_mode)) {
++		st->size += i_size_read(inode);
++		st->nfiles++;
++	} else if (S_ISDIR(inode->i_mode) && depth < 4) {
++		struct ccci_fs_walk w;
++		struct file *f;
++
++		st->ndirs++;
++		memset(&w, 0, sizeof(w));
++		w.ctx.actor = ccci_fs_walk_actor;
++		w.st = st;
++		w.depth = depth;
++		strscpy(w.path, pathstr);
++		f = filp_open(pathstr, O_RDONLY | O_DIRECTORY, 0);
++		if (!IS_ERR(f)) {
++			iterate_dir(f, &w.ctx);
++			filp_close(f, NULL);
++		}
++	}
++	path_put(&kp);
++}
++
++static int ccci_fs_folder_stats(const char *rel, char drive,
++				struct ccci_fs_stats *st)
++{
++	char full[512];
++	struct path kp;
++	int idx = ccci_fs_drive_index(drive);
++
++	memset(st, 0, sizeof(*st));
++	if (ccci_fs_is_deleted(rel, drive))
++		return -ENOENT;
++	snprintf(full, sizeof(full), "/tmp/%c/%s", drive ? drive : 'Z',
++		 rel);
++	if (kern_path(full, 0, &kp) == 0) {
++		bool isdir = S_ISDIR(kp.dentry->d_inode->i_mode);
++
++		path_put(&kp);
++		if (!isdir)
++			return -2;	/* stock: not a folder */
++		ccci_fs_stats_tree(full, st, 0);
++		return 0;
++	}
++	if (idx >= 0) {
++		snprintf(full, sizeof(full), "%s%s",
++			 ccci_fs_drive_roots[idx], rel);
++		if (kern_path(full, 0, &kp) == 0) {
++			bool isdir = S_ISDIR(kp.dentry->d_inode->i_mode);
++
++			path_put(&kp);
++			if (!isdir)
++				return -2;	/* stock: not a folder */
++			ccci_fs_stats_tree(full, st, 0);
++			return 0;
++		}
++	}
++	return -ENOENT;
++}
++
++/* Fragment reassembly state (reset on MD power-cycle retry). */
++static u8 ccci_agg[32768];
++static u32 ccci_agg_len;
++static bool ccci_agg_active;
++
++/*
++ * FS op accounting for the post-HS2 diagnostic dump: per-packet
++ * printk throttles the boot (thousands of ops over a 921600-baud
++ * UART), so keep counters + last-op details and print them once.
++ */
++static u32 ccci_fs_op_counts[0x40];
++static u32 ccci_fs_open_total;
++static char ccci_fs_last_open[256];
++static int ccci_fs_last_open_ret;
++static u32 ccci_fs_last_open_handle;
++static u32 ccci_fs_last_open_mode;
++static u32 ccci_fs_seek_handle, ccci_fs_seek_off, ccci_fs_seek_whence;
++static loff_t ccci_fs_seek_newpos;
++static u32 ccci_fs_getsize_handle, ccci_fs_getsize_size;
++static int ccci_fs_getsize_ret;
++static u32 ccci_fs_write_handle, ccci_fs_write_len;
++static ssize_t ccci_fs_write_ret;
++static u32 ccci_fs_read_handle, ccci_fs_read_want;
++static ssize_t ccci_fs_read_ret;
++static u32 ccci_fs_close_handle;
++static int ccci_fs_close_ret;
++static char ccci_fs_last10_path[256];
++static char ccci_fs_deletes[8][160];
++static u32 ccci_fs_delete_idx;
++static char ccci_fs_restores[8][160];
++static u32 ccci_fs_restore_idx;
++static u32 ccci_fs_restore_hit, ccci_fs_restore_miss;
++/* Last FS ops (op, handle/para0) and last opens, for the summary. */
++static struct {
++	u32 op, p0;
++} ccci_fs_last_ops[16];
++static u32 ccci_fs_last_op_idx;
++static char ccci_fs_last_opens[12][160];
++static u32 ccci_fs_last_open_idx;
++
++static void ccci_fs_dump_summary(struct mtk_ccci *c)
++{
++	int i;
++
++	dev_info(c->dev, "FS summary opens=%u last_open=\"%s\" ret=%d handle=%u mode=%#x\n",
++		 ccci_fs_open_total, ccci_fs_last_open,
++		 ccci_fs_last_open_ret, ccci_fs_last_open_handle,
++		 ccci_fs_last_open_mode);
++	dev_info(c->dev,
++		 "FS last seek h=%u off=%d wh=%u new=%lld getsize h=%u sz=%u ret=%d\n",
++		 ccci_fs_seek_handle, (s32)ccci_fs_seek_off,
++		 ccci_fs_seek_whence, (long long)ccci_fs_seek_newpos,
++		 ccci_fs_getsize_handle, ccci_fs_getsize_size,
++		 ccci_fs_getsize_ret);
++	dev_info(c->dev,
++		 "FS last write h=%u len=%u ret=%zd read h=%u want=%u ret=%zd close h=%u ret=%d\n",
++		 ccci_fs_write_handle, ccci_fs_write_len, ccci_fs_write_ret,
++		 ccci_fs_read_handle, ccci_fs_read_want, ccci_fs_read_ret,
++		 ccci_fs_close_handle, ccci_fs_close_ret);
++	dev_info(c->dev, "FS op counts:");
++	for (i = 0; i < (int)ARRAY_SIZE(ccci_fs_op_counts); i++)
++		if (ccci_fs_op_counts[i])
++			pr_cont(" %#x=%u", 0x1000 + i, ccci_fs_op_counts[i]);
++	pr_cont("\n");
++	dev_info(c->dev, "FS last1010=\"%s\" restores hit=%u miss=%u\n",
++		 ccci_fs_last10_path, ccci_fs_restore_hit,
++		 ccci_fs_restore_miss);
++	{
++		u32 start = ccci_fs_restore_idx > 8 ?
++			    ccci_fs_restore_idx - 8 : 0;
++		u32 idx;
++
++		for (idx = start; idx < ccci_fs_restore_idx; idx++)
++			dev_info(c->dev, "FS restore[%u]=\"%s\"\n", idx,
++				 ccci_fs_restores[idx & 7]);
++	}
++	{
++		u32 start = ccci_fs_delete_idx > 8 ?
++			    ccci_fs_delete_idx - 8 : 0;
++		u32 idx;
++
++		for (idx = start; idx < ccci_fs_delete_idx; idx++)
++			dev_info(c->dev, "FS delete[%u]=\"%s\"\n", idx,
++				 ccci_fs_deletes[idx & 7]);
++	}
++	{
++		u32 start = ccci_fs_last_open_idx >
++			    ARRAY_SIZE(ccci_fs_last_opens) ?
++			    ccci_fs_last_open_idx -
++			    ARRAY_SIZE(ccci_fs_last_opens) : 0;
++		u32 idx;
++
++		for (idx = start; idx < ccci_fs_last_open_idx; idx++)
++			dev_info(c->dev, "FS open[%u]=\"%s\"\n", idx,
++				 ccci_fs_last_opens[idx &
++				 (ARRAY_SIZE(ccci_fs_last_opens) - 1)]);
++	}
++	{
++		u32 start = ccci_fs_last_op_idx > 16 ?
++			    ccci_fs_last_op_idx - 16 : 0;
++		u32 idx;
++
++		for (idx = start; idx < ccci_fs_last_op_idx; idx++)
++			dev_info(c->dev, "FS op[%u]=%#x p0=%#x\n", idx,
++				 ccci_fs_last_ops[idx & 15].op,
++				 ccci_fs_last_ops[idx & 15].p0);
++	}
 +}
 +
 +/*
@@ -1554,6 +2175,7 @@ index 000000000..388b99688
 +	u32 plens[6];
 +	const u8 *pdatas[6];
 +	u32 total;
++	bool was_frag = false;
 +
 +	if (!rxlen)
 +		return;
@@ -1598,69 +2220,66 @@ index 000000000..388b99688
 +	 * fragment from +28.  Process only the reassembled packet.
 +	 */
 +	{
-+		static u8 agg[32768];
-+		static u32 agg_len;
-+		static bool agg_active;
 +		u32 d0 = get_unaligned_le32(pkt + 0);
 +
 +		if (d0 & 0x80000000u) {
-+			u32 from = agg_active ? 20 : 24;
++			u32 from = ccci_agg_active ? 20 : 24;
 +
-+			if (!agg_active) {
-+				agg_active = true;
-+				memcpy(agg, pkt, 24);
-+				agg_len = 24;
++			if (!ccci_agg_active) {
++				ccci_agg_active = true;
++				memcpy(ccci_agg, pkt, 24);
++				ccci_agg_len = 24;
 +			}
-+			if (agg_len + (data_len - from) < sizeof(agg)) {
-+				memcpy(agg + agg_len, pkt + from,
++			if (ccci_agg_len + (data_len - from) < sizeof(ccci_agg)) {
++				memcpy(ccci_agg + ccci_agg_len, pkt + from,
 +				       data_len - from);
-+				agg_len += data_len - from;
++				ccci_agg_len += data_len - from;
 +			} else {
-+				agg_active = false;
-+				agg_len = 0;
++				ccci_agg_active = false;
++				ccci_agg_len = 0;
 +			}
 +			return;
 +		}
-+		if (agg_active) {
-+			if (agg_len + (data_len - 28) < sizeof(agg)) {
-+				memcpy(agg + agg_len, pkt + 28,
++		if (ccci_agg_active) {
++			was_frag = true;
++			if (ccci_agg_len + (data_len - 28) < sizeof(ccci_agg)) {
++				memcpy(ccci_agg + ccci_agg_len, pkt + 28,
 +				       data_len - 28);
-+				agg_len += data_len - 28;
++				ccci_agg_len += data_len - 28;
 +			}
-+			memcpy(pkt, agg, agg_len);
-+			data_len = agg_len;
-+			agg_active = false;
-+			agg_len = 0;
++			memcpy(pkt, ccci_agg, ccci_agg_len);
++			data_len = ccci_agg_len;
++			ccci_agg_active = false;
++			ccci_agg_len = 0;
 +		}
 +	}
 +
 +	op_id = get_unaligned_le32(pkt + 16);
 +	para_num = get_unaligned_le32(pkt + 20);
-+	if (op_id == 0x1004 && data_len > 1000) {
-+		u32 j;
-+
-+		dev_info(c->dev, "ring4 bigwrite head:");
-+		for (j = 0; j + 4 <= data_len && j < 64; j += 4)
-+			pr_cont(" %08x", get_unaligned_le32(pkt + j));
-+		pr_cont("\n");
-+	}
-+	/* Log each op only on first sight: printk to the 921600-baud
-+	 * UART throttles the HS2 wait loop when the MD floods requests.
++	if (op_id >= 0x1000 && op_id < 0x1040)
++		ccci_fs_op_counts[op_id - 0x1000]++;
++	/* Log each op only when it changes (and params on first sight):
++	 * printk to the 921600-baud UART otherwise throttles the HS2
++	 * wait loop (thousands of FS packets) and starves adbd.
 +	 */
 +	{
 +		static u64 fs_seen;
++		static u32 last_op = 0xffffffffu;
 +		bool lg = false;
 +
-+		dev_info(c->dev, "ring4 FS op=%#x para=%u ch=%#x len=%u\n",
-+			 op_id, para_num,
-+			 get_unaligned_le32(pkt + 8), data_len);
++		if (op_id != last_op) {
++			last_op = op_id;
++			dev_info(c->dev, "ring4 FS op=%#x para=%u ch=%#x len=%u\n",
++				 op_id, para_num,
++				 get_unaligned_le32(pkt + 8), data_len);
++		}
 +		if (op_id >= 0x1000 && op_id < 0x1040 &&
 +		    !(fs_seen & (1ull << (op_id - 0x1000)))) {
 +			fs_seen |= 1ull << (op_id - 0x1000);
 +			lg = true;
 +		}
-+		if (op_id == 0x1001)
-+			lg = true;	/* log every OPEN path+mode */
++		if (op_id == 0x1001 && ccci_fs_open_total < 32)
++			lg = true;	/* log the first OPEN paths only */
 +		if (para_num > 6)
 +			para_num = 6;
 +		off = 24;
@@ -1700,6 +2319,12 @@ index 000000000..388b99688
 +		para_num = i;
 +	}
 +
++	ccci_fs_last_ops[ccci_fs_last_op_idx & 15].op = op_id;
++	ccci_fs_last_ops[ccci_fs_last_op_idx & 15].p0 =
++		(para_num >= 1 && plens[0] >= 4) ?
++		get_unaligned_le32(pdatas[0]) : 0;
++	ccci_fs_last_op_idx++;
++
 +	memset(reply, 0, sizeof(reply));
 +	put_unaligned_le32(get_unaligned_le32(pkt + 0) & ~0x80000000u,
 +			 reply + 0);
@@ -1712,16 +2337,36 @@ index 000000000..388b99688
 +	 */
 +	if (op_id == 0x1001) {
 +		/* OPEN(path, mode): para1 [handle]. */
-+		char rel[512];
++		char rel[512], drive = 0;
 +		u32 handle = 0;
++		u32 mode = 0;
 +		int ret = -19;
 +
++		if (para_num >= 2 && plens[1] >= 4)
++			mode = get_unaligned_le32(pdatas[1]);
++		ccci_fs_last_open_mode = mode;
 +		if (para_num >= 1 &&
 +		    ccci_fs_path(pdatas[0], plens[0], rel,
-+				 sizeof(rel)) >= 0)
-+			ret = ccci_fs_open(rel, &handle);
-+		dev_info(c->dev, "FS OPEN rel=\"%s\" ret=%d handle=%u\n",
-+			 para_num >= 1 ? rel : "", ret, handle);
++				 sizeof(rel), &drive) >= 0)
++			ret = ccci_fs_open(rel, drive, mode, &handle);
++		ccci_fs_open_total++;
++		strscpy(ccci_fs_last_open, para_num >= 1 ? rel : "",
++			sizeof(ccci_fs_last_open));
++		ccci_fs_last_open_ret = ret;
++		ccci_fs_last_open_handle = handle;
++		{
++			char *dst = ccci_fs_last_opens[
++				ccci_fs_last_open_idx &
++				(ARRAY_SIZE(ccci_fs_last_opens) - 1)];
++
++			snprintf(dst, sizeof(ccci_fs_last_opens[0]),
++				 "%c:%s", drive ? drive : '?',
++				 para_num >= 1 ? rel : "");
++			ccci_fs_last_open_idx++;
++		}
++		if (ccci_fs_open_total <= 32 || ret)
++			dev_info(c->dev, "FS OPEN rel=\"%s\" ret=%d handle=%u\n",
++				 para_num >= 1 ? rel : "", ret, handle);
 +		put_unaligned_le32(1, reply + 20);
 +		put_unaligned_le32(4, reply + 24);
 +		put_unaligned_le32(ret ? (u32)-19 : handle, reply + 28);
@@ -1731,14 +2376,17 @@ index 000000000..388b99688
 +		struct ccci_fs_handle *h = NULL;
 +		int ret = -19;
 +
-+		if (para_num >= 1 && plens[0] >= 4)
-+			h = ccci_fs_get(get_unaligned_le32(pdatas[0]));
++		if (para_num >= 1 && plens[0] >= 4) {
++			ccci_fs_close_handle = get_unaligned_le32(pdatas[0]);
++			h = ccci_fs_get(ccci_fs_close_handle);
++		}
 +		if (h) {
 +			filp_close(h->filp, NULL);
 +			h->filp = NULL;
 +			h->used = false;
 +			ret = 0;
 +		}
++		ccci_fs_close_ret = ret;
 +		put_unaligned_le32(1, reply + 20);
 +		put_unaligned_le32(4, reply + 24);
 +		put_unaligned_le32((u32)ret, reply + 28);
@@ -1750,11 +2398,21 @@ index 000000000..388b99688
 +
 +		if (para_num >= 3 && plens[0] >= 4 && plens[1] >= 4 &&
 +		    plens[2] >= 4) {
-+			h = ccci_fs_get(get_unaligned_le32(pdatas[0]));
-+			if (h)
++			ccci_fs_seek_handle = get_unaligned_le32(pdatas[0]);
++			ccci_fs_seek_off = get_unaligned_le32(pdatas[1]);
++			ccci_fs_seek_whence = get_unaligned_le32(pdatas[2]);
++			h = ccci_fs_get(ccci_fs_seek_handle);
++			if (h) {
 +				np = vfs_llseek(h->filp,
-+						(s32)get_unaligned_le32(pdatas[1]),
-+						get_unaligned_le32(pdatas[2]));
++						(s32)ccci_fs_seek_off,
++						ccci_fs_seek_whence);
++				/* Keep the handle position (used by
++				 * READ/WRITE) in sync with the seek.
++				 */
++				if (np >= 0)
++					h->pos = np;
++			}
++			ccci_fs_seek_newpos = np;
 +		}
 +		put_unaligned_le32(1, reply + 20);
 +		put_unaligned_le32(4, reply + 24);
@@ -1766,12 +2424,16 @@ index 000000000..388b99688
 +		u32 sz = 0;
 +		int ret = -19;
 +
-+		if (para_num >= 1 && plens[0] >= 4)
-+			h = ccci_fs_get(get_unaligned_le32(pdatas[0]));
++		if (para_num >= 1 && plens[0] >= 4) {
++			ccci_fs_getsize_handle = get_unaligned_le32(pdatas[0]);
++			h = ccci_fs_get(ccci_fs_getsize_handle);
++		}
 +		if (h) {
 +			sz = (u32)i_size_read(h->filp->f_path.dentry->d_inode);
 +			ret = 0;
 +		}
++		ccci_fs_getsize_size = sz;
++		ccci_fs_getsize_ret = ret;
 +		put_unaligned_le32(2, reply + 20);
 +		put_unaligned_le32(4, reply + 24);
 +		put_unaligned_le32((u32)ret, reply + 28);
@@ -1802,11 +2464,64 @@ index 000000000..388b99688
 +		struct ccci_fs_handle *h = NULL;
 +		ssize_t written = -19;
 +
-+		if (para_num >= 2 && plens[0] >= 4)
-+			h = ccci_fs_get(get_unaligned_le32(pdatas[0]));
-+		if (h)
++		if (para_num >= 2 && plens[0] >= 4) {
++			ccci_fs_write_handle = get_unaligned_le32(pdatas[0]);
++			h = ccci_fs_get(ccci_fs_write_handle);
++		}
++		ccci_fs_write_len = para_num > 1 ? plens[1] : 0;
++		if (h) {
++			loff_t wpos = h->pos;
++
 +			written = kernel_write(h->filp, pdatas[1], plens[1],
 +					       &h->pos);
++			/* Verify reassembly: for fragmented writes,
++			 * compare against the backing file bytes at
++			 * the same offset (MD backup writes reproduce
++			 * the stock content).  First few only.
++			 */
++			if (was_frag && written > 0) {
++				static int frag_checks;
++				int idx = ccci_fs_drive_index(h->drive);
++
++				if (idx >= 0 && frag_checks < 12) {
++					char full[512];
++					struct file *bf;
++					static u8 cmpbuf[8192];
++					loff_t bpos = wpos;
++					ssize_t bn;
++					int diff = -1;
++					u32 j;
++
++					frag_checks++;
++					snprintf(full, sizeof(full), "%s%s",
++						 ccci_fs_drive_roots[idx],
++						 h->rel);
++					bf = filp_open(full, O_RDONLY, 0);
++					if (!IS_ERR(bf)) {
++						bn = kernel_read(bf, cmpbuf,
++								 min_t(ssize_t,
++								       written,
++								       sizeof(cmpbuf)),
++								 &bpos);
++						filp_close(bf, NULL);
++						if (bn == written) {
++							for (j = 0; j < (u32)bn; j++)
++								if (cmpbuf[j] != pdatas[1][j]) {
++									diff = (int)j;
++									break;
++								}
++						} else {
++							diff = -2;
++						}
++						dev_info(c->dev,
++							 "FS fragwrite %s off=%lld len=%zd backing_cmp=%d\n",
++							 h->rel, (long long)wpos,
++							 written, diff);
++					}
++				}
++			}
++		}
++		ccci_fs_write_ret = written;
 +		if (written < 0 || plens[1] > 1000)
 +			dev_info(c->dev, "FS WRITE p0val=%u len=%u ret=%zd h=%p pos=%lld\n",
 +				 para_num >= 1 && plens[0] >= 4 ?
@@ -1827,12 +2542,18 @@ index 000000000..388b99688
 +
 +		if (para_num > 1 && plens[1] >= 4)
 +			want = get_unaligned_le32(pdatas[1]);
-+		if (want > 16000)
-+			want = 16000;
-+		if (para_num >= 1 && plens[0] >= 4)
-+			h = ccci_fs_get(get_unaligned_le32(pdatas[0]));
++		/* Cap under the HIF fragment MTU (see 0x1022). */
++		if (want > 3400)
++			want = 3400;
++		ccci_fs_read_want = want;
++		if (para_num >= 1 && plens[0] >= 4) {
++			ccci_fs_read_handle = get_unaligned_le32(pdatas[0]);
++			h = ccci_fs_get(ccci_fs_read_handle);
++		}
 +		if (h)
 +			got = kernel_read(h->filp, reply + 44, want, &h->pos);
++		ccci_fs_read_ret = got;
++		ccci_time_gate = true;
 +		put_unaligned_le32(3, reply + 20);
 +		put_unaligned_le32(4, reply + 24);
 +		put_unaligned_le32(got < 0 ? (u32)got : 0, reply + 28);
@@ -1841,22 +2562,185 @@ index 000000000..388b99688
 +		put_unaligned_le32(got < 0 ? 0 : (u32)got, reply + 40);
 +		total = 44 + (got < 0 ? 0 : (u32)got);
 +	} else if (op_id == 0x1022) {
-+		/* para4: [8B, 4B, 4B, 0B] (stat-like reply, zeroed). */
++		/* FS stream read (stock trace): request
++		 * [path, 40B blob {.. u32 offset@20 .. u32 maxlen@32}];
++		 * reply para4 [blob[0..8] echo (8B), total_size u32,
++		 * returned_len u32, data chunk].
++		 */
++		char rel[512], drive = 0;
++		u32 offset = 0, maxlen = 0xffffffu, size = 0, got = 0;
++		struct file *f = NULL;
++		int ret = -19;
++
++		if (para_num >= 1 &&
++		    ccci_fs_path(pdatas[0], plens[0], rel,
++				 sizeof(rel), &drive) >= 0) {
++			char full[512];
++			int idx = ccci_fs_drive_index(drive);
++
++			if (para_num >= 2 && plens[1] >= 36) {
++				offset = get_unaligned_le32(pdatas[1] + 20);
++				maxlen = get_unaligned_le32(pdatas[1] + 32);
++			}
++			snprintf(full, sizeof(full), "/tmp/%c/%s",
++				 drive ? drive : 'Z', rel);
++			f = filp_open(full, O_RDONLY, 0);
++			if (IS_ERR(f) && idx >= 0) {
++				snprintf(full, sizeof(full), "%s%s",
++					 ccci_fs_drive_roots[idx], rel);
++				f = filp_open(full, O_RDONLY, 0);
++			}
++			if (!IS_ERR(f) && f &&
++			    S_ISREG(f->f_path.dentry->d_inode->i_mode)) {
++				loff_t pos = offset;
++				ssize_t n;
++
++				size = (u32)i_size_read(f->f_path.dentry->d_inode);
++				if (offset < size) {
++					u32 want = size - offset;
++
++					if (want > maxlen)
++						want = maxlen;
++					/* Stay under the HIF fragment MTU
++					 * (3476 B): stock fragments larger
++					 * replies; we return partial chunks
++					 * and let the MD re-request.
++					 */
++					if (want > 3400)
++						want = 3400;
++					n = kernel_read(f, reply + 56, want,
++							&pos);
++					if (n > 0)
++						got = (u32)n;
++				}
++				ret = 0;
++			}
++			if (f && !IS_ERR(f))
++				filp_close(f, NULL);
++			dev_info(c->dev,
++				 "FS 1022 %c:%s ret=%d size=%u off=%u got=%u\n",
++				 drive ? drive : '?', rel, ret, size,
++				 offset, got);
++		}
 +		put_unaligned_le32(4, reply + 20);
 +		put_unaligned_le32(8, reply + 24);
++		if (para_num >= 2 && plens[1] >= 8) {
++			put_unaligned_le32(get_unaligned_le32(pdatas[1]),
++					   reply + 28);
++			put_unaligned_le32(get_unaligned_le32(pdatas[1] + 4),
++					   reply + 32);
++		}
 +		put_unaligned_le32(4, reply + 36);
++		put_unaligned_le32(size, reply + 40);
 +		put_unaligned_le32(4, reply + 44);
-+		put_unaligned_le32(4, reply + 52);
-+		put_unaligned_le32(0, reply + 60);
-+		total = 64;
++		put_unaligned_le32(got, reply + 48);
++		put_unaligned_le32(got, reply + 52);
++		total = (56 + got + 3) & ~3u;
 +	} else if (op_id == 0x1021) {
-+		/* NVM restore-one-file: daemon replies -19 when there
-+		 * was nothing to restore; claiming success makes the
-+		 * MD retry forever because the file never appears.
++		/* NVM restore-one-file: reply 0 when the file exists
++		 * in the backing store (stock daemon restores it from
++		 * the bin region; existence is the observable part),
++		 * -19 when there was nothing to restore.  Claiming
++		 * success for a missing file makes the MD retry
++		 * forever; always -19 makes it regenerate everything.
 +		 */
++		char rel[512], drive = 0;
++		int exists = 0;
++
++		if (para_num >= 1 &&
++		    ccci_fs_path(pdatas[0], plens[0], rel,
++				 sizeof(rel), &drive) >= 0) {
++			exists = ccci_fs_exists(rel, drive);
++			strscpy(ccci_fs_restores[ccci_fs_restore_idx & 7],
++				rel, sizeof(ccci_fs_restores[0]));
++			ccci_fs_restore_idx++;
++			if (exists)
++				ccci_fs_restore_hit++;
++			else
++				ccci_fs_restore_miss++;
++		}
 +		put_unaligned_le32(1, reply + 20);
 +		put_unaligned_le32(4, reply + 24);
++		/* Always claim "nothing restored" (-19): replying 0
++		 * for merely-existing files (without copying a bin
++		 * backup over them) makes the MD repeat restore
++		 * batches, while -19 (stock -18/-19 family) lets it
++		 * proceed with the existing nvdata files.  `exists`
++		 * is still computed for the summary counters.
++		 */
++		(void)exists;
 +		put_unaligned_le32((u32)-19, reply + 28);
++		total = 32;
++	} else if (op_id == 0x1010) {
++		/* Stock trace: para1 = 16 for directories,
++		 * -9 (0xfffffff7) otherwise (FAT log file).
++		 * Semantics are not plain delete-status; mirror
++		 * the empirical values.  Shadow-delete helpers
++		 * remain unused for now.
++		 */
++		char rel[512], drive = 0;
++		int ret = -9;
++
++		if (para_num >= 1 &&
++		    ccci_fs_path(pdatas[0], plens[0], rel,
++				 sizeof(rel), &drive) >= 0) {
++			char full[512];
++			struct path kp;
++			int idx = ccci_fs_drive_index(drive);
++
++			strscpy(ccci_fs_last10_path, rel,
++				sizeof(ccci_fs_last10_path));
++			snprintf(full, sizeof(full), "/tmp/%c/%s",
++				 drive ? drive : 'Z', rel);
++			if (kern_path(full, 0, &kp) == 0) {
++				if (S_ISDIR(kp.dentry->d_inode->i_mode))
++					ret = 16;
++				path_put(&kp);
++			} else if (idx >= 0) {
++				snprintf(full, sizeof(full), "%s%s",
++					 ccci_fs_drive_roots[idx], rel);
++				if (kern_path(full, 0, &kp) == 0) {
++					if (S_ISDIR(kp.dentry->d_inode->i_mode))
++						ret = 16;
++					path_put(&kp);
++				}
++			}
++			snprintf(ccci_fs_deletes[ccci_fs_delete_idx & 7],
++				 sizeof(ccci_fs_deletes[0]),
++				 "%c:%s ret=%d", drive ? drive : '?', rel,
++				 ret);
++			ccci_fs_delete_idx++;
++		}
++		put_unaligned_le32(1, reply + 20);
++		put_unaligned_le32(4, reply + 24);
++		put_unaligned_le32((u32)ret, reply + 28);
++		total = 32;
++	} else if (op_id == 0x100f) {
++		/* DELETE file (stock unlink handler): para1 [0 on
++		 * deletion, -19 if not found].  The MD sends it
++		 * before recreating files (e.g. INFO_FILE); the
++		 * backing is read-only, so unlink the mirror copy
++		 * and shadow-delete the backing path.
++		 */
++		char rel[512], drive = 0;
++		int ret = -19;
++
++		if (para_num >= 1 &&
++		    ccci_fs_path(pdatas[0], plens[0], rel,
++				 sizeof(rel), &drive) >= 0 &&
++		    ccci_fs_exists(rel, drive)) {
++			ccci_fs_mark_deleted(rel, drive);
++			ccci_fs_unlink_mirror(rel, drive);
++			snprintf(ccci_fs_deletes[ccci_fs_delete_idx & 7],
++				 sizeof(ccci_fs_deletes[0]),
++				 "%c:%s (100f) ret=0",
++				 drive ? drive : '?', rel);
++			ccci_fs_delete_idx++;
++			ret = 0;
++		}
++		put_unaligned_le32(1, reply + 20);
++		put_unaligned_le32(4, reply + 24);
++		put_unaligned_le32((u32)ret, reply + 28);
 +		total = 32;
 +	} else {
 +		put_unaligned_le32(1, reply + 20);
@@ -1925,6 +2809,47 @@ index 000000000..388b99688
 +		}
 +		pr_cont("\n");
 +	}
++}
++
++/*
++ * Send the CLIB time update to the MD over the IPC port (ring 1),
++ * mirroring vendor send_new_time_to_md(): the MD's clock library
++ * needs real time before its boot tasks can complete (HS2).
++ * Wire: ccci_header(ch=CCCI_IPC_TX=36) + ccci_ipc_ilm +
++ * local_para{ref_count,reserved,msg_len=20,timeinfo[4]}.
++ */
++static void ccci_send_time(struct mtk_ccci *c)
++{
++	/* Vendor-exact wire format (port_ipc_kernel_write): header +
++	 * ccci_ipc_ilm{src,dest,sap,msg,local_para_ptr=1,peer=0} +
++	 * inline local_para {ref_count u8, stub u8, msg_len u16=20,
++	 * timeinfo[4]}.  MT6765 IPC_L4C_MSG_ID_LEN=0x40 makes
++	 * CLIB_TIME_REQ = 0x80000061.  Sending early (before the MD
++	 * IPC task is up) asserts in MD ccci_ipc_print.c, so callers
++	 * delay the first send into the HS2 wait.
++	 */
++	u8 pkt[60];
++	s64 sec = ktime_get_real_seconds();
++
++	memset(pkt, 0, sizeof(pkt));
++	put_unaligned_le32(0, pkt + 0);
++	put_unaligned_le32(sizeof(pkt), pkt + 4);
++	put_unaligned_le32(36, pkt + 8);	/* CCCI_IPC_TX */
++	put_unaligned_le32(0, pkt + 12);
++	put_unaligned_le32(0x80000005u, pkt + 16);	/* AP_MOD_CCCIIPC */
++	put_unaligned_le32(7, pkt + 20);		/* MD_MOD_CCCIIPC */
++	put_unaligned_le32(0, pkt + 24);		/* sap_id */
++	put_unaligned_le32(0x80000061u, pkt + 28);	/* CLIB_TIME_REQ */
++	put_unaligned_le32(1, pkt + 32);		/* local_para_ptr (!=NULL) */
++	put_unaligned_le32(0, pkt + 36);		/* peer_buff_ptr */
++	pkt[40] = 0;					/* ref_count */
++	pkt[41] = 0;					/* stub */
++	put_unaligned_le16(20, pkt + 42);		/* msg_len (incl hdr) */
++	put_unaligned_le32((u32)sec, pkt + 44);
++	put_unaligned_le32((u32)(sec >> 32), pkt + 48);
++	put_unaligned_le32(0, pkt + 52);		/* tz_minuteswest */
++	put_unaligned_le32(0, pkt + 56);		/* tz_dsttime */
++	ccci_ring_send(c, 1, pkt, sizeof(pkt));
 +}
 +
 +static void ccci_wait_hs1(struct mtk_ccci *c)
@@ -2016,16 +2941,24 @@ index 000000000..388b99688
 +		int cld = 0;
 +		int ee_dumped = 0, ee_acked = 0, clearq_acked = 0;
 +		int allq_seen = 0;
++		int idle_iters = 0;
++		bool time_sent = false;
 +		u32 last = 0xffffffffu;
 +
-+		/* The vendor FSM allows 30 s for HS1+HS2; the MD sends
-+		 * other notifications (e.g. SIM hot-plug IPC on ring 1)
-+		 * well before the ring-0 HS2 control packet.
++		/* The vendor FSM allows 30 s for HS1+HS2 on stock;
++		 * our FS replies are slower (per-op file I/O + UART
++		 * printk), and the MD walks thousands of NVRAM
++		 * restore ops before HS2, so allow up to 90 s.  The
++		 * loop pets the AP watchdog throughout.
 +		 */
-+		for (i = 0; i < 5000; i++) {
++		for (i = 0; i < 36000; i++) {
 +			u32 rxw0;
 +
 +			ccci_pet_ap_wdt(c);
++			/* CLIB time sync is normally post-HS2 on stock;
++			 * sending it early wedges ring 1 (see the
++			 * one-shot send below, gated on DTSI + idle).
++			 */
 +			rch = rd(c, c->ccif_ap, CCIF_RCHNUM);
 +			if (rch != last) {
 +				dev_info(c->dev,
@@ -2036,6 +2969,7 @@ index 000000000..388b99688
 +			}
 +			if ((rch & BIT(16)) && !ee_dumped) {
 +				ee_dumped = 1;
++				c->ee_seen = true;
 +				dev_info(c->dev, "D2H_EXCEPTION_INIT (ch16)\n");
 +				dev_info(c->dev,
 +					 "ap ccif con=%#x busy=%#x start=%#x tch=%#x rch=%#x ack=%#x\n",
@@ -2055,6 +2989,11 @@ index 000000000..388b99688
 +					 rd(c, c->ccif_md, CCIF_ACK));
 +				ccci_dump_ascii(c, 0, 0x800, "ee");
 +				ccci_dump_ascii(c, 0x800, 0xf800, "mdss");
++				dev_info(c->dev, "mdss overview hex:");
++				for (int k = 0; k < 128; k++)
++					pr_cont(" %08x", rd(c, c->smem,
++							   0x800 + k * 4));
++				pr_cont("\n");
 +			}
 +			if ((rch & BIT(16)) && ee_dumped && !ee_acked) {
 +				ee_acked = 1;
@@ -2088,23 +3027,46 @@ index 000000000..388b99688
 +
 +			{
 +				int q;
++				bool worked = false;
 +
 +				for (q = 1; q < 8; q++) {
 +					u32 bq = ccci_ring_base(q);
++					int n;
 +
 +					if (!rd(c, c->smem, bq + 16))
 +						continue;
-+					if (rd(c, c->smem, bq + 12) ==
-+					    rd(c, c->smem, bq + 8))
-+						continue;
-+					if (q == 1)
-+						ccci_handle_ring1(c);
-+					else if (q == 4)
-+						ccci_handle_ring4(c);
-+					else
-+						ccci_dump_packet(c, q);
++					/* Drain bursts: one packet per
++					 * iteration sleep risks ring
++					 * overrun while the MD floods.
++					 */
++					for (n = 0; n < 256; n++) {
++						if (rd(c, c->smem, bq + 12) ==
++						    rd(c, c->smem, bq + 8))
++							break;
++						worked = true;
++						if (q == 1)
++							ccci_handle_ring1(c);
++						else if (q == 4)
++							ccci_handle_ring4(c);
++						else
++							ccci_dump_packet(c, q);
++					}
 +				}
++				/* Sleep only when idle: a fixed 5 ms
++				 * here caps FS reply pace at ~200/s,
++				 * and the MD's NVRAM restore manifest
++				 * has >15k entries.
++				 */
++				if (!worked)
++					usleep_range(1000, 2000);
++				idle_iters = worked ? 0 : idle_iters + 1;
 +			}
++			/* One-shot CLIB time sync after DTSI+idle was
++			 * tried: the MD does not consume it pre-HS2
++			 * (ring-1 busy stuck) and still asserts, so it
++			 * stays disabled until HS2.
++			 */
++			(void)time_sent;
 +			rxw0 = rd(c, c->smem, 0x2800c);
 +			if (rxw0) {
 +				dev_info(c->dev,
@@ -2118,17 +3080,17 @@ index 000000000..388b99688
 +			cld = ccci_cldma_poll(c);
 +			if (cld || (rch & BIT(D2H_SRAM)))
 +				break;
-+			usleep_range(5000, 6000);
 +		}
 +		d1 = rd(c, c->ccif_ap, CCIF_CHDATA + 0x4);
 +		res = rd(c, c->ccif_ap, CCIF_CHDATA + 0xc);
 +		dev_info(c->dev,
-+			 "HS2 %s after %d ms: cldma=%d irq=%u rch=%#x data1=%#x res=%#x\n",
-+			 (cld || i < 5000) ? "seen" : "TIMEOUT", i * 5, cld,
++			 "HS2 %s after %d iterations: cldma=%d irq=%u rch=%#x data1=%#x res=%#x\n",
++			 (cld || i < 36000) ? "seen" : "TIMEOUT", i, cld,
 +			 c->irq_count, rch, d1, res);
-+		if (i < 5000)
++		if (i < 36000)
 +			wr(c, c->ccif_ap, CCIF_ACK, rch & 0xffffu);
 +	}
++	ccci_fs_dump_summary(c);
 +	ccci_cldma_dump(c);
 +	ccci_dump_ring(c, 0);
 +	ccci_dump_ring(c, 1);
@@ -2349,6 +3311,39 @@ index 000000000..388b99688
 +	return ret;
 +}
 +
++/* Inverse of the power-on sequence in ccci_md_power_on(). */
++static void ccci_md_power_off(struct mtk_ccci *c)
++{
++	wr(c, c->spm, SPM_MD1_PWR_CON,
++	   rd(c, c->spm, SPM_MD1_PWR_CON) & ~0x1u);
++	wr(c, c->spm, SPM_MD1_PWR_CON,
++	   rd(c, c->spm, SPM_MD1_PWR_CON) & ~0x8u);
++	wr(c, c->spm, SPM_MD1_PWR_CON,
++	   rd(c, c->spm, SPM_MD1_PWR_CON) & ~0x4u);
++	if (ccci_poll(c, c->spm, SPM_PWR_STATUS, 0x1, 0x0, 1000) ||
++	    ccci_poll(c, c->spm, SPM_PWR_STATUS_2ND, 0x1, 0x0, 1000))
++		dev_warn(c->dev, "MD power-off status still set: %#x/%#x\n",
++			 rd(c, c->spm, SPM_PWR_STATUS),
++			 rd(c, c->spm, SPM_PWR_STATUS_2ND));
++	wr(c, c->spm, SPM_MD1_PWR_CON,
++	   rd(c, c->spm, SPM_MD1_PWR_CON) | (1u << 8));
++	wr(c, c->spm, SPM_MD_SRAM_ISO_CON,
++	   rd(c, c->spm, SPM_MD_SRAM_ISO_CON) & ~0x1u);
++}
++
++static void ccci_fs_close_all(void)
++{
++	int i;
++
++	for (i = 0; i < CCCI_FS_MAX_HANDLES; i++) {
++		if (ccci_fs_handles[i].used) {
++			filp_close(ccci_fs_handles[i].filp, NULL);
++			ccci_fs_handles[i].filp = NULL;
++			ccci_fs_handles[i].used = false;
++		}
++	}
++}
++
 +static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
 +			  const char *buf, size_t count)
 +{
@@ -2359,6 +3354,11 @@ index 000000000..388b99688
 +	if (c->booted)
 +		return count;
 +
++	/* On MD exception during boot (EE), power-cycle the MD and
++	 * retry: the vendor FSM restarts the modem the same way, and
++	 * FS files written to the ramfs mirror persist across attempts.
++	 */
++	for (int attempt = 0; attempt < 1; attempt++) {
 +	ccci_gates_on(c);
 +	memset_io(c->smem, 0, CCCI_SMEM_SIZE);
 +	ccci_ring_init(c);
@@ -2450,6 +3450,18 @@ index 000000000..388b99688
 +
 +	ccci_wait_hs1(c);
 +
++	if (!c->ee_seen)
++		break;
++	dev_info(dev, "MD exception during boot, power-cycling (attempt %d/3)\n",
++		 attempt + 1);
++	ccci_fs_close_all();
++	ccci_agg_active = false;
++	ccci_agg_len = 0;
++	ccci_md_power_off(c);
++	c->cldma_started = false;
++	c->ee_seen = false;
++	msleep(300);
++	}
 +	c->booted = true;
 +	return count;
 +}

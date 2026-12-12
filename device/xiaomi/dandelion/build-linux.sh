@@ -146,7 +146,7 @@ mkdir -p "$OUT"
 	--dtb_offset 0x07880000 \
 	--pagesize 2048 \
 	--header_version 2 \
-	--cmdline "console=ttyS0,921600n1 earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8 nokaslr maxcpus=1 clk_ignore_unused regulator_ignore_unused" \
+	--cmdline "console=ttyS0,921600n1 earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8 log_buf_len=1M nokaslr maxcpus=1 clk_ignore_unused regulator_ignore_unused" \
 	--output "$OUT/boot-linux.img"
 
 echo "built: $OUT/boot-linux.img"
