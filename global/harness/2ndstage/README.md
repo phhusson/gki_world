@@ -70,13 +70,13 @@ boards the bootloader and Linux trees must not add a UART pinctrl node.
 
 | Need | Mechanism |
 |------|-----------|
-| boot a kernel | `fastboot boot boot.img` (logs `(bootloader) battery: voltage: ...; temp: ...` as an INFO line first, when the board hook provides both) |
+| boot a kernel | `fastboot boot boot.img` |
 | read pstore | `fastboot oem pstore:<addr>:<size>` |
 | read 2ndstage console log | `gkiw log` or host `gkiw-fastboot log` |
 | decode Linux pstore | `fastboot oem pstore-display:console` |
 | reset on hang | watchdog armed in `fastboot_preboot()` |
 | manual watchdog | `gkiw watchdog [ms\|off]` on the UART |
-| battery voltage / charger | `fastboot getvar battery-voltage`, `battery-current`, `battery-current-sign`, `battery-temp` (deci-degrees C), `charger-online`, `battery-status`; host `gkiw-fastboot battery` |
+| battery voltage / charger | `fastboot getvar battery-voltage`, `battery-current`, `battery-current-sign`, `battery-temp` (deci-degrees C), `charger-online`, `battery-status`; host `gkiw-fastboot battery`. The first download of a session also logs `(bootloader) battery: voltage: <mV>mV; temp: <dC>dC` during the Sending phase, so both `flash` and `boot` show it once |
 | battery voltage/current (UART) | `gkiw battery` (also logged at boot) |
 | LCD backlight | `gkiw backlight [on\|off\|0-1023]`, or `fastboot oem uboot-cmd:gkiw backlight ...` |
 

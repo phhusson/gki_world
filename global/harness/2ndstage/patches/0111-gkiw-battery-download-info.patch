@@ -1,0 +1,141 @@
+diff --git a/drivers/fastboot/fb_command.c b/drivers/fastboot/fb_command.c
+index e62635ca1e..394b74336f 100644
+--- a/drivers/fastboot/fb_command.c
++++ b/drivers/fastboot/fb_command.c
+@@ -45,6 +45,14 @@ static u32 fastboot_bytes_received;
+  */
+ static u32 fastboot_bytes_expected;
+ 
++/**
++ * gkiw_battery_info_sent - battery INFO already logged for this session
++ *
++ * The first download in a fastboot session reports the battery state
++ * as an INFO line; later downloads go straight to DATA.
++ */
++static bool gkiw_battery_info_sent;
++
+ static void okay(char *, char *);
+ static void reboot_normal(char *, char *);
+ static void boot_image(char *, char *);
+@@ -308,24 +316,23 @@ int fastboot_handle_command(char *cmd_string, char *response)
+ void fastboot_multiresponse(int cmd, char *response)
+ {
+ 	switch (cmd) {
+-	case FASTBOOT_COMMAND_BOOT: {
+-		static bool battery_sent;
++	case FASTBOOT_COMMAND_DOWNLOAD: {
+ 		char voltage[48], temp[48];
+ 
+-		if (!battery_sent) {
+-			battery_sent = true;
++		if (!gkiw_battery_info_sent) {
++			gkiw_battery_info_sent = true;
+ 			if (!gkiw_fastboot_battery("battery-voltage", voltage,
+ 						   sizeof(voltage)) &&
+ 			    !gkiw_fastboot_battery("battery-temp", temp,
+ 						   sizeof(temp))) {
+ 				fastboot_response("INFO", response,
+-						  "battery: voltage: %s; temp: %s",
++						  "battery: voltage: %smV; temp: %sdC",
+ 						  voltage, temp);
+ 				break;
+ 			}
+ 		}
+-		battery_sent = false;
+-		fastboot_okay(NULL, response);
++		fastboot_response("DATA", response, "%08x",
++				  fastboot_bytes_expected);
+ 		break;
+ 	}
+ 	case FASTBOOT_COMMAND_GETVAR:
+@@ -417,16 +424,7 @@ static void __maybe_unused boot_image(char *cmd_parameter, char *response)
+ 	if (flashing_refuse_if_locked(response))
+ 		return;
+ 
+-#if CONFIG_IS_ENABLED(USB_FUNCTION_FASTBOOT)
+-	/*
+-	 * Go through the multiresponse path so the boot can send an
+-	 * INFO line (battery state) before the final OKAY; the gadget
+-	 * layer starts bootm when that OKAY completes.
+-	 */
+-	fastboot_response(FASTBOOT_MULTIRESPONSE_START, response, NULL);
+-#else
+ 	fastboot_okay(NULL, response);
+-#endif
+ }
+ 
+ /**
+@@ -471,7 +469,14 @@ static void download(char *cmd_parameter, char *response)
+ 	} else {
+ 		printf("Starting download of %d bytes\n",
+ 		       fastboot_bytes_expected);
+-		fastboot_response("DATA", response, "%s", cmd_parameter);
++#if CONFIG_IS_ENABLED(USB_FUNCTION_FASTBOOT)
++		if (!gkiw_battery_info_sent) {
++			/* First download: battery INFO precedes DATA. */
++			fastboot_response(FASTBOOT_MULTIRESPONSE_START,
++					  response, NULL);
++		} else
++#endif
++			fastboot_response("DATA", response, "%s", cmd_parameter);
+ 	}
+ }
+ 
+diff --git a/drivers/usb/gadget/f_fastboot.c b/drivers/usb/gadget/f_fastboot.c
+index 9de221fe6c..13cd233b84 100644
+--- a/drivers/usb/gadget/f_fastboot.c
++++ b/drivers/usb/gadget/f_fastboot.c
+@@ -509,20 +509,15 @@ static void multiresponse_on_complete(struct usb_ep *ep, struct usb_request *req
+ 	fastboot_multiresponse(multiresponse_cmd, response);
+ 	fastboot_tx_write_str(response);
+ 
+-	/* If response is final OKAY/FAIL response disconnect this handler and unset cmd */
+-	if (!strncmp("OKAY", response, 4) || !strncmp("FAIL", response, 4)) {
+-		int cmd = multiresponse_cmd;
+-
++	/*
++	 * If response is a final OKAY/FAIL/DATA response disconnect this
++	 * handler and unset cmd.  DATA is final for a multiresponse
++	 * download (INFO lines, then the accept): the image receiver
++	 * was already armed on the OUT request by rx_handler_command.
++	 */
++	if (!strncmp("OKAY", response, 4) || !strncmp("FAIL", response, 4) ||
++	    !strncmp("DATA", response, 4)) {
+ 		multiresponse_cmd = -1;
+-#ifndef CONFIG_XPL_BUILD
+-		/*
+-		 * A multiresponse boot ends in OKAY like a plain one:
+-		 * keep the bootm-on-complete action.
+-		 */
+-		if (cmd == FASTBOOT_COMMAND_BOOT && !strncmp("OKAY", response, 4))
+-			fastboot_func->in_req->complete = do_bootm_on_complete;
+-		else
+-#endif
+ 		fastboot_func->in_req->complete = fastboot_complete;
+ 	}
+ }
+@@ -558,9 +553,22 @@ static void rx_handler_command(struct usb_ep *ep, struct usb_request *req)
+ 		multiresponse_cmd = cmd;
+ 		fastboot_multiresponse(multiresponse_cmd, response);
+ 
+-		/* Only add complete callback if first is not a final OKAY/FAIL response */
+-		if (strncmp("OKAY", response, 4) && strncmp("FAIL", response, 4)) {
++		/*
++		 * Only add the complete callback if the first response is
++		 * not already final (OKAY/FAIL/DATA).  A multiresponse
++		 * download sends INFO lines first and DATA last: arm the
++		 * image receiver on this OUT request right away so the
++		 * payload arriving after DATA is not taken for a command.
++		 */
++		if (strncmp("OKAY", response, 4) && strncmp("FAIL", response, 4) &&
++		    strncmp("DATA", response, 4)) {
+ 			fastboot_func->in_req->complete = multiresponse_on_complete;
++			if (cmd == FASTBOOT_COMMAND_DOWNLOAD) {
++				req->complete = rx_handler_dl_image;
++				req->length = rx_bytes_expected(ep);
++			}
++		} else {
++			multiresponse_cmd = -1;
+ 		}
+ 	}
+ 
