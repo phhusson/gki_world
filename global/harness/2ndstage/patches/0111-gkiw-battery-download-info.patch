@@ -1,8 +1,7 @@
 diff --git a/drivers/fastboot/fb_command.c b/drivers/fastboot/fb_command.c
-index e62635ca1e..394b74336f 100644
 --- a/drivers/fastboot/fb_command.c
 +++ b/drivers/fastboot/fb_command.c
-@@ -45,6 +45,14 @@ static u32 fastboot_bytes_received;
+@@ -45,6 +45,14 @@
   */
  static u32 fastboot_bytes_expected;
  
@@ -17,7 +16,7 @@ index e62635ca1e..394b74336f 100644
  static void okay(char *, char *);
  static void reboot_normal(char *, char *);
  static void boot_image(char *, char *);
-@@ -308,24 +316,23 @@ int fastboot_handle_command(char *cmd_string, char *response)
+@@ -308,24 +316,30 @@
  void fastboot_multiresponse(int cmd, char *response)
  {
  	switch (cmd) {
@@ -31,13 +30,25 @@ index e62635ca1e..394b74336f 100644
 +		if (!gkiw_battery_info_sent) {
 +			gkiw_battery_info_sent = true;
  			if (!gkiw_fastboot_battery("battery-voltage", voltage,
- 						   sizeof(voltage)) &&
- 			    !gkiw_fastboot_battery("battery-temp", temp,
- 						   sizeof(temp))) {
- 				fastboot_response("INFO", response,
+-						   sizeof(voltage)) &&
+-			    !gkiw_fastboot_battery("battery-temp", temp,
+-						   sizeof(temp))) {
+-				fastboot_response("INFO", response,
 -						  "battery: voltage: %s; temp: %s",
-+						  "battery: voltage: %smV; temp: %sdC",
- 						  voltage, temp);
+-						  voltage, temp);
++						   sizeof(voltage))) {
++				if (!gkiw_fastboot_battery("battery-temp", temp,
++							   sizeof(temp))) {
++					fastboot_response("INFO", response,
++							  "battery: voltage: %smV; temp: %sdC",
++							  voltage, temp);
++				} else {
++					/* Boards without a battery thermistor
++					 * still report the voltage. */
++					fastboot_response("INFO", response,
++							  "battery: voltage: %smV",
++							  voltage);
++				}
  				break;
  			}
  		}
@@ -48,7 +59,7 @@ index e62635ca1e..394b74336f 100644
  		break;
  	}
  	case FASTBOOT_COMMAND_GETVAR:
-@@ -417,16 +424,7 @@ static void __maybe_unused boot_image(char *cmd_parameter, char *response)
+@@ -417,16 +431,7 @@
  	if (flashing_refuse_if_locked(response))
  		return;
  
@@ -65,7 +76,7 @@ index e62635ca1e..394b74336f 100644
  }
  
  /**
-@@ -471,7 +469,14 @@ static void download(char *cmd_parameter, char *response)
+@@ -471,7 +476,14 @@
  	} else {
  		printf("Starting download of %d bytes\n",
  		       fastboot_bytes_expected);
@@ -82,10 +93,9 @@ index e62635ca1e..394b74336f 100644
  }
  
 diff --git a/drivers/usb/gadget/f_fastboot.c b/drivers/usb/gadget/f_fastboot.c
-index 9de221fe6c..13cd233b84 100644
 --- a/drivers/usb/gadget/f_fastboot.c
 +++ b/drivers/usb/gadget/f_fastboot.c
-@@ -509,20 +509,15 @@ static void multiresponse_on_complete(struct usb_ep *ep, struct usb_request *req
+@@ -509,20 +509,15 @@
  	fastboot_multiresponse(multiresponse_cmd, response);
  	fastboot_tx_write_str(response);
  
@@ -114,7 +124,7 @@ index 9de221fe6c..13cd233b84 100644
  		fastboot_func->in_req->complete = fastboot_complete;
  	}
  }
-@@ -558,9 +553,22 @@ static void rx_handler_command(struct usb_ep *ep, struct usb_request *req)
+@@ -558,9 +553,22 @@
  		multiresponse_cmd = cmd;
  		fastboot_multiresponse(multiresponse_cmd, response);
  

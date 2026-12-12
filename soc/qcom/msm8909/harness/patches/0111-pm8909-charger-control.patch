@@ -21,7 +21,37 @@
  
  static int pm8909_pmic_read(struct udevice *bus, u8 pid, u8 reg, u8 *val)
  {
-@@ -227,3 +235,129 @@
+@@ -86,7 +94,7 @@
+ 	return uclass_get_device(UCLASS_SPMI, 0, bus);
+ }
+ 
+-static int pm8909_vadc_convert(struct udevice *bus, u8 channel, u16 *code)
++static int pm8909_vadc_convert_s(struct udevice *bus, u8 channel, u8 settle, u16 *code)
+ {
+ 	u8 lo, hi, status;
+ 	int ret, i;
+@@ -107,7 +115,7 @@
+ 	if (ret)
+ 		return ret;
+ 	ret = pm8909_pmic_write(bus, PM8909_VADC_PID,
+-				PM8909_VADC_HW_SETTLE_DELAY, 0);
++				PM8909_VADC_HW_SETTLE_DELAY, settle);
+ 	if (ret)
+ 		return ret;
+ 	ret = pm8909_pmic_write(bus, PM8909_VADC_PID,
+@@ -156,6 +164,11 @@
+ 	return ret;
+ }
+ 
++static int pm8909_vadc_convert(struct udevice *bus, u8 channel, u16 *code)
++{
++	return pm8909_vadc_convert_s(bus, channel, 0, code);
++}
++
+ int pm8909_battery_voltage_uv(int *uv)
+ {
+ 	struct udevice *bus;
+@@ -227,3 +240,208 @@
  
  	return 0;
  }
@@ -151,9 +181,88 @@
 +	}
 +	return 0;
 +}
++
++
++
++#define PM8909_VADC_CH_BATT_THERM	0x30
++
++/*
++ * Battery thermistor (LR_MUX1, 100k pullup to 1.875 V) voltage-to-
++ * temperature table for a 10k NTC (mainline qcom-vadc 100k table).
++ * Voltage is post-calibration millivolts, temperature in millicelsius.
++ */
++static const struct {
++	int mv;
++	int mc;
++} pm8909_therm_table[] = {
++	{ 1758, -40000 }, { 1742, -35000 }, { 1719, -30000 },
++	{ 1691, -25000 }, { 1654, -20000 }, { 1608, -15000 },
++	{ 1551, -10000 }, { 1483, -5000 }, { 1404, 0 },
++	{ 1315, 5000 }, { 1218, 10000 }, { 1114, 15000 },
++	{ 1007, 20000 }, { 900, 25000 }, { 795, 30000 },
++	{ 696, 35000 }, { 605, 40000 }, { 522, 45000 },
++	{ 448, 50000 }, { 383, 55000 }, { 327, 60000 },
++	{ 278, 65000 }, { 237, 70000 }, { 202, 75000 },
++	{ 172, 80000 }, { 146, 85000 }, { 125, 90000 },
++	{ 107, 95000 }, { 92, 100000 }, { 79, 105000 },
++	{ 68, 110000 }, { 59, 115000 }, { 51, 120000 },
++	{ 44, 125000 },
++};
++
++int pm8909_battery_temp(int *temp_deci)
++{
++	struct udevice *bus;
++	u16 ref1, ref625, code;
++	int ret, mv, i, mc;
++
++	ret = pm8909_get_spmi(&bus);
++	if (ret)
++		return ret;
++
++	ret = pm8909_vadc_convert_s(bus, PM8909_VADC_CH_REF_1250MV, 0, &ref1);
++	if (ret)
++		return ret;
++	ret = pm8909_vadc_convert_s(bus, PM8909_VADC_CH_REF_625MV, 0, &ref625);
++	if (ret)
++		return ret;
++	ret = pm8909_vadc_convert_s(bus, PM8909_VADC_CH_BATT_THERM, 0, &code);
++	if (ret)
++		return ret;
++
++	if (ref1 <= ref625)
++		return -EIO;
++
++	mv = ((s32)code - (s32)ref625) * PM8909_VADC_ABS_RANGE_MV /
++	     ((s32)ref1 - (s32)ref625) + PM8909_VADC_ABS_RANGE_MV;
++
++	/* Table is descending in voltage as temperature rises.  Voltages
++	 * outside the table mean no thermistor is fitted (open divider). */
++	if (mv > pm8909_therm_table[0].mv ||
++	    mv < pm8909_therm_table[ARRAY_SIZE(pm8909_therm_table) - 1].mv)
++		return -ENODATA;
++	{
++		mc = pm8909_therm_table[ARRAY_SIZE(pm8909_therm_table) - 1].mc;
++		for (i = 1; i < (int)ARRAY_SIZE(pm8909_therm_table); i++) {
++			int hi_mv = pm8909_therm_table[i - 1].mv;
++			int lo_mv = pm8909_therm_table[i].mv;
++
++			if (mv > lo_mv) {
++				int hi_mc = pm8909_therm_table[i - 1].mc;
++				int lo_mc = pm8909_therm_table[i].mc;
++
++				mc = hi_mc + (lo_mc - hi_mc) * (hi_mv - mv) /
++					      (hi_mv - lo_mv);
++				break;
++			}
++		}
++	}
++
++	*temp_deci = (mc >= 0 ? mc + 50 : mc - 50) / 100;
++	return 0;
++}
 --- a/include/power/pm8909_battery.h
 +++ b/include/power/pm8909_battery.h
-@@ -23,4 +23,53 @@
+@@ -23,4 +23,66 @@
   */
  int pm8909_charger_status(int *online, int *charging);
  
@@ -205,5 +314,18 @@
 + * Return: 0 on success, negative errno otherwise.
 + */
 +int pm8909_usb_cfg_regs(unsigned char *cfg);
++
++/**
++ * pm8909_battery_temp() - read the battery thermistor temperature
++ * @temp_deci: returns the temperature in deci-degrees Celsius
++ *
++ * The thermistor is on the VADC LR_MUX1 input with a 100k pullup;
++ * conversion uses the mainline 100k NTC table.  Returns -ENODATA
++ * when the reading is implausible (no thermistor fitted).
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++int pm8909_battery_temp(int *temp_deci);
++
 +
  #endif /* __POWER_PM8909_BATTERY_H */
