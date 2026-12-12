@@ -30,7 +30,7 @@ diff --git a/drivers/mmc/mtk-sd.c b/drivers/mmc/mtk-sd.c
  		host->builtin_cd = 1;
  
  	host->src_clk_freq = clk_get_rate(&host->src_clk);
-+	if (!host->src_clk_freq)
++	if ((long)host->src_clk_freq <= 0)
 +		host->src_clk_freq = 384000000;
 +	printf("msdc: src_clk_freq=%u dma=%d\n", host->src_clk_freq,
 +		host->dev_comp->use_dma_mode);
