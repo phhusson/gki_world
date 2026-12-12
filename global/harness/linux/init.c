@@ -818,6 +818,8 @@ static void watchdog_daemon(void)
 	wdt = open("/dev/watchdog1", O_WRONLY);
 	if (wdt < 0)
 		wdt = open("/dev/watchdog", O_WRONLY);
+	if (wdt < 0)
+		wdt = open("/dev/watchdog0", O_WRONLY);
 	if (wdt < 0) {
 #ifdef GKIW_WDT_MMIO_BASE
 		if (!mmio_wdt_init()) {

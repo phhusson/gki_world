@@ -73,26 +73,29 @@ $KBUILD -j"$JOBS" Image dtbs
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-mkdir -p "$TMP/root/bin"
-"$CC" -static -O2 -o "$TMP/root/init" "$ROOT/device/ktouch/i9/init/init.c"
-"$CC" -static -O2 -o "$TMP/root/bin/gkiw-vib" \
-	"$ROOT/global/harness/linux/gkiw-vib.c"
-"$CC" -static -O2 -o "$TMP/root/gkiw-vibtest" \
-	"$ROOT/global/harness/linux/gkiw-vibtest.c" -lm
-"$CC" -static -O2 -o "$TMP/root/gkiw-als" \
-	"$ROOT/global/harness/linux/gkiw-als.c"
-"$CC" -static -O2 -o "$TMP/root/gkiw-arec" \
-	"$ROOT/global/harness/linux/gkiw-arec.c" -lm
-"$CC" -static -O2 -o "$TMP/root/gkiw-amixer" \
-	"$ROOT/global/harness/linux/gkiw-amixer.c"
-"$CC" -static -O2 -o "$TMP/root/gkiw-memdump" \
-	"$ROOT/global/harness/linux/gkiw-memdump.c"
-"$CC" -static -O2 -o "$TMP/root/gkiw-v4l2h264" \
+mkdir -p "$TMP/root/bin" "$TMP/root/etc/gkiw" "$TMP/root/lib"
+# Generic gki_world init: USB gadget (FunctionFS adbd + ACM fallback shell),
+# watchdog daemon petted by host heartbeats.  See global/harness/linux/init.c.
+"$CC" -static -O2 -o "$TMP/root/init" "$ROOT/global/harness/linux/init.c"
+"$CC" -static -O2 -o "$TMP/root/bin/gkiw-adbd" "$ROOT/global/harness/linux/adbd.c"
+"$CC" -static -O2 -o "$TMP/root/bin/gkiw-v4l2h264" \
 	"$ROOT/global/harness/linux/gkiw-v4l2h264.c"
-"$CC" -static -O2 -o "$TMP/root/gkiw-v4l2hevc" \
+"$CC" -static -O2 -o "$TMP/root/bin/gkiw-v4l2hevc" \
 	"$ROOT/global/harness/linux/gkiw-v4l2hevc.c"
-(cd "$TMP/root" && printf './init\n./gkiw-v4l2h264\n./gkiw-v4l2hevc\n' | cpio -o -H newc 2>/dev/null) \
-	> "$TMP/initramfs.cpio"
+"$CC" -static -O2 -o "$TMP/root/bin/gkiw-memdump" \
+	"$ROOT/global/harness/linux/gkiw-memdump.c"
+# The pro1 rootfs has a small musl busybox; the initramfs only needs it and
+# the musl loader/libc.
+BUSYBOX=${BUSYBOX:-$ROOT/.bootloader/pro1-rootfs/bin/busybox}
+MUSL=${MUSL:-$ROOT/.bootloader/pro1-rootfs/lib/ld-musl-aarch64.so.1}
+cp "$BUSYBOX" "$TMP/root/bin/busybox"
+cp "$MUSL" "$TMP/root/lib/ld-musl-aarch64.so.1"
+ln -sf ld-musl-aarch64.so.1 "$TMP/root/lib/libc.musl-aarch64.so.1"
+cp "$ROOT/device/ktouch/i9/harness/boot.sh" "$TMP/root/etc/gkiw/boot.sh"
+chmod +x "$TMP/root/init" "$TMP/root/bin/busybox" "$TMP/root/bin/gkiw-adbd" \
+	"$TMP/root/etc/gkiw/boot.sh"
+(cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
+	> "$TMP/initramfs.cpio.gz"
 
 if [ -z "$DTB" ]; then
 	DTB=$KERNEL/arch/arm64/boot/dts/mediatek/mt6739-ktouch-i9.dtb
@@ -123,13 +126,16 @@ if [ -n "$DTB_OVERLAY" ]; then
 	# makes the clock core report a dependency cycle once mainline binds it.
 	fdtput -d "$TMP/board.dtb" /mmsys_config@14000000 clocks || true
 	fdtput -d "$TMP/board.dtb" /mmsys_config@14000000 clock-names || true
+	# Requesting the TOPRGU pretimeout IRQ wedges in devm_request_irq on
+	# this GIC/sysirq setup; run the watchdog in simple timeout mode.
+	fdtput -d "$TMP/board.dtb" /toprgu@10007000 interrupts || true
 	DTB=$TMP/board.dtb
 fi
 
 mkdir -p "$OUT"
 mkbootimg \
 	--kernel "$KERNEL/arch/arm64/boot/Image" \
-	--ramdisk "$TMP/initramfs.cpio" \
+	--ramdisk "$TMP/initramfs.cpio.gz" \
 	--second "$DTB" \
 	--base 0x40000000 \
 	--kernel_offset 0x08000000 \
@@ -138,7 +144,7 @@ mkbootimg \
 	--tags_offset 0x0f000000 \
 	--pagesize 2048 \
 	--header_version 0 \
-	--cmdline "nokaslr maxcpus=1 cpuidle.off=1 earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8 clk_ignore_unused regulator_ignore_unused" \
+	--cmdline "nokaslr maxcpus=1 cpuidle.off=1 earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8 clk_ignore_unused regulator_ignore_unused initcall_debug" \
 	--output "$OUT/boot-linux.img"
 
 echo "built: $OUT/boot-linux.img"

@@ -19,9 +19,11 @@ CONFIG_DEBUG_FS=y
 CONFIG_PANIC_ON_OOPS=y
 CONFIG_PANIC_TIMEOUT=10
 
-# The 2ndstage watchdog is the recovery path until the USB ACM shell works.
-# Do not let Linux take over the MTK TOPRGU yet.
-# CONFIG_MEDIATEK_WATCHDOG is not set
+# The generic harness init pets the TOPRGU watchdog only while the host
+# sends heartbeats (adb packets / /gkiw-heartbeat stamps); until it runs,
+# the kernel driver stopping the second-stage-armed watchdog at probe
+# leaves no recovery path for a hung boot.
+CONFIG_MEDIATEK_WATCHDOG=y
 
 # Bringup boot path
 CONFIG_DEVTMPFS=y
@@ -84,3 +86,15 @@ CONFIG_VIDEO_MT6739_VDEC=y
 
 # Keep the kernel console in the 2ndstage pstore/ramoops region.
 CONFIG_PSTORE_RAM=y
+
+# USB2 musb peripheral + configfs gadget (FunctionFS adbd / ACM shell);
+# MT6739 SIF PHY and TOPRGU watchdog for the generic harness init.
+CONFIG_USB_MUSB_GADGET=y
+CONFIG_USB_INVENTRA_DMA=y
+CONFIG_USB_MUSB_MEDIATEK=y
+CONFIG_USB_LIBCOMPOSITE=y
+CONFIG_USB_F_ACM=y
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_ACM=y
+CONFIG_USB_CONFIGFS_F_FS=y
+CONFIG_PHY_MTK_MT6739_USB=y

@@ -625,6 +625,43 @@
 	};
 
 	/* Kernel console in the 2ndstage pstore region (0x5c000000). */
+	/* USB2 musb gadget (mainline mediatek musb glue + MT6739 SIF PHY). */
+	fragment@34 {
+		target-path = "/usb0@11200000";
+		__overlay__ {
+			compatible = "mediatek,mtk-musb";
+			interrupt-names = "mc";
+			clocks = <&infracfg_ao 5>, <&topckgen 10>, <&topckgen 9>;
+			clock-names = "main", "mcu", "univpll";
+			phys = <&usbphy>;
+			dr_mode = "peripheral";
+			status = "okay";
+		};
+	};
+
+	fragment@35 {
+		target-path = "/";
+		__overlay__ {
+			usbphy: usb-phy@11cc0000 {
+				compatible = "mediatek,mt6739-sifphy";
+				reg = <0 0x11cc0000 0 0x1000>;
+				#phy-cells = <0>;
+				status = "okay";
+			};
+		};
+	};
+
+	fragment@36 {
+		target-path = "/toprgu@10007000";
+		__overlay__ {
+			/* No interrupts: requesting the toprgu virq wedges
+			 * in devm_request_irq on this GIC/sysirq setup and
+			 * stalls boot.  Simple timeout mode is enough for
+			 * the harness watchdog daemon. */
+			compatible = "mediatek,mt6739-wdt";
+		};
+	};
+
 	fragment@26 {
 		target = <&reserved_memory>;
 		__overlay__ {
