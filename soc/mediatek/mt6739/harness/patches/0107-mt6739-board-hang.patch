@@ -1,0 +1,19 @@
+diff --git a/board/mediatek/mt6739/board.c b/board/mediatek/mt6739/board.c
+--- a/board/mediatek/mt6739/board.c
++++ b/board/mediatek/mt6739/board.c
+@@ -183,6 +183,15 @@
+ 	flush_dcache_range(0x77ad0000, 0x77ad0000 + 0x100000);
+ }
+ 
++/*
++ * lib/hang.c calls this before stopping the loader.  Paint the dummy
++ * framebuffer red so a board without a console shows U-Boot reached hang().
++ */
++void gkiw_board_hang(void)
++{
++	gkiw_fb_fill(0xff0000);
++}
++
+ void gkiw_usb_stage(int stage)
+ {
+ 	switch (stage) {
