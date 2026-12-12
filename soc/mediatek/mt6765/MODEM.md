@@ -695,3 +695,46 @@ detail not yet identified.  Next steps: firmware RE at the fault PC
 once the MD-view load base is pinned from LK, or a stock capture
 including ring-0/ring-1 traffic around HS2 (kernel CCCI log at
 debug level across a modem restart).  No MCC/MNC yet.
+
+## HS2 + MCC/MNC achieved (2026-12-12, mainline)
+
+The ~3 s post-FS assert above was the uninitialized CCB control
+region (smem+96K): stock mdinit fills the 20x64B config structs
+(guards `0xaabbccdd`/`0xeeff0011`, page/buffer sizes from vendor
+`ccb_configs[]`) before MD release; `ccci_ccb_ctrl_init()` now does
+the same in the driver.  HS2 then arrives promptly; the AP replies
+`CCISM_SHM_INIT` (0x119 on SYSTEM_TX) and serves post-HS2.
+
+AT bring-up (ring 5) that actually registers, mirrored from stock
+`mtkfusionrild` (strace of stock boot / MD-reset re-init /
+airplane toggle):
+
+1. `AT` sync;
+2. wait for SIM-ready (`+EIND: 128`, `+ESIMAPP: 1,0,"260","01"`);
+3. `AT+ERAT=6,4` once — without it the modem never camps
+   (COPS -> +CME ERROR: 3, CSQ 99,99).  Stock derives this from
+   the persisted preferred-network-type setting.
+4. `AT+CFUN=1`, wait ~6 s, `AT+COPS=3,2`;
+5. poll `AT+COPS?` / `AT+EOPS?` every 6 s.  Do NOT send
+   `AT+COPS=?`: it triggers a PLMN scan that asserts in
+   `errc_chm`.  `AT+EFUN=*` is rejected on ring 5
+   (ERROR + `+ENVSIGERR: 1`) despite stock accepting it on its
+   voice channel.
+
+Result (reproduced 4x): `+EOPS: 0,2,"20801",1` ~55 s after HS2,
+i.e. MCC=208 MNC=01 (Orange F, roaming LTE on the inserted Play PL
+SIM).  `AT+COPS?` only ever returns `+COPS: 0` on this firmware
+even when registered — the reason stock RIL polls EOPS?.
+
+Remaining issue: ~20 s after registration the MD asserts again
+(`D2H_EXCEPTION_INIT`, offender `errc_chm_main.c`, USIP0 task);
+EE recovery restarts the modem and the driver re-arms the AT
+sequence at the next HS2.  No FS/IPC traffic precedes the assert.
+
+Watchdog/adbd side effects fixed along the way: post-HS2 CCCI
+loop no longer pets TOPRGU unconditionally (heartbeat file stamps
+on activity only; `watchdog_daemon` is sole post-boot petter);
+init clears the Android BCB (`para` partition) so warm resets stop
+landing in LK fastboot; gkiw-adbd FFS writes are now deadline-
+interruptible (see `global/harness/linux/adbd.c` watchdog thread)
+instead of wedging in-kernel on a non-draining host.

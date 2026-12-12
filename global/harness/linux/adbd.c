@@ -85,6 +85,7 @@ enum {
 };
 
 static int adbd_log_fd = -1;
+static int adbd_kmsg_fd = -1;
 
 static void logmsg(const char *fmt, ...)
 {
@@ -109,6 +110,17 @@ static void logmsg(const char *fmt, ...)
 				   0644);
 	if (adbd_log_fd >= 0) {
 		ssize_t ignored = write(adbd_log_fd, buf, len);
+
+		(void)ignored;
+	}
+	/* Mirror to the kernel log so the ACM console `dmesg`
+	 * command shows adbd's view when adb itself is down.
+	 * Nonblocking: never let logging stall the main loop. */
+	if (adbd_kmsg_fd < 0)
+		adbd_kmsg_fd = open("/dev/kmsg",
+				    O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+	if (adbd_kmsg_fd >= 0) {
+		ssize_t ignored = write(adbd_kmsg_fd, buf, len);
 
 		(void)ignored;
 	}
@@ -337,28 +349,126 @@ static size_t rx_have;
 static uint32_t rx_cmd, rx_arg0, rx_arg1, rx_len;
 static bool rx_got_header;
 
-static int ep_write_all(int fd, const unsigned char *buf, size_t len)
+/*
+ * USB write deadline enforcement.
+ *
+ * FFS data endpoints have no .poll op (only ep0 does), so poll()
+ * on ep_in always reports ready instantly.  Worse, a synchronous
+ * FFS write() does not return EAGAIN when the host stops
+ * draining: the kernel queues one URB and sleeps in
+ * wait_for_completion_interruptible() until the host reads it
+ * or the endpoint is disabled.  A poll()+deadline loop in
+ * userspace therefore never regains control — the main loop
+ * wedges inside write() forever (no ep0 events, no input, no
+ * heartbeats; observed under concurrent exec-out load).
+ *
+ * Fix: a watchdog thread owns the current packet deadline and,
+ * on expiry, sends SIGUSR1 to the main thread.  The handler is
+ * installed without SA_RESTART, so the blocked FFS write
+ * returns -EINTR (the kernel dequeues the URB) and the caller
+ * marks the transport broken.  The 50 ms tick also bounds the
+ * EAGAIN/poll busy case on socketpair-style fds.
+ */
+#define EP_WRITE_TIMEOUT_SEC 5
+
+static pthread_t ep_wr_main_thread;
+static pthread_mutex_t ep_wr_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool ep_wr_active;
+static struct timespec ep_wr_deadline;
+
+static bool ts_reached(const struct timespec *a, const struct timespec *b)
+{
+	return a->tv_sec > b->tv_sec ||
+	       (a->tv_sec == b->tv_sec && a->tv_nsec >= b->tv_nsec);
+}
+
+static void ep_wr_timeout_sig(int sig)
+{
+	(void)sig;
+}
+
+static void *ep_wr_watchdog_main(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		struct timespec now;
+		bool expired = false;
+
+		usleep(50000);
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		pthread_mutex_lock(&ep_wr_lock);
+		if (ep_wr_active && ts_reached(&now, &ep_wr_deadline))
+			expired = true;
+		pthread_mutex_unlock(&ep_wr_lock);
+		if (expired)
+			pthread_kill(ep_wr_main_thread, SIGUSR1);
+	}
+	return NULL;
+}
+
+static void ep_wr_begin(const struct timespec *deadline)
+{
+	pthread_mutex_lock(&ep_wr_lock);
+	ep_wr_deadline = *deadline;
+	ep_wr_active = true;
+	pthread_mutex_unlock(&ep_wr_lock);
+}
+
+static void ep_wr_end(void)
+{
+	pthread_mutex_lock(&ep_wr_lock);
+	ep_wr_active = false;
+	pthread_mutex_unlock(&ep_wr_lock);
+}
+
+static int ep_write_all(int fd, const unsigned char *buf, size_t len,
+			const struct timespec *deadline)
 {
 	size_t off = 0;
+	int ret = 0;
 
+	ep_wr_begin(deadline);
 	while (off < len) {
 		struct pollfd p = { .fd = fd, .events = POLLOUT };
+		struct timespec now;
 		ssize_t n;
 
-		if (poll(&p, 1, 3000) <= 0) {
-			logmsg("usb write timeout (%zu/%zu)\n", off, len);
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (ts_reached(&now, deadline)) {
+			logmsg("usb write deadline (%zu/%zu)\n", off, len);
 			errno = ETIMEDOUT;
-			return -1;
+			ret = -1;
+			break;
+		}
+		/* FFS poll() always says ready; this only bounds the
+		 * socketpair/test-fd case.  The write below is what
+		 * the watchdog signal interrupts on real FFS. */
+		if (poll(&p, 1, 100) < 0 && errno != EINTR) {
+			ret = -1;
+			break;
 		}
 		n = write(fd, buf + off, len - off);
 		if (n < 0) {
-			if (errno == EAGAIN || errno == EINTR)
+			if (errno == EINTR) {
+				/* Watchdog interrupt (or another
+				 * signal): loop re-checks the deadline. */
 				continue;
-			return -1;
+			}
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				usleep(10000);
+				continue;
+			}
+			ret = -1;
+			break;
+		}
+		if (n == 0) {
+			usleep(10000);
+			continue;
 		}
 		off += n;
 	}
-	return 0;
+	ep_wr_end();
+	return ret;
 }
 
 static int send_packet(uint32_t cmd, uint32_t arg0, uint32_t arg1,
@@ -367,8 +477,9 @@ static int send_packet(uint32_t cmd, uint32_t arg0, uint32_t arg1,
 	unsigned char hdr[24];
 	const unsigned char *p = payload;
 	uint32_t cksum = 0, i;
+	struct timespec deadline;
 
-	if (ep_in_fd < 0)
+	if (ep_in_fd < 0 || ep_broken)
 		return -1;
 	for (i = 0; i < len; i++)
 		cksum += p[i];
@@ -380,8 +491,12 @@ static int send_packet(uint32_t cmd, uint32_t arg0, uint32_t arg1,
 	put_le32(hdr + 16, cksum);
 	put_le32(hdr + 20, ~cmd);
 
-	if (ep_write_all(ep_in_fd, hdr, sizeof(hdr)) ||
-	    (len && ep_write_all(ep_in_fd, p, len))) {
+	/* One deadline for header+payload: a stalled host must not
+	 * stack a fresh timeout per fragment. */
+	clock_gettime(CLOCK_MONOTONIC, &deadline);
+	deadline.tv_sec += EP_WRITE_TIMEOUT_SEC;
+	if (ep_write_all(ep_in_fd, hdr, sizeof(hdr), &deadline) ||
+	    (len && ep_write_all(ep_in_fd, p, len, &deadline))) {
 		logmsg("usb write len %u: %s\n", len, strerror(errno));
 		ep_broken = true;
 		return -1;
@@ -539,9 +654,12 @@ static void destroy_service(struct service *svc)
 	svc->pid = -1;
 }
 
-static void transport_reset(void)
+static void send_cnx(void);
+
+static void transport_reset(bool link_down)
 {
 	int i;
+	bool was_enabled = enabled;
 
 	for (i = 0; i < MAX_SERVICES; i++)
 		destroy_service(&services[i]);
@@ -562,8 +680,35 @@ static void transport_reset(void)
 				;
 		}
 	}
-	enabled = false;
+	/*
+	 * Local errors (write timeout, bad packet) do not disable
+	 * the gadget function: the host may reconnect without a new
+	 * SET_INTERFACE, so no fresh FUNCTIONFS_ENABLE will arrive.
+	 * Keep listening on ep_out (reader thread owns it) and
+	 * reopen ep_in on the same still-enabled endpoint; the
+	 * host's next CNXN re-establishes the session.  Only an
+	 * ep0 DISABLE/UNBIND means the link is really down.
+	 */
+	if (link_down) {
+		enabled = false;
+	} else {
+		enabled = was_enabled;
+		if (!ext_fds && enabled)
+			ensure_eps_open();
+	}
 	ep_broken = false;
+	/*
+	 * The host sent its CNXN long ago (possibly into the pipe
+	 * we just drained) and will not re-send it on this transport
+	 * connection.  Re-announce ourselves so the host's reader
+	 * sees a valid packet and re-handshakes; if it was mid-way
+	 * through the aborted packet it will checksum-fail, drop
+	 * the transport and reconnect, which also converges here.
+	 */
+	if (!link_down && was_enabled && !ext_fds && ep_in_fd >= 0) {
+		logmsg("transport reset: re-sending CNXN\n");
+		send_cnx();
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -1338,6 +1483,8 @@ static void handle_packet(uint32_t cmd, uint32_t arg0, uint32_t arg1,
 		 * processing destroys the service (QUIT, FAIL) it
 		 * sends its own CLSE. */
 		send_packet(PKT_OKAY, svc->local_id, arg0, NULL, 0);
+		if (ep_broken)
+			return;	/* transport reset at top of main loop */
 		if (is_sync)
 			sync_machine(svc);
 		else
@@ -1391,7 +1538,7 @@ static void handle_ep0_events(const unsigned char *buf, ssize_t len)
 		case FFS_DISABLE:
 		case FFS_UNBIND:
 			logmsg("disabled\n");
-			transport_reset();
+			transport_reset(true);
 			break;
 		default:
 			break;
@@ -1464,6 +1611,33 @@ int main(int argc, char **argv)
 
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGHUP, SIG_IGN);
+
+	/* USB write watchdog: SIGUSR1 (no SA_RESTART) interrupts a
+	 * main-thread FFS write blocked on a non-draining host; the
+	 * watchdog thread sends it when the packet deadline passes.
+	 * Must be installed before the watchdog thread starts. */
+	ep_wr_main_thread = pthread_self();
+	{
+		struct sigaction sa;
+		sigset_t set;
+
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = ep_wr_timeout_sig;
+		sigemptyset(&sa.sa_mask);
+		sa.sa_flags = 0;	/* no SA_RESTART: break syscalls */
+		sigaction(SIGUSR1, &sa, NULL);
+		sigemptyset(&set);
+		sigaddset(&set, SIGUSR1);
+		pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+	}
+	{
+		pthread_t tid;
+
+		if (pthread_create(&tid, NULL, ep_wr_watchdog_main, NULL) == 0)
+			pthread_detach(tid);
+		else
+			logmsg("usb write watchdog thread unavailable\n");
+	}
 
 	for (i = 0; i < MAX_SERVICES; i++) {
 		services[i].fd_in = services[i].fd_out =
@@ -1541,7 +1715,7 @@ int main(int argc, char **argv)
 
 		reap_children();
 		if (ep_broken)
-			transport_reset();
+			transport_reset(false);
 		if (enabled && !ext_fds &&
 		    (ep_out_fd < 0 || ep_in_fd < 0))
 			ensure_eps_open();
@@ -1681,7 +1855,7 @@ int main(int argc, char **argv)
 				}
 			}
 			if (dead)
-				transport_reset();
+				transport_reset(false);
 		}
 
 		/* service fds */
@@ -1709,6 +1883,8 @@ int main(int argc, char **argv)
 					logmsg("svc %u child read %zd (err=%d)\n", svc->local_id, n, is_err_fd);
 					svc_child_output(svc, is_err_fd,
 							 io_buf, n);
+					if (ep_broken)
+						break;	/* reset next loop pass */
 				} else if (n == 0 ||
 					   (n < 0 && errno != EAGAIN &&
 					    errno != EINTR && errno != EWOULDBLOCK)) {

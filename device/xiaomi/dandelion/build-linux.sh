@@ -125,7 +125,7 @@ for app in sh uname cat ls dmesg head echo sleep date touch sync mount \
 	ln -sf busybox "$TMP/root/bin/$app"
 done
 # Initramfs command dispatch: /bin/<cmd> -> /init (argv[0] dispatch).
-for cmd in batt clk deferred drm earpiece hp i2c i2cread i2cscan irq \
+for cmd in batt clk cops deferred drm earpiece hp i2c i2cread i2cscan irq \
 	loopback mdalive mdbin mdboot mdbootmd mdbootmdonly mdbootromonly \
 	mdcert mdconst mddump mdimg mdk mdpower mdscan mdsram mdstate \
 	mdstrings pinmux play power probe rec reg regs sine sndlist sound; do

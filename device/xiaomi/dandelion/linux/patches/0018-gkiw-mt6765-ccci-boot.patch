@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..675915624
+index 000000000..e91cf698d
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,3545 @@
+@@ -0,0 +1,3896 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -476,6 +476,61 @@ index 000000000..675915624
 +		pr_cont(" %08x", rd(c, c->smem, b + 32 + i * 4));
 +	pr_cont("\n");
 +	ccci_dump_ascii(c, b + 32, 0x100, "ringrx");
++}
++
++/*
++ * CCB ctrl shared-memory initialization (smem offset 96K, 4K region).
++ * On stock, mdinit initializes these 64B per-config structs (guard
++ * magics + page/buffer sizes from the vendor ccb_configs table)
++ * before powering the MD; the MD's logging (shm_bm) task waits for
++ * them at bootinit end and asserts after ~3 s without them.
++ * Layout per config (buffer_header): DL {guard, alloc, free, read,
++ * write, page_size, data_buff_size, guard_e} then UL likewise.
++ * Table from vendor mt6765 ccb_configs[] (dl_page, ul_page,
++ * dl_buff, ul_buff).
++ */
++static const struct {
++	u32 dl_page, ul_page, dl_buff, ul_buff;
++} ccci_ccb_configs[] = {
++	{ 1024, 1024, 32768, 32768 },	/* 0 DHL Ctrl */
++	{ 20480, 128, 122880, 128 },	/* 1 DHL exception */
++	{ 512, 1024, 36864, 32768 },	/* 2 DHL PS */
++	{ 512, 128, 32768, 128 },	/* 3 HWLOGGER1 */
++	{ 512, 128, 32768, 128 },	/* 4 HWLOGGER2 */
++	{ 512, 128, 131072, 128 },	/* 5 HWLOGGER3 */
++	{ 128, 128, 128, 128 },		/* 6-16 dummy */
++	{ 128, 128, 128, 128 },
++	{ 128, 128, 128, 128 },
++	{ 128, 128, 128, 128 },
++	{ 128, 128, 128, 128 },
++	{ 128, 128, 128, 128 },
++	{ 128, 128, 128, 128 },
++	{ 128, 128, 128, 128 },
++	{ 128, 128, 128, 128 },
++	{ 128, 128, 128, 128 },
++	{ 128, 128, 128, 128 },
++	{ 128, 128, 128, 640 },		/* 17 dummy pad */
++	{ 512, 1024, 16384, 16384 },	/* 18 MD_MONITOR */
++	{ 66560, 66560, 532480, 532480 },/* 19 META */
++};
++
++static void ccci_ccb_ctrl_init(struct mtk_ccci *c)
++{
++	u32 base = 96 * 1024;
++	int i;
++
++	for (i = 0; i < (int)ARRAY_SIZE(ccci_ccb_configs); i++) {
++		u32 off = base + i * 64;
++
++		wr(c, c->smem, off + 0, 0xaabbccddu);	/* dl_guard */
++		wr(c, c->smem, off + 20, ccci_ccb_configs[i].dl_page);
++		wr(c, c->smem, off + 24, ccci_ccb_configs[i].dl_buff);
++		wr(c, c->smem, off + 28, 0xeeff0011u);	/* dl_guard_e */
++		wr(c, c->smem, off + 32, 0xaabbccddu);	/* ul_guard */
++		wr(c, c->smem, off + 52, ccci_ccb_configs[i].ul_page);
++		wr(c, c->smem, off + 56, ccci_ccb_configs[i].ul_buff);
++		wr(c, c->smem, off + 60, 0xeeff0011u);	/* ul_guard_e */
++	}
 +}
 +
 +static void ccci_ring_init(struct mtk_ccci *c)
@@ -1199,17 +1254,38 @@ index 000000000..675915624
 +
 +	op_id = get_unaligned_le32(pkt + 16);
 +	para_num = get_unaligned_le32(pkt + 20);
++	/*
++	 * Ring 1 carries many CCCI channels demuxed by header.channel
++	 * (low 16 bits; MD adds seq in bits 16-30 + flag bit31).
++	 * Only CCCI_RPC_RX (32) is RPC; everything else (IPC 34,
++	 * IMSM 169, ...) is consumed without replying — replying
++	 * RPC garbage to them faults the MD RPC task.
++	 */
++	{
++		u32 chan = get_unaligned_le32(pkt + 8) & 0xffffu;
++
++		if (chan != 32) {
++			static u32 nonrpc_logged[4];
++
++			if (chan == 34 && nonrpc_logged[0] < 8) {
++				nonrpc_logged[0]++;
++				dev_info(c->dev,
++					 "ring1 IPC packet msg=%#x (consumed)\n",
++					 op_id);
++			} else if (nonrpc_logged[1] < 16) {
++				nonrpc_logged[1]++;
++				dev_info(c->dev,
++					 "ring1 ch=%u len=%u non-RPC (consumed)\n",
++					 chan, data_len);
++			}
++			return;
++		}
++	}
 +	dev_info(c->dev,
 +		 "ring1 RPC op=%#x para=%u ch=%#x data0=%#x data1=%#x res=%#x\n",
 +		 op_id, para_num, get_unaligned_le32(pkt + 8),
 +		 get_unaligned_le32(pkt + 0), get_unaligned_le32(pkt + 4),
 +		 get_unaligned_le32(pkt + 12));
-+	if ((get_unaligned_le32(pkt + 8) & 0x7fffffffu) == 34) {
-+		/* CCCI_IPC_RX packet from MD: consume, no RPC reply. */
-+		dev_info(c->dev, "ring1 IPC packet msg=%#x (consumed)\n",
-+			 op_id);
-+		return;
-+	}
 +	if (para_num > 6)
 +		para_num = 6;
 +	off = 24;
@@ -2782,6 +2858,102 @@ index 000000000..675915624
 +	ccci_ring_send(c, 4, reply, total);
 +}
 +
++/* Set when an AT+COPS=? response with a network list arrives. */
++static bool ccci_at_cops_seen;
++/* Set when the modem reports +EIND: 128 (USIM ready stage). */
++static bool ccci_at_eind128;
++
++/*
++ * Ring-5 AT port (CCCI_UART2_RX=10 from MD): packets are
++ * ccci_header + raw AT payload.  Log payload as text.
++ */
++static void ccci_handle_ring5(struct mtk_ccci *c)
++{
++	static u8 pkt[4096];
++	u32 b = ccci_ring_base(5);
++	u32 rxbuf = b + 32;
++	u32 rxlen = rd(c, c->smem, b + 16);
++	u32 rxr = rd(c, c->smem, b + 8);
++	u32 rxw = rd(c, c->smem, b + 12);
++	u32 avail, phdr[2], data_len, aligned, i;
++	char text[600];
++
++	if (!rxlen)
++		return;
++	avail = (rxw >= rxr) ? rxw - rxr : rxlen - (rxr - rxw);
++	if (avail < 8 + 16 + 8)
++		return;
++	ccci_rb_read(c, rxbuf, rxlen, rxr, phdr, sizeof(phdr));
++	if (phdr[0] != CCCI_PKG_HDR_MAGIC) {
++		dev_warn(c->dev, "ring5 bad pkg magic %#x, dropping %u\n",
++			 phdr[0], avail);
++		wr(c, c->smem, b + 8, rxw);
++		return;
++	}
++	data_len = phdr[1];
++	aligned = (data_len + 7) & ~7u;
++	if (data_len < 16 || data_len > sizeof(pkt) ||
++	    8 + aligned + 8 > avail)
++		return;
++	ccci_rb_read(c, rxbuf, rxlen, rxr + 8, pkt, data_len);
++	wr(c, c->smem, b + 8, (rxr + 8 + aligned + 8) % rxlen);
++	if (data_len <= 16)
++		return;
++	data_len -= 16;
++	if (data_len > sizeof(text) - 1)
++		data_len = sizeof(text) - 1;
++	for (i = 0; i < data_len; i++) {
++		u8 ch = pkt[16 + i];
++
++		text[i] = ch == '\r' ? '~' : ch == '\n' ? ' ' :
++			  (ch == '\t' || (ch >= 32 && ch < 127)) ?
++			  (char)ch : '.';
++	}
++	text[data_len] = '\0';
++	/* Only count responses that carry an operator: a network
++	 * list ("+COPS: (...)"), or a numeric registration with a
++	 * non-empty quoted MCC/MNC ("+COPS: 0,2,\"20801\",..." /
++	 * MTK's "+EOPS: 0,2,\"20801\",...").  Bare "+COPS: 0" and
++	 * "+EOPS: 0,2,\"\",1" (unregistered) do not count. */
++	if (strstr(text, "+COPS: ("))
++		ccci_at_cops_seen = true;
++	{
++		/* Numeric operator in COPS or MTK EOPS form.
++		 * (AT+COPS? alone only ever returns the mode
++		 * field on this firmware — "+COPS: 0" even when
++		 * registered; stock RIL polls EOPS? for the
++		 * numeric MCC/MNC.  The modem also tends to
++		 * assert in errc_chm ~20 s after registration,
++		 * so stop as soon as either form answers.) */
++		const char *p = strstr(text, ",2,\"");
++
++		if (p && p[4] >= '0' && p[4] <= '9' &&
++		    (strstr(text, "+COPS:") || strstr(text, "+EOPS:")))
++			ccci_at_cops_seen = true;
++	}
++	if (strstr(text, "+EIND: 128"))
++		ccci_at_eind128 = true;
++	dev_info(c->dev, "AT RX: %s\n", text);
++}
++
++/* Send a raw AT command string on ring 5 (CCCI_UART2_TX=12). */
++static void ccci_send_at(struct mtk_ccci *c, const char *cmd)
++{
++	u8 pkt[256];
++	u32 len = strlen(cmd);
++
++	if (16 + len > sizeof(pkt))
++		return;
++	memset(pkt, 0, sizeof(pkt));
++	put_unaligned_le32(0, pkt + 0);
++	put_unaligned_le32(16 + len, pkt + 4);
++	put_unaligned_le32(12, pkt + 8);	/* CCCI_UART2_TX */
++	put_unaligned_le32(0, pkt + 12);
++	memcpy(pkt + 16, cmd, len);
++	ccci_ring_send(c, 5, pkt, 16 + len);
++	dev_info(c->dev, "AT TX: %s", cmd);
++}
++
 +/* Dump and consume one packet from ring q (protocol not yet handled). */
 +static void ccci_dump_packet(struct mtk_ccci *c, int q)
 +{
@@ -2848,6 +3020,29 @@ index 000000000..675915624
 + * Wire: ccci_header(ch=CCCI_IPC_TX=36) + ccci_ipc_ilm +
 + * local_para{ref_count,reserved,msg_len=20,timeinfo[4]}.
 + */
++/*
++ * Post-HS2 liveness heartbeat for init's watchdog daemon: stamps
++ * /gkiw-ccci-heartbeat (mtime) while the service loop runs, so the
++ * daemon keeps petting TOPRGU during long modem-idle periods
++ * (e.g. a COPS scan) but still resets if the loop wedges.
++ */
++static struct file *ccci_hb_file;
++
++static void ccci_stamp_heartbeat(struct mtk_ccci *c)
++{
++	loff_t pos = 0;
++
++	if (!ccci_hb_file) {
++		ccci_hb_file = filp_open("/gkiw-ccci-heartbeat",
++					 O_WRONLY | O_CREAT, 0644);
++		if (IS_ERR(ccci_hb_file)) {
++			ccci_hb_file = NULL;
++			return;
++		}
++	}
++	kernel_write(ccci_hb_file, "x", 1, &pos);
++}
++
 +static void ccci_send_time(struct mtk_ccci *c)
 +{
 +	/* Vendor-exact wire format (port_ipc_kernel_write): header +
@@ -2973,6 +3168,12 @@ index 000000000..675915624
 +		int allq_seen = 0;
 +		int idle_iters = 0;
 +		int next_time_i = 0;
++		int hs2_iters = 0;
++		bool hs2_done = false;
++		int at_sent = 0;
++		int stage_iters = 0;
++		int cops_tries = 0;
++		u64 last_cops_ns = 0;
 +		u32 last = 0xffffffffu;
 +
 +		/* The vendor FSM allows 30 s for HS1+HS2 on stock;
@@ -2981,10 +3182,18 @@ index 000000000..675915624
 +		 * restore ops before HS2, so allow up to 90 s.  The
 +		 * loop pets the AP watchdog throughout.
 +		 */
-+		for (i = 0; i < 36000; i++) {
++		for (i = 0; ; i++) {
 +			u32 rxw0;
 +
-+			ccci_pet_ap_wdt(c);
++			if (!hs2_done && i >= 36000)
++				break;
++			/* Pre-HS2 the init thread is blocked in this
++			 * syscall, so pet here.  Post-HS2, pet only on
++			 * packet activity (below) so a wedged host
++			 * transport still resets via TOPRGU.
++			 */
++			if (!hs2_done)
++				ccci_pet_ap_wdt(c);
 +			/* CLIB time sync is normally post-HS2 on stock;
 +			 * sending it early wedges ring 1 (see the
 +			 * one-shot send below, gated on DTSI + idle).
@@ -3078,6 +3287,8 @@ index 000000000..675915624
 +							ccci_handle_ring1(c);
 +						else if (q == 4)
 +							ccci_handle_ring4(c);
++						else if (q == 5)
++							ccci_handle_ring5(c);
 +						else
 +							ccci_dump_packet(c, q);
 +					}
@@ -3090,6 +3301,8 @@ index 000000000..675915624
 +				if (!worked)
 +					usleep_range(1000, 2000);
 +				idle_iters = worked ? 0 : idle_iters + 1;
++				if (hs2_done && worked)
++					ccci_stamp_heartbeat(c);
 +			}
 +			/* CLIB time sync stays disabled pre-HS2: periodic
 +			 * sends after DTSI also go unconsumed (ring-1
@@ -3100,18 +3313,134 @@ index 000000000..675915624
 +			 */
 +			(void)next_time_i;
 +			(void)idle_iters;
-+			rxw0 = rd(c, c->smem, 0x2800c);
-+			if (rxw0) {
-+				dev_info(c->dev,
-+					 "ring0 rx write=%#x hdr=%#x/%#x/%#x/%#x\n",
-+					 rxw0, rd(c, c->smem, 0x28020),
-+					 rd(c, c->smem, 0x28024),
-+					 rd(c, c->smem, 0x28028),
-+					 rd(c, c->smem, 0x2802c));
-+				break;
++			/* Ring0 control packets: HS2 first (ACK it like
++			 * stock: 16B {0xFFFFFFFF, 0, CCCI_CONTROL_TX=1, 0}
++			 * via ccci_port_send_msg_to_md), then keep
++			 * serving all rings indefinitely.
++			 */
++			{
++				u32 b0 = ccci_ring_base(0);
++				u32 rxlen0 = rd(c, c->smem, b0 + 16);
++
++				rxw0 = rd(c, c->smem, b0 + 12);
++				while (rxlen0 && rd(c, c->smem, b0 + 8) != rxw0) {
++					u32 rxr0 = rd(c, c->smem, b0 + 8);
++					u32 phdr[2], dlen, al;
++
++					ccci_rb_read(c, b0 + 32, rxlen0, rxr0,
++						     phdr, sizeof(phdr));
++					if (phdr[0] != CCCI_PKG_HDR_MAGIC) {
++						wr(c, c->smem, b0 + 8, rxw0);
++						break;
++					}
++					dlen = phdr[1];
++					al = (dlen + 7) & ~7u;
++					dev_info(c->dev,
++						 "ring0 pkt len=%u words: %08x %08x %08x %08x\n",
++						 dlen,
++						 rd(c, c->smem, b0 + 32 + ((rxr0 + 8) % rxlen0)),
++						 rd(c, c->smem, b0 + 32 + ((rxr0 + 12) % rxlen0)),
++						 rd(c, c->smem, b0 + 32 + ((rxr0 + 16) % rxlen0)),
++						 rd(c, c->smem, b0 + 32 + ((rxr0 + 20) % rxlen0)));
++					wr(c, c->smem, b0 + 8,
++					   (rxr0 + 8 + al + 8) % rxlen0);
++					if (!hs2_done) {
++						/* Stock sends CCISM_SHM_INIT
++						 * (0x119) on CCCI_SYSTEM_TX (3)
++						 * at READY (scp sync work); a
++						 * CONTROL msg 0 packet re-triggers
++						 * MD's HS2 state machine and faults
++						 * ccci_apis.
++						 */
++						u8 ack[16] = { 0 };
++
++						hs2_done = true;
++						c->booted = true;
++						/* Re-arm the AT sequence if
++						 * this HS2 follows an EE/modem
++						 * restart (stale stage/flags
++						 * from the previous boot). */
++						if (at_sent >= 4) {
++							at_sent = 0;
++							ccci_at_eind128 = false;
++							ccci_at_cops_seen = false;
++						}
++						put_unaligned_le32(0xffffffffu,
++								   ack + 0);
++						put_unaligned_le32(0x119, ack + 4);
++						put_unaligned_le32(3, ack + 8);
++						put_unaligned_le32(0, ack + 12);
++						ccci_ring_send(c, 0, ack,
++							       sizeof(ack));
++						dev_info(c->dev,
++							 "HS2 seen: CCISM_SHM_INIT sent, serving post-HS2\n");
++					}
++					if (hs2_done)
++						ccci_stamp_heartbeat(c);
++					rxw0 = rd(c, c->smem, b0 + 12);
++				}
 +			}
 +			cld = ccci_cldma_poll(c);
-+			if (cld || (rch & BIT(D2H_SRAM)))
++			if (hs2_done && cld)
++				ccci_stamp_heartbeat(c);
++			if (hs2_done) {
++				hs2_iters++;
++				/* AT bring-up sequence, mirroring stock
++				 * mtkfusionrild (observed via strace of
++				 * stock boot and an MD-reset re-init):
++				 * stock never sends COPS/EFUN after an
++				 * MD reset; it sends AT+ERAT=6,4 once
++				 * (preferred RAT, from the persisted
++				 * network-type setting) and the modem
++				 * then autocamps.  Without ERAT this
++				 * modem stays unregistered (COPS ->
++				 * +CME ERROR: 3, EOPS numeric empty,
++				 * CSQ 99,99); AT+EFUN is rejected with
++				 * ERROR/+ENVSIGERR on the ring-5 port.
++				 * Sequence: AT, ERAT=6,4 (after
++				 * SIM-ready +EIND: 128), CFUN=1, wait
++				 * for it to complete, COPS=3,2
++				 * (numeric), then rotate COPS? /
++				 * EOPS? until an operator (MCC/MNC)
++				 * comes back.
++				 */
++				if (!at_sent && hs2_iters > 200) {
++					ccci_send_at(c, "AT\r");
++					at_sent = 1;
++				} else if (at_sent == 1 && ccci_at_eind128) {
++					ccci_send_at(c, "AT+ERAT=6,4\r");
++					at_sent = 2;
++					stage_iters = hs2_iters;
++				} else if (at_sent == 2 &&
++					   hs2_iters > stage_iters + 400) {
++					ccci_send_at(c, "AT+CFUN=1\r");
++					at_sent = 3;
++					stage_iters = hs2_iters;
++				} else if (at_sent == 3 &&
++					   hs2_iters > stage_iters + 2400) {
++					ccci_send_at(c, "AT+COPS=3,2\r");
++					at_sent = 4;
++					last_cops_ns = ktime_get_ns();
++				} else if (at_sent == 4 && !ccci_at_cops_seen &&
++					   cops_tries < 60 &&
++					   ktime_get_ns() - last_cops_ns >
++					   6ULL * NSEC_PER_SEC) {
++					/* No AT+COPS=? here: on this
++					 * firmware the test command
++					 * triggers a PLMN scan that
++					 * asserts in errc_chm (~11 s in);
++					 * stock only polls COPS?/EOPS?
++					 * and lets autocamp register. */
++					const char *cmd =
++						(cops_tries % 3 == 2) ?
++						"AT+EOPS?\r" : "AT+COPS?\r";
++
++					ccci_send_at(c, cmd);
++					cops_tries++;
++					last_cops_ns = ktime_get_ns();
++				}
++			}
++			if (!hs2_done && (cld || (rch & BIT(D2H_SRAM))))
 +				break;
 +		}
 +		d1 = rd(c, c->ccif_ap, CCIF_CHDATA + 0x4);
@@ -3148,6 +3477,10 @@ index 000000000..675915624
 +		 rd(c, c->smem, 0xdc408), rd(c, c->smem, 0xdc40c),
 +		 rd(c, c->smem, 0xdc410), rd(c, c->smem, 0xdc414),
 +		 rd(c, c->smem, 0xdc418), rd(c, c->smem, 0xdc41c));
++	dev_info(c->dev, "ccbctrl (smem+0x18000):");
++	for (i = 0; i < 64; i++)
++		pr_cont(" %08x", rd(c, c->smem, 0x18000 + i * 4));
++	pr_cont("\n");
 +	dev_info(c->dev,
 +		 "gates ifr3=%#x ifr4=%#x ifr5=%#x magic=%#x mdss=%#x/%#x/%#x/%#x\n",
 +		 rd(c, c->infra, 0x88), rd(c, c->infra, 0xa4),
@@ -3400,24 +3733,16 @@ index 000000000..675915624
 +	for (int attempt = 0; attempt < 1; attempt++) {
 +	ccci_gates_on(c);
 +	memset_io(c->smem, 0, CCCI_SMEM_SIZE);
++	ccci_ccb_ctrl_init(c);
 +	ccci_ring_init(c);
 +	ccci_ccif_reset(c);
 +	ccci_emim_probe(c);
-+	{
-+		u32 before = rd(c, c->mdram, 0x3000000);
-+
-+		wr(c, c->mdram, 0x3000000, 0x5a5a5a5au);
-+		dev_info(dev, "mdram rw test @+0x3000000: before=%#x after=%#x\n",
-+			 before, rd(c, c->mdram, 0x3000000));
-+	}
++	/* NOTE: no mdram write tests here anymore: offset 0x3000000
++	 * sits just past the main image where the MD heap/shm_bm
++	 * pool metadata may live; scribbling there correlated with
++	 * late shm_bm asserts.
++	 */
 +	ccci_emim_set(c, 30, 0x8e000000, 0x9dff0000, 0xba8b70, 0xb6db6d);
-+	{
-+		u32 before = rd(c, c->mdram, 0x3000000);
-+
-+		wr(c, c->mdram, 0x3000000, 0xa5a5a5a5u);
-+		dev_info(dev, "mdram rw after emim unprotect: before=%#x after=%#x\n",
-+			 before, rd(c, c->mdram, 0x3000000));
-+	}
 +	{
 +		static const u32 offs[] = {
 +			0, 0x1000, 0x100000, 0x1000000, 0x1590000, 0x1600000,
@@ -3506,8 +3831,34 @@ index 000000000..675915624
 +}
 +static DEVICE_ATTR_WO(boot);
 +
++/* Write an AT command string (without terminator) to send to the MD. */
++static ssize_t at_store(struct device *dev, struct device_attribute *attr,
++			const char *buf, size_t count)
++{
++	struct mtk_ccci *c = dev_get_drvdata(dev);
++	char cmd[256];
++	size_t len = count;
++
++	while (len && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
++		len--;
++	if (len >= sizeof(cmd))
++		len = sizeof(cmd) - 1;
++	memcpy(cmd, buf, len);
++	cmd[len] = '\0';
++	if (len && cmd[len - 1] != '\r') {
++		if (len + 1 >= sizeof(cmd))
++			return count;
++		cmd[len++] = '\r';
++		cmd[len] = '\0';
++	}
++	ccci_send_at(c, cmd);
++	return count;
++}
++static DEVICE_ATTR_WO(at);
++
 +static struct attribute *ccci_attrs[] = {
 +	&dev_attr_boot.attr,
++	&dev_attr_at.attr,
 +	NULL,
 +};
 +ATTRIBUTE_GROUPS(ccci);

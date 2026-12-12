@@ -1395,6 +1395,9 @@ static void handle(const char *line)
 		mdbin_to_tty();
 	} else if (!strcmp(line, "mdk")) {
 		write_file("/sys/bus/platform/devices/md-ccci/boot", "1");
+	} else if (!strcmp(line, "cops")) {
+		write_file("/sys/bus/platform/devices/md-ccci/at",
+			   "AT+COPS=?\r");
 	} else if (!strcmp(line, "mdalive")) {
 		mdalive_to_tty();
 	} else if (!strcmp(line, "mdsram")) {
@@ -1455,6 +1458,9 @@ static void ap_wdt_pet(void)
 		*ap_wdt_restart = 0x1971;	/* WDT_RESTART key */
 }
 
+/* Defined below (gadget setup); declared here for the console. */
+static int adbd_started;
+
 static void console_loop(void)
 {
 	char line[128];
@@ -1465,7 +1471,13 @@ static void console_loop(void)
 		ssize_t n = read(tty, &c, 1);
 
 		if (n < 0) {
-			ap_wdt_pet();
+			/* Idle petting only in ACM-only mode (no
+			 * watchdog daemon then); with adbd up, the
+			 * daemon owns the TOPRGU so a wedged adbd
+			 * still resets the board.
+			 */
+			if (!adbd_started)
+				ap_wdt_pet();
 			usleep(100000);
 			continue;
 		}
@@ -1497,8 +1509,6 @@ static void console_loop(void)
  * once adbd has reported its descriptors ready.
  */
 #define GADGET "/sys/kernel/config/usb_gadget/g1"
-
-static int adbd_started;
 
 static int gadget_write(const char *path, const char *fmt, ...)
 {
@@ -1880,6 +1890,13 @@ static void watchdog_daemon(void)
 		if (stat("/gkiw-heartbeat", &st) == 0 &&
 		    st.st_mtime > last)
 			last = st.st_mtime;
+		/* CCCI service loop stamps this while it runs
+		 * (post-HS2), keeping the board up through long
+		 * modem-idle periods even if adbd wedges.
+		 */
+		if (stat("/gkiw-ccci-heartbeat", &st) == 0 &&
+		    st.st_mtime > last)
+			last = st.st_mtime;
 		now = time(NULL);
 		if (now - last <= 5 || now - boot < 60)
 			ap_wdt_pet();
@@ -1924,8 +1941,11 @@ static void kmsg_logger(void)
 		/* n < sent means the ring wrapped: resend all. */
 		have = (size_t)n >= sent ? sent : 0;
 		{
-			int tries = 0;
-
+			/* Dedicated logger process: block-retry on
+			 * EAGAIN instead of dropping (the initial
+			 * backlog dump is ~200 KB and the host reader
+			 * drains slower than we produce it).
+			 */
 			while ((size_t)n > have) {
 				ssize_t w = write(out, buf + have,
 						  (size_t)n - have);
@@ -1938,12 +1958,15 @@ static void kmsg_logger(void)
 					close(out);
 					out = open("/dev/ttyGS0",
 						   O_WRONLY | O_NONBLOCK);
-					if (out < 0)
-						break;
+					if (out < 0) {
+						usleep(100000);
+						out = open("/dev/ttyGS0",
+							   O_WRONLY | O_NONBLOCK);
+						if (out < 0)
+							break;
+					}
 					continue;
 				}
-				if (++tries > 20) /* ~200 ms, drop */
-					break;
 				usleep(10000);
 			}
 		}
@@ -1958,7 +1981,7 @@ static const char *const gkiw_commands[] = {
 	"batt", "clk", "deferred", "dmesg", "drm", "earpiece", "help",
 	"hp", "i2c", "i2cread", "i2cscan", "irq", "loopback", "ls",
 	"mdalive", "mdbin", "mdboot", "mdbootmd", "mdbootmdonly",
-	"mdbootromonly", "mdcert", "mdconst", "mddump", "mdimg", "mdk",
+	"cops", "mdbootromonly", "mdcert", "mdconst", "mddump", "mdimg", "mdk",
 	"mdpower", "mdscan", "mdsram", "mdstate", "mdstrings", "pinmux",
 	"play", "power", "probe", "pstore", "rec", "reg", "regs", "reset",
 	"sine", "sndlist", "sound", "udc", "uname",
@@ -2007,6 +2030,51 @@ static int dispatch_command(int argc, char **argv)
 	return 1;
 }
 
+/*
+ * Android BCB lives in the "para" partition (command field at
+ * offset 0: "bootonce-bootloader" etc. set by `reboot bootloader`).
+ * LK honors it on every reset and our kernel never clears it, so
+ * the board would land in LK fastboot forever.  Clear the command
+ * field once at boot (LK already acted on it for this boot).
+ */
+static void clear_bcb(void)
+{
+	int i;
+
+	for (i = 1; i < 64; i++) {
+		char path[128], devpath[64];
+		char buf[256];
+		int fd, n;
+
+		snprintf(path, sizeof(path),
+			 "/sys/class/block/mmcblk0p%d/uevent", i);
+		fd = open(path, O_RDONLY);
+		if (fd < 0)
+			continue;
+		n = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (n <= 0)
+			continue;
+		buf[n] = '\0';
+		if (!strstr(buf, "PARTNAME=para"))
+			continue;
+		snprintf(devpath, sizeof(devpath), "/dev/mmcblk0p%d", i);
+		fd = open(devpath, O_RDWR);
+		if (fd < 0)
+			return;
+		n = read(fd, buf, 32);
+		if (n == 32 && !memcmp(buf, "boot", 4)) {
+			memset(buf, 0, 32);
+			lseek(fd, 0, SEEK_SET);
+			if (write(fd, buf, 32) == 32)
+				klog("gkiw: cleared BCB boot command\n");
+			fsync(fd);
+		}
+		close(fd);
+		return;
+	}
+}
+
 int main(int argc, char **argv)
 {
 	int i;
@@ -2024,6 +2092,7 @@ int main(int argc, char **argv)
 	mkdir("/sys/fs/pstore", 0755);
 	mount("pstore", "/sys/fs/pstore", "pstore", 0, NULL);
 	mount("debugfs", "/sys/kernel/debug", "debugfs", 0, NULL);
+	clear_bcb();
 
 	/*
 	 * Stock NVRAM partitions for the CCCI FS proxy in the kernel
