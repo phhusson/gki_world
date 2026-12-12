@@ -759,21 +759,21 @@ ERAT/CFUN/COPS/EOPS all succeed, URCs parse, camp and
 `+EOPS: 0,2,"20801",1` reproduce.  The full stock APN
 provisioning sequence (EAPNLOCK/EAPNSET incl. mms/sos/ims
 profiles, EPDNCFG, EIAAPN) is accepted on DLCI1, but
-`AT+EAPNACT` (and `AT+CGATT=1`) still return instant ERROR
-in every state tried (pre/post camp, DLCI1/2, raw) — the
-modem gates PDN activation on something else (leading
-candidate: CLDMA net-port readiness/IPC state, which we
-only poll, never fully service).  The errc_chm assert at
-camp+23 s therefore persists (EE decoded via vendor
+`AT+EAPNACT`, `AT+CGATT=1` and `AT+CGACT=1,1` (CGDCONT is
+accepted) all return instant ERROR in every state tried
+(pre/post camp, DLCI1/2, raw), and starting the CLDMA UL
+queues at init does not change that.  The errc_chm assert
+at camp+23 s therefore persists (EE decoded via vendor
 `EX_OVERVIEW_T` v3: ASSERT errc_chm_main.c:8832, para2=1,
 LR 0x904fcda9; firmware RE base-pinning via multi-string
 pointer scans was inconclusive across sub-images).
-Next: implement CLDMA net servicing (RX drain is stubbed
-in `ccci_cldma_poll`) and retest EAPNACT; or pin sub-image
-bases from LK to finish the RE at line 8832.  EE recovery
-restarts the modem and the driver re-arms the AT/mux
-sequence at the next HS2, so the MCC/MNC readout remains
-repeatable.
+Next: find the modem-internal gate for PS activation
+(CLMA net-port IPC/readiness beyond HW queue start, or
+registration RAT state — EOPS rat field is 1 here vs
+stock's LTE camp), or pin sub-image bases from LK to
+finish the RE at line 8832.  EE recovery restarts the
+modem and the driver re-arms the AT/mux sequence at the
+next HS2, so the MCC/MNC readout remains repeatable.
 
 Watchdog/adbd side effects fixed along the way: post-HS2 CCCI
 loop no longer pets TOPRGU unconditionally (heartbeat file stamps

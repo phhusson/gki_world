@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..74ba3a791
+index 000000000..a12be2325
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,4311 @@
+@@ -0,0 +1,4320 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -106,6 +106,7 @@ index 000000000..74ba3a791
 +#define CLDMA_SO_RESUME_CMD	0x0408	/* PDN */
 +#define CLDMA_SO_START_ADDR_4MSB 0x040c
 +#define CLDMA_DL_MTU_SIZE	0x0418
++#define CLDMA_UL_START_CMD	0x0030	/* PDN */
 +#define CLDMA_UL_START_ADDR_0	0x0000	/* PDN */
 +#define CLDMA_UL_START_ADDR_BK_0 0x0004	/* AO */
 +#define CLDMA_Q_N		4
@@ -934,6 +935,11 @@ index 000000000..74ba3a791
 +	/* Start all four RX queues, like the vendor's ALL_QUEUE bitmap. */
 +	wr(c, c->cldma_pdn, CLDMA_SO_START_CMD, 0xf);
 +	(void)rd(c, c->cldma_pdn, CLDMA_SO_START_CMD);
++	/* Start UL (TX) queues too: vendor writes UL_START_CMD
++	 * on first TX packet; starting them empty here lets the
++	 * modem see the AP data path as ready before any TX. */
++	wr(c, c->cldma_pdn, CLDMA_UL_START_CMD, 0xf);
++	(void)rd(c, c->cldma_pdn, CLDMA_UL_START_CMD);
 +	c->cldma_started = true;
 +	dev_info(c->dev,
 +		 "CLDMA 4RXq started gpd=%pad buf=%pad ao_sar0=%#x ao_cur0=%#x pdn_tx=%#x ao_txbk=%#x\n",
@@ -3813,22 +3819,25 @@ index 000000000..74ba3a791
 +						last_cops_ns = ktime_get_ns();
 +					}
 +				} else if (at_sent == 13 && ccci_at_cops_seen &&
-+					   apn_retried < 4 &&
++					   apn_retried < 6 &&
 +					   hs2_iters > stage_iters + 400) {
 +					/* EAPNACT may only be accepted
 +					 * once registered (and PS-attached
 +					 * / IMS-configured): after camp,
-+					 * send CGATT=1 + EIMSCFG on the
-+					 * voice DLCI, then retry the
++					 * send CGATT=1 + EIMSCFG +
++					 * CGDCONT + CGACT on the voice
++					 * DLCI, then retry the MTK
 +					 * activations on DLCI1. */
 +					static const char *const act_cmds[] = {
 +						"AT+CGATT=1\r",
 +						"AT+EIMSCFG=0,0,0,0,1,1\r",
++						"AT+CGDCONT=1,\"IP\",\"plus.mnc001.mcc260.gprs\"\r",
++						"AT+CGACT=1,1\r",
 +						"AT+EAPNACT=1,\"ims\",\"ims\",0\r",
 +						"AT+EAPNACT=1,\"plus\",\"default\",0\r",
 +					};
 +
-+					if (apn_retried < 2)
++					if (apn_retried < 4)
 +						ccci_send_at(c, act_cmds[apn_retried]);
 +					else
 +						ccci_gsm_send(c, 1, 0xEF,
