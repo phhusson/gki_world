@@ -130,7 +130,24 @@
  }
  
  /*
-@@ -524,9 +573,422 @@
+@@ -505,6 +554,16 @@
+ 		return 0;
+ 	}
+ 
++	if (!strcmp(name, "battery-temp")) {
++		int deci;
++
++		ret = pm8909_battery_temp(&deci);
++		if (ret)
++			return ret;
++		snprintf(value, len, "%d", deci);
++		return 0;
++	}
++
+ 	ret = pm8909_charger_status(&online, &charging);
+ 	if (ret)
+ 		return ret;
+@@ -524,9 +583,422 @@
  	return 0;
  }
  
@@ -553,7 +570,7 @@
  
  	gkiw_set_usb_serial();
  	gkiw_usb_clock_init();
-@@ -555,6 +1017,11 @@
+@@ -555,6 +1027,11 @@
  	 * unattended APCS watchdog would reset the board mid-fastboot.
  	 */
  	gkiw_wdt_disarm();
