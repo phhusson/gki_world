@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..a12be2325
+index 000000000..e58c35e02
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,4320 @@
+@@ -0,0 +1,4343 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -3184,8 +3184,9 @@ index 000000000..a12be2325
 +	u32 len = strlen(cmd);
 +
 +	if (ccci_mux_established) {
-+		/* Voice AT on DLCI 2 once the mux is up. */
-+		ccci_gsm_send(c, 2, 0xEF, cmd, len);
++		/* Voice AT on DLCI 61 once the mux is up
++		 * (stock RIL voice/operator channel). */
++		ccci_gsm_send(c, 61, 0xEF, cmd, len);
 +		dev_info(c->dev, "AT TX: %s", cmd);
 +		return;
 +	}
@@ -3719,12 +3720,16 @@ index 000000000..a12be2325
 +						static const u8 f2[] = {
 +							0xF9, 0x0B, 0x3F, 0x01, 0x59, 0xF9,
 +						};
++						static const u8 f61[] = {
++							0xF9, 0xF7, 0x3F, 0x01, 0x3C, 0xF9,
++						};
 +						u8 pkt[64];
 +
 +						memset(pkt, 0, sizeof(pkt));
 +						put_unaligned_le32(0, pkt + 0);
 +						put_unaligned_le32(16 + sizeof(f0) +
-+								   sizeof(f1) + sizeof(f2),
++								   sizeof(f1) + sizeof(f2) +
++								   sizeof(f61),
 +								   pkt + 4);
 +						put_unaligned_le32(12, pkt + 8);
 +						memcpy(pkt + 16, f0, sizeof(f0));
@@ -3732,9 +3737,11 @@ index 000000000..a12be2325
 +						       sizeof(f1));
 +						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1),
 +						       f2, sizeof(f2));
++						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) +
++						       sizeof(f2), f61, sizeof(f61));
 +						ccci_ring_send(c, 5, pkt,
 +							16 + sizeof(f0) + sizeof(f1) +
-+							sizeof(f2));
++							sizeof(f2) + sizeof(f61));
 +						dev_info(c->dev,
 +							 "GSM TX combined SABM0/1/2\n");
 +					}
@@ -3819,16 +3826,28 @@ index 000000000..a12be2325
 +						last_cops_ns = ktime_get_ns();
 +					}
 +				} else if (at_sent == 13 && ccci_at_cops_seen &&
-+					   apn_retried < 6 &&
++					   apn_retried < 16 &&
 +					   hs2_iters > stage_iters + 400) {
 +					/* EAPNACT may only be accepted
 +					 * once registered (and PS-attached
 +					 * / IMS-configured): after camp,
-+					 * send CGATT=1 + EIMSCFG +
-+					 * CGDCONT + CGACT on the voice
-+					 * DLCI, then retry the MTK
-+					 * activations on DLCI1. */
++					 * query registration/signal state,
++					 * try framed EFUN=3 (stock's radio
++					 * power path), CGATT=1 +
++					 * EIMSCFG + CGDCONT + CGACT on
++					 * the voice DLCI, then retry the
++					 * MTK activations on DLCI1. */
 +					static const char *const act_cmds[] = {
++						"AT+ECSQ\r",
++						"AT+ERAT?\r",
++						"AT+CEREG=2\r",
++						"AT+CEREG?\r",
++						"AT+CGREG?\r",
++						"AT+CGATT?\r",
++						"AT+CREG?\r",
++						"AT+ECELL\r",
++						"AT+EIAREG?\r",
++						"AT+EFUN=3\r",
 +						"AT+CGATT=1\r",
 +						"AT+EIMSCFG=0,0,0,0,1,1\r",
 +						"AT+CGDCONT=1,\"IP\",\"plus.mnc001.mcc260.gprs\"\r",
@@ -3837,7 +3856,11 @@ index 000000000..a12be2325
 +						"AT+EAPNACT=1,\"plus\",\"default\",0\r",
 +					};
 +
-+					if (apn_retried < 4)
++					if (apn_retried == 2 || apn_retried == 3)
++						ccci_gsm_send(c, 2, 0xEF,
++							act_cmds[apn_retried],
++							strlen(act_cmds[apn_retried]));
++					else if (apn_retried < 14)
 +						ccci_send_at(c, act_cmds[apn_retried]);
 +					else
 +						ccci_gsm_send(c, 1, 0xEF,

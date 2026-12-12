@@ -767,10 +767,20 @@ at camp+23 s therefore persists (EE decoded via vendor
 `EX_OVERVIEW_T` v3: ASSERT errc_chm_main.c:8832, para2=1,
 LR 0x904fcda9; firmware RE base-pinning via multi-string
 pointer scans was inconclusive across sub-images).
-Next: find the modem-internal gate for PS activation
-(CLMA net-port IPC/readiness beyond HW queue start, or
-registration RAT state — EOPS rat field is 1 here vs
-stock's LTE camp), or finish the RE at line 8832.
+Next: find the modem-internal gate for PS activation.
+Post-camp queries (2026-12-13) show the modem camps the
+serving cell (ECELL present, TAC/CID match stock's LTE
+cell) but registration is *denied* on all domains
+(`+CEREG: 2,3`, `+CGREG: 2,3`, `+CREG: 0,3`, CGATT
+detached; ECSQ zeroed on the voice DLCI), which also
+explains the instant CGATT/CGACT/EAPNACT rejections.
+ERAT variants (4,4 applied; 8,4 -> searching/no camp;
+12,4/14,4 ignored) do not change this.  Remaining
+candidates: NAS reject driven by AP-served NV content
+(NA77_005 X:/Y: mapping, capability files) or the
+never-serviced CLDMA net-port IPC state.  Finishing the
+RE at line 8832 (base now pinned, see below) is the
+other route to the exact assert condition.
 Sub-image bases are now pinned from the md1img headers
 (every sub-image: 0x200-byte header, payload size at +4,
 section descriptor at +0x30 with file offset 0x200 and
