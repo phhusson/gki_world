@@ -747,17 +747,33 @@ ERAT landed.  Diagnosis (2026-12-12, 9+ captures):
   only 2 bytes between protect_f/s; no change), avoiding
   `AT+COPS=?` (EE happens with autocamp alone).
 
-Leading hypothesis: stock activates the IMS+default PDNs on
-its data AT channel at radio init (`EAPNACT` -> `+CGEV ME PDN
-ACT`, `+EPDN ... "10.194..."` in the rild trace) and services
-the CLDMA net port; we reject EAPNACT on the voice ring-5
-port and never service CLDMA, so NAS/ERRC runs into its
-~23 s appear to be unloadable.  Next steps if pursued: pin
-down which CCCI channel stock's data AT (fd25 in traces)
-really is, and/or firmware RE at PC 0x904fcda9 (MD-view load
-base still unpinned).  EE recovery restarts the modem and
-the driver re-arms the AT sequence at the next HS2, so the
-MCC/MNC readout remains repeatable.
+Update (2026-12-13): the GSM 07.10 mux now establishes on
+mainline exactly like stock `gsm0710muxd` (wire traces from
+strace of stock muxd/rild): after SIM-ready, raw
+`AT`/`ATZ`/`ATE0`/`AT+CMUX=0,0,5,512`, wait for
+`+CMUX: READY`, then SABM DLCI0/1/2 — as one concatenated
+CCCI packet (separate back-to-back packets strand: the
+modem reads one packet per wakeup and only UAs DLCI0).
+Framed AT then works on DLCI1 (data) and DLCI2 (voice/URC):
+ERAT/CFUN/COPS/EOPS all succeed, URCs parse, camp and
+`+EOPS: 0,2,"20801",1` reproduce.  The full stock APN
+provisioning sequence (EAPNLOCK/EAPNSET incl. mms/sos/ims
+profiles, EPDNCFG, EIAAPN) is accepted on DLCI1, but
+`AT+EAPNACT` (and `AT+CGATT=1`) still return instant ERROR
+in every state tried (pre/post camp, DLCI1/2, raw) — the
+modem gates PDN activation on something else (leading
+candidate: CLDMA net-port readiness/IPC state, which we
+only poll, never fully service).  The errc_chm assert at
+camp+23 s therefore persists (EE decoded via vendor
+`EX_OVERVIEW_T` v3: ASSERT errc_chm_main.c:8832, para2=1,
+LR 0x904fcda9; firmware RE base-pinning via multi-string
+pointer scans was inconclusive across sub-images).
+Next: implement CLDMA net servicing (RX drain is stubbed
+in `ccci_cldma_poll`) and retest EAPNACT; or pin sub-image
+bases from LK to finish the RE at line 8832.  EE recovery
+restarts the modem and the driver re-arms the AT/mux
+sequence at the next HS2, so the MCC/MNC readout remains
+repeatable.
 
 Watchdog/adbd side effects fixed along the way: post-HS2 CCCI
 loop no longer pets TOPRGU unconditionally (heartbeat file stamps

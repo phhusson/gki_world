@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..5f51739ff
+index 000000000..74ba3a791
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,3912 @@
+@@ -0,0 +1,4311 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -2863,6 +2863,13 @@ index 000000000..5f51739ff
 +static bool ccci_at_cops_seen;
 +/* Set when the modem reports +EIND: 128 (USIM ready stage). */
 +static bool ccci_at_eind128;
++/* GSM0710 mux state (see ccci_mux_feed / ccci_gsm_send). */
++static bool ccci_mux_established;
++static bool ccci_at_cmux_ready;
++static u8 ccci_gsm_ua_mask;	/* bitmask of DLCIs that sent UA */
++static u8 ccci_mux_acc[4096];
++static u32 ccci_mux_acclen;
++static void ccci_mux_feed(struct mtk_ccci *c, const u8 *data, u32 len);
 +
 +/*
 + * Ring-5 AT port (CCCI_UART2_RX=10 from MD): packets are
@@ -2901,6 +2908,10 @@ index 000000000..5f51739ff
 +	if (data_len <= 16)
 +		return;
 +	data_len -= 16;
++	if (ccci_mux_established) {
++		ccci_mux_feed(c, pkt + 16, data_len);
++		return;
++	}
 +	if (data_len > sizeof(text) - 1)
 +		data_len = sizeof(text) - 1;
 +	for (i = 0; i < data_len; i++) {
@@ -2934,7 +2945,230 @@ index 000000000..5f51739ff
 +	}
 +	if (strstr(text, "+EIND: 128"))
 +		ccci_at_eind128 = true;
++	if (strstr(text, "+CMUX: READY"))
++		ccci_at_cmux_ready = true;
 +	dev_info(c->dev, "AT RX: %s\n", text);
++
++}
++
++/* GSM 07.10 basic-option FCS-8 table (from drivers/tty/n_gsm.c). */
++static const u8 ccci_gsm_fcs8[256] = {
++	0x00, 0x91, 0xE3, 0x72, 0x07, 0x96, 0xE4, 0x75,
++	0x0E, 0x9F, 0xED, 0x7C, 0x09, 0x98, 0xEA, 0x7B,
++	0x1C, 0x8D, 0xFF, 0x6E, 0x1B, 0x8A, 0xF8, 0x69,
++	0x12, 0x83, 0xF1, 0x60, 0x15, 0x84, 0xF6, 0x67,
++	0x38, 0xA9, 0xDB, 0x4A, 0x3F, 0xAE, 0xDC, 0x4D,
++	0x36, 0xA7, 0xD5, 0x44, 0x31, 0xA0, 0xD2, 0x43,
++	0x24, 0xB5, 0xC7, 0x56, 0x23, 0xB2, 0xC0, 0x51,
++	0x2A, 0xBB, 0xC9, 0x58, 0x2D, 0xBC, 0xCE, 0x5F,
++	0x70, 0xE1, 0x93, 0x02, 0x77, 0xE6, 0x94, 0x05,
++	0x7E, 0xEF, 0x9D, 0x0C, 0x79, 0xE8, 0x9A, 0x0B,
++	0x6C, 0xFD, 0x8F, 0x1E, 0x6B, 0xFA, 0x88, 0x19,
++	0x62, 0xF3, 0x81, 0x10, 0x65, 0xF4, 0x86, 0x17,
++	0x48, 0xD9, 0xAB, 0x3A, 0x4F, 0xDE, 0xAC, 0x3D,
++	0x46, 0xD7, 0xA5, 0x34, 0x41, 0xD0, 0xA2, 0x33,
++	0x54, 0xC5, 0xB7, 0x26, 0x53, 0xC2, 0xB0, 0x21,
++	0x5A, 0xCB, 0xB9, 0x28, 0x5D, 0xCC, 0xBE, 0x2F,
++	0xE0, 0x71, 0x03, 0x92, 0xE7, 0x76, 0x04, 0x95,
++	0xEE, 0x7F, 0x0D, 0x9C, 0xE9, 0x78, 0x0A, 0x9B,
++	0xFC, 0x6D, 0x1F, 0x8E, 0xFB, 0x6A, 0x18, 0x89,
++	0xF2, 0x63, 0x11, 0x80, 0xF5, 0x64, 0x16, 0x87,
++	0xD8, 0x49, 0x3B, 0xAA, 0xDF, 0x4E, 0x3C, 0xAD,
++	0xD6, 0x47, 0x35, 0xA4, 0xD1, 0x40, 0x32, 0xA3,
++	0xC4, 0x55, 0x27, 0xB6, 0xC3, 0x52, 0x20, 0xB1,
++	0xCA, 0x5B, 0x29, 0xB8, 0xCD, 0x5C, 0x2E, 0xBF,
++	0x90, 0x01, 0x73, 0xE2, 0x97, 0x06, 0x74, 0xE5,
++	0x9E, 0x0F, 0x7D, 0xEC, 0x99, 0x08, 0x7A, 0xEB,
++	0x8C, 0x1D, 0x6F, 0xFE, 0x8B, 0x1A, 0x68, 0xF9,
++	0x82, 0x13, 0x61, 0xF0, 0x85, 0x14, 0x66, 0xF7,
++	0xA8, 0x39, 0x4B, 0xDA, 0xAF, 0x3E, 0x4C, 0xDD,
++	0xA6, 0x37, 0x45, 0xD4, 0xA1, 0x30, 0x42, 0xD3,
++	0xB4, 0x25, 0x57, 0xC6, 0xB3, 0x22, 0x50, 0xC1,
++	0xBA, 0x2B, 0x59, 0xC8, 0xBD, 0x2C, 0x5E, 0xCF,
++};
++
++/* Send one basic-option GSM 07.10 frame on ring 5. */
++static void ccci_gsm_send(struct mtk_ccci *c, u8 dlci, u8 ctrl,
++			  const char *payload, u32 plen)
++{
++	u8 pkt[512];
++	u8 *p = pkt + 16;
++	u8 fcs = 0xFF;
++	u32 i;
++
++	if (16 + 6 + plen > sizeof(pkt))
++		return;
++	memset(pkt, 0, sizeof(pkt));
++	put_unaligned_le32(0, pkt + 0);
++	put_unaligned_le32(12, pkt + 8);	/* CCCI_UART2_TX */
++	put_unaligned_le32(0, pkt + 12);
++	*p++ = 0xF9;			/* SOF (basic option) */
++	*p++ = (u8)((dlci << 2) | 1);	/* addr, CR=0 (probe variant), EA=1 */
++	fcs = ccci_gsm_fcs8[fcs ^ p[-1]];
++	*p++ = ctrl;
++	fcs = ccci_gsm_fcs8[fcs ^ ctrl];
++	if (plen < 128) {
++		*p = (u8)((plen << 1) | 1);
++		fcs = ccci_gsm_fcs8[fcs ^ *p++];
++	} else {
++		/* MTK muxd wire encoding for len >= 128
++		 * (from stock trace): [((len&127)<<1)|0]
++		 * [(len>>7)|1] — EA bit overlaps value LSB. */
++		*p = (u8)(((plen & 0x7F) << 1) | 0);
++		fcs = ccci_gsm_fcs8[fcs ^ *p++];
++		*p = (u8)((plen >> 7) | 1);
++		fcs = ccci_gsm_fcs8[fcs ^ *p++];
++	}
++	for (i = 0; i < plen; i++)
++		*p++ = payload[i];
++	*p++ = (u8)(0xFF - fcs);
++	*p++ = 0xF9;
++	put_unaligned_le32(p - pkt, pkt + 4);
++	/* Stock muxd writes header and payload+FCS as
++	 * separate write()s -> separate CCCI packets.
++	 * Mimic that split. */
++	{
++		u8 hdr_pkt[32];
++		/* header part: SOF..len bytes (before payload) */
++		u32 hdr_len = 16 + (1 + 1 + 1 + (plen >= 128 ? 2 : 1));
++		memcpy(hdr_pkt, pkt, hdr_len);
++		put_unaligned_le32(hdr_len, hdr_pkt + 4);
++		ccci_ring_send(c, 5, hdr_pkt, hdr_len);
++		memmove(pkt + 16, pkt + hdr_len, (p - pkt) - hdr_len);
++		put_unaligned_le32(16 + ((p - pkt) - hdr_len), pkt + 4);
++		ccci_ring_send(c, 5, pkt, 16 + ((p - pkt) - hdr_len));
++	}
++	dev_info(c->dev, "GSM TX dlci=%u ctrl=%#x len=%u\n", dlci, ctrl, plen);
++}
++
++/* Log a text payload from a mux DLCI and update AT state flags. */
++static void ccci_at_text(struct mtk_ccci *c, u8 dlci, const u8 *data, u32 len)
++{
++	char text[600];
++	u32 i;
++
++	if (len > sizeof(text) - 1)
++		len = sizeof(text) - 1;
++	for (i = 0; i < len; i++) {
++		u8 ch = data[i];
++
++		text[i] = ch == '\r' ? '~' : ch == '\n' ? ' ' :
++			  (ch == '\t' || (ch >= 32 && ch < 127)) ?
++			  (char)ch : '.';
++	}
++	text[len] = '\0';
++	if (strstr(text, "+COPS: ("))
++		ccci_at_cops_seen = true;
++	{
++		const char *p = strstr(text, ",2,\"");
++
++		if (p && p[4] >= '0' && p[4] <= '9' &&
++		    (strstr(text, "+COPS:") || strstr(text, "+EOPS:")))
++			ccci_at_cops_seen = true;
++	}
++	if (strstr(text, "+EIND: 128"))
++		ccci_at_eind128 = true;
++	if (strstr(text, "+CMUX: READY"))
++		ccci_at_cmux_ready = true;
++	dev_info(c->dev, "AT RX[d%u]: %s\n", dlci, text);
++}
++
++/* Feed raw ring-5 bytes into the GSM0710 frame parser. */
++static void ccci_mux_feed(struct mtk_ccci *c, const u8 *data, u32 len)
++{
++	if (len > sizeof(ccci_mux_acc) - ccci_mux_acclen)
++		ccci_mux_acclen = 0;
++	if (len > sizeof(ccci_mux_acc))
++		return;
++	memcpy(ccci_mux_acc + ccci_mux_acclen, data, len);
++	ccci_mux_acclen += len;
++
++	for (;;) {
++		u8 *s, *p, addr, ctrl;
++		u32 val = 0, shift = 0, li, total, k;
++		u8 fcs;
++		bool incomplete = false;
++
++		s = memchr(ccci_mux_acc, 0xF9, ccci_mux_acclen);
++		if (!s) {
++			ccci_mux_acclen = 0;
++			return;
++		}
++		if (s != ccci_mux_acc) {
++			memmove(ccci_mux_acc, s, ccci_mux_acclen - (s - ccci_mux_acc));
++			ccci_mux_acclen -= s - ccci_mux_acc;
++		}
++		if (ccci_mux_acclen < 4)
++			return;
++		addr = ccci_mux_acc[1];
++		ctrl = ccci_mux_acc[2];
++		li = 3;
++		for (;;) {
++			u8 b;
++
++			if (li >= ccci_mux_acclen) {
++				incomplete = true;
++				break;
++			}
++			b = ccci_mux_acc[li++];
++			/* MTK EA encoding (from stock wire):
++			 * byte0 = ((len&127)<<1)|EA-cont,
++			 * byte1 = (len>>7)|1 (EA overlaps
++			 * value LSB). */
++			if (shift == 0)
++				val = (b >> 1);
++			else
++				val |= ((u32)b << shift);
++			shift += 7;
++			if ((b & 1) || shift >= 28)
++				break;
++		}
++		if (incomplete)
++			return;
++		total = li + val + 2;	/* FCS + closing SOF */
++		if (ccci_mux_acclen < total)
++			return;
++		fcs = 0xFF;
++		for (k = 1; k < li; k++)
++			fcs = ccci_gsm_fcs8[fcs ^ ccci_mux_acc[k]];
++		fcs = ccci_gsm_fcs8[fcs ^ ccci_mux_acc[li + val]];
++		if (fcs != 0xCF) {
++			dev_info(c->dev,
++				 "GSM bad FCS dlci=%u ctrl=%#x len=%u\n",
++				 (addr >> 2) & 0x3F, ctrl, val);
++			print_hex_dump(KERN_INFO, "mtk-ccci GSM bad: ",
++				       DUMP_PREFIX_OFFSET, 16, 1,
++				       ccci_mux_acc, min_t(u32, total, 64),
++				       false);
++		} else {
++			switch (ctrl & ~0x10) {
++			case 0xEF:	/* UIH data */
++				ccci_at_text(c, (addr >> 2) & 0x3F,
++					     ccci_mux_acc + li, val);
++				break;
++			case 0x63:	/* UA */
++				dev_info(c->dev, "GSM UA dlci=%u\n",
++					 (addr >> 2) & 0x3F);
++				if (((addr >> 2) & 0x3F) < 8)
++					ccci_gsm_ua_mask |=
++						1u << ((addr >> 2) & 0x3F);
++				break;
++			case 0x0F:	/* DM */
++				dev_info(c->dev, "GSM DM dlci=%u\n",
++					 (addr >> 2) & 0x3F);
++				break;
++			default:
++				dev_info(c->dev,
++					 "GSM ctrl=%#x dlci=%u len=%u\n",
++					 ctrl, (addr >> 2) & 0x3F, val);
++				break;
++			}
++		}
++		(void)p;
++		memmove(ccci_mux_acc, ccci_mux_acc + total,
++			ccci_mux_acclen - total);
++		ccci_mux_acclen -= total;
++	}
 +}
 +
 +/* Send a raw AT command string on ring 5 (CCCI_UART2_TX=12). */
@@ -2943,6 +3177,12 @@ index 000000000..5f51739ff
 +	u8 pkt[256];
 +	u32 len = strlen(cmd);
 +
++	if (ccci_mux_established) {
++		/* Voice AT on DLCI 2 once the mux is up. */
++		ccci_gsm_send(c, 2, 0xEF, cmd, len);
++		dev_info(c->dev, "AT TX: %s", cmd);
++		return;
++	}
 +	if (16 + len > sizeof(pkt))
 +		return;
 +	memset(pkt, 0, sizeof(pkt));
@@ -3173,6 +3413,10 @@ index 000000000..5f51739ff
 +		bool hs2_done = false;
 +		int at_sent = 0;
 +		bool time_sent = false;
++		int sabm_tries = 0;
++		int apn_idx = 0;
++		int apn_retried = 0;
++
 +		int stage_iters = 0;
 +		int cops_tries = 0;
 +		u64 last_cops_ns = 0;
@@ -3370,6 +3614,13 @@ index 000000000..5f51739ff
 +						if (at_sent >= 4) {
 +							at_sent = 0;
 +							time_sent = false;
++							sabm_tries = 0;
++							apn_idx = 0;
++							apn_retried = 0;
++							ccci_mux_established = false;
++							ccci_at_cmux_ready = false;
++							ccci_gsm_ua_mask = 0;
++							ccci_mux_acclen = 0;
 +							ccci_at_eind128 = false;
 +							ccci_at_cops_seen = false;
 +						}
@@ -3405,39 +3656,187 @@ index 000000000..5f51739ff
 +				 * +CME ERROR: 3, EOPS numeric empty,
 +				 * CSQ 99,99); AT+EFUN is rejected with
 +				 * ERROR/+ENVSIGERR on the ring-5 port.
-+				 * Sequence: AT, ERAT=6,4 (after
-+				 * SIM-ready +EIND: 128), CFUN=1, wait
-+				 * for it to complete, COPS=3,2
-+				 * (numeric), then rotate COPS? /
-+				 * EOPS? until an operator (MCC/MNC)
-+				 * comes back.  Note: the modem then
-+				 * asserts in errc_chm ~23 s after
-+				 * registration (deterministic,
-+				 * PC 0x904fcda9) — apparently because
-+				 * PDN activation (EAPNACT on stock's
-+				 * data AT channel + CLDMA servicing)
-+				 * never happens here; EAPNACT on this
-+				 * voice port returns ERROR.  See
-+				 * MODEM.md.
++				 * Sequence (stock gsm0710muxd +
++				 * mtkfusionrild wire traces): after
++				 * SIM-ready (+EIND: 128) send raw
++				 * AT/ATZ/ATE0/AT+CMUX=0,0,5,512,
++				 * wait for +CMUX: READY, establish
++				 * the GSM0710 mux (SABM DLCI0/2/1),
++				 * then framed: ERAT=6,4, CFUN=1,
++				 * COPS=3,2, EAPNACT ims+plus on
++				 * DLCI1, and poll COPS?/EOPS? on
++				 * DLCI2 until an operator (MCC/MNC)
++				 * comes back.  Without the mux and
++				 * PDN activation the modem asserted
++				 * in errc_chm ~23 s after
++				 * registration.  See MODEM.md.
 +				 */
-+				if (!at_sent && hs2_iters > 200) {
++				if (!at_sent && ccci_at_eind128) {
 +					ccci_send_at(c, "AT\r");
 +					at_sent = 1;
-+				} else if (at_sent == 1 && ccci_at_eind128) {
-+					ccci_send_at(c, "AT+ERAT=6,4\r");
++					stage_iters = hs2_iters;
++				} else if (at_sent == 1 &&
++					   hs2_iters > stage_iters + 200) {
++					ccci_send_at(c, "ATZ\r");
 +					at_sent = 2;
 +					stage_iters = hs2_iters;
 +				} else if (at_sent == 2 &&
-+					   hs2_iters > stage_iters + 400) {
-+					ccci_send_at(c, "AT+CFUN=1\r");
++					   hs2_iters > stage_iters + 200) {
++					ccci_send_at(c, "ATE0\r");
 +					at_sent = 3;
 +					stage_iters = hs2_iters;
 +				} else if (at_sent == 3 &&
++					   hs2_iters > stage_iters + 200) {
++					ccci_send_at(c, "AT+CMUX=0,0,5,512\r");
++					at_sent = 4;
++					stage_iters = hs2_iters;
++				} else if (at_sent == 4 &&
++					   (ccci_at_cmux_ready ||
++					    hs2_iters > stage_iters + 2000)) {
++					ccci_mux_established = true;
++					ccci_mux_acclen = 0;
++					ccci_gsm_ua_mask = 0;
++					/* All SABMs concatenated in
++					 * one packet: separate packets
++					 * queued back-to-back are
++					 * stranded (modem reads one
++					 * packet per wakeup and only
++					 * UAs DLCI0); combined, all
++					 * three DLCI123 UAs arrive. */
++					{
++						static const u8 f0[] = {
++							0xF9, 0x03, 0x3F, 0x01, 0x1C, 0xF9,
++						};
++						static const u8 f1[] = {
++							0xF9, 0x07, 0x3F, 0x01, 0xDE, 0xF9,
++						};
++						static const u8 f2[] = {
++							0xF9, 0x0B, 0x3F, 0x01, 0x59, 0xF9,
++						};
++						u8 pkt[64];
++
++						memset(pkt, 0, sizeof(pkt));
++						put_unaligned_le32(0, pkt + 0);
++						put_unaligned_le32(16 + sizeof(f0) +
++								   sizeof(f1) + sizeof(f2),
++								   pkt + 4);
++						put_unaligned_le32(12, pkt + 8);
++						memcpy(pkt + 16, f0, sizeof(f0));
++						memcpy(pkt + 16 + sizeof(f0), f1,
++						       sizeof(f1));
++						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1),
++						       f2, sizeof(f2));
++						ccci_ring_send(c, 5, pkt,
++							16 + sizeof(f0) + sizeof(f1) +
++							sizeof(f2));
++						dev_info(c->dev,
++							 "GSM TX combined SABM0/1/2\n");
++					}
++					at_sent = 5;
++					stage_iters = hs2_iters;
++				} else if (at_sent == 5 &&
++					   (ccci_gsm_ua_mask & 1)) {
++					/* UA0 in: (re)send SABM1
++					 * until UA1 arrives. */
++					at_sent = 6;
++					stage_iters = hs2_iters - 301;
++				} else if (at_sent == 6) {
++					if ((ccci_gsm_ua_mask & 2) ||
++					    sabm_tries >= 20) {
++						at_sent = 7;
++						stage_iters = hs2_iters;
++						sabm_tries = 0;
++					} else if (hs2_iters > stage_iters + 300) {
++						ccci_gsm_send(c, 1, 0x2F,
++							      NULL, 0);
++						stage_iters = hs2_iters;
++						sabm_tries++;
++					}
++				} else if (at_sent == 7) {
++					if ((ccci_gsm_ua_mask & 4) ||
++					    sabm_tries >= 20) {
++						at_sent = 8;
++						stage_iters = hs2_iters;
++						sabm_tries = 0;
++					} else if (hs2_iters > stage_iters + 300) {
++						ccci_gsm_send(c, 2, 0x2F,
++							      NULL, 0);
++						stage_iters = hs2_iters;
++						sabm_tries++;
++					}
++				} else if (at_sent == 8 &&
++					   hs2_iters > stage_iters + 200) {
++					ccci_send_at(c, "AT+ERAT=6,4\r");
++					at_sent = 9;
++					stage_iters = hs2_iters;
++				} else if (at_sent == 9 &&
++					   hs2_iters > stage_iters + 400) {
++					ccci_send_at(c, "AT+CFUN=1\r");
++					at_sent = 10;
++					stage_iters = hs2_iters;
++				} else if (at_sent == 10 &&
 +					   hs2_iters > stage_iters + 2400) {
 +					ccci_send_at(c, "AT+COPS=3,2\r");
-+					at_sent = 4;
-+					last_cops_ns = ktime_get_ns();
-+				} else if (at_sent == 4 && !ccci_at_cops_seen &&
++					at_sent = 11;
++					stage_iters = hs2_iters;
++				} else if (at_sent == 11 &&
++					   hs2_iters > stage_iters + 150) {
++					/* Stock APN provisioning on
++					 * the data DLCI (from rild
++					 * traces): install profiles,
++					 * then activate ims+default. */
++					static const char *const apn_cmds[] = {
++						"AT+EAPNLOCK=1\r",
++						"AT+EAPNSET\r",
++						"AT+EAPNSET=\"plus\",1,\"\",\"\"\r",
++						"AT+EAPNSET=\"plus\",2,\"type=default,supl,hipri;protocol=IP;roaming_protocol=IP;authtype=0;carrier_enabled=1;max_conns=0;max_conns_time=0;wait_time=0;bearer_bitmask=2147352575;inactive_timer=0\"\r",
++						"AT+EAPNSET=\"mms\",1,\"\",\"\"\r",
++						"AT+EAPNSET=\"mms\",2,\"type=mms;protocol=IP;roaming_protocol=IP;authtype=0;carrier_enabled=1;max_conns=0;max_conns_time=0;wait_time=0;bearer_bitmask=2147483647;inactive_timer=0\"\r",
++						"AT+EPDNCFG=\"eims_mtu\",0\r",
++						"AT+EAPNSET=\"sos\",1,\"\",\"\"\r",
++						"AT+EAPNSET=\"sos\",2,\"type=emergency;protocol=IPV4V6;roaming_protocol=IPV4V6;authtype=0;carrier_enabled=1;max_conns=0;max_conns_time=0;wait_time=0;bearer_bitmask=2147483647;inactive_timer=0\"\r",
++						"AT+EPDNCFG=\"ims_mtu\",0\r",
++						"AT+EAPNSET=\"ims\",1,\"\",\"\"\r",
++						"AT+EAPNSET=\"ims\",2,\"type=ims;protocol=IPV4V6;roaming_protocol=IPV4V6;authtype=0;carrier_enabled=1;max_conns=0;max_conns_time=0;wait_time=0;bearer_bitmask=2147483647;inactive_timer=0\"\r",
++						"AT+EAPNLOCK=0\r",
++						"AT+EIAAPN=\"plus\",0\r",
++						"AT+EAPNACT=1,\"ims\",\"ims\",0\r",
++						"AT+EAPNACT=1,\"plus\",\"default\",0\r",
++					};
++
++					ccci_gsm_send(c, 1, 0xEF, apn_cmds[apn_idx],
++						      strlen(apn_cmds[apn_idx]));
++					apn_idx++;
++					stage_iters = hs2_iters;
++					if (apn_idx >= 16) {
++						at_sent = 13;
++						last_cops_ns = ktime_get_ns();
++					}
++				} else if (at_sent == 13 && ccci_at_cops_seen &&
++					   apn_retried < 4 &&
++					   hs2_iters > stage_iters + 400) {
++					/* EAPNACT may only be accepted
++					 * once registered (and PS-attached
++					 * / IMS-configured): after camp,
++					 * send CGATT=1 + EIMSCFG on the
++					 * voice DLCI, then retry the
++					 * activations on DLCI1. */
++					static const char *const act_cmds[] = {
++						"AT+CGATT=1\r",
++						"AT+EIMSCFG=0,0,0,0,1,1\r",
++						"AT+EAPNACT=1,\"ims\",\"ims\",0\r",
++						"AT+EAPNACT=1,\"plus\",\"default\",0\r",
++					};
++
++					if (apn_retried < 2)
++						ccci_send_at(c, act_cmds[apn_retried]);
++					else
++						ccci_gsm_send(c, 1, 0xEF,
++							act_cmds[apn_retried],
++							strlen(act_cmds[apn_retried]));
++					apn_retried++;
++					stage_iters = hs2_iters;
++				} else if (at_sent == 13 && !ccci_at_cops_seen &&
 +					   cops_tries < 60 &&
 +					   ktime_get_ns() - last_cops_ns >
 +					   6ULL * NSEC_PER_SEC) {
