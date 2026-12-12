@@ -802,7 +802,7 @@ static void watchdog_daemon(void)
 	int ever_beating = 0;
 	unsigned int heartbeats = 0;
 	time_t attached, last, last_report, last_arm;
-	int wdt, hb, wdt2 = -1;
+	int wdt = -1, hb, wdt2 = -1;
 	const char *wdt2_path = "/dev/watchdog";
 	int mmio = 0;
 	int i;
@@ -816,12 +816,29 @@ static void watchdog_daemon(void)
 	 * the one that does not bite reliably on this board.  The PMIC
 	 * hard reset lands in EDL/ABL, which the host loop can recover.
 	 */
-	wdt = open("/dev/watchdog1", O_WRONLY);
-	if (wdt < 0) {
-		wdt = open("/dev/watchdog", O_WRONLY);
+	/*
+	 * The watchdog driver may still be probing when init starts
+	 * (deferred probe); retry briefly instead of giving up and
+	 * leaving the kernel watchdog core pinging the hardware timer
+	 * forever with no userspace owner.
+	 */
+	for (i = 0; i < 300 && wdt < 0; i++) {
+		const char *path = "/dev/watchdog1";
+
+		wdt = open(path, O_WRONLY);
+		if (wdt < 0) {
+			wdt2_path = "/dev/watchdog1";
+			path = "/dev/watchdog";
+			wdt = open(path, O_WRONLY);
+		}
+		if (wdt < 0) {
+			path = "/dev/watchdog0";
+			wdt = open(path, O_WRONLY);
+		}
+		if (wdt >= 0)
+			klog("gkiw-wdt: opened %s\n", path);
 		if (wdt < 0)
-			wdt = open("/dev/watchdog0", O_WRONLY);
-		wdt2_path = "/dev/watchdog1";
+			usleep(100000);
 	}
 	if (wdt < 0) {
 #ifdef GKIW_WDT_MMIO_BASE
