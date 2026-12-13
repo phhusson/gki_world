@@ -802,3 +802,47 @@ init clears the Android BCB (`para` partition) so warm resets stop
 landing in LK fastboot; gkiw-adbd FFS writes are now deadline-
 interruptible (see `global/harness/linux/adbd.c` watchdog thread)
 instead of wedging in-kernel on a non-draining host.
+
+## Update (Dec 13, session 2): DLCI59 init, CEER, DHL dead ends
+
+- Stock RIL init runs on DLCI59 (muxd4 thread 5380): ES3G?,
+  ESBP=7,"SBP_T_PLUS_W", ESBP=7,"SBP_GEMINI_LG_WG_MODE", EPSB?,
+  EGRAT=6, ES3G?, ATE0Q0V1, CMEE=1, CMER, EAPVSIM?, EAPVSIM=0,
+  ICCID=1, ESIMS=1, ECFGSET disable_sms, ESIMS, CSCS=UCS2,
+  EGTP=1, EMPPCH=1, ESADM=3, EBOOT=1, EDSBP=2, EPOC, EFUN=0,
+  ESLOTSINFO=1, EFUN=0,2 x2, ERAT=6,4, EFUN=1, EFUN=3.  We now
+  open DLCI59 (SABM59 in combined packet, UA59 ok) and replay
+  this spaced one-per-tick (burst pipelining ERRORs and breaks
+  camping: EOPS numeric becomes "").  Campaigning restored;
+  registration still denied.
+- DLCI61 stock SIM cmds added: ESIMAPP=1,0, CPIN?, ETESTSIM?,
+  ESLOTSINFO?, ESIMINFO=0 (USIM AID present, not test SIM).
+- GSM frames now CR=1 (stock muxd style).  EFUN=1/EFUN=3 on
+  DLCI59 still +CME ERROR: 65535 (stock OKs EFUN=1); EFUN=0
+  gives +CME ERROR: 0 here.  ERAT=6,4 on DLCI59 itself OKs.
+- Identity fine: CGSN=863917067286741, EGMR=0,10=...6758.
+- AT+CEER returns 0,NONE on DLCI61 and DLCI1 at every point
+  tried (pre/post attach attempts).  AT+CEREG=5 / EIAREG?
+  unsupported.  Manual COPS=3,2,"20801" also denied.
+  CMEE=2 makes CGATT=1 fail with "+CME ERROR: unknown".
+- Stock DT (boot.img DTB + dtbo) has NO md_attr_node: vendor
+  get_md_dtsi_val always returns the 0x0F prefill for both
+  md_product_name_model_id and md_drdi_rf_set_idx.  Removed
+  our invented node; DTSI now returns prefill for both.
+  Registration still denied (drdi was not the gate).
+- FS parity stock vs mainline: 381 vs 380 unique paths, zero
+  mainline FS failures.  LD46_003/INFO_FILE mirror contents
+  differ from stock only in checksums/counters/GUTI bytes.
+- CCB cacheable region phys 0x7c000000 size 0x1600000 (LK tag
+  ccb_info; tags at phys 0x9fff0000 via /chosen
+  ccci,modem_info_v2).  DHL ctrl indices are all zero in our
+  boots: modem logs nothing to CCB without AP logger config
+  (stock ccci_mdinit writes it).  DHL records are also
+  dictionary-coded, so plain string scans find nothing.
+- md1rom payload appears compressed per-section (payload
+  head is not plain code; disassembly at LR fileoff is
+  garbage), so assert RE needs LK decompression first.
+  LK binary (lk.img) contains load_modem_image v2.0.
+- Next candidates: capture stock ccci_mdinit SMEM_CH writes
+  (DHL enable) via strace then parse DHL; or decompress
+  md1rom sections via LK algorithm and RE errc line 8832.
