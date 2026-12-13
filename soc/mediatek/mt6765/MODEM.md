@@ -1430,3 +1430,35 @@ instead of wedging in-kernel on a non-draining host.
   not cause). Missing RPC ops are NOT the EFUN gate.
   Remaining below-AT diffs must be in FS-served file
   contents or MD-visible smem/CCIF state, not RPC.
+
+## Update (Dec 13, session 32): FS wire audit clean; IMSM capture inconclusive
+
+- Parsed stock ccci_fsd traces (fsd5: 2434 req/reply
+  pairs, strict sequential pairing): every op matches
+  our handler semantics - 0x1001 handle (slot 1 reuse,
+  always succeeds in window), 0x1002 seek (whence 0/1,
+  reply=newpos), 0x1003 read pn3 [0,bytes,data],
+  0x1004 write pn2 [0,written], 0x1005 close [0],
+  0x1009 pn2 [0,size], 0x100e 84B blob (512@48,
+  spc@52, free@56, 512@64 - ours statfs-derived
+  matches), 0x1010 (16 dir / -9 file), 0x101c pn1[0]
+  (our default), 0x1022 pn4 [echo8,total,returned=
+  data_len,data] with returned=min(cap,total-off)
+  - identical to ours (cap is blob budget, data==
+  returned, NOT returned+16). Backing map is strict
+  per-drive (nvdata/md, protect_f/md, protect_s/md;
+  md_cmn never touched); ours tries own drive first.
+  FS contents/semantics ruled out as EFUN gate.
+- Smem clearing: vendor zeroes all but SMF_NCLR_FIRST
+  (CCB_CTRL, AUDIO) on first boot; we zero all then
+  re-init CCB ctrl - benign. IPC time: vendor only
+  via userspace UPDATE_TIME ioctl; ours sends at HS2
+  with tz=-60 - stock-frozen EFUN worked without RIL,
+  so not the gate.
+- IMSM: stock volte_imsm (pid of volte_imsm_93, fd7
+  /dev/ccci_imsm) + volte_imcb (/dev/ccci_imsc)
+  strace -f during MD reset: reads on both fds stayed
+  pending the whole 55s window (no IMSM traffic on
+  reset; our cold-boot MD sends ch169/171 at HS2).
+  Next: log ch169/171 packet contents in our session
+  to see if MD expects an IMSM reply.
