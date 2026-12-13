@@ -2650,3 +2650,21 @@ instead of wedging in-kernel on a non-draining host.
   AP-side completeness and park modem at HS2/AT
   (MCC/MNC works) pending segment VA derivation
   from LK tag values via U-Boot memory dump.
+
+## Update (Dec 13, session 97): r2 sb-GOT map; SPS handler not isolated
+
+- r2 strict funcs (push+70 contiguous+terminator):
+  4067; 1799 use [sb,#imm] loads. Top GOT offsets:
+  0x98 (10207 uses), 0x148, 0x144, 0x0, 0x2e0,
+  0x9c, 0x210, 0x348... Errc func 0x57fa89e uses
+  sb+0x9c/0x210/0x2e0 (same GOT).
+- No movw/movt loads of SPS string VAs anywhere in
+  dump (r2 or whole): SPS handler reaches strings
+  only via log-table indices through GOT fn ptrs.
+- Staging sb-GOT loads: ZERO in strict funcs there
+  (staging plain code is not GOT-based; SPS handler
+  likely in r2 calling staging log fn via GOT).
+- Next: SPS handler = r2 func calling GOT log fn
+  with index-arg pattern + context field accesses
+  (ps_id/state enums); cluster r2 funcs by GOT
+  offsets used together (log slot + ps_cfg slot).
