@@ -837,6 +837,24 @@ ungated the whole block) and reads past 0x2104 fault from
 NWd, so a missing DMA clock is neither observable nor
 fixable from NWd — and the failing transfers are 4-6 byte
 register reads that a PIO path would normally serve.
+U-Boot audit (2026-12-13): the harness U-Boot is innocent
+on every NWd-observable axis — its CMU_PERIC0 clock driver
+models only the UART_DBG clocks (no USI00/DMA mux/div/gate
+writes at all), its DTS has no USI00 node (so exynos-usi
+never probes it and SW_CONF is never written; console is
+the dedicated UART_DBG serial0), no PERIC0 reset driver,
+and board code writes only DECON trigger, HSI2C (PMIC) and
+DWC3 registers. Forcing SW_CONF=SPI (V2 value 2) at
+sysreg_peric0+0x1008 from an NWd test module changed
+nothing (write blocked by TZPC or already correct; reads
+masked either way). Log-level hunt: tzdev's SMC table has
+no log command (BOOT_LOG_READ=16 is the readback we
+already use; TELEMETRY_CONTROL=2 and PROFILER_CONTROL=17
+exist but no caller/property name found in tzdaemon,
+tzts_daemon, the TA or SK strings), so SK/blowfish and
+TA FPLOG levels appear compile-time. Remaining suspects
+are all SK-internal (USI reset release, sysreg mode set
+by SK itself, clock mux select in secure view).
 `fpclient2`
 (`/tmp/opencode/`) does the full flow including the 2MB
 invoke buffer; `fpclient4` adds an arg-word variant for
