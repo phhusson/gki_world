@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..26bbb36bb
+index 000000000..89967c420
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,5902 @@
+@@ -0,0 +1,6042 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -698,6 +698,20 @@ index 000000000..26bbb36bb
 + * ccci_md_prepare_runtime_data() for the features the MD needs to leave
 + * HS1 and send HS2.
 + */
++/* Wall-clock seconds for MD CLIB_TIME.  Mainline RTC is unset
++ * in the initramfs boot (epoch ~5s); stock sends real Android
++ * time.  Floor at a sane epoch + monotonic uptime when the
++ * real clock is clearly unset (< 2020).
++ */
++static s64 ccci_wall_sec(void)
++{
++	s64 sec = ktime_get_real_seconds();
++
++	if (sec < 1600000000LL)
++		sec = 1797199200LL + ktime_get_seconds();
++	return sec;
++}
++
 +static void ccci_fill_rt_data(struct mtk_ccci *c)
 +{
 +	u32 d[4];
@@ -749,12 +763,13 @@ index 000000000..26bbb36bb
 +	/* 11 CLIB_TIME: vendor fills epoch + tz (was zero here;
 +	 * modem may gate NAS/EFUN on valid AP time). */
 +	{
-+		s64 sec = ktime_get_real_seconds();
++		s64 sec = ccci_wall_sec();
 +
 +		d[0] = (u32)sec;
 +		d[1] = (u32)(sec >> 32);
 +		d[2] = 0;	/* tz_minuteswest: stock dumps 0 here */
 +		d[3] = 0;
++		dev_info(c->dev, "rt CLIB_TIME sec=%lld\n", (long long)sec);
 +	}
 +	off = ccci_rt_add(c, off, 11, 0x02, d, 16);
 +	off = ccci_rt_add(c, off, 12, 0x02, d, 16);
@@ -1122,8 +1137,8 @@ index 000000000..26bbb36bb
 +		writeb(s[i], c->smem + buf + ((pos + i) % rb_len));
 +}
 +
-+static void ccci_ring_send(struct mtk_ccci *c, int q, const u8 *pkt,
-+			   u32 pkt_len)
++static void ccci_ring_send_raw(struct mtk_ccci *c, int q, const u8 *pkt,
++			       u32 pkt_len)
 +{
 +	u32 b = ccci_ring_base(q);
 +	u32 txbuf = b + 32 + rd(c, c->smem, b + 16);
@@ -1133,6 +1148,27 @@ index 000000000..26bbb36bb
 +	u32 ftr[2] = { CCCI_PKG_FTR_MAGIC, CCCI_PKG_FTR_MAGIC };
 +	u32 aligned = (pkt_len + 7) & ~7u;
 +	u8 zero[8] = { 0 };
++
++	/* TX ring backpressure: wait for free space so back-to-back
++	 * (fragmented) replies cannot overwrite unconsumed data.
++	 * Ring ctl at +8: rxr,rxw,rxlen (8/12/16), txr,txw,txlen
++	 * (20/24/28). */
++	{
++		u32 need = 8 + aligned + 8;
++		int waited = 0;
++
++		while (waited < 2000) {
++			u32 txr = rd(c, c->smem, b + 20);
++			u32 used = (w >= txr) ? (w - txr)
++					      : (txlen - (txr - w));
++
++			if (txlen - used >= need)
++				break;
++			ccci_pet_ap_wdt(c);
++			msleep(1);
++			waited++;
++		}
++	}
 +
 +	ccci_rb_write(c, txbuf, txlen, w, hdr, sizeof(hdr));
 +	/* Vendor HIF assigns per-channel seq_num (assert_bit=1,
@@ -1171,6 +1207,51 @@ index 000000000..26bbb36bb
 +	if (!(rd(c, c->ccif_ap, CCIF_BUSY) & BIT(q))) {
 +		wr(c, c->ccif_ap, CCIF_BUSY, BIT(q));
 +		wr(c, c->ccif_ap, CCIF_TCHNUM, q);
++	}
++}
++
++/* AP->MD HIF fragmentation for FS replies (stock fsd format):
++ * MTU 3476B.  Frag0 = first 3476B of the logical packet.
++ * Continuation frags = 16B ccci_hdr + 4B op_id + up to 3456B
++ * data.  Header data[0] bit31 = more-fragments, data[1] = frag
++ * length.  (MD->AP reassembly mirrors this in ring4 handler.)
++ */
++#define CCCI_HIF_MTU	3476
++static void ccci_ring_send(struct mtk_ccci *c, int q, const u8 *pkt,
++			   u32 pkt_len)
++{
++	static u8 frag[CCCI_HIF_MTU];
++	u32 off = 0;
++	bool first = true;
++
++	if (q != 4 || pkt_len <= CCCI_HIF_MTU) {
++		ccci_ring_send_raw(c, q, pkt, pkt_len);
++		return;
++	}
++	while (off < pkt_len) {
++		u32 chunk, flen;
++		bool more;
++
++		if (first) {
++			chunk = CCCI_HIF_MTU;
++			flen = CCCI_HIF_MTU;
++			memcpy(frag, pkt, flen);
++			first = false;
++		} else {
++			u32 rem = pkt_len - off;
++
++			chunk = rem > (CCCI_HIF_MTU - 20) ?
++				(CCCI_HIF_MTU - 20) : rem;
++			flen = 20 + chunk;
++			memcpy(frag, pkt, 16);
++			memcpy(frag + 16, pkt + 16, 4);	/* op word */
++			memcpy(frag + 20, pkt + off, chunk);
++		}
++		more = (off + chunk) < pkt_len;
++		put_unaligned_le32(more ? 0x80000000u : 0, frag + 0);
++		put_unaligned_le32(flen, frag + 4);
++		ccci_ring_send_raw(c, q, frag, flen);
++		off += chunk;
 +	}
 +}
 +
@@ -1223,14 +1304,14 @@ index 000000000..26bbb36bb
 +		break;
 +	case 2:	/* POLARITY / 3: SENSITIVITY, from interrupts[1] */
 +	case 3:
-+		if (!of_property_read_u32_index(node, "interrupts", 1,
-+						&trig))
++		if (of_property_read_u32_index(node, "interrupts", 1,
++					       &trig))
 +			break;
 +		switch (trig) {
-+		case 1:	/* EDGE_RISING */
-+		case 2:	/* LEVEL_LOW */
-+		case 4:	/* LEVEL_HIGH */
-+		case 8:	/* EDGE_FALLING */
++		case 1:	/* IRQ_TYPE_EDGE_RISING */
++		case 2:	/* IRQ_TYPE_EDGE_FALLING */
++		case 4:	/* IRQ_TYPE_LEVEL_HIGH */
++		case 8:	/* IRQ_TYPE_LEVEL_LOW */
 +			*out = (type == 2) ? ((trig & 0x5) ? 1 : 0)
 +					   : ((trig & 0x3) ? 1 : 0);
 +			ret = 0;
@@ -1280,6 +1361,7 @@ index 000000000..26bbb36bb
 +	u32 rpara;
 +	u32 dtsi_value = 0;
 +	bool dtsi_hit = false;
++	const char *prop_value = "";
 +	char name[64];
 +
 +	if (!rxlen)
@@ -1447,6 +1529,44 @@ index 000000000..26bbb36bb
 +		dev_info(c->dev, "RPC DTSI_QUERY req=%u name=%s ret=%d val=%u\n",
 +			 req, qname, rret, dtsi_value);
 +		rpara = 2;
++	} else if (op_id == 0x400f) {
++		/* IPC_RPC_QUERY_AP_SYS_PROPERTY: para0 = property name
++		 * string.  Vendor forwards to ccci_rpcd userspace;
++		 * reply format (rpcd trace): pn=2, para0={4, strlen},
++		 * para1={strlen+1, value+NUL}.  MD asserts in
++		 * custom_nvram_sec if this gets FS_NO_OP (-1), so
++		 * answer known properties here (log all names).
++		 */
++		static const struct {
++			const char *name, *value;
++		} props[] = {
++			{ "ro.product.device", "dandelion" },
++			{ "ro.product.name", "dandelion" },
++			{ "ro.build.type", "user" },
++			{ "ro.build.user", "builder" },
++			{ "ro.build.host", "abfarm" },
++		};
++		char pname[64];
++		u32 pn_len = 0;
++		int pi;
++
++		pname[0] = '\0';
++		if (para_num >= 1 && plens[0]) {
++			pn_len = plens[0] < sizeof(pname) - 1 ?
++				 plens[0] : sizeof(pname) - 1;
++			memcpy(pname, pdatas[0], pn_len);
++			pname[pn_len] = '\0';
++		}
++		prop_value = "";
++		for (pi = 0; pi < ARRAY_SIZE(props); pi++) {
++			if (!strcmp(pname, props[pi].name)) {
++				prop_value = props[pi].value;
++				break;
++			}
++		}
++		dev_info(c->dev, "RPC QUERY_PROPERTY name=\"%s\" -> \"%s\"\n",
++			 pname, prop_value);
++		rpara = 2;
 +	} else {
 +		dev_info(c->dev, "ring1 RPC op %#x not implemented, FS_NO_OP\n",
 +			 op_id);
@@ -1510,6 +1630,17 @@ index 000000000..26bbb36bb
 +		if (dtsi_hit)
 +			put_unaligned_le32(dtsi_value, reply + 36);
 +		off = 36 + 68;
++	} else if (op_id == 0x400f) {
++		/* para0={4, strlen}, para1={strlen+1, value+NUL}
++		 * (rpcd wire format from stock trace).
++		 */
++		u32 vlen = strlen(prop_value);
++
++		put_unaligned_le32(4, reply + 24);
++		put_unaligned_le32(vlen, reply + 28);
++		put_unaligned_le32(vlen + 1, reply + 32);
++		memcpy(reply + 36, prop_value, vlen + 1);
++		off = 36 + ((vlen + 1 + 3) & ~3u);
 +	} else {
 +		off = 24;
 +		for (i = 0; i < rpara; i++) {
@@ -2037,7 +2168,12 @@ index 000000000..26bbb36bb
 +			if (!IS_ERR(f))
 +				ccci_fs_clear_deleted(rel, drive);
 +		}
-+		if (IS_ERR(f))
++		/* No backing/mirror file: only create when the open
++		 * mode carries CREATE bits (0x10000 RDWR|CREAT or
++		 * 0x20000 TRUNC|CREAT, stock fsd flag decode).
++		 * Fake-creating on RDONLY opens made the MD read
++		 * empty files as valid config (DSBP/NAS). */
++		if (IS_ERR(f) && (mode & 0x30000u))
 +			f = filp_open(mirror, O_RDWR | O_CREAT, 0644);
 +		if (IS_ERR(f)) {
 +			pr_info("fs_open mirror %s ret=%ld\n", mirror,
@@ -2299,7 +2435,7 @@ index 000000000..26bbb36bb
 +static void ccci_handle_ring4(struct mtk_ccci *c)
 +{
 +	static u8 pkt[32768];
-+	static u8 reply[16384];
++	static u8 reply[16512];	/* 56B hdr + 16384B data (0x1022) */
 +	u32 b = ccci_ring_base(4);
 +	u32 rxbuf = b + 32;
 +	u32 rxlen = rd(c, c->smem, b + 16);
@@ -2351,8 +2487,9 @@ index 000000000..26bbb36bb
 +	 * packets larger than its MTU (~3476 B) into fragments, each
 +	 * carrying the CCCI header + op.  Header data[0] bit31 is the
 +	 * more-fragments flag.  First fragment payload starts at
-+	 * +24, middle fragments carry raw data from +20, the final
-+	 * fragment from +28.  Process only the reassembled packet.
++	 * +24, middle and final fragments carry raw data from +20
++	 * (final fragment tail holds the last params).  Process
++	 * only the reassembled packet.
 +	 */
 +	{
 +		u32 d0 = get_unaligned_le32(pkt + 0);
@@ -2377,10 +2514,10 @@ index 000000000..26bbb36bb
 +		}
 +		if (ccci_agg_active) {
 +			was_frag = true;
-+			if (ccci_agg_len + (data_len - 28) < sizeof(ccci_agg)) {
-+				memcpy(ccci_agg + ccci_agg_len, pkt + 28,
-+				       data_len - 28);
-+				ccci_agg_len += data_len - 28;
++			if (ccci_agg_len + (data_len - 20) < sizeof(ccci_agg)) {
++				memcpy(ccci_agg + ccci_agg_len, pkt + 20,
++				       data_len - 20);
++				ccci_agg_len += data_len - 20;
 +			}
 +			memcpy(pkt, ccci_agg, ccci_agg_len);
 +			data_len = ccci_agg_len;
@@ -2502,7 +2639,7 @@ index 000000000..26bbb36bb
 +				 para_num >= 1 ? rel : "");
 +			ccci_fs_last_open_idx++;
 +		}
-+		if (c->booted && (ccci_fs_open_total <= 32 || ret))
++		if (ccci_fs_open_total <= 32 || ret)
 +			dev_info(c->dev, "FS OPEN %c:\"%s\" mode=%#x ret=%d handle=%u\n",
 +				 drive ? drive : '?',
 +				 para_num >= 1 ? rel : "", mode, ret, handle);
@@ -2648,7 +2785,7 @@ index 000000000..26bbb36bb
 +			 * the same offset (MD backup writes reproduce
 +			 * the stock content).  First few only.
 +			 */
-+			if (was_frag && written > 0 && c->booted) {
++			if (was_frag && written > 0) {
 +				static int frag_checks;
 +				int idx = ccci_fs_drive_index(h->drive);
 +
@@ -2691,7 +2828,11 @@ index 000000000..26bbb36bb
 +			}
 +		}
 +		ccci_fs_write_ret = written;
-+		if (c->booted && (written < 0 || plens[1] > 1000))
++		dev_info(c->dev, "FS WRITE %s len=%u ret=%zd pos=%lld\n",
++			 h ? h->rel : "(null)",
++			 para_num > 1 ? plens[1] : 0, written,
++			 h ? (long long)h->pos : -1LL);
++		if (written < 0 || plens[1] > 1000)
 +			dev_info(c->dev, "FS WRITE p0val=%u len=%u ret=%zd h=%p pos=%lld\n",
 +				 para_num >= 1 && plens[0] >= 4 ?
 +				 get_unaligned_le32(pdatas[0]) : 0,
@@ -2711,9 +2852,10 @@ index 000000000..26bbb36bb
 +
 +		if (para_num > 1 && plens[1] >= 4)
 +			want = get_unaligned_le32(pdatas[1]);
-+		/* Cap under the HIF fragment MTU (see 0x1022). */
-+		if (want > 3400)
-+			want = 3400;
++		/* Reply buffer bound; larger replies are HIF-
++		 * fragmented by ccci_ring_send (q=4). */
++		if (want > 16384)
++			want = 16384;
 +		ccci_fs_read_want = want;
 +		if (para_num >= 1 && plens[0] >= 4) {
 +			ccci_fs_read_handle = get_unaligned_le32(pdatas[0]);
@@ -2721,6 +2863,10 @@ index 000000000..26bbb36bb
 +		}
 +		if (h)
 +			got = kernel_read(h->filp, reply + 44, want, &h->pos);
++		dev_info(c->dev, "FS READ h=%u %s pos=%lld want=%u got=%zd\n",
++			 ccci_fs_read_handle, h ? h->rel : "(null)",
++			 h ? (long long)(h->pos - (got > 0 ? got : 0)) : -1LL,
++			 want, got);
 +		ccci_fs_read_ret = got;
 +		ccci_time_gate = true;
 +		put_unaligned_le32(3, reply + 20);
@@ -2770,13 +2916,14 @@ index 000000000..26bbb36bb
 +
 +					if (want > maxlen)
 +						want = maxlen;
-+					/* Stay under the HIF fragment MTU
-+					 * (3476 B): stock fragments larger
-+					 * replies; we return partial chunks
-+					 * and let the MD re-request.
-+					 */
-+					if (want > 3400)
-+						want = 3400;
++					/* Stock serves the full maxlen
++					 * (up to 16384) and HIF-fragments
++					 * the reply (MTU 3476); fragmenting
++					 * is done in ccci_ring_send.  The old
++					 * 3400 cap made the MD reject every
++					 * >3400B file (restore+delete). */
++					if (want > 16384)
++						want = 16384;
 +					n = kernel_read(f, reply + 56, want,
 +							&pos);
 +					if (n > 0)
@@ -2786,20 +2933,19 @@ index 000000000..26bbb36bb
 +			}
 +			if (f && !IS_ERR(f))
 +				filp_close(f, NULL);
-+			if (c->booted)
-+				dev_info(c->dev,
-+					 "FS 1022 %c:%s ret=%d size=%u off=%u got=%u\n",
-+					 drive ? drive : '?', rel, ret, size,
-+					 offset, got);
++			dev_info(c->dev,
++				 "FS 1022 %c:%s ret=%d size=%u off=%u got=%u\n",
++				 drive ? drive : '?', rel, ret, size,
++				 offset, got);
 +		}
 +		put_unaligned_le32(4, reply + 20);
 +		put_unaligned_le32(8, reply + 24);
-+		if (para_num >= 2 && plens[1] >= 8) {
-+			put_unaligned_le32(get_unaligned_le32(pdatas[1]),
-+					   reply + 28);
-+			put_unaligned_le32(get_unaligned_le32(pdatas[1] + 4),
-+					   reply + 32);
-+		}
++		/* Stock reply p0 = {0x1f token, status}: word1 is the
++		 * transfer status (0 = ok), NOT an echo of the request
++		 * blob word1 (which MD sets to 0x1f on follow-up chunks;
++		 * echoing it made MD reject every follow-up chunk). */
++		put_unaligned_le32(0x1f, reply + 28);
++		put_unaligned_le32(ret < 0 ? (u32)ret : 0, reply + 32);
 +		put_unaligned_le32(4, reply + 36);
 +		put_unaligned_le32(size, reply + 40);
 +		put_unaligned_le32(4, reply + 44);
@@ -3387,7 +3533,9 @@ index 000000000..26bbb36bb
 +	 * delay the first send into the HS2 wait.
 +	 */
 +	u8 pkt[60];
-+	s64 sec = ktime_get_real_seconds();
++	s64 sec = ccci_wall_sec();
++
++	dev_info(c->dev, "CLIB time sync sec=%lld\n", (long long)sec);
 +
 +	memset(pkt, 0, sizeof(pkt));
 +	put_unaligned_le32(0, pkt + 0);
@@ -3931,17 +4079,9 @@ index 000000000..26bbb36bb
 +					stage_iters = hs2_iters;
 +				} else if (at_sent == 3 &&
 +					   hs2_iters > stage_iters + 200) {
-+					if (!efun_raw_done) {
-+						/* Probe: EFUN=1 on raw AT
-+						 * (pre-mux session). */
-+						ccci_send_at(c, "AT+EFUN=1\r");
-+						efun_raw_done = true;
-+						stage_iters = hs2_iters;
-+					} else {
-+						ccci_send_at(c, "AT+CMUX=0,0,5,512\r");
-+						at_sent = 4;
-+						stage_iters = hs2_iters;
-+					}
++					ccci_send_at(c, "AT+CMUX=0,0,5,512\r");
++					at_sent = 4;
++					stage_iters = hs2_iters;
 +				} else if (at_sent == 4 &&
 +					   (ccci_at_cmux_ready || sabm_started ||
 +					    hs2_iters > stage_iters + 2000)) {
@@ -4178,7 +4318,7 @@ index 000000000..26bbb36bb
 +						"AT+EFUN=3\r",
 +					};
 +
-+					if (cmd55_idx < 17) {
++					if (cmd55_idx < 0) {
 +						/* Stock RIL second RAT
 +						 * channel on DLCI55 (muxd4
 +						 * fd24 thread 5393). */
@@ -4305,7 +4445,7 @@ index 000000000..26bbb36bb
 +								 cmd59_idx - 1);
 +							d59_wait = false;
 +						}
-+					} else if (cmd8_idx < 6) {
++					} else if (cmd8_idx < 0) {
 +						/* Stock DLCI8 init (muxd4 thread 5386). */
 +						static const char *const cmd8[] = {
 +														"AT+EAPC?\r",
@@ -4321,7 +4461,7 @@ index 000000000..26bbb36bb
 +							strlen(cmd8[cmd8_idx]));
 +						cmd8_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd9_idx < 12) {
++					} else if (cmd9_idx < 0) {
 +						/* Stock DLCI9 init (muxd4 thread 5376). */
 +						static const char *const cmd9[] = {
 +							"AT+ECGLA=?\r",
@@ -4343,7 +4483,7 @@ index 000000000..26bbb36bb
 +							strlen(cmd9[cmd9_idx]));
 +						cmd9_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd10_idx < 8) {
++					} else if (cmd10_idx < 0) {
 +						/* Stock DLCI10 init (muxd4 thread 5389). */
 +						static const char *const cmd10[] = {
 +							"AT+CIREG=2\r",
@@ -4361,7 +4501,7 @@ index 000000000..26bbb36bb
 +							strlen(cmd10[cmd10_idx]));
 +						cmd10_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd58_idx < 1) {
++					} else if (cmd58_idx < 0) {
 +						static const char *const cmd58[] = {
 +							"AT+EIMSPDN= \"onoff\", 1\r",
 +						};
@@ -4371,7 +4511,7 @@ index 000000000..26bbb36bb
 +							strlen(cmd58[cmd58_idx]));
 +						cmd58_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd45_idx < 1) {
++					} else if (cmd45_idx < 0) {
 +						static const char *const cmd45[] = {
 +							"AT+ENAPTRCONFIG=1\r",
 +						};
@@ -4381,7 +4521,7 @@ index 000000000..26bbb36bb
 +							strlen(cmd45[cmd45_idx]));
 +						cmd45_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd56_idx < 1) {
++					} else if (cmd56_idx < 0) {
 +						static const char *const cmd56[] = {
 +							"AT+COPS=3,3\r",
 +						};
@@ -4391,7 +4531,7 @@ index 000000000..26bbb36bb
 +							strlen(cmd56[cmd56_idx]));
 +						cmd56_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd54_idx < 1) {
++					} else if (cmd54_idx < 0) {
 +						static const char *const cmd54[] = {
 +							"AT+EIMSPDN= \"onoff\", 1\r",
 +						};
@@ -4401,7 +4541,7 @@ index 000000000..26bbb36bb
 +							strlen(cmd54[cmd54_idx]));
 +						cmd54_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd26_idx < 2) {
++					} else if (cmd26_idx < 0) {
 +						static const char *const cmd26[] = {
 +							"AT+CUSD=1\r",
 +							"AT+ESSP=1\r",
@@ -4412,7 +4552,7 @@ index 000000000..26bbb36bb
 +							strlen(cmd26[cmd26_idx]));
 +						cmd26_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd27_idx < 10) {
++					} else if (cmd27_idx < 0) {
 +						/* Stock DLCI27 init (muxd4): supplementary
 +						 * services + capability strings. */
 +						static const char *const cmd27[] = {
@@ -4433,7 +4573,7 @@ index 000000000..26bbb36bb
 +							strlen(cmd27[cmd27_idx]));
 +						cmd27_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd57_idx < 1) {
++					} else if (cmd57_idx < 0) {
 +						static const char *const cmd57[] = {
 +							"AT+ESLOTSINFO?\r",
 +						};
@@ -4443,7 +4583,7 @@ index 000000000..26bbb36bb
 +							strlen(cmd57[cmd57_idx]));
 +						cmd57_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd12_idx < 7) {
++					} else if (cmd12_idx < 0) {
 +						/* Stock DLCI12 init (muxd4
 +						 * thread 5384): EFD variants
 +						 * precede EFUN=1 on stock. */
@@ -4462,7 +4602,7 @@ index 000000000..26bbb36bb
 +							strlen(cmd12[cmd12_idx]));
 +						cmd12_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd3_idx < 12) {
++					} else if (cmd3_idx < 0) {
 +						/* Stock DLCI3 init (muxd4
 +						 * thread 5374). */
 +						static const char *const cmd3[] = {
@@ -4485,7 +4625,7 @@ index 000000000..26bbb36bb
 +							strlen(cmd3[cmd3_idx]));
 +						cmd3_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd4_idx < 4) {
++					} else if (cmd4_idx < 0) {
 +						/* Stock DLCI4 init (muxd4
 +						 * thread 5375). */
 +						static const char *const cmd4[] = {
@@ -4500,7 +4640,7 @@ index 000000000..26bbb36bb
 +							strlen(cmd4[cmd4_idx]));
 +						cmd4_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd9v_idx < 5) {
++					} else if (cmd9v_idx < 0) {
 +						/* Stock DLCI9 init (muxd4
 +						 * thread 5387). */
 +						static const char *const cmd9v[] = {
@@ -4532,31 +4672,24 @@ index 000000000..26bbb36bb
 +						cmd5_idx++;
 +						stage_iters = hs2_iters;
 +					} else {
-+						ccci_send_at(c, "AT+ERAT=6,4\r");
 +						at_sent = 10;
 +						stage_iters = hs2_iters;
 +					}
 +				} else if (at_sent == 10 &&
 +					   hs2_iters > stage_iters + 400) {
-+					/* Cycle radio off->on so the
-+					 * ERAT set (6,4) applies as the
-+					 * current RAT mode (EFUN=1,
-+					 * which stock uses to apply it,
-+					 * is refused CME 65535 here
-+					 * even though EFUN? reads 1). */
-+					ccci_send_at(c, "AT+CFUN=0\r");
-+					at_sent = 11;
-+					stage_iters = hs2_iters;
-+				} else if (at_sent == 11 &&
-+					   hs2_iters > stage_iters + 2400) {
-+					ccci_send_at(c, "AT+CFUN=1\r");
-+					/* Manual PLMN select (numeric):
-+					 * bypass autocamp PLMN selection. */
-+					ccci_send_at(c, "AT+COPS=3,2,\"20801\"\r");
++					/* EFUN=1/3 now accepted (FS fixes):
++					 * no CFUN cycle / manual COPS select -
++					 * match the proven muxprobe flow
++					 * (autocamp + attach after EFUN=3). */
 +					at_sent = 12;
 +					stage_iters = hs2_iters;
 +				} else if (at_sent == 12 &&
 +					   hs2_iters > stage_iters + 150) {
++					/* APN provisioning disabled for
++					 * attach isolation (muxprobe flow
++					 * attaches without it; EAPNLOCK/
++					 * EAPNACT pre-attach may disturb NAS). */
++					if (false) {
 +					/* Stock APN provisioning on
 +					 * the data DLCI (from rild
 +					 * traces): install profiles,
@@ -4588,8 +4721,12 @@ index 000000000..26bbb36bb
 +						at_sent = 14;
 +						last_cops_ns = ktime_get_ns();
 +					}
++					} else {
++						at_sent = 14;
++						last_cops_ns = ktime_get_ns();
++					}
 +				} else if (at_sent == 14 && ccci_at_cops_seen &&
-+					   apn_retried < 22 &&
++					   apn_retried < 22 && false &&
 +					   hs2_iters > stage_iters + 400) {
 +					if (!time_resent) {
 +						time_resent = true;
@@ -4667,9 +4804,12 @@ index 000000000..26bbb36bb
 +					 * asserts in errc_chm (~11 s in);
 +					 * stock only polls COPS?/EOPS?
 +					 * and lets autocamp register. */
++					static const char *const poll_cmds[] = {
++						"AT+COPS?\r", "AT+EOPS?\r",
++						"AT+EFUN?\r", "AT+CEREG?\r",
++					};
 +					const char *cmd =
-+						(cops_tries % 3 == 2) ?
-+						"AT+EOPS?\r" : "AT+COPS?\r";
++						poll_cmds[cops_tries % 4];
 +
 +					ccci_send_at(c, cmd);
 +					cops_tries++;

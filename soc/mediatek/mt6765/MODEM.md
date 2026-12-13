@@ -2681,3 +2681,36 @@ instead of wedging in-kernel on a non-draining host.
   base for staging/r2 segments. AP-side work is
   complete and pushed; modem holds HS2+AT (MCC/MNC)
   with EFUN gate MD-internal (SPS ps_cfg_state).
+
+## Update (Dec 13, session 99): FS WIPE CASCADE FIXED - EFUN=1/3 OK, attach still denied
+
+Root cause was FS proxy bugs (not SPS-internal gate):
+1. 0x1022 reply p0[1] echoed request blob word1 (0x1f on
+   follow-up chunks) instead of status 0 -> MD rejected
+   every >3400B file, 0x1021 restore + 0x100f delete +
+   defaults for 64 files incl CSSD_000 (devPubKeyModulus).
+   +ENVSIGERR: 1 on every EFUN attempt (8x ours, 0 stock).
+2. 0x1022/0x1003 capped at 3400B instead of HIF-fragmented
+   full-length replies (stock: MTU 3476, frag0 3420B data,
+   contigs 3456B, 20B hdr+op). Implemented fragmentation
+   in ccci_ring_send (q=4) + TX-ring backpressure wait.
+3. MD->AP fragmented-write final frag reassembly used
+   pkt+28 (drops 8B); correct is pkt+20 (p2 at tail).
+4. ccci_eint_attr inverted `!` broke types 2/3 (ret=-11).
+   Vendor mapping (value&0x5 polarity, &0x3 sensitivity) ok.
+5. RPC 0x400F (QUERY_AP_SYS_PROPERTY) was FS_NO_OP -1 ->
+   nvram_sec assert at CSSD read. Now answered in-kernel
+   (ro.product.device -> "dandelion"; rpcd wire format).
+6. Removed pre-mux raw EFUN probe; fake-create on RDONLY
+   opens of missing files -> -19 when no CREATE bits.
+
+VERIFIED on device: 0x1021=0, 0x100f=0, ENVSIGERR=0,
+EINT type2 ret=0, ML0D_000 got=16384 single request,
+EFUN=1 OK, EFUN=3 OK (+EFUN: 3 persists), camp 20801.
+REMAINING: attach denied (CEREG 0,3), errc_chm EE at
+camp+18s. Exonerated by A/B: CFUN cycle, COPS=3,2 manual,
+APN stage, act_cmds, ERAT resend, wall-clock epoch
+(fixed floor anyway), INFO_FILE delivery (24+1600 ok).
+Next lead: MD rewrites INFO_FILE (1628B @35.9s) in ours;
+stock never writes it in boot window - check write
+pos/content vs stock; then ADC measSum / EDALLOW_CNF.
