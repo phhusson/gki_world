@@ -2209,3 +2209,19 @@ instead of wedging in-kernel on a non-draining host.
   work is firmware RE of D2AM handler (segment
   layout from LK tags in stock BOOTUP INIT dump:
   retrieve windows give sub-image AP/MD ranges).
+
+## Update (Dec 13, session 73): staging slice rizin negative
+
+- Rizin aaa on staging slice dump[0x4e0000:0x4f0000]
+  (base 0x904e0000): no functions/xrefs found for
+  errc string pool at 0x4e6710. Staging "code-like"
+  regions are compressed data (assert descriptor
+  tables in rodata, not literal pools in code).
+- Code-density map: validated functions span
+  0x600000-0x7b00000 (decompressed image ~110MB);
+  staging [0,0x1590000] has scattered validated
+  starts too (some segments stored plain).
+- VA layout still unsolved; D2AM handler location
+  unknown. Next: LK descriptor builder field map
+  (47a60 info -> 479b8 entry -> desc +8/+0xc/+0x14)
+  via 39d2c struct fields, or accept multi-turn RE.
