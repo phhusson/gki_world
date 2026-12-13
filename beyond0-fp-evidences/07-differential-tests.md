@@ -291,9 +291,31 @@ NWd reads of pins0-3 fields return 0 even fresh-boot and
 mid-transfer — secure-pin read masking, so TA phys://
 pinmux landing cannot be confirmed/refuted from NWd.
 Divider BUSY bit clears after poke ⇒ sclk parent clock
-is running in mainline. Remaining NWd-visible suspects
-are exhausted; next step is GSI-side bisect (toggle
-stock NWd clock state via vclk debugfs, observe unlock).
+is running in mainline.
+
+Further eliminations (same session):
+- prep41 alone (first invoke) returns ret_op 62: TA cmd1
+  is a state machine (62 must precede 41). Without cmd17
+  probe, prep41 still ret8: no channel poisoning.
+- 8 busy-loop hogs (boost stand-in): still ret8.
+- GSI vclk debugfs is read-only (0444) — GSI-side clock
+  toggling via debugfs impossible; GSI bisect would need
+  esfp ioctl races or kprobes.
+- Blind NWd writes to USI00 CON (0x104500c4) / OPTION
+  (0x104500c8: CLKREQ_ON, reset release — mirroring
+  mainline exynos_usi_enable) cause a synchronous abort
+  and kernel panic (watchdog recovery). NWd cannot touch
+  USI00 block registers at all; stock NWd never does
+  either (vendor hwinit skipped for FP secure), so
+  CLKREQ/reset state is S-Boot/SK-owned in both boots.
+- DT usi0 enable would abort identically at probe
+  (exynos_usi_enable reads USI_CON) — not viable.
+
+Remaining theory space is SK-internal (encrypted):
+its SPI submit waits on something NWd-invisible
+(IRQ delivery via GIC grouping, SPDMA/QCH handshake
+inside SK, or ACPM-side state). No NWd-visible lever
+left untried except GSI kprobe/esfp-race bisect.
 
 ## Clock-gating experiment (see 01 for wedge)
 
