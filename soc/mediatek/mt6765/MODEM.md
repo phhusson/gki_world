@@ -1770,3 +1770,15 @@ instead of wedging in-kernel on a non-draining host.
   MMM record fields -> descriptor +8/+0xc/+0x14,
   yielding per-segment VA/size; then locate D2AM
   code/data in dump and diff warm vs cold context.
+
+## Update (Dec 13, session 47): LK thunk + vector scan negative
+
+- fcn.000477b4 is a tiny name->type thunk (strcmp via
+  fcn.00034c0c + global checks), not the MMM parser.
+  Descriptor builder is elsewhere in load_modem_image
+  body (0x488f0) before fcn.00048658.
+- Vector-table pattern scan over dump: 38335 random
+  candidates, not discriminating. Segment VA layout
+  still open; deep RE continues next turn via
+  load_modem_image body disasm (0x488f0) to find the
+  descriptor builder + MMM field mapping.
