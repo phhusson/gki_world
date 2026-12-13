@@ -810,7 +810,11 @@ arg19->0x9490. Stock NWd arg is a bauthserver-supplied
 sensor-type enum (BAuth_Type_Check caller struct word0,
 service field set at init; exact ET523 enum value not
 pinned statically). Our test arg=2 is a valid in-range
-probe sharing the ET523 FE=0x17 tail check.
+probe sharing the ET523 FE=0x17 tail check. Tested
+live anyway: arg=4 runs the full type-check sequence
+(repeated ~1s ETIMEDOUTs ending in "Sensor is not
+ready!!" at the ready-reg check) — identical SK-level
+failure, as expected.
 17=status/icheck byte query, 18=no-op. No command carries HW
 configuration (pinmux/clocks/GPIO numbers): the TA's SPI cfg
 is static (spi0, 12.5MHz, mode 1), it sets pinmux itself via
