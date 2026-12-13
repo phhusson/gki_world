@@ -685,36 +685,56 @@ to use it.
 
 The FINGER trustlet (`/vendor/tee/00000000-0000-0000-0000-46494e474552`,
 1.1 MB, `SEC_TA_VERSION:5.1.0.0`) is deployed through the tzdev IW
-protocol, but opening a session is currently blocked on the secure root
-task: `socket://root_task_iwd_sock` never gets a listener. Progress so
-far (all in `drivers/misc/tzdev/`):
+protocol. Opening a session currently fails at PREPARE with
+`TEEC_ERROR_BUSY` ("Trusted storage is not ready" from root_task):
+ACSD cannot load its database because the SK RPMB platform driver
+cannot connect to its "RPMB service" (`Failed to connect to RPMB
+service:error=-111`), and ACSD's death panics the secure kernel.
+Progress (all in `drivers/misc/tzdev/`):
 
-- `CONFIG_TZDEV_DEPLOY_TZAR=y` and `CONFIG_TZLOG=y`: without deployment
-  the root task socket does not exist at all (CONNECT returns
-  -ECONNREFUSED). The bundled `startup_old.tzar` matches this SecureOS
+- Config now matches stock beyond0lte defconfig for tzdev:
+  `TZDEV_DEPLOY_TZAR=y`, `TZLOG=y` (PG_CNT=8), `TZ_BOOT_LOG=y`,
+  `TZDEV_SK_MULTICORE=y`, `TZDEV_KTHREADS_SMPBOOT=y`, `TZIRS=y`.
+  Single-core mode left TZLD/root_task silently stuck;
+  `socket://root_task_iwd_sock` only gets a listener in multicore
+  mode. `CONFIG_TZ_NWFS` is off in stock too — NWFS is not needed.
+  `TZDEV_BOOST` stays off (uses removed legacy PM-QoS APIs).
+- Per-CPU aux channels (multicore): SHMEM_LIST_REG/RLS and CONNECT
+  must run on the CPU whose aux page was filled. The earlier
+  migrate-to-CPU0 wrappers were reverted; stock get/put (preempt-off
+  per-CPU) is correct in multicore mode. Aux buffer is zeroed and
+  cache-cleaned before the SMCs.
+- Tzar blobs moved from `.init.data` to `.data` (the async deploy
+  thread faulted copying them after module init sections were
+  freed), the upload command is zeroed with `buf_desc.offset = 0`,
+  and the exact (unrounded) container size is passed in
+  `buf_desc.size`. Bundled `startup_old.tzar` matches this SecureOS
   (3.1.0.0, b20aa90b); the other variant fails its `bin/libtzld.so`
-  hash check. Deployment now completes and ACSD becomes ready.
-- Aux channel is per-CPU on the secure side (registered on CPU0 with
-  `SK_MULTICORE=n`): SHMEM_LIST_REG/RLS and CONNECT SMCs must run on
-  CPU0. `tz_mem.c` gained migrate-to-CPU0 wrappers (with `schedule()` to
-  force migration) and cache cleaning of the aux buffer;
-  `tz_iwio_alloc_iw_channel` forces migration and zeroes the aux page.
-- Tzar blobs moved from `.init.data` to `.data` (the async deploy thread
-  faulted copying them after module init sections were freed), the
-  upload command is zeroed with `buf_desc.offset = 0`, and the exact
-  (unrounded) container size is passed in `buf_desc.size`.
+  hash check. SMPBOOT kthread pool: dropped `early_initcall` for an
+  explicit call from `init_tzdev`.
+- Restored the `/dev/tzdev` `TZIO_MEM_REGISTER` (120) /
+  `TZIO_MEM_RELEASE` (121) ioctls that libteecl uses (the harness
+  port had dropped them, breaking `TEEC_AllocateSharedMemory` with
+  BAD_STATE): new `tzdev_mem_register_user_pages()` pins the user
+  buffer with `pin_user_pages_fast` and registers it; registrations
+  are tracked per-fd (`tzdev_shmem` list in `tzdev_fd_data`) and
+  released on close.
 - `tzdev_core.ko` is permanent (no unload); reboot via the watchdog
   heartbeat cycle to reload it.
 
-Userspace client: `/tmp/opencode/fpclient.c` speaks the IW protocol over
+Userspace: `/tmp/opencode/fpclient.c` speaks the IW protocol over
 `/dev/tziwsock` mirroring `teec/{context,session,shared_memory}.c`
 (ctx socket: INIT_CONTEXT serial 0, SET_SHMEM_RIGHTS; session socket:
-PREPARE serial 0, OPEN, INVOKE). Stock `tzdaemon` also runs on this
-kernel via the bootstrap linker + an `LD_PRELOAD` property shim
-(`/tmp/opencode/propshim.c`), but it only probes
-`socket://root_task_iwd_sock` (50 attempts, ECONNREFUSED) and exits.
-Secure logs (`SW>` lines, `CONFIG_TZLOG`) show startup_loader + ACSD
-starting, then silence: TZLD/root_task either never spawn or block on
-an NWd service. `tz_fsdev.c` (NWFS) is absent from this tree. Next
-step if resumed: find what TZLD/root_task waits on (likely an NWd
-service), then open a session and probe the trustlet commands.
+PREPARE serial 0, OPEN, INVOKE) — INIT/SET_RIGHTS pass, PREPARE gets
+BUSY as above. Stock `tzdaemon` and `tzts_daemon` both run on this
+kernel via the bootstrap linker, bind mounts at `/vendor`+`/system`
+(so the credential UUID from the exe pathname matches stock), and a
+file-backed `LD_PRELOAD` property shim (`/tmp/opencode/propshim2.c`,
+shared store at `/tmp/props.store`). tzdaemon then probes root_task
+successfully, establishes its ts session, and notifies ACSD ready.
+Remaining blocker: identify the SK RPMB service endpoint (socket
+name/protocol live in the compressed SK kernel in the stock boot
+partition; it is not any NWd binary we have — candidate NWd
+listeners `nwfs_iwd`/`rpmb`/`rpmb_service`/`storage` never see a
+connection). Once ACSD loads its DB, trusted storage becomes ready
+and PREPARE should proceed to OPEN/INVOKE.
