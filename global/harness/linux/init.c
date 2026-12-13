@@ -169,10 +169,18 @@ static void logmsg(const char *fmt, ...)
 	fflush(stderr);
 
 	fd = open("/dev/kmsg", O_WRONLY);
-	if (fd < 0)
-		return;
-	write(fd, buf, len);
-	close(fd);
+	if (fd >= 0) {
+		write(fd, buf, len);
+		close(fd);
+	}
+
+	/* Mirror to pstore pmsg: survives reset and is readable from the
+	 * second stage even when the ramoops console stream is broken. */
+	fd = open("/dev/pmsg0", O_WRONLY);
+	if (fd >= 0) {
+		write(fd, buf, len);
+		close(fd);
+	}
 }
 
 /* Log from the detached watchdog daemon; stderr may be the console tty. */
@@ -190,10 +198,18 @@ static void klog(const char *fmt, ...)
 		return;
 
 	fd = open("/dev/kmsg", O_WRONLY);
-	if (fd < 0)
-		return;
-	write(fd, buf, len);
-	close(fd);
+	if (fd >= 0) {
+		write(fd, buf, len);
+		close(fd);
+	}
+
+	/* Mirror to pstore pmsg so daemon/susp-test logs survive a
+	 * watchdog reset (see logmsg). */
+	fd = open("/dev/pmsg0", O_WRONLY);
+	if (fd >= 0) {
+		write(fd, buf, len);
+		close(fd);
+	}
 }
 
 /*
@@ -794,6 +810,19 @@ static void fb_test_pattern(void)
  */
 static void apcs_wdt_disarm(void);
 
+/*
+ * Heartbeat staleness is measured in monotonic time: CLOCK_MONOTONIC
+ * stops across s2idle, so suspend duration does not count as host
+ * silence (the host physically cannot pet while USB is suspended).
+ */
+static time_t mono_now(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec;
+}
+
 static void watchdog_daemon(void)
 {
 	unsigned int timeout = GKIW_WDT_TIMEOUT;
@@ -801,7 +830,7 @@ static void watchdog_daemon(void)
 	int beating = -1;
 	int ever_beating = 0;
 	unsigned int heartbeats = 0;
-	time_t attached, last, last_report, last_arm;
+	time_t attached, last, last_report, last_arm, last_stamp = 0;
 	int wdt, hb, wdt2 = -1;
 	const char *wdt2_path = "/dev/watchdog";
 	int mmio = 0;
@@ -841,10 +870,18 @@ static void watchdog_daemon(void)
 		ioctl(wdt, WDIOC_GETTIMEOUT, &timeout);
 	}
 
+	/* Feed the APCS watchdog from the start: the kernel driver arms
+	 * it at probe (~30s) and it bites while we wait for the tty. */
+	wdt2 = open(wdt2_path, O_WRONLY);
+	if (wdt2 >= 0)
+		ioctl(wdt2, WDIOC_KEEPALIVE, 0);
+
 	if (adbd_started) {
 		/* Heartbeat via /gkiw-heartbeat stamps (host: adb exec-out pet-wdt). */
 		hb = -1;
 	} else {
+		/* Explicit petting only: never feed the watchdog while
+		 * waiting for the heartbeat tty to appear. */
 		for (i = 0; i < 600; i++) {
 			hb = open(HBTTY, O_RDONLY | O_NOCTTY | O_NONBLOCK);
 			if (hb >= 0)
@@ -853,9 +890,16 @@ static void watchdog_daemon(void)
 		}
 	}
 	if (!adbd_started && hb < 0) {
-		klog("gkiw-wdt: %s missing: %s (watchdog left to the kernel)\n",
+		/*
+		 * No heartbeat tty: never feed the watchdog autonomously.
+		 * Sleeping with the fd open lets the hardware timer bite
+		 * (the kernel watchdog is nowayout, so even exit/close
+		 * would keep it armed).
+		 */
+		klog("gkiw-wdt: %s missing: %s (not feeding watchdog)\n",
 		     HBTTY, strerror(errno));
-		return;
+		for (;;)
+			sleep(3600);
 	}
 
 	if (!tcgetattr(hb, &tio)) {
@@ -863,7 +907,7 @@ static void watchdog_daemon(void)
 		tcsetattr(hb, TCSANOW, &tio);
 	}
 
-	attached = time(NULL);
+	attached = mono_now();
 	last = attached;
 	last_report = last;
 	last_arm = last;
@@ -878,7 +922,6 @@ static void watchdog_daemon(void)
 		klog("gkiw-wdt: initial keepalive failed: %s\n", strerror(errno));
 	/* Also feed the APCS watchdog if the kernel claimed it: it re-arms
 	 * across s2idle power collapse and bites ~20s after resume. */
-	wdt2 = open(wdt2_path, O_WRONLY);
 	if (wdt2 >= 0)
 		ioctl(wdt2, WDIOC_KEEPALIVE, 0);
 	klog("gkiw-wdt: %us timeout, heartbeat on %s\n", timeout, HBTTY);
@@ -918,7 +961,7 @@ static void watchdog_daemon(void)
 				char buf[64];
 
 				if (read(hb, buf, sizeof(buf)) > 0)
-					last = time(NULL);
+					last = mono_now();
 			}
 			if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
 				close(hb);
@@ -929,18 +972,23 @@ static void watchdog_daemon(void)
 		if (adbd_started) {
 			struct stat st;
 
-			if (stat("/gkiw-heartbeat", &st) == 0)
-				last = st.st_mtime;
+			/*
+			 * The stamp mtime is realtime; convert its last
+			 * change to monotonic time (see mono_now).
+			 */
+			if (stat("/gkiw-heartbeat", &st) == 0 &&
+			    st.st_mtime != last_stamp) {
+				last_stamp = st.st_mtime;
+				last = mono_now();
+			}
 		}
-		if (wdt2 >= 0)
-			ioctl(wdt2, WDIOC_KEEPALIVE, 0);
 		/*
 		 * The APCS wdt enable resets with its power domain across
 		 * s2idle and bites ~20s after resume; disarm it every loop
 		 * (incl. the first post-thaw iteration, before beating).
 		 */
 		apcs_wdt_disarm();
-		now_beating = time(NULL) - last <= GKIW_WDT_HEARTBEAT;
+		now_beating = mono_now() - last <= GKIW_WDT_HEARTBEAT;
 		if (now_beating)
 			ever_beating = 1;
 		if (now_beating != beating) {
@@ -948,36 +996,19 @@ static void watchdog_daemon(void)
 			     now_beating ? "started" : "lost");
 			beating = now_beating;
 		}
-		if (now_beating || !ever_beating) {
-			/*
-			 * Before the first heartbeat, keep the hardware alive
-			 * while the host attaches.  The attach grace then
-			 * returns an unattended phone to the bootloader.
-			 *
-			 * The pm8916 watchdog driver disables the reset on
-			 * suspend and only re-enables it on resume, without
-			 * reloading the stage timers.  Re-program the timeout
-			 * periodically (and thus right after a resume) so a
-			 * stale timer cannot bite before the next heartbeat.
-			 */
-			if (time(NULL) - last_arm >= 30) {
-				unsigned int t = GKIW_WDT_TIMEOUT;
-
-				if (!mmio)
-					ioctl(wdt, WDIOC_SETTIMEOUT, &t);
-				last_arm = time(NULL);
-			}
-#ifdef GKIW_WDT_MMIO_BASE
-			if (mmio)
-				mmio_wdt_ping();
-			else
-#endif
+		/*
+		 * Explicit petting only: the host holder stamps
+		 * /gkiw-heartbeat (adbd) or writes the ACM heartbeat tty
+		 * every second.  No autonomous feeding anywhere: if the
+		 * host goes away, the hardware timer bites within its
+		 * timeout and unwedges the device.
+		 */
+		if (now_beating) {
 			if (ioctl(wdt, WDIOC_KEEPALIVE, 0))
 				klog("gkiw-wdt: keepalive failed: %s\n",
 				     strerror(errno));
-			if (now_beating)
-				heartbeats++;
-		} else if (time(NULL) - last > GKIW_WDT_REBOOT) {
+			heartbeats++;
+		} else if (mono_now() - last > GKIW_WDT_REBOOT) {
 			/*
 			 * Do not wait for the hardware watchdog: its reset
 			 * path can land in ABL's fastboot.  A normal reboot
@@ -988,19 +1019,15 @@ static void watchdog_daemon(void)
 					reboot(RB_AUTOBOOT);
 			sleep(5);
 			reboot(RB_AUTOBOOT);
+			/* Stop feeding but keep the fd open so the
+			 * hardware watchdog stays armed and bites. */
+			for (;;)
+				sleep(3600);
 		}
-		if (!ever_beating &&
-		    time(NULL) - attached > GKIW_WDT_ATTACH_GRACE) {
-			klog("gkiw-wdt: no host heartbeat in %ds, rebooting\n",
-			     GKIW_WDT_ATTACH_GRACE);
-					reboot(RB_AUTOBOOT);
-			sleep(5);
-			reboot(RB_AUTOBOOT);
-		}
-		if (time(NULL) - last_report >= 10) {
+		if (mono_now() - last_report >= 10) {
 			klog("gkiw-wdt: %d heartbeats, %s\n", heartbeats,
 			     now_beating ? "beating" : "waiting");
-			last_report = time(NULL);
+			last_report = mono_now();
 		}
 	}
 }
@@ -1089,6 +1116,48 @@ int main(void)
 
 	apcs_wdt_disarm();
 
+	/* TEMP s2idle test: if /gkiw-susp-test exists, suspend at +45s. */
+	if (!access("/gkiw-susp-test", F_OK) && fork() == 0) {
+		char buf[64];
+		long long now = 0;
+		int fd;
+		ssize_t n;
+
+		klog("gkiw: susp-test armed\n");
+		sleep(45);
+		fd = open("/sys/power/mem_sleep", O_WRONLY);
+		if (fd >= 0) {
+			if (write(fd, "s2idle", 6) < 0)
+				klog("gkiw: susp-test mem_sleep write failed: %s\n", strerror(errno));
+			close(fd);
+		}
+		fd = open("/sys/class/rtc/rtc0/since_epoch", O_RDONLY);
+		if (fd >= 0) {
+			n = read(fd, buf, sizeof(buf) - 1);
+			if (n > 0) {
+				buf[n] = 0;
+				now = strtoll(buf, NULL, 10);
+			}
+			close(fd);
+		}
+		klog("gkiw: susp-test going down now=%lld\n", now);
+		snprintf(buf, sizeof(buf), "%lld", now + 12);
+		fd = open("/sys/class/rtc/rtc0/wakealarm", O_WRONLY);
+		if (fd >= 0) {
+			if (write(fd, buf, strlen(buf)) < 0)
+				klog("gkiw: susp-test wakealarm failed: %s\n", strerror(errno));
+			close(fd);
+		}
+		fd = open("/sys/power/state", O_WRONLY);
+		if (fd >= 0) {
+			if (write(fd, "mem", 3) < 0)
+				klog("gkiw: susp-test state write failed: %s\n", strerror(errno));
+			close(fd);
+		}
+		klog("gkiw: susp-test resumed\n");
+		_exit(0);
+	}
+
 	setup_gadget();
 	gkiw_mark(0x474b0003);
 
@@ -1101,7 +1170,9 @@ int main(void)
 		}
 		if (fd < 0) {
 			logmsg("gkiw: %s did not appear: %s\n", TTY, strerror(errno));
+#ifndef GKIW_SUSP_TEST
 			diag_reboot("USB ACM tty did not appear");
+#endif
 		}
 
 		setsid();
