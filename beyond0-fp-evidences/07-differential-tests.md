@@ -102,6 +102,87 @@ verified working by user) with our static IW client:
   on stock gets rights-rejected for the invoke buffer:
   SK registry is populated via kernel-side register path.)
 
+## GSI restarted-service strace (`str`, pid 16223, 5766 lines) + ACPM_FW
+
+Full `-f` trace of service restart → 2 authenticates (1st
+cancelled by user, 2nd succeeds). First `str` capture was
+truncated at joinThreadPool (no `-f`, killed early); this one
+has the real init. seh_fps_hal DOES do hardware-adjacent work,
+but in `libbauthserver.so` (dlopen'd at first HIDL call with
+fingerprint.default.so + libbauthtzcommon.so), not in the
+31 KB service binary (only "seh_fps_hal starts" log there).
+
+Startup init on main tid (lines ~1866-2010):
+- sysfs reads: fingerprint/name="ET523", adm="1",
+  type_check="3" (NWd sensortype enum, echoes FP_SET_SENSOR_TYPE
+  value; etspi_type_check is compiled out in secure builds).
+  type_check.dat file contains stale "ET320".
+- /dev/esfp0 open; egisFpDeviceOpen ioctls: FP_POWER_CONTROL(1)
+  (opcode 0x05), SIGUSR2 DRDY handler install, opcode 0x17
+  wake-signal ioctl with {pid,12} arg.
+- getVersion attempt fails in stock too ("prld fo fail ret:-1"
+  opening zero-UUID TA file; "getVersion fail : 29") — tolerated.
+
+Per-operation pattern (setActiveGroup/getAuthenticatorId/
+enumerate/authenticate each): FPDLBAuthSensorControl::
+BAuthDeviceCtrl(1) → egisFpDeviceSetClock(1) then
+egisFpDevicePowerCtrl_ET510(1); tlc_open (FUNC 0x3: SYSCONF →
+MEM_REGISTER → rights → FINGER PREPARE 93B → release →
+OPEN_SESSION → register invoke buf → rights; "ptav:5.1.0.0",
+"opta", Allocating WSM for TCI); TA init cmds; ...;
+tlc_close (FUNC 0x4); BAuthDeviceCtrl(0) = PowerCtrl(0) →
+SetClock(0). Worker tid does cmd12(30) poll + close between ops.
+
+TA sequence (TLC_BAUTH names → tlc_communicate commandID):
+cmd1 with result opcodes 62 (timeout 10), 41, 42, 7, 0
+interleaved with DeviceEEPROMEnable tz 1/0; cmd12 subops
+83, 84 (no input data), 48, 12 (reqUserID=User_0), 46, 30,
+49 (skipped in authenticate). Authenticate then: cmd5
+(status 2, onAcquired 6/10001), cmd6 poll loop
+(opcode 4→5→6→0, onAcquired 10011/10002/10003/10005),
+cmd12(46), onAuthenticated(fid=1,gid=0), cmd7 ×2.
+
+DeviceSetClock/PowerCtrl/CpuSpeedup pinned by disassembly
+(libbauthserver.so, ioctl nr 0x40206b00, ioc opcode @+28):
+- egisFpDeviceSetClock: on→opcode 0x06 FP_SET_SPI_CLOCK
+  speed_hz=12500000; off→0x10 FP_DISABLE_SPI_CLOCK.
+  Kernel: etspi_sec_spi_prepare = clk_prepare_enable
+  (fp-spi-pclk + fp-spi-sclk) + clk_set_rate(sclk, speed*4
+  = 50 MHz). No DMA prepare on 9820 (compiled out).
+- egisFpDevicePowerCtrl_ET510: opcode 0x18, len=on/off.
+  Kernel etspi_power_control(1): pin_control(1), LDO=1,
+  1.1 ms, SLEEP=1, 10 ms; (0): SLEEP=0, LDO=0, pin_control(0).
+- egisFpDeviceCPUSpeedup: opcode 0x11, len=on/off. Stock
+  kernel config has CONFIG_TZDEV_BOOST=y (ours=n) →
+  tz_boost_enable/disable. Called separately by
+  BAuthDeviceCpuSpeedUp around TA poll loops.
+- egisfpDeviceSensorType: opcode 0x14, len=type.
+
+Kernel lines captured live around 2nd authenticate
+(01:36:46.435): FP_SET_SPI_CLOCK clock=12500000 →
+ENABLE_SPI_CLOCK → etspi_Interrupt_Free (wake disabled
+irq 463) → FP_CPU_SPEEDUP ON:1. No new NWd action class
+beyond clock+power+boost; our fppwr/srpmb-clkhold test
+modules replicated end states but not this ordering
+(power+clock immediately before every tlc_open) nor boost.
+
+ACPM_FW decode (acpm_ipc.c:154: id=[31:28] plugin,
+0=framework, 2=DVFS, 4=DVFS/PSC, 8=regulator):
+42% of logcat (13.5k lines / ~7 s wall in idle dump);
+~800 fvparg txns cycling fvparg0 domains 1..63, all with
+fvparg1 in 200k..2.3M (kHz-scale table values) — firmware
+governor/table sweep, identical idle vs FP-active.
+User's captured block (fvparg0=0x30003 op3, fvparg1=
+0x21b8d0=2210000, acpm_reg pair + ramp) is one routine
+DVFS set/query txn ~9 ms after FP_CPU_SPEEDUP ON — at
+most CPU-boost fallout. No PERIC0/USI00 QCH transaction
+appears: HWACG gates are CMU gate bits in vendor clk
+driver, not ACPM DVFS IPC. ACPM useful only as declutter:
+debugfs acpm_framework/log_level getter is broken
+(returns uninitialised *val — the counter-garbage reads),
+but setter works: level=1→~15.7k lines/4 s,
+level=0→~1.2k lines/4 s (level-0 entries remain).
+
 ## Clock-gating experiment (see 01 for wedge)
 
 Raw-clear USI00 gates → invoke wedges system (watchdog).
