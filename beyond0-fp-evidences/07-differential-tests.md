@@ -183,6 +183,31 @@ debugfs acpm_framework/log_level getter is broken
 but setter works: level=1→~15.7k lines/4 s,
 level=0→~1.2k lines/4 s (level-0 entries remain).
 
+## Stock-kernel log inventory (what remains worth capturing)
+
+Pulled `/proc/config.gz` (6442 lines) + debugfs inventory:
+- CONFIG_TZDEV_BOOST=y (ours=n), CONFIG_DEBUG_SNAPSHOT_SPI/
+  CLK/ACPM=y but no debug_snapshot exposed in this boot;
+  CONFIG_KPROBES=y, EVENT_TRACING=y (958 events);
+  no DYNAMIC_DEBUG, no FUNCTION_TRACER (available_tracers =
+  "nop" only); no clk debugfs (vendor vclk is the equivalent).
+- /sys/class/fingerprint/fingerprint/: vendor=EGISTEC,
+  adm=1, type_check=3, intcnt=12 (DRDY count after 2 auth
+  attempts), resetcnt=0 (NWd never resets sensor in stock
+  flow), bfs_values FP_SPICLK=12500000.
+- /proc/interrupts idle baseline: spi-s3c64xx 414/416/446/458
+  and pdma0 (1a2e0000, hwirq 96) all 0 even after prior
+  successful unlocks.
+- Still worth capturing: (1) ACPM-muted (log_level=0) full
+  kernel log of one authenticate — every etspi pr_info in
+  order incl. FP_SET_SENSOR_TYPE status string, power
+  on/off, speedup pairing, work_func_debug transitions;
+  (2) /proc/interrupts delta around that authenticate
+  (pdma0 firing?); (3) pinctrl(10430000)/gpio debugfs at
+  DeviceCtrl0 vs authenticate-wait vs after close;
+  (4) vclk rates during authenticate-wait. ftrace events
+  (irq/sched) and symbol kprobes possible but low priority.
+
 ## Clock-gating experiment (see 01 for wedge)
 
 Raw-clear USI00 gates → invoke wedges system (watchdog).
