@@ -2551,3 +2551,19 @@ instead of wedging in-kernel on a non-draining host.
   r2 data for descriptor objects referenced by
   [entry] with +0x14 fn ptr landing in r2 code;
   or warm/cold r2 diff at matched stage.
+
+## Update (Dec 13, session 91): D-scan handler filter negative
+
+- Idiom-(a) descriptor scan with handler-equality
+  filter (Bt=0x90000000 assumed): 198 candidates,
+  ALL false positives on prologue-decode check
+  (zero-fill runs / coincidental push). Table
+  segment delta assumption or shared-handler
+  assumption wrong. Segment VA bases still open.
+- Next concrete step: peek LK tag buffer in DRAM
+  from mainline (stock tags_addr phys ~0x80000100;
+  mainline kernel at 0x48000000/tags 0x4f000000
+  likely leaves it intact). Add bulk dumpmem to
+  init (peek is u32-at-a-time), search for BE
+  "retrieve0.." tag names + values to recover
+  per-segment VA bases (desc+0xc sources).
