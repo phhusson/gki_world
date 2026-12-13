@@ -927,7 +927,15 @@ variant is registered in SK (ACSD hash differs) but
 its image is in neither /vendor/tee nor the startup
 container; deploying our FINGER image under it fails
 hash check, and a size-0 PREPARE fails with "Unable
-to upload ta image". Plain FINGER deploys/opens fine. startup.tzar vs
+to upload ta image". Plain FINGER deploys/opens fine. Differential SPI test
+via esecom TA (32-bit, SPI port 2, APDU/SCP03): deploys
+and opens in our flow; invoke protocol cracked from its
+handler (param_types must be exactly 0x67, two 4120-byte
+memrefs) and commands dispatch normally (0x80000000|
+cmd echo + status), but every SPI-reaching path sits
+behind check_device_status/ICCC_read_data, which fails
+here with "warranty_bit invalid" — no transceive ever
+attempted, so the differential test is inconclusive. startup.tzar vs
 startup_old.tzar entry sets are identical (87 files);
 only libtzld.so hash/version differs (SK rejects the
 newer container, accepts old). Remaining stock-vs-ours
