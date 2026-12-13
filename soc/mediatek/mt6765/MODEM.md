@@ -2457,3 +2457,26 @@ instead of wedging in-kernel on a non-draining host.
 - Our session: EFUN=0 accepted, EFUN=1/3 CME 65535 =
   SPS rejects transition to on-state. Consistent with
   ps_mode/fop_config gate (firmware RE next).
+
+## Update (Dec 13, session 87): LK range allocator mapped; errc scans negative
+
+- fcn.00039d2c = LK 64-bit range allocator: sorted
+  insert of 0x18-byte {start64,end64,flags} entries,
+  count cap 0x7e, 0xfff-masking of base. Not printf.
+- fcn.000479b8 = register-range wrapper: builds stack
+  struct (64-bit start from r6:r7 = orig r2:r3, callback
+  str, flags) calls 39d2c(root+0x48,...), returns entry.
+  fcn.00047600: 47ba0(name,0x10000) -> global
+  {entry,0,0,0,count=3,0...} (0x2c BSS struct).
+  fcn.00047a60: strcmp chain -> 477b4 type/info outs
+  ([r5]=strd(type,info), [r6]=second), hardcoded
+  branch {0xa0000000,0}+{0x1000}.
+- Errc idiom(a) table scan: D-scan for pointer-valued
+  entries gives 48951 false hits (code words pollute).
+  Decompressed assert-desc hit at dump 0x3f45354
+  (fileVA errc_chm_main.c, line-ish 0x283c, 48B stride)
+  is a generic descriptor table, not the 8832 assert.
+- Next: 47ba0 callers + 48658 descriptor construction
+  (who writes desc +8/+0xc/+0x14), or SPS handler via
+  PLT-stub (idiom b, sb-GOT) call graph in dump
+  0x56e0000 region.
