@@ -55,6 +55,29 @@ Deploying FINGER image under \x02 → hash reject 0xffff000f;
 size-0 PREPARE → "Unable to upload ta image". Stock on this
 device therefore uses plain FINGER (what we test).
 
+## GSI differential attempt (our client on stock kernel) — blocked
+
+Stock GSI (vendor kernel 4.14 + Android system, FP unlock
+verified working by user) with our static IW client:
+- Stock libteecl protocol differs from our port's: MEM_REGISTER
+  is a 20-byte {buf,size,write} struct on /dev/tzdev
+  (get_mem_region_id, ioctl 0x40146378), anonymous-mmap buffers,
+  regions scoped per-fd (id9, id10…), release via ioctl
+  0x40046379 (nr121). Our port's 12-byte {size,write} on a
+  separate /dev/tziwshmem node (umem model) gets ENOTTY there.
+- With protocol adapted (20B struct, same-fd registration,
+  release-after-prepare), TA deploy + TA-image rights succeed
+  on stock, but the invoke-buffer SET_SHMEM_RIGHTS is rejected
+  (0xffff0001) in all variants tried (write 0/1, sizes
+  1 MB/2 MB, order before/after prepare, release+re-register).
+  Vendor driver registers regions with SK only through its
+  kernel-side TEEC path (tzdev_mem_register → SMC MEM_REG);
+  raw-IW manual grants for the second region don't reach SK's
+  registry. Proper GP client would need Bionic toolchain
+  (unavailable). Inconclusive by client-protocol mismatch,
+  not by FP/SPI evidence. Stock FP unlock works (sensor
+  alive — dead-sensor hypothesis eliminated by user test).
+
 ## Clock-gating experiment (see 01 for wedge)
 
 Raw-clear USI00 gates → invoke wedges system (watchdog).
