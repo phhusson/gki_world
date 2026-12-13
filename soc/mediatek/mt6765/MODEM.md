@@ -2668,3 +2668,16 @@ instead of wedging in-kernel on a non-draining host.
   with index-arg pattern + context field accesses
   (ps_id/state enums); cluster r2 funcs by GOT
   offsets used together (log slot + ps_cfg slot).
+
+## Update (Dec 13, session 98): SPS indexed-call hunts negative
+
+- r2 funcs with >=4 indirect calls set up with
+  r0=small imm: 0. Direct-BL variant: 526 candidates
+  (small-immediate args are ubiquitous; overlapping
+  windows duplicate). SPS handler not isolated by
+  call pattern.
+- RE pause: remaining blockers are per-segment VA
+  bases (LK tag values, runtime-only) and sb/GOT
+  base for staging/r2 segments. AP-side work is
+  complete and pushed; modem holds HS2+AT (MCC/MNC)
+  with EFUN gate MD-internal (SPS ps_cfg_state).
