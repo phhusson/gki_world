@@ -16,7 +16,8 @@ reduces it to a development image that reaches userspace over USB:
 The board tree describes only CPU/memory, the S-Boot framebuffer, the USB
 DWC3/PHY pair, the serial console, pstore/ramoops and the reserved regions.
 Panel and modem are still left to later work; touch, the PMICs, the sensor hub,
-the vibrator, the embedded UFS storage, audio capture and Bluetooth are now up.
+the vibrator, the embedded UFS storage, audio capture, the side keys
+(volume/Bixby/power on `gpio-keys`) and Bluetooth are now up.
 
 ## Boot arguments
 
