@@ -1059,32 +1059,43 @@ suspend_stats/success = 1
 gkiw: APCS watchdog disarmed   # and EN=0 after the resume
 ```
 
-### Deep suspend is not available on this firmware
+### Deep suspend (work in progress, wake-after-collapse broken)
 
-There is no generic `deep` state to enable:
+There is still no PSCI `SYSTEM_SUSPEND` (adding a `psci` node reads
+`PSCIv65535.65518` and oopses in SCM/IOMMU), so `deep` is implemented
+as platform `suspend_ops` in `drivers/soc/qcom/smd-rpm.c`:
 
-* The SoC boots CPUs with `qcom,msm8909-smp`, not PSCI.  Adding a
-  `psci { compatible = "arm,psci-1.0"; method = "smc"; }` node makes the
-  probe read `PSCIv65535.65518` (`0xFFFFFFFF` = not supported) and then oops
-  in the SCM/IOMMU path, so the firmware has no PSCI `SYSTEM_SUSPEND`.
-* Mainline has no RPM/SPM system-suspend driver for MSM8909: `spm.c` only
-  exposes STBY/SPC cpuidle states, `qcom_smd-rpm` sends regulator/clock votes
-  but no RPM "sleep" request, and there is no `suspend_ops` outside the PSCI
-  path.
-* Measured with `qcom_stats` (`CONFIG_QCOM_STATS`,
-  `/sys/kernel/debug/qcom_stats/`): after a successful `s2idle`, the RPM
-  `vlow` and `vmin` sleep-state counters are still **0**, so the RPM never
-  enters Vlow/Vmin and the XO is not shut down.  `s2idle` here is CPU SPC
-  only, not a system low-power state.
+* `prepare` sets `qcom_rpm_suspending`; secondaries park in
+  `qcom_cpu_die` with SPM plain-PC (no notify bits) + WFI.  SCM
+  terminate-PC from dying cores wedges TZ (the downstream uses a TZ
+  remote-spinlock handoff we don't have), and polling the hardware
+  sleep-status register hangs once the ACC block is powered down —
+  `qcom_cpu_kill` waits on the parked flag instead.
+* `prepare_late` drops CPU0 to its lowest OPP.
+* `enter` masks the RPM SMD IRQ, programs the L2 SPM to PC, flushes
+  cached RPM sleep votes (paced retries; bus-bandwidth votes are
+  excluded — re-sending them resets the SoC mid-flush), votes
+  XO/NoC/DDR clocks off, hands the vMPM to the RPM (pin 62, SPMI
+  summary; verified by register readback), puts CPU0's SPM in
+  RPM-assisted PC, then `cpu_suspend` with a WFI-only finisher (the
+  SCM terminate-PC finisher wedges in TZ, APCS bite ~10 s).
 
-A real `deep` state therefore needs the downstream `msm_pm`/RPM-sleep work:
-send the RPM "system" sleep request (Vlow/Vmin) with the next wakeup, program
-the SPM sleep mode, and add a `suspend_ops` that coordinates them.  That is a
-separate, larger project.
+Verified on hardware (2026-12-13): offline + enter complete cleanly
+with a per-CPU milestone trace in the ramoops console zone
+(`0x9d061000`, survives warm reset).  A wake IRQ already pending at
+collapse time resumes correctly (all cores back, adb returns).
+**But** the RPM never enters Vlow/Vmin (`qcom_stats` counts stay 0,
+XO stays on), and a wake alarm that fires *after* the collapse does
+not wake the APSS — the SoC resets ~10 s after collapse (PS_HOLD).
+So `deep` is not yet usable for timed wakes; `s2idle` remains the
+shipped state (regression-checked against this kernel).
 
-Next steps: the `s2idle` path is usable as-is (and the APCS watchdog is
-disarmed, so decide later whether it should instead be managed by a
-`qcom-wdt` driver).  A `deep` state is the RPM/SPM work above.
+Next steps for the wake path: read the RPM firmware log (downstream
+`rpm_log.c`, SMEM) to see why the RPM refuses/ fails the transition;
+check SPM wake-config/APCC wakeup routing vs the downstream LPM
+levels (`drivers/cpuidle/lpm-levels.c` in the CAF tree, reference
+copy in `/home/phh/caf/`); consider whether a full LPM port (cluster
+sync, `msm_rpm_enter_sleep`, remote-spinlock handoff) is required.
 
 ## Build
 
