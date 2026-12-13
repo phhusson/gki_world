@@ -936,7 +936,13 @@ Prepare invoked before cmd16 (fpclient5) — cmd16 arg2
 still -1. Unfiltered SW log around a fresh arg2 shows
 no extra lines; the WriteRead error returns ~200us
 after commandId, i.e. synchronously-fast rather than a
-long poll. Divider restored to stock 0 afterwards.
+long poll. Divider restored to stock 0 afterwards. EL3 SMC_CMD_REG
+(SFR_R/SFR_W, the mechanism abox_gic.c uses for ABOX's
+private GIC) tested from NWd: EL3 returns -1 for SW_CONF,
+GICD IGROUPR11, USI00 regs and gpp0 — allowlist excludes
+them, so no secure-view reads or mediated writes there.
+Vendor etspi MC_FC_FP_PM_RESUME/CS_SET/SUSPEND SMCs are
+suspend-cycle only and compiled out under CONFIG_TZDEV.
 `fpclient2`
 (`/tmp/opencode/`) does the full flow including the 2MB
 invoke buffer; `fpclient4` adds an arg-word variant for
