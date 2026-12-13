@@ -1820,3 +1820,20 @@ instead of wedging in-kernel on a non-draining host.
 - Next: finish 47078 field mapping (MMM record ->
   desc +8 src-off, +0xc load VA, +0x14 align) to
   get segment VA layout; then D2AM code/data diff.
+
+## Update (Dec 13, session 50): retrieve windows; LR search negative
+
+- LK retrieve windows (stock INIT dump): MD view =
+  dump_off (AP-0x8e000000) for windows 1-6; retrieve0
+  delta differs (0x8DC00000). Main-image code VA
+  alias (0x90000000-based per EE LR) not among them.
+- EE LR 0x904fcda8 does not decode as clean Thumb
+  at dump_off 0x4fcda8 (base 0x90000000), 0x6fcda8
+  (AP identity), or segment-base 0x58c0000 case
+  (target 0x5dbcda8): errc code segment VA base
+  still unknown. Push-prologue search incl. push.w.
+- LK parser literals in 47078 are obfuscated/
+  misresolved by rizin (aav garbage); field mapping
+  via disasm is slow. Alternative: derive segment
+  layout from walker math once descriptor builder
+  (47078) field offsets are read via pdC/raw bytes.
