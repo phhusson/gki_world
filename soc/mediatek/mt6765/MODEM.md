@@ -1747,3 +1747,26 @@ instead of wedging in-kernel on a non-draining host.
 - Left: PCCIF (CCIF1) initialization details, and
   deep RE (segment VA layout -> D2AM handler).
   PCCIF check next.
+
+## Update (Dec 13, session 46): MMM/descriptor layout partial
+
+- LK segment descriptor (stride 0x20, fcn.00048658):
+  +0 type(1), +8/+0xc/+0x14 passed to walker
+  fcn.000480ac, +0x10/+0x18 written outputs (size/
+  alloc), +0x1c callback. Walker 480ac iterates
+  sub-image hdrs (magic 0x58881688) accumulating
+  dst = align_up(offset, +0x14) + (+0xc) per segment.
+- MMM records (payload+0x400): FILE_INFO type1/56
+  {0x2010100, 0x400, total 0x159e480, -1, 0x430,
+  0x100, 0x430, 3}; type1@0x568 size124 {0x207007c,
+  0,0,3,...}; type1@0x604 size532 cert-like;
+  type1@0x818 {0x2110018, 0x830, 0x860, 0, 0}.
+  Segment headers at payload+0x830 still opaque
+  ({3c060154, 24c69bf8, 00c00008, 40804800...}).
+- PCCIF: vendor only resets CCIF0 for MD1 (PCCIF is
+  MD1<->MD3, absent here); our CCIF1 infra reset is
+  harmless. Not pursued.
+- Next: disassemble info-finder fcn.000477b4 to map
+  MMM record fields -> descriptor +8/+0xc/+0x14,
+  yielding per-segment VA/size; then locate D2AM
+  code/data in dump and diff warm vs cold context.
