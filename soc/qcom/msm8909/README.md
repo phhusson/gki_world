@@ -1179,6 +1179,32 @@ Follow-up experiments (2026-12-13, all on hardware):
   lock + `msm_rpm_enter_sleep` semantics in
   `drivers/cpuidle/lpm-levels.c`, reference in `/home/phh/caf/`).
 
+### Power measurement
+
+There is no hardware coulomb counter on PM8909 (VM-BMS is
+voltage-only; downstream `CHARGE_COUNTER` is SOC×FCC bookkeeping,
+and IBAT is measured by the charger via VADC in downstream, not
+accumulated).  Mainline IIO does have a hardware-FIFO buffer API
+(`INDIO_BUFFER_HARDWARE`, `hwfifo_set_watermark`/
+`hwfifo_flush_to_buffer`, `buffer/hwfifo_*` sysfs, reads via
+`/dev/iio:deviceX`), but the PM8909 VADC has no sample FIFO
+(single result register; fast-averaging is internal), so it does
+not apply here.  What exists:
+
+* `vadc@3100` (`qcom,spmi-vadc`, built in): IIO direct reads of
+  VBAT_SNS (ch 6), DIE_TEMP, USBIN, VSYS, refs, batt_therm/id.
+  Absolute calibration is not yet verified for PM8909 (downstream
+  uses DIG_PARAM decimation shift 3 vs mainline 2).
+* `pm8916_bms_vm` debugfs `fifo` file: FSM state, FIFO count and
+  raw samples (µV), S3 OCV, fake_ocv/vbat_now.  The VM-BMS FSM
+  samples autonomously in HW (S3 OCV during suspend — the driver
+  forces S3 — and ≤8-sample FIFOs in S1/S2 while awake); there is
+  no power_supply history API, hence debugfs.  Verified after an
+  s2idle cycle (fifo_count=2 @ ~4.205 V).  Sleep-energy estimates
+  therefore stay endpoint-based (OCV/voltage before-after over
+  timed suspends), which is also what downstream effectively
+  does across suspend.
+
 ## Build
 
 From the kernel tree, merge this layer's fragment (and the device layer's):
