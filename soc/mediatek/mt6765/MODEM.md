@@ -1010,3 +1010,15 @@ instead of wedging in-kernel on a non-draining host.
 - EFUN=1,1 and EFUN=1 via DLCI2 also refuse CME 65535.
   CFUN=4 detaches but leaves EFUN mode 0.
 - EFUN gate remains unidentified below AT layer.
+
+## Update (Dec 13, session 12): initial EFUN mode is 0 in both sessions
+
+- Probe without preceding EFUN=0: initial EFUN mode = 0
+  in our session too (not NV-persisted 3).  EFUN=1/3 still
+  refuse from initial 0, while stock-frozen session
+  accepts 0->1->3 with only muxd establishment.
+- DLCI10 ESLBLOB=5 wedged once (EE ~2s later, no response)
+  though it OK'd in earlier runs - flaky; removed from
+  DLCI10 list (DLCI5's ESLBLOB is reliable).
+- MD_SIM_TYPE (0x107) enable sent at HS2: modem replies
+  on ring0 ~2s later; EFUN still refuses.  Not the gate.

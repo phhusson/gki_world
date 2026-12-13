@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..37cb3ec0d
+index 000000000..a9c2abd50
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,5132 @@
+@@ -0,0 +1,5130 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -3997,7 +3997,6 @@ index 000000000..37cb3ec0d
 +					 * Stock accepts 0->1->3 here; ours
 +					 * refuses after full init. */
 +					static const char *const efunprobe[] = {
-+						"AT+EFUN=0\r",
 +						"AT+EFUN?\r",
 +						"AT+EFUN=1\r",
 +						"AT+EFUN?\r",
@@ -4005,7 +4004,7 @@ index 000000000..37cb3ec0d
 +						"AT+EFUN?\r",
 +					};
 +
-+					if (efun_idx < 6) {
++					if (efun_idx < 5) {
 +						ccci_gsm_send(c, 59, 0xEF,
 +							  efunprobe[efun_idx],
 +							  strlen(efunprobe[efun_idx]));
@@ -4189,13 +4188,12 @@ index 000000000..37cb3ec0d
 +							strlen(cmd9[cmd9_idx]));
 +						cmd9_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd10_idx < 9) {
++					} else if (cmd10_idx < 8) {
 +						/* Stock DLCI10 init (muxd4 thread 5389). */
 +						static const char *const cmd10[] = {
 +							"AT+CIREG=2\r",
 +							"AT+CIREP=1\r",
 +							"AT+ICCID?\r",
-+							"AT+ESLBLOB=5\r",
 +							"AT+CMGF=0\r",
 +							"AT+CSMS=1\r",
 +							"AT+CNMI=1,2,2,1,1\r",
