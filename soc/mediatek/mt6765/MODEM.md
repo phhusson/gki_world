@@ -1307,3 +1307,18 @@ instead of wedging in-kernel on a non-draining host.
   34ba8 memcmp). Not raw LZ77 core.
 - md1rom segment data: no zlib/gzip/raw-inflate/LZ4
   stream at segment start (tolerant trials).
+
+## Update (Dec 13, session 26): LK cluster = driver framework
+
+- fcn.00060890 wrapper -> fcn.0005f7ac loop ->
+  fcn.0005f6d4. Cluster utilities identified:
+  608e0 memcpy, 608fc strlen, 60914/34ba8 memcmp.
+- fcn.0005f808: dispatch calls fcn.0005f4a4(6),
+  fcn.0005f3a0(2), fcn.0005f330 - driver-framework
+  style (type-numbered ops), not decompressor core.
+- fcn.0005e998 = registry lookup (walk list,
+  compare [entry]==arg). fcn.00067040 = framework
+  init (zeroes + globals). Decompressor narrowed to
+  {5f330, 5f6d4, 67040 internals, 60cc0 handlers}.
+- md1rom: no zlib/gzip/raw-inflate/LZ4 stream at
+  segment start (tolerant trials negative).
