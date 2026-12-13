@@ -2053,3 +2053,20 @@ instead of wedging in-kernel on a non-draining host.
   diffs. Structure-aware filtering (data segment
   only, small-int fields, identical surroundings)
   remains the plan, with D2AM context as target.
+
+## Update (Dec 13, session 63): HS2-stage diff still noisy
+
+- Cold dump at HS2+~10s captured (mdram_cold_hs2).
+  Filtered diff vs warm (stock ~47s): top clusters
+  are session counters/timestamps (seq 0x91.. vs
+  0x79.., flag fields 0x7/0x70000 in cold-only
+  queue structs at 0x3ddf160+) - runtime noise,
+  not identifiable D2AM gate fields.
+- Warm-at-HS2 capture via adb timing is impractical
+  (adb ~45s > HS2 29.9s); host-timed reboot missed
+  window and was abandoned (device restored clean).
+- Gate hunt status: AP->MD interface fully audited
+  identical; remaining is firmware-internal state
+  (D2AM ps_cfg) set from boot inputs we match, or
+  an unaudited AP->MD input (PCCIF setup, HS2-time
+  port init details, or smem area beyond bank4).
