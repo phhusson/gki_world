@@ -773,6 +773,29 @@ patch 0023 is a no-op in practice. The remaining failure is
 inside the secure SPI path (dev://spi / FP_CSMC in BL) with
 no NWd visibility. Next step if resumed: instrument via TA
 FPLOG (raise log level) or find the FP_CSMC SMC contract.
+
+Trustlet REE command surface (from TA dispatch in fp-ta.elf
+cross-checked with libbauthtzcommon.so callers; every invoke
+needs param0 = MEMREF_TEMP_INOUT of exactly 0x20000c bytes,
+payload at +4 (header words at +4/+8/+12), output at
++0x100008): 1=Prepare (40KB template/calibration download),
+2=Enroll_Init, 3=Enroll_Do, 4=Enroll_Final, 5=Identify_Init,
+6=Identify_Do, 7=Identify_Final, 8=Set_Password,
+9=Verify_Password, 10=property-ish get/set by ID (arg 26
+special; no libbauthtzcommon caller), 11=invalid,
+12=Control_OP (sub-ops 0x43/0x51/0x52/0x0c/0x25 in header),
+13=Hat_OP, 14=Template_Migration, 15=invalid,
+16=Type_Check (arg selects sensor query subcase 2..19;
+arg2=ID/status read, arg3=register write sequence),
+17=status/icheck byte query, 18=no-op. No command carries HW
+configuration (pinmux/clocks/GPIO numbers): the TA's SPI cfg
+is static (spi0, 12.5MHz, mode 1), it sets pinmux itself via
+phys:// mmap of PERIC0 pinctrl (fp_set_poweron_active), and
+sensor power goes through EXYNOS_GPIO_CONTROL SMCs to the
+FP_CSMC package in BL (extracted from /dev/sdb: dispatch on
+subcommands 10/11/12/20/100 touching PERIC0/PERIC1 GPIO+USI
+registers). That SMC path apparently does not power/configure
+the sensor on our boot path, which is the remaining blocker.
 `fpclient2`
 (`/tmp/opencode/`) does the full flow including the 2MB
 invoke buffer; `fpclient4` adds an arg-word variant for
