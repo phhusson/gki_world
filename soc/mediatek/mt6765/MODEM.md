@@ -2596,3 +2596,19 @@ instead of wedging in-kernel on a non-draining host.
   captures. Cold matched capture = HS2+~37s.
 - SPS gate field identification still blocked on
   segment VA layout / matched-stage dumps.
+
+## Update (Dec 13, session 94): matched cold dump; SPS fingerprint negative
+
+- Captured mdram_cold37.bin (mainline HS2+~37s,
+  HS2 at kernel 32.08s) to match warm_hs2 stage.
+- Re-ran stable diffs (cold: hs2+cold37, warm:
+  hs2+warm): 2823 enum candidates, same heap
+  clusters (cold-zero index arrays at 0x2c8c540
+  persist even at +37s - never populated in our
+  session, likely attach-built tables).
+- SPS fingerprint search (8-word windows, >=4
+  diffs, all small+stable, >=3 nonzero both sides):
+  exactly 1 window @0x3e8ae50 = shifted byte
+  pattern false positive. SPS ctx likely heap-
+  allocated with divergent layout per chain, or
+  fields packed/non-u32. Diff route exhausted.
