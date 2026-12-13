@@ -1206,3 +1206,25 @@ instead of wedging in-kernel on a non-draining host.
   random-string validation) all zero for LK strings:
   LK code uses add rd,pc patterns rizin resolves but
   capstone pair-scan missed (descents desync).
+
+## Update (Dec 13, session 21): LK crypto cluster mapped
+
+- fcn.00059474 = lazy singleton getter (storage desc,
+  init cb at +0xc, read fn [desc+0x10], alt [desc+0x14],
+  ops sub-struct [desc+8]). Called from 29 sites.
+- Loader chain: 0x488f0 -> 48658 (find seg) ->
+  480ac (walk sub-img hdrs 0x58881688) -> 47c7c ->
+  4d14c -> dispatchers 594b8/59520 (storage read).
+  Alternate path 47dd8 -> crypto cluster 0x60xxx:
+  61388 orchestrator (init 60bc4/60a38/60aa4, getkey
+  60af8, process 60cc0, final 60ad0).
+- fcn.00060cc0 = state machine (states 0/1/2, indirect
+  handlers via [r5+r4] table, byte-loop with max 0x1f,
+  calls fcn.00061fb8). fcn.00061fb8 checks image magic
+  0x58881688 then fcn.00034d08 (partition reader).
+  Decompressor likely inside 60cc0's handlers or
+  47dd8's callees (67040/61388/5e998).
+- No AES S-box in LK; SHA256 K table at 0x9638c,
+  CRC32 poly at 0x899fc (verify-only crypto?).
+  LK xref methods exhausted: pool/GOT/movw/ADR/
+  anchor patterns all zero even for must-ref strings.
