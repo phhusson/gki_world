@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..b405ae582
+index 000000000..939fda9d0
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,5608 @@
+@@ -0,0 +1,5666 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -1445,7 +1445,9 @@ index 000000000..b405ae582
 +		put_unaligned_le32(outlen, reply + 32);
 +		memset(reply + 36, 0x0f, outlen);
 +		put_unaligned_le32(adcnum, reply + 36 + outlen - 8);
-+		put_unaligned_le32(0, reply + 36 + outlen - 4);
++		/* Stock returns the sum of 128 AUXADC readings;
++		 * a zero sum may read as invalid RF params. */
++		put_unaligned_le32(128 * 600, reply + 36 + outlen - 4);
 +		off = 36 + outlen;
 +	} else if (op_id == 0x400e) {
 +		/* para2: [status=0, 68B output (0x0F fill, retValue
@@ -3469,6 +3471,7 @@ index 000000000..b405ae582
 +		int cmd9_idx = 0;
 +		int cmd10_idx = 0;
 +		int cmd26_idx = 0;
++		int cmd27_idx = 0;
 +		int cmd45_idx = 0;
 +		int cmd54_idx = 0;
 +		int cmd56_idx = 0;
@@ -3648,6 +3651,20 @@ index 000000000..b405ae582
 +					dev_info(c->dev,
 +						 "sent MD_SIM_TYPE enable\n");
 +				}
++				/* Vendor mdinit sends battery voltage
++				 * (CCCI_IOC_SEND_BATTERY_INFO ->
++				 * MD_GET_BATTERY_INFO=0x105) after READY. */
++				{
++					u8 pkt[16] = { 0 };
++
++					put_unaligned_le32(0xffffffffu, pkt + 0);
++					put_unaligned_le32(0x105, pkt + 4);
++					put_unaligned_le32(3, pkt + 8);
++					put_unaligned_le32(4200, pkt + 12);
++					ccci_ring_send(c, 0, pkt, sizeof(pkt));
++					dev_info(c->dev,
++						 "sent battery info\n");
++				}
 +				/* DHL NAS logging (cfg0/cfg2) for
 +				 * the registration-denied diagnosis. */
 +				ccci_dhl_start_mode(c, 2);
@@ -3731,6 +3748,7 @@ index 000000000..b405ae582
 +							cmd9_idx = 0;
 +							cmd10_idx = 0;
 +							cmd26_idx = 0;
++							cmd27_idx = 0;
 +							cmd45_idx = 0;
 +							cmd54_idx = 0;
 +							cmd56_idx = 0;
@@ -3909,6 +3927,21 @@ index 000000000..b405ae582
 +						static const u8 f58[] = {
 +							0xF9, 0xEB, 0x3F, 0x01, 0x31, 0xF9,
 +						};
++						static const u8 f7[] = {
++							0xF9, 0x1F, 0x3F, 0x01, 0x11, 0xF9,
++						};
++						static const u8 f27[] = {
++							0xF9, 0x6F, 0x3F, 0x01, 0x25, 0xF9,
++						};
++						static const u8 f42[] = {
++							0xF9, 0xAB, 0x3F, 0x01, 0x5A, 0xF9,
++						};
++						static const u8 f43[] = {
++							0xF9, 0xAF, 0x3F, 0x01, 0x98, 0xF9,
++						};
++						static const u8 f44[] = {
++							0xF9, 0xB3, 0x3F, 0x01, 0x95, 0xF9,
++						};
 +						static const u8 f60[] = {
 +							0xF9, 0xF3, 0x3F, 0x01, 0xFE, 0xF9,
 +						};
@@ -3925,14 +3958,18 @@ index 000000000..b405ae582
 +							{ f5, 5 },
 +							{ f8, 8 },
 +							{ f9, 9 },
-+							{ f10, 10 }, { f12, 6 },
++							{ f10, 10 }, { f12, 6 }, { f7, 7 },
 +							{ f26, 26 },
++							{ f27, 27 },
 +							{ f45, 45 },
 +							{ f54, 54 },
 +							{ f55, 55 },
 +							{ f56, 56 },
 +							{ f57, 57 },
 +							{ f58, 58 },
++							{ f42, 42 },
++							{ f43, 43 },
++							{ f44, 44 },
 +							{ f61, 61 },
 +							{ f60, 60 },
 +							{ f59, 59 },
@@ -4154,6 +4191,29 @@ index 000000000..b405ae582
 +
 +						ccci_send_at(c, sim61[sim61_idx++]);
 +						stage_iters = hs2_iters;
++					} else if (cmd59_idx < (int)ARRAY_SIZE(cmd59)) {
++						/* Response-gated (stock RIL
++						 * is synchronous): wait for
++						 * final OK/ERROR on DLCI59
++						 * before the next command;
++						 * 2000-iter timeout. */
++						if (!d59_wait) {
++							ccci_gsm_send(c, 59, 0xEF,
++								cmd59[cmd59_idx],
++								strlen(cmd59[cmd59_idx]));
++							cmd59_idx++;
++							d59_wait = true;
++							ccci_at_d59_final = false;
++							stage_iters = hs2_iters;
++						} else if (ccci_at_d59_final) {
++							d59_wait = false;
++						} else if (hs2_iters >
++							   stage_iters + 2000) {
++							dev_info(c->dev,
++								 "d59 cmd%d timeout, proceed\n",
++								 cmd59_idx - 1);
++							d59_wait = false;
++						}
 +					} else if (cmd8_idx < 6) {
 +						/* Stock DLCI8 init (muxd4 thread 5386). */
 +						static const char *const cmd8[] = {
@@ -4261,6 +4321,27 @@ index 000000000..b405ae582
 +							strlen(cmd26[cmd26_idx]));
 +						cmd26_idx++;
 +						stage_iters = hs2_iters;
++					} else if (cmd27_idx < 10) {
++						/* Stock DLCI27 init (muxd4): supplementary
++						 * services + capability strings. */
++						static const char *const cmd27[] = {
++							"AT+EIUSD=2,4,1,\"\",\"\",0\r",
++							"AT+CSSN=1,1\r",
++							"AT+COLP=0\r",
++							"AT+CUSD=1\r",
++							"AT+CLIP=1\r",
++							"AT+CNAP=1\r",
++							"AT+ESSP=1\r",
++							"AT+CSCS=\"UCS2\"\r",
++							"AT+EXCAPCFGGET=\"version\"\r",
++							"AT+EXCAPUAS=\"Xiaomi__Android_10_SQ1A.211205.008_Miui_12\"\r",
++						};
++
++						ccci_gsm_send(c, 27, 0xEF,
++							cmd27[cmd27_idx],
++							strlen(cmd27[cmd27_idx]));
++						cmd27_idx++;
++						stage_iters = hs2_iters;
 +					} else if (cmd57_idx < 1) {
 +						static const char *const cmd57[] = {
 +							"AT+ESLOTSINFO?\r",
@@ -4359,29 +4440,6 @@ index 000000000..b405ae582
 +							strlen(cmd5[cmd5_idx]));
 +						cmd5_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd59_idx < (int)ARRAY_SIZE(cmd59)) {
-+						/* Response-gated (stock RIL
-+						 * is synchronous): wait for
-+						 * final OK/ERROR on DLCI59
-+						 * before the next command;
-+						 * 2000-iter timeout. */
-+						if (!d59_wait) {
-+							ccci_gsm_send(c, 59, 0xEF,
-+								cmd59[cmd59_idx],
-+								strlen(cmd59[cmd59_idx]));
-+							cmd59_idx++;
-+							d59_wait = true;
-+							ccci_at_d59_final = false;
-+							stage_iters = hs2_iters;
-+						} else if (ccci_at_d59_final) {
-+							d59_wait = false;
-+						} else if (hs2_iters >
-+							   stage_iters + 2000) {
-+							dev_info(c->dev,
-+								 "d59 cmd%d timeout, proceed\n",
-+								 cmd59_idx - 1);
-+							d59_wait = false;
-+						}
 +					} else {
 +						ccci_send_at(c, "AT+ERAT=6,4\r");
 +						at_sent = 10;
