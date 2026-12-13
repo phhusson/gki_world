@@ -1690,3 +1690,41 @@ instead of wedging in-kernel on a non-draining host.
   own minimal mux tool on stock kernel (validates
   wire equivalence end-to-end), or segment-table
   parse from LK walker disasm (fcn.00048658 fields).
+
+## Update (Dec 13, session 43): muxprobe proves AT wire correct on stock
+
+- Built /tmp/opencode/muxprobe.c (static ARM64 tool):
+  replaces gsm0710muxd on stock (ctl.stop vendor.
+  gsm0710muxd + vendor.ril-daemon-mtk, mdreset, drv
+  ttyC0 raw: AT prelude, SABM stock order, DLCI1,
+  DLCI59 gated head, DLCI61 SIM cycle, EFUN tail).
+- Result on STOCK kernel: EFUN=0 OK, EFUN=0,2 OK,
+  ERAT OK, EFUN=1 OK (+EFUN: 1), EFUN=3 OK (+EFUN: 3),
+  CEREG 0,2 then attach URCs (+EPDN, +EIAREG ME
+  ATTACH). Our exact AT wire/session is VALID.
+  => EFUN gate is purely kernel-session state in
+  our driver (HS1/HS2/FS/RPC/CCIF), not AT traffic.
+- Tool bug found+fixed along the way: GSM FCS covers
+  header only (mainline driver already correct).
+- CLIB time ILM: vendor sets ccci_header.reserved =
+  unity ID (7 for MD_MOD_CCCIIPC), we sent 0. Fixed.
+  Testing whether MD drops our time ILM otherwise.
+
+## Update (Dec 13, session 44): time unity-id + cacheable clear ruled out
+
+- CLIB time ILM reserved fixed to unity ID 7
+  (vendor port_ipc sets reserved=extq_id): EFUN
+  still CME 65535. Cacheable bank4 region
+  (0x7c000000, 22MB) now memset at boot like vendor
+  clear_smem_region: EFUN still refuses.
+- EE LR site (0x904fcda8) does not decode as clean
+  Thumb at dump_off 0x4fcda8 under base 0x90000000:
+  staging code at that offset is not plain, or the
+  VA base for that segment differs. Segment VA
+  layout remains the blocker for code RE.
+- muxprobe (session 43) shifted the search entirely
+  below AT. Unaudited kernel-session items left:
+  CCIF IRQ ack handling (we poll, never clear
+  RCHNUM), seq_num in AP->MD packet headers (we
+  send 0, vendor increments), PCCIF (CCIF1) setup,
+  HS2 INIT ack absence (no 0x11A seen from MD).

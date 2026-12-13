@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..987d8dbdd
+index 000000000..6a6414994
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,5778 @@
+@@ -0,0 +1,5790 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -3362,7 +3362,7 @@ index 000000000..987d8dbdd
 +	put_unaligned_le32(0, pkt + 0);
 +	put_unaligned_le32(sizeof(pkt), pkt + 4);
 +	put_unaligned_le32(36, pkt + 8);	/* CCCI_IPC_TX */
-+	put_unaligned_le32(0, pkt + 12);
++	put_unaligned_le32(7, pkt + 12);	/* reserved = unity ID (MD_MOD_CCCIIPC) */
 +	put_unaligned_le32(0x80000005u, pkt + 16);	/* AP_MOD_CCCIIPC */
 +	put_unaligned_le32(7, pkt + 20);		/* MD_MOD_CCCIIPC */
 +	put_unaligned_le32(0, pkt + 24);		/* sap_id */
@@ -4927,6 +4927,18 @@ index 000000000..987d8dbdd
 +	for (int attempt = 0; attempt < 1; attempt++) {
 +	ccci_gates_on(c);
 +	memset_io(c->smem, 0, CCCI_SMEM_SIZE);
++	/* Vendor clear_smem_region also zeroes the cacheable
++	 * CCB regions on first boot (and CCB data on every
++	 * start).  We never touched 0x7c000000: stale LK/stock
++	 * contents survived into our sessions. */
++	{
++		void __iomem *cache = ioremap(0x7c000000, CCCI_CACHE_SIZE);
++
++		if (cache) {
++			memset_io(cache, 0, CCCI_CACHE_SIZE);
++			iounmap(cache);
++		}
++	}
 +	ccci_ccb_ctrl_init(c);
 +	ccci_ring_init(c);
 +	ccci_ccif_reset(c);
