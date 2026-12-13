@@ -949,3 +949,20 @@ instead of wedging in-kernel on a non-draining host.
   cap packet).  Stock HS1 reply can be captured via dmesg
   (dump_runtime_data_v2_1 prints all masks/versions when
   CCCI bootup log is raised) on a stock session.
+
+## Update (Dec 13, session 8): CCISM_DONE, HS1 audit closed
+
+- Stock HS1 reply captured via /proc/ccci_dump BOOTUP ring
+  (dump_runtime_data_v2_1): feature0 mask0/ver0,
+  share_memory_support=2, runtime addrs 0x4000e800/0x800,
+  0x4000f000/0x800, MPU noncached 0x40000000/0x170000,
+  cached 0x4e000000/0x1600000, sbp=0x0 wmid=57 - all match
+  our hardcoded values.  HS1/runtime audit closed: identical.
+- CCISM_SHM_INIT_DONE (0x11B) now sent ~2s after INIT
+  (vendor sends it on SCP RBREADY; we have no SCP).  No
+  effect on EFUN=1 refusal or registration.
+- Remaining below-AT candidates: DBM per-queue state
+  entries (vendor HIF may maintain entries we zero),
+  CCIF give-more flow-control signaling on ring1 (modem
+  sent one IPC packet then stopped), CCISM cap packet
+  byte-audit.

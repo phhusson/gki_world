@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..066f3f5cd
+index 000000000..5ad61ea2d
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,5082 @@
+@@ -0,0 +1,5105 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -3478,6 +3478,8 @@ index 000000000..066f3f5cd
 +		int cmd9v_idx = 0;
 +		int efun_idx = 0;
 +		bool efun_raw_done = false;
++		int ccism_done_at = -1;
++		bool ccism_done_sent = false;
 +		int sabm_idx = 0;
 +		bool sabm_wait = false;
 +		bool sabm_started = false;
@@ -3629,6 +3631,18 @@ index 000000000..066f3f5cd
 +				time_sent = true;
 +				dev_info(c->dev, "sent IPC time sync\n");
 +			}
++			if (hs2_done && ccism_done_at >= 0 && !ccism_done_sent &&
++			    hs2_iters > ccism_done_at + 800) {
++				u8 done[16] = { 0 };
++
++				put_unaligned_le32(0xffffffffu, done + 0);
++				put_unaligned_le32(0x11b, done + 4);
++				put_unaligned_le32(3, done + 8);
++				put_unaligned_le32(0, done + 12);
++				ccci_ring_send(c, 0, done, sizeof(done));
++				ccism_done_sent = true;
++				dev_info(c->dev, "sent CCISM_SHM_INIT_DONE\n");
++			}
 +			(void)next_time_i;
 +			(void)idle_iters;
 +			/* Ring0 control packets: HS2 first (ACK it like
@@ -3682,6 +3696,8 @@ index 000000000..066f3f5cd
 +							at_sent = 0;
 +							time_sent = false;
 +							time_resent = false;
++							ccism_done_at = -1;
++							ccism_done_sent = false;
 +							sabm_tries = 0;
 +							apn_idx = 0;
 +							apn_retried = 0;
@@ -3723,6 +3739,13 @@ index 000000000..066f3f5cd
 +						put_unaligned_le32(0, ack + 12);
 +						ccci_ring_send(c, 0, ack,
 +							       sizeof(ack));
++						/* Vendor also sends
++						 * CCISM_SHM_INIT_DONE (0x11B)
++						 * once SCP ring buffers are
++						 * ready; we have no SCP, so
++						 * send it delayed (~2s). */
++						ccism_done_at = hs2_iters;
++						ccism_done_sent = false;
 +						dev_info(c->dev,
 +							 "HS2 seen: CCISM_SHM_INIT sent, serving post-HS2\n");
 +					}
