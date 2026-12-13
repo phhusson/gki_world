@@ -2612,3 +2612,19 @@ instead of wedging in-kernel on a non-draining host.
   pattern false positive. SPS ctx likely heap-
   allocated with divergent layout per chain, or
   fields packed/non-u32. Diff route exhausted.
+
+## Update (Dec 13, session 95): staging SPS scans negative (sb-GOT)
+
+- SPS strings exist ONLY in staging segment (dump
+  0x1386000, VA 0x91386000): SPS code+data are in the
+  main staging segment, some plain-stored.
+- Log table VA 0x90243290 absent as literal/movw pair
+  anywhere in dump; validated staging functions
+  (6142 push-starts with >=70 clean insns) contain
+  ZERO add-pc targeting the table and ZERO movw/movt
+  loading table/efun string VAs. Table base must be
+  reached via sb-relative GOT offsets (sb set by
+  loader, GOT entries are offsets not VAs).
+- SPS handler location blocked on sb/GOT layout for
+  staging segment. Next: find sb setup in staging
+  segment entry (segment init code sets r9).
