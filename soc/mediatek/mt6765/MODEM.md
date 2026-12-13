@@ -1597,3 +1597,28 @@ instead of wedging in-kernel on a non-draining host.
   stock -> LK -> U-Boot -> mainline WITHOUT touching
   MD power, then mdramdump before any mdk trigger
   (LK staging overwrite is the risk to measure).
+
+## Update (Dec 13, session 39): stock gadget scout; warm RAM persistence works
+
+- Stock /dev,/proc,/sys scout: no /dev/mem, kmem,
+  kcore (devmem exists but /dev/mem driver absent).
+  debugfs mounted; candidates checked: memblock
+  (ranges only), regmap (only mt-soc-dl1-pcm), ion
+  heaps (fb/mm/camera - no MD carveout), mlog/dmlog
+  (meminfo logging), devinfo (segcode only).
+- /sys/kernel/ccci/mdsys1/dump store triggers logs:
+  "image" dumps only MD_IMG_DUMP_SIZE=256B of bank0;
+  "smem_ccb_data/sm_ccism" dump bank4 regions to
+  MEM_DUMP ring (visible in /proc/ccci_dump).
+  dump_max confirms NORMAL ring size 0 in this build.
+  No full-bank0 phys access gadget on stock.
+- Warm-reset persistence WORKS: stock (modem camped)
+  -> reboot bootloader -> flash U-Boot (LK fastboot)
+  -> mainline mdramdump without mdk trigger. Warm
+  dump differs from cold mainline dump over ~90MB
+  (runtime/BSS state), and warm chunks are NOT LK
+  restaged file copies (LK staging lands elsewhere /
+  MD kept running). Files: mdram_warm.bin (warm,
+  stock-initialized) vs mdram_full.bin (cold).
+  Next: structured diff to find D2AM/ps_cfg context
+  (needs segment VA layout from MMM/runtime table).
