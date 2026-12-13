@@ -2532,3 +2532,22 @@ instead of wedging in-kernel on a non-draining host.
   r2 errc region without VA anchoring (sb-GOT
   relative - segment-local); (c) warm/cold diff
   restricted to r2 segment at matched stage.
+
+## Update (Dec 13, session 90): PLT/idom-b correction; region1 validated partly
+
+- Dump 0x64e5c00 is NOT PLT stubs: it is a module-init
+  function (calls 0x64e1190/119c/11a8 with sb=module
+  handle, ids 0,1,3,0xb,0xc...). Session85 idiom(b)
+  "movw+bl PLT" at dump 0x56ee000 was DESYNCED decode
+  (targets land mid-instruction) - discard.
+- Region1 (dump 0x57fa): real function start
+  0x57fa89e decodes 314 insns cleanly to pop.w at
+  0x57fac50 (assert/log idiom (a) sites inside).
+  Its BL at 0x57fac70 targets another segment
+  (dump 0x5ed5720 garbage under same-delta assume),
+  confirming per-segment VA bases differ.
+- Next: find SPS handler via idiom-(a) descriptor
+  table in r2 (entryVA = codeVA+0x109xxxx): scan
+  r2 data for descriptor objects referenced by
+  [entry] with +0x14 fn ptr landing in r2 code;
+  or warm/cold r2 diff at matched stage.
