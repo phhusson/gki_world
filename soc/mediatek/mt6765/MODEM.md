@@ -2273,3 +2273,16 @@ instead of wedging in-kernel on a non-draining host.
 - RE status: segment VA layout + D2AM handler
   location remain unsolved after extensive scans.
   Subagent reviews pending (Muse + Savant).
+
+## Update (Dec 13, session 78): LR hypotheses exhausted
+
+- LR 0x904fcda8 tested under bases: 0x90000000,
+  AP-identity, window0 alias, window2-start:
+  all land in compressed/zero regions, no clean
+  decode reaching target. Errc segment VA base
+  remains unknown; segment layout needs the LK
+  descriptor-builder field map (47a60 -> 479b8 ->
+  desc +8/+0xc/+0x14), multi-hour RE.
+- Two review subagents running (Muse Ember 1.1
+  Free, SubQ Savant 1.4 Free); Gemini blocked by
+  OpenRouter credit cap (30595 < 65536 tokens).
