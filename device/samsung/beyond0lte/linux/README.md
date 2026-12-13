@@ -859,10 +859,12 @@ DRDY pin (`pins_poweron_tz` = gpa1-3 FUNC_0 input in
 stock): nobody actively configures it in our path — the
 TA helpers mmap only PERIC0 pinctrl, and NWd's fp_drdy
 group hangs off the fingerprint stub under the disabled
-usi0 parent, so spi_1 never probes. Measured gpa1
-CON/PUD/DRV all 0, i.e. reset-default input/no-pull,
-electrically identical to pins_poweron_tz (drv=3 is
-meaningless on an input). DRDY is the sensor IRQ line,
+usi0 parent, so spi_1 never probes. Measured at the
+correct ALIVE base (0x15850000; an early reading used a
+wrong base): gpa1 CON=0x0f00000f pin3=FUNC_0 input,
+PUD pin3=0 (no pull), DAT pin3=0 — electrically
+identical to pins_poweron_tz (drv=3 is meaningless on
+an input). DRDY is the sensor IRQ line,
 not in the master-clocked transfer path, so this cannot
 explain the ETIMEDOUT either. The "default" pinctrl pins
 (gph1-0 LDO, gpg0-7 RST, FUNC_1 outputs in stock) fare the
@@ -914,6 +916,18 @@ differences: vendor NWd kernel drivers probing at boot
 property forwarding tzts→SK (our propshim is minimal;
 no FP-related property names found in plaintext
 strings), and startup container version path.
+Idle-IP status checked at the correct PMU base
+(0x15860000, IDLE_IP at +0x3e0): "10450000.spi" is
+idle-ip index 50 (PMU_IDLE_IP1 bit18) and already
+reads 0 (active) in our boot. Vendor spi-s3c64xx
+marks it active at probe/runtime-resume even in
+secure-mode (and enables both clocks there: gate =
+GATE_USI00_USI, src = DOUT_CLK_PERIC0_USI00_USI — the
+0x1e7/0x1fa pair), but the bit is already clear from
+S-Boot defaults, so exynos_update_ip_idle_status()
+is not the missing piece. MASK regs read all-ones
+(reset state; only written at sleep entry). Vendor
+spi-s3c64xx.c fetched to /tmp/opencode/spi-s3c64xx-vendor.c.
 `fpclient2`
 (`/tmp/opencode/`) does the full flow including the 2MB
 invoke buffer; `fpclient4` adds an arg-word variant for
