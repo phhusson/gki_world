@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..b2437201e
+index 000000000..344186016
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,5112 @@
+@@ -0,0 +1,5116 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -4460,8 +4460,8 @@ index 000000000..b2437201e
 +						"AT+EPNWCAUSE\r",
 +						/* EFUN retry after APN
 +						 * provisioning attempts. */
++						"AT+EFUN=1,1\r",
 +						"AT+EFUN=1\r",
-+						"AT+EFUN=3\r",
 +						"AT+EFUN?\r",
 +						"AT+ECCAUSE?\r",
 +					};
@@ -4472,6 +4472,10 @@ index 000000000..b2437201e
 +							strlen(act_cmds[apn_retried]));
 +					else if (apn_retried == 10)
 +						ccci_gsm_send(c, 5, 0xEF,
++							act_cmds[apn_retried],
++							strlen(act_cmds[apn_retried]));
++					else if (apn_retried == 19)
++						ccci_gsm_send(c, 2, 0xEF,
 +							act_cmds[apn_retried],
 +							strlen(act_cmds[apn_retried]));
 +					else if (apn_retried >= 18 && apn_retried <= 20)
