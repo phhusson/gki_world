@@ -2099,3 +2099,14 @@ instead of wedging in-kernel on a non-draining host.
   register loop (guards/sizes/indices) - match.
   Find-first (0x1012) unused by MD at boot in stock
   traces; our always-empty reply is not the gate.
+
+## Update (Dec 13, session 66): HS1 write-order ruled out; afa0 = PCM
+
+- HS1 reply reorder (smem runtime + DBM before SRAM
+  packet + wmb): EFUN still refuses. Not a race.
+- Ring0 afa00000 packets (HS2+26ms, +2.1s): channel
+  word 0x80000004/0x80010004 = CCCI_PCM_RX(4) - audio
+  PCM frames demuxed to audio port on stock (absent
+  from fsm control log there). Benign, not gate.
+- Stock control log shows only HS1/HS2 messages;
+  no CCISM ack visible - handler is silent.

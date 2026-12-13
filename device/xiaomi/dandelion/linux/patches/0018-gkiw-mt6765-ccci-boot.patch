@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..a46426530
+index 000000000..396e2efb3
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,5824 @@
+@@ -0,0 +1,5831 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -861,13 +861,20 @@ index 000000000..a46426530
 +	bool v21 = (f27 & 0x0f) >= 2 && !FORCE_V2;
 +	u32 pkt = (v21 ? AP_RT_V2_1_SIZE : AP_RT_V2_SIZE) + 16;
 +
++	/* Vendor order: prepare smem runtime data first, then
++	 * write the SRAM reply packet, then notify.  (We wrote
++	 * the SRAM packet first; the MD could read runtime
++	 * smem before our writes landed.)
++	 */
++	ccci_fill_rt_data(c);
++	ccci_dbm_init(c);
++	wmb();
 +	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x0, 0);
 +	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x4, pkt);
 +	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0x8, CCCI_CONTROL_TX);
 +	wr(c, c->ccif_ap, CCIF_CHDATA + 0xf0 + 0xc, MD_INIT_CHK_ID);
 +	ccci_fill_ap_rt(c, v21);
-+	ccci_fill_rt_data(c);
-+	ccci_dbm_init(c);
++	wmb();
 +	wr(c, c->ccif_ap, CCIF_BUSY, BIT(H2D_SRAM));
 +	wr(c, c->ccif_ap, CCIF_TCHNUM, H2D_SRAM);
 +	dev_info(c->dev, "runtime sent: format v2%s f27=%#x pkt=%u\n",
