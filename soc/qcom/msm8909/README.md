@@ -1153,6 +1153,22 @@ Follow-up experiments (2026-12-13, all on hardware):
   resets the log indices) is the next forensic step, ahead of a
   full downstream LPM port.
 
+  Follow-up (2026-12-13): a PF_NOFREEZE capture kthread now copies
+  new RPM ULog messages into the trace zone during deep attempts
+  (`0x9d062000`, header `0x9d064000`; parked in `wait_event` when
+  idle so s2idle/idle are unaffected).  Captured attempts (with
+  the device-phase bus flush that has since been removed) show
+  the RPM processing every vote normally right up to collapse;
+  the fault itself happens while the APSS is collapsed, beyond
+  capture reach, and the log indices reset with the PS_HOLD.
+  Sending the 54 bus votes in the device-suspend phase
+  (`suspend_late`, blocking sends, cached payloads) completes
+  cleanly (54/54 acked) but the transition then faults ~2 s
+  after collapse even with a pre-fired alarm and with the modem
+  stopped — worse than no bus votes, so it was removed again.
+  The shipped enter sequence is unchanged from the proven
+  filtered-only config; s2idle regression-checked clean.
+
 ## Build
 
 From the kernel tree, merge this layer's fragment (and the device layer's):
