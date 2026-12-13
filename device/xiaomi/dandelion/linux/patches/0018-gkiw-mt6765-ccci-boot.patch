@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..642fb6e96
+index 000000000..ab14b2268
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,6051 @@
+@@ -0,0 +1,6052 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -4606,7 +4606,7 @@ index 000000000..642fb6e96
 +							strlen(cmd12[cmd12_idx]));
 +						cmd12_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd3_idx < 16) {
++					} else if (cmd3_idx < 0) {
 +						/* Stock DLCI3 init (muxd4
 +						 * thread 5374). */
 +						static const char *const cmd3[] = {
@@ -4664,7 +4664,7 @@ index 000000000..642fb6e96
 +							strlen(cmd9v[cmd9v_idx]));
 +						cmd9v_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd5_idx < 3) {
++					} else if (cmd5_idx < 0) {
 +						/* Stock DLCI5 init (muxd4
 +						 * thread 5374): default
 +						 * roaming + reg reporting. */
@@ -4803,7 +4803,7 @@ index 000000000..642fb6e96
 +					apn_retried++;
 +					stage_iters = hs2_iters;
 +				} else if (at_sent == 14 && !ccci_at_cops_seen &&
-+					   cops_tries < 60 &&
++					   cops_tries < 0 &&
 +					   ktime_get_ns() - last_cops_ns >
 +					   6ULL * NSEC_PER_SEC) {
 +					/* No AT+COPS=? here: on this
@@ -4815,10 +4815,11 @@ index 000000000..642fb6e96
 +					static const char *const poll_cmds[] = {
 +						"AT+COPS?\r", "AT+EOPS?\r",
 +						"AT+EFUN?\r", "AT+CEREG?\r",
-+						"AT+EDEFROAM?\r",
++						"AT+ECCAUSE?\r", "AT+ECELL\r",
++						"AT+EPNWCAUSE\r",
 +					};
 +					const char *cmd =
-+						poll_cmds[cops_tries % 5];
++						poll_cmds[cops_tries % 7];
 +
 +					ccci_send_at(c, cmd);
 +					cops_tries++;

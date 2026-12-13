@@ -2767,3 +2767,23 @@ pos/content vs stock; then ADC measSum / EDALLOW_CNF.
 - Attach still denied; next: ECCAUSE=1 semantics
   (MTK cause map), TX-path check, INFO_FILE rewrite
   trigger comparison vs stock post-attach writes.
+
+## Update (Dec 13, session 103): muxprobe-identical flow still denied
+
+- Stripped driver AT flow to muxprobe-equivalent
+  (only DLCI1 + DLCI59 head/tail + SIM61; cmd55/8/9/
+  10/58/45/56/54/26/27/57/12/3/4/9v/5, APN stage,
+  act_cmds, stage-14 polls all disabled): EFUN=1/3 OK,
+  EFUN persists 3, camp 20801, CEREG 0,3 denied,
+  ECCAUSE=1, errc EE camp+18s. AT sequence exonerated.
+- EDEFROAM=1 refused on stock too (muxd4 DLCI3+DLCI8
+  both CME 65535) - red herring. EDALLOW=1 accepted.
+- INFO_FILE: MD rewrite (17B diff: timestamp/hash +
+  0x43c flag) is MD-generated, delivery faithful;
+  fragmented-write reassembly verified (backing_cmp
+  -1 pre-HS2; post-HS2 diff at 2654 = genuine update).
+- Remaining attach-blocker candidates: TX/RF path
+  (camp RX ok, attach TX unobserved), EDALLOW_CNF/
+  DDM completion, NAS identity (GUTI/INFO_FILE
+  rewrite trigger differs from stock), IPC ch34
+  dest-0x404 messages consumed silently.
