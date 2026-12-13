@@ -1,0 +1,428 @@
+diff --git a/drivers/clk/mediatek/clk-mt6739.c b/drivers/clk/mediatek/clk-mt6739.c
+new file mode 100644
+index 000000000..35d8dcb0b
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt6739.c
+@@ -0,0 +1,197 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6739 clock providers.
++ *
++ * The PLLs and top-level muxes are mostly left as the bootloader programmed
++ * them (the MSDC source mux, for example, is already on MSDCPLL).  This
++ * driver owns the infracfg gates needed by the in-tree MMC driver and the
++ * small set of audio clocks the AFE driver consumes.
++ *
++ * The audio muxes use the same CLK_CFG_4 layout as MT6797.  The system PLL
++ * dividers feeding them are modelled as fixed 26 MHz clocks for now; the
++ * ADDA capture path only needs the 26 MHz clock.
++ */
++
++#include <dt-bindings/clock/mediatek,mt6739-clk.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++
++#include "clk-gate.h"
++#include "clk-mtk.h"
++#include "clk-mux.h"
++
++static const struct mtk_gate_regs infra0_cg_regs = {
++	.set_ofs = 0x80,
++	.clr_ofs = 0x84,
++	.sta_ofs = 0x90,
++};
++
++#define GATE_INFRA0(_id, _name, _parent, _shift)			\
++	GATE_MTK(_id, _name, _parent, &infra0_cg_regs, _shift,		\
++		 &mtk_clk_gate_ops_setclr)
++
++static const struct mtk_gate_regs infra1_cg_regs = {
++	.set_ofs = 0x88,
++	.clr_ofs = 0x8c,
++	.sta_ofs = 0x94,
++};
++
++static const struct mtk_gate_regs infra2_cg_regs = {
++	.set_ofs = 0xa4,
++	.clr_ofs = 0xa8,
++	.sta_ofs = 0xac,
++};
++
++static const struct mtk_gate_regs infra3_cg_regs = {
++	.set_ofs = 0xc0,
++	.clr_ofs = 0xc4,
++	.sta_ofs = 0xc8,
++};
++
++#define GATE_INFRA1(_id, _name, _parent, _shift)			\
++	GATE_MTK(_id, _name, _parent, &infra1_cg_regs, _shift,		\
++		 &mtk_clk_gate_ops_setclr)
++
++#define GATE_INFRA2(_id, _name, _parent, _shift)			\
++	GATE_MTK(_id, _name, _parent, &infra2_cg_regs, _shift,		\
++		 &mtk_clk_gate_ops_setclr)
++
++#define GATE_INFRA3(_id, _name, _parent, _shift)			\
++	GATE_MTK(_id, _name, _parent, &infra3_cg_regs, _shift,		\
++		 &mtk_clk_gate_ops_setclr)
++
++static const struct mtk_gate infra_gates[] = {
++	GATE_INFRA0(CLK_INFRA_ICUSB, "infra_icusb", "axi_sel", 8),
++	GATE_INFRA1(CLK_INFRA_MSDC0, "infra_msdc0", "axi_sel", 2),
++	GATE_INFRA3(CLK_INFRA_MSDC0_SELF, "infra_msdc0sf", "msdc50_0_sel", 0),
++	/* The vendor tree marks MSDC0_SRC as a dummy clock gate. */
++	GATE_INFRA3(CLK_INFRA_MSDC0_SRC, "infra_msdc0_clk", "msdc50_0_sel", 31),
++	/* Audio bus and the 26 MHz MTKAIF clock. */
++	GATE_INFRA1(CLK_INFRA_AUDIO, "infra_sys_audio_clk", "top_clk26m_clk", 25),
++	GATE_INFRA2(CLK_INFRA_AUDIO_26M, "mtkaif_26m_clk", "top_clk26m_clk", 4),
++};
++
++static const struct mtk_clk_desc infra_desc = {
++	.clks = infra_gates,
++	.num_clks = ARRAY_SIZE(infra_gates),
++};
++
++/* Top-level audio muxes, at the same CLK_CFG_4 offsets as MT6797. */
++enum {
++	CLK_TOP_CLK26M = 0,
++	CLK_TOP_SYSPLL1_D4,
++	CLK_TOP_SYSPLL3_D4,
++	CLK_TOP_SYSPLL4_D4,
++	CLK_TOP_SYSPLL1_D16,
++	CLK_TOP_SYSPLL4_D2,
++	CLK_TOP_MUX_AUDIO,
++	CLK_TOP_MUX_AUD_INTBUS,
++	CLK_TOP_MM_SEL,
++	CLK_TOP_UNIVPLL3_D4,
++	CLK_TOP_USB_TOP_SEL,
++	CLK_TOP_NR_CLK,
++};
++
++static const struct mtk_fixed_clk top_fixed_clks[] = {
++	FIXED_CLK(CLK_TOP_CLK26M, "top_clk26m_clk", NULL, 26000000),
++	FIXED_CLK(CLK_TOP_SYSPLL1_D4, "top_sys_pll1_d4", NULL, 136500000),
++	FIXED_CLK(CLK_TOP_SYSPLL3_D4, "top_sys_pll3_d4", NULL, 54600000),
++	FIXED_CLK(CLK_TOP_SYSPLL4_D4, "top_sys_pll4_d4", NULL, 54600000),
++	FIXED_CLK(CLK_TOP_SYSPLL1_D16, "top_sys_pll1_d16", NULL, 34125000),
++	FIXED_CLK(CLK_TOP_SYSPLL4_D2, "top_sys_pll4_d2", NULL, 109200000),
++	/* Placeholder until the real CLK_CFG_0 mm_sel mux is modelled. */
++	FIXED_CLK(CLK_TOP_MM_SEL, "mm_sel", NULL, 136500000),
++	FIXED_CLK(CLK_TOP_UNIVPLL3_D4, "top_univpll3_d4", NULL, 31200000),
++};
++
++static const char * const usb_top_parents[] = {
++	"top_clk26m_clk",
++	"top_univpll3_d4",
++};
++
++static const char * const audio_parents[] = {
++	"top_clk26m_clk",
++	"top_sys_pll3_d4",
++	"top_sys_pll4_d4",
++	"top_sys_pll1_d16",
++};
++
++static const char * const aud_intbus_parents[] = {
++	"top_clk26m_clk",
++	"top_sys_pll1_d4",
++	"top_sys_pll4_d2",
++	"top_clk26m_clk",
++};
++
++static const struct mtk_mux top_muxes[] = {
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_MUX_AUDIO, "top_mux_audio",
++			     audio_parents, 0x080, 0x084, 0x088,
++			     16, 2, 23, 0x004, 17),
++	MUX_CLR_SET_UPD(CLK_TOP_MUX_AUD_INTBUS, "top_mux_aud_intbus",
++			aud_intbus_parents, 0x080, 0x084, 0x088,
++			24, 2, 0x004, 18),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_USB_TOP_SEL, "usb_top_sel",
++			     usb_top_parents, 0x0b0, 0x0b4, 0x0b8,
++			     24, 1, 31, 0x004, 30),
++};
++
++static const struct mtk_clk_desc top_desc = {
++	.fixed_clks = top_fixed_clks,
++	.num_fixed_clks = ARRAY_SIZE(top_fixed_clks),
++	.mux_clks = top_muxes,
++	.num_mux_clks = ARRAY_SIZE(top_muxes),
++};
++
++/* Audio-block gates inside the AFE register window. */
++static const struct mtk_gate_regs audio0_cg_regs = {
++	.set_ofs = 0x88,
++	.clr_ofs = 0x8c,
++	.sta_ofs = 0x94,
++};
++
++#define GATE_AUDIO0(_id, _name, _parent, _shift)			\
++	GATE_MTK(_id, _name, _parent, &audio0_cg_regs, _shift,		\
++		 &mtk_clk_gate_ops_setclr)
++
++enum {
++	CLK_AUDIO_AFE = 0,
++	CLK_AUDIO_ADC,
++	CLK_AUDIO_DAC,
++	CLK_AUDIO_DAC_PREDIS,
++	CLK_AUDIO_TML,
++	CLK_AUDIO_NR_CLK,
++};
++
++static const struct mtk_gate audio_gates[] = {
++	GATE_AUDIO0(CLK_AUDIO_AFE, "aud_afe_clk", "top_mux_audio", 2),
++	GATE_AUDIO0(CLK_AUDIO_ADC, "aud_adc_clk", "top_mux_audio", 24),
++	GATE_AUDIO0(CLK_AUDIO_DAC, "aud_dac_clk", "top_mux_audio", 25),
++	GATE_AUDIO0(CLK_AUDIO_DAC_PREDIS, "aud_dac_predis_clk",
++		    "top_mux_audio", 26),
++	GATE_AUDIO0(CLK_AUDIO_TML, "aud_tml_clk", "top_mux_audio", 27),
++};
++
++static const struct mtk_clk_desc audio_desc = {
++	.clks = audio_gates,
++	.num_clks = ARRAY_SIZE(audio_gates),
++};
++
++static const struct of_device_id of_match_clk_mt6739[] = {
++	{ .compatible = "mediatek,mt6739-infracfg", .data = &infra_desc },
++	{ .compatible = "mediatek,mt6739-topckgen-audio", .data = &top_desc },
++	{ .compatible = "mediatek,mt6739-audio-clk", .data = &audio_desc },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, of_match_clk_mt6739);
++
++static struct platform_driver clk_mt6739_drv = {
++	.probe = mtk_clk_simple_probe,
++	.driver = {
++		.name = "clk-mt6739",
++		.of_match_table = of_match_clk_mt6739,
++	},
++};
++module_platform_driver(clk_mt6739_drv);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("MediaTek MT6739 clock providers");
+diff --git a/drivers/phy/mediatek/Kconfig b/drivers/phy/mediatek/Kconfig
+index ba6461350..35d683489 100644
+--- a/drivers/phy/mediatek/Kconfig
++++ b/drivers/phy/mediatek/Kconfig
+@@ -2,6 +2,17 @@
+ #
+ # Phy drivers for Mediatek devices
+ #
++config PHY_MTK_MT6739_USB
++	tristate "MediaTek MT6739 USB2 SIF PHY Driver"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on OF
++	select GENERIC_PHY
++	help
++	  Say 'Y' here to add support for the MediaTek MT6739 USB2
++	  SIF PHY. This is the old SIF-interface PHY used with the
++	  Mentor musb controller on MT6739, not the T-PHY used by
++	  newer MediaTek SoCs.
++
+ config PHY_MTK_PCIE
+ 	tristate "MediaTek PCIe-PHY Driver"
+ 	depends on ARCH_MEDIATEK || COMPILE_TEST
+diff --git a/drivers/phy/mediatek/Makefile b/drivers/phy/mediatek/Makefile
+index 1b8088df7..39ed4ead3 100644
+--- a/drivers/phy/mediatek/Makefile
++++ b/drivers/phy/mediatek/Makefile
+@@ -4,6 +4,7 @@
+ #
+ 
+ obj-$(CONFIG_PHY_MTK_DP)		+= phy-mtk-dp.o
++obj-$(CONFIG_PHY_MTK_MT6739_USB)	+= phy-mtk-mt6739-usb.o
+ obj-$(CONFIG_PHY_MTK_PCIE)		+= phy-mtk-pcie.o
+ obj-$(CONFIG_PHY_MTK_TPHY)		+= phy-mtk-tphy.o
+ obj-$(CONFIG_PHY_MTK_UFS)		+= phy-mtk-ufs.o
+diff --git a/drivers/phy/mediatek/phy-mtk-mt6739-usb.c b/drivers/phy/mediatek/phy-mtk-mt6739-usb.c
+new file mode 100644
+index 000000000..5418a1bac
+--- /dev/null
++++ b/drivers/phy/mediatek/phy-mtk-mt6739-usb.c
+@@ -0,0 +1,185 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6739 USB2 SIF PHY
++ *
++ * The MT6739 uses the older SIF-interface USB2 PHY (register block at
++ * 0x11cc0000), programmed by the vendor usb20_phy.c.  This is a minimal
++ * mainline PHY driver carrying over the power-on register sequence and
++ * the OTG force-bit settings (register 0x6c) from that code.  Slew-rate
++ * calibration and BC1.2/charger detection are omitted.
++ */
++
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/phy/phy.h>
++#include <linux/platform_device.h>
++
++struct mt6739_usb_phy {
++	void __iomem *regs;
++	enum phy_mode mode;
++};
++
++/* Vendor USBPHY_* macros add 0x800 to every register offset. */
++#define MT6739_PHY_OFF(off) ((off) + 0x800)
++
++static void mt6739_phy_set(struct mt6739_usb_phy *phy, u32 off, u32 mask)
++{
++	u32 v = readl(phy->regs + MT6739_PHY_OFF(off));
++
++	writel(v | mask, phy->regs + MT6739_PHY_OFF(off));
++}
++
++static void mt6739_phy_clr(struct mt6739_usb_phy *phy, u32 off, u32 mask)
++{
++	u32 v = readl(phy->regs + MT6739_PHY_OFF(off));
++
++	writel(v & ~mask, phy->regs + MT6739_PHY_OFF(off));
++}
++
++/*
++ * NOTE: the vendor usb_i2c_probe() SIF byte-init sequence was tried
++ * here and breaks enumeration on this PHY (version byte reads 0, but
++ * the else-branch tuning writes kill HS entirely) — LK's programming
++ * is left alone; only usb_phy_poweron() bit ops run.
++ */
++
++/* Vendor usb_phy_poweron() (usb20_phy.c). */
++static void mt6739_usb_phy_poweron(struct mt6739_usb_phy *phy)
++{
++	udelay(50);
++
++	/* force_uart_en = 0 */
++	mt6739_phy_clr(phy, 0x68, BIT(26));
++	/* RG_UART_EN = 0 */
++	mt6739_phy_clr(phy, 0x6c, BIT(16));
++	/* rg_usb20_gpio_ctl / usb20_gpio_mode = 0 */
++	mt6739_phy_clr(phy, 0x20, BIT(9) | BIT(8));
++	/* RG_USB20_BC11_SW_EN = 0 */
++	mt6739_phy_clr(phy, 0x18, BIT(23));
++	/* rg_usb20_dp_100k_mode = 1 */
++	mt6739_phy_set(phy, 0x20, BIT(18));
++	/* USB20_DP_100K_EN / RG_USB20_DM_100K_EN = 0 */
++	mt6739_phy_clr(phy, 0x20, BIT(16) | BIT(17));
++	/* force_suspendm = 0 */
++	mt6739_phy_clr(phy, 0x68, BIT(18));
++
++	udelay(800);
++
++}
++
++static int mt6739_usb_phy_init(struct phy *phy)
++{
++	struct mt6739_usb_phy *mphy = phy_get_drvdata(phy);
++
++	mt6739_usb_phy_poweron(mphy);
++	return 0;
++}
++
++static int mt6739_usb_phy_power_on(struct phy *phy)
++{
++	struct mt6739_usb_phy *mphy = phy_get_drvdata(phy);
++
++	mt6739_usb_phy_poweron(mphy);
++	return 0;
++}
++
++static int mt6739_usb_phy_power_off(struct phy *phy)
++{
++	struct mt6739_usb_phy *mphy = phy_get_drvdata(phy);
++
++	/* force_suspendm = 1 */
++	mt6739_phy_set(mphy, 0x68, BIT(18));
++	return 0;
++}
++
++/* Vendor set_usb_phy_mode(). */
++static int mt6739_usb_phy_set_mode(struct phy *phy, enum phy_mode mode,
++				   int submode)
++{
++	struct mt6739_usb_phy *mphy = phy_get_drvdata(phy);
++
++	switch (mode) {
++	case PHY_MODE_USB_DEVICE:
++		/* VBUSVALID=1, AVALID=1, BVALID=1, SESSEND=0, IDDIG=1, IDPULLUP=1 */
++		mt6739_phy_clr(mphy, 0x6c, 0x10);
++		mt6739_phy_set(mphy, 0x6c, 0x2f);
++		mt6739_phy_set(mphy, 0x6c, 0x3f << 8);
++		break;
++	case PHY_MODE_USB_HOST:
++		/* VBUSVALID=1, AVALID=1, BVALID=1, SESSEND=0, IDDIG=0, IDPULLUP=1 */
++		mt6739_phy_clr(mphy, 0x6c, 0x12);
++		mt6739_phy_set(mphy, 0x6c, 0x2d);
++		mt6739_phy_set(mphy, 0x6c, 0x3f << 8);
++		break;
++	case PHY_MODE_USB_OTG:
++		/* VBUSVALID=0, AVALID=0, BVALID=0, SESSEND=1, IDDIG=0, IDPULLUP=1 */
++		mt6739_phy_set(mphy, 0x6c, 0x11);
++		mt6739_phy_clr(mphy, 0x6c, 0x2e);
++		mt6739_phy_set(mphy, 0x6c, 0x3f << 8);
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++	mphy->mode = mode;
++	return 0;
++}
++
++static const struct phy_ops mt6739_usb_phy_ops = {
++	.init = mt6739_usb_phy_init,
++	.exit = mt6739_usb_phy_power_off,
++	.power_on = mt6739_usb_phy_power_on,
++	.power_off = mt6739_usb_phy_power_off,
++	.set_mode = mt6739_usb_phy_set_mode,
++	.owner = THIS_MODULE,
++};
++
++static int mt6739_usb_phy_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct mt6739_usb_phy *mphy;
++	struct phy_provider *phy_provider;
++	struct phy *phy;
++
++	mphy = devm_kzalloc(dev, sizeof(*mphy), GFP_KERNEL);
++	if (!mphy)
++		return -ENOMEM;
++
++	mphy->regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(mphy->regs))
++		return PTR_ERR(mphy->regs);
++
++	phy = devm_phy_create(dev, NULL, &mt6739_usb_phy_ops);
++	if (IS_ERR(phy))
++		return dev_err_probe(dev, PTR_ERR(phy), "failed to create phy\n");
++
++	phy_set_drvdata(phy, mphy);
++	platform_set_drvdata(pdev, mphy);
++
++	phy_provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
++	if (IS_ERR(phy_provider))
++		return dev_err_probe(dev, PTR_ERR(phy_provider),
++				     "failed to register phy provider\n");
++
++	return 0;
++}
++
++static const struct of_device_id mt6739_usb_phy_match[] = {
++	{ .compatible = "mediatek,mt6739-sifphy" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6739_usb_phy_match);
++
++static struct platform_driver mt6739_usb_phy_driver = {
++	.probe = mt6739_usb_phy_probe,
++	.driver = {
++		.name = "mt6739-usb-phy",
++		.of_match_table = mt6739_usb_phy_match,
++	},
++};
++module_platform_driver(mt6739_usb_phy_driver);
++
++MODULE_AUTHOR("gki_world");
++MODULE_DESCRIPTION("MediaTek MT6739 USB2 SIF PHY driver");
++MODULE_LICENSE("GPL");
