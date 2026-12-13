@@ -954,7 +954,20 @@ memrefs) and commands dispatch normally (0x80000000|
 cmd echo + status), but every SPI-reaching path sits
 behind check_device_status/ICCC_read_data, which fails
 here with "warranty_bit invalid" — no transceive ever
-attempted, so the differential test is inconclusive. startup.tzar vs
+attempted, so the differential test is inconclusive.
+SK-from-flash inventory: the 4MB boot LUN contains
+S-Boot plaintext (vectors at 0xb6800), both CSMC
+packages, startup_loader ELF, an SK-rodata-bearing
+span at 0x1c6378-0x2a0078 (kernel exception strings,
+kallsyms-style symbols, "dev://spi" at 0x29febd; no
+vector table, no ADRP/ADR xrefs to its strings from
+plaintext code, binary table data at its head), and a
+fully-random ~256KB span at 0x210000-0x24ffff (the
+encrypted Secure Payload S-Boot loads). No tlSecSPI*
+strings anywhere; blowfish driver code is almost
+certainly in the encrypted span, not disassemblable
+from the flash dump. Other UFS LUNs: sdc/sdd empty,
+sde is PIT. startup.tzar vs
 startup_old.tzar entry sets are identical (87 files);
 only libtzld.so hash/version differs (SK rejects the
 newer container, accepts old). Remaining stock-vs-ours
