@@ -928,6 +928,13 @@ S-Boot defaults, so exynos_update_ip_idle_status()
 is not the missing piece. MASK regs read all-ones
 (reset state; only written at sleep entry). Vendor
 spi-s3c64xx.c fetched to /tmp/opencode/spi-s3c64xx-vendor.c.
+Full-stock-state combo test also negative: divider=50MHz
++ SW_CONF@0x1004=SPI + fresh power sequence + cmd1
+Prepare invoked before cmd16 (fpclient5) — cmd16 arg2
+still -1. Unfiltered SW log around a fresh arg2 shows
+no extra lines; the WriteRead error returns ~200us
+after commandId, i.e. synchronously-fast rather than a
+long poll. Divider restored to stock 0 afterwards.
 `fpclient2`
 (`/tmp/opencode/`) does the full flow including the 2MB
 invoke buffer; `fpclient4` adds an arg-word variant for
