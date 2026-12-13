@@ -14,19 +14,51 @@
   FP behaviour identical either way, itself a data point.)
 - Recovery if wedged in U-Boot: phone in Odin/download mode →
   `heimdall flash --BOOT build-exynos9820/boot.img`.
+- Return from stock GSI (2026-12-13): `adb reboot bootloader`
+  → Odin/heimdall (verify PIT CPU tag `LSI9820` first; check
+  no *other* Samsung is in download mode — heimdall targets
+  the first detected device). Do NOT run `print-pit
+  --no-reboot` before flashing: it leaves a session that
+  wedges the following flash (`--resume` flash exits without
+  uploading; plain flash then fails "Failed to reset
+  device"). Flash directly in a fresh session:
+  `heimdall flash --BOOT .bootloader/build-exynos9820/boot.img`
+  → U-Boot fastboot (`RF8M40550Q`) → `fastboot boot` mainline.
 
 ## Stack load order (per boot)
 
+Modules/daemons are NOT in the ramdisk; push per boot from
+host (`linux-exynos9820/.../tzdev_core.ko`,
+`.../scsi_srpmb-teegris.ko`, `/tmp/opencode/fpclkmod/
+gkiw-fpclkhold.ko`, `gkiw-fppwr.ko`, `propshim2.so`).
+Vermagic must match booted kernel.
+
 ```
-insmod tzdev_core.ko
-insmod scsi_srpmb-teegris.ko        # SRPMB + USI00 clk holds
-insmod gkiw-fpclkhold.ko            # test: USI00 clk holds + 0x202c bit21
-insmod gkiw-fppwr.ko                # test: LDO/RST/SLEEP sequence
-mount ro sda26→/tmp/vendor, sda25→/tmp/system; bind to /vendor,/system
-cp linker64 → /system/bin (tmpfs)
-LD_PRELOAD=/tmp/propshim.so (propshim2.so) 
-tzdaemon --log=file --verbose=normal &
-tzts_daemon &
+insmod /tmp/tzdev_core.ko
+insmod /tmp/scsi_srpmb-teegris.ko   # SRPMB + USI00 clk holds
+insmod /tmp/gkiw-fpclkhold.ko       # test: USI00 clk holds + 0x202c bit21
+insmod /tmp/gkiw-fppwr.ko           # test: LDO/RST/SLEEP sequence
+mount -o ro /dev/sda26 /tmp/vendor  # vendor partition
+mount -o ro /dev/sda25 /tmp/system  # GSI rootfs image (full root layout)
+mount --bind /tmp/vendor /vendor
+# sda25 is a full rootfs image whose internal symlinks assume
+# it is mounted at / ; bind-mounting its root at /system
+# loops (/system/bin -> /system/bin, system_ext self-loop).
+# Emulate Android layout instead:
+rmdir /system; ln -s /tmp/system/system /system
+ln -s /tmp/system/system/system_ext/apex /apex
+mount -t tmpfs tmpfs /system/bin
+cp <real linker64 from system/bin/bootstrap/> /system/bin/linker64
+mkdir -p /data/log /data/vendor/tee/srt /mnt/vendor/efs/tee/srt
+# Daemons MUST be exec'd via /vendor/bin pathname (tzdev
+# credential UUID derives from exe path; /tmp/tzdaemon gets
+# "Connection reset by peer" from root task instantly):
+LD_PRELOAD=/tmp/propshim2.so LD_LIBRARY_PATH=/apex/com.android.runtime/lib64/bionic:/system/lib64:/vendor/lib64 \
+  setsid /vendor/bin/tzdaemon --log=file --verbose=normal &
+LD_PRELOAD=/tmp/propshim2.so LD_LIBRARY_PATH=... \
+  setsid /vendor/bin/tzts_daemon &
+# tzdaemon log /data/log/tzdaemon.log: "Session established",
+# "Root TA notified ACSD Ready" = success.
 ```
 
 ## FINGER test client
