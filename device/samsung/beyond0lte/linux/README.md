@@ -782,8 +782,10 @@ payload at +4 (header words at +4/+8/+12), output at
 +0x100008): 1=Prepare (40KB template/calibration download),
 2=Enroll_Init, 3=Enroll_Do, 4=Enroll_Final, 5=Identify_Init,
 6=Identify_Do, 7=Identify_Final, 8=Set_Password,
-9=Verify_Password, 10=property-ish get/set by ID (arg 26
-special; no libbauthtzcommon caller), 11=invalid,
+9=Verify_Password, 10=Cancel (arg = operation id to
+abort; caller BAuth_Cancel; TA switch handles ids
+0x0f/0x10/0x12/0x13/0x15/0x18/0x1a/0x40 — earlier
+"property get/set" label was wrong), 11=invalid,
 12=Control_OP (sub-ops 0x43/0x51/0x52/0x0c/0x25 in header),
 13=Hat_OP, 14=Template_Migration, 15=invalid,
 16=Type_Check (arg selects sensor query subcase 2..19;
