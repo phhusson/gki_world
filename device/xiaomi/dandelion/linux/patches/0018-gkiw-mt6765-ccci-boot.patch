@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..6a6414994
+index 000000000..a46426530
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,5790 @@
+@@ -0,0 +1,5824 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -207,6 +207,7 @@ index 000000000..6a6414994
 +	unsigned int irq_count;
 +	bool booted;
 +	bool ee_seen;
++	u16 tx_seq[64];
 +};
 +
 +/*
@@ -1126,7 +1127,33 @@ index 000000000..6a6414994
 +	u8 zero[8] = { 0 };
 +
 +	ccci_rb_write(c, txbuf, txlen, w, hdr, sizeof(hdr));
-+	ccci_rb_write(c, txbuf, txlen, w + 8, pkt, pkt_len);
++	/* Vendor HIF assigns per-channel seq_num (assert_bit=1,
++	 * except RPC/FS post-HS2) in the channel word at +8.
++	 * We always sent seq=0/assert=0; MD may drop such
++	 * packets on system/control channels.  Patch the
++	 * first 16 bytes accordingly.
++	 */
++	if (pkt_len >= 12) {
++		u8 h16[16];
++		u32 dn = pkt_len < 16 ? pkt_len : 16;
++		u32 cw = get_unaligned_le32(pkt + 8);
++		u32 ch = cw & 0xffff;
++
++		memcpy(h16, pkt, dn);
++		if (ch < 64) {
++			u32 seq = c->tx_seq[ch]++;
++			u32 asrt = !((ch == 33 || ch == 15) && c->booted);
++
++			put_unaligned_le32(ch | ((seq & 0x7fff) << 16) |
++					   (asrt << 31), h16 + 8);
++		}
++		ccci_rb_write(c, txbuf, txlen, w + 8, h16, dn);
++		if (pkt_len > dn)
++			ccci_rb_write(c, txbuf, txlen, w + 8 + dn,
++				      pkt + dn, pkt_len - dn);
++	} else {
++		ccci_rb_write(c, txbuf, txlen, w + 8, pkt, pkt_len);
++	}
 +	if (aligned > pkt_len)
 +		ccci_rb_write(c, txbuf, txlen, w + 8 + pkt_len, zero,
 +			      aligned - pkt_len);
@@ -3845,6 +3872,12 @@ index 000000000..6a6414994
 +			if (hs2_done && ccci_dhl_poll(c))
 +				ccci_stamp_heartbeat(c);
 +			if (hs2_done) {
++				/* Vendor ISR acks RCHNUM low bits
++				 * each interrupt; we poll, so ack
++				 * ring-queue bits here to mirror it.
++				 */
++				wr(c, c->ccif_ap, CCIF_ACK,
++				   rd(c, c->ccif_ap, CCIF_RCHNUM) & 0xffffu);
 +				hs2_iters++;
 +				/* AT bring-up sequence, mirroring stock
 +				 * mtkfusionrild (observed via strace of
@@ -4925,6 +4958,7 @@ index 000000000..6a6414994
 +	 * FS files written to the ramfs mirror persist across attempts.
 +	 */
 +	for (int attempt = 0; attempt < 1; attempt++) {
++	memset(c->tx_seq, 0, sizeof(c->tx_seq));
 +	ccci_gates_on(c);
 +	memset_io(c->smem, 0, CCCI_SMEM_SIZE);
 +	/* Vendor clear_smem_region also zeroes the cacheable

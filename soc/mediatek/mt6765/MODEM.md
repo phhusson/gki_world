@@ -1728,3 +1728,22 @@ instead of wedging in-kernel on a non-draining host.
   RCHNUM), seq_num in AP->MD packet headers (we
   send 0, vendor increments), PCCIF (CCIF1) setup,
   HS2 INIT ack absence (no 0x11A seen from MD).
+
+## Update (Dec 13, session 45): seq_num + RCHNUM ack ruled out
+
+- AP->MD seq_num/assert_bit now implemented in
+  ccci_ring_send (per-channel counters, assert=1
+  except RPC/FS post-HS2, vendor-exact): EFUN still
+  CME 65535. Steady-state RCHNUM low-bit ack added
+  (vendor ISR acks APCCIF_ACK): still refuses.
+- muxprobe on stock (session 43) remains the proof
+  that AT wire is valid; gate is in our kernel
+  session inputs at MD boot. Audited identical so
+  far: HS1 reply, runtime data (byte dump), FS wire
+  + contents, RPC values, ring sizes, power/clock
+  sequence, smem clearing (incl. cacheable), CCISM
+  INIT/DONE, battery/SIM_TYPE/TX_POWER replies,
+  CLIB time ILM, SCP start.
+- Left: PCCIF (CCIF1) initialization details, and
+  deep RE (segment VA layout -> D2AM handler).
+  PCCIF check next.
