@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..af7acabc1
+index 000000000..26cf74d76
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,5675 @@
+@@ -0,0 +1,5738 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -5371,13 +5371,48 @@ index 000000000..af7acabc1
 +	return ccci_dhl_send(c, 0xe0, p13, 13);
 +}
 +
++
++static int ccci_dhl_vec(struct mtk_ccci *c, u8 a1, u16 a2, u16 a3,
++			const u8 *data, u32 dlen)
++{
++	u8 hdr[19];
++	u8 *buf;
++	u32 tot = dlen + 19;
++	u32 w0, w4;
++	int rc;
++
++	ccci_dhl_cmd_id++;
++	w0 = 0x12 | (tot << 8);
++	w4 = (7u << 16) | ((u32)ccci_dhl_cmd_id << 8);
++	put_unaligned_le32(w0, hdr);
++	hdr[4] = 0;
++	hdr[5] = ccci_dhl_cmd_id;
++	hdr[6] = 7;
++	hdr[7] = 0;
++	put_unaligned_le32(w0 + w4, hdr + 8);
++	hdr[12] = 3;
++	hdr[13] = 0;
++	hdr[14] = a1;
++	put_unaligned_le16(a2, hdr + 15);
++	put_unaligned_le16(a3, hdr + 17);
++	buf = kmalloc(tot, GFP_KERNEL);
++	if (!buf)
++		return -1;
++	memcpy(buf, hdr, 19);
++	if (dlen)
++		memcpy(buf + 19, data, dlen);
++	rc = ccci_dhl_send(c, 0xe0, buf, tot);
++	kfree(buf);
++	return rc;
++}
++
 +void ccci_dhl_start_mode(struct mtk_ccci *c, int mode)
 +{
 +	phys_addr_t phys = ccci_ccb_base ? ccci_ccb_base : 0x7c000000;
 +	int rc;
 +
 +	if (!ccci_ccb_map) {
-+		ccci_ccb_map = ioremap(phys, 458752);
++		ccci_ccb_map = ioremap(phys, 491520);
 +		if (!ccci_ccb_map) {
 +			dev_info(c->dev, "dhl: ioremap failed\n");
 +			return;
@@ -5467,6 +5502,33 @@ index 000000000..af7acabc1
 +		rc = ccci_dhl_cmd3(c, 0x55000003u, 0, 8);
 +		dev_info(c->dev, "dhl: query0 rc=%d\n", rc);
 +		break;
++	case 9: { /* Vec with EM type13 payloads concatenated */
++		u8 *cat = kmalloc(2132, GFP_KERNEL);
++
++		if (!cat)
++			break;
++		memcpy(cat, ccci_em_filter + 96, 1066);
++		memcpy(cat + 1066, ccci_em_filter + 1178, 1066);
++		rc = ccci_dhl_vec(c, 0, 0, 0, cat, 2132);
++		kfree(cat);
++		dev_info(c->dev, "dhl: vec-em13 rc=%d\n", rc);
++		rc = ccci_dhl_cmd3(c, 0x55000001u, 0, 4);
++		dev_info(c->dev, "dhl: start rc=%d\n", rc);
++		break;
++	}
++	case 10: /* Vec with whole EM file as filter data */
++		rc = ccci_dhl_vec(c, 0, 0, 0, ccci_em_filter,
++				  sizeof(ccci_em_filter));
++		dev_info(c->dev, "dhl: vec-emfile rc=%d\n", rc);
++		rc = ccci_dhl_cmd3(c, 0x55000001u, 0, 4);
++		dev_info(c->dev, "dhl: start rc=%d\n", rc);
++		break;
++	case 11: /* Vec with empty filter */
++		rc = ccci_dhl_vec(c, 0, 0, 0, NULL, 0);
++		dev_info(c->dev, "dhl: vec-empty rc=%d\n", rc);
++		rc = ccci_dhl_cmd3(c, 0x55000001u, 0, 4);
++		dev_info(c->dev, "dhl: start rc=%d\n", rc);
++		break;
 +	default: /* 8 */
 +		rc = ccci_dhl_en(c, 1);
 +		dev_info(c->dev, "dhl: en1 rc=%d\n", rc);
@@ -5549,7 +5611,8 @@ index 000000000..af7acabc1
 +{
 +	if (!ccci_ccb_map)
 +		return 0;
-+	return ccci_dhl_poll_one(c, 0) + ccci_dhl_poll_one(c, 2);
++	return ccci_dhl_poll_one(c, 0) + ccci_dhl_poll_one(c, 1) +
++		ccci_dhl_poll_one(c, 2) + ccci_dhl_poll_one(c, 18);
 +}
 +
 +/* TEMPORARY diagnostic: scan CCB DHL exception (cfg1) and
