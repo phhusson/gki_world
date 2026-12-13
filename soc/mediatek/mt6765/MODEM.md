@@ -1274,3 +1274,19 @@ instead of wedging in-kernel on a non-draining host.
   No AES S-box in LK; SHA256 K at 0x9638c, CRC32
   poly at 0x899fc. Decompressor still unidentified
   inside 60cc0 handlers / 47dd8 callees.
+
+## Update (Dec 13, session 24): LK decompressor still behind dispatch
+
+- fcn.00059474 = lazy singleton getter (storage desc:
+  init flag +0, arg +4, ops +8, initcb +0xc, read
+  [desc+0x10], alt [desc+0x14]); 29 callers (generic
+  block layer). fcn.00047dd8 -> crypto cluster
+  0x60xxx: 61388 orchestrator -> 60cc0 state machine
+  (states 0/1/2, indirect handlers [r5+r4], calls
+  61fb8 magic checker, 60890, 34ba8). State-1 handler
+  = string copy (max 0x1f); 60e82 region = dispatch/
+  lookup, not LZ77 core. Decompressor candidates
+  shrink to 60890/34ba8/60cc0-handlers - still not
+  identified; segments may be key-encrypted (LK:
+  "fail to set md1rom default key hash"), which
+  would block host-side decompression entirely.
