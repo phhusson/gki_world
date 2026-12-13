@@ -2356,3 +2356,23 @@ instead of wedging in-kernel on a non-draining host.
   /tmp/opencode/boot-stock.img again.
 - fsd-stall timing test NOT run. All other session-80
   results stand (pushed 7b2f990).
+
+## Update (Dec 13, session 82): phone recovered; fsd-stall test kills timing theory
+
+- Recovery done: VolDown+Power -> LK fastboot, U-Boot
+  2ndstage re-flashed to boot, U-Boot fastboot
+  (e3b098...) verified healthy. Correct stock image is
+  device/xiaomi/dandelion/evidence/raw/boot.img
+  (md5 fd7724a90641fbc2f0d82f31960bff87); wrong file was
+  /tmp/opencode/boot-stock.img (deleted from workflow).
+- Stock fsd-stall test (correct image, LK flash+reboot
+  pattern): SIGSTOP ccci_fsd (pid 911) for 3.06s across
+  mdreset, then muxprobe: EFUN=1 OK, EFUN=3 OK,
+  CEREG 0,2, +EPDN/+EIAREG attach. HS1->HS2 stretch
+  >> ours (0.85s) does NOT degrade stock EFUN.
+  Timing hypothesis dead. (Note: U-Boot fastboot
+  `reboot` fails/drops to LK; flash+reboot stock via LK.)
+- Remaining threads: CCISM INIT/DONE timing A/B
+  (withhold), in-driver pre-HS2 SCP start (our SCP test
+  was post-boot only), STATUS_TX poller check, live
+  battery voltage.
