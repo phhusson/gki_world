@@ -591,3 +591,50 @@ whatever the stock kernel's `smi_bus_optimization` clock control does
 at LOCKHW time that the register-level comparison has not captured.
 A working stock register dump (idle and after LOCKHW) remains the
 single most direct way to diff against the mainline state.
+
+## Register diff vs vendor (BSP smi_configuration_mt6739 + videocodec driver)
+
+A line-by-line comparison of this driver's SMI/LARB/clock programming
+against the OrangePi MT6739 Android 8.1 BSP
+(`drivers/misc/mediatek/smi/smi_configuration_mt6739.c`,
+`smi_common.c`, `mtk-smi.c` SMI_ZIO variant and
+`drivers/misc/mediatek/videocodec/mt6739/videocodec_kernel_driver.c`)
+finds no functional delta:
+
+* `smi_basic_common_setting` is copied verbatim into the driver
+  (0x100=0xb, 0x220=0, the 0x228/0x22c + 0x308..0x324 throttle/QoS
+  pattern 0x06186186/0x6186, 0x300=0x4f1, 0x444=0x1).  The driver adds
+  0x104/0x108/0x10c from the vendor profile-common table; harmless.
+* LARB1 basic is just `{0x40=1}` in both.  The vendor MMU table for
+  LARB1 is NULL (physical addressing, no NON_SEC_CON enables) —
+  matching this driver's default with IOMMU off.
+* LARB1 profile VC values {3,1,2,1,1,3,2,1,1,1,5} at +0x200 are
+  identical.
+* The secure M4U bank clear (0xf80..0xffc) this driver does matches
+  the stock kernel's common-init behaviour.
+* Vendor SMI clocks for LARB1 (SMI_ZIO): `mtcmos-ven`, `venc-larb`,
+  `venc-venc`; common: `mtcmos-mm`, `smi-common-gals0/gals1`,
+  `smi-common`.  Mainline equivalents (scpsys mm+ven domains,
+  venc_gcon gates, MMSYS CG bits 0/2/3) were all swept earlier.
+* Vendor `vdec_power_on()` (CLKMGR path) enables exactly
+  DISP0_SMI_COMMON + VDEC0_VDEC + VDEC1_LARB.  No extra topckgen or
+  SPM register writes specific to VDEC exist in the videocodec
+  driver beyond clock/domain control.
+* MMDVFS: VDEC votes OPP0 (vencpll 300 MHz) by default, OPP3
+  (syspll2_d2 182 MHz) low, via `mmdvfs_set_fine_step(SMI_BWC_SCEN_VP)`;
+  the VP profile config is the init table above.  Both parents were
+  already swept at the topckgen mux.
+* No EMI MPU programming for VDEC exists in the vendor videocodec or
+  SMI drivers (no `EMI_MPU` references), consistent with the absence
+  of MPU violations on fetch hangs.
+
+Conclusion: the fetch stall is not explained by any SMI/LARB/clock/
+power register delta visible in the vendor sources.  Remaining
+candidates are below the register-table level: FIFO threshold and
+monitor registers the vendor never writes (LK defaults in both
+boots), DVFSRC/MM-QoS sequencing at LOCKHW time, or a hardware-state
+difference (reset/PLL settling) that only shows up in a live stock
+register dump.  Obtaining that dump still requires booting a stock
+4.4 kernel (blocked, see above) or replaying the vendor HAL trace
+under the qemu harness and diffing the full MMIO write stream
+against the mainline driver's, including topckgen/SPM/GCON windows.
