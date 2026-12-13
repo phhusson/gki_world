@@ -1622,3 +1622,28 @@ instead of wedging in-kernel on a non-draining host.
   stock-initialized) vs mdram_full.bin (cold).
   Next: structured diff to find D2AM/ps_cfg context
   (needs segment VA layout from MMM/runtime table).
+
+## Update (Dec 13, session 40): warm EFUN test negative; audits clean
+
+- Warm-chain EFUN test (stock camped MD -> mainline
+  mdk): EFUN still CME 65535, CEREG 0,3. Gate is
+  re-derived during our boot session (or our power
+  reset re-inits it) - prior MD state does not carry.
+- Battery-info packet: vendor battery_get_bat_voltage
+  returns mV (x1000 -> uV at call sites); our 4200 ok.
+- CCIF ring sizes: ours match vendor 6293 tables
+  exactly (rx/tx/exp per queue). EMI MPU, smem
+  clearing, FS, RPC, runtime data all audited clean.
+- RAM RE: chunk 0x58c0000 has real code (many long
+  functions); staging-region "functions" are decode
+  mirages. GOT-idiom entry words are mostly 0/small;
+  segment VA layout still unsolved (no dominant
+  VA-offset delta). SPS strings referenced by index
+  via staging pointer table, not absolute VAs.
+- Remaining candidates: SCP core start (confirmed
+  not running in ours; LK stages image, vendor
+  kernel copies+releases), CCIF flow-control resume
+  msgs (we never send C2K_FLOW_CTRL_MSG), HS2-time
+  port init details. SCP start is next experiment:
+  implement in init (copy LK-staged DRAM->SRAM,
+  release reset) and A/B EFUN.
