@@ -2192,3 +2192,20 @@ instead of wedging in-kernel on a non-draining host.
 - mddb subimage is compressed (no plain strings).
   VA-base scans (GOT/literal/prologue) all negative;
   segment bases are per-segment from descriptors.
+
+## Update (Dec 13, session 72): window0 slice analyzed; no pool xrefs
+
+- Rizin aaa on window0 slice (dump 0x1960000 VA base):
+  completes; no xrefs to 8832 literal pool at
+  0x1a8c014. LR anchoring failed under all bases
+  tried (0x90000000, AP-identity, window0 alias).
+- Loader chain fully mapped: 488f0 -> 475d8/47600/
+  477b4 (info registry) -> 48658 (find seg type1)
+  -> 480ac walker -> 47c7c -> 4d14c (storage read
+  via 594b8 dispatchers) / 47dd8 crypto path.
+  Segment VAs come from LK preloader tags parsed
+  into info structs (47a60 outputs), not static file.
+- AP-side audit is exhaustive and clean. Remaining
+  work is firmware RE of D2AM handler (segment
+  layout from LK tags in stock BOOTUP INIT dump:
+  retrieve windows give sub-image AP/MD ranges).
