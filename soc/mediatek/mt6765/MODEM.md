@@ -1290,3 +1290,20 @@ instead of wedging in-kernel on a non-draining host.
   identified; segments may be key-encrypted (LK:
   "fail to set md1rom default key hash"), which
   would block host-side decompression entirely.
+
+## Update (Dec 13, session 25): cluster utilities identified
+
+- fcn.00060890 = segment-load wrapper (memcpy via
+  fcn.00034ae4, globals set, fcn.0005f7ac loop,
+  tail b.w 0x606bc). Neighbors are libc utilities:
+  608e0 memcpy, 608fc strlen, 60914 memcmp,
+  34ba8 memcmp. fcn.0005f7ac = small init/loop
+  wrapper calling fcn.0005f6d4. fcn.0005f808
+  (next door, stream-arg shaped) is the next
+  decompressor candidate to inspect.
+- fcn.00060cc0 state machine: state1 (0x60e1a) =
+  NUL-terminated string copy max 0x1f; 0x60e82 region
+  = dispatch/lookup (calls 60890, 34d08 printf,
+  34ba8 memcmp). Not raw LZ77 core.
+- md1rom segment data: no zlib/gzip/raw-inflate/LZ4
+  stream at segment start (tolerant trials).
