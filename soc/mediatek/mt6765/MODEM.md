@@ -1975,3 +1975,20 @@ instead of wedging in-kernel on a non-draining host.
   from load_modem_image body) OR accept gate may
   need MD-side D2AM context diff via warm dump with
   segment layout from LK retrieve windows.
+
+## Update (Dec 13, session 58): registry chain; CON/PCCIF notes
+
+- Image info registry: 47ba0 (find by name+type via
+  47a60 strcmp branches) -> 479b8 builds registry
+  entry (39d2c constructor) from {name,type,outpair};
+  47600 stores ptr + count=3 in globals. Segment
+  descriptors for 48658 come from these info structs.
+- CCIF_CON: neither vendor nor ours writes it at
+  start (LK default persists both chains). PCCIF
+  (CCIF1) gates on -> MD secpccif assert (PCCIF SRAM
+  not set up by our driver; LK leaves it prepared in
+  stock chain but mainline clk disables the gates).
+  Not pursued: EFUN refuses with gates off too.
+- Remaining path is the long RE: 47a60 output fields
+  -> info struct -> descriptor +8/+0xc/+0x14 -> VA
+  layout -> D2AM handler in dump. Multi-turn.
