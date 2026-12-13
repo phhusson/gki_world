@@ -1159,3 +1159,25 @@ instead of wedging in-kernel on a non-draining host.
   No other AP->MD packets. /vendor is dm-verity (data
   writes ENOSPC); bind-mount wrappers fail SELinux
   (execute_no_trans / sh read denied in mdinit domain).
+
+## Update (Dec 13, session 19): rizin breaks LK analysis open
+
+- Downloaded rizin v0.9.1 static to /tmp/opencode/bin/
+  (network available; no Java/Ghidra needed). Capstone
+  scans failed because LK string refs use patterns
+  rizin resolves (add rd,pc via analysis) - rizin aaa
+  found xrefs capstone missed.
+- load_modem_image: thunk fcn.000327e4 -> body
+  0x488f0 (xref to "Enter load_modem_image v2.0" at
+  0x48948). Body calls: fcn.000477b4 (info finder by
+  name, returns type codes 0x10000/0x10001/0x20000),
+  fcn.00048658 (find segment by type in hdr table,
+  stride 0x20, type==1), inside it fcn.00047908 (alloc),
+  fcn.000480ac (per-segment walker over sub-image
+  headers magic 0x58881688), fcn.00045dd4 (verify?),
+  indirect cb via [sb+0x1c].
+- fcn.000480ac -> fcn.00047c7c (per-seg load) ->
+  fcn.0004d14c -> fcn.000594b8/59520 dispatchers
+  (handler = fcn.00059474(type); call [desc+0x10] /
+  [desc+0x14]). Decompressor is behind that dispatch
+  (or fcn.00047dd8). Next: follow dispatcher handlers.
