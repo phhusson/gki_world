@@ -895,3 +895,21 @@ instead of wedging in-kernel on a non-draining host.
   DLCI0-channel setup beyond SABM, or AP-side state set by
   RIL threads we have not mirrored (ECRLA/CGLA SIM relay
   traffic on DLCI9 after ESLBLOB in stock).
+
+## Update (Dec 13, session 5): remaining stock inits replicated
+
+- DLCI26 (CUSD=1, ESSP=1), DLCI45 (ENAPTRCONFIG=1 -> CME100),
+  DLCI54/58 (EIMSPDN= "onoff",1), DLCI56 (COPS=3,3),
+  DLCI57 (ESLOTSINFO? -> CME100) opened and sent before the
+  EFUN tail; DLCI1 gains EIWLPLEN=1, EFD=2,0,50, EFD=2,1,150.
+  All clean (no EE).  EFUN=1 still refuses CME 65535.
+- Stock ECGLA? also just ERRORs; EDEFROAM CME65535 on stock.
+- ESLBLOB=5 wedge is modem-internal: no FS/RPC traffic at
+  all between ESLBLOB TX and EE (~2.1s) in our session.
+- SABM packet buffer was pkt[64] with 60B frames (76B total
+  needed): enlarged to 256 (latent overflow).
+- EFUN=1 precondition still unidentified after replicating
+  essentially all stock pre-EFUN AT traffic (except
+  ESLBLOB, DLCI60/62 minors, ECRLA relay, EXLCE post-EFUN).
+  Next: stock-session isolation (EFUN transitions after MD
+  reset with RIL stopped, no init traffic).
