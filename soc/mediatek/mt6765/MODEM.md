@@ -1140,3 +1140,22 @@ instead of wedging in-kernel on a non-draining host.
   Ghidra/Java/rizin/pip/apt on host to do better.
   md1rom segments are compressed and likely key-
   encrypted (LK: "fail to set md1rom default key hash").
+
+## Update (Dec 13, session 18): LK xref recovery exhausted (capstone-only)
+
+- load_modem_image string xrefs not found by any method:
+  ldr+add PC-relative pairs (ARM+Thumb, both pool
+  variants), ADR/add-pc-imm, movw/movt (4 bases),
+  absolute-VA word search (13 bases), GOT-slot vote
+  tally. Even "decompress kernel image..." (must be
+  referenced by boot-path code) has no hits - LK likely
+  has a compressed second stage or the loader is
+  reached only via relative-offset tables.
+- mdinit cold-start captured cleanly via ptrace watcher
+  (LD_PRELOAD lib + strace -p on restart): reads
+  nvdata MD_SBP (u32s [0,1,0,1,0,1]+0x03aa) -> FILE_VER
+  -> SET_BOOT_DATA -> DO_START_MD -> state polls.
+  sbp_code=0 confirmed (stock dmesg sbp=0x0,wmid[57]).
+  No other AP->MD packets. /vendor is dm-verity (data
+  writes ENOSPC); bind-mount wrappers fail SELinux
+  (execute_no_trans / sh read denied in mdinit domain).
