@@ -821,7 +821,22 @@ did run on our boot path and is not the remaining blocker.
 SK SPI transfers still time out in ~1ms, so the fault is
 further in: SK blowfish USI programming (sysreg mode,
 reset, or clock mux in secure view), which FP_CSMC does
-not touch.
+not touch. (SK = Samsung Secure Kernel, the BL32 TEE OS
+kernel of SecureOS/TEEgris running at S-EL1 with trustlets
+at S-EL0; "blowfish" is its SPI driver, tlSecSPI*.)
+DMA question settled on the config side: the TA cfg at
+0x1152a8 has byte7=1 (correction to an earlier note that
+said 0), TEES_SPISetConfig passes it to SK in the
+SPI_CONFIG ioctl, and TEES_SPISetDMAMode writes that same
+byte — but libteesl's TEES_SPIDMAInit/ClockEnable are
+stubs, and TEES_SPIWriteRead is a single ioctl (nr 3) with
+no DMA/PIO branch, so any DMA use is SK-internal. PERIC0
+DMA gates are not modeled by mainline's CMU_PERIC0 driver;
+on device, regs 0x200c..0x2104 all read 0x300000 (S-Boot
+ungated the whole block) and reads past 0x2104 fault from
+NWd, so a missing DMA clock is neither observable nor
+fixable from NWd — and the failing transfers are 4-6 byte
+register reads that a PIO path would normally serve.
 `fpclient2`
 (`/tmp/opencode/`) does the full flow including the 2MB
 invoke buffer; `fpclient4` adds an arg-word variant for
