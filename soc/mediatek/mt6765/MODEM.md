@@ -2176,3 +2176,19 @@ instead of wedging in-kernel on a non-draining host.
   FS, RPC, IPC time, SCP, seq/RCHNUM, cache clear.
   Gate is MD-internal firmware state (D2AM ps_cfg)
   set from inputs we match - deep RE is the path.
+
+## Update (Dec 13, session 71): loader chain to 4d14c
+
+- 47a60 outputs (type,info) pairs via [r5]/[r6];
+  one branch hardcodes {0xa0000000,0}+{0x1000}.
+  479b8 builds registry entry via 39d2c (printf-like
+  formatter误读 - actually struct insert with
+  stack args from 47a60 outputs).
+- 47c7c = thin wrapper: 4b798 (segment lookup) then
+  4d14c (actual load: storage+decrypt+copy) with
+  args (name, desc+8, desc+0xc, [sp]=desc+0x14,
+  desc+0x10). Segment VA layout lives in 4d14c +
+  47a60 info structs. Next: disassemble 4d14c.
+- mddb subimage is compressed (no plain strings).
+  VA-base scans (GOT/literal/prologue) all negative;
+  segment bases are per-segment from descriptors.
