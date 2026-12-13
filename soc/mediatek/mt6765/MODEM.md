@@ -2406,3 +2406,25 @@ instead of wedging in-kernel on a non-draining host.
   is now exhausted. Remaining: MD-internal SPS/D2AM
   state via firmware RE (LK descriptor VA layout) or
   warm-vs-cold RAM context diff at matched stage.
+
+## Update (Dec 13, session 85): errc code located in dump; VA base still open
+
+- movw-immediate scan over full dump: imm 8848/8864 hits
+  cluster at dump 0x56e0000-0x59b0000 (near validated
+  chunk 0x58c0000). No movw #8832 anywhere (8832 assert
+  uses a different load idiom or pool literal).
+- Two assert/log idioms identified in errc region:
+  (a) dump 0x57fa000: movw r0,#line; movt r0,#0x109;
+      add r0,pc; ldr r0,[r0]; ldr.w lr,[r0,#0x14]; blx lr
+      (lines 0x2290/0x22c4/0x22ee/0x2304 = 8848..8964);
+  (b) dump 0x56ee000: movw r0,#off; bl PLT-stub
+      (stubs at dump 0x64e5c00, sb-relative GOT thunks).
+- Identity VA (dump+0x90000000) fails for idiom (a)
+  table entries (contents are small ints, not pointers):
+  table segment delta != code segment delta. LR anchor
+  (0x904fcda8) still unplaceable without segment bases.
+- Rizin aaa on slice 0x57c0000-0x5800000 finds no
+  functions (same as all prior slices); capstone linear
+  disassembly works. Remaining RE: LK 47a60->479b8
+  descriptor field map for per-segment VA bases, then
+  SPS/D2AM context diff warm vs cold.
