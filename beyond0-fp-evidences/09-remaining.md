@@ -3,6 +3,19 @@
 Everything NWd/U-Boot-observable has been tested (02). What
 remains is SK-internal or blind-spot territory.
 
+## 0. Reviewer follow-ups already closed (2026-12-13 PM)
+
+- CMU_TOP-dead-IPCLK (reviewer #1): raw CMU_TOP dump sane;
+  OSCCLK mux-bypass fails identically; SK touches no CMU regs
+  during invoke. Refuted.
+- GIC INTID off-by-32: confirmed our bug (measured 382, real
+  is 414). Corrected measurements in 02/06: 414 is
+  Group1-readable (priority 0xa0), group writes ignored,
+  IRQ never fires (PIO path — moot for current transfers).
+- SPDMA: clock domain exists (GATE_SPDMA), no DT node/base
+  found; candidate reads masked/abort — unverifiable from NWd,
+  moot while transfers are PIO-sized.
+
 ## 1. SK-internal USI00 state (most likely)
 
 Blowfish programming of USI00 (reset release in USI_CON, sysreg

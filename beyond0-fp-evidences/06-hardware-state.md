@@ -9,7 +9,12 @@
 - Mux `0x0180 = 0x10` (sel=1 @bit4 → 200 MHz parent), divider
   `0x1804 = 0` (/1 = 200 MHz). Kernel reports ipclk 200 MHz,
   pclk 66.6 MHz. Vendor contract sets 50 MHz (`speed*4`);
-  forcing div=3 tested — no change.
+  forcing div=3 tested — no change. Raw CMU_TOP (0x1a240000):
+  muxIP=1 divIP=1 gatIP=0x300000, muxBUS=1 divBUS=5
+  gatBUS=0x300000 — upstream enabled and shared with working
+  USI01 (mux 0x01a0 also sel=1). OSCCLK mux-bypass also fails
+  identically; SK touches no CMU regs during invokes
+  (237k-sample poll, zero transitions).
 - PERIC0 has no genpd domain. PERIC1 sysreg reads abort from
   U-Boot (see 07) and return 0 from Linux where readable.
 
@@ -21,9 +26,14 @@ working SPI). Vendor layout: +0x1000 usi_uart_dbg,
 Our DTS usi0 offset 0x1008 is the wrong (i2c companion) register.
 
 ## GIC (GICD 0x10101000, GIC-400/v2)
-NS view: CTLR=0x1, IGROUPR11=0, ITARGETSR382=0x01 (CPU0),
-IPRIORITY382=0xa0. IGROUPR writes from NWd ignored (secure-bank
-locked). U-Boot patch 0023 (clear bit30) is a no-op in practice.
+USI00 SPI = GIC_SPI 382 = **INTID 414**. NS view: CTLR=0x1,
+IGROUPR12=0, ITARGETSR[414]=0x01, IPRIORITY[414]=0xa0,
+ISENABLER12=0x10000000 (bit30 clear), ISPENDR12=0. IGROUPR12
+bit30 writes from NWd ignored (secure-locked). IPRIORITYR scan
+INTID 32..639: 128 zero-reads, all ≥512 (unimplemented range);
+every implemented SPI reads 0xa0. ISPENDR[414] never sets
+during invokes (PIO path doesn't use IRQ). (Earlier INTID-382
+readings were the wrong IRQ — off-by-32.)
 
 ## PMU idle-IP (PMU 0x15860000, IDLE_IP at +0x3e0, MASK +0x3f0)
 IP0=0 IP1=0 IP2=0 IP3=0x00008000; MASK0..3=0xffffffff.

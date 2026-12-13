@@ -14,7 +14,7 @@ SW log `set_fp_tzpc result : 0x7` at boot (~9 s): FP_CSMC cmd10
 ran, spi+usi+gpio sub-results all pass. Runs identically in our
 boot chain (S-Boot/SK side, not DTB-derived).
 
-## USI00 clocks
+## USI00 clocks (incl. CMU_TOP upstream — reviewer follow-up)
 All gates on, measured repeatedly: CMU_PERIC0 0x202c/0x206c/0x2070
 = 0x00300000; full parent chain 200 MHz ipclk / 66 MHz pclk.
 Mux 0x0180 = 0x10 (sel=1 at bit4, valid parent), divider 0x1804 = 0
@@ -23,6 +23,17 @@ etspi driver); forcing div field=3 changed nothing.
 PERIC0 has no genpd power domain (always on).
 Gating clocks off changes behaviour to whole-system wedge
 (see 01) — proving clock reaches the IP when on.
+Reviewer follow-up (raw CMU_TOP, base 0x1a240000): muxBUS=1
+muxIP=1 divBUS=5 divIP=1 gatBUS=gatIP=0x300000 — upstream branch
+enabled; USI01 (working) shares dout_cmu_peric0_ip parent with
+identical mux sel (0x01a0=0x10). Mux bypass test (write 0 to
+CMU_PERIC0+0x0180 → OSCCLK 26 MHz direct, bypassing CMU_TOP
+entirely): arg2 still ETIMEDOUTs identically. Polling all CMU
+regs during an invoke (237k samples): SK touches **no** CMU
+register (mux/div/gates static), so earlier div/mux tests were
+not overwritten by SK. Dead-IPCLK theories refuted.
+(Bootargs do include clk_ignore_unused, so clk_disable_unused
+never runs; modules load after initcalls but hold state.)
 
 ## SW_CONF sysreg mode
 Vendor: USI00 mode reg at sysreg_peric0+0x1004 (0x10421004);
@@ -32,13 +43,22 @@ Reads masked to 0 from NWd (all USIs, incl. known-good USI01).
 Vendor usi_v2.c explicitly skips FP channel mode writes, so
 stock NWd doesn't set it either (S-Boot/SK own it).
 
-## GIC routing (SPI 382)
-GIC-400 (v2) at 0x10101000. NS view: IGROUPR11 = 0, ITARGETSR382
-= 0x01 (CPU0), IPRIORITY382 = 0xa0. Writing IGROUPR bit30 from
-NWd is ignored (secure-bank locked). EL3 firmware (identical in
-both chains — S-Boot-direct boots fail the same) owns the secure
-assignment; NWd cannot alter or read it. EL3 SFR SMC read of
-IGROUPR11 also denied (-1, allowlist).
+## GIC routing (USI00 SPI = GIC_SPI 382 = INTID 414)
+Correction (reviewer): earlier measurements targeted INTID 382
+(= GIC_SPI 350) — wrong IRQ. Correct INTID 414 (IGROUPR12 bit30,
+ITARGETSR[414], IPRIORITYR[414]): NS view IGROUPR12=0,
+ITARGETSR=0x01, IPRIORITY=0xa0 (readable ⇒ not Group0 per GICv2
+RAZ/WI rules for Group0), ISENABLER12=0x10000000 (bit30 clear),
+ISPENDR12=0. Writing IGROUPR12 bit30 from NWd is also ignored
+(secure-bank locked). Full IPRIORITYR scan (INTID 32..639):
+128 reads of 0x00, all in unimplemented range ≥512 — no
+Group0-visible SPIs. Polling ISPENDR12 bit30 during arg2:
+IRQ never fires (consistent with PIO polling; vendor driver
+uses IRQ only on DMA path). EL3 firmware (identical in both
+chains — S-Boot-direct boots fail the same) owns the secure
+assignment; NWd cannot alter or read it. EL3 SFR SMC reads
+denied (-1, allowlist). U-Boot patch 0023 touched the wrong
+bit of the wrong IRQ register — no-op either way.
 
 ## DMA / PL330
 - PL330 IP alive: ID/CIDR regs read sane (0x30/0x13/0x34/0x00/0x0d
@@ -54,6 +74,14 @@ IGROUPR11 also denied (-1, allowlist).
   (see 01). NWd channel reservations (stock) don't gate SK.
 - etspi driver's own DMA-clock enable (`fp_spi_dma="apb_pclk"`)
   is compiled only for EXYNOS7870/7880; on 9820 it's absent.
+- SPDMA (secure PL330, separate from PDMA0): exists as a clock
+  domain (`GATE_SPDMA`/`SPDMA_QCH` in vendor-clk.c, parent
+  UMUX_CLKCMU_BUSC_BUS) but has **no DT node/base address** in
+  stock DTS (only pdma0@0x1A2E0000 + abox/vts/dp DMA nodes).
+  Candidate base 0x1A2F0000 reads all-zero (masked or hole);
+  0x1A2D0000 aborts. Unverifiable from NWd. Moot for current
+  transfers if PIO threshold holds (≤64B); would matter only
+  for large image DMA once basic SPI works.
 
 ## Sensor power + GPIOs
 - LDO gph1-0, RST gpg0-7, SLEEP gpg0-6: S-Boot leaves them inputs;
