@@ -87,14 +87,18 @@
 
 	/*
 	 * MD attribute node queried over CCCI RPC
-	 * (IPC_RPC_DTSI_QUERY_OP).  Values match the stock DTB
-	 * (evidence/fdt.dts).
+	 * (IPC_RPC_DTSI_QUERY_OP).  Present in stock DT
+	 * (/proc/device-tree/md_attr_node on stock):
+	 * mediatek,md_drdi_rf_set_idx = 9 (vendor INIT log
+	 * "get_md_dtsi_val 1, mediatek,md_drdi_rf_set_idx -- 0x9"),
+	 * mediatek,md_product_name_model_id = 0x0f0f0f0f.
+	 * Without this node our DTSI replies returned the
+	 * 0x0F prefill for drdi_rf_set_idx instead of 9.
 	 */
 	md_attr_node {
 		compatible = "mediatek,md_attr_node";
+		mediatek,md_drdi_rf_set_idx = <9>;
 		mediatek,md_product_name_model_id = <0x0f0f0f0f>;
-		mediatek,md_drdi_rf_set_idx = <0x09>;
-		status = "okay";
 	};
 
 

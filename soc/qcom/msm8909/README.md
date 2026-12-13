@@ -101,6 +101,21 @@ programs the DSI-video timing, the DMA geometry and the interface enable, and
 page flips write the buffer's DMA address to the MDP3 primary DMA (register
 `0x90008`). The MDSS clocks/GDSC are held on.
 
+The fetch path must hold an interconnect bandwidth vote while scanning.
+With the RPM ICC providers registered, `icc_sync_state` pushes the
+aggregated vote to the RPM a few seconds into the boot; an MDP3 with no
+vote of its own then gets a zero BIMC vote, the fetch FIFO starves, and
+the panel collapses to the first few scan lines (recovering only while
+another master, e.g. the modem during its boot, votes the bus up).  The
+driver therefore votes on the cross-provider path `MAS_MDP` (SNOC) ->
+`SLV_EBI` (BIMC) in `pipe.enable()` (frame-size x refresh as the average,
+x3 as the peak) and drops the vote in `mdp3_dsi_disable()`, which covers
+both pipe-disable and runtime suspend.  The vote must end at `SLV_EBI`:
+`mas_mdp` is AP-owned QoS, so a SNOC-local path sends no RPM vote at
+all.  With the providers disabled instead, the RPM keeps the
+bootloader's votes and the display also works, but VDD_BIMC scaling is
+lost.
+
 The cursor plane is the DMA_P cursor blend block: DRM_FORMAT_ARGB8888, up to
 64x64, positioned through the standard cursor ioctl, with per-pixel alpha (or
 constant alpha through the plane alpha property). It is a real second
@@ -568,6 +583,308 @@ full `--nas-network-scan` still returns the surrounding PLMNs (verified:
 MCC 208, MNC 1/10/15/20 with Orange/SFR/BYTEL). A scan can take up to a
 minute.
 
+## Cellular data (QMUX over SMD)
+
+The stock Android image ships **no QRTR at all**; its RIL uses `qmuxd` over
+the modem's SMD packet channels (`libqmi_client_qmux.so`).  The modem does
+expose QMI over QRTR on this firmware, but the WDS service there is
+control-only: profile reads, `Bind Subscription`, `Set IP Family`, attach
+parameters and packet-status work, while `Start Network`, autoconnect
+get/set and `Bind Mux Data Port` fail with `InvalidOperation`/`Internal`.
+Data calls cannot be started over QRTR.
+
+The vendor QMUX control channel is `DATA5_CNTL` (`/dev/smdcntl0`).  The
+modem does not advertise it at boot together with `DATA1..4`, `DIAG*`, `DS`
+and `IPCRTR`, because the stock SMD/SMSM init performs a handshake that the
+mainline `qcom_smsm` driver does not:
+
+- stock `smsm_init` clears the APPS state word and sets the modem entry's
+  subscription mask to `LEGACY_MODEM_SMSM_MASK`
+  (`SMSM_RESET | SMSM_INIT | SMSM_SMDINIT` = 0x49);
+- `smsm_irq_handler` reads the modem state and mirrors it in the APPS state
+  word:
+
+  ```c
+  if (modm & SMSM_INIT)    apps |= SMSM_INIT;
+  if (modm & SMSM_SMDINIT) apps |= SMSM_SMDINIT;   /* only if the modem has it */
+  if (apps != old_apps) { write(APPS_STATE, apps); kick subscribed hosts; }
+  ```
+
+Mainline `qcom_smsm` instead clears that subscription mask and never echoes
+INIT, so the AP is not kicked and the modem keeps the QMUX/data channels
+closed.
+
+The vendor sources were found in `android-linux-stable/msm-3.18`
+(`kernel.lnx.3.18.r34-rel`, commit `60a8d8af`):
+
+- `drivers/char/msm_smd_pkt.c` — `smd_pkt_open()` only calls
+  `smd_named_open_on_edge()`; it **waits** for the channel to exist and never
+  creates it.
+- `drivers/soc/qcom/smd.c` — `smd_alloc_channel()` is only reached from
+  `scan_alloc_table()`, which allocates entries the modem already advertised
+  (`ref_count != 0` and a non-empty name).
+- `drivers/soc/qcom/smd_init_dt.c` — stock `smsm_post_init()` runs
+  `smsm_init()` + `smsm_irq_handler()` at SMSM probe, i.e. the AP is ready
+  before the modem is started.
+
+The AP cannot request `DATA5_CNTL`; it can only acknowledge `SMSM_INIT` and
+let the modem allocate it.  On a live boot the words are:
+
+```text
+MODEM_STATE (entry 1) = 0x08000009   (SMSM_INIT | SMSM_SMDINIT | bit 27)
+APPS_STATE  (entry 0) = 0x00000000   (mainline never mirrors INIT)
+SMEM state array      = 0x87d00000 + 0x6578 (item 85)
+APCS SMSM kick        = 0xb011008, bit 13
+```
+
+Doing the mirror live from userspace (`devmem`: write `APPS_STATE |= 0x9`,
+then `devmem 0xb011008 32 0x2000`) **hangs the kernel** if it happens during
+modem bring-up (~8-10 s): the console stops responding immediately.  USB may
+re-enumerate later, but the console does not come back, and the device does
+not return to fastboot on its own — treat it as requiring a power-cycle.
+The same write after boot (>200 s) is safe but the modem has already made up
+its mind and does not allocate `DATA5_CNTL`.  This
+matches the earlier in-kernel attempts and shows the handshake itself is
+correct, but the mainline SMD/SMSM stack cannot absorb what the modem does
+in response without the vendor reset/SSR handling.  Do not retry it on
+mainline without porting the stock `smd.c`/`smsm` reset path first.
+
+Note: the `no free SMD slot for 'DATA5_CNTL'` messages seen in the qmux6
+image came from an abandoned `qcom_smd_prealloc_worker` hack that tried to
+pre-create DT-requested channels from free alloc-table slots.  That message
+is not firmware behaviour; the prealloc worker itself is now back in the
+tree as part of the recovered qmux6 patch.
+
+### SMSM/SMD reset port (WIP)
+
+The lost `qcom_smd.c` and `smsm.c` patches from the qmux6 image were
+recovered by replaying the recorded edits from the OpenCode session database
+onto HEAD.  The rebuilt `#335` kernel boots and its symbol layout matches
+qmux6; the key missing piece was an early `qcom_smd_probe()` patch that
+populates the child edges.
+
+On that base the SMSM port now does what stock `smsm_init()` +
+`smsm_irq_handler()` do:
+
+- subscribe the AP to the modem entry's `INIT | SMDINIT | RESET` kicks
+  (mask `0x49`);
+- mirror `INIT | SMDINIT` into the APPS word when the modem asserts INIT;
+- clear them again on `SMSM_RESET`.
+
+Observed at runtime: `MODEM=0x08000009`, `APPS=0x00000009`, modem mask
+`0x084b`, host 1 has a working mailbox kick, and the modem's own kick is
+delivered:
+
+```text
+qcom-smsm smsm: SMSM INIT echo: remote=0x08000009 local=0x00000000
+```
+
+The earlier remoteproc stop/start hang was caused by the DT preallocation
+hack writing into the shared SMD allocation table.  With that write disabled
+(the code is kept for reference, but not scheduled) and the stock
+`ref_count != 0` check restored, a full modem SSR is clean:
+
+```text
+# echo stop > /sys/class/remoteproc/remoteproc0/state
+remoteproc remoteproc0: stopped remote processor 4080000.remoteproc
+# echo start > /sys/class/remoteproc/remoteproc0/state
+... SMD channels re-created, APR services re-added ...
+state=running
+```
+
+One thing is still open: `DATA5_CNTL` is not allocated even with the APPS
+INIT/SMDINIT state acknowledged before the modem boots.  The missing trigger
+is the stock userspace DS/QMI port-open, not SMSM.
+
+Data-path findings (all verified on hardware):
+
+- The device's own `modem` partition (FAT16, `/dev/mmcblk0p1`) carries
+  firmware build `MPSS.JO.1.2.c3-00196`; the NON-HLOS copy used by the
+  initramfs is `00209`.  00196 boots only when `rmtfs` serves the EFS
+  partitions; with rmtfs it exposes the full SMD/QMI service set, without it
+  only `IPCRTR`.
+- PDC is available and works: the generic `mcfg_sw.mbn`
+  (`common/default/default`) loads and shows `Status: Active`, and it
+  persists across a modem/boot restart.  It does not make WDS data work.
+- QRTR WDS is control-only on both firmware builds: `Start Network`, WDA
+  `get/set data format`, autoconnect get/set and data-port bind all fail with
+  `InvalidOperation`, `Internal` or `DeviceUnsupported`.  Autoconnect,
+  profile 1 (APN `plus`, IPv4, roaming allowed, enabled) and LTE attach
+  parameters are otherwise correct.
+- `rpmsg_tty` was extended to bind `DATA1/4/11/21` and `DS`; DATA11 and DS
+  are stream channels exposed by relaxing the packet-only scan.  AT probes
+  on the DATA1/DATA4/DATA11 ttys get no response, and the rpmsg endpoints do
+  not reach `SMD_CHANNEL_OPENED`.
+- The modem never advertises `DATA5_CNTL`, `DATA22` or `DATA40_CNTL` in its
+  SMD allocation table.  The stock userspace (`qmuxd`/`netmgrd`) expects
+  `/dev/smdcntl0` and `/dev/rmnet_mux_ctrl`, which require those vendor SMD
+  SIO/QMUX ports plus the `rmnet_data` mux control.
+- IMEI and EFS were re-checked after the golden `fsg` was restored onto
+  `modemst1`: the modem reports IMEI `866270029506385` (Luhn-valid), SIM
+  present/ready, and registers on LTE (MCC 208 / MNC 01, Orange F,
+  roaming).  The restore replaced the WDS profiles: default is 1 (Orange)
+  and the `plus` APN is profile 5.  Starting with profile 5 still returns
+  `InvalidOperation`, so the call failure is not a missing/invalid IMEI or
+  a wrong profile.
+- The stock kernel's EFS daemon cannot run as shipped: `rmt_storage`
+  exits with `Remote storage service is not supported on unknown target`,
+  the stock zImage has no `rmt_storage` driver strings, and only the
+  `msm_sharedmem` client `rmtfs` is created.  The stock `qmuxd` therefore
+  never gets `/dev/smdcntl0`.
+- DPM exists on QRTR, but the stock config has `qmi_dpm_enabled=0` and
+  qmicli's DPM open needs hardware rx/tx ids; the mainline BAM-DMUX
+  driver is still a stub (no `rmnet_data`), so the vendor data plane is
+  not reproduced.
+
+### qmicli 1.39.1 and the WDS bind subscription
+
+The stock armhf initramfs carries qmicli 1.32.2, which lacks even
+`--wds-get-default-settings`.  qmicli 1.39.1 is built from libqmi git
+with:
+
+```sh
+global/harness/linux/build-qmicli.sh
+# or, to update the initramfs runtime tree:
+ARMV7_ROOT=~/armhf-root global/harness/linux/build-qmicli.sh
+```
+
+The script uses `~/armhf-sysroot`, the `arm-linux-gnueabihf` cross
+toolchain and applies `patches/0002-qmicli-wds-bind-subscription.patch`.
+The patch adds `--wds-bind-subscription` / `--wds-get-bind-subscription`
+and allows the bind to be combined with one autoconnect action so both
+run in the same QMI client (the QRTR client id is per-process;
+`--client-no-release-cid` + `--client-cid` reuse fails with
+`Unknown client` over QRTR).
+
+Result on the Archos (00209 firmware, provisioned EFS):
+
+```text
+qmicli -d qrtr://0 --wds-bind-subscription=0 --wds-get-autoconnect-settings
+[qrtr://0] Subscription bound successfully
+error: couldn't get autoconnect settings: QMI protocol error (70): 'InvalidOperation'
+```
+
+So the subscription is not the WDS context the autoconnect handlers check.
+Disassembly of `qmi_wdsi_get_autoconnect_setting` (`0xc103e688`) sets
+`r16 = #70` after checking bytes at client-context offsets `+489/+490`;
+`qmi_wdsi_start_network_interface` checks the same context.  Profile 5
+(`plus`) still reports `No roaming: 'no'`, so the per-APN roaming flag is
+not the cause either.  The missing context is the data port
+(BAM-DMUX / `rmnet_data`), which QRTR WDS cannot bind
+(`DeviceUnsupported`/`Internal`).
+
+### QMUX channel creation attempt
+
+`global/harness/linux/gkiw-smd-prealloc.sh` writes `DATA5_CNTL` into the
+APPS SMD allocation table before the modem starts (the stock LK
+equivalent), and `qcom_smd.c` now also scans the APPS table and creates
+local channels from it.  The new zImage boots with the stock initramfs.
+
+With the prealloc initramfs the device resets just as the modem starts,
+while the modem state is still `offline`; the AP-side QMUX entry alone is
+not enough without the vendor BAM-DMUX/`rmnet_data` data service.  Images:
+`linux-qmux1.img` (prealloc, resets) and `linux-qmux1a.img` (new zImage +
+stock initramfs, boots; modem `MPSS.JO.1.2.c3-00209`).
+
+Instrumenting the mainline BAM-DMUX driver (`bam_dmux_send_cmd`,
+`bam_dmux_skb_dma_submit_tx`, `bam_dmux_tx_done`) shows the OPEN really is
+transmitted:
+
+```text
+bam_dmux: send_cmd cmd=1 ch=0 len=8 tx=00000000
+bam_dmux: runtime resume pc=0 rx=00000000 tx=00000000
+bam_dmux: pc_irq new_state=1
+bam_dmux: power_on
+bam_dmux: got rx=(ptrval)
+bam_dmux: rx slave_config ret=0
+bam_dmux: request tx
+bam_dmux: got tx=(ptrval)
+bam_dmux: prep/submit tx desc=(ptrval) cookie=2 len=8
+bam_dmux: issue_pending
+bam_dmux: ndo_open ret=0
+bam_dmux: tx_callback idx=0
+bam_dmux: tx_done idx=0
+bam_dmux: pc_irq new_state=0
+```
+
+The modem powers up (`pc=1`), the TX completes, then the modem drops the
+BAM power vote (`pc=0`) and still does not allocate `DATA5_CNTL`.  So the
+BAM OPEN reaches the modem, but the modem data service is not started.
+Image: `linux-bamlog.img`.
+
+Adding the missing TX DMA slave configuration (`dma_tx_conf`,
+`dst_maxburst = BAM_DMUX_BUFFER_SIZE`) returns 0 and the TX still
+completes, but the modem still drops the BAM power vote (`pc=1 -> 0`) and
+`DATA5_CNTL` does not appear.  The AP-side OPEN/header/pipe path is
+therefore correct; the modem-side data service is the remaining gate.
+Image: `linux-bamlog2.img`.
+
+The mainline A2 BAM pipe mapping also matches the vendor:
+`dmas = <&bam_dmux_dma 4>, <&bam_dmux_dma 5>` corresponds to the vendor
+`tx_connection.dest_pipe_index = 4` and
+`rx_connection.src_pipe_index = 5`.  The remaining work is the
+modem-side A2/SPS data-service handshake (vendor `a2_props` +
+`tx_connection`/`rx_connection` registration) or the stock RMTS/EFS
+stack; the AP-side header, DMA channels and pipes are already correct.
+
+Retesting the SMD prealloc found a real bug in
+`global/harness/linux/gkiw-smd-prealloc.sh`: it read the free SMEM
+offset (`0x106F8`) and then passed that value directly to `devmem`, so it
+zeroed low physical RAM instead of `SMEM + offset`.  A write there can
+reset the AP as the modem starts.  With the address fixed (`B + INFO` /
+`B + FIFO`), stopping the modem, writing the APPS table entry and
+restarting it created the AP-side channel cleanly and did not reset:
+
+```text
+remoteproc0:smd-edge: created local smd channel 'DATA5_CNTL' tbl=0 cid=0
+```
+
+The modem still does not open or advertise `DATA5_CNTL`: setting the AP TX
+state to `OPENING` and kicking APCS SMD bit 12 leaves the modem RX state at
+`0`, so the modem-side data service is still the gate.  The prealloc must
+also not run before the modem's *first* start: the AP hangs during boot once
+the modem comes up, before the console is usable.  The boot hook therefore
+only runs the helper when `/etc/gkiw/smd-prealloc` exists (opt-in).
+
+The `00209` modem image contains the A2/SIO data-port strings
+`RDM_SMD_DATA5_DEV`/`SMD DATA5`, `ps_dpm_a2.c` and the EFS NV item
+`/nv/item_files/modem/utils/a2/max_sio_port_open_delay`, so the data port
+open is delay/config-gated.  The device's own `00196` image (on
+`/dev/mmcblk0p1`) is the next firmware to test with rmtfs and the corrected
+prealloc, since it is the image the stock LK/Android stack expects.
+
+The stock system partition (`/dev/mmcblk0p21`) mounts read-only and the
+vendor userspace runs under the Android linker:
+
+```text
+# mount -t ext4 -o ro /dev/mmcblk0p21 /mnt/system
+# mount --bind /mnt/system /system
+# /system/bin/qmuxd
+(runs; no output, retries on the missing /dev/smdcntl0)
+```
+
+`/system/etc/data/netmgr_config.xml` is the legacy MSM profile:
+`control_ports = rmnet0..7`, `single_qmux_ch_name = SMDCTL0`,
+`qmi_dpm_enabled = 0`, `rmnet_data_enabled = 0`.  The vendor `qmuxd`
+therefore needs `/dev/smdcntl0` (DATA5_CNTL); the vendor `smd_pkt` driver's
+open only waits on an existing SMD channel and calls the vendor
+`subsystem_get("modem")` PIL, which mainline does not provide.  Running the
+stock userspace alone does not create the QMUX channel.
+
+So a working mobile data connection on mainline needs the vendor SMD SIO
+port-open (or the stock boot chain / `qmuxd` stack), not another SMSM or
+firmware tweak.
+
+Other pieces built while investigating (kept as WIP):
+
+- `drivers/net/wwan/qcom_bam_dmux.c` pre-creates channel 0 so `wwan0`
+  exists; `ip link set wwan0 up` sends the BAM-DMUX OPEN/power vote.
+- `drivers/rpmsg/rpmsg_char.c` binds `DATA5_CNTL`/`DATA40_CNTL`, and the
+  device DTS requests `DATA5_CNTL`; once the modem creates it,
+  `/dev/rpmsg_ctrl2` + `RPMSG_CREATE_EPT_IOCTL` exposes `/dev/rpmsgN`.
+- a small `qmux.c` implements the 6-byte QMUX framing, CTL Allocate CID and
+  WDS Start/GetCurrent; it is the userspace half once the channel exists.
+
 ## SMP2P and the remote processors
 
 The current kernel's `qcom_smp2p` and `qcom_smd` drivers only accept the
@@ -593,34 +910,55 @@ console: the second stage hangs when it touches the debug UART.
 ## Watchdog
 
 The second stage arms the PMIC PON watchdog for 60 s just before booting Linux.
-`pm8916_wdt` (patched to warm reset so ramoops survives in `patches/0001`)
-takes it over, but the kernel no longer pets it: `/init` forks a small daemon
-that owns `/dev/watchdog` and only sends keepalives while the host keeps
-writing to the second ACM port (`/dev/ttyACM1`, gadget `/dev/ttyGS1`).
+`pm8916_wdt` (patched to warm reset so ramoops survives, and to
+`watchdog_set_nowayout(true)` so closing the fd cannot disarm it) takes it
+over, but the kernel no longer pets it: `/init` forks a small daemon that
+owns the watchdog and pets it **only** on fresh host heartbeats — explicit
+petting, no autonomous feeding anywhere (no attach grace, no degraded
+loop, no periodic rearm). Verified on ac50fhe 2026-12-13: with no host
+heartbeat the phone returns to second-stage fastboot ~20 s after boot;
+with the host loop running it stays up indefinitely; stopping the loop
+resets it again ~20 s later. No manual power cycle is needed to recover
+a wedged boot — that is the development loop.
 
-The port is not a shell, any byte counts as a heartbeat:
+Two heartbeat transports:
 
-```sh
-global/harness/2ndstage/host/gkiw-heartbeat /dev/ttyACM1
-```
+* ACM-shell images: any byte on the second ACM port (`/dev/ttyACM1`,
+  gadget `/dev/ttyGS1`; the port is not a shell):
 
-The image uses a 120 s timeout (`GKIW_WDT_TIMEOUT` in
-`global/harness/linux/init.c`, 5 s heartbeat window).  With the host tool
-stopped, the heartbeat drops and the PMIC watchdog resets the phone back into
-the second stage in about 130 s (120 s timeout plus enumeration).
+  ```sh
+  global/harness/2ndstage/host/gkiw-heartbeat /dev/ttyACM1
+  ```
+
+* adbd images: the host stamps `/gkiw-heartbeat` every second:
+
+  ```sh
+  while true; do adb -s <serial> exec-out pet-wdt; sleep 1; done
+  ```
+
+  (`pet-wdt` in the ramdisk; adbd also stamps on any incoming packet.)
+
+The image uses a 120 s hardware timeout (`GKIW_WDT_TIMEOUT` in
+`global/harness/linux/init.c`, 5 s heartbeat window, 10 s stale →
+daemon `reboot()`). The daemon reboot is the normal fast recovery
+path (~20 s back to fastboot, PSCI warm reset → second stage); the
+120 s PMIC timer is the backstop when the kernel itself is wedged
+and the daemon cannot run.
 
 `/init` stays PID 1 and supervises the console shell as a child, so a console
 hangup (including the gadget disappearing across suspend) cannot panic the
 kernel with "Attempted to kill init".  The daemon also:
 
 * reopens `/dev/ttyGS1` when the gadget tty is re-created after a resume;
-* re-issues `WDIOC_SETTIMEOUT` every 30 s (and therefore right after a
-  resume), because the driver's resume path does not reload the stage-1
-  timer;
+* measures heartbeat staleness with `CLOCK_MONOTONIC`, which stops
+  across `s2idle`: suspend duration does not count as host silence
+  (the host physically cannot pet while USB is suspended). Using
+  realtime here caused a phantom reset ~10 s after every ≥10 s
+  resume for weeks — see "The post-resume reset" below;
 * keeps the PMIC watchdog armed across `s2idle` (the driver's
   `pm8916_wdt_suspend()`/`pm8916_wdt_resume()` are no-ops here).  This is what
   makes it a real safety net: if the RTC wake does not happen the watchdog
-  still fires while suspended.
+  still fires while suspended (≤120 s after the last pre-suspend pet).
 
 A reset comes back with `POFF reason 0x2` and an empty `bootstatus`; the
 `PON reasons:` line is logged at probe.  Across runs the `warm=` field showed
@@ -673,6 +1011,30 @@ Before this was found, the reset was narrowed down on the a300/GPU image:
 * Reading the APCS watchdog registers (`devmem 0xb017008`, `0xb017014`)
   showed `EN=1`, BITE=30 s; writing `EN=0` made the resume stable for the
   first time, which identified it.
+
+### The second post-resume reset (daemon realtime staleness, 2026-12-13)
+
+After the APCS fix, s2idle cycles on the cleaned-up tree still reset
+~10–25 s after wake, which read as a kernel resume hang. A bisect
+exonerated the obvious suspects one variable at a time — GDSC
+`ALWAYS_ON`, skipping atomic suspend/resume, stubbing
+`mdp3_runtime_resume` clock enable — nothing changed the outcome.
+
+The actual cause was in `/init`: the watchdog daemon measured
+heartbeat staleness with `time(NULL)`. The realtime clock advances
+across s2idle (RTC wake), so the first post-thaw iteration always saw
+>10 s of "host silence" and called `reboot()` — a completely
+successful resume was killed by the watchdog daemon ~10 s later.
+
+Fix: monotonic staleness (`CLOCK_MONOTONIC` stops across s2idle;
+adbd stamp mtime *changes* are converted to monotonic times).
+Verified: three consecutive unattended s2idle cycles (init susp-test
+hook, RTC wake +12 s, atomic display resume with "panel kept" +
+framebuffer intact) all resume and stay up while petted. Two
+non-fatal `WARNING` splats remain in the atomic commit paths
+(`drm_atomic_helper_suspend` disable-all and
+`drm_atomic_helper_wait_for_vblanks` on resume); vblank waits appear
+to time out around the modeset but the commit completes.
 
 ### Console across resume
 

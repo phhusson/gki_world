@@ -747,17 +747,53 @@ ERAT landed.  Diagnosis (2026-12-12, 9+ captures):
   only 2 bytes between protect_f/s; no change), avoiding
   `AT+COPS=?` (EE happens with autocamp alone).
 
-Leading hypothesis: stock activates the IMS+default PDNs on
-its data AT channel at radio init (`EAPNACT` -> `+CGEV ME PDN
-ACT`, `+EPDN ... "10.194..."` in the rild trace) and services
-the CLDMA net port; we reject EAPNACT on the voice ring-5
-port and never service CLDMA, so NAS/ERRC runs into its
-~23 s appear to be unloadable.  Next steps if pursued: pin
-down which CCCI channel stock's data AT (fd25 in traces)
-really is, and/or firmware RE at PC 0x904fcda9 (MD-view load
-base still unpinned).  EE recovery restarts the modem and
-the driver re-arms the AT sequence at the next HS2, so the
-MCC/MNC readout remains repeatable.
+Update (2026-12-13): the GSM 07.10 mux now establishes on
+mainline exactly like stock `gsm0710muxd` (wire traces from
+strace of stock muxd/rild): after SIM-ready, raw
+`AT`/`ATZ`/`ATE0`/`AT+CMUX=0,0,5,512`, wait for
+`+CMUX: READY`, then SABM DLCI0/1/2 — as one concatenated
+CCCI packet (separate back-to-back packets strand: the
+modem reads one packet per wakeup and only UAs DLCI0).
+Framed AT then works on DLCI1 (data) and DLCI2 (voice/URC):
+ERAT/CFUN/COPS/EOPS all succeed, URCs parse, camp and
+`+EOPS: 0,2,"20801",1` reproduce.  The full stock APN
+provisioning sequence (EAPNLOCK/EAPNSET incl. mms/sos/ims
+profiles, EPDNCFG, EIAAPN) is accepted on DLCI1, but
+`AT+EAPNACT`, `AT+CGATT=1` and `AT+CGACT=1,1` (CGDCONT is
+accepted) all return instant ERROR in every state tried
+(pre/post camp, DLCI1/2, raw), and starting the CLDMA UL
+queues at init does not change that.  The errc_chm assert
+at camp+23 s therefore persists (EE decoded via vendor
+`EX_OVERVIEW_T` v3: ASSERT errc_chm_main.c:8832, para2=1,
+LR 0x904fcda9; firmware RE base-pinning via multi-string
+pointer scans was inconclusive across sub-images).
+Next: find the modem-internal gate for PS activation.
+Post-camp queries (2026-12-13) show the modem camps the
+serving cell (ECELL present, TAC/CID match stock's LTE
+cell) but registration is *denied* on all domains
+(`+CEREG: 2,3`, `+CGREG: 2,3`, `+CREG: 0,3`, CGATT
+detached; ECSQ zeroed on the voice DLCI), which also
+explains the instant CGATT/CGACT/EAPNACT rejections.
+ERAT variants (4,4 applied; 8,4 -> searching/no camp;
+12,4/14,4 ignored) do not change this.  Remaining
+candidates: NAS reject driven by AP-served NV content
+(NA77_005 X:/Y: mapping, capability files) or the
+never-serviced CLDMA net-port IPC state.  Finishing the
+RE at line 8832 (base now pinned, see below) is the
+other route to the exact assert condition.
+Sub-image bases are now pinned from the md1img headers
+(every sub-image: 0x200-byte header, payload size at +4,
+section descriptor at +0x30 with file offset 0x200 and
+load field; md1rom load field 0x01000000 + payload at
+file 0x200 => MD-view base 0x01000000, AP-view
+0x90000000, matching the string-pointer Δ=0x8ffffe00).
+The assert LR 0x904fcda9 thus lands at fileoff
+0x4fcfa8 in md1rom; Thumb disassembly there is plausible
+but no BL-at-LR-4 (inline assert macro / LR semantics
+unclear), so the exact code path at line 8832 is still
+open.  EE recovery restarts the
+modem and the driver re-arms the AT/mux sequence at the
+next HS2, so the MCC/MNC readout remains repeatable.
 
 Watchdog/adbd side effects fixed along the way: post-HS2 CCCI
 loop no longer pets TOPRGU unconditionally (heartbeat file stamps
@@ -766,3 +802,929 @@ init clears the Android BCB (`para` partition) so warm resets stop
 landing in LK fastboot; gkiw-adbd FFS writes are now deadline-
 interruptible (see `global/harness/linux/adbd.c` watchdog thread)
 instead of wedging in-kernel on a non-draining host.
+
+## Update (Dec 13, session 2): DLCI59 init, CEER, DHL dead ends
+
+- Stock RIL init runs on DLCI59 (muxd4 thread 5380): ES3G?,
+  ESBP=7,"SBP_T_PLUS_W", ESBP=7,"SBP_GEMINI_LG_WG_MODE", EPSB?,
+  EGRAT=6, ES3G?, ATE0Q0V1, CMEE=1, CMER, EAPVSIM?, EAPVSIM=0,
+  ICCID=1, ESIMS=1, ECFGSET disable_sms, ESIMS, CSCS=UCS2,
+  EGTP=1, EMPPCH=1, ESADM=3, EBOOT=1, EDSBP=2, EPOC, EFUN=0,
+  ESLOTSINFO=1, EFUN=0,2 x2, ERAT=6,4, EFUN=1, EFUN=3.  We now
+  open DLCI59 (SABM59 in combined packet, UA59 ok) and replay
+  this spaced one-per-tick (burst pipelining ERRORs and breaks
+  camping: EOPS numeric becomes "").  Campaigning restored;
+  registration still denied.
+- DLCI61 stock SIM cmds added: ESIMAPP=1,0, CPIN?, ETESTSIM?,
+  ESLOTSINFO?, ESIMINFO=0 (USIM AID present, not test SIM).
+- GSM frames now CR=1 (stock muxd style).  EFUN=1/EFUN=3 on
+  DLCI59 still +CME ERROR: 65535 (stock OKs EFUN=1); EFUN=0
+  gives +CME ERROR: 0 here.  ERAT=6,4 on DLCI59 itself OKs.
+- Identity fine: CGSN=863917067286741, EGMR=0,10=...6758.
+- AT+CEER returns 0,NONE on DLCI61 and DLCI1 at every point
+  tried (pre/post attach attempts).  AT+CEREG=5 / EIAREG?
+  unsupported.  Manual COPS=3,2,"20801" also denied.
+  CMEE=2 makes CGATT=1 fail with "+CME ERROR: unknown".
+- Stock DT (boot.img DTB + dtbo) has NO md_attr_node: vendor
+  get_md_dtsi_val always returns the 0x0F prefill for both
+  md_product_name_model_id and md_drdi_rf_set_idx.  Removed
+  our invented node; DTSI now returns prefill for both.
+  Registration still denied (drdi was not the gate).
+- FS parity stock vs mainline: 381 vs 380 unique paths, zero
+  mainline FS failures.  LD46_003/INFO_FILE mirror contents
+  differ from stock only in checksums/counters/GUTI bytes.
+- CCB cacheable region phys 0x7c000000 size 0x1600000 (LK tag
+  ccb_info; tags at phys 0x9fff0000 via /chosen
+  ccci,modem_info_v2).  DHL ctrl indices are all zero in our
+  boots: modem logs nothing to CCB without AP logger config
+  (stock ccci_mdinit writes it).  DHL records are also
+  dictionary-coded, so plain string scans find nothing.
+- md1rom payload appears compressed per-section (payload
+  head is not plain code; disassembly at LR fileoff is
+  garbage), so assert RE needs LK decompression first.
+  LK binary (lk.img) contains load_modem_image v2.0.
+- Next candidates: capture stock ccci_mdinit SMEM_CH writes
+  (DHL enable) via strace then parse DHL; or decompress
+  md1rom sections via LK algorithm and RE errc line 8832.
+
+## Update (Dec 13, session 3): ECCAUSE=1, EFUN mode 1 vs 3
+
+- Enabling stock DLCI1 reporting (EDALLOW=1, EIAREG=1,
+  ECCAUSE=1, EFD=2,3,150, EEPDG=1; all OK) yields URC
+  `+ECCAUSE: 0,1,0` on DLCI2 at every attach reject;
+  `AT+ECCAUSE?` returns `+ECCAUSE: 1`.  Semantics of the
+  triple unknown (cause value is the middle/query param = 1).
+  CIMI is correct: 260010197278522.
+- EFUN: stock modem runs mode 3 (`+EFUN: 3` on every stock
+  pty; transitions 3->0->1->3 verified live via mux ptys
+  with RIL stopped).  Ours runs mode 1: EFUN=0 transitions
+  to 0, but EFUN=1/EFUN=3 (and ,2 forms) are refused
+  CME 65535 pre- and post-camp, on DLCI59 and DLCI61,
+  response-gated or not.  Precondition unidentified.
+  EDEFROAM=1 also CME65535 on stock (benign, ignored by RIL).
+- Stock ERAT? = 7,0,6,4,0, identical to ours.  ERAT ruled out.
+- DLCI8 init replicated (EAPC?, PSBEARER=1, EIMSESS=1,
+  EGREG=3, EDEFROAM=1, EREG=3), DLCI5 trio moved before the
+  EFUN tail: no change to the deny.
+- Ordering hazards found: sim61 (ESIMAPP/CPIN) before ESIMS
+  config asserts in sim_handler.c; DLCI9 ESLBLOB=5 (and
+  DLCI10 init) asserts ~2s later in our session though stock
+  sends both before EFUN=1.  DLCI9/10 branches disabled.
+- ccci_mdinit on MD reset writes no DHL config (mdlog
+  config files absent); DHL enable is boot-time only.
+- Next: identify EFUN=1 precondition (DLCI9/10 service
+  setup that we lack, without tripping ESLBLOB assert), or
+  decode ECCAUSE cause=1 semantics, or capture boot-time
+  mdinit ccb_ctrl ioctls with a pre-boot watcher.
+
+## Update (Dec 13, session 4): DLCI9/10 bisect
+
+- DLCI9 full early sequence (ECGLA=?, CIREG=2, ECFGSET
+  report_eimsreginfo, CIREP=1, CSRA?, CIREG?, ICCID?, EPINC,
+  EXCGLA?) runs EE-free in our session; ICCID? -> CME 10
+  (SIM2 absent on this service), EPINC -> CME 14.
+- ESLBLOB=5 on DLCI9 wedges the modem AT service (no
+  response, no FS/RPC traffic) and asserts ~2s later, in
+  every preamble variant tried (also on DLCI10 in build155).
+  Stock sends it before EFUN=1, so it remains a suspect
+  EFUN=1 precondition, but it cannot be replicated as-is.
+- With DLCI9 (no ESLBLOB) + DLCI10 (CIREG/CIREP) + DLCI8
+  inits all before the EFUN tail, EFUN=1/3 still refuse.
+- EFUN=1 precondition still unidentified.  Remaining ideas:
+  DLCI2-thread init commands (not yet extracted), muxd
+  DLCI0-channel setup beyond SABM, or AP-side state set by
+  RIL threads we have not mirrored (ECRLA/CGLA SIM relay
+  traffic on DLCI9 after ESLBLOB in stock).
+
+## Update (Dec 13, session 5): remaining stock inits replicated
+
+- DLCI26 (CUSD=1, ESSP=1), DLCI45 (ENAPTRCONFIG=1 -> CME100),
+  DLCI54/58 (EIMSPDN= "onoff",1), DLCI56 (COPS=3,3),
+  DLCI57 (ESLOTSINFO? -> CME100) opened and sent before the
+  EFUN tail; DLCI1 gains EIWLPLEN=1, EFD=2,0,50, EFD=2,1,150.
+  All clean (no EE).  EFUN=1 still refuses CME 65535.
+- Stock ECGLA? also just ERRORs; EDEFROAM CME65535 on stock.
+- ESLBLOB=5 wedge is modem-internal: no FS/RPC traffic at
+  all between ESLBLOB TX and EE (~2.1s) in our session.
+- SABM packet buffer was pkt[64] with 60B frames (76B total
+  needed): enlarged to 256 (latent overflow).
+- EFUN=1 precondition still unidentified after replicating
+  essentially all stock pre-EFUN AT traffic (except
+  ESLBLOB, DLCI60/62 minors, ECRLA relay, EXLCE post-EFUN).
+  Next: stock-session isolation (EFUN transitions after MD
+  reset with RIL stopped, no init traffic).
+
+## Update (Dec 13, session 6): channel map correction, sequential SABM
+
+- Thread->DLCI map from muxd4 frame bytes (octal escapes!):
+  5376=DLCI5 (CIREG/ESLBLOB/SIM relay), 5374=DLCI3 (EREG/
+  ECELL/EIMSESS), 5375=DLCI4 (ECFGSET/EAIC/ECCP/EANBR),
+  5384=DLCI6 (CGDCONT?/ECCAUSE/EIWLPLEN/EFD), 5387=DLCI9
+  (EGMC/CCWA/EAIC/ECCP/CLCC).  Earlier assignments to
+  DLCI9 (ESLBLOB) and DLCI12 (EFD) were octal misreads.
+- On correct DLCI5: ICCID? returns real ICCID, EPINC OK,
+  ESLBLOB=5 -> +ESLBLOB: 0,0,5,5 OK (no wedge).  DLCI10
+  ESLBLOB also OK.  The wedge was wrong-channel only.
+- Sequential UA-gated SABM establishment (muxd style,
+  3-way frame split header|payload|FCS): all UAs arrive.
+  EFUN=1 still refuses CME 65535 in minimal session, full
+  init session, and post-camp.  Stock (muxd session only,
+  RIL frozen after MD reset) accepts EFUN 0->1->3.
+  Remaining diff is below AT layer (kernel HS2/port state
+  or runtime data), not AT traffic or SABM packetization.
+
+## Update (Dec 13, session 7): HS1 reply masks were a red herring
+
+- Vendor HS1 AP reply (modem_sys1.c config_ap_runtime_data_v2_1)
+  leaves feature_set all zero except feature_set[1]:
+  support_mask=0, version=1 (MPU-size flag).  The
+  config_ap_side_feature MUST masks feed runtime-list
+  resolution in the kernel, NOT the HS1 reply.  Setting
+  MUST masks in the reply asserts modem ccci_hs.c:817.
+  Our original zero-mask reply was already stock-identical.
+- CLIB_TIME runtime field filled with epoch+tz (was zero):
+  no effect on EFUN/registration.
+- EFUN=1 precondition still unidentified; remaining diffs
+  are below AT (HS2/port state, DBM queue entries, CCISM
+  cap packet).  Stock HS1 reply can be captured via dmesg
+  (dump_runtime_data_v2_1 prints all masks/versions when
+  CCCI bootup log is raised) on a stock session.
+
+## Update (Dec 13, session 8): CCISM_DONE, HS1 audit closed
+
+- Stock HS1 reply captured via /proc/ccci_dump BOOTUP ring
+  (dump_runtime_data_v2_1): feature0 mask0/ver0,
+  share_memory_support=2, runtime addrs 0x4000e800/0x800,
+  0x4000f000/0x800, MPU noncached 0x40000000/0x170000,
+  cached 0x4e000000/0x1600000, sbp=0x0 wmid=57 - all match
+  our hardcoded values.  HS1/runtime audit closed: identical.
+- CCISM_SHM_INIT_DONE (0x11B) now sent ~2s after INIT
+  (vendor sends it on SCP RBREADY; we have no SCP).  No
+  effect on EFUN=1 refusal or registration.
+- Remaining below-AT candidates: DBM per-queue state
+  entries (vendor HIF may maintain entries we zero),
+  CCIF give-more flow-control signaling on ring1 (modem
+  sent one IPC packet then stopped), CCISM cap packet
+  byte-audit.
+
+## Update (Dec 13, session 9): stock CCB is also empty; ECCAUSE/SPS
+
+- Stock CCB (mmap via /dev/ccci_ccb_dhl on stock): ctrl
+  indices zero, cfg0/exc/ps buffers all zero.  DHL is off
+  by default without mdlogger; our session matches stock.
+  CCB DRAM does not survive the stock->mainline warm reset
+  chain (buffers zero at EE dump).
+- SPS/D2AM firmware strings: EDALLOW is async (EDALLOW_CNF
+  from DDM, is_edallowed per ps_id); is_pdn_allowed rejects
+  during D-SBP reconfig.  EFUN=1 refusal may share the SPS
+  gate, but stock-frozen session accepted EFUN=1 with no
+  EDALLOW at all, so EDALLOW alone is not the EFUN gate.
+- HS1 reply masks must stay zero (ccci_hs.c:817 asserts
+  otherwise); runtime/HS1/DBM/CCISM audits all match stock.
+  EFUN precondition remains below AT layer, unidentified.
+
+## Update (Dec 13, session 10): EFUN=1 refusal is session-deep
+
+- Stock ECCAUSE? also returns 1 in success state;
+  +ECCAUSE: 0,1,0 URCs also fire on stock during EFUN
+  re-attach (transient).  Cause 1 is not a fatal reject
+  by itself; our modem never progresses past it (EE).
+- EFUN=1 refuses CME 65535 in every form tried: plain,
+  ,2 forms, DLCI59/61/5/raw, pre/post camp, minimal and
+  full sessions, sequential/combined SABM, 2- and 3-way
+  frame splits, after CFUN=0/1/4 cycles.  Stock session
+  (muxd only, RIL frozen) accepts 0->1->3.
+- Remaining diff is kernel/session-level (HS2 port state,
+  CCISM cap packet, DBM queue entries, mdinit IPC) or an
+  SPS/DDM async completion (EDALLOW_CNF) that never fires
+  in our session.  DHL enable replication (mdlogger ICD
+  filter writes) remains the direct-observation path.
+
+## Update (Dec 13, session 11): ECCAUSE calibration on stock
+
+- Stock (RIL frozen, mux ptys): ECCAUSE? returns 1 in
+  success state; +ECCAUSE: 0,1,0 URCs fire on EFUN detach
+  and transiently on re-attach.  EDALLOW=0 does not prevent
+  re-attach (EREG 5 + EIAREG ME ATTACH still occur).
+  Cause 1 is not the fatal reject reason.
+- EFUN=1,1 and EFUN=1 via DLCI2 also refuse CME 65535.
+  CFUN=4 detaches but leaves EFUN mode 0.
+- EFUN gate remains unidentified below AT layer.
+
+## Update (Dec 13, session 12): initial EFUN mode is 0 in both sessions
+
+- Probe without preceding EFUN=0: initial EFUN mode = 0
+  in our session too (not NV-persisted 3).  EFUN=1/3 still
+  refuse from initial 0, while stock-frozen session
+  accepts 0->1->3 with only muxd establishment.
+- DLCI10 ESLBLOB=5 wedged once (EE ~2s later, no response)
+  though it OK'd in earlier runs - flaky; removed from
+  DLCI10 list (DLCI5's ESLBLOB is reliable).
+- MD_SIM_TYPE (0x107) enable sent at HS2: modem replies
+  on ring0 ~2s later; EFUN still refuses.  Not the gate.
+
+## Update (Dec 13, session 13): DHL ICD framing decoded, MD silent
+
+- Reverse-engineered md_monitor Send_dhl_cmd (0x1dd44):
+  frame = hdr{0xe5cfdbac,0x40,type,len16} + payload +
+  trailer{0x0004ff00,0,sum&0xff,(type+len+64)&0xff} over
+  CCB cfg0 UL page ring (libccci_util semantics pulled
+  from stock: page hdr {0x11111111}->{0x22222222,len},
+  alloc(+4)/free(+8)/read(+12)/write(+16) indices,
+  CCIF ch7 TX notify). Implemented in driver
+  (ccci_ccb_write/ccci_dhl_send/ccci_dhl_poll, sysfs
+  "dhl" mode trigger 1-8, EM filter file embedded).
+- ICD commands: type3 payload {0x55000001 start / 02 stop /
+  03 query(arg)}; type0xe0 13B payload {0xd12,len,0,cmd_id,
+  cmd16=3,sum,enable}; type0xe0 Vec payload 19B hdr
+  (cmd16=7) + filter data (not yet replicated).
+- Result: MD consumes all UL pages (free advances) but
+  sends zero DL bytes on cfg0/cfg2 for all 8 sequence
+  variants. Framing bytes verified identical to EM file
+  frames (type2/72B, type13/1066B x2, checksums pass).
+- mdinit ioctl audit (vendor fsm_ioctl.c): AP->MD packet
+  ioctls are ENABLE_GET_SIM_TYPE (replicated), SEND_
+  BATTERY_INFO (MD_GET_BATTERY_INFO pkt, not yet sent),
+  SEND_ICUSB_NOTIFY, SET_EFUN (= soft start/stop power).
+  mdinit boot traces in /tmp/opencode/mdinit901.trace are
+  partial windows only.
+
+## Update (Dec 13, session 14): EDALLOW=3 changes NAS state (stat4, no EE)
+
+- md1img rodata strings are readable: SPS/DDM cluster at
+  fileoff 0x1385000-0x1386ec0 ("Send EDALLOW=%d to DDM",
+  "EDALLOW_CNF: EDALLOW=%d failed, tell AP to retry",
+  "ps mode is unknown, reject", "EDALLOW=3 RSP, set MD to
+  single PS mode", "Warning: ps_mode is already set").
+- Gated DLCI59 tail moved after sim61 (EE fired before);
+  tail executes with stock order and still refuses
+  (EFUN=2,2/1/3 CME 65535). Probe-poisoning ruled out.
+- DLCI61 SIM poll loop (stock cycle order until CPIN
+  READY/ECPIN:1): tail still refused after ECPIN:1.
+- SABMs 7/27/42/43/44 + DLCI27 init, battery-info packet
+  (0x105), ADC measSum nonzero: no effect on EFUN gate.
+- EDALLOW=1 (stock) -> CEREG stat3 denied + EE ~160s.
+  EDALLOW=2 -> same refusals. EDALLOW=3 -> CEREG/CGREG
+  stat4 (unknown), EFUN? reads 0 post-camp, no EE by
+  290s. Suggests EDALLOW=3 suppresses attach attempt
+  (EE is in attach path) rather than fixing it. Kept =3
+  for now (longer EE-free sessions); registration still
+  not achieved, no CGEV/EPDN/CLDMA DL.
+- Stock live probe (RIL frozen, pts/22=DLCI59): EPSB? ->
+  +EPSB: 1023 (same as ours); EFUN 0->1->3 OK on stock.
+
+## Update (Dec 13, session 15): CCB layout confirmed; DHL still silent
+
+- libccci_util register loop (0x7ee4-0x8016) decoded:
+  per config, DL buffer first then UL (ul_base =
+  dl_base+dl_buff_size, next dl = ul_base+ul_buff_size);
+  entry+0=dl_page, +4=ul_page, +8=dl_ctrl, +0xc=ul_ctrl,
+  +0x10=dl_base, +0x14=ul_base. Our driver layout matches.
+- Vec filter command (cmd7) implemented (modes 9-11) and
+  DL poll extended to cfg1/cfg18: MD still consumes UL
+  pages (free advances) but sends zero DL bytes on
+  cfg0/1/2/18 under EDALLOW=3 too. DHL ICD handler
+  appears inactive in our session for a reason below
+  the framing/ring layer (registration? session state?).
+
+## Update (Dec 13, session 16): md1rom MMM format; LK loader elusive
+
+- md1rom payload layout: 16B seg header {0x3c060154, crc?,
+  sizes} + 00 65 table, zero pad to 0x400, MMM index
+  records (magic 'MMM'+type, u16 size at +4): FILE_INFO
+  @0x400 (fields: total 0x159e480, offs 0x430/0x100, count
+  3), type2 @0x438 (build filename), type1 @0x568,
+  type2 @0x5e4, type1 @0x604 (cert-like), type1 @0x818
+  {data_off=0x830, code_off=0x860}; segment headers repeat
+  at 0x830 (identical first 0x31 bytes). Segment data at
+  ~0x860 is NOT plain Thumb code (recursive descent
+  explodes; no string xrefs) - compressed and possibly
+  encrypted (LK string: "fail to set md1rom default key
+  hash"). No zlib/LZ4 framing found by scan.
+- LK (lk.img): MTK 512B header + flat ARM payload at
+  fileoff 0x200, vector table at payload+0. load_modem_
+  image string xrefs not found via pool/GOT/movw scans
+  under 13 base assumptions (700k-insn recursive descent
+  from vectors + data pointers). Runtime modem loading
+  is kernel-side (ccci_util_lib_load_img.c validates outer
+  md1img headers only; decompression is MD-side).
+- mdinit static inventory (30 ioctl callsites): no
+  SIM_SWITCH/ENABLE_GET_SIM_TYPE/SET_EFUN/SBP_CFG in
+  mdinit at all; cold-boot-only item is SEND_BATTERY_INFO
+  (replicated). Two unresolved callsites are GET_MD_STATE
+  (0x80046401).
+- Stock DLCI1 order (EDALLOW=1 13th + CGDCONT/EFD/EXLCE)
+  and stock SABM order (59 10th) replicated: EFUN still
+  refused in both. Stock DLCI59 EPSB? = +EPSB: 1023
+  (same as ours); ESLOTSINFO=1 CME 100 on stock too.
+
+## Update (Dec 13, session 17): mdinit cold-start captured via ptrace watcher
+
+- Method: freestanding ARM LD_PRELOAD watcher (polls
+  /proc for new ccci_mdinit pid, launches strace -p) +
+  ctl.stop/start of the service on stock. /vendor is
+  dm-verity (data writes ENOSPC despite 1.2M "free");
+  bind-mount wrapper in init namespace fails SELinux
+  (shell_data_file / execute_no_trans / sh read denied
+  in ccci_mdinit domain) - ptrace watcher bypasses all.
+- mdinit startup sequence captured: reads fstab ->
+  nvdata MD_SBP + FILE_VER (libnvram) -> SET_BOOT_DATA
+  -> DO_START_MD -> ... GET_MD_STATE/GET_MD_BOOT_MODE/
+  GET_MD_INFO polls. No other CCCI ioctls, no IPC/CCB
+  writes observed.
+- MD_SBP file (26B): u32s [0,1,0,1,0,1] + u16 0x03aa.
+  Stock kernel log confirms sbp=0x0,wmid[57] at HS1 -
+  identical to our runtime data. SBP path exhausted.
+- LK load_modem_image xrefs: not found via pool/GOT/
+  movw/ADR scans (700k-insn descent, 13 bases). No
+  Ghidra/Java/rizin/pip/apt on host to do better.
+  md1rom segments are compressed and likely key-
+  encrypted (LK: "fail to set md1rom default key hash").
+
+## Update (Dec 13, session 18): LK xref recovery exhausted (capstone-only)
+
+- load_modem_image string xrefs not found by any method:
+  ldr+add PC-relative pairs (ARM+Thumb, both pool
+  variants), ADR/add-pc-imm, movw/movt (4 bases),
+  absolute-VA word search (13 bases), GOT-slot vote
+  tally. Even "decompress kernel image..." (must be
+  referenced by boot-path code) has no hits - LK likely
+  has a compressed second stage or the loader is
+  reached only via relative-offset tables.
+- mdinit cold-start captured cleanly via ptrace watcher
+  (LD_PRELOAD lib + strace -p on restart): reads
+  nvdata MD_SBP (u32s [0,1,0,1,0,1]+0x03aa) -> FILE_VER
+  -> SET_BOOT_DATA -> DO_START_MD -> state polls.
+  sbp_code=0 confirmed (stock dmesg sbp=0x0,wmid[57]).
+  No other AP->MD packets. /vendor is dm-verity (data
+  writes ENOSPC); bind-mount wrappers fail SELinux
+  (execute_no_trans / sh read denied in mdinit domain).
+
+## Update (Dec 13, session 19): rizin breaks LK analysis open
+
+- Downloaded rizin v0.9.1 static to /tmp/opencode/bin/
+  (network available; no Java/Ghidra needed). Capstone
+  scans failed because LK string refs use patterns
+  rizin resolves (add rd,pc via analysis) - rizin aaa
+  found xrefs capstone missed.
+- load_modem_image: thunk fcn.000327e4 -> body
+  0x488f0 (xref to "Enter load_modem_image v2.0" at
+  0x48948). Body calls: fcn.000477b4 (info finder by
+  name, returns type codes 0x10000/0x10001/0x20000),
+  fcn.00048658 (find segment by type in hdr table,
+  stride 0x20, type==1), inside it fcn.00047908 (alloc),
+  fcn.000480ac (per-segment walker over sub-image
+  headers magic 0x58881688), fcn.00045dd4 (verify?),
+  indirect cb via [sb+0x1c].
+- fcn.000480ac -> fcn.00047c7c (per-seg load) ->
+  fcn.0004d14c -> fcn.000594b8/59520 dispatchers
+  (handler = fcn.00059474(type); call [desc+0x10] /
+  [desc+0x14]). Decompressor is behind that dispatch
+  (or fcn.00047dd8). Next: follow dispatcher handlers.
+
+## Update (Dec 13, session 20): LK loader chain mapped (rizin)
+
+- Rizin aaa on lk.bin (payload, base 0) found string
+  xrefs capstone missed: load_modem_image body at
+  0x488f0 via thunk 0x327e4; md1rom refs in
+  fcn.00047a60/47f3c; decompress-kernel in fcn.00022010.
+- Chain: load_modem_image(0x488f0) -> info finder
+  fcn.000477b4 (name->type 0x10000/1/0x20000) ->
+  fcn.00048658 (find segment type1 in hdr tbl stride
+  0x20; cb [sb+0x1c]) -> fcn.000480ac (walk sub-image
+  hdrs magic 0x58881688; alternate path fcn.00047dd8)
+  -> fcn.00047c7c -> fcn.0004d14c -> dispatchers
+  fcn.000594b8/59520 (handler = fcn.00059474 lazy desc
+  init; call [desc+0x10]/[desc+0x14] = storage read).
+- fcn.00047dd8 calls crypto cluster 0x60xxx:
+  fcn.00061388 (verify/decrypt orchestrator: init
+  60bc4/60a38/60aa4, getkey 60af8, process 60cc0,
+  final 60ad0) - likely AES/hash secure-boot path.
+  Decompressor proper still behind this; segments
+  probably verify+decrypt+decompress in that order.
+- Brute-force scans (pool/GOT/movw/ADR, 13 bases,
+  random-string validation) all zero for LK strings:
+  LK code uses add rd,pc patterns rizin resolves but
+  capstone pair-scan missed (descents desync).
+
+## Update (Dec 13, session 21): LK crypto cluster mapped
+
+- fcn.00059474 = lazy singleton getter (storage desc,
+  init cb at +0xc, read fn [desc+0x10], alt [desc+0x14],
+  ops sub-struct [desc+8]). Called from 29 sites.
+- Loader chain: 0x488f0 -> 48658 (find seg) ->
+  480ac (walk sub-img hdrs 0x58881688) -> 47c7c ->
+  4d14c -> dispatchers 594b8/59520 (storage read).
+  Alternate path 47dd8 -> crypto cluster 0x60xxx:
+  61388 orchestrator (init 60bc4/60a38/60aa4, getkey
+  60af8, process 60cc0, final 60ad0).
+- fcn.00060cc0 = state machine (states 0/1/2, indirect
+  handlers via [r5+r4] table, byte-loop with max 0x1f,
+  calls fcn.00061fb8). fcn.00061fb8 checks image magic
+  0x58881688 then fcn.00034d08 (partition reader).
+  Decompressor likely inside 60cc0's handlers or
+  47dd8's callees (67040/61388/5e998).
+- No AES S-box in LK; SHA256 K table at 0x9638c,
+  CRC32 poly at 0x899fc (verify-only crypto?).
+  LK xref methods exhausted: pool/GOT/movw/ADR/
+  anchor patterns all zero even for must-ref strings.
+
+## Update (Dec 13, session 22): LK crypto cluster + decompressor hunt
+
+- fcn.00059474 = lazy singleton getter for storage
+  descriptor (init cb +0xc, read [desc+0x10], alt
+  [desc+0x14], ops [desc+8]); 29 callsites (generic
+  block-device layer, not modem-specific).
+- fcn.000480ac walker: sub-image hdrs (magic
+  0x58881688) -> fcn.00047c7c -> fcn.0004d14c ->
+  dispatchers 594b8/59520 (storage read). Alternate
+  path via flag bit0 -> fcn.00047dd8 -> crypto
+  cluster 0x60xxx: orchestrator fcn.00061388 (init
+  60bc4/60a38/60aa4, getkey 60af8, process 60cc0,
+  final 60ad0, cleanup 5fb70).
+- fcn.00060cc0 = state machine (states 0/1/2, indirect
+  handlers via [r5+r4] table, calls fcn.00061fb8
+  image-magic checker 0x58881688). State-1 handler
+  (0x60e1a) is a NUL-terminated string copy (max 0x1f)
+  - suggests 60cc0 is a stream/record reader, not
+  raw LZ77. No AES S-box in LK; SHA256 K-table at
+  0x9638c, CRC32 poly at 0x899fc (verify helpers).
+- md1rom segment data (~0x860): no zlib/gzip/raw-
+  inflate/LZ4 stream found at any offset 0x840-0x900
+  (tolerant partial-output trials). Format remains
+  unidentified - likely MTK proprietary LZ77 in
+  60cc0 handlers or 47dd8 callees (67040/61388/5e998).
+
+## Update (Dec 13, session 23): AT diff vs stock complete
+
+- Full muxd4 TE->MD diff vs driver: DLCI59/61/1/2/6/
+  10/27/54/55/56/57/58/60 missing-base = none except
+  DLCI61 ECAINFO?/ELTEBWINFO (info queries). DLCI5
+  missing EWIFI*/CGLA/ECLCK (SIM-toolkit/WiFi threads).
+- Live stock DLCI59 probe: ESBP=7 SBP_T_PLUS_W ->
+  +ESBP: 1 OK; GEMINI -> +ESBP: 0 OK; EPSB? ->
+  +EPSB: 1023 - byte-identical to ours. ESBP? ->
+  +ESBP: 0,234,"<blob>","<blob>".
+- LK dispatchers: fcn.00059474 = lazy singleton
+  (storage desc init-flag +0, arg +4, ops +8, initcb
+  +0xc, read fn +0x10, alt +0x14). fcn.00047dd8 ->
+  crypto cluster 0x60xxx (61388 orchestrator;
+  60cc0 state machine states 0/1/2 with handler
+  table via [r5+r4]; state1 = string copy max 0x1f).
+  No AES S-box in LK; SHA256 K at 0x9638c, CRC32
+  poly at 0x899fc. Decompressor still unidentified
+  inside 60cc0 handlers / 47dd8 callees.
+
+## Update (Dec 13, session 24): LK decompressor still behind dispatch
+
+- fcn.00059474 = lazy singleton getter (storage desc:
+  init flag +0, arg +4, ops +8, initcb +0xc, read
+  [desc+0x10], alt [desc+0x14]); 29 callers (generic
+  block layer). fcn.00047dd8 -> crypto cluster
+  0x60xxx: 61388 orchestrator -> 60cc0 state machine
+  (states 0/1/2, indirect handlers [r5+r4], calls
+  61fb8 magic checker, 60890, 34ba8). State-1 handler
+  = string copy (max 0x1f); 60e82 region = dispatch/
+  lookup, not LZ77 core. Decompressor candidates
+  shrink to 60890/34ba8/60cc0-handlers - still not
+  identified; segments may be key-encrypted (LK:
+  "fail to set md1rom default key hash"), which
+  would block host-side decompression entirely.
+
+## Update (Dec 13, session 25): cluster utilities identified
+
+- fcn.00060890 = segment-load wrapper (memcpy via
+  fcn.00034ae4, globals set, fcn.0005f7ac loop,
+  tail b.w 0x606bc). Neighbors are libc utilities:
+  608e0 memcpy, 608fc strlen, 60914 memcmp,
+  34ba8 memcmp. fcn.0005f7ac = small init/loop
+  wrapper calling fcn.0005f6d4. fcn.0005f808
+  (next door, stream-arg shaped) is the next
+  decompressor candidate to inspect.
+- fcn.00060cc0 state machine: state1 (0x60e1a) =
+  NUL-terminated string copy max 0x1f; 0x60e82 region
+  = dispatch/lookup (calls 60890, 34d08 printf,
+  34ba8 memcmp). Not raw LZ77 core.
+- md1rom segment data: no zlib/gzip/raw-inflate/LZ4
+  stream at segment start (tolerant trials).
+
+## Update (Dec 13, session 26): LK cluster = driver framework
+
+- fcn.00060890 wrapper -> fcn.0005f7ac loop ->
+  fcn.0005f6d4. Cluster utilities identified:
+  608e0 memcpy, 608fc strlen, 60914/34ba8 memcmp.
+- fcn.0005f808: dispatch calls fcn.0005f4a4(6),
+  fcn.0005f3a0(2), fcn.0005f330 - driver-framework
+  style (type-numbered ops), not decompressor core.
+- fcn.0005e998 = registry lookup (walk list,
+  compare [entry]==arg). fcn.00067040 = framework
+  init (zeroes + globals). Decompressor narrowed to
+  {5f330, 5f6d4, 67040 internals, 60cc0 handlers}.
+- md1rom: no zlib/gzip/raw-inflate/LZ4 stream at
+  segment start (tolerant trials negative).
+
+## Update (Dec 13, session 27): fcn.0005f330 = record reader
+
+- fcn.00060890 wrapper; neighbors 608e0 memcpy,
+  608fc strlen, 60914/34ba8 memcmp (LK libc).
+- fcn.0005f330: record reader. Byte [arg1+1] is
+  flag/len: bit7=0 short literal (len=byte), bit7=1
+  long-form: low7 = #ext-length bytes, BE extended
+  length into r4 (loop orr r4,r5,r4<<8). Payload
+  copied via memcpy (608e0), length via [arg3].
+  Zero-byte/signed-byte checks skip padding/empty.
+  Matches (back-refs) not handled here - caller or
+  [sb+0x1c] callback in 48658 must do history copy.
+- fcn.0005f6d4: dispatcher calls (ops 1,5,3,0x30,2
+  into fcn.0005f3a0) - driver-framework style.
+- fcn.0005f7ac: small init/loop wrapper (5f6d4).
+  Decompressor candidates now: 5f330's caller loop
+  (480ac/48658) + [sb+0x1c] callback registration.
+
+## Update (Dec 13, session 28): record stream format identified
+
+- fcn.0005f330 = record reader over a buffer:
+  [type@+0][flag@+1][extlen BE][payload]. flag<0x80:
+  len=flag (short); flag>=0x80: low7 = #len-bytes,
+  BE extended length. Payload via memcpy (608e0),
+  length out via [arg3]. Zero/signed-byte checks
+  skip padding/empty payloads.
+- fcn.0005f3a0 = streaming variant: reads next
+  record from stream state, checks [type]==expected
+  op (else err 0x700f/0x7010), same DER length
+  decoding (0x5f452 path), returns payload ptr/len.
+- md1rom segment data at +0x860 does NOT parse as
+  this record stream in plaintext (walk fails at
+  record 2; scan of 0x800-0x2000 finds no start with
+  >=8 sane records) -> decrypt/decompress stage
+  precedes record layer. fcn.00060cc0 (state machine,
+  handlers via [r5+r4]) + crypto cluster 0x60xxx
+  (61388 orchestrator) remain the prime suspects.
+
+## Update (Dec 13, session 29): SMC key words extracted; AES trials negative
+
+- fcn.00067040 stores 8 constant words into a context,
+  prints "[Sec] We are going to enter ATF for smc call
+  lte", then passes words[0..2]/[3..5]/[6..7] via
+  fcn.0002e2c4 SMC calls (r0=0/1/2): 2ff3d79f,
+  4c251dbf, b997834a, d7f62757, af7f844d, 3ba3adf3,
+  3f2ebb52, 3d5eabc1. This is the "md1rom default key
+  hash" programming (verify/decrypt key in ATF).
+- Host trials: AES-256/128 (ECB/CBC/CTR), ChaCha20,
+  LE/BE key words, IVs zero/header-derived, segment
+  offsets 0x830/0x860/0x87f/0x880/0x8a0 - all random
+  output (score ~0.37 = chance). Words are most
+  likely a key *hash* whose decryption key is derived
+  inside ATF with a device secret - host-side
+  decompression/decryption likely impossible.
+- fcn.0005f330 record format: [type][flag/len][BE ext
+  len][payload]; fcn.0005f3a0 streaming variant.
+  Segment data does not parse as records in plaintext.
+
+## Update (Dec 13, session 30): stock BOOTUP audit; md_attr_node exists
+
+- Re-captured stock /proc/ccci_dump BOOTUP (cold boot +
+  MD reset): AP runtime data dump is byte-identical to
+  ours except CLIB_TIME tz (stock feature[2]=0, we had
+  -60; fixed to 0). sbp=0,wmid[57], get_booting_start_id
+  0xf0000, all feature lens/support match (total 0x310).
+- CORRECTION: md_attr_node DOES exist in stock DT
+  (/proc/device-tree/md_attr_node): mediatek,
+  md_drdi_rf_set_idx=9, mediatek,md_product_name_model_id
+  =0x0f0f0f0f. Earlier "absent" conclusion was wrong.
+  Vendor INIT log: "get_md_dtsi_val 1, mediatek,
+  md_drdi_rf_set_idx -- 0x9", no "No node" line.
+- Added md_attr_node to board DTS. On-device verify:
+  DTSI_QUERY drdi ret=0 val=9, model_id ret=0
+  val=0x0f0f0f0f. EFUN=1 still CME 65535, CEREG 0,3,
+  EE camp+18s unchanged -> DRDI is not the EFUN gate,
+  but the reply is now stock-faithful.
+- Stock RPC EINT answers match ours (src_pin 1/2,
+  interrupts 0/1, dedicated 0, debounce 10, sockettype
+  0); SIM3/4 nodes absent on stock too.
+
+## Update (Dec 13, session 31): stock RPC ops enumerated; ccci_log empty
+
+- Answer (mainline ccci_log): our driver has NO
+  /proc/ccci_log - only sysfs WO attrs (boot/at/dhl)
+  plus dev_info to dmesg (which already logs every
+  ring1 RPC op, EINT_ATTR, DTSI_QUERY, GPIO_ADC and
+  AT TX/RX; dmesg via adbd is our equivalent).
+- Stock-side: /proc/ccci_log yielded 0 bytes in a 12s
+  post-reset window - its ring (ccci_log_write in
+  ccci_private_log.c) has no callers in this vendor
+  tree. Useful stock logs: /proc/ccci_dump rings +
+  dmesg at debug level 3 (CRITICAL_UART: NORMAL+
+  ERROR only, no FS flood wrap).
+- Stock MD-reset RPC enumeration (level-3 dmesg +
+  BOOTUP ring): 0x4005 EINT_ATTR (values identical
+  to ours), 0x400E DTSI x2 (model_id=0x0f0f0f0f,
+  drdi=9), 0x400D LHIF_MAPPING x2 ("remap port
+  ccmni0/ccmni1 Tx to cldma0" at ccmni open).
+  NO 0x4001/2/3 NUM, 0x4004 EMI_CLK, 0x4006/7
+  GPIO/ADC_VAL, 0x4008 RF_CLK_BUF, 0x400A USIM2NFC,
+  0x400B DSP_EMI queries on stock; 0x4009 GPIO_ADC
+  also absent this reset (query is boot-dependent).
+- Our session sees the same 4005/400E set; 400D is
+  never sent because PDN never activates (consequence,
+  not cause). Missing RPC ops are NOT the EFUN gate.
+  Remaining below-AT diffs must be in FS-served file
+  contents or MD-visible smem/CCIF state, not RPC.
+
+## Update (Dec 13, session 32): FS wire audit clean; IMSM capture inconclusive
+
+- Parsed stock ccci_fsd traces (fsd5: 2434 req/reply
+  pairs, strict sequential pairing): every op matches
+  our handler semantics - 0x1001 handle (slot 1 reuse,
+  always succeeds in window), 0x1002 seek (whence 0/1,
+  reply=newpos), 0x1003 read pn3 [0,bytes,data],
+  0x1004 write pn2 [0,written], 0x1005 close [0],
+  0x1009 pn2 [0,size], 0x100e 84B blob (512@48,
+  spc@52, free@56, 512@64 - ours statfs-derived
+  matches), 0x1010 (16 dir / -9 file), 0x101c pn1[0]
+  (our default), 0x1022 pn4 [echo8,total,returned=
+  data_len,data] with returned=min(cap,total-off)
+  - identical to ours (cap is blob budget, data==
+  returned, NOT returned+16). Backing map is strict
+  per-drive (nvdata/md, protect_f/md, protect_s/md;
+  md_cmn never touched); ours tries own drive first.
+  FS contents/semantics ruled out as EFUN gate.
+- Smem clearing: vendor zeroes all but SMF_NCLR_FIRST
+  (CCB_CTRL, AUDIO) on first boot; we zero all then
+  re-init CCB ctrl - benign. IPC time: vendor only
+  via userspace UPDATE_TIME ioctl; ours sends at HS2
+  with tz=-60 - stock-frozen EFUN worked without RIL,
+  so not the gate.
+- IMSM: stock volte_imsm (pid of volte_imsm_93, fd7
+  /dev/ccci_imsm) + volte_imcb (/dev/ccci_imsc)
+  strace -f during MD reset: reads on both fds stayed
+  pending the whole 55s window (no IMSM traffic on
+  reset; our cold-boot MD sends ch169/171 at HS2).
+  Next: log ch169/171 packet contents in our session
+  to see if MD expects an IMSM reply.
+
+## Update (Dec 13, session 33): IMSM contents logged; SET_EFUN ruled out
+
+- Driver now hex-dumps non-RPC ring1 packets (first
+  32). ch171 (IMSEM_DL) at HS2: payload string tail
+  "wostatusget=..." (14B). ch169 (IMSM_RX): repeating
+  A(40B)/B(24-32B) pairs with seq in chan high bits,
+  payload words 0x10002454|len|0x016a0303... and
+  0x00080002... - periodic IMS registration attempts
+  from MD, continuing past camp. No EFUN-shaped
+  handshake; IMSM peer absence unlikely to gate EFUN
+  (instant local CME reject, not a timeout).
+- CCCI_IOC_SET_EFUN (vendor fsm_ioctl.c:564) ->
+  ccci_md_soft_start/stop = clk_buf flightmode only,
+  no MD packet. Ruled out.
+- Remaining below-AT candidates: SCP core start
+  (LK load_scp stages image in both chains; only
+  stock kernel starts SCP - CCISM_SHM_INIT_DONE waits
+  RBREADY on stock), CCIF flow-control resume msgs
+  (vendor C2K_FLOW_CTRL_MSG; we never send), EMI MPU
+  region30 programming (we set; vendor kernel does
+  not - LK/ATF domain).
+
+## Update (Dec 13, session 34): peek cmd; SCP in reset; EMI MPU is ATF's
+
+- initramfs: added generic "peek <phys> [n]" command
+  (via /dev/mem phys_map) + /bin/peek symlink.
+- SCP state in mainline boot: cfg reg 0x105c0000 = 0
+  (core in reset). LK load_scp stages the image in
+  both chains, but only the vendor kernel SCP driver
+  (reset_scp: copy staging->SRAM, write 1 to release)
+  starts it. MD has SCPCCISMCORE queues (MD<->SCP),
+  likely audio/sensor - deprioritized for EFUN but
+  SCP-not-running is a confirmed session diff.
+- EMI MPU: probe at boot_store shows regions already
+  ATF-programmed (region30: 0x4e000000-0x5dff0000,
+  apc0=0xba8b60). Our ccci_emim_set(30, 0x8e000000..)
+  SMCs return -4 (no effect) - ATF values intact in
+  both chains. Not the gate; our set is dead code.
+
+## Update (Dec 13, session 35): EFUN tail aligned to muxd4; still refused
+
+- Byte-level AT diff vs muxd4 per-thread lists:
+  DLCI1/DLCI55/DLCI61 commands+params identical to
+  driver. DLCI59 stock tail (muxd4 thread 5380):
+  EFUN=0, ESLOTSINFO=1, EFUN=0,2 (once), ERAT=6,4,
+  EFUN=1, EFUN=3. Driver had extra EFUN=2,2 and a
+  second EFUN=0,2 (from a partial rild.trace window).
+  Removed both. On-device: EFUN still CME 65535,
+  EFUN? = 0, CEREG 0,3, EE unchanged. Not the poison.
+- Next: dump decompressed MD RAM live via /dev/mem
+  (LK/ATF decompress at boot; RAM holds plain code)
+  and xref SPS "[sps] receive efun req" string VA in
+  the dump to locate the EFUN handler logic.
+
+## Update (Dec 13, session 36): MD RAM dumped live; segment layout TBD
+
+- init: "mdramdump" command dumps MD RAM
+  0x8e000000+0x7e00000 (126MB) to /tmp/mdram.bin.
+  Captured after HS2: /tmp/opencode/mdram_full.bin.
+- Dump[0..0x1590000] is byte-identical to md1img
+  file (shift -0x200): the staging copy. SPS strings
+  single copy at staging VA (fileoff+0x8ffffe00,
+  e.g. "receive efun req" VA 0x913861ac) with a plain
+  pointer table in the file at dump 0x24326c.
+- Beyond 0x1590000 the dump differs (decompressed
+  segments / other sub-images loaded). movw-density
+  spikes (likely code): 0x1200000, 0x5800000,
+  0x2000000, 0x1b00000, 0x5100000. BUT movw/movt+pc
+  GOT-idiom scan (10410 triples) finds no entries
+  pointing at SPS string VAs and no dominant
+  VA-offset delta: segment VA layout in dump is not
+  0x90000000+off uniformly, or idiom is different.
+  Capstone sweep from arbitrary offsets produces
+  mirage code - validate by branch-target scoring.
+- Rizin aaa on a 10MB slice timed out (>850s, no
+  output): use small slices / capstone scoring.
+  Next: validate real code starts in dense chunks,
+  derive per-segment VA from MMM segment headers,
+  then xref SPS table base from code.
+
+## Update (Dec 13, session 37): ccci_log status; RAM code chunks validated
+
+- Q: /proc/ccci_log on mainline? NO (verified live:
+  no /proc/ccci_log, /proc/ccci_dump, or debugfs
+  ccci; driver has only sysfs WO boot/at/dhl). The
+  functional equivalent today is the printk ring:
+  driver dev_info (incl. ring1 hex dumps) read back
+  via "adb exec-out dmesg". Vendor /proc/ccci_log
+  itself yielded 0 bytes on stock (no writers), so
+  nothing is lost vs stock. A dedicated debugfs
+  ring could be added if printk wrap becomes an issue.
+- RAM dump code validation (capstone push-prologue
+  sweep + branch scoring): chunk 0x58c0000-0x58e0000
+  has many long clean functions (up to 117 insns to
+  pop, all branch targets in-dump) = real decompressed
+  code. 0x1a00000 chunk decodes as popeq (suspect).
+  MMM FILE_INFO has no plain load VAs; segment
+  headers are in the encrypted region. Runtime
+  segment table may be at dump 0x1590000 (repeating
+  0x00200000 pattern). SPS strings are referenced by
+  index via the staging pointer table (no direct
+  VA xrefs from code found), so string-xref hunt
+  needs the segment VA layout first.
+- Next: parse runtime segment table at dump
+  0x1590000 for per-segment VA/size, map code chunk
+  VAs, then find D2AM module code (near SPS table
+  references via GOT) and the EFUN gate condition.
+  Alternative: dump stock MD RAM for BSS/D2AM-context
+  diff vs ours.
+
+## Update (Dec 13, session 38): equipment inventory; stock /dev/mem absent
+
+- Host: adb/fastboot, rizin 0.9.1, capstone5 +
+  python3/numpy, openssl, in-tree aarch64 cross gcc,
+  network for tool downloads. Device: LK fastboot,
+  U-Boot fastboot (gkiw-pet/boot), stock adb+su,
+  stock strace, mdreset, ptrace watcher (in /tmp),
+  mainline adbd exec-out, init cmds peek/mdramdump/
+  mdpower/dmesg, ttyACM passive capture. Artifacts:
+  md1img.bin, lk.bin, vendor kernel tree, stock
+  traces (muxd/rild/fsd/mdinit), pulled stock
+  binaries (mdinit, libccci_util, md_monitor).
+- Missing: mainline /proc/ccci_log (dmesg instead,
+  see session 37); JTAG/logic analyzer (not needed);
+  Ghidra (rizin covers our use).
+- Stock MD RAM dump blocked: stock kernel has no
+  /dev/mem driver (mknod c1,1 -> ENXIO on open;
+  devmem/dd unusable). Custom static dumper source
+  saved to evidence/harness/mdramdump_stock.c (works
+  on mainline-style kernels with DEVMEM). Remaining
+  trick for stock-initialized BSS: warm-reset chain
+  stock -> LK -> U-Boot -> mainline WITHOUT touching
+  MD power, then mdramdump before any mdk trigger
+  (LK staging overwrite is the risk to measure).
+
+## Update (Dec 13, session 39): stock gadget scout; warm RAM persistence works
+
+- Stock /dev,/proc,/sys scout: no /dev/mem, kmem,
+  kcore (devmem exists but /dev/mem driver absent).
+  debugfs mounted; candidates checked: memblock
+  (ranges only), regmap (only mt-soc-dl1-pcm), ion
+  heaps (fb/mm/camera - no MD carveout), mlog/dmlog
+  (meminfo logging), devinfo (segcode only).
+- /sys/kernel/ccci/mdsys1/dump store triggers logs:
+  "image" dumps only MD_IMG_DUMP_SIZE=256B of bank0;
+  "smem_ccb_data/sm_ccism" dump bank4 regions to
+  MEM_DUMP ring (visible in /proc/ccci_dump).
+  dump_max confirms NORMAL ring size 0 in this build.
+  No full-bank0 phys access gadget on stock.
+- Warm-reset persistence WORKS: stock (modem camped)
+  -> reboot bootloader -> flash U-Boot (LK fastboot)
+  -> mainline mdramdump without mdk trigger. Warm
+  dump differs from cold mainline dump over ~90MB
+  (runtime/BSS state), and warm chunks are NOT LK
+  restaged file copies (LK staging lands elsewhere /
+  MD kept running). Files: mdram_warm.bin (warm,
+  stock-initialized) vs mdram_full.bin (cold).
+  Next: structured diff to find D2AM/ps_cfg context
+  (needs segment VA layout from MMM/runtime table).
+
+## Update (Dec 13, session 40): warm EFUN test negative; audits clean
+
+- Warm-chain EFUN test (stock camped MD -> mainline
+  mdk): EFUN still CME 65535, CEREG 0,3. Gate is
+  re-derived during our boot session (or our power
+  reset re-inits it) - prior MD state does not carry.
+- Battery-info packet: vendor battery_get_bat_voltage
+  returns mV (x1000 -> uV at call sites); our 4200 ok.
+- CCIF ring sizes: ours match vendor 6293 tables
+  exactly (rx/tx/exp per queue). EMI MPU, smem
+  clearing, FS, RPC, runtime data all audited clean.
+- RAM RE: chunk 0x58c0000 has real code (many long
+  functions); staging-region "functions" are decode
+  mirages. GOT-idiom entry words are mostly 0/small;
+  segment VA layout still unsolved (no dominant
+  VA-offset delta). SPS strings referenced by index
+  via staging pointer table, not absolute VAs.
+- Remaining candidates: SCP core start (confirmed
+  not running in ours; LK stages image, vendor
+  kernel copies+releases), CCIF flow-control resume
+  msgs (we never send C2K_FLOW_CTRL_MSG), HS2-time
+  port init details. SCP start is next experiment:
+  implement in init (copy LK-staged DRAM->SRAM,
+  release reset) and A/B EFUN.
+
+## Update (Dec 13, session 41): SCP started - not the gate; TX_POWER reply
+
+- init "scpstart": reads region info at SCP SRAM+0x400
+  (LK-staged: loader 0x9f900000+0x438, dram
+  0x9f980000+0x2e4c), copies loader DRAM->SRAM,
+  restores region info, writes cfg+0=1. Verified:
+  cfg0 reads back 1 after start. EFUN still CME
+  65535, CEREG 0,3, EE unchanged -> SCP not the gate.
+- Ring0 header layout re-verified: {data[2],
+  channel:16/seq/assert, reserved} - our INIT/DONE/
+  SIM_TYPE/battery packets were already correct.
+- Added SWTP reply: MD_SW_MD1_TX_POWER_REQ (0x110,
+  SYSTEM_RX, arrives ~0.8s post-HS2) now answered
+  with MD_SW_MD1_TX_POWER (0x10E) echoing mode.
+  Verified in log ("replied TX_POWER mode=0") -
+  EFUN still refuses. Ruled out.
+- Remaining: flow-control resume msgs, HS2 port-init
+  details, RAM segment-VA RE for D2AM context diff.
+
+## Update (Dec 13, session 42): power/clock + wire audits clean
+
+- MD power-on audit vs vendor md_cd_power_on: steps
+  match (topclkgen bits 8/9 clear, PMIC VMODEM,
+  MTCMOS+bus-protect order, SRCCLKENA |=0x21, PLL
+  init, peri2md/md2peri bits 7/6). Ring buffer sizes
+  match vendor 6293 tables exactly (rx/tx/exp).
+- ESIMS query responses in our session match stock
+  (+ESIMS: 1,29 URC on DLCI2, 0,1 on DLCI7, +ESIMS: 1
+  on DLCI59 after ESIMS=1). muxd establishment wire
+  verified: AT prelude as separate writes, SABM 2-way
+  split, UIH 3-way split (hdr|payload|FCS+F9), no
+  DLCI0 UIH/MSC frames. Ours mimics all.
+- TCB pointer search: D2AM string VAs appear only in
+  staging pointer tables (identical warm/cold); no
+  absolute refs in decompressed region (index-based
+  logging). Segment VA layout still the blocker for
+  direct D2AM context RE; runtime table at dump
+  0x1590000 is 16x 0x200000 then zeros (not decoded).
+- Next: stock-isolation test replacing muxd with our
+  own minimal mux tool on stock kernel (validates
+  wire equivalence end-to-end), or segment-table
+  parse from LK walker disasm (fcn.00048658 fields).
+
+## Update (Dec 13, session 43): muxprobe proves AT wire correct on stock
+
+- Built /tmp/opencode/muxprobe.c (static ARM64 tool):
+  replaces gsm0710muxd on stock (ctl.stop vendor.
+  gsm0710muxd + vendor.ril-daemon-mtk, mdreset, drv
+  ttyC0 raw: AT prelude, SABM stock order, DLCI1,
+  DLCI59 gated head, DLCI61 SIM cycle, EFUN tail).
+- Result on STOCK kernel: EFUN=0 OK, EFUN=0,2 OK,
+  ERAT OK, EFUN=1 OK (+EFUN: 1), EFUN=3 OK (+EFUN: 3),
+  CEREG 0,2 then attach URCs (+EPDN, +EIAREG ME
+  ATTACH). Our exact AT wire/session is VALID.
+  => EFUN gate is purely kernel-session state in
+  our driver (HS1/HS2/FS/RPC/CCIF), not AT traffic.
+- Tool bug found+fixed along the way: GSM FCS covers
+  header only (mainline driver already correct).
+- CLIB time ILM: vendor sets ccci_header.reserved =
+  unity ID (7 for MD_MOD_CCCIIPC), we sent 0. Fixed.
+  Testing whether MD drops our time ILM otherwise.
+
+## Update (Dec 13, session 44): time unity-id + cacheable clear ruled out
+
+- CLIB time ILM reserved fixed to unity ID 7
+  (vendor port_ipc sets reserved=extq_id): EFUN
+  still CME 65535. Cacheable bank4 region
+  (0x7c000000, 22MB) now memset at boot like vendor
+  clear_smem_region: EFUN still refuses.
+- EE LR site (0x904fcda8) does not decode as clean
+  Thumb at dump_off 0x4fcda8 under base 0x90000000:
+  staging code at that offset is not plain, or the
+  VA base for that segment differs. Segment VA
+  layout remains the blocker for code RE.
+- muxprobe (session 43) shifted the search entirely
+  below AT. Unaudited kernel-session items left:
+  CCIF IRQ ack handling (we poll, never clear
+  RCHNUM), seq_num in AP->MD packet headers (we
+  send 0, vendor increments), PCCIF (CCIF1) setup,
+  HS2 INIT ack absence (no 0x11A seen from MD).

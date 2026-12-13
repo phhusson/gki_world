@@ -16,7 +16,8 @@ reduces it to a development image that reaches userspace over USB:
 The board tree describes only CPU/memory, the S-Boot framebuffer, the USB
 DWC3/PHY pair, the serial console, pstore/ramoops and the reserved regions.
 Panel and modem are still left to later work; touch, the PMICs, the sensor hub,
-the vibrator, the embedded UFS storage, audio capture and Bluetooth are now up.
+the vibrator, the embedded UFS storage, audio capture, the side keys
+(volume/Bixby/power on `gpio-keys`) and Bluetooth are now up.
 
 ## Boot arguments
 
@@ -481,11 +482,9 @@ Until the fbcon lockup below is fixed, boot with
 `drm_kms_helper.fbdev_emulation=0` so `exynosdrm` registers without the
 fbdev client taking over the console.
 
-Useful bring-up knobs: `panel...minimal_init=1` stops after sleep-out and
-TE-on; `panel...keep_panel=1` leaves the panel exactly as S-Boot left it;
+Useful bring-up knobs: `panel...keep_panel=1` leaves the DDIC exactly as
+S-Boot left it (the working configuration, below);
 `sw_trig=1` makes the DECON use its software trigger instead of TE;
-`keep_dsim=1` leaves the DSI host untouched, but it currently hangs the
-first modeset and is not usable yet;
 `/sys/kernel/debug/decon_regs` dumps the DECON, IDMA, DSIM connection and a
 live TE count, `/sys/kernel/debug/dsim_regs` dumps the DSIM, and
 `/sys/kernel/debug/decon_timer`, `decon_kick` and `dsim_underrun` are
@@ -504,8 +503,10 @@ not a reliable TE indicator here.  The stock base DT (`dtb` partition)
 confirms the pin: `decon_f_te_on` is `gpd0-0` function 0xf with the EINT
 register at `0x10830a14`.
 
-Loading `samsung-dsim.ko keep_dsim=1`, the D-PHY and the panel driver with
-`keep_panel=1` leaves the live scanout and the TE counter untouched.
+Loading `samsung-dsim.ko` (which fully reinitializes the DSI host and
+D-PHY; that part is proven good), the D-PHY and the panel driver with
+`keep_panel=1` leaves the live scanout and the TE counter untouched: only
+the DDIC's internal state is kept from S-Boot.
 
 The registration wedge that used to follow was not in the probes or in
 fbdev setup at all: it was `pd_dpu` being powered off underneath the
@@ -535,26 +536,39 @@ physical pages explicitly.  The DSIM config written by
 `samsung_dsim_init_link()` now also matches S-Boot's measured
 `0x04807cff` (bits 26/23/7) on the 9820.
 
-With those in place, a DECON-only takeover works: load with
-`keep_dsim=1`/`keep_panel=1`/`keep_decon=1`, flip `keep_decon` to 0
-via sysfs, and modeset from userspace (the test helper used a raw
-`SETCRTC` on card1).  The HW trigger EN bit self-clears when a
-frame starts, so `decon_irq()` now re-arms it on frame-done;
-without that exactly one (partial) frame was sent.  With the
-re-arm, TE keeps moving after the takeover and the test pattern
-displays full-screen.  Booting with fbdev emulation on and loading
-the same way (no `keep_decon`) also works end to end: the fbdev
-initial modeset performs the DECON takeover and the kernel console
-comes up on the exynos fb.  A fully reinitialized DSIM/panel (no
-`keep_*` at all) still stays blank: after the panel reset+init
-sequence TE never resumes, so the init writes (TEON/display-on)
-apparently do not take effect as sent.  Sending the init commands
-in LP mode and lengthening the reset pulse also did not revive
-it (DCS reads time out in both modes; the PHY PLL registers after
-our init differ from S-Boot's in con3/4/6/7/8 despite identical
-con0/con1).  Note the `gkiw_log` marker
-window is overwritten by the bootloader log on reset; use pstore
-for post-mortem logs.
+With those in place, the takeover works with the DSIM and D-PHY fully
+reinitialized by our drivers and only the DDIC left in S-Boot state:
+load with `keep_panel=1` (and `keep_decon=1` if the takeover should wait),
+flip `keep_decon` to 0 via sysfs, and modeset from userspace (the test
+helper used a raw `SETCRTC` on card1).  The HW trigger EN bit self-clears
+when a frame starts, so `decon_irq()` now re-arms it on frame-done;
+without that exactly one (partial) frame was sent.  With the re-arm, TE
+keeps moving after the takeover and the test pattern displays
+full-screen.  Booting with fbdev emulation on and loading the same way
+(no `keep_decon`) also works end to end: the fbdev initial modeset
+performs the DECON takeover and the kernel console comes up on the
+exynos fb.  Two DSIM-side fixes were needed for that: display-on is sent
+at the end of panel `prepare()` rather than in `enable()` (once DECON
+scans, SFR writes starve on the busy header FIFO and were silently
+dropped), and the sender now waits for the header FIFO *before* pushing
+payload and retries until the header is accepted, instead of orphaning
+payload bytes in the FIFO on timeout.
+
+A fully reinitialized DDIC (reset pulse + vendor init sequence) still
+does not display: TE resumes and frames scan, but the picture is noise,
+and with the set-bl gamma block applied it saturates white.  Bisected
+extensively: reset timing, rail cycling, SWRESET, FFC (dynamic/static/
+none/early), DSU window with and without partial mode, and every set-bl
+sub-block (gamma/AOR/ELVSS/ACL/IRC/POC) individually.  The vendor partial
+(`0xc4`) + DSU writes tile full frames 5x (a 456-line window the vendor
+DECON fills with partial transfers; ours sends full frames), the static
+gamma packet is a placeholder the vendor overwrites at runtime from its
+dimming tables (applying it whites out; a nominal computed row behaves
+the same), and after a bare reset even minimal writes leave garbled
+frames where the same writes over S-Boot state are harmless.  DCS reads
+still time out everywhere, which blocks comparing DDIC register state
+directly.  Note the `gkiw_log` marker window is overwritten by the
+bootloader log on reset; use pstore for post-mortem logs.
 
 The stock partitions were pulled from the phone to settle the wiring question:
 the stock base DT (`dtb` partition) has `decon_f_te_on` on `gpd0-0`
@@ -567,11 +581,11 @@ DDIC can be told to output TE.  Copies are kept in `.bootloader/`
 
 The working display is S-Boot's `simple-framebuffer` via simpledrm, now with
 the S6E3FA7 panel and the S2DOS05 rails described and registered.  The
-DECON-only takeover above displays Linux-rendered frames full-screen
-(test pattern, and the fbdev console with emulation on) with the
-DSIM/panel left in S-Boot state; making the fully reinitialized
-DSIM/panel path work (init writes taking effect after reset) is the
-remaining display item.
+takeover above displays Linux-rendered frames full-screen (test pattern,
+and the fbdev console with emulation on) with the DSIM/D-PHY fully
+reinitialized by our drivers and only the DDIC left in S-Boot state;
+making the DDIC survive its own reset+init (frames landing cleanly
+afterwards) is the remaining display item.
 
 ## USB ACM shell and watchdog leash
 
