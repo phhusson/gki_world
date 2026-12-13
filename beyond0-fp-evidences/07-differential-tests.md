@@ -78,6 +78,30 @@ verified working by user) with our static IW client:
   not by FP/SPI evidence. Stock FP unlock works (sensor
   alive — dead-sensor hypothesis eliminated by user test).
 
+## GSI live-stock session (vendor kernel + Android, su available)
+
+- Fingerprint unlock works (user-verified) → sensor alive,
+  dead-hardware branch closed.
+- /proc/interrupts: GIC 414/416/446/458 registered to
+  spi-s3c64xx, all counts 0 even after successful unlock →
+  stock transfers are PIO-polled (see 02 §GIC).
+- Cmdline: no clk_ignore_unused/earlycon (console=ram);
+  kernel 4.14.113 (2020-12-29). No clk_summary debugfs;
+  vclk debugfs exists: USI00 sclk rate 50 MHz (set by NWd
+  etspi clk_set_rate), USI01 100 MHz.
+- strace of fingerprint HAL service (pid 5926) during unlock:
+  82× ioctl(fd7=esfp0, SPI_IOC_MESSAGE)=0 — but in secure
+  builds every etspi_io_* transfer function early-returns 0
+  without touching HW (et5xx-spi_data_transfer.c), so those
+  are no-op successes; real transfers are TA-internal via
+  dev://spi→blowfish exactly as in our flow. TA open sequence
+  uses plain FINGER UUID (…474552) file from /vendor/tee.
+  IW sequence: SYSCONF(124) → MEM_REGISTER(120)→id9 →
+  SET_SHMEM_RIGHTS → PREPARE(93B) → release(121) →
+  MEM_REGISTER→id9 → rights → invokes. (Our raw-IW client
+  on stock gets rights-rejected for the invoke buffer:
+  SK registry is populated via kernel-side register path.)
+
 ## Clock-gating experiment (see 01 for wedge)
 
 Raw-clear USI00 gates → invoke wedges system (watchdog).

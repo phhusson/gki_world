@@ -9,7 +9,11 @@
 - Mux `0x0180 = 0x10` (sel=1 @bit4 → 200 MHz parent), divider
   `0x1804 = 0` (/1 = 200 MHz). Kernel reports ipclk 200 MHz,
   pclk 66.6 MHz. Vendor contract sets 50 MHz (`speed*4`);
-  forcing div=3 tested — no change. Raw CMU_TOP (0x1a240000):
+  forcing div=3 tested — no change. Stock-side confirmation
+  (GSI vclk debugfs): VCLK_DIV_CLK_PERIC0_USI00_USI rate =
+  50000000 (ours 200 MHz), USI01 = 100000000; IP (gate) vclks
+  report rate 0 in stock too (HWACG, meaningless there).
+  Raw CMU_TOP (0x1a240000):
   muxIP=1 divIP=1 gatIP=0x300000, muxBUS=1 divBUS=5
   gatBUS=0x300000 — upstream enabled and shared with working
   USI01 (mux 0x01a0 also sel=1). OSCCLK mux-bypass also fails
