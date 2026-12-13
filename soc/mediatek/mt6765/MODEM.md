@@ -1936,3 +1936,21 @@ instead of wedging in-kernel on a non-draining host.
   convention + scan for efun index immediate,
   (b) segment layout from LK 47078 fields, then
   D2AM module code identification by structure.
+
+## Update (Dec 13, session 56): string table is rodata; refs are index-based
+
+- The VA sequence at dump 0x243290 is a plain rodata
+  pointer table (SPS strings in order); surrounding
+  staging bytes are compressed code (decode mirages
+  when swept). No u32 anywhere in dump contains the
+  table VA (0x90243290/2a0) or string VAs outside
+  the table itself: log calls pass indexes, resolved
+  by the log formatter task via this table.
+- Finding the EFUN handler by xref is blocked on
+  the log-call convention (index immediates) and
+  segment VA layout. Both need the LK segment
+  descriptor mapping (47078 fields) - multi-hour RE.
+- Status: kernel-session audit exhaustive at AP->MD
+  interface; gate remains unidentified in MD-internal
+  state set during boot from AP inputs we already
+  match byte-for-byte at every audited layer.
