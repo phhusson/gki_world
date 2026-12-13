@@ -932,3 +932,20 @@ instead of wedging in-kernel on a non-draining host.
   RIL frozen after MD reset) accepts EFUN 0->1->3.
   Remaining diff is below AT layer (kernel HS2/port state
   or runtime data), not AT traffic or SABM packetization.
+
+## Update (Dec 13, session 7): HS1 reply masks were a red herring
+
+- Vendor HS1 AP reply (modem_sys1.c config_ap_runtime_data_v2_1)
+  leaves feature_set all zero except feature_set[1]:
+  support_mask=0, version=1 (MPU-size flag).  The
+  config_ap_side_feature MUST masks feed runtime-list
+  resolution in the kernel, NOT the HS1 reply.  Setting
+  MUST masks in the reply asserts modem ccci_hs.c:817.
+  Our original zero-mask reply was already stock-identical.
+- CLIB_TIME runtime field filled with epoch+tz (was zero):
+  no effect on EFUN/registration.
+- EFUN=1 precondition still unidentified; remaining diffs
+  are below AT (HS2/port state, DBM queue entries, CCISM
+  cap packet).  Stock HS1 reply can be captured via dmesg
+  (dump_runtime_data_v2_1 prints all masks/versions when
+  CCCI bootup log is raised) on a stock session.
