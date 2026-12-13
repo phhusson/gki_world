@@ -1340,3 +1340,23 @@ instead of wedging in-kernel on a non-draining host.
 - fcn.0005f7ac: small init/loop wrapper (5f6d4).
   Decompressor candidates now: 5f330's caller loop
   (480ac/48658) + [sb+0x1c] callback registration.
+
+## Update (Dec 13, session 28): record stream format identified
+
+- fcn.0005f330 = record reader over a buffer:
+  [type@+0][flag@+1][extlen BE][payload]. flag<0x80:
+  len=flag (short); flag>=0x80: low7 = #len-bytes,
+  BE extended length. Payload via memcpy (608e0),
+  length out via [arg3]. Zero/signed-byte checks
+  skip padding/empty payloads.
+- fcn.0005f3a0 = streaming variant: reads next
+  record from stream state, checks [type]==expected
+  op (else err 0x700f/0x7010), same DER length
+  decoding (0x5f452 path), returns payload ptr/len.
+- md1rom segment data at +0x860 does NOT parse as
+  this record stream in plaintext (walk fails at
+  record 2; scan of 0x800-0x2000 finds no start with
+  >=8 sane records) -> decrypt/decompress stage
+  precedes record layer. fcn.00060cc0 (state machine,
+  handlers via [r5+r4]) + crypto cluster 0x60xxx
+  (61388 orchestrator) remain the prime suspects.
