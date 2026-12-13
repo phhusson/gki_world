@@ -1017,6 +1017,14 @@ reach USI00 MMIO/clock domain during transfers and
 fails fast on a status check with clock running.
 PL330 gating not similarly testable: its clock is
 ACPM/QCH-mediated (vendor cal-if), no MMIO gate bit.
+PIO vs DMA settled: vendor s3c64xx logic uses polling
+PIO for len <= fifo_lvl (64B), DMA only above; SK
+blowfish inherits it. Empirically, polling PL330
+channel regs (DS/CPC/SA/DA/CC/INTSTATUS) from NWd
+during cmd16 arg2 shows zero activity and all sticky
+programming regs still 0 afterwards — SK never submits
+DMA for these small transfers (cfg DMA byte is
+capability for large image transfers only).
 Samsung Pay TA (system partition, 53454d655345,
 32-bit, SPI port 2, same gtoSPI APDU stack as
 esecom): deploys/opens; invoke expects
