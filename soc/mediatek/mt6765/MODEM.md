@@ -1992,3 +1992,19 @@ instead of wedging in-kernel on a non-draining host.
 - Remaining path is the long RE: 47a60 output fields
   -> info struct -> descriptor +8/+0xc/+0x14 -> VA
   layout -> D2AM handler in dump. Multi-turn.
+
+## Update (Dec 13, session 59): assert-site hunts negative
+
+- 47a60 outputs: [r5]=strd(type,info_ptr) from
+  477b4, [r6]=second info r0; one branch hardcodes
+  {0xa0000000, 0} + {0x1000}. 479b8 builds registry
+  entry via 39d2c from those pairs.
+- Searches for EE assert site in dump: no movw
+  #8832 in decompressed region; u32 literal 8832
+  pool hits have no referencing ldr-pc found by
+  linear sweep (desync-prone). LR-based anchoring
+  failed under bases 0x90000000/AP-identity/segment.
+- Segment VA layout still the blocker. Systematic
+  route remains: map 47a60 info-struct fields ->
+  descriptor +8/+0xc/+0xc via 479b8/39d2c, or find
+  D2AM code via log-call index convention.
