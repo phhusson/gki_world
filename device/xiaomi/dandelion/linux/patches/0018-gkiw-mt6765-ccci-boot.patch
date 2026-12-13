@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..48f06b851
+index 000000000..26bbb36bb
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,5842 @@
+@@ -0,0 +1,5902 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -3289,7 +3289,7 @@ index 000000000..48f06b851
 +static void ccci_dump_packet(struct mtk_ccci *c, int q)
 +{
 +	static u8 pkt[16384];
-+	static u32 dumped_mask;
++	static u32 dumped_cnt[8];	/* session 84: enumerate rings 2/3/6/7 */
 +	u32 b = ccci_ring_base(q);
 +	u32 rxbuf = b + 32;
 +	u32 rxlen = rd(c, c->smem, b + 16);
@@ -3318,9 +3318,11 @@ index 000000000..48f06b851
 +	}
 +	ccci_rb_read(c, rxbuf, rxlen, rxr + 8, pkt, data_len);
 +	wr(c, c->smem, b + 8, (rxr + 8 + aligned + 8) % rxlen);
-+	if (dumped_mask & (1u << q))
++	if (dumped_cnt[q] >= 24) {
++		dumped_cnt[q]++;
 +		return;
-+	dumped_mask |= 1u << q;
++	}
++	dumped_cnt[q]++;
 +	dev_info(c->dev, "ring%d packet len=%u words:", q, data_len);
 +	shown = data_len < 64 ? data_len : 64;
 +	for (i = 0; i + 4 <= shown; i += 4)
@@ -3705,7 +3707,7 @@ index 000000000..48f06b851
 +					put_unaligned_le32(0xffffffffu, pkt + 0);
 +					put_unaligned_le32(0x105, pkt + 4);
 +					put_unaligned_le32(3, pkt + 8);
-+					put_unaligned_le32(4200, pkt + 12);
++					put_unaligned_le32(4400, pkt + 12);	/* stock cv=4.42V (session 84 A/B: 4200 also tested, no diff) */
 +					ccci_ring_send(c, 0, pkt, sizeof(pkt));
 +					dev_info(c->dev,
 +						 "sent battery info\n");
@@ -4950,6 +4952,62 @@ index 000000000..48f06b851
 +	}
 +}
 +
++/* Start the SCP core (vendor scp_sys_full_reset + reset_scp):
++ * LK staged region info at SCP SRAM+0x400; copy the loader
++ * DRAM image into SRAM, restore the info block, then release
++ * SCP reset via cfg+0.  Vendor starts SCP during modem boot
++ * (before HS2/CCISM_INIT); our initramfs scpstart was post-HS2.
++ */
++static void ccci_scp_start(struct mtk_ccci *c)
++{
++	void __iomem *sram = ioremap(0x10500000, 0x40000);
++	void __iomem *cfg = ioremap(0x105c0000, 0x1000);
++	u32 loader_start, loader_size, saved[16];
++	u32 i;
++
++	if (!sram || !cfg) {
++		dev_info(c->dev, "scp: ioremap failed sram=%p cfg=%p\n",
++			 sram, cfg);
++		goto out;
++	}
++	loader_start = rd(c, sram, 0x400);
++	loader_size = rd(c, sram, 0x404);
++	dev_info(c->dev, "scp: loader %#x+%#x dram %#x+%#x cfg0=%#x\n",
++		 loader_start, loader_size,
++		 rd(c, sram, 0x410), rd(c, sram, 0x414), rd(c, cfg, 0));
++	if (loader_start < 0x40000000 || !loader_size ||
++	    loader_size > 0x3f000) {
++		dev_info(c->dev, "scp: insane loader info, skip\n");
++		goto out;
++	}
++	{
++		u32 base = loader_start & ~0xfffu;
++		u32 delta = loader_start - base;
++		size_t maplen = (loader_size + delta + 0xfff) & ~0xfffull;
++		void __iomem *dram = ioremap(base, maplen);
++
++		if (!dram) {
++			dev_info(c->dev, "scp: dram ioremap failed\n");
++			goto out;
++		}
++		for (i = 0; i < 16; i++)
++			saved[i] = rd(c, sram, 0x400 + i * 4);
++		for (i = 0; i < (loader_size + 3) / 4; i++)
++			wr(c, sram, i * 4, rd(c, dram, delta + i * 4));
++		for (i = 0; i < 16; i++)
++			wr(c, sram, 0x400 + i * 4, saved[i]);
++		iounmap(dram);
++	}
++	wr(c, cfg, 0, 1);
++	dev_info(c->dev, "scp: released cfg0=%#x sleep=%#x\n",
++		 rd(c, cfg, 0), rd(c, cfg, 0x114));
++out:
++	if (sram)
++		iounmap(sram);
++	if (cfg)
++		iounmap(cfg);
++}
++
 +static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
 +			  const char *buf, size_t count)
 +{
@@ -5030,6 +5088,8 @@ index 000000000..48f06b851
 +		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x1f4),
 +		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x1f8),
 +		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x1fc));
++	/* Start SCP before releasing the MD (vendor order). */
++	ccci_scp_start(c);
 +	dev_info(dev, "MD alive: PWR=%#x PLL=%#x marker=%#x\n",
 +		 rd(c, c->spm, SPM_PWR_STATUS), rd(c, c->mdpll, 0),
 +		 rd(c, c->mdpll, 0xf00));

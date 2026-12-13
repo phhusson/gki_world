@@ -2376,3 +2376,33 @@ instead of wedging in-kernel on a non-draining host.
   (withhold), in-driver pre-HS2 SCP start (our SCP test
   was post-boot only), STATUS_TX poller check, live
   battery voltage.
+
+## Update (Dec 13, session 83): CCISM withhold + pre-HS2 SCP both negative
+
+- Withheld CCISM_SHM_INIT/DONE entirely for one boot
+  (vendor sends INIT only after SCP ready; ours at HS2
+  instant): EFUN still CME 65535. INIT timing ruled out.
+- SCP start moved into driver boot_store (ccci_scp_start:
+  loader DRAM->SRAM copy from LK region info, restore
+  info, cfg+0=1) called after MD power-on, before boot
+  vector release. Verified cfg0=1 pre-HS2 this time
+  (init scpstart test was post-HS2): EFUN still refuses.
+  SCP ruled out thoroughly. Keep driver SCP start.
+
+## Update (Dec 13, session 84): battery value + ring enumeration closed
+
+- Battery info 4400mV (stock cv=4.42V) vs 4200: no EFUN
+  effect. Live pmic value would be ideal; value ruled out.
+- Rings 2/3/6/7 enumeration (first-24 dump): rings 2,3,7
+  carry ZERO packets all boot; ring6 carries exactly 2
+  one-shot MD->AP IMS notifications at HS2 (ch57
+  IMSA_DL payload 7; ch59 IMSDC_DL payload 3,0,0).
+  No dropped requests hiding here.
+- STATUS_TX poller: vendor sends only with MDLOG
+  critical user registered; no mdlogger on stock cold
+  boot -> inactive there too. CON=1 written only on
+  sysresume. Both ruled out by vendor code.
+- AP-side hypothesis space from both subagent reviews
+  is now exhausted. Remaining: MD-internal SPS/D2AM
+  state via firmware RE (LK descriptor VA layout) or
+  warm-vs-cold RAM context diff at matched stage.
