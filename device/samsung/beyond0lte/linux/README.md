@@ -915,7 +915,19 @@ phys/crypto driver), MStmst (TA_MSTDRV, GPIO-MST
 phys), Sboxdv (CryptoManager DRV), VLTKDV (VaultKeeper
 driver) — all four register in our flow too (SW log
 ~17s: TIMA/CM/VaultKeeper/MST drivers registered), so
-no missing driver TA explains FP SPI. startup.tzar vs
+no missing driver TA explains FP SPI. MST is Samsung
+Pay mag-stripe (TRACK1/2 ioctls via root mst_TA ->
+driver TA_MSTDRV GPIO bit-banging); vendor
+TEEC_OpenSession has no MST handling and is identical
+to our port. Separately, BAuth_SessionOpen selects
+between two FINGER UUIDs by session-type bitmask:
+...46494e474502 ("FINGE\x02", types 1/5/6/7/9) and
+...46494e474552 ("FINGER", types 3/8). The \x02
+variant is registered in SK (ACSD hash differs) but
+its image is in neither /vendor/tee nor the startup
+container; deploying our FINGER image under it fails
+hash check, and a size-0 PREPARE fails with "Unable
+to upload ta image". Plain FINGER deploys/opens fine. startup.tzar vs
 startup_old.tzar entry sets are identical (87 files);
 only libtzld.so hash/version differs (SK rejects the
 newer container, accepts old). Remaining stock-vs-ours
