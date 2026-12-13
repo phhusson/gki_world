@@ -255,6 +255,46 @@ Residual unreplicated bits: TEECS_SetCluster(0) never sent
 by our client; stock allocates WSM after OpenSession,
 we register before it. Neither plausibly gates SPI.
 
+## cmd1 sub-op replication on mainline (2026-12-13)
+
+New client (fpclient_cmd2/3) mirrors stock HAL exactly:
+DeviceCtrl(1) → open → SetCluster(0) → cmd1(62) → cmd12(83)
+→ NWd power toggle 0→1 (new gkiw-fpdevctrl module matching
+etspi_power_control timing) → cmd12(84) → cmd1(41/42/0).
+TCI layout from libbauthtzcommon wrappers: buf+0=buf+4=cmdID,
+subop at buf+12, out echo +0x100004, ret_op +0x100008,
+timeout word +0x100010, payload len +0x100014.
+
+Results match stock output fields for non-SPI subops
+(62/83/84: ret_op=subop, timeout=10) — session/TCI layer
+proven equivalent. prep41 (first SPI: ID read) fails:
+SK SW> "TEES_SPIWriteRead error, errno: 62" 0.9 ms after
+028301 speed-set, ret_op 8. prep42 ret8, prep0 ret9.
+prep41 alone returns ret_op 62 (TA state machine: 62 first).
+
+Ruled out at prep41 moment (each tested live, still ret8):
+fresh fppwr power; exact HAL power toggle 83→84;
+sclk divider 200→50MHz (CMU_PERIC0+0x1804=3);
+SW_CONF=SPI poke (sysreg+0x1004=2, vendor one-hot encoding);
+SetCluster(0) (IW cmd8, reply19 ok) and stock registration
+order (open→setcluster→register iobuf);
+QCH ENABLE=1 (USI00+SPDMA+QE) and MANUAL gate mode
+(CMU_PERIC0/BUSC gate regs per vendor cmucal-sfr offsets;
+QCH regs read 0x3f0002 default = CLOCK_REQ=1 EXPIRE=63);
+cmd17-first poisoning (cmd6 without cmd17, prep41 changes
+nothing); CPU boost (8 busy-loop hogs during run);
+WSM (see above — SMC PFN registration identical).
+
+Pinmux note: NWd writes to gpp0 CON/PUD/DRV low16 are
+silently ignored by TZPC (readback unchanged, no abort);
+NWd reads of pins0-3 fields return 0 even fresh-boot and
+mid-transfer — secure-pin read masking, so TA phys://
+pinmux landing cannot be confirmed/refuted from NWd.
+Divider BUSY bit clears after poke ⇒ sclk parent clock
+is running in mainline. Remaining NWd-visible suspects
+are exhausted; next step is GSI-side bisect (toggle
+stock NWd clock state via vclk debugfs, observe unlock).
+
 ## Clock-gating experiment (see 01 for wedge)
 
 Raw-clear USI00 gates → invoke wedges system (watchdog).
