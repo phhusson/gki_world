@@ -1072,3 +1072,17 @@ instead of wedging in-kernel on a non-draining host.
   not achieved, no CGEV/EPDN/CLDMA DL.
 - Stock live probe (RIL frozen, pts/22=DLCI59): EPSB? ->
   +EPSB: 1023 (same as ours); EFUN 0->1->3 OK on stock.
+
+## Update (Dec 13, session 15): CCB layout confirmed; DHL still silent
+
+- libccci_util register loop (0x7ee4-0x8016) decoded:
+  per config, DL buffer first then UL (ul_base =
+  dl_base+dl_buff_size, next dl = ul_base+ul_buff_size);
+  entry+0=dl_page, +4=ul_page, +8=dl_ctrl, +0xc=ul_ctrl,
+  +0x10=dl_base, +0x14=ul_base. Our driver layout matches.
+- Vec filter command (cmd7) implemented (modes 9-11) and
+  DL poll extended to cfg1/cfg18: MD still consumes UL
+  pages (free advances) but sends zero DL bytes on
+  cfg0/1/2/18 under EDALLOW=3 too. DHL ICD handler
+  appears inactive in our session for a reason below
+  the framing/ring layer (registration? session state?).
