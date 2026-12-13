@@ -1160,14 +1160,24 @@ Follow-up experiments (2026-12-13, all on hardware):
   the device-phase bus flush that has since been removed) show
   the RPM processing every vote normally right up to collapse;
   the fault itself happens while the APSS is collapsed, beyond
-  capture reach, and the log indices reset with the PS_HOLD.
+  capture reach, and the log indices reset with the PS_HOLD
+  (the firmware also zeroes the buffer beyond the new tail, so
+  stale-epoch messages do not survive for post-mortem parsing).
   Sending the 54 bus votes in the device-suspend phase
   (`suspend_late`, blocking sends, cached payloads) completes
   cleanly (54/54 acked) but the transition then faults ~2 s
   after collapse even with a pre-fired alarm and with the modem
   stopped — worse than no bus votes, so it was removed again.
-  The shipped enter sequence is unchanged from the proven
-  filtered-only config; s2idle regression-checked clean.
+  L2 SPM programming was exonerated by a disable test.  The
+  shipped enter sequence remains the proven filtered-only config
+  (spin-paced trysend, SPM/L2 before flush, XO vote last, WFI
+  finisher, capture thread parked); s2idle regression-checked
+  clean.  Remaining paths to working deep wake: decode the RPM
+  firmware's ULog event codes (not in the HLOS tree) and find a
+  way to capture the post-collapse fault window, or port the
+  downstream LPM ordering wholesale (cluster sync + TZ handoff
+  lock + `msm_rpm_enter_sleep` semantics in
+  `drivers/cpuidle/lpm-levels.c`, reference in `/home/phh/caf/`).
 
 ## Build
 
