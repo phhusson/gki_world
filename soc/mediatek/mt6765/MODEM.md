@@ -1572,3 +1572,28 @@ instead of wedging in-kernel on a non-draining host.
   references via GOT) and the EFUN gate condition.
   Alternative: dump stock MD RAM for BSS/D2AM-context
   diff vs ours.
+
+## Update (Dec 13, session 38): equipment inventory; stock /dev/mem absent
+
+- Host: adb/fastboot, rizin 0.9.1, capstone5 +
+  python3/numpy, openssl, in-tree aarch64 cross gcc,
+  network for tool downloads. Device: LK fastboot,
+  U-Boot fastboot (gkiw-pet/boot), stock adb+su,
+  stock strace, mdreset, ptrace watcher (in /tmp),
+  mainline adbd exec-out, init cmds peek/mdramdump/
+  mdpower/dmesg, ttyACM passive capture. Artifacts:
+  md1img.bin, lk.bin, vendor kernel tree, stock
+  traces (muxd/rild/fsd/mdinit), pulled stock
+  binaries (mdinit, libccci_util, md_monitor).
+- Missing: mainline /proc/ccci_log (dmesg instead,
+  see session 37); JTAG/logic analyzer (not needed);
+  Ghidra (rizin covers our use).
+- Stock MD RAM dump blocked: stock kernel has no
+  /dev/mem driver (mknod c1,1 -> ENXIO on open;
+  devmem/dd unusable). Custom static dumper source
+  saved to evidence/harness/mdramdump_stock.c (works
+  on mainline-style kernels with DEVMEM). Remaining
+  trick for stock-initialized BSS: warm-reset chain
+  stock -> LK -> U-Boot -> mainline WITHOUT touching
+  MD power, then mdramdump before any mdk trigger
+  (LK staging overwrite is the risk to measure).
