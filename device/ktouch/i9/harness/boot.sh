@@ -2,8 +2,9 @@
 # i9 boot-time diagnostics.  Writes are spaced: a burst to /dev/kmsg gets
 # printk-ratelimited and the interesting lines vanish from pstore.
 # NOTE: the pro1 busybox has no cat/ls/seq applets; use shell redirection.
-# The kernel wdt driver is off (bringup policy): the 2ndstage TOPRGU
-# resets the box ~12s after jump, so the musb regdump goes first.
+# Daemon owns the watchdog (driver on, HANDLE_BOOT_ENABLED off): it
+# pets during the 30s attach grace, then reboots into the 2ndstage.
+# The musb regdump goes first so it always fits in the window.
 say() { echo "DIAG: $*" > /dev/kmsg; sleep 0.1; }
 say "start"
 mount -t debugfs none /sys/kernel/debug 2>/dev/null

@@ -76,7 +76,8 @@ trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/root/bin" "$TMP/root/etc/gkiw" "$TMP/root/lib"
 # Generic gki_world init: USB gadget (FunctionFS adbd + ACM fallback shell),
 # watchdog daemon petted by host heartbeats.  See global/harness/linux/init.c.
-"$CC" -static -O2 -o "$TMP/root/init" "$ROOT/global/harness/linux/init.c"
+"$CC" -static -O2 -DGKIW_WDT_TIMEOUT=30 -DGKIW_WDT_ATTACH_GRACE=30 \
+	-o "$TMP/root/init" "$ROOT/global/harness/linux/init.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-adbd" "$ROOT/global/harness/linux/adbd.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-v4l2h264" \
 	"$ROOT/global/harness/linux/gkiw-v4l2h264.c"
@@ -146,7 +147,7 @@ mkbootimg \
 	--tags_offset 0x0f000000 \
 	--pagesize 2048 \
 	--header_version 0 \
-	--cmdline "nokaslr maxcpus=1 cpuidle.off=1 earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8 clk_ignore_unused regulator_ignore_unused initcall_debug" \
+	--cmdline "nokaslr maxcpus=1 cpuidle.off=1 earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8 clk_ignore_unused regulator_ignore_unused initcall_debug watchdog.stop_on_reboot=0" \
 	--output "$OUT/boot-linux.img"
 
 echo "built: $OUT/boot-linux.img"

@@ -28,6 +28,10 @@ CONFIG_PANIC_TIMEOUT=10
 # into the 2ndstage.  The driver probe no longer wedges (pretimeout
 # IRQ unused: DT interrupts deleted in build-linux.sh).
 CONFIG_MEDIATEK_WATCHDOG=y
+# Never let the kernel pet TOPRGU before userspace opens /dev/watchdog:
+# with HANDLE_BOOT_ENABLED the core worker keeps a hung boot alive
+# forever (WDOG_HW_RUNNING).  Off = 2ndstage TOPRGU resets in ~12s.
+# CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED is not set
 
 # Bringup boot path
 CONFIG_DEVTMPFS=y
@@ -94,7 +98,10 @@ CONFIG_PSTORE_RAM=y
 # USB2 musb peripheral + configfs gadget (FunctionFS adbd / ACM shell);
 # MT6739 SIF PHY and TOPRGU watchdog for the generic harness init.
 CONFIG_USB_MUSB_GADGET=y
-CONFIG_USB_INVENTRA_DMA=y
+# PIO only: Inventra DMA corrupts bulk packets on MT6739 (the DMA
+# engine is QMU, not Inventra; adbd saw bad checksums in DMA mode).
+# CONFIG_USB_INVENTRA_DMA is not set
+CONFIG_MUSB_PIO_ONLY=y
 CONFIG_USB_MUSB_MEDIATEK=y
 CONFIG_USB_LIBCOMPOSITE=y
 CONFIG_USB_F_ACM=y

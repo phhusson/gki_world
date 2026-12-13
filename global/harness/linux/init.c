@@ -43,11 +43,19 @@
  * sending heartbeats on the second ACM port, so losing the USB link (or the
  * host test harness) resets the phone back into the second stage.
  */
+#ifndef GKIW_WDT_TIMEOUT
 #define GKIW_WDT_TIMEOUT 120
+#endif
+#ifndef GKIW_WDT_HEARTBEAT
 #define GKIW_WDT_HEARTBEAT 5
+#endif
+#ifndef GKIW_WDT_REBOOT
 #define GKIW_WDT_REBOOT 10
+#endif
 /* Give the host time to notice and attach before requiring heartbeats. */
+#ifndef GKIW_WDT_ATTACH_GRACE
 #define GKIW_WDT_ATTACH_GRACE 60
+#endif
 
 /*
  * Some boards hand a running watchdog over from the second stage but have no
@@ -798,8 +806,9 @@ static void watchdog_daemon(void)
 {
 	unsigned int timeout = GKIW_WDT_TIMEOUT;
 	struct termios tio;
-	int beating = -1;
+	int beating = 0;
 	int ever_beating = 0;
+	int has_hb = 0;
 	unsigned int heartbeats = 0;
 	time_t attached, last, last_report, last_arm;
 	int wdt = -1, hb, wdt2 = -1;
@@ -881,9 +890,12 @@ static void watchdog_daemon(void)
 	}
 
 	attached = time(NULL);
-	last = attached;
-	last_report = last;
-	last_arm = last;
+	/* No heartbeat seen yet: last stays 0 and has_hb gates now_beating,
+	 * so the attach grace is real (previously last=attached made the
+	 * first iterations count as beating with zero host stamps). */
+	last = 0;
+	last_report = attached;
+	last_arm = attached;
 
 	/* Reload the hardware timer with our timeout before waiting. */
 #ifdef GKIW_WDT_MMIO_BASE
@@ -898,7 +910,8 @@ static void watchdog_daemon(void)
 	wdt2 = open(wdt2_path, O_WRONLY);
 	if (wdt2 >= 0)
 		ioctl(wdt2, WDIOC_KEEPALIVE, 0);
-	klog("gkiw-wdt: %us timeout, heartbeat on %s\n", timeout, HBTTY);
+	klog("gkiw-wdt: %us timeout, heartbeat on %s\n", timeout,
+	     adbd_started ? "/gkiw-heartbeat" : HBTTY);
 
 	for (;;) {
 		struct pollfd pfd;
@@ -934,8 +947,10 @@ static void watchdog_daemon(void)
 			if (pfd.revents & POLLIN) {
 				char buf[64];
 
-				if (read(hb, buf, sizeof(buf)) > 0)
+				if (read(hb, buf, sizeof(buf)) > 0) {
 					last = time(NULL);
+					has_hb = 1;
+				}
 			}
 			if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
 				close(hb);
@@ -946,8 +961,10 @@ static void watchdog_daemon(void)
 		if (adbd_started) {
 			struct stat st;
 
-			if (stat("/gkiw-heartbeat", &st) == 0)
+			if (stat("/gkiw-heartbeat", &st) == 0) {
 				last = st.st_mtime;
+				has_hb = 1;
+			}
 		}
 		if (wdt2 >= 0)
 			ioctl(wdt2, WDIOC_KEEPALIVE, 0);
@@ -957,7 +974,7 @@ static void watchdog_daemon(void)
 		 * (incl. the first post-thaw iteration, before beating).
 		 */
 		apcs_wdt_disarm();
-		now_beating = time(NULL) - last <= GKIW_WDT_HEARTBEAT;
+		now_beating = has_hb && time(NULL) - last <= GKIW_WDT_HEARTBEAT;
 		if (now_beating)
 			ever_beating = 1;
 		if (now_beating != beating) {
@@ -965,11 +982,19 @@ static void watchdog_daemon(void)
 			     now_beating ? "started" : "lost");
 			beating = now_beating;
 		}
-		if (now_beating || !ever_beating) {
+		if (!ever_beating &&
+		    time(NULL) - attached > GKIW_WDT_ATTACH_GRACE) {
+			/* Grace expired: stop petting so the hardware watchdog
+			 * remains the backstop if reboot() itself hangs. */
+			klog("gkiw-wdt: no host heartbeat in %ds, rebooting\n",
+			     GKIW_WDT_ATTACH_GRACE);
+			reboot(RB_AUTOBOOT);
+			sleep(5);
+			reboot(RB_AUTOBOOT);
+		} else if (now_beating || !ever_beating) {
 			/*
 			 * Before the first heartbeat, keep the hardware alive
-			 * while the host attaches.  The attach grace then
-			 * returns an unattended phone to the bootloader.
+			 * while the host attaches (bounded by the grace above).
 			 *
 			 * The pm8916 watchdog driver disables the reset on
 			 * suspend and only re-enables it on resume, without
@@ -996,21 +1021,15 @@ static void watchdog_daemon(void)
 				heartbeats++;
 		} else if (time(NULL) - last > GKIW_WDT_REBOOT) {
 			/*
-			 * Do not wait for the hardware watchdog: its reset
-			 * path can land in ABL's fastboot.  A normal reboot
-			 * goes through PSCI and ABL boots the second stage.
+			 * Host lost: stop petting and reboot.  Boards whose
+			 * reboot path goes through the watchdog restart
+			 * handler land back in the second stage; if reboot()
+			 * hangs anyway, the still-armed hardware watchdog
+			 * is the backstop.
 			 */
 			klog("gkiw-wdt: host lost for %ds, rebooting\n",
 			     GKIW_WDT_REBOOT);
-					reboot(RB_AUTOBOOT);
-			sleep(5);
 			reboot(RB_AUTOBOOT);
-		}
-		if (!ever_beating &&
-		    time(NULL) - attached > GKIW_WDT_ATTACH_GRACE) {
-			klog("gkiw-wdt: no host heartbeat in %ds, rebooting\n",
-			     GKIW_WDT_ATTACH_GRACE);
-					reboot(RB_AUTOBOOT);
 			sleep(5);
 			reboot(RB_AUTOBOOT);
 		}
@@ -1102,6 +1121,8 @@ int main(void)
 	mount("sysfs", "/sys", "sysfs", 0, NULL);
 	make_dir("/sys/fs/pstore");
 	mount("pstore", "/sys/fs/pstore", "pstore", 0, NULL);
+	make_dir("/sys/kernel/debug");
+	mount("debugfs", "/sys/kernel/debug", "debugfs", 0, NULL);
 	gkiw_mark(0x474b0002);
 
 	apcs_wdt_disarm();
