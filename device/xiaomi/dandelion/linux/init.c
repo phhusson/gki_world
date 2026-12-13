@@ -1359,6 +1359,62 @@ static void handle(const char *line)
 				munmap((void *)p, 0x1000);
 			}
 		}
+	} else if (!strncmp(line, "poke ", 5)) {
+		/* poke <phys-hex> <val-hex>: write u32 via /dev/mem */
+		unsigned long long phys = strtoull(line + 5, NULL, 0);
+		const char *sp = strchr(line + 5, ' ');
+
+		if (sp) {
+			unsigned int val = (unsigned int)strtoul(sp + 1, NULL, 0);
+			volatile unsigned char *p =
+				phys_map(phys & ~0xfffull, 0x1000);
+
+			if (!p) {
+				tty_printf("poke: mmap %#llx failed\n", phys);
+			} else {
+				MR(p, (unsigned int)(phys & 0xfff)) = val;
+				tty_printf("poke %#llx = %#x (now %#x)\n", phys,
+					   val, MR(p, (unsigned int)(phys & 0xfff)));
+				munmap((void *)p, 0x1000);
+			}
+		}
+	} else if (!strncmp(line, "dumpmem ", 8)) {
+		/* dumpmem <phys-hex> <len-hex>: raw dump to /tmp/dumpmem.bin */
+		unsigned long long phys = strtoull(line + 8, NULL, 0);
+		const char *sp = strchr(line + 8, ' ');
+		size_t len = 0x1000;
+
+		if (sp)
+			len = (size_t)strtoul(sp + 1, NULL, 0);
+		if (len > 0x400000)
+			len = 0x400000;
+		{
+			volatile unsigned char *p = phys_map(phys, len);
+			int fd = open("/tmp/dumpmem.bin",
+				      O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
+			if (!p || fd < 0) {
+				tty_printf("dumpmem: map=%p fd=%d errno=%d\n",
+					   (void *)p, fd, errno);
+			} else {
+				size_t off = 0;
+
+				while (off < len) {
+					ssize_t w = write(fd,
+							  (const void *)(p + off),
+							  len - off);
+					if (w <= 0)
+						break;
+					off += (size_t)w;
+				}
+				fsync(fd);
+				tty_printf("dumpmem: wrote %zu/%zu errno=%d\n",
+					   off, len, errno);
+				munmap((void *)p, len);
+			}
+			if (fd >= 0)
+				close(fd);
+		}
 	} else if (!strcmp(line, "reg")) {
 		list_to_tty("/sys/class/regulator");
 	} else if (!strcmp(line, "sound")) {
@@ -2101,7 +2157,7 @@ static const char *const gkiw_commands[] = {
 	"mdalive", "mdbin", "mdboot", "mdbootmd", "mdbootmdonly",
 	"cops", "mdbootromonly", "mdcert", "mdconst", "mddump", "mdimg", "mdk",
 	"mdpower", "mdramdump", "mdscan", "mdsram", "mdstate", "mdstrings", "pinmux",
-	"peek", "play", "power", "probe", "pstore", "rec", "reg", "regs", "reset", "scpstart",
+	"peek", "play", "poke", "power", "probe", "pstore", "rec", "reg", "regs", "reset", "scpstart", "dumpmem",
 	"sine", "sndlist", "sound", "udc", "uname",
 	NULL,
 };

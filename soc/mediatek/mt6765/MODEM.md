@@ -2567,3 +2567,18 @@ instead of wedging in-kernel on a non-draining host.
   init (peek is u32-at-a-time), search for BE
   "retrieve0.." tag names + values to recover
   per-segment VA bases (desc+0xc sources).
+
+## Update (Dec 13, session 92): dumpmem tool; LK tag buffer not in DRAM peek
+
+- Added init dumpmem <phys> <len> -> /tmp/dumpmem.bin
+  (bulk phys dump; cap 4MB) + /bin symlink. Committed
+  with the earlier poke additions in init.c/build script.
+- Booted mainline RAM-only, dumped phys 0x80000000
+  len 2MB: region is LK/U-Boot TEXT (ARM code at
+  0x80000000), no "retrieve"/tag strings, no aligned
+  retrieve-window values in BSS range. Preloader tag
+  buffer was overwritten by LK text load / parsed and
+  cleared. Tag-peek route dead in this form.
+- Remaining RE: SPS handler via r2-local analysis
+  (idiom-(a) descriptor objects with per-segment
+  deltas solved jointly), or warm/cold r2 diff.
