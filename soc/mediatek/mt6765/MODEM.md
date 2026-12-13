@@ -1322,3 +1322,21 @@ instead of wedging in-kernel on a non-draining host.
   {5f330, 5f6d4, 67040 internals, 60cc0 handlers}.
 - md1rom: no zlib/gzip/raw-inflate/LZ4 stream at
   segment start (tolerant trials negative).
+
+## Update (Dec 13, session 27): fcn.0005f330 = record reader
+
+- fcn.00060890 wrapper; neighbors 608e0 memcpy,
+  608fc strlen, 60914/34ba8 memcmp (LK libc).
+- fcn.0005f330: record reader. Byte [arg1+1] is
+  flag/len: bit7=0 short literal (len=byte), bit7=1
+  long-form: low7 = #ext-length bytes, BE extended
+  length into r4 (loop orr r4,r5,r4<<8). Payload
+  copied via memcpy (608e0), length via [arg3].
+  Zero-byte/signed-byte checks skip padding/empty.
+  Matches (back-refs) not handled here - caller or
+  [sb+0x1c] callback in 48658 must do history copy.
+- fcn.0005f6d4: dispatcher calls (ops 1,5,3,0x30,2
+  into fcn.0005f3a0) - driver-framework style.
+- fcn.0005f7ac: small init/loop wrapper (5f6d4).
+  Decompressor candidates now: 5f330's caller loop
+  (480ac/48658) + [sb+0x1c] callback registration.
