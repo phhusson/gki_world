@@ -2480,3 +2480,30 @@ instead of wedging in-kernel on a non-draining host.
   (who writes desc +8/+0xc/+0x14), or SPS handler via
   PLT-stub (idiom b, sb-GOT) call graph in dump
   0x56e0000 region.
+
+## Update (Dec 13, session 88): loader desc/tag path mapped deeper
+
+- 47ba0(name,type): 47a60 lookup -> 479b8 register;
+  called by 47600 and loader body 327e4 only.
+- 48658(desc_array,...): finds first desc type==1
+  (stride 0x20), walker 480ac(desc+8, buf, desc+0xc,
+  stack desc+0x14, out{desc+4,0}), writes out desc
+  {[r5]=buf, [r5,8]=desc+0xc, [r5,0x10]=size,
+  [r5,0x18]=buf}; desc+0x10=size, desc+0x18=buf,
+  desc+0x1c=callback. Then type==2 descs similarly.
+- Loader body 488f0: 475d8 (alloc 0x400 + 47078 tag
+  parse) -> 47d8c (crypto init) -> per-image:
+  memcpy 0x18 img-info (34ae4) -> 477b4 type checks
+  (0x10000/0x10001/0x20000) -> 48658(desc_array=BSS
+  global) -> append 0x18 registry entry (count at
+  BSS 0x178652, array 0x1786de; fields +0 qword,
+  +8 var_b8h, +0xc..0xf flag bytes, +0x10, +0x14).
+- 47078 = preloader-tag parser: 7 tag descriptors
+  {name,handler} stride 8 at BSS 0xe9f68, strcmp
+  (34c0c) + read (468a8/47680) into 0x28 struct.
+  Segment load bases ultimately come from these
+  tags (runtime LK BSS values, not in lk.bin file).
+- Next: decode tag names/handlers (468a8, 47680) to
+  identify which tag carries md load base; values
+  are runtime-only (preloader-passed) - may need
+  U-Boot/LK memory peek on device.
