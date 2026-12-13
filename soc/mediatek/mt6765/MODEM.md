@@ -1501,3 +1501,18 @@ instead of wedging in-kernel on a non-draining host.
   apc0=0xba8b60). Our ccci_emim_set(30, 0x8e000000..)
   SMCs return -4 (no effect) - ATF values intact in
   both chains. Not the gate; our set is dead code.
+
+## Update (Dec 13, session 35): EFUN tail aligned to muxd4; still refused
+
+- Byte-level AT diff vs muxd4 per-thread lists:
+  DLCI1/DLCI55/DLCI61 commands+params identical to
+  driver. DLCI59 stock tail (muxd4 thread 5380):
+  EFUN=0, ESLOTSINFO=1, EFUN=0,2 (once), ERAT=6,4,
+  EFUN=1, EFUN=3. Driver had extra EFUN=2,2 and a
+  second EFUN=0,2 (from a partial rild.trace window).
+  Removed both. On-device: EFUN still CME 65535,
+  EFUN? = 0, CEREG 0,3, EE unchanged. Not the poison.
+- Next: dump decompressed MD RAM live via /dev/mem
+  (LK/ATF decompress at boot; RAM holds plain code)
+  and xref SPS "[sps] receive efun req" string VA in
+  the dump to locate the EFUN handler logic.
