@@ -2162,3 +2162,17 @@ instead of wedging in-kernel on a non-draining host.
 - Service inventory complete: every stock modem
   service is either replicated in driver, frozen-
   tested irrelevant on stock, or MD->AP/on-demand.
+
+## Update (Dec 13, session 70): let_md_go already complete
+
+- MD_BOOT_VECTOR_EN (0x20000024) write=1 already in
+  driver at boot_store (before post_access), matching
+  vendor md_cd_let_md_go. Peek reads 0 pre-power
+  only because the MD domain is off.
+- BSI/BPI SRAM cfg + EFI stage protection are
+  #ifdef features not in dandelion_defconfig.
+- AP-side audit complete: power, clocks, PMIC, PLL,
+  bus-protect, boot vector, WDT, HS1/runtime, rings,
+  FS, RPC, IPC time, SCP, seq/RCHNUM, cache clear.
+  Gate is MD-internal firmware state (D2AM ps_cfg)
+  set from inputs we match - deep RE is the path.
