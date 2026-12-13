@@ -21,10 +21,13 @@ Any cmd16 Type_Check subcase that performs a SPI transfer:
   SW log: `TEES_SPIWriteRead error, errno: 62` (ETIMEDOUT) +
   `Failed to send/receive data, tee_err: 0xffff3001`, ~200 µs
   after `FINGERPRINT commandId : 16` — synchronous-looking failure.
-  (Timing split vs arg3/arg4 ~1 s cadence unresolved: arg2 is a
-  single fast-failing WriteRead; arg3/arg4 loop many WriteReads
-  each blocking ~1 s in SK. Handler structures differ — arg4
-  entry sleeps 20 ms then reads ready/FD/FE/FF sequentially.)
+  (Timing split measured precisely: arg4 commandId→first error
+  = 2.02 s (handler entry sleep is only 20 ms; first WriteRead
+  blocks ~2 s in SK, subsequent retries at exactly 1.000 s
+  cadence = SK per-WriteRead timeout). arg2's single WriteRead
+  fails at submission in ~231 µs. Two distinct SK failure modes:
+  arg2 rejected immediately, arg3/arg4 transfers start and poll
+  to timeout. TA-side sleeps are 1–20 ms and don't explain either.)
 - **arg3** (reg-write sequence, handler 0x9370): retries 40× at
   ~1 s cadence (each: WriteRead ETIMEDOUT, then SPIWrite EBUSY
   errno 16 on retry), waiting for sensor ACK `resp[3]==0x38`

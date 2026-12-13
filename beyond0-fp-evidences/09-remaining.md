@@ -5,6 +5,27 @@ remains is SK-internal or blind-spot territory.
 
 ## 0. Reviewer follow-ups already closed (2026-12-13 PM)
 
+- tzdev diff vs stock universal9820 (drivers/misc/tzdev):
+  SYSCONF flags/payload identical; SMC_MAGIC identical;
+  tz_kthread_pool_smpboot differs only by early_initcall →
+  explicit init (module load necessity); tz_iwservice connect
+  logic identical in reviewed aspects; tz_platform differs
+  only SMC asm→arm_smccc_smc encoding (equivalent). File sets
+  identical (incl. tz_boost/tz_hotplug present both sides;
+  BOOST/HOTPLUG off in our config, vendor defaults also n;
+  busy-loop test covered boost effect). No tz_clk/tz_spi hooks
+  exist in either tree.
+- Runtime power state: cpuidle driver = "none" (no idle states
+  entered); pm_genpd_summary has no PERIC/USI/DMA domains.
+  pd_ignore_unused/cpuidle.off boot variants unnecessary.
+- Timing split resolved (see 01): arg2 submit-fail ~231 µs;
+  arg3/arg4 WriteRead blocks ~1 s/attempt (first arg4 error
+  at +2.02 s) — two SK failure modes, both at IP level.
+- Stock pre-Type_Check sequence audited: bauthserver does
+  BAuth_Open → BAuth_SessionOpen → BAuth_Type_Check directly
+  (no Control_OP prerequisite; cmd12 sub-op handlers don't
+  call SPIInit either). Matches our flow.
+
 - CMU_TOP-dead-IPCLK (reviewer #1): raw CMU_TOP dump sane;
   OSCCLK mux-bypass fails identically; SK touches no CMU regs
   during invoke. Refuted.
