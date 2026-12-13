@@ -1666,3 +1666,27 @@ instead of wedging in-kernel on a non-draining host.
   EFUN still refuses. Ruled out.
 - Remaining: flow-control resume msgs, HS2 port-init
   details, RAM segment-VA RE for D2AM context diff.
+
+## Update (Dec 13, session 42): power/clock + wire audits clean
+
+- MD power-on audit vs vendor md_cd_power_on: steps
+  match (topclkgen bits 8/9 clear, PMIC VMODEM,
+  MTCMOS+bus-protect order, SRCCLKENA |=0x21, PLL
+  init, peri2md/md2peri bits 7/6). Ring buffer sizes
+  match vendor 6293 tables exactly (rx/tx/exp).
+- ESIMS query responses in our session match stock
+  (+ESIMS: 1,29 URC on DLCI2, 0,1 on DLCI7, +ESIMS: 1
+  on DLCI59 after ESIMS=1). muxd establishment wire
+  verified: AT prelude as separate writes, SABM 2-way
+  split, UIH 3-way split (hdr|payload|FCS+F9), no
+  DLCI0 UIH/MSC frames. Ours mimics all.
+- TCB pointer search: D2AM string VAs appear only in
+  staging pointer tables (identical warm/cold); no
+  absolute refs in decompressed region (index-based
+  logging). Segment VA layout still the blocker for
+  direct D2AM context RE; runtime table at dump
+  0x1590000 is 16x 0x200000 then zeros (not decoded).
+- Next: stock-isolation test replacing muxd with our
+  own minimal mux tool on stock kernel (validates
+  wire equivalence end-to-end), or segment-table
+  parse from LK walker disasm (fcn.00048658 fields).
