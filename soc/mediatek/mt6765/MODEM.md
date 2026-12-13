@@ -1048,3 +1048,27 @@ instead of wedging in-kernel on a non-draining host.
   SEND_ICUSB_NOTIFY, SET_EFUN (= soft start/stop power).
   mdinit boot traces in /tmp/opencode/mdinit901.trace are
   partial windows only.
+
+## Update (Dec 13, session 14): EDALLOW=3 changes NAS state (stat4, no EE)
+
+- md1img rodata strings are readable: SPS/DDM cluster at
+  fileoff 0x1385000-0x1386ec0 ("Send EDALLOW=%d to DDM",
+  "EDALLOW_CNF: EDALLOW=%d failed, tell AP to retry",
+  "ps mode is unknown, reject", "EDALLOW=3 RSP, set MD to
+  single PS mode", "Warning: ps_mode is already set").
+- Gated DLCI59 tail moved after sim61 (EE fired before);
+  tail executes with stock order and still refuses
+  (EFUN=2,2/1/3 CME 65535). Probe-poisoning ruled out.
+- DLCI61 SIM poll loop (stock cycle order until CPIN
+  READY/ECPIN:1): tail still refused after ECPIN:1.
+- SABMs 7/27/42/43/44 + DLCI27 init, battery-info packet
+  (0x105), ADC measSum nonzero: no effect on EFUN gate.
+- EDALLOW=1 (stock) -> CEREG stat3 denied + EE ~160s.
+  EDALLOW=2 -> same refusals. EDALLOW=3 -> CEREG/CGREG
+  stat4 (unknown), EFUN? reads 0 post-camp, no EE by
+  290s. Suggests EDALLOW=3 suppresses attach attempt
+  (EE is in attach path) rather than fixing it. Kept =3
+  for now (longer EE-free sessions); registration still
+  not achieved, no CGEV/EPDN/CLDMA DL.
+- Stock live probe (RIL frozen, pts/22=DLCI59): EPSB? ->
+  +EPSB: 1023 (same as ours); EFUN 0->1->3 OK on stock.
