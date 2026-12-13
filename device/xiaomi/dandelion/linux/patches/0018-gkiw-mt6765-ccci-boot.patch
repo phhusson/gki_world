@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..7e661e923
+index 000000000..a81ddd317
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,5736 @@
+@@ -0,0 +1,5745 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -4132,7 +4132,7 @@ index 000000000..7e661e923
 +							strlen(cmd55[cmd55_idx]));
 +						cmd55_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd1_idx < 9) {
++					} else if (cmd1_idx < 18) {
 +						/* Stock DLCI1 init (muxd4
 +						 * thread 5371): data-allow
 +						 * and attach/cause reporting
@@ -4140,15 +4140,24 @@ index 000000000..7e661e923
 +						 * the EPS-allow gate behind
 +						 * the NAS deny. */
 +						static const char *const cmd1[] = {
-+							"AT+EDALLOW=1\r",
++							"AT+CGDCONT=?\r",
 +							"AT+EIAREG=1\r",
 +							"AT+ECCAUSE=1\r",
++							"AT+EEPDG=1\r",
++							"AT+EIWLPLEN =1\r",
++							"AT+EFD=?\r",
++							"AT+EFD=2,0,50\r",
++							"AT+EFD=2,2,50\r",
++							"AT+EFD=2,1,150\r",
 +							"AT+EFD=2,3,150\r",
 +							"AT+EEPDG=1\r",
 +							"AT+EIWLPLEN =1\r",
-+							"AT+EFD=2,0,50\r",
-+							"AT+EFD=2,1,150\r",
-+							"AT+EDALLOW?\r",
++							"AT+EDALLOW=1\r",
++							"AT+EFD=0\r",
++							"AT+EXLCE=2,3000,50,50,14,100,500,1000,5000,10000,20000,50000,75000,100000,200000,500000,1000000,1500000,2000000,11,100,500,1000,5000,10000,20000,50000,75000,100000,200000,500000,1\r",
++							"AT+EXLCE=2,3000,50,50,14,100,500,1000,5000,10000,20000,50000,75000,100000,200000,500000,1000000,1500000,2000000,11,100,500,1000,5000,10000,20000,50000,75000,100000,200000,500000,2\r",
++							"AT+EXLCE=2,3000,50,50,14,100,500,1000,5000,10000,20000,50000,75000,100000,200000,500000,1000000,1500000,2000000,11,100,500,1000,5000,10000,20000,50000,75000,100000,200000,500000,3\r",
++							"AT+EXLCE=2,3000,50,50,14,100,500,1000,5000,10000,20000,50000,75000,100000,200000,500000,1000000,1500000,2000000,11,100,500,1000,5000,10000,20000,50000,75000,100000,200000,500000,4\r",
 +						};
 +
 +						ccci_gsm_send(c, 1, 0xEF,
