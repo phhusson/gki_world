@@ -1402,3 +1402,31 @@ instead of wedging in-kernel on a non-draining host.
 - Stock RPC EINT answers match ours (src_pin 1/2,
   interrupts 0/1, dedicated 0, debounce 10, sockettype
   0); SIM3/4 nodes absent on stock too.
+
+## Update (Dec 13, session 31): stock RPC ops enumerated; ccci_log empty
+
+- Answer (mainline ccci_log): our driver has NO
+  /proc/ccci_log - only sysfs WO attrs (boot/at/dhl)
+  plus dev_info to dmesg (which already logs every
+  ring1 RPC op, EINT_ATTR, DTSI_QUERY, GPIO_ADC and
+  AT TX/RX; dmesg via adbd is our equivalent).
+- Stock-side: /proc/ccci_log yielded 0 bytes in a 12s
+  post-reset window - its ring (ccci_log_write in
+  ccci_private_log.c) has no callers in this vendor
+  tree. Useful stock logs: /proc/ccci_dump rings +
+  dmesg at debug level 3 (CRITICAL_UART: NORMAL+
+  ERROR only, no FS flood wrap).
+- Stock MD-reset RPC enumeration (level-3 dmesg +
+  BOOTUP ring): 0x4005 EINT_ATTR (values identical
+  to ours), 0x400E DTSI x2 (model_id=0x0f0f0f0f,
+  drdi=9), 0x400D LHIF_MAPPING x2 ("remap port
+  ccmni0/ccmni1 Tx to cldma0" at ccmni open).
+  NO 0x4001/2/3 NUM, 0x4004 EMI_CLK, 0x4006/7
+  GPIO/ADC_VAL, 0x4008 RF_CLK_BUF, 0x400A USIM2NFC,
+  0x400B DSP_EMI queries on stock; 0x4009 GPIO_ADC
+  also absent this reset (query is boot-dependent).
+- Our session sees the same 4005/400E set; 400D is
+  never sent because PDN never activates (consequence,
+  not cause). Missing RPC ops are NOT the EFUN gate.
+  Remaining below-AT diffs must be in FS-served file
+  contents or MD-visible smem/CCIF state, not RPC.
