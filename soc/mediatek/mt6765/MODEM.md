@@ -2238,3 +2238,15 @@ instead of wedging in-kernel on a non-draining host.
   idiom targeting sb anywhere in dump; validated
   functions never write r9 (inherited from caller/
   loader). Segment VA layout still unsolved.
+
+## Update (Dec 13, session 75): 477b4 is name->type mapper
+
+- fcn.000477b4 tail (0x1dc7c): strcmp chain returning
+  type codes {0x4000000, 0x80000000, 0xa0000000,
+  0x2000000, 0x20000, 4} with r1=0 on match.
+  47a60 writes {type,0} pairs + one hardcoded branch
+  {0xa0000000,0}+{0x1000}. Info structs for segments
+  are runtime-built elsewhere (479b8 registry).
+- Two review subagents launched (Muse Ember 1.1
+  Free + SubQ Savant 1.4 Free) per user request;
+  Gemini 4 Hydrogen blocked by OpenRouter credit cap.
