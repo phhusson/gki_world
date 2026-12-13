@@ -2039,3 +2039,17 @@ instead of wedging in-kernel on a non-draining host.
   beyond survive (proven session 39).
 - muxprobe source: save into repo next session
   (/tmp/opencode/muxprobe.c).
+
+## Update (Dec 13, session 62): HS2-moment warm capture impractical
+
+- Stock adb appears at ~45s uptime, after HS2
+  (29.9s) and around camp (~43s): stage-matched
+  warm capture at HS2 via adb timing misses the
+  window. Existing warm dumps are camped-state.
+- Device restored to LK fastboot + U-Boot in boot.
+- Cold dump timing is precise (we trigger mdk);
+  a HS2+2s cold capture vs camped warm still
+  leaves camp/attach legit diffs mixed with gate
+  diffs. Structure-aware filtering (data segment
+  only, small-int fields, identical surroundings)
+  remains the plan, with D2AM context as target.
