@@ -1954,3 +1954,24 @@ instead of wedging in-kernel on a non-draining host.
   interface; gate remains unidentified in MD-internal
   state set during boot from AP inputs we already
   match byte-for-byte at every audited layer.
+
+## Update (Dec 13, session 57): assert tables in staging are data, not code
+
+- Staging VA hits for errc file strings
+  (errc_asn1_wrapper.c at dump 0x49cef8/0x49d094,
+  errc_chm_chk_ie.c at 0x4e6710..0x4e8f00,
+  secpccif_dev.c at 0xd3fa40) are assert-descriptor
+  data records, not code pools - disasm there is
+  compressed-data mirage. Staging code segments are
+  compressed like the rest; only rodata is plain.
+- Validated decompressed chunk (0x58d3fb6) GOT idiom
+  entries land on data values (not VAs) - MTK PIC
+  loads global values directly; sb-relative table
+  calls ([sb+0x144] etc.) are the norm. VA base for
+  that segment is consistent with 0x90000000 but
+  unproven; SPS log strings remain index-only.
+- RE path forward: LK descriptor builder field map
+  (47078 is radio-cap; builder is 47ba0/4752c chain
+  from load_modem_image body) OR accept gate may
+  need MD-side D2AM context diff via warm dump with
+  segment layout from LK retrieve windows.
