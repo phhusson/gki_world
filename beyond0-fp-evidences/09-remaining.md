@@ -52,14 +52,17 @@ failure) or in NWd kernel/userspace actions before invoke
 (none found). Falsifier: none available from NWd; needs SK
 image (encrypted span, 05) or runtime SK tracing.
 
-## 2. Property-dependent SK init
+## 2. Property-dependent SK init — CLOSED (no consumer)
 
-Stock tzts forwards full Android property set to SK at startup;
-our propshim store is minimal. SK could gate SPI driver
-registration on a property. No names recoverable (encrypted
-segment). Falsifier: dump stock property set forwarded by tzts
-(log "%s property = %s" in tzts_daemon) and replay into propshim.
-Effort: moderate; prior: low-medium.
+tzts_daemon imports only `__system_property_get/set` (no
+foreach): it fetches by name on SK request over its iwd socket.
+Our propshim logs every get/set (/tmp/props.log): across the
+whole bringup SK/tzts requested **zero** properties beyond
+liblog internals and self-checks (vendor.tzts_daemon). SK never
+asks NWd for any property on the FP path, so replaying stock
+build.prop values into props.store would have no consumer.
+Store currently holds only the 5 daemon self-registration
+entries. Closed by log evidence.
 
 ## 3. Vendor NWd tzdev probe-time SMCs
 
