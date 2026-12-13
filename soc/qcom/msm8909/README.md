@@ -1097,6 +1097,32 @@ levels (`drivers/cpuidle/lpm-levels.c` in the CAF tree, reference
 copy in `/home/phh/caf/`); consider whether a full LPM port (cluster
 sync, `msm_rpm_enter_sleep`, remote-spinlock handoff) is required.
 
+Follow-up experiments (2026-12-13, all on hardware):
+
+* The vMPM wakeup timer is now programmed (`cntpct + 30 s`,
+  hardcoded) instead of "never" — no change.
+* Stopping the modem/WCNSS remoteprocs first — no change.
+* The RPM log lives at phys `0x29dc58` (header `0x29dc00`:
+  version/len/mask/tail/head), 8 KiB circular ULog (length in
+  bits[31:16], payload = tick u64 + event u32 + resource fourcc).
+  Indices/ticks reset on PS_HOLD resets, so the log only survives
+  attempts that resume (pre-fired alarm).  No error burst was
+  visible around the enter phase there.
+* **Bus-bandwidth sleep votes are poison in our current timing**:
+  re-sending them (cached payloads or explicit BW=0, paced in
+  `prepare_late`, or burst immediately before `cpu_suspend`, with
+  or without L2 SPM/flush) resets the SoC part-way through the
+  flush every time (~12th–41st vote depending on pacing).  The RPM
+  apparently begins transitioning as soon as its vote set
+  completes — downstream flushes with blocking writes an instant
+  before the last core's WFI, so the transition coincides with the
+  collapse.  Ours takes seconds (paced retries at the lowest OPP),
+  mid-flush, with the AP still running.  Replicating the downstream
+  blocking-flush-immediately-before-WFI ordering (probably needs
+  IRQs enabled during flush, i.e. a different hook point) is the
+  remaining piece; until then the vote set stays incomplete, the
+  RPM never enters Vlow/Vmin, and wake-after-collapse fails.
+
 ## Build
 
 From the kernel tree, merge this layer's fragment (and the device layer's):
