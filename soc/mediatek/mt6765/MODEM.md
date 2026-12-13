@@ -2507,3 +2507,28 @@ instead of wedging in-kernel on a non-draining host.
   identify which tag carries md load base; values
   are runtime-only (preloader-passed) - may need
   U-Boot/LK memory peek on device.
+
+## Update (Dec 13, session 89): retrieve windows complete; LR anchor exhausted
+
+- Stock retrieve tags (kernel util dump): 7 windows,
+  dump_off = MDview: r0 [0x1960000,6MB], r1
+  [0x2020000,7.8MB], r2 [0x4c80000,35MB], r3
+  [0x4ab0000,1.25MB], r4/r5 64KB each, r6
+  [0x7e00000,0x10000000]. Errc code region
+  0x56e0000-0x59b0000 lies inside r2.
+- Tag codecs: fcn.000468a8 = BE-tag read (byte-swap
+  u32 via 358e0 find-by-name); fcn.00047680 = tag
+  write (name<=0x3f copy, buffer at BSS 0x1799a4,
+  "tag info size is 0").
+- LR 0x904fcda8 anchoring exhausted: prologue-
+  filtered decode scans (256KB windows) at dump
+  offsets for bases 0x90000000/0x8e000000/0x8dc00000
+  all negative. Per-segment VA bases (desc+0xc from
+  tags) remain the blocker; tag VALUES are runtime
+  LK BSS (preloader-passed), not in lk.bin.
+- Next options: (a) peek LK BSS tag buffer on device
+  via U-Boot/mainline peek at LK load address;
+  (b) SPS handler via idiom-b PLT call graph in
+  r2 errc region without VA anchoring (sb-GOT
+  relative - segment-local); (c) warm/cold diff
+  restricted to r2 segment at matched stage.
