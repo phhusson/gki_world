@@ -934,7 +934,14 @@ phys/crypto driver), MStmst (TA_MSTDRV, GPIO-MST
 phys), Sboxdv (CryptoManager DRV), VLTKDV (VaultKeeper
 driver) — all four register in our flow too (SW log
 ~17s: TIMA/CM/VaultKeeper/MST drivers registered), so
-no missing driver TA explains FP SPI. MST is Samsung
+no missing driver TA explains FP SPI. phys:// users
+surveyed across all 27 trustlets: FINGER (gpp0 pinmux),
+eseDrv (eSE P61 pins, PERIC1), PROCA (kernel-integrity
+cert checks, no MMIO relevance), the two TUI TAs
+(dev://tzpc/tzasc for display/touch zones, loaded
+on-demand only), and the four driver TAs (own HW).
+None touches PERIC0/USI00/sysreg/CMU clocks; the
+phys:// service itself works in our flow (SK builtin). MST is Samsung
 Pay mag-stripe (TRACK1/2 ioctls via root mst_TA ->
 driver TA_MSTDRV GPIO bit-banging); vendor
 TEEC_OpenSession has no MST handling and is identical
