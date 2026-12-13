@@ -128,7 +128,7 @@ done
 for cmd in batt clk cops deferred drm earpiece hp i2c i2cread i2cscan irq \
 	loopback mdalive mdbin mdboot mdbootmd mdbootmdonly mdbootromonly \
 	mdcert mdconst mddump mdimg mdk mdpower mdramdump mdscan mdsram mdstate \
-	mdstrings peek pinmux play power probe rec reg regs sine sndlist sound; do
+	mdstrings peek pinmux play power probe rec reg regs sine sndlist sound scpstart; do
 	ln -s ../init "$TMP/root/bin/$cmd"
 done
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \

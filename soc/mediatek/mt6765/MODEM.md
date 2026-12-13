@@ -1647,3 +1647,22 @@ instead of wedging in-kernel on a non-draining host.
   port init details. SCP start is next experiment:
   implement in init (copy LK-staged DRAM->SRAM,
   release reset) and A/B EFUN.
+
+## Update (Dec 13, session 41): SCP started - not the gate; TX_POWER reply
+
+- init "scpstart": reads region info at SCP SRAM+0x400
+  (LK-staged: loader 0x9f900000+0x438, dram
+  0x9f980000+0x2e4c), copies loader DRAM->SRAM,
+  restores region info, writes cfg+0=1. Verified:
+  cfg0 reads back 1 after start. EFUN still CME
+  65535, CEREG 0,3, EE unchanged -> SCP not the gate.
+- Ring0 header layout re-verified: {data[2],
+  channel:16/seq/assert, reserved} - our INIT/DONE/
+  SIM_TYPE/battery packets were already correct.
+- Added SWTP reply: MD_SW_MD1_TX_POWER_REQ (0x110,
+  SYSTEM_RX, arrives ~0.8s post-HS2) now answered
+  with MD_SW_MD1_TX_POWER (0x10E) echoing mode.
+  Verified in log ("replied TX_POWER mode=0") -
+  EFUN still refuses. Ruled out.
+- Remaining: flow-control resume msgs, HS2 port-init
+  details, RAM segment-VA RE for D2AM context diff.

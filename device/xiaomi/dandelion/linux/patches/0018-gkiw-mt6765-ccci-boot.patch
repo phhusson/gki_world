@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..5bf2d8169
+index 000000000..987d8dbdd
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,5749 @@
+@@ -0,0 +1,5778 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -3728,6 +3728,35 @@ index 000000000..5bf2d8169
 +						 rd(c, c->smem, b0 + 32 + ((rxr0 + 12) % rxlen0)),
 +						 rd(c, c->smem, b0 + 32 + ((rxr0 + 16) % rxlen0)),
 +						 rd(c, c->smem, b0 + 32 + ((rxr0 + 20) % rxlen0)));
++					/* SWTP: MD_SW_MD1_TX_POWER_REQ
++					 * (0x110) on SYSTEM_RX: vendor
++					 * SWTP replies MD_SW_MD1_TX_POWER
++					 * (0x10E) echoing the mode in
++					 * reserved.  We never replied.
++					 */
++					{
++						u32 msg = rd(c, c->smem,
++							   b0 + 32 + ((rxr0 + 12) % rxlen0));
++						u32 chanw = rd(c, c->smem,
++							       b0 + 32 + ((rxr0 + 16) % rxlen0));
++						u32 resv = rd(c, c->smem,
++							      b0 + 32 + ((rxr0 + 20) % rxlen0));
++
++						if (msg == 0x110 &&
++						    (chanw & 0xffff) == 2) {
++							u8 rep[16] = { 0 };
++
++							put_unaligned_le32(0xffffffffu, rep + 0);
++							put_unaligned_le32(0x10e, rep + 4);
++							put_unaligned_le32(3, rep + 8);
++							put_unaligned_le32(resv, rep + 12);
++							ccci_ring_send(c, 0, rep,
++								       sizeof(rep));
++							dev_info(c->dev,
++								 "replied TX_POWER mode=%u\n",
++								 resv);
++						}
++					}
 +					wr(c, c->smem, b0 + 8,
 +					   (rxr0 + 8 + al + 8) % rxlen0);
 +					if (!hs2_done) {

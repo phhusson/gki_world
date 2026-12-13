@@ -1426,6 +1426,64 @@ static void handle(const char *line)
 			   "AT+COPS=?\r");
 	} else if (!strcmp(line, "mdalive")) {
 		mdalive_to_tty();
+	} else if (!strcmp(line, "scpstart")) {
+		/* Start SCP (vendor scp_sys_full_reset + reset_scp):
+		 * read region info at SRAM+0x400 (staged by LK),
+		 * copy loader DRAM->SRAM, restore region info,
+		 * release reset via cfg+0.
+		 */
+		volatile unsigned char *sram = phys_map(0x10500000, 0x40000);
+		volatile unsigned char *cfg = phys_map(0x105c0000, 0x1000);
+		unsigned char saved[64];
+		unsigned int i;
+
+		if (!sram || !cfg) {
+			tty_printf("scpstart: map failed sram=%p cfg=%p\n",
+				   (void *)sram, (void *)cfg);
+		} else {
+			unsigned int loader_start = MR(sram, 0x400);
+			unsigned int loader_size = MR(sram, 0x404);
+			unsigned int dram_start = MR(sram, 0x410);
+			unsigned int dram_size = MR(sram, 0x414);
+			volatile unsigned char *dram;
+
+			tty_printf("scpstart: loader %#x+%#x dram %#x+%#x cfg0=%#x sleep=%#x\n",
+				   loader_start, loader_size,
+				   dram_start, dram_size,
+				   MR(cfg, 0), MR(cfg, 0x114));
+			if (loader_start < 0x40000000 || loader_size > 0x3f000 ||
+			    !loader_size) {
+				tty_puts("scpstart: insane loader info, abort\n");
+			} else {
+				unsigned int base = loader_start & ~0xfffu;
+				unsigned int delta = loader_start - base;
+				size_t maplen = ((size_t)loader_size + delta +
+						 0xfff) & ~0xfffull;
+
+				memcpy(saved, (const void *)(sram + 0x400), 64);
+				dram = phys_map(base, maplen);
+				if (!dram) {
+					tty_printf("scpstart: dram map failed errno=%d\n",
+						   errno);
+				} else {
+					volatile unsigned int *t =
+						(volatile unsigned int *)sram;
+					const volatile unsigned int *s =
+						(const volatile unsigned int *)(dram +
+									 delta);
+
+					for (i = 0; i < (loader_size + 3) / 4; i++)
+						t[i] = s[i];
+					memcpy((void *)(sram + 0x400), saved, 64);
+					MR(cfg, 0) = 1;
+					tty_printf("scpstart: released, cfg0=%#x sleep=%#x\n",
+						   MR(cfg, 0), MR(cfg, 0x114));
+					munmap((void *)dram, maplen);
+				}
+			}
+			munmap((void *)sram, 0x40000);
+			munmap((void *)cfg, 0x1000);
+		}
 	} else if (!strcmp(line, "mdsram")) {
 		mdsram_to_tty();
 	} else if (!strcmp(line, "mdramdump")) {
@@ -2043,7 +2101,7 @@ static const char *const gkiw_commands[] = {
 	"mdalive", "mdbin", "mdboot", "mdbootmd", "mdbootmdonly",
 	"cops", "mdbootromonly", "mdcert", "mdconst", "mddump", "mdimg", "mdk",
 	"mdpower", "mdramdump", "mdscan", "mdsram", "mdstate", "mdstrings", "pinmux",
-	"peek", "play", "power", "probe", "pstore", "rec", "reg", "regs", "reset",
+	"peek", "play", "power", "probe", "pstore", "rec", "reg", "regs", "reset", "scpstart",
 	"sine", "sndlist", "sound", "udc", "uname",
 	NULL,
 };
