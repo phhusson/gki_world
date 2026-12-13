@@ -1022,3 +1022,29 @@ instead of wedging in-kernel on a non-draining host.
   DLCI10 list (DLCI5's ESLBLOB is reliable).
 - MD_SIM_TYPE (0x107) enable sent at HS2: modem replies
   on ring0 ~2s later; EFUN still refuses.  Not the gate.
+
+## Update (Dec 13, session 13): DHL ICD framing decoded, MD silent
+
+- Reverse-engineered md_monitor Send_dhl_cmd (0x1dd44):
+  frame = hdr{0xe5cfdbac,0x40,type,len16} + payload +
+  trailer{0x0004ff00,0,sum&0xff,(type+len+64)&0xff} over
+  CCB cfg0 UL page ring (libccci_util semantics pulled
+  from stock: page hdr {0x11111111}->{0x22222222,len},
+  alloc(+4)/free(+8)/read(+12)/write(+16) indices,
+  CCIF ch7 TX notify). Implemented in driver
+  (ccci_ccb_write/ccci_dhl_send/ccci_dhl_poll, sysfs
+  "dhl" mode trigger 1-8, EM filter file embedded).
+- ICD commands: type3 payload {0x55000001 start / 02 stop /
+  03 query(arg)}; type0xe0 13B payload {0xd12,len,0,cmd_id,
+  cmd16=3,sum,enable}; type0xe0 Vec payload 19B hdr
+  (cmd16=7) + filter data (not yet replicated).
+- Result: MD consumes all UL pages (free advances) but
+  sends zero DL bytes on cfg0/cfg2 for all 8 sequence
+  variants. Framing bytes verified identical to EM file
+  frames (type2/72B, type13/1066B x2, checksums pass).
+- mdinit ioctl audit (vendor fsm_ioctl.c): AP->MD packet
+  ioctls are ENABLE_GET_SIM_TYPE (replicated), SEND_
+  BATTERY_INFO (MD_GET_BATTERY_INFO pkt, not yet sent),
+  SEND_ICUSB_NOTIFY, SET_EFUN (= soft start/stop power).
+  mdinit boot traces in /tmp/opencode/mdinit901.trace are
+  partial windows only.
