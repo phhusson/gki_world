@@ -873,6 +873,26 @@ the gkiw-fppwr test module sets them (raw CON=FUNC_1 + DAT
 sequence, which lands fine — gpg0/gph1 banks are not
 TZPC-locked like gpp0). Measured end state matches stock
 electrically (LDO=1, RST=1 post-pulse, SLEEP=1).
+Subagent hypothesis sweep (2026-12-13, all tested live
+from NWd, all negative): (1) fp-spi-sclk rate — stock HAL
+sets DOUT to speed*4=50MHz via FP_SET_SPI_CLOCK (vendor
+et5xx-spi.c), ours was 200MHz (div field 0); forcing
+div=3 changed nothing. (2) SW_CONF register is at
+sysreg+0x1004 in vendor DT (0x1008 is the usi_0_i2c
+companion; our DTS offset is wrong and should be 0x1004)
+— writing SPI(2) to 0x1004 changed nothing (vendor
+usi_v2.c skips the FP secure channel anyway, so SK/S-Boot
+own it). (3) PDMA0 PL330 at 0x1A2E0000: ID regs read sane
+(CIDR0=0x0d), IP alive/clocked; ar/aw/inst wrapper regs
+(0x1A2E4400/4420/4500) read 0 (default, SK-programmed).
+(4) GICD ITARGETSR[382]=0x01 (CPU0) — targeted fine.
+(5) Busy loops on all cores during invoke: no change.
+(6) Pin polling during arg3: gpp0 DAT reads latch (0xe0
+static, FUNC2 pads not observable), DRDY never toggles.
+CMU baseline: mux0180=0x10, div1804=0, all gates 0x300000.
+Untested remainder: invoke-time power re-sequencing
+(fppwr runs at insmod in our flow, stock HAL sequences
+right before invoke) and SK-internal USI reset/mode.
 `fpclient2`
 (`/tmp/opencode/`) does the full flow including the 2MB
 invoke buffer; `fpclient4` adds an arg-word variant for
