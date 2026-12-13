@@ -746,20 +746,26 @@ the full client flow works: PREPARE (deploy) and OPEN succeed,
 and invokes with the trustlet's required parameter shape
 (param0 = MEMREF_TEMP_INOUT of exactly 0x20000c bytes, payload at
 +4, output at +0x100008) execute — cmd18 (no-op) and cmd10 return
-0. Commands 16/17 appear to touch the sensor over SPI. Bringing
-up SPI from NWd needed two things: USI00 clocks (held enabled
-now from the srpmb probe; without them cmd16 wedges the secure
-world instantly, with them cmd16 arg0/1 return success and
-arg2 returns its error code in-band) and pinmux. The SPI1 pins
-are gpp0-0..3 (FUNC_2), but unlike other banks those fields are
-write-locked by the time Linux (or even U-Boot) runs — TZPC by
-S-Boot, which does not configure FP pins on the download path.
-A U-Boot board_init pinmux write (harness patch 0022, flashed)
-is likewise ignored (readback in 2ndstage log). cmd16 arg2
-(SPI read) returns -1 in-band and arg3 hangs waiting on the
-sensor. Next step: find the EL3/FP_CSMC path that is supposed
-to configure these pins (the monitor sets GPIO/USI registers
-for the FP CSMC package in BL), or trigger S-Boot's full
-peripheral init. `fpclient2` (`/tmp/opencode/`) does the full
-flow including the 2MB invoke buffer; `fpclient4` adds an
-arg-word variant for cmd16 probing.
+0. Commands 16/17 touch the sensor over SPI. Clocks were the
+first blocker: cmd16 wedges the secure world instantly without
+USI00 pclk/ipclk; the srpmb probe now enables and holds them
+(with them cmd16 arg0/1 return success, arg2 returns -1
+in-band). Pinmux turned out to be a red herring from NWd: the
+gpp0-0..3 fields are TZPC write-locked by the time Linux (or
+even U-Boot) runs — a U-Boot board_init write (harness patch
+0022, flashed) is ignored too (readback in the 2ndstage log) —
+but the TA itself sets pinmux via a phys:// mmap of the PERIC0
+pinctrl (fp_set_poweron_active in the trustlet), which works
+from the secure world. Sensor power GPIOs (LDO gph1-0, RST
+gpg0-7, SLEEP gpg0-6) are likewise not driven in our boot path;
+a test module (gkiw-fppwr) drives them from NWd before
+invoking. With clocks + power on, cmd16 arg2 (SPI register
+read) still returns -1 in ~2ms and arg3 (register write
+sequence) retries 40x1s waiting for sensor ACK (resp[3]==0x38)
+that never comes. The remaining failure is inside the secure
+SPI path (dev://spi / FP_CSMC in BL) with no NWd visibility.
+Next step if resumed: instrument via TA FPLOG (raise log
+level) or find the FP_CSMC SMC contract. `fpclient2`
+(`/tmp/opencode/`) does the full flow including the 2MB
+invoke buffer; `fpclient4` adds an arg-word variant for
+cmd16 probing.
