@@ -864,7 +864,15 @@ CON/PUD/DRV all 0, i.e. reset-default input/no-pull,
 electrically identical to pins_poweron_tz (drv=3 is
 meaningless on an input). DRDY is the sensor IRQ line,
 not in the master-clocked transfer path, so this cannot
-explain the ETIMEDOUT either.
+explain the ETIMEDOUT either. The "default" pinctrl pins
+(gph1-0 LDO, gpg0-7 RST, FUNC_1 outputs in stock) fare the
+same: S-Boot leaves them as inputs (measured before any
+NWd touch: gph1 CON pin0=0/DAT=0, gpg0 CON=0), the kernel
+fp_ldo/fp_sleep groups are on the same dead stub, and only
+the gkiw-fppwr test module sets them (raw CON=FUNC_1 + DAT
+sequence, which lands fine — gpg0/gph1 banks are not
+TZPC-locked like gpp0). Measured end state matches stock
+electrically (LDO=1, RST=1 post-pulse, SLEEP=1).
 `fpclient2`
 (`/tmp/opencode/`) does the full flow including the 2MB
 invoke buffer; `fpclient4` adds an arg-word variant for
