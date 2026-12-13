@@ -913,3 +913,22 @@ instead of wedging in-kernel on a non-draining host.
   ESLBLOB, DLCI60/62 minors, ECRLA relay, EXLCE post-EFUN).
   Next: stock-session isolation (EFUN transitions after MD
   reset with RIL stopped, no init traffic).
+
+## Update (Dec 13, session 6): channel map correction, sequential SABM
+
+- Thread->DLCI map from muxd4 frame bytes (octal escapes!):
+  5376=DLCI5 (CIREG/ESLBLOB/SIM relay), 5374=DLCI3 (EREG/
+  ECELL/EIMSESS), 5375=DLCI4 (ECFGSET/EAIC/ECCP/EANBR),
+  5384=DLCI6 (CGDCONT?/ECCAUSE/EIWLPLEN/EFD), 5387=DLCI9
+  (EGMC/CCWA/EAIC/ECCP/CLCC).  Earlier assignments to
+  DLCI9 (ESLBLOB) and DLCI12 (EFD) were octal misreads.
+- On correct DLCI5: ICCID? returns real ICCID, EPINC OK,
+  ESLBLOB=5 -> +ESLBLOB: 0,0,5,5 OK (no wedge).  DLCI10
+  ESLBLOB also OK.  The wedge was wrong-channel only.
+- Sequential UA-gated SABM establishment (muxd style,
+  3-way frame split header|payload|FCS): all UAs arrive.
+  EFUN=1 still refuses CME 65535 in minimal session, full
+  init session, and post-camp.  Stock (muxd session only,
+  RIL frozen after MD reset) accepts EFUN 0->1->3.
+  Remaining diff is below AT layer (kernel HS2/port state
+  or runtime data), not AT traffic or SABM packetization.

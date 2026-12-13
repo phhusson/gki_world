@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..5b2e5cc56
+index 000000000..17116b04b
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,4884 @@
+@@ -0,0 +1,5073 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -2879,7 +2879,8 @@ index 000000000..5b2e5cc56
 + * the next command early corrupts the EFUN state machine:
 + * EFUN=0 -> CME ERROR 0, EFUN=1/3 -> CME 65535). */
 +static bool ccci_at_d59_final;
-+static u8 ccci_gsm_ua_mask;	/* bitmask of DLCIs that sent UA */
++static u8 ccci_gsm_ua_mask;
++static int ccci_gsm_last_ua = -1;	/* bitmask of DLCIs that sent UA */
 +static u8 ccci_mux_acc[4096];
 +static u32 ccci_mux_acclen;
 +static void ccci_mux_feed(struct mtk_ccci *c, const u8 *data, u32 len);
@@ -3040,19 +3041,30 @@ index 000000000..5b2e5cc56
 +	*p++ = (u8)(0xFF - fcs);
 +	*p++ = 0xF9;
 +	put_unaligned_le32(p - pkt, pkt + 4);
-+	/* Stock muxd writes header and payload+FCS as
-+	 * separate write()s -> separate CCCI packets.
-+	 * Mimic that split. */
++	/* Stock muxd writes each frame as three write()s
++	 * (header | payload | FCS+flag) -> three CCCI
++	 * packets.  Mimic that split exactly. */
 +	{
 +		u8 hdr_pkt[32];
-+		/* header part: SOF..len bytes (before payload) */
++		u8 mid_pkt[528];
++		u8 tail_pkt[32];
 +		u32 hdr_len = 16 + (1 + 1 + 1 + (plen >= 128 ? 2 : 1));
++
 +		memcpy(hdr_pkt, pkt, hdr_len);
 +		put_unaligned_le32(hdr_len, hdr_pkt + 4);
 +		ccci_ring_send(c, 5, hdr_pkt, hdr_len);
-+		memmove(pkt + 16, pkt + hdr_len, (p - pkt) - hdr_len);
-+		put_unaligned_le32(16 + ((p - pkt) - hdr_len), pkt + 4);
-+		ccci_ring_send(c, 5, pkt, 16 + ((p - pkt) - hdr_len));
++		if (plen) {
++			memset(mid_pkt, 0, sizeof(mid_pkt));
++			put_unaligned_le32(12, mid_pkt + 8);
++			memcpy(mid_pkt + 16, pkt + hdr_len, plen);
++			put_unaligned_le32(16 + plen, mid_pkt + 4);
++			ccci_ring_send(c, 5, mid_pkt, 16 + plen);
++		}
++		memset(tail_pkt, 0, sizeof(tail_pkt));
++		put_unaligned_le32(12, tail_pkt + 8);
++		memcpy(tail_pkt + 16, p - 2, 2);
++		put_unaligned_le32(16 + 2, tail_pkt + 4);
++		ccci_ring_send(c, 5, tail_pkt, 16 + 2);
 +	}
 +	dev_info(c->dev, "GSM TX dlci=%u ctrl=%#x len=%u\n", dlci, ctrl, plen);
 +}
@@ -3167,6 +3179,7 @@ index 000000000..5b2e5cc56
 +			case 0x63:	/* UA */
 +				dev_info(c->dev, "GSM UA dlci=%u\n",
 +					 (addr >> 2) & 0x3F);
++				ccci_gsm_last_ua = (addr >> 2) & 0x3F;
 +				if (((addr >> 2) & 0x3F) < 8)
 +					ccci_gsm_ua_mask |=
 +						1u << ((addr >> 2) & 0x3F);
@@ -3450,6 +3463,15 @@ index 000000000..5b2e5cc56
 +		int cmd56_idx = 0;
 +		int cmd57_idx = 0;
 +		int cmd58_idx = 0;
++		int cmd12_idx = 0;
++		int cmd3_idx = 0;
++		int cmd4_idx = 0;
++		int cmd9v_idx = 0;
++		int efun_idx = 0;
++		bool efun_raw_done = false;
++		int sabm_idx = 0;
++		bool sabm_wait = false;
++		bool sabm_started = false;
 +		bool d59_wait = false;
 +
 +		int stage_iters = 0;
@@ -3668,6 +3690,15 @@ index 000000000..5b2e5cc56
 +							cmd56_idx = 0;
 +							cmd57_idx = 0;
 +							cmd58_idx = 0;
++							cmd12_idx = 0;
++							cmd3_idx = 0;
++							cmd4_idx = 0;
++							cmd9v_idx = 0;
++							efun_idx = 0;
++							efun_raw_done = false;
++							sabm_idx = 0;
++							sabm_wait = false;
++							sabm_started = false;
 +							d59_wait = false;
 +							ccci_mux_established = false;
 +							ccci_at_cmux_ready = false;
@@ -3739,15 +3770,25 @@ index 000000000..5b2e5cc56
 +					stage_iters = hs2_iters;
 +				} else if (at_sent == 3 &&
 +					   hs2_iters > stage_iters + 200) {
-+					ccci_send_at(c, "AT+CMUX=0,0,5,512\r");
-+					at_sent = 4;
-+					stage_iters = hs2_iters;
++					if (!efun_raw_done) {
++						/* Probe: EFUN=1 on raw AT
++						 * (pre-mux session). */
++						ccci_send_at(c, "AT+EFUN=1\r");
++						efun_raw_done = true;
++						stage_iters = hs2_iters;
++					} else {
++						ccci_send_at(c, "AT+CMUX=0,0,5,512\r");
++						at_sent = 4;
++						stage_iters = hs2_iters;
++					}
 +				} else if (at_sent == 4 &&
-+					   (ccci_at_cmux_ready ||
++					   (ccci_at_cmux_ready || sabm_started ||
 +					    hs2_iters > stage_iters + 2000)) {
-+					ccci_mux_established = true;
-+					ccci_mux_acclen = 0;
-+					ccci_gsm_ua_mask = 0;
++					if (!sabm_started) {
++						ccci_mux_established = true;
++						ccci_mux_acclen = 0;
++						ccci_gsm_ua_mask = 0;
++					}
 +					/* All SABMs concatenated in
 +					 * one packet: separate packets
 +					 * queued back-to-back are
@@ -3764,6 +3805,12 @@ index 000000000..5b2e5cc56
 +						};
 +						static const u8 f2[] = {
 +							0xF9, 0x0B, 0x3F, 0x01, 0x59, 0xF9,
++						};
++						static const u8 f3[] = {
++							0xF9, 0x0F, 0x3F, 0x01, 0x9B, 0xF9,
++						};
++						static const u8 f4[] = {
++							0xF9, 0x13, 0x3F, 0x01, 0x96, 0xF9,
 +						};
 +						static const u8 f61[] = {
 +							0xF9, 0xF7, 0x3F, 0x01, 0x3C, 0xF9,
@@ -3786,6 +3833,9 @@ index 000000000..5b2e5cc56
 +						static const u8 f10[] = {
 +							0xF9, 0x2B, 0x3F, 0x01, 0x8C, 0xF9,
 +						};
++						static const u8 f12[] = {
++							0xF9, 0x1B, 0x3F, 0x01, 0xD3, 0xF9,
++						};
 +						static const u8 f26[] = {
 +							0xF9, 0x6B, 0x3F, 0x01, 0xE7, 0xF9,
 +						};
@@ -3804,34 +3854,63 @@ index 000000000..5b2e5cc56
 +						static const u8 f58[] = {
 +							0xF9, 0xEB, 0x3F, 0x01, 0x31, 0xF9,
 +						};
-+						u8 pkt[256];
++						static const u8 f60[] = {
++							0xF9, 0xF3, 0x3F, 0x01, 0xFE, 0xF9,
++						};
++						/* Sequential establishment like stock
++						 * muxd: one SABM packet per DLCI,
++						 * UA-gated, DLCI59 last.  (Combined-
++						 * packet establishment leaves the
++						 * DLCI59 EFUN service rejecting
++						 * EFUN=1/3 with CME 65535.) */
++						static const struct { const u8 *f; int dlci; } sabms[] = {
++							{ f0, 0 },
++							{ f1, 1 },
++							{ f2, 2 }, { f3, 3 }, { f4, 4 },
++							{ f5, 5 },
++							{ f8, 8 },
++							{ f9, 9 },
++							{ f10, 10 }, { f12, 6 },
++							{ f26, 26 },
++							{ f45, 45 },
++							{ f54, 54 },
++							{ f55, 55 },
++							{ f56, 56 },
++							{ f57, 57 },
++							{ f58, 58 },
++							{ f61, 61 },
++							{ f60, 60 },
++							{ f59, 59 },
++						};
++						if (sabm_idx < (int)ARRAY_SIZE(sabms)) {
++							if (!sabm_wait) {
++								u8 pkt[32];
 +
-+						memset(pkt, 0, sizeof(pkt));
-+						put_unaligned_le32(0, pkt + 0);
-+						put_unaligned_le32(16 + sizeof(f0) + sizeof(f1) + sizeof(f2) + sizeof(f61) + sizeof(f59) + sizeof(f55) + sizeof(f5) + sizeof(f8) + sizeof(f9) + sizeof(f10) + sizeof(f26) + sizeof(f45) + sizeof(f54) + sizeof(f56) + sizeof(f57) + sizeof(f58), pkt + 4);
-+						put_unaligned_le32(12, pkt + 8);
-+						memcpy(pkt + 16, f0, sizeof(f0));
-+						memcpy(pkt + 16 + sizeof(f0), f1, sizeof(f1));
-+						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1), f2, sizeof(f2));
-+						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) + sizeof(f2), f61, sizeof(f61));
-+						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) + sizeof(f2) + sizeof(f61), f59, sizeof(f59));
-+						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) + sizeof(f2) + sizeof(f61) + sizeof(f59), f55, sizeof(f55));
-+						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) + sizeof(f2) + sizeof(f61) + sizeof(f59) + sizeof(f55), f5, sizeof(f5));
-+						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) + sizeof(f2) + sizeof(f61) + sizeof(f59) + sizeof(f55) + sizeof(f5), f8, sizeof(f8));
-+						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) + sizeof(f2) + sizeof(f61) + sizeof(f59) + sizeof(f55) + sizeof(f5) + sizeof(f8), f9, sizeof(f9));
-+						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) + sizeof(f2) + sizeof(f61) + sizeof(f59) + sizeof(f55) + sizeof(f5) + sizeof(f8) + sizeof(f9), f10, sizeof(f10));
-+						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) + sizeof(f2) + sizeof(f61) + sizeof(f59) + sizeof(f55) + sizeof(f5) + sizeof(f8) + sizeof(f9) + sizeof(f10), f26, sizeof(f26));
-+						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) + sizeof(f2) + sizeof(f61) + sizeof(f59) + sizeof(f55) + sizeof(f5) + sizeof(f8) + sizeof(f9) + sizeof(f10) + sizeof(f26), f45, sizeof(f45));
-+						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) + sizeof(f2) + sizeof(f61) + sizeof(f59) + sizeof(f55) + sizeof(f5) + sizeof(f8) + sizeof(f9) + sizeof(f10) + sizeof(f26) + sizeof(f45), f54, sizeof(f54));
-+						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) + sizeof(f2) + sizeof(f61) + sizeof(f59) + sizeof(f55) + sizeof(f5) + sizeof(f8) + sizeof(f9) + sizeof(f10) + sizeof(f26) + sizeof(f45) + sizeof(f54), f56, sizeof(f56));
-+						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) + sizeof(f2) + sizeof(f61) + sizeof(f59) + sizeof(f55) + sizeof(f5) + sizeof(f8) + sizeof(f9) + sizeof(f10) + sizeof(f26) + sizeof(f45) + sizeof(f54) + sizeof(f56), f57, sizeof(f57));
-+						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) + sizeof(f2) + sizeof(f61) + sizeof(f59) + sizeof(f55) + sizeof(f5) + sizeof(f8) + sizeof(f9) + sizeof(f10) + sizeof(f26) + sizeof(f45) + sizeof(f54) + sizeof(f56) + sizeof(f57), f58, sizeof(f58));
-+						ccci_ring_send(c, 5, pkt, 16 + sizeof(f0) + sizeof(f1) + sizeof(f2) + sizeof(f61) + sizeof(f59) + sizeof(f55) + sizeof(f5) + sizeof(f8) + sizeof(f9) + sizeof(f10) + sizeof(f26) + sizeof(f45) + sizeof(f54) + sizeof(f56) + sizeof(f57) + sizeof(f58));
-+						dev_info(c->dev,
-+								 "GSM TX combined SABM0/1/2\n");
++								memset(pkt, 0, sizeof(pkt));
++								put_unaligned_le32(12, pkt + 8);
++								memcpy(pkt + 16, sabms[sabm_idx].f, 6);
++								put_unaligned_le32(16 + 4, pkt + 4);
++								ccci_ring_send(c, 5, pkt, 16 + 4);
++								memset(pkt, 0, sizeof(pkt));
++								put_unaligned_le32(12, pkt + 8);
++								memcpy(pkt + 16,
++								       sabms[sabm_idx].f + 4, 2);
++								put_unaligned_le32(16 + 2, pkt + 4);
++								ccci_ring_send(c, 5, pkt, 16 + 2);
++								ccci_gsm_last_ua = -1;
++								sabm_wait = true;
++								sabm_started = true;
++								stage_iters = hs2_iters;
++							} else if (ccci_gsm_last_ua == sabms[sabm_idx].dlci ||
++								   hs2_iters > stage_iters + 600) {
++								sabm_idx++;
++								sabm_wait = false;
++							}
++						} else {
++							at_sent = 5;
++							stage_iters = hs2_iters;
++						}
 +					}
-+					at_sent = 5;
-+					stage_iters = hs2_iters;
 +				} else if (at_sent == 5 &&
 +					   (ccci_gsm_ua_mask & 1)) {
 +					/* UA0 in: (re)send SABM1
@@ -3863,6 +3942,32 @@ index 000000000..5b2e5cc56
 +						sabm_tries++;
 +					}
 +				} else if (at_sent == 8 &&
++					   hs2_iters > stage_iters + 300) {
++					/* TEMPORARY isolation probe: EFUN
++					 * transitions in a minimal session
++					 * (only SABMs done, no AT init yet).
++					 * Stock accepts 0->1->3 here; ours
++					 * refuses after full init. */
++					static const char *const efunprobe[] = {
++						"AT+EFUN=0\r",
++						"AT+EFUN?\r",
++						"AT+EFUN=1\r",
++						"AT+EFUN?\r",
++						"AT+EFUN=3\r",
++						"AT+EFUN?\r",
++					};
++
++					if (efun_idx < 6) {
++						ccci_gsm_send(c, 59, 0xEF,
++							  efunprobe[efun_idx],
++							  strlen(efunprobe[efun_idx]));
++						efun_idx++;
++						stage_iters = hs2_iters;
++					} else {
++						at_sent = 9;
++						stage_iters = hs2_iters;
++					}
++				} else if (at_sent == 9 &&
 +					   hs2_iters > stage_iters + 150) {
 +					/* Stock RIL init on DLCI59
 +					 * (muxd4.trace thread 5380):
@@ -4012,9 +4117,10 @@ index 000000000..5b2e5cc56
 +							strlen(cmd8[cmd8_idx]));
 +						cmd8_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd9_idx < 8) {
++					} else if (cmd9_idx < 12) {
 +						/* Stock DLCI9 init (muxd4 thread 5376). */
 +						static const char *const cmd9[] = {
++							"AT+ECGLA=?\r",
 +							"AT+CIREG=2\r",
 +							"AT+ECFGSET=\"report_eimsreginfo_urc\",\"1\"\r",
 +							"AT+CIREP=1\r",
@@ -4023,18 +4129,28 @@ index 000000000..5b2e5cc56
 +							"AT+ICCID?\r",
 +							"AT+EPINC\r",
 +							"AT+EXCGLA?\r",
++							"AT+ESLBLOB=5\r",
++							"AT+CMGF=0\r",
++							"AT+EC2KCPMS=\"SM\", \"SM\", \"SM\"\r",
 +						};
 +
-+						ccci_gsm_send(c, 9, 0xEF,
++						ccci_gsm_send(c, 5, 0xEF,
 +							cmd9[cmd9_idx],
 +							strlen(cmd9[cmd9_idx]));
 +						cmd9_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd10_idx < 2) {
++					} else if (cmd10_idx < 9) {
 +						/* Stock DLCI10 init (muxd4 thread 5389). */
 +						static const char *const cmd10[] = {
 +							"AT+CIREG=2\r",
 +							"AT+CIREP=1\r",
++							"AT+ICCID?\r",
++							"AT+ESLBLOB=5\r",
++							"AT+CMGF=0\r",
++							"AT+CSMS=1\r",
++							"AT+CNMI=1,2,2,1,1\r",
++							"AT+CPMS=\"SM\", \"SM\", \"SM\"\r",
++							"AT+EC2KCPMS=\"SM\", \"SM\", \"SM\"\r",
 +						};
 +
 +						ccci_gsm_send(c, 10, 0xEF,
@@ -4103,7 +4219,80 @@ index 000000000..5b2e5cc56
 +							strlen(cmd57[cmd57_idx]));
 +						cmd57_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd5_idx < 3) {
++					} else if (cmd12_idx < 7) {
++						/* Stock DLCI12 init (muxd4
++						 * thread 5384): EFD variants
++						 * precede EFUN=1 on stock. */
++						static const char *const cmd12[] = {
++							"AT+CGDCONT=?\r",
++							"AT+ECCAUSE=1\r",
++							"AT+EIWLPLEN =1\r",
++							"AT+EFD=?\r",
++							"AT+EFD=2,0,50\r",
++							"AT+EFD=2,1,150\r",
++							"AT+EFD=2,3,150\r",
++						};
++
++						ccci_gsm_send(c, 6, 0xEF,
++							cmd12[cmd12_idx],
++							strlen(cmd12[cmd12_idx]));
++						cmd12_idx++;
++						stage_iters = hs2_iters;
++					} else if (cmd3_idx < 12) {
++						/* Stock DLCI3 init (muxd4
++						 * thread 5374). */
++						static const char *const cmd3[] = {
++							"AT+EMDVER?\r",
++							"AT+EINFO=1082,401,0\r",
++							"AT+EGMR=0,9\r",
++							"AT+EPCT?\r",
++							"AT+EGMR=0,4\r",
++							"AT+CTZR=3\r",
++							"AT+ECELL=4\r",
++							"AT+EONS=1\r",
++							"AT+EIMSESS=1\r",
++							"AT+ECSQ=1\r",
++							"AT+EREG=3\r",
++							"AT+EGREG=3\r",
++						};
++
++						ccci_gsm_send(c, 3, 0xEF,
++							cmd3[cmd3_idx],
++							strlen(cmd3[cmd3_idx]));
++						cmd3_idx++;
++						stage_iters = hs2_iters;
++					} else if (cmd4_idx < 4) {
++						/* Stock DLCI4 init (muxd4
++						 * thread 5375). */
++						static const char *const cmd4[] = {
++							"AT+ECFGSET=\"disable_cs_call\",\"0\"\r",
++							"AT+EAIC=3\r",
++							"AT+ECCP=1\r",
++							"AT+EANBR=1\r",
++						};
++
++						ccci_gsm_send(c, 4, 0xEF,
++							cmd4[cmd4_idx],
++							strlen(cmd4[cmd4_idx]));
++						cmd4_idx++;
++						stage_iters = hs2_iters;
++					} else if (cmd9v_idx < 5) {
++						/* Stock DLCI9 init (muxd4
++						 * thread 5387). */
++						static const char *const cmd9v[] = {
++							"AT+EGMC=1,\"stk_call_over_ims\",1\r",
++							"AT+CCWA=1\r",
++							"AT+EAIC=3\r",
++							"AT+ECCP=1\r",
++							"AT+CLCC\r",
++						};
++
++						ccci_gsm_send(c, 9, 0xEF,
++							cmd9v[cmd9v_idx],
++							strlen(cmd9v[cmd9v_idx]));
++						cmd9v_idx++;
++						stage_iters = hs2_iters;
++					} else if (cmd5_idx < 0) {
 +						/* Stock DLCI5 init (muxd4
 +						 * thread 5374): default
 +						 * roaming + reg reporting. */
@@ -4143,10 +4332,10 @@ index 000000000..5b2e5cc56
 +						}
 +					} else {
 +						ccci_send_at(c, "AT+ERAT=6,4\r");
-+						at_sent = 9;
++						at_sent = 10;
 +						stage_iters = hs2_iters;
 +					}
-+				} else if (at_sent == 9 &&
++				} else if (at_sent == 10 &&
 +					   hs2_iters > stage_iters + 400) {
 +					/* Cycle radio off->on so the
 +					 * ERAT set (6,4) applies as the
@@ -4155,17 +4344,17 @@ index 000000000..5b2e5cc56
 +					 * is refused CME 65535 here
 +					 * even though EFUN? reads 1). */
 +					ccci_send_at(c, "AT+CFUN=0\r");
-+					at_sent = 10;
++					at_sent = 11;
 +					stage_iters = hs2_iters;
-+				} else if (at_sent == 10 &&
++				} else if (at_sent == 11 &&
 +					   hs2_iters > stage_iters + 2400) {
 +					ccci_send_at(c, "AT+CFUN=1\r");
 +					/* Manual PLMN select (numeric):
 +					 * bypass autocamp PLMN selection. */
 +					ccci_send_at(c, "AT+COPS=3,2,\"20801\"\r");
-+					at_sent = 11;
++					at_sent = 12;
 +					stage_iters = hs2_iters;
-+				} else if (at_sent == 11 &&
++				} else if (at_sent == 12 &&
 +					   hs2_iters > stage_iters + 150) {
 +					/* Stock APN provisioning on
 +					 * the data DLCI (from rild
@@ -4195,10 +4384,10 @@ index 000000000..5b2e5cc56
 +					apn_idx++;
 +					stage_iters = hs2_iters;
 +					if (apn_idx >= 16) {
-+						at_sent = 13;
++						at_sent = 14;
 +						last_cops_ns = ktime_get_ns();
 +					}
-+				} else if (at_sent == 13 && ccci_at_cops_seen &&
++				} else if (at_sent == 14 && ccci_at_cops_seen &&
 +					   apn_retried < 22 &&
 +					   hs2_iters > stage_iters + 400) {
 +					if (!time_resent) {
@@ -4226,8 +4415,8 @@ index 000000000..5b2e5cc56
 +						"AT+CREG?\r",
 +						"AT+ECELL\r",
 +						"AT+CIMI\r",
-+						"AT+EFUN=1,2\r",
-+						"AT+EFUN=3,2\r",
++						"AT+CMEE=2\r",
++						"AT+EFUN=1\r",
 +						"AT+CGATT=1\r",
 +						"AT+EIMSCFG=0,0,0,0,1,1\r",
 +						"AT+CGDCONT=1,\"IP\",\"plus.mnc001.mcc260.gprs\"\r",
@@ -4260,7 +4449,7 @@ index 000000000..5b2e5cc56
 +							strlen(act_cmds[apn_retried]));
 +					apn_retried++;
 +					stage_iters = hs2_iters;
-+				} else if (at_sent == 13 && !ccci_at_cops_seen &&
++				} else if (at_sent == 14 && !ccci_at_cops_seen &&
 +					   cops_tries < 60 &&
 +					   ktime_get_ns() - last_cops_ns >
 +					   6ULL * NSEC_PER_SEC) {
