@@ -1008,6 +1008,15 @@ GICD IGROUPR11, USI00 regs and gpp0 — allowlist excludes
 them, so no secure-view reads or mediated writes there.
 Vendor etspi MC_FC_FP_PM_RESUME/CS_SET/SUSPEND SMCs are
 suspend-cycle only and compiled out under CONFIG_TZDEV.
+Clock-gating differential: raw-clearing USI00 gate bits
+(0x202c/0x206c/0x2070 bit21) before cmd16 arg2 wedges
+the whole system (SK SMC path stalls, watchdog resets
+to fastboot; reproduced twice) versus baseline fast
+-1 return with clocks on — proving SK blowfish does
+reach USI00 MMIO/clock domain during transfers and
+fails fast on a status check with clock running.
+PL330 gating not similarly testable: its clock is
+ACPM/QCH-mediated (vendor cal-if), no MMIO gate bit.
 `fpclient2`
 (`/tmp/opencode/`) does the full flow including the 2MB
 invoke buffer; `fpclient4` adds an arg-word variant for
