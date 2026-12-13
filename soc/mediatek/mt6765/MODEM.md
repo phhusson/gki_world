@@ -2126,3 +2126,25 @@ instead of wedging in-kernel on a non-draining host.
   (identical), PMIC clkbuf (LK both chains), PM QoS
   VCORE vote + EMI BW + PBM kick (perf/thermal only,
   Everest: no logical gate found in vendor code).
+
+## Update (Dec 13, session 68): service inventory complete; volte ruled out
+
+- Stock modem-facing services: ccci_mdinit,
+  vendor.ccci_fsd, gsm0710muxd, vendor.ril-daemon-
+  mtk (mtkfusionrild), ccci_rpcd, volte_md_status,
+  volte_imsm_93, volte_stack, volte_ua, volte_imcb,
+  com.mediatek.ims (Java). Kernel threads: ccci_poll1,
+  rpc_k, udc, ipc_3/6/7/8, sys, ctrl. No icusbd
+  process on this build (ICUSB notify never sent).
+- We provide equivalents for: fsd (driver FS proxy),
+  muxd (driver GSM0710), RIL AT sequences (driver),
+  mdinit boot packets (battery/sim-type/CCB ctrl),
+  rpcd kernel ops (4005/4009/400E). Not provided:
+  userspace RPC 0x400F property queries (MD never
+  sends it in any observed boot), IMS/VoLTE stack,
+  mdlogger/monitor ports, audio consumer, SS/XCAP,
+  BIP/IT factory ports - all MD->AP or on-demand.
+- Freeze test: ALL volte_* daemons SIGSTOPped +
+  muxd/rild ctl.stopped + muxprobe EFUN on stock:
+  EFUN=1 OK, EFUN=3 OK, attach URCs normal.
+  IMS/VoLTE stack definitively not the gate.
