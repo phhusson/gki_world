@@ -2736,3 +2736,17 @@ pos/content vs stock; then ADC measSum / EDALLOW_CNF.
 - Next: identify EDEFROAM handler's FS reads in
   stock fsd trace around its sends; check EDALLOW_CNF
   completion path (DDM) in MD logs via DHL if enabled.
+
+## Update (Dec 13, session 101): EDEFROAM refused on stock too - red herring
+
+- muxd4.trace: DLCI3 (thread 5374, fd7) EDEFROAM=1 at
+  48.886/50.033 -> both answered +CME ERROR: 65535
+  (write(7,...) 48.891/50.054). DLCI8 (5386, fd18)
+  EDEFROAM=1 at 48.918 -> +CME ERROR: 65535 (48.922).
+  Identical to our session on DLCI3/5/8/59/61.
+- Conclusion: EDEFROAM=1 is broadcast-refused on stock
+  and ignored; roaming data gate is EDALLOW=1 (accepted
+  in ours). Not the attach blocker. Attach denial
+  (CEREG 0,3 + errc EE camp+18s) remains open; next
+  candidates: INFO_FILE rewrite divergence (ours writes
+  1628B post-HS2, stock never in boot window), ADC/TX.
