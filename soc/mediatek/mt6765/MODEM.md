@@ -1380,3 +1380,25 @@ instead of wedging in-kernel on a non-draining host.
 - fcn.0005f330 record format: [type][flag/len][BE ext
   len][payload]; fcn.0005f3a0 streaming variant.
   Segment data does not parse as records in plaintext.
+
+## Update (Dec 13, session 30): stock BOOTUP audit; md_attr_node exists
+
+- Re-captured stock /proc/ccci_dump BOOTUP (cold boot +
+  MD reset): AP runtime data dump is byte-identical to
+  ours except CLIB_TIME tz (stock feature[2]=0, we had
+  -60; fixed to 0). sbp=0,wmid[57], get_booting_start_id
+  0xf0000, all feature lens/support match (total 0x310).
+- CORRECTION: md_attr_node DOES exist in stock DT
+  (/proc/device-tree/md_attr_node): mediatek,
+  md_drdi_rf_set_idx=9, mediatek,md_product_name_model_id
+  =0x0f0f0f0f. Earlier "absent" conclusion was wrong.
+  Vendor INIT log: "get_md_dtsi_val 1, mediatek,
+  md_drdi_rf_set_idx -- 0x9", no "No node" line.
+- Added md_attr_node to board DTS. On-device verify:
+  DTSI_QUERY drdi ret=0 val=9, model_id ret=0
+  val=0x0f0f0f0f. EFUN=1 still CME 65535, CEREG 0,3,
+  EE camp+18s unchanged -> DRDI is not the EFUN gate,
+  but the reply is now stock-faithful.
+- Stock RPC EINT answers match ours (src_pin 1/2,
+  interrupts 0/1, dedicated 0, debounce 10, sockettype
+  0); SIM3/4 nodes absent on stock too.
