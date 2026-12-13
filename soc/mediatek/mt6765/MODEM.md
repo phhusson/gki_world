@@ -2088,3 +2088,14 @@ instead of wedging in-kernel on a non-draining host.
   have not yet isolated (timing/async completion,
   or a packet/rfc we treat as noise: ring1 IPC
   camp-time burst src=5, IMSM periodic pairs).
+
+## Update (Dec 13, session 65): IMSM daemon ruled out on stock
+
+- Stock isolation with volte_imsm_93 + volte_imcb
+  SIGSTOPped (muxprobe replacing muxd/rild): EFUN=1
+  OK, EFUN=3 OK, CEREG 0,2, +EPDN/+EIAREG attach.
+  IMSM/IMSC AP daemons are NOT the EFUN gate.
+- CCB ctrl init values audited vs libccci_util
+  register loop (guards/sizes/indices) - match.
+  Find-first (0x1012) unused by MD at boot in stock
+  traces; our always-empty reply is not the gate.
