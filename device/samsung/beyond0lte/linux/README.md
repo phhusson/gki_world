@@ -855,6 +855,16 @@ tzts_daemon, the TA or SK strings), so SK/blowfish and
 TA FPLOG levels appear compile-time. Remaining suspects
 are all SK-internal (USI reset release, sysreg mode set
 by SK itself, clock mux select in secure view).
+DRDY pin (`pins_poweron_tz` = gpa1-3 FUNC_0 input in
+stock): nobody actively configures it in our path — the
+TA helpers mmap only PERIC0 pinctrl, and NWd's fp_drdy
+group hangs off the fingerprint stub under the disabled
+usi0 parent, so spi_1 never probes. Measured gpa1
+CON/PUD/DRV all 0, i.e. reset-default input/no-pull,
+electrically identical to pins_poweron_tz (drv=3 is
+meaningless on an input). DRDY is the sensor IRQ line,
+not in the master-clocked transfer path, so this cannot
+explain the ETIMEDOUT either.
 `fpclient2`
 (`/tmp/opencode/`) does the full flow including the 2MB
 invoke buffer; `fpclient4` adds an arg-word variant for
