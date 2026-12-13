@@ -2428,3 +2428,32 @@ instead of wedging in-kernel on a non-draining host.
   disassembly works. Remaining RE: LK 47a60->479b8
   descriptor field map for per-segment VA bases, then
   SPS/D2AM context diff warm vs cold.
+
+## Update (Dec 13, session 86): EFUN semantics + RIL reset path (user query)
+
+- EFUN = MTK-proprietary AT+EFUN=<fun>[,<cause>] (ATCI
+  rmmi_efun_hdlr; added 2010 "[L4C/AT] AT+EFUN to switch
+  dual SIM mode", MAUI_02555139; modem debug
+  "fun=%d, cause=%d"). Sibling of 3GPP CFUN. Query
+  AT+EFUN? -> +EFUN: <fun>. ATCI forwards
+  MSG_ID_ATP_D2AT_EFUN_REQ to SPS/D2AM
+  ("receive efun req ps_id=%d state=%d", gates:
+  fop_config/fta, target_state/eg_state, is_sim_in_slot).
+- Modes (observed stock): boot default 0; EFUN=0 OK
+  (detach/minimum, CGATT=0); RIL normalize sends
+  EFUN=2,2 early then EFUN=0, EFUN=0,2; power-on =
+  EFUN=1 (+EFUN:1) then EFUN=3 (+EFUN:3, stock steady
+  state) -> CEREG 0,2 + attach URCs. EPOF waits on
+  "MD1's EFUN STATE".
+- RIL (pulled libmtk-ril.so from stock): power on/off
+  via RmcRadioRequestHandler::requestRadioPower /
+  RtcRadioController::moduleRequestRadioPower. Reset
+  path RmcRadioRequestHandler::resetRadio() =
+  "start to reset radio" then AT+EFUN=0, AT+ECUSD=2,2,
+  AT+EMDT=0, AT+EPOF (full teardown; re-power re-runs
+  EFUN=1/3). No EFUN-error-specific retry string/flow
+  found; framework RadioManager retries setRadioPower
+  after 200ms only while ICCID not ready.
+- Our session: EFUN=0 accepted, EFUN=1/3 CME 65535 =
+  SPS rejects transition to on-state. Consistent with
+  ps_mode/fop_config gate (firmware RE next).
