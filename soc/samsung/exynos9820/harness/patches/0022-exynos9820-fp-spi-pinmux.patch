@@ -1,0 +1,43 @@
+--- a/board/samsung/exynos-mobile/exynos-mobile.c
++++ b/board/samsung/exynos-mobile/exynos-mobile.c
+@@ -1459,8 +1459,40 @@
+ 	return 0;
+ }
+ 
++/*
++ * Fingerprint SPI1 pinmux (gpp0-0..3, PERIC0 pinctrl at 0x10430000,
++ * bank gpp0 at +0x00: CON@0x00 PUD@0x08 DRV@0x0c, 4 bits/pin).
++ * S-Boot does not configure these pins on the download path and they
++ * are write-locked (TZPC) by the time Linux runs; set FUNC_2/pull/drv
++ * here if the lock has not been applied yet.
++ */
++static void fp_spi_pinmux(void)
++{
++	void __iomem *base = (void __iomem *)0x10430000;
++	u32 v;
++
++	v = readl(base + 0x00);
++	v &= ~0xffffu;
++	v |= 0x2222;
++	writel(v, base + 0x00);
++
++	v = readl(base + 0x08);
++	v &= ~0xffffu;
++	v |= 0x0111;
++	writel(v, base + 0x08);
++
++	v = readl(base + 0x0c);
++	v &= ~0xffffu;
++	v |= 0x3333;
++	writel(v, base + 0x0c);
++
++	printf("fp-spi pinmux: CON=%08x PUD=%08x DRV=%08x\n",
++	       readl(base + 0x00), readl(base + 0x08), readl(base + 0x0c));
++}
++
+ int board_init(void)
+ {
++	fp_spi_pinmux();
+ 	return 0;
+ }
+ 

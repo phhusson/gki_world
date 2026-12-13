@@ -746,7 +746,20 @@ the full client flow works: PREPARE (deploy) and OPEN succeed,
 and invokes with the trustlet's required parameter shape
 (param0 = MEMREF_TEMP_INOUT of exactly 0x20000c bytes, payload at
 +4, output at +0x100008) execute — cmd18 (no-op) and cmd10 return
-0. Commands 16/17 appear to touch the sensor over SPI and wedge
-the secure world (no panic, just a hang); sensor bring-up via
-dev://spi is the next problem. `fpclient2` (`/tmp/opencode/`)
-does the full flow including the 2MB invoke buffer.
+0. Commands 16/17 appear to touch the sensor over SPI. Bringing
+up SPI from NWd needed two things: USI00 clocks (held enabled
+now from the srpmb probe; without them cmd16 wedges the secure
+world instantly, with them cmd16 arg0/1 return success and
+arg2 returns its error code in-band) and pinmux. The SPI1 pins
+are gpp0-0..3 (FUNC_2), but unlike other banks those fields are
+write-locked by the time Linux (or even U-Boot) runs — TZPC by
+S-Boot, which does not configure FP pins on the download path.
+A U-Boot board_init pinmux write (harness patch 0022, flashed)
+is likewise ignored (readback in 2ndstage log). cmd16 arg2
+(SPI read) returns -1 in-band and arg3 hangs waiting on the
+sensor. Next step: find the EL3/FP_CSMC path that is supposed
+to configure these pins (the monitor sets GPIO/USI registers
+for the FP CSMC package in BL), or trigger S-Boot's full
+peripheral init. `fpclient2` (`/tmp/opencode/`) does the full
+flow including the 2MB invoke buffer; `fpclient4` adds an
+arg-word variant for cmd16 probing.
