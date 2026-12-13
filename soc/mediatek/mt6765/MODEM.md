@@ -1918,3 +1918,21 @@ instead of wedging in-kernel on a non-draining host.
   interface level. Remaining path: full firmware
   RE (segment layout from LK 47078/48658 fields) to
   reach D2AM handler + gate condition directly.
+
+## Update (Dec 13, session 55): SPS xref scans all negative
+
+- Whole-dump scans (incl. staging region): no
+  movw/movt absolute pairs, no GOT entries, and no
+  pc-relative idiom targets pointing at SPS log
+  strings (0x91386xxx) or their staging pointer
+  table (dump 0x242000-0x246000 / 0x1386000-0x1387000).
+  SPS/D2AM logging must pass string *indexes* to a
+  log formatter (table in staging), never VAs.
+- Validated chunk code calls log helpers via
+  [sb+0x144] GOT function pointers with GOT-loaded
+  args - index-based convention, not yet decoded.
+- Finding the EFUN handler by string xref is a
+  dead end; remaining paths: (a) decode log-call
+  convention + scan for efun index immediate,
+  (b) segment layout from LK 47078 fields, then
+  D2AM module code identification by structure.
