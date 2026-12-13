@@ -1516,3 +1516,29 @@ instead of wedging in-kernel on a non-draining host.
   (LK/ATF decompress at boot; RAM holds plain code)
   and xref SPS "[sps] receive efun req" string VA in
   the dump to locate the EFUN handler logic.
+
+## Update (Dec 13, session 36): MD RAM dumped live; segment layout TBD
+
+- init: "mdramdump" command dumps MD RAM
+  0x8e000000+0x7e00000 (126MB) to /tmp/mdram.bin.
+  Captured after HS2: /tmp/opencode/mdram_full.bin.
+- Dump[0..0x1590000] is byte-identical to md1img
+  file (shift -0x200): the staging copy. SPS strings
+  single copy at staging VA (fileoff+0x8ffffe00,
+  e.g. "receive efun req" VA 0x913861ac) with a plain
+  pointer table in the file at dump 0x24326c.
+- Beyond 0x1590000 the dump differs (decompressed
+  segments / other sub-images loaded). movw-density
+  spikes (likely code): 0x1200000, 0x5800000,
+  0x2000000, 0x1b00000, 0x5100000. BUT movw/movt+pc
+  GOT-idiom scan (10410 triples) finds no entries
+  pointing at SPS string VAs and no dominant
+  VA-offset delta: segment VA layout in dump is not
+  0x90000000+off uniformly, or idiom is different.
+  Capstone sweep from arbitrary offsets produces
+  mirage code - validate by branch-target scoring.
+- Rizin aaa on a 10MB slice timed out (>850s, no
+  output): use small slices / capstone scoring.
+  Next: validate real code starts in dense chunks,
+  derive per-segment VA from MMM segment headers,
+  then xref SPS table base from code.

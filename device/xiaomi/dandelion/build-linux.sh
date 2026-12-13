@@ -127,7 +127,7 @@ done
 # Initramfs command dispatch: /bin/<cmd> -> /init (argv[0] dispatch).
 for cmd in batt clk cops deferred drm earpiece hp i2c i2cread i2cscan irq \
 	loopback mdalive mdbin mdboot mdbootmd mdbootmdonly mdbootromonly \
-	mdcert mdconst mddump mdimg mdk mdpower mdscan mdsram mdstate \
+	mdcert mdconst mddump mdimg mdk mdpower mdramdump mdscan mdsram mdstate \
 	mdstrings peek pinmux play power probe rec reg regs sine sndlist sound; do
 	ln -s ../init "$TMP/root/bin/$cmd"
 done

@@ -1428,6 +1428,40 @@ static void handle(const char *line)
 		mdalive_to_tty();
 	} else if (!strcmp(line, "mdsram")) {
 		mdsram_to_tty();
+	} else if (!strcmp(line, "mdramdump")) {
+		/* Dump MD RAM (0x8e000000, decompressed image)
+		 * to /tmp/mdram.bin for host-side RE.
+		 */
+		static const unsigned long long base = 0x8e000000ull;
+		static const size_t len = 0x7e00000;
+		volatile unsigned char *p = phys_map(base, len);
+		int fd = open("/tmp/mdram.bin", O_WRONLY | O_CREAT | O_TRUNC,
+			      0644);
+
+		if (!p || fd < 0) {
+			tty_printf("mdramdump: map=%p fd=%d errno=%d\n",
+				   (void *)p, fd, errno);
+		} else {
+			size_t off = 0;
+
+			while (off < len) {
+				size_t chunk = len - off;
+				ssize_t w;
+
+				if (chunk > 0x100000)
+					chunk = 0x100000;
+				w = write(fd, (const void *)(p + off), chunk);
+				if (w <= 0)
+					break;
+				off += (size_t)w;
+			}
+			fsync(fd);
+			tty_printf("mdramdump: wrote %zu/%zu bytes errno=%d\n",
+				   off, len, errno);
+			munmap((void *)p, len);
+		}
+		if (fd >= 0)
+			close(fd);
 	} else if (!strcmp(line, "mdboot")) {
 		md_boot_layout = 0;
 		mdboot_to_tty();
@@ -2008,7 +2042,7 @@ static const char *const gkiw_commands[] = {
 	"hp", "i2c", "i2cread", "i2cscan", "irq", "loopback", "ls",
 	"mdalive", "mdbin", "mdboot", "mdbootmd", "mdbootmdonly",
 	"cops", "mdbootromonly", "mdcert", "mdconst", "mddump", "mdimg", "mdk",
-	"mdpower", "mdscan", "mdsram", "mdstate", "mdstrings", "pinmux",
+	"mdpower", "mdramdump", "mdscan", "mdsram", "mdstate", "mdstrings", "pinmux",
 	"peek", "play", "power", "probe", "pstore", "rec", "reg", "regs", "reset",
 	"sine", "sndlist", "sound", "udc", "uname",
 	NULL,
