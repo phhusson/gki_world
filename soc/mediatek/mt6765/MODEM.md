@@ -2250,3 +2250,16 @@ instead of wedging in-kernel on a non-draining host.
 - Two review subagents launched (Muse Ember 1.1
   Free + SubQ Savant 1.4 Free) per user request;
   Gemini 4 Hydrogen blocked by OpenRouter credit cap.
+
+## Update (Dec 13, session 76): assert descriptor tables located
+
+- Errc assert descriptors (file VA + line words
+  8832/8848/8864...) exist in decompressed data
+  region (e.g. pool at dump 0x5515c08). No code
+  xrefs found by rizin to them (index-based again).
+- LR 0x904fcda8 segment base still unknown; errc
+  code is compressed in staging, decompressed
+  elsewhere with segment-specific VA base.
+- Two review subagents running (Muse Ember 1.1
+  Free ses_d9003f379ffe5VB2dTQQqz1BMl, SubQ Savant
+  1.4 Free ses_d9003f378ffeStxsFOuIC2Quj2).
