@@ -1798,3 +1798,25 @@ instead of wedging in-kernel on a non-draining host.
   fields -> descriptor +8 (src off), +0xc (load VA),
   +0x14 (align), yielding full segment VA layout
   for dump RE.
+
+## Update (Dec 13, session 49): section descriptor format; LR not located
+
+- Sub-image section descriptor (48B at hdr+0x30):
+  {magic 0x58891689, file_off=0x200, type=1,
+  load_field (md1rom 0x01000000, drdi/dsp 0), 0,
+  align=0x10, 0, 0, -1 x4}. Only ONE descriptor per
+  sub-image in file (plain); inner segment headers
+  at payload+0x830 are the encrypted per-segment
+  table decrypted by ATF to load VAs.
+- EE LR (0x904fcda8) decodes cleanly under neither
+  base 0x90000000 (dump_off 0x4fcda8) nor AP-identity
+  0x8e000000 (dump_off 0x6fcda8): errc code segment
+  VA base is segment-specific, still unknown.
+- LK chain: 488f0 body -> 475d8 (47590 alloc 0x400
+  hdr + 47078 MMM tag parser) + 47600 (descriptor
+  globals, count=3) -> 48658 (find type==1 seg,
+  walker 480ac: dst = desc+0xc + align_up(acc,
+  desc+0x14) over sub-hdrs 0x58881688).
+- Next: finish 47078 field mapping (MMM record ->
+  desc +8 src-off, +0xc load VA, +0x14 align) to
+  get segment VA layout; then D2AM code/data diff.
