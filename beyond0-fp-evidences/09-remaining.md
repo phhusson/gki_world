@@ -87,6 +87,21 @@ use plain FINGER for any file-based deploy. Prior: low.
 Falsifier: find \x02 image (RPMB-resident? SK builtin?) — likely
 same encryption wall as SK itself.
 
+## Hybrid boot attempt (stock kernel + our ramdisk) — inconclusive
+
+Built hybrid-stockkernel.img: stock recovery kernel (raw
+Image 44.5 MB from recovery-live sda15, no appended DTB) +
+bootloader DTB dump (~/tmp/s10e/fdt, 367462 B, via mkbootimg
+v2 --dtb) + unmodified mainline ramdisk (Alpine/busybox,
+gkiw-adbd). fastboot boot accepted the image but no adb
+appeared within 200 s; device fell back to U-Boot fastboot
+(early panic/hang before gadget init, or ramdisk init hang
+on vendor kernel). No pstore record; U-Boot log buffer gave
+no hybrid-boot lines. Phone recovered via fastboot boot of
+mainline image, stack reloaded, baseline re-verified.
+Diagnosing further needs serial console capture (UART_DBG)
+or ramdisk adaptation for vendor-kernel expectations.
+
 ## 5. Sensor hardware dead
 
 Would explain everything, contradicts "works on stock ROM".
