@@ -2263,3 +2263,13 @@ instead of wedging in-kernel on a non-draining host.
 - Two review subagents running (Muse Ember 1.1
   Free ses_d9003f379ffe5VB2dTQQqz1BMl, SubQ Savant
   1.4 Free ses_d9003f378ffeStxsFOuIC2Quj2).
+
+## Update (Dec 13, session 77): line-table identified; VA refs absent
+
+- Dump 0x5515bd0 region is an ascending line-number
+  array (0x21b0,0x21c0,... step 16) - image line
+  table, not assert descriptors. No VA refs to it
+  under any candidate base in dump.
+- RE status: segment VA layout + D2AM handler
+  location remain unsolved after extensive scans.
+  Subagent reviews pending (Muse + Savant).
