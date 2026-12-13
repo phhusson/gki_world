@@ -2628,3 +2628,25 @@ instead of wedging in-kernel on a non-draining host.
 - SPS handler location blocked on sb/GOT layout for
   staging segment. Next: find sb setup in staging
   segment entry (segment init code sets r9).
+
+## Update (Dec 13, session 96): sb setup hunt negative
+
+- movw/movt r9 loads in staging VA range: 0.
+  add r9,pc,#imm in validated staging funcs: 0.
+  Any r9-dest writes: 57, all mov sb,rX/add sb,r4
+  arithmetic uses (sb as callee-saved GP), incl.
+  desynced false positives (0x7bda52 site decodes
+  to branches at 0xffe69xxx - garbage). The >=70
+  insn validation criterion is unreliable in dense
+  Thumb regions (6142 false starts).
+- Vendor let_md_go only writes MD_BOOT_VECTOR_EN=1
+  (address fixed in MD ROM reset vector) - no entry
+  VA exposed to anchor sb setup.
+- RE status: SPS handler still unlocated. Remaining
+  credible paths: (a) device-side: peek MD RAM for
+  SPS ctx via known staging VA of log table +
+  handler search from table-referencing code in
+  *decompressed* segments (sb-GOT there); (b) accept
+  AP-side completeness and park modem at HS2/AT
+  (MCC/MNC works) pending segment VA derivation
+  from LK tag values via U-Boot memory dump.
