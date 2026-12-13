@@ -54,7 +54,12 @@ ISPENDR12=0. Writing IGROUPR12 bit30 from NWd is also ignored
 128 reads of 0x00, all in unimplemented range ≥512 — no
 Group0-visible SPIs. Polling ISPENDR12 bit30 during arg2:
 IRQ never fires (consistent with PIO polling; vendor driver
-uses IRQ only on DMA path). EL3 firmware (identical in both
+uses IRQ only on DMA path). Stock confirmation (GSI, vendor
+kernel, successful FP unlock): /proc/interrupts GIC 414
+(spi-s3c64xx registered by NWd driver) stays 0 on all CPUs
+after unlock — stock transfers are PIO-polled too. ACPM
+debugfs log_level readback is counter-like garbage; writes
+have no effect (not a usable knob). EL3 firmware (identical in both
 chains — S-Boot-direct boots fail the same) owns the secure
 assignment; NWd cannot alter or read it. EL3 SFR SMC reads
 denied (-1, allowlist). U-Boot patch 0023 touched the wrong
