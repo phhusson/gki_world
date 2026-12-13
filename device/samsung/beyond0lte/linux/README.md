@@ -890,9 +890,11 @@ own it). (3) PDMA0 PL330 at 0x1A2E0000: ID regs read sane
 (6) Pin polling during arg3: gpp0 DAT reads latch (0xe0
 static, FUNC2 pads not observable), DRDY never toggles.
 CMU baseline: mux0180=0x10, div1804=0, all gates 0x300000.
-Untested remainder: invoke-time power re-sequencing
-(fppwr runs at insmod in our flow, stock HAL sequences
-right before invoke) and SK-internal USI reset/mode.
+Invoke-time power re-sequencing (rmmod+insmod fppwr
+immediately before arg2, stock HAL sequences right
+before invoke) also changed nothing. Remainder is
+SK-internal USI reset/mode state, not NWd-fixable with
+anything found so far.
 `fpclient2`
 (`/tmp/opencode/`) does the full flow including the 2MB
 invoke buffer; `fpclient4` adds an arg-word variant for
