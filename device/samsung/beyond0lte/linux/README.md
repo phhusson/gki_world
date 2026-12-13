@@ -1017,6 +1017,12 @@ reach USI00 MMIO/clock domain during transfers and
 fails fast on a status check with clock running.
 PL330 gating not similarly testable: its clock is
 ACPM/QCH-mediated (vendor cal-if), no MMIO gate bit.
+Samsung Pay TA (system partition, 53454d655345,
+32-bit, SPI port 2, same gtoSPI APDU stack as
+esecom): deploys/opens; invoke expects
+param_types==0x65 and valid tciMessage APDU headers
+— zero-payload invokes SIGSEGV the TA (SK isolates
+it), so no SPI differential data from this avenue.
 `fpclient2`
 (`/tmp/opencode/`) does the full flow including the 2MB
 invoke buffer; `fpclient4` adds an arg-word variant for
