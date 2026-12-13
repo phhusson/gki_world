@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..c8973342b
+index 000000000..773c161e5
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,4351 @@
+@@ -0,0 +1,4439 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -3009,7 +3009,10 @@ index 000000000..c8973342b
 +	put_unaligned_le32(12, pkt + 8);	/* CCCI_UART2_TX */
 +	put_unaligned_le32(0, pkt + 12);
 +	*p++ = 0xF9;			/* SOF (basic option) */
-+	*p++ = (u8)((dlci << 2) | 1);	/* addr, CR=0 (probe variant), EA=1 */
++	/* addr: EA=1, CR=1 (TE initiator, as stock muxd
++	 * frames).  CR=0 worked for most AT services but
++	 * EFUN on DLCI59 fails CME 65535 with CR=0. */
++	*p++ = (u8)((dlci << 2) | 3);
 +	fcs = ccci_gsm_fcs8[fcs ^ p[-1]];
 +	*p++ = ctrl;
 +	fcs = ccci_gsm_fcs8[fcs ^ ctrl];
@@ -3424,6 +3427,8 @@ index 000000000..c8973342b
 +		int sabm_tries = 0;
 +		int apn_idx = 0;
 +		int apn_retried = 0;
++		int cmd59_idx = 0;
++		int sim61_idx = 0;
 +
 +		int stage_iters = 0;
 +		int cops_tries = 0;
@@ -3626,6 +3631,8 @@ index 000000000..c8973342b
 +							sabm_tries = 0;
 +							apn_idx = 0;
 +							apn_retried = 0;
++							cmd59_idx = 0;
++							sim61_idx = 0;
 +							ccci_mux_established = false;
 +							ccci_at_cmux_ready = false;
 +							ccci_gsm_ua_mask = 0;
@@ -3725,13 +3732,19 @@ index 000000000..c8973342b
 +						static const u8 f61[] = {
 +							0xF9, 0xF7, 0x3F, 0x01, 0x3C, 0xF9,
 +						};
++						/* DLCI59: stock RIL's
++						 * EFUN/ERAT service channel
++						 * (muxd trace: addr 0xEF). */
++						static const u8 f59[] = {
++							0xF9, 0xEF, 0x3F, 0x01, 0xF3, 0xF9,
++						};
 +						u8 pkt[64];
 +
 +						memset(pkt, 0, sizeof(pkt));
 +						put_unaligned_le32(0, pkt + 0);
 +						put_unaligned_le32(16 + sizeof(f0) +
 +								   sizeof(f1) + sizeof(f2) +
-+								   sizeof(f61),
++								   sizeof(f61) + sizeof(f59),
 +								   pkt + 4);
 +						put_unaligned_le32(12, pkt + 8);
 +						memcpy(pkt + 16, f0, sizeof(f0));
@@ -3741,9 +3754,13 @@ index 000000000..c8973342b
 +						       f2, sizeof(f2));
 +						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) +
 +						       sizeof(f2), f61, sizeof(f61));
++						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) +
++						       sizeof(f2) + sizeof(f61),
++						       f59, sizeof(f59));
 +						ccci_ring_send(c, 5, pkt,
 +							16 + sizeof(f0) + sizeof(f1) +
-+							sizeof(f2) + sizeof(f61));
++							sizeof(f2) + sizeof(f61) +
++							sizeof(f59));
 +						dev_info(c->dev,
 +							 "GSM TX combined SABM0/1/2\n");
 +					}
@@ -3780,10 +3797,72 @@ index 000000000..c8973342b
 +						sabm_tries++;
 +					}
 +				} else if (at_sent == 8 &&
-+					   hs2_iters > stage_iters + 200) {
-+					ccci_send_at(c, "AT+ERAT=6,4\r");
-+					at_sent = 9;
-+					stage_iters = hs2_iters;
++					   hs2_iters > stage_iters + 150) {
++					/* Stock RIL init on DLCI59
++					 * (muxd4.trace thread 5380):
++					 * SBP customization, SIM
++					 * config, EFUN radio power
++					 * sequence.  Sent one command
++					 * per tick; a burst pipelined
++					 * onto DLCI59 ERRORs and
++					 * disturbs camping. */
++					static const char *const cmd59[] = {
++						"AT+ES3G?\r",
++						"AT+ESBP=7,\"SBP_T_PLUS_W\"\r",
++						"AT+ESBP=7,\"SBP_GEMINI_LG_WG_MODE\"\r",
++						"AT+EPSB?\r",
++						"AT+EGRAT=6\r",
++						"AT+ES3G?\r",
++						"ATE0Q0V1\r",
++						"AT+CMEE=1\r",
++						"AT+CMER=1,0,0,2,0\r",
++						"AT+EAPVSIM?\r",
++						"AT+EAPVSIM=0\r",
++						"AT+ICCID=1\r",
++						"AT+ESIMS=1\r",
++						"AT+ECFGSET=\"disable_sms\", \"0\"\r",
++						"AT+ESIMS\r",
++						"AT+CSCS=\"UCS2\"\r",
++						"AT+EGTP=1\r",
++						"AT+EMPPCH=1\r",
++						"AT+ESADM=3\r",
++						"AT+EBOOT=1\r",
++						"AT+EDSBP=2\r",
++						"AT+EPOC\r",
++						"AT+EFUN=0\r",
++						"AT+ESLOTSINFO=1\r",
++						"AT+EFUN=0,2\r",
++						"AT+EFUN=0,2\r",
++						"AT+ERAT=6,4\r",
++						"AT+EFUN=1\r",
++						"AT+EFUN=3\r",
++					};
++
++					if (cmd59_idx < (int)ARRAY_SIZE(cmd59)) {
++						ccci_gsm_send(c, 59, 0xEF,
++							cmd59[cmd59_idx],
++							strlen(cmd59[cmd59_idx]));
++						cmd59_idx++;
++						stage_iters = hs2_iters;
++					} else if (sim61_idx < 5) {
++						/* Stock DLCI61 SIM
++						 * selection (muxd4 fd11):
++						 * pick USIM app for slot 1. */
++						static const char *const sim61[] = {
++							"AT+ESIMAPP=1,0\r",
++							"AT+CPIN?\r",
++							"AT+ETESTSIM?\r",
++							"AT+ESLOTSINFO?\r",
++							"AT+ESIMINFO=0\r",
++						};
++
++						ccci_send_at(c, sim61[sim61_idx++]);
++						stage_iters = hs2_iters;
++					} else {
++						ccci_send_at(c, "AT+ERAT=6,4\r");
++						at_sent = 9;
++						stage_iters = hs2_iters;
++					}
 +				} else if (at_sent == 9 &&
 +					   hs2_iters > stage_iters + 400) {
 +					ccci_send_at(c, "AT+CFUN=1\r");
@@ -3828,7 +3907,7 @@ index 000000000..c8973342b
 +						last_cops_ns = ktime_get_ns();
 +					}
 +				} else if (at_sent == 13 && ccci_at_cops_seen &&
-+					   apn_retried < 16 &&
++					   apn_retried < 22 &&
 +					   hs2_iters > stage_iters + 400) {
 +					if (!time_resent) {
 +						time_resent = true;
@@ -3854,6 +3933,7 @@ index 000000000..c8973342b
 +						"AT+CGATT?\r",
 +						"AT+CREG?\r",
 +						"AT+ECELL\r",
++						"AT+CEER\r",
 +						"AT+EIAREG?\r",
 +						"AT+EFUN=3\r",
 +						"AT+CGATT=1\r",
@@ -3862,13 +3942,21 @@ index 000000000..c8973342b
 +						"AT+CGACT=1,1\r",
 +						"AT+EAPNACT=1,\"ims\",\"ims\",0\r",
 +						"AT+EAPNACT=1,\"plus\",\"default\",0\r",
++						"AT+CEER\r",
++						/* Identity + latched cause
++						 * after the attach attempts.
++						 */
++						"AT+CGSN\r",
++						"AT+EGMR=0,10\r",
++						"AT+EGMR=0,11\r",
++						"AT+CEER\r",
 +					};
 +
 +					if (apn_retried == 2 || apn_retried == 3)
 +						ccci_gsm_send(c, 2, 0xEF,
 +							act_cmds[apn_retried],
 +							strlen(act_cmds[apn_retried]));
-+					else if (apn_retried < 14)
++					else if (apn_retried < 15 || apn_retried >= 18)
 +						ccci_send_at(c, act_cmds[apn_retried]);
 +					else
 +						ccci_gsm_send(c, 1, 0xEF,
