@@ -1228,3 +1228,29 @@ instead of wedging in-kernel on a non-draining host.
   CRC32 poly at 0x899fc (verify-only crypto?).
   LK xref methods exhausted: pool/GOT/movw/ADR/
   anchor patterns all zero even for must-ref strings.
+
+## Update (Dec 13, session 22): LK crypto cluster + decompressor hunt
+
+- fcn.00059474 = lazy singleton getter for storage
+  descriptor (init cb +0xc, read [desc+0x10], alt
+  [desc+0x14], ops [desc+8]); 29 callsites (generic
+  block-device layer, not modem-specific).
+- fcn.000480ac walker: sub-image hdrs (magic
+  0x58881688) -> fcn.00047c7c -> fcn.0004d14c ->
+  dispatchers 594b8/59520 (storage read). Alternate
+  path via flag bit0 -> fcn.00047dd8 -> crypto
+  cluster 0x60xxx: orchestrator fcn.00061388 (init
+  60bc4/60a38/60aa4, getkey 60af8, process 60cc0,
+  final 60ad0, cleanup 5fb70).
+- fcn.00060cc0 = state machine (states 0/1/2, indirect
+  handlers via [r5+r4] table, calls fcn.00061fb8
+  image-magic checker 0x58881688). State-1 handler
+  (0x60e1a) is a NUL-terminated string copy (max 0x1f)
+  - suggests 60cc0 is a stream/record reader, not
+  raw LZ77. No AES S-box in LK; SHA256 K-table at
+  0x9638c, CRC32 poly at 0x899fc (verify helpers).
+- md1rom segment data (~0x860): no zlib/gzip/raw-
+  inflate/LZ4 stream found at any offset 0x840-0x900
+  (tolerant partial-output trials). Format remains
+  unidentified - likely MTK proprietary LZ77 in
+  60cc0 handlers or 47dd8 callees (67040/61388/5e998).
