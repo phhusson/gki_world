@@ -2336,3 +2336,23 @@ instead of wedging in-kernel on a non-draining host.
   SPS logs - the observability blocker; (c) CCIF
   register CON/BUSY/TCH/RCH/ACK diff at HS2 both chains;
   (d) live battery voltage instead of fixed 4200mV.
+
+## Update (Dec 13, session 81): WRONG stock image flashed - phone held, recovery needed
+
+- Mistake: flashed /tmp/opencode/boot-stock.img (57MB,
+  header kernel_addr 0x10008000, NOT dandelion stock)
+  into boot for the fsd-stall timing test, instead of
+  device/xiaomi/dandelion/evidence/raw/boot.img
+  (64MB, md5 fd7724a90641fbc2f0d82f31960bff87, the image
+  all prior stock sessions used).
+- Result: phone hangs in LK->bad-image boot, absent
+  from USB (adb/fastboot/lsusb) for >18 min over polls.
+  Watchdog cycles never enumerate (LK only enumerates
+  in fastboot). No remote recovery path.
+- Recovery (physical): hold Vol-Down + Power until
+  fastboot (MTK logo/fastboot screen), then flash
+  .bootloader/build-dandelion-uboot/gkiw-2ndstage-flash.img
+  to restore U-Boot recovery in boot. Do NOT use
+  /tmp/opencode/boot-stock.img again.
+- fsd-stall timing test NOT run. All other session-80
+  results stand (pushed 7b2f990).
