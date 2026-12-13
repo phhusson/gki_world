@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..e58c35e02
+index 000000000..c8973342b
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,4343 @@
+@@ -0,0 +1,4351 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -2600,7 +2600,7 @@ index 000000000..e58c35e02
 +				if (idx >= 0 && frag_checks < 12) {
 +					char full[512];
 +					struct file *bf;
-+					static u8 cmpbuf[8192];
++					static u8 cmpbuf[16384];
 +					loff_t bpos = wpos;
 +					ssize_t bn;
 +					int diff = -1;
@@ -3320,7 +3320,7 @@ index 000000000..e58c35e02
 +	put_unaligned_le16(20, pkt + 42);		/* msg_len (incl hdr) */
 +	put_unaligned_le32((u32)sec, pkt + 44);
 +	put_unaligned_le32((u32)(sec >> 32), pkt + 48);
-+	put_unaligned_le32(0, pkt + 52);		/* tz_minuteswest */
++	put_unaligned_le32((u32)-60, pkt + 52);	/* tz_minuteswest (CET) */
 +	put_unaligned_le32(0, pkt + 56);		/* tz_dsttime */
 +	ccci_ring_send(c, 1, pkt, sizeof(pkt));
 +}
@@ -3420,6 +3420,7 @@ index 000000000..e58c35e02
 +		bool hs2_done = false;
 +		int at_sent = 0;
 +		bool time_sent = false;
++		bool time_resent = false;
 +		int sabm_tries = 0;
 +		int apn_idx = 0;
 +		int apn_retried = 0;
@@ -3621,6 +3622,7 @@ index 000000000..e58c35e02
 +						if (at_sent >= 4) {
 +							at_sent = 0;
 +							time_sent = false;
++							time_resent = false;
 +							sabm_tries = 0;
 +							apn_idx = 0;
 +							apn_retried = 0;
@@ -3828,6 +3830,12 @@ index 000000000..e58c35e02
 +				} else if (at_sent == 13 && ccci_at_cops_seen &&
 +					   apn_retried < 16 &&
 +					   hs2_iters > stage_iters + 400) {
++					if (!time_resent) {
++						time_resent = true;
++						ccci_send_time(c);
++						dev_info(c->dev,
++							 "re-sent IPC time sync at camp\n");
++					}
 +					/* EAPNACT may only be accepted
 +					 * once registered (and PS-attached
 +					 * / IMS-configured): after camp,
@@ -3840,7 +3848,7 @@ index 000000000..e58c35e02
 +					static const char *const act_cmds[] = {
 +						"AT+ECSQ\r",
 +						"AT+ERAT?\r",
-+						"AT+CEREG=2\r",
++						"AT+CEREG=4\r",
 +						"AT+CEREG?\r",
 +						"AT+CGREG?\r",
 +						"AT+CGATT?\r",
