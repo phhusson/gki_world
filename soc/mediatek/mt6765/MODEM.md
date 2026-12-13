@@ -1254,3 +1254,23 @@ instead of wedging in-kernel on a non-draining host.
   (tolerant partial-output trials). Format remains
   unidentified - likely MTK proprietary LZ77 in
   60cc0 handlers or 47dd8 callees (67040/61388/5e998).
+
+## Update (Dec 13, session 23): AT diff vs stock complete
+
+- Full muxd4 TE->MD diff vs driver: DLCI59/61/1/2/6/
+  10/27/54/55/56/57/58/60 missing-base = none except
+  DLCI61 ECAINFO?/ELTEBWINFO (info queries). DLCI5
+  missing EWIFI*/CGLA/ECLCK (SIM-toolkit/WiFi threads).
+- Live stock DLCI59 probe: ESBP=7 SBP_T_PLUS_W ->
+  +ESBP: 1 OK; GEMINI -> +ESBP: 0 OK; EPSB? ->
+  +EPSB: 1023 - byte-identical to ours. ESBP? ->
+  +ESBP: 0,234,"<blob>","<blob>".
+- LK dispatchers: fcn.00059474 = lazy singleton
+  (storage desc init-flag +0, arg +4, ops +8, initcb
+  +0xc, read fn +0x10, alt +0x14). fcn.00047dd8 ->
+  crypto cluster 0x60xxx (61388 orchestrator;
+  60cc0 state machine states 0/1/2 with handler
+  table via [r5+r4]; state1 = string copy max 0x1f).
+  No AES S-box in LK; SHA256 K at 0x9638c, CRC32
+  poly at 0x899fc. Decompressor still unidentified
+  inside 60cc0 handlers / 47dd8 callees.
