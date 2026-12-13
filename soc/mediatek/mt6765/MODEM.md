@@ -2110,3 +2110,19 @@ instead of wedging in-kernel on a non-draining host.
   from fsm control log there). Benign, not gate.
 - Stock control log shows only HS1/HS2 messages;
   no CCISM ack visible - handler is silent.
+
+## Update (Dec 13, session 67): TrustZone/SIM-lock ruled out
+
+- Stock /proc/config.gz: CONFIG_MTK_SIM_LOCK_POWER_
+  ON_WRITE_PROTECT is NOT set (path dead). MicroTrust
+  TEE present (keymaster/fp) with no CCCI/modem role
+  in vendor eccci code. No TA involvement in modem
+  boot/FS/SIM on this device.
+- Stock cmdline: opt_sim_count=2, sku=dsds, chipid
+  present. MD does not read cmdline; kernel sim_mode
+  reaches MD only via AT (ESBP GEMINI) + MD_SIM_TYPE
+  enable packet (reserved=1, replicated).
+- Outside-CCCI stock activities audited: PMIC VMODEM
+  (identical), PMIC clkbuf (LK both chains), PM QoS
+  VCORE vote + EMI BW + PBM kick (perf/thermal only,
+  Everest: no logical gate found in vendor code).
