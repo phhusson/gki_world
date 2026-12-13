@@ -1782,3 +1782,19 @@ instead of wedging in-kernel on a non-draining host.
   still open; deep RE continues next turn via
   load_modem_image body disasm (0x488f0) to find the
   descriptor builder + MMM field mapping.
+
+## Update (Dec 13, session 48): LK parser chain located
+
+- load_modem_image body (0x488f0) calls info finder
+  fcn.000477b4 (name->type 0x10000/0x10001/0x20000),
+  then fcn.00047600 (allocs descriptor globals,
+  count=3 at +0x10), fcn.000475d8 -> fcn.00047590
+  (alloc 0x400 header buf) -> fcn.00047078 (next:
+  MMM parser building descriptors). Walker
+  fcn.000480ac dst = desc+0xc + align_up(offset,
+  desc+0x14) accumulating over sub-image hdrs
+  (magic 0x58881688); desc+8 passed as src base.
+- Next: disassemble fcn.00047078 to map MMM record
+  fields -> descriptor +8 (src off), +0xc (load VA),
+  +0x14 (align), yielding full segment VA layout
+  for dump RE.
