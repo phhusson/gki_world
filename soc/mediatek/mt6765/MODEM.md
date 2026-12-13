@@ -1484,3 +1484,20 @@ instead of wedging in-kernel on a non-draining host.
   (vendor C2K_FLOW_CTRL_MSG; we never send), EMI MPU
   region30 programming (we set; vendor kernel does
   not - LK/ATF domain).
+
+## Update (Dec 13, session 34): peek cmd; SCP in reset; EMI MPU is ATF's
+
+- initramfs: added generic "peek <phys> [n]" command
+  (via /dev/mem phys_map) + /bin/peek symlink.
+- SCP state in mainline boot: cfg reg 0x105c0000 = 0
+  (core in reset). LK load_scp stages the image in
+  both chains, but only the vendor kernel SCP driver
+  (reset_scp: copy staging->SRAM, write 1 to release)
+  starts it. MD has SCPCCISMCORE queues (MD<->SCP),
+  likely audio/sensor - deprioritized for EFUN but
+  SCP-not-running is a confirmed session diff.
+- EMI MPU: probe at boot_store shows regions already
+  ATF-programmed (region30: 0x4e000000-0x5dff0000,
+  apc0=0xba8b60). Our ccci_emim_set(30, 0x8e000000..)
+  SMCs return -4 (no effect) - ATF values intact in
+  both chains. Not the gate; our set is dead code.

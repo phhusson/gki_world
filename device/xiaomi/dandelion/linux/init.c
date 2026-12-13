@@ -1333,6 +1333,32 @@ static void handle(const char *line)
 		pinmux_to_tty();
 	} else if (!strcmp(line, "power")) {
 		list_to_tty("/sys/class/power_supply");
+	} else if (!strncmp(line, "peek ", 5)) {
+		/* peek <phys-hex> [nwords]: dump MMIO words via /dev/mem */
+		unsigned long long phys = strtoull(line + 5, NULL, 0);
+		unsigned int n = 16;
+		const char *sp = strchr(line + 5, ' ');
+
+		if (sp)
+			n = (unsigned int)strtoul(sp + 1, NULL, 0);
+		if (n > 256)
+			n = 256;
+		{
+			volatile unsigned char *p = phys_map(phys & ~0xfffull,
+								 0x1000);
+			unsigned int base = (unsigned int)(phys & 0xfff);
+			unsigned int k;
+
+			if (!p) {
+				tty_printf("peek: mmap %#llx failed\n", phys);
+			} else {
+				for (k = 0; k < n; k++)
+					tty_printf("%#llx: %#010x\n",
+						   phys + k * 4,
+						   MR(p, base + k * 4));
+				munmap((void *)p, 0x1000);
+			}
+		}
 	} else if (!strcmp(line, "reg")) {
 		list_to_tty("/sys/class/regulator");
 	} else if (!strcmp(line, "sound")) {
@@ -1983,7 +2009,7 @@ static const char *const gkiw_commands[] = {
 	"mdalive", "mdbin", "mdboot", "mdbootmd", "mdbootmdonly",
 	"cops", "mdbootromonly", "mdcert", "mdconst", "mddump", "mdimg", "mdk",
 	"mdpower", "mdscan", "mdsram", "mdstate", "mdstrings", "pinmux",
-	"play", "power", "probe", "pstore", "rec", "reg", "regs", "reset",
+	"peek", "play", "power", "probe", "pstore", "rec", "reg", "regs", "reset",
 	"sine", "sndlist", "sound", "udc", "uname",
 	NULL,
 };
