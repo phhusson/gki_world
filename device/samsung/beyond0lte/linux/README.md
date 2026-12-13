@@ -794,8 +794,23 @@ abort; caller BAuth_Cancel; TA switch handles ids
 "property get/set" label was wrong), 11=invalid,
 12=Control_OP (sub-ops 0x43/0x51/0x52/0x0c/0x25 in header),
 13=Hat_OP, 14=Template_Migration, 15=invalid,
-16=Type_Check (arg selects sensor query subcase 2..19;
-arg2=ID/status read, arg3=register write sequence),
+16=Type_Check (arg selects sensor query subcase 2..19
+via jump table at 0xa64ac: arg2->0x9590 (cmd1-framing
+read, checks resp[2]==1/resp[5]==0x28 then FE pattern),
+arg3->0x9370 (register-write sequence), args
+4/5/8/9/13->0x9198 (full ET5xx type-check: ready
+0x00==0xAA, then FD/FE/FF + 0x20/0x21/0x23/0x24 reads
+with per-chip pattern branches — ET516B FE=0x10,
+ET510C reg21=0x66, ET510D/ET520 FD=3, ET523 FD=0/
+FE=0x17 at 0x961c-0x962c -> success 0x97a4; arg value
+discarded after dispatch, all five run identical code),
+args 7/11/12/17/18->0x8f70 (other-family ID check),
+arg6->0x9070, arg10->0x8f00, args 14/15/16->0x94a8,
+arg19->0x9490. Stock NWd arg is a bauthserver-supplied
+sensor-type enum (BAuth_Type_Check caller struct word0,
+service field set at init; exact ET523 enum value not
+pinned statically). Our test arg=2 is a valid in-range
+probe sharing the ET523 FE=0x17 tail check.
 17=status/icheck byte query, 18=no-op. No command carries HW
 configuration (pinmux/clocks/GPIO numbers): the TA's SPI cfg
 is static (spi0, 12.5MHz, mode 1), it sets pinmux itself via
