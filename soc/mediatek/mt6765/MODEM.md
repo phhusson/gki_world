@@ -2286,3 +2286,53 @@ instead of wedging in-kernel on a non-draining host.
 - Two review subagents running (Muse Ember 1.1
   Free, SubQ Savant 1.4 Free); Gemini blocked by
   OpenRouter credit cap (30595 < 65536 tokens).
+
+## Update (Dec 13, session 79): Muse subagent review arrived
+
+- Muse Ember review top items: (1) ring1 IPC ch34
+  dropped without enumeration (raise cap, compare
+  stock consumers); (2) CCISM_SHM_INIT_ACK/INIT
+  timing + SCP IPI missing; (3) other SYSTEM_RX
+  MD->AP msgs unreplied (battery-on-request);
+  (4) rings 2/3/6/7 first-packet-only dumps;
+  (5) FS ops beyond fsd5 window + find-first -19;
+  (6) RAW_AUDIO NCLR_FIRST zeroed by us;
+  (7) RANDOM_SEED hardcoded 0x12345678;
+  (8) HS1->HS2 duration (stock 0.43s vs ours ~2.3s);
+  (9) CCISM INIT/DONE timing A/B; (10) TX_POWER
+  mode=echo vs stock final_mode=1; (11) CCB ch7
+  wakeup after ctrl init; (14) FS strict per-drive;
+  (15) CLIB time epoch/tz actual values.
+- Implemented now: get_random_bytes seed, TX_POWER
+  mode=1 (stock log: mode=1 at boot), IPC log cap
+  200. Savant subagent still running.
+
+## Update (Dec 13, session 80): Savant review; quiet HS2 timing ruled out
+
+- Savant subagent review arrived. New items checked:
+  flow-control zone is INVALID (vendor FLOW_CTRL_ENABLE
+  is commented out and md_ctrl->flow_ctrl=NULL; Muse
+  had already confirmed). IPC UART ch38 = ttyC2 AGPS
+  char port (one 24B packet at ~61s, after EFUN) - not
+  the gate. Ring0 in ours carries only HS2/PCM/TX_POWER;
+  no CCISM_SHM_INIT_ACK ever arrives either side.
+- Implemented+tested (all no EFUN effect): RANDOM_SEED
+  from get_random_bytes, TX_POWER reply mode=1 (stock
+  final_mode; request reserved was 0), RAW_AUDIO
+  NCLR_FIRST preserved, CCB ctrl ch7 kick after init,
+  strict per-drive FS candidates.
+- Pre-HS2 printk suppression (FS params correctly gated
+  after fixing an override bug, EINT/RPC replies, FS
+  OPEN/WRITE/1022, IRQ logs): HS1->HS2 fell
+  2.35s -> 1.49s -> 0.85s (stock ~0.43s), EFUN=1 still
+  CME 65535, CEREG 0,3, CGATT 0. Console-load timing is
+  not the sole gate. Remaining 0.85s is FS service +
+  MD processing (only 5 log lines in window).
+- Patch 0018 regenerated from nested driver (reverse
+  apply-check OK) incl. this batch.
+- Next threads: (a) stock SIGSTOP-ccci_fsd timing test
+  (does stretched HS1->HS2 degrade stock EFUN?);
+  (b) stock mdlogger/DHL config capture to get MD-side
+  SPS logs - the observability blocker; (c) CCIF
+  register CON/BUSY/TCH/RCH/ACK diff at HS2 both chains;
+  (d) live battery voltage instead of fixed 4200mV.

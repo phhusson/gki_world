@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..396e2efb3
+index 000000000..48f06b851
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,5831 @@
+@@ -0,0 +1,5842 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -59,6 +59,7 @@ index 000000000..396e2efb3
 +#include <linux/arm-smccc.h>
 +#include <linux/dma-mapping.h>
 +#include <linux/regmap.h>
++#include <linux/random.h>
 +#include <linux/of_platform.h>
 +
 +#define SPM_BASE		0x10006000
@@ -734,7 +735,7 @@ index 000000000..396e2efb3
 +	memset(d, 0, sizeof(d));
 +	off = ccci_rt_add(c, off, 5, 0x02, d, 16);
 +	off = ccci_rt_add(c, off, 6, 0x02, d, 16);
-+	d[0] = 0x12345678;
++	get_random_bytes(&d[0], sizeof(d[0]));	/* vendor: get_random_bytes */
 +	off = ccci_rt_add(c, off, 7, 0x02, d, 16);
 +
 +	/* 8 GPS_COCLOCK / 9 SBP_ID / 10 CCCI / 11 CLIB_TIME / 12 C2K. */
@@ -1319,7 +1320,7 @@ index 000000000..396e2efb3
 +		if (chan != 32) {
 +			static u32 nonrpc_logged[4];
 +
-+			if (chan == 34 && nonrpc_logged[0] < 16) {
++			if (chan == 34 && nonrpc_logged[0] < 200) {
 +				nonrpc_logged[0]++;
 +				dev_info(c->dev,
 +					 "ring1 IPC src=%#x dest=%#x sap=%#x msg=%#x len=%u para=%#x %#x %#x %#x (consumed)\n",
@@ -1346,11 +1347,12 @@ index 000000000..396e2efb3
 +			return;
 +		}
 +	}
-+	dev_info(c->dev,
-+		 "ring1 RPC op=%#x para=%u ch=%#x data0=%#x data1=%#x res=%#x\n",
-+		 op_id, para_num, get_unaligned_le32(pkt + 8),
-+		 get_unaligned_le32(pkt + 0), get_unaligned_le32(pkt + 4),
-+		 get_unaligned_le32(pkt + 12));
++	if (c->booted)
++		dev_info(c->dev,
++			 "ring1 RPC op=%#x para=%u ch=%#x data0=%#x data1=%#x res=%#x\n",
++			 op_id, para_num, get_unaligned_le32(pkt + 8),
++			 get_unaligned_le32(pkt + 0), get_unaligned_le32(pkt + 4),
++			 get_unaligned_le32(pkt + 12));
 +	if (para_num > 6)
 +		para_num = 6;
 +	off = 24;
@@ -1380,9 +1382,10 @@ index 000000000..396e2efb3
 +			name[nlen] = '\0';
 +			type = get_unaligned_le32(pdatas[2]);
 +			ret = ccci_eint_attr(c, name, type, &val);
-+			dev_info(c->dev,
-+				 "EINT_ATTR name=%s type=%u ret=%d val=%u\n",
-+				 name, type, ret, val);
++			if (c->booted)
++				dev_info(c->dev,
++					 "EINT_ATTR name=%s type=%u ret=%d val=%u\n",
++					 name, type, ret, val);
 +			if (ret) {
 +				rvals[0] = (u32)ret;
 +				rvals[1] = (u32)ret;
@@ -1517,8 +1520,9 @@ index 000000000..396e2efb3
 +	}
 +	put_unaligned_le32(off, reply + 4);
 +	ccci_ring1_send(c, reply, off);
-+	dev_info(c->dev, "ring1 RPC reply op=%#x para=%u len=%u\n",
-+		 op_id | RPC_RESP_FLAG, rpara, off);
++	if (c->booted)
++		dev_info(c->dev, "ring1 RPC reply op=%#x para=%u len=%u\n",
++			 op_id | RPC_RESP_FLAG, rpara, off);
 +}
 +
 +/*
@@ -1740,28 +1744,15 @@ index 000000000..396e2efb3
 +	strlcat(out, rel, outsz);
 +}
 +
-+/* Ordered candidate roots for a drive: its own root first. */
++/* Strict per-drive roots (stock fsd never falls back
++ * to another drive; a miss must take the error path). */
 +static int ccci_fs_candidates(int drive_idx, const char *cands[],
 +			      int max)
 +{
-+	int n = 0, i;
-+
-+	if (drive_idx >= 0 && n < max)
-+		cands[n++] = ccci_fs_drive_roots[drive_idx];
-+	for (i = 0; i < ARRAY_SIZE(ccci_fs_drive_roots) && n < max; i++) {
-+		if (i == drive_idx)
-+			continue;
-+		cands[n++] = ccci_fs_drive_roots[i];
-+	}
-+	if (n < max)
-+		cands[n++] = "/nvdata/md_cmn/";
-+	if (n < max)
-+		cands[n++] = "/nvdata/";
-+	if (n < max)
-+		cands[n++] = "/protect_f/";
-+	if (n < max)
-+		cands[n++] = "/protect_s/";
-+	return n;
++	if (drive_idx < 0 || max < 1)
++		return 0;
++	cands[0] = ccci_fs_drive_roots[drive_idx];
++	return 1;
 +}
 +
 +/* Existence cache: the MD walks a manifest of thousands of files;
@@ -2413,9 +2404,10 @@ index 000000000..396e2efb3
 +
 +		if (op_id != last_op) {
 +			last_op = op_id;
-+			dev_info(c->dev, "ring4 FS op=%#x para=%u ch=%#x len=%u\n",
-+				 op_id, para_num,
-+				 get_unaligned_le32(pkt + 8), data_len);
++			if (c->booted)
++				dev_info(c->dev, "ring4 FS op=%#x para=%u ch=%#x len=%u\n",
++					 op_id, para_num,
++					 get_unaligned_le32(pkt + 8), data_len);
 +		}
 +		if (op_id >= 0x1000 && op_id < 0x1040 &&
 +		    !(fs_seen & (1ull << (op_id - 0x1000)))) {
@@ -2424,6 +2416,8 @@ index 000000000..396e2efb3
 +		}
 +		if (op_id == 0x1001 && ccci_fs_open_total < 32)
 +			lg = true;	/* log the first OPEN paths only */
++		if (!c->booted)
++			lg = false;	/* quiet pre-HS2 (HS1->HS2 timing) */
 +		if (para_num > 6)
 +			para_num = 6;
 +		off = 24;
@@ -2508,7 +2502,7 @@ index 000000000..396e2efb3
 +				 para_num >= 1 ? rel : "");
 +			ccci_fs_last_open_idx++;
 +		}
-+		if (ccci_fs_open_total <= 32 || ret)
++		if (c->booted && (ccci_fs_open_total <= 32 || ret))
 +			dev_info(c->dev, "FS OPEN %c:\"%s\" mode=%#x ret=%d handle=%u\n",
 +				 drive ? drive : '?',
 +				 para_num >= 1 ? rel : "", mode, ret, handle);
@@ -2654,7 +2648,7 @@ index 000000000..396e2efb3
 +			 * the same offset (MD backup writes reproduce
 +			 * the stock content).  First few only.
 +			 */
-+			if (was_frag && written > 0) {
++			if (was_frag && written > 0 && c->booted) {
 +				static int frag_checks;
 +				int idx = ccci_fs_drive_index(h->drive);
 +
@@ -2697,7 +2691,7 @@ index 000000000..396e2efb3
 +			}
 +		}
 +		ccci_fs_write_ret = written;
-+		if (written < 0 || plens[1] > 1000)
++		if (c->booted && (written < 0 || plens[1] > 1000))
 +			dev_info(c->dev, "FS WRITE p0val=%u len=%u ret=%zd h=%p pos=%lld\n",
 +				 para_num >= 1 && plens[0] >= 4 ?
 +				 get_unaligned_le32(pdatas[0]) : 0,
@@ -2792,10 +2786,11 @@ index 000000000..396e2efb3
 +			}
 +			if (f && !IS_ERR(f))
 +				filp_close(f, NULL);
-+			dev_info(c->dev,
-+				 "FS 1022 %c:%s ret=%d size=%u off=%u got=%u\n",
-+				 drive ? drive : '?', rel, ret, size,
-+				 offset, got);
++			if (c->booted)
++				dev_info(c->dev,
++					 "FS 1022 %c:%s ret=%d size=%u off=%u got=%u\n",
++					 drive ? drive : '?', rel, ret, size,
++					 offset, got);
 +		}
 +		put_unaligned_le32(4, reply + 20);
 +		put_unaligned_le32(8, reply + 24);
@@ -3783,11 +3778,16 @@ index 000000000..396e2efb3
 +							put_unaligned_le32(0xffffffffu, rep + 0);
 +							put_unaligned_le32(0x10e, rep + 4);
 +							put_unaligned_le32(3, rep + 8);
-+							put_unaligned_le32(resv, rep + 12);
++							/* Stock SWTP replies its
++							 * computed final_mode (=1 at
++							 * boot in stock logs), not an
++							 * echo of the request reserved.
++							 */
++							put_unaligned_le32(1, rep + 12);
 +							ccci_ring_send(c, 0, rep,
 +								       sizeof(rep));
 +							dev_info(c->dev,
-+								 "replied TX_POWER mode=%u\n",
++								 "replied TX_POWER mode=1 (req resv=%u)\n",
 +								 resv);
 +						}
 +					}
@@ -4740,7 +4740,7 @@ index 000000000..396e2efb3
 +	u32 res = rd(c, c->ccif_ap, CCIF_CHDATA + 0xc);
 +
 +	c->irq_count++;
-+	if (c->irq_count <= 32 || !(c->irq_count % 1000))
++	if (c->booted && (c->irq_count <= 32 || !(c->irq_count % 1000)))
 +		dev_info(c->dev, "CCIF irq#%u: rch=0x%x dl data1=0x%x reserved=0x%x\n",
 +			 c->irq_count, rch, d1, res);
 +	wr(c, c->ccif_ap, CCIF_ACK, rch & 0xffffu);
@@ -4967,7 +4967,11 @@ index 000000000..396e2efb3
 +	for (int attempt = 0; attempt < 1; attempt++) {
 +	memset(c->tx_seq, 0, sizeof(c->tx_seq));
 +	ccci_gates_on(c);
-+	memset_io(c->smem, 0, CCCI_SMEM_SIZE);
++	/* Vendor clear_smem_region(first_boot) skips
++	 * SMF_NCLR_FIRST regions (RAW_AUDIO 108K+52K,
++	 * RAW_CCB_CTRL re-inited below).  Preserve AUDIO. */
++	memset_io(c->smem, 0, 0x1b000);
++	memset_io(c->smem + 0x28000, 0, CCCI_SMEM_SIZE - 0x28000);
 +	/* Vendor clear_smem_region also zeroes the cacheable
 +	 * CCB regions on first boot (and CCB data on every
 +	 * start).  We never touched 0x7c000000: stale LK/stock
@@ -4981,6 +4985,13 @@ index 000000000..396e2efb3
 +		}
 +	}
 +	ccci_ccb_ctrl_init(c);
++	/* Vendor mdinit kicks CCIF ch7 after writing CCB
++	 * ctrl (CCCI_IOC_SMEM_TX_NOTIFY -> AP_MD_CCB_WAKEUP).
++	 */
++	if (!(rd(c, c->ccif_ap, CCIF_BUSY) & BIT(7))) {
++		wr(c, c->ccif_ap, CCIF_BUSY, BIT(7));
++		wr(c, c->ccif_ap, CCIF_TCHNUM, 7);
++	}
 +	ccci_ring_init(c);
 +	ccci_ccif_reset(c);
 +	ccci_emim_probe(c);
