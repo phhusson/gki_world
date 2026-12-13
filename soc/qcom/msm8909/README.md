@@ -1110,18 +1110,27 @@ Follow-up experiments (2026-12-13, all on hardware):
   visible around the enter phase there.
 * **Bus-bandwidth sleep votes are poison in our current timing**:
   re-sending them (cached payloads or explicit BW=0, paced in
-  `prepare_late`, or burst immediately before `cpu_suspend`, with
-  or without L2 SPM/flush) resets the SoC part-way through the
-  flush every time (~12th–41st vote depending on pacing).  The RPM
-  apparently begins transitioning as soon as its vote set
-  completes — downstream flushes with blocking writes an instant
-  before the last core's WFI, so the transition coincides with the
-  collapse.  Ours takes seconds (paced retries at the lowest OPP),
-  mid-flush, with the AP still running.  Replicating the downstream
-  blocking-flush-immediately-before-WFI ordering (probably needs
-  IRQs enabled during flush, i.e. a different hook point) is the
-  remaining piece; until then the vote set stays incomplete, the
-  RPM never enters Vlow/Vmin, and wake-after-collapse fails.
+  `prepare_late`, burst immediately before `cpu_suspend`, blocking
+  writes with IRQs on, reversed order, with or without L2 SPM)
+  resets the SoC part-way through the flush every time.  Death
+  tracks ~40 cumulative fresh votes in the enter window
+  (filtered+release+bus), or ~41 bus votes alone in
+  `prepare_late`, and even an aborted suspend dies during resume
+  once ~24–40 unified votes were flushed — the RPM appears to
+  commit to a transition on vote-set completion and drops
+  rails/clocks under a still-running AP.  Downstream avoids this
+  by flushing with blocking writes an instant before the last
+  core's WFI (IRQs on, ack-drained, milliseconds total).  Our
+  flush takes far longer: blocking ack-writes deadlock in
+  `->enter` (the ack mutex can be held by a frozen thread and
+  jiffies are frozen), spin-paced trysend at the 200 MHz suspend
+  OPP stretches to seconds, and with IRQs off the ack fifo fills
+  and the RPM stops reading requests altogether.  The remaining
+  piece is a downstream-equivalent fast flush (blocking writes
+  with IRQs on, bypassing the ack mutex — e.g. `rpmsg_send` —
+  completed immediately before `cpu_suspend`, with the completing
+  vote landing last).  Until then the vote set stays incomplete,
+  the RPM never enters Vlow/Vmin, and wake-after-collapse fails.
 
 ## Build
 
