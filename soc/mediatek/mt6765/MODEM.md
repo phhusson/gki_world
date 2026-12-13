@@ -2070,3 +2070,21 @@ instead of wedging in-kernel on a non-draining host.
   (D2AM ps_cfg) set from boot inputs we match, or
   an unaudited AP->MD input (PCCIF setup, HS2-time
   port init details, or smem area beyond bank4).
+
+## Update (Dec 13, session 64): ring headers + CON audited identical
+
+- ccci_create_ringbuf (vendor): memset buflen,
+  header guards x2, footer guards x2, ctl at +8
+  {rx r/w/len, tx r/w/len} - ours identical layout
+  and guard values, sizes from 6293 tables.
+- CCIF_CON never written by either side (LK default).
+  PCCIF: no AP-side setup in vendor either (MD<->SCP
+  internal); ccif1 gate-on assert is secpccif init
+  expecting PCCIF SRAM state from LK - not EFUN.
+- AP->MD interface audit is now exhaustive: every
+  packet/register/smem input at MD boot matches
+  stock at byte level as far as measurable. Gate
+  must be MD-internal state from an input class we
+  have not yet isolated (timing/async completion,
+  or a packet/rfc we treat as noise: ring1 IPC
+  camp-time burst src=5, IMSM periodic pairs).
