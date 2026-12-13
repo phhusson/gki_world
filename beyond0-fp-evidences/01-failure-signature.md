@@ -1,0 +1,56 @@
+# Failure signature
+
+## What works (all verified live on device)
+
+- tzdev port: context/session connect, MEM_REGISTER ioctls (120/121),
+  TA deploy (PREPARE) + open with hash verification passing.
+- SRPMB service in-kernel (`SMC_SRPMB_WSM 0x82003811`): ACSD loads
+  RPMB DB with no errors; socket `rpmb_socket` accepts SK connection.
+- Trivial TA invokes return 0: cmd18 (no-op), cmd10 (Cancel),
+  cmd17 (status byte = 1).
+- esecom TA (32-bit, SPI port 2) and Samsung Pay TA also deploy/open.
+- `set_fp_tzpc result : 0x7` in SW log at boot (spi/usi/gpio TZPC
+  sub-results all pass) — FP_CSMC cmd10 ran successfully.
+
+## What fails
+
+Any cmd16 Type_Check subcase that performs a SPI transfer:
+
+- **arg2** (reg-read case, handler 0x9590): returns −1 in-band
+  (`out=[0 4294967295 ...]`) in ~2 ms total client time.
+  SW log: `TEES_SPIWriteRead error, errno: 62` (ETIMEDOUT) +
+  `Failed to send/receive data, tee_err: 0xffff3001`, ~200 µs
+  after `FINGERPRINT commandId : 16` — synchronous-looking failure.
+- **arg3** (reg-write sequence, handler 0x9370): retries 40× at
+  ~1 s cadence (each: WriteRead ETIMEDOUT, then SPIWrite EBUSY
+  errno 16 on retry), waiting for sensor ACK `resp[3]==0x38`
+  that never arrives. Client times out (70–90 s).
+- **arg4** (ET5xx type-check, handler 0x9198, same code for
+  args 5/8/9/13): repeated ETIMEDOUTs (~1 s cadence), then TA log
+  `Sensor is not ready!!` (ready-reg 0x00 != 0xAA check). Invoke
+  exceeds 90 s client timeout.
+
+TEEC-level invoke always returns success (result=0x0); the TA
+converts the SK error to −1 in the output payload. SPIInit itself
+succeeds first: `blowfish : tlSecSPIGetMode mode 1` logged by SK
+at cmd17/cmd16 entry, `TEES_SPIInit` returns 0 to the TA.
+
+## Clock-gating differential (key experiment)
+
+Raw-clearing USI00 CMU gate bits (0x202c/0x206c/0x2070 bit21)
+before cmd16 arg2: invoke hangs the *entire system* (SK SMC path
+stalls, heartbeat starves, watchdog resets to fastboot).
+Reproduced twice. Baseline (clocks on): fast −1 return.
+
+Interpretation: SK blowfish genuinely reaches USI00 MMIO/clock
+domain during transfers; with clock running it polls a status
+that never completes and fails fast; with clock gated its MMIO
+access stalls the fabric. The failure is at/inside the USI IP
+transfer, not in any pre-transfer check.
+
+## PL330 observation during failure
+
+NWd poll of PL330 (0x1A2E0000) during cmd16 arg2: 1.18M samples,
+zero channel activity; sticky SA/DA/CC/INTSTATUS/ES/FTM remain
+0 after invoke. SK never programs DMA for these transfers
+(PIO path — see 02-ruled-out.md §DMA).

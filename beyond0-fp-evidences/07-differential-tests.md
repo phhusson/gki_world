@@ -1,0 +1,64 @@
+# Differential tests via other SPI trustlets
+
+## esecom (eSE APDU-over-SPI, 32-bit, SPI port 2)
+
+File: `/vendor/tee/…657365636f6d` (113 KB). Same Samsung
+`gtoSPI_transceive` APDU stack as Samsung Pay. Deploys/opens
+in our flow. Invoke protocol cracked from handler: param_types
+must be exactly **0x67** (p0=MEMREF_INOUT, p1=MEMREF_OUTPUT),
+two 4120-byte buffers (`tciMessage_t`); size check
+4119 < len ≤ 8240. Commands dispatch (0=unsupported,
+1=example, 3=Initialize, 4=Finalize, 7=SaveODEKey…) but every
+SPI-reaching path first calls `check_device_status` →
+`ICCC_read_data` → fails: **"warranty_bit invalid"** →
+"Device Status not verified". No transceive ever attempted.
+Inconclusive for SPI health (gate is RPMB secure-info, not SPI).
+
+## Samsung Pay TA (system partition, 53454d655345, 32-bit, port 2)
+
+Same gtoSPI APDU stack. Deploys/opens. Invoke expects
+param_types **0x65** (p0=INPUT, p1=OUTPUT), sizes ≤92160,
+REE-shared buffers. Zero-payload invokes **SIGSEGV the TA**
+(SK isolates panic; fault in its module) before any SPI.
+Valid APDU construction needs protocol RE; likely ICCC-gated
+afterwards anyway. Inconclusive.
+
+## MST (Samsung Pay mag-stripe) — unrelated
+
+Root `mst_TA` → driver `TA_MSTDRV`: `drv_ioctl(TRACK1/TRACK2)`,
+GPIO bit-banging (MST_DATA/MST_EN pins, baud timing). Vendor
+kernel `TEEC_OpenSession` has zero MST references and is
+identical to our port. MSTDRV registers in our flow regardless.
+
+## PROCA — unrelated, historically a nuisance
+
+PROCA TA (`0050524f4341`) = kernel-integrity measurement
+(`pa_identity` certs via dev://pa_driver). Treble history
+(`device_phh_treble`): single PROCA commit f7c1c61 (2019)
+**disables** `vendor.samsung.security.proca@1.0-service`
+because it killed su — fingerprint was never gated on it there.
+
+## phys:// survey (all 27 trustlets pulled from /vendor/tee)
+
+Open `phys://`: FINGER (gpp0 pinmux), eseDrv (eSE P61 pins,
+PERIC1), PROCA (no MMIO relevance), TUI×2 (tzpc/tzasc display
+zones, on-demand), 4 driver TAs (own HW). None touches
+PERIC0/USI00/sysreg/CMU clocks. phys:// service itself works
+(SK builtin; FINGER pinmux lands through it).
+
+## FINGE\x02 variant
+
+`BAuth_SessionOpen` selects UUID …474502 ("FINGE\x02") for
+session types {1,5,6,7,9} and …474552 ("FINGER") for {3,8}.
+On this device only the 474552 file exists in /vendor/tee.
+Deploying FINGER image under \x02 → hash reject 0xffff000f;
+size-0 PREPARE → "Unable to upload ta image". Stock on this
+device therefore uses plain FINGER (what we test).
+
+## Clock-gating experiment (see 01 for wedge)
+
+Raw-clear USI00 gates → invoke wedges system (watchdog).
+Gate readback after restore confirms bits were off during
+gated invoke. PL330 gating not similarly testable (ACPM/QCH,
+no MMIO gate); PL330 proven untouched by SK for FP transfers
+(sticky regs, see 02 §DMA).
