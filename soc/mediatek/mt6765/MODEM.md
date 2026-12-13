@@ -1360,3 +1360,23 @@ instead of wedging in-kernel on a non-draining host.
   precedes record layer. fcn.00060cc0 (state machine,
   handlers via [r5+r4]) + crypto cluster 0x60xxx
   (61388 orchestrator) remain the prime suspects.
+
+## Update (Dec 13, session 29): SMC key words extracted; AES trials negative
+
+- fcn.00067040 stores 8 constant words into a context,
+  prints "[Sec] We are going to enter ATF for smc call
+  lte", then passes words[0..2]/[3..5]/[6..7] via
+  fcn.0002e2c4 SMC calls (r0=0/1/2): 2ff3d79f,
+  4c251dbf, b997834a, d7f62757, af7f844d, 3ba3adf3,
+  3f2ebb52, 3d5eabc1. This is the "md1rom default key
+  hash" programming (verify/decrypt key in ATF).
+- Host trials: AES-256/128 (ECB/CBC/CTR), ChaCha20,
+  LE/BE key words, IVs zero/header-derived, segment
+  offsets 0x830/0x860/0x87f/0x880/0x8a0 - all random
+  output (score ~0.37 = chance). Words are most
+  likely a key *hash* whose decryption key is derived
+  inside ATF with a device secret - host-side
+  decompression/decryption likely impossible.
+- fcn.0005f330 record format: [type][flag/len][BE ext
+  len][payload]; fcn.0005f3a0 streaming variant.
+  Segment data does not parse as records in plaintext.
