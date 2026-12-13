@@ -2022,3 +2022,20 @@ instead of wedging in-kernel on a non-draining host.
   Remaining systematic route: 39d2c constructor +
   479b8 registry entry fields -> descriptor
   +8/+0xc/+0x14 mapping from 47a60 info outputs.
+
+## Update (Dec 13, session 61): GOT-diff intersection too noisy
+
+- Validated chunk functions (91) all touch
+  warm!=cold GOT entries (data segment is fully
+  runtime-dirty: heap/queues differ everywhere
+  between camped-stock and HS2-mainline dumps).
+  Intersection does not isolate D2AM context.
+- Better differential: warm dump captured at
+  HS2-equivalent moment on stock (reboot at kernel
+  uptime ~32s, right after HS2 at 29.9s, before
+  camp) vs cold mainline dump at HS2: remaining
+  diffs = boot-session inputs only. LK restaging
+  clobbers dump[0..0x39f8000] but data segments
+  beyond survive (proven session 39).
+- muxprobe source: save into repo next session
+  (/tmp/opencode/muxprobe.c).
