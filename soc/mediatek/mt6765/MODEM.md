@@ -1117,3 +1117,26 @@ instead of wedging in-kernel on a non-draining host.
   and stock SABM order (59 10th) replicated: EFUN still
   refused in both. Stock DLCI59 EPSB? = +EPSB: 1023
   (same as ours); ESLOTSINFO=1 CME 100 on stock too.
+
+## Update (Dec 13, session 17): mdinit cold-start captured via ptrace watcher
+
+- Method: freestanding ARM LD_PRELOAD watcher (polls
+  /proc for new ccci_mdinit pid, launches strace -p) +
+  ctl.stop/start of the service on stock. /vendor is
+  dm-verity (data writes ENOSPC despite 1.2M "free");
+  bind-mount wrapper in init namespace fails SELinux
+  (shell_data_file / execute_no_trans / sh read denied
+  in ccci_mdinit domain) - ptrace watcher bypasses all.
+- mdinit startup sequence captured: reads fstab ->
+  nvdata MD_SBP + FILE_VER (libnvram) -> SET_BOOT_DATA
+  -> DO_START_MD -> ... GET_MD_STATE/GET_MD_BOOT_MODE/
+  GET_MD_INFO polls. No other CCCI ioctls, no IPC/CCB
+  writes observed.
+- MD_SBP file (26B): u32s [0,1,0,1,0,1] + u16 0x03aa.
+  Stock kernel log confirms sbp=0x0,wmid[57] at HS1 -
+  identical to our runtime data. SBP path exhausted.
+- LK load_modem_image xrefs: not found via pool/GOT/
+  movw/ADR scans (700k-insn descent, 13 bases). No
+  Ghidra/Java/rizin/pip/apt on host to do better.
+  md1rom segments are compressed and likely key-
+  encrypted (LK: "fail to set md1rom default key hash").
