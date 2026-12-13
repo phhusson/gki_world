@@ -1542,3 +1542,33 @@ instead of wedging in-kernel on a non-draining host.
   Next: validate real code starts in dense chunks,
   derive per-segment VA from MMM segment headers,
   then xref SPS table base from code.
+
+## Update (Dec 13, session 37): ccci_log status; RAM code chunks validated
+
+- Q: /proc/ccci_log on mainline? NO (verified live:
+  no /proc/ccci_log, /proc/ccci_dump, or debugfs
+  ccci; driver has only sysfs WO boot/at/dhl). The
+  functional equivalent today is the printk ring:
+  driver dev_info (incl. ring1 hex dumps) read back
+  via "adb exec-out dmesg". Vendor /proc/ccci_log
+  itself yielded 0 bytes on stock (no writers), so
+  nothing is lost vs stock. A dedicated debugfs
+  ring could be added if printk wrap becomes an issue.
+- RAM dump code validation (capstone push-prologue
+  sweep + branch scoring): chunk 0x58c0000-0x58e0000
+  has many long clean functions (up to 117 insns to
+  pop, all branch targets in-dump) = real decompressed
+  code. 0x1a00000 chunk decodes as popeq (suspect).
+  MMM FILE_INFO has no plain load VAs; segment
+  headers are in the encrypted region. Runtime
+  segment table may be at dump 0x1590000 (repeating
+  0x00200000 pattern). SPS strings are referenced by
+  index via the staging pointer table (no direct
+  VA xrefs from code found), so string-xref hunt
+  needs the segment VA layout first.
+- Next: parse runtime segment table at dump
+  0x1590000 for per-segment VA/size, map code chunk
+  VAs, then find D2AM module code (near SPS table
+  references via GOT) and the EFUN gate condition.
+  Alternative: dump stock MD RAM for BSS/D2AM-context
+  diff vs ours.
