@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..89967c420
+index 000000000..642fb6e96
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,6042 @@
+@@ -0,0 +1,6051 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -4316,6 +4316,10 @@ index 000000000..89967c420
 +						"AT+ERAT=6,4\r",
 +						"AT+EFUN=1\r",
 +						"AT+EFUN=3\r",
++						"AT+EDEFROAM=1\r",
++						"AT+EDEFROAM=1\r",
++						"AT+EDEFROAM=1\r",
++						"AT+EDEFROAM?\r",
 +					};
 +
 +					if (cmd55_idx < 0) {
@@ -4602,10 +4606,11 @@ index 000000000..89967c420
 +							strlen(cmd12[cmd12_idx]));
 +						cmd12_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd3_idx < 0) {
++					} else if (cmd3_idx < 16) {
 +						/* Stock DLCI3 init (muxd4
 +						 * thread 5374). */
 +						static const char *const cmd3[] = {
++							"AT+EDEFROAM?\r",
 +							"AT+EMDVER?\r",
 +							"AT+EINFO=1082,401,0\r",
 +							"AT+EGMR=0,9\r",
@@ -4618,6 +4623,9 @@ index 000000000..89967c420
 +							"AT+ECSQ=1\r",
 +							"AT+EREG=3\r",
 +							"AT+EGREG=3\r",
++							"AT+EDEFROAM=1\r",
++							"AT+EDEFROAM=1\r",
++							"AT+EDEFROAM=1\r",
 +						};
 +
 +						ccci_gsm_send(c, 3, 0xEF,
@@ -4656,7 +4664,7 @@ index 000000000..89967c420
 +							strlen(cmd9v[cmd9v_idx]));
 +						cmd9v_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd5_idx < 0) {
++					} else if (cmd5_idx < 3) {
 +						/* Stock DLCI5 init (muxd4
 +						 * thread 5374): default
 +						 * roaming + reg reporting. */
@@ -4807,9 +4815,10 @@ index 000000000..89967c420
 +					static const char *const poll_cmds[] = {
 +						"AT+COPS?\r", "AT+EOPS?\r",
 +						"AT+EFUN?\r", "AT+CEREG?\r",
++						"AT+EDEFROAM?\r",
 +					};
 +					const char *cmd =
-+						poll_cmds[cops_tries % 4];
++						poll_cmds[cops_tries % 5];
 +
 +					ccci_send_at(c, cmd);
 +					cops_tries++;

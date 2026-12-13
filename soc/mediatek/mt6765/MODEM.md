@@ -2714,3 +2714,25 @@ APN stage, act_cmds, ERAT resend, wall-clock epoch
 Next lead: MD rewrites INFO_FILE (1628B @35.9s) in ours;
 stock never writes it in boot window - check write
 pos/content vs stock; then ADC measSum / EDALLOW_CNF.
+
+## Update (Dec 13, session 100): roaming commands investigation
+
+- User query: mobile data roaming enable (APN "plus",
+  SIM MCC/MNC 26001 roaming on 20801).
+- AT+EDALLOW=1 (data allow) sent on DLCI1 and ACCEPTED
+  (OK) in all post-FS-fix runs. Registration (CEREG)
+  still denied stat3, errc_chm EE camp+18s.
+- AT+EDEFROAM=1 (stock muxd4 threads 5374/DLCI3 and
+  5386/DLCI8): refused CME 65535 in our session on
+  DLCI3, DLCI5, DLCI8, DLCI59 and DLCI61 (query too),
+  incl. 3x retries after EFUN=3. Same error class as
+  pre-fix EFUN refusals - EDEFROAM handler shares an
+  SPS-side gate that remains closed in our session,
+  or its NVRAM roaming-profile read still fails.
+- Exonerated for attach: CFUN cycle, COPS manual,
+  APN stage, act_cmds, ERAT resend, epoch time
+  (fixed), INFO_FILE delivery, RPC 400F (fixed),
+  EINT types (fixed), FS open RDONLY-missing (-19).
+- Next: identify EDEFROAM handler's FS reads in
+  stock fsd trace around its sends; check EDALLOW_CNF
+  completion path (DDM) in MD logs via DHL if enabled.
