@@ -2008,3 +2008,17 @@ instead of wedging in-kernel on a non-draining host.
   route remains: map 47a60 info-struct fields ->
   descriptor +8/+0xc/+0xc via 479b8/39d2c, or find
   D2AM code via log-call index convention.
+
+## Update (Dec 13, session 60): VA-base scans negative
+
+- Data-region (0x5db0000-0x5e97000) VA-like word
+  scan: no base (0x8e/0x90/0x91/0x92..) yields
+  prologue-pointing function pointers above chance.
+  GOT slots hold values/offsets, not absolute VAs
+  (relocated PIC). sb-relative table slots likewise.
+- Segment VA layout remains unsolved after: walker
+  math, MMM records, descriptor format, retrieve
+  windows, LR anchoring, GOT/literal scans.
+  Remaining systematic route: 39d2c constructor +
+  479b8 registry entry fields -> descriptor
+  +8/+0xc/+0x14 mapping from 47a60 info outputs.
