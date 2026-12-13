@@ -2225,3 +2225,16 @@ instead of wedging in-kernel on a non-draining host.
   unknown. Next: LK descriptor builder field map
   (47a60 info -> 479b8 entry -> desc +8/+0xc/+0x14)
   via 39d2c struct fields, or accept multi-turn RE.
+
+## Update (Dec 13, session 74): Gemini subagent blocked on credits; sb hunt negative
+
+- Requested Gemini 4 Hydrogen review subagent
+  (openrouter/google/gemini-4-hydrogen) launched
+  twice; both failed harness-side: OpenRouter key
+  affords 30595 tokens < 65536 requested. Needs key
+  limit raise (openrouter.ai workspace key page) or
+  a different model. No subagent findings available.
+- sb (module GOT base) setup: no movw/movt/add-pc
+  idiom targeting sb anywhere in dump; validated
+  functions never write r9 (inherited from caller/
+  loader). Segment VA layout still unsolved.
