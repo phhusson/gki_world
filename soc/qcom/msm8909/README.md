@@ -1132,6 +1132,27 @@ Follow-up experiments (2026-12-13, all on hardware):
   vote landing last).  Until then the vote set stays incomplete,
   the RPM never enters Vlow/Vmin, and wake-after-collapse fails.
 
+  Follow-up experiments (2026-12-13): `rpmsg_send` blocking flush
+  (fifo-space waits only, no ack mutex) with IRQs on hangs: the
+  RPM stops reading SMD right after the XO-off vote (and after
+  the first bus vote in other orderings), wedging cpu0 until the
+  PMIC watchdog.  Sending all 54 bus votes in the device-suspend
+  phase (`suspend_late` dev_pm callback, cached payloads) works —
+  the RPM reads them all while the APSS is awake — but then the
+  transition faults ~2 s after collapse (PS_HOLD reset) even with
+  a pre-fired wake alarm, and with the modem stopped.  The
+  shipped config therefore keeps the proven filtered-only enter
+  (spin-paced trysend, SPM/L2 before flush, XO vote last, WFI
+  finisher): enter completes and collapse happens, a wake IRQ
+  pending at collapse sometimes resumes, alarm-after-collapse
+  never does.  The missing piece is whatever makes the RPM
+  transition itself succeed (vote completeness in the firmware's
+  view, cluster-sync/SPM handshake details) — the RPM ULog
+  (`0x29dc58`) shows no error burst in resumed attempts, so
+  decoding its event codes around a faulting attempt (which
+  resets the log indices) is the next forensic step, ahead of a
+  full downstream LPM port.
+
 ## Build
 
 From the kernel tree, merge this layer's fragment (and the device layer's):
