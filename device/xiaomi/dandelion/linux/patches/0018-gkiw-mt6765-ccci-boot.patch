@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..fbdd2a9dc
+index 000000000..9d4485537
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,4592 @@
+@@ -0,0 +1,4820 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -2873,6 +2873,12 @@ index 000000000..fbdd2a9dc
 +/* GSM0710 mux state (see ccci_mux_feed / ccci_gsm_send). */
 +static bool ccci_mux_established;
 +static bool ccci_at_cmux_ready;
++/* Set when a final result (OK/ERROR) arrives on DLCI59;
++ * stock RIL is synchronous per channel - the DLCI59 init
++ * sequence must not pipeline (EFUN=0 takes ~0.5s; sending
++ * the next command early corrupts the EFUN state machine:
++ * EFUN=0 -> CME ERROR 0, EFUN=1/3 -> CME 65535). */
++static bool ccci_at_d59_final;
 +static u8 ccci_gsm_ua_mask;	/* bitmask of DLCIs that sent UA */
 +static u8 ccci_mux_acc[4096];
 +static u32 ccci_mux_acclen;
@@ -3080,6 +3086,8 @@ index 000000000..fbdd2a9dc
 +		ccci_at_eind128 = true;
 +	if (strstr(text, "+CMUX: READY"))
 +		ccci_at_cmux_ready = true;
++	if (dlci == 59 && (strstr(text, "OK") || strstr(text, "ERROR")))
++		ccci_at_d59_final = true;
 +	dev_info(c->dev, "AT RX[d%u]: %s\n", dlci, text);
 +}
 +
@@ -3430,6 +3438,13 @@ index 000000000..fbdd2a9dc
 +		int apn_retried = 0;
 +		int cmd59_idx = 0;
 +		int sim61_idx = 0;
++		int cmd55_idx = 0;
++		int cmd1_idx = 0;
++		int cmd5_idx = 0;
++		int cmd8_idx = 0;
++		int cmd9_idx = 0;
++		int cmd10_idx = 0;
++		bool d59_wait = false;
 +
 +		int stage_iters = 0;
 +		int cops_tries = 0;
@@ -3635,6 +3650,13 @@ index 000000000..fbdd2a9dc
 +							apn_retried = 0;
 +							cmd59_idx = 0;
 +							sim61_idx = 0;
++							cmd55_idx = 0;
++							cmd1_idx = 0;
++							cmd5_idx = 0;
++							cmd8_idx = 0;
++							cmd9_idx = 0;
++							cmd10_idx = 0;
++							d59_wait = false;
 +							ccci_mux_established = false;
 +							ccci_at_cmux_ready = false;
 +							ccci_gsm_ua_mask = 0;
@@ -3740,13 +3762,38 @@ index 000000000..fbdd2a9dc
 +						static const u8 f59[] = {
 +							0xF9, 0xEF, 0x3F, 0x01, 0xF3, 0xF9,
 +						};
++						/* DLCI55: stock RIL's second
++						 * RAT channel (muxd4 fd24,
++						 * addr 0xDF; also gets ERAT). */
++						static const u8 f55[] = {
++							0xF9, 0xDF, 0x3F, 0x01, 0xAC, 0xF9,
++						};
++						/* DLCI5: stock EREG/EDEFROAM
++						 * channel (muxd4 fd at addr
++						 * 0x17). */
++						static const u8 f5[] = {
++							0xF9, 0x17, 0x3F, 0x01, 0x54, 0xF9,
++						};
++						/* DLCI8/9/10: stock EREG/CIREG
++						 * channels (muxd4 addrs 0x23/0x27/0x2B). */
++						static const u8 f8[] = {
++							0xF9, 0x23, 0x3F, 0x01, 0xC9, 0xF9,
++						};
++						static const u8 f9[] = {
++							0xF9, 0x27, 0x3F, 0x01, 0x0B, 0xF9,
++						};
++						static const u8 f10[] = {
++							0xF9, 0x2B, 0x3F, 0x01, 0x8C, 0xF9,
++						};
 +						u8 pkt[64];
 +
 +						memset(pkt, 0, sizeof(pkt));
 +						put_unaligned_le32(0, pkt + 0);
 +						put_unaligned_le32(16 + sizeof(f0) +
 +								   sizeof(f1) + sizeof(f2) +
-+								   sizeof(f61) + sizeof(f59),
++								   sizeof(f61) + sizeof(f59) +
++								   sizeof(f55) + sizeof(f5) + sizeof(f8) + sizeof(f9) +
++								   sizeof(f10),
 +								   pkt + 4);
 +						put_unaligned_le32(12, pkt + 8);
 +						memcpy(pkt + 16, f0, sizeof(f0));
@@ -3759,10 +3806,31 @@ index 000000000..fbdd2a9dc
 +						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) +
 +						       sizeof(f2) + sizeof(f61),
 +						       f59, sizeof(f59));
++						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) +
++						       sizeof(f2) + sizeof(f61) +
++						       sizeof(f59), f55, sizeof(f55));
++						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) +
++						       sizeof(f2) + sizeof(f61) +
++						       sizeof(f59) + sizeof(f55),
++						       f5, sizeof(f5));
++						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) +
++						       sizeof(f2) + sizeof(f61) +
++						       sizeof(f59) + sizeof(f55) + sizeof(f5),
++						       f8, sizeof(f8));
++						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) +
++						       sizeof(f2) + sizeof(f61) +
++						       sizeof(f59) + sizeof(f55) + sizeof(f5) +
++						       sizeof(f8), f9, sizeof(f9));
++						memcpy(pkt + 16 + sizeof(f0) + sizeof(f1) +
++						       sizeof(f2) + sizeof(f61) +
++						       sizeof(f59) + sizeof(f55) + sizeof(f5) +
++						       sizeof(f8) + sizeof(f9), f10, sizeof(f10));
 +						ccci_ring_send(c, 5, pkt,
 +							16 + sizeof(f0) + sizeof(f1) +
 +							sizeof(f2) + sizeof(f61) +
-+							sizeof(f59));
++							sizeof(f59) + sizeof(f55) +
++							sizeof(f5) + sizeof(f8) + sizeof(f9) +
++							sizeof(f10));
 +						dev_info(c->dev,
 +							 "GSM TX combined SABM0/1/2\n");
 +					}
@@ -3832,20 +3900,89 @@ index 000000000..fbdd2a9dc
 +						"AT+EDSBP=2\r",
 +						"AT+EPOC\r",
 +						"AT+EFUN=0\r",
++						"AT+EFUN?\r",
 +						"AT+ESLOTSINFO=1\r",
 +						"AT+EFUN=0,2\r",
 +						"AT+EFUN=0,2\r",
 +						"AT+ERAT=6,4\r",
 +						"AT+EFUN=1\r",
++						"AT+EFUN?\r",
 +						"AT+EFUN=3\r",
++						"AT+EFUN?\r",
 +					};
 +
-+					if (cmd59_idx < (int)ARRAY_SIZE(cmd59)) {
-+						ccci_gsm_send(c, 59, 0xEF,
-+							cmd59[cmd59_idx],
-+							strlen(cmd59[cmd59_idx]));
-+						cmd59_idx++;
++					if (cmd55_idx < 17) {
++						/* Stock RIL second RAT
++						 * channel on DLCI55 (muxd4
++						 * fd24 thread 5393). */
++						static const char *const cmd55[] = {
++							"AT+ES3G?\r",
++							"AT+EPSB?\r",
++							"AT+EGRAT=6\r",
++							"AT+ES3G?\r",
++							"ATE0Q0V1\r",
++							"AT+CMEE=1\r",
++							"AT+CMER=1,0,0,2,0\r",
++							"AT+EAPVSIM?\r",
++							"AT+EAPVSIM=0\r",
++							"AT+ICCID=1\r",
++							"AT+ESIMS=1\r",
++							"AT+ECFGSET=\"disable_sms\", \"0\"\r",
++							"AT+ESIMS\r",
++							"AT+CSCS=\"UCS2\"\r",
++							"AT+EGTP=1\r",
++							"AT+EMPPCH=1\r",
++							"AT+ERAT=6,4\r",
++						};
++
++						ccci_gsm_send(c, 55, 0xEF,
++							cmd55[cmd55_idx],
++							strlen(cmd55[cmd55_idx]));
++						cmd55_idx++;
 +						stage_iters = hs2_iters;
++					} else if (cmd1_idx < 5) {
++						/* Stock DLCI1 init (muxd4
++						 * thread 5371): data-allow
++						 * and attach/cause reporting
++						 * enables.  EDALLOW may be
++						 * the EPS-allow gate behind
++						 * the NAS deny. */
++						static const char *const cmd1[] = {
++							"AT+EDALLOW=1\r",
++							"AT+EIAREG=1\r",
++							"AT+ECCAUSE=1\r",
++							"AT+EFD=2,3,150\r",
++							"AT+EEPDG=1\r",
++						};
++
++						ccci_gsm_send(c, 1, 0xEF,
++							cmd1[cmd1_idx],
++							strlen(cmd1[cmd1_idx]));
++						cmd1_idx++;
++						stage_iters = hs2_iters;
++					} else if (cmd59_idx < 22) {
++						/* Response-gated (stock RIL
++						 * is synchronous): wait for
++						 * final OK/ERROR on DLCI59
++						 * before the next command;
++						 * 2000-iter timeout. */
++						if (!d59_wait) {
++							ccci_gsm_send(c, 59, 0xEF,
++								cmd59[cmd59_idx],
++								strlen(cmd59[cmd59_idx]));
++							cmd59_idx++;
++							d59_wait = true;
++							ccci_at_d59_final = false;
++							stage_iters = hs2_iters;
++						} else if (ccci_at_d59_final) {
++							d59_wait = false;
++						} else if (hs2_iters >
++							   stage_iters + 2000) {
++							dev_info(c->dev,
++								 "d59 cmd%d timeout, proceed\n",
++								 cmd59_idx - 1);
++							d59_wait = false;
++						}
 +					} else if (sim61_idx < 5) {
 +						/* Stock DLCI61 SIM
 +						 * selection (muxd4 fd11):
@@ -3860,6 +3997,86 @@ index 000000000..fbdd2a9dc
 +
 +						ccci_send_at(c, sim61[sim61_idx++]);
 +						stage_iters = hs2_iters;
++					} else if (cmd8_idx < 6) {
++						/* Stock DLCI8 init (muxd4 thread 5386). */
++						static const char *const cmd8[] = {
++														"AT+EAPC?\r",
++							"AT+PSBEARER=1\r",
++							"AT+EIMSESS=1\r",
++							"AT+EGREG=3\r",
++							"AT+EDEFROAM=1\r",
++							"AT+EREG=3\r",
++						};
++
++						ccci_gsm_send(c, 8, 0xEF,
++							cmd8[cmd8_idx],
++							strlen(cmd8[cmd8_idx]));
++						cmd8_idx++;
++						stage_iters = hs2_iters;
++					} else if (cmd9_idx < 0) {
++						/* Stock DLCI9 init (muxd4 thread 5376). */
++						static const char *const cmd9[] = {
++														"AT+CIREG=2\r",
++							"AT+EPINC\r",
++							"AT+ESLBLOB=5\r",
++						};
++
++						ccci_gsm_send(c, 9, 0xEF,
++							cmd9[cmd9_idx],
++							strlen(cmd9[cmd9_idx]));
++						cmd9_idx++;
++						stage_iters = hs2_iters;
++					} else if (cmd10_idx < 0) {
++						/* Stock DLCI10 init (muxd4 thread 5389). */
++						static const char *const cmd10[] = {
++														"AT+CIREG=2\r",
++							"AT+CIREP=1\r",
++							"AT+ESLBLOB=5\r",
++						};
++
++						ccci_gsm_send(c, 10, 0xEF,
++							cmd10[cmd10_idx],
++							strlen(cmd10[cmd10_idx]));
++						cmd10_idx++;
++						stage_iters = hs2_iters;
++					} else if (cmd5_idx < 3) {
++						/* Stock DLCI5 init (muxd4
++						 * thread 5374): default
++						 * roaming + reg reporting. */
++						static const char *const cmd5[] = {
++							"AT+EDEFROAM=1\r",
++							"AT+EREG=3\r",
++							"AT+EGREG=3\r",
++						};
++
++						ccci_gsm_send(c, 5, 0xEF,
++							cmd5[cmd5_idx],
++							strlen(cmd5[cmd5_idx]));
++						cmd5_idx++;
++						stage_iters = hs2_iters;
++					} else if (cmd59_idx < (int)ARRAY_SIZE(cmd59)) {
++						/* Response-gated (stock RIL
++						 * is synchronous): wait for
++						 * final OK/ERROR on DLCI59
++						 * before the next command;
++						 * 2000-iter timeout. */
++						if (!d59_wait) {
++							ccci_gsm_send(c, 59, 0xEF,
++								cmd59[cmd59_idx],
++								strlen(cmd59[cmd59_idx]));
++							cmd59_idx++;
++							d59_wait = true;
++							ccci_at_d59_final = false;
++							stage_iters = hs2_iters;
++						} else if (ccci_at_d59_final) {
++							d59_wait = false;
++						} else if (hs2_iters >
++							   stage_iters + 2000) {
++							dev_info(c->dev,
++								 "d59 cmd%d timeout, proceed\n",
++								 cmd59_idx - 1);
++							d59_wait = false;
++						}
 +					} else {
 +						ccci_send_at(c, "AT+ERAT=6,4\r");
 +						at_sent = 9;
@@ -3867,11 +4084,18 @@ index 000000000..fbdd2a9dc
 +					}
 +				} else if (at_sent == 9 &&
 +					   hs2_iters > stage_iters + 400) {
-+					ccci_send_at(c, "AT+CFUN=1\r");
++					/* Cycle radio off->on so the
++					 * ERAT set (6,4) applies as the
++					 * current RAT mode (EFUN=1,
++					 * which stock uses to apply it,
++					 * is refused CME 65535 here
++					 * even though EFUN? reads 1). */
++					ccci_send_at(c, "AT+CFUN=0\r");
 +					at_sent = 10;
 +					stage_iters = hs2_iters;
 +				} else if (at_sent == 10 &&
 +					   hs2_iters > stage_iters + 2400) {
++					ccci_send_at(c, "AT+CFUN=1\r");
 +					/* Manual PLMN select (numeric):
 +					 * bypass autocamp PLMN selection. */
 +					ccci_send_at(c, "AT+COPS=3,2,\"20801\"\r");
@@ -3937,27 +4161,31 @@ index 000000000..fbdd2a9dc
 +						"AT+CGATT?\r",
 +						"AT+CREG?\r",
 +						"AT+ECELL\r",
-+						"AT+CEER\r",
-+						"AT+EIAREG?\r",
-+						"AT+CMEE=2\r",
++						"AT+CIMI\r",
++						"AT+EFUN=1,2\r",
++						"AT+EFUN=3,2\r",
 +						"AT+CGATT=1\r",
 +						"AT+EIMSCFG=0,0,0,0,1,1\r",
 +						"AT+CGDCONT=1,\"IP\",\"plus.mnc001.mcc260.gprs\"\r",
 +						"AT+CGACT=1,1\r",
 +						"AT+EAPNACT=1,\"ims\",\"ims\",0\r",
 +						"AT+EAPNACT=1,\"plus\",\"default\",0\r",
-+						"AT+CEER\r",
++						"AT+EPNWCAUSE\r",
 +						/* Identity + latched cause
 +						 * after the attach attempts.
 +						 */
 +						"AT+CGSN\r",
 +						"AT+EGMR=0,10\r",
 +						"AT+EGMR=0,11\r",
-+						"AT+CEER\r",
++						"AT+ECCAUSE?\r",
 +					};
 +
 +					if (apn_retried == 2 || apn_retried == 3)
 +						ccci_gsm_send(c, 2, 0xEF,
++							act_cmds[apn_retried],
++							strlen(act_cmds[apn_retried]));
++					else if (apn_retried == 9 || apn_retried == 10)
++						ccci_gsm_send(c, 59, 0xEF,
 +							act_cmds[apn_retried],
 +							strlen(act_cmds[apn_retried]));
 +					else if (apn_retried < 15 || apn_retried >= 18)

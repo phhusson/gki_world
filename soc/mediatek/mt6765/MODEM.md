@@ -846,3 +846,33 @@ instead of wedging in-kernel on a non-draining host.
 - Next candidates: capture stock ccci_mdinit SMEM_CH writes
   (DHL enable) via strace then parse DHL; or decompress
   md1rom sections via LK algorithm and RE errc line 8832.
+
+## Update (Dec 13, session 3): ECCAUSE=1, EFUN mode 1 vs 3
+
+- Enabling stock DLCI1 reporting (EDALLOW=1, EIAREG=1,
+  ECCAUSE=1, EFD=2,3,150, EEPDG=1; all OK) yields URC
+  `+ECCAUSE: 0,1,0` on DLCI2 at every attach reject;
+  `AT+ECCAUSE?` returns `+ECCAUSE: 1`.  Semantics of the
+  triple unknown (cause value is the middle/query param = 1).
+  CIMI is correct: 260010197278522.
+- EFUN: stock modem runs mode 3 (`+EFUN: 3` on every stock
+  pty; transitions 3->0->1->3 verified live via mux ptys
+  with RIL stopped).  Ours runs mode 1: EFUN=0 transitions
+  to 0, but EFUN=1/EFUN=3 (and ,2 forms) are refused
+  CME 65535 pre- and post-camp, on DLCI59 and DLCI61,
+  response-gated or not.  Precondition unidentified.
+  EDEFROAM=1 also CME65535 on stock (benign, ignored by RIL).
+- Stock ERAT? = 7,0,6,4,0, identical to ours.  ERAT ruled out.
+- DLCI8 init replicated (EAPC?, PSBEARER=1, EIMSESS=1,
+  EGREG=3, EDEFROAM=1, EREG=3), DLCI5 trio moved before the
+  EFUN tail: no change to the deny.
+- Ordering hazards found: sim61 (ESIMAPP/CPIN) before ESIMS
+  config asserts in sim_handler.c; DLCI9 ESLBLOB=5 (and
+  DLCI10 init) asserts ~2s later in our session though stock
+  sends both before EFUN=1.  DLCI9/10 branches disabled.
+- ccci_mdinit on MD reset writes no DHL config (mdlog
+  config files absent); DHL enable is boot-time only.
+- Next: identify EFUN=1 precondition (DLCI9/10 service
+  setup that we lack, without tripping ESLBLOB assert), or
+  decode ECCAUSE cause=1 semantics, or capture boot-time
+  mdinit ccb_ctrl ioctls with a pre-boot watcher.
