@@ -194,8 +194,6 @@ static void set_nonblock(int fd, bool on)
 
 static int ep0_fd = -1, ep_out_fd = -1, ep_in_fd = -1;
 static int ep_pipe[2] = { -1, -1 };
-static int hb_stamp_fd = -1;
-static time_t hb_last_stamp;
 static bool ext_fds;	/* ep fds provided by the caller (tests) */
 static bool ep_broken;	/* a write to ep_in or read of ep_out failed */
 static bool enabled;	/* FUNCTIONFS_ENABLE seen */
@@ -1413,19 +1411,12 @@ static void handle_packet(uint32_t cmd, uint32_t arg0, uint32_t arg1,
 {
 	struct service *svc;
 
-	/* Any incoming packet is proof of host liveness: stamp the
-	 * watchdog heartbeat file (init's watchdog_daemon pets on it). */
-	if (hb_stamp_fd < 0)
-		hb_stamp_fd = open("/gkiw-heartbeat", O_WRONLY | O_CREAT | O_APPEND, 0644);
-	if (hb_stamp_fd >= 0 && time(NULL) != hb_last_stamp) {
-		struct timespec ts[2];
-
-		hb_last_stamp = time(NULL);
-		ts[0].tv_sec = ts[1].tv_sec = hb_last_stamp;
-		ts[0].tv_nsec = ts[1].tv_nsec = 0;
-		futimens(hb_stamp_fd, ts);
-	}
-
+	/*
+	 * No auto-stamp here: the watchdog heartbeat is driven only by
+	 * the explicit host pet loop (`adb exec-out /bin/pet-wdt`), so
+	 * losing the host (unplug, server death) reliably stops stamps
+	 * and lets init's watchdog_daemon reboot the device.
+	 */
 	if (cmd == PKT_CNXN) {
 		int i;
 

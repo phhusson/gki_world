@@ -92,8 +92,10 @@ cp "$BUSYBOX" "$TMP/root/bin/busybox"
 cp "$MUSL" "$TMP/root/lib/ld-musl-aarch64.so.1"
 ln -sf ld-musl-aarch64.so.1 "$TMP/root/lib/libc.musl-aarch64.so.1"
 cp "$ROOT/device/ktouch/i9/harness/boot.sh" "$TMP/root/etc/gkiw/boot.sh"
+# Explicit watchdog petting: host loop runs `adb exec-out /bin/pet-wdt`.
+cp "$ROOT/global/harness/linux/pet-wdt.sh" "$TMP/root/bin/pet-wdt"
 chmod +x "$TMP/root/init" "$TMP/root/bin/busybox" "$TMP/root/bin/gkiw-adbd" \
-	"$TMP/root/etc/gkiw/boot.sh"
+	"$TMP/root/bin/pet-wdt" "$TMP/root/etc/gkiw/boot.sh"
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$TMP/initramfs.cpio.gz"
 
