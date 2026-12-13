@@ -982,3 +982,20 @@ instead of wedging in-kernel on a non-draining host.
 - HS1 reply masks must stay zero (ccci_hs.c:817 asserts
   otherwise); runtime/HS1/DBM/CCISM audits all match stock.
   EFUN precondition remains below AT layer, unidentified.
+
+## Update (Dec 13, session 10): EFUN=1 refusal is session-deep
+
+- Stock ECCAUSE? also returns 1 in success state;
+  +ECCAUSE: 0,1,0 URCs also fire on stock during EFUN
+  re-attach (transient).  Cause 1 is not a fatal reject
+  by itself; our modem never progresses past it (EE).
+- EFUN=1 refuses CME 65535 in every form tried: plain,
+  ,2 forms, DLCI59/61/5/raw, pre/post camp, minimal and
+  full sessions, sequential/combined SABM, 2- and 3-way
+  frame splits, after CFUN=0/1/4 cycles.  Stock session
+  (muxd only, RIL frozen) accepts 0->1->3.
+- Remaining diff is kernel/session-level (HS2 port state,
+  CCISM cap packet, DBM queue entries, mdinit IPC) or an
+  SPS/DDM async completion (EDALLOW_CNF) that never fires
+  in our session.  DHL enable replication (mdlogger ICD
+  filter writes) remains the direct-observation path.

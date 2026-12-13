@@ -25,7 +25,7 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..6ff7b315e
+index 000000000..8013eef0f
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
 @@ -0,0 +1,5109 @@
@@ -4449,9 +4449,9 @@ index 000000000..6ff7b315e
 +						"AT+CREG?\r",
 +						"AT+ECELL\r",
 +						"AT+CIMI\r",
-+						"AT+EDALLOW?\r",
++						"AT+CFUN=4\r",
 +						"AT+EFUN=1\r",
-+						"AT+CGATT=1\r",
++						"AT+EFUN?\r",
 +						"AT+EIMSCFG=0,0,0,0,1,1\r",
 +						"AT+CGDCONT=1,\"IP\",\"plus.mnc001.mcc260.gprs\"\r",
 +						"AT+CGACT=1,1\r",
@@ -4471,8 +4471,8 @@ index 000000000..6ff7b315e
 +						ccci_gsm_send(c, 2, 0xEF,
 +							act_cmds[apn_retried],
 +							strlen(act_cmds[apn_retried]));
-+					else if (apn_retried == 9 || apn_retried == 10)
-+						ccci_gsm_send(c, 59, 0xEF,
++					else if (apn_retried == 10)
++						ccci_gsm_send(c, 5, 0xEF,
 +							act_cmds[apn_retried],
 +							strlen(act_cmds[apn_retried]));
 +					else if (apn_retried < 15 || apn_retried >= 18)
