@@ -672,3 +672,49 @@ the board comes back to fastboot without a key press.
 - The marker instrumentation used to debug early boot is not part of this
   board layer: it patched `head.S`, `setup.c` and `main.c` to store progress in
   a buffer inside the kernel image and read it back from fastboot.
+
+## Fingerprint / TEEgris status
+
+The sensor is an EgisTec ET523 on SPI1/USI00 (CS `gpp0-3`, DRDY `gpa1-3`,
+sleep `gpg0-6`, LDO `gph1-0`). The USI00 block is TZPC-firewalled: every
+normal-world MMIO read aborts even with clocks enabled through the clk
+core, while USI01 (codec) reads fine. That is by design (stock node has
+`secure-mode`); the secure world owns the SPI block and the fingerprint
+trustlet drives it. No normal-world clock/power setup is needed for TZ
+to use it.
+
+The FINGER trustlet (`/vendor/tee/00000000-0000-0000-0000-46494e474552`,
+1.1 MB, `SEC_TA_VERSION:5.1.0.0`) is deployed through the tzdev IW
+protocol, but opening a session is currently blocked on the secure root
+task: `socket://root_task_iwd_sock` never gets a listener. Progress so
+far (all in `drivers/misc/tzdev/`):
+
+- `CONFIG_TZDEV_DEPLOY_TZAR=y` and `CONFIG_TZLOG=y`: without deployment
+  the root task socket does not exist at all (CONNECT returns
+  -ECONNREFUSED). The bundled `startup_old.tzar` matches this SecureOS
+  (3.1.0.0, b20aa90b); the other variant fails its `bin/libtzld.so`
+  hash check. Deployment now completes and ACSD becomes ready.
+- Aux channel is per-CPU on the secure side (registered on CPU0 with
+  `SK_MULTICORE=n`): SHMEM_LIST_REG/RLS and CONNECT SMCs must run on
+  CPU0. `tz_mem.c` gained migrate-to-CPU0 wrappers (with `schedule()` to
+  force migration) and cache cleaning of the aux buffer;
+  `tz_iwio_alloc_iw_channel` forces migration and zeroes the aux page.
+- Tzar blobs moved from `.init.data` to `.data` (the async deploy thread
+  faulted copying them after module init sections were freed), the
+  upload command is zeroed with `buf_desc.offset = 0`, and the exact
+  (unrounded) container size is passed in `buf_desc.size`.
+- `tzdev_core.ko` is permanent (no unload); reboot via the watchdog
+  heartbeat cycle to reload it.
+
+Userspace client: `/tmp/opencode/fpclient.c` speaks the IW protocol over
+`/dev/tziwsock` mirroring `teec/{context,session,shared_memory}.c`
+(ctx socket: INIT_CONTEXT serial 0, SET_SHMEM_RIGHTS; session socket:
+PREPARE serial 0, OPEN, INVOKE). Stock `tzdaemon` also runs on this
+kernel via the bootstrap linker + an `LD_PRELOAD` property shim
+(`/tmp/opencode/propshim.c`), but it only probes
+`socket://root_task_iwd_sock` (50 attempts, ECONNREFUSED) and exits.
+Secure logs (`SW>` lines, `CONFIG_TZLOG`) show startup_loader + ACSD
+starting, then silence: TZLD/root_task either never spawn or block on
+an NWd service. `tz_fsdev.c` (NWFS) is absent from this tree. Next
+step if resumed: find what TZLD/root_task waits on (likely an NWd
+service), then open a session and probe the trustlet commands.
