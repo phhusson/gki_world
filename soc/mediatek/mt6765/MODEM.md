@@ -1181,3 +1181,28 @@ instead of wedging in-kernel on a non-draining host.
   (handler = fcn.00059474(type); call [desc+0x10] /
   [desc+0x14]). Decompressor is behind that dispatch
   (or fcn.00047dd8). Next: follow dispatcher handlers.
+
+## Update (Dec 13, session 20): LK loader chain mapped (rizin)
+
+- Rizin aaa on lk.bin (payload, base 0) found string
+  xrefs capstone missed: load_modem_image body at
+  0x488f0 via thunk 0x327e4; md1rom refs in
+  fcn.00047a60/47f3c; decompress-kernel in fcn.00022010.
+- Chain: load_modem_image(0x488f0) -> info finder
+  fcn.000477b4 (name->type 0x10000/1/0x20000) ->
+  fcn.00048658 (find segment type1 in hdr tbl stride
+  0x20; cb [sb+0x1c]) -> fcn.000480ac (walk sub-image
+  hdrs magic 0x58881688; alternate path fcn.00047dd8)
+  -> fcn.00047c7c -> fcn.0004d14c -> dispatchers
+  fcn.000594b8/59520 (handler = fcn.00059474 lazy desc
+  init; call [desc+0x10]/[desc+0x14] = storage read).
+- fcn.00047dd8 calls crypto cluster 0x60xxx:
+  fcn.00061388 (verify/decrypt orchestrator: init
+  60bc4/60a38/60aa4, getkey 60af8, process 60cc0,
+  final 60ad0) - likely AES/hash secure-boot path.
+  Decompressor proper still behind this; segments
+  probably verify+decrypt+decompress in that order.
+- Brute-force scans (pool/GOT/movw/ADR, 13 bases,
+  random-string validation) all zero for LK strings:
+  LK code uses add rd,pc patterns rizin resolves but
+  capstone pair-scan missed (descents desync).
