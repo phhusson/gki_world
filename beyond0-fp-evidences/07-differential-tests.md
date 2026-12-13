@@ -208,6 +208,53 @@ Pulled `/proc/config.gz` (6442 lines) + debugfs inventory:
   (4) vclk rates during authenticate-wait. ftrace events
   (irq/sched) and symbol kprobes possible but low priority.
 
+## Muted-ACPM authenticate capture: SW> lines + cmd1 sub-ops
+
+With log_level=0, kernel log retains etspi + secure-world
+SW> lines (tzlog) through a full authenticate (01:44:55):
+- TA entry: SCrypto FIPS mode, TA_CreateEntryPoint,
+  EXYNOS_GPIO_CONTROL(POWEROFF) at session open,
+  version 5.1.0.0. (TA powers sensor GPIOs off at open.)
+- Stock HAL never sends cmd16 in this flow. Sensor init is
+  inside TA cmd1 payload sub-opcodes: 62=getMetaEncKey only;
+  41: SPI 12.5MHz, ID read FD/FE/FF = 0/17/5 (ET523 match);
+  42: SPI 4MHz (kernel FP_SET_SPI_CLOCK 4000000 between
+  EEPROMEnable tz1/tz0), EEPROM phase; 0: SPI 12.5MHz,
+  config writes, sensor fw "ET523_1.7.4_R3.6, 1.4.4.1.8".
+  Every cmd1 starts with getMetaEncKey/kdf in SW>.
+- cmd12(83)→FP_POWER_CONTROL(0)/pin sleep→(1)/pin idle→
+  cmd12(84): HAL power-cycles sensor pins between the two
+  Control_OP calls.
+- FP_CPU_SPEEDUP wraps invokes: ON:1 around first cmd1,
+  OFF after opcode62; ON:2 before cmd5/cmd6 poll loop,
+  OFF with FP_DISABLE_SPI_CLOCK after cmd6 op4 +
+  Interrupt_Init(int_ctrl=8, period=10, threshold=1),
+  wake irq463. Thread then parks in WaitInt (no touch in
+  this capture; etspi_work_func_debug every ~11 s:
+  ldo:1 sleep:1 tz:1 spi_value:0 type:egis).
+- Post-capture interrupts: spi 414/416/446/458 and pdma0
+  still 0; etspi_irq 463 = 13 (+1), intcnt 13, resetcnt 0.
+
+## WSM hypothesis — ruled out
+
+Stock "Allocating WSM for TCI" (libbauthtzcommon tlc_open
+0x3488): after TEEC_OpenSession + TEECS_SetCluster(0),
+TEEC_AllocateSharedMemory(size=0x20000c, flags=3 INOUT).
+Kernel-side that is tzdev_mem_register (alloc pages) +
+SMC PFN-list register + SET_SHMEM_RIGHTS. Our port's
+_tzdev_mem_register (tz_mem.c:132) does the identical SMC
+registration (tzdev_smc_shmem_list_reg with cred+PFNs via
+aux channel) for both umem and pinned-user-page paths;
+our client registers iobuf write=1 same size and SK
+accepts rights. TA invokes round-trip through it (cmd17
+output, cmd16 execution reaching pinmux + SPI submit).
+A missing/broken WSM would fail at invoke dispatch
+(bad memref, TA never enters) — our failure is inside
+SK blowfish transfer, after TA entry. Not the cause.
+Residual unreplicated bits: TEECS_SetCluster(0) never sent
+by our client; stock allocates WSM after OpenSession,
+we register before it. Neither plausibly gates SPI.
+
 ## Clock-gating experiment (see 01 for wedge)
 
 Raw-clear USI00 gates → invoke wedges system (watchdog).
