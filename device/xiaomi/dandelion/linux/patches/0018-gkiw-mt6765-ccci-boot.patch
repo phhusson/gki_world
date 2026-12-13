@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..5ad61ea2d
+index 000000000..6ff7b315e
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,5105 @@
+@@ -0,0 +1,5109 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -4032,6 +4032,7 @@ index 000000000..5ad61ea2d
 +						"AT+EBOOT=1\r",
 +						"AT+EDSBP=2\r",
 +						"AT+EPOC\r",
++						"AT+EDALLOW=1\r",
 +						"AT+EFUN=0\r",
 +						"AT+EFUN?\r",
 +						"AT+ESLOTSINFO=1\r",
@@ -4073,7 +4074,7 @@ index 000000000..5ad61ea2d
 +							strlen(cmd55[cmd55_idx]));
 +						cmd55_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd1_idx < 8) {
++					} else if (cmd1_idx < 9) {
 +						/* Stock DLCI1 init (muxd4
 +						 * thread 5371): data-allow
 +						 * and attach/cause reporting
@@ -4089,6 +4090,7 @@ index 000000000..5ad61ea2d
 +							"AT+EIWLPLEN =1\r",
 +							"AT+EFD=2,0,50\r",
 +							"AT+EFD=2,1,150\r",
++							"AT+EDALLOW?\r",
 +						};
 +
 +						ccci_gsm_send(c, 1, 0xEF,
@@ -4447,7 +4449,7 @@ index 000000000..5ad61ea2d
 +						"AT+CREG?\r",
 +						"AT+ECELL\r",
 +						"AT+CIMI\r",
-+						"AT+CMEE=2\r",
++						"AT+EDALLOW?\r",
 +						"AT+EFUN=1\r",
 +						"AT+CGATT=1\r",
 +						"AT+EIMSCFG=0,0,0,0,1,1\r",
@@ -4994,12 +4996,14 @@ index 000000000..5ad61ea2d
 +	static const char *const kw[] = {
 +		"EMM", "NAS", "reject", "Reject", "cause", "Cause",
 +		"ATTACH", "Attach", "TAU", "GUTI", "errc", "ERRC",
-+		"denied", "not allowed", "PLMN",
++		"denied", "not allowed", "PLMN", "DHL", "dhl", "filter",
 +	};
 +	static const struct {
 +		u32 off, len;
 +		const char *tag;
 +	} bufs[] = {
++		{ 0, 32768, "cfg0dl" },
++		{ 32768, 32768, "cfg0ul" },
 +		{ 65536, 122880, "exc" },
 +		{ 188544, 36864, "ps" },
 +	};

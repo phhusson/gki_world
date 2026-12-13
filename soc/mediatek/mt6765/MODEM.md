@@ -966,3 +966,19 @@ instead of wedging in-kernel on a non-draining host.
   CCIF give-more flow-control signaling on ring1 (modem
   sent one IPC packet then stopped), CCISM cap packet
   byte-audit.
+
+## Update (Dec 13, session 9): stock CCB is also empty; ECCAUSE/SPS
+
+- Stock CCB (mmap via /dev/ccci_ccb_dhl on stock): ctrl
+  indices zero, cfg0/exc/ps buffers all zero.  DHL is off
+  by default without mdlogger; our session matches stock.
+  CCB DRAM does not survive the stock->mainline warm reset
+  chain (buffers zero at EE dump).
+- SPS/D2AM firmware strings: EDALLOW is async (EDALLOW_CNF
+  from DDM, is_edallowed per ps_id); is_pdn_allowed rejects
+  during D-SBP reconfig.  EFUN=1 refusal may share the SPS
+  gate, but stock-frozen session accepted EFUN=1 with no
+  EDALLOW at all, so EDALLOW alone is not the EFUN gate.
+- HS1 reply masks must stay zero (ccci_hs.c:817 asserts
+  otherwise); runtime/HS1/DBM/CCISM audits all match stock.
+  EFUN precondition remains below AT layer, unidentified.
