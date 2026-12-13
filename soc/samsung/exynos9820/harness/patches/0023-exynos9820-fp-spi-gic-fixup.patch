@@ -1,0 +1,34 @@
+--- a/board/samsung/exynos-mobile/exynos-mobile.c
++++ b/board/samsung/exynos-mobile/exynos-mobile.c
+@@ -1490,9 +1490,31 @@
+ 	       readl(base + 0x00), readl(base + 0x08), readl(base + 0x0c));
+ }
+ 
++/*
++ * U-Boot's gic_init_secure() configured every SPI as Group1
++ * (non-secure), which steals the fingerprint SPI completion IRQ
++ * (SPI 382) from the secure world: TEEgris SPI transfers then
++ * always time out. Return IRQ 382 to Group 0 (secure). The NWd
++ * kernel GIC driver never touches IGROUPR, so this sticks.
++ * GICD at 0x10101000, IGROUPR11 at +0x080+44, IRQ382 = word 11 bit 30.
++ */
++static void fp_spi_gic_fixup(void)
++{
++	void __iomem *gicd = (void __iomem *)0x10101000;
++	u32 v;
++
++	v = readl(gicd + 0x080 + 11 * 4);
++	printf("fp-spi gic: IGROUPR11 before=%08x\n", v);
++	v &= ~(1u << 30);
++	writel(v, gicd + 0x080 + 11 * 4);
++	printf("fp-spi gic: IGROUPR11 after=%08x\n",
++	       readl(gicd + 0x080 + 11 * 4));
++}
++
+ int board_init(void)
+ {
+ 	fp_spi_pinmux();
++	fp_spi_gic_fixup();
+ 	return 0;
+ }
+ 

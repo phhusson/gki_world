@@ -762,10 +762,18 @@ a test module (gkiw-fppwr) drives them from NWd before
 invoking. With clocks + power on, cmd16 arg2 (SPI register
 read) still returns -1 in ~2ms and arg3 (register write
 sequence) retries 40x1s waiting for sensor ACK (resp[3]==0x38)
-that never comes. The remaining failure is inside the secure
-SPI path (dev://spi / FP_CSMC in BL) with no NWd visibility.
-Next step if resumed: instrument via TA FPLOG (raise log
-level) or find the FP_CSMC SMC contract. `fpclient2`
+that never comes; secure logs show each transfer failing in
+the SK SPI driver (`TEES_SPIWriteRead error, errno: 62`
+ETIMEDOUT, then EBUSY on retry) before any sensor data.
+Ruled out from NWd: all USI00 gates (pclk/ipclk/usi_clk) are
+on, PERIC0 has no genpd domain (always on), and SPI 382 was
+already Group0 (secure) in the GIC — U-Boot's gic_init_secure
+readback shows IGROUPR11=0, so the board_init fixup in harness
+patch 0023 is a no-op in practice. The remaining failure is
+inside the secure SPI path (dev://spi / FP_CSMC in BL) with
+no NWd visibility. Next step if resumed: instrument via TA
+FPLOG (raise log level) or find the FP_CSMC SMC contract.
+`fpclient2`
 (`/tmp/opencode/`) does the full flow including the 2MB
 invoke buffer; `fpclient4` adds an arg-word variant for
 cmd16 probing.
