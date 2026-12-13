@@ -1086,3 +1086,34 @@ instead of wedging in-kernel on a non-draining host.
   cfg0/1/2/18 under EDALLOW=3 too. DHL ICD handler
   appears inactive in our session for a reason below
   the framing/ring layer (registration? session state?).
+
+## Update (Dec 13, session 16): md1rom MMM format; LK loader elusive
+
+- md1rom payload layout: 16B seg header {0x3c060154, crc?,
+  sizes} + 00 65 table, zero pad to 0x400, MMM index
+  records (magic 'MMM'+type, u16 size at +4): FILE_INFO
+  @0x400 (fields: total 0x159e480, offs 0x430/0x100, count
+  3), type2 @0x438 (build filename), type1 @0x568,
+  type2 @0x5e4, type1 @0x604 (cert-like), type1 @0x818
+  {data_off=0x830, code_off=0x860}; segment headers repeat
+  at 0x830 (identical first 0x31 bytes). Segment data at
+  ~0x860 is NOT plain Thumb code (recursive descent
+  explodes; no string xrefs) - compressed and possibly
+  encrypted (LK string: "fail to set md1rom default key
+  hash"). No zlib/LZ4 framing found by scan.
+- LK (lk.img): MTK 512B header + flat ARM payload at
+  fileoff 0x200, vector table at payload+0. load_modem_
+  image string xrefs not found via pool/GOT/movw scans
+  under 13 base assumptions (700k-insn recursive descent
+  from vectors + data pointers). Runtime modem loading
+  is kernel-side (ccci_util_lib_load_img.c validates outer
+  md1img headers only; decompression is MD-side).
+- mdinit static inventory (30 ioctl callsites): no
+  SIM_SWITCH/ENABLE_GET_SIM_TYPE/SET_EFUN/SBP_CFG in
+  mdinit at all; cold-boot-only item is SEND_BATTERY_INFO
+  (replicated). Two unresolved callsites are GET_MD_STATE
+  (0x80046401).
+- Stock DLCI1 order (EDALLOW=1 13th + CGDCONT/EFD/EXLCE)
+  and stock SABM order (59 10th) replicated: EFUN still
+  refused in both. Stock DLCI59 EPSB? = +EPSB: 1023
+  (same as ours); ESLOTSINFO=1 CME 100 on stock too.
