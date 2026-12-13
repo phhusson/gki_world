@@ -1462,3 +1462,25 @@ instead of wedging in-kernel on a non-draining host.
   reset; our cold-boot MD sends ch169/171 at HS2).
   Next: log ch169/171 packet contents in our session
   to see if MD expects an IMSM reply.
+
+## Update (Dec 13, session 33): IMSM contents logged; SET_EFUN ruled out
+
+- Driver now hex-dumps non-RPC ring1 packets (first
+  32). ch171 (IMSEM_DL) at HS2: payload string tail
+  "wostatusget=..." (14B). ch169 (IMSM_RX): repeating
+  A(40B)/B(24-32B) pairs with seq in chan high bits,
+  payload words 0x10002454|len|0x016a0303... and
+  0x00080002... - periodic IMS registration attempts
+  from MD, continuing past camp. No EFUN-shaped
+  handshake; IMSM peer absence unlikely to gate EFUN
+  (instant local CME reject, not a timeout).
+- CCCI_IOC_SET_EFUN (vendor fsm_ioctl.c:564) ->
+  ccci_md_soft_start/stop = clk_buf flightmode only,
+  no MD packet. Ruled out.
+- Remaining below-AT candidates: SCP core start
+  (LK load_scp stages image in both chains; only
+  stock kernel starts SCP - CCISM_SHM_INIT_DONE waits
+  RBREADY on stock), CCIF flow-control resume msgs
+  (vendor C2K_FLOW_CTRL_MSG; we never send), EMI MPU
+  region30 programming (we set; vendor kernel does
+  not - LK/ATF domain).
