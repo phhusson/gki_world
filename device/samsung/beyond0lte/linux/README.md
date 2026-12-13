@@ -772,7 +772,8 @@ readback shows IGROUPR11=0, so the board_init fixup in harness
 patch 0023 is a no-op in practice. The remaining failure is
 inside the secure SPI path (dev://spi / FP_CSMC in BL) with
 no NWd visibility. Next step if resumed: instrument via TA
-FPLOG (raise log level) or find the FP_CSMC SMC contract.
+FPLOG (raise log level); FP_CSMC itself is decompiled
+(below) and its TZPC setup already ran at boot.
 
 Trustlet REE command surface (from TA dispatch in fp-ta.elf
 cross-checked with libbauthtzcommon.so callers; every invoke
@@ -792,10 +793,35 @@ configuration (pinmux/clocks/GPIO numbers): the TA's SPI cfg
 is static (spi0, 12.5MHz, mode 1), it sets pinmux itself via
 phys:// mmap of PERIC0 pinctrl (fp_set_poweron_active), and
 sensor power goes through EXYNOS_GPIO_CONTROL SMCs to the
-FP_CSMC package in BL (extracted from /dev/sdb: dispatch on
-subcommands 10/11/12/20/100 touching PERIC0/PERIC1 GPIO+USI
-registers). That SMC path apparently does not power/configure
-the sensor on our boot path, which is the remaining blocker.
+FP_CSMC package in BL (extracted from /dev/sdb, SPKG at
+0x1c3e00, ~800 instructions, now decompiled). FP_CSMC entry
+takes a struct {u64 cmd, u64 arg0, u64 arg1}: cmd10 =
+set_fp_tzpc setup (arg0 bitfield: bits31:30 select TZPC
+table A, bits29:28 select GPIO table B, bits27:24 pinmux
+mode nibble with arg fields replicated into CON/PUD/DRV
+masks, bits1:0 action flags; refcounted, returns 16 if
+already set up), cmd11/12 = apply table-B "on"/"off"
+values (+optional status read), cmd20 = PERIC1 pinctrl
+0x10832000 bits11:8 clear-and-test, cmd100 = subtype
+dispatch (1/2 = PERIC0 pinmux writers mirroring the TA's
+own fp_set_poweron_inactive/poweroff register values,
+6 = USI00 TZPC probe via 0x10410200/208 returning bit22,
+3 = FP_TEST_FASTCALL stub). Its baked cmd10/11/12 tables
+point at PERIC1 (0x1083xxxx pinctrl, 0x10810200) and it
+imports ese_tzpc_configs/ese_gpio_configs symbols, so BL
+presumably patches the tables per board at load. The TA
+never calls it (EL0 cannot SMC) and replicates the pinmux
+logic itself via phys:// mmap (fp_set_poweron_active at
+TA 0xece8: CON=0x2222/PUD=0x3111/DRV=0x2222, called from
+the SPIInit wrapper at TA 0x89e0 right before
+TEES_SPIInit). Runtime check: the SW log shows
+`set_fp_tzpc result : 0x7` at boot (~9s), i.e. all three
+sub-results (spi/usi/gpio) passed — so TZPC secure setup
+did run on our boot path and is not the remaining blocker.
+SK SPI transfers still time out in ~1ms, so the fault is
+further in: SK blowfish USI programming (sysreg mode,
+reset, or clock mux in secure view), which FP_CSMC does
+not touch.
 `fpclient2`
 (`/tmp/opencode/`) does the full flow including the 2MB
 invoke buffer; `fpclient4` adds an arg-word variant for
