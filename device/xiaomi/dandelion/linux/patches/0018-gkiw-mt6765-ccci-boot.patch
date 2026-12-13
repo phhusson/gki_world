@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..9d4485537
+index 000000000..4acca2a5c
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,4820 @@
+@@ -0,0 +1,4824 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -4013,12 +4013,17 @@ index 000000000..9d4485537
 +							strlen(cmd8[cmd8_idx]));
 +						cmd8_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd9_idx < 0) {
++					} else if (cmd9_idx < 8) {
 +						/* Stock DLCI9 init (muxd4 thread 5376). */
 +						static const char *const cmd9[] = {
-+														"AT+CIREG=2\r",
++							"AT+CIREG=2\r",
++							"AT+ECFGSET=\"report_eimsreginfo_urc\",\"1\"\r",
++							"AT+CIREP=1\r",
++							"AT+CSRA?\r",
++							"AT+CIREG?\r",
++							"AT+ICCID?\r",
 +							"AT+EPINC\r",
-+							"AT+ESLBLOB=5\r",
++							"AT+EXCGLA?\r",
 +						};
 +
 +						ccci_gsm_send(c, 9, 0xEF,
@@ -4026,12 +4031,11 @@ index 000000000..9d4485537
 +							strlen(cmd9[cmd9_idx]));
 +						cmd9_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd10_idx < 0) {
++					} else if (cmd10_idx < 2) {
 +						/* Stock DLCI10 init (muxd4 thread 5389). */
 +						static const char *const cmd10[] = {
-+														"AT+CIREG=2\r",
++							"AT+CIREG=2\r",
 +							"AT+CIREP=1\r",
-+							"AT+ESLBLOB=5\r",
 +						};
 +
 +						ccci_gsm_send(c, 10, 0xEF,

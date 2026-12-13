@@ -876,3 +876,22 @@ instead of wedging in-kernel on a non-draining host.
   setup that we lack, without tripping ESLBLOB assert), or
   decode ECCAUSE cause=1 semantics, or capture boot-time
   mdinit ccb_ctrl ioctls with a pre-boot watcher.
+
+## Update (Dec 13, session 4): DLCI9/10 bisect
+
+- DLCI9 full early sequence (ECGLA=?, CIREG=2, ECFGSET
+  report_eimsreginfo, CIREP=1, CSRA?, CIREG?, ICCID?, EPINC,
+  EXCGLA?) runs EE-free in our session; ICCID? -> CME 10
+  (SIM2 absent on this service), EPINC -> CME 14.
+- ESLBLOB=5 on DLCI9 wedges the modem AT service (no
+  response, no FS/RPC traffic) and asserts ~2s later, in
+  every preamble variant tried (also on DLCI10 in build155).
+  Stock sends it before EFUN=1, so it remains a suspect
+  EFUN=1 precondition, but it cannot be replicated as-is.
+- With DLCI9 (no ESLBLOB) + DLCI10 (CIREG/CIREP) + DLCI8
+  inits all before the EFUN tail, EFUN=1/3 still refuse.
+- EFUN=1 precondition still unidentified.  Remaining ideas:
+  DLCI2-thread init commands (not yet extracted), muxd
+  DLCI0-channel setup beyond SABM, or AP-side state set by
+  RIL threads we have not mirrored (ECRLA/CGLA SIM relay
+  traffic on DLCI9 after ESLBLOB in stock).
