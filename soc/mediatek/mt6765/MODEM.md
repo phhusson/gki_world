@@ -2148,3 +2148,17 @@ instead of wedging in-kernel on a non-draining host.
   muxd/rild ctl.stopped + muxprobe EFUN on stock:
   EFUN=1 OK, EFUN=3 OK, attach URCs normal.
   IMS/VoLTE stack definitively not the gate.
+
+## Update (Dec 13, session 69): 400F is warm-reset-only; ruled out
+
+- rpcd-stopped stock test: AT echoes but never
+  executes (MD waits on userspace RPC reply).
+  Captured query: ro.product.device -> "dandelion".
+- BUT stock COLD boot rpcd trace (70s window):
+  ZERO 400F queries. Query happens only on mdreset
+  (warm) path. Mainline boots are cold power-ons
+  -> MD never queries there either (consistent).
+  Not the EFUN gate for our session.
+- Service inventory complete: every stock modem
+  service is either replicated in driver, frozen-
+  tested irrelevant on stock, or MD->AP/on-demand.
