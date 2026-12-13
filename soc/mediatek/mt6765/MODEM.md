@@ -2750,3 +2750,20 @@ pos/content vs stock; then ADC measSum / EDALLOW_CNF.
   (CEREG 0,3 + errc EE camp+18s) remains open; next
   candidates: INFO_FILE rewrite divergence (ours writes
   1628B post-HS2, stock never in boot window), ADC/TX.
+
+## Update (Dec 13, session 102): ECCAUSE=1; INFO_FILE rewrite lead
+
+- Post-camp: CEREG 0,3 (denied), AT+ECCAUSE? ->
+  +ECCAUSE: 1 (stock URC form 0,1,0 also seen ours).
+- EFUN=3 persists (queried). EDEFROAM=1 refused on
+  DLCI3/5/8/59/61 incl retries - matches stock
+  (muxd4: DLCI3+DLCI8 both CME 65535). Red herring.
+- INFO_FILE: partition==mirror 1628B; MD rewrite at
+  HS2+1s changes only 17B (off8..0x17 timestamp/hash,
+  0x43c: 0x02->0x12). Stock never writes INFO_FILE in
+  boot window (OPEN+READ24+READ1600+CLOSE only).
+  Why MD rewrites ours pre-attach is unexplained -
+  possibly readback checksum path divergence.
+- Attach still denied; next: ECCAUSE=1 semantics
+  (MTK cause map), TX-path check, INFO_FILE rewrite
+  trigger comparison vs stock post-attach writes.
