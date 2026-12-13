@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..344186016
+index 000000000..37cb3ec0d
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,5116 @@
+@@ -0,0 +1,5132 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -3630,6 +3630,22 @@ index 000000000..344186016
 +				ccci_send_time(c);
 +				time_sent = true;
 +				dev_info(c->dev, "sent IPC time sync\n");
++				/* Vendor mdinit sends MD_SIM_TYPE
++				 * (CCCI_IOC_ENABLE_GET_SIM_TYPE) so
++				 * the modem reports its SIM type;
++				 * without it SPS ps_mode stays
++				 * "unknown" and rejects EFUN=1. */
++				{
++					u8 pkt[16] = { 0 };
++
++					put_unaligned_le32(0xffffffffu, pkt + 0);
++					put_unaligned_le32(0x107, pkt + 4);
++					put_unaligned_le32(3, pkt + 8);
++					put_unaligned_le32(1, pkt + 12);
++					ccci_ring_send(c, 0, pkt, sizeof(pkt));
++					dev_info(c->dev,
++						 "sent MD_SIM_TYPE enable\n");
++				}
 +			}
 +			if (hs2_done && ccism_done_at >= 0 && !ccism_done_sent &&
 +			    hs2_iters > ccism_done_at + 800) {
@@ -4460,7 +4476,7 @@ index 000000000..344186016
 +						"AT+EPNWCAUSE\r",
 +						/* EFUN retry after APN
 +						 * provisioning attempts. */
-+						"AT+EFUN=1,1\r",
++						"AT+EFUN=3\r",
 +						"AT+EFUN=1\r",
 +						"AT+EFUN?\r",
 +						"AT+ECCAUSE?\r",
@@ -4471,15 +4487,15 @@ index 000000000..344186016
 +							act_cmds[apn_retried],
 +							strlen(act_cmds[apn_retried]));
 +					else if (apn_retried == 10)
-+						ccci_gsm_send(c, 5, 0xEF,
++						ccci_gsm_send(c, 1, 0xEF,
 +							act_cmds[apn_retried],
 +							strlen(act_cmds[apn_retried]));
 +					else if (apn_retried == 19)
-+						ccci_gsm_send(c, 2, 0xEF,
++						ccci_gsm_send(c, 1, 0xEF,
 +							act_cmds[apn_retried],
 +							strlen(act_cmds[apn_retried]));
 +					else if (apn_retried >= 18 && apn_retried <= 20)
-+						ccci_gsm_send(c, 59, 0xEF,
++						ccci_gsm_send(c, 1, 0xEF,
 +							act_cmds[apn_retried],
 +							strlen(act_cmds[apn_retried]));
 +					else if (apn_retried < 15 || apn_retried >= 18)
