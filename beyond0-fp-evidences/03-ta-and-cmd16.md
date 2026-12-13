@@ -54,8 +54,8 @@ Jump-table map (decoded 2026-12-13):
 
 | Arg | Handler | Behaviour |
 |---|---|---|
-| 2 | 0x9590 | cmd-0x01-framing read; checks resp[2]==1, resp[5]==0x28, then FE pattern (shares tail at 0x9624) |
-| 3 | 0x9370 | register-write sequence, 40 retries waiting resp[3]==0x38 |
+| 2 | 0x9590 | cmd-0x01-framing read, TX=[01 00..] len 6+6 single WriteRead; checks resp[2]==1, resp[5]==0x28, then FE pattern (shares tail at 0x9624) |
+| 3 | 0x9370 | register-write sequence: TX 16B `(ac,reg,af,00)×4` regs 0x10–0x13, SPIWrite+WriteRead loop (1 ms sleep, no re-init), 40 retries waiting resp[3]==0x38 |
 | 4,5,8,9,13 | 0x9198 | full ET5xx type-check (arg discarded after dispatch): sleep 20 ms → read reg 0x00 expect 0xAA → read FD/FE/FF + 0x20/0x21/0x23/0x24 → per-chip branches: ET516B FE=0x10 (→0x9698), ET510C reg21=0x66 (→0x9680), ET510D/ET520 FD=3 (→0x96c8), ET520 FE=0x14 (→0x96e0), **ET523 FD=0x00 && FE=0x17 → success 0x97a4** (0x961c–0x962c), other (FE=3 && resp[8]=6 → 0x96a8) |
 | 6 | 0x9070 | builds 6-byte TX seq at cfg+16 (`a2 01 b5 36 5d fc`) |
 | 7,11,12,17,18 | 0x8f70 | other-family ID check (16-bit pattern compares 0x2507/0x220e/0x4a0f/0x2510) |

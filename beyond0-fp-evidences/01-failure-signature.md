@@ -27,7 +27,13 @@ Any cmd16 Type_Check subcase that performs a SPI transfer:
   cadence = SK per-WriteRead timeout). arg2's single WriteRead
   fails at submission in ~231 µs. Two distinct SK failure modes:
   arg2 rejected immediately, arg3/arg4 transfers start and poll
-  to timeout. TA-side sleeps are 1–20 ms and don't explain either.)
+  to timeout. TA-side sleeps are 1–20 ms and don't explain either.
+  Call-site deltas (wrapper 0x8c80: in={cfg+16,len}, out={ctx,len}):
+  arg2 TX=[01 00..] len 6+6 single WriteRead (0x95cc);
+  arg4 ready-read TX=[20 00 00] len 3+3 (0x9200);
+  arg3 TX=16B pattern (ac,reg,af,00)×4 for regs 10–13,
+  SPIWrite(0x941c)+WriteRead(0x944c) loop, 1 ms sleep, no
+  Exit/Init between retries (EBUSY from stuck SK channel state).)
 - **arg3** (reg-write sequence, handler 0x9370): retries 40× at
   ~1 s cadence (each: WriteRead ETIMEDOUT, then SPIWrite EBUSY
   errno 16 on retry), waiting for sensor ACK `resp[3]==0x38`
