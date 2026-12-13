@@ -1899,3 +1899,22 @@ instead of wedging in-kernel on a non-draining host.
 - scp-sys-md1-main is the SYS_MD1 power-domain gate
   (PGATE2 in vendor clk-pg); our manual SPM MTCMOS
   sequence is the equivalent and MD powers/camps.
+
+## Update (Dec 13, session 54): GOT idiom understood; SPS strings index-based
+
+- Validated chunk (dump 0x58d3fb6) uses MTK PIC idiom:
+  movw/movt/add-pc -> GOT entry (dump_off =
+  insn_off+4+imm32, base-independent), ldr value,
+  call via [sb+0x144] table. Entry words are data
+  values (strings "sync", small ints, zeros) -
+  consistent with VA base 0x90000000 for this segment.
+- Whole-dump scans: NO movw/movt absolute pairs and
+  NO GOT entries pointing at SPS log strings.
+  SPS strings are index-referenced via the staging
+  pointer table (log DB), so string-xref hunting
+  for the EFUN handler is a dead end without the
+  log-call convention. EE LR segment base differs.
+- Kernel-session audit is exhaustive at the AP->MD
+  interface level. Remaining path: full firmware
+  RE (segment layout from LK 47078/48658 fields) to
+  reach D2AM handler + gate condition directly.
