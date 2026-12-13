@@ -1875,3 +1875,27 @@ instead of wedging in-kernel on a non-draining host.
   ack, EFUN tail byte-exact vs muxd4. All ruled out
   as EFUN gate. Remaining: firmware RE (segment VA
   layout -> D2AM handler) - the deep path.
+
+## Update (Dec 13, session 53): clocks/regulators audit clean
+
+- PMIC: vendor vmd1_pmic_setting_on sets only VMODEM
+  vosel 0x30 (ours identical, ret=0 verified). PMIC
+  clkbuf (DCXO_CW00/11 etc.) is configured by LK in
+  both chains (vendor clk_buf_init_pmic_clkbuf is
+  #ifndef __KERNEL__ prekernel code); mainline never
+  touches it, same as stock kernel.
+- PLL/clkSW: our register writes byte-identical to
+  vendor md1_pll_init (0x02020E88, 0x801713B1...,
+  clkSW 0x24 |=3 then |=0x58103FC, 0x314/0x318/0xF00).
+- Infracfg gates: LK/mainline leaves IFR3 sta=
+  0x020c0902 (ccif gates OFF; mainline clk framework
+  disables unused). Poking ccif-ap/md (IFR3 23/26)
+  live: HS2 works, EFUN still refuses. Poking
+  ccif1/ccif2 too: MD asserts in secpccif_dev.c
+  (PCCIF not set up our side) -> HS2 timeout.
+  Vendor enables all via ccci_set_clk_cg at
+  hif_start(1) after ring/sram resets. Not the
+  EFUN gate (refuses with gates off too).
+- scp-sys-md1-main is the SYS_MD1 power-domain gate
+  (PGATE2 in vendor clk-pg); our manual SPM MTCMOS
+  sequence is the equivalent and MD powers/camps.
