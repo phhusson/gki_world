@@ -1837,3 +1837,22 @@ instead of wedging in-kernel on a non-draining host.
   via disasm is slow. Alternative: derive segment
   layout from walker math once descriptor builder
   (47078) field offsets are read via pdC/raw bytes.
+
+## Update (Dec 13, session 51): radio-cap parser; base scan negative
+
+- fcn.00047078 is the radio-capability parser
+  (strings "Radio cap final", "LF_LT_W_G",
+  "rat_plat_ver"), not the segment descriptor
+  builder. Literal pools are pc-relative offsets
+  (resolved manually via capstone detail).
+- Base-0x90000000 string-pointer scan of validated
+  code chunk 0x58c0000: only false positives
+  (AP heap remnants in DRAM). Segment VA bases
+  remain unknown; code RE via dump is blocked on
+  layout, not tooling.
+- Kernel-session audit status: HS1/runtime/FS/RPC/
+  CCIF/power/smem/SCP/time/battery/TX_POWER all
+  verified matching or ruled out. Remaining: deep
+  firmware RE (segment layout -> D2AM handler) or
+  new hypothesis from MD-visible state diffing
+  (warm vs cold BSS structure-aware diff).
