@@ -146,13 +146,23 @@ static uint32_t get_le32(const unsigned char *p)
 	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+/* ADB wire data_checksum is CRC32 (IEEE 802.3, reflected) of the
+ * payload; modern adb hosts reject the old byte-sum field, which
+ * made every transport drop right after CNXN. */
 static uint32_t payload_cksum(const unsigned char *p, size_t len)
 {
-	uint32_t sum = 0;
+	uint32_t crc = 0xffffffffu;
+	size_t n;
 
-	while (len--)
-		sum += *p++;
-	return sum;
+	for (n = 0; n < len; n++) {
+		uint32_t c = crc ^ p[n];
+		int k;
+
+		for (k = 0; k < 8; k++)
+			c = (c >> 1) ^ (0xedb88320u & (uint32_t)-(int)(c & 1u));
+		crc = c;
+	}
+	return crc ^ 0xffffffffu;
 }
 
 static int write_all(int fd, const void *buf, size_t len)
@@ -474,13 +484,12 @@ static int send_packet(uint32_t cmd, uint32_t arg0, uint32_t arg1,
 {
 	unsigned char hdr[24];
 	const unsigned char *p = payload;
-	uint32_t cksum = 0, i;
+	uint32_t cksum;
 	struct timespec deadline;
 
 	if (ep_in_fd < 0 || ep_broken)
 		return -1;
-	for (i = 0; i < len; i++)
-		cksum += p[i];
+	cksum = payload_cksum(p, len);
 
 	put_le32(hdr, cmd);
 	put_le32(hdr + 4, arg0);
@@ -1833,7 +1842,17 @@ int main(int argc, char **argv)
 				if (rx_got_header && rx_have == 24 + rx_len) {
 					if (payload_cksum(rx_packet + 24, rx_len) !=
 					    get_le32(rx_packet + 16)) {
-						logmsg("bad checksum\n");
+						size_t dn = 24 + rx_len, di;
+						char hex[200];
+						size_t ho = 0;
+
+						for (di = 0; di < dn && di < 64; di++)
+							ho += snprintf(hex + ho, sizeof(hex) - ho,
+								       "%02x ", rx_packet[di]);
+						logmsg("bad checksum cmd=%08x len=%u calc=%08x exp=%08x hex=%s\n",
+						       rx_cmd, rx_len,
+						       payload_cksum(rx_packet + 24, rx_len),
+						       get_le32(rx_packet + 16), hex);
 						dead = true;
 						break;
 					}
