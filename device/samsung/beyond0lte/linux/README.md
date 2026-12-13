@@ -732,9 +732,21 @@ kernel via the bootstrap linker, bind mounts at `/vendor`+`/system`
 file-backed `LD_PRELOAD` property shim (`/tmp/opencode/propshim2.c`,
 shared store at `/tmp/props.store`). tzdaemon then probes root_task
 successfully, establishes its ts session, and notifies ACSD ready.
-Remaining blocker: identify the SK RPMB service endpoint (socket
-name/protocol live in the compressed SK kernel in the stock boot
-partition; it is not any NWd binary we have — candidate NWd
-listeners `nwfs_iwd`/`rpmb`/`rpmb_service`/`storage` never see a
-connection). Once ACSD loads its DB, trusted storage becomes ready
-and PREPARE should proceed to OPEN/INVOKE.
+Remaining blocker was the SK RPMB service, now implemented:
+`drivers/scsi/scsi_srpmb-teegris.c` (port of Samsung's vendor
+driver) registers a world-shared buffer + IRQ with the secure
+world via `SMC_SRPMB_WSM (0x82003811)`, listens on the
+`rpmb_socket` iwd socket, and proxies SECURITY PROTOCOL IN/OUT
+against the UFS RPMB well-known LUN (the SK platform driver
+connects to it by that name). DT: `ufs-srpmb` node (SPI 454) in
+both DTS copies; the RPMB wlun sdev is found by polling
+`scsi_device_lookup` (no sd.c hook needed). With that in place
+ACSD loads its DB from RPMB, trusted storage becomes ready, and
+the full client flow works: PREPARE (deploy) and OPEN succeed,
+and invokes with the trustlet's required parameter shape
+(param0 = MEMREF_TEMP_INOUT of exactly 0x20000c bytes, payload at
++4, output at +0x100008) execute — cmd18 (no-op) and cmd10 return
+0. Commands 16/17 appear to touch the sensor over SPI and wedge
+the secure world (no panic, just a hang); sensor bring-up via
+dev://spi is the next problem. `fpclient2` (`/tmp/opencode/`)
+does the full flow including the 2MB invoke buffer.
