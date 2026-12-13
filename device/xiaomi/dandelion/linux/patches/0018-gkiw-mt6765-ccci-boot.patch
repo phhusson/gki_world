@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..d9483489d
+index 000000000..ae2509367
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,5738 @@
+@@ -0,0 +1,5745 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -1285,11 +1285,18 @@ index 000000000..d9483489d
 +		if (chan != 32) {
 +			static u32 nonrpc_logged[4];
 +
-+			if (chan == 34 && nonrpc_logged[0] < 8) {
++			if (chan == 34 && nonrpc_logged[0] < 16) {
 +				nonrpc_logged[0]++;
 +				dev_info(c->dev,
-+					 "ring1 IPC packet msg=%#x (consumed)\n",
-+					 op_id);
++					 "ring1 IPC src=%#x dest=%#x sap=%#x msg=%#x len=%u para=%#x %#x %#x %#x (consumed)\n",
++					 get_unaligned_le32(pkt + 16),
++					 get_unaligned_le32(pkt + 20),
++					 get_unaligned_le32(pkt + 24),
++					 get_unaligned_le32(pkt + 28), data_len,
++					 data_len > 44 ? get_unaligned_le32(pkt + 40) : 0,
++					 data_len > 48 ? get_unaligned_le32(pkt + 44) : 0,
++					 data_len > 52 ? get_unaligned_le32(pkt + 48) : 0,
++					 data_len > 56 ? get_unaligned_le32(pkt + 52) : 0);
 +			} else if (nonrpc_logged[1] < 16) {
 +				nonrpc_logged[1]++;
 +				dev_info(c->dev,
