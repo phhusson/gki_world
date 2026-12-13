@@ -25,7 +25,7 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..26cf74d76
+index 000000000..d9483489d
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
 @@ -0,0 +1,5738 @@
@@ -4063,7 +4063,7 @@ index 000000000..26cf74d76
 +						stage_iters = hs2_iters;
 +					}
 +				} else if (at_sent == 9 &&
-+					   hs2_iters > stage_iters + 150) {
++					   hs2_iters > stage_iters + 15) {
 +					/* Stock RIL init on DLCI59
 +					 * (muxd4.trace thread 5380):
 +					 * SBP customization, SIM
@@ -4142,7 +4142,7 @@ index 000000000..26cf74d76
 +						 * the EPS-allow gate behind
 +						 * the NAS deny. */
 +						static const char *const cmd1[] = {
-+							"AT+EDALLOW=3\r",
++							"AT+EDALLOW=1\r",
 +							"AT+EIAREG=1\r",
 +							"AT+ECCAUSE=1\r",
 +							"AT+EFD=2,3,150\r",
