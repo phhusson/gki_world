@@ -999,3 +999,14 @@ instead of wedging in-kernel on a non-draining host.
   SPS/DDM async completion (EDALLOW_CNF) that never fires
   in our session.  DHL enable replication (mdlogger ICD
   filter writes) remains the direct-observation path.
+
+## Update (Dec 13, session 11): ECCAUSE calibration on stock
+
+- Stock (RIL frozen, mux ptys): ECCAUSE? returns 1 in
+  success state; +ECCAUSE: 0,1,0 URCs fire on EFUN detach
+  and transiently on re-attach.  EDALLOW=0 does not prevent
+  re-attach (EREG 5 + EIAREG ME ATTACH still occur).
+  Cause 1 is not the fatal reject reason.
+- EFUN=1,1 and EFUN=1 via DLCI2 also refuse CME 65535.
+  CFUN=4 detaches but leaves EFUN mode 0.
+- EFUN gate remains unidentified below AT layer.
