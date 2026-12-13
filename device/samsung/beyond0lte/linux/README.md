@@ -894,7 +894,26 @@ Invoke-time power re-sequencing (rmmod+insmod fppwr
 immediately before arg2, stock HAL sequences right
 before invoke) also changed nothing. Remainder is
 SK-internal USI reset/mode state, not NWd-fixable with
-anything found so far.
+anything found so far. Stock trustlet inventory
+(/vendor/tee, UUID-suffixed): FINGER (ours), GATEKE
+(Gatekeeper), KEYMST, PRVTEE, SSUPCA, STIMER, VLTKPR
+(VaultKeeper), WVDRM, SKM, PROCA, FIVE, Dnload, dulDAR,
+engmod, eseDrv, esecom, mst_TA, SSSTT{0c,ab}, plus
+numeric 46/dead/0081/2081 and ffffffff-...-30. Driver
+TAs in /vendor/tee/driver: SSSTT\x0b (TIMA blowfish
+phys/crypto driver), MStmst (TA_MSTDRV, GPIO-MST
+phys), Sboxdv (CryptoManager DRV), VLTKDV (VaultKeeper
+driver) — all four register in our flow too (SW log
+~17s: TIMA/CM/VaultKeeper/MST drivers registered), so
+no missing driver TA explains FP SPI. startup.tzar vs
+startup_old.tzar entry sets are identical (87 files);
+only libtzld.so hash/version differs (SK rejects the
+newer container, accepts old). Remaining stock-vs-ours
+differences: vendor NWd kernel drivers probing at boot
+(vendor tzdev/usi/etspi SMC+clock actions), Android
+property forwarding tzts→SK (our propshim is minimal;
+no FP-related property names found in plaintext
+strings), and startup container version path.
 `fpclient2`
 (`/tmp/opencode/`) does the full flow including the 2MB
 invoke buffer; `fpclient4` adds an arg-word variant for
