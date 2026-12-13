@@ -2582,3 +2582,17 @@ instead of wedging in-kernel on a non-draining host.
 - Remaining RE: SPS handler via r2-local analysis
   (idiom-(a) descriptor objects with per-segment
   deltas solved jointly), or warm/cold r2 diff.
+
+## Update (Dec 13, session 93): warm/cold diff too noisy at mismatched stage
+
+- Stable-cold & stable-warm & differing words:
+  61132 (of 33M). Enum-filtered clusters are heap
+  index tables / log buffers (e.g. dump 0x2c8c540
+  zero-in-cold vs 0,1,2.. array in warm), not SPS
+  context. Staging segment [0,0x1590000] identical
+  across all dumps (zero candidates there).
+- Stage mismatch (cold HS2+10s vs warm ~47s) makes
+  BSS-field diff impractical without matched-stage
+  captures. Cold matched capture = HS2+~37s.
+- SPS gate field identification still blocked on
+  segment VA layout / matched-stage dumps.
