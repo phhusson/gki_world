@@ -1856,3 +1856,22 @@ instead of wedging in-kernel on a non-draining host.
   firmware RE (segment layout -> D2AM handler) or
   new hypothesis from MD-visible state diffing
   (warm vs cold BSS structure-aware diff).
+
+## Update (Dec 13, session 52): BSS diff scan inconclusive
+
+- Warm-vs-cold small-int diff scan (57k diffs, 517
+  with identical surroundings): clusters are heap/
+  queue-counter structs (e.g. 0x22xxxxxx region with
+  repeating counters and 0xeb2xxxxx pointers in cold
+  only), not identifiable D2AM context without layout.
+- muxprobe source saved in /tmp/opencode/muxprobe.c
+  (not in repo): stock-isolation tool, FCS header-only.
+- Kernel-session audit now covers: HS1 reply+runtime
+  (byte-identical), FS wire+contents, RPC values,
+  ring sizes, power/clock sequence, smem clearing
+  incl cacheable, CCISM INIT/DONE, battery/SIM_TYPE/
+  TX_POWER replies, CLIB time (unity-id fixed), SCP
+  start (verified cfg0=1), seq_num/assert, RCHNUM
+  ack, EFUN tail byte-exact vs muxd4. All ruled out
+  as EFUN gate. Remaining: firmware RE (segment VA
+  layout -> D2AM handler) - the deep path.
