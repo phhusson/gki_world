@@ -710,7 +710,13 @@ Progress (all in `drivers/misc/tzdev/`):
   and the exact (unrounded) container size is passed in
   `buf_desc.size`. Bundled `startup_old.tzar` matches this SecureOS
   (3.1.0.0, b20aa90b); the other variant fails its `bin/libtzld.so`
-  hash check. SMPBOOT kthread pool: dropped `early_initcall` for an
+  hash check. Provenance verified 2026-12-13: a fresh pull of the
+  live device's recovery partition (sda15) contains
+  `startup_old.tzar` byte-for-byte in its (uncompressed) kernel
+  image at file offset 0x1b659d8 (md5 38a0de99...), and does not
+  contain the mirror variant at all — i.e. the old blob is this
+  firmware's actual stock tzdev payload, and the runtime choice
+  in tz_deploy_tzar.c matches stock behavior. SMPBOOT kthread pool: dropped `early_initcall` for an
   explicit call from `init_tzdev`.
 - Restored the `/dev/tzdev` `TZIO_MEM_REGISTER` (120) /
   `TZIO_MEM_RELEASE` (121) ioctls that libteecl uses (the harness
