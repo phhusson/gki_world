@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..6b56a579d
+index 000000000..c872a19ab
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,6057 @@
+@@ -0,0 +1,6072 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -2096,6 +2096,13 @@ index 000000000..6b56a579d
 +	if (slot < 0)
 +		return -19;
 +
++	/* Access bits (stock fsd decode): bits 8-9 = access mode
++	 * (1=RDONLY, 3=RDWR) unless CREATE bits 16/17 set (RDWR).
++	 * RDONLY opens must not become writable via the mirror:
++	 * MD writes to INFO_FILE (mode 0x500) succeed here but are
++	 * rejected on stock, changing boot-phase file state. */
++	bool rdonly = !(mode & 0x30000u) && ((mode >> 8) & 3) == 1;
++
 +	nc = ccci_fs_candidates(ccci_fs_drive_index(drive), cands,
 +				ARRAY_SIZE(cands));
 +	for (i = 0; i < nc; i++) {
@@ -2118,7 +2125,7 @@ index 000000000..6b56a579d
 +				 * (e.g. "Z:\NVRAM"); hand back a dir
 +				 * handle instead of failing/creating a file.
 +				 */
-+				f = filp_open(mirror, isdir ? O_RDONLY : O_RDWR, 0);
++				f = filp_open(mirror, (isdir || rdonly) ? O_RDONLY : O_RDWR, 0);
 +				if (!IS_ERR(f))
 +					break;
 +			}
@@ -2141,6 +2148,13 @@ index 000000000..6b56a579d
 +					continue;
 +				}
 +			}
++		}
++		if (rdonly) {
++			f = filp_open(full, O_RDONLY, 0);
++			if (!IS_ERR(f))
++				break;
++			f = ERR_PTR(-ENOENT);
++			continue;
 +		}
 +		f = filp_open(full, O_RDWR, 0);
 +		if (!IS_ERR(f))
@@ -2639,7 +2653,7 @@ index 000000000..6b56a579d
 +				 para_num >= 1 ? rel : "");
 +			ccci_fs_last_open_idx++;
 +		}
-+		if (ccci_fs_open_total <= 32 || ret)
++		if (ccci_fs_open_total <= 32 || ret || strstr(rel, "INFO"))
 +			dev_info(c->dev, "FS OPEN %c:\"%s\" mode=%#x ret=%d handle=%u\n",
 +				 drive ? drive : '?',
 +				 para_num >= 1 ? rel : "", mode, ret, handle);
@@ -4351,7 +4365,7 @@ index 000000000..6b56a579d
 +							strlen(cmd55[cmd55_idx]));
 +						cmd55_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd1_idx < 19) {
++					} else if (cmd1_idx < 20) {
 +						/* Stock DLCI1 init (muxd4
 +						 * thread 5371): data-allow
 +						 * and attach/cause reporting
@@ -4378,6 +4392,7 @@ index 000000000..6b56a579d
 +							"AT+EXLCE=2,3000,50,50,14,100,500,1000,5000,10000,20000,50000,75000,100000,200000,500000,1000000,1500000,2000000,11,100,500,1000,5000,10000,20000,50000,75000,100000,200000,500000,3\r",
 +							"AT+EXLCE=2,3000,50,50,14,100,500,1000,5000,10000,20000,50000,75000,100000,200000,500000,1000000,1500000,2000000,11,100,500,1000,5000,10000,20000,50000,75000,100000,200000,500000,4\r",
 +							"AT+EDALLOW?\r",
++							"AT+ETXPWR?\r",
 +						};
 +
 +						ccci_gsm_send(c, 1, 0xEF,

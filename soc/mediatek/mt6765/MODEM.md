@@ -2850,3 +2850,20 @@ pos/content vs stock; then ADC measSum / EDALLOW_CNF.
 - AT wire fully exonerated. Attach blocker is below
   AT: TX/RF, EDALLOW_CNF/DDM, or NAS identity state
   set during boot FS phase (INFO_FILE rewrite).
+
+## Update (Dec 14, session 108): INFO_FILE rewrite is required behavior
+
+- MD opens INFO_FILE RDONLY (0x500), reads 24+1600,
+  closes, reopens RDWR|TRUNC (0x20400) post-HS2 and
+  rewrites 1628B (17B diff: timestamp/hash + 0x43c).
+  Forcing RDONLY -> write EBADF -> nvram_sec EE at
+  HS2+1s. Fake-success write -> same attach denial.
+  => rewrite is normal/required; exonerated.
+- Access-mode honor (RDONLY opens stay read-only,
+  no mirror copy) kept - stock-faithful, no effect.
+- EDALLOW=2: still stat3 denied. ETXPWR? refused
+  (CME100/ERROR) on DLCI61 and DLCI1 - no TX readout.
+- Attach denial (CEREG 0,3, ECCAUSE 1, errc EE
+  camp+18s) remains with all AP-visible inputs now
+  stock-identical. Remaining: TX/RF, EDALLOW_CNF/
+  DDM, NAS identity - needs MD-side visibility.
