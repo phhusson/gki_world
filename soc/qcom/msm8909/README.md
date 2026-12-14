@@ -1205,6 +1205,21 @@ not apply here.  What exists:
   timed suspends), which is also what downstream effectively
   does across suspend.
 
+### Storage crypto
+
+The SoC has a Qualcomm CE crypto engine (`crypto@720000` +
+CE BAM `dma-controller@704000`, stock `qcom,qcrypto`/`qcedev`),
+but mainline probing currently wedges the boot (crypto clock
+branch enable / BAM register access stalls — CE power-domain
+bring-up needed), so both nodes are present-but-disabled.
+Enable `CONFIG_CRYPTO_DEV_QCE` anyway for future work; with
+`CONFIG_CRYPTO_CHACHA20`/`CONFIG_CRYPTO_XTS` enabled, software
+throughput measured on hardware (AF_ALG, 16 MiB, best of 3):
+**ChaCha20 (NEON) ≈ 72 MB/s** vs AES-XTS generic ≈ 16 MB/s,
+AES-ECB ≈ 17 MB/s (Cortex-A53 here has no ARMv8 crypto
+extensions).  Use ChaCha20-based modes (e.g. ChaCha20-Poly1305
+or XChaCha) for storage encryption on this device.
+
 ### Fingerprint sensor (Coretek FPS998)
 
 Mainline driver in `drivers/input/misc/fps998.c` (kernel commits
