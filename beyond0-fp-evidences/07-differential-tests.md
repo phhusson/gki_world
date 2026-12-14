@@ -399,6 +399,22 @@ no USI phys immediates/MMIO adrp patterns in SK code
 next hops are template-population stores and the
 ioctl handler's pre-transfer checks.
 
+SPI driver path located instead via dispatch site
+0x2cc1c (nr1→0x2f78 write, nr2→0x32d0 read,
+nr3→0x363c writeread, other→0x2cb00 config; entry
+check node+168 bit10 → -21; w19=[file+88]+4 port).
+WriteRead core 0x363c: per-port ctx (48B stride
+@VA+0x4d138), bounce-buffer alloc + copy_from_user,
+claim via 0x26f0 (refcount) / 0x2774 (busy flag +
+168B hw descriptor walk), PIO xfer 0x2250
+(FIFO at desc+0x1c/0x18, chunked 0xfe01), completion
+poll 0x2624 (1s deadline = get_time+1e9ns, polls
+status low-nibble==0 at [base+(idx<<3)-0x2fffef00],
+on timeout dumps 3 regs via 0x2574 and returns -62
+at 0x26d0). Poll register identity needs runtime
+cfg table (BSS @VA+0x4d138; USI phys ptr at file
+0x2ac268 in SK device tables).
+
 phys:// pattern survey: FINGER TA touches exactly one
 phys base (0x10430000 PERIC0 pinctrl, 6 sites in the
 poweron/poweroff/inactive helpers) — no other MMIO
