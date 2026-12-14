@@ -464,3 +464,85 @@ Gate readback after restore confirms bits were off during
 gated invoke. PL330 gating not similarly testable (ACPM/QCH,
 no MMIO gate); PL330 proven untouched by SK for FP transfers
 (sticky regs, see 02 §DMA).
+
+## SK decompilation completed (Ghidra, corrected image)
+
+SK data segment VA mapping corrected: data at VAoff 0x40000
+(BL file 0x2a4000), NOT 0x400000. Rebuilt `/tmp/opencode/
+sk-full2.bin`, Ghidra project SKProj2. Device table var
+DAT_42130 -> 0xfffffffff0048260 (320B entries). Port0 (USI00):
++0x08 phys 0x10450000, DMA slot args +0x10=0/+0x14=1,
++0x20 hwctx ptr (shared), +0x28/+0x30 clk objs, +0x48..
+pinmux descs (PERIC0 pinctrl 0x10430000). Per-port ctx
+@VA+0x4d138 (48B): +0 hwbase(+0x30000000 runtime fixup),
++8 port id, +0x18 DMA flag, +0x1c bpw, +0x24 cfg[12] mode.
+
+Transfer engine identified: hwctx @0xfffffffff00489b8,
++0x00 engine phys **0x1A2D0000** (SPDMA block next to PL330
+0x1A2E0000 — NOT USI-internal, NOT PL330). Doorbell
+SPDMA+0xd08=pattern(port/mode), +0xd0c=desc phys, +0xd04=0;
+idle poll 0x21f0 SPDMA+0xd00 bit0; completion poll 0x2624
+SPDMA+0x100+slot*8 low nibble, 1s -> abort 0x2574
+(doorbell 0x10001|port<<8 @+0xd08, idle poll) -> -62.
+Begin 0x2b80: CON=start bits|0x20 pulse, count reg USI+0x20
+(count<<16 via 0x29a4), clear MODE+0xc bit0. Per chunk:
+0x2250 RX (mode2: USI+0x1c<->bounce) + TX (mode1: bounce<->
+USI+0x18), polls; end 0x2b10: CON=cpol/cpha, count=0,
+set MODE bit0; 0x2a04 waits USI+0x14 status. PIO branch
+(DMA flag 0): FIFO +0x18 TX/+0x1c RX, status +0x14.
+SetConfig/transfer clock toggles (0x2a48/0x2aac via
+0x1380/0x13b8->0x112c/0x1098) run ONLY if TA cfg[12]==0;
+TA cfg[12]=1 always -> SK never toggles USI/SPDMA clocks,
+NWd/bootloader must hold them. SK clk descs set
+AUTO_CLKGATING bit28 (0x10400168/0x206c/0x2070); with
+AUTO=0+CG_VAL=1 clocks pass anyway.
+
+SPDMA init 0x2158 (boot probe via 0xf9d4): slot queue
+init + full-word writes 0x1A210218=1<<29, 0x1A210208=1<<13
+(BUS_COMPONENT DRCG block; the other two hwctx+0x28 pairs
+0x214/204 are the 0x2118 counterparts). Block 0x1A210000
+is TZPC-firewalled from NWd: reads segfault, writes abort
+(watchdog reboot, recovered; baseline ret8 reproduced).
+
+## IOMMU / secure-memory hypotheses refuted
+
+- No SYSMMU for USI/SPI/SPDMA/PL330: vendor 9820 DTS
+  (full tree in ~/tmp/s10e/android_kernel_samsung_
+  exynos9820) sysmmu nodes only dpu/aud/g2d/mfc/isp/iva/
+  npu/score/vra/pcie; spi_1 has no iommus prop; no SPDMA
+  node or driver in 9820 or exynos2200 vendor trees
+  (drivers/dma listing); AutoV9 mainline uses PL330
+  pdma0@0x1b2e0000, no sysmmu. SPDMA is secure-only IP,
+  documented only via vendor clock/QCH defines
+  (GATE_SPDMA/SPDMA_QCH, cmucal-sfr.c).
+- No secure-memory SMC needed: SK allocates bounce
+  buffers itself (0x13994 contiguous alloc, SK heap),
+  descriptors live in SK hwctx memory (cache-cleaned
+  0x4180, phys via 0x13730); NWd->bounce copy is CPU
+  memcpy (works: prep41 reaches SPI, SW log = stock).
+  SK SPI path contains zero SMCs and zero SMMU writes.
+- Corrected QCH live retest: QCH_CON_SPDMA_QCH @CMU_BUSC
+  (0x1a200000)+0x3194, SPDMA ACLK gate @+0x2128 (CG_VAL
+  b21, MANUAL b20, AUTO b28) per vendor cmucal-sfr.c —
+  earlier qchen used wrong offsets (0x31a0=TREX_D1,
+  0x212c). gkiw-spdma2 all1 (QCH ENABLE + MANUAL +
+  CG_VAL, correct regs; baseline QCH=003f0002,
+  gates=00200000) -> prep41 STILL ret8. NWd-visible
+  SPDMA/USI clocking fully excluded. CMU_TOP BUSC
+  mux0/div0/gate=0x300000 (on).
+
+## Remaining unknowns
+
+- Idle-poll (0x21f0) vs completion-poll (0x2624) failure
+  not yet distinguished (both -62; abort adds ~1s either
+  way). Precise prep41 invoke duration + SW> internal
+  timestamps may split them.
+- SPDMA reset: SK init never touches reset regs; who
+  deasserts SPDMA reset (S-Boot?) identical both boots
+  in theory. Check vendor cmucal reset regs for SPDMA
+  + whether mainline pdma0 probe asserts a shared line.
+- Everything SK/S-Boot-side is identical by construction
+  (SK boots pre-NWd in both paths; S-Boot-direct boot
+  also failed prep41 -> U-Boot exonerated). Remaining
+  NWd-influenceable surface is thin: CMU_TOP/BUSC clock
+  parents (verified on), PL330 pdma0 reset side-effects.
