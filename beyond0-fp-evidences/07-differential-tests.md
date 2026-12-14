@@ -376,6 +376,19 @@ SPIClockEnable/Disable are stubs (0xffff0009).
 Next: locate blowfish driver ops via registration
 struct (VA+0x410198) and disassemble its submit path.
 
+Dispatch chain mapped: EL0 sync VBAR+0x400 →
+0x51e0 (nr<128, table VA+0x41c58, entry15=0xcef8)
+→ devfs helper 0xcb10: file+32→+24→+24→ops+56
+(mount=104B struct, template ptr at mount+24;
+templates are 144B BSS structs at VA+0x410078+n*0x90,
+spi at +0x410198). libteesl: WriteRead=ioctl3
+{tx,rx,len}, Write=1, SetConfig=0, ClockEnable stub.
+Ops population site + blowfish handler not yet found:
+no USI phys immediates/MMIO adrp patterns in SK code
+(drivers likely use mapped bases from device tables);
+next hops are template-population stores and the
+ioctl handler's pre-transfer checks.
+
 ## Clock-gating experiment (see 01 for wedge)
 
 Raw-clear USI00 gates → invoke wedges system (watchdog).
