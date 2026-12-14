@@ -376,6 +376,16 @@ SPIClockEnable/Disable are stubs (0xffff0009).
 Next: locate blowfish driver ops via registration
 struct (VA+0x410198) and disassemble its submit path.
 
+ACPM firmware (BL+0x13c00, 80KB, Cortex-M Thumb):
+DVFS domains are aud/cam/cpucl0-2/disp/g3d/int/
+intcam/iva/mfc/mif/npu/score — no USI/PERIC domain,
+no usi/peric/clk strings, no USI phys refs. ACPM does
+not gate or manage USI00 clocks (dvfs_int at most
+covers interconnect/bus freq). S-Boot check: BL2/EPBL
+have no USI/sysreg/pinctrl phys refs either (only CMU
+rate reads); USI00 phys lives in SK device tables
+(file ~0x2ac240).
+
 Dispatch chain mapped: EL0 sync VBAR+0x400 →
 0x51e0 (nr<128, table VA+0x41c58, entry15=0xcef8)
 → devfs helper 0xcb10: file+32→+24→+24→ops+56
