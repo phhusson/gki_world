@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..2dca50052
+index 000000000..f03896446
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,6052 @@
+@@ -0,0 +1,6053 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -4351,7 +4351,7 @@ index 000000000..2dca50052
 +							strlen(cmd55[cmd55_idx]));
 +						cmd55_idx++;
 +						stage_iters = hs2_iters;
-+					} else if (cmd1_idx < 18) {
++					} else if (cmd1_idx < 19) {
 +						/* Stock DLCI1 init (muxd4
 +						 * thread 5371): data-allow
 +						 * and attach/cause reporting
@@ -4377,6 +4377,7 @@ index 000000000..2dca50052
 +							"AT+EXLCE=2,3000,50,50,14,100,500,1000,5000,10000,20000,50000,75000,100000,200000,500000,1000000,1500000,2000000,11,100,500,1000,5000,10000,20000,50000,75000,100000,200000,500000,2\r",
 +							"AT+EXLCE=2,3000,50,50,14,100,500,1000,5000,10000,20000,50000,75000,100000,200000,500000,1000000,1500000,2000000,11,100,500,1000,5000,10000,20000,50000,75000,100000,200000,500000,3\r",
 +							"AT+EXLCE=2,3000,50,50,14,100,500,1000,5000,10000,20000,50000,75000,100000,200000,500000,1000000,1500000,2000000,11,100,500,1000,5000,10000,20000,50000,75000,100000,200000,500000,4\r",
++							"AT+EDALLOW?\r",
 +						};
 +
 +						ccci_gsm_send(c, 1, 0xEF,

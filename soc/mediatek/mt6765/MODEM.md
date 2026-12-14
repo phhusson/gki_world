@@ -2820,3 +2820,19 @@ pos/content vs stock; then ADC measSum / EDALLOW_CNF.
   NAS identity/GUTI handling. No AP-visible diff left
   found; next needs MD-side visibility (DHL log
   enablement on stock config capture or SPS RE).
+
+## Update (Dec 14, session 106): EDALLOW? no response; attach open
+
+- AT+EDALLOW? on DLCI1: no response whatsoever (next
+  DLCI59 cmd follows immediately). Query unsupported;
+  EDALLOW state unverifiable via AT. EDALLOW=1 itself
+  accepted (OK) earlier in DLCI1 init.
+- ETXPWR? on DLCI61 -> CME 100. ERAT? -> 7,0,6,4,0.
+- ECCAUSE? -> 1 persistently; CEREG 0,3 denied;
+  errc EE camp+18s; EFUN=3 persists. No AP-visible
+  input left unaccounted: AT flow = muxprobe, FS =
+  stock semantics (verified), RPC/time/battery ok.
+- Remaining unknowns are MD-internal: EDALLOW_CNF/
+  DDM completion, NAS identity handling, TX path.
+  Needs MD-side visibility (DHL enable via stock
+  mdlogger config replay) or SPS RE completion.
