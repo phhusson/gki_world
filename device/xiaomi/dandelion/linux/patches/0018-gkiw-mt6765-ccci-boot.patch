@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..c872a19ab
+index 000000000..646207a88
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,6072 @@
+@@ -0,0 +1,6074 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -4469,7 +4469,7 @@ index 000000000..c872a19ab
 +								 cmd59_idx - 1);
 +							d59_wait = false;
 +						}
-+					} else if (cmd8_idx < 0) {
++					} else if (cmd8_idx < 8) {
 +						/* Stock DLCI8 init (muxd4 thread 5386). */
 +						static const char *const cmd8[] = {
 +														"AT+EAPC?\r",
@@ -4478,6 +4478,8 @@ index 000000000..c872a19ab
 +							"AT+EGREG=3\r",
 +							"AT+EDEFROAM=1\r",
 +							"AT+EREG=3\r",
++							"AT+EGMR=0,9\r",
++							"AT+CGSN\r",
 +						};
 +
 +						ccci_gsm_send(c, 8, 0xEF,

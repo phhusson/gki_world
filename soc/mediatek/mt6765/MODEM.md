@@ -2903,3 +2903,16 @@ pos/content vs stock; then ADC measSum / EDALLOW_CNF.
 - Attach denial remains MD-internal (TX path,
   EDALLOW_CNF/DDM, NAS identity) with no AP-visible
   diff left. Needs DHL visibility or SPS RE.
+
+## Update (Dec 14, session 111): DLCI8 opened+init; IMEI verified via CGSN
+
+- DLCI8 was SABM-open in all runs; its init stage
+  (EAPC?, PSBEARER=1, EIMSESS=1, EGREG=3, EDEFROAM=1,
+  EREG=3) now re-enabled + EGMR=0,9 + CGSN appended.
+- EGMR=0,9 on DLCI8 -> +EGMR: "80" (matches stock
+  DLCI3 and DLCI8 EGMR responses in muxd4).
+- AT+CGSN on DLCI8 -> 863917067286758 (correct IMEI,
+  bare response like stock fd18). MD IMEI state ok.
+- Attach still denied (CEREG 0,3, EE camp+18s) with
+  DLCI8 init enabled. Remaining: TX/RF, EDALLOW_CNF,
+  NAS identity - needs MD-side visibility (DHL/SPS RE).
