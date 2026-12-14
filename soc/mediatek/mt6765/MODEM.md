@@ -2976,3 +2976,20 @@ pos/content vs stock; then ADC measSum / EDALLOW_CNF.
   Remaining: MD-internal NAS/DDM/TX state; needs
   DHL visibility (stock mdlogger config replay) or
   SPS RE completion (segment VA bases).
+
+## Update (Dec 14, session 115): LK tag DRAM peek dead (both bases)
+
+- dumpmem 0x80000000+2MB: LK/U-Boot text, no tag
+  strings/values (aligned pair scan negative).
+- dumpmem 0x9f000000+4MB: dense random data (secure/
+  heap residue), no tag strings or window pairs.
+  Parsed tag structs do not survive to mainline.
+- INFO_FILE structure: [8:24]=MD5(data[24:1624]);
+  MD rewrite = 1 data byte (0x43c flag 0x02->0x12)
+  + hash recompute. Blocking rewrite asserts;
+  fake-success write: still denied. Exonerated.
+- Attach denial remains MD-internal with all
+  AP-visible inputs stock-identical. Needs DHL
+  visibility (stock mdlogger config replay) or
+  SPS RE (segment VA bases from LK tags - values
+  runtime-only, now confirmed not DRAM-resident).
