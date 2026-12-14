@@ -2867,3 +2867,19 @@ pos/content vs stock; then ADC measSum / EDALLOW_CNF.
   camp+18s) remains with all AP-visible inputs now
   stock-identical. Remaining: TX/RF, EDALLOW_CNF/
   DDM, NAS identity - needs MD-side visibility.
+
+## Update (Dec 14, session 109): battery packet exonerated
+
+- Actual vbat not readable via sysfs (bq256xx-battery
+  exposes no voltage_now; MT6357 batt_v IMP read stale
+  59244 both samples). Stock logs: cv 4.42V, FG ~3.4V.
+- Battery packet A/B: 4200 (old), 4400, 3400 mV all
+  give identical denial (CEREG 0,3, ECCAUSE 1, EE
+  camp+18s). Restored 4400.
+- INFO_FILE force-RDONLY -> write EBADF -> nvram_sec
+  EE at HS2+1s (rewrite is required MD behavior);
+  fake-success write -> still denied. Exonerated.
+- EDALLOW=2 also denied. ETXPWR? refused DLCI1/61.
+- Attach blocker remains MD-internal (TX/RF,
+  EDALLOW_CNF/DDM, NAS identity) with every
+  AP-visible input now stock-identical.
