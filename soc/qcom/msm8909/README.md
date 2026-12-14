@@ -1205,6 +1205,43 @@ not apply here.  What exists:
   timed suspends), which is also what downstream effectively
   does across suspend.
 
+### Fingerprint sensor (Coretek FPS998)
+
+Mainline driver in `drivers/input/misc/fps998.c` (kernel commits
+`62ee497ff` bring-up, `27f8d626e` protocol), reverse engineered
+from the stock kernel binary (kallsyms recovered from the raw
+stock vmlinux in `~/tmp/ac50fhe/`):
+
+* SPI on `blsp_spi6` (78ba000), CS0, **mode 0** (stock driver
+  forces mode 0 in probe despite MODE_3 in the stock DT), at
+  **2 MHz** — the sensor cannot stream frame packets at the stock
+  DT's 6 MHz, though init packets work either way.  All exchanges
+  are single full-duplex transfers (`spi_write_then_read` splits
+  phases and the sensor never answers).
+* Power: `vdd` (pm8909_l17, 2.80–2.85 V) + `vcc_i2c`
+  (pm8909_l6, 1.80 V) regulators, power1=gpio16, power2=gpio36,
+  rst=gpio32 (held low through power-up, released after ~50 ms),
+  touch IRQ = gpio38 (rising edge; note gpio38 is also claimed as
+  sdc2 CD in the board DT — the fingerprint IRQ currently wins).
+* Probe ID check: strobes `0x0c`/`0x18`, then 7-byte packet
+  `21 66 66 b5 00 43 00` expecting `rx[5]==rx[6]==0x70` (verified:
+  `00 00 00 05 00 70 70`).
+* Vendor ioctl ABI (magic `0xfb`) implemented for HAL parity:
+  `dev_init` (reg21/start packet sequence, arg echoed in rx[5]),
+  `read_image` (16 KiB burst, 96 packets × 112 B reassembled to a
+  10752-byte image; idle frame is deterministic, ref pixels at
+  cols 15/32/48/80), `mod_init` modes 0/1/2 (threshold via
+  `config_interrupt`), `check_interrupt` (threshold calibration
+  scan), release-wakelock.  IRQ + debounce timer + event thread
+  mirror stock (`KEY_FINGERPRINT` in mode 1, fasync in mode 0,
+  clear strobes `0x18/0xe7/0x14`).
+* Open item: touch-triggered capture (mod_init → IRQ → burst)
+  follows the vendor flow but produced no frame/IRQ change
+  during finger attempts (no detectable contact signal);
+  devinit-mode on-demand capture works.  Matching/enroll remain
+  userspace (stock HAL does them in the REE; see the QSEE TA
+  inventory: keymaster + widevine + cmnlib only).
+
 ## Build
 
 From the kernel tree, merge this layer's fragment (and the device layer's):
