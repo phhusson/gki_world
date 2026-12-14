@@ -546,3 +546,102 @@ is TZPC-firewalled from NWd: reads segfault, writes abort
   also failed prep41 -> U-Boot exonerated). Remaining
   NWd-influenceable surface is thin: CMU_TOP/BUSC clock
   parents (verified on), PL330 pdma0 reset side-effects.
+
+## Timing proof + PL330 probe + clock matrix (all negative)
+
+prep41 invoke = 1001 ms (single 1 s poll; idle-fail
+path would cost ~3 s, completion-fail ~4 s with
+cascaded aborts). Doorbell ring succeeds (APB alive,
+no hang), engine never busy, completion status
+(SPDMA+0x100+slot*8) neverasserts. TX completion is
+masked by poll order (RX slot polled first).
+
+PLL_SHARED0/1 regs are ZERO at mainline boot (S-Boot
+never programs them; FRATE in mainline + U-Boot).
+Programming them (APLL copies, lock verified) plus
+full matrix muxsel(0-3) x usr(0/1) x usr2(0/1) x
+div(0/2) x QCH ENABLE/max-EXPIRE x MANUAL gates x
+LHS port enables x SYSREG_BUSC DRCG=0xffffffff:
+prep41 always ret8/1001ms. Production cal offsets:
+SPDMA_QCH@BUSC+0x31a0, ACLK gate@0x212c (qchen
+original was correct; evt0-based spdma2 was wrong
+but redundant). LHS_AXI_P_PERIC0 (QCH@3174/gate@20d8
++ PERIC0 LHM QCH@300c/gate@201c) enables: no effect.
+SYSREG_BUSC (0x1A220000) is NWd-readable/writable;
+DRCG_EN=0 at boot, all-ones write no effect.
+Never overwrite live PLL_SHARED4 (crashes system;
+watchdog recovers, regs volatile). NWd writes to
+0x1A210000 abort (panic->watchdog).
+
+PL330 functional probe (DT node added, 1-cell reg):
+memcpy PASSES at defaults (BUSC ACLK + fabric->DRAM
+alive; QCH ENABLE=0 is bypass, as with PIO audio).
+PL330 slave->USI01: TX works via driver (madera
+residue tx=0), RX stalls: req fires ~once (2 bytes
+drained) then never re-fires despite FIFO full
+(CS0=WFP, DMALDP wait; SRC width/burst/SINGLE/BURST,
+DMA-first ordering, ENCLK, INT_EN bit1, 16B/64B
+packets all stall). USI01 core itself shifts fine
+via MMIO SK-sequence (RX bytes 0xFF, CLKREQ_ON
+already 1 in OPTION). Likely mainline s3c64xx 9820
+DMA watermark/fifo config issue — probably separate
+from SPDMA, whose engine does not use PL330-style
+req wires (packet doorbell/status).
+
+S-Boot-direct boot test attempted via recovery
+partition (lean ramdisk built+validated via fastboot
+boot; misc BCB written; key combos warm+cold): S-Boot
+ignores BCB and combos land in U-Boot fastboot
+(probably secure-boot signature check on unsigned
+recovery image). Abandoned; U-Boot audit-clean
+(no BUSC/SPDMA/BUS_COMPONENT refs in clk/board/dts).
+Boot partition untouched; misc + stock recovery
+restored and verified after test (md5 + ANDROID!
+magic). arg3 loop: first WriteRead stalls 1 s,
+subsequent SPIWrites EBUSY (channel wedged).
+
+Remaining suspects: SPDMA descriptor/bounce fetch
+fault on secure AXI read path (TZASC/SBIC static —
+identical by construction, paradox), or SPDMA-
+internal RX packet-complete wait tied to USI DMA
+req generation state that vendor NWd clk-init sets
+differently (exact cal table values for CMU_PERIC0
+USI clock domains not yet replicated bit-for-bit).
+Device left clean: mainline + stack, baseline
+prep62 ok / prep41 ret8.
+
+## SPDMA stall narrowed: engine never busy (timing proof)
+
+prep41 invoke = 1001 ms exactly (single 1 s poll).
+Idle-fail path would cost ~3 s and completion-fail
+~4 s (cascaded 21f0 aborts); observed 1 s with busy
+bit (SPDMA+0xd00) never asserted -> doorbell accepted
+by APB slave, engine core never starts (functional
+clock absent / instant AXI fault), status stuck.
+
+Live findings (gkiw-pllrd module):
+- PLL_SHARED0/1 regs are ZERO at mainline boot (never
+  programmed; S-Boot leaves them reset). SHARED2/4 on.
+  Programming SHARED0 (APLL0 params, locks) alone,
+  or +mux sel0/1/2/3, usr mux 0/1, div ratios 0/1/3/7,
+  QCH ENABLE+MAX EXPIRE, MANUAL gates, kitchen-sink
+  all-BUSC-QCH/gates: prep41 still ret8/1001ms.
+- Production (non-evt0) cal offsets: SPDMA_QCH@31a0,
+  ACLK gate@212c (qchen original correct; spdma2 used
+  evt0 offsets — invalid test, redo not needed as
+  qchen all1/man1 with production offsets also failed).
+- NWd writes to BUS_COMPONENT 0x1A210000 abort (panic
+  -> watchdog). Overwriting live PLL_SHARED4 (prog34
+  experiment) crashed system (watchdog reboot) — never
+  reprogram running PLLs; recovered, baseline intact.
+- U-Boot code audit: no CMU_BUSC/BUS_COMPONENT/SPDMA
+  references in clk/board/dts; FRATE shared PLLs.
+  U-Boot exonerated by audit + measurements.
+- No SPDMA reset reg in production CMU_BUSC map;
+  no PD nodes for PERIC0/BUSC in mainline DTS (1 PD
+  total); no ACPM/interconnect driver probed.
+
+Next: CON2 user-mux (CMU_BUSC+0x148) toggle; matrix
+usr×muxsel×div with PLL0 on; S-Boot-direct boot test
+(flash kernel to boot partition) only if matrix fails
+(U-Boot already audit-exonerated — low priority).
