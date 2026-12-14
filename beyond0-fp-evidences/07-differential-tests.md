@@ -415,6 +415,18 @@ at 0x26d0). Poll register identity needs runtime
 cfg table (BSS @VA+0x4d138; USI phys ptr at file
 0x2ac268 in SK device tables).
 
+PIO core 0x2250 decoded further: it builds a memory
+descriptor (header bytes 0x22/0x20/0xfe... at desc+0x12,
+config word at desc+14 from mode/bpw/cpol/cpha bits),
+cache-cleans it (0x4180), gets its phys (0x13730),
+polls idle via 0x21f0, then doorbell: three MMIO
+writes at [base-0x2fffef04..0c] (port-pattern value,
+descriptor phys, zero) — a descriptor DMA engine
+(USI packet DMA or SPDMA-like), not raw FIFO PIO.
+Completion poll 0x2624 waits status low-nibble==0
+1s → -62. Engine base/clock/reset identity is in
+hw descriptor walk 0x2774 (168B descriptors).
+
 phys:// pattern survey: FINGER TA touches exactly one
 phys base (0x10430000 PERIC0 pinctrl, 6 sites in the
 poweron/poweroff/inactive helpers) — no other MMIO
