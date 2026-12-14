@@ -2957,3 +2957,22 @@ pos/content vs stock; then ADC measSum / EDALLOW_CNF.
 - IMEI exonerated (CGSN DLCI8 -> 863917067286758;
   NV0S_000 bytes identical). TX clocks/LDO: none
   AP-side in vendor power-on beyond audited items.
+
+## Update (Dec 14, session 114): INFO_FILE rewrite trigger unexplained
+
+- INFO_FILE structure cracked: bytes[8:24] = MD5 of
+  data[24:1624]. Partition file valid (hash matches).
+  MD rewrite changes exactly 1 data byte (0x43c:
+  0x02->0x12) + recomputed hash. No epoch fields.
+- Stock fsd5: exactly ONE INFO_FILE path occurrence
+  (RDONLY open+read24+read1600+close, no write).
+  Ours: same reads, then RDWR reopen + 1628B rewrite
+  at HS2+1s (required: blocking it asserts EE).
+  Fake-success write: attach still denied.
+- Early FS open/1022 sequences stock vs ours match
+  (INFO_FILE #2, NV0S_000, MT00/SP82... same order).
+- Attach denial (CEREG 0,3, ECCAUSE 1, EE camp+18s)
+  persists with all AP-visible inputs stock-equal.
+  Remaining: MD-internal NAS/DDM/TX state; needs
+  DHL visibility (stock mdlogger config replay) or
+  SPS RE completion (segment VA bases).
