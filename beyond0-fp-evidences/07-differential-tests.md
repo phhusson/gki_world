@@ -334,6 +334,33 @@ PERIC0 bus pclk raised 66.7→200MHz (CMU_TOP
 divBUS field 5→1, gkiw-topdiv) — prep41 ret8 in
 all cases. Dividers restored afterwards.
 
+## Meta blob (in_data) — the missing cmd1 input
+
+SW> diff vs stock exposed it: stock cmd1 invokes carry
+a 21652-byte in_data (040101 arg1; TA strips 432B header
+from the 22084-byte calib.dat) and log getMetaEncKey +
+id 64/21952 lines; ours sent in_len=0 (tl_prepare_stub
+short-circuit, 020101 field3=0). Source in libbauthserver:
+common_prepare → retrieveMetaData(0, path, this+0x40,
+&in_len) reads /data/vendor/biometrics/meta/calib.dat
+whole-file (FPBAuthServiceStorage::readMetaData ftell),
+BAuth_Prepare copies it at buf+16, len at buf+0xa010.
+
+Zero blob with len=21652: TA engages getMetaEncKey but
+"hmac cmp failed / decode_metadata failed : 28" (ret 28).
+Real calib.dat (pulled from GSI userdata, 22084B,
+md5 6e9c87ba...): decode passes (040101 len=21652,
+020101 field3=1 — byte-identical to stock through
+028301 speed-set), SPIInit + SPIDMAInit succeed
+(wrapper return checked at 94aec), then TEES_SPIWriteRead
+still errno62 (ret_op 8). QCH all1+MANUAL and kitchen-
+sink clocks retested post-fix: still ret8.
+
+Failure point is now precisely SK blowfish's transfer
+submit after successful driver+DMA init. All NWd-visible
+state matches stock; remaining suspects are SK-internal
+(GIC IRQ grouping for SPI/DMA, SPDMA submit checks).
+
 ## Clock-gating experiment (see 01 for wedge)
 
 Raw-clear USI00 gates → invoke wedges system (watchdog).
