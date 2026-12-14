@@ -2804,3 +2804,19 @@ pos/content vs stock; then ADC measSum / EDALLOW_CNF.
   voltage_now here) - close enough, exonerated.
 - Remaining: TX/RF path, EDALLOW_CNF/DDM completion,
   NAS identity handling (GUTI after INFO_FILE rewrite).
+
+## Update (Dec 13, session 105): ERAT applied; ETXPWR refused; attach open
+
+- ERAT? -> +ERAT: 7,0,6,4,0 (ERAT=6,4 applied).
+- ETXPWR? on DLCI61 -> CME ERROR 100 (no TX visibility).
+- ECELL camped: CID 018AFA06 TAC C505 208/1, signal ok.
+- ECCAUSE? -> 1 persistently; CEREG 0,3 denied; EE
+  errc_chm camp+18s. EFUN=3 persists throughout.
+- INFO_FILE rewrite in ours (17B MD update) not in
+  stock boot window (fsd5) - trigger still unexplained
+  but content faithful. fsd4899 inconclusive (window
+  starts post-boot; no INFO_FILE opens there).
+- Remaining: TX/RF path, EDALLOW_CNF/DDM completion,
+  NAS identity/GUTI handling. No AP-visible diff left
+  found; next needs MD-side visibility (DHL log
+  enablement on stock config capture or SPS RE).

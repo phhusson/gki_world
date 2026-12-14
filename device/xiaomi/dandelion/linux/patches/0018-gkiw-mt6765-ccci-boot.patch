@@ -25,7 +25,7 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..ab14b2268
+index 000000000..2dca50052
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
 @@ -0,0 +1,6052 @@
@@ -4803,7 +4803,7 @@ index 000000000..ab14b2268
 +					apn_retried++;
 +					stage_iters = hs2_iters;
 +				} else if (at_sent == 14 && !ccci_at_cops_seen &&
-+					   cops_tries < 0 &&
++					   cops_tries < 60 &&
 +					   ktime_get_ns() - last_cops_ns >
 +					   6ULL * NSEC_PER_SEC) {
 +					/* No AT+COPS=? here: on this
@@ -4814,12 +4814,12 @@ index 000000000..ab14b2268
 +					 * and lets autocamp register. */
 +					static const char *const poll_cmds[] = {
 +						"AT+COPS?\r", "AT+EOPS?\r",
-+						"AT+EFUN?\r", "AT+CEREG?\r",
++						"AT+EFUN?\r", "AT+ETXPWR?\r",
++						"AT+CEREG?\r", "AT+ERAT?\r",
 +						"AT+ECCAUSE?\r", "AT+ECELL\r",
-+						"AT+EPNWCAUSE\r",
 +					};
 +					const char *cmd =
-+						poll_cmds[cops_tries % 7];
++						poll_cmds[cops_tries % 8];
 +
 +					ccci_send_at(c, cmd);
 +					cops_tries++;
