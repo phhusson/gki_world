@@ -1209,9 +1209,12 @@ not apply here.  What exists:
 
 The SoC has a Qualcomm CE crypto engine (`crypto@720000` +
 CE BAM `dma-controller@704000`, stock `qcom,qcrypto`/`qcedev`),
-but mainline probing currently wedges the boot (crypto clock
-branch enable / BAM register access stalls — CE power-domain
-bring-up needed), so both nodes are present-but-disabled.
+but mainline probing currently wedges the boot: with clocks
+enabled (branch votes accepted, halt acks seen) both BAM and
+QCE register reads stall the CPU from HLOS — consistent with
+TZ/XPU firewalling of the CE block that stock ABL normally
+configures (our U-Boot 2ndstage chain bypasses that setup).
+Both nodes are present-but-disabled pending that setup.
 Enable `CONFIG_CRYPTO_DEV_QCE` anyway for future work; with
 `CONFIG_CRYPTO_CHACHA20`/`CONFIG_CRYPTO_XTS` enabled, software
 throughput measured on hardware (AF_ALG, 16 MiB, best of 3):
