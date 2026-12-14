@@ -399,6 +399,15 @@ no USI phys immediates/MMIO adrp patterns in SK code
 next hops are template-population stores and the
 ioctl handler's pre-transfer checks.
 
+phys:// pattern survey: FINGER TA touches exactly one
+phys base (0x10430000 PERIC0 pinctrl, 6 sites in the
+poweron/poweroff/inactive helpers) — no other MMIO
+from the TA. SK has phys:// mount string (file
+0x29fe5e) but no code xref found yet; other TAs with
+phys:// are eseDrv, PROCA, numeric 0081/2081 and the
+4 driver TAs (own peripherals). No DISP/USI phys
+mmap anywhere — phys is not the SPI path.
+
 S-Boot check: BL2 (0xa4000-0x19e000) and EPBL contain
 no USI/sysreg/pinctrl phys immediates or pointers
 (only CMU_PERIC0/CPU_TOP clock-rate reads); ACPM fw
