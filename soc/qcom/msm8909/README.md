@@ -1253,13 +1253,14 @@ fixes), reverse engineered from the stock kernel binary
   `config_interrupt`), `check_interrupt` (threshold calibration
   scan), release-wakelock.  IRQ + debounce timer + event thread
   mirror stock (`KEY_FINGERPRINT` in mode 1, fasync in mode 0,
-  clear strobes `0x18/0xe7/0x14`).
-* Open item: touch-triggered capture (mod_init → IRQ → burst)
-  follows the vendor flow but produced no frame/IRQ change
-  during finger attempts (no detectable contact signal);
-  devinit-mode on-demand capture works.  Matching/enroll remain
-  userspace (stock HAL does them in the REE; see the QSEE TA
-  inventory: keymaster + widevine + cmnlib only).
+  clear strobes `0x18/0xa3/0x14`).
+* Touch capture verified on hardware: calibrated threshold
+  234 is quiet at idle; a held finger produces an IRQ storm
+  (571 edges, each ACKed), thread press report, and a frame
+  differing from the finger-up baseline by 46× the up-vs-up
+  noise, localized to the contact region.  Matching/enroll
+  remain userspace (stock HAL does them in the REE; see the
+  QSEE TA inventory: keymaster + widevine + cmnlib only).
 
 ## Build
 
