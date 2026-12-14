@@ -2883,3 +2883,23 @@ pos/content vs stock; then ADC measSum / EDALLOW_CNF.
 - Attach blocker remains MD-internal (TX/RF,
   EDALLOW_CNF/DDM, NAS identity) with every
   AP-visible input now stock-identical.
+
+## Update (Dec 14, session 110): TX clocks/LDO + IMEI exonerated
+
+- Vendor MD power-on (md_sys1_platform): topclkgen
+  bits8/9 clear, vmd1_pmic_setting_on (VMODEM vosel
+  0x30 only), clk_buf_set_by_flightmode(false),
+  clk_table[0] enable, srcclkena=0x21, pll_init.
+  No TX-specific AP clocks/LDOs/resets exist; RF TX
+  chain is MD-firmware internal post-boot-vector.
+  Ours replicates (audits sessions 30/53 + live
+  vosel 0x30). Camp (RX) works -> refclocks locked.
+- IMEI: NV0S_000 partition bytes[64:144] byte-
+  identical to stock fsd delivery. EGMR=0,9 on
+  DLCI3 returns "80" on BOTH stock and ours (muxd4
+  fd7 @48.344); full IMEI 863917067286758 returns
+  only on DLCI8 channel (fd18) in stock. MD reads
+  same NV0S file in ours -> IMEI exonerated.
+- Attach denial remains MD-internal (TX path,
+  EDALLOW_CNF/DDM, NAS identity) with no AP-visible
+  diff left. Needs DHL visibility or SPS RE.
