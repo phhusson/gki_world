@@ -1208,9 +1208,10 @@ not apply here.  What exists:
 ### Fingerprint sensor (Coretek FPS998)
 
 Mainline driver in `drivers/input/misc/fps998.c` (kernel commits
-`62ee497ff` bring-up, `27f8d626e` protocol), reverse engineered
-from the stock kernel binary (kallsyms recovered from the raw
-stock vmlinux in `~/tmp/ac50fhe/`):
+`62ee497ff` bring-up, `27f8d626e` protocol, `048cfdd86` review
+fixes), reverse engineered from the stock kernel binary
+(kallsyms recovered from the raw stock vmlinux in
+`~/tmp/ac50fhe/`; evidence pack in `ac50fhe-fp/` at repo root):
 
 * SPI on `blsp_spi6` (78ba000), CS0, **mode 0** (stock driver
   forces mode 0 in probe despite MODE_3 in the stock DT), at
