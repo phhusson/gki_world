@@ -427,6 +427,18 @@ Completion poll 0x2624 waits status low-nibble==0
 1s → -62. Engine base/clock/reset identity is in
 hw descriptor walk 0x2774 (168B descriptors).
 
+SetConfig (ioctl0 → 0x2de4): copies TA cfg (bpw/cpol/
+cpha/dma/speed) into per-port ctx, builds config word
+w19 (bpw fields + 0x780 mode bits, 0x786 if dma==1 and
+hwctx present), then writes ~9 MMIO regs at
+[hwbase-0x2fff0000 + {0,4,8,0xc,0x10,0x20,0x24,0x28,0x2c}]
+(values: w23|0x20, 0, w23, w19, 0,0,0,0,0; +0xc=1 early).
+TEES_SPIDMAInit is a libteesl stub (return 0) — DMA
+mode is just a cfg byte to SK. Transfer engine is
+descriptor-based (doorbell regs at block+0xd00,
+desc phys write) — USI packet DMA or SPDMA-like;
+PIO FIFO path only when hwctx+28==0 (DMA off).
+
 phys:// pattern survey: FINGER TA touches exactly one
 phys base (0x10430000 PERIC0 pinctrl, 6 sites in the
 poweron/poweroff/inactive helpers) — no other MMIO
