@@ -327,6 +327,12 @@ Clock chain verified in mainline: ipclk parent
 200MHz (fout_pll_shared2 800M→div2 400M→cmo_ip),
 div1804=3 ⇒ 50MHz, mux0180 SEL=1 matches stock
 vclk_table. Divider is plain MMIO (not ACPM-owned).
+Also tested negative: fresh RST pulse immediately
+before the sequence (fppwr reload: RST low→high);
+sclk at 200MHz (div1804=0) with full cmd6 sequence;
+PERIC0 bus pclk raised 66.7→200MHz (CMU_TOP
+divBUS field 5→1, gkiw-topdiv) — prep41 ret8 in
+all cases. Dividers restored afterwards.
 
 ## Clock-gating experiment (see 01 for wedge)
 
