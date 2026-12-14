@@ -361,6 +361,21 @@ submit after successful driver+DMA init. All NWd-visible
 state matches stock; remaining suspects are SK-internal
 (GIC IRQ grouping for SPI/DMA, SPDMA submit checks).
 
+SK disassembly avenue: per public work (Tarasikov 2019,
+Keysight/RISCURE 2021), the TEEGRIS EL1 kernel is
+plaintext in the BL partition (S10: file 0x264000,
+relocate to 0xfffffffff0000000, VBAR at +0x3a000,
+syscall table via libtzsl wrappers); only the EL3
+monitor (ATF) is encrypted — no public decrypted EL3
+dumps exist. Our bl-sdb.img matches: code at 0x264000,
+VBAR NOP sled at 0x29e000, dev://spi registration at
+VA 0xfffffffff002ca14 (mount + 3 device nodes).
+startup_old.tzar unpacked: libteesl TEES_SPIWriteRead
+= ioctl(fd,3,{tx,rx,len}), SPIWrite=1, SetConfig=0;
+SPIClockEnable/Disable are stubs (0xffff0009).
+Next: locate blowfish driver ops via registration
+struct (VA+0x410198) and disassemble its submit path.
+
 ## Clock-gating experiment (see 01 for wedge)
 
 Raw-clear USI00 gates → invoke wedges system (watchdog).
