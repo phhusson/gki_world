@@ -2836,3 +2836,17 @@ pos/content vs stock; then ADC measSum / EDALLOW_CNF.
   DDM completion, NAS identity handling, TX path.
   Needs MD-side visibility (DHL enable via stock
   mdlogger config replay) or SPS RE completion.
+
+## Update (Dec 14, session 107): AT diff stock vs mainline complete
+
+- Parsed muxd4.trace per-DLCI sequences (fd13=DLCI59,
+  fd5=DLCI1, fd11=DLCI61) vs driver lists/responses:
+  sequences equivalent. Minor diffs only: pre-camp
+  EOPS? returns 0,0,"",1 (ours) vs 0,2,"000000",1
+  (stock); driver EXLCE x4 (4th ERROR, stock-normal)
+  vs stock x1 after EFUN=1; EFUN=0 latency ~470ms both.
+- EOPS? interleaved in SIM61 cycle (stock pattern):
+  no attach change (still CEREG 0,3 + EE camp+18s).
+- AT wire fully exonerated. Attach blocker is below
+  AT: TX/RF, EDALLOW_CNF/DDM, or NAS identity state
+  set during boot FS phase (INFO_FILE rewrite).

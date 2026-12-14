@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..f03896446
+index 000000000..6b56a579d
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,6053 @@
+@@ -0,0 +1,6057 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -4420,12 +4420,16 @@ index 000000000..f03896446
 +							"AT+ESLOTSINFO?\r",
 +							"AT+ESIMINFO=0\r",
 +							"AT+ESIMAPP=1,0\r",
++							/* Stock polls EOPS? interleaved
++							 * in the SIM cycle (muxd4 fd11);
++							 * may drive PLMN selection. */
++							"AT+EOPS?\r",
 +						};
 +
-+						if (ccci_sim_ready && sim61_idx >= 5)
++						if (ccci_sim_ready && sim61_idx >= 6)
 +							sim61_idx = 100;
 +						else
-+							ccci_send_at(c, sim61[sim61_idx++ % 5]);
++							ccci_send_at(c, sim61[sim61_idx++ % 6]);
 +						stage_iters = hs2_iters;
 +					} else if (cmd59_idx < (int)ARRAY_SIZE(cmd59)) {
 +						/* Response-gated (stock RIL
