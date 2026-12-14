@@ -317,6 +317,17 @@ its SPI submit waits on something NWd-invisible
 inside SK, or ACPM-side state). No NWd-visible lever
 left untried except GSI kprobe/esfp-race bisect.
 
+GIC poll during prep41 (gkiw-gicpoll, 155k samples/6s
+over a full cmd6 run): IRQ414 never pending; pending
+set {27,71,72,215,216,222,230,237,273} identical to
+idle baseline — prep41 generates zero interrupt
+activity of any kind. SK either polls USI status
+(HW never completes) or rejects submit pre-transfer.
+Clock chain verified in mainline: ipclk parent
+200MHz (fout_pll_shared2 800M→div2 400M→cmo_ip),
+div1804=3 ⇒ 50MHz, mux0180 SEL=1 matches stock
+vclk_table. Divider is plain MMIO (not ACPM-owned).
+
 ## Clock-gating experiment (see 01 for wedge)
 
 Raw-clear USI00 gates → invoke wedges system (watchdog).
