@@ -389,6 +389,15 @@ no USI phys immediates/MMIO adrp patterns in SK code
 next hops are template-population stores and the
 ioctl handler's pre-transfer checks.
 
+S-Boot check: BL2 (0xa4000-0x19e000) and EPBL contain
+no USI/sysreg/pinctrl phys immediates or pointers
+(only CMU_PERIC0/CPU_TOP clock-rate reads); ACPM fw
+touches CMU_PERIC0 clocks. S-Boot does not preset
+SW_CONF or pinmux. SK device tables in data segment
+(file ~0x2ac240: USI00 phys 0x10450000 entry, pinctrl
+reg sequences 0x10430000+) carry MMIO bases drivers
+map at init.
+
 ## Clock-gating experiment (see 01 for wedge)
 
 Raw-clear USI00 gates → invoke wedges system (watchdog).
