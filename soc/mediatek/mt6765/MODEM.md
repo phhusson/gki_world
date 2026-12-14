@@ -2787,3 +2787,20 @@ pos/content vs stock; then ADC measSum / EDALLOW_CNF.
   DDM completion, NAS identity (GUTI/INFO_FILE
   rewrite trigger differs from stock), IPC ch34
   dest-0x404 messages consumed silently.
+
+## Update (Dec 13, session 104): attach denial persists; battery exonerated-ish
+
+- Polls (COPS/EOPS/EFUN/CEREG/ECCAUSE/ECELL/EPNWCAUSE
+  every 6s) exonerated: identical denial with polls
+  fully disabled (stage14 cops_tries<0).
+- Driver currently stripped to muxprobe flow: only
+  DLCI1 + DLCI59 head/tail + SIM61 active; cmd55/8/
+  9/10/58/45/56/54/26/27/57/12/3/4/9v/5, APN stage,
+  act_cmds all disabled (re-enable after attach).
+- ECELL camped: CID 018AFA06 TAC C505 208/1 signal ok.
+  ECCAUSE? -> 1. EFUN=3 persists.
+- Battery: fixed 4400mV vs stock live pmic voltage
+  (cv 4.42V in stock logs; sysfs gauge exposes no
+  voltage_now here) - close enough, exonerated.
+- Remaining: TX/RF path, EDALLOW_CNF/DDM completion,
+  NAS identity handling (GUTI after INFO_FILE rewrite).
