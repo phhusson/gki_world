@@ -2936,3 +2936,24 @@ pos/content vs stock; then ADC measSum / EDALLOW_CNF.
 - TX clocks/LDO/resets: vendor power-on has no
   TX-specific AP items (VMODEM vosel + clkbuf +
   PLL + srcclkena only) - all replicated/audited.
+
+## Update (Dec 14, session 113): INFO_FILE mandatory; EDALLOW=3 denied too
+
+- Force INFO_FILE absent (RDONLY open -19 + 1022 skip):
+  MD asserts pre-HS2 (34.48s). INFO_FILE is mandatory
+  boot input; its rewrite is required MD behavior.
+  Stale-GUTI hypothesis via missing file: dead end.
+- EDALLOW=2 and EDALLOW=3 post-FS-fix: both still
+  CEREG 0,3 denied + ECCAUSE 1 + errc EE camp+18s.
+  (Pre-fix EDALLOW=3 stat4/no-EE was because EFUN
+  never accepted, so NAS never attempted attach;
+  now attach is attempted and rejected -> TX alive
+  is the simplest reading of stat3 vs stat2.)
+- ECCAUSE=1 semantics: only GMM cause table exists
+  in firmware strings (#3 Illegal MS, #6 Illegal ME,
+  #7 GPRS not allowed, #11 PLMN not allowed, #12 LA
+  not allowed, #13 Roaming not allowed, #32-34 svc
+  option). MTK +ECCAUSE query value unmapped.
+- IMEI exonerated (CGSN DLCI8 -> 863917067286758;
+  NV0S_000 bytes identical). TX clocks/LDO: none
+  AP-side in vendor power-on beyond audited items.
