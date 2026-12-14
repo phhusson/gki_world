@@ -2916,3 +2916,23 @@ pos/content vs stock; then ADC measSum / EDALLOW_CNF.
 - Attach still denied (CEREG 0,3, EE camp+18s) with
   DLCI8 init enabled. Remaining: TX/RF, EDALLOW_CNF,
   NAS identity - needs MD-side visibility (DHL/SPS RE).
+
+## Update (Dec 14, session 112): TX validation avenues exhausted via AT
+
+- Camping is RX-only (PSS/SSS/MIB/SIB decode); does
+  not prove TX. User question.
+- ETXPWR? refused on DLCI61 (CME100), DLCI1 (ERROR),
+  DLCI59 (CME100). Stock traces never query ETXPWR
+  (engineering-mode only). No AT TX readout exists.
+- Indirect TX evidence: CEREG stat3 (denied) vs
+  stat2 (searching): if attach TX never reached
+  network, stat would stay 2 until EE timeout.
+  Caveat: stat3 seen pre-camp-complete may be stale
+  from boot PLMN-search reject; post-camp CEREG
+  queries only at 94s+ (post-EE) in recent runs.
+- IMEI verified (CGSN on DLCI8 -> 863917067286758;
+  EGMR=0,9 -> "80" matches stock DLCI3/DLCI8).
+  NV0S_000 bytes byte-identical to stock delivery.
+- TX clocks/LDO/resets: vendor power-on has no
+  TX-specific AP items (VMODEM vosel + clkbuf +
+  PLL + srcclkena only) - all replicated/audited.
