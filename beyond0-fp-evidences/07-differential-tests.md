@@ -636,6 +636,39 @@ unexplained (secure-side descriptor/fabric path with
 firmware-static config — paradox unresolved).
 Fingerprint blocked at prep41 ETIME; device clean.
 
+## PL330 RX-from-USI investigation (mainline)
+
+PL330 probed in mainline after adding DT node
+(1-cell reg; 2-cell caused amba EBUSY). Memcpy
+DRAM->DRAM PASSES at defaults (IRQ96 fires once).
+PL330 slave TX->USI01 FIFO works via s3c64xx
+driver (madera residue tx=0). PL330 RX-from-USI01
+FIFO stalls in every config tried (module
+gkiw-pl330rx, MMIO core start SK-equivalent):
+- SINGLE (burst=1): req fires once (edge at
+  RDY crossing), drains exactly 1 word (2B),
+  then waits forever (CS0=WFP, DMALDP).
+- BURST (4/16): DMALDPB never passes (buf0=00),
+  even DMA-first ordering and slow sclk (PSR=2499).
+- Swept: RDY_LVL field bits16-11 (0,1,4,8,16,24,
+  32,48,56,62), sclk PSR (0/249/2499), INT_EN bit1,
+  CLK_CFG ENCLK, SLAVE_SEL bit0 both ways, QCH/gate
+  kitchen sink, BUSC mux parents 0-3. All stall.
+- USI01 core shifts fine via MMIO (RX bytes 0xFF);
+  CLKREQ_ON already set (OPTION=3); MODE_CFG idle
+  already 0x786 (RDY_LVL=0 reset/driver value).
+- Vendor s3c64xx differs: prepare_dma maxburst =
+  4BURST_LEN(4) when len%(bpw*4)==0 + MODE_4BURST
+  set in enable_datapath; mainline always burst=1,
+  never sets 4BURST. Vendor PL330 fork also has
+  distinct slave_fifo handling (dma_map_resource).
+Likely mainline s3c64xx+PL330-on-9820 DMA bug
+(watermark/burst vs edge-style req); audio PIO
+fallback works. Proposed driver fix: vendor-style
+4BURST + RDY_LVL=fifo_depth/2 in DMA mode — needs
+kernel rebuild to test (not done). SPDMA stall is
+separate (packet engine, no DMALDP semantics).
+
 ## SPDMA stall narrowed: engine never busy (timing proof)
 
 prep41 invoke = 1001 ms exactly (single 1 s poll).
