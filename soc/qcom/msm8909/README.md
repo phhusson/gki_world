@@ -511,15 +511,18 @@ crash/recover in a loop. The audio clocks and codec rails are therefore left
 always-on. A proper audio idle policy needs the modem audio service to be
 quiesced or disabled first.
 
-Separately, booting the modem Q6 itself breaks the direct LPASS path: about
-10 s after boot (when the `apr_audio_svc` firmware starts) playback begins to
-stall — `gkiw-aplay` writes ~12 periods then fails with `EIO` (ALSA
-"playback write timeout (DMA or IRQ trouble?)", `hw_ptr` stuck) and every
-later stream fails until reboot. Stopping remoteproc0 after the fact does not
-recover it, while playback before Q6 boots works repeatedly. Since this unit
-has no SIM and audio uses the direct LPASS path rather than the Q6 AFE, the
-ac50fhe boot hook no longer auto-starts `gkiw-modem-up`; run it manually only
-if modem bring-up is needed (audio works again after reboot).
+Booting the modem Q6 clears the LPASS PCNOC mport clock gate behind the
+clock framework's back: the `gcc_ultaudio_pcnoc_mport_clk` CBCR bit 0 is
+cleared while `qcom_q6v5_mss` is powering up (before the remoteproc reports
+ready), even though `lpass-apq8016` still holds its reference
+(enable_count=1). LPASS DMA then never advances, LPASS IRQs stop, and
+`gkiw-aplay` writes ~12 periods before failing with `EIO` (ALSA "playback
+write timeout (DMA or IRQ trouble?)", `hw_ptr` stuck). `lpass-cpu` now
+checks the LPASS PCNOC clocks in stream startup/prepare: if the hardware gate
+is off it drops and re-takes the reference, logging `LPASS clock
+pcnoc-mport-clk is off, re-enabling`, which restores LPASS IRQs and
+playback with Q6 running (subsequent streams do not need it again). The
+ac50fhe boot hook starts Q6 normally.
 
 A stale build made this show up in a confusing way. Restoring the baseline
 audio sources with `cp -a` preserved their old mtimes, so `make` reused the

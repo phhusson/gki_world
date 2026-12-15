@@ -109,19 +109,18 @@ Headset Jack`), muting the other path. Jack detection needs the stock MBHC DT
 properties in the codec node (`qcom,hphl-jack-type-normally-open`,
 `qcom,mbhc-vthreshold-low/high`): with them plug/unplug fires the MBHC switch
 IRQ and updates `Headphone Jack`/`Mic Jack`. 3-pole headphones report
-`headphone=1 microphone=0`.
+`headphone=1 microphone=0`. Booting Q6 clears the LPASS PCNOC mport clock
+gate; `lpass-cpu` re-asserts it when a PCM stream starts (see the shared
+MSM8909 README), so audio works with the modem running.
 
 ## Modem (Q6)
 
 The modem Q6 is a separate remoteproc (`4080000.remoteproc`) with the stock
-`mba.mbn` + `modem.mdt`/`modem.b*` firmware. The boot hook no longer starts
-it automatically: its `apr_audio_svc` firmware takes over LPASS around 10 s
-after boot and direct mainline playback then stalls until reboot (see the
-shared MSM8909 README). Run `/bin/gkiw-modem-up` manually for modem
-experiments; it serves the EFS through `rmtfs` on the
-`modemst1`/`modemst2`/`fsc`/`fsg` partitions and starts the remoteproc. QMI
-is then available over QRTR: the control interface and all the QMI services
-are published on **QRTR node 0** (`qmicli -d qrtr://0`, not node 1).
+`mba.mbn` + `modem.mdt`/`modem.b*` firmware. `gkiw-modem-up` (run by the boot
+hook) serves its EFS through `rmtfs` on the `modemst1`/`modemst2`/`fsc`/`fsg`
+partitions and starts the remoteproc. QMI is then available over QRTR: the
+control service and all the QMI services are published on **QRTR node 0**
+(`qmicli -d qrtr://0`, not node 1).
 
 A freshly booted modem reports `shutting-down`; `gkiw-modem-scan` brings it
 online and runs a NAS network scan. With no SIM the UIM reports

@@ -22,12 +22,11 @@
 	done
 ) &
 
-# Do NOT auto-start the modem Q6: its apr_audio_svc firmware takes over the
-# LPASS audio block at boot, after which direct mainline LPASS playback
-# stalls with an ALSA DMA/IRQ timeout until the next reboot.  This unit has
-# no SIM.  /bin/gkiw-modem-up is still available manually for experiments
-# (starting it breaks audio until reboot).
-# [ -x /bin/gkiw-modem-up ] && /bin/gkiw-modem-up
+# Bring up the modem Q6 (rmtfs serves its EFS).  The QMI services appear a
+# few seconds later; gkiw-modem-scan brings the modem online and scans.
+# Q6's apr_audio_svc clears the LPASS PCNOC mport clock gate at boot;
+# lpass-cpu re-asserts it when a PCM stream starts.
+[ -x /bin/gkiw-modem-up ] && /bin/gkiw-modem-up
 
 # Battery protection daemon (backlight off below 30%, restore at 60%).
 [ -x /etc/gkiw/power.sh ] && /etc/gkiw/power.sh >/dev/null 2>&1 &
