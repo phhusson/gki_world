@@ -103,15 +103,21 @@ but bluez tools are not in the initramfs yet.
 
 Playback and capture use the direct mainline LPASS/codec path described in
 [`soc/qcom/msm8909/README.md`](../../../../soc/qcom/msm8909/README.md). The
-boot hook routes to the loudspeaker by default and to stereo headphones when
-`gkiw-jack` sees an inserted jack on the MBHC input (`Archos 50f Helium
-Headset Jack`), muting the other path. Jack detection needs the stock MBHC DT
-properties in the codec node (`qcom,hphl-jack-type-normally-open`,
-`qcom,mbhc-vthreshold-low/high`): with them plug/unplug fires the MBHC switch
-IRQ and updates `Headphone Jack`/`Mic Jack`. 3-pole headphones report
-`headphone=1 microphone=0`. Booting Q6 clears the LPASS PCNOC mport clock
-gate; `lpass-cpu` re-asserts it when a PCM stream starts (see the shared
-MSM8909 README), so audio works with the modem running.
+boot hook routes output to the loudspeaker or stereo headphones and capture
+to the handset mic (AMIC1 -> ADC1 -> DEC1) or headset mic (AMIC2 -> ADC2 ->
+DEC1) based on the MBHC jack input (`Archos 50f Helium Headset Jack`). Jack
+detection needs the stock MBHC DT properties in the codec node
+(`qcom,hphl-jack-type-normally-open`, `qcom,mbhc-vthreshold-low/high`), and
+headset mic capture needs the board audio-routing entry `"AMIC2", "MIC BIAS
+Internal2"`. The jack switch reports `headphone=1 microphone=0` for the test
+headset, but its mic captures through AMIC2.
+
+Q6 auto-starts normally (`gkiw-modem-up`). Its boot zeroes the LPASS sound
+IOMUX registers, resets the LPASS digital codec registers (the codec regmap
+now has no cache) and clears the LPASS PCNOC mport gate (re-asserted by
+`lpass-cpu`); the machine driver also re-applies the IOMUX on each PCM
+startup. The boot hook waits for Q6 to finish before setting mixer controls.
+Playback and headset microphone capture both work with Q6 running.
 
 ## Modem (Q6)
 

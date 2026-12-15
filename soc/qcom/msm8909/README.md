@@ -482,7 +482,10 @@ reports `Headphone Jack` (and `Mic Jack` for a 4-pole headset) through the
 ASoC jack, exposed as `SW_HEADPHONE_INSERT` on the `Archos 50f Helium
 Headset Jack` input device. `gkiw-jack [-q] [name]` reads that switch state,
 and the ac50fhe boot hook polls it to switch between the speaker and
-headphone routes. 3-pole headphones report `headphone=1 microphone=0`.
+headphone routes. The MBHC accessory classification reports
+`headphone=1 microphone=0` for a headset without button-press events (3-pole
+headphones, and also some 4-pole headsets such as the test unit); this does
+not prevent AMIC2 headset mic capture.
 
 Handset capture (AMIC1 -> ADC1, mic bias 2.8 V):
 
@@ -492,13 +495,28 @@ gkiw-amixer set "DEC1 MUX" 1     # ADC1
 gkiw-arec 3                      # RMS per channel + 100 Hz/1 kHz bins
 ```
 
+Headset mic capture (AMIC2 -> ADC2 -> DEC1, MIC BIAS Internal2):
+
+```text
+gkiw-amixer set "ADC2 Volume" 1
+gkiw-amixer set "ADC2 MUX" 1     # INP2 = AMIC2
+gkiw-amixer set "DEC1 MUX" 2     # ADC2
+gkiw-arec 3
+```
+
+The board DT audio-routing must include `"AMIC2", "MIC BIAS Internal2"`
+(stock routes `MIC BIAS Internal2` -> `Headset Mic` and `AMIC2` -> bias2);
+without it the AMIC2 capture path produces silence/noise. The ac50fhe boot
+hook selects ADC2/DEC1 when the jack input reports inserted and ADC1/DEC1
+otherwise; verified with Q6 running (`ch0 rms ~687`, `ch1 0`, no clipping).
+
 Capture uses a second DAI link (`WCD-Capture`, tertiary MI2S + codec DAI 1),
 matching the stock layout (playback on MI2S0, capture on MI2S2). Recording
 1 kHz while `gkiw-aplay 6 1000` plays shows a clear 1 kHz peak (Goertzel ~660
 vs ~0.4 idle), which is also the quickest way to check the speaker headlessly.
 
-Still open: earpiece routing, headset-mic capture, analog gain tables, and
-the Q6/AFE voice path.
+Still open: earpiece routing, analog gain tables, MBHC button classification,
+and the Q6/AFE voice path.
 
 ### Audio power management
 
@@ -511,18 +529,34 @@ crash/recover in a loop. The audio clocks and codec rails are therefore left
 always-on. A proper audio idle policy needs the modem audio service to be
 quiesced or disabled first.
 
-Booting the modem Q6 clears the LPASS PCNOC mport clock gate behind the
-clock framework's back: the `gcc_ultaudio_pcnoc_mport_clk` CBCR bit 0 is
-cleared while `qcom_q6v5_mss` is powering up (before the remoteproc reports
-ready), even though `lpass-apq8016` still holds its reference
-(enable_count=1). LPASS DMA then never advances, LPASS IRQs stop, and
-`gkiw-aplay` writes ~12 periods before failing with `EIO` (ALSA "playback
-write timeout (DMA or IRQ trouble?)", `hw_ptr` stuck). `lpass-cpu` now
-checks the LPASS PCNOC clocks in stream startup/prepare: if the hardware gate
-is off it drops and re-takes the reference, logging `LPASS clock
-pcnoc-mport-clk is off, re-enabling`, which restores LPASS IRQs and
-playback with Q6 running (subsequent streams do not need it again). The
-ac50fhe boot hook starts Q6 normally.
+Booting the modem Q6 also interferes with the direct LPASS audio path in
+three ways, all now handled:
+
+* Q6 zeroes the LPASS sound IOMUX registers (`sound@7702000` `mic-iomux` and
+  `spkr-iomux`, stock values `0x00200002` and `0x00030000`). The machine
+  driver programmed them only once at DAI init; `apq8016_sbc` now re-applies
+  them in the link startup op on every PCM stream (and at DAI init). Without
+  this the LPASS MI2S ports are disconnected from the WCD codec and audio is
+  silent/noisy even though all codec registers and DMA state look right.
+* Q6 resets the LPASS digital codec registers (`0x771c000` block: MCLK_EN,
+  mux controls, digital volumes, ...). With `REGCACHE_FLAT`, `regmap_read()`
+  returned stale cached values, so `regmap_update_bits()` skipped rewriting
+  cleared bits (playback silent, capture zeros/noise while DMA advanced).
+  `msm8916-wcd-digital` now has no register cache.
+* Q6 clears the `gcc_ultaudio_pcnoc_mport_clk` gate behind the clock
+  framework: CBCR bit 0 is cleared while `qcom_q6v5_mss` powers up even
+  though `lpass-apq8016` still holds its reference (enable_count=1). With the
+  gate off, LPASS DMA never advances, LPASS IRQs stop, and `gkiw-aplay` writes
+  ~12 periods before failing with `EIO` (ALSA "playback write timeout (DMA or
+  IRQ trouble?)", `hw_ptr` stuck). `lpass-cpu` checks the LPASS PCNOC clocks
+  in stream startup/prepare and drops/re-takes the reference if the gate is
+  off (dmesg: `LPASS clock pcnoc-mport-clk is off, re-enabling`).
+
+Because Q6 also wipes the digital codec mixer registers while booting, the
+ac50fhe boot hook waits for `remoteproc0` to reach `running` plus 2 s before
+applying its mixer/route settings. Q6 auto-starts normally (`gkiw-modem-up`).
+Verified with Q6 running: playback works (speaker at -50 dB gives an
+accelerometer ratio ~1.3x vs 1.0x when silent) and headset mic capture works.
 
 A stale build made this show up in a confusing way. Restoring the baseline
 audio sources with `cp -a` preserved their old mtimes, so `make` reused the

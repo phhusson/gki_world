@@ -24,9 +24,20 @@
 
 # Bring up the modem Q6 (rmtfs serves its EFS).  The QMI services appear a
 # few seconds later; gkiw-modem-scan brings the modem online and scans.
-# Q6's apr_audio_svc clears the LPASS PCNOC mport clock gate at boot;
-# lpass-cpu re-asserts it when a PCM stream starts.
+# Q6's audio service clears the LPASS PCNOC mport clock gate and resets the
+# LPASS digital codec registers while booting: lpass-cpu re-asserts the
+# clock on stream start, and we wait for Q6 to finish before applying the
+# mixer settings below (otherwise they are wiped while Q6 boots).
 [ -x /bin/gkiw-modem-up ] && /bin/gkiw-modem-up
+
+i=0
+while [ "$i" -lt 100 ]; do
+	[ "$(cat /sys/class/remoteproc/remoteproc0/state 2>/dev/null)" = "running" ] && break
+	sleep 0.1
+	i=$((i + 1))
+done
+# Let the Q6 audio firmware finish its codec reset after remoteproc start.
+sleep 2
 
 # Battery protection daemon (backlight off below 30%, restore at 60%).
 [ -x /etc/gkiw/power.sh ] && /etc/gkiw/power.sh >/dev/null 2>&1 &
@@ -46,6 +57,7 @@ $AMIXER set "RX2 Digital Volume" 64
 $AMIXER set "RX3 Digital Volume" 64
 
 # Speaker: PMIC class-D amp on the RX3 chain, fed from I2S RX1.
+# Capture uses the handset mic: AMIC1 -> ADC1 -> DEC1.
 route_speaker() {
 	$AMIXER set "SPK DAC Switch" 0
 	$AMIXER set "RX3 MIX1 INP1" 0
@@ -56,10 +68,14 @@ route_speaker() {
 	$AMIXER set "RDAC2 MUX" 0
 	$AMIXER set "SPK DAC Switch" 1
 	$AMIXER set "RX3 MIX1 INP1" 3
+	$AMIXER set "ADC1 Volume" 1
+	$AMIXER set "DEC1 MUX" 1
 }
 
 # Headphones: stereo HPHL/HPHR PA via RX1 (left) and RX2 (right) chains.
 # HPHL/HPHR enum: 0 = ZERO, 1 = Switch; RDAC2 MUX enum: 0 = RX1, 1 = RX2.
+# Headset mic: AMIC2 -> ADC2 (INP2) -> DEC1 (MIC BIAS Internal2 is routed
+# to AMIC2 in the board DTS).
 route_headphones() {
 	$AMIXER set "SPK DAC Switch" 0
 	$AMIXER set "RX3 MIX1 INP1" 0
@@ -68,6 +84,9 @@ route_headphones() {
 	$AMIXER set "RDAC2 MUX" 1
 	$AMIXER set "HPHL" 1
 	$AMIXER set "HPHR" 1
+	$AMIXER set "ADC2 Volume" 1
+	$AMIXER set "ADC2 MUX" 1
+	$AMIXER set "DEC1 MUX" 2
 }
 
 (
