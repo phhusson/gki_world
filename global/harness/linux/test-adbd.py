@@ -331,6 +331,22 @@ def main():
             pass  # CLSE may race with our destruction; accept
         print("ok sync QUIT")
 
+        # bad-checksum packet (valid framing) -> transport reset ->
+        # fresh CNXN -> exec works again (reset recovery path)
+        bad_payload = b"exec:echo nope"
+        bad_hdr = struct.pack("<6I", PC_OPEN, 77, 0, len(bad_payload),
+                              0xdeadbeef, (~PC_OPEN) & 0xFFFFFFFF)
+        h1.sendall(bad_hdr + bad_payload)
+        time.sleep(0.5)  # let the daemon process it and reset
+        send_packet(h1, PC_CNXN, 0x01000000, 1048576,
+                    b"host::features=shell_v2,cmd\x00")
+        pkt, _ = reader.read_until(PC_CNXN, timeout=10)
+        assert pkt[3].startswith(b"device::"), pkt
+        local = open_stream(reader, h1, "exec:echo after-reset", 30)
+        out = recv_stream(reader, h1, local, 30)
+        assert out == b"after-reset\n", out
+        print("ok bad-checksum reset -> CNXN -> exec works")
+
         # unknown service refused
         send_packet(h1, PC_OPEN, 99, 0, b"foo:bar")
         try:

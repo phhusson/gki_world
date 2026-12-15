@@ -207,10 +207,50 @@ static uint32_t next_local_id = 1;
 
 static char ep_out_path[256], ep_in_path[256], ep0_path[256];
 
+/*
+ * Reader-thread <-> main-thread synchronisation.
+ *
+ * ep_rx_gen is bumped by transport_reset() before it drains
+ * ep_pipe; the reader thread tags each chunk with the generation
+ * it was read under and drops any bytes that straddle a reset.
+ * Without this, bytes the reader had already consumed from ep_out
+ * (or was just about to write) land in the pipe *after* the reset
+ * drain and the main loop reassembles them mid-packet: observed
+ * as "bad checksum" storms mixing two packets after rapid
+ * exec-out churn, with the transport never converging.
+ * ep_pipe writes are non-blocking and serialised with the reset
+ * drain by ep_pipe_lock, so the reader can neither block while
+ * holding the lock nor feed stale bytes past a drain.
+ * ep_fd_lock serialises ep_out/ep_in open/close between the
+ * reader thread and the main thread (ensure_eps_open is called
+ * from both).
+ */
+static volatile unsigned int ep_rx_gen;
+/* Resync carry-over tail; protected by ep_pipe_lock. */
+static unsigned char ep_hold[24];
+static size_t ep_hold_len;
+/* Set on every transport reset: the reader scans incoming bytes
+ * for the next plausible packet header (resync) instead of
+ * forwarding them blindly, so stale bytes still queued in the
+ * endpoint at reset time cannot splice the new stream. */
+static volatile bool ep_rx_resync;
+/* CNXN stall watchdog: if the endpoint is enabled but no packet
+ * bytes arrive for a few seconds (reader stuck in a read that
+ * never completes, observed at enumeration when the host's
+ * first CNXN transfers race gadget enable), force a transport
+ * reset so we re-send our banner and the host re-sends CNXN,
+ * instead of wedging until the host gives up offline. */
+static time_t ep_enabled_at;
+static time_t ep_last_rx;
+
+static pthread_mutex_t ep_fd_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t ep_pipe_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static void ensure_eps_open(void)
 {
 	if (ext_fds)
 		return;
+	pthread_mutex_lock(&ep_fd_lock);
 	if (ep_out_fd < 0) {
 		ep_out_fd = open(ep_out_path, O_RDONLY | O_NONBLOCK);
 		if (ep_out_fd < 0)
@@ -222,6 +262,7 @@ static void ensure_eps_open(void)
 		if (ep_in_fd < 0)
 			logmsg("open %s: %s\n", ep_in_path, strerror(errno));
 	}
+	pthread_mutex_unlock(&ep_fd_lock);
 }
 
 /*
@@ -229,41 +270,173 @@ static void ensure_eps_open(void)
  * of O_NONBLOCK (and epfiles have no .poll), so a blocking reader thread
  * forwards ep_out bytes into ep_pipe for the main loop to poll.
  */
+/* True if p starts exactly on an ADB packet boundary (used to
+ * rescue a fresh post-reset CNXN chunk that straddled a reset). */
+static bool looks_like_packet_start(const unsigned char *p, size_t len)
+{
+	uint32_t cmd;
+
+	if (len < 24)
+		return false;
+	cmd = get_le32(p);
+	switch (cmd) {
+	case PKT_CNXN:
+	case PKT_AUTH:
+	case PKT_OPEN:
+	case PKT_OKAY:
+	case PKT_CLSE:
+	case PKT_WRTE:
+		break;
+	default:
+		return false;
+	}
+	if (get_le32(p + 20) != ~cmd)
+		return false;
+	return get_le32(p + 12) <= MAX_PAYLOAD_ADVERTISE;
+}
+
+/*
+ * Single reader thread: read a transfer, then (under
+ * ep_pipe_lock) resync-scan and forward it to the pipe the
+ * main loop polls.  Note: a host transfer arriving in the
+ * turnaround window between one read returning and the next
+ * being queued can still be dropped by the musb/FFS layer
+ * (observed as spliced packets: OPEN header followed directly
+ * by the next OPEN header, payload lost).  Multi-threaded
+ * variants (producer/consumer ring, dual readers) were tried
+ * and measured worse (CNXN ordering stalls); the generation
+ * drop + resync scan below bounds the damage to the affected
+ * packet and lets the transport converge on the next header
+ * instead of wedging until the host restarts.
+ */
 static void *ep_reader_main(void *arg)
 {
-	unsigned char buf[8192];
+	unsigned char buf[8192 + 24];
 
 	(void)arg;
 	for (;;) {
 		ssize_t n;
+		int fd;
+		unsigned int gen;
+		unsigned char *data;
+		size_t total;
 
-		if (ep_out_fd < 0) {
+		pthread_mutex_lock(&ep_fd_lock);
+		fd = ep_out_fd;
+		pthread_mutex_unlock(&ep_fd_lock);
+		if (fd < 0) {
 			ensure_eps_open();
-			if (ep_out_fd < 0) {
+			pthread_mutex_lock(&ep_fd_lock);
+			fd = ep_out_fd;
+			pthread_mutex_unlock(&ep_fd_lock);
+			if (fd < 0) {
 				usleep(50000);
 				continue;
 			}
 		}
-		n = read(ep_out_fd, buf, sizeof(buf));
+		gen = __atomic_load_n(&ep_rx_gen, __ATOMIC_ACQUIRE);
+		/* Leave 24B headroom so a carried resync tail can be
+		 * prepended in the same buffer under ep_pipe_lock. */
+		n = read(fd, buf + 24, sizeof(buf) - 24);
 		if (n > 0) {
 			size_t off = 0;
 
-			while (off < (size_t)n) {
-				ssize_t w = write(ep_pipe[1], buf + off, n - off);
+			pthread_mutex_lock(&ep_pipe_lock);
+			if (ep_hold_len) {
+				memmove(buf + ep_hold_len, buf + 24, (size_t)n);
+				memcpy(buf, ep_hold, ep_hold_len);
+				total = ep_hold_len + (size_t)n;
+				data = buf;
+			} else {
+				total = (size_t)n;
+				data = buf + 24;
+			}
+			ep_hold_len = 0;
+			if (ep_rx_resync || gen != __atomic_load_n(&ep_rx_gen,
+								   __ATOMIC_ACQUIRE)) {
+				/* Post-reset resync: stale bytes may still
+				 * be queued in the endpoint, and a chunk
+				 * read may straddle the reset.  Scan for
+				 * the next plausible packet header and
+				 * forward from there; drop everything
+				 * before it.  A header straddling chunks
+				 * is carried over in ep_hold[]. */
+				size_t cand;
 
-				if (w < 0) {
-					if (errno == EINTR)
-						continue;
+				for (cand = 0; cand + 24 <= total; cand++) {
+					if (looks_like_packet_start(data + cand,
+								    total - cand))
+						break;
+				}
+				if (cand + 24 > total) {
+					size_t keep = total < 23 ? total : 23;
+
+					memcpy(ep_hold, data + total - keep, keep);
+					ep_hold_len = keep;
+					pthread_mutex_unlock(&ep_pipe_lock);
+					continue;
+				}
+				if (cand) {
+					logmsg("reader: resync dropped %zu stale bytes\n",
+					       cand);
+					memmove(data, data + cand, total - cand);
+					total -= cand;
+				}
+				ep_rx_resync = false;
+				gen = __atomic_load_n(&ep_rx_gen,
+						      __ATOMIC_ACQUIRE);
+			}
+			while (off < total) {
+				ssize_t w;
+
+				if (gen != __atomic_load_n(&ep_rx_gen,
+							   __ATOMIC_ACQUIRE)) {
+					logmsg("reader: drop %zu stale bytes at reset\n",
+					       total - off);
+					ep_rx_resync = true;
+					off = total;
 					break;
 				}
-				off += w;
+				/* ep_pipe write end is O_NONBLOCK: this
+				 * never sleeps while holding the lock. */
+				w = write(ep_pipe[1], data + off, total - off);
+				if (w > 0) {
+					off += w;
+					continue;
+				}
+				if (w < 0 && errno == EINTR)
+					continue;
+				if (w < 0 && (errno == EAGAIN ||
+					      errno == EWOULDBLOCK)) {
+					pthread_mutex_unlock(&ep_pipe_lock);
+					usleep(1000);
+					pthread_mutex_lock(&ep_pipe_lock);
+					continue;
+				}
+				logmsg("reader: pipe write error %s, drop %zu\n",
+				       strerror(errno), total - off);
+				break;	/* real error: drop the chunk */
 			}
+			pthread_mutex_unlock(&ep_pipe_lock);
 			continue;
 		}
 		if (n < 0 && errno == EINTR)
 			continue;
-		close(ep_out_fd);
-		ep_out_fd = -1;
+		/* Read failed (notably every read before
+		 * FUNCTIONFS_ENABLE, and any transfer on a stale
+		 * description): close and reopen on the next loop
+		 * pass.  Empirically a fresh ep_out description
+		 * also unsticks reads that would otherwise stall
+		 * on a reused fd after a short packet. */
+		pthread_mutex_lock(&ep_pipe_lock);
+		ep_hold_len = 0;	/* stream interrupted: drop carried tail */
+		pthread_mutex_unlock(&ep_pipe_lock);
+		pthread_mutex_lock(&ep_fd_lock);
+		if (ep_out_fd == fd) {
+			close(fd);
+			ep_out_fd = -1;
+		}
+		pthread_mutex_unlock(&ep_fd_lock);
 		usleep(50000);
 	}
 	return NULL;
@@ -662,6 +835,14 @@ static void transport_reset(bool link_down)
 	int i;
 	bool was_enabled = enabled;
 
+	/* Invalidate reader-thread chunks read under the old
+	 * generation *before* draining the pipe, so no pre-reset
+	 * bytes can be forwarded into the new stream (see the
+	 * ep_rx_gen comment at its definition). */
+	__atomic_add_fetch(&ep_rx_gen, 1, __ATOMIC_SEQ_CST);
+	ep_rx_resync = true;
+	ep_last_rx = time(NULL);
+
 	for (i = 0; i < MAX_SERVICES; i++)
 		destroy_service(&services[i]);
 	got_cnx = false;
@@ -669,16 +850,23 @@ static void transport_reset(bool link_down)
 	rx_got_header = false;
 	peer_max_payload = 4096;
 	if (!ext_fds) {
+		pthread_mutex_lock(&ep_fd_lock);
 		if (ep_in_fd >= 0)
 			close(ep_in_fd);
 		ep_in_fd = -1;
+		pthread_mutex_unlock(&ep_fd_lock);
 		/* ep_out_fd stays open: the reader thread owns it.  Drop any
-		 * pipe bytes buffered before the reset. */
+		 * pipe bytes buffered before the reset.  Serialised
+		 * with the reader's writes by ep_pipe_lock; the reader
+		 * rechecks ep_rx_gen under the same lock, so bytes it
+		 * writes after this drain belong to the new stream. */
 		if (ep_pipe[0] >= 0) {
 			unsigned char dump[4096];
 
+			pthread_mutex_lock(&ep_pipe_lock);
 			while (read(ep_pipe[0], dump, sizeof(dump)) > 0)
 				;
+			pthread_mutex_unlock(&ep_pipe_lock);
 		}
 	}
 	/*
@@ -1527,6 +1715,8 @@ static void handle_ep0_events(const unsigned char *buf, ssize_t len)
 		case FFS_ENABLE:
 			logmsg("enabled\n");
 			enabled = true;
+			ep_enabled_at = time(NULL);
+			ep_last_rx = ep_enabled_at;
 			ensure_eps_open();
 			break;
 		case FFS_DISABLE:
@@ -1678,10 +1868,11 @@ int main(int argc, char **argv)
 		ensure_eps_open();
 		if (pipe2(ep_pipe, O_NONBLOCK) == 0) {
 			pthread_t tid;
-			int fl = fcntl(ep_pipe[1], F_GETFL, 0);
 
-			if (fl >= 0)
-				fcntl(ep_pipe[1], F_SETFL, fl & ~O_NONBLOCK);
+			/* Both ends stay non-blocking: the reader must
+			 * never sleep in write() while holding
+			 * ep_pipe_lock (reset drain serialisation);
+			 * it retries on EAGAIN, rechecking ep_rx_gen. */
 			if (pthread_create(&tid, NULL, ep_reader_main, NULL) == 0)
 				pthread_detach(tid);
 		}
@@ -1710,6 +1901,15 @@ int main(int argc, char **argv)
 		reap_children();
 		if (ep_broken)
 			transport_reset(false);
+		if (enabled && !got_cnx) {
+			time_t now = time(NULL);
+
+			if (now - ep_enabled_at > 3 &&
+			    now - ep_last_rx > 3) {
+				logmsg("CNXN stall: forcing transport reset\n");
+				transport_reset(false);
+			}
+		}
 		if (enabled && !ext_fds &&
 		    (ep_out_fd < 0 || ep_in_fd < 0))
 			ensure_eps_open();
@@ -1819,6 +2019,7 @@ int main(int argc, char **argv)
 					break;
 				}
 				rx_have += n;
+				ep_last_rx = time(NULL);
 				if (!rx_got_header && rx_have == 24) {
 					rx_cmd = get_le32(rx_packet);
 					rx_arg0 = get_le32(rx_packet + 4);

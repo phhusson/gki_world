@@ -1317,6 +1317,8 @@ static void handle(const char *line)
 		tty_puts("commands: help uname ls udc deferred i2c i2cscan power reg batt sound irq clk pstore dmesg sndlist rec probe regs mdpower mdboot mdk mdalive mdsram mdstate mdimg reset\r\n");
 	} else if (!strcmp(line, "uname")) {
 		cat_to_tty("/proc/version");
+	} else if (!strcmp(line, "adbdlog")) {
+		cat_to_tty("/adbd.log");
 	} else if (!strcmp(line, "ls")) {
 		list_to_tty("/");
 	} else if (!strcmp(line, "udc")) {

@@ -3069,3 +3069,32 @@ Device left in LK fastboot with U-Boot 2ndstage in boot.
 Remaining cleanup: re-enable stripped AT stages as
 needed (attach/data work without them), experience-based
 hardening of adbd desync, IPv6/CLAT if wanted.
+
+## Update (Dec 15, session 117): adbd desync hardened
+
+- Root cause of the remaining adbd transport wedges:
+  (a) transport_reset() drained ep_pipe while the reader
+  thread could still write pre-reset bytes into it (spliced
+  streams, "bad checksum" mixing two packets, never
+  converging); (b) ep_out/ep_in open/close raced between
+  reader and main threads; (c) a reader stall at CNXN
+  (read never returns for the payload transfer) wedged
+  the transport offline until host kill-server/watchdog.
+- Fixes in global/harness/linux/adbd.c: generation-tagged
+  reader chunks (drop straddlers on reset), post-reset
+  resync scan for the next plausible packet header in the
+  reader, ep_pipe_lock serialising writes vs reset drain
+  (pipe write end now non-blocking), ep_fd_lock for fd
+  open/close, loud logging of drops/write errors, and a
+  pre-CNEXN stall watchdog (force reset after 3 s without
+  RX bytes so we re-banner and the host re-sends CNXN).
+- Verified: host socketpair test (test-adbd.py, incl. new
+  bad-checksum reset-recovery phase) passes; on-device
+  rapid exec-out bursts that previously wedged the
+  transport permanently now converge within seconds
+  (occasional first-exec losses remain: transfers arriving
+  in the reader turnaround window can still be dropped by
+  the musb/FFS layer - producer/consumer and dual-reader
+  variants were measured worse and discarded).  Modem
+  attach + ping regression passes.  ACM console gained an
+  `adbdlog` command (cat /adbd.log) for field diagnosis.
