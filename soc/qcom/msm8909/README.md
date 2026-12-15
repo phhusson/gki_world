@@ -228,6 +228,21 @@ LCDC underflow is logged.  99.8 Hz is the 750 MHz VCO ceiling with these
 porches (pixel clock 125 MHz); going higher needs blanking reduction or
 exceeding the documented 28 nm LP PHY VCO range.
 
+At runtime the refresh rate can be changed without reprogramming the PLL by
+writing an integer target in Hz to the MDP3 platform device's `refresh_rate`
+sysfs attribute (`/sys/class/drm/cardN/device/refresh_rate`, `card1` on
+ac50fhe).  The driver keeps htotal, the pixel clock and the DSI VCO fixed
+and varies only vfp/vtotal (rounding to the nearest integer vtotal),
+updating the MDP3 DSI-video `VSYNC_PERIOD` and DSI `TOTAL` registers live
+after a vblank.  Reading the attribute returns the actual rate, which can
+differ slightly from the requested integer.  The selected porch persists
+across fb blank/unblank; invalid targets are rejected.  At the 750 MHz VCO
+ceiling (125 MHz pixel clock, htotal 950) the range is about 2.0-101.1 Hz,
+bounded by `vfp >= 0` and the 16-bit total field.  Tested on ac50fhe at 50,
+60, 72, 90 and 100 Hz: the MDP3 vblank interrupt rate matched each target,
+rapid 60<->100 Hz toggling logged no underflow or DSI errors, and the rate
+survived blank/unblank.  The DRM connector still advertises the boot mode.
+
 The mainline `msm` DSI host/PHY cannot be reused as-is: it is a component of
 the msm KMS (MDP5/DPU), while this SoC uses the standalone MDP3 pipe.
 
