@@ -82,6 +82,19 @@ struct gnss_state {
 	int sat_prn[MAX_SATS];
 	int sat_cn0[MAX_SATS];
 
+	/* QMI LOC GNSS SV info (independent of NMEA GSV availability). */
+	int sv_count;
+	int sv_heard;
+	int sv_tracked;
+	float sv_best_cn0;
+	int sv_reports;
+	int sv_last_ms;
+	int sv_system[MAX_SATS];
+	int sv_prn[MAX_SATS];
+	int sv_status[MAX_SATS];
+	float sv_cn0[MAX_SATS];
+	char sv_last_log[512];
+
 	char lines[MAX_LINES][MAX_LINE_LEN];
 	int line_count;
 	int line_next;
@@ -121,6 +134,7 @@ static int timeout_seconds;
 static int field_opt_in;
 static int field_hb_fd = -1;
 static const char *dump_path;
+static int sv_last_log_ms;
 
 static int now_ms(void)
 {
@@ -549,6 +563,138 @@ static void nmea_cb(QmiClientLoc *client, QmiIndicationLocNmeaOutput *output,
 		parse_nmea_line(line);
 }
 
+static char sv_system_letter(int system)
+{
+	switch (system) {
+	case QMI_LOC_SYSTEM_GPS:
+		return 'G';
+	case QMI_LOC_SYSTEM_GALILEO:
+		return 'E';
+	case QMI_LOC_SYSTEM_SBAS:
+		return 'S';
+	case QMI_LOC_SYSTEM_COMPASS:
+		return 'B';
+	case QMI_LOC_SYSTEM_GLONASS:
+		return 'R';
+	default:
+		return '?';
+	}
+}
+
+static void pos_report_cb(QmiClientLoc *client,
+			  QmiIndicationLocPositionReportOutput *output,
+			  gpointer user_data)
+{
+	static int last_status = -1;
+	QmiLocSessionStatus ss = QMI_LOC_SESSION_STATUS_GENERAL_FAILURE;
+	char buf[128];
+
+	(void)client;
+	(void)user_data;
+	qmi_indication_loc_position_report_output_get_session_status(output,
+								    &ss,
+								    NULL);
+	if ((int)ss != last_status) {
+		snprintf(buf, sizeof(buf), "POSREP: status=%s\n",
+			 qmi_loc_session_status_get_string(ss));
+		write_str(buf);
+		last_status = (int)ss;
+		st.dirty = 1;
+	}
+}
+
+static void engine_state_cb(QmiClientLoc *client,
+			    QmiIndicationLocEngineStateOutput *output,
+			    gpointer user_data)
+{
+	QmiLocEngineState state = QMI_LOC_ENGINE_STATE_OFF;
+	char buf[64];
+
+	(void)client;
+	(void)user_data;
+	qmi_indication_loc_engine_state_output_get_engine_state(output,
+							       &state, NULL);
+	snprintf(buf, sizeof(buf), "ENGSTATE: engine=%s\n",
+		 state == QMI_LOC_ENGINE_STATE_ON ? "on" :
+		 state == QMI_LOC_ENGINE_STATE_OFF ? "off" : "?");
+	write_str(buf);
+	st.dirty = 1;
+}
+
+static void sv_info_cb(QmiClientLoc *client,
+		       QmiIndicationLocGnssSvInfoOutput *output,
+		       gpointer user_data)
+{
+	GArray *list = NULL;
+	guint i, n = 0;
+	char line[512];
+	size_t off = 0;
+	int now = now_ms();
+
+	(void)client;
+	(void)user_data;
+	st.sv_count = 0;
+	st.sv_heard = 0;
+	st.sv_tracked = 0;
+	st.sv_best_cn0 = 0.0f;
+	st.sv_reports++;
+	st.sv_last_ms = now;
+
+	if (qmi_indication_loc_gnss_sv_info_output_get_list(output, &list,
+							      NULL) &&
+	    list)
+		n = list->len;
+	for (i = 0; i < n && st.sv_count < MAX_SATS; i++) {
+		QmiIndicationLocGnssSvInfoOutputListElement *el =
+			&g_array_index(list,
+				       QmiIndicationLocGnssSvInfoOutputListElement,
+				       i);
+		int idx = st.sv_count;
+		float cn0 = 0.0f;
+		int status = QMI_LOC_SATELLITE_STATUS_IDLE;
+
+		if (el->valid_information &
+		    QMI_LOC_SATELLITE_VALID_INFORMATION_PROCESS_STATUS)
+			status = el->satellite_status;
+		if (el->valid_information &
+		    QMI_LOC_SATELLITE_VALID_INFORMATION_SIGNAL_TO_NOISE_RATIO)
+			cn0 = el->signal_to_noise_ratio_bhz;
+		st.sv_system[idx] = el->system;
+		st.sv_prn[idx] = el->gnss_satellite_id;
+		st.sv_status[idx] = status;
+		st.sv_cn0[idx] = cn0;
+		st.sv_count++;
+		if (cn0 > 0.0f)
+			st.sv_heard++;
+		if (status == QMI_LOC_SATELLITE_STATUS_TRACKING)
+			st.sv_tracked++;
+		if (cn0 > st.sv_best_cn0)
+			st.sv_best_cn0 = cn0;
+	}
+	off = snprintf(line, sizeof(line),
+		       "SVINFO: det=%d heard=%d track=%d best=%.1f",
+		       st.sv_count, st.sv_heard, st.sv_tracked,
+		       (double)st.sv_best_cn0);
+	for (i = 0; i < (guint)st.sv_count && off < sizeof(line) - 16; i++) {
+		char letter = sv_system_letter(st.sv_system[i]);
+		char stch = st.sv_status[i] == QMI_LOC_SATELLITE_STATUS_TRACKING ?
+			    'T' : st.sv_status[i] == QMI_LOC_SATELLITE_STATUS_SEARCHING ?
+			    'S' : 'I';
+
+		off += snprintf(line + off, sizeof(line) - off,
+				" %c%02d:%.0f%c", letter, st.sv_prn[i],
+				(double)st.sv_cn0[i], stch);
+	}
+	if (strcmp(line, st.sv_last_log) ||
+	    now - sv_last_log_ms >= 5000) {
+		write_str(line);
+		write_str("\n");
+		snprintf(st.sv_last_log, sizeof(st.sv_last_log), "%s", line);
+		sv_last_log_ms = now;
+	}
+	st.dirty = 1;
+}
+
 /* ---------------- QMI LOC ---------------- */
 
 static void qmi_clear(void)
@@ -620,13 +766,55 @@ static void start_ready(QmiClientLoc *client, GAsyncResult *res,
 	fflush(stdout);
 }
 
+static void start_loc_session(QmiClientLoc *client)
+{
+	QmiMessageLocStartInput *input = qmi_message_loc_start_input_new();
+
+	qmi_message_loc_start_input_set_session_id(input, 0, NULL);
+	qmi_message_loc_start_input_set_intermediate_report_state(
+		input, QMI_LOC_INTERMEDIATE_REPORT_STATE_ENABLE, NULL);
+	qmi_message_loc_start_input_set_minimum_interval_between_position_reports(
+		input, 1000, NULL);
+	qmi_message_loc_start_input_set_fix_recurrence_type(
+		input, QMI_LOC_FIX_RECURRENCE_TYPE_REQUEST_PERIODIC_FIXES, NULL);
+	qmi_client_loc_start(client, input, 10, NULL,
+			     (GAsyncReadyCallback)start_ready, NULL);
+	qmi_message_loc_start_input_unref(input);
+}
+
+static void set_nmea_types_ready(QmiClientLoc *client, GAsyncResult *res,
+				 gpointer user_data)
+{
+	GError *error = NULL;
+	QmiMessageLocSetNmeaTypesOutput *out =
+		qmi_client_loc_set_nmea_types_finish(client, res, &error);
+
+	(void)user_data;
+	if (!out) {
+		printf("set NMEA types failed: %s\n",
+		       error ? error->message : "unknown");
+	} else if (!qmi_message_loc_set_nmea_types_output_get_result(out,
+								      &error)) {
+		printf("set NMEA types rejected: %s\n",
+		       error ? error->message : "unknown");
+		qmi_message_loc_set_nmea_types_output_unref(out);
+	} else {
+		qmi_message_loc_set_nmea_types_output_unref(out);
+		printf("NMEA types incl GSV set\n");
+	}
+	fflush(stdout);
+	g_clear_error(&error);
+	start_loc_session(client);
+}
+
 static void register_events_ready(QmiClientLoc *client, GAsyncResult *res,
 				  gpointer user_data)
 {
 	GError *error = NULL;
 	QmiMessageLocRegisterEventsOutput *out =
 		qmi_client_loc_register_events_finish(client, res, &error);
-	QmiMessageLocStartInput *input;
+	QmiMessageLocSetNmeaTypesInput *nt;
+	QmiLocNmeaType nmea_mask;
 
 	(void)user_data;
 	if (!out) {
@@ -645,20 +833,27 @@ static void register_events_ready(QmiClientLoc *client, GAsyncResult *res,
 		return;
 	}
 	qmi_message_loc_register_events_output_unref(out);
-	printf("NMEA registered\n");
+	printf("LOC events registered\n");
 	fflush(stdout);
 	g_signal_connect(client, "nmea", G_CALLBACK(nmea_cb), NULL);
-	input = qmi_message_loc_start_input_new();
-	qmi_message_loc_start_input_set_session_id(input, 0, NULL);
-	qmi_message_loc_start_input_set_intermediate_report_state(
-		input, QMI_LOC_INTERMEDIATE_REPORT_STATE_ENABLE, NULL);
-	qmi_message_loc_start_input_set_minimum_interval_between_position_reports(
-		input, 1000, NULL);
-	qmi_message_loc_start_input_set_fix_recurrence_type(
-		input, QMI_LOC_FIX_RECURRENCE_TYPE_REQUEST_PERIODIC_FIXES, NULL);
-	qmi_client_loc_start(client, input, 10, NULL,
-			     (GAsyncReadyCallback)start_ready, NULL);
-	qmi_message_loc_start_input_unref(input);
+	g_signal_connect(client, "gnss-sv-info", G_CALLBACK(sv_info_cb),
+			 NULL);
+	g_signal_connect(client, "engine-state",
+			 G_CALLBACK(engine_state_cb), NULL);
+	g_signal_connect(client, "position-report",
+			 G_CALLBACK(pos_report_cb), NULL);
+
+	nmea_mask = (QmiLocNmeaType)
+		(QMI_LOC_NMEA_TYPE_GGA | QMI_LOC_NMEA_TYPE_RMC |
+		 QMI_LOC_NMEA_TYPE_GSV | QMI_LOC_NMEA_TYPE_GSA |
+		 QMI_LOC_NMEA_TYPE_VTG | QMI_LOC_NMEA_TYPE_PQXFI);
+	nt = qmi_message_loc_set_nmea_types_input_new();
+	qmi_message_loc_set_nmea_types_input_set_nmea_types(nt, nmea_mask,
+							    NULL);
+	qmi_client_loc_set_nmea_types(
+		client, nt, 10, NULL,
+		(GAsyncReadyCallback)set_nmea_types_ready, NULL);
+	qmi_message_loc_set_nmea_types_input_unref(nt);
 }
 
 static void client_ready(QmiDevice *device, GAsyncResult *res,
@@ -678,7 +873,13 @@ static void client_ready(QmiDevice *device, GAsyncResult *res,
 	g_loc = QMI_CLIENT_LOC(client);
 	re = qmi_message_loc_register_events_input_new();
 	qmi_message_loc_register_events_input_set_event_registration_mask(
-		re, QMI_LOC_EVENT_REGISTRATION_FLAG_NMEA, NULL);
+		re,
+		(QmiLocEventRegistrationFlag)
+		(QMI_LOC_EVENT_REGISTRATION_FLAG_POSITION_REPORT |
+		 QMI_LOC_EVENT_REGISTRATION_FLAG_NMEA |
+		 QMI_LOC_EVENT_REGISTRATION_FLAG_GNSS_SATELLITE_INFO |
+		 QMI_LOC_EVENT_REGISTRATION_FLAG_ENGINE_STATE),
+		NULL);
 	qmi_client_loc_register_events(g_loc, re, 10, NULL,
 				       (GAsyncReadyCallback)register_events_ready,
 				       NULL);
@@ -843,7 +1044,7 @@ static void draw_screen(void)
 
 	snprintf(buf, sizeof(buf), "Sat used %02d   view %02d   HDOP %.1f",
 		 st.sats_used ? st.sats_used : st.num_sats,
-		 st.sats_in_view, st.hdop);
+		 st.sats_in_view ? st.sats_in_view : st.sv_count, st.hdop);
 	draw_text(&dpy, 24, 196, buf, 2, COL_TEXT);
 	snprintf(buf, sizeof(buf), "Alt %6.1f m  Speed %5.1f km/h  Crs %5.1f",
 		 st.alt, st.speed_kmh, st.course);
@@ -890,23 +1091,47 @@ static void draw_screen(void)
 	draw_text(&dpy, 24, 464, buf, 2, COL_DIM);
 
 	draw_text(&dpy, 24, 522, "Satellites (C/N0)", 2, COL_TEXT);
-	/* baseline + bars */
+	/* baseline + bars (prefer QMI SV info when available) */
 	y = 806;
 	fb_line(&dpy, 24, y, dpy.width - 24, y, COL_DIM, 2);
 	y -= 1;
-	for (i = 0; i < st.sat_count && i < 24; i++) {
-		int cn0 = st.sat_cn0[i];
-		int h = cn0 * 3;
-		uint32_t bc = cn0 >= 35 ? COL_GREEN :
-			      cn0 >= 20 ? COL_YELLOW : COL_RED;
+	if (st.sv_count > 0) {
+		for (i = 0; i < st.sv_count && i < 24; i++) {
+			int cn0 = (int)(st.sv_cn0[i] + 0.5f);
+			int h = cn0 * 3;
+			uint32_t bc = cn0 >= 35 ? COL_GREEN :
+				      cn0 >= 20 ? COL_YELLOW : COL_RED;
+			char prn[8];
 
-		if (h > 220)
-			h = 220;
-		if (h > 0) {
-			draw_bar(&dpy, 28 + i * 28, y - h, y, bc);
+			if (h > 220)
+				h = 220;
+			if (h > 0) {
+				draw_bar(&dpy, 28 + i * 28, y - h, y, bc);
+			}
+			snprintf(prn, sizeof(prn), "%c%02d",
+				 sv_system_letter(st.sv_system[i]),
+				 st.sv_prn[i]);
+			draw_text(&dpy, 28 + i * 28, y + 8, prn, 1,
+				  st.sv_status[i] ==
+				  QMI_LOC_SATELLITE_STATUS_TRACKING ?
+				  COL_GREEN : COL_DIM);
 		}
-		snprintf(buf, sizeof(buf), "%02d", st.sat_prn[i]);
-		draw_text(&dpy, 28 + i * 28, y + 8, buf, 1, COL_DIM);
+	} else {
+		for (i = 0; i < st.sat_count && i < 24; i++) {
+			int cn0 = st.sat_cn0[i];
+			int h = cn0 * 3;
+			uint32_t bc = cn0 >= 35 ? COL_GREEN :
+				      cn0 >= 20 ? COL_YELLOW : COL_RED;
+
+			if (h > 220)
+				h = 220;
+			if (h > 0) {
+				draw_bar(&dpy, 28 + i * 28, y - h, y, bc);
+			}
+			snprintf(buf, sizeof(buf), "%02d", st.sat_prn[i]);
+			draw_text(&dpy, 28 + i * 28, y + 8, buf, 1,
+				  COL_DIM);
+		}
 	}
 
 	draw_text(&dpy, 24, 850, "NMEA", 2, COL_DIM);
@@ -919,6 +1144,20 @@ static void draw_screen(void)
 		snprintf(line, sizeof(line), "%.86s", st.lines[idx]);
 		draw_text(&dpy, x, 888 + i * 18, line, 1, COL_DIM);
 	}
+	snprintf(buf, sizeof(buf),
+		 "SV info: det %02d  heard %02d  track %02d  best %4.1f dBHz",
+		 st.sv_count, st.sv_heard, st.sv_tracked,
+		 (double)st.sv_best_cn0);
+	draw_text(&dpy, 24, 1096, buf, 2,
+		  st.sv_count ? COL_CYAN : COL_DIM);
+	if (st.sv_reports)
+		snprintf(buf, sizeof(buf), "SV reports %d  last %.1fs ago",
+			 st.sv_reports,
+			 st.sv_last_ms ?
+			 (now - st.sv_last_ms) / 1000.0 : 0.0);
+	else
+		snprintf(buf, sizeof(buf), "SV reports 0 (waiting for indication)");
+	draw_text(&dpy, 24, 1132, buf, 2, COL_DIM);
 	snprintf(buf, sizeof(buf), "field heartbeat: %s",
 		 field_opt_in ? "ARMED (app alive)" : "not enabled");
 	draw_text(&dpy, 24, dpy.height - 36, buf, 2, COL_DIM);

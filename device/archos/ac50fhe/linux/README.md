@@ -253,6 +253,15 @@ to 30 s for that marker before starting `gkiw-gnss-screen`, and the hook
 refreshes every 6 hours. Logs are in `/tmp/agps.log`. The injection helper
 uses SNTP/libqmi from the armhf rootfs (`qmicli`, `libqmi-glib`).
 
+`gkiw-gnss-screen` also registers LOC position-report, GNSS-satellite-info
+and engine-state events and sets the NMEA trace mask to include GSV, so its
+log shows `POSREP:`/`ENGSTATE:`/`SVINFO:` lines and the screen has an
+`SV info: det/heard/track/best` panel. On a window test with valid NTP time
+and XTRA, the session reports `in-progress`, but the modem emitted **no**
+`GNSS_SV_INFO` or `GSV` indications and no satellites in GSA/GGA, so the
+remaining issue is on the GNSS RF/antenna/engine side rather than assistance
+data.
+
 ## Wireless adb
 
 `gkiw-adbd` supports a TCP listener (`gkiw-adbd --tcp`) in a separate process
