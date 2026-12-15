@@ -40,6 +40,8 @@ layer).  `patches/` carries the Linux-side bringup changes:
 - `0004-gkiw-mt6357-optional-irq.patch` — keep the MT6357 MFD usable when
   the pwrap owns the IRQ line.
 - `0005-gkiw-pwrap-optional-reset.patch` — tolerate the missing pwrap reset.
+- `0019-gkiw-mt6765-front-camera.patch` — MT6765 CAM power domain, CAMSV
+  direct capture driver and Hi-556 front sensor bring-up.
 
 Build the image with:
 
@@ -64,3 +66,21 @@ The host enumerates `0525:a4a7` (CDC ACM).  Open the matching
 `/dev/ttyACM*` and use the `help`, `udc`, `deferred` and `reset` commands.
 The memory earlycon is at `0x47d64000` and the boot markers at `0x47d60000`;
 `device/xiaomi/dandelion/harness/README.md` has the full memory map.
+
+## Front camera
+
+The Redmi 9A front camera is a Hynix Hi-556 (HI556) sensor at I2C4 address
+`0x28` on CSI port 2 (`SENINF_5`), routed through CAMSV1 IMGO into memory by
+`mediatek,mt6765-camera` (`drivers/media/platform/mediatek/mt6765-cam.c`,
+applied by `0019-gkiw-mt6765-front-camera.patch`).  The driver owns sensor
+power/MCLK/reset, the CSI-2 D-PHY, SENINF crossbar and CAMSV programming.
+
+The sysfs interface is `/sys/bus/platform/devices/1a040000.camera-front`:
+
+- `capture` — write `1` to run one capture with the current mode.
+- `mode` — `preview` (1296x972, default) or `full` (2592x1944).
+- `test_pattern` — write `1` to enable the sensor test pattern.
+- `frame` — last frame; width x height little-endian 16-bit RAW10 samples
+  (`0..1023`), `2 * width` bytes per line (2,519,424 bytes preview,
+  10,077,696 bytes full).
+- `regs` and `info` — register snapshot and capture statistics.

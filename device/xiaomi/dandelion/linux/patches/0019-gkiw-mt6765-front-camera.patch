@@ -1,0 +1,1401 @@
+diff --git a/drivers/media/platform/mediatek/Kconfig b/drivers/media/platform/mediatek/Kconfig
+index 84104e2cd..1dd027ffd 100644
+--- a/drivers/media/platform/mediatek/Kconfig
++++ b/drivers/media/platform/mediatek/Kconfig
+@@ -7,3 +7,11 @@ source "drivers/media/platform/mediatek/mdp/Kconfig"
+ source "drivers/media/platform/mediatek/vcodec/Kconfig"
+ source "drivers/media/platform/mediatek/vpu/Kconfig"
+ source "drivers/media/platform/mediatek/mdp3/Kconfig"
++
++config MTK_MT6765_CAM
++	tristate "MediaTek MT6765 front camera bring-up driver"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on OF && I2C && REGULATOR
++	help
++	  Bring-up driver for the MediaTek MT6765 front camera sensor,
++	  MIPI CSI-2 receiver/SENINF and CAMSV direct-to-memory capture path.
+diff --git a/drivers/media/platform/mediatek/Makefile b/drivers/media/platform/mediatek/Makefile
+index 38e6ba917..5066427a7 100644
+--- a/drivers/media/platform/mediatek/Makefile
++++ b/drivers/media/platform/mediatek/Makefile
+@@ -4,3 +4,4 @@ obj-y += mdp/
+ obj-y += vcodec/
+ obj-y += vpu/
+ obj-y += mdp3/
++obj-$(CONFIG_MTK_MT6765_CAM) += mt6765-cam.o
+diff --git a/drivers/media/platform/mediatek/mt6765-cam.c b/drivers/media/platform/mediatek/mt6765-cam.c
+new file mode 100644
+index 000000000..f2d40881c
+--- /dev/null
++++ b/drivers/media/platform/mediatek/mt6765-cam.c
+@@ -0,0 +1,1339 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6765 (Redmi 9A / dandelion) front camera bring-up driver.
++ *
++ * Brings up the Hynix Hi-556 5 MP sensor on CSI port 2 / SENINF_5, through
++ * the MIPI CSI-2 D-PHY and SENINF crossbar to CAMSV1 IMGO write-DMA, and
++ * exposes a small sysfs bring-up interface:
++ *
++ *   capture       write 1 to run one capture (uses current mode)
++ *   mode          preview (1296x972, default) or full (2592x1944)
++ *   test_pattern  enable the sensor colour-bar test pattern (0/1)
++ *   frame         RAW10 frame from the last capture, pixels stored as
++ *                 little-endian 16-bit values (0..1023), 2 bytes/pixel
++ *   regs          register/status dump
++ *   info          sensor id, mode, frame statistics
++ *
++ * Register programming is derived from the MT6765 vendor camera sources and
++ * live stock register captures; sensor register tables are from the vendor
++ * Hi-556 imgsensor driver (GPL-2.0).
++ */
++
++#include <linux/clk.h>
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/dma-mapping.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
++#include <linux/sizes.h>
++#include <linux/sysfs.h>
++#include <linux/unaligned.h>
++
++/* SENINF TOP + 4 input blocks + MUX blocks (0x5000 mapped) */
++#define SENINF_TOP_CTRL		0x0000
++#define SENINF_TOP_MUX_CTRL	0x0008
++#define SENINF_TOP_CAM_MUX_CTRL	0x0010
++#define SENINF_TOP_PHY_CTL_CSI0	0x001c
++#define SENINF_TOP_PHY_CTL_CSI1	0x0020
++#define SENINF_TOP_PHY_CTL_CSI2	0x0024
++
++/* Per-input SENINF registers (input base = seninf + 0x1000 * id) */
++#define SENINF_CTRL		0x0200
++#define SENINF_CTRL_EN		BIT(0)
++#define SENINF_CTRL_CSI2_SW_RST	BIT(7)
++#define SENINF_CTRL_EXT		0x0204
++#define SENINF_CTRL_EXT_CSI2_IP_EN	BIT(6)
++#define SENINF_TG1_PH_CNT	0x0600
++#define SENINF_TG1_SEN_CK	0x0604
++#define SENINF_TG1_TM_STP	0x0614
++#define SENINF_MIPI_RX_CON24	0x0824
++#define SENINF_CSI2_CTL		0x0a00
++#define SENINF_CSI2_CTL_LANES_EN	(BIT(4) | GENMASK(1, 0))
++#define SENINF_CSI2_CTL_ED_SEL		BIT(16)
++#define SENINF_CSI2_CTL_HS_TRAIL_EN	BIT(25)
++#define SENINF_CSI2_LNRD_TIMING	0x0a08
++#define SENINF_CSI2_DPCM	0x0a0c
++#define SENINF_CSI2_DGB_SEL	0x0a18
++#define SENINF_CSI2_SPARE0	0x0a20
++#define SENINF_CSI2_HS_TRAIL	0x0a40
++#define SENINF_CSI2_RESYNC_MERGE_CTL	0x0a74
++#define SENINF_CSI2_MODE	0x0ae8
++#define SENINF_CSI2_DPHY_SYNC	0x0b20
++
++/* Per-mux registers (mux base = seninf + 0x1000 * mux_id) */
++#define SENINF_MUX_CTRL		0x0d00
++#define SENINF_MUX_CTRL_EXT	0x0d3c
++#define SENINF_MUX_SPARE	0x0d2c
++#define SENINF_MUX_INTEN	0x0d04
++
++/* Front sensor: CSI port 2 -> SENINF_5 input id 4, mux 0 */
++#define FRONT_SENINF_INPUT_ID	4
++#define FRONT_SENINF_INPUT_OFF	(0x1000 * FRONT_SENINF_INPUT_ID)
++#define FRONT_SENINF_MUX_OFF	0x0000
++
++/* MIPI RX analog has six 0x1000 banks; CSI2 A/B are banks 4 and 5 */
++#define MIPI_RX_CSI2A_OFF	0x4000
++#define MIPI_RX_CSI2B_OFF	0x5000
++#define MIPI_RX_CSI_EN		0x0080
++
++/* CAMSV1 at 0x1a050000 (single 4 KiB register page) */
++#define CAMSV_MODULE_EN		0x0010
++#define CAMSV_FMT_SEL		0x0014
++#define CAMSV_INT_EN		0x0018
++#define CAMSV_INT_STATUS	0x001c
++#define CAMSV_SW_CTL		0x0020
++#define CAMSV_IMGO_FBC		0x002c
++#define CAMSV_CLK_EN		0x0030
++#define CAMSV_PAK		0x004c
++#define CAMSV_FBC_IMGO_CTL1	0x0110
++#define CAMSV_FBC_IMGO_CTL2	0x0114
++#define CAMSV_FBC_IMGO_ENQ_ADDR	0x0118
++#define CAMSV_FBC_IMGO_CUR_ADDR	0x011c
++#define CAMSV_FBC_IMGO_CTL1_INIT	0x00418000
++#define CAMSV_IMGO_BASE_ADDR	0x0220
++#define CAMSV_IMGO_OFST_ADDR	0x0228
++#define CAMSV_IMGO_XSIZE	0x0230
++#define CAMSV_IMGO_YSIZE	0x0234
++#define CAMSV_IMGO_STRIDE	0x0238
++#define CAMSV_IMGO_CON		0x023c
++#define CAMSV_IMGO_CON2		0x0240
++#define CAMSV_TG_SEN_MODE	0x0500
++#define CAMSV_TG_VF_CON		0x0504
++#define CAMSV_TG_SEN_GRAB_PXL	0x0508
++#define CAMSV_TG_SEN_GRAB_LIN	0x050c
++#define CAMSV_TG_PATH_CFG	0x0510
++#define CAMSV_TG_FRM_CNT_ST	0x0534
++#define CAMSV_TG_INTER_ST	0x053c
++
++#define CAMSV_MODULE_EN_DB_EN	BIT(30)
++#define CAMSV_MODULE_EN_PAK_EN	BIT(2)
++#define CAMSV_MODULE_EN_IMGO_EN	BIT(4)
++#define CAMSV_MODULE_EN_TG_EN	BIT(0)
++#define CAMSV_FMT_SEL_RAW10	0x1
++/*
++ * MT6765 PAK encoding verified on hardware: bits[1:0] = 1 select 10-bit
++ * samples, bit2 enables the two-pixel double bus, and bit4 packs two
++ * 16-bit samples into each 32-bit IMGO DMA beat.
++ */
++#define CAMSV_PAK_RAW10_2PIX_16BIT	0x15
++#define CAMSV_TG_SEN_MODE_DBL_BUS_EN	BIT(1)
++#define CAMSV_TG_SEN_MODE_CMOS_EN	BIT(0)
++#define CAMSV_TG_VF_CON_VFDATA_EN	BIT(0)
++#define CAMSV_CLK_EN_TG_DP	BIT(0)
++#define CAMSV_CLK_EN_PAK_DP	BIT(2)
++#define CAMSV_CLK_EN_DMA_DP	BIT(15)
++#define CAMSV_SW_CTL_SW_RST	BIT(2)
++#define CAMSV_SW_CTL_IMGO_RST_TRIG	BIT(0)
++#define CAMSV_SW_CTL_IMGO_RST_ST	BIT(1)
++#define CAMSV_IRQ_PASS1_DON	BIT(10)
++#define CAMSV_IRQ_ERR		(BIT(4) | BIT(5) | BIT(16))
++#define CAMSV_IMGO_STRIDE_BUS32_EN	(BIT(24) | GENMASK(17, 16))
++#define CAMSV_IMGO_CON_VAL	0x80000080
++
++#define SENSOR_I2C_REG_CHIP_ID	0x0f16
++#define SENSOR_I2C_REG_MODE	0x0a00
++#define SENSOR_I2C_EXPECT_ID	0x0556
++
++/* MT6765 I2C v2 controller (i2c4, channel offset 0x100) */
++#define MTK_I2C_CH_OFF		0x100
++#define MTK_I2C_DATA_PORT	0x00
++#define MTK_I2C_SLAVE_ADDR	0x04
++#define MTK_I2C_INTR_MASK	0x08
++#define MTK_I2C_INTR_STAT	0x0c
++#define MTK_I2C_CONTROL		0x10
++#define MTK_I2C_TRANSFER_LEN	0x14
++#define MTK_I2C_TRANSAC_LEN	0x18
++#define MTK_I2C_DELAY_LEN	0x1c
++#define MTK_I2C_TIMING		0x20
++#define MTK_I2C_START		0x24
++#define MTK_I2C_EXT_CONF	0x28
++#define MTK_I2C_LTIMING		0x2c
++#define MTK_I2C_HS		0x30
++#define MTK_I2C_IO_CONFIG	0x34
++#define MTK_I2C_FIFO_ADDR_CLR	0x38
++#define MTK_I2C_MCU_INTR	0x40
++#define MTK_I2C_TRANSFER_LEN_AUX	0x44
++#define MTK_I2C_CLOCK_DIV	0x48
++#define MTK_I2C_SOFTRESET	0x50
++#define MTK_I2C_DEBUGCTRL	0xe8
++
++#define MTK_I2C_INTR_COMP	BIT(0)
++#define MTK_I2C_INTR_ACKERR	BIT(1)
++#define MTK_I2C_INTR_HS_NACKERR	BIT(2)
++#define MTK_I2C_INTR_ARB_LOST	BIT(3)
++#define MTK_I2C_INTR_TIMEOUT	BIT(5)
++#define MTK_I2C_INTR_IBI		BIT(7)
++#define MTK_I2C_INTR_BUS_ERR	BIT(8)
++#define MTK_I2C_INTR_ALL	0x1ff
++#define MTK_I2C_ERR_BITS	(MTK_I2C_INTR_ACKERR | MTK_I2C_INTR_HS_NACKERR | \
++				 MTK_I2C_INTR_ARB_LOST | MTK_I2C_INTR_TIMEOUT | \
++				 MTK_I2C_INTR_IBI | MTK_I2C_INTR_BUS_ERR)
++#define MTK_I2C_CONTROL_RS			BIT(1)
++#define MTK_I2C_CONTROL_CLK_EXT_EN	BIT(3)
++#define MTK_I2C_CONTROL_DIR_CHANGE	BIT(4)
++#define MTK_I2C_CONTROL_ACKERR_DET_EN	BIT(5)
++
++struct cam_reg {
++	u16 addr;
++	u32 val;
++};
++
++static const struct cam_reg hi556_init_regs[] = {
++	{ 0x0a00, 0x0000 }, { 0x0e00, 0x0102 }, { 0x0e02, 0x0102 }, { 0x0e0c, 0x0100 },
++	{ 0x2000, 0x7400 }, { 0x2002, 0x001c }, { 0x2004, 0x0242 }, { 0x2006, 0x0942 },
++	{ 0x2008, 0x7007 }, { 0x200a, 0x0fd9 }, { 0x200c, 0x0259 }, { 0x200e, 0x7008 },
++	{ 0x2010, 0x160e }, { 0x2012, 0x0047 }, { 0x2014, 0x2118 }, { 0x2016, 0x0041 },
++	{ 0x2018, 0x00d8 }, { 0x201a, 0x0145 }, { 0x201c, 0x0006 }, { 0x201e, 0x0181 },
++	{ 0x2020, 0x13cc }, { 0x2022, 0x2057 }, { 0x2024, 0x7001 }, { 0x2026, 0x0fca },
++	{ 0x2028, 0x00cb }, { 0x202a, 0x009f }, { 0x202c, 0x7002 }, { 0x202e, 0x13cc },
++	{ 0x2030, 0x019b }, { 0x2032, 0x014d }, { 0x2034, 0x2987 }, { 0x2036, 0x2766 },
++	{ 0x2038, 0x0020 }, { 0x203a, 0x2060 }, { 0x203c, 0x0e5d }, { 0x203e, 0x181d },
++	{ 0x2040, 0x2066 }, { 0x2042, 0x20c4 }, { 0x2044, 0x5000 }, { 0x2046, 0x0005 },
++	{ 0x2048, 0x0000 }, { 0x204a, 0x01db }, { 0x204c, 0x025a }, { 0x204e, 0x00c0 },
++	{ 0x2050, 0x0005 }, { 0x2052, 0x0006 }, { 0x2054, 0x0ad9 }, { 0x2056, 0x0259 },
++	{ 0x2058, 0x0618 }, { 0x205a, 0x0258 }, { 0x205c, 0x2266 }, { 0x205e, 0x20c8 },
++	{ 0x2060, 0x2060 }, { 0x2062, 0x707b }, { 0x2064, 0x0fdd }, { 0x2066, 0x81b8 },
++	{ 0x2068, 0x5040 }, { 0x206a, 0x0020 }, { 0x206c, 0x5060 }, { 0x206e, 0x3143 },
++	{ 0x2070, 0x5081 }, { 0x2072, 0x025c }, { 0x2074, 0x7800 }, { 0x2076, 0x7400 },
++	{ 0x2078, 0x001c }, { 0x207a, 0x0242 }, { 0x207c, 0x0942 }, { 0x207e, 0x0bd9 },
++	{ 0x2080, 0x0259 }, { 0x2082, 0x7008 }, { 0x2084, 0x160e }, { 0x2086, 0x0047 },
++	{ 0x2088, 0x2118 }, { 0x208a, 0x0041 }, { 0x208c, 0x00d8 }, { 0x208e, 0x0145 },
++	{ 0x2090, 0x0006 }, { 0x2092, 0x0181 }, { 0x2094, 0x13cc }, { 0x2096, 0x2057 },
++	{ 0x2098, 0x7001 }, { 0x209a, 0x0fca }, { 0x209c, 0x00cb }, { 0x209e, 0x009f },
++	{ 0x20a0, 0x7002 }, { 0x20a2, 0x13cc }, { 0x20a4, 0x019b }, { 0x20a6, 0x014d },
++	{ 0x20a8, 0x2987 }, { 0x20aa, 0x2766 }, { 0x20ac, 0x0020 }, { 0x20ae, 0x2060 },
++	{ 0x20b0, 0x0e5d }, { 0x20b2, 0x181d }, { 0x20b4, 0x2066 }, { 0x20b6, 0x20c4 },
++	{ 0x20b8, 0x50a0 }, { 0x20ba, 0x0005 }, { 0x20bc, 0x0000 }, { 0x20be, 0x01db },
++	{ 0x20c0, 0x025a }, { 0x20c2, 0x00c0 }, { 0x20c4, 0x0005 }, { 0x20c6, 0x0006 },
++	{ 0x20c8, 0x0ad9 }, { 0x20ca, 0x0259 }, { 0x20cc, 0x0618 }, { 0x20ce, 0x0258 },
++	{ 0x20d0, 0x2266 }, { 0x20d2, 0x20c8 }, { 0x20d4, 0x2060 }, { 0x20d6, 0x707b },
++	{ 0x20d8, 0x0fdd }, { 0x20da, 0x86b8 }, { 0x20dc, 0x50e0 }, { 0x20de, 0x0020 },
++	{ 0x20e0, 0x5100 }, { 0x20e2, 0x3143 }, { 0x20e4, 0x5121 }, { 0x20e6, 0x7800 },
++	{ 0x20e8, 0x3140 }, { 0x20ea, 0x01c4 }, { 0x20ec, 0x01c1 }, { 0x20ee, 0x01c0 },
++	{ 0x20f0, 0x01c4 }, { 0x20f2, 0x2700 }, { 0x20f4, 0x3d40 }, { 0x20f6, 0x7800 },
++	{ 0x20f8, 0xffff }, { 0x27fe, 0xe000 }, { 0x3000, 0x60f8 }, { 0x3002, 0x187f },
++	{ 0x3004, 0x7060 }, { 0x3006, 0x0114 }, { 0x3008, 0x60b0 }, { 0x300a, 0x1473 },
++	{ 0x300c, 0x0013 }, { 0x300e, 0x140f }, { 0x3010, 0x0040 }, { 0x3012, 0x100f },
++	{ 0x3014, 0x60f8 }, { 0x3016, 0x187f }, { 0x3018, 0x7060 }, { 0x301a, 0x0114 },
++	{ 0x301c, 0x60b0 }, { 0x301e, 0x1473 }, { 0x3020, 0x0013 }, { 0x3022, 0x140f },
++	{ 0x3024, 0x0040 }, { 0x3026, 0x000f }, { 0x0b00, 0x0000 }, { 0x0b02, 0x0045 },
++	{ 0x0b04, 0xb405 }, { 0x0b06, 0xc403 }, { 0x0b08, 0x0081 }, { 0x0b0a, 0x8252 },
++	{ 0x0b0c, 0xf814 }, { 0x0b0e, 0xc618 }, { 0x0b10, 0xa828 }, { 0x0b12, 0x004c },
++	{ 0x0b14, 0x4068 }, { 0x0b16, 0x0000 }, { 0x0f30, 0x6e25 }, { 0x0f32, 0x7067 },
++	{ 0x0954, 0x0009 }, { 0x0956, 0x1100 }, { 0x0958, 0xcc80 }, { 0x095a, 0x0000 },
++	{ 0x0c00, 0x1110 }, { 0x0c02, 0x0011 }, { 0x0c04, 0x0000 }, { 0x0c06, 0x0200 },
++	{ 0x0c10, 0x0040 }, { 0x0c12, 0x0040 }, { 0x0c14, 0x0040 }, { 0x0c16, 0x0040 },
++	{ 0x0a10, 0x4000 }, { 0x3068, 0xf800 }, { 0x306a, 0xf876 }, { 0x006c, 0x0000 },
++	{ 0x005e, 0x0200 }, { 0x000e, 0x0100 }, { 0x0e0a, 0x0001 }, { 0x004a, 0x0100 },
++	{ 0x004c, 0x0000 }, { 0x000c, 0x0022 }, { 0x0008, 0x0b00 }, { 0x005a, 0x0202 },
++	{ 0x0012, 0x000e }, { 0x0018, 0x0a31 }, { 0x0022, 0x0008 }, { 0x0028, 0x0017 },
++	{ 0x0024, 0x0028 }, { 0x002a, 0x002d }, { 0x0026, 0x0030 }, { 0x002c, 0x07c7 },
++	{ 0x002e, 0x1111 }, { 0x0030, 0x1111 }, { 0x0032, 0x1111 }, { 0x0006, 0x07bc },
++	{ 0x0a22, 0x0000 }, { 0x0a12, 0x0a20 }, { 0x0a14, 0x0798 }, { 0x003e, 0x0000 },
++	{ 0x0074, 0x080e }, { 0x0070, 0x0407 }, { 0x0002, 0x0000 }, { 0x0a02, 0x0100 },
++	{ 0x0a24, 0x0100 }, { 0x0046, 0x0000 }, { 0x0076, 0x0000 }, { 0x0060, 0x0000 },
++	{ 0x0062, 0x0530 }, { 0x0064, 0x0500 }, { 0x0066, 0x0530 }, { 0x0068, 0x0500 },
++	{ 0x0122, 0x0300 }, { 0x015a, 0xff08 }, { 0x0804, 0x0200 }, { 0x005c, 0x0102 },
++	{ 0x0a1a, 0x0800 }, { 0x004e, 0x0100 },
++};
++
++static const struct cam_reg hi556_preview_regs[] = {
++	{ 0x0b0a, 0x8259 }, { 0x0f30, 0x6e25 }, { 0x0f32, 0x7167 }, { 0x004a, 0x0100 },
++	{ 0x004c, 0x0000 }, { 0x004e, 0x0100 }, { 0x000c, 0x0122 }, { 0x0008, 0x0b00 },
++	{ 0x005a, 0x0404 }, { 0x0012, 0x000c }, { 0x0018, 0x0a33 }, { 0x0022, 0x0008 },
++	{ 0x0028, 0x0017 }, { 0x0024, 0x0022 }, { 0x002a, 0x002b }, { 0x0026, 0x0030 },
++	{ 0x002c, 0x07c7 }, { 0x002e, 0x3311 }, { 0x0030, 0x3311 }, { 0x0032, 0x3311 },
++	{ 0x0006, 0x0801 }, { 0x0a22, 0x0000 }, { 0x0a12, 0x0510 }, { 0x0a14, 0x03cc },
++	{ 0x003e, 0x0000 }, { 0x0074, 0x07ff }, { 0x0070, 0x0411 }, { 0x0804, 0x0200 },
++	{ 0x0a04, 0x016a }, { 0x090e, 0x0010 }, { 0x090c, 0x09c0 }, { 0x0902, 0x4319 },
++	{ 0x0914, 0xc106 }, { 0x0916, 0x040e }, { 0x0918, 0x0304 }, { 0x091a, 0x0709 },
++	{ 0x091c, 0x0e06 }, { 0x091e, 0x0300 },
++};
++
++static const struct cam_reg hi556_capture_regs[] = {
++	{ 0x0b0a, 0x8252 }, { 0x0f30, 0x6e25 }, { 0x0f32, 0x7067 }, { 0x004a, 0x0100 },
++	{ 0x004c, 0x0000 }, { 0x004e, 0x0100 }, { 0x000c, 0x0022 }, { 0x0008, 0x0b00 },
++	{ 0x005a, 0x0202 }, { 0x0012, 0x000e }, { 0x0018, 0x0a31 }, { 0x0022, 0x0008 },
++	{ 0x0028, 0x0017 }, { 0x0024, 0x0028 }, { 0x002a, 0x002d }, { 0x0026, 0x0030 },
++	{ 0x002c, 0x07c7 }, { 0x002e, 0x1111 }, { 0x0030, 0x1111 }, { 0x0032, 0x1111 },
++	{ 0x0006, 0x0801 }, { 0x0a22, 0x0000 }, { 0x0a12, 0x0a20 }, { 0x0a14, 0x0798 },
++	{ 0x003e, 0x0000 }, { 0x0074, 0x07ff }, { 0x0070, 0x0411 }, { 0x0804, 0x0200 },
++	{ 0x0a04, 0x014a }, { 0x090c, 0x0fdc }, { 0x090e, 0x002d }, { 0x0902, 0x4319 },
++	{ 0x0914, 0xc10a }, { 0x0916, 0x071f }, { 0x0918, 0x0408 }, { 0x091a, 0x0c0d },
++	{ 0x091c, 0x0f09 }, { 0x091e, 0x0a00 },
++};
++
++
++struct mt6765_cam_mode {
++	const char *name;
++	const struct cam_reg *table;
++	unsigned int num_regs;
++	u32 width;
++	u32 height;
++};
++
++static const struct mt6765_cam_mode cam_modes[] = {
++	{
++		.name = "preview",
++		.table = hi556_preview_regs,
++		.num_regs = ARRAY_SIZE(hi556_preview_regs),
++		.width = 1296,
++		.height = 972,
++	}, {
++		.name = "full",
++		.table = hi556_capture_regs,
++		.num_regs = ARRAY_SIZE(hi556_capture_regs),
++		.width = 2592,
++		.height = 1944,
++	},
++};
++
++enum {
++	CLK_MCLK = 0,
++	CLK_MCLK_SRC,
++	CLK_SENINF_SEL,
++	CLK_SENINF_SRC,
++	CLK_CAMTM_SEL,
++	CLK_CAM,
++	CLK_CAMTG,
++	CLK_SENINF,
++	CLK_CAMSV0,
++	CLK_CAMSV1,
++	CLK_CAMSV2,
++	CLK_LARB3,
++	CLK_MM_SMI_CAM,
++	CLK_APMIPI0,
++	CLK_APMIPI1,
++	CLK_APMIPID0,
++	CLK_I2C,
++	CLK_I2C_DMA,
++	CLK_NUM,
++};
++
++static const char * const cam_clk_names[CLK_NUM] = {
++	"mclk", "mclk_src", "seninf_sel", "seninf_src", "camtm_sel",
++	"cam", "camtg", "seninf", "camsv0", "camsv1", "camsv2",
++	"larb3", "mm_smi_cam", "apmipi0", "apmipi1", "apmipid0",
++	"i2c", "i2c_dma",
++};
++
++struct mt6765_cam {
++	struct device *dev;
++	void __iomem *seninf;
++	void __iomem *camsv;
++	void __iomem *mipi;
++	void __iomem *i2c;
++	void __iomem *larb3;
++	struct clk_bulk_data clks[CLK_NUM];
++	struct regulator_bulk_data supplies[3];
++	struct gpio_desc *reset;
++	struct mutex lock;
++	struct completion i2c_done;
++	int i2c_irq;
++	u16 i2c_status;
++
++	void *buf;
++	dma_addr_t dma_addr;
++	size_t buf_size;
++
++	u16 sensor_addr;
++	u16 chip_id;
++	bool clks_on;
++	bool mclk_on;
++	bool regs_on;
++	bool test_pattern;
++	bool have_frame;
++	int mode_idx;
++	u32 width, height, bpl, frame_size;
++	u32 last_status, last_frames;
++	u32 captures, failures;
++
++	struct bin_attribute frame_attr;
++	struct attribute_group group;
++	struct attribute *attrs[6];
++	const struct bin_attribute *bin_attrs[2];
++};
++
++static inline u32 cam_rd(void __iomem *base, u32 off)
++{
++	return readl(base + off);
++}
++
++static inline void cam_wr(void __iomem *base, u32 off, u32 val)
++{
++	writel(val, base + off);
++}
++
++static inline u16 cam_i2c_ch_rd(struct mt6765_cam *c, u32 off)
++{
++	return readw(c->i2c + MTK_I2C_CH_OFF + off);
++}
++
++static inline void cam_i2c_ch_wr(struct mt6765_cam *c, u32 off, u16 val)
++{
++	writew(val, c->i2c + MTK_I2C_CH_OFF + off);
++}
++
++static inline void cam_i2c_shadow_wr(struct mt6765_cam *c, u32 off, u16 val)
++{
++	writew(val, c->i2c + off);
++}
++
++static irqreturn_t cam_i2c_irq(int irq, void *dev_id)
++{
++	struct mt6765_cam *c = dev_id;
++
++	cam_i2c_ch_wr(c, MTK_I2C_INTR_MASK, (u16)~MTK_I2C_INTR_ALL);
++	c->i2c_status = cam_i2c_ch_rd(c, MTK_I2C_INTR_STAT);
++	cam_i2c_ch_wr(c, MTK_I2C_INTR_STAT, MTK_I2C_INTR_ALL);
++	complete(&c->i2c_done);
++	return IRQ_HANDLED;
++}
++
++static void cam_i2c_hw_init(struct mt6765_cam *c)
++{
++	/* Shadow/global registers (channel offset 0) */
++	cam_i2c_shadow_wr(c, MTK_I2C_INTR_MASK, 0);
++	cam_i2c_shadow_wr(c, MTK_I2C_INTR_STAT,
++			  readw(c->i2c + MTK_I2C_INTR_STAT));
++	cam_i2c_shadow_wr(c, MTK_I2C_SOFTRESET, 1);
++	cam_i2c_shadow_wr(c, MTK_I2C_IO_CONFIG, 0x0003);
++	cam_i2c_shadow_wr(c, MTK_I2C_TIMING, 0x0405);
++	cam_i2c_shadow_wr(c, MTK_I2C_LTIMING, 0x0023);
++	cam_i2c_shadow_wr(c, MTK_I2C_HS, 0x0000);
++}
++
++static int cam_i2c_xfer(struct mt6765_cam *c, u16 addr,
++			const u8 *wbuf, int wlen, u8 *rbuf, int rlen)
++{
++	unsigned long timeout;
++	u16 control = MTK_I2C_CONTROL_ACKERR_DET_EN |
++		      MTK_I2C_CONTROL_CLK_EXT_EN;
++	u16 status;
++	int i;
++
++	if (rlen) {
++		control |= MTK_I2C_CONTROL_DIR_CHANGE | MTK_I2C_CONTROL_RS;
++		if (!wlen)
++			return -EINVAL;
++	}
++
++	cam_i2c_ch_wr(c, MTK_I2C_DEBUGCTRL, 0x0028);
++	cam_i2c_ch_wr(c, MTK_I2C_CLOCK_DIV, 0x0404);
++	cam_i2c_ch_wr(c, MTK_I2C_EXT_CONF, 0x1801);
++	cam_i2c_ch_wr(c, MTK_I2C_CONTROL, control);
++	cam_i2c_ch_wr(c, MTK_I2C_DELAY_LEN, 0x000a);
++	cam_i2c_ch_wr(c, MTK_I2C_IO_CONFIG, 0x0003);
++	cam_i2c_ch_wr(c, MTK_I2C_TIMING, 0x0405);
++	cam_i2c_ch_wr(c, MTK_I2C_LTIMING, 0x0023);
++	cam_i2c_ch_wr(c, MTK_I2C_HS, 0x0000);
++	cam_i2c_ch_wr(c, MTK_I2C_SLAVE_ADDR, addr << 1);
++	cam_i2c_ch_wr(c, MTK_I2C_INTR_STAT, MTK_I2C_INTR_ALL);
++	cam_i2c_ch_wr(c, MTK_I2C_FIFO_ADDR_CLR, 0x0005);
++	cam_i2c_ch_wr(c, MTK_I2C_INTR_MASK, MTK_I2C_INTR_ARB_LOST |
++		      MTK_I2C_INTR_COMP);
++
++	if (rlen) {
++		cam_i2c_ch_wr(c, MTK_I2C_TRANSFER_LEN, wlen);
++		cam_i2c_ch_wr(c, MTK_I2C_TRANSFER_LEN_AUX, rlen);
++		cam_i2c_ch_wr(c, MTK_I2C_TRANSAC_LEN, 2);
++	} else {
++		cam_i2c_ch_wr(c, MTK_I2C_TRANSFER_LEN, wlen);
++		cam_i2c_ch_wr(c, MTK_I2C_TRANSAC_LEN, 1);
++	}
++
++	for (i = 0; i < wlen; i++)
++		cam_i2c_ch_wr(c, MTK_I2C_DATA_PORT, wbuf[i]);
++
++	cam_i2c_ch_wr(c, MTK_I2C_MCU_INTR, 1);
++
++	c->i2c_status = 0;
++	reinit_completion(&c->i2c_done);
++	wmb();
++	cam_i2c_ch_wr(c, MTK_I2C_START, 1);
++
++	timeout = wait_for_completion_timeout(&c->i2c_done,
++					      msecs_to_jiffies(50));
++	if (!timeout) {
++		cam_i2c_ch_wr(c, MTK_I2C_INTR_MASK, 0);
++		dev_err(c->dev, "i2c timeout addr=%#x wlen=%d rlen=%d status=%#x\n",
++			addr, wlen, rlen, cam_i2c_ch_rd(c, MTK_I2C_INTR_STAT));
++		return -ETIMEDOUT;
++	}
++
++	status = c->i2c_status;
++	if ((status & MTK_I2C_ERR_BITS) || !(status & MTK_I2C_INTR_COMP)) {
++		dev_err(c->dev,
++			"i2c error addr=%#x wlen=%d rlen=%d status=%#x\n",
++			addr, wlen, rlen, status);
++		return -EIO;
++	}
++
++	for (i = 0; i < rlen; i++)
++		rbuf[i] = cam_i2c_ch_rd(c, MTK_I2C_DATA_PORT);
++	return 0;
++}
++
++static int cam_i2c_write(struct mt6765_cam *c, u16 reg, u16 val)
++{
++	u8 buf[4];
++
++	put_unaligned_be16(reg, buf);
++	put_unaligned_be16(val, buf + 2);
++	return cam_i2c_xfer(c, c->sensor_addr, buf, sizeof(buf), NULL, 0);
++}
++
++static int cam_i2c_read8(struct mt6765_cam *c, u16 reg, u8 *val)
++{
++	u8 addr_buf[2];
++
++	put_unaligned_be16(reg, addr_buf);
++	return cam_i2c_xfer(c, c->sensor_addr, addr_buf, sizeof(addr_buf),
++			    val, 1);
++}
++
++static int cam_sensor_read_id(struct mt6765_cam *c, u16 *id)
++{
++	u8 hi = 0, lo = 0;
++	int ret;
++
++	ret = cam_i2c_read8(c, 0x0f16, &hi);
++	if (ret)
++		return ret;
++	ret = cam_i2c_read8(c, 0x0f17, &lo);
++	if (ret)
++		return ret;
++	*id = (hi << 8) | lo;
++	return 0;
++}
++
++
++static int cam_sensor_write_table(struct mt6765_cam *c,
++				  const struct cam_reg *regs, size_t num)
++{
++	size_t i;
++	int ret;
++
++	for (i = 0; i < num; i++) {
++		ret = cam_i2c_write(c, regs[i].addr, regs[i].val);
++		if (ret) {
++			dev_err(c->dev, "sensor write %#x=%#x failed: %d\n",
++				regs[i].addr, regs[i].val, ret);
++			return ret;
++		}
++	}
++	return 0;
++}
++
++static int cam_sensor_detect(struct mt6765_cam *c)
++{
++	static const u16 addrs[] = { 0x28, 0x20, 0x3f };
++	unsigned int i;
++	u16 id = 0;
++	int ret;
++
++	if (c->sensor_addr) {
++		ret = cam_sensor_read_id(c, &id);
++		if (!ret && id == SENSOR_I2C_EXPECT_ID) {
++			c->chip_id = id;
++			return 0;
++		}
++		c->sensor_addr = 0;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(addrs); i++) {
++		c->sensor_addr = addrs[i];
++		ret = cam_sensor_read_id(c, &id);
++		dev_dbg(c->dev, "sensor probe addr %#x -> ret %d id %#x\n",
++			addrs[i], ret, id);
++		if (!ret && id == SENSOR_I2C_EXPECT_ID) {
++			c->chip_id = id;
++			dev_info(c->dev, "Hi-556 sensor at i2c addr %#x, id %#x\n",
++				 c->sensor_addr, id);
++			return 0;
++		}
++	}
++	c->sensor_addr = 0;
++	dev_err(c->dev, "no Hi-556 sensor found on I2C bus\n");
++	return -ENODEV;
++}
++
++/* MIPI CSI-2 D-PHY analog settings for the 2-lane CSI2 port (from stock) */
++static const struct cam_reg csi2a_phy_regs[] = {
++	{ 0x00, 0x00001a4e }, { 0x04, 0x00084444 },
++	{ 0x08, 0x0f0f0f0f }, { 0x0c, 0x00000d0d },
++	{ 0x10, 0x00808080 }, { 0x18, 0x88518851 },
++	{ 0x1c, 0x00008851 }, { 0x24, 0x40000000 },
++	{ 0x48, 0x00000038 },
++	{ 0xa4, 0x0000002a }, { 0xa8, 0x00000007 },
++};
++
++static const struct cam_reg csi2b_phy_regs[] = {
++	{ 0x00, 0x0000124e }, { 0x04, 0x00084444 },
++	{ 0x08, 0x0e0e0d0d }, { 0x0c, 0x00001818 },
++	{ 0x10, 0x00808080 }, { 0x18, 0x88518851 },
++	{ 0x1c, 0x00008851 }, { 0x24, 0x40000000 },
++	{ 0x48, 0x00000238 },
++	{ 0xa4, 0x0000002a }, { 0xa8, 0x00000007 },
++};
++
++static void cam_phy_cfg(struct mt6765_cam *c)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(csi2a_phy_regs); i++)
++		cam_wr(c->mipi, MIPI_RX_CSI2A_OFF + csi2a_phy_regs[i].addr,
++		       csi2a_phy_regs[i].val);
++	for (i = 0; i < ARRAY_SIZE(csi2b_phy_regs); i++)
++		cam_wr(c->mipi, MIPI_RX_CSI2B_OFF + csi2b_phy_regs[i].addr,
++		       csi2b_phy_regs[i].val);
++}
++
++static void cam_mipi_gates(struct mt6765_cam *c, bool enable)
++{
++	unsigned int bank;
++
++	for (bank = 0; bank < 6; bank++) {
++		u32 off = bank * 0x1000 + MIPI_RX_CSI_EN;
++		u32 val = cam_rd(c->mipi, off);
++
++		if (enable)
++			val |= BIT(1);
++		else
++			val &= ~BIT(1);
++		cam_wr(c->mipi, off, val);
++	}
++}
++
++static int cam_clks_enable(struct mt6765_cam *c)
++{
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < CLK_NUM; i++) {
++		if (i == CLK_MCLK || i == CLK_MCLK_SRC)
++			continue;
++		ret = clk_prepare_enable(c->clks[i].clk);
++		if (ret) {
++			dev_err(c->dev, "failed to enable clock %s: %d\n",
++				cam_clk_names[i], ret);
++			goto err;
++		}
++		c->clks_on = true;
++	}
++	return 0;
++err:
++	while (i--) {
++		if (i == CLK_MCLK || i == CLK_MCLK_SRC)
++			continue;
++		clk_disable_unprepare(c->clks[i].clk);
++	}
++	return ret;
++}
++
++static void cam_clks_disable(struct mt6765_cam *c)
++{
++	unsigned int i;
++
++	if (c->mclk_on) {
++		clk_disable_unprepare(c->clks[CLK_MCLK].clk);
++		clk_disable_unprepare(c->clks[CLK_MCLK_SRC].clk);
++		c->mclk_on = false;
++	}
++	for (i = CLK_NUM; i > 0; i--) {
++		unsigned int idx = i - 1;
++
++		if (idx == CLK_MCLK || idx == CLK_MCLK_SRC)
++			continue;
++		clk_disable_unprepare(c->clks[idx].clk);
++	}
++	c->clks_on = false;
++}
++
++static const u32 camsv_larb3_ostdl[21] = {
++	0x16, 0x14, 0x02, 0x02, 0x02, 0x02, 0x04,
++	0x02, 0x02, 0x02, 0x02, 0x02, 0x04, 0x04, 0x04,
++	0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
++};
++
++static void cam_larb3_init(struct mt6765_cam *c)
++{
++	unsigned int i;
++
++	/* SMI LARB3 configuration from the MT6765 vendor SMI tables. */
++	writel(0x00370223, c->larb3 + 0x24);
++	writel(0x1, c->larb3 + 0x40);
++	for (i = 0; i < ARRAY_SIZE(camsv_larb3_ostdl); i++)
++		writel(camsv_larb3_ostdl[i], c->larb3 + 0x200 + i * 4);
++
++	/*
++	 * This driver uses physical DMA addresses and does not program the
++	 * MT6765 M4U/IOMMU, so disable translation on every LARB3 port.
++	 */
++	for (i = 0; i < ARRAY_SIZE(camsv_larb3_ostdl); i++)
++		writel(readl(c->larb3 + 0x380 + i * 4) & ~BIT(0),
++		       c->larb3 + 0x380 + i * 4);
++}
++
++static int cam_power_on(struct mt6765_cam *c)
++{
++	int ret;
++
++	ret = pm_runtime_resume_and_get(c->dev);
++	if (ret < 0)
++		return dev_err_probe(c->dev, ret, "pm_runtime resume failed\n");
++
++	ret = cam_clks_enable(c);
++	if (ret)
++		goto err_pm;
++
++	cam_mipi_gates(c, true);
++	cam_phy_cfg(c);
++	cam_i2c_hw_init(c);
++	cam_larb3_init(c);
++
++	gpiod_set_value_cansleep(c->reset, 0); /* assert reset */
++	usleep_range(1000, 1100);
++
++	regulator_set_voltage(c->supplies[0].consumer, 1800000, 1800000);
++	regulator_set_voltage(c->supplies[1].consumer, 1200000, 1200000);
++	regulator_set_voltage(c->supplies[2].consumer, 2800000, 2800000);
++	ret = regulator_enable(c->supplies[0].consumer);
++	if (ret)
++		goto err_clks;
++	usleep_range(1000, 1100);
++	ret = regulator_enable(c->supplies[1].consumer);
++	if (ret)
++		goto err_dovdd;
++	usleep_range(1000, 1100);
++	ret = regulator_enable(c->supplies[2].consumer);
++	if (ret)
++		goto err_dvdd;
++	c->regs_on = true;
++	usleep_range(1000, 1100);
++
++	gpiod_set_value_cansleep(c->reset, 1); /* release reset */
++	usleep_range(1000, 1100);
++
++	ret = clk_prepare_enable(c->clks[CLK_MCLK_SRC].clk);
++	if (ret)
++		goto err_regs;
++	ret = clk_prepare_enable(c->clks[CLK_MCLK].clk);
++	if (ret) {
++		clk_disable_unprepare(c->clks[CLK_MCLK_SRC].clk);
++		goto err_regs;
++	}
++	c->mclk_on = true;
++	usleep_range(1000, 1100);
++
++	return 0;
++
++err_regs:
++	gpiod_set_value_cansleep(c->reset, 0);
++	regulator_disable(c->supplies[2].consumer);
++err_dvdd:
++	regulator_disable(c->supplies[1].consumer);
++err_dovdd:
++	regulator_disable(c->supplies[0].consumer);
++err_clks:
++	cam_mipi_gates(c, false);
++	cam_clks_disable(c);
++err_pm:
++	pm_runtime_put_sync(c->dev);
++	return ret;
++}
++
++static void cam_power_off(struct mt6765_cam *c)
++{
++	if (!c->clks_on && !c->regs_on)
++		return;
++
++	gpiod_set_value_cansleep(c->reset, 0); /* assert reset */
++	if (c->regs_on) {
++		regulator_disable(c->supplies[2].consumer);
++		regulator_disable(c->supplies[1].consumer);
++		regulator_disable(c->supplies[0].consumer);
++		c->regs_on = false;
++	}
++	cam_mipi_gates(c, false);
++	cam_clks_disable(c);
++	pm_runtime_put_sync(c->dev);
++}
++
++static int cam_sensor_program(struct mt6765_cam *c,
++			      const struct mt6765_cam_mode *mode)
++{
++	int ret;
++
++	ret = cam_sensor_detect(c);
++	if (ret)
++		return ret;
++
++	ret = cam_sensor_write_table(c, hi556_init_regs,
++				     ARRAY_SIZE(hi556_init_regs));
++	if (ret)
++		return ret;
++	ret = cam_sensor_write_table(c, mode->table, mode->num_regs);
++	if (ret)
++		return ret;
++	if (c->test_pattern) {
++		ret = cam_i2c_write(c, 0x0a04, 0x0143);
++		if (!ret)
++			ret = cam_i2c_write(c, 0x0200, 0x0002);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static int cam_sensor_stream(struct mt6765_cam *c, bool on)
++{
++	int ret;
++
++	if (!c->sensor_addr)
++		return 0;
++	ret = cam_i2c_write(c, SENSOR_I2C_REG_MODE, on ? 0x0100 : 0x0000);
++	if (!ret && !on)
++		usleep_range(2000, 2100);
++	return ret;
++}
++
++static void cam_camsv_start(struct mt6765_cam *c)
++{
++	u32 tmp;
++	int ret;
++
++	cam_wr(c->camsv, CAMSV_TG_SEN_MODE, CAMSV_TG_SEN_MODE_DBL_BUS_EN);
++	cam_wr(c->camsv, CAMSV_TG_SEN_GRAB_PXL, c->width << 16);
++	cam_wr(c->camsv, CAMSV_TG_SEN_GRAB_LIN, c->height << 16);
++	cam_wr(c->camsv, CAMSV_TG_PATH_CFG, 0x1000);
++
++	cam_wr(c->camsv, CAMSV_SW_CTL, CAMSV_SW_CTL_SW_RST);
++	cam_wr(c->camsv, CAMSV_SW_CTL, 0);
++	cam_wr(c->camsv, CAMSV_SW_CTL, CAMSV_SW_CTL_IMGO_RST_TRIG);
++	ret = readl_poll_timeout(c->camsv + CAMSV_SW_CTL, tmp,
++				 tmp == (CAMSV_SW_CTL_IMGO_RST_TRIG |
++					 CAMSV_SW_CTL_IMGO_RST_ST),
++				 10, 200);
++	if (ret)
++		dev_dbg(c->dev, "CAMSV reset poll: %#x (ret %d)\n", tmp, ret);
++	cam_wr(c->camsv, CAMSV_SW_CTL, 0);
++
++	cam_wr(c->camsv, CAMSV_CLK_EN,
++		CAMSV_CLK_EN_TG_DP | CAMSV_CLK_EN_PAK_DP |
++		CAMSV_CLK_EN_DMA_DP);
++
++	cam_wr(c->camsv, CAMSV_INT_STATUS, 0xffffffff);
++	cam_wr(c->camsv, CAMSV_INT_EN, 0x80000400);
++	cam_wr(c->camsv, CAMSV_MODULE_EN,
++		CAMSV_MODULE_EN_DB_EN | CAMSV_MODULE_EN_TG_EN |
++		CAMSV_MODULE_EN_PAK_EN | CAMSV_MODULE_EN_IMGO_EN);
++	cam_wr(c->camsv, CAMSV_FMT_SEL, CAMSV_FMT_SEL_RAW10);
++	cam_wr(c->camsv, CAMSV_PAK, CAMSV_PAK_RAW10_2PIX_16BIT);
++
++	cam_wr(c->camsv, CAMSV_IMGO_BASE_ADDR, lower_32_bits(c->dma_addr));
++	cam_wr(c->camsv, CAMSV_IMGO_OFST_ADDR, 0);
++	cam_wr(c->camsv, CAMSV_IMGO_XSIZE, c->bpl - 1);
++	cam_wr(c->camsv, CAMSV_IMGO_YSIZE, c->height - 1);
++	cam_wr(c->camsv, CAMSV_IMGO_STRIDE,
++		CAMSV_IMGO_STRIDE_BUS32_EN | c->bpl);
++	cam_wr(c->camsv, CAMSV_IMGO_CON, CAMSV_IMGO_CON_VAL);
++	cam_wr(c->camsv, 0x0e00, 0);
++
++	cam_wr(c->camsv, CAMSV_TG_SEN_MODE,
++		cam_rd(c->camsv, CAMSV_TG_SEN_MODE) |
++		CAMSV_TG_SEN_MODE_CMOS_EN);
++	cam_wr(c->camsv, CAMSV_TG_VF_CON,
++		cam_rd(c->camsv, CAMSV_TG_VF_CON) |
++		CAMSV_TG_VF_CON_VFDATA_EN);
++
++	/* MT6765 CAMSV frame-buffer-counter queue setup */
++	cam_wr(c->camsv, CAMSV_FBC_IMGO_CTL1, CAMSV_FBC_IMGO_CTL1_INIT);
++	cam_wr(c->camsv, CAMSV_FBC_IMGO_ENQ_ADDR, lower_32_bits(c->dma_addr));
++	cam_wr(c->camsv, CAMSV_IMGO_FBC, 0x1);
++}
++
++static void cam_camsv_stop(struct mt6765_cam *c)
++{
++	u32 v;
++
++	v = cam_rd(c->camsv, CAMSV_TG_SEN_MODE);
++	cam_wr(c->camsv, CAMSV_TG_SEN_MODE, v & ~CAMSV_TG_SEN_MODE_CMOS_EN);
++	v = cam_rd(c->camsv, CAMSV_TG_VF_CON);
++	cam_wr(c->camsv, CAMSV_TG_VF_CON, v & ~CAMSV_TG_VF_CON_VFDATA_EN);
++	v = cam_rd(c->camsv, CAMSV_MODULE_EN);
++	cam_wr(c->camsv, CAMSV_MODULE_EN, v & ~CAMSV_MODULE_EN_IMGO_EN);
++	cam_wr(c->camsv, CAMSV_SW_CTL, CAMSV_SW_CTL_SW_RST);
++	cam_wr(c->camsv, CAMSV_SW_CTL, 0);
++	cam_wr(c->camsv, CAMSV_CLK_EN, 0);
++}
++
++static void cam_seninf_start(struct mt6765_cam *c)
++{
++	void __iomem *in = c->seninf + FRONT_SENINF_INPUT_OFF;
++	void __iomem *mux = c->seninf + FRONT_SENINF_MUX_OFF;
++	u32 v;
++
++	cam_wr(c->seninf, SENINF_TOP_CTRL, 0x80000000);
++	cam_wr(c->seninf, SENINF_TOP_PHY_CTL_CSI2, 0x80000200);
++
++	/* Route mux 0 from SENINF_5 (input id 4), and all CAM mux outputs
++	 * from mux 0; CAMSV0 sits on CAM mux output 2.
++	 */
++	v = cam_rd(c->seninf, SENINF_TOP_MUX_CTRL);
++	v &= ~GENMASK(3, 0);
++	v |= FRONT_SENINF_INPUT_ID;
++	cam_wr(c->seninf, SENINF_TOP_MUX_CTRL, v);
++	cam_wr(c->seninf, SENINF_TOP_CAM_MUX_CTRL, 0);
++
++	cam_wr(in, SENINF_TG1_TM_STP, 0x67);
++	cam_wr(in, SENINF_TG1_PH_CNT, 0);
++	cam_wr(in, SENINF_TG1_SEN_CK, 0x00010001);
++	cam_wr(in, SENINF_CTRL, SENINF_CTRL_EN);
++	cam_wr(in, SENINF_CTRL_EXT, SENINF_CTRL_EXT_CSI2_IP_EN);
++	cam_wr(in, SENINF_MIPI_RX_CON24, 0xc9000000);
++	cam_wr(in, SENINF_CSI2_LNRD_TIMING, 0x1500);
++	cam_wr(in, SENINF_CSI2_DPCM, 0);
++	cam_wr(in, 0x0a10, 0xfdffffff);
++	cam_wr(in, 0x0a14, 0x00009044);
++	cam_wr(in, 0x0a28, 0x00000010);
++	cam_wr(in, 0x0a2c, 0x01011010);
++	cam_wr(in, 0x0b10, 0x0000001e);
++
++	v = cam_rd(in, SENINF_CSI2_CTL);
++	v &= ~(GENMASK(3, 2) | BIT(27) | BIT(7));
++	v |= SENINF_CSI2_CTL_LANES_EN | SENINF_CSI2_CTL_ED_SEL |
++	     SENINF_CSI2_CTL_HS_TRAIL_EN;
++	cam_wr(in, SENINF_CSI2_CTL, v);
++
++	v = cam_rd(in, SENINF_CSI2_RESYNC_MERGE_CTL);
++	v &= ~(BIT(10) | BIT(11) | GENMASK(2, 0));
++	v |= 0x3;
++	cam_wr(in, SENINF_CSI2_RESYNC_MERGE_CTL, v);
++	cam_wr(in, SENINF_CSI2_MODE, 0);
++	cam_wr(in, SENINF_CSI2_DPHY_SYNC, 0x001dff00);
++	cam_wr(in, SENINF_CSI2_HS_TRAIL, 0x1b);
++	cam_wr(in, SENINF_CSI2_DGB_SEL, 0x8000001a);
++	cam_wr(in, SENINF_CSI2_SPARE0, 0xfffffffe);
++
++	/* Reset CSI2 to commit the configuration */
++	v = cam_rd(in, SENINF_CTRL);
++	cam_wr(in, SENINF_CTRL, v | SENINF_CTRL_CSI2_SW_RST);
++	udelay(1);
++	cam_wr(in, SENINF_CTRL, v & ~SENINF_CTRL_CSI2_SW_RST);
++
++	cam_wr(mux, SENINF_MUX_CTRL, 0xa6df8180);
++	cam_wr(mux, SENINF_MUX_CTRL_EXT, 0x101);
++	cam_wr(mux, SENINF_MUX_SPARE, 0x000e2000);
++	cam_wr(mux, SENINF_MUX_INTEN, 0x8000007f);
++}
++
++static void cam_seninf_stop(struct mt6765_cam *c)
++{
++	void __iomem *in = c->seninf + FRONT_SENINF_INPUT_OFF;
++	void __iomem *mux = c->seninf + FRONT_SENINF_MUX_OFF;
++	u32 v;
++
++	v = cam_rd(in, SENINF_CSI2_CTL);
++	v &= ~GENMASK(4, 0);
++	cam_wr(in, SENINF_CSI2_CTL, v);
++	cam_wr(mux, SENINF_MUX_CTRL, 0x06df0080);
++}
++
++static int cam_do_capture(struct mt6765_cam *c)
++{
++	const struct mt6765_cam_mode *mode = &cam_modes[c->mode_idx];
++	unsigned long timeout;
++	u32 status = 0, seen = 0, frames = 0;
++	bool got = false;
++	int ret;
++
++	c->width = mode->width;
++	c->height = mode->height;
++	c->bpl = c->width * 2;
++	c->frame_size = c->bpl * c->height;
++	if (c->frame_size > c->buf_size)
++		return -EINVAL;
++
++	memset(c->buf, 0xAA, c->frame_size);
++	c->have_frame = false;
++
++	ret = cam_power_on(c);
++	if (ret)
++		return ret;
++
++	ret = cam_sensor_program(c, mode);
++	if (ret)
++		goto err_power;
++
++	cam_camsv_start(c);
++	cam_seninf_start(c);
++
++	ret = cam_sensor_stream(c, true);
++	if (ret)
++		goto err_stop;
++
++	timeout = jiffies + msecs_to_jiffies(2000);
++	while (time_before(jiffies, timeout)) {
++		status = cam_rd(c->camsv, CAMSV_INT_STATUS);
++		seen |= status;
++		if (status & CAMSV_IRQ_ERR)
++			dev_warn(c->dev, "CAMSV error status %#x\n", status);
++		if (seen & CAMSV_IRQ_PASS1_DON) {
++			got = true;
++			break;
++		}
++		usleep_range(2000, 2100);
++	}
++	status = seen;
++	frames = cam_rd(c->camsv, CAMSV_TG_FRM_CNT_ST);
++	c->last_status = status;
++	c->last_frames = frames;
++
++err_stop:
++	cam_sensor_stream(c, false);
++	cam_seninf_stop(c);
++	cam_camsv_stop(c);
++	usleep_range(1000, 1100);
++err_power:
++	cam_power_off(c);
++
++	if (ret)
++		return ret;
++
++	c->captures++;
++	if (!got) {
++		dev_err(c->dev,
++			"capture timeout: CAMSV INT_STATUS=%#x TG_FRM_CNT=%#x\n",
++			status, frames);
++		c->failures++;
++		return -ETIMEDOUT;
++	}
++
++	c->have_frame = true;
++	c->frame_attr.size = c->frame_size;
++	dev_dbg(c->dev,
++		"captured %ux%u RAW10-16 (%u bytes), status=%#x frames=%#x\n",
++		c->width, c->height, c->frame_size, status, frames);
++	return 0;
++}
++
++/* --------------------------------------------------------------------------
++ * Sysfs bring-up interface
++ */
++
++static ssize_t capture_store(struct device *dev, struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	struct mt6765_cam *c = dev_get_drvdata(dev);
++	int ret;
++
++	mutex_lock(&c->lock);
++	ret = cam_do_capture(c);
++	mutex_unlock(&c->lock);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(capture);
++
++static ssize_t mode_show(struct device *dev, struct device_attribute *attr,
++			 char *buf)
++{
++	struct mt6765_cam *c = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s\n", cam_modes[c->mode_idx].name);
++}
++
++static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t count)
++{
++	struct mt6765_cam *c = dev_get_drvdata(dev);
++	unsigned int i;
++
++	mutex_lock(&c->lock);
++	for (i = 0; i < ARRAY_SIZE(cam_modes); i++) {
++		if (sysfs_streq(buf, cam_modes[i].name) ||
++		    (!i && sysfs_streq(buf, "0")) ||
++		    (i == 1 && sysfs_streq(buf, "1"))) {
++			c->mode_idx = i;
++			c->have_frame = false;
++			c->frame_attr.size = 0;
++			mutex_unlock(&c->lock);
++			return count;
++		}
++	}
++	mutex_unlock(&c->lock);
++	return -EINVAL;
++}
++static DEVICE_ATTR_RW(mode);
++
++static ssize_t test_pattern_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct mt6765_cam *c = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", c->test_pattern);
++}
++
++static ssize_t test_pattern_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct mt6765_cam *c = dev_get_drvdata(dev);
++	bool val;
++	int ret;
++
++	ret = kstrtobool(buf, &val);
++	if (ret)
++		return ret;
++	mutex_lock(&c->lock);
++	c->test_pattern = val;
++	mutex_unlock(&c->lock);
++	return count;
++}
++static DEVICE_ATTR_RW(test_pattern);
++
++static ssize_t frame_read(struct file *filp, struct kobject *kobj,
++			  const struct bin_attribute *attr, char *buf,
++			  loff_t off, size_t count)
++{
++	const struct mt6765_cam *c =
++		container_of(attr, struct mt6765_cam, frame_attr);
++
++	if (!c->have_frame || off < 0 || off >= c->frame_size)
++		return 0;
++	if (count > c->frame_size - off)
++		count = c->frame_size - off;
++	memcpy(buf, (const char *)c->buf + off, count);
++	return count;
++}
++
++static ssize_t regs_show(struct device *dev, struct device_attribute *attr,
++			 char *buf)
++{
++	struct mt6765_cam *c = dev_get_drvdata(dev);
++	void __iomem *in = c->seninf + FRONT_SENINF_INPUT_OFF;
++	void __iomem *mux = c->seninf + FRONT_SENINF_MUX_OFF;
++	int len = 0;
++
++	len += sysfs_emit_at(buf, len, "SENINF_TOP_CTRL=%#x TOP_MUX=%#x CAM_MUX=%#x\n",
++			  cam_rd(c->seninf, SENINF_TOP_CTRL),
++			  cam_rd(c->seninf, SENINF_TOP_MUX_CTRL),
++			  cam_rd(c->seninf, SENINF_TOP_CAM_MUX_CTRL));
++	len += sysfs_emit_at(buf, len,
++			  "SENINF5 CTRL=%#x EXT=%#x CSI2_CTL=%#x LNRD=%#x RXCON24=%#x\n",
++			  cam_rd(in, SENINF_CTRL), cam_rd(in, SENINF_CTRL_EXT),
++			  cam_rd(in, SENINF_CSI2_CTL),
++			  cam_rd(in, SENINF_CSI2_LNRD_TIMING),
++			  cam_rd(in, SENINF_MIPI_RX_CON24));
++	len += sysfs_emit_at(buf, len,
++			  "MUX0 CTRL=%#x EXT=%#x SPARE=%#x INTEN=%#x\n",
++			  cam_rd(mux, SENINF_MUX_CTRL),
++			  cam_rd(mux, SENINF_MUX_CTRL_EXT),
++			  cam_rd(mux, SENINF_MUX_SPARE),
++			  cam_rd(mux, SENINF_MUX_INTEN));
++	len += sysfs_emit_at(buf, len,
++			  "CAMSV MODULE_EN=%#x FMT=%#x INT_EN=%#x INT_ST=%#x SW_CTL=%#x\n",
++			  cam_rd(c->camsv, CAMSV_MODULE_EN),
++			  cam_rd(c->camsv, CAMSV_FMT_SEL),
++			  cam_rd(c->camsv, CAMSV_INT_EN),
++			  cam_rd(c->camsv, CAMSV_INT_STATUS),
++			  cam_rd(c->camsv, CAMSV_SW_CTL));
++	len += sysfs_emit_at(buf, len,
++			  "CAMSV TG_MODE=%#x VF_CON=%#x GRAB=%#x/%#x CLK_EN=%#x FBC=%#x\n",
++			  cam_rd(c->camsv, CAMSV_TG_SEN_MODE),
++			  cam_rd(c->camsv, CAMSV_TG_VF_CON),
++			  cam_rd(c->camsv, CAMSV_TG_SEN_GRAB_PXL),
++			  cam_rd(c->camsv, CAMSV_TG_SEN_GRAB_LIN),
++			  cam_rd(c->camsv, CAMSV_CLK_EN),
++			  cam_rd(c->camsv, CAMSV_IMGO_FBC));
++	len += sysfs_emit_at(buf, len,
++			  "CAMSV IMGO base=%#x xsize=%#x ysize=%#x stride=%#x frm=%#x\n",
++			  cam_rd(c->camsv, CAMSV_IMGO_BASE_ADDR),
++			  cam_rd(c->camsv, CAMSV_IMGO_XSIZE),
++			  cam_rd(c->camsv, CAMSV_IMGO_YSIZE),
++			  cam_rd(c->camsv, CAMSV_IMGO_STRIDE),
++			  cam_rd(c->camsv, CAMSV_TG_FRM_CNT_ST));
++	len += sysfs_emit_at(buf, len,
++			  "PHY csi2a=%#x csi2b=%#x gates=%#x/%#x\n",
++			  cam_rd(c->mipi, MIPI_RX_CSI2A_OFF),
++			  cam_rd(c->mipi, MIPI_RX_CSI2B_OFF),
++			  cam_rd(c->mipi, MIPI_RX_CSI2A_OFF + MIPI_RX_CSI_EN),
++			  cam_rd(c->mipi, MIPI_RX_CSI2B_OFF + MIPI_RX_CSI_EN));
++	return len;
++}
++static DEVICE_ATTR_RO(regs);
++
++static ssize_t info_show(struct device *dev, struct device_attribute *attr,
++			 char *buf)
++{
++	struct mt6765_cam *c = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf,
++		"sensor_id=%#x sensor_addr=%#x mode=%s %ux%u bpl=%u size=%zu\n"
++		"captures=%u failures=%u last_status=%#x last_frames=%#x have_frame=%d dma=%pad\n",
++		c->chip_id, c->sensor_addr, cam_modes[c->mode_idx].name,
++		c->width, c->height, c->bpl, c->buf_size,
++		c->captures, c->failures, c->last_status, c->last_frames,
++		c->have_frame, &c->dma_addr);
++}
++static DEVICE_ATTR_RO(info);
++
++static int cam_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct mt6765_cam *c;
++	struct resource *res;
++	unsigned int i;
++	int ret;
++
++	c = devm_kzalloc(dev, sizeof(*c), GFP_KERNEL);
++	if (!c)
++		return -ENOMEM;
++	c->dev = dev;
++	dev_set_drvdata(dev, c);
++	mutex_init(&c->lock);
++	c->width = cam_modes[0].width;
++	c->height = cam_modes[0].height;
++	c->mode_idx = 0;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "seninf");
++	c->seninf = devm_ioremap_resource(dev, res);
++	if (IS_ERR(c->seninf))
++		return dev_err_probe(dev, PTR_ERR(c->seninf), "seninf reg\n");
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "camsv");
++	c->camsv = devm_ioremap_resource(dev, res);
++	if (IS_ERR(c->camsv))
++		return dev_err_probe(dev, PTR_ERR(c->camsv), "camsv reg\n");
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "mipi-rx");
++	c->mipi = devm_ioremap_resource(dev, res);
++	if (IS_ERR(c->mipi))
++		return dev_err_probe(dev, PTR_ERR(c->mipi), "mipi rx reg\n");
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "i2c");
++	c->i2c = devm_ioremap_resource(dev, res);
++	if (IS_ERR(c->i2c))
++		return dev_err_probe(dev, PTR_ERR(c->i2c), "i2c reg\n");
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "larb3");
++	c->larb3 = devm_ioremap_resource(dev, res);
++	if (IS_ERR(c->larb3))
++		return dev_err_probe(dev, PTR_ERR(c->larb3), "larb3 reg\n");
++
++	init_completion(&c->i2c_done);
++	c->i2c_irq = platform_get_irq(pdev, 0);
++	if (c->i2c_irq < 0)
++		return dev_err_probe(dev, c->i2c_irq, "i2c irq\n");
++	ret = devm_request_irq(dev, c->i2c_irq, cam_i2c_irq,
++			       IRQF_NO_SUSPEND | IRQF_TRIGGER_NONE,
++			       "mt6765-camera-i2c", c);
++	if (ret)
++		return dev_err_probe(dev, ret, "i2c irq request\n");
++
++	for (i = 0; i < CLK_NUM; i++)
++		c->clks[i].id = cam_clk_names[i];
++	ret = devm_clk_bulk_get(dev, CLK_NUM, c->clks);
++	if (ret)
++		return dev_err_probe(dev, ret, "camera clocks\n");
++	ret = clk_set_parent(c->clks[CLK_MCLK].clk, c->clks[CLK_MCLK_SRC].clk);
++	if (ret)
++		return dev_err_probe(dev, ret, "set MCLK parent\n");
++	ret = clk_set_parent(c->clks[CLK_SENINF_SEL].clk,
++			     c->clks[CLK_SENINF_SRC].clk);
++	if (ret)
++		return dev_err_probe(dev, ret, "set SENINF clock parent\n");
++	ret = clk_set_parent(c->clks[CLK_CAMTM_SEL].clk,
++			     c->clks[CLK_SENINF_SRC].clk);
++	if (ret)
++		return dev_err_probe(dev, ret, "set CAMTM clock parent\n");
++	dev_dbg(dev, "camera clocks: mclk=%lu seninf=%lu\n",
++		clk_get_rate(c->clks[CLK_MCLK].clk),
++		clk_get_rate(c->clks[CLK_SENINF_SEL].clk));
++
++	c->supplies[0].supply = "dovdd";
++	c->supplies[1].supply = "dvdd";
++	c->supplies[2].supply = "avdd";
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(c->supplies),
++				      c->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "camera supplies\n");
++
++	c->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(c->reset))
++		return dev_err_probe(dev, PTR_ERR(c->reset), "reset gpio\n");
++
++	c->buf_size = max(cam_modes[0].width * cam_modes[0].height * 2,
++			  cam_modes[1].width * cam_modes[1].height * 2);
++	c->buf = dma_alloc_coherent(dev, PAGE_ALIGN(c->buf_size),
++				    &c->dma_addr, GFP_KERNEL);
++	if (!c->buf)
++		return -ENOMEM;
++	dev_dbg(dev, "frame buffer %zu bytes at %pad\n", c->buf_size,
++		&c->dma_addr);
++
++	pm_runtime_enable(dev);
++
++	/* struct bin_attribute for raw frame reads */
++	sysfs_bin_attr_init(&c->frame_attr);
++	c->frame_attr.attr.name = "frame";
++	c->frame_attr.attr.mode = 0444;
++	c->frame_attr.read = frame_read;
++	c->frame_attr.size = 0;
++	c->attrs[0] = &dev_attr_capture.attr;
++	c->attrs[1] = &dev_attr_mode.attr;
++	c->attrs[2] = &dev_attr_test_pattern.attr;
++	c->attrs[3] = &dev_attr_regs.attr;
++	c->attrs[4] = &dev_attr_info.attr;
++	c->attrs[5] = NULL;
++	c->bin_attrs[0] = &c->frame_attr;
++	c->bin_attrs[1] = NULL;
++	c->group.attrs = c->attrs;
++	c->group.bin_attrs = c->bin_attrs;
++	ret = devm_device_add_group(dev, &c->group);
++	if (ret)
++		goto err_pm;
++
++	return 0;
++
++err_dma:
++	dma_free_coherent(dev, PAGE_ALIGN(c->buf_size), c->buf, c->dma_addr);
++	return ret;
++err_pm:
++	pm_runtime_disable(dev);
++	goto err_dma;
++}
++
++static void cam_remove(struct platform_device *pdev)
++{
++	struct mt6765_cam *c = platform_get_drvdata(pdev);
++
++	pm_runtime_disable(c->dev);
++	dma_free_coherent(c->dev, PAGE_ALIGN(c->buf_size), c->buf,
++			  c->dma_addr);
++}
++
++static const struct of_device_id cam_of_match[] = {
++	{ .compatible = "mediatek,mt6765-camera" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, cam_of_match);
++
++static struct platform_driver mt6765_cam_driver = {
++	.probe = cam_probe,
++	.remove = cam_remove,
++	.driver = {
++		.name = "mt6765-camera",
++		.of_match_table = cam_of_match,
++	},
++};
++module_platform_driver(mt6765_cam_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6765 front camera bring-up driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/pmdomain/mediatek/mt6765-pm-domains.h b/drivers/pmdomain/mediatek/mt6765-pm-domains.h
+index 4ab0faf67..80a0e8760 100644
+--- a/drivers/pmdomain/mediatek/mt6765-pm-domains.h
++++ b/drivers/pmdomain/mediatek/mt6765-pm-domains.h
+@@ -7,8 +7,8 @@
+ #include <dt-bindings/power/mt6765-power.h>
+ 
+ /*
+- * MT6765 power domains.  The MM (display) domain is the one needed by the
+- * DRM pipeline; register offsets follow the SPM layout used by MT8183/MT8365.
++ * MT6765 power domains.  The MM (display) and CAM (camera) domains use the
++ * SPM layout from MT8183/MT8365; the CAM domain also gates the camera clocks.
+  */
+ static const struct scpsys_domain_data scpsys_domain_data_mt6765[] = {
+ 	[MT6765_POWER_DOMAIN_MM] = {
+@@ -20,6 +20,15 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6765[] = {
+ 		.sram_pdn_bits = GENMASK(8, 8),
+ 		.sram_pdn_ack_bits = GENMASK(12, 12),
+ 	},
++	[MT6765_POWER_DOMAIN_CAM] = {
++		.name = "cam",
++		.sta_mask = BIT(25),
++		.ctl_offs = 0x0344,
++		.pwr_sta_offs = 0x0180,
++		.pwr_sta2nd_offs = 0x0184,
++		.sram_pdn_bits = GENMASK(9, 8),
++		.sram_pdn_ack_bits = GENMASK(13, 12),
++	},
+ };
+ 
+ static const struct scpsys_soc_data mt6765_scpsys_data = {

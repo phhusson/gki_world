@@ -20,8 +20,11 @@ topckgen/infracfg/apmixedsys and pinctrl drivers are enabled; eMMC (MSDC0)
 comes up at HS200 with `/dev/mmcblk0` and the stock partition table.  I2C5
 and the BQ25601 charger register `bq256xx-charger`/`bq256xx-battery`
 (status Full/online), and the MT6357 PMIC regulators probe through the
-pwrap.  HS400 DS tuning, a real UART console, PMIC RTC/keys IRQs and clean
-battery telemetry remain.
+pwrap.  The Hynix Hi-556 front camera is brought up through the MT6765
+CSI-2/SENINF and CAMSV direct capture path (1296x972 preview and 2592x1944
+full RAW10 frames, captured unpacked in 16-bit little-endian words).  HS400
+DS tuning, a real UART console, PMIC RTC/keys IRQs and clean battery telemetry
+remain.
 
 ## Hardware inventory
 
@@ -44,6 +47,7 @@ image and the vendor kernel source:
 | Charger | I2C5 `0x6b` | TI BQ25601/BQ2560x |
 | WiFi/BT | `0x18000000`/`0x18002000` | CONNAC (MT7668-class) |
 | GPU | `0x13000000` | Imagination PowerVR GE8320 |
+| Front camera | I2C4 `0x28`, CSI2 port 2 | Hynix Hi-556 (HI556), RAW10, 2-lane, 26 MHz MCLK; SENINF_5 -> CAMSV1 IMGO |
 
 ## Firmware and clock facts needed by U-Boot
 

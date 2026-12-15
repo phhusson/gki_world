@@ -121,6 +121,70 @@
 		precharge-current-microamp = <180000>;
 		charge-term-current-microamp = <120000>;
 	};
+
+	/*
+	 * Front camera: Hynix Hi-556 (5 MP, 2-lane RAW10) on I2C4, CSI port 2
+	 * (SENINF_5 @ 0x1a044000) to CAMSV1 IMGO write DMA.  The driver owns the
+	 * sensor power sequence, MCLK, MIPI D-PHY, SENINF crossbar and CAMSV.
+	 */
+	cam_front: camera-front@1a040000 {
+		compatible = "mediatek,mt6765-camera";
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_front_pins>;
+		reset-gpios = <&pio 102 GPIO_ACTIVE_HIGH>;
+		dovdd-supply = <&mt6357_vcamio_reg>;
+		dvdd-supply = <&mt6357_vcamd_reg>;
+		avdd-supply = <&mt6357_vcama_reg>;
+		power-domains = <&spm MT6765_POWER_DOMAIN_CAM>;
+		clocks = <&topckgen CLK_TOP_CAMTG1_SEL>,
+			 <&topckgen CLK_TOP_USB20_192M_D8>,
+			 <&topckgen CLK_TOP_SENINF_SEL>,
+			 <&topckgen CLK_TOP_UNIVPLL2_D2>,
+			 <&topckgen CLK_TOP_CAMTM_SEL>,
+			 <&camsys CLK_CAM>,
+			 <&camsys CLK_CAMTG>,
+			 <&camsys CLK_CAM_SENINF>,
+			 <&camsys CLK_CAMSV0>,
+			 <&camsys CLK_CAMSV1>,
+			 <&camsys CLK_CAMSV2>,
+			 <&camsys CLK_CAM_LARB3>,
+			 <&mmsys CLK_MM_SMI_CAM>,
+			 <&apmixedsys CLK_APMIXED_MIPIC0_26M>,
+			 <&apmixedsys CLK_APMIXED_MIPIC1_26M>,
+			 <&apmixedsys CLK_APMIXED_MIPID0_26M>,
+			 <&infracfg CLK_IFR_I2C_AP>,
+			 <&infracfg CLK_IFR_AP_DMA>;
+		clock-names = "mclk", "mclk_src", "seninf_sel", "seninf_src",
+			      "camtm_sel", "cam", "camtg", "seninf",
+			      "camsv0", "camsv1", "camsv2", "larb3",
+			      "mm_smi_cam", "apmipi0", "apmipi1", "apmipid0",
+			      "i2c", "i2c_dma";
+		reg = <0x0 0x1a040000 0x0 0x5000>,
+		      <0x0 0x1a050000 0x0 0x1000>,
+		      <0x0 0x11c10000 0x0 0x6000>,
+		      <0x0 0x11011000 0x0 0x1000>,
+		      <0x0 0x1a002000 0x0 0x1000>;
+		reg-names = "seninf", "camsv", "mipi-rx", "i2c", "larb3";
+		interrupt-parent = <&sysirq>;
+		interrupts = <GIC_SPI 88 IRQ_TYPE_LEVEL_LOW>;
+		status = "okay";
+	};
+};
+
+
+&mt6357_vcama_reg {
+	regulator-min-microvolt = <2800000>;
+	regulator-max-microvolt = <2800000>;
+};
+
+&mt6357_vcamd_reg {
+	regulator-min-microvolt = <1200000>;
+	regulator-max-microvolt = <1200000>;
+};
+
+&mt6357_vcamio_reg {
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <1800000>;
 };
 
 &uart0 {
@@ -210,6 +274,17 @@
 				  0x8001 0x8101 0x8201 0x8301 0x8401 0x8501>;
 		};
 	};
+
+	/* Front camera: GPIO100 CMMCLK1 (26 MHz-capable mux) and GPIO102 reset */
+	cam_front_pins: cam-front-pins {
+		pins {
+			pinmux = <0x6401 0x6600>;
+		};
+		pins-i2c4 {
+			pinmux = <0x6901 0x6a01>;
+			bias-pull-up;
+		};
+	};
 };
 
 &mmc0 {
@@ -276,9 +351,8 @@
 };
 
 &i2c4 {
-	pinctrl-names = "default";
-	pinctrl-0 = <&i2c4_pins>;
-	status = "okay";
+	/* Owned directly by the camera bring-up driver (MT6765 v2 channel 0x100). */
+	status = "disabled";
 };
 
 &i2c6 {

@@ -507,6 +507,19 @@
 					#power-domain-cells = <0>;
 					mediatek,infracfg = <&infracfg>;
 				};
+
+				power-domain@MT6765_POWER_DOMAIN_CAM {
+					reg = <MT6765_POWER_DOMAIN_CAM>;
+					clocks = <&camsys CLK_CAM_LARB3>,
+						 <&camsys CLK_CAM_SENINF>,
+						 <&camsys CLK_CAMSV0>,
+						 <&camsys CLK_CAMSV1>,
+						 <&camsys CLK_CAMSV2>;
+					clock-names = "cam-0", "cam-1", "cam-2",
+						      "cam-3", "cam-4";
+					#power-domain-cells = <0>;
+					mediatek,infracfg = <&infracfg>;
+				};
 			};
 		};
 
@@ -538,6 +551,12 @@
 			reg = <0x0 0x10001000 0x0 0x1000>;
 			#clock-cells = <1>;
 			#reset-cells = <1>;
+		};
+
+		camsys: camsys@1a000000 {
+			compatible = "mediatek,mt6765-camsys", "syscon";
+			reg = <0x0 0x1a000000 0x0 0x1000>;
+			#clock-cells = <1>;
 		};
 
 		pio: pinctrl@1000b000 {
