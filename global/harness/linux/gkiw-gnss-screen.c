@@ -860,8 +860,28 @@ static void draw_screen(void)
 		draw_text(&dpy, 24, 292, "Lat: ---", 3, COL_DIM);
 		draw_text(&dpy, 24, 352, "Lon: ---", 3, COL_DIM);
 	}
-	snprintf(buf, sizeof(buf), "UTC %s   Date %s", st.utc[0] ? st.utc : "--:--:--",
-		 st.date[0] ? st.date : "--/--/--");
+	{
+		char utc_buf[16] = "--:--:--", date_buf[16] = "--/--/--";
+
+		if (st.utc[0]) {
+			snprintf(utc_buf, sizeof(utc_buf), "%s", st.utc);
+			snprintf(date_buf, sizeof(date_buf), "%s",
+				 st.date[0] ? st.date : "--/--/--");
+		} else {
+			time_t t = time(NULL);
+			struct tm tm;
+
+			/* Show the NTP-synced system UTC even before a fix. */
+			if (gmtime_r(&t, &tm)) {
+				strftime(utc_buf, sizeof(utc_buf),
+					 "%H:%M:%S", &tm);
+				strftime(date_buf, sizeof(date_buf),
+					 "%Y-%m-%d", &tm);
+			}
+		}
+		snprintf(buf, sizeof(buf), "UTC %s   Date %s", utc_buf,
+			 date_buf);
+	}
 	draw_text(&dpy, 24, 426, buf, 2, COL_TEXT);
 	snprintf(buf, sizeof(buf), "PDOP %.1f   VDOP %.1f   Age %.1fs",
 		 st.pdop, st.vdop,

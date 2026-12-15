@@ -228,6 +228,31 @@ Adding `/etc/gkiw/gnss-auto` to the local overlay starts it automatically from
 the phone can be unplugged for an outdoor test. If the app exits or hangs, the
 normal host-loss watchdog reset takes over.
 
+### Time and AGPS assistance
+
+The initramfs has no battery-backed wall clock (it starts at 1970) and the
+stock modem NV advertises an expired factory XTRA database (validity
+`2017-06-01`), so the engine cannot start with useful time/orbits. At boot
+`gkiw-gnss-agps` (started from `boot.sh`) does:
+
+1. `gkiw-ntp` — a small SNTP client that steps `CLOCK_REALTIME` from
+   `time.cloudflare.com` / `time.google.com` / `pool.ntp.org`;
+2. `qmicli --loc-inject-time` — injects the NTP-synced UTC time into QMI LOC;
+3. downloads `http://xtrapath{1,2,3}.izatcloud.net/xtra3grc.bin` and injects
+   the XTRA3 predicted orbits via `gkiw-gnss-xtra` (`Inject Predicted Orbits
+   Data` 0x35, format XTRA, 1024-byte parts, waiting for the per-part QMI
+   indication). Note that `xtrapath1`/`xtrapath3` were serving a legacy file
+   that the modem rejects with indication status 3 (`Invalid Parameter`),
+   while `xtrapath2` supplied the accepted file; the hook tries each server in
+   turn.
+
+On a fresh boot the hook logs `NTP` sync, the accepted XTRA server, and a
+validity result around the current date (verified `2026-12-15T21:00:00Z,
+valid for 168 hours`). It writes `/run/gkiw-agps-ready`; `boot.sh` waits up
+to 30 s for that marker before starting `gkiw-gnss-screen`, and the hook
+refreshes every 6 hours. Logs are in `/tmp/agps.log`. The injection helper
+uses SNTP/libqmi from the armhf rootfs (`qmicli`, `libqmi-glib`).
+
 ## Wireless adb
 
 `gkiw-adbd` supports a TCP listener (`gkiw-adbd --tcp`) in a separate process

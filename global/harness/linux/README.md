@@ -79,10 +79,13 @@ Local/secret files can be layered in without touching git:
   the MSM8909 boot hook runs `gkiw-modem-data-up`, which sends the QMI DPM
   Open Port request, starts an IPv4 WDS call over `/dev/rpmsg0` and configures
   the BAM-DMUX `wwan0` bearer.
-- With `QMI_SYSROOT` set, the initramfs also includes `gkiw-gnss` and
-  `gkiw-gnss-screen` (LIBQMI/LOC NMEA -> DRM display).  Adding
-  `/etc/gkiw/gnss-auto` to the local overlay starts the screen app from
-  `boot.sh`.  Adding `/etc/gkiw/field-heartbeat` lets `init` honour the
+- With `QMI_SYSROOT` set, the initramfs also includes `gkiw-gnss`,
+  `gkiw-gnss-screen`, `gkiw-gnss-xtra` and `gkiw-gnss-agps` (LIBQMI/LOC NMEA
+  -> DRM display, SNTP time sync and XTRA predicted-orbits injection).
+  Adding `/etc/gkiw/gnss-auto` to the local overlay starts the screen app from
+  `boot.sh`; the boot hook first waits briefly for `/run/gkiw-agps-ready`.
+  `gkiw-ntp` is built as a static helper and sets the wall clock from SNTP.
+  Adding `/etc/gkiw/field-heartbeat` lets `init` honour the
   `/gkiw-field-heartbeat` stamp written while `gkiw-gnss-screen` is running,
   allowing an unplugged outdoor GNSS test; if the app stops, the normal
   watchdog reset still applies.

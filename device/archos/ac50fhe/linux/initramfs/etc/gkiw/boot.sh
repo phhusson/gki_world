@@ -120,7 +120,23 @@ route_headphones() {
 [ -x /bin/gkiw-modem-data-up ] &&
 	/bin/gkiw-modem-data-up > /tmp/modem-data.log 2>&1 &
 
-# Optional standalone GNSS monitor for untethered field tests.
+# GNSS time/XTRA assistance for the QMI LOC engine (NTP + AGPS injection).
+if [ -x /bin/gkiw-gnss-agps ]; then
+	/bin/gkiw-gnss-agps > /tmp/agps.log 2>&1 &
+fi
+
+# Optional standalone GNSS monitor for untethered field tests.  Wait briefly
+# for the AGPS hook so the first LOC_START already has time and predicted
+# orbits; fall back to starting anyway if the network is unavailable.
 if [ -e /etc/gkiw/gnss-auto ] && [ -x /bin/gkiw-gnss-screen ]; then
-	/bin/gkiw-gnss-screen > /tmp/gnss.log 2>&1 &
+	(
+		if [ -x /bin/gkiw-gnss-agps ]; then
+			i=0
+			while [ ! -e /run/gkiw-agps-ready ] && [ "$i" -lt 150 ]; do
+				sleep 0.2
+				i=$((i + 1))
+			done
+		fi
+		/bin/gkiw-gnss-screen > /tmp/gnss.log 2>&1
+	) &
 fi

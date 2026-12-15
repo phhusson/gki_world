@@ -68,6 +68,7 @@ mkdir -p "$TMP/root/bin"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-audiotest" "$ROOT/global/harness/linux/gkiw-audiotest.c" -lm
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-vcm" "$ROOT/global/harness/linux/gkiw-vcm.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-bt" "$ROOT/global/harness/linux/gkiw-bt.c"
+"$CC" -static -O2 -o "$TMP/root/bin/gkiw-ntp" "$ROOT/global/harness/linux/gkiw-ntp.c"
 
 # QMI LOC GNSS helper (needs an armhf libqmi/libqrtr/glib dev sysroot).
 if [ -n "${QMI_SYSROOT:-}" ]; then
@@ -86,6 +87,13 @@ if [ -n "${QMI_SYSROOT:-}" ]; then
 		-O2 -o "$TMP/root/bin/gkiw-gnss-screen" "$ROOT/global/harness/linux/gkiw-gnss-screen.c" \
 		$QMI_LIBS -L"$QMI_ROOTFS/usr/lib/arm-linux-gnueabihf"
 	echo "initramfs: added gkiw-gnss-screen"
+	"$CC" --sysroot=$QMI_SYSROOT -Wl,--sysroot=$QMI_SYSROOT $QMI_SYSINC $QMI_CFLAGS \
+		-O2 -o "$TMP/root/bin/gkiw-gnss-xtra" "$ROOT/global/harness/linux/gkiw-gnss-xtra.c" \
+		$QMI_LIBS -L"$QMI_ROOTFS/usr/lib/arm-linux-gnueabihf"
+	echo "initramfs: added gkiw-gnss-xtra"
+	cp "$ROOT/global/harness/linux/gkiw-gnss-agps.sh" "$TMP/root/bin/gkiw-gnss-agps"
+	chmod 755 "$TMP/root/bin/gkiw-gnss-agps"
+	echo "initramfs: added gkiw-gnss-agps"
 fi
 # Optional out-of-tree modules: build the gki_world modules against KERNEL_DIR
 # and install the .ko files for the boot hook (or insmod) to load.
