@@ -93,3 +93,47 @@ alignment gate: 4-beat bursts require len and buffers aligned
 to (bpw/8)*4 or PL330 faults with FTC data_write_err =
 0x20000 on an unaligned buffer). PL330 IRQ 96 fires for DMA
 completions. USI00 remains secure-owned (SPDMA, not PL330).
+
+## EL2 ownership / Samsung uH micro-hypervisor (2026-12-15)
+
+- Normal world is booted at **EL1**, not EL2: mainline dmesg says
+  `CPU: All CPU(s) started at EL1` and `kvm [1]: HYP mode not available`;
+  U-Boot's `build-exynos9820/.config` has
+  `# CONFIG_ARMV8_SWITCH_TO_EL1 is not set` and its armv8 transition
+  keeps the current EL (EL2 path would hand Linux EL2, which Linux
+  would report as "started at EL2"). Hence our U-Boot (2ndstage)
+  is entered and runs at EL1.
+- EL2 is occupied by Samsung **uH** ("GREENTEA" EL2 micro-hypervisor,
+  RKP). GPT (4K LBA): `uh` partition is `/dev/sda10`
+  (LBA 21632..22143, 512×4K = 2 MiB; dump sha256
+  `6a04f7534ecf7be3cec4862997bce97de7c81a15c0014e84abfc446269785fe7`,
+  starts `GREENTEA`, contains `RKP_*` strings). `uhcfg` =
+  `/dev/sda11` (1024×4K = 4 MiB). Mainline DTS reserves
+  `el2_code@87000000` (2 MiB) and `el2_earlymem@97e200000` (30 MiB)
+  `no-map`; stock DTB has the same regions as `compatible = "el2,uh"`
+  (without `no-map`).
+- S-Boot (`bl-sdb.img`/`sboot-bl2.bin`) contains the uH loader
+  and verification strings: `[uH] load hypervisor`,
+  `loading uH image from %d..`, `Could not load uH. (invalid ppi)`,
+  `Could not do normal boot.(invalid uH length)`, `invalid signing`,
+  `ODIN MODE (UH Load Fail)`. BL2 code references
+  `0x87000000`/`0x200000` and uses both `smc #0` and `hvc #0`
+  wrappers (`0xb7b30`, `0xb7b50`). uH load failure aborts normal boot.
+- Stock kernel has `CONFIG_UH=y`, `CONFIG_UH_RKP=y`,
+  `CONFIG_UH_LKMAUTH=y`, `CONFIG_UH_LKM_BLOCK=y`.
+  `arch/arm64/kernel/uh_entry.S` implements `uh_call()` as `hvc #0`;
+  `init/main.c` calls `uh_call(UH_APP_INIT,...)`,
+  `uh_call(UH_APP_RKP, RKP_GET_*_BITMAP/RKP_START)` before/after
+  `mm_init()`, and RKP hooks call `uh_call` throughout mm/fs/security.
+  `drivers/uh/uh_debug_log.c` exposes `/proc/uh_log` reading
+  `UH_LOG_START=0x87100000` (0x40000) via `phys_to_virt`.
+- Mainline has no `CONFIG_UH` support and never sends `uh_call`;
+  uH is still resident at EL2 in both boot paths. Reading physical
+  `0x87000000` from a mainline EL1 module (`ioremap` + read) wedged
+  the SoC with no EL1 oops (watchdog reset to fastboot), consistent
+  with EL2/S2MPU protection of the uH code region; recovered to
+  clean mainline baseline (prep62 ret62, prep41 ret8/1001 ms).
+- Consequence: a shim logger hypervisor cannot take EL2 via U-Boot;
+  uH already owns EL2 and is loaded from the signed/verified `uh`
+  partition by S-Boot. In QEMU (where we own EL2) or in an EL1
+  tracer on stock GSI, observation is still feasible.

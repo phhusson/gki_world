@@ -36,6 +36,11 @@ this folder is the deep evidence record for the FP SPI problem.
   USI00 div, pmucal DRCG/MEMCLK/HCHGEN, QE_SPDMA BTS QoS): all
   negative. Mainline never probes USI00. Remaining difference is
   secure-only state inside USI00/SPDMA; see `07`/`09`.
+- EL2 is owned by Samsung's uH micro-hypervisor (`uh` partition,
+  `GREENTEA`, RKP); U-Boot and Linux run at EL1. Stock kernel
+  initializes/talks to uH via `uh_call` = `hvc #0`; mainline has
+  no uH calls and its DT reserves `el2_code`/`el2_earlymem` no-map.
+  See `06` for the EL1/EL2 evidence and shim-hypervisor consequence.
 
 ## Contents
 
