@@ -282,6 +282,12 @@ blanked.  Port 0 reports ~2.18 GB/s during a ~2.14 GB/s CPU memory load.
 The monitors count a single BIMC master port's traffic, not total DDR
 traffic, and do not vote for interconnect bandwidth.
 
+`gkiw-refresh-demo` (built by `global/harness/linux/build-initramfs.sh`) is a
+visual refresh-rate test: it mmaps `/dev/fb0`, paces drawing on the MDP3
+CRTC vblank and renders moving bars plus on-screen FPS and HZ counters.
+`--rate <Hz>` sets a fixed refresh rate; `--cycle` cycles 100/60/90 Hz every
+4 seconds, and the original refresh rate is restored on exit.
+
 The mainline `msm` DSI host/PHY cannot be reused as-is: it is a component of
 the msm KMS (MDP5/DPU), while this SoC uses the standalone MDP3 pipe.
 

@@ -41,6 +41,7 @@ mkdir -p "$TMP/root/bin"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-adbd" "$ROOT/global/harness/linux/adbd.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-i2c" "$ROOT/global/harness/linux/gkiw-i2c.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-drmtest" "$ROOT/global/harness/linux/gkiw-drmtest.c"
+"$CC" -static -O2 -o "$TMP/root/bin/gkiw-refresh-demo" "$ROOT/global/harness/linux/gkiw-refresh-demo.c" -lm
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-gputest" "$ROOT/global/harness/linux/gkiw-gputest.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-vib" "$ROOT/global/harness/linux/gkiw-vib.c"
 "$CC" -static -O2 -o "$TMP/root/bin/gkiw-vibtest" "$ROOT/global/harness/linux/gkiw-vibtest.c" -lm
