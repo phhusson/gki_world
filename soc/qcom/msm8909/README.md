@@ -214,6 +214,20 @@ two no-parameter commands (exit sleep and display on) are sent as DCS long
 writes.  With that the panel comes up from a Linux reset and the fbcon scans
 on it.
 
+The pixel clock can be overridden with the module parameter
+`mdp3_drm.pixel_clock_khz=<kHz>` (default 67796 = 54.15 Hz with the stock
+950x1318 timing).  The DSI VCO is 6x the pixel clock for 4-lane RGB888 and
+is constrained to the mainline 28 nm LP PHY range 350-750 MHz.  The driver
+recomputes the PLL SDM fractional seed/DC offset, loop-filter resistance
+(LPFR LUT), VCO calibration, D-PHY timing registers (scaled from the known
+good 406.776 MHz stock values) and DSI CLKOUT timing for the new rate.
+Tested on ac50fhe with stock porches at 60, 65 and 72 Hz (VCO 450.7, 488.3
+and 540.9 MHz): PLL locks, panel init succeeds, MDP3 vblank interrupt rate
+matches the requested refresh and no LCDC underflow is logged.  90 Hz needs
+pixel clock 112.689 MHz / VCO 676.1 MHz and 99.8 Hz is the 750 MHz VCO
+ceiling with these porches; those are within the PHY range but panel/glass
+behavior is unvalidated.
+
 The mainline `msm` DSI host/PHY cannot be reused as-is: it is a component of
 the msm KMS (MDP5/DPU), while this SoC uses the standalone MDP3 pipe.
 
