@@ -146,23 +146,17 @@ static uint32_t get_le32(const unsigned char *p)
 	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-/* ADB wire data_checksum is CRC32 (IEEE 802.3, reflected) of the
- * payload; modern adb hosts reject the old byte-sum field, which
- * made every transport drop right after CNXN. */
+/* ADB wire data_checksum is the simple byte-sum of the payload
+ * (verified on the wire: host CNXN data_checksum=0x5b44 is the
+ * sum, not CRC32; a CRC32 here made adbd reject every CNXN/OPEN
+ * as "bad checksum" and the transport dropped after CNXN). */
 static uint32_t payload_cksum(const unsigned char *p, size_t len)
 {
-	uint32_t crc = 0xffffffffu;
-	size_t n;
+	uint32_t sum = 0;
 
-	for (n = 0; n < len; n++) {
-		uint32_t c = crc ^ p[n];
-		int k;
-
-		for (k = 0; k < 8; k++)
-			c = (c >> 1) ^ (0xedb88320u & (uint32_t)-(int)(c & 1u));
-		crc = c;
-	}
-	return crc ^ 0xffffffffu;
+	while (len--)
+		sum += *p++;
+	return sum;
 }
 
 static int write_all(int fd, const void *buf, size_t len)

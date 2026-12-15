@@ -25,10 +25,10 @@ index 0665573e3..325c4a54b 100644
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..98208a529
+index 000000000..eefe00c80
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,6075 @@
+@@ -0,0 +1,6304 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MT6765 CCCI boot driver.
@@ -61,6 +61,12 @@ index 000000000..98208a529
 +#include <linux/regmap.h>
 +#include <linux/random.h>
 +#include <linux/of_platform.h>
++#include <linux/netdevice.h>
++#include <linux/etherdevice.h>
++#include <linux/if_ether.h>
++#include <linux/if_arp.h>
++#include <linux/skbuff.h>
++#include <linux/spinlock.h>
 +
 +#define SPM_BASE		0x10006000
 +#define INFRA_BASE		0x10001000
@@ -84,6 +90,14 @@ index 000000000..98208a529
 +#define INFRA_IFR3_SET		0x88
 +#define INFRA_IFR4_SET		0xa4
 +#define INFRA_IFR5_SET		0xc0
++/* setclr gate semantics (clk-mt6765): SET write disables,
++ * CLR write enables, STA reads state. */
++#define INFRA_IFR3_CLR		0x8c
++#define INFRA_IFR4_CLR		0xa8
++#define INFRA_IFR5_CLR		0xc4
++#define INFRA_IFR3_STA		0x94
++#define INFRA_IFR4_STA		0xac
++#define INFRA_IFR5_STA		0xc8
 +#define INFRA_AP2MD_DUMMY	0x370
 +#define INFRA_MD2PERI_SET	0x2a8
 +#define INFRA_MD2PERI_CLR	0x2ac
@@ -108,6 +122,7 @@ index 000000000..98208a529
 +#define CLDMA_SO_START_ADDR_4MSB 0x040c
 +#define CLDMA_DL_MTU_SIZE	0x0418
 +#define CLDMA_UL_START_CMD	0x0030	/* PDN */
++#define CLDMA_UL_RESUME_CMD	0x0034	/* PDN */
 +#define CLDMA_UL_START_ADDR_0	0x0000	/* PDN */
 +#define CLDMA_UL_START_ADDR_BK_0 0x0004	/* AO */
 +#define CLDMA_Q_N		4
@@ -200,6 +215,11 @@ index 000000000..98208a529
 +	dma_addr_t cldma_rx_buf_dma;
 +	void *cldma_tx_gpd;
 +	dma_addr_t cldma_tx_gpd_dma;
++	void *cldma_tx_buf;
++	dma_addr_t cldma_tx_buf_dma;
++	int cldma_tx_next;
++	spinlock_t cldma_tx_lock;
++	struct net_device *ccmni;
 +	bool cldma_started;
 +	void __iomem *smem;
 +	void __iomem *mdram;
@@ -209,6 +229,7 @@ index 000000000..98208a529
 +	bool booted;
 +	bool ee_seen;
 +	u16 tx_seq[64];
++	u32 lhif_q;	/* MD-assigned UL HW queue (LHIF_MAPPING) */
 +};
 +
 +/*
@@ -252,8 +273,12 @@ index 000000000..98208a529
 +	/* Only the CLDMA/MCU gates.  Enabling ifr_ccif_ap/md disconnects the
 +	 * AP CCIF SRAM window (verified: the magic reads 0 and HS1 stops).
 +	 */
-+	wr(c, c->infra, INFRA_IFR4_SET, BIT(3));
-+	wr(c, c->infra, INFRA_IFR5_SET, BIT(17));
++	/* setclr semantics (clk-mt6765 mtk_clk_gate_ops_setclr):
++	 * SET write disables, CLR write enables.  These bits are
++	 * CLDMA bclk (IFR4.3) and MD MCU PM bclk (IFR5.17); with
++	 * SET writes the CLDMA clock stayed gated (ao_cur0=0). */
++	wr(c, c->infra, INFRA_IFR4_CLR, BIT(3));
++	wr(c, c->infra, INFRA_IFR5_CLR, BIT(17));
 +}
 +
 +static void ccci_md_pre_access(struct mtk_ccci *c)
@@ -863,6 +888,17 @@ index 000000000..98208a529
 +	wr(c, c->smem, off + i * 4, 0x44444444);
 +	i++;
 +	wr(c, c->smem, off + i * 4, 0x44444444);
++	/* MDPM section levels (vendor mtk_pbm init_md1_section_level,
++	 * written at HS1 before runtime data; values verified in
++	 * stock smem dump at smem+0xFFA8..).  share_mem base is
++	 * region+8 (after front guard); enum indices: 2G=20, 3G=21,
++	 * 4G=22, 4G_1=23, TDD=35, C2K_1=36. */
++	wr(c, c->smem, off + 8 + 20 * 4, 0xdae7bf);
++	wr(c, c->smem, off + 8 + 21 * 4, 0x97c676);
++	wr(c, c->smem, off + 8 + 22 * 4, 0x56c696);
++	wr(c, c->smem, off + 8 + 23 * 4, 0x56c696);
++	wr(c, c->smem, off + 8 + 35 * 4, 0xd84a75);
++	wr(c, c->smem, off + 8 + 36 * 4, 0x108d2d7);
 +}
 +
 +static void ccci_send_runtime(struct mtk_ccci *c)
@@ -924,7 +960,11 @@ index 000000000..98208a529
 +	c->cldma_tx_gpd = dma_alloc_coherent(c->dev,
 +		CLDMA_Q_N * CLDMA_RX_GPD_N * sizeof(struct cldma_tgpd),
 +		&c->cldma_tx_gpd_dma, GFP_KERNEL);
-+	if (!c->cldma_rx_gpd || !c->cldma_rx_buf || !c->cldma_tx_gpd) {
++	c->cldma_tx_buf = dma_alloc_coherent(c->dev,
++		CLDMA_Q_N * CLDMA_RX_GPD_N * CLDMA_RX_BUF_SIZE,
++		&c->cldma_tx_buf_dma, GFP_KERNEL);
++	if (!c->cldma_rx_gpd || !c->cldma_rx_buf || !c->cldma_tx_gpd ||
++	    !c->cldma_tx_buf) {
 +		dev_err(c->dev, "cldma alloc failed\n");
 +		return;
 +	}
@@ -948,6 +988,8 @@ index 000000000..98208a529
 +			tgpd[i].next_gpd_ptr = (u32)(c->cldma_tx_gpd_dma +
 +				(q * CLDMA_RX_GPD_N +
 +				 (i + 1) % CLDMA_RX_GPD_N) * sizeof(tgpd[i]));
++			tgpd[i].data_buff_bd_ptr = (u32)(c->cldma_tx_buf_dma +
++				(q * CLDMA_RX_GPD_N + i) * CLDMA_RX_BUF_SIZE);
 +		}
 +	}
 +	wmb();
@@ -1002,6 +1044,132 @@ index 000000000..98208a529
 +		 gpd ? gpd[0].data_buff_len : 0);
 +}
 +
++/* ---- ccmni0: raw-IP netdev over CLDMA (vendor port_net/ccmni) ----
++ * UL (gen6293 non-SGIO): TGPD buffer carries the IP packet only;
++ * ccci_header is stripped, routing is TGPD.netif (= ccmni idx)
++ * plus UL resume kick on the PDN bank.
++ * DL: RX buffer carries a 4B lhif_header {pdcp_count, flow/f,
++ * netif:5/nw_type:3} followed by the IP packet (RX queue 0). */
++
++static void ccci_ccmni_rx(struct mtk_ccci *c, const u8 *ip, u32 len)
++{
++	struct net_device *dev = c->ccmni;
++	struct sk_buff *skb;
++
++	if (!dev || !(dev->flags & IFF_UP) || !len)
++		return;
++	skb = dev_alloc_skb(len + 16);
++	if (!skb)
++		return;
++	skb_reserve(skb, 16);
++	skb_put_data(skb, ip, len);
++	skb->protocol = htons((ip[0] >> 4) == 6 ? ETH_P_IPV6 : ETH_P_IP);
++	skb->dev = dev;
++	skb_reset_network_header(skb);
++	dev->stats.rx_packets++;
++	dev->stats.rx_bytes += len;
++	netif_rx(skb);
++}
++
++static int ccci_cldma_tx_ip(struct mtk_ccci *c, const u8 *ip, u32 len)
++{
++	struct cldma_tgpd *tbase = c->cldma_tx_gpd;
++	u8 *tbuf = c->cldma_tx_buf;
++	int tries, i;
++	unsigned long flags;
++
++	if (!c->cldma_started || !tbase || !tbuf)
++		return -ENODEV;
++	if (len > CLDMA_RX_BUF_SIZE)
++		return -EMSGSIZE;
++	spin_lock_irqsave(&c->cldma_tx_lock, flags);
++	for (tries = 0; tries < 100; tries++) {
++		i = c->cldma_tx_next;
++		if (!(tbase[i].gpd_flags & 0x01)) {	/* HWO clear: free */
++			memcpy(tbuf + i * CLDMA_RX_BUF_SIZE, ip, len);
++			tbase[i].data_buff_len = len;
++			tbase[i].netif = 0;
++			tbase[i].non_used = 1;
++			tbase[i].psn = 0;
++			c->cldma_tx_next = (i + 1) % CLDMA_RX_GPD_N;
++			wmb();
++			tbase[i].gpd_flags = 0x81;	/* IOC|HWO */
++			wr(c, c->cldma_pdn, CLDMA_UL_RESUME_CMD, BIT(0));
++			dev_info(c->dev, "CLDMA tx q0 slot%d len=%u\n",
++				 i, len);
++			spin_unlock_irqrestore(&c->cldma_tx_lock, flags);
++			return 0;
++		}
++		spin_unlock_irqrestore(&c->cldma_tx_lock, flags);
++		usleep_range(100, 200);
++		spin_lock_irqsave(&c->cldma_tx_lock, flags);
++	}
++	spin_unlock_irqrestore(&c->cldma_tx_lock, flags);
++	return -EBUSY;
++}
++
++static int ccci_ccmni_open(struct net_device *dev)
++{
++	netif_start_queue(dev);
++	return 0;
++}
++
++static int ccci_ccmni_stop(struct net_device *dev)
++{
++	netif_stop_queue(dev);
++	return 0;
++}
++
++static netdev_tx_t ccci_ccmni_xmit(struct sk_buff *skb,
++				   struct net_device *dev)
++{
++	struct mtk_ccci *c = *(struct mtk_ccci **)netdev_priv(dev);
++
++	if (ccci_cldma_tx_ip(c, skb->data, skb->len)) {
++		dev->stats.tx_dropped++;
++	} else {
++		dev->stats.tx_packets++;
++		dev->stats.tx_bytes += skb->len;
++	}
++	dev_kfree_skb(skb);
++	return NETDEV_TX_OK;
++}
++
++static const struct net_device_ops ccci_ccmni_ops = {
++	.ndo_open = ccci_ccmni_open,
++	.ndo_stop = ccci_ccmni_stop,
++	.ndo_start_xmit = ccci_ccmni_xmit,
++};
++
++static int ccci_ccmni_register(struct mtk_ccci *c)
++{
++	struct net_device *dev;
++	int ret;
++
++	dev = alloc_netdev(sizeof(void *), "ccmni0", NET_NAME_PREDICTABLE,
++			   ether_setup);
++	if (!dev)
++		return -ENOMEM;
++	*(struct mtk_ccci **)netdev_priv(dev) = c;
++	c->ccmni = dev;
++	dev->netdev_ops = &ccci_ccmni_ops;
++	dev->type = ARPHRD_NONE;
++	dev->header_ops = NULL;
++	dev->flags |= IFF_POINTOPOINT | IFF_NOARP;
++	dev->mtu = 1500;
++	dev->tx_queue_len = 16;
++	spin_lock_init(&c->cldma_tx_lock);
++	ret = register_netdev(dev);
++	if (ret) {
++		dev_err(c->dev, "ccmni register failed: %d\n", ret);
++		free_netdev(dev);
++		c->ccmni = NULL;
++		return ret;
++	}
++	dev_info(c->dev, "ccmni0 registered\n");
++	return 0;
++}
++
 +static int ccci_cldma_poll(struct mtk_ccci *c)
 +{
 +	struct cldma_rgpd *rbase = c->cldma_rx_gpd;
@@ -1017,7 +1185,9 @@ index 000000000..98208a529
 +			u16 len;
 +			u32 *p;
 +
-+			if (gpd[i].gpd_flags & 0x80)
++			/* HWO is bit0: HW clears it when the buffer
++			 * is filled (vendor rx_collect tests bit0). */
++			if (gpd[i].gpd_flags & 0x01)
 +				continue;
 +			len = gpd[i].data_buff_len;
 +			p = (u32 *)(buf + (q * CLDMA_RX_GPD_N + i) *
@@ -1026,6 +1196,16 @@ index 000000000..98208a529
 +				 "CLDMA rx q%d gpd%d len=%u flags=%#x: %08x %08x %08x %08x\n",
 +				 q, i, len, gpd[i].gpd_flags, p[0], p[1],
 +				 p[2], p[3]);
++			/* Net DL arrives on RXQ0: 4B lhif_header
++			 * (netif in byte3 bits0-4) + IP packet. */
++			if (!q && len > 4) {
++				if (((u8 *)p)[3] & 0x1f)
++					dev_info(c->dev,
++						 "CLDMA rx lhif netif=%u (not ccmni0)\n",
++						 ((u8 *)p)[3] & 0x1f);
++				else
++					ccci_ccmni_rx(c, (u8 *)p + 4, len - 4);
++			}
 +			gpd[i].data_buff_len = 0;
 +			gpd[i].gpd_flags = 0x81;
 +			wmb();
@@ -1566,6 +1746,24 @@ index 000000000..98208a529
 +		}
 +		dev_info(c->dev, "RPC QUERY_PROPERTY name=\"%s\" -> \"%s\"\n",
 +			 pname, prop_value);
++		rpara = 2;
++	} else if (op_id == 0x400d) {
++		/* IPC_RPC_CCCI_LHIF_MAPPING: para0 {net_if, lhif_q};
++		 * vendor replies pn=2 [0,0] and remaps the ccmni
++		 * port TX queue (lhif_q 2=AP_UL_Q0 normal, 3=AP_UL_Q1
++		 * IMS).  Our single bearer uses CLDMA Q0; record the
++		 * mapping for the TX path. */
++		u32 net_if = 0, lhif_q = 0;
++
++		if (para_num >= 1 && plens[0] >= 8) {
++			net_if = get_unaligned_le32(pdatas[0]);
++			lhif_q = get_unaligned_le32(pdatas[0] + 4);
++		}
++		c->lhif_q = lhif_q;
++		dev_info(c->dev, "RPC LHIF_MAPPING net_if=%u lhif_q=%u\n",
++			 net_if, lhif_q);
++		rvals[0] = 0;
++		rvals[1] = 0;
 +		rpara = 2;
 +	} else {
 +		dev_info(c->dev, "ring1 RPC op %#x not implemented, FS_NO_OP\n",
@@ -2877,10 +3075,11 @@ index 000000000..98208a529
 +		}
 +		if (h)
 +			got = kernel_read(h->filp, reply + 44, want, &h->pos);
-+		dev_info(c->dev, "FS READ h=%u %s pos=%lld want=%u got=%zd\n",
-+			 ccci_fs_read_handle, h ? h->rel : "(null)",
-+			 h ? (long long)(h->pos - (got > 0 ? got : 0)) : -1LL,
-+			 want, got);
++		if (c->booted)
++			dev_info(c->dev, "FS READ h=%u %s pos=%lld want=%u got=%zd\n",
++				 ccci_fs_read_handle, h ? h->rel : "(null)",
++				 h ? (long long)(h->pos - (got > 0 ? got : 0)) : -1LL,
++				 want, got);
 +		ccci_fs_read_ret = got;
 +		ccci_time_gate = true;
 +		put_unaligned_le32(3, reply + 20);
@@ -2947,10 +3146,11 @@ index 000000000..98208a529
 +			}
 +			if (f && !IS_ERR(f))
 +				filp_close(f, NULL);
-+			dev_info(c->dev,
-+				 "FS 1022 %c:%s ret=%d size=%u off=%u got=%u\n",
-+				 drive ? drive : '?', rel, ret, size,
-+				 offset, got);
++			if (c->booted)
++				dev_info(c->dev,
++					 "FS 1022 %c:%s ret=%d size=%u off=%u got=%u\n",
++					 drive ? drive : '?', rel, ret, size,
++					 offset, got);
 +		}
 +		put_unaligned_le32(4, reply + 20);
 +		put_unaligned_le32(8, reply + 24);
@@ -3702,6 +3902,7 @@ index 000000000..98208a529
 +		int stage_iters = 0;
 +		int cops_tries = 0;
 +		u64 last_cops_ns = 0;
++		bool eapnact_sent = false;
 +		u32 last = 0xffffffffu;
 +
 +		/* The vendor FSM allows 30 s for HS1+HS2 on stock;
@@ -3874,9 +4075,12 @@ index 000000000..98208a529
 +					dev_info(c->dev,
 +						 "sent battery info\n");
 +				}
-+				/* DHL NAS logging (cfg0/cfg2) for
-+				 * the registration-denied diagnosis. */
-+				ccci_dhl_start_mode(c, 2);
++				/* DHL start disabled (A/B): injecting ICD
++				 * frames at HS2 correlates with LD78_000
++				 * creation + INFO_FILE rewrite in ours;
++				 * stock never sends these at HS2.
++				 * Re-enable via sysfs dhl attr if needed. */
++				/* ccci_dhl_start_mode(c, 2); */
 +			}
 +			if (hs2_done && ccism_done_at >= 0 && !ccism_done_sent &&
 +			    hs2_iters > ccism_done_at + 800) {
@@ -4840,11 +5044,33 @@ index 000000000..98208a529
 +						"AT+EFUN?\r", "AT+ETXPWR?\r",
 +						"AT+CEREG?\r", "AT+ERAT?\r",
 +						"AT+ECCAUSE?\r", "AT+ECELL\r",
++						"AT+CGCONTRDP=0\r",
++						"AT+CGPADDR=1\r", "AT+CGPADDR=0\r",
 +					};
 +					const char *cmd =
-+						poll_cmds[cops_tries % 8];
++						poll_cmds[cops_tries % 11];
 +
-+					ccci_send_at(c, cmd);
++					if (!strcmp(cmd, "AT+CGPADDR=1\r") ||
++					    !strcmp(cmd, "AT+CGPADDR=0\r")) {
++						ccci_gsm_send(c, 1, 0xEF,
++							      cmd, strlen(cmd));
++					} else if (!strcmp(cmd, "AT+CGCONTRDP=0\r")) {
++						/* DLCI61 refuses it (CME
++						 * 5842); stock RIL sends
++						 * EAPNACT on DLCI1 first,
++						 * then CGCONTRDP=0 there. */
++						if (!eapnact_sent) {
++							eapnact_sent = true;
++							ccci_gsm_send(c, 1, 0xEF,
++								"AT+EAPNACT=1,\"plus\",\"default\",0\r",
++								strlen("AT+EAPNACT=1,\"plus\",\"default\",0\r"));
++						} else {
++							ccci_gsm_send(c, 1, 0xEF,
++								      cmd, strlen(cmd));
++						}
++					}
++					else
++						ccci_send_at(c, cmd);
 +					cops_tries++;
 +					last_cops_ns = ktime_get_ns();
 +				}
@@ -4892,8 +5118,8 @@ index 000000000..98208a529
 +	pr_cont("\n");
 +	dev_info(c->dev,
 +		 "gates ifr3=%#x ifr4=%#x ifr5=%#x magic=%#x mdss=%#x/%#x/%#x/%#x\n",
-+		 rd(c, c->infra, 0x88), rd(c, c->infra, 0xa4),
-+		 rd(c, c->infra, 0xc0),
++		 rd(c, c->infra, INFRA_IFR3_STA), rd(c, c->infra, INFRA_IFR4_STA),
++		 rd(c, c->infra, INFRA_IFR5_STA),
 +		 rd(c, c->ccif_ap, CCIF_CHDATA + 0x1f4),
 +		 rd(c, c->smem, 0x800), rd(c, c->smem, 0x804),
 +		 rd(c, c->smem, 0x808), rd(c, c->smem, 0x80c));
@@ -5216,15 +5442,15 @@ index 000000000..98208a529
 +		}
 +	}
 +	ccci_ccb_ctrl_init(c);
++	ccci_ring_init(c);
++	ccci_ccif_reset(c);
 +	/* Vendor mdinit kicks CCIF ch7 after writing CCB
-+	 * ctrl (CCCI_IOC_SMEM_TX_NOTIFY -> AP_MD_CCB_WAKEUP).
-+	 */
++	 * ctrl (CCCI_IOC_SMEM_TX_NOTIFY -> AP_MD_CCB_WAKEUP);
++	 * must be after ccif_reset or the kick is wiped. */
 +	if (!(rd(c, c->ccif_ap, CCIF_BUSY) & BIT(7))) {
 +		wr(c, c->ccif_ap, CCIF_BUSY, BIT(7));
 +		wr(c, c->ccif_ap, CCIF_TCHNUM, 7);
 +	}
-+	ccci_ring_init(c);
-+	ccci_ccif_reset(c);
 +	ccci_emim_probe(c);
 +	/* NOTE: no mdram write tests here anymore: offset 0x3000000
 +	 * sits just past the main image where the MD heap/shm_bm
@@ -5277,8 +5503,10 @@ index 000000000..98208a529
 +		 rd(c, c->mdram, 0x1700008), rd(c, c->mdram, 0x1700200),
 +		 rd(c, c->mdram, 0x1000));
 +
-+	/* Disable the MD watchdog (vendor uses MD_RGU 0x200f0100). */
-+	wr(c, c->mdreg, MD_RGU_WDT, MD_WDT_KEY);
++	/* Disable the MD watchdog (vendor uses MD_RGU 0x200f0100:
++	 * md_rgu_base 0x200f0100 + WDT_MD_MODE offset 0; our mdrgu
++	 * maps 0x200f0000, so offset 0x100 lands on 0x200f0100). */
++	wr(c, c->mdrgu, MD_RGU_WDT, MD_WDT_KEY);
 +	dev_info(dev, "MD global_con0=%#x\n", rd(c, c->mdreg, 0x450));
 +	st0 = rd(c, c->stats, 0x300);
 +	st1 = rd(c, c->stats, 0x304);
@@ -6085,6 +6313,7 @@ index 000000000..98208a529
 +	ret = sysfs_create_groups(&pdev->dev.kobj, ccci_groups);
 +	if (ret)
 +		return ret;
++	ccci_ccmni_register(c);
 +	dev_info(&pdev->dev, "MT6765 CCCI boot driver ready (irq %d)\n", c->irq);
 +	return 0;
 +}

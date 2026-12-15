@@ -349,8 +349,10 @@ static void md_gates_on(void)
 	/* Only the CLDMA/MCU bus clocks; leave the CCIF AP gate alone so
 	 * the AP's direct SRAM window keeps working.
 	 */
-	MR(infra, 0xa4) = (1u << 3);
-	MR(infra, 0xc0) = (1u << 17);
+	/* setclr semantics: CLR registers enable (SET disables);
+	 * 0xa8=IFR4_CLR bit3 CLDMA bclk, 0xc4=IFR5_CLR bit17 MCU PM. */
+	MR(infra, 0xa8) = (1u << 3);
+	MR(infra, 0xc4) = (1u << 17);
 }
 
 static int md_power_on(void)
