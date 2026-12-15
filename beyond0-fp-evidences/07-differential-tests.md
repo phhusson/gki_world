@@ -919,7 +919,8 @@ identity was also observed with INT_MASK=0 before `gkiw-itmonw`.)
 ### PPMPU fail-info SMC (2026-12-15)
 
 `gkiw-ppmpu.ko` (`/proc/ppmpu`) mirrors the vendor IRQ-handler
-SMC: coherent physical page, `SMC_CMD_CHECK_PPMPU_CH_NUM
+SMC: physical page with dc civac/ivac maintenance around the SMC,
+`SMC_CMD_CHECK_PPMPU_CH_NUM
 (0x8200211b, 4, 28, 0)` → `0x0`, then
 `SMC_CMD_GET_PPMPU_FAIL_INFO (0x8200211a, pa, (dir<<16)|ch, 0)`
 for channels 0..3 × READ/WRITE. Return values are
