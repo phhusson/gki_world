@@ -1,8 +1,42 @@
 diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
-index d7293977f..6fd69c653 100644
+index d7293977f..e547350a6 100644
 --- a/drivers/soc/mediatek/Kconfig
 +++ b/drivers/soc/mediatek/Kconfig
-@@ -90,3 +90,11 @@ config MTK_SOCINFO
+@@ -69,6 +69,33 @@ config MTK_MMSYS
+ 	  Say yes here to add support for the MediaTek Multimedia
+ 	  Subsystem (MMSYS).
+ 
++config MTK_MT6739_VDEC_PROBE
++	tristate "MediaTek MT6739 VDEC read-only reset probe"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on COMMON_CLK
++	help
++	  Bring-up probe for the MT6739 video decoder.  It powers the VDEC
++	  and MM power domains, enables the VDEC/LARB gates and logs the
++	  register blocks' reset values.  It writes no decoder register.
++
++config MTK_MT6739_DEVINFO
++	tristate "MediaTek MT6739 efuse devinfo"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on OF
++	help
++	  Read the efuse segments that the MTK preloader/LK pass to the
++	  kernel in /chosen/atag,devinfo and expose them through
++	  /proc/efuse and /dev/devmap.  The driver can also fall back to
++	  the LK device tree left at tags_addr.
++
++config MTK_MT6739_LOGSTORE
++	tristate "MediaTek MT6739 preloader/LK log store"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on OF
++	help
++	  Expose the reserved DRAM region where the MTK preloader and LK
++	  keep their console as /proc/lk.
++
+ config MTK_SVS
+ 	tristate "MediaTek Smart Voltage Scaling(SVS)"
+ 	depends on NVMEM_MTK_EFUSE && NVMEM
+@@ -90,3 +117,11 @@ config MTK_SOCINFO
  	  manufacturer name, marketing name and soc name.
  
  endmenu
@@ -15,28 +49,34 @@ index d7293977f..6fd69c653 100644
 +	  powers MD1, publishes the CCIF handshake, loads the firmware and
 +	  services the CCIF interrupt for the HS1/HS2 handshake.
 diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
-index 0665573e3..325c4a54b 100644
+index 0665573e3..892a2f093 100644
 --- a/drivers/soc/mediatek/Makefile
 +++ b/drivers/soc/mediatek/Makefile
-@@ -9,3 +9,4 @@ obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o
+@@ -7,5 +7,9 @@ obj-$(CONFIG_MTK_PMIC_WRAP) += mtk-pmic-wrap.o
+ obj-$(CONFIG_MTK_REGULATOR_COUPLER) += mtk-regulator-coupler.o
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o
  obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
++obj-$(CONFIG_MTK_MT6739_VDEC_PROBE) += mt6739-vdec-probe.o
++obj-$(CONFIG_MTK_MT6739_DEVINFO) += mt6739-devinfo.o
++obj-$(CONFIG_MTK_MT6739_LOGSTORE) += mt6739-logstore.o
  obj-$(CONFIG_MTK_SVS) += mtk-svs.o
  obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
 +obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
 diff --git a/drivers/soc/mediatek/mt6765-ccci.c b/drivers/soc/mediatek/mt6765-ccci.c
 new file mode 100644
-index 000000000..eefe00c80
+index 000000000..e760823c6
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-ccci.c
-@@ -0,0 +1,6304 @@
+@@ -0,0 +1,5978 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
-+ * Minimal MT6765 CCCI boot driver.
++ * MT6765 CCCI modem driver.
 + *
-+ * Brings up the MD1 core, publishes the CCIF SRAM handshake, releases the
-+ * boot vector and services the CCIF interrupt so the APSYS side can complete
-+ * HS1/HS2 (the vendor FSM protocol).  This is intentionally small: it is the
-+ * scaffolding needed before the full CCCI port/CLDMA layer.
++ * Powers on MD1 (LK preloads/authenticates the firmware),
++ * runs the CCIF HS1/HS2 handshake, then serves the MD's
++ * ring-1 RPC, ring-4 FS proxy and ring-5 AT (GSM0710 mux)
++ * traffic, brings the modem through EFUN/attach, and
++ * exposes the CLDMA data path as the ccmni0 netdev.
 + */
 +
 +#include <linux/bitops.h>
@@ -87,12 +127,8 @@ index 000000000..eefe00c80
 +#define SPM_MD_SRAM_ISO_CON	0x394
 +#define SPM_MD_EXTRA_PWR_CON	0x398
 +
-+#define INFRA_IFR3_SET		0x88
-+#define INFRA_IFR4_SET		0xa4
-+#define INFRA_IFR5_SET		0xc0
 +/* setclr gate semantics (clk-mt6765): SET write disables,
 + * CLR write enables, STA reads state. */
-+#define INFRA_IFR3_CLR		0x8c
 +#define INFRA_IFR4_CLR		0xa8
 +#define INFRA_IFR5_CLR		0xc4
 +#define INFRA_IFR3_STA		0x94
@@ -110,7 +146,6 @@ index 000000000..eefe00c80
 +#define INFRA_PROT_CLR		0x2a4
 +
 +#define MD_RGU_BASE		0x200f0000
-+#define MD_RGU_WDT_OFF		0x100
 +
 +/* CLDMA AP registers (DT: 0x10014000 AO, 0x1021b000 PDN). */
 +#define CLDMA_AO_BASE		0x10014000
@@ -189,8 +224,6 @@ index 000000000..eefe00c80
 +#define AP_RT_V2_SIZE		0xdc
 +#define AP_RT_V2_1_SIZE		0x9c
 +#define FEATURE_MULTI_MD_MPU	27
-+#define RT_MINIMAL		0	/* bisect: send only BOOT_INFO */
-+#define FORCE_V2		0	/* bisect: use the v2 capability packet */
 +#define CCCI_SMEM_SIZE_DBM	160
 +#define CCCI_SMEM_SIZE_DBM_GUARD 8
 +
@@ -910,7 +943,7 @@ index 000000000..eefe00c80
 +	u32 w = rd(c, c->ccif_ap,
 +		   CCIF_CHDATA + 0x10 + 4 + (FEATURE_MULTI_MD_MPU & ~3u));
 +	u8 f27 = (w >> ((FEATURE_MULTI_MD_MPU & 3u) * 8)) & 0xff;
-+	bool v21 = (f27 & 0x0f) >= 2 && !FORCE_V2;
++	bool v21 = (f27 & 0x0f) >= 2;
 +	u32 pkt = (v21 ? AP_RT_V2_1_SIZE : AP_RT_V2_SIZE) + 16;
 +
 +	/* Vendor order: prepare smem runtime data first, then
@@ -2418,111 +2451,6 @@ index 000000000..eefe00c80
 +	return &ccci_fs_handles[handle - 1];
 +}
 +
-+/* Recursive folder statistics for FS GetFolderSize (0x1022). */
-+struct ccci_fs_stats {
-+	u64 size;
-+	u32 nfiles;
-+	u32 ndirs;
-+};
-+
-+static void ccci_fs_stats_tree(const char *pathstr,
-+			       struct ccci_fs_stats *st, int depth);
-+
-+struct ccci_fs_walk {
-+	struct dir_context ctx;
-+	struct ccci_fs_stats *st;
-+	char path[512];
-+	int depth;
-+};
-+
-+static bool ccci_fs_walk_actor(struct dir_context *ctx, const char *name,
-+			       int namlen, loff_t off, u64 ino, unsigned type)
-+{
-+	struct ccci_fs_walk *w = container_of(ctx, struct ccci_fs_walk, ctx);
-+	char child[512];
-+	size_t pl;
-+
-+	if ((namlen == 1 && name[0] == '.') ||
-+	    (namlen == 2 && name[0] == '.' && name[1] == '.'))
-+		return false;
-+	pl = strlen(w->path);
-+	if (pl + 1 + (size_t)namlen >= sizeof(child))
-+		return false;
-+	memcpy(child, w->path, pl);
-+	child[pl] = '/';
-+	memcpy(child + pl + 1, name, namlen);
-+	child[pl + 1 + namlen] = '\0';
-+	ccci_fs_stats_tree(child, w->st, w->depth + 1);
-+	return false;
-+}
-+
-+static void ccci_fs_stats_tree(const char *pathstr,
-+			       struct ccci_fs_stats *st, int depth)
-+{
-+	struct path kp;
-+	struct inode *inode;
-+
-+	if (kern_path(pathstr, 0, &kp))
-+		return;
-+	inode = kp.dentry->d_inode;
-+	if (S_ISREG(inode->i_mode)) {
-+		st->size += i_size_read(inode);
-+		st->nfiles++;
-+	} else if (S_ISDIR(inode->i_mode) && depth < 4) {
-+		struct ccci_fs_walk w;
-+		struct file *f;
-+
-+		st->ndirs++;
-+		memset(&w, 0, sizeof(w));
-+		w.ctx.actor = ccci_fs_walk_actor;
-+		w.st = st;
-+		w.depth = depth;
-+		strscpy(w.path, pathstr);
-+		f = filp_open(pathstr, O_RDONLY | O_DIRECTORY, 0);
-+		if (!IS_ERR(f)) {
-+			iterate_dir(f, &w.ctx);
-+			filp_close(f, NULL);
-+		}
-+	}
-+	path_put(&kp);
-+}
-+
-+static int ccci_fs_folder_stats(const char *rel, char drive,
-+				struct ccci_fs_stats *st)
-+{
-+	char full[512];
-+	struct path kp;
-+	int idx = ccci_fs_drive_index(drive);
-+
-+	memset(st, 0, sizeof(*st));
-+	if (ccci_fs_is_deleted(rel, drive))
-+		return -ENOENT;
-+	snprintf(full, sizeof(full), "/tmp/%c/%s", drive ? drive : 'Z',
-+		 rel);
-+	if (kern_path(full, 0, &kp) == 0) {
-+		bool isdir = S_ISDIR(kp.dentry->d_inode->i_mode);
-+
-+		path_put(&kp);
-+		if (!isdir)
-+			return -2;	/* stock: not a folder */
-+		ccci_fs_stats_tree(full, st, 0);
-+		return 0;
-+	}
-+	if (idx >= 0) {
-+		snprintf(full, sizeof(full), "%s%s",
-+			 ccci_fs_drive_roots[idx], rel);
-+		if (kern_path(full, 0, &kp) == 0) {
-+			bool isdir = S_ISDIR(kp.dentry->d_inode->i_mode);
-+
-+			path_put(&kp);
-+			if (!isdir)
-+				return -2;	/* stock: not a folder */
-+			ccci_fs_stats_tree(full, st, 0);
-+			return 0;
-+		}
-+	}
-+	return -ENOENT;
-+}
 +
 +/* Fragment reassembly state (reset on MD power-cycle retry). */
 +static u8 ccci_agg[32768];
@@ -3890,8 +3818,6 @@ index 000000000..eefe00c80
 +		int cmd3_idx = 0;
 +		int cmd4_idx = 0;
 +		int cmd9v_idx = 0;
-+		int efun_idx = 0;
-+		bool efun_raw_done = false;
 +		int ccism_done_at = -1;
 +		bool ccism_done_sent = false;
 +		int sabm_idx = 0;
@@ -4206,8 +4132,6 @@ index 000000000..eefe00c80
 +							cmd3_idx = 0;
 +							cmd4_idx = 0;
 +							cmd9v_idx = 0;
-+							efun_idx = 0;
-+							efun_raw_done = false;
 +							sabm_idx = 0;
 +							sabm_wait = false;
 +							sabm_started = false;
@@ -4472,29 +4396,8 @@ index 000000000..eefe00c80
 +					}
 +				} else if (at_sent == 8 &&
 +					   hs2_iters > stage_iters + 300) {
-+					/* TEMPORARY isolation probe: EFUN
-+					 * transitions in a minimal session
-+					 * (only SABMs done, no AT init yet).
-+					 * Stock accepts 0->1->3 here; ours
-+					 * refuses after full init. */
-+					static const char *const efunprobe[] = {
-+						"AT+EFUN?\r",
-+						"AT+EFUN=1\r",
-+						"AT+EFUN?\r",
-+						"AT+EFUN=3\r",
-+						"AT+EFUN?\r",
-+					};
-+
-+					if (efun_idx < 0) { /* probe disabled: test latch */
-+						ccci_gsm_send(c, 59, 0xEF,
-+							  efunprobe[efun_idx],
-+							  strlen(efunprobe[efun_idx]));
-+						efun_idx++;
-+						stage_iters = hs2_iters;
-+					} else {
-+						at_sent = 9;
-+						stage_iters = hs2_iters;
-+					}
++					at_sent = 9;
++					stage_iters = hs2_iters;
 +				} else if (at_sent == 9 &&
 +					   hs2_iters > stage_iters + 15) {
 +					/* Stock RIL init on DLCI59
@@ -5148,177 +5051,6 @@ index 000000000..eefe00c80
 +	return IRQ_HANDLED;
 +}
 +
-+static int ccci_read_image(struct mtk_ccci *c)
-+{
-+	struct file *f;
-+	loff_t pos = 0;
-+	u8 *buf;
-+	ssize_t n;
-+	int ret = 0;
-+
-+	f = filp_open("/dev/mmcblk0p22", O_RDONLY, 0);
-+	if (IS_ERR(f))
-+		return PTR_ERR(f);
-+
-+	buf = kvmalloc(1 << 20, GFP_KERNEL);
-+	if (!buf) {
-+		ret = -ENOMEM;
-+		goto out;
-+	}
-+
-+	/* md1rom section: header at 4, data at 0x204, size from dsize. */
-+	{
-+		u8 hdr[0x200];
-+		u32 dsize, hsz, mdsize;
-+		u64 rom_src, rom_len;
-+
-+		n = kernel_read(f, hdr, 0x200, &pos);
-+		if (n != 0x200) {
-+			ret = -EIO;
-+			goto free;
-+		}
-+		pos = 4;
-+		n = kernel_read(f, hdr, 0x200, &pos);
-+		if (n != 0x200) {
-+			ret = -EIO;
-+			goto free;
-+		}
-+		dsize = get_unaligned_le32(hdr + 0);
-+		hsz = get_unaligned_le32(hdr + 48);
-+		rom_src = 4 + hsz;
-+		rom_len = dsize - rom_src;
-+		dev_info(c->dev, "image: dsize=%#x hdr=%u rom=%#llx\n",
-+			 dsize, hsz, rom_len);
-+		if (rom_len > MDRAM_SIZE) {
-+			ret = -EINVAL;
-+			goto free;
-+		}
-+		{
-+			u64 off = 0;
-+
-+			pos = rom_src;
-+			while (off < rom_len) {
-+				size_t want = (rom_len - off) > (1 << 20) ?
-+					(1 << 20) : (rom_len - off);
-+
-+				n = kernel_read(f, buf, want, &pos);
-+				if (n <= 0) {
-+					ret = -EIO;
-+					goto free;
-+				}
-+				memcpy_toio(c->mdram + off, buf, n);
-+				off += n;
-+			}
-+		}
-+
-+		/* CHECK_HEADER modem image at dsize, data at +0x200. */
-+		pos = dsize;
-+		n = kernel_read(f, hdr, 0x200, &pos);
-+		if (n != 0x200) {
-+			ret = -EIO;
-+			goto free;
-+		}
-+		mdsize = get_unaligned_le32(hdr + 176);
-+		if (mdsize == 0 || mdsize > 0x4000000) {
-+			ret = -EINVAL;
-+			goto free;
-+		}
-+		{
-+			u64 off = 0;
-+
-+			pos = (loff_t)dsize + 0x200;
-+			while (off < mdsize) {
-+				size_t want = (mdsize - off) > (1 << 20) ?
-+					(1 << 20) : (mdsize - off);
-+
-+				n = kernel_read(f, buf, want, &pos);
-+				if (n <= 0) {
-+					ret = -EIO;
-+					goto free;
-+				}
-+				memcpy_toio(c->mdram + 0x1700000 + off, buf, n);
-+				off += n;
-+			}
-+		}
-+	}
-+free:
-+	kvfree(buf);
-+out:
-+	filp_close(f, NULL);
-+	return ret;
-+}
-+
-+static int ccci_load_main_image(struct mtk_ccci *c)
-+{
-+	struct file *f;
-+	loff_t pos;
-+	u8 hdr[0x200];
-+	u8 *buf;
-+	ssize_t n;
-+	u32 mdsize, total;
-+	u64 off;
-+	int ret = 0;
-+
-+	f = filp_open("/dev/mmcblk0p22", O_RDONLY, 0);
-+	if (IS_ERR(f))
-+		return PTR_ERR(f);
-+
-+	/* The main modem image in md1img: a CHECK_HEADER section at
-+	 * 0x159eb64 (platform MT6765_S00).  Its 0x200-byte header is
-+	 * followed by the image; the vendor copies the whole thing to
-+	 * img_info[IMG_MD].address (the MD image base, 0x8e000000).
-+	 */
-+	pos = 0x159eb64;
-+	n = kernel_read(f, hdr, sizeof(hdr), &pos);
-+	if (n != (ssize_t)sizeof(hdr)) {
-+		ret = -EIO;
-+		goto out;
-+	}
-+	if (memcmp(hdr, "CHECK_HEADER", 12)) {
-+		dev_err(c->dev, "main image: bad magic %*phN\n", 12, hdr);
-+		ret = -EINVAL;
-+		goto out;
-+	}
-+	mdsize = get_unaligned_le32(hdr + 176);
-+	dev_info(c->dev,
-+		 "MT6765 hdr: platform=%.16s img_size=%#x dsp_off=%#x dsp_size=%#x\n",
-+		 hdr + 24, mdsize, get_unaligned_le32(hdr + 184),
-+		 get_unaligned_le32(hdr + 188));
-+	if (mdsize == 0 || mdsize > 0x3000000) {
-+		ret = -EINVAL;
-+		goto out;
-+	}
-+	total = 0x200 + mdsize;
-+
-+	buf = kvmalloc(1 << 20, GFP_KERNEL);
-+	if (!buf) {
-+		ret = -ENOMEM;
-+		goto out;
-+	}
-+	pos = 0x159eb64;	/* include the CHECK_HEADER itself */
-+	off = 0;
-+	while (off < total) {
-+		size_t want = (total - off) > (1 << 20) ? (1 << 20) :
-+			      (total - off);
-+
-+		n = kernel_read(f, buf, want, &pos);
-+		if (n <= 0) {
-+			ret = -EIO;
-+			break;
-+		}
-+		memcpy_toio(c->mdram + off, buf, n);
-+		off += n;
-+	}
-+	kvfree(buf);
-+	if (!ret)
-+		dev_info(c->dev, "main image loaded @0x8e000000 (%#llx bytes)\n",
-+			 off);
-+out:
-+	filp_close(f, NULL);
-+	return ret;
-+}
-+
-+/* Inverse of the power-on sequence in ccci_md_power_on(). */
 +static void ccci_md_power_off(struct mtk_ccci *c)
 +{
 +	wr(c, c->spm, SPM_MD1_PWR_CON,
@@ -5597,27 +5329,24 @@ index 000000000..eefe00c80
 +};
 +ATTRIBUTE_GROUPS(ccci);
 +
-+/* TEMPORARY diagnostic: dump LK ccci tags (phys 0x9fff0000,
-+ * from DT /chosen ccci,modem_info_v2) to locate the CCB
-+ * cacheable region (ccb_info tag) for DHL log access.
-+ */
++/* Locate the CCB cacheable region from the LK ccci tags
++ * (phys 0x9fff0000, DT /chosen ccci,modem_info_v2): walk the
++ * tag list silently and record the ccb_info base address for
++ * DHL log access. */
 +static phys_addr_t ccci_ccb_base;
-+static u32 ccci_ccb_size;
 +
-+static void ccci_dump_lk_tags(struct device *dev)
++static void ccci_parse_ccb_info(struct device *dev)
 +{
 +	void __iomem *base;
 +	u32 off = 0;
 +	int i;
 +
 +	base = ioremap(0x9fff0000, 0x10000);
-+	if (!base) {
-+		dev_info(dev, "lktags ioremap failed\n");
++	if (!base)
 +		return;
-+	}
 +	for (i = 0; i < 40; i++) {
 +		char name[65];
-+		u32 doff, dsize, next, k;
++		u32 doff, dsize, next;
 +
 +		if (off + 76 > 0x10000)
 +			break;
@@ -5626,30 +5355,14 @@ index 000000000..eefe00c80
 +		doff = readl(base + off + 64);
 +		dsize = readl(base + off + 68);
 +		next = readl(base + off + 72);
-+		dev_info(dev, "lktag %d %s off=%#x size=%#x next=%#x\n",
-+			 i, name, doff, dsize, next);
-+		if (!strcmp(name, "ccb_info") && dsize >= 12) {
-+			u64 addr = (u64)readl(base + doff) |
-+				((u64)readl(base + doff + 4) << 32);
-+			u32 sz = readl(base + doff + 8);
-+
-+			ccci_ccb_base = addr;
-+			ccci_ccb_size = sz;
++		if (!strcmp(name, "ccb_info") && dsize >= 12 &&
++		    doff + 12 <= 0x10000) {
++			ccci_ccb_base = (phys_addr_t)readl(base + doff) |
++				((phys_addr_t)readl(base + doff + 4) << 32);
 +			dev_info(dev, "CCB_INFO addr=%#llx size=%#x\n",
-+				 (unsigned long long)addr, sz);
-+		}
-+		if ((!strcmp(name, "md1_bank4_cache_info") ||
-+		     !strcmp(name, "md1_bank4_cache_layout") ||
-+		     !strcmp(name, "ccb_info")) && dsize && dsize <= 4096) {
-+			for (k = 0; k < dsize; k += 16) {
-+				u32 w0 = readl(base + doff + k);
-+				u32 w1 = readl(base + doff + k + 4);
-+				u32 w2 = readl(base + doff + k + 8);
-+				u32 w3 = readl(base + doff + k + 12);
-+
-+				dev_info(dev, "lktagdata %s +%#x: %08x %08x %08x %08x\n",
-+					 name, k, w0, w1, w2, w3);
-+			}
++				 (unsigned long long)ccci_ccb_base,
++				 readl(base + doff + 8));
++			break;
 +		}
 +		if (!next)
 +			break;
@@ -5659,7 +5372,7 @@ index 000000000..eefe00c80
 +}
 +
 +
-+/* DHL ICD control/log drain (diagnostic): replicate stock
++/* DHL ICD control/log drain (sysfs-triggered): replicate stock
 + * md_monitor Send_dhl_cmd framing over the CCB page ring
 + * (libccci_util write_alloc/write_done/read_get semantics)
 + * so the modem emits NAS traces (cfg0 ctrl responses,
@@ -6180,7 +5893,7 @@ index 000000000..eefe00c80
 +		ccci_dhl_poll_one(c, 2) + ccci_dhl_poll_one(c, 18);
 +}
 +
-+/* TEMPORARY diagnostic: scan CCB DHL exception (cfg1) and
++/* Diagnostic: scan CCB DHL exception (cfg1) and
 + * PS (cfg2) DL buffers for NAS/modem log strings at EE.
 + * Buffer offsets per vendor ccb_configs sequential layout:
 + * cfg0 dl+ul = 65536, cfg1 dl @65536 len 122880,
@@ -6210,7 +5923,7 @@ index 000000000..eefe00c80
 +		dev_info(c->dev, "ccb ioremap failed\n");
 +		return;
 +	}
-+	/* TEMPORARY: ctrl headers (read/write indices show
++	/* Ctrl headers (read/write indices show
 +	 * whether the modem logged anything at all). */
 +	{
 +		int i, k;
@@ -6294,7 +6007,7 @@ index 000000000..eefe00c80
 +	c->cldma_pdn = devm_ioremap(&pdev->dev, CLDMA_PDN_BASE, 0x1000);
 +	c->ap_wdt = devm_ioremap(&pdev->dev, 0x10007000, 0x1000);
 +	c->smem = devm_ioremap(&pdev->dev, 0x78000000, CCCI_SMEM_SIZE);
-+	ccci_dump_lk_tags(&pdev->dev);
++	ccci_parse_ccb_info(&pdev->dev);
 +	c->mdram = devm_ioremap(&pdev->dev, MDRAM_BASE, MDRAM_SIZE);
 +	if (!c->spm || !c->infra || !c->ccif_ap || !c->ccif_md ||
 +	    !c->mdpll || !c->mdreg || !c->mdrgu || !c->stats ||

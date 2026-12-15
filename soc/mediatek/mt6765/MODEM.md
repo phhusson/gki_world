@@ -3098,3 +3098,17 @@ hardening of adbd desync, IPv6/CLAT if wanted.
   variants were measured worse and discarded).  Modem
   attach + ping regression passes.  ACM console gained an
   `adbdlog` command (cat /adbd.log) for field diagnosis.
+
+## Update (Dec 15, session 118): modem driver cleanup
+
+- Removed dead code from mt6765-ccci.c (6304 -> 5978 lines):
+  legacy md1img loaders (superseded by LK preload), the
+  unused FS folder-stats cluster, the latched-off EFUN
+  isolation probe stage and its variables, unused defines
+  (IFR3/4/5 SET, IFR3 CLR, MD_RGU_WDT_OFF, RT_MINIMAL,
+  FORCE_V2 bisect macros).  Trimmed LK-tag dump to a silent
+  ccb_info parse (boot log spam gone); dropped the unused
+  ccb_size store.  Driver now builds warning-free.
+- Verified: full build clean; attach + ping regression
+  passes (CGPADDR IPv4 assigned, ping 8.8.8.8 2/2).
+  Patch 0018 regenerated, reverse-check clean.
