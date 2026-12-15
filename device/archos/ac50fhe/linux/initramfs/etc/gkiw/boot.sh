@@ -1,8 +1,5 @@
 #!/bin/sh
-# Archos 50f Helium boot hook: route the loudspeaker at -20 dB.
-#
-# The digital gain control has 1 dB steps with 0 dB at value 84, so 64 is
-# -20 dB.  RX3 MIX1 INP1 = 3 selects I2S RX1 as the source.
+# Archos 50f Helium boot hook: audio routing and board setup.
 
 # EM3071x light/proximity sensor is an out-of-tree module.
 [ -e /lib/modules/em3071x.ko ] && insmod /lib/modules/em3071x.ko
@@ -25,9 +22,12 @@
 	done
 ) &
 
-# Bring up the modem Q6 (rmtfs serves its EFS).  The QMI services appear a
-# few seconds later; gkiw-modem-scan brings the modem online and scans.
-[ -x /bin/gkiw-modem-up ] && /bin/gkiw-modem-up
+# Do NOT auto-start the modem Q6: its apr_audio_svc firmware takes over the
+# LPASS audio block at boot, after which direct mainline LPASS playback
+# stalls with an ALSA DMA/IRQ timeout until the next reboot.  This unit has
+# no SIM.  /bin/gkiw-modem-up is still available manually for experiments
+# (starting it breaks audio until reboot).
+# [ -x /bin/gkiw-modem-up ] && /bin/gkiw-modem-up
 
 # Battery protection daemon (backlight off below 30%, restore at 60%).
 [ -x /etc/gkiw/power.sh ] && /etc/gkiw/power.sh >/dev/null 2>&1 &
@@ -39,6 +39,50 @@ while [ ! -e /dev/snd/pcmC0D0p ] && [ "$i" -lt 50 ]; do
 done
 [ -e /dev/snd/pcmC0D0p ] || exit 0
 
-/bin/gkiw-amixer set "RX3 Digital Volume" 64
-/bin/gkiw-amixer set "SPK DAC Switch" 1
-/bin/gkiw-amixer set "RX3 MIX1 INP1" 3
+AMIXER=/bin/gkiw-amixer
+
+# Digital gain has 1 dB steps with 0 dB at 84, so 64 is -20 dB.
+$AMIXER set "RX1 Digital Volume" 64
+$AMIXER set "RX2 Digital Volume" 64
+$AMIXER set "RX3 Digital Volume" 64
+
+# Speaker: PMIC class-D amp on the RX3 chain, fed from I2S RX1.
+route_speaker() {
+	$AMIXER set "SPK DAC Switch" 0
+	$AMIXER set "RX3 MIX1 INP1" 0
+	$AMIXER set "HPHL" 0
+	$AMIXER set "HPHR" 0
+	$AMIXER set "RX1 MIX1 INP1" 0
+	$AMIXER set "RX2 MIX1 INP1" 0
+	$AMIXER set "RDAC2 MUX" 0
+	$AMIXER set "SPK DAC Switch" 1
+	$AMIXER set "RX3 MIX1 INP1" 3
+}
+
+# Headphones: stereo HPHL/HPHR PA via RX1 (left) and RX2 (right) chains.
+# HPHL/HPHR enum: 0 = ZERO, 1 = Switch; RDAC2 MUX enum: 0 = RX1, 1 = RX2.
+route_headphones() {
+	$AMIXER set "SPK DAC Switch" 0
+	$AMIXER set "RX3 MIX1 INP1" 0
+	$AMIXER set "RX1 MIX1 INP1" 3
+	$AMIXER set "RX2 MIX1 INP1" 4
+	$AMIXER set "RDAC2 MUX" 1
+	$AMIXER set "HPHL" 1
+	$AMIXER set "HPHR" 1
+}
+
+(
+	last=
+	while true; do
+		if /bin/gkiw-jack -q "Headset Jack"; then
+			cur=headphones
+		else
+			cur=speaker
+		fi
+		if [ "$cur" != "$last" ]; then
+			route_$cur >/dev/null 2>&1
+			last=$cur
+		fi
+		sleep 1
+	done
+) &

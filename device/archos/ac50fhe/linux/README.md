@@ -99,14 +99,29 @@ placeholder, and an 8 s LE scan reports nearby advertisers (e.g.
 `rssi=-58`). Classic (BR/EDR) inquiry is available too (`CONFIG_BT_BREDR=y`)
 but bluez tools are not in the initramfs yet.
 
+## Audio
+
+Playback and capture use the direct mainline LPASS/codec path described in
+[`soc/qcom/msm8909/README.md`](../../../../soc/qcom/msm8909/README.md). The
+boot hook routes to the loudspeaker by default and to stereo headphones when
+`gkiw-jack` sees an inserted jack on the MBHC input (`Archos 50f Helium
+Headset Jack`), muting the other path. Jack detection needs the stock MBHC DT
+properties in the codec node (`qcom,hphl-jack-type-normally-open`,
+`qcom,mbhc-vthreshold-low/high`): with them plug/unplug fires the MBHC switch
+IRQ and updates `Headphone Jack`/`Mic Jack`. 3-pole headphones report
+`headphone=1 microphone=0`.
+
 ## Modem (Q6)
 
 The modem Q6 is a separate remoteproc (`4080000.remoteproc`) with the stock
-`mba.mbn` + `modem.mdt`/`modem.b*` firmware. `gkiw-modem-up` (run by the boot
-hook) serves its EFS through `rmtfs` on the `modemst1`/`modemst2`/`fsc`/`fsg`
-partitions and starts the remoteproc. QMI is then available over QRTR: the
-control service and all the QMI services are published on **QRTR node 0**
-(`qmicli -d qrtr://0`, not node 1).
+`mba.mbn` + `modem.mdt`/`modem.b*` firmware. The boot hook no longer starts
+it automatically: its `apr_audio_svc` firmware takes over LPASS around 10 s
+after boot and direct mainline playback then stalls until reboot (see the
+shared MSM8909 README). Run `/bin/gkiw-modem-up` manually for modem
+experiments; it serves the EFS through `rmtfs` on the
+`modemst1`/`modemst2`/`fsc`/`fsg` partitions and starts the remoteproc. QMI
+is then available over QRTR: the control interface and all the QMI services
+are published on **QRTR node 0** (`qmicli -d qrtr://0`, not node 1).
 
 A freshly booted modem reports `shutting-down`; `gkiw-modem-scan` brings it
 online and runs a NAS network scan. With no SIM the UIM reports

@@ -458,6 +458,32 @@ Device overlays can apply those at boot (ac50fhe does, at -20 dB), so plain
 `gkiw-aplay` works. `gkiw-audiotest [secs] [Hz]` plays a tone and compares the
 accelerometer RMS idle vs playing; 200 Hz gives about 3.7-4.0x on ac50fhe.
 
+Headphone playback (stereo HPHL/HPHR, speaker muted):
+
+```text
+gkiw-amixer set "SPK DAC Switch" 0
+gkiw-amixer set "RX3 MIX1 INP1" 0         # mute speaker path
+gkiw-amixer set "RX1 Digital Volume" 64
+gkiw-amixer set "RX2 Digital Volume" 64
+gkiw-amixer set "RX1 MIX1 INP1" 3         # RX1 (left)
+gkiw-amixer set "RX2 MIX1 INP1" 4         # RX2 (right)
+gkiw-amixer set "RDAC2 MUX" 1             # RX2
+gkiw-amixer set "HPHL" 1                  # Switch
+gkiw-amixer set "HPHR" 1                  # Switch
+gkiw-aplay 3 440 segment                  # left, right, both
+```
+
+Jack detection uses the PM8909 MBHC. The board DT needs the stock
+properties `qcom,hphl-jack-type-normally-open` (stock
+`qcom,msm-mbhc-hphl-swh = <1>`, GND normally closed) and the standard
+`qcom,mbhc-vthreshold-{low,high}` arrays; without them the switch IRQ never
+fires and button detection is disabled. With them the MBHC switch IRQ
+reports `Headphone Jack` (and `Mic Jack` for a 4-pole headset) through the
+ASoC jack, exposed as `SW_HEADPHONE_INSERT` on the `Archos 50f Helium
+Headset Jack` input device. `gkiw-jack [-q] [name]` reads that switch state,
+and the ac50fhe boot hook polls it to switch between the speaker and
+headphone routes. 3-pole headphones report `headphone=1 microphone=0`.
+
 Handset capture (AMIC1 -> ADC1, mic bias 2.8 V):
 
 ```text
@@ -471,8 +497,8 @@ matching the stock layout (playback on MI2S0, capture on MI2S2). Recording
 1 kHz while `gkiw-aplay 6 1000` plays shows a clear 1 kHz peak (Goertzel ~660
 vs ~0.4 idle), which is also the quickest way to check the speaker headlessly.
 
-Still open: headphone/earpiece routing and jack detection, analog gain tables,
-and the Q6/AFE voice path.
+Still open: earpiece routing, headset-mic capture, analog gain tables, and
+the Q6/AFE voice path.
 
 ### Audio power management
 
@@ -484,6 +510,16 @@ LPASS PCNOC clocks) makes it report `ABTimeout: AHB Bus hang is detected` and
 crash/recover in a loop. The audio clocks and codec rails are therefore left
 always-on. A proper audio idle policy needs the modem audio service to be
 quiesced or disabled first.
+
+Separately, booting the modem Q6 itself breaks the direct LPASS path: about
+10 s after boot (when the `apr_audio_svc` firmware starts) playback begins to
+stall — `gkiw-aplay` writes ~12 periods then fails with `EIO` (ALSA
+"playback write timeout (DMA or IRQ trouble?)", `hw_ptr` stuck) and every
+later stream fails until reboot. Stopping remoteproc0 after the fact does not
+recover it, while playback before Q6 boots works repeatedly. Since this unit
+has no SIM and audio uses the direct LPASS path rather than the Q6 AFE, the
+ac50fhe boot hook no longer auto-starts `gkiw-modem-up`; run it manually only
+if modem bring-up is needed (audio works again after reboot).
 
 A stale build made this show up in a confusing way. Restoring the baseline
 audio sources with `cp -a` preserved their old mtimes, so `make` reused the
