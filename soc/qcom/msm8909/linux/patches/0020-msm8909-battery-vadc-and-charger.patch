@@ -1,0 +1,304 @@
+diff --git a/arch/arm/boot/dts/qcom/qcom-pm8909.dtsi b/arch/arm/boot/dts/qcom/qcom-pm8909.dtsi
+index b632a1883..cfdb76d50 100644
+--- a/arch/arm/boot/dts/qcom/qcom-pm8909.dtsi
++++ b/arch/arm/boot/dts/qcom/qcom-pm8909.dtsi
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include <dt-bindings/input/linux-event-codes.h>
+ #include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/iio/qcom,spmi-vadc.h>
+ #include <dt-bindings/spmi/spmi.h>
+ 
+ &spmi_bus {
+@@ -96,6 +97,48 @@ pm8909_bms: vm-bms@4000 {
+ 			status = "disabled";
+ 		};
+ 
++		pm8909_vadc: adc@3100 {
++			compatible = "qcom,spmi-vadc";
++			reg = <0x3100>;
++			interrupts = <0x0 0x31 0x0 IRQ_TYPE_EDGE_RISING>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			#io-channel-cells = <1>;
++
++			channel@0 {
++				reg = <VADC_USBIN>;
++				qcom,pre-scaling = <1 10>;
++			};
++			channel@6 {
++				reg = <VADC_VBAT_SNS>;
++			};
++			channel@7 {
++				reg = <VADC_VSYS>;
++				qcom,pre-scaling = <1 3>;
++			};
++			channel@8 {
++				reg = <VADC_DIE_TEMP>;
++			};
++			channel@9 {
++				reg = <VADC_REF_625MV>;
++			};
++			channel@a {
++				reg = <VADC_REF_1250MV>;
++			};
++			channel@e {
++				reg = <VADC_GND_REF>;
++			};
++			channel@f {
++				reg = <VADC_VDD_VADC>;
++			};
++			channel@30 {
++				reg = <VADC_LR_MUX1_BAT_THERM>;
++			};
++			channel@31 {
++				reg = <VADC_LR_MUX2_BAT_ID>;
++			};
++		};
++
+ 		rtc@6000 {
+ 			compatible = "qcom,pm8941-rtc";
+ 			reg = <0x6000>;
+diff --git a/drivers/power/supply/pm8916_bms_vm.c b/drivers/power/supply/pm8916_bms_vm.c
+index fce47316c..e990969bb 100644
+--- a/drivers/power/supply/pm8916_bms_vm.c
++++ b/drivers/power/supply/pm8916_bms_vm.c
+@@ -12,6 +12,8 @@
+ #include <linux/slab.h>
+ #include <linux/delay.h>
+ #include <linux/interrupt.h>
++#include <linux/debugfs.h>
++#include <linux/seq_file.h>
+ #include <linux/timekeeping.h>
+ #include <linux/mod_devicetable.h>
+ 
+@@ -22,6 +24,8 @@
+ #define PM8916_SEC_MAGIC 0xA5
+ 
+ #define PM8916_BMS_VM_STATUS1 0x08
++#define PM8916_BMS_VM_STATUS2 0x09
++#define PM8916_BMS_VM_FIFO_CNT(x) (((x) & 0xf0) >> 4)
+ #define PM8916_BMS_VM_FSM_STATE(x) (((x) & 0b00111000) >> 3)
+ #define PM8916_BMS_VM_FSM_STATE_S2 0x2
+ 
+@@ -54,6 +58,7 @@ struct pm8916_bms_vm_battery {
+ 	time64_t last_ocv_time;
+ 	unsigned int vbat_now;
+ 	unsigned int fake_ocv;
++	struct dentry *debugfs_dir;
+ };
+ 
+ static int pm8916_bms_vm_battery_get_property(struct power_supply *psy,
+@@ -202,6 +207,72 @@ static irqreturn_t pm8916_bms_vm_fifo_update_done_irq(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
++/*
++ * Raw BMS FIFO/OCV snapshot for sleep power measurement.  Power_supply
++ * has no history API; the VM-BMS hardware FIFO (S1/S2 states) and the
++ * S3 OCV register are the only autonomous during-sleep samplers on
++ * PM8916 (the VADC itself has no sample FIFO: single result register,
++ * SSPMI IIO buffered capture does not apply).  Reading the FIFO here
++ * does not consume it (the IRQ handler owns clearing).
++ */
++static int pm8916_bms_vm_fifo_show(struct seq_file *s, void *data)
++{
++	struct pm8916_bms_vm_battery *bat = s->private;
++	u16 fifo_data[8];
++	unsigned int status1, status2, ocv = 0;
++	unsigned int count;
++	int i, ret;
++
++	ret = regmap_read(bat->regmap, bat->reg + PM8916_BMS_VM_STATUS1,
++			  &status1);
++	if (ret)
++		return ret;
++	ret = regmap_read(bat->regmap, bat->reg + PM8916_BMS_VM_STATUS2,
++			  &status2);
++	if (ret)
++		return ret;
++
++	count = PM8916_BMS_VM_FIFO_CNT(status2);
++	if (count > ARRAY_SIZE(fifo_data))
++		count = ARRAY_SIZE(fifo_data);
++
++	if (count) {
++		ret = regmap_bulk_read(bat->regmap,
++				       bat->reg + PM8916_BMS_VM_BMS_FIFO_REG_0_LSB,
++				       fifo_data, count * 2);
++		if (ret)
++			return ret;
++	}
++
++	ret = regmap_bulk_read(bat->regmap,
++			       bat->reg + PM8916_BMS_VM_S3_S7_OCV_DATA0,
++			       &ocv, 2);
++	if (ret)
++		return ret;
++
++	seq_printf(s, "fsm_state=%u fifo_count=%u\n",
++		   PM8916_BMS_VM_FSM_STATE(status1), count);
++	seq_printf(s, "s3_ocv_uv=%u fake_ocv_uv=%u vbat_now_uv=%u\n",
++		   ocv * 300, bat->fake_ocv, bat->vbat_now);
++	for (i = 0; i < count; i++)
++		seq_printf(s, "fifo[%d]=%u\n", i, fifo_data[i] * 300 - 100000);
++
++	return 0;
++}
++
++static int pm8916_bms_vm_fifo_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, pm8916_bms_vm_fifo_show, inode->i_private);
++}
++
++static const struct file_operations pm8916_bms_vm_fifo_fops = {
++	.owner = THIS_MODULE,
++	.open = pm8916_bms_vm_fifo_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
+ static const struct power_supply_desc pm8916_bms_vm_battery_psy_desc = {
+ 	.name = "pm8916-bms-vm",
+ 	.type = POWER_SUPPLY_TYPE_BATTERY,
+@@ -301,6 +372,11 @@ static int pm8916_bms_vm_battery_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, bat);
+ 
++	bat->debugfs_dir = debugfs_create_dir("pm8916-bms-vm", NULL);
++	if (!IS_ERR(bat->debugfs_dir))
++		debugfs_create_file("fifo", 0444, bat->debugfs_dir, bat,
++				    &pm8916_bms_vm_fifo_fops);
++
+ 	return 0;
+ 
+ comm_error:
+@@ -369,12 +445,21 @@ static const struct of_device_id pm8916_bms_vm_battery_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, pm8916_bms_vm_battery_of_match);
+ 
++static void pm8916_bms_vm_battery_remove(struct platform_device *pdev)
++{
++	struct pm8916_bms_vm_battery *bat = platform_get_drvdata(pdev);
++
++	if (bat && !IS_ERR(bat->debugfs_dir))
++		debugfs_remove_recursive(bat->debugfs_dir);
++}
++
+ static struct platform_driver pm8916_bms_vm_battery_driver = {
+ 	.driver = {
+ 		.name = "pm8916-bms-vm",
+ 		.of_match_table = pm8916_bms_vm_battery_of_match,
+ 	},
+ 	.probe = pm8916_bms_vm_battery_probe,
++	.remove = pm8916_bms_vm_battery_remove,
+ 	.suspend = pm8916_bms_vm_battery_suspend,
+ 	.resume = pm8916_bms_vm_battery_resume,
+ };
+diff --git a/drivers/power/supply/pm8916_lbc.c b/drivers/power/supply/pm8916_lbc.c
+index c74b75b1b..6c202be71 100644
+--- a/drivers/power/supply/pm8916_lbc.c
++++ b/drivers/power/supply/pm8916_lbc.c
+@@ -43,6 +43,7 @@
+ #define PM8916_LBC_CHGR_CHG_CTRL 0x49
+ #define PM8916_LBC_CHGR_CHG_EN BIT(7)
+ #define PM8916_LBC_CHGR_PSTG_EN BIT(5)
++#define PM8916_LBC_CHGR_ON_BAT_FORCE BIT(0)
+ 
+ #define PM8916_LBC_CHGR_MIN_CURRENT 90000
+ #define PM8916_LBC_CHGR_MAX_CURRENT 1440000
+@@ -66,6 +67,8 @@ struct pm8916_lbc_charger {
+ 	unsigned int charge_voltage_safe;
+ 	unsigned int charge_current_max;
+ 	unsigned int charge_current_safe;
++	bool charge_enabled;
++	bool force_discharge;
+ };
+ 
+ static const unsigned int pm8916_lbc_charger_cable[] = {
+@@ -109,7 +112,9 @@ static int pm8916_lbc_charger_configure(struct pm8916_lbc_charger *chg)
+ 		goto error;
+ 
+ 	ret = regmap_write(chg->regmap, chg->reg[LBC_CHGR] + PM8916_LBC_CHGR_CHG_CTRL,
+-			   PM8916_LBC_CHGR_CHG_EN | PM8916_LBC_CHGR_PSTG_EN);
++			   (chg->charge_enabled ? PM8916_LBC_CHGR_CHG_EN : 0) |
++			   (chg->force_discharge ? PM8916_LBC_CHGR_ON_BAT_FORCE : 0) |
++			   PM8916_LBC_CHGR_PSTG_EN);
+ 	if (ret)
+ 		goto error;
+ 
+@@ -139,6 +144,15 @@ static int pm8916_lbc_charger_get_property(struct power_supply *psy,
+ 		val->intval = chg->charge_current_max;
+ 		return 0;
+ 
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		if (chg->force_discharge)
++			val->intval = POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE;
++		else if (chg->charge_enabled)
++			val->intval = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
++		else
++			val->intval = POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
++		return 0;
++
+ 	default:
+ 		return -EINVAL;
+ 	};
+@@ -154,6 +168,23 @@ static int pm8916_lbc_charger_set_property(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+ 		chg->charge_current_max = val->intval;
+ 		return pm8916_lbc_charger_configure(chg);
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		/* INHIBIT_CHARGE_AWAKE is mapped to plain inhibit.
++		 * FORCE_DISCHARGE sets ON_BAT_FORCE: the system runs
++		 * from the battery even with USB present (USB data
++		 * stays up) -- used to isolate the battery for power
++		 * measurement.
++		 */
++		chg->force_discharge =
++			(val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE);
++		chg->charge_enabled =
++			(val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
++		return regmap_update_bits(chg->regmap,
++					  chg->reg[LBC_CHGR] + PM8916_LBC_CHGR_CHG_CTRL,
++					  PM8916_LBC_CHGR_CHG_EN |
++					  PM8916_LBC_CHGR_ON_BAT_FORCE,
++					  (chg->charge_enabled ? PM8916_LBC_CHGR_CHG_EN : 0) |
++					  (chg->force_discharge ? PM8916_LBC_CHGR_ON_BAT_FORCE : 0));
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -164,6 +195,7 @@ static int pm8916_lbc_charger_property_is_writeable(struct power_supply *psy,
+ {
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+ 		return true;
+ 	default:
+ 		return false;
+@@ -174,6 +206,7 @@ static enum power_supply_property pm8916_lbc_charger_properties[] = {
+ 	POWER_SUPPLY_PROP_ONLINE,
+ 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
+ 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+ };
+ 
+ static irqreturn_t pm8916_lbc_charger_state_changed_irq(int irq, void *data)
+@@ -242,6 +275,9 @@ static int pm8916_lbc_charger_probe_dt(struct pm8916_lbc_charger *chg)
+ static const struct power_supply_desc pm8916_lbc_charger_psy_desc = {
+ 	.name = "pm8916-lbc-chgr",
+ 	.type = POWER_SUPPLY_TYPE_USB,
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE),
+ 	.properties = pm8916_lbc_charger_properties,
+ 	.num_properties = ARRAY_SIZE(pm8916_lbc_charger_properties),
+ 	.get_property = pm8916_lbc_charger_get_property,
+@@ -262,6 +298,7 @@ static int pm8916_lbc_charger_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	chg->dev = dev;
++	chg->charge_enabled = true;
+ 
+ 	chg->regmap = dev_get_regmap(pdev->dev.parent, NULL);
+ 	if (!chg->regmap)

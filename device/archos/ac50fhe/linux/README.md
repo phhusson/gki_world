@@ -7,10 +7,12 @@ adds the board DTS, the board config fragment, the initramfs overlay, the
 board-specific kernel patch and the bring-up evidence.
 
 Base: `msm8916-mainline/linux`, branch `wip/msm8916/6.18-rc6`. `board.dts` is
-minimal: CPU/memory from the SoC dtsi, peripheral-mode USB (ci_hdrc + ULPI
-PHY), eMMC, keys, touch, sensors, display, WiFi and PM8909 PWM, plus ramoops
-and a reserved marker page. The camera I2C bus and DW9714 focus motor are
-enabled; capture is not yet.
+copied into the patched kernel tree as
+`arch/arm/boot/dts/qcom/qcom-msm8909-archos-ac50fhe.dts` (`patches/0003` adds
+the DTB to the qcom Makefile). It describes CPU/memory from the SoC dtsi,
+peripheral-mode USB (ci_hdrc + ULPI PHY), eMMC, keys, touch, sensors, display,
+WiFi and PM8909 PWM, plus ramoops and a reserved marker page. The camera I2C
+bus and DW9714 focus motor are enabled; capture is not yet.
 
 ## Board DTS and RPM
 

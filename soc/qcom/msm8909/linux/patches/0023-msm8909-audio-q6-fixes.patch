@@ -1,0 +1,166 @@
+diff --git a/sound/soc/codecs/msm8916-wcd-digital.c b/sound/soc/codecs/msm8916-wcd-digital.c
+index 563fc6481..80f649b53 100644
+--- a/sound/soc/codecs/msm8916-wcd-digital.c
++++ b/sound/soc/codecs/msm8916-wcd-digital.c
+@@ -1157,12 +1157,18 @@ static const struct snd_soc_component_driver msm8916_wcd_digital = {
+ 	.endianness		= 1,
+ };
+ 
++/*
++ * No register cache: the modem Q6 audio service (MSM8909) resets the
++ * LPASS codec registers when it boots.  With a regcache, regmap_read()
++ * returns stale cached values and regmap_update_bits() skips rewriting
++ * cleared bits (MCLK_EN, PDM/mux controls, ...), killing playback and
++ * capture while the DMA still advances.
++ */
+ static const struct regmap_config msm8916_codec_regmap_config = {
+ 	.reg_bits = 32,
+ 	.reg_stride = 4,
+ 	.val_bits = 32,
+ 	.max_register = LPASS_CDC_TX2_DMIC_CTL,
+-	.cache_type = REGCACHE_FLAT,
+ };
+ 
+ static int msm8916_wcd_digital_probe(struct platform_device *pdev)
+diff --git a/sound/soc/qcom/apq8016_sbc.c b/sound/soc/qcom/apq8016_sbc.c
+index cde4f582b..56dbc0e7f 100644
+--- a/sound/soc/qcom/apq8016_sbc.c
++++ b/sound/soc/qcom/apq8016_sbc.c
+@@ -57,13 +57,9 @@ static struct snd_soc_jack_pin apq8016_sbc_jack_pins[] = {
+ 	},
+ };
+ 
+-static int apq8016_dai_init(struct snd_soc_pcm_runtime *rtd, int mi2s)
++static int apq8016_sbc_set_iomux(struct snd_soc_card *card,
++				 struct apq8016_sbc_data *pdata, int mi2s)
+ {
+-	struct snd_soc_dai *codec_dai;
+-	struct snd_soc_component *component;
+-	struct snd_soc_card *card = rtd->card;
+-	struct apq8016_sbc_data *pdata = snd_soc_card_get_drvdata(card);
+-	int i, rval;
+ 	u32 value;
+ 
+ 	switch (mi2s) {
+@@ -97,9 +93,42 @@ static int apq8016_dai_init(struct snd_soc_pcm_runtime *rtd, int mi2s)
+ 	default:
+ 		dev_err(card->dev, "unsupported cpu dai configuration\n");
+ 		return -EINVAL;
+-
+ 	}
+ 
++	return 0;
++}
++
++/*
++ * The modem Q6 audio service (MSM8909) zeroes the LPASS sound iomux registers
++ * while booting, which disconnects the LPASS MI2S ports from the WCD codec.
++ * Re-apply the configuration whenever a PCM stream starts.
++ */
++static int apq8016_sbc_startup(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_card *card = rtd->card;
++	struct apq8016_sbc_data *pdata = snd_soc_card_get_drvdata(card);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++
++	return apq8016_sbc_set_iomux(card, pdata, cpu_dai->id);
++}
++
++static const struct snd_soc_ops apq8016_sbc_ops = {
++	.startup = apq8016_sbc_startup,
++};
++
++static int apq8016_dai_init(struct snd_soc_pcm_runtime *rtd, int mi2s)
++{
++	struct snd_soc_dai *codec_dai;
++	struct snd_soc_component *component;
++	struct snd_soc_card *card = rtd->card;
++	struct apq8016_sbc_data *pdata = snd_soc_card_get_drvdata(card);
++	int i, rval;
++
++	rval = apq8016_sbc_set_iomux(card, pdata, mi2s);
++	if (rval)
++		return rval;
++
+ 	if (!pdata->jack_setup) {
+ 		struct snd_jack *jack;
+ 
+@@ -159,8 +188,10 @@ static void apq8016_sbc_add_ops(struct snd_soc_card *card)
+ 	struct snd_soc_dai_link *link;
+ 	int i;
+ 
+-	for_each_card_prelinks(card, i, link)
++	for_each_card_prelinks(card, i, link) {
+ 		link->init = apq8016_sbc_dai_init;
++		link->ops = &apq8016_sbc_ops;
++	}
+ }
+ 
+ static int qdsp6_dai_get_lpass_id(struct snd_soc_dai *cpu_dai)
+diff --git a/sound/soc/qcom/lpass-cpu.c b/sound/soc/qcom/lpass-cpu.c
+index 242bc16da..9a4404169 100644
+--- a/sound/soc/qcom/lpass-cpu.c
++++ b/sound/soc/qcom/lpass-cpu.c
+@@ -7,6 +7,7 @@
+ 
+ #include <dt-bindings/sound/qcom,lpass.h>
+ #include <linux/clk.h>
++#include <linux/clk-provider.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -80,12 +81,44 @@ static int lpass_cpu_daiops_set_sysclk(struct snd_soc_dai *dai, int clk_id,
+ 	return ret;
+ }
+ 
++/*
++ * The Q6 modem's audio service can clear the LPASS PCNOC mport clock gate
++ * behind the clock framework's back while it boots, leaving the framework
++ * reference held but the hardware gate off, which stalls the LPASS DMA.
++ * If the gate is off when a stream starts, drop our reference and enable it
++ * again so the gate is reprogrammed.
++ */
++static void lpass_cpu_reassert_bus_clocks(struct device *dev,
++					  struct lpass_data *drvdata)
++{
++	int i, ret;
++
++	if (!drvdata->clks)
++		return;
++
++	for (i = 0; i < drvdata->num_clks; i++) {
++		struct clk *clk = drvdata->clks[i].clk;
++
++		if (!clk || __clk_is_enabled(clk))
++			continue;
++
++		dev_info(dev, "LPASS clock %s is off, re-enabling\n",
++			 drvdata->clks[i].id);
++		clk_disable_unprepare(clk);
++		ret = clk_prepare_enable(clk);
++		if (ret)
++			dev_err(dev, "failed to re-enable LPASS clock %s: %d\n",
++				drvdata->clks[i].id, ret);
++	}
++}
++
+ static int lpass_cpu_daiops_startup(struct snd_pcm_substream *substream,
+ 		struct snd_soc_dai *dai)
+ {
+ 	struct lpass_data *drvdata = snd_soc_dai_get_drvdata(dai);
+ 	int ret;
+ 
++	lpass_cpu_reassert_bus_clocks(dai->dev, drvdata);
+ 	ret = clk_prepare_enable(drvdata->mi2s_osr_clk[dai->driver->id]);
+ 	if (ret) {
+ 		dev_err(dai->dev, "error in enabling mi2s osr clk: %d\n", ret);
+@@ -372,6 +405,8 @@ static int lpass_cpu_daiops_prepare(struct snd_pcm_substream *substream,
+ 	unsigned int id = dai->driver->id;
+ 	int ret;
+ 
++	lpass_cpu_reassert_bus_clocks(dai->dev, drvdata);
++
+ 	/*
+ 	 * Ensure lpass BCLK/LRCLK is enabled bit before playback/capture
+ 	 * data flow starts. This allows other codec to have some delay before

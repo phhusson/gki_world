@@ -1,0 +1,754 @@
+diff --git a/drivers/gpu/drm/mdp3/mdp3_drm.c b/drivers/gpu/drm/mdp3/mdp3_drm.c
+index 1db69ee48..e3945fda1 100644
+--- a/drivers/gpu/drm/mdp3/mdp3_drm.c
++++ b/drivers/gpu/drm/mdp3/mdp3_drm.c
+@@ -29,12 +29,15 @@
+ #include <linux/dma-buf.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/gpio/consumer.h>
++#include <linux/interconnect.h>
++#include <linux/math64.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/sysfs.h>
+ 
+ #include <drm/clients/drm_client_setup.h>
+ #include <drm/drm_atomic.h>
+@@ -291,6 +294,14 @@
+ 
+ /* DSI PLL: 406.776 MHz VCO / 6 = 67.796 MHz pixel clock. */
+ #define MDP3_PIXEL_CLOCK		67796
++#define MDP3_BASE_VCO_HZ		406776000U
++#define MDP3_VCO_MIN_HZ			350000000U
++#define MDP3_VCO_MAX_HZ			750000000U
++
++static unsigned int pixel_clock_khz = MDP3_PIXEL_CLOCK;
++module_param(pixel_clock_khz, uint, 0444);
++MODULE_PARM_DESC(pixel_clock_khz,
++		 "DSI pixel clock in kHz (VCO = 6x, 350-750 MHz VCO range)");
+ 
+ struct mdp3_fb_map {
+ 	struct drm_framebuffer *fb;
+@@ -313,6 +324,8 @@ struct mdp3_drm {
+ 	struct drm_plane cursor;
+ 	struct drm_connector connector;
+ 	int irq;
++	struct mutex timing_lock;
++	u32 vfp;
+ 	struct mutex map_lock;
+ 	struct list_head maps;
+ 	struct gpio_desc *panel_reset;
+@@ -321,6 +334,8 @@ struct mdp3_drm {
+ 	u32 panel_init_delay_us;
+ 	struct regulator_bulk_data panel_supplies[2];
+ 	int num_panel_supplies;
++	struct icc_path *icc_path;
++	struct drm_atomic_state *suspend_state;
+ 	const u8 *panel_init;
+ 	size_t panel_init_len;
+ 	u8 *dsi_cmd_buf;
+@@ -328,6 +343,8 @@ struct mdp3_drm {
+ 	bool dsi_on;
+ 	bool dsi_clks_on;
+ 	bool panel_ready;
++	u32 pixel_clock_khz;
++	u32 vco_hz;
+ };
+ 
+ static inline struct mdp3_drm *to_mdp3(struct drm_device *drm)
+@@ -335,7 +352,7 @@ static inline struct mdp3_drm *to_mdp3(struct drm_device *drm)
+ 	return container_of(drm, struct mdp3_drm, drm);
+ }
+ 
+-static const struct drm_display_mode mdp3_mode = {
++static struct drm_display_mode mdp3_mode = {
+ 	.clock = MDP3_PIXEL_CLOCK,
+ 	.hdisplay = MDP3_WIDTH,
+ 	.hsync_start = MDP3_WIDTH + MDP3_HFP,
+@@ -350,6 +367,25 @@ static const struct drm_display_mode mdp3_mode = {
+ 	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+ };
+ 
++/*
++ * Build the timing currently driven by the hardware: the boot mode has a
++ * fixed htotal, vspw, vbp and pixel clock, while vfp is adjustable at runtime
++ * through the refresh_rate sysfs attribute to change vtotal (and thus the
++ * frame rate) without touching the DSI PLL.
++ */
++static void mdp3_effective_mode(struct mdp3_drm *mdp3,
++				const struct drm_display_mode *in,
++				struct drm_display_mode *out)
++{
++	u32 vspw = in->vsync_end - in->vsync_start;
++	u32 vbp = in->vtotal - in->vsync_end;
++
++	*out = *in;
++	out->vsync_start = out->vdisplay + mdp3->vfp;
++	out->vsync_end = out->vsync_start + vspw;
++	out->vtotal = out->vsync_end + vbp;
++}
++
+ static inline u32 mdp3_dsi_read(struct mdp3_drm *mdp3, u32 reg)
+ {
+ 	return readl(mdp3->base + MDP3_DSI_CTRL + reg);
+@@ -381,12 +417,13 @@ static inline void mdp3_dsi_phy_write(struct mdp3_drm *mdp3, u32 reg, u32 val)
+ }
+ 
+ /*
+- * PLL configuration for a 406.776 MHz VCO, i.e. 4-lane RGB888 at the
+- * panel's 67.796 MHz pixel clock.  The values are the 28 nm LP programming
+- * guide's, and reproduce exactly what the bootloader leaves behind
+- * (POSTDIV3 = 5 -> /6 pixel clock, POSTDIV1 bypassed + VREG bit 1 -> the
+- * /2 then /4 byte-clock path the GCC muxes expect, i.e. 50.847 MHz).  The
+- * VCO reference is XO doubled to 38.4 MHz, fractional divider 0x97ce.
++ * PLL configuration.  The static values are the 28 nm LP programming
++ * guide's and reproduce exactly what the bootloader leaves behind at the
++ * default 406.776 MHz VCO (4-lane RGB888 at 67.796 MHz pixel clock):
++ * POSTDIV3 = 5 -> /6 pixel clock, POSTDIV1 bypassed + VREG bit 1 -> the
++ * /2 then /4 byte-clock path the GCC muxes expect.  The VCO-dependent
++ * registers (LPFR, SDM fractional seed, calibration) are programmed by
++ * mdp3_dsi_pll_program_vco().
+  */
+ static const struct {
+ 	u16 reg;
+@@ -400,13 +437,8 @@ static const struct {
+ 	{ DSI_PLL_PWRGEN_CFG,	0x00 },
+ 	{ DSI_PLL_POSTDIV2_CFG,	0x03 },	/* div-4 */
+ 	{ DSI_PLL_POSTDIV3_CFG,	0x05 },	/* div-6 = pixel clock */
+-	{ DSI_PLL_LPFR_CFG,	0x08 },
+ 	{ DSI_PLL_LPFC1_CFG,	0x70 },
+ 	{ DSI_PLL_LPFC2_CFG,	0x15 },
+-	{ DSI_PLL_SDM_CFG0,	0x00 },	/* fractional mode */
+-	{ DSI_PLL_SDM_CFG1,	0x09 },	/* DC offset */
+-	{ DSI_PLL_SDM_CFG2,	0xce },	/* seed 7:0 */
+-	{ DSI_PLL_SDM_CFG3,	0x97 },	/* seed 15:8 */
+ 	{ DSI_PLL_SDM_CFG4,	0x00 },
+ 	{ DSI_PLL_SSC_CFG0,	0x9a },
+ 	{ DSI_PLL_LKDET_CFG0,	0x10 },
+@@ -420,11 +452,64 @@ static const struct {
+ 	{ DSI_PLL_CAL_CFG5,	0x06 },
+ 	{ DSI_PLL_CAL_CFG6,	0x30 },
+ 	{ DSI_PLL_CAL_CFG8,	0x60 },
+-	{ DSI_PLL_CAL_CFG10,	0x96 },
+-	{ DSI_PLL_CAL_CFG11,	0x01 },
+ 	{ DSI_PLL_EFUSE_CFG,	0x20 },
+ };
+ 
++static const struct {
++	u32 vco_hz;
++	u32 resistance;
++} mdp3_lpfr_lut[] = {
++	{ 479500000,  8 },
++	{ 480000000, 11 },
++	{ 575500000,  8 },
++	{ 576000000, 12 },
++	{ 610500000,  8 },
++	{ 659500000,  9 },
++	{ 671500000, 10 },
++	{ 672000000, 14 },
++	{ 708500000, 10 },
++	{ 750000000, 11 },
++};
++
++static u32 mdp3_dsi_actual_vco_hz(u32 pclk_khz)
++{
++	u32 req = pclk_khz * 6000;	/* VCO = 6 * pixel clock */
++	u32 div = req / 38400;		/* XO doubled to 38.4 MHz / 1000 */
++
++	return div * 38400;
++}
++
++static void mdp3_dsi_pll_program_vco(struct mdp3_drm *mdp3)
++{
++	u32 div = mdp3->vco_hz / 38400;
++	u32 frac = ((div % 1000) << 16) / 1000;
++	u32 dc = ((div / 1000) & 0x3f) - 1;
++	u32 gen = mdp3->vco_hz;
++	u32 cal11 = gen / (256 * 1000000);
++	u32 cal10 = (gen % (256 * 1000000)) / 1000000;
++	u32 lpfr = 8;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(mdp3_lpfr_lut); i++) {
++		if (mdp3->vco_hz <= mdp3_lpfr_lut[i].vco_hz) {
++			lpfr = mdp3_lpfr_lut[i].resistance;
++			break;
++		}
++	}
++
++	mdp3_dsi_pll_write(mdp3, DSI_PLL_LPFR_CFG, lpfr);
++	mdp3_dsi_pll_write(mdp3, DSI_PLL_SDM_CFG0, 0);	/* fractional mode */
++	mdp3_dsi_pll_write(mdp3, DSI_PLL_SDM_CFG1, dc & 0x3f);
++	mdp3_dsi_pll_write(mdp3, DSI_PLL_SDM_CFG2, frac & 0xff);
++	mdp3_dsi_pll_write(mdp3, DSI_PLL_SDM_CFG3, (frac >> 8) & 0xff);
++	mdp3_dsi_pll_write(mdp3, DSI_PLL_CAL_CFG10, cal10 & 0xff);
++	mdp3_dsi_pll_write(mdp3, DSI_PLL_CAL_CFG11, cal11 & 0xff);
++
++	dev_dbg(mdp3->dev,
++		"DSI VCO %u Hz div %u frac %#x dc %u lpfr %u cal %#x/%#x\n",
++		mdp3->vco_hz, div, frac, dc, lpfr, cal10, cal11);
++}
++
+ static int mdp3_dsi_pll_enable(struct mdp3_drm *mdp3)
+ {
+ 	u32 val;
+@@ -437,6 +522,7 @@ static int mdp3_dsi_pll_enable(struct mdp3_drm *mdp3)
+ 	for (i = 0; i < ARRAY_SIZE(mdp3_dsi_pll_cfg); i++)
+ 		mdp3_dsi_pll_write(mdp3, mdp3_dsi_pll_cfg[i].reg,
+ 				   mdp3_dsi_pll_cfg[i].val);
++	mdp3_dsi_pll_program_vco(mdp3);
+ 
+ 	mdp3_dsi_pll_write(mdp3, DSI_PLL_TEST_CFG,
+ 			   DSI_PLL_TEST_CFG_PLL_SW_RESET);
+@@ -488,17 +574,47 @@ static void mdp3_dsi_phy_regulator_enable(struct mdp3_drm *mdp3)
+ 	mdp3_dsi_phy_write(mdp3, DSI_PHY_LDO_CNTRL, 0x05);
+ }
+ 
++static u32 mdp3_dsi_scale_timing(u32 base, u32 vco_hz, bool even)
++{
++	u64 v = (u64)base * vco_hz + MDP3_BASE_VCO_HZ / 2;
++
++	do_div(v, MDP3_BASE_VCO_HZ);
++	if (even && (v & 1))
++		v++;
++	if (v > 0x1ff)
++		v = 0x1ff;
++	return (u32)v;
++}
++
+ static void mdp3_dsi_phy_timing(struct mdp3_drm *mdp3)
+ {
+-	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_0, MDP3_DSI_CLK_ZERO);
+-	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_1, MDP3_DSI_CLK_TRAIL);
+-	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_2, MDP3_DSI_CLK_PREPARE);
+-	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_3, 0);
+-	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_4, MDP3_DSI_HS_EXIT);
+-	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_5, MDP3_DSI_HS_ZERO);
+-	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_6, MDP3_DSI_HS_PREPARE);
+-	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_7, MDP3_DSI_HS_TRAIL);
+-	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_8, MDP3_DSI_HS_RQST);
++	u32 clk_zero = mdp3_dsi_scale_timing(MDP3_DSI_CLK_ZERO,
++					     mdp3->vco_hz, true);
++
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_0, clk_zero & 0xff);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_1,
++			   mdp3_dsi_scale_timing(MDP3_DSI_CLK_TRAIL,
++						 mdp3->vco_hz, true) & 0xff);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_2,
++			   mdp3_dsi_scale_timing(MDP3_DSI_CLK_PREPARE,
++						 mdp3->vco_hz, true) & 0xff);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_3,
++			   (clk_zero >> 8) & 1);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_4,
++			   mdp3_dsi_scale_timing(MDP3_DSI_HS_EXIT,
++						 mdp3->vco_hz, true) & 0xff);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_5,
++			   mdp3_dsi_scale_timing(MDP3_DSI_HS_ZERO,
++						 mdp3->vco_hz, true) & 0xff);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_6,
++			   mdp3_dsi_scale_timing(MDP3_DSI_HS_PREPARE,
++						 mdp3->vco_hz, true) & 0xff);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_7,
++			   mdp3_dsi_scale_timing(MDP3_DSI_HS_TRAIL,
++						 mdp3->vco_hz, true) & 0xff);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_8,
++			   mdp3_dsi_scale_timing(MDP3_DSI_HS_RQST,
++						 mdp3->vco_hz, true) & 0xff);
+ 	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_9,
+ 			   MDP3_DSI_TA_GO | (MDP3_DSI_TA_SURE << 4));
+ 	mdp3_dsi_phy_write(mdp3, DSI_PHY_TIMING_CTRL_10, MDP3_DSI_TA_GET);
+@@ -515,12 +631,18 @@ static void mdp3_dsi_phy_enable(struct mdp3_drm *mdp3)
+ 	u32 val;
+ 	int i;
+ 
+-	mdp3_dsi_phy_write(mdp3, DSI_PHY_STRENGTH_0, 0xff);
++	/*
++	 * Use the bootloader's drive strengths for this board (6/1) instead
++	 * of mainline's generic 28 nm values (0xff/6): the maximum-strength
++	 * generic setting overshoots on this panel's short flex and the
++	 * link intermittently loses sync a few seconds into the boot.
++	 */
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_STRENGTH_0, 0x06);
+ 	mdp3_dsi_phy_timing(mdp3);
+ 
+ 	mdp3_dsi_phy_write(mdp3, DSI_PHY_CTRL_1, 0x00);
+ 	mdp3_dsi_phy_write(mdp3, DSI_PHY_CTRL_0, 0x5f);
+-	mdp3_dsi_phy_write(mdp3, DSI_PHY_STRENGTH_1, 0x06);
++	mdp3_dsi_phy_write(mdp3, DSI_PHY_STRENGTH_1, 0x01);
+ 
+ 	for (i = 0; i < 4; i++) {
+ 		mdp3_dsi_phy_write(mdp3, DSI_PHY_LN_CFG_0(i), 0);
+@@ -555,7 +677,8 @@ static void mdp3_dsi_phy_enable(struct mdp3_drm *mdp3)
+  * controller is enabled last, as the mainline msm DSI host does.
+  */
+ static void mdp3_dsi_host_enable(struct mdp3_drm *mdp3,
+-				 const struct drm_display_mode *mode)
++				 const struct drm_display_mode *mode,
++				 bool do_reset)
+ {
+ 	u32 hsync_start = mode->hsync_start;
+ 	u32 ha_start = mode->htotal - hsync_start;
+@@ -583,10 +706,12 @@ static void mdp3_dsi_host_enable(struct mdp3_drm *mdp3,
+ 	/* The controller can only be reset while its clocks are running. */
+ 	mdp3_dsi_write(mdp3, DSI_CLK_CTRL, DSI_CLK_CTRL_ENABLE_CLKS);
+ 	wmb();
+-	mdp3_dsi_write(mdp3, DSI_RESET, 1);
+-	msleep(1);
+-	mdp3_dsi_write(mdp3, DSI_RESET, 0);
+-	wmb();
++	if (do_reset) {
++		mdp3_dsi_write(mdp3, DSI_RESET, 1);
++		msleep(1);
++		mdp3_dsi_write(mdp3, DSI_RESET, 0);
++		wmb();
++	}
+ 
+ 	mdp3_dsi_write(mdp3, DSI_VID_CFG0,
+ 		       DSI_VID_CFG0_DST_FORMAT_RGB888 |
+@@ -600,7 +725,10 @@ static void mdp3_dsi_host_enable(struct mdp3_drm *mdp3,
+ 	mdp3_dsi_write(mdp3, DSI_TRIG_CTRL,
+ 		       DSI_TRIG_CTRL_DMA_TRIGGER_SW);
+ 	mdp3_dsi_write(mdp3, DSI_CLKOUT_TIMING_CTRL,
+-		       (MDP3_DSI_CLK_POST << 8) | MDP3_DSI_CLK_PRE);
++		       ((mdp3_dsi_scale_timing(MDP3_DSI_CLK_POST, mdp3->vco_hz,
++					       false) & 0x3f) << 8) |
++		       (mdp3_dsi_scale_timing(MDP3_DSI_CLK_PRE, mdp3->vco_hz,
++					      false) & 0x3f));
+ 	mdp3_dsi_write(mdp3, DSI_EOT_PACKET_CTRL, 0);
+ 	mdp3_dsi_write(mdp3, DSI_ERR_INT_MASK0, 0x03f03be0);
+ 	mdp3_dsi_write(mdp3, DSI_LANE_SWAP_CTRL, 0);
+@@ -729,6 +857,7 @@ static int mdp3_dsi_cmd_tx(struct mdp3_drm *mdp3, u8 type, const u8 *payload,
+ 
+ static int mdp3_dsi_send_init(struct mdp3_drm *mdp3)
+ {
++	static const u8 normal_on[] = { 0x13, 0x00 };
+ 	const u8 *p = mdp3->panel_init;
+ 	size_t left = mdp3->panel_init_len;
+ 	int ret;
+@@ -745,6 +874,20 @@ static int mdp3_dsi_send_init(struct mdp3_drm *mdp3)
+ 		if (left < 7 + len)
+ 			return -EINVAL;
+ 
++		/*
++		 * The stock LP list toggles DCS partial mode (0x12) and sets a
++		 * partial area (0x30, with a single parameter where the DCS
++		 * command expects four).  This panel is driven in video mode
++		 * and does not use partial refresh; if the later normal-mode
++		 * command is missed the panel is left showing only a strip.
++		 * Drop the partial commands and force normal mode at the end.
++		 */
++		if (len >= 1 && (p[7] == 0x12 || p[7] == 0x30)) {
++			p += 7 + len;
++			left -= 7 + len;
++			continue;
++		}
++
+ 		/*
+ 		 * The command engine hangs on DCS short packets (0x05); send
+ 		 * the two no-parameter commands as DCS long writes instead.
+@@ -760,6 +903,12 @@ static int mdp3_dsi_send_init(struct mdp3_drm *mdp3)
+ 		p += 7 + len;
+ 		left -= 7 + len;
+ 	}
++
++	ret = mdp3_dsi_cmd_tx(mdp3, 0x29, normal_on, sizeof(normal_on));
++	if (ret)
++		return ret;
++	msleep(20);
++
+ 	return 0;
+ }
+ 
+@@ -811,7 +960,7 @@ static void mdp3_dsi_enable(struct mdp3_drm *mdp3,
+ 		mdp3->panel_ready = true;
+ 	}
+ 
+-	mdp3_dsi_host_enable(mdp3, mode);
++	mdp3_dsi_host_enable(mdp3, mode, first);
+ 	mdp3->dsi_on = true;
+ 
+ 	dev_info(mdp3->dev, "DSI PLL locked (%#x), %s, host enabled\n",
+@@ -825,6 +974,10 @@ static void mdp3_dsi_disable(struct mdp3_drm *mdp3)
+ 	u32 ctrl;
+ 	int i;
+ 
++	/* Drop the fetch bandwidth vote whenever the video path stops. */
++	if (mdp3->icc_path)
++		icc_set_bw(mdp3->icc_path, 0, 0);
++
+ 	if (!mdp3->dsi_on)
+ 		return;
+ 
+@@ -933,8 +1086,38 @@ static int mdp3_runtime_resume(struct device *dev)
+ 	return mdp3_clk_enable(mdp3);
+ }
+ 
++static int mdp3_pm_suspend(struct device *dev)
++{
++	struct mdp3_drm *mdp3 = dev_get_drvdata(dev);
++
++	mdp3->suspend_state = drm_atomic_helper_suspend(&mdp3->drm);
++	if (IS_ERR(mdp3->suspend_state))
++		return PTR_ERR(mdp3->suspend_state);
++
++	return pm_runtime_force_suspend(dev);
++}
++
++static int mdp3_pm_resume(struct device *dev)
++{
++	struct mdp3_drm *mdp3 = dev_get_drvdata(dev);
++	int ret;
++
++	ret = pm_runtime_force_resume(dev);
++	if (ret)
++		return ret;
++
++	if (mdp3->suspend_state) {
++		drm_atomic_helper_resume(&mdp3->drm, mdp3->suspend_state);
++		mdp3->suspend_state = NULL;
++	}
++	return 0;
++}
++
+ static const struct dev_pm_ops mdp3_pm_ops = {
+-	SET_RUNTIME_PM_OPS(mdp3_runtime_suspend, mdp3_runtime_resume, NULL)
++	.suspend = mdp3_pm_suspend,
++	.resume = mdp3_pm_resume,
++	.runtime_suspend = mdp3_runtime_suspend,
++	.runtime_resume = mdp3_runtime_resume,
+ };
+ 
+ static struct mdp3_fb_map *mdp3_find_map(struct mdp3_drm *mdp3,
+@@ -1128,6 +1311,11 @@ static void mdp3_set_timing(struct mdp3_drm *mdp3,
+ 	writel(0, mdp3->base + MDP3_REG_DSI_VIDEO_ACTIVE_HCTL);
+ 	writel(0, mdp3->base + MDP3_REG_DSI_VIDEO_ACTIVE_V_START);
+ 	writel(0, mdp3->base + MDP3_REG_DSI_VIDEO_ACTIVE_V_END);
++	/*
++	 * The bootloader's HSYNC_SKEW/CTL_POLARITY values (0xabcdef and
++	 * 0x80000000) blank this panel with the mainline DSI setup, so keep
++	 * them zeroed here.
++	 */
+ 	writel(0, mdp3->base + MDP3_REG_DSI_VIDEO_HSYNC_SKEW);
+ 	writel(0, mdp3->base + MDP3_REG_DSI_VIDEO_CTL_POLARITY);
+ 	writel(1, mdp3->base + MDP3_REG_DSI_VIDEO_EN);
+@@ -1138,6 +1326,113 @@ static void mdp3_set_timing(struct mdp3_drm *mdp3,
+ 		 mode->clock);
+ }
+ 
++static void mdp3_format_fps(u32 pclk_khz, u32 htotal, u32 vtotal,
++			    u32 *fps, u32 *fps_frac)
++{
++	u64 fps_milli = (u64)pclk_khz * 1000000;
++	u32 milli;
++
++	do_div(fps_milli, htotal * vtotal);
++	milli = (u32)fps_milli;
++	*fps = milli / 1000;
++	*fps_frac = milli % 1000;
++}
++
++/*
++ * Live refresh change at constant VCO/pixel clock: only vfp/vtotal change,
++ * so the DSI video timing generator's VSYNC_PERIOD and the DSI controller's
++ * TOTAL fields are the only hardware registers that need a new value.  The
++ * write is synchronized to a vblank so both 16-bit line counters are near
++ * zero and a shorter vtotal can never be programmed behind the running one.
++ */
++static void mdp3_apply_live_timing(struct mdp3_drm *mdp3,
++				   const struct drm_display_mode *mode)
++{
++	writel(mode->htotal * mode->vtotal,
++	       mdp3->base + MDP3_REG_DSI_VIDEO_VSYNC_PERIOD);
++	mdp3_dsi_write(mdp3, DSI_TOTAL,
++		       (mode->htotal - 1) | ((mode->vtotal - 1) << 16));
++	wmb();
++}
++
++static ssize_t refresh_rate_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct mdp3_drm *mdp3 = dev_get_drvdata(dev);
++	struct drm_display_mode mode;
++	u32 fps, frac;
++
++	mutex_lock(&mdp3->timing_lock);
++	mdp3_effective_mode(mdp3, &mdp3_mode, &mode);
++	mutex_unlock(&mdp3->timing_lock);
++
++	mdp3_format_fps(mdp3->pixel_clock_khz, mode.htotal, mode.vtotal,
++			&fps, &frac);
++	return sysfs_emit(buf, "%u.%03u\n", fps, frac);
++}
++
++static ssize_t refresh_rate_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct mdp3_drm *mdp3 = dev_get_drvdata(dev);
++	struct drm_display_mode mode;
++	u32 hz, htotal, vtotal, vspw, vbp, min_vtotal;
++	u32 fps, frac;
++	u64 num;
++	int ret;
++
++	if (kstrtouint(buf, 10, &hz) || !hz || hz > 1000)
++		return -EINVAL;
++
++	htotal = mdp3_mode.htotal;
++	vspw = mdp3_mode.vsync_end - mdp3_mode.vsync_start;
++	vbp = mdp3_mode.vtotal - mdp3_mode.vsync_end;
++	min_vtotal = mdp3_mode.vdisplay + vspw + vbp;
++
++	num = (u64)mdp3->pixel_clock_khz * 1000;	/* pixel clock in Hz */
++	num += ((u32)htotal * hz) / 2;
++	do_div(num, htotal * hz);
++	vtotal = (u32)num;
++	if (vtotal < min_vtotal || vtotal > 65536)
++		return -EINVAL;
++
++	mutex_lock(&mdp3->timing_lock);
++	ret = pm_runtime_get_sync(dev);
++	if (ret < 0) {
++		mutex_unlock(&mdp3->timing_lock);
++		return ret;
++	}
++	if (mdp3->dsi_on)
++		drm_crtc_wait_one_vblank(&mdp3->pipe.crtc);
++	mdp3->vfp = vtotal - min_vtotal;
++	mdp3_effective_mode(mdp3, &mdp3_mode, &mode);
++	if (mdp3->dsi_on)
++		mdp3_apply_live_timing(mdp3, &mode);
++
++	mdp3_format_fps(mdp3->pixel_clock_khz, mode.htotal, mode.vtotal,
++			&fps, &frac);
++	dev_info_ratelimited(mdp3->dev,
++			     "refresh %u Hz: vtotal %u, vfp %u, pixel clock %u kHz (%u.%03u Hz)\n",
++			     hz, mode.vtotal, mdp3->vfp,
++			     mdp3->pixel_clock_khz, fps, frac);
++
++	pm_runtime_put_autosuspend(dev);
++	mutex_unlock(&mdp3->timing_lock);
++	return count;
++}
++
++static DEVICE_ATTR_RW(refresh_rate);
++
++static struct attribute *mdp3_attrs[] = {
++	&dev_attr_refresh_rate.attr,
++	NULL,
++};
++
++static const struct attribute_group mdp3_attr_group = {
++	.attrs = mdp3_attrs,
++};
++
+ static void mdp3_set_dma(struct mdp3_drm *mdp3, struct drm_framebuffer *fb)
+ {
+ 	u32 config = MDP3_DMA_CONFIG;
+@@ -1186,11 +1481,9 @@ static void mdp3_finish_vblank_event(struct drm_simple_display_pipe *pipe)
+ 	spin_unlock_irq(&crtc->dev->event_lock);
+ }
+ 
+-static void mdp3_pipe_update(struct drm_simple_display_pipe *pipe,
+-			     struct drm_plane_state *old_state)
++static void mdp3_set_dma_addr(struct mdp3_drm *mdp3,
++			      struct drm_plane_state *state)
+ {
+-	struct mdp3_drm *mdp3 = container_of(pipe, struct mdp3_drm, pipe);
+-	struct drm_plane_state *state = pipe->plane.state;
+ 	struct drm_framebuffer *fb = state->fb;
+ 	struct mdp3_fb_map *map;
+ 	dma_addr_t addr;
+@@ -1209,6 +1502,18 @@ static void mdp3_pipe_update(struct drm_simple_display_pipe *pipe,
+ 	addr += (state->src.x1 >> 16) * fb->format->cpp[0];
+ 
+ 	writel((u32)addr, mdp3->base + MDP3_REG_DMA_P_IBUF_ADDR);
++}
++
++static void mdp3_pipe_update(struct drm_simple_display_pipe *pipe,
++			     struct drm_plane_state *old_state)
++{
++	struct mdp3_drm *mdp3 = container_of(pipe, struct mdp3_drm, pipe);
++	struct drm_plane_state *state = pipe->plane.state;
++
++	if (!state || !state->fb)
++		return;
++
++	mdp3_set_dma_addr(mdp3, state);
+ 
+ 	/*
+ 	 * The simple-pipe helper does not consume the pending vblank event;
+@@ -1218,36 +1523,67 @@ static void mdp3_pipe_update(struct drm_simple_display_pipe *pipe,
+ 	mdp3_finish_vblank_event(pipe);
+ }
+ 
++
+ static void mdp3_pipe_enable(struct drm_simple_display_pipe *pipe,
+ 			     struct drm_crtc_state *crtc_state,
+ 			     struct drm_plane_state *plane_state)
+ {
+ 	struct mdp3_drm *mdp3 = container_of(pipe, struct mdp3_drm, pipe);
++	struct drm_display_mode mode;
+ 	int ret;
+ 
++	mutex_lock(&mdp3->timing_lock);
+ 	ret = pm_runtime_get_sync(mdp3->dev);
+ 	if (ret < 0) {
+ 		dev_err(mdp3->dev, "failed to resume: %d\n", ret);
++		mutex_unlock(&mdp3->timing_lock);
+ 		return;
+ 	}
+ 
+-	mdp3_dsi_enable(mdp3, &crtc_state->mode);
+-	mdp3_set_timing(mdp3, &crtc_state->mode);
+-	if (plane_state->fb)
++	mdp3_effective_mode(mdp3, &crtc_state->mode, &mode);
++
++	/*
++	 * Vote for fetch bandwidth before the first frame is scanned out.
++	 * Without a vote, icc_sync_state pushes a zero aggregate to the RPM
++	 * seconds into the boot and the fetch FIFO starves at idle.
++	 */
++	if (mdp3->icc_path) {
++		u32 fps_milli = mode.clock * 1000 /
++				(mode.htotal * mode.vtotal) * 1000;
++		u32 avg_bw = (mode.hdisplay * mode.vdisplay * 3 / 1000) *
++			     fps_milli;
++
++		icc_set_bw(mdp3->icc_path, avg_bw, avg_bw * 3);
++	}
++
++	mdp3_dsi_enable(mdp3, &mode);
++
++	/*
++	 * Program the DMA and its buffer address before starting the DSI
++	 * video engine.  Enabling the timing generator with no data queued
++	 * underflows the LCDC and leaves the panel showing a partial frame.
++	 */
++	if (plane_state->fb) {
+ 		mdp3_set_dma(mdp3, plane_state->fb);
++		mdp3_set_dma_addr(mdp3, plane_state);
++	}
++	mdp3_set_timing(mdp3, &mode);
+ 	drm_crtc_vblank_on(&pipe->crtc);
+ 	mdp3_pipe_update(pipe, NULL);
++	mutex_unlock(&mdp3->timing_lock);
+ }
+ 
+ static void mdp3_pipe_disable(struct drm_simple_display_pipe *pipe)
+ {
+ 	struct mdp3_drm *mdp3 = container_of(pipe, struct mdp3_drm, pipe);
+ 
++	mutex_lock(&mdp3->timing_lock);
+ 	drm_crtc_vblank_off(&pipe->crtc);
+ 	writel(0, mdp3->base + MDP3_REG_INTR_ENABLE);
+ 	writel(~0, mdp3->base + MDP3_REG_INTR_CLEAR);
+ 	mdp3_dsi_disable(mdp3);
+ 	pm_runtime_put_autosuspend(mdp3->dev);
++	mutex_unlock(&mdp3->timing_lock);
+ }
+ 
+ static int mdp3_pipe_mode_valid(struct drm_simple_display_pipe *pipe,
+@@ -1468,9 +1804,36 @@ static int mdp3_probe(struct platform_device *pdev)
+ 	mdp3->dev = &pdev->dev;
+ 	/* Needed by the runtime-PM callbacks before probe finishes. */
+ 	platform_set_drvdata(pdev, mdp3);
++	mutex_init(&mdp3->timing_lock);
++	mdp3->vfp = MDP3_VFP;
+ 	mutex_init(&mdp3->map_lock);
+ 	INIT_LIST_HEAD(&mdp3->maps);
+ 
++	if (!pixel_clock_khz)
++		pixel_clock_khz = MDP3_PIXEL_CLOCK;
++	mdp3->vco_hz = mdp3_dsi_actual_vco_hz(pixel_clock_khz);
++	if (mdp3->vco_hz < MDP3_VCO_MIN_HZ ||
++	    mdp3->vco_hz > MDP3_VCO_MAX_HZ) {
++		dev_err(&pdev->dev,
++			"pixel clock %u kHz (VCO %u Hz) outside %u-%u Hz\n",
++			pixel_clock_khz, mdp3->vco_hz,
++			MDP3_VCO_MIN_HZ, MDP3_VCO_MAX_HZ);
++		return -EINVAL;
++	}
++	mdp3->pixel_clock_khz = pixel_clock_khz;
++	mdp3_mode.clock = pixel_clock_khz;
++	{
++		u64 fps = (u64)mdp3->pixel_clock_khz * 1000000;
++		u32 fps_milli;
++
++		do_div(fps, MDP3_HTOTAL * MDP3_VTOTAL);
++		fps_milli = (u32)fps;
++		dev_info(&pdev->dev,
++			 "pixel clock %u kHz, VCO %u Hz (%u.%03u Hz)\n",
++			 mdp3->pixel_clock_khz, mdp3->vco_hz,
++			 fps_milli / 1000, fps_milli % 1000);
++	}
++
+ 	mdp3->base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(mdp3->base))
+ 		return PTR_ERR(mdp3->base);
+@@ -1485,8 +1848,13 @@ static int mdp3_probe(struct platform_device *pdev)
+ 		return dev_err_probe(&pdev->dev, PTR_ERR(mdp3->panel_reset),
+ 				     "failed to get panel reset GPIO\n");
+ 
+-	mdp3->panel_supplies[0].supply = "vdd";
+-	mdp3->panel_supplies[1].supply = "vddio";
++	/*
++	 * The ILI9881C module wants VDDIO (1.8 V) before VDD (2.85 V);
++	 * applying VDD first leaves the gate-driver charge pump marginal and
++	 * the panel intermittently scans only the first few lines.
++	 */
++	mdp3->panel_supplies[0].supply = "vddio";
++	mdp3->panel_supplies[1].supply = "vdd";
+ 	ret = devm_regulator_bulk_get(&pdev->dev, 2, mdp3->panel_supplies);
+ 	if (ret == -EPROBE_DEFER) {
+ 		return ret;
+@@ -1494,8 +1862,11 @@ static int mdp3_probe(struct platform_device *pdev)
+ 		dev_warn(&pdev->dev, "panel supplies unavailable: %d\n", ret);
+ 	} else if (!ret) {
+ 		mdp3->num_panel_supplies = 2;
+-		ret = regulator_bulk_enable(mdp3->num_panel_supplies,
+-					    mdp3->panel_supplies);
++		ret = regulator_enable(mdp3->panel_supplies[0].consumer);
++		if (ret)
++			return ret;
++		usleep_range(10000, 11000);
++		ret = regulator_enable(mdp3->panel_supplies[1].consumer);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -1542,6 +1913,20 @@ static int mdp3_probe(struct platform_device *pdev)
+ 		return dev_err_probe(&pdev->dev, ret, "failed to get clocks\n");
+ 	mdp3->num_clks = ret;
+ 
++	/*
++	 * Bandwidth vote for the fetch path.  Optional so older DTBs still
++	 * probe (they keep the bootloader's vote); with the providers
++	 * registered the vote must be cast while the pipe is enabled.
++	 */
++	mdp3->icc_path = devm_of_icc_get(&pdev->dev, "mdp-mem");
++	if (IS_ERR(mdp3->icc_path)) {
++		ret = PTR_ERR(mdp3->icc_path);
++		if (ret == -EPROBE_DEFER)
++			return ret;
++		dev_warn(&pdev->dev, "no interconnect vote (%d)\n", ret);
++		mdp3->icc_path = NULL;
++	}
++
+ 	pm_runtime_set_suspended(&pdev->dev);
+ 	devm_pm_runtime_enable(&pdev->dev);
+ 	pm_runtime_set_autosuspend_delay(&pdev->dev, 1000);
+@@ -1619,6 +2004,10 @@ static int mdp3_probe(struct platform_device *pdev)
+ 
+ 	drm_mode_config_reset(drm);
+ 
++	ret = devm_device_add_group(&pdev->dev, &mdp3_attr_group);
++	if (ret)
++		return ret;
++
+ 	ret = drm_dev_register(drm, 0);
+ 	if (ret)
+ 		return ret;

@@ -1,0 +1,15 @@
+diff --git a/drivers/watchdog/pm8916_wdt.c b/drivers/watchdog/pm8916_wdt.c
+index 8de8c2680..fee072e84 100644
+--- a/drivers/watchdog/pm8916_wdt.c
++++ b/drivers/watchdog/pm8916_wdt.c
+@@ -236,6 +236,10 @@ static int pm8916_wdt_probe(struct platform_device *pdev)
+ 	wdt->wdev.pretimeout = 0;
+ 	watchdog_set_drvdata(&wdt->wdev, wdt);
+ 	platform_set_drvdata(pdev, wdt);
++	/* Keep the PMIC timer armed even if userspace closes the fd:
++	 * the init watchdog daemon exiting must not disarm the only
++	 * safety net on a wedged kernel. */
++	watchdog_set_nowayout(&wdt->wdev, true);
+ 
+ 	watchdog_init_timeout(&wdt->wdev, 0, dev);
+ 	pm8916_wdt_configure_timers(&wdt->wdev);

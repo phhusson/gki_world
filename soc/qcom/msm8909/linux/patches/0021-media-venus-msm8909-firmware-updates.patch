@@ -1,0 +1,110 @@
+diff --git a/drivers/media/platform/qcom/venus/firmware.c b/drivers/media/platform/qcom/venus/firmware.c
+index e03a7c86f..a66d7c5d7 100644
+--- a/drivers/media/platform/qcom/venus/firmware.c
++++ b/drivers/media/platform/qcom/venus/firmware.c
+@@ -6,6 +6,7 @@
+ #include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/firmware.h>
++#include <linux/soc/qcom/smem.h>
+ #include <linux/kernel.h>
+ #include <linux/iommu.h>
+ #include <linux/io.h>
+@@ -171,6 +172,88 @@ static int venus_secure_iommu_init(struct venus_core *core)
+ 	return 0;
+ }
+ 
++/* Temporary: dump the SMEM RAM partition table the first stage wrote. */
++struct venus_smem_ptable_header {
++	u32 magic1, magic2, version, reserved1, num_partitions;
++};
++
++struct venus_smem_ptn_v0 {
++	char name[16];
++	u32 start, len;
++	u32 attr, cat, domain, type, num_parts, r3, r4, r5;
++};
++
++struct venus_smem_ptn_v1 {
++	char name[16];
++	u64 start, len;
++	u32 attr, cat, domain, type, num_parts, hw_info, r4, r5;
++};
++
++struct venus_smem_ptn_v3 {
++	char name[16];
++	u64 start, len;
++	u32 attr, cat, domain, type, num_parts, hw_info;
++	u8 hb, r0, r1, r2;
++	u32 min_pasr;
++	u64 avail;
++};
++
++static int __init venus_smem_dump_init(void)
++{
++	struct venus_smem_ptable_header *h;
++	size_t size;
++	void *e;
++	u32 ver, esz;
++	int i;
++
++	if (!qcom_smem_is_available()) {
++		pr_info("venus: smem not available\n");
++		return -ENODEV;
++	}
++
++	h = qcom_smem_get(QCOM_SMEM_HOST_ANY, 402, &size);
++	if (IS_ERR_OR_NULL(h)) {
++		pr_info("venus: no smem partition table (%ld)\n", PTR_ERR(h));
++		return -ENODEV;
++	}
++
++	ver = h->version;
++	switch (ver) {
++	case 0: esz = sizeof(struct venus_smem_ptn_v0); break;
++	case 1: esz = sizeof(struct venus_smem_ptn_v1); break;
++	default: esz = sizeof(struct venus_smem_ptn_v3); break;
++	}
++
++	pr_info("venus: smem ram table v%u n=%u size=%zu esz=%u\n",
++		ver, h->num_partitions, size, esz);
++
++	e = (u8 *)h + sizeof(*h) + 4;
++	for (i = 0; i < h->num_partitions; i++, e += esz) {
++		u64 start, len;
++		u32 cat, type, dom;
++
++		if (ver == 0) {
++			struct venus_smem_ptn_v0 *p = e;
++			start = p->start; len = p->len;
++			cat = p->cat; type = p->type; dom = p->domain;
++		} else if (ver == 1) {
++			struct venus_smem_ptn_v1 *p = e;
++			start = p->start; len = p->len;
++			cat = p->cat; type = p->type; dom = p->domain;
++		} else {
++			struct venus_smem_ptn_v3 *p = e;
++			start = p->start; len = p->avail ?: p->len;
++			cat = p->cat; type = p->type; dom = p->domain;
++		}
++
++		pr_info("venus:   [%02d] %pa..%pa cat=%u type=%u dom=%u\n",
++			i, &start, &(u64){ start + len }, cat, type, dom);
++	}
++
++	return 0;
++}
++late_initcall(venus_smem_dump_init);
++
+ static int venus_load_fw(struct venus_core *core, const char *fwname,
+ 			 phys_addr_t *mem_phys, size_t *mem_size)
+ {
+@@ -350,8 +433,6 @@ int venus_boot(struct venus_core *core)
+ 	if (ret)
+ 		return ret;
+ 
+-	if (core->use_tz)
+-
+ 	if (core->use_tz && res->cp_size) {
+ 		/*
+ 		 * Clues for porting using downstream data:

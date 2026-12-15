@@ -10,6 +10,7 @@
 /dts-v1/;
 
 #include <dt-bindings/soc/qcom,apr.h>
+#include <dt-bindings/interconnect/qcom,msm8909.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
 #include <dt-bindings/sound/apq8016-lpass.h>
@@ -20,6 +21,18 @@
 	model = "Archos 50f Helium";
 	compatible = "archos,ac50fhe", "qcom,msm8909";
 	chassis-type = "handset";
+
+	/*
+	 * MSM8909 vMPM: the AP-owned slice of the RPM message RAM.  The RPM
+	 * takes it over on suspend and wakes the AP on the SPMI summary IRQ.
+	 */
+	mpm_v2: mpm@601d0 {
+		compatible = "qcom,mpm-v2";
+		reg = <0x601d0 0x1000>, <0xb011008 0x4>;
+		reg-names = "vmpm", "ipc";
+		interrupt-parent = <&intc>;
+		interrupts = <GIC_SPI 171 IRQ_TYPE_EDGE_RISING>;
+	};
 
 	battery: battery {
 		compatible = "simple-battery";
@@ -61,11 +74,11 @@
 	ramoops@9d000000 {
 		compatible = "ramoops";
 		reg = <0x9d000000 0x100000>;
+		mem-type = <1>;
 		record-size = <0x20000>;
 		console-size = <0x60000>;
 		ftrace-size = <0x20000>;
 		pmsg-size = <0x20000>;
-		ecc-size = <16>;
 		no-map;
 	};
 
@@ -73,6 +86,8 @@
 	gkiw_marker@9c000000 {
 		reg = <0x9c000000 0x1000>;
 	};
+
+
 
 	/* Venus firmware (loaded by the venus driver into this region). */
 	venus_mem: venus@8e000000 {
@@ -102,10 +117,52 @@
 	status = "okay";
 	vmmc-supply = <&pm8909_l8>;
 	vqmmc-supply = <&pm8909_l5>;
-	cd-gpios = <&tlmm 38 GPIO_ACTIVE_HIGH>;
+	/* Stock marks this controller qcom,nonremovable with no
+	 * cd-gpios; GPIO38 is the fingerprint touch IRQ.
+	 */
+	non-removable;
 	pinctrl-names = "default", "sleep";
-	pinctrl-0 = <&sdc2_clk_on &sdc2_cmd_on &sdc2_data_on &sdc2_cd_on>;
-	pinctrl-1 = <&sdc2_clk_off &sdc2_cmd_off &sdc2_data_off &sdc2_cd_off>;
+	pinctrl-0 = <&sdc2_clk_on &sdc2_cmd_on &sdc2_data_on>;
+	pinctrl-1 = <&sdc2_clk_off &sdc2_cmd_off &sdc2_data_off>;
+};
+
+&cryptobam {
+	status = "okay";
+};
+
+&crypto {
+	status = "okay";
+	interconnects = <&pcnoc MAS_CRYPTO &bimc SLV_EBI>;
+	interconnect-names = "memory";
+};
+
+&blsp_spi6 {
+	status = "okay";
+
+	fps998: fingerprint@0 {
+		compatible = "coretek,fps998";
+		reg = <0>;
+		/*
+		 * 2 MHz: the sensor cannot stream frame packets at the
+		 * stock DT's 6 MHz (verified on hardware, also with the
+		 * correct 0x66 dummy fill); init packets work at either
+		 * rate.  Stock driver forces SPI mode 0 (bits=8) in
+		 * probe, overriding the MODE_3 implied by the stock DT.
+		 */
+		spi-max-frequency = <2000000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&fps998_default &fps998_irq_default>;
+		rst-gpios = <&tlmm 32 GPIO_ACTIVE_HIGH>;
+		irq-gpios = <&tlmm 38 GPIO_ACTIVE_HIGH>;
+		power1-gpios = <&tlmm 16 GPIO_ACTIVE_HIGH>;
+		power2-gpios = <&tlmm 36 GPIO_ACTIVE_HIGH>;
+		/* Stock driver: vdd = 2.80-2.85 V, vcc_i2c = 1.80 V.
+		 * L17 is 2.80-2.85 V in the stock DT (shared peripheral
+		 * rail); L6 is the shared 1.8 V peripheral IO rail.
+		 */
+		vdd-supply = <&pm8909_l17>;
+		vcc_i2c-supply = <&pm8909_l6>;
+	};
 };
 
 &usb_hs_phy {
@@ -292,6 +349,22 @@
 			 <&gcc GCC_MDSS_ESC0_CLK>;
 		clock-names = "ahb", "axi", "vsync", "mdp", "byte0", "pclk0", "esc0";
 		/*
+		 * The MDP clock source defaults to its lowest table entry
+		 * (50 MHz), which is below the 67.8 MHz pixel clock and makes
+		 * the LCDC underflow.  Keep the display core at 200 MHz.
+		 */
+		assigned-clocks = <&gcc GCC_MDSS_MDP_CLK>;
+		assigned-clock-rates = <200000000>;
+		/*
+		 * The MDP3 fetch must vote for BIMC bandwidth while scanning.
+		 * With the ICC providers registered, icc_sync_state otherwise
+		 * pushes the (zero) aggregate vote and the RPM drops the bus
+		 * rate under the display a few seconds into the boot, which
+		 * starves the fetch FIFO and collapses the panel scan.
+		 */
+		interconnects = <&snoc MAS_MDP &bimc SLV_EBI>;
+		interconnect-names = "mdp-mem";
+		/*
 		 * ILI9881C "haifei" panel: reset on TLMM GPIO 25, 2.85 V VDD
 		 * (PM8909 L17) and 1.8 V VDDIO (PM8909 L6).  The init sequence
 		 * is the stock dsi_lp_mode command list, verbatim.
@@ -300,7 +373,7 @@
 		vdd-supply = <&pm8909_l17>;
 		vddio-supply = <&pm8909_l6>;
 		qcom,panel-reset-sequence = <1 20 0 2 1 20>;
-		qcom,panel-init-delay-us = <7000>;
+		qcom,panel-init-delay-us = <120000>;
 		qcom,panel-init-sequence = <
 			0x29010000 0x000004ff 0x98810329 0x01000000 0x00020100 0x29010000 0x00000202 0x00290100
 			0x00000002 0x03532901 0x00000000 0x02041329 0x01000000 0x00020513 0x29010000 0x00000206
@@ -408,14 +481,19 @@
 		bias-pull-up;
 	};
 
-	sdc2_cd_on: sdc2-cd-on-state {
-		pins = "gpio38";
+	/*
+	 * Fingerprint GPIOs (stock DT: power1=16, rst=32, power2=36,
+	 * touch-int=38).  GPIO38 is level-asserted HIGH by the sensor
+	 * until the 0x18/0xa3/0x14 ACK strobes; idle is LOW.
+	 */
+	fps998_default: fps998-default-state {
+		pins = "gpio16", "gpio32", "gpio36";
 		function = "gpio";
 		drive-strength = <2>;
-		bias-pull-down;
+		bias-disable;
 	};
 
-	sdc2_cd_off: sdc2-cd-off-state {
+	fps998_irq_default: fps998-irq-default-state {
 		pins = "gpio38";
 		function = "gpio";
 		drive-strength = <2>;
@@ -615,6 +693,15 @@
  * loads the "modem" image), so the APR domain is the modem domain.
  */
 &{/soc@0/remoteproc@4080000/smd-edge} {
+	/*
+	 * The vendor qmuxd uses the modem's DATA5_CNTL packet channel for
+	 * QMI (the stock image has no QRTR at all).  Request it here so the
+	 * SMD core allocates the channel and rpmsg_char exposes it.
+	 */
+	smdcntl0 {
+		qcom,smd-channels = "DATA5_CNTL";
+	};
+
 	apr {
 		compatible = "qcom,apr-v2";
 		qcom,smd-channels = "apr_audio_svc";
@@ -718,6 +805,10 @@
 				  "cdc_hphr_cnp_int",
 				  "cdc_hphl_cnp_int";
 		#sound-dai-cells = <1>;
+		/* Stock: qcom,msm-mbhc-hphl-swh = 1, gnd-swh = 0. */
+		qcom,hphl-jack-type-normally-open;
+		qcom,mbhc-vthreshold-low = <75 150 237 450 500>;
+		qcom,mbhc-vthreshold-high = <75 150 237 450 500>;
 		qcom,micbias-lvl = <2800>;
 		qcom,micbias1-ext-cap;
 		qcom,micbias2-ext-cap;
@@ -774,7 +865,8 @@
 				"Ext Speaker", "HPH_L",
 				"Ext Speaker", "HPH_R",
 				"Earpiece", "EAR",
-				"AMIC1", "MIC BIAS Internal1";
+				"AMIC1", "MIC BIAS Internal1",
+				"AMIC2", "MIC BIAS Internal2";
 		status = "okay";
 
 		dai-link-primary {
@@ -825,5 +917,98 @@
 		gpios = <98 GPIO_ACTIVE_HIGH>;
 		output-low;
 		line-name = "spk-ext-pa";
+	};
+};
+
+/*
+ * RPM interconnect providers.  Registering them lets icc_sync_state push
+ * the aggregated bus votes to the RPM, which is what VDD_BIMC scaling
+ * (Vlow) needs.  Every active bus master must vote for itself here: the
+ * MDP3 does (see the mdp3 node), otherwise its fetch bandwidth is voted
+ * down to zero a few seconds into the boot and the panel scan collapses.
+ */
+&soc {
+	apcs_wdt: watchdog@b017000 {
+		compatible = "qcom,kpss-wdt";
+		reg = <0xb017000 0x1000>;
+		clocks = <&sleep_clk>;
+		timeout-sec = <30>;
+	};
+
+	bimc: interconnect@400000 {
+		compatible = "qcom,msm8909-bimc";
+		reg = <0x00400000 0x62000>;
+		#interconnect-cells = <1>;
+	};
+
+	/*
+	 * Legacy BIMC bandwidth monitors: one 32-bit byte counter per BIMC
+	 * master-port slice, with slice base 0x408000 + 0x4000 * mport.
+	 * Master port 0 is APSS/CPU; port 3 is SNOC_BIMC_1, which carries
+	 * the MDP display fetch (and Venus) to EBI.
+	 */
+	bwmon_cpu: bwmon@408000 {
+		compatible = "qcom,bimc-bwmon2";
+		reg = <0x00408000 0x300>, <0x00401000 0x200>;
+		reg-names = "base", "global_base";
+		qcom,mport = <0>;
+	};
+
+	bwmon_mdp: bwmon@414000 {
+		compatible = "qcom,bimc-bwmon2";
+		reg = <0x00414000 0x300>, <0x00401000 0x200>;
+		reg-names = "base", "global_base";
+		qcom,mport = <3>;
+	};
+
+	pcnoc: interconnect@500000 {
+		compatible = "qcom,msm8909-pcnoc";
+		reg = <0x00500000 0x11000>;
+		#interconnect-cells = <1>;
+	};
+
+	snoc: interconnect@580000 {
+		compatible = "qcom,msm8909-snoc";
+		reg = <0x00580000 0x14000>;
+		#interconnect-cells = <1>;
+	};
+};
+
+/*
+ * RPM master sleep stats.  The vendor node is
+ * qcom,rpm-master-stats@60150 with qcom,masters = "APSS", "MPSS",
+ * "PRONTO" and qcom,master-offset = <0x1000>.  The RPM message RAM is
+ * 0x60000..0x68000, so the per-master blocks are at +0x150, +0x1150 and
+ * +0x2150.  Exposing them shows whether the RPM records the APSS
+ * entering PC / XO shutdown during a deep suspend.
+ */
+&rpm_msg_ram {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	ranges = <0 0x60000 0x8000>;
+
+	apss_master_stats: sram@150 {
+		reg = <0x150 0x1000>;
+	};
+
+	mpss_master_stats: sram@1150 {
+		reg = <0x1150 0x1000>;
+	};
+
+	pronto_master_stats: sram@2150 {
+		reg = <0x2150 0x1000>;
+	};
+};
+
+/ {
+	rpm-master-stats@60150 {
+		compatible = "qcom,rpm-master-stats";
+		reg = <0x60150 0x2030>;
+		qcom,master-offset = <0x1000>;
+		qcom,rpm-msg-ram = <&apss_master_stats>,
+				   <&mpss_master_stats>,
+				   <&pronto_master_stats>;
+		qcom,master-names = "APSS", "MPSS", "PRONTO";
+		qcom,masters = "APSS", "MPSS", "PRONTO";
 	};
 };

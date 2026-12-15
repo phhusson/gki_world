@@ -21,8 +21,21 @@ patches in `linux/patches/` apply to that tree:
 | `0009` | pm8916-bms-vm: guard the FIFO IRQ before the psy is registered |
 | `0010` | qcom_smd: propagate `-EPROBE_DEFER` from edge registration |
 | `0011` | Venus VPU resources for msm8909 (core0 clock/domain, non-fatal HFI 0x1006), pre-auth secure-IOMMU setup, resume restore, runtime-PM links; 720p H.264 decode works with the stock firmware |
+| `0012` | msm8909 DTS: convert SMP2P/SMSM/APCS IPC users to mailbox properties |
+| `0013` | wcnss: support `qcom,no-auto-boot` for user-space remoteproc start |
+| `0014` | pm8916-bms-vm: clamp OCV while charging |
 | `0015` | Venus: release clocks and power domains when probe fails before HFI init (avoids leaving the VPU clocks running when the firmware is missing) |
 | `0016` | a3xx: make the `gfx-mem` interconnect path optional (MSM8909 has no ICC provider yet) |
+| `0017` | pm8916_wdt: keep armed across suspend and decode PON/POFF reasons |
+| `0018` | msm8909 RPM/SPM deep-suspend WIP: APSS/vMPM sleep, CPU park, regulator sleep votes, RPM SMD and stats |
+| `0019` | msm8909 modem/SMD support: SMD packet preallocation, RPMSG char/tty, SMSM and BAM-DMUX fixes |
+| `0020` | PM8909 VADC, VM-BMS debugfs/FIFO and linear-charger control updates |
+| `0021` | Venus msm8909 firmware/CP/VA/secure-IOMMU updates |
+| `0022` | pm8916_wdt: nowayout so the safety watchdog cannot be disarmed |
+| `0023` | Audio Q6 fixes: LPASS PCNOC clocks, IOMUX restore at PCM startup, WCD regcache removal |
+| `0024` | MSM8909 QCE crypto nodes and QCE hardware-version logging |
+| `0025` | MDP3 DSI pixel-clock/VCO override and runtime refresh-rate/vfp control |
+| `0026` | legacy BIMC bandwidth monitor poller (CPU port 0 and SNOC/MDP port 3) |
 
 ## RPM / regulators
 

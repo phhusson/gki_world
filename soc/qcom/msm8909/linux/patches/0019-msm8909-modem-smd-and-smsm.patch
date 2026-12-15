@@ -1,0 +1,767 @@
+diff --git a/drivers/net/wwan/qcom_bam_dmux.c b/drivers/net/wwan/qcom_bam_dmux.c
+index 64dab8b57..338d6e266 100644
+--- a/drivers/net/wwan/qcom_bam_dmux.c
++++ b/drivers/net/wwan/qcom_bam_dmux.c
+@@ -162,6 +162,8 @@ static void bam_dmux_tx_done(struct bam_dmux_skb_dma *skb_dma)
+ 	struct bam_dmux *dmux = skb_dma->dmux;
+ 	unsigned long flags;
+ 
++	dev_info(dmux->dev, "bam_dmux: tx_done idx=%d\n",
++		 (int)(skb_dma - dmux->tx_skbs));
+ 	pm_runtime_mark_last_busy(dmux->dev);
+ 	pm_runtime_put_autosuspend(dmux->dev);
+ 
+@@ -180,6 +182,8 @@ static void bam_dmux_tx_callback(void *data)
+ 	struct bam_dmux_skb_dma *skb_dma = data;
+ 	struct sk_buff *skb = skb_dma->skb;
+ 
++	dev_info(skb_dma->dmux->dev, "bam_dmux: tx_callback idx=%d\n",
++		 (int)(skb_dma - skb_dma->dmux->tx_skbs));
+ 	bam_dmux_tx_done(skb_dma);
+ 	dev_consume_skb_any(skb);
+ }
+@@ -200,6 +204,9 @@ static bool bam_dmux_skb_dma_submit_tx(struct bam_dmux_skb_dma *skb_dma)
+ 	desc->callback = bam_dmux_tx_callback;
+ 	desc->callback_param = skb_dma;
+ 	desc->cookie = dmaengine_submit(desc);
++	dev_info(dmux->dev,
++		 "bam_dmux: prep/submit tx desc=%p cookie=%d len=%u\n",
++		 desc, desc->cookie, skb_dma->skb->len);
+ 	return true;
+ }
+ 
+@@ -244,30 +251,40 @@ static int bam_dmux_send_cmd(struct bam_dmux_netdev *bndev, u8 cmd)
+ 	hdr->cmd = cmd;
+ 	hdr->ch = bndev->ch;
+ 
++	dev_info(dmux->dev, "bam_dmux: send_cmd cmd=%u ch=%u len=%u tx=%p\n",
++		 cmd, bndev->ch, skb->len, dmux->tx);
++
+ 	skb_dma = bam_dmux_tx_queue(dmux, skb);
+ 	if (!skb_dma) {
++		dev_info(dmux->dev, "bam_dmux: tx_queue full\n");
+ 		ret = -EAGAIN;
+ 		goto free_skb;
+ 	}
+ 
+ 	ret = pm_runtime_get_sync(dmux->dev);
+-	if (ret < 0)
++	if (ret < 0) {
++		dev_info(dmux->dev, "bam_dmux: pm_runtime_get_sync=%d\n", ret);
+ 		goto tx_fail;
++	}
+ 
+ 	if (!bam_dmux_skb_dma_map(skb_dma, DMA_TO_DEVICE)) {
++		dev_info(dmux->dev, "bam_dmux: dma_map failed\n");
+ 		ret = -ENOMEM;
+ 		goto tx_fail;
+ 	}
+ 
+ 	if (!bam_dmux_skb_dma_submit_tx(skb_dma)) {
++		dev_info(dmux->dev, "bam_dmux: submit_tx failed\n");
+ 		ret = -EIO;
+ 		goto tx_fail;
+ 	}
+ 
++	dev_info(dmux->dev, "bam_dmux: issue_pending tx=%p\n", dmux->tx);
+ 	dma_async_issue_pending(dmux->tx);
+ 	return 0;
+ 
+ tx_fail:
++	dev_info(dmux->dev, "bam_dmux: send_cmd fail ret=%d\n", ret);
+ 	bam_dmux_tx_done(skb_dma);
+ free_skb:
+ 	dev_kfree_skb(skb);
+@@ -279,7 +296,9 @@ static int bam_dmux_netdev_open(struct net_device *netdev)
+ 	struct bam_dmux_netdev *bndev = netdev_priv(netdev);
+ 	int ret;
+ 
++	dev_info(bndev->dmux->dev, "bam_dmux: ndo_open\n");
+ 	ret = bam_dmux_send_cmd(bndev, BAM_DMUX_CMD_OPEN);
++	dev_info(bndev->dmux->dev, "bam_dmux: ndo_open ret=%d\n", ret);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -621,14 +640,18 @@ static bool bam_dmux_power_on(struct bam_dmux *dmux)
+ 		.src_maxburst = BAM_DMUX_BUFFER_SIZE,
+ 	};
+ 	int i;
++	int ret;
+ 
++	dev_info(dev, "bam_dmux: power_on\n");
+ 	dmux->rx = dma_request_chan(dev, "rx");
++	dev_info(dev, "bam_dmux: got rx=%p\n", dmux->rx);
+ 	if (IS_ERR(dmux->rx)) {
+ 		dev_err(dev, "Failed to request RX DMA channel: %pe\n", dmux->rx);
+ 		dmux->rx = NULL;
+ 		return false;
+ 	}
+-	dmaengine_slave_config(dmux->rx, &dma_rx_conf);
++	ret = dmaengine_slave_config(dmux->rx, &dma_rx_conf);
++	dev_info(dev, "bam_dmux: rx slave_config ret=%d\n", ret);
+ 
+ 	for (i = 0; i < BAM_DMUX_NUM_SKB; i++) {
+ 		if (!bam_dmux_skb_dma_queue_rx(&dmux->rx_skbs[i], GFP_KERNEL))
+@@ -678,7 +701,7 @@ static irqreturn_t bam_dmux_pc_irq(int irq, void *data)
+ 	struct bam_dmux *dmux = data;
+ 	bool new_state = !dmux->pc_state;
+ 
+-	dev_dbg(dmux->dev, "pc: %u\n", new_state);
++	dev_info(dmux->dev, "bam_dmux: pc_irq new_state=%u\n", new_state);
+ 
+ 	if (new_state) {
+ 		if (bam_dmux_power_on(dmux))
+@@ -719,8 +742,14 @@ static int bam_dmux_runtime_suspend(struct device *dev)
+ static int __maybe_unused bam_dmux_runtime_resume(struct device *dev)
+ {
+ 	struct bam_dmux *dmux = dev_get_drvdata(dev);
++	struct dma_slave_config dma_tx_conf = {
++		.direction = DMA_MEM_TO_DEV,
++		.dst_maxburst = BAM_DMUX_BUFFER_SIZE,
++	};
++	int ret;
+ 
+-	dev_dbg(dev, "runtime resume\n");
++	dev_info(dev, "bam_dmux: runtime resume pc=%d rx=%p tx=%p\n",
++		 dmux->pc_state, dmux->rx, dmux->tx);
+ 
+ 	/* Wait until previous power down was acked */
+ 	if (!wait_for_completion_timeout(&dmux->pc_ack_completion,
+@@ -754,7 +783,9 @@ static int __maybe_unused bam_dmux_runtime_resume(struct device *dev)
+ 	if (dmux->tx)
+ 		return 0;
+ 
++	dev_info(dev, "bam_dmux: request tx\n");
+ 	dmux->tx = dma_request_chan(dev, "tx");
++	dev_info(dev, "bam_dmux: got tx=%p\n", dmux->tx);
+ 	if (IS_ERR(dmux->tx)) {
+ 		dev_err(dev, "Failed to request TX DMA channel: %pe\n", dmux->tx);
+ 		dmux->tx = NULL;
+@@ -762,6 +793,9 @@ static int __maybe_unused bam_dmux_runtime_resume(struct device *dev)
+ 		return -ENXIO;
+ 	}
+ 
++	ret = dmaengine_slave_config(dmux->tx, &dma_tx_conf);
++	dev_info(dev, "bam_dmux: tx slave_config ret=%d\n", ret);
++
+ 	return 0;
+ }
+ 
+@@ -807,6 +841,16 @@ static int bam_dmux_probe(struct platform_device *pdev)
+ 	INIT_WORK(&dmux->tx_wakeup_work, bam_dmux_tx_wakeup_work);
+ 	INIT_WORK(&dmux->register_netdev_work, bam_dmux_register_netdev_work);
+ 
++	/*
++	 * Bring up the primary data channel eagerly.  The vendor stack keeps a
++	 * persistent rmnet_data0, and netmgrd opens it to vote BAM-DMUX power
++	 * and send the OPEN handshake before starting a data call.  Without
++	 * this the modem refuses WDS Start Network with InvalidOperation
++	 * because it has never seen an OPEN for the data channel.
++	 */
++	set_bit(0, dmux->remote_channels);
++	schedule_work(&dmux->register_netdev_work);
++
+ 	for (i = 0; i < BAM_DMUX_NUM_SKB; i++) {
+ 		dmux->rx_skbs[i].dmux = dmux;
+ 		dmux->tx_skbs[i].dmux = dmux;
+@@ -835,6 +879,7 @@ static int bam_dmux_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto err_disable_pm;
+ 
++	dev_info(dev, "bam_dmux: probe pc=%d\n", dmux->pc_state);
+ 	/* Check if remote finished initialization before us */
+ 	if (dmux->pc_state) {
+ 		if (bam_dmux_power_on(dmux))
+diff --git a/drivers/rpmsg/qcom_smd.c b/drivers/rpmsg/qcom_smd.c
+index dab5278bb..193746c2b 100644
+--- a/drivers/rpmsg/qcom_smd.c
++++ b/drivers/rpmsg/qcom_smd.c
+@@ -135,6 +135,7 @@ struct qcom_smd_edge {
+ 	spinlock_t channels_lock;
+ 
+ 	DECLARE_BITMAP(allocated[SMD_ALLOC_TBL_COUNT], SMD_ALLOC_TBL_SIZE);
++	DECLARE_BITMAP(allocated_local[SMD_ALLOC_TBL_COUNT], SMD_ALLOC_TBL_SIZE);
+ 
+ 	unsigned smem_available;
+ 
+@@ -142,6 +143,7 @@ struct qcom_smd_edge {
+ 
+ 	struct work_struct scan_work;
+ 	struct work_struct state_work;
++	struct delayed_work prealloc_work;
+ };
+ 
+ /*
+@@ -1121,6 +1123,7 @@ static int qcom_smd_create_chrdev(struct qcom_smd_edge *edge)
+  * retrieving and validating the smem items involved.
+  */
+ static struct qcom_smd_channel *qcom_smd_create_channel(struct qcom_smd_edge *edge,
++							unsigned host,
+ 							unsigned smem_info_item,
+ 							unsigned smem_fifo_item,
+ 							char *name)
+@@ -1148,7 +1151,7 @@ static struct qcom_smd_channel *qcom_smd_create_channel(struct qcom_smd_edge *ed
+ 	init_waitqueue_head(&channel->fblockread_event);
+ 	init_waitqueue_head(&channel->state_change_event);
+ 
+-	info = qcom_smem_get(edge->remote_pid, smem_info_item, &info_size);
++	info = qcom_smem_get(host, smem_info_item, &info_size);
+ 	if (IS_ERR(info)) {
+ 		ret = PTR_ERR(info);
+ 		goto free_name_and_channel;
+@@ -1169,7 +1172,7 @@ static struct qcom_smd_channel *qcom_smd_create_channel(struct qcom_smd_edge *ed
+ 		goto free_name_and_channel;
+ 	}
+ 
+-	fifo_base = qcom_smem_get(edge->remote_pid, smem_fifo_item, &fifo_size);
++	fifo_base = qcom_smem_get(host, smem_fifo_item, &fifo_size);
+ 	if (IS_ERR(fifo_base)) {
+ 		ret =  PTR_ERR(fifo_base);
+ 		goto free_name_and_channel;
+@@ -1197,6 +1200,100 @@ static struct qcom_smd_channel *qcom_smd_create_channel(struct qcom_smd_edge *ed
+ 	return ERR_PTR(ret);
+ }
+ 
++/*
++ * Some SMD clients (the downstream smd_pkt stack) create packet channels by
++ * name instead of waiting for the remote to allocate them.  Mirror that: put
++ * the channel into a free SMEM allocation-table slot and instantiate it, so
++ * userspace can open it through rpmsg_ctrl (e.g. the modem QMUX DATA5_CNTL).
++ */
++static int qcom_smd_alloc_named_channel(struct qcom_smd_edge *edge, const char *name)
++{
++	struct qcom_smd_alloc_entry *alloc_tbl;
++	struct qcom_smd_alloc_entry *entry;
++	struct qcom_smd_channel *channel;
++	unsigned long flags;
++	int tbl, i;
++
++	if (qcom_smd_find_channel(edge, name))
++		return 0;
++
++	for (tbl = 0; tbl < SMD_ALLOC_TBL_COUNT; tbl++) {
++		size_t size;
++
++		alloc_tbl = qcom_smem_get(edge->remote_pid,
++					  smem_items[tbl].alloc_tbl_id, &size);
++		if (IS_ERR(alloc_tbl))
++			continue;
++
++		for (i = 0; i < SMD_ALLOC_TBL_SIZE; i++) {
++			void *info, *fifo;
++			size_t info_size, fifo_size;
++
++			entry = &alloc_tbl[i];
++			if (entry->name[0] || le32_to_cpu(entry->ref_count))
++				continue;
++
++			info = qcom_smem_get(edge->remote_pid,
++					     smem_items[tbl].info_base_id + i,
++					     &info_size);
++			fifo = qcom_smem_get(edge->remote_pid,
++					     smem_items[tbl].fifo_base_id + i,
++					     &fifo_size);
++			if (IS_ERR(info) || IS_ERR(fifo) || !info_size || !fifo_size)
++				continue;
++
++			memset(entry->name, 0, sizeof(entry->name));
++			strscpy((char *)entry->name, name, sizeof(entry->name));
++			entry->cid = cpu_to_le32(i);
++			entry->flags = cpu_to_le32(SMD_CHANNEL_FLAGS_PACKET |
++						   edge->edge_id);
++			entry->ref_count = cpu_to_le32(1);
++			wmb();
++
++			channel = qcom_smd_create_channel(edge,
++					edge->remote_pid,
++					smem_items[tbl].info_base_id + i,
++					smem_items[tbl].fifo_base_id + i,
++					(char *)entry->name);
++			if (IS_ERR(channel)) {
++				memset(entry->name, 0, sizeof(entry->name));
++				entry->ref_count = 0;
++				continue;
++			}
++
++			spin_lock_irqsave(&edge->channels_lock, flags);
++			list_add(&channel->list, &edge->channels);
++			spin_unlock_irqrestore(&edge->channels_lock, flags);
++			set_bit(i, edge->allocated[tbl]);
++			wake_up_interruptible_all(&edge->new_channel_event);
++			dev_info(&edge->dev,
++				 "created smd channel '%s' tbl=%d cid=%d\n",
++				 name, tbl, i);
++			schedule_work(&edge->state_work);
++			return 0;
++		}
++	}
++
++	dev_warn(&edge->dev, "no free SMD slot for '%s'\n", name);
++	return -ENODEV;
++}
++
++static void qcom_smd_prealloc_worker(struct work_struct *work)
++{
++	struct qcom_smd_edge *edge = container_of(work, struct qcom_smd_edge,
++						  prealloc_work.work);
++	struct device_node *child;
++	const char *name;
++
++	for_each_available_child_of_node(edge->of_node, child) {
++		if (of_property_read_string(child, "qcom,smd-channels", &name))
++			continue;
++		qcom_smd_alloc_named_channel(edge, name);
++	}
++
++	schedule_work(&edge->scan_work);
++}
++
+ /*
+  * Scans the allocation table for any newly allocated channels, calls
+  * qcom_smd_create_channel() to create representations of these and add
+@@ -1224,26 +1321,47 @@ static void qcom_channel_scan_worker(struct work_struct *work)
+ 		for (i = 0; i < SMD_ALLOC_TBL_SIZE; i++) {
+ 			entry = &alloc_tbl[i];
+ 			eflags = le32_to_cpu(entry->flags);
++			if (entry->name[0])
++				dev_info(&edge->dev,
++					 "smem ch '%s' ref=%u flags=0x%08x edgeid=%u cid=%u\n",
++					 entry->name, entry->ref_count, eflags,
++					 edge->edge_id, le32_to_cpu(entry->cid));
+ 			if (test_bit(i, edge->allocated[tbl]))
+ 				continue;
+ 
++			/*
++			 * Only attach to channels the remote has actually
++			 * referenced.  Writing reserved entries into the
++			 * shared table is not safe across a modem restart.
++			 */
+ 			if (entry->ref_count == 0)
+ 				continue;
+ 
+ 			if (!entry->name[0])
+ 				continue;
+ 
+-			if (!(eflags & SMD_CHANNEL_FLAGS_PACKET))
++			/*
++			 * The vendor DATA11 (and the DS port) are stream
++			 * channels; expose them too so rpmsg_tty can provide
++			 * the stock /dev/smd11-style AT port.
++			 */
++			if (!(eflags & (SMD_CHANNEL_FLAGS_PACKET |
++					SMD_CHANNEL_FLAGS_STREAM)))
+ 				continue;
+ 
+ 			if ((eflags & SMD_CHANNEL_FLAGS_EDGE_MASK) != edge->edge_id)
+ 				continue;
+ 
++			if (qcom_smd_find_channel(edge, (char *)entry->name))
++				continue;
++
+ 			cid = le32_to_cpu(entry->cid);
+ 			info_id = smem_items[tbl].info_base_id + cid;
+ 			fifo_id = smem_items[tbl].fifo_base_id + cid;
+ 
+-			channel = qcom_smd_create_channel(edge, info_id, fifo_id, entry->name);
++			channel = qcom_smd_create_channel(edge, edge->remote_pid,
++							  info_id, fifo_id,
++							  entry->name);
+ 			if (IS_ERR(channel))
+ 				continue;
+ 
+@@ -1256,6 +1374,63 @@ static void qcom_channel_scan_worker(struct work_struct *work)
+ 
+ 			wake_up_interruptible_all(&edge->new_channel_event);
+ 		}
++
++		/*
++		 * The AP can also allocate channels in its own global table;
++		 * stock LK pre-populates DATA5_CNTL there.  The modem edge
++		 * consumes those channels, so scan the local APPS table too.
++		 * The RPM edge is driven through the remote table only.
++		 */
++		if (edge->edge_id != 0)
++			continue;
++
++		alloc_tbl = qcom_smem_get(0, smem_items[tbl].alloc_tbl_id, NULL);
++		if (IS_ERR(alloc_tbl))
++			continue;
++
++		for (i = 0; i < SMD_ALLOC_TBL_SIZE; i++) {
++			entry = &alloc_tbl[i];
++			if (test_bit(i, edge->allocated_local[tbl]))
++				continue;
++
++			if (entry->ref_count == 0)
++				continue;
++
++			if (!entry->name[0])
++				continue;
++
++			eflags = le32_to_cpu(entry->flags);
++			if (!(eflags & (SMD_CHANNEL_FLAGS_PACKET |
++					SMD_CHANNEL_FLAGS_STREAM)))
++				continue;
++
++			if ((eflags & SMD_CHANNEL_FLAGS_EDGE_MASK) != edge->edge_id)
++				continue;
++
++			if (qcom_smd_find_channel(edge, (char *)entry->name))
++				continue;
++
++			cid = le32_to_cpu(entry->cid);
++			info_id = smem_items[tbl].info_base_id + cid;
++			fifo_id = smem_items[tbl].fifo_base_id + cid;
++
++			channel = qcom_smd_create_channel(edge, 0, info_id,
++							  fifo_id,
++							  (char *)entry->name);
++			if (IS_ERR(channel))
++				continue;
++
++			spin_lock_irqsave(&edge->channels_lock, flags);
++			list_add(&channel->list, &edge->channels);
++			spin_unlock_irqrestore(&edge->channels_lock, flags);
++
++			dev_info(&edge->dev,
++				 "created local smd channel '%s' tbl=%d cid=%u\n",
++				 channel->name, tbl, cid);
++			set_bit(i, edge->allocated_local[tbl]);
++
++			wake_up_interruptible_all(&edge->new_channel_event);
++		}
+ 	}
+ 
+ 	schedule_work(&edge->state_work);
+@@ -1350,6 +1525,7 @@ static int qcom_smd_parse_edge(struct device *dev,
+ 
+ 	INIT_WORK(&edge->scan_work, qcom_channel_scan_worker);
+ 	INIT_WORK(&edge->state_work, qcom_channel_state_worker);
++	INIT_DELAYED_WORK(&edge->prealloc_work, qcom_smd_prealloc_worker);
+ 
+ 	edge->of_node = of_node_get(node);
+ 
+@@ -1426,6 +1602,12 @@ static int qcom_smd_parse_edge(struct device *dev,
+ 
+ 	edge->irq = irq;
+ 
++	/*
++	 * The DT prealloc hack is kept in the tree for reference but is not
++	 * scheduled: it writes the remote's shared allocation table and is
++	 * unsafe across a modem restart.  Channels are created only when the
++	 * remote announces them (ref_count != 0).
++	 */
+ 	return 0;
+ 
+ put_node:
+@@ -1541,6 +1723,7 @@ void qcom_smd_unregister_edge(struct qcom_smd_edge *edge)
+ 	int ret;
+ 
+ 	disable_irq(edge->irq);
++	cancel_delayed_work_sync(&edge->prealloc_work);
+ 	cancel_work_sync(&edge->scan_work);
+ 	cancel_work_sync(&edge->state_work);
+ 
+@@ -1553,6 +1736,31 @@ void qcom_smd_unregister_edge(struct qcom_smd_edge *edge)
+ }
+ EXPORT_SYMBOL(qcom_smd_unregister_edge);
+ 
++static void qcom_smd_dump_alloc_tbl(int host, int tbl, const char *tag)
++{
++	struct qcom_smd_alloc_entry *alloc;
++	size_t size;
++	int i;
++
++	alloc = qcom_smem_get(host, smem_items[tbl].alloc_tbl_id, &size);
++	if (IS_ERR(alloc)) {
++		pr_info("smd: %s tbl%d host%d: error %ld\n", tag, tbl, host,
++			PTR_ERR(alloc));
++		return;
++	}
++
++	pr_info("smd: %s tbl%d host%d size=%zu\n", tag, tbl, host, size);
++	for (i = 0; i < SMD_ALLOC_TBL_SIZE; i++) {
++		if (!alloc[i].name[0])
++			continue;
++		pr_info("smd: %s tbl%d host%d ch '%s' ref=%u flags=%#x cid=%u\n",
++			tag, tbl, host, alloc[i].name,
++			le32_to_cpu(alloc[i].ref_count),
++			le32_to_cpu(alloc[i].flags),
++			le32_to_cpu(alloc[i].cid));
++	}
++}
++
+ static int qcom_smd_probe(struct platform_device *pdev)
+ {
+ 	struct device_node *node;
+@@ -1561,6 +1769,9 @@ static int qcom_smd_probe(struct platform_device *pdev)
+ 	if (!qcom_smem_is_available())
+ 		return -EPROBE_DEFER;
+ 
++	qcom_smd_dump_alloc_tbl(0, 0, "AP");
++	qcom_smd_dump_alloc_tbl(1, 0, "MODEM");
++
+ 	for_each_available_child_of_node(pdev->dev.of_node, node) {
+ 		struct qcom_smd_edge *edge;
+ 
+diff --git a/drivers/rpmsg/rpmsg_char.c b/drivers/rpmsg/rpmsg_char.c
+index 96fcdd2d7..113566f7d 100644
+--- a/drivers/rpmsg/rpmsg_char.c
++++ b/drivers/rpmsg/rpmsg_char.c
+@@ -523,6 +523,9 @@ static void rpmsg_chrdev_remove(struct rpmsg_device *rpdev)
+ static struct rpmsg_device_id rpmsg_chrdev_id_table[] = {
+ 	{ .name	= "rpmsg-raw" },
+ 	{ .name	= "rpmsg_chrdev" },
++	/* Qualcomm modem QMUX control channels (SMD packet transport). */
++	{ .name	= "DATA5_CNTL" },
++	{ .name	= "DATA40_CNTL" },
+ 	{ },
+ };
+ MODULE_DEVICE_TABLE(rpmsg, rpmsg_chrdev_id_table);
+diff --git a/drivers/soc/qcom/smsm.c b/drivers/soc/qcom/smsm.c
+index 021e9d1f6..31693f2c5 100644
+--- a/drivers/soc/qcom/smsm.c
++++ b/drivers/soc/qcom/smsm.c
+@@ -217,6 +217,36 @@ static irqreturn_t smsm_intr(int irq, void *data)
+ 	u32 val;
+ 
+ 	val = readl(entry->remote_state);
++
++	/*
++	 * The modem signals SMSM_INIT when its SMD/SMSM stack is up, and
++	 * expects the APPS to acknowledge it by setting the same bit in the
++	 * local state.  Without this the modem keeps the QMUX/data channels
++	 * (e.g. DATA5_CNTL) closed.
++	 */
++	if (val & BIT(6)) {
++		/* Stock smsm_irq_handler() clears the legacy bits on reset. */
++		u32 bits = BIT(0) | BIT(3); /* INIT | SMDINIT */
++		u32 local = readl(entry->smsm->local_state);
++
++		if (local & bits) {
++			dev_info(entry->smsm->dev,
++				 "SMSM RESET: clearing local 0x%08x (remote=0x%08x)\n",
++				 local, val);
++			smsm_update_bits(entry->smsm, bits, 0);
++		}
++	} else if (val & BIT(0)) {
++		u32 bits = BIT(0) | BIT(3); /* INIT | SMDINIT */
++		u32 local = readl(entry->smsm->local_state);
++
++		if ((local & bits) != bits) {
++			dev_info(entry->smsm->dev,
++				 "SMSM INIT echo: remote=0x%08x local=0x%08x\n",
++				 val, local);
++			smsm_update_bits(entry->smsm, bits, bits);
++		}
++	}
++
+ 	changed = val ^ xchg(&entry->last_value, val);
+ 
+ 	for_each_set_bit(i, entry->irq_enabled, 32) {
+@@ -571,6 +601,11 @@ static int qcom_smsm_probe(struct platform_device *pdev)
+ 			goto out_put;
+ 	}
+ 
++	for (id = 0; id < smsm->num_hosts; id++)
++		dev_info(&pdev->dev, "host %u kick: mbox=%d ipc=%d\n", id,
++			 !!smsm->hosts[id].mbox_chan,
++			 !!smsm->hosts[id].ipc_regmap);
++
+ 	/* Acquire the main SMSM state vector */
+ 	ret = qcom_smem_alloc(QCOM_SMEM_HOST_ANY, SMEM_SMSM_SHARED_STATE,
+ 			      smsm->num_entries * sizeof(u32));
+@@ -634,11 +669,40 @@ static int qcom_smsm_probe(struct platform_device *pdev)
+ 		entry->subscription = intr_mask + id * smsm->num_hosts;
+ 		writel(0, entry->subscription + smsm->local_host);
+ 
++		/*
++		 * Stock smsm_init() subscribes the AP to the modem's legacy
++		 * INIT/SMDINIT/RESET kicks.  Without this the modem's INIT
++		 * transition is never delivered and the APPS state is only
++		 * mirrored by the probe-time poll.
++		 */
++		if (id == 1)
++			writel(BIT(0) | BIT(3) | BIT(6),
++			       entry->subscription + smsm->local_host);
++
+ 		ret = smsm_inbound_entry(smsm, entry, node);
+ 		if (ret < 0)
+ 			goto unwind_interfaces;
+ 	}
+ 
++	/* The remote may have signalled SMSM_INIT before we subscribed. */
++	for (id = 0; id < smsm->num_entries; id++) {
++		u32 bits = BIT(0) | BIT(3); /* INIT | SMDINIT */
++		u32 local;
++
++		entry = &smsm->entries[id];
++		if (!entry->remote_state)
++			continue;
++		if (!(readl(entry->remote_state) & BIT(0)))
++			continue;
++		local = readl(smsm->local_state);
++		if ((local & bits) == bits)
++			continue;
++		dev_info(smsm->dev,
++			 "SMSM probe INIT echo: entry %u remote=0x%08x local=0x%08x\n",
++			 id, readl(entry->remote_state), local);
++		smsm_update_bits(smsm, bits, bits);
++	}
++
+ 	platform_set_drvdata(pdev, smsm);
+ 	of_node_put(local_node);
+ 
+diff --git a/drivers/tty/rpmsg_tty.c b/drivers/tty/rpmsg_tty.c
+index 60a2915f5..90d0bc32e 100644
+--- a/drivers/tty/rpmsg_tty.c
++++ b/drivers/tty/rpmsg_tty.c
+@@ -13,8 +13,10 @@
+ #define pr_fmt(fmt)		KBUILD_MODNAME ": " fmt
+ 
+ #include <linux/module.h>
++#include <linux/printk.h>
+ #include <linux/rpmsg.h>
+ #include <linux/slab.h>
++#include <linux/string.h>
+ #include <linux/tty.h>
+ #include <linux/tty_flip.h>
+ 
+@@ -216,6 +218,12 @@ static void rpmsg_tty_remove(struct rpmsg_device *rpdev)
+ 
+ static struct rpmsg_device_id rpmsg_driver_tty_id_table[] = {
+ 	{ .name	= "rpmsg-tty" },
++	/* Vendor smdtty channels: AT and data serial ports. */
++	{ .name	= "DATA1" },
++	{ .name	= "DATA4" },
++	{ .name	= "DATA11" },
++	{ .name	= "DATA21" },
++	{ .name	= "DS" },
+ 	{ },
+ };
+ MODULE_DEVICE_TABLE(rpmsg, rpmsg_driver_tty_id_table);
+@@ -228,6 +236,103 @@ static struct rpmsg_driver rpmsg_tty_rpmsg_drv = {
+ 	.remove		= rpmsg_tty_remove,
+ };
+ 
++/*
++ * Minimal DIAG log tap.  The modem DIAG channels carry QXDM-style packets
++ * that are not safe to feed through the tty layer at boot.  Create a raw
++ * rpmsg endpoint instead and only dump payloads that contain the A2/BAM/
++ * data-service marker strings, so the kernel log stays readable.
++ */
++static struct rpmsg_endpoint *diag_ept;
++
++static bool diag_payload_interesting(const u8 *p, int len)
++{
++	static const char * const needles[] = {
++		"A2 ", "BAM", "DATA5", "SIO", "data service",
++	};
++	int i, n;
++
++	for (n = 0; n < ARRAY_SIZE(needles); n++) {
++		int nl = strlen(needles[n]);
++
++		for (i = 0; i + nl <= len; i++)
++			if (!memcmp(p + i, needles[n], nl))
++				return true;
++	}
++
++	return false;
++}
++
++static int diag_dump_cb(struct rpmsg_device *rpdev, void *data, int len,
++			void *priv, u32 src)
++{
++	if (!diag_payload_interesting(data, len))
++		return 0;
++
++	pr_info("diag-dump: len=%d src=%u\n", len, src);
++	print_hex_dump(KERN_INFO, "diag: ", DUMP_PREFIX_OFFSET, 16, 1,
++		       data, min_t(int, len, 128), false);
++	return 0;
++}
++
++static int diag_dump_probe(struct rpmsg_device *rpdev)
++{
++	struct rpmsg_channel_info chinfo = {
++		.src = RPMSG_ADDR_ANY,
++		.dst = RPMSG_ADDR_ANY,
++	};
++	int ret;
++
++	if (diag_ept)
++		return 0;
++
++	strscpy(chinfo.name, rpdev->id.name, sizeof(chinfo.name));
++	diag_ept = rpmsg_create_ept(rpdev, diag_dump_cb, NULL, chinfo);
++	if (IS_ERR_OR_NULL(diag_ept)) {
++		ret = diag_ept ? PTR_ERR(diag_ept) : -EINVAL;
++		diag_ept = NULL;
++		return ret;
++	}
++
++	dev_info(&rpdev->dev, "diag-dump endpoint created\n");
++
++	/*
++	 * Best-effort QCDM/QXDM log-config: enable the F3 log mask so the
++	 * modem emits the A2/data-service messages.  Format is the classic
++	 * 0x7d 0x03 <32-bit mask>.
++	 */
++	{
++		static u8 cfg[] = { 0x7d, 0x03, 0xff, 0xff, 0xff, 0xff };
++
++		ret = rpmsg_send(diag_ept, cfg, sizeof(cfg));
++		if (ret)
++			dev_warn(&rpdev->dev, "diag log mask send failed: %d\n", ret);
++	}
++
++	return 0;
++}
++
++static void diag_dump_remove(struct rpmsg_device *rpdev)
++{
++	if (diag_ept) {
++		rpmsg_destroy_ept(diag_ept);
++		diag_ept = NULL;
++	}
++}
++
++static struct rpmsg_device_id diag_dump_id_table[] = {
++	{ .name = "DIAG" },
++	{ .name = "DIAG_CMD" },
++	{ },
++};
++MODULE_DEVICE_TABLE(rpmsg, diag_dump_id_table);
++
++static struct rpmsg_driver diag_dump_driver = {
++	.probe = diag_dump_probe,
++	.remove = diag_dump_remove,
++	.id_table = diag_dump_id_table,
++	.drv.name = "qcom_diag_dump",
++};
++
+ static int __init rpmsg_tty_init(void)
+ {
+ 	int ret;
+@@ -261,6 +366,12 @@ static int __init rpmsg_tty_init(void)
+ 		goto error_unregister;
+ 	}
+ 
++	ret = register_rpmsg_driver(&diag_dump_driver);
++	if (ret < 0) {
++		pr_err("Couldn't register diag dump driver: %d\n", ret);
++		goto error_unregister;
++	}
++
+ 	return 0;
+ 
+ error_unregister:
+@@ -274,6 +385,7 @@ static int __init rpmsg_tty_init(void)
+ 
+ static void __exit rpmsg_tty_exit(void)
+ {
++	unregister_rpmsg_driver(&diag_dump_driver);
+ 	unregister_rpmsg_driver(&rpmsg_tty_rpmsg_drv);
+ 	tty_unregister_driver(rpmsg_tty_driver);
+ 	tty_driver_kref_put(rpmsg_tty_driver);

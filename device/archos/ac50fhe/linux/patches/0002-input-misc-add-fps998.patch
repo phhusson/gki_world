@@ -1,0 +1,981 @@
+diff --git a/Documentation/devicetree/bindings/input/fingerprint/coretek,fps998.yaml b/Documentation/devicetree/bindings/input/fingerprint/coretek,fps998.yaml
+new file mode 100644
+index 000000000..1dc612e7f
+--- /dev/null
++++ b/Documentation/devicetree/bindings/input/fingerprint/coretek,fps998.yaml
+@@ -0,0 +1,74 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/input/fingerprint/coretek,fps998.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Coretek FPS998 fingerprint sensor
++
++maintainers:
++  - PHH <>
++
++description:
++  Firmware-based capacitive fingerprint sensor module connected over
++  SPI, with separate power, reset and touch-interrupt GPIOs.  It is
++  used on the Archos AC50FHE (MSM8909).
++
++allOf:
++  - $ref: /schemas/spi/spi-peripheral-props.yaml#
++
++properties:
++  compatible:
++    const: coretek,fps998
++
++  reg:
++    maxItems: 1
++
++  rst-gpios:
++    description: Reset line, driven low then high to reset the sensor.
++    maxItems: 1
++
++  irq-gpios:
++    description: Touch interrupt line asserted on finger placement.
++    maxItems: 1
++
++  power1-gpios:
++    description: First power rail enable.
++    maxItems: 1
++
++  power2-gpios:
++    description: Second power rail enable.
++    maxItems: 1
++
++  vdd-supply:
++    description: Sensor core supply (2.80-2.85 V).
++
++  vcc_i2c-supply:
++    description: Sensor IO supply (1.80 V).
++
++required:
++  - compatible
++  - reg
++  - rst-gpios
++  - irq-gpios
++  - power1-gpios
++  - power2-gpios
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    spi {
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        fingerprint@0 {
++            compatible = "coretek,fps998";
++            reg = <0>;
++            spi-max-frequency = <2000000>;
++            rst-gpios = <&tlmm 32 GPIO_ACTIVE_HIGH>;
++            irq-gpios = <&tlmm 38 GPIO_ACTIVE_HIGH>;
++            power1-gpios = <&tlmm 16 GPIO_ACTIVE_HIGH>;
++            power2-gpios = <&tlmm 36 GPIO_ACTIVE_HIGH>;
++        };
++    };
+diff --git a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
+index cc2558630..d87edeeae 100644
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -992,4 +992,15 @@ config INPUT_STPMIC1_ONKEY
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called stpmic1_onkey.
+ 
++config INPUT_FPS998
++	tristate "Coretek FPS998 fingerprint sensor"
++	depends on SPI
++	help
++	  Say Y here to enable support for the Coretek FPS998
++	  fingerprint sensor module (SPI, firmware-based capacitive
++	  sensor as used on the Archos AC50FHE).
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called fps998.
++
+ endif
+diff --git a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
+index f5ebfa9d9..5b45bb3fe 100644
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -76,6 +76,7 @@ obj-$(CONFIG_INPUT_REGULATOR_HAPTIC)	+= regulator-haptic.o
+ obj-$(CONFIG_INPUT_RETU_PWRBUTTON)	+= retu-pwrbutton.o
+ obj-$(CONFIG_INPUT_RT5120_PWRKEY)	+= rt5120-pwrkey.o
+ obj-$(CONFIG_INPUT_AXP20X_PEK)		+= axp20x-pek.o
++obj-$(CONFIG_INPUT_FPS998)		+= fps998.o
+ obj-$(CONFIG_INPUT_GPIO_ROTARY_ENCODER)	+= rotary_encoder.o
+ obj-$(CONFIG_INPUT_RK805_PWRKEY)	+= rk805-pwrkey.o
+ obj-$(CONFIG_INPUT_SC27XX_VIBRA)	+= sc27xx-vibra.o
+diff --git a/drivers/input/misc/fps998.c b/drivers/input/misc/fps998.c
+new file mode 100644
+index 000000000..476069815
+--- /dev/null
++++ b/drivers/input/misc/fps998.c
+@@ -0,0 +1,863 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Mainline driver for the Coretek FPS998 fingerprint sensor module
++ * (Archos AC50FHE, MSM8909), reverse engineered from the vendor
++ * kernel driver.
++ *
++ * The module is a firmware-based capacitive sensor on SPI.  The
++ * stock driver forces SPI mode 0 in probe despite the stock DT
++ * claiming MODE_3, and all exchanges are single full-duplex
++ * transfers.  Frame streaming requires a 2 MHz bus clock (see
++ * the board DT).  The character device implements the vendor
++ * ioctl ABI (magic 0xfb) used by the stock fingerprint HAL:
++ *
++ *   nr0  dev_init(arg)        - init sequence, arg echoed in rx
++ *   nr1  read_image()         - 16 KiB burst, 96x112 byte image
++ *   nr2  mod_init(arg, 0)     - threshold + fasync-only mode
++ *   nr3  mod_init(arg-1, 1)   - threshold + input-key mode
++ *   nr4  mod_init(arg, 2)     - threshold + fasync timer mode
++ *   nr5  release wakelock
++ *   nr6  check_interrupt()    - calibration scan, returns value
++ */
++
++#include <linux/delay.h>
++#include <linux/errno.h>
++#include <linux/fs.h>
++#include <linux/gpio/consumer.h>
++#include <linux/input.h>
++#include <linux/interrupt.h>
++#include <linux/kthread.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/pm_wakeup.h>
++#include <linux/poll.h>
++#include <linux/regulator/consumer.h>
++#include <linux/sched.h>
++#include <linux/spi/spi.h>
++#include <linux/timer.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++
++/* KEY_FINGERPRINT (87) is not defined by this tree's UAPI headers. */
++#ifndef KEY_FINGERPRINT
++#define KEY_FINGERPRINT			87
++#endif
++
++#define FPS998_TX_SIZE			16384
++#define FPS998_RX_SIZE			16384
++#define FPS998_IMAGE_SIZE		10752	/* 96 packets x 112 bytes */
++
++/* Stock ioctl ABI (magic 0xfb), as used by the vendor HAL. */
++#define FPS_IOC_DEV_INIT		_IOW(0xfb, 0, unsigned char)
++#define FPS_IOC_READ_IMAGE		_IOW(0xfb, 1, unsigned char)
++#define FPS_IOC_MOD_INIT0		_IOW(0xfb, 2, unsigned char)
++#define FPS_IOC_MOD_INIT1		_IOW(0xfb, 3, unsigned char)
++#define FPS_IOC_MOD_INIT2		_IOW(0xfb, 4, unsigned char)
++#define FPS_IOC_RELEASE_WAKELOCK	_IO(0xfb, 5)
++#define FPS_IOC_CHECK_INTERRUPT		_IO(0xfb, 6)
++
++
++
++/* Packet templates from the vendor driver .data. */
++static u8 fps998_reg21_tx[] = { 0x21, 0x66, 0x66, 0xa5, 0x00, 0x00, 0x70 };
++static const u8 fps998_start_a[] = { 0x18, 0x27, 0x66, 0x66, 0x31, 0x81 };
++static const u8 fps998_start_b[] = { 0x18, 0x27, 0x66, 0x66, 0x30, 0x05 };
++static const u8 fps998_reg22_tx[] = { 0x22, 0x66, 0x66, 0xa8, 0x54 };
++/* Separate 1-byte strobe variables in the vendor .data. */
++static const u8 fps998_reset_byte = 0x0c;
++static const u8 fps998_clear_byte = 0x14;
++
++struct fps998 {
++	struct spi_device *spi;
++	struct gpio_desc *rst_gpio;
++	struct gpio_desc *irq_gpio;
++	struct gpio_desc *power1_gpio;
++	struct gpio_desc *power2_gpio;
++	struct regulator *vdd_reg;
++	struct regulator *vcc_i2c_reg;
++	struct input_dev *input;
++	struct miscdevice miscdev;
++	struct mutex lock;		/* ioctl/read serialization */
++	struct mutex spi_lock;		/* SPI transfers (stock dev+104) */
++	wait_queue_head_t wq;
++	struct fasync_struct *async_queue;
++	struct task_struct *thread;
++	struct timer_list timer;
++	struct wakeup_source *ws;
++	u8 last_cmd;
++	u8 *tx_buf;
++	u8 *rx_buf;
++	u8 *image;			/* FPS998_IMAGE_SIZE bytes */
++	u8 small_tx[16];		/* DMA-safe scratch for short packets */
++	u8 small_rx[16];
++	int irq;
++	bool powered;
++	int irq_users;
++	/* Vendor state machine fields:
++	 * irq_state (dev+180), wake_flag (dev+176), key_pressed
++	 * (dev+184), intr_mode (dev+188), wake_count (dev+192),
++	 * irq_pending (dev+400).
++	 */
++	int irq_state;
++	int wake_flag;
++	int key_pressed;
++	int intr_mode;
++	u8 wake_count;
++	u8 irq_pending;
++};
++
++static int fps998_power_on(struct fps998 *fps)
++{
++	int ret;
++
++	if (fps->powered)
++		return 0;
++
++	/*
++	 * Enable the core (2.80-2.85 V) and IO (1.80 V) rails first,
++	 * then the power GPIOs.  RST is held low from get (GPIOD_OUT_LOW)
++	 * and released after the rails are up, mirroring stock probe.
++	 */
++	if (fps->vdd_reg) {
++		ret = regulator_set_voltage(fps->vdd_reg, 2800000, 2850000);
++		if (ret)
++			return ret;
++		ret = regulator_enable(fps->vdd_reg);
++		if (ret)
++			return ret;
++	}
++	mdelay(20);
++	if (fps->vcc_i2c_reg) {
++		ret = regulator_set_voltage(fps->vcc_i2c_reg, 1800000, 1800000);
++		if (ret)
++			return ret;
++		ret = regulator_enable(fps->vcc_i2c_reg);
++		if (ret) {
++			if (fps->vdd_reg)
++				regulator_disable(fps->vdd_reg);
++			return ret;
++		}
++	}
++	mdelay(20);
++
++	gpiod_set_value_cansleep(fps->power1_gpio, 1);
++	gpiod_set_value_cansleep(fps->power2_gpio, 1);
++	mdelay(50);
++
++	gpiod_set_value_cansleep(fps->rst_gpio, 1);
++	mdelay(20);
++
++	fps->powered = true;
++	return 0;
++}
++
++static void fps998_power_off(struct fps998 *fps)
++{
++	if (!fps->powered)
++		return;
++
++	gpiod_set_value_cansleep(fps->rst_gpio, 0);
++	gpiod_set_value_cansleep(fps->power2_gpio, 0);
++	gpiod_set_value_cansleep(fps->power1_gpio, 0);
++	if (fps->vcc_i2c_reg)
++		regulator_disable(fps->vcc_i2c_reg);
++	if (fps->vdd_reg)
++		regulator_disable(fps->vdd_reg);
++
++	fps->powered = false;
++}
++
++static void fps998_hw_reset(struct fps998 *fps, int loops)
++{
++	gpiod_set_value_cansleep(fps->rst_gpio, 0);
++	mdelay(10 * loops);
++	gpiod_set_value_cansleep(fps->rst_gpio, 1);
++	mdelay(20);
++}
++
++/*
++ * Vendor spi_send_cmd(): single full-duplex transfer, serialized,
++ * with suppression of consecutive commands whose first byte is
++ * 0x14 and matches the previous command.
++ */
++static int fps998_spi_send_cmd(struct fps998 *fps, const u8 *tx, u8 *rx,
++			       size_t len)
++{
++	struct spi_message msg;
++	struct spi_transfer xfer = {
++		.tx_buf = tx,
++		.rx_buf = rx,
++		.len = len,
++	};
++	int ret;
++
++	mutex_lock(&fps->spi_lock);
++	if (tx[0] == 0x14 && fps->last_cmd == 0x14) {
++		mutex_unlock(&fps->spi_lock);
++		return 0;
++	}
++	fps->last_cmd = tx[0];
++	spi_message_init(&msg);
++	spi_message_add_tail(&xfer, &msg);
++	ret = spi_sync(fps->spi, &msg);
++	mutex_unlock(&fps->spi_lock);
++
++	return ret;
++}
++
++/*
++ * Vendor probe ID check: strobes 0x0c, 0x18, then a 7-byte packet
++ * (21 66 66 b5 00 43 00) expecting rx[5] == rx[6] == 0x70.
++ * Retried with a chip reset, mirroring the vendor dev_init loop.
++ */
++static int fps998_check_id(struct fps998 *fps)
++{
++	static const u8 pkt[7] = { 0x21, 0x66, 0x66, 0xb5, 0x00, 0x43, 0x00 };
++	u8 *rx = fps->small_rx;
++	int ret, attempt;
++
++	for (attempt = 0; attempt < 5; attempt++) {
++		fps->small_tx[0] = 0x0c;
++		ret = fps998_spi_send_cmd(fps, fps->small_tx, rx, 1);
++		if (ret)
++			return ret;
++
++		fps->small_tx[0] = 0x18;
++		ret = fps998_spi_send_cmd(fps, fps->small_tx, rx, 1);
++		if (ret)
++			return ret;
++
++		memset(rx, 0, 7);
++		ret = fps998_spi_send_cmd(fps, pkt, rx, sizeof(pkt));
++		if (ret)
++			return ret;
++
++		if (rx[5] == 0x70 && rx[6] == 0x70)
++			return 0;
++
++		fps998_hw_reset(fps, 1);
++	}
++
++	return -ENODEV;
++}
++
++static void fps998_enable_irq_locked(struct fps998 *fps)
++{
++	if (!fps->irq || fps->irq_users)
++		return;
++	fps->irq_users = 1;
++	enable_irq(fps->irq);
++}
++
++static void fps998_disable_irq_locked(struct fps998 *fps)
++{
++	if (!fps->irq || !fps->irq_users)
++		return;
++	fps->irq_users = 0;
++	disable_irq(fps->irq);
++}
++
++/*
++ * Shared init packet sequence used by dev_init and
++ * config_interrupt.  Sends the reset strobe byte twice, the start
++ * byte, the start packet twice, optionally the reg22 packet twice,
++ * and the reg21 packet twice.  Returns the last rx buffer content
++ * in rx (7 bytes) on success.
++ */
++static int fps998_init_sequence(struct fps998 *fps, const u8 *start_pkt,
++				const u8 *reg22_pkt, u8 *rx)
++{
++	u8 *scratch = fps->small_rx;
++	int ret;
++
++	ret = fps998_spi_send_cmd(fps, &fps998_reset_byte, scratch, 1);
++	if (ret)
++		return ret;
++	ret = fps998_spi_send_cmd(fps, &fps998_reset_byte, scratch, 1);
++	if (ret)
++		return ret;
++	ret = fps998_spi_send_cmd(fps, &start_pkt[0], scratch, 1);
++	if (ret)
++		return ret;
++	ret = fps998_spi_send_cmd(fps, &start_pkt[1], scratch, 5);
++	if (ret)
++		return ret;
++	ret = fps998_spi_send_cmd(fps, &start_pkt[1], scratch, 5);
++	if (ret)
++		return ret;
++	if (reg22_pkt) {
++		ret = fps998_spi_send_cmd(fps, reg22_pkt, scratch, 5);
++		if (ret)
++			return ret;
++		ret = fps998_spi_send_cmd(fps, reg22_pkt, scratch, 5);
++		if (ret)
++			return ret;
++	}
++	ret = fps998_spi_send_cmd(fps, fps998_reg21_tx, rx, 7);
++	if (ret)
++		return ret;
++	ret = fps998_spi_send_cmd(fps, fps998_reg21_tx, rx, 7);
++	if (ret)
++		return ret;
++
++	return 0;
++}
++
++static int fps998_config_interrupt_locked(struct fps998 *fps, u8 threshold)
++{
++	u8 *rx = fps->small_rx;
++	int ret, attempt;
++
++	for (attempt = 0; attempt < 5; attempt++) {
++		fps998_reg21_tx[5] = threshold;
++		memset(rx, 0, 7);
++		ret = fps998_init_sequence(fps, fps998_start_b,
++					   fps998_reg22_tx, rx);
++		if (ret)
++			return ret;
++
++		if (rx[5] == threshold && rx[6] == 0x70) {
++			/* Trailing clear byte. */
++			fps998_spi_send_cmd(fps, &fps998_clear_byte, rx, 1);
++			return 0;
++		}
++
++		fps998_hw_reset(fps, 1);
++	}
++
++	return -EIO;
++}
++
++static int fps998_dev_init_locked(struct fps998 *fps, u8 arg)
++{
++	u8 *rx = fps->small_rx;
++	int ret, attempt;
++
++	for (attempt = 0; attempt < 5; attempt++) {
++		fps998_reg21_tx[5] = arg;
++		memset(rx, 0, 7);
++		ret = fps998_init_sequence(fps, fps998_start_a, NULL, rx);
++		if (ret)
++			return ret;
++
++		if (rx[5] == arg && rx[6] == 0x70) {
++			fps998_disable_irq_locked(fps);
++			fps->intr_mode = 0;
++			fps->key_pressed = 0;
++			fps->irq_state = 0;
++			return 0;
++		}
++
++		fps998_hw_reset(fps, 1);
++	}
++
++	return -EIO;
++}
++
++static int fps998_mod_init_locked(struct fps998 *fps, u8 threshold, int mode)
++{
++	int ret;
++
++	fps998_disable_irq_locked(fps);
++	ret = fps998_config_interrupt_locked(fps, threshold);
++	if (ret)
++		return ret;
++
++	fps->intr_mode = mode;
++	fps->irq_state = 1;
++	fps->key_pressed = 0;
++	fps998_enable_irq_locked(fps);
++
++	return 0;
++}
++
++static int fps998_read_image_locked(struct fps998 *fps)
++{
++	size_t pos;
++
++	memset(fps->rx_buf, 0, FPS998_RX_SIZE);
++	fps->tx_buf[0] = 0x90;
++	/* 0x66 is the dummy/clock-out byte in this protocol. */
++	memset(fps->tx_buf + 1, 0x66, FPS998_TX_SIZE - 1);
++	memset(fps->image, 0, FPS998_IMAGE_SIZE);
++
++	if (fps998_spi_send_cmd(fps, fps->tx_buf, fps->rx_buf,
++				FPS998_TX_SIZE))
++		return -EIO;
++
++	for (pos = 0; pos <= 16269; ) {
++		u8 id;
++
++		if (fps->rx_buf[pos] != 0xaa) {
++			pos++;
++			continue;
++		}
++
++		id = fps->rx_buf[pos + 1];
++		/* Stock copies unconditionally; guard the offset. */
++		if (id < 96)
++			memcpy(fps->image + (size_t)id * 112,
++			       fps->rx_buf + pos + 2, 112);
++
++		pos += 114;
++		if (id == 95) {
++			if (pos < FPS998_IMAGE_SIZE)
++				return -EIO;
++			return 0;
++		}
++		pos++;
++	}
++
++	return -EIO;
++}
++
++static int fps998_check_interrupt_locked(struct fps998 *fps)
++{
++	u8 thresh = 240;
++	u8 val;
++	int ret, i;
++
++	fps->intr_mode = 0;
++	fps->key_pressed = 0;
++	fps->irq_state = 0;
++	fps998_enable_irq_locked(fps);
++
++loop_a:
++	fps->irq_pending = 0;
++	ret = fps998_config_interrupt_locked(fps, thresh);
++	if (ret)
++		return ret;
++	msleep(50);
++	if (!fps->irq_pending)
++		goto phase2;
++
++	thresh = (u8)(thresh - 16);
++	if (thresh != 144)
++		goto loop_a;
++	return 0;
++
++phase2:
++	val = (u8)(thresh + 15);
++	if (val <= thresh)
++		goto phase3;
++
++loop_b:
++	fps->irq_pending = 0;
++	ret = fps998_config_interrupt_locked(fps, val);
++	if (ret)
++		return ret;
++	msleep(50);
++	if (fps->irq_pending) {
++		val = (u8)(val - 1);
++		if (val > thresh)
++			goto loop_b;
++	}
++
++phase3:
++	if (val > 159)
++		goto phase4;
++	/* Stock returns the calibrated threshold in r4 on this path. */
++	return val;
++
++phase4:
++	fps->irq_pending = 0;
++	ret = fps998_config_interrupt_locked(fps, val);
++	if (ret)
++		return ret;
++	for (i = 41; ; ) {
++		if (fps->irq_pending) {
++			val = (u8)(val - 1);
++			goto phase3;
++		}
++		if (--i == 0)
++			/* Stock returns the calibrated threshold (r6). */
++			return val;
++		msleep(50);
++	}
++}
++
++static void fps998_async_report(struct fps998 *fps)
++{
++	kill_fasync(&fps->async_queue, SIGIO, POLL_IN);
++	wake_up_interruptible(&fps->wq);
++}
++
++static int fps998_open(struct inode *inode, struct file *file)
++{
++	struct miscdevice *misc = file->private_data;
++
++	file->private_data = container_of(misc, struct fps998, miscdev);
++	return 0;
++}
++
++static ssize_t fps998_read(struct file *file, char __user *buf,
++			   size_t count, loff_t *ppos)
++{
++	struct fps998 *fps = file->private_data;
++	size_t to_copy;
++
++	to_copy = min(count, (size_t)FPS998_IMAGE_SIZE);
++	mutex_lock(&fps->lock);
++	if (copy_to_user(buf, fps->image, to_copy))
++		to_copy = -EFAULT;
++	mutex_unlock(&fps->lock);
++
++	return to_copy;
++}
++
++static __poll_t fps998_poll(struct file *file, poll_table *wait)
++{
++	struct fps998 *fps = file->private_data;
++
++	poll_wait(file, &fps->wq, wait);
++	if (fps->irq_pending)
++		return EPOLLIN | EPOLLRDNORM;
++	return 0;
++}
++
++static int fps998_fasync(int fd, struct file *file, int on)
++{
++	struct fps998 *fps = file->private_data;
++
++	return fasync_helper(fd, file, on, &fps->async_queue);
++}
++
++static long fps998_ioctl(struct file *file, unsigned int cmd,
++			 unsigned long arg)
++{
++	struct fps998 *fps = file->private_data;
++	long ret = -ENOTTY;
++
++	switch (cmd) {
++	case FPS_IOC_DEV_INIT:
++		mutex_lock(&fps->lock);
++		ret = fps998_dev_init_locked(fps, (u8)arg);
++		mutex_unlock(&fps->lock);
++		break;
++
++	case FPS_IOC_READ_IMAGE:
++		mutex_lock(&fps->lock);
++		ret = fps998_read_image_locked(fps);
++		mutex_unlock(&fps->lock);
++		break;
++
++	case FPS_IOC_MOD_INIT0:
++		mutex_lock(&fps->lock);
++		ret = fps998_mod_init_locked(fps, (u8)arg, 0);
++		mutex_unlock(&fps->lock);
++		break;
++
++	case FPS_IOC_MOD_INIT1:
++		mutex_lock(&fps->lock);
++		ret = fps998_mod_init_locked(fps, (u8)(arg - 1), 1);
++		mutex_unlock(&fps->lock);
++		break;
++
++	case FPS_IOC_MOD_INIT2:
++		mutex_lock(&fps->lock);
++		ret = fps998_mod_init_locked(fps, (u8)arg, 2);
++		mutex_unlock(&fps->lock);
++		break;
++
++	case FPS_IOC_RELEASE_WAKELOCK:
++		__pm_relax(fps->ws);
++		ret = 0;
++		break;
++
++	case FPS_IOC_CHECK_INTERRUPT:
++		mutex_lock(&fps->lock);
++		ret = fps998_check_interrupt_locked(fps);
++		mutex_unlock(&fps->lock);
++		break;
++
++	default:
++		break;
++	}
++
++	return ret;
++}
++
++#ifdef CONFIG_COMPAT
++static long fps998_compat_ioctl(struct file *file, unsigned int cmd,
++				unsigned long arg)
++{
++	return fps998_ioctl(file, cmd, arg);
++}
++#endif
++
++static const struct file_operations fps998_fops = {
++	.owner = THIS_MODULE,
++	.open = fps998_open,
++	.read = fps998_read,
++	.poll = fps998_poll,
++	.fasync = fps998_fasync,
++	.unlocked_ioctl = fps998_ioctl,
++#ifdef CONFIG_COMPAT
++	.compat_ioctl = fps998_compat_ioctl,
++#endif
++	.llseek = noop_llseek,
++};
++
++static irqreturn_t fps998_irq_handler(int irq, void *data)
++{
++	struct fps998 *fps = data;
++
++	fps->irq_pending = 1;
++	if (fps->irq_state != 1) {
++		fps->wake_flag = 0;
++		return IRQ_HANDLED;
++	}
++
++	mod_timer(&fps->timer, jiffies + msecs_to_jiffies(100));
++	fps->wake_flag = fps->irq_state;
++	wake_up_interruptible(&fps->wq);
++
++	return IRQ_HANDLED;
++}
++
++static void fps998_timer_fn(struct timer_list *t)
++{
++	struct fps998 *fps = container_of(t, struct fps998, timer);
++
++	fps->wake_count = 0;
++
++	if (fps->intr_mode == 1 && fps->key_pressed == 1) {
++		input_report_key(fps->input, KEY_FINGERPRINT, 0);
++		input_sync(fps->input);
++		fps->key_pressed = 0;
++	}
++
++	if (fps->intr_mode == 2) {
++		fps->irq_state = 0;
++		fps998_async_report(fps);
++	}
++}
++
++static void fps998_clear_interrupt(struct fps998 *fps)
++{
++	/* Stock clear sequence: 0x18, ~0x5c (0xa3), 0x14.  The 0xa3
++	 * byte is what actually drops the latched-high IRQ line.
++	 */
++	static const u8 seq[3] = { 0x18, 0xa3, 0x14 };
++	int attempt, ret, i;
++
++	for (attempt = 0; attempt < 20; attempt++) {
++		for (i = 0; i < 3; i++) {
++			fps->small_tx[0] = seq[i];
++			ret = fps998_spi_send_cmd(fps, fps->small_tx,
++						  fps->small_rx, 1);
++			if (ret < 0)
++				break;
++		}
++		if (ret >= 0)
++			return;
++		msleep(10);
++	}
++}
++
++static int fps998_thread(void *data)
++{
++	struct fps998 *fps = data;
++	struct sched_param param = { .sched_priority = 1 };
++
++	sched_setscheduler(current, SCHED_FIFO, &param);
++
++	while (!kthread_should_stop()) {
++		wait_event_interruptible(fps->wq,
++					 fps->wake_flag || kthread_should_stop());
++
++		if (kthread_should_stop())
++			break;
++		if (!fps->wake_flag)
++			continue;
++
++		fps->wake_flag = 0;
++		fps->wake_count++;
++
++		__pm_wakeup_event(fps->ws, jiffies_to_msecs(300));
++
++		if (fps->wake_count > 1) {
++			fps->wake_count = 0;
++
++			if (fps->intr_mode == 0) {
++				fps->irq_state = 0;
++				fps998_async_report(fps);
++				timer_delete_sync(&fps->timer);
++			} else if (fps->intr_mode == 1 && !fps->key_pressed) {
++				dev_info_ratelimited(&fps->spi->dev,
++						     "finger detected\n");
++				input_report_key(fps->input, KEY_FINGERPRINT, 1);
++				input_sync(fps->input);
++				fps->key_pressed = 1;
++			}
++		}
++
++		fps998_clear_interrupt(fps);
++	}
++
++	return 0;
++}
++
++static int fps998_probe(struct spi_device *spi)
++{
++	struct fps998 *fps;
++	int ret;
++
++	fps = devm_kzalloc(&spi->dev, sizeof(*fps), GFP_KERNEL);
++	if (!fps)
++		return -ENOMEM;
++
++	fps->spi = spi;
++	spi_set_drvdata(spi, fps);
++	mutex_init(&fps->lock);
++	mutex_init(&fps->spi_lock);
++	init_waitqueue_head(&fps->wq);
++	fps->ws = wakeup_source_register(&spi->dev, "fps998");
++	if (IS_ERR_OR_NULL(fps->ws))
++		return -ENOMEM;
++	timer_setup(&fps->timer, fps998_timer_fn, 0);
++
++	fps->tx_buf = devm_kzalloc(&spi->dev, FPS998_TX_SIZE, GFP_KERNEL);
++	if (!fps->tx_buf)
++		return -ENOMEM;
++	fps->rx_buf = devm_kzalloc(&spi->dev, FPS998_RX_SIZE, GFP_KERNEL);
++	if (!fps->rx_buf)
++		return -ENOMEM;
++	fps->image = devm_kzalloc(&spi->dev, FPS998_IMAGE_SIZE, GFP_KERNEL);
++	if (!fps->image)
++		return -ENOMEM;
++
++	fps->rst_gpio = devm_gpiod_get(&spi->dev, "rst", GPIOD_OUT_LOW);
++	if (IS_ERR(fps->rst_gpio))
++		return PTR_ERR(fps->rst_gpio);
++
++	fps->power1_gpio = devm_gpiod_get(&spi->dev, "power1", GPIOD_OUT_LOW);
++	if (IS_ERR(fps->power1_gpio))
++		return PTR_ERR(fps->power1_gpio);
++
++	fps->power2_gpio = devm_gpiod_get(&spi->dev, "power2", GPIOD_OUT_LOW);
++	if (IS_ERR(fps->power2_gpio))
++		return PTR_ERR(fps->power2_gpio);
++
++	fps->irq_gpio = devm_gpiod_get(&spi->dev, "irq", GPIOD_IN);
++	if (IS_ERR(fps->irq_gpio))
++		return PTR_ERR(fps->irq_gpio);
++
++	fps->vdd_reg = devm_regulator_get_optional(&spi->dev, "vdd");
++	if (IS_ERR(fps->vdd_reg))
++		fps->vdd_reg = NULL;
++
++	fps->vcc_i2c_reg = devm_regulator_get_optional(&spi->dev, "vcc_i2c");
++	if (IS_ERR(fps->vcc_i2c_reg))
++		fps->vcc_i2c_reg = NULL;
++
++	ret = fps998_power_on(fps);
++	if (ret)
++		return ret;
++
++	/* Stock probe forces mode 0 / 8 bits and calls spi_setup(). */
++	spi->mode = SPI_MODE_0;
++	spi->bits_per_word = 8;
++	ret = spi_setup(spi);
++	if (ret)
++		return ret;
++
++	ret = fps998_check_id(fps);
++	if (ret)
++		return ret;
++
++	fps->input = devm_input_allocate_device(&spi->dev);
++	if (!fps->input)
++		return -ENOMEM;
++
++	fps->input->name = "fps998";
++	fps->input->phys = "input/fps998";
++	fps->input->id.bustype = BUS_SPI;
++	fps->input->dev.parent = &spi->dev;
++
++	input_set_capability(fps->input, EV_KEY, KEY_FINGERPRINT);
++
++	ret = input_register_device(fps->input);
++	if (ret)
++		return ret;
++
++	fps->miscdev.minor = MISC_DYNAMIC_MINOR;
++	fps->miscdev.name = "fps998";
++	fps->miscdev.fops = &fps998_fops;
++	fps->miscdev.parent = &spi->dev;
++
++	ret = misc_register(&fps->miscdev);
++	if (ret)
++		return ret;
++
++	fps->irq = gpiod_to_irq(fps->irq_gpio);
++	if (fps->irq < 0) {
++		ret = fps->irq;
++		goto err_misc;
++	}
++
++	/* Stock uses a plain hardirq handler + manual kthread. */
++	ret = devm_request_irq(&spi->dev, fps->irq, fps998_irq_handler,
++			       IRQF_TRIGGER_RISING, "fps998", fps);
++	if (ret)
++		goto err_misc;
++
++	irq_set_irq_wake(fps->irq, 1);
++	fps->irq_users = 1;
++
++	/*
++	 * The vendor driver runs a dedicated kernel thread for touch
++	 * events (it also clears the sensor interrupt over SPI).
++	 */
++	fps->thread = kthread_create(fps998_thread, fps, "fps998");
++	if (IS_ERR(fps->thread)) {
++		ret = PTR_ERR(fps->thread);
++		goto err_misc;
++	}
++	wake_up_process(fps->thread);
++
++	/* Stock probe sends a trailing single 0x00 byte. */
++	fps->small_tx[0] = 0x00;
++	fps998_spi_send_cmd(fps, fps->small_tx, fps->small_rx, 1);
++
++	dev_info(&spi->dev, "Coretek FPS998 fingerprint sensor registered\n");
++	return 0;
++
++err_misc:
++	misc_deregister(&fps->miscdev);
++	return ret;
++}
++
++static void fps998_remove(struct spi_device *spi)
++{
++	struct fps998 *fps = spi_get_drvdata(spi);
++
++	if (fps->thread)
++		kthread_stop(fps->thread);
++	if (fps->ws)
++		wakeup_source_unregister(fps->ws);
++	misc_deregister(&fps->miscdev);
++	fps998_power_off(fps);
++}
++
++static const struct of_device_id fps998_of_match[] = {
++	{ .compatible = "coretek,fps998" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, fps998_of_match);
++
++static struct spi_driver fps998_driver = {
++	.driver = {
++		.name = "fps998",
++		.of_match_table = fps998_of_match,
++	},
++	.probe = fps998_probe,
++	.remove = fps998_remove,
++};
++module_spi_driver(fps998_driver);
++
++MODULE_DESCRIPTION("Coretek FPS998 fingerprint sensor driver");
++MODULE_AUTHOR("PHH");
++MODULE_LICENSE("GPL");

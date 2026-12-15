@@ -1,0 +1,254 @@
+diff --git a/drivers/soc/qcom/Kconfig b/drivers/soc/qcom/Kconfig
+index c669b2baa..22beed466 100644
+--- a/drivers/soc/qcom/Kconfig
++++ b/drivers/soc/qcom/Kconfig
+@@ -275,6 +275,15 @@ config QCOM_APR
+ 	  used by audio driver to configure QDSP6
+ 	  ASM, ADM and AFE modules.
+ 
++config QCOM_BIMC_BWMON
++	tristate "Qualcomm legacy BIMC bandwidth monitor (BWMON v2)"
++	depends on ARCH_QCOM || COMPILE_TEST
++	help
++	  Minimal poller for the legacy Qualcomm BIMC bandwidth monitor
++	  (qcom,bimc-bwmon2).  It measures traffic on one BIMC master-port
++	  slice and exposes it as a read-only bytes_per_sec sysfs attribute.
++	  This is a diagnostic monitor only; it does not vote for bandwidth.
++
+ config QCOM_ICC_BWMON
+ 	tristate "QCOM Interconnect Bandwidth Monitor driver"
+ 	depends on ARCH_QCOM || COMPILE_TEST
+diff --git a/drivers/soc/qcom/Makefile b/drivers/soc/qcom/Makefile
+index b580b1c61..4044328aa 100644
+--- a/drivers/soc/qcom/Makefile
++++ b/drivers/soc/qcom/Makefile
+@@ -37,6 +37,7 @@ obj-$(CONFIG_QCOM_WCNSS_CTRL) += wcnss_ctrl.o
+ obj-$(CONFIG_QCOM_APR) += apr.o
+ obj-$(CONFIG_QCOM_LLCC) += llcc-qcom.o
+ obj-$(CONFIG_QCOM_KRYO_L2_ACCESSORS) +=	kryo-l2-accessors.o
++obj-$(CONFIG_QCOM_BIMC_BWMON)	+= bimc-bwmon.o
+ obj-$(CONFIG_QCOM_ICC_BWMON)	+= icc-bwmon.o
+ qcom_ice-objs			+= ice.o
+ obj-$(CONFIG_QCOM_INLINE_CRYPTO_ENGINE)	+= qcom_ice.o
+diff --git a/drivers/soc/qcom/bimc-bwmon.c b/drivers/soc/qcom/bimc-bwmon.c
+new file mode 100644
+index 000000000..019b7179a
+--- /dev/null
++++ b/drivers/soc/qcom/bimc-bwmon.c
+@@ -0,0 +1,216 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Minimal polling driver for the legacy Qualcomm BIMC bandwidth monitor
++ * (downstream "qcom,bimc-bwmon2", as used on MSM8909 and similar SoCs).
++ *
++ * The monitor has a 32-bit byte counter in the slice of each BIMC master
++ * port.  The old downstream driver used the counter to drive a devfreq
++ * governor; this driver merely exposes the measured traffic as a sysfs
++ * attribute for diagnostics:
++ *
++ *   /sys/devices/platform/soc@0/408000.bwmon/bytes_per_sec  (CPU master port 0)
++ *   /sys/devices/platform/soc@0/414000.bwmon/bytes_per_sec  (SNOC/MDP port 3)
++ *
++ * The counter is enabled once at probe and each read samples the 32-bit
++ * counter before and after sample_ms.  The interrupt is kept masked; no IRQ
++ * is requested.
++ */
++
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/sysfs.h>
++
++#define BIMC_MON_INT_STATUS		0x100
++#define BIMC_MON_INT_CLR		0x108
++#define BIMC_MON_INT_EN			0x10c
++#define BIMC_MON_INT_MASK		0x03
++
++#define BIMC_MON_EN			0x280
++#define BIMC_MON_CLEAR			0x284
++#define BIMC_MON_CLEAR_BIT		BIT(0)
++#define BIMC_MON_COUNT			0x288
++#define BIMC_MON_THRESHOLD		0x290
++#define BIMC_MON_ENABLE			BIT(0)
++
++#define BIMC_GLB_INT_CLR		0x108
++#define BIMC_GLB_INT_EN			0x10c
++
++static unsigned int sample_ms = 250;
++module_param(sample_ms, uint, 0444);
++MODULE_PARM_DESC(sample_ms, "measurement window in milliseconds (10-500)");
++
++struct bimc_bwmon {
++	void __iomem *base;
++	void __iomem *global_base;
++	unsigned int mport;
++	struct mutex lock;
++};
++
++static DEFINE_SPINLOCK(bimc_glb_lock);
++
++static void bimc_bwmon_clear(struct bimc_bwmon *m)
++{
++	writel(BIMC_MON_INT_MASK, m->base + BIMC_MON_INT_CLR);
++	writel(BIMC_MON_CLEAR_BIT, m->base + BIMC_MON_CLEAR);
++	mb();
++}
++
++static void bimc_bwmon_init_hw(struct bimc_bwmon *m)
++{
++	u32 val;
++	unsigned long flags;
++
++	writel(0, m->base + BIMC_MON_EN);
++
++	val = readl(m->base + BIMC_MON_INT_EN);
++	val &= ~BIMC_MON_ENABLE;
++	writel(val, m->base + BIMC_MON_INT_EN);
++
++	spin_lock_irqsave(&bimc_glb_lock, flags);
++	val = readl(m->global_base + BIMC_GLB_INT_EN);
++	val &= ~BIT(m->mport);
++	writel(val, m->global_base + BIMC_GLB_INT_EN);
++	spin_unlock_irqrestore(&bimc_glb_lock, flags);
++
++	writel(BIT(m->mport), m->global_base + BIMC_GLB_INT_CLR);
++	bimc_bwmon_clear(m);
++	writel(0xffffffff, m->base + BIMC_MON_THRESHOLD);
++	mb();
++
++	writel(BIMC_MON_ENABLE, m->base + BIMC_MON_EN);
++	mb();
++}
++
++static int bimc_bwmon_measure(struct bimc_bwmon *m, u64 *bytes_per_sec)
++{
++	ktime_t start, end;
++	u32 count_start, count_end;
++	u64 count, rate, elapsed_ns;
++
++	mutex_lock(&m->lock);
++
++	start = ktime_get();
++	count_start = readl(m->base + BIMC_MON_COUNT);
++	msleep(sample_ms);
++	count_end = readl(m->base + BIMC_MON_COUNT);
++	end = ktime_get();
++
++	mutex_unlock(&m->lock);
++
++	/* The 32-bit counter cannot wrap twice in <= 500 ms at DDR rates. */
++	count = (u32)(count_end - count_start);
++	elapsed_ns = ktime_to_ns(ktime_sub(end, start));
++	if (!elapsed_ns)
++		return -EIO;
++
++	rate = count * 1000000000ULL;
++	do_div(rate, (u32)elapsed_ns);
++	*bytes_per_sec = rate;
++
++	return 0;
++}
++
++static ssize_t bytes_per_sec_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct bimc_bwmon *m = dev_get_drvdata(dev);
++	u64 rate;
++	int ret;
++
++	ret = bimc_bwmon_measure(m, &rate);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%llu\n", (unsigned long long)rate);
++}
++
++static DEVICE_ATTR_RO(bytes_per_sec);
++
++static struct attribute *bimc_bwmon_attrs[] = {
++	&dev_attr_bytes_per_sec.attr,
++	NULL,
++};
++
++static const struct attribute_group bimc_bwmon_group = {
++	.attrs = bimc_bwmon_attrs,
++};
++
++static int bimc_bwmon_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct resource *res;
++	struct bimc_bwmon *m;
++	resource_size_t base_addr;
++	u32 mport;
++	int ret;
++
++	if (sample_ms < 10 || sample_ms > 500) {
++		dev_err(dev, "sample_ms %u outside 10-500\n", sample_ms);
++		return -EINVAL;
++	}
++
++	m = devm_kzalloc(dev, sizeof(*m), GFP_KERNEL);
++	if (!m)
++		return -ENOMEM;
++	mutex_init(&m->lock);
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "base");
++	if (!res)
++		return dev_err_probe(dev, -EINVAL, "missing base resource\n");
++	base_addr = res->start;
++	m->base = devm_ioremap(dev, res->start, resource_size(res));
++	if (!m->base)
++		return dev_err_probe(dev, -ENOMEM, "failed to map base\n");
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "global_base");
++	if (!res)
++		return dev_err_probe(dev, -EINVAL,
++				     "missing global_base resource\n");
++	m->global_base = devm_ioremap(dev, res->start, resource_size(res));
++	if (!m->global_base)
++		return dev_err_probe(dev, -ENOMEM,
++				     "failed to map global_base\n");
++
++	if (of_property_read_u32(dev->of_node, "qcom,mport", &mport))
++		return dev_err_probe(dev, -EINVAL, "missing qcom,mport\n");
++	if (mport >= 32)
++		return dev_err_probe(dev, -EINVAL, "invalid qcom,mport %u\n",
++				     mport);
++	m->mport = mport;
++
++	/* Start from a clean, interrupt-masked, free-running state. */
++	bimc_bwmon_init_hw(m);
++
++	platform_set_drvdata(pdev, m);
++
++	ret = devm_device_add_group(dev, &bimc_bwmon_group);
++	if (ret)
++		return ret;
++
++	dev_info(dev, "BIMC BWMON port %u base %pa\n", m->mport, &base_addr);
++	return 0;
++}
++
++static const struct of_device_id bimc_bwmon_of_match[] = {
++	{ .compatible = "qcom,bimc-bwmon2" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bimc_bwmon_of_match);
++
++static struct platform_driver bimc_bwmon_driver = {
++	.probe = bimc_bwmon_probe,
++	.driver = {
++		.name = "bimc-bwmon-v2",
++		.of_match_table = bimc_bwmon_of_match,
++	},
++};
++module_platform_driver(bimc_bwmon_driver);
++
++MODULE_DESCRIPTION("Minimal Qualcomm BWMON v2 poller");
++MODULE_LICENSE("GPL v2");
