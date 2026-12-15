@@ -95,3 +95,46 @@ The sysfs bring-up interface remains at
   (`0..1023`), `2 * width` bytes per line (2,519,424 bytes preview,
   10,077,696 bytes full).
 - `regs` and `info` — register snapshot and capture statistics.
+
+## Flash LED
+
+The rear flash/torch LED is a GPIO-controlled Silergy SY7803 with no
+register interface: GPIO150 (HWCE) enables continuous torch mode and GPIO151
+(HWEN) enables the high-current flash strobe.  `patches/0021` adds a small
+`leds-sy7803` driver with an automatic timeout and the board DTS exposes it
+as `/sys/class/leds/white:flash`:
+
+- `brightness` — `1` turns torch on (GPIO150 high), `0` turns it off.
+- `flash_strobe` — `1` starts a flash pulse (GPIO151 high); the driver turns
+  it off automatically after `flash_timeout` microseconds.
+- `flash_timeout` — pulse timeout, default 250 ms, up to 1 s.
+
+Both GPIOs are driven low at probe/remove.  On-device checks confirmed the
+GPIO controls and the automatic strobe timeout.
+
+## Rear camera autofocus
+
+The rear camera module contains a ChipNext CN3927AF voice coil motor driver
+at I2C2 address `0x0c` (8-bit write address `0x18`).  It is a registerless
+10-bit DAC: positions are written as two bytes (`D9:D4`, `D3:D0 << 4`),
+read back as two bytes in the same format, and require the vendor EDLC mode
+sequence after power-up.  It is powered by `vldo28` (2.8 V) with the 1.8 V
+camera I/O rail `vcamio`; the driver enables both on demand.
+
+MT6765 I2C controllers use the v2 register layout and some ports (I2C2/I2C3/
+I2C4/I2C6) live at channel offset `0x100` in their controller page.  The
+stock tree describes this with `ch_offset_default = <0x100>`.  `patches/0022`
+adds the MT6765 v2/multi-channel support and small-FIFO transfers to
+`i2c-mt65xx`, and the board DTS enables I2C2 at 400 kHz with
+`mediatek,ch-offset = <0x100>`.  `patches/0023` adds the minimal
+`cn3927af` driver, exposing `/sys/bus/i2c/devices/3-000c/position`
+(`0..1023`, read/write, readback reads the hardware DAC) and
+`power_state` (`1` enables/initialises the rails and EDLC mode, `0` parks
+the lens at 0 and disables the rails).
+
+Verified on-device: writing positions 100, 200, 400, 600, 800, 1023 and 0
+reads back the same values, and a power cycle leaves both regulators off.
+Testing both candidate actuator protocols (with the CN3927 EDLC sequence)
+confirmed CN3927AF: CN3927 position writes are accepted and read back
+exactly, while the GT9769/DW9768 register protocol does not move the lens.
+

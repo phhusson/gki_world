@@ -10,6 +10,7 @@
 /dts-v1/;
 
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/leds/common.h>
 #include "mt6765.dtsi"
 #include "mt6357.dtsi"
 
@@ -59,6 +60,19 @@
 		extamp-gpios = <&pio 153 GPIO_ACTIVE_HIGH>;
 	};
 
+
+	led_flash: led-flash {
+		compatible = "silergy,sy7803";
+		pinctrl-names = "default";
+		pinctrl-0 = <&flash_pins>;
+		flash-gpios = <&pio 151 GPIO_ACTIVE_HIGH>;
+		torch-gpios = <&pio 150 GPIO_ACTIVE_HIGH>;
+		flash-max-timeout-us = <1000000>;
+		led {
+			function = LED_FUNCTION_FLASH;
+			color = <LED_COLOR_ID_WHITE>;
+		};
+	};
 
 	lcd_ldo18: regulator-lcd-ldo18 {
 		compatible = "regulator-fixed";
@@ -143,6 +157,11 @@
 &mt6357_vcamio_reg {
 	regulator-min-microvolt = <1800000>;
 	regulator-max-microvolt = <1800000>;
+};
+
+&mt6357_vldo28_reg {
+	regulator-min-microvolt = <2800000>;
+	regulator-max-microvolt = <2800000>;
 };
 
 &uart0 {
@@ -233,6 +252,13 @@
 		};
 	};
 
+	/* SY7803 flash LED driver: GPIO150 HWCE torch, GPIO151 HWEN flash */
+	flash_pins: flash-pins {
+		pins {
+			pinmux = <0x9600 0x9700>;
+		};
+	};
+
 	/* Front camera: GPIO100 CMMCLK1 (26 MHz-capable mux) and GPIO102 reset */
 	cam_front_pins: cam-front-pins {
 		pins {
@@ -290,9 +316,22 @@
 };
 
 &i2c2 {
+	compatible = "mediatek,mt6765-i2c", "mediatek,mt8168-i2c";
+	reg = <0x0 0x11009000 0x0 0x1000>,
+	      <0x0 0x11000180 0x0 0x80>;
+	clock-frequency = <400000>;
+	mediatek,ch-offset = <0x100>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&i2c2_pins>;
 	status = "okay";
+
+	/* ChipNext CN3927AF VCM driver for the rear camera module. */
+	camera_main_af: camera-main-af@0c {
+		compatible = "chipnext,cn3927";
+		reg = <0x0c>;
+		vin-supply = <&mt6357_vcamio_reg>;
+		vdd-supply = <&mt6357_vldo28_reg>;
+	};
 };
 
 &i2c3 {

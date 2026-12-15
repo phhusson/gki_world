@@ -24,8 +24,12 @@ pwrap.  The Hynix Hi-556 front camera is brought up through the MT6765
 CSI-2/SENINF and CAMSV direct capture path: `/dev/video0` is a V4L2 streaming
 device for `V4L2_PIX_FMT_SGRBG10` (1296x972 preview and 2592x1944 full RAW10
 frames, unpacked in 16-bit little-endian words) with exposure and analog/
-digital gain controls.  HS400 DS tuning, a real UART console, PMIC RTC/keys
-IRQs and clean battery telemetry remain.
+digital gain controls.  The SY7803 rear flash/torch LED is exposed through
+the standard LED flash class (`white:flash`), and the rear module's ChipNext
+CN3927AF autofocus VCM is driven over I2C2 (after adding MT6765 v2
+multi-channel support to `i2c-mt65xx`) with a sysfs position interface.
+HS400 DS tuning, a real UART console, PMIC RTC/keys IRQs and clean battery
+telemetry remain.
 
 ## Hardware inventory
 
@@ -49,6 +53,8 @@ image and the vendor kernel source:
 | WiFi/BT | `0x18000000`/`0x18002000` | CONNAC (MT7668-class) |
 | GPU | `0x13000000` | Imagination PowerVR GE8320 |
 | Front camera | I2C4 `0x28`, CSI2 port 2 | Hynix Hi-556 (HI556), RAW10, 2-lane, 26 MHz MCLK; SENINF_5 -> CAMSV1 IMGO |
+| Rear flash | GPIO150 (torch), GPIO151 (flash) | Silergy SY7803 GPIO flash/torch controller (no I2C) |
+| Rear AF | I2C2 `0x0c` | ChipNext CN3927AF 10-bit VCM DAC, `vldo28`/`vcamio`; 2-byte EDLC protocol |
 
 ## Firmware and clock facts needed by U-Boot
 
