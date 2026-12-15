@@ -221,12 +221,12 @@ is constrained to the mainline 28 nm LP PHY range 350-750 MHz.  The driver
 recomputes the PLL SDM fractional seed/DC offset, loop-filter resistance
 (LPFR LUT), VCO calibration, D-PHY timing registers (scaled from the known
 good 406.776 MHz stock values) and DSI CLKOUT timing for the new rate.
-Tested on ac50fhe with stock porches at 60, 65 and 72 Hz (VCO 450.7, 488.3
-and 540.9 MHz): PLL locks, panel init succeeds, MDP3 vblank interrupt rate
-matches the requested refresh and no LCDC underflow is logged.  90 Hz needs
-pixel clock 112.689 MHz / VCO 676.1 MHz and 99.8 Hz is the 750 MHz VCO
-ceiling with these porches; those are within the PHY range but panel/glass
-behavior is unvalidated.
+Tested on ac50fhe with stock porches at 60, 65, 72, 90 and 99.8 Hz
+(VCO 450.7, 488.3, 540.9, 676.1 and 749.99 MHz): PLL locks, panel init
+succeeds, MDP3 vblank interrupt rate matches the requested refresh and no
+LCDC underflow is logged.  99.8 Hz is the 750 MHz VCO ceiling with these
+porches (pixel clock 125 MHz); going higher needs blanking reduction or
+exceeding the documented 28 nm LP PHY VCO range.
 
 The mainline `msm` DSI host/PHY cannot be reused as-is: it is a component of
 the msm KMS (MDP5/DPU), while this SoC uses the standalone MDP3 pipe.
