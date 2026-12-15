@@ -1,0 +1,60 @@
+diff --git a/drivers/gpu/drm/mdp3/mdp3_drm.c b/drivers/gpu/drm/mdp3/mdp3_drm.c
+index e3945fda1..09d991aaa 100644
+--- a/drivers/gpu/drm/mdp3/mdp3_drm.c
++++ b/drivers/gpu/drm/mdp3/mdp3_drm.c
+@@ -270,7 +270,17 @@
+ #define MDP3_DSI_CLK_PRE		0x1c
+ 
+ #define MDP3_DMA_OUT_SEL_DSI_VIDEO	(3 << 19)
+-#define MDP3_DMA_PACK_ALIGN_MSB		BIT(7)
++/*
++ * The vendor MDP3 driver always programs PACK_ALIGN_LSB and selects the
++ * pack pattern from the source byte order.  With MSB alignment the DMA
++ * shifts the 24-bit output by one byte (garbled colours and apparent
++ * stride/width corruption on the panel).
++ *
++ * Both DRM_FORMAT_RGB888 (B,G,R) and DRM_FORMAT_XRGB8888 (B,G,R,X)
++ * have B,G,R as their low three bytes, matching PACK_PATTERN_RGB, and
++ * XRGB8888 keeps its padding byte in the high byte (LSB alignment).
++ */
++#define MDP3_DMA_PACK_ALIGN_LSB		0
+ #define MDP3_DMA_PACK_PATTERN_RGB	(0x21 << 8)
+ #define MDP3_DMA_COMP_BITS_8		0x3f
+ 
+@@ -280,7 +290,7 @@
+ #define MDP3_DMA_IBUF_FORMAT_XRGB8888	2
+ 
+ #define MDP3_DMA_CONFIG \
+-	(MDP3_DMA_OUT_SEL_DSI_VIDEO | MDP3_DMA_PACK_ALIGN_MSB | \
++	(MDP3_DMA_OUT_SEL_DSI_VIDEO | MDP3_DMA_PACK_ALIGN_LSB | \
+ 	 MDP3_DMA_PACK_PATTERN_RGB | MDP3_DMA_COMP_BITS_8)
+ 
+ #define MDP3_WIDTH			720
+@@ -1509,10 +1519,26 @@ static void mdp3_pipe_update(struct drm_simple_display_pipe *pipe,
+ {
+ 	struct mdp3_drm *mdp3 = container_of(pipe, struct mdp3_drm, pipe);
+ 	struct drm_plane_state *state = pipe->plane.state;
++	struct drm_framebuffer *fb = state ? state->fb : NULL;
++	struct drm_framebuffer *old_fb = old_state ? old_state->fb : NULL;
+ 
+-	if (!state || !state->fb)
++	if (!fb)
+ 		return;
+ 
++	/*
++	 * A flip with the same mode does not call pipe_enable(), so the DMA
++	 * format/size/stride must be reprogrammed here whenever the new
++	 * framebuffer descriptor differs.  Without this, switching fb0
++	 * (RGB888, stride 2160) to an XRGB8888 buffer (stride 2944) keeps
++	 * fetching with the old 24bpp geometry.
++	 */
++	if (!old_fb ||
++	    old_fb->format->format != fb->format->format ||
++	    old_fb->width != fb->width ||
++	    old_fb->height != fb->height ||
++	    old_fb->pitches[0] != fb->pitches[0])
++		mdp3_set_dma(mdp3, fb);
++
+ 	mdp3_set_dma_addr(mdp3, state);
+ 
+ 	/*

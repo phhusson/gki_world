@@ -36,6 +36,8 @@ patches in `linux/patches/` apply to that tree:
 | `0024` | MSM8909 QCE crypto nodes and QCE hardware-version logging |
 | `0025` | MDP3 DSI pixel-clock/VCO override and runtime refresh-rate/vfp control |
 | `0026` | legacy BIMC bandwidth monitor poller (CPU port 0 and SNOC/MDP port 3) |
+| `0027` | MDP3 LSB pack alignment and DMA descriptor reprogramming on framebuffer format/pitch change |
+| `0028` | board DTS: add the SNOC_BIMC_0 (port 1) and GPU (port 2) BIMC monitor slices |
 
 ## RPM / regulators
 
@@ -139,8 +141,19 @@ The primary plane accepts RGB888, XRGB8888 and RGB565 framebuffers; the DMA
 unpacks the input format and always outputs 8-bit RGB to the DSI video
 interface.  The fbdev client format can be selected at boot with
 `mdp3_drm.client_format=rgb888` (default), `xrgb8888` or `rgb565`; the three
-paths have been verified to configure fb0 at 24/32/16 bpp with 2160/2880/1440
-byte strides; the RGB888 path is the one verified end-to-end on the panel.
+paths configure fb0 at 24/32/16 bpp with 2160/2880/1440 byte strides.
+
+The vendor MDP3 driver always programs `PACK_ALIGN_LSB`; earlier versions of
+this driver used `PACK_ALIGN_MSB`, which shifts the 24-bit DSI output and
+corrupts the picture.  Both DRM RGB888 (B,G,R) and XRGB8888 (B,G,R,X) have
+B,G,R in their low three bytes, so `PACK_PATTERN_RGB` with LSB alignment is
+correct for both.  In addition, `mdp3_pipe_update()` must reprogram
+`DMA_P_CONFIG`/`SIZE`/`Y_STRIDE` when a flip changes framebuffer format,
+size or pitch: a same-mode `SETCRTC` does not call `pipe_enable()`, so
+without that check a switch from fb0 (RGB888, stride 2160) to an EGL
+XRGB8888 scanout (stride 2944) kept fetching with the old geometry and
+displayed a garbled, nearly monochrome image.  RGB888 fbcon and XRGB8888
+EGL/FBO scanout are now verified end-to-end on the panel.
 
 The primary plane scans out the framebuffer at its native 720x1280 size;
 primary-plane scaling, placement/panning, rotation, alpha/blending, YUV/CSC,
@@ -267,20 +280,30 @@ each monitor slice.  Each read takes a counter delta over `sample_ms`
 
 Monitor slices are indexed by BIMC hardware master port, at base
 `0x408000 + 0x4000 * mport`; the global interrupt/control block is at
-`0x401000`.  The board DTS instantiates:
+`0x401000`.  All four master-port monitors are instantiated in the board
+DTS:
 
 * master port 0 at `0x408000`: APSS/CPU traffic,
   `/sys/devices/platform/soc@0/408000.bwmon/bytes_per_sec`.
+* master port 1 at `0x40c000`: SNOC_BIMC_0 traffic,
+  `/sys/devices/platform/soc@0/40c000.bwmon/bytes_per_sec`.
+* master port 2 at `0x410000`: OXILI/GPU traffic (the same slice the vendor
+  `gpu-bwmon@410000` uses),
+  `/sys/devices/platform/soc@0/410000.bwmon/bytes_per_sec`.
 * master port 3 at `0x414000`: SNOC_BIMC_1 traffic, which carries the
   MDP3 display fetch (and Venus) to EBI,
   `/sys/devices/platform/soc@0/414000.bwmon/bytes_per_sec`.
 
-Verified on ac50fhe: with the panel scanning at 100 Hz the port 3 monitor
-reports ~276 MB/s (matching 720 x 1280 x 3 bytes x ~100 Hz), follows the
-dynamic refresh rate down through 72/60/50 Hz, and reads 0 when `fb0` is
-blanked.  Port 0 reports ~2.18 GB/s during a ~2.14 GB/s CPU memory load.
-The monitors count a single BIMC master port's traffic, not total DDR
-traffic, and do not vote for interconnect bandwidth.
+Verified on ac50fhe: with the panel scanning RGB888 at 100 Hz the port 3
+monitor reports ~276 MB/s (matching 720 x 1280 x 3 bytes x ~100 Hz); with
+the XRGB8888 EGL gears demo at stride 2944 it reports ~369 MB/s (matching
+the 4-byte/pixel fetch stride).  It follows the dynamic refresh rate down
+through 72/60/50 Hz and reads 0 when `fb0` is blanked.  Port 0 reports
+~2.18 GB/s during a ~2.14 GB/s CPU memory load.  While the 100 Hz EGL
+gears demo runs, the GPU port 2 reports ~719 MB/s of Adreno RAM traffic
+(idle: 0), and port 1 stays in the hundreds of kB/s.  The monitors count a
+single BIMC master port's traffic, not total DDR traffic, and do not vote
+for interconnect bandwidth.
 
 `gkiw-refresh-demo` (built by `global/harness/linux/build-initramfs.sh`) is a
 visual refresh-rate test: it mmaps `/dev/fb0`, paces drawing on the MDP3
@@ -504,8 +527,9 @@ Bring-up details specific to a3xx + linear MDP3 buffers:
   into an imported linear dma-buf produces periodic 36-row blank bands; sysmem
   rendering writes the linear scanout buffer directly and is fast enough.
 * no depth attachment: the a3xx sysmem depth clear/test path is ~10x too slow
-  (~70 ms/frame). Back-face culling keeps the outward faces, which look
-  correct for the gears.
+  (~70 ms/frame), and in this setup the depth path can also hang the GPU
+  (IOMMU faults at IOVA 0 and hangcheck recovery).  Back-face culling keeps
+  the outward faces, which look correct for the gears.
 * the vertex shader negates Y for MDP3 scanout order (memory row 0 is the
   panel top) and `glFrontFace(GL_CW)` compensates for the reversed winding.
 

@@ -944,14 +944,30 @@
 	/*
 	 * Legacy BIMC bandwidth monitors: one 32-bit byte counter per BIMC
 	 * master-port slice, with slice base 0x408000 + 0x4000 * mport.
-	 * Master port 0 is APSS/CPU; port 3 is SNOC_BIMC_1, which carries
-	 * the MDP display fetch (and Venus) to EBI.
+	 * Master port 0 is APSS/CPU, port 1 is SNOC_BIMC_0, port 2 is
+	 * OXILI/GPU (the same slice the vendor gpu-bwmon@410000 uses), and
+	 * port 3 is SNOC_BIMC_1, which carries the MDP display fetch (and
+	 * Venus) to EBI.
 	 */
 	bwmon_cpu: bwmon@408000 {
 		compatible = "qcom,bimc-bwmon2";
 		reg = <0x00408000 0x300>, <0x00401000 0x200>;
 		reg-names = "base", "global_base";
 		qcom,mport = <0>;
+	};
+
+	bwmon_snoc0: bwmon@40c000 {
+		compatible = "qcom,bimc-bwmon2";
+		reg = <0x0040c000 0x300>, <0x00401000 0x200>;
+		reg-names = "base", "global_base";
+		qcom,mport = <1>;
+	};
+
+	bwmon_gpu: bwmon@410000 {
+		compatible = "qcom,bimc-bwmon2";
+		reg = <0x00410000 0x300>, <0x00401000 0x200>;
+		reg-names = "base", "global_base";
+		qcom,mport = <2>;
 	};
 
 	bwmon_mdp: bwmon@414000 {
