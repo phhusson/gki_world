@@ -12,6 +12,15 @@
 # INITRAMFS_OVERLAY=/path/to/dir copies a device-specific root overlay
 # (for example /etc/gkiw/boot.sh) into the initramfs.
 #
+# LOCAL_OVERLAY=/path/to/dir (default ~/.config/gkiw/overlay) copies an
+# optional per-user root overlay on top of everything else.  It lives
+# outside the repository so local/secret files never end up in git.
+#
+# WIFI_ENV=/path/to/file (default ~/.config/gkiw/wifi.env) if present defines
+# WIFI_SSID and WIFI_PSK; the builder generates
+# /etc/wpa_supplicant/wpa_supplicant.conf with a hashed PSK (mode 0600)
+# directly, not through the local overlay.
+#
 # AC50FHE_FW=/path/to/fw (default ~/tmp/ac50fhe-fw) adds the WCNSS firmware
 # from non-hlos/image/wcnss.* and WCNSS_qcom_wlan_nv.bin to
 # /lib/firmware/qcom. The blobs are extracted from the stock ROM dump.
@@ -153,6 +162,72 @@ fi
 if [ -n "${IW:-}" ] && [ -x "$IW" ]; then
 	cp "$IW" "$TMP/root/bin/iw"
 	echo "initramfs: added iw from $IW"
+fi
+
+# Optional per-user overlay, outside the repository.  Applied late so local
+# files take precedence over the device and armv7 overlays.
+LOCAL_OVERLAY=${LOCAL_OVERLAY:-$HOME/.config/gkiw/overlay}
+if [ -e "$LOCAL_OVERLAY" ]; then
+	[ -d "$LOCAL_OVERLAY" ] || {
+		echo "build-initramfs: local overlay is not a directory: $LOCAL_OVERLAY" >&2
+		exit 1
+	}
+	cp -a "$LOCAL_OVERLAY/." "$TMP/root/"
+	echo "initramfs: added local overlay $LOCAL_OVERLAY"
+fi
+
+# Generate the wpa_supplicant config from the per-user credentials file.
+# Keep the plaintext passphrase out of the config: store the PBKDF2 hash and
+# the SSID as hex (handles spaces/quotes/UTF-8) with mode 0600.
+WIFI_ENV=${WIFI_ENV:-$HOME/.config/gkiw/wifi.env}
+if [ -e "$WIFI_ENV" ]; then
+	[ -f "$WIFI_ENV" ] || {
+		echo "build-initramfs: WiFi env file is not a file: $WIFI_ENV" >&2
+		exit 1
+	}
+	(
+		unset WIFI_SSID WIFI_PSK
+		# shellcheck disable=SC1090
+		. "$WIFI_ENV"
+		[ -n "${WIFI_SSID:-}" ] || {
+			echo "build-initramfs: $WIFI_ENV must define WIFI_SSID" >&2
+			exit 1
+		}
+		[ -n "${WIFI_PSK:-}" ] || {
+			echo "build-initramfs: $WIFI_ENV must define WIFI_PSK" >&2
+			exit 1
+		}
+		mkdir -p "$TMP/root/etc/wpa_supplicant"
+		WIFI_SSID="$WIFI_SSID" WIFI_PSK="$WIFI_PSK" \
+			python3 - "$TMP/root/etc/wpa_supplicant/wpa_supplicant.conf" <<'PY'
+import hashlib
+import os
+import sys
+
+ssid = os.environ["WIFI_SSID"].encode("utf-8")
+psk = os.environ["WIFI_PSK"].encode("utf-8")
+if not ssid:
+    sys.exit("build-initramfs: empty WIFI_SSID")
+if len(psk) == 64 and all(c in b"0123456789abcdefABCDEF" for c in psk):
+    psk_field = psk.decode("ascii").lower()
+else:
+    if not 8 <= len(psk) <= 63:
+        sys.exit("build-initramfs: WIFI_PSK must be 8..63 bytes or 64 hex digits")
+    psk_field = hashlib.pbkdf2_hmac("sha1", psk, ssid, 4096, 32).hex()
+
+path = sys.argv[1]
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write("ctrl_interface=/run/wpa_supplicant\n")
+    f.write("update_config=0\n")
+    f.write("network={\n")
+    f.write("\tssid=" + ssid.hex() + "\n")
+    f.write("\tpsk=" + psk_field + "\n")
+    f.write("}\n")
+os.chmod(path, 0o600)
+PY
+		echo "initramfs: added WiFi configuration from $WIFI_ENV"
+	)
 fi
 
 mkdir -p "$(dirname "$OUT")"
