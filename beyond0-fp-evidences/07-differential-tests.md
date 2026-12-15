@@ -597,8 +597,9 @@ recovery image). Abandoned; U-Boot audit-clean
 (no BUSC/SPDMA/BUS_COMPONENT refs in clk/board/dts).
 Boot partition untouched; misc + stock recovery
 restored and verified after test (md5 + ANDROID!
-magic). arg3 loop: first WriteRead stalls 1 s,
-subsequent SPIWrites EBUSY (channel wedged).
+magic). arg3 loop: per-x27 SW> order is SPIWrite
+EBUSY errno 16 then WriteRead ETIMEDOUT errno 62
+(see 2026-12-15 ordered SW> capture at end of file).
 
 Remaining suspects: SPDMA descriptor/bounce fetch
 fault on secure AXI read path (TZASC/SBIC static —
@@ -889,3 +890,76 @@ USI00 block completely unprobed. The remaining difference is
 therefore confined to secure-only state inside USI00/SPDMA or
 S-Boot/SK-owned setup that no NWd access path can reach; see
 `09-remaining.md` for the honest open status.
+
+### ITMON hardware fault latches (2026-12-15)
+
+Fresh mainline boot + stack-load; `gkiw-itmon.ko` mapped the four
+ITMON nodes AVPS `0x1b133000` (SPDMA/PDMA master), SP
+`0x1b1d3000`, BUSC_DP `0x1b1e3000`, PERIC0 `0x1b893000`; slots
+REQ_R +0x00, REQ_W +0x20, RESP_R +0x40, RESP_W +0x60; per-slot
+INT_MASK +0x00, INT_INFO +0x08, EXT0 +0x10, EXT1 +0x14, EXT2
++0x18. `gkiw-itmonw.ko` (`/proc/itmonw`) wrote INT_CLR=1 and
+INT_MASK=1 to all 16 slots before the run. Snapshot before and
+immediately after `fpclient_prep41` (prep62 → ctrl83/84 → prep41;
+prep41 ret8 / 1001 ms) are byte-identical:
+
+- INT_MASK=`0x00000001` on all slots; EXT0=EXT1=EXT2=`0` on all
+  slots.
+- INT_INFO=`0x04000000` on AVPS REQ_R/REQ_W, SP RESP_R/RESP_W,
+  BD RESP_R/RESP_W, PC0 RESP_R/RESP_W; `0` on the other 8 slots.
+  `0x04000000` is bit26 (ERR_VALID) with bit27 (ERR_OCCURRED)=0,
+  ERR_CODE=0, AXID=0; unchanged across prep41 (and it persists
+  after the INT_CLR write, i.e. static validity bit, not an
+  error). No slot shows ERR_OCCURRED (bit27) or nonzero EXT.
+
+=> no AXI SLVERR/DECERR/TMOUT latched on the AVPS (SPDMA/PDMA) or
+SP/BUSC_DP/PERIC0 paths during prep41. (The same before/after
+identity was also observed with INT_MASK=0 before `gkiw-itmonw`.)
+
+### PPMPU fail-info SMC (2026-12-15)
+
+`gkiw-ppmpu.ko` (`/proc/ppmpu`) mirrors the vendor IRQ-handler
+SMC: coherent physical page, `SMC_CMD_CHECK_PPMPU_CH_NUM
+(0x8200211b, 4, 28, 0)` → `0x0`, then
+`SMC_CMD_GET_PPMPU_FAIL_INFO (0x8200211a, pa, (dir<<16)|ch, 0)`
+for channels 0..3 × READ/WRITE. Return values are
+`0x2419` (PPMPU_SKIP_FAIL_INFO_LOGGING) for READ and `0x1eed`
+(PPMPU_NEED_FAIL_INFO_LOGGING) for WRITE on every channel — both
+are valid vendor success codes, not the buffer-invalid path.
+All 7 words of `struct ppmpu_fail_info` (intr_stat, illegal
+read/write addr low/high, read/write field) are `0` on all
+channels/directions before and after prep41.
+
+=> no silent DRAM/TZASC/PPMPU violation on SPDMA's AXI reads or
+writes during prep41.
+
+### cmd16 arg3 ordered SW> lines (x27=0 and x27=4)
+
+Fresh boot, `dmesg -c`, then `timeout 8 fpclient4
+/tmp/fp-trustlet.bin 0 3` (cmd17 then cmd16 arg3). TA handler
+0x9370 (per x27 chunk) calls SPIWrite (2 bytes) then SPIWriteRead
+(2 bytes) before x27 += 4. Exact ordered SW> lines after
+`SW> FINGERPRINT commandId : 16`:
+
+- **x27=0 SPIWrite**:
+  `SW> SECUREOS VERSION: ... binary version: b20aa90b`
+  `SW> ERR: UNKNOWN TEES_SPIWrite() pid=18: TA: SPI write error, errno: 16`
+  `SW> Failed to send data, tee_err: 0xffff000d`
+- **x27=0 SPIWriteRead**:
+  `SW> SECUREOS VERSION: ... binary version: b20aa90b`
+  `SW> ERR: UNKNOWN TEES_SPIWriteRead() pid=18: TEES_SPIWriteRead error, errno: 62`
+  `SW> Failed to send/receive data, tee_err: 0xffff3001`
+- **x27=4 SPIWrite**: same `errno: 16` / `tee_err: 0xffff000d`.
+- **x27=4 SPIWriteRead**: same `errno: 62` / `tee_err: 0xffff3001`.
+
+The same alternating pairs repeat for x27=8/12 and every outer
+retry: every SPIWrite logs errno 16, every SPIWriteRead logs
+errno 62.
+
+Interpretation (per SK 0x2f78 SPIWrite → 0x2624 TX completion /
+0x2a04 USI00 STATUS_REG check in 05/10): SPIWrite can return
+errno 16 only from 0x2a04 (TX_DONE=0 / TX_FIFO_LVL!=0) after
+SPDMA TX (0x2624) completed with 0. Observing `SPIWrite errno:
+16` (not 62) confirms SPDMA TX completed while USI00 did not
+shift the TX data out; the `WriteRead errno: 62` path is its
+separate 1 s completion/timeout poll.

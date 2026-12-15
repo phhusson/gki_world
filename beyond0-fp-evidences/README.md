@@ -11,10 +11,13 @@ this folder is the deep evidence record for the FP SPI problem.
 - Everything up to the SPI transfer works: tzdev, SRPMB/RPMB, ACSD,
   trustlet deploy/open, trivial TA invokes, pinmux (TA-set), TZPC
   setup (`set_fp_tzpc result : 0x7`), clocks, sensor power.
-- Every SPI transfer inside SK's blowfish driver fails with
-  ETIMEDOUT (~200 µs sync-fail for cmd16 arg2; ~1 s cadence in
-  retry loops), then EBUSY on retry. TA converts to −1 in-band;
-  TEEC invoke itself succeeds.
+- Every SPI transfer inside SK's blowfish driver fails:
+  WriteRead returns ETIMEDOUT (errno 62; ~200 µs sync-fail for
+  cmd16 arg2, ~1 s polls in retry loops), while SPIWrite returns
+  EBUSY (errno 16, USI00 TX_DONE=0 after SPDMA TX completed 0).
+  TA converts to −1 in-band; TEEC invoke itself succeeds.
+  ITMON AXI latches and PPMPU fail-info are clean after prep41
+  (no fabric/firewall fault; see 07/06).
 - Every NWd/U-Boot-side explanation we could construct has been
   tested and eliminated (see `02-ruled-out.md`). Gating USI00
   clocks changes the failure from fast −1 to a whole-system wedge,

@@ -33,11 +33,17 @@ Any cmd16 Type_Check subcase that performs a SPI transfer:
   arg4 ready-read TX=[20 00 00] len 3+3 (0x9200);
   arg3 TX=16B pattern (ac,reg,af,00)×4 for regs 10–13,
   SPIWrite(0x941c)+WriteRead(0x944c) loop, 1 ms sleep, no
-  Exit/Init between retries (EBUSY from stuck SK channel state).)
-- **arg3** (reg-write sequence, handler 0x9370): retries 40× at
-  ~1 s cadence (each: WriteRead ETIMEDOUT, then SPIWrite EBUSY
-  errno 16 on retry), waiting for sensor ACK `resp[3]==0x38`
-  that never arrives. Client times out (70–90 s).
+  Exit/Init between retries; each iteration logs SPIWrite EBUSY
+  errno 16 then WriteRead ETIMEDOUT errno 62.)
+- **arg3** (reg-write sequence, handler 0x9370): retries 40×;
+  each x27 chunk calls SPIWrite (2B) then SPIWriteRead (2B).
+  Exact SW> order (see 07): `TEES_SPIWrite error, errno: 16`
+  (`tee_err: 0xffff000d`) then `TEES_SPIWriteRead error,
+  errno: 62` (`tee_err: 0xffff3001`), repeating. It waits for
+  sensor ACK `resp[3]==0x38` that never arrives. Client times
+  out (70–90 s). The SPIWrite errno 16 means SPDMA TX completed
+  (0x2624=0) and the failure is the USI00 STATUS_REG check
+  (0x2a04: TX_DONE=0 / TX_FIFO_LVL!=0), not a TX DMA stall.
 - **arg4** (ET5xx type-check, handler 0x9198, same code for
   args 5/8/9/13): repeated ETIMEDOUTs (~1 s cadence), then TA log
   `Sensor is not ready!!` (ready-reg 0x00 != 0xAA check). Invoke

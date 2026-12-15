@@ -94,6 +94,28 @@ to (bpw/8)*4 or PL330 faults with FTC data_write_err =
 0x20000 on an unaligned buffer). PL330 IRQ 96 fires for DMA
 completions. USI00 remains secure-owned (SPDMA, not PL330).
 
+## ITMON / PPMPU fault latches (2026-12-15)
+
+ITMON nodes mapped by `gkiw-itmon.ko`: AVPS `0x1b133000`
+(SPDMA/PDMA master), SP `0x1b1d3000`, BUSC_DP `0x1b1e3000`,
+PERIC0 `0x1b893000`; slots REQ_R/REQ_W/RESP_R/RESP_W at
++0x00/+0x20/+0x40/+0x60 (INT_MASK +0x00, INT_INFO +0x08,
+EXT0/1/2 +0x10/+0x14/+0x18). With INT_MASK=1 and INT_CLR written
+via `gkiw-itmonw.ko` (`/proc/itmonw`), before/after prep41
+snapshots are identical: AVPS REQ_R/REQ_W, SP RESP_R/RESP_W,
+BD RESP_R/RESP_W, PC0 RESP_R/RESP_W read INT_INFO=`0x04000000`
+(bit26 ERR_VALID, ERR_OCCURRED bit27=0, code=0; persists the
+INT_CLR write); all other INT_INFO=0; EXT0-2 all 0 on all 16
+slots. No ERR_OCCURRED or EXT data ⇒ no AXI error latched on
+SPDMA/PDMA AVPS or SP/BUSC_DP/PERIC0 paths during prep41.
+
+PPMPU via `gkiw-ppmpu.ko` (`/proc/ppmpu`):
+`SMC_CMD_CHECK_PPMPU_CH_NUM(4,28,0)` → 0;
+`SMC_CMD_GET_PPMPU_FAIL_INFO` for ch0..3 × READ/WRITE returns
+`0x2419` (READ, skip logging) / `0x1eed` (WRITE, need logging);
+all `struct ppmpu_fail_info` words are zero before and after
+prep41. No DRAM/TZASC/PPMPU violation latched.
+
 ## EL2 ownership / Samsung uH micro-hypervisor (2026-12-15)
 
 - Normal world is booted at **EL1**, not EL2: mainline dmesg says

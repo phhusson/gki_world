@@ -53,7 +53,15 @@ Blowfish programming of USI00 (reset release in USI_CON, sysreg
 mode, clock mux select) happens in secure view; something there
 differs from stock despite identical S-Boot init. Evidence for:
 fast synchronous ETIMEDOUT (status poll on a live-clocked but
-never-ready IP), gated-clock wedge (SK reaches the IP).
+never-ready IP), gated-clock wedge (SK reaches the IP), and the
+2026-12-15 observability reads: ITMON AXI latches and PPMPU
+fail-info are clean after prep41 (no fabric/firewall fault), and
+cmd16 arg3's first SW> error is SPIWrite errno 16 (USI00
+STATUS_REG TX_DONE=0 / TX_FIFO_LVL!=0 after SPDMA TX 0x2624
+returned 0), not errno 62; WriteRead separately logs errno 62.
+So SPDMA submission completes while USI00 does not shift the TX
+data out — the stall is inside the secure-only USI00 TX/status
+progression, not SPDMA AXI DMA.
 Against: S-Boot runs identically in both chains, so any
 S-Boot-set state is the same; the divergence must occur
 between S-Boot and first invoke — i.e. in U-Boot (audited clean,

@@ -133,6 +133,13 @@ bit of the wrong IRQ register — no-op either way.
   USI01 FIFO complete. That proves the BUSC→PERIC0 DMA fabric
   path is alive in mainline; it does not change the SPDMA
   failure (different engine, secure-only).
+- AXI/PPMPU fault path ruled out by direct latch reads (07,
+  2026-12-15): ITMON INT_INFO/EXT0-2 on AVPS (SPDMA/PDMA master),
+  SP, BUSC_DP and PERIC0 are unchanged across prep41 with masks
+  enabled (ERR_OCCURRED=0, EXT all 0); PPMPU fail-info SMC for
+  channels 0..3 read/write returns valid success codes with all
+  fail_info words 0 before and after prep41. No bus/firewall
+  error is latched on SPDMA's AXI traffic.
 
 ## Sensor power + GPIOs
 - LDO gph1-0, RST gpg0-7, SLEEP gpg0-6: S-Boot leaves them inputs;
