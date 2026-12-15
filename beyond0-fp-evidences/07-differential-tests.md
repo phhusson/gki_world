@@ -664,10 +664,46 @@ gkiw-pl330rx, MMIO core start SK-equivalent):
   distinct slave_fifo handling (dma_map_resource).
 Likely mainline s3c64xx+PL330-on-9820 DMA bug
 (watermark/burst vs edge-style req); audio PIO
-fallback works. Proposed driver fix: vendor-style
-4BURST + RDY_LVL=fifo_depth/2 in DMA mode — needs
-kernel rebuild to test (not done). SPDMA stall is
-separate (packet engine, no DMALDP semantics).
+fallback works. SPDMA stall is separate (packet
+engine, no DMALDP semantics).
+
+## RESOLVED: s3c64xx 4BURST DMA fix + alignment gate
+
+Root cause confirmed by rebuild+boot: the missing
+piece was MODE_CFG bit0 (S3C64XX_SPI_MODE_4BURST)
+combined with maxburst=4. In gkiw-pl330rx, MODE_CFG
+0x787 + burst=4 now gives RX PASS (64B drained;
+0xFF floating MISO) where 0x786+burst=4 and
+0x787+burst=1 both stall. Driver patch (saved in
+device/samsung/beyond0lte/linux/spi-s3c64xx-
+exynos9820-dma.patch): enable 4BURST + maxburst=4 in
+DMA mode (vendor-style); can_dma/use_dma now require
+len>=fifo_depth, len%(bpw/8*4)==0 and tx/rx buffers
+aligned to (bpw/8*4), else fall back to existing IRQ
+path.
+
+Second issue found via driver instrumentation: 4BURST
+transfers fault PL330 when the buffer is not aligned
+to (bpw/8*4): madera probe's 64-byte RX DMA at
+0xe1904666 (mod 4 = 2) gave PL330 fault
+CS-20400f FTC-20000 (FTC bit17 = data_write_err,
+AXI BRESP SLVERR/DECERR) and silently corrupted data;
+gkiw-pl330rx offset=2 reproduces exactly (offset 0/4
+pass). Alignment gate fixes this: unaligned buffers
+use IRQ/PIO (madera probe now clean, no faults).
+
+Verified with patched Image + pdma0 DT (tree dts has
+pdma0 node + spi_2 dmas; kept):
+- boot: madera CS47L93 revision 1, no I/O errors, no
+  PL330 Reset Channel messages, PL330 IRQ count 0
+  (probe's unaligned 64B reads took IRQ fallback).
+- spidev (driver API) test /tmp/opencode/spidevtest:
+  64B/128B aligned full-duplex ret=64/128 (DMA; PL330
+  IRQ +4), 63B ret=63, 65B ret=65 (IRQ fallback),
+  all clean, no faults/errors.
+- fingerprint baseline unchanged on patched kernel
+  (prep62 ret62 ok, prep41 ret8/1001ms). SPDMA stall
+  unaffected by this fix.
 
 ## SPDMA stall narrowed: engine never busy (timing proof)
 

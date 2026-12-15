@@ -5,6 +5,9 @@
 - Kernel image: `/tmp/opencode/b0lte-adb3.img` (header v2,
   base 0x80000000, kernel 0x80200000, ramdisk 0x88000000,
   DTB 0x89000000, tags 0x80000100). Bootargs in DTS.
+  `b0lte-adb4.img` is the same with the patched s3c64xx
+  4BURST/alignment-gate driver and pdma0/spi_2 DMA DT
+  (see 07-differential-tests.md "RESOLVED: s3c64xx 4BURST").
 - Cold boot: S-Boot → harness U-Boot (boot partition,
   `bootcmd=fastboot usb 0`) → host `fastboot boot <img>`.
 - Watchdog cycle: kill host heartbeat

@@ -1035,3 +1035,27 @@ it), so no SPI differential data from this avenue.
 (`/tmp/opencode/`) does the full flow including the 2MB
 invoke buffer; `fpclient4` adds an arg-word variant for
 cmd16 probing.
+
+## PL330 / SPI DMA (mainline fix)
+
+A PL330 `pdma0` node at `0x1a2e0000` (GIC_SPI 64) and
+`dmas = <&pdma0 3>, <&pdma0 2>` on `&spi_2` (madera) are
+present in the board DTS so SPI DMA can be used.  The
+mainline `spi-s3c64xx` driver was missing the controller's
+4-byte DMA burst mode, and PL330 DMA request generation
+stalled after one beat: RX with `maxburst=1` drained 1 word
+then waited forever in WFP.  Enabling `S3C64XX_SPI_MODE_4BURST`
+(MODE_CFG bit 0) + `maxburst=4` fixes DMA completions
+(verified via PL330 RX probe: `MODE_CFG=0x787 burst=4`
+drains 64B with 0xFF MISO).  The 4-beat burst requires the
+transfer length to be a multiple of `(bpw/8)*4` and the
+tx/rx buffers aligned to that size: an unaligned destination
+(e.g. madera's probe buffer at `...666`) makes the PL330
+AXI master fault (`FTC=0x20000` data_write_err) and corrupt
+data.  `spi-s3c64xx-exynos9820-dma.patch` adds the 4BURST
+programming and gates DMA (`can_dma`/`use_dma`) on that
+alignment/divisibility, falling back to the existing IRQ
+path otherwise.  Verified: clean madera probe, spidev
+64B/128B aligned transfers complete via PL330 DMA (IRQ
+count increases), 63B/65B fall back to IRQ without error,
+and the fingerprint/TEEgris baseline is unchanged.

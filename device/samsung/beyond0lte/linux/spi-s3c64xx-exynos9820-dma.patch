@@ -1,0 +1,121 @@
+diff --git a/drivers/spi/spi-s3c64xx.c b/drivers/spi/spi-s3c64xx.c
+index 28c56b06f..e350127fc 100644
+--- a/drivers/spi/spi-s3c64xx.c
++++ b/drivers/spi/spi-s3c64xx.c
+@@ -303,7 +303,7 @@ static void s3c64xx_spi_dmacb(void *data)
+ }
+ 
+ static int s3c64xx_prepare_dma(struct s3c64xx_spi_dma_data *dma,
+-			       struct sg_table *sgt)
++			       struct sg_table *sgt, unsigned int maxburst)
+ {
+ 	struct s3c64xx_spi_driver_data *sdd;
+ 	struct dma_slave_config config;
+@@ -317,13 +317,13 @@ static int s3c64xx_prepare_dma(struct s3c64xx_spi_dma_data *dma,
+ 			struct s3c64xx_spi_driver_data, rx_dma);
+ 		config.src_addr = sdd->sfr_start + S3C64XX_SPI_RX_DATA;
+ 		config.src_addr_width = sdd->cur_bpw / 8;
+-		config.src_maxburst = 1;
++		config.src_maxburst = maxburst;
+ 	} else {
+ 		sdd = container_of((void *)dma,
+ 			struct s3c64xx_spi_driver_data, tx_dma);
+ 		config.dst_addr = sdd->sfr_start + S3C64XX_SPI_TX_DATA;
+ 		config.dst_addr_width = sdd->cur_bpw / 8;
+-		config.dst_maxburst = 1;
++		config.dst_maxburst = maxburst;
+ 	}
+ 	config.direction = dma->direction;
+ 	ret = dmaengine_slave_config(dma->ch, &config);
+@@ -425,14 +425,37 @@ static int s3c64xx_spi_unprepare_transfer(struct spi_controller *spi)
+ 	return 0;
+ }
+ 
++/*
++ * The 4-byte burst (S3C64XX_SPI_MODE_4BURST) the controller needs for DMA
++ * request generation is transferred by the DMA engine as a 4-beat burst of
++ * (bpw / 8) bytes.  The engine's AXI master faults (data_write_err) on an
++ * unaligned burst, so only use DMA for transfers whose length and buffers
++ * satisfy that alignment; everything else goes through the IRQ path.
++ */
++static bool s3c64xx_spi_dma_burst_ok(unsigned int bpw,
++				     const struct spi_transfer *xfer)
++{
++	unsigned int burst = (bpw / 8) * 4;
++	unsigned long mask = burst - 1;
++
++	if (!burst || (xfer->len % burst))
++		return false;
++	if (xfer->tx_buf && ((unsigned long)xfer->tx_buf & mask))
++		return false;
++	if (xfer->rx_buf && ((unsigned long)xfer->rx_buf & mask))
++		return false;
++	return true;
++}
++
+ static bool s3c64xx_spi_can_dma(struct spi_controller *host,
+ 				struct spi_device *spi,
+ 				struct spi_transfer *xfer)
+ {
+ 	struct s3c64xx_spi_driver_data *sdd = spi_controller_get_devdata(host);
++	unsigned int bpw = xfer->bits_per_word ?: spi->bits_per_word;
+ 
+-	if (sdd->rx_dma.ch && sdd->tx_dma.ch)
+-		return xfer->len >= sdd->fifo_depth;
++	if (sdd->rx_dma.ch && sdd->tx_dma.ch && xfer->len >= sdd->fifo_depth)
++		return s3c64xx_spi_dma_burst_ok(bpw, xfer);
+ 
+ 	return false;
+ }
+@@ -492,16 +515,20 @@ static int s3c64xx_enable_datapath(struct s3c64xx_spi_driver_data *sdd,
+ {
+ 	void __iomem *regs = sdd->regs;
+ 	u32 modecfg, chcfg;
++	unsigned int maxburst = 1;
+ 	int ret = 0;
+ 
+ 	modecfg = readl(regs + S3C64XX_SPI_MODE_CFG);
+-	modecfg &= ~(S3C64XX_SPI_MODE_TXDMA_ON | S3C64XX_SPI_MODE_RXDMA_ON);
++	modecfg &= ~(S3C64XX_SPI_MODE_TXDMA_ON | S3C64XX_SPI_MODE_RXDMA_ON |
++		     S3C64XX_SPI_MODE_4BURST);
+ 
+ 	chcfg = readl(regs + S3C64XX_SPI_CH_CFG);
+ 	chcfg &= ~S3C64XX_SPI_CH_TXCH_ON;
+ 
+ 	if (dma_mode) {
+ 		chcfg &= ~S3C64XX_SPI_CH_RXCH_ON;
++		modecfg |= S3C64XX_SPI_MODE_4BURST;
++		maxburst = 4;
+ 	} else {
+ 		/* Always shift in data in FIFO, even if xfer is Tx only,
+ 		 * this helps setting PCKT_CNT value for generating clocks
+@@ -518,7 +545,8 @@ static int s3c64xx_enable_datapath(struct s3c64xx_spi_driver_data *sdd,
+ 		chcfg |= S3C64XX_SPI_CH_TXCH_ON;
+ 		if (dma_mode) {
+ 			modecfg |= S3C64XX_SPI_MODE_TXDMA_ON;
+-			ret = s3c64xx_prepare_dma(&sdd->tx_dma, &xfer->tx_sg);
++			ret = s3c64xx_prepare_dma(&sdd->tx_dma, &xfer->tx_sg,
++						  maxburst);
+ 		} else {
+ 			s3c64xx_iowrite_rep(sdd, xfer);
+ 		}
+@@ -537,7 +565,8 @@ static int s3c64xx_enable_datapath(struct s3c64xx_spi_driver_data *sdd,
+ 			writel(((xfer->len * 8 / sdd->cur_bpw) & 0xffff)
+ 					| S3C64XX_SPI_PACKET_CNT_EN,
+ 					regs + S3C64XX_SPI_PACKET_CNT);
+-			ret = s3c64xx_prepare_dma(&sdd->rx_dma, &xfer->rx_sg);
++			ret = s3c64xx_prepare_dma(&sdd->rx_dma, &xfer->rx_sg,
++						  maxburst);
+ 		}
+ 	}
+ 
+@@ -828,8 +857,7 @@ static int s3c64xx_spi_transfer_one(struct spi_controller *host,
+ 			return status;
+ 	}
+ 
+-	if (!is_polling(sdd) && xfer->len >= fifo_len &&
+-	    sdd->rx_dma.ch && sdd->tx_dma.ch) {
++	if (!is_polling(sdd) && s3c64xx_spi_can_dma(host, spi, xfer)) {
+ 		use_dma = 1;
+ 	} else if (xfer->len >= fifo_len) {
+ 		tx_buf = xfer->tx_buf;
