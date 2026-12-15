@@ -108,3 +108,8 @@ route_headphones() {
 # Bring up cellular data once the modem is registered and audio is configured.
 [ -x /bin/gkiw-modem-data-up ] &&
 	/bin/gkiw-modem-data-up > /tmp/modem-data.log 2>&1 &
+
+# Optional standalone GNSS monitor for untethered field tests.
+if [ -e /etc/gkiw/gnss-auto ] && [ -x /bin/gkiw-gnss-screen ]; then
+	/bin/gkiw-gnss-screen > /tmp/gnss.log 2>&1 &
+fi

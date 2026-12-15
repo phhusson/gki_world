@@ -46,11 +46,17 @@ remoteproc remoteproc0: remote processor a204000.remoteproc is now up
 qcom_wcnss_ctrl ...: WCNSS Version 1.5 1.2
 wcn36xx: firmware WLAN version 'WCN v2.0 RadioPhy vUnknown with 19.2MHz XO'
 wcn36xx: firmware API 1.5.1.2, 12 stations, 2 bssids
-wlan0: <NO-CARRIER,BROADCAST,MULTICAST,UP> ... link/ether 02:00:00:00:00:01
+wlan0: <NO-CARRIER,BROADCAST,MULTICAST,UP> ... link/ether f0:9a:51:0b:fd:67
 ```
 
-`wcn36xx` requires `local-mac-address`; the DT currently uses a placeholder
-until the factory MAC is extracted from the NV binary. `wlan0` starts
+`wcn36xx` requires `local-mac-address`; the DT now carries the factory WLAN
+MAC `f0:9a:51:0b:fd:67`, read from the modem via
+`qmicli -d qrtr://0 --dms-get-mac-address=wlan` (modem NV#4678).  The QMI
+`bt` response and `/persist/bluetooth/.bt_nv.bin` contain the raw
+little-endian BD_ADDR bytes `68 fd 0b 51 9a f0`, i.e. factory address
+`f0:9a:51:0b:fd:68` (confirmed by the stock `bt_config.conf`). The DT
+`local-bd-address` property is LSB-first, so it stores those same bytes.
+`wlan0` starts
 rfkill-soft-blocked: in the rfkill sysfs ABI `state=0` means *blocked*, so use
 `echo 0 > /sys/class/rfkill/rfkill0/soft` (or `state=1`) before bringing the
 interface up.
@@ -101,9 +107,9 @@ defers forever.
 
 `btqcomsmd` bridges HCI over the WCNSS `APPS_RIVA_BT_ACL`/`CMD` rpmsg
 channels. It is built in (`CONFIG_BT=y`, `CONFIG_BT_QCOMSMD=y`), and
-`&wcnss_bt` gets a placeholder `local-bd-address` (the driver uses
-`HCI_QUIRK_USE_BDADDR_PROPERTY`; replace it with the factory address from the
-stock NV later).
+`&wcnss_bt` carries the factory address `f0:9a:51:0b:fd:68` as LSB-first
+bytes `[68 fd 0b 51 9a f0]` (the driver uses
+`HCI_QUIRK_USE_BDADDR_PROPERTY`).
 
 Once the WCNSS is up, `hci0` appears under `/sys/class/bluetooth`. The
 initramfs ships `gkiw-bt` (raw HCI socket, no bluez needed):
@@ -210,6 +216,17 @@ The sentences stream at 1 Hz. Indoors the GGA fix quality is 0 and RMC is
 void, which is expected; the engine itself is running. Outdoors it should
 produce a fix (not verified on this unit yet). The helper needs the armhf
 `libqmi-glib`, `libqrtr-glib` and `glib` development headers at build time.
+
+`gkiw-gnss-screen` is the standalone on-screen GNSS monitor: it opens the same
+LOC session, parses GGA/RMC/GSA/GSV, and renders fix status, latitude,
+longitude, altitude, speed, course, satellite C/N0 bars and recent NMEA lines
+on the MDP3 display. Build the initramfs with `QMI_SYSROOT` set to include it.
+Adding `/etc/gkiw/gnss-auto` to the local overlay starts it automatically from
+`boot.sh`. On images built with the local overlay marker
+`/etc/gkiw/field-heartbeat`, the app also stamps `/gkiw-field-heartbeat`;
+`init` then keeps the PMIC watchdog alive only while the app is running, so
+the phone can be unplugged for an outdoor test. If the app exits or hangs, the
+normal host-loss watchdog reset takes over.
 
 ## Storage and input
 

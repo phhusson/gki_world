@@ -75,10 +75,17 @@ if [ -n "${QMI_SYSROOT:-}" ]; then
 	QMI_PC_LIBDIR=${QMI_PC_LIBDIR:-$QMI_SYSROOT/usr/lib/arm-linux-gnueabihf/pkgconfig:$QMI_SYSROOT/usr/share/pkgconfig}
 	QMI_CFLAGS=$(PKG_CONFIG_SYSROOT_DIR=$QMI_SYSROOT PKG_CONFIG_LIBDIR=$QMI_PC_LIBDIR pkg-config --cflags qmi-glib qrtr-glib)
 	QMI_LIBS=$(PKG_CONFIG_SYSROOT_DIR=$QMI_SYSROOT PKG_CONFIG_LIBDIR=$QMI_PC_LIBDIR pkg-config --libs qmi-glib qrtr-glib)
-	"$CC" --sysroot=$QMI_SYSROOT -Wl,--sysroot=$QMI_SYSROOT $QMI_CFLAGS \
+	# Prefer the target sysroot headers over the cross compiler's host
+	# glibc headers so dynamic tools only reference the target libc ABI.
+	QMI_SYSINC="-isystem $QMI_SYSROOT/usr/include/arm-linux-gnueabihf -isystem $QMI_SYSROOT/usr/include"
+	"$CC" --sysroot=$QMI_SYSROOT -Wl,--sysroot=$QMI_SYSROOT $QMI_SYSINC $QMI_CFLAGS \
 		-O2 -o "$TMP/root/bin/gkiw-gnss" "$ROOT/global/harness/linux/gkiw-gnss.c" \
 		$QMI_LIBS -L"$QMI_ROOTFS/usr/lib/arm-linux-gnueabihf"
 	echo "initramfs: added gkiw-gnss"
+	"$CC" --sysroot=$QMI_SYSROOT -Wl,--sysroot=$QMI_SYSROOT $QMI_SYSINC $QMI_CFLAGS \
+		-O2 -o "$TMP/root/bin/gkiw-gnss-screen" "$ROOT/global/harness/linux/gkiw-gnss-screen.c" \
+		$QMI_LIBS -L"$QMI_ROOTFS/usr/lib/arm-linux-gnueabihf"
+	echo "initramfs: added gkiw-gnss-screen"
 fi
 # Optional out-of-tree modules: build the gki_world modules against KERNEL_DIR
 # and install the .ko files for the boot hook (or insmod) to load.

@@ -839,6 +839,8 @@ static void watchdog_daemon(void)
 	int ever_beating = 0;
 	unsigned int heartbeats = 0;
 	time_t attached, last, last_report, last_arm, last_stamp = 0;
+	time_t last_field_stamp = 0;
+	int field_enabled;
 	int wdt = -1, hb, wdt2 = -1;
 	const char *wdt2_path = "/dev/watchdog";
 	int mmio = 0;
@@ -847,6 +849,16 @@ static void watchdog_daemon(void)
 	/* The console may go away while we are still supposed to reset. */
 	signal(SIGHUP, SIG_IGN);
 	signal(SIGPIPE, SIG_IGN);
+
+	/*
+	 * Explicit field opt-in: only images with this marker honour the
+	 * stamp written by an on-device field app (e.g. gkiw-gnss-screen).
+	 * The app still has to actively stamp /gkiw-field-heartbeat; if it
+	 * exits or hangs the normal host-loss reset still fires.
+	 */
+	field_enabled = !access("/etc/gkiw/field-heartbeat", R_OK);
+	if (field_enabled)
+		klog("gkiw-wdt: field heartbeat stamp enabled\n");
 
 	/*
 	 * Prefer the PM8998 PON watchdog (watchdog1): the AP/KPSS block is
@@ -1005,6 +1017,12 @@ static void watchdog_daemon(void)
 			if (stat("/gkiw-heartbeat", &st) == 0 &&
 			    st.st_mtime != last_stamp) {
 				last_stamp = st.st_mtime;
+				last = mono_now();
+			}
+			if (field_enabled &&
+			    stat("/gkiw-field-heartbeat", &st) == 0 &&
+			    st.st_mtime != last_field_stamp) {
+				last_field_stamp = st.st_mtime;
 				last = mono_now();
 			}
 		}
