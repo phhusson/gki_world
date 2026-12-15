@@ -456,9 +456,8 @@ runtime-suspends when idle: `power/runtime_status` becomes `suspended`,
 `gcc_oxili_gfx3d_clk` gates and `oxili_gdsc` turns off. `MSM_PARAM_SUSPENDS`
 increments across `gkiw-gputest` runs.
 
-A real command-submission test (Mesa/kmscube or a submit ioctl) is still
-needed; `MSM_PARAM_VA_START`/`VA_SIZE` return `EINVAL` on this setup, which
-only matters once VM_BIND is used.
+`MSM_PARAM_VA_START`/`VA_SIZE` return `EINVAL` on this setup, which only
+matters once VM_BIND is used.
 
 Mesa 22.3.6 (Debian bookworm armhf) renders through the surfaceless EGL
 platform on `renderD128`:
@@ -482,6 +481,53 @@ without a platform override use the default X11 display and fail; use the
 surfaceless test above. `fastboot flash userdata` is unsupported by the
 second-stage U-Boot (only `boot`), so the Mesa rootfs has to live in the
 initramfs (or be written from Linux).
+
+### 100 Hz EGL gears on MDP3
+
+`global/harness/linux/gkiw-eglgears.c` is a self-contained GLES2 gears demo
+that renders directly into the MDP3 display pipeline at 100 Hz. Because the
+MDP3 has no IOMMU it needs physically contiguous scanout buffers, while the
+Adreno renders through the GPU IOMMU. The demo allocates two XRGB8888 dumb
+GEM-DMA buffers on `/dev/dri/card1`, exports them with
+`DRM_IOCTL_PRIME_HANDLE_TO_FD`, imports them into Mesa/freedreno with
+`EGL_LINUX_DMA_BUF_EXT` as linear EGLImages, attaches each to an FBO and
+draws the gears, calls `glFinish()`, then flips with legacy
+`DRM_IOCTL_MODE_SETCRTC` (which blocks until the next vblank in the MDP3
+simple-pipe driver).
+
+Bring-up details specific to a3xx + linear MDP3 buffers:
+
+* the dumb buffer is allocated 736 px wide so the GEM-DMA pitch is 2944,
+  satisfying freedreno's 128-byte pitch alignment (`gmem_align_w=32`, cpp 4);
+  the DRM framebuffer and EGLImage remain 720 px wide.
+* `FD_MESA_DEBUG=sysmem` is set by the demo. The binning/GMEM resolve path
+  into an imported linear dma-buf produces periodic 36-row blank bands; sysmem
+  rendering writes the linear scanout buffer directly and is fast enough.
+* no depth attachment: the a3xx sysmem depth clear/test path is ~10x too slow
+  (~70 ms/frame). Back-face culling keeps the outward faces, which look
+  correct for the gears.
+* the vertex shader negates Y for MDP3 scanout order (memory row 0 is the
+  panel top) and `glFrontFace(GL_CW)` compensates for the reversed winding.
+
+Measured on the AC50FHE at `refresh_rate=100` (vtotal 1316, vfp 14, pixel
+clock 125000 kHz, 99.984 Hz): 499 frames in 5.0 s (99.8 FPS), average render
++ GPU finish ~6.9 ms and vblank flip wait ~3.0 ms, with an on-screen
+`FPS`/`HZ` overlay. `--rate N` sets the target refresh rate, `--seconds N`
+runs for a fixed duration, and `--dump FILE` writes the last scanout buffer
+as a PPM for offline checking. On exit the original CRTC framebuffer and
+refresh rate are restored.
+
+Build with the armhf Mesa runtime and the full runtime on the target:
+
+```sh
+MESA_ROOT=~/armhf-root-mesa MESA_SRC=~/Other-Git/mesa \
+    global/harness/linux/build-eglgears.sh
+```
+
+If the Mesa runtime is not installed at the standard `/usr` paths, point
+`LD_LIBRARY_PATH`, `LIBGL_DRIVERS_PATH` and `__EGL_VENDOR_LIBRARY_DIRS` at
+its `lib`, `dri` and `egl_vendor.d` directories (for the development image
+these can be pushed under `/tmp/mesa`).
 
 ## Camera (CAMSS)
 
