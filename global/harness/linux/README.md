@@ -106,6 +106,10 @@ dmesg
 lsmod
 ```
 
+The initramfs also carries `gkiw-touch`, a touchscreen test that auto-detects
+the evdev touchscreen, logs multitouch contacts and draws a live grid/markers
+on the display (`-n` console only, `-t N` timeout).
+
 The initramfs also carries `gkiw-i2c`.  It can scan a bus or read/write one
 device:
 
