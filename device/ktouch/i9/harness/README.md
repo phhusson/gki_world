@@ -76,6 +76,16 @@ a USB-A to USB-C cable (VBUS always present) or a wall charger is
 reliable.  With VBUS present the HL7005 reports `STAT=01` (charging) and
 `VUSB_VALID=1`.
 
+The mainline Linux image uses the in-tree `hl7005_charger` (I2C) and
+`mt6357_battery` (MT6357 AUXADC VBAT + OCV table) drivers added by
+`global/harness/linux/patches/0004-mt6739-power.patch`.
+`/sys/class/power_supply/hl7005-charger` exposes status, health, online,
+charge type, charge behaviour and writable input/charge limit properties;
+the driver resets the HL7005 32 s host watchdog every 5 s.
+`/sys/class/power_supply/mt6357-battery` reports status, voltage_now,
+capacity and capacity_level.  Battery state is only reported to userspace;
+no userspace low-battery protection is installed.
+
 ## Memory map
 
 The phone has at least 2 GiB of RAM, but the development bootloader keeps the

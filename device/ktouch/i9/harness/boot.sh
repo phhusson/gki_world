@@ -5,9 +5,23 @@
 # Daemon owns the watchdog (driver on, HANDLE_BOOT_ENABLED off): it
 # pets during the 30s attach grace, then reboots into the 2ndstage.
 # The musb regdump goes first so it always fits in the window.
-say() { echo "DIAG: $*" > /dev/kmsg; sleep 0.1; }
+say() { echo "DIAG: $*" > /dev/kmsg; /bin/busybox usleep 100000; }
 say "start"
 mount -t debugfs none /sys/kernel/debug 2>/dev/null
+
+# Power supply state (charger + battery capacity/voltage).
+for ps in /sys/class/power_supply/*; do
+	[ -d "$ps" ] || continue
+	say "ps: ${ps##*/}"
+	for f in uevent online status charge_type health present voltage_now \
+		 capacity capacity_level technology model_name manufacturer \
+		 input_current_limit constant_charge_current constant_charge_voltage \
+		 charge_term_current charge_behaviour; do
+		[ -r "$ps/$f" ] || continue
+		while read -r l; do say "ps: ${ps##*/}/$f: $l"; done < "$ps/$f"
+	done
+done
+say "power dump done"
 say "dbg-root: $(echo /sys/kernel/debug/*)"
 say "dbg-usb: $(echo /sys/kernel/debug/usb/*)"
 grep debugfs /proc/mounts 2>/dev/null | while read -r l; do say "mounts: $l"; done

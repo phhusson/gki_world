@@ -1,0 +1,997 @@
+diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
+--- a/drivers/i2c/busses/i2c-mt65xx.c
++++ b/drivers/i2c/busses/i2c-mt65xx.c
+@@ -367,8 +367,8 @@
+ 	.dcm = 1,
+ 	.auto_restart = 1,
+ 	.aux_len_reg = 1,
+-	.timing_adjust = 1,
+-	.dma_sync = 0,
++	.timing_adjust = 0,
++	.dma_sync = 1,
+ 	.ltiming_adjust = 0,
+ 	.apdma_sync = 0,
+ 	.max_dma_support = 32,
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index dca4be23e..bf6bd9c27 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -745,6 +745,14 @@ config CHARGER_BQ2415X
+ 	  You'll need this driver to charge batteries on e.g. Nokia
+ 	  RX-51/N900.
+ 
++config CHARGER_HL7005
++	tristate "Halo HL7005/HL7006 battery charger driver"
++	depends on I2C
++	select REGMAP_I2C
++	help
++	  Say Y to enable support for the Halo HL7005/HL7006 switch-mode
++	  battery charger.
++
+ config CHARGER_BQ24190
+ 	tristate "TI BQ24190 battery charger driver"
+ 	depends on I2C
+@@ -870,6 +878,13 @@ config BATTERY_GOLDFISH
+ 	  driver. Originated in the Android Studio Emulator (goldfish) it is
+ 	  going to be used in other emulators.
+ 
++config BATTERY_MT6357
++	tristate "MediaTek MT6357 battery monitor"
++	depends on MTK_PMIC_WRAP || COMPILE_TEST
++	help
++	  Say Y to enable battery voltage and capacity reporting through the
++	  MT6357 PMIC AUXADC.
++
+ config BATTERY_RT5033
+ 	tristate "RT5033 fuel gauge support"
+ 	depends on I2C
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index 99a820d38..cdf4a5bce 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -60,6 +60,7 @@ obj-$(CONFIG_BATTERY_MAX17042)	+= max17042_battery.o
+ obj-$(CONFIG_BATTERY_MAX1720X)	+= max1720x_battery.o
+ obj-$(CONFIG_BATTERY_MAX1721X)	+= max1721x_battery.o
+ obj-$(CONFIG_BATTERY_RT5033)	+= rt5033_battery.o
++obj-$(CONFIG_BATTERY_MT6357)	+= mt6357_battery.o
+ obj-$(CONFIG_CHARGER_RT5033)	+= rt5033_charger.o
+ obj-$(CONFIG_CHARGER_RT9455)	+= rt9455_charger.o
+ obj-$(CONFIG_CHARGER_RT9467)	+= rt9467-charger.o
+@@ -95,6 +96,7 @@ obj-$(CONFIG_CHARGER_QCOM_SMBB)	+= qcom_smbb.o
+ obj-$(CONFIG_BATTERY_PM8916_BMS_VM)	+= pm8916_bms_vm.o
+ obj-$(CONFIG_CHARGER_PM8916_LBC)	+= pm8916_lbc.o
+ obj-$(CONFIG_CHARGER_BQ2415X)	+= bq2415x_charger.o
++obj-$(CONFIG_CHARGER_HL7005)	+= hl7005_charger.o
+ obj-$(CONFIG_CHARGER_BQ24190)	+= bq24190_charger.o
+ obj-$(CONFIG_CHARGER_BQ24257)	+= bq24257_charger.o
+ obj-$(CONFIG_CHARGER_BQ24735)	+= bq24735-charger.o
+diff --git a/drivers/power/supply/hl7005_charger.c b/drivers/power/supply/hl7005_charger.c
+new file mode 100644
+index 000000000..41f17d0d9
+--- /dev/null
++++ b/drivers/power/supply/hl7005_charger.c
+@@ -0,0 +1,618 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Halo HL7005/HL7006 switch-mode battery charger driver.
++ *
++ * The HL7005 is a single-cell switch-mode charger with an I2C interface.
++ * Register layout is similar to the TI BQ2415x/FAN5405 family, with an
++ * additional SAFETY limit register and MONITOR status register.  The chip
++ * has a 32 second host watchdog (TMR_RST) which must be petted while the
++ * driver is in host mode, otherwise it resets its control registers and
++ * stops charging.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/devm-helpers.h>
++#include <linux/i2c.h>
++#include <linux/kernel.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++#include <linux/workqueue.h>
++
++#define HL7005_REG_STATUS		0x00
++#define HL7005_REG_CTRL0		0x01
++#define HL7005_REG_OREG			0x02
++#define HL7005_REG_INFO			0x03
++#define HL7005_REG_IBAT			0x04
++#define HL7005_REG_CTRL1		0x05
++#define HL7005_REG_SAFETY		0x06
++#define HL7005_REG_MONITOR		0x10
++
++#define HL7005_STATUS_TMR_RST		BIT(7)
++#define HL7005_STATUS_EN_STAT		BIT(6)
++#define HL7005_STATUS_STAT_MASK		GENMASK(5, 4)
++#define HL7005_STATUS_FAULT_MASK	GENMASK(2, 0)
++#define HL7005_STATUS_STAT_READY	0
++#define HL7005_STATUS_STAT_CHARGING	1
++#define HL7005_STATUS_STAT_DONE		2
++#define HL7005_STATUS_STAT_FAULT	3
++
++#define HL7005_CTRL0_IINLIM_MASK	GENMASK(7, 6)
++#define HL7005_CTRL0_VLOWV_MASK		GENMASK(5, 4)
++#define HL7005_CTRL0_TE			BIT(3)
++#define HL7005_CTRL0_CE			BIT(2)
++#define HL7005_CTRL0_HZ_MODE		BIT(1)
++#define HL7005_CTRL0_OPA_MODE		BIT(0)
++#define HL7005_CTRL0_VLOWV_3700MV	3
++
++#define HL7005_OREG_VOREG_MASK		GENMASK(7, 2)
++#define HL7005_OREG_OTG_PL		BIT(1)
++#define HL7005_OREG_OTG_EN		BIT(0)
++#define HL7005_VOREG_BASE_UV		3500000
++#define HL7005_VOREG_STEP_UV		20000
++#define HL7005_VOREG_MAX_INDEX		47
++
++/*
++ * IBAT bit 7 is RESET and reads back set on this part, so update_bits()
++ * must clear it explicitly or every IBAT write resets the charger.
++ */
++#define HL7005_IBAT_RESET		BIT(7)
++#define HL7005_IBAT_IOCHARGE_MASK	GENMASK(6, 4)
++#define HL7005_IBAT_IOCHARGE_SHIFT	4
++#define HL7005_IBAT_ITERM_MASK		GENMASK(2, 0)
++#define HL7005_IBAT_ITERM_STEP_UA	50000
++
++#define HL7005_SAFETY_ISAFE_MASK	GENMASK(6, 4)
++#define HL7005_SAFETY_VSAFE_MASK	GENMASK(3, 0)
++#define HL7005_SAFETY_ISAFE_1450MA	7
++#define HL7005_SAFETY_VSAFE_4340MV	7
++#define HL7005_SAFETY_ISAFE_UV		1050000
++
++#define HL7005_MONITOR_ITERM_CMP	BIT(7)
++#define HL7005_MONITOR_VBAT_CMP		BIT(6)
++#define HL7005_MONITOR_LINCHG		BIT(5)
++#define HL7005_MONITOR_T_120		BIT(4)
++#define HL7005_MONITOR_ICHG		BIT(3)
++#define HL7005_MONITOR_IVUSB		BIT(2)
++#define HL7005_MONITOR_VUSB_VALID	BIT(1)
++#define HL7005_MONITOR_CV		BIT(0)
++
++#define HL7005_WORK_INTERVAL_MS		5000
++
++static const int hl7005_iinlim_ua[] = {
++	100000, 500000, 800000, 1800000,
++};
++
++static const int hl7005_ichg_ua[] = {
++	550000, 650000, 750000, 850000,
++	1050000, 1150000, 1350000, 1450000,
++};
++
++struct hl7005_charger {
++	struct device *dev;
++	struct regmap *regmap;
++	struct power_supply *psy;
++	struct mutex lock;
++	struct delayed_work work;
++	int last_status;
++	int last_online;
++};
++
++static int hl7005_find_index(const int *table, int len, int value)
++{
++	int i, best = 0;
++
++	for (i = 1; i < len; i++) {
++		if (abs(table[i] - value) < abs(table[best] - value))
++			best = i;
++	}
++
++	return best;
++}
++
++static int hl7005_get_state(struct hl7005_charger *chg,
++			    unsigned int *status, unsigned int *monitor,
++			    unsigned int *ctrl0)
++{
++	int ret;
++
++	ret = regmap_read(chg->regmap, HL7005_REG_STATUS, status);
++	if (ret)
++		return ret;
++	ret = regmap_read(chg->regmap, HL7005_REG_MONITOR, monitor);
++	if (ret)
++		return ret;
++
++	return regmap_read(chg->regmap, HL7005_REG_CTRL0, ctrl0);
++}
++
++static int hl7005_status_from_state(unsigned int status, unsigned int monitor,
++				    unsigned int ctrl0)
++{
++	u8 stat = FIELD_GET(HL7005_STATUS_STAT_MASK, status);
++	bool online = (monitor & HL7005_MONITOR_VUSB_VALID) ||
++		      stat == HL7005_STATUS_STAT_CHARGING;
++
++	if (!online)
++		return POWER_SUPPLY_STATUS_DISCHARGING;
++	if (ctrl0 & (HL7005_CTRL0_CE | HL7005_CTRL0_HZ_MODE))
++		return POWER_SUPPLY_STATUS_NOT_CHARGING;
++
++	switch (stat) {
++	case HL7005_STATUS_STAT_CHARGING:
++		return POWER_SUPPLY_STATUS_CHARGING;
++	case HL7005_STATUS_STAT_DONE:
++		return POWER_SUPPLY_STATUS_FULL;
++	default:
++		return POWER_SUPPLY_STATUS_NOT_CHARGING;
++	}
++}
++
++static int hl7005_get_property(struct power_supply *psy,
++			       enum power_supply_property psp,
++			       union power_supply_propval *val)
++{
++	struct hl7005_charger *chg = power_supply_get_drvdata(psy);
++	unsigned int status, monitor, ctrl0, fault, stat, oreg, ibat;
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_MANUFACTURER:
++		val->strval = "Halo Microelectronics";
++		return 0;
++	case POWER_SUPPLY_PROP_MODEL_NAME:
++		val->strval = "hl7005";
++		return 0;
++	default:
++		break;
++	}
++
++	mutex_lock(&chg->lock);
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++		ret = hl7005_get_state(chg, &status, &monitor, &ctrl0);
++		if (ret)
++			break;
++		val->intval = hl7005_status_from_state(status, monitor, ctrl0);
++		break;
++	case POWER_SUPPLY_PROP_ONLINE:
++		ret = hl7005_get_state(chg, &status, &monitor, &ctrl0);
++		if (ret)
++			break;
++		stat = FIELD_GET(HL7005_STATUS_STAT_MASK, status);
++		val->intval = (monitor & HL7005_MONITOR_VUSB_VALID) ||
++			      stat == HL7005_STATUS_STAT_CHARGING;
++		break;
++	case POWER_SUPPLY_PROP_HEALTH:
++		ret = hl7005_get_state(chg, &status, &monitor, &ctrl0);
++		if (ret)
++			break;
++		fault = FIELD_GET(HL7005_STATUS_FAULT_MASK, status);
++		switch (fault) {
++		case 0:
++			val->intval = POWER_SUPPLY_HEALTH_GOOD;
++			break;
++		case 1:
++		case 4:
++			val->intval = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
++			break;
++		case 3:
++			val->intval = POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
++			break;
++		case 5:
++			val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
++			break;
++		case 6:
++			val->intval = POWER_SUPPLY_HEALTH_SAFETY_TIMER_EXPIRE;
++			break;
++		case 7:
++			val->intval = POWER_SUPPLY_HEALTH_NO_BATTERY;
++			break;
++		default:
++			val->intval = POWER_SUPPLY_HEALTH_UNKNOWN;
++			break;
++		}
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_TYPE:
++		ret = hl7005_get_state(chg, &status, &monitor, &ctrl0);
++		if (ret)
++			break;
++		if (hl7005_status_from_state(status, monitor, ctrl0) !=
++		    POWER_SUPPLY_STATUS_CHARGING) {
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_NONE;
++		} else if (monitor & HL7005_MONITOR_LINCHG) {
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_TRICKLE;
++		} else if (monitor & HL7005_MONITOR_CV) {
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_STANDARD;
++		} else {
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_FAST;
++		}
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		ret = regmap_read(chg->regmap, HL7005_REG_CTRL0, &ctrl0);
++		if (ret)
++			break;
++		if (ctrl0 & (HL7005_CTRL0_CE | HL7005_CTRL0_HZ_MODE))
++			val->intval = POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
++		else
++			val->intval = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
++		break;
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		ret = regmap_read(chg->regmap, HL7005_REG_CTRL0, &ctrl0);
++		if (ret)
++			break;
++		val->intval = hl7005_iinlim_ua[FIELD_GET(HL7005_CTRL0_IINLIM_MASK,
++							 ctrl0)];
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		ret = regmap_read(chg->regmap, HL7005_REG_OREG, &oreg);
++		if (ret)
++			break;
++		val->intval = HL7005_VOREG_BASE_UV +
++			      FIELD_GET(HL7005_OREG_VOREG_MASK, oreg) *
++			      HL7005_VOREG_STEP_UV;
++		val->intval = min(val->intval, 4440000);
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		ret = regmap_read(chg->regmap, HL7005_REG_IBAT, &ibat);
++		if (ret)
++			break;
++		val->intval = hl7005_ichg_ua[FIELD_GET(HL7005_IBAT_IOCHARGE_MASK,
++						       ibat)];
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
++		ret = regmap_read(chg->regmap, HL7005_REG_IBAT, &ibat);
++		if (ret)
++			break;
++		val->intval = (FIELD_GET(HL7005_IBAT_ITERM_MASK, ibat) + 1) *
++			      HL7005_IBAT_ITERM_STEP_UA;
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++
++	mutex_unlock(&chg->lock);
++
++	return ret;
++}
++
++static int hl7005_set_property(struct power_supply *psy,
++			       enum power_supply_property psp,
++			       const union power_supply_propval *val)
++{
++	struct hl7005_charger *chg = power_supply_get_drvdata(psy);
++	int idx, ret, uv;
++
++	mutex_lock(&chg->lock);
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		idx = hl7005_find_index(hl7005_iinlim_ua,
++					ARRAY_SIZE(hl7005_iinlim_ua),
++					val->intval);
++		ret = regmap_update_bits(chg->regmap, HL7005_REG_CTRL0,
++					 HL7005_CTRL0_IINLIM_MASK,
++					 FIELD_PREP(HL7005_CTRL0_IINLIM_MASK,
++						    idx));
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		uv = clamp(val->intval, HL7005_VOREG_BASE_UV,
++			   HL7005_VOREG_BASE_UV +
++			   HL7005_VOREG_MAX_INDEX * HL7005_VOREG_STEP_UV);
++		idx = DIV_ROUND_CLOSEST(uv - HL7005_VOREG_BASE_UV,
++					HL7005_VOREG_STEP_UV);
++		ret = regmap_update_bits(chg->regmap, HL7005_REG_OREG,
++					 HL7005_OREG_VOREG_MASK,
++					 FIELD_PREP(HL7005_OREG_VOREG_MASK,
++						    idx));
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		idx = hl7005_find_index(hl7005_ichg_ua,
++					ARRAY_SIZE(hl7005_ichg_ua),
++					val->intval);
++		ret = regmap_update_bits(chg->regmap, HL7005_REG_IBAT,
++					 HL7005_IBAT_IOCHARGE_MASK |
++					 HL7005_IBAT_RESET,
++					 FIELD_PREP(HL7005_IBAT_IOCHARGE_MASK,
++						    idx));
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
++		idx = clamp(DIV_ROUND_CLOSEST(val->intval,
++					      HL7005_IBAT_ITERM_STEP_UA) - 1,
++			    0, 7);
++		ret = regmap_update_bits(chg->regmap, HL7005_REG_IBAT,
++					 HL7005_IBAT_ITERM_MASK |
++					 HL7005_IBAT_RESET, idx);
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		switch (val->intval) {
++		case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
++			ret = regmap_update_bits(chg->regmap, HL7005_REG_CTRL0,
++					HL7005_CTRL0_CE | HL7005_CTRL0_HZ_MODE |
++					HL7005_CTRL0_OPA_MODE, 0);
++			break;
++		case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
++		case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE_AWAKE:
++			ret = regmap_update_bits(chg->regmap, HL7005_REG_CTRL0,
++					HL7005_CTRL0_CE | HL7005_CTRL0_HZ_MODE |
++					HL7005_CTRL0_OPA_MODE,
++					HL7005_CTRL0_CE);
++			break;
++		default:
++			ret = -EINVAL;
++			break;
++		}
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++
++	mutex_unlock(&chg->lock);
++
++	return ret;
++}
++
++static int hl7005_property_is_writeable(struct power_supply *psy,
++					enum power_supply_property psp)
++{
++	switch (psp) {
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		return 1;
++	default:
++		return 0;
++	}
++}
++
++static const enum power_supply_property hl7005_properties[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_CHARGE_TYPE,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
++	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
++	POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
++	POWER_SUPPLY_PROP_MODEL_NAME,
++	POWER_SUPPLY_PROP_MANUFACTURER,
++};
++
++static const struct power_supply_desc hl7005_desc = {
++	.name = "hl7005-charger",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.properties = hl7005_properties,
++	.num_properties = ARRAY_SIZE(hl7005_properties),
++	.get_property = hl7005_get_property,
++	.set_property = hl7005_set_property,
++	.property_is_writeable = hl7005_property_is_writeable,
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE_AWAKE),
++};
++
++static int hl7005_pet_watchdog(struct hl7005_charger *chg)
++{
++	/*
++	 * Writing TMR_RST resets the 32 s host watchdog.  TMR_RST auto-clears,
++	 * EN_STAT is kept set so the STAT pin remains enabled.
++	 */
++	return regmap_write(chg->regmap, HL7005_REG_STATUS,
++			    HL7005_STATUS_TMR_RST | HL7005_STATUS_EN_STAT);
++}
++
++static void hl7005_periodic_work(struct work_struct *work)
++{
++	struct hl7005_charger *chg = container_of(work,
++						  struct hl7005_charger,
++						  work.work);
++	unsigned int status, monitor, ctrl0;
++	int ret, status_val, online;
++	bool changed = false;
++
++	mutex_lock(&chg->lock);
++	ret = hl7005_pet_watchdog(chg);
++	if (!ret && !hl7005_get_state(chg, &status, &monitor, &ctrl0)) {
++		unsigned int stat = FIELD_GET(HL7005_STATUS_STAT_MASK, status);
++
++		online = (monitor & HL7005_MONITOR_VUSB_VALID) ||
++			 stat == HL7005_STATUS_STAT_CHARGING;
++		status_val = hl7005_status_from_state(status, monitor, ctrl0);
++		if (online != chg->last_online ||
++		    status_val != chg->last_status) {
++			chg->last_online = online;
++			chg->last_status = status_val;
++			changed = true;
++		}
++	}
++	mutex_unlock(&chg->lock);
++
++	if (changed)
++		power_supply_changed(chg->psy);
++
++	mod_delayed_work(system_wq, &chg->work,
++			 msecs_to_jiffies(HL7005_WORK_INTERVAL_MS));
++}
++
++static const struct regmap_config hl7005_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = HL7005_REG_MONITOR,
++};
++
++static int hl7005_hw_init(struct hl7005_charger *chg)
++{
++	struct power_supply_battery_info *binfo = NULL;
++	int iinlim_ua = 500000, ichg_ua = 550000, vbat_uv = 4340000;
++	int iterm_ua = 100000;
++	unsigned int ctrl0;
++	u8 oreg_idx, ibat_idx, iterm_idx;
++	u32 tmp;
++	int ret;
++
++	ret = power_supply_get_battery_info(chg->psy, &binfo);
++	if (ret) {
++		if (ret == -ENOMEM)
++			return ret;
++		binfo = NULL;
++	}
++
++	if (binfo) {
++		if (binfo->constant_charge_current_max_ua > 0)
++			ichg_ua = binfo->constant_charge_current_max_ua;
++		if (binfo->constant_charge_voltage_max_uv > 0)
++			vbat_uv = binfo->constant_charge_voltage_max_uv;
++		if (binfo->charge_term_current_ua > 0)
++			iterm_ua = binfo->charge_term_current_ua;
++	}
++	if (!device_property_read_u32(chg->dev,
++				      "input-current-limit-microamp", &tmp))
++		iinlim_ua = tmp;
++
++	/*
++	 * SAFETY must be written before any other register after a PMIC/charger
++	 * POR.  The second-stage bootloader normally already programmed 0x77
++	 * (1450 mA / 4.34 V); in that case the register is locked and this
++	 * write is ignored harmlessly.
++	 */
++	ret = regmap_write(chg->regmap, HL7005_REG_SAFETY,
++			    FIELD_PREP(HL7005_SAFETY_ISAFE_MASK,
++				       HL7005_SAFETY_ISAFE_1450MA) |
++			    FIELD_PREP(HL7005_SAFETY_VSAFE_MASK,
++				       HL7005_SAFETY_VSAFE_4340MV));
++	if (ret)
++		goto out_put;
++
++	mdelay(1);
++
++	iinlim_ua = clamp(iinlim_ua, 100000, 1800000);
++	ichg_ua = clamp(ichg_ua, 550000, 1450000);
++	vbat_uv = clamp(vbat_uv, 3500000, 4440000);
++	iterm_ua = clamp(iterm_ua, 50000, 400000);
++
++	ctrl0 = FIELD_PREP(HL7005_CTRL0_IINLIM_MASK,
++			   hl7005_find_index(hl7005_iinlim_ua,
++					     ARRAY_SIZE(hl7005_iinlim_ua),
++					     iinlim_ua));
++	ctrl0 |= FIELD_PREP(HL7005_CTRL0_VLOWV_MASK,
++			    HL7005_CTRL0_VLOWV_3700MV);
++	ctrl0 |= HL7005_CTRL0_TE;
++
++	ret = regmap_write(chg->regmap, HL7005_REG_CTRL0, ctrl0);
++	if (ret)
++		goto out_put;
++
++	oreg_idx = DIV_ROUND_CLOSEST(vbat_uv - HL7005_VOREG_BASE_UV,
++				     HL7005_VOREG_STEP_UV);
++	oreg_idx = min(oreg_idx, HL7005_VOREG_MAX_INDEX);
++	ret = regmap_write(chg->regmap, HL7005_REG_OREG,
++			   FIELD_PREP(HL7005_OREG_VOREG_MASK, oreg_idx) |
++			   HL7005_OREG_OTG_PL);
++	if (ret)
++		goto out_put;
++
++	ibat_idx = hl7005_find_index(hl7005_ichg_ua,
++				     ARRAY_SIZE(hl7005_ichg_ua), ichg_ua);
++	iterm_idx = clamp(DIV_ROUND_CLOSEST(iterm_ua,
++					    HL7005_IBAT_ITERM_STEP_UA) - 1,
++			  0, 7);
++	ret = regmap_write(chg->regmap, HL7005_REG_IBAT,
++			   FIELD_PREP(HL7005_IBAT_IOCHARGE_MASK, ibat_idx) |
++			   FIELD_PREP(HL7005_IBAT_ITERM_MASK, iterm_idx));
++	if (ret)
++		goto out_put;
++
++	ret = hl7005_pet_watchdog(chg);
++	if (ret)
++		goto out_put;
++
++	dev_info(chg->dev, "HL7005 initialized: %d mV %d mA in %d mA term %d mA\n",
++		 vbat_uv / 1000, hl7005_ichg_ua[ibat_idx] / 1000,
++		 hl7005_iinlim_ua[hl7005_find_index(hl7005_iinlim_ua,
++						    ARRAY_SIZE(hl7005_iinlim_ua),
++						    iinlim_ua)] / 1000,
++		 (iterm_idx + 1) * HL7005_IBAT_ITERM_STEP_UA / 1000);
++
++out_put:
++	if (binfo)
++		power_supply_put_battery_info(chg->psy, binfo);
++	return ret;
++}
++
++static int hl7005_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct hl7005_charger *chg;
++	struct power_supply_config psy_cfg = {};
++	int ret;
++
++	chg = devm_kzalloc(dev, sizeof(*chg), GFP_KERNEL);
++	if (!chg)
++		return -ENOMEM;
++
++	chg->dev = dev;
++	chg->regmap = devm_regmap_init_i2c(client, &hl7005_regmap_config);
++	if (IS_ERR(chg->regmap))
++		return dev_err_probe(dev, PTR_ERR(chg->regmap),
++				     "failed to allocate regmap\n");
++
++	mutex_init(&chg->lock);
++	chg->last_status = -1;
++	chg->last_online = -1;
++
++	psy_cfg.drv_data = chg;
++	psy_cfg.fwnode = dev_fwnode(dev);
++
++	chg->psy = devm_power_supply_register(dev, &hl7005_desc, &psy_cfg);
++	if (IS_ERR(chg->psy))
++		return dev_err_probe(dev, PTR_ERR(chg->psy),
++				     "failed to register power supply\n");
++
++	ret = hl7005_hw_init(chg);
++	if (ret)
++		return ret;
++
++	ret = devm_delayed_work_autocancel(dev, &chg->work,
++					   hl7005_periodic_work);
++	if (ret)
++		return ret;
++
++	schedule_delayed_work(&chg->work, 0);
++
++	return 0;
++}
++
++static const struct i2c_device_id hl7005_id[] = {
++	{ "hl7005", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, hl7005_id);
++
++static const struct of_device_id hl7005_of_match[] = {
++	{ .compatible = "halo,hl7005" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, hl7005_of_match);
++
++static struct i2c_driver hl7005_driver = {
++	.driver = {
++		.name = "hl7005-charger",
++		.of_match_table = hl7005_of_match,
++	},
++	.probe = hl7005_probe,
++	.id_table = hl7005_id,
++};
++module_i2c_driver(hl7005_driver);
++
++MODULE_DESCRIPTION("Halo HL7005/HL7006 switch-mode charger driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/power/supply/mt6357_battery.c b/drivers/power/supply/mt6357_battery.c
+new file mode 100644
+index 000000000..caccb4394
+--- /dev/null
++++ b/drivers/power/supply/mt6357_battery.c
+@@ -0,0 +1,300 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6357 battery voltage/capacity driver.
++ *
++ * Reads the battery voltage through the PMIC AUXADC and derives the state of
++ * charge from the OCV table of a "simple-battery" power supply node.  Charging
++ * status is taken from the primary charger power supply if one is registered.
++ */
++
++#include <linux/delay.h>
++#include <linux/devm-helpers.h>
++#include <linux/kernel.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++#include <linux/workqueue.h>
++
++#define MT6357_REG_AUXADC_ADC0		0x1088
++#define MT6357_REG_AUXADC_RQST0		0x110e
++#define MT6357_AUXADC_RDY		BIT(15)
++#define MT6357_AUXADC_VBAT_MASK		GENMASK(14, 0)
++#define MT6357_VBAT_REF_MV		1800
++#define MT6357_VBAT_RATIO		3
++#define MT6357_VBAT_POLL_US		1000
++#define MT6357_VBAT_TIMEOUT_US		50000
++
++#define MT6357_BATTERY_POLL_MS		30000
++#define MT6357_BATTERY_AMBIENT_C	25
++
++struct mt6357_battery {
++	struct device *dev;
++	struct regmap *regmap;
++	struct power_supply *psy;
++	struct mutex lock;
++	struct delayed_work work;
++	int last_capacity;
++	int last_status;
++};
++
++static int mt6357_battery_read_uv(struct mt6357_battery *bat, int *uv)
++{
++	u32 val;
++	int ret;
++
++	mutex_lock(&bat->lock);
++
++	ret = regmap_write(bat->regmap, MT6357_REG_AUXADC_RQST0, BIT(0));
++	if (ret)
++		goto out_unlock;
++
++	fsleep(1000);
++	ret = regmap_read_poll_timeout(bat->regmap, MT6357_REG_AUXADC_ADC0, val,
++				       val & MT6357_AUXADC_RDY,
++				       MT6357_VBAT_POLL_US,
++				       MT6357_VBAT_TIMEOUT_US);
++	regmap_write(bat->regmap, MT6357_REG_AUXADC_RQST0, 0);
++	if (ret)
++		goto out_unlock;
++
++	val &= MT6357_AUXADC_VBAT_MASK;
++	*uv = (int)((u64)val * MT6357_VBAT_REF_MV * MT6357_VBAT_RATIO *
++		    1000 / 32768);
++
++out_unlock:
++	mutex_unlock(&bat->lock);
++	return ret;
++}
++
++static int mt6357_battery_get_charger_status(int *status, int *online)
++{
++	struct power_supply *chg;
++	union power_supply_propval prop;
++	int ret;
++
++	*status = POWER_SUPPLY_STATUS_DISCHARGING;
++	*online = 0;
++
++	chg = power_supply_get_by_name("hl7005-charger");
++	if (!chg)
++		return 0;
++
++	ret = power_supply_get_property(chg, POWER_SUPPLY_PROP_ONLINE, &prop);
++	if (!ret)
++		*online = prop.intval;
++
++	if (*online) {
++		ret = power_supply_get_property(chg, POWER_SUPPLY_PROP_STATUS,
++						&prop);
++		if (!ret) {
++			switch (prop.intval) {
++			case POWER_SUPPLY_STATUS_CHARGING:
++			case POWER_SUPPLY_STATUS_FULL:
++			case POWER_SUPPLY_STATUS_NOT_CHARGING:
++				*status = prop.intval;
++				break;
++			default:
++				*status = POWER_SUPPLY_STATUS_NOT_CHARGING;
++				break;
++			}
++		}
++	}
++
++	power_supply_put(chg);
++	return 0;
++}
++
++static int mt6357_battery_status(struct mt6357_battery *bat, int *status)
++{
++	int online;
++
++	return mt6357_battery_get_charger_status(status, &online);
++}
++
++static int mt6357_battery_capacity(struct power_supply *psy,
++				   struct mt6357_battery *bat, int *capacity)
++{
++	struct power_supply_battery_info *info = psy->battery_info;
++	int status, online, uv, cap;
++	int ret;
++
++	ret = mt6357_battery_read_uv(bat, &uv);
++	if (ret)
++		return ret;
++
++	mt6357_battery_get_charger_status(&status, &online);
++	if (online && status == POWER_SUPPLY_STATUS_FULL) {
++		*capacity = 100;
++		return 0;
++	}
++
++	if (info && info->ocv_table[0]) {
++		cap = power_supply_batinfo_ocv2cap(info, uv,
++						   MT6357_BATTERY_AMBIENT_C);
++		if (cap >= 0) {
++			*capacity = clamp(cap, 0, 100);
++			return 0;
++		}
++	}
++
++	/* Coarse fallback when no OCV table is present. */
++	*capacity = clamp((uv - 3200000) * 100 / (4340000 - 3200000),
++			  0, 100);
++	return 0;
++}
++
++static int mt6357_battery_get_property(struct power_supply *psy,
++				       enum power_supply_property psp,
++				       union power_supply_propval *val)
++{
++	struct mt6357_battery *bat = power_supply_get_drvdata(psy);
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++		ret = mt6357_battery_status(bat, &val->intval);
++		break;
++	case POWER_SUPPLY_PROP_PRESENT:
++		val->intval = 1;
++		ret = 0;
++		break;
++	case POWER_SUPPLY_PROP_TECHNOLOGY:
++		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
++		ret = 0;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		ret = mt6357_battery_read_uv(bat, &val->intval);
++		break;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		ret = mt6357_battery_capacity(psy, bat, &val->intval);
++		break;
++	case POWER_SUPPLY_PROP_CAPACITY_LEVEL: {
++		int cap;
++
++		ret = mt6357_battery_capacity(psy, bat, &cap);
++		if (ret)
++			break;
++		if (cap <= 5)
++			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL;
++		else if (cap <= 20)
++			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_LOW;
++		else if (cap <= 70)
++			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_NORMAL;
++		else if (cap < 100)
++			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_HIGH;
++		else
++			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_FULL;
++		break;
++	}
++	default:
++		ret = -EINVAL;
++		break;
++	}
++
++	return ret;
++}
++
++static void mt6357_battery_work(struct work_struct *work)
++{
++	struct mt6357_battery *bat = container_of(to_delayed_work(work),
++						  struct mt6357_battery,
++						  work);
++	int status, capacity;
++	bool changed = false;
++
++	if (!mt6357_battery_status(bat, &status) &&
++	    !mt6357_battery_capacity(bat->psy, bat, &capacity)) {
++		if (status != bat->last_status ||
++		    capacity != bat->last_capacity) {
++			bat->last_status = status;
++			bat->last_capacity = capacity;
++			changed = true;
++		}
++	}
++
++	if (changed)
++		power_supply_changed(bat->psy);
++
++	mod_delayed_work(system_wq, &bat->work,
++			 msecs_to_jiffies(MT6357_BATTERY_POLL_MS));
++}
++
++static const enum power_supply_property mt6357_battery_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
++};
++
++static const struct power_supply_desc mt6357_battery_desc = {
++	.name = "mt6357-battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = mt6357_battery_props,
++	.num_properties = ARRAY_SIZE(mt6357_battery_props),
++	.get_property = mt6357_battery_get_property,
++};
++
++static int mt6357_battery_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct mt6357_battery *bat;
++	struct power_supply_config psy_cfg = {};
++	int ret;
++
++	bat = devm_kzalloc(dev, sizeof(*bat), GFP_KERNEL);
++	if (!bat)
++		return -ENOMEM;
++
++	bat->dev = dev;
++	bat->regmap = dev_get_regmap(dev->parent, NULL);
++	if (!bat->regmap)
++		return dev_err_probe(dev, -ENODEV,
++				     "failed to get PMIC wrapper regmap\n");
++
++	mutex_init(&bat->lock);
++	bat->last_capacity = -1;
++	bat->last_status = -1;
++
++	psy_cfg.drv_data = bat;
++	psy_cfg.fwnode = dev_fwnode(dev);
++
++	bat->psy = devm_power_supply_register(dev, &mt6357_battery_desc,
++					      &psy_cfg);
++	if (IS_ERR(bat->psy))
++		return dev_err_probe(dev, PTR_ERR(bat->psy),
++				     "failed to register battery\n");
++
++	ret = devm_delayed_work_autocancel(dev, &bat->work,
++					   mt6357_battery_work);
++	if (ret)
++		return ret;
++
++	schedule_delayed_work(&bat->work, 0);
++
++	dev_info(dev, "MT6357 battery monitor registered\n");
++	return 0;
++}
++
++static const struct of_device_id mt6357_battery_of_match[] = {
++	{ .compatible = "mediatek,mt6357-battery" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6357_battery_of_match);
++
++static struct platform_driver mt6357_battery_driver = {
++	.driver = {
++		.name = "mt6357-battery",
++		.of_match_table = mt6357_battery_of_match,
++	},
++	.probe = mt6357_battery_probe,
++};
++module_platform_driver(mt6357_battery_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6357 battery voltage/capacity driver");
++MODULE_LICENSE("GPL");

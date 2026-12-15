@@ -73,6 +73,8 @@
 		target = <&i2c1>;
 		__overlay__ {
 			clock-frequency = <100000>;
+			/* U-Boot uses divider 4 (CLOCK_DIV=3) and timing 0x126. */
+			clock-div = <4>;
 			clocks = <&clk_i2c_sel>, <&clk_i2c_sel>;
 			clock-names = "main", "dma";
 			#address-cells = <1>;
@@ -86,6 +88,13 @@
 			als@49 {
 				compatible = "elan,epl259x";
 				reg = <0x49>;
+			};
+
+			hl7005_charger: charger@6a {
+				compatible = "halo,hl7005";
+				reg = <0x6a>;
+				monitored-battery = <&battery>;
+				input-current-limit-microamp = <500000>;
 			};
 		};
 	};
@@ -365,6 +374,32 @@
 				vibr {
 					compatible = "mediatek,mt6357-vibr";
 				};
+
+				mt6357_battery: battery-gauge {
+					compatible = "mediatek,mt6357-battery";
+					monitored-battery = <&battery>;
+				};
+			};
+		};
+	};
+
+	fragment@37 {
+		target-path = "/";
+		__overlay__ {
+			battery: battery {
+				compatible = "simple-battery";
+				device-chemistry = "lithium-ion";
+				voltage-min-design-microvolt = <3200000>;
+				voltage-max-design-microvolt = <4340000>;
+				charge-full-design-microamp-hours = <2000000>;
+				constant-charge-current-max-microamp = <550000>;
+				constant-charge-voltage-max-microvolt = <4340000>;
+				charge-term-current-microamp = <100000>;
+				ocv-capacity-celsius = <25>;
+				ocv-capacity-table-0 = <4340000 100>,
+					<4250000 95>, <4150000 85>, <4050000 70>,
+					<3950000 55>, <3850000 40>, <3750000 25>,
+					<3650000 15>, <3500000 5>, <3200000 0>;
 			};
 		};
 	};
@@ -671,6 +706,15 @@
 				record-size = <0x20000>;
 				console-size = <0x40000>;
 				pmsg-size = <0x20000>;
+				no-map;
+			};
+
+			gkiw-early@47d60000 {
+				reg = <0 0x47d60000 0 0x10000>;
+			};
+
+			gkiw-log@5c100000 {
+				reg = <0 0x5c100000 0 0x20000>;
 				no-map;
 			};
 		};
