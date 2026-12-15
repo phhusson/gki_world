@@ -610,6 +610,32 @@ USI clock domains not yet replicated bit-for-bit).
 Device left clean: mainline + stack, baseline
 prep62 ok / prep41 ret8.
 
+## Vendor clk-init values + SBIC/TZASC search (both negative)
+
+SBIC/TZASC/TZPC/S2MPU: no driver files, no DTS nodes,
+no config programming anywhere in vendor tree (only
+clock gate/QCH definitions in cal headers). Firewall
+config is firmware-static (BL31/S-Boot), identical
+both boots. Nothing for NWd to replicate.
+
+Vendor clk init (clk-exynos9820.c + cal-if): no forced
+mux/div/gate init values — registration reads back HW
+(S-Boot defaults, same in mainline boot). PLLs program
+on demand when a consumer enables a child clock
+(e.g. PL330 probe -> GATE_PDMA0 -> BUSC chain ->
+PLL_SHARED0 M/P/S + lock). Cal parents verified:
+CMU_TOP BUSC mux sel0-3 = shared0/1/2/4 divs; BUSC
+user mux sel0=oscclk,1=chain (default 1). BUSP divider
+@CMU_BUSC+0x1800 = 1 at boot (running); ratio 0 stops
+a critical clock (hang -> watchdog; recovered, regs
+volatile). QCH expire values not table-driven (max
+expire tested). Conclusion: no missed NWd-side init
+values exist; the 32-config matrix + LHS + DRCG +
+PL330-functional results stand. SPDMA stall remains
+unexplained (secure-side descriptor/fabric path with
+firmware-static config — paradox unresolved).
+Fingerprint blocked at prep41 ETIME; device clean.
+
 ## SPDMA stall narrowed: engine never busy (timing proof)
 
 prep41 invoke = 1001 ms exactly (single 1 s poll).
