@@ -1,0 +1,30 @@
+diff --git a/arch/arm/boot/dts/qcom/qcom-msm8909-archos-ac50fhe.dts b/arch/arm/boot/dts/qcom/qcom-msm8909-archos-ac50fhe.dts
+index 0fb8cce23..954861b8f 100644
+--- a/arch/arm/boot/dts/qcom/qcom-msm8909-archos-ac50fhe.dts
++++ b/arch/arm/boot/dts/qcom/qcom-msm8909-archos-ac50fhe.dts
+@@ -668,18 +668,20 @@ &wcnss_iris {
+ 	vdddig-supply = <&pm8909_l5>;
+ };
+ 
+-/* wcn36xx needs a valid address; TODO: use the factory MAC from persist NV */
++/* Factory WLAN MAC from QMI DMS (modem NV#4678): F0:9A:51:0B:FD:67 */
+ &wcnss_wifi {
+-	local-mac-address = [02 00 00 00 00 01];
++	local-mac-address = [f0 9a 51 0b fd 67];
+ };
+ 
+ /*
+  * btqcomsmd sets HCI_QUIRK_USE_BDADDR_PROPERTY, so the controller takes its
+- * address from here.  This is a placeholder until the factory address is
+- * extracted from the stock NV (BT NVM is part of the WCNSS firmware image).
++ * address from here.  QMI DMS --dms-get-mac-address=bt and the persist
++ * .bt_nv.bin blob return the raw little-endian bytes 68 fd 0b 51 9a f0,
++ * i.e. factory BD address f0:9a:51:0b:fd:68 (also stored in the stock
++ * bt_config.conf).  local-bd-address is LSB-first per the DT binding.
+  */
+ &wcnss_bt {
+-	local-bd-address = [02 00 00 00 00 02];
++	local-bd-address = [68 fd 0b 51 9a f0];
+ };
+ 
+ &pm8909_vib {
