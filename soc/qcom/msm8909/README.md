@@ -38,6 +38,7 @@ patches in `linux/patches/` apply to that tree:
 | `0026` | legacy BIMC bandwidth monitor poller (CPU port 0 and SNOC/MDP port 3) |
 | `0027` | MDP3 LSB pack alignment and DMA descriptor reprogramming on framebuffer format/pitch change |
 | `0028` | board DTS: add the SNOC_BIMC_0 (port 1) and GPU (port 2) BIMC monitor slices |
+| `0029` | board DTS: fix FT6436 raw touch range to 720x1280 (capacitive keys below) |
 
 ## RPM / regulators
 

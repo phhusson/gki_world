@@ -6,9 +6,11 @@
  * prints every contact down/move/up with coordinates and pressure, and
  * tracks the observed coordinate range.  When the MDP3 DRM display is
  * available it also shows a full-screen grid with live touch markers and
- * short trails (use -n for console-only).
+ * short trails (use -n for console-only).  Contacts whose raw Y is beyond
+ * the display range are reported as the capacitive MENU/HOME/BACK keys
+ * (left/center/right thirds) and highlighted in a bottom key strip.
  *
- *   gkiw-touch [-d /dev/input/eventN] [-t seconds] [-n] [-v] [-q]
+ *   gkiw-touch [-d /dev/input/eventN] [-t seconds] [-n] [-v] [-q] [-r WxH]
  */
 
 #define _GNU_SOURCE
@@ -57,6 +59,8 @@ struct touch_slot {
 	int pending_down;
 	int pending_up;
 	int changed;
+	int button;
+	int last_button;
 	int trail_count;
 	int trail_x[MAX_TRAIL];
 	int trail_y[MAX_TRAIL];
@@ -217,6 +221,23 @@ static void paint_background(struct fbdisplay *d)
 		d->height - 1, center, 1);
 	fb_line(d, d->bg, 0, d->height / 2, d->width - 1,
 		d->height / 2, center, 1);
+
+	/* Capacitive key strip: left=MENU, center=HOME, right=BACK. */
+	{
+		int bw = d->width / 3;
+		int y0 = d->height - 82, y1 = d->height - 14;
+		int k;
+
+		for (k = 0; k < 3; k++) {
+			int x0 = k * bw + 18, x1 = (k + 1) * bw - 18;
+
+			fb_fill_rect(d, d->bg, x0, y0, x1, y1, 0x00262e3a);
+			fb_line(d, d->bg, x0, y0, x1, y0, border, 2);
+			fb_line(d, d->bg, x0, y1, x1, y1, border, 2);
+			fb_line(d, d->bg, x0, y0, x0, y1, border, 2);
+			fb_line(d, d->bg, x1, y0, x1, y1, border, 2);
+		}
+	}
 }
 
 static void display_close(struct fbdisplay *d)
@@ -405,6 +426,15 @@ static void display_paint(struct fbdisplay *d, struct touch_state *st)
 
 		if (!s->present)
 			continue;
+		if (s->button >= 1 && s->button <= 3) {
+			int bw = d->width / 3;
+			int x0 = (s->button - 1) * bw + 18;
+			int x1 = s->button * bw - 18;
+			int y0 = d->height - 82, y1 = d->height - 14;
+
+			fb_fill_rect(d, d->pixels, x0, y0, x1, y1, color);
+			continue;
+		}
 		for (j = 0; j < s->trail_count; j++) {
 			r = 3 + 9 * (j + 1) / (s->trail_count + 1);
 			fb_circle(d, d->pixels, s->trail_x[j], s->trail_y[j],
@@ -566,12 +596,31 @@ static int open_touch_device(const char *want_path, struct touch_state *st,
 	return fd;
 }
 
+static const char *button_name(int button)
+{
+	static const char *names[] = { "", "MENU", "HOME", "BACK" };
+
+	if (button >= 1 && button <= 3)
+		return names[button];
+	return "?";
+}
+
 static void log_event(int slot, const char *what, struct touch_slot *s,
 		      int quiet)
 {
 	if (!quiet) {
 		printf("slot %d %-4s x=%4d y=%4d p=%4d\n", slot, what,
 		       s->x, s->y, s->pressure);
+		fflush(stdout);
+	}
+}
+
+static void log_key(int slot, const char *what, struct touch_slot *s,
+		    int quiet)
+{
+	if (!quiet) {
+		printf("slot %d %-4s x=%4d y=%4d button=%s\n", slot, what,
+		       s->x, s->y, button_name(s->button));
 		fflush(stdout);
 	}
 }
@@ -585,15 +634,45 @@ static void flush_frame(struct touch_state *st, struct fbdisplay *dpy,
 		struct touch_slot *s = &st->slot[i];
 
 		if (s->pending_up) {
-			log_event(i, "UP", s, quiet);
+			if (s->button)
+				log_key(i, "UP", s, quiet);
+			else
+				log_event(i, "UP", s, quiet);
 			s->pending_up = 0;
 			s->changed = 0;
 			s->pending_down = 0;
+			s->button = 0;
+			s->last_button = 0;
 			s->trail_count = 0;
 			s->present = 0;
 			continue;
 		}
 		if (s->present && (s->pending_down || s->changed)) {
+			int is_button = s->y > st->ymax;
+
+			if (is_button) {
+				int span = st->xmax - st->xmin + 1;
+				int zone = span > 0 ?
+					(s->x - st->xmin) * 3 / span : 0;
+
+				if (zone < 0)
+					zone = 0;
+				if (zone > 2)
+					zone = 2;
+				s->button = zone + 1;
+				if (s->pending_down) {
+					log_key(i, "DOWN", s, quiet);
+					st->events++;
+				} else if (s->button != s->last_button) {
+					log_key(i, "MOVE", s, quiet);
+				}
+				s->last_button = s->button;
+				s->pending_down = 0;
+				s->changed = 0;
+				continue;
+			}
+			s->button = 0;
+			s->last_button = 0;
 			if (s->pending_down) {
 				log_event(i, "DOWN", s, quiet);
 				st->events++;
@@ -709,12 +788,13 @@ static void handle_abs(struct touch_state *st, const struct input_event *ev)
 static void usage(const char *argv0)
 {
 	fprintf(stderr,
-		"usage: %s [-d /dev/input/eventN] [-t seconds] [-n] [-v] [-q]\n"
+		"usage: %s [-d /dev/input/eventN] [-t seconds] [-n] [-v] [-q] [-r WxH]\n"
 		"  -d DEV   use this evdev node instead of auto-detecting\n"
 		"  -t SEC   stop after SEC seconds (default: until Ctrl-C)\n"
 		"  -n       console only, do not draw on the display\n"
 		"  -v       print raw input events\n"
-		"  -q       suppress per-contact lines (summary only)\n",
+		"  -q       suppress per-contact lines (summary only)\n"
+		"  -r WxH   override raw display coordinate size (e.g. 1080x1920)\n",
 		argv0);
 }
 
@@ -727,7 +807,7 @@ int main(int argc, char **argv)
 	char devpath[64] = "?";
 	char devname[256] = "?";
 	int use_display = 1, quiet = 0, verbose = 0;
-	int timeout = 0, fd = -1, i;
+	int timeout = 0, raw_w = 0, raw_h = 0, fd = -1, i;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	memset(&st, 0, sizeof(st));
@@ -745,6 +825,12 @@ int main(int argc, char **argv)
 			verbose = 1;
 		} else if (!strcmp(argv[i], "-q")) {
 			quiet = 1;
+		} else if (!strcmp(argv[i], "-r") && i + 1 < argc) {
+			if (sscanf(argv[++i], "%dx%d", &raw_w, &raw_h) != 2 ||
+			    raw_w < 2 || raw_h < 2) {
+				usage(argv[0]);
+				return 1;
+			}
 		} else if (!strcmp(argv[i], "-h") ||
 			   !strcmp(argv[i], "--help")) {
 			usage(argv[0]);
@@ -760,6 +846,12 @@ int main(int argc, char **argv)
 	if (fd < 0) {
 		fprintf(stderr, "no touchscreen input device found\n");
 		return 2;
+	}
+	if (raw_w > 0 && raw_h > 0) {
+		st.xmin = 0;
+		st.xmax = raw_w - 1;
+		st.ymin = 0;
+		st.ymax = raw_h - 1;
 	}
 	printf("touch: %s (%s) x=%d..%d y=%d..%d slots=%d\n",
 	       devpath, devname, st.xmin, st.xmax, st.ymin, st.ymax,

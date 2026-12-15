@@ -234,10 +234,14 @@ produce a fix (not verified on this unit yet). The helper needs the armhf
   stock QRD DTS puts a second touch node on QUP3; this board is on QUP5.
   The mainline `edt-ft5x06` driver needs the `focaltech,ft6436` compatible
   (`patches/0001-touch-and-accel-ids.patch`) and probes it as `EP0110M09`.
-  `gkiw-touch` finds the touchscreen evdev node, prints down/move/up events
-  with coordinates and pressure, and draws a grid with live markers/trails
-  on the MDP3 display (`-n` for console-only, `-t N` to stop after N seconds;
-  stop `gkiw-eglgears` first if it owns the display).
+  Raw touch coordinates are 720x1280, matching the panel (not the stock DT's
+  480x854 logical range).  Touches below the display (`y >= 1280`) are the
+  capacitive `MENU`/`HOME`/`BACK` key strip.  `gkiw-touch` finds the
+  touchscreen evdev node, prints down/move/up events with coordinates and
+  pressure, reports button contacts as keys, and draws a grid with live
+  markers/trails plus a bottom key strip on the MDP3 display (`-n` for
+  console-only, `-t N` to stop after N seconds, `-r WxH` to override the raw
+  range; stop `gkiw-eglgears` first if it owns the display).
 * **Accelerometer**: Bosch BMA222E (chip ID `0xf8`) at `0x18` on **BLSP1
   QUP1** (`0x78b5000`, GPIO 6/7), interrupt GPIO 96, L17/L6 rails. The
   `bma180` driver gets a BMA222E entry using the BMA250 register set
