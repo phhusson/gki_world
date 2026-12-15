@@ -19,7 +19,10 @@
 # WIFI_ENV=/path/to/file (default ~/.config/gkiw/wifi.env) if present defines
 # WIFI_SSID and WIFI_PSK; the builder generates
 # /etc/wpa_supplicant/wpa_supplicant.conf with a hashed PSK (mode 0600)
-# directly, not through the local overlay.
+# directly, not through the local overlay.  gkiw-wifi-up starts
+# wpa_supplicant and DHCP at boot when the config is present; the runtime
+# (wpa_supplicant, wpa_cli, libnl, libssl, ...) comes from ARMV7_ROOT
+# (fetch-armv7-root.sh installs it).
 #
 # AC50FHE_FW=/path/to/fw (default ~/tmp/ac50fhe-fw) adds the WCNSS firmware
 # from non-hlos/image/wcnss.* and WCNSS_qcom_wlan_nv.bin to
@@ -151,8 +154,11 @@ cp "$ROOT/global/harness/linux/gkiw-smd-prealloc.sh" "$TMP/root/bin/gkiw-smd-pre
 cp "$ROOT/global/harness/linux/gkiw-mic-on.sh" "$TMP/root/bin/gkiw-mic-on"
 cp "$ROOT/global/harness/linux/pet-wdt.sh" "$TMP/root/bin/pet-wdt"
 cp "$ROOT/global/harness/linux/logcat.sh" "$TMP/root/bin/logcat"
+cp "$ROOT/global/harness/linux/gkiw-wifi-up.sh" "$TMP/root/bin/gkiw-wifi-up"
+cp "$ROOT/global/harness/linux/gkiw-wifi-dhcpc.sh" "$TMP/root/bin/gkiw-wifi-dhcpc"
 chmod +x "$TMP/root/bin/gkiw-modem-up" "$TMP/root/bin/gkiw-modem-scan" \
-	"$TMP/root/bin/gkiw-smd-prealloc" "$TMP/root/bin/gkiw-mic-on" "$TMP/root/bin/pet-wdt" "$TMP/root/bin/logcat"
+	"$TMP/root/bin/gkiw-smd-prealloc" "$TMP/root/bin/gkiw-mic-on" "$TMP/root/bin/pet-wdt" \
+	"$TMP/root/bin/logcat" "$TMP/root/bin/gkiw-wifi-up" "$TMP/root/bin/gkiw-wifi-dhcpc"
 
 if [ -n "${RMTFS:-}" ] && [ -x "$RMTFS" ]; then
 	cp "$RMTFS" "$TMP/root/bin/rmtfs"
@@ -228,6 +234,11 @@ os.chmod(path, 0o600)
 PY
 		echo "initramfs: added WiFi configuration from $WIFI_ENV"
 	)
+	if [ ! -x "$TMP/root/sbin/wpa_supplicant" ] &&
+	   [ ! -x "$TMP/root/usr/sbin/wpa_supplicant" ] &&
+	   [ ! -x "$TMP/root/bin/wpa_supplicant" ]; then
+		echo "initramfs: warning: WiFi config added but wpa_supplicant is not in the rootfs (see fetch-armv7-root.sh / ARMV7_ROOT)" >&2
+	fi
 fi
 
 mkdir -p "$(dirname "$OUT")"

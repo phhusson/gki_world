@@ -56,7 +56,8 @@ rfkill-soft-blocked: in the rfkill sysfs ABI `state=0` means *blocked*, so use
 interface up.
 
 A statically linked `iw` can be added to the initramfs with `IW=/path/to/iw`
-(built against static libnl-3/libnl-genl-3). Verified scan:
+(built against static libnl-3/libnl-genl-3); the Debian `iw` package in
+`ARMV7_ROOT` (fetched by `fetch-armv7-root.sh`) also works. Verified scan:
 
 ```text
 # echo 0 > /sys/class/rfkill/rfkill0/soft
@@ -68,7 +69,23 @@ BSS ...
         SSID: <access point>
 ```
 
-Association itself is not tested yet (no `wpa_supplicant` in the initramfs).
+For WPA2-PSK association, `fetch-armv7-root.sh` also installs
+`wpa_supplicant`, `wpa_cli` and their libraries into `ARMV7_ROOT`. Put the
+credentials outside the repository in `~/.config/gkiw/wifi.env`:
+
+```sh
+WIFI_SSID='...'
+WIFI_PSK='...'
+```
+
+`build-initramfs.sh` reads that file and writes a mode-0600
+`/etc/wpa_supplicant/wpa_supplicant.conf` with a hex SSID and a PBKDF2-hashed
+PSK. At boot `init` runs `gkiw-wifi-up`, which unblocks the rfkill switch,
+starts `wpa_supplicant` on `wlan0`, waits for association and runs DHCP. The
+same mechanism works for any board with a `wlan0` driver once its initramfs
+contains the WiFi runtime and the generated config. Verified on this unit:
+WPA2-PSK association, DHCP lease and HTTP/HTTPS access through the AP.
+
 Bluetooth runs on the same WCNSS; see below.
 
 The WCNSS must **not** auto-boot at probe time on this kernel: doing so hangs

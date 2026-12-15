@@ -1240,6 +1240,17 @@ int main(void)
 		_exit(0);
 	}
 
+	/* Bring up WiFi if the initramfs carries a generated config. */
+	if (!access("/etc/wpa_supplicant/wpa_supplicant.conf", R_OK) &&
+	    !access("/bin/gkiw-wifi-up", X_OK)) {
+		if (fork() == 0) {
+			sleep(2);
+			execl("/bin/busybox", "busybox", "sh",
+			      "/bin/gkiw-wifi-up", NULL);
+			_exit(0);
+		}
+	}
+
 	/* Draw the bars once the VT/fbcon has settled. */
 	if (fork() == 0) {
 		sleep(3);

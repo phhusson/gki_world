@@ -2,8 +2,8 @@
 
 The first-boot evidence path is a USB ACM serial gadget, not ssh:
 
-- no network stack, DHCP or NetworkManager;
 - no sshd, host keys or auth;
+- no NetworkManager; optional WiFi is driven by wpa_supplicant/udhcpc;
 - no root needed on the host beyond opening the USB device;
 - the host can run commands as soon as `/dev/ttyACM0` appears.
 
@@ -62,7 +62,18 @@ ARMV7_ROOT=~/armhf-root BUSYBOX=/path/to/busybox \
 ```
 
 That initramfs also ships `gkiw-modem-up` and `gkiw-modem-scan` (see the
-MSM8909 board README for the QMI/QRTR details).
+MSM8909 board README for the QMI/QRTR details). It also includes
+`wpa_supplicant` and `iw` for WiFi.
+
+Local/secret files can be layered in without touching git:
+
+- `~/.config/gkiw/overlay` (or `LOCAL_OVERLAY=/path`) is copied last over the
+  rootfs.
+- `~/.config/gkiw/wifi.env` (or `WIFI_ENV=/path`) defines `WIFI_SSID` and
+  `WIFI_PSK`. When present, the builder generates
+  `/etc/wpa_supplicant/wpa_supplicant.conf` directly (hex SSID, PBKDF2-hashed
+  PSK, mode 0600) and `gkiw-wifi-up` runs `wpa_supplicant` plus DHCP on
+  `wlan0` at boot.
 
 Pack it with a Linux `Image` and the dev DT as usual (see
 `docs/bringup.md`). The resulting boot image is a development image; the

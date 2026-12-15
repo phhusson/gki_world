@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # Fetch a minimal armhf (Debian bookworm) runtime for the dynamic userspace
-# tools used by the initramfs: qmicli (QMI over QRTR) and rmtfs (modem EFS),
-# plus qrtr-lookup.  Pass the result as ARMV7_ROOT=... to build-initramfs.sh.
+# tools used by the initramfs: qmicli (QMI over QRTR), rmtfs (modem EFS),
+# qrtr-lookup, and wpa_supplicant/iw for WiFi.  Pass the result as
+# ARMV7_ROOT=... to build-initramfs.sh.
 #
 # Usage: fetch-armv7-root.sh [output-dir]   (default ~/armhf-root)
 
@@ -23,10 +24,14 @@ echo "fetch-armv7-root: fetching $SUITE/$ARCH Packages index"
 curl -fsSL "$MIRROR/dists/$SUITE/main/binary-$ARCH/Packages.xz" -o "$TMP/Packages.xz"
 xz -d -c "$TMP/Packages.xz" > "$TMP/Packages"
 
-# qmicli -> libqmi/glib/libmbim, rmtfs -> libqrtr/libudev, plus the loader.
+# qmicli -> libqmi/glib/libmbim, rmtfs -> libqrtr/libudev,
+# wpa_supplicant/iw -> libnl/libssl/libdbus/libpcsclite, plus the loader.
 PKGS="rmtfs libqrtr1 libqmi-glib5 libqmi-utils libglib2.0-0 libqrtr-glib0
       libmbim-glib4 libc6 libgcc-s1 libudev1 libcap2 libpcre2-8-0 libffi8
-      libmount1 libselinux1 libblkid1 libuuid1 zlib1g qrtr-tools"
+      libmount1 libselinux1 libblkid1 libuuid1 zlib1g qrtr-tools
+      wpasupplicant iw libnl-3-200 libnl-genl-3-200 libnl-route-3-200
+      libdbus-1-3 libpcsclite1 libreadline8 libtinfo6 libssl3
+      libsystemd0 libgcrypt20 libgpg-error0 liblzma5 liblz4-1 libzstd1"
 
 echo "fetch-armv7-root: resolving packages"
 python3 - "$TMP/Packages" "$MIRROR" "$DEBS" $PKGS <<'PY'
