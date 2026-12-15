@@ -1573,19 +1573,139 @@ static struct service *open_service(const char *dest, uint32_t remote_id)
 /* Packet dispatch                                                     */
 /* ------------------------------------------------------------------ */
 
+static int read_dt_raw(const char *suffix, char *buf, size_t size)
+{
+	static const char *roots[] = {
+		"/proc/device-tree/",
+		"/sys/firmware/devicetree/base/",
+	};
+	unsigned int i;
+
+	for (i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+		char path[256];
+		int fd, n;
+
+		snprintf(path, sizeof(path), "%s%s", roots[i], suffix);
+		fd = open(path, O_RDONLY);
+		if (fd < 0)
+			continue;
+		n = read(fd, buf, size - 1);
+		close(fd);
+		if (n > 0) {
+			buf[n] = '\0';
+			return n;
+		}
+	}
+	return -1;
+}
+
+/*
+ * ADB CNXN properties cannot contain ';', NUL or newlines.  Board tokens
+ * are restricted to [A-Za-z0-9._-]; the model may keep spaces (adb host
+ * displays them as underscores).
+ */
+static void sanitize_prop(const char *src, char *dst, size_t size,
+			  bool allow_space)
+{
+	size_t out = 0;
+
+	for (; *src && out + 1 < size; src++) {
+		unsigned char c = (unsigned char)*src;
+
+		if (!c)
+			break;
+		if (allow_space) {
+			if (c == ';' || c == '\n' || c == '\r' || c == '\t')
+				c = ' ';
+			if (c < 0x20 || c > 0x7e)
+				c = '_';
+			if (c == ' ' && (out == 0 || dst[out - 1] == ' '))
+				continue;
+		} else if (!isalnum(c) && c != '.' && c != '_' && c != '-') {
+			c = '_';
+		}
+		dst[out++] = (char)c;
+	}
+	while (out > 0 && (allow_space ? dst[out - 1] == ' ' :
+			   dst[out - 1] == '_'))
+		out--;
+	dst[out] = '\0';
+}
+
+static void board_strings(char *product, size_t product_size,
+			  char *device, size_t device_size,
+			  char *model, size_t model_size,
+			  char *manufacturer, size_t manufacturer_size)
+{
+	const char *v;
+	char raw[1024];
+
+	product[0] = device[0] = model[0] = manufacturer[0] = '\0';
+
+	if ((v = getenv("GKIW_ADBD_PRODUCT")) && *v)
+		sanitize_prop(v, product, product_size, false);
+	if ((v = getenv("GKIW_ADBD_DEVICE")) && *v)
+		sanitize_prop(v, device, device_size, false);
+	if ((v = getenv("GKIW_ADBD_MODEL")) && *v)
+		sanitize_prop(v, model, model_size, true);
+	if ((v = getenv("GKIW_ADBD_MANUFACTURER")) && *v)
+		sanitize_prop(v, manufacturer, manufacturer_size, false);
+
+	if (!product[0] || !device[0] || !manufacturer[0]) {
+		if (read_dt_raw("compatible", raw, sizeof(raw)) > 0) {
+			char *comma = strchr(raw, ',');
+			char *board = raw;
+
+			if (comma) {
+				*comma = '\0';
+				board = comma + 1;
+				if (!manufacturer[0])
+					sanitize_prop(raw, manufacturer,
+						      manufacturer_size, false);
+			}
+			if (!product[0])
+				sanitize_prop(board, product, product_size,
+					      false);
+			if (!device[0])
+				sanitize_prop(board, device, device_size,
+					      false);
+		}
+	}
+	if (!model[0] && read_dt_raw("model", raw, sizeof(raw)) > 0)
+		sanitize_prop(raw, model, model_size, true);
+
+	if (!product[0] && device[0])
+		snprintf(product, product_size, "%s", device);
+	if (!device[0] && product[0])
+		snprintf(device, device_size, "%s", product);
+	if (!product[0])
+		snprintf(product, product_size, "gkiw");
+	if (!device[0])
+		snprintf(device, device_size, "gkiw");
+	if (!model[0])
+		snprintf(model, model_size, "gki_world Linux");
+	if (!manufacturer[0])
+		snprintf(manufacturer, manufacturer_size, "gki_world");
+}
+
 static void send_cnx(void)
 {
 	static char banner[1024];
+	char product[128], device[128], model[128], manufacturer[128];
 	const char *serial = getenv("GKIW_ADBD_SERIAL");
 
 	if (serial && !*serial)
 		serial = NULL;
+	board_strings(product, sizeof(product), device, sizeof(device),
+		      model, sizeof(model), manufacturer, sizeof(manufacturer));
 	snprintf(banner, sizeof(banner),
-		     "device::ro.product.name=gkiw;"
-		     "ro.product.model=gki_world Linux;"
-		     "ro.product.device=gkiw;"
+		     "device::ro.product.name=%s;"
+		     "ro.product.model=%s;"
+		     "ro.product.device=%s;"
+		     "ro.product.manufacturer=%s;"
 		     "ro.debuggable=1;"
-		     "features=shell_v2,cmd,logcat;");
+		     "features=shell_v2,cmd,logcat;",
+		     product, model, device, manufacturer);
 	if (serial) {
 		size_t len = strlen(banner);
 

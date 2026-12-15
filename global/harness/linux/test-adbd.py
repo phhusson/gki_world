@@ -129,6 +129,10 @@ def main():
     env["GKIW_ADBD_FDS"] = f"{d0.fileno()},{d1.fileno()},{d2.fileno()}"
     env["GKIW_ADBD_SHELL"] = "/bin/sh"
     env["GKIW_ADBD_SERIAL"] = "test0123"
+    env["GKIW_ADBD_PRODUCT"] = "testboard"
+    env["GKIW_ADBD_DEVICE"] = "testboard"
+    env["GKIW_ADBD_MODEL"] = "Test Board"
+    env["GKIW_ADBD_MANUFACTURER"] = "testvendor"
     proc = subprocess.Popen(
         [binary, str(wfd)],
         pass_fds=[d0.fileno(), d1.fileno(), d2.fileno(), wfd],
@@ -167,6 +171,10 @@ def main():
         banner = pkt[3].rstrip(b"\x00").decode()
         assert banner.startswith("device::"), banner
         assert "shell_v2" in banner and "ro.serialno=test0123" in banner, banner
+        assert "ro.product.name=testboard" in banner, banner
+        assert "ro.product.device=testboard" in banner, banner
+        assert "ro.product.model=Test Board" in banner, banner
+        assert "ro.product.manufacturer=testvendor" in banner, banner
         print("ok CNXN:", banner[:60], "...")
 
         # exec:
