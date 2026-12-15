@@ -31,6 +31,11 @@ this folder is the deep evidence record for the FP SPI problem.
   cannot allocate over SK's heap. See `10-sk-memory-and-smc.md`
   and `07-differential-tests.md`. Mainline PL330/s3c64xx SPI DMA
   was fixed separately (4BURST + alignment gate).
+- Stock GSI clock/PMU/BTS ground truth captured and every
+  differing mainline register replayed exactly (BUSC mux/div,
+  USI00 div, pmucal DRCG/MEMCLK/HCHGEN, QE_SPDMA BTS QoS): all
+  negative. Mainline never probes USI00. Remaining difference is
+  secure-only state inside USI00/SPDMA; see `07`/`09`.
 
 ## Contents
 

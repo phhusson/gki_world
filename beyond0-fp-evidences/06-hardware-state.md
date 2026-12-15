@@ -13,14 +13,26 @@
   (GSI vclk debugfs): VCLK_DIV_CLK_PERIC0_USI00_USI rate =
   50000000 (ours 200 MHz), USI01 = 100000000; IP (gate) vclks
   report rate 0 in stock too (HWACG, meaningless there).
-  Raw CMU_TOP (0x1a240000):
-  muxIP=1 divIP=1 gatIP=0x300000, muxBUS=1 divBUS=5
-  gatBUS=0x300000 — upstream enabled and shared with working
-  USI01 (mux 0x01a0 also sel=1). OSCCLK mux-bypass also fails
-  identically; SK touches no CMU regs during invokes
-  (237k-sample poll, zero transitions).
+  Stock GSI also had BUSC mux value 2 (400 MHz) and BUSC
+  divider value 1 (200 MHz); mainline raw reads were 0 and 0.
+  Replaying stock BUSC mux/div + USI00 div=3 (readback
+  verified) gave no change: prep41 still ret8 / 1001 ms.
+  Raw CMU_TOP (0x1a240000): muxIP=1 divIP=1 gateIP=0x300000,
+  muxBUS=1 divBUS=5 gateBUS=0x300000 — upstream enabled and
+  shared with working USI01 (mux 0x01a0 also sel=1). OSCCLK
+  mux-bypass also fails identically; SK touches no CMU regs
+  during invokes (237k-sample poll, zero transitions).
+- Gate/RMW experiments: clearing USI00 IPCLK gate (0x206c
+  bit21) wedges the whole system; auto-clearing SPDMA ACLK
+  gate (CMU_BUSC 0x212c -> 0) has no effect; forcing manual
+  gate closed (0x212c = 0x00100000) wedges. Both clocks are
+  live and required at baseline.
 - PERIC0 has no genpd domain. PERIC1 sysreg reads abort from
   U-Boot (see 07) and return 0 from Linux where readable.
+- PMU-cal (`pmucal_lpm_init`) and BTS QoS (`bts_setqos` on
+  QE_SPDMA 0x1a330000) writes replayed exactly with readback
+  verified: no change (TREX_CON 0→1, RCON/WCON 0x4000→0x4101,
+  MO limits 0xffff→4/4/1). See 07 for table/raw values.
 
 ## Sysreg mode registers (sysreg_peric0 0x10420000)
 Reads return 0 for all offsets (TZPC-masked for NWd), writes

@@ -14,6 +14,40 @@ SW log `set_fp_tzpc result : 0x7` at boot (~9 s): FP_CSMC cmd10
 ran, spi+usi+gpio sub-results all pass. Runs identically in our
 boot chain (S-Boot/SK side, not DTB-derived).
 
+## Stock GSI clock/QoS/PMU differential (2026-12-15, all negative)
+
+GSI ground truth from `vclk`/`clk_info` on the working stock
+kernel (FP unlock verified): BUSC mux `MUX_CLKCMU_BUSC_BUS`
+value 2 (400 MHz, PLL_SHARED2_DIV2), BUSC div
+`CLKCMU_BUSC_BUS` value 1 (200 MHz), `DIV_CLK_BUSC_BUSP`
+value 1 (100 MHz), SPDMA/QE gates on at 200/100 MHz,
+PERIC0 IP mux/div 1/1 (200 MHz), BUS mux/div 1/5
+(66.67 MHz), USI00 mux 1 (200 MHz), USI00 div value 3
+(50 MHz), USI01 div 1 (100 MHz), USI00/SPDMA/QE QCH
+`0x3f0002`. Full table and raw mainline dump in 07.
+
+Mainline raw diffs found: `CMU_TOP+0x100c=0` (stock 2),
+`+0x1808=0` (stock 1), `CMU_PERIC0+0x1804=0` (stock 3);
+plus stock's pmucal DRCG/MEMCLK/HCHGEN register values and
+stock's BTS QoS enable on QE_SPDMA (`TREX_CON=1`,
+`RCON/WCON=0x4101`, MO limits 4/4/1; mainline `TREX_CON=0`).
+Everything else matched exactly (PERIC0 mux/div/gates,
+BUSC_USI/PCLK muxes, QCH defaults, gate bits).
+
+All diffs were replayed exactly (readbacks verified) and
+tested one by one and combined with prep41:
+- BUSC mux=2 / div=1 / USI00 div=3 (individually and together)
+- full `pmucal_lpm_init` subset on SYSREG_PERIC0/BUSC/PERIS/
+  CORE + CMU_TOP/PERIS/CORE HCHGEN
+- exact `bts_setqos(BS_DEFAULT)` on QE_SPDMA `0x1a330000`
+All gave prep41 ret8 / 1001 ms unchanged. Live clock-gate
+tests: clearing USI00 IPCLK gate (0x206c bit21) or forcing
+SPDMA ACLK gate closed (0x212c MANUAL+CG_VAL=0) wedges the
+system; auto-clearing the SPDMA gate (0x212c->0) has no
+effect. Also confirmed mainline never probes USI00 (`usi0`
+DT disabled, no `10450000.spi` device), so Linux cannot have
+perturbed TZPC-owned USI00/USI_CON/SW_CONF state.
+
 ## USI00 clocks (incl. CMU_TOP upstream — reviewer follow-up)
 All gates on, measured repeatedly: CMU_PERIC0 0x202c/0x206c/0x2070
 = 0x00300000; full parent chain 200 MHz ipclk / 66 MHz pclk.

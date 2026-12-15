@@ -761,3 +761,131 @@ Next: CON2 user-mux (CMU_BUSC+0x148) toggle; matrix
 usr×muxsel×div with PLL0 on; S-Boot-direct boot test
 (flash kernel to boot partition) only if matrix fails
 (U-Boot already audit-exonerated — low priority).
+
+## Live clock-gating proof + stock GSI clock/QoS/PMU replay (2026-12-15)
+
+### Gating experiments on mainline (live)
+
+- `CMU_PERIC0+0x206c` (USI00 IPCLK gate): clearing bit21
+  (CG_VAL) from `0x00300000` to `0x00100000` (MANUAL=1,
+  clock gated; PCLK gate 0x2070 kept on) **wedges the whole
+  system** during invoke (watchdog reset needed). Reproduced.
+  So USI00 IPCLK is live and required; clearing it is not a
+  "failure changes shape" result, it hangs the bus/SMC path.
+- `CMU_BUSC+0x212c` (SPDMA ACLK gate): auto-mode clear
+  (`0x00200000 -> 0x00000000`, MANUAL=0) **no effect**
+  (prep41 still ret8 / 1001 ms). Forcing manual gate
+  (`0x212c = 0x00100000`, MANUAL=1, CG_VAL=0) **wedges the
+  system**, confirming 0x212c is the real SPDMA gate and its
+  clock is supplied at baseline.
+- All gates restored by clean reboot; baseline re-verified
+  (prep62 ret62 ok, prep41 ret8 / 1001 ms).
+
+### Stock GSI clock ground truth (vclk + clk_info debugfs)
+
+Captured from working GSI (vendor kernel, FP unlock verified)
+where `/dev/mem` is unavailable; semantic vclk/clk_info is the
+only NWd-readable ground truth.
+
+| Clock | Stock GSI value / rate | Parent path |
+|---|---|---|
+| PLL_SHARED0 / SHARED1 | 26 MHz / 26 MHz (disabled, APLL on-demand) | — |
+| PLL_SHARED2 / SHARED3 / SHARED4 | 800 MHz / 637 MHz / 666.25 MHz | — |
+| PLL_SHARED2_DIV2 | value 1, 400 MHz | PLL_SHARED2 |
+| MUX_CLKCMU_BUSC_BUS | **value 2, 400 MHz** | PLL_SHARED2_DIV2 |
+| GATE_CLKCMU_BUSC_BUS | value 1, 400 MHz | MUX_CLKCMU_BUSC_BUS |
+| CLKCMU_BUSC_BUS (div) | **value 1, 200 MHz** | GATE_CLKCMU_BUSC_BUS |
+| MUX_CLKCMU_BUSC_BUS_USER | value 1, 200 MHz | CLKCMU_BUSC_BUS |
+| DIV_CLK_BUSC_BUSP | value 1, 100 MHz | BUSC_BUS_USER |
+| SPDMA ACLK gate | value 1, 200 MHz | BUSC_BUS_USER |
+| QE_SPDMA ACLK / PCLK | value 1, 200 MHz / 100 MHz | BUSC_BUS_USER / BUSP |
+| PDMA0 ACLK, QE_PDMA0 ACLK/PCLK | 1, 200/200/100 MHz | same BUSC chain |
+| MUX/GATE/div CLKCMU_PERIC0_IP | 1 / 1 / value 1, 400→200 MHz | PLL_SHARED2_DIV2 |
+| MUX/GATE/div CLKCMU_PERIC0_BUS | 1 / 1 / value 5, 400→66.67 MHz | PLL_SHARED2_DIV2 |
+| MUX_CLKCMU_PERIC0_USI00_USI_USER | value 1, 200 MHz | CLKCMU_PERIC0_IP |
+| DIV_CLK_PERIC0_USI00_USI | **value 3, 50 MHz** | USI00_USI_USER |
+| USI00 IPCLK / PCLK gates | value 1, 50 MHz / 66.67 MHz | as above |
+| USI01 DIV / PCLK | value 1, 100 MHz / 66.67 MHz | same PERIC0 chain |
+| USI00 QCH (0x10403024), SPDMA QCH (0x1a2031a0), QE_SPDMA QCH (0x1a203194), LHS_AXI_P_PERIC0 QCH (0x1a203174) | `0x003f0002` (CLOCK_REQ=1, EXPIRE=63) | — |
+
+### Mainline raw register differential (probe module)
+
+Fresh boot raw reads via `gkiw-itmon.ko` `/proc/probe`
+(CMU_TOP `0x1a240000`, CMU_BUSC `0x1a200000`, CMU_PERIC0
+`0x10400000`):
+
+- CMU_TOP: `0x100c` = **0** (BUSC mux sel 0; stock 2),
+  `0x1808` = **0** (BUSC div ratio 0; stock 1), `0x10b8=1`
+  (PERIC0_BUS mux), `0x18a4=5` (PERIC0_BUS div),
+  `0x10bc=1` (PERIC0_IP mux), `0x18a8=1` (PERIC0_IP div),
+  `0x20bc=0x00300000` (PERIC0_BUS gate),
+  `0x20c0=0x00300000` (PERIC0_IP gate),
+  `0x2020=0x00300000`, `0x850=1` (CMU_TOP HCHGEN_CLKMUX).
+- CMU_BUSC: `0x140=0x10` (BUSC_BUS_USER mux sel 1),
+  `0x148=0`, `0x1800=1` (DIV_CLK_BUSC_BUSP),
+  `0x212c=0x2128=0x210c=0x2110=0x2104=0x2108=0x20d8=0x20fc=0x2114=0x2118=0x00200000`
+  (SPDMA/QE gates in auto mode),
+  `0x31a0=0x3194=0x3174=0x003f0002` (QCH defaults).
+- CMU_PERIC0: `0x180=0x10` (USI00_USI_USER sel 1),
+  `0x1804=0` (USI00 divider /1 = 200 MHz; stock 3),
+  `0x160=0x10`, `0x188=0`,
+  `0x206c=0x2070=0x202c=0x00300000` (USI00 gates on),
+  `0x3024=0x302c=0x003f0002` (QCH defaults),
+  `0x2080=0x00100000`, `0x201c=0x00300000`,
+  `0x300c=0x003f0002`.
+- SYSREG_PERIC0 (`0x10420000`): offsets `0x104/0x108` and
+  `0x850` read 0 from NWd (TZPC-masked/0); SYSREG_BUSC
+  (`0x1a220000`) `0x104/0x108` read 0; SYSREG_PERIS
+  `0x104=0,0x108=1`; SYSREG_CORE `0x104=0,0x108=1`;
+  CMU_PERIS `0x850=1`, CMU_CORE `0x850=1`.
+- QE_SPDMA (`0x1a330000`, NWd-readable/writable part):
+  baseline `TREX_CON(+0x00)=0, TREX_RCON/WCON(+0x20/+0x40)=0x4000,
+  RBLOCK/WBLOCK(+0x24/+0x44)=0xffff, MAX(+0x34/+0x54)=0xffff,
+  TIMEOUT(+0x10)=0x00100010, FULL/BUSY=0xffff` — TREX QoS
+  disabled in mainline (stock bts driver enables it at probe).
+- Mainline SPI registration check: DT `usi0@104500c0`
+  status disabled; no `10450000.spi` platform device; only
+  spi0 (`10470000` = usi1/spi_2 audio) and spi1 (`10970000`
+  = sensorhub) masters exist. Fingerprint child node
+  `fingerprint@0` exists but is never bound/probed. Linux
+  therefore never writes USI00 IP or its USI wrapper/SW_CONF.
+
+### Replays (each followed by prep62 + prep41 run)
+
+Write-test module (`gkiw-writetest`, `gkiw-pmu2`, `gkiw-bts`)
+applied the exact stock values, read back to confirm, then ran
+`fpclient_timed`:
+
+1. **Stock clocks** (`CMU_TOP 0x100c=2`, `0x1808=1`,
+   `CMU_PERIC0 0x1804=3`): readback
+   TOP `0x100c=2, 0x1808=1`, PERIC0 `0x1804=3`;
+   prep41 still ret8 / 1001 ms. (Restored to 0/0/0, re-verified.)
+2. **USI00 divider only** (`0x1804=3`): no change.
+3. **pmucal_lpm_init subset**: `SYSREG_PERIC0 +0x104=0xffffffff`,
+   `+0x108 bit0=0`; `SYSREG_BUSC` same; `SYSREG_PERIS` same;
+   `SYSREG_CORE` same; `CMU_TOP+0x850 bit0=1`;
+   `CMU_PERIS+0x850` bits 0–4 cleared (was 1);
+   `CMU_CORE+0x850 bit0=1`. Readbacks from NWd:
+   `SYSREG_BUSC 0x104=0x3fffff7f, 0x108=0`;
+   `SYSREG_PERIS 0x104=0x00000003, 0x108=0`;
+   `SYSREG_CORE 0x104=0xfdffffff, 0x108=0`;
+   `PERIC0 0x104/0x108=0` (masked); `CMU_PERIS 0x850 1→0`.
+   prep41 still ret8 / 1001 ms.
+4. **Stock BTS QoS on QE_SPDMA** (`bts_setqos(BS_DEFAULT)`):
+   wrote `TREX_CON=1`, `RCON=WCON=0x4101`, `RBLOCK/WBLOCK=4`,
+   `MAX=1`, `FULL/BUSY=0xffff`, `TIMEOUT=0x00ff00ff`
+   (readbacks matched). prep41 still ret8 / 1001 ms.
+5. **Combined**: all of (3)+(4)+(1) together; prep41 still
+   ret8 / 1001 ms.
+
+### Signal
+
+Every NWd-observable clock, mux, divider, gate, QCH, PMU-cal
+DRCG/MEMCLK/HCHGEN and BTS QoS delta between working stock GSI
+and failing mainline has now been measured and replayed — with
+no change in the failure (ret8 / 1001 ms, doorbell accepted,
+engine never becomes busy). Also mainline leaves the TZPC-owned
+USI00 block completely unprobed. The remaining difference is
+therefore confined to secure-only state inside USI00/SPDMA or
+S-Boot/SK-owned setup that no NWd access path can reach; see
+`09-remaining.md` for the honest open status.

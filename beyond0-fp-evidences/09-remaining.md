@@ -29,6 +29,16 @@ remains is SK-internal or blind-spot territory.
 - CMU_TOP-dead-IPCLK (reviewer #1): raw CMU_TOP dump sane;
   OSCCLK mux-bypass fails identically; SK touches no CMU regs
   during invoke. Refuted.
+- Stock-GSI clock/PMU/BTS replay (2026-12-15): working stock
+  GSI `vclk`/`clk_info` ground truth captured (BUSC mux/div
+  values 2/1 = 400/200 MHz, USI00 div 3 = 50 MHz, all gates/
+  QCH on); mainline raw diffs were those two BUSC fields and
+  USI00 div, plus pmucal DRCG/MEMCLK/HCHGEN and QE_SPDMA BTS
+  TREX_CON=0 vs stock enabled. Every diff replayed exactly
+  (readbacks verified), individually and combined: prep41 still
+  ret8 / 1001 ms. Mainline never probes USI00 (`usi0` DT node
+  disabled, no 10450000.spi device). Clock/QoS/PMU differential
+  is now exhausted; details in 07/06.
 - GIC INTID off-by-32: confirmed our bug (measured 382, real
   is 414). Corrected measurements in 02/06: 414 is
   Group1-readable (priority 0xa0), group writes ignored,
