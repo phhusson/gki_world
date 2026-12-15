@@ -1204,10 +1204,13 @@ Two heartbeat transports:
 * adbd images: the host stamps `/gkiw-heartbeat` every second:
 
   ```sh
-  while true; do adb -s <serial> exec-out pet-wdt; sleep 1; done
+  while true; do adb -s <serial-or-ip:port> exec-out pet-wdt; sleep 1; done
   ```
 
-  (`pet-wdt` in the ramdisk; adbd also stamps on any incoming packet.)
+  (`pet-wdt` in the ramdisk; this also works over the wireless adbd TCP
+  listener.)  An explicit `/etc/gkiw/field-heartbeat` local-overlay marker lets
+  `init` also accept `/gkiw-field-heartbeat` from an on-device field app such
+  as `gkiw-gnss-screen`.
 
 The image uses a 120 s hardware timeout (`GKIW_WDT_TIMEOUT` in
 `global/harness/linux/init.c`, 5 s heartbeat window, 10 s stale →

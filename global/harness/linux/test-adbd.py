@@ -364,6 +364,79 @@ def main():
             raise AssertionError(f"unknown service not refused: {e}")
         print("ok unknown service refused with CLSE")
 
+        # ---- TCP transport mode ----
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        tcp_port = probe.getsockname()[1]
+        probe.close()
+
+        tcp_env = dict(env)
+        tcp_env["GKIW_ADBD_TCP_CONTROL"] = os.path.join(tmp, "tcp.port")
+        tcp_proc = subprocess.Popen(
+            [binary, "--tcp", str(tcp_port)],
+            env=tcp_env, cwd=tmp,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            deadline = time.time() + 5
+            tsock = None
+            while time.time() < deadline:
+                try:
+                    tsock = socket.create_connection(
+                        ("127.0.0.1", tcp_port), timeout=1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            assert tsock is not None, "TCP daemon did not listen"
+            treader = PacketReader(tsock, send_sock=tsock)
+            send_packet(tsock, PC_CNXN, 0x01000000, 1048576,
+                        b"host::features=shell_v2,cmd\x00")
+            pkt, _ = treader.read_until(PC_CNXN)
+            assert pkt[3].startswith(b"device::"), pkt
+            local = open_stream(treader, tsock,
+                                "exec:echo hello-tcp", 40)
+            out = recv_stream(treader, tsock, local, 40)
+            assert out == b"hello-tcp\n", out
+            print("ok TCP CNXN + exec")
+
+            # tcpip: service writes the control file and prints status
+            local = open_stream(treader, tsock, f"tcpip:{tcp_port}", 41)
+            out = recv_stream(treader, tsock, local, 41)
+            assert b"restarting in TCP mode port" in out, out
+            ctl = os.path.join(tmp, "tcp.port")
+            with open(ctl) as f:
+                assert f.read().strip() == str(tcp_port)
+            print("ok TCP tcpip service:", out.strip().decode())
+
+            # client disconnect + reconnect
+            tsock.close()
+            time.sleep(0.3)
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                try:
+                    tsock = socket.create_connection(
+                        ("127.0.0.1", tcp_port), timeout=1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            assert tsock is not None, "TCP reconnect failed"
+            treader = PacketReader(tsock, send_sock=tsock)
+            send_packet(tsock, PC_CNXN, 0x01000000, 1048576,
+                        b"host::features=shell_v2,cmd\x00")
+            pkt, _ = treader.read_until(PC_CNXN)
+            local = open_stream(treader, tsock,
+                                "exec:echo reconnect-tcp", 42)
+            out = recv_stream(treader, tsock, local, 42)
+            assert out == b"reconnect-tcp\n", out
+            tsock.close()
+            print("ok TCP reconnect")
+        finally:
+            tcp_proc.terminate()
+            try:
+                tcp_proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                tcp_proc.kill()
+                tcp_proc.communicate()
+
         print("ALL TESTS PASSED")
         return 0
     finally:

@@ -228,6 +228,20 @@ Adding `/etc/gkiw/gnss-auto` to the local overlay starts it automatically from
 the phone can be unplugged for an outdoor test. If the app exits or hangs, the
 normal host-loss watchdog reset takes over.
 
+## Wireless adb
+
+`gkiw-adbd` supports a TCP listener (`gkiw-adbd --tcp`) in a separate process
+from the USB FunctionFS adbd, so unplugging USB does not disturb a wireless
+session. `boot.sh` supervises the TCP process. It stays idle unless:
+
+* `adb -s <usb-serial> tcpip 5555` is run over USB (writes the requested port
+  to `/run/adbd-tcp.port`, then `adb connect <phone-ip>:5555` works), or
+* the local overlay marker `/etc/gkiw/adb-tcp` exists; its contents select the
+  boot port (empty defaults to 5555).
+
+`adb usb` disables the TCP listener. This is an unauthenticated root shell;
+only run it on a trusted network.
+
 ## Storage and input
 
 * **eMMC**: `&sdhc_1` (8-bit, HS200) on the PM8909 L5/L8 rails. The stock

@@ -11,8 +11,17 @@
  * host heartbeat in init.c remain the recovery path; if this daemon
  * dies, only adb stops working.
  *
- * Services: shell (v1 raw/pty and v2), exec: (raw), sync: (v1).
+ * Services: shell (v1 raw/pty and v2), exec: (raw), sync: (v1),
+ * tcpip: (enable a TCP listener for wireless adb).
  * Unknown services are refused with CLSE.
+ *
+ * Besides the FunctionFS transport, the same packet/service engine
+ * can run as a TCP listener (`gkiw-adbd --tcp [port]`).  It listens on
+ * the port from /run/adbd-tcp.port (written by the `tcpip:` service),
+ * else from the local opt-in marker /etc/gkiw/adb-tcp (default 5555
+ * when the marker is empty), else stays idle.  The TCP transport is a
+ * separate process from the USB FunctionFS instance so unplugging USB
+ * (FFS_DISABLE) never disturbs an active wireless session.
  *
  * For host-side testing without a gadget, set GKIW_ADBD_FDS="a,b,c"
  * to pass already-open ep0/ep1/ep2 fds (e.g. socketpairs) and
@@ -40,6 +49,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -53,6 +65,9 @@
 #define SYNC_MAXPATH 8192
 
 #define FFS_DIR_DEFAULT "/dev/usb-ffs/adb"
+#define TCP_CONTROL_PATH "/run/adbd-tcp.port"
+#define TCP_MARKER_PATH "/etc/gkiw/adb-tcp"
+#define TCP_DEFAULT_PORT 5555
 
 /* ADB packet commands, as little-endian fourccs on the wire. */
 #define PKT_CNXN 0x4e584e43u /* 'CNXN' */
@@ -200,10 +215,18 @@ static int ep0_fd = -1, ep_out_fd = -1, ep_in_fd = -1;
 static int ep_pipe[2] = { -1, -1 };
 static bool ext_fds;	/* ep fds provided by the caller (tests) */
 static bool ep_broken;	/* a write to ep_in or read of ep_out failed */
-static bool enabled;	/* FUNCTIONFS_ENABLE seen */
+static bool enabled;	/* FUNCTIONFS_ENABLE seen / TCP client active */
 static bool got_cnx;
 static uint32_t peer_max_payload = 4096;
 static uint32_t next_local_id = 1;
+
+/* TCP transport mode (`gkiw-adbd --tcp`). */
+static bool tcp_mode;
+static int tcp_listen_fd = -1;
+static int tcp_client_fd = -1;
+static int tcp_arg_port;
+static int tcp_bound_port;
+static time_t tcp_retry_at;
 
 static char ep_out_path[256], ep_in_path[256], ep0_path[256];
 
@@ -679,6 +702,193 @@ static int send_packet(uint32_t cmd, uint32_t arg0, uint32_t arg1,
 }
 
 /* ------------------------------------------------------------------ */
+/* TCP listener                                                        */
+/* ------------------------------------------------------------------ */
+
+static void transport_reset(bool link_down);
+
+static int tcp_read_port_file(const char *path, int empty_default)
+{
+	char buf[32];
+	char *end;
+	ssize_t n;
+	long v;
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0)
+		return -1;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n < 0)
+		return -2;
+	buf[n] = '\0';
+	{
+		char *p = buf;
+
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+			p++;
+		if (!*p)
+			return empty_default;
+		errno = 0;
+		v = strtol(p, &end, 10);
+		if (errno || end == p || v < 0 || v > 65535)
+			return -2;
+	}
+	return (int)v;
+}
+
+static const char *tcp_control_path(void)
+{
+	const char *p = getenv("GKIW_ADBD_TCP_CONTROL");
+
+	return (p && *p) ? p : TCP_CONTROL_PATH;
+}
+
+static int tcp_desired_port(void)
+{
+	int p;
+
+	/* A tcpip:<port> (or usb:) request overrides the boot marker. */
+	p = tcp_read_port_file(tcp_control_path(), -2);
+	if (p >= 0)
+		return p;
+	if (tcp_arg_port > 0)
+		return tcp_arg_port;
+	p = tcp_read_port_file(TCP_MARKER_PATH, TCP_DEFAULT_PORT);
+	if (p >= 0)
+		return p;
+	return 0;
+}
+
+static void tcp_write_control_port(int port)
+{
+	char buf[32];
+	char tmp[128];
+	const char *path = tcp_control_path();
+	int n, fd;
+
+	if (port < 0)
+		return;
+	mkdir("/run", 0755);
+	snprintf(tmp, sizeof(tmp), "%s.%d.tmp", path, (int)getpid());
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0) {
+		logmsg("tcp: cannot write %s: %s\n", tmp, strerror(errno));
+		return;
+	}
+	n = snprintf(buf, sizeof(buf), "%d\n", port);
+	if (write(fd, buf, n) != n)
+		logmsg("tcp: write %s failed: %s\n", tmp, strerror(errno));
+	close(fd);
+	if (rename(tmp, path))
+		logmsg("tcp: rename %s: %s\n", path, strerror(errno));
+}
+
+static int tcp_open_listener(int port)
+{
+	struct sockaddr_in sa;
+	int fd, one = 1;
+
+	fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0) {
+		logmsg("tcp: socket: %s\n", strerror(errno));
+		return -1;
+	}
+	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_addr.s_addr = htonl(INADDR_ANY);
+	sa.sin_port = htons((uint16_t)port);
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		logmsg("tcp: bind port %d: %s\n", port, strerror(errno));
+		close(fd);
+		return -1;
+	}
+	if (listen(fd, 4) < 0) {
+		logmsg("tcp: listen: %s\n", strerror(errno));
+		close(fd);
+		return -1;
+	}
+	set_nonblock(fd, true);
+	logmsg("tcp: listening on port %d\n", port);
+	return fd;
+}
+
+static void tcp_update_listener(void)
+{
+	static time_t last_check;
+	time_t now = time(NULL);
+	int want, nfd;
+
+	if (now == last_check)
+		return;
+	last_check = now;
+	want = tcp_desired_port();
+	if (want == tcp_bound_port)
+		return;
+	if (now < tcp_retry_at)
+		return;
+	if (want <= 0) {
+		if (tcp_client_fd >= 0)
+			transport_reset(false);
+		if (tcp_listen_fd >= 0)
+			close(tcp_listen_fd);
+		tcp_listen_fd = -1;
+		tcp_bound_port = 0;
+		logmsg("tcp: listener disabled\n");
+		return;
+	}
+	/* Bind the new port before dropping the old listener. */
+	nfd = tcp_open_listener(want);
+	if (nfd < 0) {
+		tcp_retry_at = now + 5;
+		return;
+	}
+	if (tcp_listen_fd >= 0)
+		close(tcp_listen_fd);
+	tcp_listen_fd = nfd;
+	tcp_bound_port = want;
+}
+
+static void tcp_accept_clients(void)
+{
+	for (;;) {
+		struct sockaddr_in peer;
+		socklen_t plen = sizeof(peer);
+		int fd = accept4(tcp_listen_fd, (struct sockaddr *)&peer,
+				 &plen, SOCK_NONBLOCK | SOCK_CLOEXEC);
+
+		if (fd < 0) {
+			if (errno == EINTR)
+				continue;
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				break;
+			logmsg("tcp: accept: %s\n", strerror(errno));
+			break;
+		}
+		if (tcp_client_fd >= 0) {
+			logmsg("tcp: rejecting extra client\n");
+			close(fd);
+			continue;
+		}
+		transport_reset(false);
+		tcp_client_fd = fd;
+		ep_out_fd = ep_in_fd = fd;
+		{
+			int one = 1;
+
+			setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one,
+				   sizeof(one));
+		}
+		enabled = true;
+		ep_enabled_at = time(NULL);
+		ep_last_rx = ep_enabled_at;
+		logmsg("tcp: client connected from %s:%u\n",
+		       inet_ntoa(peer.sin_addr), (unsigned)ntohs(peer.sin_port));
+	}
+}
+
+/* ------------------------------------------------------------------ */
 /* Services                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -849,6 +1059,15 @@ static void transport_reset(bool link_down)
 	rx_have = 0;
 	rx_got_header = false;
 	peer_max_payload = 4096;
+	if (tcp_mode) {
+		if (tcp_client_fd >= 0)
+			close(tcp_client_fd);
+		tcp_client_fd = -1;
+		ep_out_fd = ep_in_fd = -1;
+		enabled = false;
+		ep_broken = false;
+		return;
+	}
 	if (!ext_fds) {
 		pthread_mutex_lock(&ep_fd_lock);
 		if (ep_in_fd >= 0)
@@ -1472,6 +1691,43 @@ static struct service *open_service(const char *dest, uint32_t remote_id)
 		return NULL;
 	svc->remote_id = remote_id;
 
+	if (!strncmp(dest, "tcpip:", 6)) {
+		char *end = NULL;
+		char cmd[128];
+		long port = strtol(dest + 6, &end, 10);
+
+		if (dest[6] && end && !*end && port >= 1 && port <= 65535) {
+			tcp_write_control_port((int)port);
+			snprintf(cmd, sizeof(cmd),
+				 "echo 'restarting in TCP mode port: %ld'",
+				 port);
+			svc->kind = SVC_EXEC;
+			if (spawn_child(svc, false, false, false, cmd, NULL)) {
+				logmsg("tcpip spawn failed: %s\n",
+				       strerror(errno));
+				destroy_service(svc);
+				return NULL;
+			}
+			logmsg("open tcpip: %ld\n", port);
+			return svc;
+		}
+		destroy_service(svc);
+		return NULL;
+	}
+	if (!strcmp(dest, "usb:") || !strcmp(dest, "usb")) {
+		tcp_write_control_port(0);
+		svc->kind = SVC_EXEC;
+		if (spawn_child(svc, false, false, false,
+				"echo 'restarting in USB mode'", NULL)) {
+			logmsg("usb service spawn failed: %s\n",
+			       strerror(errno));
+			destroy_service(svc);
+			return NULL;
+		}
+		logmsg("open usb service\n");
+		return svc;
+	}
+
 	if (!strcmp(dest, "sync:")) {
 		svc->kind = SVC_SYNC;
 		svc->sync_state = SYNC_REQ;
@@ -1910,8 +2166,13 @@ int main(int argc, char **argv)
 	int ready_fd = -1;
 	int i;
 
-	if (argc > 1)
+	if (argc > 1 && !strcmp(argv[1], "--tcp")) {
+		tcp_mode = true;
+		if (argc > 2)
+			tcp_arg_port = atoi(argv[2]);
+	} else if (argc > 1) {
 		ready_fd = atoi(argv[1]);
+	}
 
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGHUP, SIG_IGN);
@@ -1949,76 +2210,94 @@ int main(int argc, char **argv)
 		services[i].pid = -1;
 	}
 
-	if (!ffs_dir || !*ffs_dir)
-		ffs_dir = FFS_DIR_DEFAULT;
-	snprintf(ep0_path, sizeof(ep0_path), "%s/ep0", ffs_dir);
-	snprintf(ep_out_path, sizeof(ep_out_path), "%s/ep1", ffs_dir);
-	snprintf(ep_in_path, sizeof(ep_in_path), "%s/ep2", ffs_dir);
-
-	if (ext && *ext) {
-		int a, b, c;
-
-		if (sscanf(ext, "%d,%d,%d", &a, &b, &c) != 3) {
-			logmsg("bad GKIW_ADBD_FDS: %s\n", ext);
-			return 1;
-		}
+	if (tcp_mode) {
+		/* No FunctionFS here: this process only owns the TCP
+		 * listener so unplugging USB cannot tear down a live
+		 * wireless session. */
 		ext_fds = true;
-		ep0_fd = a;
-		ep_out_fd = b;
-		ep_in_fd = c;
+		enabled = false;
+		ep0_fd = ep_out_fd = ep_in_fd = -1;
+		tcp_update_listener();
+		logmsg("ready tcp (serial=%s)\n",
+		       getenv("GKIW_ADBD_SERIAL") ?
+		       getenv("GKIW_ADBD_SERIAL") : "?");
 	} else {
-		ep0_fd = open(ep0_path, O_RDWR);
-		if (ep0_fd < 0) {
-			logmsg("open %s: %s\n", ep0_path, strerror(errno));
+		if (!ffs_dir || !*ffs_dir)
+			ffs_dir = FFS_DIR_DEFAULT;
+		snprintf(ep0_path, sizeof(ep0_path), "%s/ep0", ffs_dir);
+		snprintf(ep_out_path, sizeof(ep_out_path), "%s/ep1", ffs_dir);
+		snprintf(ep_in_path, sizeof(ep_in_path), "%s/ep2", ffs_dir);
+
+		if (ext && *ext) {
+			int a, b, c;
+
+			if (sscanf(ext, "%d,%d,%d", &a, &b, &c) != 3) {
+				logmsg("bad GKIW_ADBD_FDS: %s\n", ext);
+				return 1;
+			}
+			ext_fds = true;
+			ep0_fd = a;
+			ep_out_fd = b;
+			ep_in_fd = c;
+		} else {
+			ep0_fd = open(ep0_path, O_RDWR);
+			if (ep0_fd < 0) {
+				logmsg("open %s: %s\n", ep0_path,
+				       strerror(errno));
+				return 1;
+			}
+		}
+
+		if (write_descriptors()) {
+			logmsg("cannot initialise functionfs, exiting\n");
 			return 1;
 		}
-	}
+		set_nonblock(ep0_fd, true);
+		if (ext_fds) {
+			set_nonblock(ep_out_fd, true);
+			set_nonblock(ep_in_fd, true);
+		} else {
+			/* Pre-open endpoints while FFS_ACTIVE; the host's
+			 * SET_INTERFACE completes against these. */
+			ensure_eps_open();
+			if (pipe2(ep_pipe, O_NONBLOCK) == 0) {
+				pthread_t tid;
 
-	if (write_descriptors()) {
-		logmsg("cannot initialise functionfs, exiting\n");
-		return 1;
-	}
-	set_nonblock(ep0_fd, true);
-	if (ext_fds) {
-		set_nonblock(ep_out_fd, true);
-		set_nonblock(ep_in_fd, true);
-	} else {
-		/* Pre-open endpoints while FFS_ACTIVE; the host's
-		 * SET_INTERFACE completes against these. */
-		ensure_eps_open();
-		if (pipe2(ep_pipe, O_NONBLOCK) == 0) {
-			pthread_t tid;
-
-			/* Both ends stay non-blocking: the reader must
-			 * never sleep in write() while holding
-			 * ep_pipe_lock (reset drain serialisation);
-			 * it retries on EAGAIN, rechecking ep_rx_gen. */
-			if (pthread_create(&tid, NULL, ep_reader_main, NULL) == 0)
-				pthread_detach(tid);
+				/* Both ends stay non-blocking: the reader must
+				 * never sleep in write() while holding
+				 * ep_pipe_lock (reset drain serialisation);
+				 * it retries on EAGAIN, rechecking ep_rx_gen. */
+				if (pthread_create(&tid, NULL, ep_reader_main,
+						   NULL) == 0)
+					pthread_detach(tid);
+			}
 		}
-	}
-	enabled = false; /* until FUNCTIONFS_ENABLE arrives */
+		enabled = false; /* until FUNCTIONFS_ENABLE arrives */
 
-	/* Tell init it may bind the UDC now. */
-	if (ready_fd > 2) {
-		unsigned char byte = 1;
+		/* Tell init it may bind the UDC now. */
+		if (ready_fd > 2) {
+			unsigned char byte = 1;
 
-		if (write(ready_fd, &byte, 1) < 0)
-			logmsg("ready signal: %s\n", strerror(errno));
-		close(ready_fd);
+			if (write(ready_fd, &byte, 1) < 0)
+				logmsg("ready signal: %s\n", strerror(errno));
+			close(ready_fd);
+		}
+		logmsg("ready (serial=%s)\n",
+		       getenv("GKIW_ADBD_SERIAL") ?
+		       getenv("GKIW_ADBD_SERIAL") : "?");
 	}
-	logmsg("ready (serial=%s)\n",
-	       getenv("GKIW_ADBD_SERIAL") ? getenv("GKIW_ADBD_SERIAL") : "?");
 
 	for (;;) {
-		struct pollfd pfds[3 + MAX_SERVICES * 3];
+		struct pollfd pfds[4 + MAX_SERVICES * 3];
 		struct service *svcmap[sizeof(pfds) / sizeof(pfds[0])];
-		int nfds = 0, pfd_ep0 = -1, pfd_epout = -1;
+		int nfds = 0, pfd_ep0 = -1, pfd_epout = -1, pfd_listen = -1;
 		int ret, j;
 
 		memset(svcmap, 0, sizeof(svcmap));
 
 		reap_children();
+		if (tcp_mode)
+			tcp_update_listener();
 		if (ep_broken)
 			transport_reset(false);
 		if (enabled && !got_cnx) {
@@ -2026,18 +2305,31 @@ int main(int argc, char **argv)
 
 			if (now - ep_enabled_at > 3 &&
 			    now - ep_last_rx > 3) {
-				logmsg("CNXN stall: forcing transport reset\n");
-				transport_reset(false);
+				if (tcp_mode) {
+					logmsg("tcp: no CNXN from host, sending banner\n");
+					send_cnx();
+				} else {
+					logmsg("CNXN stall: forcing transport reset\n");
+					transport_reset(false);
+				}
 			}
 		}
-		if (enabled && !ext_fds &&
+		if (!tcp_mode && enabled && !ext_fds &&
 		    (ep_out_fd < 0 || ep_in_fd < 0))
 			ensure_eps_open();
 
-		pfds[nfds].fd = ep0_fd;
-		pfds[nfds].events = POLLIN;
-		pfd_ep0 = nfds++;
-		pfds[pfd_ep0].revents = 0;
+		if (!tcp_mode) {
+			pfds[nfds].fd = ep0_fd;
+			pfds[nfds].events = POLLIN;
+			pfd_ep0 = nfds++;
+			pfds[pfd_ep0].revents = 0;
+		}
+		if (tcp_mode && tcp_listen_fd >= 0) {
+			pfds[nfds].fd = tcp_listen_fd;
+			pfds[nfds].events = POLLIN;
+			pfd_listen = nfds++;
+			pfds[pfd_listen].revents = 0;
+		}
 
 		if (enabled && (ext_fds ? ep_out_fd >= 0 : ep_pipe[0] >= 0)) {
 			pfds[nfds].fd = ext_fds ? ep_out_fd : ep_pipe[0];
@@ -2086,6 +2378,11 @@ int main(int argc, char **argv)
 			logmsg("poll: %s\n", strerror(errno));
 			continue;
 		}
+
+		/* TCP listener */
+		if (pfd_listen >= 0 &&
+		    (pfds[pfd_listen].revents & POLLIN))
+			tcp_accept_clients();
 
 		/* ep0 events */
 		if (pfd_ep0 >= 0 && (pfds[pfd_ep0].revents & POLLIN)) {

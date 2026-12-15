@@ -4,6 +4,17 @@
 # EM3071x light/proximity sensor is an out-of-tree module.
 [ -e /lib/modules/em3071x.ko ] && insmod /lib/modules/em3071x.ko
 
+# Wireless adb: separate listener process (idle unless /etc/gkiw/adb-tcp or
+# `adb tcpip PORT` enables a port), independent from the USB FunctionFS adbd.
+if [ -x /bin/gkiw-adbd ]; then
+	(
+		while true; do
+			/bin/gkiw-adbd --tcp >> /tmp/adbd-tcp.log 2>&1
+			sleep 1
+		done
+	) &
+fi
+
 # Bring up the WCNSS (WiFi + Bluetooth).  It is marked qcom,no-auto-boot in
 # the DT: auto-booting it during the deferred-probe storm hangs the boot in
 # wait_for_device_probe, while starting it here completes in ~1.5 s.

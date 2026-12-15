@@ -86,6 +86,15 @@ Local/secret files can be layered in without touching git:
   `/gkiw-field-heartbeat` stamp written while `gkiw-gnss-screen` is running,
   allowing an unplugged outdoor GNSS test; if the app stops, the normal
   watchdog reset still applies.
+- Wireless adb: `gkiw-adbd --tcp [port]` runs the same shell/exec/sync engine
+  over a TCP listener.  The board `boot.sh` keeps one running in the
+  background; it stays idle until `adb -s <usb-serial> tcpip PORT` writes the
+  port to `/run/adbd-tcp.port`, or `/etc/gkiw/adb-tcp` in the local overlay
+  selects a boot port (empty file = 5555).  Then `adb connect <ip>:5555` works
+  alongside or instead of USB; the TCP process is separate from the FunctionFS
+  one, so unplugging USB does not tear down the wireless session.  `adb usb`
+  disables the TCP listener.  Like USB adbd it is an unauthenticated root
+  shell, so only enable it on a trusted network.
 
 Pack it with a Linux `Image` and the dev DT as usual (see
 `docs/bringup.md`). The resulting boot image is a development image; the
