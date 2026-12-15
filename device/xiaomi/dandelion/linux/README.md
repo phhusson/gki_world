@@ -42,6 +42,8 @@ layer).  `patches/` carries the Linux-side bringup changes:
 - `0005-gkiw-pwrap-optional-reset.patch` — tolerate the missing pwrap reset.
 - `0019-gkiw-mt6765-front-camera.patch` — MT6765 CAM power domain, CAMSV
   direct capture driver and Hi-556 front sensor bring-up.
+- `0020-gkiw-mt6765-front-camera-v4l2.patch` — V4L2 capture video node,
+  multi-buffer streaming and sensor exposure/gain controls.
 
 Build the image with:
 
@@ -72,10 +74,19 @@ The memory earlycon is at `0x47d64000` and the boot markers at `0x47d60000`;
 The Redmi 9A front camera is a Hynix Hi-556 (HI556) sensor at I2C4 address
 `0x28` on CSI port 2 (`SENINF_5`), routed through CAMSV1 IMGO into memory by
 `mediatek,mt6765-camera` (`drivers/media/platform/mediatek/mt6765-cam.c`,
-applied by `0019-gkiw-mt6765-front-camera.patch`).  The driver owns sensor
-power/MCLK/reset, the CSI-2 D-PHY, SENINF crossbar and CAMSV programming.
+applied by `0019` and `0020`).  The driver owns sensor power/MCLK/reset, the
+CSI-2 D-PHY, SENINF crossbar and CAMSV programming.
 
-The sysfs interface is `/sys/bus/platform/devices/1a040000.camera-front`:
+The driver registers `/dev/video0` as a V4L2 capture device with a single
+format, `V4L2_PIX_FMT_SGRBG10` (10-bit Bayer GRBG as little-endian 16-bit
+samples, `0..1023`, two bytes per pixel).  It supports vb2 mmap/read/dmabuf
+streaming at preview 1296x972 (~30 fps) and full 2592x1944.  V4L2 controls
+expose `Exposure` (`6..2047`), `Analogue Gain` (`0..240`) and `Digital Gain`
+(`0..2048`, default 256).  Full resolution uses 10 MiB per buffer, so two
+buffers fit the board's 32 MiB CMA pool.
+
+The sysfs bring-up interface remains at
+`/sys/bus/platform/devices/1a040000.camera-front`:
 
 - `capture` — write `1` to run one capture with the current mode.
 - `mode` — `preview` (1296x972, default) or `full` (2592x1944).

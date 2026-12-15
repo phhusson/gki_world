@@ -1,0 +1,923 @@
+diff --git a/drivers/media/platform/mediatek/Kconfig b/drivers/media/platform/mediatek/Kconfig
+index 1dd027ffd..d216e9ed3 100644
+--- a/drivers/media/platform/mediatek/Kconfig
++++ b/drivers/media/platform/mediatek/Kconfig
+@@ -5,13 +5,16 @@ comment "Mediatek media platform drivers"
+ source "drivers/media/platform/mediatek/jpeg/Kconfig"
+ source "drivers/media/platform/mediatek/mdp/Kconfig"
+ source "drivers/media/platform/mediatek/vcodec/Kconfig"
++source "drivers/media/platform/mediatek/mt6739-vdec/Kconfig"
+ source "drivers/media/platform/mediatek/vpu/Kconfig"
+ source "drivers/media/platform/mediatek/mdp3/Kconfig"
+ 
+ config MTK_MT6765_CAM
+ 	tristate "MediaTek MT6765 front camera bring-up driver"
+ 	depends on ARCH_MEDIATEK || COMPILE_TEST
+-	depends on OF && I2C && REGULATOR
++	depends on OF && I2C && REGULATOR && VIDEO_DEV
++	select VIDEOBUF2_V4L2
++	select VIDEOBUF2_DMA_CONTIG
+ 	help
+ 	  Bring-up driver for the MediaTek MT6765 front camera sensor,
+ 	  MIPI CSI-2 receiver/SENINF and CAMSV direct-to-memory capture path.
+diff --git a/drivers/media/platform/mediatek/mt6765-cam.c b/drivers/media/platform/mediatek/mt6765-cam.c
+index f2d40881c..dcec3e8f8 100644
+--- a/drivers/media/platform/mediatek/mt6765-cam.c
++++ b/drivers/media/platform/mediatek/mt6765-cam.c
+@@ -3,8 +3,9 @@
+  * MediaTek MT6765 (Redmi 9A / dandelion) front camera bring-up driver.
+  *
+  * Brings up the Hynix Hi-556 5 MP sensor on CSI port 2 / SENINF_5, through
+- * the MIPI CSI-2 D-PHY and SENINF crossbar to CAMSV1 IMGO write-DMA, and
+- * exposes a small sysfs bring-up interface:
++ * the MIPI CSI-2 D-PHY and SENINF crossbar to CAMSV1 IMGO write-DMA.  It
++ * registers a V4L2 capture video node (/dev/video0, V4L2_PIX_FMT_SGRBG10
++ * unpacked in 16 bits) and keeps a small sysfs bring-up interface:
+  *
+  *   capture       write 1 to run one capture (uses current mode)
+  *   mode          preview (1296x972, default) or full (2592x1944)
+@@ -29,6 +30,8 @@
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/kthread.h>
++#include <linux/ktime.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+@@ -37,6 +40,17 @@
+ #include <linux/sizes.h>
+ #include <linux/sysfs.h>
+ #include <linux/unaligned.h>
++#include <linux/vmalloc.h>
++#include <linux/videodev2.h>
++#include <linux/wait.h>
++#include <media/v4l2-dev.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-fh.h>
++#include <media/v4l2-ioctl.h>
++#include <media/videobuf2-dma-contig.h>
++#include <media/videobuf2-v4l2.h>
+ 
+ /* SENINF TOP + 4 input blocks + MUX blocks (0x5000 mapped) */
+ #define SENINF_TOP_CTRL		0x0000
+@@ -143,6 +157,22 @@
+ #define SENSOR_I2C_REG_MODE	0x0a00
+ #define SENSOR_I2C_EXPECT_ID	0x0556
+ 
++#define CAM_PIXEL_FORMAT	V4L2_PIX_FMT_SGRBG10
++
++#define SENSOR_I2C_REG_FLL		0x0006
++#define SENSOR_I2C_REG_EXPOSURE		0x0074
++#define SENSOR_I2C_REG_ANALOG_GAIN	0x0077
++#define SENSOR_I2C_REG_MWB_GR_GAIN	0x0078
++#define SENSOR_I2C_REG_MWB_GB_GAIN	0x007a
++#define SENSOR_I2C_REG_MWB_R_GAIN	0x007c
++#define SENSOR_I2C_REG_MWB_B_GAIN	0x007e
++#define SENSOR_EXPOSURE_MIN		6
++#define SENSOR_EXPOSURE_MAX		2047
++#define SENSOR_EXPOSURE_DEFAULT		2047
++#define SENSOR_ANALOG_GAIN_MAX		240
++#define SENSOR_DIGITAL_GAIN_MAX		2048
++#define SENSOR_DIGITAL_GAIN_DEFAULT	256
++
+ /* MT6765 I2C v2 controller (i2c4, channel offset 0x100) */
+ #define MTK_I2C_CH_OFF		0x100
+ #define MTK_I2C_DATA_PORT	0x00
+@@ -326,6 +356,11 @@ static const char * const cam_clk_names[CLK_NUM] = {
+ 	"i2c", "i2c_dma",
+ };
+ 
++struct mt6765_cam_buffer {
++	struct vb2_v4l2_buffer vb;
++	struct list_head list;
++};
++
+ struct mt6765_cam {
+ 	struct device *dev;
+ 	void __iomem *seninf;
+@@ -337,6 +372,7 @@ struct mt6765_cam {
+ 	struct regulator_bulk_data supplies[3];
+ 	struct gpio_desc *reset;
+ 	struct mutex lock;
++	struct mutex i2c_lock;
+ 	struct completion i2c_done;
+ 	int i2c_irq;
+ 	u16 i2c_status;
+@@ -357,6 +393,21 @@ struct mt6765_cam {
+ 	u32 last_status, last_frames;
+ 	u32 captures, failures;
+ 
++	struct v4l2_device v4l2_dev;
++	struct video_device vdev;
++	struct vb2_queue vb2;
++	struct v4l2_ctrl_handler ctrl_handler;
++	struct v4l2_ctrl *exposure;
++	struct v4l2_ctrl *analog_gain;
++	struct v4l2_ctrl *digital_gain;
++	struct v4l2_pix_format vfmt;
++	spinlock_t buf_lock;
++	struct list_head buf_list;
++	wait_queue_head_t buf_wait;
++	struct task_struct *stream_thread;
++	bool streaming;
++	unsigned int sequence;
++
+ 	struct bin_attribute frame_attr;
+ 	struct attribute_group group;
+ 	struct attribute *attrs[6];
+@@ -412,8 +463,8 @@ static void cam_i2c_hw_init(struct mt6765_cam *c)
+ 	cam_i2c_shadow_wr(c, MTK_I2C_HS, 0x0000);
+ }
+ 
+-static int cam_i2c_xfer(struct mt6765_cam *c, u16 addr,
+-			const u8 *wbuf, int wlen, u8 *rbuf, int rlen)
++static int cam_i2c_xfer_locked(struct mt6765_cam *c, u16 addr,
++			       const u8 *wbuf, int wlen, u8 *rbuf, int rlen)
+ {
+ 	unsigned long timeout;
+ 	u16 control = MTK_I2C_CONTROL_ACKERR_DET_EN |
+@@ -483,6 +534,17 @@ static int cam_i2c_xfer(struct mt6765_cam *c, u16 addr,
+ 	return 0;
+ }
+ 
++static int cam_i2c_xfer(struct mt6765_cam *c, u16 addr,
++			const u8 *wbuf, int wlen, u8 *rbuf, int rlen)
++{
++	int ret;
++
++	mutex_lock(&c->i2c_lock);
++	ret = cam_i2c_xfer_locked(c, addr, wbuf, wlen, rbuf, rlen);
++	mutex_unlock(&c->i2c_lock);
++	return ret;
++}
++
+ static int cam_i2c_write(struct mt6765_cam *c, u16 reg, u16 val)
+ {
+ 	u8 buf[4];
+@@ -492,6 +554,15 @@ static int cam_i2c_write(struct mt6765_cam *c, u16 reg, u16 val)
+ 	return cam_i2c_xfer(c, c->sensor_addr, buf, sizeof(buf), NULL, 0);
+ }
+ 
++static int cam_i2c_write8(struct mt6765_cam *c, u16 reg, u8 val)
++{
++	u8 buf[3];
++
++	put_unaligned_be16(reg, buf);
++	buf[2] = val;
++	return cam_i2c_xfer(c, c->sensor_addr, buf, sizeof(buf), NULL, 0);
++}
++
+ static int cam_i2c_read8(struct mt6765_cam *c, u16 reg, u8 *val)
+ {
+ 	u8 addr_buf[2];
+@@ -807,7 +878,7 @@ static int cam_sensor_stream(struct mt6765_cam *c, bool on)
+ 	return ret;
+ }
+ 
+-static void cam_camsv_start(struct mt6765_cam *c)
++static void cam_camsv_start(struct mt6765_cam *c, dma_addr_t dma_addr)
+ {
+ 	u32 tmp;
+ 	int ret;
+@@ -840,7 +911,7 @@ static void cam_camsv_start(struct mt6765_cam *c)
+ 	cam_wr(c->camsv, CAMSV_FMT_SEL, CAMSV_FMT_SEL_RAW10);
+ 	cam_wr(c->camsv, CAMSV_PAK, CAMSV_PAK_RAW10_2PIX_16BIT);
+ 
+-	cam_wr(c->camsv, CAMSV_IMGO_BASE_ADDR, lower_32_bits(c->dma_addr));
++	cam_wr(c->camsv, CAMSV_IMGO_BASE_ADDR, lower_32_bits(dma_addr));
+ 	cam_wr(c->camsv, CAMSV_IMGO_OFST_ADDR, 0);
+ 	cam_wr(c->camsv, CAMSV_IMGO_XSIZE, c->bpl - 1);
+ 	cam_wr(c->camsv, CAMSV_IMGO_YSIZE, c->height - 1);
+@@ -858,10 +929,18 @@ static void cam_camsv_start(struct mt6765_cam *c)
+ 
+ 	/* MT6765 CAMSV frame-buffer-counter queue setup */
+ 	cam_wr(c->camsv, CAMSV_FBC_IMGO_CTL1, CAMSV_FBC_IMGO_CTL1_INIT);
+-	cam_wr(c->camsv, CAMSV_FBC_IMGO_ENQ_ADDR, lower_32_bits(c->dma_addr));
++	cam_wr(c->camsv, CAMSV_FBC_IMGO_ENQ_ADDR, lower_32_bits(dma_addr));
+ 	cam_wr(c->camsv, CAMSV_IMGO_FBC, 0x1);
+ }
+ 
++static void cam_camsv_rearm(struct mt6765_cam *c, dma_addr_t dma_addr)
++{
++	cam_wr(c->camsv, CAMSV_IMGO_BASE_ADDR, lower_32_bits(dma_addr));
++	cam_wr(c->camsv, CAMSV_FBC_IMGO_ENQ_ADDR, lower_32_bits(dma_addr));
++	cam_wr(c->camsv, CAMSV_IMGO_FBC, 0x1);
++}
++
++
+ static void cam_camsv_stop(struct mt6765_cam *c)
+ {
+ 	u32 v;
+@@ -954,9 +1033,14 @@ static int cam_do_capture(struct mt6765_cam *c)
+ 	const struct mt6765_cam_mode *mode = &cam_modes[c->mode_idx];
+ 	unsigned long timeout;
+ 	u32 status = 0, seen = 0, frames = 0;
++	void *dma_buf;
++	dma_addr_t dma_addr;
+ 	bool got = false;
+ 	int ret;
+ 
++	if (c->streaming)
++		return -EBUSY;
++
+ 	c->width = mode->width;
+ 	c->height = mode->height;
+ 	c->bpl = c->width * 2;
+@@ -964,18 +1048,24 @@ static int cam_do_capture(struct mt6765_cam *c)
+ 	if (c->frame_size > c->buf_size)
+ 		return -EINVAL;
+ 
+-	memset(c->buf, 0xAA, c->frame_size);
++	dma_buf = dma_alloc_coherent(c->dev, PAGE_ALIGN(c->frame_size),
++				     &dma_addr, GFP_KERNEL);
++	if (!dma_buf)
++		return -ENOMEM;
++
++	memset(dma_buf, 0xAA, c->frame_size);
++	c->dma_addr = dma_addr;
+ 	c->have_frame = false;
+ 
+ 	ret = cam_power_on(c);
+ 	if (ret)
+-		return ret;
++		goto err_free;
+ 
+ 	ret = cam_sensor_program(c, mode);
+ 	if (ret)
+ 		goto err_power;
+ 
+-	cam_camsv_start(c);
++	cam_camsv_start(c, dma_addr);
+ 	cam_seninf_start(c);
+ 
+ 	ret = cam_sensor_stream(c, true);
+@@ -1006,6 +1096,11 @@ static int cam_do_capture(struct mt6765_cam *c)
+ 	usleep_range(1000, 1100);
+ err_power:
+ 	cam_power_off(c);
++err_free:
++	if (!ret && got)
++		memcpy(c->buf, dma_buf, c->frame_size);
++	dma_free_coherent(c->dev, PAGE_ALIGN(c->frame_size), dma_buf,
++			  dma_addr);
+ 
+ 	if (ret)
+ 		return ret;
+@@ -1027,6 +1122,523 @@ static int cam_do_capture(struct mt6765_cam *c)
+ 	return 0;
+ }
+ 
++/* --------------------------------------------------------------------------
++ * V4L2 capture interface
++ */
++
++static const struct mt6765_cam_mode *cam_v4l2_find_mode(u32 width, u32 height)
++{
++	const struct mt6765_cam_mode *best = &cam_modes[0];
++	u32 best_err = UINT_MAX;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(cam_modes); i++) {
++		u32 err = abs((int)width - (int)cam_modes[i].width) +
++			  abs((int)height - (int)cam_modes[i].height);
++
++		if (err < best_err) {
++			best_err = err;
++			best = &cam_modes[i];
++		}
++	}
++	return best;
++}
++
++static void cam_vfmt_fill(struct v4l2_pix_format *pix,
++			  const struct mt6765_cam_mode *mode)
++{
++	memset(pix, 0, sizeof(*pix));
++	pix->width = mode->width;
++	pix->height = mode->height;
++	pix->pixelformat = CAM_PIXEL_FORMAT;
++	pix->field = V4L2_FIELD_NONE;
++	pix->bytesperline = mode->width * 2;
++	pix->sizeimage = pix->bytesperline * mode->height;
++	pix->colorspace = V4L2_COLORSPACE_RAW;
++	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
++	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
++	pix->xfer_func = V4L2_XFER_FUNC_NONE;
++}
++
++static int cam_vidioc_querycap(struct file *file, void *priv,
++			       struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, "mt6765-camera", sizeof(cap->driver));
++	strscpy(cap->card, "MT6765 Hi-556 front camera", sizeof(cap->card));
++	strscpy(cap->bus_info, "platform:mt6765-camera", sizeof(cap->bus_info));
++	cap->device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING |
++			   V4L2_CAP_READWRITE;
++	cap->capabilities = cap->device_caps | V4L2_CAP_DEVICE_CAPS;
++	return 0;
++}
++
++static int cam_vidioc_enum_fmt_vid_cap(struct file *file, void *priv,
++				       struct v4l2_fmtdesc *f)
++{
++	if (f->index)
++		return -EINVAL;
++	f->flags = 0;
++	f->pixelformat = CAM_PIXEL_FORMAT;
++	strscpy(f->description, "10-bit Bayer GRBG (16-bit unpacked)",
++		sizeof(f->description));
++	return 0;
++}
++
++static int cam_vidioc_g_fmt_vid_cap(struct file *file, void *priv,
++				    struct v4l2_format *f)
++{
++	struct mt6765_cam *c = video_drvdata(file);
++
++	f->fmt.pix = c->vfmt;
++	return 0;
++}
++
++static int cam_vidioc_try_fmt_vid_cap(struct file *file, void *priv,
++				      struct v4l2_format *f)
++{
++	const struct mt6765_cam_mode *mode;
++
++	if (f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
++		return -EINVAL;
++	mode = cam_v4l2_find_mode(f->fmt.pix.width, f->fmt.pix.height);
++	cam_vfmt_fill(&f->fmt.pix, mode);
++	return 0;
++}
++
++static int cam_vidioc_s_fmt_vid_cap(struct file *file, void *priv,
++				    struct v4l2_format *f)
++{
++	struct mt6765_cam *c = video_drvdata(file);
++	int ret;
++
++	if (vb2_is_busy(&c->vb2))
++		return -EBUSY;
++	ret = cam_vidioc_try_fmt_vid_cap(file, priv, f);
++	if (ret)
++		return ret;
++	c->vfmt = f->fmt.pix;
++	return 0;
++}
++
++static int cam_vidioc_enum_input(struct file *file, void *priv,
++				 struct v4l2_input *inp)
++{
++	if (inp->index)
++		return -EINVAL;
++	inp->type = V4L2_INPUT_TYPE_CAMERA;
++	strscpy(inp->name, "Hi-556", sizeof(inp->name));
++	return 0;
++}
++
++static int cam_vidioc_g_input(struct file *file, void *priv, unsigned int *i)
++{
++	*i = 0;
++	return 0;
++}
++
++static int cam_vidioc_s_input(struct file *file, void *priv, unsigned int i)
++{
++	return i ? -EINVAL : 0;
++}
++
++static int cam_vidioc_enum_framesizes(struct file *file, void *priv,
++				      struct v4l2_frmsizeenum *fsize)
++{
++	const struct mt6765_cam_mode *mode;
++
++	if (fsize->pixel_format != CAM_PIXEL_FORMAT ||
++	    fsize->index >= ARRAY_SIZE(cam_modes))
++		return -EINVAL;
++	mode = &cam_modes[fsize->index];
++	fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
++	fsize->discrete.width = mode->width;
++	fsize->discrete.height = mode->height;
++	return 0;
++}
++
++static int cam_vidioc_enum_frameintervals(struct file *file, void *priv,
++					  struct v4l2_frmivalenum *fival)
++{
++	const struct mt6765_cam_mode *mode;
++
++	if (fival->pixel_format != CAM_PIXEL_FORMAT || fival->index)
++		return -EINVAL;
++	mode = cam_v4l2_find_mode(fival->width, fival->height);
++	if (mode->width != fival->width || mode->height != fival->height)
++		return -EINVAL;
++	fival->type = V4L2_FRMIVAL_TYPE_DISCRETE;
++	fival->discrete.numerator = 1;
++	fival->discrete.denominator = 30;
++	return 0;
++}
++
++static int cam_vb2_queue_setup(struct vb2_queue *vq, unsigned int *num_buffers,
++			       unsigned int *num_planes, unsigned int sizes[],
++			       struct device *alloc_devs[])
++{
++	struct mt6765_cam *c = vb2_get_drv_priv(vq);
++
++	if (*num_planes)
++		return sizes[0] < c->vfmt.sizeimage ? -EINVAL : 0;
++	*num_planes = 1;
++	sizes[0] = c->vfmt.sizeimage;
++	return 0;
++}
++
++static int cam_vb2_buf_prepare(struct vb2_buffer *vb)
++{
++	struct mt6765_cam *c = vb2_get_drv_priv(vb->vb2_queue);
++
++	if (vb2_plane_size(vb, 0) < c->vfmt.sizeimage)
++		return -EINVAL;
++	vb2_set_plane_payload(vb, 0, c->vfmt.sizeimage);
++	return 0;
++}
++
++static void cam_vb2_buf_queue(struct vb2_buffer *vb)
++{
++	struct mt6765_cam *c = vb2_get_drv_priv(vb->vb2_queue);
++	struct mt6765_cam_buffer *buf =
++		container_of(to_vb2_v4l2_buffer(vb), struct mt6765_cam_buffer,
++			     vb);
++	unsigned long flags;
++
++	spin_lock_irqsave(&c->buf_lock, flags);
++	list_add_tail(&buf->list, &c->buf_list);
++	spin_unlock_irqrestore(&c->buf_lock, flags);
++	wake_up_interruptible(&c->buf_wait);
++}
++
++static void cam_vb2_return_buffers(struct mt6765_cam *c,
++				   enum vb2_buffer_state state)
++{
++	struct mt6765_cam_buffer *buf, *tmp;
++	unsigned long flags;
++
++	spin_lock_irqsave(&c->buf_lock, flags);
++	list_for_each_entry_safe(buf, tmp, &c->buf_list, list) {
++		list_del_init(&buf->list);
++		vb2_buffer_done(&buf->vb.vb2_buf, state);
++	}
++	spin_unlock_irqrestore(&c->buf_lock, flags);
++}
++
++static void cam_stream_hw_stop(struct mt6765_cam *c)
++{
++	cam_sensor_stream(c, false);
++	cam_seninf_stop(c);
++	cam_camsv_stop(c);
++	usleep_range(1000, 1100);
++}
++
++static int cam_stream_thread(void *data)
++{
++	struct mt6765_cam *c = data;
++	struct mt6765_cam_buffer *active = NULL;
++	bool hw_started = false;
++
++	while (!kthread_should_stop()) {
++		if (!active) {
++			unsigned long flags;
++
++			spin_lock_irqsave(&c->buf_lock, flags);
++			if (!list_empty(&c->buf_list)) {
++				active = list_first_entry(&c->buf_list,
++							  struct mt6765_cam_buffer,
++							  list);
++				list_del_init(&active->list);
++			}
++			spin_unlock_irqrestore(&c->buf_lock, flags);
++			if (!active) {
++				wait_event_interruptible_timeout(c->buf_wait,
++					kthread_should_stop() ||
++					!list_empty(&c->buf_list),
++					msecs_to_jiffies(100));
++				continue;
++			}
++
++			if (!hw_started) {
++				dma_addr_t dma = vb2_dma_contig_plane_dma_addr(
++					&active->vb.vb2_buf, 0);
++
++				cam_camsv_start(c, dma);
++				cam_seninf_start(c);
++				if (cam_sensor_stream(c, true)) {
++					cam_stream_hw_stop(c);
++					vb2_buffer_done(&active->vb.vb2_buf,
++							VB2_BUF_STATE_ERROR);
++					active = NULL;
++					continue;
++				}
++				hw_started = true;
++			} else {
++				cam_camsv_rearm(c,
++					vb2_dma_contig_plane_dma_addr(
++						&active->vb.vb2_buf, 0));
++			}
++		}
++
++		{
++			unsigned long deadline = jiffies + msecs_to_jiffies(1000);
++			u32 status;
++			bool done = false;
++
++			while (!kthread_should_stop()) {
++				status = cam_rd(c->camsv, CAMSV_INT_STATUS);
++				if (status & CAMSV_IRQ_ERR) {
++					dev_warn_ratelimited(c->dev,
++						"CAMSV error status %#x\n",
++						status);
++					cam_wr(c->camsv, CAMSV_INT_STATUS,
++					       CAMSV_IRQ_ERR);
++				}
++				if (status & CAMSV_IRQ_PASS1_DON) {
++					done = true;
++					break;
++				}
++				if (time_after_eq(jiffies, deadline))
++					break;
++				usleep_range(1000, 1200);
++			}
++
++			if (kthread_should_stop()) {
++				vb2_buffer_done(&active->vb.vb2_buf,
++						VB2_BUF_STATE_ERROR);
++				active = NULL;
++				break;
++			}
++			if (!done) {
++				dev_err_ratelimited(c->dev,
++					"stream timeout status=%#x\n", status);
++				cam_stream_hw_stop(c);
++				hw_started = false;
++				vb2_buffer_done(&active->vb.vb2_buf,
++						VB2_BUF_STATE_ERROR);
++				active = NULL;
++				continue;
++			}
++			cam_wr(c->camsv, CAMSV_INT_STATUS, CAMSV_IRQ_PASS1_DON);
++		}
++
++		{
++			struct mt6765_cam_buffer *next = NULL;
++			unsigned long flags;
++
++			spin_lock_irqsave(&c->buf_lock, flags);
++			if (!list_empty(&c->buf_list)) {
++				next = list_first_entry(&c->buf_list,
++							struct mt6765_cam_buffer,
++							list);
++				list_del_init(&next->list);
++			}
++			spin_unlock_irqrestore(&c->buf_lock, flags);
++
++			active->vb.vb2_buf.timestamp = ktime_get_ns();
++			active->vb.sequence = c->sequence++;
++			active->vb.field = V4L2_FIELD_NONE;
++			vb2_set_plane_payload(&active->vb.vb2_buf, 0,
++					      c->frame_size);
++
++			if (next) {
++				cam_camsv_rearm(c,
++					vb2_dma_contig_plane_dma_addr(
++						&next->vb.vb2_buf, 0));
++				vb2_buffer_done(&active->vb.vb2_buf,
++						VB2_BUF_STATE_DONE);
++				active = next;
++			} else {
++				cam_stream_hw_stop(c);
++				hw_started = false;
++				vb2_buffer_done(&active->vb.vb2_buf,
++						VB2_BUF_STATE_DONE);
++				active = NULL;
++			}
++		}
++	}
++
++	if (active)
++		vb2_buffer_done(&active->vb.vb2_buf, VB2_BUF_STATE_ERROR);
++	if (hw_started)
++		cam_stream_hw_stop(c);
++	return 0;
++}
++
++static int cam_sensor_write_digital_gain(struct mt6765_cam *c, u16 gain)
++{
++	static const u16 regs[] = {
++		SENSOR_I2C_REG_MWB_GR_GAIN, SENSOR_I2C_REG_MWB_GB_GAIN,
++		SENSOR_I2C_REG_MWB_R_GAIN, SENSOR_I2C_REG_MWB_B_GAIN,
++	};
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(regs); i++) {
++		ret = cam_i2c_write(c, regs[i], gain);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static int cam_sensor_set_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct mt6765_cam *c =
++		container_of(ctrl->handler, struct mt6765_cam, ctrl_handler);
++
++	if (!READ_ONCE(c->streaming))
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_EXPOSURE:
++		return cam_i2c_write(c, SENSOR_I2C_REG_EXPOSURE, ctrl->val);
++	case V4L2_CID_ANALOGUE_GAIN:
++		return cam_i2c_write8(c, SENSOR_I2C_REG_ANALOG_GAIN, ctrl->val);
++	case V4L2_CID_DIGITAL_GAIN:
++		return cam_sensor_write_digital_gain(c, ctrl->val);
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct v4l2_ctrl_ops cam_ctrl_ops = {
++	.s_ctrl = cam_sensor_set_ctrl,
++};
++
++static int cam_init_controls(struct mt6765_cam *c)
++{
++	int ret;
++
++	ret = v4l2_ctrl_handler_init(&c->ctrl_handler, 3);
++	if (ret)
++		return ret;
++
++	c->exposure = v4l2_ctrl_new_std(&c->ctrl_handler, &cam_ctrl_ops,
++					V4L2_CID_EXPOSURE,
++					SENSOR_EXPOSURE_MIN, SENSOR_EXPOSURE_MAX,
++					1, SENSOR_EXPOSURE_DEFAULT);
++	c->analog_gain = v4l2_ctrl_new_std(&c->ctrl_handler, &cam_ctrl_ops,
++					   V4L2_CID_ANALOGUE_GAIN,
++					   0, SENSOR_ANALOG_GAIN_MAX, 1, 0);
++	c->digital_gain = v4l2_ctrl_new_std(&c->ctrl_handler, &cam_ctrl_ops,
++					    V4L2_CID_DIGITAL_GAIN,
++					    0, SENSOR_DIGITAL_GAIN_MAX, 1,
++					    SENSOR_DIGITAL_GAIN_DEFAULT);
++	if (c->ctrl_handler.error) {
++		ret = c->ctrl_handler.error;
++		v4l2_ctrl_handler_free(&c->ctrl_handler);
++		return ret;
++	}
++	return 0;
++}
++
++static int cam_vb2_start_streaming(struct vb2_queue *vq, unsigned int count)
++{
++	struct mt6765_cam *c = vb2_get_drv_priv(vq);
++	const struct mt6765_cam_mode *mode;
++	int ret;
++
++	if (c->streaming)
++		return -EBUSY;
++
++	mode = cam_v4l2_find_mode(c->vfmt.width, c->vfmt.height);
++	c->width = mode->width;
++	c->height = mode->height;
++	c->bpl = c->vfmt.bytesperline;
++	c->frame_size = c->vfmt.sizeimage;
++
++	ret = cam_power_on(c);
++	if (ret)
++		goto err_buffers;
++
++	ret = cam_sensor_program(c, mode);
++	if (ret) {
++		cam_power_off(c);
++		goto err_buffers;
++	}
++
++	c->sequence = 0;
++	c->streaming = true;
++	ret = v4l2_ctrl_handler_setup(&c->ctrl_handler);
++	if (ret) {
++		c->streaming = false;
++		cam_power_off(c);
++		goto err_buffers;
++	}
++	c->stream_thread = kthread_run(cam_stream_thread, c, "mt6765-cam");
++	if (IS_ERR(c->stream_thread)) {
++		ret = PTR_ERR(c->stream_thread);
++		c->stream_thread = NULL;
++		c->streaming = false;
++		cam_power_off(c);
++		goto err_buffers;
++	}
++	return 0;
++
++err_buffers:
++	cam_vb2_return_buffers(c, VB2_BUF_STATE_QUEUED);
++	return ret;
++}
++
++static void cam_vb2_stop_streaming(struct vb2_queue *vq)
++{
++	struct mt6765_cam *c = vb2_get_drv_priv(vq);
++
++	if (c->stream_thread) {
++		kthread_stop(c->stream_thread);
++		c->stream_thread = NULL;
++	}
++	if (c->streaming) {
++		cam_power_off(c);
++		c->streaming = false;
++	}
++	cam_vb2_return_buffers(c, VB2_BUF_STATE_ERROR);
++}
++
++static const struct vb2_ops cam_vb2_ops = {
++	.queue_setup = cam_vb2_queue_setup,
++	.buf_prepare = cam_vb2_buf_prepare,
++	.buf_queue = cam_vb2_buf_queue,
++	.start_streaming = cam_vb2_start_streaming,
++	.stop_streaming = cam_vb2_stop_streaming,
++	.wait_prepare = vb2_ops_wait_prepare,
++	.wait_finish = vb2_ops_wait_finish,
++};
++
++static const struct v4l2_ioctl_ops cam_v4l2_ioctl_ops = {
++	.vidioc_querycap = cam_vidioc_querycap,
++	.vidioc_enum_fmt_vid_cap = cam_vidioc_enum_fmt_vid_cap,
++	.vidioc_g_fmt_vid_cap = cam_vidioc_g_fmt_vid_cap,
++	.vidioc_try_fmt_vid_cap = cam_vidioc_try_fmt_vid_cap,
++	.vidioc_s_fmt_vid_cap = cam_vidioc_s_fmt_vid_cap,
++	.vidioc_enum_input = cam_vidioc_enum_input,
++	.vidioc_g_input = cam_vidioc_g_input,
++	.vidioc_s_input = cam_vidioc_s_input,
++	.vidioc_enum_framesizes = cam_vidioc_enum_framesizes,
++	.vidioc_enum_frameintervals = cam_vidioc_enum_frameintervals,
++	.vidioc_reqbufs = vb2_ioctl_reqbufs,
++	.vidioc_create_bufs = vb2_ioctl_create_bufs,
++	.vidioc_querybuf = vb2_ioctl_querybuf,
++	.vidioc_qbuf = vb2_ioctl_qbuf,
++	.vidioc_dqbuf = vb2_ioctl_dqbuf,
++	.vidioc_expbuf = vb2_ioctl_expbuf,
++	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
++	.vidioc_streamon = vb2_ioctl_streamon,
++	.vidioc_streamoff = vb2_ioctl_streamoff,
++	.vidioc_log_status = v4l2_ctrl_log_status,
++	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
++	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
++};
++
++static const struct v4l2_file_operations cam_v4l2_fops = {
++	.owner = THIS_MODULE,
++	.open = v4l2_fh_open,
++	.release = vb2_fop_release,
++	.poll = vb2_fop_poll,
++	.mmap = vb2_fop_mmap,
++	.read = vb2_fop_read,
++	.unlocked_ioctl = video_ioctl2,
++};
++
+ /* --------------------------------------------------------------------------
+  * Sysfs bring-up interface
+  */
+@@ -1060,6 +1672,10 @@ static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
+ 	unsigned int i;
+ 
+ 	mutex_lock(&c->lock);
++	if (c->streaming) {
++		mutex_unlock(&c->lock);
++		return -EBUSY;
++	}
+ 	for (i = 0; i < ARRAY_SIZE(cam_modes); i++) {
+ 		if (sysfs_streq(buf, cam_modes[i].name) ||
+ 		    (!i && sysfs_streq(buf, "0")) ||
+@@ -1096,6 +1712,10 @@ static ssize_t test_pattern_store(struct device *dev,
+ 	if (ret)
+ 		return ret;
+ 	mutex_lock(&c->lock);
++	if (c->streaming) {
++		mutex_unlock(&c->lock);
++		return -EBUSY;
++	}
+ 	c->test_pattern = val;
+ 	mutex_unlock(&c->lock);
+ 	return count;
+@@ -1202,9 +1822,14 @@ static int cam_probe(struct platform_device *pdev)
+ 	c->dev = dev;
+ 	dev_set_drvdata(dev, c);
+ 	mutex_init(&c->lock);
++	mutex_init(&c->i2c_lock);
++	spin_lock_init(&c->buf_lock);
++	INIT_LIST_HEAD(&c->buf_list);
++	init_waitqueue_head(&c->buf_wait);
+ 	c->width = cam_modes[0].width;
+ 	c->height = cam_modes[0].height;
+ 	c->mode_idx = 0;
++	cam_vfmt_fill(&c->vfmt, &cam_modes[0]);
+ 
+ 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "seninf");
+ 	c->seninf = devm_ioremap_resource(dev, res);
+@@ -1271,15 +1896,52 @@ static int cam_probe(struct platform_device *pdev)
+ 
+ 	c->buf_size = max(cam_modes[0].width * cam_modes[0].height * 2,
+ 			  cam_modes[1].width * cam_modes[1].height * 2);
+-	c->buf = dma_alloc_coherent(dev, PAGE_ALIGN(c->buf_size),
+-				    &c->dma_addr, GFP_KERNEL);
++	c->buf = vzalloc(PAGE_ALIGN(c->buf_size));
+ 	if (!c->buf)
+ 		return -ENOMEM;
+-	dev_dbg(dev, "frame buffer %zu bytes at %pad\n", c->buf_size,
+-		&c->dma_addr);
++	dev_dbg(dev, "sysfs frame cache %zu bytes\n", c->buf_size);
+ 
+ 	pm_runtime_enable(dev);
+ 
++	ret = v4l2_device_register(dev, &c->v4l2_dev);
++	if (ret)
++		goto err_pm;
++
++	ret = cam_init_controls(c);
++	if (ret)
++		goto err_v4l2;
++	c->v4l2_dev.ctrl_handler = &c->ctrl_handler;
++
++	c->vb2.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	c->vb2.io_modes = VB2_MMAP | VB2_DMABUF | VB2_READ;
++	c->vb2.lock = &c->lock;
++	c->vb2.drv_priv = c;
++	c->vb2.buf_struct_size = sizeof(struct mt6765_cam_buffer);
++	c->vb2.ops = &cam_vb2_ops;
++	c->vb2.mem_ops = &vb2_dma_contig_memops;
++	c->vb2.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
++	c->vb2.min_queued_buffers = 1;
++	c->vb2.allow_cache_hints = 1;
++	c->vb2.dev = dev;
++	ret = vb2_queue_init(&c->vb2);
++	if (ret)
++		goto err_ctrl;
++
++	strscpy(c->vdev.name, "mt6765-camera", sizeof(c->vdev.name));
++	c->vdev.v4l2_dev = &c->v4l2_dev;
++	c->vdev.fops = &cam_v4l2_fops;
++	c->vdev.ioctl_ops = &cam_v4l2_ioctl_ops;
++	c->vdev.lock = &c->lock;
++	c->vdev.queue = &c->vb2;
++	c->vdev.release = video_device_release_empty;
++	c->vdev.vfl_dir = VFL_DIR_RX;
++	c->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING |
++			      V4L2_CAP_READWRITE;
++	video_set_drvdata(&c->vdev, c);
++	ret = video_register_device(&c->vdev, VFL_TYPE_VIDEO, -1);
++	if (ret)
++		goto err_ctrl;
++
+ 	/* struct bin_attribute for raw frame reads */
+ 	sysfs_bin_attr_init(&c->frame_attr);
+ 	c->frame_attr.attr.name = "frame";
+@@ -1298,12 +1960,19 @@ static int cam_probe(struct platform_device *pdev)
+ 	c->group.bin_attrs = c->bin_attrs;
+ 	ret = devm_device_add_group(dev, &c->group);
+ 	if (ret)
+-		goto err_pm;
++		goto err_video;
+ 
+ 	return 0;
+ 
++err_video:
++	video_unregister_device(&c->vdev);
++err_ctrl:
++	v4l2_ctrl_handler_free(&c->ctrl_handler);
++err_v4l2:
++	v4l2_device_unregister(&c->v4l2_dev);
++	goto err_pm;
+ err_dma:
+-	dma_free_coherent(dev, PAGE_ALIGN(c->buf_size), c->buf, c->dma_addr);
++	vfree(c->buf);
+ 	return ret;
+ err_pm:
+ 	pm_runtime_disable(dev);
+@@ -1314,9 +1983,12 @@ static void cam_remove(struct platform_device *pdev)
+ {
+ 	struct mt6765_cam *c = platform_get_drvdata(pdev);
+ 
++	video_unregister_device(&c->vdev);
++	vb2_queue_release(&c->vb2);
++	v4l2_ctrl_handler_free(&c->ctrl_handler);
++	v4l2_device_unregister(&c->v4l2_dev);
+ 	pm_runtime_disable(c->dev);
+-	dma_free_coherent(c->dev, PAGE_ALIGN(c->buf_size), c->buf,
+-			  c->dma_addr);
++	vfree(c->buf);
+ }
+ 
+ static const struct of_device_id cam_of_match[] = {

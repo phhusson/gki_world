@@ -21,10 +21,11 @@ comes up at HS200 with `/dev/mmcblk0` and the stock partition table.  I2C5
 and the BQ25601 charger register `bq256xx-charger`/`bq256xx-battery`
 (status Full/online), and the MT6357 PMIC regulators probe through the
 pwrap.  The Hynix Hi-556 front camera is brought up through the MT6765
-CSI-2/SENINF and CAMSV direct capture path (1296x972 preview and 2592x1944
-full RAW10 frames, captured unpacked in 16-bit little-endian words).  HS400
-DS tuning, a real UART console, PMIC RTC/keys IRQs and clean battery telemetry
-remain.
+CSI-2/SENINF and CAMSV direct capture path: `/dev/video0` is a V4L2 streaming
+device for `V4L2_PIX_FMT_SGRBG10` (1296x972 preview and 2592x1944 full RAW10
+frames, unpacked in 16-bit little-endian words) with exposure and analog/
+digital gain controls.  HS400 DS tuning, a real UART console, PMIC RTC/keys
+IRQs and clean battery telemetry remain.
 
 ## Hardware inventory
 
