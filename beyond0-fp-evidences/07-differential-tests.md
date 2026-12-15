@@ -546,3 +546,161 @@ is TZPC-firewalled from NWd: reads segfault, writes abort
   also failed prep41 -> U-Boot exonerated). Remaining
   NWd-influenceable surface is thin: CMU_TOP/BUSC clock
   parents (verified on), PL330 pdma0 reset side-effects.
+
+## Timing proof + PL330 probe + clock matrix (all negative)
+
+prep41 invoke = 1001 ms (single 1 s poll; idle-fail
+path would cost ~3 s, completion-fail ~4 s with
+cascaded aborts). Doorbell ring succeeds (APB alive,
+no hang), engine never busy, completion status
+(SPDMA+0x100+slot*8) neverasserts. TX completion is
+masked by poll order (RX slot polled first).
+
+PLL_SHARED0/1 regs are ZERO at mainline boot (S-Boot
+never programs them; FRATE in mainline + U-Boot).
+Programming them (APLL copies, lock verified) plus
+full matrix muxsel(0-3) x usr(0/1) x usr2(0/1) x
+div(0/2) x QCH ENABLE/max-EXPIRE x MANUAL gates x
+LHS port enables x SYSREG_BUSC DRCG=0xffffffff:
+prep41 always ret8/1001ms. Production cal offsets:
+SPDMA_QCH@BUSC+0x31a0, ACLK gate@0x212c (qchen
+original was correct; evt0-based spdma2 was wrong
+but redundant). LHS_AXI_P_PERIC0 (QCH@3174/gate@20d8
++ PERIC0 LHM QCH@300c/gate@201c) enables: no effect.
+SYSREG_BUSC (0x1A220000) is NWd-readable/writable;
+DRCG_EN=0 at boot, all-ones write no effect.
+Never overwrite live PLL_SHARED4 (crashes system;
+watchdog recovers, regs volatile). NWd writes to
+0x1A210000 abort (panic->watchdog).
+
+PL330 functional probe (DT node added, 1-cell reg):
+memcpy PASSES at defaults (BUSC ACLK + fabric->DRAM
+alive; QCH ENABLE=0 is bypass, as with PIO audio).
+PL330 slave->USI01: TX works via driver (madera
+residue tx=0), RX stalls: req fires ~once (2 bytes
+drained) then never re-fires despite FIFO full
+(CS0=WFP, DMALDP wait; SRC width/burst/SINGLE/BURST,
+DMA-first ordering, ENCLK, INT_EN bit1, 16B/64B
+packets all stall). USI01 core itself shifts fine
+via MMIO SK-sequence (RX bytes 0xFF, CLKREQ_ON
+already 1 in OPTION). Likely mainline s3c64xx 9820
+DMA watermark/fifo config issue — probably separate
+from SPDMA, whose engine does not use PL330-style
+req wires (packet doorbell/status).
+
+S-Boot-direct boot test attempted via recovery
+partition (lean ramdisk built+validated via fastboot
+boot; misc BCB written; key combos warm+cold): S-Boot
+ignores BCB and combos land in U-Boot fastboot
+(probably secure-boot signature check on unsigned
+recovery image). Abandoned; U-Boot audit-clean
+(no BUSC/SPDMA/BUS_COMPONENT refs in clk/board/dts).
+Boot partition untouched; misc + stock recovery
+restored and verified after test (md5 + ANDROID!
+magic). arg3 loop: first WriteRead stalls 1 s,
+subsequent SPIWrites EBUSY (channel wedged).
+
+Remaining suspects: SPDMA descriptor/bounce fetch
+fault on secure AXI read path (TZASC/SBIC static —
+identical by construction, paradox), or SPDMA-
+internal RX packet-complete wait tied to USI DMA
+req generation state that vendor NWd clk-init sets
+differently (exact cal table values for CMU_PERIC0
+USI clock domains not yet replicated bit-for-bit).
+Device left clean: mainline + stack, baseline
+prep62 ok / prep41 ret8.
+
+## Vendor clk-init values + SBIC/TZASC search (both negative)
+
+SBIC/TZASC/TZPC/S2MPU: no driver files, no DTS nodes,
+no config programming anywhere in vendor tree (only
+clock gate/QCH definitions in cal headers). Firewall
+config is firmware-static (BL31/S-Boot), identical
+both boots. Nothing for NWd to replicate.
+
+Vendor clk init (clk-exynos9820.c + cal-if): no forced
+mux/div/gate init values — registration reads back HW
+(S-Boot defaults, same in mainline boot). PLLs program
+on demand when a consumer enables a child clock
+(e.g. PL330 probe -> GATE_PDMA0 -> BUSC chain ->
+PLL_SHARED0 M/P/S + lock). Cal parents verified:
+CMU_TOP BUSC mux sel0-3 = shared0/1/2/4 divs; BUSC
+user mux sel0=oscclk,1=chain (default 1). BUSP divider
+@CMU_BUSC+0x1800 = 1 at boot (running); ratio 0 stops
+a critical clock (hang -> watchdog; recovered, regs
+volatile). QCH expire values not table-driven (max
+expire tested). Conclusion: no missed NWd-side init
+values exist; the 32-config matrix + LHS + DRCG +
+PL330-functional results stand. SPDMA stall remains
+unexplained (secure-side descriptor/fabric path with
+firmware-static config — paradox unresolved).
+Fingerprint blocked at prep41 ETIME; device clean.
+
+## PL330 RX-from-USI investigation (mainline)
+
+PL330 probed in mainline after adding DT node
+(1-cell reg; 2-cell caused amba EBUSY). Memcpy
+DRAM->DRAM PASSES at defaults (IRQ96 fires once).
+PL330 slave TX->USI01 FIFO works via s3c64xx
+driver (madera residue tx=0). PL330 RX-from-USI01
+FIFO stalls in every config tried (module
+gkiw-pl330rx, MMIO core start SK-equivalent):
+- SINGLE (burst=1): req fires once (edge at
+  RDY crossing), drains exactly 1 word (2B),
+  then waits forever (CS0=WFP, DMALDP).
+- BURST (4/16): DMALDPB never passes (buf0=00),
+  even DMA-first ordering and slow sclk (PSR=2499).
+- Swept: RDY_LVL field bits16-11 (0,1,4,8,16,24,
+  32,48,56,62), sclk PSR (0/249/2499), INT_EN bit1,
+  CLK_CFG ENCLK, SLAVE_SEL bit0 both ways, QCH/gate
+  kitchen sink, BUSC mux parents 0-3. All stall.
+- USI01 core shifts fine via MMIO (RX bytes 0xFF);
+  CLKREQ_ON already set (OPTION=3); MODE_CFG idle
+  already 0x786 (RDY_LVL=0 reset/driver value).
+- Vendor s3c64xx differs: prepare_dma maxburst =
+  4BURST_LEN(4) when len%(bpw*4)==0 + MODE_4BURST
+  set in enable_datapath; mainline always burst=1,
+  never sets 4BURST. Vendor PL330 fork also has
+  distinct slave_fifo handling (dma_map_resource).
+Likely mainline s3c64xx+PL330-on-9820 DMA bug
+(watermark/burst vs edge-style req); audio PIO
+fallback works. Proposed driver fix: vendor-style
+4BURST + RDY_LVL=fifo_depth/2 in DMA mode — needs
+kernel rebuild to test (not done). SPDMA stall is
+separate (packet engine, no DMALDP semantics).
+
+## SPDMA stall narrowed: engine never busy (timing proof)
+
+prep41 invoke = 1001 ms exactly (single 1 s poll).
+Idle-fail path would cost ~3 s and completion-fail
+~4 s (cascaded 21f0 aborts); observed 1 s with busy
+bit (SPDMA+0xd00) never asserted -> doorbell accepted
+by APB slave, engine core never starts (functional
+clock absent / instant AXI fault), status stuck.
+
+Live findings (gkiw-pllrd module):
+- PLL_SHARED0/1 regs are ZERO at mainline boot (never
+  programmed; S-Boot leaves them reset). SHARED2/4 on.
+  Programming SHARED0 (APLL0 params, locks) alone,
+  or +mux sel0/1/2/3, usr mux 0/1, div ratios 0/1/3/7,
+  QCH ENABLE+MAX EXPIRE, MANUAL gates, kitchen-sink
+  all-BUSC-QCH/gates: prep41 still ret8/1001ms.
+- Production (non-evt0) cal offsets: SPDMA_QCH@31a0,
+  ACLK gate@212c (qchen original correct; spdma2 used
+  evt0 offsets — invalid test, redo not needed as
+  qchen all1/man1 with production offsets also failed).
+- NWd writes to BUS_COMPONENT 0x1A210000 abort (panic
+  -> watchdog). Overwriting live PLL_SHARED4 (prog34
+  experiment) crashed system (watchdog reboot) — never
+  reprogram running PLLs; recovered, baseline intact.
+- U-Boot code audit: no CMU_BUSC/BUS_COMPONENT/SPDMA
+  references in clk/board/dts; FRATE shared PLLs.
+  U-Boot exonerated by audit + measurements.
+- No SPDMA reset reg in production CMU_BUSC map;
+  no PD nodes for PERIC0/BUSC in mainline DTS (1 PD
+  total); no ACPM/interconnect driver probed.
+
+Next: CON2 user-mux (CMU_BUSC+0x148) toggle; matrix
+usr×muxsel×div with PLL0 on; S-Boot-direct boot test
+(flash kernel to boot partition) only if matrix fails
+(U-Boot already audit-exonerated — low priority).

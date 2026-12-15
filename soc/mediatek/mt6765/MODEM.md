@@ -2993,3 +2993,79 @@ pos/content vs stock; then ADC measSum / EDALLOW_CNF.
   visibility (stock mdlogger config replay) or
   SPS RE (segment VA bases from LK tags - values
   runtime-only, now confirmed not DRAM-resident).
+
+## Update (Dec 15, session 116): attach + data WORKING
+
+Root causes found and fixed this session:
+
+1. **adbd CRC32 checksum bug (host transport dead ~2.5 h).**
+   Commit 0cc606d changed payload_cksum to CRC32 claiming
+   "modern hosts reject byte-sum".  Wire evidence (ACM
+   capture of /dev/kmsg): host CNXN data_checksum=0x5b44 is
+   the plain byte-sum; adbd computed CRC32 and rejected
+   every CNXN/OPEN ("bad checksum cmd=4e584e43 ... exp=
+   00005b44"), transport dropped after CNXN, exec-out
+   "closed".  All reviewer-fix A/B runs in that window were
+   invalid (empty polls were adbd, not the driver).
+   Fix: payload_cksum back to byte-sum both directions.
+   adbd also desyncs flakily under rapid exec-outs around
+   the mdk trigger (rx reassembly mid-packet after
+   transport_reset pipe drain); workaround: trigger mdk
+   via ACM console, restart host adb server on empty polls.
+
+2. **CLDMA/MCU clock gates were DISABLED by SET writes.**
+   ccci_gates_on wrote BIT(3) to IFR4_SET 0xa4 and BIT(17)
+   to IFR5_SET 0xc0; with mtk_clk_gate_ops_setclr semantics
+   SET write = disable, CLR write = enable.  CLDMA clock
+   stayed off (ao_cur0=0 in every log).  Fix: write CLR
+   regs 0xa8/0xc4 (also init.c md_gates_on).  Result:
+   ao_cur0!=0, CLDMA DL packets flow, and LTE attach
+   succeeds: +EPDN (byte-identical to stock), +EIAREG ME
+   ATTACH, CEREG 0,5 roaming, no errc EE.  The "MD-internal
+   attach denial" of sessions 99-115 was this gate pair
+   (MCU PM bclk / CLDMA bclk) all along.  CCIF bit20 ACK
+   idea dropped: vendor ISR also ACKs rch&0xFFFF only.
+
+3. **MD WDT disable base fix:** write MD_WDT_KEY to
+   c->mdrgu+0x100 (0x200f0100), was c->mdreg+0x100.
+
+4. **MDPM section levels** now written in ccci_dbm_init
+   (vendor init_md1_section_level values; indices 20/21/
+   22/23/35/36 at region+8; verified against stock smem
+   dump at smem+0xFFA8..).  No attach effect alone.
+
+5. **DHL start at HS2 disabled** (A/B): LD78_000 creation
+   + INFO_FILE rewrite persist with it off - trigger is
+   elsewhere (plain MD boot sequence), exonerated.
+
+6. **CCB ch7 kick** moved after ccci_ccif_reset (was wiped).
+
+7. **CLDMA RX poll bit fix:** test HWO bit0 (vendor
+   rx_collect), was bit7 (IOC) - RX packets were never
+   collected once the clock ran.
+
+8. **LHIF_MAPPING RPC 0x400d handler:** parse {net_if,
+   lhif_q}, reply [0,0] per vendor port_rpc.c.  (MD has
+   not sent it in our flow yet; handler ready.)
+
+9. **ccmni0 netdev** (raw IP, ARPHRD_NONE): UL = IP-only
+   TGPD buffer + netif=0 + HWO + UL_RESUME_CMD(0x34) on
+   PDN; DL = RXQ0 lhif_header(4B, netif=byte3&0x1f) + IP
+   -> netif_rx.  TX buffers allocated in cldma_start.
+
+10. **IP learning:** AT+EAPNACT=1,"plus","default",0 once
+    on DLCI1 (stock RIL order), then AT+CGCONTRDP=0 works
+    (byte-identical to stock: DNS 8.8.8.8/8.8.4.4, MTU
+    1500); AT+CGPADDR=0 gives the IPv4 (10.x, per-attach).
+    Poll cycle includes both (DLCI1).
+
+VERIFIED end-to-end (live_ping3 run): assign CGPADDR
+IPv4/32 to ccmni0, default route via dev, ping 8.8.8.8:
+2 transmitted, 2 received, 0% loss (56-179 ms);
+ccmni0 rx/tx 168B/2pkt; CLDMA tx slots + rx lhif-framed
+replies in dmesg.  **Working data connection on mainline.**
+
+Device left in LK fastboot with U-Boot 2ndstage in boot.
+Remaining cleanup: re-enable stripped AT stages as
+needed (attach/data work without them), experience-based
+hardening of adbd desync, IPv6/CLAT if wanted.

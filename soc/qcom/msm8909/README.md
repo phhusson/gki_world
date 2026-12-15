@@ -1207,21 +1207,40 @@ not apply here.  What exists:
 
 ### Storage crypto
 
-The SoC has a Qualcomm CE crypto engine (`crypto@720000` +
-CE BAM `dma-controller@704000`, stock `qcom,qcrypto`/`qcedev`),
-but mainline probing currently wedges the boot: with clocks
-enabled (branch votes accepted, halt acks seen) both BAM and
-QCE register reads stall the CPU from HLOS — consistent with
-TZ/XPU firewalling of the CE block that stock ABL normally
-configures (our U-Boot 2ndstage chain bypasses that setup).
-Both nodes are present-but-disabled pending that setup.
-Enable `CONFIG_CRYPTO_DEV_QCE` anyway for future work; with
-`CONFIG_CRYPTO_CHACHA20`/`CONFIG_CRYPTO_XTS` enabled, software
-throughput measured on hardware (AF_ALG, 16 MiB, best of 3):
-**ChaCha20 (NEON) ≈ 72 MB/s** vs AES-XTS generic ≈ 16 MB/s,
-AES-ECB ≈ 17 MB/s (Cortex-A53 here has no ARMv8 crypto
-extensions).  Use ChaCha20-based modes (e.g. ChaCha20-Poly1305
-or XChaCha) for storage encryption on this device.
+The SoC's Qualcomm CE crypto engine works on mainline (kernel
+commits `c4f316aca`, `6713bf1a2`).  Stock boots with FDE
+(`encryptable=footer` = dm-crypt) and its qcrypto/qcedev drivers
+use CE; mainline enables it via:
+
+* CE core registers are at **`0x73a000`** (downstream `qce50`
+  `qcryptohw_50.h` offsets are mainline `regs-v5.h` + `0x1A000`),
+  node `crypto@73a000`, `compatible = "qcom,crypto-v5.1"`, clocks
+  `iface`/`bus`/`core` = GCC_CRYPTO_{AHB,AXI,CLK}.
+* CE BAM at `0x704000`: `qcom,ee = <1>`, `qcom,num-ees = <2>`,
+  `num-channels = <16>`, `qcom,controlled-remotely`, no clocks,
+  pipes 4/5 (`dmas = <&cryptobam 4>, <&cryptobam 5>` = pipe pair
+  2 as in the stock DT).  Static channel/EE props are required so
+  the bam_dma probe does not read BAM registers before the
+  interconnect is voted (same class of bug as sc7280/sm8350,
+  where that read resets the device).
+* The QCE node must vote `interconnects = <&pcnoc MAS_CRYPTO
+  &bimc SLV_EBI>` (name "memory"): without the RPM NoC vote, both
+  BAM and CE register reads hang the CPU from HLOS.  The probe
+  calls `icc_set_bw` before touching CE registers; qce also keeps
+  the three GCC crypto clocks enabled (shared with the SCM node,
+  which toggles them around SMC calls).
+
+Verified on hardware: QCE 5.3.1 probes; `xts(aes)`, `cbc(aes)`,
+`ctr(aes)`, `ecb(aes)`, `sha256` (plus AEAD/HMAC) register at
+priority 175–275; XTS-AES-256 output matches a reference
+implementation and all ciphers roundtrip; SHA-256("abc") matches.
+AF_ALG throughput (16 MiB, best of 3, Cortex-A7): **AES-XTS
+~63–65 MB/s, CBC 63, CTR 63, ECB 66–69** vs **ChaCha20 NEON
+~72 MB/s** and generic AES-XTS ~16 MB/s.  s2idle still works with
+QCE active.  Either QCE AES-XTS or ChaCha20 easily keeps up with
+the ~80 MB/s eMMC read bandwidth; QCE AES-XTS additionally matches
+stock FDE and accelerates in-kernel users (fscrypt/dm-crypt).
+`CONFIG_CRYPTO_USER_API_HASH=y` is set so AF_ALG hash reaches QCE.
 
 ### Fingerprint sensor (Coretek FPS998)
 
