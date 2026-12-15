@@ -243,6 +243,32 @@ bounded by `vfp >= 0` and the 16-bit total field.  Tested on ac50fhe at 50,
 rapid 60<->100 Hz toggling logged no underflow or DSI errors, and the rate
 survived blank/unblank.  The DRM connector still advertises the boot mode.
 
+### BIMC bandwidth monitor
+
+The legacy Qualcomm BIMC bandwidth monitor (`qcom,bimc-bwmon2`) is
+supported by a small polling driver in `drivers/soc/qcom/bimc-bwmon.c`
+(`CONFIG_QCOM_BIMC_BWMON=y`).  It keeps the monitor interrupt masked and
+exposes the measured traffic as a read-only `bytes_per_sec` sysfs file on
+each monitor slice.  Each read takes a counter delta over `sample_ms`
+(module parameter `bimc_bwmon.sample_ms`, default 250 ms, range 10-500 ms).
+
+Monitor slices are indexed by BIMC hardware master port, at base
+`0x408000 + 0x4000 * mport`; the global interrupt/control block is at
+`0x401000`.  The board DTS instantiates:
+
+* master port 0 at `0x408000`: APSS/CPU traffic,
+  `/sys/devices/platform/soc@0/408000.bwmon/bytes_per_sec`.
+* master port 3 at `0x414000`: SNOC_BIMC_1 traffic, which carries the
+  MDP3 display fetch (and Venus) to EBI,
+  `/sys/devices/platform/soc@0/414000.bwmon/bytes_per_sec`.
+
+Verified on ac50fhe: with the panel scanning at 100 Hz the port 3 monitor
+reports ~276 MB/s (matching 720 x 1280 x 3 bytes x ~100 Hz), follows the
+dynamic refresh rate down through 72/60/50 Hz, and reads 0 when `fb0` is
+blanked.  Port 0 reports ~2.18 GB/s during a ~2.14 GB/s CPU memory load.
+The monitors count a single BIMC master port's traffic, not total DDR
+traffic, and do not vote for interconnect bandwidth.
+
 The mainline `msm` DSI host/PHY cannot be reused as-is: it is a component of
 the msm KMS (MDP5/DPU), while this SoC uses the standalone MDP3 pipe.
 
