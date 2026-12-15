@@ -73,7 +73,9 @@ Plaintext:
   loaded in Ghidra (project SKProj2, base 0xfffffffff0000000);
   Rizin project `skproj` as fallback. VBAR/dispatch, syscall
   table, devfs and the SPI driver are all disassemblable from
-  this plaintext image.
+  this plaintext image. The reconstructed image is checked in
+  at `artifacts/sk-full2.bin`; the FINGER TA disassembly is
+  `artifacts/ta.dis`.
 - SK string/rodata span 0x1c6378–0x2a0078: kernel exception
   strings (ESR_EL1/FAR_EL1), kallsyms-style symbols, signal
   names, `dev://spi` string at 0x29febd.

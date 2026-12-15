@@ -46,6 +46,19 @@ this folder is the deep evidence record for the FP SPI problem.
 | `08-reproduction.md` | Exact boot + stack-load + client commands to reproduce |
 | `09-remaining.md` | Ranked remaining hypotheses + what would falsify each |
 | `10-sk-memory-and-smc.md` | SK page allocator/region table, DMA bounce buffers, memory-map comparison, tz_cma/SMC hand-off ruled out |
+| `artifacts/sk-full2.bin` | Reconstructed SK image (0x50000 bytes): code segment at offset 0x0 (BL file 0x264000, load VA `0xfffffffff0000000`) + data segment at offset 0x40000 (BL file 0x2a4000); import in Ghidra at base `0xfffffffff0000000` |
+| `artifacts/ta.dis` | `objdump -d` of the FINGER trustlet ELF (`fp-ta.elf`, 164098 lines) |
+
+## Artifacts
+
+- `artifacts/sk-full2.bin`: rebuilt from the boot-LUN dump
+  `bl-sdb.img`; mapping: VA `0xfffffffff0000000` + off
+  `< 0x40000` → file `0x264000 + off`; VA off `>= 0x40000` →
+  file `0x2a4000 + (off - 0x40000)`. Project used for the
+  decompilation notes: Ghidra project `SKProj2`.
+- `artifacts/ta.dis`: disassembly of the FINGER TA ELF
+  (`fp-ta.elf`, base addresses as in the ELF; symbols from
+  `ta.dis` offsets are quoted throughout 03/05/07).
 
 ## Key identifiers (quick reference)
 
