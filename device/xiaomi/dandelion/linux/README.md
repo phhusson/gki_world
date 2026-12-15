@@ -96,6 +96,42 @@ The sysfs bring-up interface remains at
   10,077,696 bytes full).
 - `regs` and `info` — register snapshot and capture statistics.
 
+## Rear camera
+
+The rear (main) camera is a Hynix Hi-1337 (Hi1337) 13 MP sensor at I2C2
+address `0x20` (8-bit write address `0x40`), on CSI port 1 (`SENINF_3`),
+4-lane RAW10 at 24 MHz MCLK (GPIO99) with reset GPIO101.  Sensor registers
+`0x0716`/`0x0717` read raw ID `0x1337`; the stock `hynix_hi1337_iiii` driver
+reports `0x133a`, and the module EEPROM at I2C2 `0x54` reports vendor ID
+`0x07` from register `0x0001`.  `patches/0024` extends
+`mediatek,mt6765-camera` to drive this sensor over the Linux I2C2 adapter,
+sharing the SENINF/CAMSV/MIPI/LARB3 resources and clocks with the front
+camera.  The DT node is `/sys/bus/platform/devices/camera-main`.
+
+The driver registers `/dev/video1` with the same `V4L2_PIX_FMT_SGRBG10`
+format (10-bit Bayer GRBG as little-endian 16-bit samples, `0..1023`, two
+bytes per pixel).  It supports vb2 mmap/read/dmabuf streaming at preview
+2104x1560 and full 4208x3120.  V4L2 controls expose `Exposure` (`7..3315`)
+and `Analogue Gain` (`0..240`); digital gain is accepted as a no-op for this
+sensor.  Full resolution uses 25 MiB per buffer, so only one full-size buffer
+fits the board's 32 MiB CMA pool.  The sysfs interface mirrors the front
+camera at `/sys/bus/platform/devices/camera-main`:
+
+- `capture` — write `1` to run one capture with the current mode.
+- `mode` — `preview` (2104x1560, default) or `full` (4208x3120).
+- `test_pattern` — write `1` to enable the vendor sensor test-pattern
+  register sequence.
+- `frame` — last frame; width x height little-endian 16-bit RAW10 samples
+  (`0..1023`), `2 * width` bytes per line (6,564,480 bytes preview,
+  26,257,920 bytes full).
+- `regs` and `info` — register snapshot and capture statistics.
+
+Verified on-device: Hi-1337 detection (`0x1337` raw / `0x133a` variant ID and
+EEPROM vendor `0x07`), preview and full RAW captures with CAMSV `PASS1_DONE`,
+V4L2 read streaming from `/dev/video1`, and front-camera preview/V4L2 capture
+before and after rear captures.  Both camera nodes share one hardware pipeline
+and reject concurrent captures with `-EBUSY`.
+
 ## Flash LED
 
 The rear flash/torch LED is a GPIO-controlled Silergy SY7803 with no

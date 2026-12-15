@@ -101,6 +101,7 @@
 	 */
 	cam_front: camera-front@1a040000 {
 		compatible = "mediatek,mt6765-camera";
+		sensor-model = "hi556";
 		pinctrl-names = "default";
 		pinctrl-0 = <&cam_front_pins>;
 		reset-gpios = <&pio 102 GPIO_ACTIVE_HIGH>;
@@ -139,6 +140,51 @@
 		reg-names = "seninf", "camsv", "mipi-rx", "i2c", "larb3";
 		interrupt-parent = <&sysirq>;
 		interrupts = <GIC_SPI 88 IRQ_TYPE_LEVEL_LOW>;
+		status = "okay";
+	};
+
+	/*
+	 * Rear camera: Hynix Hi-1337 (13 MP, 4-lane RAW10) on I2C2 address
+	 * 0x20, CSI port 1 (SENINF_3 @ 0x1a042000), MCLK0 (GPIO99) and reset
+	 * GPIO101.  Shared SENINF/CAMSV/MIPI/LARB3 resources are inherited
+	 * from cam_front.
+	 */
+	cam_main: camera-main {
+		compatible = "mediatek,mt6765-camera";
+		sensor-model = "hi1337";
+		mediatek,camera-hw = <&cam_front>;
+		mediatek,i2c-bus = <&i2c2>;
+		sensor-addr = <0x20>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_main_pins>;
+		reset-gpios = <&pio 101 GPIO_ACTIVE_HIGH>;
+		dovdd-supply = <&mt6357_vcamio_reg>;
+		dvdd-supply = <&mt6357_vcamd_reg>;
+		avdd-supply = <&mt6357_vcama_reg>;
+		power-domains = <&spm MT6765_POWER_DOMAIN_CAM>;
+		clocks = <&topckgen CLK_TOP_CAMTG_SEL>,
+			 <&topckgen CLK_TOP_USB20_192M_D8>,
+			 <&topckgen CLK_TOP_SENINF_SEL>,
+			 <&topckgen CLK_TOP_UNIVPLL2_D2>,
+			 <&topckgen CLK_TOP_CAMTM_SEL>,
+			 <&camsys CLK_CAM>,
+			 <&camsys CLK_CAMTG>,
+			 <&camsys CLK_CAM_SENINF>,
+			 <&camsys CLK_CAMSV0>,
+			 <&camsys CLK_CAMSV1>,
+			 <&camsys CLK_CAMSV2>,
+			 <&camsys CLK_CAM_LARB3>,
+			 <&mmsys CLK_MM_SMI_CAM>,
+			 <&apmixedsys CLK_APMIXED_MIPIC0_26M>,
+			 <&apmixedsys CLK_APMIXED_MIPIC1_26M>,
+			 <&apmixedsys CLK_APMIXED_MIPID0_26M>,
+			 <&infracfg CLK_IFR_I2C_AP>,
+			 <&infracfg CLK_IFR_AP_DMA>;
+		clock-names = "mclk", "mclk_src", "seninf_sel", "seninf_src",
+			      "camtm_sel", "cam", "camtg", "seninf",
+			      "camsv0", "camsv1", "camsv2", "larb3",
+			      "mm_smi_cam", "apmipi0", "apmipi1", "apmipid0",
+			      "i2c", "i2c_dma";
 		status = "okay";
 	};
 };
@@ -267,6 +313,13 @@
 		pins-i2c4 {
 			pinmux = <0x6901 0x6a01>;
 			bias-pull-up;
+		};
+	};
+
+	/* Rear camera: GPIO99 CMMCLK0 and GPIO101 reset */
+	cam_main_pins: cam-main-pins {
+		pins {
+			pinmux = <0x6301 0x6500>;
 		};
 	};
 };
