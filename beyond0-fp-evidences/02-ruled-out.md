@@ -53,11 +53,14 @@ ISPENDR12=0. Writing IGROUPR12 bit30 from NWd is also ignored
 (secure-bank locked). Full IPRIORITYR scan (INTID 32..639):
 128 reads of 0x00, all in unimplemented range ≥512 — no
 Group0-visible SPIs. Polling ISPENDR12 bit30 during arg2:
-IRQ never fires (consistent with PIO polling; vendor driver
-uses IRQ only on DMA path). Stock confirmation (GSI, vendor
-kernel, successful FP unlock): /proc/interrupts GIC 414
-(spi-s3c64xx registered by NWd driver) stays 0 on all CPUs
-after unlock — stock transfers are PIO-polled too. ACPM
+IRQ never fires — expected, because SK's SPI driver (SPDMA
+path or its PIO branch) polls status registers and never
+enables the USI interrupt; the NWd vendor spi-s3c64xx uses IRQ
+only on its own DMA path, which is not used for FP. Stock
+confirmation (GSI, vendor kernel, successful FP unlock):
+/proc/interrupts GIC 414 (spi-s3c64xx registered by NWd
+driver) stays 0 on all CPUs after unlock — the real transfer
+happens inside SK via SPDMA, status-polled. ACPM
 debugfs log_level readback is counter-like garbage; writes
 have no effect (not a usable knob). EL3 firmware (identical in both
 chains — S-Boot-direct boots fail the same) owns the secure
@@ -73,20 +76,29 @@ bit of the wrong IRQ register — no-op either way.
   [35:32], programmed per-transfer by whoever owns the DMAC.
   Stock NWd leaving stale values doesn't affect SK → SK programs
   its own. Irrelevant here (see next).
-- Vendor threshold (spi-s3c64xx): len ≤ fifo_lvl (64B) → PIO
-  polling (`use_dma=0`); DMA only above. FP reg transfers are
-  3–9 bytes → PIO. Empirically PL330 untouched during invokes
-  (see 01). NWd channel reservations (stock) don't gate SK.
+- Vendor NWd threshold (spi-s3c64xx: len ≤ 64B → PIO) applies
+  to the normal-world driver only, not to SK. SK's own SPI
+  driver (WriteRead 0x363c) chooses DMA vs PIO from the DMA
+  flag in the TA's SPI cfg (ctx+0x18); the FINGER TA hardcodes
+  DMA=1, so **every** transfer (including the 3–9 byte register
+  transfers) runs on SK's DMA engine. That engine is SPDMA at
+  phys 0x1A2D0000, identified from SK's device table (VA
+  0x489b8 hwctx, +0x00 = engine base), not from stock DTS.
+  So PL330/PDMA0 staying untouched during invokes is expected,
+  and the earlier "FP transfers are PIO" conclusion was wrong.
+- SPDMA is TZPC-protected from NWd (0x1A2D0000 reads abort);
+  its clock domain is GATE_SPDMA/SPDMA_QCH (ACPM/QCH, parent
+  UMUX_CLKCMU_BUSC_BUS). SPDMA init 0x2158 (BUS_COMPONENT
+  0x1A210208/218) also aborts from NWd. Clocks/QCH/gates were
+  replicated/swept anyway (see 07) with no effect.
 - etspi driver's own DMA-clock enable (`fp_spi_dma="apb_pclk"`)
   is compiled only for EXYNOS7870/7880; on 9820 it's absent.
-- SPDMA (secure PL330, separate from PDMA0): exists as a clock
-  domain (`GATE_SPDMA`/`SPDMA_QCH` in vendor-clk.c, parent
-  UMUX_CLKCMU_BUSC_BUS) but has **no DT node/base address** in
-  stock DTS (only pdma0@0x1A2E0000 + abox/vts/dp DMA nodes).
-  Candidate base 0x1A2F0000 reads all-zero (masked or hole);
-  0x1A2D0000 aborts. Unverifiable from NWd. Moot for current
-  transfers if PIO threshold holds (≤64B); would matter only
-  for large image DMA once basic SPI works.
+- PL330 (the *non-secure* engine at 0x1A2E0000) was brought up
+  separately in mainline on 2026-12-15 (DT node + s3c64xx
+  4BURST/alignment fix): memcpy and aligned slave TX/RX to the
+  USI01 FIFO complete. That proves the BUSC→PERIC0 DMA fabric
+  path is alive in mainline; it does not change the SPDMA
+  failure (different engine, secure-only).
 
 ## Sensor power + GPIOs
 - LDO gph1-0, RST gpg0-7, SLEEP gpg0-6: S-Boot leaves them inputs;
@@ -169,3 +181,22 @@ CS47L93 codec (spi0.0, madera driver) programmed over SPI,
 audio verified end-to-end. USI16 controller probed (no client
 driver bound). NWd exynos-usi/spi machinery is proven good;
 failure is specific to secure-owned USI00 inside SK.
+PL330 4BURST + alignment-gated SPI DMA now also works on
+mainline (driver patch in device/samsung/beyond0lte/linux/):
+PL330 memcpy, aligned 64/128B spidev transfers, and IRQ
+fallback for unaligned lengths all complete cleanly (see 07).
+
+## SK heap memory overlap / missing memory-registration SMC
+SK's SPI bounce buffers are one-page allocations from its own
+boot-configured heap (region table at 0x52770, populated only
+by SK boot init f9d4->0b4c->13bfc/13c60; no SMC/runtime path
+adds regions). S-Boot's runtime DTB gives Linux the same
+memory windows as our mainline DTS, and the likely secure
+carveouts (0xbab00000..0xc0000000, 0xe0000000..0xe1900000)
+are outside Linux RAM in both kernels, so NWd cannot allocate
+over SK's heap. The only vendor tzdev call registering a
+kernel-allocated area with SK (tz_cma.c, SMC_MEM_REG) is
+compiled out in stock (CONFIG_TZDEV_CMA=n on beyond0lte and
+magisk defconfigs); SHMEM_LIST SMCs only carry WSM page lists
+(working), and SMC_RESERVED_RANGE_* is unused. Full analysis:
+10-sk-memory-and-smc.md.

@@ -66,19 +66,54 @@ Plaintext:
   rodata contains "Secure Payload" loader, EFUSE, spi_csmc_hdr)
 - Both CSMC packages (generic + FP_CSMC — see 04)
 - startup_loader ELF (~0x2d8027) + container region
-- SK-rodata-bearing span 0x1c6378–0x2a0078: kernel exception
-  strings (ESR_EL1/FAR_EL1), kallsyms-style symbols
-  (_raw_spin_lock…), signal names, `dev://spi` string at
-  0x29febd — but no vector table, no ADRP/ADR xrefs from
-  plaintext code, binary table data at its head.
+- SK kernel image: code segment at file 0x264000 (loaded at
+  VA 0xfffffffff0000000) and data segment at 0x2a4000 (VA
+  0xfffffffff0040000). Reconstructed as `/tmp/opencode/
+  sk-full2.bin` (code 0x0-0x40000, data from 0x40000) and
+  loaded in Ghidra (project SKProj2, base 0xfffffffff0000000);
+  Rizin project `skproj` as fallback. VBAR/dispatch, syscall
+  table, devfs and the SPI driver are all disassemblable from
+  this plaintext image.
+- SK string/rodata span 0x1c6378–0x2a0078: kernel exception
+  strings (ESR_EL1/FAR_EL1), kallsyms-style symbols, signal
+  names, `dev://spi` string at 0x29febd.
 
 Encrypted:
 - Span 0x210000–0x24ffff (~256 KB, entropy 8.0): the Secure
   Payload S-Boot loads (decrypted by BL31/S-Boot with eFuse
-  keys). **No `tlSecSPI*` strings anywhere in the dump** —
-  blowfish driver code/strings are in the encrypted span or
-  obfuscated; not disassemblable from flash.
+  keys). It sits *before* the plaintext SK code and is not
+  needed for the SPI-path analysis.
 - Other LUNs: sdc empty, sdd empty, sde = PIT.
+
+## SK SPI driver (blowfish) as reconstructed
+
+- TA→SK path: libteesl `TEES_*` → libtzsl ioctl IPC → SK devfs
+  (`dev://spi`, file+32→+24→+24→ops+56) → SPI ioctl dispatcher
+  `0x2cc1c`: nr0 SetConfig (0x2de4), nr1 write (0x2f78),
+  nr2 read (0x32d0), nr3 WriteRead (0x363c).
+- Per-port context array at SK VA 0x4d138 (48 bytes/port),
+  port0 = USI00 (device table @VA 0x48260, phys 0x10450000).
+  `+0x18` = DMA flag (from TA SPI cfg byte 7 via SetConfig);
+  `+0x1c` = bpw; `+0x24` = mode word.
+- SetConfig writes ~9 MMIO regs at USI +0x00/0x04/0x08/0x0c/
+  0x10/0x20/0x24/0x28/0x2c (mode 0x786 with DMA, 0x780
+  without) and stores the DMA flag.
+- WriteRead (0x363c) has **two paths**: DMA (flag==1) uses SK's
+  SPDMA engine at phys **0x1a2d0000** (hwctx @0x489b8;
+  doorbell +0xd08/+0xd0c/+0xd04; idle poll 0x21f0; completion
+  poll 0x2624 on status +0x100+8*slot, 1 s → −62) with
+  one-page bounce buffers from SK's own allocator (see 10).
+  PIO (flag!=1) never touches SPDMA: it loops over the
+  transfer, polling/writing FIFO USI+0x18 and reading +0x1c,
+  using PACKET_CNT +0x20 and status +0x14 (0x29d0/0x29a4/
+  0x2a04/0x2b10).
+- The FINGER trustlet hardcodes DMA=1 in its static SPI cfg
+  (TA VA 0x1152a8, byte +7 = 1; file offset 0x1052af in
+  fp-ta.elf) and nothing in its command surface or code writes
+  that byte, so PIO cannot be selected at runtime; deploying a
+  patched TA is hash-rejected.
+- `TEES_SPIDMAInit`/`ClockEnable` in libteesl are stubs; all
+  DMA setup is SK-internal.
 
 ## EL3 legacy SMCs tested
 

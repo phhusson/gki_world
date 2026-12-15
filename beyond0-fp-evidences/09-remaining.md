@@ -64,15 +64,25 @@ build.prop values into props.store would have no consumer.
 Store currently holds only the 5 daemon self-registration
 entries. Closed by log evidence.
 
-## 3. Vendor NWd tzdev probe-time SMCs
+## 3. Vendor NWd tzdev probe-time SMCs — CLOSED (2026-12-15)
 
-Diff vendor tzdev driver SMC sequence vs our port at probe/
-connect (SYSCONF flags checked superficially — match).
-Any extra SK registration SMC for secure SPI devices would
-have shown as FP-path-specific calls; none found in
-spi/etspi/usi drivers. Falsifier: full vendor tzdev source diff
-(drivers/misc/tzdev from universal9820 mirror). Effort: low
-(fetch + diff); prior: low.
+tzdev SMC surface audited: MEM_REG (14) and SHMEM_LIST_REG/RLS
+(6/7) are the only memory-related commands; they carry the WSM
+buffers (tz_mem) and are implemented/working in our port (TA
+deploy/open, cmd1/cmd16, keymaster, ACSD, SRPMB). The only
+call that registers a kernel-allocated *area* with SK is
+tz_cma.c (SMC_MEM_REG of a CMA block), and stock's
+exynos9820-beyond0lte(+magisk) defconfigs set
+# CONFIG_TZDEV_CMA is not set — stock never performs it.
+SMC_RESERVED_RANGE_START/END are unused constants. SK's own
+heap region table is populated only at boot from S-Boot
+boot-info (xrefs: 13c60/133d4 reachable only from 0xb4c); no
+runtime/SMC path can add regions. Memory maps: S-Boot runtime
+DTB = mainline DTS = /proc/iomem windows; secure gaps are
+outside Linux RAM, so NWd cannot allocate SK's bounce pages.
+See 10-sk-memory-and-smc.md. (Missing-SMC hypothesis also
+contradicts the symptom: never-busy doorbell, not copy/WSM
+faults.)
 
 ## 4. FINGE\x02 variant is the working TA in stock
 
@@ -120,4 +130,6 @@ stock's own kernel blob — see 02), GIC routing (secure-bank
 locked, identical EL3 init), DMA/clocks/wrappers (PIO proven),
 idle-IP (already active, sleep-only mechanism), debug-UART
 mode flip (no writer exists; stock probes serial0 too),
-log levels (no knob; irrelevant to function).
+log levels (no knob; irrelevant to function), missing
+memory-handoff SMC / SK-heap overlap (tz_cma compiled out in
+stock, region table boot-only, maps disjoint — see 10).

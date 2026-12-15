@@ -705,6 +705,27 @@ pdma0 node + spi_2 dmas; kept):
   (prep62 ret62 ok, prep41 ret8/1001ms). SPDMA stall
   unaffected by this fix.
 
+## SK heap / bounce buffers / SMC hand-off (see 10)
+
+SK allocates the SPI DMA bounce buffers (one page each for
+prep41/prep42) from its own page allocator over a boot-time
+region table (0x52770.., entries {phys, SK VA, size, bitmap});
+the ranges are copied from S-Boot's boot-info at SK startup
+(f9d4 -> 0b4c -> 13bfc/13c60; xrefs show no runtime/SMC path
+that adds regions).  S-Boot's runtime DTB gives Linux exactly
+the same memory windows as our mainline DTS (verified from
+~/tmp/s10e/fdt.bin and /proc/iomem); the secure gaps
+(0xbab00000..0xc0000000, 0xe0000000..0xe1900000) are outside
+Linux RAM in both kernels.  The only vendor tzdev call that
+registers a kernel-allocated area with SK (tz_cma.c,
+SMC_MEM_REG) is compiled out in stock
+(CONFIG_TZDEV_CMA=n on beyond0lte and magisk defconfigs);
+SMC_SHMEM_LIST_* only carries WSM page lists (working in our
+flow), and SMC_RESERVED_RANGE_* is unused.  So no missing
+memory-handoff SMC, and NWd cannot allocate SK's heap area —
+also the never-busy SPDMA symptom is not a wrong-buffer
+signature.  Details and function map: 10-sk-memory-and-smc.md.
+
 ## SPDMA stall narrowed: engine never busy (timing proof)
 
 prep41 invoke = 1001 ms exactly (single 1 s poll).

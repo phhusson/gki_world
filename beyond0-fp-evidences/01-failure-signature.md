@@ -65,5 +65,10 @@ transfer, not in any pre-transfer check.
 
 NWd poll of PL330 (0x1A2E0000) during cmd16 arg2: 1.18M samples,
 zero channel activity; sticky SA/DA/CC/INTSTATUS/ES/FTM remain
-0 after invoke. SK never programs DMA for these transfers
-(PIO path — see 02-ruled-out.md §DMA).
+0 after invoke. This is expected: SK's SPI driver does not use
+PL330 at all. Its DMA path uses the secure-only SPDMA engine at
+phys 0x1A2D0000 (SK device table hwctx @VA 0x489b8; doorbell
++0xd08/+0xd0c, completion status +0x100+8*slot polled for 1 s
+with no interrupt). The 1001 ms prep41 duration is exactly that
+single SPDMA completion poll; PL330/PDMA0 is a separate,
+non-secure engine (see 02 §DMA and 07 for the SPDMA details).

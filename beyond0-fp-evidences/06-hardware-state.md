@@ -68,4 +68,16 @@ programmed per-transfer by the owning driver — SK for its own).
 Channel regs DS=0x0+n*8 (state), CPC=0x104+n*8,
 SA=0x400+n*0x20, DA=0x404+n*0x20, CC=0x408+n*0x20:
 all zero/stopped before and after FINGER invokes (see 01, 02).
-NWd kernel: CONFIG_PL330_DMA=y but no DT node → never probes.
+NWd kernel: CONFIG_PL330_DMA=y; a `pdma0@1a2e0000` DT node
+and `dmas` on `&spi_2` were added on 2026-12-15, so PL330 now
+probes (DMAC-341330, 8 chans, GIC_SPI 64/INTID 96). Verified
+functional: DRAM→DRAM memcpy passes at default clocks; PL330
+slave TX/RX to the USI01 (madera) FIFO completes for aligned
+buffers once the controller is put in 4-byte burst mode.
+RX stalls seen earlier were a mainline spi-s3c64xx config bug
+(no S3C64XX_SPI_MODE_4BURST, maxburst=1), fixed by
+`spi-s3c64xx-exynos9820-dma.patch` (4BURST + maxburst=4 +
+alignment gate: 4-beat bursts require len and buffers aligned
+to (bpw/8)*4 or PL330 faults with FTC data_write_err =
+0x20000 on an unaligned buffer). PL330 IRQ 96 fires for DMA
+completions. USI00 remains secure-owned (SPDMA, not PL330).

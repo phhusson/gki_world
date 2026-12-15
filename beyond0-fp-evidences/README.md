@@ -22,6 +22,15 @@ this folder is the deep evidence record for the FP SPI problem.
   status check there.
 - Remaining explanations are SK-internal (encrypted image) or
   blind spots (property forwarding). See `09-remaining.md`.
+- Two adjacent findings from 2026-12-15: SK's SPI DMA engine is
+  SPDMA at 0x1a2d0000 (not PL330, not USI-internal), and its
+  bounce buffers are one-page allocations from SK's own
+  boot-configured heap, not from any NWd-registered area. No
+  memory-handoff SMC exists (tz_cma is compiled out in stock);
+  S-Boot's Linux memory windows match our DTS exactly, so NWd
+  cannot allocate over SK's heap. See `10-sk-memory-and-smc.md`
+  and `07-differential-tests.md`. Mainline PL330/s3c64xx SPI DMA
+  was fixed separately (4BURST + alignment gate).
 
 ## Contents
 
@@ -36,6 +45,7 @@ this folder is the deep evidence record for the FP SPI problem.
 | `07-differential-tests.md` | esecom / Samsung Pay / MST / PROCA / phys:// survey / gating experiment |
 | `08-reproduction.md` | Exact boot + stack-load + client commands to reproduce |
 | `09-remaining.md` | Ranked remaining hypotheses + what would falsify each |
+| `10-sk-memory-and-smc.md` | SK page allocator/region table, DMA bounce buffers, memory-map comparison, tz_cma/SMC hand-off ruled out |
 
 ## Key identifiers (quick reference)
 
@@ -55,8 +65,13 @@ this folder is the deep evidence record for the FP SPI problem.
 
 ## Current device state
 
-Phone booted (S-Boot fastboot → kernel), stack loaded
-(tzdev + srpmb + fpclkhold + fppwr + tzdaemon/tzts), baseline
-cmd16 arg2 = −1 fast return. Heartbeat running on host.
+Phone booted via S-Boot → U-Boot fastboot → kernel image
+`/tmp/opencode/b0lte-adb4.img` (mainline kernel with the
+PL330/s3c64xx 4BURST+alignment DMA fix, pdma0/spi_2 DT, plus
+the existing ramdisk); stack loaded (tzdev + srpmb + fpclkhold
++ fppwr + fpdevctrl + fpdiag2 + tzdaemon/tzts via propshim2,
+ACSD Ready); baseline prep62 = 62 (ok), prep41 = ret8 /
+1001 ms. b0lte-adb3.img remains the pre-fix fallback image.
+Heartbeat running on host.
 Snapshots: `.bootloader/tzdev-fp-wip{6,7,8,9}-20261213.tar.gz`,
 `.bootloader/tas-stock-20261213.tar.gz`.
