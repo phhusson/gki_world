@@ -104,3 +104,7 @@ route_headphones() {
 		sleep 1
 	done
 ) &
+
+# Bring up cellular data once the modem is registered and audio is configured.
+[ -x /bin/gkiw-modem-data-up ] &&
+	/bin/gkiw-modem-data-up > /tmp/modem-data.log 2>&1 &

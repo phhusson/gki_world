@@ -166,6 +166,26 @@ runtime; build it with `global/harness/linux/fetch-armv7-root.sh` and pass
 `ARMV7_ROOT=~/armhf-root` to the initramfs builder. The scan can take up to a
 minute, so keep the host heartbeat running.
 
+### Cellular data
+
+Mobile data works through the QMI **DPM Open Port** trigger followed by QMI
+over the `DATA5_CNTL` rpmsg channel (`/dev/rpmsg0`), with the bearer on the
+BAM-DMUX raw-IP interface `wwan0`. Putting the APN in the per-user initramfs
+overlay at `/etc/gkiw/modem-apn` (for example
+`~/.config/gkiw/overlay/etc/gkiw/modem-apn`) makes the boot hook run
+`gkiw-modem-data-up` in the background after audio setup. The script waits for
+modem registration and PS attach, sends the DPM Open Port request, starts the
+IPv4 call with `--wds-start-network`, reads `--wds-get-current-settings`, and
+configures the `wwan0` address, gateway route and DNS. Keep `qmicli` 1.39.1 in
+`ARMV7_ROOT` (build it with `global/harness/linux/build-qmicli.sh`) and, for
+the device's stock baseband, enable `/etc/gkiw/use-device-fw` in the same
+overlay. See [`soc/qcom/msm8909`](../../../../soc/qcom/msm8909/README.md) for
+the details and the earlier failed SMD/SMSM attempts.
+
+Verified on this unit with a roaming data-only LTE SIM (PLUS home network,
+registered on Orange F): packet attach, IPv4 bearer, ICMP and HTTP/HTTPS over
+`wwan0` all work, with the WDS modem packet counters incrementing.
+
 ## GNSS
 
 The modem Q6 exposes the QMI Location service (`Location service (~ PDS v2)`,

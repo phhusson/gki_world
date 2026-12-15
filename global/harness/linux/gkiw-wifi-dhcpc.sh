@@ -9,10 +9,19 @@ bound|renew)
 	if [ -n "$router" ]; then
 		busybox route add default gw "$router" dev "$interface" 2>/dev/null
 	fi
-	: > /etc/resolv.conf
+	tmp=/tmp/resolv.conf.$$
+	if [ -f /etc/resolv.conf ]; then
+		cat /etc/resolv.conf > "$tmp"
+	else
+		: > "$tmp"
+	fi
 	for d in $dns; do
-		echo "nameserver $d" >> /etc/resolv.conf
+		[ -n "$d" ] || continue
+		grep -q "^nameserver[[:space:]]*$d\$" "$tmp" ||
+			echo "nameserver $d" >> "$tmp"
 	done
+	cp "$tmp" /etc/resolv.conf
+	rm -f "$tmp"
 	;;
 deconfig)
 	busybox ifconfig "$interface" 0.0.0.0 2>/dev/null

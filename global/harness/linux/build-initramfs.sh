@@ -24,6 +24,9 @@
 # (wpa_supplicant, wpa_cli, libnl, libssl, ...) comes from ARMV7_ROOT
 # (fetch-armv7-root.sh installs it).
 #
+# gkiw-modem-data-up brings up an IPv4 cellular data call on wwan0 when the
+# local overlay provides /etc/gkiw/modem-apn.
+#
 # AC50FHE_FW=/path/to/fw (default ~/tmp/ac50fhe-fw) adds the WCNSS firmware
 # from non-hlos/image/wcnss.* and WCNSS_qcom_wlan_nv.bin to
 # /lib/firmware/qcom. The blobs are extracted from the stock ROM dump.
@@ -150,6 +153,7 @@ chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-i2c" "$TMP/root/bin/gkiw-adbd" "$T
 
 cp "$ROOT/global/harness/linux/gkiw-modem-up.sh" "$TMP/root/bin/gkiw-modem-up"
 cp "$ROOT/global/harness/linux/gkiw-modem-scan.sh" "$TMP/root/bin/gkiw-modem-scan"
+cp "$ROOT/global/harness/linux/gkiw-modem-data-up.sh" "$TMP/root/bin/gkiw-modem-data-up"
 cp "$ROOT/global/harness/linux/gkiw-smd-prealloc.sh" "$TMP/root/bin/gkiw-smd-prealloc"
 cp "$ROOT/global/harness/linux/gkiw-mic-on.sh" "$TMP/root/bin/gkiw-mic-on"
 cp "$ROOT/global/harness/linux/pet-wdt.sh" "$TMP/root/bin/pet-wdt"
@@ -157,7 +161,8 @@ cp "$ROOT/global/harness/linux/logcat.sh" "$TMP/root/bin/logcat"
 cp "$ROOT/global/harness/linux/gkiw-wifi-up.sh" "$TMP/root/bin/gkiw-wifi-up"
 cp "$ROOT/global/harness/linux/gkiw-wifi-dhcpc.sh" "$TMP/root/bin/gkiw-wifi-dhcpc"
 chmod +x "$TMP/root/bin/gkiw-modem-up" "$TMP/root/bin/gkiw-modem-scan" \
-	"$TMP/root/bin/gkiw-smd-prealloc" "$TMP/root/bin/gkiw-mic-on" "$TMP/root/bin/pet-wdt" \
+	"$TMP/root/bin/gkiw-modem-data-up" "$TMP/root/bin/gkiw-smd-prealloc" \
+	"$TMP/root/bin/gkiw-mic-on" "$TMP/root/bin/pet-wdt" \
 	"$TMP/root/bin/logcat" "$TMP/root/bin/gkiw-wifi-up" "$TMP/root/bin/gkiw-wifi-dhcpc"
 
 if [ -n "${RMTFS:-}" ] && [ -x "$RMTFS" ]; then

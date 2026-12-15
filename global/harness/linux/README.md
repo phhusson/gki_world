@@ -74,6 +74,11 @@ Local/secret files can be layered in without touching git:
   `/etc/wpa_supplicant/wpa_supplicant.conf` directly (hex SSID, PBKDF2-hashed
   PSK, mode 0600) and `gkiw-wifi-up` runs `wpa_supplicant` plus DHCP on
   `wlan0` at boot.
+- Put `/etc/gkiw/modem-apn` (and board-local flags such as
+  `/etc/gkiw/use-device-fw`) in the local overlay to enable cellular data:
+  the MSM8909 boot hook runs `gkiw-modem-data-up`, which sends the QMI DPM
+  Open Port request, starts an IPv4 WDS call over `/dev/rpmsg0` and configures
+  the BAM-DMUX `wwan0` bearer.
 
 Pack it with a Linux `Image` and the dev DT as usual (see
 `docs/bringup.md`). The resulting boot image is a development image; the

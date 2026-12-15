@@ -800,7 +800,59 @@ full `--nas-network-scan` still returns the surrounding PLMNs (verified:
 MCC 208, MNC 1/10/15/20 with Orange/SFR/BYTEL). A scan can take up to a
 minute.
 
-## Cellular data (QMUX over SMD)
+## Cellular data
+
+### Working path: DPM Open Port + BAM-DMUX
+
+The missing step for mobile data is a **QMI DPM Open Port** request over QRTR.
+Before it the modem never allocates `DATA5_CNTL`, and WDS over QRTR returns
+`InvalidOperation`.  Once DPM maps the embedded control port `DATA5_CNTL` to
+BAM-DMUX channel 0, the modem allocates the SMD channel and opens the data
+path:
+
+```sh
+qmicli -d qrtr://0 --dpm-open-port='ctrl-ep-type=embedded,ctrl-ep-iface-number=0,ctrl-port-name=DATA5_CNTL,hw-data-ep-type=bam-dmux,hw-data-ep-iface-number=0,hw-data-rx-id=5,hw-data-tx-id=4'
+```
+
+The `DATA5_CNTL` rpmsg channel is bound by `rpmsg_chrdev` and exposed as
+`/dev/rpmsg0` (its `/sys/class/rpmsg/rpmsg*/name` is `DATA5_CNTL`).  QMI works
+directly over that device.  The WDS client must bind to the BAM-DMUX data port
+and start the network on the same allocated client ID (reusing it with
+`--client-cid` works over rpmsg; over QRTR the client context is separate):
+
+```sh
+# APN is site-specific; keep it in /etc/gkiw/modem-apn via the local overlay.
+out=$(qmicli -d /dev/rpmsg0 \
+    --wds-bind-mux-data-port='mux-id=0,ep-type=bam-dmux,ep-iface-number=0' \
+    --client-no-release-cid)
+cid=$(printf '%s\n' "$out" | sed -n "s/.*CID: '\([0-9]*\)'.*/\1/p")
+qmicli -d /dev/rpmsg0 --wds-start-network="apn=$APN,ip-type=ipv4" \
+    --client-cid="$cid" --client-no-release-cid
+qmicli -d /dev/rpmsg0 --wds-get-current-settings \
+    --client-cid="$cid" --client-no-release-cid
+```
+
+`wwan0` is the BAM-DMUX raw-IP interface.  The current-settings reply gives the
+IPv4 address/subnet, gateway, DNS and MTU; configure `wwan0` statically with
+the bearer address, a gateway `/32` route and a default route (metric 700 is a
+good fallback below WiFi).  `gkiw-modem-data-up` automates this on boot when
+`/etc/gkiw/modem-apn` exists.  Verified on the AC50FHE with a roaming LTE SIM
+on the PLUS home network (registered on Orange F, PS attached): APN `plus`
+started the call, `wwan0` received an IPv4 bearer, ICMP and HTTP/HTTPS passed
+over the cellular route, and the modem packet counters increased.
+
+The stock `modem` partition firmware (`MPSS.JO.1.2.c3-00196`) works with
+`rmtfs` and `/etc/gkiw/use-device-fw`; the NON-HLOS `00209` copy can be
+selected without that flag.  `qmicli` 1.39.1 is recommended (see
+`build-qmicli.sh`); it understands `/dev/rpmsg0`, DPM and the WDS bind/start
+options.
+
+The remainder of this section records the earlier QMUX/SMD investigations.
+Statements such as "`DATA5_CNTL` never appears" or "data calls cannot be
+started" were observed **before** DPM Open Port was sent; they are kept for
+history and explain the abandoned SMD/SMSM/prealloc experiments.
+
+### Earlier QMUX/SMD investigation
 
 The stock Android image ships **no QRTR at all**; its RIL uses `qmuxd` over
 the modem's SMD packet channels (`libqmi_client_qmux.so`).  The modem does
