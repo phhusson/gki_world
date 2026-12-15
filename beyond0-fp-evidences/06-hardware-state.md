@@ -105,7 +105,8 @@ completions. USI00 remains secure-owned (SPDMA, not PL330).
   is entered and runs at EL1.
 - EL2 is occupied by Samsung **uH** ("GREENTEA" EL2 micro-hypervisor,
   RKP). GPT (4K LBA): `uh` partition is `/dev/sda10`
-  (LBA 21632..22143, 512×4K = 2 MiB; dump sha256
+  (LBA 21632..22143, 512×4K = 2 MiB; dump saved as
+  `artifacts/uh.bin`, sha256
   `6a04f7534ecf7be3cec4862997bce97de7c81a15c0014e84abfc446269785fe7`,
   starts `GREENTEA`, contains `RKP_*` strings). `uhcfg` =
   `/dev/sda11` (1024×4K = 4 MiB). Mainline DTS reserves

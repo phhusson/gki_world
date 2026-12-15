@@ -58,6 +58,7 @@ this folder is the deep evidence record for the FP SPI problem.
 | `10-sk-memory-and-smc.md` | SK page allocator/region table, DMA bounce buffers, memory-map comparison, tz_cma/SMC hand-off ruled out |
 | `artifacts/sk-full2.bin` | Reconstructed SK image (0x50000 bytes): code segment at offset 0x0 (BL file 0x264000, load VA `0xfffffffff0000000`) + data segment at offset 0x40000 (BL file 0x2a4000); import in Ghidra at base `0xfffffffff0000000` |
 | `artifacts/ta.dis` | `objdump -d` of the FINGER trustlet ELF (`fp-ta.elf`, 164098 lines) |
+| `artifacts/uh.bin` | Raw 2 MiB dump of the internal `uh` partition (`/dev/sda10`, GPT LBA 21632..22143): Samsung uH EL2 micro-hypervisor firmware (`GREENTEA` magic, RKP strings), sha256 `6a04f7534ecf7be3cec4862997bce97de7c81a15c0014e84abfc446269785fe7` |
 
 ## Artifacts
 
@@ -69,6 +70,12 @@ this folder is the deep evidence record for the FP SPI problem.
 - `artifacts/ta.dis`: disassembly of the FINGER TA ELF
   (`fp-ta.elf`, base addresses as in the ELF; symbols from
   `ta.dis` offsets are quoted throughout 03/05/07).
+- `artifacts/uh.bin`: exact 2 MiB raw dump of the internal `uh`
+  partition (`/dev/sda10`, read twice and identical, sha256
+  `6a04f7534ecf7be3cec4862997bce97de7c81a15c0014e84abfc446269785fe7`).
+  First bytes `GREENTEA`; contains `RKP_*` strings. This is the
+  EL2 micro-hypervisor image S-Boot loads to `el2_code@0x87000000`
+  (see 06-hardware-state.md).
 
 ## Key identifiers (quick reference)
 
