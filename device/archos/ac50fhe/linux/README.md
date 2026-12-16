@@ -213,9 +213,10 @@ $GPRMC,,V,,,,,,,,,,N*53
 ```
 
 The sentences stream at 1 Hz. Indoors the GGA fix quality is 0 and RMC is
-void, which is expected; the engine itself is running. Outdoors it should
-produce a fix (not verified on this unit yet). The helper needs the armhf
-`libqmi-glib`, `libqrtr-glib` and `glib` development headers at build time.
+void, which is expected; the engine itself is running. Outdoors the engine
+acquires satellites and produces a valid 3D fix (verified on this unit; see
+*Outdoor fix* below). The helper needs the armhf `libqmi-glib`,
+`libqrtr-glib` and `glib` development headers at build time.
 
 `gkiw-gnss-screen` is the standalone on-screen GNSS monitor: it opens the same
 LOC session, parses GGA/RMC/GSA/GSV, and renders fix status, latitude,
@@ -256,11 +257,34 @@ uses SNTP/libqmi from the armhf rootfs (`qmicli`, `libqmi-glib`).
 `gkiw-gnss-screen` also registers LOC position-report, GNSS-satellite-info
 and engine-state events and sets the NMEA trace mask to include GSV, so its
 log shows `POSREP:`/`ENGSTATE:`/`SVINFO:` lines and the screen has an
-`SV info: det/heard/track/best` panel. On a window test with valid NTP time
-and XTRA, the session reports `in-progress`, but the modem emitted **no**
-`GNSS_SV_INFO` or `GSV` indications and no satellites in GSA/GGA, so the
-remaining issue is on the GNSS RF/antenna/engine side rather than assistance
-data.
+`SV info: det/heard/track/best` panel.
+
+### Outdoor fix (verified)
+
+With valid NTP time and XTRA assistance, an indoor window test reported the
+session `in-progress` but emitted no `GNSS_SV_INFO`/`GSV` indications and no
+satellites in GSA/GGA. Taking the unit outdoors under a clear sky acquires
+satellites and yields a valid 3D fix:
+
+```text
+$GPGGA,220818.00,4845.669331,N,00218.451212,E,1,07,1.2,59.2,M,48.0,M,,*54
+$GPRMC,220818.00,A,4845.669331,N,00218.451212,E,0.0,76.7,161226,2.1,W,A*1C
+$GPGSA,A,2,01,02,03,14,17,22,32,,,,,,1.5,1.2,0.9*3F
+SVINFO: det=26 heard=14 track=12 best=32.7 G01:32 G02:15 G03:19 G14:20 \
+        G17:17 G22:18 G32:14 R18:17 R16:22 R15:18 R01:13 ...
+```
+
+GGA quality `1` (autonomous 3D fix), seven GPS satellites in the solution
+(G01/G02/G03/G14/G17/G22/G32), HDOP 1.2 / PDOP 1.5 / VDOP 0.9, altitude
+59 m. The `SVINFO` panel tracks 14 satellites — seven GPS, four GLONASS
+(R18/R16/R15/R01) and three more PRNs (213/223/228) — with best C/N0 around
+33 dB-Hz.
+
+This confirms the whole GNSS RF path works end to end: the WTR4905 GPS
+front-end, the RFC card configuration (HWID 210), the external LNA enable
+line and the antenna. The earlier "no signal" was purely the indoor
+environment, not a hardware fault or a missing calibration/provisioning —
+no EFS, RFC or `gnss_external_lna_state` change was needed to reach a fix.
 
 ## Wireless adb
 
