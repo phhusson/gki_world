@@ -75,7 +75,7 @@
 			clock-frequency = <100000>;
 			/* U-Boot uses divider 4 (CLOCK_DIV=3) and timing 0x126. */
 			clock-div = <4>;
-			clocks = <&clk_i2c_sel>, <&clk_i2c_sel>;
+			clocks = <&infracfg_ao 8>, <&infracfg_ao 7>;
 			clock-names = "main", "dma";
 			#address-cells = <1>;
 			#size-cells = <0>;
@@ -124,7 +124,7 @@
 					interrupt-controller;
 					#interrupt-cells = <2>;
 					mediatek,micbias0-microvolt = <1900000>;
-					mediatek,micbias1-microvolt = <1700000>;
+					mediatek,micbias1-microvolt = <2700000>;
 
 					regulators {
 						mt6357_vproc_reg: buck-vproc {
@@ -369,6 +369,22 @@
 					mt6357_codec: sound {
 						compatible = "mediatek,mt6357-sound";
 					};
+
+					mt6357_accdet: accdet {
+						compatible = "mediatek,mt6357-accdet";
+						pinctrl-names = "default";
+						pinctrl-0 = <&accdet_pins>;
+						accdet-mic-vol = <7>;
+						headset-mode-setting = <0x500 0x500 0x01 0x1f0 0x800 0x800 0x20 0x44>;
+						accdet-plugout-debounce = <1>;
+						accdet-mic-mode = <1>;
+						headset-eint-level-pol = <8>;
+						headset-three-key-threshold = <0x00 0x15e 0x1c2 0x226>;
+						interrupt-parent = <&pio>;
+						interrupts = <11 8>;
+						deb-gpios = <&pio 11 0>;
+						debounce = <0x3e800>;
+					};
 				};
 
 				vibr {
@@ -378,6 +394,77 @@
 				mt6357_battery: battery-gauge {
 					compatible = "mediatek,mt6357-battery";
 					monitored-battery = <&battery>;
+				};
+			};
+		};
+	};
+
+	fragment@38 {
+		target = <&pio>;
+		__overlay__ {
+			compatible = "mediatek,mt6739-pinctrl";
+			reg = <0 0x10005000 0 0x1000>,
+			      <0 0x10002000 0 0x200>,
+			      <0 0x10002200 0 0x200>,
+			      <0 0x10002400 0 0x200>,
+			      <0 0x10002600 0 0x200>,
+			      <0 0x10002800 0 0x200>,
+			      <0 0x10002a00 0 0x200>,
+			      <0 0x10002c00 0 0x200>,
+			      <0 0x1000b000 0 0x1000>;
+			reg-names = "gpio", "iocfg_lt", "iocfg_lm", "iocfg_lb",
+				    "iocfg_bl", "iocfg_bm", "iocfg_rb",
+				    "iocfg_rt", "eint";
+			interrupt-parent = <&gic>;
+			interrupts = <0 0xa7 4>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			gpio-controller;
+			#gpio-cells = <2>;
+
+			i2c2_pins: i2c2-pins {
+				pins {
+					pinmux = <0x8401 0x8501>;
+					bias-pull-up;
+				};
+			};
+
+			i2c3_pins: i2c3-pins {
+				pins {
+					pinmux = <0x8601 0x8701>;
+					bias-pull-up;
+				};
+			};
+
+			accdet_pins: accdet-pins {
+				pins {
+					pinmux = <0x0b00>;
+					input-enable;
+					bias-disable;
+				};
+			};
+
+			cam_front_pins: cam-front-pins {
+				pins-mclk {
+					pinmux = <0x7f01>;
+				};
+				pins-gpio {
+					pinmux = <0x1600 0x0900 0x1700>;
+				};
+			};
+
+			cam_back_pins: cam-back-pins {
+				pins-mclk {
+					pinmux = <0x7e01>;
+				};
+				pins-gpio {
+					pinmux = <0x1b00 0x0700>;
+				};
+			};
+
+			led191_pins: led191-pins {
+				pins-gpio {
+					pinmux = <0x0a00 0x0d00 0x6d00>;
 				};
 			};
 		};
@@ -411,12 +498,32 @@
 
 	fragment@6 {
 		target = <&i2c2>;
-		__overlay__ { status = "disabled"; };
+		__overlay__ {
+			status = "okay";
+			clock-frequency = <400000>;
+			clock-div = <5>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&i2c2_pins>;
+			clocks = <&infracfg_ao 9>, <&infracfg_ao 7>;
+			clock-names = "main", "dma";
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
 	};
 
 	fragment@7 {
 		target = <&i2c3>;
-		__overlay__ { status = "disabled"; };
+		__overlay__ {
+			status = "okay";
+			clock-frequency = <400000>;
+			clock-div = <5>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&i2c3_pins>;
+			clocks = <&infracfg_ao 6>, <&infracfg_ao 7>;
+			clock-names = "main", "dma";
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
 	};
 
 	fragment@8 {
@@ -474,6 +581,7 @@
 				compatible = "mediatek,mt6739-mt6357-sound";
 				mediatek,platform = <&audgpio>;
 				mediatek,audio-codec = <&mt6357_codec>;
+				mediatek,accdet = <&mt6357_accdet>;
 			};
 		};
 	};
@@ -644,9 +752,9 @@
 			compatible = "mediatek,mt8167-smi-larb";
 			mediatek,larb-id = <2>;
 			mediatek,smi = <&smi>;
-			clocks = <&clk26m_v>, <&clk26m_v>;
+			clocks = <&imgsys_config 0>, <&imgsys_config 0>;
 			clock-names = "apb", "smi";
-			power-domains = <&scpsys 0>;
+			power-domains = <&scpsys 2>;
 		};
 	};
 
@@ -748,6 +856,98 @@
 				compatible = "gkiw,mt6739-logstore";
 				reg = <0 0x7ff7f000 0 0x80000>;
 				reg-names = "lk";
+			};
+		};
+	};
+
+	/* IMGSYS gates (CAM/SENINF/CAMSV) live in imgsys_config. */
+	fragment@39 {
+		target = <&imgsys_config>;
+		__overlay__ {
+			compatible = "mediatek,mt6739-imgsys", "mediatek,imgsys",
+				     "syscon";
+			#clock-cells = <1>;
+		};
+	};
+
+	/* Front camera: GC2385 on I2C3 at 0x37, CSI port 1. */
+	fragment@40 {
+		target-path = "/";
+		__overlay__ {
+			camera_front: camera-front {
+				compatible = "mediatek,mt6739-camera";
+				pinctrl-names = "default";
+				pinctrl-0 = <&cam_front_pins>;
+				reset-gpios = <&pio 22 0>;
+				pwdn-gpios = <&pio 9 0>;
+				vcamd-gpios = <&pio 23 0>;
+				dovdd-supply = <&mt6357_vcamio_reg>;
+				dvdd-supply = <&mt6357_vcamd_reg>;
+				avdd-supply = <&mt6357_vcama_reg>;
+				clocks = <&topckgen 11>, <&topckgen 15>,
+					 <&topckgen 12>, <&topckgen 15>,
+					 <&topckgen 13>, <&topckgen 14>,
+					 <&imgsys_config 0>, <&imgsys_config 1>,
+					 <&imgsys_config 2>, <&imgsys_config 3>,
+					 <&imgsys_config 4>, <&imgsys_config 5>;
+				clock-names = "mclk", "mclk_src",
+					      "mclk2", "mclk2_src",
+					      "senif", "scam",
+					      "img_larb2_smi", "img_cam_smi",
+					      "img_cam_cam", "img_sen_tg",
+					      "img_sen_cam", "img_cam_sv";
+				power-domains = <&scpsys 2>;
+				mediatek,larb2 = <&smi_larb2>;
+				mediatek,i2c-bus = <&i2c3>;
+				i2c-address = <0x37>;
+			};
+		};
+	};
+
+	/* Back camera: GC5025 on I2C2 at 0x37, CSI port 0 (cam0 pins). */
+	fragment@41 {
+		target-path = "/";
+		__overlay__ {
+			camera_back: camera-back {
+				compatible = "mediatek,mt6739-camera-gc5025";
+				pinctrl-names = "default";
+				pinctrl-0 = <&cam_back_pins>;
+				reset-gpios = <&pio 27 0>;
+				pwdn-gpios = <&pio 7 0>;
+				dovdd-supply = <&mt6357_vcamio_reg>;
+				dvdd-supply = <&mt6357_vcamd_reg>;
+				avdd-supply = <&mt6357_vcama_reg>;
+				clocks = <&topckgen 11>, <&topckgen 15>,
+					 <&topckgen 12>, <&topckgen 15>,
+					 <&topckgen 13>, <&topckgen 14>,
+					 <&imgsys_config 0>, <&imgsys_config 1>,
+					 <&imgsys_config 2>, <&imgsys_config 3>,
+					 <&imgsys_config 4>, <&imgsys_config 5>;
+				clock-names = "mclk", "mclk_src",
+					      "mclk2", "mclk2_src",
+					      "senif", "scam",
+					      "img_larb2_smi", "img_cam_smi",
+					      "img_cam_cam", "img_sen_tg",
+					      "img_sen_cam", "img_cam_sv";
+				power-domains = <&scpsys 2>;
+				mediatek,larb2 = <&smi_larb2>;
+				mediatek,i2c-bus = <&i2c2>;
+				i2c-address = <0x37>;
+			};
+		};
+	};
+
+	/* Camera flash/torch: LED191 on GPIO10 flash_en, GPIO13 flash_mode. */
+	fragment@42 {
+		target-path = "/";
+		__overlay__ {
+			led191: led191 {
+				compatible = "mediatek,mt6739-led191";
+				pinctrl-names = "default";
+				pinctrl-0 = <&led191_pins>;
+				flash-en-gpios = <&pio 10 0>;
+				flash-mode-gpios = <&pio 13 0>;
+				af-en-gpios = <&pio 109 0>;
 			};
 		};
 	};

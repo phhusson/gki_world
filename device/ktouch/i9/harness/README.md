@@ -83,8 +83,172 @@ The mainline Linux image uses the in-tree `hl7005_charger` (I2C) and
 charge type, charge behaviour and writable input/charge limit properties;
 the driver resets the HL7005 32 s host watchdog every 5 s.
 `/sys/class/power_supply/mt6357-battery` reports status, voltage_now,
-capacity and capacity_level.  Battery state is only reported to userspace;
-no userspace low-battery protection is installed.
+temp, capacity and capacity_level.  Battery state is only reported to
+userspace; no userspace low-battery protection is installed.
+
+Battery temperature is read from the MT6357 AUXADC BAT_TEMP channel (channel 3)
+through the battery pack NTC, using the stock 10 kOhm NTC table with a 16.9 kOhm
+pull-up, instead of assuming 25 C for OCV compensation.  This is added by
+`global/harness/linux/patches/0006-mt6739-battery-temp.patch`;
+`POWER_SUPPLY_PROP_TEMP` (`temp` in tenths of a degree Celsius) reports the
+measured pack temperature.
+
+## Headset jack and audio
+
+The board uses the MT6357 ACCDET block, added by
+`global/harness/linux/patches/0005-mt6739-headset.patch`.  Plug/unplug is
+signalled by the AP GPIO11 EINT line (`mt-eint 11`), while the PMIC ACCDET
+interrupt (`mt6358-irq 133`) drives the headset microphone/button FSM.  The
+minimal `pinctrl-mt6739` driver models only GPIO11/EINT11 on top of the
+mainline `mtk-eint` controller.  Do not enable the MT6357 PMIC EINT0/EINT1
+PWM logic: it interferes with the ACCDET FSM and makes `CON14` report a bogus
+`AB=2` state.
+
+The stock overlay adds:
+
+- the `mt6357-accdet` child on the PMIC with the stock thresholds, press/release
+  settings, 2.7 V MICBIAS1 and `deb-gpios = <&pio 11 0>`, `interrupts = <11 8>`;
+- the MT6739 pinctrl/EINT node over `pio` (GIC SPI 167);
+- `mediatek,accdet = <&mt6357_accdet>` on the sound card, so the machine
+  driver creates the `Headset Jack` and wires the `Headphone` / `Headset Mic`
+  DAPM pins.
+
+The relevant config fragment options are `CONFIG_SND_SOC_MT6357_ACCDET=y` and
+`CONFIG_PINCTRL_MT6739=y`.
+
+Verified behavior:
+
+- Plugging the headset at boot is detected immediately and the jack reports
+  `headphone=1 microphone=0`.  The connected headset's mic contact classifies
+  as `AB=00` (3-pole / hook-switch range), most likely because it is CTIA rather
+  than OMTP or has a low-impedance capsule; the driver deliberately reports it
+  as a 3-pole headphone only and does not misreport a microphone.  Genuine
+  4-pole headsets reporting `AB=01` take the `SND_JACK_HEADSET` path, with the
+  headset mic routed through AIN1/MICBIAS1.
+- Unplug and replug toggles the jack state `headphone=1 -> 0 -> 1` and increments
+  both the AP EINT and PMIC ACCDET IRQ counters.
+- Headphone playback works through the codec DAC path, for example:
+
+  ```sh
+  gkiw-amixer set "ADDA_DL_CH1 DL1_CH1" 1
+  gkiw-amixer set "ADDA_DL_CH2 DL1_CH1" 1
+  gkiw-amixer set "ADDA_DL_CH2 DL1_CH2" 1
+  gkiw-amixer set "Headphone Left Source" 2
+  gkiw-amixer set "Headphone Right Source" 2
+  gkiw-amixer set "Headphone Volume" 12
+  gkiw-aplay 4 440 segment
+  ```
+
+  Stereo 48 kHz playback runs with zero underruns and is audible on the
+  headphones.  The jack's `Headphone` pin is also exposed as an ALSA DAPM pin
+  so userspace can gate the output on jack state.
+
+## Front camera
+
+The front camera is a GalaxyCore GC2385 (2 MP, 1600x1200 RAW10, one MIPI
+lane, I2C address `0x37` on i2c3, 24 MHz MCLK).  The in-tree
+`mt6739-camera` driver, added by
+`global/harness/linux/patches/0007-mt6739-front-camera.patch`, powers the
+sensor rails and clocks, loads the GC2385 1600x1200 register table, routes CSI
+port 1 through SENINF2/NCSI2 and the SENINF muxes to CAMSV0, and captures
+frames direct-to-memory through CAMSV IMGO into a coherent DMA buffer.
+
+The overlay adds the `camera-front` node (reset/pwdn/vcamd GPIOs, PMIC rails,
+MCLK/SENIF/SCAM and IMGSYS gates, ISP power domain and LARB2), enables i2c3
+and exposes the camera clock muxes/gates in `clk-mt6739`/`mtk-scpsys`.  LARB2
+non-secure MMU translation is bypassed for the physical-address CAMSV DMA.
+The required CAMSV values are `TG_PATH_CFG=0x1000`, `TG_SEN_MODE=0x5`,
+`FMT_SEL=0x01000001`, `PAK=0x2`, `INT_EN=0x80000481`,
+`MODULE_EN=0x40000015`; `SENINF_MUX_CTRL=0xa6df8000` and
+`SENINF_TOP_MUX=0x101`.
+
+Sysfs interface at `/sys/devices/platform/camera-front`:
+
+- `chip_id`, `info`, `power_state` (read/write power on/off);
+- `capture` (write `1` to run one capture);
+- `capture_stats` (status, TG interrupt state, frame size and byte stats);
+- `frame_raw` (binary, exactly 2,400,000 bytes).
+
+The frame is 1600x1200 RAW10, 2,000 bytes per line.  CAMSV writes MediaTek
+packed RAW10, which is **not** the MIPI CSI-2 5-byte/4-pixel wire packing:
+each line is a little-endian bit stream of 10-bit pixels (pixel `N` is bits
+`10*N .. 10*N+9`, LSB first).  To decode pixel `N`:
+
+```c
+unsigned bit = x * 10;
+unsigned off = bit / 8, shift = bit % 8;
+/* 10 bits starting at bit offset; little-endian byte order */
+```
+
+Verified behavior:
+
+- GC2385 responds with chip ID `0x2385` at I2C address `0x37`; MCLK is
+  24 MHz;
+- consecutive captures complete with `status=0x481` (PASS1_DON), decoding to
+  1600x1200 valid 10-bit frames (`frame_raw` size 2,400,000 bytes);
+- the GC2385 sensor is live: decoded black-level/noise pixels respond to
+  sensor gain writes.
+
+## Back camera
+
+The back camera is a GalaxyCore GC5025 (5 MP, 2592x1944 RAW10, two MIPI
+lanes, I2C address `0x37` on i2c2, 24 MHz MCLK).  It is handled by a separate
+in-tree `mt6739-camera-gc5025` driver in
+`global/harness/linux/patches/0008-mt6739-back-camera-flash.patch`.  That
+driver powers the sensor through the shared MT6357 VCAMA/VCAMD/VCAMIO rails,
+controls reset on cam0 GPIO27 and power-down on GPIO7, uses the cam0 MCLK pin
+(`0x7e01` / CMMCLK0), loads the GC5025 global initialization table with the
+double-reset-on sequence, and streams VC0 RAW10 over CSI port 0 (SENINF1 /
+NCSI0, 2 lanes).
+
+CSI port 0 uses the SENINF1 receiver block, `NCSI0_*` registers at
+`0x150083a0..`, CSI0 calibration at `0x15008338`, and the CSI0 MIPI analog
+block at `0x11c10000`.  Both `SENINF1_MUX` and `SENINF3_MUX` are enabled with
+source 8 (MIPI sensor), and the top mux selects port 0 for TG1/SV1.  The
+capture path reuses CAMSV0 with the same `FMT_SEL=0x01000001`, `PAK=0x2`,
+`TG_SEN_MODE=0x5`, `TG_PATH_CFG=0x1000`, `INT_EN=0x80000481` and
+`MODULE_EN=0x40000015` register values as the front camera.  The overlay
+enables i2c2 (GPIO132/133 function 1) and adds `CLK_INFRA_I2C2` to the
+MT6739 clock provider/header.  The back camera frame is 2592x1944 RAW10,
+3,240 bytes per line (6,298,560 bytes total), using the same little-endian
+packed-10-bit layout as the front camera.
+
+Sysfs interface at `/sys/devices/platform/camera-back`:
+
+- `chip_id`, `info`, `power_state` (read/write power on/off);
+- `capture` (write `1` to run one capture);
+- `capture_stats` (status, TG interrupt state, frame size and byte stats);
+- `frame_raw` (binary, exactly 6,298,560 bytes).
+
+Verified behavior:
+
+- GC5025 responds with chip ID `0x5025` at I2C address `0x37` on i2c2; MCLK is
+  24 MHz;
+- consecutive captures complete with `status=0x481` (PASS1_DON) and decode to
+  2592x1944 RAW10 frames (`frame_raw` size 6,298,560 bytes);
+- frames contain live sensor data (nonzero pixels, values spanning the full
+  8-bit byte range, varying between captures).
+
+## Camera flash (LED191)
+
+The camera flash/torch circuit is an LED191 controlled by `flash_en` on GPIO10
+and `flash_mode` on GPIO13, with an optional `af_en` on GPIO109.  The driver in
+`drivers/leds/leds-mt6739-led191.c` (added by the same 0008 patch) also adds
+the overlay node `led191` / pinctrl state `led191_pins`, and exposes the sysfs
+interface at `/sys/devices/platform/led191`:
+
+- `state` (read-only): `off`, `channel0` or `channel1`;
+- `info` (read-only): current state and raw GPIO levels for `flash_en`,
+  `flash_mode` and `af_en`;
+- `torch` (read/write): `1` enables channel 1 (`flash_en=1`, `flash_mode=0`),
+  `0` turns it off if active;
+- `flash` (read/write): `1` enables channel 0 (`flash_en=1`, `flash_mode=1`),
+  `0` turns it off if active;
+- `af_en` (read/write): optional GPIO109 autofocus rail enable level.
+
+With no LED active, `flash_en` and `flash_mode` are both driven low.  Verified
+on hardware that `torch=1`, `flash=1` and `af_en=1` each drive the expected
+GPIO levels and that clearing them returns the circuit to the off state.
 
 ## Memory map
 

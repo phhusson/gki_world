@@ -1,0 +1,274 @@
+diff --git a/drivers/power/supply/mt6357_battery.c b/drivers/power/supply/mt6357_battery.c
+index caccb4394..e4e3ba08c 100644
+--- a/drivers/power/supply/mt6357_battery.c
++++ b/drivers/power/supply/mt6357_battery.c
+@@ -1,15 +1,17 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * MediaTek MT6357 battery voltage/capacity driver.
++ * MediaTek MT6357 battery voltage/temperature/capacity driver.
+  *
+- * Reads the battery voltage through the PMIC AUXADC and derives the state of
+- * charge from the OCV table of a "simple-battery" power supply node.  Charging
+- * status is taken from the primary charger power supply if one is registered.
++ * Reads the battery voltage and NTC temperature through the PMIC AUXADC and
++ * derives the state of charge from the OCV table of a "simple-battery" power
++ * supply node.  Charging status is taken from the primary charger power
++ * supply if one is registered.
+  */
+ 
+ #include <linux/delay.h>
+ #include <linux/devm-helpers.h>
+ #include <linux/kernel.h>
++#include <linux/math64.h>
+ #include <linux/minmax.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -20,16 +22,53 @@
+ #include <linux/workqueue.h>
+ 
+ #define MT6357_REG_AUXADC_ADC0		0x1088
++#define MT6357_REG_AUXADC_BAT_TEMP	0x108e
+ #define MT6357_REG_AUXADC_RQST0		0x110e
+ #define MT6357_AUXADC_RDY		BIT(15)
+ #define MT6357_AUXADC_VBAT_MASK		GENMASK(14, 0)
+-#define MT6357_VBAT_REF_MV		1800
++#define MT6357_AUXADC_BAT_TEMP_MASK	GENMASK(11, 0)
++#define MT6357_AUXADC_REF_MV		1800
++#define MT6357_AUXADC_FULL_SCALE	32768
++#define MT6357_AUXADC_BAT_TEMP_FULL_SCALE	4096
+ #define MT6357_VBAT_RATIO		3
+ #define MT6357_VBAT_POLL_US		1000
+ #define MT6357_VBAT_TIMEOUT_US		50000
+ 
++/* The K-Touch i9 battery pack uses a 10 kOhm NTC with a 16.9 kOhm pull-up. */
++#define MT6357_BAT_NTC_PULLUP_OHM	16900
++#define MT6357_AUXADC_RAW_WAIT_US	1000
++
+ #define MT6357_BATTERY_POLL_MS		30000
+-#define MT6357_BATTERY_AMBIENT_C	25
++#define MT6357_BATTERY_NO_TEMP_DC	(-1000)
++
++struct mt6357_bat_temp_point {
++	int temp_dc;
++	int resistance_ohm;
++};
++
++static const struct mt6357_bat_temp_point mt6357_bat_temp_table[] = {
++	{ -400, 195652 },
++	{ -350, 148171 },
++	{ -300, 113347 },
++	{ -250,  87559 },
++	{ -200,  68237 },
++	{ -150,  53650 },
++	{ -100,  42506 },
++	{  -50,  33892 },
++	{    0,  27219 },
++	{   50,  22021 },
++	{  100,  17926 },
++	{  150,  14674 },
++	{  200,  12081 },
++	{  250,  10000 },
++	{  300,   8315 },
++	{  350,   6948 },
++	{  400,   5834 },
++	{  450,   4917 },
++	{  500,   4161 },
++	{  550,   3535 },
++	{  600,   3014 },
++};
+ 
+ struct mt6357_battery {
+ 	struct device *dev;
+@@ -39,37 +78,106 @@ struct mt6357_battery {
+ 	struct delayed_work work;
+ 	int last_capacity;
+ 	int last_status;
++	int last_temp_dc;
+ };
+ 
+-static int mt6357_battery_read_uv(struct mt6357_battery *bat, int *uv)
++static int mt6357_battery_read_adc(struct mt6357_battery *bat, u32 reg,
++				   u32 rqst_bit, u32 mask, u32 *raw)
+ {
+ 	u32 val;
+ 	int ret;
+ 
+ 	mutex_lock(&bat->lock);
+ 
+-	ret = regmap_write(bat->regmap, MT6357_REG_AUXADC_RQST0, BIT(0));
++	ret = regmap_update_bits(bat->regmap, MT6357_REG_AUXADC_RQST0,
++				 rqst_bit, rqst_bit);
+ 	if (ret)
+ 		goto out_unlock;
+ 
+-	fsleep(1000);
+-	ret = regmap_read_poll_timeout(bat->regmap, MT6357_REG_AUXADC_ADC0, val,
++	fsleep(MT6357_AUXADC_RAW_WAIT_US);
++	ret = regmap_read_poll_timeout(bat->regmap, reg, val,
+ 				       val & MT6357_AUXADC_RDY,
+ 				       MT6357_VBAT_POLL_US,
+ 				       MT6357_VBAT_TIMEOUT_US);
+-	regmap_write(bat->regmap, MT6357_REG_AUXADC_RQST0, 0);
++	regmap_update_bits(bat->regmap, MT6357_REG_AUXADC_RQST0, rqst_bit, 0);
+ 	if (ret)
+ 		goto out_unlock;
+ 
+-	val &= MT6357_AUXADC_VBAT_MASK;
+-	*uv = (int)((u64)val * MT6357_VBAT_REF_MV * MT6357_VBAT_RATIO *
+-		    1000 / 32768);
++	*raw = val & mask;
+ 
+ out_unlock:
+ 	mutex_unlock(&bat->lock);
+ 	return ret;
+ }
+ 
++static int mt6357_battery_read_uv(struct mt6357_battery *bat, int *uv)
++{
++	u32 raw;
++	int ret;
++
++	ret = mt6357_battery_read_adc(bat, MT6357_REG_AUXADC_ADC0, BIT(0),
++				      MT6357_AUXADC_VBAT_MASK, &raw);
++	if (ret)
++		return ret;
++
++	*uv = (int)((u64)raw * MT6357_AUXADC_REF_MV * MT6357_VBAT_RATIO *
++		    1000 / MT6357_AUXADC_FULL_SCALE);
++	return 0;
++}
++
++static int mt6357_battery_mv_to_temp_dc(int mv)
++{
++	const struct mt6357_bat_temp_point *table = mt6357_bat_temp_table;
++	int n = ARRAY_SIZE(mt6357_bat_temp_table);
++	s64 r_ntc;
++	int i;
++
++	if (mv <= 0)
++		return table[n - 1].temp_dc;
++	if (mv >= MT6357_AUXADC_REF_MV)
++		return table[0].temp_dc;
++
++	r_ntc = div_s64((s64)MT6357_BAT_NTC_PULLUP_OHM * mv,
++			MT6357_AUXADC_REF_MV - mv);
++
++	if (r_ntc >= table[0].resistance_ohm)
++		return table[0].temp_dc;
++	if (r_ntc <= table[n - 1].resistance_ohm)
++		return table[n - 1].temp_dc;
++
++	for (i = 0; i < n - 1; i++) {
++		if (r_ntc <= table[i].resistance_ohm &&
++		    r_ntc >= table[i + 1].resistance_ohm) {
++			s64 dr = table[i].resistance_ohm -
++				 table[i + 1].resistance_ohm;
++			s64 dt = table[i + 1].temp_dc - table[i].temp_dc;
++			s64 offset = table[i].resistance_ohm - r_ntc;
++
++			return table[i].temp_dc +
++			       (int)div_s64(offset * dt + dr / 2, dr);
++		}
++	}
++
++	return table[n - 1].temp_dc;
++}
++
++static int mt6357_battery_read_temp_dc(struct mt6357_battery *bat,
++				       int *temp_dc)
++{
++	u32 raw;
++	int mv, ret;
++
++	ret = mt6357_battery_read_adc(bat, MT6357_REG_AUXADC_BAT_TEMP, BIT(3),
++				      MT6357_AUXADC_BAT_TEMP_MASK, &raw);
++	if (ret)
++		return ret;
++
++	mv = DIV_ROUND_CLOSEST(raw * MT6357_AUXADC_REF_MV,
++			       MT6357_AUXADC_BAT_TEMP_FULL_SCALE);
++	*temp_dc = mt6357_battery_mv_to_temp_dc(mv);
++	return 0;
++}
++
+ static int mt6357_battery_get_charger_status(int *status, int *online)
+ {
+ 	struct power_supply *chg;
+@@ -119,7 +227,7 @@ static int mt6357_battery_capacity(struct power_supply *psy,
+ 				   struct mt6357_battery *bat, int *capacity)
+ {
+ 	struct power_supply_battery_info *info = psy->battery_info;
+-	int status, online, uv, cap;
++	int status, online, uv, cap, temp_dc, temp_c;
+ 	int ret;
+ 
+ 	ret = mt6357_battery_read_uv(bat, &uv);
+@@ -133,8 +241,15 @@ static int mt6357_battery_capacity(struct power_supply *psy,
+ 	}
+ 
+ 	if (info && info->ocv_table[0]) {
+-		cap = power_supply_batinfo_ocv2cap(info, uv,
+-						   MT6357_BATTERY_AMBIENT_C);
++		ret = mt6357_battery_read_temp_dc(bat, &temp_dc);
++		if (ret) {
++			if (bat->last_temp_dc == MT6357_BATTERY_NO_TEMP_DC)
++				return ret;
++			temp_dc = bat->last_temp_dc;
++		}
++		temp_c = DIV_ROUND_CLOSEST(temp_dc, 10);
++
++		cap = power_supply_batinfo_ocv2cap(info, uv, temp_c);
+ 		if (cap >= 0) {
+ 			*capacity = clamp(cap, 0, 100);
+ 			return 0;
+@@ -169,6 +284,9 @@ static int mt6357_battery_get_property(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+ 		ret = mt6357_battery_read_uv(bat, &val->intval);
+ 		break;
++	case POWER_SUPPLY_PROP_TEMP:
++		ret = mt6357_battery_read_temp_dc(bat, &val->intval);
++		break;
+ 	case POWER_SUPPLY_PROP_CAPACITY:
+ 		ret = mt6357_battery_capacity(psy, bat, &val->intval);
+ 		break;
+@@ -203,7 +321,7 @@ static void mt6357_battery_work(struct work_struct *work)
+ 	struct mt6357_battery *bat = container_of(to_delayed_work(work),
+ 						  struct mt6357_battery,
+ 						  work);
+-	int status, capacity;
++	int status, capacity, temp_dc;
+ 	bool changed = false;
+ 
+ 	if (!mt6357_battery_status(bat, &status) &&
+@@ -216,6 +334,14 @@ static void mt6357_battery_work(struct work_struct *work)
+ 		}
+ 	}
+ 
++	if (!mt6357_battery_read_temp_dc(bat, &temp_dc)) {
++		if (bat->last_temp_dc == MT6357_BATTERY_NO_TEMP_DC ||
++		    abs(temp_dc - bat->last_temp_dc) >= 10) {
++			bat->last_temp_dc = temp_dc;
++			changed = true;
++		}
++	}
++
+ 	if (changed)
+ 		power_supply_changed(bat->psy);
+ 
+@@ -228,6 +354,7 @@ static const enum power_supply_property mt6357_battery_props[] = {
+ 	POWER_SUPPLY_PROP_PRESENT,
+ 	POWER_SUPPLY_PROP_TECHNOLOGY,
+ 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_TEMP,
+ 	POWER_SUPPLY_PROP_CAPACITY,
+ 	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
+ };
+@@ -260,6 +387,7 @@ static int mt6357_battery_probe(struct platform_device *pdev)
+ 	mutex_init(&bat->lock);
+ 	bat->last_capacity = -1;
+ 	bat->last_status = -1;
++	bat->last_temp_dc = MT6357_BATTERY_NO_TEMP_DC;
+ 
+ 	psy_cfg.drv_data = bat;
+ 	psy_cfg.fwnode = dev_fwnode(dev);
