@@ -1089,5 +1089,79 @@ registration. Verified on a clean boot: `0x10400000+0x2058` reads
 `0x00300000`; `fpclient_timed /tmp/fp-trustlet.bin 0` completes
 prep62=62, prep41=41 (3 ms), prep42=42 (3 ms), prep0 and logs the
 sensor firmware `ET523_1.7.4_R3.6` (SW log `050115 : ET523_1.7.4_R3.6,
-1.4.4.1.8`). The stock raw dump used to isolate this is in
-`beyond0-fp-evidences/07-differential-tests.md`.
+1.4.4.1.8`). The earlier failure evidence dossier has been removed now
+that the root cause is fixed; the register isolation is summarized here.
+
+## Fingerprint demo
+
+`fp-demo/fp_demo.c` is a userspace demo for the deployed stock EGIS
+FINGER trustlet.  It links against the stock `libbauthtzcommon.so` and
+`libteecl.so` through a minimal bionic PIE (no AOSP sysroot needed) and
+uses `/dev/tzdev` through the existing TEEgris stack.  The stock library
+also covers the second tzdev fix: `TZIO_MEM_REGISTER` must pin pages
+with `FOLL_WRITE` only when the caller requested a writable mapping;
+`libteecl` maps the trustlet image read-only, so
+`tzdev_mem_register_user_pages()` now calls
+`pin_user_pages_fast(..., write ? FOLL_WRITE : 0, ...)`.  The refreshed
+`tzdev-mainline-port.patch` includes this and the rest of the current
+tzdev changes (the binary `startup_old.tzar` stays outside the patch, as
+before).
+
+Prerequisites on the phone:
+
+- boot `/tmp/opencode/b0lte-fpfix.img` (the SYSREG_PERIC0 PCLK fix);
+- load the TEEgris stack (`tzdev_core.ko`, `scsi_srpmb-teegris.ko`,
+  `gkiw-fpclkhold.ko`, `gkiw-fppwr.ko`, `gkiw-fpdevctrl.ko`,
+  `propshim2.so`, `tzdaemon`, `tzts_daemon`) with `/vendor` bound to the
+  stock vendor partition and ACSD reporting Ready;
+- `/tmp/calib.dat`, the 22084-byte blob from the stock GSI userdata
+  `/data/vendor/biometrics/meta/calib.dat` (sha256
+  `19b217e9c7fb530b2e2a98d64685cb9b01d63ceaacc5b72812cdeaea544a677f`).
+
+Build and push on the host:
+
+```sh
+device/samsung/beyond0lte/linux/fp-demo/build.sh
+adb -s RF8M40550Q push device/samsung/beyond0lte/linux/fp-demo/fp_demo /tmp/fp_demo
+```
+
+Run on the phone with the stock Android runtime library path:
+
+```sh
+adb -s RF8M40550Q shell 'chmod +x /tmp/fp_demo; cd /tmp; \
+  LD_LIBRARY_PATH=/apex/com.android.runtime/lib64/bionic:/system/lib64:/vendor/lib64:/tmp \
+  /tmp/fp_demo selftest'
+```
+
+`selftest` is non-touch: it opens the FINGER session, runs
+`BAuth_Type_Check(4)` (outputs sensor type `3`), runs the prepare
+sequence `62`, `Control_OP 83`, sensor power cycle via
+`/proc/fpdevctrl`, `Control_OP 84`, then prepare `41`, `42`, `7`, `0`,
+and checks the initial enroll state transitions.
+
+Enroll (touch required):
+
+```sh
+adb -s RF8M40550Q shell 'cd /tmp; \
+  LD_LIBRARY_PATH=/apex/com.android.runtime/lib64/bionic:/system/lib64:/vendor/lib64:/tmp \
+  /tmp/fp_demo enroll --timeout 60 --template /tmp/fp.tpl --meta /tmp/fp.meta'
+```
+
+This writes the enrolled template from `BAuth_Enroll_Do` and the
+metadata from `Control_OP(45)` (type 3 metadata), then `Control_OP(46)`
+like the stock service.  Identify uses those two files:
+
+```sh
+adb -s RF8M40550Q shell 'cd /tmp; \
+  LD_LIBRARY_PATH=/apex/com.android.runtime/lib64/bionic:/system/lib64:/vendor/lib64:/tmp \
+  /tmp/fp_demo identify -t /tmp/fp.tpl -m /tmp/fp.meta --timeout 60'
+```
+
+Implementation notes for follow-up on hardware touch: the stock HAL
+drives sensor capture through `/dev/esfp0` (`DeviceWaitInt`/`DeviceEnableInt`
+on the DRDY interrupt) while polling `BAuth_Enroll_Do` / `BAuth_Identify_Do`.
+Mainline has no `/dev/esfp0` driver yet, so the demo polls from userspace
+and logs the TA progress opcodes (`62/51/4`); touching the sensor and
+completing a real enroll/identify has not been validated on this port
+yet.  Prepare, type check, enroll init and the non-touch progress
+transitions are verified live.

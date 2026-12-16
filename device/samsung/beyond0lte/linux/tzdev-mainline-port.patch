@@ -1,5 +1,5 @@
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/Kconfig /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/Kconfig
---- a/drivers/misc/tzdev/Kconfig	2026-12-09 21:26:16.888149268 +0100
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/Kconfig b/drivers/misc/tzdev/Kconfig
+--- a/drivers/misc/tzdev/Kconfig	2026-12-13 17:59:49.668620068 +0100
 +++ b/drivers/misc/tzdev/Kconfig	2026-12-09 21:56:36.013395062 +0100
 @@ -1,5 +1,5 @@
 -menuconfig TZDEV
@@ -9,10 +9,47 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  	default n
  	depends on ARM || ARM64
  	help
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/Makefile /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/Makefile
---- a/drivers/misc/tzdev/Makefile	2026-12-09 21:26:16.888334932 +0100
+@@ -129,27 +129,6 @@
+ 	help
+ 	  Enable Trusted user interface support for Samsung Secure OS.
+ 
+-config TZDEV_PAGE_MIGRATION
+-	bool "Page migration"
+-	depends on MIGRATION && CMA
+-	default n
+-	help
+-	  Enable Page migration functionality for CMA Migration.
+-
+-config TZ_TRANSPORT
+-	bool "Transport module"
+-	depends on TZDEV
+-	default n
+-	help
+-	  Enable Transport module. It is used for transfering data from SK to NWd.
+-
+-config TZ_TRANSPORT_PG_CNT
+-	int "TZDEV transport module per-CPU buffer size (in pages)"
+-	depends on TZ_TRANSPORT
+-	default 1
+-	help
+-	  Select TZDEV transport buffer size in pages per CPU.
+-
+ config TZDEV_HOTPLUG
+ 	bool "Core hotplug"
+ 	depends on HOTPLUG_CPU
+@@ -200,7 +179,7 @@
+ 
+ config TZ_NWFS
+ 	bool "Normal world file system interface driver"
+-	default y
++	default n
+ 	help
+ 	  Normal world file system interface driver.
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/Makefile b/drivers/misc/tzdev/Makefile
+--- a/drivers/misc/tzdev/Makefile	2026-12-13 17:59:49.668922108 +0100
 +++ b/drivers/misc/tzdev/Makefile	2026-12-09 21:57:26.171352773 +0100
-@@ -1,47 +1,55 @@
+@@ -1,46 +1,55 @@
  subdir-ccflags-y += -I$(srctree)/drivers/misc/tzdev/include
 -subdir-ccflags-y += -I$(srctree)/drivers/misc/tzdev
 +ccflags-y += -I$(srctree)/drivers/misc/tzdev/include
@@ -47,7 +84,6 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
 -obj-$(CONFIG_TZDEV)			+= tz_ree_time.o
 -obj-$(CONFIG_TZDEV)			+= tz_uiwsock.o
 -obj-$(CONFIG_TZDEV)			+= tzdev.o
--obj-$(CONFIG_TZDEV)			+= umem.o
 +tzdev_core-y += lib/circ_buf.o
 +tzdev_core-y += lib/circ_buf_packet.o
  
@@ -103,8 +139,8 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  
 -obj-$(CONFIG_TZDEV_DEBUG)		+= tests/
 +obj-$(CONFIG_TZDEV)				+= tzdev_core.o
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/sysdep.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/sysdep.c
---- a/drivers/misc/tzdev/sysdep.c	2026-12-09 21:26:16.919380297 +0100
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/sysdep.c b/drivers/misc/tzdev/sysdep.c
+--- a/drivers/misc/tzdev/sysdep.c	2026-12-13 17:59:49.683568434 +0100
 +++ b/drivers/misc/tzdev/sysdep.c	2026-12-09 21:37:24.095135104 +0100
 @@ -18,7 +18,7 @@
  #include <linux/cpu.h>
@@ -151,8 +187,57 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  #elif (LINUX_VERSION_CODE >= KERNEL_VERSION(3,9,0))
  	return vfs_getattr(&filp->f_path, stat);
  #else
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tz_cdev.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tz_cdev.c
---- a/drivers/misc/tzdev/tz_cdev.c	2026-12-09 21:26:16.920265956 +0100
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/sysdep.h b/drivers/misc/tzdev/sysdep.h
+--- a/drivers/misc/tzdev/sysdep.h	2026-12-13 17:59:49.683568434 +0100
++++ b/drivers/misc/tzdev/sysdep.h	2026-12-09 21:26:16.919380297 +0100
+@@ -21,7 +21,6 @@
+ #include <linux/idr.h>
+ #include <linux/kernel.h>
+ #include <linux/kfifo.h>
+-#include <linux/migrate.h>
+ #include <linux/of.h>
+ #include <linux/types.h>
+ #include <linux/version.h>
+@@ -82,25 +81,6 @@
+ #define __flush_dcache_area(s, e)	__cpuc_flush_dcache_area(s, e)
+ #endif
+ 
+-#if defined(CONFIG_TZDEV_PAGE_MIGRATION)
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0)
+-#define sysdep_migrate_pages(list, alloc, free)		migrate_pages((list), (alloc), (free), 0, MIGRATE_SYNC, MR_MEMORY_FAILURE)
+-#define sysdep_putback_isolated_pages(list)		putback_movable_pages(list)
+-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(3, 8, 0)
+-#define sysdep_migrate_pages(list, alloc, free)		({(void)free; migrate_pages((list), (alloc), 0, MIGRATE_SYNC, MR_MEMORY_FAILURE);})
+-#define sysdep_putback_isolated_pages(list)		putback_lru_pages(list)
+-#else
+-#define sysdep_migrate_pages(list, alloc, free)		({(void)free; migrate_pages((list), (alloc), 0, false, MIGRATE_SYNC);})
+-#define sysdep_putback_isolated_pages(list)		putback_lru_pages(list)
+-#endif
+-#endif
+-
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 13, 0)
+-#define sysdep_kfifo_put(fifo, val) kfifo_put(fifo, val)
+-#else
+-#define sysdep_kfifo_put(fifo, val) kfifo_put(fifo, &val)
+-#endif
+-
+ #if LINUX_VERSION_CODE <= KERNEL_VERSION(3, 13, 0)
+ #define U8_MAX		((u8)~0U)
+ #define S8_MAX		((s8)(U8_MAX>>1))
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/teec/shared_memory.c b/drivers/misc/tzdev/teec/shared_memory.c
+--- a/drivers/misc/tzdev/teec/shared_memory.c	2026-12-13 17:59:49.685370329 +0100
++++ b/drivers/misc/tzdev/teec/shared_memory.c	2026-12-09 21:26:16.920265956 +0100
+@@ -24,8 +24,6 @@
+ #include "tzlog.h"
+ 
+ #define PTR_ALIGN_PGDN(p)	((typeof(p))(((uintptr_t)(p)) & PAGE_MASK))
+-#define OFFSET_IN_PAGE(x)	((x) & (~PAGE_MASK))
+-#define NUM_PAGES(size)		(((size) >> PAGE_SHIFT) + !!OFFSET_IN_PAGE(size))
+ 
+ static void tzdev_teec_release_shared_memory(void *data)
+ {
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/tz_cdev.c b/drivers/misc/tzdev/tz_cdev.c
+--- a/drivers/misc/tzdev/tz_cdev.c	2026-12-13 17:59:49.685370329 +0100
 +++ b/drivers/misc/tzdev/tz_cdev.c	2026-12-09 21:37:03.549778446 +0100
 @@ -24,7 +24,7 @@
  	if (unlikely(err))
@@ -163,8 +248,48 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  	if (IS_ERR(cdev->class)) {
  		err = PTR_ERR(cdev->class);
  		goto class_create_failed;
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tz_cred.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tz_cred.c
---- a/drivers/misc/tzdev/tz_cred.c	2026-12-09 21:26:16.920265956 +0100
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/tz_common.h b/drivers/misc/tzdev/tz_common.h
+--- a/drivers/misc/tzdev/tz_common.h	2026-12-13 17:59:49.685370329 +0100
++++ b/drivers/misc/tzdev/tz_common.h	2026-12-13 15:18:05.324586091 +0100
+@@ -25,12 +25,9 @@
+ #include <sys/types.h>
+ #endif
+ 
+-#define UINT_PTR(a)			((void *)(unsigned long)(a))
+-
+ #define TZ_IOC_MAGIC			'c'
+ 
+ #define TZIO_MEM_REGISTER		_IOW(TZ_IOC_MAGIC, 120, struct tzio_mem_register)
+-#define TZIO_MEM_RELEASE		_IOW(TZ_IOC_MAGIC, 121, int)
+ #define TZIO_CRYPTO_CLOCK_CONTROL	_IOW(TZ_IOC_MAGIC, 123, int)
+ #define TZIO_GET_SYSCONF		_IOW(TZ_IOC_MAGIC, 124, struct tzio_sysconf)
+ #define TZIO_BOOST_CONTROL		_IOW(TZ_IOC_MAGIC, 125, int)
+@@ -70,11 +67,22 @@
+ } __attribute__((__packed__));
+ 
+ struct tzio_mem_register {
+-	const uint64_t ptr;		/* Memory region start (in) */
+ 	uint64_t size;			/* Memory region size (in) */
+ 	uint32_t write;			/* 1 - rw, 0 - ro */
+ } __attribute__((__packed__));
+ 
++/* /dev/tzdev (not tziwshmem) registration: pins an existing user buffer.
++ * The ioctl number overlaps TZIO_MEM_REGISTER (120) with a different
++ * struct size, matching stock libteecl's 0x40146378. */
++struct tzio_mem_register_tzdev {
++	uint64_t ptr;			/* Memory region start (in) */
++	uint64_t size;			/* Memory region size (in) */
++	uint32_t write;			/* 1 - rw, 0 - ro */
++} __attribute__((__packed__));
++
++#define TZIO_MEM_REGISTER_TZDEV		_IOW(TZ_IOC_MAGIC, 120, struct tzio_mem_register_tzdev)
++#define TZIO_MEM_RELEASE_TZDEV		_IOW(TZ_IOC_MAGIC, 121, int)
++
+ /* Used for switching crypto clocks ON/OFF */
+ enum {
+ 	TZIO_CRYPTO_CLOCK_OFF,
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/tz_cred.c b/drivers/misc/tzdev/tz_cred.c
+--- a/drivers/misc/tzdev/tz_cred.c	2026-12-13 17:59:49.685370329 +0100
 +++ b/drivers/misc/tzdev/tz_cred.c	2026-12-09 21:37:24.095223568 +0100
 @@ -16,7 +16,7 @@
  #include <linux/errno.h>
@@ -187,9 +312,92 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  
  	if (IS_ERR(p)) {
  		ret = PTR_ERR(p);
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tzdev.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tzdev.c
---- a/drivers/misc/tzdev/tzdev.c	2026-12-09 21:26:16.920380276 +0100
-+++ b/drivers/misc/tzdev/tzdev.c	2026-12-09 22:39:01.293548650 +0100
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/tz_deploy_tzar.c b/drivers/misc/tzdev/tz_deploy_tzar.c
+--- a/drivers/misc/tzdev/tz_deploy_tzar.c	2026-12-13 17:59:49.685370329 +0100
++++ b/drivers/misc/tzdev/tz_deploy_tzar.c	2026-12-16 09:44:59.917446179 +0100
+@@ -30,15 +30,26 @@
+ #define MAX_CONNECTION_ATTEMPTS 20
+ #define CONNECTION_ATTEMPT_TIMEOUT 100
+ 
++bool use_new_tzar;
++
+ __asm__ (
+-  ".section .init.data,\"aw\"\n"
++  ".section .data,\"aw\"\n"
+   "tzdev_tzar_begin:\n"
+-  ".incbin \"" KBUILD_SRC "/drivers/misc/tzdev/startup.tzar\"\n"
++  ".incbin \"startup.tzar\"\n"
+   "tzdev_tzar_end:\n"
+   ".previous\n"
+ );
+ extern char tzdev_tzar_begin[], tzdev_tzar_end[];
+ 
++__asm__ (
++  ".section .data,\"aw\"\n"
++  "tzdev_old_tzar_begin:\n"
++  ".incbin \"startup_old.tzar\"\n"
++  "tzdev_old_tzar_end:\n"
++  ".previous\n"
++);
++extern char tzdev_old_tzar_begin[], tzdev_old_tzar_end[];
++
+ enum iw_startup_loader_cmd_type {
+ 	CMD_STARTUP_LOADER_INVALID_ID,
+ 	CMD_STARTUP_LOADER_UPLOAD_CONTAINER,
+@@ -59,7 +70,7 @@
+ static __ref int tz_deploy_handler(void *arg)
+ {
+ 	int ret, retry_cnt;
+-	size_t size;
++	size_t size, old_size;
+ 	struct sock_desc *sd;
+ 	struct cmd_startup_loader_upload_container command;
+ 	struct cmd_startup_loader_reply_upload_container reply;
+@@ -72,28 +83,36 @@
+ 	reply.base.result = -1;
+ 
+ 	size = tzdev_tzar_end - tzdev_tzar_begin;
+-	tzdev_print(0, "[debug] tzar size = %zu\n", size);
++	old_size = tzdev_old_tzar_end - tzdev_old_tzar_begin;
++	tzdev_print(0, "[debug] tzar size = %zu, old_tzar size = %zu\n", size, old_size);
+ 
+ 	for (retry_cnt = 0; retry_cnt < MAX_LOADING_ATTEMPTS; retry_cnt++) {
+-		tzar = vmalloc(size);
++		use_new_tzar = retry_cnt % 2 == 0;
++
++		tzar = use_new_tzar ? vmalloc(size) : vmalloc(old_size);
+ 		if (!tzar) {
+ 			tzdev_print(0, "vmalloc fail\n");
+ 			ret = -ENOMEM;
+ 			continue;
+ 		}
+ 
+-		memcpy(tzar, tzdev_tzar_begin, size);
++		memcpy(tzar, use_new_tzar ? tzdev_tzar_begin : tzdev_old_tzar_begin, use_new_tzar ? size : old_size);
+ 
+ 		size = DIV_ROUND_UP(size, PAGE_SIZE) * PAGE_SIZE;
+-		ret = tzdev_mem_register(tzar, size, 0, NULL, NULL);
++		old_size = DIV_ROUND_UP(old_size, PAGE_SIZE) * PAGE_SIZE;
++		ret = tzdev_mem_register(tzar, use_new_tzar ? size : old_size, 0, NULL, NULL);
+ 		if (ret < 0) {
+ 			tzdev_print(0, "tzdev_mem_register fail, ret=%d\n", ret);
+ 			goto out_tzar;
+ 		}
+ 
++		memset(&command, 0, sizeof(command));
+ 		command.base.cmd = CMD_STARTUP_LOADER_UPLOAD_CONTAINER;
++		command.buf_desc.offset = 0;
+ 		command.buf_desc.id = ret;
+-		command.buf_desc.size = (unsigned int)size;
++		command.buf_desc.size = use_new_tzar ?
++			(unsigned int)(tzdev_tzar_end - tzdev_tzar_begin) :
++			(unsigned int)(tzdev_old_tzar_end - tzdev_old_tzar_begin);
+ 
+ 		sd = tz_iwsock_socket(1);
+ 		if (IS_ERR(sd)) {
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/tzdev.c b/drivers/misc/tzdev/tzdev.c
+--- a/drivers/misc/tzdev/tzdev.c	2026-12-13 17:59:49.685568388 +0100
++++ b/drivers/misc/tzdev/tzdev.c	2026-12-16 09:44:59.916430877 +0100
 @@ -38,8 +38,6 @@
  #include <linux/uaccess.h>
  #include <linux/workqueue.h>
@@ -199,7 +407,15 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  
  #include "sysdep.h"
  #include "tz_boost.h"
-@@ -85,6 +83,11 @@
+@@ -60,6 +58,7 @@
+ #include "tzdev.h"
+ #include "tzlog.h"
+ #include "tzprofiler.h"
++#include "umem.h"
+ 
+ MODULE_AUTHOR("Jaemin Ryu <jm77.ryu@samsung.com>");
+ MODULE_AUTHOR("Vasily Leonenko <v.leonenko@samsung.com>");
+@@ -84,6 +83,11 @@
  module_param(tzdev_uiwsock_verbosity, uint, 0644);
  MODULE_PARM_DESC(tzdev_uiwsock_verbosity, "0: error, 1: info, 2: debug");
  
@@ -211,19 +427,120 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  enum tzdev_nwd_state {
  	TZDEV_NWD_DOWN,
  	TZDEV_NWD_UP,
-@@ -269,6 +272,11 @@
- {
- 	int ret = 0;
+@@ -95,11 +99,6 @@
+ 	TZDEV_SWD_DEAD
+ };
  
-+	/* The TEE associates the aux channel with the calling CPU, so keep the
-+	 * whole connect sequence on one CPU (otherwise CONNECT reads another
-+	 * CPU's empty aux page). */
-+	set_cpus_allowed_ptr(current, cpumask_of(0));
+-struct tzdev_shmem {
+-	struct list_head link;
+-	unsigned int id;
+-};
+-
+ static atomic_t tzdev_nwd_state = ATOMIC_INIT(TZDEV_NWD_DOWN);
+ static atomic_t tzdev_swd_state = ATOMIC_INIT(TZDEV_SWD_DOWN);
+ 
+@@ -357,6 +356,12 @@
+ 			ret = -ESHUTDOWN;
+ 			goto out;
+ 		}
 +
- 	if (atomic_read(&tzdev_swd_state) == TZDEV_SWD_DOWN) {
- 		/* check kernel and driver version compatibility with TEEGRIS */
- 		ret = tzdev_smc_check_version();
-@@ -498,6 +506,7 @@
++		if (tzdev_umem_register()) {
++			tzdev_print(0, "tzdev_umem_register() failed\n");
++			ret = -ESHUTDOWN;
++			goto out;
++		}
+ 	}
+ out:
+ 	if (ret == -ESHUTDOWN) {
+@@ -368,25 +373,21 @@
+ 	return ret;
+ }
+ 
+-static int tzdev_get_sysconf(struct file *filp, unsigned long arg)
+-{
+-	struct tzio_sysconf __user *argp = (struct tzio_sysconf __user *)arg;
+-
+-	if (copy_to_user(argp, &tz_sysconf, sizeof(struct tzio_sysconf)))
+-		return -EFAULT;
+-
+-	return 0;
+-}
++struct tzdev_shmem {
++	struct list_head link;
++	unsigned int id;
++};
+ 
+ static int tzdev_register_shared_memory(struct file *filp, unsigned long arg)
+ {
+ 	int ret;
+ 	struct tzdev_shmem *shmem;
+ 	struct tzdev_fd_data *data = filp->private_data;
+-	struct tzio_mem_register __user *argp = (struct tzio_mem_register __user *)arg;
+-	struct tzio_mem_register s;
++	struct tzio_mem_register_tzdev __user *argp =
++			(struct tzio_mem_register_tzdev __user *)arg;
++	struct tzio_mem_register_tzdev s;
+ 
+-	if (copy_from_user(&s, argp, sizeof(struct tzio_mem_register)))
++	if (copy_from_user(&s, argp, sizeof(struct tzio_mem_register_tzdev)))
+ 		return -EFAULT;
+ 
+ 	shmem = kzalloc(sizeof(struct tzdev_shmem), GFP_KERNEL);
+@@ -395,7 +396,8 @@
+ 		return -ENOMEM;
+ 	}
+ 
+-	ret = tzdev_mem_register_user(UINT_PTR(s.ptr), s.size, s.write);
++	ret = tzdev_mem_register_user_pages((void *)(uintptr_t)s.ptr,
++					    s.size, s.write);
+ 	if (ret < 0) {
+ 		kfree(shmem);
+ 		return ret;
+@@ -435,6 +437,16 @@
+ 	return tzdev_mem_release_user(id);
+ }
+ 
++static int tzdev_get_sysconf(struct file *filp, unsigned long arg)
++{
++	struct tzio_sysconf __user *argp = (struct tzio_sysconf __user *)arg;
++
++	if (copy_to_user(argp, &tz_sysconf, sizeof(struct tzio_sysconf)))
++		return -EFAULT;
++
++	return 0;
++}
++
+ static int tzdev_boost_control(struct file *filp, unsigned int state)
+ {
+ 	struct tzdev_fd_data *data = filp->private_data;
+@@ -485,9 +497,9 @@
+ 		return -ENOMEM;
+ 	}
+ 
++	mutex_init(&data->mutex);
+ 	INIT_LIST_HEAD(&data->shmem_list);
+ 	spin_lock_init(&data->shmem_list_lock);
+-	mutex_init(&data->mutex);
+ 
+ 	filp->private_data = data;
+ 
+@@ -522,9 +534,9 @@
+ 	switch (cmd) {
+ 	case TZIO_GET_SYSCONF:
+ 		return tzdev_get_sysconf(filp, arg);
+-	case TZIO_MEM_REGISTER:
++	case TZIO_MEM_REGISTER_TZDEV:
+ 		return tzdev_register_shared_memory(filp, arg);
+-	case TZIO_MEM_RELEASE:
++	case TZIO_MEM_RELEASE_TZDEV:
+ 		return tzdev_release_shared_memory(filp, arg);
+ 	case TZIO_BOOST_CONTROL:
+ 		return tzdev_boost_control(filp, arg);
+@@ -562,9 +574,11 @@
+ 
+ 	atomic_set(&tzdev_nwd_state, TZDEV_NWD_DOWN);
+ 
++	tzdev_umem_unregister();
  	tzdev_platform_unregister();
  	tz_cdev_unregister(&tzdev_cdev);
  	tzdev_cma_mem_release(tzdev_cdev.device);
@@ -231,7 +548,7 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  	tz_kthread_pool_fini();
  	tz_hotplug_exit();
  
-@@ -543,6 +552,9 @@
+@@ -610,6 +624,9 @@
  
  	tzdev_cma_mem_init(tzdev_cdev.device);
  
@@ -241,7 +558,7 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  	rc = tzdev_platform_init();
  	if (rc) {
  		tzdev_print(0, "tzdev_platform_init() failed with error=%d\n", rc);
-@@ -570,7 +582,7 @@
+@@ -637,7 +654,7 @@
  	tz_uiwsock_fini();
  uiwsock_initialization_failed:
  	tz_cdev_unregister(&tzdev_cdev);
@@ -250,9 +567,9 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  
  	return rc;
  }
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tzdev.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tzdev.h
---- a/drivers/misc/tzdev/tzdev.h	2026-12-09 21:26:16.920380276 +0100
-+++ b/drivers/misc/tzdev/tzdev.h	2026-12-09 22:16:25.820507755 +0100
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/tzdev.h b/drivers/misc/tzdev/tzdev.h
+--- a/drivers/misc/tzdev/tzdev.h	2026-12-13 17:59:49.685568388 +0100
++++ b/drivers/misc/tzdev/tzdev.h	2026-12-16 09:44:59.920092212 +0100
 @@ -33,6 +33,16 @@
  #define TZDEV_DRIVER_VERSION(a,b,c)	(((a) << 16) | ((b) << 8) | (c))
  #define TZDEV_DRIVER_CODE		TZDEV_DRIVER_VERSION(3,0,0)
@@ -270,7 +587,22 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  #define SMC_NO(x)			"" # x
  #define SMC(x)				"smc " SMC_NO(x)
  
-@@ -126,7 +136,7 @@
+@@ -66,12 +76,11 @@
+ #define TZDEV_SMC_PROFILER_CONTROL	TZDEV_SMC_COMMAND(17)
+ 
+ struct tzdev_fd_data {
+-	struct list_head shmem_list;
+-	spinlock_t shmem_list_lock;
+-
+ 	unsigned int crypto_clk_state;
+ 	unsigned int boost_state;
+ 	struct mutex mutex;
++	struct list_head shmem_list;
++	spinlock_t shmem_list_lock;
+ };
+ 
+ /* Define type for exchange with Secure kernel */
+@@ -129,7 +138,7 @@
  #define tzdev_smc_shmem_list_rls(id)				tzdev_smc_cmd(TZDEV_SMC_SHMEM_LIST_RLS, (id), 0, 0, 0, 0, 0)
  #define tzdev_smc_sysconf()					tzdev_smc_cmd(TZDEV_SMC_SYSCONF, 0, 0, 0, 0, 0, 0)
  #define tzdev_smc_tz_panic_dump_init()				tzdev_smc_cmd(TZDEV_SMC_TZ_PANIC_DUMP_INIT, 0, 0, 0, 0, 0, 0)
@@ -279,9 +611,9 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  #define tzdev_smc_mem_reg(pfn, order)				tzdev_smc_cmd(TZDEV_SMC_MEM_REG, (pfn), (order), 0, 0, 0, 0)
  #define tzdev_smc_boot_log_read(pfn, nr_pages)			tzdev_smc_cmd(TZDEV_SMC_BOOT_LOG_READ, (pfn), (nr_pages), 0, 0, 0, 0)
  #define tzdev_smc_profiler_control(cmd, arg)			tzdev_smc_cmd(TZDEV_SMC_PROFILER_CONTROL, (cmd), (arg), 0, 0, 0, 0)
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tz_iwio.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tz_iwio.c
---- a/drivers/misc/tzdev/tz_iwio.c	2026-12-09 21:26:16.920265956 +0100
-+++ b/drivers/misc/tzdev/tz_iwio.c	2026-12-09 22:38:58.337610050 +0100
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/tz_iwio.c b/drivers/misc/tzdev/tz_iwio.c
+--- a/drivers/misc/tzdev/tz_iwio.c	2026-12-13 17:59:49.685370329 +0100
++++ b/drivers/misc/tzdev/tz_iwio.c	2026-12-13 15:04:35.630416058 +0100
 @@ -18,7 +18,10 @@
  #include <linux/slab.h>
  #include <linux/string.h>
@@ -293,33 +625,7 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  
  #include "tzdev.h"
  #include "tz_iwio.h"
-@@ -34,6 +37,25 @@
- static LIST_HEAD(iw_channel_list);
- static DEFINE_SPINLOCK(iw_channel_list_lock);
- 
-+/*
-+ * TEEgris associates the aux channel (CONNECT_AUX) with the cpu that issued
-+ * the call, and a later CONNECT reads the aux page of the *current* cpu.
-+ * The aux page is registered on cpu 0, so run the connect from cpu 0 even if
-+ * the caller (e.g. the iwsock kthread) is elsewhere.
-+ */
-+static int tz_iwio_connect_on_cpu0(unsigned int mode, unsigned long num_pfns)
-+{
-+	struct cpumask saved;
-+	int ret;
-+
-+	cpumask_copy(&saved, &current->cpus_mask);
-+	set_cpus_allowed_ptr(current, cpumask_of(0));
-+	ret = tzdev_smc_connect(mode, num_pfns);
-+	set_cpus_allowed_ptr(current, &saved);
-+
-+	return ret;
-+}
-+
- #ifdef CONFIG_TZDEV_SK_MULTICORE
- 
- static DEFINE_PER_CPU(struct tz_iwio_aux_channel *, aux_channel);
-@@ -74,7 +96,7 @@
+@@ -74,7 +77,7 @@
  	struct page *page;
  	int ret;
  
@@ -328,7 +634,7 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  	if (!page)
  		return -ENOMEM;
  
-@@ -132,7 +154,7 @@
+@@ -132,7 +135,7 @@
  
  	/* Allocate non-contiguous buffer to reduce page allocator pressure */
  	for (i = 0; i < num_pages; i++) {
@@ -337,21 +643,23 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  		if (!pages[i]) {
  			tzdev_print(0, "TZDev IW buffer creation failed\n");
  			ret = -ENOMEM;
-@@ -164,7 +186,11 @@
+@@ -161,9 +164,14 @@
+ 	for (offset = 0; offset < num_pages; offset += pfns_in_buf) {
+ 		num_pfns = min(pfns_in_buf, num_pages - offset);
+ 
++		memset(aux_ch->buffer, 0, TZ_IWIO_AUX_BUF_SIZE);
  		memcpy(aux_ch->buffer, pfns + offset,
  				num_pfns * sizeof(sk_pfn_t));
  
--		if ((ret = tzdev_smc_connect(mode, num_pfns))) {
 +		/* Make sure the secure side sees the PFN list. */
 +		caches_clean_inval_pou((unsigned long)aux_ch->buffer,
 +			(unsigned long)aux_ch->buffer + TZ_IWIO_AUX_BUF_SIZE);
 +
-+		if ((ret = tz_iwio_connect_on_cpu0(mode, num_pfns))) {
+ 		if ((ret = tzdev_smc_connect(mode, num_pfns))) {
  			tz_iwio_put_aux_channel();
  			tzdev_print(0, "TZDev IW buffer registration failed\n");
- 			goto pre_callback_cleanup;
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tz_iwservice.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tz_iwservice.c
---- a/drivers/misc/tzdev/tz_iwservice.c	2026-12-09 21:26:16.920265956 +0100
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/tz_iwservice.c b/drivers/misc/tzdev/tz_iwservice.c
+--- a/drivers/misc/tzdev/tz_iwservice.c	2026-12-13 17:59:49.685370329 +0100
 +++ b/drivers/misc/tzdev/tz_iwservice.c	2026-12-09 22:12:35.827452184 +0100
 @@ -32,6 +32,8 @@
  	struct iw_service_channel *ch;
@@ -362,9 +670,9 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  	if (!ch)
  		return -ENOMEM;
  
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tz_iwsock.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tz_iwsock.c
---- a/drivers/misc/tzdev/tz_iwsock.c	2026-12-09 21:26:16.920380276 +0100
-+++ b/drivers/misc/tzdev/tz_iwsock.c	2026-12-09 21:58:26.316038087 +0100
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/tz_iwsock.c b/drivers/misc/tzdev/tz_iwsock.c
+--- a/drivers/misc/tzdev/tz_iwsock.c	2026-12-13 17:59:49.685568388 +0100
++++ b/drivers/misc/tzdev/tz_iwsock.c	2026-12-13 16:05:42.562853163 +0100
 @@ -1284,7 +1284,6 @@
  
  int tz_iwsock_init(void)
@@ -382,8 +690,20 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  
  	tz_iwsock_state = READY;
  
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tz_kthread_pool.h /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tz_kthread_pool.h
---- a/drivers/misc/tzdev/tz_kthread_pool.h	2026-12-09 21:26:16.920380276 +0100
+@@ -1358,3 +1357,11 @@
+ 		notification_kthread = NULL;
+ 	}
+ }
++
++/* Exported for in-kernel socket users (scsi_srpmb-teegris). */
++EXPORT_SYMBOL_GPL(tz_iwsock_socket);
++EXPORT_SYMBOL_GPL(tz_iwsock_listen);
++EXPORT_SYMBOL_GPL(tz_iwsock_accept);
++EXPORT_SYMBOL_GPL(tz_iwsock_release);
++EXPORT_SYMBOL_GPL(tz_iwsock_read);
++EXPORT_SYMBOL_GPL(tz_iwsock_write);
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/tz_kthread_pool.h b/drivers/misc/tzdev/tz_kthread_pool.h
+--- a/drivers/misc/tzdev/tz_kthread_pool.h	2026-12-13 17:59:49.685568388 +0100
 +++ b/drivers/misc/tzdev/tz_kthread_pool.h	2026-12-09 21:57:57.511372417 +0100
 @@ -14,6 +14,7 @@
  #ifndef __TZ_KTHREAD_POOL_H__
@@ -393,8 +713,8 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  void tz_kthread_pool_fini(void);
  void tz_kthread_pool_enter_swd(void);
  void tz_kthread_pool_cmd_send(void);
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tz_kthread_pool_notifier.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tz_kthread_pool_notifier.c
---- a/drivers/misc/tzdev/tz_kthread_pool_notifier.c	2026-12-09 21:26:16.920380276 +0100
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/tz_kthread_pool_notifier.c b/drivers/misc/tzdev/tz_kthread_pool_notifier.c
+--- a/drivers/misc/tzdev/tz_kthread_pool_notifier.c	2026-12-13 17:59:49.685568388 +0100
 +++ b/drivers/misc/tzdev/tz_kthread_pool_notifier.c	2026-12-09 22:06:02.956613878 +0100
 @@ -186,7 +186,6 @@
  
@@ -446,9 +766,672 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  
  void tz_kthread_pool_fini(void)
  {
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tz_platform.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tz_platform.c
---- a/drivers/misc/tzdev/tz_platform.c	2026-12-09 21:26:16.920380276 +0100
-+++ b/drivers/misc/tzdev/tz_platform.c	2026-12-09 22:19:50.362439369 +0100
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/tz_kthread_pool_smpboot.c b/drivers/misc/tzdev/tz_kthread_pool_smpboot.c
+--- a/drivers/misc/tzdev/tz_kthread_pool_smpboot.c	2026-12-13 17:59:49.685568388 +0100
++++ b/drivers/misc/tzdev/tz_kthread_pool_smpboot.c	2026-12-13 15:04:53.758014183 +0100
+@@ -194,13 +194,11 @@
+ 	.thread_comm = "tz_worker_thread/%u",
+ };
+ 
+-static __init int tz_kthread_pool_init(void)
++__init int tz_kthread_pool_init(void)
+ {
+ 	return smpboot_register_percpu_thread(&tz_kthread_pool_smp_hotplug);
+ }
+ 
+-early_initcall(tz_kthread_pool_init);
+-
+ void tz_kthread_pool_fini(void)
+ {
+ 	if (atomic_cmpxchg(&tz_kthread_pool_fini_done, 0, 1))
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/tz_mem.c b/drivers/misc/tzdev/tz_mem.c
+--- a/drivers/misc/tzdev/tz_mem.c	2026-12-13 17:59:49.685568388 +0100
++++ b/drivers/misc/tzdev/tz_mem.c	2026-12-16 10:39:41.255454587 +0100
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright (C) 2012-2017, Samsung Electronics Co., Ltd.
++ * Copyright (C) 2012-2020, Samsung Electronics Co., Ltd.
+  *
+  * This software is licensed under the terms of the GNU General Public
+  * License version 2, as published by the Free Software Foundation, and
+@@ -11,9 +11,11 @@
+  * GNU General Public License for more details.
+  */
+ 
++#include <asm/cacheflush.h>
++#include <asm/uaccess.h>
++#include <linux/cpumask.h>
+ #include <linux/delay.h>
+ #include <linux/list.h>
+-#include <linux/migrate.h>
+ #include <linux/mmzone.h>
+ #include <linux/mutex.h>
+ #include <linux/sched.h>
+@@ -27,8 +29,6 @@
+ #include "tz_mem.h"
+ #include "tz_iwio.h"
+ 
+-#define TZDEV_MIGRATION_MAX_RETRIES	40
+-
+ #define TZDEV_PFNS_PER_PAGE		(PAGE_SIZE / sizeof(sk_pfn_t))
+ #define TZDEV_IWSHMEM_IDS_PER_PAGE	(PAGE_SIZE / sizeof(uint32_t))
+ 
+@@ -39,83 +39,11 @@
+ static DEFINE_IDR(tzdev_mem_map);
+ static DEFINE_MUTEX(tzdev_mem_mutex);
+ 
+-int isolate_lru_page(struct page *page);
+-
+-static unsigned long __tzdev_get_user_pages(struct task_struct *task,
+-		struct mm_struct *mm, unsigned long start, unsigned long nr_pages,
+-		int write, int force, struct page **pages,
+-		struct vm_area_struct **vmas)
+-{
+-	struct page **cur_pages = pages;
+-	unsigned long nr_pinned = 0;
+-	int res;
+-
+-	while (nr_pinned < nr_pages) {
+-		res = sysdep_get_user_pages(task, mm, start, nr_pages - nr_pinned, write,
+-				force, cur_pages, vmas);
+-		if (res < 0)
+-			return nr_pinned;
+-
+-		start += res * PAGE_SIZE;
+-		nr_pinned += res;
+-		cur_pages += res;
+-	}
+-
+-	return nr_pinned;
+-}
+-
+-/* This is the same approach to pinning user memory
+- * as used in Infiniband drivers.
+- * Refer to drivers/inifiniband/core/umem.c */
+-int tzdev_get_user_pages(struct task_struct *task, struct mm_struct *mm,
+-		unsigned long start, unsigned long nr_pages, int write,
+-		int force, struct page **pages, struct vm_area_struct **vmas)
+-{
+-	unsigned long i, locked, nr_pinned;
+-
+-	locked = nr_pages + mm->pinned_vm;
+-
+-	nr_pinned = __tzdev_get_user_pages(task, mm, start, nr_pages, write,
+-						force, pages, vmas);
+-	if (nr_pinned != nr_pages)
+-		goto fail;
+-
+-	mm->pinned_vm = locked;
+-
+-
+-	return 0;
+-
+-fail:
+-	for (i = 0; i < nr_pinned; i++)
+-		put_page(pages[i]);
+-
+-	return -EFAULT;
+-}
+-
+-void tzdev_put_user_pages(struct page **pages, unsigned long nr_pages)
+-{
+-	unsigned long i;
+-
+-	for (i = 0; i < nr_pages; i++) {
+-		/* NULL pointers may appear here due to unsuccessful migration */
+-		if (pages[i])
+-			put_page(pages[i]);
+-	}
+-}
+-
+-void tzdev_decrease_pinned_vm(struct mm_struct *mm, unsigned long nr_pages)
+-{
+-	down_write(&mm->mmap_sem);
+-	mm->pinned_vm -= nr_pages;
+-	up_write(&mm->mmap_sem);
+-}
+-
+ static void tzdev_mem_free(int id, struct tzdev_mem_reg *mem, unsigned int is_user)
+ {
+-	struct task_struct *task;
+-	struct mm_struct *mm;
++	unsigned long i;
+ 
+-	if (!mem->pid) {
++	if (!mem->is_user) {
+ 		if (!is_user) {
+ 			if (mem->free_func)
+ 				mem->free_func(mem->free_data);
+@@ -129,22 +57,12 @@
+ 
+ 	idr_remove(&tzdev_mem_map, id);
+ 
+-	tzdev_put_user_pages(mem->pages, mem->nr_pages);
++	if (mem->is_pinned_user)
++		unpin_user_pages(mem->pages, mem->nr_pages);
++	else
++		for (i = 0; i < mem->nr_pages; i++)
++			__free_page(mem->pages[i]);
+ 
+-	task = get_pid_task(mem->pid, PIDTYPE_PID);
+-	put_pid(mem->pid);
+-	if (!task)
+-		goto out;
+-
+-	mm = get_task_mm(task);
+-	put_task_struct(task);
+-	if (!mm)
+-		goto out;
+-
+-	tzdev_decrease_pinned_vm(mm, mem->nr_pages);
+-	mmput(mm);
+-
+-out:
+ 	kfree(mem->pages);
+ 	kfree(mem);
+ }
+@@ -178,7 +96,10 @@
+ 		goto out;
+ 	}
+ 
+-	if (is_user != !!mem->pid) {
++	if (is_user != mem->is_user) {
++		tzdev_teec_error("Trying to release %s memory but memory belongs %s.\n",
++				is_user ? "user space":"kernel space",
++				mem->is_user ? "user space":"kernel space");
+ 		ret = -EPERM;
+ 		goto out;
+ 	}
+@@ -242,6 +163,11 @@
+ 		size = pfns_current * sizeof(sk_pfn_t);
+ 
+ 		memcpy(&ch->buffer[off], &pfns[pfns_transferred], size);
++
++		/* Make sure the secure side sees the cred/PFN list. */
++		caches_clean_inval_pou((unsigned long)ch->buffer,
++			(unsigned long)ch->buffer + TZ_IWIO_AUX_BUF_SIZE);
++
+ 		ret = tzdev_smc_shmem_list_reg(id, nr_pages, is_writable);
+ 		if (ret) {
+ 			tzdev_print(0, "Failed register pfns, %d\n", ret);
+@@ -271,222 +197,129 @@
+ 	return ret;
+ }
+ 
+-#if defined(CONFIG_TZDEV_PAGE_MIGRATION)
+-
+-static struct page *tzdev_alloc_kernel_page(struct page *page, unsigned long private, int **x)
++int tzdev_mem_init(void)
+ {
+-	return alloc_page(GFP_KERNEL);
+-}
++	struct page *page;
+ 
+-static void tzdev_free_kernel_page(struct page *page, unsigned long private)
+-{
+-	__free_page(page);
+-}
++	page = alloc_page(GFP_KERNEL);
++	if (!page)
++		return -ENOMEM;
+ 
+-static unsigned long tzdev_get_migratetype(struct page *page)
+-{
+-	struct zone *zone;
+-	unsigned long flags;
+-	unsigned long migrate_type;
++	tzdev_mem_release_buf = page_address(page);
+ 
+-	/* Zone lock must be held to avoid race with
+-	 * set_pageblock_migratetype() */
+-	zone = page_zone(page);
+-	spin_lock_irqsave(&zone->lock, flags);
+-	migrate_type = get_pageblock_migratetype(page);
+-	spin_unlock_irqrestore(&zone->lock, flags);
++	tzdev_print(0, "AUX channels mem release buffer allocated\n");
+ 
+-	return migrate_type;
++	return 0;
+ }
+ 
+-static void tzdev_verify_migration_page(struct page *page)
++void tzdev_mem_fini(void)
+ {
+-	unsigned long migrate_type;
+-
+-	migrate_type = tzdev_get_migratetype(page);
+-	if (migrate_type == MIGRATE_CMA || migrate_type == MIGRATE_ISOLATE)
+-		tzdev_print(0, "%s: migrate_type == %lu\n", __func__, migrate_type);
+-}
++	struct tzdev_mem_reg *mem;
++	unsigned int id;
+ 
+-static void tzdev_verify_migration(struct page **pages, unsigned long nr_pages)
+-{
+-	unsigned long i;
++	mutex_lock(&tzdev_mem_mutex);
++	idr_for_each_entry(&tzdev_mem_map, mem, id)
++		tzdev_mem_free(id, mem, 0);
++	mutex_unlock(&tzdev_mem_mutex);
+ 
+-	for (i = 0; i < nr_pages; i++)
+-		tzdev_verify_migration_page(pages[i]);
++	__free_page(virt_to_page(tzdev_mem_release_buf));
+ }
+ 
+-static int __tzdev_migrate_pages(struct task_struct *task, struct mm_struct *mm,
+-		unsigned long start, unsigned long nr_pages, int write,
+-		int force, struct page **pages, unsigned long *verified_bitmap)
+-{
+-	unsigned long i = 0, migrate_nr = 0, nr_pin = 0;
+-	unsigned long cur_pages_index, cur_start, pinned, migrate_type;
+-	int res;
+-	struct page **cur_pages;
+-	LIST_HEAD(pages_list);
+-	int ret = 0;
++int tzdev_mem_register_user(unsigned long size, unsigned int write)
++{
++	struct page **pages;
++	struct tzdev_mem_reg *mem;
++	sk_pfn_t *pfns;
++	unsigned long nr_pages = 0;
++	unsigned long i, j;
++	int ret, id;
++	unsigned int flags = 0;
+ 
+-	/* Add migrating pages to the list */
+-	while ((i = find_next_zero_bit(verified_bitmap, nr_pages, i)) < nr_pages) {
+-		migrate_type = tzdev_get_migratetype(pages[i]);
+-		/* Skip pages that is currently isolated by somebody.
+-		 * Isolated page may originally have MIGRATE_CMA type,
+-		 * so caller should repeat migration for such pages */
+-		if (migrate_type == MIGRATE_ISOLATE) {
+-			tzdev_print(0, "%s: migrate_type is MIGRATE_ISOLATE\n", __func__);
+-			ret = -EAGAIN;
+-			i++;
+-			continue;
+-		}
++	if (!size)
++		return -EINVAL;
+ 
+-		/* Mark non-CMA pages as verified and skip them */
+-		if (migrate_type != MIGRATE_CMA) {
+-			bitmap_set(verified_bitmap, i, 1);
+-			i++;
+-			continue;
+-		}
++	nr_pages = NUM_PAGES(size);
+ 
+-		/* Call migrate_prep() once if migration necessary */
+-		if (migrate_nr == 0)
+-			migrate_prep();
+-
+-		/* Pages should be isolated from an LRU list before migration.
+-		 * If isolation failed skip this page and inform caller to
+-		 * repeat migrate operation */
+-		res = isolate_lru_page(pages[i]);
+-		if (res < 0) {
+-			tzdev_print(0, "%s: isolate_lru_page() failed, res=%d\n", __func__, res);
+-			ret = -EAGAIN;
+-			i++;
+-			continue;
+-		}
++	if (write)
++		flags |= TZDEV_IWSHMEM_REG_FLAG_WRITE;
+ 
+-		list_add_tail(&pages[i]->lru, &pages_list);
+-		put_page(pages[i]);
+-		/* pages array will be refilled with migrated pages later */
+-		pages[i] = NULL;
+-		migrate_nr++;
+-		i++;
++	pages = kcalloc(nr_pages, sizeof(struct page *), GFP_KERNEL);
++	if (!pages) {
++		tzdev_teec_error("Failed to allocate pages buffer.\n");
++		return -ENOMEM;
+ 	}
+ 
+-	if (!migrate_nr)
+-		return ret;
++	pfns = kmalloc(nr_pages * sizeof(sk_pfn_t), GFP_KERNEL);
++	if (!pfns) {
++		ret = -ENOMEM;
++		goto out_pages;
++	}
+ 
+-	/* make migration */
+-	res = sysdep_migrate_pages(&pages_list, tzdev_alloc_kernel_page, tzdev_free_kernel_page);
+-	if (res) {
+-		sysdep_putback_isolated_pages(&pages_list);
+-		return -EFAULT;
++	mem = kmalloc(sizeof(struct tzdev_mem_reg), GFP_KERNEL);
++	if (!mem) {
++		ret = -ENOMEM;
++		goto out_pfns;
+ 	}
+ 
+-	/* pin migrated pages */
+-	i = 0;
+-	do {
+-		nr_pin = 0;
+-
+-		/* find index of the next migrated page */
+-		while (i < nr_pages && pages[i])
+-			i++;
+-
+-		cur_pages = &pages[i];
+-		cur_pages_index = i;
+-		cur_start = start + i * PAGE_SIZE;
+-
+-		/* find continuous migrated pages range */
+-		while (i < nr_pages && !pages[i]) {
+-			nr_pin++;
+-			i++;
++	for (i = 0; i < nr_pages; i++) {
++		pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
++		if (!pages[i]) {
++			tzdev_teec_error("Failed to allocate iwshmem page.\n");
++			ret = -ENOMEM;
++			goto out_mem;
+ 		}
+ 
+-		/* and pin it */
+-		pinned = __tzdev_get_user_pages(task, mm, cur_start, nr_pin,
+-						write, force, cur_pages, NULL);
+-		if (pinned != nr_pin)
+-			return -EFAULT;
+-
+-		/* Check that migrated pages are not MIGRATE_CMA or MIGRATE_ISOLATE */
+-		tzdev_verify_migration(cur_pages, nr_pin);
+-		bitmap_set(verified_bitmap, cur_pages_index, nr_pin);
++		pfns[i] = page_to_pfn(pages[i]);
++	}
+ 
+-		migrate_nr -= nr_pin;
+-	} while (migrate_nr);
++	mem->is_user = 1;
++	mem->nr_pages = nr_pages;
++	mem->pages = pages;
++	mem->free_func = NULL;
++	mem->free_data = NULL;
++	mem->in_release = 0;
+ 
+-	return ret;
+-}
++	id = _tzdev_mem_register(mem, pfns, nr_pages, flags);
++	if (id < 0) {
++		ret = id;
++		goto out_mem;
++	}
+ 
+-int tzdev_migrate_pages(struct task_struct *task, struct mm_struct *mm,
+-		unsigned long start, unsigned long nr_pages, int write,
+-		int force, struct page **pages)
+-{
+-	int ret;
+-	unsigned int retries = 0;
+-	unsigned long *verified_bitmap;
+-	size_t bitmap_size = DIV_ROUND_UP(nr_pages, BITS_PER_LONG);
++	kfree(pfns);
+ 
+-	verified_bitmap = kcalloc(bitmap_size, sizeof(unsigned long), GFP_KERNEL);
+-	if (!verified_bitmap)
+-		return -ENOMEM;
++	return id;
+ 
+-	do {
+-		ret = __tzdev_migrate_pages(task, mm, start, nr_pages, write,
+-				force, pages, verified_bitmap);
+-
+-		if (ret != -EAGAIN || (retries++ >= TZDEV_MIGRATION_MAX_RETRIES))
+-			break;
+-		msleep(1);
+-	} while (1);
++out_mem:
++	kfree(mem);
+ 
+-	kfree(verified_bitmap);
++	for (j = 0; j < i; j++)
++		__free_page(pages[j]);
++out_pfns:
++	kfree(pfns);
++out_pages:
++	kfree(pages);
+ 
+ 	return ret;
+ }
+-#endif /* CONFIG_TZDEV_PAGE_MIGRATION */
+-
+-int tzdev_mem_init(void)
+-{
+-	struct page *page;
+-
+-	page = alloc_page(GFP_KERNEL);
+-	if (!page)
+-		return -ENOMEM;
+-
+-	tzdev_mem_release_buf = page_address(page);
+-
+-	tzdev_print(0, "AUX channels mem release buffer allocated\n");
+-
+-	return 0;
+-}
+ 
+-void tzdev_mem_fini(void)
++/* Register an existing user buffer (pinned) with the secure world.
++ * Used by the /dev/tzdev TZIO_MEM_REGISTER ioctl (libteecl). */
++int tzdev_mem_register_user_pages(void *ptr, unsigned long size,
++				  unsigned int write)
+ {
+-	struct tzdev_mem_reg *mem;
+-	unsigned int id;
+-
+-	mutex_lock(&tzdev_mem_mutex);
+-	idr_for_each_entry(&tzdev_mem_map, mem, id)
+-		tzdev_mem_free(id, mem, 0);
+-	mutex_unlock(&tzdev_mem_mutex);
+-
+-	__free_page(virt_to_page(tzdev_mem_release_buf));
+-}
+-
+-int tzdev_mem_register_user(void *ptr, unsigned long size, unsigned int write)
+-{
+-	struct task_struct *task;
+-	struct mm_struct *mm;
+ 	struct page **pages;
+ 	struct tzdev_mem_reg *mem;
+ 	sk_pfn_t *pfns;
+-	unsigned long start, end;
+-	unsigned long nr_pages = 0;
+-	int ret, res, i, id;
++	unsigned long start, end, nr_pages = 0;
++	unsigned long i;
++	long pinned;
++	int ret, id;
+ 	unsigned int flags = 0;
+ 
+ 	if (!size)
+ 		return -EINVAL;
+ 
+-	if (!access_ok(write ? VERIFY_WRITE : VERIFY_READ, ptr, size))
++	if (!access_ok(ptr, size))
+ 		return -EFAULT;
+ 
+ 	start = (unsigned long)ptr >> PAGE_SHIFT;
+@@ -496,16 +329,9 @@
+ 	if (write)
+ 		flags |= TZDEV_IWSHMEM_REG_FLAG_WRITE;
+ 
+-	task = current;
+-	mm = get_task_mm(task);
+-	if (!mm)
+-		return -ESRCH;
+-
+ 	pages = kcalloc(nr_pages, sizeof(struct page *), GFP_KERNEL);
+-	if (!pages) {
+-		ret = -ENOMEM;
+-		goto out_mm;
+-	}
++	if (!pages)
++		return -ENOMEM;
+ 
+ 	pfns = kmalloc(nr_pages * sizeof(sk_pfn_t), GFP_KERNEL);
+ 	if (!pfns) {
+@@ -519,46 +345,23 @@
+ 		goto out_pfns;
+ 	}
+ 
+-	mem->pid = get_task_pid(task, PIDTYPE_PID);
++	mem->is_user = 1;
++	mem->is_pinned_user = 1;
+ 	mem->nr_pages = nr_pages;
+ 	mem->pages = pages;
+ 	mem->free_func = NULL;
+ 	mem->free_data = NULL;
+ 	mem->in_release = 0;
+ 
+-	/*
+-	 * Holding 'mm->mmap_sem' is required to synchronize users who tries to register same pages simultaneously.
+-	 * Without synchronization both users would hold page refcount and so preventing migration.
+-	 */
+-	down_write(&mm->mmap_sem);
+-	res = tzdev_get_user_pages(task, mm, (unsigned long)ptr,
+-			nr_pages, 1, !write, pages, NULL);
+-	if (res) {
+-		up_write(&mm->mmap_sem);
+-		tzdev_print(0, "Failed to pin user pages (%d)\n", res);
+-		ret = res;
++	pinned = pin_user_pages_fast(start << PAGE_SHIFT, nr_pages,
++				     write ? FOLL_WRITE : 0, pages);
++	if (pinned != (long)nr_pages) {
++		ret = pinned < 0 ? pinned : -EINVAL;
++		if (pinned > 0)
++			unpin_user_pages(pages, pinned);
+ 		goto out_mem;
+ 	}
+ 
+-#if defined(CONFIG_TZDEV_PAGE_MIGRATION)
+-	/*
+-	 * In case of enabled migration it is possible that userspace pages
+-	 * will be migrated from current physical page to some other
+-	 * To avoid fails of CMA migrations we have to move pages to other
+-	 * region which can not be inside any CMA region. This is done by
+-	 * allocations with GFP_KERNEL flag to point UNMOVABLE memblock
+-	 * to be used for such allocations.
+-	 */
+-	res = tzdev_migrate_pages(task, mm, (unsigned long)ptr, nr_pages,
+-			1, !write, pages);
+-	if (res < 0) {
+-		up_write(&mm->mmap_sem);
+-		tzdev_print(0, "Failed to migrate CMA pages (%d)\n", res);
+-		ret = res;
+-		goto out_pin;
+-	}
+-#endif /* CONFIG_TZDEV_PAGE_MIGRATION */
+-	up_write(&mm->mmap_sem);
+ 	for (i = 0; i < nr_pages; i++)
+ 		pfns[i] = page_to_pfn(pages[i]);
+ 
+@@ -570,21 +373,16 @@
+ 
+ 	kfree(pfns);
+ 
+-	mmput(mm);
+-
+ 	return id;
+ 
+ out_pin:
+-	tzdev_put_user_pages(pages, nr_pages);
+-	tzdev_decrease_pinned_vm(mm, nr_pages);
++	unpin_user_pages(pages, nr_pages);
+ out_mem:
+ 	kfree(mem);
+ out_pfns:
+ 	kfree(pfns);
+ out_pages:
+ 	kfree(pages);
+-out_mm:
+-	mmput(mm);
+ 
+ 	return ret;
+ }
+@@ -624,7 +422,7 @@
+ 		goto out_pfns;
+ 	}
+ 
+-	mem->pid = NULL;
++	mem->is_user = 0;
+ 	mem->free_func = free_func;
+ 	mem->free_data = free_data;
+ 	mem->in_release = 0;
+@@ -676,3 +474,15 @@
+ 			tzdev_mem_free(id, mem, 0);
+ 	mutex_unlock(&tzdev_mem_mutex);
+ }
++
++int tzdev_mem_find(unsigned int id, struct tzdev_mem_reg **mem)
++{
++	mutex_lock(&tzdev_mem_mutex);
++	*mem = idr_find(&tzdev_mem_map, id);
++	mutex_unlock(&tzdev_mem_mutex);
++
++	if (*mem == NULL)
++		return -ENOENT;
++
++	return 0;
++}
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/tz_mem.h b/drivers/misc/tzdev/tz_mem.h
+--- a/drivers/misc/tzdev/tz_mem.h	2026-12-13 17:59:49.685568388 +0100
++++ b/drivers/misc/tzdev/tz_mem.h	2026-12-13 15:18:05.330585961 +0100
+@@ -16,13 +16,18 @@
+ 
+ #include <linux/mm.h>
+ #include <linux/pid.h>
++#include <asm/page.h>
+ 
+ #include <tz_cred.h>
+ 
++#define OFFSET_IN_PAGE(x)	((x) & (~PAGE_MASK))
++#define NUM_PAGES(size)		(((size) >> PAGE_SHIFT) + !!OFFSET_IN_PAGE(size))
++
+ typedef void (*tzdev_mem_free_func_t)(void *);
+ 
+ struct tzdev_mem_reg {
+-	struct pid *pid;
++	unsigned int is_user;
++	unsigned int is_pinned_user;
+ 	unsigned long nr_pages;
+ 	struct page **pages;
+ 	tzdev_mem_free_func_t free_func;
+@@ -33,21 +38,13 @@
+ 
+ int tzdev_mem_init(void);
+ void tzdev_mem_fini(void);
+-
+-int tzdev_mem_register_user(void *ptr, unsigned long size, unsigned int write);
++int tzdev_mem_register_user(unsigned long size, unsigned int write);
++int tzdev_mem_register_user_pages(void *ptr, unsigned long size,
++				  unsigned int write);
+ int tzdev_mem_release_user(unsigned int id);
+-
+ int tzdev_mem_register(void *ptr, unsigned long size, unsigned int write,
+ 		tzdev_mem_free_func_t free_func, void *free_data);
+ int tzdev_mem_release(unsigned int id);
+-int tzdev_get_user_pages(struct task_struct *task, struct mm_struct *mm,
+-		unsigned long start, unsigned long nr_pages, int write,
+-		int force, struct page **pages, struct vm_area_struct **vmas);
+-int tzdev_migrate_pages(struct task_struct *task, struct mm_struct *mm,
+-		unsigned long start, unsigned long nr_pages, int write,
+-		int force, struct page **pages);
+-void tzdev_put_user_pages(struct page **pages, unsigned long nr_pages);
+-void tzdev_decrease_pinned_vm(struct mm_struct *mm, unsigned long nr_pages);
++int tzdev_mem_find(unsigned int id, struct tzdev_mem_reg **mem);
+ void tzdev_mem_release_panic_handler(void);
+-
+ #endif /* __TZ_MEM_H__ */
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/tz_platform.c b/drivers/misc/tzdev/tz_platform.c
+--- a/drivers/misc/tzdev/tz_platform.c	2026-12-13 17:59:49.685568388 +0100
++++ b/drivers/misc/tzdev/tz_platform.c	2026-12-16 09:44:59.914735876 +0100
 @@ -12,6 +12,7 @@
   */
  #include <linux/errno.h>
@@ -495,8 +1478,8 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  
  	return 0;
  }
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/tz_ree_time.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/tz_ree_time.c
---- a/drivers/misc/tzdev/tz_ree_time.c	2026-12-09 21:26:16.920380276 +0100
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/tz_ree_time.c b/drivers/misc/tzdev/tz_ree_time.c
+--- a/drivers/misc/tzdev/tz_ree_time.c	2026-12-13 17:59:49.685568388 +0100
 +++ b/drivers/misc/tzdev/tz_ree_time.c	2026-12-09 21:57:57.511323246 +0100
 @@ -33,7 +33,7 @@
  	ssize_t len;
@@ -537,17 +1520,248 @@ diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--
  
 -module_init(tz_ree_time_init);
 -module_exit(tz_ree_time_fini);
-diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' s10vendor/drivers/misc/tzdev/umem.c /home/phh/Git/gki_world/.bootloader/linux-exynos9820/drivers/misc/tzdev/umem.c
---- a/drivers/misc/tzdev/umem.c	2026-12-09 21:26:16.920380276 +0100
-+++ b/drivers/misc/tzdev/umem.c	2026-12-09 21:37:06.938038427 +0100
-@@ -127,8 +127,8 @@
- 		goto out;
- 	}
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/tz_uiwsock.c b/drivers/misc/tzdev/tz_uiwsock.c
+--- a/drivers/misc/tzdev/tz_uiwsock.c	2026-12-13 17:59:49.685568388 +0100
++++ b/drivers/misc/tzdev/tz_uiwsock.c	2026-12-09 21:26:16.920380276 +0100
+@@ -315,8 +315,11 @@
+ 			if (!circ_buf_is_full(&sd->write_buf))
+ 				mask |= POLLOUT | POLLWRNORM;
  
--	vma->vm_flags |= VM_DONTCOPY | VM_DONTEXPAND;
--	vma->vm_flags &= ~VM_MAYEXEC;
+-			if (!circ_buf_is_full(&sd->oob_buf))
+-				mask |= POLLOUT | POLLWRBAND;
++			if (sd->state != TZ_SK_LISTENING) {
++				if (!circ_buf_is_full(&sd->oob_buf))
++					mask |= POLLOUT | POLLWRBAND;
++			}
++
+ 			break;
+ 		}
+ 		break;
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/umem.c b/drivers/misc/tzdev/umem.c
+--- a/drivers/misc/tzdev/umem.c	1970-01-01 01:00:00.000000000 +0100
++++ b/drivers/misc/tzdev/umem.c	2026-12-09 21:37:06.938038427 +0100
+@@ -0,0 +1,198 @@
++/*
++ * Copyright (C) 2012-2020, Samsung Electronics Co., Ltd.
++ *
++ * This software is licensed under the terms of the GNU General Public
++ * License version 2, as published by the Free Software Foundation, and
++ * may be copied, distributed, and modified under those terms.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ */
++
++#include <linux/atomic.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/kernel.h>
++#include <linux/mmzone.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/uaccess.h>
++#include <linux/vmalloc.h>
++
++#include "tz_cdev.h"
++#include "tz_common.h"
++#include "tz_mem.h"
++#include "tzdev.h"
++#include "tzlog.h"
++
++struct tzdev_mem_priv {
++	struct mutex mutex;
++	unsigned int id;
++};
++
++static atomic_t tzdev_mem_device_ready = ATOMIC_INIT(0);
++
++static int tzdev_mem_op_open(struct inode *inode, struct file *filp)
++{
++	struct tzdev_mem_priv *priv;
++
++	(void)inode;
++
++	priv = kmalloc(sizeof(struct tzdev_mem_priv), GFP_KERNEL);
++	if (!priv) {
++		tzdev_teec_error("Failed to allocate iwshmem private data.\n");
++		return -ENOMEM;
++	}
++
++	mutex_init(&priv->mutex);
++	priv->id = 0;
++
++	filp->private_data = priv;
++
++	return 0;
++}
++
++static int tzdev_mem_op_release(struct inode *inode, struct file *filp)
++{
++	struct tzdev_mem_priv *priv;
++
++	(void)inode;
++
++	priv = filp->private_data;
++	if (priv->id)
++		tzdev_mem_release_user(priv->id);
++
++	mutex_destroy(&priv->mutex);
++	kfree(priv);
++
++	return 0;
++}
++
++static long tzdev_mem_op_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
++{
++	struct tzdev_mem_priv *priv = filp->private_data;
++	struct tzio_mem_register __user *argp = (struct tzio_mem_register __user *)arg;
++	struct tzio_mem_register memreg;
++	int ret;
++
++	if (cmd != TZIO_MEM_REGISTER)
++		return -ENOTTY;
++
++	if (copy_from_user(&memreg, argp, sizeof(struct tzio_mem_register)))
++		return -EFAULT;
++
++	mutex_lock(&priv->mutex);
++
++	if (priv->id) {
++		ret = -EEXIST;
++		goto out;
++	}
++
++	ret = tzdev_mem_register_user(memreg.size, memreg.write);
++	if (ret < 0)
++		goto out;
++
++	priv->id = ret;
++
++out:
++	mutex_unlock(&priv->mutex);
++
++	return ret;
++}
++
++static int tzdev_mem_op_mmap(struct file *filp, struct vm_area_struct *vma)
++{
++	struct tzdev_mem_priv *priv = filp->private_data;
++	struct tzdev_mem_reg *mem;
++	unsigned long i;
++	int ret;
++
++	if (vma->vm_pgoff)
++		return -EINVAL;
++
++	mutex_lock(&priv->mutex);
++
++	if (!priv->id) {
++		ret = -ENXIO;
++		goto out;
++	}
++	if (!(vma->vm_flags & VM_WRITE)) {
++		ret = -EPERM;
++		goto out;
++	}
++	if (vma->vm_flags & VM_EXEC) {
++		ret = -EPERM;
++		goto out;
++	}
++
 +	vm_flags_set(vma, VM_DONTCOPY | VM_DONTEXPAND);
 +	vm_flags_clear(vma, VM_MAYEXEC);
- 
- 	BUG_ON(tzdev_mem_find(priv->id, &mem));
- 
++
++	BUG_ON(tzdev_mem_find(priv->id, &mem));
++
++	if (vma_pages(vma) != mem->nr_pages) {
++		ret = -EIO;
++		goto out;
++	}
++
++	for (i = 0; i < mem->nr_pages; i++) {
++		ret = vm_insert_page(vma, vma->vm_start + i * PAGE_SIZE, mem->pages[i]);
++		if (ret)
++			goto out;
++	}
++
++out:
++	mutex_unlock(&priv->mutex);
++
++	return ret;
++}
++
++static const struct file_operations tzdev_mem_fops = {
++	.owner = THIS_MODULE,
++	.open = tzdev_mem_op_open,
++	.release = tzdev_mem_op_release,
++	.unlocked_ioctl = tzdev_mem_op_ioctl,
++#ifdef CONFIG_COMPAT
++	.compat_ioctl = tzdev_mem_op_ioctl,
++#endif /* CONFIG_COMPAT */
++	.mmap = tzdev_mem_op_mmap,
++};
++
++static struct tz_cdev tzdev_mem_cdev = {
++	.name = "tziwshmem",
++	.fops = &tzdev_mem_fops,
++	.owner = THIS_MODULE,
++};
++
++int tzdev_umem_register(void)
++{
++	int ret;
++
++	ret = tz_cdev_register(&tzdev_mem_cdev);
++	if (ret) {
++		tzdev_teec_error("Failed to create iwshmem device, error=%d\n", ret);
++		return ret;
++	}
++
++	atomic_set(&tzdev_mem_device_ready, 1);
++
++	tzdev_teec_info("Iwshmem user interface initialization done.\n");
++
++	return 0;
++}
++
++int tzdev_umem_unregister(void)
++{
++	if (!atomic_cmpxchg(&tzdev_mem_device_ready, 1, 0)) {
++		tzdev_teec_info("Iwshmem user interface was not initialized.\n");
++		return -EPERM;
++	}
++
++	tz_cdev_unregister(&tzdev_mem_cdev);
++
++	tzdev_teec_info("Iwshmem user interface finalization done.\n");
++
++	return 0;
++}
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.a' '--exclude=*.mod' '--exclude=*.mod.c' '--exclude=modules.order' '--exclude=.*.cmd' '--exclude=*.symvers' '--exclude=.tmp*' '--exclude=*.dtb' '--exclude=tests' '--exclude=*.o.d' '--exclude=*.tzar' '--exclude=*.orig' '--exclude=*.rej' a/drivers/misc/tzdev/umem.h b/drivers/misc/tzdev/umem.h
+--- a/drivers/misc/tzdev/umem.h	1970-01-01 01:00:00.000000000 +0100
++++ b/drivers/misc/tzdev/umem.h	2026-12-09 21:26:16.920380276 +0100
+@@ -0,0 +1,22 @@
++/*
++ * Copyright (C) 2012-2020, Samsung Electronics Co., Ltd.
++ *
++ * This software is licensed under the terms of the GNU General Public
++ * License version 2, as published by the Free Software Foundation, and
++ * may be copied, distributed, and modified under those terms.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ */
++
++#ifndef __TZ_UMEM_H__
++#define __TZ_UMEM_H__
++
++#include <linux/kconfig.h>
++
++int tzdev_umem_register(void);
++int tzdev_umem_unregister(void);
++
++#endif /* __TZ_UMEM_H__ */
