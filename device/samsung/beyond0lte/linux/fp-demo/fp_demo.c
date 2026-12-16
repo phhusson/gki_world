@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -152,12 +153,79 @@ static int load_calib(const char *path)
 	return 0;
 }
 
+static int wait_drdy_low(long long deadline_ms)
+{
+	int fd = open("/dev/mem", O_RDONLY | O_SYNC);
+	volatile uint32_t *p;
+	uint32_t val;
+
+	if (fd < 0)
+		return -1;
+	p = mmap(NULL, 0x1000, PROT_READ, MAP_SHARED, fd, 0x15850000);
+	if (p == MAP_FAILED) {
+		close(fd);
+		return -1;
+	}
+	while (now_ms() < deadline_ms) {
+		val = p[0x24 / 4];
+		if (!(val & (1u << 3))) {
+			printf("DRDY low (gpa1=%#x)\n", val);
+			munmap((void *)p, 0x1000);
+			close(fd);
+			return 0;
+		}
+		usleep(1000);
+	}
+	munmap((void *)p, 0x1000);
+	close(fd);
+	return 1;
+}
+
+static void fp_power_cycle(uint32_t wait_ms)
+{
+	if (!wait_ms)
+		wait_ms = 15;
+	if (wait_ms > 2000)
+		wait_ms = 2000;
+	if (ctrl_op(83, NULL, NULL, 0, NULL, NULL, "power-off"))
+		printf("warning: Control_OP 83 failed\n");
+	fp_power(0);
+	usleep(wait_ms * 1000);
+	fp_power(1);
+	if (ctrl_op(84, NULL, NULL, 0, NULL, NULL, "power-on"))
+		printf("warning: Control_OP 84 failed\n");
+}
+
+static int handle_op(uint32_t op, uint32_t out5, long long deadline)
+{
+	if (op == 62) {
+		fp_power_cycle(out5);
+		return 0;
+	}
+	if (op == 7) {
+		usleep((out5 ? out5 : 100) * 1000);
+		return 0;
+	}
+	if (op == 4) {
+		int w = wait_drdy_low(deadline);
+
+		if (w < 0) {
+			usleep(20000);
+			return 0;
+		}
+		return w;
+	}
+	if (op == 5 || op == 6 || op == 41 || op == 42 || op == 51)
+		return 0;
+	usleep(10000);
+	return 0;
+}
+
 static int prepare_trustlet(uint32_t type_arg)
 {
 	uint8_t *out = calloc(1, 0xa000);
 	uint32_t op, outlen, word, ty;
 	int r;
-	const uint32_t later[] = { 41, 42, 7, 0 };
 
 	if (!out)
 		return -1;
@@ -170,41 +238,28 @@ static int prepare_trustlet(uint32_t type_arg)
 		return r;
 	}
 
-	op = 62;
-	outlen = 0;
-	word = 0;
-	r = BAuth_Prepare(&op, calib_buf, calib_len, out, &outlen, &word);
-	printf("Prepare(62): ret=%d op=%u len=%u word=%u\n",
-	       r, op, outlen, word);
-	if (r) {
-		free(out);
-		return r;
-	}
-
 	/*
-	 * Match the stock layer's sensor power toggle around cmd12 83/84.
-	 * gkiw-fppwr maps /proc/fpdevctrl to ET523 LDO/RST/SLEEP GPIOs.
+	 * Mirror FPBAuthService::common_prepare: pass *op = 1 on each call
+	 * (with calib_buf loaded) and service returned opcodes until op == 0.
 	 */
-	if (ctrl_op(83, NULL, NULL, 0, NULL, NULL, "power-off"))
-		printf("warning: Control_OP 83 failed\n");
-	fp_power(0);
-	usleep(15000);
-	fp_power(1);
-	if (ctrl_op(84, NULL, NULL, 0, NULL, NULL, "power-on"))
-		printf("warning: Control_OP 84 failed\n");
-
-	for (unsigned i = 0; i < sizeof(later) / sizeof(later[0]); i++) {
-		op = later[i];
+	for (int i = 0; i < 16; i++) {
+		op = 1;
 		outlen = 0;
 		word = 0;
 		r = BAuth_Prepare(&op, calib_buf, calib_len, out,
 				  &outlen, &word);
-		printf("Prepare(%u): ret=%d op=%u len=%u word=%u\n",
-		       later[i], r, op, outlen, word);
+		printf("Prepare[%d]: ret=%d op=%u len=%u word=%u\n",
+		       i, r, op, outlen, word);
 		if (r) {
 			free(out);
 			return r;
 		}
+		if (op == 0)
+			break;
+		if (op == 62)
+			fp_power_cycle(word ? word : 15);
+		else if (op == 7)
+			usleep((word ? word : 100) * 1000);
 	}
 
 	free(out);
@@ -251,20 +306,22 @@ static int cmd_selftest(uint32_t type_arg)
 	printf("Enroll_Init: ret=%d op=%u bio=%u\n", r, eop, out3[0]);
 	if (!r) {
 		for (int i = 0; i < 4; i++) {
-			uint32_t dop = eop;
+			uint32_t dop = 1;
 
 			memset(out3, 0, sizeof(out3));
 			out4 = out5 = dolen = 0;
 			r = BAuth_Enroll_Do(&dop, dobuf, &dolen, out3,
 					    &out4, &out5);
-			printf("Enroll_Do[%d]: in=%u ret=%d op=%u "
-			       "len=%u out3=%u,%u,%u out4=%u out5=%u\n",
-			       i, eop, r, dop, dolen, out3[0], out3[1],
+			printf("Enroll_Do[%d]: ret=%d op=%u "
+			       "len=%u out3=%u,%u,%u out4=%#x out5=%u\n",
+			       i, r, dop, dolen, out3[0], out3[1],
 			       out3[2], out4, out5);
-			eop = dop;
-			if (r || dop == 0x64)
+			if (r || dop == 0 || dop == 4)
 				break;
-			usleep(10000);
+			if (dop == 62)
+				fp_power_cycle(out5);
+			else
+				usleep(10000);
 		}
 	}
 
@@ -292,9 +349,9 @@ static int cmd_enroll(uint32_t bioindex, long timeout_s,
 	uint8_t *meta = calloc(1, META_MAX);
 	uint8_t *final = calloc(1, FINAL_BUF_SIZE);
 	uint32_t out3[3], out4, out5, dolen = 0, op = 1, outword = 0;
-	uint32_t meta_len = META_MAX, final_len = 0;
+	uint32_t meta_len = META_MAX, final_len = 0, progress = 0;
 	long long deadline;
-	int last_op = -1, r, saved_tpl = 0, saved_meta = 0;
+	int r = 0, enrolled = 0, saved_tpl = 0, saved_meta = 0;
 
 	if (!dobuf || !meta || !final)
 		return 1;
@@ -303,76 +360,96 @@ static int cmd_enroll(uint32_t bioindex, long timeout_s,
 	if (prepare_trustlet(4))
 		goto fail;
 
-	memset(out3, 0, sizeof(out3));
-	out4 = out5 = 0;
-	r = BAuth_Enroll_Init(&op, (char *)user_id, strlen(user_id),
-			      bioindex, &out3[0], 7, (char *)store_path);
-	printf("Enroll_Init(user=%s bio=%u): ret=%d op=%u out=%u\n",
-	       user_id, bioindex, r, op, out3[0]);
-	if (r)
-		goto fail;
-
 	printf("Touch the fingerprint sensor now (timeout %ld s)...\n",
 	       timeout_s);
 	deadline = now_ms() + timeout_s * 1000LL;
-	{
-	long long last_log = 0;
-	int logs = 0;
 
-	while (now_ms() < deadline) {
-		uint32_t dop = op;
-		long long t = now_ms();
-
+	/*
+	 * Mirror FPBAuthService::enroll:
+	 *   for each touch until out3[0] == 100:
+	 *     Enroll_Init(*op = 1)
+	 *     Enroll_Do(*op = 1) loop until op == 0 or error
+	 *     if out3[0] == 100: done (template is in dobuf)
+	 *     Enroll_Final(*op = 1) loop (finger-lift / re-arm) until op == 0
+	 */
+	while (!enrolled && now_ms() < deadline) {
+		op = 1;
 		memset(out3, 0, sizeof(out3));
 		out4 = out5 = 0;
-		r = BAuth_Enroll_Do(&dop, dobuf, &dolen, out3, &out4, &out5);
-		if (r || ((int)dop != last_op &&
-		          (logs < 8 || t - last_log >= 500))) {
-			printf("Enroll_Do: in=%u ret=%d op=%u len=%u "
-			       "out3=%u,%u,%u out4=%u out5=%u\n",
-			       op, r, dop, dolen, out3[0], out3[1], out3[2],
-			       out4, out5);
-			last_op = dop;
-			last_log = t;
-			logs++;
-		}
-		op = dop;
-		if (r) {
-			fprintf(stderr, "Enroll_Do failed: %d\n", r);
+		r = BAuth_Enroll_Init(&op, (char *)user_id, strlen(user_id),
+				      bioindex, &out3[0], 7,
+				      (char *)store_path);
+		printf("Enroll_Init(user=%s bio=%u): ret=%d op=%u out=%u\n",
+		       user_id, bioindex, r, op, out3[0]);
+		if (r)
 			goto fail;
+
+		while (now_ms() < deadline) {
+			uint32_t dop = 1;
+
+			memset(out3, 0, sizeof(out3));
+			out4 = out5 = dolen = 0;
+			r = BAuth_Enroll_Do(&dop, dobuf, &dolen, out3,
+					    &out4, &out5);
+			printf("Enroll_Do: ret=%d op=%u len=%u "
+			       "out3=%u,%u,%u out4=%#x out5=%u\n",
+			       r, dop, dolen, out3[0], out3[1], out3[2],
+			       out4, out5);
+			op = dop;
+			if (r || op == 0)
+				break;
+			if (handle_op(op, out5, deadline) > 0)
+				goto timed_out;
 		}
-		if (op == 0x64)
+
+		if (r == 0 && op == 0 && out3[0] == 100) {
+			enrolled = 1;
+			progress = 100;
+			printf(">>> ENROLL COMPLETE: 100%% (template %u bytes) <<<\n",
+			       dolen);
 			break;
-		usleep(20000);
-	}
-	}
-	if (op != 0x64) {
-		fprintf(stderr, "enroll timed out at op=%u (no completion)\n",
-			op);
+		}
+
+		if ((r == 0 && op == 0) || r == 38 || r == 39 || r == 41) {
+			if (r == 0) {
+				progress = out3[0];
+				printf(">>> Progress: %u%% (count=%u) — lift finger, then touch again <<<\n",
+				       out3[0], out3[1]);
+			} else {
+				printf(">>> Capture retry (ret=%d, out4=%#x, progress=%u%%) — lift finger, then touch again <<<\n",
+				       r, out4, progress);
+			}
+
+			/* Finger-lift / re-arm loop via BAuth_Enroll_Final. */
+			while (now_ms() < deadline) {
+				uint32_t fop = 1;
+
+				memset(final, 0, FINAL_BUF_SIZE);
+				outword = 0;
+				r = BAuth_Enroll_Final(&fop, final, &outword);
+				printf("Enroll_Final: ret=%d op=%u outword=%u\n",
+				       r, fop, outword);
+				if (r || fop == 0)
+					break;
+				if (handle_op(fop, outword, deadline) > 0)
+					goto timed_out;
+			}
+			continue;
+		}
+
+		fprintf(stderr, "Enroll_Do failed: %d (out4=%#x)\n", r, out4);
 		goto fail;
 	}
 
-	memset(final, 0, FINAL_BUF_SIZE);
-	op = 1;
-	outword = 0;
-	r = BAuth_Enroll_Final(&op, final, &outword);
-	final_len = *(uint32_t *)(final + 0x10a008);
-	printf("Enroll_Final: ret=%d op=%u outword=%u hdr=%u,%u "
-	       "payload_len=%u\n", r, op, outword,
-	       ((uint32_t *)final)[0], ((uint32_t *)final)[1], final_len);
-	if (r) {
-		fprintf(stderr, "Enroll_Final failed: %d\n", r);
+timed_out:
+	if (!enrolled) {
+		fprintf(stderr, "enroll timed out at progress=%u%% op=%u\n",
+			progress, op);
 		goto fail;
 	}
 
 	if (dolen > TPL_MAX)
 		dolen = TPL_MAX;
-	if (!dolen && final_len <= META_MAX) {
-		printf("note: Enroll_Do returned no template; "
-		       "using Enroll_Final payload as template\n");
-		memcpy(dobuf, final + 8, final_len);
-		dolen = final_len;
-	}
 	if (dolen && tpl_out) {
 		if (!save_file(tpl_out, dobuf, dolen))
 			saved_tpl = 1;
@@ -394,6 +471,26 @@ static int cmd_enroll(uint32_t bioindex, long timeout_s,
 		/* Best-effort metadata finalize/notify, matching stock. */
 		(void)ctrl_op(46, user_id, meta, meta_len, final, &final_len,
 			      "metadata-final");
+	}
+
+	/* Finalize sensor state after 100% completion. */
+	for (int i = 0; i < 16; i++) {
+		uint32_t fop = 1;
+
+		memset(final, 0, FINAL_BUF_SIZE);
+		outword = 0;
+		r = BAuth_Enroll_Final(&fop, final, &outword);
+		final_len = *(uint32_t *)(final + 0x10a008);
+		printf("Enroll_Final(done): ret=%d op=%u outword=%u hdr=%u,%u "
+		       "payload_len=%u\n", r, fop, outword,
+		       ((uint32_t *)final)[0], ((uint32_t *)final)[1],
+		       final_len);
+		if (r || fop == 0)
+			break;
+		if (fop == 62)
+			fp_power_cycle(outword);
+		else if (fop == 7)
+			usleep((outword ? outword : 100) * 1000);
 	}
 
 	if (tpl_out && !saved_tpl)
@@ -455,20 +552,20 @@ static int cmd_identify(const char *tpl_path, const char *meta_path,
 	if (prepare_trustlet(4))
 		goto fail;
 
-	/* First call with no template resets/initializes identify state. */
+	/*
+	 * Do NOT call Identify_Init(empty) first: in the TA, Identify_Init(empty)
+	 * transitions the identify state from idle (0x7fffffff) to active-empty (1),
+	 * causing the subsequent Identify_Init(template) to fail with FPLOG 050502 1
+	 * and skip loading the template. Mirror FPBAuthService::identify directly.
+	 */
 	memset(out, 0, TPL_MAX + 0x20);
 	memset(userinfo, 0, sizeof(userinfo));
-	op = 0;
-	outlen = 0;
-	idx = 0xffffffff;
-	r = BAuth_Identify_Init(&op, NULL, 0, NULL, 0, NULL, 0, &idx,
-				out, &outlen, userinfo, (char *)store_path);
-	printf("Identify_Init(empty): ret=%d op=%u len=%u index=%d\n",
-	       r, op, outlen, (int32_t)idx);
-	if (r)
-		goto fail;
-
-	memset(out, 0, TPL_MAX + 0x20);
+	/*
+	 * Setting hw_auth_token_t.version (userinfo[0]) != 0 tells the TA
+	 * (ta.dis 0xd764 -> 0xdce8) to skip Android Keymaster HAT HMAC signing
+	 * on match instead of failing with ret=29 when no Keymaster key is loaded.
+	 */
+	userinfo[0] = 0xff;
 	op = 1;
 	outlen = 0;
 	idx = 0;
@@ -483,13 +580,9 @@ static int cmd_identify(const char *tpl_path, const char *meta_path,
 	printf("Touch the fingerprint sensor now (timeout %ld s)...\n",
 	       timeout_s);
 	deadline = now_ms() + timeout_s * 1000LL;
-	{
-	long long last_log = 0;
-	int logs = 0;
-
+	op = 1;
 	while (now_ms() < deadline) {
-		uint32_t dop = op;
-		long long t = now_ms();
+		uint32_t dop = 1; /* stock ALWAYS passes 1 (libbauthserver 0x50618) */
 
 		memset(out1, 0, sizeof(out1));
 		inout2 = 0;
@@ -497,29 +590,31 @@ static int cmd_identify(const char *tpl_path, const char *meta_path,
 		out5 = 0;
 		r = BAuth_Identify_Do(&dop, out1, &inout2, out, &outlen,
 				      &out5, userinfo);
-		if (r || ((int)dop != last_op &&
-		          (logs < 8 || t - last_log >= 500))) {
-			printf("Identify_Do: in=%u ret=%d op=%u out1=%u,%u "
-			       "event=%u len=%u out5=%u\n", op, r, dop,
-			       out1[0], out1[1], inout2, outlen, out5);
-			last_op = dop;
-			last_log = t;
-			logs++;
-		}
+		printf("Identify_Do: ret=%d op=%u out1=%u,%u "
+		       "event=%u len=%u out5=%u\n", r, dop,
+		       out1[0], out1[1], inout2, outlen, out5);
 		op = dop;
+		if (r == 32) {
+			printf(">>> NO MATCH (ret=32) <<<\n");
+			break;
+		}
 		if (r) {
-			fprintf(stderr, "Identify_Do failed: %d\n", r);
+			fprintf(stderr, "Identify_Do failed: %d (event=%#x)\n",
+				r, inout2);
 			goto fail;
 		}
-		if (op == 0x64 || out1[0] || out1[1])
+		if (op == 0 || out1[0] || out1[1]) {
+			printf(">>> MATCH! out1=%u,%u len=%u <<<\n",
+			       out1[0], out1[1], outlen);
 			break;
-		usleep(20000);
+		}
+		if (handle_op(op, out5, deadline) > 0)
+			break;
 	}
-	}
-	printf("identify loop ended at op=%u out1=%u,%u\n",
-	       op, out1[0], out1[1]);
-	if (op != 0x64 && !out1[0] && !out1[1]) {
-		fprintf(stderr, "identify timed out without a match\n");
+	printf("identify loop ended at ret=%d op=%u out1=%u,%u\n",
+	       r, op, out1[0], out1[1]);
+	if (r == 0 && op != 0 && !out1[0] && !out1[1]) {
+		fprintf(stderr, "identify timed out without a touch\n");
 		goto fail;
 	}
 
@@ -530,22 +625,34 @@ static int cmd_identify(const char *tpl_path, const char *meta_path,
 		(void)ctrl_op(46, user_id, meta, meta_len, final,
 			      &meta_out_len, "identify-notify");
 	}
-	memset(final, 0, FINAL_BUF_SIZE);
-	op = 1;
-	outword = 0;
-	r = BAuth_Identify_Final(&op, final, &outword);
-	final_len = *(uint32_t *)(final + 0x10a008);
-	printf("Identify_Final: ret=%d op=%u outword=%u hdr=%u,%u "
-	       "payload_len=%u\n", r, op, outword,
-	       ((uint32_t *)final)[0], ((uint32_t *)final)[1], final_len);
-	if (final_len && final_len <= META_MAX) {
-		printf("final payload first bytes:");
-		for (uint32_t i = 0; i < final_len && i < 32; i++)
-			printf(" %02x", final[8 + i]);
-		printf("\n");
+	{
+		int id_ret = r;
+
+		for (int i = 0; i < 16; i++) {
+			uint32_t fop = 1;
+
+			memset(final, 0, FINAL_BUF_SIZE);
+			outword = 0;
+			r = BAuth_Identify_Final(&fop, final, &outword);
+			final_len = *(uint32_t *)(final + 0x10a008);
+			printf("Identify_Final: ret=%d op=%u outword=%u hdr=%u,%u "
+			       "payload_len=%u\n", r, fop, outword,
+			       ((uint32_t *)final)[0], ((uint32_t *)final)[1],
+			       final_len);
+			if (r || fop == 0)
+				break;
+			if (handle_op(fop, outword, deadline) > 0)
+				break;
+		}
+		if (final_len && final_len <= META_MAX) {
+			printf("final payload first bytes:");
+			for (uint32_t i = 0; i < final_len && i < 32; i++)
+				printf(" %02x", final[8 + i]);
+			printf("\n");
+		}
+		common_close();
+		return (id_ret || r) ? 1 : 0;
 	}
-	common_close();
-	return r ? 1 : 0;
 fail:
 	common_close();
 	return 1;
@@ -614,6 +721,7 @@ int main(int argc, char **argv)
 	const char *cmd;
 	int i;
 
+	setvbuf(stdout, NULL, _IONBF, 0);
 	if (argc < 2) {
 		usage();
 		return 2;
