@@ -8,42 +8,47 @@ this folder is the deep evidence record for the FP SPI problem.
 
 ## TL;DR
 
-- Everything up to the SPI transfer works: tzdev, SRPMB/RPMB, ACSD,
-  trustlet deploy/open, trivial TA invokes, pinmux (TA-set), TZPC
-  setup (`set_fp_tzpc result : 0x7`), clocks, sensor power.
-- Every SPI transfer inside SK's blowfish driver fails:
-  WriteRead returns ETIMEDOUT (errno 62; ~200 µs sync-fail for
-  cmd16 arg2, ~1 s polls in retry loops), while SPIWrite returns
-  EBUSY (errno 16, USI00 TX_DONE=0 after SPDMA TX completed 0).
-  TA converts to −1 in-band; TEEC invoke itself succeeds.
-  ITMON AXI latches and PPMPU fail-info are clean after prep41
-  (no fabric/firewall fault; see 07/06).
-- Every NWd/U-Boot-side explanation we could construct has been
-  tested and eliminated (see `02-ruled-out.md`). Gating USI00
-  clocks changes the failure from fast −1 to a whole-system wedge,
-  proving SK does reach USI00 MMIO/clock domain and fails on a
-  status check there.
-- Remaining explanations are SK-internal (encrypted image) or
-  blind spots (property forwarding). See `09-remaining.md`.
-- Two adjacent findings from 2026-12-15: SK's SPI DMA engine is
-  SPDMA at 0x1a2d0000 (not PL330, not USI-internal), and its
-  bounce buffers are one-page allocations from SK's own
-  boot-configured heap, not from any NWd-registered area. No
-  memory-handoff SMC exists (tz_cma is compiled out in stock);
-  S-Boot's Linux memory windows match our DTS exactly, so NWd
-  cannot allocate over SK's heap. See `10-sk-memory-and-smc.md`
-  and `07-differential-tests.md`. Mainline PL330/s3c64xx SPI DMA
-  was fixed separately (4BURST + alignment gate).
-- Stock GSI clock/PMU/BTS ground truth captured and every
-  differing mainline register replayed exactly (BUSC mux/div,
-  USI00 div, pmucal DRCG/MEMCLK/HCHGEN, QE_SPDMA BTS QoS): all
-  negative. Mainline never probes USI00. Remaining difference is
-  secure-only state inside USI00/SPDMA; see `07`/`09`.
+- **RESOLVED 2026-12-16 — root cause found and fixed.** Mainline
+  left the `SYSREG_PERIC0` PCLK gate (`CMU_PERIC0 + 0x2058`,
+  `CLK_GOUT_PERIC0_SYSREG_PERIC0_PCLK`) disabled at `0x00100000`
+  while stock keeps it on (`0x00200000`). The secure FINGER SPI
+  driver writes the USI00 SPI mode register in `SYSREG_PERIC0`
+  (`0x10421004`); with that PCLK off the secure mode write is lost,
+  USI00 stays unconfigured, and every transfer times out (WriteRead
+  errno 62 / SPIWrite errno 16). Writing `0x2058 = 0x00200000`
+  live fixed prep41 immediately (3 ms, ret op 41); marking
+  `CLK_GOUT_PERIC0_SYSREG_PERIC0_PCLK` `CLK_IS_CRITICAL` in
+  `drivers/clk/samsung/clk-exynos9820.c` makes it `0x00300000` at
+  boot and full `fpclient_timed` now completes prep62, prep41
+  (3 ms), prep42 (3 ms), prep0 and logs the sensor firmware
+  `ET523_1.7.4_R3.6`. Patch:
+  `device/samsung/beyond0lte/linux/clk-exynos9820-sysreg-pclk.patch`.
+- Why the earlier search missed it: mainline's raw reads were
+  compared against stock's *semantic* `vclk` rates, not stock's
+  *raw* gate registers. A later injected stock-kernel probe showed
+  stock keeps all gates in auto mode (`0x00200000`), while mainline
+  forces `GATE_MANUAL` (`0x00300000` for enabled gates and
+  `0x00100000` for 22 bootloader-off gates). `0x2058` was one of
+  those 22.
+- Historical failure signature before the fix: tzdev, SRPMB/RPMB,
+  ACSD, trustlet deploy/open, trivial TA invokes, pinmux (TA-set),
+  TZPC setup (`set_fp_tzpc result : 0x7`) and sensor power all
+  worked; every secure SPI transfer failed inside SK blowfish
+  (WriteRead ETIMEDOUT 62; SPIWrite EBUSY 16 / USI00 TX_DONE=0).
+  ITMON AXI latches and PPMPU fail-info were clean after prep41
+  (no fabric/firewall fault). See `01`, `02`, `07`, `08`, `09`.
+- Negative axes tested before resolution (kept as evidence):
+  PL330/SPDMA, QCH, BTS QoS, PLL/mux/div/BUSC, PMUCAL subset,
+  memory hand-off SMC / SK heap overlap (bounce buffers are
+  one-page allocations from SK's boot-configured heap), uH/RKP
+  EL2 ownership, tzdev protocol/container parity, property
+  forwarding. Mainline PL330/s3c64xx SPI DMA was fixed separately
+  (4BURST + alignment gate).
 - EL2 is owned by Samsung's uH micro-hypervisor (`uh` partition,
   `GREENTEA`, RKP); U-Boot and Linux run at EL1. Stock kernel
   initializes/talks to uH via `uh_call` = `hvc #0`; mainline has
   no uH calls and its DT reserves `el2_code`/`el2_earlymem` no-map.
-  See `06` for the EL1/EL2 evidence and shim-hypervisor consequence.
+  This was not the SPI blocker; see `06`.
 
 ## Contents
 
@@ -57,7 +62,7 @@ this folder is the deep evidence record for the FP SPI problem.
 | `06-hardware-state.md` | Measured register state: clocks, PMU idle-IP, GIC, sysreg, pinmux, GPIOs, PL330 |
 | `07-differential-tests.md` | esecom / Samsung Pay / MST / PROCA / phys:// survey / gating experiment |
 | `08-reproduction.md` | Exact boot + stack-load + client commands to reproduce |
-| `09-remaining.md` | Ranked remaining hypotheses + what would falsify each |
+| `09-remaining.md` | Resolved root cause and historical remaining-hypothesis log |
 | `10-sk-memory-and-smc.md` | SK page allocator/region table, DMA bounce buffers, memory-map comparison, tz_cma/SMC hand-off ruled out |
 | `artifacts/sk-full2.bin` | Reconstructed SK image (0x50000 bytes): code segment at offset 0x0 (BL file 0x264000, load VA `0xfffffffff0000000`) + data segment at offset 0x40000 (BL file 0x2a4000); import in Ghidra at base `0xfffffffff0000000` |
 | `artifacts/ta.dis` | `objdump -d` of the FINGER trustlet ELF (`fp-ta.elf`, 164098 lines) |
@@ -93,18 +98,21 @@ this folder is the deep evidence record for the FP SPI problem.
 - SK = Samsung Secure Kernel (BL32 SecureOS/TEEgris, S-EL1);
   trustlets at S-EL0; "blowfish" = SK SPI driver (`tlSecSPI*`).
 - Boot: stock BL2/S-Boot → harness U-Boot (BL33, in boot partition)
-  → mainline kernel. Watchdog-recovery boots go S-Boot→kernel
-  directly (U-Boot skipped) with identical FP behaviour.
+  → mainline kernel. Watchdog-recovery boots reload U-Boot
+  (`fastboot usb 0`); a direct S-Boot bypass was never achieved
+  (unsigned recovery/BCB rejected).
 
 ## Current device state
 
-Phone booted via S-Boot → U-Boot fastboot → kernel image
-`/tmp/opencode/b0lte-adb4.img` (mainline kernel with the
-PL330/s3c64xx 4BURST+alignment DMA fix, pdma0/spi_2 DT, plus
-the existing ramdisk); stack loaded (tzdev + srpmb + fpclkhold
-+ fppwr + fpdevctrl + fpdiag2 + tzdaemon/tzts via propshim2,
-ACSD Ready); baseline prep62 = 62 (ok), prep41 = ret8 /
-1001 ms. b0lte-adb3.img remains the pre-fix fallback image.
+Phone booted via S-Boot → U-Boot fastboot → fixed kernel image
+`/tmp/opencode/b0lte-fpfix.img` (same ramdisk/DTB as
+b0lte-adb4.img, plus `CLK_GOUT_PERIC0_SYSREG_PERIC0_PCLK` marked
+`CLK_IS_CRITICAL`; raw `CMU_PERIC0+0x2058 = 0x00300000`);
+stack loaded (tzdev + srpmb + fpclkhold + fppwr + fpdevctrl +
+fpdiag2 + tzdaemon/tzts via propshim2, ACSD Ready); full
+`fpclient_timed` passes prep62=62, prep41=41 (3 ms), prep42=42
+(3 ms), prep0 (firmware ET523_1.7.4_R3.6). b0lte-adb4.img is the
+pre-fix fallback and must not be left running for fingerprint.
 Heartbeat running on host.
 Snapshots: `.bootloader/tzdev-fp-wip{6,7,8,9}-20261213.tar.gz`,
 `.bootloader/tas-stock-20261213.tar.gz`.

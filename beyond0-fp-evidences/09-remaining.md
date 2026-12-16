@@ -1,7 +1,35 @@
-# Remaining hypotheses (ranked)
+# Remaining hypotheses — RESOLVED 2026-12-16
 
-Everything NWd/U-Boot-observable has been tested (02). What
-remains is SK-internal or blind-spot territory.
+## Root cause and fix (2026-12-16)
+
+The fingerprint SPI failure was **not** SK-internal. Mainline's
+clock setup left `CMU_PERIC0 + 0x2058`
+(`CLK_GOUT_PERIC0_SYSREG_PERIC0_PCLK`) at `0x00100000` (manual
+off); stock keeps it `0x00200000` (auto/on). The secure FINGER SPI
+driver writes the USI00 SPI mode register at `SYSREG_PERIC0+0x1004`
+(`0x10421004`), so with SYSREG_PERIC0 PCLK gated that write is lost
+and USI00 never shifts/completes despite the USI00 IPCLK/PCLK gates
+being on. Fix: mark `CLK_GOUT_PERIC0_SYSREG_PERIC0_PCLK`
+`CLK_IS_CRITICAL` in `drivers/clk/samsung/clk-exynos9820.c`; boot
+then reads `0x2058=0x00300000`, `fpclient_timed` passes prep62=62,
+prep41=41 (3 ms), prep42=42 (3 ms), prep0 (ET523_1.7.4_R3.6).
+Patch: `device/samsung/beyond0lte/linux/clk-exynos9820-sysreg-pclk.patch`.
+
+Isolation evidence: a raw stock-kernel register probe showed stock
+gates all `0x00200000` vs mainline `0x00300000`/`0x00100000`
+(22 off gates); restoring all gates fixed prep41 (9 ms), then a
+single write `CMU_PERIC0+0x2058=0x00200000` fixed prep41 (3 ms).
+See 07 for the stock probe method and full diff. The earlier
+`man0` test cleared manual mode only on USI00/SPDMA gates, not
+`0x2058`, so it was not a test of this gate.
+
+The material below is the historical hypothesis log, retained for
+the negative evidence; all items are closed/superseded. Note that
+the earlier remark "S-Boot-direct boots fail identically" was
+incorrect: a direct S-Boot bypass was never achieved (unsigned
+recovery/BCB was rejected, see 07); watchdog/warm boots still go
+through U-Boot fastboot. U-Boot audit is clean and the root cause
+is in mainline's clock gate initialization, not U-Boot.
 
 ## 0. Reviewer follow-ups already closed (2026-12-13 PM)
 
@@ -138,8 +166,9 @@ unlock in Settings. Not run (breaks dev loop; user decision).
 
 ## 6. U-Boot invisible side effects
 
-Audited clean; S-Boot-direct boots (no U-Boot) fail identically.
-Effectively exonerated. Listed for completeness.
+Audited clean; direct S-Boot bypass was never achieved (see 07).
+Root cause found in mainline clock gate init (SYSREG_PERIC0 PCLK),
+so U-Boot is exonerated. Listed for completeness.
 
 ## Explicitly not remaining
 

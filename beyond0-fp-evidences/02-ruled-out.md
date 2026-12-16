@@ -1,5 +1,17 @@
 # Ruled out (each tested live unless noted)
 
+> **UPDATE 2026-12-16 — root cause found (`SYSREG_PERIC0` PCLK).**
+> Raw stock-kernel register dumps (injected probe, see 07) showed
+> this file's earlier claim that mainline gate state matched stock
+> was wrong: mainline forces gate manual mode and left 22 gates
+> off, including `CMU_PERIC0+0x2058` (`SYSREG_PERIC0` PCLK,
+> mainline `0x00100000`, stock `0x00200000`). Fixing that single
+> gate live restored prep41 in 3 ms; `CLK_IS_CRITICAL` in
+> `clk-exynos9820.c` fixes it at boot. The entries below are
+> historical negative results; the "S-Boot-direct boots fail the
+> same" remark was never actually achieved (unsigned recovery was
+> rejected, see 07). Use 07/09 for the resolution.
+
 ## Pinmux (gpp0-0..3)
 TA sets it itself via `phys://` mmap of PERIC0 pinctrl
 (`fp_set_poweron_active`, TA 0xece8, called from SPIInit wrapper
@@ -31,8 +43,13 @@ Mainline raw diffs found: `CMU_TOP+0x100c=0` (stock 2),
 plus stock's pmucal DRCG/MEMCLK/HCHGEN register values and
 stock's BTS QoS enable on QE_SPDMA (`TREX_CON=1`,
 `RCON/WCON=0x4101`, MO limits 4/4/1; mainline `TREX_CON=0`).
-Everything else matched exactly (PERIC0 mux/div/gates,
-BUSC_USI/PCLK muxes, QCH defaults, gate bits).
+**Correction (2026-12-16):** the earlier claim that all gate bits
+matched was based on stock semantic `vclk` rates, not raw gate
+registers. Stock raw gates are all `0x00200000` (auto); mainline
+is `0x00300000` (manual on) or `0x00100000` (manual off) for 22
+gates. In particular `CMU_PERIC0+0x2058` (`SYSREG_PERIC0` PCLK)
+is `0x00200000` on stock and `0x00100000` on mainline — the actual
+root cause of the SPI failure.
 
 All diffs were replayed exactly (readbacks verified) and
 tested one by one and combined with prep41:
@@ -69,13 +86,16 @@ not overwritten by SK. Dead-IPCLK theories refuted.
 (Bootargs do include clk_ignore_unused, so clk_disable_unused
 never runs; modules load after initcalls but hold state.)
 
-## SW_CONF sysreg mode
+## SW_CONF sysreg mode (**root cause: SYSREG_PERIC0 PCLK gate**)
 Vendor: USI00 mode reg at sysreg_peric0+0x1004 (0x10421004);
 +0x1008 is the usi_0_i2c companion (our DTS offset 0x1008 is
-wrong). NWd writes of SPI value (2) to both offsets: no effect.
-Reads masked to 0 from NWd (all USIs, incl. known-good USI01).
-Vendor usi_v2.c explicitly skips FP channel mode writes, so
-stock NWd doesn't set it either (S-Boot/SK own it).
+wrong). NWd writes of SPI value (2) to both offsets had no effect
+because `CMU_PERIC0+0x2058` (`SYSREG_PERIC0` PCLK gate) was left
+disabled by mainline clocks (`0x00100000`; stock `0x00200000`).
+With that gate running, the secure world's SW_CONF/mode write
+works and USI00 shifts normally. Reads of sysreg are masked to 0
+from NWd (all USIs, incl. known-good USI01). Vendor usi_v2.c
+skips FP channel mode writes, so SK/secure world owns the mode.
 
 ## GIC routing (USI00 SPI = GIC_SPI 382 = INTID 414)
 Correction (reviewer): earlier measurements targeted INTID 382
@@ -97,7 +117,7 @@ driver) stays 0 on all CPUs after unlock — the real transfer
 happens inside SK via SPDMA, status-polled. ACPM
 debugfs log_level readback is counter-like garbage; writes
 have no effect (not a usable knob). EL3 firmware (identical in both
-chains — S-Boot-direct boots fail the same) owns the secure
+chains; direct S-Boot bypass was never achieved) owns the secure
 assignment; NWd cannot alter or read it. EL3 SFR SMC reads
 denied (-1, allowlist). U-Boot patch 0023 touched the wrong
 bit of the wrong IRQ register — no-op either way.
@@ -174,8 +194,10 @@ Audit: CMU_PERIC0 driver models only UART_DBG clocks; DTS has
 no USI00 node (exynos-usi never probes it, SW_CONF untouched);
 no PERIC0 reset driver; board writes are DECON trigger, HSI2C,
 DWC3 only; pinctrl never configures gpp0. PERIC0 gates intact
-(0x300000) after U-Boot. Decisively: S-Boot-direct kernel boots
-(watchdog → fastboot boot, U-Boot skipped) fail identically.
+(0x300000) after U-Boot. A direct S-Boot bypass was attempted via
+recovery but never achieved (unsigned image/BCB rejected; see 07);
+the root cause was later proven to be mainline's clock driver
+leaving `CMU_PERIC0+0x2058` off, not U-Boot.
 
 ## Debug-UART hypothesis
 No `usi_uart_dbg` node exists in any of our trees (kernel/U-Boot);

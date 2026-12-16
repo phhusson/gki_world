@@ -1,0 +1,24 @@
+diff --git a/drivers/clk/samsung/clk-exynos9820.c b/drivers/clk/samsung/clk-exynos9820.c
+index eaef86f50..d9169c9ad 100644
+--- a/drivers/clk/samsung/clk-exynos9820.c
++++ b/drivers/clk/samsung/clk-exynos9820.c
+@@ -590,10 +590,18 @@ static const struct samsung_gate_clock peric0_gate_clks[] __initconst = {
+ 	     "gout_peric0_clk_peric0_usi_i2c_clk", "dout_peric0_usi_i2c",
+ 	     CLK_CON_GAT_GOUT_BLK_PERIC0_UID_RSTNSYNC_CLK_PERIC0_USI_I2C_IPCLKPORT_CLK,
+ 	     21, CLK_SET_RATE_PARENT, 0),
++	/*
++	 * The secure-world USI00 driver writes the SPI mode register in
++	 * SYSREG_PERIC0 (0x10421004).  Mainline's manual-gate setup leaves
++	 * this gate at 0x00100000 (disabled), and CLK_IGNORE_UNUSED only
++	 * protects a clock from unused-clock cleanup; it does not enable it.
++	 * Keep SYSREG_PERIC0 PCLK enabled: without it the secure USI00 mode
++	 * write is lost and every FINGER SPI transfer times out.
++	 */
+ 	GATE(CLK_GOUT_PERIC0_SYSREG_PERIC0_PCLK,
+ 	     "gout_peric0_sysreg_peric0_pclk", "mout_peric0_bus_user",
+ 	     CLK_CON_GAT_GOUT_BLK_PERIC0_UID_SYSREG_PERIC0_IPCLKPORT_PCLK, 21,
+-	     CLK_IGNORE_UNUSED, 0),
++	     CLK_IS_CRITICAL, 0),
+ 	GATE(CLK_GOUT_PERIC0_UART_DBG_IPCLK, "gout_peric0_uart_dbg_ipclk",
+ 	     "dout_peric0_uart_dbg",
+ 	     CLK_CON_GAT_GOUT_BLK_PERIC0_UID_UART_DBG_IPCLKPORT_IPCLK, 21,

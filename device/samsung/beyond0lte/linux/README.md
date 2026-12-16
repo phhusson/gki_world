@@ -675,13 +675,22 @@ the board comes back to fastboot without a key press.
 
 ## Fingerprint / TEEgris status
 
+> **Resolved 2026-12-16:** the remaining secure-SPI timeout was caused by
+> `CMU_PERIC0+0x2058` (`SYSREG_PERIC0` PCLK gate) being left disabled by
+> mainline's clock setup (`0x00100000`; stock keeps `0x00200000`). Marking
+> `CLK_GOUT_PERIC0_SYSREG_PERIC0_PCLK` `CLK_IS_CRITICAL` in
+> `drivers/clk/samsung/clk-exynos9820.c` fixes it; see the
+> `clk-exynos9820-sysreg-pclk.patch` patch and the verification section at
+> the end of this chapter. The history below is kept as background.
+
 The sensor is an EgisTec ET523 on SPI1/USI00 (CS `gpp0-3`, DRDY `gpa1-3`,
 sleep `gpg0-6`, LDO `gph1-0`). The USI00 block is TZPC-firewalled: every
 normal-world MMIO read aborts even with clocks enabled through the clk
 core, while USI01 (codec) reads fine. That is by design (stock node has
 `secure-mode`); the secure world owns the SPI block and the fingerprint
-trustlet drives it. No normal-world clock/power setup is needed for TZ
-to use it.
+trustlet drives it. The USI00 IP/PCLK gates must be running, and so must
+the SYSREG_PERIC0 PCLK gate that clocks the mode register the secure SPI
+driver writes.
 
 The FINGER trustlet (`/vendor/tee/00000000-0000-0000-0000-46494e474552`,
 1.1 MB, `SEC_TA_VERSION:5.1.0.0`) is deployed through the tzdev IW
@@ -1059,3 +1068,26 @@ path otherwise.  Verified: clean madera probe, spidev
 64B/128B aligned transfers complete via PL330 DMA (IRQ
 count increases), 63B/65B fall back to IRQ without error,
 and the fingerprint/TEEgris baseline is unchanged.
+
+
+## Fingerprint SPI fixed (2026-12-16)
+
+Root cause: `drivers/clk/samsung/clk-exynos9820.c` registered
+`CLK_GOUT_PERIC0_SYSREG_PERIC0_PCLK` (`CMU_PERIC0+0x2058`) with
+`CLK_IGNORE_UNUSED`; mainline's `exynos_arm64_init_clocks()` puts all
+gate registers into manual mode and the bootloader left this gate's
+CG_VAL clear, so the register stayed at `0x00100000` (manual off).
+Stock keeps all gates in auto mode (`0x00200000`) and this gate on.
+Because the secure FINGER SPI driver writes USI00's mode/SW_CONF
+register in SYSREG_PERIC0 (`0x10421004`), gating SYSREG_PERIC0 PCLK
+silently loses that write; USI00 stays unconfigured and every
+Blowfish transfer times out (errno 62 / SPIWrite errno 16).
+
+`clk-exynos9820-sysreg-pclk.patch` switches this gate to
+`CLK_IS_CRITICAL`, so the clock core prepares/enables it during
+registration. Verified on a clean boot: `0x10400000+0x2058` reads
+`0x00300000`; `fpclient_timed /tmp/fp-trustlet.bin 0` completes
+prep62=62, prep41=41 (3 ms), prep42=42 (3 ms), prep0 and logs the
+sensor firmware `ET523_1.7.4_R3.6` (SW log `050115 : ET523_1.7.4_R3.6,
+1.4.4.1.8`). The stock raw dump used to isolate this is in
+`beyond0-fp-evidences/07-differential-tests.md`.

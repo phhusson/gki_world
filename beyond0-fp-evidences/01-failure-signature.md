@@ -1,5 +1,18 @@
 # Failure signature
 
+> **RESOLVED 2026-12-16.** Root cause: mainline's clock setup left
+> `CMU_PERIC0 + 0x2058` (`SYSREG_PERIC0` PCLK gate) disabled at
+> `0x00100000`; stock keeps it on/auto (`0x00200000`). The secure
+> FINGER SPI driver writes the USI00 mode register in
+> `SYSREG_PERIC0` (`0x10421004`), so with that PCLK gated the mode
+> write is lost and USI00 does not shift/complete transfers. Live
+> write `0x2058 = 0x00200000` restored prep41 in 3 ms; the kernel fix
+> marks `CLK_GOUT_PERIC0_SYSREG_PERIC0_PCLK` `CLK_IS_CRITICAL` so
+> boot reads `0x00300000`. Full prep62/41/42/0 then succeeds and
+> logs sensor firmware `ET523_1.7.4_R3.6`. Historical failure
+> details below are kept for reference.
+
+
 ## What works (all verified live on device)
 
 - tzdev port: context/session connect, MEM_REGISTER ioctls (120/121),

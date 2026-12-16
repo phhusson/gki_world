@@ -1,11 +1,24 @@
 # Measured hardware state (NWd-readable, live device)
 
 ## Clocks (CMU_PERIC0 0x10400000)
+
+**UPDATE 2026-12-16 — raw gate differential / root cause:** a
+stock-kernel probe (injected syscall payload; see 07) showed stock
+leaves every gate in auto mode (`0x00200000`), while mainline sets
+`GATE_MANUAL` bit20 (`0x00300000` when on, `0x00100000` when the
+bootloader's CG_VAL was 0). `CMU_PERIC0 + 0x2058`
+(`CLK_GOUT_PERIC0_SYSREG_PERIC0_PCLK`) is `0x00200000` on stock and
+`0x00100000` on mainline; this is the actual FP SPI root cause.
+Writing `0x2058 = 0x00200000` live fixed prep41 in 3 ms; the kernel
+fix marks the clock `CLK_IS_CRITICAL` (boot readback `0x00300000`)
+and full prep62/41/42/0 passes. Note `0x202c/0x206c/0x2070` are
+also `0x00300000` (manual on) in mainline, i.e. the earlier
+statement that stock matches those gate values was wrong.
+
+Old baseline observations (before fix):
 - Gates `0x202c/0x206c/0x2070 = 0x00300000` (bits 20+21) for
-  USI00 `_CLK`/ipclk/pclk, persistently (S-Boot ungated whole
-  block: regs 0x200c–0x2104 all 0x300000). Reads past 0x2104
-  fault from NWd (secure-owned region; vendor DMA gates there
-  are not modeled by mainline at all).
+  USI00 `_CLK`/ipclk/pclk, persistently (mainline's manual gate
+  setup; reads past 0x2104 fault from NWd because secure-owned).
 - Mux `0x0180 = 0x10` (sel=1 @bit4 → 200 MHz parent), divider
   `0x1804 = 0` (/1 = 200 MHz). Kernel reports ipclk 200 MHz,
   pclk 66.6 MHz. Vendor contract sets 50 MHz (`speed*4`);
@@ -36,10 +49,14 @@
 
 ## Sysreg mode registers (sysreg_peric0 0x10420000)
 Reads return 0 for all offsets (TZPC-masked for NWd), writes
-silently accepted-or-ignored (proven to land for USI01 by its
-working SPI). Vendor layout: +0x1000 usi_uart_dbg,
-+0x1004 usi_0 (SPI), +0x1008 usi_0_i2c, +0x100c usi_1, ...
-Our DTS usi0 offset 0x1008 is the wrong (i2c companion) register.
+silently accepted-or-ignored. **The module's PCLK gate is
+`CMU_PERIC0+0x2058`; mainline had it disabled (`0x00100000`),
+stock keeps it on (`0x00200000`).** The secure USI00 driver writes
+USI00 mode at `0x10421004`; with the PCLK gate off that write is
+lost, so USI00 never shifts despite its own USI00 IPCLK/PCLK gates
+being on. Vendor layout: +0x1000 usi_uart_dbg, +0x1004 usi_0
+(SPI), +0x1008 usi_0_i2c, +0x100c usi_1, ... Our DTS usi0 offset
+0x1008 is the wrong (i2c companion) register.
 
 ## GIC (GICD 0x10101000, GIC-400/v2)
 USI00 SPI = GIC_SPI 382 = **INTID 414**. NS view: CTLR=0x1,

@@ -2,19 +2,23 @@
 
 ## Boot
 
-- Kernel image: `/tmp/opencode/b0lte-adb3.img` (header v2,
+- Kernel image: `/tmp/opencode/b0lte-fpfix.img` (header v2,
   base 0x80000000, kernel 0x80200000, ramdisk 0x88000000,
   DTB 0x89000000, tags 0x80000100). Bootargs in DTS.
-  `b0lte-adb4.img` is the same with the patched s3c64xx
-  4BURST/alignment-gate driver and pdma0/spi_2 DMA DT
-  (see 07-differential-tests.md "RESOLVED: s3c64xx 4BURST").
+  `b0lte-adb4.img` is the same image before the SYSREG_PERIC0
+  PCLK fix (still contains the patched s3c64xx 4BURST/alignment
+  driver and pdma0/spi_2 DMA DT). The only kernel delta in
+  `b0lte-fpfix.img` is `CLK_GOUT_PERIC0_SYSREG_PERIC0_PCLK`
+  `CLK_IS_CRITICAL` in `drivers/clk/samsung/clk-exynos9820.c`
+  (`device/samsung/beyond0lte/linux/clk-exynos9820-sysreg-pclk.patch`).
 - Cold boot: S-Boot → harness U-Boot (boot partition,
   `bootcmd=fastboot usb 0`) → host `fastboot boot <img>`.
-- Watchdog cycle: kill host heartbeat
+- Watchdog cycle: stop host heartbeat
   (`/tmp/opencode/adb-heartbeat.py`, serial RF8M40550Q) →
-  ~75 s → device in fastboot → `fastboot boot <img>`.
-  (S-Boot-direct kernel boot in this path; U-Boot skipped —
-  FP behaviour identical either way, itself a data point.)
+  ~84 s → device in fastboot → `fastboot boot <img>`.
+  `reboot -f` from Linux does not reset this board; watchdog is
+  required. (A direct S-Boot bypass without U-Boot was attempted
+  via recovery/BCB and never achieved; unsigned recovery rejected.)
 - Recovery if wedged in U-Boot: phone in Odin/download mode →
   `heimdall flash --BOOT build-exynos9820/boot.img`.
 - Return from stock GSI (2026-12-13): `adb reboot bootloader`
@@ -74,6 +78,12 @@ cmd17 then cmd16 with arg from argv[3]:
 timeout 25 /tmp/fpclient4 /tmp/fp-trustlet.bin 0 <arg>
 # arg2: fast -1 (~2 ms)   arg3: retry loop >70 s   arg4: type-check, "Sensor is not ready!!"
 ```
+
+With `b0lte-fpfix.img` the full `fpclient_timed /tmp/fp-trustlet.bin 0`
+passes: prep62=62, prep41=41 (3 ms), prep42=42 (3 ms), prep0
+(sensor firmware `ET523_1.7.4_R3.6`). Verify the fixed gate with
+`/dev/mem` or a module at `0x10400000+0x2058` (`0x00300000` at boot;
+pre-fix `b0lte-adb4.img` read `0x00100000`).
 
 Clients: fpclient5 (+cmd1 Prepare first), fpclient8–12
 (esecom variants), fpclient13/14 (Samsung Pay).

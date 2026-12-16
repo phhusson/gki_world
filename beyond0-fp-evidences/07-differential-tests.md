@@ -542,10 +542,12 @@ is TZPC-firewalled from NWd: reads segfault, writes abort
   in theory. Check vendor cmucal reset regs for SPDMA
   + whether mainline pdma0 probe asserts a shared line.
 - Everything SK/S-Boot-side is identical by construction
-  (SK boots pre-NWd in both paths; S-Boot-direct boot
-  also failed prep41 -> U-Boot exonerated). Remaining
-  NWd-influenceable surface is thin: CMU_TOP/BUSC clock
-  parents (verified on), PL330 pdma0 reset side-effects.
+  (SK boots pre-NWd in both paths). Correction: a direct
+  S-Boot bypass was never actually achieved (see below);
+  the root cause was later found in mainline clock gate
+  initialization (SYSREG_PERIC0 PCLK, final section).
+  Remaining NWd-influenceable surface at the time was
+  thin: CMU_TOP/BUSC clock parents, PL330 reset.
 
 ## Timing proof + PL330 probe + clock matrix (all negative)
 
@@ -593,7 +595,10 @@ partition (lean ramdisk built+validated via fastboot
 boot; misc BCB written; key combos warm+cold): S-Boot
 ignores BCB and combos land in U-Boot fastboot
 (probably secure-boot signature check on unsigned
-recovery image). Abandoned; U-Boot audit-clean
+recovery image). **Never achieved, so this is not
+evidence that direct boot fails.** Abandoned; U-Boot
+audit-clean (and later root cause proven in mainline
+clock gate init, not U-Boot)
 (no BUSC/SPDMA/BUS_COMPONENT refs in clk/board/dts).
 Boot partition untouched; misc + stock recovery
 restored and verified after test (md5 + ANDROID!
@@ -964,3 +969,62 @@ SPDMA TX (0x2624) completed with 0. Observing `SPIWrite errno:
 16` (not 62) confirms SPDMA TX completed while USI00 did not
 shift the TX data out; the `WriteRead errno: 62` path is its
 separate 1 s completion/timeout poll.
+
+
+## Root cause found: SYSREG_PERIC0 PCLK gate (2026-12-16)
+
+### Raw stock register probe
+
+Stock kernel has no module loading (`load_module` is replaced by a
+LKMAUTH policy stub that rejects all modules) and no `/dev/mem`
+(`CONFIG_DEVMEM=n`), so a small syscall payload was injected into a
+patched stock boot image (`stock44-dump2.img`): branch at
+`SyS_setdomainname` (`0xffffff80080c4364`, image offset 0x44364) to
+code at image offset 0x106a000 (VA `0xffffff80090ea000`). Payload
+opcodes: op0 `__ioremap(phys, size, PROT_DEVICE_nGnRE
+=0x00e8000000000707)`; op1 read32; op2 write32. Userland `kread`
+maps a block and reads valid SFR offsets; a batch child isolates
+faults. Reading reserved holes from stock raises ITMON PERI_BUS_C
+SLVERR (`0x96000010`) and oopses only the probing process; valid
+SFR offsets are fine. Stock's `stock44-noel3smc.img` stubs three
+SMC initcalls (`exynos_protect_kernel_text`, `exynos_set_debug_mem`,
+`exynos_set_seh_address`) and still passes prep41.
+
+Raw stock vs mainline CMU diff (vendor `cmucal-sfr.c` SFR offset
+lists, CMU_PERIC0/TOP/BUSC/PERIS/CORE/PERIC1/CMGP):
+
+- Stock: every gate register is `0x00200000` (MANUAL=0 auto,
+  CG_VAL=1).
+- Mainline: `exynos_arm64_init_clocks()` forces `GATE_MANUAL=1`
+  (bit20) and clears `GATE_ENABLE_HWACG` (bit28) on every gate.
+  Enabled gates read `0x00300000`; 22 gates whose bootloader CG_VAL
+  was 0 read `0x00100000` (forced off): CMU_PERIC0 `2058/205c/2060/
+  207c/2080/209c/20a0`, CMU_TOP `2054`, CMU_PERIC1 `2044/2048/2094/
+  20e8/20ec/2108/210c/2110/2114`, CMU_CMGP `2024/2028/206c/2088/
+  208c`.
+- Key gate: `CMU_PERIC0+0x2058` = `CLK_GOUT_PERIC0_SYSREG_PERIC0_PCLK`:
+  stock `0x00200000`, mainline `0x00100000`.
+
+### Isolation and fix
+
+1. Restore all 247 differing gate registers to stock values on a
+   running fixed-state mainline -> `fpclient_timed` prep41 =
+   **3 ms, out w08=41** (was 1001 ms / w08=8).
+2. Clean boot, write only `CMU_PERIC0+0x2058 = 0x00200000` ->
+   prep41 = **3 ms, out w08=41**. (Earlier `gkiw-qchen man0`
+   cleared bit20 only on `206c/2070/202c` + SPDMA/QE, not `2058`,
+   so it missed the actual gate.)
+3. Kernel fix: change `CLK_IGNORE_UNUSED` to `CLK_IS_CRITICAL` for
+   `CLK_GOUT_PERIC0_SYSREG_PERIC0_PCLK` in
+   `drivers/clk/samsung/clk-exynos9820.c`. CCF then prepares/enables
+   it at registration; fresh boot reads `0x2058 = 0x00300000`.
+   Full `fpclient_timed` passes prep62=62, prep41=41 (3 ms),
+   prep42=42 (3 ms), prep0 and SW log shows
+   `ET523_1.7.4_R3.6, 1.4.4.1.8`.
+
+Mechanism: with SYSREG_PERIC0 PCLK gated, the secure USI00 driver's
+write to the mode/SW_CONF register at `0x10421004` does not land;
+USI00 never enters SPI mode, so SPDMA doorbell/status polling
+times out (errno 62; SPIWrite returns EBUSY errno 16 after TX status
+check). The earlier "clocks matched stock" conclusion was due to
+comparing stock semantic `vclk` rates rather than raw gate state.
