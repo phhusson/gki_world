@@ -174,3 +174,25 @@ Testing both candidate actuator protocols (with the CN3927 EDLC sequence)
 confirmed CN3927AF: CN3927 position writes are accepted and read back
 exactly, while the GT9769/DW9768 register protocol does not move the lens.
 
+## Suspend-to-RAM
+
+`patches/0025-gkiw-mt6765-spm-suspend.patch` adds `drivers/soc/mediatek/mt6765-spm.c`
+(`CONFIG_MTK_MT6765_SPM=y`), matching `mediatek,mt6765-spm-suspend` in
+`soc/mediatek/mt6765/mt6765.dtsi`:
+
+- Loads the stock `spmfw` payload from `/dev/mmcblk0p23` into the reserved
+  `0x5d000000` window, registers it with ATF (`SPM_ARGS_SPMFW_INIT`), selects
+  `SPMFW_LP4X_2CH_3200` (`1`), and runs the `VCOREFS` SiP initialization
+  (`CMD_0`/`CMD_1`).
+- Registers the SPM wake IRQ (`GIC_SPI 181`) and `platform_suspend_ops`
+  entering the stock ATF legacy PSCI `CPU_SUSPEND` power-state `0x01010005`.
+- Sets `SPM_FLAG_DIS_SSPM_SRAM_SLEEP` (`1U << 17`) in `pcm_flags`
+  (`0x000a0080`) because mainline does not run the vendor SSPM IPI
+  suspend/resume handshake; leaving SSPM SRAM awake prevents an SSPM fault
+  ~30 s after suspend.
+- Enables MT6357 PMIC RTC alarm (`CONFIG_RTC_DRV_MT6397=y`) and power/home
+  keys (`CONFIG_KEYBOARD_MTK_PMIC=y`) via EINT 144, plus the 5 s PCM wake
+  timer (`MT6765_SUSPEND_TIMER_VAL`).  The 2ndstage-armed TOPRGU watchdog
+  remains active (`CONFIG_MEDIATEK_WATCHDOG` unset) as the recovery path.
+
+

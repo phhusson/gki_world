@@ -1659,8 +1659,10 @@ static void console_loop(void)
 			usleep(100000);
 			continue;
 		}
-		if (n == 0)
+		if (n == 0) {
+			usleep(100000);
 			continue;
+		}
 		if (c == '\r')
 			continue;
 		if (c == '\n') {
