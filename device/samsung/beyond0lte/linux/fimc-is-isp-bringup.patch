@@ -1,0 +1,2121 @@
+--- a/drivers/media/platform/exynos/fimc-is2/fimc-is-core.c
++++ b/drivers/media/platform/exynos/fimc-is2/fimc-is-core.c
+@@ -1239,6 +1239,25 @@
+ 		goto p_err3;
+ 	}
+ 
++	/*
++	 * The vendor sensor platform normally fills the sensor array; this
++	 * board uses the mainline CSIS, so initialise the shared pointers
++	 * here for the vendor 3J1 module/CIS.
++	 */
++	{
++		int i;
++
++		for (i = 0; i < FIMC_IS_SENSOR_COUNT; i++) {
++			core->sensor[i].resourcemgr = &core->resourcemgr;
++			core->sensor[i].groupmgr = &core->groupmgr;
++			core->sensor[i].devicemgr = &core->devicemgr;
++			core->sensor[i].private_data = core;
++			core->sensor[i].instance = i;
++			core->sensor[i].position = i;
++			atomic_set(&core->sensor[i].module_count, 0);
++		}
++	}
++
+ 	pr_info("FIMCISDBG: interface_probe\n");
+ 	ret = fimc_is_interface_probe(&core->interface,
+ 		&core->resourcemgr.minfo,
+--- a/drivers/media/platform/exynos/fimc-is2/fimc-is-device-ischain.c
++++ b/drivers/media/platform/exynos/fimc-is2/fimc-is-device-ischain.c
+@@ -35,6 +35,7 @@
+ #include <linux/syscalls.h>
+ #include <linux/bug.h>
+ #include <linux/smc.h>
++#include <linux/arm-smccc.h>
+ #if defined(CONFIG_PCI_EXYNOS)
+ #include <linux/exynos-pci-ctrl.h>
+ #endif
+@@ -2267,6 +2268,8 @@
+ 	return ret;
+ }
+ 
++static void fimc_is_enable_isp_qch(struct fimc_is_device_ischain *device);
++
+ #ifdef ENABLE_IS_CORE
+ int fimc_is_ischain_power(struct fimc_is_device_ischain *device, int on)
+ {
+@@ -2318,6 +2321,9 @@
+ 		info("%s(%d) - fimc_is runtime resume complete\n", __func__, on);
+ #endif
+ 
++		fimc_is_enable_isp_qch(device);
++		msleep(100);
++
+ 		ret = fimc_is_vender_fw_sel(vender);
+ 		if (ret) {
+ 			err("fimc_is_vender_fw_sel is fail(%d)", ret);
+@@ -2475,6 +2481,9 @@
+ 		info("%s(%d) - fimc_is runtime resume complete\n", __func__, on);
+ #endif
+ 
++		fimc_is_enable_isp_qch(device);
++		msleep(100);
++
+ 		set_bit(FIMC_IS_ISCHAIN_LOADED, &device->state);
+ 
+ #ifdef ENABLE_FD_SW
+@@ -2554,6 +2563,9 @@
+ 		bns_binning = fimc_is_sensor_g_bns_ratio(device->sensor);
+ 
+ 	sensor_config = fimc_is_itf_g_param(device, frame, PARAM_SENSOR_CONFIG);
++	pr_info("FIMCISDBG: s_sensor_size sensor=%ux%u bns=%ux%u binning=%u bns_binning=%u\n",
++		sensor_width, sensor_height, bns_width, bns_height,
++		binning, bns_binning);
+ 	sensor_config->width = sensor_width;
+ 	sensor_config->height = sensor_height;
+ 	sensor_config->calibrated_width = sensor_width;
+@@ -3284,6 +3296,255 @@
+ 	return ret;
+ }
+ 
++/*
++ * The ISP CMU blocks (CMU_ISPPRE/ISPHQ/ISPLP) and their Q-Channel
++ * registers sit behind a dynamic TZPC that the bootloader leaves locked.
++ * The vendor kernel unlocks it through the EL3 monitor before touching
++ * the QCH page: SMC_CMD_PREAPRE_PD_ONOFF with (EXYNOS_WAKEUP_PD_DOWN,
++ * DTZPC address, RUNTIME_PM_TZPC_GROUP).  Without that a readl() of the
++ * QCH page stalls the bus.
++ */
++#define SMC_CMD_PREPARE_PD_ONOFF	0x82000410
++#define EXYNOS_WAKEUP_PD_DOWN		1
++#define RUNTIME_PM_TZPC_GROUP		2
++
++static void fimc_is_pd_tz_restore(u32 addr)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SMC_CMD_PREPARE_PD_ONOFF, EXYNOS_WAKEUP_PD_DOWN,
++		      addr, RUNTIME_PM_TZPC_GROUP, 0, 0, 0, 0, &res);
++	pr_info("FIMCISQCH: tz_restore(%#x) -> %#lx\n", addr,
++		(unsigned long)res.a0);
++}
++
++/*
++ * The vendor PMUCAL powers the domain on before the D-TZPC restore SMC.
++ * genpd does the same through the power-domain nodes, but the ISP domains
++ * have no consumer that keeps them on, so make the state explicit here.
++ */
++static void fimc_is_pd_on(void __iomem *pmu, u32 off)
++{
++	u32 v;
++	int i;
++
++	if (!pmu)
++		return;
++
++	v = readl(pmu + off);
++	writel(v | BIT(0), pmu + off);
++	for (i = 0; i < 200; i++) {
++		if (readl(pmu + off + 0x4) & BIT(0))
++			return;
++		udelay(10);
++	}
++	pr_err("FIMCISQCH: PD %#x on timeout, status %#x\n", off,
++	       readl(pmu + off + 0x4));
++}
++
++/*
++ * Open one Q-Channel gate the way the vendor cal-if does: ENABLE=1,
++ * CLOCK_REQ=0, IGNORE_FORCE_PM=0, leave the expire field alone.
++ */
++static void fimc_is_qch_on(void __iomem *base, u32 off)
++{
++	u32 v;
++
++	if (!base)
++		return;
++
++	v = readl(base + off);
++	v |= BIT(0);
++	v &= ~BIT(1);
++	v &= ~BIT(2);
++	writel(v, base + off);
++}
++
++static void fimc_is_enable_isp_qch(struct fimc_is_device_ischain *device)
++{
++	static const u32 isppre_qch[] = {
++		0x3020, 0x3024, 0x3028, 0x302c,
++		0x3030,		/* CMU_ISPPRE itself */
++		0x3034, 0x3038, 0x303c, 0x3040, 0x3044, 0x3048,
++		0x304c, 0x3050, 0x3054, 0x3058, 0x305c, 0x3060,
++		0x3064, 0x3068, 0x306c, 0x3070, 0x3074, 0x3078,
++		0x307c, 0x3080, 0x3084, 0x3088, 0x308c, 0x3090,
++		0x3094, 0x3098, 0x309c, 0x30a0, 0x30a4, 0x30a8,
++		0x30ac, 0x30b0, 0x30b4, 0x30b8, 0x30bc,
++	};
++	static const u32 isphq_qch[] = {
++		0x301c, 0x3020, 0x3024, 0x3028, 0x302c, 0x3030,
++		0x3034, 0x3038, 0x303c, 0x3040, 0x3044, 0x3048,
++		0x304c, 0x3050, 0x3054, 0x3058,
++	};
++	static const u32 isplp_qch[] = {
++		0x302c, 0x3030, 0x3034, 0x3038, 0x303c, 0x3040,
++		0x3044, 0x3048, 0x304c, 0x3050, 0x3054, 0x3058,
++		0x305c, 0x3060, 0x3064, 0x3068, 0x306c, 0x3070,
++		0x3074, 0x3078, 0x307c, 0x3080, 0x3084, 0x3088,
++		0x308c, 0x3090, 0x3094,
++	};
++	static void __iomem *isphq, *isplp, *isppre, *pmu;
++	static void __iomem *sr_p, *sr_l, *sr_h, *cmu_top;
++	static DEFINE_MUTEX(qch_lock);
++	unsigned int i;
++
++	mutex_lock(&qch_lock);
++	if (!isppre) {
++		isphq = ioremap(0x17700000, 0x8000);
++		isplp = ioremap(0x17400000, 0x8000);
++		isppre = ioremap(0x17000000, 0x8000);
++		pmu = ioremap(0x15860000, 0x4000);
++		sr_p = ioremap(0x17020000, 0x500);
++		sr_l = ioremap(0x17420000, 0x500);
++		sr_h = ioremap(0x17720000, 0x500);
++		cmu_top = ioremap(0x1a240000, 0x3000);
++		pr_info("FIMCISQCH: maps isphq=%px isplp=%px isppre=%px pmu=%px\n",
++			isphq, isplp, isppre, pmu);
++	}
++
++	/* PMU CONFIGURATION/STATUS pairs for ISPPRE, ISPHQ, ISPLP. */
++	fimc_is_pd_on(pmu, 0x2500);
++	fimc_is_pd_on(pmu, 0x2400);
++	fimc_is_pd_on(pmu, 0x2480);
++	pr_info("FIMCISQCH: PD ISPPRE=%#x/%#x ISPHQ=%#x/%#x ISPLP=%#x/%#x\n",
++		pmu ? readl(pmu + 0x2500) : 0, pmu ? readl(pmu + 0x2504) : 0,
++		pmu ? readl(pmu + 0x2400) : 0, pmu ? readl(pmu + 0x2404) : 0,
++		pmu ? readl(pmu + 0x2480) : 0, pmu ? readl(pmu + 0x2484) : 0);
++
++	/* Unlock the D-TZPC of each CMU before the first register access. */
++	fimc_is_pd_tz_restore(0x17010204);
++	fimc_is_pd_tz_restore(0x17710204);
++	fimc_is_pd_tz_restore(0x17410204);
++
++	/*
++	 * The vendor CAL-IF brings the camera CMUs up on the high-speed
++	 * parent: UMUX_CLKCMU_ISPPRE/ISPLP/ISPHQ_BUS select the CMU_CMU bus
++	 * via MUX_SEL bit 4, and the CMU_CMU bus dividers run undivided.
++	 * The mainline top-CMU clock driver only models the mux/gate/div
++	 * chain and leaves the reset /16 divider (25 MHz) in place, so the
++	 * ISP/PDP/3AA core clocks are far too slow to drain CSIS OTF.
++	 */
++	if (cmu_top) {
++		u32 v;
++
++		v = readl(cmu_top + 0x1884) & ~0xf;
++		writel(v, cmu_top + 0x1884);
++		v = readl(cmu_top + 0x187c) & ~0xf;
++		writel(v, cmu_top + 0x187c);
++		v = readl(cmu_top + 0x1878) & ~0xf;
++		writel(v, cmu_top + 0x1878);
++		pr_info("FIMCISQCH: CMU_CMU div isppre=%#x isplp=%#x isphq=%#x\n",
++			readl(cmu_top + 0x1884), readl(cmu_top + 0x187c),
++			readl(cmu_top + 0x1878));
++	}
++	if (isppre)
++		writel(readl(isppre + 0x100) | BIT(4), isppre + 0x100);
++	if (isplp)
++		writel(readl(isplp + 0x100) | BIT(4), isplp + 0x100);
++	if (isphq)
++		writel(readl(isphq + 0x100) | BIT(4), isphq + 0x100);
++	pr_info("FIMCISQCH: CMU user mux isppre=%#x isplp=%#x isphq=%#x\n",
++		isppre ? readl(isppre + 0x100) : 0,
++		isplp ? readl(isplp + 0x100) : 0,
++		isphq ? readl(isphq + 0x100) : 0);
++
++	/*
++	 * The vendor PMUCAL system init enables the bus component DRCG and
++	 * clears the MEMCLK bit in each subsystem SYSREG:
++	 *   SYSREG + 0x104 = 0xffffffff, SYSREG + 0x108 &= ~BIT(0)
++	 * Without this the ISPPRE/ISPLP/ISPHQ interconnect stays in its
++	 * reset state and the CSIS -> PDP -> 3AA OTF path carries no pixels.
++	 */
++	if (sr_p) {
++		writel(0xffffffff, sr_p + 0x104);
++		writel(readl(sr_p + 0x108) & ~BIT(0), sr_p + 0x108);
++	}
++	if (sr_l) {
++		writel(0xffffffff, sr_l + 0x104);
++		writel(readl(sr_l + 0x108) & ~BIT(0), sr_l + 0x108);
++	}
++	if (sr_h) {
++		writel(0xffffffff, sr_h + 0x104);
++		writel(readl(sr_h + 0x108) & ~BIT(0), sr_h + 0x108);
++	}
++	pr_info("FIMCISQCH: SYSREG drcg isppre=%#x/%#x isplp=%#x/%#x isphq=%#x/%#x\n",
++		sr_p ? readl(sr_p + 0x104) : 0, sr_p ? readl(sr_p + 0x108) : 0,
++		sr_l ? readl(sr_l + 0x104) : 0, sr_l ? readl(sr_l + 0x108) : 0,
++		sr_h ? readl(sr_h + 0x104) : 0, sr_h ? readl(sr_h + 0x108) : 0);
++
++	pr_info("FIMCISQCH: PRE isppre 3aa0=%#x csis2=%#x pdpdma=%#x core=%#x pdma=%#x rdma=%#x isplp=%#x mcsc=%#x isphq=%#x\n",
++		isppre ? readl(isppre + 0x3034) : 0,
++		isppre ? readl(isppre + 0x3054) : 0,
++		isppre ? readl(isppre + 0x305c) : 0,
++		isppre ? readl(isppre + 0x3060) : 0,
++		isppre ? readl(isppre + 0x3064) : 0,
++		isppre ? readl(isppre + 0x3068) : 0,
++		isplp ? readl(isplp + 0x3040) : 0,
++		isplp ? readl(isplp + 0x3048) : 0,
++		isphq ? readl(isphq + 0x3028) : 0);
++	for (i = 0; i < ARRAY_SIZE(isppre_qch); i++)
++		fimc_is_qch_on(isppre, isppre_qch[i]);
++	for (i = 0; i < ARRAY_SIZE(isphq_qch); i++)
++		fimc_is_qch_on(isphq, isphq_qch[i]);
++	for (i = 0; i < ARRAY_SIZE(isplp_qch); i++)
++		fimc_is_qch_on(isplp, isplp_qch[i]);
++	pr_info("FIMCISQCH: 3AA0=%#x ISPHQ=%#x ISPLP=%#x\n",
++		isppre ? readl(isppre + 0x3034) : 0,
++		isphq ? readl(isphq + 0x3028) : 0,
++		isplp ? readl(isplp + 0x3040) : 0);
++	pr_info("FIMCISQCH: CMU ISPPRE pclk=%#x aclk3aa0=%#x pdp=%#x csis2=%#x xiud=%#x sysreg=%#x\n",
++		isppre ? readl(isppre + 0x2004) : 0,
++		isppre ? readl(isppre + 0x201c) : 0,
++		isppre ? readl(isppre + 0x203c) : 0,
++		isppre ? readl(isppre + 0x202c) : 0,
++		isppre ? readl(isppre + 0x2068) : 0,
++		isppre ? readl(isppre + 0x20d8) : 0);
++	pr_info("FIMCISQCH: CMU ISPLP pclk=%#x aclk=%#x c2=%#x mc=%#x xiup=%#x sysreg=%#x\n",
++		isplp ? readl(isplp + 0x2000) : 0,
++		isplp ? readl(isplp + 0x202c) : 0,
++		isplp ? readl(isplp + 0x2030) : 0,
++		isplp ? readl(isplp + 0x2034) : 0,
++		isplp ? readl(isplp + 0x2070) : 0,
++		isplp ? readl(isplp + 0x20ac) : 0);
++	pr_info("FIMCISQCH: CMU ISPHQ pclk=%#x aclk=%#x axi2apb=%#x c2=%#x sysreg=%#x\n",
++		isphq ? readl(isphq + 0x2000) : 0,
++		isphq ? readl(isphq + 0x2034) : 0,
++		isphq ? readl(isphq + 0x2030) : 0,
++		isphq ? readl(isphq + 0x2038) : 0,
++		isphq ? readl(isphq + 0x2068) : 0);
++	pr_info("FIMCISQCH: PDP gates csis2=%#x dma=%#x core=%#x pdma=%#x rdma=%#x qepclk=%#x qeaclk=%#x c2=%#x\n",
++		isppre ? readl(isppre + 0x202c) : 0,
++		isppre ? readl(isppre + 0x2038) : 0,
++		isppre ? readl(isppre + 0x203c) : 0,
++		isppre ? readl(isppre + 0x2040) : 0,
++		isppre ? readl(isppre + 0x2044) : 0,
++		isppre ? readl(isppre + 0x2094) : 0,
++		isppre ? readl(isppre + 0x2054) : 0,
++		isppre ? readl(isppre + 0x2084) : 0);
++	pr_info("FIMCISQCH: PDP qch c2pdp=%#x rdma=%#x qepdp=%#x\n",
++		isppre ? readl(isppre + 0x3048) : 0,
++		isppre ? readl(isppre + 0x3068) : 0,
++		isppre ? readl(isppre + 0x3078) : 0);
++	{
++		u32 u, c0, c1, c13, c14, c15, c16, pin;
++
++		u = sr_p ? readl(sr_p + 0x400) : 0;
++		c0 = sr_p ? readl(sr_p + 0x404) : 0;
++		c1 = sr_p ? readl(sr_p + 0x408) : 0;
++		c13 = sr_p ? readl(sr_p + 0x438) : 0;
++		c14 = sr_p ? readl(sr_p + 0x43c) : 0;
++		c15 = sr_p ? readl(sr_p + 0x440) : 0;
++		c16 = sr_p ? readl(sr_p + 0x444) : 0;
++		pin = sr_p ? readl(sr_p + 0x448) : 0;
++		pr_info("FIMCISQCH: SYSREG ISPPRE user=%#x con0=%#x con1=%#x con13=%#x con14=%#x con15=%#x con16=%#x pdp_in=%#x ISPLP u2=%#x ISPHQ u=%#x\n",
++			u, c0, c1, c13, c14, c15, c16, pin,
++			sr_l ? readl(sr_l + 0x408) : 0,
++			sr_h ? readl(sr_h + 0x404) : 0);
++	}
++	mutex_unlock(&qch_lock);
++}
++
+ static int fimc_is_ischain_open(struct fimc_is_device_ischain *device)
+ {
+ 	struct fimc_is_minfo *minfo = NULL;
+@@ -3574,12 +3835,13 @@
+ 	ret = fimc_is_sensor_g_module(sensor, &module);
+ 	if (ret) {
+ 		merr("fimc_is_sensor_g_module is fail(%d)", device, ret);
++		ret = -ENODEV;
+ 		goto p_err;
+ 	}
+ 
+ 	if (module->sensor_id != module_id) {
+ 		merr("module id is invalid(%d != %d)", device, module->sensor_id, module_id);
+-		ret = -EINVAL;
++		ret = -ENXIO;
+ 		goto p_err;
+ 	}
+ 
+@@ -3592,6 +3854,7 @@
+ 		ret = fimc_is_vender_cal_load(vender, module);
+ 		if (ret) {
+ 			merr("fimc_is_vender_cal_load is fail(%d)", device, ret);
++			ret = -EACCES;
+ 			goto p_err;
+ 		}
+ 	}
+@@ -3599,12 +3862,14 @@
+ 	ret = fimc_is_vender_setfile_sel(vender, module->setfile_name, module->position);
+ 	if (ret) {
+ 		merr("fimc_is_vender_setfile_sel is fail(%d)", device, ret);
++		ret = -EPERM;
+ 		goto p_err;
+ 	}
+ 
+ 	ret = fimc_is_itf_enum(device);
+ 	if (ret) {
+ 		merr("fimc_is_itf_enum is fail(%d)", device, ret);
++		ret = -ENOSYS;
+ 		goto p_err;
+ 	}
+ 
+@@ -3615,6 +3880,7 @@
+ 	ret = fimc_is_itf_open(device, module_id, flag, path, &module->ext);
+ 	if (ret) {
+ 		merr("open fail", device);
++		ret = -EIO;
+ 		goto p_err;
+ 	}
+ 
+@@ -3639,6 +3905,7 @@
+ 	ret = fimc_is_itf_setfile(device, vender);
+ 	if (ret) {
+ 		merr("setfile fail", device);
++		ret = -ENOTTY;
+ 		goto p_err;
+ 	}
+ 
+@@ -3647,6 +3914,7 @@
+ 		ret = fimc_is_itf_stream_off(device);
+ 		if (ret) {
+ 			merr("streamoff fail", device);
++			ret = -EBUSY;
+ 			goto p_err;
+ 		}
+ 	}
+@@ -3654,6 +3922,7 @@
+ 	ret = fimc_is_itf_init_process_stop(device);
+ 	if (ret) {
+ 		merr("fimc_is_itf_init_process_stop is fail", device);
++		ret = -ETIMEDOUT;
+ 		goto p_err;
+ 	}
+ #endif
+--- a/drivers/media/platform/exynos/fimc-is2/fimc-is-device-sensor.c
++++ b/drivers/media/platform/exynos/fimc-is2/fimc-is-device-sensor.c
+@@ -1772,6 +1772,8 @@
+ 	device->image.window.height = height;
+ 	device->image.window.o_height = height;
+ 
++	memset(&subdev_format, 0, sizeof(subdev_format));
++	subdev_format.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+ 	subdev_format.format.code = format->pixelformat;
+ 	subdev_format.format.field = format->field;
+ 	subdev_format.format.width = width;
+--- a/drivers/media/platform/exynos/fimc-is2/fimc-is-device-sensor.h
++++ b/drivers/media/platform/exynos/fimc-is2/fimc-is-device-sensor.h
+@@ -368,6 +368,7 @@
+ 	/* hardware configuration */
+ 	struct v4l2_subdev				*subdev_module;
+ 	struct v4l2_subdev				*subdev_csi;
++	bool						mainline_csi;
+ 	struct v4l2_subdev				*subdev_flite;
+ 
+ 	/* sensor dma video node */
+--- a/drivers/media/platform/exynos/fimc-is2/fimc-is-device-sensor_v2.c
++++ b/drivers/media/platform/exynos/fimc-is2/fimc-is-device-sensor_v2.c
+@@ -1482,7 +1482,7 @@
+ 	device->instant_ret = ret;
+ }
+ 
+-static int __init fimc_is_sensor_probe(struct platform_device *pdev)
++static int fimc_is_sensor_probe(struct platform_device *pdev)
+ {
+ 	int ret = 0;
+ 	u32 instance = -1;
+@@ -1522,8 +1522,8 @@
+ 	}
+ 
+ 	/* 1. get device */
+-	atomic_set(&device_id, pdev->id);
+-	device = &core->sensor[pdev->id];
++	atomic_set(&device_id, ((struct exynos_platform_fimc_is_sensor *)pdata)->id);
++	device = &core->sensor[((struct exynos_platform_fimc_is_sensor *)pdata)->id];
+ 
+ 	/* v4l2 device and device init */
+ 	memset(&device->v4l2_dev, 0, sizeof(struct v4l2_device));
+@@ -1559,6 +1559,12 @@
+ 	device->dtp_check = false;
+ #endif
+ 
++	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(36));
++	if (ret) {
++		merr("dma_set_mask_and_coherent is fail(%d)", device, ret);
++		goto p_err;
++	}
++
+ 	ret = fimc_is_mem_init(&device->mem, device->pdev);
+ 	if (ret) {
+ 		merr("fimc_is_mem_probe is fail(%d)", device, ret);
+@@ -1569,7 +1575,7 @@
+ 	pm_runtime_enable(&pdev->dev);
+ #endif
+ #if defined(SUPPORTED_EARLYBUF_DONE_SW)
+-	hrtimer_init(&device->early_buf_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	/* timer unused in this port; hrtimer_setup() needs a callback */
+ #endif
+ 	ret = v4l2_device_register(&pdev->dev, &device->v4l2_dev);
+ 	if (ret) {
+@@ -1577,10 +1583,16 @@
+ 		goto p_err;
+ 	}
+ 
+-	ret = fimc_is_csi_probe(device, device->pdata->csi_ch);
+-	if (ret) {
+-		merr("fimc_is_csi_probe is fail(%d)", device, ret);
+-		goto p_err;
++	{
++		extern struct v4l2_subdev *exynos_csis_get_subdev(void);
++
++		device->subdev_csi = exynos_csis_get_subdev();
++		if (!device->subdev_csi) {
++			merr("mainline CSIS is not ready", device);
++			ret = -EPROBE_DEFER;
++			goto p_err;
++		}
++		device->mainline_csi = true;
+ 	}
+ 
+ 	ret = fimc_is_flite_probe(device, device->pdata->flite_ch);
+@@ -1759,17 +1771,21 @@
+ 	group = &device->group_sensor;
+ 	group_id = GROUP_ID_SS0 + GET_SSX_ID(GET_VIDEO(vctx));
+ 
+-	/* get camif ip for wdma */
+-	ret = fimc_is_hw_camif_open((void *)device);
+-	if (ret) {
+-		merr("fimc_is_hw_camif_open is fail", device);
+-		goto err_camif_open;
++	/* get camif ip for wdma; the mainline-CSIS bridge opens 3AA elsewhere */
++	if (!device->mainline_csi) {
++		ret = fimc_is_hw_camif_open((void *)device);
++		if (ret) {
++			merr("fimc_is_hw_camif_open is fail", device);
++			goto err_camif_open;
++		}
+ 	}
+ 
+-	ret = fimc_is_csi_open(device->subdev_csi, GET_FRAMEMGR(vctx));
+-	if (ret) {
+-		merr("fimc_is_csi_open is fail(%d)", device, ret);
+-		goto err_csi_open;
++	if (!device->mainline_csi) {
++		ret = fimc_is_csi_open(device->subdev_csi, GET_FRAMEMGR(vctx));
++		if (ret) {
++			merr("fimc_is_csi_open is fail(%d)", device, ret);
++			goto err_csi_open;
++		}
+ 	}
+ 
+ 	ret = fimc_is_flite_open(device->subdev_flite, GET_FRAMEMGR(vctx));
+@@ -1818,9 +1834,11 @@
+ 	if (ret_err)
+ 		merr("fimc_is_flite_close is fail(%d)", device, ret_err);
+ err_flite_open:
+-	ret_err = fimc_is_csi_close(device->subdev_csi);
+-	if (ret_err)
+-		merr("fimc_is_csi_close is fail(%d)", device, ret_err);
++	if (!device->mainline_csi) {
++		ret_err = fimc_is_csi_close(device->subdev_csi);
++		if (ret_err)
++			merr("fimc_is_csi_close is fail(%d)", device, ret_err);
++	}
+ err_csi_open:
+ err_camif_open:
+ err_open_state:
+@@ -1875,9 +1893,11 @@
+ 	if (ret)
+ 		merr("fimc_is_sensor_front_stop is fail(%d)", device, ret);
+ 
+-	ret = fimc_is_csi_close(device->subdev_csi);
+-	if (ret)
+-		merr("fimc_is_csi_close is fail(%d)", device, ret);
++	if (!device->mainline_csi) {
++		ret = fimc_is_csi_close(device->subdev_csi);
++		if (ret)
++			merr("fimc_is_csi_close is fail(%d)", device, ret);
++	}
+ 
+ 	ret = fimc_is_flite_close(device->subdev_flite);
+ 	if (ret)
+@@ -2350,8 +2370,8 @@
+ 	subdev_csi = device->subdev_csi;
+ 	subdev_flite = device->subdev_flite;
+ 	format = queue->framecfg.format;
+-	width = device->sensor_width;
+-	height = device->sensor_height;
++	width = queue->framecfg.width ? queue->framecfg.width : device->sensor_width;
++	height = queue->framecfg.height ? queue->framecfg.height : device->sensor_height;
+ 
+ 	memcpy(&device->image.format, format, sizeof(struct fimc_is_fmt));
+ 	device->image.window.offs_h = 0;
+@@ -2361,6 +2381,8 @@
+ 	device->image.window.height = height;
+ 	device->image.window.o_height = height;
+ 
++	memset(&subdev_format, 0, sizeof(subdev_format));
++	subdev_format.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+ 	subdev_format.format.code = format->pixelformat;
+ 	subdev_format.format.field = format->field;
+ 	subdev_format.format.width = width;
+@@ -2394,10 +2416,12 @@
+ 		}
+ 	}
+ 
+-	ret = fimc_is_subdev_internal_s_format((void *)device, FIMC_IS_DEVICE_SENSOR);
+-	if (ret) {
+-		merr("fimc_is_sensor_subdev_inernal_s_format is fail(%d)", device, ret);
+-		goto p_err;
++	if (!device->mainline_csi) {
++		ret = fimc_is_subdev_internal_s_format((void *)device, FIMC_IS_DEVICE_SENSOR);
++		if (ret) {
++			merr("fimc_is_sensor_subdev_inernal_s_format is fail(%d)", device, ret);
++			goto p_err;
++		}
+ 	}
+ 
+ p_err:
+@@ -3135,11 +3159,13 @@
+ 		goto p_err;
+ 	}
+ 
+-	ret = fimc_is_hw_camif_cfg((void *)device);
+-	if (ret) {
+-		merr("hw_camif_cfg is error(%d)", device, ret);
+-		ret = -EINVAL;
+-		goto p_err;
++	if (!device->mainline_csi) {
++		ret = fimc_is_hw_camif_cfg((void *)device);
++		if (ret) {
++			merr("hw_camif_cfg is error(%d)", device, ret);
++			ret = -EINVAL;
++			goto p_err;
++		}
+ 	}
+ 
+ 	ret = v4l2_subdev_call(device->subdev_module, video,
+@@ -3185,11 +3211,13 @@
+ 		goto p_err;
+ 	}
+ 
+-	ret = fimc_is_subdev_internal_start((void *)device, FIMC_IS_DEVICE_SENSOR);
+-	if (ret) {
+-		merr("subdev internal start is fail(%d)", device, ret);
+-		ret = -EINVAL;
+-		goto p_err;
++	if (!device->mainline_csi) {
++		ret = fimc_is_subdev_internal_start((void *)device, FIMC_IS_DEVICE_SENSOR);
++		if (ret) {
++			merr("subdev internal start is fail(%d)", device, ret);
++			ret = -EINVAL;
++			goto p_err;
++		}
+ 	}
+ 
+ 	set_bit(FIMC_IS_SENSOR_BACK_START, &device->state);
+@@ -3240,9 +3268,11 @@
+ 		}
+ 	}
+ 
+-	ret = fimc_is_subdev_internal_stop((void *)device, FIMC_IS_DEVICE_SENSOR);
+-	if (ret)
+-		merr("subdev internal stop is fail(%d)", device, ret);
++	if (!device->mainline_csi) {
++		ret = fimc_is_subdev_internal_stop((void *)device, FIMC_IS_DEVICE_SENSOR);
++		if (ret)
++			merr("subdev internal stop is fail(%d)", device, ret);
++	}
+ 
+ 	ret = fimc_is_group_stop(groupmgr, group);
+ 	if (ret)
+@@ -3301,6 +3331,40 @@
+ 	return ret;
+ }
+ 
++static void fimc_is_mainline_csi_vsync_cb(void *ctx, u32 fcount)
++{
++	struct fimc_is_device_sensor *device = ctx;
++	struct fimc_is_group *group_sensor;
++	u32 hashkey;
++
++	if (!device)
++		return;
++
++	device->fcount = fcount;
++	hashkey = fcount % FIMC_IS_TIMESTAMP_HASH_KEY;
++	device->timestamp[hashkey] = ktime_get_ns();
++	device->timestampboot[hashkey] = ktime_get_boottime_ns();
++
++	if (device->instant_cnt) {
++		device->instant_cnt--;
++		if (device->instant_cnt == 0)
++			wake_up(&device->instant_wait);
++	}
++
++	group_sensor = &device->group_sensor;
++	if (test_bit(FIMC_IS_GROUP_START, &group_sensor->state)) {
++		u32 backup_fcount = atomic_read(&group_sensor->backup_fcount);
++
++		atomic_set(&group_sensor->sensor_fcount,
++			   fcount + group_sensor->skip_shots);
++		if (group_sensor->smp_trigger.count == 0 &&
++		    fcount + group_sensor->skip_shots > backup_fcount)
++			up(&group_sensor->smp_trigger);
++	}
++
++	clear_bit(FIMC_IS_SENSOR_WAIT_STREAMING, &device->state);
++}
++
+ int fimc_is_sensor_front_start(struct fimc_is_device_sensor *device,
+ 	u32 instant_cnt,
+ 	u32 nonblock)
+@@ -3363,8 +3427,19 @@
+ 	if (ret)
+ 		warn("Actuator init fail after first init done\n");
+ 
++	if (device->mainline_csi) {
++		extern void exynos_csis_set_vsync_cb(void (*cb)(void *ctx, u32 fcount),
++						     void *ctx);
++		exynos_csis_set_vsync_cb(fimc_is_mainline_csi_vsync_cb, device);
++	}
++
+ 	ret = v4l2_subdev_call(subdev_csi, video, s_stream, IS_ENABLE_STREAM);
+ 	if (ret) {
++		if (device->mainline_csi) {
++			extern void exynos_csis_set_vsync_cb(void (*cb)(void *ctx, u32 fcount),
++							     void *ctx);
++			exynos_csis_set_vsync_cb(NULL, NULL);
++		}
+ 		merr("v4l2_csi_call(s_stream) is fail(%d)", device, ret);
+ 		goto p_err;
+ 	}
+@@ -3454,6 +3529,12 @@
+ 	if (ret)
+ 		merr("v4l2_csi_call(s_stream) is fail(%d)", device, ret);
+ 
++	if (device->mainline_csi) {
++		extern void exynos_csis_set_vsync_cb(void (*cb)(void *ctx, u32 fcount),
++						     void *ctx);
++		exynos_csis_set_vsync_cb(NULL, NULL);
++	}
++
+ 	set_bit(FIMC_IS_SENSOR_BACK_NOWAIT_STOP, &device->state);
+ 	clear_bit(FIMC_IS_SENSOR_FRONT_START, &device->state);
+ 
+@@ -3878,6 +3959,7 @@
+ MODULE_DEVICE_TABLE(of, exynos_fimc_is_sensor_match);
+ 
+ static struct platform_driver fimc_is_sensor_driver = {
++	.probe	= fimc_is_sensor_probe,
+ 	.driver = {
+ 		.name	= FIMC_IS_SENSOR_DEV_NAME,
+ 		.owner	= THIS_MODULE,
+@@ -3897,6 +3979,7 @@
+ MODULE_DEVICE_TABLE(platform, fimc_is_sensor_driver_ids);
+ 
+ static struct platform_driver fimc_is_sensor_driver = {
++	.probe	= fimc_is_sensor_probe,
+ 	.id_table	= fimc_is_sensor_driver_ids,
+ 	.driver	  = {
+ 		.name	= FIMC_IS_SENSOR_DEV_NAME,
+@@ -3910,8 +3993,7 @@
+ {
+ 	int ret;
+ 
+-	ret = platform_driver_probe(&fimc_is_sensor_driver,
+-		fimc_is_sensor_probe);
++	ret = platform_driver_register(&fimc_is_sensor_driver);
+ 	if (ret)
+ 		err("failed to probe %s driver: %d\n",
+ 			FIMC_IS_SENSOR_DEV_NAME, ret);
+--- a/drivers/media/platform/exynos/fimc-is2/fimc-is-dt.c
++++ b/drivers/media/platform/exynos/fimc-is2/fimc-is-dt.c
+@@ -277,7 +277,7 @@
+ 		core->non_secure_mem_info[0], core->non_secure_mem_info[1]);
+ 
+ 	pr_info("FIMCISDBG: parse vender\n");
+-	vender_np = NULL; /* no vendor child on this board */
++	vender_np = of_get_child_by_name(np, "vender");
+ 	if (vender_np) {
+ 		ret = fimc_is_vender_dt(vender_np);
+ 		if (ret)
+@@ -729,42 +729,42 @@
+ 		pdata->rom_dualcal_index = ROM_DUALCAL_NOTHING;
+ 	}
+ 
+-	af_np = of_find_node_by_name(dnode, "af");
++	af_np = of_get_child_by_name(dnode, "af");
+ 	if (!af_np) {
+ 		pdata->af_product_name = ACTUATOR_NAME_NOTHING;
+ 	} else {
+ 		parse_af_data(pdata, af_np);
+ 	}
+ 
+-	flash_np = of_find_node_by_name(dnode, "flash");
++	flash_np = of_get_child_by_name(dnode, "flash");
+ 	if (!flash_np) {
+ 		pdata->flash_product_name = FLADRV_NAME_NOTHING;
+ 	} else {
+ 		parse_flash_data(pdata, flash_np);
+ 	}
+ 
+-	preprocessor_np = of_find_node_by_name(dnode, "preprocessor");
++	preprocessor_np = of_get_child_by_name(dnode, "preprocessor");
+ 	if (!preprocessor_np) {
+ 		pdata->preprocessor_product_name = PREPROCESSOR_NAME_NOTHING;
+ 	} else {
+ 		parse_preprocessor_data(pdata, preprocessor_np);
+ 	}
+ 
+-	ois_np = of_find_node_by_name(dnode, "ois");
++	ois_np = of_get_child_by_name(dnode, "ois");
+ 	if (!ois_np) {
+ 		pdata->ois_product_name = OIS_NAME_NOTHING;
+ 	} else {
+ 		parse_ois_data(pdata, ois_np);
+ 	}
+ 
+-	mcu_np = of_find_node_by_name(dnode, "mcu");
++	mcu_np = of_get_child_by_name(dnode, "mcu");
+ 	if (!mcu_np) {
+ 		pdata->mcu_product_name = MCU_NAME_NOTHING;
+ 	} else {
+ 		parse_mcu_data(pdata, mcu_np);
+ 	}
+ 
+-	aperture_np = of_find_node_by_name(dnode, "aperture");
++	aperture_np = of_get_child_by_name(dnode, "aperture");
+ 	if (!aperture_np) {
+ 		pdata->aperture_product_name = APERTURE_NAME_NOTHING;
+ 	} else {
+@@ -773,7 +773,7 @@
+ 
+ 	pdata->power_seq_dt = of_property_read_bool(dnode, "use_power_seq");
+ 	if(pdata->power_seq_dt == true) {
+-		power_np = of_find_node_by_name(dnode, "power_seq");
++		power_np = of_get_child_by_name(dnode, "power_seq");
+ 		if (!power_np) {
+ 			probe_err("power sequence is not declared to DT");
+ 			goto p_err;
+--- a/drivers/media/platform/exynos/fimc-is2/fimc-is-dvfs.c
++++ b/drivers/media/platform/exynos/fimc-is2/fimc-is-dvfs.c
+@@ -22,6 +22,8 @@
+ #include "fimc-is-hw-dvfs.h"
+ #include <linux/videodev2_exynos_camera.h>
+ 
++extern struct fimc_is_sysfs_debug sysfs_debug;
++
+ #ifdef CONFIG_PM_DEVFREQ
+ 
+ #if defined(QOS_INTCAM)
+@@ -94,6 +96,11 @@
+ 
+ 	dvfs_ctrl = &resourcemgr->dvfs_ctrl;
+ 
++	if (dvfs_ctrl->dvfs_table_max == 0) {
++		info("[RSC] no dvfs table, disable dvfs\n");
++		sysfs_debug.en_dvfs = 0;
++	}
++
+ #if defined(QOS_INTCAM)
+ 	dvfs_ctrl->cur_int_cam_qos = 0;
+ #endif
+@@ -150,6 +157,14 @@
+ 	if (test_bit(FIMC_IS_DVFS_SEL_TABLE, &dvfs_ctrl->state))
+ 		return 0;
+ 
++	/* Mainline DT has no DVFS table; DVFS is optional. */
++	if (dvfs_ctrl->dvfs_table_max == 0) {
++		info("[RSC] no dvfs table, skip table selection\n");
++		dvfs_ctrl->dvfs_table_idx = 0;
++		set_bit(FIMC_IS_DVFS_SEL_TABLE, &dvfs_ctrl->state);
++		return 0;
++	}
++
+ #if defined(EXPANSION_DVFS_TABLE)
+ 	switch(resourcemgr->hal_version) {
+ 	case IS_HAL_VER_1_0:
+@@ -200,6 +215,11 @@
+ 	dvfs_ctrl = &(resourcemgr->dvfs_ctrl);
+ 	static_ctrl = dvfs_ctrl->static_ctrl;
+ 
++	if (dvfs_ctrl->dvfs_table_max == 0) {
++		pr_debug("no dvfs table");
++		return -EINVAL;
++	}
++
+ 	if (!test_bit(FIMC_IS_DVFS_SEL_TABLE, &dvfs_ctrl->state)) {
+ 		err("dvfs table is NOT selected");
+ 		return -EINVAL;
+@@ -283,6 +303,11 @@
+ 	dvfs_ctrl = &(resourcemgr->dvfs_ctrl);
+ 	dynamic_ctrl = dvfs_ctrl->dynamic_ctrl;
+ 
++	if (dvfs_ctrl->dvfs_table_max == 0) {
++		pr_debug("no dvfs table");
++		return -EINVAL;
++	}
++
+ 	if (!test_bit(FIMC_IS_DVFS_SEL_TABLE, &dvfs_ctrl->state)) {
+ 		err("dvfs table is NOT selected");
+ 		return -EINVAL;
+@@ -375,6 +400,11 @@
+ 	dvfs_ctrl = &(resourcemgr->dvfs_ctrl);
+ 	external_ctrl = dvfs_ctrl->external_ctrl;
+ 
++	if (dvfs_ctrl->dvfs_table_max == 0) {
++		pr_debug("no dvfs table");
++		return -EINVAL;
++	}
++
+ 	if (!test_bit(FIMC_IS_DVFS_SEL_TABLE, &dvfs_ctrl->state)) {
+ 		err("dvfs table is NOT selected");
+ 		return -EINVAL;
+--- a/drivers/media/platform/exynos/fimc-is2/fimc-is-groupmgr.c
++++ b/drivers/media/platform/exynos/fimc-is2/fimc-is-groupmgr.c
+@@ -1058,6 +1058,7 @@
+ 	 * flush_kthread_worker(&groupmgr->group_worker[slot]);
+ 	 */
+ 	kthread_stop(gtask->task);
++	gtask->task = NULL;
+ 
+ 	clear_bit(FIMC_IS_GTASK_REQUEST_STOP, &gtask->state);
+ 	clear_bit(FIMC_IS_GTASK_START, &gtask->state);
+--- a/drivers/media/platform/exynos/fimc-is2/fimc-is-mem.c
++++ b/drivers/media/platform/exynos/fimc-is2/fimc-is-mem.c
+@@ -604,8 +604,12 @@
+ 		return -ENOENT;
+ 
+ 	mutex_lock(&alloc_ctx->lock);
+-	if (alloc_ctx->iommu_active_cnt == 0)
++	if (alloc_ctx->iommu_active_cnt == 0) {
+ 		ret = iovmm_activate(alloc_ctx->dev);
++		/* No exynos-iovmm on the mainline port: keep the count balanced. */
++		if (ret == -ENOSYS)
++			ret = 0;
++	}
+ 	if (!ret)
+ 		alloc_ctx->iommu_active_cnt++;
+ 	mutex_unlock(&alloc_ctx->lock);
+@@ -621,7 +625,10 @@
+ 		return;
+ 
+ 	mutex_lock(&alloc_ctx->lock);
+-	FIMC_BUG_VOID(alloc_ctx->iommu_active_cnt == 0);
++	if (alloc_ctx->iommu_active_cnt == 0) {
++		mutex_unlock(&alloc_ctx->lock);
++		return;
++	}
+ 
+ 	if (--alloc_ctx->iommu_active_cnt == 0)
+ 		iovmm_deactivate(alloc_ctx->dev);
+--- a/drivers/media/platform/exynos/fimc-is2/fimc-is-resourcemgr.c
++++ b/drivers/media/platform/exynos/fimc-is2/fimc-is-resourcemgr.c
+@@ -43,6 +43,16 @@
+ #include <linux/of_fdt.h>
+ #include <linux/of_reserved_mem.h>
+ 
++/*
++ * Fixed physical window the prelinked DDK/RTA expect.  The DDK image is
++ * linked for the stock kernel's LIB_START virtual address 0xffffff80f9fe0000,
++ * which in this zero-based 39-bit linear map is __va(0xf9fe0000).  Its
++ * absolute data pointers are PAGE_OFFSET + physical, so the file must be
++ * backed at physical 0xf9fe0000 for those pointers to hit the loaded data.
++ */
++#define FIMC_IS_LIB_PHYS_BASE	0xf9fe0000UL
++#define FIMC_IS_LIB_MAP_SIZE	(SZ_16M + CDH_SIZE)
++
+ #ifdef CONFIG_EXYNOS_BUSMONITOR
+ #include <linux/exynos-busmon.h>
+ #endif
+@@ -784,7 +794,8 @@
+ static int __init fimc_is_lib_mem_alloc(char *str)
+ {
+ 	ulong addr = 0;
+-	void *lib_virt;
++	phys_addr_t lib_phys;
++	void *lib_virt = NULL;
+ #ifdef CONFIG_UH_RKP
+ 	u64 roundup_end_addr;
+ 	rkp_dynamic_load_t rkp_dyn;
+@@ -800,11 +811,21 @@
+ 		probe_warn("use different address [reserve-fimc=0x%lx default:0x%lx]",
+ 				addr, __LIB_START);
+ 
+-	lib_virt = memblock_alloc(LIB_SIZE, SZ_2M);
+-	/* 7.2 memblock_alloc() returns a linear-map virtual address here. */
+-	fimc_is_lib_vm.phys_addr = lib_virt ? __pa(lib_virt) : 0;
++	lib_phys = memblock_phys_alloc_range(FIMC_IS_LIB_MAP_SIZE, SZ_128K,
++					     FIMC_IS_LIB_PHYS_BASE,
++					     FIMC_IS_LIB_PHYS_BASE + FIMC_IS_LIB_MAP_SIZE);
++	if (lib_phys) {
++		lib_virt = __va(lib_phys);
++		probe_info("fimc-is library physical: 0x%llx\n", lib_phys);
++	} else {
++		probe_warn("fixed FIMC-IS library region busy, falling back");
++		lib_virt = memblock_alloc(LIB_SIZE, SZ_2M);
++		lib_phys = lib_virt ? __pa(lib_virt) : 0;
++	}
++	fimc_is_lib_vm.phys_addr = lib_phys;
+ 	fimc_is_lib_vm.addr = (void *)addr;
+-	fimc_is_lib_vm.size = LIB_SIZE + PAGE_SIZE;
++	fimc_is_lib_vm.size = lib_phys == FIMC_IS_LIB_PHYS_BASE ?
++			      FIMC_IS_LIB_MAP_SIZE : LIB_SIZE + PAGE_SIZE;
+ #ifdef CONFIG_UH_RKP
+ 	memcpy(&fimc_lib_vm_for_rkp, &fimc_is_lib_vm, sizeof(struct vm_struct));
+ 
+@@ -884,6 +905,9 @@
+ 		return -ENOMEM;
+ 	}
+ 
++	/* The region may be the modem's dirty memory; the DDK expects zero. */
++	memset(fimc_is_lib_vm.addr, 0, fimc_is_lib_vm.size);
++
+ 	kfree(pages);
+ 
+ 	return 0;
+@@ -932,6 +956,9 @@
+ 		return -ENOMEM;
+ 	}
+ 
++	/* Fresh dma-buf pages are not guaranteed to be zero. */
++	memset(vm->addr, 0, heap_size);
++
+ 	vfree(pages);
+ 
+ 	return 0;
+--- a/drivers/media/platform/exynos/fimc-is2/fimc-is-subdev-ctrl.c
++++ b/drivers/media/platform/exynos/fimc-is2/fimc-is-subdev-ctrl.c
+@@ -1566,6 +1566,10 @@
+ 	case FIMC_IS_DEVICE_SENSOR:
+ 		sensor = (struct fimc_is_device_sensor *)device;
+ 
++		/* the mainline CSIS has no vendor VCDMA subdevs */
++		if (sensor->mainline_csi)
++			break;
++
+ 		ret = fimc_is_sensor_subdev_internal_alloc_buffer(sensor);
+ 		if (ret) {
+ 			err("sensor internal alloc buffer fail(%d)", ret);
+@@ -1602,6 +1606,9 @@
+ 	case FIMC_IS_DEVICE_SENSOR:
+ 		sensor = (struct fimc_is_device_sensor *)device;
+ 
++		if (sensor->mainline_csi)
++			break;
++
+ 		ret = fimc_is_sensor_subdev_internal_stop(sensor);
+ 		if (ret) {
+ 			err("sensor internal stop fail(%d)", ret);
+@@ -1839,9 +1846,11 @@
+ 		sensor = (struct fimc_is_device_sensor *)device;
+ 
+ 		/* for free buffer check */
+-		ret = fimc_is_sensor_subdev_internal_free_buffer(sensor);
+-		if (ret)
+-			merr("fimc_is_sensor_subdev_internal_free_buffer fail", sensor);
++		if (!sensor->mainline_csi) {
++			ret = fimc_is_sensor_subdev_internal_free_buffer(sensor);
++			if (ret)
++				merr("fimc_is_sensor_subdev_internal_free_buffer fail", sensor);
++		}
+ 
+ 		/* SSVC1 */
+ 		subdev = &sensor->ssvc1;
+--- a/drivers/media/platform/exynos/fimc-is2/fimc-is-video.c
++++ b/drivers/media/platform/exynos/fimc-is2/fimc-is-video.c
+@@ -703,6 +703,7 @@
+ 	vbq->type		= type;
+ 	vbq->io_modes		= VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
+ 	vbq->drv_priv		= vctx;
++	vbq->lock		= &video->lock;
+ 	vbq->buf_struct_size	= sizeof(struct fimc_is_vb2_buf);
+ 	vbq->ops		= vctx->vb2_ops;
+ 	vbq->mem_ops		= vctx->vb2_mem_ops;
+@@ -754,6 +755,8 @@
+ 	(*vctx)->queue.id = id;
+ 	snprintf((*vctx)->queue.name, sizeof((*vctx)->queue.name), "%s", name);
+ 	(*vctx)->state = BIT(FIMC_IS_VIDEO_CLOSE);
++	v4l2_fh_init(&(*vctx)->fh, &video->vd);
++	v4l2_fh_add(&(*vctx)->fh, file);
+ 
+ 	file->private_data = *vctx;
+ 
+@@ -767,6 +770,8 @@
+ {
+ 	int ret = 0;
+ 
++	v4l2_fh_del(&vctx->fh, file);
++	v4l2_fh_exit(&vctx->fh);
+ 	vfree(vctx);
+ 	file->private_data = NULL;
+ 	ret = vref_put(video, NULL);
+@@ -1369,7 +1374,7 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	vctx->state = BIT(FIMC_IS_VIDEO_S_INPUT);
++	vctx->state |= BIT(FIMC_IS_VIDEO_S_INPUT);
+ 
+ 	return ret;
+ }
+@@ -1481,7 +1486,7 @@
+ 		}
+ 	}
+ 
+-	vctx->state = BIT(FIMC_IS_VIDEO_S_BUFS);
++	vctx->state |= BIT(FIMC_IS_VIDEO_S_BUFS);
+ 
+ p_err:
+ 	return ret;
+@@ -1524,10 +1529,11 @@
+ 
+ 	/* capture video node can skip s_input */
+ 	if (video->type  == FIMC_IS_VIDEO_TYPE_LEADER)
+-		condition = BIT(FIMC_IS_VIDEO_S_INPUT) | BIT(FIMC_IS_VIDEO_S_BUFS);
++		condition = BIT(FIMC_IS_VIDEO_S_INPUT) | BIT(FIMC_IS_VIDEO_S_BUFS) |
++			    BIT(FIMC_IS_VIDEO_S_FORMAT);
+ 	else
+ 		condition = BIT(FIMC_IS_VIDEO_S_INPUT) | BIT(FIMC_IS_VIDEO_S_BUFS) | BIT(FIMC_IS_VIDEO_OPEN)
+-											   | BIT(FIMC_IS_VIDEO_STOP);
++											   | BIT(FIMC_IS_VIDEO_STOP) | BIT(FIMC_IS_VIDEO_S_FORMAT);
+ 
+ 	if (!(vctx->state & condition)) {
+ 		mverr("invalid s_format is requested(%lX)", vctx, video, vctx->state);
+@@ -1540,7 +1546,7 @@
+ 		goto p_err;
+ 	}
+ 
+-	vctx->state = BIT(FIMC_IS_VIDEO_S_FORMAT);
++	vctx->state |= BIT(FIMC_IS_VIDEO_S_FORMAT);
+ 
+ p_err:
+ 	mdbgv_vid("set_format(%d x %d)\n", queue->framecfg.width, queue->framecfg.height);
+--- a/drivers/media/platform/exynos/fimc-is2/fimc-is-video.h
++++ b/drivers/media/platform/exynos/fimc-is2/fimc-is-video.h
+@@ -303,6 +303,7 @@
+ };
+ 
+ struct fimc_is_video_ctx {
++	struct v4l2_fh			fh;
+ 	struct fimc_is_queue		queue;
+ 	u32				instance;
+ 	u32				refcount;
+--- a/drivers/media/platform/exynos/fimc-is2/fimc-is-video-sensor.c
++++ b/drivers/media/platform/exynos/fimc-is2/fimc-is-video-sensor.c
+@@ -758,8 +758,11 @@
+ 				 struct v4l2_ext_controls *ctrls)
+ {
+ 	int ret = 0;
++	int i;
+ 	struct fimc_is_video_ctx *vctx = file->private_data;
+ 	struct fimc_is_device_sensor *device;
++	struct v4l2_ext_control *ext_ctrl;
++	struct v4l2_control ctrl;
+ 
+ 	WARN_ON(!ctrls);
+ 	WARN_ON(!vctx);
+@@ -771,10 +774,22 @@
+ 		goto p_err;
+ 	}
+ 
+-	ret = fimc_is_sensor_s_ext_ctrls(device, ctrls);
+-	if (ret) {
+-		err("s_ext_ctrl is fail(%d)", ret);
+-		goto p_err;
++	/*
++	 * In 7.2 VIDIOC_S_CTRL is routed through vidioc_s_ext_ctrls.  Run the
++	 * legacy per-control handler for every entry so IS_S_STREAM and the
++	 * other sensor node controls reach fimc_is_ssx_video_s_ctrl().
++	 */
++	for (i = 0; i < ctrls->count; i++) {
++		ext_ctrl = ctrls->controls + i;
++		ctrl.id = ext_ctrl->id;
++		ctrl.value = ext_ctrl->value;
++
++		ret = fimc_is_ssx_video_s_ctrl(file, priv, &ctrl);
++		if (ret) {
++			err("s_ctrl(0x%x) is fail(%d)", ctrl.id, ret);
++			goto p_err;
++		}
++		ext_ctrl->value = ctrl.value;
+ 	}
+ 
+ p_err:
+--- a/drivers/media/platform/exynos/fimc-is2/hardware/fimc-is-hw-3aa.c
++++ b/drivers/media/platform/exynos/fimc-is2/hardware/fimc-is-hw-3aa.c
+@@ -504,6 +504,15 @@
+ 			instance, hw_ip);
+ 	}
+ 
++	pr_info("FIMCISDBG: 3aa_shot fcount=%u otf=%u %ux%u bds=%u dva=%x fmt=%u bw=%u outf=%u\n",
++		frame->fcount,
++		param_set->otf_input.cmd, param_set->otf_input.width,
++		param_set->otf_input.height,
++		param_set->dma_output_after_bds.cmd,
++		param_set->output_dva_after_bds[0],
++		param_set->dma_output_after_bds.format,
++		param_set->dma_output_after_bds.bitwidth,
++		param_set->otf_output.cmd);
+ 	fimc_is_lib_isp_shot(hw_ip, &hw_3aa->lib[instance], param_set, frame->shot);
+ 
+ 	set_bit(HW_CONFIG, &hw_ip->state);
+--- a/drivers/media/platform/exynos/fimc-is2/hardware/fimc-is-hw-isp.c
++++ b/drivers/media/platform/exynos/fimc-is2/hardware/fimc-is-hw-isp.c
+@@ -419,7 +419,20 @@
+ 	}
+ 
+ 	if (param_set->dma_output_yuv.cmd != DMA_OUTPUT_COMMAND_DISABLE) {
+-		for (i = 0; i < frame->num_buffers; i++) {
++		/*
++		 * The YUV output can be multi-planar (NV12/NV21 need separate Y
++		 * and CbCr addresses).  fimc_is_ischain_buf_tag() expands each
++		 * buffer into dma_output_yuv.plane addresses in ixcTargetAddress,
++		 * so copy all of them rather than only frame->num_buffers.
++		 */
++		u32 yuv_addr_cnt = param_set->dma_output_yuv.plane;
++
++		if (yuv_addr_cnt < frame->num_buffers)
++			yuv_addr_cnt = frame->num_buffers;
++		if (yuv_addr_cnt > FIMC_IS_MAX_PLANES)
++			yuv_addr_cnt = FIMC_IS_MAX_PLANES;
++
++		for (i = 0; i < yuv_addr_cnt; i++) {
+ 			param_set->output_dva_yuv[i] = frame->ixcTargetAddress[frame->cur_buf_index + i];
+ 			if (frame->ixcTargetAddress[i] == 0) {
+ 				msinfo_hw("[F:%d]ixcTargetAddress[%d] is zero",
+@@ -476,6 +489,13 @@
+ 		}
+ 	}
+ 
++	pr_info("FIMCISDBG: isp_shot fcount=%u otf=%u dmain=%u(%x %ux%u fmt=%u bw=%u) yuv=%u p=%u dva0=%x dva1=%x\n",
++		frame->fcount, param_set->otf_input.cmd,
++		param_set->dma_input.cmd, param_set->input_dva[0],
++		param_set->dma_input.width, param_set->dma_input.height,
++		param_set->dma_input.format, param_set->dma_input.bitwidth,
++		param_set->dma_output_yuv.cmd, param_set->dma_output_yuv.plane,
++		param_set->output_dva_yuv[0], param_set->output_dva_yuv[1]);
+ 	ret = fimc_is_hw_isp_set_yuv_range(hw_ip, param_set, frame->fcount, hw_map);
+ 	fimc_is_lib_isp_shot(hw_ip, &hw_isp->lib[instance], param_set, frame->shot);
+ 
+--- a/drivers/media/platform/exynos/fimc-is2/include/fimc-is-binary.h
++++ b/drivers/media/platform/exynos/fimc-is2/include/fimc-is-binary.h
+@@ -88,7 +88,8 @@
+ #define LIB_SIZE		(VRA_LIB_SIZE + DDK_LIB_SIZE + CDH_SIZE)
+ #endif
+ 
+-#define HEAP_START		(LIB_START + SZ_16M)
++/* The prelinked DDK's internal heap starts one CDH after the 16M window. */
++#define HEAP_START		(LIB_START + SZ_16M + CDH_SIZE)
+ #define HEAP_SIZE		(FIMC_IS_HEAP_SIZE)
+ 
+ /* reserved memory for FIMC-IS */
+--- a/drivers/media/platform/exynos/fimc-is2/interface/fimc-is-interface-library.c
++++ b/drivers/media/platform/exynos/fimc-is2/interface/fimc-is-interface-library.c
+@@ -31,15 +31,105 @@
+ 
+ struct fimc_is_lib_support gPtr_lib_support;
+ struct mutex gPtr_bin_load_ctrl;
++/* Per-task reentrant kernel_neon_begin/end wrapper for DDK/RTA calls. */
++#define FIMC_IS_FPSIMD_SLOTS 32
++struct fimc_is_fpsimd_slot {
++	struct task_struct *task;
++	int depth;
++	struct user_fpsimd_state state;
++};
++static DEFINE_RAW_SPINLOCK(fimc_is_fpsimd_lock);
++static struct fimc_is_fpsimd_slot fimc_is_fpsimd_slots[FIMC_IS_FPSIMD_SLOTS];
++static DEFINE_PER_CPU(struct user_fpsimd_state, fimc_is_fpsimd_irq_state);
++
++void fimc_is_fpsimd_get(void)
++{
++	unsigned long flags;
++	struct fimc_is_fpsimd_slot *slot = NULL, *free_slot = NULL;
++	int i;
++
++	if (in_interrupt()) {
++		kernel_neon_begin(this_cpu_ptr(&fimc_is_fpsimd_irq_state));
++		return;
++	}
++
++	raw_spin_lock_irqsave(&fimc_is_fpsimd_lock, flags);
++	for (i = 0; i < FIMC_IS_FPSIMD_SLOTS; i++) {
++		if (fimc_is_fpsimd_slots[i].task == current) {
++			slot = &fimc_is_fpsimd_slots[i];
++			break;
++		}
++		if (!free_slot && !fimc_is_fpsimd_slots[i].task)
++			free_slot = &fimc_is_fpsimd_slots[i];
++	}
++	if (slot) {
++		slot->depth++;
++		raw_spin_unlock_irqrestore(&fimc_is_fpsimd_lock, flags);
++		return;
++	}
++	if (!free_slot) {
++		raw_spin_unlock_irqrestore(&fimc_is_fpsimd_lock, flags);
++		WARN_ONCE(1, "fimc_is_fpsimd: out of slots\n");
++		return;
++	}
++	free_slot->task = current;
++	free_slot->depth = 1;
++	raw_spin_unlock_irqrestore(&fimc_is_fpsimd_lock, flags);
++
++	kernel_neon_begin(&free_slot->state);
++}
++EXPORT_SYMBOL_GPL(fimc_is_fpsimd_get);
++
++void fimc_is_fpsimd_put(void)
++{
++	unsigned long flags;
++	struct fimc_is_fpsimd_slot *slot = NULL;
++	bool release = false;
++	int i;
++
++	if (in_interrupt()) {
++		kernel_neon_end(this_cpu_ptr(&fimc_is_fpsimd_irq_state));
++		return;
++	}
++
++	raw_spin_lock_irqsave(&fimc_is_fpsimd_lock, flags);
++	for (i = 0; i < FIMC_IS_FPSIMD_SLOTS; i++) {
++		if (fimc_is_fpsimd_slots[i].task == current) {
++			slot = &fimc_is_fpsimd_slots[i];
++			break;
++		}
++	}
++	if (!slot) {
++		raw_spin_unlock_irqrestore(&fimc_is_fpsimd_lock, flags);
++		WARN_ONCE(1, "fimc_is_fpsimd_put: unmatched call\n");
++		return;
++	}
++	if (--slot->depth == 0)
++		release = true;
++	raw_spin_unlock_irqrestore(&fimc_is_fpsimd_lock, flags);
++
++	if (release) {
++		kernel_neon_end(&slot->state);
++		raw_spin_lock_irqsave(&fimc_is_fpsimd_lock, flags);
++		slot->task = NULL;
++		raw_spin_unlock_irqrestore(&fimc_is_fpsimd_lock, flags);
++	}
++}
++EXPORT_SYMBOL_GPL(fimc_is_fpsimd_put);
+ extern struct fimc_is_lib_vra *g_lib_vra;
+ 
++int debug_rta;
++/* Bring-up switch: the RTA start_up can still be skipped for debugging. */
++int skip_rta_start;
++module_param(skip_rta_start, int, 0644);
++
+ /*
+  * Log write
+  */
+ 
+ int fimc_is_log_write_console(char *str)
+ {
+-	fimc_is_info("[@][LIB] %s", str);
++	/* The DDK start_up may call this with IRQs/locks held; do not printk. */
+ 	return 0;
+ }
+ 
+@@ -67,6 +157,11 @@
+ 
+ 	if (size > MAX_LIB_LOG_BUF)
+ 		size = MAX_LIB_LOG_BUF;
++	{
++		static atomic_t rta_log_cnt = ATOMIC_INIT(0);
++		if (atomic_inc_return(&rta_log_cnt) <= 80)
++			pr_info("RTADBG: LOG %s", lib->log_buf);
++	}
+ 
+ 	spin_lock_irqsave(&lib->slock_debug, flag);
+ 
+@@ -813,6 +908,7 @@
+ 
+ void fimc_is_assert(void)
+ {
++	pr_info("RTADBG: assert\n");
+ 	BUG_ON(1);
+ }
+ 
+@@ -821,6 +917,7 @@
+  */
+ int fimc_is_sema_init(void **sema, int sema_count)
+ {
++	pr_info("RTADBG: sema_init\n");
+ 	if (*sema == NULL) {
+ 		dbg_lib(3, "sema_init: vzalloc struct semaphore\n");
+ 		*sema = vzalloc(sizeof(struct semaphore));
+@@ -850,6 +947,7 @@
+ 
+ int fimc_is_sema_up(void *sema)
+ {
++	pr_info("RTADBG: sema_up\n");
+ 	if (sema == NULL) {
+ 		err_lib("invalid sema");
+ 		return -1;
+@@ -862,6 +960,7 @@
+ 
+ int fimc_is_sema_down(void *sema)
+ {
++	pr_info("RTADBG: sema_down\n");
+ 	if (sema == NULL) {
+ 		err_lib("invalid sema");
+ 		return -1;
+@@ -1015,13 +1114,15 @@
+ 	struct fimc_is_legacy_timer *lt = container_of(t,
+ 			struct fimc_is_legacy_timer, timer);
+ 
+-	lt->func(lt->data);
++	/* The vendor callback receives the timer handle, as in f62. */
++	lt->func((ulong)t);
+ }
+ 
+ int fimc_is_timer_create(void **timer, ulong expires,
+ 				void (*func)(ulong),
+ 				ulong data)
+ {
++	pr_info("RTADBG: timer_create\n");
+ 	struct fimc_is_legacy_timer *pTimer;
+ 
+ 	if (*timer == NULL) {
+@@ -1068,6 +1169,7 @@
+ 
+ int fimc_is_timer_reset(void *timer, ulong expires)
+ {
++	pr_info("RTADBG: timer_reset\n");
+ 	if (timer == NULL) {
+ 		err_lib("invalid timer");
+ 		return -1;
+@@ -1087,6 +1189,7 @@
+ 
+ int fimc_is_timer_enable(void *timer)
+ {
++	pr_info("RTADBG: timer_enable\n");
+ 	if (timer == NULL) {
+ 		err_lib("invalid timer");
+ 		return -1;
+@@ -1265,6 +1368,7 @@
+ 
+ static int fimc_is_register_general_interrupt(struct general_intr_handler info)
+ {
++	pr_info("RTADBG: reg_intr\n");
+ 	struct fimc_is_lib_support *lib = &gPtr_lib_support;
+ 	int ret = 0;
+ 	int pdp_ch = 0;
+@@ -1357,16 +1461,14 @@
+ static DEFINE_SPINLOCK(svc_slock_rta);
+ ulong fimc_is_svc_spin_lock_save_rta(void)
+ {
+-	ulong flags = 0;
+-
+-	spin_lock_irqsave(&svc_slock_rta, flags);
+-
+-	return flags;
++	pr_info("RTADBG: svc_spin_save_rta (noop)\n");
++	msleep(300);
++	return 0;
+ }
+ 
+ void fimc_is_svc_spin_unlock_restore_rta(ulong flags)
+ {
+-	spin_unlock_irqrestore(&svc_slock_rta, flags);
++	pr_info("RTADBG: svc_spin_unlock_rta (noop)\n");
+ }
+ 
+ int fimc_is_spin_lock_init(void **slock)
+@@ -1497,16 +1599,19 @@
+  */
+ void fimc_is_sleep(u32 msec)
+ {
++	pr_info("RTADBG: sleep\n");
+ 	msleep(msec);
+ }
+ 
+ void fimc_is_usleep(ulong usec)
+ {
++	pr_info("RTADBG: usleep\n");
+ 	usleep_range(usec, usec);
+ }
+ 
+ void fimc_is_udelay(ulong usec)
+ {
++	pr_info("RTADBG: udelay\n");
+ 	udelay(usec);
+ }
+ 
+@@ -1627,6 +1732,7 @@
+ 
+ bool fimc_is_add_task_rta(int priority, void *func, void *param)
+ {
++	pr_info("RTADBG: add_task_rta\n");
+ 	dbg_lib(3, "add_task_rta: priority(%d), func(%p), params(%p)\n",
+ 		priority, func, param);
+ 
+@@ -2071,6 +2177,11 @@
+ }
+ 
+ #ifdef USE_RTA_BINARY
++static int is_debug_level_rta(void)
++{
++	return debug_rta;
++}
++
+ void set_os_system_funcs_for_rta(os_system_func_t *funcs)
+ {
+ 	/* Index 0 => log, assert */
+@@ -2123,6 +2234,7 @@
+ 	/* Index 90 => misc */
+ 	funcs[90] = (os_system_func_t)fimc_is_get_usec;
+ 	funcs[91] = (os_system_func_t)fimc_is_get_binary_version;
++	funcs[92] = (os_system_func_t)is_debug_level_rta;
+ }
+ #endif
+ 
+@@ -2239,6 +2351,34 @@
+ 	return 0;
+ }
+ 
++/*
++ * The vendor binaries carry absolute pointers prelinked against the stock
++ * 39-bit kernel's LIB_START virtual address (0xffffff80f9fe0000).  On this
++ * kernel the library is mapped in the vmalloc area at LIB_START instead, so
++ * every absolute pointer inside the loaded image must be shifted by the same
++ * delta.  Otherwise PC-relative code accesses one alias while static pointer
++ * tables (allocator bins, vtables, ...) refer to the other alias.
++ */
++#define FIMC_IS_IMG_LINK_BASE	0xffffff80f9fe0000UL
++#define FIMC_IS_RTA_LINK_BASE	(FIMC_IS_IMG_LINK_BASE + \
++				 VRA_LIB_SIZE + DDK_LIB_SIZE + CDH_SIZE)
++
++static void fimc_is_relocate_binary(void *base, size_t size,
++				    unsigned long link_base,
++				    unsigned long link_end,
++				    unsigned long runtime_base)
++{
++	u64 delta = (u64)runtime_base - (u64)link_base;
++	size_t i;
++
++	for (i = 0; i + sizeof(u64) <= size; i += sizeof(u64)) {
++		u64 *val = (u64 *)((char *)base + i);
++
++		if (*val >= link_base && *val < link_end)
++			*val += delta;
++	}
++}
++
+ #define INDEX_VRA_BIN	0
+ #define INDEX_ISP_BIN	1
+ int fimc_is_load_ddk_bin(int loadType)
+@@ -2325,9 +2465,14 @@
+ 		info_lib("binary info[%s] - type: C/D, from: %s\n",
+ 			bin_type,
+ 			was_loaded_by(&bin) ? "built-in" : "user-provided");
++		info_lib("DDK lib size %zu (max %zu), copying\n", bin.size, bin_size);
+ 		if (bin.size <= bin_size) {
+ 			memcpy((void *)lib_addr, bin.data, bin.size);
++			fimc_is_relocate_binary((void *)lib_addr, bin.size,
++						FIMC_IS_IMG_LINK_BASE,
++						FIMC_IS_RTA_LINK_BASE, lib_addr);
+ 			__flush_dcache_area((void *)lib_addr, bin.size);
++			info_lib("DDK lib copied\n");
+ 		} else {
+ 			err_lib("DDK bin size is bigger than memory area. %zd[%zd]",
+ 				bin.size, bin_size);
+@@ -2341,11 +2486,13 @@
+ 			err_lib("fail to load verify FIMC in EL2");
+ 		}
+ #else
++		info_lib("DDK lib setting rox\n");
+ 		ret = fimc_is_memory_attribute_rox(&memory_attribute[INDEX_ISP_BIN]);
+ 		if (ret) {
+ 			err_lib("failed to change into EX memory attribute (%d)", ret);
+ 			return ret;
+ 		}
++		info_lib("DDK lib rox done\n");
+ 
+ #ifdef USE_ONE_BINARY
+ 		ret = fimc_is_memory_attribute_rox(&memory_attribute[INDEX_VRA_BIN]);
+@@ -2363,6 +2510,10 @@
+ 			memcpy((void *)lib_addr + CAMERA_BINARY_VRA_DATA_OFFSET + CDH_SIZE,
+ 				bin.data + CAMERA_BINARY_VRA_DATA_OFFSET + CDH_SIZE,
+ 				CAMERA_BINARY_VRA_DATA_SIZE);
++			fimc_is_relocate_binary((void *)lib_addr + CAMERA_BINARY_VRA_DATA_OFFSET + CDH_SIZE,
++						CAMERA_BINARY_VRA_DATA_SIZE,
++						FIMC_IS_IMG_LINK_BASE,
++						FIMC_IS_RTA_LINK_BASE, lib_addr);
+ 			__flush_dcache_area((void *)lib_addr + CAMERA_BINARY_VRA_DATA_OFFSET + CDH_SIZE,
+ 								CAMERA_BINARY_VRA_DATA_SIZE);
+ 			info_lib("binary info[%s] - type: D, from: %s\n",
+@@ -2371,6 +2522,10 @@
+ 			memcpy((void *)lib_addr + CAMERA_BINARY_DDK_DATA_OFFSET + CDH_SIZE,
+ 				bin.data + CAMERA_BINARY_DDK_DATA_OFFSET + CDH_SIZE,
+ 				(bin.size - CAMERA_BINARY_DDK_DATA_OFFSET - CDH_SIZE));
++			fimc_is_relocate_binary((void *)lib_addr + CAMERA_BINARY_DDK_DATA_OFFSET + CDH_SIZE,
++						bin.size - CAMERA_BINARY_DDK_DATA_OFFSET - CDH_SIZE,
++						FIMC_IS_IMG_LINK_BASE,
++						FIMC_IS_RTA_LINK_BASE, lib_addr);
+ 			__flush_dcache_area((void *)lib_addr + CAMERA_BINARY_DDK_DATA_OFFSET + CDH_SIZE,
+ 								bin.size - CAMERA_BINARY_DDK_DATA_OFFSET - CDH_SIZE);
+ 		} else {
+@@ -2388,6 +2543,7 @@
+ 	gPtr_lib_support.log_ptr = 0;
+ 	set_os_system_funcs(os_system_funcs);
+ 	/* call start_up function for DDK binary */
++	info_lib("calling DDK start_up %px\n", (void *)lib_isp);
+ #ifdef ENABLE_FPSIMD_FOR_USER
+ 	fpsimd_get();
+ 	((start_up_func_t)lib_isp)((void **)os_system_funcs);
+@@ -2395,6 +2551,7 @@
+ #else
+ 	((start_up_func_t)lib_isp)((void **)os_system_funcs);
+ #endif
++	info_lib("DDK start_up returned\n");
+ 	return 0;
+ 
+ fail:
+@@ -2522,6 +2679,10 @@
+ 			was_loaded_by(&bin) ? "built-in" : "user-provided");
+ 		if (bin.size <= RTA_LIB_SIZE) {
+ 			memcpy((void *)lib_rta, bin.data, bin.size);
++			fimc_is_relocate_binary((void *)lib_rta, bin.size,
++						FIMC_IS_RTA_LINK_BASE,
++						FIMC_IS_RTA_LINK_BASE + RTA_LIB_SIZE,
++						lib_rta);
+ 			__flush_dcache_area((void *)lib_rta, bin.size);
+ 		} else {
+ 			err_lib("RTA bin size is bigger than memory area. %d[%d]",
+@@ -2549,6 +2710,11 @@
+ 			memcpy((void *)lib_rta + CAMERA_BINARY_RTA_DATA_OFFSET,
+ 				bin.data + CAMERA_BINARY_RTA_DATA_OFFSET,
+ 				bin.size - CAMERA_BINARY_RTA_DATA_OFFSET);
++			fimc_is_relocate_binary((void *)lib_rta + CAMERA_BINARY_RTA_DATA_OFFSET,
++						bin.size - CAMERA_BINARY_RTA_DATA_OFFSET,
++						FIMC_IS_RTA_LINK_BASE,
++						FIMC_IS_RTA_LINK_BASE + RTA_LIB_SIZE,
++						lib_rta);
+ 			__flush_dcache_area((void *)lib_rta + CAMERA_BINARY_RTA_DATA_OFFSET,
+ 								bin.size - CAMERA_BINARY_RTA_DATA_OFFSET);
+ 		} else {
+@@ -2565,13 +2731,20 @@
+ 
+ 	set_os_system_funcs_for_rta(os_system_funcs);
+ 	/* call start_up function for RTA binary */
++	if (skip_rta_start) {
++		info_lib("RTA start_up skipped for bring-up\n");
++	} else {
++		info_lib("calling RTA start_up %px\n", (void *)lib_rta);
++		msleep(500);
+ #ifdef ENABLE_FPSIMD_FOR_USER
+-	fpsimd_get();
+-	((rta_start_up_func_t)lib_rta)(NULL, (void **)os_system_funcs);
+-	fpsimd_put();
++		fpsimd_get();
++		((rta_start_up_func_t)lib_rta)(NULL, (void **)os_system_funcs);
++		fpsimd_put();
+ #else
+-	((rta_start_up_func_t)lib_rta)(NULL, (void **)os_system_funcs);
++		((rta_start_up_func_t)lib_rta)(NULL, (void **)os_system_funcs);
+ #endif
++		info_lib("RTA start_up returned\n");
++	}
+ #endif
+ 
+ 	return ret;
+@@ -2605,6 +2778,30 @@
+ 	}
+ 
+ 	fimc_is_load_ctrl_lock();
++
++	/*
++	 * The DDK start_up may call the library's DMA alloc/free callbacks;
++	 * initialise the memory blocks before it runs.
++	 */
++#if defined(SECURE_CAMERA_FACE)
++	if (core && core->scenario == FIMC_IS_SCENARIO_SECURE) {
++		mblk_init(&lib->mb_dma_taaisp, lib->minfo->pb_taaisp_s,
++				MT_TYPE_MB_DMA_TAAISP, "DMA_TAAISP_S");
++		mblk_init(&lib->mb_dma_medrc, lib->minfo->pb_medrc_s,
++				MT_TYPE_MB_DMA_MEDRC, "DMA_MEDRC_S");
++	} else
++#endif
++	{
++		mblk_init(&lib->mb_dma_taaisp, lib->minfo->pb_taaisp,
++				MT_TYPE_MB_DMA_TAAISP, "DMA_TAAISP");
++		mblk_init(&lib->mb_dma_medrc, lib->minfo->pb_medrc,
++				MT_TYPE_MB_DMA_MEDRC, "DMA_MEDRC");
++	}
++	mblk_init(&lib->mb_dma_tnr, lib->minfo->pb_tnr, MT_TYPE_MB_DMA_TNR, "DMA_TNR");
++	mblk_init(&lib->mb_vra, lib->minfo->pb_vra, MT_TYPE_MB_VRA, "VRA");
++	spin_lock_init(&lib->slock_nmb);
++	INIT_LIST_HEAD(&lib->list_of_nmb);
++
+ #ifdef USE_TZ_CONTROLLED_MEM_ATTRIBUTE
+ 	if (gPtr_lib_support.binary_code_load_flg & BINARY_LOAD_DDK_DONE) {
+ 		ret = fimc_is_load_ddk_bin(BINARY_LOAD_DATA);
+@@ -2666,27 +2863,6 @@
+ 
+ 	lib->binary_load_flg = true;
+ 
+-#if defined(SECURE_CAMERA_FACE)
+-	if (core && core->scenario == FIMC_IS_SCENARIO_SECURE) {
+-		mblk_init(&lib->mb_dma_taaisp, lib->minfo->pb_taaisp_s,
+-				MT_TYPE_MB_DMA_TAAISP, "DMA_TAAISP_S");
+-		mblk_init(&lib->mb_dma_medrc, lib->minfo->pb_medrc_s,
+-				MT_TYPE_MB_DMA_MEDRC, "DMA_MEDRC_S");
+-	} else
+-#endif
+-	{
+-		mblk_init(&lib->mb_dma_taaisp, lib->minfo->pb_taaisp,
+-				MT_TYPE_MB_DMA_TAAISP, "DMA_TAAISP");
+-		mblk_init(&lib->mb_dma_medrc, lib->minfo->pb_medrc,
+-				MT_TYPE_MB_DMA_MEDRC, "DMA_MEDRC");
+-	}
+-
+-	mblk_init(&lib->mb_dma_tnr, lib->minfo->pb_tnr, MT_TYPE_MB_DMA_TNR, "DMA_TNR");
+-	mblk_init(&lib->mb_vra, lib->minfo->pb_vra, MT_TYPE_MB_VRA, "VRA");
+-
+-	spin_lock_init(&lib->slock_nmb);
+-	INIT_LIST_HEAD(&lib->list_of_nmb);
+-
+ 	info_lib("binary load done\n");
+ 
+ 	return 0;
+--- a/drivers/media/platform/exynos/fimc-is2/ischain/fimc-is-v7_0_0/fimc-is-hw-chain.c
++++ b/drivers/media/platform/exynos/fimc-is2/ischain/fimc-is-v7_0_0/fimc-is-hw-chain.c
+@@ -162,12 +162,18 @@
+ 
+ void fimc_is_enter_lib_isr(void)
+ {
+-	kernel_neon_begin(NULL);
++	/*
++	 * The DDK IRQ handlers use NEON.  Mainline kernel_neon_begin() cannot
++	 * be called from hard IRQ context, so the HW IP IRQs are requested as
++	 * threaded IRQs and the handler runs in process context with the
++	 * shared state buffer.
++	 */
++	fpsimd_get();
+ }
+ 
+ void fimc_is_exit_lib_isr(void)
+ {
+-	kernel_neon_end(NULL);
++	fpsimd_put();
+ }
+ 
+ void fimc_is_hw_group_init(struct fimc_is_group *group)
+@@ -376,14 +382,22 @@
+ 	int ret = 0;
+ 	void __iomem *sysreg_isppre_base = ioremap_nocache(SYSREG_ISPPRE_BASE_ADDR, 0x4F0);
+ 
+-	csi = (struct fimc_is_device_csi *)v4l2_get_subdevdata(sensor->subdev_csi);
+-	if (!csi) {
+-		merr("failed to get CSI", sensor);
+-		ret = -ENODEV;
+-		goto err_get_csi;
++	if (sensor->mainline_csi) {
++		if (!sensor->pdata) {
++			merr("sensor pdata is NULL", sensor);
++			ret = -ENODEV;
++			goto err_get_csi;
++		}
++		csi_ch = sensor->pdata->csi_ch;
++	} else {
++		csi = (struct fimc_is_device_csi *)v4l2_get_subdevdata(sensor->subdev_csi);
++		if (!csi) {
++			merr("failed to get CSI", sensor);
++			ret = -ENODEV;
++			goto err_get_csi;
++		}
++		csi_ch = csi->instance;
+ 	}
+-
+-	csi_ch = csi->instance;
+ 	if (csi_ch >= CSI_ID_MAX) {
+ 		merr("invalid CSI channel(%d)", sensor, csi_ch);
+ 		ret = -ERANGE;
+@@ -455,14 +469,22 @@
+ 	u32 csi_ch, pdp_ch, bit_pos;
+ 	enum sysreg_isppre_reg_field field_id;
+ 
+-	csi = (struct fimc_is_device_csi *) v4l2_get_subdevdata(sensor->subdev_csi);
+-	if (!csi) {
+-		merr("failed to get CSI", sensor);
+-		ret = -ENODEV;
+-		goto exit;
++	if (sensor->mainline_csi) {
++		if (!sensor->pdata) {
++			merr("sensor pdata is NULL", sensor);
++			ret = -ENODEV;
++			goto exit;
++		}
++		csi_ch = sensor->pdata->csi_ch;
++	} else {
++		csi = (struct fimc_is_device_csi *) v4l2_get_subdevdata(sensor->subdev_csi);
++		if (!csi) {
++			merr("failed to get CSI", sensor);
++			ret = -ENODEV;
++			goto exit;
++		}
++		csi_ch = csi->instance;
+ 	}
+-
+-	csi_ch = csi->instance;
+ 	if (csi_ch >= CSI_ID_MAX) {
+ 		merr("invalid CSI channel(%d)", sensor, csi_ch);
+ 		ret = -ERANGE;
+@@ -869,6 +891,10 @@
+ 		fimc_is_hw_set_reg(isphq_regs, &sysreg_isphq_regs[SYSREG_R_ISPHQ_USER_CON], isphq_val);
+ 	}
+ 
++	minfo("SYSREG OTF: ISPPRE_USER b=%#x v=%#x ISPLP_U2 b=%#x v=%#x ISPHQ_U b=%#x v=%#x\n",
++		device, isppre_backup, isppre_val, isplp_backup, isplp_val,
++		isphq_backup, isphq_val);
++
+ 	iounmap(isppre_regs);
+ 	iounmap(isplp_regs);
+ 	iounmap(isphq_regs);
+@@ -1650,8 +1676,13 @@
+ 
+ 	name_len = sizeof(itf_hwip->irq_name[isr_num]);
+ 	snprintf(itf_hwip->irq_name[isr_num], name_len, "fimc%s-%d", name, isr_num);
+-	ret = request_irq(itf_hwip->irq[isr_num], func,
+-		FIMC_IS_HW_IRQ_FLAG,
++	/*
++	 * Run DDK interrupt handlers in a threaded IRQ: they use kernel NEON
++	 * (via fimc_is_enter_lib_isr()), which mainline forbids in hardirq
++	 * context.  IRQF_ONESHOT keeps the line masked until the thread runs.
++	 */
++	ret = request_threaded_irq(itf_hwip->irq[isr_num], NULL, func,
++		FIMC_IS_HW_IRQ_FLAG | IRQF_ONESHOT,
+ 		itf_hwip->irq_name[isr_num],
+ 		itf_hwip);
+ 	if (ret) {
+--- a/drivers/media/platform/exynos/fimc-is2/ischain/fimc-is-v7_0_0/fimc-is-subdev-isp.c
++++ b/drivers/media/platform/exynos/fimc-is2/ischain/fimc-is-v7_0_0/fimc-is-subdev-isp.c
+@@ -105,6 +105,8 @@
+ 	otf_input->width = width;
+ 	otf_input->height = height;
+ 	otf_input->format = OTF_INPUT_FORMAT_BAYER;
++	otf_input->bitwidth = OTF_INPUT_BIT_WIDTH_12BIT;
++	otf_input->order = OTF_INPUT_ORDER_BAYER_GR_BG;
+ 	otf_input->bayer_crop_offset_x = 0;
+ 	otf_input->bayer_crop_offset_y = 0;
+ 	otf_input->bayer_crop_width = width;
+--- a/drivers/media/platform/exynos/fimc-is2/ischain/fimc-is-v7_0_0/setup-fimc-is.c
++++ b/drivers/media/platform/exynos/fimc-is2/ischain/fimc-is-v7_0_0/setup-fimc-is.c
+@@ -446,7 +446,7 @@
+ 		if (IS_ERR_OR_NULL(clk)) {
+ 			pr_err("[@][ERR] %s: could not lookup clock : %s\n",
+ 				__func__, fimc_is_clk_list[i].name);
+-			return -EINVAL;
++			continue;
+ 		}
+ 
+ 		fimc_is_clk_list[i].clk = clk;
+--- a/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/cis/fimc-is-cis-3j1.c
++++ b/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/cis/fimc-is-cis-3j1.c
+@@ -537,7 +537,11 @@
+ 	sensor_3j1_cis_set_paf_stat_enable(mode, cis->cis_data);
+ 
+ 	I2C_MUTEX_LOCK(cis->i2c_lock);
++	pr_info("FIMCISDBG: 3j1 mode=%u regs=%px size=%u max=%u\n", mode,
++		sensor_3j1_setfiles[mode], sensor_3j1_setfile_sizes[mode],
++		sensor_3j1_max_setfile_num);
+ 	ret = sensor_cis_set_registers(subdev, sensor_3j1_setfiles[mode], sensor_3j1_setfile_sizes[mode]);
++	pr_info("FIMCISDBG: 3j1 set_registers ret=%d\n", ret);
+ 	if (ret < 0) {
+ 		err("sensor_3j1_set_registers fail!!");
+ 		goto p_err;
+@@ -1991,8 +1995,7 @@
+ 	.cis_set_initial_exposure = sensor_cis_set_initial_exposure,
+ };
+ 
+-static int cis_3j1_probe(struct i2c_client *client,
+-	const struct i2c_device_id *id)
++static int cis_3j1_probe(struct i2c_client *client)
+ {
+ 	int ret = 0;
+ 	struct fimc_is_core *core = NULL;
+--- a/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/fimc-is-interface-sensor.c
++++ b/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/fimc-is-interface-sensor.c
+@@ -746,6 +746,8 @@
+ }
+ 
+ 
++extern u32 exynos_csis_get_fcount(void);
++
+ u32 get_vsync_count(struct fimc_is_sensor_interface *itf)
+ {
+ 	struct fimc_is_device_csi *csi;
+@@ -753,7 +755,8 @@
+ 	FIMC_BUG(!itf);
+ 
+ 	csi = get_subdev_csi(itf);
+-	FIMC_BUG(!csi);
++	if (!csi)
++		return exynos_csis_get_fcount();
+ 
+ 	return atomic_read(&csi->fcount);
+ }
+@@ -765,7 +768,8 @@
+ 	FIMC_BUG(!itf);
+ 
+ 	csi = get_subdev_csi(itf);
+-	FIMC_BUG(!csi);
++	if (!csi)
++		return exynos_csis_get_fcount();
+ 
+ 	return atomic_read(&csi->vblank_count);
+ }
+@@ -777,7 +781,8 @@
+ 	FIMC_BUG_FALSE(!itf);
+ 
+ 	csi = get_subdev_csi(itf);
+-	FIMC_BUG_FALSE(!csi);
++	if (!csi)
++		return false;
+ 
+ 	return atomic_read(&csi->vvalid) <= 0 ? false : true;
+ }
+--- a/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/modules/fimc-is-device-module-3j1.c
++++ b/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/modules/fimc-is-device-module-3j1.c
+@@ -178,8 +178,6 @@
+ 
+ static const struct v4l2_subdev_core_ops core_ops = {
+ 	.init = sensor_module_init,
+-	.g_ext_ctrls = sensor_module_g_ext_ctrls,
+-	.s_ext_ctrls = sensor_module_s_ext_ctrls,
+ 	.ioctl = sensor_module_ioctl,
+ 	.log_status = sensor_module_log_status,
+ };
+@@ -225,8 +223,8 @@
+ 		gpio_request_one(gpio_reset, GPIOF_OUT_INIT_LOW, "CAM_GPIO_OUTPUT_LOW");
+ 		gpio_free(gpio_reset);
+ 	} else {
+-		dev_err(dev, "%s: failed to get PIN_RESET\n", __func__);
+-		return -EINVAL;
++		dev_err(dev, "%s: failed to get PIN_RESET (%d)\n", __func__, gpio_reset);
++		return gpio_reset;
+ 	}
+ 
+ 	gpio_mclk = of_get_named_gpio(dnode, "gpio_mclk", 0);
+@@ -234,8 +232,8 @@
+ 		gpio_request_one(gpio_mclk, GPIOF_OUT_INIT_LOW, "CAM_MCLK_OUTPUT_LOW");
+ 		gpio_free(gpio_mclk);
+ 	} else {
+-		dev_err(dev, "%s: failed to get mclk\n", __func__);
+-		return -EINVAL;
++		dev_err(dev, "%s: failed to get mclk (%d)\n", __func__, gpio_mclk);
++		return gpio_mclk;
+ 	}
+ 
+ 	gpio_subcam_sel = of_get_named_gpio(dnode, "gpio_subcam_sel", 0);
+@@ -332,7 +330,7 @@
+ 	return 0;
+ }
+ 
+-static int __init sensor_module_3j1_probe(struct platform_device *pdev)
++static int sensor_module_3j1_probe(struct platform_device *pdev)
+ {
+ 	int ret = 0;
+ 	struct fimc_is_core *core;
+@@ -355,7 +353,11 @@
+ 
+ 	dev = &pdev->dev;
+ 
+-	fimc_is_module_parse_dt(dev, sensor_module_3j1_power_setpin);
++	ret = fimc_is_module_parse_dt(dev, sensor_module_3j1_power_setpin);
++	if (ret) {
++		probe_err("module parse dt is fail(%d)", ret);
++		return ret;
++	}
+ 
+ 	pdata = dev_get_platdata(dev);
+ 	device = &core->sensor[pdata->id];
+@@ -532,6 +534,7 @@
+ MODULE_DEVICE_TABLE(of, exynos_fimc_is_sensor_module_3j1_match);
+ 
+ static struct platform_driver sensor_module_3j1_driver = {
++	.probe = sensor_module_3j1_probe,
+ 	.driver = {
+ 		.name   = "FIMC-IS-SENSOR-MODULE-3J1",
+ 		.owner  = THIS_MODULE,
+@@ -543,8 +546,7 @@
+ {
+ 	int ret;
+ 
+-	ret = platform_driver_probe(&sensor_module_3j1_driver,
+-				sensor_module_3j1_probe);
++	ret = platform_driver_register(&sensor_module_3j1_driver);
+ 	if (ret)
+ 		err("failed to probe %s driver: %d\n",
+ 			sensor_module_3j1_driver.driver.name, ret);
+--- a/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/modules/fimc-is-device-module-base.c
++++ b/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/modules/fimc-is-device-module-base.c
+@@ -96,6 +96,9 @@
+ 	subdev = sensor_peri->subdev_pafstat;
+ #endif
+ 	if (subdev) {
++		memset(&fmt, 0, sizeof(fmt));
++		fmt.which = V4L2_SUBDEV_FORMAT_ACTIVE;
++		fmt.pad = 0;
+ 		fmt.format.width = cfg->width;
+ 		fmt.format.height = cfg->height;
+ 
+@@ -1094,6 +1097,8 @@
+ 		goto p_err;
+ 	}
+ 	cis = (struct fimc_is_cis *)v4l2_get_subdevdata(sd);
++	pr_info("FIMCISDBG: module_s_format sd=%px cis=%px data=%px\n",
++		sd, cis, cis ? cis->cis_data : NULL);
+ 	FIMC_BUG(!cis);
+ 	FIMC_BUG(!cis->cis_data);
+ 
+--- a/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/pdp/fimc-is-pdp.c
++++ b/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/pdp/fimc-is-pdp.c
+@@ -35,10 +35,13 @@
+ 	pdp = (struct fimc_is_pdp *)data;
+ 
+ 	state = pdp_hw_g_irq_state(pdp->base, true) & ~pdp_hw_g_irq_mask(pdp->base);
+-	dbg_pdp(1, "IRQ: 0x%x\n", pdp, state);
++	pr_info("PDPIRQ: id=%d state=%#x mask=%#x\n", pdp->id, state,
++		pdp_hw_g_irq_mask(pdp->base));
++	if (!state)
++		return IRQ_NONE;
+ 
+ 	if (!pdp_hw_is_occured(state, PE_PAF_STAT0))
+-		return IRQ_NONE;
++		return IRQ_HANDLED;
+ 
+ 	if (debug_pdp >= 2) {
+ 		module = (struct fimc_is_module_enum *)v4l2_get_subdev_hostdata(pdp->subdev);
+@@ -95,7 +98,15 @@
+ 	}
+ 
+ 	sensor = (struct fimc_is_device_sensor *)v4l2_get_subdev_hostdata(subdev_module);
++	if (!sensor || !sensor->subdev_csi || !sensor->cfg) {
++		pr_warn("PDP tasklet: sensor/csi/cfg not ready\n");
++		return;
++	}
+ 	csi = (struct fimc_is_device_csi *)v4l2_get_subdevdata(sensor->subdev_csi);
++	if (!csi) {
++		pr_warn("PDP tasklet: vendor CSI data unavailable\n");
++		return;
++	}
+ 
+ 	for (ch = CSI_VIRTUAL_CH_1; ch < CSI_VIRTUAL_CH_MAX; ch++) {
+ 		if (sensor->cfg->output[ch].type == VC_PRIVATE) {
+@@ -369,6 +380,16 @@
+ 
+ 	pdp = &pdp_devices[pdp_ch];
+ 
++	/*
++	 * The PDP platform device is not instantiated on the mainline DT yet.
++	 * Skip PDAF stats registration instead of dereferencing a NULL subdev;
++	 * the sensor still streams normally without PDP.
++	 */
++	if (!pdp->subdev) {
++		info("[PDP:%d] is not probed, skip registration", pdp_ch);
++		return 0;
++	}
++
+ 	sensor_peri->pdp = pdp;
+ 	sensor_peri->subdev_pdp = pdp->subdev;
+ 	v4l2_set_subdev_hostdata(pdp->subdev, module);
+--- a/drivers/media/platform/exynos/fimc-is2/vendor/mcd/fimc-is-vender.c
++++ b/drivers/media/platform/exynos/fimc-is2/vendor/mcd/fimc-is-vender.c
+@@ -424,6 +424,18 @@
+ 	return 0;
+ }
+ 
++#else /* !USE_CAMERA_MIPI_CLOCK_VARIATION */
++
++int fimc_is_vendor_select_mipi_by_rf_channel(const struct cam_mipi_channel *channel_list, const int size)
++{
++	return 0;
++}
++
++int fimc_is_vendor_verify_mipi_channel(const struct cam_mipi_channel *channel_list, const int size)
++{
++	return 0;
++}
++
+ #endif
+ 
+ void fimc_is_vendor_csi_stream_on(struct fimc_is_device_csi *csi)
+--- a/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/exynos-fimc-compat.h
++++ b/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/exynos-fimc-compat.h
+@@ -20,8 +20,17 @@
+ #define __dma_map_area(addr, size, dir) do { } while (0)
+ #define __dma_unmap_area(addr, size, dir) do { } while (0)
+ #define fpsimd_set_task_using(...) do { } while (0)
+-#define fpsimd_get() kernel_neon_begin(NULL)
+-#define fpsimd_put() kernel_neon_end(NULL)
++/*
++ * 7.2's kernel_neon_begin() requires a per-task caller buffer (preemptible
++ * task context) and is non-reentrant (nested calls trip BUG_ON at fpsimd.c).
++ * DDK ISRs run in threaded IRQ context inside fpsimd_get() and invoke
++ * callbacks (e.g. fimc_is_lib_camera_callback -> fimc_is_lib_isp_shot) that
++ * call fpsimd_get() again, so track per-task state + nesting depth.
++ */
++void fimc_is_fpsimd_get(void);
++void fimc_is_fpsimd_put(void);
++#define fpsimd_get() fimc_is_fpsimd_get()
++#define fpsimd_put() fimc_is_fpsimd_put()
+ 
+ static inline int pm_qos_request_active(void *req) { return 0; }
+ 
+--- a/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/ion_exynos.h
++++ b/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/ion_exynos.h
+@@ -34,8 +34,16 @@
+ static inline struct dma_buf *ion_alloc_dmabuf(const char *heap_name,
+ 					       size_t len, unsigned int flags)
+ {
+-	/* 7.2: the vendor ION heaps are gone; use the system dma-buf heap. */
+-	return dma_heap_alloc_buf_by_name("system", len, 0);
++	/*
++	 * 7.2: without an attached SYSMMU, FIMC-IS HW DMA engines program
++	 * sg_dma_address(sgt->sgl) linearly; allocate physically contiguous
++	 * CMA memory so internal 3AA/ISP/TNR/ME buffers never trample kernel RAM.
++	 */
++	struct dma_buf *db = dma_heap_alloc_buf_by_name("linux,cma", len, 0);
++
++	if (IS_ERR(db))
++		db = dma_heap_alloc_buf_by_name("system", len, 0);
++	return db;
+ }
+ 
+ static inline bool ion_cached_dmabuf(struct dma_buf *dmabuf)
+--- a/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/of_gpio.h
++++ b/drivers/media/platform/exynos/fimc-is2/vendor-include/linux/of_gpio.h
+@@ -1,12 +1,15 @@
+-/* 7.2 compat: linux/of_gpio.h was removed.  Sensor pin lookup is stubbed;
+- * the FIMC-IS ISP path does not use these pins directly. */
++/* 7.2 compat: linux/of_gpio.h was removed.  The vendor sensor modules
++ * still use the legacy of_get_named_gpio() number API, so translate it
++ * through the mainline descriptor API. */
+ #ifndef __COMPAT_OF_GPIO_H
+ #define __COMPAT_OF_GPIO_H
+ #include <linux/of.h>
++#include <linux/property.h>
+ #include <linux/gpio/consumer.h>
++
+ static inline int of_get_named_gpio(struct device_node *np,
+ 				    const char *propname, int index)
+ {
+-	return -ENODEV;
++	return of_get_named_gpio_number(np, propname, index);
+ }
+ #endif

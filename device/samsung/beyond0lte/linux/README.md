@@ -411,9 +411,64 @@ i2c-5 0x10 r16 0x0002 2 -> a1 01  (ID 0xA101, the vendor rev_reg)
 
 The receiver path is now verified end to end up to the VCDMA; storing RAW10
 frames additionally needs the camera SMMU/ACPM port described above.  The
-FIMC-IS/ISP stack is still absent, but it is not needed for the RAW stream
-once the DMA can write.  The `gkiw-gpio` helper can sample a pad (for
-example `gkiw-gpio 10 0 1` for `gpp6-0/1`) without changing its pinmux.
+`gkiw-gpio` helper can sample a pad (for example `gkiw-gpio 10 0 1` for
+`gpp6-0/1`) without changing its pinmux.
+
+### Full hardware ISP pipeline (FIMC-IS2: CSIS2 -> PDP0 -> 3AA0 -> ISP0, 2026-12-17)
+
+The full Exynos9820 FIMC-IS2 hardware ISP pipeline is now live on mainline
+Linux 7.2 for the S5K3J1 front camera, capturing **full-color 10 MP
+(`3648x2736`) YUYV frames at 30 FPS** (`~13 ms/frame` in `ISP0`) as well as
+12-bit packed Bayer RAW frames from `30P`.
+
+The required patches live in this directory:
+
+- `fimc-is-mainline-build.patch`: wires `VIDEO_EXYNOS_CSIS` (`exynos-csis.o`)
+  and `fimc-is2` into `drivers/media/platform/exynos/`, exports
+  `dma_heap_alloc_buf_by_name()`, and adds PMU RMW + EL3 D-TZPC unlock
+  (`SMC_CMD_PREPARE_PD_ONOFF = 0x82000410`) in `exynos-pm-domains.c`.
+- `fimc-is-mainline-port.patch` + `fimc-is-isp-bringup.patch`: ports vendor
+  `fimc-is2` to Linux 7.2 and fixes runtime bring-up:
+  - **CMU clocks:** after `fimc_is_pd_tz_restore()` unlocks `ISPPRE`/`ISPLP`/`ISPHQ`,
+    clear `CMU_CMU` dividers (`0x1a240000 + 0x1884/0x187c/0x1878`) to `0x0`
+    (400 MHz) and switch the `ISPPRE`/`ISPLP`/`ISPHQ` user muxes (`+0x100 |= BIT(4)`).
+  - **CSIS2 OTF & VSYNC:** `global/drivers/media/platform/exynos-csis/exynos-csis.c`
+    programs multi-VC (`CSI_MODE_VC_ONLY`: VC0 RAW10 image + VC1 PDAF), clears
+    `CSIS_ISP_CFG_POTF_ONLY` (`BIT(11)`) in OTF mode (matching vendor
+    `csi_hw_s_config()` for RAW10; `POTF_ONLY=1` blocks OTF delivery to PDP/3AA),
+    unmasks `CSIS_INT_FS_CH0` (`BIT(24)`), and calls into
+    `fimc_is_mainline_csi_vsync_cb()` to advance `device->fcount` and wake
+    `group_sensor->smp_trigger`.
+  - **Reentrant kernel FPSIMD:** `fimc_is_fpsimd_get()`/`fimc_is_fpsimd_put()`
+    maintain per-task `user_fpsimd_state` + nesting depth so threaded HW IRQ
+    handlers (`irq/108-fimc3aa`) can invoke DDK callbacks (`fimc_is_lib_isp_shot`)
+    without tripping `BUG_ON` in `arch/arm64/kernel/fpsimd.c`.
+  - **Native M2M 3AA -> ISP topology:** Exynos9820 stock HAL
+    (`ExynosCameraParameters::m_get3aaIspOtf() == 0`) and `fimc_is_lib.bin`
+    (`ConfigureISPInput`) require `3AA0 -> 30P (DMA) -> I0S (M2M) -> ISP0 -> I0C`
+    rather than 3AA-ISP OTF (in OTF mode `ConfigureISPInput` leaves `statRoi`
+    zero, tripping `ASSERT(cellResolution_.height > 0)` in
+    `ISP_ThumbnailStatisticsProcessor::SetGeometry` once `3AA0` sets its 64x64 grid).
+  - **Contiguous CMA DMA:** `CONFIG_DMABUF_HEAPS_CMA=y` with `linux,cma` sized
+    to 384 MiB (`0x98200000`, `0x18000000`), and `ion_alloc_dmabuf()` using
+    `"linux,cma"` so internal 3AA/ISP/TNR/ME and userspace capture buffers are
+    physically contiguous without an attached SYSMMU.
+
+Userspace capture demo: `device/samsung/beyond0lte/linux/cam-demo/cam_demo.c`
+(build with `./build.sh`).  Boot with `reserve-fimc= exynos_csis.otf=1
+firmware_class.path=/vendor/firmware`, mount `/dev/sda26` on `/vendor` so
+`fimc_is_lib.bin`, `fimc_is_rta.bin`, and `setfile_3j1.bin` load, then run:
+
+```sh
+/tmp/cam_demo 4 yuyv
+```
+
+This streams `SS1 -> 30P -> I0S -> I0C` at 30 FPS with manual CCM + WB gains
+(`COLORCORRECTION_MODE_TRANSFORM_MATRIX`, `AA_AWBMODE_OFF`) and writes
+`/tmp/frame.raw12` (`14,971,392` B) and `/tmp/frame.yuyv` (`19,961,856` B).
+Remaining work: auto-AWB/RTA calibration convergence (currently `AA_AWBMODE_WB_AUTO`
+yields `awb_gains=0` / neutral chroma `U=V=128`) and clean second-run teardown
+without rebooting.
 
 ## Panel/DSI (S6E3FA7, bring-up in progress)
 

@@ -1,3 +1,34 @@
+diff --git a/drivers/dma-buf/dma-heap.c b/drivers/dma-buf/dma-heap.c
+index a76bf3f8b..7114a2490 100644
+--- a/drivers/dma-buf/dma-heap.c
++++ b/drivers/dma-buf/dma-heap.c
+@@ -228,6 +228,26 @@ EXPORT_SYMBOL_NS_GPL(dma_heap_get_name, "DMA_BUF_HEAP");
+  * dma_heap_add - adds a heap to dmabuf heaps
+  * @exp_info: information needed to register this heap
+  */
++struct dma_buf *dma_heap_alloc_buf_by_name(const char *name, size_t len,
++					   u64 heap_flags)
++{
++	struct dma_heap *heap;
++
++	mutex_lock(&heap_list_lock);
++	list_for_each_entry(heap, &heap_list, list) {
++		if (!strcmp(heap->name, name)) {
++			mutex_unlock(&heap_list_lock);
++			return heap->ops->allocate(heap, PAGE_ALIGN(len),
++						   O_RDWR | O_CLOEXEC,
++						   heap_flags);
++		}
++	}
++	mutex_unlock(&heap_list_lock);
++
++	return ERR_PTR(-ENODEV);
++}
++EXPORT_SYMBOL_NS_GPL(dma_heap_alloc_buf_by_name, "DMA_BUF_HEAP");
++
+ struct dma_heap *dma_heap_add(const struct dma_heap_export_info *exp_info)
+ {
+ 	struct dma_heap *heap, *h, *err_ret;
 diff --git a/drivers/media/platform/Kconfig b/drivers/media/platform/Kconfig
 index 0b33e927b..f39e762c4 100644
 --- a/drivers/media/platform/Kconfig
@@ -23,10 +54,10 @@ index 16c185752..c69c6495f 100644
  # Please keep it alphabetically sorted by Kconfig name
 diff --git a/drivers/media/platform/exynos/Kconfig b/drivers/media/platform/exynos/Kconfig
 new file mode 100644
-index 000000000..e1d0d5810
+index 000000000..72939188a
 --- /dev/null
 +++ b/drivers/media/platform/exynos/Kconfig
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,31 @@
 +# Exynos multimedia (mainline port of the vendor FIMC-IS2 stack)
 +config VIDEO_EXYNOS
 +	bool "Exynos Multimedia Devices"
@@ -34,6 +65,16 @@ index 000000000..e1d0d5810
 +	default n
 +	help
 +	  Exynos multimedia device drivers, including the FIMC-IS2 camera stack.
++
++config VIDEO_EXYNOS_CSIS
++	bool "Exynos CSIS MIPI CSI-2 receiver"
++	depends on VIDEO_EXYNOS
++	select MEDIA_CONTROLLER
++	select VIDEO_V4L2_SUBDEV_API
++	default y
++	help
++	  The Exynos9820 CSIS receiver, used as the OTF source for the
++	  FIMC-IS 3AA/ISP path.
 +
 +if VIDEO_EXYNOS
 +source "drivers/media/platform/exynos/fimc-is2/Kconfig"
@@ -50,8 +91,133 @@ index 000000000..e1d0d5810
 +	default y
 diff --git a/drivers/media/platform/exynos/Makefile b/drivers/media/platform/exynos/Makefile
 new file mode 100644
-index 000000000..489562543
+index 000000000..be47e760e
 --- /dev/null
 +++ b/drivers/media/platform/exynos/Makefile
-@@ -0,0 +1 @@
+@@ -0,0 +1,2 @@
++obj-$(CONFIG_VIDEO_EXYNOS_CSIS) += exynos-csis.o
 +obj-$(CONFIG_VIDEO_EXYNOS_FIMC_IS2) += fimc-is2/
+diff --git a/drivers/pmdomain/samsung/exynos-pm-domains.c b/drivers/pmdomain/samsung/exynos-pm-domains.c
+index 5d6da607d..7243ff03c 100644
+--- a/drivers/pmdomain/samsung/exynos-pm-domains.c
++++ b/drivers/pmdomain/samsung/exynos-pm-domains.c
+@@ -9,6 +9,7 @@
+ // conjunction with runtime-pm. Support for both device-tree and non-device-tree
+ // based power domain support is included.
+ 
++#include <linux/arm-smccc.h>
+ #include <linux/io.h>
+ #include <linux/err.h>
+ #include <linux/platform_device.h>
+@@ -31,20 +32,56 @@ struct exynos_pm_domain {
+ 	void __iomem *base;
+ 	struct generic_pm_domain pd;
+ 	u32 local_pwr_cfg;
++	/* Vendor "need_smc": the D-TZPC address to unlock through EL3 */
++	u32 need_smc;
+ };
+ 
++/*
++ * The CMU and Q-Channel pages of some domains sit behind a dynamic TZPC
++ * that the bootloader leaves locked.  The vendor's PMUCAL unlocks it
++ * through the EL3 monitor before the domain's registers are touched:
++ * SMC_CMD_PREAPRE_PD_ONOFF with (EXYNOS_WAKEUP_PD_DOWN, D-TZPC address,
++ * RUNTIME_PM_TZPC_GROUP).  Without it the first register access stalls
++ * the bus.
++ */
++#define SMC_CMD_PREPARE_PD_ONOFF	0x82000410
++#define EXYNOS_WAKEUP_PD_DOWN		1
++#define RUNTIME_PM_TZPC_GROUP		2
++
++static void exynos_pd_unlock_dtzpc(u32 addr)
++{
++	struct arm_smccc_res res;
++
++	pr_info("exynos-pd: dtzpc smc %#x start\n", addr);
++	arm_smccc_smc(SMC_CMD_PREPARE_PD_ONOFF, EXYNOS_WAKEUP_PD_DOWN,
++		      addr, RUNTIME_PM_TZPC_GROUP, 0, 0, 0, 0, &res);
++	pr_info("exynos-pd: dtzpc smc %#x done %#lx\n", addr,
++		(unsigned long)res.a0);
++}
++
+ static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
+ {
+ 	struct exynos_pm_domain *pd;
+ 	void __iomem *base;
+-	u32 timeout, pwr;
++	u32 timeout, pwr, cfg;
+ 	char *op;
+ 
+ 	pd = container_of(domain, struct exynos_pm_domain, pd);
+ 	base = pd->base;
+ 
++	/*
++	 * Only touch the LOCAL_PWR_CFG bit.  The vendor PMUCAL writes this
++	 * register with a mask (pmucal_rae_write() does read-modify-write),
++	 * and on Exynos9820 the other bits carry the CMU/retention settings
++	 * the bootloader left.  Writing the whole word clears them and makes
++	 * the CMU Q-Channel page stall on the next access.
++	 */
++	pr_info("exynos-pd: %s power %s start\n", domain->name,
++		power_on ? "on" : "off");
++	cfg = readl_relaxed(base);
+ 	pwr = power_on ? pd->local_pwr_cfg : 0;
+-	writel_relaxed(pwr, base);
++	cfg = (cfg & ~pd->local_pwr_cfg) | pwr;
++	writel_relaxed(cfg, base);
+ 
+ 	/* Wait max 1ms */
+ 	timeout = 10;
+@@ -60,6 +97,16 @@ static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
+ 		usleep_range(80, 100);
+ 	}
+ 
++	pr_info("exynos-pd: %s power %s status ok\n", domain->name,
++		power_on ? "on" : "off");
++	/*
++	 * The vendor powers the domain from the PMU first and only then asks
++	 * the monitor to restore the D-TZPC (pmucal_rae / flexpmu).  Do the
++	 * same after a power-on; the next power-on reopens it.
++	 */
++	if (power_on && pd->need_smc)
++		exynos_pd_unlock_dtzpc(pd->need_smc);
++
+ 	return 0;
+ }
+ 
+@@ -134,6 +181,7 @@ static int exynos_pd_probe(struct platform_device *pdev)
+ 	pd->pd.power_off = exynos_pd_power_off;
+ 	pd->pd.power_on = exynos_pd_power_on;
+ 	pd->local_pwr_cfg = pm_domain_cfg->local_pwr_cfg;
++	of_property_read_u32(np, "samsung,need-smc", &pd->need_smc);
+ 
+ 	/*
+ 	 * Some Samsung platforms with bootloaders turning on the splash-screen
+@@ -146,6 +194,13 @@ static int exynos_pd_probe(struct platform_device *pdev)
+ 
+ 	on = readl_relaxed(pd->base + 0x4) & pd->local_pwr_cfg;
+ 
++	/*
++	 * A domain the bootloader left on (the display usually is) never
++	 * goes through exynos_pd_power_on(), so unlock its D-TZPC here.
++	 */
++	if (on && pd->need_smc)
++		exynos_pd_unlock_dtzpc(pd->need_smc);
++
+ 	pm_genpd_init(&pd->pd, NULL, !on);
+ 	ret = of_genpd_add_provider_simple(np, &pd->pd);
+ 
+diff --git a/include/linux/dma-heap.h b/include/linux/dma-heap.h
+index 648328a64..17e154eb8 100644
+--- a/include/linux/dma-heap.h
++++ b/include/linux/dma-heap.h
+@@ -46,6 +46,9 @@ const char *dma_heap_get_name(struct dma_heap *heap);
+ 
+ struct dma_heap *dma_heap_add(const struct dma_heap_export_info *exp_info);
+ 
++struct dma_buf *dma_heap_alloc_buf_by_name(const char *name, size_t len,
++					   u64 heap_flags);
++
+ extern bool mem_accounting;
+ 
+ #endif /* _DMA_HEAPS_H */

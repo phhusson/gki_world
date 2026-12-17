@@ -98,12 +98,14 @@
 		/*
 		 * Keep the camera capture buffer in the vendor's non-secure
 		 * camera heap region instead of the top-of-RAM CMA, which the
-		 * bootloader's CSIS SMMU mapping does not cover.
+		 * bootloader's CSIS SMMU mapping does not cover.  384 MiB
+		 * covers both internal FIMC-IS buffers (3AA/ISP/TNR/ME) and
+		 * userspace 30P/I0C capture buffers without an attached SMMU.
 		 */
 		linux_cma: linux,cma {
 			compatible = "shared-dma-pool";
 			reusable;
-			reg = <0x0 0x98200000 0x2000000>;
+			reg = <0x0 0x98200000 0x18000000>;
 			linux,cma-default;
 		};
 
@@ -489,6 +491,19 @@
 		#iommu-cells = <0>;
 		power-domains = <&pd_isppre>;
 		status = "okay";
+	};
+
+	/* PDP blocks: CSIS OTF pixel/PDAF front-end (pdp0 for 3AA0/CSI0-2). */
+	pdp0: sensor-paf-pdp@17160000 {
+		compatible = "samsung,sensor-paf-pdp";
+		reg = <0x17160000 0x2000>;
+		interrupts = <GIC_SPI 313 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	pdp1: sensor-paf-pdp@17170000 {
+		compatible = "samsung,sensor-paf-pdp";
+		reg = <0x17170000 0x2000>;
+		interrupts = <GIC_SPI 313 IRQ_TYPE_LEVEL_HIGH>;
 	};
 
 	/*
@@ -1254,4 +1269,9 @@
 		interrupts = <GIC_SPI 468 IRQ_TYPE_LEVEL_HIGH>,
 			     <GIC_SPI 469 IRQ_TYPE_LEVEL_HIGH>;
 	};
+};
+
+&aliases {
+	pdp0 = &pdp0;
+	pdp1 = &pdp1;
 };

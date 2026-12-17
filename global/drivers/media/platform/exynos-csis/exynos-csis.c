@@ -40,6 +40,8 @@
 #define CSIS_REG_INT_SRC1		0x001c
 #define CSIS_REG_ISP_CONFIG_CH0		0x0040
 #define CSIS_REG_ISP_RESOL_CH0		0x0044
+#define CSIS_REG_ISP_CONFIG_CH(n)	(CSIS_REG_ISP_CONFIG_CH0 + 0x10 * (n))
+#define CSIS_REG_ISP_RESOL_CH(n)	(CSIS_REG_ISP_RESOL_CH0 + 0x10 * (n))
 #define CSIS_REG_FRM_CNT_CH0		0x0100
 #define CSIS_REG_DEBUG_OPTION		0x0500
 #define CSIS_REG_PHY_STATUS		0x0700
@@ -61,10 +63,31 @@
 #define CSIS_PHY_ENABLE_DAT_MASK	(0xf << 1)
 
 /*
- * The driver polls the frame counter, so mask every source.  With 1 =
- * unmask, leaving the resolution/CRC error bits enabled makes the
- * unconfigured VCs storm the IRQ line.
+ * CSIS_ISP_CONFIG_CHx fields (vendor fimc-is-hw-csi-v5_2.h).
+ * The S5K3J1 sends VC0 (image RAW10 3648x2736), VC1 (PDAF RAW10
+ * 3648x684, quad pixel layout for PD_MOD3), and VC2/VC3 embedded data.
  */
+#define CSIS_ISP_CFG_VC(v)		((v) & 0x3)
+#define CSIS_ISP_CFG_FMT(v)		(((v) & 0x3f) << 2)
+#define CSIS_ISP_CFG_POTF_ONLY		BIT(11)
+#define CSIS_ISP_CFG_PIXEL_MODE(v)	(((v) & 0x3) << 12)
+#define CSIS_ISP_PIXEL_MODE_SINGLE	0
+#define CSIS_ISP_PIXEL_MODE_DUAL	1
+#define CSIS_ISP_PIXEL_MODE_QUAD	2
+
+/* CSIS_CMN_CTRL interleave modes (same encoding as fimc-is-hw.h). */
+#define CSIS_MODE_CH0_ONLY		0
+#define CSIS_MODE_VC_ONLY		2
+
+#define CSIS_HW_FORMAT_RAW10		0x2b
+#define CSIS_HW_FORMAT_UNKNOWN		0x3f
+
+/*
+ * Mask error bits to avoid storms on unconfigured VCs.  In OTF mode unmask
+ * VC0 frame-start (bit 24) so the FIMC-IS sensor/group layer receives VSYNC
+ * notifications to pump queued shots into 3AA.
+ */
+#define CSIS_INT_FS_CH0			BIT(24)
 #define CSIS_INT_MASK0			0x00000000
 #define CSIS_INT_MASK1			0x00000000
 
@@ -154,6 +177,10 @@ struct exynos_csis {
 	u32 version;
 	u32 frames;
 	u32 irq_frames;
+	atomic_t fcount;
+	spinlock_t cb_lock;
+	void (*vsync_cb)(void *ctx, u32 fcount);
+	void *vsync_ctx;
 	u32 pmu_iso_offset;
 	u32 phy_reset_bit;
 	bool streaming;
@@ -327,29 +354,58 @@ static int exynos_csis_start(struct exynos_csis *csis)
 		return ret;
 
 	/* Mask the supported interrupt sources. */
-	csis_write(csis, CSIS_REG_INT_MSK0, CSIS_INT_MASK0);
+	csis_write(csis, CSIS_REG_INT_MSK0, otf ? CSIS_INT_FS_CH0 : CSIS_INT_MASK0);
 	csis_write(csis, CSIS_REG_INT_MSK1, CSIS_INT_MASK1);
 
-	/* 4 data lanes, single VC, D-PHY, disabled until the end. */
+	/*
+	 * The S5K3J1 front sensor uses CSI_MODE_VC_ONLY: VC0 image, VC1
+	 * PDAF (PD_MOD3 => quad pixel mode) and VC2/VC3 embedded data.
+	 * Program all virtual channels the way the vendor csi_hw_s_config()
+	 * does; the per-VC ISP_CONFIG[VC] register is at 0x40 + 0x10*VC.
+	 */
+	static const struct {
+		u32 hwformat;
+		u32 width;
+		u32 height;
+		u32 pixel_mode;
+	} vc_cfg[4] = {
+		{ CSIS_HW_FORMAT_RAW10,   CSIS_DEFAULT_WIDTH,
+			CSIS_DEFAULT_HEIGHT,   CSIS_ISP_PIXEL_MODE_DUAL },
+		{ CSIS_HW_FORMAT_RAW10,   CSIS_DEFAULT_WIDTH, 684,
+			CSIS_ISP_PIXEL_MODE_QUAD },
+		{ CSIS_HW_FORMAT_UNKNOWN, 0, 0, CSIS_ISP_PIXEL_MODE_DUAL },
+		{ CSIS_HW_FORMAT_UNKNOWN, 0, 0, CSIS_ISP_PIXEL_MODE_DUAL },
+	};
+	u32 vc;
+
+	/* 4 data lanes, VC interleave, single VC, D-PHY, disabled until the end. */
 	csis_update(csis, CSIS_REG_CMN_CTRL,
 		    CSIS_CMN_LANE_MASK | CSIS_CMN_INTERLEAVE_MASK |
 		    CSIS_CMN_PHY_SEL | CSIS_CMN_CSI_EN,
-		    CSIS_CMN_LANE_NUMBER(CSIS_DEFAULT_LANES - 1));
+		    CSIS_CMN_LANE_NUMBER(CSIS_DEFAULT_LANES - 1) |
+		    CSIS_CMN_INTERLEAVE(CSIS_MODE_VC_ONLY));
 
 	csis_write(csis, CSIS_REG_DEBUG_OPTION, 0x1);
 	csis_update(csis, CSIS_REG_PHY_CMN_CTRL, CSIS_PHY_ENABLE_DAT_MASK,
 		    CSIS_PHY_ENABLE_DAT(0xf));
 
 	/*
-	 * ISP_CONFIG_CH0: VC0, RAW10, no decompression, dual pixel mode
-	 * (the vendor default), matching the S5K3J1 output.  In OTF mode the
-	 * POTF_ONLY bit (11) hands the stream to the ISP bus instead of the
-	 * local VCDMA.
+	 * ISP_CONFIG_CHx: VC id, data format, no decompression.  Vendor
+	 * csi_hw_s_config() clears POTF_ONLY (bit 11) for RAW10 OTF to PDP/3AA
+	 * (POTF_ONLY=1 is parallel/YUV mode and blocks OTF pixel delivery to
+	 * PDP/3AA; keep it only for standalone non-OTF VCDMA capture).
 	 */
-	csis_write(csis, CSIS_REG_ISP_CONFIG_CH0,
-		   BIT(12) | (0x2b << 2) | (otf ? BIT(11) : 0));
-	csis_write(csis, CSIS_REG_ISP_RESOL_CH0,
-		   (CSIS_DEFAULT_HEIGHT << 16) | CSIS_DEFAULT_WIDTH);
+	for (vc = 0; vc < ARRAY_SIZE(vc_cfg); vc++) {
+		u32 cfg = CSIS_ISP_CFG_VC(vc) |
+			  CSIS_ISP_CFG_FMT(vc_cfg[vc].hwformat) |
+			  CSIS_ISP_CFG_PIXEL_MODE(vc_cfg[vc].pixel_mode);
+
+		if (!otf)
+			cfg |= CSIS_ISP_CFG_POTF_ONLY;
+		csis_write(csis, CSIS_REG_ISP_CONFIG_CH(vc), cfg);
+		csis_write(csis, CSIS_REG_ISP_RESOL_CH(vc),
+			   (vc_cfg[vc].height << 16) | vc_cfg[vc].width);
+	}
 
 	if (!otf) {
 		/* VCDMA: 2D, legacy RAW10, one contiguous frame buffer. */
@@ -387,6 +443,7 @@ static int exynos_csis_start(struct exynos_csis *csis)
 
 	csis->frames = 0;
 	csis->irq_frames = 0;
+	atomic_set(&csis->fcount, 0);
 	csis->streaming = true;
 	return 0;
 }
@@ -398,6 +455,7 @@ static void exynos_csis_stop(struct exynos_csis *csis)
 	if (!csis->streaming)
 		return;
 
+	csis_write(csis, CSIS_REG_INT_MSK0, 0);
 	csis_update(csis, CSIS_REG_CMN_CTRL, CSIS_CMN_CSI_EN, 0);
 
 	v = readl(csis->vcdma + VCDMA_REG_CTRL);
@@ -424,6 +482,19 @@ static irqreturn_t exynos_csis_irq(int irq, void *data)
 		csis_write(csis, CSIS_REG_INT_SRC1, src1);
 
 	csis->irq_frames++;
+	if (src0 & CSIS_INT_FS_CH0) {
+		u32 fc = (u32)atomic_inc_return(&csis->fcount);
+		void (*cb)(void *ctx, u32 fcount);
+		void *ctx;
+		unsigned long flags;
+
+		spin_lock_irqsave(&csis->cb_lock, flags);
+		cb = csis->vsync_cb;
+		ctx = csis->vsync_ctx;
+		spin_unlock_irqrestore(&csis->cb_lock, flags);
+		if (cb)
+			cb(ctx, fc);
+	}
 	dev_dbg(csis->dev, "CSIS irq src0=0x%08x src1=0x%08x\n", src0, src1);
 
 	return IRQ_HANDLED;
@@ -523,7 +594,23 @@ static const struct v4l2_subdev_pad_ops exynos_csis_pad_ops = {
 	.set_fmt = exynos_csis_set_fmt,
 };
 
+static int exynos_csis_sd_init(struct v4l2_subdev *sd, u32 val)
+{
+	return 0;
+}
+
+static int exynos_csis_sd_s_power(struct v4l2_subdev *sd, int on)
+{
+	return 0;
+}
+
+static const struct v4l2_subdev_core_ops exynos_csis_core_ops = {
+	.init = exynos_csis_sd_init,
+	.s_power = exynos_csis_sd_s_power,
+};
+
 static const struct v4l2_subdev_ops exynos_csis_subdev_ops = {
+	.core = &exynos_csis_core_ops,
 	.video = &exynos_csis_video_ops,
 	.pad = &exynos_csis_pad_ops,
 };
@@ -574,8 +661,12 @@ static ssize_t frames_show(struct device *dev, struct device_attribute *attr,
 	u32 dma = csis->streaming ?
 		readl(csis->vcdma + VCDMA_REG_FCNTSEQ_STAT) : 0;
 
-	return sysfs_emit(buf, "irq=%u hw=%u dma=0x%08x\n",
-			  csis->irq_frames, hw, dma);
+	return sysfs_emit(buf, "irq=%u hw=%u hw1=%u hw2=%u hw3=%u dma=0x%08x\n",
+			  csis->irq_frames, hw,
+			  csis->streaming ? csis_read(csis, CSIS_REG_FRM_CNT_CH0 + 4) : 0,
+			  csis->streaming ? csis_read(csis, CSIS_REG_FRM_CNT_CH0 + 8) : 0,
+			  csis->streaming ? csis_read(csis, CSIS_REG_FRM_CNT_CH0 + 12) : 0,
+			  dma);
 }
 static DEVICE_ATTR_RO(frames);
 
@@ -594,6 +685,18 @@ static ssize_t regs_show(struct device *dev, struct device_attribute *attr,
 			     csis_read(csis, CSIS_REG_PHY_STATUS),
 			     csis_read(csis, CSIS_REG_ISP_CONFIG_CH0),
 			     csis_read(csis, CSIS_REG_ISP_RESOL_CH0));
+	pos += sysfs_emit_at(buf, pos,
+			     "vc1=0x%08x/%#x vc2=0x%08x/%#x vc3=0x%08x/%#x\n",
+			     csis_read(csis, CSIS_REG_ISP_CONFIG_CH(1)),
+			     csis_read(csis, CSIS_REG_ISP_RESOL_CH(1)),
+			     csis_read(csis, CSIS_REG_ISP_CONFIG_CH(2)),
+			     csis_read(csis, CSIS_REG_ISP_RESOL_CH(2)),
+			     csis_read(csis, CSIS_REG_ISP_CONFIG_CH(3)),
+			     csis_read(csis, CSIS_REG_ISP_RESOL_CH(3)));
+	pos += sysfs_emit_at(buf, pos,
+			     "int_src0=0x%08x int_src1=0x%08x\n",
+			     csis_read(csis, CSIS_REG_INT_SRC0),
+			     csis_read(csis, CSIS_REG_INT_SRC1));
 	pos += sysfs_emit_at(buf, pos,
 			     "vcdma_fmt=0x%08x ctrl=0x%08x stat=0x%08x\n",
 			     readl(csis->vcdma + VCDMA_REG_FMT),
@@ -715,6 +818,8 @@ static const struct dev_pm_ops exynos_csis_pm_ops = {
 		       NULL)
 };
 
+static struct exynos_csis *exynos_csis_instance;
+
 static int exynos_csis_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -727,6 +832,7 @@ static int exynos_csis_probe(struct platform_device *pdev)
 
 	csis->dev = dev;
 	mutex_init(&csis->lock);
+	spin_lock_init(&csis->cb_lock);
 
 	csis->csi = devm_platform_ioremap_resource_byname(pdev, "csi");
 	if (IS_ERR(csis->csi))
@@ -826,6 +932,8 @@ static int exynos_csis_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_subdev;
 
+	exynos_csis_instance = csis;
+
 	ret = sysfs_create_group(&dev->kobj, &exynos_csis_attr_group);
 	if (ret)
 		goto err_unregister;
@@ -850,6 +958,7 @@ static void exynos_csis_remove(struct platform_device *pdev)
 {
 	struct exynos_csis *csis = platform_get_drvdata(pdev);
 
+	exynos_csis_instance = NULL;
 	sysfs_remove_group(&pdev->dev.kobj, &exynos_csis_attr_group);
 	exynos_csis_stop(csis);
 	if (csis->buf)
@@ -862,6 +971,34 @@ static void exynos_csis_remove(struct platform_device *pdev)
 	pm_runtime_disable(csis->dev);
 	mutex_destroy(&csis->lock);
 }
+
+struct v4l2_subdev *exynos_csis_get_subdev(void)
+{
+	return exynos_csis_instance ? &exynos_csis_instance->sd : NULL;
+}
+EXPORT_SYMBOL_GPL(exynos_csis_get_subdev);
+
+void exynos_csis_set_vsync_cb(void (*cb)(void *ctx, u32 fcount), void *ctx)
+{
+	struct exynos_csis *csis = exynos_csis_instance;
+	unsigned long flags;
+
+	if (!csis)
+		return;
+	spin_lock_irqsave(&csis->cb_lock, flags);
+	csis->vsync_cb = cb;
+	csis->vsync_ctx = ctx;
+	spin_unlock_irqrestore(&csis->cb_lock, flags);
+}
+EXPORT_SYMBOL_GPL(exynos_csis_set_vsync_cb);
+
+u32 exynos_csis_get_fcount(void)
+{
+	struct exynos_csis *csis = exynos_csis_instance;
+
+	return csis ? (u32)atomic_read(&csis->fcount) : 0;
+}
+EXPORT_SYMBOL_GPL(exynos_csis_get_fcount);
 
 static const struct of_device_id exynos_csis_of_match[] = {
 	{ .compatible = "samsung,exynos9820-csis" },

@@ -365,18 +365,34 @@ Fixes that got there:
   the DDK start-up runs.  Next: initialise the CDH/VRA header before the
   DDK start-up (or confirm the vendor's boot-time load order).
 
-## Next blockers (in order)
+## Live hardware capture verified (2026-12-17)
 
-1. **DDK CDH/heap init**: seed the CDH header at `LIB_START` before the
-   DDK `start_up`, then re-run and see whether the RTA `start_up` also
-   completes.
-2. **RTA/MCU interface**: reintroduce the RTA `start_up` and audit the
-   `os_system_funcs` callbacks; the main ISP firmware `fimc_is_fw2.bin`
-   is still missing from the vendor partition, so the front 3J1 may be
-   the only path that can produce a frame.
-3. **DMA capture** through the non-secure SMMU (0x17210000).
+All three blockers above are resolved for the S5K3J1 front camera on
+`beyond0lte` (Linux 7.2):
 
-The probe, the video nodes, the mainline-CSIS bridge, the sensor
-setfile write, the 3AA/ISP open sequence, the group-leader fix, the
-QCH/CMU clocks and the prelinked DDK layout are in place; the DDK
-start-up's CDH/heap initialisation is the current hard blocker.
+- **DDK/RTA relocation & CDH:** `fimc_is_relocate_binary()` relocates the
+  DDK/RTA binaries to the mapped library region; threaded HW IP IRQs run with
+  per-task reentrant `fimc_is_fpsimd_get()`/`fimc_is_fpsimd_put()`.
+- **CMU clocks:** after `fimc_is_pd_tz_restore()`, `fimc-is-device-ischain.c`
+  clears `CMU_CMU` dividers (`0x1a240000 + 0x1884/0x187c/0x1878` -> `0x0`,
+  400 MHz) and switches `ISPPRE`/`ISPLP`/`ISPHQ` user muxes (`+0x100 |= BIT(4)`).
+- **CSIS2 OTF & VSYNC:** `exynos-csis.c` clears `CSIS_ISP_CFG_POTF_ONLY`
+  (`BIT(11)`) in OTF mode (RAW10), unmasks `CSIS_INT_FS_CH0` (`BIT(24)`), and
+  delivers VSYNC callbacks to `fimc-is-device-sensor_v2.c` (`smp_trigger` +
+  `fcount`) and `get_vsync_count()`.
+- **3AA -> ISP M2M topology:** Exynos9820 uses `3AA0 (OTF from CSIS2/PDP0) ->
+  30P (SBGGR12 DMA) -> I0S (M2M) -> ISP0 -> I0C (YUYV DMA)`.  Running `3AA ->
+  ISP` OTF hits `ASSERT(cellResolution_.height > 0)` in
+  `ISP_ThumbnailStatisticsProcessor::SetGeometry` because `ConfigureISPInput`
+  only computes `statRoi` on the M2M path (matching stock HAL
+  `m_get3aaIspOtf() == 0`).
+- **Contiguous CMA DMA:** `CONFIG_DMABUF_HEAPS_CMA=y`, 384 MiB `linux,cma` at
+  `0x98200000`, and `ion_alloc_dmabuf()` backed by `"linux,cma"` allow both
+  internal 3AA/ISP/TNR/ME and userspace capture DMA without an attached SYSMMU.
+- **Verified result:** `device/samsung/beyond0lte/linux/cam-demo/cam_demo.c`
+  streams 3648x2736 at 30 FPS (`~13 ms/frame` in `ISP0`, TNR `NORMAL`, zero
+  crashes) and captures both 12-bit packed Bayer RAW (`30P`) and full-color
+  YUYV (`I0C`) frames.
+- **Remaining:** auto-AWB/RTA stats convergence (`AA_AWBMODE_WB_AUTO` still
+  yields `awb_gains=0` / monochrome `U=V=128`; manual CCM + WB gains produce
+  full color) and clean back-to-back stream teardown without reboot.
