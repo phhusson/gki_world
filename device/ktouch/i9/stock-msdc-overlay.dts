@@ -985,7 +985,104 @@
 			clock-names = "core";
 			power-domains = <&scpsys 3>, <&scpsys 4>;
 			power-domain-names = "a", "b";
+			operating-points-v2 = <&gpu_opp_table>;
 			status = "okay";
+		};
+	};
+
+	/*
+	 * CPU (ARMPLL 754-1495 MHz @ vproc 1.05-1.30 V, constant posdiv=2)
+	 * and GPU (MFGPLL 380-570 MHz, constant posdiv=4) OPP tables.
+	 */
+	fragment@44 {
+		target-path = "/";
+		__overlay__ {
+			cpu_opp_table: opp-table-cpu {
+				compatible = "operating-points-v2";
+				opp-shared;
+
+				opp-754000000 {
+					opp-hz = /bits/ 64 <754000000>;
+					opp-microvolt = <1050000>;
+				};
+				opp-950000000 {
+					opp-hz = /bits/ 64 <950000000>;
+					opp-microvolt = <1100000>;
+				};
+				opp-1144000000 {
+					opp-hz = /bits/ 64 <1144000000>;
+					opp-microvolt = <1150000>;
+				};
+				opp-1274000000 {
+					opp-hz = /bits/ 64 <1274000000>;
+					opp-microvolt = <1200000>;
+				};
+				opp-1404000000 {
+					opp-hz = /bits/ 64 <1404000000>;
+					opp-microvolt = <1250000>;
+				};
+				opp-1495000000 {
+					opp-hz = /bits/ 64 <1495000000>;
+					opp-microvolt = <1300000>;
+				};
+			};
+
+			gpu_opp_table: opp-table-gpu {
+				compatible = "operating-points-v2";
+
+				opp-380000000 {
+					opp-hz = /bits/ 64 <380000000>;
+				};
+				opp-450000000 {
+					opp-hz = /bits/ 64 <450000000>;
+				};
+				opp-510000000 {
+					opp-hz = /bits/ 64 <510000000>;
+				};
+				opp-570000000 {
+					opp-hz = /bits/ 64 <570000000>;
+				};
+			};
+		};
+	};
+
+	fragment@45 {
+		target = <&cpu0>;
+		__overlay__ {
+			clocks = <&apmixed 0>;
+			cpu-supply = <&mt6357_vproc_reg>;
+			operating-points-v2 = <&cpu_opp_table>;
+			clock-latency-ns = <100000>;
+		};
+	};
+
+	fragment@46 {
+		target = <&cpu1>;
+		__overlay__ {
+			clocks = <&apmixed 0>;
+			cpu-supply = <&mt6357_vproc_reg>;
+			operating-points-v2 = <&cpu_opp_table>;
+			clock-latency-ns = <100000>;
+		};
+	};
+
+	fragment@47 {
+		target = <&cpu2>;
+		__overlay__ {
+			clocks = <&apmixed 0>;
+			cpu-supply = <&mt6357_vproc_reg>;
+			operating-points-v2 = <&cpu_opp_table>;
+			clock-latency-ns = <100000>;
+		};
+	};
+
+	fragment@48 {
+		target = <&cpu3>;
+		__overlay__ {
+			clocks = <&apmixed 0>;
+			cpu-supply = <&mt6357_vproc_reg>;
+			operating-points-v2 = <&cpu_opp_table>;
+			clock-latency-ns = <100000>;
 		};
 	};
 };
