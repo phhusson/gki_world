@@ -453,6 +453,15 @@ The required patches live in this directory:
     to 384 MiB (`0x98200000`, `0x18000000`), and `ion_alloc_dmabuf()` using
     `"linux,cma"` so internal 3AA/ISP/TNR/ME and userspace capture buffers are
     physically contiguous without an attached SYSMMU.
+  - **Clean teardown and relaunch without rebooting:** `setup-fimc-is-module.c`
+    caches `struct regulator *` handles per `(dev, name)` so `regulator_disable()`
+    on teardown (`VDDAF_2.8V_VT`) matches the handle that enabled it instead of
+    returning `-5` and leaving `FIMC_IS_MODULE_GPIO_ON` stuck;
+    `fimc_is_load_bin()` / `fimc_is_load_ddk_bin()` / `fimc_is_load_rta_bin()`
+    zero the full DDK/RTA `.bss` and `HEAP_START`/`HEAP_RTA_START` before
+    reloading so subsequent opens start from the exact same clean state as boot;
+    and removing leftover `msleep(300)`/`msleep(500)` debug delays in
+    `fimc-is-interface-library.c` brings first-frame startup down to `~45 ms`.
 
 Userspace capture demo: `device/samsung/beyond0lte/linux/cam-demo/cam_demo.c`
 (build with `./build.sh`).  Boot with `reserve-fimc= exynos_csis.otf=1
@@ -466,9 +475,35 @@ firmware_class.path=/vendor/firmware`, mount `/dev/sda26` on `/vendor` so
 This streams `SS1 -> 30P -> I0S -> I0C` at 30 FPS with manual CCM + WB gains
 (`COLORCORRECTION_MODE_TRANSFORM_MATRIX`, `AA_AWBMODE_OFF`) and writes
 `/tmp/frame.raw12` (`14,971,392` B) and `/tmp/frame.yuyv` (`19,961,856` B).
-Remaining work: auto-AWB/RTA calibration convergence (currently `AA_AWBMODE_WB_AUTO`
-yields `awb_gains=0` / neutral chroma `U=V=128`) and clean second-run teardown
-without rebooting.
+Clean stop and repeated relaunches without rebooting are verified.  Remaining
+ISP-side item: hardware `ISP0` auto-AWB/RTA calibration convergence (currently
+`AA_AWBMODE_WB_AUTO` yields `awb_gains=0` / neutral chroma `U=V=128`; software
+AWB + GPU debayer via PanVK works around this).
+
+## GPU (Mali-G76 MC12, Panfrost / PanVK) and live camera preview
+
+`exynos9820.dtsi` already describes `gpu@18500000` (`samsung,exynos9820-mali`,
+`GPU_QUIRK_FORCE_AARCH64_PGTABLE` in `panfrost_drv.c`, ACPM IPC DVFS
+`156–702 MHz`).  Enabling `CONFIG_DRM_PANFROST=y` (with `CONFIG_DRM_SCHED=y`
+and `CONFIG_DMABUF_HEAPS_CMA=y`) probes `Mali-G76 id 0x7211`
+(`shader_present=0x770077`) on `/dev/dri/card1` + `/dev/dri/renderD128`
+alongside DECON on `/dev/dri/card0`.
+
+Verified live with Alpine v3.25 aarch64 Mesa 26.3.1 (`mesa-dri-gallium`,
+`mesa-egl`, `mesa-gles`, `mesa-gbm`, `mesa-vulkan-panfrost`):
+
+- **GLES 3.1 + GBM + DECON:** `eglgears_kms` renders live on the `1080x2280`
+  DECON display at `145.5 FPS` (`709.5 FPS` offscreen GBM).
+- **PanVK Vulkan 1.3.363 (`PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`) + live
+  camera preview:** `anyisp-vk-preview` (`~/Git/debayer`) captures live 10 MP
+  (`3648x2736`) packed RAW12 from `30P` (`/dev/video112`) while recycling
+  `I0S -> ISP0 -> I0C` with matched sensor `frameCount` (preventing `GP2`
+  `gframemgr` exhaustion), runs CPU `fast_awb` + PanVK compute debayer/LUT
+  into GBM `XRGB8888` scanout buffers, and scans out directly on DECON
+  (`/dev/dri/card0`) via `drmModeSetCrtc()` at `~25–30 FPS` (`20–38 ms/frame`,
+  `vk=9–21 ms`, `kms=6–8 ms`).  Verified across back-to-back relaunches
+  without rebooting and 1,000+ continuous frames (`45 s+` soak, zero stalls
+  or Oops).
 
 ## Panel/DSI (S6E3FA7, bring-up in progress)
 

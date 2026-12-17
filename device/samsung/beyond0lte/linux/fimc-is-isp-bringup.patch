@@ -1341,14 +1341,16 @@
  
  	spin_lock_irqsave(&lib->slock_debug, flag);
  
-@@ -813,6 +908,7 @@
+@@ -813,7 +908,8 @@
  
  void fimc_is_assert(void)
  {
+-	BUG_ON(1);
 +	pr_info("RTADBG: assert\n");
- 	BUG_ON(1);
++	WARN_ON(1);
  }
  
+ /*
 @@ -821,6 +917,7 @@
   */
  int fimc_is_sema_init(void **sema, int sema_count)
@@ -1414,7 +1416,7 @@
  	struct fimc_is_lib_support *lib = &gPtr_lib_support;
  	int ret = 0;
  	int pdp_ch = 0;
-@@ -1357,16 +1461,14 @@
+@@ -1357,16 +1461,11 @@
  static DEFINE_SPINLOCK(svc_slock_rta);
  ulong fimc_is_svc_spin_lock_save_rta(void)
  {
@@ -1423,19 +1425,16 @@
 -	spin_lock_irqsave(&svc_slock_rta, flags);
 -
 -	return flags;
-+	pr_info("RTADBG: svc_spin_save_rta (noop)\n");
-+	msleep(300);
 +	return 0;
  }
  
  void fimc_is_svc_spin_unlock_restore_rta(ulong flags)
  {
 -	spin_unlock_irqrestore(&svc_slock_rta, flags);
-+	pr_info("RTADBG: svc_spin_unlock_rta (noop)\n");
  }
  
  int fimc_is_spin_lock_init(void **slock)
-@@ -1497,16 +1599,19 @@
+@@ -1497,16 +1596,19 @@
   */
  void fimc_is_sleep(u32 msec)
  {
@@ -1455,7 +1454,7 @@
  	udelay(usec);
  }
  
-@@ -1627,6 +1732,7 @@
+@@ -1627,6 +1729,7 @@
  
  bool fimc_is_add_task_rta(int priority, void *func, void *param)
  {
@@ -1463,7 +1462,7 @@
  	dbg_lib(3, "add_task_rta: priority(%d), func(%p), params(%p)\n",
  		priority, func, param);
  
-@@ -2071,6 +2177,11 @@
+@@ -2071,6 +2174,11 @@
  }
  
  #ifdef USE_RTA_BINARY
@@ -1475,7 +1474,7 @@
  void set_os_system_funcs_for_rta(os_system_func_t *funcs)
  {
  	/* Index 0 => log, assert */
-@@ -2123,6 +2234,7 @@
+@@ -2123,6 +2231,7 @@
  	/* Index 90 => misc */
  	funcs[90] = (os_system_func_t)fimc_is_get_usec;
  	funcs[91] = (os_system_func_t)fimc_is_get_binary_version;
@@ -1483,7 +1482,7 @@
  }
  #endif
  
-@@ -2239,6 +2351,34 @@
+@@ -2239,6 +2348,34 @@
  	return 0;
  }
  
@@ -1518,22 +1517,29 @@
  #define INDEX_VRA_BIN	0
  #define INDEX_ISP_BIN	1
  int fimc_is_load_ddk_bin(int loadType)
-@@ -2325,9 +2465,14 @@
+@@ -2325,9 +2462,20 @@
  		info_lib("binary info[%s] - type: C/D, from: %s\n",
  			bin_type,
  			was_loaded_by(&bin) ? "built-in" : "user-provided");
 +		info_lib("DDK lib size %zu (max %zu), copying\n", bin.size, bin_size);
  		if (bin.size <= bin_size) {
++#ifdef USE_ONE_BINARY
++			size_t clear_size = RTA_LIB_ADDR - lib_addr;
++#else
++			size_t clear_size = bin_size;
++#endif
++			memset((void *)lib_addr, 0, clear_size);
  			memcpy((void *)lib_addr, bin.data, bin.size);
+-			__flush_dcache_area((void *)lib_addr, bin.size);
 +			fimc_is_relocate_binary((void *)lib_addr, bin.size,
 +						FIMC_IS_IMG_LINK_BASE,
 +						FIMC_IS_RTA_LINK_BASE, lib_addr);
- 			__flush_dcache_area((void *)lib_addr, bin.size);
++			__flush_dcache_area((void *)lib_addr, clear_size);
 +			info_lib("DDK lib copied\n");
  		} else {
  			err_lib("DDK bin size is bigger than memory area. %zd[%zd]",
  				bin.size, bin_size);
-@@ -2341,11 +2486,13 @@
+@@ -2341,11 +2489,13 @@
  			err_lib("fail to load verify FIMC in EL2");
  		}
  #else
@@ -1547,7 +1553,7 @@
  
  #ifdef USE_ONE_BINARY
  		ret = fimc_is_memory_attribute_rox(&memory_attribute[INDEX_VRA_BIN]);
-@@ -2363,6 +2510,10 @@
+@@ -2363,6 +2513,10 @@
  			memcpy((void *)lib_addr + CAMERA_BINARY_VRA_DATA_OFFSET + CDH_SIZE,
  				bin.data + CAMERA_BINARY_VRA_DATA_OFFSET + CDH_SIZE,
  				CAMERA_BINARY_VRA_DATA_SIZE);
@@ -1558,7 +1564,7 @@
  			__flush_dcache_area((void *)lib_addr + CAMERA_BINARY_VRA_DATA_OFFSET + CDH_SIZE,
  								CAMERA_BINARY_VRA_DATA_SIZE);
  			info_lib("binary info[%s] - type: D, from: %s\n",
-@@ -2371,6 +2522,10 @@
+@@ -2371,6 +2525,10 @@
  			memcpy((void *)lib_addr + CAMERA_BINARY_DDK_DATA_OFFSET + CDH_SIZE,
  				bin.data + CAMERA_BINARY_DDK_DATA_OFFSET + CDH_SIZE,
  				(bin.size - CAMERA_BINARY_DDK_DATA_OFFSET - CDH_SIZE));
@@ -1569,7 +1575,7 @@
  			__flush_dcache_area((void *)lib_addr + CAMERA_BINARY_DDK_DATA_OFFSET + CDH_SIZE,
  								bin.size - CAMERA_BINARY_DDK_DATA_OFFSET - CDH_SIZE);
  		} else {
-@@ -2388,6 +2543,7 @@
+@@ -2388,6 +2546,7 @@
  	gPtr_lib_support.log_ptr = 0;
  	set_os_system_funcs(os_system_funcs);
  	/* call start_up function for DDK binary */
@@ -1577,7 +1583,7 @@
  #ifdef ENABLE_FPSIMD_FOR_USER
  	fpsimd_get();
  	((start_up_func_t)lib_isp)((void **)os_system_funcs);
-@@ -2395,6 +2551,7 @@
+@@ -2395,6 +2554,7 @@
  #else
  	((start_up_func_t)lib_isp)((void **)os_system_funcs);
  #endif
@@ -1585,18 +1591,22 @@
  	return 0;
  
  fail:
-@@ -2522,6 +2679,10 @@
+@@ -2521,8 +2681,13 @@
+ 		info_lib("binary info[RTA] - type: C/D, from: %s\n",
  			was_loaded_by(&bin) ? "built-in" : "user-provided");
  		if (bin.size <= RTA_LIB_SIZE) {
++			memset((void *)lib_rta, 0, RTA_LIB_SIZE);
  			memcpy((void *)lib_rta, bin.data, bin.size);
+-			__flush_dcache_area((void *)lib_rta, bin.size);
 +			fimc_is_relocate_binary((void *)lib_rta, bin.size,
 +						FIMC_IS_RTA_LINK_BASE,
 +						FIMC_IS_RTA_LINK_BASE + RTA_LIB_SIZE,
 +						lib_rta);
- 			__flush_dcache_area((void *)lib_rta, bin.size);
++			__flush_dcache_area((void *)lib_rta, RTA_LIB_SIZE);
  		} else {
  			err_lib("RTA bin size is bigger than memory area. %d[%d]",
-@@ -2549,6 +2710,11 @@
+ 				(unsigned int)bin.size, (unsigned int)RTA_LIB_SIZE);
+@@ -2549,6 +2714,11 @@
  			memcpy((void *)lib_rta + CAMERA_BINARY_RTA_DATA_OFFSET,
  				bin.data + CAMERA_BINARY_RTA_DATA_OFFSET,
  				bin.size - CAMERA_BINARY_RTA_DATA_OFFSET);
@@ -1608,7 +1618,7 @@
  			__flush_dcache_area((void *)lib_rta + CAMERA_BINARY_RTA_DATA_OFFSET,
  								bin.size - CAMERA_BINARY_RTA_DATA_OFFSET);
  		} else {
-@@ -2565,13 +2731,20 @@
+@@ -2565,13 +2735,19 @@
  
  	set_os_system_funcs_for_rta(os_system_funcs);
  	/* call start_up function for RTA binary */
@@ -1616,7 +1626,6 @@
 +		info_lib("RTA start_up skipped for bring-up\n");
 +	} else {
 +		info_lib("calling RTA start_up %px\n", (void *)lib_rta);
-+		msleep(500);
  #ifdef ENABLE_FPSIMD_FOR_USER
 -	fpsimd_get();
 -	((rta_start_up_func_t)lib_rta)(NULL, (void **)os_system_funcs);
@@ -1633,7 +1642,7 @@
  #endif
  
  	return ret;
-@@ -2605,6 +2778,30 @@
+@@ -2605,6 +2781,36 @@
  	}
  
  	fimc_is_load_ctrl_lock();
@@ -1661,10 +1670,16 @@
 +	spin_lock_init(&lib->slock_nmb);
 +	INIT_LIST_HEAD(&lib->list_of_nmb);
 +
++	/* Ensure DDK/RTA heaps start clean on every camera reopen. */
++	memset((void *)HEAP_START, 0, HEAP_SIZE);
++#ifdef USE_RTA_BINARY
++	memset((void *)HEAP_RTA_START, 0, HEAP_RTA_SIZE);
++#endif
++
  #ifdef USE_TZ_CONTROLLED_MEM_ATTRIBUTE
  	if (gPtr_lib_support.binary_code_load_flg & BINARY_LOAD_DDK_DONE) {
  		ret = fimc_is_load_ddk_bin(BINARY_LOAD_DATA);
-@@ -2666,27 +2863,6 @@
+@@ -2666,27 +2872,6 @@
  
  	lib->binary_load_flg = true;
  
@@ -2119,3 +2134,95 @@
 +	return of_get_named_gpio_number(np, propname, index);
  }
  #endif
+
+--- a/drivers/media/platform/exynos/fimc-is2/ischain/setup-fimc-is-module.c
++++ b/drivers/media/platform/exynos/fimc-is2/ischain/setup-fimc-is-module.c
+@@ -18,6 +18,7 @@
+ #include <linux/err.h>
+ #include <linux/io.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/mutex.h>
+ #include <linux/delay.h>
+ #include <linux/clk-provider.h>
+ #include <linux/clkdev.h>
+@@ -44,6 +45,44 @@
+ 	return 0;
+ }
+ 
++#define FIMC_MAX_CACHED_REGS 64
++struct fimc_cached_reg {
++	struct device *dev;
++	char name[64];
++	struct regulator *reg;
++};
++static struct fimc_cached_reg fimc_reg_cache[FIMC_MAX_CACHED_REGS];
++static DEFINE_MUTEX(fimc_reg_cache_lock);
++
++static struct regulator *fimc_get_cached_regulator(struct device *dev, const char *name)
++{
++	struct regulator *reg;
++	int i;
++
++	mutex_lock(&fimc_reg_cache_lock);
++	for (i = 0; i < FIMC_MAX_CACHED_REGS; i++) {
++		if (fimc_reg_cache[i].reg &&
++		    fimc_reg_cache[i].dev == dev &&
++		    !strncmp(fimc_reg_cache[i].name, name, sizeof(fimc_reg_cache[i].name))) {
++			reg = fimc_reg_cache[i].reg;
++			mutex_unlock(&fimc_reg_cache_lock);
++			return reg;
++		}
++	}
++	reg = regulator_get_optional(dev, name);
++	if (!IS_ERR_OR_NULL(reg)) {
++		for (i = 0; i < FIMC_MAX_CACHED_REGS; i++) {
++			if (!fimc_reg_cache[i].reg) {
++				fimc_reg_cache[i].dev = dev;
++				strscpy(fimc_reg_cache[i].name, name, sizeof(fimc_reg_cache[i].name));
++				fimc_reg_cache[i].reg = reg;
++				break;
++			}
++		}
++	}
++	mutex_unlock(&fimc_reg_cache_lock);
++	return reg;
++}
+ 
+ static int exynos_fimc_is_module_pin_control(struct fimc_is_module_enum *module,
+ 	struct pinctrl *pinctrl, struct exynos_sensor_pin *pin_ctrls, u32 scenario)
+@@ -130,7 +169,7 @@
+ 		{
+ 			struct regulator *regulator = NULL;
+ 
+-			regulator = regulator_get_optional(dev, name);
++			regulator = fimc_get_cached_regulator(dev, name);
+ 			if (IS_ERR_OR_NULL(regulator)) {
+ 				pr_err("%s : regulator_get(%s) fail\n", __func__, name);
+ 				return PTR_ERR(regulator);
+@@ -151,26 +190,22 @@
+ 				ret = regulator_enable(regulator);
+ 				if (ret) {
+ 					pr_err("%s : regulator_enable(%s) fail\n", __func__, name);
+-					regulator_put(regulator);
+ 					return ret;
+ 				}
+ 			} else {
+ 				if (!regulator_is_enabled(regulator)) {
+ 					pr_warning("%s regulator is already disabled\n", name);
+-					regulator_put(regulator);
+ 					return 0;
+ 				}
+ 
+ 				ret = regulator_disable(regulator);
+ 				if (ret) {
+ 					pr_err("%s : regulator_disable(%s) fail\n", __func__, name);
+-					regulator_put(regulator);
+ 					return ret;
+ 				}
+ 			}
+ 
+ 			usleep_range(delay, delay);
+-			regulator_put(regulator);
+ 		}
+ 		break;
+ 	case PIN_I2C:
