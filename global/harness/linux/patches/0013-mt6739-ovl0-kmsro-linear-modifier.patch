@@ -1,0 +1,31 @@
+diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+--- a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
++++ b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+@@ -173,7 +173,7 @@ DEFINE_DRM_GEM_DMA_FOPS(mt6739_ovl_fops);
+ 
+ static const struct drm_driver mt6739_ovl_driver = {
+ 	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
+-	.name = "mt6739-ovl",
++	.name = "mediatek",
+ 	.desc = "MediaTek MT6739 OVL0 minimal KMS",
+ 	.major = 1,
+ 	.minor = 0,
+@@ -246,11 +246,17 @@ static int mt6739_ovl_probe(struct platform_device *pdev)
+ 	drm_connector_helper_add(&ovl->connector,
+ 				 &mt6739_ovl_conn_helper_funcs);
+ 
++	static const u64 mt6739_ovl_modifiers[] = {
++		DRM_FORMAT_MOD_LINEAR,
++		DRM_FORMAT_MOD_INVALID,
++	};
++
+ 	ret = drm_simple_display_pipe_init(&ovl->drm, &ovl->pipe,
+ 					   &mt6739_ovl_pipe_funcs,
+ 					   mt6739_ovl_formats,
+ 					   ARRAY_SIZE(mt6739_ovl_formats),
+-					   NULL, &ovl->connector);
++					   mt6739_ovl_modifiers,
++					   &ovl->connector);
+ 	if (ret)
+ 		goto err_clk;
+ 
