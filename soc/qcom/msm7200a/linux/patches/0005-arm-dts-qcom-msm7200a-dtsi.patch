@@ -1,0 +1,68 @@
+diff --git a/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
+new file mode 100644
+index 000000000..58f981e44
+--- /dev/null
++++ b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
+@@ -0,0 +1,62 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A (ARM1136EJ-S / ARMv6) SoC device tree.
++ *
++ * Register bases and IRQ numbers verified from HTC Rhodium (MSM7200A)
++ * WinCE OAL (nk.exe) and live hardware inspection.
++ */
++
++#include <dt-bindings/interrupt-controller/irq.h>
++
++/ {
++	#address-cells = <1>;
++	#size-cells = <1>;
++	interrupt-parent = <&vic>;
++
++	cpus {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		cpu@0 {
++			device_type = "cpu";
++			compatible = "arm,arm1136j-s";
++			reg = <0>;
++		};
++	};
++
++	usb_nop_phy: usb-phy {
++		compatible = "usb-nop-xceiv";
++		#phy-cells = <0>;
++	};
++
++	soc: soc {
++		compatible = "simple-bus";
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		vic: interrupt-controller@c0000000 {
++			compatible = "qcom,msm7200a-vic";
++			reg = <0xc0000000 0x1000>;
++			interrupt-controller;
++			#interrupt-cells = <2>;
++		};
++
++		timer@c0100000 {
++			compatible = "qcom,msm7200a-timer";
++			reg = <0xc0100000 0x100>;
++			interrupts = <8 IRQ_TYPE_EDGE_RISING>;
++			clock-frequency = <19200000>;
++		};
++
++		usb: usb@a0800000 {
++			compatible = "qcom,msm7200a-usb";
++			reg = <0xa0800000 0x400>;
++			interrupts = <47 IRQ_TYPE_LEVEL_HIGH>;
++			dr_mode = "peripheral";
++			phy_type = "ulpi";
++			phys = <&usb_nop_phy>;
++			status = "disabled";
++		};
++	};
++};

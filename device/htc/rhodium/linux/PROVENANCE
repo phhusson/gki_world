@@ -1,0 +1,17 @@
+schema: 1
+kind: kernel
+id: device/htc/rhodium/linux
+sources:
+  - repo: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+    branch: linux-6.18.y
+    commit: 4700e3adf3b24b39dd4929e9c6d62811ba3ccea8
+patches:
+  - patches/0001-power-reset-htc-msm7k-reboot.patch
+  - patches/0002-arm-dts-qcom-add-rhodium-dtb.patch
+notes: >-
+  Board-specific Linux 6.18.65 support for the HTC Touch Pro2 (Rhodium);
+  shared MSM7200A SoC patches live in soc/qcom/msm7200a/linux.  patches/0001
+  adds the HTC WinCE AMSS DEX 0x8e + PS_HOLD (GPIO 25) warm reboot driver
+  verified from WinCE nk.exe OEMReset.  patches/0002 wires the Rhodium DTB
+  into arch/arm/boot/dts/qcom/Makefile.  board.dts is copied into the
+  patched kernel tree as arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts.

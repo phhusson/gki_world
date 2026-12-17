@@ -1,0 +1,115 @@
+diff --git a/arch/arm/Kconfig.platforms b/arch/arm/Kconfig.platforms
+index 5c19c1f2c..b481f97b2 100644
+--- a/arch/arm/Kconfig.platforms
++++ b/arch/arm/Kconfig.platforms
+@@ -37,7 +37,7 @@ config ARCH_MULTI_V4_V5
+ config ARCH_MULTI_V6
+ 	bool "ARMv6 based platforms (ARM11)"
+ 	select ARCH_MULTI_V6_V7
+-	select CPU_V6K
++	select CPU_V6K if !ARCH_MSM7200A
+ 
+ config ARCH_MULTI_V7
+ 	bool "ARMv7 based platforms (Cortex-A, PJ4, Scorpion, Krait)"
+diff --git a/arch/arm/mach-qcom/Kconfig b/arch/arm/mach-qcom/Kconfig
+index f4765be1b..1b70d6a9d 100644
+--- a/arch/arm/mach-qcom/Kconfig
++++ b/arch/arm/mach-qcom/Kconfig
+@@ -1,13 +1,13 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ menuconfig ARCH_QCOM
+ 	bool "Qualcomm Support"
+-	depends on ARCH_MULTI_V7
+-	select ARM_GIC
++	depends on ARCH_MULTI_V6 || ARCH_MULTI_V7
++	select ARM_GIC if ARCH_MULTI_V7
+ 	select ARM_AMBA
+-	select CLKSRC_QCOM
+-	select HAVE_ARM_ARCH_TIMER
++	select CLKSRC_QCOM if ARCH_MULTI_V7
++	select HAVE_ARM_ARCH_TIMER if ARCH_MULTI_V7
+ 	select PINCTRL
+-	select QCOM_SCM if SMP
++	select QCOM_SCM if SMP && ARCH_MULTI_V7
+ 	help
+ 	  Support for Qualcomm's devicetree based systems.
+ 	  This includes support for a few devices with ARM64 SoC, that have
+@@ -15,6 +15,16 @@ menuconfig ARCH_QCOM
+ 
+ if ARCH_QCOM
+ 
++config ARCH_MSM7200A
++	bool "Qualcomm MSM7200A (ARM1136 / ARMv6)"
++	depends on ARCH_MULTI_V6
++	select CPU_V6
++	select ARM_ERRATA_411920
++	select QCOM_MSM7K_VIC
++	select QCOM_MSM7K_TIMER
++	help
++	  Support for Qualcomm MSM7200A / MSM7201A ARM1136EJ-S SoCs.
++
+ config ARCH_QCOM_RESERVE_SMEM
+ 	bool "Reserve SMEM at the beginning of RAM"
+ 	help
+diff --git a/arch/arm/mach-qcom/Makefile b/arch/arm/mach-qcom/Makefile
+index b839201c9..df4e79ccc 100644
+--- a/arch/arm/mach-qcom/Makefile
++++ b/arch/arm/mach-qcom/Makefile
+@@ -1,2 +1,3 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+-obj-$(CONFIG_SMP)	+= platsmp.o
++obj-$(CONFIG_SMP)		+= platsmp.o
++obj-$(CONFIG_ARCH_MSM7200A)	+= msm7200a.o
+diff --git a/arch/arm/mach-qcom/msm7200a.c b/arch/arm/mach-qcom/msm7200a.c
+new file mode 100644
+index 000000000..f4d85827a
+--- /dev/null
++++ b/arch/arm/mach-qcom/msm7200a.c
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A (ARM1136EJ-S) machine setup.
++ *
++ * On MSM7200A, peripherals in 0x88000000..0xd0000000 sit on the ARM1136
++ * Peripheral Port and are only reachable with the MMU enabled via
++ * MT_DEVICE_NONSHARED (TEX=2, C=0, B=0) PTEs (matching the WinCE
++ * OEMAddressTable mapping).  Standard MT_DEVICE (Shared Device) routes to
++ * the AXI bus and stalls on the first peripheral access.
++ */
++
++#include <linux/init.h>
++#include <linux/io.h>
++#include <asm/io.h>
++#include <asm/mach/arch.h>
++
++static void __iomem *msm7200a_ioremap_caller(phys_addr_t phys_addr,
++					     size_t size, unsigned int mtype,
++					     void *caller)
++{
++	if (mtype == MT_DEVICE &&
++	    phys_addr >= 0x88000000 && phys_addr < 0xd0000000)
++		mtype = MT_DEVICE_NONSHARED;
++
++	return __arm_ioremap_caller(phys_addr, size, mtype, caller);
++}
++
++static void __init msm7200a_map_io(void)
++{
++	/*
++	 * Close any CP15 peripheral port remap window left by the bootloader
++	 * so PTE attributes (MT_DEVICE_NONSHARED) govern Peripheral Port
++	 * routing, matching WinCE and ARM1136EJ-S requirements.
++	 */
++	asm volatile("mcr p15, 0, %0, c15, c2, 4" : : "r"(0));
++	arch_ioremap_caller = msm7200a_ioremap_caller;
++}
++
++static const char *const msm7200a_dt_match[] __initconst = {
++	"qcom,msm7200a",
++	NULL
++};
++
++DT_MACHINE_START(MSM7200A_DT, "Qualcomm MSM7200A (Flattened Device Tree)")
++	.map_io		= msm7200a_map_io,
++	.dt_compat	= msm7200a_dt_match,
++MACHINE_END

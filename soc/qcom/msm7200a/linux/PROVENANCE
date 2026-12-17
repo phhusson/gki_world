@@ -1,0 +1,23 @@
+schema: 1
+kind: kernel
+id: soc/qcom/msm7200a/linux
+sources:
+  - repo: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+    branch: linux-6.18.y
+    commit: 4700e3adf3b24b39dd4929e9c6d62811ba3ccea8
+patches:
+  - patches/0001-arm-msm7200a-armv6-platform.patch
+  - patches/0002-irqchip-qcom-msm7k-vic.patch
+  - patches/0003-clocksource-qcom-msm7k-timer.patch
+  - patches/0004-usb-chipidea-msm7200a-usb2.patch
+  - patches/0005-arm-dts-qcom-msm7200a-dtsi.patch
+notes: >-
+  Mainline Linux 6.18.65 SoC support for Qualcomm MSM7200A (ARM1136EJ-S,
+  pure ARMv6 without ARMv6K instructions).  patches/0001 enables ARCH_QCOM
+  on ARCH_MULTI_V6 without CPU_V6K and adds the MSM7200A machine descriptor
+  that clears CP15 c15, c2, 4 and routes 0x88000000..0xd0000000 ioremap()
+  mappings through MT_DEVICE_NONSHARED (TEX=2, C=0, B=0) for the ARM1136
+  Peripheral Port.  patches/0002 and patches/0003 add the 64-IRQ VIC
+  (0xc0000000) and 19.2 MHz DGT clocksource/clockevent (0xc0100000, IRQ 8).
+  patches/0004 wires the MSM7200A ChipIdea ULPI USB peripheral controller
+  (0xa0800000, IRQ 47) into ci_hdrc_usb2.  patches/0005 adds qcom-msm7200a.dtsi.

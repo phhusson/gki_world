@@ -170,14 +170,17 @@ chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-i2c" "$TMP/root/bin/gkiw-adbd" "$T
 cp "$ROOT/global/harness/linux/gkiw-modem-up.sh" "$TMP/root/bin/gkiw-modem-up"
 cp "$ROOT/global/harness/linux/gkiw-modem-scan.sh" "$TMP/root/bin/gkiw-modem-scan"
 cp "$ROOT/global/harness/linux/gkiw-modem-data-up.sh" "$TMP/root/bin/gkiw-modem-data-up"
-cp "$ROOT/global/harness/linux/gkiw-smd-prealloc.sh" "$TMP/root/bin/gkiw-smd-prealloc"
+if [ -f "$ROOT/global/harness/linux/gkiw-smd-prealloc.sh" ]; then
+	cp "$ROOT/global/harness/linux/gkiw-smd-prealloc.sh" "$TMP/root/bin/gkiw-smd-prealloc"
+	chmod +x "$TMP/root/bin/gkiw-smd-prealloc"
+fi
 cp "$ROOT/global/harness/linux/gkiw-mic-on.sh" "$TMP/root/bin/gkiw-mic-on"
 cp "$ROOT/global/harness/linux/pet-wdt.sh" "$TMP/root/bin/pet-wdt"
 cp "$ROOT/global/harness/linux/logcat.sh" "$TMP/root/bin/logcat"
 cp "$ROOT/global/harness/linux/gkiw-wifi-up.sh" "$TMP/root/bin/gkiw-wifi-up"
 cp "$ROOT/global/harness/linux/gkiw-wifi-dhcpc.sh" "$TMP/root/bin/gkiw-wifi-dhcpc"
 chmod +x "$TMP/root/bin/gkiw-modem-up" "$TMP/root/bin/gkiw-modem-scan" \
-	"$TMP/root/bin/gkiw-modem-data-up" "$TMP/root/bin/gkiw-smd-prealloc" \
+	"$TMP/root/bin/gkiw-modem-data-up" \
 	"$TMP/root/bin/gkiw-mic-on" "$TMP/root/bin/pet-wdt" \
 	"$TMP/root/bin/logcat" "$TMP/root/bin/gkiw-wifi-up" "$TMP/root/bin/gkiw-wifi-dhcpc"
 

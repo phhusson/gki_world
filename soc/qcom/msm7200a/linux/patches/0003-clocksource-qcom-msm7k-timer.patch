@@ -1,0 +1,191 @@
+diff --git a/drivers/clocksource/Kconfig b/drivers/clocksource/Kconfig
+index 1119fbd52..1520a0472 100644
+--- a/drivers/clocksource/Kconfig
++++ b/drivers/clocksource/Kconfig
+@@ -783,4 +783,12 @@ config NXP_STM_TIMER
+           Enables the support for NXP System Timer Module found in the
+           s32g NXP platform series.
+ 
++config QCOM_MSM7K_TIMER
++	bool "Qualcomm MSM7200A/MSM7x00 DGT Timer"
++	depends on ARCH_MSM7200A || COMPILE_TEST
++	select TIMER_OF
++	help
++	  Support for the Qualcomm MSM7200A / MSM7x00 19.2 MHz DGT
++	  clocksource and clockevent timer.
++
+ endmenu
+diff --git a/drivers/clocksource/Makefile b/drivers/clocksource/Makefile
+index ec4452ee9..4450ba46a 100644
+--- a/drivers/clocksource/Makefile
++++ b/drivers/clocksource/Makefile
+@@ -95,3 +95,4 @@ obj-$(CONFIG_CLKSRC_LOONGSON1_PWM)	+= timer-loongson1-pwm.o
+ obj-$(CONFIG_EP93XX_TIMER)		+= timer-ep93xx.o
+ obj-$(CONFIG_RALINK_TIMER)		+= timer-ralink.o
+ obj-$(CONFIG_NXP_STM_TIMER)		+= timer-nxp-stm.o
++obj-$(CONFIG_QCOM_MSM7K_TIMER)		+= timer-qcom-msm7k.o
+diff --git a/drivers/clocksource/timer-qcom-msm7k.c b/drivers/clocksource/timer-qcom-msm7k.c
+new file mode 100644
+index 000000000..2d1dfa6dc
+--- /dev/null
++++ b/drivers/clocksource/timer-qcom-msm7k.c
+@@ -0,0 +1,159 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A / MSM7x00 CSR Timer (DGT) clocksource and clockevent.
++ *
++ * Register layout and 19.2 MHz DGT clock rate verified from HTC Rhodium
++ * (MSM7200A) WinCE OAL (nk.exe) and live hardware inspection at 0xc0100000:
++ *   +0x00..+0x0c  GPT (32.768 kHz): MATCH, COUNT, ENABLE, CLEAR
++ *   +0x10..+0x1c  DGT (19.2 MHz):   MATCH, COUNT, ENABLE, CLEAR
++ *
++ * DGT runs continuously free-running (ENABLE = BIT(0), CLR_ON_MATCH = 0)
++ * so it serves as both the 32-bit monotonic clocksource / sched_clock /
++ * delay_timer and the oneshot clockevent via DGT_MATCH_VAL (IRQ 8).
++ */
++
++#include <linux/bitops.h>
++#include <linux/clockchips.h>
++#include <linux/clocksource.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/irq.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_irq.h>
++#include <linux/sched_clock.h>
++#include <asm/delay.h>
++
++#define DGT_MATCH_VAL		0x10
++#define DGT_COUNT_VAL		0x14
++#define DGT_ENABLE		0x18
++#define DGT_CLEAR		0x1c
++#define DGT_ENABLE_EN		BIT(0)
++
++#define DGT_DEFAULT_HZ		19200000
++
++static void __iomem *dgt_base;
++static bool dgt_armed;
++
++static u64 notrace msm7k_dgt_read_cs(struct clocksource *cs)
++{
++	return readl_relaxed(dgt_base + DGT_COUNT_VAL);
++}
++
++static u64 notrace msm7k_dgt_sched_clock(void)
++{
++	return readl_relaxed(dgt_base + DGT_COUNT_VAL);
++}
++
++static unsigned long msm7k_dgt_read_delay(void)
++{
++	return readl_relaxed(dgt_base + DGT_COUNT_VAL);
++}
++
++static struct clocksource msm7k_dgt_cs = {
++	.name	= "msm7k_dgt",
++	.rating	= 300,
++	.read	= msm7k_dgt_read_cs,
++	.mask	= CLOCKSOURCE_MASK(32),
++	.flags	= CLOCK_SOURCE_IS_CONTINUOUS,
++};
++
++static struct delay_timer msm7k_delay_timer = {
++	.read_current_timer = msm7k_dgt_read_delay,
++};
++
++static int msm7k_dgt_set_next_event(unsigned long cycles,
++				    struct clock_event_device *evt)
++{
++	u32 now = readl_relaxed(dgt_base + DGT_COUNT_VAL);
++	u32 match = now + cycles;
++
++	dgt_armed = true;
++	writel_relaxed(match, dgt_base + DGT_MATCH_VAL);
++
++	/* Detect if the counter already passed match before write landed. */
++	if ((s32)(readl_relaxed(dgt_base + DGT_COUNT_VAL) - match) >= 0) {
++		dgt_armed = false;
++		return -ETIME;
++	}
++
++	return 0;
++}
++
++static int msm7k_dgt_shutdown(struct clock_event_device *evt)
++{
++	dgt_armed = false;
++	return 0;
++}
++
++static struct clock_event_device msm7k_dgt_evt = {
++	.name			= "msm7k_dgt",
++	.features		= CLOCK_EVT_FEAT_ONESHOT,
++	.rating			= 300,
++	.set_state_shutdown	= msm7k_dgt_shutdown,
++	.set_state_oneshot	= msm7k_dgt_shutdown,
++	.tick_resume		= msm7k_dgt_shutdown,
++	.set_next_event		= msm7k_dgt_set_next_event,
++};
++
++static irqreturn_t msm7k_dgt_irq(int irq, void *dev_id)
++{
++	struct clock_event_device *evt = dev_id;
++
++	if (!dgt_armed)
++		return IRQ_HANDLED;
++
++	dgt_armed = false;
++	evt->event_handler(evt);
++	return IRQ_HANDLED;
++}
++
++static int __init msm7k_timer_of_init(struct device_node *np)
++{
++	u32 freq = DGT_DEFAULT_HZ;
++	int irq, ret;
++
++	dgt_base = of_iomap(np, 0);
++	if (!dgt_base) {
++		pr_err("msm7k-timer: failed to map registers\n");
++		return -ENOMEM;
++	}
++
++	of_property_read_u32(np, "clock-frequency", &freq);
++
++	/* Keep DGT free-running (EN=1, CLR_ON_MATCH=0). */
++	writel_relaxed(DGT_ENABLE_EN, dgt_base + DGT_ENABLE);
++
++	ret = clocksource_register_hz(&msm7k_dgt_cs, freq);
++	if (ret) {
++		pr_err("msm7k-timer: clocksource_register_hz failed: %d\n", ret);
++		return ret;
++	}
++
++	sched_clock_register(msm7k_dgt_sched_clock, 32, freq);
++	msm7k_delay_timer.freq = freq;
++	register_current_timer_delay(&msm7k_delay_timer);
++
++	irq = irq_of_parse_and_map(np, 0);
++	if (irq <= 0) {
++		pr_err("msm7k-timer: failed to map DGT IRQ\n");
++		return -EINVAL;
++	}
++
++	msm7k_dgt_evt.irq = irq;
++	msm7k_dgt_evt.cpumask = cpumask_of(0);
++
++	ret = request_irq(irq, msm7k_dgt_irq,
++			  IRQF_TIMER | IRQF_NOBALANCING | IRQF_TRIGGER_RISING,
++			  "msm7k_dgt", &msm7k_dgt_evt);
++	if (ret) {
++		pr_err("msm7k-timer: request_irq(%d) failed: %d\n", irq, ret);
++		return ret;
++	}
++
++	/* Minimum delta ~10 us (192 ticks at 19.2 MHz), max 0x7fffffff for signed wrap check. */
++	clockevents_config_and_register(&msm7k_dgt_evt, freq, 192, 0x7fffffff);
++	return 0;
++}
++TIMER_OF_DECLARE(qcom_msm7200a_timer, "qcom,msm7200a-timer", msm7k_timer_of_init);

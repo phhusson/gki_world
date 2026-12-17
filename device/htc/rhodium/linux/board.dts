@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * HTC Touch Pro2 (Rhodium, Qualcomm MSM7200A) board device tree.
+ *
+ * Chainloaded from Windows Mobile via HaRET -> U-Boot 2ndstage -> fastboot boot.
+ * Memory map verified from WinCE OEMAddressTable (mmu_l1.bin) and live U-Boot:
+ *   EBI1 CS0: 0x10000000..0x16c00000 (108 MiB usable; 0x17000000+ MPU-protected)
+ *   EBI1 CS1: 0x20000000..0x28000000 (128 MiB usable)
+ *   ramoops:  0x27e00000..0x27f00000 (1 MiB, shared with U-Boot 2ndstage)
+ *   gkiw_log: 0x27f00000..0x27f20000 (128 KiB, U-Boot 2ndstage console ring)
+ */
+
+/dts-v1/;
+
+#include "qcom-msm7200a.dtsi"
+
+/ {
+	model = "HTC Touch Pro2 (Rhodium)";
+	compatible = "htc,rhodium", "qcom,msm7200a";
+
+	chosen {
+		bootargs = "ignore_loglevel loglevel=8 panic=10 oops=panic";
+	};
+
+	memory@10000000 {
+		device_type = "memory";
+		reg = <0x10000000 0x06c00000
+		       0x20000000 0x08000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* WinCE live 480x800 RGB565 MDDI framebuffer at 0x15100780 */
+		framebuffer@15100000 {
+			reg = <0x15100000 0x00100000>;
+			no-map;
+		};
+
+		ramoops@27e00000 {
+			compatible = "ramoops";
+			reg = <0x27e00000 0x00100000>;
+			record-size = <0x20000>;
+			console-size = <0x60000>;
+			ftrace-size = <0x20000>;
+			pmsg-size = <0x20000>;
+			no-map;
+		};
+
+		gkiw-log@27f00000 {
+			reg = <0x27f00000 0x00020000>;
+			no-map;
+		};
+	};
+
+	reboot {
+		compatible = "htc,msm7200a-dex-reboot";
+		reg = <0x01ffc000 0x1000>,
+		      <0xc0100400 0x100>,
+		      <0xa9100000 0x1000>,
+		      <0xa9300000 0x1000>;
+		reg-names = "smem", "a2m", "gpio2-sh", "gpio2";
+	};
+};
+
+&usb {
+	status = "okay";
+};
