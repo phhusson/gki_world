@@ -269,6 +269,27 @@
 };
 
 /*
+ * Wi-Fi: the BCM4375 combo chip sits on PCIe0 (1 lane, Gen1).  WL_REG_ON
+ * (gpg0-5) powers up the Wi-Fi half before the controller deasserts PERST#.
+ */
+/ {
+	wlan_reg_on: regulator-wlan-en {
+		compatible = "regulator-fixed";
+		regulator-name = "wlan_en";
+		gpio = <&gpg0 5 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <100000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&wlan_en_pins>;
+	};
+};
+
+&pcie0 {
+	vpcie3v3-supply = <&wlan_reg_on>;
+	status = "okay";
+};
+
+/*
  * Camera I2C: the front sensor (S5K3J1, address 0x10) answers on the PERIC1
  * camera I2C block hsi2c2 at 0x10880000 (vendor hsi2c2, pins gpc0-4/5).  The
  * vendor tree puts the S5K3J1 node under this bus, while hsi2c3 is a rear
@@ -1358,6 +1379,15 @@
 };
 
 &pinctrl_peric0 {
+	wlan_en_pins: wlan-en-pins {
+		samsung,pins = "gpg0-5";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+	};
+
 	ssp_gps_pwr_en_pins: ssp-gps-pwr-en-pins {
 		samsung,pins = "gpg0-2";
 		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;

@@ -305,6 +305,26 @@ takes the device down and uses `HCI_CHANNEL_USER` (`gkiw-bt down`, then
 `gkiw-bt uscan 8`).  The firmware is a vendor blob on the `vendor` partition;
 the initramfs carries a copy of it under `/lib/firmware/brcm/`.
 
+## Wi-Fi (BCM4375 over PCIe0)
+
+The Wi-Fi half of the **BCM4375** combo chip (`14e4:4475`, `BCM4375/5`) sits on
+`pcie0` (`13ed0000.pcie`, 1 lane Gen1, driven by `CONFIG_PCIE_EXYNOS9820=y` and
+`CONFIG_BRCMFMAC_PCIE=y`).  `board.dts` enables `&pcie0` with `WL_REG_ON`
+(`gpg0-5`, `wlan_reg_on` fixed regulator with 100 ms startup delay).
+
+The stock Murata 1RH B1 blobs from the `vendor` partition (`/dev/sda26`,
+`/vendor/firmware/`) are installed in `/lib/firmware/brcm/`:
+
+- `bcmdhd_sta.bin_b1` -> `/lib/firmware/brcm/brcmfmac4375-pcie.bin`
+- `nvram.txt_1rh_es43_b1` -> `/lib/firmware/brcm/brcmfmac4375-pcie.txt`
+- `bcmdhd_clm.blob` -> `/lib/firmware/brcm/brcmfmac4375-pcie.clm_blob`
+
+Verified live on SM-G970F alongside `hci0` Bluetooth: PCIe Gen1 x1 link trains
+cleanly, `brcmfmac` loads firmware `18.41.75 (B1 Network/rsdb)` with OTP MAC
+`6c:c7:ec:b2:20:63` on `wlan0`, scans 2.4/5 GHz, associates over 5 GHz Wi-Fi 6
+(WPA2-PSK CCMP, 864.7 Mbit/s PHY rate), obtains DHCP, pings gateway/1.1.1.1/DNS
+with 0% loss, and sustains **354 Mbit/s (44.3 MB/s)** HTTP download.
+
 ## Front camera probe (S5K3J1)
 
 The front camera is the Samsung **S5K3J1** at I2C `0x10` on the PERIC1 camera
