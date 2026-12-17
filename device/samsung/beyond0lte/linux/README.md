@@ -535,6 +535,25 @@ standard Linux LED flash class, while `fimc-is-flash-s2mpb02`
   `500 ms` strobe draws `-1,178.4 mA` from battery and auto-extinguishes after
   the hardware timeout (`+59.1 mA`).
 
+### Rear ambient light / RGB color temperature / flicker sensor (AMS TCS3407)
+
+Next to the rear flash sits an **AMS TCS3407** (`als_rear@29` on `usi8_i2c` /
+`hsi2c20` `0x108e0000`, pins `gpp5-0`/`gpp5-1`, powered by `S2MPB02_LDO9` and
+`S2MPS19 LDO22M` `VDD_NFC_1P8`).  `tcs3407-iio.patch` (`CONFIG_TCS3407=y`)
+adds a mainline IIO driver (`/sys/bus/iio/devices/iio:device0`, `name=tcs3407`)
+exposing:
+
+- `in_intensity_{clear,red,green,blue,ir}_raw` (16-bit CRGBW ADC channels)
+- `in_illuminance_input` (lux) and `in_cct_input` (correlated color temperature
+  in Kelvin)
+- `flicker_hz` (hardware 100/120 Hz mains flicker detector)
+- `hardwaregain` (`0.5`–`256`x) and `integration_time` (`2.78 ms` steps)
+
+Verified live on SM-G970F (`id=0x18 rev=0x51`): ambient indoor light reads
+`C=335 R=169 G=130 B=62 IR=233`, `4225 K`, `flicker_hz=100` (50 Hz mains);
+under the adjacent `white:flash` torch (`level 5`, `hardwaregain=0.5`) it reads
+`C=1697 R=527 G=887 B=582 IR=1738`, `6565 K`, `flicker_hz=0`.
+
 ## Panel/DSI (S6E3FA7, bring-up in progress)
 
 The S10e panel is the **S6E3FA7**.  A dedicated driver,

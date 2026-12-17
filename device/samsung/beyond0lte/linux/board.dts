@@ -278,6 +278,41 @@
  * that in place and does not need a mainline CIS clock driver.
  */
 &soc {
+	usi8_i2c: usi@108e00c0 {
+		compatible = "samsung,exynos9820-usi",
+			     "samsung,exynos850-usi";
+		reg = <0x108e00c0 0x20>;
+		ranges;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI08_USI_PCLK>,
+			 <&cmu_peric1 CLK_GOUT_PERIC1_USI08_USI_IPCLK>;
+		clock-names = "pclk", "ipclk";
+		samsung,sysreg = <&sysreg_peric1 0x1028>;
+		samsung,mode = <USI_V2_I2C>;
+		samsung,clkreq-on;
+		status = "okay";
+
+		/* Rear ALS/RGB/flicker sensor (TCS3407 @29) & NFC (@27) bus. */
+		hsi2c20: i2c@108e0000 {
+			compatible = "samsung,exynos9820-hsi2c",
+				     "samsung,exynosautov9-hsi2c";
+			reg = <0x108e0000 0xc0>;
+			interrupts = <GIC_SPI 418 IRQ_TYPE_LEVEL_HIGH>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI08_USI_IPCLK>,
+				 <&cmu_peric1 CLK_GOUT_PERIC1_USI08_USI_PCLK>;
+			clock-names = "hsi2c", "hsi2c_pclk";
+			pinctrl-0 = <&hsi2c20_bus>;
+			pinctrl-names = "default";
+			clock-frequency = <400000>;
+			status = "okay";
+		};
+	};
+
 	usi10_i2c: usi@109200c0 {
 		compatible = "samsung,exynos9820-usi",
 			     "samsung,exynos850-usi";
@@ -521,6 +556,12 @@
 				regulator-max-microvolt = <1800000>;
 			};
 
+			s2mpb02_ldo9: s2mpb02-ldo9 {
+				regulator-name = "S2MPB02_LDO9";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+			};
+
 			s2mpb02_ldo10: s2mpb02-ldo10 {
 				regulator-name = "VDDD_1.8V_OIS";
 				regulator-min-microvolt = <1800000>;
@@ -562,6 +603,17 @@
 			flash-max-microamp = <1550000>;
 			flash-max-timeout-us = <1000000>;
 		};
+	};
+};
+
+/* AMS TCS3407 rear ambient light / RGB color temperature / flicker sensor. */
+&hsi2c20 {
+	als_rear: light-sensor@29 {
+		compatible = "ams,tcs3407";
+		reg = <0x29>;
+		vdd-supply = <&s2mpb02_ldo9>;
+		vddio-supply = <&ldo22m>;
+		status = "okay";
 	};
 };
 
@@ -1397,6 +1449,14 @@
 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
 	};
 
+	/* rear ALS (TCS3407) / NFC I2C on hsi2c20 */
+	hsi2c20_bus: hsi2c20-bus-pins {
+		samsung,pins = "gpp5-0", "gpp5-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
 	/* camera PMIC I2C on hsi2c24 */
 	hsi2c24_bus: hsi2c24-bus-pins {
 		samsung,pins = "gpp6-0", "gpp6-1";
@@ -1453,6 +1513,13 @@
 				regulator-min-microvolt = <1800000>;
 				regulator-max-microvolt = <1800000>;
 				regulator-always-on;
+			};
+
+			/* Rear ALS (TCS3407) / NFC I2C 1.8 V pull-up rail. */
+			ldo22m: LDO22M {
+				regulator-name = "VDD_NFC_1P8";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
 			};
 
 			/*
