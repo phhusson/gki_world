@@ -97,8 +97,9 @@ $KBUILD -j"$JOBS" Image dtbs
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-mkdir -p "$TMP/root/dev" "$TMP/root/proc" "$TMP/root/bin" "$TMP/root/lib" \
-	"$TMP/root/tmp"
+mkdir -p "$TMP/root/dev" "$TMP/root/proc" "$TMP/root/bin" "$TMP/root/sbin" \
+	"$TMP/root/lib" "$TMP/root/usr/lib" "$TMP/root/usr/sbin" \
+	"$TMP/root/tmp" "$TMP/root/etc" "$TMP/root/run" "$TMP/root/vendor"
 # The 2ndstage bootm has a small initrd window, so keep everything in one
 # stripped static init binary instead of a second 3 MB test executable.
 "$CC" -static -O2 -s \
@@ -116,12 +117,58 @@ cp "$ROOT/.bootloader/alpine-root/lib/ld-musl-aarch64.so.1" \
    "$TMP/root/lib/"
 cp "$ROOT/global/harness/linux/pet-wdt.sh" "$TMP/root/bin/pet-wdt"
 cp "$ROOT/global/harness/linux/logcat.sh" "$TMP/root/bin/logcat"
+cp "$ROOT/device/xiaomi/dandelion/linux/wifi-up.sh" "$TMP/root/bin/gkiw-wifi-up"
+cp "$ROOT/global/harness/linux/gkiw-wifi-dhcpc.sh" "$TMP/root/bin/gkiw-wifi-dhcpc"
 chmod +x "$TMP/root/bin/gkiw-adbd" "$TMP/root/bin/busybox" \
-	"$TMP/root/bin/pet-wdt" "$TMP/root/bin/logcat"
+	"$TMP/root/bin/pet-wdt" "$TMP/root/bin/logcat" \
+	"$TMP/root/bin/gkiw-wifi-up" "$TMP/root/bin/gkiw-wifi-dhcpc"
+# WiFi userspace (wpa_supplicant, wpa_cli, iw + musl shared libs) if fetched.
+WIFI_ROOT=$ROOT/.bootloader/alpine-wifi-aarch64
+if [ -x "$WIFI_ROOT/sbin/wpa_supplicant" ]; then
+	cp "$WIFI_ROOT/sbin/wpa_supplicant" "$TMP/root/sbin/wpa_supplicant"
+	cp "$WIFI_ROOT/sbin/wpa_cli" "$TMP/root/sbin/wpa_cli"
+	cp "$WIFI_ROOT/usr/sbin/iw" "$TMP/root/usr/sbin/iw"
+	cp -a "$WIFI_ROOT/usr/lib"/libnl-3.so* \
+	      "$WIFI_ROOT/usr/lib"/libnl-genl-3.so* \
+	      "$WIFI_ROOT/usr/lib"/libssl.so* \
+	      "$WIFI_ROOT/usr/lib"/libcrypto.so* \
+	      "$WIFI_ROOT/usr/lib"/libdbus-1.so* \
+	      "$WIFI_ROOT/usr/lib"/libpcsclite*.so* \
+	      "$TMP/root/usr/lib/"
+	chmod +x "$TMP/root/sbin/wpa_supplicant" "$TMP/root/sbin/wpa_cli" \
+		"$TMP/root/usr/sbin/iw"
+fi
+WIFI_ENV=${WIFI_ENV:-$HOME/.config/gkiw/wifi.env}
+if [ -f "$WIFI_ENV" ]; then
+	(
+		unset WIFI_SSID WIFI_PSK
+		. "$WIFI_ENV"
+		mkdir -p "$TMP/root/etc/wpa_supplicant"
+		WIFI_SSID="$WIFI_SSID" WIFI_PSK="$WIFI_PSK" \
+			python3 - "$TMP/root/etc/wpa_supplicant/wpa_supplicant.conf" <<'PY'
+import hashlib, os, sys
+ssid = os.environ["WIFI_SSID"].encode("utf-8")
+psk = os.environ["WIFI_PSK"].encode("utf-8")
+if len(psk) == 64 and all(c in b"0123456789abcdefABCDEF" for c in psk):
+    psk_field = psk.decode("ascii").lower()
+else:
+    psk_field = hashlib.pbkdf2_hmac("sha1", psk, ssid, 4096, 32).hex()
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write("ctrl_interface=/run/wpa_supplicant\n")
+    f.write("update_config=0\n")
+    f.write("network={\n")
+    f.write("\tssid=" + ssid.hex() + "\n")
+    f.write("\tpsk=" + psk_field + "\n")
+    f.write("}\n")
+os.chmod(sys.argv[1], 0o600)
+PY
+	)
+fi
 # Busybox applet symlinks (also refreshed by init's --install at boot).
 for app in sh uname cat ls dmesg head echo sleep date touch sync mount \
-	umount ln mkdir rm cp mv grep stty awk sed tail wc hexdump od \
-	printf test env kill ps top free df du; do
+	umount ln mkdir rm cp mv grep stty awk sed tail wc hexdump od dd \
+	printf test env kill ps top free df du ip ifconfig route udhcpc \
+	ping losetup; do
 	ln -sf busybox "$TMP/root/bin/$app"
 done
 # Initramfs command dispatch: /bin/<cmd> -> /init (argv[0] dispatch).
@@ -146,7 +193,7 @@ mkdir -p "$OUT"
 	--dtb_offset 0x07880000 \
 	--pagesize 2048 \
 	--header_version 2 \
-	--cmdline "console=ttyS0,921600n1 earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8 log_buf_len=1M nokaslr maxcpus=1 clk_ignore_unused regulator_ignore_unused" \
+	--cmdline "console=ttyS0,921600n1 earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8 log_buf_len=1M nokaslr maxcpus=1 clk_ignore_unused regulator_ignore_unused firmware_class.path=/vendor/firmware" \
 	--output "$OUT/boot-linux.img"
 
 echo "built: $OUT/boot-linux.img"

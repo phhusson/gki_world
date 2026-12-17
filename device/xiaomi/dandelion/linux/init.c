@@ -2311,6 +2311,17 @@ int main(int argc, char **argv)
 	setup_gadget();
 	install_applets();
 
+	/* Bring up WiFi + ADB-over-TCP when config is bundled in initramfs. */
+	if (!access("/etc/wpa_supplicant/wpa_supplicant.conf", R_OK) &&
+	    !access("/bin/gkiw-wifi-up", X_OK)) {
+		if (fork() == 0) {
+			sleep(2);
+			execl("/bin/busybox", "busybox", "sh",
+			      "/bin/gkiw-wifi-up", (char *)NULL);
+			_exit(0);
+		}
+	}
+
 	/* ACM console tty (linked alongside adbd; see setup_gadget):
 	 * wait briefly for it to appear.  Absence is not fatal when
 	 * adbd is up (adb-only mode), only without any transport.

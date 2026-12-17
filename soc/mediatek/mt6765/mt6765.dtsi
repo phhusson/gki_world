@@ -500,6 +500,12 @@
 				#size-cells = <0>;
 				#power-domain-cells = <1>;
 
+				power-domain@MT6765_POWER_DOMAIN_CONN {
+					reg = <MT6765_POWER_DOMAIN_CONN>;
+					#power-domain-cells = <0>;
+					mediatek,infracfg = <&infracfg>;
+				};
+
 				power-domain@MT6765_POWER_DOMAIN_MM {
 					reg = <MT6765_POWER_DOMAIN_MM>;
 					clocks = <&topckgen CLK_TOP_MM_SEL>,
@@ -837,6 +843,21 @@
 			mmc-hs200-1_8v;
 			status = "disabled";
 		};
+
+		wifi: wifi@18000000 {
+			compatible = "mediatek,mt6765-wifi";
+			reg = <0x0 0x18000000 0x0 0x100000>,
+			      <0x0 0x10001000 0x0 0x1000>,
+			      <0x0 0x10005000 0x0 0x1000>,
+			      <0x0 0x10007000 0x0 0x1000>;
+			reg-names = "connac", "infracfg", "gpio", "toprgu";
+			interrupts = <GIC_SPI 268 IRQ_TYPE_LEVEL_LOW>;
+			power-domains = <&spm MT6765_POWER_DOMAIN_CONN>;
+			vcn18-supply = <&mt6357_vcn18_reg>;
+			vcn28-supply = <&mt6357_vcn28_reg>;
+			vcn33-supply = <&mt6357_vcn33_wifi_reg>;
+			memory-region = <&consys_emi>, <&wifi_rsv_mem>;
+		};
 	};
 
 	md-ccci {
@@ -925,6 +946,16 @@
 
 		spm-fw@5d000000 {
 			reg = <0x0 0x5d000000 0x0 0x10000>;
+			no-map;
+		};
+
+		consys_emi: consys-reserve-memory@be000000 {
+			reg = <0x0 0xbe000000 0x0 0x400000>;
+			no-map;
+		};
+
+		wifi_rsv_mem: wifi-reserve-memory@bf000000 {
+			reg = <0x0 0xbf000000 0x0 0x300000>;
 			no-map;
 		};
 	};
