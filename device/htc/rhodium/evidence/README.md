@@ -1,13 +1,16 @@
-# HTC Touch Pro2 (Rhodium) — Live Linux 6.18.65 Evidence
+# Live Linux 6.18.65 bringup evidence — HTC Touch Pro2 (Rhodium / MSM7200A)
 
-Captured over `adb -s rhodium-4117b362 shell` from a clean (no debug beacons)
-build of Linux 6.18.65 booted via headless HaRET → U-Boot 2ndstage →
-`fastboot boot`:
+Captured directly from a live `fastboot boot` session over ADB (`rhodium-4117b362`)
+running mainline Linux 6.18.65 (`armv6l`) booted through Windows Mobile →
+headless HaRET → U-Boot 2ndstage:
 
-- `uname.txt` — `Linux (none) 6.18.65-dirty #10 ... armv6l GNU/Linux`
-- `cpuinfo.txt` — ARM1136EJ-S r1p2 (`0x4117b362`), pure ARMv6TEJ (`swp half thumb fastmult edsp java tls`)
-- `meminfo.txt` — 225 MiB usable across dual-bank EBI1 (`0x10000000..0x16c00000` + `0x20000000..0x27e00000`)
-- `iomem.txt` — System RAM regions, `ci_hdrc.0` (`0xa0800000`), and `htc-msm7k-reboot` MMIO windows
-- `interrupts.txt` — `msm7k-vic` dispatching IRQ 8 (`msm7k_dgt`) and IRQ 47 (`a0800000.usb`)
-- `udc.txt` — `ci_hdrc.0` ChipIdea UDC bound to USB gadget
-- `dmesg.txt` — Full kernel boot log from CPU init through `gkiw-adbd` readiness
+- `uname.txt`: `Linux (none) 6.18.65-dirty armv6l GNU/Linux`
+- `cpuinfo.txt`: ARMv6-compatible processor rev 2 (v6l), ARM1136EJ-S `0x4117b362`
+- `meminfo.txt`: ~215 MiB MemTotal across dual-bank EBI1 RAM (plus 16 MiB CMA for MDP2 DMA buffers)
+- `iomem.txt`: Dual-bank EBI1 RAM (`0x10000000..0x16bfffff` + `0x20000000..0x27dfffff`), SMEM DEX (`0x01ffc000`), A2M (`0xc0100400`), CLK_CTL (`0xa8600000`), SDCC1 (`0xa0400000`), ChipIdea USB (`0xa0800000`), and MDP (`0xaa200000`)
+- `interrupts.txt`: Live IRQs on VIC 8 (`msm7k_dgt`), VIC 19 (`qcom-mdp2`), VIC 24 (`mmci-pl18x`), and VIC 47 (`a0800000.usb`), with zero errors
+- `udc.txt`: ChipIdea UDC (`ci_hdrc.0`) configured at USB high-speed
+- `power_supply.txt`: `htc,rhodium-battery` (`battery` + `usb` supplies) via `htc,msm7200a-dex` MFD, including live `charge_behaviour` toggle (`inhibit-charge` `-197 mA` → `auto` `+60 mA`)
+- `drm-mdp2.txt`: `qcom-mdp2` DRM/KMS (`/dev/dri/card0` + `/dev/fb0`, `480x800` `fbcon` visually confirmed on panel) passing 6 consecutive double-buffer `PAGE_FLIP`s alternating `stride=960` and `stride=1280`
+- `wifi.txt`: BCM4325D1 (`0x02d0:0x4325`) SDIO enumeration on SDCC1, firmware `4.216.72.0` load, `wlan0` UP, and live 2.4 GHz AP scan finding 11 APs across channels 1, 6, and 11 (BSSIDs/SSIDs redacted)
+- `dmesg.txt`: Full boot log showing VIC, DGT, HTC DEX MFD, `htc_rhodium_battery`, `qcom-mdp2`, `clk-msm7200a`, `gpio-msm7200a`, `mmci-pl18x` + `mmc-pwrseq-simple`, `brcmfmac`, `ci_hdrc.0`, and `ramoops@27e00000`

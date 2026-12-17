@@ -55,16 +55,63 @@
 		};
 	};
 
-	reboot {
-		compatible = "htc,msm7200a-dex-reboot";
+	dex: firmware@1ffc000 {
+		compatible = "htc,msm7200a-dex";
 		reg = <0x01ffc000 0x1000>,
-		      <0xc0100400 0x100>,
-		      <0xa9100000 0x1000>,
-		      <0xa9300000 0x1000>;
-		reg-names = "smem", "a2m", "gpio2-sh", "gpio2";
+		      <0xc0100400 0x100>;
+		reg-names = "smem", "a2m";
+
+		reboot {
+			compatible = "htc,msm7200a-dex-reboot";
+			qcom,tlmm-sh = <&tlmm_sh>;
+			qcom,tlmm-gpio1 = <&tlmm_gpio1>;
+		};
+
+		battery {
+			compatible = "htc,rhodium-battery";
+			qcom,tlmm-gpio1 = <&tlmm_gpio1>;
+			qcom,tlmm-gpio23 = <&tlmm_gpio23>;
+		};
+	};
+	vreg_wlan_3v3: regulator-wlan-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "vreg-wlan-3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+	};
+
+	wlan_pwrseq: wlan-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		reset-gpios = <&tlmm 93 GPIO_ACTIVE_LOW>;
+		post-power-on-delay-ms = <150>;
+		power-off-delay-us = <100000>;
 	};
 };
 
+&tlmm {
+	/* SDCC1 pins 51..56 verified from WinCE sdhcwln.dll (0x10008df0) */
+	qcom,pinmux-init = <56 0x104 1>,
+			   <55 0x87 1>,
+			   <51 0x87 1>,
+			   <52 0x87 1>,
+			   <53 0x87 1>,
+			   <54 0x87 1>;
+};
+
+&sdcc1 {
+	vmmc-supply = <&vreg_wlan_3v3>;
+	mmc-pwrseq = <&wlan_pwrseq>;
+	non-removable;
+	status = "okay";
+};
+
 &usb {
+	status = "okay";
+};
+
+&mdp {
+	width = <480>;
+	height = <800>;
 	status = "okay";
 };

@@ -1,0 +1,379 @@
+diff --git a/drivers/gpu/drm/tiny/Kconfig b/drivers/gpu/drm/tiny/Kconfig
+index f0e72d4b6..e23719f76 100644
+--- a/drivers/gpu/drm/tiny/Kconfig
++++ b/drivers/gpu/drm/tiny/Kconfig
+@@ -215,3 +215,14 @@ config TINYDRM_SHARP_MEMORY
+ 	  * 4.40" Sharp Memory LCD (LS044Q7DH01)
+ 
+ 	  If M is selected the module will be called sharp_memory.
++
++config DRM_QCOM_MDP2
++	tristate "Qualcomm MSM7200A MDP 2.2 minimal DRM driver"
++	depends on DRM && OF
++	select DRM_KMS_HELPER
++	select DRM_GEM_DMA_HELPER
++	select DRM_CLIENT_SELECTION
++	help
++	  Minimal DRM/KMS driver for the Qualcomm MSM7200A MDP 2.2/3.0 DMA2
++	  command-mode scanout engine.  Supports dumb buffers, double
++	  buffering / page flips, custom framebuffer stride, and fbdev.
+diff --git a/drivers/gpu/drm/tiny/Makefile b/drivers/gpu/drm/tiny/Makefile
+index 48d30bf61..394881e21 100644
+--- a/drivers/gpu/drm/tiny/Makefile
++++ b/drivers/gpu/drm/tiny/Makefile
+@@ -6,6 +6,7 @@ obj-$(CONFIG_DRM_BOCHS)			+= bochs.o
+ obj-$(CONFIG_DRM_CIRRUS_QEMU)		+= cirrus-qemu.o
+ obj-$(CONFIG_DRM_GM12U320)		+= gm12u320.o
+ obj-$(CONFIG_DRM_PANEL_MIPI_DBI)	+= panel-mipi-dbi.o
++obj-$(CONFIG_DRM_QCOM_MDP2)		+= qcom-mdp2.o
+ obj-$(CONFIG_DRM_PIXPAPER)              += pixpaper.o
+ obj-$(CONFIG_TINYDRM_HX8357D)		+= hx8357d.o
+ obj-$(CONFIG_TINYDRM_ILI9163)		+= ili9163.o
+diff --git a/drivers/gpu/drm/tiny/qcom-mdp2.c b/drivers/gpu/drm/tiny/qcom-mdp2.c
+new file mode 100644
+index 000000000..12699b09e
+--- /dev/null
++++ b/drivers/gpu/drm/tiny/qcom-mdp2.c
+@@ -0,0 +1,342 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Minimal Qualcomm MSM7200A MDP 2.2 / 3.0 DMA2 DRM/KMS driver.
++ *
++ * The bootloader (WinCE / MDDI client init) leaves the MDDI link and panel
++ * initialized and MDP_DMA_CONFIG configured for 16-bit RGB565 scanout.  This
++ * driver takes over MDP DMA2 scanout to provide standard DRM/KMS dumb buffers,
++ * double buffering / atomic page flips, custom framebuffer stride
++ * (MDP_DMA2_IBUF_Y_STRIDE), IRQ-paced command-mode frame updates
++ * (DL0_DMA2_TERM_DONE), and fbdev emulation (/dev/fb0).
++ */
++
++#include <linux/completion.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#include <drm/clients/drm_client_setup.h>
++#include <drm/drm_atomic.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_connector.h>
++#include <drm/drm_damage_helper.h>
++#include <drm/drm_device.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_fb_dma_helper.h>
++#include <drm/drm_fbdev_dma.h>
++#include <drm/drm_fourcc.h>
++#include <drm/drm_framebuffer.h>
++#include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_gem_framebuffer_helper.h>
++#include <drm/drm_mode_config.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_probe_helper.h>
++#include <drm/drm_simple_kms_helper.h>
++#include <drm/drm_vblank.h>
++
++#define MDP_INTR_ENABLE			0x00020
++#define MDP_INTR_STATUS			0x00024
++#define MDP_INTR_CLEAR			0x00028
++#define MDP_HW_VERSION			0x00070
++#define MDP_DMA_START			0x10044
++#define MDP_DMA_CONFIG			0x10180
++#define MDP_DMA2_SIZE			0x10184
++#define MDP_DMA2_IBUF_ADDR		0x10188
++#define MDP_DMA2_IBUF_Y_STRIDE		0x1018c
++#define MDP_DMA2_OUT_XY			0x10194
++
++#define MDP_INTR_DL0_DMA2_TERM_DONE	BIT(2)
++
++struct qcom_mdp2 {
++	struct drm_device drm;
++	void __iomem *regs;
++	int irq;
++	u32 width;
++	u32 height;
++	struct drm_simple_display_pipe pipe;
++	struct drm_connector conn;
++	struct mutex dma_lock;
++	struct completion dma_done;
++};
++
++#define drm_to_mdp2(d)		container_of(d, struct qcom_mdp2, drm)
++#define pipe_to_mdp2(p)		container_of(p, struct qcom_mdp2, pipe)
++#define conn_to_mdp2(c)		container_of(c, struct qcom_mdp2, conn)
++
++static irqreturn_t qcom_mdp2_irq(int irq, void *data)
++{
++	struct qcom_mdp2 *mdp = data;
++	u32 status;
++
++	status = readl(mdp->regs + MDP_INTR_STATUS);
++	if (!status)
++		return IRQ_NONE;
++
++	writel(status, mdp->regs + MDP_INTR_CLEAR);
++
++	if (status & MDP_INTR_DL0_DMA2_TERM_DONE)
++		complete(&mdp->dma_done);
++
++	return IRQ_HANDLED;
++}
++
++static void qcom_mdp2_kick(struct qcom_mdp2 *mdp, dma_addr_t addr, u32 stride)
++{
++	unsigned long rem;
++	u32 intr_en;
++
++	mutex_lock(&mdp->dma_lock);
++
++	reinit_completion(&mdp->dma_done);
++	writel(MDP_INTR_DL0_DMA2_TERM_DONE, mdp->regs + MDP_INTR_CLEAR);
++	intr_en = readl(mdp->regs + MDP_INTR_ENABLE);
++	writel(intr_en | MDP_INTR_DL0_DMA2_TERM_DONE,
++	       mdp->regs + MDP_INTR_ENABLE);
++
++	writel((mdp->height << 16) | mdp->width, mdp->regs + MDP_DMA2_SIZE);
++	writel((u32)addr, mdp->regs + MDP_DMA2_IBUF_ADDR);
++	writel(stride, mdp->regs + MDP_DMA2_IBUF_Y_STRIDE);
++	writel(0, mdp->regs + MDP_DMA2_OUT_XY);
++
++	/* Ensure scanout buffer writes are visible to MDP DMA before kick. */
++	wmb();
++	writel(0, mdp->regs + MDP_DMA_START);
++
++	rem = wait_for_completion_timeout(&mdp->dma_done, msecs_to_jiffies(100));
++	if (!rem)
++		dev_warn_ratelimited(mdp->drm.dev, "MDP DMA2 transfer timed out\n");
++
++	mutex_unlock(&mdp->dma_lock);
++}
++
++static int qcom_mdp2_conn_get_modes(struct drm_connector *connector)
++{
++	struct qcom_mdp2 *mdp = conn_to_mdp2(connector);
++	struct drm_display_mode *mode;
++
++	mode = drm_mode_create(connector->dev);
++	if (!mode)
++		return 0;
++
++	mode->hdisplay = mdp->width;
++	mode->hsync_start = mdp->width + 8;
++	mode->hsync_end = mdp->width + 16;
++	mode->htotal = mdp->width + 24;
++	mode->vdisplay = mdp->height;
++	mode->vsync_start = mdp->height + 4;
++	mode->vsync_end = mdp->height + 8;
++	mode->vtotal = mdp->height + 12;
++	mode->clock = (mode->htotal * mode->vtotal * 60) / 1000;
++	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
++	drm_mode_set_name(mode);
++
++	drm_mode_probed_add(connector, mode);
++	return 1;
++}
++
++static const struct drm_connector_helper_funcs qcom_mdp2_conn_helper_funcs = {
++	.get_modes = qcom_mdp2_conn_get_modes,
++};
++
++static const struct drm_connector_funcs qcom_mdp2_conn_funcs = {
++	.reset = drm_atomic_helper_connector_reset,
++	.fill_modes = drm_helper_probe_single_connector_modes,
++	.destroy = drm_connector_cleanup,
++	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
++};
++
++static void qcom_mdp2_pipe_enable(struct drm_simple_display_pipe *pipe,
++				  struct drm_crtc_state *crtc_state,
++				  struct drm_plane_state *plane_state)
++{
++	struct qcom_mdp2 *mdp = pipe_to_mdp2(pipe);
++	struct drm_framebuffer *fb = plane_state->fb;
++	dma_addr_t addr;
++
++	if (!fb)
++		return;
++
++	addr = drm_fb_dma_get_gem_addr(fb, plane_state, 0);
++	qcom_mdp2_kick(mdp, addr, fb->pitches[0]);
++}
++
++static void qcom_mdp2_pipe_disable(struct drm_simple_display_pipe *pipe)
++{
++}
++
++static void qcom_mdp2_pipe_update(struct drm_simple_display_pipe *pipe,
++				  struct drm_plane_state *old_state)
++{
++	struct qcom_mdp2 *mdp = pipe_to_mdp2(pipe);
++	struct drm_plane_state *state = pipe->plane.state;
++	struct drm_crtc *crtc = &pipe->crtc;
++	struct drm_framebuffer *fb = state->fb;
++	struct drm_rect rect;
++
++	if (fb && crtc->state->active) {
++		if (old_state->fb != fb ||
++		    drm_atomic_helper_damage_merged(old_state, state, &rect)) {
++			dma_addr_t addr = drm_fb_dma_get_gem_addr(fb, state, 0);
++
++			qcom_mdp2_kick(mdp, addr, fb->pitches[0]);
++		}
++	}
++
++	if (crtc->state->event) {
++		spin_lock_irq(&crtc->dev->event_lock);
++		drm_crtc_send_vblank_event(crtc, crtc->state->event);
++		crtc->state->event = NULL;
++		spin_unlock_irq(&crtc->dev->event_lock);
++	}
++}
++
++static const struct drm_simple_display_pipe_funcs qcom_mdp2_pipe_funcs = {
++	.enable = qcom_mdp2_pipe_enable,
++	.disable = qcom_mdp2_pipe_disable,
++	.update = qcom_mdp2_pipe_update,
++};
++
++static const u32 qcom_mdp2_formats[] = {
++	DRM_FORMAT_RGB565,
++};
++
++static const struct drm_mode_config_funcs qcom_mdp2_mode_config_funcs = {
++	.fb_create = drm_gem_fb_create_with_dirty,
++	.atomic_check = drm_atomic_helper_check,
++	.atomic_commit = drm_atomic_helper_commit,
++};
++
++DEFINE_DRM_GEM_DMA_FOPS(qcom_mdp2_fops);
++
++static const struct drm_driver qcom_mdp2_drm_driver = {
++	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
++	.name = "qcom-mdp2",
++	.desc = "Qualcomm MSM7200A MDP 2.2 DMA2 DRM",
++	.major = 1,
++	.minor = 0,
++	.fops = &qcom_mdp2_fops,
++	DRM_GEM_DMA_DRIVER_OPS,
++	DRM_FBDEV_DMA_DRIVER_OPS,
++};
++
++static int qcom_mdp2_probe(struct platform_device *pdev)
++{
++	struct qcom_mdp2 *mdp;
++	struct drm_device *drm;
++	u32 hw_ver, dma_cfg, dma_size, dma_addr, dma_stride;
++	int ret;
++
++	mdp = devm_drm_dev_alloc(&pdev->dev, &qcom_mdp2_drm_driver,
++				 struct qcom_mdp2, drm);
++	if (IS_ERR(mdp))
++		return PTR_ERR(mdp);
++
++	drm = &mdp->drm;
++	mutex_init(&mdp->dma_lock);
++	init_completion(&mdp->dma_done);
++
++	mdp->regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(mdp->regs))
++		return PTR_ERR(mdp->regs);
++
++	mdp->irq = platform_get_irq(pdev, 0);
++	if (mdp->irq < 0)
++		return mdp->irq;
++
++	mdp->width = 480;
++	mdp->height = 800;
++	of_property_read_u32(pdev->dev.of_node, "width", &mdp->width);
++	of_property_read_u32(pdev->dev.of_node, "height", &mdp->height);
++
++	hw_ver = readl(mdp->regs + MDP_HW_VERSION);
++	dma_cfg = readl(mdp->regs + MDP_DMA_CONFIG);
++	dma_size = readl(mdp->regs + MDP_DMA2_SIZE);
++	dma_addr = readl(mdp->regs + MDP_DMA2_IBUF_ADDR);
++	dma_stride = readl(mdp->regs + MDP_DMA2_IBUF_Y_STRIDE);
++
++	dev_info(&pdev->dev,
++		 "MDP ver=0x%08x dma_cfg=0x%08x size=0x%08x addr=0x%08x stride=%u (%ux%u)\n",
++		 hw_ver, dma_cfg, dma_size, dma_addr, dma_stride,
++		 mdp->width, mdp->height);
++
++	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	/* Mask stale MDP IRQs before registering handler. */
++	writel(0, mdp->regs + MDP_INTR_ENABLE);
++	writel(~0U, mdp->regs + MDP_INTR_CLEAR);
++
++	ret = devm_request_irq(&pdev->dev, mdp->irq, qcom_mdp2_irq, 0,
++			       "qcom-mdp2", mdp);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret, "failed to request MDP IRQ\n");
++
++	ret = drmm_mode_config_init(drm);
++	if (ret)
++		return ret;
++
++	drm->mode_config.min_width = mdp->width;
++	drm->mode_config.min_height = mdp->height;
++	drm->mode_config.max_width = 2048;
++	drm->mode_config.max_height = 2048;
++	drm->mode_config.funcs = &qcom_mdp2_mode_config_funcs;
++
++	drm_connector_helper_add(&mdp->conn, &qcom_mdp2_conn_helper_funcs);
++	ret = drm_connector_init(drm, &mdp->conn, &qcom_mdp2_conn_funcs,
++				 DRM_MODE_CONNECTOR_DSI);
++	if (ret)
++		return ret;
++
++	ret = drm_simple_display_pipe_init(drm, &mdp->pipe,
++					   &qcom_mdp2_pipe_funcs,
++					   qcom_mdp2_formats,
++					   ARRAY_SIZE(qcom_mdp2_formats),
++					   NULL, &mdp->conn);
++	if (ret)
++		return ret;
++
++	drm_plane_enable_fb_damage_clips(&mdp->pipe.plane);
++	drm_mode_config_reset(drm);
++
++	platform_set_drvdata(pdev, drm);
++
++	ret = drm_dev_register(drm, 0);
++	if (ret)
++		return ret;
++
++	drm_client_setup_with_fourcc(drm, DRM_FORMAT_RGB565);
++	return 0;
++}
++
++static void qcom_mdp2_remove(struct platform_device *pdev)
++{
++	struct drm_device *drm = platform_get_drvdata(pdev);
++
++	drm_dev_unregister(drm);
++	drm_atomic_helper_shutdown(drm);
++}
++
++static const struct of_device_id qcom_mdp2_of_match[] = {
++	{ .compatible = "qcom,msm7200a-mdp" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, qcom_mdp2_of_match);
++
++static struct platform_driver qcom_mdp2_driver = {
++	.probe = qcom_mdp2_probe,
++	.remove = qcom_mdp2_remove,
++	.driver = {
++		.name = "qcom-mdp2",
++		.of_match_table = qcom_mdp2_of_match,
++	},
++};
++module_platform_driver(qcom_mdp2_driver);
++
++MODULE_DESCRIPTION("Minimal Qualcomm MSM7200A MDP 2.2 DRM/KMS driver");
++MODULE_LICENSE("GPL");

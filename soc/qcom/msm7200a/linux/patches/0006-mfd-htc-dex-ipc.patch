@@ -1,0 +1,330 @@
+diff --git a/drivers/mfd/Kconfig b/drivers/mfd/Kconfig
+index ae39cbf31..6a59613d9 100644
+--- a/drivers/mfd/Kconfig
++++ b/drivers/mfd/Kconfig
+@@ -1253,6 +1253,16 @@ config MFD_PM8XXX
+ 	  Say M here if you want to include support for PM8xxx chips as a
+ 	  module. This will build a module called "pm8xxx-core".
+ 
++config MFD_HTC_DEX
++	tristate "HTC WinCE AMSS DEX IPC core (MSM7200A)"
++	depends on ARCH_QCOM && OF
++	help
++	  Support for the HTC WinCE AMSS DEX shared-memory IPC mailbox
++	  (historically called msm_proc_comm_wince) on Qualcomm MSM7200A
++	  devices such as the HTC Touch Pro2 (Rhodium).  This MFD core
++	  serializes DEX transactions and instantiates child drivers for
++	  reboot, battery monitoring, regulators, and clocks.
++
+ config MFD_QCOM_RPM
+ 	tristate "Qualcomm Resource Power Manager (RPM)"
+ 	depends on ARCH_QCOM && OF
+diff --git a/drivers/mfd/Makefile b/drivers/mfd/Makefile
+index 865e9f12f..656b921a2 100644
+--- a/drivers/mfd/Makefile
++++ b/drivers/mfd/Makefile
+@@ -213,6 +213,7 @@ obj-$(CONFIG_MFD_SI476X_CORE)	+= si476x-core.o
+ obj-$(CONFIG_MFD_CS5535)	+= cs5535-mfd.o
+ obj-$(CONFIG_MFD_OMAP_USB_HOST)	+= omap-usb-host.o omap-usb-tll.o
+ obj-$(CONFIG_MFD_PM8XXX) 	+= qcom-pm8xxx.o ssbi.o
++obj-$(CONFIG_MFD_HTC_DEX)	+= htc-dex.o
+ obj-$(CONFIG_MFD_QCOM_RPM)	+= qcom_rpm.o
+ obj-$(CONFIG_MFD_SPMI_PMIC)	+= qcom-spmi-pmic.o
+ obj-$(CONFIG_TPS65911_COMPARATOR)	+= tps65911-comparator.o
+diff --git a/drivers/mfd/htc-dex.c b/drivers/mfd/htc-dex.c
+new file mode 100644
+index 000000000..296e1568b
+--- /dev/null
++++ b/drivers/mfd/htc-dex.c
+@@ -0,0 +1,226 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * HTC WinCE AMSS DEX (proc_comm_wince) MFD core driver for Qualcomm MSM7200A.
++ *
++ * Replaces the legacy out-of-tree msm_proc_comm_wince() global API with a
++ * standard mainline MFD controller that owns the SMEM DEX mailbox (0x01ffc000)
++ * and A2M_INT_6 doorbell (0xc0100418), serializes transactions, and populates
++ * child devices (reboot, battery, regulators, clocks) from Devicetree.
++ */
++
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/mfd/htc-dex.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/spinlock.h>
++
++#define SMEM_REBOOT_STAT_OFF	0x0a0
++#define DEX_OFF			0x100
++#define DEX_COMMAND		(DEX_OFF + 0x00)
++#define DEX_STATUS		(DEX_OFF + 0x04)
++#define DEX_SERIAL		(DEX_OFF + 0x08)
++#define DEX_SERIAL_CHECK	(DEX_OFF + 0x0c)
++#define DEX_BATT_DATA		(DEX_OFF + 0x10)
++#define DEX_DATA_IN		(DEX_OFF + 0x20)
++#define DEX_DATA_OUT		(DEX_OFF + 0x24)
++
++#define A2M_INT_6_OFF		0x018	/* 0xc0100400 + 0x18 */
++
++#define DEX_TIMEOUT_US		500000
++
++struct htc_dex {
++	struct device *dev;
++	void __iomem *smem;
++	void __iomem *a2m;
++	struct mutex lock;
++	raw_spinlock_t atomic_lock;
++};
++
++static int htc_dex_xfer_locked(struct htc_dex *dex, u8 cmd, const u32 *data_in,
++			       u32 *data_out, bool atomic)
++{
++	u32 cmd_word = cmd;
++	u32 serial, status, out;
++	int elapsed_us = 0;
++
++	if (data_in) {
++		cmd_word |= HTC_DEX_CMD_HAS_DATA;
++		writel(*data_in, dex->smem + DEX_DATA_IN);
++	} else {
++		writel(0, dex->smem + DEX_DATA_IN);
++	}
++
++	serial = readl(dex->smem + DEX_SERIAL) + 1;
++	writel(cmd_word, dex->smem + DEX_COMMAND);
++	writel(serial, dex->smem + DEX_SERIAL);
++	writel(1, dex->a2m + A2M_INT_6_OFF);
++
++	while (readl(dex->smem + DEX_SERIAL_CHECK) != serial) {
++		if (elapsed_us >= DEX_TIMEOUT_US) {
++			dev_err(dex->dev, "DEX cmd 0x%02x timed out (serial %u)\n",
++				cmd, serial);
++			return -ETIMEDOUT;
++		}
++		if (atomic) {
++			udelay(100);
++			elapsed_us += 100;
++		} else {
++			usleep_range(100, 250);
++			elapsed_us += 150;
++		}
++	}
++
++	status = readl(dex->smem + DEX_STATUS);
++	out = readl(dex->smem + DEX_DATA_OUT);
++	writel(0, dex->smem + DEX_STATUS);
++	writel(0, dex->smem + DEX_DATA_OUT);
++
++	if (status & HTC_DEX_STATUS_FAIL) {
++		dev_warn(dex->dev, "DEX cmd 0x%02x failed (status 0x%08x)\n",
++			 cmd, status);
++		return -EIO;
++	}
++
++	if (data_out)
++		*data_out = (status & HTC_DEX_STATUS_HAS_OUTPUT) ? out : 0;
++
++	return 0;
++}
++
++int htc_dex_call(struct htc_dex *dex, u8 cmd, const u32 *data_in, u32 *data_out)
++{
++	int ret;
++
++	mutex_lock(&dex->lock);
++	ret = htc_dex_xfer_locked(dex, cmd, data_in, data_out, false);
++	mutex_unlock(&dex->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(htc_dex_call);
++
++int htc_dex_call_atomic(struct htc_dex *dex, u8 cmd, const u32 *data_in,
++			u32 *data_out)
++{
++	unsigned long flags;
++	int ret;
++
++	raw_spin_lock_irqsave(&dex->atomic_lock, flags);
++	ret = htc_dex_xfer_locked(dex, cmd, data_in, data_out, true);
++	raw_spin_unlock_irqrestore(&dex->atomic_lock, flags);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(htc_dex_call_atomic);
++
++int htc_dex_read_batt_raw(struct htc_dex *dex, struct htc_dex_batt_raw *raw)
++{
++	void __iomem *batt = dex->smem + DEX_BATT_DATA;
++	int ret;
++
++	mutex_lock(&dex->lock);
++	ret = htc_dex_xfer_locked(dex, HTC_DEX_CMD_GET_BATTERY, NULL, NULL,
++				  false);
++	if (!ret) {
++		raw->batt_id = readw(batt + 0);
++		raw->batt_temp = readw(batt + 2);
++		raw->batt_vol = readw(batt + 4);
++		raw->batt_charge = readw(batt + 6);
++		raw->batt_discharge = readw(batt + 8);
++	}
++	mutex_unlock(&dex->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(htc_dex_read_batt_raw);
++
++u32 htc_dex_read_reboot_status(struct htc_dex *dex)
++{
++	return readl(dex->smem + SMEM_REBOOT_STAT_OFF);
++}
++EXPORT_SYMBOL_GPL(htc_dex_read_reboot_status);
++
++int htc_dex_vreg_set(struct htc_dex *dex, u32 vreg_mask, bool enable)
++{
++	u8 cmd = enable ? HTC_DEX_CMD_PMIC_REG_ON : HTC_DEX_CMD_PMIC_REG_OFF;
++
++	return htc_dex_call(dex, cmd, &vreg_mask, NULL);
++}
++EXPORT_SYMBOL_GPL(htc_dex_vreg_set);
++
++struct htc_dex *htc_dex_get(struct device *dev)
++{
++	struct device_node *np;
++	struct platform_device *pdev;
++	struct htc_dex *dex;
++
++	if (dev->parent &&
++	    of_device_is_compatible(dev->parent->of_node, "htc,msm7200a-dex")) {
++		dex = dev_get_drvdata(dev->parent);
++		return dex ? dex : ERR_PTR(-EPROBE_DEFER);
++	}
++
++	np = of_parse_phandle(dev->of_node, "htc,dex", 0);
++	if (!np)
++		return ERR_PTR(-ENODEV);
++
++	pdev = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!pdev)
++		return ERR_PTR(-EPROBE_DEFER);
++
++	dex = platform_get_drvdata(pdev);
++	put_device(&pdev->dev);
++	return dex ? dex : ERR_PTR(-EPROBE_DEFER);
++}
++EXPORT_SYMBOL_GPL(htc_dex_get);
++
++static int htc_dex_probe(struct platform_device *pdev)
++{
++	struct htc_dex *dex;
++	int ret;
++
++	dex = devm_kzalloc(&pdev->dev, sizeof(*dex), GFP_KERNEL);
++	if (!dex)
++		return -ENOMEM;
++
++	dex->dev = &pdev->dev;
++	mutex_init(&dex->lock);
++	raw_spin_lock_init(&dex->atomic_lock);
++
++	dex->smem = devm_platform_ioremap_resource_byname(pdev, "smem");
++	if (IS_ERR(dex->smem))
++		return PTR_ERR(dex->smem);
++
++	dex->a2m = devm_platform_ioremap_resource_byname(pdev, "a2m");
++	if (IS_ERR(dex->a2m))
++		return PTR_ERR(dex->a2m);
++
++	platform_set_drvdata(pdev, dex);
++
++	ret = devm_of_platform_populate(&pdev->dev);
++	if (ret)
++		return ret;
++
++	dev_info(&pdev->dev, "HTC MSM7200A DEX IPC MFD ready\n");
++	return 0;
++}
++
++static const struct of_device_id htc_dex_of_match[] = {
++	{ .compatible = "htc,msm7200a-dex" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, htc_dex_of_match);
++
++static struct platform_driver htc_dex_driver = {
++	.probe = htc_dex_probe,
++	.driver = {
++		.name = "htc-dex",
++		.of_match_table = htc_dex_of_match,
++	},
++};
++builtin_platform_driver(htc_dex_driver);
++
++MODULE_DESCRIPTION("HTC WinCE AMSS DEX MFD core driver");
++MODULE_LICENSE("GPL");
+diff --git a/include/linux/mfd/htc-dex.h b/include/linux/mfd/htc-dex.h
+new file mode 100644
+index 000000000..c6d7f80bf
+--- /dev/null
++++ b/include/linux/mfd/htc-dex.h
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * HTC WinCE AMSS DEX (proc_comm_wince) shared-memory IPC MFD interface.
++ *
++ * Protocol verified from HTC Rhodium (MSM7200A) WinCE OAL (nk.exe):
++ *   SMEM base 0x01ffc000:
++ *     +0x0a0  REBOOT_STATUS   (BIT(4) set by ARM9 after DEX_NOTIFY_REBOOT)
++ *     +0x100  DEX_COMMAND     (bits 7:0 = cmd, BIT(8) = HAS_DATA)
++ *     +0x104  DEX_STATUS      (BIT(8) = HAS_OUTPUT, BIT(9) = FAIL)
++ *     +0x108  DEX_SERIAL      (monotonic request counter incremented by APPS)
++ *     +0x10c  DEX_SERIAL_CHK  (echoed by ARM9 on completion)
++ *     +0x110  DEX_BATT_DATA   (5x u16 ADC readings refreshed by DEX 0x8a)
++ *     +0x120  DEX_DATA_IN     (32-bit command payload)
++ *     +0x124  DEX_DATA_OUT    (32-bit response payload)
++ *   Doorbell:
++ *     CSR + 0x418 (0xc0100418, A2M_INT_6) = 1
++ */
++
++#ifndef __LINUX_MFD_HTC_DEX_H
++#define __LINUX_MFD_HTC_DEX_H
++
++#include <linux/bits.h>
++#include <linux/types.h>
++
++struct device;
++struct htc_dex;
++
++/* Command / status flag bits verified from nk.exe */
++#define HTC_DEX_CMD_HAS_DATA		BIT(8)
++#define HTC_DEX_STATUS_HAS_OUTPUT	BIT(8)
++#define HTC_DEX_STATUS_FAIL		BIT(9)
++
++/* Well-known HTC WinCE AMSS DEX commands */
++#define HTC_DEX_CMD_POWER_OFF		0x14
++#define HTC_DEX_CMD_PMIC_REG_ON		0x15
++#define HTC_DEX_CMD_PMIC_REG_OFF	0x16
++#define HTC_DEX_CMD_GET_BATTERY		0x8a
++#define HTC_DEX_CMD_NOTIFY_REBOOT	0x8e
++
++#define HTC_DEX_REBOOT_STAT_ACK		BIT(4)
++
++struct htc_dex_batt_raw {
++	u16 batt_id;
++	u16 batt_temp;
++	u16 batt_vol;
++	u16 batt_charge;
++	u16 batt_discharge;
++};
++
++struct htc_dex *htc_dex_get(struct device *dev);
++int htc_dex_call(struct htc_dex *dex, u8 cmd, const u32 *data_in,
++		 u32 *data_out);
++int htc_dex_call_atomic(struct htc_dex *dex, u8 cmd, const u32 *data_in,
++			u32 *data_out);
++int htc_dex_read_batt_raw(struct htc_dex *dex, struct htc_dex_batt_raw *raw);
++u32 htc_dex_read_reboot_status(struct htc_dex *dex);
++int htc_dex_vreg_set(struct htc_dex *dex, u32 vreg_mask, bool enable);
++
++#endif /* __LINUX_MFD_HTC_DEX_H */

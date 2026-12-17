@@ -1,17 +1,18 @@
 diff --git a/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
 new file mode 100644
-index 000000000..58f981e44
+index 000000000..eb3117df9
 --- /dev/null
 +++ b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,118 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A (ARM1136EJ-S / ARMv6) SoC device tree.
 + *
 + * Register bases and IRQ numbers verified from HTC Rhodium (MSM7200A)
-+ * WinCE OAL (nk.exe) and live hardware inspection.
++ * WinCE OAL (nk.exe), sdhcwln.dll, and live hardware inspection.
 + */
 +
++#include <dt-bindings/gpio/gpio.h>
 +#include <dt-bindings/interrupt-controller/irq.h>
 +
 +/ {
@@ -41,6 +42,42 @@ index 000000000..58f981e44
 +		#size-cells = <1>;
 +		ranges;
 +
++		clkc: clock-controller@a8600000 {
++			compatible = "qcom,msm7200a-clk";
++			reg = <0xa8600000 0x1000>;
++			#clock-cells = <1>;
++		};
++
++		tlmm_cfg0: syscon@a9000000 {
++			compatible = "syscon";
++			reg = <0xa9000000 0x1000>;
++		};
++
++		tlmm_sh: syscon@a9100000 {
++			compatible = "syscon";
++			reg = <0xa9100000 0x1000>;
++		};
++
++		tlmm_gpio23: syscon@a9200000 {
++			compatible = "syscon";
++			reg = <0xa9200000 0x1000>;
++		};
++
++		tlmm_gpio1: syscon@a9300000 {
++			compatible = "syscon";
++			reg = <0xa9300000 0x1000>;
++		};
++
++		tlmm: gpio-controller {
++			compatible = "qcom,msm7200a-gpio";
++			gpio-controller;
++			#gpio-cells = <2>;
++			qcom,tlmm-cfg0 = <&tlmm_cfg0>;
++			qcom,tlmm-sh = <&tlmm_sh>;
++			qcom,tlmm-gpio23 = <&tlmm_gpio23>;
++			qcom,tlmm-gpio1 = <&tlmm_gpio1>;
++		};
++
 +		vic: interrupt-controller@c0000000 {
 +			compatible = "qcom,msm7200a-vic";
 +			reg = <0xc0000000 0x1000>;
@@ -55,6 +92,18 @@ index 000000000..58f981e44
 +			clock-frequency = <19200000>;
 +		};
 +
++		sdcc1: mmc@a0400000 {
++			compatible = "arm,pl18x", "arm,primecell";
++			arm,primecell-periphid = <0x00051180>;
++			reg = <0xa0400000 0x1000>;
++			interrupts = <24 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&clkc 1>, <&clkc 0>;
++			clock-names = "mclk", "apb_pclk";
++			bus-width = <4>;
++			max-frequency = <25000000>;
++			status = "disabled";
++		};
++
 +		usb: usb@a0800000 {
 +			compatible = "qcom,msm7200a-usb";
 +			reg = <0xa0800000 0x400>;
@@ -62,6 +111,13 @@ index 000000000..58f981e44
 +			dr_mode = "peripheral";
 +			phy_type = "ulpi";
 +			phys = <&usb_nop_phy>;
++			status = "disabled";
++		};
++
++		mdp: display@aa200000 {
++			compatible = "qcom,msm7200a-mdp";
++			reg = <0xaa200000 0x20000>;
++			interrupts = <19 IRQ_TYPE_LEVEL_HIGH>;
 +			status = "disabled";
 +		};
 +	};

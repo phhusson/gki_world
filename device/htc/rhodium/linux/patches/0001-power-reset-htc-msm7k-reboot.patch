@@ -1,15 +1,16 @@
 diff --git a/drivers/power/reset/Kconfig b/drivers/power/reset/Kconfig
-index 8248895ca..d637aa1d9 100644
+index 8248895ca..ac19ea041 100644
 --- a/drivers/power/reset/Kconfig
 +++ b/drivers/power/reset/Kconfig
-@@ -345,4 +345,12 @@ config POWER_MLXBF
+@@ -345,4 +345,13 @@ config POWER_MLXBF
  	help
  	  This driver supports reset or low power mode handling for Mellanox BlueField.
  
 +config POWER_RESET_HTC_MSM7K
 +	bool "HTC MSM7200A DEX warm reboot driver"
 +	depends on ARCH_MSM7200A || COMPILE_TEST
-+	depends on OF
++	depends on OF && MFD_HTC_DEX
++	select MFD_SYSCON
 +	help
 +	  Warm reboot driver for HTC MSM7200A devices (e.g. Touch Pro2 /
 +	  Rhodium) using the WinCE AMSS DEX 0x8e notification and PS_HOLD.
@@ -26,40 +27,30 @@ index 51da87e05..f3f687445 100644
 +obj-$(CONFIG_POWER_RESET_HTC_MSM7K) += htc-msm7k-reboot.o
 diff --git a/drivers/power/reset/htc-msm7k-reboot.c b/drivers/power/reset/htc-msm7k-reboot.c
 new file mode 100644
-index 000000000..915b406b2
+index 000000000..8b22b736d
 --- /dev/null
 +++ b/drivers/power/reset/htc-msm7k-reboot.c
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,112 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
-+ * HTC MSM7200A (Rhodium) warm reboot driver via WinCE AMSS DEX 0x8e + PS_HOLD.
++ * HTC MSM7200A (Rhodium) warm reboot driver via HTC DEX MFD + PS_HOLD.
 + *
 + * Verified from HTC Rhodium WinCE OAL (nk.exe OEMReset) and tested on hardware:
-+ *   1. Send DEX 0x8e (NOTIFY_REBOOT) through SMEM 0x01ffc100 + A2M_INT(6) 0xc0100418.
++ *   1. Send DEX 0x8e (NOTIFY_REBOOT) through the HTC DEX MFD.
 + *   2. Wait for ARM9 ack BIT(4) at SMEM 0x01ffc0a0 so PM7540 configures warm reset.
 + *   3. Take GPIO 25 (PS_HOLD) ownership, mux func 0, drive output low.
 + */
 +
 +#include <linux/bitops.h>
 +#include <linux/delay.h>
-+#include <linux/io.h>
++#include <linux/mfd/htc-dex.h>
++#include <linux/mfd/syscon.h>
 +#include <linux/module.h>
 +#include <linux/notifier.h>
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
 +#include <linux/reboot.h>
-+
-+#define SMEM_REBOOT_STAT_OFF	0x0a0
-+#define DEX_OFF			0x100
-+#define DEX_COMMAND		(DEX_OFF + 0x00)
-+#define DEX_STATUS		(DEX_OFF + 0x04)
-+#define DEX_SERIAL		(DEX_OFF + 0x08)
-+#define DEX_SERIAL_CHECK	(DEX_OFF + 0x0c)
-+#define DEX_DATA_IN		(DEX_OFF + 0x20)
-+#define DEX_DATA_OUT		(DEX_OFF + 0x24)
-+#define DEX_CMD_NOTIFY_REBOOT	0x8e
-+
-+#define A2M_INT_6_OFF		0x018	/* 0xc0100400 + 0x18 */
++#include <linux/regmap.h>
 +
 +#define GPIO_CFG_ADDR_OFF	0x410	/* 0xa9100000 + 0x410 */
 +#define GPIO_CFG_DATA_OFF	0x414	/* 0xa9100000 + 0x414 */
@@ -70,10 +61,9 @@ index 000000000..915b406b2
 +#define PS_HOLD_BIT		BIT(9)
 +
 +struct htc_msm7k_reboot {
-+	void __iomem *smem;
-+	void __iomem *a2m;
-+	void __iomem *gpio2_sh;
-+	void __iomem *gpio2;
++	struct htc_dex *dex;
++	struct regmap *tlmm_sh;
++	struct regmap *tlmm_gpio1;
 +	struct notifier_block nb;
 +};
 +
@@ -81,39 +71,22 @@ index 000000000..915b406b2
 +				     unsigned long mode, void *cmd)
 +{
 +	struct htc_msm7k_reboot *r = container_of(nb, struct htc_msm7k_reboot, nb);
-+	u32 serial, val;
 +	int i;
 +
-+	serial = readl(r->smem + DEX_SERIAL) + 1;
-+	writel(DEX_CMD_NOTIFY_REBOOT, r->smem + DEX_COMMAND);
-+	writel(0, r->smem + DEX_DATA_IN);
-+	writel(serial, r->smem + DEX_SERIAL);
-+	writel(1, r->a2m + A2M_INT_6_OFF);
-+
-+	for (i = 0; i < 5000; i++) {
-+		if (readl(r->smem + DEX_SERIAL_CHECK) == serial) {
-+			writel(0, r->smem + DEX_STATUS);
-+			writel(0, r->smem + DEX_DATA_OUT);
-+			break;
-+		}
-+		udelay(100);
-+	}
++	htc_dex_call_atomic(r->dex, HTC_DEX_CMD_NOTIFY_REBOOT, NULL, NULL);
 +
 +	for (i = 0; i < 2000; i++) {
-+		if (readl(r->smem + SMEM_REBOOT_STAT_OFF) & BIT(4))
++		if (htc_dex_read_reboot_status(r->dex) & HTC_DEX_REBOOT_STAT_ACK)
 +			break;
 +		mdelay(1);
 +	}
 +
-+	val = readl(r->gpio2_sh + GPIO_OWNER_1_OFF);
-+	writel(val | PS_HOLD_BIT, r->gpio2_sh + GPIO_OWNER_1_OFF);
-+	writel(PS_HOLD_GPIO, r->gpio2_sh + GPIO_CFG_ADDR_OFF);
-+	writel(0, r->gpio2_sh + GPIO_CFG_DATA_OFF);
++	regmap_update_bits(r->tlmm_sh, GPIO_OWNER_1_OFF, PS_HOLD_BIT, PS_HOLD_BIT);
++	regmap_write(r->tlmm_sh, GPIO_CFG_ADDR_OFF, PS_HOLD_GPIO);
++	regmap_write(r->tlmm_sh, GPIO_CFG_DATA_OFF, 0);
 +
-+	val = readl(r->gpio2 + GPIO_OUT_1_OFF);
-+	writel(val & ~PS_HOLD_BIT, r->gpio2 + GPIO_OUT_1_OFF);
-+	val = readl(r->gpio2 + GPIO_OE_1_OFF);
-+	writel(val | PS_HOLD_BIT, r->gpio2 + GPIO_OE_1_OFF);
++	regmap_update_bits(r->tlmm_gpio1, GPIO_OUT_1_OFF, PS_HOLD_BIT, 0);
++	regmap_update_bits(r->tlmm_gpio1, GPIO_OE_1_OFF, PS_HOLD_BIT, PS_HOLD_BIT);
 +
 +	mdelay(1000);
 +	return NOTIFY_DONE;
@@ -128,21 +101,21 @@ index 000000000..915b406b2
 +	if (!r)
 +		return -ENOMEM;
 +
-+	r->smem = devm_platform_ioremap_resource_byname(pdev, "smem");
-+	if (IS_ERR(r->smem))
-+		return PTR_ERR(r->smem);
++	r->dex = htc_dex_get(&pdev->dev);
++	if (IS_ERR(r->dex))
++		return PTR_ERR(r->dex);
 +
-+	r->a2m = devm_platform_ioremap_resource_byname(pdev, "a2m");
-+	if (IS_ERR(r->a2m))
-+		return PTR_ERR(r->a2m);
++	r->tlmm_sh = syscon_regmap_lookup_by_phandle(pdev->dev.of_node,
++						     "qcom,tlmm-sh");
++	if (IS_ERR(r->tlmm_sh))
++		return dev_err_probe(&pdev->dev, PTR_ERR(r->tlmm_sh),
++				     "failed to lookup qcom,tlmm-sh\n");
 +
-+	r->gpio2_sh = devm_platform_ioremap_resource_byname(pdev, "gpio2-sh");
-+	if (IS_ERR(r->gpio2_sh))
-+		return PTR_ERR(r->gpio2_sh);
-+
-+	r->gpio2 = devm_platform_ioremap_resource_byname(pdev, "gpio2");
-+	if (IS_ERR(r->gpio2))
-+		return PTR_ERR(r->gpio2);
++	r->tlmm_gpio1 = syscon_regmap_lookup_by_phandle(pdev->dev.of_node,
++							"qcom,tlmm-gpio1");
++	if (IS_ERR(r->tlmm_gpio1))
++		return dev_err_probe(&pdev->dev, PTR_ERR(r->tlmm_gpio1),
++				     "failed to lookup qcom,tlmm-gpio1\n");
 +
 +	r->nb.notifier_call = htc_msm7k_restart_handler;
 +	r->nb.priority = 200;

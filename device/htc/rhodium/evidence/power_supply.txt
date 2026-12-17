@@ -1,0 +1,34 @@
+--- /sys/class/power_supply/battery ---
+DEVTYPE=power_supply
+OF_NAME=battery
+OF_FULLNAME=/firmware@1ffc000/battery
+OF_COMPATIBLE_0=htc,rhodium-battery
+OF_COMPATIBLE_N=1
+POWER_SUPPLY_NAME=battery
+POWER_SUPPLY_TYPE=Battery
+POWER_SUPPLY_STATUS=Charging
+POWER_SUPPLY_PRESENT=1
+POWER_SUPPLY_TECHNOLOGY=Li-ion
+POWER_SUPPLY_VOLTAGE_MAX_DESIGN=4200000
+POWER_SUPPLY_VOLTAGE_MIN_DESIGN=3400000
+POWER_SUPPLY_VOLTAGE_NOW=4167000
+POWER_SUPPLY_CURRENT_NOW=49000
+POWER_SUPPLY_CHARGE_BEHAVIOUR=auto
+POWER_SUPPLY_CAPACITY=98
+POWER_SUPPLY_TEMP=381
+POWER_SUPPLY_TYPE=Battery
+charge_behaviour=[auto] inhibit-charge
+
+--- /sys/class/power_supply/usb ---
+DEVTYPE=power_supply
+POWER_SUPPLY_NAME=usb
+POWER_SUPPLY_TYPE=USB
+POWER_SUPPLY_ONLINE=1
+POWER_SUPPLY_CURRENT_MAX=500000
+POWER_SUPPLY_TYPE=USB
+
+--- charge_behaviour toggle test ---
+echo inhibit-charge > /sys/class/power_supply/battery/charge_behaviour
+inhibit: Discharging -197000 uA
+echo auto > /sys/class/power_supply/battery/charge_behaviour
+auto: Charging 60000 uA

@@ -11,6 +11,9 @@ patches:
   - patches/0003-clocksource-qcom-msm7k-timer.patch
   - patches/0004-usb-chipidea-msm7200a-usb2.patch
   - patches/0005-arm-dts-qcom-msm7200a-dtsi.patch
+  - patches/0006-mfd-htc-dex-ipc.patch
+  - patches/0007-drm-tiny-qcom-mdp2.patch
+  - patches/0008-clk-gpio-msm7200a-sdcc.patch
 notes: >-
   Mainline Linux 6.18.65 SoC support for Qualcomm MSM7200A (ARM1136EJ-S,
   pure ARMv6 without ARMv6K instructions).  patches/0001 enables ARCH_QCOM
@@ -20,4 +23,12 @@ notes: >-
   Peripheral Port.  patches/0002 and patches/0003 add the 64-IRQ VIC
   (0xc0000000) and 19.2 MHz DGT clocksource/clockevent (0xc0100000, IRQ 8).
   patches/0004 wires the MSM7200A ChipIdea ULPI USB peripheral controller
-  (0xa0800000, IRQ 47) into ci_hdrc_usb2.  patches/0005 adds qcom-msm7200a.dtsi.
+  (0xa0800000, IRQ 47) into ci_hdrc_usb2.  patches/0005 adds qcom-msm7200a.dtsi
+  (VIC, DGT, CLK_CTL, TLMM GPIO/syscon banks, SDCC1, USB, MDP).
+  patches/0006 adds the HTC WinCE AMSS DEX MFD bus driver (htc-dex, mainline
+  replacement for legacy msm_proc_comm_wince) over SMEM 0x01ffc000 + A2M_INT_6.
+  patches/0007 adds the minimal MDP 2.2/3.0 DRM/KMS display driver (qcom-mdp2)
+  supporting fbdev/fbcon, double buffering, and dynamic stride updates via
+  DMA_P (0xaa200000, VIC IRQ 19).  patches/0008 adds the MSM7200A CLK_CTL
+  SDCC clock driver, 122-pin TLMM GPIO/pinmux driver, and pure-PIO QCOM
+  variant ops for mainline mmci-pl18x.

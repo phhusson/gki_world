@@ -1,0 +1,705 @@
+diff --git a/drivers/clk/Kconfig b/drivers/clk/Kconfig
+index 3a1611008..e8abdf61d 100644
+--- a/drivers/clk/Kconfig
++++ b/drivers/clk/Kconfig
+@@ -502,6 +502,13 @@ config COMMON_CLK_SP7021
+ 	  Not all features of the PLL are currently supported
+ 	  by the driver.
+ 
++config CLK_QCOM_MSM7200A
++	bool "Qualcomm MSM7200A SDCC clock controller"
++	depends on ARCH_MSM7200A && COMMON_CLK && OF
++	help
++	  Minimal CCF clock provider for Qualcomm MSM7200A SDCC1/SDCC2
++	  bus and core clocks.
++
+ config COMMON_CLK_RPMI
+ 	tristate "Clock driver based on RISC-V RPMI"
+ 	depends on RISCV || COMPILE_TEST
+diff --git a/drivers/clk/Makefile b/drivers/clk/Makefile
+index 61ec08404..24da03e83 100644
+--- a/drivers/clk/Makefile
++++ b/drivers/clk/Makefile
+@@ -92,6 +92,7 @@ obj-$(CONFIG_COMMON_CLK_S2MPS11)	+= clk-s2mps11.o
+ obj-$(CONFIG_COMMON_CLK_SCMI)           += clk-scmi.o
+ obj-$(CONFIG_COMMON_CLK_SCPI)           += clk-scpi.o
+ obj-$(CONFIG_COMMON_CLK_SI5341)		+= clk-si5341.o
++obj-$(CONFIG_CLK_QCOM_MSM7200A)		+= clk-msm7200a.o
+ obj-$(CONFIG_COMMON_CLK_SI5351)		+= clk-si5351.o
+ obj-$(CONFIG_COMMON_CLK_SI514)		+= clk-si514.o
+ obj-$(CONFIG_COMMON_CLK_SI544)		+= clk-si544.o
+diff --git a/drivers/clk/clk-msm7200a.c b/drivers/clk/clk-msm7200a.c
+new file mode 100644
+index 000000000..98685071b
+--- /dev/null
++++ b/drivers/clk/clk-msm7200a.c
+@@ -0,0 +1,334 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A CLK_CTL (0xa8600000) SDCC clock provider.
++ *
++ * Register offsets, enable sequence, and M/N divider tables verified from
++ * HTC Rhodium (MSM7200A) WinCE sdhcwln.dll:
++ *   +0x000  GLBL_CLK_ENA  (BIT(7)=SDC1_H_CLK, BIT(8)=SDC2_H_CLK)
++ *   +0x0a0  SDC1_MD_REG   +0x0a4  SDC1_NS_REG
++ *   +0x0a8  SDC2_MD_REG   +0x0ac  SDC2_NS_REG
++ */
++
++#include <linux/bitops.h>
++#include <linux/clk-provider.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/spinlock.h>
++
++#define GLBL_CLK_ENA		0x000
++#define SDC1_MD_REG		0x0a0
++#define SDC1_NS_REG		0x0a4
++#define SDC2_MD_REG		0x0a8
++#define SDC2_NS_REG		0x0ac
++
++#define SDC_NS_MNCNTR_EN	BIT(8)
++#define SDC_NS_MCLK_ENA		BIT(9)
++#define SDC_NS_ROOT_ENA		BIT(11)
++#define SDC_NS_EN_MASK		(SDC_NS_MNCNTR_EN | SDC_NS_MCLK_ENA | SDC_NS_ROOT_ENA)
++
++enum {
++	MSM7200A_SDC1_H_CLK = 0,
++	MSM7200A_SDC1_CLK   = 1,
++	MSM7200A_SDC2_H_CLK = 2,
++	MSM7200A_SDC2_CLK   = 3,
++	MSM7200A_NUM_CLKS   = 4,
++};
++
++struct msm7200a_sdc_rate {
++	unsigned long rate;
++	u32 md;
++	u32 ns;
++};
++
++/* Verified verbatim from HTC Rhodium WinCE sdhcwln.dll (0x10007e9c..0x1000806c). */
++static const struct msm7200a_sdc_rate msm7200a_sdc_rates[] = {
++	{   400000, 0x0003ff9b, 0xff9e0b78 },
++	{  2000000, 0x0001ff3f, 0xff400b69 },
++	{  4000000, 0x0001ff9f, 0xffa00b69 },
++	{  8000000, 0x0001ffcf, 0xffd00b69 },
++	{ 14400000, 0x0001fffa, 0xfffb0b5c },
++	{ 19200000, 0x0002ffe5, 0xffe70b44 },
++	{ 20000000, 0x0006ff9b, 0xffa10b69 },
++	{ 25000000, 0x0001fff5, 0xfff60b44 },
++	{ 38400000, 0x0001fff3, 0xfff40b69 },
++	{ 50000000, 0x0001fffa, 0xfffb0b44 },
++};
++
++struct msm7200a_clk_h {
++	struct clk_hw hw;
++	void __iomem *base;
++	spinlock_t *lock;
++	u32 bit;
++};
++
++struct msm7200a_clk_sdc {
++	struct clk_hw hw;
++	void __iomem *base;
++	spinlock_t *lock;
++	u32 md_off;
++	u32 ns_off;
++	unsigned long cur_rate;
++};
++
++#define to_clk_h(h)	container_of(h, struct msm7200a_clk_h, hw)
++#define to_clk_sdc(h)	container_of(h, struct msm7200a_clk_sdc, hw)
++
++static int msm7200a_h_enable(struct clk_hw *hw)
++{
++	struct msm7200a_clk_h *c = to_clk_h(hw);
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(c->lock, flags);
++	val = readl(c->base + GLBL_CLK_ENA) | c->bit;
++	writel(val, c->base + GLBL_CLK_ENA);
++	spin_unlock_irqrestore(c->lock, flags);
++	return 0;
++}
++
++static void msm7200a_h_disable(struct clk_hw *hw)
++{
++	struct msm7200a_clk_h *c = to_clk_h(hw);
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(c->lock, flags);
++	val = readl(c->base + GLBL_CLK_ENA) & ~c->bit;
++	writel(val, c->base + GLBL_CLK_ENA);
++	spin_unlock_irqrestore(c->lock, flags);
++}
++
++static int msm7200a_h_is_enabled(struct clk_hw *hw)
++{
++	struct msm7200a_clk_h *c = to_clk_h(hw);
++
++	return !!(readl(c->base + GLBL_CLK_ENA) & c->bit);
++}
++
++static unsigned long msm7200a_h_recalc_rate(struct clk_hw *hw,
++					    unsigned long parent_rate)
++{
++	return 64000000;
++}
++
++static const struct clk_ops msm7200a_h_ops = {
++	.enable = msm7200a_h_enable,
++	.disable = msm7200a_h_disable,
++	.is_enabled = msm7200a_h_is_enabled,
++	.recalc_rate = msm7200a_h_recalc_rate,
++};
++
++static const struct msm7200a_sdc_rate *msm7200a_find_rate(unsigned long rate)
++{
++	const struct msm7200a_sdc_rate *best = &msm7200a_sdc_rates[0];
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(msm7200a_sdc_rates); i++) {
++		if (msm7200a_sdc_rates[i].rate <= rate)
++			best = &msm7200a_sdc_rates[i];
++	}
++	return best;
++}
++
++static int msm7200a_sdc_enable(struct clk_hw *hw)
++{
++	struct msm7200a_clk_sdc *c = to_clk_sdc(hw);
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(c->lock, flags);
++	val = readl(c->base + c->ns_off);
++	if (!val) {
++		writel(msm7200a_sdc_rates[0].md, c->base + c->md_off);
++		val = msm7200a_sdc_rates[0].ns & ~SDC_NS_EN_MASK;
++		c->cur_rate = msm7200a_sdc_rates[0].rate;
++	}
++	val |= SDC_NS_MNCNTR_EN;
++	writel(val, c->base + c->ns_off);
++	val |= SDC_NS_ROOT_ENA;
++	writel(val, c->base + c->ns_off);
++	val |= SDC_NS_MCLK_ENA;
++	writel(val, c->base + c->ns_off);
++	spin_unlock_irqrestore(c->lock, flags);
++	return 0;
++}
++
++static void msm7200a_sdc_disable(struct clk_hw *hw)
++{
++	struct msm7200a_clk_sdc *c = to_clk_sdc(hw);
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(c->lock, flags);
++	val = readl(c->base + c->ns_off);
++	val &= ~SDC_NS_MCLK_ENA;
++	writel(val, c->base + c->ns_off);
++	val &= ~SDC_NS_ROOT_ENA;
++	writel(val, c->base + c->ns_off);
++	val &= ~SDC_NS_MNCNTR_EN;
++	writel(val, c->base + c->ns_off);
++	spin_unlock_irqrestore(c->lock, flags);
++}
++
++static int msm7200a_sdc_is_enabled(struct clk_hw *hw)
++{
++	struct msm7200a_clk_sdc *c = to_clk_sdc(hw);
++
++	return (readl(c->base + c->ns_off) & SDC_NS_EN_MASK) == SDC_NS_EN_MASK;
++}
++
++static unsigned long msm7200a_sdc_recalc_rate(struct clk_hw *hw,
++					      unsigned long parent_rate)
++{
++	struct msm7200a_clk_sdc *c = to_clk_sdc(hw);
++
++	return c->cur_rate ? c->cur_rate : 400000;
++}
++
++static int msm7200a_sdc_determine_rate(struct clk_hw *hw,
++				       struct clk_rate_request *req)
++{
++	req->rate = msm7200a_find_rate(req->rate)->rate;
++	return 0;
++}
++
++static int msm7200a_sdc_set_rate(struct clk_hw *hw, unsigned long rate,
++				 unsigned long parent_rate)
++{
++	struct msm7200a_clk_sdc *c = to_clk_sdc(hw);
++	const struct msm7200a_sdc_rate *r = msm7200a_find_rate(rate);
++	unsigned long flags;
++	bool was_on;
++
++	spin_lock_irqsave(c->lock, flags);
++	was_on = (readl(c->base + c->ns_off) & SDC_NS_EN_MASK) == SDC_NS_EN_MASK;
++	writel(r->md, c->base + c->md_off);
++	writel(was_on ? r->ns : (r->ns & ~SDC_NS_EN_MASK), c->base + c->ns_off);
++	c->cur_rate = r->rate;
++	spin_unlock_irqrestore(c->lock, flags);
++	return 0;
++}
++
++static const struct clk_ops msm7200a_sdc_ops = {
++	.enable = msm7200a_sdc_enable,
++	.disable = msm7200a_sdc_disable,
++	.is_enabled = msm7200a_sdc_is_enabled,
++	.recalc_rate = msm7200a_sdc_recalc_rate,
++	.determine_rate = msm7200a_sdc_determine_rate,
++	.set_rate = msm7200a_sdc_set_rate,
++};
++
++struct msm7200a_clkc {
++	void __iomem *base;
++	spinlock_t lock;
++	struct msm7200a_clk_h sdc1_h;
++	struct msm7200a_clk_sdc sdc1;
++	struct msm7200a_clk_h sdc2_h;
++	struct msm7200a_clk_sdc sdc2;
++	struct clk_hw_onecell_data *onecell;
++};
++
++static int msm7200a_clk_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct msm7200a_clkc *cc;
++	struct clk_init_data init = {};
++	int ret;
++
++	cc = devm_kzalloc(dev, sizeof(*cc), GFP_KERNEL);
++	if (!cc)
++		return -ENOMEM;
++
++	cc->onecell = devm_kzalloc(dev, struct_size(cc->onecell, hws,
++						    MSM7200A_NUM_CLKS),
++				   GFP_KERNEL);
++	if (!cc->onecell)
++		return -ENOMEM;
++
++	cc->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(cc->base))
++		return PTR_ERR(cc->base);
++
++	spin_lock_init(&cc->lock);
++	cc->onecell->num = MSM7200A_NUM_CLKS;
++
++	/* SDC1 HCLK (PCLK) */
++	init.name = "sdc1_h_clk";
++	init.ops = &msm7200a_h_ops;
++	cc->sdc1_h.hw.init = &init;
++	cc->sdc1_h.base = cc->base;
++	cc->sdc1_h.lock = &cc->lock;
++	cc->sdc1_h.bit = BIT(7);
++	ret = devm_clk_hw_register(dev, &cc->sdc1_h.hw);
++	if (ret)
++		return ret;
++	cc->onecell->hws[MSM7200A_SDC1_H_CLK] = &cc->sdc1_h.hw;
++
++	/* SDC1 MCLK */
++	init.name = "sdc1_clk";
++	init.ops = &msm7200a_sdc_ops;
++	cc->sdc1.hw.init = &init;
++	cc->sdc1.base = cc->base;
++	cc->sdc1.lock = &cc->lock;
++	cc->sdc1.md_off = SDC1_MD_REG;
++	cc->sdc1.ns_off = SDC1_NS_REG;
++	cc->sdc1.cur_rate = 400000;
++	ret = devm_clk_hw_register(dev, &cc->sdc1.hw);
++	if (ret)
++		return ret;
++	cc->onecell->hws[MSM7200A_SDC1_CLK] = &cc->sdc1.hw;
++
++	/* SDC2 HCLK (PCLK) */
++	init.name = "sdc2_h_clk";
++	init.ops = &msm7200a_h_ops;
++	cc->sdc2_h.hw.init = &init;
++	cc->sdc2_h.base = cc->base;
++	cc->sdc2_h.lock = &cc->lock;
++	cc->sdc2_h.bit = BIT(8);
++	ret = devm_clk_hw_register(dev, &cc->sdc2_h.hw);
++	if (ret)
++		return ret;
++	cc->onecell->hws[MSM7200A_SDC2_H_CLK] = &cc->sdc2_h.hw;
++
++	/* SDC2 MCLK */
++	init.name = "sdc2_clk";
++	init.ops = &msm7200a_sdc_ops;
++	cc->sdc2.hw.init = &init;
++	cc->sdc2.base = cc->base;
++	cc->sdc2.lock = &cc->lock;
++	cc->sdc2.md_off = SDC2_MD_REG;
++	cc->sdc2.ns_off = SDC2_NS_REG;
++	cc->sdc2.cur_rate = 400000;
++	ret = devm_clk_hw_register(dev, &cc->sdc2.hw);
++	if (ret)
++		return ret;
++	cc->onecell->hws[MSM7200A_SDC2_CLK] = &cc->sdc2.hw;
++
++	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get,
++					  cc->onecell);
++	if (ret)
++		return ret;
++
++	dev_info(dev, "MSM7200A SDCC clock controller registered\n");
++	return 0;
++}
++
++static const struct of_device_id msm7200a_clk_of_match[] = {
++	{ .compatible = "qcom,msm7200a-clk" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, msm7200a_clk_of_match);
++
++static struct platform_driver msm7200a_clk_driver = {
++	.probe = msm7200a_clk_probe,
++	.driver = {
++		.name = "clk-msm7200a",
++		.of_match_table = msm7200a_clk_of_match,
++	},
++};
++builtin_platform_driver(msm7200a_clk_driver);
++
++MODULE_DESCRIPTION("Qualcomm MSM7200A SDCC clock controller");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/gpio/Kconfig b/drivers/gpio/Kconfig
+index 3b7284938..d608ac73d 100644
+--- a/drivers/gpio/Kconfig
++++ b/drivers/gpio/Kconfig
+@@ -795,6 +795,13 @@ config GPIO_VF610
+ 	help
+ 	  Say yes here to support i.MX or Vybrid vf610 GPIOs.
+ 
++config GPIO_MSM7200A
++	bool "Qualcomm MSM7200A TLMM GPIO support"
++	depends on ARCH_MSM7200A && OF_GPIO
++	select MFD_SYSCON
++	help
++	  GPIO and pinmux initialization driver for Qualcomm MSM7200A TLMM.
++
+ config GPIO_VISCONTI
+ 	tristate "Toshiba Visconti GPIO support"
+ 	depends on ARCH_VISCONTI || COMPILE_TEST
+diff --git a/drivers/gpio/Makefile b/drivers/gpio/Makefile
+index ec296fa14..a46ab1bc1 100644
+--- a/drivers/gpio/Makefile
++++ b/drivers/gpio/Makefile
+@@ -216,4 +216,5 @@ obj-$(CONFIG_GPIO_XRA1403)		+= gpio-xra1403.o
+ obj-$(CONFIG_GPIO_XTENSA)		+= gpio-xtensa.o
+ obj-$(CONFIG_GPIO_ZEVIO)		+= gpio-zevio.o
+ obj-$(CONFIG_GPIO_ZYNQ)			+= gpio-zynq.o
++obj-$(CONFIG_GPIO_MSM7200A)		+= gpio-msm7200a.o
+ obj-$(CONFIG_GPIO_ZYNQMP_MODEPIN)	+= gpio-zynqmp-modepin.o
+diff --git a/drivers/gpio/gpio-msm7200a.c b/drivers/gpio/gpio-msm7200a.c
+new file mode 100644
+index 000000000..35627029d
+--- /dev/null
++++ b/drivers/gpio/gpio-msm7200a.c
+@@ -0,0 +1,258 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A TLMM GPIO & pinmux driver.
++ *
++ * Bank layout verified from HTC Rhodium (MSM7200A) WinCE sdhcwln.dll:
++ *   Bank 0 (  0.. 15): cfg=0xa9000020/24, out=0xa9200800, oe=0xa9200810, in=0xa9200834
++ *   Bank 1 ( 16.. 42): cfg=0xa9100410/14, out=0xa9300c00, oe=0xa9300c08, in=0xa9300c20
++ *   Bank 2 ( 43.. 67): cfg=0xa9000020/24, out=0xa9200804, oe=0xa9200814, in=0xa9200838
++ *   Bank 3 ( 68.. 94): cfg=0xa9000020/24, out=0xa9200808, oe=0xa9200818, in=0xa920083c
++ *   Bank 4 ( 95..106): cfg=0xa9000020/24, out=0xa920080c, oe=0xa920081c, in=0xa9200840
++ *   Bank 5 (107..121): cfg=0xa9000020/24, out=0xa9200850, oe=0xa9200854, in=0xa9200864
++ */
++
++#include <linux/bitops.h>
++#include <linux/gpio/driver.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/spinlock.h>
++
++#define MSM7200A_NGPIO		122
++
++struct msm7200a_gpio_bank {
++	u8 start;
++	u8 end;
++	bool bank1;	/* true = tlmm_sh + tlmm_gpio1, false = tlmm_cfg0 + tlmm_gpio23 */
++	u16 out_off;
++	u16 oe_off;
++	u16 in_off;
++};
++
++static const struct msm7200a_gpio_bank msm7200a_banks[] = {
++	{   0,  15, false, 0x800, 0x810, 0x834 },
++	{  16,  42, true,  0xc00, 0xc08, 0xc20 },
++	{  43,  67, false, 0x804, 0x814, 0x838 },
++	{  68,  94, false, 0x808, 0x818, 0x83c },
++	{  95, 106, false, 0x80c, 0x81c, 0x840 },
++	{ 107, 121, false, 0x850, 0x854, 0x864 },
++};
++
++struct msm7200a_gpio {
++	struct gpio_chip gc;
++	struct regmap *tlmm_cfg0;	/* 0xa9000000 */
++	struct regmap *tlmm_sh;		/* 0xa9100000 */
++	struct regmap *tlmm_gpio23;	/* 0xa9200000 */
++	struct regmap *tlmm_gpio1;	/* 0xa9300000 */
++	spinlock_t lock;
++};
++
++static const struct msm7200a_gpio_bank *msm7200a_find_bank(unsigned int gpio,
++							   u32 *bit)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(msm7200a_banks); i++) {
++		if (gpio >= msm7200a_banks[i].start &&
++		    gpio <= msm7200a_banks[i].end) {
++			*bit = BIT(gpio - msm7200a_banks[i].start);
++			return &msm7200a_banks[i];
++		}
++	}
++	return NULL;
++}
++
++static void msm7200a_write_cfg(struct msm7200a_gpio *mg,
++			       const struct msm7200a_gpio_bank *b,
++			       unsigned int gpio, u32 cfg)
++{
++	if (b->bank1) {
++		regmap_write(mg->tlmm_sh, 0x410, gpio);
++		regmap_write(mg->tlmm_sh, 0x414, cfg);
++	} else {
++		regmap_write(mg->tlmm_cfg0, 0x020, gpio);
++		regmap_write(mg->tlmm_cfg0, 0x024, cfg);
++	}
++}
++
++static struct regmap *msm7200a_bank_rm(struct msm7200a_gpio *mg,
++				       const struct msm7200a_gpio_bank *b)
++{
++	return b->bank1 ? mg->tlmm_gpio1 : mg->tlmm_gpio23;
++}
++
++static int msm7200a_gpio_get(struct gpio_chip *gc, unsigned int offset)
++{
++	struct msm7200a_gpio *mg = gpiochip_get_data(gc);
++	u32 bit;
++	unsigned int val = 0;
++	const struct msm7200a_gpio_bank *b = msm7200a_find_bank(offset, &bit);
++
++	if (!b)
++		return -EINVAL;
++
++	regmap_read(msm7200a_bank_rm(mg, b), b->in_off, &val);
++	return !!(val & bit);
++}
++
++static int msm7200a_gpio_set(struct gpio_chip *gc, unsigned int offset, int val)
++{
++	struct msm7200a_gpio *mg = gpiochip_get_data(gc);
++	u32 bit;
++	unsigned long flags;
++	const struct msm7200a_gpio_bank *b = msm7200a_find_bank(offset, &bit);
++
++	if (!b)
++		return -EINVAL;
++
++	spin_lock_irqsave(&mg->lock, flags);
++	regmap_update_bits(msm7200a_bank_rm(mg, b), b->out_off, bit,
++			   val ? bit : 0);
++	spin_unlock_irqrestore(&mg->lock, flags);
++	return 0;
++}
++
++static int msm7200a_gpio_dir_in(struct gpio_chip *gc, unsigned int offset)
++{
++	struct msm7200a_gpio *mg = gpiochip_get_data(gc);
++	u32 bit;
++	unsigned long flags;
++	const struct msm7200a_gpio_bank *b = msm7200a_find_bank(offset, &bit);
++
++	if (!b)
++		return -EINVAL;
++
++	spin_lock_irqsave(&mg->lock, flags);
++	msm7200a_write_cfg(mg, b, offset, 0);
++	regmap_update_bits(msm7200a_bank_rm(mg, b), b->oe_off, bit, 0);
++	spin_unlock_irqrestore(&mg->lock, flags);
++	return 0;
++}
++
++static int msm7200a_gpio_dir_out(struct gpio_chip *gc, unsigned int offset,
++				 int val)
++{
++	struct msm7200a_gpio *mg = gpiochip_get_data(gc);
++	u32 bit;
++	unsigned long flags;
++	const struct msm7200a_gpio_bank *b = msm7200a_find_bank(offset, &bit);
++
++	if (!b)
++		return -EINVAL;
++
++	spin_lock_irqsave(&mg->lock, flags);
++	msm7200a_write_cfg(mg, b, offset, 0);
++	regmap_update_bits(msm7200a_bank_rm(mg, b), b->out_off, bit,
++			   val ? bit : 0);
++	regmap_update_bits(msm7200a_bank_rm(mg, b), b->oe_off, bit, bit);
++	spin_unlock_irqrestore(&mg->lock, flags);
++	return 0;
++}
++
++static void msm7200a_apply_pinmux_init(struct msm7200a_gpio *mg,
++				       struct device_node *np)
++{
++	int count, i;
++
++	count = of_property_count_u32_elems(np, "qcom,pinmux-init");
++	if (count <= 0 || (count % 3) != 0)
++		return;
++
++	for (i = 0; i < count; i += 3) {
++		u32 gpio, cfg, oe, bit;
++		const struct msm7200a_gpio_bank *b;
++		unsigned long flags;
++
++		if (of_property_read_u32_index(np, "qcom,pinmux-init", i, &gpio) ||
++		    of_property_read_u32_index(np, "qcom,pinmux-init", i + 1, &cfg) ||
++		    of_property_read_u32_index(np, "qcom,pinmux-init", i + 2, &oe))
++			continue;
++
++		b = msm7200a_find_bank(gpio, &bit);
++		if (!b)
++			continue;
++
++		spin_lock_irqsave(&mg->lock, flags);
++		msm7200a_write_cfg(mg, b, gpio, cfg);
++		regmap_update_bits(msm7200a_bank_rm(mg, b), b->oe_off, bit,
++				   oe ? bit : 0);
++		spin_unlock_irqrestore(&mg->lock, flags);
++	}
++}
++
++static int msm7200a_gpio_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct msm7200a_gpio *mg;
++	int ret;
++
++	mg = devm_kzalloc(dev, sizeof(*mg), GFP_KERNEL);
++	if (!mg)
++		return -ENOMEM;
++
++	spin_lock_init(&mg->lock);
++
++	mg->tlmm_cfg0 = syscon_regmap_lookup_by_phandle(dev->of_node,
++							"qcom,tlmm-cfg0");
++	if (IS_ERR(mg->tlmm_cfg0))
++		return dev_err_probe(dev, PTR_ERR(mg->tlmm_cfg0),
++				     "failed to lookup qcom,tlmm-cfg0\n");
++
++	mg->tlmm_sh = syscon_regmap_lookup_by_phandle(dev->of_node,
++						      "qcom,tlmm-sh");
++	if (IS_ERR(mg->tlmm_sh))
++		return dev_err_probe(dev, PTR_ERR(mg->tlmm_sh),
++				     "failed to lookup qcom,tlmm-sh\n");
++
++	mg->tlmm_gpio23 = syscon_regmap_lookup_by_phandle(dev->of_node,
++							  "qcom,tlmm-gpio23");
++	if (IS_ERR(mg->tlmm_gpio23))
++		return dev_err_probe(dev, PTR_ERR(mg->tlmm_gpio23),
++				     "failed to lookup qcom,tlmm-gpio23\n");
++
++	mg->tlmm_gpio1 = syscon_regmap_lookup_by_phandle(dev->of_node,
++							 "qcom,tlmm-gpio1");
++	if (IS_ERR(mg->tlmm_gpio1))
++		return dev_err_probe(dev, PTR_ERR(mg->tlmm_gpio1),
++				     "failed to lookup qcom,tlmm-gpio1\n");
++
++	msm7200a_apply_pinmux_init(mg, dev->of_node);
++
++	mg->gc.label = "msm7200a-tlmm";
++	mg->gc.parent = dev;
++	mg->gc.owner = THIS_MODULE;
++	mg->gc.base = 0;
++	mg->gc.ngpio = MSM7200A_NGPIO;
++	mg->gc.direction_input = msm7200a_gpio_dir_in;
++	mg->gc.direction_output = msm7200a_gpio_dir_out;
++	mg->gc.get = msm7200a_gpio_get;
++	mg->gc.set = msm7200a_gpio_set;
++
++	ret = devm_gpiochip_add_data(dev, &mg->gc, mg);
++	if (ret)
++		return ret;
++
++	dev_info(dev, "MSM7200A TLMM GPIO controller registered (%d pins)\n",
++		 MSM7200A_NGPIO);
++	return 0;
++}
++
++static const struct of_device_id msm7200a_gpio_of_match[] = {
++	{ .compatible = "qcom,msm7200a-gpio" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, msm7200a_gpio_of_match);
++
++static struct platform_driver msm7200a_gpio_driver = {
++	.probe = msm7200a_gpio_probe,
++	.driver = {
++		.name = "gpio-msm7200a",
++		.of_match_table = msm7200a_gpio_of_match,
++	},
++};
++builtin_platform_driver(msm7200a_gpio_driver);
++
++MODULE_DESCRIPTION("Qualcomm MSM7200A TLMM GPIO controller");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/mmc/host/mmci.c b/drivers/mmc/host/mmci.c
+index 416bdb184..6860e5c34 100644
+--- a/drivers/mmc/host/mmci.c
++++ b/drivers/mmc/host/mmci.c
+@@ -685,6 +685,22 @@ static u32 mmci_get_dctrl_cfg(struct mmci_host *host)
+ 	return MCI_DPSM_ENABLE | mmci_dctrl_blksz(host);
+ }
+ 
++#ifndef CONFIG_MMC_QCOM_DML
++static u32 qcom_pio_get_dctrl_cfg(struct mmci_host *host)
++{
++	return MCI_DPSM_ENABLE | (host->data->blksz << 4);
++}
++
++static struct mmci_host_ops qcom_pio_variant_ops = {
++	.get_datactrl_cfg = qcom_pio_get_dctrl_cfg,
++};
++
++void qcom_variant_init(struct mmci_host *host)
++{
++	host->ops = &qcom_pio_variant_ops;
++}
++#endif
++
+ static u32 ux500v2_get_dctrl_cfg(struct mmci_host *host)
+ {
+ 	return MCI_DPSM_ENABLE | (host->data->blksz << 16);
+diff --git a/drivers/mmc/host/mmci.h b/drivers/mmc/host/mmci.h
+index 4d3647f9e..fd59a8bd9 100644
+--- a/drivers/mmc/host/mmci.h
++++ b/drivers/mmc/host/mmci.h
+@@ -485,11 +485,7 @@ void mmci_dmae_finalize(struct mmci_host *host, struct mmc_data *data);
+ void mmci_dmae_error(struct mmci_host *host);
+ #endif
+ 
+-#ifdef CONFIG_MMC_QCOM_DML
+ void qcom_variant_init(struct mmci_host *host);
+-#else
+-static inline void qcom_variant_init(struct mmci_host *host) {}
+-#endif
+ 
+ #ifdef CONFIG_MMC_STM32_SDMMC
+ void sdmmc_variant_init(struct mmci_host *host);
