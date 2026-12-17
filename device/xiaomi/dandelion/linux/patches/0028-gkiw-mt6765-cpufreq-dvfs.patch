@@ -1,0 +1,127 @@
+diff --git a/drivers/cpufreq/cpufreq-dt-platdev.c b/drivers/cpufreq/cpufreq-dt-platdev.c
+index 47dd76acd..b62762cfc 100644
+--- a/drivers/cpufreq/cpufreq-dt-platdev.c
++++ b/drivers/cpufreq/cpufreq-dt-platdev.c
+@@ -132,6 +132,7 @@ static const struct of_device_id blocklist[] __initconst = {
+ 
+ 	{ .compatible = "mediatek,mt2701", },
+ 	{ .compatible = "mediatek,mt2712", },
++	{ .compatible = "mediatek,mt6765", },
+ 	{ .compatible = "mediatek,mt7622", },
+ 	{ .compatible = "mediatek,mt7623", },
+ 	{ .compatible = "mediatek,mt8167", },
+diff --git a/drivers/cpufreq/mediatek-cpufreq.c b/drivers/cpufreq/mediatek-cpufreq.c
+index 5d50a231f..3211c5e19 100644
+--- a/drivers/cpufreq/mediatek-cpufreq.c
++++ b/drivers/cpufreq/mediatek-cpufreq.c
+@@ -747,6 +747,7 @@ static const struct mtk_cpufreq_platform_data mt8516_platform_data = {
+ static const struct of_device_id mtk_cpufreq_machines[] __initconst __maybe_unused = {
+ 	{ .compatible = "mediatek,mt2701", .data = &mt2701_platform_data },
+ 	{ .compatible = "mediatek,mt2712", .data = &mt2701_platform_data },
++	{ .compatible = "mediatek,mt6765", .data = &mt8186_platform_data },
+ 	{ .compatible = "mediatek,mt7622", .data = &mt7622_platform_data },
+ 	{ .compatible = "mediatek,mt7623", .data = &mt7623_platform_data },
+ 	{ .compatible = "mediatek,mt7988a", .data = &mt7988_platform_data },
+diff --git a/drivers/devfreq/mtk-cci-devfreq.c b/drivers/devfreq/mtk-cci-devfreq.c
+index 4c22be728..7f54b9dd0 100644
+--- a/drivers/devfreq/mtk-cci-devfreq.c
++++ b/drivers/devfreq/mtk-cci-devfreq.c
+@@ -423,6 +423,7 @@ static const struct mtk_ccifreq_platform_data mt8186_platform_data = {
+ };
+ 
+ static const struct of_device_id mtk_ccifreq_machines[] = {
++	{ .compatible = "mediatek,mt6765-cci", .data = &mt8186_platform_data },
+ 	{ .compatible = "mediatek,mt8183-cci", .data = &mt8183_platform_data },
+ 	{ .compatible = "mediatek,mt8186-cci", .data = &mt8186_platform_data },
+ 	{ },
+diff --git a/include/dt-bindings/clock/mt6765-clk.h b/include/dt-bindings/clock/mt6765-clk.h
+index eb97e5685..aee1851b5 100644
+--- a/include/dt-bindings/clock/mt6765-clk.h
++++ b/include/dt-bindings/clock/mt6765-clk.h
+@@ -310,4 +310,11 @@
+ #define CLK_CAM_CCU			8
+ #define CLK_CAM_NR_CLK			9
+ 
++/* MCUCFG */
++
++#define CLK_MCU_MP0_SEL			0
++#define CLK_MCU_MP1_SEL			1
++#define CLK_MCU_BUS_SEL			2
++#define CLK_MCU_NR_CLK			3
++
+ #endif /* _DT_BINDINGS_CLK_MT6765_H */
+--- a/drivers/clk/mediatek/clk-mt6765.c
++++ b/drivers/clk/mediatek/clk-mt6765.c
+@@ -825,6 +825,62 @@
+ 	return r;
+ }
+ 
++static const char * const mcu_mp0_parents[] = {
++	"clk26m",
++	"armpll_l",
++	"arm_div_pll1_en",
++	"arm_div_pll2_en"
++};
++
++static const char * const mcu_mp1_parents[] = {
++	"clk26m",
++	"armpll",
++	"arm_div_pll1_en",
++	"arm_div_pll2_en"
++};
++
++static const char * const mcu_bus_parents[] = {
++	"clk26m",
++	"ccipll",
++	"arm_div_pll1_en",
++	"arm_div_pll2_en"
++};
++
++static const struct mtk_composite mcu_muxes[] = {
++	MUX(CLK_MCU_MP0_SEL, "mcu_mp0_sel", mcu_mp0_parents, 0x7A0, 9, 2),
++	MUX(CLK_MCU_MP1_SEL, "mcu_mp1_sel", mcu_mp1_parents, 0x7A4, 9, 2),
++	MUX(CLK_MCU_BUS_SEL, "mcu_bus_sel", mcu_bus_parents, 0x7C0, 9, 2),
++};
++
++static int clk_mt6765_mcu_probe(struct platform_device *pdev)
++{
++	struct clk_hw_onecell_data *clk_data;
++	struct device_node *node = pdev->dev.of_node;
++	void __iomem *base;
++	int r;
++
++	base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(base))
++		return PTR_ERR(base);
++
++	clk_data = mtk_alloc_clk_data(CLK_MCU_NR_CLK);
++	if (!clk_data)
++		return -ENOMEM;
++
++	r = mtk_clk_register_composites(&pdev->dev, mcu_muxes,
++					ARRAY_SIZE(mcu_muxes), base,
++					&mt6765_clk_lock, clk_data);
++	if (r)
++		return r;
++
++	r = of_clk_add_hw_provider(node, of_clk_hw_onecell_get, clk_data);
++	if (r)
++		pr_err("%s(): could not register clock provider: %d\n",
++		       __func__, r);
++
++	return r;
++}
++
+ static const struct of_device_id of_match_clk_mt6765[] = {
+ 	{
+ 		.compatible = "mediatek,mt6765-apmixedsys",
+@@ -836,6 +892,9 @@
+ 		.compatible = "mediatek,mt6765-infracfg",
+ 		.data = clk_mt6765_ifr_probe,
+ 	}, {
++		.compatible = "mediatek,mt6765-mcucfg",
++		.data = clk_mt6765_mcu_probe,
++	}, {
+ 		/* sentinel */
+ 	}
+ };
