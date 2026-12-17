@@ -1,0 +1,1852 @@
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -133,4 +133,13 @@ config MTK_MT6739_CCCI
+ 	  powers MD1, runs CCIF HS1/HS2 handshake, serves RPC/FS/AT mux
+ 	  channels, and exposes CLDMA data as ccmni0.
+ 
++config MTK_MT6739_CONSYS
++	tristate "MediaTek MT6739 CONSYS/BTIF/WMT/BT driver"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on BT
++	help
++	  CONSYS power/reset, BTIF PIO, STP/WMT patch loader, and
++	  Bluetooth HCI driver for the MT6739 integrated connectivity
++	  subsystem.
++
+ endmenu
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -12,5 +12,6 @@ obj-$(CONFIG_MTK_MT6739_DEVINFO) += mt6739-devinfo.o
+ obj-$(CONFIG_MTK_MT6739_LOGSTORE) += mt6739-logstore.o
+ obj-$(CONFIG_MTK_MT6739_EMI_BWMON) += mt6739-emi-bwmon.o
+ obj-$(CONFIG_MTK_MT6739_CCCI) += mt6739-ccci.o
++obj-$(CONFIG_MTK_MT6739_CONSYS) += mt6739-consys.o
+ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
+ obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
+diff --git a/drivers/net/wireless/mediatek/Kconfig b/drivers/net/wireless/mediatek/Kconfig
+index bd4db1282..183b1ca14 100644
+--- a/drivers/net/wireless/mediatek/Kconfig
++++ b/drivers/net/wireless/mediatek/Kconfig
+@@ -11,6 +11,13 @@ config WLAN_VENDOR_MEDIATEK
+ 	  your specific card in the following questions.
+ 
+ if WLAN_VENDOR_MEDIATEK
++config MTK_MT6739_WIFI
++	tristate "MediaTek MT6739 Gen2 AHB Wi-Fi support"
++	depends on MTK_MT6739_CONSYS && CFG80211
++	select CRC32
++	help
++	  Minimal Gen2 AHB Wi-Fi driver for MediaTek MT6739 CONSYS.
++
+ source "drivers/net/wireless/mediatek/mt7601u/Kconfig"
+ source "drivers/net/wireless/mediatek/mt76/Kconfig"
+ endif # WLAN_VENDOR_MEDIATEK
+diff --git a/drivers/net/wireless/mediatek/Makefile b/drivers/net/wireless/mediatek/Makefile
+index 806172659..d302f565f 100644
+--- a/drivers/net/wireless/mediatek/Makefile
++++ b/drivers/net/wireless/mediatek/Makefile
+@@ -1,3 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_MT7601U)	+= mt7601u/
+ obj-$(CONFIG_MT76_CORE)	+= mt76/
++obj-$(CONFIG_MTK_MT6739_WIFI) += mt6739-wifi.o
+diff --git a/drivers/soc/mediatek/mt6739-consys.c b/drivers/soc/mediatek/mt6739-consys.c
+new file mode 100644
+index 000000000..639e4a20c
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6739-consys.c
+@@ -0,0 +1,917 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6739 CONSYS / BTIF / STP / WMT / Bluetooth HCI driver.
++ *
++ * Powers on the MT6739 integrated CONSYS subsystem (0x18070000),
++ * brings up BTIF PIO (0x1100c000) + STP mandatory-mode framing,
++ * downloads ROMv2_lm_patch_1_0_hdr.bin & ROMv2_lm_patch_1_1_hdr.bin,
++ * exposes Bluetooth as hci0 (STP type 0), and enables the Wi-Fi
++ * subsystem (0x180f0000) via WMT FUNC_CTRL.
++ */
++
++#include <linux/arm-smccc.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/fs.h>
++#include <linux/file.h>
++#include <linux/io.h>
++#include <linux/kthread.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++#include <net/bluetooth/bluetooth.h>
++#include <net/bluetooth/hci_core.h>
++
++#define CONSYS_MCU_BASE		0x18070000
++#define CONSYS_WIFI_BASE	0x180f0000
++#define TOPRGU_BASE		0x10007000
++#define TOP_INFRA_BASE		0x10000000	/* 0x0..0xfff top, 0x1000..0x1fff infra */
++#define SPM_BASE		0x10006000
++#define BTIF_BASE		0x1100c000
++
++/* SPM CONSYS registers */
++#define SPM_PWR_STATUS		0x180
++#define SPM_PWR_STATUS_2ND	0x184
++#define SPM_CONN_PWR_CON	0x32c
++
++/* INFRACFG_AO offsets from 0x10000000 */
++#define INFRA_CG0_CLR		0x1084
++#define INFRA_CG1_CLR		0x108c
++#define INFRA_TOPAXI_PROT_SET	0x12a0
++#define INFRA_TOPAXI_PROT_CLR	0x12a4
++#define INFRA_CONN_EMI_MAP	0x1380
++#define INFRA_CONN_OSC_EN	0x1f00
++
++/* TOPRGU */
++#define WDT_SWSYSRST		0x018
++#define WDT_SWSYSRST_KEY	0x88000000u
++#define WDT_SWSYSRST_CONNSYS	BIT(12)
++
++/* CONSYS MCU registers (0x18070000) */
++#define CONSYS_CHIP_ID		0x008
++#define CONSYS_MCU_CFG		0x110
++#define CONSYS_CPUPCR		0x160
++
++/* BTIF PIO registers (0x1100c000) */
++#define BTIF_RBR		0x00
++#define BTIF_THR		0x00
++#define BTIF_IER		0x04
++#define BTIF_IIR		0x08
++#define BTIF_FIFOCTRL		0x08
++#define BTIF_FAKELCR		0x0c
++#define BTIF_LSR		0x14
++#define BTIF_SLEEP_EN		0x48
++#define BTIF_DMA_EN		0x4c
++#define BTIF_RTOCNT		0x54
++#define BTIF_TRI_LVL		0x60
++#define BTIF_WAK		0x64
++
++#define BTIF_LSR_DR		BIT(0)
++#define BTIF_LSR_THRE		BIT(5)
++
++/* MT6357 PMIC DCXO_CW00_SET */
++#define MT6357_DCXO_CW00_SET	0x78a
++#define MT6357_XO_EXTBUF2_EN_M	BIT(5)
++
++/* STP task indices */
++#define STP_TYPE_BT		0
++#define STP_TYPE_FM		1
++#define STP_TYPE_GPS		2
++#define STP_TYPE_WIFI		3
++#define STP_TYPE_WMT		4
++
++/* WMT opcodes */
++#define WMT_OP_PATCH		0x01
++#define WMT_OP_FUNC_CTRL	0x06
++#define WMT_OP_RESET		0x07
++#define WMT_OP_COEX		0x10
++
++struct mt6739_consys {
++	struct device *dev;
++	void __iomem *mcu;
++	void __iomem *wifi;
++	void __iomem *rgu;
++	void __iomem *top_infra;
++	void __iomem *spm;
++	void __iomem *btif;
++	phys_addr_t emi_phys;
++	size_t emi_size;
++	void __iomem *emi_virt;
++
++	struct mutex stp_lock;
++	struct hci_dev *hdev;
++	struct task_struct *rx_thread;
++	bool powered;
++	bool bt_on;
++	bool wifi_on;
++
++	/* WMT synchronous response buffer */
++	struct completion wmt_done;
++	u8 wmt_rx[256];
++	int wmt_rx_len;
++	u8 wmt_expected_op;
++	bool wmt_waiting;
++};
++
++static struct mt6739_consys *g_consys;
++
++/* Exposed for mt6739-wifi */
++int mt6739_consys_wifi_power(bool on);
++EXPORT_SYMBOL_GPL(mt6739_consys_wifi_power);
++
++static void consys_pmic_on(struct mt6739_consys *c)
++{
++	struct device_node *np;
++	struct platform_device *pdev;
++	struct regmap *regmap;
++	static const struct {
++		const char *name;
++		int min_uv;
++		int max_uv;
++	} rails[] = {
++		{ "vcn18", 1800000, 1800000 },
++		{ "vcn28", 2800000, 2800000 },
++		{ "vcn33", 3300000, 3300000 },
++	};
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(rails); i++) {
++		struct regulator *reg = regulator_get_optional(c->dev, rails[i].name);
++
++		if (IS_ERR(reg)) {
++			/* Fall back to looking up global regulator by supply name */
++			dev_dbg(c->dev, "regulator %s optional err=%ld\n",
++				rails[i].name, PTR_ERR(reg));
++			continue;
++		}
++		regulator_set_voltage(reg, rails[i].min_uv, rails[i].max_uv);
++		ret = regulator_enable(reg);
++		dev_info(c->dev, "regulator %s enabled ret=%d\n", rails[i].name, ret);
++	}
++
++	/* Also enable VCN18/VCN28/VCN33 & DCXO XO_EXTBUF2 directly on MT6357 regmap
++	 * so CONSYS has 1.8V/2.8V/3.3V + 26MHz co-clock even without DT supply links.
++	 */
++	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6357");
++	if (!np)
++		return;
++	pdev = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!pdev)
++		return;
++	regmap = dev_get_regmap(pdev->dev.parent, NULL);
++	if (!regmap)
++		regmap = dev_get_regmap(&pdev->dev, NULL);
++	if (regmap) {
++		/* Enable 26MHz DCXO EXTBUF2 (CONSYS co-clock) */
++		ret = regmap_write(regmap, MT6357_DCXO_CW00_SET,
++				   MT6357_XO_EXTBUF2_EN_M);
++		dev_info(c->dev, "MT6357 DCXO EXTBUF2 set ret=%d\n", ret);
++		/* Set VCN33 voltage = 3.3V (MT6357_VCN33_ANA_CON0 0x1c1c bits[9:8] = 1) */
++		regmap_update_bits(regmap, 0x1c1c, 0x300, 0x100);
++		/* Enable VCN18 (0x1a58 bit0), VCN33_BT (0x1b1c bit0), VCN33_WIFI (0x1b2a bit0) */
++		regmap_update_bits(regmap, 0x1a58, BIT(0), BIT(0));
++		regmap_update_bits(regmap, 0x1b1c, BIT(0), BIT(0));
++		regmap_update_bits(regmap, 0x1b2a, BIT(0), BIT(0));
++	}
++	platform_device_put(pdev);
++}
++
++static void consys_btif_init(struct mt6739_consys *c)
++{
++	/* Ensure BTIF clock gate is ungated (infra0 bit 31 / infra1 bit 26) */
++	writel(BIT(31), c->top_infra + INFRA_CG0_CLR);
++	writel(BIT(26), c->top_infra + INFRA_CG1_CLR);
++
++	/* PIO mode, no DMA, no sleep, clear TX/RX FIFOs, wake peer */
++	writel(0, c->btif + BTIF_IER);
++	writel(0, c->btif + BTIF_DMA_EN);
++	writel(0, c->btif + BTIF_SLEEP_EN);
++	writel(0, c->btif + BTIF_FAKELCR);
++	writel(0x06, c->btif + BTIF_FIFOCTRL);	/* CLR_TX | CLR_RX */
++	writel(0x01, c->btif + BTIF_WAK);
++	msleep(2);
++	/* Drain any stale RX bytes */
++	while (readl(c->btif + BTIF_LSR) & BTIF_LSR_DR)
++		(void)readl(c->btif + BTIF_RBR);
++}
++
++static int btif_tx_bytes(struct mt6739_consys *c, const u8 *buf, int len)
++{
++	int i, tries;
++
++	writel(0x01, c->btif + BTIF_WAK);
++	for (i = 0; i < len; i++) {
++		for (tries = 0; tries < 50000; tries++) {
++			if (readl(c->btif + BTIF_LSR) & BTIF_LSR_THRE)
++				break;
++			udelay(1);
++		}
++		if (tries == 50000)
++			return -ETIMEDOUT;
++		writel(buf[i], c->btif + BTIF_THR);
++	}
++	return len;
++}
++
++static int btif_rx_byte(struct mt6739_consys *c, u8 *out, int timeout_ms)
++{
++	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
++
++	while (time_before(jiffies, deadline)) {
++		if (readl(c->btif + BTIF_LSR) & BTIF_LSR_DR) {
++			*out = (u8)(readl(c->btif + BTIF_RBR) & 0xff);
++			return 0;
++		}
++		usleep_range(50, 150);
++	}
++	return -ETIMEDOUT;
++}
++
++/* Send an STP mandatory-mode packet:
++ * { 0x80, (type << 4) | ((len >> 8) & 0xf), len & 0xff, 0x00 } + payload + { 0x00, 0x00 }
++ */
++static int stp_send_pkt(struct mt6739_consys *c, u8 type,
++			const u8 *data, u16 len)
++{
++	u8 hdr[4], ftr[2] = { 0, 0 };
++	int ret;
++
++	hdr[0] = 0x80;
++	hdr[1] = (u8)((type << 4) | ((len >> 8) & 0x0f));
++	hdr[2] = (u8)(len & 0xff);
++	hdr[3] = 0x00;
++
++	mutex_lock(&c->stp_lock);
++	ret = btif_tx_bytes(c, hdr, 4);
++	if (ret >= 0 && len)
++		ret = btif_tx_bytes(c, data, len);
++	if (ret >= 0)
++		ret = btif_tx_bytes(c, ftr, 2);
++	mutex_unlock(&c->stp_lock);
++	return ret < 0 ? ret : 0;
++}
++
++/* Parse incoming STP frames from BTIF in a dedicated kthread */
++static int consys_rx_thread_fn(void *arg)
++{
++	struct mt6739_consys *c = arg;
++	u8 b, hdr[4], ftr[2];
++	u8 *buf;
++
++	buf = kmalloc(2048, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	while (!kthread_should_stop()) {
++		u8 type;
++		u16 len;
++		int i;
++
++		if (btif_rx_byte(c, &b, 50) < 0)
++			continue;
++		if ((b & 0x80) == 0) {
++			dev_info_ratelimited(c->dev, "STP drop non-sync byte %#02x\n", b);
++			continue;
++		}
++		hdr[0] = b;
++		if (btif_rx_byte(c, &hdr[1], 100) < 0 ||
++		    btif_rx_byte(c, &hdr[2], 100) < 0 ||
++		    btif_rx_byte(c, &hdr[3], 100) < 0)
++			continue;
++
++		type = (hdr[1] >> 4) & 0x0f;
++		len = ((u16)(hdr[1] & 0x0f) << 8) | hdr[2];
++		if (len > 2048) {
++			dev_warn(c->dev, "STP bad len=%u hdr=%02x %02x %02x %02x\n",
++				 len, hdr[0], hdr[1], hdr[2], hdr[3]);
++			continue;
++		}
++		for (i = 0; i < len; i++) {
++			if (btif_rx_byte(c, &buf[i], 100) < 0)
++				break;
++		}
++		if (i < len)
++			continue;
++		btif_rx_byte(c, &ftr[0], 100);
++		btif_rx_byte(c, &ftr[1], 100);
++
++		if (type == STP_TYPE_WMT) {
++			if (c->wmt_waiting && len >= 2 &&
++			    buf[0] == 0x02 && buf[1] == c->wmt_expected_op) {
++				int copy = min_t(int, len, sizeof(c->wmt_rx));
++
++				memcpy(c->wmt_rx, buf, copy);
++				c->wmt_rx_len = copy;
++				c->wmt_waiting = false;
++				complete(&c->wmt_done);
++			} else {
++				dev_info(c->dev, "WMT async evt len=%u: %*ph\n",
++					 len, min_t(int, len, 16), buf);
++			}
++		} else if (type == STP_TYPE_BT && c->hdev && len > 1) {
++			struct sk_buff *skb = bt_skb_alloc(len - 1, GFP_KERNEL);
++
++			if (skb) {
++				hci_skb_pkt_type(skb) = buf[0];
++				skb_put_data(skb, buf + 1, len - 1);
++				hci_recv_frame(c->hdev, skb);
++			}
++		} else if (type == 5) {
++			/* STP_TYPE_FWLOG */
++			dev_info(c->dev, "STP FWLOG len=%u: %*pE\n",
++				 len, min_t(int, len, 128), buf);
++		} else {
++			dev_info(c->dev, "STP rx type=%u len=%u: %*ph\n",
++				 type, len, min_t(int, len, 24), buf);
++		}
++	}
++
++	kfree(buf);
++	return 0;
++}
++
++static int wmt_cmd(struct mt6739_consys *c, u8 op, const u8 *param, u16 plen,
++		   u8 *evt, int evt_max, int timeout_ms)
++{
++	u8 *pkt;
++	int ret;
++
++	pkt = kmalloc(4 + plen, GFP_KERNEL);
++	if (!pkt)
++		return -ENOMEM;
++	pkt[0] = 0x01;	/* WMT CMD */
++	pkt[1] = op;
++	pkt[2] = plen & 0xff;
++	pkt[3] = (plen >> 8) & 0xff;
++	if (plen)
++		memcpy(pkt + 4, param, plen);
++
++	reinit_completion(&c->wmt_done);
++	c->wmt_rx_len = 0;
++	c->wmt_expected_op = op;
++	c->wmt_waiting = true;
++
++	ret = stp_send_pkt(c, STP_TYPE_WMT, pkt, 4 + plen);
++	kfree(pkt);
++	if (ret) {
++		c->wmt_waiting = false;
++		return ret;
++	}
++
++	if (!wait_for_completion_timeout(&c->wmt_done,
++					 msecs_to_jiffies(timeout_ms))) {
++		u32 pc1 = readl(c->mcu + CONSYS_CPUPCR);
++		u32 pc2;
++
++		udelay(500);
++		pc2 = readl(c->mcu + CONSYS_CPUPCR);
++		c->wmt_waiting = false;
++		dev_err(c->dev, "WMT cmd op=%#x timeout (cpupcr=%#x->%#x lsr=%#x)\n",
++			op, pc1, pc2, readl(c->btif + BTIF_LSR));
++		return -ETIMEDOUT;
++	}
++	if (evt && evt_max > 0)
++		memcpy(evt, c->wmt_rx, min(evt_max, c->wmt_rx_len));
++	return c->wmt_rx_len;
++}
++
++static int consys_set_patch_addr(struct mt6739_consys *c, u32 addr)
++{
++	/* Exact MT6739 (0x699) from wmt_drv.ko (.data+0xa60, patched at 0x1d354):
++	 * WMT_PATCH_ADDRESS_CMD:   0x02090240 = 0x00000000
++	 * WMT_PATCH_P_ADDRESS_CMD: 0x020904c8 = addr
++	 */
++	u8 cmd1[16] = {
++		0x01, 0x01, 0x00, 0x01,
++		0x40, 0x02, 0x09, 0x02,
++		0x00, 0x00, 0x00, 0x00,
++		0xff, 0xff, 0xff, 0xff,
++	};
++	u8 cmd2[16] = {
++		0x01, 0x01, 0x00, 0x01,
++		0xc8, 0x04, 0x09, 0x02,
++		addr & 0xff, (addr >> 8) & 0xff, (addr >> 16) & 0xff, (addr >> 24) & 0xff,
++		0xff, 0xff, 0xff, 0xff,
++	};
++	u8 evt[16];
++	int ret;
++
++	ret = wmt_cmd(c, 0x08, cmd1, sizeof(cmd1), evt, sizeof(evt), 2000);
++	dev_info(c->dev, "WMT_PATCH_ADDRESS_CMD(0x02090240=0) ret=%d evt=%*ph\n",
++		 ret, max(0, min(ret, 8)), evt);
++	if (ret < 8) {
++		dev_err(c->dev, "WMT_PATCH_ADDRESS_CMD(%#x) failed: ret=%d\n", addr, ret);
++		return -EIO;
++	}
++	ret = wmt_cmd(c, 0x08, cmd2, sizeof(cmd2), evt, sizeof(evt), 2000);
++	dev_info(c->dev, "WMT_PATCH_P_ADDRESS_CMD(0x020904c8=%#x) ret=%d evt=%*ph\n",
++		 addr, ret, max(0, min(ret, 8)), evt);
++	if (ret < 8) {
++		dev_err(c->dev, "WMT_PATCH_P_ADDRESS_CMD(%#x) failed: ret=%d\n", addr, ret);
++		return -EIO;
++	}
++	return 0;
++}
++
++static int consys_download_patch_file(struct mt6739_consys *c, const char *path,
++				      bool is_first, bool is_final)
++{
++	struct file *f;
++	loff_t size, pos = 28;	/* Skip 28-byte (0x1c) MediaTek ROMv2 patch header */
++	u8 *buf, *chunk;
++	const int max_frag = 1000;
++	u32 addr;
++	int ret = 0, frag = 0;
++
++	f = filp_open(path, O_RDONLY, 0);
++	if (IS_ERR(f)) {
++		dev_err(c->dev, "open patch %s failed: %ld\n", path, PTR_ERR(f));
++		return PTR_ERR(f);
++	}
++	size = i_size_read(file_inode(f));
++	if (size <= 28) {
++		filp_close(f, NULL);
++		return -EINVAL;
++	}
++	buf = vmalloc(size);
++	chunk = kmalloc(1 + max_frag, GFP_KERNEL);
++	if (!buf || !chunk) {
++		vfree(buf);
++		kfree(chunk);
++		filp_close(f, NULL);
++		return -ENOMEM;
++	}
++	{
++		loff_t rpos = 0;
++		ssize_t rd = kernel_read(f, buf, size, &rpos);
++
++		filp_close(f, NULL);
++		if (rd != size) {
++			vfree(buf);
++			kfree(chunk);
++			return -EIO;
++		}
++	}
++
++	/* Target address from ROMv2 header bytes 0x19..0x1b: {0x00, b1, b2, b3} */
++	addr = ((u32)buf[0x19] << 8) | ((u32)buf[0x1a] << 16) | ((u32)buf[0x1b] << 24);
++	dev_info(c->dev, "downloading patch %s (seq=%u/%u addr=%#x payload=%lld)\n",
++		 path, buf[0x18] & 0xf, buf[0x18] >> 4, addr, (long long)(size - 30));
++	ret = consys_set_patch_addr(c, addr);
++	if (ret) {
++		vfree(buf);
++		kfree(chunk);
++		return ret;
++	}
++
++	while (pos < size) {
++		int n = min_t(loff_t, max_frag, size - pos);
++		u8 flag, evt[16];
++		int elen;
++
++		if (pos == 28 && pos + n >= size)
++			flag = (is_first && is_final) ? 0x00 :
++			       is_first ? 0x01 :
++			       is_final ? 0x03 : 0x02;
++		else if (pos == 28)
++			flag = is_first ? 0x01 : 0x02;
++		else if (pos + n >= size)
++			flag = is_final ? 0x03 : 0x02;
++		else
++			flag = 0x02;	/* middle */
++
++		chunk[0] = flag;
++		memcpy(chunk + 1, buf + pos, n);
++		elen = wmt_cmd(c, WMT_OP_PATCH, chunk, 1 + n, evt, sizeof(evt),
++			       flag == 0x03 ? 6000 : 2000);
++		if (elen < 5 || evt[4] != 0x00) {
++			dev_err(c->dev, "patch %s frag %d (flag=%u) failed: elen=%d evt=%*ph\n",
++				path, frag, flag, elen, max(0, min(elen, 8)), evt);
++			ret = -EIO;
++			break;
++		}
++		pos += n;
++		frag++;
++	}
++
++	if (!ret)
++		dev_info(c->dev, "patch %s OK (%d frags)\n", path, frag);
++	vfree(buf);
++	kfree(chunk);
++	return ret;
++}
++
++static int consys_power_on(struct mt6739_consys *c)
++{
++	u32 v, id = 0, pc1, pc2;
++	u8 evt[32];
++	int i, ret;
++
++	if (c->powered)
++		return 0;
++
++	/* 1. PMIC rails (VCN18/VCN28/VCN33) + 26MHz DCXO EXTBUF2 */
++	consys_pmic_on(c);
++	msleep(5);
++
++	/* 2. Assert CONSYS SW reset (TOPRGU WDT_SWSYSRST bit 12) */
++	v = readl(c->rgu + WDT_SWSYSRST);
++	writel((v | WDT_SWSYSRST_CONNSYS) | WDT_SWSYSRST_KEY,
++	       c->rgu + WDT_SWSYSRST);
++
++	/* 3. Exact MT6739 spm_mtcmos_ctrl_conn power-on sequence */
++	writel(readl(c->spm + SPM_CONN_PWR_CON) | 0x4u,
++	       c->spm + SPM_CONN_PWR_CON);
++	writel(readl(c->spm + SPM_CONN_PWR_CON) | 0x8u,
++	       c->spm + SPM_CONN_PWR_CON);
++	for (i = 0; i < 1000; i++) {
++		if ((readl(c->spm + SPM_PWR_STATUS) & BIT(1)) &&
++		    (readl(c->spm + SPM_PWR_STATUS_2ND) & BIT(1)))
++			break;
++		udelay(10);
++	}
++	if (i == 1000) {
++		dev_err(c->dev, "CONSYS MTCMOS timeout (sta=%#x)\n",
++			readl(c->spm + SPM_PWR_STATUS));
++		return -ETIMEDOUT;
++	}
++	writel(readl(c->spm + SPM_CONN_PWR_CON) & ~0x10u,
++	       c->spm + SPM_CONN_PWR_CON);
++	writel(readl(c->spm + SPM_CONN_PWR_CON) & ~0x2u,
++	       c->spm + SPM_CONN_PWR_CON);
++	writel(readl(c->spm + SPM_CONN_PWR_CON) | 0x1u,
++	       c->spm + SPM_CONN_PWR_CON);
++	/* Release INFRA bus protect bits 13 & 14 (0x6000) */
++	writel(0x6000, c->top_infra + INFRA_TOPAXI_PROT_CLR);
++
++	/* 4. Program CONSYS EMI mapping (exact wmt_drv.ko: ubfx(phys,21,13) | 0x2000)
++	 *    and unlock EMI MPU regions 21 (Wi-Fi EMI: +0..+0x7ffff, apc=0x00b6da2d)
++	 *    and 22 (CONSYS EMI: +0x80000..end, apc=0x04b6da28) via ATF SMC 0xc2000208/0xc2000209 */
++	if (c->emi_phys) {
++		struct arm_smccc_res smc_res;
++		u64 wifi_start = c->emi_phys;
++		u64 wifi_end = c->emi_phys + 0x7ffff;
++		u32 wifi_apc = (0x00b6da28u & 0x04ffffffu) | (21u << 27);
++		u64 emi_start = c->emi_phys + 0x80000;
++		u64 emi_end = c->emi_phys + c->emi_size - 1;
++		u32 region_apc = (0x04b6da28u & 0x04ffffffu) | (22u << 27);
++
++		arm_smccc_smc(0xc2000208, 4, 0, 0, 0, 0, 0, 0, &smc_res);
++		arm_smccc_smc(0xc2000209,
++			      (u32)(wifi_start >> 16), (u32)(wifi_end >> 16),
++			      wifi_apc, 0, 0, 0, 0, &smc_res);
++		arm_smccc_smc(0xc2000208, 4, 0, 0, 0, 0, 0, 0, &smc_res);
++		arm_smccc_smc(0xc2000209,
++			      (u32)(emi_start >> 16), (u32)(emi_end >> 16),
++			      region_apc, 0, 0, 0, 0, &smc_res);
++		v = readl(c->top_infra + INFRA_CONN_EMI_MAP);
++		v |= ((u32)((c->emi_phys >> 21) & 0x1fff)) | 0x2000u;
++		writel(v, c->top_infra + INFRA_CONN_EMI_MAP);
++		dev_info(c->dev, "CONSYS EMI phys=%#llx map_reg=%#x mpu_smc=%#lx\n",
++			 (unsigned long long)c->emi_phys,
++			 readl(c->top_infra + INFRA_CONN_EMI_MAP),
++			 smc_res.a0);
++	}
++
++	/* 5. Pulse INFRA_CONN_OSC_EN (0x10001f00 bit 9) */
++	writel(readl(c->top_infra + INFRA_CONN_OSC_EN) & ~BIT(9),
++	       c->top_infra + INFRA_CONN_OSC_EN);
++	usleep_range(1000, 1500);
++	writel(readl(c->top_infra + INFRA_CONN_OSC_EN) | BIT(9),
++	       c->top_infra + INFRA_CONN_OSC_EN);
++
++	/* 6. Deassert CONSYS SW reset */
++	v = readl(c->rgu + WDT_SWSYSRST);
++	writel((v & ~(WDT_SWSYSRST_CONNSYS | 0xff000000u)) | WDT_SWSYSRST_KEY,
++	       c->rgu + WDT_SWSYSRST);
++	msleep(10);
++
++	/* 7. Poll CONSYS Chip ID (0x18070008), set MCU_CFG bit 18, verify CPUPCR */
++	for (i = 0; i < 20; i++) {
++		id = readl(c->mcu + CONSYS_CHIP_ID);
++		if (id == 0x0699 || id == 0x6739)
++			break;
++		msleep(20);
++	}
++	writel(readl(c->mcu + CONSYS_MCU_CFG) | BIT(18),
++	       c->mcu + CONSYS_MCU_CFG);
++	msleep(10);
++	pc1 = readl(c->mcu + CONSYS_CPUPCR);
++	msleep(5);
++	pc2 = readl(c->mcu + CONSYS_CPUPCR);
++	dev_info(c->dev, "CONSYS alive: chip_id=%#x cpupcr=%#x -> %#x pwr_con=%#x btif_lsr=%#x\n",
++		 id, pc1, pc2, readl(c->spm + SPM_CONN_PWR_CON),
++		 readl(c->btif + BTIF_LSR));
++	if (!id || id == 0xffffffff)
++		return -ENODEV;
++
++	/* 8. Init BTIF PIO + start STP RX thread */
++	consys_btif_init(c);
++	dev_info(c->dev, "BTIF after init: lsr=%#x iir=%#x dma=%#x sleep=%#x\n",
++		 readl(c->btif + BTIF_LSR), readl(c->btif + BTIF_IIR),
++		 readl(c->btif + BTIF_DMA_EN), readl(c->btif + BTIF_SLEEP_EN));
++	if (!c->rx_thread) {
++		c->rx_thread = kthread_run(consys_rx_thread_fn, c, "mt6739-stp-rx");
++		if (IS_ERR(c->rx_thread)) {
++			ret = PTR_ERR(c->rx_thread);
++			c->rx_thread = NULL;
++			return ret;
++		}
++	}
++
++	/* 9. WMT RESET handshake (exact wmt_drv.ko: 01 07 01 00 04 -> 02 07 01 00 00) */
++	{
++		u8 rst_param = 0x04;
++
++		ret = wmt_cmd(c, WMT_OP_RESET, &rst_param, 1, evt, sizeof(evt), 2000);
++		dev_info(c->dev, "WMT RESET ret=%d evt=%*ph (btif_lsr=%#x cpupcr=%#x)\n",
++			 ret, max(0, min(ret, 12)), evt,
++			 readl(c->btif + BTIF_LSR), readl(c->mcu + CONSYS_CPUPCR));
++		if (ret < 0)
++			return ret;
++	}
++
++	/* 9b. Power on CONSYS DLM/ILM SRAM banks (0x80100060) & boost MCU clk to 138.67MHz
++	 *     Exact sequence from wmt_drv.ko (.data+0xa60: x19+0x118..0x168, x19+0x230..0x258)
++	 */
++	{
++		static const u8 dlm1[] = { 0x01, 0x01, 0x00, 0x01, 0x60, 0x00, 0x10, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00 };
++		static const u8 dlm2[] = { 0x01, 0x01, 0x00, 0x01, 0x60, 0x00, 0x10, 0x80, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x00 };
++		static const u8 dlm3[] = { 0x01, 0x01, 0x00, 0x01, 0x60, 0x00, 0x10, 0x80, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00 };
++		static const u8 clk_en[] = { 0x01, 0x01, 0x00, 0x01, 0x34, 0x03, 0x00, 0x80, 0x00, 0x00, 0x01, 0x00, 0xff, 0xff, 0xff, 0xff };
++		static const u8 clk_138[] = { 0x01, 0x01, 0x00, 0x01, 0x0c, 0x01, 0x00, 0x80, 0x59, 0x4d, 0x84, 0x00, 0xff, 0xff, 0xff, 0xff };
++
++		wmt_cmd(c, 0x08, dlm1, sizeof(dlm1), evt, sizeof(evt), 2000);
++		wmt_cmd(c, 0x08, dlm2, sizeof(dlm2), evt, sizeof(evt), 2000);
++		wmt_cmd(c, 0x08, dlm3, sizeof(dlm3), evt, sizeof(evt), 2000);
++		wmt_cmd(c, 0x08, clk_en, sizeof(clk_en), evt, sizeof(evt), 2000);
++		wmt_cmd(c, 0x08, clk_138, sizeof(clk_138), evt, sizeof(evt), 2000);
++		dev_info(c->dev, "CONSYS DLM powered on & MCU clk=138.67MHz\n");
++	}
++
++	/* 10. Download BOTH ROMv2 patch sections in order:
++	 *     seq 1 (1_1 -> 0xf00a0000), WMT RESET, then seq 2 (1_0 -> 0x00060000), WMT RESET */
++	ret = consys_download_patch_file(c, "/ro_vendor/firmware/ROMv2_lm_patch_1_1_hdr.bin", true, true);
++	if (ret)
++		return ret;
++	{
++		u8 rst_param = 0x04;
++
++		ret = wmt_cmd(c, WMT_OP_RESET, &rst_param, 1, evt, sizeof(evt), 2000);
++		dev_info(c->dev, "WMT RESET(after 1_1) ret=%d evt=%*ph\n",
++			 ret, max(0, min(ret, 8)), evt);
++		if (ret < 0)
++			return ret;
++	}
++	ret = consys_download_patch_file(c, "/ro_vendor/firmware/ROMv2_lm_patch_1_0_hdr.bin", true, true);
++	if (ret)
++		return ret;
++	{
++		u8 rst_param = 0x04;
++		static const u8 clk_26[] = { 0x01, 0x01, 0x00, 0x01, 0x0c, 0x01, 0x00, 0x80, 0x00, 0x4d, 0x84, 0x00, 0xff, 0xff, 0xff, 0xff };
++		static const u8 clk_dis[] = { 0x01, 0x01, 0x00, 0x01, 0x34, 0x03, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff };
++
++		ret = wmt_cmd(c, WMT_OP_RESET, &rst_param, 1, evt, sizeof(evt), 2000);
++		dev_info(c->dev, "WMT RESET(after 1_0) ret=%d evt=%*ph\n",
++			 ret, max(0, min(ret, 8)), evt);
++		if (ret < 0)
++			return ret;
++		wmt_cmd(c, 0x08, clk_26, sizeof(clk_26), evt, sizeof(evt), 2000);
++		wmt_cmd(c, 0x08, clk_dis, sizeof(clk_dis), evt, sizeof(evt), 2000);
++	}
++	/* 10b. WMT_SOC.cfg coex_wmt_ant_mode=1 & co_clock_flag=1 */
++	{
++		static const u8 ant_mode[] = { 0x01, 0x01 };
++		static const u8 co_clk[] = { 0x14, 0x01 };
++		static const u8 wifi_ext[] = { 0x0d, 0x00, 0x00 };
++
++		ret = wmt_cmd(c, WMT_OP_COEX, ant_mode, sizeof(ant_mode), evt, sizeof(evt), 2000);
++		dev_info(c->dev, "WMT COEX ant_mode=1 ret=%d evt=%*ph\n",
++			 ret, max(0, min(ret, 8)), evt);
++		ret = wmt_cmd(c, WMT_OP_COEX, co_clk, sizeof(co_clk), evt, sizeof(evt), 2000);
++		dev_info(c->dev, "WMT COEX co_clk=1 ret=%d evt=%*ph\n",
++			 ret, max(0, min(ret, 8)), evt);
++		wmt_cmd(c, WMT_OP_COEX, wifi_ext, sizeof(wifi_ext), evt, sizeof(evt), 2000);
++	}
++	/* 10c. Start RF calibration data (exact wmt_drv.ko x19+0x588: 01 14 01 00 01 -> 02 14 02 00 00 01) */
++	{
++		u8 cal_param = 0x01;
++
++		ret = wmt_cmd(c, 0x14, &cal_param, 1, evt, sizeof(evt), 5000);
++		dev_info(c->dev, "WMT RF_CAL ret=%d evt=%*ph\n",
++			 ret, max(0, min(ret, 8)), evt);
++	}
++	msleep(20);
++
++	c->powered = true;
++	dev_info(c->dev, "MT6739 CONSYS powered and patched!\n");
++	return 0;
++}
++
++static int consys_func_ctrl(struct mt6739_consys *c, u8 subsys, bool on)
++{
++	u8 param[2] = { subsys, on ? 1 : 0 };
++	u8 evt[16];
++	int ret;
++
++	ret = consys_power_on(c);
++	if (ret)
++		return ret;
++
++	ret = wmt_cmd(c, WMT_OP_FUNC_CTRL, param, 2, evt, sizeof(evt), 3000);
++	dev_info(c->dev, "WMT FUNC_CTRL subsys=%u on=%u ret=%d evt=%*ph\n",
++		 subsys, on, ret, max(0, min(ret, 8)), evt);
++	if (ret < 5 || evt[4] != 0x00)
++		return -EIO;
++	return 0;
++}
++
++int mt6739_consys_wifi_power(bool on)
++{
++	if (!g_consys)
++		return -ENODEV;
++	return consys_func_ctrl(g_consys, 3, on);
++}
++
++/* Bluetooth HCI driver callbacks */
++static int consys_hci_open(struct hci_dev *hdev)
++{
++	struct mt6739_consys *c = hci_get_drvdata(hdev);
++	int ret;
++
++	if (!c->powered)
++		return -EAGAIN;
++	ret = consys_func_ctrl(c, 0, true);
++	if (!ret)
++		c->bt_on = true;
++	return ret;
++}
++
++static int consys_hci_close(struct hci_dev *hdev)
++{
++	struct mt6739_consys *c = hci_get_drvdata(hdev);
++
++	if (c->bt_on) {
++		consys_func_ctrl(c, 0, false);
++		c->bt_on = false;
++	}
++	return 0;
++}
++
++static int consys_hci_flush(struct hci_dev *hdev)
++{
++	return 0;
++}
++
++static int consys_hci_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
++{
++	struct mt6739_consys *c = hci_get_drvdata(hdev);
++	u8 *buf;
++	int ret;
++
++	buf = kmalloc(1 + skb->len, GFP_KERNEL);
++	if (!buf) {
++		kfree_skb(skb);
++		return -ENOMEM;
++	}
++	buf[0] = hci_skb_pkt_type(skb);
++	memcpy(buf + 1, skb->data, skb->len);
++	ret = stp_send_pkt(c, STP_TYPE_BT, buf, 1 + skb->len);
++	kfree(buf);
++	kfree_skb(skb);
++	return ret;
++}
++
++static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t count)
++{
++	struct mt6739_consys *c = dev_get_drvdata(dev);
++	int ret = consys_power_on(c);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(boot);
++
++static ssize_t bt_store(struct device *dev, struct device_attribute *attr,
++			const char *buf, size_t count)
++{
++	struct mt6739_consys *c = dev_get_drvdata(dev);
++	int ret = consys_func_ctrl(c, 0, buf[0] != '0');
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(bt);
++
++static ssize_t wifi_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t count)
++{
++	struct mt6739_consys *c = dev_get_drvdata(dev);
++	int ret = consys_func_ctrl(c, 3, buf[0] != '0');
++
++	if (!ret && buf[0] != '0') {
++		dev_info(c->dev, "WIFI HIF 0x180f0000: chip_id=%#x whlpcr=%#x whcr=%#x whisr=%#x\n",
++			 readl(c->wifi + 0x00), readl(c->wifi + 0x04),
++			 readl(c->wifi + 0x0c), readl(c->wifi + 0x10));
++	}
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(wifi);
++
++static struct attribute *consys_attrs[] = {
++	&dev_attr_boot.attr,
++	&dev_attr_bt.attr,
++	&dev_attr_wifi.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(consys);
++
++static int mt6739_consys_probe(struct platform_device *pdev)
++{
++	struct mt6739_consys *c;
++	struct device_node *rmem_np;
++	struct reserved_mem *rmem;
++	struct hci_dev *hdev;
++	int ret;
++
++	c = devm_kzalloc(&pdev->dev, sizeof(*c), GFP_KERNEL);
++	if (!c)
++		return -ENOMEM;
++	c->dev = &pdev->dev;
++	mutex_init(&c->stp_lock);
++	init_completion(&c->wmt_done);
++
++	c->mcu = devm_ioremap(&pdev->dev, CONSYS_MCU_BASE, 0x1000);
++	c->wifi = devm_ioremap(&pdev->dev, CONSYS_WIFI_BASE, 0x100);
++	c->rgu = devm_ioremap(&pdev->dev, TOPRGU_BASE, 0x100);
++	c->top_infra = devm_ioremap(&pdev->dev, TOP_INFRA_BASE, 0x2000);
++	c->spm = devm_ioremap(&pdev->dev, SPM_BASE, 0x1000);
++	c->btif = devm_ioremap(&pdev->dev, BTIF_BASE, 0x1000);
++	if (!c->mcu || !c->wifi || !c->rgu || !c->top_infra || !c->spm || !c->btif)
++		return -ENOMEM;
++
++	/* Locate consys-reserve-memory (2 MiB aligned no-map region) */
++	rmem_np = of_find_compatible_node(NULL, NULL, "mediatek,consys-reserve-memory");
++	if (rmem_np) {
++		rmem = of_reserved_mem_lookup(rmem_np);
++		of_node_put(rmem_np);
++		if (rmem) {
++			c->emi_phys = rmem->base;
++			c->emi_size = rmem->size;
++			c->emi_virt = devm_ioremap(&pdev->dev, c->emi_phys, c->emi_size);
++			dev_info(&pdev->dev, "reserved EMI %#llx+%#zx\n",
++				 (unsigned long long)c->emi_phys, c->emi_size);
++		}
++	}
++
++	platform_set_drvdata(pdev, c);
++	g_consys = c;
++
++	ret = sysfs_create_groups(&pdev->dev.kobj, consys_groups);
++	if (ret)
++		return ret;
++
++	/* Register Bluetooth hci0 */
++	hdev = hci_alloc_dev();
++	if (hdev) {
++		hdev->bus = HCI_VIRTUAL;
++		hci_set_drvdata(hdev, c);
++		hdev->open = consys_hci_open;
++		hdev->close = consys_hci_close;
++		hdev->flush = consys_hci_flush;
++		hdev->send = consys_hci_send_frame;
++		SET_HCIDEV_DEV(hdev, &pdev->dev);
++		if (hci_register_dev(hdev) < 0) {
++			hci_free_dev(hdev);
++		} else {
++			c->hdev = hdev;
++			dev_info(&pdev->dev, "registered Bluetooth %s\n", hdev->name);
++		}
++	}
++
++	dev_info(&pdev->dev, "MT6739 CONSYS driver ready\n");
++	return 0;
++}
++
++static const struct of_device_id mt6739_consys_of_match[] = {
++	{ .compatible = "mediatek,mt6739-consys" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6739_consys_of_match);
++
++static struct platform_driver mt6739_consys_driver = {
++	.probe = mt6739_consys_probe,
++	.driver = {
++		.name = "mt6739-consys",
++		.of_match_table = mt6739_consys_of_match,
++	},
++};
++module_platform_driver(mt6739_consys_driver);
++MODULE_LICENSE("GPL");
+diff --git a/drivers/net/wireless/mediatek/mt6739-wifi.c b/drivers/net/wireless/mediatek/mt6739-wifi.c
+new file mode 100644
+index 000000000..55af4f6d6
+--- /dev/null
++++ b/drivers/net/wireless/mediatek/mt6739-wifi.c
+@@ -0,0 +1,869 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6739 Gen2 AHB Wi-Fi driver (0x180f0000).
++ *
++ * Powers on Wi-Fi via mt6739-consys (WMT FUNC_CTRL subsys=3), takes
++ * HIF ownership, downloads WIFI_RAM_CODE_6755 ("MTKW" 4-section image)
++ * over WTDR0/WRDR0 PIO, starts Wi-Fi firmware at 0x0006a000, waits for
++ * WCIR WLAN_READY (BIT(21)), queries NIC capability & MAC address,
++ * and registers a cfg80211 wlan0 interface with live scan support.
++ */
++
++#include <linux/completion.h>
++#include <linux/crc32.h>
++#include <linux/delay.h>
++#include <linux/etherdevice.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/ieee80211.h>
++#include <linux/io.h>
++#include <linux/kthread.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/netdevice.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++#include <linux/workqueue.h>
++#include <net/cfg80211.h>
++
++extern int mt6739_consys_wifi_power(bool on);
++
++/* MT6739 Gen2 AHB HIF registers (0x180f0000) */
++#define HIF_WCIR		0x00
++#define   WCIR_CHIP_ID_MASK	0x0000ffff
++#define   WCIR_POR_INDICATOR	BIT(20)
++#define   WCIR_WLAN_READY	BIT(21)
++#define HIF_WHLPCR		0x04
++#define   WHLPCR_INT_EN_SET	BIT(0)
++#define   WHLPCR_INT_EN_CLR	BIT(1)
++#define   WHLPCR_FW_OWN_REQ_SET	BIT(8)	/* Read: 1 = DRV_OWN */
++#define   WHLPCR_FW_OWN_REQ_CLR	BIT(9)	/* Write 1 to request DRV_OWN */
++#define HIF_WHCR		0x0c
++#define HIF_WHISR		0x10
++#define HIF_WHIER		0x14
++#define HIF_WASR		0x18
++#define HIF_WTSR0		0x20
++#define HIF_WTSR1		0x24
++#define HIF_WTDR0		0x28
++#define HIF_WTDR1		0x2c
++#define HIF_WRDR0		0x30
++#define HIF_WRDR1		0x34
++#define HIF_H2DSM0R		0x38
++#define HIF_D2HRM0R		0x40
++#define HIF_WRPLR		0x50
++#define HIF_WDMACR		0x58	/* BIT(24) | (port<<20) | ALIGN(len,4) */
++
++/* INIT command IDs (firmware download phase, port WTDR0) */
++#define INIT_CMD_ID_DOWNLOAD	0x01
++#define INIT_CMD_ID_WIFI_START	0x02
++
++/* Runtime Wi-Fi command IDs (TC4 -> PQ_ID=0x50, port WTDR1) */
++#define WIFI_CMD_PQ_ID_TC4	0x50
++#define CMD_ID_SCAN_REQ_V2	0x1e
++#define CMD_ID_SCAN_CANCEL	0x1f
++#define CMD_ID_GET_NIC_CAP	0x80
++#define CMD_ID_GET_PERM_ADDR	0xc1
++
++/* HIF RX packet types (u2PacketType & 0x7) */
++#define HIF_RX_PKT_TYPE_DATA	0
++#define HIF_RX_PKT_TYPE_EVENT	1
++#define HIF_RX_PKT_TYPE_TX_LOOP	2
++#define HIF_RX_PKT_TYPE_MGMT	3
++
++struct mtkw_hdr {
++	char magic[4];		/* "MTKW" */
++	__le32 crc;
++	__le32 num_sections;
++	__le32 version;
++} __packed;
++
++struct mtkw_section {
++	__le32 file_off;
++	__le32 reserved;
++	__le32 length;
++	__le32 dest_addr;
++} __packed;
++
++struct cmd_scan_req_v2 {
++	u8 seq_num;
++	u8 network_type;	/* 0 = AIS/STA */
++	u8 scan_type;		/* 0 = passive, 1 = active */
++	u8 ssid_type;		/* 1 = wildcard, 2 = specified */
++	u8 ssid_len;
++	u8 reserved0;
++	__le16 min_dwell;
++	u8 ssid[32];
++	__le16 dwell_time;
++	u8 channel_type;	/* 1 = FULL, 2 = 2.4GHz, 4 = list */
++	u8 channel_list_num;
++	struct {
++		u8 band;
++		u8 ch;
++	} channels[32];
++	u8 reserved1[6];
++	__le16 ie_len;
++} __packed;
++
++static struct ieee80211_channel mt6739_2ghz_channels[] = {
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2412, .hw_value = 1, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2417, .hw_value = 2, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2422, .hw_value = 3, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2427, .hw_value = 4, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2432, .hw_value = 5, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2437, .hw_value = 6, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2442, .hw_value = 7, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2447, .hw_value = 8, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2452, .hw_value = 9, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2457, .hw_value = 10, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2462, .hw_value = 11, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2467, .hw_value = 12, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2472, .hw_value = 13, .max_power = 20 },
++};
++
++static struct ieee80211_rate mt6739_2ghz_rates[] = {
++	{ .bitrate = 10, .hw_value = 0 },
++	{ .bitrate = 20, .hw_value = 1 },
++	{ .bitrate = 55, .hw_value = 2 },
++	{ .bitrate = 110, .hw_value = 3 },
++	{ .bitrate = 60, .hw_value = 4 },
++	{ .bitrate = 90, .hw_value = 5 },
++	{ .bitrate = 120, .hw_value = 6 },
++	{ .bitrate = 180, .hw_value = 7 },
++	{ .bitrate = 240, .hw_value = 8 },
++	{ .bitrate = 360, .hw_value = 9 },
++	{ .bitrate = 480, .hw_value = 10 },
++	{ .bitrate = 540, .hw_value = 11 },
++};
++
++static struct ieee80211_supported_band mt6739_band_2ghz = {
++	.band = NL80211_BAND_2GHZ,
++	.channels = mt6739_2ghz_channels,
++	.n_channels = ARRAY_SIZE(mt6739_2ghz_channels),
++	.bitrates = mt6739_2ghz_rates,
++	.n_bitrates = ARRAY_SIZE(mt6739_2ghz_rates),
++};
++
++struct mt6739_wifi {
++	struct device *dev;
++	void __iomem *base;
++	int irq;
++	struct wiphy *wiphy;
++	struct net_device *ndev;
++	struct wireless_dev wdev;
++	struct task_struct *rx_thread;
++	struct mutex hif_lock;
++	struct mutex cmd_lock;
++	struct completion cmd_done;
++	bool cmd_waiting;
++	u8 cmd_wait_seq;
++	u8 cmd_rx[512];
++	int cmd_rx_len;
++	struct cfg80211_scan_request *scan_req;
++	struct delayed_work scan_timeout_work;
++	u8 scan_seq;
++	u32 mgmt_logged;
++	u32 bss_found;
++	bool fw_ready;
++	u8 seq;
++	u8 mac_addr[ETH_ALEN];
++};
++
++static int wifi_drv_own(struct mt6739_wifi *w)
++{
++	int i;
++
++	writel(WHLPCR_INT_EN_CLR, w->base + HIF_WHLPCR);
++	writel(WHLPCR_FW_OWN_REQ_CLR, w->base + HIF_WHLPCR);
++	for (i = 0; i < 200; i++) {
++		if (readl(w->base + HIF_WHLPCR) & WHLPCR_FW_OWN_REQ_SET)
++			return 0;
++		usleep_range(500, 1000);
++	}
++	dev_err(w->dev, "DRV_OWN timeout (WHLPCR=%#x WCIR=%#x)\n",
++		readl(w->base + HIF_WHLPCR), readl(w->base + HIF_WCIR));
++	return -ETIMEDOUT;
++}
++
++static void wifi_pio_write(struct mt6739_wifi *w, u32 port,
++			   const void *buf, u32 len)
++{
++	const u32 *p = buf;
++	u32 aligned = ALIGN(len, 4);
++	u32 port_id = (port == HIF_WTDR1) ? 1 : 0;
++	u32 words = aligned / 4;
++	u32 i;
++
++	mutex_lock(&w->hif_lock);
++	writel(0x01000000u | (port_id << 20) | aligned, w->base + HIF_WDMACR);
++	for (i = 0; i < words; i++)
++		writel(p[i], w->base + port);
++	mutex_unlock(&w->hif_lock);
++}
++
++static int wifi_pio_read_port(struct mt6739_wifi *w, u32 port, u32 rlen,
++			      void *buf, u32 max_len)
++{
++	u32 *p = buf;
++	u32 aligned = ALIGN(rlen, 4);
++	u32 port_id = (port == HIF_WRDR1) ? 3u : 2u;
++	u32 words = aligned / 4;
++	u32 i;
++
++	mutex_lock(&w->hif_lock);
++	writel(0x01000000u | (port_id << 20) | aligned, w->base + HIF_WDMACR);
++	for (i = 0; i < words; i++) {
++		u32 v = readl(w->base + port);
++
++		if (i * 4 < max_len)
++			p[i] = v;
++	}
++	mutex_unlock(&w->hif_lock);
++	return rlen;
++}
++
++static int wifi_pio_read_rx0_poll(struct mt6739_wifi *w, void *buf, u32 max_len,
++				  int timeout_ms)
++{
++	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
++	u32 rlen = 0;
++
++	while (time_before(jiffies, deadline)) {
++		rlen = readl(w->base + HIF_WRPLR) & 0xffff;
++		if (rlen)
++			break;
++		usleep_range(50, 150);
++	}
++	if (!rlen)
++		return -ETIMEDOUT;
++	return wifi_pio_read_port(w, HIF_WRDR0, rlen, buf, max_len);
++}
++
++static int wifi_send_cmd(struct mt6739_wifi *w, u8 cid, u8 set_query,
++			 const void *payload, u16 payload_len,
++			 void *resp, int resp_max, int timeout_ms)
++{
++	u32 total = ALIGN(8 + payload_len, 4);
++	u8 *pkt;
++	u8 seq;
++	int ret = 0;
++
++	pkt = kzalloc(total + 4, GFP_KERNEL);
++	if (!pkt)
++		return -ENOMEM;
++
++	mutex_lock(&w->cmd_lock);
++	seq = ++w->seq;
++	*(__le16 *)(pkt + 0) = cpu_to_le16(total);
++	pkt[2] = 0x00;
++	pkt[3] = WIFI_CMD_PQ_ID_TC4;
++	pkt[4] = cid;
++	pkt[5] = set_query;
++	pkt[6] = seq;
++	pkt[7] = 0x00;
++	if (payload && payload_len)
++		memcpy(pkt + 8, payload, payload_len);
++
++	if (resp && resp_max > 0) {
++		reinit_completion(&w->cmd_done);
++		w->cmd_wait_seq = seq;
++		w->cmd_rx_len = 0;
++		w->cmd_waiting = true;
++	}
++
++	wifi_pio_write(w, HIF_WTDR1, pkt, total);
++
++	if (resp && resp_max > 0) {
++		if (!wait_for_completion_timeout(&w->cmd_done,
++						 msecs_to_jiffies(timeout_ms))) {
++			w->cmd_waiting = false;
++			ret = -ETIMEDOUT;
++		} else {
++			int copy = min(w->cmd_rx_len, resp_max);
++
++			memcpy(resp, w->cmd_rx, copy);
++			ret = w->cmd_rx_len;
++		}
++	}
++
++	mutex_unlock(&w->cmd_lock);
++	kfree(pkt);
++	return ret;
++}
++
++static void wifi_finish_scan(struct mt6739_wifi *w, bool aborted)
++{
++	struct cfg80211_scan_request *req;
++	struct cfg80211_scan_info info = { .aborted = aborted };
++
++	cancel_delayed_work(&w->scan_timeout_work);
++	req = xchg(&w->scan_req, NULL);
++	if (req) {
++		dev_info(w->dev, "Wi-Fi scan complete (aborted=%d, bss_found=%u)\n",
++			 aborted, w->bss_found);
++		cfg80211_scan_done(req, &info);
++	}
++}
++
++static void wifi_scan_timeout_fn(struct work_struct *work)
++{
++	struct mt6739_wifi *w = container_of(work, struct mt6739_wifi,
++					     scan_timeout_work.work);
++	wifi_finish_scan(w, false);
++}
++
++static void wifi_handle_mgmt(struct mt6739_wifi *w, const u8 *pkt, int len)
++{
++	int off;
++	const struct ieee80211_mgmt *mgmt = NULL;
++	int mgmt_len = 0;
++	u8 ch = 0;
++	s32 signal = -6000;
++	struct ieee80211_channel *chan;
++	struct cfg80211_bss *bss;
++
++	if (len < 12 + 36)
++		return;
++	off = 12;
++	mgmt = (const struct ieee80211_mgmt *)(pkt + off);
++	mgmt_len = len - off;
++	if ((le16_to_cpu(mgmt->frame_control) & 0x00ff) != 0x0080 &&
++	    (le16_to_cpu(mgmt->frame_control) & 0x00ff) != 0x0050)
++		return;
++
++	/* Parse IEs for DS Parameter Set (ch) and trim any trailing RX status/pad */
++	{
++		const u8 *ie = mgmt->u.beacon.variable;
++		int hdr_sz = offsetof(struct ieee80211_mgmt, u.beacon.variable);
++		int ie_len = mgmt_len - hdr_sz;
++		int p = 0;
++
++		while (p + 2 <= ie_len) {
++			u8 id = ie[p];
++			u8 elen = ie[p + 1];
++
++			if (p + 2 + elen > ie_len)
++				break;
++			if (id == WLAN_EID_DS_PARAMS && elen >= 1)
++				ch = ie[p + 2];
++			p += 2 + elen;
++		}
++		mgmt_len = hdr_sz + p;
++	}
++	if ((ch < 1 || ch > 13) && pkt[10] >= 1 && pkt[10] <= 13)
++		ch = pkt[10];
++	if (ch < 1 || ch > 13)
++		ch = 1;
++
++	/* Gen2 HIF_RX_HEADER_T byte 9 is RCPI: dBm = rcpi/2 - 110 */
++	if (pkt[9] >= 20 && pkt[9] <= 220)
++		signal = ((s32)pkt[9] / 2 - 110) * 100;
++
++	chan = ieee80211_get_channel(w->wiphy, ieee80211_channel_to_frequency(ch, NL80211_BAND_2GHZ));
++	if (!chan)
++		return;
++
++	bss = cfg80211_inform_bss_frame(w->wiphy, chan,
++					(struct ieee80211_mgmt *)mgmt,
++					mgmt_len, signal, GFP_KERNEL);
++	if (bss) {
++		w->bss_found++;
++		cfg80211_put_bss(w->wiphy, bss);
++	} else if (w->mgmt_logged < 8) {
++		dev_warn(w->dev, "cfg80211_inform_bss_frame returned NULL (ch=%u len=%d)\n",
++			 ch, mgmt_len);
++	}
++}
++
++static void wifi_handle_rx_pkt(struct mt6739_wifi *w, const u8 *pkt, int len)
++{
++	u16 pkt_len, pkt_type;
++	u8 ptype;
++
++	if (len < 8)
++		return;
++	pkt_len = le16_to_cpup((const __le16 *)(pkt + 0));
++	pkt_type = le16_to_cpup((const __le16 *)(pkt + 2));
++	ptype = pkt_type & 0x7;
++
++	if (ptype == HIF_RX_PKT_TYPE_EVENT) {
++		u8 eid = pkt[4];
++		u8 seq = pkt[5];
++
++		if (w->cmd_waiting && seq == w->cmd_wait_seq) {
++			int copy = min_t(int, len, sizeof(w->cmd_rx));
++
++			memcpy(w->cmd_rx, pkt, copy);
++			w->cmd_rx_len = copy;
++			w->cmd_waiting = false;
++			complete(&w->cmd_done);
++			return;
++		}
++		if (eid != 0x0e)
++			dev_info(w->dev, "RX EVENT eid=%#x seq=%u len=%d: %*ph\n",
++				 eid, seq, len, min(len, 24), pkt);
++		/* EVENT_ID_SCAN_DONE is 0x15 on MT6739 Gen2 */
++		if (eid == 0x15 || eid == 0x03 || eid == 0x04)
++			wifi_finish_scan(w, false);
++	} else if (ptype == HIF_RX_PKT_TYPE_MGMT) {
++		wifi_handle_mgmt(w, pkt, min_t(int, len, pkt_len));
++	} else {
++		dev_dbg(w->dev, "RX ptype=%u len=%d pkt_len=%u\n",
++			ptype, len, pkt_len);
++	}
++}
++
++static int wifi_rx_thread_fn(void *arg)
++{
++	struct mt6739_wifi *w = arg;
++	u8 *buf;
++
++	buf = kmalloc(4096, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	while (!kthread_should_stop()) {
++		u32 wrplr = readl(w->base + HIF_WRPLR);
++		u32 len0 = wrplr & 0xffff;
++		u32 len1 = (wrplr >> 16) & 0xffff;
++
++		if (len0 && len0 <= 4096) {
++			int n = wifi_pio_read_port(w, HIF_WRDR0, len0, buf, 4096);
++
++			wifi_handle_rx_pkt(w, buf, n);
++		}
++		if (len1 && len1 <= 4096) {
++			int n = wifi_pio_read_port(w, HIF_WRDR1, len1, buf, 4096);
++
++			wifi_handle_rx_pkt(w, buf, n);
++		}
++		if (!len0 && !len1)
++			usleep_range(500, 1500);
++	}
++
++	kfree(buf);
++	return 0;
++}
++
++static int wifi_download_section(struct mt6739_wifi *w, u32 dest,
++				 const u8 *data, u32 len)
++{
++	const u32 max_chunk = 2048;
++	u8 *pkt;
++	u8 rx[64];
++	u32 off = 0;
++	int ret = 0;
++
++	pkt = kmalloc(24 + max_chunk + 8, GFP_KERNEL);
++	if (!pkt)
++		return -ENOMEM;
++
++	while (off < len) {
++		u32 n = min(max_chunk, len - off);
++		u32 total = ALIGN(24 + n, 4);
++		u32 crc = ~crc32_le(~0U, data + off, n);
++		int rlen;
++
++		memset(pkt, 0, 24);
++		*(__le16 *)(pkt + 0) = cpu_to_le16(total);
++		pkt[4] = INIT_CMD_ID_DOWNLOAD;
++		pkt[5] = ++w->seq;
++		*(__le32 *)(pkt + 8) = cpu_to_le32(dest + off);
++		*(__le32 *)(pkt + 12) = cpu_to_le32(n);
++		*(__le32 *)(pkt + 16) = cpu_to_le32(crc);
++		*(__le32 *)(pkt + 20) = cpu_to_le32(0x80000001u); /* ACK required */
++		memcpy(pkt + 24, data + off, n);
++
++		wifi_pio_write(w, HIF_WTDR0, pkt, total);
++
++		rlen = wifi_pio_read_rx0_poll(w, rx, sizeof(rx), 2000);
++		if (rlen < 8 || rx[4] != 0) {
++			dev_err(w->dev, "FW dl dest=%#x off=%#x failed: rlen=%d rx=%*ph\n",
++				dest, off, rlen, max(0, min(rlen, 16)), rx);
++			ret = -EIO;
++			break;
++		}
++		off += n;
++	}
++
++	kfree(pkt);
++	return ret;
++}
++
++static int wifi_load_firmware(struct mt6739_wifi *w)
++{
++	const char *path = "/ro_vendor/firmware/WIFI_RAM_CODE_6755";
++	struct file *f;
++	loff_t size, rpos = 0;
++	u8 *buf;
++	const struct mtkw_hdr *hdr;
++	u32 nsec, i, start_addr = 0x0006a000;
++	u8 start_pkt[24];
++	int ret;
++
++	f = filp_open(path, O_RDONLY, 0);
++	if (IS_ERR(f)) {
++		dev_err(w->dev, "open %s failed: %ld\n", path, PTR_ERR(f));
++		return PTR_ERR(f);
++	}
++	size = i_size_read(file_inode(f));
++	if (size < sizeof(*hdr)) {
++		filp_close(f, NULL);
++		return -EINVAL;
++	}
++	buf = vmalloc(size);
++	if (!buf) {
++		filp_close(f, NULL);
++		return -ENOMEM;
++	}
++	if (kernel_read(f, buf, size, &rpos) != size) {
++		filp_close(f, NULL);
++		vfree(buf);
++		return -EIO;
++	}
++	filp_close(f, NULL);
++
++	hdr = (const struct mtkw_hdr *)buf;
++	if (memcmp(hdr->magic, "MTKW", 4) != 0) {
++		dev_err(w->dev, "bad FW magic: %4ph\n", hdr->magic);
++		vfree(buf);
++		return -EINVAL;
++	}
++	nsec = le32_to_cpu(hdr->num_sections);
++	dev_info(w->dev, "loading %s: nsec=%u ver=%#x size=%lld\n",
++		 path, nsec, le32_to_cpu(hdr->version), (long long)size);
++
++	for (i = 0; i < nsec; i++) {
++		const struct mtkw_section *s =
++			(const struct mtkw_section *)(buf + 16 + i * 16);
++		u32 foff = le32_to_cpu(s->file_off);
++		u32 slen = le32_to_cpu(s->length);
++		u32 dest = le32_to_cpu(s->dest_addr);
++
++		if (i == 0)
++			start_addr = dest;
++		if ((u64)foff + slen > (u64)size) {
++			vfree(buf);
++			return -EINVAL;
++		}
++		ret = wifi_download_section(w, dest, buf + foff, slen);
++		if (ret) {
++			vfree(buf);
++			return ret;
++		}
++	}
++	vfree(buf);
++
++	(void)readl(w->base + HIF_WHISR);
++	msleep(5);
++
++	/* Send INIT_CMD_ID_WIFI_START (override=1, addr=start_addr) */
++	memset(start_pkt, 0, sizeof(start_pkt));
++	*(__le16 *)(start_pkt + 0) = cpu_to_le16(16);
++	start_pkt[4] = INIT_CMD_ID_WIFI_START;
++	start_pkt[5] = ++w->seq;
++	*(__le32 *)(start_pkt + 8) = cpu_to_le32(1);
++	*(__le32 *)(start_pkt + 12) = cpu_to_le32(start_addr);
++	wifi_pio_write(w, HIF_WTDR0, start_pkt, 16);
++
++	/* Poll WCIR BIT(21) (WLAN_READY) */
++	for (i = 0; i < 300; i++) {
++		u32 wcir = readl(w->base + HIF_WCIR);
++
++		if (wcir & WCIR_WLAN_READY) {
++			dev_info(w->dev, "Wi-Fi FW READY after %ums! WCIR=%#x\n",
++				 i * 10, wcir);
++			return 0;
++		}
++		msleep(10);
++	}
++	dev_err(w->dev, "Wi-Fi WLAN_READY timeout (WCIR=%#x WHLPCR=%#x)\n",
++		readl(w->base + HIF_WCIR), readl(w->base + HIF_WHLPCR));
++	return -ETIMEDOUT;
++}
++
++/* cfg80211 ops */
++static int mt6739_wifi_scan(struct wiphy *wiphy,
++			    struct cfg80211_scan_request *request)
++{
++	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
++	struct cmd_scan_req_v2 req;
++	int ret;
++
++	if (!w->fw_ready)
++		return -ENETDOWN;
++	if (w->scan_req)
++		return -EBUSY;
++
++	w->scan_req = request;
++	w->bss_found = 0;
++
++	memset(&req, 0, sizeof(req));
++	req.seq_num = ++w->scan_seq;
++	req.network_type = 0;	/* AIS / STA */
++	req.scan_type = 1;	/* active scan */
++	req.ssid_type = 1;	/* wildcard */
++	req.min_dwell = cpu_to_le16(60);
++	req.dwell_time = cpu_to_le16(120);
++	req.channel_type = 4;	/* explicit 2.4GHz channel list 1..13 */
++	req.channel_list_num = 13;
++	{
++		int ch;
++
++		for (ch = 0; ch < 13; ch++) {
++			req.channels[ch].band = 1; /* BAND_2G4 */
++			req.channels[ch].ch = ch + 1;
++		}
++	}
++	if (request->n_ssids > 0 && request->ssids[0].ssid_len > 0) {
++		req.ssid_type = 3; /* wildcard + specific */
++		req.ssid_len = min_t(u8, request->ssids[0].ssid_len, 32);
++		memcpy(req.ssid, request->ssids[0].ssid, req.ssid_len);
++	}
++
++	dev_info(w->dev, "starting Wi-Fi scan (seq=%u)\n", req.seq_num);
++	ret = wifi_send_cmd(w, CMD_ID_SCAN_REQ_V2, 1, &req, sizeof(req),
++			    NULL, 0, 0);
++	if (ret < 0) {
++		w->scan_req = NULL;
++		return ret;
++	}
++	schedule_delayed_work(&w->scan_timeout_work, msecs_to_jiffies(4000));
++	return 0;
++}
++
++static const struct cfg80211_ops mt6739_cfg80211_ops = {
++	.scan = mt6739_wifi_scan,
++};
++
++static int mt6739_net_open(struct net_device *ndev)
++{
++	netif_start_queue(ndev);
++	return 0;
++}
++
++static int mt6739_net_stop(struct net_device *ndev)
++{
++	netif_stop_queue(ndev);
++	return 0;
++}
++
++static netdev_tx_t mt6739_net_xmit(struct sk_buff *skb, struct net_device *ndev)
++{
++	dev_kfree_skb(skb);
++	ndev->stats.tx_dropped++;
++	return NETDEV_TX_OK;
++}
++
++static const struct net_device_ops mt6739_netdev_ops = {
++	.ndo_open = mt6739_net_open,
++	.ndo_stop = mt6739_net_stop,
++	.ndo_start_xmit = mt6739_net_xmit,
++};
++
++static int wifi_register_cfg80211(struct mt6739_wifi *w)
++{
++	struct wiphy *wiphy;
++	struct net_device *ndev;
++	int ret;
++
++	if (w->wiphy)
++		return 0;
++
++	wiphy = wiphy_new(&mt6739_cfg80211_ops, sizeof(struct mt6739_wifi *));
++	if (!wiphy)
++		return -ENOMEM;
++	*(struct mt6739_wifi **)wiphy_priv(wiphy) = w;
++	set_wiphy_dev(wiphy, w->dev);
++	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
++	wiphy->bands[NL80211_BAND_2GHZ] = &mt6739_band_2ghz;
++	wiphy->max_scan_ssids = 1;
++	wiphy->max_scan_ie_len = 256;
++	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
++	ether_addr_copy(wiphy->perm_addr, w->mac_addr);
++
++	ret = wiphy_register(wiphy);
++	if (ret) {
++		wiphy_free(wiphy);
++		return ret;
++	}
++
++	ndev = alloc_netdev(0, "wlan%d", NET_NAME_ENUM, ether_setup);
++	if (!ndev) {
++		wiphy_unregister(wiphy);
++		wiphy_free(wiphy);
++		return -ENOMEM;
++	}
++	ndev->netdev_ops = &mt6739_netdev_ops;
++	SET_NETDEV_DEV(ndev, w->dev);
++	eth_hw_addr_set(ndev, w->mac_addr);
++
++	w->wdev.wiphy = wiphy;
++	w->wdev.iftype = NL80211_IFTYPE_STATION;
++	w->wdev.netdev = ndev;
++	ndev->ieee80211_ptr = &w->wdev;
++
++	ret = register_netdev(ndev);
++	if (ret) {
++		free_netdev(ndev);
++		wiphy_unregister(wiphy);
++		wiphy_free(wiphy);
++		return ret;
++	}
++
++	w->wiphy = wiphy;
++	w->ndev = ndev;
++	dev_info(w->dev, "registered cfg80211 interface %s (%pM)\n",
++		 ndev->name, w->mac_addr);
++	return 0;
++}
++
++static int wifi_boot(struct mt6739_wifi *w)
++{
++	u32 wcir;
++	u8 resp[64];
++	int ret;
++
++	if (w->fw_ready)
++		return 0;
++
++	ret = mt6739_consys_wifi_power(true);
++	if (ret) {
++		dev_err(w->dev, "consys wifi power on failed: %d\n", ret);
++		return ret;
++	}
++	msleep(20);
++
++	ret = wifi_drv_own(w);
++	if (ret)
++		return ret;
++
++	wcir = readl(w->base + HIF_WCIR);
++	dev_info(w->dev, "Wi-Fi HIF alive: WCIR=%#x WHLPCR=%#x\n",
++		 wcir, readl(w->base + HIF_WHLPCR));
++	if ((wcir & WCIR_CHIP_ID_MASK) != 0x0699)
++		return -ENODEV;
++
++	/* Match wlan_drv_gen2.ko: WHIER = 0xffffff0f, nicSDIOInit WHCR &= 0xfffeff0f */
++	writel(0xffffff0fu, w->base + HIF_WHIER);
++	writel(readl(w->base + HIF_WHCR) & 0xfffeff0fu, w->base + HIF_WHCR);
++	(void)readl(w->base + HIF_WHISR);
++
++	ret = wifi_load_firmware(w);
++	if (ret)
++		return ret;
++
++	/* Start RX thread before sending runtime commands */
++	if (!w->rx_thread) {
++		w->rx_thread = kthread_run(wifi_rx_thread_fn, w, "mt6739-wifi-rx");
++		if (IS_ERR(w->rx_thread)) {
++			ret = PTR_ERR(w->rx_thread);
++			w->rx_thread = NULL;
++			return ret;
++		}
++	}
++	msleep(20);
++
++	/* Query NIC capability (CMD 0x80, 32B payload) */
++	{
++		u8 cap_req[32] = { 0 };
++
++		ret = wifi_send_cmd(w, CMD_ID_GET_NIC_CAP, 0,
++				    cap_req, sizeof(cap_req),
++				    resp, sizeof(resp), 2000);
++		dev_info(w->dev, "GET_NIC_CAP ret=%d: %*ph\n",
++			 ret, max(0, min(ret, 32)), resp);
++	}
++
++	/* Query permanent MAC address (CMD 0xc1, 12B payload) */
++	eth_random_addr(w->mac_addr);
++	{
++		u8 addr_req[12] = { 0 };
++
++		ret = wifi_send_cmd(w, CMD_ID_GET_PERM_ADDR, 0,
++				    addr_req, sizeof(addr_req),
++				    resp, sizeof(resp), 2000);
++		dev_info(w->dev, "GET_PERM_ADDR ret=%d: %*ph\n",
++			 ret, max(0, min(ret, 24)), resp);
++		if (ret >= 14 && is_valid_ether_addr(resp + 8))
++			ether_addr_copy(w->mac_addr, resp + 8);
++	}
++
++	/* Set basic config / native MAC address (CMD 0xc1, set=1, 12B) */
++	{
++		u8 bcfg[12] = { 0 };
++
++		ether_addr_copy(bcfg, w->mac_addr);
++		bcfg[10] = 0x04;
++		wifi_send_cmd(w, CMD_ID_GET_PERM_ADDR, 1, bcfg, sizeof(bcfg),
++			      NULL, 0, 0);
++	}
++
++	w->fw_ready = true;
++	return wifi_register_cfg80211(w);
++}
++
++static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t count)
++{
++	struct mt6739_wifi *w = dev_get_drvdata(dev);
++	int ret = wifi_boot(w);
++
++	if (ret)
++		dev_err(dev, "wifi_boot returned %d\n", ret);
++	return count;
++}
++static DEVICE_ATTR_WO(boot);
++
++static struct attribute *mt6739_wifi_attrs[] = {
++	&dev_attr_boot.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(mt6739_wifi);
++
++static int mt6739_wifi_probe(struct platform_device *pdev)
++{
++	struct mt6739_wifi *w;
++	struct resource *res;
++
++	w = devm_kzalloc(&pdev->dev, sizeof(*w), GFP_KERNEL);
++	if (!w)
++		return -ENOMEM;
++	w->dev = &pdev->dev;
++	mutex_init(&w->hif_lock);
++	mutex_init(&w->cmd_lock);
++	init_completion(&w->cmd_done);
++	INIT_DELAYED_WORK(&w->scan_timeout_work, wifi_scan_timeout_fn);
++	platform_set_drvdata(pdev, w);
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	w->base = devm_ioremap_resource(&pdev->dev, res);
++	if (IS_ERR(w->base))
++		return PTR_ERR(w->base);
++
++	w->irq = platform_get_irq_optional(pdev, 0);
++	dev_info(&pdev->dev, "MT6739 Gen2 AHB Wi-Fi driver ready (irq=%d)\n",
++		 w->irq);
++	return 0;
++}
++
++static const struct of_device_id mt6739_wifi_of_match[] = {
++	{ .compatible = "mediatek,wifi" },
++	{ .compatible = "mediatek,mt6739-wifi" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6739_wifi_of_match);
++
++static struct platform_driver mt6739_wifi_driver = {
++	.probe = mt6739_wifi_probe,
++	.driver = {
++		.name = "mt6739-wifi",
++		.of_match_table = mt6739_wifi_of_match,
++		.dev_groups = mt6739_wifi_groups,
++	},
++};
++module_platform_driver(mt6739_wifi_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6739 Gen2 AHB Wi-Fi driver");
++MODULE_LICENSE("GPL");
