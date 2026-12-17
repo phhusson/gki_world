@@ -12,6 +12,7 @@
 
 /dts-v1/;
 
+#include <dt-bindings/input/input.h>
 #include "qcom-msm7200a.dtsi"
 
 / {
@@ -109,6 +110,11 @@
 		microp-ksc@67 {
 			compatible = "htc,microp-ksc";
 			reg = <0x67>;
+			/* Orange/FR AZERTY keycap overrides (A<->Q, Z<->W; M stays on row 4) */
+			htc,keymap = <0x25 KEY_A>,
+				     <0x28 KEY_Z>,
+				     <0x05 KEY_Q>,
+				     <0x3d KEY_W>;
 		};
 	};
 	vreg_wlan_3v3: regulator-wlan-3v3 {
@@ -124,6 +130,36 @@
 		reset-gpios = <&tlmm 93 GPIO_ACTIVE_LOW>;
 		post-power-on-delay-ms = <150>;
 		power-off-delay-us = <100000>;
+	};
+
+	/* Direct TLMM GPIO buttons verified from WinCE keypad.dll (0x10002dcc) */
+	gpio-keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <50>;
+
+		key-power {
+			label = "Power";
+			linux,code = <KEY_POWER>;
+			gpios = <&tlmm 83 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+		};
+
+		key-volume-up {
+			label = "Volume Up";
+			linux,code = <KEY_VOLUMEUP>;
+			gpios = <&tlmm 39 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+		};
+
+		key-volume-down {
+			label = "Volume Down";
+			linux,code = <KEY_VOLUMEDOWN>;
+			gpios = <&tlmm 40 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+		};
+
+		key-end {
+			label = "End Call";
+			linux,code = <KEY_END>;
+			gpios = <&tlmm 18 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+		};
 	};
 };
 

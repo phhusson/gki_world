@@ -28,10 +28,10 @@ index 865e9f12f..f55f310b4 100644
 +obj-$(CONFIG_MFD_HTC_MICROP)	+= htc-microp.o
 diff --git a/drivers/mfd/htc-microp.c b/drivers/mfd/htc-microp.c
 new file mode 100644
-index 000000000..a76ec81e5
+index 000000000..9065a45e0
 --- /dev/null
 +++ b/drivers/mfd/htc-microp.c
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,507 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * HTC MicroP I2C microcontroller driver (KLT @ 0x66 and KSC @ 0x67).
@@ -94,7 +94,79 @@ index 000000000..a76ec81e5
 +
 +	/* KSC members */
 +	struct input_dev *input;
++	u16 keymap[128];
 +	int slide_open;
++};
++
++/*
++ * Hardware MicroP-KSC scancode -> Linux positional keycode table,
++ * extracted directly from HTC Rhodium WinCE keypad.dll (0x10026d80).
++ * Positional US-QWERTY evdev codes are emitted so userspace keymaps
++ * (including French AZERTY) and runtime EVIOCSKEYCODE work normally.
++ */
++static const u16 rhodium_ksc_keymap[128] = {
++	[0x01] = KEY_BACK,
++	[0x02] = KEY_END,
++	[0x03] = KEY_MUTE,
++	[0x04] = KEY_VOICECOMMAND,
++	[0x05] = KEY_A,
++	[0x06] = KEY_F,
++	[0x07] = KEY_S,
++	[0x08] = KEY_D,
++	[0x09] = KEY_SEND,
++	[0x0a] = KEY_HOME,
++	[0x0b] = KEY_HOMEPAGE,
++	[0x0c] = KEY_OK,
++	[0x0d] = KEY_K,
++	[0x0e] = KEY_J,
++	[0x0f] = KEY_H,
++	[0x10] = KEY_G,
++	[0x15] = KEY_L,
++	[0x16] = KEY_I,
++	[0x17] = KEY_P,
++	[0x18] = KEY_O,
++	[0x19] = KEY_B,
++	[0x1a] = KEY_9,
++	[0x1b] = KEY_8,
++	[0x1c] = KEY_N,
++	[0x1d] = KEY_ENTER,
++	[0x1e] = KEY_M,
++	[0x1f] = KEY_C,
++	[0x20] = KEY_V,
++	[0x21] = KEY_0,
++	[0x22] = KEY_U,
++	[0x23] = KEY_E,
++	[0x24] = KEY_R,
++	[0x25] = KEY_Q,
++	[0x26] = KEY_T,
++	[0x27] = KEY_Y,
++	[0x28] = KEY_W,
++	[0x29] = KEY_UP,
++	[0x2a] = KEY_1,
++	[0x2b] = KEY_2,
++	[0x2c] = KEY_DOWN,
++	[0x2d] = KEY_3,
++	[0x2e] = KEY_4,
++	[0x2f] = KEY_5,
++	[0x30] = KEY_LEFT,
++	[0x31] = KEY_6,
++	[0x32] = KEY_SPACE,
++	[0x33] = KEY_SPACE,
++	[0x34] = KEY_BACKSPACE,
++	[0x35] = KEY_7,
++	[0x36] = KEY_RIGHT,
++	[0x39] = KEY_LEFTALT,		/* FN / symbol modifier */
++	[0x3a] = KEY_DOT,
++	[0x3b] = KEY_LEFTCTRL,
++	[0x3c] = KEY_LEFTSHIFT,
++	[0x3d] = KEY_Z,
++	[0x3e] = KEY_X,
++	[0x3f] = KEY_COMMA,
++	[0x40] = KEY_MAIL,
++	[0x41] = KEY_POWER,
++	[0x42] = KEY_VOLUMEUP,
++	[0x43] = KEY_VOLUMEDOWN,
++	[0x44] = KEY_END,
 +};
 +
 +static int microp_read_reg(struct i2c_client *client, u8 reg, u8 *buf, int len)
@@ -301,8 +373,11 @@ index 000000000..a76ec81e5
 +		if (buf[0]) {
 +			u8 scancode = buf[0] & 0x7f;
 +			int pressed = !(buf[0] & 0x80);
++			u16 keycode = mp->keymap[scancode];
 +
-+			input_report_key(input, scancode, pressed);
++			input_event(input, EV_MSC, MSC_SCAN, scancode);
++			if (keycode)
++				input_report_key(input, keycode, pressed);
 +			input_sync(input);
 +		}
 +	}
@@ -358,9 +433,35 @@ index 000000000..a76ec81e5
 +	mp->input->dev.parent = &client->dev;
 +	input_set_drvdata(mp->input, mp);
 +
++	memcpy(mp->keymap, rhodium_ksc_keymap, sizeof(mp->keymap));
++	if (client->dev.of_node) {
++		int count = of_property_count_u32_elems(client->dev.of_node,
++							"htc,keymap");
++
++		if (count > 0 && (count % 2) == 0) {
++			for (i = 0; i < count; i += 2) {
++				u32 sc, kc;
++
++				if (!of_property_read_u32_index(client->dev.of_node,
++								"htc,keymap", i, &sc) &&
++				    !of_property_read_u32_index(client->dev.of_node,
++								"htc,keymap", i + 1, &kc) &&
++				    sc < ARRAY_SIZE(mp->keymap))
++					mp->keymap[sc] = kc;
++			}
++		}
++	}
++	mp->input->keycode = mp->keymap;
++	mp->input->keycodesize = sizeof(mp->keymap[0]);
++	mp->input->keycodemax = ARRAY_SIZE(mp->keymap);
++
 +	set_bit(EV_KEY, mp->input->evbit);
-+	for (i = 1; i < 128; i++)
-+		set_bit(i, mp->input->keybit);
++	set_bit(EV_REP, mp->input->evbit);
++	input_set_capability(mp->input, EV_MSC, MSC_SCAN);
++	for (i = 0; i < ARRAY_SIZE(mp->keymap); i++) {
++		if (mp->keymap[i])
++			input_set_capability(mp->input, EV_KEY, mp->keymap[i]);
++	}
 +	input_set_capability(mp->input, EV_SW, SW_KEYPAD_SLIDE);
 +
 +	ret = input_setup_polling(mp->input, microp_ksc_poll);

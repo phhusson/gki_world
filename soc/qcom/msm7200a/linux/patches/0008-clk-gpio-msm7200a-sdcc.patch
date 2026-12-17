@@ -398,10 +398,10 @@ index ec296fa14..a46ab1bc1 100644
  obj-$(CONFIG_GPIO_ZYNQMP_MODEPIN)	+= gpio-zynqmp-modepin.o
 diff --git a/drivers/gpio/gpio-msm7200a.c b/drivers/gpio/gpio-msm7200a.c
 new file mode 100644
-index 000000000..35627029d
+index 000000000..78a7c001f
 --- /dev/null
 +++ b/drivers/gpio/gpio-msm7200a.c
-@@ -0,0 +1,258 @@
+@@ -0,0 +1,309 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A TLMM GPIO & pinmux driver.
@@ -468,6 +468,22 @@ index 000000000..35627029d
 +	return NULL;
 +}
 +
++static u32 msm7200a_read_cfg(struct msm7200a_gpio *mg,
++			     const struct msm7200a_gpio_bank *b,
++			     unsigned int gpio)
++{
++	unsigned int val = 0;
++
++	if (b->bank1) {
++		regmap_write(mg->tlmm_sh, 0x410, gpio);
++		regmap_read(mg->tlmm_sh, 0x414, &val);
++	} else {
++		regmap_write(mg->tlmm_cfg0, 0x020, gpio);
++		regmap_read(mg->tlmm_cfg0, 0x024, &val);
++	}
++	return val;
++}
++
 +static void msm7200a_write_cfg(struct msm7200a_gpio *mg,
 +			       const struct msm7200a_gpio_bank *b,
 +			       unsigned int gpio, u32 cfg)
@@ -529,8 +545,42 @@ index 000000000..35627029d
 +		return -EINVAL;
 +
 +	spin_lock_irqsave(&mg->lock, flags);
-+	msm7200a_write_cfg(mg, b, offset, 0);
++	/* Keep pull bias (bits 1:0), select GPIO function 0 */
++	msm7200a_write_cfg(mg, b, offset,
++			   msm7200a_read_cfg(mg, b, offset) & 0x3);
 +	regmap_update_bits(msm7200a_bank_rm(mg, b), b->oe_off, bit, 0);
++	spin_unlock_irqrestore(&mg->lock, flags);
++	return 0;
++}
++
++static int msm7200a_gpio_set_config(struct gpio_chip *gc, unsigned int offset,
++				    unsigned long config)
++{
++	struct msm7200a_gpio *mg = gpiochip_get_data(gc);
++	u32 bit, pull, cfg;
++	unsigned long flags;
++	const struct msm7200a_gpio_bank *b = msm7200a_find_bank(offset, &bit);
++
++	if (!b)
++		return -EINVAL;
++
++	switch (pinconf_to_config_param(config)) {
++	case PIN_CONFIG_BIAS_DISABLE:
++		pull = 0;
++		break;
++	case PIN_CONFIG_BIAS_PULL_DOWN:
++		pull = 1;
++		break;
++	case PIN_CONFIG_BIAS_PULL_UP:
++		pull = 3;
++		break;
++	default:
++		return -ENOTSUPP;
++	}
++
++	spin_lock_irqsave(&mg->lock, flags);
++	cfg = (msm7200a_read_cfg(mg, b, offset) & ~0x3) | pull;
++	msm7200a_write_cfg(mg, b, offset, cfg);
 +	spin_unlock_irqrestore(&mg->lock, flags);
 +	return 0;
 +}
@@ -631,6 +681,7 @@ index 000000000..35627029d
 +	mg->gc.ngpio = MSM7200A_NGPIO;
 +	mg->gc.direction_input = msm7200a_gpio_dir_in;
 +	mg->gc.direction_output = msm7200a_gpio_dir_out;
++	mg->gc.set_config = msm7200a_gpio_set_config;
 +	mg->gc.get = msm7200a_gpio_get;
 +	mg->gc.set = msm7200a_gpio_set;
 +
