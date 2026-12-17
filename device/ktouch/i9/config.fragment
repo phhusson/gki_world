@@ -126,3 +126,13 @@ CONFIG_VIDEO_MT6739_CAMERA=y
 CONFIG_VIDEO_MT6739_CAMERA_GC5025=y
 # MT6739 LED191 camera flash/torch (flash_en GPIO10, flash_mode GPIO13).
 CONFIG_LEDS_MT6739_LED191=y
+
+# Mainline PowerVR DRM GPU driver for the MT6739 GE8100 (BVNC 22.87.104.18).
+# Built in: the initramfs does not load modules.  The base defconfig has
+# ATH11K/ATH12K=m selecting PCI_PWRCTRL_PWRSEQ=m and thus
+# POWER_SEQUENCING=m, which caps DRM_POWERVR at m; keep power sequencing
+# built in so the GPU driver can be built in as well.
+CONFIG_POWER_SEQUENCING=y
+CONFIG_DRM=y
+CONFIG_DRM_POWERVR=y
+CONFIG_DRM_MT6739_OVL_KMS=y

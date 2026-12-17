@@ -839,6 +839,25 @@
 			lk-fdt@44000000 {
 				reg = <0 0x44000000 0 0x40000>;
 			};
+
+			/*
+			 * Preloader/LK mblock map:0 reservations (EMI/TrustZone
+			 * protected; Non-Secure reads return zero, writes drop).
+			 */
+			atf-reserved@44600000 {
+				reg = <0 0x44600000 0 0x40000>;
+				no-map;
+			};
+
+			emi-reserved@7ffff000 {
+				reg = <0 0x7ffff000 0 0x1000>;
+				no-map;
+			};
+
+			atf-log-reserved@bfe00000 {
+				reg = <0 0xbfe00000 0 0x40000>;
+				no-map;
+			};
 		};
 	};
 
@@ -949,6 +968,24 @@
 				flash-mode-gpios = <&pio 13 0>;
 				af-en-gpios = <&pio 109 0>;
 			};
+		};
+	};
+
+	/*
+	 * GPU: PowerVR GE8100 (BVNC 22.87.104.18) at 0x13000000, IRQ 226.
+	 * MFG_SEL (topckgen local ID 25) selects parent 1 = MFGPLL (570 MHz).
+	 * MFG0/MFG1 are SCPSYS power domains 3/4 (SPM 0x338/0x33C); the
+	 * powervr driver attaches the two domains as "a" and "b".
+	 */
+	fragment@43 {
+		target-path = "/mfg_auckland@13000000";
+		__overlay__ {
+			compatible = "img,img-rogue";
+			clocks = <&topckgen 25>;
+			clock-names = "core";
+			power-domains = <&scpsys 3>, <&scpsys 4>;
+			power-domain-names = "a", "b";
+			status = "okay";
 		};
 	};
 };

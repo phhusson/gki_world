@@ -1,0 +1,108 @@
+diff --git a/drivers/clk/mediatek/clk-mt6739.c b/drivers/clk/mediatek/clk-mt6739.c
+index 46bf83a..4fff5a8 100644
+--- a/drivers/clk/mediatek/clk-mt6739.c
++++ b/drivers/clk/mediatek/clk-mt6739.c
+@@ -108,6 +108,10 @@ enum {
+ 	CLK_TOP_UNIVPLL2_D2,
+ 	CLK_TOP_SYSPLL3_D2,
+ 	CLK_TOP_UNIVPLL2_D4,
++	CLK_TOP_MFG_SEL,
++	CLK_TOP_MMPLL_CK,
++	CLK_TOP_SYSPLL_D3,
++	CLK_TOP_SYSPLL_D5,
+ 	CLK_TOP_NR_CLK,
+ };
+ 
+@@ -134,6 +138,14 @@ static const struct mtk_fixed_clk top_fixed_clks[] = {
+ 	FIXED_CLK(CLK_TOP_UNIVPLL2_D2, "univpll2_d2", NULL, 208000000),
+ 	FIXED_CLK(CLK_TOP_SYSPLL3_D2, "syspll3_d2", NULL, 109200000),
+ 	FIXED_CLK(CLK_TOP_UNIVPLL2_D4, "univpll2_d4", NULL, 104000000),
++	/*
++	 * GPU clock parents.  MFGPLL is currently programmed to 570 MHz by
++	 * the bootloader and is selected by mfg_sel parent 1 (mmpll_ck);
++	 * mainpll is 1092 MHz, giving syspll_d3/syspll_d5.
++	 */
++	FIXED_CLK(CLK_TOP_MMPLL_CK, "top_mmpll_ck", NULL, 570000000),
++	FIXED_CLK(CLK_TOP_SYSPLL_D3, "top_syspll_d3", NULL, 364000000),
++	FIXED_CLK(CLK_TOP_SYSPLL_D5, "top_syspll_d5", NULL, 218400000),
+ };
+ 
+ static const char * const usb_top_parents[] = {
+@@ -177,6 +189,13 @@ static const char * const scam_parents[] = {
+ 	"univpll2_d4",
+ };
+ 
++static const char * const mfg_parents[] = {
++	"top_clk26m_clk",
++	"top_mmpll_ck",
++	"top_syspll_d3",
++	"top_syspll_d5",
++};
++
+ static const struct mtk_mux top_muxes[] = {
+ 	MUX_GATE_CLR_SET_UPD(CLK_TOP_MUX_AUDIO, "top_mux_audio",
+ 			     audio_parents, 0x080, 0x084, 0x088,
+@@ -199,6 +218,9 @@ static const struct mtk_mux top_muxes[] = {
+ 	MUX_GATE_CLR_SET_UPD(CLK_TOP_MUX_CAMTG2, "camtg2_sel",
+ 			     camtg_parents, 0x0d0, 0x0d4, 0x0d8,
+ 			     24, 3, 31, 0x008, 9),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_MFG_SEL, "mfg_sel",
++			     mfg_parents, 0x050, 0x054, 0x058,
++			     24, 2, 31, 0x004, 7),
+ };
+ 
+ static const struct mtk_clk_desc top_desc = {
+diff --git a/drivers/pmdomain/mediatek/mtk-scpsys.c b/drivers/pmdomain/mediatek/mtk-scpsys.c
+index c3f70a0..615210f 100644
+--- a/drivers/pmdomain/mediatek/mtk-scpsys.c
++++ b/drivers/pmdomain/mediatek/mtk-scpsys.c
+@@ -1065,6 +1065,23 @@ static const struct scp_domain_data scp_domain_data_mt6739[] = {
+ 		.sram_pdn_ack_bits = BIT(6),
+ 		.clk_id = {CLK_NONE},
+ 	},
++	[MT6739_POWER_DOMAIN_MFG0] = {
++		.name = "mfg",
++		.sta_mask = BIT(4),
++		.ctl_offs = 0x338,	/* MFG_PWR_CON */
++		.sram_pdn_bits = BIT(5),
++		.sram_pdn_ack_bits = BIT(6),
++		.clk_id = {CLK_NONE},
++		.bus_prot_mask = BIT(21) | BIT(22),
++	},
++	[MT6739_POWER_DOMAIN_MFG1] = {
++		.name = "mfg_core0",
++		.sta_mask = BIT(31),
++		.ctl_offs = 0x33C,	/* MFG_CORE0_PWR_CON */
++		.sram_pdn_bits = BIT(5),
++		.sram_pdn_ack_bits = BIT(6),
++		.clk_id = {CLK_NONE},
++	},
+ };
+ 
+ #define SPM_PWR_STATUS_MT6739		0x0180
+diff --git a/include/dt-bindings/clock/mediatek,mt6739-clk.h b/include/dt-bindings/clock/mediatek,mt6739-clk.h
+index b7d62ad..bb31bc4 100644
+--- a/include/dt-bindings/clock/mediatek,mt6739-clk.h
++++ b/include/dt-bindings/clock/mediatek,mt6739-clk.h
+@@ -40,6 +40,9 @@
+ #define CLK_MT6739_TOP_SENIF_SEL	13
+ #define CLK_MT6739_TOP_SCAM_SEL		14
+ 
++/* GPU MFG clock mux (selects MFGPLL at 570 MHz on the i9 stock boot). */
++#define CLK_MT6739_TOP_MFG_SEL		25
++
+ /* MMSYS gates (local IDs for the clk-mt6739-mm provider). */
+ #define CLK_MM_SMI_COMMON		0
+ #define CLK_MM_SMI_LARB0		1
+diff --git a/include/dt-bindings/power/mediatek,mt6739-power.h b/include/dt-bindings/power/mediatek,mt6739-power.h
+index 78e9874..0fdd30e 100644
+--- a/include/dt-bindings/power/mediatek,mt6739-power.h
++++ b/include/dt-bindings/power/mediatek,mt6739-power.h
+@@ -5,5 +5,7 @@
+ #define MT6739_POWER_DOMAIN_MM		0
+ #define MT6739_POWER_DOMAIN_VEN		1
+ #define MT6739_POWER_DOMAIN_ISP		2
++#define MT6739_POWER_DOMAIN_MFG0	3
++#define MT6739_POWER_DOMAIN_MFG1	4
+ 
+ #endif

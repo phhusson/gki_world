@@ -250,6 +250,53 @@ With no LED active, `flash_en` and `flash_mode` are both driven low.  Verified
 on hardware that `torch=1`, `flash=1` and `af_en=1` each drive the expected
 GPIO levels and that clearing them returns the circuit to the off state.
 
+## GPU (PowerVR GE8100)
+
+The GPU is an Imagination PowerVR GE8100 (Rogue Series8XE) at
+`0x13000000..0x13080000` with SPI IRQ 226.  The live register decode reports
+BVNC `22.49.21.16` (B=22, V=49, N=21, C=16).  The GPU clock comes from
+topckgen `mfg_sel` (`CLK_CFG_1` bits 24:25, gate bit 31); the bootloader has
+MFGPLL enabled at 570 MHz and selects parent 1 (`mmpll_ck`).  The MFG power
+domains are SCPSYS MFG0 (status bit 4, control `0x338`) and MFG1/core0
+(status bit 31, control `0x33C`), both with SRAM power-down bits 5/6.  Kernel
+changes for this bring-up are in
+`global/harness/linux/patches/0009-mt6739-gpu-bringup.patch`.
+
+Initial mainline bring-up adds:
+
+- `CLK_MT6739_TOP_MFG_SEL` (topckgen local ID 25) in `clk-mt6739.c` with its
+  parents (26 MHz, MFGPLL 570 MHz, SYSPLL/3 364 MHz, SYSPLL/5 218.4 MHz);
+- MT6739 SCPSYS domains 3/4 (`MFG0`/`MFG1`) in `mtk-scpsys.c`;
+- overlay `fragment@43` repointing `/mfg_auckland@13000000` to
+  `compatible = "img,img-rogue"`, `clocks = <&topckgen 25>`,
+  `clock-names = "core"`, `power-domains = <&scpsys 3>, <&scpsys 4>` with
+  `power-domain-names = "a", "b"` as required by the PowerVR DRM driver;
+- `CONFIG_DRM=y`, `CONFIG_DRM_POWERVR=y` and `CONFIG_POWER_SEQUENCING=y` in
+  `config.fragment` (the base arm64 defconfig enables ATH11K/ATH12K, which
+  select `PCI_PWRCTRL_PWRSEQ=m` and otherwise cap `DRM_POWERVR` at `=m`;
+  the initramfs does not load modules);
+- `build-linux.sh` packages `powervr/rogue_22.49.21.16_v1.fw` from
+  `POWERVR_FW` (default `/usr/lib/firmware/powervr`) when present.
+
+Verified on hardware:
+
+- both MFG power domains probe and power on cleanly (`SPM_PWR_STATUS`/
+  `SPM_PWR_STATUS_2ND` bit 4 and bit 31 set; `MFG_PWR_CON`/`MFG_CORE0_PWR_CON`
+  both `0xd`);
+- the `powervr` driver binds at `13000000.mfg_auckland`, reads the GPU ID and
+  deterministically requests `powervr/rogue_22.49.21.16_v1.fw`.
+
+**Firmware blocker:** the upstream Imagination `powervr` linux-firmware
+branch currently ships firmware for AXE/BXS/BXM/GE8300/GE8320 variants, but
+not BVNC `22.49.21.16`.  Without that exact open-source firmware image the
+probe fails with `-ENOENT` before DRM device registration, so no
+`/dev/dri/renderD128` exists yet.  The stock `/vendor/firmware/rgx.fw.signed`
+is a proprietary DDK 1.9ED MIPS image with an incompatible firmware interface
+and signature trailer, so it cannot be substituted for the mainline
+`pvr_fw_info` image.  Next step is to obtain/build a `rogue_22.49.21.16_v1.fw`
+(Imagination firmware request or matching release), drop it in the firmware
+path above, and continue with firmware boot and rendering validation.
+
 ## Memory map
 
 The phone has at least 2 GiB of RAM, but the development bootloader keeps the

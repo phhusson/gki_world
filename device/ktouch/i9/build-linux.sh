@@ -97,6 +97,21 @@ cp "$ROOT/device/ktouch/i9/harness/boot.sh" "$TMP/root/etc/gkiw/boot.sh"
 cp "$ROOT/global/harness/linux/pet-wdt.sh" "$TMP/root/bin/pet-wdt"
 chmod +x "$TMP/root/init" "$TMP/root/bin/busybox" "$TMP/root/bin/gkiw-adbd" \
 	"$TMP/root/bin/pet-wdt" "$TMP/root/etc/gkiw/boot.sh"
+# Mainline PowerVR firmware for the GE8100 (BVNC 22.49.21.16).  Not
+# committed to the repository; point POWERVR_FW at a directory containing
+# rogue_22.49.21.16_v1.fw (normally /usr/lib/firmware/powervr).
+PVR_FW=${POWERVR_FW:-/usr/lib/firmware/powervr}
+PVR_FW_NAME=rogue_22.49.21.16_v1.fw
+if [ -f "$PVR_FW/$PVR_FW_NAME" ]; then
+	mkdir -p "$TMP/root/lib/firmware/powervr"
+	cp "$PVR_FW/$PVR_FW_NAME" "$TMP/root/lib/firmware/powervr/"
+elif [ -f "$PVR_FW/$PVR_FW_NAME.zst" ] && command -v zstd >/dev/null 2>&1; then
+	mkdir -p "$TMP/root/lib/firmware/powervr"
+	zstd -d -q -o "$TMP/root/lib/firmware/powervr/$PVR_FW_NAME" \
+		"$PVR_FW/$PVR_FW_NAME.zst"
+else
+	echo "initramfs: $PVR_FW_NAME not found in $PVR_FW; GPU probe will defer" >&2
+fi
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$TMP/initramfs.cpio.gz"
 
@@ -132,6 +147,10 @@ if [ -n "$DTB_OVERLAY" ]; then
 	# Requesting the TOPRGU pretimeout IRQ wedges in devm_request_irq on
 	# this GIC/sysirq setup; run the watchdog in simple timeout mode.
 	fdtput -d "$TMP/board.dtb" /toprgu@10007000 interrupts || true
+	# mmsys_config clock provider is not bound yet; rely on LK's enabled
+	# DISP_OVL0 clock + clk_ignore_unused so mt6739-ovl-kms does not defer.
+	fdtput -d "$TMP/board.dtb" /disp_ovl0@1400a000 clocks || true
+	fdtput -d "$TMP/board.dtb" /disp_ovl0@1400a000 clock-names || true
 	DTB=$TMP/board.dtb
 fi
 
