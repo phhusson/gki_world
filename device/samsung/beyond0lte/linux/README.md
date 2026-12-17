@@ -495,15 +495,27 @@ Verified live with Alpine v3.25 aarch64 Mesa 26.3.1 (`mesa-dri-gallium`,
 - **GLES 3.1 + GBM + DECON:** `eglgears_kms` renders live on the `1080x2280`
   DECON display at `145.5 FPS` (`709.5 FPS` offscreen GBM).
 - **PanVK Vulkan 1.3.363 (`PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`) + live
-  camera preview:** `anyisp-vk-preview` (`~/Git/debayer`) captures live 10 MP
-  (`3648x2736`) packed RAW12 from `30P` (`/dev/video112`) while recycling
-  `I0S -> ISP0 -> I0C` with matched sensor `frameCount` (preventing `GP2`
-  `gframemgr` exhaustion), runs CPU `fast_awb` + PanVK compute debayer/LUT
-  into GBM `XRGB8888` scanout buffers, and scans out directly on DECON
-  (`/dev/dri/card0`) via `drmModeSetCrtc()` at `~25–30 FPS` (`20–38 ms/frame`,
-  `vk=9–21 ms`, `kms=6–8 ms`).  Verified across back-to-back relaunches
-  without rebooting and 1,000+ continuous frames (`45 s+` soak, zero stalls
-  or Oops).
+  camera preview:** `anyisp-vk-preview` (`~/Git/debayer`) captures live packed
+  RAW12 from `30P` (`/dev/video112`) while recycling `I0S -> ISP0 -> I0C` with
+  matched sensor `frameCount` (preventing `GP2` `gframemgr` exhaustion), runs
+  CPU `fast_awb` + PanVK compute debayer/LUT into GBM `XRGB8888` scanout
+  buffers, and scans out directly on DECON (`/dev/dri/card0`) via
+  `drmModeSetCrtc()` at `~25–30 FPS`.
+
+### All three cameras verified live (front + dual rear)
+
+Multi-channel `exynos-csis` (`samsung,csi-ch` 0/1/2, per-channel resolution/VC1/speed
+configuration, no unused VCDMA CMA allocation in OTF mode, preserving shared PMU
+D-PHY isolation on `0x70c`/`0x730`) plus the `S2MPB03` rear camera sub-PMIC
+regulator driver (`s2mpb03-regulator.patch`, `@56` on CMGP `hsi2c42` `0x15d30000`)
+and `CONFIG_CAMERA_CIS_2L4_OBJ=y` / `CONFIG_CAMERA_CIS_3P9_OBJ=y` bring up all
+three cameras on SM-G970F with clean back-to-back switching without rebooting:
+
+| Camera | Sensor | Nodes | CSIS / PHY | I2C / PMIC | Native RAW12 |
+|---|---|---|---|---|---|
+| Rear main wide | `S5K2L4` (rev `0xA102`) | `SS0` `/dev/video101`, `VC0` `/dev/video210` | `CSIS0` (`0x17030000`, `m4s4-top` `0x19160b00`) | `hsi2c_cam0` (`0x10860000`, `@10`), `S2MPB03` + `S2MPB02` | `4032x3024` (12 MP, ~26–30 FPS) |
+| Rear ultrawide | `S5K3P9` (rev `0xA101`) | `SS4` `/dev/video105`, `VC0` `/dev/video226` | `CSIS1` (`0x17040000`, `m0s4s4s4-mod` `0x19162b00`) | `hsi2c_cam1` (`0x10870000`, `@2d`), `S2MPB02` | `4608x3456` (16 MP) / `2304x1728` (~30–60 FPS) |
+| Front | `S5K3J1` (rev `0xA101`) | `SS1` `/dev/video102`, `VC0` `/dev/video214` | `CSIS2` (`0x17050000`, `m0s4s4s4-mod` `0x19162300`) | `hsi2c_cam2` (`0x10880000`, `@10`), `S2MPB02` | `3648x2736` (10 MP, ~27–30 FPS) |
 
 ## Panel/DSI (S6E3FA7, bring-up in progress)
 

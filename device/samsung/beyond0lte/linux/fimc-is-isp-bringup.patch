@@ -475,11 +475,11 @@
 -		merr("fimc_is_csi_probe is fail(%d)", device, ret);
 -		goto p_err;
 +	{
-+		extern struct v4l2_subdev *exynos_csis_get_subdev(void);
++		extern struct v4l2_subdev *exynos_csis_get_subdev_ch(u32 ch);
 +
-+		device->subdev_csi = exynos_csis_get_subdev();
++		device->subdev_csi = exynos_csis_get_subdev_ch(device->pdata->csi_ch);
 +		if (!device->subdev_csi) {
-+			merr("mainline CSIS is not ready", device);
++			merr("mainline CSIS ch%u is not ready", device, device->pdata->csi_ch);
 +			ret = -EPROBE_DEFER;
 +			goto p_err;
 +		}
@@ -679,40 +679,57 @@
  int fimc_is_sensor_front_start(struct fimc_is_device_sensor *device,
  	u32 instant_cnt,
  	u32 nonblock)
-@@ -3363,8 +3427,19 @@
+@@ -3363,8 +3427,35 @@
  	if (ret)
  		warn("Actuator init fail after first init done\n");
  
 +	if (device->mainline_csi) {
-+		extern void exynos_csis_set_vsync_cb(void (*cb)(void *ctx, u32 fcount),
-+						     void *ctx);
-+		exynos_csis_set_vsync_cb(fimc_is_mainline_csi_vsync_cb, device);
++		extern void exynos_csis_set_cfg_ch(u32 ch, u32 width, u32 height,
++						   u32 vc1_height, u32 speed);
++		extern void exynos_csis_set_vsync_cb_ch(u32 ch,
++							void (*cb)(void *ctx, u32 fcount),
++							void *ctx);
++		u32 vc1_h = 0;
++
++		if (device->cfg) {
++			if (device->cfg->input[CSI_VIRTUAL_CH_1].hwformat == HW_FORMAT_RAW10)
++				vc1_h = device->cfg->input[CSI_VIRTUAL_CH_1].height;
++			exynos_csis_set_cfg_ch(device->pdata->csi_ch,
++					       device->cfg->width,
++					       device->cfg->height,
++					       vc1_h,
++					       device->cfg->mipi_speed);
++		}
++		exynos_csis_set_vsync_cb_ch(device->pdata->csi_ch,
++					    fimc_is_mainline_csi_vsync_cb, device);
 +	}
 +
  	ret = v4l2_subdev_call(subdev_csi, video, s_stream, IS_ENABLE_STREAM);
  	if (ret) {
 +		if (device->mainline_csi) {
-+			extern void exynos_csis_set_vsync_cb(void (*cb)(void *ctx, u32 fcount),
-+							     void *ctx);
-+			exynos_csis_set_vsync_cb(NULL, NULL);
++			extern void exynos_csis_set_vsync_cb_ch(u32 ch,
++								void (*cb)(void *ctx, u32 fcount),
++								void *ctx);
++			exynos_csis_set_vsync_cb_ch(device->pdata->csi_ch, NULL, NULL);
 +		}
  		merr("v4l2_csi_call(s_stream) is fail(%d)", device, ret);
  		goto p_err;
  	}
-@@ -3454,6 +3529,12 @@
+@@ -3454,6 +3545,13 @@
  	if (ret)
  		merr("v4l2_csi_call(s_stream) is fail(%d)", device, ret);
  
 +	if (device->mainline_csi) {
-+		extern void exynos_csis_set_vsync_cb(void (*cb)(void *ctx, u32 fcount),
-+						     void *ctx);
-+		exynos_csis_set_vsync_cb(NULL, NULL);
++		extern void exynos_csis_set_vsync_cb_ch(u32 ch,
++							void (*cb)(void *ctx, u32 fcount),
++							void *ctx);
++		exynos_csis_set_vsync_cb_ch(device->pdata->csi_ch, NULL, NULL);
 +	}
 +
  	set_bit(FIMC_IS_SENSOR_BACK_NOWAIT_STOP, &device->state);
  	clear_bit(FIMC_IS_SENSOR_FRONT_START, &device->state);
  
-@@ -3878,6 +3959,7 @@
+@@ -3878,6 +3976,7 @@
  MODULE_DEVICE_TABLE(of, exynos_fimc_is_sensor_match);
  
  static struct platform_driver fimc_is_sensor_driver = {
@@ -720,7 +737,7 @@
  	.driver = {
  		.name	= FIMC_IS_SENSOR_DEV_NAME,
  		.owner	= THIS_MODULE,
-@@ -3897,6 +3979,7 @@
+@@ -3897,6 +3996,7 @@
  MODULE_DEVICE_TABLE(platform, fimc_is_sensor_driver_ids);
  
  static struct platform_driver fimc_is_sensor_driver = {
@@ -728,7 +745,7 @@
  	.id_table	= fimc_is_sensor_driver_ids,
  	.driver	  = {
  		.name	= FIMC_IS_SENSOR_DEV_NAME,
-@@ -3910,8 +3993,7 @@
+@@ -3910,8 +4010,7 @@
  {
  	int ret;
  
@@ -2226,3 +2243,130 @@
  		}
  		break;
  	case PIN_I2C:
+
+--- a/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/cis/fimc-is-cis-2l4.c
++++ b/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/cis/fimc-is-cis-2l4.c
+@@ -3722,8 +3722,7 @@
+ 	.cis_set_factory_control = sensor_2l4_cis_set_factory_control,
+ };
+ 
+-static int cis_2l4_probe(struct i2c_client *client,
+-	const struct i2c_device_id *id)
++static int cis_2l4_probe(struct i2c_client *client)
+ {
+ 	int ret = 0;
+ 	struct fimc_is_core *core = NULL;
+--- a/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/cis/fimc-is-cis-3p9.c
++++ b/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/cis/fimc-is-cis-3p9.c
+@@ -1898,8 +1898,7 @@
+ 	.cis_set_long_term_exposure = sensor_3p9_cis_long_term_exposure,
+ };
+ 
+-static int cis_3p9_probe(struct i2c_client *client,
+-	const struct i2c_device_id *id)
++static int cis_3p9_probe(struct i2c_client *client)
+ {
+ 	int ret = 0;
+ 	bool use_pdaf = false;
+--- a/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/modules/fimc-is-device-module-2l4.c
++++ b/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/modules/fimc-is-device-module-2l4.c
+@@ -147,8 +147,6 @@
+ 
+ static const struct v4l2_subdev_core_ops core_ops = {
+ 	.init = sensor_module_init,
+-	.g_ext_ctrls = sensor_module_g_ext_ctrls,
+-	.s_ext_ctrls = sensor_module_s_ext_ctrls,
+ 	.ioctl = sensor_module_ioctl,
+ 	.log_status = sensor_module_log_status,
+ };
+@@ -482,7 +480,7 @@
+ }
+ #endif /* CONFIG_OF */
+ 
+-static int __init sensor_module_2l4_probe(struct platform_device *pdev)
++static int sensor_module_2l4_probe(struct platform_device *pdev)
+ {
+ 	int ret = 0;
+ 	struct fimc_is_core *core;
+@@ -506,7 +504,11 @@
+ 	dev = &pdev->dev;
+ 
+ #ifdef CONFIG_OF
+-	fimc_is_module_parse_dt(dev, sensor_2l4_power_setpin);
++	ret = fimc_is_module_parse_dt(dev, sensor_2l4_power_setpin);
++	if (ret) {
++		probe_err("module parse dt is fail(%d)", ret);
++		return ret;
++	}
+ #endif
+ 
+ 	pdata = dev_get_platdata(dev);
+@@ -715,6 +717,7 @@
+ MODULE_DEVICE_TABLE(of, exynos_fimc_is_sensor_module_2l4_match);
+ 
+ static struct platform_driver sensor_module_2l4_driver = {
++	.probe = sensor_module_2l4_probe,
+ 	.driver = {
+ 		.name   = "FIMC-IS-SENSOR-MODULE-2L4",
+ 		.owner  = THIS_MODULE,
+@@ -726,8 +729,7 @@
+ {
+ 	int ret;
+ 
+-	ret = platform_driver_probe(&sensor_module_2l4_driver,
+-				sensor_module_2l4_probe);
++	ret = platform_driver_register(&sensor_module_2l4_driver);
+ 	if (ret)
+ 		err("failed to probe %s driver: %d\n",
+ 			sensor_module_2l4_driver.driver.name, ret);
+--- a/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/modules/fimc-is-device-module-3p9.c
++++ b/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/modules/fimc-is-device-module-3p9.c
+@@ -117,8 +117,6 @@
+ 
+ static const struct v4l2_subdev_core_ops core_ops = {
+ 	.init = sensor_module_init,
+-	.g_ext_ctrls = sensor_module_g_ext_ctrls,
+-	.s_ext_ctrls = sensor_module_s_ext_ctrls,
+ 	.ioctl = sensor_module_ioctl,
+ 	.log_status = sensor_module_log_status,
+ };
+@@ -268,7 +266,7 @@
+ 	return 0;
+ }
+ 
+-static int __init sensor_module_3p9_probe(struct platform_device *pdev)
++static int sensor_module_3p9_probe(struct platform_device *pdev)
+ {
+ 	int ret = 0;
+ 	struct fimc_is_core *core;
+@@ -291,7 +289,11 @@
+ 
+ 	dev = &pdev->dev;
+ 
+-	fimc_is_module_parse_dt(dev, sensor_module_3p9_power_setpin);
++	ret = fimc_is_module_parse_dt(dev, sensor_module_3p9_power_setpin);
++	if (ret) {
++		probe_err("module parse dt is fail(%d)", ret);
++		return ret;
++	}
+ 
+ 	pdata = dev_get_platdata(dev);
+ 	device = &core->sensor[pdata->id];
+@@ -432,6 +434,7 @@
+ MODULE_DEVICE_TABLE(of, exynos_fimc_is_sensor_module_3p9_match);
+ 
+ static struct platform_driver sensor_module_3p9_driver = {
++	.probe = sensor_module_3p9_probe,
+ 	.driver = {
+ 		.name   = "FIMC-IS-SENSOR-MODULE-3P9",
+ 		.owner  = THIS_MODULE,
+@@ -443,8 +446,7 @@
+ {
+ 	int ret;
+ 
+-	ret = platform_driver_probe(&sensor_module_3p9_driver,
+-				sensor_module_3p9_probe);
++	ret = platform_driver_register(&sensor_module_3p9_driver);
+ 	if (ret)
+ 		err("failed to probe %s driver: %d\n",
+ 			sensor_module_3p9_driver.driver.name, ret);

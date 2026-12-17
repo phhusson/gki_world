@@ -183,6 +183,11 @@ struct exynos_csis {
 	void *vsync_ctx;
 	u32 pmu_iso_offset;
 	u32 phy_reset_bit;
+	u32 csi_ch;
+	u32 cfg_width;
+	u32 cfg_height;
+	u32 cfg_vc1_height;
+	u32 cfg_speed;
 	bool streaming;
 
 	void *buf;
@@ -229,9 +234,11 @@ static int exynos_csis_phy_power(struct exynos_csis *csis, bool on)
 		regmap_update_bits(csis->isppre, 0, BIT(csis->phy_reset_bit),
 				   BIT(csis->phy_reset_bit));
 	} else {
+		/*
+		 * Keep PMU isolation bypassed: 0x70c is shared with the
+		 * display DSIM0 D-PHY and 0x730 is shared between CSIS1/CSIS2.
+		 */
 		regmap_update_bits(csis->isppre, 0, BIT(csis->phy_reset_bit), 0);
-		regmap_update_bits(csis->pmu, csis->pmu_iso_offset,
-				   CSIS_PMU_ISO_BYPASS, 0);
 	}
 
 	dev_dbg(csis->dev, "PHY %s (isppre=%d)\n", on ? "on" : "off", on);
@@ -330,7 +337,7 @@ static int exynos_csis_start(struct exynos_csis *csis)
 	if (csis->streaming)
 		return 0;
 
-	if (!csis->buf) {
+	if (!otf && !csis->buf) {
 		csis->buf_size = CSIS_BUF_SIZE;
 		csis->buf = dma_alloc_attrs(csis->dev, csis->buf_size,
 					    &csis->buf_phys, GFP_KERNEL,
@@ -345,7 +352,12 @@ static int exynos_csis_start(struct exynos_csis *csis)
 	if (ret)
 		return ret;
 
-	exynos_csis_phy_config(csis, CSIS_DEFAULT_LANES, CSIS_DEFAULT_SPEED,
+	u32 width = csis->cfg_width ? csis->cfg_width : CSIS_DEFAULT_WIDTH;
+	u32 height = csis->cfg_height ? csis->cfg_height : CSIS_DEFAULT_HEIGHT;
+	u32 vc1_h = csis->cfg_vc1_height;
+	u32 speed = csis->cfg_speed ? csis->cfg_speed : CSIS_DEFAULT_SPEED;
+
+	exynos_csis_phy_config(csis, CSIS_DEFAULT_LANES, speed,
 			       CSIS_DEFAULT_SETTLE);
 
 	/* Bring the receiver out of reset before programming it. */
@@ -358,25 +370,25 @@ static int exynos_csis_start(struct exynos_csis *csis)
 	csis_write(csis, CSIS_REG_INT_MSK1, CSIS_INT_MASK1);
 
 	/*
-	 * The S5K3J1 front sensor uses CSI_MODE_VC_ONLY: VC0 image, VC1
-	 * PDAF (PD_MOD3 => quad pixel mode) and VC2/VC3 embedded data.
 	 * Program all virtual channels the way the vendor csi_hw_s_config()
 	 * does; the per-VC ISP_CONFIG[VC] register is at 0x40 + 0x10*VC.
 	 */
-	static const struct {
+	struct {
 		u32 hwformat;
 		u32 width;
 		u32 height;
 		u32 pixel_mode;
 	} vc_cfg[4] = {
-		{ CSIS_HW_FORMAT_RAW10,   CSIS_DEFAULT_WIDTH,
-			CSIS_DEFAULT_HEIGHT,   CSIS_ISP_PIXEL_MODE_DUAL },
-		{ CSIS_HW_FORMAT_RAW10,   CSIS_DEFAULT_WIDTH, 684,
-			CSIS_ISP_PIXEL_MODE_QUAD },
+		{ CSIS_HW_FORMAT_RAW10, width, height, CSIS_ISP_PIXEL_MODE_DUAL },
+		{ vc1_h ? CSIS_HW_FORMAT_RAW10 : CSIS_HW_FORMAT_UNKNOWN,
+		  vc1_h ? width : 0, vc1_h, CSIS_ISP_PIXEL_MODE_QUAD },
 		{ CSIS_HW_FORMAT_UNKNOWN, 0, 0, CSIS_ISP_PIXEL_MODE_DUAL },
 		{ CSIS_HW_FORMAT_UNKNOWN, 0, 0, CSIS_ISP_PIXEL_MODE_DUAL },
 	};
 	u32 vc;
+
+	dev_info(csis->dev, "ch%u start %ux%u (vc1_h=%u speed=%u otf=%d)\n",
+		 csis->csi_ch, width, height, vc1_h, speed, otf);
 
 	/* 4 data lanes, VC interleave, single VC, D-PHY, disabled until the end. */
 	csis_update(csis, CSIS_REG_CMN_CTRL,
@@ -818,12 +830,15 @@ static const struct dev_pm_ops exynos_csis_pm_ops = {
 		       NULL)
 };
 
-static struct exynos_csis *exynos_csis_instance;
+#define EXYNOS_CSIS_MAX_CH 5
+static struct exynos_csis *exynos_csis_instances[EXYNOS_CSIS_MAX_CH];
+static struct exynos_csis *exynos_csis_active;
 
 static int exynos_csis_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct exynos_csis *csis;
+	struct resource *res;
 	int irq, ret;
 
 	csis = devm_kzalloc(dev, sizeof(*csis), GFP_KERNEL);
@@ -850,9 +865,12 @@ static int exynos_csis_probe(struct platform_device *pdev)
 	if (IS_ERR(csis->vcdma_cmn))
 		return PTR_ERR(csis->vcdma_cmn);
 
-	csis->dma = devm_platform_ioremap_resource_byname(pdev, "dma");
-	if (IS_ERR(csis->dma))
-		return PTR_ERR(csis->dma);
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dma");
+	if (!res)
+		return -EINVAL;
+	csis->dma = devm_ioremap(dev, res->start, resource_size(res));
+	if (!csis->dma)
+		return -ENOMEM;
 
 	csis->pmu = syscon_regmap_lookup_by_phandle(dev->of_node,
 						    "samsung,pmu-syscon");
@@ -872,6 +890,13 @@ static int exynos_csis_probe(struct platform_device *pdev)
 	if (of_property_read_u32(dev->of_node, "samsung,phy-reset-bit",
 				 &csis->phy_reset_bit))
 		csis->phy_reset_bit = 0;
+	if (of_property_read_u32(dev->of_node, "samsung,csi-ch",
+				 &csis->csi_ch))
+		csis->csi_ch = 2;
+	csis->cfg_width = CSIS_DEFAULT_WIDTH;
+	csis->cfg_height = CSIS_DEFAULT_HEIGHT;
+	csis->cfg_vc1_height = 684;
+	csis->cfg_speed = CSIS_DEFAULT_SPEED;
 
 	csis->bus_clk = devm_clk_get_optional(dev, "bus");
 	if (IS_ERR(csis->bus_clk))
@@ -916,7 +941,7 @@ static int exynos_csis_probe(struct platform_device *pdev)
 	csis->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
 	csis->sd.entity.function = MEDIA_ENT_F_VID_IF_BRIDGE;
 	csis->sd.entity.ops = &exynos_csis_entity_ops;
-	snprintf(csis->sd.name, sizeof(csis->sd.name), "exynos-csis0");
+	snprintf(csis->sd.name, sizeof(csis->sd.name), "exynos-csis%u", csis->csi_ch);
 
 	csis->pads[0].flags = MEDIA_PAD_FL_SINK;
 	csis->pads[1].flags = MEDIA_PAD_FL_SOURCE;
@@ -932,7 +957,10 @@ static int exynos_csis_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_subdev;
 
-	exynos_csis_instance = csis;
+	if (csis->csi_ch < EXYNOS_CSIS_MAX_CH)
+		exynos_csis_instances[csis->csi_ch] = csis;
+	if (!exynos_csis_active)
+		exynos_csis_active = csis;
 
 	ret = sysfs_create_group(&dev->kobj, &exynos_csis_attr_group);
 	if (ret)
@@ -958,7 +986,11 @@ static void exynos_csis_remove(struct platform_device *pdev)
 {
 	struct exynos_csis *csis = platform_get_drvdata(pdev);
 
-	exynos_csis_instance = NULL;
+	if (csis->csi_ch < EXYNOS_CSIS_MAX_CH &&
+	    exynos_csis_instances[csis->csi_ch] == csis)
+		exynos_csis_instances[csis->csi_ch] = NULL;
+	if (exynos_csis_active == csis)
+		exynos_csis_active = NULL;
 	sysfs_remove_group(&pdev->dev.kobj, &exynos_csis_attr_group);
 	exynos_csis_stop(csis);
 	if (csis->buf)
@@ -972,15 +1004,56 @@ static void exynos_csis_remove(struct platform_device *pdev)
 	mutex_destroy(&csis->lock);
 }
 
+struct v4l2_subdev *exynos_csis_get_subdev_ch(u32 ch)
+{
+	if (ch < EXYNOS_CSIS_MAX_CH && exynos_csis_instances[ch])
+		return &exynos_csis_instances[ch]->sd;
+	return NULL;
+}
+EXPORT_SYMBOL_GPL(exynos_csis_get_subdev_ch);
+
 struct v4l2_subdev *exynos_csis_get_subdev(void)
 {
-	return exynos_csis_instance ? &exynos_csis_instance->sd : NULL;
+	return exynos_csis_active ? &exynos_csis_active->sd : NULL;
 }
 EXPORT_SYMBOL_GPL(exynos_csis_get_subdev);
 
+void exynos_csis_set_cfg_ch(u32 ch, u32 width, u32 height, u32 vc1_height,
+			    u32 speed)
+{
+	struct exynos_csis *csis;
+
+	if (ch >= EXYNOS_CSIS_MAX_CH || !exynos_csis_instances[ch])
+		return;
+	csis = exynos_csis_instances[ch];
+	csis->cfg_width = width;
+	csis->cfg_height = height;
+	csis->cfg_vc1_height = vc1_height;
+	csis->cfg_speed = speed;
+}
+EXPORT_SYMBOL_GPL(exynos_csis_set_cfg_ch);
+
+void exynos_csis_set_vsync_cb_ch(u32 ch, void (*cb)(void *ctx, u32 fcount),
+				 void *ctx)
+{
+	struct exynos_csis *csis;
+	unsigned long flags;
+
+	if (ch >= EXYNOS_CSIS_MAX_CH || !exynos_csis_instances[ch])
+		return;
+	csis = exynos_csis_instances[ch];
+	if (cb)
+		exynos_csis_active = csis;
+	spin_lock_irqsave(&csis->cb_lock, flags);
+	csis->vsync_cb = cb;
+	csis->vsync_ctx = ctx;
+	spin_unlock_irqrestore(&csis->cb_lock, flags);
+}
+EXPORT_SYMBOL_GPL(exynos_csis_set_vsync_cb_ch);
+
 void exynos_csis_set_vsync_cb(void (*cb)(void *ctx, u32 fcount), void *ctx)
 {
-	struct exynos_csis *csis = exynos_csis_instance;
+	struct exynos_csis *csis = exynos_csis_active;
 	unsigned long flags;
 
 	if (!csis)
@@ -994,7 +1067,7 @@ EXPORT_SYMBOL_GPL(exynos_csis_set_vsync_cb);
 
 u32 exynos_csis_get_fcount(void)
 {
-	struct exynos_csis *csis = exynos_csis_instance;
+	struct exynos_csis *csis = exynos_csis_active;
 
 	return csis ? (u32)atomic_read(&csis->fcount) : 0;
 }
