@@ -584,6 +584,34 @@ Verified live on SM-G970F: all 8 cores physically power down in C2
 `max170xx_battery`, and full offline/online hotplug cycling across all 7
 secondary cores (`cpu7`–`cpu1`) with zero lockups or dmesg errors.
 
+### Bus & memory devfreq (`MIF` / `INT`)
+
+`exynos9820-bus-devfreq.patch` (`CONFIG_ARM_EXYNOS_BUS_DEVFREQ=y`,
+`CONFIG_DEVFREQ_GOV_PASSIVE=y`) wires up LPDDR4X memory interface (`bus-mif`,
+`EXYNOS9820_CLK_ACPM_DVFS_MIF`) and internal bus fabric (`bus-int`,
+`EXYNOS9820_CLK_ACPM_DVFS_INT`) scaling via ACPM DVFS:
+
+- `drivers/devfreq/exynos-bus.c`: when neither `devfreq` phandle nor
+  `devfreq-events` PPMU is present (firmware-managed ACPM buses with no
+  separate regulator), register `DEVFREQ_GOV_PASSIVE` with
+  `CPUFREQ_PARENT_DEV` so the bus automatically tracks all three CPU clusters'
+  cpufreq policies while also exposing `min_freq`/`max_freq` QoS controls.
+- `arch/arm64/boot/dts/exynos/exynos9820.dtsi`: add `bus_mif_opp_table` (9
+  levels, `421`–`2093 MHz`), `bus_int_opp_table` (5 levels, `100`–`534 MHz`),
+  `bus-mif`, and `bus-int` nodes.
+
+Verified live on SM-G970F:
+
+- `bus-mif` sweeps all 9 OPPs (`421`–`2093 MHz`) with live S2MPS19 `BUCK1M`
+  (`VDD_MIF`) scaling `537.5`–`756.25 mV` and measured LPDDR4X sequential copy
+  bandwidth scaling **5.74x** (`1,293 MB/s` at 421 MHz -> `3,990 MB/s` at
+  1014 MHz -> `7,423 MB/s` at 2093 MHz).
+- `bus-int` sweeps all 5 OPPs (`100`–`534 MHz`) with live S2MPS19 `BUCK5M`
+  (`VDD_INT`) scaling `581.25`–`743.75 mV`.
+- Passive governor drops idle `bus-mif`/`bus-int` to `421`/`100 MHz` (~90%
+  idle residency) and ramps to `2093`/`534 MHz` under CPU load, cutting idle
+  system power draw by **~81 mA (~325 mW)** on `max170xx_battery`.
+
 ## Panel/DSI (S6E3FA7, bring-up in progress)
 
 The S10e panel is the **S6E3FA7**.  A dedicated driver,

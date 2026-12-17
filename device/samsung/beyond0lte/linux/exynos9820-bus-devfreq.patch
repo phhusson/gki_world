@@ -1,0 +1,189 @@
+diff --git a/drivers/devfreq/exynos-bus.c b/drivers/devfreq/exynos-bus.c
+index b9ea7ad2e..748aa60bd 100644
+--- a/drivers/devfreq/exynos-bus.c
++++ b/drivers/devfreq/exynos-bus.c
+@@ -337,34 +337,46 @@ static int exynos_bus_profile_init(struct exynos_bus *bus,
+ }
+ 
+ static int exynos_bus_profile_init_passive(struct exynos_bus *bus,
+-					   struct devfreq_dev_profile *profile)
++					   struct devfreq_dev_profile *profile,
++					   bool cpufreq_parent)
+ {
+ 	struct device *dev = bus->dev;
+ 	struct devfreq_passive_data *passive_data;
+-	struct devfreq *parent_devfreq;
++	struct devfreq *parent_devfreq = NULL;
+ 
+ 	/* Initialize the struct profile and governor data for passive device */
++	profile->initial_freq = bus->curr_freq;
+ 	profile->target = exynos_bus_target;
+ 	profile->exit = exynos_bus_passive_exit;
+ 
+-	/* Get the instance of parent devfreq device */
+-	parent_devfreq = devfreq_get_devfreq_by_phandle(dev, "devfreq", 0);
+-	if (IS_ERR(parent_devfreq))
+-		return -EPROBE_DEFER;
++	if (!cpufreq_parent) {
++		/* Get the instance of parent devfreq device */
++		parent_devfreq = devfreq_get_devfreq_by_phandle(dev, "devfreq", 0);
++		if (IS_ERR(parent_devfreq))
++			return -EPROBE_DEFER;
++	}
+ 
+ 	passive_data = devm_kzalloc(dev, sizeof(*passive_data), GFP_KERNEL);
+ 	if (!passive_data)
+ 		return -ENOMEM;
+ 
+-	passive_data->parent = parent_devfreq;
++	if (cpufreq_parent) {
++		passive_data->parent_type = CPUFREQ_PARENT_DEV;
++	} else {
++		passive_data->parent = parent_devfreq;
++		passive_data->parent_type = DEVFREQ_PARENT_DEV;
++	}
+ 
+ 	/* Add devfreq device for exynos bus with passive governor */
+ 	bus->devfreq = devm_devfreq_add_device(dev, profile, DEVFREQ_GOV_PASSIVE,
+ 						passive_data);
+ 	if (IS_ERR(bus->devfreq)) {
+-		dev_err(dev,
+-			"failed to add devfreq dev with passive governor\n");
+-		return PTR_ERR(bus->devfreq);
++		int err = PTR_ERR(bus->devfreq);
++
++		if (err != -EPROBE_DEFER)
++			dev_err(dev,
++				"failed to add devfreq dev with passive governor\n");
++		return err;
+ 	}
+ 
+ 	return 0;
+@@ -378,7 +390,7 @@ static int exynos_bus_probe(struct platform_device *pdev)
+ 	struct exynos_bus *bus;
+ 	int ret, max_state;
+ 	unsigned long min_freq, max_freq;
+-	bool passive = false;
++	bool passive = false, cpufreq_parent = false;
+ 
+ 	if (!np) {
+ 		dev_err(dev, "failed to find devicetree node\n");
+@@ -400,6 +412,9 @@ static int exynos_bus_probe(struct platform_device *pdev)
+ 	if (node) {
+ 		of_node_put(node);
+ 		passive = true;
++	} else if (!of_property_present(np, "devfreq-events")) {
++		passive = true;
++		cpufreq_parent = true;
+ 	} else {
+ 		ret = exynos_bus_parent_parse_of(np, bus);
+ 		if (ret < 0)
+@@ -412,7 +427,8 @@ static int exynos_bus_probe(struct platform_device *pdev)
+ 		goto err_reg;
+ 
+ 	if (passive)
+-		ret = exynos_bus_profile_init_passive(bus, profile);
++		ret = exynos_bus_profile_init_passive(bus, profile,
++						      cpufreq_parent);
+ 	else
+ 		ret = exynos_bus_profile_init(bus, profile);
+ 
+@@ -442,7 +458,8 @@ static int exynos_bus_probe(struct platform_device *pdev)
+ err:
+ 	dev_pm_opp_of_remove_table(dev);
+ err_reg:
+-	dev_pm_opp_put_regulators(bus->opp_token);
++	if (bus->opp_token > 0)
++		dev_pm_opp_put_regulators(bus->opp_token);
+ 
+ 	return ret;
+ }
+diff --git a/arch/arm64/boot/dts/exynos/exynos9820.dtsi b/arch/arm64/boot/dts/exynos/exynos9820.dtsi
+index 62cee7410..8b08d06ac 100644
+--- a/arch/arm64/boot/dts/exynos/exynos9820.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos9820.dtsi
+@@ -1719,6 +1807,84 @@ opp-702000000 {
+ 		};
+ 	};
+ 
++	bus_mif_opp_table: opp-table-mif {
++		compatible = "operating-points-v2";
++
++		opp-421000000 {
++			opp-hz = /bits/ 64 <421000000>;
++		};
++
++		opp-546000000 {
++			opp-hz = /bits/ 64 <546000000>;
++		};
++
++		opp-676000000 {
++			opp-hz = /bits/ 64 <676000000>;
++		};
++
++		opp-845000000 {
++			opp-hz = /bits/ 64 <845000000>;
++		};
++
++		opp-1014000000 {
++			opp-hz = /bits/ 64 <1014000000>;
++		};
++
++		opp-1352000000 {
++			opp-hz = /bits/ 64 <1352000000>;
++		};
++
++		opp-1539000000 {
++			opp-hz = /bits/ 64 <1539000000>;
++		};
++
++		opp-1794000000 {
++			opp-hz = /bits/ 64 <1794000000>;
++		};
++
++		opp-2093000000 {
++			opp-hz = /bits/ 64 <2093000000>;
++		};
++	};
++
++	bus_int_opp_table: opp-table-int {
++		compatible = "operating-points-v2";
++
++		opp-100000000 {
++			opp-hz = /bits/ 64 <100000000>;
++		};
++
++		opp-200000000 {
++			opp-hz = /bits/ 64 <200000000>;
++		};
++
++		opp-267000000 {
++			opp-hz = /bits/ 64 <267000000>;
++		};
++
++		opp-400000000 {
++			opp-hz = /bits/ 64 <400000000>;
++		};
++
++		opp-534000000 {
++			opp-hz = /bits/ 64 <534000000>;
++		};
++	};
++
++	bus_mif: bus-mif {
++		compatible = "samsung,exynos-bus";
++		clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_MIF>;
++		clock-names = "bus";
++		operating-points-v2 = <&bus_mif_opp_table>;
++	};
++
++	bus_int: bus-int {
++		compatible = "samsung,exynos-bus";
++		clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_INT>;
++		clock-names = "bus";
++		operating-points-v2 = <&bus_int_opp_table>;
++	};
++
+ 	/*
+ 	 * Each CPU cluster and the GPU are throttled through cpufreq or devfreq
+ 	 * from 85 C on, and from 92 C on at least to about half of their top
