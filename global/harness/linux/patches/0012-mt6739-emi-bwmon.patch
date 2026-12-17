@@ -1,0 +1,316 @@
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -94,6 +94,15 @@ config MTK_MT6739_LOGSTORE
+ 	  Expose the reserved DRAM region where the MTK preloader and LK
+ 	  keep their console as /proc/lk.
+ 
++config MTK_MT6739_EMI_BWMON
++	tristate "MediaTek MT6739 EMI DRAM bandwidth monitor"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on OF
++	default y
++	help
++	  Expose per-master DRAM bandwidth counters from the MT6739 Central
++	  EMI bus monitor via sysfs (bw, bw_live, sample_ms).
++
+ config MTK_SVS
+ 	tristate "MediaTek Smart Voltage Scaling(SVS)"
+ 	depends on NVMEM_MTK_EFUSE && NVMEM
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -10,5 +10,6 @@ obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
+ obj-$(CONFIG_MTK_MT6739_VDEC_PROBE) += mt6739-vdec-probe.o
+ obj-$(CONFIG_MTK_MT6739_DEVINFO) += mt6739-devinfo.o
+ obj-$(CONFIG_MTK_MT6739_LOGSTORE) += mt6739-logstore.o
++obj-$(CONFIG_MTK_MT6739_EMI_BWMON) += mt6739-emi-bwmon.o
+ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
+ obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
+diff --git a/drivers/soc/mediatek/mt6739-emi-bwmon.c b/drivers/soc/mediatek/mt6739-emi-bwmon.c
+new file mode 100644
+index 000000000..5a1ca6966
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6739-emi-bwmon.c
+@@ -0,0 +1,281 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6739 EMI Bus Monitor (DRAM bandwidth profiling per master).
++ *
++ * Exposes per-master DRAM bandwidth counters from the Central EMI block
++ * (0x10219000) via sysfs attributes on the platform device:
++ *   - sample_ms : sampling window in milliseconds (default 100, range 10..2000)
++ *   - bw        : per-master bandwidth for all 8 EMI ports (M0..M7) + total
++ *   - bw_live   : single-window simultaneous capture (apmcu, mm, gpu, other)
++ */
++
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/io.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#define EMI_BMEN	0x400
++#define EMI_BCNT	0x408
++#define EMI_TACT	0x410
++#define EMI_WACT	0x418
++#define EMI_TSCT	0x420
++#define EMI_WSCT	0x428
++#define EMI_BACT	0x430
++#define EMI_MSEL	0x440
++#define EMI_WSCT2	0x458
++#define EMI_WSCT3	0x460
++#define EMI_MSEL2	0x468
++#define EMI_WSCT4	0x4b0
++#define EMI_BMEN2	0x4e8
++#define EMI_BMRW0	0x4f8
++
++#define EMI_BMEN_EN	BIT(0)
++#define EMI_BMEN_PAUSE	BIT(1)
++#define EMI_BMEN_R	BIT(8)
++#define EMI_BMEN_W	BIT(9)
++
++/* Each EMI bus monitor word count represents 8 bytes (64-bit word). */
++#define EMI_WORD_BYTES	8ULL
++
++static const char * const mt6739_emi_masters[8] = {
++	"apmcu",
++	"mm",
++	"mdmcu",
++	"mdhw",
++	"perisys",
++	"gpu",
++	"connsys",
++	"apmcu2",
++};
++
++struct mt6739_emi_bwmon {
++	void __iomem *base;
++	struct mutex lock;
++	unsigned int sample_ms;
++};
++
++struct emi_window_res {
++	u64 elapsed_us;
++	u32 bcnt;
++	u32 tsct;
++	u32 wsct[4];
++};
++
++static void mt6739_emi_measure_4(struct mt6739_emi_bwmon *bm,
++				 u8 m0, u8 m1, u8 m2, u8 m3,
++				 unsigned int ms,
++				 struct emi_window_res *res)
++{
++	u32 bmen_cfg = ((u32)m0 << 16) | EMI_BMEN_R | EMI_BMEN_W;
++	u32 tsct0, bcnt0, w0[4];
++	u32 tsct1, bcnt1, w1[4];
++	ktime_t t0, t1;
++
++	/* Stop and clear monitor control before reading baseline counters. */
++	writel(0, bm->base + EMI_BMEN2);
++	writel(0, bm->base + EMI_BMEN);
++	udelay(20);
++
++	writel((u32)m1 | ((u32)m2 << 16), bm->base + EMI_MSEL);
++	writel((u32)m3, bm->base + EMI_MSEL2);
++	writel(0xffffffffU, bm->base + EMI_BMRW0);
++
++	bcnt0 = readl(bm->base + EMI_BCNT);
++	tsct0 = readl(bm->base + EMI_TSCT);
++	w0[0] = readl(bm->base + EMI_WSCT);
++	w0[1] = readl(bm->base + EMI_WSCT2);
++	w0[2] = readl(bm->base + EMI_WSCT3);
++	w0[3] = readl(bm->base + EMI_WSCT4);
++
++	t0 = ktime_get();
++	writel(bmen_cfg | EMI_BMEN_EN, bm->base + EMI_BMEN);
++
++	msleep(ms);
++
++	writel(bmen_cfg | EMI_BMEN_EN | EMI_BMEN_PAUSE, bm->base + EMI_BMEN);
++	t1 = ktime_get();
++
++	bcnt1 = readl(bm->base + EMI_BCNT);
++	tsct1 = readl(bm->base + EMI_TSCT);
++	w1[0] = readl(bm->base + EMI_WSCT);
++	w1[1] = readl(bm->base + EMI_WSCT2);
++	w1[2] = readl(bm->base + EMI_WSCT3);
++	w1[3] = readl(bm->base + EMI_WSCT4);
++
++	writel(0, bm->base + EMI_BMEN);
++
++	res->elapsed_us = max_t(s64, ktime_to_us(ktime_sub(t1, t0)), 1);
++	res->bcnt = bcnt1 - bcnt0;
++	res->tsct = tsct1 - tsct0;
++	res->wsct[0] = w1[0] - w0[0];
++	res->wsct[1] = w1[1] - w0[1];
++	res->wsct[2] = w1[2] - w0[2];
++	res->wsct[3] = w1[3] - w0[3];
++}
++
++static u64 words_to_mbps_x10(u32 words, u64 elapsed_us)
++{
++	return div64_u64((u64)words * EMI_WORD_BYTES * 10ULL, elapsed_us);
++}
++
++static ssize_t sample_ms_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct mt6739_emi_bwmon *bm = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", bm->sample_ms);
++}
++
++static ssize_t sample_ms_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct mt6739_emi_bwmon *bm = dev_get_drvdata(dev);
++	unsigned int val;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &val);
++	if (ret)
++		return ret;
++	if (val < 10 || val > 2000)
++		return -EINVAL;
++
++	mutex_lock(&bm->lock);
++	bm->sample_ms = val;
++	mutex_unlock(&bm->lock);
++
++	return count;
++}
++static DEVICE_ATTR_RW(sample_ms);
++
++static ssize_t bw_show(struct device *dev,
++		       struct device_attribute *attr, char *buf)
++{
++	struct mt6739_emi_bwmon *bm = dev_get_drvdata(dev);
++	struct emi_window_res r_lo, r_hi;
++	unsigned int half_ms;
++	u64 total_x10, emi_mhz;
++	u64 m_x10[8];
++	int i, len = 0;
++
++	mutex_lock(&bm->lock);
++	half_ms = max(bm->sample_ms / 2, 5U);
++	/* Pass 1: M0..M3 */
++	mt6739_emi_measure_4(bm, BIT(0), BIT(1), BIT(2), BIT(3), half_ms, &r_lo);
++	/* Pass 2: M4..M7 */
++	mt6739_emi_measure_4(bm, BIT(4), BIT(5), BIT(6), BIT(7), half_ms, &r_hi);
++	mutex_unlock(&bm->lock);
++
++	for (i = 0; i < 4; i++) {
++		m_x10[i] = words_to_mbps_x10(r_lo.wsct[i], r_lo.elapsed_us);
++		m_x10[i + 4] = words_to_mbps_x10(r_hi.wsct[i], r_hi.elapsed_us);
++	}
++
++	total_x10 = (words_to_mbps_x10(r_lo.tsct, r_lo.elapsed_us) +
++		     words_to_mbps_x10(r_hi.tsct, r_hi.elapsed_us)) / 2;
++	emi_mhz = div64_u64((u64)r_lo.bcnt + r_hi.bcnt,
++			    r_lo.elapsed_us + r_hi.elapsed_us);
++
++	len += sysfs_emit_at(buf, len, "window_ms: %llu\n",
++			     div_u64(r_lo.elapsed_us + r_hi.elapsed_us, 1000));
++	len += sysfs_emit_at(buf, len, "emi_clk_mhz: %llu\n", emi_mhz);
++	len += sysfs_emit_at(buf, len, "total: %llu.%llu MB/s\n",
++			     total_x10 / 10, total_x10 % 10);
++
++	for (i = 0; i < 8; i++) {
++		u64 pct_x10 = total_x10 ? div64_u64(m_x10[i] * 1000ULL, total_x10) : 0;
++
++		len += sysfs_emit_at(buf, len, "M%d %-8s %6llu.%llu MB/s (%3llu.%llu%%)\n",
++				     i, mt6739_emi_masters[i],
++				     m_x10[i] / 10, m_x10[i] % 10,
++				     pct_x10 / 10, pct_x10 % 10);
++	}
++
++	return len;
++}
++static DEVICE_ATTR_RO(bw);
++
++static ssize_t bw_live_show(struct device *dev,
++			    struct device_attribute *attr, char *buf)
++{
++	struct mt6739_emi_bwmon *bm = dev_get_drvdata(dev);
++	struct emi_window_res r;
++	u64 tot, cpu, mm, gpu, other, emi_mhz;
++
++	mutex_lock(&bm->lock);
++	/* Single atomic window: M0=apmcu, M1=mm, M5=gpu, rest=other */
++	mt6739_emi_measure_4(bm, BIT(0), BIT(1), BIT(5),
++			     BIT(2) | BIT(3) | BIT(4) | BIT(6) | BIT(7),
++			     bm->sample_ms, &r);
++	mutex_unlock(&bm->lock);
++
++	tot = words_to_mbps_x10(r.tsct, r.elapsed_us);
++	cpu = words_to_mbps_x10(r.wsct[0], r.elapsed_us);
++	mm = words_to_mbps_x10(r.wsct[1], r.elapsed_us);
++	gpu = words_to_mbps_x10(r.wsct[2], r.elapsed_us);
++	other = words_to_mbps_x10(r.wsct[3], r.elapsed_us);
++	emi_mhz = div64_u64(r.bcnt, r.elapsed_us);
++
++	return sysfs_emit(buf,
++			  "total=%llu.%llu apmcu=%llu.%llu mm=%llu.%llu gpu=%llu.%llu other=%llu.%llu MB/s (emi=%lluMHz, %llums)\n",
++			  tot / 10, tot % 10,
++			  cpu / 10, cpu % 10,
++			  mm / 10, mm % 10,
++			  gpu / 10, gpu % 10,
++			  other / 10, other % 10,
++			  emi_mhz, div_u64(r.elapsed_us, 1000));
++}
++static DEVICE_ATTR_RO(bw_live);
++
++static struct attribute *mt6739_emi_attrs[] = {
++	&dev_attr_sample_ms.attr,
++	&dev_attr_bw.attr,
++	&dev_attr_bw_live.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(mt6739_emi);
++
++static int mt6739_emi_bwmon_probe(struct platform_device *pdev)
++{
++	struct mt6739_emi_bwmon *bm;
++
++	bm = devm_kzalloc(&pdev->dev, sizeof(*bm), GFP_KERNEL);
++	if (!bm)
++		return -ENOMEM;
++
++	bm->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(bm->base))
++		return PTR_ERR(bm->base);
++
++	mutex_init(&bm->lock);
++	bm->sample_ms = 100;
++	platform_set_drvdata(pdev, bm);
++
++	dev_info(&pdev->dev, "MT6739 EMI bus monitor ready (8 masters)\n");
++	return 0;
++}
++
++static const struct of_device_id mt6739_emi_bwmon_of_match[] = {
++	{ .compatible = "mediatek,mt6739-emi" },
++	{ .compatible = "mediatek,emi" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, mt6739_emi_bwmon_of_match);
++
++static struct platform_driver mt6739_emi_bwmon_driver = {
++	.probe = mt6739_emi_bwmon_probe,
++	.driver = {
++		.name = "mt6739-emi-bwmon",
++		.of_match_table = mt6739_emi_bwmon_of_match,
++		.dev_groups = mt6739_emi_groups,
++	},
++};
++module_platform_driver(mt6739_emi_bwmon_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6739 EMI DRAM bandwidth monitor");
++MODULE_LICENSE("GPL");
