@@ -1,0 +1,301 @@
+diff --git a/arch/arm64/kernel/sleep.S b/arch/arm64/kernel/sleep.S
+index f093cdf71..6752d240d 100644
+--- a/arch/arm64/kernel/sleep.S
++++ b/arch/arm64/kernel/sleep.S
+@@ -3,6 +3,7 @@
+ #include <linux/linkage.h>
+ #include <asm/asm-offsets.h>
+ #include <asm/assembler.h>
++#include <asm/cputype.h>
+ #include <asm/smp.h>
+ 
+ 	.text
+@@ -77,6 +78,10 @@ SYM_FUNC_START(__cpu_suspend_enter)
+ 	/* find the mpidr_hash */
+ 	ldr_l	x1, sleep_save_stash
+ 	mrs	x7, mpidr_el1
++	tst	x7, #MPIDR_MT_BITMASK
++	b.eq	1f
++	lsr	x7, x7, #MPIDR_LEVEL_BITS
++1:
+ 	adr_l	x9, mpidr_hash
+ 	ldr	x10, [x9, #MPIDR_HASH_MASK]
+ 	/*
+@@ -118,6 +123,10 @@ SYM_FUNC_START(_cpu_resume)
+ 	bl	finalise_el2
+ 
+ 	mrs	x1, mpidr_el1
++	tst	x1, #MPIDR_MT_BITMASK
++	b.eq	1f
++	lsr	x1, x1, #MPIDR_LEVEL_BITS
++1:
+ 	adr_l	x8, mpidr_hash		// x8 = struct mpidr_hash virt address
+ 
+ 	/* retrieve mpidr_hash members to compute the hash */
+diff --git a/drivers/soc/samsung/exynos-pmu.c b/drivers/soc/samsung/exynos-pmu.c
+index c51f62488..c2ef87df0 100644
+--- a/drivers/soc/samsung/exynos-pmu.c
++++ b/drivers/soc/samsung/exynos-pmu.c
+@@ -246,15 +246,22 @@ EXPORT_SYMBOL_GPL(exynos_get_pmu_regmap_by_phandle);
+  * (CPUIdle) and CPU hotplug callbacks. Functions should be called with IRQs
+  * disabled and cpupm_lock held.
+  */
++static const u32 exynos9820_cpu_int_en_offs[8] = {
++	0x1044, 0x10c4, 0x1144, 0x11c4,
++	0x1344, 0x13c4, 0x1544, 0x15c4,
++};
++
+ static int __gs101_cpu_pmu_online(unsigned int cpu)
+ 	__must_hold(&pmu_context->cpupm_lock)
+ {
+-	unsigned int cpuhint = smp_processor_id();
+ 	u32 reg, mask;
+ 
+ 	/* clear cpu inform hint */
+-	regmap_write(pmu_context->pmureg, GS101_CPU_INFORM(cpuhint),
+-		     CPU_INFORM_CLEAR);
++	if (pmu_context->pmu_data == &exynos9820_pmu_data)
++		pmu_raw_writel(CPU_INFORM_CLEAR, GS101_CPU_INFORM(cpu));
++	else
++		regmap_write(pmu_context->pmureg, GS101_CPU_INFORM(cpu),
++			     CPU_INFORM_CLEAR);
+ 
+ 	mask = BIT(cpu);
+ 
+@@ -266,6 +273,12 @@ static int __gs101_cpu_pmu_online(unsigned int cpu)
+ 	regmap_write(pmu_context->pmuintrgen, GS101_GRP2_INTR_BID_CLEAR,
+ 		     reg & mask);
+ 
++	if (pmu_context->pmu_data == &exynos9820_pmu_data && cpu < 8) {
++		u32 off = exynos9820_cpu_int_en_offs[cpu];
++
++		pmu_raw_writel(pmu_raw_readl(off) & ~BIT(3), off);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -310,12 +323,14 @@ static int gs101_cpuhp_pmu_online(unsigned int cpu)
+ static int __gs101_cpu_pmu_offline(unsigned int cpu)
+ 	__must_hold(&pmu_context->cpupm_lock)
+ {
+-	unsigned int cpuhint = smp_processor_id();
+ 	u32 reg, mask;
+ 
+ 	/* set cpu inform hint */
+-	regmap_write(pmu_context->pmureg, GS101_CPU_INFORM(cpuhint),
+-		     CPU_INFORM_C2);
++	if (pmu_context->pmu_data == &exynos9820_pmu_data)
++		pmu_raw_writel(CPU_INFORM_C2, GS101_CPU_INFORM(cpu));
++	else
++		regmap_write(pmu_context->pmureg, GS101_CPU_INFORM(cpu),
++			     CPU_INFORM_C2);
+ 
+ 	mask = BIT(cpu);
+ 	regmap_update_bits(pmu_context->pmuintrgen, GS101_GRP2_INTR_BID_ENABLE,
+@@ -330,6 +345,12 @@ static int __gs101_cpu_pmu_offline(unsigned int cpu)
+ 	regmap_write(pmu_context->pmuintrgen, GS101_GRP1_INTR_BID_CLEAR,
+ 		     reg & mask);
+ 
++	if (pmu_context->pmu_data == &exynos9820_pmu_data && cpu < 8) {
++		u32 off = exynos9820_cpu_int_en_offs[cpu];
++
++		pmu_raw_writel(pmu_raw_readl(off) | BIT(3), off);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -376,6 +397,45 @@ static int gs101_cpuhp_pmu_offline(unsigned int cpu)
+ 	return 0;
+ }
+ 
++static int exynos9820_cpuhp_pmu_online_unmark(unsigned int cpu)
++{
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
++	clear_bit(cpu, pmu_context->in_cpuhp);
++	raw_spin_unlock_irqrestore(&pmu_context->cpupm_lock, flags);
++
++	return 0;
++}
++
++static int exynos9820_cpuhp_pmu_offline_mark(unsigned int cpu)
++{
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
++	set_bit(cpu, pmu_context->in_cpuhp);
++	raw_spin_unlock_irqrestore(&pmu_context->cpupm_lock, flags);
++
++	return 0;
++}
++
++/*
++ * On Exynos9820, setting CLUSTERx_CPUy_INT_EN BIT(3) arms the PMU to power
++ * down the core on the next WFI, so it must only be armed in the dying section
++ * (IRQs disabled, right before psci_cpu_off), never while the CPU can still
++ * execute idle WFI during early hotplug teardown.
++ */
++static int exynos9820_cpuhp_pmu_dying(unsigned int cpu)
++{
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
++	__gs101_cpu_pmu_offline(cpu);
++	raw_spin_unlock_irqrestore(&pmu_context->cpupm_lock, flags);
++
++	return 0;
++}
++
+ static int gs101_cpu_pm_notify_callback(struct notifier_block *self,
+ 					unsigned long action, void *v)
+ {
+@@ -383,6 +443,7 @@ static int gs101_cpu_pm_notify_callback(struct notifier_block *self,
+ 	case CPU_PM_ENTER:
+ 		return gs101_cpu_pmu_offline();
+ 
++	case CPU_PM_ENTER_FAILED:
+ 	case CPU_PM_EXIT:
+ 		return gs101_cpu_pmu_online();
+ 	}
+@@ -482,8 +543,17 @@ static int setup_cpuhp_and_cpuidle(struct device *dev)
+ 	cpuhp_setup_state(CPUHP_BP_PREPARE_DYN,	"soc/exynos-pmu:prepare",
+ 			  gs101_cpuhp_pmu_online, NULL);
+ 
+-	cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "soc/exynos-pmu:online",
+-			  NULL, gs101_cpuhp_pmu_offline);
++	if (pmu_context->pmu_data == &exynos9820_pmu_data) {
++		cpuhp_setup_state_nocalls(CPUHP_AP_EXYNOS_PMU_DYING,
++					  "soc/exynos-pmu:dying",
++					  NULL, exynos9820_cpuhp_pmu_dying);
++		cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "soc/exynos-pmu:online",
++				  exynos9820_cpuhp_pmu_online_unmark,
++				  exynos9820_cpuhp_pmu_offline_mark);
++	} else {
++		cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "soc/exynos-pmu:online",
++				  NULL, gs101_cpuhp_pmu_offline);
++	}
+ 
+ 	/* register CPU PM notifiers for cpuidle */
+ 	cpu_pm_register_notifier(&gs101_cpu_pm_notifier);
+diff --git a/include/linux/cpuhotplug.h b/include/linux/cpuhotplug.h
+index 0fb3a2a62..7aeb80ad1 100644
+--- a/include/linux/cpuhotplug.h
++++ b/include/linux/cpuhotplug.h
+@@ -130,6 +130,7 @@ enum cpuhp_state {
+ 	 */
+ 	CPUHP_AP_IDLE_DEAD,
+ 	CPUHP_AP_OFFLINE,
++	CPUHP_AP_EXYNOS_PMU_DYING,
+ 	CPUHP_AP_CACHECTRL_STARTING,
+ 	CPUHP_AP_SCHED_STARTING,
+ 	CPUHP_AP_RCUTREE_DYING,
+diff --git a/arch/arm64/boot/dts/exynos/exynos9820.dtsi b/arch/arm64/boot/dts/exynos/exynos9820.dtsi
+index 62cee7410..7f8195749 100644
+--- a/arch/arm64/boot/dts/exynos/exynos9820.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos9820.dtsi
+@@ -103,6 +103,7 @@ cpu0: cpu@0 {
+ 			reg = <0x0>;
+ 			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_CPUCL0>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&ananke_cpu_sleep>;
+ 			capacity-dmips-mhz = <272>;
+ 			dynamic-power-coefficient = <160>;
+ 			operating-points-v2 = <&cpucl0_opp_table>;
+@@ -115,6 +116,7 @@ cpu1: cpu@1 {
+ 			reg = <0x1>;
+ 			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_CPUCL0>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&ananke_cpu_sleep>;
+ 			capacity-dmips-mhz = <272>;
+ 			dynamic-power-coefficient = <160>;
+ 			operating-points-v2 = <&cpucl0_opp_table>;
+@@ -127,6 +129,7 @@ cpu2: cpu@2 {
+ 			reg = <0x2>;
+ 			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_CPUCL0>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&ananke_cpu_sleep>;
+ 			capacity-dmips-mhz = <272>;
+ 			dynamic-power-coefficient = <160>;
+ 			operating-points-v2 = <&cpucl0_opp_table>;
+@@ -139,6 +142,7 @@ cpu3: cpu@3 {
+ 			reg = <0x3>;
+ 			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_CPUCL0>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&ananke_cpu_sleep>;
+ 			capacity-dmips-mhz = <272>;
+ 			dynamic-power-coefficient = <160>;
+ 			operating-points-v2 = <&cpucl0_opp_table>;
+@@ -151,6 +155,7 @@ cpu4: cpu@4 {
+ 			reg = <0x4>;
+ 			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_CPUCL1>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&prometheus_cpu_sleep>;
+ 			capacity-dmips-mhz = <531>;
+ 			dynamic-power-coefficient = <320>;
+ 			operating-points-v2 = <&cpucl1_opp_table>;
+@@ -163,6 +168,7 @@ cpu5: cpu@5 {
+ 			reg = <0x5>;
+ 			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_CPUCL1>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&prometheus_cpu_sleep>;
+ 			capacity-dmips-mhz = <531>;
+ 			dynamic-power-coefficient = <320>;
+ 			operating-points-v2 = <&cpucl1_opp_table>;
+@@ -175,6 +181,7 @@ cpu6: cpu@100 {
+ 			reg = <0x100>;
+ 			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_CPUCL2>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&cheetah_cpu_sleep>;
+ 			capacity-dmips-mhz = <785>;
+ 			dynamic-power-coefficient = <760>;
+ 			operating-points-v2 = <&cpucl2_opp_table>;
+@@ -187,11 +194,46 @@ cpu7: cpu@101 {
+ 			reg = <0x101>;
+ 			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_CPUCL2>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&cheetah_cpu_sleep>;
+ 			capacity-dmips-mhz = <785>;
+ 			dynamic-power-coefficient = <760>;
+ 			operating-points-v2 = <&cpucl2_opp_table>;
+ 			#cooling-cells = <2>;
+ 		};
++
++		idle-states {
++			entry-method = "psci";
++
++			ananke_cpu_sleep: cpu-ananke-sleep {
++				idle-state-name = "c2";
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x00010000>;
++				local-timer-stop;
++				entry-latency-us = <70>;
++				exit-latency-us = <160>;
++				min-residency-us = <2000>;
++			};
++
++			prometheus_cpu_sleep: cpu-prometheus-sleep {
++				idle-state-name = "c2";
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x00010000>;
++				local-timer-stop;
++				entry-latency-us = <150>;
++				exit-latency-us = <190>;
++				min-residency-us = <2500>;
++			};
++
++			cheetah_cpu_sleep: cpu-cheetah-sleep {
++				idle-state-name = "c2";
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x00010000>;
++				local-timer-stop;
++				entry-latency-us = <235>;
++				exit-latency-us = <220>;
++				min-residency-us = <3500>;
++			};
++		};
+ 	};
+ 
+ 	/*

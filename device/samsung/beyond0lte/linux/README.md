@@ -554,6 +554,36 @@ Verified live on SM-G970F (`id=0x18 rev=0x51`): ambient indoor light reads
 under the adjacent `white:flash` torch (`level 5`, `hardwaregain=0.5`) it reads
 `C=1697 R=527 G=887 B=582 IR=1738`, `6565 K`, `flicker_hz=0`.
 
+### CPUidle (C2 core power-down) & CPU hotplug
+
+`exynos9820-cpuidle-cpuhp.patch` enables PSCI C2 core power-down across all 8
+CPUs (4x Ananke Cortex-A55, 2x Prometheus Cortex-A75, 2x Cheetah Mongoose M4)
+and fixes full CPU hotplug off/on on SM-G970F:
+
+- `arch/arm64/kernel/sleep.S`: shift `MPIDR_EL1` right by `MPIDR_LEVEL_BITS`
+  when `MPIDR_MT_BITMASK` is set before hashing into `sleep_save_stash[]`.
+  Exynos9820 combines `MT=1` DynamIQ cores (`0x81000000`–`0x81000500`) with
+  `MT=0` Mongoose M4 cores (`0x80000100`–`0x80000101`), while PSCI/DT `reg`
+  uses `0x0`–`0x5`, `0x100`, `0x101`; without the `MT` shift, CPUs 0/2/4 and
+  CPUs 1/3/5/6 collide in `sleep_save_stash[]` and corrupt stacks on resume.
+- `drivers/soc/samsung/exynos-pmu.c` + `include/linux/cpuhotplug.h`: index
+  `GS101_CPU_INFORM(cpu)` by the target CPU (fixing hotplug-on from CPU0),
+  toggle Exynos9820 `CLUSTERx_CPUy_INT_EN` (`0x1044`..`0x15c4`) `BIT(3)` via
+  direct MMIO under `cpupm_lock`, handle `CPU_PM_ENTER_FAILED`, and defer
+  hotplug PMU offline arming to `CPUHP_AP_EXYNOS_PMU_DYING` (IRQs off, right
+  before `psci_cpu_off`) so a stray `WFI` during early hotplug teardown cannot
+  power-gate a core mid-`takedown_cpu`.
+- `arch/arm64/boot/dts/exynos/exynos9820.dtsi`: add `ananke_cpu_sleep`,
+  `prometheus_cpu_sleep`, and `cheetah_cpu_sleep` (`arm,psci-suspend-param =
+  <0x00010000>`, `local-timer-stop`) wired to `cpu0`–`cpu7`; per-CPU always-on
+  `mct_tick0`–`mct_tick7` SPIs wake each core cleanly out of C2.
+
+Verified live on SM-G970F: all 8 cores physically power down in C2
+(`CLUSTERx_CPUy_STATUS == 0`, >92% C2 residency, 10,700+ transitions across all
+8 cores under concurrent wakeup stress), ~6 mA idle battery current savings on
+`max170xx_battery`, and full offline/online hotplug cycling across all 7
+secondary cores (`cpu7`–`cpu1`) with zero lockups or dmesg errors.
+
 ## Panel/DSI (S6E3FA7, bring-up in progress)
 
 The S10e panel is the **S6E3FA7**.  A dedicated driver,
