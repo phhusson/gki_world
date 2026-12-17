@@ -1,9 +1,9 @@
 diff --git a/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
 new file mode 100644
-index 000000000..eb3117df9
+index 000000000..af6d9a630
 --- /dev/null
 +++ b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,133 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A (ARM1136EJ-S / ARMv6) SoC device tree.
@@ -41,6 +41,11 @@ index 000000000..eb3117df9
 +		#address-cells = <1>;
 +		#size-cells = <1>;
 +		ranges;
++
++		adie: syscon@a8100000 {
++			compatible = "syscon";
++			reg = <0xa8100000 0x1000>;
++		};
 +
 +		clkc: clock-controller@a8600000 {
 +			compatible = "qcom,msm7200a-clk";
@@ -118,6 +123,16 @@ index 000000000..eb3117df9
 +			compatible = "qcom,msm7200a-mdp";
 +			reg = <0xaa200000 0x20000>;
 +			interrupts = <19 IRQ_TYPE_LEVEL_HIGH>;
++			status = "disabled";
++		};
++
++		tssc: touchscreen@aa300100 {
++			compatible = "qcom,msm7200a-tssc";
++			reg = <0xaa300100 0x100>;
++			interrupts = <30 IRQ_TYPE_EDGE_RISING>,
++				     <31 IRQ_TYPE_EDGE_RISING>;
++			interrupt-names = "sample", "pen-up";
++			qcom,adie = <&adie>;
 +			status = "disabled";
 +		};
 +	};

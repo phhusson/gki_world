@@ -1,0 +1,408 @@
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index 7d5b72ee0..6a5acfdcf 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -1424,4 +1424,16 @@ config TOUCHSCREEN_HIMAX_HX83112B
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called himax_hx83112b.
+ 
++config TOUCHSCREEN_QCOM_MSM7K
++	tristate "Qualcomm MSM7200A / MSM7x00 TSSC resistive touchscreen"
++	depends on ARCH_MSM7200A || COMPILE_TEST
++	select MFD_SYSCON
++	help
++	  Say Y here if you have a Qualcomm MSM7200A / MSM7x00 device with
++	  the integrated Touch Screen Sample Controller (TSSC) resistive
++	  touchscreen.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called qcom-msm7k-tssc.
++
+ endif
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+index ab9abd151..d2e66e4b5 100644
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -120,3 +120,4 @@ obj-$(CONFIG_TOUCHSCREEN_IQS5XX)	+= iqs5xx.o
+ obj-$(CONFIG_TOUCHSCREEN_IQS7211)	+= iqs7211.o
+ obj-$(CONFIG_TOUCHSCREEN_ZINITIX)	+= zinitix.o
+ obj-$(CONFIG_TOUCHSCREEN_HIMAX_HX83112B)	+= himax_hx83112b.o
++obj-$(CONFIG_TOUCHSCREEN_QCOM_MSM7K)	+= qcom-msm7k-tssc.o
+diff --git a/drivers/input/touchscreen/qcom-msm7k-tssc.c b/drivers/input/touchscreen/qcom-msm7k-tssc.c
+new file mode 100644
+index 000000000..82db03b48
+--- /dev/null
++++ b/drivers/input/touchscreen/qcom-msm7k-tssc.c
+@@ -0,0 +1,372 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A / MSM7x00 Touch Screen Sample Controller (TSSC) driver.
++ *
++ * Register map, ADIE configuration, and operating sequence verified from
++ * HTC Touch Pro2 (Rhodium, MSM7200A) WinCE touch.dll and mmu_l1.bin:
++ *   - ADIE syscon (0xa8100000 + 0x18): bits[8:0] = 0x0a
++ *   - TSSC registers (0xaa300100, size 0x100):
++ *       +0x00 TSSC_CTL     enable, master mode, 4-op averaging, data flags
++ *       +0x04 TSSC_OPN     4 operations (X, Y, Z1, Z2), 10-bit, MF=1
++ *       +0x08 TSSC_SI      sampling interval
++ *       +0x0c TSSC_STATUS  PEN_UP (BIT 9), BUSY (BIT 10)
++ *       +0x10 TSSC_AVG_12  averaged X (bits 15:0), Y (bits 31:16)
++ *       +0x14 TSSC_AVG_34  averaged Z1 (bits 15:0), Z2 (bits 31:16)
++ *       +0x98 TSSC_TEST_1  BIT(2) set during initialization
++ *   - VIC IRQ 30 (INT_TCHSCRN1): averaged sample ready
++ *   - VIC IRQ 31 (INT_TCHSCRN2): pen-up interrupt (optional; timer fallback)
++ */
++
++#include <linux/bits.h>
++#include <linux/device.h>
++#include <linux/input.h>
++#include <linux/input/touchscreen.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/mfd/syscon.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/spinlock.h>
++#include <linux/timer.h>
++
++#define ADIE_TSSC_CFG			0x18
++#define ADIE_TSSC_CFG_MASK		GENMASK(8, 0)
++#define ADIE_TSSC_CFG_VAL		0x0a
++
++#define TSSC_CTL			0x00
++#define TSSC_CTL_ENABLE			BIT(0)
++#define TSSC_CTL_SW_RESET		BIT(1)
++#define TSSC_CTL_MASTER_MODE		BIT(2)
++#define TSSC_CTL_NUM_OPN_MASK		GENMASK(4, 3)
++#define TSSC_CTL_NUM_OPN_4		(3 << 3)
++#define TSSC_CTL_EN_AVERAGE		BIT(5)
++#define TSSC_CTL_AD_EN			BIT(6)
++#define TSSC_CTL_OPN_MODE_MASK		GENMASK(9, 7)
++#define TSSC_CTL_DATA_FLAG		BIT(10)
++#define TSSC_CTL_DATA_READY		BIT(11)
++
++#define TSSC_OPN			0x04
++/* OPN1=1 (X), OPN2=2 (Y), OPN3=3 (Z1), OPN4=4 (Z2), 10-bit, MF=1 */
++#define TSSC_OPN_DEFAULT		0x43215f55
++
++#define TSSC_SI				0x08
++#define TSSC_SI_MASK			GENMASK(4, 0)
++#define TSSC_SI_DEFAULT			0x01
++
++#define TSSC_STATUS			0x0c
++#define TSSC_STATUS_PEN_UP		BIT(9)
++#define TSSC_STATUS_BUSY		BIT(10)
++
++#define TSSC_AVG_12			0x10
++#define TSSC_AVG_34			0x14
++
++#define TSSC_SAMPLE_1_1			0x18
++#define TSSC_SAMPLE_1_8			0x34
++#define TSSC_SAMPLE_2_1			0x38
++#define TSSC_SAMPLE_2_8			0x54
++
++#define TSSC_TEST_1			0x98
++#define TSSC_TEST_1_INIT_BIT		BIT(2)
++
++#define TSSC_ADC_MAX			1023
++#define TSSC_MAX_PRESSURE		255
++#define TSSC_PEN_UP_TIMEOUT_MS		50
++#define TSSC_MAX_SAMPLE_SPREAD		32
++
++struct qcom_tssc {
++	struct device *dev;
++	void __iomem *base;
++	struct regmap *adie;
++	struct input_dev *input;
++	struct touchscreen_properties prop;
++	struct timer_list pen_up_timer;
++	spinlock_t lock;
++	unsigned int min_x;
++	unsigned int min_y;
++	bool pen_down;
++};
++
++static void qcom_tssc_clear_data_flags(struct qcom_tssc *ts)
++{
++	u32 ctl;
++
++	ctl = readl_relaxed(ts->base + TSSC_CTL);
++	ctl &= ~TSSC_CTL_DATA_FLAG;
++	writel_relaxed(ctl, ts->base + TSSC_CTL);
++
++	ctl = readl_relaxed(ts->base + TSSC_CTL);
++	ctl &= ~TSSC_CTL_DATA_READY;
++	writel_relaxed(ctl, ts->base + TSSC_CTL);
++}
++
++static void qcom_tssc_report_pen_up_locked(struct qcom_tssc *ts)
++{
++	if (!ts->pen_down)
++		return;
++
++	input_report_abs(ts->input, ABS_PRESSURE, 0);
++	input_report_key(ts->input, BTN_TOUCH, 0);
++	input_sync(ts->input);
++	ts->pen_down = false;
++}
++
++static void qcom_tssc_pen_up_timer(struct timer_list *t)
++{
++	struct qcom_tssc *ts = timer_container_of(ts, t, pen_up_timer);
++	unsigned long flags;
++	u32 status;
++
++	spin_lock_irqsave(&ts->lock, flags);
++	status = readl_relaxed(ts->base + TSSC_STATUS);
++	if (status & TSSC_STATUS_PEN_UP) {
++		qcom_tssc_report_pen_up_locked(ts);
++	} else if (ts->pen_down) {
++		/*
++		 * No new sample arrived within the timeout window; release
++		 * touch so a missed pen-up edge cannot leave BTN_TOUCH stuck.
++		 */
++		qcom_tssc_clear_data_flags(ts);
++		qcom_tssc_report_pen_up_locked(ts);
++	}
++	spin_unlock_irqrestore(&ts->lock, flags);
++}
++
++static irqreturn_t qcom_tssc_sample_irq(int irq, void *data)
++{
++	struct qcom_tssc *ts = data;
++	unsigned long flags;
++	u32 status, avg12, avg34;
++	u32 x_first, x_last, y_first, y_last;
++	u32 x, y, z1, z2;
++	u32 r_touch, pressure;
++
++	spin_lock_irqsave(&ts->lock, flags);
++
++	status = readl_relaxed(ts->base + TSSC_STATUS);
++	avg12 = readl_relaxed(ts->base + TSSC_AVG_12);
++	avg34 = readl_relaxed(ts->base + TSSC_AVG_34);
++
++	x_first = readl_relaxed(ts->base + TSSC_SAMPLE_1_1) & 0xffff;
++	x_last = readl_relaxed(ts->base + TSSC_SAMPLE_1_8) >> 16;
++	y_first = readl_relaxed(ts->base + TSSC_SAMPLE_2_1) & 0xffff;
++	y_last = readl_relaxed(ts->base + TSSC_SAMPLE_2_8) >> 16;
++
++	qcom_tssc_clear_data_flags(ts);
++
++	if (status & TSSC_STATUS_PEN_UP) {
++		qcom_tssc_report_pen_up_locked(ts);
++		timer_delete(&ts->pen_up_timer);
++		goto out;
++	}
++
++	x = avg12 & 0xffff;
++	y = avg12 >> 16;
++	z1 = avg34 & 0xffff;
++	z2 = avg34 >> 16;
++
++	/* Reject out-of-range or ramping pen-down/pen-up samples */
++	if (!x || x > TSSC_ADC_MAX || !y || y > TSSC_ADC_MAX ||
++	    !z1 || !z2 || z2 > TSSC_ADC_MAX + 1)
++		goto out;
++
++	if (abs((int)x_first - (int)x_last) > TSSC_MAX_SAMPLE_SPREAD ||
++	    abs((int)y_first - (int)y_last) > TSSC_MAX_SAMPLE_SPREAD)
++		goto out;
++
++	/*
++	 * 4-wire resistive touch resistance estimate from touch.dll:
++	 *   R_touch = ((z2 * 100 / z1 - 100) * x) >> 12
++	 * Lower R_touch corresponds to firmer pressure.
++	 */
++	if (z2 > z1)
++		r_touch = (((z2 * 100U) / z1 - 100U) * x) >> 12;
++	else
++		r_touch = 0;
++
++	pressure = TSSC_MAX_PRESSURE - min(r_touch, (u32)(TSSC_MAX_PRESSURE - 1));
++
++	/* Clamp raw values to configured bounds to avoid inversion underflow */
++	x = clamp(x, ts->min_x, ts->prop.max_x);
++	y = clamp(y, ts->min_y, ts->prop.max_y);
++
++	touchscreen_report_pos(ts->input, &ts->prop, x, y, false);
++	input_report_abs(ts->input, ABS_PRESSURE, pressure);
++	input_report_key(ts->input, BTN_TOUCH, 1);
++	input_sync(ts->input);
++
++	ts->pen_down = true;
++	mod_timer(&ts->pen_up_timer,
++		  jiffies + msecs_to_jiffies(TSSC_PEN_UP_TIMEOUT_MS));
++
++out:
++	spin_unlock_irqrestore(&ts->lock, flags);
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t qcom_tssc_pen_up_irq(int irq, void *data)
++{
++	struct qcom_tssc *ts = data;
++	unsigned long flags;
++	u32 status;
++
++	spin_lock_irqsave(&ts->lock, flags);
++	status = readl_relaxed(ts->base + TSSC_STATUS);
++	if (status & TSSC_STATUS_PEN_UP) {
++		qcom_tssc_report_pen_up_locked(ts);
++		timer_delete(&ts->pen_up_timer);
++	}
++	spin_unlock_irqrestore(&ts->lock, flags);
++
++	return IRQ_HANDLED;
++}
++
++static void qcom_tssc_hw_init(struct qcom_tssc *ts)
++{
++	u32 val;
++
++	if (ts->adie)
++		regmap_update_bits(ts->adie, ADIE_TSSC_CFG,
++				   ADIE_TSSC_CFG_MASK, ADIE_TSSC_CFG_VAL);
++
++	val = readl_relaxed(ts->base + TSSC_CTL);
++	val |= TSSC_CTL_ENABLE | TSSC_CTL_MASTER_MODE | TSSC_CTL_NUM_OPN_4 |
++	       TSSC_CTL_EN_AVERAGE | TSSC_CTL_AD_EN;
++	val &= ~(TSSC_CTL_OPN_MODE_MASK | TSSC_CTL_DATA_FLAG | TSSC_CTL_DATA_READY);
++	writel_relaxed(val, ts->base + TSSC_CTL);
++
++	val = readl_relaxed(ts->base + TSSC_TEST_1);
++	val |= TSSC_TEST_1_INIT_BIT;
++	writel_relaxed(val, ts->base + TSSC_TEST_1);
++
++	writel_relaxed(TSSC_OPN_DEFAULT, ts->base + TSSC_OPN);
++
++	val = readl_relaxed(ts->base + TSSC_SI);
++	val = (val & ~TSSC_SI_MASK) | TSSC_SI_DEFAULT;
++	writel_relaxed(val, ts->base + TSSC_SI);
++
++	qcom_tssc_clear_data_flags(ts);
++}
++
++static void qcom_tssc_hw_disable(void *data)
++{
++	struct qcom_tssc *ts = data;
++	u32 ctl;
++
++	timer_delete_sync(&ts->pen_up_timer);
++
++	ctl = readl_relaxed(ts->base + TSSC_CTL);
++	ctl &= ~TSSC_CTL_ENABLE;
++	writel_relaxed(ctl, ts->base + TSSC_CTL);
++}
++
++static int qcom_tssc_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct qcom_tssc *ts;
++	struct input_dev *input;
++	int sample_irq, pen_up_irq, ret;
++
++	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);
++	if (!ts)
++		return -ENOMEM;
++
++	ts->dev = dev;
++	spin_lock_init(&ts->lock);
++	timer_setup(&ts->pen_up_timer, qcom_tssc_pen_up_timer, 0);
++
++	ts->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(ts->base))
++		return PTR_ERR(ts->base);
++
++	if (of_property_present(dev->of_node, "qcom,adie")) {
++		ts->adie = syscon_regmap_lookup_by_phandle(dev->of_node,
++							   "qcom,adie");
++		if (IS_ERR(ts->adie))
++			return dev_err_probe(dev, PTR_ERR(ts->adie),
++					     "failed to get qcom,adie syscon\n");
++	}
++
++	sample_irq = platform_get_irq_byname(pdev, "sample");
++	if (sample_irq < 0)
++		return sample_irq;
++
++	pen_up_irq = platform_get_irq_byname_optional(pdev, "pen-up");
++	if (pen_up_irq < 0 && pen_up_irq != -ENXIO)
++		return pen_up_irq;
++
++	input = devm_input_allocate_device(dev);
++	if (!input)
++		return -ENOMEM;
++
++	ts->input = input;
++	input->name = "Qualcomm MSM7x00 TSSC Touchscreen";
++	input->phys = "tssc/input0";
++	input->id.bustype = BUS_HOST;
++	input->dev.parent = dev;
++
++	input_set_capability(input, EV_KEY, BTN_TOUCH);
++	input_set_abs_params(input, ABS_X, 0, TSSC_ADC_MAX, 4, 0);
++	input_set_abs_params(input, ABS_Y, 0, TSSC_ADC_MAX, 4, 0);
++	input_set_abs_params(input, ABS_PRESSURE, 0, TSSC_MAX_PRESSURE, 0, 0);
++
++	touchscreen_parse_properties(input, false, &ts->prop);
++
++	/*
++	 * Remember pre-inversion raw minimums so raw ADC clamping matches
++	 * touchscreen_parse_properties() bounds.
++	 */
++	device_property_read_u32(dev, "touchscreen-min-x", &ts->min_x);
++	device_property_read_u32(dev, "touchscreen-min-y", &ts->min_y);
++
++	qcom_tssc_hw_init(ts);
++
++	ret = devm_add_action_or_reset(dev, qcom_tssc_hw_disable, ts);
++	if (ret)
++		return ret;
++
++	ret = devm_request_irq(dev, sample_irq, qcom_tssc_sample_irq, 0,
++			       "qcom-tssc-sample", ts);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request sample IRQ\n");
++
++	if (pen_up_irq > 0) {
++		ret = devm_request_irq(dev, pen_up_irq, qcom_tssc_pen_up_irq, 0,
++				       "qcom-tssc-pen-up", ts);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to request pen-up IRQ\n");
++	}
++
++	ret = input_register_device(input);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to register input device\n");
++
++	dev_info(dev, "TSSC initialized (ctl=0x%08x status=0x%08x, x=[%u..%u] y=[%u..%u])\n",
++		 readl_relaxed(ts->base + TSSC_CTL),
++		 readl_relaxed(ts->base + TSSC_STATUS),
++		 ts->min_x, ts->prop.max_x, ts->min_y, ts->prop.max_y);
++
++	return 0;
++}
++
++static const struct of_device_id qcom_tssc_of_match[] = {
++	{ .compatible = "qcom,msm7200a-tssc" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, qcom_tssc_of_match);
++
++static struct platform_driver qcom_tssc_driver = {
++	.probe = qcom_tssc_probe,
++	.driver = {
++		.name = "qcom-msm7k-tssc",
++		.of_match_table = qcom_tssc_of_match,
++	},
++};
++module_platform_driver(qcom_tssc_driver);
++
++MODULE_DESCRIPTION("Qualcomm MSM7200A / MSM7x00 TSSC resistive touchscreen driver");
++MODULE_LICENSE("GPL");

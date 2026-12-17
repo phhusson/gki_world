@@ -1,0 +1,45 @@
+# Live resistive touchscreen (TSSC) verification — HTC Touch Pro2 (Rhodium)
+
+## Kernel probe (dmesg)
+[    1.813326] input: Qualcomm MSM7x00 TSSC Touchscreen as /devices/platform/soc/aa300100.touchscreen/input/input1
+[    1.814680] qcom-msm7k-tssc aa300100.touchscreen: TSSC initialized (ctl=0x0000007d status=0x00000200, x=[0..1023] y=[0..1023])
+
+## Input device (/proc/bus/input/devices)
+I: Bus=0019 Vendor=0000 Product=0000 Version=0000
+N: Name="Qualcomm MSM7x00 TSSC Touchscreen"
+P: Phys=tssc/input0
+S: Sysfs=/devices/platform/soc/aa300100.touchscreen/input/input1
+U: Uniq=
+H: Handlers=event1
+B: PROP=0
+B: EV=b
+B: KEY=400 0 0 0 0 0 0 0 0 0 0
+B: ABS=1000003
+
+## VIC interrupts (/proc/interrupts after 5-stroke bezel rectangle trace)
+ 19:       3371 msm7k-vic  30 Edge      qcom-tssc-sample
+ 20:          5 msm7k-vic  31 Edge      qcom-tssc-pen-up
+Err:          0
+
+## Bezel rectangle calibration capture (/dev/input/event1, inverted-x + inverted-y)
+Total samples: 2188 (~200 Hz, 5.0 ms/sample), strokes: 5
+Inverted X: min=124 max=908 (raw ADC: min=115 max=899)
+Inverted Y: min=89 max=900 (raw ADC: min=123 max=934)
+Pressure:   min=207 max=230 (0 on release)
+Top-Left:     inv=( 144,   89)  raw=( 879,  934)
+Top-Right:    inv=( 890,   90)  raw=( 133,  933)
+Bottom-Right: inv=( 898,  900)  raw=( 125,  123)
+Bottom-Left:  inv=( 140,  896)  raw=( 883,  127)
+Stroke 0: n=41,   start=(196,121) -> end=(206,131), pen_up_delay=5.0ms
+Stroke 1: n=15,   start=(860,121) -> end=(843,122), pen_up_delay=5.0ms
+Stroke 2: n=16,   start=(864,862) -> end=(847,865), pen_up_delay=5.0ms
+Stroke 3: n=54,   start=(158,889) -> end=(188,855), pen_up_delay=5.0ms
+Stroke 4: n=2062, start=(157, 98) -> end=(144,896), pen_up_delay=5.0ms
+
+Resulting board DT properties (device/htc/rhodium/linux/board.dts):
+  touchscreen-min-x = <115>;
+  touchscreen-size-x = <900>;
+  touchscreen-min-y = <123>;
+  touchscreen-size-y = <935>;
+  touchscreen-inverted-x;
+  touchscreen-inverted-y;

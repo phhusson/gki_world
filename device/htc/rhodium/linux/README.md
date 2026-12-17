@@ -22,6 +22,7 @@ via Windows Mobile → headless HaRET → U-Boot 2ndstage → `fastboot boot`.
 | MicroP-KLT (`htc,microp-klt` at `0x66`) | Working | `htc-microp`: FW `0x0a88`, IIO ambient light sensor (`in_illuminance_raw`, reg `0x22`/`0x31`) + `rhodium::kbd_backlight` LED (reg `0x23`) |
 | MicroP-KSC (`htc,microp-ksc` at `0x67`) | Working | `htc-microp`: FW `0x0488`, QWERTY/AZERTY keypad FIFO (`keypad.dll` scancode table + `htc,keymap` DT overrides) + `SW_KEYPAD_SLIDE` clamshell switch |
 | Direct GPIO buttons (`gpio-keys-polled`) | Working | Power (GPIO 83), Vol Up (GPIO 39), Vol Down (GPIO 40), End Call (GPIO 18) — active-low with TLMM internal pull-up |
+| Resistive touchscreen (`qcom,msm7200a-tssc`) | Working | Integrated MSM7200A TSSC (`0xaa300100` + ADIE `0xa8100018`, VIC IRQs 30/31, verified from `touch.dll`): 200 Hz `BTN_TOUCH` / `ABS_X` / `ABS_Y` / `ABS_PRESSURE`, bezel-calibrated `X=[115..899]`, `Y=[123..934]`, inverted X+Y |
 | Vibrator (`htc,msm7200a-dex-vibra`) | Working | Child of `htc-dex` (DEX `0x17`/`0x18`, verified from `OEM_Misc.dll`): `FF_RUMBLE` input + `/sys/class/leds/vibrator` |
 | SDCC1 + Wi-Fi (`mmci-pl18x` + `brcmfmac`) | Working | Mainline `mmci` (QCOM PIO) on SDCC1 (`0xa0400000`, IRQ 24) + `mmc-pwrseq-simple` (GPIO 93 `WL_REG_ON`); Broadcom BCM4325D1 (`0x02d0:0x4325`) firmware `4.216.72.0` boots, brings up `wlan0`, and scans 2.4 GHz APs |
 | USB gadget (`ci_hdrc.0` at `0xa0800000`, IRQ 47) | Working | Enumerates `gkiw-adbd` (`18d1:4ee7`, serial `rhodium-4117b362`) + FunctionFS ADB shell |
