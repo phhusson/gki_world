@@ -1,0 +1,43 @@
+diff --git a/drivers/clk/mediatek/clk-mt6765.c b/drivers/clk/mediatek/clk-mt6765.c
+index 60f6f9fa7..ddd7fbafa 100644
+--- a/drivers/clk/mediatek/clk-mt6765.c
++++ b/drivers/clk/mediatek/clk-mt6765.c
+@@ -867,6 +867,38 @@ static struct platform_driver clk_mt6765_drv = {
+ 	},
+ };
+ 
++static int __init clk_mt6765_early_init(void)
++{
++	struct device_node *np;
++	void __iomem *base;
++
++	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6765-apmixedsys");
++	if (np) {
++		base = of_iomap(np, 0);
++		of_node_put(np);
++		if (base) {
++			writel(readl(base + 0x0C) & 0xFFFFFFE1, base + 0x0C);
++			writel(readl(base + 0x44) & 0x01041041, base + 0x44);
++			writel(readl(base + 0x48) & 0x01041041, base + 0x48);
++			iounmap(base);
++		}
++	}
++
++	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6765-topckgen");
++	if (np) {
++		base = of_iomap(np, 0);
++		of_node_put(np);
++		if (base) {
++			writel(readl(base + 0x200) | 0x3EF, base + 0x200);
++			writel(readl(base + 0x204) | 0x1, base + 0x204);
++			iounmap(base);
++		}
++	}
++
++	return 0;
++}
++early_initcall(clk_mt6765_early_init);
++
+ static int __init clk_mt6765_init(void)
+ {
+ 	return platform_driver_register(&clk_mt6765_drv);
