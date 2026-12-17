@@ -645,6 +645,38 @@ Verified live on SM-G970F:
   / `cpucl2` > 78%), and cuts idle system draw by **~81 mA (~325 mW)** on
   `max170xx_battery`.
 
+### NPU (Exynos9820 Neural Processing Unit)
+
+`exynos9820-npu.patch` (`CONFIG_EXYNOS_NPU=y`) brings up the Exynos9820 NPU
+(`NPU0` + `NPU1` + Cortex-M7 TCU) on mainline Linux 7.2:
+
+- `arch/arm64/boot/dts/exynos/exynos9820.dtsi`: adds `pd_npu0` (`0x15861d00`,
+  D-TZPC `samsung,need-smc = <0x17920204>`), child subdomain `pd_npu1`
+  (`0x15861d80`, `samsung,need-smc = <0x17a20204>`), `npu_opp_table` (8 OPPs,
+  `167`–`933 MHz`), and `npu0` (`samsung,exynos9820-npu`, TCU SRAM `0x19200000`,
+  IDP SRAM `0x19300000`, `SFR_NPU0`/`1` `0x17900000`/`0x17a00000`,
+  `PMU_NPU_CPU` `0x15862f00`, `MBOX_SFR` `0x178b0000`, IRQs `GIC_SPI 432/433`,
+  clock `EXYNOS9820_CLK_ACPM_DVFS_NPU`).
+- `drivers/misc/exynos-npu.c`: manages `pd_npu0`/`pd_npu1` runtime PM, ACPM
+  devfreq (`167`–`933 MHz`), `/vendor/firmware/NPU.bin` loading into 512 KiB
+  TCU SRAM, Cortex-M7 reset & SysTick calibration (`NPU0_CM7_CFG1 = 0x3f79f`),
+  Mailbox v4 / Command v6 handshake (`0x0C0FFEE0` / `0xC0DEC0DE`) with
+  interrupt-driven response (`IRQ 432`) and firmware log capture (`IRQ 433`),
+  sysfs (`power_state`, `status`, `fw_log`), and `/dev/exynos-npu` ioctls
+  (`GET_INFO`, `ALLOC_BUF`/`FREE_BUF` + `mmap` 32-bit DMA buffers, `SEND_CMD`).
+
+Verified live on SM-G970F (`/vendor/firmware/NPU.bin` v009.094):
+
+- Cold power-on (`pd_npu0` -> `pd_npu1` + EL3 D-TZPC unlock -> TCU SRAM load ->
+  Cortex-M7 boot + mailbox handshake) completes in ~65 ms (`sig1=0xc0ffee0`,
+  `ver=0x60004`, `sysmmu_ctrl=0x4` bypass, 1.000 s SysTick heartbeat).
+- NPU DVFS sweeps all 8 OPPs (`167`–`933 MHz`) with live S2MPS19 `BUCK6M`
+  scaling (`681.25` -> `775.0` -> `831.25 mV`).
+- Full NCP v9 (`hdr_version=9`, `intrinsic_version=8`) execution from 32-bit
+  CMA DRAM over `/dev/exynos-npu` (`LOAD` -> 5x `PROCESS` -> `PURGE` ->
+  `UNLOAD` -> `POWERDOWN`), scaling from `874 / 588 us` at 167 MHz down to
+  **`82 / 71 us`** at 933 MHz across repeated cold power cycles.
+
 ## Panel/DSI (S6E3FA7, bring-up in progress)
 
 The S10e panel is the **S6E3FA7**.  A dedicated driver,

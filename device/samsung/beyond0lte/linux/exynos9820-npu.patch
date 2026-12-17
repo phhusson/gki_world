@@ -1,0 +1,1406 @@
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 390256ed9..b580c5b0a 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -634,6 +634,17 @@ config MCHP_LAN966X_PCI
+ 	    - lan966x-miim (MDIO_MSCC_MIIM)
+ 	    - lan966x-switch (LAN966X_SWITCH)
+ 
++config EXYNOS_NPU
++	tristate "Samsung Exynos9820 NPU driver"
++	depends on ARCH_EXYNOS || COMPILE_TEST
++	select PM_DEVFREQ
++	select PM_OPP
++	help
++	  Driver for the Samsung Exynos9820 Neural Processing Unit (NPU),
++	  providing NPU0/NPU1 power domain control, ACPM DVFS, Cortex-M7
++	  firmware loading (NPU.bin), Mailbox v4/Command v6 IPC, and
++	  /dev/exynos-npu userspace access.
++
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+ source "drivers/misc/cb710/Kconfig"
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -74,3 +74,4 @@ obj-$(CONFIG_MCHP_LAN966X_PCI)	+= lan966x-pci.o
+ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
++obj-$(CONFIG_EXYNOS_NPU)	+= exynos-npu.o
+diff --git a/drivers/misc/exynos-npu.c b/drivers/misc/exynos-npu.c
+new file mode 100644
+index 000000000..ea602a391
+--- /dev/null
++++ b/drivers/misc/exynos-npu.c
+@@ -0,0 +1,1272 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Samsung Exynos9820 NPU (Neural Processing Unit) driver.
++ *
++ * Manages NPU0/NPU1 power domains, ACPM DVFS, Cortex-M7 TCU firmware loading
++ * (NPU.bin into TCU SRAM), Mailbox v4 / Command v6 IPC, firmware log capture,
++ * and 32-bit DMA buffers for NCP v9 graph execution via /dev/exynos-npu.
++ */
++
++#include <linux/clk.h>
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/devfreq.h>
++#include <linux/dma-mapping.h>
++#include <linux/firmware.h>
++#include <linux/fs.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/ioctl.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_opp.h>
++#include <linux/pm_runtime.h>
++#include <linux/sched/clock.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/sysfs.h>
++#include <linux/uaccess.h>
++#include <linux/workqueue.h>
++
++/* Mailbox protocol constants (Exynos9820 NPU.bin) */
++#define NPU_FW_NAME			"NPU.bin"
++#define NPU_MAILBOX_BASE		0x80000
++#define NPU_MAILBOX_HDR_SECTION_LEN	4096
++
++#define MAILBOX_VERSION			4
++#define COMMAND_VERSION			6
++#define MAILBOX_SIGNATURE1		0x0C0FFEE0
++#define MAILBOX_SIGNATURE2		0xC0DEC0DE
++#define MESSAGE_MAGIC			0xC0DECAFE
++#define MESSAGE_MARK			0xCAFEC0DE
++
++#define MBOX_H2F_LOW			0
++#define MBOX_H2F_HIGH			1
++#define MBOX_F2H_RESP			0
++#define MBOX_F2H_REPORT			1
++
++/* Mailbox commands */
++#define NPU_CMD_LOAD			0
++#define NPU_CMD_UNLOAD			1
++#define NPU_CMD_PROCESS			2
++#define NPU_CMD_PROFILE_CTL		3
++#define NPU_CMD_PURGE			4
++#define NPU_CMD_POWERDOWN		5
++#define NPU_CMD_FW_TEST			6
++#define NPU_CMD_DONE			100
++#define NPU_CMD_NDONE			101
++
++/* SFR offsets */
++#define NPU0_CMU_BUS_USER		0x0100
++#define NPU0_CMU_CPU_USER		0x0120
++#define NPU0_CMU_OPT			0x0800
++#define NPU0_CMU_DIV_BUSP		0x1800
++#define NPU0_CMU_DIV_CPU		0x1804
++#define NPU0_CMU_QCH			0x30c0
++#define NPU0_CM7_CFG1			0x1040c
++#define NPU0_SYSMMU_CTRL		0x30000 /* 0x17930000 = sfr_npu0 + 0x30000 */
++
++#define NPU1_CMU_BUS_USER		0x0100
++#define NPU1_CMU_OPT			0x0800
++#define NPU1_CMU_DIV_BUSP		0x1800
++#define NPU1_CMU_QCH			0x307c
++
++#define PMU_NPU_CPU_CFG			0x0000
++#define PMU_NPU_CPU_STAT		0x0004
++#define PMU_NPU_CPU_OUT			0x0020
++
++/* Mailbox SFR register layout (0x178b0000) */
++struct npu_intr_group {
++	u32 g;
++	u32 c;
++	u32 m;
++	u32 s;
++	u32 ms;
++};
++
++struct npu_mbox_sfr {
++	u32 mcuctl;
++	u32 pad0;
++	struct npu_intr_group grp[5];
++	u32 pad1;
++	u32 version;
++};
++
++/* Mailbox SRAM structures (at tcu_sram + 0x80000 - sizeof(hdr)) */
++struct npu_mbox_ctrl {
++	u32 sgmt_ofs;
++	u32 sgmt_len;
++	u32 wptr;
++	u32 rptr;
++};
++
++struct npu_mbox_hdr {
++	u32 max_slot;
++	u32 debug_time;
++	u32 debug_code;
++	u32 log_level;
++	u32 reserved[9];
++	struct npu_mbox_ctrl h2fctrl[2];
++	struct npu_mbox_ctrl f2hctrl[2];
++	u32 totsize;
++	u32 version;
++	u32 signature2;
++	u32 signature1;
++};
++
++struct npu_message {
++	u32 magic;
++	u32 mid;
++	u32 command;
++	u32 length;
++	u32 self;
++	u32 data;
++};
++
++struct npu_command {
++	union {
++		struct { u32 oid; u32 tid; } load;
++		struct { u32 oid; } unload;
++		struct { u32 oid; u32 fid; } process;
++		struct { u32 ctl; } profile_ctl;
++		struct { u32 oid; } purge;
++		struct { u32 dummy; } powerdown;
++		struct { u32 param; } fw_test;
++		struct { u32 fid; } done;
++		struct { u32 fid; u32 error; } ndone;
++		u32 raw[2];
++	} c;
++	u32 length;
++	u32 payload;
++};
++
++/* Userspace ioctl ABI */
++struct exynos_npu_info {
++	u32 powered;
++	u32 signature1;
++	u32 signature2;
++	u32 mbox_version;
++	u32 max_slot;
++	u32 debug_code;
++	u32 debug_time;
++	u32 sysmmu_ctrl;
++	u64 freq_hz;
++	u32 irq_resp;
++	u32 irq_rprt;
++};
++
++struct exynos_npu_buf_req {
++	u32 size;
++	u32 handle;
++	u32 daddr;
++	u32 pad;
++};
++
++struct exynos_npu_cmd_req {
++	u32 command;
++	u32 arg0;
++	u32 arg1;
++	u32 length;
++	u32 payload;
++	u32 timeout_ms;
++	/* Outputs */
++	u32 resp_command;
++	u32 resp_arg0;
++	u32 resp_error;
++	u32 elapsed_us;
++};
++
++#define EXYNOS_NPU_IOC_MAGIC		'N'
++#define EXYNOS_NPU_IOC_GET_INFO		_IOR(EXYNOS_NPU_IOC_MAGIC, 1, struct exynos_npu_info)
++#define EXYNOS_NPU_IOC_ALLOC_BUF	_IOWR(EXYNOS_NPU_IOC_MAGIC, 2, struct exynos_npu_buf_req)
++#define EXYNOS_NPU_IOC_FREE_BUF		_IOW(EXYNOS_NPU_IOC_MAGIC, 3, u32)
++#define EXYNOS_NPU_IOC_SEND_CMD		_IOWR(EXYNOS_NPU_IOC_MAGIC, 4, struct exynos_npu_cmd_req)
++
++#define NPU_MAX_BUFS			32
++#define NPU_FW_LOG_SIZE			(64 * 1024)
++
++struct npu_dma_buf {
++	bool in_use;
++	size_t size;
++	void *vaddr;
++	dma_addr_t daddr;
++};
++
++struct exynos_npu {
++	struct device *dev;
++	struct miscdevice miscdev;
++	struct devfreq *devfreq;
++	struct devfreq_dev_profile df_profile;
++	struct clk *clk;
++
++	void __iomem *tcu_sram;
++	size_t tcu_sram_size;
++	void __iomem *idp_sram;
++	size_t idp_sram_size;
++	void __iomem *sfr_npu0;
++	void __iomem *sfr_npu1;
++	void __iomem *pmu_npu_cpu;
++	void __iomem *mbox_sfr;
++	void __iomem *pwm_npu;
++
++	int irq_resp;
++	int irq_rprt;
++
++	struct mutex lock;
++	bool powered;
++	unsigned int open_count;
++	unsigned long cur_freq;
++
++	/* Pending response tracking */
++	spinlock_t resp_lock;
++	struct completion resp_done;
++	bool resp_waiting;
++	u32 resp_mid;
++	struct npu_message resp_msg;
++	struct npu_command resp_cmd;
++	u32 next_mid;
++
++	atomic_t irq_resp_cnt;
++	atomic_t irq_rprt_cnt;
++
++	/* Firmware report log ring */
++	spinlock_t log_lock;
++	struct work_struct rprt_work;
++	char *fw_log;
++	size_t fw_log_len;
++
++	/* DMA buffer table */
++	struct npu_dma_buf bufs[NPU_MAX_BUFS];
++};
++
++static inline void __iomem *npu_mbox_base(struct exynos_npu *npu)
++{
++	return npu->tcu_sram + NPU_MAILBOX_BASE;
++}
++
++static inline void __iomem *npu_mbox_hdr_va(struct exynos_npu *npu)
++{
++	return npu_mbox_base(npu) - sizeof(struct npu_mbox_hdr);
++}
++
++static inline u32 mbox_line_off(u32 sgmt_len, u32 ptr)
++{
++	return ptr & (sgmt_len - 1);
++}
++
++static void npu_log_append(struct exynos_npu *npu, const char *data, size_t n)
++{
++	unsigned long flags;
++	size_t space;
++
++	if (!n || !npu->fw_log)
++		return;
++
++	spin_lock_irqsave(&npu->log_lock, flags);
++	if (n >= NPU_FW_LOG_SIZE) {
++		memcpy(npu->fw_log, data + (n - NPU_FW_LOG_SIZE), NPU_FW_LOG_SIZE);
++		npu->fw_log_len = NPU_FW_LOG_SIZE;
++	} else {
++		space = NPU_FW_LOG_SIZE - npu->fw_log_len;
++		if (n > space) {
++			size_t drop = n - space;
++			memmove(npu->fw_log, npu->fw_log + drop,
++				npu->fw_log_len - drop);
++			npu->fw_log_len -= drop;
++		}
++		memcpy(npu->fw_log + npu->fw_log_len, data, n);
++		npu->fw_log_len += n;
++	}
++	spin_unlock_irqrestore(&npu->log_lock, flags);
++}
++
++static void npu_drain_report_mbox(struct exynos_npu *npu)
++{
++	void __iomem *hdr_va = npu_mbox_hdr_va(npu);
++	void __iomem *ctrl_va = hdr_va + offsetof(struct npu_mbox_hdr,
++						  f2hctrl[MBOX_F2H_REPORT]);
++	u32 sgmt_ofs, sgmt_len, wptr, rptr;
++	void __iomem *base;
++	char tmp[256];
++
++	if (!npu->powered)
++		return;
++
++	sgmt_ofs = readl(ctrl_va + offsetof(struct npu_mbox_ctrl, sgmt_ofs));
++	sgmt_len = readl(ctrl_va + offsetof(struct npu_mbox_ctrl, sgmt_len));
++	wptr = readl(ctrl_va + offsetof(struct npu_mbox_ctrl, wptr));
++	rptr = readl(ctrl_va + offsetof(struct npu_mbox_ctrl, rptr));
++
++	if (!sgmt_len || sgmt_len > 32768 || (sgmt_len & (sgmt_len - 1)))
++		return;
++	if (wptr >= sgmt_len)
++		wptr %= sgmt_len;
++	if (rptr >= sgmt_len)
++		rptr %= sgmt_len;
++
++	base = npu_mbox_base(npu) - sgmt_ofs;
++
++	for (int lim = 0; lim < 64 && rptr != wptr; lim++) {
++		u32 avail = (wptr > rptr) ? (wptr - rptr) : (sgmt_len - rptr);
++		u32 chunk = min_t(u32, avail, sizeof(tmp));
++
++		memcpy_fromio(tmp, base + rptr, chunk);
++		npu_log_append(npu, tmp, chunk);
++		rptr += chunk;
++		if (rptr >= sgmt_len)
++			rptr = 0;
++	}
++	writel(rptr, ctrl_va + offsetof(struct npu_mbox_ctrl, rptr));
++}
++
++static int npu_mbox_pop_resp(struct exynos_npu *npu, struct npu_message *msg,
++			     struct npu_command *cmd)
++{
++	void __iomem *hdr_va = npu_mbox_hdr_va(npu);
++	void __iomem *ctrl_va = hdr_va + offsetof(struct npu_mbox_hdr,
++						  f2hctrl[MBOX_F2H_RESP]);
++	u32 sgmt_ofs, sgmt_len, wptr, rptr, avail;
++	void __iomem *base;
++
++	sgmt_ofs = readl(ctrl_va + offsetof(struct npu_mbox_ctrl, sgmt_ofs));
++	sgmt_len = readl(ctrl_va + offsetof(struct npu_mbox_ctrl, sgmt_len));
++	wptr = readl(ctrl_va + offsetof(struct npu_mbox_ctrl, wptr));
++	rptr = readl(ctrl_va + offsetof(struct npu_mbox_ctrl, rptr));
++
++	avail = wptr - rptr;
++	if (avail < sizeof(*msg))
++		return 0;
++
++	base = npu_mbox_base(npu) - sgmt_ofs;
++	msg->magic   = readl(base + mbox_line_off(sgmt_len, rptr + 0x00));
++	msg->mid     = readl(base + mbox_line_off(sgmt_len, rptr + 0x04));
++	msg->command = readl(base + mbox_line_off(sgmt_len, rptr + 0x08));
++	msg->length  = readl(base + mbox_line_off(sgmt_len, rptr + 0x0c));
++	msg->self    = rptr;
++	msg->data    = readl(base + mbox_line_off(sgmt_len, rptr + 0x14));
++
++	if (msg->magic != MESSAGE_MAGIC || msg->length != sizeof(*cmd))
++		return -EPROTO;
++
++	memcpy_fromio(cmd, base + mbox_line_off(sgmt_len, msg->data),
++		      sizeof(*cmd));
++	writel(msg->data + sizeof(*cmd),
++	       ctrl_va + offsetof(struct npu_mbox_ctrl, rptr));
++	return 1;
++}
++
++static int npu_mbox_push_cmd(struct exynos_npu *npu, int q_idx,
++			     struct npu_message *msg,
++			     const struct npu_command *cmd)
++{
++	void __iomem *hdr_va = npu_mbox_hdr_va(npu);
++	void __iomem *ctrl_va = hdr_va + offsetof(struct npu_mbox_hdr,
++						  h2fctrl[q_idx]);
++	u32 sgmt_ofs, sgmt_len, wptr, rptr, writable;
++	u32 cmd_start, cmd_end, rem;
++	void __iomem *base;
++
++	sgmt_ofs = readl(ctrl_va + offsetof(struct npu_mbox_ctrl, sgmt_ofs));
++	sgmt_len = readl(ctrl_va + offsetof(struct npu_mbox_ctrl, sgmt_len));
++	wptr = readl(ctrl_va + offsetof(struct npu_mbox_ctrl, wptr));
++	rptr = readl(ctrl_va + offsetof(struct npu_mbox_ctrl, rptr));
++
++	writable = sgmt_len - (wptr - rptr);
++	if (writable < sizeof(*msg) + sizeof(*cmd))
++		return -ENOSPC;
++
++	cmd_start = wptr + sizeof(*msg);
++	cmd_end = cmd_start + sizeof(*cmd);
++	rem = sgmt_len - mbox_line_off(sgmt_len, cmd_start);
++	if (rem < sizeof(*cmd)) {
++		cmd_start += rem;
++		cmd_end += rem;
++	}
++	if ((cmd_end - rptr) > sgmt_len)
++		return -ENOSPC;
++
++	base = npu_mbox_base(npu) - sgmt_ofs;
++	msg->magic = MESSAGE_MAGIC;
++	msg->length = sizeof(*cmd);
++	msg->data = cmd_start;
++
++	writel(msg->magic,   base + mbox_line_off(sgmt_len, wptr + 0x00));
++	writel(msg->mid,     base + mbox_line_off(sgmt_len, wptr + 0x04));
++	writel(msg->command, base + mbox_line_off(sgmt_len, wptr + 0x08));
++	writel(msg->length,  base + mbox_line_off(sgmt_len, wptr + 0x0c));
++	writel(msg->data,    base + mbox_line_off(sgmt_len, wptr + 0x14));
++
++	memcpy_toio(base + mbox_line_off(sgmt_len, cmd_start),
++		    cmd, sizeof(*cmd));
++	wmb();
++	writel(cmd_end, ctrl_va + offsetof(struct npu_mbox_ctrl, wptr));
++
++	/* Ring mailbox doorbell */
++	if (msg->command == NPU_CMD_PROCESS) {
++		writel(0xffffffff, npu->mbox_sfr +
++		       offsetof(struct npu_mbox_sfr, grp[2].g));
++	} else {
++		writel(0x10000, npu->mbox_sfr +
++		       offsetof(struct npu_mbox_sfr, grp[0].g));
++	}
++	return 0;
++}
++
++static irqreturn_t exynos_npu_resp_isr(int irq, void *data)
++{
++	struct exynos_npu *npu = data;
++	void __iomem *grp3 = npu->mbox_sfr + offsetof(struct npu_mbox_sfr, grp[3]);
++	u32 val = readl(grp3 + offsetof(struct npu_intr_group, ms));
++	struct npu_message msg;
++	struct npu_command cmd;
++	unsigned long flags;
++	int lim;
++
++	writel(val ? val : 0xffffffff, grp3 + offsetof(struct npu_intr_group, c));
++	atomic_inc(&npu->irq_resp_cnt);
++
++	for (lim = 0; lim < 32 && npu->powered; lim++) {
++		if (npu_mbox_pop_resp(npu, &msg, &cmd) <= 0)
++			break;
++		spin_lock_irqsave(&npu->resp_lock, flags);
++		if (npu->resp_waiting && msg.mid == npu->resp_mid) {
++			npu->resp_msg = msg;
++			npu->resp_cmd = cmd;
++			npu->resp_waiting = false;
++			complete(&npu->resp_done);
++		}
++		spin_unlock_irqrestore(&npu->resp_lock, flags);
++	}
++
++	return IRQ_HANDLED;
++}
++
++static void exynos_npu_rprt_work(struct work_struct *w)
++{
++	struct exynos_npu *npu = container_of(w, struct exynos_npu, rprt_work);
++
++	mutex_lock(&npu->lock);
++	if (npu->powered)
++		npu_drain_report_mbox(npu);
++	mutex_unlock(&npu->lock);
++}
++
++static irqreturn_t exynos_npu_rprt_isr(int irq, void *data)
++{
++	struct exynos_npu *npu = data;
++	void __iomem *grp4 = npu->mbox_sfr + offsetof(struct npu_mbox_sfr, grp[4]);
++	u32 val = readl(grp4 + offsetof(struct npu_intr_group, ms));
++
++	writel(val ? val : 0xffffffff, grp4 + offsetof(struct npu_intr_group, c));
++	atomic_inc(&npu->irq_rprt_cnt);
++	schedule_work(&npu->rprt_work);
++	return IRQ_HANDLED;
++}
++
++static int npu_send_cmd_locked(struct exynos_npu *npu,
++			       struct exynos_npu_cmd_req *req)
++{
++	struct npu_message msg = {};
++	struct npu_command cmd = {};
++	unsigned long flags;
++	u64 t0;
++	u32 mid, timeout_ms;
++	int q_idx, ret;
++
++	if (!npu->powered)
++		return -ENODEV;
++
++	mid = npu->next_mid++;
++	if (npu->next_mid >= 32)
++		npu->next_mid = 0;
++
++	msg.mid = mid;
++	msg.command = req->command;
++	cmd.c.raw[0] = req->arg0;
++	cmd.c.raw[1] = req->arg1;
++	cmd.length = req->length;
++	cmd.payload = req->payload;
++
++	q_idx = (req->command == NPU_CMD_PROCESS) ? MBOX_H2F_HIGH : MBOX_H2F_LOW;
++	timeout_ms = req->timeout_ms ? req->timeout_ms : 3000;
++
++	spin_lock_irqsave(&npu->resp_lock, flags);
++	reinit_completion(&npu->resp_done);
++	npu->resp_mid = mid;
++	npu->resp_waiting = true;
++	spin_unlock_irqrestore(&npu->resp_lock, flags);
++
++	t0 = ktime_get_ns();
++	ret = npu_mbox_push_cmd(npu, q_idx, &msg, &cmd);
++	if (ret) {
++		spin_lock_irqsave(&npu->resp_lock, flags);
++		npu->resp_waiting = false;
++		spin_unlock_irqrestore(&npu->resp_lock, flags);
++		return ret;
++	}
++
++	if (!wait_for_completion_timeout(&npu->resp_done,
++					 msecs_to_jiffies(timeout_ms))) {
++		spin_lock_irqsave(&npu->resp_lock, flags);
++		npu->resp_waiting = false;
++		spin_unlock_irqrestore(&npu->resp_lock, flags);
++		npu_drain_report_mbox(npu);
++		return -ETIMEDOUT;
++	}
++
++	req->elapsed_us = (u32)div_u64(ktime_get_ns() - t0, 1000);
++	req->resp_command = npu->resp_msg.command;
++	req->resp_arg0 = npu->resp_cmd.c.done.fid;
++	req->resp_error = (npu->resp_msg.command == NPU_CMD_NDONE) ?
++			  npu->resp_cmd.c.ndone.error : 0;
++
++	npu_drain_report_mbox(npu);
++	return 0;
++}
++
++/* IP HWACG Q-channel offsets (same on NPU0 0x179f* and NPU1 0x17af*) */
++static const u32 npu_ip_hwacg_offs[] = {
++	0xf45ec, 0xf4dec, 0xf40ec, 0xf48ec,
++	0xf58ec, 0xf5cec, 0xfc0ec, 0xf50ec, 0xf54ec,
++};
++
++static void npu_hw_clkgate_disable(struct exynos_npu *npu)
++{
++	u32 val;
++	int i;
++
++	/* Disable CMU HWACG */
++	val = readl(npu->sfr_npu0 + NPU0_CMU_OPT);
++	writel(val & ~0x30000000, npu->sfr_npu0 + NPU0_CMU_OPT);
++	val = readl(npu->sfr_npu1 + NPU1_CMU_OPT);
++	writel(val & ~0x30000000, npu->sfr_npu1 + NPU1_CMU_OPT);
++
++	/* Disable SoC QCH */
++	val = readl(npu->sfr_npu0 + NPU0_CMU_QCH);
++	writel((val & ~0x7) | 0x6, npu->sfr_npu0 + NPU0_CMU_QCH);
++	val = readl(npu->sfr_npu1 + NPU1_CMU_QCH);
++	writel((val & ~0x7) | 0x6, npu->sfr_npu1 + NPU1_CMU_QCH);
++
++	/* Disable IP HWACG QCH */
++	for (i = 0; i < ARRAY_SIZE(npu_ip_hwacg_offs); i++) {
++		u32 off = npu_ip_hwacg_offs[i];
++
++		writel(0x3f0002, npu->sfr_npu0 + off);
++		writel(0x200000, npu->sfr_npu0 + off + 4);
++		writel(0x3f0002, npu->sfr_npu1 + off);
++		writel(0x200000, npu->sfr_npu1 + off + 4);
++	}
++}
++
++static void npu_hw_clkgate_enable(struct exynos_npu *npu)
++{
++	u32 val;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(npu_ip_hwacg_offs); i++) {
++		u32 off = npu_ip_hwacg_offs[i];
++
++		writel(0x3f0003, npu->sfr_npu0 + off);
++		writel(0x10000000, npu->sfr_npu0 + off + 4);
++		writel(0x3f0003, npu->sfr_npu1 + off);
++		writel(0x10000000, npu->sfr_npu1 + off + 4);
++	}
++
++	val = readl(npu->sfr_npu0 + NPU0_CMU_QCH);
++	writel((val & ~0x7) | 0x2, npu->sfr_npu0 + NPU0_CMU_QCH);
++	val = readl(npu->sfr_npu1 + NPU1_CMU_QCH);
++	writel((val & ~0x7) | 0x2, npu->sfr_npu1 + NPU1_CMU_QCH);
++
++	val = readl(npu->sfr_npu0 + NPU0_CMU_OPT);
++	writel(val | 0x30000000, npu->sfr_npu0 + NPU0_CMU_OPT);
++	val = readl(npu->sfr_npu1 + NPU1_CMU_OPT);
++	writel(val | 0x30000000, npu->sfr_npu1 + NPU1_CMU_OPT);
++}
++
++static void npu_hw_cmu_init(struct exynos_npu *npu)
++{
++	writel(0x00, npu->sfr_npu0 + NPU0_CMU_DIV_CPU);
++	writel(0x03, npu->sfr_npu0 + NPU0_CMU_DIV_BUSP);
++	writel(0x10, npu->sfr_npu0 + NPU0_CMU_CPU_USER);
++	writel(0x10, npu->sfr_npu0 + NPU0_CMU_BUS_USER);
++
++	writel(0x01, npu->sfr_npu1 + NPU1_CMU_DIV_BUSP);
++	writel(0x10, npu->sfr_npu1 + NPU1_CMU_BUS_USER);
++}
++
++static int npu_mbox_handshake(struct exynos_npu *npu)
++{
++	static const u32 sect_sizes[4] = { 1024, 1024, 2048, 8192 };
++	void __iomem *hdr_va = npu_mbox_hdr_va(npu);
++	u32 sig1 = 0, cur_ofs;
++	int i;
++
++	for (i = 0; i < 3000; i++) {
++		sig1 = readl(hdr_va + offsetof(struct npu_mbox_hdr, signature1));
++		if (sig1 == MAILBOX_SIGNATURE1)
++			break;
++		msleep(1);
++	}
++	if (sig1 != MAILBOX_SIGNATURE1) {
++		dev_err(npu->dev,
++			"firmware boot timeout (sig1=%#x debug_code=%#x)\n",
++			sig1,
++			readl(hdr_va + offsetof(struct npu_mbox_hdr, debug_code)));
++		return -ETIMEDOUT;
++	}
++
++	cur_ofs = NPU_MAILBOX_HDR_SECTION_LEN;
++	for (i = 0; i < 4; i++) {
++		void __iomem *cva;
++
++		cur_ofs += sect_sizes[i];
++		if (i < 2)
++			cva = hdr_va + offsetof(struct npu_mbox_hdr, h2fctrl[i]);
++		else
++			cva = hdr_va + offsetof(struct npu_mbox_hdr, f2hctrl[i - 2]);
++
++		writel(cur_ofs,       cva + offsetof(struct npu_mbox_ctrl, sgmt_ofs));
++		writel(sect_sizes[i], cva + offsetof(struct npu_mbox_ctrl, sgmt_len));
++		writel(0,             cva + offsetof(struct npu_mbox_ctrl, wptr));
++		writel(0,             cva + offsetof(struct npu_mbox_ctrl, rptr));
++	}
++
++	writel(0, hdr_va + offsetof(struct npu_mbox_hdr, max_slot));
++	writel((u32)div_u64(sched_clock(), NSEC_PER_MSEC),
++	       hdr_va + offsetof(struct npu_mbox_hdr, debug_time));
++	writel((COMMAND_VERSION << 16) | MAILBOX_VERSION,
++	       hdr_va + offsetof(struct npu_mbox_hdr, version));
++	writel(192, hdr_va + offsetof(struct npu_mbox_hdr, log_level));
++	wmb();
++	writel(MAILBOX_SIGNATURE2,
++	       hdr_va + offsetof(struct npu_mbox_hdr, signature2));
++
++	return 0;
++}
++
++static int npu_power_on_locked(struct exynos_npu *npu)
++{
++	const struct firmware *fw = NULL;
++	u32 val;
++	int ret;
++
++	if (npu->powered)
++		return 0;
++
++	ret = request_firmware(&fw, NPU_FW_NAME, npu->dev);
++	if (ret) {
++		dev_err(npu->dev, "failed to request firmware %s: %d\n",
++			NPU_FW_NAME, ret);
++		return ret;
++	}
++	if (fw->size > npu->tcu_sram_size - NPU_MAILBOX_HDR_SECTION_LEN) {
++		dev_err(npu->dev, "firmware too large (%zu > %zu)\n",
++			fw->size, npu->tcu_sram_size);
++		release_firmware(fw);
++		return -EFBIG;
++	}
++
++	ret = pm_runtime_resume_and_get(npu->dev);
++	if (ret) {
++		dev_err(npu->dev, "pm_runtime_resume_and_get failed: %d\n", ret);
++		release_firmware(fw);
++		return ret;
++	}
++
++	ret = clk_prepare_enable(npu->clk);
++	if (ret) {
++		dev_err(npu->dev, "clk_prepare_enable failed: %d\n", ret);
++		pm_runtime_put_sync(npu->dev);
++		release_firmware(fw);
++		return ret;
++	}
++
++	/* Ensure NPU0/NPU1 CMU muxes and dividers are configured */
++	npu_hw_cmu_init(npu);
++	if (npu->cur_freq)
++		clk_set_rate(npu->clk, npu->cur_freq);
++
++	/* Keep Cortex-M7 held in reset while loading firmware into TCU SRAM */
++	val = readl(npu->pmu_npu_cpu + PMU_NPU_CPU_OUT);
++	writel(val & ~0x3, npu->pmu_npu_cpu + PMU_NPU_CPU_OUT);
++	val = readl(npu->pmu_npu_cpu + PMU_NPU_CPU_CFG);
++	writel(val & ~0x1, npu->pmu_npu_cpu + PMU_NPU_CPU_CFG);
++
++	/* Clear TCU and IDP SRAM, then copy NPU.bin into TCU SRAM */
++	memset_io(npu->tcu_sram, 0, npu->tcu_sram_size);
++	memset_io(npu->idp_sram, 0, npu->idp_sram_size);
++	memcpy_toio(npu->tcu_sram, fw->data, fw->size);
++	wmb();
++	release_firmware(fw);
++
++	/* Clear previous fw_log buffer */
++	npu->fw_log_len = 0;
++
++	/* Configure Cortex-M7 SysTick (26 MHz OSC) and disable HWACG */
++	writel(0x3f79f, npu->sfr_npu0 + NPU0_CM7_CFG1);
++	npu_hw_clkgate_disable(npu);
++
++	/* Power up & release Cortex-M7 from reset (WDT bit 1 kept disabled) */
++	val = readl(npu->pmu_npu_cpu + PMU_NPU_CPU_CFG);
++	writel(val | 0x1, npu->pmu_npu_cpu + PMU_NPU_CPU_CFG);
++	val = readl(npu->pmu_npu_cpu + PMU_NPU_CPU_OUT);
++	writel((val & ~0x3) | 0x1, npu->pmu_npu_cpu + PMU_NPU_CPU_OUT);
++
++	ret = npu_mbox_handshake(npu);
++	if (ret)
++		goto err_off;
++
++	npu->powered = true;
++	enable_irq(npu->irq_resp);
++	enable_irq(npu->irq_rprt);
++
++	/* Give firmware a moment to emit its boot banner */
++	msleep(20);
++	npu_drain_report_mbox(npu);
++
++	dev_info(npu->dev,
++		 "NPU booted (sig1=%#x ver=%#x max_slot=%u sysmmu_ctrl=%#x)\n",
++		 readl(npu_mbox_hdr_va(npu) + offsetof(struct npu_mbox_hdr, signature1)),
++		 readl(npu_mbox_hdr_va(npu) + offsetof(struct npu_mbox_hdr, version)),
++		 readl(npu_mbox_hdr_va(npu) + offsetof(struct npu_mbox_hdr, max_slot)),
++		 readl(npu->sfr_npu0 + NPU0_SYSMMU_CTRL));
++	return 0;
++
++err_off:
++	val = readl(npu->pmu_npu_cpu + PMU_NPU_CPU_OUT);
++	writel(val & ~0x1, npu->pmu_npu_cpu + PMU_NPU_CPU_OUT);
++	val = readl(npu->pmu_npu_cpu + PMU_NPU_CPU_CFG);
++	writel(val & ~0x1, npu->pmu_npu_cpu + PMU_NPU_CPU_CFG);
++	npu_hw_clkgate_enable(npu);
++	clk_disable_unprepare(npu->clk);
++	pm_runtime_put_sync(npu->dev);
++	return ret;
++}
++
++static int npu_power_off_locked(struct exynos_npu *npu)
++{
++	struct exynos_npu_cmd_req pwr = {
++		.command = NPU_CMD_POWERDOWN,
++		.timeout_ms = 1000,
++	};
++	u32 val;
++	int ret;
++
++	if (!npu->powered)
++		return 0;
++
++	/* Ask Cortex-M7 to quiesce DMA and enter WFI */
++	ret = npu_send_cmd_locked(npu, &pwr);
++	if (ret)
++		dev_warn(npu->dev, "POWERDOWN cmd returned %d\n", ret);
++
++	disable_irq(npu->irq_resp);
++	disable_irq(npu->irq_rprt);
++	npu_drain_report_mbox(npu);
++	npu->powered = false;
++
++	npu_hw_clkgate_enable(npu);
++
++	val = readl(npu->pmu_npu_cpu + PMU_NPU_CPU_OUT);
++	writel(val & ~0x3, npu->pmu_npu_cpu + PMU_NPU_CPU_OUT);
++	val = readl(npu->pmu_npu_cpu + PMU_NPU_CPU_CFG);
++	writel(val & ~0x1, npu->pmu_npu_cpu + PMU_NPU_CPU_CFG);
++
++	clk_disable_unprepare(npu->clk);
++	pm_runtime_put_sync(npu->dev);
++
++	dev_info(npu->dev, "NPU powered off cleanly\n");
++	return 0;
++}
++
++/* Devfreq support for EXYNOS9820_CLK_ACPM_DVFS_NPU */
++static int exynos_npu_df_target(struct device *dev, unsigned long *freq, u32 flags)
++{
++	struct exynos_npu *npu = dev_get_drvdata(dev);
++	struct dev_pm_opp *opp;
++	unsigned long rate;
++	int ret = 0;
++
++	opp = devfreq_recommended_opp(dev, freq, flags);
++	if (IS_ERR(opp))
++		return PTR_ERR(opp);
++	rate = dev_pm_opp_get_freq(opp);
++	dev_pm_opp_put(opp);
++
++	mutex_lock(&npu->lock);
++	if (npu->powered)
++		ret = clk_set_rate(npu->clk, rate);
++	if (!ret) {
++		npu->cur_freq = rate;
++		*freq = rate;
++	}
++	mutex_unlock(&npu->lock);
++	return ret;
++}
++
++static int exynos_npu_df_get_cur_freq(struct device *dev, unsigned long *freq)
++{
++	struct exynos_npu *npu = dev_get_drvdata(dev);
++
++	*freq = npu->cur_freq;
++	return 0;
++}
++
++/* Char device (/dev/exynos-npu) */
++static int exynos_npu_open(struct inode *inode, struct file *file)
++{
++	struct exynos_npu *npu = container_of(file->private_data,
++					      struct exynos_npu, miscdev);
++	int ret = 0;
++
++	mutex_lock(&npu->lock);
++	if (!npu->powered)
++		ret = npu_power_on_locked(npu);
++	if (!ret)
++		npu->open_count++;
++	mutex_unlock(&npu->lock);
++
++	return ret;
++}
++
++static int exynos_npu_release(struct inode *inode, struct file *file)
++{
++	struct exynos_npu *npu = container_of(file->private_data,
++					      struct exynos_npu, miscdev);
++	int i;
++
++	mutex_lock(&npu->lock);
++	if (npu->open_count > 0)
++		npu->open_count--;
++	if (npu->open_count == 0) {
++		for (i = 0; i < NPU_MAX_BUFS; i++) {
++			if (npu->bufs[i].in_use) {
++				dma_free_coherent(npu->dev, npu->bufs[i].size,
++						  npu->bufs[i].vaddr,
++						  npu->bufs[i].daddr);
++				npu->bufs[i].in_use = false;
++			}
++		}
++	}
++	mutex_unlock(&npu->lock);
++
++	return 0;
++}
++
++static int exynos_npu_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	struct exynos_npu *npu = container_of(file->private_data,
++					      struct exynos_npu, miscdev);
++	unsigned long handle = vma->vm_pgoff;
++	unsigned long size = vma->vm_end - vma->vm_start;
++	struct npu_dma_buf *b;
++	int ret;
++
++	if (handle >= NPU_MAX_BUFS)
++		return -EINVAL;
++
++	mutex_lock(&npu->lock);
++	b = &npu->bufs[handle];
++	if (!b->in_use || size > b->size) {
++		mutex_unlock(&npu->lock);
++		return -EINVAL;
++	}
++	vma->vm_pgoff = 0;
++	ret = dma_mmap_coherent(npu->dev, vma, b->vaddr, b->daddr, size);
++	mutex_unlock(&npu->lock);
++
++	return ret;
++}
++
++static long exynos_npu_ioctl(struct file *file, unsigned int cmd,
++			     unsigned long arg)
++{
++	struct exynos_npu *npu = container_of(file->private_data,
++					      struct exynos_npu, miscdev);
++	void __user *uarg = (void __user *)arg;
++	int ret = 0;
++
++	switch (cmd) {
++	case EXYNOS_NPU_IOC_GET_INFO: {
++		struct exynos_npu_info info = {};
++
++		mutex_lock(&npu->lock);
++		info.powered = npu->powered;
++		info.freq_hz = npu->cur_freq;
++		info.irq_resp = atomic_read(&npu->irq_resp_cnt);
++		info.irq_rprt = atomic_read(&npu->irq_rprt_cnt);
++		if (npu->powered) {
++			void __iomem *h = npu_mbox_hdr_va(npu);
++
++			info.signature1   = readl(h + offsetof(struct npu_mbox_hdr, signature1));
++			info.signature2   = readl(h + offsetof(struct npu_mbox_hdr, signature2));
++			info.mbox_version = readl(h + offsetof(struct npu_mbox_hdr, version));
++			info.max_slot     = readl(h + offsetof(struct npu_mbox_hdr, max_slot));
++			info.debug_code   = readl(h + offsetof(struct npu_mbox_hdr, debug_code));
++			info.debug_time   = readl(h + offsetof(struct npu_mbox_hdr, debug_time));
++			info.sysmmu_ctrl  = readl(npu->sfr_npu0 + NPU0_SYSMMU_CTRL);
++		}
++		mutex_unlock(&npu->lock);
++
++		if (copy_to_user(uarg, &info, sizeof(info)))
++			return -EFAULT;
++		return 0;
++	}
++
++	case EXYNOS_NPU_IOC_ALLOC_BUF: {
++		struct exynos_npu_buf_req req;
++		size_t sz;
++		int i, slot = -1;
++
++		if (copy_from_user(&req, uarg, sizeof(req)))
++			return -EFAULT;
++		if (!req.size || req.size > (64 * 1024 * 1024))
++			return -EINVAL;
++		sz = PAGE_ALIGN(req.size);
++
++		mutex_lock(&npu->lock);
++		for (i = 0; i < NPU_MAX_BUFS; i++) {
++			if (!npu->bufs[i].in_use) {
++				slot = i;
++				break;
++			}
++		}
++		if (slot < 0) {
++			mutex_unlock(&npu->lock);
++			return -ENOMEM;
++		}
++		npu->bufs[slot].vaddr = dma_alloc_coherent(npu->dev, sz,
++							   &npu->bufs[slot].daddr,
++							   GFP_KERNEL);
++		if (!npu->bufs[slot].vaddr) {
++			mutex_unlock(&npu->lock);
++			return -ENOMEM;
++		}
++		npu->bufs[slot].size = sz;
++		npu->bufs[slot].in_use = true;
++		req.handle = slot;
++		req.daddr = (u32)npu->bufs[slot].daddr;
++		req.size = (u32)sz;
++		mutex_unlock(&npu->lock);
++
++		if (copy_to_user(uarg, &req, sizeof(req)))
++			return -EFAULT;
++		return 0;
++	}
++
++	case EXYNOS_NPU_IOC_FREE_BUF: {
++		u32 handle;
++
++		if (copy_from_user(&handle, uarg, sizeof(handle)))
++			return -EFAULT;
++		if (handle >= NPU_MAX_BUFS)
++			return -EINVAL;
++
++		mutex_lock(&npu->lock);
++		if (npu->bufs[handle].in_use) {
++			dma_free_coherent(npu->dev, npu->bufs[handle].size,
++					  npu->bufs[handle].vaddr,
++					  npu->bufs[handle].daddr);
++			npu->bufs[handle].in_use = false;
++		}
++		mutex_unlock(&npu->lock);
++		return 0;
++	}
++
++	case EXYNOS_NPU_IOC_SEND_CMD: {
++		struct exynos_npu_cmd_req req;
++
++		if (copy_from_user(&req, uarg, sizeof(req)))
++			return -EFAULT;
++
++		mutex_lock(&npu->lock);
++		ret = npu_send_cmd_locked(npu, &req);
++		mutex_unlock(&npu->lock);
++		if (ret)
++			return ret;
++
++		if (copy_to_user(uarg, &req, sizeof(req)))
++			return -EFAULT;
++		return 0;
++	}
++
++	default:
++		return -ENOTTY;
++	}
++}
++
++static const struct file_operations exynos_npu_fops = {
++	.owner          = THIS_MODULE,
++	.open           = exynos_npu_open,
++	.release        = exynos_npu_release,
++	.mmap           = exynos_npu_mmap,
++	.unlocked_ioctl = exynos_npu_ioctl,
++};
++
++/* Sysfs attributes */
++static ssize_t power_state_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct exynos_npu *npu = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", npu->powered ? 1 : 0);
++}
++
++static ssize_t power_state_store(struct device *dev,
++				 struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct exynos_npu *npu = dev_get_drvdata(dev);
++	bool en;
++	int ret;
++
++	ret = kstrtobool(buf, &en);
++	if (ret)
++		return ret;
++
++	mutex_lock(&npu->lock);
++	ret = en ? npu_power_on_locked(npu) : npu_power_off_locked(npu);
++	mutex_unlock(&npu->lock);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(power_state);
++
++static ssize_t status_show(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	struct exynos_npu *npu = dev_get_drvdata(dev);
++	int len = 0;
++
++	mutex_lock(&npu->lock);
++	len += sysfs_emit_at(buf, len,
++			     "powered: %u  freq: %lu MHz  irqs: resp=%d rprt=%d  fw_log: %zu bytes\n",
++			     npu->powered ? 1 : 0, npu->cur_freq / 1000000,
++			     atomic_read(&npu->irq_resp_cnt),
++			     atomic_read(&npu->irq_rprt_cnt),
++			     npu->fw_log_len);
++	if (npu->powered) {
++		void __iomem *h = npu_mbox_hdr_va(npu);
++
++		npu_drain_report_mbox(npu);
++		len += sysfs_emit_at(buf, len,
++				     "mbox: sig1=%#x sig2=%#x ver=%#x max_slot=%u debug_code=%#x sysmmu_ctrl=%#x\n",
++				     readl(h + offsetof(struct npu_mbox_hdr, signature1)),
++				     readl(h + offsetof(struct npu_mbox_hdr, signature2)),
++				     readl(h + offsetof(struct npu_mbox_hdr, version)),
++				     readl(h + offsetof(struct npu_mbox_hdr, max_slot)),
++				     readl(h + offsetof(struct npu_mbox_hdr, debug_code)),
++				     readl(npu->sfr_npu0 + NPU0_SYSMMU_CTRL));
++	}
++	mutex_unlock(&npu->lock);
++
++	return len;
++}
++static DEVICE_ATTR_RO(status);
++
++static ssize_t fw_log_read(struct file *filp, struct kobject *kobj,
++			   const struct bin_attribute *attr, char *buf,
++			   loff_t off, size_t count)
++{
++	struct device *dev = kobj_to_dev(kobj);
++	struct exynos_npu *npu = dev_get_drvdata(dev);
++	unsigned long flags;
++	size_t avail = 0;
++
++	if (npu->powered) {
++		mutex_lock(&npu->lock);
++		if (npu->powered)
++			npu_drain_report_mbox(npu);
++		mutex_unlock(&npu->lock);
++	}
++
++	spin_lock_irqsave(&npu->log_lock, flags);
++	if (off < npu->fw_log_len) {
++		avail = min_t(size_t, count, npu->fw_log_len - off);
++		memcpy(buf, npu->fw_log + off, avail);
++	}
++	spin_unlock_irqrestore(&npu->log_lock, flags);
++
++	return avail;
++}
++static BIN_ATTR_RO(fw_log, NPU_FW_LOG_SIZE);
++
++static struct attribute *exynos_npu_attrs[] = {
++	&dev_attr_power_state.attr,
++	&dev_attr_status.attr,
++	NULL,
++};
++
++static const struct bin_attribute *const exynos_npu_bin_attrs[] = {
++	&bin_attr_fw_log,
++	NULL,
++};
++
++static const struct attribute_group exynos_npu_group = {
++	.attrs = exynos_npu_attrs,
++	.bin_attrs = exynos_npu_bin_attrs,
++};
++
++static const struct attribute_group *exynos_npu_groups[] = {
++	&exynos_npu_group,
++	NULL,
++};
++
++static void __iomem *npu_map_byname(struct platform_device *pdev,
++				    const char *name, size_t *out_size)
++{
++	struct resource *res;
++	void __iomem *va;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
++	if (!res)
++		return ERR_PTR(-ENODEV);
++	if (out_size)
++		*out_size = resource_size(res);
++	va = devm_ioremap(&pdev->dev, res->start, resource_size(res));
++	return va ? va : ERR_PTR(-ENOMEM);
++}
++
++static int exynos_npu_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct exynos_npu *npu;
++	int ret;
++
++	npu = devm_kzalloc(dev, sizeof(*npu), GFP_KERNEL);
++	if (!npu)
++		return -ENOMEM;
++
++	npu->dev = dev;
++	mutex_init(&npu->lock);
++	spin_lock_init(&npu->resp_lock);
++	spin_lock_init(&npu->log_lock);
++	INIT_WORK(&npu->rprt_work, exynos_npu_rprt_work);
++	init_completion(&npu->resp_done);
++
++	npu->fw_log = devm_kzalloc(dev, NPU_FW_LOG_SIZE, GFP_KERNEL);
++	if (!npu->fw_log)
++		return -ENOMEM;
++
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to set 32-bit DMA mask\n");
++
++	npu->tcu_sram = npu_map_byname(pdev, "tcu_sram", &npu->tcu_sram_size);
++	if (IS_ERR(npu->tcu_sram))
++		return PTR_ERR(npu->tcu_sram);
++
++	npu->idp_sram = npu_map_byname(pdev, "idp_sram", &npu->idp_sram_size);
++	if (IS_ERR(npu->idp_sram))
++		return PTR_ERR(npu->idp_sram);
++
++	npu->sfr_npu0 = npu_map_byname(pdev, "sfr_npu0", NULL);
++	if (IS_ERR(npu->sfr_npu0))
++		return PTR_ERR(npu->sfr_npu0);
++
++	npu->sfr_npu1 = npu_map_byname(pdev, "sfr_npu1", NULL);
++	if (IS_ERR(npu->sfr_npu1))
++		return PTR_ERR(npu->sfr_npu1);
++
++	npu->pmu_npu_cpu = npu_map_byname(pdev, "pmu_npu_cpu", NULL);
++	if (IS_ERR(npu->pmu_npu_cpu))
++		return PTR_ERR(npu->pmu_npu_cpu);
++
++	npu->mbox_sfr = npu_map_byname(pdev, "mbox_sfr", NULL);
++	if (IS_ERR(npu->mbox_sfr))
++		return PTR_ERR(npu->mbox_sfr);
++
++	npu->pwm_npu = npu_map_byname(pdev, "pwm_npu", NULL);
++	if (IS_ERR(npu->pwm_npu))
++		return PTR_ERR(npu->pwm_npu);
++
++	npu->clk = devm_clk_get(dev, "npu");
++	if (IS_ERR(npu->clk))
++		return dev_err_probe(dev, PTR_ERR(npu->clk), "failed to get npu clk\n");
++	npu->cur_freq = clk_get_rate(npu->clk);
++
++	npu->irq_resp = platform_get_irq_byname(pdev, "response");
++	if (npu->irq_resp < 0)
++		return npu->irq_resp;
++	npu->irq_rprt = platform_get_irq_byname(pdev, "report");
++	if (npu->irq_rprt < 0)
++		return npu->irq_rprt;
++
++	platform_set_drvdata(pdev, npu);
++
++	ret = devm_request_irq(dev, npu->irq_resp, exynos_npu_resp_isr,
++			       IRQF_NO_AUTOEN, "exynos-npu-resp", npu);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request resp irq\n");
++
++	ret = devm_request_irq(dev, npu->irq_rprt, exynos_npu_rprt_isr,
++			       IRQF_NO_AUTOEN, "exynos-npu-rprt", npu);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request rprt irq\n");
++
++	if (!devm_pm_opp_of_add_table(dev)) {
++		npu->df_profile.initial_freq = npu->cur_freq;
++		npu->df_profile.target = exynos_npu_df_target;
++		npu->df_profile.get_cur_freq = exynos_npu_df_get_cur_freq;
++		npu->devfreq = devm_devfreq_add_device(dev, &npu->df_profile,
++						       DEVFREQ_GOV_USERSPACE,
++						       NULL);
++		if (IS_ERR(npu->devfreq)) {
++			dev_warn(dev, "devfreq init failed: %ld\n",
++				 PTR_ERR(npu->devfreq));
++			npu->devfreq = NULL;
++		}
++	}
++
++	pm_runtime_enable(dev);
++
++	npu->miscdev.minor = MISC_DYNAMIC_MINOR;
++	npu->miscdev.name = "exynos-npu";
++	npu->miscdev.fops = &exynos_npu_fops;
++	npu->miscdev.parent = dev;
++	ret = misc_register(&npu->miscdev);
++	if (ret) {
++		pm_runtime_disable(dev);
++		return dev_err_probe(dev, ret, "misc_register failed\n");
++	}
++
++	dev_info(dev, "Exynos9820 NPU ready (/dev/exynos-npu, initial %lu MHz)\n",
++		 npu->cur_freq / 1000000);
++	return 0;
++}
++
++static void exynos_npu_remove(struct platform_device *pdev)
++{
++	struct exynos_npu *npu = platform_get_drvdata(pdev);
++
++	misc_deregister(&npu->miscdev);
++	mutex_lock(&npu->lock);
++	npu_power_off_locked(npu);
++	mutex_unlock(&npu->lock);
++	cancel_work_sync(&npu->rprt_work);
++	pm_runtime_disable(&pdev->dev);
++}
++
++static const struct of_device_id exynos_npu_of_match[] = {
++	{ .compatible = "samsung,exynos9820-npu" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, exynos_npu_of_match);
++
++static struct platform_driver exynos_npu_driver = {
++	.probe = exynos_npu_probe,
++	.remove = exynos_npu_remove,
++	.driver = {
++		.name = "exynos9820-npu",
++		.of_match_table = exynos_npu_of_match,
++		.dev_groups = exynos_npu_groups,
++	},
++};
++module_platform_driver(exynos_npu_driver);
++
++MODULE_DESCRIPTION("Samsung Exynos9820 NPU driver");
++MODULE_LICENSE("GPL");
+diff --git a/arch/arm64/boot/dts/exynos/exynos9820.dtsi b/arch/arm64/boot/dts/exynos/exynos9820.dtsi
+--- a/arch/arm64/boot/dts/exynos/exynos9820.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos9820.dtsi
+@@ -1025,6 +1025,23 @@
+ 			};
+ 		};
+ 
++		pd_npu0: power-domain@15861d00 {
++			compatible = "samsung,exynos9820-pd";
++			reg = <0x15861d00 0x20>;
++			#power-domain-cells = <0>;
++			label = "NPU0";
++			samsung,need-smc = <0x17920204>;
++		};
++
++		pd_npu1: power-domain@15861d80 {
++			compatible = "samsung,exynos9820-pd";
++			reg = <0x15861d80 0x20>;
++			#power-domain-cells = <0>;
++			label = "NPU1";
++			power-domains = <&pd_npu0>;
++			samsung,need-smc = <0x17a20204>;
++		};
++
+ 		/*
+ 		 * The mask is the vendor's own (flexpmu_cal_local_exynos9820.h:
+ 		 * 287-288 writes 0x15860000 + 0x1e00 with (0x1 << 0) and waits
+@@ -1442,6 +1459,27 @@
+ 			status = "disabled";
+ 		};
+ 
++		npu0: npu@178b0000 {
++			compatible = "samsung,exynos9820-npu";
++			reg = <0x19200000 0x80000>,
++			      <0x19300000 0x100000>,
++			      <0x17900000 0x100000>,
++			      <0x17a00000 0x100000>,
++			      <0x15862f00 0x100>,
++			      <0x178b0000 0x200>,
++			      <0x178c0000 0x1000>;
++			reg-names = "tcu_sram", "idp_sram",
++				    "sfr_npu0", "sfr_npu1",
++				    "pmu_npu_cpu", "mbox_sfr", "pwm_npu";
++			interrupts = <GIC_SPI 432 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 433 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-names = "response", "report";
++			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_NPU>;
++			clock-names = "npu";
++			power-domains = <&pd_npu1>;
++			operating-points-v2 = <&npu_opp_table>;
++		};
++
+ 		ppc_mif: ppc@1a100000 {
+ 			compatible = "samsung,exynos9820-ppc";
+ 			reg = <0x1a100000 0x1000>, <0x1a110000 0x1000>,
+@@ -1819,6 +1857,42 @@
+ 		};
+ 	};
+ 
++	npu_opp_table: opp-table-npu {
++		compatible = "operating-points-v2";
++
++		opp-167000000 {
++			opp-hz = /bits/ 64 <167000000>;
++		};
++
++		opp-222000000 {
++			opp-hz = /bits/ 64 <222000000>;
++		};
++
++		opp-333000000 {
++			opp-hz = /bits/ 64 <333000000>;
++		};
++
++		opp-334000000 {
++			opp-hz = /bits/ 64 <334000000>;
++		};
++
++		opp-400000000 {
++			opp-hz = /bits/ 64 <400000000>;
++		};
++
++		opp-666000000 {
++			opp-hz = /bits/ 64 <666000000>;
++		};
++
++		opp-800000000 {
++			opp-hz = /bits/ 64 <800000000>;
++		};
++
++		opp-933000000 {
++			opp-hz = /bits/ 64 <933000000>;
++		};
++	};
++
+ 	bus_mif_opp_table: opp-table-mif {
+ 		compatible = "operating-points-v2";
+ 
