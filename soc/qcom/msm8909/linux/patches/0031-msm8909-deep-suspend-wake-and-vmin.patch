@@ -1,0 +1,1083 @@
+From 380ed0042e0997ffec885a66b83831bb6e8a3d5d Mon Sep 17 00:00:00 2001
+From: gki_world <gkiw@example.com>
+Date: Thu, 17 Dec 2026 00:41:48 +0100
+Subject: [PATCH 1/3] soc: qcom: rpm-spm: drain RPM acks so deep-suspend stops
+ faulting
+
+The RPM SMD protocol acks every sleep-set vote.  During ->enter the SMD
+edge irq is masked and local irqs are off, so qcom_smd_channel_intr() -
+the only consumer of those acks - never runs.  The unconsumed acks fill
+the RPM's tx ring and stall its flow control, faulting the transition
+~10 s after collapse (PS_HOLD reset) before the RPM enters Vmin.
+
+Add qcom_smd_rpmsg_drain_rx(): an irq-safe rx-ring poll that consumes
+pending packets and signals the remote, mirroring the downstream
+msm_rpm_read_sleep_ack() cadence.  Call it per-vote in the sleep flush
+and after each release_xo group.
+
+The ~10 s fault reset is gone; the device now reaches a stable suspend
+and is only returned by the PMIC PON watchdog (~120 s).  Wake after
+collapse is still broken and is the next target.
+
+Bundles the deep-suspend enter-path fixes staged in this tree: GIC
+distributor irq mask / pending-clear moved ahead of the XO-off vote
+(the milestone trace previously died at the vMPM handoff), and the
+ramoops deep-trace + RPM ULog capture preserved across a warm reset and
+reset per-attempt so a faulting attempt can be read back.
+---
+ drivers/rpmsg/qcom_smd.c       |  45 +++++++++++++
+ drivers/soc/qcom/smd-rpm.c     | 114 ++++++++++++++++++++++-----------
+ include/linux/rpmsg/qcom_smd.h |   6 ++
+ 3 files changed, 126 insertions(+), 39 deletions(-)
+
+diff --git a/drivers/rpmsg/qcom_smd.c b/drivers/rpmsg/qcom_smd.c
+index 193746c2b..33ad63383 100644
+--- a/drivers/rpmsg/qcom_smd.c
++++ b/drivers/rpmsg/qcom_smd.c
+@@ -637,6 +637,51 @@ static bool qcom_smd_channel_intr(struct qcom_smd_channel *channel)
+ 	return need_state_scan;
+ }
+ 
++/*
++ * Drain pending packets from a channel's rx fifo without delivering them to
++ * the client callback.  The RPM suspend path runs with interrupts off, so the
++ * rx edge interrupt that normally consumes the RPM's acks for the sleep-set
++ * votes never runs; the unconsumed acks fill the remote's tx ring and stall
++ * its flow control mid-transition.  Mirrors the consume loop of
++ * qcom_smd_channel_intr() but is safe to call with irqs disabled.
++ */
++void qcom_smd_rpmsg_drain_rx(struct rpmsg_endpoint *ept)
++{
++	struct qcom_smd_endpoint *sept = to_smd_endpoint(ept);
++	struct qcom_smd_channel *channel = sept->qsch;
++	__le32 pktlen;
++	unsigned long flags;
++	size_t avail;
++
++	if (!channel || channel->state != SMD_CHANNEL_OPENED)
++		return;
++
++	spin_lock_irqsave(&channel->recv_lock, flags);
++
++	for (;;) {
++		avail = qcom_smd_channel_get_rx_avail(channel);
++		if (avail < SMD_PACKET_HEADER_LEN)
++			break;
++
++		qcom_smd_channel_peek(channel, &pktlen, sizeof(pktlen));
++		pktlen = le32_to_cpu(pktlen);
++		if (avail < SMD_PACKET_HEADER_LEN + pktlen)
++			break;	/* incomplete packet: stop here */
++
++		qcom_smd_channel_advance(channel,
++					 SMD_PACKET_HEADER_LEN + pktlen);
++	}
++
++	SET_RX_CHANNEL_FLAG(channel, fTAIL, 1);
++
++	/* Order the channel-info updates before kicking the remote. */
++	wmb();
++	qcom_smd_signal_channel(channel);
++
++	spin_unlock_irqrestore(&channel->recv_lock, flags);
++}
++EXPORT_SYMBOL_GPL(qcom_smd_rpmsg_drain_rx);
++
+ /*
+  * The edge interrupts are triggered by the remote processor on state changes,
+  * channel info updates or when new channels are created.
+diff --git a/drivers/soc/qcom/smd-rpm.c b/drivers/soc/qcom/smd-rpm.c
+index 0deea5300..393f3b1b3 100644
+--- a/drivers/soc/qcom/smd-rpm.c
++++ b/drivers/soc/qcom/smd-rpm.c
+@@ -22,6 +22,7 @@
+ #include <linux/cpu.h>
+ 
+ #include <linux/rpmsg.h>
++#include <linux/rpmsg/qcom_smd.h>
+ #include <linux/soc/qcom/smd-rpm.h>
+ 
+ #include <linux/firmware/qcom/qcom_scm.h>
+@@ -174,7 +175,9 @@ static void qcom_rpm_mpm_v2_sleep(void)
+ 	 * the next scheduled wakeup; "never" may make the RPM refuse the
+ 	 * transition).  The RTC alarm pin below is the primary wakeup;
+ 	 * this timer is a backstop that also gives the RPM a finite
+-	 * sleep duration to plan around.  TEMP: hardcoded 30 s.
++	 * sleep duration to plan around.  TEMP: hardcoded 30 s.  (A 3 s
++	 * experiment - inside the ~10 s PS_HOLD window - also never woke
++	 * the AP, see README: the RPM does not monitor the vMPM timer.)
+ 	 */
+ 	{
+ 		u64 wake = __arch_counter_get_cntpct() +
+@@ -446,39 +449,26 @@ static void qcom_rpm_sleep_setup(struct device *dev)
+ 	}
+ 
+ 	/*
+-	 * map the deep-sleep trace buffer and reset it.
+-	 * Lives in the ramoops console zone (+0x1000; that stream never
+-	 * lands any data) because free DRAM is scrubbed by the second
+-	 * stage on warm reset while the ramoops reservation survives.
++	 * Map the deep-sleep trace buffer.  It lives in the ramoops
++	 * console zone because free DRAM is scrubbed by the second stage
++	 * on warm reset while the ramoops reservation survives.  The
++	 * buffer is deliberately NOT cleared here: it has to survive a
++	 * PS_HOLD reset and reboot so the milestones of the previous
++	 * (faulting) attempt can still be read back.  Each new attempt
++	 * clears it in ->prepare instead.
+ 	 */
+ 	qcom_deep_trace = memremap(0x9d061000, 0x4000, MEMREMAP_WB);
+ 	if (qcom_deep_trace) {
+-		int i;
+-
+-		for (i = 0; i < 4; i++)
+-			__raw_writel(0, qcom_deep_trace + i * 0x400 + 0x3fc);
+ 		__raw_writel(0x44454550, qcom_deep_trace + 0xff8); /* "DEEP" */
+-		__raw_writel(0, qcom_deep_trace + 0xffc);
+-		__raw_writel(0, qcom_deep_trace + 0x1000);
+-		__raw_writel(0, qcom_deep_trace + 0x1004);
+-		wmb();
+-		for (i = 0; i < 4; i++)
+-			outer_clean_range((unsigned long)(qcom_deep_trace + i * 0x400),
+-					  (unsigned long)(qcom_deep_trace + i * 0x400 + 0x400));
+-		outer_clean_range((unsigned long)(qcom_deep_trace + 0x1000),
+-				  (unsigned long)(qcom_deep_trace + 0x1008));
+-	}
+-
+-	/* RPM ULog capture buffer header + mapping + thread. */
+-	if (qcom_deep_trace) {
+ 		__raw_writel(0x4c504d52, qcom_deep_trace + RPM_LOG_HDR_OFF);
+-		__raw_writel(0, qcom_deep_trace + RPM_LOG_HDR_OFF + 4);
+-		__raw_writel(0, qcom_deep_trace + RPM_LOG_HDR_OFF + 8);
+-		__raw_writel(0, qcom_deep_trace + RPM_LOG_HDR_OFF + 12);
+ 		wmb();
++		outer_clean_range((unsigned long)(qcom_deep_trace + 0xff8),
++				  (unsigned long)(qcom_deep_trace + 0x1000));
+ 		outer_clean_range((unsigned long)(qcom_deep_trace + RPM_LOG_HDR_OFF),
+ 				  (unsigned long)(qcom_deep_trace + RPM_LOG_HDR_OFF + 16));
+ 	}
++
++	/* RPM ULog capture buffer mapping + thread. */
+ 	qcom_rpm_log_base = devm_ioremap(dev, 0x29dc00, 0x4000);
+ 	if (qcom_rpm_log_base) {
+ 		qcom_rpm_log_mask = __raw_readl(qcom_rpm_log_base + 44);
+@@ -913,9 +903,18 @@ static void qcom_rpm_flush_sleep_set(struct qcom_smd_rpm *rpm)
+ 			(r->type == QCOM_SMD_RPM_BUS_SLAVE ? 0x100 : 0) |
+ 			(r->type == QCOM_SMD_RPM_BUS_MASTER ? 0x200 : 0) |
+ 			(r->id & 0xff) | (err ? 0x1000 : 0));
++		/*
++		 * Consume the RPM's acks for the votes sent so far.  The
++		 * rx edge irq that normally does this is masked/off in
++		 * ->enter, so without this the acks fill the RPM's tx ring
++		 * and stall its flow control mid-transition (the downstream
++		 * drains every 24 via msm_rpm_read_sleep_ack()).
++		 */
++		qcom_smd_rpmsg_drain_rx(rpm->rpm_channel);
+ 		if (err && err != -EAGAIN)
+ 			break;
+ 	}
++	qcom_smd_rpmsg_drain_rx(rpm->rpm_channel);
+ 	pr_info("qcom_smd_rpm: flushed %d sleep reqs (%d failed)\n",
+ 		sent, failed);
+ 	qcom_deep_trace_note(0x21, sent);
+@@ -955,16 +954,19 @@ static void qcom_rpm_release_xo(struct qcom_smd_rpm *rpm)
+ 					 QCOM_SMD_RPM_BUS_CLK, i,
+ 					      &req, sizeof(req), true))
+ 			n++;
++	qcom_smd_rpmsg_drain_rx(rpm->rpm_channel);
+ 	for (i = 0; i <= 2; i++)
+ 		if (!__qcom_rpm_try_send(rpm, QCOM_SMD_RPM_SLEEP_STATE,
+ 					 QCOM_SMD_RPM_MEM_CLK, i,
+ 					      &req, sizeof(req), true))
+ 			n++;
++	qcom_smd_rpmsg_drain_rx(rpm->rpm_channel);
+ 	for (i = 1; i <= 2; i++)
+ 		if (!__qcom_rpm_try_send(rpm, QCOM_SMD_RPM_SLEEP_STATE,
+ 					 QCOM_SMD_RPM_AGGR_CLK, i,
+ 					      &req, sizeof(req), true))
+ 			n++;
++	qcom_smd_rpmsg_drain_rx(rpm->rpm_channel);
+ 
+ 	/*
+ 	 * XO off LAST: this vote completes the RPM sleep set (observed:
+@@ -977,6 +979,7 @@ static void qcom_rpm_release_xo(struct qcom_smd_rpm *rpm)
+ 				 QCOM_SMD_RPM_MISC_CLK, 0,
+ 					 &req, sizeof(req), true))
+ 		n++;
++	qcom_smd_rpmsg_drain_rx(rpm->rpm_channel);
+ 
+ 	pr_info("qcom_smd_rpm: released %d XO/NoC/DDR sleep votes\n", n);
+ 	qcom_deep_trace_note(0x07, n);
+@@ -1014,29 +1017,45 @@ static int qcom_rpm_suspend_enter(suspend_state_t state)
+ 	if (qcom_rpm_spm)
+ 		spm_set_system_sleep(qcom_rpm_spm);
+ 	qcom_deep_trace_note(0x09, 0);
+-	qcom_rpm_mpm_v2_sleep();
+-	qcom_deep_trace_note(0x08, qcom_rpm_mpm_v2 ? 1 : 0);
+ 
+ 	/*
+-	 * Refresh the clock/regulator sleep votes (spin-paced trysend),
+-	 * ending with release_xo's XO-off vote.  Bus-bandwidth votes are
+-	 * not sent (see flush_sleep_set note).
++	 * Refresh the clock/regulator sleep votes (spin-paced trysend).
++	 * Bus-bandwidth votes are not sent (see flush_sleep_set note).
+ 	 */
+ 	if (qcom_rpm_suspend_rpm) {
+ 		qcom_rpm_flush_sleep_set(qcom_rpm_suspend_rpm);
++
++		/*
++		 * Mask the RPM ack edge and drop edges latched during the
++		 * flush BEFORE the XO-off vote below starts the RPM
++		 * transition.  These touch the GIC distributor; doing them
++		 * after the vMPM handoff - when the RPM is already dropping
++		 * rails/clocks - hangs the bus before cpu_suspend is ever
++		 * reached (the trace stops right at the vMPM handoff).
++		 */
++		if (qcom_rpm_smd_irq > 0)
++			disable_irq_nosync(qcom_rpm_smd_irq);
++		if (qcom_rpm_smd_irq > 0)
++			irq_set_irqchip_state(qcom_rpm_smd_irq,
++					      IRQCHIP_STATE_PENDING, false);
++		qcom_rpm_dump_pending("pre-xo");
++		qcom_rpm_clear_pending();
++		qcom_deep_trace_note(0x0d, 0);
++
+ 		qcom_rpm_release_xo(qcom_rpm_suspend_rpm);
+ 	}
+ 
+-	/* Keep the RPM ack edge from aborting the SPM power collapse. */
+-	if (qcom_rpm_smd_irq > 0)
+-		disable_irq_nosync(qcom_rpm_smd_irq);
++	/*
++	 * Hand the vMPM to the RPM LAST, once the complete sleep set is on
++	 * the wire.  Downstream cluster_configure() flushes the RPM sleep
++	 * set (msm_rpm_enter_sleep) before msm_mpm_enter_sleep programs the
++	 * vMPM and does the APCS IPC handoff; handing the vMPM first lets
++	 * the RPM commit a transition while votes are still in flight and
++	 * drop rails under a still-running AP.
++	 */
++	qcom_rpm_mpm_v2_sleep();
++	qcom_deep_trace_note(0x08, qcom_rpm_mpm_v2 ? 1 : 0);
+ 
+-	/* Drop any edge latched while flushing, then report what remains. */
+-	if (qcom_rpm_smd_irq > 0)
+-		irq_set_irqchip_state(qcom_rpm_smd_irq,
+-				      IRQCHIP_STATE_PENDING, false);
+-	qcom_rpm_dump_pending("post");
+-	qcom_rpm_clear_pending();
+ 	qcom_deep_trace_note(0x0a, 0);
+ 
+ 	cpu_suspend(0, qcom_rpm_suspend_finish);
+@@ -1058,6 +1077,23 @@ static int qcom_rpm_suspend_enter(suspend_state_t state)
+ 
+ static int qcom_rpm_suspend_prepare(void)
+ {
++	/*
++	 * Clear the deep-sleep trace for this attempt.  The live buffer
++	 * is never cleared at probe (it survives a warm reset so the
++	 * previous attempt's milestones can be read back), so reset it
++	 * here to give every attempt a clean trace.
++	 */
++	if (qcom_deep_trace) {
++		int i;
++
++		for (i = 0; i < 4; i++)
++			__raw_writel(0, qcom_deep_trace + i * 0x400 + 0x3fc);
++		wmb();
++		for (i = 0; i < 4; i++)
++			outer_clean_range((unsigned long)(qcom_deep_trace + i * 0x400 + 0x3fc),
++					  (unsigned long)(qcom_deep_trace + i * 0x400 + 0x400));
++	}
++
+ 	/*
+ 	 * The PM core offlines the secondary CPUs after ->prepare, before
+ 	 * ->enter.  Tell qcom_cpu_die() to park them in SPM power collapse
+diff --git a/include/linux/rpmsg/qcom_smd.h b/include/linux/rpmsg/qcom_smd.h
+index 3379bf4e1..a83d2ac26 100644
+--- a/include/linux/rpmsg/qcom_smd.h
++++ b/include/linux/rpmsg/qcom_smd.h
+@@ -6,12 +6,14 @@
+ #include <linux/device.h>
+ 
+ struct qcom_smd_edge;
++struct rpmsg_endpoint;
+ 
+ #if IS_ENABLED(CONFIG_RPMSG_QCOM_SMD)
+ 
+ struct qcom_smd_edge *qcom_smd_register_edge(struct device *parent,
+ 					     struct device_node *node);
+ void qcom_smd_unregister_edge(struct qcom_smd_edge *edge);
++void qcom_smd_rpmsg_drain_rx(struct rpmsg_endpoint *ept);
+ 
+ #else
+ 
+@@ -26,6 +28,10 @@ static inline void qcom_smd_unregister_edge(struct qcom_smd_edge *edge)
+ {
+ }
+ 
++static inline void qcom_smd_rpmsg_drain_rx(struct rpmsg_endpoint *ept)
++{
++}
++
+ #endif
+ 
+ #endif
+-- 
+2.53.0
+
+
+From 3049048d6848db847e81f0602a846a96214dc1dd Mon Sep 17 00:00:00 2001
+From: gki_world <gkiw@example.com>
+Date: Thu, 17 Dec 2026 11:56:55 +0100
+Subject: [PATCH 2/3] msm8909: fix deep-suspend MMU-restore loop and 4-CPU RTC
+ wake
+
+- Fix CPU0 SAW2 v3.0 SPM mode: use PM_SLEEP_MODE_SPC (no BIT(16)|BIT(17)
+  PC_MODE/SLP_CMD) with qcom_scm_cpu_power_down(L2_ON), eliminating the
+  0x11 -> 0x0F MMU-enable reset loop while keeping full RPM sleep-set
+  flush, IRQ mask/clear, XO release, and vMPM handoff.
+- Park secondaries via qcom_scm_cpu_power_down(L2_ON) with SGI0
+  (IPI_WAKEUP) re-enabled in GICD_ISENABLER0, and restore cpu_resume_arm
+  + PM_SLEEP_MODE_STBY in qcom_secondary_init() so all 4 CPUs come back
+  online cleanly on resume.
+- Fix deep-trace buffer coherency (MEMREMAP_WC + arm flag at +0xff4) and
+  post-MMU trace (0x13/0x14) using qcom_deep_trace pointer instead of
+  invalid linear-map VA for no-map ramoops.
+- Add VMAP_STACK task-stack cache clean in __cpu_suspend_save().
+
+Verified on AC50FHE (#529): 5.075s power-collapsed sleep, RTC wake,
+all 4 CPUs online (0-3), adb resume.
+---
+ arch/arm/kernel/sleep.S        |  79 +++++++++++++++++
+ arch/arm/kernel/suspend.c      |  40 +++++++++
+ arch/arm/mach-qcom/platsmp.c   |  33 ++++---
+ arch/arm/mach-qcom/warm-boot.S |  23 +++++
+ arch/arm/mm/proc-v7.S          |  84 ++++++++++++++++++
+ drivers/soc/qcom/smd-rpm.c     | 154 +++++++++++++++++++--------------
+ 6 files changed, 340 insertions(+), 73 deletions(-)
+
+diff --git a/arch/arm/kernel/sleep.S b/arch/arm/kernel/sleep.S
+index 93afd1005..7f6a6b08f 100644
+--- a/arch/arm/kernel/sleep.S
++++ b/arch/arm/kernel/sleep.S
+@@ -7,6 +7,13 @@
+ #include <asm/glue-proc.h>
+ 	.text
+ 
++/* Deep-suspend wake-probe trace (see cpu_resume below and warm-boot.S). */
++#define MSM8909_WAKE_TRACE
++/* Post-MMU resume trace (cpu_resume_after_mmu); uses the memremap'd
++ * qcom_deep_trace pointer (ramoops is no-map, so linear-map VA is invalid)
++ * after TTBR0 switches to swapper_pg_dir, and is gated on arm flag +0xff4. */
++#define MSM8909_WAKE_TRACE_POSTMMU
++
+ /*
+  * Implementation of MPIDR hash algorithm through shifting
+  * and OR'ing.
+@@ -125,8 +132,59 @@ cpu_resume_after_mmu:
+ 	mrc	p15, 0, ip, c2, c0, 1	@ read TTBR1
+ 	mcr	p15, 0, ip, c2, c0, 0	@ set TTBR0
+ 	instr_sync
++#endif
++#ifdef MSM8909_WAKE_TRACE_POSTMMU
++	@ Deep-suspend wake trace (0x13): cpu_resume_after_mmu reached, MMU on,
++	@ TTBR0=swapper_pg_dir (so vmalloc/memremap qcom_deep_trace is valid).
++	@ Value records virtual SP.  r2/r3/ip scratch; sp untouched.
++	ldr	r3, =qcom_deep_trace
++	ldr	r3, [r3]
++	cmp	r3, #0
++	beq	5f
++	ldr	ip, [r3, #0xff4]
++	cmp	ip, #1
++	bne	5f
++	mrc	p15, 0, r2, c0, c0, 5	@ MPIDR -> r2
++	and	r2, r2, #15		@ cpu id
++	add	r3, r3, r2, lsl #10	@ per-CPU area
++	ldr	ip, [r3, #0x3fc]	@ entry counter
++	cmp	ip, #0x3f0
++	bcs	5f
++	mov	r2, #0x00000013
++	str	r2, [r3, ip]		@ code = 0x13
++	add	ip, ip, #4
++	str	sp, [r3, ip]		@ value = virtual SP
++	add	ip, ip, #4
++	str	ip, [r3, #0x3fc]
++5:	dsb	sy
+ #endif
+ 	bl	cpu_init		@ restore the und/abt/irq banked regs
++#ifdef MSM8909_WAKE_TRACE_POSTMMU
++	@ Deep-suspend wake trace (0x14): cpu_init returned, post-MMU resume OK.
++	@ Value records saved return PC ([sp, #32]) about to be popped by
++	@ ldmfd sp!, {r4-r11, pc}.  r2/r3/ip scratch; sp preserved.
++	ldr	r3, =qcom_deep_trace
++	ldr	r3, [r3]
++	cmp	r3, #0
++	beq	6f
++	ldr	ip, [r3, #0xff4]
++	cmp	ip, #1
++	bne	6f
++	mrc	p15, 0, r2, c0, c0, 5	@ MPIDR
++	and	r2, r2, #15
++	add	r3, r3, r2, lsl #10
++	ldr	ip, [r3, #0x3fc]
++	cmp	ip, #0x3f0
++	bcs	6f
++	mov	r2, #0x00000014
++	str	r2, [r3, ip]
++	add	ip, ip, #4
++	ldr	r2, [sp, #32]		@ saved return PC on task stack
++	str	r2, [r3, ip]
++	add	ip, ip, #4
++	str	ip, [r3, #0x3fc]
++6:	dsb	sy
++#endif
+ #if defined(CONFIG_KASAN) && defined(CONFIG_KASAN_STACK)
+ 	mov	r0, sp
+ 	bl	kasan_unpoison_task_stack_below
+@@ -174,6 +232,27 @@ no_hyp:
+ 	ldmia	r2, { r3-r6 }	@ r3 = mpidr mask (r4,r5,r6) = l[0,1,2] shifts
+ 	compute_mpidr_hash	r1, r4, r5, r6, r0, r3
+ 1:
++#ifdef MSM8909_WAKE_TRACE
++	@ Deep-suspend wake trace (0x0F): the core reached the cpu_resume
++	@ context load.  MMU is still off; 0x9d061000 is physical.  r1 (the
++	@ MPIDR-hash index) selects the per-CPU area and is preserved; r2/r3/ip
++	@ are scratch and dead here (ldr_l re-sets r0).
++	ldr	r2, =0x9d061000
++	ldr	r3, [r2, #0xff4]
++	cmp	r3, #1
++	bne	9f
++	add	r2, r2, r1, lsl #10
++	ldr	r3, [r2, #0x3fc]
++	cmp	r3, #0x3f0
++	bcs	9f
++	mov	ip, #0x0000000f
++	str	ip, [r2, r3]		@ code = 0x0F
++	add	r3, r3, #4
++	str	r1, [r2, r3]		@ value = mpidr hash idx
++	add	r3, r3, #4
++	str	r3, [r2, #0x3fc]		@ advance the counter (code+value = 8)
++9:	dsb	sy
++#endif
+ 	ldr_l	r0, sleep_save_sp + SLEEP_SAVE_SP_PHYS
+ 	ldr	r0, [r0, r1, lsl #2]
+ 
+diff --git a/arch/arm/kernel/suspend.c b/arch/arm/kernel/suspend.c
+index 58a6441b5..44f10ceb2 100644
+--- a/arch/arm/kernel/suspend.c
++++ b/arch/arm/kernel/suspend.c
+@@ -2,8 +2,11 @@
+ #include <linux/ftrace.h>
+ #include <linux/init.h>
+ #include <linux/slab.h>
++#include <linux/mm.h>
+ #include <linux/mm_types.h>
+ #include <linux/pgtable.h>
++#include <linux/sched.h>
++#include <linux/sched/task_stack.h>
+ 
+ #include <asm/bugs.h>
+ #include <asm/cacheflush.h>
+@@ -110,6 +113,43 @@ void __cpu_suspend_save(u32 *ptr, u32 ptrsz, u32 sp, u32 *save_ptr)
+ 	outer_clean_range(*save_ptr, *save_ptr + ptrsz);
+ 	outer_clean_range(virt_to_phys(save_ptr),
+ 			  virt_to_phys(save_ptr) + sizeof(*save_ptr));
++
++#ifdef CONFIG_VMAP_STACK
++	/*
++	 * The save block above lives on the per-CPU overflow stack (linear
++	 * map), so virt_to_phys()/outer_clean_range() cover it.  But the
++	 * register bank this suspend actually resumes into -- the r4-r11/lr
++	 * pushed by __cpu_suspend() before it switched to the overflow
++	 * stack, plus the whole cpu_suspend() call frame above them -- lives
++	 * on the *task* stack, which with CONFIG_VMAP_STACK is vmalloc'd.
++	 *
++	 * SPM power collapse drops the CPU caches (L1/L2), so anything still
++	 * resident only in cache is lost.  flush_cache_louis() only pushes
++	 * L1 dirty lines out to the (shared) L2, it does not reach main
++	 * memory.  The resume path's final "ldmfd sp!, {r4-r11, pc}" in
++	 * cpu_resume_after_mmu() then pops stale stack contents, jumps to
++	 * garbage and the core fault-resets into the wake/resume loop.
++	 *
++	 * Clean the entire task stack down to main memory so the resume has
++	 * valid data to pop.  vmalloc_to_page() walks the (still-intact)
++	 * vmalloc mappings; guard against pages that were never faulted in.
++	 */
++	{
++		struct page *page;
++		void *stack = task_stack_page(current);
++		unsigned long addr = (unsigned long)stack;
++		unsigned long end = addr + THREAD_SIZE;
++
++		__cpuc_flush_dcache_area(stack, THREAD_SIZE);
++		for (; addr < end; addr += PAGE_SIZE) {
++			page = vmalloc_to_page((void *)addr);
++			if (page)
++				outer_clean_range(page_to_phys(page),
++						  page_to_phys(page) + PAGE_SIZE);
++		}
++		flush_cache_louis();
++	}
++#endif
+ }
+ 
+ extern struct sleep_save_sp sleep_save_sp;
+diff --git a/arch/arm/mach-qcom/platsmp.c b/arch/arm/mach-qcom/platsmp.c
+index 5db4ce89b..53352d3e1 100644
+--- a/arch/arm/mach-qcom/platsmp.c
++++ b/arch/arm/mach-qcom/platsmp.c
+@@ -44,6 +44,7 @@
+ #define APCS_SAW2_2_VCTL	0x1c
+ 
+ extern void secondary_startup_arm(void);
++extern void cpu_resume_arm(void);
+ extern void qcom_warm_boot_entry(void);
+ extern u32 qcom_warm_boot_vector[];
+ 
+@@ -69,10 +70,12 @@ static DEFINE_PER_CPU(atomic_t, qcom_cpu_parked);
+ extern bool qcom_rpm_suspending;
+ extern int qcom_rpm_spm_sleep_cpu(int cpu);
+ extern int qcom_rpm_spm_pc_cpu(int cpu);
++extern int qcom_rpm_spm_stby_cpu(int cpu);
+ extern bool qcom_rpm_cpu_collapsed(int cpu);
+ extern u32 qcom_rpm_cpu_sleep_status(int cpu);
+ extern void qcom_deep_trace_note(u32 code, u32 value);
+ extern void qcom_rpm_clear_apcs_wdt(void);
++extern void qcom_rpm_enable_wakeup_sgi(void);
+ 
+ #ifdef CONFIG_HOTPLUG_CPU
+ static int qcom_cpu_kill(unsigned int cpu)
+@@ -145,17 +148,14 @@ static void qcom_cpu_die(unsigned int cpu)
+ 			if (!iter)
+ 				qcom_deep_trace_note(0x170 + cpu, 0);
+ 			/*
+-			 * Park in WFI with the SPM in plain PC mode: the SPM
+-			 * collapses the core on WFI and the warm-boot vector
+-			 * (secondary_startup_arm) restarts it on wake.  No SCM
+-			 * terminate-PC from secondaries — downstream
+-			 * serializes collapses through TZ and only the boot
+-			 * CPU terminates PC (with L2) in the last-core path;
+-			 * repeated SCM calls from dying secondaries wedged it
+-			 * (cpu1 never finished dying).  A wake IRQ that
+-			 * returns before collapse simply re-enters the loop.
++			 * __cpu_disable() -> ipi_teardown() disabled all SGIs
++			 * (including IPI_WAKEUP = SGI 0) in this CPU's banked
++			 * GICD_ICENABLER0.  Re-enable SGI 0 so the resume
++			 * arch_send_wakeup_ipi_mask() can wake this core out
++			 * of SPM power collapse.
+ 			 */
+-			wfi();
++			qcom_rpm_enable_wakeup_sgi();
++			qcom_scm_cpu_power_down(QCOM_SCM_CPU_PWR_DOWN_L2_ON);
+ 			iter++;
+ 			if (iter == 1)
+ 				qcom_deep_trace_note(0x120 + cpu, 0);
+@@ -536,8 +536,21 @@ static const struct smp_operations smp_msm8660_ops __initconst = {
+ };
+ CPU_METHOD_OF_DECLARE(qcom_smp, "qcom,gcc-msm8660", &smp_msm8660_ops);
+ 
++static void qcom_secondary_init(unsigned int cpu)
++{
++	/*
++	 * Restore this core's warm-boot vector to cpu_resume_arm and its SPM
++	 * to standby BEFORE it can enter cpuidle: qcom_cpu_die() pointed the
++	 * vector at secondary_startup_arm for the suspend offline/online, and
++	 * __cpu_up() zeroes secondary_data right after we signal online.
++	 */
++	qcom_set_warm_boot_vector(cpu, cpu_resume_arm);
++	qcom_rpm_spm_stby_cpu(cpu);
++}
++
+ static const struct smp_operations qcom_smp_cortex_a7_ops __initconst = {
+ 	.smp_prepare_cpus	= qcom_smp_prepare_cpus,
++	.smp_secondary_init	= qcom_secondary_init,
+ 	.smp_boot_secondary	= cortex_a7_boot_secondary,
+ #ifdef CONFIG_HOTPLUG_CPU
+ 	.cpu_die		= qcom_cpu_die,
+diff --git a/arch/arm/mach-qcom/warm-boot.S b/arch/arm/mach-qcom/warm-boot.S
+index 53b679d01..acbee7fc8 100644
+--- a/arch/arm/mach-qcom/warm-boot.S
++++ b/arch/arm/mach-qcom/warm-boot.S
+@@ -21,6 +21,29 @@
+ ENTRY(qcom_warm_boot_entry)
+ 	mrc	p15, 0, r0, c0, c0, 5		@ MPIDR
+ 	and	r0, r0, #15			@ CPU id
++	@
++	@ Deep-suspend wake trace (code 0x0E).  The core restarted here after
++	@ an SPM power collapse.  Append it to the per-CPU ramoops trace so a
++	@ post-collapse fault, a silent no-wake, and a clean resume can be told
++	@ apart.  MMU is off, so 0x9d061000 is a plain physical address; the
++	@ L1 cache is cold after a power-collapse reset, so the stores land in
++	@ DRAM.  r1-r3 are scratch here and reloaded below; r0 (cpu id) is kept.
++	ldr	r1, =0x9d061000
++	ldr	r2, [r1, #0xff4]		@ armed only across deep cpu_suspend
++	cmp	r2, #1
++	bne	1f
++	add	r1, r1, r0, lsl #10		@ per-CPU area (cpu * 0x400)
++	ldr	r2, [r1, #0x3fc]		@ entry counter (byte offset)
++	cmp	r2, #0x3f0
++	bcs	1f
++	mov	r3, #0x0000000e
++	str	r3, [r1, r2]		@ code = 0x0E
++	add	r2, r2, #4
++	mov	r3, #0x00000000
++	str	r3, [r1, r2]		@ value = 0
++	add	r2, r2, #4
++	str	r2, [r1, #0x3fc]		@ advance the counter (code+value = 8)
++1:	dsb sy
+ 	ldr	r1, =qcom_warm_boot_vector
+ 	ldr	r2, =qcom_warm_boot_entry
+ 	adr	r3, qcom_warm_boot_entry
+diff --git a/arch/arm/mm/proc-v7.S b/arch/arm/mm/proc-v7.S
+index 2cd933342..873b75d97 100644
+--- a/arch/arm/mm/proc-v7.S
++++ b/arch/arm/mm/proc-v7.S
+@@ -19,6 +19,9 @@
+ 
+ #include "proc-macros.S"
+ 
++/* Deep-suspend wake-probe trace (see arch/arm/kernel/sleep.S). */
++#define MSM8909_WAKE_TRACE
++
+ #ifdef CONFIG_ARM_LPAE
+ #include "proc-v7-3level.S"
+ #else
+@@ -158,10 +161,54 @@ SYM_TYPED_FUNC_START(cpu_v7_do_resume)
+ 	mov	ip, #0
+ 	mcr	p15, 0, ip, c7, c5, 0	@ invalidate I cache
+ 	mcr	p15, 0, ip, c13, c0, 1	@ set reserved context ID
++#ifdef MSM8909_WAKE_TRACE
++	@ Deep-suspend wake trace (0x10): the core reached cpu_v7_do_resume
++	@ (MMU still off, 0x9d061000 physical).  r0 (context ptr) and r1 (pgd)
++	@ are preserved; r2/r3/ip are scratch and unused below.
++	ldr	r3, =0x9d061000
++	ldr	ip, [r3, #0xff4]
++	cmp	ip, #1
++	bne	9f
++	mrc	p15, 0, r2, c0, c0, 5	@ MPIDR
++	and	r2, r2, #15		@ cpu id
++	add	r3, r3, r2, lsl #10	@ per-CPU area
++	ldr	ip, [r3, #0x3fc]		@ entry counter
++	cmp	ip, #0x3f0
++	bcs	9f
++	mov	r2, #0x00000010
++	str	r2, [r3, ip]		@ code = 0x10
++	add	ip, ip, #4
++	str	r0, [r3, ip]		@ value = save block phys ptr
++	add	ip, ip, #4
++	str	ip, [r3, #0x3fc]		@ advance the counter (code+value = 8)
++9:	dsb	sy
++#endif
+ 	ldmia	r0!, {r4 - r5}
+ 	mcr	p15, 0, r4, c13, c0, 0	@ FCSE/PID
+ 	mcr	p15, 0, r5, c13, c0, 3	@ User r/o thread ID
+ 	ldmia	r0, {r5 - r11}
++#ifdef MSM8909_WAKE_TRACE
++	@ Deep-suspend wake trace (0x12): the suspended register bank has been
++	@ restored from the save block (r4-r11 live).  Value = restored SCTLR (r8).
++	ldr	r3, =0x9d061000
++	ldr	ip, [r3, #0xff4]
++	cmp	ip, #1
++	bne	7f
++	mrc	p15, 0, r2, c0, c0, 5	@ MPIDR
++	and	r2, r2, #15		@ cpu id
++	add	r3, r3, r2, lsl #10	@ per-CPU area
++	ldr	ip, [r3, #0x3fc]		@ entry counter
++	cmp	ip, #0x3f0
++	bcs	7f
++	mov	r2, #0x00000012
++	str	r2, [r3, ip]		@ code = 0x12
++	add	ip, ip, #4
++	str	r8, [r3, ip]		@ value = restored SCTLR
++	add	ip, ip, #4
++	str	ip, [r3, #0x3fc]		@ advance the counter (code+value = 8)
++7:	mov	ip, #0
++	dsb	sy
++#endif
+ #ifdef CONFIG_MMU
+ 	mcr	p15, 0, ip, c8, c7, 0	@ invalidate TLBs
+ 	mcr	p15, 0, r6, c3, c0, 0	@ Domain ID
+@@ -186,6 +233,43 @@ SYM_TYPED_FUNC_START(cpu_v7_do_resume)
+ 	mcr	p15, 0, r10, c1, c0, 2	@ Co-processor access control
+ 	isb
+ 	dsb
++#ifdef MSM8909_WAKE_TRACE
++	@ Deep-suspend wake trace (0x15=TTBR0, 0x16=actual ACTLR, 0x17=saved ACTLR,
++	@ 0x11=TTBR1) right before branching to cpu_resume_mmu.
++	ldr	r3, =0x9d061000
++	ldr	ip, [r3, #0xff4]
++	cmp	ip, #1
++	bne	8f
++	mrc	p15, 0, r2, c0, c0, 5	@ MPIDR
++	and	r2, r2, #15		@ cpu id
++	add	r3, r3, r2, lsl #10	@ per-CPU area
++	ldr	ip, [r3, #0x3fc]		@ entry counter
++	cmp	ip, #0x3d0
++	bcs	8f
++	mov	r2, #0x00000015
++	str	r2, [r3, ip]		@ code = 0x15
++	add	ip, ip, #4
++	str	r1, [r3, ip]		@ value = TTBR0 (idmap_pgd | flags)
++	add	ip, ip, #4
++	mov	r2, #0x00000016
++	str	r2, [r3, ip]		@ code = 0x16
++	add	ip, ip, #4
++	mrc	p15, 0, r4, c1, c0, 1	@ read actual ACTLR after mcrne
++	str	r4, [r3, ip]		@ value = actual ACTLR
++	add	ip, ip, #4
++	mov	r2, #0x00000017
++	str	r2, [r3, ip]		@ code = 0x17
++	add	ip, ip, #4
++	str	r9, [r3, ip]		@ value = saved ACTLR
++	add	ip, ip, #4
++	mov	r2, #0x00000011
++	str	r2, [r3, ip]		@ code = 0x11
++	add	ip, ip, #4
++	str	r7, [r3, ip]		@ value = TTBR1
++	add	ip, ip, #4
++	str	ip, [r3, #0x3fc]		@ advance the counter (4 entries = 32B)
++8:	dsb	sy
++#endif
+ 	mov	r0, r8			@ control register
+ 	b	cpu_resume_mmu
+ SYM_FUNC_END(cpu_v7_do_resume)
+diff --git a/drivers/soc/qcom/smd-rpm.c b/drivers/soc/qcom/smd-rpm.c
+index 393f3b1b3..c1b6b9dbe 100644
+--- a/drivers/soc/qcom/smd-rpm.c
++++ b/drivers/soc/qcom/smd-rpm.c
+@@ -226,11 +226,14 @@ static void __iomem *qcom_rpm_l2_spm;
+ static void __iomem *qcom_rpm_slp_sts;
+ static void __iomem *qcom_rpm_apcs_wdt;
+ 
+-/* deep-sleep milestone trace in the ramoops console zone
+- * (phys 0x9d061000), survives warm reset, read back from the second
+- * stage after a hang. Entries are (code, value) u32 pairs; byte offset
+- * counter at +0xffc, magic "DEEP" at +0xff8. */
+-static void __iomem *qcom_deep_trace;
++/* deep-sleep milestone trace in the ramoops zone (phys 0x9d061000),
++ * survives warm reset, read back after a hang.  Mapped MEMREMAP_WC
++ * (Normal Non-Cacheable) so C, post-MMU asm, and MMU-off asm all see
++ * DRAM directly without cache coherency hazards.  Entries are
++ * (code, value) u32 pairs; per-CPU byte offset counter at +0x3fc,
++ * wake-trace arm flag at +0xff4 (1 only across deep cpu_suspend so
++ * cpuidle does not pollute the buffer), magic "DEEP" at +0xff8. */
++void __iomem *qcom_deep_trace;
+ 
+ void qcom_deep_trace_note(u32 code, u32 value)
+ {
+@@ -253,16 +256,6 @@ void qcom_deep_trace_note(u32 code, u32 value)
+ 	wmb();
+ 	__raw_writel(idx + 8, base + 0x3fc);
+ 	wmb();
+-	/* Force the lines to DRAM: cores collapse right after tracing,
+-	 * and a warm reset discards dirty cache contents.  L1 first,
+-	 * then the outer cache. */
+-	__cpuc_flush_dcache_area((void *)(base + idx), 8);
+-	__cpuc_flush_dcache_area((void *)(base + 0x3fc), 4);
+-	wmb();
+-	outer_clean_range((unsigned long)(base + idx),
+-			  (unsigned long)(base + idx + 8));
+-	outer_clean_range((unsigned long)(base + 0x3fc),
+-			  (unsigned long)(base + 0x400));
+ }
+ EXPORT_SYMBOL_GPL(qcom_deep_trace_note);
+ /* RPM ULog capture into the trace zone (offsets +0x1000..+0x2fff data,
+@@ -457,15 +450,13 @@ static void qcom_rpm_sleep_setup(struct device *dev)
+ 	 * (faulting) attempt can still be read back.  Each new attempt
+ 	 * clears it in ->prepare instead.
+ 	 */
+-	qcom_deep_trace = memremap(0x9d061000, 0x4000, MEMREMAP_WB);
++	qcom_deep_trace = memremap(0x9d061000, 0x4000, MEMREMAP_WC);
++	__cpuc_flush_dcache_area(&qcom_deep_trace, sizeof(qcom_deep_trace));
+ 	if (qcom_deep_trace) {
++		__raw_writel(0, qcom_deep_trace + 0xff4);          /* wake trace disarmed */
+ 		__raw_writel(0x44454550, qcom_deep_trace + 0xff8); /* "DEEP" */
+ 		__raw_writel(0x4c504d52, qcom_deep_trace + RPM_LOG_HDR_OFF);
+ 		wmb();
+-		outer_clean_range((unsigned long)(qcom_deep_trace + 0xff8),
+-				  (unsigned long)(qcom_deep_trace + 0x1000));
+-		outer_clean_range((unsigned long)(qcom_deep_trace + RPM_LOG_HDR_OFF),
+-				  (unsigned long)(qcom_deep_trace + RPM_LOG_HDR_OFF + 16));
+ 	}
+ 
+ 	/* RPM ULog capture buffer mapping + thread. */
+@@ -503,6 +494,15 @@ static void qcom_rpm_sleep_setup(struct device *dev)
+ 		 qcom_rpm_smd_irq, qcom_rpm_gicd);
+ }
+ 
++void qcom_rpm_enable_wakeup_sgi(void)
++{
++	if (qcom_rpm_gicd) {
++		writel_relaxed(BIT(0), qcom_rpm_gicd + 0x100);
++		wmb();
++	}
++}
++EXPORT_SYMBOL_GPL(qcom_rpm_enable_wakeup_sgi);
++
+ static void qcom_rpm_clear_pending(void)
+ {
+ 	u32 pend;
+@@ -613,6 +613,22 @@ EXPORT_SYMBOL_GPL(qcom_rpm_spm_sleep_cpu);
+  * secondary's SCM call then kept returning on the resulting wake IRQ,
+  * and the last secondary never finished dying).
+  */
++int qcom_rpm_spm_stby_cpu(int cpu)
++{
++	struct spm_driver_data *drv;
++
++	if (cpu < 0 || cpu >= NR_CPUS)
++		return -EINVAL;
++
++	drv = qcom_rpm_spm_cpu[cpu];
++	if (!drv)
++		return -ENODEV;
++
++	spm_set_low_power_mode(drv, PM_SLEEP_MODE_STBY);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(qcom_rpm_spm_stby_cpu);
++
+ int qcom_rpm_spm_pc_cpu(int cpu)
+ {
+ 	struct spm_driver_data *drv;
+@@ -988,16 +1004,11 @@ static void qcom_rpm_release_xo(struct qcom_smd_rpm *rpm)
+ static int qcom_rpm_suspend_finish(unsigned long arg)
+ {
+ 	/*
+-	 * WFI-only finisher (no SCM terminate-PC): the SPM is already in
+-	 * RPM-assisted PC mode, so WFI runs its sequence — core rail
+-	 * collapses and the RPM is signalled via SLP_CMD.  The SCM
+-	 * terminate-PC path wedged in TZ on this SoC (APCS bite ~10 s
+-	 * after every collapse attempt); wake is via the warm-boot
+-	 * vector (cpu_resume_arm) when the SPM powers the core back up.
+-	 * A pending IRQ at WFI entry simply loops here.
++	 * Call TZ terminate-PC with L2_ON (matching working cpuidle-qcom-spm)
++	 * so TZ saves secure context and warm-boots CPU0 cleanly.
+ 	 */
+-	for (;;)
+-		wfi();
++	qcom_scm_cpu_power_down(QCOM_SCM_CPU_PWR_DOWN_L2_ON);
++	qcom_deep_trace_note(0x18, 0);
+ 	return -1;
+ }
+ 
+@@ -1012,27 +1023,15 @@ static int qcom_rpm_suspend_enter(suspend_state_t state)
+ 	if (qcom_rpm_apcs_wdt)
+ 		writel_relaxed(0, qcom_rpm_apcs_wdt + 0x08);
+ 
+-	qcom_rpm_l2_spm_sleep();
+-	qcom_deep_trace_note(0x06, qcom_rpm_l2_spm ? 1 : 0);
++	/* Keep L2 SPM PC disabled for now (plain SPC + L2_ON checkpoint). */
++	qcom_deep_trace_note(0x06, 0);
+ 	if (qcom_rpm_spm)
+-		spm_set_system_sleep(qcom_rpm_spm);
++		spm_set_low_power_mode(qcom_rpm_spm, PM_SLEEP_MODE_SPC);
+ 	qcom_deep_trace_note(0x09, 0);
+ 
+-	/*
+-	 * Refresh the clock/regulator sleep votes (spin-paced trysend).
+-	 * Bus-bandwidth votes are not sent (see flush_sleep_set note).
+-	 */
+ 	if (qcom_rpm_suspend_rpm) {
+ 		qcom_rpm_flush_sleep_set(qcom_rpm_suspend_rpm);
+ 
+-		/*
+-		 * Mask the RPM ack edge and drop edges latched during the
+-		 * flush BEFORE the XO-off vote below starts the RPM
+-		 * transition.  These touch the GIC distributor; doing them
+-		 * after the vMPM handoff - when the RPM is already dropping
+-		 * rails/clocks - hangs the bus before cpu_suspend is ever
+-		 * reached (the trace stops right at the vMPM handoff).
+-		 */
+ 		if (qcom_rpm_smd_irq > 0)
+ 			disable_irq_nosync(qcom_rpm_smd_irq);
+ 		if (qcom_rpm_smd_irq > 0)
+@@ -1045,30 +1044,37 @@ static int qcom_rpm_suspend_enter(suspend_state_t state)
+ 		qcom_rpm_release_xo(qcom_rpm_suspend_rpm);
+ 	}
+ 
+-	/*
+-	 * Hand the vMPM to the RPM LAST, once the complete sleep set is on
+-	 * the wire.  Downstream cluster_configure() flushes the RPM sleep
+-	 * set (msm_rpm_enter_sleep) before msm_mpm_enter_sleep programs the
+-	 * vMPM and does the APCS IPC handoff; handing the vMPM first lets
+-	 * the RPM commit a transition while votes are still in flight and
+-	 * drop rails under a still-running AP.
+-	 */
+ 	qcom_rpm_mpm_v2_sleep();
+ 	qcom_deep_trace_note(0x08, qcom_rpm_mpm_v2 ? 1 : 0);
+ 
+-	qcom_deep_trace_note(0x0a, 0);
++	qcom_deep_trace_note(0x0a, (u32)__arch_counter_get_cntpct());
++	if (qcom_deep_trace) {
++		__raw_writel(1, qcom_deep_trace + 0xff4);
++		wmb();
++	}
++
++	{
++		int sret = cpu_suspend(0, qcom_rpm_suspend_finish);
+ 
+-	cpu_suspend(0, qcom_rpm_suspend_finish);
+-	qcom_deep_trace_note(0x0b, 0);
++		if (qcom_deep_trace) {
++			__raw_writel(0, qcom_deep_trace + 0xff4);
++			wmb();
++		}
++		qcom_deep_trace_note(0x0b, (u32)sret);
++		qcom_deep_trace_note(0x19, (u32)__arch_counter_get_cntpct());
++	}
+ 	if (qcom_rpm_apcs_wdt)
+ 		writel_relaxed(0, qcom_rpm_apcs_wdt + 0x08);
+ 	if (qcom_rpm_spm)
+ 		spm_set_low_power_mode(qcom_rpm_spm, PM_SLEEP_MODE_STBY);
+ 	if (qcom_rpm_smd_irq > 0)
+ 		enable_irq(qcom_rpm_smd_irq);
+-#ifdef CONFIG_ARM
+-	qcom_smp_reset_cold_boot();
+-#endif
++	/*
++	 * Do NOT call qcom_smp_reset_cold_boot() here: secondaries parked in
++	 * SPM PC wake via IPI -> qcom_warm_boot_entry -> secondary_startup_arm
++	 * (calling cortex_a7_release_secondary() on SPM-collapsed cores failed
++	 * to bring CPU1-3 online in #524/#525).
++	 */
+ 	pr_info("qcom_smd_rpm: woke from RPM deep sleep\n");
+ 	qcom_deep_trace_note(0x0c, 0);
+ 
+@@ -1084,14 +1090,27 @@ static int qcom_rpm_suspend_prepare(void)
+ 	 * here to give every attempt a clean trace.
+ 	 */
+ 	if (qcom_deep_trace) {
+-		int i;
++		int i, j;
+ 
+-		for (i = 0; i < 4; i++)
++		pr_info("qcom_smd_rpm: prepare: trace counters %x %x %x %x\n",
++			__raw_readl(qcom_deep_trace + 0x3fc),
++			__raw_readl(qcom_deep_trace + 0x7fc),
++			__raw_readl(qcom_deep_trace + 0xbfc),
++			__raw_readl(qcom_deep_trace + 0xffc));
++		/*
++		 * Zero the per-CPU trace areas (data + counters), preserving
++		 * the arm flag (+0xff4) and "DEEP" magic (+0xff8).
++		 */
++		for (i = 0; i < 4; i++) {
++			for (j = 0; j < 0x3f4; j += 4)
++				__raw_writel(0, qcom_deep_trace + i * 0x400 + j);
+ 			__raw_writel(0, qcom_deep_trace + i * 0x400 + 0x3fc);
++		}
++		__raw_writel(0, qcom_deep_trace + 0xff4);
++		__raw_writel(0x44454550, qcom_deep_trace + 0xff8);
+ 		wmb();
+-		for (i = 0; i < 4; i++)
+-			outer_clean_range((unsigned long)(qcom_deep_trace + i * 0x400 + 0x3fc),
+-					  (unsigned long)(qcom_deep_trace + i * 0x400 + 0x400));
++	} else {
++		pr_info("qcom_smd_rpm: prepare: qcom_deep_trace is NULL\n");
+ 	}
+ 
+ 	/*
+@@ -1161,8 +1180,17 @@ static int qcom_rpm_suspend_prepare_late(void)
+ 
+ static void qcom_rpm_suspend_finish_ops(void)
+ {
++	int i;
++
+ 	qcom_rpm_suspending = false;
+ 	qcom_rpm_capture_on = false;
++	/* Restore cpuidle warm-boot vector for all CPUs now that secondaries are back. */
++	for (i = 0; i < nr_cpu_ids; i++) {
++		qcom_set_warm_boot_vector(i, cpu_resume_arm);
++		if (qcom_rpm_spm_cpu[i] && cpu_online(i))
++			spm_set_low_power_mode(qcom_rpm_spm_cpu[i],
++					       PM_SLEEP_MODE_STBY);
++	}
+ }
+ 
+ static const struct platform_suspend_ops qcom_rpm_suspend_ops = {
+-- 
+2.53.0
+
+
+From 9b3d92dde4f1568e06ddc904514b0b93782eba27 Mon Sep 17 00:00:00 2001
+From: gki_world <gkiw@example.com>
+Date: Thu, 17 Dec 2026 12:06:46 +0100
+Subject: [PATCH 3/3] msm8909: enable L2 SPM PC (0x1af) + TZ L2_OFF + full
+ 83-req flush
+
+- Program L2 SPM (0xb012000) with PC start index 26 and static ctl 0xf
+  (no 0x30000 PC_MODE/SLP_CMD, which triggered a t=36s cold reset).
+- Call qcom_scm_cpu_power_down(QCOM_SCM_CPU_PWR_DOWN_L2_OFF) in
+  qcom_rpm_suspend_finish().
+- Include BUS_MASTER / BUS_SLAVE sleep votes in qcom_rpm_flush_sleep_set()
+  (83/83 acked, 0 failed).
+
+Verified on AC50FHE (#533): APSS Shutdown count=1, XO shutdown count=1
+(7.11s XO shutdown), all 4 CPUs online (0-3), clean RTC wake to adb.
+---
+ drivers/soc/qcom/smd-rpm.c | 25 ++++++++++++-------------
+ 1 file changed, 12 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/soc/qcom/smd-rpm.c b/drivers/soc/qcom/smd-rpm.c
+index c1b6b9dbe..5002c57c7 100644
+--- a/drivers/soc/qcom/smd-rpm.c
++++ b/drivers/soc/qcom/smd-rpm.c
+@@ -389,10 +389,12 @@ static void qcom_rpm_l2_spm_sleep(void)
+ 	writel(0x14, base + 0x08);		/* SPM_CFG */
+ 	writel(0x3c102800, base + 0x34);	/* SPM_DLY */
+ 	wmb();
+-	writel(0x30000 | (QCOM_RPM_L2_PC_START << 4) | 0xf, base + 0x30);
++	/* TEST #532: L2 SPM PC without 0x30000 (PC_MODE/SLP_CMD), SPM_EN=1. */
++	writel((QCOM_RPM_L2_PC_START << 4) | 0xf, base + 0x30);
+ 	wmb();
+ 
+-	pr_info("qcom_smd_rpm: L2 SPM in PC (idx %d)\n", QCOM_RPM_L2_PC_START);
++	pr_info("qcom_smd_rpm: L2 SPM in PC (idx %d, ctl=%#x)\n",
++		QCOM_RPM_L2_PC_START, readl(base + 0x30));
+ }
+ 
+ static void qcom_rpm_sleep_setup(struct device *dev)
+@@ -900,13 +902,10 @@ static void qcom_rpm_flush_sleep_set(struct qcom_smd_rpm *rpm)
+ 		int err;
+ 
+ 		/*
+-		 * Bus bandwidth votes are excluded (see the note above
+-		 * flush_sleep_set): re-sending them at suspend time
+-		 * resets the SoC part-way through the flush.
++		 * TEST #533: include BUS_MASTER / BUS_SLAVE sleep votes now
++		 * that CPU0 SPC + L2 SPM (0x1af) + L2_OFF are working, to see
++		 * if they unblock RPM vlow/vmin.
+ 		 */
+-		if (r->type == QCOM_SMD_RPM_BUS_MASTER ||
+-		    r->type == QCOM_SMD_RPM_BUS_SLAVE)
+-			continue;
+ 
+ 		err = __qcom_rpm_try_send(rpm, QCOM_SMD_RPM_SLEEP_STATE,
+ 					  r->type, r->id, r->data, r->len,
+@@ -1004,10 +1003,10 @@ static void qcom_rpm_release_xo(struct qcom_smd_rpm *rpm)
+ static int qcom_rpm_suspend_finish(unsigned long arg)
+ {
+ 	/*
+-	 * Call TZ terminate-PC with L2_ON (matching working cpuidle-qcom-spm)
+-	 * so TZ saves secure context and warm-boots CPU0 cleanly.
++	 * TEST #531: call TZ terminate-PC with L2_OFF (L2 SPM untouched) to
++	 * isolate L2_OFF vs L2 SPM programming.
+ 	 */
+-	qcom_scm_cpu_power_down(QCOM_SCM_CPU_PWR_DOWN_L2_ON);
++	qcom_scm_cpu_power_down(QCOM_SCM_CPU_PWR_DOWN_L2_OFF);
+ 	qcom_deep_trace_note(0x18, 0);
+ 	return -1;
+ }
+@@ -1023,8 +1022,8 @@ static int qcom_rpm_suspend_enter(suspend_state_t state)
+ 	if (qcom_rpm_apcs_wdt)
+ 		writel_relaxed(0, qcom_rpm_apcs_wdt + 0x08);
+ 
+-	/* Keep L2 SPM PC disabled for now (plain SPC + L2_ON checkpoint). */
+-	qcom_deep_trace_note(0x06, 0);
++	qcom_rpm_l2_spm_sleep();
++	qcom_deep_trace_note(0x06, qcom_rpm_l2_spm ? 1 : 0);
+ 	if (qcom_rpm_spm)
+ 		spm_set_low_power_mode(qcom_rpm_spm, PM_SLEEP_MODE_SPC);
+ 	qcom_deep_trace_note(0x09, 0);
+-- 
+2.53.0
+

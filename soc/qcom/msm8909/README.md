@@ -1333,7 +1333,7 @@ suspend_stats/success = 1
 gkiw: APCS watchdog disarmed   # and EN=0 after the resume
 ```
 
-### Deep suspend (work in progress, wake-after-collapse broken)
+### Deep suspend (APSS + XO shutdown + 4-CPU RTC wake working; Vmin verified with MPSS off)
 
 There is still no PSCI `SYSTEM_SUSPEND` (adding a `psci` node reads
 `PSCIv65535.65518` and oopses in SCM/IOMMU), so `deep` is implemented
@@ -1452,6 +1452,33 @@ Follow-up experiments (2026-12-13, all on hardware):
   downstream LPM ordering wholesale (cluster sync + TZ handoff
   lock + `msm_rpm_enter_sleep` semantics in
   `drivers/cpuidle/lpm-levels.c`, reference in `/home/phh/caf/`).
+
+  **Resolved (2026-12-17, `0031-msm8909-deep-suspend-wake-and-vmin.patch`)**:
+  post-collapse wake tracing (`MEMREMAP_WC` at `0x9d061000`, armed only across
+  deep `cpu_suspend`) pinpointed the wake failure to an infinite `0x0F -> 0x10
+  -> 0x12 -> 0x11 -> 0x0F` reset loop right at MMU enable (`cpu_resume_mmu`),
+  triggered by `BIT(16)|BIT(17)` (`PC_MODE | SLP_CMD` = `0x30000`) on the
+  SAW2 v3.0 SPMs (`0xb089000` CPU0 and `0xb012000` L2):
+
+  * **CPU0 & L2 SPM fix**: use plain `PM_SLEEP_MODE_SPC` (`0x0005f`) on CPU0
+    and L2 SPM PC (`idx=26`, `ctl=0x1af` without `0x30000`), with
+    `qcom_scm_cpu_power_down(QCOM_SCM_CPU_PWR_DOWN_L2_OFF)` in the finisher.
+    Also drain `qcom_smd_rpmsg_drain_rx()` during the flush and include all 83
+    cached sleep requests (including the 54 `BUS_MASTER`/`BUS_SLAVE` votes,
+    which are safe once `0x30000` is removed).
+  * **4-CPU resume**: park secondaries in `qcom_cpu_die()` via
+    `qcom_scm_cpu_power_down(QCOM_SCM_CPU_PWR_DOWN_L2_ON)` after re-enabling
+    SGI 0 (`IPI_WAKEUP`) in `GICD_ISENABLER0`, and restore `cpu_resume_arm` +
+    `PM_SLEEP_MODE_STBY` in `qcom_secondary_init()`.
+  * **VMAP_STACK**: clean the task stack down to DRAM in
+    `__cpu_suspend_save()`.
+  * **Hardware verification**: with MPSS running, deep suspend + RTC wake
+    completes cleanly (`online: 0-3`, `APSS Shutdown count: 1`, `XO shutdown
+    count: 1`, `7.11 s` XO shutdown).  With `remoteproc@4080000` (MPSS)
+    disabled in DT, the SoC enters full system **Vmin** (`vmin Count: 1`,
+    `4.707 s`) and wakes cleanly back to `adb`.  Remaining item for Vmin
+    with modem up: `MPSS` itself currently stays at `Active cores bitmask:
+    0x1, Shutdown count: 0` (does not idle on its own).
 
 ### Power measurement
 
