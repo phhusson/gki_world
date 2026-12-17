@@ -604,21 +604,32 @@ Verified live on SM-G970F: all 8 cores physically power down in C2
 `max170xx_battery`, and full offline/online hotplug cycling across all 7
 secondary cores (`cpu7`–`cpu1`) with zero lockups or dmesg errors.
 
-### Bus & memory devfreq (`MIF` / `INT`)
+### Bus & memory devfreq (`MIF` / `INT`) & CORE PPC bandwidth monitor
 
 `exynos9820-bus-devfreq.patch` (`CONFIG_ARM_EXYNOS_BUS_DEVFREQ=y`,
-`CONFIG_DEVFREQ_GOV_PASSIVE=y`) wires up LPDDR4X memory interface (`bus-mif`,
-`EXYNOS9820_CLK_ACPM_DVFS_MIF`) and internal bus fabric (`bus-int`,
-`EXYNOS9820_CLK_ACPM_DVFS_INT`) scaling via ACPM DVFS:
+`CONFIG_DEVFREQ_GOV_PASSIVE=y`, `CONFIG_DEVFREQ_EVENT_EXYNOS9820_PPC=y`) wires
+up LPDDR4X memory interface (`bus-mif`, `EXYNOS9820_CLK_ACPM_DVFS_MIF`),
+internal bus fabric (`bus-int`, `EXYNOS9820_CLK_ACPM_DVFS_INT`), and the 10
+CORE PPC hardware memory-port monitors:
 
-- `drivers/devfreq/exynos-bus.c`: when neither `devfreq` phandle nor
-  `devfreq-events` PPMU is present (firmware-managed ACPM buses with no
-  separate regulator), register `DEVFREQ_GOV_PASSIVE` with
-  `CPUFREQ_PARENT_DEV` so the bus automatically tracks all three CPU clusters'
-  cpufreq policies while also exposing `min_freq`/`max_freq` QoS controls.
-- `arch/arm64/boot/dts/exynos/exynos9820.dtsi`: add `bus_mif_opp_table` (9
-  levels, `421`–`2093 MHz`), `bus_int_opp_table` (5 levels, `100`–`534 MHz`),
-  `bus-mif`, and `bus-int` nodes.
+- `drivers/devfreq/event/exynos9820-ppc.c`: drives the 10 CORE PPC blocks
+  (`0x1a100000`–`0x1a1d0000`, `ver 0x10000`) covering `cpucl2_0/1` (Big M4),
+  `cpucl0_0/1` (Little+Mid DSU), `g3d_0`–`3` (Mali-G76), and `irps_0/1`
+  (SCI/IRPS DMA fabric: display, camera ISP, MFC, UFS, USB, PCIe).  Exposes a
+  live per-component sysfs monitor under
+  `/sys/devices/platform/soc@0/1a100000.ppc/`:
+  - `summary` (formatted table with window ms, CORE bus clock MHz, and per-group
+    utilization %, `pmcnt`, `ccnt`, and per-port percentages)
+  - `ports` (machine-readable `<name> <pmcnt> <ccnt> <permille>` for all 10 ports)
+  - `cpucl0`, `cpucl2`, `g3d`, `irps`, `max` (tenths of a percent, `0`–`1000`)
+  - `sample_ms` (rw, 10–1000 ms for on-demand reads when devfreq is not polling)
+- `drivers/devfreq/exynos-bus.c`: makes `vdd-supply` optional for ACPM-managed
+  buses and adds `CPUFREQ_PARENT_DEV` passive support for buses without
+  `devfreq-events`.
+- `arch/arm64/boot/dts/exynos/exynos9820.dtsi`: adds `ppc_mif` (`ppc@1a100000`),
+  `bus_mif_opp_table` (`421`–`2093 MHz`), `bus_int_opp_table` (`100`–`534 MHz`),
+  `bus-mif` (`simple_ondemand` driven by `ppc_mif`, `exynos,saturation-ratio =
+  <195>`), and `bus-int` (`passive` tracking cpufreq).
 
 Verified live on SM-G970F:
 
@@ -628,9 +639,11 @@ Verified live on SM-G970F:
   1014 MHz -> `7,423 MB/s` at 2093 MHz).
 - `bus-int` sweeps all 5 OPPs (`100`–`534 MHz`) with live S2MPS19 `BUCK5M`
   (`VDD_INT`) scaling `581.25`–`743.75 mV`.
-- Passive governor drops idle `bus-mif`/`bus-int` to `421`/`100 MHz` (~90%
-  idle residency) and ramps to `2093`/`534 MHz` under CPU load, cutting idle
-  system power draw by **~81 mA (~325 mW)** on `max170xx_battery`.
+- `ppc_mif` + `simple_ondemand` keeps `bus-mif` at `421`–`546 MHz` (`537.5`–
+  `543.75 mV`) at idle and during L1-only CPU compute (`cpucl2 = 1.9%`),
+  immediately ramps to `2093 MHz` (`756.25 mV`) under real DRAM load (`cpucl0`
+  / `cpucl2` > 78%), and cuts idle system draw by **~81 mA (~325 mW)** on
+  `max170xx_battery`.
 
 ## Panel/DSI (S6E3FA7, bring-up in progress)
 
