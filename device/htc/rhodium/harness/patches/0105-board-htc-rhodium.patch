@@ -1,0 +1,576 @@
+diff --git a/arch/arm/dts/msm7200a-htc-rhodium.dts b/arch/arm/dts/msm7200a-htc-rhodium.dts
+new file mode 100644
+index 0000000000..f1a2b3c4d5
+--- /dev/null
++++ b/arch/arm/dts/msm7200a-htc-rhodium.dts
+@@ -0,0 +1,83 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * U-Boot dev second stage for the HTC Touch Pro2 (Rhodium, MSM7200A).
++ *
++ * Chainloaded from Windows Mobile via HaRET at 0x10008000.
++ * Minimal tree: legacy UART, ChipIdea HSUSB controller, and reserved
++ * memory windows shared with the next kernel.
++ */
++
++/dts-v1/;
++
++/ {
++	model = "HTC Touch Pro2 (Rhodium)";
++	compatible = "htc,rhodium", "qcom,msm7200a";
++
++	#address-cells = <1>;
++	#size-cells = <1>;
++
++	aliases {
++		serial0 = &nulldev;
++	};
++
++	chosen {
++		stdout-path = "serial0";
++	};
++
++	nulldev: serial {
++		compatible = "nulldev-serial";
++		bootph-all;
++		status = "okay";
++	};
++
++	memory@10000000 {
++		device_type = "memory";
++		reg = <0x10000000 0x10000000>;
++	};
++
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		ramoops@1a000000 {
++			compatible = "ramoops";
++			reg = <0x1a000000 0x100000>;
++			record-size = <0x20000>;
++			console-size = <0x60000>;
++			ftrace-size = <0x20000>;
++			pmsg-size = <0x20000>;
++			no-map;
++		};
++
++		gkiw_log: gkiw-log@1a100000 {
++			reg = <0x1a100000 0x20000>;
++			no-map;
++		};
++	};
++
++	soc {
++		compatible = "simple-bus";
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		usb: usb@a0800000 {
++			compatible = "qcom,ci-hdrc";
++			reg = <0xa0800000 0x200>, <0xa0800200 0x200>;
++			dr_mode = "peripheral";
++			phy_type = "ulpi";
++			phys = <&usb_hs_phy>;
++			phy-names = "usb-phy";
++			bootph-all;
++			status = "okay";
++
++			ulpi {
++				usb_hs_phy: phy {
++					compatible = "qcom,usb-hs-phy-msm7k";
++					#phy-cells = <0>;
++				};
++			};
++		};
++	};
++};
+diff --git a/board/htc/gkiw-rhodium/Makefile b/board/htc/gkiw-rhodium/Makefile
+new file mode 100644
+index 0000000000..a1b2c3d4e5
+--- /dev/null
++++ b/board/htc/gkiw-rhodium/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0+
++obj-y += gkiw-rhodium.o
+diff --git a/board/htc/gkiw-rhodium/gkiw-rhodium.c b/board/htc/gkiw-rhodium/gkiw-rhodium.c
+new file mode 100644
+index 0000000000..e1f2a3b4c5
+--- /dev/null
++++ b/board/htc/gkiw-rhodium/gkiw-rhodium.c
+@@ -0,0 +1,395 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * gki_world development second stage for the HTC Touch Pro2 (Rhodium, MSM7200A).
++ * Chainloaded from Windows Mobile via HaRET.
++ */
++
++#include <asm/io.h>
++#include <asm/ptrace.h>
++#include <command.h>
++#include <dm.h>
++#include <env.h>
++#include <g_dnl.h>
++#include <generic-phy.h>
++#include <gkiw.h>
++#include <fastboot.h>
++#include <init.h>
++#include <lmb.h>
++#include <log.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/kernel.h>
++#include <linux/sizes.h>
++#include <linux/string.h>
++#include <time.h>
++#include <usb/ehci-ci.h>
++#include <vsprintf.h>
++
++DECLARE_GLOBAL_DATA_PTR;
++
++#define MSM7K_CSR_PHYS		0xc0100000
++#define MSM7K_GPT_ENABLE	0x08
++#define MSM7K_A2M_INT_6		(MSM7K_CSR_PHYS + 0x418)
++
++/* HTC WinCE AMSS DEX IPC in SMEM (0x01f00000 + 0xfc100). */
++#define MSM7K_SMEM_REBOOT_STAT	0x01ffc0a0
++#define MSM7K_DEX_BASE		0x01ffc100
++#define DEX_COMMAND		0x00
++#define DEX_STATUS		0x04
++#define DEX_SERIAL		0x08
++#define DEX_SERIAL_CHECK	0x0c
++#define DEX_BATT_DATA		0x10
++#define DEX_DATA_IN		0x20
++#define DEX_DATA_OUT		0x24
++
++#define DEX_CMD_GET_BATTERY	0x8a
++#define DEX_CMD_NOTIFY_REBOOT	0x8e
++
++/* GPIO banks (MSM7200A TLMM):
++ *   Bank 1 (GPIOs 16..42): GPIO 25 = PS_HOLD, GPIO 28 = VBUS/charger status,
++ *                          GPIO 32 = charge current ISET0 (1 = 900 mA AC).
++ *   Bank 2 (GPIOs 43..67): GPIO 44 = charger enable (active low: 0 = on).
++ *   Bank 3 (GPIOs 68..94): GPIO 88 = charge current ISET1 (1 = 500 mA USB).
++ */
++#define MSM7K_GPIO_CFG_ADDR	0xa9100410
++#define MSM7K_GPIO_CFG_DATA	0xa9100414
++#define MSM7K_GPIO_OWNER_1	0xa9100504
++#define MSM7K_GPIO_OUT_1	0xa9300c00
++#define MSM7K_GPIO_OE_1		0xa9300c08
++#define MSM7K_GPIO_IN_1		0xa9300c20
++#define MSM7K_GPIO_OUT_2	0xa9200804
++#define MSM7K_GPIO_OE_2		0xa9200814
++#define MSM7K_GPIO_OUT_3	0xa9200808
++#define MSM7K_GPIO_OE_3		0xa9200818
++#define MSM7K_PS_HOLD_GPIO	25
++#define MSM7K_PS_HOLD_BIT	BIT(9)
++#define MSM7K_VBUS_BIT		BIT(12)	/* GPIO 28 */
++#define MSM7K_CHG_ISET0_BIT	BIT(16)	/* GPIO 32 */
++#define MSM7K_CHG_EN_N_BIT	BIT(1)	/* GPIO 44 */
++#define MSM7K_CHG_ISET1_BIT	BIT(20)	/* GPIO 88 */
++
++#define GKIW_DRAM_BASE		0x10000000
++#define GKIW_PSTORE_ADDR	0x1a000000
++
++static int msm7k_dex_cmd(u32 cmd)
++{
++	void __iomem *dex = (void __iomem *)MSM7K_DEX_BASE;
++	u32 serial = readl(dex + DEX_SERIAL) + 1;
++	int i;
++
++	writel(cmd, dex + DEX_COMMAND);
++	writel(0, dex + DEX_DATA_IN);
++	writel(serial, dex + DEX_SERIAL);
++	writel(1, (void __iomem *)MSM7K_A2M_INT_6);
++
++	for (i = 0; i < 5000; i++) {
++		if (readl(dex + DEX_SERIAL_CHECK) == serial) {
++			writel(0, dex + DEX_STATUS);
++			writel(0, dex + DEX_DATA_OUT);
++			return 0;
++		}
++		udelay(100);
++	}
++
++	return -ETIMEDOUT;
++}
++
++int arch_cpu_init(void)
++{
++	/* Ensure the 32.768 kHz General Purpose Timer (GPT) is running. */
++	writel(1, (void __iomem *)(MSM7K_CSR_PHYS + MSM7K_GPT_ENABLE));
++	return 0;
++}
++
++int mach_cpu_init(void)
++{
++	return 0;
++}
++
++int board_early_init_f(void)
++{
++	return 0;
++}
++
++int board_init(void)
++{
++	return 0;
++}
++
++int dram_init(void)
++{
++	gd->ram_base = GKIW_DRAM_BASE;
++	gd->ram_size = GKIW_PSTORE_ADDR - GKIW_DRAM_BASE;
++	return 0;
++}
++
++int dram_init_banksize(void)
++{
++	gd->dram[0].start = GKIW_DRAM_BASE;
++	gd->dram[0].size = GKIW_PSTORE_ADDR - GKIW_DRAM_BASE;
++	return 0;
++}
++
++static void gkiw_set_usb_serial(void)
++{
++	char serial[32];
++	u32 midr;
++
++	asm volatile("mrc p15, 0, %0, c0, c0, 0" : "=r"(midr));
++	snprintf(serial, sizeof(serial), "rhodium-%08x", midr);
++	env_set("serial#", serial);
++}
++
++/*
++ * Battery & charger calibration from HTC Rhodium WinCE battery.dll:
++ *   DEX 0x8a updates 5 u16 ADC words at 0x01ffc110:
++ *     +0x00 batt_id
++ *     +0x02 batt_temp      (12-bit NTC ADC, Beta=4360, 1/T0=0.003354016)
++ *     +0x04 batt_vol       (mV = raw * 1370.51669 / 1250)
++ *     +0x06 batt_charge    (mA = raw * 306.7901 / 1250 on USB 500 mA)
++ *     +0x08 batt_discharge (mA = raw * 811.68831 / 1250)
++ */
++struct rhodium_batt_sample {
++	int mv;
++	int chg_ma;
++	int dchg_ma;
++	int net_ma;
++	int deci_c;
++	int online;
++};
++
++static const struct {
++	u16 adc;
++	s16 deci_c;
++} rhodium_ntc_table[] = {
++	{  381,  800 },
++	{  447,  750 },
++	{  525,  700 },
++	{  617,  650 },
++	{  725,  600 },
++	{  852,  550 },
++	{  999,  500 },
++	{ 1168,  450 },
++	{ 1359,  400 },
++	{ 1571,  350 },
++	{ 1802,  300 },
++	{ 2048,  250 },
++	{ 2302,  200 },
++	{ 2557,  150 },
++	{ 2804,  100 },
++	{ 3035,   50 },
++	{ 3245,    0 },
++	{ 3428,  -50 },
++	{ 3584, -100 },
++	{ 3711, -150 },
++	{ 3813, -200 },
++};
++
++static int rhodium_ntc_to_deci_c(u16 raw)
++{
++	int i, n = ARRAY_SIZE(rhodium_ntc_table);
++
++	if (raw <= rhodium_ntc_table[0].adc)
++		return rhodium_ntc_table[0].deci_c;
++	if (raw >= rhodium_ntc_table[n - 1].adc)
++		return rhodium_ntc_table[n - 1].deci_c;
++
++	for (i = 0; i < n - 1; i++) {
++		u16 a0 = rhodium_ntc_table[i].adc;
++		u16 a1 = rhodium_ntc_table[i + 1].adc;
++
++		if (raw <= a1) {
++			int t0 = rhodium_ntc_table[i].deci_c;
++			int t1 = rhodium_ntc_table[i + 1].deci_c;
++
++			return t0 + (t1 - t0) * (int)(raw - a0) / (int)(a1 - a0);
++		}
++	}
++
++	return 250;
++}
++
++static void rhodium_charger_enable_usb(void)
++{
++	/* Select 500 mA USB mode (GPIO 32 = 0, GPIO 88 = 1) and enable (GPIO 44 = 0). */
++	clrbits_le32((void __iomem *)MSM7K_GPIO_OUT_1, MSM7K_CHG_ISET0_BIT);
++	setbits_le32((void __iomem *)MSM7K_GPIO_OE_1, MSM7K_CHG_ISET0_BIT);
++	setbits_le32((void __iomem *)MSM7K_GPIO_OUT_3, MSM7K_CHG_ISET1_BIT);
++	setbits_le32((void __iomem *)MSM7K_GPIO_OE_3, MSM7K_CHG_ISET1_BIT);
++	clrbits_le32((void __iomem *)MSM7K_GPIO_OUT_2, MSM7K_CHG_EN_N_BIT);
++	setbits_le32((void __iomem *)MSM7K_GPIO_OE_2, MSM7K_CHG_EN_N_BIT);
++}
++
++static int rhodium_read_battery(struct rhodium_batt_sample *s)
++{
++	void __iomem *batt = (void __iomem *)(MSM7K_DEX_BASE + DEX_BATT_DATA);
++	u16 raw_t, raw_v, raw_c, raw_dc;
++
++	if (msm7k_dex_cmd(DEX_CMD_GET_BATTERY))
++		return -ETIMEDOUT;
++
++	raw_t = readw(batt + 2);
++	raw_v = readw(batt + 4);
++	raw_c = readw(batt + 6);
++	raw_dc = readw(batt + 8);
++	if (!raw_v)
++		return -ENODATA;
++
++	s->mv = ((u32)raw_v * 137052U) / 125000U;
++	s->chg_ma = ((u32)raw_c * 30679U) / 125000U;
++	s->dchg_ma = ((u32)raw_dc * 81169U) / 125000U;
++	s->net_ma = s->chg_ma - s->dchg_ma;
++	s->deci_c = rhodium_ntc_to_deci_c(raw_t);
++	s->online = !!(readl((void __iomem *)MSM7K_GPIO_IN_1) & MSM7K_VBUS_BIT);
++	return 0;
++}
++
++int gkiw_board_battery_uv(int *uv)
++{
++	struct rhodium_batt_sample s;
++	int ret;
++
++	ret = rhodium_read_battery(&s);
++	if (ret)
++		return ret;
++
++	*uv = s.mv * 1000;
++	return 0;
++}
++
++int gkiw_board_battery_current(int *ua)
++{
++	struct rhodium_batt_sample s;
++	int ret;
++
++	ret = rhodium_read_battery(&s);
++	if (ret)
++		return ret;
++
++	*ua = s.net_ma * 1000;
++	return 0;
++}
++
++int gkiw_fastboot_battery(const char *name, char *value, int len)
++{
++	struct rhodium_batt_sample s;
++	int ret;
++
++	ret = rhodium_read_battery(&s);
++	if (ret)
++		return ret;
++
++	if (!strcmp(name, "battery-voltage")) {
++		snprintf(value, len, "%d", s.mv);
++	} else if (!strcmp(name, "battery-current")) {
++		snprintf(value, len, "%d", s.net_ma);
++	} else if (!strcmp(name, "battery-current-sign")) {
++		snprintf(value, len, "%d",
++			 s.net_ma > 5 ? 1 : s.net_ma < -5 ? -1 : 0);
++	} else if (!strcmp(name, "charger-online")) {
++		snprintf(value, len, "%d", s.online);
++	} else if (!strcmp(name, "battery-status")) {
++		snprintf(value, len, "%s",
++			 (s.online && s.net_ma >= 0) ? "Charging" : "Discharging");
++	} else if (!strcmp(name, "battery-temp")) {
++		snprintf(value, len, "%d", s.deci_c);
++	} else {
++		return -ENODATA;
++	}
++
++	return 0;
++}
++
++void gkiw_board_hang(void)
++{
++}
++
++void gkiw_board_preboot(void)
++{
++}
++
++int board_late_init(void)
++{
++	struct rhodium_batt_sample s;
++
++	gkiw_set_usb_serial();
++	rhodium_charger_enable_usb();
++
++	if (!rhodium_read_battery(&s))
++		printf("gkiw: battery %d mV, current %+d mA (chg %d, load %d), temp %d.%d C, online %d\n",
++		       s.mv, s.net_ma, s.chg_ma, s.dchg_ma,
++		       s.deci_c / 10, (s.deci_c < 0 ? -s.deci_c : s.deci_c) % 10,
++		       s.online);
++
++#if CONFIG_IS_ENABLED(FASTBOOT)
++	phys_addr_t addr = CONFIG_FASTBOOT_BUF_ADDR;
++
++	if (lmb_alloc_mem(LMB_MEM_ALLOC_ADDR, 0, &addr,
++			  CONFIG_FASTBOOT_BUF_SIZE, LMB_NONE)) {
++		log_err("%s: cannot reserve fastboot buffer\n", __func__);
++		return 0;
++	}
++	env_set_hex("fastboot_addr_r", addr);
++	env_set_hex("loadaddr", addr);
++#endif
++	return 0;
++}
++
++/*
++ * Always report USB cable connected so fastboot does not unregister the gadget.
++ */
++int g_dnl_board_usb_cable_connected(void)
++{
++	return 1;
++}
++
++void reset_cpu(void)
++{
++	int i;
++
++	/*
++	 * Matches WinCE OEMReset (IOCTL_HAL_REBOOT):
++	 * 1. Notify ARM9 via DEX 0x8e so PM7540 is configured for warm reset
++	 *    instead of power-off when PS_HOLD drops.
++	 * 2. Wait for ARM9 ack bit 4 at 0x01ffc0a0.
++	 * 3. Take ownership of GPIO 25 (PS_HOLD), set func 0, drive low.
++	 */
++	msm7k_dex_cmd(DEX_CMD_NOTIFY_REBOOT);
++	for (i = 0; i < 2000; i++) {
++		if (readl((void __iomem *)MSM7K_SMEM_REBOOT_STAT) & BIT(4))
++			break;
++		mdelay(1);
++	}
++
++	setbits_le32((void __iomem *)MSM7K_GPIO_OWNER_1, MSM7K_PS_HOLD_BIT);
++	writel(MSM7K_PS_HOLD_GPIO, (void __iomem *)MSM7K_GPIO_CFG_ADDR);
++	writel(0, (void __iomem *)MSM7K_GPIO_CFG_DATA);
++	clrbits_le32((void __iomem *)MSM7K_GPIO_OUT_1, MSM7K_PS_HOLD_BIT);
++	setbits_le32((void __iomem *)MSM7K_GPIO_OE_1, MSM7K_PS_HOLD_BIT);
++	while (1)
++		;
++}
++
++#define MSM7K_HSUSB_PORTSC	0xa0800184
++
++static int msm7k_usb_phy_reset(struct phy *phy)
++{
++	writel(PORT_PTS_ULPI, (void __iomem *)MSM7K_HSUSB_PORTSC);
++	return 0;
++}
++
++static const struct phy_ops msm7k_usb_phy_ops = {
++	.reset = msm7k_usb_phy_reset,
++};
++
++static const struct udevice_id msm7k_usb_phy_ids[] = {
++	{ .compatible = "qcom,usb-hs-phy-msm7k" },
++	{ }
++};
++
++U_BOOT_DRIVER(msm7k_usbphy) = {
++	.name = "msm7k_usbphy",
++	.id = UCLASS_PHY,
++	.of_match = msm7k_usb_phy_ids,
++	.ops = &msm7k_usb_phy_ops,
++};
+diff --git a/board/htc/gkiw-rhodium/gkiw-rhodium.env b/board/htc/gkiw-rhodium/gkiw-rhodium.env
+new file mode 100644
+index 0000000000..f5e4d3c2b1
+--- /dev/null
++++ b/board/htc/gkiw-rhodium/gkiw-rhodium.env
+@@ -0,0 +1,12 @@
++stdin=serial
++stdout=serial
++stderr=serial
++
++bootdelay=1
++bootretry=-1
++bootcmd=fastboot usb 0
++
++fastbootcmd=echo "Fastboot Mode"; fastboot usb 0
++serial#=rhodium
++board=rhodium
++platform=msm7200a
+diff --git a/configs/gkiw-rhodium_defconfig b/configs/gkiw-rhodium_defconfig
+new file mode 100644
+index 0000000000..a9b8c7d6e5
+--- /dev/null
++++ b/configs/gkiw-rhodium_defconfig
+@@ -0,0 +1,33 @@
++CONFIG_ARM=y
++CONFIG_ARCH_MSM7200A=y
++CONFIG_SKIP_LOWLEVEL_INIT=y
++CONFIG_TEXT_BASE=0x10008000
++CONFIG_HAS_CUSTOM_SYS_INIT_SP_ADDR=y
++CONFIG_CUSTOM_SYS_INIT_SP_ADDR=0x10200000
++CONFIG_SYS_MALLOC_LEN=0x00400000
++CONFIG_SYS_MALLOC_F_LEN=0x00010000
++CONFIG_SYS_LOAD_ADDR=0x16000000
++CONFIG_SYS_VENDOR="htc"
++CONFIG_SYS_BOARD="gkiw-rhodium"
++CONFIG_SYS_SOC="msm7200a"
++CONFIG_SYS_CONFIG_NAME="gkiw-rhodium"
++CONFIG_DEFAULT_DEVICE_TREE="msm7200a-htc-rhodium"
++CONFIG_OF_CONTROL=y
++CONFIG_OF_SEPARATE=y
++CONFIG_DM=y
++CONFIG_DM_SERIAL=y
++CONFIG_NULLDEV_SERIAL=y
++CONFIG_CLK=y
++CONFIG_CLK_STUB=y
++CONFIG_LMB=y
++CONFIG_BOARD_LATE_INIT=y
++CONFIG_ENV_IS_NOWHERE=y
++CONFIG_ENV_SIZE=0x2000
++CONFIG_BAUDRATE=115200
++CONFIG_BOOTDELAY=1
++CONFIG_USE_BOOTCOMMAND=y
++CONFIG_BOOTCOMMAND="fastboot usb 0"
++CONFIG_CMD_BOOTM=y
++CONFIG_ANDROID_BOOT_IMAGE=y
++# CONFIG_DISPLAY_CPUINFO is not set
++CONFIG_SYS_DCACHE_OFF=y
++CONFIG_SYS_ICACHE_OFF=y
+diff --git a/include/configs/gkiw-rhodium.h b/include/configs/gkiw-rhodium.h
+new file mode 100644
+index 0000000000..c1d2e3f4a5
+--- /dev/null
++++ b/include/configs/gkiw-rhodium.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * HTC Touch Pro2 (Rhodium, MSM7200A) dev second stage.
++ */
++
++#ifndef __CONFIG_GKIW_RHODIUM_H
++#define __CONFIG_GKIW_RHODIUM_H
++
++#define CFG_SYS_BAUDRATE_TABLE	{ 115200 }
++#define CFG_SYS_TIMER_RATE	32768
++#define CFG_SYS_TIMER_COUNTER	0xc0100004
++#define CFG_SYS_HZ_CLOCK	32768
++
++#endif /* __CONFIG_GKIW_RHODIUM_H */

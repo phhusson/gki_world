@@ -1,0 +1,234 @@
+diff --git a/arch/arm/Kconfig b/arch/arm/Kconfig
+index 93a0c66304..d4b6e35c1e 100644
+--- a/arch/arm/Kconfig
++++ b/arch/arm/Kconfig
+@@ -1132,6 +1132,17 @@ config ARCH_RENESAS
+ 	imply OF_UPSTREAM
+ 	imply SYS_THUMB_BUILD
+ 
++config ARCH_MSM7200A
++	bool "Qualcomm MSM7200A"
++	select CPU_ARM1136
++	select DM
++	select DM_SERIAL
++	select OF_CONTROL
++	select BOARD_LATE_INIT
++	help
++	  Support for Qualcomm MSM7200A (ARM1136EJ-S) phones such as the HTC
++	  Touch Pro2 (Rhodium), chainloaded from Windows Mobile via HaRET.
++
+ config ARCH_SNAPDRAGON
+ 	bool "Qualcomm Snapdragon SoCs"
+ 	select ARM64
+@@ -2379,6 +2390,8 @@ source "arch/arm/mach-kirkwood/Kconfig"
+ 
+ source "arch/arm/mach-lpc32xx/Kconfig"
+ 
++source "arch/arm/mach-msm7200a/Kconfig"
++
+ source "arch/arm/mach-mvebu/Kconfig"
+ 
+ source "arch/arm/mach-octeontx/Kconfig"
+diff --git a/arch/arm/Makefile b/arch/arm/Makefile
+index de975fc936..e7a9a9d7f2 100644
+--- a/arch/arm/Makefile
++++ b/arch/arm/Makefile
+@@ -82,6 +82,7 @@ machine-$(CONFIG_ARCH_RENESAS)		+= renesas
+ machine-$(CONFIG_ARCH_ROCKCHIP)		+= rockchip
+ machine-$(CONFIG_ARCH_S5PC1XX)		+= s5pc1xx
+ machine-$(CONFIG_ARCH_SC5XX)		+= sc5xx
++machine-$(CONFIG_ARCH_MSM7200A)		+= msm7200a
+ machine-$(CONFIG_ARCH_SNAPDRAGON)	+= snapdragon
+ machine-$(CONFIG_ARCH_SOCFPGA)		+= socfpga
+ machine-$(CONFIG_ARCH_STM32)		+= stm32
+diff --git a/arch/arm/cpu/arm1136/start.S b/arch/arm/cpu/arm1136/start.S
+index 1234567890..abcdef1234 100644
+--- a/arch/arm/cpu/arm1136/start.S
++++ b/arch/arm/cpu/arm1136/start.S
+@@ -38,6 +38,18 @@ reset:
+ 	orr	r0,r0,#0xd3
+ 	msr	cpsr,r0
+ 
++#ifdef CONFIG_ARCH_MSM7200A
++	/*
++	 * WinCE clears the ARM1136 Peripheral Port Memory Remap Register
++	 * (CP15 c15, c2, 4) while the MMU is enabled.  With the MMU off,
++	 * MSM7200A MMIO (0xa0000000..0xdfffffff) requires the peripheral
++	 * port window to be re-enabled (base 0x80000000, size 2 GiB = 0x16).
++	 */
++	mov	r0, #0x80000000
++	orr	r0, r0, #0x16
++	mcr	p15, 0, r0, c15, c2, 4
++#endif
++
+ 	/* the mask ROM code should have PLL and others stable */
+ #if !CONFIG_IS_ENABLED(SKIP_LOWLEVEL_INIT)
+ 	bl  cpu_init_crit
+diff --git a/arch/arm/mach-msm7200a/Kconfig b/arch/arm/mach-msm7200a/Kconfig
+new file mode 100644
+index 0000000000..f8d5a2b3f1
+--- /dev/null
++++ b/arch/arm/mach-msm7200a/Kconfig
+@@ -0,0 +1,26 @@
++if ARCH_MSM7200A
++
++config SYS_SOC
++	default "msm7200a"
++
++config SYS_VENDOR
++	string "MSM7200A board vendor"
++	default "htc"
++	help
++	  Board vendor for the MSM7200A machine.  The board directory is
++	  board/<CONFIG_SYS_VENDOR>/<CONFIG_SYS_BOARD>.
++
++config SYS_BOARD
++	string "MSM7200A board"
++	default "gkiw-rhodium"
++	help
++	  Board name for the MSM7200A machine.
++
++config SYS_CONFIG_NAME
++	string "Board configuration name"
++	default SYS_BOARD if SYS_BOARD != ""
++	default "gkiw-rhodium"
++	help
++	  Name of the include/configs/<CONFIG_SYS_CONFIG_NAME>.h header.
++
++endif
+diff --git a/arch/arm/mach-msm7200a/Makefile b/arch/arm/mach-msm7200a/Makefile
+new file mode 100644
+index 0000000000..5a9f77e6f5
+--- /dev/null
++++ b/arch/arm/mach-msm7200a/Makefile
+@@ -0,0 +1,4 @@
++# SPDX-License-Identifier: GPL-2.0+
++
++# Chainloaded from Windows Mobile via HaRET: DRAM and peripherals are
++# already initialized.
+diff --git a/drivers/serial/Kconfig b/drivers/serial/Kconfig
+index 8e3e2d3b4c..9f4d7a2b1c 100644
+--- a/drivers/serial/Kconfig
++++ b/drivers/serial/Kconfig
+@@ -1028,6 +1028,13 @@ config MSM_SERIAL
+ 	  for example APQ8016 and MSM8916.
+ 	  Single baudrate is supported in current implementation (115200).
+ 
++config MSM7K_SERIAL
++	bool "Qualcomm MSM7x00 legacy on-chip UART"
++	depends on DM_SERIAL
++	help
++	  Support the legacy non-DM UART block found on Qualcomm MSM7x00/MSM7200A
++	  SoCs.  Inherits clock and baud configuration from the prior loader.
++
+ config MSM_GENI_SERIAL
+ 	bool "Qualcomm on-chip GENI UART"
+ 	depends on QCOM_GENI
+diff --git a/drivers/serial/Makefile b/drivers/serial/Makefile
+index 3e1f2a4b5c..7c2d9a1e3f 100644
+--- a/drivers/serial/Makefile
++++ b/drivers/serial/Makefile
+@@ -44,6 +44,7 @@ obj-$(CONFIG_PIC32_SERIAL) += serial_pic32.o
+ obj-$(CONFIG_BCM283X_MU_SERIAL) += serial_bcm283x_mu.o
+ obj-$(CONFIG_BCM283X_PL011_SERIAL) += serial_bcm283x_pl011.o
+ obj-$(CONFIG_MSM_SERIAL) += serial_msm.o
++obj-$(CONFIG_MSM7K_SERIAL) += serial_msm7k.o
+ obj-$(CONFIG_MSM_GENI_SERIAL) += serial_msm_geni.o
+ obj-$(CONFIG_MXS_AUART_SERIAL) += serial_mxs.o
+ obj-$(CONFIG_MVEBU_A3700_UART) += serial_mvebu_a3700.o
+diff --git a/drivers/serial/serial_msm7k.c b/drivers/serial/serial_msm7k.c
+new file mode 100644
+index 0000000000..c1a2b3d4e5
+--- /dev/null
++++ b/drivers/serial/serial_msm7k.c
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Legacy Qualcomm MSM7x00 UART driver (non-DM).
++ * Relies on prior stage / Windows Mobile for pinmux and clock setup.
++ */
++
++#include <dm.h>
++#include <errno.h>
++#include <serial.h>
++#include <asm/io.h>
++#include <linux/bitops.h>
++
++#define UART_SR			0x08
++#define UART_TF			0x0c
++#define UART_RF			0x0c
++
++#define UART_SR_RX_READY	BIT(0)
++#define UART_SR_TX_READY	BIT(2)
++#define UART_SR_TX_EMPTY	BIT(3)
++
++struct msm7k_serial_priv {
++	void __iomem *base;
++};
++
++static int msm7k_serial_putc(struct udevice *dev, const char ch)
++{
++	struct msm7k_serial_priv *priv = dev_get_priv(dev);
++	int i;
++
++	/* Bound the poll so an unclocked UART never hangs boot. */
++	for (i = 0; i < 10000; i++) {
++		if (readl(priv->base + UART_SR) & UART_SR_TX_READY)
++			break;
++	}
++
++	writel(ch, priv->base + UART_TF);
++	return 0;
++}
++
++static int msm7k_serial_getc(struct udevice *dev)
++{
++	struct msm7k_serial_priv *priv = dev_get_priv(dev);
++
++	if (!(readl(priv->base + UART_SR) & UART_SR_RX_READY))
++		return -EAGAIN;
++
++	return readl(priv->base + UART_RF) & 0xff;
++}
++
++static int msm7k_serial_pending(struct udevice *dev, bool input)
++{
++	struct msm7k_serial_priv *priv = dev_get_priv(dev);
++	u32 sr = readl(priv->base + UART_SR);
++
++	if (input)
++		return (sr & UART_SR_RX_READY) ? 1 : 0;
++
++	return (sr & UART_SR_TX_EMPTY) ? 0 : 1;
++}
++
++static int msm7k_serial_probe(struct udevice *dev)
++{
++	struct msm7k_serial_priv *priv = dev_get_priv(dev);
++
++	priv->base = dev_read_addr_ptr(dev);
++	if (!priv->base)
++		return -EINVAL;
++
++	return 0;
++}
++
++static const struct dm_serial_ops msm7k_serial_ops = {
++	.putc = msm7k_serial_putc,
++	.getc = msm7k_serial_getc,
++	.pending = msm7k_serial_pending,
++};
++
++static const struct udevice_id msm7k_serial_ids[] = {
++	{ .compatible = "qcom,msm-uart" },
++	{ }
++};
++
++U_BOOT_DRIVER(serial_msm7k) = {
++	.name = "serial_msm7k",
++	.id = UCLASS_SERIAL,
++	.of_match = msm7k_serial_ids,
++	.probe = msm7k_serial_probe,
++	.priv_auto = sizeof(struct msm7k_serial_priv),
++	.ops = &msm7k_serial_ops,
++};
