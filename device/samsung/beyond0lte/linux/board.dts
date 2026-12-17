@@ -469,10 +469,26 @@
 		reg = <0x59>;
 
 		regulators {
+			s2mpb02_buck1: s2mpb02-buck1 {
+				regulator-name = "S2MPB02_BUCK1";
+				regulator-min-microvolt = <1300000>;
+				regulator-max-microvolt = <1300000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
 			s2mpb02_buck2: s2mpb02-buck2 {
 				regulator-name = "VDD_EXT_1P3_PB02";
 				regulator-min-microvolt = <1300000>;
 				regulator-max-microvolt = <1300000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			s2mpb02_bb: s2mpb02-bb {
+				regulator-name = "S2MPB02_BB";
+				regulator-min-microvolt = <2600000>;
+				regulator-max-microvolt = <4000000>;
 				regulator-boot-on;
 				regulator-always-on;
 			};
@@ -538,6 +554,13 @@
 				regulator-boot-on;
 				regulator-always-on;
 			};
+		};
+
+		flash {
+			label = "white:flash";
+			led-max-microamp = <300000>;
+			flash-max-microamp = <1550000>;
+			flash-max-timeout-us = <1000000>;
 		};
 	};
 };
@@ -839,6 +862,14 @@
 		pinctrl-1 = <&sensor_mclk3_fn>;
 		pinctrl-2 = <&sensor_mclk3_fn>;
 		pinctrl-3 = <&sensor_mclk3_fn>;
+		status = "okay";
+	};
+
+	fimc_is_flash_s2mpb02: fimc-is-flash-gpio@0 {
+		compatible = "samsung,sensor-flash-s2mpb02";
+		id = <0 4>;
+		torch-gpio = <&gpg2 4 GPIO_ACTIVE_HIGH>;
+		flash-gpio = <&gpg3 6 GPIO_ACTIVE_HIGH>;
 		status = "okay";
 	};
 

@@ -517,6 +517,24 @@ three cameras on SM-G970F with clean back-to-back switching without rebooting:
 | Rear ultrawide | `S5K3P9` (rev `0xA101`) | `SS4` `/dev/video105`, `VC0` `/dev/video226` | `CSIS1` (`0x17040000`, `m0s4s4s4-mod` `0x19162b00`) | `hsi2c_cam1` (`0x10870000`, `@2d`), `S2MPB02` | `4608x3456` (16 MP) / `2304x1728` (~30–60 FPS) |
 | Front | `S5K3J1` (rev `0xA101`) | `SS1` `/dev/video102`, `VC0` `/dev/video214` | `CSIS2` (`0x17050000`, `m0s4s4s4-mod` `0x19162300`) | `hsi2c_cam2` (`0x10880000`, `@10`), `S2MPB02` | `3648x2736` (10 MP, ~27–30 FPS) |
 
+### Back flash / torch LED (S2MPB02 FLED)
+
+`global/drivers/mfd/s2mpb02/s2mpb02.c` (in-tree patch `s2mpb02-mfd-flash.patch`,
+`CONFIG_MFD_S2MPB02=y` + `CONFIG_LEDS_CLASS_FLASH=y`) drives the S2MPB02 FLED1
+channel (`0x12..0x15`) and exposes `/sys/class/leds/white:flash` via the
+standard Linux LED flash class, while `fimc-is-flash-s2mpb02`
+(`CONFIG_CAMERA_FLASH_S2MPB02_OBJ=y`, `torch-gpio = gpg2-4`,
+`flash-gpio = gpg3-6`) binds the flash to both rear cameras (`id = <0 4>`):
+
+- **Torch:** `echo 1..15 > /sys/class/leds/white:flash/brightness` (`20–300 mA`
+  in `20 mA` steps; `0` = off). Verified on hardware via `max17042` fuel gauge:
+  level `12` (`240 mA`) shifts battery current from `+46.9 mA` to `-155.0 mA`.
+- **Flash strobe:** `flash_brightness` (`150000..1550000` uA, step `100000` uA),
+  `flash_timeout` (`62500..1000000` us, step `62500` us), and `echo 1 >
+  /sys/class/leds/white:flash/flash_strobe`. Verified on hardware: `1250 mA` /
+  `500 ms` strobe draws `-1,178.4 mA` from battery and auto-extinguishes after
+  the hardware timeout (`+59.1 mA`).
+
 ## Panel/DSI (S6E3FA7, bring-up in progress)
 
 The S10e panel is the **S6E3FA7**.  A dedicated driver,

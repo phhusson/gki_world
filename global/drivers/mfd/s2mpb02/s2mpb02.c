@@ -10,11 +10,38 @@
  */
 
 #include <linux/i2c.h>
+#include <linux/led-class-flash.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/machine.h>
+
+/* Flash LED control registers. */
+#define S2MPB02_REG_FLED_CTRL1	0x12
+#define S2MPB02_REG_FLED_CTRL2	0x13
+#define S2MPB02_REG_FLED_CUR1	0x14
+#define S2MPB02_REG_FLED_TIME1	0x15
+
+#define S2MPB02_FLED_MODE_MASK	0xc0
+#define S2MPB02_FLED_OFF	0x00
+#define S2MPB02_FLED_FLASH_ON	0x80
+#define S2MPB02_FLED_TORCH_ON	0xc0
+#define S2MPB02_FLED_LV_EN_MASK	0x08
+#define S2MPB02_FLED_LV_VOUT	0x07
+#define S2MPB02_FLED_FLASH_MASK	0xf0
+#define S2MPB02_FLED_TORCH_MASK	0x0f
+
+#define S2MPB02_FLASH_MIN_UA	150000
+#define S2MPB02_FLASH_MAX_UA	1550000
+#define S2MPB02_FLASH_STEP_UA	100000
+#define S2MPB02_FLASH_DEF_UA	1250000
+
+#define S2MPB02_TIMEOUT_MIN_US	62500
+#define S2MPB02_TIMEOUT_MAX_US	1000000
+#define S2MPB02_TIMEOUT_STEP_US	62500
+#define S2MPB02_TIMEOUT_DEF_US	500000
 
 /* Buck/BB control registers. */
 #define S2MPB02_REG_B1CTRL1	0x0b
@@ -50,7 +77,258 @@
 
 struct s2mpb02 {
 	struct regmap *regmap;
+	struct mutex fled_lock;
+	struct led_classdev_flash fled_cdev;
+	bool has_flash;
 };
+
+static struct s2mpb02 *s2mpb02_global;
+
+static u8 s2mpb02_flash_ua_to_sel(u32 ua)
+{
+	if (ua <= S2MPB02_FLASH_MIN_UA)
+		return 1;
+	if (ua >= S2MPB02_FLASH_MAX_UA)
+		return 15;
+	return (u8)(((ua - S2MPB02_FLASH_MIN_UA) / S2MPB02_FLASH_STEP_UA) + 1);
+}
+
+static u8 s2mpb02_timeout_us_to_sel(u32 us)
+{
+	if (us <= S2MPB02_TIMEOUT_MIN_US)
+		return 0;
+	if (us >= S2MPB02_TIMEOUT_MAX_US)
+		return 15;
+	return (u8)((us - S2MPB02_TIMEOUT_MIN_US) / S2MPB02_TIMEOUT_STEP_US);
+}
+
+int s2mpb02_set_flash_current(int intensity_ma)
+{
+	struct s2mpb02 *pmic = s2mpb02_global;
+	u8 sel;
+	int ret;
+
+	if (!pmic)
+		return -ENODEV;
+
+	sel = s2mpb02_flash_ua_to_sel((u32)intensity_ma * 1000u);
+	mutex_lock(&pmic->fled_lock);
+	ret = regmap_update_bits(pmic->regmap, S2MPB02_REG_FLED_CUR1,
+				 S2MPB02_FLED_FLASH_MASK, sel << 4);
+	mutex_unlock(&pmic->fled_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(s2mpb02_set_flash_current);
+
+int s2mpb02_set_torch_current(bool torch_mode, bool change_current,
+			      int intensity_ma)
+{
+	struct s2mpb02 *pmic = s2mpb02_global;
+	u8 sel;
+	int ret;
+
+	if (!pmic)
+		return -ENODEV;
+
+	if (change_current)
+		sel = clamp_t(int, intensity_ma / 20, 1, 15);
+	else
+		sel = torch_mode ? 6 : 12;
+
+	mutex_lock(&pmic->fled_lock);
+	ret = regmap_update_bits(pmic->regmap, S2MPB02_REG_FLED_CUR1,
+				 S2MPB02_FLED_TORCH_MASK, sel);
+	mutex_unlock(&pmic->fled_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(s2mpb02_set_torch_current);
+
+static int s2mpb02_torch_brightness_set(struct led_classdev *led_cdev,
+					enum led_brightness brightness)
+{
+	struct led_classdev_flash *fled_cdev = lcdev_to_flcdev(led_cdev);
+	struct s2mpb02 *pmic = container_of(fled_cdev, struct s2mpb02, fled_cdev);
+	int ret;
+
+	mutex_lock(&pmic->fled_lock);
+	if (brightness == LED_OFF) {
+		ret = regmap_update_bits(pmic->regmap, S2MPB02_REG_FLED_CTRL1,
+					 S2MPB02_FLED_MODE_MASK,
+					 S2MPB02_FLED_OFF);
+	} else {
+		u8 sel = clamp_t(int, brightness, 1, 15);
+
+		ret = regmap_update_bits(pmic->regmap, S2MPB02_REG_FLED_CUR1,
+					 S2MPB02_FLED_TORCH_MASK, sel);
+		if (!ret)
+			ret = regmap_update_bits(pmic->regmap,
+						 S2MPB02_REG_FLED_TIME1,
+						 S2MPB02_FLED_TORCH_MASK, 0x0f);
+		if (!ret)
+			ret = regmap_update_bits(pmic->regmap,
+						 S2MPB02_REG_FLED_CTRL1,
+						 S2MPB02_FLED_MODE_MASK,
+						 S2MPB02_FLED_TORCH_ON);
+	}
+	mutex_unlock(&pmic->fled_lock);
+	return ret;
+}
+
+static int s2mpb02_flash_brightness_set(struct led_classdev_flash *fled_cdev,
+					u32 brightness)
+{
+	struct s2mpb02 *pmic = container_of(fled_cdev, struct s2mpb02, fled_cdev);
+	u8 sel = s2mpb02_flash_ua_to_sel(brightness);
+	int ret;
+
+	mutex_lock(&pmic->fled_lock);
+	ret = regmap_update_bits(pmic->regmap, S2MPB02_REG_FLED_CUR1,
+				 S2MPB02_FLED_FLASH_MASK, sel << 4);
+	mutex_unlock(&pmic->fled_lock);
+	return ret;
+}
+
+static int s2mpb02_flash_timeout_set(struct led_classdev_flash *fled_cdev,
+				     u32 timeout)
+{
+	struct s2mpb02 *pmic = container_of(fled_cdev, struct s2mpb02, fled_cdev);
+	u8 sel = s2mpb02_timeout_us_to_sel(timeout);
+	int ret;
+
+	mutex_lock(&pmic->fled_lock);
+	ret = regmap_update_bits(pmic->regmap, S2MPB02_REG_FLED_TIME1,
+				 S2MPB02_FLED_FLASH_MASK, sel << 4);
+	mutex_unlock(&pmic->fled_lock);
+	return ret;
+}
+
+static int s2mpb02_flash_strobe_set(struct led_classdev_flash *fled_cdev,
+				    bool state)
+{
+	struct s2mpb02 *pmic = container_of(fled_cdev, struct s2mpb02, fled_cdev);
+	int ret;
+
+	mutex_lock(&pmic->fled_lock);
+	/* Always drop to OFF first so consecutive strobes re-arm the timer. */
+	ret = regmap_update_bits(pmic->regmap, S2MPB02_REG_FLED_CTRL1,
+				 S2MPB02_FLED_MODE_MASK, S2MPB02_FLED_OFF);
+	if (!ret && state) {
+		u8 csel = s2mpb02_flash_ua_to_sel(fled_cdev->brightness.val);
+		u8 tsel = s2mpb02_timeout_us_to_sel(fled_cdev->timeout.val);
+
+		ret = regmap_update_bits(pmic->regmap, S2MPB02_REG_FLED_CUR1,
+					 S2MPB02_FLED_FLASH_MASK, csel << 4);
+		if (!ret)
+			ret = regmap_update_bits(pmic->regmap,
+						 S2MPB02_REG_FLED_TIME1,
+						 S2MPB02_FLED_FLASH_MASK,
+						 tsel << 4);
+		if (!ret)
+			ret = regmap_update_bits(pmic->regmap,
+						 S2MPB02_REG_FLED_CTRL1,
+						 S2MPB02_FLED_MODE_MASK,
+						 S2MPB02_FLED_FLASH_ON);
+	}
+	mutex_unlock(&pmic->fled_lock);
+	return ret;
+}
+
+static int s2mpb02_flash_strobe_get(struct led_classdev_flash *fled_cdev,
+				    bool *state)
+{
+	struct s2mpb02 *pmic = container_of(fled_cdev, struct s2mpb02, fled_cdev);
+	unsigned int val = 0;
+	int ret;
+
+	mutex_lock(&pmic->fled_lock);
+	ret = regmap_read(pmic->regmap, S2MPB02_REG_FLED_CTRL1, &val);
+	mutex_unlock(&pmic->fled_lock);
+	if (ret)
+		return ret;
+
+	*state = (val & S2MPB02_FLED_MODE_MASK) == S2MPB02_FLED_FLASH_ON;
+	return 0;
+}
+
+static int s2mpb02_flash_fault_get(struct led_classdev_flash *fled_cdev,
+				   u32 *fault)
+{
+	*fault = 0;
+	return 0;
+}
+
+static const struct led_flash_ops s2mpb02_flash_ops = {
+	.flash_brightness_set	= s2mpb02_flash_brightness_set,
+	.strobe_set		= s2mpb02_flash_strobe_set,
+	.strobe_get		= s2mpb02_flash_strobe_get,
+	.timeout_set		= s2mpb02_flash_timeout_set,
+	.fault_get		= s2mpb02_flash_fault_get,
+};
+
+static int s2mpb02_flash_init(struct device *dev, struct s2mpb02 *pmic)
+{
+	struct device_node *flash_np;
+	struct led_classdev_flash *fled = &pmic->fled_cdev;
+	struct led_classdev *lcdev = &fled->led_cdev;
+	struct led_init_data init_data = { };
+	int ret;
+
+	flash_np = of_get_child_by_name(dev->of_node, "flash");
+	if (!flash_np)
+		flash_np = of_get_child_by_name(dev->of_node, "torch");
+	if (!flash_np)
+		return 0;
+
+	/* Disable LV mode, set 3.0 V LV threshold, default currents/timeouts. */
+	ret = regmap_update_bits(pmic->regmap, S2MPB02_REG_FLED_CTRL1,
+				 S2MPB02_FLED_MODE_MASK |
+				 S2MPB02_FLED_LV_EN_MASK |
+				 S2MPB02_FLED_LV_VOUT,
+				 S2MPB02_FLED_OFF | 0x01);
+	if (!ret)
+		ret = regmap_update_bits(pmic->regmap, S2MPB02_REG_FLED_CTRL2,
+					 S2MPB02_FLED_TORCH_MASK, 0x04);
+	if (!ret)
+		ret = regmap_write(pmic->regmap, S2MPB02_REG_FLED_CUR1,
+				   (s2mpb02_flash_ua_to_sel(S2MPB02_FLASH_DEF_UA) << 4) |
+				   0x0c);
+	if (!ret)
+		ret = regmap_write(pmic->regmap, S2MPB02_REG_FLED_TIME1,
+				   (s2mpb02_timeout_us_to_sel(S2MPB02_TIMEOUT_DEF_US) << 4) |
+				   0x0f);
+	if (ret) {
+		dev_err(dev, "failed to configure S2MPB02 FLED: %d\n", ret);
+		of_node_put(flash_np);
+		return ret;
+	}
+
+	lcdev->name = "white:flash";
+	lcdev->max_brightness = 15;
+	lcdev->brightness_set_blocking = s2mpb02_torch_brightness_set;
+	lcdev->flags |= LED_DEV_CAP_FLASH;
+
+	fled->ops = &s2mpb02_flash_ops;
+	fled->brightness.min = S2MPB02_FLASH_MIN_UA;
+	fled->brightness.max = S2MPB02_FLASH_MAX_UA;
+	fled->brightness.step = S2MPB02_FLASH_STEP_UA;
+	fled->brightness.val = S2MPB02_FLASH_DEF_UA;
+	fled->timeout.min = S2MPB02_TIMEOUT_MIN_US;
+	fled->timeout.max = S2MPB02_TIMEOUT_MAX_US;
+	fled->timeout.step = S2MPB02_TIMEOUT_STEP_US;
+	fled->timeout.val = S2MPB02_TIMEOUT_DEF_US;
+
+	init_data.fwnode = of_fwnode_handle(flash_np);
+	ret = devm_led_classdev_flash_register_ext(dev, fled, &init_data);
+	of_node_put(flash_np);
+	if (ret) {
+		dev_err(dev, "failed to register S2MPB02 flash LED: %d\n", ret);
+		return ret;
+	}
+
+	pmic->has_flash = true;
+	dev_info(dev, "registered S2MPB02 back flash LED (%s)\n", lcdev->name);
+	return 0;
+}
 
 static int s2mpb02_enable(struct regulator_dev *rdev)
 {
@@ -206,9 +484,12 @@ static int s2mpb02_probe(struct i2c_client *client)
 	if (!pmic)
 		return -ENOMEM;
 
+	mutex_init(&pmic->fled_lock);
 	pmic->regmap = devm_regmap_init_i2c(client, &s2mpb02_regmap_config);
 	if (IS_ERR(pmic->regmap))
 		return PTR_ERR(pmic->regmap);
+
+	s2mpb02_global = pmic;
 
 	regs = of_get_child_by_name(dev->of_node, "regulators");
 	if (!regs) {
@@ -242,6 +523,11 @@ static int s2mpb02_probe(struct i2c_client *client)
 	}
 
 	of_node_put(regs);
+
+	ret = s2mpb02_flash_init(dev, pmic);
+	if (ret)
+		return ret;
+
 	return 0;
 }
 
