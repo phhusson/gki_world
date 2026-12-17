@@ -72,6 +72,44 @@
 			qcom,tlmm-gpio1 = <&tlmm_gpio1>;
 			qcom,tlmm-gpio23 = <&tlmm_gpio23>;
 		};
+
+		vibrator {
+			compatible = "htc,msm7200a-dex-vibra";
+		};
+	};
+
+	vreg_bma150: regulator-bma150 {
+		compatible = "regulator-fixed";
+		regulator-name = "vreg-bma150";
+		regulator-min-microvolt = <2600000>;
+		regulator-max-microvolt = <2600000>;
+		regulator-always-on;
+	};
+
+	i2c0: i2c-gpio-0 {
+		compatible = "i2c-gpio";
+		sda-gpios = <&tlmm 61 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&tlmm 60 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <5>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		accelerometer@38 {
+			compatible = "bosch,bma150";
+			reg = <0x38>;
+			vdd-supply = <&vreg_bma150>;
+			vddio-supply = <&vreg_bma150>;
+		};
+
+		microp-klt@66 {
+			compatible = "htc,microp-klt";
+			reg = <0x66>;
+		};
+
+		microp-ksc@67 {
+			compatible = "htc,microp-ksc";
+			reg = <0x67>;
+		};
 	};
 	vreg_wlan_3v3: regulator-wlan-3v3 {
 		compatible = "regulator-fixed";

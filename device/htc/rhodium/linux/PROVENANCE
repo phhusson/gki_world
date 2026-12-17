@@ -10,6 +10,7 @@ patches:
   - patches/0002-arm-dts-qcom-add-rhodium-dtb.patch
   - patches/0003-power-supply-htc-rhodium-battery.patch
   - patches/0004-wifi-brcmfmac-bcm4325-support.patch
+  - patches/0005-mfd-htc-microp.patch
 notes: >-
   Board-specific Linux 6.18.65 support for the HTC Touch Pro2 (Rhodium);
   shared MSM7200A SoC patches live in soc/qcom/msm7200a/linux.  patches/0001
@@ -20,5 +21,9 @@ notes: >-
   and charge_behaviour control via htc-dex, calibrated from WinCE battery.dll).
   patches/0004 adds Broadcom BCM4325D1 (SDIO 0x02d0:0x4325, ARM7TDMI +
   PCMCIA/SDIO core, BDC v1 / event v1, legacy WLC_SCAN + BSS info v108)
-  support to mainline brcmfmac.  board.dts is copied into the patched kernel
-  tree as arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts.
+  support to mainline brcmfmac.  patches/0005 adds the HTC MicroP I2C driver
+  (htc-microp) for both endpoints: MicroP-KLT (0x66: IIO ambient light sensor
+  and keyboard backlight LED, verified from WinCE backlight_seid.dll) and
+  MicroP-KSC (0x67: QWERTY keypad input FIFO and clamshell slide switch,
+  verified from WinCE keypad.dll).  board.dts is copied into the patched
+  kernel tree as arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts.

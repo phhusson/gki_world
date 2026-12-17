@@ -17,6 +17,11 @@ via Windows Mobile → headless HaRET → U-Boot 2ndstage → `fastboot boot`.
 | Battery & USB charger (`htc,rhodium-battery`) | Working | Child of `htc-dex`: exposes `battery` (mV, uA, temp, capacity, status, `charge_behaviour` auto/inhibit-charge) + `usb` (online, 500 mA), calibrated from WinCE `battery.dll` |
 | Display (`qcom,msm7200a-mdp`) | Working | Minimal MDP 2.2/3.0 DRM/KMS (`drivers/gpu/drm/tiny/qcom-mdp2.c`, `0xaa200000`, VIC IRQ 19): `480x800` `fbcon`, `/dev/fb0`, `/dev/dri/card0`, double buffering and dynamic stride updates verified |
 | Clocks & TLMM GPIO (`clk-msm7200a`, `gpio-msm7200a`) | Working | `CLK_CTL` (`0xa8600000`) SDCC1/2 dividers + 122-pin TLMM GPIO/pinmux over `0xa9000000..0xa9300000` |
+| I2C bus (`i2c-gpio` on GPIO 60/61) | Working | Mainline `i2c-gpio` on SCL=GPIO 60, SDA=GPIO 61 (`/dev/i2c-0`) |
+| Accelerometer (`bosch,bma150` at `0x38`) | Working | Unmodified mainline `bma180` IIO driver (`in_accel_{x,y,z}_raw`, `in_temp_raw`); verified live at 1500 Hz BW with vibrator oscillation |
+| MicroP-KLT (`htc,microp-klt` at `0x66`) | Working | `htc-microp`: FW `0x0a88`, IIO ambient light sensor (`in_illuminance_raw`, reg `0x22`/`0x31`) + `rhodium::kbd_backlight` LED (reg `0x23`) |
+| MicroP-KSC (`htc,microp-ksc` at `0x67`) | Working | `htc-microp`: FW `0x0488`, QWERTY keypad FIFO (reg `0x10`) + `SW_KEYPAD_SLIDE` clamshell switch (reg `0x11`) via `input` |
+| Vibrator (`htc,msm7200a-dex-vibra`) | Working | Child of `htc-dex` (DEX `0x17`/`0x18`, verified from `OEM_Misc.dll`): `FF_RUMBLE` input + `/sys/class/leds/vibrator` |
 | SDCC1 + Wi-Fi (`mmci-pl18x` + `brcmfmac`) | Working | Mainline `mmci` (QCOM PIO) on SDCC1 (`0xa0400000`, IRQ 24) + `mmc-pwrseq-simple` (GPIO 93 `WL_REG_ON`); Broadcom BCM4325D1 (`0x02d0:0x4325`) firmware `4.216.72.0` boots, brings up `wlan0`, and scans 2.4 GHz APs |
 | USB gadget (`ci_hdrc.0` at `0xa0800000`, IRQ 47) | Working | Enumerates `gkiw-adbd` (`18d1:4ee7`, serial `rhodium-4117b362`) + FunctionFS ADB shell |
 | `pstore`/`ramoops` (`0x27e00000`, 1 MiB) | Registered | Live at runtime; note that HTC SPL / Windows Mobile zeroes EBI1 Bank 1 on reset, so `ramoops` does not persist across a full reboot through Windows Mobile |

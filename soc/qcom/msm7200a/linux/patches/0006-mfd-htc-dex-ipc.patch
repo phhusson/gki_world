@@ -1,5 +1,5 @@
 diff --git a/drivers/mfd/Kconfig b/drivers/mfd/Kconfig
-index ae39cbf31..6a59613d9 100644
+index ae39cbf31..d2efcbc0d 100644
 --- a/drivers/mfd/Kconfig
 +++ b/drivers/mfd/Kconfig
 @@ -1253,6 +1253,16 @@ config MFD_PM8XXX
@@ -20,7 +20,7 @@ index ae39cbf31..6a59613d9 100644
  	tristate "Qualcomm Resource Power Manager (RPM)"
  	depends on ARCH_QCOM && OF
 diff --git a/drivers/mfd/Makefile b/drivers/mfd/Makefile
-index 865e9f12f..656b921a2 100644
+index 865e9f12f..f55f310b4 100644
 --- a/drivers/mfd/Makefile
 +++ b/drivers/mfd/Makefile
 @@ -213,6 +213,7 @@ obj-$(CONFIG_MFD_SI476X_CORE)	+= si476x-core.o
@@ -33,10 +33,10 @@ index 865e9f12f..656b921a2 100644
  obj-$(CONFIG_TPS65911_COMPARATOR)	+= tps65911-comparator.o
 diff --git a/drivers/mfd/htc-dex.c b/drivers/mfd/htc-dex.c
 new file mode 100644
-index 000000000..296e1568b
+index 000000000..0402e39d8
 --- /dev/null
 +++ b/drivers/mfd/htc-dex.c
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,231 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * HTC WinCE AMSS DEX (proc_comm_wince) MFD core driver for Qualcomm MSM7200A.
@@ -79,19 +79,13 @@ index 000000000..296e1568b
 +	raw_spinlock_t atomic_lock;
 +};
 +
-+static int htc_dex_xfer_locked(struct htc_dex *dex, u8 cmd, const u32 *data_in,
-+			       u32 *data_out, bool atomic)
++static int htc_dex_xfer_locked(struct htc_dex *dex, u32 cmd_word,
++			       u32 data_in, u32 *data_out, bool atomic)
 +{
-+	u32 cmd_word = cmd;
 +	u32 serial, status, out;
 +	int elapsed_us = 0;
 +
-+	if (data_in) {
-+		cmd_word |= HTC_DEX_CMD_HAS_DATA;
-+		writel(*data_in, dex->smem + DEX_DATA_IN);
-+	} else {
-+		writel(0, dex->smem + DEX_DATA_IN);
-+	}
++	writel(data_in, dex->smem + DEX_DATA_IN);
 +
 +	serial = readl(dex->smem + DEX_SERIAL) + 1;
 +	writel(cmd_word, dex->smem + DEX_COMMAND);
@@ -100,8 +94,8 @@ index 000000000..296e1568b
 +
 +	while (readl(dex->smem + DEX_SERIAL_CHECK) != serial) {
 +		if (elapsed_us >= DEX_TIMEOUT_US) {
-+			dev_err(dex->dev, "DEX cmd 0x%02x timed out (serial %u)\n",
-+				cmd, serial);
++			dev_err(dex->dev, "DEX cmd 0x%03x timed out (serial %u)\n",
++				cmd_word, serial);
 +			return -ETIMEDOUT;
 +		}
 +		if (atomic) {
@@ -119,8 +113,8 @@ index 000000000..296e1568b
 +	writel(0, dex->smem + DEX_DATA_OUT);
 +
 +	if (status & HTC_DEX_STATUS_FAIL) {
-+		dev_warn(dex->dev, "DEX cmd 0x%02x failed (status 0x%08x)\n",
-+			 cmd, status);
++		dev_warn(dex->dev, "DEX cmd 0x%03x failed (status 0x%08x)\n",
++			 cmd_word, status);
 +		return -EIO;
 +	}
 +
@@ -130,25 +124,36 @@ index 000000000..296e1568b
 +	return 0;
 +}
 +
-+int htc_dex_call(struct htc_dex *dex, u8 cmd, const u32 *data_in, u32 *data_out)
++int htc_dex_call_raw(struct htc_dex *dex, u32 cmd_word, u32 data_in,
++		     u32 *data_out)
 +{
 +	int ret;
 +
 +	mutex_lock(&dex->lock);
-+	ret = htc_dex_xfer_locked(dex, cmd, data_in, data_out, false);
++	ret = htc_dex_xfer_locked(dex, cmd_word, data_in, data_out, false);
 +	mutex_unlock(&dex->lock);
 +	return ret;
++}
++EXPORT_SYMBOL_GPL(htc_dex_call_raw);
++
++int htc_dex_call(struct htc_dex *dex, u8 cmd, const u32 *data_in, u32 *data_out)
++{
++	u32 cmd_word = cmd | (data_in ? HTC_DEX_CMD_HAS_DATA : 0);
++
++	return htc_dex_call_raw(dex, cmd_word, data_in ? *data_in : 0, data_out);
 +}
 +EXPORT_SYMBOL_GPL(htc_dex_call);
 +
 +int htc_dex_call_atomic(struct htc_dex *dex, u8 cmd, const u32 *data_in,
 +			u32 *data_out)
 +{
++	u32 cmd_word = cmd | (data_in ? HTC_DEX_CMD_HAS_DATA : 0);
 +	unsigned long flags;
 +	int ret;
 +
 +	raw_spin_lock_irqsave(&dex->atomic_lock, flags);
-+	ret = htc_dex_xfer_locked(dex, cmd, data_in, data_out, true);
++	ret = htc_dex_xfer_locked(dex, cmd_word, data_in ? *data_in : 0,
++				  data_out, true);
 +	raw_spin_unlock_irqrestore(&dex->atomic_lock, flags);
 +	return ret;
 +}
@@ -160,7 +165,7 @@ index 000000000..296e1568b
 +	int ret;
 +
 +	mutex_lock(&dex->lock);
-+	ret = htc_dex_xfer_locked(dex, HTC_DEX_CMD_GET_BATTERY, NULL, NULL,
++	ret = htc_dex_xfer_locked(dex, HTC_DEX_CMD_GET_BATTERY, 0, NULL,
 +				  false);
 +	if (!ret) {
 +		raw->batt_id = readw(batt + 0);
@@ -265,10 +270,10 @@ index 000000000..296e1568b
 +MODULE_LICENSE("GPL");
 diff --git a/include/linux/mfd/htc-dex.h b/include/linux/mfd/htc-dex.h
 new file mode 100644
-index 000000000..c6d7f80bf
+index 000000000..b9ccf977c
 --- /dev/null
 +++ b/include/linux/mfd/htc-dex.h
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,65 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * HTC WinCE AMSS DEX (proc_comm_wince) shared-memory IPC MFD interface.
@@ -302,9 +307,13 @@ index 000000000..c6d7f80bf
 +#define HTC_DEX_STATUS_FAIL		BIT(9)
 +
 +/* Well-known HTC WinCE AMSS DEX commands */
++#define HTC_DEX_CMD_PMIC_VIB_ON		0x04
++#define HTC_DEX_CMD_PMIC_VIB_OFF	0x05
 +#define HTC_DEX_CMD_POWER_OFF		0x14
 +#define HTC_DEX_CMD_PMIC_REG_ON		0x15
 +#define HTC_DEX_CMD_PMIC_REG_OFF	0x16
++#define HTC_DEX_CMD_VIB_ON		0x17
++#define HTC_DEX_CMD_VIB_OFF		0x18
 +#define HTC_DEX_CMD_GET_BATTERY		0x8a
 +#define HTC_DEX_CMD_NOTIFY_REBOOT	0x8e
 +
@@ -321,6 +330,8 @@ index 000000000..c6d7f80bf
 +struct htc_dex *htc_dex_get(struct device *dev);
 +int htc_dex_call(struct htc_dex *dex, u8 cmd, const u32 *data_in,
 +		 u32 *data_out);
++int htc_dex_call_raw(struct htc_dex *dex, u32 cmd_word, u32 data_in,
++		     u32 *data_out);
 +int htc_dex_call_atomic(struct htc_dex *dex, u8 cmd, const u32 *data_in,
 +			u32 *data_out);
 +int htc_dex_read_batt_raw(struct htc_dex *dex, struct htc_dex_batt_raw *raw);
