@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Archos 55 Diamond Selfie (AC55DISELFIE), MSM8937 / Snapdragon 430.
+ *
+ * Minimal development tree for the first mainline boot: peripheral-mode USB
+ * (ChipIdea + 28nm Femto PHY), eMMC on SDCC1, the RPM regulators those need,
+ * and ramoops/pstore.  Display, WiFi/BT, modem, battery reporting and the
+ * PMI8950 charger are deliberately not populated yet.
+ *
+ * Board IDs come from the stock QRD SKU1 DTB (msm-id 0x126, board-id
+ * 0x2000b).  Reserved windows and the memory map are documented in
+ * device/archos/ac55diselfie/harness/2ndstage.conf; the boot image layout
+ * lives in soc/qcom/msm8937/linux/mklinuximg.sh.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/arm/qcom,ids.h>
+
+#include "msm8937.dtsi"
+#include "pm8937.dtsi"
+#include "pmi8950.dtsi"
+
+/ {
+	model = "Archos 55 Diamond Selfie";
+	compatible = "archos,ac55diselfie", "qcom,msm8937";
+	chassis-type = "handset";
+
+	qcom,msm-id = <QCOM_ID_MSM8937 0x0>;
+	qcom,board-id = <0x2000b 0x0>;
+
+	aliases {
+		mmc0 = &sdhc_1;
+	};
+
+	/*
+	 * VPH is the battery rail feeding the PMIC SMPA/LDO input groups; it
+	 * is on once the PMIC is out of reset.  A fixed 3.7 V models the
+	 * nominal battery (stock profile: 3.4-4.4 V); nothing reprograms it.
+	 */
+	vph_pwr: vph-pwr-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vph_pwr";
+		regulator-min-microvolt = <3700000>;
+		regulator-max-microvolt = <3700000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+};
+
+&{/reserved-memory} {
+	/*
+	 * Linux pstore/ramoops.  Same window the 2ndstage reads back for its
+	 * `oem pstore` command (GKIW_PSTORE_ADDR/SIZE in 2ndstage.conf), so a
+	 * Linux crash is readable with `gkiw-fastboot pstore` after the reset.
+	 *
+	 * mem-type = <0> is MEM_TYPE_WCOMBINE, which ram_core.c maps through
+	 * pgprot_writecombine() to MT_NORMAL_NC: Normal, non-cacheable.  That
+	 * keeps every write landing in DRAM for the 2ndstage to read after a
+	 * reset, while still permitting unaligned accesses.
+	 *
+	 * Do NOT use mem-type = <1> (MEM_TYPE_NONCACHED -> MT_DEVICE_nGnRnE).
+	 * Device memory traps unaligned accesses, and the pmsg user-write path
+	 * (persistent_ram_update_user() -> copy_from_user()) stores straight
+	 * into buffer->data, which sits at offset 12 in the zone and so is
+	 * only 4-byte aligned.  The first /dev/pmsg0 write then takes an
+	 * alignment fault on its STP and panics in /init before the USB gadget
+	 * is ever set up.
+	 */
+	ramoops@9d000000 {
+		compatible = "ramoops";
+		reg = <0x0 0x9d000000 0x0 0x100000>;
+		mem-type = <0>;
+		record-size = <0x20000>;
+		console-size = <0x60000>;
+		ftrace-size = <0x20000>;
+		pmsg-size = <0x20000>;
+		no-map;
+	};
+
+	/* Mapped and reserved: init writes boot-progress markers here. */
+	gkiw_marker@9c000000 {
+		reg = <0x0 0x9c000000 0x0 0x1000>;
+	};
+
+	/* 2ndstage persistent console log; Linux must never touch it. */
+	gkiw_log@9f100000 {
+		reg = <0x0 0x9f100000 0x0 0x20000>;
+		no-map;
+	};
+};
+
+/*
+ * USB: ChipIdea controller + 28nm Femto PHY, peripheral only.  VBUS
+ * detection comes from the controller's OTGSC BSV bit (ci_handle_vbus_change
+ * / ci_udc_enable_vbus_irq), so no extcon is needed; the PMI8950 charger has
+ * no mainline driver and the 2ndstage fastboot loop enumerates the same way.
+ *
+ * The MSM8937 USB HS system clock table has no 80 MHz entry (the dtsi
+ * default assigned rate); request the 100 MHz (GPLL0/8) the loader already
+ * programs.
+ */
+&usb {
+	dr_mode = "peripheral";
+	assigned-clock-rates = <100000000>;
+	status = "okay";
+};
+
+&usb_hs_phy {
+	/*
+	 * Stock DT mapping: hsusb_vdd_dig = L2 1.2 V, HSUSB_1p8 = L7 1.8 V,
+	 * HSUSB_3p3 = L13 3.075 V.
+	 */
+	vdd-supply = <&pm8937_l2>;
+	vdda1p8-supply = <&pm8937_l7>;
+	vdda3p3-supply = <&pm8937_l13>;
+	status = "okay";
+};
+
+/* eMMC on SDCC1 (stock: VCC 2.9 V on L8, VCCQ 1.8 V on L5, HS400 1.8 V). */
+&sdhc_1 {
+	vmmc-supply = <&pm8937_l8>;
+	vqmmc-supply = <&pm8937_l5>;
+	status = "okay";
+};
+
+/*
+ * RPM regulators: only the rails the first boot consumes (USB PHY L2/L7/L13,
+ * eMMC L5/L8) plus their SMPA parents, at the stock QRD SKU1 voltages.
+ * S1-S4 stay undeclared so Linux never touches the CPU rails; S5 and the
+ * SPMI-side regulators are left to the bootloader.
+ */
+&rpm_requests {
+	regulators-0 {
+		compatible = "qcom,rpm-pm8937-regulators";
+
+		vdd_s3-supply = <&vph_pwr>;
+		vdd_s4-supply = <&vph_pwr>;
+
+		vdd_l2_l23-supply = <&pm8937_s3>;
+		vdd_l4_l5_l6_l7_l16-supply = <&pm8937_s4>;
+		vdd_l8_l11_l12_l17_l22-supply = <&vph_pwr>;
+		vdd_l9_l10_l13_l14_l15_l18-supply = <&vph_pwr>;
+
+		pm8937_s3: s3 {
+			regulator-min-microvolt = <1300000>;
+			regulator-max-microvolt = <1300000>;
+		};
+
+		pm8937_s4: s4 {
+			regulator-min-microvolt = <2050000>;
+			regulator-max-microvolt = <2050000>;
+		};
+
+		pm8937_l2: l2 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+		};
+
+		pm8937_l5: l5 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		pm8937_l7: l7 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		pm8937_l8: l8 {
+			regulator-min-microvolt = <2850000>;
+			regulator-max-microvolt = <2900000>;
+		};
+
+		pm8937_l13: l13 {
+			regulator-min-microvolt = <3075000>;
+			regulator-max-microvolt = <3075000>;
+		};
+	};
+};
+
+&sleep_clk {
+	clock-frequency = <32768>;
+};
+
+&xo_board {
+	clock-frequency = <19200000>;
+};
+
+&tlmm {
+	gpio-reserved-ranges = <0 4>, <20 4>;
+};

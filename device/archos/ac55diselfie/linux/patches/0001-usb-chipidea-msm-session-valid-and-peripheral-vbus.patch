@@ -1,0 +1,68 @@
+diff --git a/drivers/usb/chipidea/ci_hdrc_msm.c b/drivers/usb/chipidea/ci_hdrc_msm.c
+index 3ab3daa78..d2c1be0aa 100644
+--- a/drivers/usb/chipidea/ci_hdrc_msm.c
++++ b/drivers/usb/chipidea/ci_hdrc_msm.c
+@@ -5,6 +5,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/usb/chipidea.h>
++#include <linux/usb/otg.h>
+ #include <linux/clk.h>
+ #include <linux/reset.h>
+ #include <linux/mfd/syscon.h>
+@@ -114,14 +115,25 @@ static int ci_hdrc_msm_notify_event(struct ci_hdrc *ci, unsigned event)
+ 			hw_write_id_reg(ci, HS_PHY_GENCONFIG_2,
+ 					HS_PHY_ULPI_TX_PKT_EN_CLR_FIX, 0);
+ 
+-		if (!IS_ERR(ci->platdata->vbus_extcon.edev) || ci->role_switch) {
+-			hw_write_id_reg(ci, HS_PHY_GENCONFIG_2,
+-					HS_PHY_SESS_VLD_CTRL_EN,
+-					HS_PHY_SESS_VLD_CTRL_EN);
+-			hw_write(ci, OP_USBCMD, HSPHY_SESS_VLD_CTRL,
+-				 HSPHY_SESS_VLD_CTRL);
+-
+-		}
++		/*
++		 * Declare the USB session valid by configuration rather than
++		 * waiting for the PHY's BSV detector: GENCONFIG_2
++		 * SESS_VLD_CTRL_EN + USBCMD SESS_VLD_CTRL.  This mirrors the
++		 * stock loader (LK target_usb_init()) and the 2ndstage U-Boot,
++		 * which both enable session-valid control unconditionally on
++		 * these SoCs.  It is required on boards whose 28nm femtophy
++		 * never asserts OTGSC BSV even with VBUS present (observed on
++		 * the Archos AC55DISELFIE): without it the session stays
++		 * invalid, the D+ pull-up never reaches the host and the
++		 * gadget never enumerates.  Boards with a vbus extcon or a
++		 * role switch already had this enabled; for the rest this
++		 * matches the stock loaders' behaviour.
++		 */
++		hw_write_id_reg(ci, HS_PHY_GENCONFIG_2,
++				HS_PHY_SESS_VLD_CTRL_EN,
++				HS_PHY_SESS_VLD_CTRL_EN);
++		hw_write(ci, OP_USBCMD, HSPHY_SESS_VLD_CTRL,
++			 HSPHY_SESS_VLD_CTRL);
+ 		break;
+ 	case CI_HDRC_CONTROLLER_STOPPED_EVENT:
+ 		dev_dbg(dev, "CI_HDRC_CONTROLLER_STOPPED_EVENT received\n");
+@@ -192,6 +204,21 @@ static int ci_hdrc_msm_probe(struct platform_device *pdev)
+ 			  CI_HDRC_OVERRIDE_PHY_CONTROL;
+ 	ci->pdata.notify_event = ci_hdrc_msm_notify_event;
+ 
++	/*
++	 * Peripheral-only boards (dr_mode = "peripheral") have no ID pin,
++	 * extcon or role switch, and some of them (e.g. the Archos
++	 * AC55DISELFIE) have a 28nm femtophy whose BSV detector never
++	 * asserts.  Declare the controller non-OTG and VBUS permanently
++	 * active -- the ci_hdrc_npcm pattern -- so the gadget is marked
++	 * connected at probe and ci_udc_start() pulls up when the gadget
++	 * driver binds, instead of waiting for a BSV event that never
++	 * comes.
++	 */
++	if (usb_get_dr_mode(&pdev->dev) == USB_DR_MODE_PERIPHERAL) {
++		ci->pdata.flags |= CI_HDRC_DUAL_ROLE_NOT_OTG |
++				   CI_HDRC_FORCE_VBUS_ACTIVE_ALWAYS;
++	}
++
+ 	reset = devm_reset_control_get(&pdev->dev, "core");
+ 	if (IS_ERR(reset))
+ 		return PTR_ERR(reset);
