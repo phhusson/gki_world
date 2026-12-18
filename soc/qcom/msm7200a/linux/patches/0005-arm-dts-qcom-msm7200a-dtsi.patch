@@ -1,9 +1,9 @@
 diff --git a/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
 new file mode 100644
-index 000000000..8938fd26b
+index 000000000..f56095e2c
 --- /dev/null
 +++ b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,162 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A (ARM1136EJ-S / ARMv6) SoC device tree.
@@ -103,6 +103,18 @@ index 000000000..8938fd26b
 +			reg = <0xa0400000 0x1000>;
 +			interrupts = <24 IRQ_TYPE_LEVEL_HIGH>;
 +			clocks = <&clkc 1>, <&clkc 0>;
++			clock-names = "mclk", "apb_pclk";
++			bus-width = <4>;
++			max-frequency = <25000000>;
++			status = "disabled";
++		};
++
++		sdcc2: mmc@a0500000 {
++			compatible = "arm,pl18x", "arm,primecell";
++			arm,primecell-periphid = <0x00051180>;
++			reg = <0xa0500000 0x1000>;
++			interrupts = <26 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&clkc 3>, <&clkc 2>;
 +			clock-names = "mclk", "apb_pclk";
 +			bus-width = <4>;
 +			max-frequency = <25000000>;

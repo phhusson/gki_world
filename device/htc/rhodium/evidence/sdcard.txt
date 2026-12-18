@@ -1,0 +1,56 @@
+# Live microSD (SDCC2) Bringup Evidence — HTC Touch Pro2 (Rhodium / MSM7200A)
+
+Hardware configuration verified from WinCE SDHC.dll:
+- Controller: SDCC2 (PL180 / ARM PrimeCell `0x00051180`) at `0xa0500000`, VIC IRQ 26
+- Clocks: `sdc2_h_clk` (`GLBL_CLK_ENA BIT(8)`) and `sdc2_clk` (`SDC2_MD=0xa8`, `SDC2_NS=0xac`),
+  with boot-time hardware divider rate detection in `clk-msm7200a`
+- Pinmux: TLMM GPIO 62..67 (`cfg=0x48`, ALT2)
+- Card detect: TLMM GPIO 38 (`GPIO_ACTIVE_LOW | GPIO_PULL_UP`)
+- VDD supply: `vreg_gp6` (2.85 V via `htc-dex-regulator`, PMIC BIT 23)
+
+## Boot & Enumeration (`dmesg`)
+```
+[    0.143524] clk-msm7200a a8600000.clock-controller: MSM7200A SDCC clock controller registered
+[    1.940423] mmci-pl18x a0400000.mmc: allocated mmc-pwrseq
+[    1.950468] mmci-pl18x a0500000.mmc: Got CD GPIO
+[    1.964523] mmci-pl18x a0400000.mmc: mmc0: PL180 manf 51 rev0 at 0xa0400000 irq 23,0 (pio)
+[    1.980730] mmci-pl18x a0500000.mmc: mmc1: PL180 manf 51 rev0 at 0xa0500000 irq 24,0 (pio)
+[    2.323183] mmc1: host does not support reading read-only switch, assuming write-enable
+[    2.337658] mmc1: new SDXC card at address b368
+[    2.346995] mmcblk1: mmc1:b368 NCard 58.2 GiB
+[    2.430253]  mmcblk1: p1
+```
+
+## Bus State (`/sys/kernel/debug/mmc1/ios`)
+```
+clock:          25000000 Hz
+actual clock:   25000000 Hz
+vdd:            16 (2.8 ~ 2.9 V)
+bus mode:       2 (push-pull)
+chip select:    0 (don't care)
+power mode:     2 (on)
+bus width:      2 (4 bits)
+timing spec:    0 (legacy)
+signal voltage: 3.30 V
+driver type:    0 (driver type B)
+```
+
+## Raw Read & Read-Only Mount Verification
+```
+/dev/mmcblk1   (61069312 1K-blocks)
+/dev/mmcblk1p1 (61068288 1K-blocks)
+
+$ dd if=/dev/mmcblk1 of=/dev/null bs=65536 count=64
+64+0 records in
+64+0 records out
+
+$ mount -o ro /dev/mmcblk1p1 /mnt/sd && ls -la /mnt/sd && umount /mnt/sd
+total 64
+drwxr-xr-x    2 0        0            32768 Jan  1  1970 .
+drwxr-xr-x    3 0        0               60 Dec 18 15:29 ..
+-rwxr-xr-x    1 0        0             1232 Dec 18 15:16 EncFiltLog.menc
+
+$ cat /proc/interrupts | grep mmci
+ 23:       9196 msm7k-vic  24 Level     mmci-pl18x (cmd)
+ 24:       4442 msm7k-vic  26 Level     mmci-pl18x (cmd)
+```

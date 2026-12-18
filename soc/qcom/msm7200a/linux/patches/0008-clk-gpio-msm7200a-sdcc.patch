@@ -30,10 +30,10 @@ index 61ec08404..24da03e83 100644
  obj-$(CONFIG_COMMON_CLK_SI544)		+= clk-si544.o
 diff --git a/drivers/clk/clk-msm7200a.c b/drivers/clk/clk-msm7200a.c
 new file mode 100644
-index 000000000..98685071b
+index 000000000..d6e596dfb
 --- /dev/null
 +++ b/drivers/clk/clk-msm7200a.c
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,348 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A CLK_CTL (0xa8600000) SDCC clock provider.
@@ -266,6 +266,20 @@ index 000000000..98685071b
 +	struct clk_hw_onecell_data *onecell;
 +};
 +
++static unsigned long msm7200a_detect_rate(void __iomem *base, u32 md_off, u32 ns_off)
++{
++	u32 md = readl(base + md_off);
++	u32 ns = readl(base + ns_off) & ~SDC_NS_EN_MASK;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(msm7200a_sdc_rates); i++) {
++		if (msm7200a_sdc_rates[i].md == md &&
++		    (msm7200a_sdc_rates[i].ns & ~SDC_NS_EN_MASK) == ns)
++			return msm7200a_sdc_rates[i].rate;
++	}
++	return 0;
++}
++
 +static int msm7200a_clk_probe(struct platform_device *pdev)
 +{
 +	struct device *dev = &pdev->dev;
@@ -310,7 +324,7 @@ index 000000000..98685071b
 +	cc->sdc1.lock = &cc->lock;
 +	cc->sdc1.md_off = SDC1_MD_REG;
 +	cc->sdc1.ns_off = SDC1_NS_REG;
-+	cc->sdc1.cur_rate = 400000;
++	cc->sdc1.cur_rate = msm7200a_detect_rate(cc->base, SDC1_MD_REG, SDC1_NS_REG);
 +	ret = devm_clk_hw_register(dev, &cc->sdc1.hw);
 +	if (ret)
 +		return ret;
@@ -336,7 +350,7 @@ index 000000000..98685071b
 +	cc->sdc2.lock = &cc->lock;
 +	cc->sdc2.md_off = SDC2_MD_REG;
 +	cc->sdc2.ns_off = SDC2_NS_REG;
-+	cc->sdc2.cur_rate = 400000;
++	cc->sdc2.cur_rate = msm7200a_detect_rate(cc->base, SDC2_MD_REG, SDC2_NS_REG);
 +	ret = devm_clk_hw_register(dev, &cc->sdc2.hw);
 +	if (ret)
 +		return ret;
