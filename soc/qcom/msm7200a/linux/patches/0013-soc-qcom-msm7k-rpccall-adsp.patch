@@ -1,0 +1,1246 @@
+diff --git a/drivers/soc/qcom/Kconfig b/drivers/soc/qcom/Kconfig
+index 2caadbbcf..c2e00e314 100644
+--- a/drivers/soc/qcom/Kconfig
++++ b/drivers/soc/qcom/Kconfig
+@@ -295,6 +295,22 @@ config QCOM_PBS
+ 	  This module provides the APIs to the client drivers that wants to send the
+ 	  PBS trigger event to the PBS RAM.
+ 
++config QCOM_MSM7K_RPCCALL
++	tristate "Qualcomm MSM7200A SMD RPCCALL / ONCRPC transport"
++	depends on ARCH_QCOM && OF
++	help
++	  Support for the Qualcomm MSM7200A Shared Memory Driver (SMD) RPCCALL
++	  channel with RPC Router v1 framing and ONCRPC v2 client/callback
++	  dispatch. Required for modem-managed audio and camera services.
++
++config QCOM_MSM7K_ADSP
++	tristate "Qualcomm MSM7200A QDSP5 ADSP RTOS mailbox driver"
++	depends on QCOM_MSM7K_RPCCALL
++	help
++	  Support for the Qualcomm MSM7200A QDSP5 ADSP RTOS mailbox and
++	  module lifecycle manager, shared by audio recording (AUDRECTASK)
++	  and camera video front-end (VFETASK).
++
+ endmenu
+ 
+ config QCOM_UBWC_CONFIG
+diff --git a/drivers/soc/qcom/Makefile b/drivers/soc/qcom/Makefile
+index b7f1d2a57..e06ae123f 100644
+--- a/drivers/soc/qcom/Makefile
++++ b/drivers/soc/qcom/Makefile
+@@ -39,4 +39,6 @@ obj-$(CONFIG_QCOM_ICC_BWMON)	+= icc-bwmon.o
+ qcom_ice-objs			+= ice.o
+ obj-$(CONFIG_QCOM_INLINE_CRYPTO_ENGINE)	+= qcom_ice.o
+ obj-$(CONFIG_QCOM_PBS) +=	qcom-pbs.o
++obj-$(CONFIG_QCOM_MSM7K_RPCCALL) += msm7k-rpccall.o
++obj-$(CONFIG_QCOM_MSM7K_ADSP) += msm7k-adsp.o
+ obj-$(CONFIG_QCOM_UBWC_CONFIG) += ubwc_config.o
+diff --git a/drivers/soc/qcom/msm7k-adsp.c b/drivers/soc/qcom/msm7k-adsp.c
+new file mode 100644
+index 000000000..45cc4ec73
+--- /dev/null
++++ b/drivers/soc/qcom/msm7k-adsp.c
+@@ -0,0 +1,497 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A QDSP5 ADSP RTOS driver.
++ *
++ * Manages QDSP5 module enable/disable via ADSP_RTOS_ATOM / ADSP_RTOS_MTOA
++ * ONCRPC and provides serialized access to the QDSP5 shared memory command
++ * and message mailboxes (0xac000000..0xacd00000, IRQ 10).
++ *
++ * IMPORTANT: QDSP5 MMIO registers must never be accessed when no module is
++ * enabled, because the modem clock-gates the ADSP AHB bus when idle.
++ */
++
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/soc/qcom/msm7k-adsp.h>
++#include <linux/soc/qcom/msm7k-rpccall.h>
++#include <linux/spinlock.h>
++
++#define ADSP_WRITE_CTRL		0x400034
++#define ADSP_READ_CTRL		0x400038
++#define ADSP_MUTEX_REG		0xc0000c
++#define ADSP_IRQ_DOORBELL	0xc00200
++
++#define ADSP_RTOS_CMD_REGISTER	0
++#define ADSP_RTOS_CMD_ENABLE	1
++#define ADSP_RTOS_CMD_DISABLE	2
++#define ADSP_RTOS_PROC_APPS	2
++
++#define ADSP_MTOA_EV_MOD_READY	0
++#define ADSP_MTOA_EV_MOD_DIS	1
++
++#define ADSP_MAX_MODULES	48
++#define ADSP_MAX_TASKS		32
++#define ADSP_MAX_MSG_U16	64
++
++struct msm7k_adsp_task {
++	msm7k_adsp_msg_cb_t cb;
++	void *priv;
++};
++
++struct msm7k_adsp {
++	struct device *dev;
++	struct msm7k_rpc *rpc;
++	void __iomem *base;
++	int irq;
++
++	struct mutex state_lock;
++	struct mutex write_lock;
++	struct mutex read_lock;
++	spinlock_t task_lock;
++
++	int active_count;
++	u32 image_id;
++	bool mod_ready[ADSP_MAX_MODULES];
++	struct completion mod_comp[ADSP_MAX_MODULES];
++
++	struct msm7k_adsp_task tasks[ADSP_MAX_TASKS];
++};
++
++static void msm7k_adsp_mtoa_cb(void *priv, u32 proc, const u32 *args, int nargs)
++{
++	struct msm7k_adsp *adsp = priv;
++	int base;
++	u32 ev, mod, img;
++
++	if (nargs < 4)
++		return;
++
++	/* Optional XDR pointer-not-null flag at args[0] */
++	base = (args[0] == 1 && nargs >= 5) ? 1 : 0;
++	ev = args[base];
++	mod = args[base + 2];
++	img = args[base + 3];
++
++	dev_dbg(adsp->dev, "ADSP_MTOA ev=%u mod=%u img=%u\n", ev, mod, img);
++
++	if (mod < ADSP_MAX_MODULES) {
++		if (ev == ADSP_MTOA_EV_MOD_READY) {
++			adsp->image_id = img;
++			adsp->mod_ready[mod] = true;
++			complete_all(&adsp->mod_comp[mod]);
++		} else if (ev == ADSP_MTOA_EV_MOD_DIS) {
++			adsp->mod_ready[mod] = false;
++			complete_all(&adsp->mod_comp[mod]);
++		}
++	}
++}
++
++static void msm7k_adsp_drain_msgs(struct msm7k_adsp *adsp)
++{
++	u16 data[ADSP_MAX_MSG_U16];
++	int limit = 32;
++
++	mutex_lock(&adsp->read_lock);
++	while (limit-- > 0) {
++		u32 ctrl, src_off, tag;
++		u8 task_id, msg_id;
++		u16 len;
++		int i;
++		msm7k_adsp_msg_cb_t cb = NULL;
++		void *priv = NULL;
++		unsigned long flags;
++
++		ctrl = readl(adsp->base + ADSP_READ_CTRL);
++		tag = ctrl & 0xe0000000U;
++		if (tag != 0xa0000000U && tag != 0xc0000000U)
++			break;
++
++		src_off = ctrl & 0x00ffffffU;
++		if (src_off < 0x400000) {
++			u16 hdr0 = readw(adsp->base + src_off);
++
++			len = readw(adsp->base + src_off + 2);
++			task_id = hdr0 >> 8;
++			msg_id = hdr0 & 0xff;
++			if (len > ADSP_MAX_MSG_U16)
++				len = ADSP_MAX_MSG_U16;
++			for (i = 0; i < len; i++)
++				data[i] = readw(adsp->base + src_off + 4 + i * 2);
++		} else {
++			u32 w0 = readl(adsp->base + src_off);
++			u16 n32 = w0 >> 16;
++
++			task_id = (w0 >> 8) & 0xff;
++			msg_id = w0 & 0xff;
++			if (n32 > ADSP_MAX_MSG_U16 / 2)
++				n32 = ADSP_MAX_MSG_U16 / 2;
++			len = n32 * 2;
++			for (i = 0; i < n32; i++) {
++				u32 v = readl(adsp->base + src_off + 4 + i * 4);
++
++				data[i * 2] = v & 0xffff;
++				data[i * 2 + 1] = v >> 16;
++			}
++		}
++
++		/* Acknowledge message buffer back to QDSP5 */
++		wmb();
++		writel(ctrl & ~0xe0000000U, adsp->base + ADSP_READ_CTRL);
++		wmb();
++		writel(1, adsp->base + ADSP_IRQ_DOORBELL);
++		for (i = 0; i < 500; i++) {
++			if ((readl(adsp->base + ADSP_READ_CTRL) & 0xe0000000U) != 0)
++				break;
++			udelay(20);
++		}
++
++		if (task_id < ADSP_MAX_TASKS) {
++			spin_lock_irqsave(&adsp->task_lock, flags);
++			cb = adsp->tasks[task_id].cb;
++			priv = adsp->tasks[task_id].priv;
++			spin_unlock_irqrestore(&adsp->task_lock, flags);
++		}
++
++		if (cb)
++			cb(priv, task_id, msg_id, data, len);
++	}
++	mutex_unlock(&adsp->read_lock);
++}
++
++static irqreturn_t msm7k_adsp_irq_thread(int irq, void *dev_id)
++{
++	struct msm7k_adsp *adsp = dev_id;
++
++	if (READ_ONCE(adsp->active_count) <= 0)
++		return IRQ_NONE;
++
++	msm7k_adsp_drain_msgs(adsp);
++	return IRQ_HANDLED;
++}
++
++static int msm7k_adsp_alloc_write(struct msm7k_adsp *adsp, u32 q_off,
++				  u32 *ctrl_out)
++{
++	u32 ctrl;
++	int i;
++
++	for (i = 0; i < 500; i++) {
++		if ((readl(adsp->base + ADSP_MUTEX_REG) & 0x30) != 0x30)
++			break;
++		udelay(50);
++	}
++
++	for (i = 0; i < 500; i++) {
++		ctrl = readl(adsp->base + ADSP_WRITE_CTRL);
++		if ((ctrl & 0xf0000000U) == 0x70000000U)
++			break;
++		udelay(50);
++	}
++	if ((ctrl & 0xf0000000U) != 0x70000000U) {
++		dev_err(adsp->dev, "ADSP write_ctrl busy: 0x%08x\n", ctrl);
++		return -EBUSY;
++	}
++
++	writel((ctrl & 0x0f000000U) | q_off | 0x80000000U,
++	       adsp->base + ADSP_WRITE_CTRL);
++	wmb();
++	writel(1, adsp->base + ADSP_IRQ_DOORBELL);
++
++	for (i = 0; i < 500; i++) {
++		ctrl = readl(adsp->base + ADSP_WRITE_CTRL);
++		if (!(ctrl & 0x80000000U))
++			break;
++		udelay(50);
++	}
++	if (ctrl & 0x8e000000U) {
++		dev_err(adsp->dev, "ADSP write alloc failed: 0x%08x\n", ctrl);
++		return -EIO;
++	}
++
++	*ctrl_out = ctrl;
++	return 0;
++}
++
++int msm7k_adsp_write_u16(struct msm7k_adsp *adsp, u32 q_off,
++			 const u16 *cmd, int count)
++{
++	u32 ctrl, dst_off;
++	int i, ret;
++
++	if (!adsp || READ_ONCE(adsp->active_count) <= 0)
++		return -ENODEV;
++
++	mutex_lock(&adsp->write_lock);
++	ret = msm7k_adsp_alloc_write(adsp, q_off, &ctrl);
++	if (ret) {
++		mutex_unlock(&adsp->write_lock);
++		return ret;
++	}
++
++	dst_off = ctrl & 0x00ffffffU;
++	for (i = 0; i < count; i++)
++		writew(cmd[i], adsp->base + dst_off + i * 2);
++	wmb();
++	writel((ctrl & 0x0f000000U) | q_off | 0x90000000U,
++	       adsp->base + ADSP_WRITE_CTRL);
++	wmb();
++	writel(1, adsp->base + ADSP_IRQ_DOORBELL);
++	mutex_unlock(&adsp->write_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(msm7k_adsp_write_u16);
++
++int msm7k_adsp_write_u32(struct msm7k_adsp *adsp, u32 q_off,
++			 const u32 *cmd, int count)
++{
++	u32 ctrl, dst_off;
++	int i, ret;
++
++	if (!adsp || READ_ONCE(adsp->active_count) <= 0)
++		return -ENODEV;
++
++	mutex_lock(&adsp->write_lock);
++	ret = msm7k_adsp_alloc_write(adsp, q_off, &ctrl);
++	if (ret) {
++		mutex_unlock(&adsp->write_lock);
++		return ret;
++	}
++
++	dst_off = ctrl & 0x00ffffffU;
++	for (i = 0; i < count; i++)
++		writel(cmd[i], adsp->base + dst_off + i * 4);
++	wmb();
++	writel((ctrl & 0x0f000000U) | q_off | 0x90000000U,
++	       adsp->base + ADSP_WRITE_CTRL);
++	wmb();
++	writel(1, adsp->base + ADSP_IRQ_DOORBELL);
++	mutex_unlock(&adsp->write_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(msm7k_adsp_write_u32);
++
++int msm7k_adsp_register_task(struct msm7k_adsp *adsp, u8 task_id,
++			     msm7k_adsp_msg_cb_t cb, void *priv)
++{
++	unsigned long flags;
++
++	if (!adsp || task_id >= ADSP_MAX_TASKS)
++		return -EINVAL;
++
++	spin_lock_irqsave(&adsp->task_lock, flags);
++	adsp->tasks[task_id].cb = cb;
++	adsp->tasks[task_id].priv = priv;
++	spin_unlock_irqrestore(&adsp->task_lock, flags);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(msm7k_adsp_register_task);
++
++void msm7k_adsp_unregister_task(struct msm7k_adsp *adsp, u8 task_id)
++{
++	unsigned long flags;
++
++	if (!adsp || task_id >= ADSP_MAX_TASKS)
++		return;
++
++	spin_lock_irqsave(&adsp->task_lock, flags);
++	adsp->tasks[task_id].cb = NULL;
++	adsp->tasks[task_id].priv = NULL;
++	spin_unlock_irqrestore(&adsp->task_lock, flags);
++}
++EXPORT_SYMBOL_GPL(msm7k_adsp_unregister_task);
++
++int msm7k_adsp_enable(struct msm7k_adsp *adsp, u32 mod_id)
++{
++	u32 reg_args[4] = { 1, ADSP_RTOS_CMD_REGISTER, ADSP_RTOS_PROC_APPS, mod_id };
++	u32 en_args[4]  = { 1, ADSP_RTOS_CMD_ENABLE,   ADSP_RTOS_PROC_APPS, mod_id };
++	int ret;
++
++	if (!adsp || mod_id >= ADSP_MAX_MODULES)
++		return -EINVAL;
++
++	mutex_lock(&adsp->state_lock);
++
++	adsp->mod_ready[mod_id] = false;
++	reinit_completion(&adsp->mod_comp[mod_id]);
++
++	ret = msm7k_rpc_call(adsp->rpc, MSM7K_RPC_PROG_ADSP_ATOM,
++			     MSM7K_RPC_VERS_ADSP_ATOM, 1,
++			     reg_args, ARRAY_SIZE(reg_args), NULL, NULL);
++	if (ret)
++		goto out;
++
++	ret = msm7k_rpc_call(adsp->rpc, MSM7K_RPC_PROG_ADSP_ATOM,
++			     MSM7K_RPC_VERS_ADSP_ATOM, 1,
++			     en_args, ARRAY_SIZE(en_args), NULL, NULL);
++	if (ret)
++		goto out;
++
++	if (!wait_for_completion_timeout(&adsp->mod_comp[mod_id],
++					 msecs_to_jiffies(1000)) ||
++	    !adsp->mod_ready[mod_id]) {
++		dev_err(adsp->dev, "timeout waiting for ADSP module %u ready\n", mod_id);
++		ret = -ETIMEDOUT;
++		goto out;
++	}
++
++	adsp->active_count++;
++	if (adsp->active_count == 1) {
++		if (adsp->irq > 0)
++			enable_irq(adsp->irq);
++		msm7k_adsp_drain_msgs(adsp);
++	}
++
++out:
++	mutex_unlock(&adsp->state_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(msm7k_adsp_enable);
++
++int msm7k_adsp_disable(struct msm7k_adsp *adsp, u32 mod_id)
++{
++	u32 dis_args[4] = { 1, ADSP_RTOS_CMD_DISABLE, ADSP_RTOS_PROC_APPS, mod_id };
++	int ret;
++
++	if (!adsp || mod_id >= ADSP_MAX_MODULES)
++		return -EINVAL;
++
++	mutex_lock(&adsp->state_lock);
++
++	if (adsp->active_count > 0) {
++		adsp->active_count--;
++		if (adsp->active_count == 0 && adsp->irq > 0)
++			disable_irq(adsp->irq);
++	}
++
++	adsp->mod_ready[mod_id] = false;
++	ret = msm7k_rpc_call(adsp->rpc, MSM7K_RPC_PROG_ADSP_ATOM,
++			     MSM7K_RPC_VERS_ADSP_ATOM, 1,
++			     dis_args, ARRAY_SIZE(dis_args), NULL, NULL);
++
++	mutex_unlock(&adsp->state_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(msm7k_adsp_disable);
++
++struct msm7k_adsp *msm7k_adsp_get(struct device *dev)
++{
++	struct device_node *np;
++	struct platform_device *pdev;
++	struct msm7k_adsp *adsp;
++
++	np = of_parse_phandle(dev->of_node, "qcom,adsp", 0);
++	if (!np)
++		np = of_find_compatible_node(NULL, NULL, "qcom,msm7200a-adsp");
++	if (!np)
++		return ERR_PTR(-ENODEV);
++
++	pdev = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!pdev)
++		return ERR_PTR(-EPROBE_DEFER);
++
++	adsp = platform_get_drvdata(pdev);
++	if (!adsp) {
++		put_device(&pdev->dev);
++		return ERR_PTR(-EPROBE_DEFER);
++	}
++
++	return adsp;
++}
++EXPORT_SYMBOL_GPL(msm7k_adsp_get);
++
++void msm7k_adsp_put(struct msm7k_adsp *adsp)
++{
++	if (adsp)
++		put_device(adsp->dev);
++}
++EXPORT_SYMBOL_GPL(msm7k_adsp_put);
++
++static int msm7k_adsp_probe(struct platform_device *pdev)
++{
++	struct msm7k_adsp *adsp;
++	int i, ret;
++
++	adsp = devm_kzalloc(&pdev->dev, sizeof(*adsp), GFP_KERNEL);
++	if (!adsp)
++		return -ENOMEM;
++
++	adsp->dev = &pdev->dev;
++	mutex_init(&adsp->state_lock);
++	mutex_init(&adsp->write_lock);
++	mutex_init(&adsp->read_lock);
++	spin_lock_init(&adsp->task_lock);
++	for (i = 0; i < ADSP_MAX_MODULES; i++)
++		init_completion(&adsp->mod_comp[i]);
++
++	adsp->rpc = msm7k_rpc_get(&pdev->dev);
++	if (IS_ERR(adsp->rpc))
++		return PTR_ERR(adsp->rpc);
++
++	adsp->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(adsp->base)) {
++		ret = PTR_ERR(adsp->base);
++		goto err_put_rpc;
++	}
++
++	adsp->irq = platform_get_irq_optional(pdev, 0);
++	if (adsp->irq > 0) {
++		ret = devm_request_threaded_irq(&pdev->dev, adsp->irq, NULL,
++						msm7k_adsp_irq_thread,
++						IRQF_ONESHOT | IRQF_NO_AUTOEN,
++						dev_name(&pdev->dev), adsp);
++		if (ret) {
++			dev_err(&pdev->dev, "failed to request ADSP IRQ %d: %d\n",
++				adsp->irq, ret);
++			goto err_put_rpc;
++		}
++	}
++
++	ret = msm7k_rpc_register_server(adsp->rpc, MSM7K_RPC_PROG_ADSP_MTOA,
++					MSM7K_RPC_VERS_ADSP_MTOA,
++					msm7k_adsp_mtoa_cb, adsp);
++	if (ret)
++		goto err_put_rpc;
++
++	platform_set_drvdata(pdev, adsp);
++	dev_info(&pdev->dev, "QDSP5 ADSP RTOS ready (irq=%d)\n", adsp->irq);
++	return 0;
++
++err_put_rpc:
++	msm7k_rpc_put(adsp->rpc);
++	return ret;
++}
++
++static void msm7k_adsp_remove(struct platform_device *pdev)
++{
++	struct msm7k_adsp *adsp = platform_get_drvdata(pdev);
++
++	msm7k_rpc_unregister_server(adsp->rpc, MSM7K_RPC_PROG_ADSP_MTOA);
++	msm7k_rpc_put(adsp->rpc);
++}
++
++static const struct of_device_id msm7k_adsp_of_match[] = {
++	{ .compatible = "qcom,msm7200a-adsp" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, msm7k_adsp_of_match);
++
++static struct platform_driver msm7k_adsp_driver = {
++	.probe = msm7k_adsp_probe,
++	.remove = msm7k_adsp_remove,
++	.driver = {
++		.name = "msm7k-adsp",
++		.of_match_table = msm7k_adsp_of_match,
++	},
++};
++module_platform_driver(msm7k_adsp_driver);
++
++MODULE_DESCRIPTION("Qualcomm MSM7200A QDSP5 ADSP RTOS mailbox driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/qcom/msm7k-rpccall.c b/drivers/soc/qcom/msm7k-rpccall.c
+new file mode 100644
+index 000000000..63a45b288
+--- /dev/null
++++ b/drivers/soc/qcom/msm7k-rpccall.c
+@@ -0,0 +1,589 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A SMD RPCCALL / ONCRPC v2 transport driver.
++ *
++ * Implements the Shared Memory Driver (SMD) RPCCALL channel (SMEM TOC entry 16)
++ * with RPC Router v1 framing and synchronous ONCRPC v2 client calls plus
++ * asynchronous modem-to-apps RPC callback dispatch.  Shared by audio (SND,
++ * AUDMGR, ADSP_RTOS) and camera (CLKREGIM, ADSP_RTOS VFE) subsystems.
++ */
++
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/soc/qcom/msm7k-rpccall.h>
++#include <linux/spinlock.h>
++
++#define SMEM_TOC_OFFSET		0x00d0
++#define SMEM_TOC_ENTRY_SIZE	16
++#define SMEM_RPCCALL_ENTRY	16
++
++#define SMD_FIFO_SIZE		8192
++#define SMD_FIFO_MASK		(SMD_FIFO_SIZE - 1)
++
++#define RR_VERSION_1		1
++#define RR_TYPE_DATA		1
++#define RR_TYPE_NEW_SERVER	4
++#define RR_TYPE_RESUME_TX	7
++
++#define RR_PID_MODEM		0
++#define RR_PID_APPS		1
++#define RR_CID_ROUTER		0xfffffffeU
++#define RR_CID_MODEM_SVC	1
++#define RR_CID_APPS_CLIENT	0xafc40e7aU
++
++#define RPC_MSG_CALL		0
++#define RPC_MSG_REPLY		1
++#define RPC_VERSION_2		2
++#define RPC_MSG_ACCEPTED	0
++#define RPC_SUCCESS		0
++
++#define MAX_RPC_SERVERS		8
++#define MAX_RPC_WORDS		64
++#define RPC_CALL_TIMEOUT_MS	1500
++
++struct smd_half_channel {
++	u32 state;
++	u8 fDSR;
++	u8 fCTS;
++	u8 fCD;
++	u8 fRI;
++	u8 fHEAD;
++	u8 fTAIL;
++	u8 fSTATE;
++	u8 fBLOCKREADINTR;
++	u32 tail;
++	u32 head;
++};
++
++struct rr_header_v1 {
++	u32 version;
++	u32 type;
++	u32 src_pid;
++	u32 src_cid;
++	u32 confirm_rx;
++	u32 size;
++	u32 dst_pid;
++	u32 dst_cid;
++};
++
++struct msm7k_rpc_server {
++	bool used;
++	u32 prog;
++	u32 vers;
++	msm7k_rpc_cb_t cb;
++	void *priv;
++};
++
++struct msm7k_rpc {
++	struct device *dev;
++	void __iomem *smem;
++	void __iomem *a2m;
++	struct smd_half_channel __iomem *tx;
++	struct smd_half_channel __iomem *rx;
++	void __iomem *tx_fifo;
++	void __iomem *rx_fifo;
++	int irq;
++
++	struct mutex tx_lock;
++	struct mutex call_lock;
++	struct mutex rx_lock;
++	spinlock_t srv_lock;
++
++	u32 next_xid;
++	u8 next_seq;
++
++	/* Pending synchronous call state (protected by call_lock + rx_lock) */
++	u32 wait_xid;
++	bool wait_done;
++	u32 reply_buf[MAX_RPC_WORDS];
++	int reply_words;
++	struct completion reply_comp;
++
++	struct msm7k_rpc_server servers[MAX_RPC_SERVERS];
++};
++
++static u32 smd_rx_avail(struct msm7k_rpc *rpc)
++{
++	return (readl(&rpc->rx->head) - readl(&rpc->rx->tail)) & SMD_FIFO_MASK;
++}
++
++static void smd_rx_read(struct msm7k_rpc *rpc, void *buf, u32 len)
++{
++	u8 *p = buf;
++	u32 tail = readl(&rpc->rx->tail);
++	u32 i;
++
++	for (i = 0; i < len; i++) {
++		p[i] = readb(rpc->rx_fifo + tail);
++		tail = (tail + 1) & SMD_FIFO_MASK;
++	}
++	wmb();
++	writel(tail, &rpc->rx->tail);
++	writeb(1, &rpc->tx->fTAIL);
++	wmb();
++	writel(1, rpc->a2m);
++}
++
++static void smd_tx_write(struct msm7k_rpc *rpc, const void *buf, u32 len)
++{
++	const u8 *p = buf;
++	u32 head, i;
++
++	mutex_lock(&rpc->tx_lock);
++	head = readl(&rpc->tx->head);
++	for (i = 0; i < len; i++) {
++		writeb(p[i], rpc->tx_fifo + head);
++		head = (head + 1) & SMD_FIFO_MASK;
++	}
++	wmb();
++	writel(head, &rpc->tx->head);
++	writeb(1, &rpc->tx->fHEAD);
++	wmb();
++	writel(1, rpc->a2m);
++	mutex_unlock(&rpc->tx_lock);
++}
++
++static void rr_send_ctrl(struct msm7k_rpc *rpc, u32 type,
++			 const u32 *payload, u32 nwords)
++{
++	u8 pkt[64];
++	struct rr_header_v1 *h = (struct rr_header_v1 *)pkt;
++
++	if (WARN_ON(nwords * 4 + sizeof(*h) > sizeof(pkt)))
++		return;
++
++	memset(h, 0, sizeof(*h));
++	h->version = RR_VERSION_1;
++	h->type = type;
++	h->src_pid = RR_PID_APPS;
++	h->src_cid = RR_CID_ROUTER;
++	h->size = nwords * 4;
++	h->dst_pid = RR_PID_MODEM;
++	h->dst_cid = RR_CID_ROUTER;
++	memcpy(pkt + sizeof(*h), payload, nwords * 4);
++
++	smd_tx_write(rpc, pkt, sizeof(*h) + nwords * 4);
++}
++
++static void rr_send_data(struct msm7k_rpc *rpc, u32 dst_pid, u32 dst_cid,
++			 const __be32 *words, u32 nwords)
++{
++	u8 pkt[32 + 4 + MAX_RPC_WORDS * 4];
++	struct rr_header_v1 *h = (struct rr_header_v1 *)pkt;
++	u32 rpc_bytes = nwords * 4;
++	u32 subhdr;
++
++	if (WARN_ON(nwords > MAX_RPC_WORDS))
++		return;
++
++	memset(h, 0, sizeof(*h));
++	h->version = RR_VERSION_1;
++	h->type = RR_TYPE_DATA;
++	h->src_pid = RR_PID_APPS;
++	h->src_cid = RR_CID_APPS_CLIENT;
++	h->size = 4 + rpc_bytes;
++	h->dst_pid = dst_pid;
++	h->dst_cid = dst_cid;
++
++	subhdr = (0x80U << 24) | ((u32)(rpc->next_seq++) << 16) | rpc_bytes;
++	memcpy(pkt + sizeof(*h), &subhdr, 4);
++	memcpy(pkt + sizeof(*h) + 4, words, rpc_bytes);
++
++	smd_tx_write(rpc, pkt, sizeof(*h) + 4 + rpc_bytes);
++}
++
++static void rr_send_rpc_reply(struct msm7k_rpc *rpc, u32 dst_pid, u32 dst_cid,
++			      u32 xid)
++{
++	__be32 rep[6] = {
++		cpu_to_be32(xid),
++		cpu_to_be32(RPC_MSG_REPLY),
++		cpu_to_be32(RPC_MSG_ACCEPTED),
++		0, 0,
++		cpu_to_be32(RPC_SUCCESS),
++	};
++
++	rr_send_data(rpc, dst_pid, dst_cid, rep, ARRAY_SIZE(rep));
++}
++
++static void msm7k_rpc_dispatch_call(struct msm7k_rpc *rpc,
++				    const struct rr_header_v1 *h,
++				    const __be32 *w, u32 nw)
++{
++	u32 xid = be32_to_cpu(w[0]);
++	u32 prog = be32_to_cpu(w[3]);
++	u32 proc = be32_to_cpu(w[5]);
++	u32 args[MAX_RPC_WORDS];
++	int nargs = (int)nw - 10;
++	msm7k_rpc_cb_t cb = NULL;
++	void *priv = NULL;
++	unsigned long flags;
++	int i;
++
++	if (nargs < 0)
++		nargs = 0;
++	if (nargs > MAX_RPC_WORDS)
++		nargs = MAX_RPC_WORDS;
++
++	for (i = 0; i < nargs; i++)
++		args[i] = be32_to_cpu(w[10 + i]);
++
++	spin_lock_irqsave(&rpc->srv_lock, flags);
++	for (i = 0; i < MAX_RPC_SERVERS; i++) {
++		if (rpc->servers[i].used && rpc->servers[i].prog == prog) {
++			cb = rpc->servers[i].cb;
++			priv = rpc->servers[i].priv;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&rpc->srv_lock, flags);
++
++	if (cb)
++		cb(priv, proc, args, nargs);
++	else
++		dev_dbg(rpc->dev, "unhandled modem RPC prog=0x%08x proc=%u\n",
++			prog, proc);
++
++	rr_send_rpc_reply(rpc, h->src_pid, h->src_cid, xid);
++}
++
++static void msm7k_rpc_drain_rx(struct msm7k_rpc *rpc)
++{
++	u8 buf[512];
++
++	mutex_lock(&rpc->rx_lock);
++	while (smd_rx_avail(rpc) >= sizeof(struct rr_header_v1)) {
++		struct rr_header_v1 h;
++		u32 padded;
++		int wait = 0;
++
++		smd_rx_read(rpc, &h, sizeof(h));
++		if (h.version != RR_VERSION_1 || h.size > sizeof(buf)) {
++			dev_err(rpc->dev, "bad RR header ver=%u type=%u sz=%u; resyncing\n",
++				h.version, h.type, h.size);
++			writel(readl(&rpc->rx->head), &rpc->rx->tail);
++			writeb(1, &rpc->tx->fTAIL);
++			wmb();
++			writel(1, rpc->a2m);
++			break;
++		}
++
++		padded = ALIGN(h.size, 4);
++		while (smd_rx_avail(rpc) < padded && wait++ < 2000)
++			udelay(50);
++		if (smd_rx_avail(rpc) < padded) {
++			dev_err(rpc->dev, "short SMD packet want=%u got=%u\n",
++				padded, smd_rx_avail(rpc));
++			break;
++		}
++
++		smd_rx_read(rpc, buf, padded);
++
++		if (h.confirm_rx) {
++			u32 pay[5] = { RR_TYPE_RESUME_TX, h.dst_pid, h.dst_cid, 0, 0 };
++
++			rr_send_ctrl(rpc, RR_TYPE_RESUME_TX, pay, ARRAY_SIZE(pay));
++		}
++
++		if (h.type == RR_TYPE_DATA && h.size >= 28) {
++			const __be32 *w = (const __be32 *)(buf + 4);
++			u32 nw = (h.size - 4) / 4;
++			u32 xid = be32_to_cpu(w[0]);
++			u32 mtype = be32_to_cpu(w[1]);
++
++			if (mtype == RPC_MSG_REPLY) {
++				if (rpc->wait_xid && xid == rpc->wait_xid) {
++					int k, n = min_t(int, nw, MAX_RPC_WORDS);
++
++					for (k = 0; k < n; k++)
++						rpc->reply_buf[k] = be32_to_cpu(w[k]);
++					rpc->reply_words = n;
++					rpc->wait_done = true;
++					complete(&rpc->reply_comp);
++				}
++			} else if (mtype == RPC_MSG_CALL && nw >= 10) {
++				msm7k_rpc_dispatch_call(rpc, &h, w, nw);
++			}
++		}
++	}
++	mutex_unlock(&rpc->rx_lock);
++}
++
++static irqreturn_t msm7k_rpc_irq_thread(int irq, void *dev_id)
++{
++	struct msm7k_rpc *rpc = dev_id;
++
++	msm7k_rpc_drain_rx(rpc);
++	return IRQ_HANDLED;
++}
++
++int msm7k_rpc_register_server(struct msm7k_rpc *rpc, u32 prog, u32 vers,
++			      msm7k_rpc_cb_t cb, void *priv)
++{
++	u32 pay[5] = { RR_TYPE_NEW_SERVER, prog, vers, RR_PID_APPS, RR_CID_APPS_CLIENT };
++	unsigned long flags;
++	int i, slot = -1;
++
++	if (!rpc || !cb)
++		return -EINVAL;
++
++	spin_lock_irqsave(&rpc->srv_lock, flags);
++	for (i = 0; i < MAX_RPC_SERVERS; i++) {
++		if (rpc->servers[i].used && rpc->servers[i].prog == prog) {
++			slot = i;
++			break;
++		}
++		if (!rpc->servers[i].used && slot < 0)
++			slot = i;
++	}
++	if (slot >= 0) {
++		rpc->servers[slot].used = true;
++		rpc->servers[slot].prog = prog;
++		rpc->servers[slot].vers = vers;
++		rpc->servers[slot].cb = cb;
++		rpc->servers[slot].priv = priv;
++	}
++	spin_unlock_irqrestore(&rpc->srv_lock, flags);
++
++	if (slot < 0)
++		return -ENOSPC;
++
++	rr_send_ctrl(rpc, RR_TYPE_NEW_SERVER, pay, ARRAY_SIZE(pay));
++	return 0;
++}
++EXPORT_SYMBOL_GPL(msm7k_rpc_register_server);
++
++void msm7k_rpc_unregister_server(struct msm7k_rpc *rpc, u32 prog)
++{
++	unsigned long flags;
++	int i;
++
++	if (!rpc)
++		return;
++
++	spin_lock_irqsave(&rpc->srv_lock, flags);
++	for (i = 0; i < MAX_RPC_SERVERS; i++) {
++		if (rpc->servers[i].used && rpc->servers[i].prog == prog) {
++			rpc->servers[i].used = false;
++			rpc->servers[i].cb = NULL;
++			rpc->servers[i].priv = NULL;
++		}
++	}
++	spin_unlock_irqrestore(&rpc->srv_lock, flags);
++}
++EXPORT_SYMBOL_GPL(msm7k_rpc_unregister_server);
++
++int msm7k_rpc_call(struct msm7k_rpc *rpc, u32 prog, u32 vers, u32 proc,
++		   const u32 *args, int nargs, u32 *ret_words, int *nret)
++{
++	__be32 req[MAX_RPC_WORDS];
++	u32 xid;
++	int i, ret = 0;
++
++	if (!rpc || nargs < 0 || 10 + nargs > MAX_RPC_WORDS)
++		return -EINVAL;
++
++	mutex_lock(&rpc->call_lock);
++
++	xid = rpc->next_xid++;
++	rpc->wait_xid = xid;
++	rpc->wait_done = false;
++	rpc->reply_words = 0;
++	reinit_completion(&rpc->reply_comp);
++
++	req[0] = cpu_to_be32(xid);
++	req[1] = cpu_to_be32(RPC_MSG_CALL);
++	req[2] = cpu_to_be32(RPC_VERSION_2);
++	req[3] = cpu_to_be32(prog);
++	req[4] = cpu_to_be32(vers);
++	req[5] = cpu_to_be32(proc);
++	req[6] = 0;
++	req[7] = 0;
++	req[8] = 0;
++	req[9] = 0;
++	for (i = 0; i < nargs; i++)
++		req[10 + i] = cpu_to_be32(args[i]);
++
++	rr_send_data(rpc, RR_PID_MODEM, RR_CID_MODEM_SVC, req, 10 + nargs);
++
++	if (rpc->irq > 0) {
++		if (!wait_for_completion_timeout(&rpc->reply_comp,
++						 msecs_to_jiffies(RPC_CALL_TIMEOUT_MS))) {
++			/* Fallback drain in case an edge was missed */
++			msm7k_rpc_drain_rx(rpc);
++		}
++	} else {
++		for (i = 0; i < RPC_CALL_TIMEOUT_MS / 5; i++) {
++			msm7k_rpc_drain_rx(rpc);
++			if (rpc->wait_done)
++				break;
++			msleep(5);
++		}
++	}
++
++	if (!rpc->wait_done) {
++		dev_err(rpc->dev, "RPC timeout prog=0x%08x proc=%u xid=%u\n",
++			prog, proc, xid);
++		ret = -ETIMEDOUT;
++		goto out;
++	}
++
++	if (rpc->reply_words < 6 || rpc->reply_buf[5] != RPC_SUCCESS) {
++		dev_err(rpc->dev, "RPC failed prog=0x%08x proc=%u stat=%u\n",
++			prog, proc, rpc->reply_words >= 6 ? rpc->reply_buf[5] : 99);
++		ret = -EIO;
++		goto out;
++	}
++
++	if (ret_words && nret) {
++		int avail = max(0, rpc->reply_words - 6);
++		int copy = min(avail, *nret);
++
++		memcpy(ret_words, &rpc->reply_buf[6], copy * sizeof(u32));
++		*nret = copy;
++	}
++
++out:
++	rpc->wait_xid = 0;
++	mutex_unlock(&rpc->call_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(msm7k_rpc_call);
++
++struct msm7k_rpc *msm7k_rpc_get(struct device *dev)
++{
++	struct device_node *np;
++	struct platform_device *pdev;
++	struct msm7k_rpc *rpc;
++
++	np = of_parse_phandle(dev->of_node, "qcom,rpccall", 0);
++	if (!np)
++		np = of_find_compatible_node(NULL, NULL, "qcom,msm7200a-rpccall");
++	if (!np)
++		return ERR_PTR(-ENODEV);
++
++	pdev = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!pdev)
++		return ERR_PTR(-EPROBE_DEFER);
++
++	rpc = platform_get_drvdata(pdev);
++	if (!rpc) {
++		put_device(&pdev->dev);
++		return ERR_PTR(-EPROBE_DEFER);
++	}
++
++	return rpc;
++}
++EXPORT_SYMBOL_GPL(msm7k_rpc_get);
++
++void msm7k_rpc_put(struct msm7k_rpc *rpc)
++{
++	if (rpc)
++		put_device(rpc->dev);
++}
++EXPORT_SYMBOL_GPL(msm7k_rpc_put);
++
++static int msm7k_rpc_probe(struct platform_device *pdev)
++{
++	struct msm7k_rpc *rpc;
++	struct resource *res;
++	void __iomem *ch_base;
++	u32 toc_off, ch_sz;
++	int ret;
++
++	rpc = devm_kzalloc(&pdev->dev, sizeof(*rpc), GFP_KERNEL);
++	if (!rpc)
++		return -ENOMEM;
++
++	rpc->dev = &pdev->dev;
++	mutex_init(&rpc->tx_lock);
++	mutex_init(&rpc->call_lock);
++	mutex_init(&rpc->rx_lock);
++	spin_lock_init(&rpc->srv_lock);
++	init_completion(&rpc->reply_comp);
++	rpc->next_xid = 0x100;
++	rpc->next_seq = 1;
++
++	/* SMEM and CSR A2M are shared with htc-dex; map without exclusive claim */
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "smem");
++	if (!res)
++		return -EINVAL;
++	rpc->smem = devm_ioremap(&pdev->dev, res->start, resource_size(res));
++	if (!rpc->smem)
++		return -ENOMEM;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "a2m");
++	if (!res)
++		return -EINVAL;
++	rpc->a2m = devm_ioremap(&pdev->dev, res->start, resource_size(res));
++	if (!rpc->a2m)
++		return -ENOMEM;
++
++	toc_off = readl(rpc->smem + SMEM_TOC_OFFSET +
++			SMEM_RPCCALL_ENTRY * SMEM_TOC_ENTRY_SIZE + 4);
++	ch_sz = readl(rpc->smem + SMEM_TOC_OFFSET +
++		      SMEM_RPCCALL_ENTRY * SMEM_TOC_ENTRY_SIZE + 8);
++	if (!toc_off || toc_off + 2 * sizeof(*rpc->tx) + 2 * SMD_FIFO_SIZE > 0x100000) {
++		dev_err(&pdev->dev, "invalid SMEM RPCCALL TOC entry off=0x%x sz=0x%x\n",
++			toc_off, ch_sz);
++		return -ENODEV;
++	}
++
++	ch_base = rpc->smem + toc_off;
++	rpc->tx = ch_base;
++	rpc->rx = ch_base + sizeof(*rpc->tx);
++	rpc->tx_fifo = ch_base + 2 * sizeof(*rpc->tx);
++	rpc->rx_fifo = rpc->tx_fifo + SMD_FIFO_SIZE;
++
++	/* Drain any stale RX data left over from bootloader/WinCE */
++	if (smd_rx_avail(rpc)) {
++		writel(readl(&rpc->rx->head), &rpc->rx->tail);
++		writeb(1, &rpc->tx->fTAIL);
++		wmb();
++		writel(1, rpc->a2m);
++	}
++
++	rpc->irq = platform_get_irq_optional(pdev, 0);
++	if (rpc->irq > 0) {
++		ret = devm_request_threaded_irq(&pdev->dev, rpc->irq, NULL,
++						msm7k_rpc_irq_thread,
++						IRQF_ONESHOT,
++						dev_name(&pdev->dev), rpc);
++		if (ret) {
++			dev_err(&pdev->dev, "failed to request IRQ %d: %d\n",
++				rpc->irq, ret);
++			return ret;
++		}
++	}
++
++	platform_set_drvdata(pdev, rpc);
++	dev_info(&pdev->dev, "SMD RPCCALL ready (toc=0x%x sz=0x%x irq=%d)\n",
++		 toc_off, ch_sz, rpc->irq);
++	return 0;
++}
++
++static const struct of_device_id msm7k_rpc_of_match[] = {
++	{ .compatible = "qcom,msm7200a-rpccall" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, msm7k_rpc_of_match);
++
++static struct platform_driver msm7k_rpc_driver = {
++	.probe = msm7k_rpc_probe,
++	.driver = {
++		.name = "msm7k-rpccall",
++		.of_match_table = msm7k_rpc_of_match,
++	},
++};
++module_platform_driver(msm7k_rpc_driver);
++
++MODULE_DESCRIPTION("Qualcomm MSM7200A SMD RPCCALL / ONCRPC v2 transport");
++MODULE_LICENSE("GPL");
+diff --git a/include/linux/soc/qcom/msm7k-adsp.h b/include/linux/soc/qcom/msm7k-adsp.h
+new file mode 100644
+index 000000000..5198dcc16
+--- /dev/null
++++ b/include/linux/soc/qcom/msm7k-adsp.h
+@@ -0,0 +1,50 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Qualcomm MSM7200A QDSP5 ADSP RTOS mailbox and module lifecycle interface.
++ *
++ * Shared by audio (AUDRECTASK / AUDPREPROCTASK) and camera (VFETASK).
++ * Verified from HTC Rhodium WinCE adsprtossvccore.dll and wavedev.dll.
++ */
++
++#ifndef __LINUX_SOC_QCOM_MSM7K_ADSP_H
++#define __LINUX_SOC_QCOM_MSM7K_ADSP_H
++
++#include <linux/types.h>
++
++struct device;
++struct msm7k_adsp;
++
++/* QDSP5 ADSP_RTOS module IDs */
++#define QDSP_MOD_VFETASK		2
++#define QDSP_MOD_AUDRECTASK		30
++#define QDSP_MOD_AUDPREPROCTASK		31
++
++/* QDSP5 ADSP message task IDs (high byte of msg header word) */
++#define QDSP_TASK_VFE			10
++#define QDSP_TASK_AUDREC		16
++#define QDSP_TASK_AUDPREPROC		17
++
++/* QDSP5 command queue offsets (image 1 / audio) */
++#define QDSP_Q_AUDPREPROC		0x632
++#define QDSP_Q_AUDREC_CMD		0x636
++#define QDSP_Q_AUDREC_ACK		0x63a
++
++typedef void (*msm7k_adsp_msg_cb_t)(void *priv, u8 task_id, u8 msg_id,
++				    const u16 *data, int nwords);
++
++struct msm7k_adsp *msm7k_adsp_get(struct device *dev);
++void msm7k_adsp_put(struct msm7k_adsp *adsp);
++
++int msm7k_adsp_register_task(struct msm7k_adsp *adsp, u8 task_id,
++			     msm7k_adsp_msg_cb_t cb, void *priv);
++void msm7k_adsp_unregister_task(struct msm7k_adsp *adsp, u8 task_id);
++
++int msm7k_adsp_enable(struct msm7k_adsp *adsp, u32 mod_id);
++int msm7k_adsp_disable(struct msm7k_adsp *adsp, u32 mod_id);
++
++int msm7k_adsp_write_u16(struct msm7k_adsp *adsp, u32 q_off,
++			 const u16 *cmd, int count);
++int msm7k_adsp_write_u32(struct msm7k_adsp *adsp, u32 q_off,
++			 const u32 *cmd, int count);
++
++#endif /* __LINUX_SOC_QCOM_MSM7K_ADSP_H */
+diff --git a/include/linux/soc/qcom/msm7k-rpccall.h b/include/linux/soc/qcom/msm7k-rpccall.h
+new file mode 100644
+index 000000000..026d78f07
+--- /dev/null
++++ b/include/linux/soc/qcom/msm7k-rpccall.h
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Qualcomm MSM7200A SMD RPCCALL / ONCRPC v2 client & callback interface.
++ *
++ * Protocol verified from HTC Rhodium (MSM7200A) WinCE AMSS drivers
++ * (wavedev.dll, adsprtossvccore.dll, CIF.dll) and live SMEM inspection.
++ */
++
++#ifndef __LINUX_SOC_QCOM_MSM7K_RPCCALL_H
++#define __LINUX_SOC_QCOM_MSM7K_RPCCALL_H
++
++#include <linux/types.h>
++
++struct device;
++struct msm7k_rpc;
++
++/* Well-known MSM7200A WinCE AMSS ONCRPC programs and versions */
++#define MSM7K_RPC_PROG_SND		0x30000002
++#define MSM7K_RPC_VERS_SND		0xaa2b1a44
++
++#define MSM7K_RPC_PROG_ADSP_ATOM	0x3000000a
++#define MSM7K_RPC_VERS_ADSP_ATOM	0x00000000
++
++#define MSM7K_RPC_PROG_ADSP_MTOA	0x3000000b
++#define MSM7K_RPC_VERS_ADSP_MTOA	0x00000000
++
++#define MSM7K_RPC_PROG_CLKREGIM		0x3000000f
++#define MSM7K_RPC_VERS_CLKREGIM		0x1c5ace2a
++
++#define MSM7K_RPC_PROG_AUDMGR		0x30000013
++#define MSM7K_RPC_VERS_AUDMGR		0x00000000
++
++#define MSM7K_RPC_PROG_AUDMGR_CB	0x31000013
++#define MSM7K_RPC_VERS_AUDMGR_CB	0x00000000
++
++typedef void (*msm7k_rpc_cb_t)(void *priv, u32 proc, const u32 *args, int nargs);
++
++struct msm7k_rpc *msm7k_rpc_get(struct device *dev);
++void msm7k_rpc_put(struct msm7k_rpc *rpc);
++
++int msm7k_rpc_register_server(struct msm7k_rpc *rpc, u32 prog, u32 vers,
++			      msm7k_rpc_cb_t cb, void *priv);
++void msm7k_rpc_unregister_server(struct msm7k_rpc *rpc, u32 prog);
++
++int msm7k_rpc_call(struct msm7k_rpc *rpc, u32 prog, u32 vers, u32 proc,
++		   const u32 *args, int nargs, u32 *ret_words, int *nret);
++
++#endif /* __LINUX_SOC_QCOM_MSM7K_RPCCALL_H */

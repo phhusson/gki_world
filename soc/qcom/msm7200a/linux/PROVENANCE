@@ -18,6 +18,8 @@ patches:
   - patches/0010-input-touchscreen-qcom-msm7k-tssc.patch
   - patches/0011-regulator-htc-dex.patch
   - patches/0012-rtc-htc-dex.patch
+  - patches/0013-soc-qcom-msm7k-rpccall-adsp.patch
+  - patches/0014-sound-arm-msm7k-audrec.patch
 notes: >-
   Mainline Linux 6.18.65 SoC support for Qualcomm MSM7200A (ARM1136EJ-S,
   pure ARMv6 without ARMv6K instructions).  patches/0001 enables ARCH_QCOM
@@ -49,4 +51,10 @@ notes: >-
   child driver (htc-dex-regulator, DEX 0x15/0x16/0x1a verified from WinCE
   OEM_Misc.dll, disptools.dll, and SDHC.dll).  patches/0012 adds the HTC DEX
   RTC child driver (rtc-htc-dex, 1980-01-01 epoch, DEX 0x81/0x82/0x84
-  verified from WinCE nk.exe).
+  verified from WinCE nk.exe).  patches/0013 adds the shared Qualcomm MSM7200A
+  SMD RPCCALL / ONCRPC v2 transport (msm7k-rpccall, SMEM TOC 16, VIC IRQ 0)
+  and QDSP5 ADSP RTOS mailbox/module lifecycle driver (msm7k-adsp, 0xac000000,
+  VIC IRQ 23).  patches/0014 adds the ALSA PCM capture driver (msm7k-audrec,
+  8/16 kHz mono S16_LE via QDSP5 AUDRECTASK + AUDPREPROCTASK bypass + SND /
+  AUDMGR RPC + PM7540 MIC_BIAS via SMEM 0x01ffb9c0 and DEX 0x1c(0x10), verified
+  from WinCE wavedev.dll and adsprtossvccore.dll).

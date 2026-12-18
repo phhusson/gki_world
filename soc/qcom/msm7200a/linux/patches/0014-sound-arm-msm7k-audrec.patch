@@ -1,0 +1,688 @@
+diff --git a/sound/arm/Kconfig b/sound/arm/Kconfig
+index dea2c661b..c2fe7e17c 100644
+--- a/sound/arm/Kconfig
++++ b/sound/arm/Kconfig
+@@ -28,6 +28,15 @@ config SND_PXA2XX_AC97
+ 	  Say Y or M if you want to support any AC97 codec attached to
+ 	  the PXA2xx AC97 interface.
+ 
++config SND_MSM7K_AUDREC
++	tristate "Qualcomm MSM7200A QDSP5 AUDREC PCM capture"
++	depends on ARCH_QCOM && MFD_HTC_DEX && QCOM_MSM7K_ADSP
++	select SND_PCM
++	help
++	  ALSA PCM capture driver for Qualcomm MSM7200A devices running
++	  HTC WinCE AMSS firmware, streaming mono S16_LE PCM from QDSP5
++	  AUDRECTASK with PM7540 MIC_BIAS control via HTC DEX.
++
+ endif	# SND_ARM
+ 
+ config SND_PXA2XX_LIB
+diff --git a/sound/arm/Makefile b/sound/arm/Makefile
+index 899edb4bb..2be6fb1b0 100644
+--- a/sound/arm/Makefile
++++ b/sound/arm/Makefile
+@@ -12,3 +12,6 @@ snd-pxa2xx-lib-$(CONFIG_SND_PXA2XX_LIB_AC97)	+= pxa2xx-ac97-lib.o
+ 
+ obj-$(CONFIG_SND_PXA2XX_AC97)	+= snd-pxa2xx-ac97.o
+ snd-pxa2xx-ac97-y		:= pxa2xx-ac97.o
++
++obj-$(CONFIG_SND_MSM7K_AUDREC)	+= snd-msm7k-audrec.o
++snd-msm7k-audrec-y		:= msm7k-audrec.o
+diff --git a/sound/arm/msm7k-audrec.c b/sound/arm/msm7k-audrec.c
+new file mode 100644
+index 000000000..78137d0bd
+--- /dev/null
++++ b/sound/arm/msm7k-audrec.c
+@@ -0,0 +1,651 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A / HTC WinCE AMSS QDSP5 AUDREC ALSA PCM capture driver.
++ *
++ * Streams mono S16_LE PCM (8 kHz / 16 kHz) from QDSP5 AUDRECTASK (module 30,
++ * task 16) via AUDPREPROCTASK bypass (module 31, task 17), using the modem
++ * SND and AUDMGR ONCRPC services and HTC DEX PMIC MIC_BIAS control.
++ *
++ * Protocol verified from HTC Rhodium WinCE wavedev.dll:
++ *   - PM7540 MIC_BIAS: PA 0x01ffb9c0 = {0x80, 0x01/0x00, 0xff, 0xff} + DEX 0x1c(0x10)
++ *   - ForceADIEAwake:  PA 0x01ffc0d0 BIT(3)
++ *   - SND RPC:         snd_set_device(dev, ear_mute, mic_mute, -1, 0)
++ *   - AUDMGR RPC:      enable/disable client with AUDMGR_CB notifications
++ *   - QDSP5 AUDREC:    8-slot DMA ring, stride 2056B (u32 seq + u32 len + 2048B PCM)
++ */
++
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/io.h>
++#include <linux/mfd/htc-dex.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/soc/qcom/msm7k-adsp.h>
++#include <linux/soc/qcom/msm7k-rpccall.h>
++#include <linux/spinlock.h>
++#include <sound/core.h>
++#include <sound/initval.h>
++#include <sound/pcm.h>
++
++#define HTC_DEX_CMD_UPDATE_AUDIO	0x1c
++#define HTC_DEX_AUDIO_PMIC_WRITE	0x10
++
++#define SMEM_PMIC_AUDIO_PA		0x01ffb9c0
++#define SMEM_AUDIO_FLAGS_PA		0x01ffc0d0
++#define SMEM_AUDIO_FORCE_ADIE_AWAKE	BIT(3)
++
++#define SND_PROC_SET_DEVICE		2
++#define SND_DEVICE_HANDSET		0
++#define SND_DEVICE_SPEAKER		1
++#define SND_DEVICE_CURRENT		17
++
++#define AUDMGR_PROC_ENABLE		1
++#define AUDMGR_PROC_DISABLE		2
++#define AUDMGR_STATUS_READY		0
++#define AUDMGR_STATUS_CODEC_CFG		1
++#define AUDMGR_STATUS_DISABLED		2
++
++#define AUDMGR_TX_RATE_8000		1
++#define AUDMGR_TX_RATE_16000		4
++#define AUDMGR_DEF_METHOD_RECORD	4
++#define AUDMGR_CODEC_PCM		4
++#define AUDMGR_SND_METHOD_VOICE		0
++
++#define AUDREC_MSG_CFG_DONE		0x02
++#define AUDREC_MSG_PARAM_DONE		0x03
++#define AUDREC_MSG_PACKET_READY		0x05
++#define AUDPREPROC_MSG_CFG_DONE		0x01
++
++#define AUDREC_NUM_PKTS			8
++#define AUDREC_PKT_PCM_BYTES		2048
++#define AUDREC_PKT_HDR_BYTES		8
++#define AUDREC_PKT_STRIDE		(AUDREC_PKT_HDR_BYTES + AUDREC_PKT_PCM_BYTES)
++#define AUDREC_DMA_SIZE			65536
++
++struct msm7k_audrec {
++	struct device *dev;
++	struct htc_dex *dex;
++	struct msm7k_rpc *rpc;
++	struct msm7k_adsp *adsp;
++	struct snd_card *card;
++	struct snd_pcm *pcm;
++
++	void __iomem *smem_pmic;
++	void __iomem *smem_flags;
++
++	void *dma_buf;
++	dma_addr_t dma_phys;
++
++	struct mutex hw_lock;
++	spinlock_t lock;
++
++	bool hw_active;
++	bool running;
++
++	struct snd_pcm_substream *substream;
++	unsigned int pcm_pos;
++	u32 read_cnt;
++
++	/* AUDMGR callback state */
++	u32 audmgr_handle;
++	bool audmgr_got_handle;
++	bool audmgr_codec_cfg;
++	bool audmgr_disabled;
++	struct completion audmgr_ready_comp;
++	struct completion audmgr_dis_comp;
++
++	/* ADSP command completions */
++	struct completion preproc_cfg_comp;
++	struct completion rec_cfg_comp;
++	struct completion rec_param_comp;
++	u16 rec_cfg_status;
++};
++
++static const struct snd_pcm_hardware msm7k_audrec_hw = {
++	.info			= SNDRV_PCM_INFO_MMAP |
++				  SNDRV_PCM_INFO_MMAP_VALID |
++				  SNDRV_PCM_INFO_INTERLEAVED,
++	.formats		= SNDRV_PCM_FMTBIT_S16_LE,
++	.rates			= SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000,
++	.rate_min		= 8000,
++	.rate_max		= 16000,
++	.channels_min		= 1,
++	.channels_max		= 1,
++	.buffer_bytes_max	= AUDREC_PKT_PCM_BYTES * 16,
++	.period_bytes_min	= AUDREC_PKT_PCM_BYTES,
++	.period_bytes_max	= AUDREC_PKT_PCM_BYTES,
++	.periods_min		= 4,
++	.periods_max		= 16,
++};
++
++static void msm7k_audrec_set_mic_bias(struct msm7k_audrec *rec, bool enable)
++{
++	u32 cmd = HTC_DEX_AUDIO_PMIC_WRITE;
++	u32 flags;
++	int ret;
++
++	/* PM7540 register 0x80 = MIC_BIAS_CNTL (0x01=ON, 0x00=OFF) */
++	writeb(0x80, rec->smem_pmic + 0);
++	writeb(enable ? 0x01 : 0x00, rec->smem_pmic + 1);
++	writeb(0xff, rec->smem_pmic + 2);
++	writeb(0xff, rec->smem_pmic + 3);
++	wmb();
++
++	ret = htc_dex_call(rec->dex, HTC_DEX_CMD_UPDATE_AUDIO, &cmd, NULL);
++	if (ret)
++		dev_warn(rec->dev, "DEX PMIC MIC_BIAS(%d) failed: %d\n",
++			 enable, ret);
++
++	flags = readl(rec->smem_flags);
++	if (enable)
++		flags |= SMEM_AUDIO_FORCE_ADIE_AWAKE;
++	else
++		flags &= ~SMEM_AUDIO_FORCE_ADIE_AWAKE;
++	writel(flags, rec->smem_flags);
++	wmb();
++}
++
++static int msm7k_audrec_snd_set_device(struct msm7k_audrec *rec,
++				       u32 device, u32 ear_mute, u32 mic_mute)
++{
++	u32 args[5] = { device, ear_mute, mic_mute, 0xffffffffU, 0 };
++
++	return msm7k_rpc_call(rec->rpc, MSM7K_RPC_PROG_SND, MSM7K_RPC_VERS_SND,
++			      SND_PROC_SET_DEVICE, args, ARRAY_SIZE(args),
++			      NULL, NULL);
++}
++
++static void msm7k_audrec_audmgr_cb(void *priv, u32 proc,
++				   const u32 *args, int nargs)
++{
++	struct msm7k_audrec *rec = priv;
++	u32 status;
++
++	if (nargs < 2)
++		return;
++
++	status = args[1];
++	dev_dbg(rec->dev, "AUDMGR_CB status=%u handle=0x%x\n",
++		status, nargs > 3 ? args[3] : 0);
++
++	if (status == AUDMGR_STATUS_READY && nargs > 3) {
++		rec->audmgr_handle = args[3];
++		rec->audmgr_got_handle = true;
++	} else if (status == AUDMGR_STATUS_CODEC_CFG) {
++		rec->audmgr_codec_cfg = true;
++		complete_all(&rec->audmgr_ready_comp);
++	} else if (status == AUDMGR_STATUS_DISABLED) {
++		rec->audmgr_disabled = true;
++		complete_all(&rec->audmgr_dis_comp);
++	}
++}
++
++static void msm7k_audrec_adsp_cb(void *priv, u8 task_id, u8 msg_id,
++				 const u16 *data, int nwords)
++{
++	struct msm7k_audrec *rec = priv;
++
++	if (task_id == QDSP_TASK_AUDPREPROC && msg_id == AUDPREPROC_MSG_CFG_DONE) {
++		complete_all(&rec->preproc_cfg_comp);
++		return;
++	}
++
++	if (task_id != QDSP_TASK_AUDREC)
++		return;
++
++	if (msg_id == AUDREC_MSG_CFG_DONE) {
++		rec->rec_cfg_status = nwords > 0 ? data[0] : 0;
++		complete_all(&rec->rec_cfg_comp);
++		return;
++	}
++
++	if (msg_id == AUDREC_MSG_PARAM_DONE) {
++		complete_all(&rec->rec_param_comp);
++		return;
++	}
++
++	if (msg_id == AUDREC_MSG_PACKET_READY) {
++		u8 *pkt = (u8 *)rec->dma_buf +
++			  (rec->read_cnt % AUDREC_NUM_PKTS) * AUDREC_PKT_STRIDE;
++		u32 plen;
++		u16 ack[4];
++		struct snd_pcm_substream *ss = NULL;
++		unsigned long flags;
++
++		rmb();
++		plen = *(u32 *)(pkt + 4);
++
++		spin_lock_irqsave(&rec->lock, flags);
++		if (rec->running && rec->substream &&
++		    rec->substream->runtime &&
++		    rec->substream->runtime->dma_area &&
++		    plen == AUDREC_PKT_PCM_BYTES) {
++			struct snd_pcm_runtime *rt = rec->substream->runtime;
++			unsigned int buf_sz = snd_pcm_lib_buffer_bytes(rec->substream);
++			unsigned int pos = rec->pcm_pos;
++			unsigned int first = min(plen, buf_sz - pos);
++
++			memcpy(rt->dma_area + pos, pkt + AUDREC_PKT_HDR_BYTES, first);
++			if (first < plen)
++				memcpy(rt->dma_area,
++				       pkt + AUDREC_PKT_HDR_BYTES + first,
++				       plen - first);
++
++			rec->pcm_pos = (pos + plen) % buf_sz;
++			ss = rec->substream;
++		}
++		spin_unlock_irqrestore(&rec->lock, flags);
++
++		rec->read_cnt++;
++		ack[0] = 0;
++		ack[1] = 0;
++		ack[2] = rec->read_cnt >> 16;
++		ack[3] = rec->read_cnt & 0xffff;
++		msm7k_adsp_write_u16(rec->adsp, QDSP_Q_AUDREC_ACK, ack, 4);
++
++		if (ss)
++			snd_pcm_period_elapsed(ss);
++	}
++}
++
++static void msm7k_audrec_stop_hw_locked(struct msm7k_audrec *rec)
++{
++	u16 stop_cmd[3] = { 0x0000, 0x8000, 0x0000 };
++	unsigned long flags;
++
++	if (!rec->hw_active)
++		return;
++
++	spin_lock_irqsave(&rec->lock, flags);
++	rec->running = false;
++	spin_unlock_irqrestore(&rec->lock, flags);
++
++	reinit_completion(&rec->rec_cfg_comp);
++	if (msm7k_adsp_write_u16(rec->adsp, QDSP_Q_AUDREC_CMD, stop_cmd, 3) == 0)
++		wait_for_completion_timeout(&rec->rec_cfg_comp,
++					    msecs_to_jiffies(250));
++
++	msm7k_adsp_disable(rec->adsp, QDSP_MOD_AUDRECTASK);
++	msm7k_adsp_disable(rec->adsp, QDSP_MOD_AUDPREPROCTASK);
++
++	if (rec->audmgr_got_handle) {
++		rec->audmgr_disabled = false;
++		reinit_completion(&rec->audmgr_dis_comp);
++		msm7k_rpc_call(rec->rpc, MSM7K_RPC_PROG_AUDMGR,
++			       MSM7K_RPC_VERS_AUDMGR, AUDMGR_PROC_DISABLE,
++			       &rec->audmgr_handle, 1, NULL, NULL);
++		wait_for_completion_timeout(&rec->audmgr_dis_comp,
++					    msecs_to_jiffies(500));
++		rec->audmgr_got_handle = false;
++	}
++
++	msm7k_audrec_snd_set_device(rec, SND_DEVICE_CURRENT, 1, 1);
++	msm7k_audrec_set_mic_bias(rec, false);
++	rec->hw_active = false;
++}
++
++static int msm7k_audrec_start_hw_locked(struct msm7k_audrec *rec,
++					unsigned int rate)
++{
++	u32 snd_dev = SND_DEVICE_HANDSET;
++	u32 tx_rate = (rate == 16000) ? AUDMGR_TX_RATE_16000 : AUDMGR_TX_RATE_8000;
++	u16 samp_idx = (rate == 16000) ? 8 : 11;
++	u32 am_args[8] = {
++		1,
++		tx_rate,
++		0,
++		AUDMGR_DEF_METHOD_RECORD,
++		AUDMGR_CODEC_PCM,
++		AUDMGR_SND_METHOD_VOICE,
++		0x11111111,
++		0x11223344,
++	};
++	u16 pre_cfg[24];
++	u16 rec_cfg[3] = { 0x0000, 0xc000, 0x0000 };
++	u16 param_cfg[7];
++	int ret;
++
++	if (rec->hw_active)
++		msm7k_audrec_stop_hw_locked(rec);
++
++	msm7k_audrec_set_mic_bias(rec, true);
++	msleep(20);
++
++	ret = msm7k_audrec_snd_set_device(rec, snd_dev, 0, 0);
++	if (ret) {
++		dev_err(rec->dev, "snd_set_device(%u) failed: %d\n", snd_dev, ret);
++		goto err_bias;
++	}
++
++	rec->audmgr_got_handle = false;
++	rec->audmgr_codec_cfg = false;
++	reinit_completion(&rec->audmgr_ready_comp);
++
++	ret = msm7k_rpc_call(rec->rpc, MSM7K_RPC_PROG_AUDMGR,
++			     MSM7K_RPC_VERS_AUDMGR, AUDMGR_PROC_ENABLE,
++			     am_args, ARRAY_SIZE(am_args), NULL, NULL);
++	if (ret) {
++		dev_err(rec->dev, "audmgr_enable failed: %d\n", ret);
++		goto err_snd;
++	}
++
++	if (!wait_for_completion_timeout(&rec->audmgr_ready_comp,
++					 msecs_to_jiffies(1000))) {
++		dev_err(rec->dev, "audmgr codec config timeout\n");
++		ret = -ETIMEDOUT;
++		goto err_audmgr;
++	}
++
++	ret = msm7k_adsp_enable(rec->adsp, QDSP_MOD_AUDPREPROCTASK);
++	if (ret)
++		goto err_audmgr;
++
++	ret = msm7k_adsp_enable(rec->adsp, QDSP_MOD_AUDRECTASK);
++	if (ret)
++		goto err_preproc;
++
++	/* Put AUDPREPROCTASK into clean bypass mode */
++	memset(pre_cfg, 0, sizeof(pre_cfg));
++	pre_cfg[0] = 0x0000;
++	pre_cfg[1] = 0x8000;
++	reinit_completion(&rec->preproc_cfg_comp);
++	ret = msm7k_adsp_write_u16(rec->adsp, QDSP_Q_AUDPREPROC, pre_cfg,
++				   ARRAY_SIZE(pre_cfg));
++	if (ret)
++		goto err_audrec;
++	wait_for_completion_timeout(&rec->preproc_cfg_comp, msecs_to_jiffies(250));
++
++	/* Enable AUDRECTASK PCM/WAV channel 0 */
++	rec->rec_cfg_status = 0;
++	reinit_completion(&rec->rec_cfg_comp);
++	ret = msm7k_adsp_write_u16(rec->adsp, QDSP_Q_AUDREC_CMD, rec_cfg,
++				   ARRAY_SIZE(rec_cfg));
++	if (ret)
++		goto err_audrec;
++
++	if (!wait_for_completion_timeout(&rec->rec_cfg_comp, msecs_to_jiffies(500)) ||
++	    !(rec->rec_cfg_status & 0x4000)) {
++		dev_err(rec->dev, "AUDREC_CMD_CFG failed (status=0x%04x)\n",
++			rec->rec_cfg_status);
++		ret = -EIO;
++		goto err_audrec;
++	}
++
++	/* Configure 8-slot DMA ring and sample rate */
++	memset(rec->dma_buf, 0, AUDREC_NUM_PKTS * AUDREC_PKT_STRIDE);
++	rec->read_cnt = 0;
++	rec->pcm_pos = 0;
++
++	param_cfg[0] = 0x0001;
++	param_cfg[1] = (u16)(rec->dma_phys >> 16);
++	param_cfg[2] = (u16)(rec->dma_phys & 0xffff);
++	param_cfg[3] = AUDREC_NUM_PKTS;
++	param_cfg[4] = samp_idx;
++	param_cfg[5] = 0; /* mono */
++	param_cfg[6] = 0; /* quality */
++
++	reinit_completion(&rec->rec_param_comp);
++	ret = msm7k_adsp_write_u16(rec->adsp, QDSP_Q_AUDREC_CMD, param_cfg,
++				   ARRAY_SIZE(param_cfg));
++	if (ret)
++		goto err_audrec;
++
++	if (!wait_for_completion_timeout(&rec->rec_param_comp, msecs_to_jiffies(500))) {
++		dev_err(rec->dev, "AREC0PARAM_CFG timeout\n");
++		ret = -ETIMEDOUT;
++		goto err_audrec;
++	}
++
++	rec->hw_active = true;
++	return 0;
++
++err_audrec:
++	msm7k_adsp_disable(rec->adsp, QDSP_MOD_AUDRECTASK);
++err_preproc:
++	msm7k_adsp_disable(rec->adsp, QDSP_MOD_AUDPREPROCTASK);
++err_audmgr:
++	if (rec->audmgr_got_handle) {
++		rec->audmgr_disabled = false;
++		reinit_completion(&rec->audmgr_dis_comp);
++		msm7k_rpc_call(rec->rpc, MSM7K_RPC_PROG_AUDMGR,
++			       MSM7K_RPC_VERS_AUDMGR, AUDMGR_PROC_DISABLE,
++			       &rec->audmgr_handle, 1, NULL, NULL);
++		wait_for_completion_timeout(&rec->audmgr_dis_comp,
++					    msecs_to_jiffies(500));
++		rec->audmgr_got_handle = false;
++	}
++err_snd:
++	msm7k_audrec_snd_set_device(rec, SND_DEVICE_CURRENT, 1, 1);
++err_bias:
++	msm7k_audrec_set_mic_bias(rec, false);
++	return ret;
++}
++
++static int msm7k_audrec_pcm_open(struct snd_pcm_substream *ss)
++{
++	struct msm7k_audrec *rec = snd_pcm_substream_chip(ss);
++
++	ss->runtime->hw = msm7k_audrec_hw;
++	mutex_lock(&rec->hw_lock);
++	rec->substream = ss;
++	mutex_unlock(&rec->hw_lock);
++	return 0;
++}
++
++static int msm7k_audrec_pcm_close(struct snd_pcm_substream *ss)
++{
++	struct msm7k_audrec *rec = snd_pcm_substream_chip(ss);
++
++	mutex_lock(&rec->hw_lock);
++	msm7k_audrec_stop_hw_locked(rec);
++	rec->substream = NULL;
++	mutex_unlock(&rec->hw_lock);
++	return 0;
++}
++
++static int msm7k_audrec_pcm_hw_free(struct snd_pcm_substream *ss)
++{
++	struct msm7k_audrec *rec = snd_pcm_substream_chip(ss);
++
++	mutex_lock(&rec->hw_lock);
++	msm7k_audrec_stop_hw_locked(rec);
++	mutex_unlock(&rec->hw_lock);
++	return 0;
++}
++
++static int msm7k_audrec_pcm_prepare(struct snd_pcm_substream *ss)
++{
++	struct msm7k_audrec *rec = snd_pcm_substream_chip(ss);
++	int ret;
++
++	mutex_lock(&rec->hw_lock);
++	ret = msm7k_audrec_start_hw_locked(rec, ss->runtime->rate);
++	mutex_unlock(&rec->hw_lock);
++	return ret;
++}
++
++static int msm7k_audrec_pcm_trigger(struct snd_pcm_substream *ss, int cmd)
++{
++	struct msm7k_audrec *rec = snd_pcm_substream_chip(ss);
++	unsigned long flags;
++
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++		spin_lock_irqsave(&rec->lock, flags);
++		rec->pcm_pos = 0;
++		rec->running = true;
++		spin_unlock_irqrestore(&rec->lock, flags);
++		return 0;
++	case SNDRV_PCM_TRIGGER_STOP:
++		spin_lock_irqsave(&rec->lock, flags);
++		rec->running = false;
++		spin_unlock_irqrestore(&rec->lock, flags);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static snd_pcm_uframes_t msm7k_audrec_pcm_pointer(struct snd_pcm_substream *ss)
++{
++	struct msm7k_audrec *rec = snd_pcm_substream_chip(ss);
++	unsigned long flags;
++	unsigned int pos;
++
++	spin_lock_irqsave(&rec->lock, flags);
++	pos = rec->pcm_pos;
++	spin_unlock_irqrestore(&rec->lock, flags);
++
++	return bytes_to_frames(ss->runtime, pos);
++}
++
++static const struct snd_pcm_ops msm7k_audrec_pcm_ops = {
++	.open		= msm7k_audrec_pcm_open,
++	.close		= msm7k_audrec_pcm_close,
++	.hw_free	= msm7k_audrec_pcm_hw_free,
++	.prepare	= msm7k_audrec_pcm_prepare,
++	.trigger	= msm7k_audrec_pcm_trigger,
++	.pointer	= msm7k_audrec_pcm_pointer,
++};
++
++static int msm7k_audrec_probe(struct platform_device *pdev)
++{
++	struct msm7k_audrec *rec;
++	struct snd_card *card;
++	struct snd_pcm *pcm;
++	int ret;
++
++	rec = devm_kzalloc(&pdev->dev, sizeof(*rec), GFP_KERNEL);
++	if (!rec)
++		return -ENOMEM;
++
++	rec->dev = &pdev->dev;
++	mutex_init(&rec->hw_lock);
++	spin_lock_init(&rec->lock);
++	init_completion(&rec->audmgr_ready_comp);
++	init_completion(&rec->audmgr_dis_comp);
++	init_completion(&rec->preproc_cfg_comp);
++	init_completion(&rec->rec_cfg_comp);
++	init_completion(&rec->rec_param_comp);
++
++	rec->dex = htc_dex_get(&pdev->dev);
++	if (IS_ERR(rec->dex))
++		return PTR_ERR(rec->dex);
++
++	rec->rpc = msm7k_rpc_get(&pdev->dev);
++	if (IS_ERR(rec->rpc))
++		return PTR_ERR(rec->rpc);
++
++	rec->adsp = msm7k_adsp_get(&pdev->dev);
++	if (IS_ERR(rec->adsp)) {
++		ret = PTR_ERR(rec->adsp);
++		goto err_put_rpc;
++	}
++
++	rec->smem_pmic = devm_ioremap(&pdev->dev, SMEM_PMIC_AUDIO_PA, 16);
++	rec->smem_flags = devm_ioremap(&pdev->dev, SMEM_AUDIO_FLAGS_PA, 16);
++	if (!rec->smem_pmic || !rec->smem_flags) {
++		ret = -ENOMEM;
++		goto err_put_adsp;
++	}
++
++	dma_coerce_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
++	rec->dma_buf = dmam_alloc_coherent(&pdev->dev, AUDREC_DMA_SIZE,
++					   &rec->dma_phys, GFP_KERNEL);
++	if (!rec->dma_buf) {
++		ret = -ENOMEM;
++		goto err_put_adsp;
++	}
++
++	ret = msm7k_rpc_register_server(rec->rpc, MSM7K_RPC_PROG_AUDMGR_CB,
++					MSM7K_RPC_VERS_AUDMGR_CB,
++					msm7k_audrec_audmgr_cb, rec);
++	if (ret)
++		goto err_put_adsp;
++
++	msm7k_adsp_register_task(rec->adsp, QDSP_TASK_AUDPREPROC,
++				 msm7k_audrec_adsp_cb, rec);
++	msm7k_adsp_register_task(rec->adsp, QDSP_TASK_AUDREC,
++				 msm7k_audrec_adsp_cb, rec);
++
++	ret = snd_card_new(&pdev->dev, SNDRV_DEFAULT_IDX1, "msm7kaudio",
++			   THIS_MODULE, 0, &card);
++	if (ret)
++		goto err_unreg;
++
++	strscpy(card->driver, "msm7k-audrec", sizeof(card->driver));
++	strscpy(card->shortname, "MSM7K Audio", sizeof(card->shortname));
++	strscpy(card->longname, "Qualcomm MSM7200A QDSP5 AUDREC Capture",
++		sizeof(card->longname));
++	rec->card = card;
++
++	ret = snd_pcm_new(card, "QDSP5 AUDREC", 0, 0, 1, &pcm);
++	if (ret)
++		goto err_card;
++
++	pcm->private_data = rec;
++	strscpy(pcm->name, "QDSP5 Capture", sizeof(pcm->name));
++	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &msm7k_audrec_pcm_ops);
++	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_CONTINUOUS,
++				       NULL, AUDREC_PKT_PCM_BYTES * 8,
++				       AUDREC_PKT_PCM_BYTES * 16);
++	rec->pcm = pcm;
++
++	ret = snd_card_register(card);
++	if (ret)
++		goto err_card;
++
++	platform_set_drvdata(pdev, rec);
++	dev_info(&pdev->dev, "ALSA capture registered (dma=0x%08x)\n",
++		 (u32)rec->dma_phys);
++	return 0;
++
++err_card:
++	snd_card_free(card);
++err_unreg:
++	msm7k_adsp_unregister_task(rec->adsp, QDSP_TASK_AUDREC);
++	msm7k_adsp_unregister_task(rec->adsp, QDSP_TASK_AUDPREPROC);
++	msm7k_rpc_unregister_server(rec->rpc, MSM7K_RPC_PROG_AUDMGR_CB);
++err_put_adsp:
++	msm7k_adsp_put(rec->adsp);
++err_put_rpc:
++	msm7k_rpc_put(rec->rpc);
++	return ret;
++}
++
++static void msm7k_audrec_remove(struct platform_device *pdev)
++{
++	struct msm7k_audrec *rec = platform_get_drvdata(pdev);
++
++	snd_card_free(rec->card);
++	mutex_lock(&rec->hw_lock);
++	msm7k_audrec_stop_hw_locked(rec);
++	mutex_unlock(&rec->hw_lock);
++	msm7k_adsp_unregister_task(rec->adsp, QDSP_TASK_AUDREC);
++	msm7k_adsp_unregister_task(rec->adsp, QDSP_TASK_AUDPREPROC);
++	msm7k_rpc_unregister_server(rec->rpc, MSM7K_RPC_PROG_AUDMGR_CB);
++	msm7k_adsp_put(rec->adsp);
++	msm7k_rpc_put(rec->rpc);
++}
++
++static const struct of_device_id msm7k_audrec_of_match[] = {
++	{ .compatible = "htc,msm7200a-audrec" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, msm7k_audrec_of_match);
++
++static struct platform_driver msm7k_audrec_driver = {
++	.probe = msm7k_audrec_probe,
++	.remove = msm7k_audrec_remove,
++	.driver = {
++		.name = "msm7k-audrec",
++		.of_match_table = msm7k_audrec_of_match,
++	},
++};
++module_platform_driver(msm7k_audrec_driver);
++
++MODULE_DESCRIPTION("Qualcomm MSM7200A QDSP5 AUDREC ALSA capture driver");
++MODULE_LICENSE("GPL");

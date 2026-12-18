@@ -1,9 +1,9 @@
 diff --git a/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
 new file mode 100644
-index 000000000..af6d9a630
+index 000000000..8938fd26b
 --- /dev/null
 +++ b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,150 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A (ARM1136EJ-S / ARMv6) SoC device tree.
@@ -133,6 +133,23 @@ index 000000000..af6d9a630
 +				     <31 IRQ_TYPE_EDGE_RISING>;
 +			interrupt-names = "sample", "pen-up";
 +			qcom,adie = <&adie>;
++			status = "disabled";
++		};
++
++		rpccall: rpccall@1f00000 {
++			compatible = "qcom,msm7200a-rpccall";
++			reg = <0x01f00000 0x00100000>,
++			      <0xc0100400 0x40>;
++			reg-names = "smem", "a2m";
++			interrupts = <0 IRQ_TYPE_EDGE_RISING>;
++			status = "disabled";
++		};
++
++		adsp: adsp@ac000000 {
++			compatible = "qcom,msm7200a-adsp";
++			reg = <0xac000000 0x00d00000>;
++			interrupts = <23 IRQ_TYPE_EDGE_RISING>;
++			qcom,rpccall = <&rpccall>;
 +			status = "disabled";
 +		};
 +	};
