@@ -370,6 +370,20 @@
 						compatible = "mediatek,mt6357-sound";
 					};
 
+					mt6357_keys: keys {
+						compatible = "mediatek,mt6357-keys";
+
+						power {
+							linux,keycodes = <116>; /* KEY_POWER */
+							wakeup-source;
+						};
+
+						home {
+							linux,keycodes = <583>; /* KEY_ASSISTANT (AI button) */
+							wakeup-source;
+						};
+					};
+
 					mt6357_accdet: accdet {
 						compatible = "mediatek,mt6357-accdet";
 						pinctrl-names = "default";
@@ -1090,6 +1104,21 @@
 		target-path = "/ap_ccif0@10209000";
 		__overlay__ {
 			compatible = "mediatek,mt6739-ccci", "mediatek,ap_ccif0";
+		};
+	};
+
+	fragment@50 {
+		target-path = "/kp@10010000";
+		__overlay__ {
+			compatible = "mediatek,mt6779-keypad", "mediatek,kp";
+			clocks = <&clk26m>;
+			clock-names = "kpd";
+			keypad,num-rows = <2>;
+			keypad,num-columns = <2>;
+			debounce-delay-ms = <32>;
+			/* (row 1, col 0)=KEY_VOLUMEDOWN, (row 1, col 1)=KEY_VOLUMEUP */
+			linux,keymap = <0x01000072 0x01010073>;
+			wakeup-source;
 		};
 	};
 };
