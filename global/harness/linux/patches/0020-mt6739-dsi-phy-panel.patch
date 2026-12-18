@@ -1,0 +1,799 @@
+
+--- a/drivers/gpu/drm/tiny/Makefile	2026-12-18 17:38:13.522321816 +0100
++++ b/drivers/gpu/drm/tiny/Makefile	2026-12-18 17:38:13.524797437 +0100
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+ obj-$(CONFIG_DRM_APPLETBDRM)		+= appletbdrm.o
+-obj-$(CONFIG_DRM_MT6739_OVL_KMS)	+= mt6739_ovl_kms.o
++obj-$(CONFIG_DRM_MT6739_OVL_KMS)	+= mt6739_ovl_kms.o mt6739_dsi_panel.o
+ obj-$(CONFIG_DRM_ARCPGU)		+= arcpgu.o
+ obj-$(CONFIG_DRM_BOCHS)			+= bochs.o
+ obj-$(CONFIG_DRM_CIRRUS_QEMU)		+= cirrus-qemu.o
+
+--- a/drivers/gpu/drm/tiny/mt6739_dsi_panel.c	1970-01-01 01:00:00.000000000 +0100
++++ b/drivers/gpu/drm/tiny/mt6739_dsi_panel.c	2026-12-18 17:38:13.529099537 +0100
+@@ -0,0 +1,651 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6739 MIPITX0 PHY + DSI0 Host + ST7701S Panel Init Driver
++ *
++ * Implements full cold-start power-on, PLL locking, DSI LP DCS command
++ * transfer (write & BTA read), ST7701S (st8802_fwvga_zh269_jz) 480x800
++ * initialization, 2-lane sync-pulse video mode start, and clean power-off
++ * suspend so the K-Touch i9 display is independent of bootloader (LK) init.
++ */
++
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/gpio/consumer.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/math64.h>
++#include <linux/mutex.h>
++
++#include <video/mipi_display.h>
++
++#include "mt6739_dsi_panel.h"
++
++/* Physical MMIO bases on MT6739 */
++#define MT6739_MMSYS_BASE		0x14000000
++#define MT6739_MIPITX0_BASE		0x11c80000
++#define MT6739_DSI0_BASE		0x14012000
++
++/* MMSYS clock gate clear register */
++#define MMSYS_CG_CLR0			0x108
++#define MMSYS_CG0_DISP_MASK		(BIT(0) | BIT(1) | BIT(12) | BIT(13) | \
++					 BIT(15) | BIT(16) | BIT(17) | BIT(18) | \
++					 BIT(19) | BIT(20) | BIT(21))
++
++/* MIPITX0 registers (MT6739 / MT8183 family) */
++#define MIPITX_LANE_CON			0x00c
++#define MIPITX_VOLTAGE_SEL		0x010
++#define MIPITX_BG_CON			0x018
++#define MIPITX_PLL_PWR			0x028
++#define MIPITX_PLL_CON0			0x02c
++#define MIPITX_PLL_CON1			0x030
++#define MIPITX_PLL_CON2			0x034
++#define MIPITX_PLL_CON3			0x038
++#define MIPITX_PLL_CON4			0x03c
++#define MIPITX_PHY_SEL0			0x040
++#define MIPITX_PHY_SEL1			0x044
++
++#define MIPITX_D2_LDOOUT_EN		0x100
++#define MIPITX_D2_SW_CTL_EN		0x144
++#define MIPITX_D0_LDOOUT_EN		0x200
++#define MIPITX_D0_CKMODE_EN		0x228
++#define MIPITX_D0_SW_CTL_EN		0x244
++#define MIPITX_CK_LDOOUT_EN		0x300
++#define MIPITX_CK_CKMODE_EN		0x328
++#define MIPITX_CK_SW_CTL_EN		0x344
++#define MIPITX_D1_LDOOUT_EN		0x400
++#define MIPITX_D1_CKMODE_EN		0x428
++#define MIPITX_D1_SW_CTL_EN		0x444
++#define MIPITX_D3_LDOOUT_EN		0x500
++#define MIPITX_D3_SW_CTL_EN		0x544
++
++#define PLL_PWR_ON			BIT(0)
++#define PLL_ISO_EN			BIT(1)
++#define PLL_EN				BIT(0)
++
++/* DSI0 registers */
++#define DSI_START			0x000
++#define DSI_INTEN			0x008
++#define DSI_INTSTA			0x00c
++#define DSI_CON_CTRL			0x010
++#define DSI_MODE_CTRL			0x014
++#define DSI_TXRX_CTRL			0x018
++#define DSI_PSCTRL			0x01c
++#define DSI_VSA_NL			0x020
++#define DSI_VBP_NL			0x024
++#define DSI_VFP_NL			0x028
++#define DSI_VACT_NL			0x02c
++#define DSI_SIZE_CON			0x038
++#define DSI_HSA_WC			0x050
++#define DSI_HBP_WC			0x054
++#define DSI_HFP_WC			0x058
++#define DSI_CMDQ_SIZE			0x060
++#define DSI_HSTX_CKL_WC			0x064
++#define DSI_RX_DATA0			0x074
++#define DSI_RX_DATA1			0x078
++#define DSI_RX_DATA2			0x07c
++#define DSI_RX_DATA3			0x080
++#define DSI_RACK			0x084
++#define DSI_PHY_LCCON			0x104
++#define DSI_PHY_LD0CON			0x108
++#define DSI_PHY_TIMECON0		0x110
++#define DSI_PHY_TIMECON1		0x114
++#define DSI_PHY_TIMECON2		0x118
++#define DSI_PHY_TIMECON3		0x11c
++#define DSI_CMDQ_BASE			0x200
++
++/* DSI_INTSTA bits */
++#define DSI_INT_LPRX_RD_RDY		BIT(0)
++#define DSI_INT_CMD_DONE		BIT(1)
++#define DSI_INT_VM_DONE			BIT(3)
++#define DSI_INT_BUSY			BIT(31)
++
++/* DSI_CON_CTRL bits */
++#define DSI_RESET			BIT(0)
++#define DSI_EN				BIT(1)
++#define DPHY_RESET			BIT(2)
++
++/* DSI_MODE_CTRL values */
++#define DSI_CMD_MODE			0
++#define DSI_SYNC_PULSE_VDO_MODE		1
++
++/* DSI_CMDQ packet config flags */
++#define CMDQ_SHORT_PACKET		0x00
++#define CMDQ_LONG_PACKET		0x02
++#define CMDQ_BTA			0x04
++
++struct mt6739_dsi_panel {
++	struct device *dev;
++	void __iomem *mmsys;
++	void __iomem *mipitx;
++	void __iomem *dsi;
++	struct gpio_desc *reset_gpio;
++	struct gpio_desc *bias_gpio;
++	struct mutex lock;
++	bool enabled;
++};
++
++struct st7701_cmd {
++	u8 cmd;
++	u8 len; /* 0xff = delay_ms in data[0] */
++	u8 data[16];
++};
++
++#define ST_CMD(c, ...)	{ .cmd = (c), .len = sizeof((u8[]){ __VA_ARGS__ }), .data = { __VA_ARGS__ } }
++#define ST_CMD0(c)	{ .cmd = (c), .len = 0 }
++#define ST_DELAY(ms)	{ .cmd = 0, .len = 0xff, .data = { (ms) } }
++
++/*
++ * Exact 44-entry ST7701S (st8802_fwvga_zh269_jz) 480x800 DCS init sequence
++ * extracted from the K-Touch i9 stock kernel.
++ */
++static const struct st7701_cmd st7701s_init_seq[] = {
++	ST_CMD0(0x01), /* SWRESET */
++	ST_DELAY(120),
++	ST_CMD(0xff, 0x77, 0x01, 0x00, 0x00, 0x11),
++	ST_CMD(0xd1, 0x11),
++	ST_CMD0(0x11), /* SLPOUT */
++	ST_DELAY(120),
++	ST_CMD(0xff, 0x77, 0x01, 0x00, 0x00, 0x10),
++	ST_CMD(0xc0, 0x63, 0x00),
++	ST_CMD(0xc1, 0x0d, 0x02),
++	ST_CMD(0xc2, 0x37, 0x02),
++	ST_CMD(0xc7, 0x04),
++	ST_CMD(0xcc, 0x10),
++	ST_CMD(0xb0, 0x02, 0x13, 0x1b, 0x0d, 0x10, 0x05, 0x08, 0x07,
++		     0x07, 0x24, 0x04, 0x11, 0x0e, 0x2c, 0x33, 0x1d),
++	ST_CMD(0xb1, 0x05, 0x13, 0x1b, 0x0d, 0x11, 0x05, 0x08, 0x07,
++		     0x07, 0x24, 0x04, 0x11, 0x0e, 0x2c, 0x33, 0x1d),
++	ST_CMD(0xff, 0x77, 0x01, 0x00, 0x00, 0x11),
++	ST_CMD(0xb0, 0xb5),
++	ST_CMD(0xb1, 0x7f),
++	ST_CMD(0xb2, 0x05),
++	ST_CMD(0xb3, 0x80),
++	ST_CMD(0xb5, 0x4c),
++	ST_CMD(0xb7, 0x85),
++	ST_CMD(0xb8, 0x30),
++	ST_CMD(0xbb, 0x00),
++	ST_CMD(0xc1, 0x08),
++	ST_CMD(0xc2, 0x08),
++	ST_CMD(0xd0, 0x88),
++	ST_DELAY(100),
++	ST_CMD(0xe0, 0x00, 0x00, 0x02),
++	ST_CMD(0xe1, 0x01, 0xa0, 0x03, 0xa0, 0x02, 0xa0, 0x04, 0xa0,
++		     0x00, 0x44, 0x44),
++	ST_CMD(0xe2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++		     0x00, 0x00, 0x00, 0x00),
++	ST_CMD(0xe3, 0x00, 0x00, 0x33, 0x33),
++	ST_CMD(0xe4, 0x44, 0x44),
++	ST_CMD(0xe5, 0x01, 0x26, 0xa0, 0x80, 0x03, 0x28, 0xa0, 0x80,
++		     0x05, 0x2a, 0xa0, 0x80, 0x07, 0x2c, 0xa0, 0x80),
++	ST_CMD(0xe6, 0x00, 0x00, 0x33, 0x33),
++	ST_CMD(0xe7, 0x44, 0x44),
++	ST_CMD(0xe8, 0x02, 0x26, 0xa0, 0x80, 0x04, 0x28, 0xa0, 0x80,
++		     0x06, 0x2a, 0xa0, 0x80, 0x08, 0x2c, 0xa0, 0x80),
++	ST_CMD(0xeb, 0x00, 0x00, 0xe4, 0xe4, 0x44, 0x00, 0x40),
++	ST_CMD(0xed, 0xff, 0xf0, 0x17, 0x65, 0x4a, 0xbf, 0xbf, 0xff,
++		     0xff, 0xfb, 0xfb, 0xa4, 0x56, 0x71, 0x0f, 0xff),
++	ST_CMD(0xff, 0x77, 0x01, 0x00, 0x00, 0x13),
++	ST_CMD(0xe6, 0x16),
++	ST_CMD(0xff, 0x77, 0x01, 0x00, 0x00, 0x00),
++	ST_CMD(0x36, 0x10),
++	ST_CMD0(0x29), /* DISPON */
++	ST_DELAY(20),
++};
++
++/* =========================================================================
++ * MIPITX0 PHY (0x11c80000)
++ * ========================================================================= */
++
++static void mt6739_mipitx_power_on(struct mt6739_dsi_panel *dp, u32 pll_mhz)
++{
++	void __iomem *tx = dp->mipitx;
++	u64 data_rate_hz = (u64)pll_mhz * 2000000ULL; /* DDR Mbps -> Hz */
++	u32 pcw;
++
++	/* Bandgap & lane reference bias */
++	writel(0x00004800, tx + MIPITX_LANE_CON);
++	writel(0x00444444, tx + MIPITX_VOLTAGE_SEL);
++	writel(0x3088c020, tx + MIPITX_BG_CON);
++	usleep_range(30, 100);
++
++	/* Release SW lane overrides on D0, CK, D1 and enable LDO outputs */
++	writel(0, tx + MIPITX_D0_SW_CTL_EN);
++	writel(0, tx + MIPITX_CK_SW_CTL_EN);
++	writel(0, tx + MIPITX_D1_SW_CTL_EN);
++	writel(1, tx + MIPITX_D0_LDOOUT_EN);
++	writel(1, tx + MIPITX_CK_LDOOUT_EN);
++	writel(1, tx + MIPITX_D1_LDOOUT_EN);
++	writel(1, tx + MIPITX_D0_CKMODE_EN);
++	writel(1, tx + MIPITX_CK_CKMODE_EN);
++	writel(1, tx + MIPITX_D1_CKMODE_EN);
++
++	/* Power on SDM PLL: PWR_ON -> clear ISO_EN */
++	writel(PLL_PWR_ON | PLL_ISO_EN, tx + MIPITX_PLL_PWR);
++	udelay(5);
++	writel(PLL_PWR_ON, tx + MIPITX_PLL_PWR);
++	udelay(5);
++
++	/*
++	 * Program PLL frequency:
++	 *   data_rate = 2 * pll_mhz = 364 Mbps, POSDIV = /4 -> VCO = 1456 MHz
++	 *   PCW = (data_rate_hz * 4 / 26 MHz) << 24 = 56 << 24 = 0x38000000
++	 */
++	pcw = (u32)div_u64((data_rate_hz * 4ULL) << 24, 26000000ULL);
++	writel(pcw, tx + MIPITX_PLL_CON0);
++	writel(0x01b10003, tx + MIPITX_PLL_CON2);
++	writel(0x069e069e, tx + MIPITX_PLL_CON3);
++	writel(0x00010000, tx + MIPITX_PLL_CON4);
++	writel(0x00022010, tx + MIPITX_PLL_CON1);
++	udelay(2);
++	writel(0x00022011, tx + MIPITX_PLL_CON1); /* RG_DSI_PLL_EN = 1 */
++	usleep_range(100, 200);
++}
++
++static void mt6739_mipitx_power_off(struct mt6739_dsi_panel *dp)
++{
++	void __iomem *tx = dp->mipitx;
++
++	/* Disable PLL */
++	writel(readl(tx + MIPITX_PLL_CON1) & ~PLL_EN, tx + MIPITX_PLL_CON1);
++	udelay(5);
++	writel(PLL_PWR_ON | PLL_ISO_EN, tx + MIPITX_PLL_PWR);
++	udelay(5);
++	writel(PLL_ISO_EN, tx + MIPITX_PLL_PWR);
++
++	/* Disable lane LDO outputs */
++	writel(0, tx + MIPITX_D0_LDOOUT_EN);
++	writel(0, tx + MIPITX_CK_LDOOUT_EN);
++	writel(0, tx + MIPITX_D1_LDOOUT_EN);
++	writel(1, tx + MIPITX_D0_SW_CTL_EN);
++	writel(1, tx + MIPITX_CK_SW_CTL_EN);
++	writel(1, tx + MIPITX_D1_SW_CTL_EN);
++}
++
++/* =========================================================================
++ * DSI0 Host Controller (0x14012000)
++ * ========================================================================= */
++
++static int mt6739_dsi_wait_not_busy(struct mt6739_dsi_panel *dp)
++{
++	u32 val;
++
++	return readl_poll_timeout(dp->dsi + DSI_INTSTA, val,
++				  !(val & DSI_INT_BUSY), 20, 50000);
++}
++
++static void mt6739_dsi_stop_video(struct mt6739_dsi_panel *dp)
++{
++	void __iomem *dsi = dp->dsi;
++
++	writel(0, dsi + DSI_START);
++	writel(DSI_CMD_MODE, dsi + DSI_MODE_CTRL);
++	mt6739_dsi_wait_not_busy(dp);
++	/* Stop HS clock lane for clean LP command transmission */
++	writel(readl(dsi + DSI_PHY_LCCON) & ~BIT(0), dsi + DSI_PHY_LCCON);
++	udelay(50);
++}
++
++static void mt6739_dsi_hw_init(struct mt6739_dsi_panel *dp)
++{
++	void __iomem *dsi = dp->dsi;
++
++	/* Ungate MMSYS display + DSI clocks */
++	writel(MMSYS_CG0_DISP_MASK, dp->mmsys + MMSYS_CG_CLR0);
++
++	/* Reset DSI0 + DPHY interface */
++	writel(DSI_EN | DSI_RESET | DPHY_RESET, dsi + DSI_CON_CTRL);
++	udelay(10);
++	writel(DSI_EN, dsi + DSI_CON_CTRL);
++	udelay(10);
++
++	/* Enter Command Mode for panel DCS init */
++	writel(DSI_CMD_MODE, dsi + DSI_MODE_CTRL);
++	writel(0x0001000c, dsi + DSI_TXRX_CTRL); /* 2 lanes + HSTX_CKLP_EN */
++
++	/* Exact DPHY timings for 182 MHz PLL (364 Mbps/lane) */
++	writel(0x04070303, dsi + DSI_PHY_TIMECON0);
++	writel(0x060f040c, dsi + DSI_PHY_TIMECON1);
++	writel(0x05120100, dsi + DSI_PHY_TIMECON2);
++	writel(0x00060b02, dsi + DSI_PHY_TIMECON3);
++
++	/* Clear any stale status flags */
++	writel(0, dsi + DSI_INTSTA);
++	writel(0, dsi + DSI_INTEN);
++}
++
++static int mt6739_dsi_dcs_write(struct mt6739_dsi_panel *dp,
++				u8 cmd, const u8 *params, u8 len)
++{
++	void __iomem *dsi = dp->dsi;
++	u32 val, cmdq_size;
++	int ret;
++
++	mt6739_dsi_wait_not_busy(dp);
++	writel(readl(dsi + DSI_INTSTA) & ~DSI_INT_CMD_DONE, dsi + DSI_INTSTA);
++
++	if (len == 0) {
++		/* DCS Short Write, 0 parameters */
++		val = CMDQ_SHORT_PACKET | (MIPI_DSI_DCS_SHORT_WRITE << 8) |
++		      ((u32)cmd << 16);
++		writel(val, dsi + DSI_CMDQ_BASE);
++		cmdq_size = 1;
++	} else if (len == 1) {
++		/* DCS Short Write, 1 parameter */
++		val = CMDQ_SHORT_PACKET | (MIPI_DSI_DCS_SHORT_WRITE_PARAM << 8) |
++		      ((u32)cmd << 16) | ((u32)params[0] << 24);
++		writel(val, dsi + DSI_CMDQ_BASE);
++		cmdq_size = 1;
++	} else {
++		/* DCS Long Write: payload = [cmd, params[0..len-1]] */
++		u8 payload[20];
++		u32 total = 1 + len;
++		u32 words = DIV_ROUND_UP(total, 4);
++		u32 i;
++
++		if (total > sizeof(payload))
++			return -EINVAL;
++
++		memset(payload, 0, sizeof(payload));
++		payload[0] = cmd;
++		memcpy(&payload[1], params, len);
++
++		val = CMDQ_LONG_PACKET | (MIPI_DSI_DCS_LONG_WRITE << 8) |
++		      (total << 16);
++		writel(val, dsi + DSI_CMDQ_BASE);
++
++		for (i = 0; i < words; i++) {
++			u32 w = payload[i * 4] |
++				((u32)payload[i * 4 + 1] << 8) |
++				((u32)payload[i * 4 + 2] << 16) |
++				((u32)payload[i * 4 + 3] << 24);
++			writel(w, dsi + DSI_CMDQ_BASE + 4 + i * 4);
++		}
++		cmdq_size = 1 + words;
++	}
++
++	writel(cmdq_size, dsi + DSI_CMDQ_SIZE);
++	writel(0, dsi + DSI_START);
++	writel(1, dsi + DSI_START);
++
++	ret = readl_poll_timeout(dsi + DSI_INTSTA, val,
++				 (val & DSI_INT_CMD_DONE), 20, 50000);
++	writel(readl(dsi + DSI_INTSTA) & ~DSI_INT_CMD_DONE, dsi + DSI_INTSTA);
++	if (ret)
++		dev_err(dp->dev, "DSI DCS write 0x%02x (len=%u) timeout\n", cmd, len);
++	return ret;
++}
++
++static int mt6739_dsi_dcs_read_locked(struct mt6739_dsi_panel *dp,
++				      u8 cmd, u8 *buf, u8 len)
++{
++	void __iomem *dsi = dp->dsi;
++	u32 val, rx0;
++	u8 pkt_type;
++	int ret;
++
++	mt6739_dsi_wait_not_busy(dp);
++	writel(0, dsi + DSI_INTSTA);
++
++	/* Set Maximum Return Packet Size first */
++	val = CMDQ_SHORT_PACKET | (MIPI_DSI_SET_MAXIMUM_RETURN_PACKET_SIZE << 8) |
++	      ((u32)len << 16);
++	writel(val, dsi + DSI_CMDQ_BASE);
++	writel(1, dsi + DSI_CMDQ_SIZE);
++	writel(0, dsi + DSI_START);
++	writel(1, dsi + DSI_START);
++	readl_poll_timeout(dsi + DSI_INTSTA, val, (val & DSI_INT_CMD_DONE), 20, 20000);
++	writel(0, dsi + DSI_INTSTA);
++
++	/* Send DCS Read with BTA */
++	val = CMDQ_BTA | (MIPI_DSI_DCS_READ << 8) | ((u32)cmd << 16);
++	writel(val, dsi + DSI_CMDQ_BASE);
++	writel(1, dsi + DSI_CMDQ_SIZE);
++	writel(0, dsi + DSI_START);
++	writel(1, dsi + DSI_START);
++
++	ret = readl_poll_timeout(dsi + DSI_INTSTA, val,
++				 (val & DSI_INT_LPRX_RD_RDY), 20, 50000);
++	writel(1, dsi + DSI_RACK);
++	writel(0, dsi + DSI_INTSTA);
++	if (ret)
++		return ret;
++
++	rx0 = readl(dsi + DSI_RX_DATA0);
++	pkt_type = rx0 & 0xff;
++	if (pkt_type == MIPI_DSI_RX_DCS_LONG_READ_RESPONSE) {
++		u32 rx1 = readl(dsi + DSI_RX_DATA1);
++		u8 i;
++
++		for (i = 0; i < min_t(u8, len, 4); i++)
++			buf[i] = (rx1 >> (i * 8)) & 0xff;
++	} else {
++		/* Short read response: bytes in rx0[15:8], rx0[23:16] */
++		if (len >= 1)
++			buf[0] = (rx0 >> 8) & 0xff;
++		if (len >= 2)
++			buf[1] = (rx0 >> 16) & 0xff;
++		if (len >= 3)
++			buf[2] = (rx0 >> 24) & 0xff;
++	}
++	return 0;
++}
++
++static void mt6739_dsi_start_video(struct mt6739_dsi_panel *dp)
++{
++	void __iomem *dsi = dp->dsi;
++
++	/* Exact 480x800 2-lane RGB888 sync-pulse video timings */
++	writel(0x2c0305a0, dsi + DSI_PSCTRL);  /* 24-bit RGB888, 1440 bytes/line */
++	writel(10, dsi + DSI_VSA_NL);
++	writel(20, dsi + DSI_VBP_NL);
++	writel(20, dsi + DSI_VFP_NL);
++	writel(800, dsi + DSI_VACT_NL);
++	writel((800U << 16) | 480U, dsi + DSI_SIZE_CON);
++	writel(20, dsi + DSI_HSA_WC);
++	writel(80, dsi + DSI_HBP_WC);
++	writel(80, dsi + DSI_HFP_WC);
++	writel(0x00010000, dsi + DSI_HSTX_CKL_WC);
++
++	/* Enable HS clock lane */
++	writel(readl(dsi + DSI_PHY_LCCON) | BIT(0), dsi + DSI_PHY_LCCON);
++	udelay(50);
++
++	/* Switch to Sync-Pulse Video Mode and start streaming */
++	writel(DSI_SYNC_PULSE_VDO_MODE, dsi + DSI_MODE_CTRL);
++	writel(0, dsi + DSI_START);
++	writel(1, dsi + DSI_START);
++}
++
++/* =========================================================================
++ * ST7701S Panel Power-On / Suspend
++ * ========================================================================= */
++
++static int mt6739_dsi_panel_enable_locked(struct mt6739_dsi_panel *dp)
++{
++	u8 id[3] = {};
++	int i, ret;
++
++	/* 1. Power on MIPITX0 PHY & lock 182 MHz PLL (364 Mbps/lane) */
++	mt6739_mipitx_power_on(dp, 182);
++
++	/* 2. Init DSI0 host in Command Mode */
++	mt6739_dsi_hw_init(dp);
++
++	/* 3. Assert LCD bias enable (GPIO16) + ST7701S reset pulse (GPIO83) */
++	if (dp->bias_gpio) {
++		gpiod_direction_output(dp->bias_gpio, 1);
++		msleep(10);
++	}
++	if (dp->reset_gpio) {
++		gpiod_direction_output(dp->reset_gpio, 1);
++		msleep(10);
++		gpiod_set_value_cansleep(dp->reset_gpio, 0);
++		msleep(20);
++		gpiod_set_value_cansleep(dp->reset_gpio, 1);
++		msleep(120);
++	}
++
++	/* 4. Optional BTA panel ID read (0x04) */
++	if (mt6739_dsi_dcs_read_locked(dp, 0x04, id, 3) == 0)
++		dev_info(dp->dev, "ST7701S panel ID (0x04): %02x %02x %02x\n",
++			 id[0], id[1], id[2]);
++
++	/* 5. Send full 44-entry ST7701S DCS init sequence */
++	for (i = 0; i < ARRAY_SIZE(st7701s_init_seq); i++) {
++		const struct st7701_cmd *c = &st7701s_init_seq[i];
++
++		if (c->len == 0xff) {
++			msleep(c->data[0]);
++		} else {
++			ret = mt6739_dsi_dcs_write(dp, c->cmd, c->data, c->len);
++			if (ret)
++				return ret;
++		}
++	}
++
++	/* 6. Start 2-lane sync-pulse video mode */
++	mt6739_dsi_start_video(dp);
++	dp->enabled = true;
++	dev_info(dp->dev, "MT6739 MIPITX0 + DSI0 + ST7701S panel initialized (480x800 @ 60Hz)\n");
++	return 0;
++}
++
++static int mt6739_dsi_panel_disable_locked(struct mt6739_dsi_panel *dp)
++{
++	/* 1. Stop DSI video stream and return to LP Command Mode */
++	mt6739_dsi_stop_video(dp);
++
++	/* 2. ST7701S suspend sequence: DISPOFF (0x28) -> 20ms -> SLPIN (0x10) -> 120ms */
++	mt6739_dsi_dcs_write(dp, MIPI_DCS_SET_DISPLAY_OFF, NULL, 0);
++	msleep(20);
++	mt6739_dsi_dcs_write(dp, MIPI_DCS_ENTER_SLEEP_MODE, NULL, 0);
++	msleep(120);
++
++	/* 3. Assert panel reset low */
++	if (dp->reset_gpio) {
++		gpiod_direction_output(dp->reset_gpio, 0);
++		msleep(20);
++	}
++
++	/* 4. Power off MIPITX0 PHY */
++	mt6739_mipitx_power_off(dp);
++	dp->enabled = false;
++	dev_info(dp->dev, "MT6739 DSI0 + MIPITX0 + ST7701S panel suspended\n");
++	return 0;
++}
++
++int mt6739_dsi_panel_enable(struct mt6739_dsi_panel *dp)
++{
++	int ret = 0;
++
++	if (!dp)
++		return 0;
++
++	mutex_lock(&dp->lock);
++	if (!dp->enabled)
++		ret = mt6739_dsi_panel_enable_locked(dp);
++	mutex_unlock(&dp->lock);
++	return ret;
++}
++
++int mt6739_dsi_panel_disable(struct mt6739_dsi_panel *dp)
++{
++	int ret = 0;
++
++	if (!dp)
++		return 0;
++
++	mutex_lock(&dp->lock);
++	if (dp->enabled)
++		ret = mt6739_dsi_panel_disable_locked(dp);
++	mutex_unlock(&dp->lock);
++	return ret;
++}
++
++int mt6739_dsi_panel_reinit(struct mt6739_dsi_panel *dp)
++{
++	int ret;
++
++	if (!dp)
++		return -ENODEV;
++
++	mutex_lock(&dp->lock);
++	if (dp->enabled)
++		mt6739_dsi_panel_disable_locked(dp);
++	msleep(50);
++	ret = mt6739_dsi_panel_enable_locked(dp);
++	mutex_unlock(&dp->lock);
++	return ret;
++}
++
++bool mt6739_dsi_panel_is_active(struct mt6739_dsi_panel *dp)
++{
++	return dp && dp->enabled;
++}
++
++int mt6739_dsi_panel_read_id(struct mt6739_dsi_panel *dp, u8 id[3])
++{
++	int ret;
++
++	if (!dp)
++		return -ENODEV;
++
++	mutex_lock(&dp->lock);
++	if (dp->enabled)
++		mt6739_dsi_stop_video(dp);
++	ret = mt6739_dsi_dcs_read_locked(dp, 0x04, id, 3);
++	if (dp->enabled)
++		mt6739_dsi_start_video(dp);
++	mutex_unlock(&dp->lock);
++	return ret;
++}
++
++struct mt6739_dsi_panel *mt6739_dsi_panel_init(struct device *dev)
++{
++	struct mt6739_dsi_panel *dp;
++	bool lk_active;
++
++	dp = devm_kzalloc(dev, sizeof(*dp), GFP_KERNEL);
++	if (!dp)
++		return ERR_PTR(-ENOMEM);
++
++	dp->dev = dev;
++	mutex_init(&dp->lock);
++
++	dp->mmsys  = devm_ioremap(dev, MT6739_MMSYS_BASE, 0x1000);
++	dp->mipitx = devm_ioremap(dev, MT6739_MIPITX0_BASE, 0x1000);
++	dp->dsi    = devm_ioremap(dev, MT6739_DSI0_BASE, 0x1000);
++	if (!dp->mmsys || !dp->mipitx || !dp->dsi)
++		return ERR_PTR(-ENOMEM);
++
++	/*
++	 * Detect whether LK already initialized DSI0 in video mode.
++	 * Use GPIOD_ASIS so we do not glitch an already-active panel on boot.
++	 */
++	lk_active = (readl(dp->dsi + DSI_START) & BIT(0)) &&
++		    (readl(dp->dsi + DSI_MODE_CTRL) == DSI_SYNC_PULSE_VDO_MODE);
++
++	dp->reset_gpio = devm_gpiod_get_optional(dev, "reset",
++						 lk_active ? GPIOD_ASIS : GPIOD_OUT_HIGH);
++	if (IS_ERR(dp->reset_gpio)) {
++		dev_warn(dev, "reset-gpios unavailable (%ld)\n", PTR_ERR(dp->reset_gpio));
++		dp->reset_gpio = NULL;
++	}
++	dp->bias_gpio = devm_gpiod_get_optional(dev, "bias",
++						lk_active ? GPIOD_ASIS : GPIOD_OUT_HIGH);
++	if (IS_ERR(dp->bias_gpio)) {
++		dev_warn(dev, "bias-gpios unavailable (%ld)\n", PTR_ERR(dp->bias_gpio));
++		dp->bias_gpio = NULL;
++	}
++
++	if (lk_active) {
++		dp->enabled = true;
++		dev_info(dev, "MT6739 DSI0+MIPITX0 seamless handoff from bootloader (reinit supported)\n");
++	} else {
++		int ret = mt6739_dsi_panel_enable_locked(dp);
++		if (ret)
++			dev_err(dev, "cold DSI/panel init failed: %d\n", ret);
++	}
++
++	return dp;
++}
+
+--- a/drivers/gpu/drm/tiny/mt6739_dsi_panel.h	1970-01-01 01:00:00.000000000 +0100
++++ b/drivers/gpu/drm/tiny/mt6739_dsi_panel.h	2026-12-18 17:38:13.527805710 +0100
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __MT6739_DSI_PANEL_H__
++#define __MT6739_DSI_PANEL_H__
++
++#include <linux/types.h>
++
++struct device;
++struct mt6739_dsi_panel;
++
++struct mt6739_dsi_panel *mt6739_dsi_panel_init(struct device *dev);
++int mt6739_dsi_panel_enable(struct mt6739_dsi_panel *dp);
++int mt6739_dsi_panel_disable(struct mt6739_dsi_panel *dp);
++int mt6739_dsi_panel_reinit(struct mt6739_dsi_panel *dp);
++bool mt6739_dsi_panel_is_active(struct mt6739_dsi_panel *dp);
++int mt6739_dsi_panel_read_id(struct mt6739_dsi_panel *dp, u8 id[3]);
++
++#endif /* __MT6739_DSI_PANEL_H__ */
+
+--- a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c	2026-12-18 17:38:13.521435589 +0100
++++ b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c	2026-12-18 17:38:13.526469796 +0100
+@@ -23,6 +23,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/soc/mediatek/mt6739-mdp.h>
++#include "mt6739_dsi_panel.h"
+ 
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
+@@ -103,6 +104,7 @@
+ 	u32 height;
+ 	bool flip_180;
+ 	u32 active_mask;
++	struct mt6739_dsi_panel *dsi_panel;
+ };
+ 
+ static inline struct mt6739_ovl_drm *to_ovl_drm(struct drm_device *drm)
+@@ -492,13 +494,19 @@
+ static void mt6739_ovl_crtc_atomic_enable(struct drm_crtc *crtc,
+ 					  struct drm_atomic_state *state)
+ {
++	struct mt6739_ovl_drm *ovl = to_ovl_drm(crtc->dev);
++
++	mt6739_dsi_panel_enable(ovl->dsi_panel);
+ 	drm_crtc_vblank_on(crtc);
+ }
+ 
+ static void mt6739_ovl_crtc_atomic_disable(struct drm_crtc *crtc,
+ 					   struct drm_atomic_state *state)
+ {
++	struct mt6739_ovl_drm *ovl = to_ovl_drm(crtc->dev);
++
+ 	drm_crtc_vblank_off(crtc);
++	mt6739_dsi_panel_disable(ovl->dsi_panel);
+ }
+ 
+ static const struct drm_crtc_helper_funcs mt6739_ovl_crtc_helper_funcs = {
+@@ -531,14 +539,15 @@
+ 	if (!mode)
+ 		return 0;
+ 
++	/* Exact ST7701S (st8802_fwvga_zh269_jz) timings: HFP=30, HSA=10, HBP=30; VFP=20, VSA=10, VBP=20 */
+ 	mode->hdisplay = ovl->width;
+-	mode->hsync_start = ovl->width + 20;
+-	mode->hsync_end = ovl->width + 30;
+-	mode->htotal = ovl->width + 50;
++	mode->hsync_start = ovl->width + 30;
++	mode->hsync_end = ovl->width + 40;
++	mode->htotal = ovl->width + 70;
+ 	mode->vdisplay = ovl->height;
+ 	mode->vsync_start = ovl->height + 20;
+-	mode->vsync_end = ovl->height + 22;
+-	mode->vtotal = ovl->height + 40;
++	mode->vsync_end = ovl->height + 30;
++	mode->vtotal = ovl->height + 50;
+ 	mode->clock = (mode->htotal * mode->vtotal * 60) / 1000;
+ 	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
+ 	drm_mode_set_name(mode);
+@@ -592,6 +601,34 @@
+ 	DRM_GEM_DMA_DRIVER_OPS,
+ };
+ 
++static ssize_t panel_reinit_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct mt6739_ovl_drm *ovl = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s\n",
++			  mt6739_dsi_panel_is_active(ovl->dsi_panel) ?
++			  "active" : "suspended");
++}
++
++static ssize_t panel_reinit_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct mt6739_ovl_drm *ovl = dev_get_drvdata(dev);
++	int ret;
++
++	if (sysfs_streq(buf, "off"))
++		ret = mt6739_dsi_panel_disable(ovl->dsi_panel);
++	else if (sysfs_streq(buf, "on"))
++		ret = mt6739_dsi_panel_enable(ovl->dsi_panel);
++	else
++		ret = mt6739_dsi_panel_reinit(ovl->dsi_panel);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(panel_reinit);
++
+ static int mt6739_ovl_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -731,7 +768,15 @@
+ 	if (ret)
+ 		goto err_clk;
+ 
++	ovl->dsi_panel = mt6739_dsi_panel_init(dev);
++	if (IS_ERR(ovl->dsi_panel)) {
++		dev_warn(dev, "DSI/panel init unavailable (%ld)\n",
++			 PTR_ERR(ovl->dsi_panel));
++		ovl->dsi_panel = NULL;
++	}
++
+ 	platform_set_drvdata(pdev, ovl);
++	device_create_file(dev, &dev_attr_panel_reinit);
+ 	dev_info(dev, "MT6739 OVL0 KMS ready: %ux%u, %d planes, flip_180=%d, irq=%d\n",
+ 		 ovl->width, ovl->height, MT6739_OVL_NUM_LAYERS,
+ 		 ovl->flip_180, ovl->irq);
