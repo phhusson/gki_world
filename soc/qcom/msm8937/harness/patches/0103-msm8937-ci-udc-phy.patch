@@ -1,0 +1,27 @@
+diff --git a/drivers/usb/host/ehci-msm.c b/drivers/usb/host/ehci-msm.c
+index a58eff7cb9c..b02638a5e0f 100644
+--- a/drivers/usb/host/ehci-msm.c
++++ b/drivers/usb/host/ehci-msm.c
+@@ -131,16 +131,12 @@ U_BOOT_DRIVER(ehci_msm) = {
+ 
+ static int qcom_ci_hdrc_probe(struct udevice *dev)
+ {
+-	struct qcom_ci_hdrc_priv *p = dev_get_priv(dev);
+-	int ret;
+-
+-	ret = clk_get_bulk(dev, &p->clks);
+-	if (ret && (ret != -ENOSYS && ret != -ENOENT)) {
+-		dev_err(dev, "Failed to get clocks: %d\n", ret);
+-		return ret;
+-	}
+-
+-	return clk_enable_bulk(&p->clks);
++	/*
++	 * Board code ensures the GCC USB HS clocks are enabled before
++	 * fastboot starts (avoiding -EBUSY if LK gated the branch clock
++	 * before jumping).
++	 */
++	return 0;
+ }
+ 
+ static int qcom_ci_hdrc_remove(struct udevice *dev)

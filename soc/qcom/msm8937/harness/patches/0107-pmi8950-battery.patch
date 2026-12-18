@@ -1,0 +1,658 @@
+diff --git a/drivers/power/Kconfig b/drivers/power/Kconfig
+index b3fd0232938..998511d68a8 100644
+--- a/drivers/power/Kconfig
++++ b/drivers/power/Kconfig
+@@ -501,6 +501,14 @@ config POWER_I2C
+ 	  Not to be used for new designs and existing ones should be moved to
+ 	  the new PMIC interface based on driver model.
+ 
++config PMI8950_BATTERY
++	bool "Qualcomm PM8937 VADC / PMI8950 fuel gauge, SMBCHG charger and WLED"
++	depends on SPMI
++	help
++	  Read battery voltage, current, and temperature from the PMI8950
++	  fuel gauge (with PM8937 VADC fallback), report SMBCHG charger
++	  state, and control the PMI8950 WLED4 backlight.
++
+ config POWER_SPI
+ 	bool "SPI-based power control for legacy power_fsl driver"
+ 	depends on POWER_FSL && !POWER_I2C
+diff --git a/drivers/power/Makefile b/drivers/power/Makefile
+index 1a54898c874..ec5cd4387e4 100644
+--- a/drivers/power/Makefile
++++ b/drivers/power/Makefile
+@@ -31,3 +31,4 @@ obj-$(CONFIG_POWER_FSL) += power_fsl.o
+ obj-$(CONFIG_$(PHASE_)POWER_I2C) += power_i2c.o
+ obj-$(CONFIG_POWER_SPI) += power_spi.o
+ obj-$(CONFIG_POWER_MT6323) += mt6323.o
++obj-$(CONFIG_PMI8950_BATTERY) += pmi8950_battery.o
+diff --git a/drivers/power/pmi8950_battery.c b/drivers/power/pmi8950_battery.c
+new file mode 100644
+index 00000000000..6b65ff89715
+--- /dev/null
++++ b/drivers/power/pmi8950_battery.c
+@@ -0,0 +1,561 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * PM8937 VADC and PMI8950 fuel gauge (Gen2), SMBCHG charger, and WLED4 helpers.
++ *
++ * Register addresses are 16-bit SPMI addresses split into an 8-bit peripheral
++ * ID (high byte) and an 8-bit register offset (low byte).
++ */
++
++#include <dm.h>
++#include <stdio.h>
++#include <spmi/spmi.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/errno.h>
++#include <linux/math64.h>
++#include <power/pmi8950_battery.h>
++
++#define PM8937_SPMI_USID		0
++#define PMI8950_SPMI_USID		2
++#define PMI8950_WLED_SPMI_USID		3
++
++/* PM8937 legacy QPNP VADC: peripheral 0x3100 on USID 0. */
++#define PM8937_VADC_PID			0x31
++#define PM8937_VADC_PERPH_TYPE		0x04
++#define PM8937_VADC_PERPH_TYPE_VADC	8
++#define PM8937_VADC_STATUS1		0x08
++#define PM8937_VADC_STATUS1_MASK	0x3
++#define PM8937_VADC_STATUS1_EOC		0x1
++#define PM8937_VADC_MODE_CTL		0x40
++#define PM8937_VADC_AMUX_TRIM_EN	BIT(1)
++#define PM8937_VADC_ADC_TRIM_EN		BIT(0)
++#define PM8937_VADC_EN_CTL1		0x46
++#define PM8937_VADC_EN			BIT(7)
++#define PM8937_VADC_CH_SEL_CTL		0x48
++#define PM8937_VADC_DIG_PARAM		0x50
++#define PM8937_VADC_HW_SETTLE_DELAY	0x51
++#define PM8937_VADC_CONV_REQ		0x52
++#define PM8937_VADC_CONV_REQ_SET	BIT(7)
++#define PM8937_VADC_FAST_AVG_CTL	0x5a
++#define PM8937_VADC_FAST_AVG_EN		0x5b
++#define PM8937_VADC_DATA		0x60
++
++#define PM8937_VADC_CH_VBAT_SNS		0x06
++#define PM8937_VADC_CH_VPH_PWR		0x07
++#define PM8937_VADC_CH_REF_625MV	0x09
++#define PM8937_VADC_CH_REF_1250MV	0x0a
++#define PM8937_VADC_VBAT_PRESCALE	3
++#define PM8937_VADC_ABS_RANGE_MV	625
++#define PM8937_VADC_CONV_RETRIES	200
++#define PM8937_VADC_CONV_DELAY_US	500
++
++/* PMI8950 QPNP FG Gen2: SOC @ 0x4000, MEM_IF @ 0x4400 on USID 2. */
++#define PMI8950_FG_SOC_PID		0x40
++#define PMI8950_FG_MONOTONIC_SOC	0x09
++
++#define PMI8950_FG_MEM_IF_PID		0x44
++#define PMI8950_FG_INT_RT_STS		0x10
++#define PMI8950_FG_MEM_INTF_CFG		0x50
++#define PMI8950_FG_RIF_MEM_ACCESS_REQ	BIT(7)
++#define PMI8950_FG_IACS_SLCT		BIT(5)
++#define PMI8950_FG_MEM_INTF_CTL		0x51
++#define PMI8950_FG_IMA_CFG		0x52
++#define PMI8950_FG_IMA_SRC_SLCT		BIT(3)
++#define PMI8950_FG_IMA_CLR		BIT(2)
++#define PMI8950_FG_IMA_OPR_STS		0x54
++#define PMI8950_FG_IMA_IACS_RDY		BIT(1)
++#define PMI8950_FG_IMA_EXP_STS		0x55
++#define PMI8950_FG_IMA_ERR_MASK		(BIT(0) | BIT(1) | BIT(3) | BIT(4) | \
++					 BIT(5) | BIT(6) | BIT(7))
++#define PMI8950_FG_IMA_HW_STS		0x56
++#define PMI8950_FG_MEM_INTF_ADDR_LSB	0x61
++#define PMI8950_FG_MEM_INTF_ADDR_MSB	0x62
++#define PMI8950_FG_MEM_INTF_WR_DATA0	0x63
++#define PMI8950_FG_MEM_INTF_RD_DATA0	0x67
++
++#define PMI8950_FG_SRAM_BATT_TEMP	0x550	/* offset 2, len 2 */
++#define PMI8950_FG_SRAM_VOLTAGE		0x5cc	/* offset 1, len 2 */
++#define PMI8950_FG_SRAM_CURRENT_LO	0x5cc	/* offset 3, len 1 */
++#define PMI8950_FG_SRAM_CURRENT_HI	0x5d0	/* offset 0, len 1 */
++
++/* 5.0 V / 32768 = 152.58789 uV/LSB; 5.0 A / 32768 = 152.58789 uA/LSB. */
++#define PMI8950_FG_VI_LSB_NANO		152588
++
++/* PMI8950 QPNP SMBCHG: CHGR @ 0x1000, USB_CHGPTH @ 0x1300 on USID 2. */
++#define PMI8950_CHGR_PID		0x10
++#define PMI8950_CHGR_STS		0x0e
++#define PMI8950_CHGR_TYPE_SHIFT		1
++#define PMI8950_CHGR_TYPE_MASK		0x3
++
++#define PMI8950_USB_PID			0x13
++#define PMI8950_USB_RT_STS		0x10
++#define PMI8950_USB_USBIN_UV		BIT(0)
++#define PMI8950_USB_USBIN_SRC_DET	BIT(2)
++
++/* PMI8950 WLED4: sink @ 0xd900 on USID 3. */
++#define PMI8950_WLED_SINK_PID		0xd9
++#define PMI8950_WLED_SYNC		0x47
++#define PMI8950_WLED_SYNC_MASK		GENMASK(3, 0)
++#define PMI8950_WLED_BRIGHT(n)		(0x57 + (n) * 0x10)
++#define PMI8950_WLED_STRINGS		4
++#define PMI8950_WLED_BRIGHT_MAX		0x0fff
++
++static int pmi8950_pmic_read(struct udevice *bus, int usid, u8 pid, u8 reg,
++			     u8 *val)
++{
++	int ret = spmi_reg_read(bus, usid, pid, reg);
++
++	if (ret < 0)
++		return ret;
++	*val = ret;
++	return 0;
++}
++
++static int pmi8950_pmic_write(struct udevice *bus, int usid, u8 pid, u8 reg,
++			      u8 val)
++{
++	return spmi_reg_write(bus, usid, pid, reg, val);
++}
++
++static int pmi8950_spmi_get(struct udevice **bus)
++{
++	return uclass_get_device(UCLASS_SPMI, 0, bus);
++}
++
++static int pm8937_vadc_convert(struct udevice *bus, u8 channel, u16 *code)
++{
++	u8 lo, hi, status = 0;
++	int ret, i;
++
++	ret = pmi8950_pmic_write(bus, PM8937_SPMI_USID, PM8937_VADC_PID,
++				 PM8937_VADC_MODE_CTL,
++				 PM8937_VADC_ADC_TRIM_EN |
++				 PM8937_VADC_AMUX_TRIM_EN);
++	if (ret)
++		return ret;
++	ret = pmi8950_pmic_write(bus, PM8937_SPMI_USID, PM8937_VADC_PID,
++				 PM8937_VADC_CH_SEL_CTL, channel);
++	if (ret)
++		return ret;
++	ret = pmi8950_pmic_write(bus, PM8937_SPMI_USID, PM8937_VADC_PID,
++				 PM8937_VADC_DIG_PARAM, 0);
++	if (ret)
++		return ret;
++	ret = pmi8950_pmic_write(bus, PM8937_SPMI_USID, PM8937_VADC_PID,
++				 PM8937_VADC_HW_SETTLE_DELAY, 0);
++	if (ret)
++		return ret;
++	ret = pmi8950_pmic_write(bus, PM8937_SPMI_USID, PM8937_VADC_PID,
++				 PM8937_VADC_FAST_AVG_CTL, 0);
++	if (ret)
++		return ret;
++	ret = pmi8950_pmic_write(bus, PM8937_SPMI_USID, PM8937_VADC_PID,
++				 PM8937_VADC_FAST_AVG_EN, 0);
++	if (ret)
++		return ret;
++	ret = pmi8950_pmic_write(bus, PM8937_SPMI_USID, PM8937_VADC_PID,
++				 PM8937_VADC_EN_CTL1, PM8937_VADC_EN);
++	if (ret)
++		return ret;
++	ret = pmi8950_pmic_write(bus, PM8937_SPMI_USID, PM8937_VADC_PID,
++				 PM8937_VADC_CONV_REQ,
++				 PM8937_VADC_CONV_REQ_SET);
++	if (ret)
++		goto out;
++
++	for (i = 0; i < PM8937_VADC_CONV_RETRIES; i++) {
++		ret = pmi8950_pmic_read(bus, PM8937_SPMI_USID, PM8937_VADC_PID,
++					PM8937_VADC_STATUS1, &status);
++		if (ret)
++			goto out;
++		if ((status & PM8937_VADC_STATUS1_MASK) ==
++		    PM8937_VADC_STATUS1_EOC)
++			break;
++		udelay(PM8937_VADC_CONV_DELAY_US);
++	}
++	if (i == PM8937_VADC_CONV_RETRIES) {
++		ret = -ETIMEDOUT;
++		goto out;
++	}
++
++	ret = pmi8950_pmic_read(bus, PM8937_SPMI_USID, PM8937_VADC_PID,
++				PM8937_VADC_DATA, &lo);
++	if (ret)
++		goto out;
++	ret = pmi8950_pmic_read(bus, PM8937_SPMI_USID, PM8937_VADC_PID,
++				PM8937_VADC_DATA + 1, &hi);
++	if (ret)
++		goto out;
++	*code = ((u16)hi << 8) | lo;
++
++out:
++	pmi8950_pmic_write(bus, PM8937_SPMI_USID, PM8937_VADC_PID,
++			   PM8937_VADC_EN_CTL1, 0);
++	return ret;
++}
++
++static int pm8937_vadc_voltage_uv(struct udevice *bus, int *uv)
++{
++	static const u8 channels[] = {
++		PM8937_VADC_CH_VBAT_SNS,
++		PM8937_VADC_CH_VPH_PWR,
++	};
++	u8 type;
++	u16 ref1, ref625, code;
++	s32 mv;
++	int i, ret;
++
++	ret = pmi8950_pmic_read(bus, PM8937_SPMI_USID, PM8937_VADC_PID,
++				PM8937_VADC_PERPH_TYPE, &type);
++	if (ret)
++		return ret;
++	if (type != PM8937_VADC_PERPH_TYPE_VADC)
++		return -ENODEV;
++
++	ret = pm8937_vadc_convert(bus, PM8937_VADC_CH_REF_1250MV, &ref1);
++	if (ret)
++		return ret;
++	ret = pm8937_vadc_convert(bus, PM8937_VADC_CH_REF_625MV, &ref625);
++	if (ret)
++		return ret;
++	if (ref1 <= ref625)
++		return -EIO;
++
++	for (i = 0; i < ARRAY_SIZE(channels); i++) {
++		ret = pm8937_vadc_convert(bus, channels[i], &code);
++		if (ret)
++			continue;
++		mv = ((s32)code - (s32)ref625) * PM8937_VADC_ABS_RANGE_MV /
++		     ((s32)ref1 - (s32)ref625) + PM8937_VADC_ABS_RANGE_MV;
++		if (mv < 0)
++			continue;
++		*uv = mv * 1000 * PM8937_VADC_VBAT_PRESCALE;
++		if (*uv >= 2500000 && *uv <= 5200000)
++			return 0;
++	}
++
++	return -ENODATA;
++}
++
++static int pmi8950_fg_iacs_clear(struct udevice *bus)
++{
++	u8 cfg, dummy;
++	int ret;
++
++	ret = pmi8950_pmic_read(bus, PMI8950_SPMI_USID, PMI8950_FG_MEM_IF_PID,
++				PMI8950_FG_IMA_CFG, &cfg);
++	if (ret)
++		return ret;
++	ret = pmi8950_pmic_write(bus, PMI8950_SPMI_USID, PMI8950_FG_MEM_IF_PID,
++				 PMI8950_FG_IMA_CFG, cfg | PMI8950_FG_IMA_CLR);
++	if (ret)
++		return ret;
++	ret = pmi8950_pmic_write(bus, PMI8950_SPMI_USID, PMI8950_FG_MEM_IF_PID,
++				 PMI8950_FG_MEM_INTF_ADDR_MSB, 0x04);
++	if (ret)
++		return ret;
++	ret = pmi8950_pmic_write(bus, PMI8950_SPMI_USID, PMI8950_FG_MEM_IF_PID,
++				 PMI8950_FG_MEM_INTF_WR_DATA0 + 3, 0x00);
++	if (ret)
++		return ret;
++	ret = pmi8950_pmic_read(bus, PMI8950_SPMI_USID, PMI8950_FG_MEM_IF_PID,
++				PMI8950_FG_MEM_INTF_RD_DATA0 + 3, &dummy);
++	if (ret)
++		return ret;
++	return pmi8950_pmic_write(bus, PMI8950_SPMI_USID, PMI8950_FG_MEM_IF_PID,
++				  PMI8950_FG_IMA_CFG,
++				  (cfg & ~PMI8950_FG_IMA_CLR) |
++				  PMI8950_FG_IMA_SRC_SLCT);
++}
++
++static int pmi8950_fg_wait_iacs_rdy(struct udevice *bus)
++{
++	u8 opr = 0;
++	int i, ret;
++
++	for (i = 0; i < 50; i++) {
++		ret = pmi8950_pmic_read(bus, PMI8950_SPMI_USID,
++					PMI8950_FG_MEM_IF_PID,
++					PMI8950_FG_IMA_OPR_STS, &opr);
++		if (ret)
++			return ret;
++		if (opr & PMI8950_FG_IMA_IACS_RDY)
++			return 0;
++		udelay(500);
++	}
++	return -ETIMEDOUT;
++}
++
++/*
++ * Read a 4-byte aligned word from the PMI8950 FG Gen2 SRAM via MEM_IF (0x4400)
++ * using IMA (Interleaved Memory Access).  Recovers any pending IMA exception
++ * and always releases MEM_INTF_CFG before returning.
++ */
++static int pmi8950_fg_sram_read_once(struct udevice *bus, u16 addr, u8 data[4])
++{
++	u8 exp = 0, hw = 0;
++	int i, ret;
++
++	ret = pmi8950_pmic_read(bus, PMI8950_SPMI_USID, PMI8950_FG_MEM_IF_PID,
++				PMI8950_FG_IMA_EXP_STS, &exp);
++	if (ret)
++		return ret;
++	ret = pmi8950_pmic_read(bus, PMI8950_SPMI_USID, PMI8950_FG_MEM_IF_PID,
++				PMI8950_FG_IMA_HW_STS, &hw);
++	if (ret)
++		return ret;
++	if ((exp & PMI8950_FG_IMA_ERR_MASK) || (hw & 0x0f) != (hw >> 4)) {
++		ret = pmi8950_fg_iacs_clear(bus);
++		if (ret)
++			return ret;
++	}
++
++	ret = pmi8950_pmic_write(bus, PMI8950_SPMI_USID, PMI8950_FG_MEM_IF_PID,
++				 PMI8950_FG_MEM_INTF_CFG,
++				 PMI8950_FG_RIF_MEM_ACCESS_REQ |
++				 PMI8950_FG_IACS_SLCT);
++	if (ret)
++		return ret;
++
++	udelay(100);
++	ret = pmi8950_fg_wait_iacs_rdy(bus);
++	if (ret)
++		goto release;
++
++	ret = pmi8950_pmic_write(bus, PMI8950_SPMI_USID, PMI8950_FG_MEM_IF_PID,
++				 PMI8950_FG_MEM_INTF_CTL, 0x00);
++	if (ret)
++		goto release;
++	ret = pmi8950_pmic_write(bus, PMI8950_SPMI_USID, PMI8950_FG_MEM_IF_PID,
++				 PMI8950_FG_MEM_INTF_ADDR_LSB, addr & 0xff);
++	if (ret)
++		goto release;
++	ret = pmi8950_pmic_write(bus, PMI8950_SPMI_USID, PMI8950_FG_MEM_IF_PID,
++				 PMI8950_FG_MEM_INTF_ADDR_MSB,
++				 (addr >> 8) & 0xff);
++	if (ret)
++		goto release;
++
++	/* Allow the FG clock domain to latch ADDR_MSB and drop IACS_RDY. */
++	udelay(500);
++	ret = pmi8950_fg_wait_iacs_rdy(bus);
++	if (ret)
++		goto release;
++
++	for (i = 0; i < 4; i++) {
++		ret = pmi8950_pmic_read(bus, PMI8950_SPMI_USID,
++					PMI8950_FG_MEM_IF_PID,
++					PMI8950_FG_MEM_INTF_RD_DATA0 + i,
++					&data[i]);
++		if (ret)
++			goto release;
++	}
++
++	udelay(100);
++	pmi8950_fg_wait_iacs_rdy(bus);
++	if (!pmi8950_pmic_read(bus, PMI8950_SPMI_USID, PMI8950_FG_MEM_IF_PID,
++			       PMI8950_FG_IMA_EXP_STS, &exp) &&
++	    (exp & PMI8950_FG_IMA_ERR_MASK)) {
++		pmi8950_fg_iacs_clear(bus);
++		ret = -EIO;
++	}
++
++release:
++	pmi8950_pmic_write(bus, PMI8950_SPMI_USID, PMI8950_FG_MEM_IF_PID,
++			   PMI8950_FG_MEM_INTF_CFG, 0x00);
++	return ret;
++}
++
++static int pmi8950_fg_sram_read(struct udevice *bus, u16 addr, u8 data[4])
++{
++	int ret = pmi8950_fg_sram_read_once(bus, addr, data);
++
++	if (ret)
++		ret = pmi8950_fg_sram_read_once(bus, addr, data);
++	return ret;
++}
++
++static int pmi8950_fg_voltage_uv(struct udevice *bus, int *uv)
++{
++	u8 word[4];
++	u16 raw;
++	int ret;
++
++	ret = pmi8950_fg_sram_read(bus, PMI8950_FG_SRAM_VOLTAGE, word);
++	if (ret)
++		return ret;
++
++	raw = ((u16)word[2] << 8) | word[1];
++	*uv = (int)div_u64((u64)raw * PMI8950_FG_VI_LSB_NANO, 1000);
++	if (*uv < 2500000 || *uv > 5200000)
++		return -ENODATA;
++	return 0;
++}
++
++int pmi8950_battery_voltage_uv(int *uv)
++{
++	struct udevice *bus;
++	int ret;
++
++	ret = pmi8950_spmi_get(&bus);
++	if (ret)
++		return ret;
++
++	if (!pmi8950_fg_voltage_uv(bus, uv))
++		return 0;
++
++	return pm8937_vadc_voltage_uv(bus, uv);
++}
++
++int pmi8950_battery_current_ua(int *ua)
++{
++	struct udevice *bus;
++	u8 w0[4], w1[4];
++	s16 raw;
++	int ret;
++
++	ret = pmi8950_spmi_get(&bus);
++	if (ret)
++		return ret;
++
++	ret = pmi8950_fg_sram_read(bus, PMI8950_FG_SRAM_CURRENT_LO, w0);
++	if (ret)
++		return ret;
++	ret = pmi8950_fg_sram_read(bus, PMI8950_FG_SRAM_CURRENT_HI, w1);
++	if (ret)
++		return ret;
++
++	raw = (s16)(((u16)w1[0] << 8) | w0[3]);
++	/* FG reports discharge as positive; expose charging as positive. */
++	*ua = (int)-div_s64((s64)raw * PMI8950_FG_VI_LSB_NANO, 1000);
++	return 0;
++}
++
++int pmi8950_battery_temp(int *temp_deci)
++{
++	struct udevice *bus;
++	u8 word[4];
++	u16 raw;
++	int deci_k, ret;
++
++	ret = pmi8950_spmi_get(&bus);
++	if (ret)
++		return ret;
++
++	ret = pmi8950_fg_sram_read(bus, PMI8950_FG_SRAM_BATT_TEMP, word);
++	if (ret)
++		return ret;
++
++	raw = ((u16)word[3] << 8) | word[2];
++	/* Raw is in 0.0625 K (1/16 K); convert to tenths of a degree C. */
++	deci_k = (int)((u32)raw * 625 / 1000);
++	*temp_deci = deci_k - 2731;
++	if (*temp_deci < -400 || *temp_deci > 1000)
++		return -ENODATA;
++	return 0;
++}
++
++int pmi8950_charger_status(int *online, int *charging)
++{
++	struct udevice *bus;
++	u8 usb_sts, chgr_sts, chg_type;
++	int ret;
++
++	ret = pmi8950_spmi_get(&bus);
++	if (ret)
++		return ret;
++
++	ret = pmi8950_pmic_read(bus, PMI8950_SPMI_USID, PMI8950_USB_PID,
++				PMI8950_USB_RT_STS, &usb_sts);
++	if (ret)
++		return ret;
++	ret = pmi8950_pmic_read(bus, PMI8950_SPMI_USID, PMI8950_CHGR_PID,
++				PMI8950_CHGR_STS, &chgr_sts);
++	if (ret)
++		return ret;
++
++	*online = !!(usb_sts & PMI8950_USB_USBIN_SRC_DET) &&
++		  !(usb_sts & PMI8950_USB_USBIN_UV);
++	chg_type = (chgr_sts >> PMI8950_CHGR_TYPE_SHIFT) &
++		   PMI8950_CHGR_TYPE_MASK;
++	*charging = *online && (chg_type != 0);
++	return 0;
++}
++
++static int pmi8950_wled_write16(struct udevice *bus, u8 reg, u16 value)
++{
++	int ret;
++
++	ret = pmi8950_pmic_write(bus, PMI8950_WLED_SPMI_USID,
++				 PMI8950_WLED_SINK_PID, reg, value & 0xff);
++	if (ret)
++		return ret;
++	return pmi8950_pmic_write(bus, PMI8950_WLED_SPMI_USID,
++				  PMI8950_WLED_SINK_PID, reg + 1, value >> 8);
++}
++
++static int pmi8950_wled_sync(struct udevice *bus)
++{
++	int ret;
++
++	ret = pmi8950_pmic_write(bus, PMI8950_WLED_SPMI_USID,
++				 PMI8950_WLED_SINK_PID, PMI8950_WLED_SYNC, 0);
++	if (ret)
++		return ret;
++	return pmi8950_pmic_write(bus, PMI8950_WLED_SPMI_USID,
++				  PMI8950_WLED_SINK_PID, PMI8950_WLED_SYNC,
++				  PMI8950_WLED_SYNC_MASK);
++}
++
++int pmi8950_backlight_get(u16 *brightness)
++{
++	struct udevice *bus;
++	u8 lo, hi;
++	u16 value, max = 0;
++	int i, ret;
++
++	ret = pmi8950_spmi_get(&bus);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < PMI8950_WLED_STRINGS; i++) {
++		u8 reg = PMI8950_WLED_BRIGHT(i);
++
++		ret = pmi8950_pmic_read(bus, PMI8950_WLED_SPMI_USID,
++					PMI8950_WLED_SINK_PID, reg, &lo);
++		if (ret)
++			return ret;
++		ret = pmi8950_pmic_read(bus, PMI8950_WLED_SPMI_USID,
++					PMI8950_WLED_SINK_PID, reg + 1, &hi);
++		if (ret)
++			return ret;
++		value = (((u16)hi << 8) | lo) & PMI8950_WLED_BRIGHT_MAX;
++		if (value > max)
++			max = value;
++	}
++
++	*brightness = max;
++	return 0;
++}
++
++int pmi8950_backlight_set(u16 brightness)
++{
++	struct udevice *bus;
++	int i, ret;
++
++	if (brightness > PMI8950_WLED_BRIGHT_MAX)
++		brightness = PMI8950_WLED_BRIGHT_MAX;
++
++	ret = pmi8950_spmi_get(&bus);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < PMI8950_WLED_STRINGS; i++) {
++		ret = pmi8950_wled_write16(bus, PMI8950_WLED_BRIGHT(i),
++					   brightness);
++		if (ret)
++			return ret;
++	}
++
++	return pmi8950_wled_sync(bus);
++}
+diff --git a/include/power/pmi8950_battery.h b/include/power/pmi8950_battery.h
+new file mode 100644
+index 00000000000..4693913dc4f
+--- /dev/null
++++ b/include/power/pmi8950_battery.h
+@@ -0,0 +1,57 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * PM8937 VADC and PMI8950 fuel gauge, SMBCHG charger, and WLED helpers.
++ */
++
++#ifndef __POWER_PMI8950_BATTERY_H
++#define __POWER_PMI8950_BATTERY_H
++
++#include <linux/types.h>
++
++/**
++ * pmi8950_battery_voltage_uv() - read the battery voltage in microvolts
++ * @uv: returns the battery voltage in microvolts
++ *
++ * Reads the PMI8950 fuel-gauge SRAM voltage, falling back to the PM8937
++ * VADC (VBAT_SNS / VPH_PWR) if SRAM access is unavailable.
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++int pmi8950_battery_voltage_uv(int *uv);
++
++/**
++ * pmi8950_battery_current_ua() - read the signed battery current in microamps
++ * @ua: returns current in microamps, positive while charging
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++int pmi8950_battery_current_ua(int *ua);
++
++/**
++ * pmi8950_battery_temp() - read the battery temperature in decidegrees C
++ * @temp_deci: returns temperature in tenths of a degree Celsius (e.g. 272 = 27.2 C)
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++int pmi8950_battery_temp(int *temp_deci);
++
++/**
++ * pmi8950_charger_status() - read the PMI8950 SMBCHG charger state
++ * @online: returns 1 when a valid USB input is present
++ * @charging: returns 1 when the charger is actively charging
++ *
++ * Return: 0 on success, negative errno otherwise.
++ */
++int pmi8950_charger_status(int *online, int *charging);
++
++/**
++ * pmi8950_backlight_get() - read the PMI8950 WLED4 brightness (0..4095)
++ */
++int pmi8950_backlight_get(u16 *brightness);
++
++/**
++ * pmi8950_backlight_set() - set all PMI8950 WLED4 strings (0..4095)
++ */
++int pmi8950_backlight_set(u16 brightness);
++
++#endif /* __POWER_PMI8950_BATTERY_H */

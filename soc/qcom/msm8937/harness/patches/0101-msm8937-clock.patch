@@ -1,0 +1,133 @@
+diff --git a/drivers/clk/qcom/clock-apq8016.c b/drivers/clk/qcom/clock-apq8016.c
+index b7bd9c9a342..6d7a097fad7 100644
+--- a/drivers/clk/qcom/clock-apq8016.c
++++ b/drivers/clk/qcom/clock-apq8016.c
+@@ -44,6 +44,14 @@ static struct pll_vote_clk gpll0_vote_clk = {
+ 	.vote_bit = BIT(0),
+ };
+ 
++/* MSM8937 GPLL0 is an Alpha PLL at 0x21000; lock is PLL_LOCK_DET (BIT(31)). */
++static struct pll_vote_clk msm8937_gpll0_vote_clk = {
++	.status = 0x21000,
++	.status_bit = BIT(31),
++	.ena_vote = APCS_GPLL_ENA_VOTE,
++	.vote_bit = BIT(0),
++};
++
+ static struct vote_clk gcc_blsp1_ahb_clk = {
+ 	.cbcr_reg = BLSP1_AHB_CBCR,
+ 	.ena_vote = APCS_CLOCK_BRANCH_ENA_VOTE,
+@@ -61,7 +69,8 @@ static const struct gate_clk apq8016_clks[] = {
+ };
+ 
+ /* SDHCI */
+-static int apq8016_clk_init_sdc(struct msm_clk_priv *priv, int slot, uint rate)
++static int apq8016_clk_init_sdc(struct msm_clk_priv *priv, int slot, uint rate,
++				const struct pll_vote_clk *gpll0)
+ {
+ 	int div = 15; /* 100MHz default */
+ 
+@@ -71,7 +80,7 @@ static int apq8016_clk_init_sdc(struct msm_clk_priv *priv, int slot, uint rate)
+ 	/* 800Mhz/div, gpll0 */
+ 	clk_rcg_set_rate_mnd(priv->base, SDCC_CMD_RCGR(slot), div, 0, 0,
+ 			     CFG_CLK_SRC_GPLL0, 8);
+-	clk_enable_gpll0(priv->base, &gpll0_vote_clk);
++	clk_enable_gpll0(priv->base, gpll0);
+ 
+ 	return rate;
+ }
+@@ -110,15 +119,16 @@ int apq8016_clk_init_uart(phys_addr_t base, unsigned long id)
+ 	return 0;
+ }
+ 
+-static ulong apq8016_clk_set_rate(struct clk *clk, ulong rate)
++static ulong apq8016_clk_set_rate_common(struct clk *clk, ulong rate,
++					 const struct pll_vote_clk *gpll0)
+ {
+ 	struct msm_clk_priv *priv = dev_get_priv(clk->dev);
+ 
+ 	switch (clk->id) {
+ 	case GCC_SDCC1_APPS_CLK: /* SDC1 */
+-		return apq8016_clk_init_sdc(priv, 0, rate);
++		return apq8016_clk_init_sdc(priv, 0, rate, gpll0);
+ 	case GCC_SDCC2_APPS_CLK: /* SDC2 */
+-		return apq8016_clk_init_sdc(priv, 1, rate);
++		return apq8016_clk_init_sdc(priv, 1, rate, gpll0);
+ 	case GCC_BLSP1_UART1_APPS_CLK: /* UART1 */
+ 	case GCC_BLSP1_UART2_APPS_CLK: /* UART2 */
+ 		apq8016_clk_init_uart(priv->base, clk->id);
+@@ -135,6 +145,16 @@ static ulong apq8016_clk_set_rate(struct clk *clk, ulong rate)
+ 	}
+ }
+ 
++static ulong apq8016_clk_set_rate(struct clk *clk, ulong rate)
++{
++	return apq8016_clk_set_rate_common(clk, rate, &gpll0_vote_clk);
++}
++
++static ulong msm8937_clk_set_rate(struct clk *clk, ulong rate)
++{
++	return apq8016_clk_set_rate_common(clk, rate, &msm8937_gpll0_vote_clk);
++}
++
+ static int apq8016_clk_enable(struct clk *clk)
+ {
+ 	struct msm_clk_priv *priv = dev_get_priv(clk->dev);
+@@ -156,11 +176,26 @@ static struct msm_clk_data apq8016_clk_data = {
+ 	.enable = apq8016_clk_enable,
+ };
+ 
++static struct msm_clk_data msm8937_clk_data = {
++	.set_rate = msm8937_clk_set_rate,
++	.clks = apq8016_clks,
++	.num_clks = ARRAY_SIZE(apq8016_clks),
++	.enable = apq8016_clk_enable,
++};
++
+ static const struct udevice_id gcc_apq8016_of_match[] = {
+ 	{
+ 		.compatible = "qcom,gcc-msm8916",
+ 		.data = (ulong)&apq8016_clk_data,
+ 	},
++	{
++		/* MSM8937 (Snapdragon 430) uses the msm8917 GCC family, which
++		 * shares the MSM8916 CBCR/RCGR offsets for UART, USB HS, and
++		 * SDCC, while GPLL0 is an Alpha PLL at 0x21000.
++		 */
++		.compatible = "qcom,gcc-msm8937",
++		.data = (ulong)&msm8937_clk_data,
++	},
+ 	{ }
+ };
+ 
+diff --git a/drivers/clk/qcom/clock-qcom.c b/drivers/clk/qcom/clock-qcom.c
+index 4e57f9f15e3..44581b676d5 100644
+--- a/drivers/clk/qcom/clock-qcom.c
++++ b/drivers/clk/qcom/clock-qcom.c
+@@ -50,13 +50,24 @@ void clk_enable_cbc(phys_addr_t cbcr)
+ 
+ void clk_enable_gpll0(phys_addr_t base, const struct pll_vote_clk *gpll0)
+ {
++	unsigned int tries = 100000;
++
+ 	if (readl(base + gpll0->status) & gpll0->status_bit)
+ 		return; /* clock already enabled */
+ 
+ 	setbits_le32(base + gpll0->ena_vote, gpll0->vote_bit);
+ 
+-	while ((readl(base + gpll0->status) & gpll0->status_bit) == 0)
+-		;
++	while ((readl(base + gpll0->status) & gpll0->status_bit) == 0) {
++		/* Bound the wait: a SoC that reports the GPLL0 lock in a
++		 * different register/bit (or has it already running from the
++		 * first stage) must not wedge the loader here. */
++		if (--tries == 0) {
++			log_err("gcc@%#08llx: gpll0 status@%p never locked (val %#08x); continuing\n",
++				base, (void *)(base + gpll0->status),
++				readl(base + gpll0->status));
++			return;
++		}
++	}
+ }
+ 
+ #define BRANCH_ON_VAL (0)
