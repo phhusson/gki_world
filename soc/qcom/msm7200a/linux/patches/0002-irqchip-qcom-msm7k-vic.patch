@@ -26,10 +26,10 @@ index 3de083f54..10139cd37 100644
 +obj-$(CONFIG_QCOM_MSM7K_VIC)		+= irq-qcom-msm7k-vic.o
 diff --git a/drivers/irqchip/irq-qcom-msm7k-vic.c b/drivers/irqchip/irq-qcom-msm7k-vic.c
 new file mode 100644
-index 000000000..e76f1698a
+index 000000000..c90b40206
 --- /dev/null
 +++ b/drivers/irqchip/irq-qcom-msm7k-vic.c
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,261 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A / MSM7x00 Vectored Interrupt Controller (VIC) driver.
@@ -54,6 +54,7 @@ index 000000000..e76f1698a
 +#include <linux/of.h>
 +#include <linux/of_address.h>
 +#include <linux/spinlock.h>
++#include <linux/syscore_ops.h>
 +#include <asm/exception.h>
 +
 +#define VIC_NR_IRQS		64
@@ -78,6 +79,18 @@ index 000000000..e76f1698a
 +static void __iomem *vic_base;
 +static struct irq_domain *vic_domain;
 +static DEFINE_RAW_SPINLOCK(vic_lock);
++static u32 vic_wake_mask[2];
++
++struct msm7k_vic_saved {
++	u32 select[2];
++	u32 en[2];
++	u32 type[2];
++	u32 polarity[2];
++	u32 config;
++	u32 masteren;
++};
++
++static struct msm7k_vic_saved vic_saved;
 +
 +static inline u32 vic_bank_off(unsigned int hwirq)
 +{
@@ -142,13 +155,71 @@ index 000000000..e76f1698a
 +	return 0;
 +}
 +
++static int msm7k_vic_set_wake(struct irq_data *d, unsigned int on)
++{
++	unsigned int hwirq = irqd_to_hwirq(d);
++	unsigned int bank = (hwirq >= 32) ? 1 : 0;
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&vic_lock, flags);
++	if (on)
++		vic_wake_mask[bank] |= vic_bit(hwirq);
++	else
++		vic_wake_mask[bank] &= ~vic_bit(hwirq);
++	raw_spin_unlock_irqrestore(&vic_lock, flags);
++	return 0;
++}
++
 +static struct irq_chip msm7k_vic_chip = {
 +	.name		= "msm7k-vic",
 +	.irq_ack	= msm7k_vic_ack,
 +	.irq_mask	= msm7k_vic_mask,
 +	.irq_unmask	= msm7k_vic_unmask,
 +	.irq_set_type	= msm7k_vic_set_type,
++	.irq_set_wake	= msm7k_vic_set_wake,
 +};
++
++#ifdef CONFIG_PM_SLEEP
++static int msm7k_vic_suspend(void *data)
++{
++	vic_saved.select[0] = readl_relaxed(vic_base + VIC_INT_SELECT0);
++	vic_saved.select[1] = readl_relaxed(vic_base + VIC_INT_SELECT1);
++	vic_saved.en[0] = readl_relaxed(vic_base + VIC_INT_EN0);
++	vic_saved.en[1] = readl_relaxed(vic_base + VIC_INT_EN1);
++	vic_saved.type[0] = readl_relaxed(vic_base + VIC_INT_TYPE0);
++	vic_saved.type[1] = readl_relaxed(vic_base + VIC_INT_TYPE1);
++	vic_saved.polarity[0] = readl_relaxed(vic_base + VIC_INT_POLARITY0);
++	vic_saved.polarity[1] = readl_relaxed(vic_base + VIC_INT_POLARITY1);
++	vic_saved.config = readl_relaxed(vic_base + VIC_CONFIG);
++	vic_saved.masteren = readl_relaxed(vic_base + VIC_INT_MASTEREN);
++	return 0;
++}
++
++static void msm7k_vic_resume(void *data)
++{
++	writel_relaxed(~0U, vic_base + VIC_INT_ENCLEAR0);
++	writel_relaxed(~0U, vic_base + VIC_INT_ENCLEAR1);
++	writel_relaxed(vic_saved.select[0], vic_base + VIC_INT_SELECT0);
++	writel_relaxed(vic_saved.select[1], vic_base + VIC_INT_SELECT1);
++	writel_relaxed(vic_saved.type[0], vic_base + VIC_INT_TYPE0);
++	writel_relaxed(vic_saved.type[1], vic_base + VIC_INT_TYPE1);
++	writel_relaxed(vic_saved.polarity[0], vic_base + VIC_INT_POLARITY0);
++	writel_relaxed(vic_saved.polarity[1], vic_base + VIC_INT_POLARITY1);
++	writel_relaxed(vic_saved.config, vic_base + VIC_CONFIG);
++	writel_relaxed(vic_saved.en[0], vic_base + VIC_INT_EN0);
++	writel_relaxed(vic_saved.en[1], vic_base + VIC_INT_EN1);
++	writel_relaxed(vic_saved.masteren, vic_base + VIC_INT_MASTEREN);
++}
++
++static const struct syscore_ops msm7k_vic_syscore_ops = {
++	.suspend = msm7k_vic_suspend,
++	.resume = msm7k_vic_resume,
++};
++
++static struct syscore msm7k_vic_syscore = {
++	.ops = &msm7k_vic_syscore_ops,
++};
++#endif
 +
 +static void __exception_irq_entry msm7k_vic_handle_irq(struct pt_regs *regs)
 +{
@@ -214,6 +285,9 @@ index 000000000..e76f1698a
 +	}
 +
 +	set_handle_irq(msm7k_vic_handle_irq);
++#ifdef CONFIG_PM_SLEEP
++	register_syscore(&msm7k_vic_syscore);
++#endif
 +	return 0;
 +}
 +IRQCHIP_DECLARE(qcom_msm7200a_vic, "qcom,msm7200a-vic", msm7k_vic_of_init);

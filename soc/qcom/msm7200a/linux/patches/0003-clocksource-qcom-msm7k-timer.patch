@@ -26,10 +26,10 @@ index ec4452ee9..4450ba46a 100644
 +obj-$(CONFIG_QCOM_MSM7K_TIMER)		+= timer-qcom-msm7k.o
 diff --git a/drivers/clocksource/timer-qcom-msm7k.c b/drivers/clocksource/timer-qcom-msm7k.c
 new file mode 100644
-index 000000000..2d1dfa6dc
+index 000000000..3755d4afb
 --- /dev/null
 +++ b/drivers/clocksource/timer-qcom-msm7k.c
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,172 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A / MSM7x00 CSR Timer (DGT) clocksource and clockevent.
@@ -83,10 +83,16 @@ index 000000000..2d1dfa6dc
 +	return readl_relaxed(dgt_base + DGT_COUNT_VAL);
 +}
 +
++static void msm7k_dgt_cs_resume(struct clocksource *cs)
++{
++	writel_relaxed(DGT_ENABLE_EN, dgt_base + DGT_ENABLE);
++}
++
 +static struct clocksource msm7k_dgt_cs = {
 +	.name	= "msm7k_dgt",
 +	.rating	= 300,
 +	.read	= msm7k_dgt_read_cs,
++	.resume	= msm7k_dgt_cs_resume,
 +	.mask	= CLOCKSOURCE_MASK(32),
 +	.flags	= CLOCK_SOURCE_IS_CONTINUOUS,
 +};
@@ -119,13 +125,20 @@ index 000000000..2d1dfa6dc
 +	return 0;
 +}
 +
++static int msm7k_dgt_tick_resume(struct clock_event_device *evt)
++{
++	dgt_armed = false;
++	writel_relaxed(DGT_ENABLE_EN, dgt_base + DGT_ENABLE);
++	return 0;
++}
++
 +static struct clock_event_device msm7k_dgt_evt = {
 +	.name			= "msm7k_dgt",
 +	.features		= CLOCK_EVT_FEAT_ONESHOT,
 +	.rating			= 300,
 +	.set_state_shutdown	= msm7k_dgt_shutdown,
 +	.set_state_oneshot	= msm7k_dgt_shutdown,
-+	.tick_resume		= msm7k_dgt_shutdown,
++	.tick_resume		= msm7k_dgt_tick_resume,
 +	.set_next_event		= msm7k_dgt_set_next_event,
 +};
 +

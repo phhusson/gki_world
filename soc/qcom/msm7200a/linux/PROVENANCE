@@ -24,8 +24,12 @@ notes: >-
   on ARCH_MULTI_V6 without CPU_V6K and adds the MSM7200A machine descriptor
   that clears CP15 c15, c2, 4 and routes 0x88000000..0xd0000000 ioremap()
   mappings through MT_DEVICE_NONSHARED (TEX=2, C=0, B=0) for the ARM1136
-  Peripheral Port.  patches/0002 and patches/0003 add the 64-IRQ VIC
-  (0xc0000000) and 19.2 MHz DGT clocksource/clockevent (0xc0100000, IRQ 8).
+  Peripheral Port, plus pm-msm7200a.c implementing standby (SWFI) and full
+  Apps Power Collapse (mem via cpu_suspend, SMSM + HTC DEX sleep handshake,
+  SPL PA 0x10000000 cache/TLB-invalidating resume trampoline -> cpu_resume_arm,
+  and glitch-free 528 MHz A11S PLL restore).  patches/0002 and patches/0003
+  add the 64-IRQ VIC (0xc0000000, with syscore suspend/resume) and 19.2 MHz
+  DGT clocksource/clockevent (0xc0100000, IRQ 8, with resume re-enable).
   patches/0004 wires the MSM7200A ChipIdea ULPI USB peripheral controller
   (0xa0800000, IRQ 47) into ci_hdrc_usb2.  patches/0005 adds qcom-msm7200a.dtsi
   (VIC, DGT, ADIE syscon, CLK_CTL, TLMM GPIO/syscon banks, SDCC1, USB, MDP,

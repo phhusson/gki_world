@@ -30,10 +30,10 @@ index ab9abd151..d2e66e4b5 100644
 +obj-$(CONFIG_TOUCHSCREEN_QCOM_MSM7K)	+= qcom-msm7k-tssc.o
 diff --git a/drivers/input/touchscreen/qcom-msm7k-tssc.c b/drivers/input/touchscreen/qcom-msm7k-tssc.c
 new file mode 100644
-index 000000000..82db03b48
+index 000000000..0476dcfb0
 --- /dev/null
 +++ b/drivers/input/touchscreen/qcom-msm7k-tssc.c
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,397 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A / MSM7x00 Touch Screen Sample Controller (TSSC) driver.
@@ -310,6 +310,7 @@ index 000000000..82db03b48
 +		return -ENOMEM;
 +
 +	ts->dev = dev;
++	platform_set_drvdata(pdev, ts);
 +	spin_lock_init(&ts->lock);
 +	timer_setup(&ts->pen_up_timer, qcom_tssc_pen_up_timer, 0);
 +
@@ -389,6 +390,29 @@ index 000000000..82db03b48
 +	return 0;
 +}
 +
++static int qcom_tssc_suspend(struct device *dev)
++{
++	struct qcom_tssc *ts = dev_get_drvdata(dev);
++	u32 ctl;
++
++	timer_delete_sync(&ts->pen_up_timer);
++	ctl = readl_relaxed(ts->base + TSSC_CTL);
++	ctl &= ~TSSC_CTL_ENABLE;
++	writel_relaxed(ctl, ts->base + TSSC_CTL);
++	return 0;
++}
++
++static int qcom_tssc_resume(struct device *dev)
++{
++	struct qcom_tssc *ts = dev_get_drvdata(dev);
++
++	qcom_tssc_hw_init(ts);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(qcom_tssc_pm_ops, qcom_tssc_suspend,
++				qcom_tssc_resume);
++
 +static const struct of_device_id qcom_tssc_of_match[] = {
 +	{ .compatible = "qcom,msm7200a-tssc" },
 +	{ }
@@ -400,6 +424,7 @@ index 000000000..82db03b48
 +	.driver = {
 +		.name = "qcom-msm7k-tssc",
 +		.of_match_table = qcom_tssc_of_match,
++		.pm = pm_sleep_ptr(&qcom_tssc_pm_ops),
 +	},
 +};
 +module_platform_driver(qcom_tssc_driver);
