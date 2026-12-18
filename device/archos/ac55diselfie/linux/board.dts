@@ -2,10 +2,11 @@
 /*
  * Archos 55 Diamond Selfie (AC55DISELFIE), MSM8937 / Snapdragon 430.
  *
- * Minimal development tree for the first mainline boot: peripheral-mode USB
- * (ChipIdea + 28nm Femto PHY), eMMC on SDCC1, the RPM regulators those need,
- * and ramoops/pstore.  Display, WiFi/BT, modem, battery reporting and the
- * PMI8950 charger are deliberately not populated yet.
+ * Development tree: peripheral-mode USB (ChipIdea + 28nm Femto PHY),
+ * eMMC on SDCC1 (HS400), microSD on SDCC2, the RPM regulators those
+ * need, PM8937/PMI8950 battery monitoring + charge control (out-of-tree
+ * qcom-pmi8950-fg, device patch 0002), and ramoops/pstore.  Display,
+ * WiFi/BT and the modem are deliberately not populated yet.
  *
  * Board IDs come from the stock QRD SKU1 DTB (msm-id 0x126, board-id
  * 0x2000b).  Reserved windows and the memory map are documented in
@@ -16,6 +17,7 @@
 /dts-v1/;
 
 #include <dt-bindings/arm/qcom,ids.h>
+#include <dt-bindings/gpio/gpio.h>
 
 #include "msm8937.dtsi"
 #include "pm8937.dtsi"
@@ -31,6 +33,7 @@
 
 	aliases {
 		mmc0 = &sdhc_1;
+		mmc1 = &sdhc_2;
 	};
 
 	/*
@@ -191,10 +194,36 @@
 };
 
 /*
- * RPM regulators: only the rails the first boot consumes (USB PHY L2/L7/L13,
- * eMMC L5/L8) plus their SMPA parents, at the stock QRD SKU1 voltages.
- * S1-S4 stay undeclared so Linux never touches the CPU rails; S5 and the
- * SPMI-side regulators are left to the bootloader.
+ * microSD on SDCC2.  Stock QRD wiring, identical to the mainline
+ * msm8937-xiaomi-land board: VDD (card power) 2.95 V on L11, VDD-IO
+ * (signalling) 1.8-2.95 V on L12, card-detect on TLMM GPIO67 active
+ * low.
+ *
+ * The CD switch does not actuate on this unit: with the card fully
+ * seated (it initializes at SDR104 -- solid contacts) GPIO67 stays high
+ * through its pull-up, so GPIO-based detection would report "slot empty"
+ * forever.  Use broken-cd instead: the sdhci-msm BROKEN_CARD_DETECTION
+ * quirk makes the core assume a card may be present and poll
+ * (MMC_CAP_NEEDS_POLL, ~1 s), so boot detection and hotplug still work.
+ * The stock cd-gpios line is kept below for when a repaired slot's
+ * switch can be trusted again.
+ */
+&sdhc_2 {
+	vmmc-supply = <&pm8937_l11>;
+	vqmmc-supply = <&pm8937_l12>;
+	broken-cd;
+	/* cd-gpios = <&tlmm 67 GPIO_ACTIVE_LOW>; */
+	pinctrl-0 = <&sdc2_default &sdc2_cd_default>;
+	pinctrl-1 = <&sdc2_sleep &sdc2_cd_default>;
+	pinctrl-names = "default", "sleep";
+	status = "okay";
+};
+
+/*
+ * RPM regulators: only the rails the boot consumes (USB PHY L2/L7/L13,
+ * eMMC L5/L8, microSD L11/L12) plus their SMPA parents, at the stock QRD
+ * SKU1 voltages.  S1-S4 stay undeclared so Linux never touches the CPU
+ * rails; S5 and the SPMI-side regulators are left to the bootloader.
  */
 &rpm_requests {
 	regulators-0 {
@@ -238,6 +267,16 @@
 			regulator-max-microvolt = <2900000>;
 		};
 
+		pm8937_l11: l11 {
+			regulator-min-microvolt = <2950000>;
+			regulator-max-microvolt = <2950000>;
+		};
+
+		pm8937_l12: l12 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <2950000>;
+		};
+
 		pm8937_l13: l13 {
 			regulator-min-microvolt = <3075000>;
 			regulator-max-microvolt = <3075000>;
@@ -255,4 +294,15 @@
 
 &tlmm {
 	gpio-reserved-ranges = <0 4>, <20 4>;
+
+	/*
+	 * microSD card-detect (stock sdhc2_cd_pin cd_on: GPIO function,
+	 * 2 mA, internal pull-up -- the card switch pulls the line low).
+	 */
+	sdc2_cd_default: sdc2-cd-default-state {
+		pins = "gpio67";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
 };
