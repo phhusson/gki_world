@@ -60,6 +60,13 @@
 				clock-output-names = "msdc50_0_sel";
 			};
 
+			clk_msdc30_1: clk_msdc30_1 {
+				compatible = "fixed-clock";
+				#clock-cells = <0>;
+				clock-frequency = <200000000>;
+				clock-output-names = "msdc30_1_sel";
+			};
+
 			clk_i2c_sel: clk_i2c_sel {
 				compatible = "fixed-clock";
 				#clock-cells = <0>;
@@ -473,6 +480,42 @@
 				};
 				pins-gpio {
 					pinmux = <0x1b00 0x0700>;
+				};
+			};
+
+			msdc1_pins_default: msdc1-pins {
+				pins-cmd-dat {
+					pinmux = <0x4701 0x4901 0x4a01 0x4b01 0x4c01>;
+					input-enable;
+					bias-pull-up = <101>;
+					drive-strength = <4>;
+				};
+
+				pins-clk {
+					pinmux = <0x4801>;
+					bias-pull-down = <102>;
+					drive-strength = <4>;
+				};
+
+				pins-cd {
+					pinmux = <0x0400>;
+					input-enable;
+					bias-pull-up = <101>;
+				};
+			};
+
+			msdc1_pins_uhs: msdc1-pins-uhs {
+				pins-cmd-dat {
+					pinmux = <0x4701 0x4901 0x4a01 0x4b01 0x4c01>;
+					input-enable;
+					bias-pull-up = <101>;
+					drive-strength = <8>;
+				};
+
+				pins-clk {
+					pinmux = <0x4801>;
+					bias-pull-down = <102>;
+					drive-strength = <8>;
 				};
 			};
 
@@ -1126,6 +1169,33 @@
 		target-path = "/trng@1020f000";
 		__overlay__ {
 			compatible = "mediatek,mt6739-rng", "mediatek,trng";
+		};
+	};
+
+	fragment@52 {
+		target-path = "/msdc@11240000";
+		__overlay__ {
+			compatible = "mediatek,mt6739-mmc";
+			bus-width = <4>;
+			max-frequency = <200000000>;
+			cap-sd-highspeed;
+			sd-uhs-sdr12;
+			sd-uhs-sdr25;
+			sd-uhs-sdr50;
+			sd-uhs-sdr104;
+			sd-uhs-ddr50;
+			no-mmc;
+			no-sdio;
+			cd-gpios = <&pio 4 1>; /* GPIO4 active-low */
+			pinctrl-names = "default", "state_uhs";
+			pinctrl-0 = <&msdc1_pins_default>;
+			pinctrl-1 = <&msdc1_pins_uhs>;
+			vmmc-supply = <&mt6357_vmch_reg>;
+			vqmmc-supply = <&mt6357_vmc_reg>;
+			clocks = <&clk_msdc30_1>,
+				 <&infracfg_ao 1>, <&infracfg_ao 1>;
+			clock-names = "source", "hclk", "source_cg";
+			status = "okay";
 		};
 	};
 };
