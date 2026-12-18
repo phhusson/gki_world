@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Core platform options for MSM8937 (Snapdragon 430). These are in-tree, so
+# =y is correct; the initramfs has no module loader, everything the loop
+# needs must be built in.
+
+CONFIG_ARCH_QCOM=y
+CONFIG_MSM_GCC_8917=y
+CONFIG_PINCTRL_MSM8917=y
+
+# RPM: the rpm-proc/SMD-RPM stack carries rpmcc (clocks), rpmpd (power
+# domains) and the PM8937/PMI8950 regulators over SMD.  The SMD edge needs
+# the APCS IPC mailbox (apcs1, "qcom,msm8939-apcs-kpss-global"); without it
+# rpm-proc cannot register the edge and nothing below it ever probes.
+CONFIG_QCOM_SMEM=y
+CONFIG_QCOM_SMD_RPM=y
+CONFIG_QCOM_APCS_IPC=y
+CONFIG_QCOM_CLK_SMD_RPM=y
+CONFIG_QCOM_RPMPD=y
+CONFIG_REGULATOR_QCOM_SMD_RPM=y
+CONFIG_REGULATOR_FIXED_VOLTAGE=y
+CONFIG_SPMI=y
+CONFIG_SPMI_MSM_PMIC_ARB=y
+CONFIG_MFD_SPMI_PMIC=y
+CONFIG_INPUT_PM8941_PWRKEY=y
+
+# eMMC (sdhci@7824900).
+CONFIG_MMC=y
+CONFIG_MMC_SDHCI=y
+CONFIG_MMC_SDHCI_PLTFM=y
+CONFIG_MMC_SDHCI_MSM=y
+
+# USB: ChipIdea controller + the 28nm Femto PHY (not the MSM8916 ULPI
+# viewport PHY the MSM8909 uses).
+CONFIG_PHY_QCOM_USB_HS_28NM=y
+CONFIG_USB_CHIPIDEA=y
+CONFIG_USB_CHIPIDEA_MSM=y
+CONFIG_USB_GADGET=y
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_ACM=y
+CONFIG_USB_F_FS=y
+CONFIG_USB_CONFIGFS_F_FS=y
+
+# Harness: pstore/ramoops, devtmpfs, sysrq.
+CONFIG_PSTORE=y
+CONFIG_PSTORE_RAM=y
+CONFIG_PSTORE_CONSOLE=y
+CONFIG_PSTORE_PMSG=y
+CONFIG_PSTORE_FTRACE=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_MAGIC_SYSRQ=y
+CONFIG_DEBUG_FS=y
+
+# APCS watchdog (watchdog@b017000 in the SoC dtsi, "qcom,kpss-wdt", 32.768
+# kHz sleep clock, 20-bit counter => 32 s hardware cap): the 2ndstage arms
+# it for 30 s before bootm and the driver re-arms it at probe when it finds
+# it running.  init disarms it through /dev/mem at startup; the heartbeat
+# daemon then owns /dev/watchdog0 and only keeps it fed while the host
+# heartbeat is alive, and reboots the board when the host goes away.  The
+# disarm poke needs non-strict /dev/mem.
+CONFIG_QCOM_WDT=y
+CONFIG_DEVMEM=y
+CONFIG_STRICT_DEVMEM=n
+
+# The initramfs is a gzip-compressed cpio; make sure the decompressor is in.
+CONFIG_RD_GZIP=y
