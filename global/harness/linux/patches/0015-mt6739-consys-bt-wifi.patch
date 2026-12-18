@@ -1,30 +1,3 @@
-diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
---- a/drivers/soc/mediatek/Kconfig
-+++ b/drivers/soc/mediatek/Kconfig
-@@ -133,4 +133,13 @@ config MTK_MT6739_CCCI
- 	  powers MD1, runs CCIF HS1/HS2 handshake, serves RPC/FS/AT mux
- 	  channels, and exposes CLDMA data as ccmni0.
- 
-+config MTK_MT6739_CONSYS
-+	tristate "MediaTek MT6739 CONSYS/BTIF/WMT/BT driver"
-+	depends on ARCH_MEDIATEK || COMPILE_TEST
-+	depends on BT
-+	help
-+	  CONSYS power/reset, BTIF PIO, STP/WMT patch loader, and
-+	  Bluetooth HCI driver for the MT6739 integrated connectivity
-+	  subsystem.
-+
- endmenu
-diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
---- a/drivers/soc/mediatek/Makefile
-+++ b/drivers/soc/mediatek/Makefile
-@@ -12,5 +12,6 @@ obj-$(CONFIG_MTK_MT6739_DEVINFO) += mt6739-devinfo.o
- obj-$(CONFIG_MTK_MT6739_LOGSTORE) += mt6739-logstore.o
- obj-$(CONFIG_MTK_MT6739_EMI_BWMON) += mt6739-emi-bwmon.o
- obj-$(CONFIG_MTK_MT6739_CCCI) += mt6739-ccci.o
-+obj-$(CONFIG_MTK_MT6739_CONSYS) += mt6739-consys.o
- obj-$(CONFIG_MTK_SVS) += mtk-svs.o
- obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
 diff --git a/drivers/net/wireless/mediatek/Kconfig b/drivers/net/wireless/mediatek/Kconfig
 index bd4db1282..183b1ca14 100644
 --- a/drivers/net/wireless/mediatek/Kconfig
@@ -52,6 +25,1645 @@ index 806172659..d302f565f 100644
  obj-$(CONFIG_MT7601U)	+= mt7601u/
  obj-$(CONFIG_MT76_CORE)	+= mt76/
 +obj-$(CONFIG_MTK_MT6739_WIFI) += mt6739-wifi.o
+diff --git a/drivers/net/wireless/mediatek/mt6739-wifi.c b/drivers/net/wireless/mediatek/mt6739-wifi.c
+new file mode 100644
+index 000000000..d12ae97e9
+--- /dev/null
++++ b/drivers/net/wireless/mediatek/mt6739-wifi.c
+@@ -0,0 +1,1548 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6739 Gen2 AHB Wi-Fi driver (0x180f0000).
++ *
++ * Powers on Wi-Fi via mt6739-consys (WMT FUNC_CTRL subsys=3), takes
++ * HIF ownership, downloads WIFI_RAM_CODE_6755 ("MTKW" 4-section image)
++ * over WTDR0/WRDR0 PIO, starts Wi-Fi firmware at 0x0006a000, waits for
++ * WCIR WLAN_READY (BIT(21)), queries NIC capability & MAC address,
++ * and registers a cfg80211 wlan0 interface with scan, STA connect/WPA2,
++ * and 802.3 TX/RX data path.
++ */
++
++#include <linux/completion.h>
++#include <linux/crc32.h>
++#include <linux/delay.h>
++#include <linux/etherdevice.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/ieee80211.h>
++#include <linux/io.h>
++#include <linux/kthread.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/netdevice.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++#include <linux/workqueue.h>
++#include <net/cfg80211.h>
++
++extern int mt6739_consys_wifi_power(bool on);
++
++/* MT6739 Gen2 AHB HIF registers (0x180f0000) */
++#define HIF_WCIR		0x00
++#define   WCIR_CHIP_ID_MASK	0x0000ffff
++#define   WCIR_POR_INDICATOR	BIT(20)
++#define   WCIR_WLAN_READY	BIT(21)
++#define HIF_WHLPCR		0x04
++#define   WHLPCR_INT_EN_SET	BIT(0)
++#define   WHLPCR_INT_EN_CLR	BIT(1)
++#define   WHLPCR_FW_OWN_REQ_SET	BIT(8)	/* Read: 1 = DRV_OWN */
++#define   WHLPCR_FW_OWN_REQ_CLR	BIT(9)	/* Write 1 to request DRV_OWN */
++#define HIF_WHCR		0x0c
++#define HIF_WHISR		0x10
++#define HIF_WHIER		0x14
++#define HIF_WASR		0x18
++#define HIF_WTSR0		0x20
++#define HIF_WTSR1		0x24
++#define HIF_WTDR0		0x28
++#define HIF_WTDR1		0x2c
++#define HIF_WRDR0		0x30
++#define HIF_WRDR1		0x34
++#define HIF_H2DSM0R		0x38
++#define HIF_D2HRM0R		0x40
++#define HIF_WRPLR		0x50
++#define HIF_WDMACR		0x58	/* BIT(24) | (port<<20) | ALIGN(len,4) */
++
++/* INIT command IDs (firmware download phase, port WTDR0) */
++#define INIT_CMD_ID_DOWNLOAD	0x01
++#define INIT_CMD_ID_WIFI_START	0x02
++
++/* Runtime Wi-Fi command IDs (TC4 -> PQ_ID=0x50, port WTDR1) */
++#define WIFI_CMD_PQ_ID_TC4	0x50
++#define CMD_ID_ADD_REMOVE_KEY	0x08
++#define CMD_ID_SET_DOMAIN_INFO	0x13
++#define CMD_ID_SET_BSS_INFO	0x16
++#define CMD_ID_UPDATE_STA_REC	0x17
++#define CMD_ID_SCAN_REQ_V2	0x1e
++#define CMD_ID_SCAN_CANCEL	0x1f
++#define CMD_ID_CH_PRIVILEGE	0x20
++#define CMD_ID_SET_TX_POWER	0x28
++#define CMD_ID_GET_NIC_CAP	0x80
++#define CMD_ID_GET_PERM_ADDR	0xc1
++#define CMD_ID_ACCESS_NVRAM	0xef
++
++/* HIF RX packet types (u2PacketType & 0x7) */
++#define HIF_RX_PKT_TYPE_DATA	0
++#define HIF_RX_PKT_TYPE_EVENT	1
++#define HIF_RX_PKT_TYPE_TX_LOOP	2
++#define HIF_RX_PKT_TYPE_MGMT	3
++
++struct mtkw_hdr {
++	char magic[4];		/* "MTKW" */
++	__le32 crc;
++	__le32 num_sections;
++	__le32 version;
++} __packed;
++
++struct mtkw_section {
++	__le32 file_off;
++	__le32 reserved;
++	__le32 length;
++	__le32 dest_addr;
++} __packed;
++
++struct cmd_scan_req_v2 {
++	u8 seq_num;
++	u8 network_type;	/* 0 = AIS/STA */
++	u8 scan_type;		/* 0 = passive, 1 = active */
++	u8 ssid_type;		/* 1 = wildcard, 2 = specified */
++	u8 ssid_len;
++	u8 reserved0;
++	__le16 min_dwell;
++	u8 ssid[32];
++	__le16 dwell_time;
++	u8 channel_type;	/* 1 = FULL, 2 = 2.4GHz, 4 = list */
++	u8 channel_list_num;
++	struct {
++		u8 band;
++		u8 ch;
++	} channels[32];
++	u8 reserved1[6];
++	__le16 ie_len;
++} __packed;
++
++struct cmd_ch_privilege {
++	u8 net_type_idx;	/* 0 = AIS */
++	u8 token_id;
++	u8 action;		/* 0 = REQ, 1 = ABORT */
++	u8 primary_ch;
++	u8 rf_sco;		/* 0 = 20MHz */
++	u8 rf_band;		/* 1 = 2.4GHz */
++	u8 req_type;		/* 0 = JOIN */
++	u8 reserved;
++	__le32 max_interval;	/* ms */
++	u8 bssid[ETH_ALEN];
++	u8 pad[2];
++} __packed;
++
++struct cmd_update_sta_rec {
++	u8 index;		/* 0 */
++	u8 sta_type;		/* 0x02 = LEGACY_AP */
++	u8 mac_addr[ETH_ALEN];
++	__le16 assoc_id;
++	__le16 listen_interval;
++	u8 net_type_idx;	/* 0 = AIS */
++	u8 desired_phy_type_set;/* 0x07 */
++	__le16 desired_non_ht_rates; /* 0x0fff */
++	__le16 bss_basic_rates;	/* 0x000f */
++	u8 is_qos;
++	u8 is_uapsd;
++	u8 sta_state;		/* 1=UNAUTH, 2=AUTH, 3=ASSOC */
++	u8 mcs_set;		/* 0xff */
++	u8 sup_mcs32;
++	u8 ampdu_param;
++	__le16 ht_cap_info;
++	__le16 ht_ext_cap;
++	__le32 tx_bf_cap;
++	u8 asel_cap;
++	u8 rcpi;
++	u8 need_resp;
++	u8 reserved[5];
++} __packed;
++
++struct cmd_set_bss_info {
++	u8 net_type_idx;	/* 0 = AIS */
++	u8 conn_state;		/* 0 = DISCONNECTED, 1 = CONNECTED */
++	u8 op_mode;		/* 0 = INFRA */
++	u8 ssid_len;
++	u8 ssid[32];
++	u8 bssid[ETH_ALEN];
++	u8 is_qbss;
++	u8 reserved1;
++	__le16 op_rate_set;
++	__le16 basic_rate_set;
++	u8 ap_sta_rec_idx;
++	__le16 default_fixed_rate;
++	u8 non_ht_basic_phy;
++	u8 auth_mode;		/* 0=OPEN, 6=WPA2_PSK */
++	u8 enc_status;		/* 0=NONE, 3=AES */
++	u8 phy_type_set;	/* 0x07 */
++	u8 own_mac[ETH_ALEN];
++	u8 wapi_mode;
++	u8 is_ap_mode;
++	u8 is_net_absent;
++	/* rlmFillSyncCmdParam [64..79] */
++	u8 active;
++	u8 rf_band;		/* 1 = 2.4GHz */
++	u8 primary_ch;
++	u8 rf_sco;
++	u8 ht_op_info1;
++	u8 rlm_pad1[3];
++	__le16 bcn_interval;
++	__le16 atim_window;
++	u8 dtim_period;
++	u8 rlm_pad2[2];
++	u8 sync_magic;		/* 0x72 */
++} __packed;
++
++struct cmd_add_remove_key {
++	u8 add_remove;		/* 1 = add, 0 = remove */
++	u8 tx_key;		/* 1 = PTK, 0 = GTK */
++	u8 key_type;		/* 1 = pairwise, 0 = group */
++	u8 is_authenticator;	/* 0 = STA */
++	u8 peer_addr[ETH_ALEN];
++	u8 net_type_idx;	/* 0 = AIS */
++	u8 algo_id;		/* 4 = CCMP, 2 = TKIP */
++	u8 key_id;
++	u8 key_len;
++	u8 reserved[2];
++	u8 key_material[32];
++	u8 pad[16];
++} __packed;
++
++static const u32 mt6739_cipher_suites[] = {
++	WLAN_CIPHER_SUITE_TKIP,
++	WLAN_CIPHER_SUITE_CCMP,
++};
++
++static struct ieee80211_channel mt6739_2ghz_channels[] = {
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2412, .hw_value = 1, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2417, .hw_value = 2, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2422, .hw_value = 3, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2427, .hw_value = 4, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2432, .hw_value = 5, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2437, .hw_value = 6, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2442, .hw_value = 7, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2447, .hw_value = 8, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2452, .hw_value = 9, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2457, .hw_value = 10, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2462, .hw_value = 11, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2467, .hw_value = 12, .max_power = 20 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2472, .hw_value = 13, .max_power = 20 },
++};
++
++static struct ieee80211_rate mt6739_2ghz_rates[] = {
++	{ .bitrate = 10, .hw_value = 0 },
++	{ .bitrate = 20, .hw_value = 1 },
++	{ .bitrate = 55, .hw_value = 2 },
++	{ .bitrate = 110, .hw_value = 3 },
++	{ .bitrate = 60, .hw_value = 4 },
++	{ .bitrate = 90, .hw_value = 5 },
++	{ .bitrate = 120, .hw_value = 6 },
++	{ .bitrate = 180, .hw_value = 7 },
++	{ .bitrate = 240, .hw_value = 8 },
++	{ .bitrate = 360, .hw_value = 9 },
++	{ .bitrate = 480, .hw_value = 10 },
++	{ .bitrate = 540, .hw_value = 11 },
++};
++
++static struct ieee80211_supported_band mt6739_band_2ghz = {
++	.band = NL80211_BAND_2GHZ,
++	.channels = mt6739_2ghz_channels,
++	.n_channels = ARRAY_SIZE(mt6739_2ghz_channels),
++	.bitrates = mt6739_2ghz_rates,
++	.n_bitrates = ARRAY_SIZE(mt6739_2ghz_rates),
++};
++
++struct mt6739_wifi {
++	struct device *dev;
++	void __iomem *base;
++	int irq;
++	struct wiphy *wiphy;
++	struct net_device *ndev;
++	struct wireless_dev wdev;
++	struct task_struct *rx_thread;
++	struct mutex hif_lock;
++	struct mutex cmd_lock;
++	struct completion cmd_done;
++	bool cmd_waiting;
++	u8 cmd_wait_seq;
++	u8 cmd_rx[512];
++	int cmd_rx_len;
++
++	/* Scan state */
++	struct cfg80211_scan_request *scan_req;
++	struct delayed_work scan_timeout_work;
++	u8 scan_seq;
++	u32 bss_found;
++
++	/* STA connection state */
++	bool connected;
++	u8 bssid[ETH_ALEN];
++	u8 ssid[32];
++	u8 ssid_len;
++	u8 channel;
++	u16 aid;
++	u16 mgmt_seq;
++	u8 ch_token;
++	struct completion auth_done;
++	bool auth_waiting;
++	u16 auth_status;
++	struct completion assoc_done;
++	bool assoc_waiting;
++	u16 assoc_status;
++	u16 assoc_aid;
++	u8 assoc_resp_ie[512];
++	int assoc_resp_ie_len;
++	u32 data_rx_logged;
++
++	/* TX workqueue (ndo_start_xmit runs in atomic context; HIF uses mutex) */
++	struct sk_buff_head tx_q;
++	struct work_struct tx_work;
++
++	bool fw_ready;
++	u8 seq;
++	u8 mac_addr[ETH_ALEN];
++};
++
++static int wifi_drv_own(struct mt6739_wifi *w)
++{
++	int i;
++
++	writel(WHLPCR_INT_EN_CLR, w->base + HIF_WHLPCR);
++	writel(WHLPCR_FW_OWN_REQ_CLR, w->base + HIF_WHLPCR);
++	for (i = 0; i < 200; i++) {
++		if (readl(w->base + HIF_WHLPCR) & WHLPCR_FW_OWN_REQ_SET)
++			return 0;
++		usleep_range(500, 1000);
++	}
++	dev_err(w->dev, "DRV_OWN timeout (WHLPCR=%#x WCIR=%#x)\n",
++		readl(w->base + HIF_WHLPCR), readl(w->base + HIF_WCIR));
++	return -ETIMEDOUT;
++}
++
++static void wifi_pio_write(struct mt6739_wifi *w, u32 port,
++			   const void *buf, u32 len)
++{
++	const u32 *p = buf;
++	u32 aligned = ALIGN(len, 4);
++	u32 port_id = (port == HIF_WTDR1) ? 1 : 0;
++	u32 words = aligned / 4;
++	u32 i;
++
++	mutex_lock(&w->hif_lock);
++	writel(0x01000000u | (port_id << 20) | aligned, w->base + HIF_WDMACR);
++	for (i = 0; i < words; i++)
++		writel(p[i], w->base + port);
++	mutex_unlock(&w->hif_lock);
++}
++
++static int wifi_pio_read_port(struct mt6739_wifi *w, u32 port, u32 rlen,
++			      void *buf, u32 max_len)
++{
++	u32 *p = buf;
++	u32 aligned = ALIGN(rlen, 4);
++	u32 port_id = (port == HIF_WRDR1) ? 3u : 2u;
++	u32 words = aligned / 4;
++	u32 i;
++
++	mutex_lock(&w->hif_lock);
++	writel(0x01000000u | (port_id << 20) | aligned, w->base + HIF_WDMACR);
++	for (i = 0; i < words; i++) {
++		u32 v = readl(w->base + port);
++
++		if (i * 4 < max_len)
++			p[i] = v;
++	}
++	mutex_unlock(&w->hif_lock);
++	return rlen;
++}
++
++static int wifi_pio_read_rx0_poll(struct mt6739_wifi *w, void *buf, u32 max_len,
++				  int timeout_ms)
++{
++	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
++	u32 rlen = 0;
++
++	while (time_before(jiffies, deadline)) {
++		rlen = readl(w->base + HIF_WRPLR) & 0xffff;
++		if (rlen)
++			break;
++		usleep_range(50, 150);
++	}
++	if (!rlen)
++		return -ETIMEDOUT;
++	return wifi_pio_read_port(w, HIF_WRDR0, rlen, buf, max_len);
++}
++
++static int wifi_send_cmd(struct mt6739_wifi *w, u8 cid, u8 set_query,
++			 const void *payload, u16 payload_len,
++			 void *resp, int resp_max, int timeout_ms)
++{
++	u32 total = ALIGN(8 + payload_len, 4);
++	u8 *pkt;
++	u8 seq;
++	int ret = 0;
++
++	pkt = kzalloc(total + 4, GFP_KERNEL);
++	if (!pkt)
++		return -ENOMEM;
++
++	mutex_lock(&w->cmd_lock);
++	seq = ++w->seq;
++	*(__le16 *)(pkt + 0) = cpu_to_le16(total);
++	pkt[2] = 0x00;
++	pkt[3] = WIFI_CMD_PQ_ID_TC4;
++	pkt[4] = cid;
++	pkt[5] = set_query;
++	pkt[6] = seq;
++	pkt[7] = 0x00;
++	if (payload && payload_len)
++		memcpy(pkt + 8, payload, payload_len);
++
++	if (resp && resp_max > 0) {
++		reinit_completion(&w->cmd_done);
++		w->cmd_wait_seq = seq;
++		w->cmd_rx_len = 0;
++		w->cmd_waiting = true;
++	}
++
++	wifi_pio_write(w, HIF_WTDR1, pkt, total);
++
++	if (resp && resp_max > 0) {
++		if (!wait_for_completion_timeout(&w->cmd_done,
++						 msecs_to_jiffies(timeout_ms))) {
++			w->cmd_waiting = false;
++			ret = -ETIMEDOUT;
++		} else {
++			int copy = min(w->cmd_rx_len, resp_max);
++
++			memcpy(resp, w->cmd_rx, copy);
++			ret = w->cmd_rx_len;
++		}
++	} else {
++		msleep(5);
++	}
++
++	mutex_unlock(&w->cmd_lock);
++	kfree(pkt);
++	return ret;
++}
++
++/* Transmit raw 802.11 management frame over TC4 (HIF_WTDR1) */
++static int wifi_tx_mgmt(struct mt6739_wifi *w, const void *frame, u16 flen)
++{
++	u32 total = ALIGN(16 + flen, 4);
++	u8 *pkt;
++
++	pkt = kzalloc(total + 4, GFP_KERNEL);
++	if (!pkt)
++		return -ENOMEM;
++
++	/* Exact nicTxCmd() + authSendAuthFrame() 16-byte HIF_TX_HEADER_T for 802.11 MGMT */
++	*(__le16 *)(pkt + 0) = cpu_to_le16(16 + flen);
++	pkt[2] = (24 + 16) >> 1;	/* 20: (hdr_len + 16) / 2 */
++	pkt[3] = (3 << 6) | (4 << 2);	/* 0xd0: MGMT(3)<<6 | TC4<<2 */
++	pkt[4] = 24;			/* 802.11 MAC header len */
++	pkt[5] = 0x80;			/* fgIs802_11=1, net=0 (matches authSendAuthFrame) */
++	pkt[10] = 0;			/* ucStaRecIndex = 0 */
++	pkt[11] = 0x00;			/* flags */
++	pkt[12] = ++w->seq;
++	pkt[13] = 0x05;			/* bit0=TX_DONE req | bit2=mgmt */
++	memcpy(pkt + 16, frame, flen);
++
++	wifi_pio_write(w, HIF_WTDR1, pkt, total);
++	kfree(pkt);
++	return 0;
++}
++
++/* Transmit 802.3 Ethernet data frame over TC1 BE (HIF_WTDR0) */
++static void wifi_tx_work_fn(struct work_struct *work)
++{
++	struct mt6739_wifi *w = container_of(work, struct mt6739_wifi, tx_work);
++	struct sk_buff *skb;
++	u8 *pkt;
++
++	pkt = kmalloc(2048, GFP_KERNEL);
++	if (!pkt)
++		return;
++
++	while ((skb = skb_dequeue(&w->tx_q)) != NULL) {
++		u16 flen = skb->len;
++		u32 total = ALIGN(16 + flen, 4);
++		bool is_1x = (skb->protocol == htons(ETH_P_PAE));
++
++		if (total > 2044 || !w->connected) {
++			w->ndev->stats.tx_dropped++;
++			dev_kfree_skb(skb);
++			continue;
++		}
++
++		memset(pkt, 0, 16);
++		*(__le16 *)(pkt + 0) = cpu_to_le16(16 + flen);
++		pkt[2] = 0x0e;			/* Ethernet header offset (14) */
++		pkt[3] = 1 << 2;		/* TC1 = BE (0x04) */
++		pkt[4] = 14;			/* Ethernet header len */
++		pkt[5] = is_1x ? 0x40 : 0x00;	/* fgIs802_1x = bit 6 (unencrypted EAPOL) */
++		pkt[10] = 0;			/* ucStaRecIndex = 0 (AP) */
++		pkt[11] = is_1x ? 0x20 : 0x00;	/* fgIs1x = bit 5 */
++		memcpy(pkt + 16, skb->data, flen);
++
++		wifi_pio_write(w, HIF_WTDR0, pkt, total);
++		w->ndev->stats.tx_packets++;
++		w->ndev->stats.tx_bytes += flen;
++		dev_kfree_skb(skb);
++	}
++
++	kfree(pkt);
++}
++
++static void wifi_finish_scan(struct mt6739_wifi *w, bool aborted)
++{
++	struct cfg80211_scan_request *req;
++	struct cfg80211_scan_info info = { .aborted = aborted };
++
++	cancel_delayed_work(&w->scan_timeout_work);
++	req = xchg(&w->scan_req, NULL);
++	if (req) {
++		dev_info(w->dev, "Wi-Fi scan complete (aborted=%d, bss_found=%u)\n",
++			 aborted, w->bss_found);
++		cfg80211_scan_done(req, &info);
++	}
++}
++
++static void wifi_scan_timeout_fn(struct work_struct *work)
++{
++	struct mt6739_wifi *w = container_of(work, struct mt6739_wifi,
++					     scan_timeout_work.work);
++	wifi_finish_scan(w, false);
++}
++
++static void wifi_handle_mgmt(struct mt6739_wifi *w, const u8 *pkt, int len)
++{
++	const struct ieee80211_mgmt *mgmt;
++	int mgmt_len;
++	u16 fc, stype;
++	u8 ch = 0;
++	s32 signal = -6000;
++	struct ieee80211_channel *chan;
++	struct cfg80211_bss *bss;
++
++	if (len < 12 + 24)
++		return;
++	mgmt = (const struct ieee80211_mgmt *)(pkt + 12);
++	mgmt_len = len - 12;
++	fc = le16_to_cpu(mgmt->frame_control);
++	stype = fc & IEEE80211_FCTL_STYPE;
++
++	/* Handle Auth response */
++	if (stype == IEEE80211_STYPE_AUTH && w->auth_waiting && mgmt_len >= 30 &&
++	    ether_addr_equal(mgmt->da, w->mac_addr)) {
++		u16 seq = le16_to_cpu(mgmt->u.auth.auth_transaction);
++		u16 status = le16_to_cpu(mgmt->u.auth.status_code);
++
++		dev_info(w->dev, "RX AUTH from %pM seq=%u status=%u\n",
++			 mgmt->sa, seq, status);
++		w->auth_status = status;
++		w->auth_waiting = false;
++		complete(&w->auth_done);
++		return;
++	}
++
++	/* Handle Assoc response */
++	if (stype == IEEE80211_STYPE_ASSOC_RESP && w->assoc_waiting &&
++	    mgmt_len >= 30 && ether_addr_equal(mgmt->da, w->mac_addr)) {
++		u16 status = le16_to_cpu(mgmt->u.assoc_resp.status_code);
++		u16 aid = le16_to_cpu(mgmt->u.assoc_resp.aid) & 0x3fff;
++		int ie_off = offsetof(struct ieee80211_mgmt, u.assoc_resp.variable);
++		int ie_len = max(0, mgmt_len - ie_off);
++
++		dev_info(w->dev, "RX ASSOC_RESP from %pM status=%u aid=%u ie_len=%d\n",
++			 mgmt->sa, status, aid, ie_len);
++		w->assoc_status = status;
++		w->assoc_aid = aid;
++		w->assoc_resp_ie_len = min_t(int, ie_len, sizeof(w->assoc_resp_ie));
++		if (w->assoc_resp_ie_len > 0)
++			memcpy(w->assoc_resp_ie, mgmt->u.assoc_resp.variable,
++			       w->assoc_resp_ie_len);
++		w->assoc_waiting = false;
++		complete(&w->assoc_done);
++		return;
++	}
++
++	/* Handle Deauth / Disassoc from connected AP */
++	if ((stype == IEEE80211_STYPE_DEAUTH || stype == IEEE80211_STYPE_DISASSOC) &&
++	    w->connected && ether_addr_equal(mgmt->bssid, w->bssid)) {
++		u16 reason = (mgmt_len >= 26) ?
++			     le16_to_cpu(mgmt->u.deauth.reason_code) : 0;
++
++		dev_info(w->dev, "RX DEAUTH/DISASSOC from %pM reason=%u\n",
++			 mgmt->sa, reason);
++		w->connected = false;
++		netif_carrier_off(w->ndev);
++		cfg80211_disconnected(w->ndev, reason, NULL, 0, false, GFP_KERNEL);
++		return;
++	}
++
++	/* Handle Beacon / Probe Response for cfg80211 scan */
++	if (stype != IEEE80211_STYPE_BEACON && stype != IEEE80211_STYPE_PROBE_RESP)
++		return;
++	if (mgmt_len < 36)
++		return;
++
++	/* Parse IEs for DS Parameter Set (ch) and trim any trailing RX status/pad */
++	{
++		const u8 *ie = mgmt->u.beacon.variable;
++		int hdr_sz = offsetof(struct ieee80211_mgmt, u.beacon.variable);
++		int ie_len = mgmt_len - hdr_sz;
++		int p = 0;
++
++		while (p + 2 <= ie_len) {
++			u8 id = ie[p];
++			u8 elen = ie[p + 1];
++
++			if (p + 2 + elen > ie_len)
++				break;
++			if (id == WLAN_EID_DS_PARAMS && elen >= 1)
++				ch = ie[p + 2];
++			p += 2 + elen;
++		}
++		mgmt_len = hdr_sz + p;
++	}
++	if ((ch < 1 || ch > 13) && pkt[10] >= 1 && pkt[10] <= 13)
++		ch = pkt[10];
++	if (ch < 1 || ch > 13)
++		ch = 1;
++
++	/* Gen2 HIF_RX_HEADER_T byte 9 is RCPI: dBm = rcpi/2 - 110 */
++	if (pkt[9] >= 20 && pkt[9] <= 220)
++		signal = ((s32)pkt[9] / 2 - 110) * 100;
++
++	chan = ieee80211_get_channel(w->wiphy,
++				     ieee80211_channel_to_frequency(ch, NL80211_BAND_2GHZ));
++	if (!chan)
++		return;
++
++	bss = cfg80211_inform_bss_frame(w->wiphy, chan,
++					(struct ieee80211_mgmt *)mgmt,
++					mgmt_len, signal, GFP_KERNEL);
++	if (bss) {
++		w->bss_found++;
++		cfg80211_put_bss(w->wiphy, bss);
++	}
++}
++
++static void wifi_handle_data(struct mt6739_wifi *w, const u8 *pkt, int len)
++{
++	int hdr_off;
++	int eth_len;
++	struct sk_buff *skb;
++
++	if (!w->ndev || len < 12 + ETH_HLEN)
++		return;
++
++	/* HIF_RX_HEADER_T is 12 bytes + optional 2-byte pad indicated in byte 4 bits[1:0] */
++	hdr_off = 12 + ((pkt[4] & 0x03) ? 2 : 0);
++	if (len <= hdr_off + ETH_HLEN)
++		return;
++	eth_len = len - hdr_off;
++
++	skb = netdev_alloc_skb_ip_align(w->ndev, eth_len);
++	if (!skb) {
++		w->ndev->stats.rx_dropped++;
++		return;
++	}
++	skb_put_data(skb, pkt + hdr_off, eth_len);
++	skb->protocol = eth_type_trans(skb, w->ndev);
++	w->ndev->stats.rx_packets++;
++	w->ndev->stats.rx_bytes += eth_len;
++	netif_rx(skb);
++}
++
++static void wifi_handle_rx_pkt(struct mt6739_wifi *w, const u8 *pkt, int len)
++{
++	u16 pkt_len, pkt_type;
++	u8 ptype;
++
++	if (len < 8)
++		return;
++	pkt_len = le16_to_cpup((const __le16 *)(pkt + 0));
++	pkt_type = le16_to_cpup((const __le16 *)(pkt + 2));
++	ptype = pkt_type & 0x3; /* bits[1:0]: 0=DATA, 1=EVENT, 2=LOOPBACK, 3=MGMT; bit 2 = decrypted */
++
++	if (ptype == HIF_RX_PKT_TYPE_EVENT) {
++		u8 eid = pkt[4];
++		u8 seq = pkt[5];
++
++		if (w->cmd_waiting && seq == w->cmd_wait_seq) {
++			int copy = min_t(int, len, sizeof(w->cmd_rx));
++
++			memcpy(w->cmd_rx, pkt, copy);
++			w->cmd_rx_len = copy;
++			w->cmd_waiting = false;
++			complete(&w->cmd_done);
++			return;
++		}
++		if (eid != 0x0e)
++			dev_info(w->dev, "RX EVENT eid=%#x seq=%u len=%d: %*ph\n",
++				 eid, seq, len, min(len, 24), pkt);
++		if (eid == 0x15 || eid == 0x03 || eid == 0x04)
++			wifi_finish_scan(w, false);
++	} else if (ptype == HIF_RX_PKT_TYPE_MGMT) {
++		wifi_handle_mgmt(w, pkt, min_t(int, len, pkt_len));
++	} else if (ptype == HIF_RX_PKT_TYPE_DATA) {
++		wifi_handle_data(w, pkt, min_t(int, len, pkt_len));
++	}
++}
++
++static int wifi_rx_thread_fn(void *arg)
++{
++	struct mt6739_wifi *w = arg;
++	u8 *buf;
++
++	buf = kmalloc(4096, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	while (!kthread_should_stop()) {
++		u32 wrplr = readl(w->base + HIF_WRPLR);
++		u32 len0 = wrplr & 0xffff;
++		u32 len1 = (wrplr >> 16) & 0xffff;
++
++		if (len0 && len0 <= 4096) {
++			int n = wifi_pio_read_port(w, HIF_WRDR0, len0, buf, 4096);
++
++			wifi_handle_rx_pkt(w, buf, n);
++		}
++		if (len1 && len1 <= 4096) {
++			int n = wifi_pio_read_port(w, HIF_WRDR1, len1, buf, 4096);
++
++			wifi_handle_rx_pkt(w, buf, n);
++		}
++		if (!len0 && !len1)
++			usleep_range(200, 800);
++	}
++
++	kfree(buf);
++	return 0;
++}
++
++static int wifi_download_section(struct mt6739_wifi *w, u32 dest,
++				 const u8 *data, u32 len)
++{
++	const u32 max_chunk = 2048;
++	u8 *pkt;
++	u8 rx[64];
++	u32 off = 0;
++	int ret = 0;
++
++	pkt = kmalloc(24 + max_chunk + 8, GFP_KERNEL);
++	if (!pkt)
++		return -ENOMEM;
++
++	while (off < len) {
++		u32 n = min(max_chunk, len - off);
++		u32 total = ALIGN(24 + n, 4);
++		u32 crc = ~crc32_le(~0U, data + off, n);
++		int rlen;
++
++		memset(pkt, 0, 24);
++		*(__le16 *)(pkt + 0) = cpu_to_le16(total);
++		pkt[4] = INIT_CMD_ID_DOWNLOAD;
++		pkt[5] = ++w->seq;
++		*(__le32 *)(pkt + 8) = cpu_to_le32(dest + off);
++		*(__le32 *)(pkt + 12) = cpu_to_le32(n);
++		*(__le32 *)(pkt + 16) = cpu_to_le32(crc);
++		*(__le32 *)(pkt + 20) = cpu_to_le32(0x80000001u); /* ACK required */
++		memcpy(pkt + 24, data + off, n);
++
++		wifi_pio_write(w, HIF_WTDR0, pkt, total);
++
++		rlen = wifi_pio_read_rx0_poll(w, rx, sizeof(rx), 2000);
++		if (rlen < 8 || rx[4] != 0) {
++			dev_err(w->dev, "FW dl dest=%#x off=%#x failed: rlen=%d rx=%*ph\n",
++				dest, off, rlen, max(0, min(rlen, 16)), rx);
++			ret = -EIO;
++			break;
++		}
++		off += n;
++	}
++
++	kfree(pkt);
++	return ret;
++}
++
++static int wifi_load_firmware(struct mt6739_wifi *w)
++{
++	const char *path = "/ro_vendor/firmware/WIFI_RAM_CODE_6755";
++	struct file *f;
++	loff_t size, rpos = 0;
++	u8 *buf;
++	const struct mtkw_hdr *hdr;
++	u32 nsec, i, start_addr = 0x0006a000;
++	u8 start_pkt[24];
++	int ret;
++
++	f = filp_open(path, O_RDONLY, 0);
++	if (IS_ERR(f)) {
++		dev_err(w->dev, "open %s failed: %ld\n", path, PTR_ERR(f));
++		return PTR_ERR(f);
++	}
++	size = i_size_read(file_inode(f));
++	if (size < sizeof(*hdr)) {
++		filp_close(f, NULL);
++		return -EINVAL;
++	}
++	buf = vmalloc(size);
++	if (!buf) {
++		filp_close(f, NULL);
++		return -ENOMEM;
++	}
++	if (kernel_read(f, buf, size, &rpos) != size) {
++		filp_close(f, NULL);
++		vfree(buf);
++		return -EIO;
++	}
++	filp_close(f, NULL);
++
++	hdr = (const struct mtkw_hdr *)buf;
++	if (memcmp(hdr->magic, "MTKW", 4) != 0) {
++		dev_err(w->dev, "bad FW magic: %4ph\n", hdr->magic);
++		vfree(buf);
++		return -EINVAL;
++	}
++	nsec = le32_to_cpu(hdr->num_sections);
++	dev_info(w->dev, "loading %s: nsec=%u ver=%#x size=%lld\n",
++		 path, nsec, le32_to_cpu(hdr->version), (long long)size);
++
++	for (i = 0; i < nsec; i++) {
++		const struct mtkw_section *s =
++			(const struct mtkw_section *)(buf + 16 + i * 16);
++		u32 foff = le32_to_cpu(s->file_off);
++		u32 slen = le32_to_cpu(s->length);
++		u32 dest = le32_to_cpu(s->dest_addr);
++
++		if (i == 0)
++			start_addr = dest;
++		if ((u64)foff + slen > (u64)size) {
++			vfree(buf);
++			return -EINVAL;
++		}
++		ret = wifi_download_section(w, dest, buf + foff, slen);
++		if (ret) {
++			vfree(buf);
++			return ret;
++		}
++	}
++	vfree(buf);
++
++	(void)readl(w->base + HIF_WHISR);
++	msleep(5);
++
++	/* Send INIT_CMD_ID_WIFI_START (override=1, addr=start_addr) */
++	memset(start_pkt, 0, sizeof(start_pkt));
++	*(__le16 *)(start_pkt + 0) = cpu_to_le16(16);
++	start_pkt[4] = INIT_CMD_ID_WIFI_START;
++	start_pkt[5] = ++w->seq;
++	*(__le32 *)(start_pkt + 8) = cpu_to_le32(1);
++	*(__le32 *)(start_pkt + 12) = cpu_to_le32(start_addr);
++	wifi_pio_write(w, HIF_WTDR0, start_pkt, 16);
++
++	/* Poll WCIR BIT(21) (WLAN_READY) */
++	for (i = 0; i < 300; i++) {
++		u32 wcir = readl(w->base + HIF_WCIR);
++
++		if (wcir & WCIR_WLAN_READY) {
++			dev_info(w->dev, "Wi-Fi FW READY after %ums! WCIR=%#x\n",
++				 i * 10, wcir);
++			return 0;
++		}
++		msleep(10);
++	}
++	dev_err(w->dev, "Wi-Fi WLAN_READY timeout (WCIR=%#x WHLPCR=%#x)\n",
++		readl(w->base + HIF_WCIR), readl(w->base + HIF_WHLPCR));
++	return -ETIMEDOUT;
++}
++
++static void wifi_update_sta_rec(struct mt6739_wifi *w, const u8 *bssid,
++				u8 state, u16 aid)
++{
++	struct cmd_update_sta_rec sta;
++	u8 resp[32] = { 0 };
++	int ret;
++
++	memset(&sta, 0, sizeof(sta));
++	sta.index = 0;
++	sta.sta_type = 0x41; /* STA_TYPE_LEGACY_AP (0x40 | 0x01) */
++	ether_addr_copy(sta.mac_addr, bssid);
++	sta.assoc_id = cpu_to_le16(aid);
++	sta.listen_interval = cpu_to_le16(10);
++	sta.net_type_idx = 0;
++	sta.desired_phy_type_set = 0x03; /* 802.11b/g (matches Assoc Req IEs) */
++	sta.desired_non_ht_rates = cpu_to_le16(0x0fff);
++	sta.bss_basic_rates = cpu_to_le16(0x000f);
++	sta.sta_state = state;
++	sta.mcs_set = 0x00;
++	sta.need_resp = 1;
++	ret = wifi_send_cmd(w, CMD_ID_UPDATE_STA_REC, 1, &sta, sizeof(sta),
++			    resp, sizeof(resp), 1000);
++	dev_info(w->dev, "UPDATE_STA_REC(state=%u) ret=%d: %*ph\n",
++		 state, ret, max(0, min(ret, 16)), resp);
++}
++
++static void wifi_update_bss_info(struct mt6739_wifi *w, bool active,
++				 bool connected, bool encrypted)
++{
++	struct cmd_set_bss_info bss;
++
++	memset(&bss, 0, sizeof(bss));
++	bss.net_type_idx = 0;
++	bss.conn_state = connected ? 0 : 1; /* 0=CONNECTED, 1=DISCONNECTED (NDIS) */
++	bss.op_mode = 0; /* INFRA */
++	bss.ssid_len = w->ssid_len;
++	memcpy(bss.ssid, w->ssid, w->ssid_len);
++	ether_addr_copy(bss.bssid, w->bssid);
++	bss.op_rate_set = cpu_to_le16(0x0fff);
++	bss.basic_rate_set = cpu_to_le16(0x000f);
++	bss.ap_sta_rec_idx = 0;
++	bss.non_ht_basic_phy = 1;
++	bss.auth_mode = encrypted ? 7 : 0;	/* 7=WPA2_PSK (8-1), 0=OPEN */
++	bss.enc_status = encrypted ? 6 : 0;	/* 6=ENCRYPTION3_ENABLED (AES-CCMP), 0=NONE */
++	bss.phy_type_set = 0x03;		/* 802.11b/g */
++	ether_addr_copy(bss.own_mac, w->mac_addr);
++	bss.active = active ? 1 : 0;
++	bss.rf_band = 1;			/* BAND_2G4 */
++	bss.primary_ch = w->channel ? w->channel : 1;
++	bss.bcn_interval = cpu_to_le16(100);
++	bss.dtim_period = 1;
++	bss.sync_magic = 0x72;
++	wifi_send_cmd(w, CMD_ID_SET_BSS_INFO, 1, &bss, sizeof(bss), NULL, 0, 0);
++}
++
++static void wifi_ch_privilege(struct mt6739_wifi *w, bool acquire,
++			      u8 ch, const u8 *bssid)
++{
++	struct cmd_ch_privilege req;
++
++	memset(&req, 0, sizeof(req));
++	req.net_type_idx = 0;
++	req.token_id = acquire ? ++w->ch_token : w->ch_token;
++	req.action = acquire ? 0 : 1; /* 0=REQ, 1=ABORT */
++	req.primary_ch = ch;
++	req.rf_sco = 0;
++	req.rf_band = 1; /* BAND_2G4 */
++	req.req_type = 0; /* JOIN */
++	req.max_interval = cpu_to_le32(2000);
++	ether_addr_copy(req.bssid, bssid);
++	wifi_send_cmd(w, CMD_ID_CH_PRIVILEGE, 1, &req, sizeof(req), NULL, 0, 0);
++}
++
++/* cfg80211 ops */
++static int mt6739_wifi_scan(struct wiphy *wiphy,
++			    struct cfg80211_scan_request *request)
++{
++	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
++	struct cmd_scan_req_v2 req;
++	int ret, ch;
++
++	if (!w->fw_ready)
++		return -ENETDOWN;
++	if (w->scan_req)
++		return -EBUSY;
++
++	w->scan_req = request;
++	w->bss_found = 0;
++
++	memset(&req, 0, sizeof(req));
++	req.seq_num = ++w->scan_seq;
++	req.network_type = 0;	/* AIS / STA */
++	req.scan_type = 1;	/* active scan */
++	req.ssid_type = 1;	/* wildcard */
++	req.min_dwell = cpu_to_le16(60);
++	req.dwell_time = cpu_to_le16(120);
++	req.channel_type = 4;	/* explicit 2.4GHz channel list 1..13 */
++	req.channel_list_num = 13;
++	for (ch = 0; ch < 13; ch++) {
++		req.channels[ch].band = 1; /* BAND_2G4 */
++		req.channels[ch].ch = ch + 1;
++	}
++	if (request->n_ssids > 0 && request->ssids[0].ssid_len > 0) {
++		req.ssid_type = 3; /* wildcard + specific */
++		req.ssid_len = min_t(u8, request->ssids[0].ssid_len, 32);
++		memcpy(req.ssid, request->ssids[0].ssid, req.ssid_len);
++	}
++
++	dev_info(w->dev, "starting Wi-Fi scan (seq=%u)\n", req.seq_num);
++	ret = wifi_send_cmd(w, CMD_ID_SCAN_REQ_V2, 1, &req, sizeof(req),
++			    NULL, 0, 0);
++	if (ret < 0) {
++		w->scan_req = NULL;
++		return ret;
++	}
++	schedule_delayed_work(&w->scan_timeout_work, msecs_to_jiffies(4000));
++	return 0;
++}
++
++static int mt6739_wifi_connect(struct wiphy *wiphy, struct net_device *ndev,
++			       struct cfg80211_connect_params *sme)
++{
++	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
++	struct cfg80211_bss *bss = NULL;
++	u8 bssid[ETH_ALEN];
++	u8 ch = 1;
++	bool encrypted = (sme->crypto.n_ciphers_pairwise > 0 || sme->ie_len > 0);
++	u8 frame[512];
++	struct ieee80211_mgmt *mgmt = (struct ieee80211_mgmt *)frame;
++	u8 *p;
++	int flen;
++
++	if (!w->fw_ready)
++		return -ENETDOWN;
++
++	/* Resolve BSSID & channel from cfg80211 BSS cache if needed */
++	bss = cfg80211_get_bss(wiphy, sme->channel, sme->bssid,
++			       sme->ssid, sme->ssid_len,
++			       IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
++	if (bss) {
++		ether_addr_copy(bssid, bss->bssid);
++		ch = bss->channel->hw_value;
++		cfg80211_put_bss(wiphy, bss);
++	} else if (sme->bssid) {
++		ether_addr_copy(bssid, sme->bssid);
++		if (sme->channel)
++			ch = sme->channel->hw_value;
++	} else {
++		dev_err(w->dev, "connect: BSS not found in scan cache\n");
++		return -ENOENT;
++	}
++
++	ether_addr_copy(w->bssid, bssid);
++	w->ssid_len = min_t(u8, sme->ssid_len, sizeof(w->ssid));
++	memcpy(w->ssid, sme->ssid, w->ssid_len);
++	w->channel = ch;
++	w->data_rx_logged = 0;
++
++	dev_info(w->dev, "connecting to %pM ch=%u ssid='%.*s' enc=%d ie_len=%zu\n",
++		 bssid, ch, w->ssid_len, w->ssid, encrypted, sme->ie_len);
++
++	/* 1. Acquire channel privilege & create UNAUTH STA record (matches stock aisFsm) */
++	wifi_ch_privilege(w, true, ch, bssid);
++	msleep(20);
++	wifi_update_sta_rec(w, bssid, 1, 0);
++
++	/* 2. Send 802.11 Open System Authentication (seq=1) */
++	memset(frame, 0, sizeof(frame));
++	mgmt->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_AUTH);
++	ether_addr_copy(mgmt->da, bssid);
++	ether_addr_copy(mgmt->sa, w->mac_addr);
++	ether_addr_copy(mgmt->bssid, bssid);
++	mgmt->seq_ctrl = cpu_to_le16((++w->mgmt_seq) << 4);
++	mgmt->u.auth.auth_alg = cpu_to_le16(WLAN_AUTH_OPEN);
++	mgmt->u.auth.auth_transaction = cpu_to_le16(1);
++	mgmt->u.auth.status_code = cpu_to_le16(0);
++
++	reinit_completion(&w->auth_done);
++	w->auth_status = 0xffff;
++	w->auth_waiting = true;
++	wifi_tx_mgmt(w, frame, 30);
++
++	if (!wait_for_completion_timeout(&w->auth_done, msecs_to_jiffies(1500)) ||
++	    w->auth_status != 0) {
++		w->auth_waiting = false;
++		dev_err(w->dev, "802.11 Auth failed (status=%#x)\n", w->auth_status);
++		wifi_ch_privilege(w, false, ch, bssid);
++		cfg80211_connect_result(ndev, bssid, NULL, 0, NULL, 0,
++					WLAN_STATUS_AUTH_TIMEOUT, GFP_KERNEL);
++		return 0;
++	}
++
++	/* 3. Advance STA record to AUTH (state=2) and send 802.11 Assoc Req */
++	wifi_update_sta_rec(w, bssid, 2, 0);
++
++	memset(frame, 0, sizeof(frame));
++	mgmt->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_ASSOC_REQ);
++	ether_addr_copy(mgmt->da, bssid);
++	ether_addr_copy(mgmt->sa, w->mac_addr);
++	ether_addr_copy(mgmt->bssid, bssid);
++	mgmt->seq_ctrl = cpu_to_le16((++w->mgmt_seq) << 4);
++	mgmt->u.assoc_req.capab_info = cpu_to_le16(0x0421 | (encrypted ? 0x0010 : 0));
++	mgmt->u.assoc_req.listen_interval = cpu_to_le16(10);
++
++	p = mgmt->u.assoc_req.variable;
++	/* SSID IE */
++	*p++ = WLAN_EID_SSID;
++	*p++ = w->ssid_len;
++	memcpy(p, w->ssid, w->ssid_len);
++	p += w->ssid_len;
++	/* Supported Rates IE (1, 2, 5.5, 11, 6, 9, 12, 18 Mbps) */
++	*p++ = WLAN_EID_SUPP_RATES;
++	*p++ = 8;
++	*p++ = 0x82; *p++ = 0x84; *p++ = 0x8b; *p++ = 0x96;
++	*p++ = 0x0c; *p++ = 0x12; *p++ = 0x18; *p++ = 0x24;
++	/* Extended Supported Rates IE (24, 36, 48, 54 Mbps) */
++	*p++ = WLAN_EID_EXT_SUPP_RATES;
++	*p++ = 4;
++	*p++ = 0x30; *p++ = 0x48; *p++ = 0x60; *p++ = 0x6c;
++	/* Append RSN/WPA IEs from wpa_supplicant */
++	if (sme->ie && sme->ie_len && (p - frame) + sme->ie_len <= sizeof(frame)) {
++		memcpy(p, sme->ie, sme->ie_len);
++		p += sme->ie_len;
++	}
++	flen = p - frame;
++
++	reinit_completion(&w->assoc_done);
++	w->assoc_status = 0xffff;
++	w->assoc_aid = 0;
++	w->assoc_resp_ie_len = 0;
++	w->assoc_waiting = true;
++	wifi_tx_mgmt(w, frame, flen);
++
++	if (!wait_for_completion_timeout(&w->assoc_done, msecs_to_jiffies(1500)) ||
++	    w->assoc_status != 0) {
++		w->assoc_waiting = false;
++		dev_err(w->dev, "802.11 Assoc failed (status=%#x)\n", w->assoc_status);
++		wifi_ch_privilege(w, false, ch, bssid);
++		cfg80211_connect_result(ndev, bssid, NULL, 0, NULL, 0,
++					WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
++		return 0;
++	}
++
++	/* 4. Activate BSS, advance STA record to ASSOC (state=3), notify PM, release join ch priv */
++	w->aid = w->assoc_aid;
++	wifi_update_bss_info(w, true, true, encrypted);
++	wifi_update_sta_rec(w, bssid, 3, w->aid);
++	{
++		u8 pm[12] = { 0 };
++
++		pm[0] = 0;				/* ucNetTypeIndex = AIS */
++		pm[1] = 1;				/* ucDtimPeriod */
++		*(__le16 *)(pm + 2) = cpu_to_le16(w->aid);
++		*(__le16 *)(pm + 4) = cpu_to_le16(100);	/* u2BeaconInterval */
++		wifi_send_cmd(w, 0x1a, 1, pm, sizeof(pm), NULL, 0, 0);
++	}
++	wifi_ch_privilege(w, false, ch, bssid);
++
++	w->connected = true;
++	netif_carrier_on(ndev);
++	dev_info(w->dev, "associated with %pM (ch=%u aid=%u)!\n",
++		 bssid, ch, w->aid);
++
++	cfg80211_connect_result(ndev, bssid, sme->ie, sme->ie_len,
++				w->assoc_resp_ie, w->assoc_resp_ie_len,
++				WLAN_STATUS_SUCCESS, GFP_KERNEL);
++	return 0;
++}
++
++static int mt6739_wifi_disconnect(struct wiphy *wiphy, struct net_device *ndev,
++				  u16 reason_code)
++{
++	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
++
++	if (w->connected) {
++		u8 frame[32] = { 0 };
++		struct ieee80211_mgmt *mgmt = (struct ieee80211_mgmt *)frame;
++
++		mgmt->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_DEAUTH);
++		ether_addr_copy(mgmt->da, w->bssid);
++		ether_addr_copy(mgmt->sa, w->mac_addr);
++		ether_addr_copy(mgmt->bssid, w->bssid);
++		mgmt->seq_ctrl = cpu_to_le16((++w->mgmt_seq) << 4);
++		mgmt->u.deauth.reason_code = cpu_to_le16(reason_code);
++		wifi_tx_mgmt(w, frame, 26);
++
++		wifi_update_bss_info(w, false, false, false);
++		w->connected = false;
++		netif_carrier_off(ndev);
++	}
++	cfg80211_disconnected(ndev, reason_code, NULL, 0, true, GFP_KERNEL);
++	return 0;
++}
++
++static int mt6739_wifi_add_key(struct wiphy *wiphy, struct net_device *ndev,
++			       int link_id, u8 key_index, bool pairwise,
++			       const u8 *mac_addr, struct key_params *params)
++{
++	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
++	struct cmd_add_remove_key cmd;
++	u8 algo;
++
++	if (!w->fw_ready || !params || !params->key || params->key_len > 32)
++		return -EINVAL;
++
++	switch (params->cipher) {
++	case WLAN_CIPHER_SUITE_CCMP:
++		algo = 4; /* CIPHER_SUITE_CCMP */
++		break;
++	case WLAN_CIPHER_SUITE_TKIP:
++		algo = 2; /* CIPHER_SUITE_TKIP */
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	memset(&cmd, 0, sizeof(cmd));
++	cmd.add_remove = 1;
++	cmd.tx_key = pairwise ? 1 : 0; /* PTK=1, GTK=0 (matches mtk_cfg80211_add_key) */
++	cmd.key_type = pairwise ? 1 : 0;
++	cmd.is_authenticator = 0;
++	if (pairwise && mac_addr)
++		ether_addr_copy(cmd.peer_addr, mac_addr);
++	else
++		eth_broadcast_addr(cmd.peer_addr);
++	cmd.net_type_idx = 0;
++	cmd.algo_id = algo;
++	cmd.key_id = key_index;
++	cmd.key_len = params->key_len;
++	memcpy(cmd.key_material, params->key, params->key_len);
++
++	/* Ensure queued EAPOL M4 is transmitted over the air before installing PTK */
++	flush_work(&w->tx_work);
++	if (pairwise)
++		msleep(20);
++
++	dev_info(w->dev, "ADD_KEY idx=%u pairwise=%d algo=%u len=%d peer=%pM\n",
++		 key_index, pairwise, algo, params->key_len, cmd.peer_addr);
++	return wifi_send_cmd(w, CMD_ID_ADD_REMOVE_KEY, 1, &cmd, sizeof(cmd),
++			     NULL, 0, 0);
++}
++
++static int mt6739_wifi_del_key(struct wiphy *wiphy, struct net_device *ndev,
++			       int link_id, u8 key_index, bool pairwise,
++			       const u8 *mac_addr)
++{
++	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
++	struct cmd_add_remove_key cmd;
++
++	if (!w->fw_ready)
++		return 0;
++
++	memset(&cmd, 0, sizeof(cmd));
++	cmd.add_remove = 0;
++	cmd.key_type = pairwise ? 1 : 0;
++	if (pairwise && mac_addr)
++		ether_addr_copy(cmd.peer_addr, mac_addr);
++	else
++		eth_broadcast_addr(cmd.peer_addr);
++	cmd.net_type_idx = 0;
++	cmd.key_id = key_index;
++	return wifi_send_cmd(w, CMD_ID_ADD_REMOVE_KEY, 1, &cmd, sizeof(cmd),
++			     NULL, 0, 0);
++}
++
++static int mt6739_wifi_set_default_key(struct wiphy *wiphy,
++				       struct net_device *ndev, int link_id,
++				       u8 key_index, bool unicast,
++				       bool multicast)
++{
++	return 0;
++}
++
++static const struct cfg80211_ops mt6739_cfg80211_ops = {
++	.scan = mt6739_wifi_scan,
++	.connect = mt6739_wifi_connect,
++	.disconnect = mt6739_wifi_disconnect,
++	.add_key = mt6739_wifi_add_key,
++	.del_key = mt6739_wifi_del_key,
++	.set_default_key = mt6739_wifi_set_default_key,
++};
++
++static int mt6739_net_open(struct net_device *ndev)
++{
++	netif_start_queue(ndev);
++	return 0;
++}
++
++static int mt6739_net_stop(struct net_device *ndev)
++{
++	netif_stop_queue(ndev);
++	return 0;
++}
++
++static netdev_tx_t mt6739_net_xmit(struct sk_buff *skb, struct net_device *ndev)
++{
++	struct mt6739_wifi *w = *(struct mt6739_wifi **)netdev_priv(ndev);
++
++	if (!w->connected) {
++		dev_kfree_skb(skb);
++		ndev->stats.tx_dropped++;
++		return NETDEV_TX_OK;
++	}
++	skb_queue_tail(&w->tx_q, skb);
++	schedule_work(&w->tx_work);
++	return NETDEV_TX_OK;
++}
++
++static const struct net_device_ops mt6739_netdev_ops = {
++	.ndo_open = mt6739_net_open,
++	.ndo_stop = mt6739_net_stop,
++	.ndo_start_xmit = mt6739_net_xmit,
++};
++
++static int wifi_register_cfg80211(struct mt6739_wifi *w)
++{
++	struct wiphy *wiphy;
++	struct net_device *ndev;
++	int ret;
++
++	if (w->wiphy)
++		return 0;
++
++	wiphy = wiphy_new(&mt6739_cfg80211_ops, sizeof(struct mt6739_wifi *));
++	if (!wiphy)
++		return -ENOMEM;
++	*(struct mt6739_wifi **)wiphy_priv(wiphy) = w;
++	set_wiphy_dev(wiphy, w->dev);
++	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
++	wiphy->bands[NL80211_BAND_2GHZ] = &mt6739_band_2ghz;
++	wiphy->cipher_suites = mt6739_cipher_suites;
++	wiphy->n_cipher_suites = ARRAY_SIZE(mt6739_cipher_suites);
++	wiphy->max_scan_ssids = 1;
++	wiphy->max_scan_ie_len = 256;
++	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
++	ether_addr_copy(wiphy->perm_addr, w->mac_addr);
++
++	ret = wiphy_register(wiphy);
++	if (ret) {
++		wiphy_free(wiphy);
++		return ret;
++	}
++
++	ndev = alloc_netdev(sizeof(struct mt6739_wifi *), "wlan%d",
++			    NET_NAME_ENUM, ether_setup);
++	if (!ndev) {
++		wiphy_unregister(wiphy);
++		wiphy_free(wiphy);
++		return -ENOMEM;
++	}
++	*(struct mt6739_wifi **)netdev_priv(ndev) = w;
++	ndev->netdev_ops = &mt6739_netdev_ops;
++	SET_NETDEV_DEV(ndev, w->dev);
++	eth_hw_addr_set(ndev, w->mac_addr);
++
++	w->wdev.wiphy = wiphy;
++	w->wdev.iftype = NL80211_IFTYPE_STATION;
++	w->wdev.netdev = ndev;
++	ndev->ieee80211_ptr = &w->wdev;
++
++	ret = register_netdev(ndev);
++	if (ret) {
++		free_netdev(ndev);
++		wiphy_unregister(wiphy);
++		wiphy_free(wiphy);
++		return ret;
++	}
++	netif_carrier_off(ndev);
++
++	w->wiphy = wiphy;
++	w->ndev = ndev;
++	dev_info(w->dev, "registered cfg80211 interface %s (%pM)\n",
++		 ndev->name, w->mac_addr);
++	return 0;
++}
++
++static int wifi_boot(struct mt6739_wifi *w)
++{
++	u32 wcir;
++	u8 resp[64];
++	int ret;
++
++	if (w->fw_ready)
++		return 0;
++
++	ret = mt6739_consys_wifi_power(true);
++	if (ret) {
++		dev_err(w->dev, "consys wifi power on failed: %d\n", ret);
++		return ret;
++	}
++	msleep(20);
++
++	ret = wifi_drv_own(w);
++	if (ret)
++		return ret;
++
++	wcir = readl(w->base + HIF_WCIR);
++	dev_info(w->dev, "Wi-Fi HIF alive: WCIR=%#x WHLPCR=%#x\n",
++		 wcir, readl(w->base + HIF_WHLPCR));
++	if ((wcir & WCIR_CHIP_ID_MASK) != 0x0699)
++		return -ENODEV;
++
++	/* Match wlan_drv_gen2.ko: WHIER = 0xffffff0f, nicSDIOInit WHCR &= 0xfffeff0f */
++	writel(0xffffff0fu, w->base + HIF_WHIER);
++	writel(readl(w->base + HIF_WHCR) & 0xfffeff0fu, w->base + HIF_WHCR);
++	(void)readl(w->base + HIF_WHISR);
++
++	ret = wifi_load_firmware(w);
++	if (ret)
++		return ret;
++
++	/* Start RX thread before sending runtime commands */
++	if (!w->rx_thread) {
++		w->rx_thread = kthread_run(wifi_rx_thread_fn, w, "mt6739-wifi-rx");
++		if (IS_ERR(w->rx_thread)) {
++			ret = PTR_ERR(w->rx_thread);
++			w->rx_thread = NULL;
++			return ret;
++		}
++	}
++	msleep(20);
++
++	/* Query NIC capability (CMD 0x80, 32B payload) */
++	{
++		u8 cap_req[32] = { 0 };
++
++		ret = wifi_send_cmd(w, CMD_ID_GET_NIC_CAP, 0,
++				    cap_req, sizeof(cap_req),
++				    resp, sizeof(resp), 2000);
++		dev_info(w->dev, "GET_NIC_CAP ret=%d: %*ph\n",
++			 ret, max(0, min(ret, 32)), resp);
++	}
++
++	/* Load factory WIFI NVRAM if mounted read-only at /ro_nvdata/APCFG/APRDEB/WIFI */
++	{
++		struct file *nf = filp_open("/ro_nvdata/APCFG/APRDEB/WIFI", O_RDONLY, 0);
++
++		if (!IS_ERR(nf)) {
++			u8 *nv = kzalloc(1024, GFP_KERNEL);
++			loff_t npos = 0;
++
++			if (nv) {
++				ssize_t nr = kernel_read(nf, nv, 1024, &npos);
++
++				if (nr > 0) {
++					wifi_send_cmd(w, CMD_ID_ACCESS_NVRAM, 1,
++						      nv, 1024, NULL, 0, 0);
++					dev_info(w->dev, "loaded WIFI NVRAM (%zd bytes)\n", nr);
++				}
++				kfree(nv);
++			}
++			filp_close(nf, NULL);
++		}
++	}
++
++	/* Query permanent MAC address (CMD 0xc1, 12B payload) */
++	eth_random_addr(w->mac_addr);
++	{
++		u8 addr_req[12] = { 0 };
++
++		ret = wifi_send_cmd(w, CMD_ID_GET_PERM_ADDR, 0,
++				    addr_req, sizeof(addr_req),
++				    resp, sizeof(resp), 2000);
++		dev_info(w->dev, "GET_PERM_ADDR ret=%d: %*ph\n",
++			 ret, max(0, min(ret, 24)), resp);
++		if (ret >= 14 && is_valid_ether_addr(resp + 8))
++			ether_addr_copy(w->mac_addr, resp + 8);
++	}
++
++	/* Set basic config / native MAC address (CMD 0xc1, set=1, 12B, no csum offload) */
++	{
++		u8 bcfg[12] = { 0 };
++
++		ether_addr_copy(bcfg, w->mac_addr);
++		wifi_send_cmd(w, CMD_ID_GET_PERM_ADDR, 1, bcfg, sizeof(bcfg),
++			      NULL, 0, 0);
++	}
++
++	/* Activate AIS STA network (CMD 0x15, 4B: net_type=0, active=1) */
++	{
++		u8 act[4] = { 0, 1, 0, 0 };
++
++		wifi_send_cmd(w, 0x15, 1, act, sizeof(act), NULL, 0, 0);
++	}
++
++	/* Enable RX packet filter (CMD 0x0b, 4B: 0x0b = directed|mcast|bcast) */
++	{
++		__le32 rx_filter = cpu_to_le32(0x0000000bu);
++
++		wifi_send_cmd(w, 0x0b, 1, &rx_filter, sizeof(rx_filter),
++			      NULL, 0, 0);
++	}
++
++	/* Set regulatory domain (CMD 0x13, 56B): enable TX on 2.4GHz ch 1..13 */
++	{
++		u8 dom[56] = { 0 };
++
++		dom[0] = 'U'; dom[1] = 'E';	/* EU */
++		dom[4 + 0] = 0;			/* ucRegClass */
++		dom[4 + 1] = 1;			/* BAND_2G4 */
++		dom[4 + 2] = 1;			/* ucChannelSpan */
++		dom[4 + 3] = 1;			/* ucFirstChannelNum */
++		dom[4 + 4] = 13;		/* ucNumChannels */
++		wifi_send_cmd(w, CMD_ID_SET_DOMAIN_INFO, 1, dom, sizeof(dom),
++			      NULL, 0, 0);
++	}
++
++	/* Set 2.4GHz TX power (CMD 0x28, 40B, units of 0.5 dBm -> 32 = 16 dBm) */
++	{
++		u8 pwr[40];
++
++		memset(pwr, 32, sizeof(pwr));
++		pwr[2] = 0;
++		pwr[3] = 0;
++		wifi_send_cmd(w, CMD_ID_SET_TX_POWER, 1, pwr, sizeof(pwr),
++			      NULL, 0, 0);
++	}
++
++	w->fw_ready = true;
++	return wifi_register_cfg80211(w);
++}
++
++static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t count)
++{
++	struct mt6739_wifi *w = dev_get_drvdata(dev);
++	int ret = wifi_boot(w);
++
++	if (ret)
++		dev_err(dev, "wifi_boot returned %d\n", ret);
++	return count;
++}
++static DEVICE_ATTR_WO(boot);
++
++static struct attribute *mt6739_wifi_attrs[] = {
++	&dev_attr_boot.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(mt6739_wifi);
++
++static int mt6739_wifi_probe(struct platform_device *pdev)
++{
++	struct mt6739_wifi *w;
++	struct resource *res;
++
++	w = devm_kzalloc(&pdev->dev, sizeof(*w), GFP_KERNEL);
++	if (!w)
++		return -ENOMEM;
++	w->dev = &pdev->dev;
++	mutex_init(&w->hif_lock);
++	mutex_init(&w->cmd_lock);
++	init_completion(&w->cmd_done);
++	init_completion(&w->auth_done);
++	init_completion(&w->assoc_done);
++	INIT_DELAYED_WORK(&w->scan_timeout_work, wifi_scan_timeout_fn);
++	skb_queue_head_init(&w->tx_q);
++	INIT_WORK(&w->tx_work, wifi_tx_work_fn);
++	platform_set_drvdata(pdev, w);
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	w->base = devm_ioremap_resource(&pdev->dev, res);
++	if (IS_ERR(w->base))
++		return PTR_ERR(w->base);
++
++	w->irq = platform_get_irq_optional(pdev, 0);
++	dev_info(&pdev->dev, "MT6739 Gen2 AHB Wi-Fi driver ready (irq=%d)\n",
++		 w->irq);
++	return 0;
++}
++
++static const struct of_device_id mt6739_wifi_of_match[] = {
++	{ .compatible = "mediatek,wifi" },
++	{ .compatible = "mediatek,mt6739-wifi" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6739_wifi_of_match);
++
++static struct platform_driver mt6739_wifi_driver = {
++	.probe = mt6739_wifi_probe,
++	.driver = {
++		.name = "mt6739-wifi",
++		.of_match_table = mt6739_wifi_of_match,
++		.dev_groups = mt6739_wifi_groups,
++	},
++};
++module_platform_driver(mt6739_wifi_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6739 Gen2 AHB Wi-Fi driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+index d7293977f..0bf6df5d1 100644
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -69,6 +69,42 @@ config MTK_MMSYS
+ 	  Say yes here to add support for the MediaTek Multimedia
+ 	  Subsystem (MMSYS).
+ 
++config MTK_MT6739_VDEC_PROBE
++	tristate "MediaTek MT6739 VDEC read-only reset probe"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on COMMON_CLK
++	help
++	  Bring-up probe for the MT6739 video decoder.  It powers the VDEC
++	  and MM power domains, enables the VDEC/LARB gates and logs the
++	  register blocks' reset values.  It writes no decoder register.
++
++config MTK_MT6739_DEVINFO
++	tristate "MediaTek MT6739 efuse devinfo"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on OF
++	help
++	  Read the efuse segments that the MTK preloader/LK pass to the
++	  kernel in /chosen/atag,devinfo and expose them through
++	  /proc/efuse and /dev/devmap.  The driver can also fall back to
++	  the LK device tree left at tags_addr.
++
++config MTK_MT6739_LOGSTORE
++	tristate "MediaTek MT6739 preloader/LK log store"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on OF
++	help
++	  Expose the reserved DRAM region where the MTK preloader and LK
++	  keep their console as /proc/lk.
++
++config MTK_MT6739_EMI_BWMON
++	tristate "MediaTek MT6739 EMI DRAM bandwidth monitor"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on OF
++	default y
++	help
++	  Expose per-master DRAM bandwidth counters from the MT6739 Central
++	  EMI bus monitor via sysfs (bw, bw_live, sample_ms).
++
+ config MTK_SVS
+ 	tristate "MediaTek Smart Voltage Scaling(SVS)"
+ 	depends on NVMEM_MTK_EFUSE && NVMEM
+@@ -89,4 +125,21 @@ config MTK_SOCINFO
+ 	  information about the SoC to the userspace including the
+ 	  manufacturer name, marketing name and soc name.
+ 
++config MTK_MT6739_CCCI
++	tristate "MediaTek MT6739 CCCI modem driver"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	help
++	  CCCI modem driver for the MT6739 integrated Gen93 LTE modem:
++	  powers MD1, runs CCIF HS1/HS2 handshake, serves RPC/FS/AT mux
++	  channels, and exposes CLDMA data as ccmni0.
++
++config MTK_MT6739_CONSYS
++	tristate "MediaTek MT6739 CONSYS/BTIF/WMT/BT driver"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on BT
++	help
++	  CONSYS power/reset, BTIF PIO, STP/WMT patch loader, and
++	  Bluetooth HCI driver for the MT6739 integrated connectivity
++	  subsystem.
++
+ endmenu
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index 0665573e3..84d005860 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -7,5 +7,11 @@ obj-$(CONFIG_MTK_PMIC_WRAP) += mtk-pmic-wrap.o
+ obj-$(CONFIG_MTK_REGULATOR_COUPLER) += mtk-regulator-coupler.o
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
++obj-$(CONFIG_MTK_MT6739_VDEC_PROBE) += mt6739-vdec-probe.o
++obj-$(CONFIG_MTK_MT6739_DEVINFO) += mt6739-devinfo.o
++obj-$(CONFIG_MTK_MT6739_LOGSTORE) += mt6739-logstore.o
++obj-$(CONFIG_MTK_MT6739_EMI_BWMON) += mt6739-emi-bwmon.o
++obj-$(CONFIG_MTK_MT6739_CCCI) += mt6739-ccci.o
++obj-$(CONFIG_MTK_MT6739_CONSYS) += mt6739-consys.o
+ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
+ obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
 diff --git a/drivers/soc/mediatek/mt6739-consys.c b/drivers/soc/mediatek/mt6739-consys.c
 new file mode 100644
 index 000000000..639e4a20c
@@ -974,879 +2586,4 @@ index 000000000..639e4a20c
 +	},
 +};
 +module_platform_driver(mt6739_consys_driver);
-+MODULE_LICENSE("GPL");
-diff --git a/drivers/net/wireless/mediatek/mt6739-wifi.c b/drivers/net/wireless/mediatek/mt6739-wifi.c
-new file mode 100644
-index 000000000..55af4f6d6
---- /dev/null
-+++ b/drivers/net/wireless/mediatek/mt6739-wifi.c
-@@ -0,0 +1,869 @@
-+// SPDX-License-Identifier: GPL-2.0-only
-+/*
-+ * MediaTek MT6739 Gen2 AHB Wi-Fi driver (0x180f0000).
-+ *
-+ * Powers on Wi-Fi via mt6739-consys (WMT FUNC_CTRL subsys=3), takes
-+ * HIF ownership, downloads WIFI_RAM_CODE_6755 ("MTKW" 4-section image)
-+ * over WTDR0/WRDR0 PIO, starts Wi-Fi firmware at 0x0006a000, waits for
-+ * WCIR WLAN_READY (BIT(21)), queries NIC capability & MAC address,
-+ * and registers a cfg80211 wlan0 interface with live scan support.
-+ */
-+
-+#include <linux/completion.h>
-+#include <linux/crc32.h>
-+#include <linux/delay.h>
-+#include <linux/etherdevice.h>
-+#include <linux/file.h>
-+#include <linux/fs.h>
-+#include <linux/ieee80211.h>
-+#include <linux/io.h>
-+#include <linux/kthread.h>
-+#include <linux/module.h>
-+#include <linux/mutex.h>
-+#include <linux/netdevice.h>
-+#include <linux/of.h>
-+#include <linux/platform_device.h>
-+#include <linux/slab.h>
-+#include <linux/vmalloc.h>
-+#include <linux/workqueue.h>
-+#include <net/cfg80211.h>
-+
-+extern int mt6739_consys_wifi_power(bool on);
-+
-+/* MT6739 Gen2 AHB HIF registers (0x180f0000) */
-+#define HIF_WCIR		0x00
-+#define   WCIR_CHIP_ID_MASK	0x0000ffff
-+#define   WCIR_POR_INDICATOR	BIT(20)
-+#define   WCIR_WLAN_READY	BIT(21)
-+#define HIF_WHLPCR		0x04
-+#define   WHLPCR_INT_EN_SET	BIT(0)
-+#define   WHLPCR_INT_EN_CLR	BIT(1)
-+#define   WHLPCR_FW_OWN_REQ_SET	BIT(8)	/* Read: 1 = DRV_OWN */
-+#define   WHLPCR_FW_OWN_REQ_CLR	BIT(9)	/* Write 1 to request DRV_OWN */
-+#define HIF_WHCR		0x0c
-+#define HIF_WHISR		0x10
-+#define HIF_WHIER		0x14
-+#define HIF_WASR		0x18
-+#define HIF_WTSR0		0x20
-+#define HIF_WTSR1		0x24
-+#define HIF_WTDR0		0x28
-+#define HIF_WTDR1		0x2c
-+#define HIF_WRDR0		0x30
-+#define HIF_WRDR1		0x34
-+#define HIF_H2DSM0R		0x38
-+#define HIF_D2HRM0R		0x40
-+#define HIF_WRPLR		0x50
-+#define HIF_WDMACR		0x58	/* BIT(24) | (port<<20) | ALIGN(len,4) */
-+
-+/* INIT command IDs (firmware download phase, port WTDR0) */
-+#define INIT_CMD_ID_DOWNLOAD	0x01
-+#define INIT_CMD_ID_WIFI_START	0x02
-+
-+/* Runtime Wi-Fi command IDs (TC4 -> PQ_ID=0x50, port WTDR1) */
-+#define WIFI_CMD_PQ_ID_TC4	0x50
-+#define CMD_ID_SCAN_REQ_V2	0x1e
-+#define CMD_ID_SCAN_CANCEL	0x1f
-+#define CMD_ID_GET_NIC_CAP	0x80
-+#define CMD_ID_GET_PERM_ADDR	0xc1
-+
-+/* HIF RX packet types (u2PacketType & 0x7) */
-+#define HIF_RX_PKT_TYPE_DATA	0
-+#define HIF_RX_PKT_TYPE_EVENT	1
-+#define HIF_RX_PKT_TYPE_TX_LOOP	2
-+#define HIF_RX_PKT_TYPE_MGMT	3
-+
-+struct mtkw_hdr {
-+	char magic[4];		/* "MTKW" */
-+	__le32 crc;
-+	__le32 num_sections;
-+	__le32 version;
-+} __packed;
-+
-+struct mtkw_section {
-+	__le32 file_off;
-+	__le32 reserved;
-+	__le32 length;
-+	__le32 dest_addr;
-+} __packed;
-+
-+struct cmd_scan_req_v2 {
-+	u8 seq_num;
-+	u8 network_type;	/* 0 = AIS/STA */
-+	u8 scan_type;		/* 0 = passive, 1 = active */
-+	u8 ssid_type;		/* 1 = wildcard, 2 = specified */
-+	u8 ssid_len;
-+	u8 reserved0;
-+	__le16 min_dwell;
-+	u8 ssid[32];
-+	__le16 dwell_time;
-+	u8 channel_type;	/* 1 = FULL, 2 = 2.4GHz, 4 = list */
-+	u8 channel_list_num;
-+	struct {
-+		u8 band;
-+		u8 ch;
-+	} channels[32];
-+	u8 reserved1[6];
-+	__le16 ie_len;
-+} __packed;
-+
-+static struct ieee80211_channel mt6739_2ghz_channels[] = {
-+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2412, .hw_value = 1, .max_power = 20 },
-+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2417, .hw_value = 2, .max_power = 20 },
-+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2422, .hw_value = 3, .max_power = 20 },
-+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2427, .hw_value = 4, .max_power = 20 },
-+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2432, .hw_value = 5, .max_power = 20 },
-+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2437, .hw_value = 6, .max_power = 20 },
-+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2442, .hw_value = 7, .max_power = 20 },
-+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2447, .hw_value = 8, .max_power = 20 },
-+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2452, .hw_value = 9, .max_power = 20 },
-+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2457, .hw_value = 10, .max_power = 20 },
-+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2462, .hw_value = 11, .max_power = 20 },
-+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2467, .hw_value = 12, .max_power = 20 },
-+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2472, .hw_value = 13, .max_power = 20 },
-+};
-+
-+static struct ieee80211_rate mt6739_2ghz_rates[] = {
-+	{ .bitrate = 10, .hw_value = 0 },
-+	{ .bitrate = 20, .hw_value = 1 },
-+	{ .bitrate = 55, .hw_value = 2 },
-+	{ .bitrate = 110, .hw_value = 3 },
-+	{ .bitrate = 60, .hw_value = 4 },
-+	{ .bitrate = 90, .hw_value = 5 },
-+	{ .bitrate = 120, .hw_value = 6 },
-+	{ .bitrate = 180, .hw_value = 7 },
-+	{ .bitrate = 240, .hw_value = 8 },
-+	{ .bitrate = 360, .hw_value = 9 },
-+	{ .bitrate = 480, .hw_value = 10 },
-+	{ .bitrate = 540, .hw_value = 11 },
-+};
-+
-+static struct ieee80211_supported_band mt6739_band_2ghz = {
-+	.band = NL80211_BAND_2GHZ,
-+	.channels = mt6739_2ghz_channels,
-+	.n_channels = ARRAY_SIZE(mt6739_2ghz_channels),
-+	.bitrates = mt6739_2ghz_rates,
-+	.n_bitrates = ARRAY_SIZE(mt6739_2ghz_rates),
-+};
-+
-+struct mt6739_wifi {
-+	struct device *dev;
-+	void __iomem *base;
-+	int irq;
-+	struct wiphy *wiphy;
-+	struct net_device *ndev;
-+	struct wireless_dev wdev;
-+	struct task_struct *rx_thread;
-+	struct mutex hif_lock;
-+	struct mutex cmd_lock;
-+	struct completion cmd_done;
-+	bool cmd_waiting;
-+	u8 cmd_wait_seq;
-+	u8 cmd_rx[512];
-+	int cmd_rx_len;
-+	struct cfg80211_scan_request *scan_req;
-+	struct delayed_work scan_timeout_work;
-+	u8 scan_seq;
-+	u32 mgmt_logged;
-+	u32 bss_found;
-+	bool fw_ready;
-+	u8 seq;
-+	u8 mac_addr[ETH_ALEN];
-+};
-+
-+static int wifi_drv_own(struct mt6739_wifi *w)
-+{
-+	int i;
-+
-+	writel(WHLPCR_INT_EN_CLR, w->base + HIF_WHLPCR);
-+	writel(WHLPCR_FW_OWN_REQ_CLR, w->base + HIF_WHLPCR);
-+	for (i = 0; i < 200; i++) {
-+		if (readl(w->base + HIF_WHLPCR) & WHLPCR_FW_OWN_REQ_SET)
-+			return 0;
-+		usleep_range(500, 1000);
-+	}
-+	dev_err(w->dev, "DRV_OWN timeout (WHLPCR=%#x WCIR=%#x)\n",
-+		readl(w->base + HIF_WHLPCR), readl(w->base + HIF_WCIR));
-+	return -ETIMEDOUT;
-+}
-+
-+static void wifi_pio_write(struct mt6739_wifi *w, u32 port,
-+			   const void *buf, u32 len)
-+{
-+	const u32 *p = buf;
-+	u32 aligned = ALIGN(len, 4);
-+	u32 port_id = (port == HIF_WTDR1) ? 1 : 0;
-+	u32 words = aligned / 4;
-+	u32 i;
-+
-+	mutex_lock(&w->hif_lock);
-+	writel(0x01000000u | (port_id << 20) | aligned, w->base + HIF_WDMACR);
-+	for (i = 0; i < words; i++)
-+		writel(p[i], w->base + port);
-+	mutex_unlock(&w->hif_lock);
-+}
-+
-+static int wifi_pio_read_port(struct mt6739_wifi *w, u32 port, u32 rlen,
-+			      void *buf, u32 max_len)
-+{
-+	u32 *p = buf;
-+	u32 aligned = ALIGN(rlen, 4);
-+	u32 port_id = (port == HIF_WRDR1) ? 3u : 2u;
-+	u32 words = aligned / 4;
-+	u32 i;
-+
-+	mutex_lock(&w->hif_lock);
-+	writel(0x01000000u | (port_id << 20) | aligned, w->base + HIF_WDMACR);
-+	for (i = 0; i < words; i++) {
-+		u32 v = readl(w->base + port);
-+
-+		if (i * 4 < max_len)
-+			p[i] = v;
-+	}
-+	mutex_unlock(&w->hif_lock);
-+	return rlen;
-+}
-+
-+static int wifi_pio_read_rx0_poll(struct mt6739_wifi *w, void *buf, u32 max_len,
-+				  int timeout_ms)
-+{
-+	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
-+	u32 rlen = 0;
-+
-+	while (time_before(jiffies, deadline)) {
-+		rlen = readl(w->base + HIF_WRPLR) & 0xffff;
-+		if (rlen)
-+			break;
-+		usleep_range(50, 150);
-+	}
-+	if (!rlen)
-+		return -ETIMEDOUT;
-+	return wifi_pio_read_port(w, HIF_WRDR0, rlen, buf, max_len);
-+}
-+
-+static int wifi_send_cmd(struct mt6739_wifi *w, u8 cid, u8 set_query,
-+			 const void *payload, u16 payload_len,
-+			 void *resp, int resp_max, int timeout_ms)
-+{
-+	u32 total = ALIGN(8 + payload_len, 4);
-+	u8 *pkt;
-+	u8 seq;
-+	int ret = 0;
-+
-+	pkt = kzalloc(total + 4, GFP_KERNEL);
-+	if (!pkt)
-+		return -ENOMEM;
-+
-+	mutex_lock(&w->cmd_lock);
-+	seq = ++w->seq;
-+	*(__le16 *)(pkt + 0) = cpu_to_le16(total);
-+	pkt[2] = 0x00;
-+	pkt[3] = WIFI_CMD_PQ_ID_TC4;
-+	pkt[4] = cid;
-+	pkt[5] = set_query;
-+	pkt[6] = seq;
-+	pkt[7] = 0x00;
-+	if (payload && payload_len)
-+		memcpy(pkt + 8, payload, payload_len);
-+
-+	if (resp && resp_max > 0) {
-+		reinit_completion(&w->cmd_done);
-+		w->cmd_wait_seq = seq;
-+		w->cmd_rx_len = 0;
-+		w->cmd_waiting = true;
-+	}
-+
-+	wifi_pio_write(w, HIF_WTDR1, pkt, total);
-+
-+	if (resp && resp_max > 0) {
-+		if (!wait_for_completion_timeout(&w->cmd_done,
-+						 msecs_to_jiffies(timeout_ms))) {
-+			w->cmd_waiting = false;
-+			ret = -ETIMEDOUT;
-+		} else {
-+			int copy = min(w->cmd_rx_len, resp_max);
-+
-+			memcpy(resp, w->cmd_rx, copy);
-+			ret = w->cmd_rx_len;
-+		}
-+	}
-+
-+	mutex_unlock(&w->cmd_lock);
-+	kfree(pkt);
-+	return ret;
-+}
-+
-+static void wifi_finish_scan(struct mt6739_wifi *w, bool aborted)
-+{
-+	struct cfg80211_scan_request *req;
-+	struct cfg80211_scan_info info = { .aborted = aborted };
-+
-+	cancel_delayed_work(&w->scan_timeout_work);
-+	req = xchg(&w->scan_req, NULL);
-+	if (req) {
-+		dev_info(w->dev, "Wi-Fi scan complete (aborted=%d, bss_found=%u)\n",
-+			 aborted, w->bss_found);
-+		cfg80211_scan_done(req, &info);
-+	}
-+}
-+
-+static void wifi_scan_timeout_fn(struct work_struct *work)
-+{
-+	struct mt6739_wifi *w = container_of(work, struct mt6739_wifi,
-+					     scan_timeout_work.work);
-+	wifi_finish_scan(w, false);
-+}
-+
-+static void wifi_handle_mgmt(struct mt6739_wifi *w, const u8 *pkt, int len)
-+{
-+	int off;
-+	const struct ieee80211_mgmt *mgmt = NULL;
-+	int mgmt_len = 0;
-+	u8 ch = 0;
-+	s32 signal = -6000;
-+	struct ieee80211_channel *chan;
-+	struct cfg80211_bss *bss;
-+
-+	if (len < 12 + 36)
-+		return;
-+	off = 12;
-+	mgmt = (const struct ieee80211_mgmt *)(pkt + off);
-+	mgmt_len = len - off;
-+	if ((le16_to_cpu(mgmt->frame_control) & 0x00ff) != 0x0080 &&
-+	    (le16_to_cpu(mgmt->frame_control) & 0x00ff) != 0x0050)
-+		return;
-+
-+	/* Parse IEs for DS Parameter Set (ch) and trim any trailing RX status/pad */
-+	{
-+		const u8 *ie = mgmt->u.beacon.variable;
-+		int hdr_sz = offsetof(struct ieee80211_mgmt, u.beacon.variable);
-+		int ie_len = mgmt_len - hdr_sz;
-+		int p = 0;
-+
-+		while (p + 2 <= ie_len) {
-+			u8 id = ie[p];
-+			u8 elen = ie[p + 1];
-+
-+			if (p + 2 + elen > ie_len)
-+				break;
-+			if (id == WLAN_EID_DS_PARAMS && elen >= 1)
-+				ch = ie[p + 2];
-+			p += 2 + elen;
-+		}
-+		mgmt_len = hdr_sz + p;
-+	}
-+	if ((ch < 1 || ch > 13) && pkt[10] >= 1 && pkt[10] <= 13)
-+		ch = pkt[10];
-+	if (ch < 1 || ch > 13)
-+		ch = 1;
-+
-+	/* Gen2 HIF_RX_HEADER_T byte 9 is RCPI: dBm = rcpi/2 - 110 */
-+	if (pkt[9] >= 20 && pkt[9] <= 220)
-+		signal = ((s32)pkt[9] / 2 - 110) * 100;
-+
-+	chan = ieee80211_get_channel(w->wiphy, ieee80211_channel_to_frequency(ch, NL80211_BAND_2GHZ));
-+	if (!chan)
-+		return;
-+
-+	bss = cfg80211_inform_bss_frame(w->wiphy, chan,
-+					(struct ieee80211_mgmt *)mgmt,
-+					mgmt_len, signal, GFP_KERNEL);
-+	if (bss) {
-+		w->bss_found++;
-+		cfg80211_put_bss(w->wiphy, bss);
-+	} else if (w->mgmt_logged < 8) {
-+		dev_warn(w->dev, "cfg80211_inform_bss_frame returned NULL (ch=%u len=%d)\n",
-+			 ch, mgmt_len);
-+	}
-+}
-+
-+static void wifi_handle_rx_pkt(struct mt6739_wifi *w, const u8 *pkt, int len)
-+{
-+	u16 pkt_len, pkt_type;
-+	u8 ptype;
-+
-+	if (len < 8)
-+		return;
-+	pkt_len = le16_to_cpup((const __le16 *)(pkt + 0));
-+	pkt_type = le16_to_cpup((const __le16 *)(pkt + 2));
-+	ptype = pkt_type & 0x7;
-+
-+	if (ptype == HIF_RX_PKT_TYPE_EVENT) {
-+		u8 eid = pkt[4];
-+		u8 seq = pkt[5];
-+
-+		if (w->cmd_waiting && seq == w->cmd_wait_seq) {
-+			int copy = min_t(int, len, sizeof(w->cmd_rx));
-+
-+			memcpy(w->cmd_rx, pkt, copy);
-+			w->cmd_rx_len = copy;
-+			w->cmd_waiting = false;
-+			complete(&w->cmd_done);
-+			return;
-+		}
-+		if (eid != 0x0e)
-+			dev_info(w->dev, "RX EVENT eid=%#x seq=%u len=%d: %*ph\n",
-+				 eid, seq, len, min(len, 24), pkt);
-+		/* EVENT_ID_SCAN_DONE is 0x15 on MT6739 Gen2 */
-+		if (eid == 0x15 || eid == 0x03 || eid == 0x04)
-+			wifi_finish_scan(w, false);
-+	} else if (ptype == HIF_RX_PKT_TYPE_MGMT) {
-+		wifi_handle_mgmt(w, pkt, min_t(int, len, pkt_len));
-+	} else {
-+		dev_dbg(w->dev, "RX ptype=%u len=%d pkt_len=%u\n",
-+			ptype, len, pkt_len);
-+	}
-+}
-+
-+static int wifi_rx_thread_fn(void *arg)
-+{
-+	struct mt6739_wifi *w = arg;
-+	u8 *buf;
-+
-+	buf = kmalloc(4096, GFP_KERNEL);
-+	if (!buf)
-+		return -ENOMEM;
-+
-+	while (!kthread_should_stop()) {
-+		u32 wrplr = readl(w->base + HIF_WRPLR);
-+		u32 len0 = wrplr & 0xffff;
-+		u32 len1 = (wrplr >> 16) & 0xffff;
-+
-+		if (len0 && len0 <= 4096) {
-+			int n = wifi_pio_read_port(w, HIF_WRDR0, len0, buf, 4096);
-+
-+			wifi_handle_rx_pkt(w, buf, n);
-+		}
-+		if (len1 && len1 <= 4096) {
-+			int n = wifi_pio_read_port(w, HIF_WRDR1, len1, buf, 4096);
-+
-+			wifi_handle_rx_pkt(w, buf, n);
-+		}
-+		if (!len0 && !len1)
-+			usleep_range(500, 1500);
-+	}
-+
-+	kfree(buf);
-+	return 0;
-+}
-+
-+static int wifi_download_section(struct mt6739_wifi *w, u32 dest,
-+				 const u8 *data, u32 len)
-+{
-+	const u32 max_chunk = 2048;
-+	u8 *pkt;
-+	u8 rx[64];
-+	u32 off = 0;
-+	int ret = 0;
-+
-+	pkt = kmalloc(24 + max_chunk + 8, GFP_KERNEL);
-+	if (!pkt)
-+		return -ENOMEM;
-+
-+	while (off < len) {
-+		u32 n = min(max_chunk, len - off);
-+		u32 total = ALIGN(24 + n, 4);
-+		u32 crc = ~crc32_le(~0U, data + off, n);
-+		int rlen;
-+
-+		memset(pkt, 0, 24);
-+		*(__le16 *)(pkt + 0) = cpu_to_le16(total);
-+		pkt[4] = INIT_CMD_ID_DOWNLOAD;
-+		pkt[5] = ++w->seq;
-+		*(__le32 *)(pkt + 8) = cpu_to_le32(dest + off);
-+		*(__le32 *)(pkt + 12) = cpu_to_le32(n);
-+		*(__le32 *)(pkt + 16) = cpu_to_le32(crc);
-+		*(__le32 *)(pkt + 20) = cpu_to_le32(0x80000001u); /* ACK required */
-+		memcpy(pkt + 24, data + off, n);
-+
-+		wifi_pio_write(w, HIF_WTDR0, pkt, total);
-+
-+		rlen = wifi_pio_read_rx0_poll(w, rx, sizeof(rx), 2000);
-+		if (rlen < 8 || rx[4] != 0) {
-+			dev_err(w->dev, "FW dl dest=%#x off=%#x failed: rlen=%d rx=%*ph\n",
-+				dest, off, rlen, max(0, min(rlen, 16)), rx);
-+			ret = -EIO;
-+			break;
-+		}
-+		off += n;
-+	}
-+
-+	kfree(pkt);
-+	return ret;
-+}
-+
-+static int wifi_load_firmware(struct mt6739_wifi *w)
-+{
-+	const char *path = "/ro_vendor/firmware/WIFI_RAM_CODE_6755";
-+	struct file *f;
-+	loff_t size, rpos = 0;
-+	u8 *buf;
-+	const struct mtkw_hdr *hdr;
-+	u32 nsec, i, start_addr = 0x0006a000;
-+	u8 start_pkt[24];
-+	int ret;
-+
-+	f = filp_open(path, O_RDONLY, 0);
-+	if (IS_ERR(f)) {
-+		dev_err(w->dev, "open %s failed: %ld\n", path, PTR_ERR(f));
-+		return PTR_ERR(f);
-+	}
-+	size = i_size_read(file_inode(f));
-+	if (size < sizeof(*hdr)) {
-+		filp_close(f, NULL);
-+		return -EINVAL;
-+	}
-+	buf = vmalloc(size);
-+	if (!buf) {
-+		filp_close(f, NULL);
-+		return -ENOMEM;
-+	}
-+	if (kernel_read(f, buf, size, &rpos) != size) {
-+		filp_close(f, NULL);
-+		vfree(buf);
-+		return -EIO;
-+	}
-+	filp_close(f, NULL);
-+
-+	hdr = (const struct mtkw_hdr *)buf;
-+	if (memcmp(hdr->magic, "MTKW", 4) != 0) {
-+		dev_err(w->dev, "bad FW magic: %4ph\n", hdr->magic);
-+		vfree(buf);
-+		return -EINVAL;
-+	}
-+	nsec = le32_to_cpu(hdr->num_sections);
-+	dev_info(w->dev, "loading %s: nsec=%u ver=%#x size=%lld\n",
-+		 path, nsec, le32_to_cpu(hdr->version), (long long)size);
-+
-+	for (i = 0; i < nsec; i++) {
-+		const struct mtkw_section *s =
-+			(const struct mtkw_section *)(buf + 16 + i * 16);
-+		u32 foff = le32_to_cpu(s->file_off);
-+		u32 slen = le32_to_cpu(s->length);
-+		u32 dest = le32_to_cpu(s->dest_addr);
-+
-+		if (i == 0)
-+			start_addr = dest;
-+		if ((u64)foff + slen > (u64)size) {
-+			vfree(buf);
-+			return -EINVAL;
-+		}
-+		ret = wifi_download_section(w, dest, buf + foff, slen);
-+		if (ret) {
-+			vfree(buf);
-+			return ret;
-+		}
-+	}
-+	vfree(buf);
-+
-+	(void)readl(w->base + HIF_WHISR);
-+	msleep(5);
-+
-+	/* Send INIT_CMD_ID_WIFI_START (override=1, addr=start_addr) */
-+	memset(start_pkt, 0, sizeof(start_pkt));
-+	*(__le16 *)(start_pkt + 0) = cpu_to_le16(16);
-+	start_pkt[4] = INIT_CMD_ID_WIFI_START;
-+	start_pkt[5] = ++w->seq;
-+	*(__le32 *)(start_pkt + 8) = cpu_to_le32(1);
-+	*(__le32 *)(start_pkt + 12) = cpu_to_le32(start_addr);
-+	wifi_pio_write(w, HIF_WTDR0, start_pkt, 16);
-+
-+	/* Poll WCIR BIT(21) (WLAN_READY) */
-+	for (i = 0; i < 300; i++) {
-+		u32 wcir = readl(w->base + HIF_WCIR);
-+
-+		if (wcir & WCIR_WLAN_READY) {
-+			dev_info(w->dev, "Wi-Fi FW READY after %ums! WCIR=%#x\n",
-+				 i * 10, wcir);
-+			return 0;
-+		}
-+		msleep(10);
-+	}
-+	dev_err(w->dev, "Wi-Fi WLAN_READY timeout (WCIR=%#x WHLPCR=%#x)\n",
-+		readl(w->base + HIF_WCIR), readl(w->base + HIF_WHLPCR));
-+	return -ETIMEDOUT;
-+}
-+
-+/* cfg80211 ops */
-+static int mt6739_wifi_scan(struct wiphy *wiphy,
-+			    struct cfg80211_scan_request *request)
-+{
-+	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
-+	struct cmd_scan_req_v2 req;
-+	int ret;
-+
-+	if (!w->fw_ready)
-+		return -ENETDOWN;
-+	if (w->scan_req)
-+		return -EBUSY;
-+
-+	w->scan_req = request;
-+	w->bss_found = 0;
-+
-+	memset(&req, 0, sizeof(req));
-+	req.seq_num = ++w->scan_seq;
-+	req.network_type = 0;	/* AIS / STA */
-+	req.scan_type = 1;	/* active scan */
-+	req.ssid_type = 1;	/* wildcard */
-+	req.min_dwell = cpu_to_le16(60);
-+	req.dwell_time = cpu_to_le16(120);
-+	req.channel_type = 4;	/* explicit 2.4GHz channel list 1..13 */
-+	req.channel_list_num = 13;
-+	{
-+		int ch;
-+
-+		for (ch = 0; ch < 13; ch++) {
-+			req.channels[ch].band = 1; /* BAND_2G4 */
-+			req.channels[ch].ch = ch + 1;
-+		}
-+	}
-+	if (request->n_ssids > 0 && request->ssids[0].ssid_len > 0) {
-+		req.ssid_type = 3; /* wildcard + specific */
-+		req.ssid_len = min_t(u8, request->ssids[0].ssid_len, 32);
-+		memcpy(req.ssid, request->ssids[0].ssid, req.ssid_len);
-+	}
-+
-+	dev_info(w->dev, "starting Wi-Fi scan (seq=%u)\n", req.seq_num);
-+	ret = wifi_send_cmd(w, CMD_ID_SCAN_REQ_V2, 1, &req, sizeof(req),
-+			    NULL, 0, 0);
-+	if (ret < 0) {
-+		w->scan_req = NULL;
-+		return ret;
-+	}
-+	schedule_delayed_work(&w->scan_timeout_work, msecs_to_jiffies(4000));
-+	return 0;
-+}
-+
-+static const struct cfg80211_ops mt6739_cfg80211_ops = {
-+	.scan = mt6739_wifi_scan,
-+};
-+
-+static int mt6739_net_open(struct net_device *ndev)
-+{
-+	netif_start_queue(ndev);
-+	return 0;
-+}
-+
-+static int mt6739_net_stop(struct net_device *ndev)
-+{
-+	netif_stop_queue(ndev);
-+	return 0;
-+}
-+
-+static netdev_tx_t mt6739_net_xmit(struct sk_buff *skb, struct net_device *ndev)
-+{
-+	dev_kfree_skb(skb);
-+	ndev->stats.tx_dropped++;
-+	return NETDEV_TX_OK;
-+}
-+
-+static const struct net_device_ops mt6739_netdev_ops = {
-+	.ndo_open = mt6739_net_open,
-+	.ndo_stop = mt6739_net_stop,
-+	.ndo_start_xmit = mt6739_net_xmit,
-+};
-+
-+static int wifi_register_cfg80211(struct mt6739_wifi *w)
-+{
-+	struct wiphy *wiphy;
-+	struct net_device *ndev;
-+	int ret;
-+
-+	if (w->wiphy)
-+		return 0;
-+
-+	wiphy = wiphy_new(&mt6739_cfg80211_ops, sizeof(struct mt6739_wifi *));
-+	if (!wiphy)
-+		return -ENOMEM;
-+	*(struct mt6739_wifi **)wiphy_priv(wiphy) = w;
-+	set_wiphy_dev(wiphy, w->dev);
-+	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
-+	wiphy->bands[NL80211_BAND_2GHZ] = &mt6739_band_2ghz;
-+	wiphy->max_scan_ssids = 1;
-+	wiphy->max_scan_ie_len = 256;
-+	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
-+	ether_addr_copy(wiphy->perm_addr, w->mac_addr);
-+
-+	ret = wiphy_register(wiphy);
-+	if (ret) {
-+		wiphy_free(wiphy);
-+		return ret;
-+	}
-+
-+	ndev = alloc_netdev(0, "wlan%d", NET_NAME_ENUM, ether_setup);
-+	if (!ndev) {
-+		wiphy_unregister(wiphy);
-+		wiphy_free(wiphy);
-+		return -ENOMEM;
-+	}
-+	ndev->netdev_ops = &mt6739_netdev_ops;
-+	SET_NETDEV_DEV(ndev, w->dev);
-+	eth_hw_addr_set(ndev, w->mac_addr);
-+
-+	w->wdev.wiphy = wiphy;
-+	w->wdev.iftype = NL80211_IFTYPE_STATION;
-+	w->wdev.netdev = ndev;
-+	ndev->ieee80211_ptr = &w->wdev;
-+
-+	ret = register_netdev(ndev);
-+	if (ret) {
-+		free_netdev(ndev);
-+		wiphy_unregister(wiphy);
-+		wiphy_free(wiphy);
-+		return ret;
-+	}
-+
-+	w->wiphy = wiphy;
-+	w->ndev = ndev;
-+	dev_info(w->dev, "registered cfg80211 interface %s (%pM)\n",
-+		 ndev->name, w->mac_addr);
-+	return 0;
-+}
-+
-+static int wifi_boot(struct mt6739_wifi *w)
-+{
-+	u32 wcir;
-+	u8 resp[64];
-+	int ret;
-+
-+	if (w->fw_ready)
-+		return 0;
-+
-+	ret = mt6739_consys_wifi_power(true);
-+	if (ret) {
-+		dev_err(w->dev, "consys wifi power on failed: %d\n", ret);
-+		return ret;
-+	}
-+	msleep(20);
-+
-+	ret = wifi_drv_own(w);
-+	if (ret)
-+		return ret;
-+
-+	wcir = readl(w->base + HIF_WCIR);
-+	dev_info(w->dev, "Wi-Fi HIF alive: WCIR=%#x WHLPCR=%#x\n",
-+		 wcir, readl(w->base + HIF_WHLPCR));
-+	if ((wcir & WCIR_CHIP_ID_MASK) != 0x0699)
-+		return -ENODEV;
-+
-+	/* Match wlan_drv_gen2.ko: WHIER = 0xffffff0f, nicSDIOInit WHCR &= 0xfffeff0f */
-+	writel(0xffffff0fu, w->base + HIF_WHIER);
-+	writel(readl(w->base + HIF_WHCR) & 0xfffeff0fu, w->base + HIF_WHCR);
-+	(void)readl(w->base + HIF_WHISR);
-+
-+	ret = wifi_load_firmware(w);
-+	if (ret)
-+		return ret;
-+
-+	/* Start RX thread before sending runtime commands */
-+	if (!w->rx_thread) {
-+		w->rx_thread = kthread_run(wifi_rx_thread_fn, w, "mt6739-wifi-rx");
-+		if (IS_ERR(w->rx_thread)) {
-+			ret = PTR_ERR(w->rx_thread);
-+			w->rx_thread = NULL;
-+			return ret;
-+		}
-+	}
-+	msleep(20);
-+
-+	/* Query NIC capability (CMD 0x80, 32B payload) */
-+	{
-+		u8 cap_req[32] = { 0 };
-+
-+		ret = wifi_send_cmd(w, CMD_ID_GET_NIC_CAP, 0,
-+				    cap_req, sizeof(cap_req),
-+				    resp, sizeof(resp), 2000);
-+		dev_info(w->dev, "GET_NIC_CAP ret=%d: %*ph\n",
-+			 ret, max(0, min(ret, 32)), resp);
-+	}
-+
-+	/* Query permanent MAC address (CMD 0xc1, 12B payload) */
-+	eth_random_addr(w->mac_addr);
-+	{
-+		u8 addr_req[12] = { 0 };
-+
-+		ret = wifi_send_cmd(w, CMD_ID_GET_PERM_ADDR, 0,
-+				    addr_req, sizeof(addr_req),
-+				    resp, sizeof(resp), 2000);
-+		dev_info(w->dev, "GET_PERM_ADDR ret=%d: %*ph\n",
-+			 ret, max(0, min(ret, 24)), resp);
-+		if (ret >= 14 && is_valid_ether_addr(resp + 8))
-+			ether_addr_copy(w->mac_addr, resp + 8);
-+	}
-+
-+	/* Set basic config / native MAC address (CMD 0xc1, set=1, 12B) */
-+	{
-+		u8 bcfg[12] = { 0 };
-+
-+		ether_addr_copy(bcfg, w->mac_addr);
-+		bcfg[10] = 0x04;
-+		wifi_send_cmd(w, CMD_ID_GET_PERM_ADDR, 1, bcfg, sizeof(bcfg),
-+			      NULL, 0, 0);
-+	}
-+
-+	w->fw_ready = true;
-+	return wifi_register_cfg80211(w);
-+}
-+
-+static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
-+			  const char *buf, size_t count)
-+{
-+	struct mt6739_wifi *w = dev_get_drvdata(dev);
-+	int ret = wifi_boot(w);
-+
-+	if (ret)
-+		dev_err(dev, "wifi_boot returned %d\n", ret);
-+	return count;
-+}
-+static DEVICE_ATTR_WO(boot);
-+
-+static struct attribute *mt6739_wifi_attrs[] = {
-+	&dev_attr_boot.attr,
-+	NULL,
-+};
-+ATTRIBUTE_GROUPS(mt6739_wifi);
-+
-+static int mt6739_wifi_probe(struct platform_device *pdev)
-+{
-+	struct mt6739_wifi *w;
-+	struct resource *res;
-+
-+	w = devm_kzalloc(&pdev->dev, sizeof(*w), GFP_KERNEL);
-+	if (!w)
-+		return -ENOMEM;
-+	w->dev = &pdev->dev;
-+	mutex_init(&w->hif_lock);
-+	mutex_init(&w->cmd_lock);
-+	init_completion(&w->cmd_done);
-+	INIT_DELAYED_WORK(&w->scan_timeout_work, wifi_scan_timeout_fn);
-+	platform_set_drvdata(pdev, w);
-+
-+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-+	w->base = devm_ioremap_resource(&pdev->dev, res);
-+	if (IS_ERR(w->base))
-+		return PTR_ERR(w->base);
-+
-+	w->irq = platform_get_irq_optional(pdev, 0);
-+	dev_info(&pdev->dev, "MT6739 Gen2 AHB Wi-Fi driver ready (irq=%d)\n",
-+		 w->irq);
-+	return 0;
-+}
-+
-+static const struct of_device_id mt6739_wifi_of_match[] = {
-+	{ .compatible = "mediatek,wifi" },
-+	{ .compatible = "mediatek,mt6739-wifi" },
-+	{ }
-+};
-+MODULE_DEVICE_TABLE(of, mt6739_wifi_of_match);
-+
-+static struct platform_driver mt6739_wifi_driver = {
-+	.probe = mt6739_wifi_probe,
-+	.driver = {
-+		.name = "mt6739-wifi",
-+		.of_match_table = mt6739_wifi_of_match,
-+		.dev_groups = mt6739_wifi_groups,
-+	},
-+};
-+module_platform_driver(mt6739_wifi_driver);
-+
-+MODULE_DESCRIPTION("MediaTek MT6739 Gen2 AHB Wi-Fi driver");
 +MODULE_LICENSE("GPL");
