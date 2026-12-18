@@ -25,6 +25,25 @@ sources:
       charger-status subset; the algorithm-derived SRAM voltage word and
       SOC register stay stale without profile programming and are not
       exposed (driver comment + evidence/battery-fg).
+  - kind: other
+    path: >-
+      stock qpnp-smbcharger.c / qpnp-fg.c (msm-3.18 public mirror,
+      kernel.lnx.3.18.r34-rel; the Archos OTA zImage build paths point at
+      the vendor tree, the mirror's register behaviour matches what is
+      verified on this board)
+    derived:
+      - 0002-power-supply-qcom-pmi8950-fg.patch
+    note: >-
+      Charge-control register map and semantics: SEC_ACCESS (peripheral
+      0xD0 = 0xA5) write protection for the CHGR control registers,
+      CMD_CHG active-low enable, FCC/float/termination register offsets,
+      the 32/8-entry current tables (PMI8950 uses the "8994" tables) and
+      the float-voltage encoding (incl. the 6-bit field limit -- the
+      stock "very high range" 0x4C base aliases away through
+      VFLOAT_MASK).  The FG restart/profile-programming sequence
+      (profile @0x4C0, integrity @0x53C, SOC_RESTART/SOC_BOOT_MOD,
+      FIRST_EST_DONE) is researched here for the upcoming profile-
+      programming step (evidence/charge-control).
 notes: >-
   The patches apply in numeric order to a pristine v7.3.6 checkout via
   linux/build-linux.sh (idempotent: git apply --check, then

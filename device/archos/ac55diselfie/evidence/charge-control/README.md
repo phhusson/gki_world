@@ -1,0 +1,66 @@
+# Charge control (PMI8950 SMBCHG) — third battery pass
+
+PLAYBOOK §7.5 continued: after the FG gauge pass (`../battery-fg/`), the
+`qcom-pmi8950-fg` driver gained the SMBCHG charge-control registers.
+Kernel patch 0002 (regenerated) now covers:
+
+| sysfs (on `battery`) | register | note |
+|---|---|---|
+| `charge_enabled` (rw) | BATIF 0x12:0x42 bit1 | active low; **not** write-protected |
+| `float_voltage_mv` (rw) | CHGR 0x10:0xF4 bits 5:0 | SEC_ACCESS-protected; 3600–4360 mV |
+| `fastchg_current_ma` (rw) | CHGR 0x10:0xF2 bits 4:0 | SEC_ACCESS-protected; 32-entry table |
+| `term_current_ma` (rw) | CHGR 0x10:0xF9 bits 2:0 | SEC_ACCESS-protected; 8-entry table |
+
+`status` gained FULL (CHGR RT_STS 0x10: TCC-reached / inhibit) and
+NOT_CHARGING (hold-off) states; the current/termination tables and the
+float-voltage encoding are ported from the stock `qpnp-smbcharger`
+driver (PMI8950 uses the "8994" tables).
+
+## Findings
+
+1. **SEC_ACCESS write protection.** FCC/VFLOAT/TCC writes were silently
+   reverted (readback showed the old values) until the peripheral's
+   SEC_ACCESS register (0x10:0xD0 = 0xA5) is written immediately before
+   them — exactly the stock `smbchg_sec_masked_write` pattern. CMD_CHG
+   (charge enable) is unprotected and worked without the unlock.
+
+2. **The float-voltage field is 6 bits.** The stock "very high range"
+   base of 0x4C is dead code: it aliases through the stock
+   `VFLOAT_MASK = SMB_MASK(5, 0)`. On hardware, writing bit 6 reads back
+   cleared (observed: wrote 0x4C for 4370 mV → read 0x0C = 3740 mV). The
+   driver therefore rejects encodings ≥ 0x40 instead of silently
+   corrupting them; the writable ceiling is 4360 mV (battery max is
+   4350 mV per the stock profile).
+
+3. **Bootloader policy: charging disabled.** Every boot starts with
+   `charge_enabled=0` (EN_BAT_CHG set), float 4350 mV, FCC 1000 mA,
+   iterm 250 mA, and the charger registers do **not** persist across AP
+   reboots. This also solves the earlier mystery of `status=Discharging,
+   charge type=0, current≈0` on a USB-connected, near-full battery: the
+   charger was simply disabled, not "charge-terminated".
+
+4. **Live charge current is not observable on a full battery.** With
+   charging enabled and float raised to 4360 mV (10 mV above the 4350 mV
+   spec, warned in dmesg), current stayed at ≈0: the battery rail reads
+   4.371 V, i.e. above any battery-safe float target, so the charger
+   correctly delivers nothing. The discharge direction (unplug → battery
+   powers the board) is untestable by design: losing the host trips the
+   watchdog. Register-level verification (write → readback) is therefore
+   the proof; `write-tests.txt` shows every knob exercised and restored.
+
+5. Bring-up note: the first build oopsed (`fg_charge_status` wrote a NULL
+   status pointer from the usb psy's ONLINE read — caught in the 2ndstage
+   pstore console, fixed the same session). The charger-state log line at
+   probe made the bootloader policy visible immediately.
+
+## State left on the device
+
+Bootloader defaults restored: `charge_enabled=0 float=4350
+fcc=1000 iterm=250`; board stable under the host-pet watchdog loop.
+
+## Next (charge control, part 2)
+
+FG profile programming via the MEM_IF window (stock `fg-profile-data`
+blob + the restart sequence: profile write @0x4C0, integrity bit @0x53C,
+SOC_RESTART/SOC_BOOT_MOD, FIRST_EST_DONE poll) — expected to revive the
+algorithm voltage/SOC → `voltage_now`/`capacity` in this driver.

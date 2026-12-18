@@ -1,9 +1,9 @@
 diff --git a/Documentation/devicetree/bindings/power/supply/qcom,pmi8950-fg.yaml b/Documentation/devicetree/bindings/power/supply/qcom,pmi8950-fg.yaml
 new file mode 100644
-index 000000000..6f3219950
+index 000000000..cf48bfc94
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/power/supply/qcom,pmi8950-fg.yaml
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,66 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +%YAML 1.2
 +---
@@ -20,13 +20,17 @@ index 000000000..6f3219950
 +  Exposes the hardware-ADC battery readings of the PMI8950 QPNP fuel gauge
 +  (current and temperature from the FG Gen2 SRAM, reached through the
 +  MEM_IF/IMA indirect window) plus the USB-online and charging state from
-+  the SMBCHG status registers, as power_supply devices.
++  the SMBCHG status registers, as power_supply devices.  Charge control
++  (charge enable, fast-charge current, float voltage, termination current)
++  is exposed as sysfs attributes on the battery device, with the register
++  map and current/termination tables ported from the stock smbcharger
++  driver.
 +
 +  The driver does not program the FG algorithm (no battery profile), so
 +  the algorithm-derived SRAM voltage word and the SOC register hold stale
 +  values and are deliberately not exposed; battery voltage comes from the
-+  PM8937 VADC IIO channels (qcom-spmi-vadc) instead.  Charge control is
-+  future work.
++  PM8937 VADC IIO channels (qcom-spmi-vadc) instead.  FG profile
++  programming is future work.
 +
 +properties:
 +  compatible:
@@ -104,10 +108,10 @@ index f3c0d1006..ad1e2623a 100644
  obj-$(CONFIG_CHARGER_BQ2415X)	+= bq2415x_charger.o
 diff --git a/drivers/power/supply/qcom-pmi8950-fg.c b/drivers/power/supply/qcom-pmi8950-fg.c
 new file mode 100644
-index 000000000..b2929865a
+index 000000000..49ddd059a
 --- /dev/null
 +++ b/drivers/power/supply/qcom-pmi8950-fg.c
-@@ -0,0 +1,455 @@
+@@ -0,0 +1,847 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal battery gauge and charger status for the PMI8950 PMIC
@@ -148,18 +152,26 @@ index 000000000..b2929865a
 +#include <linux/spmi.h>
 +
 +/*
-+ * NOTE: no voltage_now / capacity here on purpose.  The FG algorithm does
-+ * not run without a programmed battery profile (the stock kernel programs
-+ * one through this same MEM_IF window -- see the stock DTB's qcom,fg and
-+ * qcom,battery-data nodes), so the algorithm-derived SRAM voltage word and
-+ * the SOC register hold stale garbage on this board (observed: voltage word
-+ * 2a a8 0f fe -> 0.61 V against a 4.37 V rail; MONOTONIC_SOC = 247).  The
-+ * hardware-ADC readings (current, temperature) are live and kept.  Battery
-+ * voltage comes from the PM8937 VADC instead: the qcom-spmi-vadc IIO
-+ * "vph_pwr" channel reports the rail directly, which is also what the
-+ * 2ndstage U-Boot's `battery` getvar falls back to (its FG voltage read
-+ * fails the same sanity check).  Revisit voltage/SOC together with FG
-+ * profile programming in the charge-control work.
++ * Charge control lives here too: the SMBCHG control registers (charge
++ * enable, fast-charge current, float voltage, termination current) are
++ * exposed as sysfs attributes on the battery power_supply, and STATUS
++ * gains the FULL state (charge-termination / inhibit) from the CHGR real-
++ * time status register.  The register map, the current/termination tables
++ * and the float-voltage encoding are ported from the stock
++ * qpnp-smbcharger driver (PMI8950 uses the "8994" tables).
++ *
++ * NOTE: still no voltage_now / capacity.  The FG algorithm does not run
++ * with a valid estimate without a programmed battery profile (the stock
++ * kernel programs one through this same MEM_IF window -- see the stock
++ * DTB's qcom,fg and qcom,battery-data nodes), so the algorithm-derived
++ * SRAM voltage word and the SOC register hold stale garbage on this board
++ * (observed: voltage word 2a a8 0f fe -> 0.61 V against a 4.37 V rail;
++ * MONOTONIC_SOC = 247).  The hardware-ADC readings (current, temperature)
++ * are live and kept.  Battery voltage comes from the PM8937 VADC instead:
++ * the qcom-spmi-vadc IIO "vph_pwr" channel reports the rail directly,
++ * which is also what the 2ndstage U-Boot's `battery` getvar falls back to
++ * (its FG voltage read fails the same sanity check).  FG profile
++ * programming (which would revive voltage/SOC) is the next step.
 + */
 +
 +/* PMI8950 QPNP FG Gen2: MEM_IF @ 0x4400 on USID 2. */
@@ -189,11 +201,34 @@ index 000000000..b2929865a
 +/* 5.0 A / 32768 = 152.58789 uA/LSB. */
 +#define PMI8950_FG_VI_LSB_NANO		152588
 +
-+/* PMI8950 QPNP SMBCHG: CHGR @ 0x1000, USB_CHGPTH @ 0x1300 on USID 2. */
++/* PMI8950 QPNP SMBCHG: CHGR @ 0x1000, BATIF @ 0x1200, USB_CHGPTH @ 0x1300. */
 +#define PMI8950_CHGR_PID		0x10
 +#define PMI8950_CHGR_STS		0x0e
 +#define PMI8950_CHGR_TYPE_SHIFT		1
 +#define PMI8950_CHGR_TYPE_MASK		0x3
++#define PMI8950_CHGR_HOLD_OFF		BIT(3)
++#define PMI8950_CHGR_RT_STS		0x10
++#define PMI8950_CHGR_TCC_REACHED	BIT(7)	/* termination reached */
++#define PMI8950_CHGR_INHIBIT		BIT(1)	/* charge inhibited */
++#define PMI8950_CHGR_FCC_CFG		0xf2	/* fast-charge current */
++#define PMI8950_CHGR_FCC_MASK		0x1f	/* bits 4:0 */
++#define PMI8950_CHGR_VFLOAT_CFG		0xf4	/* float (CV) voltage */
++#define PMI8950_CHGR_VFLOAT_MASK	0x3f	/* bits 5:0 */
++#define PMI8950_CHGR_TCC_CFG		0xf9	/* termination current */
++#define PMI8950_CHGR_TCC_MASK		0x07	/* bits 2:0 */
++
++#define PMI8950_BATIF_PID		0x12
++#define PMI8950_BATIF_CMD_CHG		0x42
++#define PMI8950_BATIF_EN_BAT_CHG	BIT(1)	/* active low: 1 = disabled */
++
++/*
++ * SMBCHG control registers are write-protected: the peripheral's
++ * SEC_ACCESS register (offset 0xD0, value 0xA5) must be written immediately
++ * before a protected write (stock qpnp-smbcharger: smbchg_sec_masked_write).
++ * CMD_CHG and the status registers are not protected.
++ */
++#define PMI8950_SEC_ACCESS_OFFSET	0xd0
++#define PMI8950_SEC_ACCESS_VALUE	0xa5
 +
 +#define PMI8950_USB_PID			0x13
 +#define PMI8950_USB_RT_STS		0x10
@@ -201,6 +236,51 @@ index 000000000..b2929865a
 +#define PMI8950_USB_USBIN_SRC_DET	BIT(2)
 +
 +#define FG_ADDR(pid, reg)		(((pid) << 8) | (reg))
++
++/*
++ * Fast-charge current (FCC_CFG) and termination current (CFG_TCC) tables;
++ * PMI8950 shares the SMBCHG "8994" tables with the stock driver.
++ */
++static const int pmi8950_fcc_ma[] = {
++	300, 400, 450, 475, 500, 550, 600, 650, 700, 900,
++	950, 1000, 1100, 1200, 1400, 1450, 1500, 1600, 1800, 1850,
++	1880, 1910, 1930, 1950, 1970, 2000, 2050, 2100, 2300, 2400,
++	2500, 3000,
++};
++static const int pmi8950_iterm_ma[] = { 300, 50, 100, 150, 200, 250, 500, 600 };
++
++/*
++ * Float-voltage (VFLOAT_CFG) encoding, as in the stock driver:
++ *   reg 0x05-0x29: 3600 mV + 20 mV/LSB   (mid range, up to 4320 mV)
++ *   reg 0x2a-0x4b: 4340 mV + 10 mV/LSB  (high range)
++ * Only the low 6 bits are writable (stock VFLOAT_MASK = SMB_MASK(5, 0));
++ * the stock "very high range" base of 0x4c aliases away through that mask,
++ * so the usable ceiling is the high range.  On this hardware writing bit 6
++ * reads back cleared (observed: wrote 0x4c for 4370 mV, read 0x0c = 3740
++ * mV), so encodings >= 0x40 are rejected instead of silently corrupted.
++ */
++#define VFLOAT_MIN_MV	3600
++#define VFLOAT_MAX_MV	4360	/* highest sane encoding; battery max is 4350 */
++
++static int vfloat_reg_to_mv(u8 reg)
++{
++	if (reg < 0x05)
++		return -EINVAL;
++	if (reg <= 0x29)
++		return VFLOAT_MIN_MV + (reg - 0x05) * 20;
++	if (reg <= 0x4b)
++		return 4340 + (reg - 0x2a) * 10;
++	return -EINVAL;
++}
++
++static int vfloat_mv_to_reg(int mv)
++{
++	if (mv < VFLOAT_MIN_MV || mv > VFLOAT_MAX_MV)
++		return -EINVAL;
++	if (mv <= 4340)
++		return 0x05 + (mv - VFLOAT_MIN_MV) / 20;
++	return 0x2a + (mv - 4340) / 10;
++}
 +
 +struct pmi8950_fg {
 +	struct device *dev;
@@ -223,6 +303,22 @@ index 000000000..b2929865a
 +static int fg_write(struct pmi8950_fg *fg, u16 addr, u8 val)
 +{
 +	return regmap_write(fg->regmap, addr, val);
++}
++
++/*
++ * Write a write-protected SMBCHG register: unlock the peripheral's
++ * SEC_ACCESS first, then the target register.  Callers hold fg->lock, so
++ * the two writes are atomic against other register accesses (the stock
++ * driver needs a spinlock for the same reason).
++ */
++static int fg_sec_write(struct pmi8950_fg *fg, u8 pid, u8 reg, u8 val)
++{
++	int ret = fg_write(fg, FG_ADDR(pid, PMI8950_SEC_ACCESS_OFFSET),
++			   PMI8950_SEC_ACCESS_VALUE);
++
++	if (ret)
++		return ret;
++	return fg_write(fg, FG_ADDR(pid, reg), val);
 +}
 +
 +/*
@@ -407,14 +503,19 @@ index 000000000..b2929865a
 +	return 0;
 +}
 +
-+static int fg_charger_status(struct pmi8950_fg *fg, bool *online,
-+			     bool *charging)
++static int fg_charge_status(struct pmi8950_fg *fg, bool *online, int *status)
 +{
-+	u8 usb_sts, chgr_sts;
++	u8 usb_sts, chgr_sts, rt_sts;
++	bool is_online;
++	int st;
 +	int ret;
 +
 +	ret = fg_read(fg, FG_ADDR(PMI8950_USB_PID, PMI8950_USB_RT_STS),
 +		      &usb_sts);
++	if (ret)
++		return ret;
++	ret = fg_read(fg, FG_ADDR(PMI8950_CHGR_PID, PMI8950_CHGR_RT_STS),
++		      &rt_sts);
 +	if (ret)
 +		return ret;
 +	ret = fg_read(fg, FG_ADDR(PMI8950_CHGR_PID, PMI8950_CHGR_STS),
@@ -422,11 +523,26 @@ index 000000000..b2929865a
 +	if (ret)
 +		return ret;
 +
-+	*online = !!(usb_sts & PMI8950_USB_USBIN_SRC_DET) &&
-+		  !(usb_sts & PMI8950_USB_USBIN_UV);
-+	*charging = *online &&
-+		    (((chgr_sts >> PMI8950_CHGR_TYPE_SHIFT) &
-+		      PMI8950_CHGR_TYPE_MASK) != 0);
++	is_online = !!(usb_sts & PMI8950_USB_USBIN_SRC_DET) &&
++		    !(usb_sts & PMI8950_USB_USBIN_UV);
++	if (!is_online) {
++		st = POWER_SUPPLY_STATUS_DISCHARGING;
++	} else if (rt_sts & (PMI8950_CHGR_TCC_REACHED | PMI8950_CHGR_INHIBIT)) {
++		st = POWER_SUPPLY_STATUS_FULL;
++	} else if (chgr_sts & PMI8950_CHGR_HOLD_OFF) {
++		st = POWER_SUPPLY_STATUS_NOT_CHARGING;
++	} else {
++		st = ((chgr_sts >> PMI8950_CHGR_TYPE_SHIFT) &
++		      PMI8950_CHGR_TYPE_MASK) ?
++			POWER_SUPPLY_STATUS_CHARGING :
++			POWER_SUPPLY_STATUS_DISCHARGING;
++	}
++
++	/* Both outputs are optional: the usb psy only wants online. */
++	if (online)
++		*online = is_online;
++	if (status)
++		*status = st;
 +	return 0;
 +}
 +
@@ -435,7 +551,6 @@ index 000000000..b2929865a
 +				   union power_supply_propval *val)
 +{
 +	struct pmi8950_fg *fg = power_supply_get_drvdata(psy);
-+	bool online, charging;
 +	int ret;
 +
 +	mutex_lock(&fg->lock);
@@ -447,11 +562,7 @@ index 000000000..b2929865a
 +		ret = fg_temp_deci(fg, &val->intval);
 +		break;
 +	case POWER_SUPPLY_PROP_STATUS:
-+		ret = fg_charger_status(fg, &online, &charging);
-+		if (!ret)
-+			val->intval = charging ?
-+				POWER_SUPPLY_STATUS_CHARGING :
-+				POWER_SUPPLY_STATUS_DISCHARGING;
++		ret = fg_charge_status(fg, NULL, &val->intval);
 +		break;
 +	case POWER_SUPPLY_PROP_TECHNOLOGY:
 +		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
@@ -469,7 +580,7 @@ index 000000000..b2929865a
 +			       union power_supply_propval *val)
 +{
 +	struct pmi8950_fg *fg = power_supply_get_drvdata(psy);
-+	bool online, charging;
++	bool online;
 +	int ret;
 +
 +	mutex_lock(&fg->lock);
@@ -477,12 +588,254 @@ index 000000000..b2929865a
 +		mutex_unlock(&fg->lock);
 +		return -EINVAL;
 +	}
-+	ret = fg_charger_status(fg, &online, &charging);
++	ret = fg_charge_status(fg, &online, NULL);
 +	if (!ret)
 +		val->intval = online ? 1 : 0;
 +	mutex_unlock(&fg->lock);
 +	return ret;
 +}
++
++/*
++ * Charge-control attributes on the battery power_supply.  All writes are
++ * logged.  The float-voltage write is limited to the writable 6-bit
++ * encoding range (3600-4360 mV; this battery's ceiling is 4350 mV).
++ */
++static struct power_supply *fg_psy(struct device *dev)
++{
++	return container_of(dev, struct power_supply, dev);
++}
++
++static ssize_t charge_enabled_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct power_supply *psy = fg_psy(dev);
++	struct pmi8950_fg *fg = power_supply_get_drvdata(psy);
++	u8 cmd_chg;
++	int ret;
++
++	mutex_lock(&fg->lock);
++	ret = fg_read(fg, FG_ADDR(PMI8950_BATIF_PID, PMI8950_BATIF_CMD_CHG),
++		      &cmd_chg);
++	mutex_unlock(&fg->lock);
++	if (ret)
++		return ret;
++	/* The enable bit is active low. */
++	return sysfs_emit(buf, "%d\n", !(cmd_chg & PMI8950_BATIF_EN_BAT_CHG));
++}
++
++static ssize_t charge_enabled_store(struct device *dev,
++				    struct device_attribute *attr,
++				    const char *buf, size_t count)
++{
++	struct power_supply *psy = fg_psy(dev);
++	struct pmi8950_fg *fg = power_supply_get_drvdata(psy);
++	bool enable;
++	u8 cmd_chg;
++	int ret;
++
++	if (kstrtobool(buf, &enable))
++		return -EINVAL;
++
++	mutex_lock(&fg->lock);
++	ret = fg_read(fg, FG_ADDR(PMI8950_BATIF_PID, PMI8950_BATIF_CMD_CHG),
++		      &cmd_chg);
++	if (!ret) {
++		cmd_chg = enable ? (cmd_chg & ~PMI8950_BATIF_EN_BAT_CHG) :
++			(cmd_chg | PMI8950_BATIF_EN_BAT_CHG);
++		ret = fg_write(fg, FG_ADDR(PMI8950_BATIF_PID,
++					   PMI8950_BATIF_CMD_CHG), cmd_chg);
++	}
++	mutex_unlock(&fg->lock);
++
++	dev_info(fg->dev, "charge_enabled=%d (cmd_chg write ret=%d)\n",
++		 enable, ret);
++	return ret ? ret : count;
++}
++
++static ssize_t float_voltage_mv_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct power_supply *psy = fg_psy(dev);
++	struct pmi8950_fg *fg = power_supply_get_drvdata(psy);
++	u8 reg;
++	int mv, ret;
++
++	mutex_lock(&fg->lock);
++	ret = fg_read(fg, FG_ADDR(PMI8950_CHGR_PID, PMI8950_CHGR_VFLOAT_CFG),
++		      &reg);
++	mutex_unlock(&fg->lock);
++	if (ret)
++		return ret;
++
++	mv = vfloat_reg_to_mv(reg & PMI8950_CHGR_VFLOAT_MASK);
++	if (mv < 0)
++		return -ENODATA;
++	return sysfs_emit(buf, "%d\n", mv);
++}
++
++static ssize_t float_voltage_mv_store(struct device *dev,
++				      struct device_attribute *attr,
++				      const char *buf, size_t count)
++{
++	struct power_supply *psy = fg_psy(dev);
++	struct pmi8950_fg *fg = power_supply_get_drvdata(psy);
++	u8 reg;
++	int mv, enc, ret;
++
++	if (kstrtoint(buf, 10, &mv))
++		return -EINVAL;
++	if (mv > 4350)
++		dev_warn(fg->dev,
++			 "float voltage %d mV above the 4350 mV battery maximum\n",
++			 mv);
++
++	enc = vfloat_mv_to_reg(mv);
++	if (enc < 0)
++		return -EINVAL;
++
++	mutex_lock(&fg->lock);
++	ret = fg_read(fg, FG_ADDR(PMI8950_CHGR_PID, PMI8950_CHGR_VFLOAT_CFG),
++		      &reg);
++	if (!ret) {
++		u8 val = (reg & ~PMI8950_CHGR_VFLOAT_MASK) | enc;
++
++		ret = fg_sec_write(fg, PMI8950_CHGR_PID,
++				   PMI8950_CHGR_VFLOAT_CFG, val);
++	}
++	mutex_unlock(&fg->lock);
++
++	dev_info(fg->dev, "float_voltage_mv=%d (ret=%d)\n", mv, ret);
++	return ret ? ret : count;
++}
++
++static ssize_t fastchg_current_ma_show(struct device *dev,
++				       struct device_attribute *attr, char *buf)
++{
++	struct power_supply *psy = fg_psy(dev);
++	struct pmi8950_fg *fg = power_supply_get_drvdata(psy);
++	u8 reg;
++	int ret;
++
++	mutex_lock(&fg->lock);
++	ret = fg_read(fg, FG_ADDR(PMI8950_CHGR_PID, PMI8950_CHGR_FCC_CFG),
++		      &reg);
++	mutex_unlock(&fg->lock);
++	if (ret)
++		return ret;
++
++	reg &= PMI8950_CHGR_FCC_MASK;
++	if (reg >= ARRAY_SIZE(pmi8950_fcc_ma))
++		return -ENODATA;
++	return sysfs_emit(buf, "%d\n", pmi8950_fcc_ma[reg]);
++}
++
++static ssize_t fastchg_current_ma_store(struct device *dev,
++					struct device_attribute *attr,
++					const char *buf, size_t count)
++{
++	struct power_supply *psy = fg_psy(dev);
++	struct pmi8950_fg *fg = power_supply_get_drvdata(psy);
++	u8 reg;
++	int ma, i, ret;
++
++	if (kstrtoint(buf, 10, &ma))
++		return -EINVAL;
++	if (ma < pmi8950_fcc_ma[0] || ma > pmi8950_fcc_ma[ARRAY_SIZE(pmi8950_fcc_ma) - 1])
++		return -EINVAL;
++
++	/* Largest table entry not above the request (stock: find_smaller). */
++	i = 0;
++	for (int j = 1; j < ARRAY_SIZE(pmi8950_fcc_ma); j++) {
++		if (pmi8950_fcc_ma[j] <= ma)
++			i = j;
++	}
++
++	mutex_lock(&fg->lock);
++	ret = fg_read(fg, FG_ADDR(PMI8950_CHGR_PID, PMI8950_CHGR_FCC_CFG),
++		      &reg);
++	if (!ret) {
++		u8 val = (reg & ~PMI8950_CHGR_FCC_MASK) | i;
++
++		ret = fg_sec_write(fg, PMI8950_CHGR_PID, PMI8950_CHGR_FCC_CFG,
++				   val);
++	}
++	mutex_unlock(&fg->lock);
++
++	dev_info(fg->dev, "fastchg_current_ma=%d -> %d (ret=%d)\n",
++		 ma, pmi8950_fcc_ma[i], ret);
++	return ret ? ret : count;
++}
++
++static ssize_t term_current_ma_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct power_supply *psy = fg_psy(dev);
++	struct pmi8950_fg *fg = power_supply_get_drvdata(psy);
++	u8 reg;
++	int ret;
++
++	mutex_lock(&fg->lock);
++	ret = fg_read(fg, FG_ADDR(PMI8950_CHGR_PID, PMI8950_CHGR_TCC_CFG),
++		      &reg);
++	mutex_unlock(&fg->lock);
++	if (ret)
++		return ret;
++
++	reg &= PMI8950_CHGR_TCC_MASK;
++	if (reg >= ARRAY_SIZE(pmi8950_iterm_ma))
++		return -ENODATA;
++	return sysfs_emit(buf, "%d\n", pmi8950_iterm_ma[reg]);
++}
++
++static ssize_t term_current_ma_store(struct device *dev,
++				     struct device_attribute *attr,
++				     const char *buf, size_t count)
++{
++	struct power_supply *psy = fg_psy(dev);
++	struct pmi8950_fg *fg = power_supply_get_drvdata(psy);
++	u8 reg;
++	int ma, i, ret;
++
++	if (kstrtoint(buf, 10, &ma))
++		return -EINVAL;
++	if (ma < pmi8950_iterm_ma[1] || ma > pmi8950_iterm_ma[ARRAY_SIZE(pmi8950_iterm_ma) - 1])
++		return -EINVAL;
++
++	/* Closest table entry (the table is not monotonic: 300, 50, 100, ...). */
++	i = 0;
++	for (int j = 1; j < ARRAY_SIZE(pmi8950_iterm_ma); j++) {
++		if (abs(pmi8950_iterm_ma[j] - ma) < abs(pmi8950_iterm_ma[i] - ma))
++			i = j;
++	}
++
++	mutex_lock(&fg->lock);
++	ret = fg_read(fg, FG_ADDR(PMI8950_CHGR_PID, PMI8950_CHGR_TCC_CFG),
++		      &reg);
++	if (!ret) {
++		u8 val = (reg & ~PMI8950_CHGR_TCC_MASK) | i;
++
++		ret = fg_sec_write(fg, PMI8950_CHGR_PID, PMI8950_CHGR_TCC_CFG,
++				   val);
++	}
++	mutex_unlock(&fg->lock);
++
++	dev_info(fg->dev, "term_current_ma=%d -> %d (ret=%d)\n",
++		 ma, pmi8950_iterm_ma[i], ret);
++	return ret ? ret : count;
++}
++
++static DEVICE_ATTR_RW(charge_enabled);
++static DEVICE_ATTR_RW(float_voltage_mv);
++static DEVICE_ATTR_RW(fastchg_current_ma);
++static DEVICE_ATTR_RW(term_current_ma);
++
++static struct device_attribute *pmi8950_battery_attrs[] = {
++	&dev_attr_charge_enabled,
++	&dev_attr_float_voltage_mv,
++	&dev_attr_fastchg_current_ma,
++	&dev_attr_term_current_ma,
++	NULL,
++};
 +
 +static const enum power_supply_property pmi8950_battery_props[] = {
 +	POWER_SUPPLY_PROP_STATUS,
@@ -515,6 +868,8 @@ index 000000000..b2929865a
 +{
 +	struct pmi8950_fg *fg;
 +	struct power_supply_config cfg = {};
++	u8 cmd_chg, fcc, vfloat, tcc;
++	int i, ret;
 +
 +	fg = devm_kzalloc(&pdev->dev, sizeof(*fg), GFP_KERNEL);
 +	if (!fg)
@@ -541,8 +896,49 @@ index 000000000..b2929865a
 +	if (IS_ERR(fg->usb))
 +		return PTR_ERR(fg->usb);
 +
++	/*
++	 * Charge-control knobs.  Created last: if anything above fails the
++	 * devm-managed power_supply devices tear down with the driver.
++	 */
++	for (i = 0; pmi8950_battery_attrs[i]; i++) {
++		ret = device_create_file(&fg->battery->dev,
++					 pmi8950_battery_attrs[i]);
++		if (ret) {
++			dev_err(&pdev->dev,
++				"cannot create charge-control attr %d: %d\n",
++				i, ret);
++			while (--i >= 0)
++				device_remove_file(&fg->battery->dev,
++						   pmi8950_battery_attrs[i]);
++			return ret;
++		}
++	}
++
 +	platform_set_drvdata(pdev, fg);
 +	dev_info(&pdev->dev, "PMI8950 gauge + charger status registered\n");
++
++	/* Log the charge-control state the bootloader left behind. */
++	mutex_lock(&fg->lock);
++	if (!fg_read(fg, FG_ADDR(PMI8950_BATIF_PID, PMI8950_BATIF_CMD_CHG),
++		     &cmd_chg) &&
++	    !fg_read(fg, FG_ADDR(PMI8950_CHGR_PID, PMI8950_CHGR_FCC_CFG),
++		     &fcc) &&
++	    !fg_read(fg, FG_ADDR(PMI8950_CHGR_PID, PMI8950_CHGR_VFLOAT_CFG),
++		     &vfloat) &&
++	    !fg_read(fg, FG_ADDR(PMI8950_CHGR_PID, PMI8950_CHGR_TCC_CFG),
++		     &tcc)) {
++		int mv = vfloat_reg_to_mv(vfloat & PMI8950_CHGR_VFLOAT_MASK);
++
++		dev_info(&pdev->dev,
++			 "charger state: enabled=%d fcc=%dmA vfloat=%dmV iterm=%dmA\n",
++			 !(cmd_chg & PMI8950_BATIF_EN_BAT_CHG),
++			 (fcc & PMI8950_CHGR_FCC_MASK) < ARRAY_SIZE(pmi8950_fcc_ma) ?
++				pmi8950_fcc_ma[fcc & PMI8950_CHGR_FCC_MASK] : -1,
++				mv < 0 ? -1 : mv,
++				(tcc & PMI8950_CHGR_TCC_MASK) < ARRAY_SIZE(pmi8950_iterm_ma) ?
++				pmi8950_iterm_ma[tcc & PMI8950_CHGR_TCC_MASK] : -1);
++	}
++	mutex_unlock(&fg->lock);
 +	return 0;
 +}
 +
@@ -561,6 +957,6 @@ index 000000000..b2929865a
 +};
 +module_platform_driver(pmi8950_fg_driver);
 +
-+MODULE_DESCRIPTION("Qualcomm PMI8950 minimal battery gauge/charger status");
++MODULE_DESCRIPTION("Qualcomm PMI8950 minimal battery gauge, charger status and charge control");
 +MODULE_LICENSE("GPL v2");
 \ No newline at end of file

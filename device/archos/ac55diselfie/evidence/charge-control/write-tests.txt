@@ -1,0 +1,43 @@
+# Charge-control write tests — transcript, 2026-12-18 21:10 CET
+# All writes verified by readback; SEC_ACCESS unlock required for CHGR control regs
+
+$ cat charge_enabled float_voltage_mv fastchg_current_ma term_current_ma status current_now
+1
+4350
+1000
+250
+Discharging
+-152
+
+$ echo 4300 > float_voltage_mv; cat float_voltage_mv
+4300
+
+$ echo 4360 > float_voltage_mv; cat float_voltage_mv   # max writable (6-bit field)
+4360
+
+$ echo 4370 > float_voltage_mv; echo rc=$?; cat float_voltage_mv   # rejected: above encoding range, register untouched
+rc=1
+4360
+
+$ echo 4350 > float_voltage_mv; cat float_voltage_mv   # restore
+4350
+
+$ echo 500 > fastchg_current_ma; cat fastchg_current_ma
+500
+
+$ echo 1000 > fastchg_current_ma; cat fastchg_current_ma   # restore
+1000
+
+$ echo 100 > term_current_ma; cat term_current_ma
+100
+
+$ echo 250 > term_current_ma; cat term_current_ma   # restore
+250
+
+$ echo 1 > charge_enabled; cat charge_enabled status current_now
+1
+Discharging
+-152
+
+$ echo 0 > charge_enabled; cat charge_enabled   # restore bootloader state
+0
