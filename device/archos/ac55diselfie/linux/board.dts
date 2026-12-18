@@ -117,6 +117,40 @@
 	status = "okay";
 };
 
+/*
+ * Battery monitoring (voltage first): PM8937 VADC battery-rail channels.
+ * VBAT_SNS is the battery through a /3 divider -- the 2ndstage U-Boot
+ * (drivers/power/pmi8950_battery.c) reads exactly this channel with x3
+ * scaling and reports it as `battery-voltage`.  VSYS (VPH_PWR, direct)
+ * is the same rail without the divider and serves as an independent
+ * cross-check.  The PMI8950 VADC (pmi8950.dtsi) already describes the
+ * charger-input channels (usbin/dcin/vchg_sns) used to spot an online
+ * charger.
+ */
+&pm8937_vadc {
+	/*
+	 * VBAT_SNS is raw-only in the mainline driver table (the divider is
+	 * board-specific); kept for trend monitoring.  The x3 here documents
+	 * the /3 analog path, matching the 2ndstage U-Boot scaling.
+	 */
+	channel@6 {
+		reg = <VADC_VBAT_SNS>;
+		qcom,pre-scaling = <1 3>;
+		label = "vbat_sns";
+	};
+
+	/*
+	 * VSYS is the battery rail (VPH) through an internal /3 divider; the
+	 * driver table default prescale is {1,3} -- keep it explicit so the
+	 * channel reports the rail voltage (~4.4 V), not the divided value.
+	 */
+	channel@7 {
+		reg = <VADC_VSYS>;
+		qcom,pre-scaling = <1 3>;
+		label = "vph_pwr";
+	};
+};
+
 /* eMMC on SDCC1 (stock: VCC 2.9 V on L8, VCCQ 1.8 V on L5, HS400 1.8 V). */
 &sdhc_1 {
 	vmmc-supply = <&pm8937_l8>;
