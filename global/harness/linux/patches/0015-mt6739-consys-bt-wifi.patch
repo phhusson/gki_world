@@ -36,10 +36,10 @@ index 806172659..d302f565f 100644
 +obj-$(CONFIG_MTK_MT6739_WIFI) += mt6739-wifi.o
 diff --git a/drivers/net/wireless/mediatek/mt6739-wifi.c b/drivers/net/wireless/mediatek/mt6739-wifi.c
 new file mode 100644
-index 000000000..cf201a104
+index 000000000..15b4ad75c
 --- /dev/null
 +++ b/drivers/net/wireless/mediatek/mt6739-wifi.c
-@@ -0,0 +1,2130 @@
+@@ -0,0 +1,2231 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MediaTek MT6739 Gen2 AHB Wi-Fi driver (0x180f0000).
@@ -84,6 +84,11 @@ index 000000000..cf201a104
 +#include <net/cfg80211.h>
 +
 +extern int mt6739_consys_wifi_power(bool on);
++
++static bool force_5ghz;
++module_param(force_5ghz, bool, 0644);
++MODULE_PARM_DESC(force_5ghz,
++		 "Force 5 GHz band even when disabled in factory NVRAM (also enabled by /etc/gkiw/wifi-force-5ghz)");
 +
 +/* MT6739 Gen2 AHB HIF registers (0x180f0000) */
 +#define HIF_WCIR		0x00
@@ -360,6 +365,53 @@ index 000000000..cf201a104
 +	},
 +};
 +
++static struct ieee80211_channel mt6739_5ghz_channels[] = {
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5180, .hw_value = 36, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5200, .hw_value = 40, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5220, .hw_value = 44, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5240, .hw_value = 48, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5260, .hw_value = 52, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5280, .hw_value = 56, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5300, .hw_value = 60, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5320, .hw_value = 64, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5500, .hw_value = 100, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5520, .hw_value = 104, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5540, .hw_value = 108, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5560, .hw_value = 112, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5580, .hw_value = 116, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5600, .hw_value = 120, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5620, .hw_value = 124, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5640, .hw_value = 128, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5660, .hw_value = 132, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5680, .hw_value = 136, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5700, .hw_value = 140, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5745, .hw_value = 149, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5765, .hw_value = 153, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5785, .hw_value = 157, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5805, .hw_value = 161, .max_power = 20 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5825, .hw_value = 165, .max_power = 20 },
++};
++
++static struct ieee80211_supported_band mt6739_band_5ghz = {
++	.band = NL80211_BAND_5GHZ,
++	.channels = mt6739_5ghz_channels,
++	.n_channels = ARRAY_SIZE(mt6739_5ghz_channels),
++	.bitrates = mt6739_2ghz_rates + 4,
++	.n_bitrates = ARRAY_SIZE(mt6739_2ghz_rates) - 4,
++	.ht_cap = {
++		.ht_supported = true,
++		.cap = IEEE80211_HT_CAP_SGI_20 |
++		       (1 << IEEE80211_HT_CAP_RX_STBC_SHIFT),
++		.ampdu_factor = IEEE80211_HT_MAX_AMPDU_64K,
++		.ampdu_density = IEEE80211_HT_MPDU_DENSITY_4,
++		.mcs = {
++			.rx_mask = { 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
++			.rx_highest = cpu_to_le16(72),
++			.tx_params = IEEE80211_HT_MCS_TX_DEFINED,
++		},
++	},
++};
++
 +struct mt6739_wifi {
 +	struct device *dev;
 +	void __iomem *base;
@@ -432,6 +484,7 @@ index 000000000..cf201a104
 +	struct work_struct tx_work;
 +
 +	bool fw_ready;
++	bool enable_5ghz;
 +	atomic_t seq;
 +	u8 mac_addr[ETH_ALEN];
 +};
@@ -844,9 +897,9 @@ index 000000000..cf201a104
 +		}
 +		mgmt_len = hdr_sz + p;
 +	}
-+	if ((ch < 1 || ch > 13) && pkt[10] >= 1 && pkt[10] <= 13)
++	if (!ch && pkt[10] >= 1)
 +		ch = pkt[10];
-+	if (ch < 1 || ch > 13)
++	if (!ch)
 +		ch = 1;
 +
 +	/* Gen2 HIF_RX_HEADER_T byte 9 is RCPI: dBm = rcpi/2 - 110 */
@@ -854,7 +907,8 @@ index 000000000..cf201a104
 +		signal = ((s32)pkt[9] / 2 - 110) * 100;
 +
 +	chan = ieee80211_get_channel(w->wiphy,
-+				     ieee80211_channel_to_frequency(ch, NL80211_BAND_2GHZ));
++				     ieee80211_channel_to_frequency(ch,
++					ch > 14 ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ));
 +	if (!chan)
 +		return;
 +
@@ -1150,9 +1204,11 @@ index 000000000..cf201a104
 +	sta.assoc_id = cpu_to_le16(aid);
 +	sta.listen_interval = cpu_to_le16(10);
 +	sta.net_type_idx = 0;
-+	sta.desired_phy_type_set = w->ht_enabled ? 0x07 : 0x03;
-+	sta.desired_non_ht_rates = cpu_to_le16(0x0fff);
-+	sta.bss_basic_rates = cpu_to_le16(0x000f);
++	sta.desired_phy_type_set = w->ht_enabled ?
++		(w->channel > 14 ? 0x05 : 0x07) :
++		(w->channel > 14 ? 0x01 : 0x03);
++	sta.desired_non_ht_rates = cpu_to_le16(w->channel > 14 ? 0x0ff0 : 0x0fff);
++	sta.bss_basic_rates = cpu_to_le16(w->channel > 14 ? 0x0150 : 0x000f);
 +	sta.is_qos = w->wmm_enabled ? 1 : 0;
 +	sta.sta_state = state;
 +	if (w->ht_enabled && state == 3) {
@@ -1180,16 +1236,18 @@ index 000000000..cf201a104
 +	memcpy(bss.ssid, w->ssid, w->ssid_len);
 +	ether_addr_copy(bss.bssid, w->bssid);
 +	bss.is_qbss = w->wmm_enabled ? 1 : 0;
-+	bss.op_rate_set = cpu_to_le16(0x0fff);
-+	bss.basic_rate_set = cpu_to_le16(0x000f);
++	bss.op_rate_set = cpu_to_le16(w->channel > 14 ? 0x0ff0 : 0x0fff);
++	bss.basic_rate_set = cpu_to_le16(w->channel > 14 ? 0x0150 : 0x000f);
 +	bss.ap_sta_rec_idx = 0;
-+	bss.non_ht_basic_phy = 1;
++	bss.non_ht_basic_phy = w->channel > 14 ? 0 : 1;
 +	bss.auth_mode = encrypted ? 7 : 0;	/* 7=WPA2_PSK (8-1), 0=OPEN */
 +	bss.enc_status = encrypted ? 6 : 0;	/* 6=ENCRYPTION3_ENABLED (AES), 0=NONE */
-+	bss.phy_type_set = w->ht_enabled ? 0x07 : 0x03;
++	bss.phy_type_set = w->ht_enabled ?
++		(w->channel > 14 ? 0x05 : 0x07) :
++		(w->channel > 14 ? 0x01 : 0x03);
 +	ether_addr_copy(bss.own_mac, w->mac_addr);
 +	bss.active = active ? 1 : 0;
-+	bss.rf_band = 1;			/* BAND_2G4 */
++	bss.rf_band = w->channel > 14 ? 2 : 1;	/* 2=BAND_5G, 1=BAND_2G4 */
 +	bss.primary_ch = w->channel ? w->channel : 1;
 +	bss.bcn_interval = cpu_to_le16(w->bcn_interval ? w->bcn_interval : 100);
 +	bss.dtim_period = 1;
@@ -1208,7 +1266,7 @@ index 000000000..cf201a104
 +	req.action = acquire ? 0 : 1; /* 0=REQ, 1=ABORT */
 +	req.primary_ch = ch;
 +	req.rf_sco = 0;
-+	req.rf_band = 1; /* BAND_2G4 */
++	req.rf_band = ch > 14 ? 2 : 1; /* 2=BAND_5G, 1=BAND_2G4 */
 +	req.req_type = 0; /* JOIN */
 +	req.max_interval = cpu_to_le32(2000);
 +	ether_addr_copy(req.bssid, bssid);
@@ -1247,15 +1305,19 @@ index 000000000..cf201a104
 +	req.dwell_time = cpu_to_le16(120);
 +	req.channel_type = 4;	/* explicit channel list */
 +
-+	/* Honor requested 2.4 GHz channels (enables fast single-channel roaming scans) */
++	/* Honor requested 2.4 GHz & 5 GHz channels */
 +	for (i = 0; i < request->n_channels && nch < ARRAY_SIZE(req.channels); i++) {
 +		struct ieee80211_channel *c = request->channels[i];
 +
-+		if (c->band != NL80211_BAND_2GHZ || c->hw_value < 1 || c->hw_value > 13)
-+			continue;
-+		req.channels[nch].band = 1; /* BAND_2G4 */
-+		req.channels[nch].ch = c->hw_value;
-+		nch++;
++		if (c->band == NL80211_BAND_2GHZ && c->hw_value >= 1 && c->hw_value <= 13) {
++			req.channels[nch].band = 1; /* BAND_2G4 */
++			req.channels[nch].ch = c->hw_value;
++			nch++;
++		} else if (c->band == NL80211_BAND_5GHZ && c->hw_value >= 36) {
++			req.channels[nch].band = 2; /* BAND_5G */
++			req.channels[nch].ch = c->hw_value;
++			nch++;
++		}
 +	}
 +	if (!nch) {
 +		for (i = 0; i < 13; i++) {
@@ -1448,15 +1510,23 @@ index 000000000..cf201a104
 +	*p++ = w->ssid_len;
 +	memcpy(p, w->ssid, w->ssid_len);
 +	p += w->ssid_len;
-+	/* Supported Rates IE (1, 2, 5.5, 11, 6, 9, 12, 18 Mbps) */
-+	*p++ = WLAN_EID_SUPP_RATES;
-+	*p++ = 8;
-+	*p++ = 0x82; *p++ = 0x84; *p++ = 0x8b; *p++ = 0x96;
-+	*p++ = 0x0c; *p++ = 0x12; *p++ = 0x18; *p++ = 0x24;
-+	/* Extended Supported Rates IE (24, 36, 48, 54 Mbps) */
-+	*p++ = WLAN_EID_EXT_SUPP_RATES;
-+	*p++ = 4;
-+	*p++ = 0x30; *p++ = 0x48; *p++ = 0x60; *p++ = 0x6c;
++	if (ch > 14) {
++		/* 5 GHz OFDM Supported Rates IE (6*, 9, 12*, 18, 24*, 36, 48, 54 Mbps) */
++		*p++ = WLAN_EID_SUPP_RATES;
++		*p++ = 8;
++		*p++ = 0x8c; *p++ = 0x12; *p++ = 0x98; *p++ = 0x24;
++		*p++ = 0xb0; *p++ = 0x48; *p++ = 0x60; *p++ = 0x6c;
++	} else {
++		/* 2.4 GHz Supported Rates IE (1, 2, 5.5, 11, 6, 9, 12, 18 Mbps) */
++		*p++ = WLAN_EID_SUPP_RATES;
++		*p++ = 8;
++		*p++ = 0x82; *p++ = 0x84; *p++ = 0x8b; *p++ = 0x96;
++		*p++ = 0x0c; *p++ = 0x12; *p++ = 0x18; *p++ = 0x24;
++		/* Extended Supported Rates IE (24, 36, 48, 54 Mbps) */
++		*p++ = WLAN_EID_EXT_SUPP_RATES;
++		*p++ = 4;
++		*p++ = 0x30; *p++ = 0x48; *p++ = 0x60; *p++ = 0x6c;
++	}
 +	/* HT Capabilities IE (802.11n MCS 0-7, 20 MHz, SGI) if AP supports HT */
 +	if (ap_ht && (p - frame) + 2 + sizeof(struct ieee80211_ht_cap) <= sizeof(frame)) {
 +		struct ieee80211_ht_cap ht;
@@ -1712,7 +1782,7 @@ index 000000000..cf201a104
 +
 +	chan = ieee80211_get_channel(wiphy,
 +				     ieee80211_channel_to_frequency(w->channel,
-+								    NL80211_BAND_2GHZ));
++					w->channel > 14 ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ));
 +	if (!chan)
 +		return -ENODATA;
 +
@@ -1842,6 +1912,8 @@ index 000000000..cf201a104
 +	set_wiphy_dev(wiphy, w->dev);
 +	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
 +	wiphy->bands[NL80211_BAND_2GHZ] = &mt6739_band_2ghz;
++	if (w->enable_5ghz)
++		wiphy->bands[NL80211_BAND_5GHZ] = &mt6739_band_5ghz;
 +	wiphy->cipher_suites = mt6739_cipher_suites;
 +	wiphy->n_cipher_suites = ARRAY_SIZE(mt6739_cipher_suites);
 +	wiphy->max_scan_ssids = 1;
@@ -1968,6 +2040,21 @@ index 000000000..cf201a104
 +				 le16_to_cpup((const __le16 *)(resp + 10)));
 +	}
 +
++	/* Check whether 5 GHz override is requested via module param or overlay marker */
++	{
++		bool force = force_5ghz;
++
++		if (!force) {
++			struct file *mf = filp_open("/etc/gkiw/wifi-force-5ghz", O_RDONLY, 0);
++
++			if (!IS_ERR(mf)) {
++				force = true;
++				filp_close(mf, NULL);
++			}
++		}
++		w->enable_5ghz = force;
++	}
++
 +	/* Load factory WIFI NVRAM if mounted read-only at /ro_nvdata/APCFG/APRDEB/WIFI */
 +	{
 +		struct file *nf = filp_open("/ro_nvdata/APCFG/APRDEB/WIFI", O_RDONLY, 0);
@@ -1980,9 +2067,16 @@ index 000000000..cf201a104
 +				ssize_t nr = kernel_read(nf, nv, 1024, &npos);
 +
 +				if (nr > 0) {
++					if (nv[0xd0]) {
++						w->enable_5ghz = true;
++					} else if (w->enable_5ghz) {
++						memset(nv + 0x50, 0x20, 0x74);
++						nv[0xd0] = 1;
++					}
 +					wifi_send_cmd(w, CMD_ID_ACCESS_NVRAM, 1,
 +						      nv, 1024, NULL, 0, 0);
-+					dev_info(w->dev, "loaded WIFI NVRAM (%zd bytes)\n", nr);
++					dev_info(w->dev, "loaded WIFI NVRAM (%zd bytes, 5GHz=%s)\n",
++						 nr, w->enable_5ghz ? "on" : "off");
 +				}
 +				kfree(nv);
 +			}
@@ -2027,16 +2121,23 @@ index 000000000..cf201a104
 +			      &rx_filter, sizeof(rx_filter), NULL, 0, 0);
 +	}
 +
-+	/* Set regulatory domain (CMD 0x13, 56B): enable TX on 2.4GHz ch 1..13 */
++	/* Set regulatory domain (CMD 0x13, 56B): enable 2.4GHz (+ 5GHz if enabled) */
 +	{
 +		u8 dom[56] = { 0 };
 +
 +		dom[0] = 'U'; dom[1] = 'E';	/* EU */
-+		dom[4 + 0] = 0;			/* ucRegClass */
-+		dom[4 + 1] = 1;			/* BAND_2G4 */
-+		dom[4 + 2] = 1;			/* ucChannelSpan */
-+		dom[4 + 3] = 1;			/* ucFirstChannelNum */
-+		dom[4 + 4] = 13;		/* ucNumChannels */
++		/* Subband 0: 2.4GHz ch 1..13 */
++		dom[4 + 0] = 0; dom[4 + 1] = 1; dom[4 + 2] = 1; dom[4 + 3] = 1; dom[4 + 4] = 13;
++		if (w->enable_5ghz) {
++			/* Subband 1: 5GHz UNII-1 ch 36,40,44,48 */
++			dom[4 + 8] = 0; dom[4 + 9] = 2; dom[4 + 10] = 4; dom[4 + 11] = 36; dom[4 + 12] = 4;
++			/* Subband 2: 5GHz UNII-2 ch 52,56,60,64 */
++			dom[4 + 16] = 0; dom[4 + 17] = 2; dom[4 + 18] = 4; dom[4 + 19] = 52; dom[4 + 20] = 4;
++			/* Subband 3: 5GHz UNII-2e ch 100..140 */
++			dom[4 + 24] = 0; dom[4 + 25] = 2; dom[4 + 26] = 4; dom[4 + 27] = 100; dom[4 + 28] = 11;
++			/* Subband 4: 5GHz UNII-3 ch 149..165 */
++			dom[4 + 32] = 0; dom[4 + 33] = 2; dom[4 + 34] = 4; dom[4 + 35] = 149; dom[4 + 36] = 5;
++		}
 +		wifi_send_cmd(w, CMD_ID_SET_DOMAIN_INFO, 1, dom, sizeof(dom),
 +			      NULL, 0, 0);
 +	}
