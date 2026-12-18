@@ -38,10 +38,10 @@ index b7f1d2a57..e06ae123f 100644
  obj-$(CONFIG_QCOM_UBWC_CONFIG) += ubwc_config.o
 diff --git a/drivers/soc/qcom/msm7k-adsp.c b/drivers/soc/qcom/msm7k-adsp.c
 new file mode 100644
-index 000000000..45cc4ec73
+index 000000000..ec457dc66
 --- /dev/null
 +++ b/drivers/soc/qcom/msm7k-adsp.c
-@@ -0,0 +1,497 @@
+@@ -0,0 +1,507 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A QDSP5 ADSP RTOS driver.
@@ -280,8 +280,18 @@ index 000000000..45cc4ec73
 +	}
 +
 +	dst_off = ctrl & 0x00ffffffU;
-+	for (i = 0; i < count; i++)
-+		writew(cmd[i], adsp->base + dst_off + i * 2);
++	if (dst_off < 0x400000) {
++		for (i = 0; i < count; i++)
++			writew(cmd[i], adsp->base + dst_off + i * 2);
++	} else {
++		for (i = 0; i < count; i += 2) {
++			u32 w = cmd[i];
++
++			if (i + 1 < count)
++				w |= (u32)cmd[i + 1] << 16;
++			writel(w, adsp->base + dst_off + i * 2);
++		}
++	}
 +	wmb();
 +	writel((ctrl & 0x0f000000U) | q_off | 0x90000000U,
 +	       adsp->base + ADSP_WRITE_CTRL);
@@ -1105,10 +1115,10 @@ index 000000000..255fbc673
 +MODULE_LICENSE("GPL");
 diff --git a/include/linux/soc/qcom/msm7k-adsp.h b/include/linux/soc/qcom/msm7k-adsp.h
 new file mode 100644
-index 000000000..44edcbe6e
+index 000000000..1d92151af
 --- /dev/null
 +++ b/include/linux/soc/qcom/msm7k-adsp.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,63 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Qualcomm MSM7200A QDSP5 ADSP RTOS mailbox and module lifecycle interface.
@@ -1126,15 +1136,22 @@ index 000000000..44edcbe6e
 +struct msm7k_adsp;
 +
 +/* QDSP5 ADSP_RTOS module IDs (verified from adsprtossvccore.dll + CIF.dll) */
++#define QDSP_MOD_VIDEOTASK		4
 +#define QDSP_MOD_AUDRECTASK		30
 +#define QDSP_MOD_AUDPREPROCTASK		31
 +#define QDSP_MOD_VFETASK		39
 +#define QDSP_MOD_QCAMERATASK		45
 +
 +/* QDSP5 ADSP message task IDs (high byte of msg header word) */
++#define QDSP_TASK_VIDEO			4
 +#define QDSP_TASK_VFE			7
 +#define QDSP_TASK_AUDREC		16
 +#define QDSP_TASK_AUDPREPROC		17
++
++/* QDSP5 command queue offsets (video decoder / VIDEOTASK) */
++#define QDSP_Q_VIDEO_PP			0x61a
++#define QDSP_Q_VIDEO_CMD		0x61e
++#define QDSP_Q_VIDEO_SUBFRAME		0x622
 +
 +/* QDSP5 command queue offsets (camera / image 0) */
 +#define QDSP_Q_VFE_CMD			0x60e

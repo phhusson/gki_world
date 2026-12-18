@@ -1,0 +1,23 @@
+# HTC Touch Pro2 (Rhodium / MSM7200A) — Zoom Bar Live Evidence
+# Linux 6.18.65 armv6l, driver: drivers/input/touchscreen/qcom-msm7k-tssc.c
+
+## Hardware discovery (WinCE BioTouch.dll + live TSSC digitizer)
+- Rhodium has no separate capacitive touch IC for the zoom bar below the LCD.
+- WinCE BioTouch.dll + live TSSC ADC sampling confirmed the zoom bar is the
+  lower extension of the resistive TSSC digitizer (raw Y ~ 30..115, strictly
+  below the calibrated active LCD area min_y = 123).
+- Configured in DT via `qcom,zoom-bar-max-y = <115>;` on `&tssc`.
+
+## Input device registration
+- Name: "Qualcomm MSM7x00 TSSC Zoom Bar"
+- Events emitted:
+  - EV_KEY: BTN_TOUCH (touch contact on zoom bar)
+  - EV_ABS: ABS_X (0..1023 horizontal position along bar)
+  - EV_REL: REL_WHEEL (+1 / -1 per 32 raw ADC counts of horizontal slide)
+
+## Live verification (user swipe across zoom bar)
+- Touching and sliding across the bottom zoom bar below the LCD produced:
+  - Clean separation from the active touchscreen input device (zero spurious
+    screen touches in raw Y <= 115)
+  - BTN_TOUCH down/up, continuous ABS_X tracking, and proportional REL_WHEEL
+    scroll events on the dedicated "Qualcomm MSM7x00 TSSC Zoom Bar" evdev node.

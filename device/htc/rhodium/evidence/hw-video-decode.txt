@@ -1,0 +1,44 @@
+# HTC Touch Pro2 (Rhodium / MSM7200A) — QDSP5 Hardware Video Decoding Live Evidence
+# Linux 6.18.65 armv6l, driver: drivers/misc/qcom-msm7k-vdec.c (/dev/msm7k-vdec)
+
+## Hardware & protocol verification (from WinCE CIF.dll & adsprtossvccore.dll)
+- Engine: Qualcomm MSM7200A QDSP5 VIDEOTASK hardware MPEG-4 / H.263 decoder
+  - QDSP5 RTOS module: QDSP_MOD_VIDEOTASK = 4 (ADSP image 1)
+  - QDSP5 message task: QDSP_TASK_VIDEO = 4 (MSG 0=START_ACK, 2=SUBFRAME_DONE, 3=ERR, 4=FRAME_DONE)
+  - QDSP5 command queues: QDSP_Q_VIDEO_CMD = 0x61e (START/IDLE),
+    QDSP_Q_VIDEO_SUBFRAME = 0x622 (17-word subframe decode descriptor),
+    QDSP_Q_VIDEO_PP = 0x61a
+  - Modem clock: CLKRGM_VDC_CLK (0x58) enabled/disabled via CLKREGIM ONCRPC
+    (proc 6/7), verified from CIF.dll 0x1011820c.
+- DMA buffer layout (512 KiB coherent DMA, mmap()-able via /dev/msm7k-vdec):
+  - 0x00000 (128 KiB): 28-byte (14-word) frame header (0x2801 H.263 / 0x4d01 MPEG-4,
+    dimensions, curr_buf_id, ref0/ref1/out physical addresses, 0x7fff sentinel)
+    followed by 14-word-header macroblock packets + run/level DCT blocks
+  - 0x20000 / 0x40000 / 0x60000 (128 KiB each): NV21 YUV420 reference & output frames
+
+## Live boot dmesg
+[    3.374116] msm7k-adsp ac000000.adsp: QDSP5 ADSP RTOS ready (irq=25)
+[    3.423161] qcom-msm7k-vdec soc:video-decoder: MSM7200A QDSP5 VIDEOTASK decoder ready (dma=0x26c80000)
+
+## Live H.263 SMPTE color-bar hardware decode test (vdec_h263_test)
+- Input bitstream: 176x144 QCIF ITU-T H.263 I-frame encoded with ffmpeg
+  (`ffmpeg -f lavfi -i smptebars=size=176x144:rate=15 -vframes 1 -c:v h263 -qscale:v 4`)
+  (2,697 bytes; 99 macroblocks, 1,226 AC DCT coefficients, 21,569/21,576 bits consumed).
+- Execution log on device:
+  VDEC info: total=524288 slice=0(131072) ref0=131072 ref1=262144 out=393216 hdr=28
+  H.263 header: 176x144 tr=0 pic_type=0 pquant=4 mbs=99
+  Parsed H.263 cleanly: 99 MBs, 1226 AC coeffs, 5707 u16 packet words (consumed 21569/21576 bits)
+  Starting QDSP5 VIDEOTASK...
+  VIDEOTASK started!
+  DECODE rc=0 errno=0 status=0 last_msg=4 arg=0x0000
+    buf[ref1]: changed=37847/38016 Y[0..7]=b4 b4 b4 b4 b4 b4 b4 b4 UV[0..3]=80 80 80 80
+- QDSP5 hardware decode latency: ~25 ms (`0x622` submit at 74.186s -> `MSG 2` at 74.200s -> `MSG 4` FRAME_DONE at 74.211s).
+
+## Objective pixel verification vs ffmpeg software H.263 reference decode
+- Output pixel format: NV21 (Y plane 176x144 + interleaved VU plane 176x72)
+- Y  plane: PSNR = 66.44 dB, max absolute pixel diff = 1 LSB
+- U  plane: PSNR = 64.16 dB, max absolute pixel diff = 1 LSB
+- V  plane: PSNR = 65.86 dB, max absolute pixel diff = 1 LSB
+- Hardware-decoded NV21 frame converted to PNG and visually verified: crisp,
+  artifact-free SMPTE color bars matching the source stream to within IEEE-1180
+  IDCT rounding precision (+/- 1 LSB).

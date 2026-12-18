@@ -1,0 +1,39 @@
+# HTC Touch Pro2 (Rhodium / MSM7200A) — Minimal 2D/3D GPU (GRP) Live Evidence
+# Linux 6.18.65 armv6l, driver: drivers/misc/qcom-msm7k-grp.c (/dev/msm7k-grp)
+
+## Hardware & register verification (from WinCE ahi2dati.dll & libgles_cm.dll)
+- Core: Qualcomm MSM7200A GRP / ATI Imageon 0x51301002
+  - MMIO: 0xa0010000 (64 KiB)
+  - Internal IMEM: 0xa0020000 (256 KiB, GPU aperture 0x00020000..0x0005ffff)
+  - Clock: MSM7200A_GRP_CLK (&clkc 8, CLK_CTL 0x084 GLBL_CLK_ENA BIT(3))
+- AXI aperture routing:
+  - AXI0 (+0x188) targets SMI (unused on Rhodium; disabled, CFG_080 BIT(9) cleared)
+  - AXI1 (+0x1b0, +0x1b8 BIT(8), +0x1bc..+0x1cc) targets EBI1 main SDRAM
+  - 3 MiB 1 MiB-aligned DMA coherent region mapped at GPU 0x00100000..0x003fffff
+    (16 KiB PM4 ringbuffer + 16 KiB IB + 2.94 MiB mmap()-able user DMA buffer)
+- PM4 MicroEngine (CP_ME):
+  - Preserves already-loaded ME microcode across HaRET/U-Boot boot (avoids soft
+    reset / ucode-load halt in grp_hw_init_rb); also provides
+    MSM7K_GRP_IOC_LOAD_UCODE for cold-start ucode upload.
+
+## Live boot dmesg
+[    1.423511] qcom-msm7k-grp a0010000.gpu: GRP pre-init: chip=0x51301002 me_cntl=0x401f0071 rbbm=0x08000110 cfg80=0x00000410 imem_cfg=0x0000021f imem_ap=0x05ff0200
+[    1.424210] qcom-msm7k-grp a0010000.gpu: MSM7200A GRP 0x51301002 ready (dma=0x26e00000 rb=axi1 selftest=0 rptr=2 ts=1 me=0x401f0001 rbbm=0x08000110)
+
+## Live 2D + 3D hardware rendering verification (grp_3d_test -> /dev/msm7k-grp)
+GRP info: chip=0x51301002 user=0x00110000 size=0x2f0000 rbbm=0x08000110 rptr=30 wptr=30 ts=5
+Test 1: 2D hardware PAINT (DP_GUI_MASTER_CNTL=0x55e034df, IT_PAINT 0xc0011a00)
+  submit ok (39 dwords, ts=6)
+  bg(4,4)=0x0846 red(24,24)=0xf800 green(200,24)=0x07e0
+Test 2: 3D hardware Gouraud-shaded quad (VAP 0x0702=0x40051a01 + IMEM/AXI1 aux
+        buffers 0x0708..0x0719 + RB3D RGB565 0x06b3=0x21000004 + 0x067f=0x000000c1
+        + IT_3D_DRAW_IMMD 0xc0102a00, 4 vertices x (x, y, z, ARGB8888))
+  submit ok (122 dwords, ts=7)
+  3D changed=25578 bbox=(48..207, 64..223)
+  samples: tl(60,80)=0xe080 tr(196,80)=0xe760 bl(60,210)=0x109a br(196,210)=0x1760 mid(128,144)=0x7c00
+Final GRP info: rbbm=0x08000110 rptr=44 wptr=44 ts=7
+
+- Output 256x256 RGB565 framebuffer dumped from EBI1 DMA memory, converted to PNG,
+  and visually verified: dark navy 2D background, sharp red/green 2D rectangles,
+  and smooth Gouraud-interpolated Red/Yellow/Blue/Green 3D quad covering the exact
+  160x160 pixel bounding box (48..207, 64..223) with idle RBBM (0x08000110).

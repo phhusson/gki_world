@@ -1,0 +1,1010 @@
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index b9c11f673..6b3bef7e9 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -644,6 +644,20 @@ config MCHP_LAN966X_PCI
+ 	    - lan966x-miim (MDIO_MSCC_MIIM)
+ 	    - lan966x-switch (LAN966X_SWITCH)
+ 
++config QCOM_MSM7K_GRP
++	bool "Qualcomm MSM7200A 2D/3D Graphics Processor (GRP)"
++	depends on ARCH_QCOM || COMPILE_TEST
++	help
++	  Minimal kernel command-buffer driver (/dev/msm7k-grp) for the
++	  Qualcomm MSM7200A / ATI Imageon (0x5130) 2D/3D GPU core.
++
++config QCOM_MSM7K_VDEC
++	bool "Qualcomm MSM7200A QDSP5 Hardware Video Decoder (VIDEOTASK)"
++	depends on QCOM_MSM7K_ADSP
++	help
++	  Hardware MPEG-4 / H.263 video decoder driver (/dev/msm7k-vdec)
++	  using the Qualcomm MSM7200A QDSP5 VIDEOTASK module.
++
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+ source "drivers/misc/cb710/Kconfig"
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index b32a2597d..b329b8091 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -18,6 +18,8 @@ obj-$(CONFIG_TIFM_7XX1)       	+= tifm_7xx1.o
+ obj-$(CONFIG_PHANTOM)		+= phantom.o
+ obj-$(CONFIG_RPMB)		+= rpmb-core.o
+ obj-$(CONFIG_QCOM_COINCELL)	+= qcom-coincell.o
++obj-$(CONFIG_QCOM_MSM7K_GRP)	+= qcom-msm7k-grp.o
++obj-$(CONFIG_QCOM_MSM7K_VDEC)	+= qcom-msm7k-vdec.o
+ obj-$(CONFIG_QCOM_FASTRPC)	+= fastrpc.o
+ obj-$(CONFIG_SENSORS_BH1770)	+= bh1770glc.o
+ obj-$(CONFIG_SENSORS_APDS990X)	+= apds990x.o
+diff --git a/drivers/misc/qcom-msm7k-grp.c b/drivers/misc/qcom-msm7k-grp.c
+new file mode 100644
+index 000000000..0eb4165aa
+--- /dev/null
++++ b/drivers/misc/qcom-msm7k-grp.c
+@@ -0,0 +1,483 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A 2D/3D Graphics Processor (GRP / ATI Imageon 0x5130) driver.
++ *
++ * Register map, AXI aperture translation, and PM4 Command Processor ringbuffer
++ * initialization verified from HTC Touch Pro2 (Rhodium) WinCE ahi2dati.dll:
++ *   - 0xa0010000 (size 0x10000): GRP MMIO registers (+0x000 chip_id 0x51301002)
++ *   - 0xa0020000 (size 0x40000): 256 KiB internal IMEM (GPU 0x00020000..0x0005ffff)
++ *   - AXI Aperture 0 (+0x188 range, +0x194..+0x1a4 client translations)
++ *   - AXI Aperture 1 (+0x1b0 range, +0x1b8 BIT(8) enable)
++ *   - PM4 Ringbuffer (+0x210 RB_CNTL, +0x214 RB_BASE, +0x21c RB_RPTR,
++ *     +0x220 RB_WPTR, +0x230 CSQ_CNTL, +0x260 SCRATCH_REG0, +0x2f8 RB_RPTR_WR)
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/fs.h>
++#include <linux/io.h>
++#include <linux/ioctl.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/uaccess.h>
++
++#define GRP_REG_CHIP_ID			0x0000
++#define GRP_REG_CFG_080			0x0080
++#define GRP_REG_RBBM_SOFT_RESET		0x00f0
++#define GRP_REG_RBBM_STATUS		0x0140
++#define GRP_REG_RBBM_CNTL		0x0144
++#define GRP_REG_IMEM_CFG		0x0180
++#define GRP_REG_IMEM_APERTURE		0x0184
++#define GRP_REG_AXI0_APERTURE		0x0188
++#define GRP_REG_AXI0_XLAT_0		0x0194
++#define GRP_REG_AXI0_XLAT_1		0x0198
++#define GRP_REG_AXI0_XLAT_2		0x019c
++#define GRP_REG_AXI0_XLAT_3		0x01a0
++#define GRP_REG_AXI0_XLAT_4		0x01a4
++#define GRP_REG_AXI1_APERTURE		0x01b0
++#define GRP_REG_AXI1_CFG		0x01b8
++#define GRP_REG_AXI1_XLAT_0		0x01bc
++#define GRP_REG_AXI1_XLAT_1		0x01c0
++#define GRP_REG_AXI1_XLAT_2		0x01c4
++#define GRP_REG_AXI1_XLAT_3		0x01c8
++#define GRP_REG_AXI1_XLAT_4		0x01cc
++#define GRP_REG_CP_RB_CNTL		0x0210
++#define GRP_REG_CP_RB_BASE		0x0214
++#define GRP_REG_CP_RB_RPTR		0x021c
++#define GRP_REG_CP_RB_WPTR		0x0220
++#define GRP_REG_CP_CSQ_CNTL		0x0230
++#define GRP_REG_CP_ME_CNTL		0x0240
++#define GRP_REG_CP_ME_RAM_ADDR		0x0244
++#define GRP_REG_CP_ME_RAM_DATAH		0x024c
++#define GRP_REG_CP_ME_RAM_DATAL		0x0250
++#define GRP_REG_CP_RB_WPTR_ADDR		0x0258
++#define GRP_REG_CP_SCRATCH_REG0		0x0260
++#define GRP_REG_CP_RB_RPTR_WR		0x02f8
++#define GRP_REG_PM_OVERRIDE		0x10a8
++#define GRP_REG_ARB_CFG			0x13e8
++
++#define GRP_CP_ME_CNTL_RUN		0x401f0000U
++#define GRP_ME_UCODE_ENTRIES		256U
++
++#define GRP_RBBM_ACTIVE			BIT(31)
++
++/* GPU address layout inside 3 MiB 1 MiB-aligned AXI Aperture 0 */
++#define GRP_GPU_START			0x00100000U
++#define GRP_GPU_SIZE			0x00300000U
++#define GRP_RB_OFFSET			0x00000000U
++#define GRP_RB_SIZE			0x00004000U /* 16 KiB = 4096 dwords */
++#define GRP_RB_DWORDS			(GRP_RB_SIZE / 4U)
++#define GRP_IB_OFFSET			0x00004000U
++#define GRP_IB_MAX_DWORDS		4096U
++#define GRP_USER_OFFSET			0x00010000U
++#define GRP_USER_SIZE			(GRP_GPU_SIZE - GRP_USER_OFFSET)
++
++struct msm7k_grp_info {
++	u32 chip_id;
++	u32 gpu_user_base;
++	u32 gpu_user_size;
++	u32 rbbm_status;
++	u32 rb_rptr;
++	u32 rb_wptr;
++	u32 timestamp;
++	u32 reserved;
++};
++
++struct msm7k_grp_submit {
++	u64 cmds_ptr;
++	u32 num_dwords;
++	u32 flags;
++	u32 timestamp;
++	u32 timeout_ms;
++};
++
++struct msm7k_grp_ucode {
++	u64 data_ptr;
++	u32 num_entries; /* 256 x 64-bit (lo, hi) pairs */
++	u32 reserved;
++};
++
++#define MSM7K_GRP_IOC_INFO		_IOR('G', 1, struct msm7k_grp_info)
++#define MSM7K_GRP_IOC_SUBMIT		_IOWR('G', 2, struct msm7k_grp_submit)
++#define MSM7K_GRP_IOC_LOAD_UCODE	_IOW('G', 3, struct msm7k_grp_ucode)
++
++struct msm7k_grp {
++	struct device *dev;
++	void __iomem *regs;
++	void __iomem *imem;
++	struct clk *clk;
++	struct miscdevice miscdev;
++	struct mutex lock;
++
++	void *alloc_cpu;
++	dma_addr_t alloc_dma;
++	size_t alloc_size;
++
++	u8 *base_cpu;
++	dma_addr_t base_dma;
++	size_t aligned_off;
++
++	u32 *rb;
++	u32 *ib;
++	u32 rb_wptr;
++	u32 timestamp;
++	bool use_imem_rb;
++	u32 chip_id;
++};
++
++static inline void grp_rb_emit(struct msm7k_grp *g, u32 dword)
++{
++	if (g->use_imem_rb)
++		writel_relaxed(dword, g->imem + g->rb_wptr * 4U);
++	else
++		g->rb[g->rb_wptr] = dword;
++	g->rb_wptr = (g->rb_wptr + 1U) & (GRP_RB_DWORDS - 1U);
++}
++
++static int grp_wait_timestamp(struct msm7k_grp *g, u32 ts, unsigned int timeout_ms)
++{
++	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
++
++	while (time_before(jiffies, deadline)) {
++		u32 cur = readl(g->regs + GRP_REG_CP_SCRATCH_REG0);
++		u32 rbbm = readl(g->regs + GRP_REG_RBBM_STATUS);
++
++		if (cur == ts && !(rbbm & GRP_RBBM_ACTIVE))
++			return 0;
++		udelay(50);
++	}
++	return -ETIMEDOUT;
++}
++
++static void grp_hw_init_rb(struct msm7k_grp *g, u32 rb_gpu_base)
++{
++	writel(0, g->regs + GRP_REG_CP_CSQ_CNTL);
++
++	/* AsicInit sequence from ahi2dati.dll (0x1000d280, 0x10010508):
++	 * AXI0 (+0x188) is SMI; AXI1 (+0x1b0, +0x1b8 BIT(8), +0x1bc..+0x1cc)
++	 * is EBI1 main SDRAM. Clear BIT(9) of +0x080 when SMI is unused.
++	 */
++	writel(0x2440, g->regs + GRP_REG_RBBM_CNTL);
++	writel((readl(g->regs + GRP_REG_ARB_CFG) & ~0x303U) | 0x400U,
++	       g->regs + GRP_REG_ARB_CFG);
++	writel(0x1fff1fff, g->regs + GRP_REG_PM_OVERRIDE);
++	writel(readl(g->regs + GRP_REG_CFG_080) & ~0x3b0U,
++	       g->regs + GRP_REG_CFG_080);
++
++	/* Disable AXI Aperture 0 (SMI) so it cannot overlap AXI Aperture 1 (EBI1) */
++	writel(0, g->regs + GRP_REG_AXI0_APERTURE);
++
++	/* Program AXI Aperture 1 (EBI1): [GRP_GPU_START .. GRP_GPU_START + GRP_GPU_SIZE) */
++	{
++		u32 gpu_end = GRP_GPU_START + GRP_GPU_SIZE;
++		u32 ap1 = (((gpu_end - 1U) << 8) & 0xffff0000U) |
++			  ((GRP_GPU_START >> 8) & 0xffffU);
++		u32 r1 = (u32)g->base_dma - GRP_GPU_START;
++		u32 xlat = ((r1 & 0xfff000ffU) | (r1 >> 12)) >> 8;
++
++		writel(ap1, g->regs + GRP_REG_AXI1_APERTURE);
++		udelay(50);
++		writel(xlat, g->regs + GRP_REG_AXI1_XLAT_0);
++		writel(xlat, g->regs + GRP_REG_AXI1_XLAT_1);
++		writel(xlat, g->regs + GRP_REG_AXI1_XLAT_2);
++		writel(xlat, g->regs + GRP_REG_AXI1_XLAT_3);
++		writel(xlat, g->regs + GRP_REG_AXI1_XLAT_4);
++		writel(readl(g->regs + GRP_REG_AXI1_CFG) | 0x100U,
++		       g->regs + GRP_REG_AXI1_CFG);
++	}
++
++	g->rb_wptr = 0;
++	writel(0, g->regs + GRP_REG_CP_CSQ_CNTL);
++	writel(rb_gpu_base, g->regs + GRP_REG_CP_RB_BASE);
++	writel(0, g->regs + GRP_REG_CP_RB_WPTR);
++	writel(0, g->regs + GRP_REG_CP_RB_RPTR_WR);
++	writel(0x80000000, g->regs + GRP_REG_CP_CSQ_CNTL);
++	/* 16 KiB ringbuffer: log2(16384 / 8) = 11 (0xb), BIT(27) RB_NO_UPDATE */
++	writel(0x0800000b, g->regs + GRP_REG_CP_RB_CNTL);
++}
++
++static int grp_selftest_locked(struct msm7k_grp *g)
++{
++	writel(0, g->regs + GRP_REG_CP_SCRATCH_REG0);
++	grp_rb_emit(g, 0x00000098);
++	grp_rb_emit(g, ++g->timestamp);
++	wmb();
++	writel(g->rb_wptr, g->regs + GRP_REG_CP_RB_WPTR);
++	return grp_wait_timestamp(g, g->timestamp, 100);
++}
++
++static int grp_load_ucode_locked(struct msm7k_grp *g, const u32 *pairs,
++				 u32 num_entries)
++{
++	u32 i;
++
++	if (!num_entries || num_entries > GRP_ME_UCODE_ENTRIES)
++		return -EINVAL;
++
++	writel(0, g->regs + GRP_REG_CP_CSQ_CNTL);
++	writel(GRP_CP_ME_CNTL_RUN, g->regs + GRP_REG_CP_ME_CNTL);
++	writel(0, g->regs + GRP_REG_CP_ME_RAM_ADDR);
++	for (i = 0; i < num_entries; i++) {
++		writel(pairs[i * 2 + 1], g->regs + GRP_REG_CP_ME_RAM_DATAH);
++		writel(pairs[i * 2 + 0], g->regs + GRP_REG_CP_ME_RAM_DATAL);
++	}
++
++	g->use_imem_rb = false;
++	grp_hw_init_rb(g, GRP_GPU_START + GRP_RB_OFFSET);
++	return grp_selftest_locked(g);
++}
++
++static int grp_submit_ib_locked(struct msm7k_grp *g, const u32 *cmds,
++				u32 num_dwords, unsigned int timeout_ms)
++{
++	u32 ts;
++	int ret;
++
++	if (!num_dwords || num_dwords > GRP_IB_MAX_DWORDS)
++		return -EINVAL;
++
++	memcpy(g->ib, cmds, num_dwords * sizeof(u32));
++	wmb();
++
++	ts = ++g->timestamp;
++
++	/* Submit IB via PM4 Type-0 writes to CP_IB_BASE (0x8a) & CP_IB_BUFSZ (0x8b) */
++	grp_rb_emit(g, 0x0001008a);
++	grp_rb_emit(g, GRP_GPU_START + GRP_IB_OFFSET);
++	grp_rb_emit(g, num_dwords);
++	/* WAIT_UNTIL (0x0500) = WAIT_3D_IDLE (0x100) */
++	grp_rb_emit(g, 0x00000500);
++	grp_rb_emit(g, 0x00000100);
++	/* CP_SCRATCH_REG0 (0x0098) = timestamp */
++	grp_rb_emit(g, 0x00000098);
++	grp_rb_emit(g, ts);
++
++	wmb();
++	writel(g->rb_wptr, g->regs + GRP_REG_CP_RB_WPTR);
++
++	ret = grp_wait_timestamp(g, ts, timeout_ms ? timeout_ms : 1000);
++	rmb();
++	return ret;
++}
++
++static long grp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct msm7k_grp *g = container_of(file->private_data,
++					   struct msm7k_grp, miscdev);
++
++	switch (cmd) {
++	case MSM7K_GRP_IOC_INFO: {
++		struct msm7k_grp_info info = {
++			.chip_id = g->chip_id,
++			.gpu_user_base = GRP_GPU_START + GRP_USER_OFFSET,
++			.gpu_user_size = GRP_USER_SIZE,
++			.rbbm_status = readl(g->regs + GRP_REG_RBBM_STATUS),
++			.rb_rptr = readl(g->regs + GRP_REG_CP_RB_RPTR),
++			.rb_wptr = readl(g->regs + GRP_REG_CP_RB_WPTR),
++			.timestamp = readl(g->regs + GRP_REG_CP_SCRATCH_REG0),
++		};
++
++		if (copy_to_user((void __user *)arg, &info, sizeof(info)))
++			return -EFAULT;
++		return 0;
++	}
++	case MSM7K_GRP_IOC_SUBMIT: {
++		struct msm7k_grp_submit sub;
++		u32 *kbuf;
++		int ret;
++
++		if (copy_from_user(&sub, (void __user *)arg, sizeof(sub)))
++			return -EFAULT;
++		if (!sub.num_dwords || sub.num_dwords > GRP_IB_MAX_DWORDS)
++			return -EINVAL;
++
++		kbuf = memdup_user((const void __user *)(uintptr_t)sub.cmds_ptr,
++				   sub.num_dwords * sizeof(u32));
++		if (IS_ERR(kbuf))
++			return PTR_ERR(kbuf);
++
++		mutex_lock(&g->lock);
++		ret = grp_submit_ib_locked(g, kbuf, sub.num_dwords,
++					   sub.timeout_ms);
++		sub.timestamp = g->timestamp;
++		mutex_unlock(&g->lock);
++
++		kfree(kbuf);
++		if (ret)
++			return ret;
++
++		if (copy_to_user((void __user *)arg, &sub, sizeof(sub)))
++			return -EFAULT;
++		return 0;
++	}
++	case MSM7K_GRP_IOC_LOAD_UCODE: {
++		struct msm7k_grp_ucode uc;
++		u32 *pairs;
++		int ret;
++
++		if (copy_from_user(&uc, (void __user *)arg, sizeof(uc)))
++			return -EFAULT;
++		if (!uc.num_entries || uc.num_entries > GRP_ME_UCODE_ENTRIES)
++			return -EINVAL;
++
++		pairs = memdup_user((const void __user *)(uintptr_t)uc.data_ptr,
++				    uc.num_entries * 2U * sizeof(u32));
++		if (IS_ERR(pairs))
++			return PTR_ERR(pairs);
++
++		mutex_lock(&g->lock);
++		ret = grp_load_ucode_locked(g, pairs, uc.num_entries);
++		mutex_unlock(&g->lock);
++
++		kfree(pairs);
++		return ret;
++	}
++	default:
++		return -ENOTTY;
++	}
++}
++
++static int grp_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	struct msm7k_grp *g = container_of(file->private_data,
++					   struct msm7k_grp, miscdev);
++	unsigned long size = vma->vm_end - vma->vm_start;
++	unsigned long pfn;
++
++	if (size > GRP_USER_SIZE || vma->vm_pgoff != 0)
++		return -EINVAL;
++
++	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
++	pfn = __phys_to_pfn(g->base_dma + GRP_USER_OFFSET);
++	return remap_pfn_range(vma, vma->vm_start, pfn, size,
++			       vma->vm_page_prot);
++}
++
++static const struct file_operations grp_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = grp_ioctl,
++	.mmap = grp_mmap,
++};
++
++static int msm7k_grp_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct msm7k_grp *g;
++	int ret;
++
++	g = devm_kzalloc(dev, sizeof(*g), GFP_KERNEL);
++	if (!g)
++		return -ENOMEM;
++
++	g->dev = dev;
++	mutex_init(&g->lock);
++	platform_set_drvdata(pdev, g);
++
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	g->regs = devm_platform_ioremap_resource_byname(pdev, "regs");
++	if (IS_ERR(g->regs))
++		return PTR_ERR(g->regs);
++
++	g->imem = devm_platform_ioremap_resource_byname(pdev, "imem");
++	if (IS_ERR(g->imem))
++		g->imem = NULL;
++
++	g->clk = devm_clk_get_optional_enabled(dev, NULL);
++	if (IS_ERR(g->clk))
++		return PTR_ERR(g->clk);
++
++	g->chip_id = readl(g->regs + GRP_REG_CHIP_ID);
++	if ((g->chip_id >> 16) != 0x5130)
++		dev_warn(dev, "Unexpected GRP chip_id 0x%08x\n", g->chip_id);
++
++	/* Allocate 4 MiB CMA so we have a 1 MiB-aligned 3 MiB GPU aperture */
++	g->alloc_size = GRP_GPU_SIZE + SZ_1M;
++	g->alloc_cpu = dma_alloc_coherent(dev, g->alloc_size, &g->alloc_dma,
++					  GFP_KERNEL);
++	if (!g->alloc_cpu)
++		return -ENOMEM;
++
++	memset(g->alloc_cpu, 0, g->alloc_size);
++	g->base_dma = ALIGN(g->alloc_dma, SZ_1M);
++	g->aligned_off = g->base_dma - g->alloc_dma;
++	g->base_cpu = (u8 *)g->alloc_cpu + g->aligned_off;
++	g->rb = (u32 *)(g->base_cpu + GRP_RB_OFFSET);
++	g->ib = (u32 *)(g->base_cpu + GRP_IB_OFFSET);
++
++	dev_info(dev, "GRP pre-init: chip=0x%08x me_cntl=0x%08x rbbm=0x%08x cfg80=0x%08x imem_cfg=0x%08x imem_ap=0x%08x\n",
++		 g->chip_id, readl(g->regs + GRP_REG_CP_ME_CNTL),
++		 readl(g->regs + GRP_REG_RBBM_STATUS),
++		 readl(g->regs + GRP_REG_CFG_080),
++		 readl(g->regs + GRP_REG_IMEM_CFG),
++		 readl(g->regs + GRP_REG_IMEM_APERTURE));
++
++	/* Initialize ringbuffer in AXI1 (EBI1) and verify with a 1-dword timestamp self-test */
++	g->use_imem_rb = false;
++	grp_hw_init_rb(g, GRP_GPU_START + GRP_RB_OFFSET);
++	ret = grp_selftest_locked(g);
++	if (ret && g->imem) {
++		dev_info(dev, "AXI1 RB timed out (rptr=%u ts=%u me=0x%08x rbbm=0x%08x ap1=0x%08x xlat=0x%08x); trying IMEM RB\n",
++			 readl(g->regs + GRP_REG_CP_RB_RPTR),
++			 readl(g->regs + GRP_REG_CP_SCRATCH_REG0),
++			 readl(g->regs + GRP_REG_CP_ME_CNTL),
++			 readl(g->regs + GRP_REG_RBBM_STATUS),
++			 readl(g->regs + GRP_REG_AXI1_APERTURE),
++			 readl(g->regs + GRP_REG_AXI1_XLAT_0));
++		g->use_imem_rb = true;
++		grp_hw_init_rb(g, 0x00020000U);
++		ret = grp_selftest_locked(g);
++	}
++
++	dev_info(dev, "MSM7200A GRP 0x%08x ready (dma=0x%08x rb=%s selftest=%d rptr=%u ts=%u me=0x%08x rbbm=0x%08x)\n",
++		 g->chip_id, (u32)g->base_dma, g->use_imem_rb ? "imem" : "axi1",
++		 ret, readl(g->regs + GRP_REG_CP_RB_RPTR),
++		 readl(g->regs + GRP_REG_CP_SCRATCH_REG0),
++		 readl(g->regs + GRP_REG_CP_ME_CNTL),
++		 readl(g->regs + GRP_REG_RBBM_STATUS));
++
++	g->miscdev.minor = MISC_DYNAMIC_MINOR;
++	g->miscdev.name = "msm7k-grp";
++	g->miscdev.fops = &grp_fops;
++	ret = misc_register(&g->miscdev);
++	if (ret) {
++		dma_free_coherent(dev, g->alloc_size, g->alloc_cpu, g->alloc_dma);
++		return ret;
++	}
++
++	return 0;
++}
++
++static void msm7k_grp_remove(struct platform_device *pdev)
++{
++	struct msm7k_grp *g = platform_get_drvdata(pdev);
++
++	misc_deregister(&g->miscdev);
++	writel(0, g->regs + GRP_REG_CP_CSQ_CNTL);
++	dma_free_coherent(g->dev, g->alloc_size, g->alloc_cpu, g->alloc_dma);
++}
++
++static const struct of_device_id msm7k_grp_of_match[] = {
++	{ .compatible = "qcom,msm7200a-grp" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, msm7k_grp_of_match);
++
++static struct platform_driver msm7k_grp_driver = {
++	.probe = msm7k_grp_probe,
++	.remove = msm7k_grp_remove,
++	.driver = {
++		.name = "qcom-msm7k-grp",
++		.of_match_table = msm7k_grp_of_match,
++	},
++};
++module_platform_driver(msm7k_grp_driver);
++
++MODULE_DESCRIPTION("Qualcomm MSM7200A 2D/3D Graphics Processor (GRP) driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/misc/qcom-msm7k-vdec.c b/drivers/misc/qcom-msm7k-vdec.c
+new file mode 100644
+index 000000000..93d94adb3
+--- /dev/null
++++ b/drivers/misc/qcom-msm7k-vdec.c
+@@ -0,0 +1,477 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A QDSP5 Hardware Video Decoder (VIDEOTASK) driver.
++ *
++ * Exposes /dev/msm7k-vdec for hardware MPEG-4 / H.263 macroblock
++ * dequantization, 8x8 IDCT, motion compensation, and YUV420 reconstruction
++ * on the QDSP5 ADSP (VIDEOTASK).
++ *
++ * QDSP5 module/task/queue IDs, 28-byte frame header, and 17-word subframe
++ * command format verified from HTC Touch Pro2 (Rhodium) WinCE CIF.dll
++ * (qvp_qdspdrv.c, qvp_mp4qdspdrv.c) and adsprtossvccore.dll.
++ */
++
++#include <linux/completion.h>
++#include <linux/dma-mapping.h>
++#include <linux/fs.h>
++#include <linux/ioctl.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/soc/qcom/msm7k-adsp.h>
++#include <linux/soc/qcom/msm7k-rpccall.h>
++#include <linux/uaccess.h>
++
++#define CLKREGIM_PROC_ENABLE		6
++#define CLKREGIM_PROC_DISABLE		7
++#define VDEC_CLK_ID			0x58 /* CLKRGM_VDC_CLK from CIF.dll 0x1011820c */
++
++#define VDEC_DMA_TOTAL_SIZE		(512 * 1024)
++#define VDEC_SLICE_OFFSET		0x00000
++#define VDEC_SLICE_SIZE			(128 * 1024)
++#define VDEC_REF0_OFFSET		0x20000
++#define VDEC_REF1_OFFSET		0x40000
++#define VDEC_OUT_OFFSET			0x60000
++#define VDEC_FRAME_SIZE			(128 * 1024)
++#define VDEC_FRAME_HDR_WORDS		14
++#define VDEC_FRAME_HDR_BYTES		(VDEC_FRAME_HDR_WORDS * 2)
++
++#define VDEC_CMD_START			0
++#define VDEC_CMD_IDLE			1
++
++#define VDEC_MSG_START_ACK		0
++#define VDEC_MSG_SUBFRAME_DONE		2
++#define VDEC_MSG_ERROR			3
++#define VDEC_MSG_FRAME_DONE		4
++
++#define VDEC_CODEC_MPEG4		0
++#define VDEC_CODEC_H263			3
++
++#define VDEC_HDR_MAGIC_MPEG4		0x4d01
++#define VDEC_HDR_MAGIC_H263		0x2801
++#define VDEC_HDR_SENTINEL		0x7fff
++
++struct msm7k_vdec_info {
++	__u32 total_size;
++	__u32 slice_offset;
++	__u32 slice_size;
++	__u32 ref0_offset;
++	__u32 ref1_offset;
++	__u32 out_offset;
++	__u32 frame_size;
++	__u32 hdr_bytes;
++};
++
++struct msm7k_vdec_decode {
++	__u16 width;
++	__u16 height;
++	__u16 codec_mode;	/* 0 = MPEG-4, 3 = H.263 */
++	__u16 frame_flags;	/* bits[1:0] vop_type (0=I, 1=P) */
++	__u16 num_mbs;		/* (width/16) * (height/16) */
++	__u16 buf_idx;		/* 0 = out to ref1/out, 1 = swap */
++	__u32 mb_words;		/* u16 words written after 28-byte header */
++	__u32 timeout_ms;
++	__u32 status;		/* out: 0=ok, else error/msg code */
++	__u32 last_msg_id;	/* out: last QDSP5 message ID */
++	__u32 last_msg_arg;	/* out: data[0] of last QDSP5 message */
++};
++
++#define MSM7K_VDEC_IOC_INFO	_IOR('V', 1, struct msm7k_vdec_info)
++#define MSM7K_VDEC_IOC_START	_IO('V', 2)
++#define MSM7K_VDEC_IOC_STOP	_IO('V', 3)
++#define MSM7K_VDEC_IOC_DECODE	_IOWR('V', 4, struct msm7k_vdec_decode)
++
++struct msm7k_vdec {
++	struct device *dev;
++	struct msm7k_adsp *adsp;
++	struct msm7k_rpc *rpc;
++	struct miscdevice miscdev;
++	struct mutex lock;
++
++	u8 *dma_cpu;
++	dma_addr_t dma_phys;
++	size_t dma_size;
++
++	bool active;
++	bool clk_on;
++	struct completion start_comp;
++	struct completion frame_comp;
++	u32 start_status;
++	u32 last_msg_id;
++	u32 last_msg_arg;
++	bool frame_error;
++};
++
++static int msm7k_vdec_clk_rpc(struct msm7k_vdec *v, u32 proc, u32 clk_id)
++{
++	u32 retw[4] = { 0 };
++	int nret = ARRAY_SIZE(retw);
++
++	return msm7k_rpc_call(v->rpc, MSM7K_RPC_PROG_CLKREGIM,
++			      MSM7K_RPC_VERS_CLKREGIM, proc,
++			      &clk_id, 1, retw, &nret);
++}
++
++static void msm7k_vdec_msg_cb(void *priv, u8 task_id, u8 msg_id,
++			      const u16 *data, int nwords)
++{
++	struct msm7k_vdec *v = priv;
++	u16 arg0 = nwords > 0 ? data[0] : 0;
++
++	dev_dbg(v->dev, "VIDEOTASK msg=%u nwords=%d data0=0x%04x data1=0x%04x\n",
++		msg_id, nwords, arg0, nwords > 1 ? data[1] : 0);
++
++	v->last_msg_id = msg_id;
++	v->last_msg_arg = arg0;
++
++	switch (msg_id) {
++	case VDEC_MSG_START_ACK:
++		v->start_status = arg0;
++		complete_all(&v->start_comp);
++		break;
++	case VDEC_MSG_FRAME_DONE:
++		v->frame_error = false;
++		complete_all(&v->frame_comp);
++		break;
++	case VDEC_MSG_ERROR:
++		v->frame_error = true;
++		complete_all(&v->frame_comp);
++		break;
++	case VDEC_MSG_SUBFRAME_DONE:
++	default:
++		break;
++	}
++}
++
++static int msm7k_vdec_start_locked(struct msm7k_vdec *v)
++{
++	u16 cmd[2] = { VDEC_CMD_START, 0 };
++	int ret;
++
++	if (v->active)
++		return 0;
++
++	ret = msm7k_vdec_clk_rpc(v, CLKREGIM_PROC_ENABLE, VDEC_CLK_ID);
++	if (ret)
++		dev_warn(v->dev, "CLKREGIM enable 0x%x failed: %d\n",
++			 VDEC_CLK_ID, ret);
++	else
++		v->clk_on = true;
++
++	reinit_completion(&v->start_comp);
++	v->start_status = 0;
++
++	ret = msm7k_adsp_register_task(v->adsp, QDSP_TASK_VIDEO,
++				       msm7k_vdec_msg_cb, v);
++	if (ret)
++		goto err_clk;
++
++	ret = msm7k_adsp_enable(v->adsp, QDSP_MOD_VIDEOTASK);
++	if (ret)
++		goto err_unreg;
++
++	ret = msm7k_adsp_write_u16(v->adsp, QDSP_Q_VIDEO_CMD, cmd, 2);
++	if (ret)
++		goto err_disable;
++
++	if (!wait_for_completion_timeout(&v->start_comp, msecs_to_jiffies(2000))) {
++		dev_err(v->dev, "VIDEOTASK START_ACK timed out\n");
++		ret = -ETIMEDOUT;
++		goto err_disable;
++	}
++
++	if (v->start_status != 1) {
++		dev_err(v->dev, "VIDEOTASK START_ACK bad status %u\n",
++			v->start_status);
++		ret = -EIO;
++		goto err_disable;
++	}
++
++	v->active = true;
++	return 0;
++
++err_disable:
++	msm7k_adsp_disable(v->adsp, QDSP_MOD_VIDEOTASK);
++err_unreg:
++	msm7k_adsp_unregister_task(v->adsp, QDSP_TASK_VIDEO);
++err_clk:
++	if (v->clk_on) {
++		msm7k_vdec_clk_rpc(v, CLKREGIM_PROC_DISABLE, VDEC_CLK_ID);
++		v->clk_on = false;
++	}
++	return ret;
++}
++
++static void msm7k_vdec_stop_locked(struct msm7k_vdec *v)
++{
++	u16 cmd[2] = { VDEC_CMD_IDLE, 0 };
++
++	if (!v->active)
++		return;
++
++	msm7k_adsp_write_u16(v->adsp, QDSP_Q_VIDEO_CMD, cmd, 2);
++	msm7k_adsp_disable(v->adsp, QDSP_MOD_VIDEOTASK);
++	msm7k_adsp_unregister_task(v->adsp, QDSP_TASK_VIDEO);
++	if (v->clk_on) {
++		msm7k_vdec_clk_rpc(v, CLKREGIM_PROC_DISABLE, VDEC_CLK_ID);
++		v->clk_on = false;
++	}
++	v->active = false;
++}
++
++static int msm7k_vdec_decode_locked(struct msm7k_vdec *v,
++				    struct msm7k_vdec_decode *req)
++{
++	u16 *hdr = (u16 *)(v->dma_cpu + VDEC_SLICE_OFFSET);
++	u32 ref0_phys = (u32)(v->dma_phys + VDEC_REF0_OFFSET);
++	u32 ref1_phys = (u32)(v->dma_phys + VDEC_REF1_OFFSET);
++	u32 out_phys = (u32)(v->dma_phys + VDEC_OUT_OFFSET);
++	u32 slice_phys = (u32)(v->dma_phys + VDEC_SLICE_OFFSET);
++	u32 total_words;
++	u16 cmd[17];
++	unsigned int timeout_ms;
++	int ret;
++
++	if (!v->active)
++		return -EINVAL;
++	if (!req->width || !req->height || req->width > 320 || req->height > 240)
++		return -EINVAL;
++	if (!req->num_mbs || !req->mb_words)
++		return -EINVAL;
++
++	total_words = VDEC_FRAME_HDR_WORDS + req->mb_words;
++	if (total_words * 2U > VDEC_SLICE_SIZE)
++		return -EINVAL;
++
++	/* Populate 28-byte (14-word) QDSP5 VIDEOTASK frame header */
++	hdr[0] = (req->codec_mode == VDEC_CODEC_H263) ?
++		 VDEC_HDR_MAGIC_H263 : VDEC_HDR_MAGIC_MPEG4;
++	hdr[1] = req->width;
++	hdr[2] = req->height;
++	hdr[3] = req->width;
++	hdr[4] = req->frame_flags;
++	hdr[5] = 0;
++	hdr[6] = 0;
++	hdr[7] = ref0_phys >> 16;
++	hdr[8] = ref0_phys & 0xffff;
++	hdr[9] = ref1_phys >> 16;
++	hdr[10] = ref1_phys & 0xffff;
++	hdr[11] = out_phys >> 16;
++	hdr[12] = out_phys & 0xffff;
++	hdr[13] = VDEC_HDR_SENTINEL;
++	wmb();
++
++	/* Build 17-word QDSP_Q_VIDEO_SUBFRAME (0x622) command */
++	memset(cmd, 0, sizeof(cmd));
++	cmd[0] = 0;
++	cmd[1] = req->buf_idx ? 0 : 1;
++	cmd[2] = 0;
++	cmd[3] = total_words >> 16;
++	cmd[4] = total_words & 0xffff;
++	cmd[5] = slice_phys >> 16;
++	cmd[6] = slice_phys & 0xffff;
++	cmd[14] = 0x0003; /* first + last subframe of frame */
++	cmd[15] = (req->codec_mode == VDEC_CODEC_H263) ? 3 : 0;
++	cmd[16] = req->num_mbs;
++
++	reinit_completion(&v->frame_comp);
++	v->frame_error = false;
++	v->last_msg_id = 0xff;
++	v->last_msg_arg = 0;
++
++	ret = msm7k_adsp_write_u16(v->adsp, QDSP_Q_VIDEO_SUBFRAME, cmd, 17);
++	if (ret)
++		return ret;
++
++	timeout_ms = req->timeout_ms ? req->timeout_ms : 2000;
++	if (!wait_for_completion_timeout(&v->frame_comp,
++					 msecs_to_jiffies(timeout_ms))) {
++		req->status = ETIMEDOUT;
++		req->last_msg_id = v->last_msg_id;
++		req->last_msg_arg = v->last_msg_arg;
++		return -ETIMEDOUT;
++	}
++
++	rmb();
++	req->last_msg_id = v->last_msg_id;
++	req->last_msg_arg = v->last_msg_arg;
++	req->status = v->frame_error ? (v->last_msg_arg ? v->last_msg_arg : 1) : 0;
++	return v->frame_error ? -EIO : 0;
++}
++
++static long msm7k_vdec_ioctl(struct file *file, unsigned int cmd,
++			     unsigned long arg)
++{
++	struct msm7k_vdec *v = container_of(file->private_data,
++					    struct msm7k_vdec, miscdev);
++	int ret;
++
++	switch (cmd) {
++	case MSM7K_VDEC_IOC_INFO: {
++		struct msm7k_vdec_info info = {
++			.total_size = v->dma_size,
++			.slice_offset = VDEC_SLICE_OFFSET,
++			.slice_size = VDEC_SLICE_SIZE,
++			.ref0_offset = VDEC_REF0_OFFSET,
++			.ref1_offset = VDEC_REF1_OFFSET,
++			.out_offset = VDEC_OUT_OFFSET,
++			.frame_size = VDEC_FRAME_SIZE,
++			.hdr_bytes = VDEC_FRAME_HDR_BYTES,
++		};
++
++		if (copy_to_user((void __user *)arg, &info, sizeof(info)))
++			return -EFAULT;
++		return 0;
++	}
++	case MSM7K_VDEC_IOC_START:
++		mutex_lock(&v->lock);
++		ret = msm7k_vdec_start_locked(v);
++		mutex_unlock(&v->lock);
++		return ret;
++	case MSM7K_VDEC_IOC_STOP:
++		mutex_lock(&v->lock);
++		msm7k_vdec_stop_locked(v);
++		mutex_unlock(&v->lock);
++		return 0;
++	case MSM7K_VDEC_IOC_DECODE: {
++		struct msm7k_vdec_decode req;
++
++		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
++			return -EFAULT;
++
++		mutex_lock(&v->lock);
++		ret = msm7k_vdec_decode_locked(v, &req);
++		mutex_unlock(&v->lock);
++
++		if (copy_to_user((void __user *)arg, &req, sizeof(req)))
++			return -EFAULT;
++		return ret;
++	}
++	default:
++		return -ENOTTY;
++	}
++}
++
++static int msm7k_vdec_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	struct msm7k_vdec *v = container_of(file->private_data,
++					    struct msm7k_vdec, miscdev);
++	unsigned long size = vma->vm_end - vma->vm_start;
++
++	if (vma->vm_pgoff != 0 || size > v->dma_size)
++		return -EINVAL;
++
++	return dma_mmap_coherent(v->dev, vma, v->dma_cpu, v->dma_phys, size);
++}
++
++static int msm7k_vdec_release(struct inode *inode, struct file *file)
++{
++	struct msm7k_vdec *v = container_of(file->private_data,
++					    struct msm7k_vdec, miscdev);
++
++	mutex_lock(&v->lock);
++	msm7k_vdec_stop_locked(v);
++	mutex_unlock(&v->lock);
++	return 0;
++}
++
++static const struct file_operations msm7k_vdec_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = msm7k_vdec_ioctl,
++	.mmap = msm7k_vdec_mmap,
++	.release = msm7k_vdec_release,
++};
++
++static int msm7k_vdec_probe(struct platform_device *pdev)
++{
++	struct msm7k_vdec *v;
++	int ret;
++
++	v = devm_kzalloc(&pdev->dev, sizeof(*v), GFP_KERNEL);
++	if (!v)
++		return -ENOMEM;
++
++	v->dev = &pdev->dev;
++	mutex_init(&v->lock);
++	init_completion(&v->start_comp);
++	init_completion(&v->frame_comp);
++
++	v->adsp = msm7k_adsp_get(&pdev->dev);
++	if (IS_ERR(v->adsp))
++		return PTR_ERR(v->adsp);
++
++	v->rpc = msm7k_rpc_get(&pdev->dev);
++	if (IS_ERR(v->rpc)) {
++		ret = PTR_ERR(v->rpc);
++		goto err_put_adsp;
++	}
++
++	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
++	if (ret)
++		goto err_put_rpc;
++
++	v->dma_size = VDEC_DMA_TOTAL_SIZE;
++	v->dma_cpu = dma_alloc_coherent(&pdev->dev, v->dma_size, &v->dma_phys,
++					GFP_KERNEL);
++	if (!v->dma_cpu) {
++		ret = -ENOMEM;
++		goto err_put_rpc;
++	}
++
++	v->miscdev.minor = MISC_DYNAMIC_MINOR;
++	v->miscdev.name = "msm7k-vdec";
++	v->miscdev.fops = &msm7k_vdec_fops;
++	v->miscdev.parent = &pdev->dev;
++
++	ret = misc_register(&v->miscdev);
++	if (ret)
++		goto err_free_dma;
++
++	platform_set_drvdata(pdev, v);
++	dev_info(&pdev->dev, "MSM7200A QDSP5 VIDEOTASK decoder ready (dma=0x%08x)\n",
++		 (u32)v->dma_phys);
++	return 0;
++
++err_free_dma:
++	dma_free_coherent(&pdev->dev, v->dma_size, v->dma_cpu, v->dma_phys);
++err_put_rpc:
++	msm7k_rpc_put(v->rpc);
++err_put_adsp:
++	msm7k_adsp_put(v->adsp);
++	return ret;
++}
++
++static void msm7k_vdec_remove(struct platform_device *pdev)
++{
++	struct msm7k_vdec *v = platform_get_drvdata(pdev);
++
++	mutex_lock(&v->lock);
++	msm7k_vdec_stop_locked(v);
++	mutex_unlock(&v->lock);
++
++	misc_deregister(&v->miscdev);
++	dma_free_coherent(&pdev->dev, v->dma_size, v->dma_cpu, v->dma_phys);
++	msm7k_rpc_put(v->rpc);
++	msm7k_adsp_put(v->adsp);
++}
++
++static const struct of_device_id msm7k_vdec_of_match[] = {
++	{ .compatible = "qcom,msm7200a-vdec" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, msm7k_vdec_of_match);
++
++static struct platform_driver msm7k_vdec_driver = {
++	.probe = msm7k_vdec_probe,
++	.remove = msm7k_vdec_remove,
++	.driver = {
++		.name = "qcom-msm7k-vdec",
++		.of_match_table = msm7k_vdec_of_match,
++	},
++};
++module_platform_driver(msm7k_vdec_driver);
++
++MODULE_DESCRIPTION("Qualcomm MSM7200A QDSP5 Hardware Video Decoder driver");
++MODULE_LICENSE("GPL");

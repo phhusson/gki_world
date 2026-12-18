@@ -30,10 +30,10 @@ index ab9abd151..d2e66e4b5 100644
 +obj-$(CONFIG_TOUCHSCREEN_QCOM_MSM7K)	+= qcom-msm7k-tssc.o
 diff --git a/drivers/input/touchscreen/qcom-msm7k-tssc.c b/drivers/input/touchscreen/qcom-msm7k-tssc.c
 new file mode 100644
-index 000000000..0476dcfb0
+index 000000000..1ca05d824
 --- /dev/null
 +++ b/drivers/input/touchscreen/qcom-msm7k-tssc.c
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,472 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A / MSM7x00 Touch Screen Sample Controller (TSSC) driver.
@@ -111,18 +111,23 @@ index 000000000..0476dcfb0
 +#define TSSC_MAX_PRESSURE		255
 +#define TSSC_PEN_UP_TIMEOUT_MS		50
 +#define TSSC_MAX_SAMPLE_SPREAD		32
++#define TSSC_ZOOM_WHEEL_STEP		32
 +
 +struct qcom_tssc {
 +	struct device *dev;
 +	void __iomem *base;
 +	struct regmap *adie;
 +	struct input_dev *input;
++	struct input_dev *zoom_input;
 +	struct touchscreen_properties prop;
 +	struct timer_list pen_up_timer;
 +	spinlock_t lock;
 +	unsigned int min_x;
 +	unsigned int min_y;
++	unsigned int zoom_max_y;
++	int zoom_last_x;
 +	bool pen_down;
++	bool zoom_down;
 +};
 +
 +static void qcom_tssc_clear_data_flags(struct qcom_tssc *ts)
@@ -140,13 +145,18 @@ index 000000000..0476dcfb0
 +
 +static void qcom_tssc_report_pen_up_locked(struct qcom_tssc *ts)
 +{
-+	if (!ts->pen_down)
-+		return;
++	if (ts->pen_down) {
++		input_report_abs(ts->input, ABS_PRESSURE, 0);
++		input_report_key(ts->input, BTN_TOUCH, 0);
++		input_sync(ts->input);
++		ts->pen_down = false;
++	}
 +
-+	input_report_abs(ts->input, ABS_PRESSURE, 0);
-+	input_report_key(ts->input, BTN_TOUCH, 0);
-+	input_sync(ts->input);
-+	ts->pen_down = false;
++	if (ts->zoom_down && ts->zoom_input) {
++		input_report_key(ts->zoom_input, BTN_TOUCH, 0);
++		input_sync(ts->zoom_input);
++		ts->zoom_down = false;
++	}
 +}
 +
 +static void qcom_tssc_pen_up_timer(struct timer_list *t)
@@ -159,7 +169,7 @@ index 000000000..0476dcfb0
 +	status = readl_relaxed(ts->base + TSSC_STATUS);
 +	if (status & TSSC_STATUS_PEN_UP) {
 +		qcom_tssc_report_pen_up_locked(ts);
-+	} else if (ts->pen_down) {
++	} else if (ts->pen_down || ts->zoom_down) {
 +		/*
 +		 * No new sample arrived within the timeout window; release
 +		 * touch so a missed pen-up edge cannot leave BTN_TOUCH stuck.
@@ -223,6 +233,47 @@ index 000000000..0476dcfb0
 +		r_touch = 0;
 +
 +	pressure = TSSC_MAX_PRESSURE - min(r_touch, (u32)(TSSC_MAX_PRESSURE - 1));
++
++	/*
++	 * Route extended bottom zoom-bar touches (below the active LCD area)
++	 * to the dedicated zoom-bar input device so they never clamp onto the
++	 * bottom edge of the main touchscreen.
++	 */
++	if (ts->zoom_input &&
++	    ((!ts->pen_down && y < ts->zoom_max_y) ||
++	     (ts->zoom_down && y < ts->min_y))) {
++		unsigned int width = ts->prop.max_x - ts->min_x;
++		int zx = clamp(x, ts->min_x, ts->prop.max_x) - ts->min_x;
++
++		if (ts->prop.invert_x)
++			zx = (int)width - zx;
++
++		if (!ts->zoom_down) {
++			ts->zoom_last_x = zx;
++			ts->zoom_down = true;
++		} else {
++			int dx = zx - ts->zoom_last_x;
++
++			if (dx >= TSSC_ZOOM_WHEEL_STEP ||
++			    dx <= -TSSC_ZOOM_WHEEL_STEP) {
++				int steps = dx / TSSC_ZOOM_WHEEL_STEP;
++
++				input_report_rel(ts->zoom_input, REL_WHEEL, steps);
++				ts->zoom_last_x += steps * TSSC_ZOOM_WHEEL_STEP;
++			}
++		}
++
++		input_report_abs(ts->zoom_input, ABS_X, zx);
++		input_report_key(ts->zoom_input, BTN_TOUCH, 1);
++		input_sync(ts->zoom_input);
++
++		mod_timer(&ts->pen_up_timer,
++			  jiffies + msecs_to_jiffies(TSSC_PEN_UP_TIMEOUT_MS));
++		goto out;
++	}
++
++	if (ts->zoom_down)
++		goto out;
 +
 +	/* Clamp raw values to configured bounds to avoid inversion underflow */
 +	x = clamp(x, ts->min_x, ts->prop.max_x);
@@ -357,6 +408,30 @@ index 000000000..0476dcfb0
 +	 */
 +	device_property_read_u32(dev, "touchscreen-min-x", &ts->min_x);
 +	device_property_read_u32(dev, "touchscreen-min-y", &ts->min_y);
++	device_property_read_u32(dev, "qcom,zoom-bar-max-y", &ts->zoom_max_y);
++
++	if (ts->zoom_max_y && ts->prop.max_x > ts->min_x) {
++		struct input_dev *zinput = devm_input_allocate_device(dev);
++
++		if (!zinput)
++			return -ENOMEM;
++
++		zinput->name = "Qualcomm MSM7x00 TSSC Zoom Bar";
++		zinput->phys = "tssc/input1";
++		zinput->id.bustype = BUS_HOST;
++		zinput->dev.parent = dev;
++
++		input_set_capability(zinput, EV_KEY, BTN_TOUCH);
++		input_set_capability(zinput, EV_REL, REL_WHEEL);
++		input_set_abs_params(zinput, ABS_X, 0,
++				     ts->prop.max_x - ts->min_x, 4, 0);
++
++		ret = input_register_device(zinput);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to register zoom bar input\n");
++		ts->zoom_input = zinput;
++	}
 +
 +	qcom_tssc_hw_init(ts);
 +
