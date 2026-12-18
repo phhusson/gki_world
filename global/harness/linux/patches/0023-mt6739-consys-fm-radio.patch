@@ -1,0 +1,568 @@
+diff --git a/drivers/soc/mediatek/mt6739-consys.c b/drivers/soc/mediatek/mt6739-consys.c
+--- a/drivers/soc/mediatek/mt6739-consys.c
++++ b/drivers/soc/mediatek/mt6739-consys.c
+@@ -26,6 +26,10 @@
+ #include <linux/regulator/consumer.h>
+ #include <linux/slab.h>
+ #include <linux/vmalloc.h>
++#include <media/v4l2-dev.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-fh.h>
++#include <media/v4l2-ioctl.h>
+ #include <net/bluetooth/bluetooth.h>
+ #include <net/bluetooth/hci_core.h>
+ 
+@@ -118,6 +122,18 @@
+ 	int wmt_rx_len;
+ 	u8 wmt_expected_op;
+ 	bool wmt_waiting;
++
++	/* FM radio (STP_TYPE_FM) synchronous response + V4L2 /dev/radio0 */
++	struct mutex fm_lock;
++	struct completion fm_done;
++	u8 fm_rx[256];
++	int fm_rx_len;
++	u8 fm_expected_op;
++	bool fm_waiting;
++	bool fm_on;
++	u32 fm_freq_khz;
++	struct v4l2_device v4l2_dev;
++	struct video_device radio_vdev;
+ };
+ 
+ static struct mt6739_consys *g_consys;
+@@ -316,6 +332,19 @@
+ 				dev_info(c->dev, "WMT async evt len=%u: %*ph\n",
+ 					 len, min_t(int, len, 16), buf);
+ 			}
++		} else if (type == STP_TYPE_FM) {
++			if (c->fm_waiting && len >= 2 &&
++			    buf[0] == 0x04 && buf[1] == c->fm_expected_op) {
++				int copy = min_t(int, len, sizeof(c->fm_rx));
++
++				memcpy(c->fm_rx, buf, copy);
++				c->fm_rx_len = copy;
++				c->fm_waiting = false;
++				complete(&c->fm_done);
++			} else {
++				dev_dbg(c->dev, "FM async evt len=%u: %*ph\n",
++					len, min_t(int, len, 16), buf);
++			}
+ 		} else if (type == STP_TYPE_BT && c->hdev && len > 1) {
+ 			struct sk_buff *skb = bt_skb_alloc(len - 1, GFP_KERNEL);
+ 
+@@ -833,6 +862,483 @@
+ };
+ ATTRIBUTE_GROUPS(consys);
+ 
++/* ---------------- MT6627 CONSYS FM Radio (V4L2 /dev/radio0) ---------------- */
++
++#define FM_FREQ_MIN_KHZ		87500
++#define FM_FREQ_MAX_KHZ		108000
++/* V4L2_TUNER_CAP_LOW uses 62.5 Hz units -> 1 kHz = 16 units */
++#define FM_KHZ_TO_V4L2(khz)	((khz) * 16)
++#define FM_V4L2_TO_KHZ(v)	(((v) + 8) / 16)
++
++static int fm_cmd(struct mt6739_consys *c, u8 op, const u8 *param, u16 plen,
++		  u8 *evt, int evt_max, int timeout_ms)
++{
++	u8 *pkt;
++	int ret;
++
++	pkt = kmalloc(4 + plen, GFP_KERNEL);
++	if (!pkt)
++		return -ENOMEM;
++	pkt[0] = 0x01;
++	pkt[1] = op;
++	pkt[2] = plen & 0xff;
++	pkt[3] = (plen >> 8) & 0xff;
++	if (plen)
++		memcpy(pkt + 4, param, plen);
++
++	reinit_completion(&c->fm_done);
++	c->fm_rx_len = 0;
++	c->fm_expected_op = op;
++	c->fm_waiting = true;
++
++	ret = stp_send_pkt(c, STP_TYPE_FM, pkt, 4 + plen);
++	kfree(pkt);
++	if (ret) {
++		c->fm_waiting = false;
++		return ret;
++	}
++
++	if (!wait_for_completion_timeout(&c->fm_done,
++					 msecs_to_jiffies(timeout_ms))) {
++		c->fm_waiting = false;
++		dev_err(c->dev, "FM cmd op=%#x timeout\n", op);
++		return -ETIMEDOUT;
++	}
++	if (evt && evt_max > 0)
++		memcpy(evt, c->fm_rx, min(evt_max, c->fm_rx_len));
++	return c->fm_rx_len;
++}
++
++static int fm_reg_read(struct mt6739_consys *c, u8 reg, u16 *val)
++{
++	u8 evt[16];
++	int ret;
++
++	ret = fm_cmd(c, 0x03, &reg, 1, evt, sizeof(evt), 1000);
++	if (ret < 6)
++		return ret < 0 ? ret : -EIO;
++	*val = evt[4] | ((u16)evt[5] << 8);
++	return 0;
++}
++
++static int fm_reg_write(struct mt6739_consys *c, u8 reg, u16 val)
++{
++	u8 param[3] = { reg, val & 0xff, (val >> 8) & 0xff };
++	int ret;
++
++	ret = fm_cmd(c, 0x04, param, sizeof(param), NULL, 0, 1000);
++	return ret < 0 ? ret : 0;
++}
++
++static int fm_set_bits(struct mt6739_consys *c, u8 reg, u16 mask, u16 val)
++{
++	u16 cur;
++	int ret;
++
++	ret = fm_reg_read(c, reg, &cur);
++	if (ret)
++		return ret;
++	return fm_reg_write(c, reg, (cur & mask) | val);
++}
++
++static int fm_top_reg_read(struct mt6739_consys *c, u16 addr, u32 *val)
++{
++	u8 param[3] = { 0x04, addr & 0xff, (addr >> 8) & 0xff };
++	u8 evt[16];
++	int ret;
++
++	ret = fm_cmd(c, 0x21, param, sizeof(param), evt, sizeof(evt), 1000);
++	if (ret < 8)
++		return ret < 0 ? ret : -EIO;
++	*val = evt[4] | ((u32)evt[5] << 8) | ((u32)evt[6] << 16) | ((u32)evt[7] << 24);
++	return 0;
++}
++
++static int fm_top_reg_write(struct mt6739_consys *c, u16 addr, u32 val)
++{
++	u8 param[7] = {
++		0x04, addr & 0xff, (addr >> 8) & 0xff,
++		val & 0xff, (val >> 8) & 0xff, (val >> 16) & 0xff, (val >> 24) & 0xff,
++	};
++	int ret;
++
++	ret = fm_cmd(c, 0x20, param, sizeof(param), NULL, 0, 1000);
++	return ret < 0 ? ret : 0;
++}
++
++static int fm_top_poll(struct mt6739_consys *c, u16 addr, u32 mask, u32 want, int ms)
++{
++	unsigned long deadline = jiffies + msecs_to_jiffies(ms);
++	u32 val = 0;
++	int ret;
++
++	do {
++		ret = fm_top_reg_read(c, addr, &val);
++		if (ret)
++			return ret;
++		if ((val & mask) == want)
++			return 0;
++		usleep_range(500, 1000);
++	} while (time_before(jiffies, deadline));
++	dev_warn(c->dev, "FM top poll addr=%#x val=%#x want=%#x timeout\n", addr, val, want);
++	return -ETIMEDOUT;
++}
++
++static int fm_reg_poll(struct mt6739_consys *c, u8 reg, u16 mask, u16 want, int ms)
++{
++	unsigned long deadline = jiffies + msecs_to_jiffies(ms);
++	u16 val = 0;
++	int ret;
++
++	do {
++		ret = fm_reg_read(c, reg, &val);
++		if (ret)
++			return ret;
++		if ((val & mask) == want)
++			return 0;
++		usleep_range(1000, 2000);
++	} while (time_before(jiffies, deadline));
++	dev_warn(c->dev, "FM reg poll reg=%#x val=%#x want=%#x timeout\n", reg, val, want);
++	return -ETIMEDOUT;
++}
++
++static int fm_download_bin(struct mt6739_consys *c, u8 op, const char *path)
++{
++	struct file *f;
++	loff_t pos = 0;
++	ssize_t sz;
++	u8 *buf, *seg;
++	int nseg, i, ret = 0;
++
++	f = filp_open(path, O_RDONLY, 0);
++	if (IS_ERR(f)) {
++		dev_err(c->dev, "FM: cannot open %s (%ld)\n", path, PTR_ERR(f));
++		return PTR_ERR(f);
++	}
++	sz = i_size_read(file_inode(f));
++	if (sz <= 0 || sz > 65536) {
++		filp_close(f, NULL);
++		return -EINVAL;
++	}
++	buf = kmalloc(sz, GFP_KERNEL);
++	seg = kmalloc(2 + 512, GFP_KERNEL);
++	if (!buf || !seg) {
++		kfree(buf);
++		kfree(seg);
++		filp_close(f, NULL);
++		return -ENOMEM;
++	}
++	ret = kernel_read(f, buf, sz, &pos);
++	filp_close(f, NULL);
++	if (ret != sz) {
++		kfree(buf);
++		kfree(seg);
++		return -EIO;
++	}
++
++	nseg = DIV_ROUND_UP(sz, 512);
++	for (i = 0; i < nseg; i++) {
++		int off = i * 512;
++		int clen = min_t(int, 512, sz - off);
++
++		seg[0] = nseg;
++		seg[1] = i; /* 0-based segment ID */
++		memcpy(seg + 2, buf + off, clen);
++		ret = fm_cmd(c, op, seg, 2 + clen, NULL, 0, 2000);
++		if (ret < 0)
++			break;
++		ret = 0;
++	}
++	kfree(buf);
++	kfree(seg);
++	return ret;
++}
++
++static int mt6739_fm_power_on(struct mt6739_consys *c)
++{
++	u16 chip_id = 0;
++	u32 top_c0 = 0;
++	int ret;
++
++	if (c->fm_on)
++		return 0;
++
++	ret = consys_func_ctrl(c, 1, true);
++	if (ret)
++		return ret;
++
++	/* MT6627 FM clock-on sequence */
++	fm_top_reg_read(c, 0xc0, &top_c0);
++	fm_top_reg_write(c, 0xc0, top_c0 | 0x18000000);
++	fm_top_reg_write(c, 0xa10, 0xffffffff);
++	fm_top_reg_write(c, 0x60, 0x30);
++	fm_top_reg_write(c, 0x60, 0x35);
++	fm_top_poll(c, 0x60, 0x0a, 0x0a, 100);
++	fm_top_reg_write(c, 0x60, 0x15);
++	fm_top_reg_write(c, 0x60, 0x05);
++	udelay(10);
++	fm_top_reg_write(c, 0x60, 0x45);
++	fm_top_reg_write(c, 0x68, 0x3f);
++	fm_top_reg_write(c, 0x50, 0x01);
++	usleep_range(3000, 4000);
++	fm_top_reg_write(c, 0x50, 0x03);
++	fm_top_reg_write(c, 0x50, 0x07);
++	fm_top_reg_write(c, 0x00, 0x00);
++	fm_reg_write(c, 0x70, 0x0040);
++	fm_set_bits(c, 0x61, 0xefff, 0x0000);
++
++	ret = fm_reg_read(c, 0x62, &chip_id);
++	if (ret)
++		return ret;
++	dev_info(c->dev, "MT6739 CONSYS FM chip_id=%#04x (top_c0=%#x)\n", chip_id, top_c0);
++
++	/* Put DSP in patch-download state */
++	fm_set_bits(c, 0x61, 0x7fff, 0x8000);
++	fm_set_bits(c, 0x61, 0xfffd, 0x0002);
++	fm_set_bits(c, 0x61, 0xfffe, 0x0000);
++	fm_set_bits(c, 0x61, 0x7fff, 0x0000);
++	fm_set_bits(c, 0x61, 0xfffc, 0x0000);
++
++	/* Download DSP patch and coefficient tables */
++	ret = fm_download_bin(c, 0x12, "/ro_vendor/firmware/mt6627_fm_v1_patch.bin");
++	if (ret)
++		return ret;
++	ret = fm_download_bin(c, 0x13, "/ro_vendor/firmware/mt6627_fm_v1_coeff.bin");
++	if (ret)
++		return ret;
++
++	/* Release DSP reset & digital init */
++	fm_reg_write(c, 0x92, 0x0000);
++	fm_reg_write(c, 0x90, 0x0040);
++	fm_reg_write(c, 0x90, 0x0000);
++	fm_reg_write(c, 0x21, 0xe000);
++	fm_reg_write(c, 0xd8, 0x03f0);
++	fm_reg_write(c, 0xd9, 0x3f04);
++	fm_reg_write(c, 0xda, 0x0014);
++	fm_reg_write(c, 0xdb, 0x2a38);
++	fm_reg_write(c, 0x23, 0x4000);
++	fm_reg_write(c, 0x6a, 0x0021);
++	fm_reg_write(c, 0x6b, 0x0021);
++	fm_top_reg_write(c, 0x50, 0x0f);
++	fm_set_bits(c, 0x61, 0xfffd, 0x0002);
++	fm_set_bits(c, 0x61, 0xfffe, 0x0000);
++	msleep(100);
++	fm_reg_poll(c, 0x64, 0x001f, 0x0002, 200);
++
++	/* RF fine-tune defaults */
++	fm_top_reg_write(c, 0x50, 0x07);
++	fm_reg_write(c, 0x01, 0xbee8);
++	fm_reg_write(c, 0x03, 0xf6ed);
++	fm_reg_write(c, 0x15, 0x0d80);
++	fm_reg_write(c, 0x16, 0x0068);
++	fm_reg_write(c, 0x17, 0x092a);
++	fm_reg_write(c, 0x34, 0x807f);
++	fm_reg_write(c, 0x35, 0x311e);
++	fm_top_reg_write(c, 0x50, 0x0f);
++	fm_reg_write(c, 0x9b, 0xf9ab);
++
++	c->fm_on = true;
++	c->fm_freq_khz = 100000;
++	dev_info(c->dev, "MT6739 CONSYS FM radio powered on!\n");
++	return 0;
++}
++
++static int mt6739_fm_tune_locked(struct mt6739_consys *c, u32 freq_khz)
++{
++	u16 chan;
++	int ret;
++
++	freq_khz = clamp_t(u32, freq_khz, FM_FREQ_MIN_KHZ, FM_FREQ_MAX_KHZ);
++	if (!c->fm_on) {
++		ret = mt6739_fm_power_on(c);
++		if (ret)
++			return ret;
++	}
++
++	/* RampDown */
++	fm_reg_write(c, 0x6a, 0x0000);
++	fm_reg_write(c, 0x6b, 0x0000);
++	fm_set_bits(c, 0x63, 0xfff0, 0x0000);
++	fm_set_bits(c, 0x63, 0xffff, 0x0100);
++	fm_reg_poll(c, 0x69, 0x0001, 0x0001, 200);
++	fm_set_bits(c, 0x63, 0xfeff, 0x0000);
++	fm_set_bits(c, 0x69, 0xffff, 0x0001);
++	fm_reg_write(c, 0x6b, 0x0021);
++	fm_reg_write(c, 0x6a, 0x0021);
++
++	/* Program channel: chan = (freq_khz - 64000) / 50 */
++	chan = (freq_khz - 64000) / 50;
++	fm_top_reg_write(c, 0x50, 0x07);
++	fm_set_bits(c, 0x0f, 0xf800, 0x0455);
++	fm_set_bits(c, 0x30, 0xfff3, 0x0008);
++	fm_top_reg_write(c, 0x50, 0x0f);
++	fm_set_bits(c, 0x65, 0xfc00, chan & 0x03ff);
++	fm_set_bits(c, 0x65, 0x0fff, 0x0000);
++	fm_reg_write(c, 0x9b, 0xf9ab);
++	fm_set_bits(c, 0x9c, 0xffff, 0x0080);
++
++	/* Trigger TUNE and wait for STC_DONE */
++	fm_set_bits(c, 0x63, 0xfff8, 0x0001);
++	ret = fm_reg_poll(c, 0x69, 0x0001, 0x0001, 500);
++	fm_set_bits(c, 0x69, 0xffff, 0x0001);
++	fm_set_bits(c, 0x9c, 0xff7f, 0x0000);
++
++	c->fm_freq_khz = freq_khz;
++	return ret;
++}
++
++static int mt6739_fm_get_rssi_locked(struct mt6739_consys *c, int *rssi_out)
++{
++	u16 raw = 0;
++	int rssi, ret;
++
++	if (!c->fm_on) {
++		*rssi_out = -512;
++		return 0;
++	}
++	ret = fm_reg_read(c, 0xb4, &raw);
++	if (ret)
++		return ret;
++	rssi = raw & 0x3ff;
++	if (rssi > 256)
++		rssi -= 1024;
++	*rssi_out = rssi;
++	return 0;
++}
++
++static int radio_vidioc_querycap(struct file *file, void *priv,
++				 struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, "mt6739-fm", sizeof(cap->driver));
++	strscpy(cap->card, "MT6739 CONSYS FM Radio", sizeof(cap->card));
++	strscpy(cap->bus_info, "platform:18070000.consys", sizeof(cap->bus_info));
++	return 0;
++}
++
++static int radio_vidioc_g_tuner(struct file *file, void *priv,
++				struct v4l2_tuner *t)
++{
++	struct mt6739_consys *c = video_drvdata(file);
++	int rssi = -512;
++	u16 st = 0;
++
++	if (t->index != 0)
++		return -EINVAL;
++	strscpy(t->name, "FM", sizeof(t->name));
++	t->type = V4L2_TUNER_RADIO;
++	t->capability = V4L2_TUNER_CAP_LOW | V4L2_TUNER_CAP_STEREO |
++			V4L2_TUNER_CAP_HWSEEK_BOUNDED | V4L2_TUNER_CAP_HWSEEK_WRAP;
++	t->rangelow = FM_KHZ_TO_V4L2(FM_FREQ_MIN_KHZ);
++	t->rangehigh = FM_KHZ_TO_V4L2(FM_FREQ_MAX_KHZ);
++	t->audmode = V4L2_TUNER_MODE_STEREO;
++
++	mutex_lock(&c->fm_lock);
++	if (c->fm_on) {
++		mt6739_fm_get_rssi_locked(c, &rssi);
++		fm_reg_read(c, 0x6f, &st);
++	}
++	mutex_unlock(&c->fm_lock);
++
++	/* Map MT6627 signed 10-bit RSSI (-512..+511) losslessly to 0..65535 */
++	t->signal = clamp_t(int, (rssi + 512) * 64, 0, 65535);
++	t->rxsubchans = (st & BIT(1)) ? V4L2_TUNER_SUB_STEREO : V4L2_TUNER_SUB_MONO;
++	return 0;
++}
++
++static int radio_vidioc_s_tuner(struct file *file, void *priv,
++				const struct v4l2_tuner *t)
++{
++	return t->index == 0 ? 0 : -EINVAL;
++}
++
++static int radio_vidioc_g_frequency(struct file *file, void *priv,
++				    struct v4l2_frequency *f)
++{
++	struct mt6739_consys *c = video_drvdata(file);
++
++	if (f->tuner != 0)
++		return -EINVAL;
++	f->type = V4L2_TUNER_RADIO;
++	mutex_lock(&c->fm_lock);
++	f->frequency = FM_KHZ_TO_V4L2(c->fm_freq_khz ? c->fm_freq_khz : 100000);
++	mutex_unlock(&c->fm_lock);
++	return 0;
++}
++
++static int radio_vidioc_s_frequency(struct file *file, void *priv,
++				    const struct v4l2_frequency *f)
++{
++	struct mt6739_consys *c = video_drvdata(file);
++	int ret;
++
++	if (f->tuner != 0 || f->type != V4L2_TUNER_RADIO)
++		return -EINVAL;
++	mutex_lock(&c->fm_lock);
++	ret = mt6739_fm_tune_locked(c, FM_V4L2_TO_KHZ(f->frequency));
++	mutex_unlock(&c->fm_lock);
++	return ret;
++}
++
++static int radio_vidioc_s_hw_freq_seek(struct file *file, void *priv,
++				       const struct v4l2_hw_freq_seek *seek)
++{
++	struct mt6739_consys *c = video_drvdata(file);
++	u32 step = seek->spacing ? max_t(u32, seek->spacing / 16, 100) : 100;
++	u32 freq, start;
++	int rssi, ret = -ENODATA;
++
++	if (seek->tuner != 0 || seek->type != V4L2_TUNER_RADIO)
++		return -EINVAL;
++
++	mutex_lock(&c->fm_lock);
++	start = c->fm_freq_khz ? c->fm_freq_khz : FM_FREQ_MIN_KHZ;
++	freq = start;
++	for (int i = 0; i < 210; i++) {
++		if (seek->seek_upward) {
++			freq += step;
++			if (freq > FM_FREQ_MAX_KHZ) {
++				if (!seek->wrap_around)
++					break;
++				freq = FM_FREQ_MIN_KHZ;
++			}
++		} else {
++			if (freq < FM_FREQ_MIN_KHZ + step) {
++				if (!seek->wrap_around)
++					break;
++				freq = FM_FREQ_MAX_KHZ;
++			} else {
++				freq -= step;
++			}
++		}
++		if (mt6739_fm_tune_locked(c, freq) == 0 &&
++		    mt6739_fm_get_rssi_locked(c, &rssi) == 0 &&
++		    rssi > -296) {
++			ret = 0;
++			break;
++		}
++		if (freq == start)
++			break;
++	}
++	mutex_unlock(&c->fm_lock);
++	return ret;
++}
++
++static const struct v4l2_ioctl_ops mt6739_radio_ioctl_ops = {
++	.vidioc_querycap	= radio_vidioc_querycap,
++	.vidioc_g_tuner		= radio_vidioc_g_tuner,
++	.vidioc_s_tuner		= radio_vidioc_s_tuner,
++	.vidioc_g_frequency	= radio_vidioc_g_frequency,
++	.vidioc_s_frequency	= radio_vidioc_s_frequency,
++	.vidioc_s_hw_freq_seek	= radio_vidioc_s_hw_freq_seek,
++};
++
++static const struct v4l2_file_operations mt6739_radio_fops = {
++	.owner		= THIS_MODULE,
++	.open		= v4l2_fh_open,
++	.release	= v4l2_fh_release,
++	.unlocked_ioctl	= video_ioctl2,
++};
++
+ static int mt6739_consys_probe(struct platform_device *pdev)
+ {
+ 	struct mt6739_consys *c;
+@@ -847,6 +1353,8 @@
+ 	c->dev = &pdev->dev;
+ 	mutex_init(&c->stp_lock);
+ 	init_completion(&c->wmt_done);
++	mutex_init(&c->fm_lock);
++	init_completion(&c->fm_done);
+ 
+ 	c->mcu = devm_ioremap(&pdev->dev, CONSYS_MCU_BASE, 0x1000);
+ 	c->wifi = devm_ioremap(&pdev->dev, CONSYS_WIFI_BASE, 0x100);
+@@ -896,6 +1404,21 @@
+ 		}
+ 	}
+ 
++	/* Register V4L2 FM Radio (/dev/radio0) */
++	if (v4l2_device_register(&pdev->dev, &c->v4l2_dev) == 0) {
++		strscpy(c->radio_vdev.name, "mt6739-fm", sizeof(c->radio_vdev.name));
++		c->radio_vdev.v4l2_dev = &c->v4l2_dev;
++		c->radio_vdev.fops = &mt6739_radio_fops;
++		c->radio_vdev.ioctl_ops = &mt6739_radio_ioctl_ops;
++		c->radio_vdev.release = video_device_release_empty;
++		c->radio_vdev.device_caps = V4L2_CAP_TUNER | V4L2_CAP_RADIO |
++					    V4L2_CAP_HW_FREQ_SEEK;
++		video_set_drvdata(&c->radio_vdev, c);
++		if (video_register_device(&c->radio_vdev, VFL_TYPE_RADIO, -1) == 0)
++			dev_info(&pdev->dev, "registered FM radio %s\n",
++				 video_device_node_name(&c->radio_vdev));
++	}
++
+ 	dev_info(&pdev->dev, "MT6739 CONSYS driver ready\n");
+ 	return 0;
+ }
