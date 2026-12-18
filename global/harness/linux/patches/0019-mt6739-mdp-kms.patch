@@ -1,0 +1,2058 @@
+
+--- a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c	2026-12-18 17:21:20.358863512 +0100
++++ b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c	2026-12-18 17:21:20.360624385 +0100
+@@ -1,12 +1,17 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Minimal KMS/DRM driver for MediaTek MT6739 DISP_OVL0.
++ * Full atomic multi-plane KMS/DRM driver for MediaTek MT6739 DISP_OVL0 + MDP.
+  *
+  * Reuses the active DSI0 / MIPITX / panel video-mode pipeline initialized by
+- * the bootloader (LK), exposing a single atomic KMS plane backed by
+- * drm_gem_dma_helper (physically contiguous dumb/PRIME buffers with arbitrary
+- * pitch and XRGB8888/ARGB8888/XBGR8888/ABGR8888 formats) and OVL0 frame-done
+- * vblank interrupts for tear-free double-buffered page flipping.
++ * the bootloader (LK), exposing:
++ *   - 4 hardware overlay planes (1 PRIMARY + 3 OVERLAY on DISP_OVL0 L0..L3)
++ *   - 16 pixel formats: RGB565, RGB888, BGR888, XRGB/ARGB/XBGR/ABGR/RGBX/RGBA/
++ *     BGRX/BGRA8888, packed YUYV/UYVY (native OVL0 HW CSC), and planar
++ *     NV12/NV21/YUV420 (via MT6739 MDP hardware offload)
++ *   - Per-plane alpha blending, cropping, positioning, zpos, BT.601/BT.709 CSC
++ *   - Hardware H/V flip & 180° rotation natively on OVL0
++ *   - Hardware scaling, 90°/270° rotation, and planar YUV via mt6739-mdp
++ *   - Hardware VBlank IRQ (OVL_FME_CPL_INT) for tear-free atomic page flips
+  */
+ 
+ #include <linux/clk.h>
+@@ -17,10 +22,16 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
++#include <linux/soc/mediatek/mt6739-mdp.h>
+ 
++#include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
++#include <drm/drm_blend.h>
++#include <drm/drm_color_mgmt.h>
+ #include <drm/drm_connector.h>
++#include <drm/drm_crtc.h>
+ #include <drm/drm_drv.h>
++#include <drm/drm_encoder.h>
+ #include <drm/drm_fb_dma_helper.h>
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_framebuffer.h>
+@@ -29,41 +40,69 @@
+ #include <drm/drm_gem_framebuffer_helper.h>
+ #include <drm/drm_modes.h>
+ #include <drm/drm_modeset_helper_vtables.h>
++#include <drm/drm_plane.h>
+ #include <drm/drm_probe_helper.h>
+-#include <drm/drm_simple_kms_helper.h>
+ #include <drm/drm_vblank.h>
+ 
++#define MT6739_OVL_NUM_LAYERS	4
++
+ #define OVL_INTEN		0x0004
+-#define OVL_FME_CPL_INT		BIT(1)
++#define   OVL_FME_CPL_INT	BIT(1)
+ #define OVL_INTSTA		0x0008
+ #define OVL_EN			0x000c
+ #define OVL_ROI_SIZE		0x0020
++#define OVL_ROI_BGCLR		0x0028
+ #define OVL_SRC_CON		0x002c
+-#define OVL_L0_CON		0x0030
+-#define OVL_L0_SRC_SIZE		0x0038
+-#define OVL_L0_OFFSET		0x003c
+-#define OVL_L0_PITCH_MSB	0x0040
+-#define OVL_L0_PITCH		0x0044
+-#define OVL_RDMA0_CTRL		0x00c0
+-#define OVL_L0_ADDR		0x0f40
++#define OVL_L_CON(n)		(0x0030 + (n) * 0x20)
++#define OVL_L_SRCKEY(n)		(0x0034 + (n) * 0x20)
++#define OVL_L_SRC_SIZE(n)	(0x0038 + (n) * 0x20)
++#define OVL_L_OFFSET(n)		(0x003c + (n) * 0x20)
++#define OVL_L_PITCH_MSB(n)	(0x0040 + (n) * 0x20)
++#define OVL_L_PITCH(n)		(0x0044 + (n) * 0x20)
++#define OVL_RDMA_CTRL(n)	(0x00c0 + (n) * 0x20)
++#define OVL_L_ADDR(n)		(0x0f40 + (n) * 0x20)
+ 
+ #define OVL_CON_ALPHA		0xff
+ #define OVL_CON_AEN		BIT(8)
+ #define OVL_CON_VIRT_FLIP	BIT(9)
+ #define OVL_CON_HORZ_FLIP	BIT(10)
++#define OVL_CON_CLRFMT_RGB565	(0 << 12)
++#define OVL_CON_CLRFMT_RGB888	(1 << 12)
+ #define OVL_CON_CLRFMT_ARGB8888	(2 << 12)
++#define OVL_CON_CLRFMT_RGBA8888	(3 << 12)
++#define OVL_CON_CLRFMT_UYVY	(4 << 12)
++#define OVL_CON_CLRFMT_YUYV	(5 << 12)
++#define OVL_CON_MTX_BT601	(6 << 16)
++#define OVL_CON_MTX_BT709	(7 << 16)
++#define OVL_CON_MTX_JPEG	(4 << 16)
++#define OVL_CON_CLRFMT_MAN	BIT(23)
+ #define OVL_CON_BYTE_SWAP	BIT(24)
++#define OVL_CON_RGB_SWAP	BIT(25)
+ #define OVL_CONST_BLEND		BIT(28)
+ 
++struct mt6739_ovl_plane {
++	struct drm_plane base;
++	unsigned int idx;
++	/* Ping-pong DMA scratch buffers for MDP-offloaded scaling/90/270/NV12 */
++	void *mdp_cpu[2];
++	dma_addr_t mdp_dma[2];
++	size_t mdp_size[2];
++	unsigned int mdp_slot;
++};
++
+ struct mt6739_ovl_drm {
+ 	struct drm_device drm;
+-	struct drm_simple_display_pipe pipe;
++	struct drm_crtc crtc;
++	struct drm_encoder encoder;
+ 	struct drm_connector connector;
++	struct mt6739_ovl_plane planes[MT6739_OVL_NUM_LAYERS];
+ 	void __iomem *regs;
+ 	struct clk *clk;
++	int irq;
+ 	u32 width;
+ 	u32 height;
+ 	bool flip_180;
++	u32 active_mask;
+ };
+ 
+ static inline struct mt6739_ovl_drm *to_ovl_drm(struct drm_device *drm)
+@@ -71,11 +110,416 @@
+ 	return container_of(drm, struct mt6739_ovl_drm, drm);
+ }
+ 
++static inline struct mt6739_ovl_plane *to_ovl_plane(struct drm_plane *plane)
++{
++	return container_of(plane, struct mt6739_ovl_plane, base);
++}
++
+ static const u32 mt6739_ovl_formats[] = {
+ 	DRM_FORMAT_XRGB8888,
+ 	DRM_FORMAT_ARGB8888,
+ 	DRM_FORMAT_XBGR8888,
+ 	DRM_FORMAT_ABGR8888,
++	DRM_FORMAT_RGBX8888,
++	DRM_FORMAT_RGBA8888,
++	DRM_FORMAT_BGRX8888,
++	DRM_FORMAT_BGRA8888,
++	DRM_FORMAT_RGB888,
++	DRM_FORMAT_BGR888,
++	DRM_FORMAT_RGB565,
++	DRM_FORMAT_YUYV,
++	DRM_FORMAT_UYVY,
++	DRM_FORMAT_NV12,
++	DRM_FORMAT_NV21,
++	DRM_FORMAT_YUV420,
++};
++
++static const u64 mt6739_ovl_modifiers[] = {
++	DRM_FORMAT_MOD_LINEAR,
++	DRM_FORMAT_MOD_INVALID,
++};
++
++static bool mt6739_fmt_is_planar_yuv(u32 fourcc)
++{
++	return fourcc == DRM_FORMAT_NV12 ||
++	       fourcc == DRM_FORMAT_NV21 ||
++	       fourcc == DRM_FORMAT_YUV420;
++}
++
++static bool mt6739_fmt_has_alpha(u32 fourcc)
++{
++	return fourcc == DRM_FORMAT_ARGB8888 ||
++	       fourcc == DRM_FORMAT_ABGR8888 ||
++	       fourcc == DRM_FORMAT_RGBA8888 ||
++	       fourcc == DRM_FORMAT_BGRA8888;
++}
++
++static u32 mt6739_ovl_fmt_con(u32 fourcc, enum drm_color_encoding enc,
++			      enum drm_color_range range)
++{
++	switch (fourcc) {
++	case DRM_FORMAT_RGB565:
++		return OVL_CON_CLRFMT_RGB565;
++	case DRM_FORMAT_RGB888:
++		return OVL_CON_CLRFMT_RGB888;
++	case DRM_FORMAT_BGR888:
++		return OVL_CON_CLRFMT_RGB888 | OVL_CON_CLRFMT_MAN | OVL_CON_RGB_SWAP;
++	case DRM_FORMAT_XRGB8888:
++	case DRM_FORMAT_ARGB8888:
++		return OVL_CON_CLRFMT_ARGB8888;
++	case DRM_FORMAT_XBGR8888:
++	case DRM_FORMAT_ABGR8888:
++		return OVL_CON_CLRFMT_ARGB8888 | OVL_CON_BYTE_SWAP;
++	case DRM_FORMAT_RGBX8888:
++	case DRM_FORMAT_RGBA8888:
++		return OVL_CON_CLRFMT_RGBA8888;
++	case DRM_FORMAT_BGRX8888:
++	case DRM_FORMAT_BGRA8888:
++		return OVL_CON_CLRFMT_RGBA8888 | OVL_CON_BYTE_SWAP;
++	case DRM_FORMAT_UYVY:
++		return OVL_CON_CLRFMT_UYVY |
++		       (range == DRM_COLOR_YCBCR_FULL_RANGE ? OVL_CON_MTX_JPEG :
++			(enc == DRM_COLOR_YCBCR_BT709 ? OVL_CON_MTX_BT709 :
++							OVL_CON_MTX_BT601));
++	case DRM_FORMAT_YUYV:
++		return OVL_CON_CLRFMT_YUYV |
++		       (range == DRM_COLOR_YCBCR_FULL_RANGE ? OVL_CON_MTX_JPEG :
++			(enc == DRM_COLOR_YCBCR_BT709 ? OVL_CON_MTX_BT709 :
++							OVL_CON_MTX_BT601));
++	default:
++		return OVL_CON_CLRFMT_ARGB8888;
++	}
++}
++
++static bool mt6739_plane_needs_mdp(const struct drm_plane_state *state)
++{
++	u32 src_w = drm_rect_width(&state->src) >> 16;
++	u32 src_h = drm_rect_height(&state->src) >> 16;
++	u32 dst_w = drm_rect_width(&state->dst);
++	u32 dst_h = drm_rect_height(&state->dst);
++	unsigned int rot = state->rotation & DRM_MODE_ROTATE_MASK;
++
++	if (mt6739_fmt_is_planar_yuv(state->fb->format->format))
++		return true;
++	if (rot == DRM_MODE_ROTATE_90 || rot == DRM_MODE_ROTATE_270)
++		return true;
++	if (src_w != dst_w || src_h != dst_h)
++		return true;
++	return false;
++}
++
++static int mt6739_ovl_ensure_mdp_buf(struct mt6739_ovl_drm *ovl,
++				     struct mt6739_ovl_plane *p,
++				     unsigned int slot, size_t need)
++{
++	if (p->mdp_size[slot] >= need && p->mdp_cpu[slot])
++		return 0;
++
++	if (p->mdp_cpu[slot]) {
++		dma_free_coherent(ovl->drm.dev, p->mdp_size[slot],
++				  p->mdp_cpu[slot], p->mdp_dma[slot]);
++		p->mdp_cpu[slot] = NULL;
++		p->mdp_size[slot] = 0;
++	}
++
++	need = PAGE_ALIGN(need);
++	p->mdp_cpu[slot] = dma_alloc_coherent(ovl->drm.dev, need,
++					      &p->mdp_dma[slot], GFP_KERNEL);
++	if (!p->mdp_cpu[slot])
++		return -ENOMEM;
++
++	p->mdp_size[slot] = need;
++	return 0;
++}
++
++static int mt6739_ovl_plane_atomic_check(struct drm_plane *plane,
++					 struct drm_atomic_state *state)
++{
++	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_crtc_state *crtc_state;
++	int min_scale, max_scale;
++
++	if (!new_state->crtc || !new_state->fb)
++		return 0;
++
++	crtc_state = drm_atomic_get_crtc_state(state, new_state->crtc);
++	if (IS_ERR(crtc_state))
++		return PTR_ERR(crtc_state);
++
++	if (mt6739_mdp_available()) {
++		min_scale = 1 << 12; /* 1/16x */
++		max_scale = 16 << 16; /* 16x */
++	} else {
++		min_scale = DRM_PLANE_NO_SCALING;
++		max_scale = DRM_PLANE_NO_SCALING;
++	}
++
++	return drm_atomic_helper_check_plane_state(new_state, crtc_state,
++						   min_scale, max_scale,
++						   true, true);
++}
++
++static void mt6739_ovl_plane_atomic_update(struct drm_plane *plane,
++					   struct drm_atomic_state *state)
++{
++	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
++	struct mt6739_ovl_drm *ovl = to_ovl_drm(plane->dev);
++	struct mt6739_ovl_plane *p = to_ovl_plane(plane);
++	struct drm_framebuffer *fb = new_state->fb;
++	unsigned int idx = p->idx;
++	u32 src_x, src_y, src_w, src_h;
++	u32 dst_x, dst_y, dst_w, dst_h;
++	u32 fourcc, pitch, addr, con, pitch_reg;
++	bool hflip, vflip, use_mdp;
++	u8 alpha;
++
++	if (!fb || !new_state->visible) {
++		ovl->active_mask &= ~BIT(idx);
++		writel_relaxed(0, ovl->regs + OVL_RDMA_CTRL(idx));
++		writel(ovl->active_mask, ovl->regs + OVL_SRC_CON);
++		return;
++	}
++
++	src_x = new_state->src.x1 >> 16;
++	src_y = new_state->src.y1 >> 16;
++	src_w = drm_rect_width(&new_state->src) >> 16;
++	src_h = drm_rect_height(&new_state->src) >> 16;
++	dst_x = new_state->dst.x1;
++	dst_y = new_state->dst.y1;
++	dst_w = drm_rect_width(&new_state->dst);
++	dst_h = drm_rect_height(&new_state->dst);
++	fourcc = fb->format->format;
++	alpha = new_state->alpha >> 8;
++
++	use_mdp = mt6739_plane_needs_mdp(new_state) && mt6739_mdp_available();
++
++	if (use_mdp) {
++		unsigned int slot = p->mdp_slot ^ 1;
++		u32 out_pitch = ALIGN(dst_w * 4, 16);
++		size_t need = (size_t)out_pitch * dst_h;
++		struct mt6739_mdp_job job;
++		int ret;
++
++		ret = mt6739_ovl_ensure_mdp_buf(ovl, p, slot, need);
++		if (ret) {
++			dev_err_ratelimited(ovl->drm.dev,
++					    "plane %u MDP alloc (%zu) failed\n",
++					    idx, need);
++			return;
++		}
++
++		memset(&job, 0, sizeof(job));
++		job.src_fourcc = fourcc;
++		job.src_w = fb->width;
++		job.src_h = fb->height;
++		job.crop_x = src_x;
++		job.crop_y = src_y;
++		job.crop_w = src_w;
++		job.crop_h = src_h;
++		{
++			struct drm_gem_dma_object *gem0 = drm_fb_dma_get_gem_obj(fb, 0);
++
++			job.src_addr[0] = gem0->dma_addr + fb->offsets[0];
++			job.src_pitch[0] = fb->pitches[0];
++			if (fb->format->num_planes >= 2) {
++				struct drm_gem_dma_object *gem1 = drm_fb_dma_get_gem_obj(fb, 1);
++
++				job.src_addr[1] = gem1->dma_addr + fb->offsets[1];
++				job.src_pitch[1] = fb->pitches[1];
++			}
++			if (fb->format->num_planes >= 3) {
++				struct drm_gem_dma_object *gem2 = drm_fb_dma_get_gem_obj(fb, 2);
++
++				job.src_addr[2] = gem2->dma_addr + fb->offsets[2];
++				job.src_pitch[2] = fb->pitches[2];
++			}
++		}
++
++		job.dst_fourcc = mt6739_fmt_has_alpha(fourcc) ?
++				 DRM_FORMAT_ARGB8888 : DRM_FORMAT_XRGB8888;
++		job.dst_w = dst_w;
++		job.dst_h = dst_h;
++		job.dst_addr[0] = p->mdp_dma[slot];
++		job.dst_pitch[0] = out_pitch;
++
++		switch (new_state->rotation & DRM_MODE_ROTATE_MASK) {
++		case DRM_MODE_ROTATE_90:
++			job.rotation = 90;
++			break;
++		case DRM_MODE_ROTATE_180:
++			job.rotation = 180;
++			break;
++		case DRM_MODE_ROTATE_270:
++			job.rotation = 270;
++			break;
++		default:
++			job.rotation = 0;
++			break;
++		}
++		job.hflip = !!(new_state->rotation & DRM_MODE_REFLECT_X);
++		job.vflip = !!(new_state->rotation & DRM_MODE_REFLECT_Y);
++		job.bt709 = (new_state->color_encoding == DRM_COLOR_YCBCR_BT709);
++		job.full_range = (new_state->color_range == DRM_COLOR_YCBCR_FULL_RANGE);
++
++		ret = mt6739_mdp_blit(&job);
++		if (ret) {
++			dev_err_ratelimited(ovl->drm.dev,
++					    "plane %u MDP blit failed: %d\n",
++					    idx, ret);
++			return;
++		}
++
++		p->mdp_slot = slot;
++		fourcc = job.dst_fourcc;
++		pitch = out_pitch;
++		addr = (u32)p->mdp_dma[slot];
++		hflip = ovl->flip_180;
++		vflip = ovl->flip_180;
++		if (ovl->flip_180) {
++			addr += (dst_h - 1) * pitch + dst_w * 4 - 1;
++			dst_x = ovl->width - dst_x - dst_w;
++			dst_y = ovl->height - dst_y - dst_h;
++		}
++	} else {
++		unsigned int rot = new_state->rotation & DRM_MODE_ROTATE_MASK;
++		u32 cpp = fb->format->cpp[0];
++
++		hflip = !!(new_state->rotation & DRM_MODE_REFLECT_X);
++		vflip = !!(new_state->rotation & DRM_MODE_REFLECT_Y);
++		if (rot == DRM_MODE_ROTATE_180) {
++			hflip = !hflip;
++			vflip = !vflip;
++		}
++		if (ovl->flip_180) {
++			hflip = !hflip;
++			vflip = !vflip;
++			dst_x = ovl->width - dst_x - dst_w;
++			dst_y = ovl->height - dst_y - dst_h;
++		}
++
++		pitch = fb->pitches[0];
++		addr = (u32)drm_fb_dma_get_gem_addr(fb, new_state, 0);
++		if (vflip)
++			addr += (dst_h - 1) * pitch;
++		if (hflip)
++			addr += dst_w * cpp - 1;
++	}
++
++	con = mt6739_ovl_fmt_con(fourcc, new_state->color_encoding,
++				 new_state->color_range);
++	con |= OVL_CON_AEN | alpha;
++	if (vflip)
++		con |= OVL_CON_VIRT_FLIP;
++	if (hflip)
++		con |= OVL_CON_HORZ_FLIP;
++
++	pitch_reg = pitch & 0xffff;
++	if (!mt6739_fmt_has_alpha(fourcc))
++		pitch_reg |= OVL_CONST_BLEND;
++
++	writel_relaxed(con, ovl->regs + OVL_L_CON(idx));
++	writel_relaxed((dst_h << 16) | dst_w, ovl->regs + OVL_L_SRC_SIZE(idx));
++	writel_relaxed((dst_y << 16) | dst_x, ovl->regs + OVL_L_OFFSET(idx));
++	writel_relaxed(pitch >> 16, ovl->regs + OVL_L_PITCH_MSB(idx));
++	writel_relaxed(pitch_reg, ovl->regs + OVL_L_PITCH(idx));
++	writel_relaxed(addr, ovl->regs + OVL_L_ADDR(idx));
++	writel_relaxed(1, ovl->regs + OVL_RDMA_CTRL(idx));
++
++	ovl->active_mask |= BIT(idx);
++	writel(ovl->active_mask, ovl->regs + OVL_SRC_CON);
++}
++
++static void mt6739_ovl_plane_atomic_disable(struct drm_plane *plane,
++					    struct drm_atomic_state *state)
++{
++	struct mt6739_ovl_drm *ovl = to_ovl_drm(plane->dev);
++	struct mt6739_ovl_plane *p = to_ovl_plane(plane);
++
++	ovl->active_mask &= ~BIT(p->idx);
++	writel_relaxed(0, ovl->regs + OVL_RDMA_CTRL(p->idx));
++	writel(ovl->active_mask, ovl->regs + OVL_SRC_CON);
++}
++
++static const struct drm_plane_helper_funcs mt6739_ovl_plane_helper_funcs = {
++	.atomic_check = mt6739_ovl_plane_atomic_check,
++	.atomic_update = mt6739_ovl_plane_atomic_update,
++	.atomic_disable = mt6739_ovl_plane_atomic_disable,
++};
++
++static const struct drm_plane_funcs mt6739_ovl_plane_funcs = {
++	.update_plane = drm_atomic_helper_update_plane,
++	.disable_plane = drm_atomic_helper_disable_plane,
++	.destroy = drm_plane_cleanup,
++	.reset = drm_atomic_helper_plane_reset,
++	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
++};
++
++static int mt6739_ovl_crtc_enable_vblank(struct drm_crtc *crtc)
++{
++	struct mt6739_ovl_drm *ovl = to_ovl_drm(crtc->dev);
++
++	writel(readl(ovl->regs + OVL_INTEN) | OVL_FME_CPL_INT,
++	       ovl->regs + OVL_INTEN);
++	return 0;
++}
++
++static void mt6739_ovl_crtc_disable_vblank(struct drm_crtc *crtc)
++{
++	struct mt6739_ovl_drm *ovl = to_ovl_drm(crtc->dev);
++
++	writel(readl(ovl->regs + OVL_INTEN) & ~OVL_FME_CPL_INT,
++	       ovl->regs + OVL_INTEN);
++}
++
++static void mt6739_ovl_crtc_atomic_flush(struct drm_crtc *crtc,
++					 struct drm_atomic_state *state)
++{
++	struct drm_pending_vblank_event *event = crtc->state->event;
++
++	if (!event)
++		return;
++
++	crtc->state->event = NULL;
++	spin_lock_irq(&crtc->dev->event_lock);
++	if (drm_crtc_vblank_get(crtc) == 0)
++		drm_crtc_arm_vblank_event(crtc, event);
++	else
++		drm_crtc_send_vblank_event(crtc, event);
++	spin_unlock_irq(&crtc->dev->event_lock);
++}
++
++static void mt6739_ovl_crtc_atomic_enable(struct drm_crtc *crtc,
++					  struct drm_atomic_state *state)
++{
++	drm_crtc_vblank_on(crtc);
++}
++
++static void mt6739_ovl_crtc_atomic_disable(struct drm_crtc *crtc,
++					   struct drm_atomic_state *state)
++{
++	drm_crtc_vblank_off(crtc);
++}
++
++static const struct drm_crtc_helper_funcs mt6739_ovl_crtc_helper_funcs = {
++	.atomic_flush = mt6739_ovl_crtc_atomic_flush,
++	.atomic_enable = mt6739_ovl_crtc_atomic_enable,
++	.atomic_disable = mt6739_ovl_crtc_atomic_disable,
++};
++
++static const struct drm_crtc_funcs mt6739_ovl_crtc_funcs = {
++	.set_config = drm_atomic_helper_set_config,
++	.page_flip = drm_atomic_helper_page_flip,
++	.destroy = drm_crtc_cleanup,
++	.reset = drm_atomic_helper_crtc_reset,
++	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
++	.enable_vblank = mt6739_ovl_crtc_enable_vblank,
++	.disable_vblank = mt6739_ovl_crtc_disable_vblank,
++};
++
++static const struct drm_encoder_funcs mt6739_ovl_encoder_funcs = {
++	.destroy = drm_encoder_cleanup,
+ };
+ 
+ static int mt6739_ovl_connector_get_modes(struct drm_connector *connector)
+@@ -115,54 +559,21 @@
+ 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+ };
+ 
+-static void mt6739_ovl_pipe_update(struct drm_simple_display_pipe *pipe,
+-				   struct drm_plane_state *old_state)
++static irqreturn_t mt6739_ovl_irq(int irq, void *dev_id)
+ {
+-	struct mt6739_ovl_drm *ovl = to_ovl_drm(pipe->crtc.dev);
+-	struct drm_plane_state *state = pipe->plane.state;
+-	struct drm_framebuffer *fb = state->fb;
+-	struct drm_pending_vblank_event *event;
+-
+-	if (fb) {
+-		dma_addr_t dma_addr = drm_fb_dma_get_gem_addr(fb, state, 0);
+-		u32 pitch = fb->pitches[0];
+-		u32 con = OVL_CON_CLRFMT_ARGB8888 | OVL_CON_AEN | OVL_CON_ALPHA;
+-		u32 addr = (u32)dma_addr;
+-
+-		if (fb->format->format == DRM_FORMAT_XBGR8888 ||
+-		    fb->format->format == DRM_FORMAT_ABGR8888)
+-			con |= OVL_CON_BYTE_SWAP;
++	struct mt6739_ovl_drm *ovl = dev_id;
++	u32 sta = readl(ovl->regs + OVL_INTSTA);
+ 
+-		if (ovl->flip_180) {
+-			con |= OVL_CON_VIRT_FLIP | OVL_CON_HORZ_FLIP;
+-			addr += (ovl->height - 1) * pitch + pitch - 1;
+-		}
++	if (!sta)
++		return IRQ_NONE;
+ 
+-		writel_relaxed(con, ovl->regs + OVL_L0_CON);
+-		writel_relaxed((ovl->height << 16) | ovl->width,
+-			       ovl->regs + OVL_L0_SRC_SIZE);
+-		writel_relaxed(0, ovl->regs + OVL_L0_OFFSET);
+-		writel_relaxed(pitch >> 16, ovl->regs + OVL_L0_PITCH_MSB);
+-		writel_relaxed((pitch & 0xffff) | OVL_CONST_BLEND,
+-			       ovl->regs + OVL_L0_PITCH);
+-		writel_relaxed(addr, ovl->regs + OVL_L0_ADDR);
+-		writel_relaxed(1, ovl->regs + OVL_RDMA0_CTRL);
+-		writel(1, ovl->regs + OVL_SRC_CON);
+-	}
++	writel(~sta, ovl->regs + OVL_INTSTA);
++	if (sta & OVL_FME_CPL_INT)
++		drm_crtc_handle_vblank(&ovl->crtc);
+ 
+-	spin_lock_irq(&pipe->crtc.dev->event_lock);
+-	event = pipe->crtc.state->event;
+-	if (event) {
+-		pipe->crtc.state->event = NULL;
+-		drm_crtc_send_vblank_event(&pipe->crtc, event);
+-	}
+-	spin_unlock_irq(&pipe->crtc.dev->event_lock);
++	return IRQ_HANDLED;
+ }
+ 
+-static const struct drm_simple_display_pipe_funcs mt6739_ovl_pipe_funcs = {
+-	.update = mt6739_ovl_pipe_update,
+-};
+-
+ static const struct drm_mode_config_funcs mt6739_ovl_mode_config_funcs = {
+ 	.fb_create = drm_gem_fb_create,
+ 	.atomic_check = drm_atomic_helper_check,
+@@ -174,9 +585,9 @@
+ static const struct drm_driver mt6739_ovl_driver = {
+ 	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
+ 	.name = "mediatek",
+-	.desc = "MediaTek MT6739 OVL0 minimal KMS",
++	.desc = "MediaTek MT6739 OVL0+MDP KMS",
+ 	.major = 1,
+-	.minor = 0,
++	.minor = 1,
+ 	.fops = &mt6739_ovl_fops,
+ 	DRM_GEM_DMA_DRIVER_OPS,
+ };
+@@ -186,7 +597,7 @@
+ 	struct device *dev = &pdev->dev;
+ 	struct mt6739_ovl_drm *ovl;
+ 	u32 roi, con;
+-	int ret;
++	int i, ret;
+ 
+ 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+ 	if (ret)
+@@ -202,11 +613,8 @@
+ 		return PTR_ERR(ovl->regs);
+ 
+ 	ovl->clk = devm_clk_get_optional(dev, NULL);
+-	if (IS_ERR(ovl->clk)) {
+-		dev_info(dev, "OVL0 clock unavailable (%ld), relying on bootloader clock\n",
+-			 PTR_ERR(ovl->clk));
++	if (IS_ERR(ovl->clk))
+ 		ovl->clk = NULL;
+-	}
+ 
+ 	pm_runtime_enable(dev);
+ 	ret = pm_runtime_resume_and_get(dev);
+@@ -224,9 +632,13 @@
+ 		ovl->width = 480;
+ 		ovl->height = 800;
+ 	}
+-	con = readl(ovl->regs + OVL_L0_CON);
++	con = readl(ovl->regs + OVL_L_CON(0));
+ 	ovl->flip_180 = (con & (OVL_CON_VIRT_FLIP | OVL_CON_HORZ_FLIP)) ==
+ 			(OVL_CON_VIRT_FLIP | OVL_CON_HORZ_FLIP);
++	ovl->active_mask = readl(ovl->regs + OVL_SRC_CON) & 0xf;
++
++	/* Black background behind transparent overlays */
++	writel_relaxed(0xff000000, ovl->regs + OVL_ROI_BGCLR);
+ 
+ 	ret = drmm_mode_config_init(&ovl->drm);
+ 	if (ret)
+@@ -234,10 +646,59 @@
+ 
+ 	ovl->drm.mode_config.min_width = 1;
+ 	ovl->drm.mode_config.min_height = 1;
+-	ovl->drm.mode_config.max_width = ovl->width;
+-	ovl->drm.mode_config.max_height = ovl->height;
++	ovl->drm.mode_config.max_width = 4096;
++	ovl->drm.mode_config.max_height = 4096;
+ 	ovl->drm.mode_config.funcs = &mt6739_ovl_mode_config_funcs;
+ 
++	for (i = 0; i < MT6739_OVL_NUM_LAYERS; i++) {
++		enum drm_plane_type ptype = (i == 0) ?
++			DRM_PLANE_TYPE_PRIMARY : DRM_PLANE_TYPE_OVERLAY;
++
++		ovl->planes[i].idx = i;
++		ret = drm_universal_plane_init(&ovl->drm, &ovl->planes[i].base,
++					       BIT(0), &mt6739_ovl_plane_funcs,
++					       mt6739_ovl_formats,
++					       ARRAY_SIZE(mt6739_ovl_formats),
++					       mt6739_ovl_modifiers, ptype,
++					       "ovl0-L%d", i);
++		if (ret)
++			goto err_clk;
++
++		drm_plane_helper_add(&ovl->planes[i].base,
++				     &mt6739_ovl_plane_helper_funcs);
++		drm_plane_create_alpha_property(&ovl->planes[i].base);
++		drm_plane_create_zpos_immutable_property(&ovl->planes[i].base, i);
++		drm_plane_create_rotation_property(&ovl->planes[i].base,
++						   DRM_MODE_ROTATE_0,
++						   DRM_MODE_ROTATE_0 |
++						   DRM_MODE_ROTATE_90 |
++						   DRM_MODE_ROTATE_180 |
++						   DRM_MODE_ROTATE_270 |
++						   DRM_MODE_REFLECT_X |
++						   DRM_MODE_REFLECT_Y);
++		drm_plane_create_color_properties(&ovl->planes[i].base,
++						  BIT(DRM_COLOR_YCBCR_BT601) |
++						  BIT(DRM_COLOR_YCBCR_BT709),
++						  BIT(DRM_COLOR_YCBCR_LIMITED_RANGE) |
++						  BIT(DRM_COLOR_YCBCR_FULL_RANGE),
++						  DRM_COLOR_YCBCR_BT601,
++						  DRM_COLOR_YCBCR_LIMITED_RANGE);
++	}
++
++	ret = drm_crtc_init_with_planes(&ovl->drm, &ovl->crtc,
++					&ovl->planes[0].base, NULL,
++					&mt6739_ovl_crtc_funcs, "ovl0");
++	if (ret)
++		goto err_clk;
++	drm_crtc_helper_add(&ovl->crtc, &mt6739_ovl_crtc_helper_funcs);
++
++	ovl->encoder.possible_crtcs = BIT(0);
++	ret = drm_encoder_init(&ovl->drm, &ovl->encoder,
++			       &mt6739_ovl_encoder_funcs,
++			       DRM_MODE_ENCODER_DSI, "dsi0");
++	if (ret)
++		goto err_clk;
++
+ 	ret = drm_connector_init(&ovl->drm, &ovl->connector,
+ 				 &mt6739_ovl_conn_funcs,
+ 				 DRM_MODE_CONNECTOR_DSI);
+@@ -245,21 +706,25 @@
+ 		goto err_clk;
+ 	drm_connector_helper_add(&ovl->connector,
+ 				 &mt6739_ovl_conn_helper_funcs);
++	drm_connector_attach_encoder(&ovl->connector, &ovl->encoder);
+ 
+-	static const u64 mt6739_ovl_modifiers[] = {
+-		DRM_FORMAT_MOD_LINEAR,
+-		DRM_FORMAT_MOD_INVALID,
+-	};
+-
+-	ret = drm_simple_display_pipe_init(&ovl->drm, &ovl->pipe,
+-					   &mt6739_ovl_pipe_funcs,
+-					   mt6739_ovl_formats,
+-					   ARRAY_SIZE(mt6739_ovl_formats),
+-					   mt6739_ovl_modifiers,
+-					   &ovl->connector);
++	ret = drm_vblank_init(&ovl->drm, 1);
+ 	if (ret)
+ 		goto err_clk;
+ 
++	/* Ensure OVL IRQ is quiet before requesting */
++	writel(0, ovl->regs + OVL_INTEN);
++	writel(0, ovl->regs + OVL_INTSTA);
++
++	ovl->irq = platform_get_irq_optional(pdev, 0);
++	if (ovl->irq > 0) {
++		ret = devm_request_irq(dev, ovl->irq, mt6739_ovl_irq, 0,
++				       "mt6739-ovl0", ovl);
++		if (ret)
++			dev_warn(dev, "vblank IRQ %d request failed: %d\n",
++				 ovl->irq, ret);
++	}
++
+ 	drm_mode_config_reset(&ovl->drm);
+ 
+ 	ret = drm_dev_register(&ovl->drm, 0);
+@@ -267,8 +732,9 @@
+ 		goto err_clk;
+ 
+ 	platform_set_drvdata(pdev, ovl);
+-	dev_info(dev, "MT6739 OVL0 minimal KMS: %ux%u (flip_180=%d)\n",
+-		 ovl->width, ovl->height, ovl->flip_180);
++	dev_info(dev, "MT6739 OVL0 KMS ready: %ux%u, %d planes, flip_180=%d, irq=%d\n",
++		 ovl->width, ovl->height, MT6739_OVL_NUM_LAYERS,
++		 ovl->flip_180, ovl->irq);
+ 	return 0;
+ 
+ err_clk:
+@@ -283,9 +749,21 @@
+ static void mt6739_ovl_remove(struct platform_device *pdev)
+ {
+ 	struct mt6739_ovl_drm *ovl = platform_get_drvdata(pdev);
++	int i, s;
+ 
+ 	drm_dev_unregister(&ovl->drm);
+ 	drm_atomic_helper_shutdown(&ovl->drm);
++
++	for (i = 0; i < MT6739_OVL_NUM_LAYERS; i++) {
++		for (s = 0; s < 2; s++) {
++			if (ovl->planes[i].mdp_cpu[s])
++				dma_free_coherent(ovl->drm.dev,
++						  ovl->planes[i].mdp_size[s],
++						  ovl->planes[i].mdp_cpu[s],
++						  ovl->planes[i].mdp_dma[s]);
++		}
++	}
++
+ 	clk_disable_unprepare(ovl->clk);
+ 	pm_runtime_put_sync(&pdev->dev);
+ 	pm_runtime_disable(&pdev->dev);
+@@ -307,5 +785,5 @@
+ };
+ module_platform_driver(mt6739_ovl_platform_driver);
+ 
+-MODULE_DESCRIPTION("MediaTek MT6739 OVL0 minimal KMS driver");
++MODULE_DESCRIPTION("MediaTek MT6739 OVL0+MDP atomic KMS driver");
+ MODULE_LICENSE("GPL");
+
+--- a/drivers/media/platform/mediatek/Kconfig	2026-12-18 17:21:20.354291802 +0100
++++ b/drivers/media/platform/mediatek/Kconfig	2026-12-18 17:21:20.362417537 +0100
+@@ -9,3 +9,14 @@
+ source "drivers/media/platform/mediatek/mt6739-camera/Kconfig"
+ source "drivers/media/platform/mediatek/vpu/Kconfig"
+ source "drivers/media/platform/mediatek/mdp3/Kconfig"
++
++config VIDEO_MEDIATEK_MT6739_MDP
++	tristate "MediaTek MT6739 MDP hardware blitter and V4L2 M2M driver"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on VIDEO_DEV
++	select V4L2_MEM2MEM_DEV
++	select VIDEOBUF2_DMA_CONTIG
++	help
++	  Enables the MediaTek MT6739 MDP (MDP_RDMA0 -> MDP_RSZ0 -> MDP_WROT0)
++	  hardware scaling, rotation, and color space conversion driver with
++	  both V4L2 M2M (/dev/video*) and in-kernel KMS offload support.
+
+--- a/drivers/media/platform/mediatek/Makefile	2026-12-18 17:21:20.354334592 +0100
++++ b/drivers/media/platform/mediatek/Makefile	2026-12-18 17:21:20.363825275 +0100
+@@ -6,3 +6,4 @@
+ obj-y += mt6739-camera/
+ obj-y += vpu/
+ obj-y += mdp3/
++obj-$(CONFIG_VIDEO_MEDIATEK_MT6739_MDP) += mt6739-mdp.o
+
+--- a/drivers/media/platform/mediatek/mt6739-mdp.c	1970-01-01 01:00:00.000000000 +0100
++++ b/drivers/media/platform/mediatek/mt6739-mdp.c	2026-12-18 17:21:20.364804389 +0100
+@@ -0,0 +1,1181 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6739 MDP (Media Data Path) Hardware Blitter & V4L2 M2M Driver
++ *
++ * Drives the MT6739 MDP_RDMA0 -> MDP_RSZ0 -> MDP_WROT0 direct-link pipeline
++ * for hardware color space conversion (RGB <-> YUV, packed & planar),
++ * cropping, polyphase scaling, and 0/90/180/270-degree rotation + H/V flip.
++ *
++ * Exposes:
++ *  - In-kernel mt6739_mdp_blit() API for mt6739_ovl_kms (plane scaling,
++ *    90/270 rotation, and NV12/NV21/YUV420 planar YUV offload).
++ *  - Standard V4L2 M2M /dev/video* device with vb2_dma_contig.
++ */
++
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_irq.h>
++#include <linux/platform_device.h>
++#include <linux/soc/mediatek/mt6739-mdp.h>
++
++#include <drm/drm_fourcc.h>
++
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-mem2mem.h>
++#include <media/videobuf2-dma-contig.h>
++#include <media/videobuf2-v4l2.h>
++
++/* Physical bases on MT6739 */
++#define MT6739_MMSYS_BASE		0x14000000
++#define MT6739_MDP_RDMA0_BASE		0x14004000
++#define MT6739_MDP_RSZ0_BASE		0x14005000
++#define MT6739_MDP_WROT0_BASE		0x14008000
++#define MT6739_MM_MUTEX_BASE		0x14001000
++#define MT6739_SMI_LARB0_BASE		0x14003000
++#define SMI_LARB_NON_SEC_CON(i)		(0x380 + (i) * 4)
++
++/* MMSYS_CONFIG registers (verified from MT6739 stock kernel) */
++#define MMSYS_CG_CON0			0x100
++#define MMSYS_CG_SET0			0x104
++#define MMSYS_CG_CLR0			0x108
++#define MMSYS_CG0_SMI_COMMON		BIT(0)
++#define MMSYS_CG0_SMI_LARB0		BIT(1)
++#define MMSYS_CG0_MDP_RDMA0		BIT(5)
++#define MMSYS_CG0_MDP_RSZ0		BIT(6)
++#define MMSYS_CG0_MDP_WROT0		BIT(9)
++
++#define MMSYS_MDP_RDMA0_MOUT_EN		0xf08
++#define MMSYS_MDP_PRZ0_MOUT_EN		0xf10
++#define MMSYS_MDP_WROT0_SEL_IN		0xf38
++#define MMSYS_MDP_PRZ0_SEL_IN		0xf3c
++
++/* MM_MUTEX registers */
++#define MUTEX_EN(n)			(0x20 + 0x20 * (n))
++#define MUTEX_RST(n)			(0x28 + 0x20 * (n))
++#define MUTEX_REG_2C(n)			(0x2c + 0x20 * (n))
++#define MUTEX_REG_30(n)			(0x30 + 0x20 * (n))
++
++/* MDP uses mutex slot 5 (slot 0 is active for DISP_OVL0->DSI0) */
++#define MDP_MUTEX_ID			5
++
++/* MDP_RDMA0 registers */
++#define MDP_RDMA_EN			0x000
++#define MDP_RDMA_RESET			0x008
++#define MDP_RDMA_INT_EN			0x010
++#define MDP_RDMA_INT_STA		0x018
++#define MDP_RDMA_CON			0x020
++#define MDP_RDMA_GMCIF_CON		0x028
++#define MDP_RDMA_SRC_CON		0x030
++#define MDP_RDMA_MF_BKGD_SIZE_IN_BYTE	0x060
++#define MDP_RDMA_MF_SRC_SIZE		0x070
++#define MDP_RDMA_MF_CLIP_SIZE		0x078
++#define MDP_RDMA_MF_OFFSET_1		0x080
++#define MDP_RDMA_SF_BKGD_SIZE_IN_BYTE	0x090
++#define MDP_RDMA_SRC_END_0		0x100
++#define MDP_RDMA_SRC_END_1		0x108
++#define MDP_RDMA_SRC_END_2		0x110
++#define MDP_RDMA_SRC_OFFSET_0		0x118
++#define MDP_RDMA_SRC_OFFSET_1		0x120
++#define MDP_RDMA_SRC_OFFSET_2		0x128
++#define MDP_RDMA_TRANSFORM_0		0x200
++#define MDP_RDMA_MON_STA_1		0x408
++#define MDP_RDMA_SRC_BASE_0		0xf00
++#define MDP_RDMA_SRC_BASE_1		0xf08
++#define MDP_RDMA_SRC_BASE_2		0xf10
++
++#define RDMA_CON_SIMPLE_MODE		BIT(4)
++#define RDMA_SRC_CON_SWAP		BIT(14)
++#define RDMA_SRC_CON_UNIFORM		BIT(17)
++#define RDMA_TRANSFORM_EN		BIT(16)
++#define RDMA_TRANSFORM_MAT_SHIFT	23
++
++/* MDP_RSZ0 registers */
++#define PRZ_ENABLE			0x000
++#define PRZ_CONTROL_1			0x004
++#define PRZ_CONTROL_2			0x008
++#define PRZ_INPUT_IMAGE			0x010
++#define PRZ_OUTPUT_IMAGE		0x014
++#define PRZ_HORI_COEFF_STEP		0x018
++#define PRZ_VERT_COEFF_STEP		0x01c
++#define PRZ_LUMA_HORI_INT_OFST		0x020
++#define PRZ_LUMA_HORI_SUB_OFST		0x024
++#define PRZ_LUMA_VERT_INT_OFST		0x028
++#define PRZ_LUMA_VERT_SUB_OFST		0x02c
++#define PRZ_CHROMA_HORI_INT_OFST	0x030
++#define PRZ_CHROMA_HORI_SUB_OFST	0x034
++
++/* MDP_WROT0 registers */
++#define VIDO_CTRL			0x000
++#define VIDO_MAIN_BUF_SIZE		0x008
++#define VIDO_SOFT_RST			0x010
++#define VIDO_SOFT_RST_STAT		0x014
++#define VIDO_INT_EN			0x018
++#define VIDO_INT			0x01c
++#define VIDO_CROP_OFST			0x020
++#define VIDO_TAR_SIZE			0x024
++#define VIDO_OFST_ADDR			0x02c
++#define VIDO_STRIDE			0x030
++#define VIDO_OFST_ADDR_C		0x038
++#define VIDO_STRIDE_C			0x03c
++#define VIDO_DITHER			0x054
++#define VIDO_OFST_ADDR_V		0x068
++#define VIDO_STRIDE_V			0x06c
++#define VIDO_RSV_1			0x070
++#define VIDO_IN_SIZE			0x078
++#define VIDO_ROT_EN			0x07c
++#define VIDO_FIFO_TEST			0x080
++#define VIDO_MAT_CTRL			0x084
++#define VIDO_BASE_ADDR			0xf00
++#define VIDO_BASE_ADDR_C		0xf04
++#define VIDO_BASE_ADDR_V		0xf08
++
++#define VIDO_CTRL_SWAP			BIT(14)
++#define VIDO_CTRL_ROT_SHIFT		20
++#define VIDO_CTRL_FLIP			BIT(24)
++#define VIDO_CTRL_UNIFORM		BIT(31)
++
++/* Hardware color format codes shared by MDP_RDMA and MDP_WROT */
++#define MDP_HW_FMT_RGB565		0
++#define MDP_HW_FMT_RGB888		1
++#define MDP_HW_FMT_RGBA8888		2
++#define MDP_HW_FMT_ARGB8888		3
++#define MDP_HW_FMT_UYVY			4
++#define MDP_HW_FMT_YUYV			5
++#define MDP_HW_FMT_I420			8
++#define MDP_HW_FMT_NV12			12
++
++/* CSC matrix IDs */
++#define MDP_CSC_RGB_TO_JPEG		0
++#define MDP_CSC_RGB_TO_BT601		2
++#define MDP_CSC_RGB_TO_BT709		3
++#define MDP_CSC_JPEG_TO_RGB		4
++#define MDP_CSC_BT601_TO_RGB		6
++#define MDP_CSC_BT709_TO_RGB		7
++
++struct mt6739_mdp_fmt_info {
++	u32 drm_fmt;
++	u32 v4l2_fmt;
++	u8 hw_fmt;
++	bool swap;
++	bool is_yuv;
++	u8 num_planes;
++	u8 bpp;		/* plane 0 bytes per pixel (or 1 for planar Y) */
++	u8 hsub;
++	u8 vsub;
++};
++
++static const struct mt6739_mdp_fmt_info mt6739_mdp_fmts[] = {
++	{ DRM_FORMAT_XRGB8888, V4L2_PIX_FMT_XBGR32,  MDP_HW_FMT_RGBA8888, false, false, 1, 4, 1, 1 },
++	{ DRM_FORMAT_ARGB8888, V4L2_PIX_FMT_ABGR32,  MDP_HW_FMT_RGBA8888, false, false, 1, 4, 1, 1 },
++	{ DRM_FORMAT_XBGR8888, V4L2_PIX_FMT_RGBX32,  MDP_HW_FMT_RGBA8888, true,  false, 1, 4, 1, 1 },
++	{ DRM_FORMAT_ABGR8888, V4L2_PIX_FMT_RGBA32,  MDP_HW_FMT_RGBA8888, true,  false, 1, 4, 1, 1 },
++	{ DRM_FORMAT_RGBX8888, V4L2_PIX_FMT_XRGB32,  MDP_HW_FMT_ARGB8888, false, false, 1, 4, 1, 1 },
++	{ DRM_FORMAT_RGBA8888, V4L2_PIX_FMT_ARGB32,  MDP_HW_FMT_ARGB8888, false, false, 1, 4, 1, 1 },
++	{ DRM_FORMAT_BGRX8888, V4L2_PIX_FMT_BGRX32,  MDP_HW_FMT_ARGB8888, true,  false, 1, 4, 1, 1 },
++	{ DRM_FORMAT_BGRA8888, V4L2_PIX_FMT_BGRA32,  MDP_HW_FMT_ARGB8888, true,  false, 1, 4, 1, 1 },
++	{ DRM_FORMAT_RGB888,   V4L2_PIX_FMT_BGR24,   MDP_HW_FMT_RGB888,   false, false, 1, 3, 1, 1 },
++	{ DRM_FORMAT_BGR888,   V4L2_PIX_FMT_RGB24,   MDP_HW_FMT_RGB888,   true,  false, 1, 3, 1, 1 },
++	{ DRM_FORMAT_RGB565,   V4L2_PIX_FMT_RGB565,  MDP_HW_FMT_RGB565,   false, false, 1, 2, 1, 1 },
++	{ DRM_FORMAT_YUYV,     V4L2_PIX_FMT_YUYV,    MDP_HW_FMT_YUYV,     false, true,  1, 2, 2, 1 },
++	{ DRM_FORMAT_UYVY,     V4L2_PIX_FMT_UYVY,    MDP_HW_FMT_UYVY,     false, true,  1, 2, 2, 1 },
++	{ DRM_FORMAT_NV12,     V4L2_PIX_FMT_NV12,    MDP_HW_FMT_NV12,     false, true,  2, 1, 2, 2 },
++	{ DRM_FORMAT_NV21,     V4L2_PIX_FMT_NV21,    MDP_HW_FMT_NV12,     true,  true,  2, 1, 2, 2 },
++	{ DRM_FORMAT_YUV420,   V4L2_PIX_FMT_YUV420,  MDP_HW_FMT_I420,     false, true,  3, 1, 2, 2 },
++};
++
++static const struct mt6739_mdp_fmt_info *find_fmt_drm(u32 drm_fmt)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(mt6739_mdp_fmts); i++)
++		if (mt6739_mdp_fmts[i].drm_fmt == drm_fmt)
++			return &mt6739_mdp_fmts[i];
++	return NULL;
++}
++
++static const struct mt6739_mdp_fmt_info *find_fmt_v4l2(u32 v4l2_fmt)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(mt6739_mdp_fmts); i++)
++		if (mt6739_mdp_fmts[i].v4l2_fmt == v4l2_fmt)
++			return &mt6739_mdp_fmts[i];
++	return NULL;
++}
++
++struct mt6739_mdp {
++	struct device *dev;
++	void __iomem *mmsys;
++	void __iomem *rdma;
++	void __iomem *rsz;
++	void __iomem *wrot;
++	void __iomem *mutex;
++	void __iomem *larb0;
++	int wrot_irq;
++	bool mutex_mod_at_30;
++
++	struct mutex hw_lock;
++	struct completion wrot_done;
++
++	/* V4L2 M2M state */
++	struct v4l2_device v4l2_dev;
++	struct v4l2_m2m_dev *m2m_dev;
++	struct video_device vdev;
++	struct mutex v4l2_lock;
++};
++
++struct mt6739_mdp_q_data {
++	u32 width;
++	u32 height;
++	u32 bytesperline;
++	u32 sizeimage;
++	const struct mt6739_mdp_fmt_info *fmt;
++	struct v4l2_rect crop;
++};
++
++struct mt6739_mdp_ctx {
++	struct v4l2_fh fh;
++	struct mt6739_mdp *mdp;
++	struct v4l2_ctrl_handler ctrl_handler;
++	struct mt6739_mdp_q_data q_out; /* source (OUTPUT) */
++	struct mt6739_mdp_q_data q_cap; /* destination (CAPTURE) */
++	u32 rotation;
++	bool hflip;
++	bool vflip;
++	bool bt709;
++	bool full_range;
++};
++
++static struct mt6739_mdp *g_mdp;
++
++static void mt6739_mdp_enable_clks(struct mt6739_mdp *mdp)
++{
++	u32 mask = MMSYS_CG0_SMI_COMMON | MMSYS_CG0_SMI_LARB0 |
++		   MMSYS_CG0_MDP_RDMA0 | MMSYS_CG0_MDP_RSZ0 |
++		   MMSYS_CG0_MDP_WROT0;
++
++	writel(mask, mdp->mmsys + MMSYS_CG_CLR0);
++}
++
++static void mt6739_mdp_reset_hw(struct mt6739_mdp *mdp)
++{
++	u32 val;
++
++	/* Reset RDMA0 */
++	writel(0, mdp->rdma + MDP_RDMA_EN);
++	writel(BIT(0), mdp->rdma + MDP_RDMA_RESET);
++	readl_poll_timeout_atomic(mdp->rdma + MDP_RDMA_MON_STA_1, val,
++				  (val & BIT(8)), 10, 2000);
++	writel(0, mdp->rdma + MDP_RDMA_RESET);
++
++	/* Reset RSZ0 */
++	writel(BIT(16), mdp->rsz + PRZ_ENABLE);
++	writel(0, mdp->rsz + PRZ_ENABLE);
++
++	/* Reset WROT0 */
++	writel(0, mdp->wrot + VIDO_ROT_EN);
++	writel(BIT(0), mdp->wrot + VIDO_SOFT_RST);
++	readl_poll_timeout_atomic(mdp->wrot + VIDO_SOFT_RST_STAT, val,
++				  (val & BIT(0)), 10, 2000);
++	writel(0, mdp->wrot + VIDO_SOFT_RST);
++	readl_poll_timeout_atomic(mdp->wrot + VIDO_SOFT_RST_STAT, val,
++				  !(val & BIT(0)), 10, 2000);
++}
++
++static void mt6739_mdp_config_rsz(struct mt6739_mdp *mdp,
++				  u32 in_w, u32 in_h, u32 out_w, u32 out_h)
++{
++	u32 ctrl1 = 0, ctrl2 = 0;
++	u32 step_x = 0, step_y = 0;
++	bool h_en = (in_w != out_w);
++	bool v_en = (in_h != out_h);
++
++	if (!h_en && !v_en) {
++		/* 1:1 pass-through (keep RSZ enabled so direct-link forwards pixels) */
++		writel(0, mdp->rsz + PRZ_CONTROL_1);
++		writel(0, mdp->rsz + PRZ_CONTROL_2);
++		writel((in_h << 16) | in_w, mdp->rsz + PRZ_INPUT_IMAGE);
++		writel((out_h << 16) | out_w, mdp->rsz + PRZ_OUTPUT_IMAGE);
++		writel(0, mdp->rsz + PRZ_HORI_COEFF_STEP);
++		writel(0, mdp->rsz + PRZ_VERT_COEFF_STEP);
++		writel(BIT(0), mdp->rsz + PRZ_ENABLE);
++		return;
++	}
++
++	if (h_en) {
++		ctrl1 |= BIT(0); /* HORIZONTAL_EN */
++		if (out_w * 2 >= in_w) {
++			/* 6-tap polyphase (ALGO=0, table=2) */
++			ctrl1 |= (2U << 16);
++			step_x = (u32)div_u64((u64)(in_w - 1) * 32768ULL + (out_w - 1) / 2,
++					      max(out_w - 1, 1U));
++		} else {
++			/* 4-tap source accumulation downscale (ALGO=1) */
++			ctrl1 |= (1U << 5);
++			step_x = (u32)div_u64((u64)out_w * 1048576ULL, in_w);
++		}
++	}
++
++	if (v_en) {
++		ctrl1 |= BIT(1); /* VERTICAL_EN */
++		if (out_h * 2 >= in_h) {
++			/* 6-tap polyphase (ALGO=0, table=2) */
++			ctrl1 |= (2U << 21);
++			step_y = (u32)div_u64((u64)(in_h - 1) * 32768ULL + (out_h - 1) / 2,
++					      max(out_h - 1, 1U));
++		} else {
++			/* 4-tap source accumulation downscale (ALGO=1) */
++			ctrl1 |= (1U << 7);
++			step_y = (u32)div_u64((u64)out_h * 1048576ULL, in_h);
++		}
++	}
++
++	/* Vertical first when horizontal upscaling + vertical downscaling */
++	if (out_w > in_w && out_h < in_h)
++		ctrl1 |= BIT(4);
++
++	writel(ctrl1, mdp->rsz + PRZ_CONTROL_1);
++	writel(ctrl2, mdp->rsz + PRZ_CONTROL_2);
++	writel((in_h << 16) | in_w, mdp->rsz + PRZ_INPUT_IMAGE);
++	writel((out_h << 16) | out_w, mdp->rsz + PRZ_OUTPUT_IMAGE);
++	writel(step_x & 0x007fffff, mdp->rsz + PRZ_HORI_COEFF_STEP);
++	writel(step_y & 0x007fffff, mdp->rsz + PRZ_VERT_COEFF_STEP);
++	writel(0, mdp->rsz + PRZ_LUMA_HORI_INT_OFST);
++	writel(0, mdp->rsz + PRZ_LUMA_HORI_SUB_OFST);
++	writel(0, mdp->rsz + PRZ_LUMA_VERT_INT_OFST);
++	writel(0, mdp->rsz + PRZ_LUMA_VERT_SUB_OFST);
++	writel(0, mdp->rsz + PRZ_CHROMA_HORI_INT_OFST);
++	writel(0, mdp->rsz + PRZ_CHROMA_HORI_SUB_OFST);
++	writel(BIT(0), mdp->rsz + PRZ_ENABLE);
++}
++
++bool mt6739_mdp_available(void)
++{
++	return g_mdp != NULL;
++}
++EXPORT_SYMBOL_GPL(mt6739_mdp_available);
++
++int mt6739_mdp_blit(const struct mt6739_mdp_job *job)
++{
++	struct mt6739_mdp *mdp = g_mdp;
++	const struct mt6739_mdp_fmt_info *sfmt, *dfmt;
++	u32 crop_x, crop_y, crop_w, crop_h;
++	u32 rsz_out_w, rsz_out_h;
++	u32 rot_code = 0;
++	bool hw_flip = false;
++	u32 src_con, rdma_trans = 0;
++	u32 vido_ctrl, vido_mat = 0;
++	u32 off0, off1 = 0, off2 = 0;
++	u32 sz0, sz1 = 0, sz2 = 0;
++	u32 mutex_mod_reg, mutex_sof_reg;
++	u32 mutex_mod;
++	int ret = 0;
++
++	if (!mdp)
++		return -ENODEV;
++	if (!job || !job->src_w || !job->src_h || !job->dst_w || !job->dst_h)
++		return -EINVAL;
++
++	sfmt = find_fmt_drm(job->src_fourcc);
++	dfmt = find_fmt_drm(job->dst_fourcc);
++	if (!sfmt || !dfmt)
++		return -EINVAL;
++
++	crop_w = job->crop_w ? job->crop_w : job->src_w;
++	crop_h = job->crop_h ? job->crop_h : job->src_h;
++	crop_x = job->crop_x;
++	crop_y = job->crop_y;
++
++	/* Align YUV subsampled crop coordinates */
++	if (sfmt->hsub > 1) {
++		crop_x &= ~1U;
++		crop_w = max(crop_w & ~1U, 2U);
++	}
++	if (sfmt->vsub > 1) {
++		crop_y &= ~1U;
++		crop_h = max(crop_h & ~1U, 2U);
++	}
++	if (crop_x + crop_w > job->src_w || crop_y + crop_h > job->src_h)
++		return -EINVAL;
++
++	/*
++	 * Compose rotation + H/V flip into WROT's {rot_code (0/90/180/270 CW), hflip}:
++	 * V-flip == 180° rotation + H-flip.
++	 */
++	{
++		u32 deg = job->rotation % 360;
++		bool hf = job->hflip;
++
++		if (job->vflip) {
++			deg = (deg + 180) % 360;
++			hf = !hf;
++		}
++		switch (deg) {
++		case 0:   rot_code = 0; break;
++		case 90:  rot_code = 1; break;
++		case 180: rot_code = 2; break;
++		case 270: rot_code = 3; break;
++		default:  return -EINVAL;
++		}
++		hw_flip = hf;
++	}
++
++	/*
++	 * WROT receives pre-rotation dimensions from RSZ.
++	 * For 90°/270° rotation, RSZ outputs (dst_h x dst_w) so WROT rotates
++	 * it into the final (dst_w x dst_h) buffer.
++	 */
++	if (rot_code == 1 || rot_code == 3) {
++		rsz_out_w = job->dst_h;
++		rsz_out_h = job->dst_w;
++	} else {
++		rsz_out_w = job->dst_w;
++		rsz_out_h = job->dst_h;
++	}
++
++	/* Compute source plane byte offsets for crop */
++	off0 = crop_y * job->src_pitch[0] + crop_x * sfmt->bpp;
++	sz0 = job->src_pitch[0] * job->src_h;
++	if (sfmt->num_planes == 2) {
++		/* NV12/NV21: 2 bytes per chroma pair (U,V) */
++		off1 = (crop_y / sfmt->vsub) * job->src_pitch[1] +
++		       (crop_x / sfmt->hsub) * 2;
++		sz1 = job->src_pitch[1] * (job->src_h / sfmt->vsub);
++	} else if (sfmt->num_planes == 3) {
++		/* YUV420: 1 byte per U and V sample */
++		off1 = (crop_y / sfmt->vsub) * job->src_pitch[1] +
++		       (crop_x / sfmt->hsub);
++		off2 = (crop_y / sfmt->vsub) * job->src_pitch[2] +
++		       (crop_x / sfmt->hsub);
++		sz1 = job->src_pitch[1] * (job->src_h / sfmt->vsub);
++		sz2 = job->src_pitch[2] * (job->src_h / sfmt->vsub);
++	}
++
++	mutex_lock(&mdp->hw_lock);
++
++	mt6739_mdp_enable_clks(mdp);
++	if (mdp->larb0) {
++		int i;
++		for (i = 0; i < 8; i++)
++			writel(readl(mdp->larb0 + SMI_LARB_NON_SEC_CON(i)) & ~BIT(0),
++			       mdp->larb0 + SMI_LARB_NON_SEC_CON(i));
++	}
++	mt6739_mdp_reset_hw(mdp);
++
++	/*
++	 * Configure MMSYS direct-link path:
++	 *   MDP_RDMA0 -> MDP_RSZ0 -> MDP_WROT0
++	 */
++	writel(BIT(0), mdp->mmsys + MMSYS_MDP_RDMA0_MOUT_EN); /* RDMA0 -> PRZ0 */
++	writel(1,      mdp->mmsys + MMSYS_MDP_PRZ0_SEL_IN);   /* PRZ0 <- RDMA0 */
++	writel(BIT(1), mdp->mmsys + MMSYS_MDP_PRZ0_MOUT_EN);  /* PRZ0 -> WROT0 */
++	writel(0,      mdp->mmsys + MMSYS_MDP_WROT0_SEL_IN);  /* WROT0 <- PRZ0 */
++
++	/* Configure MDP_RDMA0 */
++	writel(0x00010071, mdp->rdma + MDP_RDMA_GMCIF_CON);
++	writel(RDMA_CON_SIMPLE_MODE, mdp->rdma + MDP_RDMA_CON);
++
++	src_con = RDMA_SRC_CON_UNIFORM | (sfmt->hw_fmt & 0xf);
++	if (sfmt->swap)
++		src_con |= RDMA_SRC_CON_SWAP;
++	writel(src_con, mdp->rdma + MDP_RDMA_SRC_CON);
++
++	writel(lower_32_bits(job->src_addr[0]), mdp->rdma + MDP_RDMA_SRC_BASE_0);
++	writel(lower_32_bits(job->src_addr[1]), mdp->rdma + MDP_RDMA_SRC_BASE_1);
++	writel(lower_32_bits(job->src_addr[2]), mdp->rdma + MDP_RDMA_SRC_BASE_2);
++	writel(lower_32_bits(job->src_addr[0] + sz0), mdp->rdma + MDP_RDMA_SRC_END_0);
++	writel(lower_32_bits(job->src_addr[1] + sz1), mdp->rdma + MDP_RDMA_SRC_END_1);
++	writel(lower_32_bits(job->src_addr[2] + sz2), mdp->rdma + MDP_RDMA_SRC_END_2);
++
++	writel(off0, mdp->rdma + MDP_RDMA_SRC_OFFSET_0);
++	writel(off1, mdp->rdma + MDP_RDMA_SRC_OFFSET_1);
++	writel(off2, mdp->rdma + MDP_RDMA_SRC_OFFSET_2);
++
++	writel(job->src_pitch[0], mdp->rdma + MDP_RDMA_MF_BKGD_SIZE_IN_BYTE);
++	writel(job->src_pitch[1], mdp->rdma + MDP_RDMA_SF_BKGD_SIZE_IN_BYTE);
++	writel((crop_h << 16) | crop_w, mdp->rdma + MDP_RDMA_MF_SRC_SIZE);
++	writel((crop_h << 16) | crop_w, mdp->rdma + MDP_RDMA_MF_CLIP_SIZE);
++	writel(0, mdp->rdma + MDP_RDMA_MF_OFFSET_1);
++
++	/*
++	 * Color Space Conversion:
++	 *  - RGB -> RGB or YUV -> YUV: bypass both RDMA and WROT CSC (lossless)
++	 *  - YUV -> RGB: RDMA passes YUV, WROT converts YUV -> RGB
++	 *  - RGB -> YUV: RDMA converts RGB -> YUV, WROT passes YUV
++	 */
++	if (!sfmt->is_yuv && dfmt->is_yuv) {
++		u32 mat = job->full_range ? MDP_CSC_RGB_TO_JPEG :
++			  (job->bt709 ? MDP_CSC_RGB_TO_BT709 : MDP_CSC_RGB_TO_BT601);
++		rdma_trans = RDMA_TRANSFORM_EN | (mat << RDMA_TRANSFORM_MAT_SHIFT);
++	}
++	writel(rdma_trans, mdp->rdma + MDP_RDMA_TRANSFORM_0);
++
++	/* Configure MDP_RSZ0 */
++	mt6739_mdp_config_rsz(mdp, crop_w, crop_h, rsz_out_w, rsz_out_h);
++
++	/* Configure MDP_WROT0 */
++	writel(lower_32_bits(job->dst_addr[0]), mdp->wrot + VIDO_BASE_ADDR);
++	writel(lower_32_bits(job->dst_addr[1]), mdp->wrot + VIDO_BASE_ADDR_C);
++	writel(lower_32_bits(job->dst_addr[2]), mdp->wrot + VIDO_BASE_ADDR_V);
++	/*
++	 * Compute WROT destination starting offset for rotation/flip:
++	 *  - y_rev (180° / 270°): y walks bottom-to-top -> start at last row
++	 *  - x_rev (90° / 180° / H-flip): x walks right-to-left -> WROT expects
++	 *    offset pointing to the last byte of the first pixel (+ bpp - 1)
++	 */
++	{
++		bool x_rev = (rot_code == 1 || rot_code == 2) ^ hw_flip;
++		u32 dofst0 = 0, dofst1 = 0, dofst2 = 0;
++
++		if (rot_code == 2 || rot_code == 3) {
++			dofst0 = (job->dst_h - 1) * job->dst_pitch[0];
++			if (dfmt->num_planes >= 2)
++				dofst1 = (job->dst_h / dfmt->vsub - 1) * job->dst_pitch[1];
++			if (dfmt->num_planes >= 3)
++				dofst2 = (job->dst_h / dfmt->vsub - 1) * job->dst_pitch[2];
++		}
++		if (x_rev && dfmt->bpp > 1)
++			dofst0 += dfmt->bpp - 1;
++		writel(dofst0, mdp->wrot + VIDO_OFST_ADDR);
++		writel(dofst1, mdp->wrot + VIDO_OFST_ADDR_C);
++		writel(dofst2, mdp->wrot + VIDO_OFST_ADDR_V);
++	}
++	writel(job->dst_pitch[0] & 0xffff, mdp->wrot + VIDO_STRIDE);
++	writel(job->dst_pitch[1] & 0xffff, mdp->wrot + VIDO_STRIDE_C);
++	writel(job->dst_pitch[2] & 0xffff, mdp->wrot + VIDO_STRIDE_V);
++	writel((rsz_out_h << 16) | rsz_out_w, mdp->wrot + VIDO_IN_SIZE);
++	writel((rsz_out_h << 16) | rsz_out_w, mdp->wrot + VIDO_TAR_SIZE);
++	writel(0, mdp->wrot + VIDO_CROP_OFST);
++	writel((rsz_out_w << 16) | (16U << 8), mdp->wrot + VIDO_MAIN_BUF_SIZE);
++
++	vido_ctrl = VIDO_CTRL_UNIFORM | (dfmt->hw_fmt & 0xf) |
++		    (rot_code << VIDO_CTRL_ROT_SHIFT);
++	if (dfmt->swap)
++		vido_ctrl |= VIDO_CTRL_SWAP;
++	if (hw_flip)
++		vido_ctrl |= VIDO_CTRL_FLIP;
++	writel(vido_ctrl, mdp->wrot + VIDO_CTRL);
++	dev_dbg(mdp->dev, "blit: %ux%u->%ux%u rot=%u ctrl=0x%x(rb=0x%x)\n",
++		job->src_w, job->src_h, job->dst_w, job->dst_h,
++		job->rotation, vido_ctrl, readl(mdp->wrot + VIDO_CTRL));
++
++	if (sfmt->is_yuv && !dfmt->is_yuv) {
++		u32 mat = job->full_range ? MDP_CSC_JPEG_TO_RGB :
++			  (job->bt709 ? MDP_CSC_BT709_TO_RGB : MDP_CSC_BT601_TO_RGB);
++		vido_mat = BIT(0) | (mat << 4);
++	}
++	writel(vido_mat, mdp->wrot + VIDO_MAT_CTRL);
++	writel(0xff000000, mdp->wrot + VIDO_DITHER);
++	writel(BIT(31), mdp->wrot + VIDO_RSV_1);
++
++	/* Clear and arm RDMA frame-complete status */
++	writel(0, mdp->rdma + MDP_RDMA_INT_STA);
++	writel(BIT(0), mdp->rdma + MDP_RDMA_INT_EN);
++	writel(0, mdp->wrot + VIDO_INT);
++	writel(BIT(0), mdp->wrot + VIDO_INT_EN);
++
++	/* Enable pipeline engines (preserve upper default bits) */
++	writel(readl(mdp->wrot + VIDO_ROT_EN) | BIT(0), mdp->wrot + VIDO_ROT_EN);
++	writel(readl(mdp->rdma + MDP_RDMA_EN) | BIT(0), mdp->rdma + MDP_RDMA_EN);
++
++	/* Trigger single-shot SOF via MM_MUTEX slot 5 */
++	mutex_mod_reg = mdp->mutex_mod_at_30 ?
++			MUTEX_REG_30(MDP_MUTEX_ID) : MUTEX_REG_2C(MDP_MUTEX_ID);
++	mutex_sof_reg = mdp->mutex_mod_at_30 ?
++			MUTEX_REG_2C(MDP_MUTEX_ID) : MUTEX_REG_30(MDP_MUTEX_ID);
++	mutex_mod = BIT(0) | BIT(1) | BIT(2) | BIT(4) | BIT(7);
++	writel(0, mdp->mutex + MUTEX_EN(MDP_MUTEX_ID));
++	writel(mutex_mod, mdp->mutex + mutex_mod_reg);
++	writel(0, mdp->mutex + mutex_sof_reg); /* SINGLE_MODE SOF */
++	writel(BIT(0), mdp->mutex + MUTEX_EN(MDP_MUTEX_ID));
++
++	/* Poll for RDMA frame-complete (then brief drain for WROT tail) */
++	{
++		u32 rsta = 0;
++		ret = readl_poll_timeout(mdp->rdma + MDP_RDMA_INT_STA, rsta,
++					 (rsta & BIT(0)), 20, 100000);
++		if (ret) {
++			dev_err(mdp->dev, "MDP RDMA timeout (rsta=0x%x)\n", rsta);
++		} else {
++			udelay(200);
++		}
++		writel(0, mdp->rdma + MDP_RDMA_INT_STA);
++		writel(0, mdp->rdma + MDP_RDMA_INT_EN);
++		writel(0, mdp->wrot + VIDO_INT);
++	}
++
++	/* Tear down single-shot pipeline */
++	writel(0, mdp->mutex + MUTEX_EN(MDP_MUTEX_ID));
++	writel(0, mdp->wrot + VIDO_INT_EN);
++	writel(readl(mdp->wrot + VIDO_ROT_EN) & ~BIT(0), mdp->wrot + VIDO_ROT_EN);
++	writel(readl(mdp->rdma + MDP_RDMA_EN) & ~BIT(0), mdp->rdma + MDP_RDMA_EN);
++	writel(0, mdp->rsz + PRZ_ENABLE);
++
++	mutex_unlock(&mdp->hw_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mt6739_mdp_blit);
++
++/* =========================================================================
++ * V4L2 M2M Interface (/dev/video*)
++ * ========================================================================= */
++
++static struct mt6739_mdp_ctx *fh_to_ctx(struct v4l2_fh *fh)
++{
++	return container_of(fh, struct mt6739_mdp_ctx, fh);
++}
++
++static struct mt6739_mdp_q_data *get_q_data(struct mt6739_mdp_ctx *ctx,
++					    enum v4l2_buf_type type)
++{
++	if (V4L2_TYPE_IS_OUTPUT(type))
++		return &ctx->q_out;
++	return &ctx->q_cap;
++}
++
++static void calc_q_sizes(struct mt6739_mdp_q_data *q)
++{
++	const struct mt6739_mdp_fmt_info *f = q->fmt;
++
++	q->width = clamp_t(u32, q->width, 16, 4096);
++	q->height = clamp_t(u32, q->height, 16, 4096);
++	if (f->hsub > 1)
++		q->width = ALIGN(q->width, 2);
++	if (f->vsub > 1)
++		q->height = ALIGN(q->height, 2);
++
++	q->bytesperline = ALIGN(q->width * f->bpp, 16);
++	if (f->num_planes == 1)
++		q->sizeimage = q->bytesperline * q->height;
++	else
++		/* 4:2:0 planar/semi-planar: Y + UV = 1.5x Y plane */
++		q->sizeimage = q->bytesperline * q->height * 3 / 2;
++}
++
++static void fill_plane_addrs(dma_addr_t base, const struct mt6739_mdp_q_data *q,
++			     dma_addr_t addr[3], u32 pitch[3])
++{
++	const struct mt6739_mdp_fmt_info *f = q->fmt;
++	u32 y_size = q->bytesperline * q->height;
++
++	addr[0] = base;
++	pitch[0] = q->bytesperline;
++	if (f->num_planes == 2) {
++		addr[1] = base + y_size;
++		pitch[1] = q->bytesperline;
++		addr[2] = 0;
++		pitch[2] = 0;
++	} else if (f->num_planes == 3) {
++		u32 uv_pitch = q->bytesperline / 2;
++		u32 uv_size = uv_pitch * (q->height / 2);
++
++		addr[1] = base + y_size;
++		pitch[1] = uv_pitch;
++		addr[2] = base + y_size + uv_size;
++		pitch[2] = uv_pitch;
++	} else {
++		addr[1] = addr[2] = 0;
++		pitch[1] = pitch[2] = 0;
++	}
++}
++
++static void mt6739_mdp_device_run(void *priv)
++{
++	struct mt6739_mdp_ctx *ctx = priv;
++	struct mt6739_mdp *mdp = ctx->mdp;
++	struct vb2_v4l2_buffer *src_buf, *dst_buf;
++	struct mt6739_mdp_job job = {};
++	dma_addr_t src_dma, dst_dma;
++	int ret;
++
++	src_buf = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
++	dst_buf = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
++
++	src_dma = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 0);
++	dst_dma = vb2_dma_contig_plane_dma_addr(&dst_buf->vb2_buf, 0);
++
++	job.src_fourcc = ctx->q_out.fmt->drm_fmt;
++	job.src_w = ctx->q_out.width;
++	job.src_h = ctx->q_out.height;
++	job.crop_x = ctx->q_out.crop.left;
++	job.crop_y = ctx->q_out.crop.top;
++	job.crop_w = ctx->q_out.crop.width;
++	job.crop_h = ctx->q_out.crop.height;
++	fill_plane_addrs(src_dma, &ctx->q_out, job.src_addr, job.src_pitch);
++
++	job.dst_fourcc = ctx->q_cap.fmt->drm_fmt;
++	job.dst_w = ctx->q_cap.width;
++	job.dst_h = ctx->q_cap.height;
++	fill_plane_addrs(dst_dma, &ctx->q_cap, job.dst_addr, job.dst_pitch);
++
++	job.rotation = ctx->rotation;
++	job.hflip = ctx->hflip;
++	job.vflip = ctx->vflip;
++	job.bt709 = ctx->bt709;
++	job.full_range = ctx->full_range;
++
++	ret = mt6739_mdp_blit(&job);
++
++	src_buf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
++	dst_buf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
++	dst_buf->vb2_buf.timestamp = src_buf->vb2_buf.timestamp;
++	dst_buf->timecode = src_buf->timecode;
++	dst_buf->flags = src_buf->flags;
++	vb2_set_plane_payload(&dst_buf->vb2_buf, 0, ctx->q_cap.sizeimage);
++
++	v4l2_m2m_buf_done(src_buf, ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
++	v4l2_m2m_buf_done(dst_buf, ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
++	v4l2_m2m_job_finish(mdp->m2m_dev, ctx->fh.m2m_ctx);
++}
++
++static const struct v4l2_m2m_ops mt6739_mdp_m2m_ops = {
++	.device_run = mt6739_mdp_device_run,
++};
++
++static int mt6739_mdp_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
++				  unsigned int *nplanes, unsigned int sizes[],
++				  struct device *alloc_devs[])
++{
++	struct mt6739_mdp_ctx *ctx = vb2_get_drv_priv(vq);
++	struct mt6739_mdp_q_data *q = get_q_data(ctx, vq->type);
++
++	if (*nplanes)
++		return sizes[0] < q->sizeimage ? -EINVAL : 0;
++
++	*nplanes = 1;
++	sizes[0] = q->sizeimage;
++	return 0;
++}
++
++static int mt6739_mdp_buf_prepare(struct vb2_buffer *vb)
++{
++	struct mt6739_mdp_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++	struct mt6739_mdp_q_data *q = get_q_data(ctx, vb->vb2_queue->type);
++
++	if (vb2_plane_size(vb, 0) < q->sizeimage)
++		return -EINVAL;
++	vb2_set_plane_payload(vb, 0, q->sizeimage);
++	return 0;
++}
++
++static void mt6739_mdp_buf_queue(struct vb2_buffer *vb)
++{
++	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
++	struct mt6739_mdp_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++
++	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, vbuf);
++}
++
++static const struct vb2_ops mt6739_mdp_vb2_ops = {
++	.queue_setup     = mt6739_mdp_queue_setup,
++	.buf_prepare     = mt6739_mdp_buf_prepare,
++	.buf_queue       = mt6739_mdp_buf_queue,
++	.wait_prepare    = vb2_ops_wait_prepare,
++	.wait_finish     = vb2_ops_wait_finish,
++};
++
++static int mt6739_mdp_queue_init(void *priv, struct vb2_queue *src_vq,
++				 struct vb2_queue *dst_vq)
++{
++	struct mt6739_mdp_ctx *ctx = priv;
++	int ret;
++
++	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
++	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
++	src_vq->drv_priv = ctx;
++	src_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	src_vq->ops = &mt6739_mdp_vb2_ops;
++	src_vq->mem_ops = &vb2_dma_contig_memops;
++	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	src_vq->lock = &ctx->mdp->v4l2_lock;
++	src_vq->dev = ctx->mdp->dev;
++	ret = vb2_queue_init(src_vq);
++	if (ret)
++		return ret;
++
++	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
++	dst_vq->drv_priv = ctx;
++	dst_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	dst_vq->ops = &mt6739_mdp_vb2_ops;
++	dst_vq->mem_ops = &vb2_dma_contig_memops;
++	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	dst_vq->lock = &ctx->mdp->v4l2_lock;
++	dst_vq->dev = ctx->mdp->dev;
++	return vb2_queue_init(dst_vq);
++}
++
++static int mt6739_mdp_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct mt6739_mdp_ctx *ctx =
++		container_of(ctrl->handler, struct mt6739_mdp_ctx, ctrl_handler);
++
++	switch (ctrl->id) {
++	case V4L2_CID_ROTATE:
++		ctx->rotation = ctrl->val;
++		break;
++	case V4L2_CID_HFLIP:
++		ctx->hflip = ctrl->val;
++		break;
++	case V4L2_CID_VFLIP:
++		ctx->vflip = ctrl->val;
++		break;
++	default:
++		return -EINVAL;
++	}
++	return 0;
++}
++
++static const struct v4l2_ctrl_ops mt6739_mdp_ctrl_ops = {
++	.s_ctrl = mt6739_mdp_s_ctrl,
++};
++
++static int mt6739_mdp_querycap(struct file *file, void *priv,
++			       struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, "mt6739-mdp", sizeof(cap->driver));
++	strscpy(cap->card, "MediaTek MT6739 MDP", sizeof(cap->card));
++	strscpy(cap->bus_info, "platform:mt6739-mdp", sizeof(cap->bus_info));
++	return 0;
++}
++
++static int mt6739_mdp_enum_fmt(struct file *file, void *priv,
++			       struct v4l2_fmtdesc *f)
++{
++	if (f->index >= ARRAY_SIZE(mt6739_mdp_fmts))
++		return -EINVAL;
++	f->pixelformat = mt6739_mdp_fmts[f->index].v4l2_fmt;
++	return 0;
++}
++
++static int mt6739_mdp_g_fmt(struct file *file, void *priv,
++			    struct v4l2_format *f)
++{
++	struct mt6739_mdp_ctx *ctx = fh_to_ctx(file_to_v4l2_fh(file));
++	struct mt6739_mdp_q_data *q = get_q_data(ctx, f->type);
++
++	f->fmt.pix.width = q->width;
++	f->fmt.pix.height = q->height;
++	f->fmt.pix.pixelformat = q->fmt->v4l2_fmt;
++	f->fmt.pix.field = V4L2_FIELD_NONE;
++	f->fmt.pix.bytesperline = q->bytesperline;
++	f->fmt.pix.sizeimage = q->sizeimage;
++	f->fmt.pix.colorspace = V4L2_COLORSPACE_SRGB;
++	return 0;
++}
++
++static int mt6739_mdp_try_fmt(struct file *file, void *priv,
++			      struct v4l2_format *f)
++{
++	const struct mt6739_mdp_fmt_info *fmt = find_fmt_v4l2(f->fmt.pix.pixelformat);
++	struct mt6739_mdp_q_data tmp = {};
++
++	if (!fmt)
++		fmt = &mt6739_mdp_fmts[0];
++
++	tmp.width = f->fmt.pix.width;
++	tmp.height = f->fmt.pix.height;
++	tmp.fmt = fmt;
++	calc_q_sizes(&tmp);
++
++	f->fmt.pix.width = tmp.width;
++	f->fmt.pix.height = tmp.height;
++	f->fmt.pix.pixelformat = fmt->v4l2_fmt;
++	f->fmt.pix.field = V4L2_FIELD_NONE;
++	f->fmt.pix.bytesperline = tmp.bytesperline;
++	f->fmt.pix.sizeimage = tmp.sizeimage;
++	return 0;
++}
++
++static int mt6739_mdp_s_fmt(struct file *file, void *priv,
++			    struct v4l2_format *f)
++{
++	struct mt6739_mdp_ctx *ctx = fh_to_ctx(file_to_v4l2_fh(file));
++	struct mt6739_mdp_q_data *q = get_q_data(ctx, f->type);
++	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
++
++	if (vb2_is_busy(vq))
++		return -EBUSY;
++
++	mt6739_mdp_try_fmt(file, priv, f);
++
++	q->fmt = find_fmt_v4l2(f->fmt.pix.pixelformat);
++	q->width = f->fmt.pix.width;
++	q->height = f->fmt.pix.height;
++	q->bytesperline = f->fmt.pix.bytesperline;
++	q->sizeimage = f->fmt.pix.sizeimage;
++	q->crop.left = 0;
++	q->crop.top = 0;
++	q->crop.width = q->width;
++	q->crop.height = q->height;
++
++	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
++		ctx->bt709 = (f->fmt.pix.ycbcr_enc == V4L2_YCBCR_ENC_709);
++		ctx->full_range = (f->fmt.pix.quantization == V4L2_QUANTIZATION_FULL_RANGE);
++	}
++	return 0;
++}
++
++static int mt6739_mdp_g_selection(struct file *file, void *priv,
++				  struct v4l2_selection *s)
++{
++	struct mt6739_mdp_ctx *ctx = fh_to_ctx(file_to_v4l2_fh(file));
++	struct mt6739_mdp_q_data *q = get_q_data(ctx, s->type);
++
++	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
++		return -EINVAL;
++
++	switch (s->target) {
++	case V4L2_SEL_TGT_CROP:
++		s->r = q->crop;
++		return 0;
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++		s->r.left = 0;
++		s->r.top = 0;
++		s->r.width = q->width;
++		s->r.height = q->height;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int mt6739_mdp_s_selection(struct file *file, void *priv,
++				  struct v4l2_selection *s)
++{
++	struct mt6739_mdp_ctx *ctx = fh_to_ctx(file_to_v4l2_fh(file));
++	struct mt6739_mdp_q_data *q = get_q_data(ctx, s->type);
++
++	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT ||
++	    s->target != V4L2_SEL_TGT_CROP)
++		return -EINVAL;
++
++	s->r.left = clamp_t(s32, s->r.left, 0, q->width - 16);
++	s->r.top = clamp_t(s32, s->r.top, 0, q->height - 16);
++	s->r.width = clamp_t(u32, s->r.width, 16, q->width - s->r.left);
++	s->r.height = clamp_t(u32, s->r.height, 16, q->height - s->r.top);
++	q->crop = s->r;
++	return 0;
++}
++
++static const struct v4l2_ioctl_ops mt6739_mdp_ioctl_ops = {
++	.vidioc_querycap		= mt6739_mdp_querycap,
++	.vidioc_enum_fmt_vid_cap	= mt6739_mdp_enum_fmt,
++	.vidioc_enum_fmt_vid_out	= mt6739_mdp_enum_fmt,
++	.vidioc_g_fmt_vid_cap		= mt6739_mdp_g_fmt,
++	.vidioc_g_fmt_vid_out		= mt6739_mdp_g_fmt,
++	.vidioc_try_fmt_vid_cap		= mt6739_mdp_try_fmt,
++	.vidioc_try_fmt_vid_out		= mt6739_mdp_try_fmt,
++	.vidioc_s_fmt_vid_cap		= mt6739_mdp_s_fmt,
++	.vidioc_s_fmt_vid_out		= mt6739_mdp_s_fmt,
++	.vidioc_g_selection		= mt6739_mdp_g_selection,
++	.vidioc_s_selection		= mt6739_mdp_s_selection,
++	.vidioc_reqbufs			= v4l2_m2m_ioctl_reqbufs,
++	.vidioc_querybuf		= v4l2_m2m_ioctl_querybuf,
++	.vidioc_qbuf			= v4l2_m2m_ioctl_qbuf,
++	.vidioc_dqbuf			= v4l2_m2m_ioctl_dqbuf,
++	.vidioc_expbuf			= v4l2_m2m_ioctl_expbuf,
++	.vidioc_streamon		= v4l2_m2m_ioctl_streamon,
++	.vidioc_streamoff		= v4l2_m2m_ioctl_streamoff,
++};
++
++static int mt6739_mdp_open(struct file *file)
++{
++	struct mt6739_mdp *mdp = video_drvdata(file);
++	struct mt6739_mdp_ctx *ctx;
++	int ret;
++
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++
++	ctx->mdp = mdp;
++	v4l2_fh_init(&ctx->fh, &mdp->vdev);
++	file->private_data = &ctx->fh;
++
++	v4l2_ctrl_handler_init(&ctx->ctrl_handler, 3);
++	v4l2_ctrl_new_std(&ctx->ctrl_handler, &mt6739_mdp_ctrl_ops,
++			  V4L2_CID_ROTATE, 0, 270, 90, 0);
++	v4l2_ctrl_new_std(&ctx->ctrl_handler, &mt6739_mdp_ctrl_ops,
++			  V4L2_CID_HFLIP, 0, 1, 1, 0);
++	v4l2_ctrl_new_std(&ctx->ctrl_handler, &mt6739_mdp_ctrl_ops,
++			  V4L2_CID_VFLIP, 0, 1, 1, 0);
++	if (ctx->ctrl_handler.error) {
++		ret = ctx->ctrl_handler.error;
++		goto err_ctrl;
++	}
++	ctx->fh.ctrl_handler = &ctx->ctrl_handler;
++
++	ctx->q_out.fmt = &mt6739_mdp_fmts[0];
++	ctx->q_out.width = 480;
++	ctx->q_out.height = 800;
++	calc_q_sizes(&ctx->q_out);
++	ctx->q_out.crop = (struct v4l2_rect){ 0, 0, 480, 800 };
++
++	ctx->q_cap = ctx->q_out;
++
++	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(mdp->m2m_dev, ctx,
++					    mt6739_mdp_queue_init);
++	if (IS_ERR(ctx->fh.m2m_ctx)) {
++		ret = PTR_ERR(ctx->fh.m2m_ctx);
++		goto err_ctrl;
++	}
++
++	v4l2_fh_add(&ctx->fh, file);
++	return 0;
++
++err_ctrl:
++	v4l2_ctrl_handler_free(&ctx->ctrl_handler);
++	kfree(ctx);
++	return ret;
++}
++
++static int mt6739_mdp_release(struct file *file)
++{
++	struct mt6739_mdp_ctx *ctx = fh_to_ctx(file_to_v4l2_fh(file));
++
++	v4l2_fh_del(&ctx->fh, file);
++	v4l2_fh_exit(&ctx->fh);
++	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
++	v4l2_ctrl_handler_free(&ctx->ctrl_handler);
++	kfree(ctx);
++	return 0;
++}
++
++static const struct v4l2_file_operations mt6739_mdp_fops = {
++	.owner		= THIS_MODULE,
++	.open		= mt6739_mdp_open,
++	.release	= mt6739_mdp_release,
++	.poll		= v4l2_m2m_fop_poll,
++	.unlocked_ioctl	= video_ioctl2,
++	.mmap		= v4l2_m2m_fop_mmap,
++};
++
++static int mt6739_mdp_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *wrot_np;
++	struct mt6739_mdp *mdp;
++	u32 m0_2c, m0_30;
++	int ret;
++
++	mdp = devm_kzalloc(dev, sizeof(*mdp), GFP_KERNEL);
++	if (!mdp)
++		return -ENOMEM;
++
++	mdp->dev = dev;
++	mutex_init(&mdp->hw_lock);
++	mutex_init(&mdp->v4l2_lock);
++	init_completion(&mdp->wrot_done);
++
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	mdp->mmsys = devm_ioremap(dev, MT6739_MMSYS_BASE, 0x1000);
++	mdp->rdma  = devm_ioremap(dev, MT6739_MDP_RDMA0_BASE, 0x1000);
++	mdp->rsz   = devm_ioremap(dev, MT6739_MDP_RSZ0_BASE, 0x1000);
++	mdp->wrot  = devm_ioremap(dev, MT6739_MDP_WROT0_BASE, 0x1000);
++	mdp->mutex = devm_ioremap(dev, MT6739_MM_MUTEX_BASE, 0x1000);
++	mdp->larb0 = devm_ioremap(dev, MT6739_SMI_LARB0_BASE, 0x1000);
++	if (!mdp->mmsys || !mdp->rdma || !mdp->rsz || !mdp->wrot || !mdp->mutex)
++		return -ENOMEM;
++
++	/* Ensure MDP clocks are ungated and WROT IRQ is quiet before requesting */
++	mt6739_mdp_enable_clks(mdp);
++	writel(0, mdp->wrot + VIDO_INT_EN);
++	writel(0, mdp->wrot + VIDO_INT);
++
++	/* Auto-detect MM_MUTEX MOD0 vs SOF0 layout from active DISP MUTEX0 */
++	m0_2c = readl(mdp->mutex + MUTEX_REG_2C(0));
++	m0_30 = readl(mdp->mutex + MUTEX_REG_30(0));
++	mdp->mutex_mod_at_30 = (m0_30 > m0_2c);
++
++	/* Dump active MM_MUTEX slots 0..1 to see exact MOD/SOF layout */
++	dev_info(dev, "MM_MUTEX0: en=0x%x 2c=0x%x 30=0x%x 34=0x%x | M1: en=0x%x 2c=0x%x 30=0x%x\n",
++		 readl(mdp->mutex + 0x20), readl(mdp->mutex + 0x2c),
++		 readl(mdp->mutex + 0x30), readl(mdp->mutex + 0x34),
++		 readl(mdp->mutex + 0x40), readl(mdp->mutex + 0x4c),
++		 readl(mdp->mutex + 0x50));
++	mdp->wrot_irq = 0; /* poll VIDO_INT */
++	(void)wrot_np;
++
++	/* Register V4L2 M2M device */
++	ret = v4l2_device_register(dev, &mdp->v4l2_dev);
++	if (ret)
++		return ret;
++
++	mdp->m2m_dev = v4l2_m2m_init(&mt6739_mdp_m2m_ops);
++	if (IS_ERR(mdp->m2m_dev)) {
++		ret = PTR_ERR(mdp->m2m_dev);
++		goto err_v4l2;
++	}
++
++	mdp->vdev.fops = &mt6739_mdp_fops;
++	mdp->vdev.ioctl_ops = &mt6739_mdp_ioctl_ops;
++	mdp->vdev.release = video_device_release_empty;
++	mdp->vdev.lock = &mdp->v4l2_lock;
++	mdp->vdev.v4l2_dev = &mdp->v4l2_dev;
++	mdp->vdev.vfl_dir = VFL_DIR_M2M;
++	mdp->vdev.device_caps = V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING;
++	strscpy(mdp->vdev.name, "mt6739-mdp", sizeof(mdp->vdev.name));
++	video_set_drvdata(&mdp->vdev, mdp);
++
++	ret = video_register_device(&mdp->vdev, VFL_TYPE_VIDEO, -1);
++	if (ret)
++		goto err_m2m;
++
++	platform_set_drvdata(pdev, mdp);
++	g_mdp = mdp;
++
++	dev_info(dev, "MT6739 MDP ready (/dev/%s, wrot_irq=%d, mutex0[2c=0x%x 30=0x%x] mod@%s)\n",
++		 video_device_node_name(&mdp->vdev), mdp->wrot_irq,
++		 m0_2c, m0_30, mdp->mutex_mod_at_30 ? "0x30" : "0x2c");
++	return 0;
++
++err_m2m:
++	v4l2_m2m_release(mdp->m2m_dev);
++err_v4l2:
++	v4l2_device_unregister(&mdp->v4l2_dev);
++	return ret;
++}
++
++static void mt6739_mdp_remove(struct platform_device *pdev)
++{
++	struct mt6739_mdp *mdp = platform_get_drvdata(pdev);
++
++	g_mdp = NULL;
++	video_unregister_device(&mdp->vdev);
++	v4l2_m2m_release(mdp->m2m_dev);
++	v4l2_device_unregister(&mdp->v4l2_dev);
++}
++
++static const struct of_device_id mt6739_mdp_of_match[] = {
++	{ .compatible = "mediatek,mdp_rdma0" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, mt6739_mdp_of_match);
++
++static struct platform_driver mt6739_mdp_driver = {
++	.probe  = mt6739_mdp_probe,
++	.remove = mt6739_mdp_remove,
++	.driver = {
++		.name           = "mt6739-mdp",
++		.of_match_table = mt6739_mdp_of_match,
++	},
++};
++module_platform_driver(mt6739_mdp_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6739 MDP Hardware Blitter & V4L2 M2M Driver");
++MODULE_LICENSE("GPL");
+
+--- a/include/linux/soc/mediatek/mt6739-mdp.h	1970-01-01 01:00:00.000000000 +0100
++++ b/include/linux/soc/mediatek/mt6739-mdp.h	2026-12-18 17:21:20.366293364 +0100
+@@ -0,0 +1,50 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __LINUX_SOC_MEDIATEK_MT6739_MDP_H
++#define __LINUX_SOC_MEDIATEK_MT6739_MDP_H
++
++#include <linux/types.h>
++
++/*
++ * Pixel format codes shared between mt6739-mdp (V4L2 M2M) and mt6739_ovl_kms
++ * (DRM/KMS). Values are standard DRM_FORMAT_* / V4L2_PIX_FMT_* FourCCs
++ * translated internally by mt6739-mdp.
++ */
++struct mt6739_mdp_job {
++	u32 src_fourcc;		/* DRM_FORMAT_* */
++	u32 src_w;
++	u32 src_h;
++	u32 crop_x;
++	u32 crop_y;
++	u32 crop_w;
++	u32 crop_h;
++	dma_addr_t src_addr[3];
++	u32 src_pitch[3];
++
++	u32 dst_fourcc;		/* DRM_FORMAT_* */
++	u32 dst_w;
++	u32 dst_h;
++	dma_addr_t dst_addr[3];
++	u32 dst_pitch[3];
++
++	u32 rotation;		/* 0, 90, 180, 270 degrees clockwise */
++	bool hflip;
++	bool vflip;
++	bool bt709;		/* false = BT.601, true = BT.709 */
++	bool full_range;	/* false = limited, true = full */
++};
++
++#if IS_ENABLED(CONFIG_VIDEO_MEDIATEK_MT6739_MDP)
++int mt6739_mdp_blit(const struct mt6739_mdp_job *job);
++bool mt6739_mdp_available(void);
++#else
++static inline int mt6739_mdp_blit(const struct mt6739_mdp_job *job)
++{
++	return -ENODEV;
++}
++static inline bool mt6739_mdp_available(void)
++{
++	return false;
++}
++#endif
++
++#endif /* __LINUX_SOC_MEDIATEK_MT6739_MDP_H */
