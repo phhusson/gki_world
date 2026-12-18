@@ -151,6 +151,25 @@
 	};
 };
 
+/*
+ * PMI8950 fuel gauge + charger status (out-of-tree minimal driver
+ * qcom-pmi8950-fg, device patch 0002): raw battery V/I/T from the FG
+ * Gen2 SRAM via the MEM_IF/IMA window, the monotonic SOC register, and
+ * USB-online/charging state from the SMBCHG status registers.  The gauge
+ * runs autonomously inside the PMIC; the 2ndstage U-Boot reads the same
+ * registers (drivers/power/pmi8950_battery.c).  reg = <0x4000> anchors
+ * the node at the FG SOC peripheral; the driver addresses the PMIC-wide
+ * regmap directly.
+ */
+&spmi_bus {
+	pmic@2 {
+		gauge@4000 {
+			compatible = "qcom,pmi8950-fg";
+			reg = <0x4000>;
+		};
+	};
+};
+
 /* eMMC on SDCC1 (stock: VCC 2.9 V on L8, VCCQ 1.8 V on L5, HS400 1.8 V). */
 &sdhc_1 {
 	vmmc-supply = <&pm8937_l8>;

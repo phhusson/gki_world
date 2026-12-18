@@ -1,0 +1,31 @@
+schema: 1
+license: GPL-2.0-only
+sources:
+  - kind: other
+    path: soc/qcom/msm8937/harness/patches/0107-pmi8950-battery.patch
+    derived:
+      - 0002-power-supply-qcom-pmi8950-fg.patch
+    note: >-
+      The register map (FG MEM_IF/IMA window, SRAM current/temperature
+      offsets, VI LSB scale, SMBCHG CHGR/USB status registers) and the IMA
+      access sequences are ported from the gkiw 2ndstage U-Boot PMI8950
+      battery driver, hardware-proven on this board (voltage/temperature
+      over fastboot getvar).  The Linux port moves the polling into
+      on-demand power_supply reads and adds a mutex around the stateful
+      IMA window.
+  - kind: other
+    path: stock QRD MTP DTB (extracted from the Archos OTA boot.img)
+    derived:
+      - 0002-power-supply-qcom-pmi8950-fg.patch
+    note: >-
+      Inventory of the stock qcom,qpnp-fg (fg-soc@4000, fg-batt@4100,
+      fg-memif@4400) and qcom,qpnp-smbcharger (chgr@1000, usb-chgpth@1300)
+      containers and of the qcom,battery-data profiles.  The minimal driver
+      covers only the raw-gauge (hardware-ADC current/temperature) and
+      charger-status subset; the algorithm-derived SRAM voltage word and
+      SOC register stay stale without profile programming and are not
+      exposed (driver comment + evidence/battery-fg).
+notes: >-
+  The patches apply in numeric order to a pristine v7.3.6 checkout via
+  linux/build-linux.sh (idempotent: git apply --check, then
+  --reverse --check).
