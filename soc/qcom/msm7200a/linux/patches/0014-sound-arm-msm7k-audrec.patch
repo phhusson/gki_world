@@ -31,10 +31,10 @@ index 899edb4bb..2be6fb1b0 100644
 +snd-msm7k-audrec-y		:= msm7k-audrec.o
 diff --git a/sound/arm/msm7k-audrec.c b/sound/arm/msm7k-audrec.c
 new file mode 100644
-index 000000000..78137d0bd
+index 000000000..0d5c6bbfa
 --- /dev/null
 +++ b/sound/arm/msm7k-audrec.c
-@@ -0,0 +1,651 @@
+@@ -0,0 +1,644 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A / HTC WinCE AMSS QDSP5 AUDREC ALSA PCM capture driver.
@@ -54,12 +54,13 @@ index 000000000..78137d0bd
 +#include <linux/completion.h>
 +#include <linux/delay.h>
 +#include <linux/dma-mapping.h>
-+#include <linux/io.h>
 +#include <linux/mfd/htc-dex.h>
++#include <linux/mfd/syscon.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
++#include <linux/regmap.h>
 +#include <linux/soc/qcom/msm7k-adsp.h>
 +#include <linux/soc/qcom/msm7k-rpccall.h>
 +#include <linux/spinlock.h>
@@ -70,8 +71,8 @@ index 000000000..78137d0bd
 +#define HTC_DEX_CMD_UPDATE_AUDIO	0x1c
 +#define HTC_DEX_AUDIO_PMIC_WRITE	0x10
 +
-+#define SMEM_PMIC_AUDIO_PA		0x01ffb9c0
-+#define SMEM_AUDIO_FLAGS_PA		0x01ffc0d0
++#define SMEM_PMIC_AUDIO_OFF		0xfb9c0
++#define SMEM_AUDIO_FLAGS_OFF		0xfc0d0
 +#define SMEM_AUDIO_FORCE_ADIE_AWAKE	BIT(3)
 +
 +#define SND_PROC_SET_DEVICE		2
@@ -110,8 +111,7 @@ index 000000000..78137d0bd
 +	struct snd_card *card;
 +	struct snd_pcm *pcm;
 +
-+	void __iomem *smem_pmic;
-+	void __iomem *smem_flags;
++	struct regmap *smem;
 +
 +	void *dma_buf;
 +	dma_addr_t dma_phys;
@@ -161,28 +161,20 @@ index 000000000..78137d0bd
 +static void msm7k_audrec_set_mic_bias(struct msm7k_audrec *rec, bool enable)
 +{
 +	u32 cmd = HTC_DEX_AUDIO_PMIC_WRITE;
-+	u32 flags;
++	u32 pmic_word = 0xffff0080U | (enable ? 0x0100U : 0);
 +	int ret;
 +
 +	/* PM7540 register 0x80 = MIC_BIAS_CNTL (0x01=ON, 0x00=OFF) */
-+	writeb(0x80, rec->smem_pmic + 0);
-+	writeb(enable ? 0x01 : 0x00, rec->smem_pmic + 1);
-+	writeb(0xff, rec->smem_pmic + 2);
-+	writeb(0xff, rec->smem_pmic + 3);
-+	wmb();
++	regmap_write(rec->smem, SMEM_PMIC_AUDIO_OFF, pmic_word);
 +
 +	ret = htc_dex_call(rec->dex, HTC_DEX_CMD_UPDATE_AUDIO, &cmd, NULL);
 +	if (ret)
 +		dev_warn(rec->dev, "DEX PMIC MIC_BIAS(%d) failed: %d\n",
 +			 enable, ret);
 +
-+	flags = readl(rec->smem_flags);
-+	if (enable)
-+		flags |= SMEM_AUDIO_FORCE_ADIE_AWAKE;
-+	else
-+		flags &= ~SMEM_AUDIO_FORCE_ADIE_AWAKE;
-+	writel(flags, rec->smem_flags);
-+	wmb();
++	regmap_update_bits(rec->smem, SMEM_AUDIO_FLAGS_OFF,
++			   SMEM_AUDIO_FORCE_ADIE_AWAKE,
++			   enable ? SMEM_AUDIO_FORCE_ADIE_AWAKE : 0);
 +}
 +
 +static int msm7k_audrec_snd_set_device(struct msm7k_audrec *rec,
@@ -582,10 +574,11 @@ index 000000000..78137d0bd
 +		goto err_put_rpc;
 +	}
 +
-+	rec->smem_pmic = devm_ioremap(&pdev->dev, SMEM_PMIC_AUDIO_PA, 16);
-+	rec->smem_flags = devm_ioremap(&pdev->dev, SMEM_AUDIO_FLAGS_PA, 16);
-+	if (!rec->smem_pmic || !rec->smem_flags) {
-+		ret = -ENOMEM;
++	rec->smem = syscon_regmap_lookup_by_phandle(pdev->dev.of_node,
++						    "qcom,smem");
++	if (IS_ERR(rec->smem)) {
++		ret = dev_err_probe(&pdev->dev, PTR_ERR(rec->smem),
++				    "missing qcom,smem syscon\n");
 +		goto err_put_adsp;
 +	}
 +

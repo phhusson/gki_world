@@ -12,7 +12,7 @@ index c7873dcef..e68502d9d 100644
  	qcom-apq8016-sbc.dtb \
 diff --git a/arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts b/arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts
 new file mode 100644
-index 000000000..045f5189d
+index 000000000..39095458a
 --- /dev/null
 +++ b/arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts
 @@ -0,0 +1,311 @@
@@ -74,11 +74,11 @@ index 000000000..045f5189d
 +		};
 +	};
 +
-+	dex: firmware@1ffc000 {
++	dex: htc-dex {
 +		compatible = "htc,msm7200a-dex";
-+		reg = <0x01ffc000 0x1000>,
-+		      <0xc0100400 0x100>;
-+		reg-names = "smem", "a2m";
++		qcom,smem = <&smem>;
++		qcom,a2m = <&a2m>;
++		htc,dex-offset = <0xfc000>;
 +
 +		reboot {
 +			compatible = "htc,msm7200a-dex-reboot";
@@ -102,7 +102,7 @@ index 000000000..045f5189d
 +
 +		audio {
 +			compatible = "htc,msm7200a-audrec";
-+			qcom,rpccall = <&rpccall>;
++			qcom,smem = <&smem>;
 +			qcom,adsp = <&adsp>;
 +		};
 +
@@ -310,7 +310,7 @@ index 000000000..045f5189d
 +	status = "okay";
 +};
 +
-+&rpccall {
++&smd {
 +	status = "okay";
 +};
 +

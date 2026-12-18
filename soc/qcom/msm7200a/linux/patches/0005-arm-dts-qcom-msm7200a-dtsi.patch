@@ -1,9 +1,9 @@
 diff --git a/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
 new file mode 100644
-index 000000000..e4b20eb3d
+index 000000000..09698eb42
 --- /dev/null
 +++ b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,182 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A (ARM1136EJ-S / ARMv6) SoC device tree.
@@ -41,6 +41,16 @@ index 000000000..e4b20eb3d
 +		#address-cells = <1>;
 +		#size-cells = <1>;
 +		ranges;
++
++		smem: syscon@1f00000 {
++			compatible = "qcom,msm7200a-smem", "syscon";
++			reg = <0x01f00000 0x00100000>;
++		};
++
++		a2m: syscon@c0100400 {
++			compatible = "qcom,msm7200a-a2m", "syscon";
++			reg = <0xc0100400 0x100>;
++		};
 +
 +		adie: syscon@a8100000 {
 +			compatible = "syscon";
@@ -148,12 +158,11 @@ index 000000000..e4b20eb3d
 +			status = "disabled";
 +		};
 +
-+		rpccall: rpccall@1f00000 {
-+			compatible = "qcom,msm7200a-rpccall";
-+			reg = <0x01f00000 0x00100000>,
-+			      <0xc0100400 0x40>;
-+			reg-names = "smem", "a2m";
++		smd: smd {
++			compatible = "qcom,msm7200a-smd";
 +			interrupts = <0 IRQ_TYPE_EDGE_RISING>;
++			qcom,smem = <&smem>;
++			qcom,a2m = <&a2m>;
 +			status = "disabled";
 +		};
 +
@@ -161,7 +170,6 @@ index 000000000..e4b20eb3d
 +			compatible = "qcom,msm7200a-adsp";
 +			reg = <0xac000000 0x00d00000>;
 +			interrupts = <23 IRQ_TYPE_EDGE_RISING>;
-+			qcom,rpccall = <&rpccall>;
 +			status = "disabled";
 +		};
 +
@@ -173,7 +181,6 @@ index 000000000..e4b20eb3d
 +			qcom,tlmm-sh = <&tlmm_sh>;
 +			qcom,tlmm-gpio23 = <&tlmm_gpio23>;
 +			qcom,tlmm-gpio1 = <&tlmm_gpio1>;
-+			qcom,rpccall = <&rpccall>;
 +			qcom,adsp = <&adsp>;
 +			status = "disabled";
 +		};

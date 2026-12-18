@@ -119,10 +119,10 @@ index 000000000..f4d85827a
 +MACHINE_END
 diff --git a/arch/arm/mach-qcom/pm-msm7200a.c b/arch/arm/mach-qcom/pm-msm7200a.c
 new file mode 100644
-index 000000000..cf2477d1f
+index 000000000..9d5d52c8b
 --- /dev/null
 +++ b/arch/arm/mach-qcom/pm-msm7200a.c
-@@ -0,0 +1,552 @@
+@@ -0,0 +1,565 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A (ARM1136EJ-S) idle clock gating and deep sleep
@@ -155,6 +155,7 @@ index 000000000..cf2477d1f
 +#include <linux/irqflags.h>
 +#include <linux/moduleparam.h>
 +#include <linux/of.h>
++#include <linux/of_address.h>
 +#include <linux/suspend.h>
 +#include <asm/barrier.h>
 +#include <asm/cacheflush.h>
@@ -224,6 +225,7 @@ index 000000000..cf2477d1f
 +static void __iomem *pm_csr;
 +static void __iomem *pm_vic;
 +static void __iomem *pm_smem;
++static resource_size_t pm_smem_size;
 +
 +static void __iomem *smsm_apps_state;
 +static void __iomem *smsm_modem_state;
@@ -252,7 +254,7 @@ index 000000000..cf2477d1f
 +
 +	memcpy_fromio(&entry, pm_smem + SMEM_TOC_OFF + id * sizeof(entry),
 +		      sizeof(entry));
-+	if (!entry.allocated || entry.offset + entry.size > MSM7K_SMEM_SIZE)
++	if (!entry.allocated || entry.offset + entry.size > pm_smem_size)
 +		return NULL;
 +	if (out_size)
 +		*out_size = entry.size;
@@ -632,15 +634,26 @@ index 000000000..cf2477d1f
 +
 +static int __init msm7200a_pm_init(void)
 +{
++	struct device_node *smem_np;
++	struct resource smem_res;
 +	void __iomem *smsm_base;
 +	u32 apps;
 +
 +	if (!of_machine_is_compatible("qcom,msm7200a"))
 +		return 0;
 +
++	smem_np = of_find_compatible_node(NULL, NULL, "qcom,msm7200a-smem");
++	if (smem_np && !of_address_to_resource(smem_np, 0, &smem_res)) {
++		pm_smem = of_iomap(smem_np, 0);
++		pm_smem_size = resource_size(&smem_res);
++	} else {
++		pm_smem = ioremap(MSM7K_SMEM_PA, MSM7K_SMEM_SIZE);
++		pm_smem_size = MSM7K_SMEM_SIZE;
++	}
++	of_node_put(smem_np);
++
 +	pm_csr = ioremap(MSM7K_CSR_PA, 0x500);
 +	pm_vic = ioremap(MSM7K_VIC_PA, 0x1000);
-+	pm_smem = ioremap(MSM7K_SMEM_PA, MSM7K_SMEM_SIZE);
 +	if (!pm_csr || !pm_vic || !pm_smem) {
 +		pr_err("msm7200a-pm: failed to map CSR/VIC/SMEM\n");
 +		return -ENOMEM;

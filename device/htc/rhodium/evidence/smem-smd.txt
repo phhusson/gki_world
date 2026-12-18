@@ -1,0 +1,72 @@
+# Live SMEM/A2M Syscon + WinCE SMD RPMSG (/dev/ttyRPMSG*) Evidence — HTC Touch Pro2 (Rhodium)
+# Kernel: Linux 6.18.65-dirty armv6l
+# Device: HTC Touch Pro2 (Rhodium, Qualcomm MSM7200A), serial rhodium-4117b362
+
+## Architecture
+- `smem: syscon@1f00000` (`compatible = "qcom,msm7200a-smem", "syscon"`, 1 MiB) and
+  `a2m: syscon@c0100400` (`compatible = "qcom,msm7200a-a2m", "syscon"`, 256 B) replace all
+  overlapping/hardcoded SMEM and A2M register mappings across `htc-dex`, `msm7k-audrec`,
+  `pm-msm7200a`, and SMD.
+- `drivers/rpmsg/msm7k_smd.c` (`qcom,msm7200a-smd`, VIC IRQ 0) discovers all streaming SMD
+  channels from the 64 x 36-byte WinCE AMSS allocation table (`TOC[13]`), inherits live
+  OPENED channels (`DS`, `RPCCALL`, `CONTROL`) without resetting ring pointers, completes the
+  SMD open handshake for waiting channels (`DIAG`, `DATA1..3`, `DATA9`, `GPSNMEA`), binds
+  `RPCCALL` to the `msm7k-rpccall` `rpmsg_driver`, and exposes all remaining channels via
+  mainline `rpmsg_tty` as `/dev/ttyRPMSG0..7` (with `smd_channel` and `smd_state` sysfs attrs).
+
+## Boot Log
+[    0.301921] htc-dex-regulator htc-dex:regulators: registered 12 HTC DEX PMIC regulators (switch-only)
+[    0.303213] htc-dex htc-dex: HTC MSM7200A DEX IPC MFD ready (smem+0xfc000)
+[    1.848768] input: htc-dex-vibrator as /devices/platform/htc-dex/htc-dex:vibrator/input/input2
+[    1.851241] htc-dex-vibra htc-dex:vibrator: HTC DEX vibrator registered
+[    1.857363] htc-dex-rtc htc-dex:rtc: registered as rtc0
+[    1.864160] htc-dex-rtc htc-dex:rtc: setting system clock to 2026-12-18T16:39:11 UTC (1797611951)
+[    1.898586] htc-msm7k-reboot htc-dex:reboot: HTC MSM7200A DEX warm reboot handler registered
+[    1.916423] htc-rhodium-battery htc-dex:battery: battery 4167 mV, current +26 mA (chg 299, load 273), temp 36.5 C, usb online 1
+[    1.998100] msm7k-smd soc:smd: registered SMD channel DS       cid= 0 fifo= 8192 tx=OPENED rx=OPENED (rpmsg_tty)
+[    2.014041] msm7k-smd soc:smd: registered SMD channel DIAG     cid= 1 fifo=32768 tx=OPENED rx=OPENED (rpmsg_tty)
+[    2.027645] msm7k-rpccall soc:smd.RPCCALL.2.2: RPCCALL ONCRPC transport ready on rpmsg cid=2
+[    2.039770] msm7k-smd soc:smd: registered SMD channel RPCCALL  cid= 2 fifo= 8192 tx=OPENED rx=OPENED (rpccall)
+[    2.058988] msm7k-smd soc:smd: registered SMD channel CONTROL  cid= 5 fifo= 8192 tx=OPENED rx=OPENED (rpmsg_tty)
+[    2.074331] msm7k-smd soc:smd: registered SMD channel DATA1    cid= 7 fifo=32768 tx=OPENED rx=OPENED (rpmsg_tty)
+[    2.096460] msm7k-smd soc:smd: registered SMD channel DATA2    cid= 8 fifo=32768 tx=OPENED rx=OPENED (rpmsg_tty)
+[    2.113501] msm7k-smd soc:smd: registered SMD channel DATA3    cid= 9 fifo=32768 tx=OPENED rx=OPENED (rpmsg_tty)
+[    2.134328] msm7k-smd soc:smd: registered SMD channel DATA9    cid=15 fifo= 8192 tx=OPENED rx=OPENED (rpmsg_tty)
+[    2.148021] msm7k-smd soc:smd: registered SMD channel GPSNMEA  cid=27 fifo= 8192 tx=OPENED rx=OPENED (rpmsg_tty)
+[    2.226963] msm7200a-pm: ready (standby + mem power-collapse, apps=0x00000929 modem=0x00010929)
+[    2.517925] msm7k-adsp ac000000.adsp: QDSP5 ADSP RTOS ready (irq=24)
+[    2.564463] msm7k-vfe aa500000.camera: registered /dev/video0 (RJ6ABA100 VGA front camera, 640x480 NV21/NV12)
+[    2.594203] msm7k-audrec htc-dex:audio: ALSA capture registered (dma=0x26c50000)
+
+## Live /dev/ttyRPMSG* Endpoint Table
+/dev/ttyRPMSG0 -> DS: cid=0 tx=OPENED rx=OPENED fifo=8192 tx_used=0 rx_avail=0
+/dev/ttyRPMSG1 -> DIAG: cid=1 tx=OPENED rx=OPENED fifo=32768 tx_used=0 rx_avail=0
+/dev/ttyRPMSG2 -> CONTROL: cid=5 tx=OPENED rx=OPENED fifo=8192 tx_used=0 rx_avail=0
+/dev/ttyRPMSG3 -> DATA1: cid=7 tx=OPENED rx=OPENED fifo=32768 tx_used=0 rx_avail=0
+/dev/ttyRPMSG4 -> DATA2: cid=8 tx=OPENED rx=OPENED fifo=32768 tx_used=0 rx_avail=0
+/dev/ttyRPMSG5 -> DATA3: cid=9 tx=OPENED rx=OPENED fifo=32768 tx_used=0 rx_avail=0
+/dev/ttyRPMSG6 -> DATA9: cid=15 tx=OPENED rx=OPENED fifo=8192 tx_used=0 rx_avail=0
+/dev/ttyRPMSG7 -> GPSNMEA: cid=27 tx=OPENED rx=OPENED fifo=8192 tx_used=0 rx_avail=0
+
+## Live AT Modem Verification on /dev/ttyRPMSG0 (DS)
+TX: AT\r ; AT@v;+RADIOVER\r ; AT+CSQ\r
+RX:
+0
+3.45.25.14
++RADIOVER: 61.27t.25.23U
+0
++CSQ: 18,99
+0
+
+## Live Qualcomm DIAG Verification on /dev/ttyRPMSG1 (DIAG)
+TX: 00 78 f0 7e (DIAG_VERNO_F)
+RX (58 bytes):
+00000000  00 4d 61 79 20 31 34 20  32 30 30 39 30 31 3a 35  |.May 14 200901:5|
+00000010  31 3a 35 35 4d 61 72 20  31 34 20 32 30 30 39 31  |1:55Mar 14 20091|
+00000020  32 3a 30 30 3a 30 30 44  53 44 43 41 41 50 5a 00  |2:00:00DSDCAAPZ.|
+00000030  00 74 00 00 00 01 70 e4  dd 7e                    |.t....p..~|
+
+## Regression Checks on Top of SMEM Syscon & RPMSG RPCCALL
+- DEX battery & RTC: batt_uV=4167000 batt_uA=33000 rtc=1797611991
+- Front camera (/dev/video0 via RPCCALL/ADSP): 1 frame 460800 bytes captured cleanly; BMA150 post-capture (10, -14, -258)
+- Microphone (/dev/snd/pcmC0D0c via SMEM syscon + RPCCALL/ADSP): 8 kHz capture PERIOD #0 frames=1024 min=-518 max=504 avg_abs=118
