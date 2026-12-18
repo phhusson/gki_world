@@ -113,6 +113,8 @@ mkdir -p "$TMP/root/bin" "$TMP/root/lib"
 	"$ROOT/global/harness/linux/init.c"
 "$CC" -static -O2 -s -o "$TMP/root/bin/gkiw-adbd" \
 	"$ROOT/global/harness/linux/adbd.c"
+"$CC" -static -O2 -s -o "$TMP/root/bin/i2cscan" \
+	"$ROOT/global/harness/linux/i2cscan.c"
 BUSYBOX=${BUSYBOX:-$ROOT/.bootloader/pro1-rootfs/bin/busybox}
 MUSL=${MUSL:-$ROOT/.bootloader/pro1-rootfs/lib/ld-musl-aarch64.so.1}
 cp "$BUSYBOX" "$TMP/root/bin/busybox"
@@ -134,7 +136,7 @@ cp "$ROOT/global/harness/linux/pet-wdt.sh" "$TMP/root/bin/pet-wdt"
 cp "$ROOT/global/harness/linux/logcat.sh" "$TMP/root/bin/logcat"
 chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-adbd" \
 	"$TMP/root/bin/busybox" "$TMP/root/bin/pet-wdt" \
-	"$TMP/root/bin/logcat"
+	"$TMP/root/bin/logcat" "$TMP/root/bin/i2cscan"
 
 mkdir -p "$OUT"
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
