@@ -1,0 +1,45 @@
+# Backlight, Notification/Key LEDs & Proximity Sensor — HTC Touch Pro2 (Rhodium)
+
+Hardware-verified on live Linux 6.18.65 (`armv6l`) via `htc-microp` (MicroP-KLT
+at `i2c-0:0x66`, MicroP-KSC at `i2c-0:0x67`, and TLMM GPIOs 99/90).
+
+## Hardware Protocol (verified from WinCE `microp.dll` / `allledmgr.dll`)
+
+- **LCD Backlight** (`/sys/class/backlight/rhodium-backlight`, `max_brightness = 10`):
+  - MicroP-KLT `0x66`: write reg `0x22 = 0x80` (PWM enable), reg `0x24 = level - 1` (0..9),
+    reg `0x23 = 0x01`; off writes `0x23 = 0x00`, `0x22 = 0x00`.
+  - User confirmed visible screen dimming across brightness levels (`1..10`).
+- **Notification Status LEDs** (MicroP-KLT `0x66` reg `0x50`, 4-byte big-endian command):
+  - `green:status`: solid `0x0001ffff`, hardware blink (`timer` trigger) `0x0004ffff`.
+  - `amber:status`: solid `0x0002ffff`, hardware blink (`timer` trigger) `0x0005ffff`.
+  - Dual alternating blink when both active: `0x1000ffff`.
+  - User visually confirmed solid green LED and hardware-blinking amber LED.
+- **Key & Indicator LEDs**:
+  - `rhodium::button_backlight` (MicroP-KSC `0x67` reg `0x14`, 0/1) — user visually confirmed front keys lit.
+  - `rhodium::kbd_backlight` (MicroP-KSC `0x67` reg `0x32` 9B + reg `0x30`) — user visually confirmed QWERTY keyboard backlight lit.
+  - `rhodium::caps` (`KLT 0x66` reg `0x25` BIT(1)) and `rhodium::fn` (`KLT 0x66` reg `0x25` BIT(0)).
+- **Proximity Sensor** (`htc-rhodium-proximity`, `/dev/input/event3` `SW_FRONT_PROXIMITY`):
+  - Power-gated on input device `open()`/`close()` (and sysfs `prox_enable`) via
+    GPIO 99 (active-high) + KLT reg `0x25` BIT(3) on rev < 3.
+  - Detect input on GPIO 90 (active-low), exposed as `EV_SW` / `SW_FRONT_PROXIMITY`
+    (`type=5, code=11`) and sysfs `prox_near`.
+  - Live hand-cover test recorded clean `val=1 -> 0 -> 1 -> 0` transitions on `/dev/input/event3`.
+
+## Registered Sysfs & Input Interfaces (live snapshot)
+
+```
+/sys/class/backlight:
+rhodium-backlight
+
+/sys/class/leds:
+amber:status
+green:status
+rhodium::button_backlight
+rhodium::caps
+rhodium::fn
+rhodium::kbd_backlight
+
+/sys/class/input/input*/name:
+htc-rhodium-proximity
+htc-microp-ksc
+```

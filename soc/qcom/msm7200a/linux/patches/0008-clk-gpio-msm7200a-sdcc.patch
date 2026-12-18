@@ -30,10 +30,10 @@ index 61ec08404..24da03e83 100644
  obj-$(CONFIG_COMMON_CLK_SI544)		+= clk-si544.o
 diff --git a/drivers/clk/clk-msm7200a.c b/drivers/clk/clk-msm7200a.c
 new file mode 100644
-index 000000000..d6e596dfb
+index 000000000..6ad9e69e5
 --- /dev/null
 +++ b/drivers/clk/clk-msm7200a.c
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,458 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A CLK_CTL (0xa8600000) SDCC clock provider.
@@ -58,18 +58,27 @@ index 000000000..d6e596dfb
 +#define SDC1_NS_REG		0x0a4
 +#define SDC2_MD_REG		0x0a8
 +#define SDC2_NS_REG		0x0ac
++#define UART1DM_MD_REG		0x0d0
++#define UART1DM_NS_REG		0x0d4
++#define UART2DM_MD_REG		0x0d8
++#define UART2DM_NS_REG		0x0dc
 +
++#define SDC_NS_MNCNTR_RST	BIT(7)
 +#define SDC_NS_MNCNTR_EN	BIT(8)
 +#define SDC_NS_MCLK_ENA		BIT(9)
 +#define SDC_NS_ROOT_ENA		BIT(11)
 +#define SDC_NS_EN_MASK		(SDC_NS_MNCNTR_EN | SDC_NS_MCLK_ENA | SDC_NS_ROOT_ENA)
 +
 +enum {
-+	MSM7200A_SDC1_H_CLK = 0,
-+	MSM7200A_SDC1_CLK   = 1,
-+	MSM7200A_SDC2_H_CLK = 2,
-+	MSM7200A_SDC2_CLK   = 3,
-+	MSM7200A_NUM_CLKS   = 4,
++	MSM7200A_SDC1_H_CLK    = 0,
++	MSM7200A_SDC1_CLK      = 1,
++	MSM7200A_SDC2_H_CLK    = 2,
++	MSM7200A_SDC2_CLK      = 3,
++	MSM7200A_UART1DM_H_CLK = 4,
++	MSM7200A_UART1DM_CLK   = 5,
++	MSM7200A_UART2DM_H_CLK = 6,
++	MSM7200A_UART2DM_CLK   = 7,
++	MSM7200A_NUM_CLKS      = 8,
 +};
 +
 +struct msm7200a_sdc_rate {
@@ -92,6 +101,20 @@ index 000000000..d6e596dfb
 +	{ 50000000, 0x0001fffa, 0xfffb0b44 },
 +};
 +
++/*
++ * Verified verbatim from HTC Rhodium WinCE Serial_BTUR_DM.dll (0x100092b8..0x100093c0).
++ * All rates derive from PLL1 (245.76 MHz, SRC=4) to yield exact 16x UART clocks:
++ *   1843200 (115200*16), 7372800 (460800*16), 14745600 (921600*16),
++ *   58982400 (3686400*16), 64000000 (4000000*16).
++ */
++static const struct msm7200a_sdc_rate msm7200a_uartdm_rates[] = {
++	{  1843200, 0x0003ff9b, 0xff9e0b5c },
++	{  7372800, 0x0003ff9b, 0xff9e0b44 },
++	{ 14745600, 0x0003ffcd, 0xffd00b44 },
++	{ 58982400, 0x0006ffe6, 0xffec0b44 },
++	{ 64000000, 0x0019ff9f, 0xffb80b44 },
++};
++
 +struct msm7200a_clk_h {
 +	struct clk_hw hw;
 +	void __iomem *base;
@@ -105,6 +128,8 @@ index 000000000..d6e596dfb
 +	spinlock_t *lock;
 +	u32 md_off;
 +	u32 ns_off;
++	const struct msm7200a_sdc_rate *table;
++	size_t table_len;
 +	unsigned long cur_rate;
 +};
 +
@@ -156,14 +181,16 @@ index 000000000..d6e596dfb
 +	.recalc_rate = msm7200a_h_recalc_rate,
 +};
 +
-+static const struct msm7200a_sdc_rate *msm7200a_find_rate(unsigned long rate)
++static const struct msm7200a_sdc_rate *
++msm7200a_find_rate(const struct msm7200a_sdc_rate *table, size_t len,
++		   unsigned long rate)
 +{
-+	const struct msm7200a_sdc_rate *best = &msm7200a_sdc_rates[0];
-+	int i;
++	const struct msm7200a_sdc_rate *best = &table[0];
++	size_t i;
 +
-+	for (i = 0; i < ARRAY_SIZE(msm7200a_sdc_rates); i++) {
-+		if (msm7200a_sdc_rates[i].rate <= rate)
-+			best = &msm7200a_sdc_rates[i];
++	for (i = 0; i < len; i++) {
++		if (table[i].rate <= rate)
++			best = &table[i];
 +	}
 +	return best;
 +}
@@ -176,10 +203,10 @@ index 000000000..d6e596dfb
 +
 +	spin_lock_irqsave(c->lock, flags);
 +	val = readl(c->base + c->ns_off);
-+	if (!val) {
-+		writel(msm7200a_sdc_rates[0].md, c->base + c->md_off);
-+		val = msm7200a_sdc_rates[0].ns & ~SDC_NS_EN_MASK;
-+		c->cur_rate = msm7200a_sdc_rates[0].rate;
++	if (!val || !c->cur_rate) {
++		writel(c->table[0].md, c->base + c->md_off);
++		val = c->table[0].ns & ~SDC_NS_EN_MASK;
++		c->cur_rate = c->table[0].rate;
 +	}
 +	val |= SDC_NS_MNCNTR_EN;
 +	writel(val, c->base + c->ns_off);
@@ -220,13 +247,15 @@ index 000000000..d6e596dfb
 +{
 +	struct msm7200a_clk_sdc *c = to_clk_sdc(hw);
 +
-+	return c->cur_rate ? c->cur_rate : 400000;
++	return c->cur_rate ? c->cur_rate : c->table[0].rate;
 +}
 +
 +static int msm7200a_sdc_determine_rate(struct clk_hw *hw,
 +				       struct clk_rate_request *req)
 +{
-+	req->rate = msm7200a_find_rate(req->rate)->rate;
++	struct msm7200a_clk_sdc *c = to_clk_sdc(hw);
++
++	req->rate = msm7200a_find_rate(c->table, c->table_len, req->rate)->rate;
 +	return 0;
 +}
 +
@@ -234,14 +263,18 @@ index 000000000..d6e596dfb
 +				 unsigned long parent_rate)
 +{
 +	struct msm7200a_clk_sdc *c = to_clk_sdc(hw);
-+	const struct msm7200a_sdc_rate *r = msm7200a_find_rate(rate);
++	const struct msm7200a_sdc_rate *r =
++		msm7200a_find_rate(c->table, c->table_len, rate);
 +	unsigned long flags;
 +	bool was_on;
++	u32 ns;
 +
 +	spin_lock_irqsave(c->lock, flags);
 +	was_on = (readl(c->base + c->ns_off) & SDC_NS_EN_MASK) == SDC_NS_EN_MASK;
++	ns = was_on ? r->ns : (r->ns & ~SDC_NS_EN_MASK);
++	writel(ns | SDC_NS_MNCNTR_RST, c->base + c->ns_off);
 +	writel(r->md, c->base + c->md_off);
-+	writel(was_on ? r->ns : (r->ns & ~SDC_NS_EN_MASK), c->base + c->ns_off);
++	writel(ns, c->base + c->ns_off);
 +	c->cur_rate = r->rate;
 +	spin_unlock_irqrestore(c->lock, flags);
 +	return 0;
@@ -263,19 +296,26 @@ index 000000000..d6e596dfb
 +	struct msm7200a_clk_sdc sdc1;
 +	struct msm7200a_clk_h sdc2_h;
 +	struct msm7200a_clk_sdc sdc2;
++	struct msm7200a_clk_h uart1dm_h;
++	struct msm7200a_clk_sdc uart1dm;
++	struct msm7200a_clk_h uart2dm_h;
++	struct msm7200a_clk_sdc uart2dm;
 +	struct clk_hw_onecell_data *onecell;
 +};
 +
-+static unsigned long msm7200a_detect_rate(void __iomem *base, u32 md_off, u32 ns_off)
++static unsigned long msm7200a_detect_rate(void __iomem *base, u32 md_off,
++					  u32 ns_off,
++					  const struct msm7200a_sdc_rate *table,
++					  size_t len)
 +{
 +	u32 md = readl(base + md_off);
 +	u32 ns = readl(base + ns_off) & ~SDC_NS_EN_MASK;
-+	int i;
++	size_t i;
 +
-+	for (i = 0; i < ARRAY_SIZE(msm7200a_sdc_rates); i++) {
-+		if (msm7200a_sdc_rates[i].md == md &&
-+		    (msm7200a_sdc_rates[i].ns & ~SDC_NS_EN_MASK) == ns)
-+			return msm7200a_sdc_rates[i].rate;
++	for (i = 0; i < len; i++) {
++		if (table[i].md == md &&
++		    (table[i].ns & ~SDC_NS_EN_MASK) == ns)
++			return table[i].rate;
 +	}
 +	return 0;
 +}
@@ -324,7 +364,11 @@ index 000000000..d6e596dfb
 +	cc->sdc1.lock = &cc->lock;
 +	cc->sdc1.md_off = SDC1_MD_REG;
 +	cc->sdc1.ns_off = SDC1_NS_REG;
-+	cc->sdc1.cur_rate = msm7200a_detect_rate(cc->base, SDC1_MD_REG, SDC1_NS_REG);
++	cc->sdc1.table = msm7200a_sdc_rates;
++	cc->sdc1.table_len = ARRAY_SIZE(msm7200a_sdc_rates);
++	cc->sdc1.cur_rate = msm7200a_detect_rate(cc->base, SDC1_MD_REG,
++						 SDC1_NS_REG, cc->sdc1.table,
++						 cc->sdc1.table_len);
 +	ret = devm_clk_hw_register(dev, &cc->sdc1.hw);
 +	if (ret)
 +		return ret;
@@ -350,18 +394,84 @@ index 000000000..d6e596dfb
 +	cc->sdc2.lock = &cc->lock;
 +	cc->sdc2.md_off = SDC2_MD_REG;
 +	cc->sdc2.ns_off = SDC2_NS_REG;
-+	cc->sdc2.cur_rate = msm7200a_detect_rate(cc->base, SDC2_MD_REG, SDC2_NS_REG);
++	cc->sdc2.table = msm7200a_sdc_rates;
++	cc->sdc2.table_len = ARRAY_SIZE(msm7200a_sdc_rates);
++	cc->sdc2.cur_rate = msm7200a_detect_rate(cc->base, SDC2_MD_REG,
++						 SDC2_NS_REG, cc->sdc2.table,
++						 cc->sdc2.table_len);
 +	ret = devm_clk_hw_register(dev, &cc->sdc2.hw);
 +	if (ret)
 +		return ret;
 +	cc->onecell->hws[MSM7200A_SDC2_CLK] = &cc->sdc2.hw;
++
++	/* UART1DM HCLK (iface) */
++	init.name = "uart1dm_h_clk";
++	init.ops = &msm7200a_h_ops;
++	cc->uart1dm_h.hw.init = &init;
++	cc->uart1dm_h.base = cc->base;
++	cc->uart1dm_h.lock = &cc->lock;
++	cc->uart1dm_h.bit = BIT(17);
++	ret = devm_clk_hw_register(dev, &cc->uart1dm_h.hw);
++	if (ret)
++		return ret;
++	cc->onecell->hws[MSM7200A_UART1DM_H_CLK] = &cc->uart1dm_h.hw;
++
++	/* UART1DM core clock */
++	init.name = "uart1dm_clk";
++	init.ops = &msm7200a_sdc_ops;
++	cc->uart1dm.hw.init = &init;
++	cc->uart1dm.base = cc->base;
++	cc->uart1dm.lock = &cc->lock;
++	cc->uart1dm.md_off = UART1DM_MD_REG;
++	cc->uart1dm.ns_off = UART1DM_NS_REG;
++	cc->uart1dm.table = msm7200a_uartdm_rates;
++	cc->uart1dm.table_len = ARRAY_SIZE(msm7200a_uartdm_rates);
++	cc->uart1dm.cur_rate = msm7200a_detect_rate(cc->base, UART1DM_MD_REG,
++						    UART1DM_NS_REG,
++						    cc->uart1dm.table,
++						    cc->uart1dm.table_len);
++	ret = devm_clk_hw_register(dev, &cc->uart1dm.hw);
++	if (ret)
++		return ret;
++	cc->onecell->hws[MSM7200A_UART1DM_CLK] = &cc->uart1dm.hw;
++
++	/* UART2DM HCLK (iface) */
++	init.name = "uart2dm_h_clk";
++	init.ops = &msm7200a_h_ops;
++	cc->uart2dm_h.hw.init = &init;
++	cc->uart2dm_h.base = cc->base;
++	cc->uart2dm_h.lock = &cc->lock;
++	cc->uart2dm_h.bit = BIT(26);
++	ret = devm_clk_hw_register(dev, &cc->uart2dm_h.hw);
++	if (ret)
++		return ret;
++	cc->onecell->hws[MSM7200A_UART2DM_H_CLK] = &cc->uart2dm_h.hw;
++
++	/* UART2DM core clock */
++	init.name = "uart2dm_clk";
++	init.ops = &msm7200a_sdc_ops;
++	cc->uart2dm.hw.init = &init;
++	cc->uart2dm.base = cc->base;
++	cc->uart2dm.lock = &cc->lock;
++	cc->uart2dm.md_off = UART2DM_MD_REG;
++	cc->uart2dm.ns_off = UART2DM_NS_REG;
++	cc->uart2dm.table = msm7200a_uartdm_rates;
++	cc->uart2dm.table_len = ARRAY_SIZE(msm7200a_uartdm_rates);
++	cc->uart2dm.cur_rate = msm7200a_detect_rate(cc->base, UART2DM_MD_REG,
++						    UART2DM_NS_REG,
++						    cc->uart2dm.table,
++						    cc->uart2dm.table_len);
++	ret = devm_clk_hw_register(dev, &cc->uart2dm.hw);
++	if (ret)
++		return ret;
++	cc->onecell->hws[MSM7200A_UART2DM_CLK] = &cc->uart2dm.hw;
 +
 +	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get,
 +					  cc->onecell);
 +	if (ret)
 +		return ret;
 +
-+	dev_info(dev, "MSM7200A SDCC clock controller registered\n");
++	dev_info(dev, "MSM7200A SDCC/UARTDM clock controller registered\n");
 +	return 0;
 +}
 +

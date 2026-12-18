@@ -183,6 +183,9 @@
 		microp-klt@66 {
 			compatible = "htc,microp-klt";
 			reg = <0x66>;
+			/* Proximity sensor GPIOs verified from WinCE OEM_Misc.dll (0x1000e5c0) */
+			htc,prox-power-gpios = <&tlmm 99 GPIO_ACTIVE_HIGH>;
+			htc,prox-detect-gpios = <&tlmm 90 GPIO_ACTIVE_LOW>;
 		};
 
 		microp-ksc@67 {
@@ -244,6 +247,7 @@
 &tlmm {
 	/* SDCC1 pins 51..56 verified from WinCE sdhcwln.dll (0x10008df0) */
 	/* SDCC2 pins 62..67 verified from WinCE SDHC.dll (0x1000a420) */
+	/* UART2DM pins 19..21, 108 verified from WinCE Serial_BTUR_DM.dll (0x10007f08) */
 	qcom,pinmux-init = <56 0x104 1>,
 			   <55 0x87 1>,
 			   <51 0x87 1>,
@@ -255,7 +259,11 @@
 			   <64 0x48 1>,
 			   <65 0x48 1>,
 			   <66 0x48 1>,
-			   <67 0x48 1>;
+			   <67 0x48 1>,
+			   <19 0x10 1>,
+			   <20 0x10 0>,
+			   <21 0x13 0>,
+			   <108 0x08 1>;
 };
 
 &sdcc1 {
@@ -269,6 +277,19 @@
 	vmmc-supply = <&vreg_gp6>;
 	cd-gpios = <&tlmm 38 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
 	status = "okay";
+};
+
+/* BCM4325D1 Bluetooth over UART2DM verified from WinCE Serial_BTUR_DM.dll */
+&uart2dm {
+	status = "okay";
+
+	bluetooth {
+		compatible = "brcm,bcm4325-bt";
+		shutdown-gpios = <&tlmm 91 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 31 GPIO_ACTIVE_LOW>;
+		device-wakeup-gpios = <&tlmm 35 GPIO_ACTIVE_HIGH>;
+		max-speed = <921600>;
+	};
 };
 
 &usb {

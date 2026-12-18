@@ -1,0 +1,68 @@
+# Bluetooth (BCM4325D1 over UART2DM) & V4L2 FM Radio — HTC Touch Pro2 (Rhodium)
+
+Hardware-verified on live Linux 6.18.65 (`armv6l`) using mainline `msm_serial`,
+`hci_uart_bcm` (`brcm,bcm4325-bt`), `btbcm`, and `radio-bcm4325` (`/dev/radio0`).
+
+## Hardware Architecture (verified from WinCE `Serial_BTUR_DM.dll` & U-Boot MMIO probe)
+
+- **Controller**: Broadcom `BCM4325D1` (`chip id 40`, `lmp_subver 0x8107` / `004.001.007`),
+  wired to MSM7200A **`UART2DM` (`0xa0300000`)**, **VIC IRQ 52** (`VIC1 BIT(20)`).
+- **Clocks** (`clk-msm7200a`): `MSM7200A_UART2DM_H_CLK` (`GLBL_CLK_ENA BIT(26)`) and
+  `MSM7200A_UART2DM_CLK` (`CLK_CTL +0xd8/+0xdc`, PLL1 245.76 MHz M/N/D divider table
+  supporting `1.8432`, `7.3728`, `14.7456`, `58.9824`, and `64.0 MHz`).
+- **Pinmux & GPIOs**: UART2DM pins 19/20/21/108 (RTS/CTS/RX/TX), `BT_REG_ON` GPIO 91
+  (active-high), `BT_RST_N` GPIO 31 (active-low, 100 ms post-shutdown delay),
+  `BT_WAKE` GPIO 35 (active-high).
+- **UARTDM v1.1 IRQ fix** (`msm_serial.c`): use `MSM_UART_IMR_DELTA_CTS` instead of
+  level-sensitive `MSM_UART_IMR_CURRENT_CTS` to prevent IRQ storms when CTS is asserted.
+- **FM Radio (`radio-bcm4325`, `/dev/radio0`)**: Broadcom FM-over-HCI VSC
+  `OGF=0x3f OCF=0x0015` (`0xfc15`, `HCI_VS_FM_I2C_CMD`) on the shared `hci0` controller;
+  auto-opens/closes `hci0` on `/dev/radio0` open/release when BT is idle.
+
+## Live Boot Log (`dmesg`)
+
+```
+[    1.179503] msm_serial a0300000.serial: msm_serial: detected port #0
+[    1.179916] msm_serial a0300000.serial: uartclk = 64000000
+[    1.190426] msm_serial: driver initialized
+[    2.502045] hci_uart_bcm serial0-0: supply vbat not found, using dummy regulator
+[    2.514233] hci_uart_bcm serial0-0: supply vddio not found, using dummy regulator
+[    2.932405] bcm4325-fm bcm4325-fm.1.auto: Broadcom BCM4325 FM radio registered as radio0
+[    3.188940] Bluetooth: hci0: BCM: chip id 40
+[    3.210126] Bluetooth: hci0: BCM: features 0x04
+[    3.253466] Bluetooth: hci0: BCM4325D1
+[    3.260098] Bluetooth: hci0: BCM4325D1 (004.001.007) build 0000
+[    3.274193] Bluetooth: hci0: BCM4325D1 'brcm/BCM4325D1.htc,rhodium.hcd' Patch
+[    4.980356] Bluetooth: hci0: BCM: features 0x04
+[    4.996355] Bluetooth: hci0: BCM4325D1 38.4 MHz Class 2
+[    5.002870] Bluetooth: hci0: BCM4325D1 (004.001.007) build 0072
+```
+
+## Live V4L2 FM Radio Test (`/dev/radio0`, no wired ExtUSB headset antenna attached)
+
+```
+crw-------    1 0        0          81,   0 Dec 18 19:21 /dev/radio0
+QUERYCAP: driver=radio-bcm4325 card=Broadcom BCM4325 FM Radio bus=HCI:bcm4325 caps=0x250400
+G_TUNER: name=FM range=87.5-108.0 MHz signal=11263 rxsubchans=0x1 audmode=1
+TUNE 89.1 MHz -> readback 89.1 MHz signal=9727/65535
+TUNE 95.5 MHz -> readback 95.5 MHz signal=11775/65535
+TUNE 100.0 MHz -> readback 100.0 MHz signal=11263/65535
+TUNE 105.1 MHz -> readback 105.1 MHz signal=9727/65535
+CTRL VOLUME: 200
+CTRL MUTE toggle: OK
+HW_SEEK: ret=-1 (errno=61 No data available) stopped_at=108.0 MHz
+V4L2 radio test PASSED!
+```
+
+## Live Classic Bluetooth BR/EDR Inquiry Scan (immediately after `/dev/radio0` close)
+
+```
+status=0 hci_version=0x04 hci_rev=0x0048 lmp_version=0x04 manufacturer=0x000f lmp_subver=0x8107
+Write Inquiry Mode(EIR): r=1 status=0x00
+Starting BR/EDR Inquiry (7.7s)...
+Inquiry Command Status: 0x00
+  FOUND <redacted-1> cod=0x6c0104 rssi=-57 name=<redacted>
+  FOUND <redacted-2> cod=0x0c043c rssi=-76 name=<redacted>
+  FOUND <redacted-3> cod=0x380424 rssi=-69 name=<redacted>
+Inquiry Complete: status=0x00 total_unique=3
+```

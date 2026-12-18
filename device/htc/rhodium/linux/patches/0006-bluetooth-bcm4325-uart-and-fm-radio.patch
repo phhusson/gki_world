@@ -1,0 +1,673 @@
+diff --git a/drivers/bluetooth/btbcm.c b/drivers/bluetooth/btbcm.c
+index 3a3a56ddb..0c315e975 100644
+--- a/drivers/bluetooth/btbcm.c
++++ b/drivers/bluetooth/btbcm.c
+@@ -511,6 +511,8 @@ static const struct bcm_subver_table bcm_uart_subver_table[] = {
+ 	{ 0x420d, "BCM4349B1"	},	/* 002.002.013 */
+ 	{ 0x420e, "BCM4349B1"	},	/* 002.002.014 */
+ 	{ 0x4217, "BCM4329B1"   },	/* 002.002.023 */
++	{ 0x8107, "BCM4325D1"	},	/* 004.001.007 */
++	{ 0x8204, "BCM4325D1"	},	/* 004.002.004 */
+ 	{ 0x6106, "BCM4359C0"	},	/* 003.001.006 */
+ 	{ 0x4106, "BCM4335A0"	},	/* 002.001.006 */
+ 	{ 0x410c, "BCM43430B0"	},	/* 002.001.012 */
+diff --git a/drivers/bluetooth/hci_bcm.c b/drivers/bluetooth/hci_bcm.c
+index 0a54a7cf2..e2cd6909d 100644
+--- a/drivers/bluetooth/hci_bcm.c
++++ b/drivers/bluetooth/hci_bcm.c
+@@ -61,6 +61,7 @@ struct bcm_device_data {
+ 	bool	no_early_set_baudrate;
+ 	bool	drive_rts_on_open;
+ 	bool	no_uart_clock_set;
++	bool	has_fm;
+ 	u32	max_autobaud_speed;
+ 	u32	max_speed;
+ };
+@@ -149,6 +150,7 @@ struct bcm_device {
+ 	bool			use_autobaud_mode;
+ 	u8			pcm_int_params[5];
+ 	u32			max_autobaud_speed;
++	struct platform_device	*fm_pdev;
+ };
+ 
+ /* generic bcm uart resources */
+@@ -1051,7 +1053,9 @@ static int bcm_gpio_set_device_wakeup(struct bcm_device *dev, bool awake)
+ static int bcm_gpio_set_shutdown(struct bcm_device *dev, bool powered)
+ {
+ 	gpiod_set_value_cansleep(dev->shutdown, powered);
+-	if (dev->reset)
++	if (dev->reset) {
++		if (powered && dev->shutdown)
++			msleep(100);
+ 		/*
+ 		 * The reset line is asserted on powerdown and deasserted
+ 		 * on poweron so the inverse of powered is used. Notice
+@@ -1060,6 +1064,7 @@ static int bcm_gpio_set_shutdown(struct bcm_device *dev, bool powered)
+ 		 * description.
+ 		 */
+ 		gpiod_set_value_cansleep(dev->reset, !powered);
++	}
+ 	return 0;
+ }
+ 
+@@ -1558,17 +1563,41 @@ static int bcm_serdev_probe(struct serdev_device *serdev)
+ 			bcmdev->oper_speed = data->max_speed;
+ 	}
+ 
+-	return hci_uart_register_device(&bcmdev->serdev_hu, &bcm_proto);
++	err = hci_uart_register_device(&bcmdev->serdev_hu, &bcm_proto);
++	if (err)
++		return err;
++
++	if (data && data->has_fm && bcmdev->serdev_hu.hdev) {
++		struct hci_dev *hdev = bcmdev->serdev_hu.hdev;
++
++		bcmdev->fm_pdev = platform_device_register_data(
++			&serdev->dev, "bcm4325-fm", PLATFORM_DEVID_AUTO,
++			&hdev, sizeof(hdev));
++		if (IS_ERR(bcmdev->fm_pdev)) {
++			dev_warn(&serdev->dev,
++				 "Failed to register FM radio child (%ld)\n",
++				 PTR_ERR(bcmdev->fm_pdev));
++			bcmdev->fm_pdev = NULL;
++		}
++	}
++
++	return 0;
+ }
+ 
+ static void bcm_serdev_remove(struct serdev_device *serdev)
+ {
+ 	struct bcm_device *bcmdev = serdev_device_get_drvdata(serdev);
+ 
++	platform_device_unregister(bcmdev->fm_pdev);
+ 	hci_uart_unregister_device(&bcmdev->serdev_hu);
+ }
+ 
+ #ifdef CONFIG_OF
++static struct bcm_device_data bcm4325_device_data = {
++	.no_early_set_baudrate = true,
++	.has_fm = true,
++};
++
+ static struct bcm_device_data bcm4354_device_data = {
+ 	.no_early_set_baudrate = true,
+ };
+@@ -1587,6 +1616,7 @@ static struct bcm_device_data cyw55572_device_data = {
+ 
+ static const struct of_device_id bcm_bluetooth_of_match[] = {
+ 	{ .compatible = "brcm,bcm20702a1" },
++	{ .compatible = "brcm,bcm4325-bt", .data = &bcm4325_device_data },
+ 	{ .compatible = "brcm,bcm4329-bt" },
+ 	{ .compatible = "brcm,bcm4330-bt" },
+ 	{ .compatible = "brcm,bcm4334-bt" },
+diff --git a/drivers/media/radio/Kconfig b/drivers/media/radio/Kconfig
+index bbbdd054b..ce9386d5f 100644
+--- a/drivers/media/radio/Kconfig
++++ b/drivers/media/radio/Kconfig
+@@ -13,6 +13,14 @@ menuconfig RADIO_ADAPTERS
+ 
+ if RADIO_ADAPTERS
+ 
++config RADIO_BCM4325
++	bool "Broadcom BCM4325 FM radio receiver over Bluetooth HCI"
++	depends on VIDEO_DEV && BT_HCIUART_BCM=y
++	help
++	  Say Y here to enable V4L2 FM radio support (/dev/radioX) for
++	  Broadcom BCM4325 Bluetooth/FM combo chips using Broadcom's
++	  HCI vendor-specific FM command (0xfc15).
++
+ config RADIO_MAXIRADIO
+ 	tristate "Guillemot MAXI Radio FM 2000 radio"
+ 	depends on PCI && HAS_IOPORT
+diff --git a/drivers/media/radio/Makefile b/drivers/media/radio/Makefile
+index f54693ebd..376c3179c 100644
+--- a/drivers/media/radio/Makefile
++++ b/drivers/media/radio/Makefile
+@@ -8,6 +8,7 @@ shark2-objs := radio-shark2.o radio-tea5777.o
+ # Please keep it alphabetically sorted by Kconfig name
+ # (e. g. LC_ALL=C sort Makefile)
+ obj-$(CONFIG_RADIO_AZTECH) += radio-aztech.o
++obj-$(CONFIG_RADIO_BCM4325) += radio-bcm4325.o
+ obj-$(CONFIG_RADIO_CADET) += radio-cadet.o
+ obj-$(CONFIG_RADIO_GEMTEK) += radio-gemtek.o
+ obj-$(CONFIG_RADIO_ISA) += radio-isa.o
+diff --git a/drivers/media/radio/radio-bcm4325.c b/drivers/media/radio/radio-bcm4325.c
+new file mode 100644
+index 000000000..c7b4cf771
+--- /dev/null
++++ b/drivers/media/radio/radio-bcm4325.c
+@@ -0,0 +1,533 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Broadcom BCM4325 FM radio receiver V4L2 driver (over Bluetooth HCI)
++ *
++ * Uses Broadcom's HCI Vendor-Specific FM I2C command (OGF 0x3f, OCF 0x0015,
++ * opcode 0xfc15) on the shared BCM4325 Bluetooth HCI controller.
++ */
++
++#include <linux/delay.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/videodev2.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-ioctl.h>
++#include <net/bluetooth/bluetooth.h>
++#include <net/bluetooth/hci_core.h>
++
++#define BCM4325_FM_HCI_OP		0xfc15
++
++/* BCM4325 FM register addresses (accessed via HCI VSC 0xfc15) */
++#define BCM_FM_REG_RDS_SYS		0x00
++#define BCM_FM_SYS_OFF			0x00
++#define BCM_FM_SYS_FM			BIT(0)
++#define BCM_FM_SYS_RDS			BIT(1)
++
++#define BCM_FM_REG_CTRL			0x01
++#define BCM_FM_CTRL_BAND_JP		BIT(0)
++#define BCM_FM_CTRL_STEREO		BIT(1)
++
++#define BCM_FM_REG_AUDIO_CTRL0		0x05
++#define BCM_FM_AUDIO_RF_MUTE		BIT(0)
++#define BCM_FM_AUDIO_MAN_MUTE		BIT(1)
++#define BCM_FM_AUDIO_DAC_ON		BIT(2)
++#define BCM_FM_AUDIO_I2S_ON		BIT(3)
++#define BCM_FM_AUDIO_ROUTE_ON		BIT(4)
++#define BCM_FM_AUDIO_DEEMPH_75US	BIT(6)
++
++#define BCM_FM_REG_SEARCH_CTRL0		0x07
++#define BCM_FM_SEARCH_UP		BIT(7)
++
++#define BCM_FM_REG_SEARCH_TUNE_MODE	0x09
++#define BCM_FM_MODE_IDLE		0x00
++#define BCM_FM_MODE_PRESET		0x01
++#define BCM_FM_MODE_AUTO_SEARCH		0x02
++
++#define BCM_FM_REG_FREQ			0x0a /* u16 LE: freq_kHz - 64000 */
++#define BCM_FM_REG_RSSI			0x0f /* s8 dBm */
++#define BCM_FM_REG_RDS_MSK0		0x10
++#define BCM_FM_REG_RDS_FLAG0		0x12
++#define BCM_FM_FLAG0_TUNE_DONE		BIT(0)
++#define BCM_FM_FLAG0_SEEK_FAIL		BIT(1)
++#define BCM_FM_FLAG0_STEREO		BIT(3)
++#define BCM_FM_REG_REV			0x2b
++#define BCM_FM_REG_VOLUME		0xf8 /* u16 LE: 0..256 */
++
++#define BCM_FM_FREQ_BASE_KHZ		64000U
++#define BCM_FM_FREQ_MIN_KHZ		87500U
++#define BCM_FM_FREQ_MAX_KHZ		108000U
++#define BCM_FM_V4L2_MUL			16U /* 62.5 Hz units: 1 kHz = 16 units */
++
++struct bcm4325_fm {
++	struct device *dev;
++	struct hci_dev *hdev;
++	struct v4l2_device v4l2_dev;
++	struct video_device vdev;
++	struct v4l2_ctrl_handler ctrl_handler;
++	struct mutex lock;
++
++	unsigned int users;
++	bool opened_hci;
++	bool powered;
++	bool muted;
++	bool stereo;
++	u16 volume;
++	u32 freq_khz;
++};
++
++static int bcm4325_fm_write(struct bcm4325_fm *fm, u8 reg, const u8 *val, u8 len)
++{
++	u8 cmd[16];
++	struct sk_buff *skb;
++	int err = 0;
++
++	if (len + 2 > sizeof(cmd))
++		return -EINVAL;
++
++	cmd[0] = reg;
++	cmd[1] = 0x00; /* write */
++	memcpy(&cmd[2], val, len);
++
++	skb = hci_cmd_sync(fm->hdev, BCM4325_FM_HCI_OP, 2 + len, cmd,
++			   HCI_CMD_TIMEOUT);
++	if (IS_ERR(skb))
++		return PTR_ERR(skb);
++
++	if (skb->len < 1 || skb->data[0] != 0)
++		err = -EIO;
++
++	kfree_skb(skb);
++	return err;
++}
++
++static int bcm4325_fm_write8(struct bcm4325_fm *fm, u8 reg, u8 val)
++{
++	return bcm4325_fm_write(fm, reg, &val, 1);
++}
++
++static int bcm4325_fm_write16(struct bcm4325_fm *fm, u8 reg, u16 val)
++{
++	u8 buf[2] = { val & 0xff, val >> 8 };
++
++	return bcm4325_fm_write(fm, reg, buf, sizeof(buf));
++}
++
++static int bcm4325_fm_read(struct bcm4325_fm *fm, u8 reg, u8 *buf, u8 len)
++{
++	u8 cmd[3] = { reg, 0x01 /* read */, len };
++	struct sk_buff *skb;
++	int err = 0;
++
++	skb = hci_cmd_sync(fm->hdev, BCM4325_FM_HCI_OP, sizeof(cmd), cmd,
++			   HCI_CMD_TIMEOUT);
++	if (IS_ERR(skb))
++		return PTR_ERR(skb);
++
++	if (skb->len < 3 + len || skb->data[0] != 0)
++		err = -EIO;
++	else
++		memcpy(buf, &skb->data[3], len);
++
++	kfree_skb(skb);
++	return err;
++}
++
++static int bcm4325_fm_apply_audio(struct bcm4325_fm *fm)
++{
++	u8 ctrl = BCM_FM_AUDIO_DAC_ON | BCM_FM_AUDIO_I2S_ON |
++		  BCM_FM_AUDIO_ROUTE_ON;
++	int err;
++
++	if (fm->muted)
++		ctrl |= BCM_FM_AUDIO_MAN_MUTE;
++
++	err = bcm4325_fm_write8(fm, BCM_FM_REG_AUDIO_CTRL0, ctrl);
++	if (err)
++		return err;
++
++	return bcm4325_fm_write16(fm, BCM_FM_REG_VOLUME, fm->volume);
++}
++
++static int bcm4325_fm_tune(struct bcm4325_fm *fm, u32 freq_khz)
++{
++	u16 raw;
++	u8 flag = 0;
++	int err, i;
++
++	freq_khz = clamp(freq_khz, BCM_FM_FREQ_MIN_KHZ, BCM_FM_FREQ_MAX_KHZ);
++	raw = (u16)(freq_khz - BCM_FM_FREQ_BASE_KHZ);
++
++	err = bcm4325_fm_write16(fm, BCM_FM_REG_FREQ, raw);
++	if (err)
++		return err;
++
++	err = bcm4325_fm_write8(fm, BCM_FM_REG_SEARCH_TUNE_MODE,
++				BCM_FM_MODE_PRESET);
++	if (err)
++		return err;
++
++	for (i = 0; i < 20; i++) {
++		msleep(15);
++		if (bcm4325_fm_read(fm, BCM_FM_REG_RDS_FLAG0, &flag, 1) == 0 &&
++		    (flag & BCM_FM_FLAG0_TUNE_DONE))
++			break;
++	}
++
++	fm->freq_khz = freq_khz;
++	return 0;
++}
++
++static int bcm4325_fm_power_on(struct bcm4325_fm *fm)
++{
++	int err;
++	u8 rev = 0;
++
++	err = hci_dev_open(fm->hdev->id);
++	if (err == 0) {
++		fm->opened_hci = true;
++	} else if (err == -EALREADY) {
++		fm->opened_hci = false;
++	} else {
++		return err;
++	}
++
++	err = bcm4325_fm_write8(fm, BCM_FM_REG_RDS_SYS, BCM_FM_SYS_FM);
++	if (err)
++		goto err_hci;
++	msleep(50);
++
++	err = bcm4325_fm_write8(fm, BCM_FM_REG_RDS_SYS,
++				BCM_FM_SYS_FM | BCM_FM_SYS_RDS);
++	if (err)
++		goto err_off;
++	msleep(20);
++
++	bcm4325_fm_write8(fm, BCM_FM_REG_CTRL,
++			  fm->stereo ? BCM_FM_CTRL_STEREO : 0);
++	bcm4325_fm_write8(fm, BCM_FM_REG_RDS_MSK0,
++			  BCM_FM_FLAG0_TUNE_DONE | BCM_FM_FLAG0_SEEK_FAIL);
++	bcm4325_fm_apply_audio(fm);
++	bcm4325_fm_tune(fm, fm->freq_khz);
++
++	if (bcm4325_fm_read(fm, BCM_FM_REG_REV, &rev, 1) == 0)
++		dev_dbg(fm->dev, "BCM4325 FM powered on (rev 0x%02x)\n", rev);
++
++	fm->powered = true;
++	return 0;
++
++err_off:
++	bcm4325_fm_write8(fm, BCM_FM_REG_RDS_SYS, BCM_FM_SYS_OFF);
++err_hci:
++	if (fm->opened_hci) {
++		hci_dev_close(fm->hdev->id);
++		fm->opened_hci = false;
++	}
++	return err;
++}
++
++static void bcm4325_fm_power_off(struct bcm4325_fm *fm)
++{
++	if (fm->powered) {
++		bcm4325_fm_write8(fm, BCM_FM_REG_RDS_SYS, BCM_FM_SYS_OFF);
++		fm->powered = false;
++	}
++	if (fm->opened_hci) {
++		hci_dev_close(fm->hdev->id);
++		fm->opened_hci = false;
++	}
++}
++
++static int bcm4325_fm_open(struct file *file)
++{
++	struct bcm4325_fm *fm = video_drvdata(file);
++	int err;
++
++	err = v4l2_fh_open(file);
++	if (err)
++		return err;
++
++	mutex_lock(&fm->lock);
++	if (fm->users == 0) {
++		err = bcm4325_fm_power_on(fm);
++		if (err) {
++			mutex_unlock(&fm->lock);
++			v4l2_fh_release(file);
++			return err;
++		}
++	}
++	fm->users++;
++	mutex_unlock(&fm->lock);
++
++	return 0;
++}
++
++static int bcm4325_fm_release(struct file *file)
++{
++	struct bcm4325_fm *fm = video_drvdata(file);
++
++	mutex_lock(&fm->lock);
++	if (fm->users > 0 && --fm->users == 0)
++		bcm4325_fm_power_off(fm);
++	mutex_unlock(&fm->lock);
++
++	return v4l2_fh_release(file);
++}
++
++static int bcm4325_fm_vidioc_querycap(struct file *file, void *priv,
++				      struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, "radio-bcm4325", sizeof(cap->driver));
++	strscpy(cap->card, "Broadcom BCM4325 FM Radio", sizeof(cap->card));
++	strscpy(cap->bus_info, "HCI:bcm4325", sizeof(cap->bus_info));
++	return 0;
++}
++
++static int bcm4325_fm_vidioc_g_tuner(struct file *file, void *priv,
++				     struct v4l2_tuner *t)
++{
++	struct bcm4325_fm *fm = video_drvdata(file);
++	u8 rssi = 0x80, flag = 0;
++	int dbm;
++
++	if (t->index != 0)
++		return -EINVAL;
++
++	strscpy(t->name, "FM", sizeof(t->name));
++	t->type = V4L2_TUNER_RADIO;
++	t->capability = V4L2_TUNER_CAP_LOW | V4L2_TUNER_CAP_STEREO |
++			V4L2_TUNER_CAP_HWSEEK_BOUNDED;
++	t->rangelow = BCM_FM_FREQ_MIN_KHZ * BCM_FM_V4L2_MUL;
++	t->rangehigh = BCM_FM_FREQ_MAX_KHZ * BCM_FM_V4L2_MUL;
++	t->audmode = fm->stereo ? V4L2_TUNER_MODE_STEREO : V4L2_TUNER_MODE_MONO;
++
++	if (bcm4325_fm_read(fm, BCM_FM_REG_RSSI, &rssi, 1) == 0) {
++		dbm = clamp_t(int, (s8)rssi + 128, 0, 128);
++		t->signal = (dbm * 65535) / 128;
++	}
++	if (bcm4325_fm_read(fm, BCM_FM_REG_RDS_FLAG0, &flag, 1) == 0 &&
++	    (flag & BCM_FM_FLAG0_STEREO))
++		t->rxsubchans = V4L2_TUNER_SUB_STEREO;
++	else
++		t->rxsubchans = V4L2_TUNER_SUB_MONO;
++
++	return 0;
++}
++
++static int bcm4325_fm_vidioc_s_tuner(struct file *file, void *priv,
++				     const struct v4l2_tuner *t)
++{
++	struct bcm4325_fm *fm = video_drvdata(file);
++
++	if (t->index != 0)
++		return -EINVAL;
++
++	fm->stereo = (t->audmode != V4L2_TUNER_MODE_MONO);
++	return bcm4325_fm_write8(fm, BCM_FM_REG_CTRL,
++				 fm->stereo ? BCM_FM_CTRL_STEREO : 0);
++}
++
++static int bcm4325_fm_vidioc_g_frequency(struct file *file, void *priv,
++					 struct v4l2_frequency *f)
++{
++	struct bcm4325_fm *fm = video_drvdata(file);
++	u8 buf[2];
++
++	if (f->tuner != 0)
++		return -EINVAL;
++
++	if (bcm4325_fm_read(fm, BCM_FM_REG_FREQ, buf, sizeof(buf)) == 0) {
++		u32 khz = BCM_FM_FREQ_BASE_KHZ + (buf[0] | ((u32)buf[1] << 8));
++
++		if (khz >= BCM_FM_FREQ_MIN_KHZ && khz <= BCM_FM_FREQ_MAX_KHZ)
++			fm->freq_khz = khz;
++	}
++
++	f->type = V4L2_TUNER_RADIO;
++	f->frequency = fm->freq_khz * BCM_FM_V4L2_MUL;
++	return 0;
++}
++
++static int bcm4325_fm_vidioc_s_frequency(struct file *file, void *priv,
++					 const struct v4l2_frequency *f)
++{
++	struct bcm4325_fm *fm = video_drvdata(file);
++	u32 khz;
++
++	if (f->tuner != 0 || f->type != V4L2_TUNER_RADIO)
++		return -EINVAL;
++
++	khz = DIV_ROUND_CLOSEST(f->frequency, BCM_FM_V4L2_MUL);
++	return bcm4325_fm_tune(fm, khz);
++}
++
++static int bcm4325_fm_vidioc_s_hw_freq_seek(struct file *file, void *priv,
++					    const struct v4l2_hw_freq_seek *seek)
++{
++	struct bcm4325_fm *fm = video_drvdata(file);
++	u8 ctrl, flag = 0, fq[2];
++	int err, i;
++
++	if (seek->tuner != 0 || seek->type != V4L2_TUNER_RADIO)
++		return -EINVAL;
++
++	/* Clear latched flags first */
++	bcm4325_fm_read(fm, BCM_FM_REG_RDS_FLAG0, &flag, 1);
++
++	ctrl = (seek->seek_upward ? BCM_FM_SEARCH_UP : 0) | 0x6a;
++	err = bcm4325_fm_write8(fm, BCM_FM_REG_SEARCH_CTRL0, ctrl);
++	if (err)
++		return err;
++
++	err = bcm4325_fm_write8(fm, BCM_FM_REG_SEARCH_TUNE_MODE,
++				BCM_FM_MODE_AUTO_SEARCH);
++	if (err)
++		return err;
++
++	for (i = 0; i < 60; i++) {
++		msleep(50);
++		if (bcm4325_fm_read(fm, BCM_FM_REG_RDS_FLAG0, &flag, 1))
++			return -EIO;
++		if (flag & (BCM_FM_FLAG0_TUNE_DONE | BCM_FM_FLAG0_SEEK_FAIL))
++			break;
++	}
++
++	if (bcm4325_fm_read(fm, BCM_FM_REG_FREQ, fq, sizeof(fq)) == 0)
++		fm->freq_khz = BCM_FM_FREQ_BASE_KHZ + (fq[0] | ((u32)fq[1] << 8));
++
++	if (flag & BCM_FM_FLAG0_SEEK_FAIL)
++		return -ENODATA;
++	if (!(flag & BCM_FM_FLAG0_TUNE_DONE))
++		return -EAGAIN;
++
++	return 0;
++}
++
++static int bcm4325_fm_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct bcm4325_fm *fm = container_of(ctrl->handler, struct bcm4325_fm,
++					     ctrl_handler);
++
++	switch (ctrl->id) {
++	case V4L2_CID_AUDIO_MUTE:
++		fm->muted = ctrl->val;
++		break;
++	case V4L2_CID_AUDIO_VOLUME:
++		fm->volume = ctrl->val;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	if (!fm->powered)
++		return 0;
++
++	return bcm4325_fm_apply_audio(fm);
++}
++
++static const struct v4l2_ctrl_ops bcm4325_fm_ctrl_ops = {
++	.s_ctrl = bcm4325_fm_s_ctrl,
++};
++
++static const struct v4l2_file_operations bcm4325_fm_fops = {
++	.owner		= THIS_MODULE,
++	.open		= bcm4325_fm_open,
++	.release	= bcm4325_fm_release,
++	.unlocked_ioctl	= video_ioctl2,
++};
++
++static const struct v4l2_ioctl_ops bcm4325_fm_ioctl_ops = {
++	.vidioc_querycap	= bcm4325_fm_vidioc_querycap,
++	.vidioc_g_tuner		= bcm4325_fm_vidioc_g_tuner,
++	.vidioc_s_tuner		= bcm4325_fm_vidioc_s_tuner,
++	.vidioc_g_frequency	= bcm4325_fm_vidioc_g_frequency,
++	.vidioc_s_frequency	= bcm4325_fm_vidioc_s_frequency,
++	.vidioc_s_hw_freq_seek	= bcm4325_fm_vidioc_s_hw_freq_seek,
++};
++
++static int bcm4325_fm_probe(struct platform_device *pdev)
++{
++	struct hci_dev **pdata = dev_get_platdata(&pdev->dev);
++	struct bcm4325_fm *fm;
++	int err;
++
++	if (!pdata || !*pdata)
++		return -EINVAL;
++
++	fm = devm_kzalloc(&pdev->dev, sizeof(*fm), GFP_KERNEL);
++	if (!fm)
++		return -ENOMEM;
++
++	fm->dev = &pdev->dev;
++	fm->hdev = *pdata;
++	fm->stereo = true;
++	fm->volume = 0x0100;
++	fm->freq_khz = 100000;
++	mutex_init(&fm->lock);
++	platform_set_drvdata(pdev, fm);
++
++	err = v4l2_device_register(&pdev->dev, &fm->v4l2_dev);
++	if (err)
++		return err;
++
++	v4l2_ctrl_handler_init(&fm->ctrl_handler, 2);
++	v4l2_ctrl_new_std(&fm->ctrl_handler, &bcm4325_fm_ctrl_ops,
++			  V4L2_CID_AUDIO_MUTE, 0, 1, 1, 0);
++	v4l2_ctrl_new_std(&fm->ctrl_handler, &bcm4325_fm_ctrl_ops,
++			  V4L2_CID_AUDIO_VOLUME, 0, 256, 1, 256);
++	if (fm->ctrl_handler.error) {
++		err = fm->ctrl_handler.error;
++		goto err_ctrl;
++	}
++	fm->v4l2_dev.ctrl_handler = &fm->ctrl_handler;
++
++	strscpy(fm->vdev.name, "bcm4325-fm", sizeof(fm->vdev.name));
++	fm->vdev.v4l2_dev = &fm->v4l2_dev;
++	fm->vdev.fops = &bcm4325_fm_fops;
++	fm->vdev.ioctl_ops = &bcm4325_fm_ioctl_ops;
++	fm->vdev.release = video_device_release_empty;
++	fm->vdev.lock = &fm->lock;
++	fm->vdev.device_caps = V4L2_CAP_TUNER | V4L2_CAP_RADIO |
++			       V4L2_CAP_HW_FREQ_SEEK;
++	video_set_drvdata(&fm->vdev, fm);
++
++	err = video_register_device(&fm->vdev, VFL_TYPE_RADIO, -1);
++	if (err)
++		goto err_ctrl;
++
++	dev_info(&pdev->dev, "Broadcom BCM4325 FM radio registered as %s\n",
++		 video_device_node_name(&fm->vdev));
++	return 0;
++
++err_ctrl:
++	v4l2_ctrl_handler_free(&fm->ctrl_handler);
++	v4l2_device_unregister(&fm->v4l2_dev);
++	return err;
++}
++
++static void bcm4325_fm_remove(struct platform_device *pdev)
++{
++	struct bcm4325_fm *fm = platform_get_drvdata(pdev);
++
++	video_unregister_device(&fm->vdev);
++	mutex_lock(&fm->lock);
++	bcm4325_fm_power_off(fm);
++	mutex_unlock(&fm->lock);
++	v4l2_ctrl_handler_free(&fm->ctrl_handler);
++	v4l2_device_unregister(&fm->v4l2_dev);
++}
++
++static struct platform_driver bcm4325_fm_driver = {
++	.probe = bcm4325_fm_probe,
++	.remove = bcm4325_fm_remove,
++	.driver = {
++		.name = "bcm4325-fm",
++	},
++};
++module_platform_driver(bcm4325_fm_driver);
++
++MODULE_DESCRIPTION("Broadcom BCM4325 FM radio V4L2 driver over Bluetooth HCI");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform:bcm4325-fm");
