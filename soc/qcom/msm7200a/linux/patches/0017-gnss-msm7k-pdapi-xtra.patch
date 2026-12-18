@@ -30,10 +30,10 @@ index bb2cbada3..f22bd18b1 100644
 +msm7k-gnss-y := msm7k.o
 diff --git a/drivers/gnss/msm7k.c b/drivers/gnss/msm7k.c
 new file mode 100644
-index 000000000..075498267
+index 000000000..7d4037f41
 --- /dev/null
 +++ b/drivers/gnss/msm7k.c
-@@ -0,0 +1,718 @@
+@@ -0,0 +1,730 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A WinCE AMSS PDAPI / gpsOneXTRA GNSS controller driver.
@@ -154,6 +154,18 @@ index 000000000..075498267
 +
 +	if (proc != 4)
 +		complete(&g->cb_comp);
++
++	/*
++	 * PDSM_PD_SESS_TYPE_NEW (session=1) completes after each fix with
++	 * PDSM_PD_EVENT_DONE (0x08) or PDSM_PD_EVENT_END (0x10). Re-arm
++	 * pdsm_get_position() after interval_s (matching WinCE gpsdriver.dll)
++	 * so tracking stays continuous at 1 Hz instead of pausing until the
++	 * 255 s fallback timer expires.
++	 */
++	if (proc == 1 && nargs >= 3 && (args[2] & (0x08U | 0x10U)) &&
++	    READ_ONCE(g->enabled))
++		mod_delayed_work(system_wq, &g->restart_work,
++				 msecs_to_jiffies(g->interval_s * 1000));
 +}
 +
 +static int pdapi_call(struct msm7k_gnss *g, u32 proc,

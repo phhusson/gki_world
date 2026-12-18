@@ -59,3 +59,17 @@ stamping /gkiw-field-heartbeat and logging raw NMEA to /tmp/gnss-nmea.log (20,74
   $GPGSA,A,1,,,,,,,,,,,,,,,*1E
 
 Battery & RTC healthy (DEX active): voltage_uv=4161000 capacity=97% rtc=1797615350
+
+## 5. Clear-Sky Outdoor 3D GPS Fix (Unplugged Field Test, Wireless ADB Return)
+- Uptime 400.57s, 2,258 NMEA lines (75,691 bytes) logged in /tmp/gnss-nmea.log
+- TTFF: 28.1s from session start (279.5s -> 307.6s, PDAPI_CB#508 w2=0x00000007)
+- 3D Fix using 7 satellites (PRN 07, 08, 16, 23, 26, 27, 29), HDOP=1.4, PDOP=2.1, VDOP=1.5,
+  top C/N0 = 39 dB-Hz (coordinates redacted):
+    $GPGSA,A,3,07,08,16,23,26,27,29,,,,,,2.1,1.4,1.5*33
+    $GPGGA,173922.2,XXXX.XXXX,N,XXXXX.XXXX,E,1,07,1.4,61.7,M,48.0,M,,*66
+    $GPGSV,4,1,16,27,45,279,39,16,67,284,36,08,09,275,29,07,05,331,27*78
+    $GPGSV,4,2,16,23,32,122,24,26,57,174,23,29,09,084,23,05,03,023,*72
+- Observed PDAPI_CB#509 w2=0x00000008 (PDSM_PD_EVENT_DONE) ending the NEW session right
+  after the fix; updated msm7k-gnss to re-arm pdsm_get_position() via mod_delayed_work()
+  after interval_s on DONE/END for continuous 1 Hz tracking.
+
