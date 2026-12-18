@@ -38,10 +38,10 @@ index b32a2597d..b329b8091 100644
  obj-$(CONFIG_SENSORS_APDS990X)	+= apds990x.o
 diff --git a/drivers/misc/qcom-msm7k-grp.c b/drivers/misc/qcom-msm7k-grp.c
 new file mode 100644
-index 000000000..0eb4165aa
+index 000000000..3d9841cb7
 --- /dev/null
 +++ b/drivers/misc/qcom-msm7k-grp.c
-@@ -0,0 +1,483 @@
+@@ -0,0 +1,494 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A 2D/3D Graphics Processor (GRP / ATI Imageon 0x5130) driver.
@@ -304,6 +304,17 @@ index 000000000..0eb4165aa
 +	writel(g->rb_wptr, g->regs + GRP_REG_CP_RB_WPTR);
 +
 +	ret = grp_wait_timestamp(g, ts, timeout_ms ? timeout_ms : 1000);
++	if (ret == -ETIMEDOUT) {
++		dev_warn(g->dev, "GPU submit timeout (rbbm=0x%08x), resetting\n",
++			 readl(g->regs + GRP_REG_RBBM_STATUS));
++		writel(0, g->regs + GRP_REG_CP_CSQ_CNTL);
++		writel(0x00003fffU, g->regs + GRP_REG_RBBM_SOFT_RESET);
++		udelay(100);
++		writel(0, g->regs + GRP_REG_RBBM_SOFT_RESET);
++		udelay(100);
++		grp_hw_init_rb(g, g->use_imem_rb ? 0x00020000U :
++			       (GRP_GPU_START + GRP_RB_OFFSET));
++	}
 +	rmb();
 +	return ret;
 +}
@@ -527,21 +538,25 @@ index 000000000..0eb4165aa
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/misc/qcom-msm7k-vdec.c b/drivers/misc/qcom-msm7k-vdec.c
 new file mode 100644
-index 000000000..93d94adb3
+index 000000000..83509bce2
 --- /dev/null
 +++ b/drivers/misc/qcom-msm7k-vdec.c
-@@ -0,0 +1,477 @@
+@@ -0,0 +1,737 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A QDSP5 Hardware Video Decoder (VIDEOTASK) driver.
 + *
 + * Exposes /dev/msm7k-vdec for hardware MPEG-4 / H.263 macroblock
-+ * dequantization, 8x8 IDCT, motion compensation, and YUV420 reconstruction
-+ * on the QDSP5 ADSP (VIDEOTASK).
++ * dequantization, 8x8 IDCT, motion compensation, and YUV420 reconstruction,
++ * as well as H.264 VLD-in-DSP (CAVLC entropy decode, inverse transform,
++ * intra/inter prediction, and in-loop deblocking) up to 640x480 VGA on the
++ * QDSP5 ADSP (VIDEOTASK + Regular/LP/Turbo video modules).
 + *
-+ * QDSP5 module/task/queue IDs, 28-byte frame header, and 17-word subframe
-+ * command format verified from HTC Touch Pro2 (Rhodium) WinCE CIF.dll
-+ * (qvp_qdspdrv.c, qvp_mp4qdspdrv.c) and adsprtossvccore.dll.
++ * QDSP5 module/task/queue IDs, MPEG-4/H.263 28-byte frame header, H.264
++ * VLD-in-DSP 80-byte (0xb201) frame header / 0xb202 slice header / 0xb203
++ * end-of-frame packets, and 17-word subframe command format verified from
++ * HTC Touch Pro2 (Rhodium) WinCE CIF.dll, QTV.dll (vdl_qdsp.cpp,
++ * h264_pal.cpp, h264_pal_vld.cpp), and adsprtossvccore.dll.
 + */
 +
 +#include <linux/completion.h>
@@ -561,15 +576,22 @@ index 000000000..93d94adb3
 +#define CLKREGIM_PROC_DISABLE		7
 +#define VDEC_CLK_ID			0x58 /* CLKRGM_VDC_CLK from CIF.dll 0x1011820c */
 +
-+#define VDEC_DMA_TOTAL_SIZE		(512 * 1024)
-+#define VDEC_SLICE_OFFSET		0x00000
-+#define VDEC_SLICE_SIZE			(128 * 1024)
-+#define VDEC_REF0_OFFSET		0x20000
-+#define VDEC_REF1_OFFSET		0x40000
-+#define VDEC_OUT_OFFSET			0x60000
-+#define VDEC_FRAME_SIZE			(128 * 1024)
++#define VDEC_DMA_TOTAL_SIZE		(3 * 1024 * 1024)
++#define VDEC_SLICE_OFFSET		0x000000
++#define VDEC_SLICE_SIZE			(256 * 1024)
++#define VDEC_SLICE_USABLE_SIZE		(VDEC_SLICE_SIZE - 256)
++#define VDEC_STATS_OFFSET		(VDEC_SLICE_SIZE - 128)
++#define VDEC_EOF_OFFSET			(VDEC_SLICE_SIZE - 64)
++#define VDEC_FRAME_BASE_OFFSET		0x040000
++#define VDEC_FRAME_SIZE			(512 * 1024)
++#define VDEC_NUM_FRAME_SLOTS		5
++#define VDEC_REF0_OFFSET		(VDEC_FRAME_BASE_OFFSET + 0 * VDEC_FRAME_SIZE)
++#define VDEC_REF1_OFFSET		(VDEC_FRAME_BASE_OFFSET + 1 * VDEC_FRAME_SIZE)
++#define VDEC_OUT_OFFSET			(VDEC_FRAME_BASE_OFFSET + 2 * VDEC_FRAME_SIZE)
 +#define VDEC_FRAME_HDR_WORDS		14
 +#define VDEC_FRAME_HDR_BYTES		(VDEC_FRAME_HDR_WORDS * 2)
++#define VDEC_H264_HDR_WORDS		40
++#define VDEC_H264_HDR_BYTES		(VDEC_H264_HDR_WORDS * 2)
 +
 +#define VDEC_CMD_START			0
 +#define VDEC_CMD_IDLE			1
@@ -581,9 +603,12 @@ index 000000000..93d94adb3
 +
 +#define VDEC_CODEC_MPEG4		0
 +#define VDEC_CODEC_H263			3
++#define VDEC_CODEC_H264_VLD		8
 +
 +#define VDEC_HDR_MAGIC_MPEG4		0x4d01
 +#define VDEC_HDR_MAGIC_H263		0x2801
++#define VDEC_HDR_MAGIC_H264_VLD		0xb201
++#define VDEC_EOF_MAGIC_H264_VLD		0xb203
 +#define VDEC_HDR_SENTINEL		0x7fff
 +
 +struct msm7k_vdec_info {
@@ -595,6 +620,13 @@ index 000000000..93d94adb3
 +	__u32 out_offset;
 +	__u32 frame_size;
 +	__u32 hdr_bytes;
++};
++
++struct msm7k_vdec_start_ex {
++	__u32 codec_mod;	/* in: 0=VIDEOTASK only, 42=normal, 12=turbo, 49=LP, 50=LP turbo */
++	__u32 image_id;		/* out: active QDSP5 image ID */
++	__u32 q_cmd;		/* out: selected VIDEO_CMD queue offset */
++	__u32 q_subframe;	/* out: selected VIDEO_SUBFRAME queue offset */
 +};
 +
 +struct msm7k_vdec_decode {
@@ -611,10 +643,29 @@ index 000000000..93d94adb3
 +	__u32 last_msg_arg;	/* out: data[0] of last QDSP5 message */
 +};
 +
-+#define MSM7K_VDEC_IOC_INFO	_IOR('V', 1, struct msm7k_vdec_info)
-+#define MSM7K_VDEC_IOC_START	_IO('V', 2)
-+#define MSM7K_VDEC_IOC_STOP	_IO('V', 3)
-+#define MSM7K_VDEC_IOC_DECODE	_IOWR('V', 4, struct msm7k_vdec_decode)
++struct msm7k_vdec_h264 {
++	__u16 width;
++	__u16 height;
++	__u16 frame_flags;	/* 0xb201 word 4 (default 0x0308 for chroma_qp_off=0) */
++	__u16 out_slot;		/* output frame slot 0..4 */
++	__u8 dpb_slots[16];	/* DPB frame slots 0..4, 0xff=unused */
++	__u32 slice_bytes;	/* even byte count written at slice_offset + 80 */
++	__u16 num_slices;	/* number of slices in buffer (cmd[16], default 1) */
++	__u16 eof_mode;		/* 1=send separate {0xb203,0x7fff} subframe, 0=inline */
++	__u32 cmd_flags;	/* bit0=enable stats_phys (cmd[13]=2), bit1=cmd[14]=3 */
++	__u32 timeout_ms;
++	__u32 status;		/* out: 0=ok, else error/msg code */
++	__u32 last_msg_id;	/* out: last QDSP5 message ID */
++	__u32 last_msg_arg;	/* out: data[0] of last QDSP5 message */
++	__u32 subframes_done;	/* out: count of SUBFRAME_DONE messages received */
++};
++
++#define MSM7K_VDEC_IOC_INFO		_IOR('V', 1, struct msm7k_vdec_info)
++#define MSM7K_VDEC_IOC_START		_IO('V', 2)
++#define MSM7K_VDEC_IOC_STOP		_IO('V', 3)
++#define MSM7K_VDEC_IOC_DECODE		_IOWR('V', 4, struct msm7k_vdec_decode)
++#define MSM7K_VDEC_IOC_START_EX		_IOWR('V', 5, struct msm7k_vdec_start_ex)
++#define MSM7K_VDEC_IOC_DECODE_H264	_IOWR('V', 6, struct msm7k_vdec_h264)
 +
 +struct msm7k_vdec {
 +	struct device *dev;
@@ -629,11 +680,17 @@ index 000000000..93d94adb3
 +
 +	bool active;
 +	bool clk_on;
++	u32 codec_mod;
++	u32 image_id;
++	u32 q_cmd;
++	u32 q_subframe;
++	u16 subf_seq;
 +	struct completion start_comp;
 +	struct completion frame_comp;
 +	u32 start_status;
 +	u32 last_msg_id;
 +	u32 last_msg_arg;
++	u32 subframes_done;
 +	bool frame_error;
 +};
 +
@@ -673,18 +730,35 @@ index 000000000..93d94adb3
 +		complete_all(&v->frame_comp);
 +		break;
 +	case VDEC_MSG_SUBFRAME_DONE:
++		v->subframes_done++;
++		break;
 +	default:
 +		break;
 +	}
 +}
 +
-+static int msm7k_vdec_start_locked(struct msm7k_vdec *v)
++static void msm7k_vdec_select_queues(struct msm7k_vdec *v)
++{
++	v->image_id = msm7k_adsp_get_image_id(v->adsp);
++	if (v->image_id == 2 || v->image_id == 3) {
++		v->q_cmd = QDSP_Q_VIDEO_LP_CMD;
++		v->q_subframe = QDSP_Q_VIDEO_LP_SUBFRAME;
++	} else {
++		v->q_cmd = QDSP_Q_VIDEO_CMD;
++		v->q_subframe = QDSP_Q_VIDEO_SUBFRAME;
++	}
++}
++
++static int msm7k_vdec_start_locked(struct msm7k_vdec *v, u32 codec_mod)
 +{
 +	u16 cmd[2] = { VDEC_CMD_START, 0 };
 +	int ret;
 +
-+	if (v->active)
-+		return 0;
++	if (v->active) {
++		if (v->codec_mod == codec_mod)
++			return 0;
++		return -EBUSY;
++	}
 +
 +	ret = msm7k_vdec_clk_rpc(v, CLKREGIM_PROC_ENABLE, VDEC_CLK_ID);
 +	if (ret)
@@ -695,38 +769,57 @@ index 000000000..93d94adb3
 +
 +	reinit_completion(&v->start_comp);
 +	v->start_status = 0;
++	v->subf_seq = 0;
 +
 +	ret = msm7k_adsp_register_task(v->adsp, QDSP_TASK_VIDEO,
 +				       msm7k_vdec_msg_cb, v);
 +	if (ret)
 +		goto err_clk;
 +
++	if (codec_mod && codec_mod != QDSP_MOD_VIDEOTASK) {
++		ret = msm7k_adsp_enable(v->adsp, codec_mod);
++		if (ret)
++			goto err_unreg;
++		v->codec_mod = codec_mod;
++	} else {
++		v->codec_mod = 0;
++	}
++
 +	ret = msm7k_adsp_enable(v->adsp, QDSP_MOD_VIDEOTASK);
 +	if (ret)
-+		goto err_unreg;
++		goto err_disable_codec;
 +
-+	ret = msm7k_adsp_write_u16(v->adsp, QDSP_Q_VIDEO_CMD, cmd, 2);
++	msm7k_vdec_select_queues(v);
++	dev_info(v->dev, "VIDEOTASK started: codec_mod=%u img=%u q_cmd=0x%x q_subf=0x%x\n",
++		 v->codec_mod, v->image_id, v->q_cmd, v->q_subframe);
++
++	ret = msm7k_adsp_write_u16(v->adsp, v->q_cmd, cmd, 2);
 +	if (ret)
-+		goto err_disable;
++		goto err_disable_vt;
 +
 +	if (!wait_for_completion_timeout(&v->start_comp, msecs_to_jiffies(2000))) {
 +		dev_err(v->dev, "VIDEOTASK START_ACK timed out\n");
 +		ret = -ETIMEDOUT;
-+		goto err_disable;
++		goto err_disable_vt;
 +	}
 +
 +	if (v->start_status != 1) {
 +		dev_err(v->dev, "VIDEOTASK START_ACK bad status %u\n",
 +			v->start_status);
 +		ret = -EIO;
-+		goto err_disable;
++		goto err_disable_vt;
 +	}
 +
 +	v->active = true;
 +	return 0;
 +
-+err_disable:
++err_disable_vt:
 +	msm7k_adsp_disable(v->adsp, QDSP_MOD_VIDEOTASK);
++err_disable_codec:
++	if (v->codec_mod) {
++		msm7k_adsp_disable(v->adsp, v->codec_mod);
++		v->codec_mod = 0;
++	}
 +err_unreg:
 +	msm7k_adsp_unregister_task(v->adsp, QDSP_TASK_VIDEO);
 +err_clk:
@@ -744,8 +837,12 @@ index 000000000..93d94adb3
 +	if (!v->active)
 +		return;
 +
-+	msm7k_adsp_write_u16(v->adsp, QDSP_Q_VIDEO_CMD, cmd, 2);
++	msm7k_adsp_write_u16(v->adsp, v->q_cmd, cmd, 2);
 +	msm7k_adsp_disable(v->adsp, QDSP_MOD_VIDEOTASK);
++	if (v->codec_mod) {
++		msm7k_adsp_disable(v->adsp, v->codec_mod);
++		v->codec_mod = 0;
++	}
 +	msm7k_adsp_unregister_task(v->adsp, QDSP_TASK_VIDEO);
 +	if (v->clk_on) {
 +		msm7k_vdec_clk_rpc(v, CLKREGIM_PROC_DISABLE, VDEC_CLK_ID);
@@ -769,13 +866,13 @@ index 000000000..93d94adb3
 +
 +	if (!v->active)
 +		return -EINVAL;
-+	if (!req->width || !req->height || req->width > 320 || req->height > 240)
++	if (!req->width || !req->height || req->width > 640 || req->height > 480)
 +		return -EINVAL;
 +	if (!req->num_mbs || !req->mb_words)
 +		return -EINVAL;
 +
 +	total_words = VDEC_FRAME_HDR_WORDS + req->mb_words;
-+	if (total_words * 2U > VDEC_SLICE_SIZE)
++	if (total_words * 2U > VDEC_SLICE_USABLE_SIZE)
 +		return -EINVAL;
 +
 +	/* Populate 28-byte (14-word) QDSP5 VIDEOTASK frame header */
@@ -814,7 +911,7 @@ index 000000000..93d94adb3
 +	v->last_msg_id = 0xff;
 +	v->last_msg_arg = 0;
 +
-+	ret = msm7k_adsp_write_u16(v->adsp, QDSP_Q_VIDEO_SUBFRAME, cmd, 17);
++	ret = msm7k_adsp_write_u16(v->adsp, v->q_subframe, cmd, 17);
 +	if (ret)
 +		return ret;
 +
@@ -830,6 +927,141 @@ index 000000000..93d94adb3
 +	rmb();
 +	req->last_msg_id = v->last_msg_id;
 +	req->last_msg_arg = v->last_msg_arg;
++	req->status = v->frame_error ? (v->last_msg_arg ? v->last_msg_arg : 1) : 0;
++	return v->frame_error ? -EIO : 0;
++}
++
++static u32 msm7k_vdec_slot_phys(struct msm7k_vdec *v, u8 slot)
++{
++	if (slot >= VDEC_NUM_FRAME_SLOTS)
++		return 0;
++	return (u32)(v->dma_phys + VDEC_FRAME_BASE_OFFSET +
++		     (u32)slot * VDEC_FRAME_SIZE);
++}
++
++static int msm7k_vdec_decode_h264_locked(struct msm7k_vdec *v,
++					 struct msm7k_vdec_h264 *req)
++{
++	u16 *hdr = (u16 *)(v->dma_cpu + VDEC_SLICE_OFFSET);
++	u16 *eof_pkt = (u16 *)(v->dma_cpu + VDEC_EOF_OFFSET);
++	u32 slice_phys = (u32)(v->dma_phys + VDEC_SLICE_OFFSET);
++	u32 stats_phys = (u32)(v->dma_phys + VDEC_STATS_OFFSET);
++	u32 eof_phys = (u32)(v->dma_phys + VDEC_EOF_OFFSET);
++	u32 out_phys, total_bytes, total_words;
++	u16 cmd[17];
++	unsigned int timeout_ms;
++	int i, ret;
++
++	if (!v->active)
++		return -EINVAL;
++	if (!req->width || !req->height || (req->width & 15) || (req->height & 15))
++		return -EINVAL;
++	if (req->width > 640 || req->height > 480 ||
++	    (u32)req->width * (u32)req->height > 307200U)
++		return -EINVAL;
++	if (req->out_slot >= VDEC_NUM_FRAME_SLOTS)
++		return -EINVAL;
++	if (!req->slice_bytes || (req->slice_bytes & 1))
++		return -EINVAL;
++
++	total_bytes = VDEC_H264_HDR_BYTES + req->slice_bytes;
++	if (total_bytes > VDEC_SLICE_USABLE_SIZE)
++		return -EINVAL;
++	total_words = total_bytes >> 1;
++
++	/*
++	 * Populate 80-byte (40-word) QDSP5 H.264 VLD-in-DSP frame header
++	 * (0xb201), verified from QTV.dll h264_pal_vld.cpp (0x78568e80..0x78568fd8).
++	 */
++	hdr[0] = VDEC_HDR_MAGIC_H264_VLD;
++	hdr[1] = req->width;
++	hdr[2] = req->height;
++	hdr[3] = req->width;
++	hdr[4] = req->frame_flags ? req->frame_flags : 0x0308;
++	for (i = 0; i < 16; i++) {
++		u32 p = msm7k_vdec_slot_phys(v, req->dpb_slots[i]);
++
++		hdr[5 + i * 2] = p >> 16;
++		hdr[6 + i * 2] = p & 0xffff;
++	}
++	out_phys = msm7k_vdec_slot_phys(v, req->out_slot);
++	hdr[37] = out_phys >> 16;
++	hdr[38] = out_phys & 0xffff;
++	hdr[39] = VDEC_HDR_SENTINEL;
++
++	memset(v->dma_cpu + VDEC_STATS_OFFSET, 0, 64);
++	eof_pkt[0] = VDEC_EOF_MAGIC_H264_VLD;
++	eof_pkt[1] = VDEC_HDR_SENTINEL;
++	wmb();
++
++	reinit_completion(&v->frame_comp);
++	v->frame_error = false;
++	v->last_msg_id = 0xff;
++	v->last_msg_arg = 0;
++	v->subframes_done = 0;
++
++	/* Subframe 1: 0xb201 frame header + 0xb202 slice header(s) + RBSP data */
++	memset(cmd, 0, sizeof(cmd));
++	cmd[0] = 0;
++	cmd[1] = (v->subf_seq++) & 0x0fff;
++	cmd[2] = 0;
++	cmd[3] = total_words >> 16;
++	cmd[4] = total_words & 0xffff;
++	cmd[5] = slice_phys >> 16;
++	cmd[6] = slice_phys & 0xffff;
++	cmd[9] = 6; /* VDL subframe packet format = 6 (vdl_qdsp.cpp 0x7853f91c) */
++	if (req->cmd_flags & 1) {
++		cmd[10] = stats_phys >> 16;
++		cmd[11] = stats_phys & 0xffff;
++		cmd[13] = 2; /* stats buffer present */
++	}
++	cmd[14] = (req->cmd_flags & 2) ? 3 : 1;
++	cmd[15] = VDEC_CODEC_H264_VLD; /* 8 = H.264 VLD-in-DSP */
++	cmd[16] = req->num_slices ? req->num_slices : 1;
++
++	ret = msm7k_adsp_write_u16(v->adsp, v->q_subframe, cmd, 17);
++	if (ret)
++		return ret;
++
++	/* Subframe 2: { 0xb203, 0x7fff } End-of-Frame packet (h264_pal_vld.cpp 0x7856938c) */
++	if (req->eof_mode) {
++		memset(cmd, 0, sizeof(cmd));
++		cmd[0] = 0;
++		cmd[1] = (v->subf_seq++) & 0x0fff;
++		cmd[2] = 0;
++		cmd[3] = 0;
++		cmd[4] = 2; /* 4 bytes = 2 words */
++		cmd[5] = eof_phys >> 16;
++		cmd[6] = eof_phys & 0xffff;
++		cmd[9] = 6;
++		if (req->cmd_flags & 1) {
++			cmd[10] = stats_phys >> 16;
++			cmd[11] = stats_phys & 0xffff;
++			cmd[13] = 2;
++		}
++		cmd[14] = (req->cmd_flags & 2) ? 3 : 1;
++		cmd[15] = VDEC_CODEC_H264_VLD;
++		cmd[16] = 1;
++
++		ret = msm7k_adsp_write_u16(v->adsp, v->q_subframe, cmd, 17);
++		if (ret)
++			return ret;
++	}
++
++	timeout_ms = req->timeout_ms ? req->timeout_ms : 2000;
++	if (!wait_for_completion_timeout(&v->frame_comp,
++					 msecs_to_jiffies(timeout_ms))) {
++		req->status = ETIMEDOUT;
++		req->last_msg_id = v->last_msg_id;
++		req->last_msg_arg = v->last_msg_arg;
++		req->subframes_done = v->subframes_done;
++		return -ETIMEDOUT;
++	}
++
++	rmb();
++	req->last_msg_id = v->last_msg_id;
++	req->last_msg_arg = v->last_msg_arg;
++	req->subframes_done = v->subframes_done;
 +	req->status = v->frame_error ? (v->last_msg_arg ? v->last_msg_arg : 1) : 0;
 +	return v->frame_error ? -EIO : 0;
 +}
@@ -860,9 +1092,28 @@ index 000000000..93d94adb3
 +	}
 +	case MSM7K_VDEC_IOC_START:
 +		mutex_lock(&v->lock);
-+		ret = msm7k_vdec_start_locked(v);
++		ret = msm7k_vdec_start_locked(v, 0);
 +		mutex_unlock(&v->lock);
 +		return ret;
++	case MSM7K_VDEC_IOC_START_EX: {
++		struct msm7k_vdec_start_ex req;
++
++		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
++			return -EFAULT;
++
++		mutex_lock(&v->lock);
++		ret = msm7k_vdec_start_locked(v, req.codec_mod);
++		if (!ret) {
++			req.image_id = v->image_id;
++			req.q_cmd = v->q_cmd;
++			req.q_subframe = v->q_subframe;
++		}
++		mutex_unlock(&v->lock);
++
++		if (copy_to_user((void __user *)arg, &req, sizeof(req)))
++			return -EFAULT;
++		return ret;
++	}
 +	case MSM7K_VDEC_IOC_STOP:
 +		mutex_lock(&v->lock);
 +		msm7k_vdec_stop_locked(v);
@@ -876,6 +1127,20 @@ index 000000000..93d94adb3
 +
 +		mutex_lock(&v->lock);
 +		ret = msm7k_vdec_decode_locked(v, &req);
++		mutex_unlock(&v->lock);
++
++		if (copy_to_user((void __user *)arg, &req, sizeof(req)))
++			return -EFAULT;
++		return ret;
++	}
++	case MSM7K_VDEC_IOC_DECODE_H264: {
++		struct msm7k_vdec_h264 req;
++
++		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
++			return -EFAULT;
++
++		mutex_lock(&v->lock);
++		ret = msm7k_vdec_decode_h264_locked(v, &req);
 +		mutex_unlock(&v->lock);
 +
 +		if (copy_to_user((void __user *)arg, &req, sizeof(req)))
@@ -952,6 +1217,12 @@ index 000000000..93d94adb3
 +		ret = -ENOMEM;
 +		goto err_put_rpc;
 +	}
++
++	if (((u32)v->dma_phys ^ ((u32)v->dma_phys + VDEC_SLICE_SIZE - 1)) &
++	    ~0x01ffffffU)
++		dev_warn(&pdev->dev,
++			 "slice buffer 0x%08x crosses 32 MiB boundary\n",
++			 (u32)v->dma_phys);
 +
 +	v->miscdev.minor = MISC_DYNAMIC_MINOR;
 +	v->miscdev.name = "msm7k-vdec";

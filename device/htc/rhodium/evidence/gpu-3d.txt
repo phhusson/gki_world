@@ -37,3 +37,23 @@ Final GRP info: rbbm=0x08000110 rptr=44 wptr=44 ts=7
   and visually verified: dark navy 2D background, sharp red/green 2D rectangles,
   and smooth Gouraud-interpolated Red/Yellow/Blue/Green 3D quad covering the exact
   160x160 pixel bounding box (48..207, 64..223) with idle RBBM (0x08000110).
+
+## Continuous 3D Gears triple-buffered on MDP (grp_gears_mdp -> /dev/msm7k-grp + /dev/dri/card0)
+- Scene: 3 meshed 3D gears (Red 20T, Green 10T, Blue 10T) with perspective
+  projection, Blinn-Phong diffuse + specular lighting, back-face culling, and
+  back-to-front depth sorting (~210 visible quads/frame) rendered via pure 3D
+  hardware IT_3D_DRAW_IMMD (0xc0102a00) in RGB565 (480x800) with a hardware 3D
+  vertical-gradient background quad (single IB submit per frame).
+- Display presentation: triple-buffered DRM/KMS (/dev/dri/card0, 3 x 480x800
+  RGB565 dumb FBs) cycling via DRM_IOCTL_MODE_PAGE_FLIP + DRM_MODE_PAGE_FLIP_EVENT
+  synchronized to MDP DMA2 DL0_DMA2_TERM_DONE IRQ.
+- Live benchmark log on device:
+  3D Gears: GPU chip=0x51301002 rbbm=0x08000110 rptr=849 wptr=849 ts=122, DRM 480x800 triple-buffered (3 FBs)
+  gpu_init_3d OK
+  Dumped frame 0 (211 quads) to /tmp/gears_frame2.raw
+  3D Gears: frame=28 quads=211 fps=13.9 (buf=0/3)
+  3D Gears: frame=57 quads=210 fps=14.4 (buf=2/3)
+  Stopped after 60 frames in 4.25s (avg 14.1 fps)
+- Captured 480x800 RGB565 frame converted to PNG and visually verified: clean
+  red/green/blue shaded 3D gear geometry with sharp teeth, proper occlusion, and
+  smooth dark-midnight gradient background; left running continuously on panel.

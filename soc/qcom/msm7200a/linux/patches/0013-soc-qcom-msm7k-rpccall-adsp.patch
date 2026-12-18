@@ -38,10 +38,10 @@ index b7f1d2a57..e06ae123f 100644
  obj-$(CONFIG_QCOM_UBWC_CONFIG) += ubwc_config.o
 diff --git a/drivers/soc/qcom/msm7k-adsp.c b/drivers/soc/qcom/msm7k-adsp.c
 new file mode 100644
-index 000000000..ec457dc66
+index 000000000..0fc4a2063
 --- /dev/null
 +++ b/drivers/soc/qcom/msm7k-adsp.c
-@@ -0,0 +1,507 @@
+@@ -0,0 +1,513 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A QDSP5 ADSP RTOS driver.
@@ -80,7 +80,7 @@ index 000000000..ec457dc66
 +#define ADSP_MTOA_EV_MOD_READY	0
 +#define ADSP_MTOA_EV_MOD_DIS	1
 +
-+#define ADSP_MAX_MODULES	48
++#define ADSP_MAX_MODULES	64
 +#define ADSP_MAX_TASKS		32
 +#define ADSP_MAX_MSG_U16	64
 +
@@ -388,7 +388,7 @@ index 000000000..ec457dc66
 +		goto out;
 +
 +	if (!wait_for_completion_timeout(&adsp->mod_comp[mod_id],
-+					 msecs_to_jiffies(1000)) ||
++					 msecs_to_jiffies(3000)) ||
 +	    !adsp->mod_ready[mod_id]) {
 +		dev_err(adsp->dev, "timeout waiting for ADSP module %u ready\n", mod_id);
 +		ret = -ETIMEDOUT;
@@ -433,6 +433,12 @@ index 000000000..ec457dc66
 +	return ret;
 +}
 +EXPORT_SYMBOL_GPL(msm7k_adsp_disable);
++
++u32 msm7k_adsp_get_image_id(struct msm7k_adsp *adsp)
++{
++	return adsp ? READ_ONCE(adsp->image_id) : 0;
++}
++EXPORT_SYMBOL_GPL(msm7k_adsp_get_image_id);
 +
 +struct msm7k_adsp *msm7k_adsp_get(struct device *dev)
 +{
@@ -1115,10 +1121,10 @@ index 000000000..255fbc673
 +MODULE_LICENSE("GPL");
 diff --git a/include/linux/soc/qcom/msm7k-adsp.h b/include/linux/soc/qcom/msm7k-adsp.h
 new file mode 100644
-index 000000000..1d92151af
+index 000000000..1a4a42e8a
 --- /dev/null
 +++ b/include/linux/soc/qcom/msm7k-adsp.h
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,72 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Qualcomm MSM7200A QDSP5 ADSP RTOS mailbox and module lifecycle interface.
@@ -1135,12 +1141,16 @@ index 000000000..1d92151af
 +struct device;
 +struct msm7k_adsp;
 +
-+/* QDSP5 ADSP_RTOS module IDs (verified from adsprtossvccore.dll + CIF.dll) */
++/* QDSP5 ADSP_RTOS module IDs (verified from adsprtossvccore.dll + CIF.dll + QTV.dll) */
 +#define QDSP_MOD_VIDEOTASK		4
++#define QDSP_MOD_VIDEO_TURBO		12
 +#define QDSP_MOD_AUDRECTASK		30
 +#define QDSP_MOD_AUDPREPROCTASK		31
 +#define QDSP_MOD_VFETASK		39
++#define QDSP_MOD_VIDEO_NORMAL		42
 +#define QDSP_MOD_QCAMERATASK		45
++#define QDSP_MOD_VIDEO_LP		49
++#define QDSP_MOD_VIDEO_LP_TURBO		50
 +
 +/* QDSP5 ADSP message task IDs (high byte of msg header word) */
 +#define QDSP_TASK_VIDEO			4
@@ -1148,10 +1158,14 @@ index 000000000..1d92151af
 +#define QDSP_TASK_AUDREC		16
 +#define QDSP_TASK_AUDPREPROC		17
 +
-+/* QDSP5 command queue offsets (video decoder / VIDEOTASK) */
++/* QDSP5 command queue offsets (video decoder / VIDEOTASK, images 0/1) */
 +#define QDSP_Q_VIDEO_PP			0x61a
 +#define QDSP_Q_VIDEO_CMD		0x61e
 +#define QDSP_Q_VIDEO_SUBFRAME		0x622
++
++/* QDSP5 command queue offsets (video decoder / LP images 2/3) */
++#define QDSP_Q_VIDEO_LP_CMD		0x395
++#define QDSP_Q_VIDEO_LP_SUBFRAME	0x399
 +
 +/* QDSP5 command queue offsets (camera / image 0) */
 +#define QDSP_Q_VFE_CMD			0x60e
@@ -1175,6 +1189,7 @@ index 000000000..1d92151af
 +
 +int msm7k_adsp_enable(struct msm7k_adsp *adsp, u32 mod_id);
 +int msm7k_adsp_disable(struct msm7k_adsp *adsp, u32 mod_id);
++u32 msm7k_adsp_get_image_id(struct msm7k_adsp *adsp);
 +
 +int msm7k_adsp_write_u16(struct msm7k_adsp *adsp, u32 q_off,
 +			 const u16 *cmd, int count);

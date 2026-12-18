@@ -42,3 +42,42 @@
 - Hardware-decoded NV21 frame converted to PNG and visually verified: crisp,
   artifact-free SMPTE color bars matching the source stream to within IEEE-1180
   IDCT rounding precision (+/- 1 LSB).
+
+## H.264 VLD-in-DSP Hardware Decoding (from WinCE QTV.dll: vdl_qdsp.cpp, h264_pal_vld.cpp)
+- Engine: QDSP5 H.264 VLD-in-DSP (full CAVLC entropy decode, inverse transform,
+  intra/inter prediction, and in-loop deblocking filter on QDSP5 DSP)
+  - QDSP5 LP Normal module: QDSP_MOD_VIDEO_LP = 49 (ADSP img 2, queues 0x395/0x399)
+  - QDSP5 LP Turbo module (VGA 640x480): QDSP_MOD_VIDEO_LP_TURBO = 50 (ADSP img 3, queues 0x395/0x399)
+  - Regular Normal/Turbo modules: QDSP_MOD_VIDEO_NORMAL = 42, QDSP_MOD_VIDEO_TURBO = 12
+  - Packet format (cmd[9]=6, cmd[15]=8):
+    - 80-byte (40-word) 0xb201 frame header (width, height, stride, flags, 16 DPB phys, out phys, 0x7fff)
+    - 0xb202 slice header (16 bytes I-slice / 26 bytes P-slice, QP, deblock params, ref_pic_list_l0, bit_offset, 0x7fff)
+    - 16-bit byte-swapped raw H.264 RBSP slice data
+    - 4-byte {0xb203, 0x7fff} end-of-frame subframe
+  - DMA pool expanded to 3 MiB coherent DMA (256 KiB slice buffer + 5 x 512 KiB DPB/output frame slots)
+  - Max supported resolution verified from QTV.dll (0x78540628 / 0x785407b4):
+    width <= 640, width * height <= 307,200 (640x480 VGA). Hardware probe confirmed
+    width=704 (704x480) exceeds QDSP5's 640-px line buffer and times out; enforced
+    in qcom-msm7k-vdec.c.
+
+## Live H.264 hardware decode results (vdec_h264_test -> /dev/msm7k-vdec)
+1. 320x240 QVGA SMPTE I-frame (codec_mod=49, img=2, q=0x395/0x399):
+   - Frame 0 (I, qp=12, 910 B): rc=0 status=0 msg=4 subf=2 time=9.07 ms (110.3 fps)
+   - Bit-exact verification vs ffmpeg SW decode (115,200 / 115,200 bytes):
+     Y: 76800/76800 exact (max_diff=0, PSNR=inf)
+     V: 19200/19200 exact (max_diff=0, PSNR=inf)
+     U: 19200/19200 exact (max_diff=0, PSNR=inf)
+     MD5 HW = SW = f3ba5bb5e65ea9639ea3156f87bab953
+
+2. 640x480 VGA SMPTE I-frame (max resolution, codec_mod=50 LP Turbo, img=3):
+   - Frame 0 (I, qp=12, 1491 B): rc=0 status=0 msg=4 subf=2 time=33.98 ms (29.4 fps)
+   - MD5 HW = SW = f991c4d458066f8c4b0d2c16a842d2b3 (460,800/460,800 bytes bit-exact)
+
+3. 640x480 VGA testsrc2 5-frame I+P+P+P+P sequence (codec_mod=50 LP Turbo, img=3):
+   - Frame 0 (I, qp=27, 11101 B): 34.58 ms
+   - Frame 1 (P, qp=28,  6219 B, ref0=0): 34.60 ms
+   - Frame 2 (P, qp=29,  5878 B, ref0=1): 34.55 ms
+   - Frame 3 (P, qp=30,  5718 B, ref0=2): 34.53 ms
+   - Frame 4 (P, qp=32,  4882 B, ref0=3): 34.46 ms
+   - Total: 5 frames in 172.72 ms (34.54 ms/frame, 28.9 fps)
+   - MD5 HW = SW = f3d5132880bc31496cd6f28fd8df3458 (2,304,000/2,304,000 bytes bit-exact)
