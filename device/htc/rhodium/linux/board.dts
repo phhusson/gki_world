@@ -134,8 +134,11 @@
 				regulator-name = "vreg_gp5";
 			};
 
+			/* Shared I2C0 / camera IO rail; disabling pulls I2C0 SDA low */
 			vreg_wlan: wlan {
 				regulator-name = "vreg_wlan";
+				regulator-boot-on;
+				regulator-always-on;
 			};
 
 			vreg_mmc: mmc {
@@ -294,5 +297,15 @@
 };
 
 &adsp {
+	status = "okay";
+};
+
+&vfe {
+	qcom,sensor-i2c = <&i2c0>;
+	qcom,sensor-addr = <0x70>;
+	vddio-supply = <&vreg_wlan>;
+	vdda-supply = <&vreg_gp1>;
+	vddd-supply = <&vreg_gp5>;
+	vdd-supply = <&vreg_gp3>;
 	status = "okay";
 };

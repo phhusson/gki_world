@@ -1136,10 +1136,10 @@ index 000000000..63a45b288
 +MODULE_LICENSE("GPL");
 diff --git a/include/linux/soc/qcom/msm7k-adsp.h b/include/linux/soc/qcom/msm7k-adsp.h
 new file mode 100644
-index 000000000..5198dcc16
+index 000000000..44edcbe6e
 --- /dev/null
 +++ b/include/linux/soc/qcom/msm7k-adsp.h
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,56 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Qualcomm MSM7200A QDSP5 ADSP RTOS mailbox and module lifecycle interface.
@@ -1156,17 +1156,23 @@ index 000000000..5198dcc16
 +struct device;
 +struct msm7k_adsp;
 +
-+/* QDSP5 ADSP_RTOS module IDs */
-+#define QDSP_MOD_VFETASK		2
++/* QDSP5 ADSP_RTOS module IDs (verified from adsprtossvccore.dll + CIF.dll) */
 +#define QDSP_MOD_AUDRECTASK		30
 +#define QDSP_MOD_AUDPREPROCTASK		31
++#define QDSP_MOD_VFETASK		39
++#define QDSP_MOD_QCAMERATASK		45
 +
 +/* QDSP5 ADSP message task IDs (high byte of msg header word) */
-+#define QDSP_TASK_VFE			10
++#define QDSP_TASK_VFE			7
 +#define QDSP_TASK_AUDREC		16
 +#define QDSP_TASK_AUDPREPROC		17
 +
-+/* QDSP5 command queue offsets (image 1 / audio) */
++/* QDSP5 command queue offsets (camera / image 0) */
++#define QDSP_Q_VFE_CMD			0x60e
++#define QDSP_Q_VFE_TABLE		0x612
++#define QDSP_Q_VFE_SCALE		0x616
++
++/* QDSP5 command queue offsets (audio / image 1) */
 +#define QDSP_Q_AUDPREPROC		0x632
 +#define QDSP_Q_AUDREC_CMD		0x636
 +#define QDSP_Q_AUDREC_ACK		0x63a

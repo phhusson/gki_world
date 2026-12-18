@@ -1,0 +1,1573 @@
+diff --git a/drivers/media/platform/qcom/Kconfig b/drivers/media/platform/qcom/Kconfig
+index 4f4d3a68e..86078b3ba 100644
+--- a/drivers/media/platform/qcom/Kconfig
++++ b/drivers/media/platform/qcom/Kconfig
+@@ -5,3 +5,13 @@ comment "Qualcomm media platform drivers"
+ source "drivers/media/platform/qcom/camss/Kconfig"
+ source "drivers/media/platform/qcom/iris/Kconfig"
+ source "drivers/media/platform/qcom/venus/Kconfig"
++
++config VIDEO_MSM7K_VFE
++	tristate "Qualcomm MSM7200A QDSP5 VFE camera capture driver"
++	depends on ARCH_MSM7200A || COMPILE_TEST
++	depends on VIDEO_DEV && I2C && QCOM_MSM7K_RPCCALL && QCOM_MSM7K_ADSP
++	select VIDEOBUF2_VMALLOC
++	help
++	  V4L2 video capture driver for the Qualcomm MSM7200A QDSP5 VFE
++	  (Video Front End) paired with the Sharp RJ6ABA100 VGA YUV front
++	  camera sensor on HTC Rhodium (Touch Pro2).
+diff --git a/drivers/media/platform/qcom/Makefile b/drivers/media/platform/qcom/Makefile
+index ea2221a20..cfdfdb97a 100644
+--- a/drivers/media/platform/qcom/Makefile
++++ b/drivers/media/platform/qcom/Makefile
+@@ -2,3 +2,4 @@
+ obj-y += camss/
+ obj-y += iris/
+ obj-y += venus/
++obj-$(CONFIG_VIDEO_MSM7K_VFE) += msm7k-vfe.o
+diff --git a/drivers/media/platform/qcom/msm7k-vfe.c b/drivers/media/platform/qcom/msm7k-vfe.c
+new file mode 100644
+index 000000000..2f1fad09b
+--- /dev/null
++++ b/drivers/media/platform/qcom/msm7k-vfe.c
+@@ -0,0 +1,1105 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A QDSP5 VFE (Video Front End) V4L2 capture driver
++ * with Sharp RJ6ABA100 VGA YUV422 front camera sensor support.
++ *
++ * Hardware sequences, QDSP5 VFETASK commands, CAM_PAD_REG routing, and
++ * RJ6ABA100 power/init verified from HTC Rhodium WinCE CIF.dll and
++ * adsprtossvccore.dll and live hardware capture.
++ */
++
++#include <linux/bits.h>
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/i2c.h>
++#include <linux/io.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/soc/qcom/msm7k-adsp.h>
++#include <linux/soc/qcom/msm7k-rpccall.h>
++#include <linux/spinlock.h>
++#include <linux/swab.h>
++
++#include <media/v4l2-dev.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-ioctl.h>
++#include <media/videobuf2-v4l2.h>
++#include <media/videobuf2-vmalloc.h>
++
++#include "rj6aba100_regs.h"
++
++/* Modem CLKREGIM ONCRPC procedures and clock IDs */
++#define CLKREGIM_PROC_ENABLE		6
++#define CLKREGIM_PROC_DISABLE		7
++#define CLKREGIM_PROC_SEL_VFE_SRC	38
++#define CLKREGIM_PROC_SEL_CAMCLK	39
++
++#define VFE_CLK_ID			0x28
++#define VFE_AXI_CLK_ID			0x29
++#define VFE_MDC_CLK_ID			0x33
++
++/* CLK_CTL offsets */
++#define CLK_CTL_CAMCLK_NS		0x044
++#define CLK_CTL_APPS_RESET		0x210
++
++/* CAM_PAD_REG (0xaa500000) bits */
++#define CAM_PAD_CAM_SEL			BIT(1)
++#define CAM_PAD_PCLK_SRC_SHIFT		17
++#define CAM_PAD_PCLK_SRC_SEL		(2U << CAM_PAD_PCLK_SRC_SHIFT)
++#define CAM_PAD_SW_RESET		BIT(20)
++#define CAM_PAD_PRESERVE_MASK		0x0011fffdU
++
++/* TLMM syscon register offsets */
++#define TLMM_CFG0_SELECT		0x020
++#define TLMM_CFG0_DATA			0x024
++#define TLMM_SH_SELECT			0x410
++#define TLMM_SH_DATA			0x414
++#define TLMM_GPIO23_OUT0		0x800
++#define TLMM_GPIO23_OE0			0x810
++#define TLMM_GPIO23_OUT5		0x850
++#define TLMM_GPIO23_OE5			0x854
++#define TLMM_GPIO1_OUT1			0xc00
++#define TLMM_GPIO1_OE1			0xc08
++
++/* Rhodium front/rear camera control GPIOs */
++#define GPIO_CAM_MCLK			15
++#define GPIO_REAR_PWDN			30
++#define GPIO_FRONT_RST			109
++
++/* QDSP5 VFETASK command IDs */
++#define VFE_CMD_RESET			0
++#define VFE_CMD_START			1
++#define VFE_CMD_STOP			2
++#define VFE_CMD_CAMIF_CONFIG		4
++#define VFE_CMD_ACTIVE_REGION		5
++#define VFE_CMD_INPUT_CONFIG		7
++#define VFE_CMD_OUTPUT_CLAMP		8
++#define VFE_CMD_CHROMA_SUBSAMPLE	9
++#define VFE_CMD_FRAME_SKIP		14
++#define VFE_CMD_FOV_CROP		15
++#define VFE_CMD_OUTPUT2_ACK		20
++
++/* QDSP5 VFETASK message IDs */
++#define VFE_MSG_RESET_ACK		0
++#define VFE_MSG_STOP_ACK		1
++#define VFE_MSG_ILLEGAL_CMD		3
++#define VFE_MSG_START_ACK		4
++#define VFE_MSG_OUTPUT2			7
++#define VFE_MSG_ERROR			13
++
++/* Capture geometry (Sharp RJ6ABA100 VGA YUV422 -> VFE NV21/NV12) */
++#define VFE_WIDTH			640
++#define VFE_HEIGHT			480
++#define VFE_Y_SIZE			(VFE_WIDTH * VFE_HEIGHT)
++#define VFE_UV_SIZE			(VFE_WIDTH * VFE_HEIGHT / 2)
++#define VFE_FRAME_SIZE			(VFE_Y_SIZE + VFE_UV_SIZE)
++#define VFE_STAGE_BUFS			3
++
++/* RJ6ABA100 CAMIF YUV422 input byte order (outputs semi-planar NV21) */
++#define VFE_INPUT_YUV_FMT_YCBCR		4
++
++struct msm7k_vfe_fmt {
++	u32 fourcc;
++	bool swap_uv;
++};
++
++static const struct msm7k_vfe_fmt msm7k_vfe_formats[] = {
++	{ .fourcc = V4L2_PIX_FMT_NV21, .swap_uv = false },
++	{ .fourcc = V4L2_PIX_FMT_NV12, .swap_uv = true },
++};
++
++static const char * const msm7k_vfe_supply_names[] = {
++	"vddio",
++	"vdda",
++	"vddd",
++	"vdd",
++};
++
++struct msm7k_vfe_buf {
++	struct vb2_v4l2_buffer vb;
++	struct list_head list;
++};
++
++struct msm7k_vfe {
++	struct device *dev;
++	void __iomem *campad;
++	struct regmap *clkc;
++	struct regmap *tlmm_cfg0;
++	struct regmap *tlmm_sh;
++	struct regmap *tlmm_gpio23;
++	struct regmap *tlmm_gpio1;
++
++	struct msm7k_rpc *rpc;
++	struct msm7k_adsp *adsp;
++	struct i2c_adapter *i2c_adap;
++	u16 sensor_addr;
++
++	struct regulator_bulk_data supplies[ARRAY_SIZE(msm7k_vfe_supply_names)];
++
++	struct v4l2_device v4l2_dev;
++	struct video_device vdev;
++	struct vb2_queue queue;
++	struct mutex lock;		/* serializes V4L2/VB2 ioctls */
++	struct mutex frame_lock;	/* serializes frame copy vs stop */
++	spinlock_t buf_lock;		/* protects buf_list */
++	struct list_head buf_list;
++
++	const struct msm7k_vfe_fmt *fmt;
++	bool streaming;
++	u32 sequence;
++
++	/* Internal coherent DMA staging buffers for QDSP5 VFE AXI */
++	void *stage_va[VFE_STAGE_BUFS];
++	dma_addr_t stage_pa[VFE_STAGE_BUFS];
++
++	/* Hardware active state tracking for clean rollback */
++	bool sensor_on;
++	bool vfe_clks_on;
++	bool qcam_en;
++	bool vfe_task_reg;
++	bool vfe_en;
++
++	struct completion reset_ack;
++	struct completion start_ack;
++	struct completion stop_ack;
++};
++
++static inline struct msm7k_vfe_buf *to_vfe_buf(struct vb2_buffer *vb)
++{
++	return container_of(to_vb2_v4l2_buffer(vb), struct msm7k_vfe_buf, vb);
++}
++
++static void tlmm_cfg_out(struct msm7k_vfe *vfe, int pin, u32 cfg, int val)
++{
++	u32 bit;
++
++	if (pin >= 0 && pin <= 15) {
++		bit = BIT(pin);
++		regmap_write(vfe->tlmm_cfg0, TLMM_CFG0_SELECT, pin);
++		regmap_write(vfe->tlmm_cfg0, TLMM_CFG0_DATA, cfg);
++		regmap_update_bits(vfe->tlmm_gpio23, TLMM_GPIO23_OUT0,
++				   bit, val ? bit : 0);
++		regmap_update_bits(vfe->tlmm_gpio23, TLMM_GPIO23_OE0,
++				   bit, bit);
++	} else if (pin >= 16 && pin <= 42) {
++		bit = BIT(pin - 16);
++		regmap_write(vfe->tlmm_sh, TLMM_SH_SELECT, pin);
++		regmap_write(vfe->tlmm_sh, TLMM_SH_DATA, cfg);
++		regmap_update_bits(vfe->tlmm_gpio1, TLMM_GPIO1_OUT1,
++				   bit, val ? bit : 0);
++		regmap_update_bits(vfe->tlmm_gpio1, TLMM_GPIO1_OE1,
++				   bit, bit);
++	} else if (pin >= 107 && pin <= 121) {
++		bit = BIT(pin - 107);
++		regmap_write(vfe->tlmm_cfg0, TLMM_CFG0_SELECT, pin);
++		regmap_write(vfe->tlmm_cfg0, TLMM_CFG0_DATA, cfg);
++		regmap_update_bits(vfe->tlmm_gpio23, TLMM_GPIO23_OUT5,
++				   bit, val ? bit : 0);
++		regmap_update_bits(vfe->tlmm_gpio23, TLMM_GPIO23_OE5,
++				   bit, bit);
++	}
++}
++
++static void tlmm_cfg_in(struct msm7k_vfe *vfe, int pin, u32 cfg)
++{
++	u32 bit = BIT(pin);
++
++	regmap_write(vfe->tlmm_cfg0, TLMM_CFG0_SELECT, pin);
++	regmap_write(vfe->tlmm_cfg0, TLMM_CFG0_DATA, cfg);
++	regmap_update_bits(vfe->tlmm_gpio23, TLMM_GPIO23_OE0, bit, 0);
++}
++
++static int clkregim_call1(struct msm7k_vfe *vfe, u32 proc, u32 arg)
++{
++	u32 retw[4] = { 0 };
++	int nret = ARRAY_SIZE(retw);
++
++	return msm7k_rpc_call(vfe->rpc, MSM7K_RPC_PROG_CLKREGIM,
++			      MSM7K_RPC_VERS_CLKREGIM, proc,
++			      &arg, 1, retw, &nret);
++}
++
++static int sensor_read_reg8(struct msm7k_vfe *vfe, u8 reg, u8 *val)
++{
++	struct i2c_msg msgs[2] = {
++		{ .addr = vfe->sensor_addr, .flags = 0, .len = 1, .buf = &reg },
++		{ .addr = vfe->sensor_addr, .flags = I2C_M_RD, .len = 1, .buf = val },
++	};
++	int ret;
++
++	ret = i2c_transfer(vfe->i2c_adap, msgs, 2);
++	return ret == 2 ? 0 : (ret < 0 ? ret : -EIO);
++}
++
++static int sensor_write_reg8(struct msm7k_vfe *vfe, u8 reg, u8 val)
++{
++	u8 buf[2] = { reg, val };
++	struct i2c_msg msg = {
++		.addr = vfe->sensor_addr,
++		.flags = 0,
++		.len = 2,
++		.buf = buf,
++	};
++	int ret;
++
++	ret = i2c_transfer(vfe->i2c_adap, &msg, 1);
++	return ret == 1 ? 0 : (ret < 0 ? ret : -EIO);
++}
++
++static int msm7k_vfe_sensor_power_on(struct msm7k_vfe *vfe)
++{
++	u8 id0 = 0, id1 = 0;
++	int ret, i, pin;
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(vfe->supplies), vfe->supplies);
++	if (ret) {
++		dev_err(vfe->dev, "failed to enable camera supplies: %d\n", ret);
++		return ret;
++	}
++	vfe->sensor_on = true;
++	msleep(20);
++
++	/* Keep rear sensor powered down; pulse front sensor reset */
++	tlmm_cfg_out(vfe, GPIO_REAR_PWDN, 0x000, 1);
++	tlmm_cfg_out(vfe, GPIO_FRONT_RST, 0x000, 1);
++	msleep(5);
++	tlmm_cfg_out(vfe, GPIO_FRONT_RST, 0x000, 0);
++	msleep(5);
++
++	/* Enable 24 MHz CAM_MCLK on GPIO 15 */
++	regmap_update_bits(vfe->clkc, CLK_CTL_CAMCLK_NS, BIT(11), BIT(11));
++	tlmm_cfg_out(vfe, GPIO_CAM_MCLK, 0x1c4, 0);
++	ret = clkregim_call1(vfe, CLKREGIM_PROC_SEL_CAMCLK, 24000000);
++	if (ret) {
++		dev_err(vfe->dev, "SEL_CAMCLK(24MHz) failed: %d\n", ret);
++		return ret;
++	}
++	regmap_update_bits(vfe->clkc, CLK_CTL_CAMCLK_NS,
++			   BIT(11) | BIT(8), BIT(11) | BIT(8));
++	msleep(5);
++
++	/* Release front sensor reset */
++	tlmm_cfg_out(vfe, GPIO_FRONT_RST, 0x000, 1);
++	msleep(20);
++
++	/* Configure CAMIF parallel data/sync pins (GPIO 0..14) as ALT1 inputs */
++	for (pin = 0; pin <= 14; pin++)
++		tlmm_cfg_in(vfe, pin, 0x004);
++
++	/* Select bank 1 and verify RJ6ABA100 chip ID (0x5030) */
++	ret = sensor_write_reg8(vfe, 0x03, 0x01);
++	if (!ret)
++		ret = sensor_read_reg8(vfe, 0x00, &id0);
++	if (!ret)
++		ret = sensor_read_reg8(vfe, 0x01, &id1);
++	if (ret || id0 != 0x50 || id1 != 0x30) {
++		dev_err(vfe->dev, "RJ6ABA100 ID mismatch: 0x%02x%02x (ret=%d)\n",
++			id0, id1, ret);
++		return ret ? ret : -ENODEV;
++	}
++
++	/* Program RJ6ABA100 VGA YUV422 initialization sequence */
++	for (i = 0; i < ARRAY_SIZE(rj6aba100_init_regs); i++) {
++		u8 reg = rj6aba100_init_regs[i].reg;
++		u8 val = rj6aba100_init_regs[i].val;
++
++		ret = sensor_write_reg8(vfe, reg, val);
++		if (ret) {
++			msleep(5);
++			ret = sensor_write_reg8(vfe, reg, val);
++			if (ret) {
++				dev_err(vfe->dev,
++					"sensor init failed at idx=%d (0x%02x=0x%02x): %d\n",
++					i, reg, val, ret);
++				return ret;
++			}
++		}
++		if (reg == 0x04 && (val == 0x10 || val == 0xa8))
++			msleep(10);
++		usleep_range(1000, 1500);
++	}
++	msleep(50);
++
++	return 0;
++}
++
++static void msm7k_vfe_sensor_power_off(struct msm7k_vfe *vfe)
++{
++	if (!vfe->sensor_on)
++		return;
++
++	/* Stop MCLK, assert front reset, keep rear PWDN high so I2C0 stays clean */
++	tlmm_cfg_out(vfe, GPIO_CAM_MCLK, 0x1c0, 0);
++	regmap_update_bits(vfe->clkc, CLK_CTL_CAMCLK_NS, BIT(11) | BIT(8), 0);
++	tlmm_cfg_out(vfe, GPIO_FRONT_RST, 0x000, 0);
++	tlmm_cfg_out(vfe, GPIO_REAR_PWDN, 0x000, 1);
++
++	regulator_bulk_disable(ARRAY_SIZE(vfe->supplies), vfe->supplies);
++	vfe->sensor_on = false;
++}
++
++static void msm7k_vfe_msg_cb(void *priv, u8 task_id, u8 msg_id,
++			     const u16 *data, int nwords)
++{
++	struct msm7k_vfe *vfe = priv;
++	u32 w0 = nwords >= 2 ? ((u32)data[0] | ((u32)data[1] << 16)) : 0;
++	u32 w1 = nwords >= 4 ? ((u32)data[2] | ((u32)data[3] << 16)) : 0;
++
++	switch (msg_id) {
++	case VFE_MSG_RESET_ACK:
++		complete(&vfe->reset_ack);
++		return;
++	case VFE_MSG_STOP_ACK:
++		complete(&vfe->stop_ack);
++		return;
++	case VFE_MSG_START_ACK:
++		complete(&vfe->start_ack);
++		return;
++	case VFE_MSG_ILLEGAL_CMD:
++		dev_err_ratelimited(vfe->dev, "VFE illegal command (w0=0x%08x w1=0x%08x)\n",
++				    w0, w1);
++		return;
++	case VFE_MSG_ERROR:
++		dev_err_ratelimited(vfe->dev, "VFE error (err=0x%08x camif=0x%08x)\n",
++				    w0, w1);
++		return;
++	case VFE_MSG_OUTPUT2:
++		break;
++	default:
++		return;
++	}
++
++	mutex_lock(&vfe->frame_lock);
++	if (vfe->streaming) {
++		struct msm7k_vfe_buf *buf = NULL;
++		unsigned long flags;
++		int idx = -1;
++		int i;
++
++		for (i = 0; i < VFE_STAGE_BUFS; i++) {
++			if (w0 == (u32)vfe->stage_pa[i]) {
++				idx = i;
++				break;
++			}
++		}
++
++		if (idx >= 0) {
++			spin_lock_irqsave(&vfe->buf_lock, flags);
++			if (!list_empty(&vfe->buf_list)) {
++				buf = list_first_entry(&vfe->buf_list,
++						       struct msm7k_vfe_buf,
++						       list);
++				list_del(&buf->list);
++			}
++			spin_unlock_irqrestore(&vfe->buf_lock, flags);
++		}
++
++		if (buf) {
++			u8 *dst = vb2_plane_vaddr(&buf->vb.vb2_buf, 0);
++
++			if (dst) {
++				const u8 *src = vfe->stage_va[idx];
++
++				if (vfe->fmt->swap_uv) {
++					const u16 *suv = (const u16 *)(src + VFE_Y_SIZE);
++					u16 *duv = (u16 *)(dst + VFE_Y_SIZE);
++					int j;
++
++					memcpy(dst, src, VFE_Y_SIZE);
++					for (j = 0; j < VFE_UV_SIZE / 2; j++)
++						duv[j] = swab16(suv[j]);
++				} else {
++					memcpy(dst, src, VFE_FRAME_SIZE);
++				}
++			}
++			buf->vb.vb2_buf.timestamp = ktime_get_ns();
++			buf->vb.sequence = vfe->sequence++;
++			buf->vb.field = V4L2_FIELD_NONE;
++			vb2_set_plane_payload(&buf->vb.vb2_buf, 0,
++					      VFE_FRAME_SIZE);
++			vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
++		}
++
++		if (w0 && w1) {
++			u32 ack[3] = { VFE_CMD_OUTPUT2_ACK, w0, w1 };
++
++			msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_CMD, ack, 3);
++		}
++	}
++	mutex_unlock(&vfe->frame_lock);
++}
++
++static void msm7k_vfe_free_staging(struct msm7k_vfe *vfe)
++{
++	int i;
++
++	for (i = 0; i < VFE_STAGE_BUFS; i++) {
++		if (vfe->stage_va[i]) {
++			dma_free_coherent(vfe->dev, PAGE_ALIGN(VFE_FRAME_SIZE),
++					  vfe->stage_va[i], vfe->stage_pa[i]);
++			vfe->stage_va[i] = NULL;
++			vfe->stage_pa[i] = 0;
++		}
++	}
++}
++
++static void msm7k_vfe_hw_teardown(struct msm7k_vfe *vfe)
++{
++	if (vfe->vfe_en) {
++		msm7k_adsp_disable(vfe->adsp, QDSP_MOD_VFETASK);
++		vfe->vfe_en = false;
++	}
++	if (vfe->vfe_task_reg) {
++		msm7k_adsp_unregister_task(vfe->adsp, QDSP_TASK_VFE);
++		vfe->vfe_task_reg = false;
++	}
++	if (vfe->qcam_en) {
++		msm7k_adsp_disable(vfe->adsp, QDSP_MOD_QCAMERATASK);
++		vfe->qcam_en = false;
++	}
++	if (vfe->vfe_clks_on) {
++		clkregim_call1(vfe, CLKREGIM_PROC_DISABLE, VFE_CLK_ID);
++		clkregim_call1(vfe, CLKREGIM_PROC_DISABLE, VFE_MDC_CLK_ID);
++		clkregim_call1(vfe, CLKREGIM_PROC_DISABLE, VFE_AXI_CLK_ID);
++		clkregim_call1(vfe, CLKREGIM_PROC_SEL_VFE_SRC, 0);
++		vfe->vfe_clks_on = false;
++	}
++	msm7k_vfe_sensor_power_off(vfe);
++	msm7k_vfe_free_staging(vfe);
++}
++
++static int msm7k_vfe_configure_pipeline(struct msm7k_vfe *vfe)
++{
++	u32 camif[9] = {
++		VFE_CMD_CAMIF_CONFIG,
++		0x00000000,
++		0x00000000,
++		(VFE_HEIGHT << 14) | (VFE_WIDTH * 2),
++		(VFE_WIDTH * 2) - 1,
++		VFE_HEIGHT - 1,
++		0xffffffff,
++		0x00000000,
++		0x0fffffff,
++	};
++	u32 active[3] = {
++		VFE_CMD_ACTIVE_REGION,
++		(VFE_WIDTH * 2) - 1,
++		VFE_HEIGHT - 1,
++	};
++	u32 input[4] = {
++		VFE_CMD_INPUT_CONFIG,
++		VFE_INPUT_YUV_FMT_YCBCR,
++		0x00800080,
++		0x00800080,
++	};
++	u32 fov[3] = { VFE_CMD_FOV_CROP, VFE_WIDTH - 1, VFE_HEIGHT - 1 };
++	u32 fskip[3] = { VFE_CMD_FRAME_SKIP, 0x3fffffff, 0x3fffffff };
++	u32 clamp[3] = { VFE_CMD_OUTPUT_CLAMP, 0x00ffffff, 0x00000000 };
++	u32 csub[2] = { VFE_CMD_CHROMA_SUBSAMPLE, 1 };
++	u32 scale2[73];
++	u32 axi[42];
++	u32 w64 = VFE_WIDTH / 8;
++	int ret, i;
++
++	ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_CMD, camif,
++				   ARRAY_SIZE(camif));
++	if (ret)
++		return ret;
++	ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_CMD, active,
++				   ARRAY_SIZE(active));
++	if (ret)
++		return ret;
++	ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_CMD, input,
++				   ARRAY_SIZE(input));
++	if (ret)
++		return ret;
++	ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_CMD, fov,
++				   ARRAY_SIZE(fov));
++	if (ret)
++		return ret;
++	ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_CMD, fskip,
++				   ARRAY_SIZE(fskip));
++	if (ret)
++		return ret;
++	ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_CMD, clamp,
++				   ARRAY_SIZE(clamp));
++	if (ret)
++		return ret;
++	ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_CMD, csub,
++				   ARRAY_SIZE(csub));
++	if (ret)
++		return ret;
++
++	/* Output2 1:1 bypass scaler (640x480) */
++	memset(scale2, 0, sizeof(scale2));
++	scale2[0] = 1;
++	scale2[1] = 0;
++	scale2[2] = (VFE_HEIGHT << 16) | VFE_WIDTH;
++	scale2[3] = (VFE_HEIGHT << 16) | VFE_WIDTH;
++	scale2[4] = (VFE_HEIGHT << 16) | VFE_WIDTH;
++	scale2[5] = (VFE_HEIGHT << 16) | VFE_WIDTH;
++	scale2[7] = ((VFE_HEIGHT << 16) | VFE_WIDTH) | BIT(31);
++	scale2[8] = (VFE_HEIGHT << 16) | VFE_WIDTH;
++	ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_SCALE, scale2,
++				   ARRAY_SIZE(scale2));
++	if (ret)
++		return ret;
++
++	/* AXI Output2 only (semi-planar 4:2:0, 8-slot ring over 3 staging bufs) */
++	memset(axi, 0, sizeof(axi));
++	axi[0] = 1;
++	axi[1] = 1;
++	axi[6] = (w64 << 16) | VFE_HEIGHT;
++	axi[7] = (w64 << 14) | (VFE_HEIGHT << 2) | 1;
++	axi[8] = (w64 << 16) | (VFE_HEIGHT / 2);
++	axi[9] = (w64 << 14) | ((VFE_HEIGHT / 2) << 2) | 1;
++	for (i = 0; i < 8; i++) {
++		int b = i % VFE_STAGE_BUFS;
++
++		axi[26 + i * 2] = (u32)vfe->stage_pa[b];
++		axi[26 + i * 2 + 1] = (u32)vfe->stage_pa[b] + VFE_Y_SIZE;
++	}
++	return msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_TABLE, axi,
++				    ARRAY_SIZE(axi));
++}
++
++static void msm7k_vfe_return_buffers(struct msm7k_vfe *vfe,
++				     enum vb2_buffer_state state)
++{
++	struct msm7k_vfe_buf *buf, *tmp;
++	unsigned long flags;
++
++	spin_lock_irqsave(&vfe->buf_lock, flags);
++	list_for_each_entry_safe(buf, tmp, &vfe->buf_list, list) {
++		list_del(&buf->list);
++		vb2_buffer_done(&buf->vb.vb2_buf, state);
++	}
++	spin_unlock_irqrestore(&vfe->buf_lock, flags);
++}
++
++static int msm7k_vfe_queue_setup(struct vb2_queue *q, unsigned int *nbuffers,
++				 unsigned int *nplanes, unsigned int sizes[],
++				 struct device *alloc_devs[])
++{
++	if (*nplanes)
++		return sizes[0] < VFE_FRAME_SIZE ? -EINVAL : 0;
++
++	*nplanes = 1;
++	sizes[0] = VFE_FRAME_SIZE;
++	return 0;
++}
++
++static int msm7k_vfe_buf_prepare(struct vb2_buffer *vb)
++{
++	if (vb2_plane_size(vb, 0) < VFE_FRAME_SIZE)
++		return -EINVAL;
++
++	vb2_set_plane_payload(vb, 0, VFE_FRAME_SIZE);
++	return 0;
++}
++
++static void msm7k_vfe_buf_queue(struct vb2_buffer *vb)
++{
++	struct msm7k_vfe *vfe = vb2_get_drv_priv(vb->vb2_queue);
++	struct msm7k_vfe_buf *buf = to_vfe_buf(vb);
++	unsigned long flags;
++
++	spin_lock_irqsave(&vfe->buf_lock, flags);
++	list_add_tail(&buf->list, &vfe->buf_list);
++	spin_unlock_irqrestore(&vfe->buf_lock, flags);
++}
++
++static int msm7k_vfe_start_streaming(struct vb2_queue *q, unsigned int count)
++{
++	struct msm7k_vfe *vfe = vb2_get_drv_priv(q);
++	u32 rst_cmd = VFE_CMD_RESET;
++	u32 start_cmd[3] = { VFE_CMD_START, 0x20, 0x40 };
++	u32 reg;
++	int ret, i;
++
++	for (i = 0; i < VFE_STAGE_BUFS; i++) {
++		vfe->stage_va[i] = dma_alloc_coherent(vfe->dev,
++						      PAGE_ALIGN(VFE_FRAME_SIZE),
++						      &vfe->stage_pa[i],
++						      GFP_KERNEL);
++		if (!vfe->stage_va[i]) {
++			ret = -ENOMEM;
++			goto err_hw;
++		}
++	}
++
++	ret = msm7k_vfe_sensor_power_on(vfe);
++	if (ret)
++		goto err_hw;
++
++	/* Enable VFE clocks on internal source before CAM_PAD / APPS reset */
++	ret = clkregim_call1(vfe, CLKREGIM_PROC_ENABLE, VFE_CLK_ID);
++	if (!ret)
++		ret = clkregim_call1(vfe, CLKREGIM_PROC_ENABLE, VFE_MDC_CLK_ID);
++	if (!ret)
++		ret = clkregim_call1(vfe, CLKREGIM_PROC_ENABLE, VFE_AXI_CLK_ID);
++	if (!ret)
++		ret = clkregim_call1(vfe, CLKREGIM_PROC_SEL_VFE_SRC, 0);
++	if (ret) {
++		dev_err(vfe->dev, "failed to enable VFE clocks: %d\n", ret);
++		goto err_hw;
++	}
++	vfe->vfe_clks_on = true;
++
++	/* Route CAMIF PCLK (pad_sel=2, CAM_SEL=1) and pulse CAM_PAD SW reset */
++	reg = readl(vfe->campad);
++	reg = (reg & CAM_PAD_PRESERVE_MASK) | CAM_PAD_PCLK_SRC_SEL | CAM_PAD_CAM_SEL;
++	writel(reg, vfe->campad);
++
++	reg = (readl(vfe->campad) & ~CAM_PAD_SW_RESET) | CAM_PAD_SW_RESET;
++	writel(reg, vfe->campad);
++	msleep(10);
++	writel(readl(vfe->campad) & ~CAM_PAD_SW_RESET, vfe->campad);
++	msleep(10);
++
++	/* Pulse APPS_RESET bit 0 (VFE block reset) */
++	regmap_update_bits(vfe->clkc, CLK_CTL_APPS_RESET, BIT(0), BIT(0));
++	udelay(20);
++	regmap_update_bits(vfe->clkc, CLK_CTL_APPS_RESET, BIT(0), 0);
++	udelay(20);
++
++	/* Switch VFE clock source to external sensor PCLK */
++	ret = clkregim_call1(vfe, CLKREGIM_PROC_SEL_VFE_SRC, 1);
++	if (ret)
++		goto err_hw;
++	msleep(5);
++
++	/* Bring up QDSP5 QCAMERATASK then VFETASK */
++	reinit_completion(&vfe->reset_ack);
++	reinit_completion(&vfe->start_ack);
++	reinit_completion(&vfe->stop_ack);
++
++	ret = msm7k_adsp_enable(vfe->adsp, QDSP_MOD_QCAMERATASK);
++	if (ret) {
++		dev_err(vfe->dev, "QCAMERATASK enable failed: %d\n", ret);
++		goto err_hw;
++	}
++	vfe->qcam_en = true;
++
++	ret = msm7k_adsp_register_task(vfe->adsp, QDSP_TASK_VFE,
++				       msm7k_vfe_msg_cb, vfe);
++	if (ret)
++		goto err_hw;
++	vfe->vfe_task_reg = true;
++
++	ret = msm7k_adsp_enable(vfe->adsp, QDSP_MOD_VFETASK);
++	if (ret) {
++		dev_err(vfe->dev, "VFETASK enable failed: %d\n", ret);
++		goto err_hw;
++	}
++	vfe->vfe_en = true;
++
++	/* Reset VFE state machine */
++	ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_CMD, &rst_cmd, 1);
++	if (ret)
++		goto err_hw;
++	if (!wait_for_completion_timeout(&vfe->reset_ack, msecs_to_jiffies(1000))) {
++		dev_err(vfe->dev, "timed out waiting for VFE_RESET_ACK\n");
++		ret = -ETIMEDOUT;
++		goto err_hw;
++	}
++
++	ret = msm7k_vfe_configure_pipeline(vfe);
++	if (ret)
++		goto err_hw;
++
++	mutex_lock(&vfe->frame_lock);
++	vfe->sequence = 0;
++	vfe->streaming = true;
++	mutex_unlock(&vfe->frame_lock);
++
++	ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_CMD, start_cmd,
++				   ARRAY_SIZE(start_cmd));
++	if (ret)
++		goto err_stop_flag;
++
++	if (!wait_for_completion_timeout(&vfe->start_ack, msecs_to_jiffies(1000))) {
++		dev_err(vfe->dev, "timed out waiting for VFE_START_ACK\n");
++		ret = -ETIMEDOUT;
++		goto err_stop_flag;
++	}
++
++	return 0;
++
++err_stop_flag:
++	mutex_lock(&vfe->frame_lock);
++	vfe->streaming = false;
++	mutex_unlock(&vfe->frame_lock);
++err_hw:
++	msm7k_vfe_hw_teardown(vfe);
++	msm7k_vfe_return_buffers(vfe, VB2_BUF_STATE_QUEUED);
++	return ret;
++}
++
++static void msm7k_vfe_stop_streaming(struct vb2_queue *q)
++{
++	struct msm7k_vfe *vfe = vb2_get_drv_priv(q);
++	u32 stop_cmd = VFE_CMD_STOP;
++
++	mutex_lock(&vfe->frame_lock);
++	vfe->streaming = false;
++	mutex_unlock(&vfe->frame_lock);
++
++	if (vfe->vfe_en) {
++		reinit_completion(&vfe->stop_ack);
++		if (!msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_CMD, &stop_cmd, 1)) {
++			if (!wait_for_completion_timeout(&vfe->stop_ack,
++							 msecs_to_jiffies(500)))
++				dev_warn(vfe->dev, "timed out waiting for VFE_STOP_ACK\n");
++		}
++	}
++
++	msm7k_vfe_hw_teardown(vfe);
++	msm7k_vfe_return_buffers(vfe, VB2_BUF_STATE_ERROR);
++}
++
++static const struct vb2_ops msm7k_vfe_vb2_ops = {
++	.queue_setup = msm7k_vfe_queue_setup,
++	.buf_prepare = msm7k_vfe_buf_prepare,
++	.buf_queue = msm7k_vfe_buf_queue,
++	.start_streaming = msm7k_vfe_start_streaming,
++	.stop_streaming = msm7k_vfe_stop_streaming,
++	.wait_prepare = vb2_ops_wait_prepare,
++	.wait_finish = vb2_ops_wait_finish,
++};
++
++static void msm7k_vfe_fill_pix_format(struct v4l2_pix_format *pix,
++				      const struct msm7k_vfe_fmt *fmt)
++{
++	pix->width = VFE_WIDTH;
++	pix->height = VFE_HEIGHT;
++	pix->pixelformat = fmt->fourcc;
++	pix->field = V4L2_FIELD_NONE;
++	pix->bytesperline = VFE_WIDTH;
++	pix->sizeimage = VFE_FRAME_SIZE;
++	pix->colorspace = V4L2_COLORSPACE_SRGB;
++	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
++	pix->quantization = V4L2_QUANTIZATION_DEFAULT;
++	pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
++}
++
++static const struct msm7k_vfe_fmt *msm7k_vfe_find_fmt(u32 fourcc)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(msm7k_vfe_formats); i++) {
++		if (msm7k_vfe_formats[i].fourcc == fourcc)
++			return &msm7k_vfe_formats[i];
++	}
++	return &msm7k_vfe_formats[0];
++}
++
++static int msm7k_vfe_querycap(struct file *file, void *fh,
++			      struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, "msm7k-vfe", sizeof(cap->driver));
++	strscpy(cap->card, "MSM7200A QDSP5 VFE Camera", sizeof(cap->card));
++	strscpy(cap->bus_info, "platform:msm7k-vfe", sizeof(cap->bus_info));
++	return 0;
++}
++
++static int msm7k_vfe_enum_fmt(struct file *file, void *fh,
++			      struct v4l2_fmtdesc *f)
++{
++	if (f->index >= ARRAY_SIZE(msm7k_vfe_formats))
++		return -EINVAL;
++
++	f->pixelformat = msm7k_vfe_formats[f->index].fourcc;
++	return 0;
++}
++
++static int msm7k_vfe_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
++{
++	struct msm7k_vfe *vfe = video_drvdata(file);
++
++	msm7k_vfe_fill_pix_format(&f->fmt.pix, vfe->fmt);
++	return 0;
++}
++
++static int msm7k_vfe_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
++{
++	const struct msm7k_vfe_fmt *fmt = msm7k_vfe_find_fmt(f->fmt.pix.pixelformat);
++
++	msm7k_vfe_fill_pix_format(&f->fmt.pix, fmt);
++	return 0;
++}
++
++static int msm7k_vfe_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
++{
++	struct msm7k_vfe *vfe = video_drvdata(file);
++	const struct msm7k_vfe_fmt *fmt;
++
++	if (vb2_is_busy(&vfe->queue))
++		return -EBUSY;
++
++	fmt = msm7k_vfe_find_fmt(f->fmt.pix.pixelformat);
++	vfe->fmt = fmt;
++	msm7k_vfe_fill_pix_format(&f->fmt.pix, fmt);
++	return 0;
++}
++
++static int msm7k_vfe_enum_framesizes(struct file *file, void *fh,
++				     struct v4l2_frmsizeenum *fsize)
++{
++	unsigned int i;
++
++	if (fsize->index > 0)
++		return -EINVAL;
++
++	for (i = 0; i < ARRAY_SIZE(msm7k_vfe_formats); i++) {
++		if (msm7k_vfe_formats[i].fourcc == fsize->pixel_format) {
++			fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
++			fsize->discrete.width = VFE_WIDTH;
++			fsize->discrete.height = VFE_HEIGHT;
++			return 0;
++		}
++	}
++	return -EINVAL;
++}
++
++static int msm7k_vfe_enum_frameintervals(struct file *file, void *fh,
++					 struct v4l2_frmivalenum *fival)
++{
++	unsigned int i;
++
++	if (fival->index > 0 || fival->width != VFE_WIDTH ||
++	    fival->height != VFE_HEIGHT)
++		return -EINVAL;
++
++	for (i = 0; i < ARRAY_SIZE(msm7k_vfe_formats); i++) {
++		if (msm7k_vfe_formats[i].fourcc == fival->pixel_format) {
++			fival->type = V4L2_FRMIVAL_TYPE_DISCRETE;
++			fival->discrete.numerator = 1;
++			fival->discrete.denominator = 17;
++			return 0;
++		}
++	}
++	return -EINVAL;
++}
++
++static int msm7k_vfe_enum_input(struct file *file, void *fh,
++				struct v4l2_input *inp)
++{
++	if (inp->index > 0)
++		return -EINVAL;
++
++	strscpy(inp->name, "Front Camera (RJ6ABA100)", sizeof(inp->name));
++	inp->type = V4L2_INPUT_TYPE_CAMERA;
++	return 0;
++}
++
++static int msm7k_vfe_g_input(struct file *file, void *fh, unsigned int *i)
++{
++	*i = 0;
++	return 0;
++}
++
++static int msm7k_vfe_s_input(struct file *file, void *fh, unsigned int i)
++{
++	return i == 0 ? 0 : -EINVAL;
++}
++
++static const struct v4l2_ioctl_ops msm7k_vfe_ioctl_ops = {
++	.vidioc_querycap = msm7k_vfe_querycap,
++	.vidioc_enum_fmt_vid_cap = msm7k_vfe_enum_fmt,
++	.vidioc_g_fmt_vid_cap = msm7k_vfe_g_fmt,
++	.vidioc_try_fmt_vid_cap = msm7k_vfe_try_fmt,
++	.vidioc_s_fmt_vid_cap = msm7k_vfe_s_fmt,
++	.vidioc_enum_framesizes = msm7k_vfe_enum_framesizes,
++	.vidioc_enum_frameintervals = msm7k_vfe_enum_frameintervals,
++	.vidioc_enum_input = msm7k_vfe_enum_input,
++	.vidioc_g_input = msm7k_vfe_g_input,
++	.vidioc_s_input = msm7k_vfe_s_input,
++	.vidioc_reqbufs = vb2_ioctl_reqbufs,
++	.vidioc_querybuf = vb2_ioctl_querybuf,
++	.vidioc_qbuf = vb2_ioctl_qbuf,
++	.vidioc_dqbuf = vb2_ioctl_dqbuf,
++	.vidioc_expbuf = vb2_ioctl_expbuf,
++	.vidioc_streamon = vb2_ioctl_streamon,
++	.vidioc_streamoff = vb2_ioctl_streamoff,
++};
++
++static const struct v4l2_file_operations msm7k_vfe_fops = {
++	.owner = THIS_MODULE,
++	.open = v4l2_fh_open,
++	.release = vb2_fop_release,
++	.read = vb2_fop_read,
++	.mmap = vb2_fop_mmap,
++	.poll = vb2_fop_poll,
++	.unlocked_ioctl = video_ioctl2,
++};
++
++static int msm7k_vfe_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *np = dev->of_node;
++	struct device_node *i2c_np;
++	struct msm7k_vfe *vfe;
++	u32 addr = 0x70;
++	int ret, i;
++
++	vfe = devm_kzalloc(dev, sizeof(*vfe), GFP_KERNEL);
++	if (!vfe)
++		return -ENOMEM;
++
++	vfe->dev = dev;
++	vfe->fmt = &msm7k_vfe_formats[0];
++	mutex_init(&vfe->lock);
++	mutex_init(&vfe->frame_lock);
++	spin_lock_init(&vfe->buf_lock);
++	INIT_LIST_HEAD(&vfe->buf_list);
++	init_completion(&vfe->reset_ack);
++	init_completion(&vfe->start_ack);
++	init_completion(&vfe->stop_ack);
++
++	vfe->campad = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(vfe->campad))
++		return PTR_ERR(vfe->campad);
++
++	vfe->clkc = syscon_regmap_lookup_by_phandle(np, "qcom,clkc");
++	if (IS_ERR(vfe->clkc))
++		return dev_err_probe(dev, PTR_ERR(vfe->clkc), "missing qcom,clkc\n");
++
++	vfe->tlmm_cfg0 = syscon_regmap_lookup_by_phandle(np, "qcom,tlmm-cfg0");
++	if (IS_ERR(vfe->tlmm_cfg0))
++		return dev_err_probe(dev, PTR_ERR(vfe->tlmm_cfg0), "missing qcom,tlmm-cfg0\n");
++
++	vfe->tlmm_sh = syscon_regmap_lookup_by_phandle(np, "qcom,tlmm-sh");
++	if (IS_ERR(vfe->tlmm_sh))
++		return dev_err_probe(dev, PTR_ERR(vfe->tlmm_sh), "missing qcom,tlmm-sh\n");
++
++	vfe->tlmm_gpio23 = syscon_regmap_lookup_by_phandle(np, "qcom,tlmm-gpio23");
++	if (IS_ERR(vfe->tlmm_gpio23))
++		return dev_err_probe(dev, PTR_ERR(vfe->tlmm_gpio23), "missing qcom,tlmm-gpio23\n");
++
++	vfe->tlmm_gpio1 = syscon_regmap_lookup_by_phandle(np, "qcom,tlmm-gpio1");
++	if (IS_ERR(vfe->tlmm_gpio1))
++		return dev_err_probe(dev, PTR_ERR(vfe->tlmm_gpio1), "missing qcom,tlmm-gpio1\n");
++
++	for (i = 0; i < ARRAY_SIZE(msm7k_vfe_supply_names); i++)
++		vfe->supplies[i].supply = msm7k_vfe_supply_names[i];
++
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(vfe->supplies),
++				      vfe->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get camera supplies\n");
++
++	of_property_read_u32(np, "qcom,sensor-addr", &addr);
++	vfe->sensor_addr = (u16)addr;
++
++	i2c_np = of_parse_phandle(np, "qcom,sensor-i2c", 0);
++	if (!i2c_np)
++		return dev_err_probe(dev, -EINVAL, "missing qcom,sensor-i2c\n");
++
++	vfe->i2c_adap = of_find_i2c_adapter_by_node(i2c_np);
++	of_node_put(i2c_np);
++	if (!vfe->i2c_adap)
++		return -EPROBE_DEFER;
++
++	vfe->rpc = msm7k_rpc_get(dev);
++	if (IS_ERR(vfe->rpc)) {
++		ret = dev_err_probe(dev, PTR_ERR(vfe->rpc), "failed to get rpccall\n");
++		goto err_put_i2c;
++	}
++
++	vfe->adsp = msm7k_adsp_get(dev);
++	if (IS_ERR(vfe->adsp)) {
++		ret = dev_err_probe(dev, PTR_ERR(vfe->adsp), "failed to get adsp\n");
++		goto err_put_rpc;
++	}
++
++	ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		goto err_put_adsp;
++
++	ret = v4l2_device_register(dev, &vfe->v4l2_dev);
++	if (ret)
++		goto err_put_adsp;
++
++	vfe->queue.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	vfe->queue.io_modes = VB2_MMAP | VB2_READ;
++	vfe->queue.drv_priv = vfe;
++	vfe->queue.buf_struct_size = sizeof(struct msm7k_vfe_buf);
++	vfe->queue.ops = &msm7k_vfe_vb2_ops;
++	vfe->queue.mem_ops = &vb2_vmalloc_memops;
++	vfe->queue.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
++	vfe->queue.min_queued_buffers = 1;
++	vfe->queue.lock = &vfe->lock;
++	vfe->queue.dev = dev;
++
++	ret = vb2_queue_init(&vfe->queue);
++	if (ret)
++		goto err_unreg_v4l2;
++
++	strscpy(vfe->vdev.name, "msm7k-vfe", sizeof(vfe->vdev.name));
++	vfe->vdev.v4l2_dev = &vfe->v4l2_dev;
++	vfe->vdev.fops = &msm7k_vfe_fops;
++	vfe->vdev.ioctl_ops = &msm7k_vfe_ioctl_ops;
++	vfe->vdev.release = video_device_release_empty;
++	vfe->vdev.lock = &vfe->lock;
++	vfe->vdev.queue = &vfe->queue;
++	vfe->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE |
++				V4L2_CAP_STREAMING |
++				V4L2_CAP_READWRITE;
++	video_set_drvdata(&vfe->vdev, vfe);
++
++	ret = video_register_device(&vfe->vdev, VFL_TYPE_VIDEO, -1);
++	if (ret)
++		goto err_unreg_v4l2;
++
++	platform_set_drvdata(pdev, vfe);
++	dev_info(dev, "registered /dev/%s (RJ6ABA100 VGA front camera, 640x480 NV21/NV12)\n",
++		 video_device_node_name(&vfe->vdev));
++	return 0;
++
++err_unreg_v4l2:
++	v4l2_device_unregister(&vfe->v4l2_dev);
++err_put_adsp:
++	msm7k_adsp_put(vfe->adsp);
++err_put_rpc:
++	msm7k_rpc_put(vfe->rpc);
++err_put_i2c:
++	i2c_put_adapter(vfe->i2c_adap);
++	return ret;
++}
++
++static void msm7k_vfe_remove(struct platform_device *pdev)
++{
++	struct msm7k_vfe *vfe = platform_get_drvdata(pdev);
++
++	vb2_video_unregister_device(&vfe->vdev);
++	v4l2_device_unregister(&vfe->v4l2_dev);
++	msm7k_adsp_put(vfe->adsp);
++	msm7k_rpc_put(vfe->rpc);
++	i2c_put_adapter(vfe->i2c_adap);
++}
++
++static const struct of_device_id msm7k_vfe_of_match[] = {
++	{ .compatible = "qcom,msm7200a-vfe" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, msm7k_vfe_of_match);
++
++static struct platform_driver msm7k_vfe_driver = {
++	.probe = msm7k_vfe_probe,
++	.remove = msm7k_vfe_remove,
++	.driver = {
++		.name = "msm7k-vfe",
++		.of_match_table = msm7k_vfe_of_match,
++	},
++};
++module_platform_driver(msm7k_vfe_driver);
++
++MODULE_DESCRIPTION("Qualcomm MSM7200A QDSP5 VFE V4L2 camera capture driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/qcom/rj6aba100_regs.h b/drivers/media/platform/qcom/rj6aba100_regs.h
+new file mode 100644
+index 000000000..a1affd384
+--- /dev/null
++++ b/drivers/media/platform/qcom/rj6aba100_regs.h
+@@ -0,0 +1,429 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Sharp RJ6ABA100 VGA YUV422 front camera sensor register initialization
++ * sequence for HTC Touch Pro2 (Rhodium, Qualcomm MSM7200A).
++ *
++ * Extracted from HTC Rhodium WinCE CIF.dll (407 bank/register pairs).
++ */
++
++#ifndef __MSM7K_VFE_RJ6ABA100_REGS_H
++#define __MSM7K_VFE_RJ6ABA100_REGS_H
++
++#include <linux/types.h>
++
++struct rj6aba100_regval {
++	u8 reg;
++	u8 val;
++};
++
++static const struct rj6aba100_regval rj6aba100_init_regs[] = {
++	{ 0x03, 0x01 },
++	{ 0x09, 0xf2 },
++	{ 0x0a, 0x03 },
++	{ 0x0b, 0x01 },
++	{ 0x04, 0x10 },
++	{ 0x04, 0xa8 },
++	{ 0x04, 0x98 },
++	{ 0x03, 0x01 },
++	{ 0x05, 0x9c },
++	{ 0x0c, 0xff },
++	{ 0x0d, 0xff },
++	{ 0x0e, 0x01 },
++	{ 0x0f, 0xc8 },
++	{ 0x16, 0x53 },
++	{ 0x18, 0x02 },
++	{ 0x19, 0x00 },
++	{ 0x1a, 0x07 },
++	{ 0x20, 0x00 },
++	{ 0x23, 0x00 },
++	{ 0x24, 0x00 },
++	{ 0x34, 0x00 },
++	{ 0x35, 0x07 },
++	{ 0x36, 0x00 },
++	{ 0x37, 0x07 },
++	{ 0x38, 0x02 },
++	{ 0x39, 0x86 },
++	{ 0x3a, 0x01 },
++	{ 0x3b, 0xe6 },
++	{ 0x3d, 0x20 },
++	{ 0x3e, 0x20 },
++	{ 0x3f, 0x00 },
++	{ 0x40, 0x01 },
++	{ 0x42, 0x1c },
++	{ 0x43, 0xb0 },
++	{ 0x44, 0x20 },
++	{ 0x45, 0xc8 },
++	{ 0x46, 0x10 },
++	{ 0x47, 0x80 },
++	{ 0x49, 0xff },
++	{ 0x4a, 0x43 },
++	{ 0x4b, 0xf8 },
++	{ 0x4c, 0xfe },
++	{ 0x4e, 0x28 },
++	{ 0x4f, 0xfc },
++	{ 0x50, 0x00 },
++	{ 0x51, 0x24 },
++	{ 0x52, 0x14 },
++	{ 0x53, 0x08 },
++	{ 0x54, 0x08 },
++	{ 0x55, 0x00 },
++	{ 0x56, 0x00 },
++	{ 0x57, 0x18 },
++	{ 0x58, 0x28 },
++	{ 0x59, 0x34 },
++	{ 0x5a, 0x44 },
++	{ 0x5b, 0x56 },
++	{ 0x5c, 0x6e },
++	{ 0x5d, 0x80 },
++	{ 0x5e, 0xa4 },
++	{ 0x5f, 0xc2 },
++	{ 0x60, 0xd6 },
++	{ 0x61, 0xe8 },
++	{ 0x62, 0xf4 },
++	{ 0x63, 0xff },
++	{ 0x65, 0x0f },
++	{ 0x66, 0x38 },
++	{ 0x67, 0x08 },
++	{ 0x68, 0x00 },
++	{ 0x69, 0x1f },
++	{ 0x6a, 0x1f },
++	{ 0x6b, 0x1f },
++	{ 0x6c, 0x1f },
++	{ 0x6d, 0x1f },
++	{ 0x6e, 0x1f },
++	{ 0x6f, 0x1f },
++	{ 0x70, 0x1f },
++	{ 0x71, 0x00 },
++	{ 0x72, 0x00 },
++	{ 0x73, 0x00 },
++	{ 0x74, 0x00 },
++	{ 0x75, 0x00 },
++	{ 0x76, 0x00 },
++	{ 0x77, 0x00 },
++	{ 0x78, 0x00 },
++	{ 0x7a, 0x35 },
++	{ 0x7b, 0x35 },
++	{ 0x7c, 0x36 },
++	{ 0x7d, 0x32 },
++	{ 0x7e, 0x3c },
++	{ 0x7f, 0x3c },
++	{ 0x80, 0x3a },
++	{ 0x81, 0x3c },
++	{ 0x82, 0x3c },
++	{ 0x83, 0x3c },
++	{ 0x84, 0x3a },
++	{ 0x85, 0x3c },
++	{ 0x86, 0x38 },
++	{ 0x87, 0x3a },
++	{ 0x88, 0x31 },
++	{ 0x89, 0x3a },
++	{ 0x8a, 0x82 },
++	{ 0x8b, 0x82 },
++	{ 0x8c, 0x84 },
++	{ 0x8d, 0x8a },
++	{ 0x8e, 0x90 },
++	{ 0x8f, 0x96 },
++	{ 0x90, 0x9c },
++	{ 0x91, 0xa4 },
++	{ 0x92, 0xaa },
++	{ 0x93, 0xb0 },
++	{ 0x94, 0xb6 },
++	{ 0x95, 0xbc },
++	{ 0x96, 0xc4 },
++	{ 0x97, 0xca },
++	{ 0x98, 0xd0 },
++	{ 0x99, 0xd6 },
++	{ 0x9a, 0xdc },
++	{ 0x9b, 0xe4 },
++	{ 0x9c, 0xea },
++	{ 0x9d, 0xf0 },
++	{ 0x9e, 0xf2 },
++	{ 0x9f, 0xf4 },
++	{ 0xa0, 0xf6 },
++	{ 0xa1, 0xf8 },
++	{ 0xa2, 0xfa },
++	{ 0xa9, 0x2b },
++	{ 0xab, 0x2e },
++	{ 0xac, 0x00 },
++	{ 0xad, 0x50 },
++	{ 0xaf, 0x70 },
++	{ 0xb2, 0x3c },
++	{ 0xb3, 0x68 },
++	{ 0xb4, 0x49 },
++	{ 0xb5, 0x7c },
++	{ 0xb7, 0x32 },
++	{ 0xb8, 0x00 },
++	{ 0xb9, 0x08 },
++	{ 0xba, 0x21 },
++	{ 0xbb, 0x06 },
++	{ 0xbc, 0xc6 },
++	{ 0xbd, 0x40 },
++	{ 0xbe, 0x00 },
++	{ 0xbf, 0x00 },
++	{ 0xc0, 0x10 },
++	{ 0xc1, 0x7d },
++	{ 0xc2, 0xf1 },
++	{ 0xc3, 0x97 },
++	{ 0xc4, 0x22 },
++	{ 0xc5, 0x03 },
++	{ 0xc6, 0xb0 },
++	{ 0xc7, 0x04 },
++	{ 0xc8, 0x01 },
++	{ 0xc9, 0xf8 },
++	{ 0xca, 0x01 },
++	{ 0xcb, 0xf8 },
++	{ 0xcd, 0x02 },
++	{ 0xce, 0x69 },
++	{ 0xcf, 0x02 },
++	{ 0xd0, 0xfe },
++	{ 0xd4, 0x04 },
++	{ 0xd5, 0x04 },
++	{ 0xd6, 0x08 },
++	{ 0xd7, 0x0a },
++	{ 0xd8, 0x10 },
++	{ 0xde, 0x01 },
++	{ 0xdf, 0xf8 },
++	{ 0xe0, 0x06 },
++	{ 0xe1, 0x34 },
++	{ 0xff, 0x0f },
++	{ 0x03, 0x02 },
++	{ 0x04, 0x98 },
++	{ 0x05, 0x6d },
++	{ 0x06, 0x04 },
++	{ 0x11, 0x03 },
++	{ 0x12, 0xf0 },
++	{ 0x13, 0x0f },
++	{ 0x14, 0xbe },
++	{ 0x15, 0x00 },
++	{ 0x16, 0x2f },
++	{ 0x17, 0x3a },
++	{ 0x18, 0x00 },
++	{ 0x19, 0x2f },
++	{ 0x1a, 0x3a },
++	{ 0x1e, 0x01 },
++	{ 0x1f, 0xf8 },
++	{ 0x20, 0x70 },
++	{ 0x21, 0x00 },
++	{ 0x22, 0x01 },
++	{ 0x23, 0x6e },
++	{ 0x26, 0x04 },
++	{ 0x27, 0x08 },
++	{ 0x28, 0x0c },
++	{ 0x29, 0x06 },
++	{ 0x2a, 0xff },
++	{ 0x2b, 0xff },
++	{ 0x2c, 0x03 },
++	{ 0x2e, 0x7e },
++	{ 0x2f, 0x88 },
++	{ 0x30, 0x74 },
++	{ 0x31, 0x7e },
++	{ 0x32, 0x08 },
++	{ 0x33, 0x10 },
++	{ 0x34, 0x80 },
++	{ 0x35, 0x08 },
++	{ 0x36, 0x84 },
++	{ 0x37, 0x78 },
++	{ 0x38, 0x01 },
++	{ 0x39, 0x03 },
++	{ 0x3a, 0x0a },
++	{ 0x3b, 0x25 },
++	{ 0x3c, 0x60 },
++	{ 0x3d, 0xb0 },
++	{ 0x3e, 0x06 },
++	{ 0x3f, 0x00 },
++	{ 0x40, 0x00 },
++	{ 0x42, 0x80 },
++	{ 0x43, 0x10 },
++	{ 0x44, 0x10 },
++	{ 0x45, 0x10 },
++	{ 0x46, 0x40 },
++	{ 0x47, 0x80 },
++	{ 0x48, 0xff },
++	{ 0x4a, 0x00 },
++	{ 0x4b, 0x00 },
++	{ 0x4c, 0x01 },
++	{ 0x4d, 0xe5 },
++	{ 0x4e, 0x01 },
++	{ 0x4f, 0xe0 },
++	{ 0x50, 0x00 },
++	{ 0x51, 0x70 },
++	{ 0x52, 0x02 },
++	{ 0x53, 0xf0 },
++	{ 0x54, 0x00 },
++	{ 0x55, 0x2e },
++	{ 0x56, 0x01 },
++	{ 0x57, 0xf3 },
++	{ 0x58, 0x00 },
++	{ 0x59, 0x07 },
++	{ 0x5a, 0x00 },
++	{ 0x5b, 0x07 },
++	{ 0x5c, 0x02 },
++	{ 0x5d, 0x80 },
++	{ 0x5e, 0x01 },
++	{ 0x5f, 0xe0 },
++	{ 0x60, 0x00 },
++	{ 0x61, 0xa0 },
++	{ 0x62, 0x00 },
++	{ 0x63, 0x78 },
++	{ 0x64, 0x01 },
++	{ 0x65, 0x40 },
++	{ 0x66, 0x00 },
++	{ 0x67, 0xf0 },
++	{ 0x69, 0x00 },
++	{ 0x6a, 0x00 },
++	{ 0x6b, 0x06 },
++	{ 0x6c, 0x14 },
++	{ 0x6d, 0x14 },
++	{ 0x6e, 0x1f },
++	{ 0x6f, 0x00 },
++	{ 0x70, 0x00 },
++	{ 0x71, 0x00 },
++	{ 0x72, 0x00 },
++	{ 0x73, 0x00 },
++	{ 0x74, 0x1f },
++	{ 0x75, 0x00 },
++	{ 0x76, 0x00 },
++	{ 0x77, 0x10 },
++	{ 0x78, 0x10 },
++	{ 0x79, 0x10 },
++	{ 0x7a, 0x1f },
++	{ 0x7b, 0x00 },
++	{ 0x7c, 0x00 },
++	{ 0x7d, 0x04 },
++	{ 0x7e, 0x04 },
++	{ 0x7f, 0x04 },
++	{ 0x80, 0x1f },
++	{ 0x81, 0x00 },
++	{ 0x82, 0x00 },
++	{ 0x83, 0x00 },
++	{ 0x84, 0x00 },
++	{ 0x85, 0x00 },
++	{ 0x86, 0x1f },
++	{ 0x87, 0x00 },
++	{ 0x88, 0x00 },
++	{ 0x89, 0x10 },
++	{ 0x8a, 0x10 },
++	{ 0x8b, 0x10 },
++	{ 0x8c, 0x1f },
++	{ 0x94, 0x80 },
++	{ 0x95, 0x84 },
++	{ 0x96, 0x02 },
++	{ 0x97, 0x02 },
++	{ 0x98, 0x00 },
++	{ 0x99, 0xff },
++	{ 0x9a, 0xff },
++	{ 0x9b, 0x00 },
++	{ 0x9c, 0xff },
++	{ 0x9d, 0xff },
++	{ 0x9e, 0x00 },
++	{ 0x9f, 0x00 },
++	{ 0xa0, 0xff },
++	{ 0xa1, 0xff },
++	{ 0xa2, 0x00 },
++	{ 0xa3, 0xff },
++	{ 0xa4, 0xff },
++	{ 0xa5, 0x00 },
++	{ 0xa6, 0xf8 },
++	{ 0xa7, 0x14 },
++	{ 0xa8, 0x10 },
++	{ 0xaa, 0x44 },
++	{ 0xab, 0x98 },
++	{ 0xac, 0x8c },
++	{ 0xad, 0x9c },
++	{ 0xae, 0x48 },
++	{ 0xaf, 0x8c },
++	{ 0xb0, 0x8a },
++	{ 0xb1, 0x9c },
++	{ 0xb2, 0x46 },
++	{ 0xb3, 0x29 },
++	{ 0xb4, 0x80 },
++	{ 0xb5, 0x08 },
++	{ 0xb6, 0x27 },
++	{ 0xb8, 0x29 },
++	{ 0xb9, 0x84 },
++	{ 0xba, 0x00 },
++	{ 0xbb, 0x27 },
++	{ 0xbc, 0x29 },
++	{ 0xbd, 0x80 },
++	{ 0xbe, 0x08 },
++	{ 0xbf, 0x21 },
++	{ 0xc1, 0x38 },
++	{ 0xc2, 0x20 },
++	{ 0xc3, 0x1f },
++	{ 0xc4, 0x1d },
++	{ 0xc5, 0x34 },
++	{ 0xc6, 0x20 },
++	{ 0xc7, 0x1f },
++	{ 0xc8, 0x1d },
++	{ 0xc9, 0x45 },
++	{ 0xca, 0x5d },
++	{ 0xcc, 0x20 },
++	{ 0xcd, 0x20 },
++	{ 0xd0, 0x80 },
++	{ 0xd1, 0x00 },
++	{ 0xd2, 0xff },
++	{ 0x03, 0x00 },
++	{ 0x32, 0x68 },
++	{ 0x66, 0x9e },
++	{ 0x6e, 0x7f },
++	{ 0x6f, 0x03 },
++	{ 0x75, 0x50 },
++	{ 0x7a, 0x00 },
++	{ 0x7b, 0x01 },
++	{ 0x7e, 0x20 },
++	{ 0x82, 0x38 },
++	{ 0x84, 0x03 },
++	{ 0x85, 0x40 },
++	{ 0x86, 0x03 },
++	{ 0x87, 0x40 },
++	{ 0x88, 0x00 },
++	{ 0x89, 0x00 },
++	{ 0x8a, 0x40 },
++	{ 0x8b, 0x03 },
++	{ 0x8c, 0xff },
++	{ 0x8d, 0x02 },
++	{ 0x8e, 0x08 },
++	{ 0x8f, 0x20 },
++	{ 0x90, 0x18 },
++	{ 0x91, 0x06 },
++	{ 0x93, 0x20 },
++	{ 0x94, 0x40 },
++	{ 0x95, 0x40 },
++	{ 0x96, 0x1f },
++	{ 0x97, 0x02 },
++	{ 0x98, 0x00 },
++	{ 0x99, 0x00 },
++	{ 0x9a, 0x00 },
++	{ 0x9b, 0x00 },
++	{ 0x9c, 0x00 },
++	{ 0x9d, 0x00 },
++	{ 0x15, 0x01 },
++	{ 0x16, 0x5f },
++	{ 0x55, 0x01 },
++	{ 0x56, 0x5e },
++	{ 0x13, 0x00 },
++	{ 0x14, 0x4c },
++	{ 0x1d, 0x00 },
++	{ 0x1e, 0x4c },
++	{ 0x31, 0x06 },
++	{ 0x33, 0x0c },
++	{ 0x34, 0x05 },
++	{ 0x35, 0x04 },
++	{ 0x36, 0x47 },
++	{ 0x4a, 0xa0 },
++	{ 0x47, 0x00 },
++	{ 0x48, 0x03 },
++	{ 0x4b, 0x00 },
++	{ 0x4c, 0x03 },
++	{ 0x4f, 0x00 },
++	{ 0x50, 0x03 },
++	{ 0x59, 0x00 },
++	{ 0x5a, 0x01 },
++	{ 0x5f, 0x00 },
++	{ 0x60, 0x01 },
++	{ 0x03, 0x02 },
++	{ 0x96, 0x02 },
++	{ 0xa7, 0x2a },
++};
++
++#endif /* __MSM7K_VFE_RJ6ABA100_REGS_H */

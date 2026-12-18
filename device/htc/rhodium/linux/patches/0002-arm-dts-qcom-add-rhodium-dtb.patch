@@ -12,10 +12,10 @@ index c7873dcef..e68502d9d 100644
  	qcom-apq8016-sbc.dtb \
 diff --git a/arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts b/arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts
 new file mode 100644
-index 000000000..0b9262a97
+index 000000000..045f5189d
 --- /dev/null
 +++ b/arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts
-@@ -0,0 +1,298 @@
+@@ -0,0 +1,311 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * HTC Touch Pro2 (Rhodium, Qualcomm MSM7200A) board device tree.
@@ -152,8 +152,11 @@ index 000000000..0b9262a97
 +				regulator-name = "vreg_gp5";
 +			};
 +
++			/* Shared I2C0 / camera IO rail; disabling pulls I2C0 SDA low */
 +			vreg_wlan: wlan {
 +				regulator-name = "vreg_wlan";
++				regulator-boot-on;
++				regulator-always-on;
 +			};
 +
 +			vreg_mmc: mmc {
@@ -312,5 +315,15 @@ index 000000000..0b9262a97
 +};
 +
 +&adsp {
++	status = "okay";
++};
++
++&vfe {
++	qcom,sensor-i2c = <&i2c0>;
++	qcom,sensor-addr = <0x70>;
++	vddio-supply = <&vreg_wlan>;
++	vdda-supply = <&vreg_gp1>;
++	vddd-supply = <&vreg_gp5>;
++	vdd-supply = <&vreg_gp3>;
 +	status = "okay";
 +};
