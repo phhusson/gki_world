@@ -127,7 +127,14 @@
 
 				pmic {
 					compatible = "mediatek,mt6357";
-					interrupts = <0 0xaf 4>;
+					/*
+					 * MT6357 PMIC IRQ (SPI 175 / 0xaf) is active-low via
+					 * MTK sysirq polarity inverter. Using <&gic> active-high
+					 * causes a ~50k/s IRQ storm that blocks CPU0 idle and
+					 * aborts suspend.
+					 */
+					interrupt-parent = <&sysirq>;
+					interrupts = <0 0xaf 8>;
 					interrupt-controller;
 					#interrupt-cells = <2>;
 					mediatek,micbias0-microvolt = <1900000>;
@@ -380,6 +387,28 @@
 
 					mt6357_keys: keys {
 						compatible = "mediatek,mt6357-keys";
+						/*
+						 * =========================================================
+						 * WARNING: NEVER OMIT mediatek,long-press-mode!
+						 * =========================================================
+						 * drivers/input/keyboard/mtk-pmic-keys.c defaults to
+						 * LP_DISABLE (0) when this property is absent and
+						 * EXPLICITLY CLEARS RG_PWRKEY_RST_EN & RG_HOMEKEY_RST_EN
+						 * in MT6357_TOP_RST_MISC (0x14c) on boot!
+						 *
+						 * Without this property, hardware PMIC long-press reset
+						 * is COMPLETELY DISABLED — if the SoC hangs or wedges in
+						 * suspend on a sealed/glued-battery device, holding Power
+						 * (or any button combo) for 20s+ will NOT reset the phone,
+						 * leaving it stuck until the battery drains or is opened.
+						 *
+						 *   1 = LP_ONEKEY (Power hold)
+						 *   2 = LP_TWOKEY (Power + Home/AI hold)
+						 *   power-off-time-sec: raw 2-bit reg value (0 = 8s)
+						 * =========================================================
+						 */
+						mediatek,long-press-mode = <1>;
+						power-off-time-sec = <0>;
 
 						power {
 							linux,keycodes = <116>; /* KEY_POWER */
