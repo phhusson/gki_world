@@ -1,0 +1,23 @@
+# Goodix GT5668 touchscreen -- probe evidence
+# board: Archos 55 Diamond Selfie (AC55DISELFIE), mainline gkiw initramfs
+
+## dmesg (goodix / touch / input)
+[    3.231455] Goodix-TS 1-005d: ID 5668, version: 0100
+[    3.253999] input: Goodix Capacitive TouchScreen as /devices/platform/soc@0/78b7000.i2c/i2c-1/1-005d/input/input0
+[  379.895165] open exec: grep 'gt5668' '/proc/interrupts'
+
+## /proc/bus/input/devices
+I: Bus=0018 Vendor=0416 Product=1624 Version=0100
+N: Name="Goodix Capacitive TouchScreen"
+P: Phys=input/ts
+S: Sysfs=/devices/platform/soc@0/78b7000.i2c/i2c-1/1-005d/input/input0
+U: Uniq=
+H: Handlers=kbd event0 
+B: PROP=2
+B: EV=b
+B: KEY=400 0 0 0 2000000000000001 f800000000000000
+B: ABS=265800000000003
+
+
+## /proc/interrupts -- gt5668 (idle was 32; a manual touch raised it to 136)
+  38:        136          0          0          0          0          0          0          0  msmgpio    65 Edge      gt5668

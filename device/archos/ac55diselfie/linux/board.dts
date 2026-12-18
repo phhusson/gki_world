@@ -19,6 +19,7 @@
 #include <dt-bindings/arm/qcom,ids.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/interrupt-controller/irq.h>
 
 #include "msm8937.dtsi"
 #include "pm8937.dtsi"
@@ -242,6 +243,25 @@
 
 &blsp1_i2c3 {
 	status = "okay";
+
+	/*
+	 * Goodix GT5668 touchscreen at 0x5d.  Found by the i2c scan and
+	 * named by the stock QRD t401 DTB (goodix,product-id = "5668",
+	 * goodix,name = "GT5668"); mainline's goodix driver did not list this
+	 * chip ID, so device patch 0003 adds it to the gt1x family.  AVDD28
+	 * (2.8 V analog) on l10 and VDDIO (1.8 V I/O) on l5 -- the stock t401
+	 * vdd/vcc-i2c rails.  INT on TLMM GPIO65.  reset-gpios/irq-gpios are
+	 * left out for now: the driver reads the panel config from the chip
+	 * and only pulls a config blob from disk when both gpios are present.
+	 */
+	touchscreen@5d {
+		compatible = "goodix,gt5668";
+		reg = <0x5d>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <65 IRQ_TYPE_LEVEL_LOW>;
+		AVDD28-supply = <&pm8937_l10>;
+		VDDIO-supply = <&pm8937_l5>;
+	};
 };
 
 &blsp2_i2c1 {
