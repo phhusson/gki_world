@@ -1,0 +1,71 @@
+schema: 1
+kind: kernel
+id: soc/qcom/msm7200a/linux
+sources:
+  - repo: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+    branch: linux-6.18.y
+    commit: 4700e3adf3b24b39dd4929e9c6d62811ba3ccea8
+patches:
+  - patches/0001-arm-msm7200a-armv6-platform.patch
+  - patches/0002-irqchip-qcom-msm7k-vic.patch
+  - patches/0003-clocksource-qcom-msm7k-timer.patch
+  - patches/0004-usb-chipidea-msm7200a-usb2.patch
+  - patches/0005-arm-dts-qcom-msm7200a-dtsi.patch
+  - patches/0006-mfd-htc-dex-ipc.patch
+  - patches/0007-drm-tiny-qcom-mdp2.patch
+  - patches/0008-clk-gpio-msm7200a-sdcc.patch
+  - patches/0009-input-htc-dex-vibra.patch
+  - patches/0010-input-touchscreen-qcom-msm7k-tssc.patch
+  - patches/0011-regulator-htc-dex.patch
+  - patches/0012-rtc-htc-dex.patch
+  - patches/0013-soc-qcom-msm7k-rpccall-adsp.patch
+  - patches/0014-sound-arm-msm7k-audrec.patch
+  - patches/0015-media-qcom-msm7k-vfe-camera.patch
+  - patches/0016-rpmsg-msm7k-wince-smd.patch
+  - patches/0017-gnss-msm7k-pdapi-xtra.patch
+notes: >-
+  Mainline Linux 6.18.65 SoC support for Qualcomm MSM7200A (ARM1136EJ-S,
+  pure ARMv6 without ARMv6K instructions).  patches/0001 enables ARCH_QCOM
+  on ARCH_MULTI_V6 without CPU_V6K and adds the MSM7200A machine descriptor
+  that clears CP15 c15, c2, 4 and routes 0x88000000..0xd0000000 ioremap()
+  mappings through MT_DEVICE_NONSHARED (TEX=2, C=0, B=0) for the ARM1136
+  Peripheral Port, plus pm-msm7200a.c implementing standby (SWFI) and full
+  Apps Power Collapse (mem via cpu_suspend, SMSM + HTC DEX sleep handshake,
+  SPL PA 0x10000000 cache/TLB-invalidating resume trampoline -> cpu_resume_arm,
+  and glitch-free 528 MHz A11S PLL restore).  patches/0002 and patches/0003
+  add the 64-IRQ VIC (0xc0000000, with syscore suspend/resume) and 19.2 MHz
+  DGT clocksource/clockevent (0xc0100000, IRQ 8, with resume re-enable).
+  patches/0004 wires the MSM7200A ChipIdea ULPI USB peripheral controller
+  (0xa0800000, IRQ 47) into ci_hdrc_usb2.  patches/0005 adds qcom-msm7200a.dtsi
+  (VIC, DGT, ADIE syscon, CLK_CTL, TLMM GPIO/syscon banks, SDCC1, USB, MDP,
+  TSSC).  patches/0006 adds the HTC WinCE AMSS DEX MFD bus driver (htc-dex,
+  mainline replacement for legacy msm_proc_comm_wince) over SMEM 0x01ffc000 +
+  A2M_INT_6, including secondary DEX_DATA_IN2 (0x01ffc130) for VREG voltage.
+  patches/0007 adds the minimal MDP 2.2/3.0 DRM/KMS display driver (qcom-mdp2)
+  supporting fbdev/fbcon, double buffering, and dynamic stride updates via
+  DMA_P (0xaa200000, VIC IRQ 19).  patches/0008 adds the MSM7200A CLK_CTL
+  SDCC clock driver, 122-pin TLMM GPIO/pinmux driver, and pure-PIO QCOM
+  variant ops for mainline mmci-pl18x.  patches/0009 adds the HTC DEX
+  vibrator driver (htc-dex-vibra, child of htc-dex, FF_RUMBLE + vibrator LED
+  using DEX 0x17/0x18 motor commands verified from WinCE OEM_Misc.dll).
+  patches/0010 adds the MSM7200A TSSC resistive touchscreen driver
+  (qcom-msm7k-tssc, 0xaa300100 + ADIE 0xa8100018, VIC IRQs 30/31, verified
+  from WinCE touch.dll).  patches/0011 adds the HTC DEX PMIC voltage regulator
+  child driver (htc-dex-regulator, DEX 0x15/0x16/0x1a verified from WinCE
+  OEM_Misc.dll, disptools.dll, and SDHC.dll).  patches/0012 adds the HTC DEX
+  RTC child driver (rtc-htc-dex, 1980-01-01 epoch, DEX 0x81/0x82/0x84
+  verified from WinCE nk.exe).  patches/0013 adds the shared Qualcomm MSM7200A
+  SMD RPCCALL / ONCRPC v2 transport (msm7k-rpccall, SMEM TOC 16, VIC IRQ 0)
+  and QDSP5 ADSP RTOS mailbox/module lifecycle driver (msm7k-adsp, 0xac000000,
+  VIC IRQ 23), including multi-fragment RPC Router v1 RX reassembly.
+  patches/0014 adds the ALSA PCM capture driver (msm7k-audrec,
+  8/16 kHz mono S16_LE via QDSP5 AUDRECTASK + AUDPREPROCTASK bypass + SND /
+  AUDMGR RPC + PM7540 MIC_BIAS via SMEM 0x01ffb9c0 and DEX 0x1c(0x10), verified
+  from WinCE wavedev.dll and adsprtossvccore.dll).  patches/0015 adds the
+  MSM7200A VFE front camera V4L2 driver (msm7k-vfe, QDSP5 QCAMERATASK/VFETASK
+  + Sharp RJ6ABA100 VGA sensor).  patches/0016 adds the WinCE AMSS SMD RPMSG
+  bus driver (msm7k_smd, unified smem/a2m syscons, /dev/ttyRPMSG0..7 via
+  mainline rpmsg_tty with smd_channel/smd_state sysfs attributes).
+  patches/0017 adds the MSM7200A PDAPI / gpsOneXTRA GNSS session controller
+  driver (msm7k-gnss, ONCRPC 0x3000005b v0, /dev/msm7k-xtra 384-byte chunked
+  XTRA predicted-orbits injection, continuous NMEA on GPSNMEA ttyRPMSG).

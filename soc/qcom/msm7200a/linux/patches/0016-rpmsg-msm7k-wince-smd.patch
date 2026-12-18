@@ -1,0 +1,799 @@
+diff --git a/drivers/rpmsg/Kconfig b/drivers/rpmsg/Kconfig
+index d3795860f..880f48d5c 100644
+--- a/drivers/rpmsg/Kconfig
++++ b/drivers/rpmsg/Kconfig
+@@ -74,6 +74,18 @@ config RPMSG_QCOM_SMD
+ 	  providing communication channels to remote processors in Qualcomm
+ 	  platforms.
+ 
++config RPMSG_MSM7K_SMD
++	tristate "Qualcomm MSM7200A WinCE SMD RPMSG bus driver"
++	depends on ARCH_MSM7200A || COMPILE_TEST
++	depends on OF && HAS_IOMEM
++	select MFD_SYSCON
++	select RPMSG
++	help
++	  Support for the Qualcomm MSM7200A WinCE AMSS Shared Memory Driver
++	  (SMD) streaming channels over SMEM. Exposes RPCCALL for kernel ONCRPC
++	  and registers remaining channels (DS, DIAG, CONTROL, DATA*, GPSNMEA)
++	  as rpmsg_tty (/dev/ttyRPMSG*) endpoints.
++
+ config RPMSG_VIRTIO
+ 	tristate "Virtio RPMSG bus driver"
+ 	depends on HAS_DMA
+diff --git a/drivers/rpmsg/Makefile b/drivers/rpmsg/Makefile
+index 1e02b58ff..c4b045c46 100644
+--- a/drivers/rpmsg/Makefile
++++ b/drivers/rpmsg/Makefile
+@@ -10,4 +10,5 @@ obj-$(CONFIG_RPMSG_QCOM_GLINK) += qcom_glink.o
+ obj-$(CONFIG_RPMSG_QCOM_GLINK_RPM) += qcom_glink_rpm.o
+ obj-$(CONFIG_RPMSG_QCOM_GLINK_SMEM) += qcom_glink_smem.o
+ obj-$(CONFIG_RPMSG_QCOM_SMD)	+= qcom_smd.o
++obj-$(CONFIG_RPMSG_MSM7K_SMD)	+= msm7k_smd.o
+ obj-$(CONFIG_RPMSG_VIRTIO)	+= virtio_rpmsg_bus.o
+diff --git a/drivers/rpmsg/msm7k_smd.c b/drivers/rpmsg/msm7k_smd.c
+new file mode 100644
+index 000000000..d7be3084d
+--- /dev/null
++++ b/drivers/rpmsg/msm7k_smd.c
+@@ -0,0 +1,760 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A WinCE AMSS Shared Memory Driver (SMD) RPMSG bus driver.
++ *
++ * Discovers streaming SMD channels from the SMEM allocation table (TOC[13],
++ * 64 x 36-byte WinCE entries) and registers them as mainline rpmsg devices:
++ *   - "RPCCALL" binds directly to the msm7k-rpccall ONCRPC rpmsg driver.
++ *   - All other channels (DS, DIAG, CONTROL, DATA*, GPSNMEA) bind to the
++ *     mainline rpmsg_tty driver, exposing /dev/ttyRPMSG* serial endpoints.
++ *
++ * Unlike newer QCOM SMD (qcom_smd.c), MSM7200A WinCE AMSS channels operate in
++ * raw byte-stream mode (no 20-byte SMD packet headers) and inherit live OPENED
++ * channels (DS, RPCCALL, CONTROL) across HaRET/U-Boot chainloading without
++ * resetting their ring pointers.
++ */
++
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/log2.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/rpmsg.h>
++#include <linux/slab.h>
++#include <linux/wait.h>
++
++#include "rpmsg_internal.h"
++
++#define SMEM_TOC_OFFSET			0x00d0
++#define SMEM_TOC_ENTRY_SIZE		16
++#define SMEM_ITEM_SMD_ALLOC_TBL		13
++#define SMEM_ITEM_SMD_INFO_BASE		14
++#define SMEM_ITEM_SMD_FIFO_BASE		338
++
++#define SMD_ALLOC_MAX_ENTRIES		64
++#define SMD_ALLOC_NAME_LEN		20
++#define SMD_TYPE_APPS_MODEM		0
++
++#define A2M_INT_SMD_OFF			0x000	/* A2M_INT_0 */
++
++#define SMD_RX_CHUNK_SIZE		512
++#define SMD_MAX_MTU			2048
++#define SMD_OPEN_TIMEOUT_MS		500
++#define SMD_TX_TIMEOUT_MS		1500
++
++enum msm7k_smd_state {
++	SMD_SS_CLOSED		= 0,
++	SMD_SS_OPENING		= 1,
++	SMD_SS_OPENED		= 2,
++	SMD_SS_FLUSHING		= 3,
++	SMD_SS_CLOSING		= 4,
++	SMD_SS_RESET		= 5,
++	SMD_SS_RESET_OPENING	= 6,
++};
++
++struct smem_toc_entry {
++	__le32 allocated;
++	__le32 offset;
++	__le32 size;
++	__le32 aux_base;
++};
++
++/* 36-byte WinCE AMSS SMD channel allocation table entry (TOC[13]) */
++struct msm7k_smd_alloc_entry {
++	char name[SMD_ALLOC_NAME_LEN];
++	__le32 cid;
++	__le32 ctype;
++	__le32 ref_count;
++	__le32 flags;
++};
++
++struct msm7k_smd_half_channel {
++	__le32 state;
++	u8 fDSR;
++	u8 fCTS;
++	u8 fCD;
++	u8 fRI;
++	u8 fHEAD;
++	u8 fTAIL;
++	u8 fSTATE;
++	u8 fBLOCKREADINTR;
++	__le32 tail;
++	__le32 head;
++};
++
++struct msm7k_smd;
++
++struct msm7k_smd_channel {
++	struct msm7k_smd *smd;
++	struct rpmsg_device rpdev;
++	struct rpmsg_endpoint *ept;
++
++	char name[SMD_ALLOC_NAME_LEN + 1];
++	u32 cid;
++	u32 ctype;
++	u32 fifo_size;
++	u32 fifo_mask;
++
++	struct msm7k_smd_half_channel __iomem *tx;
++	struct msm7k_smd_half_channel __iomem *rx;
++	void __iomem *tx_fifo;
++	void __iomem *rx_fifo;
++
++	struct mutex tx_lock;
++	struct mutex rx_lock;
++	wait_queue_head_t tx_wait;
++	wait_queue_head_t state_wait;
++
++	u32 remote_state;
++	bool rx_enabled;
++	u8 rx_bounce[SMD_RX_CHUNK_SIZE];
++
++	struct list_head list;
++};
++
++struct msm7k_smd {
++	struct device *dev;
++	void __iomem *smem;
++	resource_size_t smem_size;
++	struct regmap *a2m;
++	int irq;
++
++	struct mutex ch_lock;
++	struct list_head channels;
++};
++
++static const char *smd_state_name(u32 state)
++{
++	switch (state) {
++	case SMD_SS_CLOSED:		return "CLOSED";
++	case SMD_SS_OPENING:		return "OPENING";
++	case SMD_SS_OPENED:		return "OPENED";
++	case SMD_SS_FLUSHING:		return "FLUSHING";
++	case SMD_SS_CLOSING:		return "CLOSING";
++	case SMD_SS_RESET:		return "RESET";
++	case SMD_SS_RESET_OPENING:	return "RESET_OPENING";
++	default:			return "UNKNOWN";
++	}
++}
++
++static inline void msm7k_smd_ring(struct msm7k_smd *smd)
++{
++	wmb();
++	regmap_write(smd->a2m, A2M_INT_SMD_OFF, 1);
++}
++
++static inline u32 smd_rx_avail(struct msm7k_smd_channel *ch)
++{
++	u32 head = readl(&ch->rx->head);
++	u32 tail = readl(&ch->rx->tail);
++
++	return (head - tail) & ch->fifo_mask;
++}
++
++static inline u32 smd_tx_free(struct msm7k_smd_channel *ch)
++{
++	u32 head = readl(&ch->tx->head);
++	u32 tail = readl(&ch->tx->tail);
++
++	return ((tail - head) - 1) & ch->fifo_mask;
++}
++
++static inline u32 smd_tx_used(struct msm7k_smd_channel *ch)
++{
++	u32 head = readl(&ch->tx->head);
++	u32 tail = readl(&ch->tx->tail);
++
++	return (head - tail) & ch->fifo_mask;
++}
++
++static void smd_rx_read_fifo(struct msm7k_smd_channel *ch, u8 *dst, u32 len)
++{
++	u32 tail = readl(&ch->rx->tail) & ch->fifo_mask;
++	u32 i;
++
++	for (i = 0; i < len; i++) {
++		dst[i] = readb(ch->rx_fifo + tail);
++		tail = (tail + 1) & ch->fifo_mask;
++	}
++	wmb();
++	writel(tail, &ch->rx->tail);
++	writeb(1, &ch->tx->fTAIL);
++	msm7k_smd_ring(ch->smd);
++}
++
++static void smd_handle_state(struct msm7k_smd_channel *ch)
++{
++	u32 tx_state = readl(&ch->tx->state);
++	u32 rx_state = readl(&ch->rx->state);
++	bool notify = false;
++
++	if (readb(&ch->rx->fSTATE))
++		writeb(0, &ch->rx->fSTATE);
++
++	if (rx_state != ch->remote_state) {
++		ch->remote_state = rx_state;
++		wake_up_all(&ch->state_wait);
++	}
++
++	if (tx_state == SMD_SS_OPENING &&
++	    (rx_state == SMD_SS_OPENING || rx_state == SMD_SS_OPENED)) {
++		writeb(1, &ch->tx->fDSR);
++		writeb(1, &ch->tx->fCTS);
++		writeb(1, &ch->tx->fCD);
++		writel(SMD_SS_OPENED, &ch->tx->state);
++		writeb(1, &ch->tx->fSTATE);
++		notify = true;
++	} else if (tx_state == SMD_SS_OPENED &&
++		   (rx_state == SMD_SS_CLOSING || rx_state == SMD_SS_CLOSED)) {
++		writel(SMD_SS_CLOSED, &ch->tx->state);
++		writeb(1, &ch->tx->fSTATE);
++		notify = true;
++	}
++
++	if (notify) {
++		msm7k_smd_ring(ch->smd);
++		wake_up_all(&ch->state_wait);
++	}
++}
++
++static void smd_drain_channel_rx(struct msm7k_smd_channel *ch)
++{
++	mutex_lock(&ch->rx_lock);
++
++	if (readb(&ch->rx->fTAIL)) {
++		writeb(0, &ch->rx->fTAIL);
++		wake_up_all(&ch->tx_wait);
++	}
++
++	if (readb(&ch->rx->fHEAD))
++		writeb(0, &ch->rx->fHEAD);
++
++	while (ch->rx_enabled && ch->ept && ch->ept->cb) {
++		u32 avail = smd_rx_avail(ch);
++		u32 chunk;
++
++		if (!avail)
++			break;
++
++		chunk = min_t(u32, avail, SMD_RX_CHUNK_SIZE);
++		smd_rx_read_fifo(ch, ch->rx_bounce, chunk);
++
++		mutex_lock(&ch->ept->cb_lock);
++		if (ch->ept->cb)
++			ch->ept->cb(&ch->rpdev, ch->rx_bounce, chunk,
++				    ch->ept->priv, ch->cid);
++		mutex_unlock(&ch->ept->cb_lock);
++	}
++
++	mutex_unlock(&ch->rx_lock);
++}
++
++static irqreturn_t msm7k_smd_irq_thread(int irq, void *dev_id)
++{
++	struct msm7k_smd *smd = dev_id;
++	struct msm7k_smd_channel *ch;
++
++	mutex_lock(&smd->ch_lock);
++	list_for_each_entry(ch, &smd->channels, list) {
++		smd_handle_state(ch);
++		smd_drain_channel_rx(ch);
++	}
++	mutex_unlock(&smd->ch_lock);
++
++	return IRQ_HANDLED;
++}
++
++static int msm7k_smd_open_channel(struct msm7k_smd_channel *ch)
++{
++	u32 tx_state = readl(&ch->tx->state);
++	u32 rx_state = readl(&ch->rx->state);
++
++	if (tx_state == SMD_SS_OPENED && rx_state == SMD_SS_OPENED) {
++		/*
++		 * Channel was left open by WinCE/bootloader (e.g. DS, RPCCALL,
++		 * CONTROL). Drain any stale RX bytes without resetting pointers.
++		 */
++		if (smd_rx_avail(ch)) {
++			writel(readl(&ch->rx->head), &ch->rx->tail);
++			writeb(1, &ch->tx->fTAIL);
++		}
++		writeb(1, &ch->tx->fDSR);
++		writeb(1, &ch->tx->fCTS);
++		writeb(1, &ch->tx->fCD);
++		writeb(1, &ch->tx->fSTATE);
++		ch->remote_state = rx_state;
++		msm7k_smd_ring(ch->smd);
++		return 0;
++	}
++
++	/* Standard SMD open handshake for CLOSED -> OPENING -> OPENED */
++	writel(0, &ch->tx->head);
++	writel(0, &ch->tx->tail);
++	writel(readl(&ch->rx->head), &ch->rx->tail);
++	writel(SMD_SS_OPENING, &ch->tx->state);
++	writeb(1, &ch->tx->fSTATE);
++	msm7k_smd_ring(ch->smd);
++
++	rx_state = readl(&ch->rx->state);
++	if (rx_state == SMD_SS_OPENING || rx_state == SMD_SS_OPENED) {
++		writeb(1, &ch->tx->fDSR);
++		writeb(1, &ch->tx->fCTS);
++		writeb(1, &ch->tx->fCD);
++		writel(SMD_SS_OPENED, &ch->tx->state);
++		writeb(1, &ch->tx->fSTATE);
++		msm7k_smd_ring(ch->smd);
++	}
++
++	wait_event_timeout(ch->state_wait,
++			   readl(&ch->rx->state) == SMD_SS_OPENED &&
++			   readl(&ch->tx->state) == SMD_SS_OPENED,
++			   msecs_to_jiffies(SMD_OPEN_TIMEOUT_MS));
++
++	return 0;
++}
++
++static int msm7k_smd_tx_write(struct msm7k_smd_channel *ch, const void *data,
++			      int len, bool wait)
++{
++	const u8 *src = data;
++	u32 head, i;
++	int ret = 0;
++
++	if (len <= 0)
++		return 0;
++	if (len >= ch->fifo_size)
++		return -EMSGSIZE;
++
++	if (readl(&ch->tx->state) != SMD_SS_OPENED ||
++	    readl(&ch->rx->state) != SMD_SS_OPENED) {
++		if (!wait)
++			return -ENOTCONN;
++		if (!wait_event_timeout(ch->state_wait,
++					readl(&ch->tx->state) == SMD_SS_OPENED &&
++					readl(&ch->rx->state) == SMD_SS_OPENED,
++					msecs_to_jiffies(SMD_OPEN_TIMEOUT_MS)))
++			return -ENOTCONN;
++	}
++
++	mutex_lock(&ch->tx_lock);
++
++	if (smd_tx_free(ch) < (u32)len) {
++		if (!wait) {
++			ret = -ENOMEM;
++			goto out_unlock;
++		}
++		if (!wait_event_timeout(ch->tx_wait,
++					smd_tx_free(ch) >= (u32)len,
++					msecs_to_jiffies(SMD_TX_TIMEOUT_MS))) {
++			ret = -ETIMEDOUT;
++			goto out_unlock;
++		}
++	}
++
++	head = readl(&ch->tx->head) & ch->fifo_mask;
++	for (i = 0; i < (u32)len; i++) {
++		writeb(src[i], ch->tx_fifo + head);
++		head = (head + 1) & ch->fifo_mask;
++	}
++	wmb();
++	writel(head, &ch->tx->head);
++	writeb(1, &ch->tx->fHEAD);
++	msm7k_smd_ring(ch->smd);
++
++out_unlock:
++	mutex_unlock(&ch->tx_lock);
++	return ret;
++}
++
++static void msm7k_smd_ept_release(struct kref *kref)
++{
++	struct rpmsg_endpoint *ept = container_of(kref, struct rpmsg_endpoint,
++						  refcount);
++
++	kfree(ept);
++}
++
++static void msm7k_smd_destroy_ept(struct rpmsg_endpoint *ept)
++{
++	struct msm7k_smd_channel *ch = container_of(ept->rpdev,
++						    struct msm7k_smd_channel,
++						    rpdev);
++
++	mutex_lock(&ch->rx_lock);
++	ch->rx_enabled = false;
++	if (ch->ept == ept)
++		ch->ept = NULL;
++	mutex_unlock(&ch->rx_lock);
++
++	mutex_lock(&ept->cb_lock);
++	ept->cb = NULL;
++	mutex_unlock(&ept->cb_lock);
++
++	kref_put(&ept->refcount, msm7k_smd_ept_release);
++}
++
++static int msm7k_smd_send(struct rpmsg_endpoint *ept, void *data, int len)
++{
++	struct msm7k_smd_channel *ch = container_of(ept->rpdev,
++						    struct msm7k_smd_channel,
++						    rpdev);
++
++	return msm7k_smd_tx_write(ch, data, len, true);
++}
++
++static int msm7k_smd_trysend(struct rpmsg_endpoint *ept, void *data, int len)
++{
++	struct msm7k_smd_channel *ch = container_of(ept->rpdev,
++						    struct msm7k_smd_channel,
++						    rpdev);
++
++	return msm7k_smd_tx_write(ch, data, len, false);
++}
++
++static ssize_t msm7k_smd_get_mtu(struct rpmsg_endpoint *ept)
++{
++	struct msm7k_smd_channel *ch = container_of(ept->rpdev,
++						    struct msm7k_smd_channel,
++						    rpdev);
++
++	return min_t(ssize_t, ch->fifo_size / 2, SMD_MAX_MTU);
++}
++
++static const struct rpmsg_endpoint_ops msm7k_smd_ept_ops = {
++	.destroy_ept = msm7k_smd_destroy_ept,
++	.send = msm7k_smd_send,
++	.trysend = msm7k_smd_trysend,
++	.get_mtu = msm7k_smd_get_mtu,
++};
++
++static struct rpmsg_endpoint *msm7k_smd_create_ept(struct rpmsg_device *rpdev,
++						   rpmsg_rx_cb_t cb,
++						   void *priv,
++						   struct rpmsg_channel_info chinfo)
++{
++	struct msm7k_smd_channel *ch = container_of(rpdev,
++						    struct msm7k_smd_channel,
++						    rpdev);
++	struct rpmsg_endpoint *ept;
++
++	ept = kzalloc(sizeof(*ept), GFP_KERNEL);
++	if (!ept)
++		return NULL;
++
++	kref_init(&ept->refcount);
++	mutex_init(&ept->cb_lock);
++	ept->rpdev = rpdev;
++	ept->cb = cb;
++	ept->priv = priv;
++	ept->addr = ch->cid;
++	ept->ops = &msm7k_smd_ept_ops;
++
++	mutex_lock(&ch->rx_lock);
++	ch->ept = ept;
++	mutex_unlock(&ch->rx_lock);
++
++	return ept;
++}
++
++static int msm7k_smd_announce_create(struct rpmsg_device *rpdev)
++{
++	struct msm7k_smd_channel *ch = container_of(rpdev,
++						    struct msm7k_smd_channel,
++						    rpdev);
++
++	msm7k_smd_open_channel(ch);
++
++	mutex_lock(&ch->rx_lock);
++	ch->rx_enabled = true;
++	mutex_unlock(&ch->rx_lock);
++
++	smd_drain_channel_rx(ch);
++	return 0;
++}
++
++static int msm7k_smd_announce_destroy(struct rpmsg_device *rpdev)
++{
++	struct msm7k_smd_channel *ch = container_of(rpdev,
++						    struct msm7k_smd_channel,
++						    rpdev);
++
++	mutex_lock(&ch->rx_lock);
++	ch->rx_enabled = false;
++	mutex_unlock(&ch->rx_lock);
++
++	return 0;
++}
++
++static const struct rpmsg_device_ops msm7k_smd_dev_ops = {
++	.create_ept = msm7k_smd_create_ept,
++	.announce_create = msm7k_smd_announce_create,
++	.announce_destroy = msm7k_smd_announce_destroy,
++};
++
++static ssize_t smd_channel_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct rpmsg_device *rpdev = to_rpmsg_device(dev);
++	struct msm7k_smd_channel *ch = container_of(rpdev,
++						    struct msm7k_smd_channel,
++						    rpdev);
++
++	return sysfs_emit(buf, "%s\n", ch->name);
++}
++static DEVICE_ATTR_RO(smd_channel);
++
++static ssize_t smd_state_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct rpmsg_device *rpdev = to_rpmsg_device(dev);
++	struct msm7k_smd_channel *ch = container_of(rpdev,
++						    struct msm7k_smd_channel,
++						    rpdev);
++
++	return sysfs_emit(buf, "cid=%u tx=%s rx=%s fifo=%u tx_used=%u rx_avail=%u\n",
++			  ch->cid,
++			  smd_state_name(readl(&ch->tx->state)),
++			  smd_state_name(readl(&ch->rx->state)),
++			  ch->fifo_size,
++			  smd_tx_used(ch),
++			  smd_rx_avail(ch));
++}
++static DEVICE_ATTR_RO(smd_state);
++
++static struct attribute *msm7k_smd_dev_attrs[] = {
++	&dev_attr_smd_channel.attr,
++	&dev_attr_smd_state.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(msm7k_smd_dev);
++
++static void msm7k_smd_dev_release(struct device *dev)
++{
++	struct rpmsg_device *rpdev = to_rpmsg_device(dev);
++	struct msm7k_smd_channel *ch = container_of(rpdev,
++						    struct msm7k_smd_channel,
++						    rpdev);
++
++	kfree(ch);
++}
++
++static int smem_read_toc(struct msm7k_smd *smd, unsigned int id,
++			 u32 *offset, u32 *size)
++{
++	struct smem_toc_entry ent;
++	u32 off, sz;
++
++	if (id >= 512)
++		return -EINVAL;
++
++	memcpy_fromio(&ent, smd->smem + SMEM_TOC_OFFSET + id * sizeof(ent),
++		      sizeof(ent));
++	if (!le32_to_cpu(ent.allocated))
++		return -ENOENT;
++
++	off = le32_to_cpu(ent.offset);
++	sz = le32_to_cpu(ent.size);
++	if (!sz || (resource_size_t)off + sz > smd->smem_size)
++		return -EINVAL;
++
++	*offset = off;
++	*size = sz;
++	return 0;
++}
++
++static int msm7k_smd_add_channel(struct msm7k_smd *smd,
++				 const struct msm7k_smd_alloc_entry *ent)
++{
++	struct msm7k_smd_channel *ch;
++	u32 cid = le32_to_cpu(ent->cid);
++	u32 ctype = le32_to_cpu(ent->ctype);
++	u32 info_off, info_sz, fifo_off, fifo_sz;
++	bool is_rpccall;
++	int ret;
++
++	if (ctype != SMD_TYPE_APPS_MODEM || cid >= SMD_ALLOC_MAX_ENTRIES)
++		return 0;
++
++	ret = smem_read_toc(smd, SMEM_ITEM_SMD_INFO_BASE + cid,
++			    &info_off, &info_sz);
++	if (ret || info_sz != 2 * sizeof(struct msm7k_smd_half_channel)) {
++		dev_warn(smd->dev, "skipping SMD cid=%u: invalid info item (ret=%d sz=%u)\n",
++			 cid, ret, info_sz);
++		return 0;
++	}
++
++	ret = smem_read_toc(smd, SMEM_ITEM_SMD_FIFO_BASE + cid,
++			    &fifo_off, &fifo_sz);
++	if (ret || fifo_sz < 2 || !is_power_of_2(fifo_sz / 2)) {
++		dev_warn(smd->dev, "skipping SMD cid=%u: invalid fifo item (ret=%d sz=%u)\n",
++			 cid, ret, fifo_sz);
++		return 0;
++	}
++
++	ch = kzalloc(sizeof(*ch), GFP_KERNEL);
++	if (!ch)
++		return -ENOMEM;
++
++	ch->smd = smd;
++	strscpy(ch->name, ent->name, sizeof(ch->name));
++	ch->cid = cid;
++	ch->ctype = ctype;
++	ch->fifo_size = fifo_sz / 2;
++	ch->fifo_mask = ch->fifo_size - 1;
++
++	ch->tx = smd->smem + info_off;
++	ch->rx = ch->tx + 1;
++	ch->tx_fifo = smd->smem + fifo_off;
++	ch->rx_fifo = ch->tx_fifo + ch->fifo_size;
++	ch->remote_state = readl(&ch->rx->state);
++
++	mutex_init(&ch->tx_lock);
++	mutex_init(&ch->rx_lock);
++	init_waitqueue_head(&ch->tx_wait);
++	init_waitqueue_head(&ch->state_wait);
++
++	ch->rpdev.dev.parent = smd->dev;
++	ch->rpdev.dev.release = msm7k_smd_dev_release;
++	ch->rpdev.dev.groups = msm7k_smd_dev_groups;
++	ch->rpdev.ops = &msm7k_smd_dev_ops;
++	ch->rpdev.src = cid;
++	ch->rpdev.dst = cid;
++	ch->rpdev.little_endian = true;
++	strscpy_pad(ch->rpdev.id.name, ch->name, RPMSG_NAME_SIZE);
++
++	mutex_lock(&smd->ch_lock);
++	list_add_tail(&ch->list, &smd->channels);
++	mutex_unlock(&smd->ch_lock);
++
++	is_rpccall = !strcmp(ch->name, "RPCCALL");
++	if (is_rpccall)
++		ret = rpmsg_register_device(&ch->rpdev);
++	else
++		ret = rpmsg_register_device_override(&ch->rpdev, "rpmsg_tty");
++
++	if (ret) {
++		mutex_lock(&smd->ch_lock);
++		list_del(&ch->list);
++		mutex_unlock(&smd->ch_lock);
++		dev_err(smd->dev, "failed to register SMD channel %s (cid=%u): %d\n",
++			ch->name, cid, ret);
++		return ret;
++	}
++
++	dev_info(smd->dev, "registered SMD channel %-8s cid=%2u fifo=%5u tx=%s rx=%s (%s)\n",
++		 ch->name, cid, ch->fifo_size,
++		 smd_state_name(readl(&ch->tx->state)),
++		 smd_state_name(readl(&ch->rx->state)),
++		 is_rpccall ? "rpccall" : "rpmsg_tty");
++	return 0;
++}
++
++static int msm7k_smd_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *smem_np;
++	struct resource smem_res;
++	struct msm7k_smd *smd;
++	u32 tbl_off, tbl_sz;
++	unsigned int nent, i;
++	int ret;
++
++	smd = devm_kzalloc(dev, sizeof(*smd), GFP_KERNEL);
++	if (!smd)
++		return -ENOMEM;
++
++	smd->dev = dev;
++	mutex_init(&smd->ch_lock);
++	INIT_LIST_HEAD(&smd->channels);
++
++	smem_np = of_parse_phandle(dev->of_node, "qcom,smem", 0);
++	if (!smem_np)
++		return dev_err_probe(dev, -EINVAL, "missing qcom,smem\n");
++
++	ret = of_address_to_resource(smem_np, 0, &smem_res);
++	of_node_put(smem_np);
++	if (ret)
++		return dev_err_probe(dev, ret, "invalid qcom,smem resource\n");
++
++	/* Shared with syscon; map without exclusive request_mem_region */
++	smd->smem_size = resource_size(&smem_res);
++	smd->smem = devm_ioremap(dev, smem_res.start, smd->smem_size);
++	if (!smd->smem)
++		return -ENOMEM;
++
++	smd->a2m = syscon_regmap_lookup_by_phandle(dev->of_node, "qcom,a2m");
++	if (IS_ERR(smd->a2m))
++		return dev_err_probe(dev, PTR_ERR(smd->a2m), "missing qcom,a2m\n");
++
++	ret = smem_read_toc(smd, SMEM_ITEM_SMD_ALLOC_TBL, &tbl_off, &tbl_sz);
++	if (ret)
++		return dev_err_probe(dev, ret, "SMEM SMD alloc table not found\n");
++
++	smd->irq = platform_get_irq(pdev, 0);
++	if (smd->irq < 0)
++		return smd->irq;
++
++	ret = devm_request_threaded_irq(dev, smd->irq, NULL,
++					msm7k_smd_irq_thread,
++					IRQF_ONESHOT, dev_name(dev), smd);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request SMD IRQ %d\n",
++				     smd->irq);
++
++	platform_set_drvdata(pdev, smd);
++
++	nent = min_t(unsigned int, tbl_sz / sizeof(struct msm7k_smd_alloc_entry),
++		     SMD_ALLOC_MAX_ENTRIES);
++	for (i = 0; i < nent; i++) {
++		struct msm7k_smd_alloc_entry ent;
++
++		memcpy_fromio(&ent, smd->smem + tbl_off + i * sizeof(ent),
++			      sizeof(ent));
++		if (!ent.name[0])
++			continue;
++
++		msm7k_smd_add_channel(smd, &ent);
++	}
++
++	return 0;
++}
++
++static void msm7k_smd_remove(struct platform_device *pdev)
++{
++	struct msm7k_smd *smd = platform_get_drvdata(pdev);
++	struct msm7k_smd_channel *ch, *tmp;
++
++	disable_irq(smd->irq);
++
++	mutex_lock(&smd->ch_lock);
++	list_for_each_entry_safe(ch, tmp, &smd->channels, list) {
++		list_del(&ch->list);
++		device_unregister(&ch->rpdev.dev);
++	}
++	mutex_unlock(&smd->ch_lock);
++}
++
++static const struct of_device_id msm7k_smd_of_match[] = {
++	{ .compatible = "qcom,msm7200a-smd" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, msm7k_smd_of_match);
++
++static struct platform_driver msm7k_smd_driver = {
++	.probe = msm7k_smd_probe,
++	.remove = msm7k_smd_remove,
++	.driver = {
++		.name = "msm7k-smd",
++		.of_match_table = msm7k_smd_of_match,
++	},
++};
++module_platform_driver(msm7k_smd_driver);
++
++MODULE_DESCRIPTION("Qualcomm MSM7200A WinCE SMD RPMSG bus driver");
++MODULE_LICENSE("GPL");

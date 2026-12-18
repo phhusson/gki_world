@@ -1,0 +1,265 @@
+diff --git a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
+index cc2558630..472eb949d 100644
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -992,4 +992,12 @@ config INPUT_STPMIC1_ONKEY
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called stpmic1_onkey.
+ 
++config INPUT_HTC_DEX_VIBRA
++	tristate "HTC WinCE AMSS DEX vibrator support"
++	depends on MFD_HTC_DEX && INPUT && LEDS_CLASS
++	select INPUT_FF_MEMLESS
++	help
++	  Say Y here to enable vibrator support via the HTC WinCE AMSS DEX
++	  shared-memory IPC bus on Qualcomm MSM7200A devices.
++
+ endif
+diff --git a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
+index f5ebfa9d9..804e8820d 100644
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -95,3 +95,4 @@ obj-$(CONFIG_INPUT_WM831X_ON)		+= wm831x-on.o
+ obj-$(CONFIG_INPUT_XEN_KBDDEV_FRONTEND)	+= xen-kbdfront.o
+ obj-$(CONFIG_INPUT_YEALINK)		+= yealink.o
+ obj-$(CONFIG_INPUT_IDEAPAD_SLIDEBAR)	+= ideapad_slidebar.o
++obj-$(CONFIG_INPUT_HTC_DEX_VIBRA)	+= htc-dex-vibra.o
+diff --git a/drivers/input/misc/htc-dex-vibra.c b/drivers/input/misc/htc-dex-vibra.c
+new file mode 100644
+index 000000000..1769fa7fe
+--- /dev/null
++++ b/drivers/input/misc/htc-dex-vibra.c
+@@ -0,0 +1,233 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * HTC WinCE AMSS DEX vibrator driver (child of htc-dex MFD).
++ *
++ * Commands verified from HTC Rhodium WinCE OEM_Misc.dll:
++ *   - Motor mode: DEX 0x17 (Turn on Vibrator Motor, data = level, BIT(8)=0)
++ *                 DEX 0x18 (Turn off Vibrator Motor, data = 0)
++ *   - PMIC mode:  DEX 0x04 (PMIC- Vibrator ON, no data)
++ *                 DEX 0x05 (PMIC- Vibrator OFF, no data)
++ *
++ * Exposes both a standard Linux input force-feedback rumble device (FF_RUMBLE)
++ * and a /sys/class/leds/vibrator brightness control with a 5-second safety
++ * auto-shutoff timer.
++ */
++
++#include <linux/input.h>
++#include <linux/leds.h>
++#include <linux/mfd/htc-dex.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/workqueue.h>
++
++#define VIBRA_MAX_ON_MS		5000
++
++struct htc_dex_vibra {
++	struct device *dev;
++	struct htc_dex *dex;
++	struct input_dev *input;
++	struct led_classdev cdev;
++	struct work_struct play_work;
++	struct delayed_work stop_work;
++	struct mutex lock;
++	bool use_pmic_cmd;
++	bool active;
++	u16 level;
++};
++
++static int htc_dex_vibra_hw_set(struct htc_dex_vibra *v, bool on)
++{
++	int ret;
++
++	mutex_lock(&v->lock);
++	if (v->use_pmic_cmd) {
++		ret = htc_dex_call(v->dex,
++				   on ? HTC_DEX_CMD_PMIC_VIB_ON :
++					HTC_DEX_CMD_PMIC_VIB_OFF,
++				   NULL, NULL);
++	} else {
++		/*
++		 * OEM_Misc.dll 0x100132c0: cmd 0x17 with BIT(8)=0 and level in
++		 * DEX_DATA_IN (e.g. 1 or 3000); cmd 0x18 with data=0 stops it.
++		 */
++		u32 data = on ? 1 : 0;
++
++		ret = htc_dex_call_raw(v->dex,
++				       on ? HTC_DEX_CMD_VIB_ON :
++					    HTC_DEX_CMD_VIB_OFF,
++				       data, NULL);
++	}
++	if (!ret)
++		v->active = on;
++	mutex_unlock(&v->lock);
++	return ret;
++}
++
++static void htc_dex_vibra_stop_work(struct work_struct *work)
++{
++	struct htc_dex_vibra *v =
++		container_of(work, struct htc_dex_vibra, stop_work.work);
++
++	htc_dex_vibra_hw_set(v, false);
++	v->cdev.brightness = 0;
++}
++
++static void htc_dex_vibra_play_work(struct work_struct *work)
++{
++	struct htc_dex_vibra *v =
++		container_of(work, struct htc_dex_vibra, play_work);
++
++	if (v->level) {
++		htc_dex_vibra_hw_set(v, true);
++		mod_delayed_work(system_wq, &v->stop_work,
++				 msecs_to_jiffies(VIBRA_MAX_ON_MS));
++	} else {
++		cancel_delayed_work(&v->stop_work);
++		htc_dex_vibra_hw_set(v, false);
++	}
++}
++
++static int htc_dex_vibra_play(struct input_dev *dev, void *data,
++			      struct ff_effect *effect)
++{
++	struct htc_dex_vibra *v = input_get_drvdata(dev);
++
++	v->level = effect->u.rumble.strong_magnitude ?
++		   effect->u.rumble.strong_magnitude :
++		   effect->u.rumble.weak_magnitude;
++	schedule_work(&v->play_work);
++	return 0;
++}
++
++static void htc_dex_vibra_close(struct input_dev *dev)
++{
++	struct htc_dex_vibra *v = input_get_drvdata(dev);
++
++	cancel_work_sync(&v->play_work);
++	cancel_delayed_work_sync(&v->stop_work);
++	htc_dex_vibra_hw_set(v, false);
++}
++
++static int htc_dex_vibra_led_set(struct led_classdev *cdev,
++				 enum led_brightness value)
++{
++	struct htc_dex_vibra *v = container_of(cdev, struct htc_dex_vibra, cdev);
++	int ret;
++
++	cancel_delayed_work_sync(&v->stop_work);
++	ret = htc_dex_vibra_hw_set(v, value != 0);
++	if (!ret && value)
++		schedule_delayed_work(&v->stop_work,
++				      msecs_to_jiffies(VIBRA_MAX_ON_MS));
++	return ret;
++}
++
++static ssize_t dex_mode_show(struct device *dev, struct device_attribute *attr,
++			     char *buf)
++{
++	struct htc_dex_vibra *v = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s\n", v->use_pmic_cmd ? "pmic" : "motor");
++}
++
++static ssize_t dex_mode_store(struct device *dev, struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct htc_dex_vibra *v = dev_get_drvdata(dev);
++
++	if (sysfs_streq(buf, "pmic"))
++		v->use_pmic_cmd = true;
++	else if (sysfs_streq(buf, "motor"))
++		v->use_pmic_cmd = false;
++	else
++		return -EINVAL;
++	return count;
++}
++static DEVICE_ATTR_RW(dex_mode);
++
++static int htc_dex_vibra_probe(struct platform_device *pdev)
++{
++	struct htc_dex *dex = htc_dex_get(&pdev->dev);
++	struct htc_dex_vibra *v;
++	int ret;
++
++	if (IS_ERR(dex))
++		return dev_err_probe(&pdev->dev, PTR_ERR(dex),
++				     "failed to get parent htc-dex\n");
++
++	v = devm_kzalloc(&pdev->dev, sizeof(*v), GFP_KERNEL);
++	if (!v)
++		return -ENOMEM;
++
++	v->dev = &pdev->dev;
++	v->dex = dex;
++	/* Default to DEX 0x17/0x18 (vibrator motor on/off); pmic 0x04/0x05 selectable */
++	v->use_pmic_cmd = false;
++	mutex_init(&v->lock);
++	INIT_WORK(&v->play_work, htc_dex_vibra_play_work);
++	INIT_DELAYED_WORK(&v->stop_work, htc_dex_vibra_stop_work);
++	platform_set_drvdata(pdev, v);
++
++	v->input = devm_input_allocate_device(&pdev->dev);
++	if (!v->input)
++		return -ENOMEM;
++
++	v->input->name = "htc-dex-vibrator";
++	v->input->id.bustype = BUS_HOST;
++	v->input->close = htc_dex_vibra_close;
++	input_set_drvdata(v->input, v);
++	input_set_capability(v->input, EV_FF, FF_RUMBLE);
++
++	ret = input_ff_create_memless(v->input, NULL, htc_dex_vibra_play);
++	if (ret)
++		return ret;
++
++	ret = input_register_device(v->input);
++	if (ret)
++		return ret;
++
++	v->cdev.name = "vibrator";
++	v->cdev.max_brightness = 255;
++	v->cdev.brightness_set_blocking = htc_dex_vibra_led_set;
++	ret = devm_led_classdev_register(&pdev->dev, &v->cdev);
++	if (ret)
++		return ret;
++
++	ret = device_create_file(&pdev->dev, &dev_attr_dex_mode);
++	if (ret)
++		return ret;
++
++	dev_info(&pdev->dev, "HTC DEX vibrator registered\n");
++	return 0;
++}
++
++static void htc_dex_vibra_remove(struct platform_device *pdev)
++{
++	struct htc_dex_vibra *v = platform_get_drvdata(pdev);
++
++	device_remove_file(&pdev->dev, &dev_attr_dex_mode);
++	cancel_work_sync(&v->play_work);
++	cancel_delayed_work_sync(&v->stop_work);
++	htc_dex_vibra_hw_set(v, false);
++}
++
++static const struct of_device_id htc_dex_vibra_of_match[] = {
++	{ .compatible = "htc,msm7200a-dex-vibra" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, htc_dex_vibra_of_match);
++
++static struct platform_driver htc_dex_vibra_driver = {
++	.driver = {
++		.name = "htc-dex-vibra",
++		.of_match_table = htc_dex_vibra_of_match,
++	},
++	.probe = htc_dex_vibra_probe,
++	.remove = htc_dex_vibra_remove,
++};
++module_platform_driver(htc_dex_vibra_driver);
++
++MODULE_DESCRIPTION("HTC WinCE AMSS DEX vibrator driver");
++MODULE_LICENSE("GPL");

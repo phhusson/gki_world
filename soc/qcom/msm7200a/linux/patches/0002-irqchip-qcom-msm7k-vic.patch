@@ -1,0 +1,293 @@
+diff --git a/drivers/irqchip/Kconfig b/drivers/irqchip/Kconfig
+index a61c6dc63..65b9ff62b 100644
+--- a/drivers/irqchip/Kconfig
++++ b/drivers/irqchip/Kconfig
+@@ -823,4 +823,12 @@ config SUNPLUS_SP7021_INTC
+ 	  chained controller, routing all interrupt source in P-Chip to
+ 	  the primary controller on C-Chip.
+ 
++config QCOM_MSM7K_VIC
++	bool "Qualcomm MSM7200A/MSM7x00 VIC Interrupt Controller"
++	depends on ARCH_MSM7200A || COMPILE_TEST
++	select IRQ_DOMAIN
++	help
++	  Support for the Qualcomm MSM7200A / MSM7x00 64-line Vectored
++	  Interrupt Controller (VIC).
++
+ endmenu
+diff --git a/drivers/irqchip/Makefile b/drivers/irqchip/Makefile
+index 3de083f54..10139cd37 100644
+--- a/drivers/irqchip/Makefile
++++ b/drivers/irqchip/Makefile
+@@ -136,3 +136,4 @@ obj-$(CONFIG_APPLE_AIC)			+= irq-apple-aic.o
+ obj-$(CONFIG_MCHP_EIC)			+= irq-mchp-eic.o
+ obj-$(CONFIG_SOPHGO_SG2042_MSI)		+= irq-sg2042-msi.o
+ obj-$(CONFIG_SUNPLUS_SP7021_INTC)	+= irq-sp7021-intc.o
++obj-$(CONFIG_QCOM_MSM7K_VIC)		+= irq-qcom-msm7k-vic.o
+diff --git a/drivers/irqchip/irq-qcom-msm7k-vic.c b/drivers/irqchip/irq-qcom-msm7k-vic.c
+new file mode 100644
+index 000000000..c90b40206
+--- /dev/null
++++ b/drivers/irqchip/irq-qcom-msm7k-vic.c
+@@ -0,0 +1,261 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A / MSM7x00 Vectored Interrupt Controller (VIC) driver.
++ *
++ * Register layout verified from HTC Rhodium (MSM7200A) WinCE OAL (nk.exe)
++ * and live hardware inspection at 0xc0000000:
++ *   +0x00 / +0x04  VIC_INT_SELECT0/1   (0 = IRQ, 1 = FIQ)
++ *   +0x10 / +0x14  VIC_INT_EN0/1       (RW enable mask)
++ *   +0x20 / +0x24  VIC_INT_ENCLEAR0/1  (W1C disable mask)
++ *   +0x40 / +0x44  VIC_INT_TYPE0/1     (0 = level, 1 = edge)
++ *   +0x64          VIC_INT_MASTEREN    (BIT(0) = IRQ enable)
++ *   +0x80 / +0x84  VIC_IRQ_STATUS0/1   (active pending masked IRQ status)
++ *   +0xb0 / +0xb4  VIC_INT_CLEAR0/1    (W1C edge interrupt ack)
++ */
++
++#include <linux/bitops.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/irq.h>
++#include <linux/irqchip.h>
++#include <linux/irqdomain.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/spinlock.h>
++#include <linux/syscore_ops.h>
++#include <asm/exception.h>
++
++#define VIC_NR_IRQS		64
++
++#define VIC_INT_SELECT0		0x00
++#define VIC_INT_SELECT1		0x04
++#define VIC_INT_EN0		0x10
++#define VIC_INT_EN1		0x14
++#define VIC_INT_ENCLEAR0	0x20
++#define VIC_INT_ENCLEAR1	0x24
++#define VIC_INT_TYPE0		0x40
++#define VIC_INT_TYPE1		0x44
++#define VIC_INT_POLARITY0	0x50
++#define VIC_INT_POLARITY1	0x54
++#define VIC_INT_MASTEREN	0x64
++#define VIC_CONFIG		0x68
++#define VIC_IRQ_STATUS0		0x80
++#define VIC_IRQ_STATUS1		0x84
++#define VIC_INT_CLEAR0		0xb0
++#define VIC_INT_CLEAR1		0xb4
++
++static void __iomem *vic_base;
++static struct irq_domain *vic_domain;
++static DEFINE_RAW_SPINLOCK(vic_lock);
++static u32 vic_wake_mask[2];
++
++struct msm7k_vic_saved {
++	u32 select[2];
++	u32 en[2];
++	u32 type[2];
++	u32 polarity[2];
++	u32 config;
++	u32 masteren;
++};
++
++static struct msm7k_vic_saved vic_saved;
++
++static inline u32 vic_bank_off(unsigned int hwirq)
++{
++	return (hwirq >= 32) ? 4 : 0;
++}
++
++static inline u32 vic_bit(unsigned int hwirq)
++{
++	return BIT(hwirq & 31);
++}
++
++static void msm7k_vic_ack(struct irq_data *d)
++{
++	unsigned int hwirq = irqd_to_hwirq(d);
++
++	writel_relaxed(vic_bit(hwirq), vic_base + VIC_INT_CLEAR0 + vic_bank_off(hwirq));
++}
++
++static void msm7k_vic_mask(struct irq_data *d)
++{
++	unsigned int hwirq = irqd_to_hwirq(d);
++
++	writel_relaxed(vic_bit(hwirq), vic_base + VIC_INT_ENCLEAR0 + vic_bank_off(hwirq));
++}
++
++static void msm7k_vic_unmask(struct irq_data *d)
++{
++	unsigned int hwirq = irqd_to_hwirq(d);
++	void __iomem *reg = vic_base + VIC_INT_EN0 + vic_bank_off(hwirq);
++	unsigned long flags;
++	u32 val;
++
++	raw_spin_lock_irqsave(&vic_lock, flags);
++	val = readl_relaxed(reg) | vic_bit(hwirq);
++	writel_relaxed(val, reg);
++	raw_spin_unlock_irqrestore(&vic_lock, flags);
++}
++
++static int msm7k_vic_set_type(struct irq_data *d, unsigned int flow_type)
++{
++	unsigned int hwirq = irqd_to_hwirq(d);
++	void __iomem *reg = vic_base + VIC_INT_TYPE0 + vic_bank_off(hwirq);
++	unsigned long flags;
++	u32 val, mask = vic_bit(hwirq);
++
++	if (flow_type & (IRQ_TYPE_EDGE_RISING | IRQ_TYPE_EDGE_FALLING)) {
++		raw_spin_lock_irqsave(&vic_lock, flags);
++		val = readl_relaxed(reg) | mask;
++		writel_relaxed(val, reg);
++		raw_spin_unlock_irqrestore(&vic_lock, flags);
++		irq_set_handler_locked(d, handle_edge_irq);
++	} else if (flow_type & (IRQ_TYPE_LEVEL_HIGH | IRQ_TYPE_LEVEL_LOW)) {
++		raw_spin_lock_irqsave(&vic_lock, flags);
++		val = readl_relaxed(reg) & ~mask;
++		writel_relaxed(val, reg);
++		raw_spin_unlock_irqrestore(&vic_lock, flags);
++		irq_set_handler_locked(d, handle_level_irq);
++	} else {
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int msm7k_vic_set_wake(struct irq_data *d, unsigned int on)
++{
++	unsigned int hwirq = irqd_to_hwirq(d);
++	unsigned int bank = (hwirq >= 32) ? 1 : 0;
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&vic_lock, flags);
++	if (on)
++		vic_wake_mask[bank] |= vic_bit(hwirq);
++	else
++		vic_wake_mask[bank] &= ~vic_bit(hwirq);
++	raw_spin_unlock_irqrestore(&vic_lock, flags);
++	return 0;
++}
++
++static struct irq_chip msm7k_vic_chip = {
++	.name		= "msm7k-vic",
++	.irq_ack	= msm7k_vic_ack,
++	.irq_mask	= msm7k_vic_mask,
++	.irq_unmask	= msm7k_vic_unmask,
++	.irq_set_type	= msm7k_vic_set_type,
++	.irq_set_wake	= msm7k_vic_set_wake,
++};
++
++#ifdef CONFIG_PM_SLEEP
++static int msm7k_vic_suspend(void *data)
++{
++	vic_saved.select[0] = readl_relaxed(vic_base + VIC_INT_SELECT0);
++	vic_saved.select[1] = readl_relaxed(vic_base + VIC_INT_SELECT1);
++	vic_saved.en[0] = readl_relaxed(vic_base + VIC_INT_EN0);
++	vic_saved.en[1] = readl_relaxed(vic_base + VIC_INT_EN1);
++	vic_saved.type[0] = readl_relaxed(vic_base + VIC_INT_TYPE0);
++	vic_saved.type[1] = readl_relaxed(vic_base + VIC_INT_TYPE1);
++	vic_saved.polarity[0] = readl_relaxed(vic_base + VIC_INT_POLARITY0);
++	vic_saved.polarity[1] = readl_relaxed(vic_base + VIC_INT_POLARITY1);
++	vic_saved.config = readl_relaxed(vic_base + VIC_CONFIG);
++	vic_saved.masteren = readl_relaxed(vic_base + VIC_INT_MASTEREN);
++	return 0;
++}
++
++static void msm7k_vic_resume(void *data)
++{
++	writel_relaxed(~0U, vic_base + VIC_INT_ENCLEAR0);
++	writel_relaxed(~0U, vic_base + VIC_INT_ENCLEAR1);
++	writel_relaxed(vic_saved.select[0], vic_base + VIC_INT_SELECT0);
++	writel_relaxed(vic_saved.select[1], vic_base + VIC_INT_SELECT1);
++	writel_relaxed(vic_saved.type[0], vic_base + VIC_INT_TYPE0);
++	writel_relaxed(vic_saved.type[1], vic_base + VIC_INT_TYPE1);
++	writel_relaxed(vic_saved.polarity[0], vic_base + VIC_INT_POLARITY0);
++	writel_relaxed(vic_saved.polarity[1], vic_base + VIC_INT_POLARITY1);
++	writel_relaxed(vic_saved.config, vic_base + VIC_CONFIG);
++	writel_relaxed(vic_saved.en[0], vic_base + VIC_INT_EN0);
++	writel_relaxed(vic_saved.en[1], vic_base + VIC_INT_EN1);
++	writel_relaxed(vic_saved.masteren, vic_base + VIC_INT_MASTEREN);
++}
++
++static const struct syscore_ops msm7k_vic_syscore_ops = {
++	.suspend = msm7k_vic_suspend,
++	.resume = msm7k_vic_resume,
++};
++
++static struct syscore msm7k_vic_syscore = {
++	.ops = &msm7k_vic_syscore_ops,
++};
++#endif
++
++static void __exception_irq_entry msm7k_vic_handle_irq(struct pt_regs *regs)
++{
++	u32 stat0, stat1;
++
++	while (1) {
++		stat0 = readl_relaxed(vic_base + VIC_IRQ_STATUS0);
++		if (stat0) {
++			generic_handle_domain_irq(vic_domain, __ffs(stat0));
++			continue;
++		}
++		stat1 = readl_relaxed(vic_base + VIC_IRQ_STATUS1);
++		if (stat1) {
++			generic_handle_domain_irq(vic_domain, 32 + __ffs(stat1));
++			continue;
++		}
++		break;
++	}
++}
++
++static int msm7k_vic_domain_map(struct irq_domain *d, unsigned int irq,
++				irq_hw_number_t hwirq)
++{
++	irq_set_chip_and_handler(irq, &msm7k_vic_chip, handle_level_irq);
++	irq_set_probe(irq);
++	return 0;
++}
++
++static const struct irq_domain_ops msm7k_vic_domain_ops = {
++	.map	= msm7k_vic_domain_map,
++	.xlate	= irq_domain_xlate_twocell,
++};
++
++static int __init msm7k_vic_of_init(struct device_node *np,
++				    struct device_node *parent)
++{
++	vic_base = of_iomap(np, 0);
++	if (!vic_base) {
++		pr_err("msm7k-vic: failed to map registers\n");
++		return -ENOMEM;
++	}
++
++	/* Route all interrupts to IRQ, mask all, clear pending edge latches. */
++	writel_relaxed(0, vic_base + VIC_INT_SELECT0);
++	writel_relaxed(0, vic_base + VIC_INT_SELECT1);
++	writel_relaxed(0, vic_base + VIC_INT_POLARITY0);
++	writel_relaxed(0, vic_base + VIC_INT_POLARITY1);
++	writel_relaxed(0, vic_base + VIC_CONFIG);
++	writel_relaxed(~0U, vic_base + VIC_INT_ENCLEAR0);
++	writel_relaxed(~0U, vic_base + VIC_INT_ENCLEAR1);
++	writel_relaxed(~0U, vic_base + VIC_INT_CLEAR0);
++	writel_relaxed(~0U, vic_base + VIC_INT_CLEAR1);
++
++	/* Enable master IRQ output. */
++	writel_relaxed(1, vic_base + VIC_INT_MASTEREN);
++
++	vic_domain = irq_domain_add_linear(np, VIC_NR_IRQS,
++					   &msm7k_vic_domain_ops, NULL);
++	if (!vic_domain) {
++		pr_err("msm7k-vic: failed to add irq domain\n");
++		iounmap(vic_base);
++		return -ENOMEM;
++	}
++
++	set_handle_irq(msm7k_vic_handle_irq);
++#ifdef CONFIG_PM_SLEEP
++	register_syscore(&msm7k_vic_syscore);
++#endif
++	return 0;
++}
++IRQCHIP_DECLARE(qcom_msm7200a_vic, "qcom,msm7200a-vic", msm7k_vic_of_init);

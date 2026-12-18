@@ -1,0 +1,59 @@
+# HTC Touch Pro2 (Rhodium) — Linux 6.18.65 bringup
+
+Mainline Linux 6.18.65 (`armv6l`, pure ARM1136EJ-S without ARMv6K/Thumb-2) booted
+via Windows Mobile → headless HaRET → U-Boot 2ndstage → `fastboot boot`.
+
+## Hardware bringup status
+
+| Subsystem | Status | Notes |
+| --- | --- | --- |
+| CPU (`ARM1136EJ-S` r1p2, `0x4117b362`) | Working | Pure ARMv6 (`CPU_V6`, no `CPU_V6K`); `ARM_ERRATA_411920`, `HIGH_RES_TIMERS`, `NO_HZ_IDLE`, `COMPAT_32BIT_TIME` enabled |
+| Memory (dual-bank EBI1) | Working | Bank 0 `0x10000000..0x16c00000` (108 MiB) + Bank 1 `0x20000000..0x28000000` (128 MiB); ~215 MiB MemTotal + 16 MiB CMA (`0x26c00000`) |
+| Peripheral Port (`0x88000000..0xd0000000`) | Working | `msm7200a_map_io` clears `CP15 c15, c2, 4` and remaps `MT_DEVICE` to `MT_DEVICE_NONSHARED` (`TEX=2, C=0, B=0`) |
+| Interrupt controller (`qcom,msm7200a-vic`) | Working | 64-IRQ VIC at `0xc0000000` |
+| Timer (`qcom,msm7200a-timer`) | Working | 19.2 MHz free-running DGT at `0xc0100000` (clocksource + `sched_clock` + `delay_timer` + IRQ 8 oneshot clockevent) |
+| ARM9 DEX IPC (`htc,msm7200a-dex`) | Working | Mainline MFD bus (`drivers/mfd/htc-dex.c`) replacing legacy `msm_proc_comm_wince`; owns SMEM `0x01ffc000` + `A2M_INT_6` (`0xc0100418`) |
+| Warm reboot (`htc,msm7200a-dex-reboot`) | Working | Child of `htc-dex`: DEX `0x8e` + `0x01ffc0a0` BIT(4) ack + GPIO 25 (`PS_HOLD`) low; cleanly reboots back to Windows Mobile |
+| Battery & USB charger (`htc,rhodium-battery`) | Working | Child of `htc-dex`: exposes `battery` (mV, uA, temp, capacity, status, `charge_behaviour` auto/inhibit-charge) + `usb` (online, 500 mA), calibrated from WinCE `battery.dll` |
+| PMIC voltage regulators (`htc,msm7200a-dex-regulator`) | Working | Child of `htc-dex`: 12 PM7540 rails (`rftx`, `rfrx2`, `gp1`..`gp6`, `wlan`, `mmc`, `ruim`, `boost`) via DEX `0x15`/`0x16` (`BIT(id)`); `htc-dex` also implements DEX `0x1a` + `SMEM 0x01ffc130` (verified rejected as `0x21a` on Rhodium AMSS, so board DT sets `htc,no-voltage-control`) |
+| Real-Time Clock (`htc,msm7200a-dex-rtc`) | Working | Child of `htc-dex`: `rtc0` (`hctosys`, `hwclock`, `wakealarm`), 1980-01-01 epoch over DEX `0x81`/`0x82`/`0x84` verified from WinCE `nk.exe` |
+| Display (`qcom,msm7200a-mdp`) | Working | Minimal MDP 2.2/3.0 DRM/KMS (`drivers/gpu/drm/tiny/qcom-mdp2.c`, `0xaa200000`, VIC IRQ 19): `480x800` `fbcon`, `/dev/fb0`, `/dev/dri/card0`, double buffering and dynamic stride updates verified |
+| Clocks & TLMM GPIO (`clk-msm7200a`, `gpio-msm7200a`) | Working | `CLK_CTL` (`0xa8600000`) SDCC1/2 dividers + 122-pin TLMM GPIO/pinmux over `0xa9000000..0xa9300000` |
+| I2C bus (`i2c-gpio` on GPIO 60/61) | Working | Mainline `i2c-gpio` on SCL=GPIO 60, SDA=GPIO 61 (`/dev/i2c-0`) |
+| Accelerometer (`bosch,bma150` at `0x38`) | Working | Unmodified mainline `bma180` IIO driver (`in_accel_{x,y,z}_raw`, `in_temp_raw`); verified live at 1500 Hz BW with vibrator oscillation |
+| MicroP-KLT (`htc,microp-klt` at `0x66`) | Working | `htc-microp`: FW `0x0a88`, IIO ambient light sensor (`in_illuminance_raw`, reg `0x22`/`0x31`) + `rhodium::kbd_backlight` LED (reg `0x23`) |
+| MicroP-KSC (`htc,microp-ksc` at `0x67`) | Working | `htc-microp`: FW `0x0488`, QWERTY/AZERTY keypad FIFO (`keypad.dll` scancode table + `htc,keymap` DT overrides) + `SW_KEYPAD_SLIDE` clamshell switch |
+| Direct GPIO buttons (`gpio-keys-polled`) | Working | Power (GPIO 83), Vol Up (GPIO 39), Vol Down (GPIO 40), End Call (GPIO 18) — active-low with TLMM internal pull-up |
+| Resistive touchscreen (`qcom,msm7200a-tssc`) | Working | Integrated MSM7200A TSSC (`0xaa300100` + ADIE `0xa8100018`, VIC IRQs 30/31, verified from `touch.dll`): 200 Hz `BTN_TOUCH` / `ABS_X` / `ABS_Y` / `ABS_PRESSURE`, bezel-calibrated `X=[115..899]`, `Y=[123..934]`, inverted X+Y |
+| Vibrator (`htc,msm7200a-dex-vibra`) | Working | Child of `htc-dex` (DEX `0x17`/`0x18`, verified from `OEM_Misc.dll`): `FF_RUMBLE` input + `/sys/class/leds/vibrator` |
+| SDCC1 + Wi-Fi (`mmci-pl18x` + `brcmfmac`) | Working | Mainline `mmci` (QCOM PIO) on SDCC1 (`0xa0400000`, IRQ 24) + `mmc-pwrseq-simple` (GPIO 93 `WL_REG_ON`); Broadcom BCM4325D1 (`0x02d0:0x4325`) firmware `4.216.72.0` boots, brings up `wlan0`, and scans 2.4 GHz APs |
+| USB gadget (`ci_hdrc.0` at `0xa0800000`, IRQ 47) | Working | Enumerates `gkiw-adbd` (`18d1:4ee7`, serial `rhodium-4117b362`) + FunctionFS ADB shell |
+| `pstore`/`ramoops` (`0x27e00000`, 1 MiB) | Registered | Live at runtime; note that HTC SPL / Windows Mobile zeroes EBI1 Bank 1 on reset, so `ramoops` does not persist across a full reboot through Windows Mobile |
+
+## Wi-Fi firmware extraction
+
+The BCM4325D1 firmware and board NVRAM are proprietary and not stored in this
+repository. Extract them from Windows Mobile on the device (e.g. via SynCE
+`pcp`) and bundle them into your initramfs or rootfs under `/lib/firmware/brcm/`:
+
+- `/Windows/rtecdc.bin` → `/lib/firmware/brcm/brcmfmac4325-sdio.bin`
+- `/Windows/nvram.txt` (strip `\r` line endings) → `/lib/firmware/brcm/brcmfmac4325-sdio.txt`
+
+## Building
+
+1. Apply `soc/qcom/msm7200a/linux/patches/*.patch` and
+   `device/htc/rhodium/linux/patches/*.patch` onto Linux `v6.18.65`
+   (`4700e3adf3b24b39dd4929e9c6d62811ba3ccea8`) and copy
+   `device/htc/rhodium/linux/board.dts` to
+   `arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts`.
+2. Merge `allnoconfig` + `soc/qcom/msm7200a/config.fragment` +
+   `device/htc/rhodium/linux/config.fragment`, then build `zImage` and
+   `qcom/qcom-msm7200a-htc-rhodium.dtb` with `arm-none-eabi-gcc`.
+3. Build the ARMv6 static initramfs with a pure ARMv6/v5TE toolchain (e.g.
+   `zig cc -target arm-linux-musleabi -mcpu=arm1136j_s` + Debian `armel`
+   static busybox; avoid `armhf` / ARMv6K / Thumb-2 binaries), optionally
+   concatenating a `brcm4325-fw.cpio.gz` overlay containing the extracted
+   BCM4325 firmware/NVRAM files.
+4. Package an Android v0 boot image with `soc/qcom/msm7200a/linux/mklinuximg.sh`
+   (uses `kernel_offset=0x00010000` to bypass U-Boot's `0x10008000` XIP
+   placeholder check) and boot with `fastboot -s rhodium-4117b362 boot <image>`.

@@ -5,19 +5,22 @@ MSM7200A), chainloaded from Windows Mobile 6.5 (CE 5.2) using **HaRET**.
 
 ## Memory map
 
-EBI1 RAM starts at `0x10000000` (256 MiB total across two 128 MiB banks
-`0x10000000..0x18000000` and `0x20000000..0x28000000`; HaRET autodetects
-`0x0d000000` = 208 MiB).
+EBI1 RAM spans two disjoint banks (verified from WinCE `mmu_l1.bin` and live
+U-Boot probing):
+
+- **Bank 0 (`EBI1_CS0`)**: `0x10000000..0x16c00000` (108 MiB usable; `0x17000000..0x18000000` is MPU-protected and `0x18000000..0x20000000` aliases Bank 0)
+- **Bank 1 (`EBI1_CS1`)**: `0x20000000..0x28000000` (128 MiB distinct; `0x20000000..0x27e00000` exposed to U-Boot)
 
 | Region | Address | Size | Notes |
 |--------|---------|------|-------|
 | SMEM / HTC DEX | `0x01f00000` | 1 MiB | HTC DEX mailbox at `0x01ffc100`, reboot ack at `0x01ffc0a0` |
-| U-Boot (`CONFIG_TEXT_BASE`) | `0x10008000` | — | HaRET loads `KERNEL` at `RAMADDR + 0x8000` |
+| U-Boot (`CONFIG_TEXT_BASE`) | `0x10008000` | — | HaRET loads `KERNEL` at `RAMADDR + 0x8000`; relocates near `0x16bab000` |
 | Initial stack (`SYS_INIT_SP_ADDR`) | `0x10200000` | — | Grows downward |
-| WinCE framebuffer | `0x15100780` | 750 KiB | 480x800 RGB565 |
-| Fastboot buffer | `0x16000000` | 40 MiB | `0x16000000..0x18800000` (below relocated U-Boot LMB) |
-| Linux pstore (`ramoops`) | `0x1a000000` | 1 MiB | Reserve with `no-map` in Linux DT |
-| 2ndstage console log (`gkiw_log`) | `0x1a100000` | 128 KiB | Two 64 KiB slots |
+| `initrd_high` / `fdt_high` | `0x14f00000` | — | Keeps relocated initrd + FDT below `framebuffer@15100000` |
+| WinCE framebuffer | `0x15100000` | 1 MiB | 480x800 RGB565 live display at `0x15100780` |
+| Fastboot buffer | `0x20000000` | 64 MiB | `0x20000000..0x24000000` in Bank 1 (zero overlap with Bank 0) |
+| Linux pstore (`ramoops`) | `0x27e00000` | 1 MiB | Reserve with `no-map` in Linux DT |
+| 2ndstage console log (`gkiw_log`) | `0x27f00000` | 128 KiB | Two 64 KiB slots at top of Bank 1 |
 
 ## Building
 
@@ -84,9 +87,11 @@ fastboot -s rhodium-4117b362 reboot
 
 - Headless `prm` + `pcp` + `prun /haret.exe /default.txt` boots into fastboot
   (`rhodium-4117b362`) in ~2 s.
-- `gkiw-fastboot log` returns a clean boot log at `0x1a100000` with
-  `max-download-size: 0x02800000` and no LMB warnings.
+- `gkiw-fastboot log` returns a clean boot log at `0x27f00000` with
+  `max-download-size: 0x04000000` and no LMB warnings.
 - `gkiw-fastboot battery` and `fastboot getvar all` report live calibrated
-  pack readings (`~4166 mV`, `+76 mA` charging, `38.0 °C`, `online: 1`).
+  pack readings (`~4168 mV`, `+61 mA` charging, `33.4 °C`, `online: 1`).
+- `fastboot boot` boots mainline Linux 6.18.65 (`armv6l`) to live USB ADB
+  (`rhodium-4117b362`).
 - `fastboot reboot` returns `OKAY` and cleanly reboots back into Windows Mobile
   (`0bb4:0b2f`).

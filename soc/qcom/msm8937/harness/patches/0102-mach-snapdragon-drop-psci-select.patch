@@ -1,0 +1,18 @@
+diff --git a/arch/arm/Kconfig b/arch/arm/Kconfig
+index 93a0c663043..eed19f76bc8 100644
+--- a/arch/arm/Kconfig
++++ b/arch/arm/Kconfig
+@@ -1150,7 +1150,12 @@ config ARCH_SNAPDRAGON
+ 	select SAVE_PREV_BL_FDT_ADDR if !ENABLE_ARM_SOC_BOOT0_HOOK
+ 	select LINUX_KERNEL_IMAGE_HEADER if !ENABLE_ARM_SOC_BOOT0_HOOK
+ 	select SYSRESET
+-	select SYSRESET_PSCI if !SPL
++	# Do not force PSCI reset on Snapdragon: board_fdt_blob_setup() then
++	# issues an SMC (PSCI_VERSION) to the TZ before the watchdog is armed.
++	# Older MSM8937 firmware (kernel 3.18 era, SCM-based hotplug) has no
++	# standard PSCI; the unknown SMC restarts the subsystem ~0.3 s after
++	# entry, before any watchdog arm can hold the loop.  Boards whose TZ
++	# implements PSCI can re-enable it from their defconfig.
+ 	select ANDROID_BOOT_IMAGE_IGNORE_BLOB_ADDR
+ 	select MMU_PGPROT
+ 	select SUPPORT_SPL

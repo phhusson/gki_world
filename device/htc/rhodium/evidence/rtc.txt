@@ -1,0 +1,28 @@
+# Live HTC DEX RTC verification — HTC Touch Pro2 (Rhodium)
+
+## WinCE protocol verification (nk.exe OEMGetRealTime / OEMSetRealTime / OEMSetAlarmTime)
+- Epoch: 1980-01-01 00:00:00 UTC (Unix timestamp 315532800)
+- DEX 0x81 (READ_RTC, HAS_DATA=0): returns u32 seconds since 1980
+- DEX 0x82 (WRITE_RTC, HAS_DATA=1): writes u32 seconds since 1980
+- DEX 0x84 (SET_ALARM_RTC, HAS_DATA=1): sets u32 alarm seconds since 1980 (0 disables)
+
+## Kernel boot & hctosys (dmesg)
+[    1.837616] htc-dex-rtc 1ffc000.firmware:rtc: registered as rtc0
+[    1.856323] htc-dex-rtc 1ffc000.firmware:rtc: setting system clock to 2009-05-30T08:29:15 UTC (1243672155)
+
+## Live read / write / tick / wakealarm test (/dev/rtc0)
+Initial sysfs read:
+  name:        htc-dex-rtc 1ffc000.firmware:rtc
+  date/time:   2009-05-30 08:29:53 UTC (since_epoch=1243672193)
+
+Set time (date -u -s '2026-12-18 00:14:40' && hwclock -w -u), sleep 2s, hwclock -r -u:
+  Fri Dec 18 00:14:42 2026  0.000000 seconds (since_epoch=1797552882)
+
+Program wakealarm (+30s -> 1797552912) & verify /proc/driver/rtc:
+  rtc_time        : 00:14:42
+  rtc_date        : 2026-12-18
+  alrm_time       : 00:15:12
+  alrm_date       : 2026-12-18
+  alarm_IRQ       : yes
+  alrm_pending    : no
+Cleared wakealarm with 0 -> 0 errors.

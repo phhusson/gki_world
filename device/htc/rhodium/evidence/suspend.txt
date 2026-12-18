@@ -1,0 +1,39 @@
+# Live Deep Sleep (Standby + Apps Power Collapse) Verification — HTC Touch Pro2 (Rhodium / MSM7200A)
+# Kernel: Linux 6.18.65-dirty armv6l (pm-msm7200a + VIC syscore + DGT resume + TSSC PM)
+# Captured: 2026-12-18 UTC via live ADB (rhodium-4117b362)
+
+# /sys/power/state:
+freeze standby mem
+
+# 3-cycle back-to-back suspend/resume verification:
+=== TEST 1: standby (3s via sleep_timeout_ms=3000) ===
+BEFORE: 1797595447
+AFTER:  1797595451
+
+=== TEST 2: mem full Apps Power Collapse (3s via sleep_timeout_ms=3000) ===
+BEFORE: 1797595451
+AFTER:  1797595456
+
+=== TEST 3: mem full Apps Power Collapse via HTC DEX RTC wakealarm (+5s, sleep_timeout_ms=0) ===
+BEFORE: 1797595456 (alarm=1797595461)
+AFTER:  1797595461
+=== SUITE DONE ===
+
+# Kernel dmesg:
+[    2.031016] msm7200a-pm: ready (standby + mem power-collapse, apps=0x00000929 modem=0x00010929)
+[   31.040611] PM: suspend entry (shallow)
+[   31.139151] msm7200a-pm: resumed from standby (modem=0x00018829 pending=0x00000000)
+[   31.207681] PM: suspend exit
+[   32.279993] PM: suspend entry (deep)
+[   32.358778] msm7200a-pm: resumed from power-collapse (modem=0x00010829 clk_cntl=0x00640021 clk_sel=0x00000007)
+[   32.419406] PM: suspend exit
+[   33.494286] PM: suspend entry (deep)
+[   33.572568] msm7200a-pm: resumed from power-collapse (modem=0x00010829 clk_cntl=0x00640021 clk_sel=0x00000007)
+[   33.622348] PM: suspend exit
+
+# Post-resume peripheral check (after 2 consecutive full Apps Power Collapse cycles):
+#   - ARM11 clock restored glitch-free to 528 MHz PLL (clk_cntl=0x00640021 clk_sel=0x00000007; ~50-60 ms resume)
+#   - HTC DEX RTC: Fri Dec 18 12:04:43 2026  0.000000 seconds
+#   - Battery: 4170000 uV, 26000 uA
+#   - Wi-Fi: wlan0 present and intact
+#   - USB ADB: re-enumerated cleanly on every cycle (18d1:4ee7)

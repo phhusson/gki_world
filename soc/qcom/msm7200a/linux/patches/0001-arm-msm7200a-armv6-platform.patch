@@ -1,0 +1,690 @@
+diff --git a/arch/arm/Kconfig.platforms b/arch/arm/Kconfig.platforms
+index 5c19c1f2c..b481f97b2 100644
+--- a/arch/arm/Kconfig.platforms
++++ b/arch/arm/Kconfig.platforms
+@@ -37,7 +37,7 @@ config ARCH_MULTI_V4_V5
+ config ARCH_MULTI_V6
+ 	bool "ARMv6 based platforms (ARM11)"
+ 	select ARCH_MULTI_V6_V7
+-	select CPU_V6K
++	select CPU_V6K if !ARCH_MSM7200A
+ 
+ config ARCH_MULTI_V7
+ 	bool "ARMv7 based platforms (Cortex-A, PJ4, Scorpion, Krait)"
+diff --git a/arch/arm/mach-qcom/Kconfig b/arch/arm/mach-qcom/Kconfig
+index f4765be1b..e76a3c5ed 100644
+--- a/arch/arm/mach-qcom/Kconfig
++++ b/arch/arm/mach-qcom/Kconfig
+@@ -1,13 +1,13 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ menuconfig ARCH_QCOM
+ 	bool "Qualcomm Support"
+-	depends on ARCH_MULTI_V7
+-	select ARM_GIC
++	depends on ARCH_MULTI_V6 || ARCH_MULTI_V7
++	select ARM_GIC if ARCH_MULTI_V7
+ 	select ARM_AMBA
+-	select CLKSRC_QCOM
+-	select HAVE_ARM_ARCH_TIMER
++	select CLKSRC_QCOM if ARCH_MULTI_V7
++	select HAVE_ARM_ARCH_TIMER if ARCH_MULTI_V7
+ 	select PINCTRL
+-	select QCOM_SCM if SMP
++	select QCOM_SCM if SMP && ARCH_MULTI_V7
+ 	help
+ 	  Support for Qualcomm's devicetree based systems.
+ 	  This includes support for a few devices with ARM64 SoC, that have
+@@ -15,6 +15,17 @@ menuconfig ARCH_QCOM
+ 
+ if ARCH_QCOM
+ 
++config ARCH_MSM7200A
++	bool "Qualcomm MSM7200A (ARM1136 / ARMv6)"
++	depends on ARCH_MULTI_V6
++	select CPU_V6
++	select ARM_ERRATA_411920
++	select ARM_CPU_SUSPEND if PM_SLEEP
++	select QCOM_MSM7K_VIC
++	select QCOM_MSM7K_TIMER
++	help
++	  Support for Qualcomm MSM7200A / MSM7201A ARM1136EJ-S SoCs.
++
+ config ARCH_QCOM_RESERVE_SMEM
+ 	bool "Reserve SMEM at the beginning of RAM"
+ 	help
+diff --git a/arch/arm/mach-qcom/Makefile b/arch/arm/mach-qcom/Makefile
+index b839201c9..032719953 100644
+--- a/arch/arm/mach-qcom/Makefile
++++ b/arch/arm/mach-qcom/Makefile
+@@ -1,2 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+-obj-$(CONFIG_SMP)	+= platsmp.o
++obj-$(CONFIG_SMP)		+= platsmp.o
++obj-$(CONFIG_ARCH_MSM7200A)	+= msm7200a.o
++ifeq ($(CONFIG_ARCH_MSM7200A),y)
++obj-$(CONFIG_PM_SLEEP)		+= pm-msm7200a.o
++endif
+diff --git a/arch/arm/mach-qcom/msm7200a.c b/arch/arm/mach-qcom/msm7200a.c
+new file mode 100644
+index 000000000..f4d85827a
+--- /dev/null
++++ b/arch/arm/mach-qcom/msm7200a.c
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A (ARM1136EJ-S) machine setup.
++ *
++ * On MSM7200A, peripherals in 0x88000000..0xd0000000 sit on the ARM1136
++ * Peripheral Port and are only reachable with the MMU enabled via
++ * MT_DEVICE_NONSHARED (TEX=2, C=0, B=0) PTEs (matching the WinCE
++ * OEMAddressTable mapping).  Standard MT_DEVICE (Shared Device) routes to
++ * the AXI bus and stalls on the first peripheral access.
++ */
++
++#include <linux/init.h>
++#include <linux/io.h>
++#include <asm/io.h>
++#include <asm/mach/arch.h>
++
++static void __iomem *msm7200a_ioremap_caller(phys_addr_t phys_addr,
++					     size_t size, unsigned int mtype,
++					     void *caller)
++{
++	if (mtype == MT_DEVICE &&
++	    phys_addr >= 0x88000000 && phys_addr < 0xd0000000)
++		mtype = MT_DEVICE_NONSHARED;
++
++	return __arm_ioremap_caller(phys_addr, size, mtype, caller);
++}
++
++static void __init msm7200a_map_io(void)
++{
++	/*
++	 * Close any CP15 peripheral port remap window left by the bootloader
++	 * so PTE attributes (MT_DEVICE_NONSHARED) govern Peripheral Port
++	 * routing, matching WinCE and ARM1136EJ-S requirements.
++	 */
++	asm volatile("mcr p15, 0, %0, c15, c2, 4" : : "r"(0));
++	arch_ioremap_caller = msm7200a_ioremap_caller;
++}
++
++static const char *const msm7200a_dt_match[] __initconst = {
++	"qcom,msm7200a",
++	NULL
++};
++
++DT_MACHINE_START(MSM7200A_DT, "Qualcomm MSM7200A (Flattened Device Tree)")
++	.map_io		= msm7200a_map_io,
++	.dt_compat	= msm7200a_dt_match,
++MACHINE_END
+diff --git a/arch/arm/mach-qcom/pm-msm7200a.c b/arch/arm/mach-qcom/pm-msm7200a.c
+new file mode 100644
+index 000000000..9d5d52c8b
+--- /dev/null
++++ b/arch/arm/mach-qcom/pm-msm7200a.c
+@@ -0,0 +1,565 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A (ARM1136EJ-S) idle clock gating and deep sleep
++ * (TCXO-off SWFI standby + full Apps Power Collapse via SMSM/DEM).
++ *
++ * Register layout, SMEM TOC items, SMSM handshake bits, and SPL power-collapse
++ * resume vector verified from HTC Touch Pro2 (Rhodium) WinCE OAL (nk.exe) and
++ * live SPL inspection:
++ *   - CSR (0xc0100000):
++ *       +0x108  A11S_CLK_CNTL      bits 3:0 set before sleep
++ *       +0x11c  A11S_CLK_SLEEP_EN  bits 6:0 (0x7f) enable WFI clock gating
++ *       +0x414  A2M_INT_5          SMSM doorbell to ARM9 (write ~0U)
++ *       +0x440  A11S_PWRDOWN       BIT(0) enables hardware powerdown on WFI
++ *   - SMEM TOC (0x01f00000 + 0x40):
++ *       SMEM[89] SMSM_INT_INFO     wakeup mask (0x00040200)
++ *       SMEM[94] SMSM_SHARED_STATE [0]={0, apps_state}, [1]={1, modem_state}
++ *       SMEM[96] SMSM_SLEEP_DELAY  sleep timeout in 32.768 kHz ticks
++ *       SMEM[97] SMSM_LIMIT_SLEEP  sleep limit (0 = allow full power collapse)
++ *   - SPL power-collapse resume hook:
++ *       SMEM 0x01ffc084 BIT(9) causes SPL (0x00001038 -> 0x00001060) to jump to
++ *       physical RAM base 0x10000000, where we install a 4-word trampoline
++ *       that clears CP15 c15, c2, 4 (Peripheral Port remap) and branches to
++ *       mainline cpu_resume.
++ */
++
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/irqflags.h>
++#include <linux/moduleparam.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/suspend.h>
++#include <asm/barrier.h>
++#include <asm/cacheflush.h>
++#include <asm/memory.h>
++#include <asm/suspend.h>
++
++#define MSM7K_VIC_PA			0xc0000000
++#define MSM7K_CSR_PA			0xc0100000
++#define MSM7K_SMEM_PA			0x01f00000
++#define MSM7K_SMEM_SIZE			0x00100000
++
++#define VIC_INT_SELECT0			0x00
++#define VIC_INT_EN0			0x10
++#define VIC_INT_ENCLEAR0		0x20
++#define VIC_INT_ENCLEAR1		0x24
++#define VIC_INT_TYPE0			0x40
++#define VIC_INT_MASTEREN		0x64
++#define VIC_IRQ_STATUS0			0x80
++#define VIC_IRQ_STATUS1			0x84
++#define VIC_FIQ_STATUS0			0x90
++#define VIC_FIQ_STATUS1			0x94
++#define VIC_INT_CLEAR0			0xb0
++#define VIC_IRQ_A9_M2A_5		BIT(5)
++#define VIC_IRQ_A9_M2A_6		BIT(6)
++
++#define CSR_DGT_ENABLE			0x018
++#define CSR_A11S_CLK_CNTL_PLL		0x100
++#define CSR_A11S_CLK_SEL		0x104
++#define CSR_A11S_CLK_CNTL		0x108
++#define CSR_A11S_CLK_SLEEP_EN		0x11c
++#define CSR_A2M_INT_5			0x414
++#define CSR_A11S_PWRDOWN		0x440
++
++#define SMEM_TOC_OFF			0x0040
++#define SMEM_ITEM_SMSM_INT_INFO		89
++#define SMEM_ITEM_SMSM_SHARED_STATE	94
++#define SMEM_ITEM_SMSM_SLEEP_DELAY	96
++#define SMEM_ITEM_SMSM_LIMIT_SLEEP	97
++
++#define SMEM_SPL_BOOTFLAG_OFF		0xfc084
++#define SPL_BOOTFLAG_PC_RESUME		BIT(9)
++#define SMEM_APPS_SLEEP_VOTE_OFF	0xfc0b8
++#define APPS_SLEEP_VOTE_MASK		0xf0U
++#define SMEM_DEX_COMMAND_OFF		0xfc100
++#define SMEM_DEX_SERIAL_OFF		0xfc108
++#define HTC_DEX_CMD_ENTER_SLEEP		0x01U
++
++/* SMSM state bits verified from WinCE nk.exe */
++#define SMSM_MODEM_SLEEPING		BIT(7)
++#define SMSM_RUN			BIT(8)
++#define SMSM_SLEEP			BIT(9)
++#define SMSM_SLEEPEXIT			BIT(12)
++#define SMSM_PC_EXIT			BIT(13)
++#define SMSM_SWFI			BIT(14)
++#define SMSM_MODEM_SLEEP_ACK_MASK	(BIT(6) | BIT(7) | BIT(12) | BIT(18))
++
++#define SMSM_WAKEUP_MASK_DEFAULT	0x00040200U
++#define SMSM_HANDSHAKE_TIMEOUT_US	500000
++
++struct smem_toc_entry {
++	u32 allocated;
++	u32 offset;
++	u32 size;
++	u32 aux;
++};
++
++static void __iomem *pm_csr;
++static void __iomem *pm_vic;
++static void __iomem *pm_smem;
++static resource_size_t pm_smem_size;
++
++static void __iomem *smsm_apps_state;
++static void __iomem *smsm_modem_state;
++static void __iomem *smsm_sleep_delay;
++static void __iomem *smsm_limit_sleep;
++static void __iomem *smsm_int_info;
++
++static unsigned int sleep_timeout_ms;
++module_param(sleep_timeout_ms, uint, 0644);
++MODULE_PARM_DESC(sleep_timeout_ms,
++		 "Optional ARM9 sleep wakeup timer in ms (0 = indefinite)");
++
++static unsigned int wakeup_mask = SMSM_WAKEUP_MASK_DEFAULT;
++module_param(wakeup_mask, uint, 0644);
++MODULE_PARM_DESC(wakeup_mask,
++		 "ARM9 SMSM_INT_INFO wakeup interrupt mask (default 0x00040200)");
++
++static unsigned int limit_sleep = 1;
++module_param(limit_sleep, uint, 0644);
++MODULE_PARM_DESC(limit_sleep,
++		 "SMEM SMSM_LIMIT_SLEEP for mem (1=PC no XO off [default], 0=PC+XO off)");
++
++static void __iomem *msm7k_smem_item(unsigned int id, u32 *out_size)
++{
++	struct smem_toc_entry entry;
++
++	memcpy_fromio(&entry, pm_smem + SMEM_TOC_OFF + id * sizeof(entry),
++		      sizeof(entry));
++	if (!entry.allocated || entry.offset + entry.size > pm_smem_size)
++		return NULL;
++	if (out_size)
++		*out_size = entry.size;
++	return pm_smem + entry.offset;
++}
++
++static inline void msm7k_ring_smsm(void)
++{
++	wmb();
++	writel_relaxed(~0U, pm_csr + CSR_A2M_INT_5);
++}
++
++static void msm7k_set_standby_clkgate(bool enable)
++{
++	u32 val;
++
++	if (enable) {
++		val = readl_relaxed(pm_csr + CSR_A11S_CLK_SLEEP_EN);
++		writel_relaxed(val | BIT(0), pm_csr + CSR_A11S_CLK_SLEEP_EN);
++
++		val = readl_relaxed(pm_csr + CSR_A11S_PWRDOWN);
++		writel_relaxed(val | BIT(0), pm_csr + CSR_A11S_PWRDOWN);
++	} else {
++		val = readl_relaxed(pm_csr + CSR_A11S_CLK_SLEEP_EN);
++		writel_relaxed(val & ~BIT(0), pm_csr + CSR_A11S_CLK_SLEEP_EN);
++
++		val = readl_relaxed(pm_csr + CSR_A11S_PWRDOWN);
++		writel_relaxed(val & ~BIT(0), pm_csr + CSR_A11S_PWRDOWN);
++	}
++}
++
++static void msm7k_set_pc_clkgate(bool enable, u32 saved_clk_cntl)
++{
++	u32 val;
++
++	if (enable) {
++		val = readl_relaxed(pm_csr + CSR_A11S_CLK_SLEEP_EN);
++		writel_relaxed(val | 0x7f, pm_csr + CSR_A11S_CLK_SLEEP_EN);
++
++		val = readl_relaxed(pm_csr + CSR_A11S_PWRDOWN);
++		writel_relaxed(val | BIT(0), pm_csr + CSR_A11S_PWRDOWN);
++
++		val = readl_relaxed(pm_csr + CSR_A11S_CLK_CNTL);
++		writel_relaxed(val | 0x0f, pm_csr + CSR_A11S_CLK_CNTL);
++	} else {
++		val = readl_relaxed(pm_csr + CSR_A11S_PWRDOWN);
++		writel_relaxed(val & ~BIT(0), pm_csr + CSR_A11S_PWRDOWN);
++
++		val = readl_relaxed(pm_csr + CSR_A11S_CLK_SLEEP_EN);
++		writel_relaxed(val & ~0x7f, pm_csr + CSR_A11S_CLK_SLEEP_EN);
++
++		writel_relaxed(saved_clk_cntl, pm_csr + CSR_A11S_CLK_CNTL);
++	}
++}
++
++static u32 msm7k_sleep_delay_ticks(void)
++{
++	if (!sleep_timeout_ms)
++		return ~0U;
++	return (u32)div_u64((u64)sleep_timeout_ms * 32768ULL, 1000U);
++}
++
++static int msm7k_pc_finisher(unsigned long arg)
++{
++	u32 val;
++
++	msm7k_set_pc_clkgate(true, 0);
++
++	/* Mask master IRQ before WFI; FIQ (INT_A9_M2A_6) wakes us if aborted. */
++	val = readl_relaxed(pm_vic + VIC_INT_MASTEREN);
++	writel_relaxed(val & ~BIT(0), pm_vic + VIC_INT_MASTEREN);
++
++	flush_cache_all();
++
++	/* Drain write buffer + ARM11 Wait-For-Interrupt */
++	asm volatile(
++		"mov r0, #0\n"
++		"mcr p15, 0, r0, c7, c10, 4\n"
++		"mcr p15, 0, r0, c7, c0, 4\n"
++		: : : "r0", "memory");
++
++	/*
++	 * Returning non-zero tells cpu_suspend() that WFI returned without
++	 * power collapse (true power collapse returns 0 via cpu_resume).
++	 */
++	return 1;
++}
++
++static int msm7k_enter_standby(void)
++{
++	u32 apps, type0, pending = 0;
++
++	if (smsm_int_info) {
++		writel_relaxed(wakeup_mask, smsm_int_info);
++		writel_relaxed(0, smsm_int_info + 4);
++	}
++	if (smsm_sleep_delay)
++		writel_relaxed(msm7k_sleep_delay_ticks(), smsm_sleep_delay);
++	if (smsm_limit_sleep)
++		writel_relaxed(1, smsm_limit_sleep);
++
++	/* Notify HTC AMSS DEX mailbox of sleep entry (nk.exe 0x1b9ac) */
++	writeb_relaxed(HTC_DEX_CMD_ENTER_SLEEP, pm_smem + SMEM_DEX_COMMAND_OFF);
++	writel_relaxed(readl_relaxed(pm_smem + SMEM_DEX_SERIAL_OFF) + 1,
++		       pm_smem + SMEM_DEX_SERIAL_OFF);
++
++	/* Mask non-DEM IRQs and arm edge-triggered ARM9 DEM wakeup IRQ 6 */
++	writel_relaxed(~0U, pm_vic + VIC_INT_ENCLEAR0);
++	writel_relaxed(~0U, pm_vic + VIC_INT_ENCLEAR1);
++	type0 = readl_relaxed(pm_vic + VIC_INT_TYPE0);
++	writel_relaxed(type0 | VIC_IRQ_A9_M2A_6, pm_vic + VIC_INT_TYPE0);
++	writel_relaxed(VIC_IRQ_A9_M2A_5 | VIC_IRQ_A9_M2A_6,
++		       pm_vic + VIC_INT_CLEAR0);
++	writel_relaxed(VIC_IRQ_A9_M2A_6, pm_vic + VIC_INT_EN0);
++
++	msm7k_set_standby_clkgate(true);
++
++	apps = readl_relaxed(smsm_apps_state);
++	apps = (apps & ~SMSM_RUN) | SMSM_SWFI;
++	writel_relaxed(apps, smsm_apps_state);
++	msm7k_ring_smsm();
++
++	asm volatile(
++		"mov r0, #0\n"
++		"mcr p15, 0, r0, c7, c10, 4\n"
++		"mcr p15, 0, r0, c7, c0, 4\n"
++		: : : "r0", "memory");
++
++	msm7k_set_standby_clkgate(false);
++
++	writel_relaxed(VIC_IRQ_A9_M2A_5 | VIC_IRQ_A9_M2A_6,
++		       pm_vic + VIC_INT_CLEAR0);
++	if (smsm_int_info)
++		pending = readl_relaxed(smsm_int_info + 4);
++
++	apps = readl_relaxed(smsm_apps_state);
++	apps = (apps & ~SMSM_SWFI) | SMSM_RUN;
++	writel_relaxed(apps, smsm_apps_state);
++	msm7k_ring_smsm();
++
++	pr_info("msm7200a-pm: resumed from standby (modem=0x%08x pending=0x%08x)\n",
++		readl_relaxed(smsm_modem_state), pending);
++	return 0;
++}
++
++/*
++ * Restore ARM11 A11S PLL clock source and AHB divider after Apps Power Collapse
++ * (hardware resets ARM11 to 19.2 MHz TCXO on SRC0; switch glitch-free via SRC1,
++ * matching WinCE nk.exe 0x12240..0x12310).
++ */
++static void msm7k_restore_a11s_clk(u32 ahb_div, u32 src_div, u32 src_sel)
++{
++	u32 val;
++
++	val = readl_relaxed(pm_csr + CSR_A11S_CLK_CNTL_PLL);
++	val = (val & 0x0000ffffU) | 0x00640000U;
++	writel_relaxed(val, pm_csr + CSR_A11S_CLK_CNTL_PLL);
++
++	val = readl_relaxed(pm_csr + CSR_A11S_CLK_SEL);
++	val = (val & ~0x6U) | ((ahb_div & 0x3U) << 1);
++	writel_relaxed(val, pm_csr + CSR_A11S_CLK_SEL);
++
++	val = readl_relaxed(pm_csr + CSR_A11S_CLK_CNTL_PLL);
++	val = (val & ~0xffU) | (src_div & 0xfU) | ((src_sel & 0xfU) << 4);
++	writel_relaxed(val, pm_csr + CSR_A11S_CLK_CNTL_PLL);
++
++	val = readl_relaxed(pm_csr + CSR_A11S_CLK_SEL);
++	writel_relaxed(val | BIT(0), pm_csr + CSR_A11S_CLK_SEL);
++}
++
++static int msm7k_enter_power_collapse(void)
++{
++	u32 *tramp = (u32 *)phys_to_virt(PHYS_OFFSET);
++	u32 saved_tramp[7];
++	u32 saved_clk_cntl, saved_vote = 0, type0;
++	u32 clk_pll, clk_sel, ahb_div, src_div, src_sel;
++	u32 apps, modem = 0, bootflag;
++	int elapsed, ret;
++
++	/* Save current ARM11 PLL source/dividers (nk.exe 0x2a330..0x2a398) */
++	clk_sel = readl_relaxed(pm_csr + CSR_A11S_CLK_SEL);
++	clk_pll = readl_relaxed(pm_csr + CSR_A11S_CLK_CNTL_PLL);
++	ahb_div = (clk_sel >> 1) & 0x3U;
++	if (clk_sel & BIT(0)) {
++		src_div = clk_pll & 0xfU;
++		src_sel = (clk_pll >> 4) & 0xfU;
++	} else {
++		src_div = (clk_pll >> 8) & 0xfU;
++		src_sel = (clk_pll >> 12) & 0xfU;
++	}
++	saved_clk_cntl = readl_relaxed(pm_csr + CSR_A11S_CLK_CNTL);
++
++	/* Prepare wake sources and sleep duration in SMEM */
++	if (smsm_int_info) {
++		writel_relaxed(wakeup_mask, smsm_int_info);
++		writel_relaxed(0, smsm_int_info + 4);
++	}
++	if (smsm_sleep_delay)
++		writel_relaxed(msm7k_sleep_delay_ticks(), smsm_sleep_delay);
++	if (smsm_limit_sleep)
++		writel_relaxed(limit_sleep, smsm_limit_sleep);
++
++	/*
++	 * Install 7-word physical resume trampoline at PA 0x10000000:
++	 * SPL checks SMEM 0x01ffc084 BIT(9) and jumps directly to 0x10000000
++	 * (bypassing SPL's own cache invalidation at 0x1044). After cold
++	 * power-collapse reset, ARM1136 L1 caches and TLB hold uninitialized
++	 * power-up state, and cpu_v6_do_resume does clean+inv without TLB
++	 * invalidation. Invalidate I+D caches and TLB first, clear CP15
++	 * c15, c2, 4 (Peripheral Port remap), DSB, and jump to cpu_resume_arm.
++	 */
++	memcpy(saved_tramp, tramp, sizeof(saved_tramp));
++	tramp[0] = 0xe3a00000;		/* mov r0, #0 */
++	tramp[1] = 0xee070f17;		/* mcr p15, 0, r0, c7, c7, 0 */
++	tramp[2] = 0xee080f17;		/* mcr p15, 0, r0, c8, c7, 0 */
++	tramp[3] = 0xee0f0f92;		/* mcr p15, 0, r0, c15, c2, 4 */
++	tramp[4] = 0xee070f9a;		/* mcr p15, 0, r0, c7, c10, 4 */
++	tramp[5] = 0xe51ff004;		/* ldr pc, [pc, #-4] */
++	tramp[6] = __pa_symbol(cpu_resume_arm);
++	flush_icache_range((unsigned long)tramp,
++			   (unsigned long)tramp + sizeof(saved_tramp));
++
++	bootflag = readl_relaxed(pm_smem + SMEM_SPL_BOOTFLAG_OFF);
++	writel_relaxed(bootflag | SPL_BOOTFLAG_PC_RESUME,
++		       pm_smem + SMEM_SPL_BOOTFLAG_OFF);
++
++	/*
++	 * Mask FIQ at CPU (CPSR.F=1) before routing INT_A9_M2A_6 to FIQ!
++	 * Otherwise ARM9's wakeup FIQ traps into Linux's unhandled FIQ vector.
++	 * With CPSR.F=1, FIQ still wakes ARM11 WFI without taking the FIQ
++	 * exception (matching WinCE nk.exe 0x20d24).
++	 */
++	local_fiq_disable();
++
++	/* Mask VIC IRQs; route only edge-triggered INT_A9_M2A_6 (IRQ 6) as FIQ */
++	writel_relaxed(~0U, pm_vic + VIC_INT_ENCLEAR0);
++	writel_relaxed(~0U, pm_vic + VIC_INT_ENCLEAR1);
++	type0 = readl_relaxed(pm_vic + VIC_INT_TYPE0);
++	writel_relaxed(type0 | VIC_IRQ_A9_M2A_6, pm_vic + VIC_INT_TYPE0);
++	writel_relaxed(VIC_IRQ_A9_M2A_5 | VIC_IRQ_A9_M2A_6,
++		       pm_vic + VIC_INT_CLEAR0);
++	writel_relaxed(VIC_IRQ_A9_M2A_6, pm_vic + VIC_INT_SELECT0);
++	writel_relaxed(VIC_IRQ_A9_M2A_6, pm_vic + VIC_INT_EN0);
++	writel_relaxed(BIT(1), pm_vic + VIC_INT_MASTEREN);
++
++	/* Request Apps Power Collapse via SMSM */
++	apps = readl_relaxed(smsm_apps_state);
++	apps = (apps & ~SMSM_RUN) | SMSM_SLEEP;
++	writel_relaxed(apps, smsm_apps_state);
++	msm7k_ring_smsm();
++
++	for (elapsed = 0; elapsed < SMSM_HANDSHAKE_TIMEOUT_US; elapsed += 10) {
++		modem = readl_relaxed(smsm_modem_state);
++		if (modem & SMSM_MODEM_SLEEP_ACK_MASK)
++			break;
++		udelay(10);
++	}
++
++	if (!(modem & SMSM_MODEM_SLEEP_ACK_MASK)) {
++		pr_warn("msm7200a-pm: modem did not ack sleep (modem=0x%08x)\n",
++			modem);
++		ret = 1;
++	} else {
++		/*
++		 * Notify HTC AMSS DEX mailbox of sleep entry (nk.exe 0x212fc),
++		 * drop Apps active sleep votes (SMEM 0x01ffc0b8 bits 7:4), and
++		 * clear M2A doorbells before WFI (nk.exe 0x2a5b4..0x2a5e0).
++		 */
++		u32 vote = readl_relaxed(pm_smem + SMEM_APPS_SLEEP_VOTE_OFF);
++
++		writeb_relaxed(HTC_DEX_CMD_ENTER_SLEEP,
++			       pm_smem + SMEM_DEX_COMMAND_OFF);
++		writel_relaxed(readl_relaxed(pm_smem + SMEM_DEX_SERIAL_OFF) + 1,
++			       pm_smem + SMEM_DEX_SERIAL_OFF);
++		saved_vote = vote & APPS_SLEEP_VOTE_MASK;
++		writel_relaxed(vote & ~APPS_SLEEP_VOTE_MASK,
++			       pm_smem + SMEM_APPS_SLEEP_VOTE_OFF);
++		udelay(1000);
++		writel_relaxed(VIC_IRQ_A9_M2A_5 | VIC_IRQ_A9_M2A_6,
++			       pm_vic + VIC_INT_CLEAR0);
++		wmb();
++		ret = cpu_suspend(0, msm7k_pc_finisher);
++		vote = readl_relaxed(pm_smem + SMEM_APPS_SLEEP_VOTE_OFF);
++		writel_relaxed(vote | saved_vote,
++			       pm_smem + SMEM_APPS_SLEEP_VOTE_OFF);
++	}
++
++	/*
++	 * Ensure PP remap is cleared, re-enable DGT immediately (udelay uses
++	 * DGT_COUNT_VAL via register_current_timer_delay, and DGT resets to 0
++	 * across Apps Power Collapse before syscore_resume runs!), restore
++	 * 528 MHz ARM11 PLL clock, disable WFI powerdown, and restore tramp.
++	 */
++	asm volatile("mcr p15, 0, %0, c15, c2, 4" : : "r"(0));
++	writel_relaxed(BIT(0), pm_csr + CSR_DGT_ENABLE);
++	if (ret == 0)
++		msm7k_restore_a11s_clk(ahb_div, src_div, src_sel);
++	msm7k_set_pc_clkgate(false, saved_clk_cntl);
++	writel_relaxed(bootflag & ~SPL_BOOTFLAG_PC_RESUME,
++		       pm_smem + SMEM_SPL_BOOTFLAG_OFF);
++	memcpy(tramp, saved_tramp, sizeof(saved_tramp));
++	flush_icache_range((unsigned long)tramp,
++			   (unsigned long)tramp + sizeof(saved_tramp));
++
++	if (ret == 0) {
++		/* True hardware power collapse occurred (nk.exe 0x2ab50 path) */
++		apps = readl_relaxed(smsm_apps_state);
++		apps = (apps & ~SMSM_SLEEP) | SMSM_PC_EXIT;
++		writel_relaxed(apps, smsm_apps_state);
++		msm7k_ring_smsm();
++
++		for (elapsed = 0; elapsed < 500000; elapsed++) {
++			if (!(readl_relaxed(smsm_modem_state) &
++			      SMSM_MODEM_SLEEPING))
++				break;
++			cpu_relax();
++		}
++
++		apps = readl_relaxed(smsm_apps_state);
++		apps = (apps & ~SMSM_PC_EXIT) | SMSM_RUN;
++		writel_relaxed(apps, smsm_apps_state);
++		msm7k_ring_smsm();
++	} else {
++		/* WFI returned without power collapse (nk.exe 0x2a950 path) */
++		apps = readl_relaxed(smsm_apps_state);
++		writel_relaxed(apps | SMSM_SLEEPEXIT, smsm_apps_state);
++		msm7k_ring_smsm();
++
++		for (elapsed = 0; elapsed < 500000; elapsed++) {
++			if (readl_relaxed(smsm_modem_state) & SMSM_SLEEPEXIT)
++				break;
++			cpu_relax();
++		}
++
++		apps = readl_relaxed(smsm_apps_state);
++		apps = (apps & ~(SMSM_SLEEP | SMSM_SLEEPEXIT)) | SMSM_RUN;
++		writel_relaxed(apps, smsm_apps_state);
++		msm7k_ring_smsm();
++	}
++
++	/* Ack DEM/SMSM IRQs, unroute FIQ, re-enable CPU FIQ; syscore restores VIC */
++	writel_relaxed(VIC_IRQ_A9_M2A_5 | VIC_IRQ_A9_M2A_6,
++		       pm_vic + VIC_INT_CLEAR0);
++	writel_relaxed(0, pm_vic + VIC_INT_SELECT0);
++	writel_relaxed(BIT(0), pm_vic + VIC_INT_MASTEREN);
++	local_fiq_enable();
++
++	pr_info("msm7200a-pm: resumed from %s (modem=0x%08x clk_cntl=0x%08x clk_sel=0x%08x)\n",
++		ret == 0 ? "power-collapse" : "sleep-wfi",
++		readl_relaxed(smsm_modem_state),
++		readl_relaxed(pm_csr + CSR_A11S_CLK_CNTL_PLL),
++		readl_relaxed(pm_csr + CSR_A11S_CLK_SEL));
++	return 0;
++}
++
++static int msm7k_suspend_enter(suspend_state_t state)
++{
++	switch (state) {
++	case PM_SUSPEND_STANDBY:
++		return msm7k_enter_standby();
++	case PM_SUSPEND_MEM:
++		return msm7k_enter_power_collapse();
++	default:
++		return -EINVAL;
++	}
++}
++
++static int msm7k_suspend_valid(suspend_state_t state)
++{
++	return state == PM_SUSPEND_STANDBY || state == PM_SUSPEND_MEM;
++}
++
++static const struct platform_suspend_ops msm7k_suspend_ops = {
++	.valid = msm7k_suspend_valid,
++	.enter = msm7k_suspend_enter,
++};
++
++static int __init msm7200a_pm_init(void)
++{
++	struct device_node *smem_np;
++	struct resource smem_res;
++	void __iomem *smsm_base;
++	u32 apps;
++
++	if (!of_machine_is_compatible("qcom,msm7200a"))
++		return 0;
++
++	smem_np = of_find_compatible_node(NULL, NULL, "qcom,msm7200a-smem");
++	if (smem_np && !of_address_to_resource(smem_np, 0, &smem_res)) {
++		pm_smem = of_iomap(smem_np, 0);
++		pm_smem_size = resource_size(&smem_res);
++	} else {
++		pm_smem = ioremap(MSM7K_SMEM_PA, MSM7K_SMEM_SIZE);
++		pm_smem_size = MSM7K_SMEM_SIZE;
++	}
++	of_node_put(smem_np);
++
++	pm_csr = ioremap(MSM7K_CSR_PA, 0x500);
++	pm_vic = ioremap(MSM7K_VIC_PA, 0x1000);
++	if (!pm_csr || !pm_vic || !pm_smem) {
++		pr_err("msm7200a-pm: failed to map CSR/VIC/SMEM\n");
++		return -ENOMEM;
++	}
++
++	smsm_base = msm7k_smem_item(SMEM_ITEM_SMSM_SHARED_STATE, NULL);
++	if (!smsm_base) {
++		pr_err("msm7200a-pm: SMEM SMSM_SHARED_STATE not found\n");
++		return -ENODEV;
++	}
++
++	smsm_apps_state = smsm_base + 0x04;
++	smsm_modem_state = smsm_base + 0x0c;
++	smsm_sleep_delay = msm7k_smem_item(SMEM_ITEM_SMSM_SLEEP_DELAY, NULL);
++	smsm_limit_sleep = msm7k_smem_item(SMEM_ITEM_SMSM_LIMIT_SLEEP, NULL);
++	smsm_int_info = msm7k_smem_item(SMEM_ITEM_SMSM_INT_INFO, NULL);
++
++	/* Keep A11S_PWRDOWN clear during normal idle WFI */
++	msm7k_set_standby_clkgate(false);
++
++	/* Announce APPS RUN state to modem SMSM if not already set */
++	apps = readl_relaxed(smsm_apps_state);
++	if (!(apps & SMSM_RUN)) {
++		writel_relaxed(apps | SMSM_RUN, smsm_apps_state);
++		msm7k_ring_smsm();
++	}
++
++	suspend_set_ops(&msm7k_suspend_ops);
++	pr_info("msm7200a-pm: ready (standby + mem power-collapse, apps=0x%08x modem=0x%08x)\n",
++		readl_relaxed(smsm_apps_state),
++		readl_relaxed(smsm_modem_state));
++	return 0;
++}
++late_initcall(msm7200a_pm_init);

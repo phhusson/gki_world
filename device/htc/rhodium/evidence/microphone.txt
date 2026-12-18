@@ -1,0 +1,99 @@
+# Live Microphone (ALSA QDSP5 AUDREC) Evidence — HTC Touch Pro2 (Rhodium / MSM7200A)
+
+## 1. Driver Registration & Device Nodes (Linux 6.18.65, armv6l)
+
+dmesg:
+  [    0.156986] msm7k-rpccall 1f00000.rpccall: SMD RPCCALL ready (toc=0x119b8 sz=0x28 irq=17)
+  [    0.159736] msm7k-adsp ac000000.adsp: QDSP5 ADSP RTOS ready (irq=18)
+  [    1.981590] msm7k-audrec 1ffc000.firmware:audio: ALSA capture registered (dma=0x26c50000)
+
+/dev/snd:
+  crw------- 1 0 0 116,  0 controlC0
+  crw------- 1 0 0 116, 24 pcmC0D0c
+  crw------- 1 0 0 116, 33 timer
+
+/proc/asound/cards:
+   0 [msm7kaudio     ]: msm7k-audrec - MSM7K Audio
+                        Qualcomm MSM7200A QDSP5 AUDREC Capture
+
+/proc/asound/pcm:
+  00-00: QDSP5 AUDREC : QDSP5 Capture : capture 1
+
+## 2. Protocol & Hardware Discovery (WinCE wavedev.dll / adsprtossvccore.dll)
+
+- SMD RPCCALL channel: SMEM PA 0x01f00000 TOC entry 16 (toc=0x119b8), CSR A2M_INT0
+  (0xc0100400), VIC IRQ 0 (INT_A9_M2A_0, edge-rising).
+- ONCRPC v2 over RPC Router v1:
+  - SND (0x30000002:0xaa2b1a44, proc=2 snd_set_device)
+  - AUDMGR (0x30000013:0, proc=1 enable / proc=2 disable, CB 0x31000013:0)
+  - ADSP_RTOS_ATOM (0x3000000a:0, proc=1) / ADSP_RTOS_MTOA (0x3000000b:0)
+- QDSP5 ADSP mailbox: MMIO 0xac000000..0xacd00000, VIC IRQ 23 (INT_ADSP_A9_A11,
+  edge-rising, matching WinCE adsprtossvccore.dll SYSINTR 39 = 16 + 23):
+  - AUDPREPROCTASK (module 31, task 17, queue 0x632): configured in bypass (0x8000)
+  - AUDRECTASK (module 30, task 16, cmd queue 0x636, ack queue 0x63a): 8-slot DMA ring,
+    stride 2056 bytes (u32 seq + u32 len=2048 + 1024x S16_LE PCM samples)
+- PM7540 electret MIC_BIAS (from wavedev.dll 0x10090474):
+  - Write {0x80, 0x01, 0xff, 0xff} (ON) or {0x80, 0x00, 0xff, 0xff} (OFF) to SMEM
+    PA 0x01ffb9c0 and issue HTC DEX cmd 0x1c with data=0x10.
+  - Hardware A/B proof:
+      MIC_BIAS OFF: min=1..8, max=26..31, avg_abs=13..18 (silent ADC floor)
+      MIC_BIAS ON:  min=-1056..-848, max=1000..1286, avg_abs=225..284 (live ambient)
+
+## 3. Live Multi-Rate & Reopen Verification (/dev/snd/pcmC0D0c)
+
+=== TEST 1: 8kHz Handset Mic ===
+HW_PARAMS rate=8000 ret=0
+PREPARE ret=0
+START ret=0
+PERIOD #0 frames=1024 min=-942 max=961 avg_abs=267
+PERIOD #1 frames=1024 min=-571 max=574 avg_abs=176
+PERIOD #2 frames=1024 min=-726 max=674 avg_abs=170
+PERIOD #3 frames=1024 min=-715 max=716 avg_abs=185
+PERIOD #4 frames=1024 min=-609 max=629 avg_abs=165
+PERIOD #5 frames=1024 min=-627 max=751 avg_abs=196
+PERIOD #6 frames=1024 min=-682 max=772 avg_abs=300
+PERIOD #7 frames=1024 min=-776 max=744 avg_abs=291
+
+=== TEST 3: 16kHz Handset Mic ===
+HW_PARAMS rate=16000 ret=0
+PREPARE ret=0
+START ret=0
+PERIOD #0 frames=1024 min=-328 max=239 avg_abs=105
+PERIOD #1 frames=1024 min=-525 max=426 avg_abs=161
+PERIOD #2 frames=1024 min=-610 max=489 avg_abs=226
+PERIOD #3 frames=1024 min=-554 max=572 avg_abs=188
+PERIOD #4 frames=1024 min=-570 max=528 avg_abs=225
+PERIOD #5 frames=1024 min=-563 max=506 avg_abs=218
+PERIOD #6 frames=1024 min=-959 max=624 avg_abs=191
+PERIOD #7 frames=1024 min=-555 max=542 avg_abs=166
+
+=== TEST 4: Clean Back-to-Back Reopen (8kHz) ===
+HW_PARAMS rate=8000 ret=0
+PREPARE ret=0
+START ret=0
+PERIOD #0 frames=1024 min=-683 max=579 avg_abs=187
+PERIOD #1 frames=1024 min=-550 max=523 avg_abs=163
+PERIOD #2 frames=1024 min=-1126 max=895 avg_abs=300
+PERIOD #3 frames=1024 min=-961 max=1077 avg_abs=359
+PERIOD #4 frames=1024 min=-878 max=878 avg_abs=247
+PERIOD #5 frames=1024 min=-799 max=894 avg_abs=217
+
+## 4. Live Acoustic Stimulus Test (4s 8kHz S16_LE Capture, Quiet vs Clicks/Voice)
+
+PERIOD #0  frames=1024 min=-5498  max=5048  avg_abs=556
+PERIOD #1  frames=1024 min=-527   max=384   avg_abs=85
+PERIOD #2  frames=1024 min=-105   max=132   avg_abs=27
+PERIOD #3  frames=1024 min=-76    max=91    avg_abs=21   (quiet floor)
+PERIOD #4  frames=1024 min=-63    max=92    avg_abs=22
+PERIOD #7  frames=1024 min=-2393  max=2379  avg_abs=226  (stimulus)
+PERIOD #12 frames=1024 min=-3549  max=4376  avg_abs=116  (stimulus)
+PERIOD #15 frames=1024 min=-10631 max=10783 avg_abs=909  (>100x peak, >40 dB SNR)
+PERIOD #20 frames=1024 min=-7743  max=7239  avg_abs=592  (stimulus)
+PERIOD #27 frames=1024 min=-63    max=92    avg_abs=24   (quiet floor)
+PERIOD #28 frames=1024 min=-55    max=86    avg_abs=23
+PERIOD #31 frames=1024 min=-68    max=99    avg_abs=26
+
+/proc/interrupts (live after multi-stream capture):
+  17:  186 msm7k-vic   0 Edge  1f00000.rpccall
+  19:   46 msm7k-vic  23 Edge  msm7k-adsp-a9a11
+  Err: 0

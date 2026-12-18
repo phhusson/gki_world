@@ -1,0 +1,24 @@
+--- a/cmd/gkiw.c
++++ b/cmd/gkiw.c
+@@ -18,8 +18,11 @@
+ #include <stdio.h>
+ #include <vsprintf.h>
+ #include <wdt.h>
++#include <asm/global_data.h>
+ #include <asm/ptrace.h>
+ 
++DECLARE_GLOBAL_DATA_PTR;
++
+ #define GKIW_WDT_DEFAULT_MS	CONFIG_GKIW_WDT_TIMEOUT_MS
+ #define GKIW_PSTORE_LINE	16
+ 
+@@ -88,6 +91,9 @@
+ 	struct gkiw_log_hdr *hdr;
+ 	char *data;
+ 
++	/* .bss overlaps .rela.dyn before relocation; do not touch statics early. */
++	if (!gd || !(gd->flags & GD_FLG_RELOC))
++		return;
+ 	if (gkiw_log_suspend)
+ 		return;
+ 	if (!gkiw_log_ready)

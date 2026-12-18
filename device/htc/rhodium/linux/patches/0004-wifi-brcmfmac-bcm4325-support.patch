@@ -1,0 +1,527 @@
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcdc.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcdc.c
+index 9ec0c60b6..698e3f09c 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcdc.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcdc.c
+@@ -13,6 +13,7 @@
+ 
+ #include <brcmu_utils.h>
+ #include <brcmu_wifi.h>
++#include <brcm_hw_ids.h>
+ 
+ #include "core.h"
+ #include "bus.h"
+@@ -45,6 +46,7 @@ struct brcmf_proto_bcdc_dcmd {
+  * Used on data packets to convey priority across USB.
+  */
+ #define	BCDC_HEADER_LEN		4
++#define BCDC_PROTO_VER_1	1	/* Legacy protocol version 1 (BCM4325) */
+ #define BCDC_PROTO_VER		2	/* Protocol version */
+ #define BCDC_FLAG_VER_MASK	0xf0	/* Protocol version mask */
+ #define BCDC_FLAG_VER_SHIFT	4	/* Protocol version shift */
+@@ -266,7 +268,10 @@ brcmf_proto_bcdc_hdrpush(struct brcmf_pub *drvr, int ifidx, u8 offset,
+ 
+ 	h = (struct brcmf_proto_bcdc_header *)(pktbuf->data);
+ 
+-	h->flags = (BCDC_PROTO_VER << BCDC_FLAG_VER_SHIFT);
++	if (drvr->bus_if->chip == BRCM_CC_4325_CHIP_ID)
++		h->flags = (BCDC_PROTO_VER_1 << BCDC_FLAG_VER_SHIFT);
++	else
++		h->flags = (BCDC_PROTO_VER << BCDC_FLAG_VER_SHIFT);
+ 	if (pktbuf->ip_summed == CHECKSUM_PARTIAL)
+ 		h->flags |= BCDC_FLAG_SUM_NEEDED;
+ 
+@@ -283,6 +288,7 @@ brcmf_proto_bcdc_hdrpull(struct brcmf_pub *drvr, bool do_fws,
+ {
+ 	struct brcmf_proto_bcdc_header *h;
+ 	struct brcmf_if *tmp_if;
++	u8 ver;
+ 
+ 	brcmf_dbg(BCDC, "Enter\n");
+ 
+@@ -295,14 +301,15 @@ brcmf_proto_bcdc_hdrpull(struct brcmf_pub *drvr, bool do_fws,
+ 
+ 	trace_brcmf_bcdchdr(pktbuf->data);
+ 	h = (struct brcmf_proto_bcdc_header *)(pktbuf->data);
++	ver = (h->flags & BCDC_FLAG_VER_MASK) >> BCDC_FLAG_VER_SHIFT;
+ 
+-	tmp_if = brcmf_get_ifp(drvr, BCDC_GET_IF_IDX(h));
++	tmp_if = brcmf_get_ifp(drvr, ver == BCDC_PROTO_VER_1 ?
++				     0 : BCDC_GET_IF_IDX(h));
+ 	if (!tmp_if) {
+ 		brcmf_dbg(INFO, "no matching ifp found\n");
+ 		return -EBADE;
+ 	}
+-	if (((h->flags & BCDC_FLAG_VER_MASK) >> BCDC_FLAG_VER_SHIFT) !=
+-	    BCDC_PROTO_VER) {
++	if (ver != BCDC_PROTO_VER && ver != BCDC_PROTO_VER_1) {
+ 		bphy_err(drvr, "%s: non-BCDC packet received, flags 0x%x\n",
+ 			 brcmf_ifname(tmp_if), h->flags);
+ 		return -EBADE;
+@@ -317,7 +324,10 @@ brcmf_proto_bcdc_hdrpull(struct brcmf_pub *drvr, bool do_fws,
+ 	pktbuf->priority = h->priority & BCDC_PRIORITY_MASK;
+ 
+ 	skb_pull(pktbuf, BCDC_HEADER_LEN);
+-	if (do_fws)
++	if (ver == BCDC_PROTO_VER_1)
++		/* BDC v1 has no flags2/data_offset extension */
++		;
++	else if (do_fws)
+ 		brcmf_fws_hdrpull(tmp_if, h->data_offset << 2, pktbuf);
+ 	else
+ 		skb_pull(pktbuf, h->data_offset << 2);
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c
+index 20b890f7a..0a3f8d53d 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c
+@@ -45,6 +45,7 @@
+ #define SDIO_FUNC2_BLOCKSIZE		512
+ #define SDIO_4373_FUNC2_BLOCKSIZE	256
+ #define SDIO_435X_FUNC2_BLOCKSIZE	256
++#define SDIO_4325_FUNC2_BLOCKSIZE	64
+ #define SDIO_4329_FUNC2_BLOCKSIZE	128
+ /* Maximum milliseconds to wait for F2 to come up */
+ #define SDIO_WAIT_F2RDY	3000
+@@ -920,6 +921,9 @@ int brcmf_sdiod_probe(struct brcmf_sdio_dev *sdiodev)
+ 	case SDIO_DEVICE_ID_BROADCOM_4356:
+ 		f2_blksz = SDIO_435X_FUNC2_BLOCKSIZE;
+ 		break;
++	case SDIO_DEVICE_ID_BROADCOM_4325:
++		f2_blksz = SDIO_4325_FUNC2_BLOCKSIZE;
++		break;
+ 	case SDIO_DEVICE_ID_BROADCOM_4329:
+ 		f2_blksz = SDIO_4329_FUNC2_BLOCKSIZE;
+ 		break;
+@@ -980,6 +984,7 @@ int brcmf_sdiod_probe(struct brcmf_sdio_dev *sdiodev)
+ static const struct sdio_device_id brcmf_sdmmc_ids[] = {
+ 	BRCMF_SDIO_DEVICE(SDIO_DEVICE_ID_BROADCOM_43143, WCC),
+ 	BRCMF_SDIO_DEVICE(SDIO_DEVICE_ID_BROADCOM_43241, WCC),
++	BRCMF_SDIO_DEVICE(SDIO_DEVICE_ID_BROADCOM_4325, WCC),
+ 	BRCMF_SDIO_DEVICE(SDIO_DEVICE_ID_BROADCOM_4329, WCC),
+ 	BRCMF_SDIO_DEVICE(SDIO_DEVICE_ID_BROADCOM_4330, WCC),
+ 	BRCMF_SDIO_DEVICE(SDIO_DEVICE_ID_BROADCOM_4334, WCC),
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+index 1ca879ffb..e2053827d 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -1488,6 +1488,29 @@ brcmf_run_escan(struct brcmf_cfg80211_info *cfg, struct brcmf_if *ifp,
+ 	params->sync_id = cpu_to_le16(0x1234);
+ 
+ 	err = brcmf_fil_iovar_data_set(ifp, "escan", params, params_size);
++	if (err == -EBADE) {
++		/* Legacy firmware (e.g. BCM4325 4.216) uses WLC_SCAN + SCAN_COMPLETE. */
++		struct brcmf_scan_params_le legacy = {};
++
++		eth_broadcast_addr(legacy.bssid);
++		legacy.bss_type = DOT11_BSSTYPE_ANY;
++		legacy.scan_type = 0;
++		legacy.nprobes = cpu_to_le32(-1);
++		legacy.active_time = cpu_to_le32(-1);
++		legacy.passive_time = cpu_to_le32(-1);
++		legacy.home_time = cpu_to_le32(-1);
++		legacy.channel_num = 0;
++		if (request && request->n_ssids == 1 &&
++		    request->ssids[0].ssid_len > 0 &&
++		    request->ssids[0].ssid_len <= IEEE80211_MAX_SSID_LEN) {
++			legacy.ssid_le.SSID_len =
++				cpu_to_le32(request->ssids[0].ssid_len);
++			memcpy(legacy.ssid_le.SSID, request->ssids[0].ssid,
++			       request->ssids[0].ssid_len);
++		}
++		err = brcmf_fil_cmd_data_set(ifp, BRCMF_C_SCAN, &legacy,
++					     BRCMF_SCAN_PARAMS_FIXED_SIZE);
++	}
+ 	if (err) {
+ 		if (err == -EBUSY)
+ 			brcmf_dbg(INFO, "system busy : escan canceled\n");
+@@ -3424,7 +3447,8 @@ static s32 brcmf_inform_bss(struct brcmf_cfg80211_info *cfg)
+ 
+ 	bss_list = (struct brcmf_scan_results *)cfg->escan_info.escan_buf;
+ 	if (bss_list->count != 0 &&
+-	    bss_list->version != BRCMF_BSS_INFO_VERSION) {
++	    bss_list->version != BRCMF_BSS_INFO_VERSION &&
++	    bss_list->version != 108) {
+ 		bphy_err(drvr, "Version %d != WL_BSS_INFO_VERSION\n",
+ 			 bss_list->version);
+ 		return -EOPNOTSUPP;
+@@ -3735,10 +3759,36 @@ brcmf_cfg80211_escan_handler(struct brcmf_if *ifp,
+ 	return 0;
+ }
+ 
++static s32
++brcmf_cfg80211_scan_complete_handler(struct brcmf_if *ifp,
++				     const struct brcmf_event_msg *e,
++				     void *data)
++{
++	struct brcmf_cfg80211_info *cfg = ifp->drvr->config;
++	struct brcmf_scan_results *results;
++	s32 err;
++
++	if (!test_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status))
++		return 0;
++
++	cfg->escan_info.escan_state = WL_ESCAN_STATE_IDLE;
++	results = (struct brcmf_scan_results *)cfg->escan_info.escan_buf;
++	memset(results, 0, BRCMF_DCMD_MAXLEN);
++	results->buflen = BRCMF_DCMD_MAXLEN;
++	err = brcmf_fil_cmd_data_get(ifp, BRCMF_C_SCAN_RESULTS,
++				     results, BRCMF_DCMD_MAXLEN);
++	if (!err)
++		brcmf_inform_bss(cfg);
++	brcmf_notify_escan_complete(cfg, ifp, false, false);
++	return 0;
++}
++
+ static void brcmf_init_escan(struct brcmf_cfg80211_info *cfg)
+ {
+ 	brcmf_fweh_register(cfg->pub, BRCMF_E_ESCAN_RESULT,
+ 			    brcmf_cfg80211_escan_handler);
++	brcmf_fweh_register(cfg->pub, BRCMF_E_SCAN_COMPLETE,
++			    brcmf_cfg80211_scan_complete_handler);
+ 	cfg->escan_info.escan_state = WL_ESCAN_STATE_IDLE;
+ 	/* Init scan_timeout timer */
+ 	timer_setup(&cfg->escan_timeout, brcmf_escan_timeout, 0);
+@@ -7021,6 +7071,43 @@ static int brcmf_construct_chaninfo(struct brcmf_cfg80211_info *cfg,
+ 
+ 	err = brcmf_fil_iovar_data_get(ifp, "chanspecs", pbuf,
+ 				       BRCMF_DCMD_MEDLEN);
++	if (err == -EBADE) {
++		/* Legacy 802.11b/g firmware (e.g. BCM4325) lacks chanspecs iovar. */
++		band = wiphy->bands[NL80211_BAND_5GHZ];
++		if (band)
++			for (i = 0; i < band->n_channels; i++)
++				band->channels[i].flags = IEEE80211_CHAN_DISABLED;
++
++		list->count = cpu_to_le32(64);
++		err = brcmf_fil_cmd_data_get(ifp, BRCMF_C_GET_VALID_CHANNELS,
++					     pbuf, sizeof(*list) + 64 * sizeof(__le32));
++		band = wiphy->bands[NL80211_BAND_2GHZ];
++		if (!err && band) {
++			for (i = 0; i < band->n_channels; i++)
++				band->channels[i].flags = IEEE80211_CHAN_DISABLED;
++			total = le32_to_cpu(list->count);
++			if (total > 64)
++				total = 64;
++			for (i = 0; i < total; i++) {
++				u32 chnum = le32_to_cpu(list->element[i]);
++
++				for (j = 0; j < band->n_channels; j++) {
++					if (band->channels[j].hw_value == chnum) {
++						band->channels[j].flags = 0;
++						break;
++					}
++				}
++			}
++		} else if (band) {
++			/* Default to 2.4 GHz 802.11b/g channels 1..13. */
++			for (i = 0; i < band->n_channels; i++)
++				band->channels[i].flags =
++					(band->channels[i].hw_value <= 13) ?
++					0 : IEEE80211_CHAN_DISABLED;
++		}
++		err = 0;
++		goto fail_pbuf;
++	}
+ 	if (err) {
+ 		bphy_err(drvr, "get chanspecs error (%d)\n", err);
+ 		goto fail_pbuf;
+@@ -7331,7 +7418,7 @@ static int brcmf_setup_wiphybands(struct brcmf_cfg80211_info *cfg)
+ 	struct brcmf_pub *drvr = cfg->pub;
+ 	struct brcmf_if *ifp = brcmf_get_ifp(drvr, 0);
+ 	struct wiphy *wiphy = cfg_to_wiphy(cfg);
+-	u32 nmode;
++	u32 nmode = 0;
+ 	u32 vhtmode = 0;
+ 	u32 bw_cap[2] = { WLC_BW_20MHZ_BIT, WLC_BW_20MHZ_BIT };
+ 	u32 rxchain;
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c
+index dcd8a296d..0b49073ff 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c
+@@ -535,6 +535,7 @@ static int brcmf_chip_cores_check(struct brcmf_chip_priv *ci)
+ 			  core->wrapbase);
+ 
+ 		switch (core->pub.id) {
++		case BCMA_CORE_ARM_7TDMI:
+ 		case BCMA_CORE_ARM_CM3:
+ 			cpu_found = true;
+ 			need_socram = true;
+@@ -997,7 +998,8 @@ static int brcmf_chip_recognition(struct brcmf_chip_priv *ci)
+ 		  socitype == SOCI_SB ? "SB" : "AXI", ci->pub.name);
+ 
+ 	if (socitype == SOCI_SB) {
+-		if (ci->pub.chip != BRCM_CC_4329_CHIP_ID) {
++		if (ci->pub.chip != BRCM_CC_4329_CHIP_ID &&
++		    ci->pub.chip != BRCM_CC_4325_CHIP_ID) {
+ 			brcmf_err("SB chip is not supported\n");
+ 			return -ENODEV;
+ 		}
+@@ -1005,36 +1007,58 @@ static int brcmf_chip_recognition(struct brcmf_chip_priv *ci)
+ 		ci->coredisable = brcmf_chip_sb_coredisable;
+ 		ci->resetcore = brcmf_chip_sb_resetcore;
+ 
+-		core = brcmf_chip_add_core(ci, BCMA_CORE_CHIPCOMMON,
+-					   SI_ENUM_BASE_DEFAULT, 0);
+-		if (IS_ERR(core))
+-			return PTR_ERR(core);
+-
+-		brcmf_chip_sb_corerev(ci, core);
+-		core = brcmf_chip_add_core(ci, BCMA_CORE_SDIO_DEV,
+-					   BCM4329_CORE_BUS_BASE, 0);
+-		if (IS_ERR(core))
+-			return PTR_ERR(core);
+-
+-		brcmf_chip_sb_corerev(ci, core);
+-		core = brcmf_chip_add_core(ci, BCMA_CORE_INTERNAL_MEM,
+-					   BCM4329_CORE_SOCRAM_BASE, 0);
+-		if (IS_ERR(core))
+-			return PTR_ERR(core);
+-
+-		brcmf_chip_sb_corerev(ci, core);
+-		core = brcmf_chip_add_core(ci, BCMA_CORE_ARM_CM3,
+-					   BCM4329_CORE_ARM_BASE, 0);
+-		if (IS_ERR(core))
+-			return PTR_ERR(core);
+-
+-		brcmf_chip_sb_corerev(ci, core);
+-
+-		core = brcmf_chip_add_core(ci, BCMA_CORE_80211, 0x18001000, 0);
+-		if (IS_ERR(core))
+-			return PTR_ERR(core);
+-
+-		brcmf_chip_sb_corerev(ci, core);
++		if (ci->pub.chip == BRCM_CC_4325_CHIP_ID) {
++			u32 ncores = (regdata >> 24) & 0xf;
++			u32 idx;
++
++			if (!ncores)
++				ncores = 8;
++			for (idx = 0; idx < ncores; idx++) {
++				u32 base = SI_ENUM_BASE_DEFAULT + idx * 0x1000;
++				u32 sbidh = ci->ops->read32(ci->ctx,
++							    CORE_SB(base, sbidhigh));
++				u16 coreid;
++
++				if (!sbidh || sbidh == READ_FAILED)
++					continue;
++				coreid = (sbidh & SSB_IDHIGH_CC) >> SSB_IDHIGH_CC_SHIFT;
++				core = brcmf_chip_add_core(ci, coreid, base, 0);
++				if (IS_ERR(core))
++					return PTR_ERR(core);
++				brcmf_chip_sb_corerev(ci, core);
++			}
++		} else {
++			core = brcmf_chip_add_core(ci, BCMA_CORE_CHIPCOMMON,
++						   SI_ENUM_BASE_DEFAULT, 0);
++			if (IS_ERR(core))
++				return PTR_ERR(core);
++
++			brcmf_chip_sb_corerev(ci, core);
++			core = brcmf_chip_add_core(ci, BCMA_CORE_SDIO_DEV,
++						   BCM4329_CORE_BUS_BASE, 0);
++			if (IS_ERR(core))
++				return PTR_ERR(core);
++
++			brcmf_chip_sb_corerev(ci, core);
++			core = brcmf_chip_add_core(ci, BCMA_CORE_INTERNAL_MEM,
++						   BCM4329_CORE_SOCRAM_BASE, 0);
++			if (IS_ERR(core))
++				return PTR_ERR(core);
++
++			brcmf_chip_sb_corerev(ci, core);
++			core = brcmf_chip_add_core(ci, BCMA_CORE_ARM_CM3,
++						   BCM4329_CORE_ARM_BASE, 0);
++			if (IS_ERR(core))
++				return PTR_ERR(core);
++
++			brcmf_chip_sb_corerev(ci, core);
++
++			core = brcmf_chip_add_core(ci, BCMA_CORE_80211, 0x18001000, 0);
++			if (IS_ERR(core))
++				return PTR_ERR(core);
++
++			brcmf_chip_sb_corerev(ci, core);
++		}
+ 	} else if (socitype == SOCI_AI) {
+ 		ci->iscoreup = brcmf_chip_ai_iscoreup;
+ 		ci->coredisable = brcmf_chip_ai_coredisable;
+@@ -1077,6 +1101,7 @@ static void brcmf_chip_disable_arm(struct brcmf_chip_priv *chip, u16 id)
+ 		return;
+ 
+ 	switch (id) {
++	case BCMA_CORE_ARM_7TDMI:
+ 	case BCMA_CORE_ARM_CM3:
+ 		brcmf_chip_coredisable(core, 0, 0);
+ 		break;
+@@ -1278,12 +1303,12 @@ void brcmf_chip_resetcore(struct brcmf_core *pub, u32 prereset, u32 reset,
+ }
+ 
+ static void
+-brcmf_chip_cm3_set_passive(struct brcmf_chip_priv *chip)
++brcmf_chip_cm3_set_passive(struct brcmf_chip_priv *chip, u16 arm_id)
+ {
+ 	struct brcmf_core *core;
+ 	struct brcmf_core_priv *sr;
+ 
+-	brcmf_chip_disable_arm(chip, BCMA_CORE_ARM_CM3);
++	brcmf_chip_disable_arm(chip, arm_id);
+ 	core = brcmf_chip_get_core(&chip->pub, BCMA_CORE_80211);
+ 	brcmf_chip_resetcore(core, D11_BCMA_IOCTL_PHYRESET |
+ 				   D11_BCMA_IOCTL_PHYCLOCKEN,
+@@ -1301,7 +1326,7 @@ brcmf_chip_cm3_set_passive(struct brcmf_chip_priv *chip)
+ 	}
+ }
+ 
+-static bool brcmf_chip_cm3_set_active(struct brcmf_chip_priv *chip)
++static bool brcmf_chip_cm3_set_active(struct brcmf_chip_priv *chip, u16 arm_id)
+ {
+ 	struct brcmf_core *core;
+ 
+@@ -1313,7 +1338,7 @@ static bool brcmf_chip_cm3_set_active(struct brcmf_chip_priv *chip)
+ 
+ 	chip->ops->activate(chip->ctx, &chip->pub, 0);
+ 
+-	core = brcmf_chip_get_core(&chip->pub, BCMA_CORE_ARM_CM3);
++	core = brcmf_chip_get_core(&chip->pub, arm_id);
+ 	brcmf_chip_resetcore(core, 0, 0, 0);
+ 
+ 	return true;
+@@ -1396,7 +1421,12 @@ void brcmf_chip_set_passive(struct brcmf_chip *pub)
+ 	}
+ 	arm = brcmf_chip_get_core(pub, BCMA_CORE_ARM_CM3);
+ 	if (arm) {
+-		brcmf_chip_cm3_set_passive(chip);
++		brcmf_chip_cm3_set_passive(chip, BCMA_CORE_ARM_CM3);
++		return;
++	}
++	arm = brcmf_chip_get_core(pub, BCMA_CORE_ARM_7TDMI);
++	if (arm) {
++		brcmf_chip_cm3_set_passive(chip, BCMA_CORE_ARM_7TDMI);
+ 		return;
+ 	}
+ }
+@@ -1417,7 +1447,10 @@ bool brcmf_chip_set_active(struct brcmf_chip *pub, u32 rstvec)
+ 		return brcmf_chip_ca7_set_active(chip, rstvec);
+ 	arm = brcmf_chip_get_core(pub, BCMA_CORE_ARM_CM3);
+ 	if (arm)
+-		return brcmf_chip_cm3_set_active(chip);
++		return brcmf_chip_cm3_set_active(chip, BCMA_CORE_ARM_CM3);
++	arm = brcmf_chip_get_core(pub, BCMA_CORE_ARM_7TDMI);
++	if (arm)
++		return brcmf_chip_cm3_set_active(chip, BCMA_CORE_ARM_7TDMI);
+ 
+ 	return false;
+ }
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
+index 488364ef8..dda6add5a 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
+@@ -358,6 +358,7 @@ void brcmf_feat_attach(struct brcmf_pub *drvr)
+ 	case BRCM_CC_43236_CHIP_ID:
+ 		drvr->chip_quirks |= BIT(BRCMF_FEAT_QUIRK_AUTO_AUTH);
+ 		break;
++	case BRCM_CC_4325_CHIP_ID:
+ 	case BRCM_CC_4329_CHIP_ID:
+ 		drvr->chip_quirks |= BIT(BRCMF_FEAT_QUIRK_NEED_MPC);
+ 		break;
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.c
+index 1d25dc9eb..8832b148d 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.c
+@@ -486,11 +486,16 @@ void brcmf_fweh_process_event(struct brcmf_pub *drvr,
+ 	struct brcmf_fweh_queue_item *event;
+ 	void *data;
+ 	u32 datalen;
++	u16 ev_ver;
++	size_t hdr_len = sizeof(*event_packet);
+ 
+ 	/* get event info */
++	ev_ver = get_unaligned_be16(&event_packet->msg.version);
+ 	fwevt_idx = get_unaligned_be32(&event_packet->msg.event_type);
+ 	datalen = get_unaligned_be32(&event_packet->msg.datalen);
+-	data = &event_packet[1];
++	if (ev_ver == 1 && datalen + hdr_len > packet_len)
++		hdr_len -= 2; /* v1 omits ifidx/bsscfgidx */
++	data = (u8 *)event_packet + hdr_len;
+ 
+ 	if (fwevt_idx >= fweh->num_event_codes)
+ 		return;
+@@ -499,7 +504,7 @@ void brcmf_fweh_process_event(struct brcmf_pub *drvr,
+ 		return;
+ 
+ 	if (datalen > BRCMF_DCMD_MAXLEN ||
+-	    datalen + sizeof(*event_packet) > packet_len)
++	    datalen + hdr_len > packet_len)
+ 		return;
+ 
+ 	event = kzalloc(struct_size(event, data, datalen), gfp);
+@@ -508,10 +513,15 @@ void brcmf_fweh_process_event(struct brcmf_pub *drvr,
+ 
+ 	event->code = fwevt_idx;
+ 	event->datalen = datalen;
+-	event->ifidx = event_packet->msg.ifidx;
+ 
+ 	/* use memcpy to get aligned event message */
+-	memcpy(&event->emsg, &event_packet->msg, sizeof(event->emsg));
++	memcpy(&event->emsg, &event_packet->msg,
++	       hdr_len - offsetof(struct brcmf_event, msg));
++	if (ev_ver == 1) {
++		event->emsg.ifidx = 0;
++		event->emsg.bsscfgidx = 0;
++	}
++	event->ifidx = event->emsg.ifidx;
+ 	memcpy(event->data, data, datalen);
+ 	memcpy(event->ifaddr, event_packet->eth.h_dest, ETH_ALEN);
+ 
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/sdio.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/sdio.c
+index 5beceea8f..f3dcb7788 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/sdio.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/sdio.c
+@@ -605,6 +605,7 @@ BRCMF_FW_DEF(43143, "brcmfmac43143-sdio");
+ BRCMF_FW_DEF(43241B0, "brcmfmac43241b0-sdio");
+ BRCMF_FW_DEF(43241B4, "brcmfmac43241b4-sdio");
+ BRCMF_FW_DEF(43241B5, "brcmfmac43241b5-sdio");
++BRCMF_FW_DEF(4325, "brcmfmac4325-sdio");
+ BRCMF_FW_DEF(4329, "brcmfmac4329-sdio");
+ BRCMF_FW_DEF(4330, "brcmfmac4330-sdio");
+ BRCMF_FW_DEF(4334, "brcmfmac4334-sdio");
+@@ -637,6 +638,7 @@ static const struct brcmf_firmware_mapping brcmf_sdio_fwnames[] = {
+ 	BRCMF_FW_ENTRY(BRCM_CC_43241_CHIP_ID, 0x0000001F, 43241B0),
+ 	BRCMF_FW_ENTRY(BRCM_CC_43241_CHIP_ID, 0x00000020, 43241B4),
+ 	BRCMF_FW_ENTRY(BRCM_CC_43241_CHIP_ID, 0xFFFFFFC0, 43241B5),
++	BRCMF_FW_ENTRY(BRCM_CC_4325_CHIP_ID, 0xFFFFFFFF, 4325),
+ 	BRCMF_FW_ENTRY(BRCM_CC_4329_CHIP_ID, 0xFFFFFFFF, 4329),
+ 	BRCMF_FW_ENTRY(BRCM_CC_4330_CHIP_ID, 0xFFFFFFFF, 4330),
+ 	BRCMF_FW_ENTRY(BRCM_CC_4334_CHIP_ID, 0xFFFFFFFF, 4334),
+@@ -3994,6 +3996,8 @@ brcmf_sdio_probe_attach(struct brcmf_sdio *bus)
+ 
+ 	/* Pick up the SDIO core info struct from chip.c */
+ 	bus->sdio_core   = brcmf_chip_get_core(bus->ci, BCMA_CORE_SDIO_DEV);
++	if (!bus->sdio_core)
++		bus->sdio_core = brcmf_chip_get_core(bus->ci, BCMA_CORE_PCMCIA);
+ 	if (!bus->sdio_core)
+ 		goto fail;
+ 
+diff --git a/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h b/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h
+index df3b67ba4..7de0324c4 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h
++++ b/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h
+@@ -22,6 +22,7 @@
+ #define BRCM_CC_43238_CHIP_ID		43238
+ #define BRCM_CC_43241_CHIP_ID		0x4324
+ #define BRCM_CC_43242_CHIP_ID		43242
++#define BRCM_CC_4325_CHIP_ID		0x4325
+ #define BRCM_CC_4329_CHIP_ID		0x4329
+ #define BRCM_CC_4330_CHIP_ID		0x4330
+ #define BRCM_CC_4334_CHIP_ID		0x4334
+diff --git a/include/linux/mmc/sdio_ids.h b/include/linux/mmc/sdio_ids.h
+index dce89c110..810ed96f5 100644
+--- a/include/linux/mmc/sdio_ids.h
++++ b/include/linux/mmc/sdio_ids.h
+@@ -56,6 +56,7 @@
+ #define SDIO_VENDOR_ID_BROADCOM			0x02d0
+ #define SDIO_DEVICE_ID_BROADCOM_NINTENDO_WII	0x044b
+ #define SDIO_DEVICE_ID_BROADCOM_43241		0x4324
++#define SDIO_DEVICE_ID_BROADCOM_4325		0x4325
+ #define SDIO_DEVICE_ID_BROADCOM_4329		0x4329
+ #define SDIO_DEVICE_ID_BROADCOM_4330		0x4330
+ #define SDIO_DEVICE_ID_BROADCOM_4334		0x4334

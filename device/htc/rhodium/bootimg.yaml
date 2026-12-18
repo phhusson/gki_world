@@ -1,0 +1,31 @@
+# Boot image contract for HTC Touch Pro2 (Rhodium, MSM7200A).
+#
+# Windows Mobile has no Android boot partition; HaRET chainloads the U-Boot
+# 2ndstage directly to 0x10008000, and U-Boot accepts Android v0 boot images
+# via `fastboot boot` into EBI1 Bank 1 (0x20000000).
+
+format: android-boot-v0
+pagesize: 2048
+cmdline: >-
+  ignore_loglevel loglevel=8 panic=10 oops=panic
+compression: none
+avb: none
+
+template:
+  dump: null
+  sha256: null
+
+qcom:
+  base: 0x10000000
+  kernel_offset: 0x00008000
+  ramdisk_offset: 0x02000000
+  second_offset: 0x01e00000
+  tags_offset: 0x01e00000
+
+secondstage:
+  note: >-
+    Chainloaded from Windows Mobile 6.5 (CE 5.2) via headless HaRET
+    (`prun /haret.exe /default.txt`). EBI1 CS0 has 108 MiB usable
+    (0x10000000..0x16c00000; 0x17000000+ is MPU-protected); EBI1 CS1 has
+    128 MiB usable (0x20000000..0x28000000, with ramoops at 0x27e00000 and
+    gkiw_log at 0x27f00000).

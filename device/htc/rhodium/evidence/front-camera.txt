@@ -1,0 +1,62 @@
+# Live Front Camera (QDSP5 VFE + RJ6ABA100) Evidence — HTC Touch Pro2 (Rhodium)
+# Kernel: Linux 6.18.65-dirty armv6l
+# Device: HTC Touch Pro2 (Rhodium, Qualcomm MSM7200A), serial rhodium-4117b362
+
+## Hardware & Protocol Summary (verified from WinCE CIF.dll + adsprtossvccore.dll)
+- Sensor: Sharp RJ6ABA100 VGA YUV422 front camera on i2c-gpio-0 (0x70), Bank 1 ID = 0x5030
+- Supplies: vreg_wlan (BIT 15, always-on shared I2C0/IO rail), vreg_gp1 (BIT 8), vreg_gp5 (BIT 22), vreg_gp3 (BIT 5)
+- Control GPIOs: GPIO 15 (24 MHz CAM_MCLK, ALT1 0x1c4), GPIO 30 (rear PWDN=1), GPIO 109 (front RST), GPIO 0..14 (CAMIF ALT1 inputs, OE=0 cfg=0x004)
+- VFE clocks & routing: CLKREGIM VFE_CLK (0x28), VFE_MDC_CLK (0x33), VFE_AXI_CLK (0x29), SEL_CAMCLK (proc 39, 24 MHz), SEL_VFE_SRC (proc 38, 0->1); CAM_PAD_REG (0xaa500000) CAM_SEL=1 + CAM_PCLK_SRC_SEL=2 (0x00040002) + SW reset BIT(20); APPS_RESET (0xa8600210) BIT(0)
+- QDSP5 modules & queues: QCAMERATASK (mod 45), VFETASK (mod 39, task 7), QDSP_Q_VFE_CMD=0x60e, QDSP_Q_VFE_TABLE=0x612, QDSP_Q_VFE_SCALE=0x616
+- Driver: drivers/media/platform/qcom/msm7k-vfe.c (/dev/video0, V4L2 + VB2 MMAP/read(), 640x480 NV21 & NV12)
+
+## Boot & Registration Log
+[    0.055123] videodev: Linux video capture interface: v2.00
+[    0.158895] msm7k-rpccall 1f00000.rpccall: SMD RPCCALL ready (toc=0x119b8 sz=0x28 irq=17)
+[    0.161630] msm7k-adsp ac000000.adsp: QDSP5 ADSP RTOS ready (irq=18)
+[    2.274180] msm7k-vfe aa500000.camera: registered /dev/video0 (RJ6ABA100 VGA front camera, 640x480 NV21/NV12)
+
+## Live V4L2 Capture Test (/v4l2_cap + dd read() + Post-Capture Health)
+=== Pass 1: 640x480 NV21 (10 frames) ===
+QUERYCAP: driver=msm7k-vfe card=MSM7200A QDSP5 VFE Camera bus=platform:msm7k-vfe caps=0x05200001
+  FMT[0]: NV21 (Y/VU 4:2:0)
+  FMT[1]: NV12 (Y/UV 4:2:0)
+S_FMT: 640x480 NV21 stride=640 sizeimage=460800
+REQBUFS: granted=4
+frame[0]: seq=0 idx=0 bytes=460800 dt=1.341s Y(min=0 max=253 mean=98) UV(min=31 max=141 mean=111) diff>8=0
+frame[1]: seq=1 idx=1 bytes=460800 dt=1.383s Y(min=0 max=254 mean=102) UV(min=9 max=141 mean=109) diff>8=65801
+frame[2]: seq=2 idx=2 bytes=460800 dt=1.425s Y(min=0 max=254 mean=102) UV(min=17 max=141 mean=113) diff>8=43286
+frame[3]: seq=3 idx=3 bytes=460800 dt=1.477s Y(min=0 max=254 mean=107) UV(min=16 max=143 mean=111) diff>8=101533
+frame[4]: seq=4 idx=0 bytes=460800 dt=1.525s Y(min=0 max=254 mean=108) UV(min=31 max=142 mean=116) diff>8=38910
+frame[5]: seq=5 idx=1 bytes=460800 dt=1.575s Y(min=0 max=254 mean=109) UV(min=25 max=141 mean=113) diff>8=42395
+frame[6]: seq=6 idx=2 bytes=460800 dt=1.625s Y(min=0 max=254 mean=109) UV(min=34 max=142 mean=118) diff>8=37389
+frame[7]: seq=7 idx=3 bytes=460800 dt=1.674s Y(min=0 max=254 mean=111) UV(min=32 max=142 mean=114) diff>8=42602
+frame[8]: seq=8 idx=0 bytes=460800 dt=1.727s Y(min=0 max=254 mean=111) UV(min=41 max=142 mean=119) diff>8=36686
+frame[9]: seq=9 idx=1 bytes=460800 dt=1.783s Y(min=0 max=254 mean=114) UV(min=34 max=140 mean=117) diff>8=52663
+saved 460800 bytes to /cam_nv21.raw
+throughput: 9 frames in 0.441s (20.39 fps)
+
+=== Pass 2: reopen 640x480 NV12 (5 frames) ===
+QUERYCAP: driver=msm7k-vfe card=MSM7200A QDSP5 VFE Camera bus=platform:msm7k-vfe caps=0x05200001
+  FMT[0]: NV21 (Y/VU 4:2:0)
+  FMT[1]: NV12 (Y/UV 4:2:0)
+S_FMT: 640x480 NV12 stride=640 sizeimage=460800
+REQBUFS: granted=4
+frame[0]: seq=0 idx=0 bytes=460800 dt=1.346s Y(min=0 max=253 mean=99) UV(min=13 max=141 mean=111) diff>8=0
+frame[1]: seq=1 idx=1 bytes=460800 dt=1.400s Y(min=0 max=254 mean=103) UV(min=8 max=142 mean=108) diff>8=64091
+frame[2]: seq=2 idx=2 bytes=460800 dt=1.485s Y(min=0 max=254 mean=103) UV(min=13 max=140 mean=112) diff>8=40358
+frame[3]: seq=3 idx=3 bytes=460800 dt=1.543s Y(min=0 max=254 mean=108) UV(min=32 max=141 mean=110) diff>8=96233
+frame[4]: seq=4 idx=0 bytes=460800 dt=1.647s Y(min=0 max=254 mean=108) UV(min=31 max=142 mean=115) diff>8=35620
+saved 460800 bytes to /cam_nv12.raw
+throughput: 4 frames in 0.302s (13.26 fps)
+=== ALL PASSES SUCCEEDED ===
+
+=== Pass 3: V4L2 read() single frame ===
+$ dd if=/dev/video0 of=/cam_read.raw bs=460800 count=1
+1+0 records in
+1+0 records out
+
+=== Post-Capture Peripheral Health (I2C0 BMA150, microSD, Wi-Fi) ===
+BMA150 in_accel_{x,y,z}_raw: 11, -14, -260
+/dev/video0 (81,0), /dev/mmcblk1 (58.2 GiB SDXC), /sys/class/net/wlan0: all healthy
+Visual inspection of decoded NV21 and NV12 PNGs confirmed clear 640x480 room/ceiling lamp image with accurate color and zero VFE/ADSP errors.

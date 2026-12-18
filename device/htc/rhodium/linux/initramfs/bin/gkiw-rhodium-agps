@@ -1,0 +1,110 @@
+#!/bin/busybox sh
+# Rhodium NTP + PDAPI UTC time injection + Qualcomm gpsOneXTRA AGPS helper.
+#
+# Waits for wlan0 IPv4 connectivity, steps CLOCK_REALTIME via SNTP (gkiw-ntp),
+# syncs the hardware DEX RTC (hwclock -w), injects UTC time into the MSM7200A
+# modem GPS engine (/sys/bus/platform/devices/soc:gnss/inject_time), downloads
+# fresh XTRA predicted-orbits data, injects it via /dev/msm7k-xtra, and writes
+# /run/gkiw-agps-ready + /run/gkiw-agps-status.
+
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+GNSS_SYS=/sys/bus/platform/devices/soc:gnss
+XTRA_DEV=/dev/msm7k-xtra
+NTP=/bin/gkiw-ntp
+READY=/run/gkiw-agps-ready
+STATUS=/run/gkiw-agps-status
+TMP=/tmp/xtra.bin
+
+mkdir -p /run /tmp
+
+log() {
+	echo "rhodium-agps: $*" >&2
+}
+
+set_status() {
+	echo "$*" > "$STATUS"
+}
+
+wait_net() {
+	set_status "WAIT_WIFI"
+	while true; do
+		if busybox ifconfig wlan0 2>/dev/null | grep -q 'inet addr:'; then
+			return 0
+		fi
+		sleep 1
+	done
+}
+
+download_xtra() {
+	url=$1
+	rm -f "$TMP"
+	busybox wget -q -T 20 -O "$TMP" "$url" 2>/dev/null || return 1
+	[ -s "$TMP" ] || return 1
+	sz=$(wc -c < "$TMP" 2>/dev/null)
+	[ "${sz:-0}" -ge 1024 ] || return 1
+	[ "${sz:-0}" -le 131072 ] || return 1
+	return 0
+}
+
+inject_xtra() {
+	[ -e "$XTRA_DEV" ] || return 1
+	for url in \
+		http://xtrapath1.izatcloud.net/xtra.bin \
+		http://xtrapath2.izatcloud.net/xtra.bin \
+		http://xtrapath3.izatcloud.net/xtra.bin \
+		http://xtrapath1.izatcloud.net/xtra2.bin
+	do
+		if ! download_xtra "$url"; then
+			log "download failed: $url"
+			continue
+		fi
+		sz=$(wc -c < "$TMP")
+		log "downloaded $url ($sz bytes)"
+		if cat "$TMP" > "$XTRA_DEV"; then
+			log "injected XTRA ($sz bytes) from $url"
+			echo "$sz"
+			return 0
+		fi
+		log "XTRA injection failed for $url"
+	done
+	return 1
+}
+
+while true; do
+	wait_net
+
+	set_status "NTP_SYNC"
+	if [ ! -x "$NTP" ] || ! "$NTP" -t 3; then
+		log "NTP sync failed, retrying in 4s"
+		sleep 4
+		continue
+	fi
+	hwclock -w 2>/dev/null || true
+	log "NTP synced & DEX RTC updated: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+
+	# Note: AMSS SM-TM gets accurate UTC time from the hardware DEX RTC
+	# updated by hwclock -w above; PDAPI proc 30 (inject_time) is left
+	# opt-in because stock Rhodium AMSS faults (0xaddeadde) in SM-TM when
+	# NV_GPS1_XTRA_TIME_INFO_ENABLED is unset.
+	if [ -e /etc/gkiw/gnss-inject-time ] && [ -w "$GNSS_SYS/inject_time" ]; then
+		if echo now > "$GNSS_SYS/inject_time"; then
+			log "PDAPI UTC time injected"
+		else
+			log "PDAPI UTC time injection failed"
+		fi
+	fi
+
+	set_status "NTP_OK XTRA_DL"
+	if xtra_sz=$(inject_xtra); then
+		set_status "NTP_OK XTRA_OK(${xtra_sz}B)"
+		: > "$READY"
+		sleep 21600
+		continue
+	fi
+
+	set_status "NTP_OK XTRA_ERR"
+	: > "$READY"
+	sleep 60
+done
