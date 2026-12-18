@@ -541,10 +541,10 @@ index 000000000..45cc4ec73
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/soc/qcom/msm7k-rpccall.c b/drivers/soc/qcom/msm7k-rpccall.c
 new file mode 100644
-index 000000000..602d464d2
+index 000000000..255fbc673
 --- /dev/null
 +++ b/drivers/soc/qcom/msm7k-rpccall.c
-@@ -0,0 +1,489 @@
+@@ -0,0 +1,558 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A SMD RPCCALL / ONCRPC v2 transport driver.
@@ -580,9 +580,9 @@ index 000000000..602d464d2
 +#define RPC_SUCCESS		0
 +
 +#define MAX_RPC_SERVERS		8
-+#define MAX_RPC_WORDS		64
-+#define MAX_RR_PAYLOAD		512
-+#define RPC_RX_BUF_SIZE		2048
++#define MAX_RPC_WORDS		512
++#define MAX_RR_PAYLOAD		2048
++#define RPC_RX_BUF_SIZE		4096
 +#define RPC_CALL_TIMEOUT_MS	1500
 +
 +struct rr_header_v1 {
@@ -616,9 +616,19 @@ index 000000000..602d464d2
 +	u32 next_xid;
 +	u8 next_seq;
 +
++	/* Buffers kept off-stack (protected by tx_lock / call_lock / rx_lock) */
++	u8 tx_pkt[36 + MAX_RPC_WORDS * 4];
++	__be32 call_req[MAX_RPC_WORDS];
++	u32 cb_args[MAX_RPC_WORDS];
++
 +	/* Stream reassembly buffer for RPC Router v1 packets */
 +	u8 rx_buf[RPC_RX_BUF_SIZE];
 +	size_t rx_len;
++
++	/* Multi-fragment ONCRPC record reassembly (subhdr bit 31 == 0) */
++	u8 frag_buf[MAX_RPC_WORDS * 4];
++	size_t frag_len;
++	u8 frag_seq;
 +
 +	/* Pending synchronous call state (protected by call_lock + rx_lock) */
 +	u32 wait_xid;
@@ -669,14 +679,16 @@ index 000000000..602d464d2
 +static void rr_send_data(struct msm7k_rpc *rpc, u32 dst_pid, u32 dst_cid,
 +			 const __be32 *words, u32 nwords)
 +{
-+	u8 pkt[32 + 4 + MAX_RPC_WORDS * 4];
-+	struct rr_header_v1 *h = (struct rr_header_v1 *)pkt;
++	struct rr_header_v1 *h;
 +	u32 rpc_bytes = nwords * 4;
 +	u32 subhdr;
++	int ret;
 +
 +	if (WARN_ON(nwords > MAX_RPC_WORDS))
 +		return;
 +
++	mutex_lock(&rpc->tx_lock);
++	h = (struct rr_header_v1 *)rpc->tx_pkt;
 +	memset(h, 0, sizeof(*h));
 +	h->version = RR_VERSION_1;
 +	h->type = RR_TYPE_DATA;
@@ -687,10 +699,14 @@ index 000000000..602d464d2
 +	h->dst_cid = dst_cid;
 +
 +	subhdr = (0x80U << 24) | ((u32)(rpc->next_seq++) << 16) | rpc_bytes;
-+	memcpy(pkt + sizeof(*h), &subhdr, 4);
-+	memcpy(pkt + sizeof(*h) + 4, words, rpc_bytes);
++	memcpy(rpc->tx_pkt + sizeof(*h), &subhdr, 4);
++	memcpy(rpc->tx_pkt + sizeof(*h) + 4, words, rpc_bytes);
 +
-+	rr_tx_send(rpc, pkt, sizeof(*h) + 4 + rpc_bytes);
++	ret = rpmsg_send(rpc->rpdev->ept, rpc->tx_pkt, sizeof(*h) + 4 + rpc_bytes);
++	mutex_unlock(&rpc->tx_lock);
++	if (ret)
++		dev_err(rpc->dev, "rpmsg_send(%u bytes) failed: %d\n",
++			(unsigned int)(sizeof(*h) + 4 + rpc_bytes), ret);
 +}
 +
 +static void rr_send_rpc_reply(struct msm7k_rpc *rpc, u32 dst_pid, u32 dst_cid,
@@ -714,7 +730,6 @@ index 000000000..602d464d2
 +	u32 xid = be32_to_cpu(w[0]);
 +	u32 prog = be32_to_cpu(w[3]);
 +	u32 proc = be32_to_cpu(w[5]);
-+	u32 args[MAX_RPC_WORDS];
 +	int nargs = (int)nw - 10;
 +	msm7k_rpc_cb_t cb = NULL;
 +	void *priv = NULL;
@@ -727,7 +742,7 @@ index 000000000..602d464d2
 +		nargs = MAX_RPC_WORDS;
 +
 +	for (i = 0; i < nargs; i++)
-+		args[i] = be32_to_cpu(w[10 + i]);
++		rpc->cb_args[i] = be32_to_cpu(w[10 + i]);
 +
 +	spin_lock_irqsave(&rpc->srv_lock, flags);
 +	for (i = 0; i < MAX_RPC_SERVERS; i++) {
@@ -740,12 +755,41 @@ index 000000000..602d464d2
 +	spin_unlock_irqrestore(&rpc->srv_lock, flags);
 +
 +	if (cb)
-+		cb(priv, proc, args, nargs);
++		cb(priv, proc, rpc->cb_args, nargs);
 +	else
 +		dev_dbg(rpc->dev, "unhandled modem RPC prog=0x%08x proc=%u\n",
 +			prog, proc);
 +
 +	rr_send_rpc_reply(rpc, h->src_pid, h->src_cid, xid);
++}
++
++static void msm7k_rpc_dispatch_msg(struct msm7k_rpc *rpc,
++				   const struct rr_header_v1 *h,
++				   const u8 *msg, size_t msg_len)
++{
++	const __be32 *w = (const __be32 *)msg;
++	u32 nw = msg_len / 4;
++	u32 xid, mtype;
++
++	if (nw < 6)
++		return;
++
++	xid = be32_to_cpu(w[0]);
++	mtype = be32_to_cpu(w[1]);
++
++	if (mtype == RPC_MSG_REPLY) {
++		if (rpc->wait_xid && xid == rpc->wait_xid) {
++			int k, n = min_t(int, nw, MAX_RPC_WORDS);
++
++			for (k = 0; k < n; k++)
++				rpc->reply_buf[k] = be32_to_cpu(w[k]);
++			rpc->reply_words = n;
++			rpc->wait_done = true;
++			complete(&rpc->reply_comp);
++		}
++	} else if (mtype == RPC_MSG_CALL && nw >= 10) {
++		msm7k_rpc_dispatch_call(rpc, h, w, nw);
++	}
 +}
 +
 +static void msm7k_rpc_process_pkt(struct msm7k_rpc *rpc,
@@ -758,24 +802,48 @@ index 000000000..602d464d2
 +		rr_send_ctrl(rpc, RR_TYPE_RESUME_TX, pay, ARRAY_SIZE(pay));
 +	}
 +
-+	if (h->type == RR_TYPE_DATA && h->size >= 28) {
-+		const __be32 *w = (const __be32 *)(payload + 4);
-+		u32 nw = (h->size - 4) / 4;
-+		u32 xid = be32_to_cpu(w[0]);
-+		u32 mtype = be32_to_cpu(w[1]);
++	if (h->type == RR_TYPE_DATA && h->size >= 4) {
++		u32 subhdr;
++		bool last_frag;
++		u8 seq;
++		size_t chunk_len = h->size - 4;
 +
-+		if (mtype == RPC_MSG_REPLY) {
-+			if (rpc->wait_xid && xid == rpc->wait_xid) {
-+				int k, n = min_t(int, nw, MAX_RPC_WORDS);
++		memcpy(&subhdr, payload, 4);
++		last_frag = !!(subhdr & 0x80000000U);
++		seq = (subhdr >> 16) & 0xff;
 +
-+				for (k = 0; k < n; k++)
-+					rpc->reply_buf[k] = be32_to_cpu(w[k]);
-+				rpc->reply_words = n;
-+				rpc->wait_done = true;
-+				complete(&rpc->reply_comp);
-+			}
-+		} else if (mtype == RPC_MSG_CALL && nw >= 10) {
-+			msm7k_rpc_dispatch_call(rpc, h, w, nw);
++		/* Fast path: standalone single-fragment message */
++		if (last_frag && (!rpc->frag_len || seq != rpc->frag_seq)) {
++			msm7k_rpc_dispatch_msg(rpc, h, payload + 4, chunk_len);
++			return;
++		}
++
++		/* Start or continue multi-fragment ONCRPC message */
++		if (rpc->frag_len && seq != rpc->frag_seq) {
++			dev_warn_ratelimited(rpc->dev,
++					     "RPC frag seq jump %u -> %u; resetting\n",
++					     rpc->frag_seq, seq);
++			rpc->frag_len = 0;
++		}
++		if (!rpc->frag_len)
++			rpc->frag_seq = seq;
++
++		if (rpc->frag_len + chunk_len > sizeof(rpc->frag_buf)) {
++			dev_warn_ratelimited(rpc->dev,
++					     "RPC frag overflow (%zu + %zu); dropping\n",
++					     rpc->frag_len, chunk_len);
++			rpc->frag_len = 0;
++			return;
++		}
++
++		memcpy(rpc->frag_buf + rpc->frag_len, payload + 4, chunk_len);
++		rpc->frag_len += chunk_len;
++
++		if (last_frag) {
++			size_t total_len = rpc->frag_len;
++
++			rpc->frag_len = 0;
++			msm7k_rpc_dispatch_msg(rpc, h, rpc->frag_buf, total_len);
 +		}
 +	}
 +}
@@ -895,7 +963,7 @@ index 000000000..602d464d2
 +int msm7k_rpc_call(struct msm7k_rpc *rpc, u32 prog, u32 vers, u32 proc,
 +		   const u32 *args, int nargs, u32 *ret_words, int *nret)
 +{
-+	__be32 req[MAX_RPC_WORDS];
++	__be32 *req;
 +	u32 xid;
 +	int i, ret = 0;
 +
@@ -903,6 +971,7 @@ index 000000000..602d464d2
 +		return -EINVAL;
 +
 +	mutex_lock(&rpc->call_lock);
++	req = rpc->call_req;
 +
 +	xid = rpc->next_xid++;
 +	rpc->wait_xid = xid;
@@ -1098,10 +1167,10 @@ index 000000000..44edcbe6e
 +#endif /* __LINUX_SOC_QCOM_MSM7K_ADSP_H */
 diff --git a/include/linux/soc/qcom/msm7k-rpccall.h b/include/linux/soc/qcom/msm7k-rpccall.h
 new file mode 100644
-index 000000000..026d78f07
+index 000000000..d1c25ca45
 --- /dev/null
 +++ b/include/linux/soc/qcom/msm7k-rpccall.h
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,54 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Qualcomm MSM7200A SMD RPCCALL / ONCRPC v2 client & callback interface.
@@ -1136,6 +1205,12 @@ index 000000000..026d78f07
 +
 +#define MSM7K_RPC_PROG_AUDMGR_CB	0x31000013
 +#define MSM7K_RPC_VERS_AUDMGR_CB	0x00000000
++
++#define MSM7K_RPC_PROG_PDAPI		0x3000005b
++#define MSM7K_RPC_VERS_PDAPI		0x00000000
++
++#define MSM7K_RPC_PROG_PDAPI_CB		0x3100005b
++#define MSM7K_RPC_VERS_PDAPI_CB		0x00000000
 +
 +typedef void (*msm7k_rpc_cb_t)(void *priv, u32 proc, const u32 *args, int nargs);
 +

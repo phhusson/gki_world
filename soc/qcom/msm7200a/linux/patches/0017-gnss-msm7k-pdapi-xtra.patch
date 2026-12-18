@@ -1,0 +1,754 @@
+diff --git a/drivers/gnss/Kconfig b/drivers/gnss/Kconfig
+index d7fe265c2..67877602e 100644
+--- a/drivers/gnss/Kconfig
++++ b/drivers/gnss/Kconfig
+@@ -65,4 +65,14 @@ config GNSS_USB
+ 
+ 	  If unsure, say N.
+ 
++config GNSS_MSM7K
++	tristate "Qualcomm MSM7200A PDAPI/XTRA GNSS session controller"
++	depends on ARCH_MSM7200A || COMPILE_TEST
++	depends on QCOM_MSM7K_RPCCALL
++	help
++	  Control driver for the Qualcomm MSM7200A modem GPS engine via
++	  PDAPI (ONCRPC 0x3000005b v0). Starts/stops continuous NMEA
++	  streaming on the GPSNMEA SMD channel and supports NTP UTC time
++	  injection and gpsOneXTRA predicted-orbits injection.
++
+ endif # GNSS
+diff --git a/drivers/gnss/Makefile b/drivers/gnss/Makefile
+index bb2cbada3..f22bd18b1 100644
+--- a/drivers/gnss/Makefile
++++ b/drivers/gnss/Makefile
+@@ -20,3 +20,6 @@ gnss-ubx-y := ubx.o
+ 
+ obj-$(CONFIG_GNSS_USB)			+= gnss-usb.o
+ gnss-usb-y := usb.o
++
++obj-$(CONFIG_GNSS_MSM7K)		+= msm7k-gnss.o
++msm7k-gnss-y := msm7k.o
+diff --git a/drivers/gnss/msm7k.c b/drivers/gnss/msm7k.c
+new file mode 100644
+index 000000000..075498267
+--- /dev/null
++++ b/drivers/gnss/msm7k.c
+@@ -0,0 +1,718 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A WinCE AMSS PDAPI / gpsOneXTRA GNSS controller driver.
++ *
++ * Drives the modem GPS engine over ONCRPC program 0x3000005b (v0, callbacks
++ * 0x3100005b v0) verified from HTC Rhodium WinCE gpsdriver.dll and
++ * remote_apis_clnt.dll:
++ *   - proc  2: pdsm_client_init (2=BROWSER/PD, 11=XTRA)
++ *   - proc  4: pdsm_client_pd_reg
++ *   - proc  7: pdsm_client_xtra_reg
++ *   - proc  8: pdsm_client_ext_status_reg
++ *   - proc  9: pdsm_client_act
++ *   - proc 11: pdsm_get_position  (starts NMEA output on SMD GPSNMEA channel)
++ *   - proc 12: pdsm_end_session
++ *   - proc 26: pdsm_xtra_set_data (injects gpsOneXTRA predicted orbits)
++ *   - proc 29: pdsm_xtra_query_data_validity
++ *   - proc 30: pdsm_xtra_inject_time_info (injects NTP UTC milliseconds)
++ *
++ * NMEA sentences stream out of the GPSNMEA SMD channel (/dev/ttyRPMSG<N>,
++ * identifiable via /sys/class/tty/ttyRPMSG<N>/device/smd_channel == "GPSNMEA").
++ */
++
++#include <linux/bitops.h>
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/fs.h>
++#include <linux/ktime.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/soc/qcom/msm7k-rpccall.h>
++#include <linux/uaccess.h>
++#include <linux/workqueue.h>
++
++#define PDAPI_PROC_CLIENT_INIT		2
++#define PDAPI_PROC_CLIENT_RELEASE	3
++#define PDAPI_PROC_CLIENT_PD_REG	4
++#define PDAPI_PROC_CLIENT_XTRA_REG	7
++#define PDAPI_PROC_CLIENT_EXT_STAT_REG	8
++#define PDAPI_PROC_CLIENT_ACT		9
++#define PDAPI_PROC_GET_POSITION		11
++#define PDAPI_PROC_END_SESSION		12
++#define PDAPI_PROC_XTRA_SET_DATA	26
++#define PDAPI_PROC_XTRA_QUERY_VALIDITY	29
++#define PDAPI_PROC_XTRA_INJECT_TIME	30
++
++#define PDSM_CLIENT_TYPE_BROWSER	2
++#define PDSM_CLIENT_TYPE_XTRA		11
++
++#define XTRA_MAX_FILE_SIZE		(128 * 1024)
++#define XTRA_CHUNK_BYTES		384
++
++struct msm7k_gnss {
++	struct device *dev;
++	struct msm7k_rpc *rpc;
++	struct miscdevice xtra_misc;
++
++	struct mutex lock;
++	bool clients_ready;
++	u32 pd_cid;
++	u32 xtra_cid;
++
++	bool enabled;
++	u32 op_mode;
++	u32 interval_s;
++	u32 timeout_s;
++	u32 xtra_format;
++
++	/* Callback counters & last results */
++	atomic_t cb_count;
++	u32 last_cb_proc;
++	u32 last_cb_w0;
++	u32 last_cb_w1;
++	u32 last_cb_w2;
++	u32 last_cb_w3;
++	struct completion cb_comp;
++
++	int last_start_rc;
++	int last_time_rc;
++	u64 last_time_utc_ms;
++	int last_xtra_rc;
++	size_t last_xtra_bytes;
++	u32 last_xtra_parts;
++
++	struct delayed_work restart_work;
++};
++
++struct msm7k_xtra_fh {
++	struct msm7k_gnss *gnss;
++	u8 *buf;
++	size_t len;
++};
++
++static void msm7k_gnss_pdapi_cb(void *priv, u32 proc, const u32 *args, int nargs)
++{
++	struct msm7k_gnss *g = priv;
++	int cnt;
++
++	cnt = atomic_inc_return(&g->cb_count);
++	g->last_cb_proc = proc;
++	g->last_cb_w0 = nargs > 0 ? args[0] : 0;
++	g->last_cb_w1 = nargs > 1 ? args[1] : 0;
++	g->last_cb_w2 = nargs > 2 ? args[2] : 0;
++	g->last_cb_w3 = nargs > 3 ? args[3] : 0;
++
++	if (cnt <= 10 || proc != 4) {
++		dev_info(g->dev,
++			 "PDAPI_CB#%d proc=%u nargs=%d w0..7=%08x %08x %08x %08x %08x %08x %08x %08x\n",
++			 cnt, proc, nargs,
++			 nargs > 0 ? args[0] : 0, nargs > 1 ? args[1] : 0,
++			 nargs > 2 ? args[2] : 0, nargs > 3 ? args[3] : 0,
++			 nargs > 4 ? args[4] : 0, nargs > 5 ? args[5] : 0,
++			 nargs > 6 ? args[6] : 0, nargs > 7 ? args[7] : 0);
++	}
++
++	if (proc != 4)
++		complete(&g->cb_comp);
++}
++
++static int pdapi_call(struct msm7k_gnss *g, u32 proc,
++		      const u32 *args, int nargs, u32 *ret0)
++{
++	u32 retw[4] = { 0 };
++	int nret = ARRAY_SIZE(retw);
++	int ret;
++
++	ret = msm7k_rpc_call(g->rpc, MSM7K_RPC_PROG_PDAPI,
++			     MSM7K_RPC_VERS_PDAPI, proc,
++			     args, nargs, retw, &nret);
++	if (!ret && ret0)
++		*ret0 = nret > 0 ? retw[0] : 0;
++	return ret;
++}
++
++static int msm7k_gnss_ensure_clients_locked(struct msm7k_gnss *g)
++{
++	u32 arg, ret0 = 0;
++	u32 reg_pd[6], reg_ext[6], reg_xtra[6];
++	int ret;
++
++	if (g->clients_ready)
++		return 0;
++
++	/* Initialize PD client (PDSM_CLIENT_TYPE_BROWSER = 2) */
++	arg = PDSM_CLIENT_TYPE_BROWSER;
++	ret = pdapi_call(g, PDAPI_PROC_CLIENT_INIT, &arg, 1, &ret0);
++	if (ret)
++		return ret;
++	g->pd_cid = ret0;
++
++	reg_pd[0] = g->pd_cid;
++	reg_pd[1] = 0;
++	reg_pd[2] = 0;
++	reg_pd[3] = 0;
++	reg_pd[4] = 0xf3f0ffffU;
++	reg_pd[5] = 0xffffffffU;
++	ret = pdapi_call(g, PDAPI_PROC_CLIENT_PD_REG, reg_pd, 6, &ret0);
++	if (ret)
++		return ret;
++
++	reg_ext[0] = g->pd_cid;
++	reg_ext[1] = 0;
++	reg_ext[2] = 1;
++	reg_ext[3] = 0;
++	reg_ext[4] = 0x4;
++	reg_ext[5] = 0xffffffffU;
++	ret = pdapi_call(g, PDAPI_PROC_CLIENT_EXT_STAT_REG, reg_ext, 6, &ret0);
++	if (ret)
++		return ret;
++
++	ret = pdapi_call(g, PDAPI_PROC_CLIENT_ACT, &g->pd_cid, 1, &ret0);
++	if (ret)
++		return ret;
++
++	/* Initialize XTRA client (PDSM_CLIENT_TYPE_XTRA = 11) */
++	arg = PDSM_CLIENT_TYPE_XTRA;
++	ret = pdapi_call(g, PDAPI_PROC_CLIENT_INIT, &arg, 1, &ret0);
++	if (ret)
++		return ret;
++	g->xtra_cid = ret0;
++
++	reg_xtra[0] = g->xtra_cid;
++	reg_xtra[1] = 0;
++	reg_xtra[2] = 3;
++	reg_xtra[3] = 0;
++	reg_xtra[4] = 0x7;
++	reg_xtra[5] = 0xffffffffU;
++	ret = pdapi_call(g, PDAPI_PROC_CLIENT_XTRA_REG, reg_xtra, 6, &ret0);
++	if (ret)
++		return ret;
++
++	ret = pdapi_call(g, PDAPI_PROC_CLIENT_ACT, &g->xtra_cid, 1, &ret0);
++	if (ret)
++		return ret;
++
++	g->clients_ready = true;
++	dev_info(g->dev, "PDAPI clients ready (pd_cid=0x%x xtra_cid=0x%x)\n",
++		 g->pd_cid, g->xtra_cid);
++	return 0;
++}
++
++static int msm7k_gnss_start_fix_locked(struct msm7k_gnss *g)
++{
++	u32 args[32];
++	u32 ret0 = 0;
++	int n = 0;
++	int ret;
++
++	ret = msm7k_gnss_ensure_clients_locked(g);
++	if (ret)
++		return ret;
++
++	memset(args, 0, sizeof(args));
++
++	/* pdsm_get_position (proc 11) verified from remote_apis_clnt.dll & gpsdriver.dll 0x100086a0 */
++	args[n++] = 0;			/* pd_cmd_cb_id */
++	args[n++] = 0;			/* client_data */
++	args[n++] = 1;			/* option_ptr present */
++	/* pdsm_pd_option_s_type */
++	args[n++] = 1;			/* session = PDSM_PD_SESS_TYPE_NEW (1) */
++	args[n++] = g->op_mode;		/* operation_mode (1=STANDALONE) */
++	args[n++] = 1000000;		/* fix_rate.num_fixes */
++	args[n++] = g->interval_s;	/* fix_rate.time_between_fixes (s) */
++	/* lsinfo: server_option=0, adrs_type=0 (IPV4), ip=0, port=0 */
++	args[n++] = 0;
++	args[n++] = 0;
++	args[n++] = 0;
++	args[n++] = 0;
++	args[n++] = 0;			/* class_id */
++	/* sub_219f2ec (2 x u8 + 20 bytes = 7 words of 0) */
++	n += 7;
++	/* sub_219f7a4 (enum + 4 x u8 = 5 words of 0) */
++	n += 5;
++	/* pdsm_pd_qos_type */
++	args[n++] = 1;			/* qos_ptr present */
++	args[n++] = 50;			/* accuracy_threshold (m) */
++	args[n++] = g->timeout_s;	/* gps_session_timeout (s) */
++	args[n++] = g->pd_cid;		/* client_id */
++
++	ret = pdapi_call(g, PDAPI_PROC_GET_POSITION, args, n, &ret0);
++	g->last_start_rc = ret ? ret : (int)ret0;
++	if (ret) {
++		dev_err(g->dev, "pdsm_get_position RPC failed: %d\n", ret);
++		return ret;
++	}
++	dev_info(g->dev, "pdsm_get_position(mode=%u interval=%us timeout=%us) -> %u\n",
++		 g->op_mode, g->interval_s, g->timeout_s, ret0);
++	return ret0 ? 0 : -EIO;
++}
++
++static int msm7k_gnss_stop_fix_locked(struct msm7k_gnss *g)
++{
++	u32 args[4];
++	u32 ret0 = 0;
++	int ret;
++
++	if (!g->clients_ready)
++		return 0;
++
++	args[0] = 0;		/* cb_id */
++	args[1] = 0;		/* session_type = FIX_REQ */
++	args[2] = 0;		/* client_data */
++	args[3] = g->pd_cid;	/* client_id */
++
++	ret = pdapi_call(g, PDAPI_PROC_END_SESSION, args, 4, &ret0);
++	dev_info(g->dev, "pdsm_end_session -> ret=%d ok=%u\n", ret, ret0);
++	return ret;
++}
++
++static void msm7k_gnss_restart_work(struct work_struct *work)
++{
++	struct msm7k_gnss *g = container_of(work, struct msm7k_gnss,
++					    restart_work.work);
++
++	mutex_lock(&g->lock);
++	if (g->enabled) {
++		msm7k_gnss_start_fix_locked(g);
++		schedule_delayed_work(&g->restart_work,
++				      msecs_to_jiffies((g->timeout_s + 5) * 1000));
++	}
++	mutex_unlock(&g->lock);
++}
++
++/* Convert positive integer (<= 2^53) to IEEE-754 binary64 without FPU use */
++static u64 u64_to_ieee754_double(u64 val)
++{
++	int msb;
++	u64 exp, mant;
++
++	if (!val)
++		return 0;
++
++	msb = fls64(val) - 1;
++	exp = (u64)(1023 + msb);
++	if (msb <= 52)
++		mant = (val << (52 - msb)) & ((1ULL << 52) - 1);
++	else
++		mant = (val >> (msb - 52)) & ((1ULL << 52) - 1);
++
++	return (exp << 52) | mant;
++}
++
++static int msm7k_gnss_inject_time_locked(struct msm7k_gnss *g, u64 utc_ms,
++					 u32 unc_ms)
++{
++	u32 args[9];
++	u32 ret0 = 0;
++	u64 d_bits;
++	int ret;
++
++	ret = msm7k_gnss_ensure_clients_locked(g);
++	if (ret)
++		return ret;
++
++	/*
++	 * pdsm_xtra_inject_time_info (proc 30) verified from remote_apis_clnt.dll:
++	 * pdsm_xtra_time_info_type.d_time_utc_ms is IEEE-754 double (XDR BE).
++	 */
++	d_bits = u64_to_ieee754_double(utc_ms);
++	args[0] = 0;				/* cb_id */
++	args[1] = g->xtra_cid;			/* client_id */
++	args[2] = 0;				/* client_data */
++	args[3] = 1;				/* time_info_ptr present */
++	args[4] = (u32)(d_bits >> 32);		/* d_time_utc_ms (double hi) */
++	args[5] = (u32)(d_bits & 0xffffffffU);	/* d_time_utc_ms (double lo) */
++	args[6] = unc_ms;			/* time_unc_ms */
++	args[7] = 1;				/* ref_to_utc_time = TRUE */
++	args[8] = 1;				/* force_flag = TRUE */
++
++	reinit_completion(&g->cb_comp);
++	ret = pdapi_call(g, PDAPI_PROC_XTRA_INJECT_TIME, args, 9, &ret0);
++	g->last_time_utc_ms = utc_ms;
++	g->last_time_rc = ret ? ret : (int)ret0;
++	if (!ret)
++		wait_for_completion_timeout(&g->cb_comp, msecs_to_jiffies(300));
++
++	dev_info(g->dev, "inject_time utc_ms=%llu unc=%u -> ret=%d ok=%u (cb proc=%u w0=0x%x w1=0x%x)\n",
++		 utc_ms, unc_ms, ret, ret0, g->last_cb_proc,
++		 g->last_cb_w0, g->last_cb_w1);
++	return ret ? ret : (ret0 ? 0 : -EIO);
++}
++
++static int msm7k_gnss_inject_xtra_locked(struct msm7k_gnss *g,
++					 const u8 *data, size_t len)
++{
++	u32 *args;
++	u32 total_parts, part;
++	int ret = 0;
++
++	if (!len || len > XTRA_MAX_FILE_SIZE)
++		return -EINVAL;
++
++	ret = msm7k_gnss_ensure_clients_locked(g);
++	if (ret)
++		return ret;
++
++	total_parts = DIV_ROUND_UP(len, XTRA_CHUNK_BYTES);
++	if (total_parts > 255)
++		return -EFBIG;
++
++	args = kmalloc_array(300, sizeof(u32), GFP_KERNEL);
++	if (!args)
++		return -ENOMEM;
++
++	for (part = 1; part <= total_parts; part++) {
++		size_t off = (size_t)(part - 1) * XTRA_CHUNK_BYTES;
++		size_t clen = min_t(size_t, len - off, XTRA_CHUNK_BYTES);
++		size_t nwords_data = DIV_ROUND_UP(clen, 4);
++		u32 ret0 = 0;
++		int n = 0;
++		size_t w;
++
++		args[n++] = 0;			/* cb_id */
++		args[n++] = g->xtra_cid;	/* client_id */
++		args[n++] = 0;			/* client_data */
++		args[n++] = (u32)clen;		/* xtra_data_size */
++		args[n++] = (u32)clen;		/* XDR opaque length */
++		for (w = 0; w < nwords_data; w++) {
++			size_t bo = off + w * 4;
++			u8 b0 = bo < len ? data[bo] : 0;
++			u8 b1 = bo + 1 < len ? data[bo + 1] : 0;
++			u8 b2 = bo + 2 < len ? data[bo + 2] : 0;
++			u8 b3 = bo + 3 < len ? data[bo + 3] : 0;
++
++			args[n++] = ((u32)b0 << 24) | ((u32)b1 << 16) |
++				    ((u32)b2 << 8) | b3;
++		}
++		args[n++] = part;		/* part_number (1..total) */
++		args[n++] = total_parts;	/* total_parts */
++		args[n++] = g->xtra_format;	/* xtra_data_format (1=XTRA1) */
++
++		reinit_completion(&g->cb_comp);
++		ret = pdapi_call(g, PDAPI_PROC_XTRA_SET_DATA, args, n, &ret0);
++		if (ret || !ret0) {
++			dev_err(g->dev, "xtra part %u/%u (%zu B) failed: ret=%d ok=%u\n",
++				part, total_parts, clen, ret, ret0);
++			ret = ret ? ret : -EIO;
++			break;
++		}
++		wait_for_completion_timeout(&g->cb_comp, msecs_to_jiffies(50));
++	}
++
++	kfree(args);
++	g->last_xtra_bytes = ret ? 0 : len;
++	g->last_xtra_parts = ret ? 0 : total_parts;
++	g->last_xtra_rc = ret;
++	if (!ret)
++		dev_info(g->dev, "XTRA injected %zu bytes in %u parts (fmt=%u, last_cb proc=%u w0=0x%x w1=0x%x)\n",
++			 len, total_parts, g->xtra_format, g->last_cb_proc,
++			 g->last_cb_w0, g->last_cb_w1);
++	return ret;
++}
++
++/* /dev/msm7k-xtra misc device: cat xtra.bin > /dev/msm7k-xtra */
++static int msm7k_xtra_open(struct inode *inode, struct file *file)
++{
++	struct msm7k_gnss *g = container_of(file->private_data,
++					    struct msm7k_gnss, xtra_misc);
++	struct msm7k_xtra_fh *fh;
++
++	fh = kzalloc(sizeof(*fh), GFP_KERNEL);
++	if (!fh)
++		return -ENOMEM;
++
++	fh->buf = kvmalloc(XTRA_MAX_FILE_SIZE, GFP_KERNEL);
++	if (!fh->buf) {
++		kfree(fh);
++		return -ENOMEM;
++	}
++	fh->gnss = g;
++	file->private_data = fh;
++	return 0;
++}
++
++static ssize_t msm7k_xtra_write(struct file *file, const char __user *ubuf,
++				size_t count, loff_t *ppos)
++{
++	struct msm7k_xtra_fh *fh = file->private_data;
++
++	if (fh->len + count > XTRA_MAX_FILE_SIZE)
++		return -EFBIG;
++	if (copy_from_user(fh->buf + fh->len, ubuf, count))
++		return -EFAULT;
++	fh->len += count;
++	*ppos += count;
++	return count;
++}
++
++static int msm7k_xtra_release(struct inode *inode, struct file *file)
++{
++	struct msm7k_xtra_fh *fh = file->private_data;
++	int ret = 0;
++
++	if (fh->len > 0) {
++		mutex_lock(&fh->gnss->lock);
++		ret = msm7k_gnss_inject_xtra_locked(fh->gnss, fh->buf, fh->len);
++		mutex_unlock(&fh->gnss->lock);
++	}
++	kvfree(fh->buf);
++	kfree(fh);
++	return ret;
++}
++
++static const struct file_operations msm7k_xtra_fops = {
++	.owner = THIS_MODULE,
++	.open = msm7k_xtra_open,
++	.write = msm7k_xtra_write,
++	.release = msm7k_xtra_release,
++};
++
++/* Sysfs controls */
++static ssize_t enable_show(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	struct msm7k_gnss *g = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", g->enabled ? 1 : 0);
++}
++
++static ssize_t enable_store(struct device *dev, struct device_attribute *attr,
++			    const char *buf, size_t count)
++{
++	struct msm7k_gnss *g = dev_get_drvdata(dev);
++	bool val;
++	int ret;
++
++	ret = kstrtobool(buf, &val);
++	if (ret)
++		return ret;
++
++	mutex_lock(&g->lock);
++	if (val) {
++		cancel_delayed_work(&g->restart_work);
++		g->enabled = true;
++		ret = msm7k_gnss_start_fix_locked(g);
++		if (!ret)
++			schedule_delayed_work(&g->restart_work,
++					      msecs_to_jiffies((g->timeout_s + 5) * 1000));
++		else
++			g->enabled = false;
++	} else {
++		g->enabled = false;
++		cancel_delayed_work(&g->restart_work);
++		ret = msm7k_gnss_stop_fix_locked(g);
++	}
++	mutex_unlock(&g->lock);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(enable);
++
++static ssize_t inject_time_store(struct device *dev,
++				 struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct msm7k_gnss *g = dev_get_drvdata(dev);
++	u64 utc_ms;
++	u32 unc_ms = 1000;
++	int ret;
++
++	if (sysfs_streq(buf, "now")) {
++		utc_ms = div_u64(ktime_get_real_ns(), NSEC_PER_MSEC);
++	} else if (sscanf(buf, "%llu %u", &utc_ms, &unc_ms) < 1) {
++		return -EINVAL;
++	}
++
++	mutex_lock(&g->lock);
++	ret = msm7k_gnss_inject_time_locked(g, utc_ms, unc_ms);
++	mutex_unlock(&g->lock);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(inject_time);
++
++static ssize_t xtra_format_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct msm7k_gnss *g = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", g->xtra_format);
++}
++
++static ssize_t xtra_format_store(struct device *dev,
++				 struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct msm7k_gnss *g = dev_get_drvdata(dev);
++	u32 val;
++	int ret = kstrtou32(buf, 0, &val);
++
++	if (ret)
++		return ret;
++	g->xtra_format = val;
++	return count;
++}
++static DEVICE_ATTR_RW(xtra_format);
++
++static ssize_t op_mode_show(struct device *dev, struct device_attribute *attr,
++			    char *buf)
++{
++	struct msm7k_gnss *g = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", g->op_mode);
++}
++
++static ssize_t op_mode_store(struct device *dev, struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	struct msm7k_gnss *g = dev_get_drvdata(dev);
++	u32 val;
++	int ret = kstrtou32(buf, 0, &val);
++
++	if (ret)
++		return ret;
++	g->op_mode = val;
++	return count;
++}
++static DEVICE_ATTR_RW(op_mode);
++
++static ssize_t xtra_validity_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct msm7k_gnss *g = dev_get_drvdata(dev);
++	u32 args[3], ret0 = 0;
++	int ret;
++
++	mutex_lock(&g->lock);
++	ret = msm7k_gnss_ensure_clients_locked(g);
++	if (!ret) {
++		args[0] = 0;
++		args[1] = g->xtra_cid;
++		args[2] = 0;
++		reinit_completion(&g->cb_comp);
++		ret = pdapi_call(g, PDAPI_PROC_XTRA_QUERY_VALIDITY, args, 3, &ret0);
++		if (!ret)
++			wait_for_completion_timeout(&g->cb_comp, msecs_to_jiffies(300));
++	}
++	mutex_unlock(&g->lock);
++
++	return sysfs_emit(buf, "ret=%d ok=%u cb_proc=%u w0=0x%x w1=0x%x w2=0x%x w3=0x%x\n",
++			  ret, ret0, g->last_cb_proc, g->last_cb_w0,
++			  g->last_cb_w1, g->last_cb_w2, g->last_cb_w3);
++}
++static DEVICE_ATTR_RO(xtra_validity);
++
++static ssize_t status_show(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	struct msm7k_gnss *g = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf,
++			  "enabled=%u ready=%u pd_cid=0x%x xtra_cid=0x%x cbs=%d "
++			  "start_rc=%d time_rc=%d time_ms=%llu "
++			  "xtra_rc=%d xtra_bytes=%zu xtra_parts=%u xtra_fmt=%u\n",
++			  g->enabled, g->clients_ready, g->pd_cid, g->xtra_cid,
++			  atomic_read(&g->cb_count), g->last_start_rc,
++			  g->last_time_rc, g->last_time_utc_ms,
++			  g->last_xtra_rc, g->last_xtra_bytes,
++			  g->last_xtra_parts, g->xtra_format);
++}
++static DEVICE_ATTR_RO(status);
++
++static struct attribute *msm7k_gnss_attrs[] = {
++	&dev_attr_enable.attr,
++	&dev_attr_inject_time.attr,
++	&dev_attr_xtra_format.attr,
++	&dev_attr_op_mode.attr,
++	&dev_attr_xtra_validity.attr,
++	&dev_attr_status.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(msm7k_gnss);
++
++static int msm7k_gnss_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct msm7k_gnss *g;
++	int ret;
++
++	g = devm_kzalloc(dev, sizeof(*g), GFP_KERNEL);
++	if (!g)
++		return -ENOMEM;
++
++	g->dev = dev;
++	g->op_mode = 1;		/* PDSM_SESSION_OPERATION_STANDALONE_ONLY */
++	g->interval_s = 1;
++	g->timeout_s = 255;
++	g->xtra_format = 1;	/* verified from gpsdriver.dll 0x1000ff34 */
++	mutex_init(&g->lock);
++	init_completion(&g->cb_comp);
++	INIT_DELAYED_WORK(&g->restart_work, msm7k_gnss_restart_work);
++
++	g->rpc = msm7k_rpc_get(dev);
++	if (IS_ERR(g->rpc))
++		return PTR_ERR(g->rpc);
++
++	ret = msm7k_rpc_register_server(g->rpc, MSM7K_RPC_PROG_PDAPI_CB,
++					MSM7K_RPC_VERS_PDAPI_CB,
++					msm7k_gnss_pdapi_cb, g);
++	if (ret)
++		goto err_put_rpc;
++
++	g->xtra_misc.minor = MISC_DYNAMIC_MINOR;
++	g->xtra_misc.name = "msm7k-xtra";
++	g->xtra_misc.fops = &msm7k_xtra_fops;
++	ret = misc_register(&g->xtra_misc);
++	if (ret)
++		goto err_unreg_cb;
++
++	platform_set_drvdata(pdev, g);
++	dev_info(dev, "MSM7200A PDAPI GNSS controller ready (/dev/msm7k-xtra)\n");
++	return 0;
++
++err_unreg_cb:
++	msm7k_rpc_unregister_server(g->rpc, MSM7K_RPC_PROG_PDAPI_CB);
++err_put_rpc:
++	msm7k_rpc_put(g->rpc);
++	return ret;
++}
++
++static void msm7k_gnss_remove(struct platform_device *pdev)
++{
++	struct msm7k_gnss *g = platform_get_drvdata(pdev);
++
++	cancel_delayed_work_sync(&g->restart_work);
++	mutex_lock(&g->lock);
++	if (g->enabled) {
++		g->enabled = false;
++		msm7k_gnss_stop_fix_locked(g);
++	}
++	mutex_unlock(&g->lock);
++	misc_deregister(&g->xtra_misc);
++	msm7k_rpc_unregister_server(g->rpc, MSM7K_RPC_PROG_PDAPI_CB);
++	msm7k_rpc_put(g->rpc);
++}
++
++static const struct of_device_id msm7k_gnss_of_match[] = {
++	{ .compatible = "qcom,msm7200a-gnss" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, msm7k_gnss_of_match);
++
++static struct platform_driver msm7k_gnss_driver = {
++	.probe = msm7k_gnss_probe,
++	.remove = msm7k_gnss_remove,
++	.driver = {
++		.name = "msm7k-gnss",
++		.of_match_table = msm7k_gnss_of_match,
++		.dev_groups = msm7k_gnss_groups,
++	},
++};
++module_platform_driver(msm7k_gnss_driver);
++
++MODULE_DESCRIPTION("Qualcomm MSM7200A PDAPI/XTRA GNSS session controller");
++MODULE_LICENSE("GPL");

@@ -31,10 +31,10 @@ index 48d30bf61..394881e21 100644
  obj-$(CONFIG_TINYDRM_ILI9163)		+= ili9163.o
 diff --git a/drivers/gpu/drm/tiny/qcom-mdp2.c b/drivers/gpu/drm/tiny/qcom-mdp2.c
 new file mode 100644
-index 000000000..12699b09e
+index 000000000..c059e42c7
 --- /dev/null
 +++ b/drivers/gpu/drm/tiny/qcom-mdp2.c
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,352 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal Qualcomm MSM7200A MDP 2.2 / 3.0 DMA2 DRM/KMS driver.
@@ -87,6 +87,7 @@ index 000000000..12699b09e
 +#define MDP_DMA2_OUT_XY			0x10194
 +
 +#define MDP_INTR_DL0_DMA2_TERM_DONE	BIT(2)
++#define MDP_DMA_IBUF_FORMAT_RGB565	BIT(20)
 +
 +struct qcom_mdp2 {
 +	struct drm_device drm;
@@ -133,6 +134,15 @@ index 000000000..12699b09e
 +	intr_en = readl(mdp->regs + MDP_INTR_ENABLE);
 +	writel(intr_en | MDP_INTR_DL0_DMA2_TERM_DONE,
 +	       mdp->regs + MDP_INTR_ENABLE);
++
++	/*
++	 * WinCE / TouchFLO 3D switches MDP_DMA_CONFIG between RGB565
++	 * (0x00326156, BIT(20)=1) and RGB888 (0x00226156, BIT(20)=0).
++	 * Force RGB565 input packing before every kick so 16-bpp DRM
++	 * buffers never scan out as 24-bpp (2/3-width horizontal wrap).
++	 */
++	writel(readl(mdp->regs + MDP_DMA_CONFIG) | MDP_DMA_IBUF_FORMAT_RGB565,
++	       mdp->regs + MDP_DMA_CONFIG);
 +
 +	writel((mdp->height << 16) | mdp->width, mdp->regs + MDP_DMA2_SIZE);
 +	writel((u32)addr, mdp->regs + MDP_DMA2_IBUF_ADDR);

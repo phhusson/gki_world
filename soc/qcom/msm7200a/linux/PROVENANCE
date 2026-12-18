@@ -20,6 +20,9 @@ patches:
   - patches/0012-rtc-htc-dex.patch
   - patches/0013-soc-qcom-msm7k-rpccall-adsp.patch
   - patches/0014-sound-arm-msm7k-audrec.patch
+  - patches/0015-media-qcom-msm7k-vfe-camera.patch
+  - patches/0016-rpmsg-msm7k-wince-smd.patch
+  - patches/0017-gnss-msm7k-pdapi-xtra.patch
 notes: >-
   Mainline Linux 6.18.65 SoC support for Qualcomm MSM7200A (ARM1136EJ-S,
   pure ARMv6 without ARMv6K instructions).  patches/0001 enables ARCH_QCOM
@@ -54,7 +57,15 @@ notes: >-
   verified from WinCE nk.exe).  patches/0013 adds the shared Qualcomm MSM7200A
   SMD RPCCALL / ONCRPC v2 transport (msm7k-rpccall, SMEM TOC 16, VIC IRQ 0)
   and QDSP5 ADSP RTOS mailbox/module lifecycle driver (msm7k-adsp, 0xac000000,
-  VIC IRQ 23).  patches/0014 adds the ALSA PCM capture driver (msm7k-audrec,
+  VIC IRQ 23), including multi-fragment RPC Router v1 RX reassembly.
+  patches/0014 adds the ALSA PCM capture driver (msm7k-audrec,
   8/16 kHz mono S16_LE via QDSP5 AUDRECTASK + AUDPREPROCTASK bypass + SND /
   AUDMGR RPC + PM7540 MIC_BIAS via SMEM 0x01ffb9c0 and DEX 0x1c(0x10), verified
-  from WinCE wavedev.dll and adsprtossvccore.dll).
+  from WinCE wavedev.dll and adsprtossvccore.dll).  patches/0015 adds the
+  MSM7200A VFE front camera V4L2 driver (msm7k-vfe, QDSP5 QCAMERATASK/VFETASK
+  + Sharp RJ6ABA100 VGA sensor).  patches/0016 adds the WinCE AMSS SMD RPMSG
+  bus driver (msm7k_smd, unified smem/a2m syscons, /dev/ttyRPMSG0..7 via
+  mainline rpmsg_tty with smd_channel/smd_state sysfs attributes).
+  patches/0017 adds the MSM7200A PDAPI / gpsOneXTRA GNSS session controller
+  driver (msm7k-gnss, ONCRPC 0x3000005b v0, /dev/msm7k-xtra 384-byte chunked
+  XTRA predicted-orbits injection, continuous NMEA on GPSNMEA ttyRPMSG).

@@ -1,0 +1,61 @@
+# HTC Touch Pro2 (Rhodium / MSM7200A) — GPS + NTP + AGPS (gpsOneXTRA) + Field Mode
+# Captured live over wireless ADB (Wi-Fi TCP :5555) on mainline Linux 6.18.65 (armv6l)
+
+## 1. Kernel & Driver Bringup
+- Kernel: Linux (none) 6.18.65-dirty #56 armv6l GNU/Linux
+- Drivers:
+  - msm7k-gnss (soc:gnss): Qualcomm AMSS PDAPI (ONCRPC 0x3000005b v0, callbacks 0x3100005b v0)
+    verified from WinCE remote_apis_clnt.dll & gpsdriver.dll:
+    * pdsm_client_init(BROWSER=2 -> pd_cid=0xda3, XTRA=11 -> xtra_cid=0x1f40)
+    * pdsm_client_pd_reg, pdsm_client_ext_status_reg, pdsm_client_xtra_reg, pdsm_client_act
+    * pdsm_get_position (session=1 PDSM_PD_SESS_TYPE_NEW, op_mode=1 STANDALONE, 1 Hz)
+    * pdsm_xtra_set_data (/dev/msm7k-xtra, 384-byte chunks fitting inside 512B RPC Router MTU)
+  - msm7k-rpccall: multi-fragment RPC Router v1 RX reassembly (subhdr bit 31 LAST_FRAGMENT)
+    required for 1,216-byte 3-fragment PDAPI ext_status callbacks (prevents SM-TM DOG stall)
+  - qcom-mdp2: forced MDP_DMA_CONFIG BIT(20) (MDP_DMA_IBUF_FORMAT_RGB565) before every DMA2
+    kick, fixing occasional 2/3 horizontal screen wrap when WinCE TouchFLO leaves RGB888 set
+
+## 2. Userspace SMD Channel -> TTY Discovery
+/sys/class/tty/ttyRPMSG*/device/smd_channel (plus smd_state):
+  /dev/ttyRPMSG0 -> DS (cid=0 tx=OPENED rx=OPENED fifo=8192 tx_used=0 rx_avail=0)
+  /dev/ttyRPMSG1 -> DIAG (cid=1 tx=OPENED rx=OPENED fifo=32768 tx_used=0 rx_avail=0)
+  /dev/ttyRPMSG2 -> CONTROL (cid=5 tx=OPENED rx=OPENED fifo=8192 tx_used=0 rx_avail=0)
+  /dev/ttyRPMSG3 -> DATA1 (cid=7 tx=OPENED rx=OPENED fifo=32768 tx_used=0 rx_avail=0)
+  /dev/ttyRPMSG4 -> DATA2 (cid=8 tx=OPENED rx=OPENED fifo=32768 tx_used=0 rx_avail=0)
+  /dev/ttyRPMSG5 -> DATA3 (cid=9 tx=OPENED rx=OPENED fifo=32768 tx_used=0 rx_avail=0)
+  /dev/ttyRPMSG6 -> DATA9 (cid=15 tx=OPENED rx=OPENED fifo=8192 tx_used=0 rx_avail=0)
+  /dev/ttyRPMSG7 -> GPSNMEA (cid=27 tx=OPENED rx=OPENED fifo=8192 tx_used=0 rx_avail=0)
+
+## 3. Field Mode: Wi-Fi + Wireless ADB (:5555) + CRNG Seeder + NTP + XTRA
+- gkiw-rhodium-seed-rng seeds kernel CRNG at boot (7.22s crng init done) so armel
+  wpa_supplicant/OpenSSL getrandom() does not block on ARM1136 (no HWRNG).
+- Wi-Fi (BCM4325 SDIO, wlan0): WPA2-PSK CCMP associated + DHCP lease obtained at t=10.94s.
+- Wireless ADB: gkiw-adbd --tcp listening on :5555 independently of USB FunctionFS;
+  verified via `adb connect <wifi-ip>:5555` and live shell session (TX > 4.1 MiB, uptime > 94s).
+- NTP + DEX RTC + gpsOneXTRA (gkiw-rhodium-agps):
+    /run/gkiw-agps-status: NTP_OK XTRA_OK(41013B)
+    ntp: time.cloudflare.com rtt=28ms -> 1797615267.043592265
+    ntp: system clock set to 2026-12-18T17:34:27Z
+    rhodium-agps: NTP synced: 2026-12-18 17:34:27 UTC
+    rhodium-agps: downloaded http://xtrapath1.izatcloud.net/xtra.bin (41013 bytes)
+    rhodium-agps: injected XTRA (41013 bytes) from http://xtrapath1.izatcloud.net/xtra.bin
+  Note: Hardware DEX RTC updated via `hwclock -w` (rtc0=1797615350). PDAPI proc 30
+  (inject_time) is kept opt-in because stock Rhodium AMSS page-faults (0xaddeadde in SM_TM)
+  when NV_GPS1_XTRA_TIME_INFO_ENABLED is unset.
+
+## 4. GNSS Status & Live 1 Hz NMEA Stream (/dev/ttyRPMSG7 -> /tmp/gnss-nmea.log)
+/sys/bus/platform/devices/soc:gnss/status:
+  enabled=1 ready=1 pd_cid=0xda3 xtra_cid=0x1f40 cbs=297 start_rc=1 time_rc=0 time_ms=0 xtra_rc=0 xtra_bytes=41013 xtra_parts=107 xtra_fmt=1
+
+gkiw-rhodium-gnss-screen: running on /dev/dri/card0 (480x800 RGB565 DRM dumb buffer + DIRTYFB),
+stamping /gkiw-field-heartbeat and logging raw NMEA to /tmp/gnss-nmea.log (20,748 bytes at t=94s):
+  $GPGSV,4,1,16,16,,,,26,,,,13,,,,14,,,*7F
+  $GPGSV,4,2,16,25,,,,08,,,,09,,,,32,,,*7F
+  $GPGSV,4,3,16,24,,,,29,,,,05,,,,18,,,*78
+  $GPGSV,4,4,16,22,,,,04,,,,11,,,,17,,,*7C
+  $GPGGA,,,,,,0,,,,,,,,*66
+  $GPVTG,,T,,M,,N,,K,N*2C
+  $GPRMC,,V,,,,,,,,,,N*53
+  $GPGSA,A,1,,,,,,,,,,,,,,,*1E
+
+Battery & RTC healthy (DEX active): voltage_uv=4161000 capacity=97% rtc=1797615350
