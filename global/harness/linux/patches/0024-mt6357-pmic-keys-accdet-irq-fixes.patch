@@ -1,0 +1,61 @@
+diff --git a/drivers/input/keyboard/mtk-pmic-keys.c b/drivers/input/keyboard/mtk-pmic-keys.c
+index f8e3e25c1..922c54753 100644
+--- a/drivers/input/keyboard/mtk-pmic-keys.c
++++ b/drivers/input/keyboard/mtk-pmic-keys.c
+@@ -97,13 +97,13 @@ static const struct mtk_pmic_regs mt6357_regs = {
+ 	.keys_regs[MTK_PMIC_PWRKEY_INDEX] =
+ 		MTK_PMIC_KEYS_REGS(MT6357_TOPSTATUS,
+ 				   0x2, MT6357_PSC_TOP_INT_CON0, 0x5,
+-				   MTK_PMIC_PWRKEY_RST),
++				   MTK_PMIC_MT6331_PWRKEY_RST),
+ 	.keys_regs[MTK_PMIC_HOMEKEY_INDEX] =
+ 		MTK_PMIC_KEYS_REGS(MT6357_TOPSTATUS,
+ 				   0x8, MT6357_PSC_TOP_INT_CON0, 0xa,
+-				   MTK_PMIC_HOMEKEY_RST),
++				   MTK_PMIC_MT6331_HOMEKEY_RST),
+ 	.pmic_rst_reg = MT6357_TOP_RST_MISC,
+-	.rst_lprst_mask = MTK_PMIC_RST_DU_MASK,
++	.rst_lprst_mask = MTK_PMIC_MT6331_RST_DU_MASK,
+ 	.key_release_irq = true,
+ };
+ 
+diff --git a/drivers/mfd/mt6358-irq.c b/drivers/mfd/mt6358-irq.c
+index 74cf20843..0987a4ef0 100644
+--- a/drivers/mfd/mt6358-irq.c
++++ b/drivers/mfd/mt6358-irq.c
+@@ -264,12 +264,16 @@ int mt6358_irq_init(struct mt6397_chip *chip)
+ 	if (!irqd->cache_hwirq)
+ 		return -ENOMEM;
+ 
+-	/* Disable all interrupts for initializing */
++	/* Disable and clear all interrupts for initializing */
+ 	for (i = 0; i < irqd->num_top; i++) {
+-		for (j = 0; j < irqd->pmic_ints[i].num_int_regs; j++)
++		for (j = 0; j < irqd->pmic_ints[i].num_int_regs; j++) {
+ 			regmap_write(chip->regmap,
+ 				     irqd->pmic_ints[i].en_reg +
+ 				     irqd->pmic_ints[i].en_reg_shift * j, 0);
++			regmap_write(chip->regmap,
++				     irqd->pmic_ints[i].sta_reg +
++				     irqd->pmic_ints[i].sta_reg_shift * j, 0xffff);
++		}
+ 	}
+ 
+ 	chip->irq_domain = irq_domain_create_linear(dev_fwnode(chip->dev), irqd->num_pmic_irqs,
+diff --git a/sound/soc/codecs/mt6357-accdet.c b/sound/soc/codecs/mt6357-accdet.c
+index 111111111..222222222 100644
+--- a/sound/soc/codecs/mt6357-accdet.c
++++ b/sound/soc/codecs/mt6357-accdet.c
+@@ -666,9 +666,9 @@ static int mt6357_accdet_probe(struct platform_device *pdev)
+ 		irq_set_irq_type(priv->eint_irq, opposite_pol);
+ 	}
+ 
+-	ret = devm_request_irq(&pdev->dev, priv->eint_irq,
+-			       mt6357_accdet_eint_irq, 0,
+-			       "mt6357-accdet-eint", priv);
++	ret = devm_request_threaded_irq(&pdev->dev, priv->eint_irq, NULL,
++					mt6357_accdet_eint_irq, IRQF_ONESHOT,
++					"mt6357-accdet-eint", priv);
+ 	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret,
+ 				     "failed to request AP EINT irq\n");
