@@ -166,6 +166,19 @@
 		gauge@4000 {
 			compatible = "qcom,pmi8950-fg";
 			reg = <0x4000>;
+			/*
+			 * Stock itech-3000mah battery profile (qcom,fg-profile-data
+			 * from the QRD DTB in the Archos OTA boot.img; the Archos
+			 * 55 Diamond Selfie ships a 3000 mAh cell).  Programmed
+			 * into the FG SRAM at probe so the gauge algorithm runs
+			 * and voltage_now/capacity come alive.
+			 */
+			qcom,profile-data = <
+				0xf0836b7d 0x6681ec77 0x4383e35a 0x7c81338d 0xe181ec98 0x7bb5f8bb 0x5b12e283 0x4a7c6380
+				0xcf755083 0xfd5a8382 0xe68e1282 0xb69a1abe 0xbecb550e 0x960be05a 0xce6e71fd 0x2a317e47
+				0xcf400000 0xdb450f32 0xaf310000 0x00 0x00 0xe36a6069 0x9e6d4783 0x137c2370
+				0xb748f80 0xdb751768 0xba75bfb3 0x215b69b5 0x6ca0710c 0x2800ff36 0xf0113003 0x0e
+			>;
 		};
 	};
 };

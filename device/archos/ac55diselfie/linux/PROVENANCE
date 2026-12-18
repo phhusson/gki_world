@@ -40,10 +40,13 @@ sources:
       the 32/8-entry current tables (PMI8950 uses the "8994" tables) and
       the float-voltage encoding (incl. the 6-bit field limit -- the
       stock "very high range" 0x4C base aliases away through
-      VFLOAT_MASK).  The FG restart/profile-programming sequence
-      (profile @0x4C0, integrity @0x53C, SOC_RESTART/SOC_BOOT_MOD,
-      FIRST_EST_DONE) is researched here for the upcoming profile-
-      programming step (evidence/charge-control).
+      VFLOAT_MASK).  The FG SRAM data map (voltage 0x5cc bytes 1-2,
+      current 0x5cc byte 3 + 0x5d0 byte 0, temp 0x550 bytes 2-3), the
+      profile-load + fg_do_restart sequence (profile @0x4C0, integrity
+      @0x53C, SOC_BOOT_MOD/SOC_RESTART, FIRST_EST_DONE) and the monotonic
+      SOC shadow pair + capacity scaling are likewise from qpnp-fg.c
+      (evidence/charge-control).  Note: the 2ndstage U-Boot driver's
+      voltage offset (0x5c0) is wrong per this map -- see the evidence.
 notes: >-
   The patches apply in numeric order to a pristine v7.3.6 checkout via
   linux/build-linux.sh (idempotent: git apply --check, then

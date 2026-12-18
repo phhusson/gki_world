@@ -1,8 +1,9 @@
-# Charge control (PMI8950 SMBCHG) — third battery pass
+# Charge control (PMI8950 SMBCHG + FG profile programming) — third battery pass
 
 PLAYBOOK §7.5 continued: after the FG gauge pass (`../battery-fg/`), the
-`qcom-pmi8950-fg` driver gained the SMBCHG charge-control registers.
-Kernel patch 0002 (regenerated) now covers:
+`qcom-pmi8950-fg` driver gained the SMBCHG charge-control registers and
+FG battery-profile programming.  Kernel patch 0002 (regenerated) now
+covers:
 
 | sysfs (on `battery`) | register | note |
 |---|---|---|
@@ -58,9 +59,52 @@ driver (PMI8950 uses the "8994" tables).
 Bootloader defaults restored: `charge_enabled=0 float=4350
 fcc=1000 iterm=250`; board stable under the host-pet watchdog loop.
 
-## Next (charge control, part 2)
+## Part 2: FG profile programming (voltage_now / capacity revived)
 
-FG profile programming via the MEM_IF window (stock `fg-profile-data`
-blob + the restart sequence: profile write @0x4C0, integrity bit @0x53C,
-SOC_RESTART/SOC_BOOT_MOD, FIRST_EST_DONE poll) — expected to revive the
-algorithm voltage/SOC → `voltage_now`/`capacity` in this driver.
+The driver now programs the stock **itech-3000mah** battery profile
+(`qcom,profile-data`, 128 bytes, from the QRD DTB in the Archos OTA
+boot.img) into the FG SRAM at probe and restarts the gauge algorithm on
+it — the stock `qpnp-fg` profile-load + `fg_do_restart` sequence: stop
+any in-progress restart, disable charging, write the blob word-by-word
+through IMA (BYTE_EN + WR_DATA0..3, WR_DATA3 starting the transaction),
+set the integrity bit @0x53C, arm `RESTART_GO|REDO_FIRST_ESTIMATE` with
+`NO_OTP_PROF_RELOAD`, wait for FIRST_EST_DONE (SOC 0x40:0x10 bit5, 5 s
+timeout), disarm, restore charging.  The FG SRAM does not survive
+reboots, so this re-runs every boot (~150 ms) — the same policy as the
+stock driver.
+
+Results (`profile-readings.txt`), stable across two boots:
+
+- `voltage_now` = **4.261 V** (raw 27926-27928 @ 152.588 µV/LSB)
+- `capacity` = **96 %** (SOC shadow pair 0xf6/0xf6, stock scaling)
+- current/temp unchanged (live ADCs), no programming errors
+
+### The voltage offset correction
+
+The earlier "stale garbage voltage" finding was an **offset error**, not
+a missing profile: the gauge's voltage word lives at SRAM **0x5cc bytes
+1-2** (stock `fg_data` map — the same 4-byte word as the current, whose
+byte 3 this driver already read correctly).  The 2ndstage U-Boot driver
+read **0x5c0** instead — a different word — so its sanity check failed
+and it silently fell back to the PM8937 VADC; that is what `battery`
+getvar reported.  With the correct offset the voltage is a live hardware
+reading (the pre-programming debug word at 0x5cc already held 0x6d29 →
+4.264 V), like current and temperature.
+
+`capacity` reads the SOC peripheral's monotonic-SOC **shadow pair**
+(0x40:0x09/0x0a must agree), scaled like the stock `get_prop_capacity`
+(0 → 0 %, 0xff → 100 %, else ((msoc-1)·98)/253 + 1).  The stock driver
+only trusts this register with a profile loaded — hence the programming
+at probe.  Residual uncertainty: a single data point cannot A/B the
+register against an unprogrammed gauge (the pre-programming single-byte
+read was 247, which maps to the same 96 %); the programming sequence
+itself ran clean (no IMA exceptions, FIRST_EST_DONE, integrity set), and
+the value is consistent with the 4.26 V cell.
+
+### Profile choice
+
+The stock DTB carries two profiles (itech-3000mah, batt-id 100 kΩ;
+ascent-3450mah, batt-id 60 kΩ); the stock kernel picks by measured battery
+ID.  The Archos 55 Diamond Selfie ships a 3000 mAh cell, so itech-3000mah
+is programmed; a wrong pick would only skew SOC estimates, not charge
+safety (float/termination come from the CHGR registers).

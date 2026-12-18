@@ -1,9 +1,9 @@
 diff --git a/Documentation/devicetree/bindings/power/supply/qcom,pmi8950-fg.yaml b/Documentation/devicetree/bindings/power/supply/qcom,pmi8950-fg.yaml
 new file mode 100644
-index 000000000..cf48bfc94
+index 000000000..7d8301209
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/power/supply/qcom,pmi8950-fg.yaml
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,76 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +%YAML 1.2
 +---
@@ -42,6 +42,16 @@ index 000000000..cf48bfc94
 +      Anchor for the node: the FG SOC peripheral base (0x4000 on USID 2).
 +      The driver addresses the PMIC-wide SPMI regmap provided by the
 +      parent PMIC device directly.
++
++  qcom,profile-data:
++    $ref: /schemas/types.yaml#/definitions/uint32-array
++    minItems: 32
++    maxItems: 32
++    description:
++      Battery profile (128 bytes) programmed into the FG SRAM at probe,
++      followed by a gauge restart on it (stock qpnp-fg profile-load +
++      fg_do_restart sequence).  Without it the gauge runs on OTP defaults
++      and voltage_now/capacity stay stale (read as unavailable).
 +
 +required:
 +  - compatible
@@ -108,10 +118,10 @@ index f3c0d1006..ad1e2623a 100644
  obj-$(CONFIG_CHARGER_BQ2415X)	+= bq2415x_charger.o
 diff --git a/drivers/power/supply/qcom-pmi8950-fg.c b/drivers/power/supply/qcom-pmi8950-fg.c
 new file mode 100644
-index 000000000..49ddd059a
+index 000000000..acf8ffe62
 --- /dev/null
 +++ b/drivers/power/supply/qcom-pmi8950-fg.c
-@@ -0,0 +1,847 @@
+@@ -0,0 +1,1214 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal battery gauge and charger status for the PMI8950 PMIC
@@ -146,6 +156,7 @@ index 000000000..49ddd059a
 +#include <linux/math64.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
++#include <linux/of.h>
 +#include <linux/platform_device.h>
 +#include <linux/power_supply.h>
 +#include <linux/regmap.h>
@@ -160,18 +171,23 @@ index 000000000..49ddd059a
 + * and the float-voltage encoding are ported from the stock
 + * qpnp-smbcharger driver (PMI8950 uses the "8994" tables).
 + *
-+ * NOTE: still no voltage_now / capacity.  The FG algorithm does not run
-+ * with a valid estimate without a programmed battery profile (the stock
-+ * kernel programs one through this same MEM_IF window -- see the stock
-+ * DTB's qcom,fg and qcom,battery-data nodes), so the algorithm-derived
-+ * SRAM voltage word and the SOC register hold stale garbage on this board
-+ * (observed: voltage word 2a a8 0f fe -> 0.61 V against a 4.37 V rail;
-+ * MONOTONIC_SOC = 247).  The hardware-ADC readings (current, temperature)
-+ * are live and kept.  Battery voltage comes from the PM8937 VADC instead:
-+ * the qcom-spmi-vadc IIO "vph_pwr" channel reports the rail directly,
-+ * which is also what the 2ndstage U-Boot's `battery` getvar falls back to
-+ * (its FG voltage read fails the same sanity check).  FG profile
-+ * programming (which would revive voltage/SOC) is the next step.
++ * The DT may carry a battery profile (qcom,profile-data, 128 bytes -- the
++ * stock itech-3000mah blob from the QRD DTB); at probe the driver programs
++ * it into the FG SRAM through the same IMA window and restarts the gauge
++ * algorithm on it (stock qpnp-fg's profile-load + fg_do_restart sequence).
++ * The FG SRAM does not survive reboots, so the programming re-runs every
++ * boot (~150 ms).
++ *
++ * voltage_now reads the gauge's voltage word at SRAM 0x5cc bytes 1-2 (the
++ * stock fg_data map).  The 2ndstage U-Boot driver used 0x5c0 instead -- a
++ * different word -- so its sanity check failed and it silently fell back
++ * to the PM8937 VADC; with the correct offset the voltage is a live
++ * reading (~4.26 V here), like the current/temperature ADCs.  capacity
++ * reads the SOC peripheral's monotonic-SOC shadow pair (0x40:0x09/0x0a,
++ * scaled like the stock get_prop_capacity); the gauge only produces a
++ * trustworthy estimate with the profile programmed, which is why the
++ * programming runs at probe.  Both stay behind sanity checks.  The
++ * PM8937 VADC IIO "vph_pwr" channel remains an independent rail reading.
 + */
 +
 +/* PMI8950 QPNP FG Gen2: MEM_IF @ 0x4400 on USID 2. */
@@ -180,6 +196,7 @@ index 000000000..49ddd059a
 +#define PMI8950_FG_RIF_MEM_ACCESS_REQ	BIT(7)
 +#define PMI8950_FG_IACS_SLCT		BIT(5)
 +#define PMI8950_FG_MEM_INTF_CTL		0x51
++#define PMI8950_FG_MEM_INTF_CTL_WR	BIT(6)	/* INTF_CTL_WR_EN */
 +#define PMI8950_FG_IMA_CFG		0x52
 +#define PMI8950_FG_IMA_SRC_SLCT	BIT(3)
 +#define PMI8950_FG_IMA_CLR		BIT(2)
@@ -189,14 +206,36 @@ index 000000000..49ddd059a
 +#define PMI8950_FG_IMA_ERR_MASK		(BIT(0) | BIT(1) | BIT(3) | BIT(4) | \
 +					 BIT(5) | BIT(6) | BIT(7))
 +#define PMI8950_FG_IMA_HW_STS		0x56
++#define PMI8950_FG_IMA_BYTE_EN		0x60
 +#define PMI8950_FG_MEM_INTF_ADDR_LSB	0x61
 +#define PMI8950_FG_MEM_INTF_ADDR_MSB	0x62
 +#define PMI8950_FG_MEM_INTF_WR_DATA0	0x63
 +#define PMI8950_FG_MEM_INTF_RD_DATA0	0x67
 +
++/*
++ * PMI8950 QPNP FG Gen2: SOC @ 0x4000.  The restart/first-estimate controls
++ * live in the SOC peripheral (stock qpnp-fg: SOC_BOOT_MOD/SOC_RESTART);
++ * MONOTONIC_SOC is a 2-byte shadow pair at 0x09/0x0a.
++ */
++#define PMI8950_FG_SOC_PID		0x40
++#define PMI8950_FG_SOC_BOOT_MOD		0x50
++#define PMI8950_FG_NO_OTP_PROF_RELOAD	BIT(6)
++#define PMI8950_FG_SOC_RESTART		0x51
++#define PMI8950_FG_REDO_FIRST_ESTIMATE	BIT(3)
++#define PMI8950_FG_RESTART_GO		BIT(0)
++#define PMI8950_FG_SOC_INT_RT_STS	0x10
++#define PMI8950_FG_FIRST_EST_DONE	BIT(5)
++#define PMI8950_FG_MONOTONIC_SOC	0x09
++
 +#define PMI8950_FG_SRAM_BATT_TEMP	0x550	/* bytes 2-3, 1/16 K */
++#define PMI8950_FG_SRAM_VOLTAGE	0x5cc	/* bytes 1-2 (stock fg_data map;
++						 * same word as the current's
++						 * byte 3 + 0x5d0 byte 0) */
 +#define PMI8950_FG_SRAM_CURRENT_LO	0x5cc	/* byte 3 (0x5cf) */
 +#define PMI8950_FG_SRAM_CURRENT_HI	0x5d0	/* byte 0 */
++#define PMI8950_FG_SRAM_PROFILE		0x4c0	/* 128 bytes */
++#define PMI8950_FG_SRAM_INTEGRITY	0x53c	/* byte 0 = programmed */
++#define PMI8950_FG_PROFILE_LEN		128
 +
 +/* 5.0 A / 32768 = 152.58789 uA/LSB. */
 +#define PMI8950_FG_VI_LSB_NANO		152588
@@ -465,6 +504,93 @@ index 000000000..49ddd059a
 +	return ret;
 +}
 +
++/*
++ * Write a 4-byte aligned word to the PMI8950 FG SRAM via MEM_IF/IMA.
++ * Mirrors fg_sram_read_once's access cycle (request -> configure -> address
++ * -> data -> exception check -> release); the WR_DATA3 write starts the
++ * SRAM transaction (stock qpnp-fg: __fg_interleaved_mem_write).
++ */
++static int fg_sram_write_word(struct pmi8950_fg *fg, u16 addr,
++			      const u8 data[4])
++{
++	u8 exp = 0, hw = 0;
++	int i, ret;
++
++	ret = fg_read(fg, FG_ADDR(PMI8950_FG_MEM_IF_PID,
++				  PMI8950_FG_IMA_EXP_STS), &exp);
++	if (ret)
++		return ret;
++	ret = fg_read(fg, FG_ADDR(PMI8950_FG_MEM_IF_PID,
++				  PMI8950_FG_IMA_HW_STS), &hw);
++	if (ret)
++		return ret;
++	if ((exp & PMI8950_FG_IMA_ERR_MASK) || (hw & 0x0f) != (hw >> 4)) {
++		ret = fg_iacs_clear(fg);
++		if (ret)
++			return ret;
++	}
++
++	ret = fg_write(fg, FG_ADDR(PMI8950_FG_MEM_IF_PID,
++				   PMI8950_FG_MEM_INTF_CFG),
++		       PMI8950_FG_RIF_MEM_ACCESS_REQ | PMI8950_FG_IACS_SLCT);
++	if (ret)
++		return ret;
++
++	usleep_range(100, 200);
++	ret = fg_wait_iacs_rdy(fg);
++	if (ret)
++		goto release;
++
++	/* Write mode, single word. */
++	ret = fg_write(fg, FG_ADDR(PMI8950_FG_MEM_IF_PID,
++				   PMI8950_FG_MEM_INTF_CTL),
++		       PMI8950_FG_MEM_INTF_CTL_WR);
++	if (ret)
++		goto release;
++	ret = fg_write(fg, FG_ADDR(PMI8950_FG_MEM_IF_PID,
++				   PMI8950_FG_MEM_INTF_ADDR_LSB), addr & 0xff);
++	if (ret)
++		goto release;
++	ret = fg_write(fg, FG_ADDR(PMI8950_FG_MEM_IF_PID,
++				   PMI8950_FG_MEM_INTF_ADDR_MSB),
++		       (addr >> 8) & 0xff);
++	if (ret)
++		goto release;
++
++	/* Allow the FG clock domain to latch ADDR_MSB and drop IACS_RDY. */
++	usleep_range(500, 600);
++	ret = fg_wait_iacs_rdy(fg);
++	if (ret)
++		goto release;
++
++	/* All four byte lanes enabled; WR_DATA3 starts the write. */
++	ret = fg_write(fg, FG_ADDR(PMI8950_FG_MEM_IF_PID,
++				   PMI8950_FG_IMA_BYTE_EN), 0x0f);
++	if (ret)
++		goto release;
++	for (i = 0; i < 4; i++) {
++		ret = fg_write(fg, FG_ADDR(PMI8950_FG_MEM_IF_PID,
++					   PMI8950_FG_MEM_INTF_WR_DATA0 + i),
++			       data[i]);
++		if (ret)
++			goto release;
++	}
++
++	usleep_range(100, 200);
++	fg_wait_iacs_rdy(fg);
++	if (!fg_read(fg, FG_ADDR(PMI8950_FG_MEM_IF_PID,
++				 PMI8950_FG_IMA_EXP_STS), &exp) &&
++	    (exp & PMI8950_FG_IMA_ERR_MASK)) {
++		fg_iacs_clear(fg);
++		ret = -EIO;
++	}
++
++release:
++	fg_write(fg, FG_ADDR(PMI8950_FG_MEM_IF_PID, PMI8950_FG_MEM_INTF_CFG),
++		 0x00);
++	return ret;
++}
++
 +static int fg_current_ua(struct pmi8950_fg *fg, int *ua)
 +{
 +	u8 w0[4], w1[4];
@@ -546,6 +672,236 @@ index 000000000..49ddd059a
 +	return 0;
 +}
 +
++/*
++ * Battery voltage from the gauge's SRAM voltage word (0x5cc bytes 1-2,
++ * 5 V / 32768 per LSB -- the stock fg_data map, same word as the current's
++ * high byte).  A live hardware reading like current/temperature; the
++ * sanity window rejects implausible values.  (The 2ndstage U-Boot driver
++ * read 0x5c0 instead -- a different word -- which is why its own sanity
++ * check failed and it fell back to the PM8937 VADC.)
++ */
++static int fg_voltage_uv(struct pmi8950_fg *fg, int *uv)
++{
++	u8 word[4];
++	u16 raw;
++	int ret;
++
++	ret = fg_sram_read(fg, PMI8950_FG_SRAM_VOLTAGE, word);
++	if (ret)
++		return ret;
++
++	raw = (u16)((word[2] << 8) | word[1]);
++	*uv = (int)div_u64((u64)raw * PMI8950_FG_VI_LSB_NANO, 1000);
++	if (*uv < 2500000 || *uv > 5200000)
++		return -ENODATA;
++	return 0;
++}
++
++/*
++ * Monotonic SOC from the SOC peripheral's shadow pair (0x09/0x0a must
++ * agree -- stock qpnp-fg: get_monotonic_soc_raw), scaled like the stock
++ * get_prop_capacity: 0 -> empty, 0xff -> full, otherwise
++ * ((msoc - 1) * 98) / 253 + 1.  The raw register holds garbage (observed:
++ * 247) until a profile is programmed; the shadow check hides torn reads.
++ */
++static int fg_soc_percent(struct pmi8950_fg *fg, int *soc)
++{
++	u8 lo, hi;
++	int ret, i;
++
++	for (i = 0; i < 5; i++) {
++		ret = fg_read(fg, FG_ADDR(PMI8950_FG_SOC_PID,
++					  PMI8950_FG_MONOTONIC_SOC), &lo);
++		if (ret)
++			return ret;
++		ret = fg_read(fg, FG_ADDR(PMI8950_FG_SOC_PID,
++					  PMI8950_FG_MONOTONIC_SOC + 1), &hi);
++		if (ret)
++			return ret;
++		if (lo == hi)
++			break;
++		msleep(10);
++	}
++	if (lo != hi)
++		return -ENODATA;
++
++	if (lo == 0)
++		*soc = 0;
++	else if (lo == 0xff)
++		*soc = 100;
++	else
++		*soc = DIV_ROUND_CLOSEST((lo - 1) * 98, 253) + 1;
++	return 0;
++}
++
++/*
++ * Program the DT battery profile into the FG SRAM and restart the gauge
++ * algorithm on it (stock qpnp-fg: fg_do_restart + the profile write path).
++ * Sequence: stop any in-progress restart, disable charging, write the 128
++ * bytes word by word through IMA, set the profile-integrity bit, then arm
++ * RESTART_GO|REDO_FIRST_ESTIMATE with NO_OTP_PROF_RELOAD so the gauge
++ * reloads from SRAM instead of OTP, and wait for FIRST_EST_DONE.  Charging
++ * is restored to its prior state even on failure.
++ */
++static int fg_program_profile(struct pmi8950_fg *fg)
++{
++	u8 blob[PMI8950_FG_PROFILE_LEN];
++	u8 word[4], reg, cmd_chg;
++	bool chg_was_disabled;
++	int i, ret, timeout;
++
++	if (of_property_read_variable_u8_array(fg->dev->of_node,
++			"qcom,profile-data", blob, 0,
++			PMI8950_FG_PROFILE_LEN) < PMI8950_FG_PROFILE_LEN)
++		return 0;	/* no profile in DT: nothing to do */
++
++	/* Skip when the SRAM already holds exactly this profile. */
++	for (i = 0; i < PMI8950_FG_PROFILE_LEN / 4; i++) {
++		ret = fg_sram_read(fg, PMI8950_FG_SRAM_PROFILE + i * 4, word);
++		if (ret)
++			return ret;
++		if (memcmp(word, &blob[i * 4], 4))
++			break;
++	}
++	if (i == PMI8950_FG_PROFILE_LEN / 4) {
++		ret = fg_sram_read(fg, PMI8950_FG_SRAM_INTEGRITY, word);
++		if (ret)
++			return ret;
++		if (word[0] & 1) {
++			dev_info(fg->dev,
++				 "FG profile already programmed, skipping\n");
++			return 0;
++		}
++	}
++
++	dev_info(fg->dev, "programming FG profile (%d bytes)...\n",
++		 PMI8950_FG_PROFILE_LEN);
++
++	/* Stop any in-progress restart; allow the OTP-reload bit to clear. */
++	ret = fg_read(fg, FG_ADDR(PMI8950_FG_SOC_PID, PMI8950_FG_SOC_BOOT_MOD),
++		      &reg);
++	if (ret)
++		return ret;
++	fg_write(fg, FG_ADDR(PMI8950_FG_SOC_PID, PMI8950_FG_SOC_BOOT_MOD),
++		 reg & ~PMI8950_FG_NO_OTP_PROF_RELOAD);
++	fg_write(fg, FG_ADDR(PMI8950_FG_SOC_PID, PMI8950_FG_SOC_RESTART), 0);
++
++	/* Disable charging for the FG cycle; remember the prior state. */
++	ret = fg_read(fg, FG_ADDR(PMI8950_BATIF_PID, PMI8950_BATIF_CMD_CHG),
++		      &cmd_chg);
++	if (ret)
++		return ret;
++	chg_was_disabled = !!(cmd_chg & PMI8950_BATIF_EN_BAT_CHG);
++	fg_write(fg, FG_ADDR(PMI8950_BATIF_PID, PMI8950_BATIF_CMD_CHG),
++		 cmd_chg | PMI8950_BATIF_EN_BAT_CHG);
++
++	/* Let the SRAM current settle with charging off (stock waits for a
++	 * valid, non-charging current before restarting). */
++	for (i = 0; i < 20; i++) {
++		int ua;
++
++		if (!fg_current_ua(fg, &ua)) {
++			dev_info(fg->dev, "charging off, current %d uA\n", ua);
++			break;
++		}
++		msleep(100);
++	}
++
++	/* Write the profile, retrying the whole blob a few times. */
++	for (timeout = 0; timeout < 3; timeout++) {
++		ret = 0;
++		for (i = 0; i < PMI8950_FG_PROFILE_LEN / 4; i++) {
++			ret = fg_sram_write_word(fg,
++						 PMI8950_FG_SRAM_PROFILE + i * 4,
++						 &blob[i * 4]);
++			if (ret)
++				break;
++		}
++		if (!ret)
++			break;
++		dev_err(fg->dev, "profile write attempt %d failed at word %d: %d\n",
++			timeout, i, ret);
++	}
++	if (ret)
++		goto reenable;
++
++	/* Set the profile-integrity bit (byte 0 of the word at 0x53c). */
++	ret = fg_sram_read(fg, PMI8950_FG_SRAM_INTEGRITY, word);
++	if (ret)
++		goto reenable;
++	word[0] |= 1;
++	ret = fg_sram_write_word(fg, PMI8950_FG_SRAM_INTEGRITY, word);
++	if (ret)
++		goto reenable;
++
++	/* Restart the gauge on the SRAM profile (not OTP). */
++	ret = fg_read(fg, FG_ADDR(PMI8950_FG_SOC_PID, PMI8950_FG_SOC_BOOT_MOD),
++		      &reg);
++	if (ret)
++		goto reenable;
++	fg_write(fg, FG_ADDR(PMI8950_FG_SOC_PID, PMI8950_FG_SOC_BOOT_MOD),
++		 reg | PMI8950_FG_NO_OTP_PROF_RELOAD);
++	fg_write(fg, FG_ADDR(PMI8950_FG_SOC_PID, PMI8950_FG_SOC_RESTART),
++		 PMI8950_FG_REDO_FIRST_ESTIMATE | PMI8950_FG_RESTART_GO);
++
++	/* Wait for the first estimate (stock PROFILE_LOAD_TIMEOUT_MS = 5 s). */
++	for (timeout = 0; timeout < 50; timeout++) {
++		u8 sts;
++
++		msleep(100);
++		if (fg_read(fg, FG_ADDR(PMI8950_FG_SOC_PID,
++					PMI8950_FG_SOC_INT_RT_STS), &sts))
++			continue;
++		if (sts & PMI8950_FG_FIRST_EST_DONE)
++			break;
++	}
++	if (timeout >= 50)
++		dev_err(fg->dev,
++			"FG first estimate did not complete within 5 s\n");
++	else
++		dev_info(fg->dev, "FG first estimate done (~%d ms)\n",
++			 timeout * 100);
++
++	/* Disarm the restart so the gauge does not keep restarting. */
++	ret = fg_read(fg, FG_ADDR(PMI8950_FG_SOC_PID, PMI8950_FG_SOC_BOOT_MOD),
++		      &reg);
++	if (!ret)
++		fg_write(fg, FG_ADDR(PMI8950_FG_SOC_PID,
++				     PMI8950_FG_SOC_BOOT_MOD),
++			 reg & ~PMI8950_FG_NO_OTP_PROF_RELOAD);
++	fg_write(fg, FG_ADDR(PMI8950_FG_SOC_PID, PMI8950_FG_SOC_RESTART), 0);
++
++	/* Verification: log the raw voltage/SOC the gauge now reports. */
++	{
++		u8 vword[4], soc_lo, soc_hi;
++
++		if (!fg_sram_read(fg, PMI8950_FG_SRAM_VOLTAGE, vword) &&
++		    !fg_read(fg, FG_ADDR(PMI8950_FG_SOC_PID,
++					 PMI8950_FG_MONOTONIC_SOC), &soc_lo) &&
++		    !fg_read(fg, FG_ADDR(PMI8950_FG_SOC_PID,
++					 PMI8950_FG_MONOTONIC_SOC + 1),
++			    &soc_hi)) {
++			u16 vraw = (u16)((vword[2] << 8) | vword[1]);
++
++			dev_info(fg->dev,
++				 "post-program: voltage raw=%u (%d mV), soc=%02x/%02x\n",
++				 vraw,
++				 (int)div_u64((u64)vraw *
++					     PMI8950_FG_VI_LSB_NANO, 1000) / 1000,
++				 soc_lo, soc_hi);
++		}
++	}
++
++reenable:
++	if (!chg_was_disabled) {
++		fg_read(fg, FG_ADDR(PMI8950_BATIF_PID, PMI8950_BATIF_CMD_CHG),
++			&cmd_chg);
++		fg_write(fg, FG_ADDR(PMI8950_BATIF_PID, PMI8950_BATIF_CMD_CHG),
++			 cmd_chg & ~PMI8950_BATIF_EN_BAT_CHG);
++	}
++	return ret;
++}
++
 +static int fg_battery_get_property(struct power_supply *psy,
 +				   enum power_supply_property psp,
 +				   union power_supply_propval *val)
@@ -555,11 +911,17 @@ index 000000000..49ddd059a
 +
 +	mutex_lock(&fg->lock);
 +	switch (psp) {
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		ret = fg_voltage_uv(fg, &val->intval);
++		break;
 +	case POWER_SUPPLY_PROP_CURRENT_NOW:
 +		ret = fg_current_ua(fg, &val->intval);
 +		break;
 +	case POWER_SUPPLY_PROP_TEMP:
 +		ret = fg_temp_deci(fg, &val->intval);
++		break;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		ret = fg_soc_percent(fg, &val->intval);
 +		break;
 +	case POWER_SUPPLY_PROP_STATUS:
 +		ret = fg_charge_status(fg, NULL, &val->intval);
@@ -840,8 +1202,10 @@ index 000000000..49ddd059a
 +static const enum power_supply_property pmi8950_battery_props[] = {
 +	POWER_SUPPLY_PROP_STATUS,
 +	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 +	POWER_SUPPLY_PROP_CURRENT_NOW,
 +	POWER_SUPPLY_PROP_TEMP,
++	POWER_SUPPLY_PROP_CAPACITY,
 +};
 +
 +static const enum power_supply_property pmi8950_usb_props[] = {
@@ -916,6 +1280,19 @@ index 000000000..49ddd059a
 +
 +	platform_set_drvdata(pdev, fg);
 +	dev_info(&pdev->dev, "PMI8950 gauge + charger status registered\n");
++
++	/*
++	 * Program the DT battery profile into the FG SRAM and restart the
++	 * gauge algorithm on it (no-op without qcom,profile-data).  Runs
++	 * after registration so the gauge stays available even if this
++	 * fails; the voltage/capacity sanity checks hide stale values
++	 * until it succeeds.
++	 */
++	mutex_lock(&fg->lock);
++	ret = fg_program_profile(fg);
++	if (ret)
++		dev_err(&pdev->dev, "FG profile programming failed: %d\n", ret);
++	mutex_unlock(&fg->lock);
 +
 +	/* Log the charge-control state the bootloader left behind. */
 +	mutex_lock(&fg->lock);
