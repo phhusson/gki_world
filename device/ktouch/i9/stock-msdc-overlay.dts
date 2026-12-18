@@ -128,13 +128,13 @@
 				pmic {
 					compatible = "mediatek,mt6357";
 					/*
-					 * MT6357 PMIC IRQ (SPI 175 / 0xaf) is active-low via
-					 * MTK sysirq polarity inverter. Using <&gic> active-high
-					 * causes a ~50k/s IRQ storm that blocks CPU0 idle and
-					 * aborts suspend.
+					 * MT6357 PMIC_INT is wired to virtual EINT 182 (0xb6)
+					 * active-high on &pio (per stock MT6739 dtbo main_pmic
+					 * fragment@50 and pinctrl-mtk-mt6739.h GPIO168/EINT182).
+					 * Wakes SPM directly via R12_EINT_EVENT_B (BIT(6)).
 					 */
-					interrupt-parent = <&sysirq>;
-					interrupts = <0 0xaf 8>;
+					interrupt-parent = <&pio>;
+					interrupts = <182 4>;
 					interrupt-controller;
 					#interrupt-cells = <2>;
 					mediatek,micbias0-microvolt = <1900000>;
@@ -986,6 +986,15 @@
 				reg = <0 0xbfe00000 0 0x40000>;
 				no-map;
 			};
+
+			/*
+			 * Preserve LK's SPM firmware image in DRAM (im_ptr = 0x77ac0044)
+			 * so Linux never overwrites the PCM SRAM fetch buffer.
+			 */
+			spm-reserved@77ac0000 {
+				reg = <0 0x77ac0000 0 0x20000>;
+				no-map;
+			};
 		};
 	};
 
@@ -1292,14 +1301,14 @@
 	};
 
 	/*
-	 * PSCI CPUidle: keep WFI, standby (0x01), and mcdi-cpu (0x10001)
-	 * enabled; disable the MTK SPM-dependent cluster/SODI/DPIDLE states
-	 * that require vendor SPM firmware.
+	 * PSCI CPUidle: keep WFI and standby (0x01) enabled; disable
+	 * mcdi-cpu (0x10001) and cluster/SODI/DPIDLE states because ATF
+	 * CPU power-down warm-boot stalls secondary CPUs after deep suspend.
 	 */
 	fragment@55 {
 		target-path = "/cpus/idle-states/mcdi-cpu";
 		__overlay__ {
-			local-timer-stop;
+			status = "disabled";
 		};
 	};
 
