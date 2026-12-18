@@ -12,8 +12,8 @@
  obj-$(CONFIG_DRM_CIRRUS_QEMU)		+= cirrus-qemu.o
 
 --- a/drivers/gpu/drm/tiny/mt6739_dsi_panel.c	1970-01-01 01:00:00.000000000 +0100
-+++ b/drivers/gpu/drm/tiny/mt6739_dsi_panel.c	2026-12-18 17:38:13.529099537 +0100
-@@ -0,0 +1,651 @@
++++ b/drivers/gpu/drm/tiny/mt6739_dsi_panel.c	2026-12-18 17:40:24.334373861 +0100
+@@ -0,0 +1,734 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MediaTek MT6739 MIPITX0 PHY + DSI0 Host + ST7701S Panel Init Driver
@@ -24,6 +24,7 @@
 + * suspend so the K-Touch i9 display is independent of bootloader (LK) init.
 + */
 +
++#include <linux/backlight.h>
 +#include <linux/delay.h>
 +#include <linux/device.h>
 +#include <linux/gpio/consumer.h>
@@ -38,8 +39,16 @@
 +
 +/* Physical MMIO bases on MT6739 */
 +#define MT6739_MMSYS_BASE		0x14000000
++#define MT6739_DISP_PWM0_BASE		0x1100e000
 +#define MT6739_MIPITX0_BASE		0x11c80000
 +#define MT6739_DSI0_BASE		0x14012000
++
++/* DISP_PWM0 registers (LCD backlight on GPIO85) */
++#define DISP_PWM_EN			0x000
++#define DISP_PWM_COMMIT			0x008
++#define DISP_PWM_CON_0			0x010
++#define DISP_PWM_CON_1			0x014
++#define DISP_PWM_PERIOD			0x03ff
 +
 +/* MMSYS clock gate clear register */
 +#define MMSYS_CG_CLR0			0x108
@@ -132,12 +141,15 @@
 +struct mt6739_dsi_panel {
 +	struct device *dev;
 +	void __iomem *mmsys;
++	void __iomem *pwm;
 +	void __iomem *mipitx;
 +	void __iomem *dsi;
 +	struct gpio_desc *reset_gpio;
 +	struct gpio_desc *bias_gpio;
++	struct backlight_device *bl;
 +	struct mutex lock;
 +	bool enabled;
++	u8 brightness;
 +};
 +
 +struct st7701_cmd {
@@ -473,6 +485,50 @@
 +}
 +
 +/* =========================================================================
++ * DISP_PWM0 Backlight (0x1100e000 -> GPIO85)
++ * ========================================================================= */
++
++static void mt6739_bl_apply(struct mt6739_dsi_panel *dp, u8 level)
++{
++	if (!dp->pwm)
++		return;
++
++	if (level == 0) {
++		writel(0, dp->pwm + DISP_PWM_CON_1);
++		writel(1, dp->pwm + DISP_PWM_COMMIT);
++		writel(0, dp->pwm + DISP_PWM_COMMIT);
++		writel(0, dp->pwm + DISP_PWM_EN);
++		return;
++	}
++
++	{
++		u32 duty = ((u32)level * DISP_PWM_PERIOD) / 255U;
++
++		writel(1, dp->pwm + DISP_PWM_EN);
++		writel((duty << 16) | DISP_PWM_PERIOD, dp->pwm + DISP_PWM_CON_1);
++		writel(1, dp->pwm + DISP_PWM_COMMIT);
++		writel(0, dp->pwm + DISP_PWM_COMMIT);
++	}
++}
++
++static int mt6739_bl_update_status(struct backlight_device *bd)
++{
++	struct mt6739_dsi_panel *dp = bl_get_data(bd);
++	u8 level = backlight_get_brightness(bd);
++
++	mutex_lock(&dp->lock);
++	dp->brightness = level;
++	if (dp->enabled)
++		mt6739_bl_apply(dp, level);
++	mutex_unlock(&dp->lock);
++	return 0;
++}
++
++static const struct backlight_ops mt6739_bl_ops = {
++	.update_status = mt6739_bl_update_status,
++};
++
++/* =========================================================================
 + * ST7701S Panel Power-On / Suspend
 + * ========================================================================= */
 +
@@ -519,15 +575,20 @@
 +		}
 +	}
 +
-+	/* 6. Start 2-lane sync-pulse video mode */
++	/* 6. Start 2-lane sync-pulse video mode & restore backlight */
 +	mt6739_dsi_start_video(dp);
 +	dp->enabled = true;
-+	dev_info(dp->dev, "MT6739 MIPITX0 + DSI0 + ST7701S panel initialized (480x800 @ 60Hz)\n");
++	mt6739_bl_apply(dp, dp->brightness);
++	dev_info(dp->dev, "MT6739 MIPITX0 + DSI0 + ST7701S panel initialized (480x800 @ 60Hz, bl=%u)\n",
++		 dp->brightness);
 +	return 0;
 +}
 +
 +static int mt6739_dsi_panel_disable_locked(struct mt6739_dsi_panel *dp)
 +{
++	/* 0. Turn backlight off before panel sleep */
++	mt6739_bl_apply(dp, 0);
++
 +	/* 1. Stop DSI video stream and return to LP Command Mode */
 +	mt6739_dsi_stop_video(dp);
 +
@@ -629,10 +690,30 @@
 +	mutex_init(&dp->lock);
 +
 +	dp->mmsys  = devm_ioremap(dev, MT6739_MMSYS_BASE, 0x1000);
++	dp->pwm    = devm_ioremap(dev, MT6739_DISP_PWM0_BASE, 0x1000);
 +	dp->mipitx = devm_ioremap(dev, MT6739_MIPITX0_BASE, 0x1000);
 +	dp->dsi    = devm_ioremap(dev, MT6739_DSI0_BASE, 0x1000);
 +	if (!dp->mmsys || !dp->mipitx || !dp->dsi)
 +		return ERR_PTR(-ENOMEM);
++
++	dp->brightness = 200;
++
++	/* Register standard Linux backlight device (/sys/class/backlight/mt6739-backlight) */
++	if (dp->pwm) {
++		struct backlight_properties props = {
++			.type = BACKLIGHT_RAW,
++			.max_brightness = 255,
++			.brightness = dp->brightness,
++		};
++		dp->bl = devm_backlight_device_register(dev, "mt6739-backlight",
++							dev, dp, &mt6739_bl_ops,
++							&props);
++		if (IS_ERR(dp->bl)) {
++			dev_warn(dev, "backlight registration failed (%ld)\n",
++				 PTR_ERR(dp->bl));
++			dp->bl = NULL;
++		}
++	}
 +
 +	/*
 +	 * Detect whether LK already initialized DSI0 in video mode.
@@ -656,7 +737,9 @@
 +
 +	if (lk_active) {
 +		dp->enabled = true;
-+		dev_info(dev, "MT6739 DSI0+MIPITX0 seamless handoff from bootloader (reinit supported)\n");
++		mt6739_bl_apply(dp, dp->brightness);
++		dev_info(dev, "MT6739 DSI0+MIPITX0 seamless handoff from bootloader (reinit supported, bl=%u)\n",
++			 dp->brightness);
 +	} else {
 +		int ret = mt6739_dsi_panel_enable_locked(dp);
 +		if (ret)
