@@ -1261,4 +1261,51 @@
 			bias-gpios = <&pio 16 0>;
 		};
 	};
+
+	/*
+	 * PSCI CPUidle: keep WFI, standby (0x01), and mcdi-cpu (0x10001)
+	 * enabled; disable the MTK SPM-dependent cluster/SODI/DPIDLE states
+	 * that require vendor SPM firmware.
+	 */
+	fragment@55 {
+		target-path = "/cpus/idle-states/mcdi-cpu";
+		__overlay__ {
+			local-timer-stop;
+		};
+	};
+
+	fragment@56 {
+		target-path = "/cpus/idle-states/mcdi-cluster";
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+	fragment@57 {
+		target-path = "/cpus/idle-states/sodi";
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+	fragment@58 {
+		target-path = "/cpus/idle-states/sodi3";
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+	fragment@59 {
+		target-path = "/cpus/idle-states/dpidle";
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+	fragment@60 {
+		target-path = "/cpus/idle-states/suspend";
+		__overlay__ {
+			status = "disabled";
+		};
+	};
 };
