@@ -20,3 +20,23 @@ CONFIG_LEDS_AW2013=y
 # gt5668 chip ID to the in-tree driver).  Built-in (=y): this kernel
 # image carries no modules.
 CONFIG_TOUCHSCREEN_GOODIX=y
+
+# Display pipeline: MDP5 + DSI host 0 + 28nm DSI PHY (board.dts enables
+# the mdss/dsi0/phy nodes; the panel bridge and the WLED4 backlight come
+# with the panel work).  defconfig already enables MDP5/DSI/28NM_PHY/
+# MDSS/PANEL but leaves DRM, DRM_KMS_HELPER and DRM_MSM as modules --
+# this image carries no modules, so force them built-in.
+CONFIG_DRM=y
+CONFIG_DRM_KMS_HELPER=y
+CONFIG_DRM_MSM=y
+CONFIG_DRM_MSM_MDP5=y
+CONFIG_DRM_MSM_DSI=y
+CONFIG_DRM_MSM_DSI_28NM_PHY=y
+# DRM_MSM carries "depends on QCOM_LLCC || QCOM_LLCC=n" (and the same for
+# QCOM_OCMEM/QCOM_COMMAND_DB/QCOM_AOSS_QMP/QCOM_SMEM).  The "|| X=n" tail
+# keeps the dependency true at any value, but with X=m the expression
+# evaluates to m and caps the tristate at m -- olddefconfig then silently
+# demotes DRM_MSM/DRM_KMS_HELPER back to modules.  defconfig ships LLCC and
+# OCMEM as =m, so pin them built-in; the others are already =y.
+CONFIG_QCOM_LLCC=y
+CONFIG_QCOM_OCMEM=y

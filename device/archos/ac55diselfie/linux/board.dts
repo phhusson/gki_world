@@ -5,8 +5,9 @@
  * Development tree: peripheral-mode USB (ChipIdea + 28nm Femto PHY),
  * eMMC on SDCC1 (HS400), microSD on SDCC2, the RPM regulators those
  * need, PM8937/PMI8950 battery monitoring + charge control (out-of-tree
- * qcom-pmi8950-fg, device patch 0002), and ramoops/pstore.  Display,
- * WiFi/BT and the modem are deliberately not populated yet.
+ * qcom-pmi8950-fg, device patch 0002), the display pipeline (MDP5 + DSI
+ * host + PHY, panel pending), and ramoops/pstore.  WiFi/BT and the modem
+ * are deliberately not populated yet.
  *
  * Board IDs come from the stock QRD SKU1 DTB (msm-id 0x126, board-id
  * 0x2000b).  Reserved windows and the memory map are documented in
@@ -306,6 +307,30 @@
 			color = <LED_COLOR_ID_BLUE>;
 		};
 	};
+};
+
+/*
+ * Display pipeline: MDSS top (IRQ domain + MDSS GDSC), the MDP5 display
+ * controller and DSI host 0 with its 28nm PHY.  All exist in
+ * msm8937.dtsi but ship disabled; mdp carries no status of its own and
+ * follows the mdss parent, so only mdss/dsi0/phy need enabling (dsi1
+ * stays off -- the panel hangs off dsi0).  No panel bridge is attached to
+ * the DSI output yet (mdss_dsi0_out has no remote-endpoint), so dsi_bind
+ * has nothing to attach and the DRM card registers only once a panel
+ * bridge lands; this step brings the MDP/DSI/PHY hardware up (clocks,
+ * PHY PLLs, IRQs) and proves the pipeline probes.  The backlight is the
+ * PMI8950 WLED4 (2ndstage "gkiw backlight"), handled with the panel work.
+ */
+&mdss {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	status = "okay";
+};
+
+&mdss_dsi0_phy {
+	status = "okay";
 };
 
 /*

@@ -1,0 +1,32 @@
+# MDP5 + DSI + PHY bring-up -- probe evidence
+# board: Archos 55 Diamond Selfie (AC55DISELFIE), mainline gkiw initramfs
+
+## dmesg -- display lines
+[    0.200343] /soc@0/display-subsystem@1a00000/phy@1a94400: Fixed dependency cycle(s) with /soc@0/clock-controller@1800000
+[    0.200424] /soc@0/clock-controller@1800000: Fixed dependency cycle(s) with /soc@0/display-subsystem@1a00000/phy@1a94400
+[    0.200492] /soc@0/display-subsystem@1a00000/dsi@1a94000: Fixed dependency cycle(s) with /soc@0/display-subsystem@1a00000/display-controller@1a01000
+[    0.200567] /soc@0/display-subsystem@1a00000/display-controller@1a01000: Fixed dependency cycle(s) with /soc@0/display-subsystem@1a00000/dsi@1a94000
+[    0.215963] /soc@0/display-subsystem@1a00000: Fixed dependency cycle(s) with /soc@0/clock-controller@1800000
+[    1.931617] platform 1a01000.display-controller: Adding to iommu group 0
+[    1.950486] msm_dsi_phy 1a94a00.phy: supply vddio not found, using dummy regulator
+[    2.085514] msm_mdp 1a01000.display-controller: No interconnect support may cause display underflows!
+[    2.097088] msm_dsi 1a94000.dsi: supply vdda not found, using dummy regulator
+[    2.098472] msm_dsi 1a94000.dsi: supply vddio not found, using dummy regulator
+
+## bound devices (driver dirs)
+msm-mdss:   1a00000.display-subsystem
+msm_mdp:    1a01000.display-controller
+msm_dsi:    1a94000.dsi
+msm_dsi_phy: 1a94a00.phy
+
+## MDP vsync clock (clk_summary)
+gcc_mdss_vsync_clk  enable=1  rate=19200000  consumer=1a01000.display-controller
+
+## MDSS power domain (pm_genpd_summary)
+mdss_gdsc  on
+
+## DRM card: ABSENT (expected -- no panel bridge on the DSI output)
+ls /dev/dri/ -> No such file or directory
+msm_dsi's dsi_bind() calls devm_drm_of_get_bridge(port 1, ep 0);
+mdss_dsi0_out has no remote-endpoint, so it returns -ENODEV and the
+component master (mdp5) never binds -- no card0 until a panel bridge lands.
