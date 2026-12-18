@@ -1,0 +1,395 @@
+diff --git a/drivers/thermal/mediatek/Kconfig b/drivers/thermal/mediatek/Kconfig
+index d82c86d9b..6ac6f64e0 100644
+--- a/drivers/thermal/mediatek/Kconfig
++++ b/drivers/thermal/mediatek/Kconfig
+@@ -34,4 +34,12 @@ config MTK_LVTS_THERMAL_DEBUGFS
+        help
+          Enable this option to debug the internals of the device driver.
+ 
++config MTK_MT6739_THERMAL
++	tristate "MediaTek MT6739 SoC die and board NTC thermal driver"
++	depends on HAS_IOMEM
++	help
++	  Enable this option to expose the MT6739 SoC die thermal sensors
++	  (CPU, GPU, ABB) and board NTC thermistors (AP, PA) via the
++	  Linux thermal framework.
++
+ endif
+diff --git a/drivers/thermal/mediatek/Makefile b/drivers/thermal/mediatek/Makefile
+index 1c6daa1e6..57240c99e 100644
+--- a/drivers/thermal/mediatek/Makefile
++++ b/drivers/thermal/mediatek/Makefile
+@@ -1,2 +1,3 @@
+ obj-$(CONFIG_MTK_SOC_THERMAL)	+= auxadc_thermal.o
+ obj-$(CONFIG_MTK_LVTS_THERMAL)	+= lvts_thermal.o
++obj-$(CONFIG_MTK_MT6739_THERMAL) += mt6739-thermal.o
+diff --git a/drivers/thermal/mediatek/mt6739-thermal.c b/drivers/thermal/mediatek/mt6739-thermal.c
+new file mode 100644
+index 000000000..c19a7d4ea
+--- /dev/null
++++ b/drivers/thermal/mediatek/mt6739-thermal.c
+@@ -0,0 +1,364 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6739 SoC die & board NTC thermal sensor driver.
++ *
++ * Exposes five thermal zones under /sys/class/thermal:
++ *   - mt6739-cpu   : SoC die TS_MCU1 (APMIXED TS_CON1 mux 0 -> AUXADC CH11)
++ *   - mt6739-gpu   : SoC die TS_MCU2 (APMIXED TS_CON1 mux 1 -> AUXADC CH11)
++ *   - mt6739-abb   : SoC die TS_MCU3/ABB (APMIXED TS_CON1 mux 2 -> AUXADC CH11)
++ *   - board-ap-ntc : Board AP NTC thermistor (AUXADC CH0, 100k NTC / 390k PU)
++ *   - board-pa-ntc : Board PA/MD NTC thermistor (AUXADC CH1, 100k NTC / 390k PU)
++ *
++ * SoC die sensors are factory-calibrated using LK efuse devinfo[102..104]
++ * (matching MT6739 mtk_ts_cpu_noBank.c).
++ */
++
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/thermal.h>
++
++extern int mt6739_devinfo_get(u32 index, u32 *val);
++
++#define AUXADC_PHYS_BASE	0x11001000UL
++#define AUXADC_CON1_SET		0x008
++#define AUXADC_CON1_CLR		0x00c
++#define AUXADC_DAT(ch)		(0x014 + (ch) * 4)
++#define AUXADC_DAT_RDY		BIT(12)
++#define AUXADC_DAT_MASK		0xfff
++
++#define APMIXED_PHYS_BASE	0x1000c000UL
++#define APMIXED_TS_CON1		0x604
++#define TS_CON1_BUF_DIS_MASK	(BIT(5) | BIT(4))
++#define TS_CON1_MUX_MASK	GENMASK(2, 0)
++
++#define AUXADC_CH_AP_NTC	0
++#define AUXADC_CH_PA_NTC	1
++#define AUXADC_CH_DIE_TS	11
++
++/* Board NTC: 100k @ 25C (Beta ~4250K, Murata NCP15WF104F03RC), 390k pull-up to 1.8V */
++#define NTC_PULLUP_OHM		390000
++#define NTC_VREF_MV		1800
++
++struct ntc_point {
++	int temp_mc;
++	u32 ohm;
++};
++
++static const struct ntc_point mt6739_ntc_table[] = {
++	{ -20000, 1151037 },
++	{ -10000,  622149 },
++	{      0,  354663 },
++	{  10000,  209710 },
++	{  15000,  163250 },
++	{  20000,  127770 },
++	{  25000,  100000 },
++	{  30000,   79222 },
++	{  35000,   63167 },
++	{  40000,   50677 },
++	{  45000,   40904 },
++	{  50000,   33195 },
++	{  55000,   27091 },
++	{  60000,   22224 },
++	{  65000,   18323 },
++	{  70000,   15184 },
++	{  75000,   12635 },
++	{  80000,   10566 },
++	{  85000,    8873 },
++	{  90000,    7481 },
++	{ 100000,    5381 },
++	{ 110000,    3926 },
++	{ 120000,    2906 },
++};
++
++enum mt6739_sensor_id {
++	SENS_SOC_CPU = 0,
++	SENS_SOC_GPU,
++	SENS_SOC_ABB,
++	SENS_BOARD_AP_NTC,
++	SENS_BOARD_PA_NTC,
++	SENS_COUNT,
++};
++
++struct mt6739_thermal;
++
++struct mt6739_zone {
++	struct mt6739_thermal *mt;
++	struct thermal_zone_device *tzd;
++	enum mt6739_sensor_id id;
++	const char *name;
++};
++
++struct mt6739_thermal {
++	struct device *dev;
++	void __iomem *auxadc;
++	void __iomem *apmixed;
++	struct mutex lock;
++
++	/* Factory efuse calibration (devinfo[102..104]) */
++	s32 adc_ge;
++	s32 adc_oe;
++	s32 degc_cali;
++	s32 o_slope;
++	s32 o_slope_sign;
++	s32 vts[3]; /* TS_MCU1, TS_MCU2, TS_MCU3 */
++	bool calibrated;
++
++	struct mt6739_zone zones[SENS_COUNT];
++};
++
++static int mt6739_read_auxadc(struct mt6739_thermal *mt, int ch, u32 *raw)
++{
++	u32 val;
++	int ret;
++
++	writel(BIT(ch), mt->auxadc + AUXADC_CON1_CLR);
++	udelay(15);
++	writel(BIT(ch), mt->auxadc + AUXADC_CON1_SET);
++
++	ret = readl_poll_timeout(mt->auxadc + AUXADC_DAT(ch), val,
++				 val & AUXADC_DAT_RDY, 20, 5000);
++	if (ret) {
++		/* Some channels clear RDY on read; accept non-zero value if present */
++		val = readl(mt->auxadc + AUXADC_DAT(ch));
++	}
++	*raw = val & AUXADC_DAT_MASK;
++	return 0;
++}
++
++static int mt6739_die_raw_to_mc(struct mt6739_thermal *mt, int idx, s32 raw)
++{
++	s64 gain, oe, format_1, format_2, x_roomt, tmp;
++	s32 slope_denom;
++
++	if (raw <= 0 || raw >= 4095)
++		return -EIO;
++
++	gain = 10000 + (((s64)(mt->adc_ge - 512) * 10000) >> 12);
++	oe = mt->adc_oe - 512;
++	format_1 = mt->vts[idx] + 3350 - oe;
++	format_2 = ((s64)mt->degc_cali * 10) >> 1;
++	x_roomt = div_s64(((format_1 * 10000) >> 12) * 10000, gain);
++
++	tmp = div_s64((((((s64)raw - oe) * 10000) >> 12) * 10000), gain) - x_roomt;
++	tmp = div_s64(tmp * 1000, 11);
++
++	slope_denom = mt->o_slope_sign ? (165 + mt->o_slope) : (165 - mt->o_slope);
++	if (slope_denom <= 0)
++		slope_denom = 165;
++	tmp = div_s64(tmp, slope_denom);
++
++	return (int)((format_2 - tmp) * 100);
++}
++
++static int mt6739_ntc_raw_to_mc(u32 raw)
++{
++	const struct ntc_point *t = mt6739_ntc_table;
++	int n = ARRAY_SIZE(mt6739_ntc_table);
++	s64 mv, r_ntc;
++	int i;
++
++	if (raw == 0)
++		return t[n - 1].temp_mc;
++	if (raw >= 4095)
++		return t[0].temp_mc;
++
++	mv = div_s64((s64)raw * NTC_VREF_MV, 4096);
++	if (mv >= NTC_VREF_MV)
++		return t[0].temp_mc;
++
++	r_ntc = div_s64((s64)NTC_PULLUP_OHM * mv, NTC_VREF_MV - mv);
++	if (r_ntc >= t[0].ohm)
++		return t[0].temp_mc;
++	if (r_ntc <= t[n - 1].ohm)
++		return t[n - 1].temp_mc;
++
++	for (i = 0; i < n - 1; i++) {
++		if (r_ntc <= t[i].ohm && r_ntc >= t[i + 1].ohm) {
++			s64 dr = t[i].ohm - t[i + 1].ohm;
++			s64 dt = t[i + 1].temp_mc - t[i].temp_mc;
++			s64 off = t[i].ohm - r_ntc;
++
++			return t[i].temp_mc + (int)div_s64(dt * off, dr);
++		}
++	}
++	return 25000;
++}
++
++static int mt6739_thermal_get_temp(struct thermal_zone_device *tzd, int *temp)
++{
++	struct mt6739_zone *z = thermal_zone_device_priv(tzd);
++	struct mt6739_thermal *mt = z->mt;
++	u32 raw = 0;
++	int ret;
++
++	mutex_lock(&mt->lock);
++	if (z->id <= SENS_SOC_ABB) {
++		u32 orig = readl(mt->apmixed + APMIXED_TS_CON1);
++
++		writel((orig & ~(TS_CON1_BUF_DIS_MASK | TS_CON1_MUX_MASK)) | z->id,
++		       mt->apmixed + APMIXED_TS_CON1);
++		usleep_range(300, 500);
++		/* Discard first sample after mux switch, take second */
++		mt6739_read_auxadc(mt, AUXADC_CH_DIE_TS, &raw);
++		udelay(100);
++		ret = mt6739_read_auxadc(mt, AUXADC_CH_DIE_TS, &raw);
++		writel(orig, mt->apmixed + APMIXED_TS_CON1);
++		if (!ret)
++			*temp = mt6739_die_raw_to_mc(mt, z->id, raw);
++	} else {
++		int ch = (z->id == SENS_BOARD_AP_NTC) ?
++			 AUXADC_CH_AP_NTC : AUXADC_CH_PA_NTC;
++
++		ret = mt6739_read_auxadc(mt, ch, &raw);
++		if (!ret)
++			*temp = mt6739_ntc_raw_to_mc(raw);
++	}
++	mutex_unlock(&mt->lock);
++	return ret;
++}
++
++static const struct thermal_zone_device_ops mt6739_thermal_ops = {
++	.get_temp = mt6739_thermal_get_temp,
++};
++
++static const struct thermal_trip mt6739_die_trips[] = {
++	{ .temperature = 85000,  .hysteresis = 2000, .type = THERMAL_TRIP_PASSIVE },
++	{ .temperature = 115000, .hysteresis = 2000, .type = THERMAL_TRIP_CRITICAL },
++};
++
++static const struct thermal_trip mt6739_board_trips[] = {
++	{ .temperature = 65000, .hysteresis = 2000, .type = THERMAL_TRIP_PASSIVE },
++	{ .temperature = 85000, .hysteresis = 2000, .type = THERMAL_TRIP_CRITICAL },
++};
++
++static void mt6739_thermal_load_efuse(struct mt6739_thermal *mt)
++{
++	u32 d102 = 0, d103 = 0, d104 = 0;
++
++	/* Standard MT6739 defaults */
++	mt->adc_ge = 512;
++	mt->adc_oe = 512;
++	mt->degc_cali = 40;
++	mt->o_slope = 0;
++	mt->o_slope_sign = 0;
++	mt->vts[0] = 260;
++	mt->vts[1] = 260;
++	mt->vts[2] = 260;
++
++	if (mt6739_devinfo_get(102, &d102) ||
++	    mt6739_devinfo_get(103, &d103) ||
++	    mt6739_devinfo_get(104, &d104)) {
++		dev_info(mt->dev, "efuse devinfo[102..104] unavailable, using defaults\n");
++		return;
++	}
++
++	if ((d102 >> 28) & 1) {
++		u32 id = (d102 >> 29) & 1;
++
++		mt->adc_oe = d103 & 0x3ff;
++		mt->adc_ge = (d103 >> 10) & 0x3ff;
++		mt->degc_cali = (d103 >> 20) & 0x3f;
++		mt->o_slope = id ? ((d103 >> 26) & 0x3f) : 0;
++		mt->o_slope_sign = (d102 >> 27) & 1;
++		mt->vts[0] = (d102 >> 18) & 0x1ff;
++		mt->vts[1] = (d102 >> 9) & 0x1ff;
++		mt->vts[2] = d102 & 0x1ff;
++		mt->calibrated = true;
++	}
++
++	dev_info(mt->dev,
++		 "efuse cali=%d (d102=%#x d103=%#x d104=%#x) ge=%d oe=%d degc=%d slope=%c%d vts=%d,%d,%d\n",
++		 mt->calibrated, d102, d103, d104,
++		 mt->adc_ge, mt->adc_oe, mt->degc_cali,
++		 mt->o_slope_sign ? '-' : '+', mt->o_slope,
++		 mt->vts[0], mt->vts[1], mt->vts[2]);
++}
++
++static int mt6739_thermal_probe(struct platform_device *pdev)
++{
++	static const char *const names[SENS_COUNT] = {
++		[SENS_SOC_CPU]      = "mt6739-cpu",
++		[SENS_SOC_GPU]      = "mt6739-gpu",
++		[SENS_SOC_ABB]      = "mt6739-abb",
++		[SENS_BOARD_AP_NTC] = "board-ap-ntc",
++		[SENS_BOARD_PA_NTC] = "board-pa-ntc",
++	};
++	struct mt6739_thermal *mt;
++	int i;
++
++	mt = devm_kzalloc(&pdev->dev, sizeof(*mt), GFP_KERNEL);
++	if (!mt)
++		return -ENOMEM;
++
++	mt->dev = &pdev->dev;
++	mutex_init(&mt->lock);
++
++	mt->auxadc = devm_ioremap(&pdev->dev, AUXADC_PHYS_BASE, 0x1000);
++	mt->apmixed = devm_ioremap(&pdev->dev, APMIXED_PHYS_BASE, 0x1000);
++	if (!mt->auxadc || !mt->apmixed)
++		return -ENOMEM;
++
++	mt6739_thermal_load_efuse(mt);
++
++	for (i = 0; i < SENS_COUNT; i++) {
++		const struct thermal_trip *trips =
++			(i <= SENS_SOC_ABB) ? mt6739_die_trips : mt6739_board_trips;
++		int ntrips = (i <= SENS_SOC_ABB) ?
++			ARRAY_SIZE(mt6739_die_trips) : ARRAY_SIZE(mt6739_board_trips);
++
++		mt->zones[i].mt = mt;
++		mt->zones[i].id = i;
++		mt->zones[i].name = names[i];
++		mt->zones[i].tzd = thermal_zone_device_register_with_trips(
++			names[i], trips, ntrips, &mt->zones[i],
++			&mt6739_thermal_ops, NULL, 0, 0);
++		if (IS_ERR(mt->zones[i].tzd)) {
++			dev_warn(&pdev->dev, "failed to register %s: %ld\n",
++				 names[i], PTR_ERR(mt->zones[i].tzd));
++			mt->zones[i].tzd = NULL;
++		} else {
++			thermal_zone_device_enable(mt->zones[i].tzd);
++		}
++	}
++
++	platform_set_drvdata(pdev, mt);
++	dev_info(&pdev->dev, "registered %d MT6739 die & board thermal zones\n",
++		 SENS_COUNT);
++	return 0;
++}
++
++static void mt6739_thermal_remove(struct platform_device *pdev)
++{
++	struct mt6739_thermal *mt = platform_get_drvdata(pdev);
++	int i;
++
++	for (i = 0; i < SENS_COUNT; i++) {
++		if (mt->zones[i].tzd)
++			thermal_zone_device_unregister(mt->zones[i].tzd);
++	}
++}
++
++static const struct of_device_id mt6739_thermal_of_match[] = {
++	{ .compatible = "mediatek,therm_ctrl" },
++	{ .compatible = "mediatek,mt6739-thermal" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6739_thermal_of_match);
++
++static struct platform_driver mt6739_thermal_driver = {
++	.probe = mt6739_thermal_probe,
++	.remove = mt6739_thermal_remove,
++	.driver = {
++		.name = "mt6739-thermal",
++		.of_match_table = mt6739_thermal_of_match,
++	},
++};
++module_platform_driver(mt6739_thermal_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6739 SoC die & board NTC thermal driver");
++MODULE_LICENSE("GPL");
