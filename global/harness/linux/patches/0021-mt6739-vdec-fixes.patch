@@ -1,0 +1,94 @@
+
+--- a/drivers/media/platform/mediatek/mt6739-mdp.c	2026-12-18 17:56:21.447853913 +0100
++++ b/drivers/media/platform/mediatek/mt6739-mdp.c	2026-12-18 17:56:21.450512899 +0100
+@@ -506,6 +506,12 @@
+ 	writel((crop_h << 16) | crop_w, mdp->rdma + MDP_RDMA_MF_SRC_SIZE);
+ 	writel((crop_h << 16) | crop_w, mdp->rdma + MDP_RDMA_MF_CLIP_SIZE);
+ 	writel(0, mdp->rdma + MDP_RDMA_MF_OFFSET_1);
++	/*
++	 * MDP_RDMA0 chroma vertical-upsample line buffer is 320px wide;
++	 * for 4:2:0 sources wider than 320px, enable repeat-only mode (BIT(2))
++	 * in MDP_RDMA_RESV_DUMMY_0 (0x2a0) to prevent RDMA stall.
++	 */
++	writel((sfmt->vsub > 1 && crop_w > 320) ? BIT(2) : 0, mdp->rdma + 0x2a0);
+ 
+ 	/*
+ 	 * Color Space Conversion:
+
+--- a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c	2026-12-18 17:56:21.443971891 +0100
++++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c	2026-12-18 17:56:21.449172536 +0100
+@@ -508,7 +508,7 @@
+ 
+ 	if (!ctx)
+ 		return;
+-	dev_info(vdev->dev, "VDEC job done state %d\n", state);
++	dev_dbg(vdev->dev, "VDEC job done state %d\n", state);
+ 	vdev->running = NULL;
+ 	clk_disable_unprepare(vdev->jpg_clk);
+ 	clk_disable_unprepare(vdev->venc_clk);
+@@ -520,19 +520,6 @@
+ 
+ static const u32 larb1_vc[11] = { 3, 1, 2, 1, 1, 3, 2, 1, 1, 1, 5 };
+ 
+-/* Vendor smi_configuration_mt6739: common init + profile. */
+-static const struct { u32 off, val; } smi_common_init[] = {
+-	{0x100, 0xb}, {0x220, 0x0},
+-	{0x228, 0x6186186}, {0x22c, 0x6186},
+-	{0x308, 0x6186186}, {0x30c, 0x6186},
+-	{0x310, 0x6186186}, {0x314, 0x6186},
+-	{0x318, 0x6186186}, {0x31c, 0x6186},
+-	{0x320, 0x6186186}, {0x324, 0x6186},
+-	{0x300, 0x4f1}, {0x444, 0x1},
+-	{0x104, 0x12f6}, {0x108, 0x1000}, {0x10c, 0x1000},
+-};
+-
+-
+ static void mvdec_device_run(void *priv)
+ {
+ 	struct mvdec_ctx *ctx = priv;
+@@ -618,29 +605,18 @@
+ 	writel(0x1, vdev->larb + 0x40);
+ 	for (i = 0; i < 11; i++)
+ 		writel(larb1_vc[i], vdev->larb + 0x200 + 4 * i);
+-	dev_info(vdev->dev,
+-		 "topckgen cfg0=%08x mfgpll con0=%08x pwr=%08x mmpll con0=%08x pwr=%08x\n",
++	dev_dbg(vdev->dev,
++		"topckgen cfg0=%08x mfgpll con0=%08x pwr=%08x mmpll con0=%08x pwr=%08x\n",
+ 		 readl(vdev->topckgen + 0x40),
+ 		 readl(vdev->apmixed + 0x240), readl(vdev->apmixed + 0x24c),
+ 		 readl(vdev->apmixed + 0x270), readl(vdev->apmixed + 0x27c));
+-	for (i = 0; i < ARRAY_SIZE(smi_common_init); i++)
+-		writel(smi_common_init[i].val,
+-		       vdev->smi_common + smi_common_init[i].off);
+-	/* The stock kernel clears the whole secure M4U translation bank. */
+-	for (i = 0; i < 32; i++)
+-		writel(0, vdev->smi_common + 0xf80 + 4 * i);
+ 	/*
+-	 * The vendor SMI driver (SMI_ZIO) enables the SMI-common gate *and*
+-	 * both GALS bridges for this SoC (smi-common-gals0/gals1).  The VDEC
+-	 * data path crosses them; with only bit 0 on, register accesses work
+-	 * but the VLD fetch stalls forever.
++	 * Do not clobber SMI_COMMON (0x14002000): it is shared with DISP_OVL0
++	 * and MDP (LARB0) and already configured by bootloader/mtk-smi.
++	 * Just ensure SMI_COMMON + GALS bridges are ungated in MMSYS_CG_CLR0.
+ 	 */
+-	dev_info(vdev->dev, "mmsys cg before=%08x set=%08x\n",
+-		 readl(vdev->mmsys + 0x100), readl(vdev->mmsys + 0x104));
+-	writel(BIT(0) | BIT(2) | BIT(3), vdev->mmsys + 0x104);
+-	dev_info(vdev->dev, "mmsys cg after=%08x set=%08x\n",
+-		 readl(vdev->mmsys + 0x100), readl(vdev->mmsys + 0x104));
+-	dev_info(vdev->dev, "gcon=%08x larb 380=%08x 384=%08x iommu=%d\n",
++	writel(BIT(0) | BIT(2) | BIT(3), vdev->mmsys + 0x108);
++	dev_dbg(vdev->dev, "gcon=%08x larb 380=%08x 384=%08x iommu=%d\n",
+ 		 readl(vdev->base + MVDEC_GCON),
+ 		 readl(vdev->larb + 0x380), readl(vdev->larb + 0x384),
+ 		 device_iommu_mapped(vdev->dev));
+@@ -681,7 +657,7 @@
+ 	struct mvdec_dev *vdev = data;
+ 	u32 cfg = MVDEC_MISC + MVDEC_MISC_IRQ_CFG;
+ 
+-	dev_info(vdev->dev, "VDEC irq status %08x\n", mvdec_read(vdev, cfg));
++	dev_dbg(vdev->dev, "VDEC irq status %08x\n", mvdec_read(vdev, cfg));
+ 	/* The CPU clears the decoder interrupt through MISC+0xA4. */
+ 	mvdec_write(vdev, cfg, mvdec_read(vdev, cfg) | 0x11);
+ 	mvdec_write(vdev, cfg, mvdec_read(vdev, cfg) & ~0x10);
