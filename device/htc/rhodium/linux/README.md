@@ -15,6 +15,7 @@ via Windows Mobile → headless HaRET → U-Boot 2ndstage → `fastboot boot`.
 | ARM9 DEX IPC (`htc,msm7200a-dex`) | Working | Mainline MFD bus (`drivers/mfd/htc-dex.c`) replacing legacy `msm_proc_comm_wince`; owns SMEM `0x01ffc000` + `A2M_INT_6` (`0xc0100418`) |
 | Warm reboot (`htc,msm7200a-dex-reboot`) | Working | Child of `htc-dex`: DEX `0x8e` + `0x01ffc0a0` BIT(4) ack + GPIO 25 (`PS_HOLD`) low; cleanly reboots back to Windows Mobile |
 | Battery & USB charger (`htc,rhodium-battery`) | Working | Child of `htc-dex`: exposes `battery` (mV, uA, temp, capacity, status, `charge_behaviour` auto/inhibit-charge) + `usb` (online, 500 mA), calibrated from WinCE `battery.dll` |
+| PMIC voltage regulators (`htc,msm7200a-dex-regulator`) | Working | Child of `htc-dex`: 12 PM7540 rails (`rftx`, `rfrx2`, `gp1`..`gp6`, `wlan`, `mmc`, `ruim`, `boost`) via DEX `0x15`/`0x16` (`BIT(id)`); `htc-dex` also implements DEX `0x1a` + `SMEM 0x01ffc130` (verified rejected as `0x21a` on Rhodium AMSS, so board DT sets `htc,no-voltage-control`) |
 | Display (`qcom,msm7200a-mdp`) | Working | Minimal MDP 2.2/3.0 DRM/KMS (`drivers/gpu/drm/tiny/qcom-mdp2.c`, `0xaa200000`, VIC IRQ 19): `480x800` `fbcon`, `/dev/fb0`, `/dev/dri/card0`, double buffering and dynamic stride updates verified |
 | Clocks & TLMM GPIO (`clk-msm7200a`, `gpio-msm7200a`) | Working | `CLK_CTL` (`0xa8600000`) SDCC1/2 dividers + 122-pin TLMM GPIO/pinmux over `0xa9000000..0xa9300000` |
 | I2C bus (`i2c-gpio` on GPIO 60/61) | Working | Mainline `i2c-gpio` on SCL=GPIO 60, SDA=GPIO 61 (`/dev/i2c-0`) |

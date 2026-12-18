@@ -77,6 +77,71 @@
 		vibrator {
 			compatible = "htc,msm7200a-dex-vibra";
 		};
+
+		regulators {
+			compatible = "htc,msm7200a-dex-regulator";
+			/* Rhodium AMSS rejects DEX 0x1a (status 0x21a); 0x15/0x16 work */
+			htc,no-voltage-control;
+
+			/* MDDI bridge rails verified from WinCE disptools.dll */
+			vreg_rftx: rftx {
+				regulator-name = "vreg_rftx";
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			vreg_rfrx2: rfrx2 {
+				regulator-name = "vreg_rfrx2";
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			/* MicroSD VDD rail verified from WinCE SDHC.dll (BIT 23) */
+			vreg_gp6: gp6 {
+				regulator-name = "vreg_gp6";
+				regulator-min-microvolt = <2850000>;
+				regulator-max-microvolt = <2850000>;
+			};
+
+			/* General-purpose PMIC LDO rails */
+			vreg_gp1: gp1 {
+				regulator-name = "vreg_gp1";
+			};
+
+			vreg_gp2: gp2 {
+				regulator-name = "vreg_gp2";
+			};
+
+			vreg_gp3: gp3 {
+				regulator-name = "vreg_gp3";
+			};
+
+			vreg_gp4: gp4 {
+				regulator-name = "vreg_gp4";
+			};
+
+			vreg_gp5: gp5 {
+				regulator-name = "vreg_gp5";
+			};
+
+			vreg_wlan: wlan {
+				regulator-name = "vreg_wlan";
+			};
+
+			vreg_mmc: mmc {
+				regulator-name = "vreg_mmc";
+			};
+
+			vreg_ruim: ruim {
+				regulator-name = "vreg_ruim";
+			};
+
+			vreg_boost: boost {
+				regulator-name = "vreg_boost";
+				regulator-min-microvolt = <5000000>;
+				regulator-max-microvolt = <5000000>;
+			};
+		};
 	};
 
 	vreg_bma150: regulator-bma150 {

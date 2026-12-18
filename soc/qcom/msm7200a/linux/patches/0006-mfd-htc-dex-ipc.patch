@@ -33,10 +33,10 @@ index 865e9f12f..f55f310b4 100644
  obj-$(CONFIG_TPS65911_COMPARATOR)	+= tps65911-comparator.o
 diff --git a/drivers/mfd/htc-dex.c b/drivers/mfd/htc-dex.c
 new file mode 100644
-index 000000000..0402e39d8
+index 000000000..a9d869640
 --- /dev/null
 +++ b/drivers/mfd/htc-dex.c
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,245 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * HTC WinCE AMSS DEX (proc_comm_wince) MFD core driver for Qualcomm MSM7200A.
@@ -66,6 +66,7 @@ index 000000000..0402e39d8
 +#define DEX_BATT_DATA		(DEX_OFF + 0x10)
 +#define DEX_DATA_IN		(DEX_OFF + 0x20)
 +#define DEX_DATA_OUT		(DEX_OFF + 0x24)
++#define DEX_DATA_IN2		(DEX_OFF + 0x30)
 +
 +#define A2M_INT_6_OFF		0x018	/* 0xc0100400 + 0x18 */
 +
@@ -193,6 +194,19 @@ index 000000000..0402e39d8
 +}
 +EXPORT_SYMBOL_GPL(htc_dex_vreg_set);
 +
++int htc_dex_vreg_set_voltage(struct htc_dex *dex, u32 vreg, u32 mv)
++{
++	u32 cmd_word = HTC_DEX_CMD_PMIC_REG_VOLTAGE | HTC_DEX_CMD_HAS_DATA;
++	int ret;
++
++	mutex_lock(&dex->lock);
++	writel(mv, dex->smem + DEX_DATA_IN2);
++	ret = htc_dex_xfer_locked(dex, cmd_word, vreg, NULL, false);
++	mutex_unlock(&dex->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(htc_dex_vreg_set_voltage);
++
 +struct htc_dex *htc_dex_get(struct device *dev)
 +{
 +	struct device_node *np;
@@ -270,10 +284,10 @@ index 000000000..0402e39d8
 +MODULE_LICENSE("GPL");
 diff --git a/include/linux/mfd/htc-dex.h b/include/linux/mfd/htc-dex.h
 new file mode 100644
-index 000000000..b9ccf977c
+index 000000000..e9216fa57
 --- /dev/null
 +++ b/include/linux/mfd/htc-dex.h
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,68 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * HTC WinCE AMSS DEX (proc_comm_wince) shared-memory IPC MFD interface.
@@ -288,6 +302,7 @@ index 000000000..b9ccf977c
 + *     +0x110  DEX_BATT_DATA   (5x u16 ADC readings refreshed by DEX 0x8a)
 + *     +0x120  DEX_DATA_IN     (32-bit command payload)
 + *     +0x124  DEX_DATA_OUT    (32-bit response payload)
++ *     +0x130  DEX_DATA_IN2    (secondary payload, e.g. VREG voltage in mV)
 + *   Doorbell:
 + *     CSR + 0x418 (0xc0100418, A2M_INT_6) = 1
 + */
@@ -314,6 +329,7 @@ index 000000000..b9ccf977c
 +#define HTC_DEX_CMD_PMIC_REG_OFF	0x16
 +#define HTC_DEX_CMD_VIB_ON		0x17
 +#define HTC_DEX_CMD_VIB_OFF		0x18
++#define HTC_DEX_CMD_PMIC_REG_VOLTAGE	0x1a
 +#define HTC_DEX_CMD_GET_BATTERY		0x8a
 +#define HTC_DEX_CMD_NOTIFY_REBOOT	0x8e
 +
@@ -337,5 +353,6 @@ index 000000000..b9ccf977c
 +int htc_dex_read_batt_raw(struct htc_dex *dex, struct htc_dex_batt_raw *raw);
 +u32 htc_dex_read_reboot_status(struct htc_dex *dex);
 +int htc_dex_vreg_set(struct htc_dex *dex, u32 vreg_mask, bool enable);
++int htc_dex_vreg_set_voltage(struct htc_dex *dex, u32 vreg, u32 mv);
 +
 +#endif /* __LINUX_MFD_HTC_DEX_H */

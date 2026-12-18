@@ -1,0 +1,46 @@
+# Live DEX PMIC regulator verification — HTC Touch Pro2 (Rhodium)
+
+## WinCE protocol verification (OEM_Misc.dll, disptools.dll, SDHC.dll)
+- DEX 0x15 (PMIC_REG_ON, HAS_DATA=1): DEX_DATA_IN (0x01ffc120) = BIT(vreg_id)
+- DEX 0x16 (PMIC_REG_OFF, HAS_DATA=1): DEX_DATA_IN (0x01ffc120) = BIT(vreg_id)
+- DEX 0x1a (PMIC_REG_VOLTAGE, HAS_DATA=1): DEX_DATA_IN = BIT(vreg_id), SMEM 0x01ffc130 = mV
+  - Live ARM9 probe on Rhodium AMSS returns status 0x0000021a (HTC_DEX_STATUS_FAIL | 0x1a),
+    identical to unknown command 0x17f -> 0x0000027f; Rhodium board DT sets
+    `htc,no-voltage-control` while preserving DEX 0x1a support for other MSM7200A AMSS builds.
+- Verified Rhodium rail assignments from WinCE drivers:
+  - disptools.dll: BIT(11) = PM_VREG_RFTX, BIT(13) = PM_VREG_RFRX2 (MDDI bridge power)
+  - SDHC.dll: BIT(23) = PM_VREG_GP6 (MicroSD VDD)
+
+## Kernel probe (dmesg)
+[    0.288978] htc-dex-regulator 1ffc000.firmware:regulators: registered 12 HTC DEX PMIC regulators (switch-only)
+[    0.289880] htc-dex 1ffc000.firmware: HTC MSM7200A DEX IPC MFD ready
+
+## DebugFS regulator_summary
+ regulator                      use open bypass  opmode voltage current     min     max
+---------------------------------------------------------------------------------------
+ regulator-dummy                  1    0      0 unknown     0mV     0mA     0mV     0mV
+ vreg-bma150                      3    2      0 unknown  2600mV     0mA  2600mV  2600mV
+    0-0038-vddio                  1                                 0mA  1200mV  3600mV
+    0-0038-vdd                    1                                 0mA  1620mV  3600mV
+ vreg-wlan-3v3                    2    1      0 unknown  3300mV     0mA  3300mV  3300mV
+    a0400000.mmc-vmmc             1                                 0mA  3300mV  3400mV
+ vreg_rftx                        1    0      0 unknown     0mV     0mA     0mV     0mV
+ vreg_rfrx2                       1    0      0 unknown     0mV     0mA     0mV     0mV
+ vreg_gp6                         0    0      0 unknown  2850mV     0mA  2850mV  2850mV
+ vreg_gp1                         0    0      0 unknown     0mV     0mA     0mV     0mV
+ vreg_gp2                         0    0      0 unknown     0mV     0mA     0mV     0mV
+ vreg_gp3                         0    0      0 unknown     0mV     0mA     0mV     0mV
+ vreg_gp4                         0    0      0 unknown     0mV     0mA     0mV     0mV
+ vreg_gp5                         0    0      0 unknown     0mV     0mA     0mV     0mV
+ vreg_wlan                        0    0      0 unknown     0mV     0mA     0mV     0mV
+ vreg_mmc                         0    0      0 unknown     0mV     0mA     0mV     0mV
+ vreg_ruim                        0    0      0 unknown     0mV     0mA     0mV     0mV
+ vreg_boost                       0    0      0 unknown  5000mV     0mA  5000mV  5000mV
+
+## Live DEX ON/OFF and regulator consumer API tests
+- Direct DEX 0x15/0x16 ON/OFF succeeded (ret=0) on BIT(5) gp3, BIT(7) gp4, BIT(8) gp1,
+  BIT(15) wlan, BIT(18) mmc, BIT(21) gp2, BIT(22) gp5, BIT(23) gp6.
+- Mainline regulator consumer API test on vreg_gp6:
+  [   52.972956] vreg_test: vreg_gp6 initial uV=2850000 en=0 set_voltage(2.7..3.0V)=0
+  [   52.990036] vreg_test: vreg_gp6 enable=0 is_enabled=1
+  [   52.996206] vreg_test: vreg_gp6 disable=0 is_enabled=0

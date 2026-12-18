@@ -16,6 +16,7 @@ patches:
   - patches/0008-clk-gpio-msm7200a-sdcc.patch
   - patches/0009-input-htc-dex-vibra.patch
   - patches/0010-input-touchscreen-qcom-msm7k-tssc.patch
+  - patches/0011-regulator-htc-dex.patch
 notes: >-
   Mainline Linux 6.18.65 SoC support for Qualcomm MSM7200A (ARM1136EJ-S,
   pure ARMv6 without ARMv6K instructions).  patches/0001 enables ARCH_QCOM
@@ -29,13 +30,16 @@ notes: >-
   (VIC, DGT, ADIE syscon, CLK_CTL, TLMM GPIO/syscon banks, SDCC1, USB, MDP,
   TSSC).  patches/0006 adds the HTC WinCE AMSS DEX MFD bus driver (htc-dex,
   mainline replacement for legacy msm_proc_comm_wince) over SMEM 0x01ffc000 +
-  A2M_INT_6.  patches/0007 adds the minimal MDP 2.2/3.0 DRM/KMS display driver
-  (qcom-mdp2) supporting fbdev/fbcon, double buffering, and dynamic stride
-  updates via DMA_P (0xaa200000, VIC IRQ 19).  patches/0008 adds the MSM7200A
-  CLK_CTL SDCC clock driver, 122-pin TLMM GPIO/pinmux driver, and pure-PIO QCOM
+  A2M_INT_6, including secondary DEX_DATA_IN2 (0x01ffc130) for VREG voltage.
+  patches/0007 adds the minimal MDP 2.2/3.0 DRM/KMS display driver (qcom-mdp2)
+  supporting fbdev/fbcon, double buffering, and dynamic stride updates via
+  DMA_P (0xaa200000, VIC IRQ 19).  patches/0008 adds the MSM7200A CLK_CTL
+  SDCC clock driver, 122-pin TLMM GPIO/pinmux driver, and pure-PIO QCOM
   variant ops for mainline mmci-pl18x.  patches/0009 adds the HTC DEX
   vibrator driver (htc-dex-vibra, child of htc-dex, FF_RUMBLE + vibrator LED
   using DEX 0x17/0x18 motor commands verified from WinCE OEM_Misc.dll).
   patches/0010 adds the MSM7200A TSSC resistive touchscreen driver
   (qcom-msm7k-tssc, 0xaa300100 + ADIE 0xa8100018, VIC IRQs 30/31, verified
-  from WinCE touch.dll).
+  from WinCE touch.dll).  patches/0011 adds the HTC DEX PMIC voltage regulator
+  child driver (htc-dex-regulator, DEX 0x15/0x16/0x1a verified from WinCE
+  OEM_Misc.dll, disptools.dll, and SDHC.dll).
