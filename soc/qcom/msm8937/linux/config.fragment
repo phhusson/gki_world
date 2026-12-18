@@ -41,6 +41,14 @@ CONFIG_USB_CONFIGFS_ACM=y
 CONFIG_USB_F_FS=y
 CONFIG_USB_CONFIGFS_F_FS=y
 
+# Battery/charger monitoring: the PM8937 + PMI8950 QPNP VADCs as IIO
+# devices.  Built-in because the initramfs has no module loader (the
+# defconfig ships these as =m).  The pmic@0/pmic@2 adc@3100 nodes are
+# populated as platform devices by the qcom-spmi-pmic MFD; the battery
+# channels are added by the board DTS.
+CONFIG_QCOM_SPMI_VADC=y
+CONFIG_QCOM_VADC_COMMON=y
+
 # Harness: pstore/ramoops, devtmpfs, sysrq.
 CONFIG_PSTORE=y
 CONFIG_PSTORE_RAM=y
