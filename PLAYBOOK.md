@@ -841,6 +841,8 @@ variables. This is exactly how the Pro1 port survived the MTK/harness rework.
 | resets every N seconds while sitting in fastboot | watchdog is armed but not serviced; expected during blind bringup |
 | Linux no output, loader fine | kernel load address/DTB collision, wrong console, missing earlycon |
 | Linux boots then no gadget | UDC driver, configfs, ACM port stolen by ModemManager, wrong `serialnumber` |
+| gadget binds but the host never enumerates it (Qualcomm chipidea) | check OTGSC BSV — on some 28nm PHY boards it never asserts even with VBUS present; mainline gates session-valid control behind extcon/role-switch, so force `SESS_VLD_CTRL` (USBCMD BIT25) + `SESS_VLD_CTRL_EN` (GENCONFIG_2 BIT7) unconditionally the way LK/U-Boot do, before suspecting PHY init sequences or analog rails |
+| adb works but the board reboots ~12 s after boot | the watchdog daemon sees no heartbeat stamps: busybox ash resolves external commands through PATH only, so the initramfs needs the `busybox --install` symlinks — otherwise `pet-wdt`'s `touch` fails silently and its `|| true` makes adb report rc=0 |
 | reboot loop after userspace starts | incomplete RAM map, watchdog not petted, clock cleanup hang |
 | display garbage resembling memory | missing plane/format/stride, non-contiguous buffer, IOMMU not mapped |
 | `-EPROBE_DEFER` forever | missing regulator/clock/pinctrl/genpd provider; check deferred_probe |
@@ -865,6 +867,12 @@ These ports established the patterns above:
   watchdog beacons, eMMC in the loader, MDP3/DSI display, audio, camera focus,
   battery gauge/charger/protection, modem/Bluetooth, Venus video decode and the
   TZ/SID lesson.
+- **Archos 55 Diamond Selfie (MSM8937)** — first mainline Linux boot,
+  chainloaded from stock LK through the 2ndstage U-Boot with `fastboot boot`;
+  dead BSV detector on the 28nm femtophy fixed with unconditional
+  session-valid control in `ci_hdrc_msm` (device kernel patch 0001) plus the
+  `ci_hdrc_npcm` peripheral-VBUS pattern; the `busybox --install` symlinks the
+  heartbeat stamp path depends on.
 - **F(x)tec Pro1 (MSM8998)** — ABL, header-v1 gzipped `u-boot-nodtb.bin` with
   appended DTB, 64 MiB AVB padding, QUSB2 PHY, framebuffer console, battery
   getvars, IMEM restart reason.
