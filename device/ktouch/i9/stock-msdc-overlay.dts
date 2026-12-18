@@ -266,6 +266,7 @@
 							regulator-min-microvolt = <2800000>;
 							regulator-max-microvolt = <3000000>;
 							regulator-enable-ramp-delay = <264>;
+							regulator-always-on;
 						};
 			
 						mt6357_vsram_others_reg: ldo-vsram-others {
@@ -443,6 +444,21 @@
 			gpio-controller;
 			#gpio-cells = <2>;
 
+			i2c0_pins: i2c0-pins {
+				pins {
+					pinmux = <0x8001 0x8101>;
+					bias-pull-up;
+				};
+			};
+
+			touch_int_pins: touch-int-pins {
+				pins {
+					pinmux = <0x0600>;
+					input-enable;
+					bias-pull-up;
+				};
+			};
+
 			i2c2_pins: i2c2-pins {
 				pins {
 					pinmux = <0x8401 0x8501>;
@@ -550,7 +566,29 @@
 
 	fragment@5 {
 		target = <&i2c0>;
-		__overlay__ { status = "disabled"; };
+		__overlay__ {
+			status = "okay";
+			clock-frequency = <400000>;
+			clock-div = <5>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&i2c0_pins>;
+			clocks = <&infracfg_ao 10>, <&infracfg_ao 7>;
+			clock-names = "main", "dma";
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			touchscreen@1a {
+				compatible = "hynitron,cst340";
+				reg = <0x1a>;
+				interrupt-parent = <&pio>;
+				interrupts = <6 2>; /* IRQ_TYPE_EDGE_FALLING */
+				reset-gpios = <&pio 104 1>; /* GPIO_ACTIVE_LOW */
+				pinctrl-names = "default";
+				pinctrl-0 = <&touch_int_pins>;
+				touchscreen-size-x = <480>;
+				touchscreen-size-y = <800>;
+			};
+		};
 	};
 
 	fragment@6 {

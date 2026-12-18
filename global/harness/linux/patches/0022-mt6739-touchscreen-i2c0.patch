@@ -1,0 +1,57 @@
+diff --git a/drivers/input/touchscreen/hynitron_cstxxx.c b/drivers/input/touchscreen/hynitron_cstxxx.c
+index af66d9184..1cb675891 100644
+--- a/drivers/input/touchscreen/hynitron_cstxxx.c
++++ b/drivers/input/touchscreen/hynitron_cstxxx.c
+@@ -443,18 +443,21 @@ static int hyn_probe(struct i2c_client *client)
+ 
+ 	hyn_reset_proc(client, 60);
+ 
+-	err = ts_data->chip->bootloader_enter(client);
+-	if (err < 0)
+-		return err;
++	err = ts_data->chip->firmware_info(client);
++	if (err < 0) {
++		err = ts_data->chip->bootloader_enter(client);
++		if (err < 0)
++			return err;
++
++		err = ts_data->chip->firmware_info(client);
++		if (err < 0)
++			return err;
++	}
+ 
+ 	err = ts_data->chip->init_input(client);
+ 	if (err < 0)
+ 		return err;
+ 
+-	err = ts_data->chip->firmware_info(client);
+-	if (err < 0)
+-		return err;
+-
+ 	err = devm_request_threaded_irq(&client->dev, client->irq,
+ 					NULL, hyn_interrupt_handler,
+ 					IRQF_ONESHOT,
+diff --git a/include/dt-bindings/clock/mediatek,mt6739-clk.h b/include/dt-bindings/clock/mediatek,mt6739-clk.h
+--- a/include/dt-bindings/clock/mediatek,mt6739-clk.h
++++ b/include/dt-bindings/clock/mediatek,mt6739-clk.h
+@@ -19,6 +19,7 @@
+ #define CLK_INFRA_I2C3		6
+ #define CLK_INFRA_AP_DMA	7
+ #define CLK_INFRA_I2C1		8
+ #define CLK_INFRA_I2C2		9
++#define CLK_INFRA_I2C0		10
+ 
+ /*
+diff --git a/drivers/clk/mediatek/clk-mt6739.c b/drivers/clk/mediatek/clk-mt6739.c
+--- a/drivers/clk/mediatek/clk-mt6739.c
++++ b/drivers/clk/mediatek/clk-mt6739.c
+@@ -71,7 +71,8 @@ static const struct mtk_gate infra_gates[] = {
+ 	/* Audio bus and the 26 MHz MTKAIF clock. */
+ 	GATE_INFRA1(CLK_INFRA_AUDIO, "infra_sys_audio_clk", "top_clk26m_clk", 25),
+ 	GATE_INFRA2(CLK_INFRA_AUDIO_26M, "mtkaif_26m_clk", "top_clk26m_clk", 4),
+-	/* I2C and AP DMA bus gates used by the camera sensor buses. */
++	/* I2C and AP DMA bus gates. */
++	GATE_INFRA0(CLK_INFRA_I2C0, "infra_i2c0", "i2c_sel", 11),
+ 	GATE_INFRA0(CLK_INFRA_I2C1, "infra_i2c1", "i2c_sel", 12),
+ 	GATE_INFRA0(CLK_INFRA_I2C2, "infra_i2c2", "i2c_sel", 13),
+ 	GATE_INFRA0(CLK_INFRA_I2C3, "infra_i2c3", "i2c_sel", 14),
