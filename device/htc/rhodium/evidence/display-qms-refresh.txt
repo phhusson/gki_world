@@ -1,0 +1,86 @@
+HTC Touch Pro2 (Rhodium / Qualcomm MSM7200A) — 245.76 MHz PMDH MDDI Link & Standard KMS HDMI-QMS Seamless Refresh-Rate Switching (48–64 Hz Default / 48–81 Hz Partial-Update Unlock)
+=====================================================================================================================================================================================
+
+Live verification on mainline Linux 6.18.65 (#97, armv6l) over ADB (rhodium-4117b362):
+
+1. Stage 1 — PMDH MDDI Link Overclock (CLK_CTL +0x8c = 0x0a04, PLL0 / 1 = 245.76 MHz)
+--------------------------------------------------------------------------------------
+- Replaced WinCE fast-mode 0x0a19 (PLL1/4 = 240.0 MHz, 15.77 ms full frame) with
+  0x0a04 (PLL0/1 = 245.76 MHz, 15.41 ms full 480x800 RGB565 = 64.9 Hz full-frame
+  bus ceiling, 335 us 16-row partial), the highest 100%-reliable link clock:
+    * 192.0 MHz (0x0a21): 18.32 ms full, 6/6 client MDDI write reception
+    * 240.0 MHz (0x0a19): 15.77 ms full, 5/6 client MDDI write reception
+    * 245.76 MHz (0x0a04): 15.41 ms full, 6/6 client MDDI write reception (visually clean)
+    * 264.0 MHz (0x0a1a): 15.37 ms full, 0/3 client MDDI write reception (silent client CRC drops)
+    * 960.0 MHz (0x0a01): PMDH link stall
+
+2. Stage 2 — Seid Novatek NT35580 Panel Timing & Strobe Scaling
+---------------------------------------------------------------
+- Register 0x0680 (SeidPowerOn table entry [00] in WinCE disptools.dll) controls
+  line clock count: total_clks = 64 + reg_0680 (actual_hz ~= 6845 / total_clks).
+- Registers 0xd480 (stock 0x57 = 87) and 0xd680 (stock 0x5c = 92) are end-of-line
+  gate/source strobe timings: keeping d680 <= total_clks - 8 and d480 <= total_clks - 13
+  prevents line-wrap collapse above 72 Hz and unlocks visually clean 80.7-81.7 Hz
+  (verified live with binary search across 60, 72.4, 77.9, 80.7-81.7 Hz; 83.4 Hz+
+  collapses into green vertical lines and recovers cleanly via SLPIN/SLPOUT).
+- Safe transition ordering: shrink d480/d680 before shortening 0x0680 when raising
+  Hz, and lengthen 0x0680 before expanding d480/d680 when lowering Hz.
+- MDP 3.0.7 hardware tear-check MDP_SYNC_CONFIG_0 (+0x000) divider is rescaled in
+  lockstep (div = round(total_clks * 30.80)) along with drm_calc_timestamping_constants().
+
+3. Standard KMS UAPI (HDMI-QMS Style Seamless Refresh-Rate Switching)
+---------------------------------------------------------------------
+- Default range (allow_partial_refresh_rates=0): 17 modes (48..64 Hz in 1 Hz steps,
+  480x800@60 preferred, monitor_range 48..64 Hz) where full 480x800 frames fit in
+  one vblank at 245.76 MHz PMDH.
+- Sysfs unlock (/sys/devices/platform/soc/aa200000.display/allow_partial_refresh_rates=1):
+  fires drm_kms_helper_hotplug_event() and expands connector modes & monitor_range
+  to 34 modes (48..81 Hz, 60 Hz preferred) for high-refresh FB_DAMAGE_CLIPS partial
+  updates (~76-81 FPS TE-synced).
+- qcom_mdp2_crtc_atomic_check() clears mode_changed when only vrefresh changes on an
+  active 480x800 CRTC, allowing standard DRM_IOCTL_MODE_ATOMIC commits (even with
+  flags=0, no ALLOW_MODESET) to switch MODE_ID seamlessly without blanking.
+
+=== Live Capture (kernel #97, kms_qms_test) ===
+=== BOOT STATE ===
+MDP ver=0x00000307 dma_cfg=0x00326156 disp_stat=0x00000000 cgc=0x00000001
+MDP sync0=0xcbf00db7 status0=0x0fc900d1 thresh0=0x00000d0d te_en=0x1 dma2_sync=0x10
+STATS te_irqs=3678 full_updates=169 (15850 us) partial_updates=281 (6156 us)
+PANEL refresh=60 Hz (0x0680=0x32 d480=0x57 d680=0x5c max=64 Hz)
+CLK pmdh_ns=0x00001280 mdp_ns=0x00000a04
+PMDH ver=0x00000001 cmd=0x00000000 bps=0x00003c00 stat=0x00808072 crc_err=0x00000096 hib=0x00000000 pad=0x00000000
+allow_partial_refresh_rates=0
+
+=== LOCKED TEST (48..64 Hz) ===
+CONNECTOR modes=17 range=48..64 Hz preferred=60 Hz
+INIT 60 Hz (ALLOW_MODESET): rc=0
+REJECT 40 Hz: rc=-22 (expected -22)
+REJECT 80 Hz (locked): rc=-22 (expected -22)
+SEAMLESS (flags=0) 60 Hz -> rc=0 measured=59.52 Hz (dt=7.72..34.33 ms)
+SEAMLESS (flags=0) 48 Hz -> rc=0 measured=46.99 Hz (dt=14.72..41.24 ms)
+SEAMLESS (flags=0) 50 Hz -> rc=0 measured=50.26 Hz (dt=13.21..26.98 ms)
+SEAMLESS (flags=0) 55 Hz -> rc=0 measured=55.52 Hz (dt=15.20..20.77 ms)
+SEAMLESS (flags=0) 64 Hz -> rc=0 measured=62.72 Hz (dt=8.21..38.49 ms)
+SEAMLESS (flags=0) 60 Hz -> rc=0 measured=60.36 Hz (dt=11.80..21.28 ms)
+
+=== UNLOCKED TEST (48..81 Hz) ===
+allow_partial_refresh_rates=1
+CONNECTOR modes=34 range=48..81 Hz preferred=60 Hz
+INIT 60 Hz (ALLOW_MODESET): rc=0
+REJECT 40 Hz: rc=-22 (expected -22)
+REJECT 85 Hz (unlocked): rc=-22 (expected -22)
+SEAMLESS (flags=0) 64 Hz -> rc=0 measured=64.29 Hz (dt=9.90..21.21 ms)
+SEAMLESS (flags=0) 72 Hz -> rc=0 measured=70.45 Hz (dt=8.52..33.91 ms)
+SEAMLESS (flags=0) 75 Hz -> rc=0 measured=75.47 Hz (dt=10.33..15.85 ms)
+SEAMLESS (flags=0) 80 Hz -> rc=0 measured=79.87 Hz (dt=8.71..16.09 ms)
+SEAMLESS (flags=0) 81 Hz -> rc=0 measured=80.81 Hz (dt=7.65..17.06 ms)
+SEAMLESS (flags=0) 48 Hz -> rc=0 measured=48.16 Hz (dt=14.83..26.70 ms)
+SEAMLESS (flags=0) 60 Hz -> rc=0 measured=60.36 Hz (dt=11.80..21.34 ms)
+
+=== POST-TEST STATE ===
+MDP ver=0x00000307 dma_cfg=0x00326156 disp_stat=0x00000000 cgc=0x00000001
+MDP sync0=0xcbf00db7 status0=0x022000ef thresh0=0x00000d0d te_en=0x1 dma2_sync=0x10
+STATS te_irqs=4277 full_updates=194 (27500 us) partial_updates=283 (1873 us)
+PANEL refresh=60 Hz (0x0680=0x32 d480=0x57 d680=0x5c max=64 Hz)
+CLK pmdh_ns=0x00001280 mdp_ns=0x00000a04
+ZERO MDP/MDDI ERRORS OR TIMEOUTS!

@@ -31,10 +31,10 @@ index 48d30bf61..394881e21 100644
  obj-$(CONFIG_TINYDRM_ILI9163)		+= ili9163.o
 diff --git a/drivers/gpu/drm/tiny/qcom-mdp2.c b/drivers/gpu/drm/tiny/qcom-mdp2.c
 new file mode 100644
-index 000000000..fc92be045
+index 000000000..22a645779
 --- /dev/null
 +++ b/drivers/gpu/drm/tiny/qcom-mdp2.c
-@@ -0,0 +1,1554 @@
+@@ -0,0 +1,1800 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A MDP 3.0.7 (0x00000307) DRM/KMS driver.
@@ -225,6 +225,30 @@ index 000000000..fc92be045
 +
 +#define MDDI_REV_BUF_SIZE		96
 +
++/*
++ * Panel refresh-rate control (Seid Novatek NT35580, verified live via
++ * hardware TE VSYNC IRQ across 35.9..104.9 Hz):
++ *   - 0x0680 sets line clock count: total_clks = 64 + reg_0680
++ *   - actual_hz ~= 6845 / total_clks (0.15% accuracy across 48..81 Hz)
++ *   - 0xd480 (stock 0x57=87) and 0xd680 (stock 0x5c=92) are end-of-line
++ *     gate/source strobe timings and MUST stay <= total_clks - 13 / - 8
++ *     to avoid line-wrap collapse above 72 Hz (unlocking clean 80.7-81.7 Hz).
++ *   - Default KMS range is 48..64 Hz (full 480x800 frame fits in 15.41 ms
++ *     at PMDH_NS=0x0a04 / 245.76 MHz); sysfs allow_partial_refresh_rates=1
++ *     unlocks 65..81 Hz (where partial FB_DAMAGE_CLIPS updates run at full
++ *     TE rate while full-screen frames span 2 vblanks).
++ */
++#define MDP2_PMDH_NS_245MHZ		0x0a04U
++#define MDP2_REFRESH_MIN_HZ		48U
++#define MDP2_REFRESH_MAX_FULL_HZ	64U
++#define MDP2_REFRESH_MAX_PARTIAL_HZ	81U
++#define MDP2_PANEL_LINE_CONST		6845U
++#define MDP2_PANEL_CLKS_MIN		85U	/* 0x0680=0x15 -> ~81 Hz */
++#define MDP2_PANEL_CLKS_MAX		143U	/* 0x0680=0x4f -> ~48 Hz */
++#define MDP2_PANEL_D480_STOCK		0x57U
++#define MDP2_PANEL_D680_STOCK		0x5cU
++#define MDP2_SYNC_CFG_UPPER_800P	0xcbf00000U
++
 +struct qcom_mdp2 {
 +	struct drm_device drm;
 +	struct device *dev;
@@ -238,6 +262,10 @@ index 000000000..fc92be045
 +	u32 height;
 +	u32 boot_dma_cfg;
 +	u32 boot_sync_cfg0;
++	u32 cur_sync_cfg0;
++	u32 cur_refresh_hz;
++	u32 cur_total_clks;
++	bool allow_partial_refresh_rates;
 +	bool vsync_en;
 +	ktime_t dma_start_kt;
 +	bool dma_is_partial;
@@ -372,13 +400,14 @@ index 000000000..fc92be045
 +
 +static void qcom_mdp2_te_init_locked(struct qcom_mdp2 *mdp)
 +{
-+	u32 cfg0 = mdp->boot_sync_cfg0;
++	u32 cfg0 = mdp->cur_sync_cfg0 ? mdp->cur_sync_cfg0 : mdp->boot_sync_cfg0;
 +
 +	if ((cfg0 & (MDP_SYNC_CFG_VSYNC_IN_EN | MDP_SYNC_CFG_COUNTER_EN)) !=
 +	    (MDP_SYNC_CFG_VSYNC_IN_EN | MDP_SYNC_CFG_COUNTER_EN) ||
 +	    cfg0 == 0xffcfffffU)
 +		cfg0 = MDP_SYNC_CFG_DEFAULT;
 +
++	mdp->cur_sync_cfg0 = cfg0;
 +	writel(cfg0, mdp->regs + MDP_SYNC_CONFIG_0);
 +	writel(MDP_SYNC_THRESH_800P, mdp->regs + MDP_SYNC_THRESH_0);
 +	writel(1, mdp->regs + MDP_TEAR_CHECK_EN);
@@ -406,9 +435,9 @@ index 000000000..fc92be045
 + * Packet layout verified verbatim from WinCE disptools.dll (0x10022334,
 + * 0x100248cc) and used by backlight_seid.dll (reg 0x5e03 = ALS power).
 + */
-+int msm7k_mddi_write_reg(u32 reg, u32 val)
++static int qcom_mdp2_mddi_write_reg_locked(struct qcom_mdp2 *mdp,
++					   u32 reg, u32 val)
 +{
-+	struct qcom_mdp2 *mdp = g_mdp2;
 +	u8 *p;
 +	u32 data_pa;
 +	int i, ret = 0;
@@ -416,7 +445,6 @@ index 000000000..fc92be045
 +	if (!mdp || !mdp->pmdh || !mdp->mddi_pkt_cpu)
 +		return -ENODEV;
 +
-+	mutex_lock(&mdp->hw_lock);
 +	qcom_mdp2_wait_dma_idle_locked(mdp);
 +
 +	p = mdp->mddi_pkt_cpu;
@@ -465,10 +493,66 @@ index 000000000..fc92be045
 +		ret = -ETIMEDOUT;
 +	}
 +
++	return ret;
++}
++
++int msm7k_mddi_write_reg(u32 reg, u32 val)
++{
++	struct qcom_mdp2 *mdp = g_mdp2;
++	int ret;
++
++	if (!mdp || !mdp->pmdh || !mdp->mddi_pkt_cpu)
++		return -ENODEV;
++
++	mutex_lock(&mdp->hw_lock);
++	ret = qcom_mdp2_mddi_write_reg_locked(mdp, reg, val);
 +	mutex_unlock(&mdp->hw_lock);
 +	return ret;
 +}
 +EXPORT_SYMBOL_GPL(msm7k_mddi_write_reg);
++
++static u32 qcom_mdp2_max_refresh_hz(const struct qcom_mdp2 *mdp)
++{
++	return mdp->allow_partial_refresh_rates ?
++	       MDP2_REFRESH_MAX_PARTIAL_HZ : MDP2_REFRESH_MAX_FULL_HZ;
++}
++
++static void qcom_mdp2_set_refresh_locked(struct qcom_mdp2 *mdp, u32 hz)
++{
++	u32 max_hz = qcom_mdp2_max_refresh_hz(mdp);
++	u32 total_clks, reg_0680, reg_d480, reg_d680, sync_div, sync_cfg0;
++
++	hz = clamp(hz, MDP2_REFRESH_MIN_HZ, max_hz);
++	total_clks = clamp(DIV_ROUND_CLOSEST(MDP2_PANEL_LINE_CONST, hz),
++			   MDP2_PANEL_CLKS_MIN, MDP2_PANEL_CLKS_MAX);
++	reg_0680 = total_clks - 64U;
++	reg_d680 = min(MDP2_PANEL_D680_STOCK, total_clks - 8U);
++	reg_d480 = min(MDP2_PANEL_D480_STOCK, total_clks - 13U);
++
++	/*
++	 * Always keep d480/d680 safely inside the line period during
++	 * transitions: shrink end-of-line strobes BEFORE shortening 0x0680
++	 * when raising Hz, and lengthen 0x0680 BEFORE expanding strobes when
++	 * lowering Hz.
++	 */
++	if (total_clks <= mdp->cur_total_clks) {
++		qcom_mdp2_mddi_write_reg_locked(mdp, 0xd480, reg_d480);
++		qcom_mdp2_mddi_write_reg_locked(mdp, 0xd680, reg_d680);
++		qcom_mdp2_mddi_write_reg_locked(mdp, 0x0680, reg_0680);
++	} else {
++		qcom_mdp2_mddi_write_reg_locked(mdp, 0x0680, reg_0680);
++		qcom_mdp2_mddi_write_reg_locked(mdp, 0xd480, reg_d480);
++		qcom_mdp2_mddi_write_reg_locked(mdp, 0xd680, reg_d680);
++	}
++
++	sync_div = DIV_ROUND_CLOSEST(total_clks * 3080U, 100U);
++	sync_cfg0 = MDP2_SYNC_CFG_UPPER_800P | (sync_div & 0x7ffffU);
++	writel(sync_cfg0, mdp->regs + MDP_SYNC_CONFIG_0);
++
++	mdp->cur_total_clks = total_clks;
++	mdp->cur_refresh_hz = hz;
++	mdp->cur_sync_cfg0 = sync_cfg0;
++}
 +
 +/*
 + * Read a single 32-bit MDDI client register via Register Access Packet (type 0x92)
@@ -829,33 +913,90 @@ index 000000000..fc92be045
 +}
 +
 +/* ---- DRM Connector ---- */
++static struct drm_display_mode *
++qcom_mdp2_create_mode(struct drm_device *drm, u32 width, u32 height,
++		      u32 hz, bool preferred)
++{
++	struct drm_display_mode *mode;
++
++	mode = drm_mode_create(drm);
++	if (!mode)
++		return NULL;
++
++	/*
++	 * Choose htotal = width + 20 (500) and vtotal = height + 16 (816) so
++	 * htotal * vtotal = 408,000 pixels/frame and clock = 408 * hz kHz gives
++	 * exact integer drm_mode_vrefresh(mode) == hz across 48..81 Hz.
++	 */
++	mode->hdisplay = width;
++	mode->hsync_start = width + 8;
++	mode->hsync_end = width + 16;
++	mode->htotal = width + 20;
++	mode->vdisplay = height;
++	mode->vsync_start = height + 4;
++	mode->vsync_end = height + 8;
++	mode->vtotal = height + 16;
++	mode->clock = DIV_ROUND_CLOSEST(mode->htotal * mode->vtotal * hz, 1000U);
++	mode->type = DRM_MODE_TYPE_DRIVER |
++		     (preferred ? DRM_MODE_TYPE_PREFERRED : 0);
++	drm_mode_set_name(mode);
++	return mode;
++}
++
 +static int qcom_mdp2_conn_get_modes(struct drm_connector *connector)
 +{
 +	struct qcom_mdp2 *mdp = conn_to_mdp2(connector);
++	u32 max_hz = qcom_mdp2_max_refresh_hz(mdp);
 +	struct drm_display_mode *mode;
++	int count = 0;
++	u32 hz;
 +
-+	mode = drm_mode_create(connector->dev);
-+	if (!mode)
-+		return 0;
++	connector->display_info.monitor_range.min_vfreq = MDP2_REFRESH_MIN_HZ;
++	connector->display_info.monitor_range.max_vfreq = max_hz;
 +
-+	mode->hdisplay = mdp->width;
-+	mode->hsync_start = mdp->width + 8;
-+	mode->hsync_end = mdp->width + 16;
-+	mode->htotal = mdp->width + 24;
-+	mode->vdisplay = mdp->height;
-+	mode->vsync_start = mdp->height + 4;
-+	mode->vsync_end = mdp->height + 8;
-+	mode->vtotal = mdp->height + 12;
-+	mode->clock = (mode->htotal * mode->vtotal * 60) / 1000;
-+	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
-+	drm_mode_set_name(mode);
++	/* Preferred 60 Hz mode first, then 1 Hz steps across [max_hz..48] */
++	mode = qcom_mdp2_create_mode(connector->dev, mdp->width, mdp->height,
++				     60U, true);
++	if (mode) {
++		drm_mode_probed_add(connector, mode);
++		count++;
++	}
 +
-+	drm_mode_probed_add(connector, mode);
-+	return 1;
++	for (hz = max_hz; hz >= MDP2_REFRESH_MIN_HZ; hz--) {
++		if (hz == 60U)
++			continue;
++		mode = qcom_mdp2_create_mode(connector->dev, mdp->width,
++					     mdp->height, hz, false);
++		if (mode) {
++			drm_mode_probed_add(connector, mode);
++			count++;
++		}
++	}
++
++	return count;
++}
++
++static enum drm_mode_status
++qcom_mdp2_conn_mode_valid(struct drm_connector *connector,
++			  const struct drm_display_mode *mode)
++{
++	struct qcom_mdp2 *mdp = conn_to_mdp2(connector);
++	u32 max_hz = qcom_mdp2_max_refresh_hz(mdp);
++	int hz;
++
++	if (mode->hdisplay != mdp->width || mode->vdisplay != mdp->height)
++		return MODE_BAD;
++
++	hz = drm_mode_vrefresh(mode);
++	if (hz < (int)MDP2_REFRESH_MIN_HZ || hz > (int)max_hz)
++		return MODE_CLOCK_RANGE;
++
++	return MODE_OK;
 +}
 +
 +static const struct drm_connector_helper_funcs qcom_mdp2_conn_helper_funcs = {
 +	.get_modes = qcom_mdp2_conn_get_modes,
++	.mode_valid = qcom_mdp2_conn_mode_valid,
 +};
 +
 +static const struct drm_connector_funcs qcom_mdp2_conn_funcs = {
@@ -939,10 +1080,55 @@ index 000000000..fc92be045
 +		disable_irq_nosync(mdp->te_irq);
 +}
 +
++static int qcom_mdp2_crtc_atomic_check(struct drm_crtc *crtc,
++				       struct drm_atomic_state *state)
++{
++	struct qcom_mdp2 *mdp = crtc_to_mdp2(crtc);
++	struct drm_crtc_state *old_st = drm_atomic_get_old_crtc_state(state, crtc);
++	struct drm_crtc_state *new_st = drm_atomic_get_new_crtc_state(state, crtc);
++	u32 max_hz = qcom_mdp2_max_refresh_hz(mdp);
++	int hz;
++
++	if (!new_st->enable)
++		return 0;
++
++	if (new_st->mode.hdisplay != mdp->width ||
++	    new_st->mode.vdisplay != mdp->height)
++		return -EINVAL;
++
++	hz = drm_mode_vrefresh(&new_st->mode);
++	if ((new_st->mode_changed || new_st->active_changed) &&
++	    (hz < (int)MDP2_REFRESH_MIN_HZ || hz > (int)max_hz))
++		return -EINVAL;
++
++	/*
++	 * HDMI-QMS-style seamless refresh-rate switch: when only the vertical
++	 * refresh rate changes on an already-active 480x800 CRTC, clear
++	 * mode_changed so atomic commits (even without ALLOW_MODESET) reprogram
++	 * panel line timing and MDP_SYNC_CONFIG_0 in atomic_flush without
++	 * blanking or tearing down the CRTC.
++	 */
++	if (new_st->mode_changed && old_st->active && new_st->active &&
++	    !new_st->active_changed && !new_st->connectors_changed &&
++	    old_st->mode.hdisplay == new_st->mode.hdisplay &&
++	    old_st->mode.vdisplay == new_st->mode.vdisplay)
++		new_st->mode_changed = false;
++
++	return 0;
++}
++
 +static void qcom_mdp2_crtc_atomic_enable(struct drm_crtc *crtc,
 +					 struct drm_atomic_state *state)
 +{
 +	struct qcom_mdp2 *mdp = crtc_to_mdp2(crtc);
++	int target_hz = drm_mode_vrefresh(&crtc->state->mode);
++
++	if (target_hz >= (int)MDP2_REFRESH_MIN_HZ &&
++	    (u32)target_hz != mdp->cur_refresh_hz) {
++		mutex_lock(&mdp->hw_lock);
++		qcom_mdp2_set_refresh_locked(mdp, (u32)target_hz);
++		mutex_unlock(&mdp->hw_lock);
++	}
 +
 +	if (mdp->te_irq > 0)
 +		drm_crtc_vblank_on(crtc);
@@ -971,6 +1157,15 @@ index 000000000..fc92be045
 +	struct drm_plane_state *ost = mdp->overlay_plane.state;
 +	bool prim_on = pst && pst->fb && pst->visible;
 +	bool ovl_on = ost && ost->fb && ost->visible;
++	int target_hz = crtc->state->active ? drm_mode_vrefresh(&crtc->state->mode) : 0;
++
++	if (crtc->state->active && target_hz >= (int)MDP2_REFRESH_MIN_HZ &&
++	    (u32)target_hz != mdp->cur_refresh_hz) {
++		mutex_lock(&mdp->hw_lock);
++		qcom_mdp2_set_refresh_locked(mdp, (u32)target_hz);
++		mutex_unlock(&mdp->hw_lock);
++		drm_calc_timestamping_constants(crtc, &crtc->state->mode);
++	}
 +
 +	if (crtc->state->active && (prim_on || ovl_on)) {
 +		mutex_lock(&mdp->hw_lock);
@@ -1045,6 +1240,7 @@ index 000000000..fc92be045
 +}
 +
 +static const struct drm_crtc_helper_funcs qcom_mdp2_crtc_helper_funcs = {
++	.atomic_check = qcom_mdp2_crtc_atomic_check,
 +	.atomic_enable = qcom_mdp2_crtc_atomic_enable,
 +	.atomic_disable = qcom_mdp2_crtc_atomic_disable,
 +	.atomic_flush = qcom_mdp2_crtc_atomic_flush,
@@ -1111,6 +1307,15 @@ index 000000000..fc92be045
 +		"STATS te_irqs=%llu full_updates=%llu (%u us) partial_updates=%llu (%u us)\n",
 +		mdp->te_irq_count, mdp->full_updates, mdp->last_full_us,
 +		mdp->partial_updates, mdp->last_partial_us);
++	len += sysfs_emit_at(buf, len,
++		"PANEL refresh=%u Hz (0x0680=0x%02x d480=0x%02x d680=0x%02x max=%u Hz)\n",
++		mdp->cur_refresh_hz,
++		mdp->cur_total_clks >= 64U ? mdp->cur_total_clks - 64U : 0U,
++		min(MDP2_PANEL_D480_STOCK,
++		    mdp->cur_total_clks > 13U ? mdp->cur_total_clks - 13U : 0U),
++		min(MDP2_PANEL_D680_STOCK,
++		    mdp->cur_total_clks > 8U ? mdp->cur_total_clks - 8U : 0U),
++		qcom_mdp2_max_refresh_hz(mdp));
 +	len += sysfs_emit_at(buf, len,
 +		"CLK pmdh_ns=0x%08x mdp_ns=0x%08x\n", pmdh_ns, mdp_ns);
 +	if (mdp->pmdh) {
@@ -1187,17 +1392,51 @@ index 000000000..fc92be045
 +	if (ret)
 +		return ret;
 +
-+	/* Values verified from WinCE disptools.dll (0x100275c4):
-+	 *   0 -> 0x0a21 (PLL1 768MHz / 5 = 153.6 MHz, default)
-+	 *   1 -> 0x0a19 (PLL1 768MHz / 4 = 192.0 MHz, fast mode)
++	/* PMDH MDDI clock (0xa860008c):
++	 *   0 -> 0x0a21 (PLL1 960MHz / 5 = 192.0 MHz, WinCE boot default)
++	 *   1 -> 0x0a04 (PLL0 245.76MHz / 1 = 245.76 MHz, max stable OC)
++	 *   2 -> 0x0a19 (PLL1 960MHz / 4 = 240.0 MHz, WinCE fast mode)
 +	 */
 +	mutex_lock(&mdp->hw_lock);
 +	qcom_mdp2_wait_dma_idle_locked(mdp);
-+	regmap_write(mdp->clkc, CLK_CTL_MDP_NS_REG, fast ? 0x0a19U : 0x0a21U);
++	regmap_write(mdp->clkc, CLK_CTL_MDP_NS_REG,
++		     fast == 2 ? 0x0a19U : (fast ? MDP2_PMDH_NS_245MHZ : 0x0a21U));
 +	mutex_unlock(&mdp->hw_lock);
 +	return count;
 +}
 +static DEVICE_ATTR_RW(mdp_clk_fast);
++
++static ssize_t allow_partial_refresh_rates_show(struct device *dev,
++						struct device_attribute *attr,
++						char *buf)
++{
++	struct qcom_mdp2 *mdp = drm_to_mdp2(dev_get_drvdata(dev));
++
++	return sysfs_emit(buf, "%u\n", mdp->allow_partial_refresh_rates ? 1U : 0U);
++}
++
++static ssize_t allow_partial_refresh_rates_store(struct device *dev,
++						 struct device_attribute *attr,
++						 const char *buf, size_t count)
++{
++	struct qcom_mdp2 *mdp = drm_to_mdp2(dev_get_drvdata(dev));
++	bool en;
++	int ret;
++
++	ret = kstrtobool(buf, &en);
++	if (ret)
++		return ret;
++
++	if (mdp->allow_partial_refresh_rates != en) {
++		mdp->allow_partial_refresh_rates = en;
++		mdp->conn.display_info.monitor_range.max_vfreq =
++			qcom_mdp2_max_refresh_hz(mdp);
++		drm_kms_helper_hotplug_event(&mdp->drm);
++	}
++
++	return count;
++}
++static DEVICE_ATTR_RW(allow_partial_refresh_rates);
 +
 +static ssize_t mdh_clk_khz_store(struct device *dev,
 +				 struct device_attribute *attr,
@@ -1326,6 +1565,7 @@ index 000000000..fc92be045
 +	&dev_attr_hw_status.attr,
 +	&dev_attr_vsync_enable.attr,
 +	&dev_attr_mdp_clk_fast.attr,
++	&dev_attr_allow_partial_refresh_rates.attr,
 +	&dev_attr_mdh_clk_khz.attr,
 +	&dev_attr_mdp_reset.attr,
 +	NULL,
@@ -1384,6 +1624,9 @@ index 000000000..fc92be045
 +	dma_stride = readl(mdp->regs + MDP_DMA2_IBUF_Y_STRIDE);
 +	mdp->boot_dma_cfg = dma_cfg;
 +	mdp->boot_sync_cfg0 = readl(mdp->regs + MDP_SYNC_CONFIG_0);
++	mdp->cur_sync_cfg0 = mdp->boot_sync_cfg0;
++	mdp->cur_total_clks = 114U;
++	mdp->cur_refresh_hz = 0U;
 +
 +	dev_info(&pdev->dev,
 +		 "MDP ver=0x%08x dma_cfg=0x%08x sync0=0x%08x size=0x%08x addr=0x%08x stride=%u (%ux%u)\n",
@@ -1443,11 +1686,14 @@ index 000000000..fc92be045
 +	qcom_mdp2_te_init_locked(mdp);
 +	mutex_unlock(&mdp->hw_lock);
 +
-+	/* Enable 192 MHz PMDH fast mode (0x0a19 from WinCE disptools.dll
-+	 * 0x10027618) so full 480x800 MDDI scanout hits ~58 Hz instead of 30 Hz.
++	/*
++	 * Enable 245.76 MHz PMDH MDDI clock (0x0a04 = PLL0 / 1), the highest
++	 * 100%-reliable link clock verified live on Rhodium (15.41 ms full
++	 * 480x800 frame = 64.9 Hz bus ceiling, 335 us 16-row partial, 6/6
++	 * client MDDI register-write reception).
 +	 */
 +	if (mdp->clkc)
-+		regmap_write(mdp->clkc, CLK_CTL_MDP_NS_REG, 0x0a19U);
++		regmap_write(mdp->clkc, CLK_CTL_MDP_NS_REG, MDP2_PMDH_NS_245MHZ);
 +
 +	/* Mask stale MDP IRQs before registering handler. */
 +	writel(0, mdp->regs + MDP_INTR_ENABLE);
