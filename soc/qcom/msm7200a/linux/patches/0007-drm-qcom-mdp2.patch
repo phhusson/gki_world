@@ -1,39 +1,61 @@
-diff --git a/drivers/gpu/drm/tiny/Kconfig b/drivers/gpu/drm/tiny/Kconfig
-index f0e72d4b6..e23719f76 100644
---- a/drivers/gpu/drm/tiny/Kconfig
-+++ b/drivers/gpu/drm/tiny/Kconfig
-@@ -215,3 +215,14 @@ config TINYDRM_SHARP_MEMORY
- 	  * 4.40" Sharp Memory LCD (LS044Q7DH01)
+diff --git a/drivers/gpu/drm/Kconfig b/drivers/gpu/drm/Kconfig
+index 4b0228c88..0926d5696 100644
+--- a/drivers/gpu/drm/Kconfig
++++ b/drivers/gpu/drm/Kconfig
+@@ -399,6 +399,8 @@ source "drivers/gpu/drm/imagination/Kconfig"
  
- 	  If M is selected the module will be called sharp_memory.
+ source "drivers/gpu/drm/tyr/Kconfig"
+ 
++source "drivers/gpu/drm/mdp2/Kconfig"
 +
+ config DRM_HYPERV
+ 	tristate "DRM Support for Hyper-V synthetic video device"
+ 	depends on DRM && PCI && HYPERV_VMBUS
+diff --git a/drivers/gpu/drm/Makefile b/drivers/gpu/drm/Makefile
+index 1b3a7ab6d..a9664425d 100644
+--- a/drivers/gpu/drm/Makefile
++++ b/drivers/gpu/drm/Makefile
+@@ -234,6 +234,7 @@ obj-y			+= solomon/
+ obj-$(CONFIG_DRM_SPRD) += sprd/
+ obj-$(CONFIG_DRM_LOONGSON) += loongson/
+ obj-$(CONFIG_DRM_POWERVR) += imagination/
++obj-$(CONFIG_DRM_QCOM_MDP2) += mdp2/
+ 
+ # Ensure drm headers are self-contained and pass kernel-doc
+ hdrtest-files := \
+diff --git a/drivers/gpu/drm/mdp2/Kconfig b/drivers/gpu/drm/mdp2/Kconfig
+new file mode 100644
+index 000000000..3503b200e
+--- /dev/null
++++ b/drivers/gpu/drm/mdp2/Kconfig
+@@ -0,0 +1,14 @@
++# SPDX-License-Identifier: GPL-2.0-only
 +config DRM_QCOM_MDP2
-+	tristate "Qualcomm MSM7200A MDP 2.2 minimal DRM driver"
++	tristate "Qualcomm MSM7200A MDP 2.2/3.0 DRM/KMS driver"
 +	depends on DRM && OF
 +	select DRM_KMS_HELPER
 +	select DRM_GEM_DMA_HELPER
 +	select DRM_CLIENT_SELECTION
 +	help
-+	  Minimal DRM/KMS driver for the Qualcomm MSM7200A MDP 2.2/3.0 DMA2
-+	  command-mode scanout engine.  Supports dumb buffers, double
-+	  buffering / page flips, custom framebuffer stride, and fbdev.
-diff --git a/drivers/gpu/drm/tiny/Makefile b/drivers/gpu/drm/tiny/Makefile
-index 48d30bf61..394881e21 100644
---- a/drivers/gpu/drm/tiny/Makefile
-+++ b/drivers/gpu/drm/tiny/Makefile
-@@ -6,6 +6,7 @@ obj-$(CONFIG_DRM_BOCHS)			+= bochs.o
- obj-$(CONFIG_DRM_CIRRUS_QEMU)		+= cirrus-qemu.o
- obj-$(CONFIG_DRM_GM12U320)		+= gm12u320.o
- obj-$(CONFIG_DRM_PANEL_MIPI_DBI)	+= panel-mipi-dbi.o
-+obj-$(CONFIG_DRM_QCOM_MDP2)		+= qcom-mdp2.o
- obj-$(CONFIG_DRM_PIXPAPER)              += pixpaper.o
- obj-$(CONFIG_TINYDRM_HX8357D)		+= hx8357d.o
- obj-$(CONFIG_TINYDRM_ILI9163)		+= ili9163.o
-diff --git a/drivers/gpu/drm/tiny/qcom-mdp2.c b/drivers/gpu/drm/tiny/qcom-mdp2.c
++	  Full DRM/KMS driver for the Qualcomm MSM7200A MDP 2.2/3.0.7
++	  command-mode MDDI display controller and 2D PPP engine.
++	  Supports primary + overlay planes, 10 pixel formats, hardware
++	  scaling/rotation/CSC/alpha blending, FB_DAMAGE_CLIPS partial
++	  updates, hardware TE VSYNC IRQ + tear-check, and seamless
++	  QMS-style refresh-rate switching (48-64 Hz / 48-81 Hz).
+diff --git a/drivers/gpu/drm/mdp2/Makefile b/drivers/gpu/drm/mdp2/Makefile
+new file mode 100644
+index 000000000..6bdeb7018
+--- /dev/null
++++ b/drivers/gpu/drm/mdp2/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_DRM_QCOM_MDP2) += qcom-mdp2.o
+diff --git a/drivers/gpu/drm/mdp2/qcom-mdp2.c b/drivers/gpu/drm/mdp2/qcom-mdp2.c
 new file mode 100644
 index 000000000..22a645779
 --- /dev/null
-+++ b/drivers/gpu/drm/tiny/qcom-mdp2.c
++++ b/drivers/gpu/drm/mdp2/qcom-mdp2.c
 @@ -0,0 +1,1800 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*

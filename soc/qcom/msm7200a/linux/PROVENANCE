@@ -12,7 +12,7 @@ patches:
   - patches/0004-usb-chipidea-msm7200a-usb2.patch
   - patches/0005-arm-dts-qcom-msm7200a-dtsi.patch
   - patches/0006-mfd-htc-dex-ipc.patch
-  - patches/0007-drm-tiny-qcom-mdp2.patch
+  - patches/0007-drm-qcom-mdp2.patch
   - patches/0008-clk-gpio-msm7200a-sdcc.patch
   - patches/0009-input-htc-dex-vibra.patch
   - patches/0010-input-touchscreen-qcom-msm7k-tssc.patch
@@ -41,9 +41,13 @@ notes: >-
   TSSC).  patches/0006 adds the HTC WinCE AMSS DEX MFD bus driver (htc-dex,
   mainline replacement for legacy msm_proc_comm_wince) over SMEM 0x01ffc000 +
   A2M_INT_6, including secondary DEX_DATA_IN2 (0x01ffc130) for VREG voltage.
-  patches/0007 adds the minimal MDP 2.2/3.0 DRM/KMS display driver (qcom-mdp2)
-  supporting fbdev/fbcon, double buffering, and dynamic stride updates via
-  DMA_P (0xaa200000, VIC IRQ 19).  patches/0008 adds the MSM7200A CLK_CTL
+  patches/0007 adds the Qualcomm MSM7200A MDP 2.2/3.0.7 DRM/KMS display driver
+  (drivers/gpu/drm/mdp2/qcom-mdp2.c, 0xaa200000, VIC IRQ 19, TLMM GPIO 97 TE
+  IRQ) supporting Primary + Overlay planes, 10 pixel formats, MDP PPP hardware
+  scaling/rotation/CSC/alpha blending, atomic FB_DAMAGE_CLIPS partial updates,
+  synchronous PMDH MDDI reset, 245.76 MHz PMDH fast mode (0x0a04), hardware TE
+  tear-check + vblank IRQ, and HDMI-QMS-style seamless 48-64 Hz (81 Hz partial
+  unlock) KMS refresh-rate switching.  patches/0008 adds the MSM7200A CLK_CTL
   SDCC clock driver, 122-pin TLMM GPIO/pinmux driver, and pure-PIO QCOM
   variant ops for mainline mmci-pl18x.  patches/0009 adds the HTC DEX
   vibrator driver (htc-dex-vibra, child of htc-dex, FF_RUMBLE + vibrator LED
