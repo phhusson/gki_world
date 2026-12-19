@@ -1,0 +1,146 @@
+# Fetch-only firmware blobs for F(x)tec Pro1 (QX1000, MSM8998).
+# Firmware is never committed to git.
+#
+# All blobs below can be extracted read-only from the phone's internal UFS
+# storage by `gkiw-install firmware --board fxtec-pro1 --root <target_root>`.
+# `gkiw-install` mounts each partition read-only using its GPT label
+# (`modem_a`, `bluetooth_a`, `vendor_a`) and verifies the sha256 when present.
+#
+# Note: for `remoteproc_mss`/`remoteproc_adsp`/`remoteproc_slpi` and
+# `adreno_gpu`, Linux accepts either split MDT (`.mdt` + `.b*`) extracted
+# directly below or monolithic `.mbn` files staged in
+# `/gki_world/fxtec-pro1/lib/firmware/qcom/msm8998/fxtec/`.
+#
+# For WiFi (`ath10k_snoc`), `tqftpserv` serves `/readonly/firmware/image/wlanmdsp.mbn`
+# and `rmtfs` serves modem EFS over shared memory.
+
+firmware:
+  # --- Venus video codec (modem_a:/image/venus.*) ---
+  - purpose: Venus video codec firmware header
+    device_path: qcom/msm8998/fxtec/venus.mdt
+    extract_partition: modem_a
+    extract_path: image/venus.mdt
+    sha256: 1f55ec8a0905e93c50eccb0681b4eefcf19fae717314a2d05275500e8d8d7500
+
+  - purpose: Venus video codec firmware segment 0
+    device_path: qcom/msm8998/fxtec/venus.b00
+    extract_partition: modem_a
+    extract_path: image/venus.b00
+    sha256: dd0456dd3a6659b0bd8bd79a841d9e6b5b777d6836248198ae092c8922019af7
+
+  - purpose: Venus video codec firmware segment 1
+    device_path: qcom/msm8998/fxtec/venus.b01
+    extract_partition: modem_a
+    extract_path: image/venus.b01
+    sha256: a761e315526a920c2fbef02301ae1f80013c7c89401fdf0577ac5b6049e6f6ad
+
+  - purpose: Venus video codec firmware segment 2
+    device_path: qcom/msm8998/fxtec/venus.b02
+    extract_partition: modem_a
+    extract_path: image/venus.b02
+    sha256: a795e905a7d578e566bf7befa325b718226ebe2e07a50027365778a9c519b53a
+
+  - purpose: Venus video codec firmware segment 3
+    device_path: qcom/msm8998/fxtec/venus.b03
+    extract_partition: modem_a
+    extract_path: image/venus.b03
+    sha256: 47d8c9835903393205b8ca2de7651f3a644cbaa3f54ab3ef09fffa9ba2107759
+
+  - purpose: Venus video codec firmware segment 4
+    device_path: qcom/msm8998/fxtec/venus.b04
+    extract_partition: modem_a
+    extract_path: image/venus.b04
+    sha256: 43b09596e1496809aaa964b34c146580f0566c86bc9d7218a1288fd15fb93424
+
+  # --- Adreno 540 GPU (vendor_a:/firmware/a530_* and a540_*) ---
+  - purpose: Adreno 540 PFP microcode
+    device_path: qcom/a530_pfp.fw
+    extract_partition: vendor_a
+    extract_path: firmware/a530_pfp.fw
+    sha256: cc4f2b1cd6b3a9401592e2498ec43b87ba926a23848fa231f417ab08df9c47ba
+
+  - purpose: Adreno 540 PM4 microcode
+    device_path: qcom/a530_pm4.fw
+    extract_partition: vendor_a
+    extract_path: firmware/a530_pm4.fw
+    sha256: a02c9be11787472d4ab0173ed8552afbde1f31b1e81bcd87adf1fcea97b6115f
+
+  - purpose: Adreno 540 GPMU firmware
+    device_path: qcom/a540_gpmu.fw2
+    extract_partition: vendor_a
+    extract_path: firmware/a540_gpmu.fw2
+    sha256: 57d7653c4dcc1130ac2c31512ec7fbb6348613d4bcd99b9b6221e3f9ee52f535
+
+  - purpose: Adreno 540 zap shader header (Pro1-signed)
+    device_path: qcom/msm8998/fxtec/a540_zap.mdt
+    extract_partition: vendor_a
+    extract_path: firmware/a540_zap.mdt
+    sha256: f4157887f1c063eae746b666db390b74417f7b7f1900b2dce299a5366574011b
+
+  - purpose: Adreno 540 zap shader segment 0
+    device_path: qcom/msm8998/fxtec/a540_zap.b00
+    extract_partition: vendor_a
+    extract_path: firmware/a540_zap.b00
+    sha256: 5302ecf8978c825bdc9d8455a828a4ac1e1d762cf09ff821f9f506fb89a549e5
+
+  - purpose: Adreno 540 zap shader segment 1
+    device_path: qcom/msm8998/fxtec/a540_zap.b01
+    extract_partition: vendor_a
+    extract_path: firmware/a540_zap.b01
+    sha256: 42ad841a65bcba61eebffbc90498991f385b875f6feb4e8278fc0a3e8ba3d286
+
+  - purpose: Adreno 540 zap shader segment 2
+    device_path: qcom/msm8998/fxtec/a540_zap.b02
+    extract_partition: vendor_a
+    extract_path: firmware/a540_zap.b02
+    sha256: 997933766e93f7692329f397808f8c23128a58b565d6305e48608cfce711e5d7
+
+  - purpose: Adreno 540 zap shader ELF (Pro1-signed)
+    device_path: qcom/msm8998/fxtec/a540_zap.elf
+    extract_partition: vendor_a
+    extract_path: firmware/a540_zap.elf
+    sha256: 14c509c9d17bde950ffb49821db56dc420c16bf6a7fc1d26877a1bc757beda3d
+
+  # --- WCN3990 Bluetooth (bluetooth_a:/image/) ---
+  - purpose: WCN3990 Bluetooth patch firmware
+    device_path: qca/crbtfw21.tlv
+    extract_partition: bluetooth_a
+    extract_path: image/crbtfw21.tlv
+    sha256: 71c6859159b0827584d0677d28ee0421a1c7c0a3360b47ecf3876e9bd75a6014
+
+  - purpose: WCN3990 Bluetooth NVM configuration
+    device_path: qca/crnv21.bin
+    extract_partition: bluetooth_a
+    extract_path: image/crnv21.bin
+    sha256: ac67ef214ef4e7b85296be760341b8a865609acfc2126efe1e8d641cdd8f970d
+
+  # --- MSS & WCN3990 WiFi (modem_a:/image/) ---
+  - purpose: Modem Boot Authenticator (MBA)
+    device_path: qcom/msm8998/fxtec/mba.mbn
+    extract_partition: modem_a
+    extract_path: image/mba.mbn
+    sha256: 34ba9e067b9b43801c388e3739769cd8715b47a66e9d8dcc851c30dcc2da26c4
+
+  - purpose: WCN3990 WiFi DSP firmware (served by tqftpserv)
+    device_path: qcom/msm8998/fxtec/wlanmdsp.mbn
+    extract_partition: modem_a
+    extract_path: image/wlanmdsp.mbn
+    sha256: d18c515acb11801abe925140ebe6d9710ef719a65ada60165e31f76228ba03d7
+
+  - purpose: WCN3990 board data file
+    device_path: ath10k/WCN3990/hw1.0/board.bin
+    extract_partition: modem_a
+    extract_path: image/bdwlan.bin
+    sha256: 24a4b14bc7c1538f2482d69c912ed16154c849371ab759c105c672dbce721bba
+
+  - purpose: Modem protection domain config (modemr.jsn)
+    device_path: qcom/msm8998/fxtec/modemr.jsn
+    extract_partition: modem_a
+    extract_path: image/modemr.jsn
+    sha256: 44ebb965dd299e798c69914718ae23525db343b5f2169b81e686bdd7db841e3d
+
+  - purpose: Modem userland protection domain config (modemuw.jsn)
+    device_path: qcom/msm8998/fxtec/modemuw.jsn
+    extract_partition: modem_a
+    extract_path: image/modemuw.jsn
+    sha256: e75d94b61df3e86c5b3f7a976d93f726cb85f2b897a8ea80a0924b9bb9c1a3bf

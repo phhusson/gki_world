@@ -137,6 +137,9 @@ done
 if [ -f "$FW_INITRAMFS" ]; then
 	(cd "$R" && zcat "$FW_INITRAMFS" | cpio -id \
 		'lib/firmware/ath10k/*' \
+		'lib/firmware/qcom/msm8998/fxtec/adsp.mbn' \
+		'lib/firmware/qcom/msm8998/fxtec/adspr.jsn' \
+		'lib/firmware/qcom/msm8998/fxtec/adspua.jsn' \
 		'lib/firmware/qcom/msm8998/fxtec/a540_zap.mbn' \
 		'lib/firmware/qcom/msm8998/fxtec/mba.mbn' \
 		'lib/firmware/qcom/msm8998/fxtec/modem.mbn' \

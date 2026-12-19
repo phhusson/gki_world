@@ -27,9 +27,14 @@ The upstream `msm8998-fxtec-pro1.dts` is the base.  The device patch
   the BOE BF060Y8M-AJ0 1080×2160 video-mode AMOLED panel on DSI0);
 - enables Adreno 540 GPU (`&gpucc`, `&adreno_smmu`, `&adreno_gpu`) with
   the Pro1-signed `qcom/msm8998/fxtec/a540_zap.mbn` zap shader in
-  `zap_shader_region` (`0xf6400000`).
+  `zap_shader_region` (`0xf6400000`);
+- adds Audio / Microphone (`&lpass_q6_smmu`, `slimbam` at `0x17184000`,
+  `slim` at `0x171c0000`, `wcd9340` / `wcd9340_ifd` with `MCLK` routed to
+  `DMIC0`/`DMIC1`/`DMIC2`/`DMIC4` and `AMIC2`, APR v2 under
+  `&remoteproc_adsp/glink-edge` with `q6core`/`q6afe`/`q6asm`/`q6adm`, and
+  `sound` using `qcom,apq8096-sndcard`).
 
-The SoC layer also carries two MSM8998 display fixes:
+The SoC layer also carries MSM8998 display and audio fixes:
 
 - `0005-iommu-arm-smmu-qcom-add-msm8998-mdss.patch`: adds `qcom,msm8998-mdss`
   to `qcom_smmu_client_of_match[]` so `mmss_smmu` uses an identity default
@@ -39,13 +44,19 @@ The SoC layer also carries two MSM8998 display fixes:
   `mdss_byte{0,1}_intf_div_clk` 2-bit CDIV dividers (`0x237c`/`0x2380`) so
   `dsi_link_clk_set_rate_6g()` setting `byte_intf_clk = byte_clk / 2` for
   the 10nm PHY does not halve `byte0_clk_src` and the DSI PLL (which
-  otherwise drops refresh rate to ~30.5 Hz).
+  otherwise drops refresh rate to ~30.5 Hz);
+- `0007-soc-qcom-pd-mapper-add-msm8998-adsp.patch`: adds `&adsp_audio_pd` and
+  `&adsp_root_pd` (`instance_id = 74`, matching `adspua.jsn`/`adspr.jsn`) to
+  `msm8998_domains[]` so `avs/audio` resolves and APR services register;
+- `0008-asoc-qcom-apq8096-fix-slim-rx-ports.patch`: sets `SLIM_MAX_RX_PORTS`
+  from `16` to `13` to match `rx_ch` and `WCD934X_RX_MAX` so
+  `wcd934x_set_channel_map()` succeeds and initializes `tx_chs[]`/`rx_chs[]`.
 
 The CPRh/OSM cpufreq nodes are enabled (`qcom-cpufreq-hw` + `qcom-cpr3` +
 `qcom_spm` for L2 SAW4 AVS).
 
-The device tree has no front-camera (`s5k4h7`) or audio machine nodes yet;
-the SMB138X charger also has no mainline driver.
+The device tree has no front-camera (`s5k4h7`) nodes yet; the SMB138X charger
+also has no mainline driver.
 
 ## Build
 
@@ -144,14 +155,40 @@ Working:
   `DRM_IOCTL_MSM_GET_PARAM` on `/dev/dri/renderD128` (`GPU_ID=540`,
   `CHIP_ID=0x5040001`, `MAX_FREQ=710000097`, live `TIMESTAMP`), 0 SMMU faults
   and 0 GPU errors alongside Display, `wlan0`, and `hci0`.
+- Microphone (`adsp` + `apr_audio_svc` + `lpass_q6_smmu` + `slim-ngd@171c0000`
+  + `wcd934x` chip id `0x108` minor `0x1` + `qcom,apq8096-sndcard`): sound card
+  `0 [fxtecpro1]` registers `/dev/snd/controlC0` and `/dev/snd/pcmC0D0c`.
+  Verified live 48 kHz `S16_LE` stereo PCM capture (period size multiple of
+  480 frames, e.g. 960) via `CDC_IF TX{0,1} MUX = DEC{0,1}`,
+  `AIF1_CAP Mixer SLIM TX{0,1} = 1`, `MultiMedia1 Mixer SLIMBUS_0_TX = 1`,
+  and `ln_bb_clk2` active (`19.2 MHz`):
+  - `DMIC0`/`DMIC1` (`MIC BIAS1`): `min=-51 max=537 rms=62.52 nonzero=46199/48000`
+  - `DMIC4`/`DMIC5` (`MIC BIAS4`): `min=-297 max=619 rms=71.92 nonzero=46643/48000`
+  - `DMIC2`/`DMIC3` (`MIC BIAS3`): quiet (`min=0 max=1 rms=0.03 nonzero=49/48000`)
+  Zero SMMU faults and zero underruns alongside Display, Adreno 540, and `hci0`.
 
 Blocked / next:
 
-- **Venus**: all three SMMUs probe cleanly, Display and Adreno 540 are up;
-  Venus video codec (with `0004` 3xx fix) is ready to bring up.
-- **Microphone/audio**: the ADSP is now running and exposes the SLIMbus
-  service; the WCD934x codec, SLIMbus controller and sound-card machine nodes
-  are still missing.
+- **Venus (`cc00000.video-codec`)**: `venus.mdt`/`.b00..b04` load into
+  `venus_mem` (`0x93c00000`) and `qcom_pas_auth_and_reset(9)` returns `0`;
+  `WRAP_VER` (`0x0cce0000`) reads `0x30430709`, `CPU_CS`/`WRAPPER`
+  (`0x0cce0xxx`, `0x0cce2010`) respond normally, and every `VIDEO_TOP`/
+  `MNOC`/`SMMU`/`VMEM`/`GCC_SYSNOC` clock & GDSC is confirmed running
+  (`BCR=0`, `THR_BCR=0`, `GDSC=0xa0282000`, `CORE=0x6221`, `AHB=0x20008001`,
+  `AXI=0x6221`, `MAXI=0x6221`, `MNOC_MAXI=0x1`, `GCC_SYSNOC=0x20008001`,
+  `SMMU_AHB=0x20008001`, `SMMU_AXI=0x2000e221`, `VMEM_BCR=0`,
+  `VMEM_MAXI=0x2000c221`, `VMEM_AHB=0x20008001`).  However, **any read or
+  write to the VBIF window (`0x0cc80000..0x0cc80588`) hangs the CPU**, even
+  **before** `qcom_pas_auth_and_reset(9)`, with `VIDEO_CORE_CLK_SRC=200MHz`,
+  after toggling `VIDEO_TOP_BCR` (`0x1020`), and with `S0_GDSC`/`S1_GDSC`
+  (`0x1040`/`0x1044`) uncollapsed.  Skipping VBIF writes boots cleanly, with
+  `venus_boot_core()` timing out (`ctrl_status=0x0`, `-110`).  Likely
+  difference in `fbx7hd` vs retail Pro1 TZ/XPU or an undocumented clock/rail
+  gating `0x0cc80000` (needs comparison with stock Android `msm_vidc` or
+  `fbx7hd`).
+- **Firmware extraction**: [device/fxtec/pro1/firmware.yaml](../firmware.yaml)
+  documents every verified blob (`modem_a`, `bluetooth_a`, `vendor_a`) with
+  SHA256 checksums for `gkiw-install firmware --board fxtec-pro1`.
 - **Gsensor**: the SLPI is now running; the sensor QMI stack is still missing.
 - **Front camera**: no mainline `s5k4h7` driver; CAMSS/CCI/CSIPHY nodes are
   still disabled.
