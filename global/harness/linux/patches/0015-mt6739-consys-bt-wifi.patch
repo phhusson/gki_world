@@ -80,7 +80,7 @@ index 000000000..15b4ad75c
 +static bool force_5ghz;
 +module_param(force_5ghz, bool, 0644);
 +MODULE_PARM_DESC(force_5ghz,
-+		 "Force 5 GHz band even when disabled in factory NVRAM (also enabled by /etc/gkiw/wifi-force-5ghz)");
++		 "Force 5 GHz band even when disabled in factory NVRAM");
 +
 +/* MT6739 Gen2 AHB HIF registers (0x180f0000) */
 +#define HIF_WCIR		0x00
@@ -2022,20 +2022,8 @@ index 000000000..15b4ad75c
 +				 le16_to_cpup((const __le16 *)(resp + 10)));
 +	}
 +
-+	/* Check whether 5 GHz override is requested via module param or overlay marker */
-+	{
-+		bool force = force_5ghz;
-+
-+		if (!force) {
-+			struct file *mf = filp_open("/etc/gkiw/wifi-force-5ghz", O_RDONLY, 0);
-+
-+			if (!IS_ERR(mf)) {
-+				force = true;
-+				filp_close(mf, NULL);
-+			}
-+		}
-+		w->enable_5ghz = force;
-+	}
++	/* 5 GHz override via module param / cmdline (mt6739_wifi.force_5ghz=1) */
++	w->enable_5ghz = force_5ghz;
 +
 +	/* Load factory WIFI NVRAM from /lib/firmware/mt6739_wifi_nvram if present */
 +	{
