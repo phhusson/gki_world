@@ -647,8 +647,9 @@ Verified live on SM-G970F:
 
 ### NPU (Exynos9820 Neural Processing Unit)
 
-`exynos9820-npu.patch` (`CONFIG_EXYNOS_NPU=y`) brings up the Exynos9820 NPU
-(`NPU0` + `NPU1` + Cortex-M7 TCU) on mainline Linux 7.2:
+`exynos9820-npu.patch` (`CONFIG_DRM_ACCEL=y`, `CONFIG_DRM_ACCEL_EXYNOS_NPU=y`)
+brings up the Exynos9820 (Makalu) NPU (`NPU0` + `NPU1` + Cortex-M7 TCU) as a
+mainline `drivers/accel` DRM compute accelerator on Linux 7.2:
 
 - `arch/arm64/boot/dts/exynos/exynos9820.dtsi`: adds `pd_npu0` (`0x15861d00`,
   D-TZPC `samsung,need-smc = <0x17920204>`), child subdomain `pd_npu1`
@@ -657,25 +658,38 @@ Verified live on SM-G970F:
   IDP SRAM `0x19300000`, `SFR_NPU0`/`1` `0x17900000`/`0x17a00000`,
   `PMU_NPU_CPU` `0x15862f00`, `MBOX_SFR` `0x178b0000`, IRQs `GIC_SPI 432/433`,
   clock `EXYNOS9820_CLK_ACPM_DVFS_NPU`).
-- `drivers/misc/exynos-npu.c`: manages `pd_npu0`/`pd_npu1` runtime PM, ACPM
-  devfreq (`167`–`933 MHz`), `/vendor/firmware/NPU.bin` loading into 512 KiB
-  TCU SRAM, Cortex-M7 reset & SysTick calibration (`NPU0_CM7_CFG1 = 0x3f79f`),
-  Mailbox v4 / Command v6 handshake (`0x0C0FFEE0` / `0xC0DEC0DE`) with
-  interrupt-driven response (`IRQ 432`) and firmware log capture (`IRQ 433`),
-  sysfs (`power_state`, `status`, `fw_log`), and `/dev/exynos-npu` ioctls
-  (`GET_INFO`, `ALLOC_BUF`/`FREE_BUF` + `mmap` 32-bit DMA buffers, `SEND_CMD`).
+- `drivers/accel/exynos-npu/` + `include/uapi/drm/exynos_npu_accel.h`:
+  exposes `/dev/accel/accel0` (`exynos_npu` v1.0) with:
+  - **GEM DMA + PRIME dma-buf** (`drm_gem_dma_helper`, 32-bit DMA mask check on
+    import, `BO_CREATE` / `BO_INFO` / `BO_WAIT` + `mmap` + standard DRM
+    `PRIME_HANDLE_TO_FD` / `PRIME_FD_TO_HANDLE`).
+  - **dma_fence + drm_syncobj + drm_sched** (`DRIVER_SYNCOBJ |
+    DRIVER_SYNCOBJ_TIMELINE`): per-fd `drm_sched_entity`, 8 in-flight credits
+    over the 32-slot Mailbox v4 / Command v6 MID table, implicit `dma_resv`
+    read/write fencing on all referenced BOs, explicit `in_syncs`/`out_sync`
+    chaining (including `sync_file` export/poll), and timeout-driven firmware
+    reset & recovery.
+  - **Hardware / PM / DVFS**: `pd_npu0`/`pd_npu1` runtime PM, ACPM devfreq
+    (`167`–`933 MHz`), `/vendor/firmware/NPU.bin` loading into 512 KiB TCU SRAM,
+    Cortex-M7 reset & SysTick calibration (`NPU0_CM7_CFG1 = 0x3f79f`),
+    interrupt-driven response (`IRQ 432`) and firmware log capture (`IRQ 433`),
+    and sysfs (`power_state`, `status`, `fw_log`).
 
 Verified live on SM-G970F (`/vendor/firmware/NPU.bin` v009.094):
 
 - Cold power-on (`pd_npu0` -> `pd_npu1` + EL3 D-TZPC unlock -> TCU SRAM load ->
-  Cortex-M7 boot + mailbox handshake) completes in ~65 ms (`sig1=0xc0ffee0`,
-  `ver=0x60004`, `sysmmu_ctrl=0x4` bypass, 1.000 s SysTick heartbeat).
+  Cortex-M7 boot + mailbox handshake) completes in ~85 ms (`sig1=0xc0ffee0`,
+  `ver=0x60004`, `sysmmu_ctrl=0x4` bypass, 1.000 s SysTick heartbeat); warm
+  `MODEL_LOAD` at 933 MHz takes `444 us`.
 - NPU DVFS sweeps all 8 OPPs (`167`–`933 MHz`) with live S2MPS19 `BUCK6M`
   scaling (`681.25` -> `775.0` -> `831.25 mV`).
-- Full NCP v9 (`hdr_version=9`, `intrinsic_version=8`) execution from 32-bit
-  CMA DRAM over `/dev/exynos-npu` (`LOAD` -> 5x `PROCESS` -> `PURGE` ->
-  `UNLOAD` -> `POWERDOWN`), scaling from `874 / 588 us` at 167 MHz down to
-  **`82 / 71 us`** at 933 MHz across repeated cold power cycles.
+- End-to-end `/dev/accel/accel0` test: separate GEM DMA BOs (NCP, input,
+  output, frame address vectors), PRIME dma-buf export/import roundtrip,
+  `MODEL_LOAD` (NCP v9 `hdr_version=9`, `intrinsic_version=8`), 5 async
+  pipelined `SUBMIT`s chained via `drm_syncobj` + implicit `dma_resv` fences
+  (`106 us` to enqueue all 5, `1279 us` total to `sync_file` `poll()` completion
+  at 933 MHz), `SYNCOBJ_WAIT` + `BO_WAIT`, `MODEL_UNLOAD`, and clean
+  `POWERDOWN`.
 
 ## Panel/DSI (S6E3FA7, bring-up in progress)
 
@@ -1416,3 +1430,92 @@ End-to-end hardware enroll (`100%`, template + metadata saved) and
 identify (matching enrolled finger returns `ret=0`, `out1=0,1` with
 `userinfo[0]=0xff` skipping Keymaster HAT signing; non-matching finger
 returns `ret=32`) are verified live on SM-G970F.
+
+
+## SoC & board thermal (TMU + CMGP ADC thermistors)
+
+All 9 thermal zones are live under `/sys/class/thermal/thermal_zone*`:
+
+- **SoC TMU (`exynos9820-tmu` via ACPM channel 9):** 5 zones (`big-thermal`,
+  `mid-thermal`, `little-thermal`, `gpu-thermal`, `isp-thermal`), reading
+  ~42–45 °C idle.
+- **Board thermistors (`exynos9820-adc-thermal.patch` + `CONFIG_GENERIC_ADC_THERMAL=y`):**
+  Exynos9820 CMGP ADC (`0x15c40000`, GIC SPI 84, `CLK_GOUT_CMGP_ADC_CMGP_PCLK_S0`)
+  requires releasing soft-reset via `ADC_V2_CON1_SOFT_NON_RESET` (`BIT(1)`)
+  after asserting `ADC_V2_CON1_SOFT_RESET` (`BIT(2)`), added as
+  `samsung,exynos9820-adc` in `drivers/iio/adc/exynos_adc.c`.  Three board NTC
+  thermistors are bound via `generic-adc-thermal` using the stock 23-point
+  lookup tables converted to `(mC, mV)` in descending-mV order:
+  - `ap-thermal` (ch 0): ~41.6 °C
+  - `wf-thermal` (ch 2): ~34.5 °C
+  - `pa-thermal` (ch 7, high-side NTC): ~34.3 °C
+- **Battery (`max170xx_battery`):** ~27.0 °C.
+
+## Camera autofocus (AK7374 VCM actuators)
+
+Both rear wide (`S5K2L4`, `id=0`) and front (`S5K3J1`, `id=1`) cameras use
+**AK7374** VCM actuators at I2C `0x0c` (product ID `0x0e` at reg `0xf3`):
+
+- Rear wide: `usi_i2c_cam3` (`0x108900c0`, `sysreg_peric1 0x1014`) /
+  `hsi2c_cam3` (`0x10890000`, GIC SPI 413, `gpc0-6/7` `FUNC_2`).
+- Front: `usi8_sub_i2c` (`0x108f00c0`, `sysreg_peric1 0x102c`) /
+  `hsi2c21` (`0x108f0000`, GIC SPI 419, `gpp5-2/3` `FUNC_3`).
+
+`fimc-is-ak737x-af.patch` ports `fimc-is-actuator-ak737x.c` to Linux 7.2
+(`CONFIG_CAMERA_ACT_AK737X_OBJ=y`), restores `s_ctrl`/`g_ctrl` dispatch through
+`fimc_is_actuator_ops`, and wires standard `V4L2_CID_FOCUS_ABSOLUTE` (`0..511`)
+on `/dev/video101` (rear wide) and `/dev/video102` (front).  Both actuators
+verified live on SM-G970F (`product_id=0xE`, 8-step `0..511..0` sweep with zero
+I2C errors).
+
+
+## Camera OIS & dual-aperture (STM32 OIS MCU)
+
+The rear wide camera (`S5K2L4`, `id=0`) uses an **STM32 OIS/aperture MCU** at
+I2C `0x51` on `usi17_usi_i2c` (`0x109900c0`, `sysreg_peric1 0x104c`) /
+`hsi2c37` (`0x10990000`, GIC SPI 427, `gph0-4/5` `FUNC_2`), powered by
+`s2mpb02_ldo10` (`VDDD_1.8V_OIS`) and `s2mpb03_ldo7` (`VDD_VM_2.8V_OIS`), with
+`gpio_mcu_reset = <&gpg0 6>` and `gpio_mcu_boot0 = <&gpm29 0>`.
+
+`fimc-is-ois-mcu.patch` ports `fimc-is-device-ois_mcu.c` to Linux 7.2
+(`CONFIG_OIS_USE=y`, `CONFIG_CAMERA_USE_MCU=y`, `use_ois;` + `use_ois_hsi2c;`
+in `fimc_is/vender`).  Verified live on SM-G970F with zero I2C errors:
+- Factory flash firmware version read from MCU: `CSA1MA1M` (`/sys/class/camera/ois/oisfw`)
+- `fimc_is_ois_init_mcu` initializes OIS & gyro data on `/dev/video101` open and
+  runs `ois_shift_compensation` on every AF focus step
+- Mechanical dual-aperture (f/1.5–f/2.4): `rear_aperture_halltest` passes
+  (`1,0x03c9`), and `fimc_is_mcu_deinit_aperture` parks cleanly to f/1.5 (`mcu status = 0`)
+
+## Cellular modem (Exynos9820 Shannon 5000 / `s5000ap`)
+
+The Exynos9820 integrates a Shannon 5000 (`s5000ap`) LTE baseband processor
+communicating with the AP over shared DRAM (`modem_if@f0000000`, 185 MiB
+`no-map`, IPC region at `+0x0b200000` 5 MiB, ZMB zerocopy region at
+`+0x0b700000` 2 MiB) and the CP-AP mailbox (`0x15920000`, GIC SPI 41), with
+PMU power control at `0x15860000` and `ap2cp_cfg` at `0x15020000`.
+
+`exynos9820-s5000ap-modem.patch` adds a clean mainline Linux 7.2 WWAN driver
+(`drivers/net/wwan/exynos_s5000ap.c`, `CONFIG_GNSS=y`, `CONFIG_WWAN=y`,
+`CONFIG_EXYNOS_S5000AP=y`) exposing:
+- `/dev/umts_boot0` (firmware/NV loading, EL3 SMC `0x82000700` signature
+  verification, PMUCAL CP power-up via `SMC 0x82000501`, `STD_UDL` boot
+  finalize handshake, and SBD `CMD_INIT_START -> CMD_INIT_END` bring-up)
+- `/dev/umts_ipc0` (SIPC5 FMT control channel, ch 235) and `/dev/umts_rfs0`
+  (RFS channel, ch 245)
+- `rmnet0` (`ARPHRD_RAWIP` netdev): UL over SBD `QOS_NORMAL` (ch 11, tagged
+  with `SIPC5_CH_RMNET0 = 10` in `size_v[31:16]`), DL over Shannon 5000 ZMB
+  zerocopy ring (ch 11, 64 × 2 KiB cells in `ipc_base + 0x500000` with swapped
+  `rp`/`wp`).
+
+`modem-ctl/modem_ctl.c` is a standalone userspace loader and SIPC5/IPC41
+control tool (`modem_ctl boot`, `probe`, `connect <apn>`, `auto <apn>`).
+Verified live on SM-G970F with a Plus Poland data-only roaming SIM (IMSI
+`260010197278522`) attached to Orange France LTE (`20801#`):
+- Stock baseband `/dev/sda16` (`G970FXXU9ETLJ` / `MP 0.700`) + `/dev/sda3`
+  (`efs/nv_data.bin`, 1 MiB) authenticated by EL3 SMC (`0x0`) and brought online
+- LTE initial attach profile (`0x0D/0x14`, APN `internet`) + PDP CID 1
+  (`0x0D/0x01`, `0x0D/0x04`) activated with carrier IPv4 (`10.x.x.x/32`, DNS
+  `8.8.8.8`/`8.8.4.4`)
+- Live IPv4 traffic over `rmnet0`: `ping 1.1.1.1` 4/4 (0% loss, 42–64 ms RTT),
+  `ping 8.8.8.8` (56 B & 1028 B) 0% loss (35–61 ms RTT), and UDP TTL=2 packets
+  reaching carrier core router `10.168.241.34` (`ICMP Time Exceeded`)

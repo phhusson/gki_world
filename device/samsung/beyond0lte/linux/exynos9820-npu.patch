@@ -1,72 +1,94 @@
-diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
-index 390256ed9..b580c5b0a 100644
---- a/drivers/misc/Kconfig
-+++ b/drivers/misc/Kconfig
-@@ -634,6 +634,17 @@ config MCHP_LAN966X_PCI
- 	    - lan966x-miim (MDIO_MSCC_MIIM)
- 	    - lan966x-switch (LAN966X_SWITCH)
+diff --git a/drivers/accel/Kconfig b/drivers/accel/Kconfig
+index bdf48ccaf..c7f1e923d 100644
+--- a/drivers/accel/Kconfig
++++ b/drivers/accel/Kconfig
+@@ -26,6 +26,7 @@ menuconfig DRM_ACCEL
  
-+config EXYNOS_NPU
-+	tristate "Samsung Exynos9820 NPU driver"
-+	depends on ARCH_EXYNOS || COMPILE_TEST
-+	select PM_DEVFREQ
-+	select PM_OPP
-+	help
-+	  Driver for the Samsung Exynos9820 Neural Processing Unit (NPU),
-+	  providing NPU0/NPU1 power domain control, ACPM DVFS, Cortex-M7
-+	  firmware loading (NPU.bin), Mailbox v4/Command v6 IPC, and
-+	  /dev/exynos-npu userspace access.
-+
- source "drivers/misc/c2port/Kconfig"
- source "drivers/misc/eeprom/Kconfig"
- source "drivers/misc/cb710/Kconfig"
-diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
---- a/drivers/misc/Makefile
-+++ b/drivers/misc/Makefile
-@@ -74,3 +74,4 @@ obj-$(CONFIG_MCHP_LAN966X_PCI)	+= lan966x-pci.o
- obj-y				+= keba/
- obj-y				+= amd-sbi/
- obj-$(CONFIG_MISC_RP1)		+= rp1/
-+obj-$(CONFIG_EXYNOS_NPU)	+= exynos-npu.o
-diff --git a/drivers/misc/exynos-npu.c b/drivers/misc/exynos-npu.c
+ source "drivers/accel/amdxdna/Kconfig"
+ source "drivers/accel/ethosu/Kconfig"
++source "drivers/accel/exynos-npu/Kconfig"
+ source "drivers/accel/habanalabs/Kconfig"
+ source "drivers/accel/ivpu/Kconfig"
+ source "drivers/accel/qaic/Kconfig"
+diff --git a/drivers/accel/Makefile b/drivers/accel/Makefile
+index 1d3a7251b..f2d291906 100644
+--- a/drivers/accel/Makefile
++++ b/drivers/accel/Makefile
+@@ -2,6 +2,7 @@
+ 
+ obj-$(CONFIG_DRM_ACCEL_AMDXDNA)		+= amdxdna/
+ obj-$(CONFIG_DRM_ACCEL_ARM_ETHOSU)	+= ethosu/
++obj-$(CONFIG_DRM_ACCEL_EXYNOS_NPU)	+= exynos-npu/
+ obj-$(CONFIG_DRM_ACCEL_HABANALABS)	+= habanalabs/
+ obj-$(CONFIG_DRM_ACCEL_IVPU)		+= ivpu/
+ obj-$(CONFIG_DRM_ACCEL_QAIC)		+= qaic/
+diff --git a/drivers/accel/exynos-npu/Kconfig b/drivers/accel/exynos-npu/Kconfig
 new file mode 100644
-index 000000000..ea602a391
+index 000000000..311a3f80d
 --- /dev/null
-+++ b/drivers/misc/exynos-npu.c
-@@ -0,0 +1,1272 @@
-+// SPDX-License-Identifier: GPL-2.0-only
-+/*
-+ * Samsung Exynos9820 NPU (Neural Processing Unit) driver.
-+ *
-+ * Manages NPU0/NPU1 power domains, ACPM DVFS, Cortex-M7 TCU firmware loading
-+ * (NPU.bin into TCU SRAM), Mailbox v4 / Command v6 IPC, firmware log capture,
-+ * and 32-bit DMA buffers for NCP v9 graph execution via /dev/exynos-npu.
-+ */
++++ b/drivers/accel/exynos-npu/Kconfig
+@@ -0,0 +1,15 @@
++# SPDX-License-Identifier: GPL-2.0-only
 +
-+#include <linux/clk.h>
++config DRM_ACCEL_EXYNOS_NPU
++	tristate "Samsung Exynos9820 (Makalu) NPU"
++	depends on DRM_ACCEL
++	depends on ARCH_EXYNOS || COMPILE_TEST
++	depends on HAS_IOMEM
++	select DRM_GEM_DMA_HELPER
++	select DRM_SCHED
++	select PM_DEVFREQ
++	help
++	  Enables the DRM Compute Accelerator driver for the Samsung
++	  Exynos9820 (Makalu) Neural Processing Unit, exposing /dev/accel/accel*
++	  with GEM DMA buffers, PRIME dma-buf import/export, dma_fence /
++	  drm_syncobj synchronization, and drm_sched job scheduling.
+diff --git a/drivers/accel/exynos-npu/Makefile b/drivers/accel/exynos-npu/Makefile
+new file mode 100644
+index 000000000..867951879
+--- /dev/null
++++ b/drivers/accel/exynos-npu/Makefile
+@@ -0,0 +1,9 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++obj-$(CONFIG_DRM_ACCEL_EXYNOS_NPU) += exynos_npu.o
++
++exynos_npu-y := \
++	exynos_npu_drv.o \
++	exynos_npu_hw.o \
++	exynos_npu_gem.o \
++	exynos_npu_job.o
+diff --git a/drivers/accel/exynos-npu/exynos_npu.h b/drivers/accel/exynos-npu/exynos_npu.h
+new file mode 100644
+index 000000000..d8ab2aa4a
+--- /dev/null
++++ b/drivers/accel/exynos-npu/exynos_npu.h
+@@ -0,0 +1,278 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Samsung Exynos9820 (Makalu) NPU DRM Accel driver internals.
++ */
++#ifndef _EXYNOS_NPU_H_
++#define _EXYNOS_NPU_H_
++
++#include <linux/atomic.h>
 +#include <linux/completion.h>
-+#include <linux/delay.h>
 +#include <linux/devfreq.h>
-+#include <linux/dma-mapping.h>
-+#include <linux/firmware.h>
-+#include <linux/fs.h>
-+#include <linux/interrupt.h>
-+#include <linux/io.h>
-+#include <linux/ioctl.h>
-+#include <linux/miscdevice.h>
-+#include <linux/mm.h>
-+#include <linux/module.h>
++#include <linux/dma-fence.h>
++#include <linux/idr.h>
++#include <linux/kref.h>
++#include <linux/list.h>
 +#include <linux/mutex.h>
-+#include <linux/of.h>
-+#include <linux/platform_device.h>
-+#include <linux/pm_opp.h>
-+#include <linux/pm_runtime.h>
-+#include <linux/sched/clock.h>
-+#include <linux/slab.h>
 +#include <linux/spinlock.h>
-+#include <linux/sysfs.h>
-+#include <linux/uaccess.h>
 +#include <linux/workqueue.h>
++#include <linux/xarray.h>
++
++#include <drm/drm_device.h>
++#include <drm/drm_file.h>
++#include <drm/drm_gem.h>
++#include <drm/drm_gem_dma_helper.h>
++#include <drm/gpu_scheduler.h>
++#include <uapi/drm/exynos_npu_accel.h>
 +
 +/* Mailbox protocol constants (Exynos9820 NPU.bin) */
 +#define NPU_FW_NAME			"NPU.bin"
@@ -78,7 +100,6 @@ index 000000000..ea602a391
 +#define MAILBOX_SIGNATURE1		0x0C0FFEE0
 +#define MAILBOX_SIGNATURE2		0xC0DEC0DE
 +#define MESSAGE_MAGIC			0xC0DECAFE
-+#define MESSAGE_MARK			0xCAFEC0DE
 +
 +#define MBOX_H2F_LOW			0
 +#define MBOX_H2F_HIGH			1
@@ -96,24 +117,13 @@ index 000000000..ea602a391
 +#define NPU_CMD_DONE			100
 +#define NPU_CMD_NDONE			101
 +
-+/* SFR offsets */
-+#define NPU0_CMU_BUS_USER		0x0100
-+#define NPU0_CMU_CPU_USER		0x0120
-+#define NPU0_CMU_OPT			0x0800
-+#define NPU0_CMU_DIV_BUSP		0x1800
-+#define NPU0_CMU_DIV_CPU		0x1804
-+#define NPU0_CMU_QCH			0x30c0
-+#define NPU0_CM7_CFG1			0x1040c
-+#define NPU0_SYSMMU_CTRL		0x30000 /* 0x17930000 = sfr_npu0 + 0x30000 */
-+
-+#define NPU1_CMU_BUS_USER		0x0100
-+#define NPU1_CMU_OPT			0x0800
-+#define NPU1_CMU_DIV_BUSP		0x1800
-+#define NPU1_CMU_QCH			0x307c
-+
-+#define PMU_NPU_CPU_CFG			0x0000
-+#define PMU_NPU_CPU_STAT		0x0004
-+#define PMU_NPU_CPU_OUT			0x0020
++/* Maximum concurrent mailbox message IDs (0..31) */
++#define NPU_MAX_MIDS			32
++#define NPU_SCHED_CREDITS		8
++#define NPU_JOB_TIMEOUT_MS		3000
++#define NPU_MAX_BO_REFS			64
++#define NPU_MAX_IN_SYNCS		32
++#define NPU_FW_LOG_SIZE			(64 * 1024)
 +
 +/* Mailbox SFR register layout (0x178b0000) */
 +struct npu_intr_group {
@@ -180,61 +190,62 @@ index 000000000..ea602a391
 +	u32 payload;
 +};
 +
-+/* Userspace ioctl ABI */
-+struct exynos_npu_info {
-+	u32 powered;
-+	u32 signature1;
-+	u32 signature2;
-+	u32 mbox_version;
-+	u32 max_slot;
-+	u32 debug_code;
-+	u32 debug_time;
-+	u32 sysmmu_ctrl;
-+	u64 freq_hz;
-+	u32 irq_resp;
-+	u32 irq_rprt;
++struct exynos_npu_job;
++
++enum exynos_npu_slot_type {
++	NPU_SLOT_FREE = 0,
++	NPU_SLOT_SYNC,
++	NPU_SLOT_JOB,
 +};
 +
-+struct exynos_npu_buf_req {
-+	u32 size;
-+	u32 handle;
-+	u32 daddr;
-+	u32 pad;
++struct exynos_npu_mid_slot {
++	enum exynos_npu_slot_type type;
++	struct completion *comp;
++	struct npu_message *resp_msg;
++	struct npu_command *resp_cmd;
++	struct exynos_npu_job *job;
 +};
 +
-+struct exynos_npu_cmd_req {
-+	u32 command;
-+	u32 arg0;
-+	u32 arg1;
-+	u32 length;
-+	u32 payload;
-+	u32 timeout_ms;
-+	/* Outputs */
-+	u32 resp_command;
-+	u32 resp_arg0;
-+	u32 resp_error;
-+	u32 elapsed_us;
++struct exynos_npu_model {
++	struct kref refcount;
++	struct exynos_npu_device *npu;
++	struct drm_gem_object *ncp_bo;
++	u32 oid;
++	u32 reset_epoch;
++	bool unloaded;
 +};
 +
-+#define EXYNOS_NPU_IOC_MAGIC		'N'
-+#define EXYNOS_NPU_IOC_GET_INFO		_IOR(EXYNOS_NPU_IOC_MAGIC, 1, struct exynos_npu_info)
-+#define EXYNOS_NPU_IOC_ALLOC_BUF	_IOWR(EXYNOS_NPU_IOC_MAGIC, 2, struct exynos_npu_buf_req)
-+#define EXYNOS_NPU_IOC_FREE_BUF		_IOW(EXYNOS_NPU_IOC_MAGIC, 3, u32)
-+#define EXYNOS_NPU_IOC_SEND_CMD		_IOWR(EXYNOS_NPU_IOC_MAGIC, 4, struct exynos_npu_cmd_req)
++struct exynos_npu_job {
++	struct drm_sched_job base;
++	struct kref refcount;
++	struct exynos_npu_device *npu;
++	struct exynos_npu_model *model;
 +
-+#define NPU_MAX_BUFS			32
-+#define NPU_FW_LOG_SIZE			(64 * 1024)
++	struct drm_gem_object *frame_av_bo;
++	u32 frame_av_dma_addr;
++	u32 frame_av_cnt;
++	u32 frame_id;
++	int mid;
 +
-+struct npu_dma_buf {
-+	bool in_use;
-+	size_t size;
-+	void *vaddr;
-+	dma_addr_t daddr;
++	struct drm_gem_object **bos;
++	u32 *bo_flags;
++	u32 bo_count;
++
++	struct dma_fence *hw_fence;
++	struct dma_fence *done_fence;
 +};
 +
-+struct exynos_npu {
++struct exynos_npu_file_priv {
++	struct exynos_npu_device *npu;
++	struct drm_sched_entity sched_entity;
++	struct xarray models;		/* local model_id (oid) -> struct exynos_npu_model * */
++	struct mutex models_lock;
++};
++
++struct exynos_npu_device {
++	struct drm_device drm;
 +	struct device *dev;
-+	struct miscdevice miscdev;
++
 +	struct devfreq *devfreq;
 +	struct devfreq_dev_profile df_profile;
 +	struct clk *clk;
@@ -252,19 +263,18 @@ index 000000000..ea602a391
 +	int irq_resp;
 +	int irq_rprt;
 +
-+	struct mutex lock;
++	struct mutex hw_lock;		/* protects power state, clk, mailbox TX */
 +	bool powered;
-+	unsigned int open_count;
 +	unsigned long cur_freq;
++	u32 reset_epoch;
++	atomic_t reset_count;
++	struct ida oid_ida;
++	atomic_t next_fid;
 +
-+	/* Pending response tracking */
-+	spinlock_t resp_lock;
-+	struct completion resp_done;
-+	bool resp_waiting;
-+	u32 resp_mid;
-+	struct npu_message resp_msg;
-+	struct npu_command resp_cmd;
-+	u32 next_mid;
++	/* Unified 32-slot mailbox MID dispatch table */
++	spinlock_t mbox_lock;
++	struct exynos_npu_mid_slot slots[NPU_MAX_MIDS];
++	u32 next_mid_hint;
 +
 +	atomic_t irq_resp_cnt;
 +	atomic_t irq_rprt_cnt;
@@ -275,16 +285,279 @@ index 000000000..ea602a391
 +	char *fw_log;
 +	size_t fw_log_len;
 +
-+	/* DMA buffer table */
-+	struct npu_dma_buf bufs[NPU_MAX_BUFS];
++	/* DRM GPU scheduler & dma_fence context */
++	struct drm_gpu_scheduler sched;
++	struct mutex sched_lock;
++	spinlock_t fence_lock;
++	u64 fence_context;
++	u64 fence_seqno;
 +};
 +
-+static inline void __iomem *npu_mbox_base(struct exynos_npu *npu)
++static inline struct exynos_npu_device *to_exynos_npu(struct drm_device *drm)
++{
++	return container_of(drm, struct exynos_npu_device, drm);
++}
++
++struct platform_device;
++
++/* exynos_npu_hw.c */
++extern const struct attribute_group *exynos_npu_groups[];
++
++int exynos_npu_hw_init(struct exynos_npu_device *npu, struct platform_device *pdev);
++void exynos_npu_hw_fini(struct exynos_npu_device *npu);
++int exynos_npu_ensure_powered(struct exynos_npu_device *npu);
++int exynos_npu_hw_reset(struct exynos_npu_device *npu);
++int exynos_npu_send_sync_cmd(struct exynos_npu_device *npu, u32 command,
++			     u32 arg0, u32 arg1, u32 length, u32 payload,
++			     u32 timeout_ms, u32 *resp_cmd, u32 *resp_err);
++int exynos_npu_submit_hw_job(struct exynos_npu_device *npu,
++			     struct exynos_npu_job *job);
++void exynos_npu_abort_inflight_jobs(struct exynos_npu_device *npu, int errno);
++void exynos_npu_fill_info(struct exynos_npu_device *npu,
++			  struct drm_exynos_npu_info *info);
++
++/* exynos_npu_gem.c */
++struct drm_gem_object *
++exynos_npu_prime_import_sg_table(struct drm_device *dev,
++				 struct dma_buf_attachment *attach,
++				 struct sg_table *sgt);
++int exynos_npu_ioctl_bo_create(struct drm_device *ddev, void *data,
++			       struct drm_file *file);
++int exynos_npu_ioctl_bo_info(struct drm_device *ddev, void *data,
++			     struct drm_file *file);
++int exynos_npu_ioctl_bo_wait(struct drm_device *ddev, void *data,
++			     struct drm_file *file);
++
++/* exynos_npu_job.c */
++int exynos_npu_sched_init(struct exynos_npu_device *npu);
++void exynos_npu_sched_fini(struct exynos_npu_device *npu);
++int exynos_npu_file_open(struct exynos_npu_file_priv *fpriv);
++void exynos_npu_file_close(struct exynos_npu_file_priv *fpriv);
++void exynos_npu_job_complete(struct exynos_npu_job *job, int err);
++int exynos_npu_ioctl_model_load(struct drm_device *ddev, void *data,
++				struct drm_file *file);
++int exynos_npu_ioctl_model_unload(struct drm_device *ddev, void *data,
++				  struct drm_file *file);
++int exynos_npu_ioctl_submit(struct drm_device *ddev, void *data,
++			    struct drm_file *file);
++
++#endif /* _EXYNOS_NPU_H_ */
+diff --git a/drivers/accel/exynos-npu/exynos_npu_drv.c b/drivers/accel/exynos-npu/exynos_npu_drv.c
+new file mode 100644
+index 000000000..d6e6c2259
+--- /dev/null
++++ b/drivers/accel/exynos-npu/exynos_npu_drv.c
+@@ -0,0 +1,153 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Samsung Exynos9820 (Makalu) NPU DRM Compute Accelerator driver.
++ */
++
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#include <drm/drm_accel.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_gem.h>
++#include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_ioctl.h>
++
++#include "exynos_npu.h"
++
++static int exynos_npu_ioctl_get_info(struct drm_device *ddev, void *data,
++				     struct drm_file *file)
++{
++	struct exynos_npu_device *npu = to_exynos_npu(ddev);
++	struct drm_exynos_npu_info *args = data;
++
++	exynos_npu_fill_info(npu, args);
++	return 0;
++}
++
++static int exynos_npu_open(struct drm_device *ddev, struct drm_file *file)
++{
++	struct exynos_npu_device *npu = to_exynos_npu(ddev);
++	struct exynos_npu_file_priv *fpriv;
++	int ret;
++
++	fpriv = kzalloc(sizeof(*fpriv), GFP_KERNEL);
++	if (!fpriv)
++		return -ENOMEM;
++
++	fpriv->npu = npu;
++	ret = exynos_npu_file_open(fpriv);
++	if (ret) {
++		kfree(fpriv);
++		return ret;
++	}
++
++	file->driver_priv = fpriv;
++	return 0;
++}
++
++static void exynos_npu_postclose(struct drm_device *ddev, struct drm_file *file)
++{
++	struct exynos_npu_file_priv *fpriv = file->driver_priv;
++
++	if (!fpriv)
++		return;
++
++	exynos_npu_file_close(fpriv);
++	kfree(fpriv);
++}
++
++static const struct drm_ioctl_desc exynos_npu_ioctls[] = {
++#define EXYNOS_NPU_IOCTL(n, func) \
++	DRM_IOCTL_DEF_DRV(EXYNOS_NPU_##n, exynos_npu_ioctl_##func, 0)
++
++	EXYNOS_NPU_IOCTL(GET_INFO, get_info),
++	EXYNOS_NPU_IOCTL(BO_CREATE, bo_create),
++	EXYNOS_NPU_IOCTL(BO_INFO, bo_info),
++	EXYNOS_NPU_IOCTL(BO_WAIT, bo_wait),
++	EXYNOS_NPU_IOCTL(MODEL_LOAD, model_load),
++	EXYNOS_NPU_IOCTL(MODEL_UNLOAD, model_unload),
++	EXYNOS_NPU_IOCTL(SUBMIT, submit),
++};
++
++DEFINE_DRM_ACCEL_FOPS(exynos_npu_fops);
++
++static const struct drm_driver exynos_npu_drm_driver = {
++	.driver_features = DRIVER_COMPUTE_ACCEL | DRIVER_GEM |
++			   DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
++	.open = exynos_npu_open,
++	.postclose = exynos_npu_postclose,
++	.ioctls = exynos_npu_ioctls,
++	.num_ioctls = ARRAY_SIZE(exynos_npu_ioctls),
++	.fops = &exynos_npu_fops,
++	.gem_prime_import_sg_table = exynos_npu_prime_import_sg_table,
++
++	.name = "exynos_npu",
++	.desc = "Samsung Exynos9820 (Makalu) NPU Accel driver",
++	.major = 1,
++	.minor = 0,
++};
++
++static int exynos_npu_probe(struct platform_device *pdev)
++{
++	struct exynos_npu_device *npu;
++	int ret;
++
++	npu = devm_drm_dev_alloc(&pdev->dev, &exynos_npu_drm_driver,
++				 struct exynos_npu_device, drm);
++	if (IS_ERR(npu))
++		return PTR_ERR(npu);
++
++	platform_set_drvdata(pdev, npu);
++
++	ret = exynos_npu_hw_init(npu, pdev);
++	if (ret)
++		return ret;
++
++	ret = exynos_npu_sched_init(npu);
++	if (ret) {
++		exynos_npu_hw_fini(npu);
++		return ret;
++	}
++
++	ret = drm_dev_register(&npu->drm, 0);
++	if (ret) {
++		exynos_npu_sched_fini(npu);
++		exynos_npu_hw_fini(npu);
++		return ret;
++	}
++
++	dev_info(&pdev->dev,
++		 "Exynos9820 NPU accel ready (/dev/accel/accel%d, initial %lu MHz)\n",
++		 npu->drm.accel->index, npu->cur_freq / 1000000);
++	return 0;
++}
++
++static void exynos_npu_remove(struct platform_device *pdev)
++{
++	struct exynos_npu_device *npu = platform_get_drvdata(pdev);
++
++	drm_dev_unregister(&npu->drm);
++	exynos_npu_sched_fini(npu);
++	exynos_npu_hw_fini(npu);
++}
++
++static const struct of_device_id exynos_npu_of_match[] = {
++	{ .compatible = "samsung,exynos9820-npu" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, exynos_npu_of_match);
++
++static struct platform_driver exynos_npu_driver = {
++	.probe = exynos_npu_probe,
++	.remove = exynos_npu_remove,
++	.driver = {
++		.name = "exynos9820-npu",
++		.of_match_table = exynos_npu_of_match,
++		.dev_groups = exynos_npu_groups,
++	},
++};
++module_platform_driver(exynos_npu_driver);
++
++MODULE_DESCRIPTION("Samsung Exynos9820 (Makalu) NPU DRM Accel driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/accel/exynos-npu/exynos_npu_hw.c b/drivers/accel/exynos-npu/exynos_npu_hw.c
+new file mode 100644
+index 000000000..c2ec9f759
+--- /dev/null
++++ b/drivers/accel/exynos-npu/exynos_npu_hw.c
+@@ -0,0 +1,1009 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Samsung Exynos9820 (Makalu) NPU hardware, firmware, mailbox IPC, devfreq,
++ * and sysfs support.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/devfreq.h>
++#include <linux/firmware.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/platform_device.h>
++#include <linux/pm_opp.h>
++#include <linux/pm_runtime.h>
++#include <linux/sched/clock.h>
++#include <linux/sysfs.h>
++
++#include "exynos_npu.h"
++
++/* SFR offsets */
++#define NPU0_CMU_BUS_USER		0x0100
++#define NPU0_CMU_CPU_USER		0x0120
++#define NPU0_CMU_OPT			0x0800
++#define NPU0_CMU_DIV_BUSP		0x1800
++#define NPU0_CMU_DIV_CPU		0x1804
++#define NPU0_CMU_QCH			0x30c0
++#define NPU0_CM7_CFG1			0x1040c
++#define NPU0_SYSMMU_CTRL		0x30000
++
++#define NPU1_CMU_BUS_USER		0x0100
++#define NPU1_CMU_OPT			0x0800
++#define NPU1_CMU_DIV_BUSP		0x1800
++#define NPU1_CMU_QCH			0x307c
++
++#define PMU_NPU_CPU_CFG			0x0000
++#define PMU_NPU_CPU_STAT		0x0004
++#define PMU_NPU_CPU_OUT			0x0020
++
++/* IP HWACG Q-channel offsets (same on NPU0 0x179f* and NPU1 0x17af*) */
++static const u32 npu_ip_hwacg_offs[] = {
++	0xf45ec, 0xf4dec, 0xf40ec, 0xf48ec,
++	0xf58ec, 0xf5cec, 0xfc0ec, 0xf50ec, 0xf54ec,
++};
++
++static inline void __iomem *npu_mbox_base(struct exynos_npu_device *npu)
 +{
 +	return npu->tcu_sram + NPU_MAILBOX_BASE;
 +}
 +
-+static inline void __iomem *npu_mbox_hdr_va(struct exynos_npu *npu)
++static inline void __iomem *npu_mbox_hdr_va(struct exynos_npu_device *npu)
 +{
 +	return npu_mbox_base(npu) - sizeof(struct npu_mbox_hdr);
 +}
@@ -294,7 +567,8 @@ index 000000000..ea602a391
 +	return ptr & (sgmt_len - 1);
 +}
 +
-+static void npu_log_append(struct exynos_npu *npu, const char *data, size_t n)
++static void npu_log_append(struct exynos_npu_device *npu,
++			   const char *data, size_t n)
 +{
 +	unsigned long flags;
 +	size_t space;
@@ -310,6 +584,7 @@ index 000000000..ea602a391
 +		space = NPU_FW_LOG_SIZE - npu->fw_log_len;
 +		if (n > space) {
 +			size_t drop = n - space;
++
 +			memmove(npu->fw_log, npu->fw_log + drop,
 +				npu->fw_log_len - drop);
 +			npu->fw_log_len -= drop;
@@ -320,7 +595,7 @@ index 000000000..ea602a391
 +	spin_unlock_irqrestore(&npu->log_lock, flags);
 +}
 +
-+static void npu_drain_report_mbox(struct exynos_npu *npu)
++static void npu_drain_report_mbox(struct exynos_npu_device *npu)
 +{
 +	void __iomem *hdr_va = npu_mbox_hdr_va(npu);
 +	void __iomem *ctrl_va = hdr_va + offsetof(struct npu_mbox_hdr,
@@ -359,8 +634,9 @@ index 000000000..ea602a391
 +	writel(rptr, ctrl_va + offsetof(struct npu_mbox_ctrl, rptr));
 +}
 +
-+static int npu_mbox_pop_resp(struct exynos_npu *npu, struct npu_message *msg,
-+			     struct npu_command *cmd)
++static int npu_mbox_pop_resp_locked(struct exynos_npu_device *npu,
++				    struct npu_message *msg,
++				    struct npu_command *cmd)
 +{
 +	void __iomem *hdr_va = npu_mbox_hdr_va(npu);
 +	void __iomem *ctrl_va = hdr_va + offsetof(struct npu_mbox_hdr,
@@ -395,9 +671,9 @@ index 000000000..ea602a391
 +	return 1;
 +}
 +
-+static int npu_mbox_push_cmd(struct exynos_npu *npu, int q_idx,
-+			     struct npu_message *msg,
-+			     const struct npu_command *cmd)
++static int npu_mbox_push_cmd_locked(struct exynos_npu_device *npu, int q_idx,
++				    struct npu_message *msg,
++				    const struct npu_command *cmd)
 +{
 +	void __iomem *hdr_va = npu_mbox_hdr_va(npu);
 +	void __iomem *ctrl_va = hdr_va + offsetof(struct npu_mbox_hdr,
@@ -441,20 +717,34 @@ index 000000000..ea602a391
 +	wmb();
 +	writel(cmd_end, ctrl_va + offsetof(struct npu_mbox_ctrl, wptr));
 +
-+	/* Ring mailbox doorbell */
-+	if (msg->command == NPU_CMD_PROCESS) {
++	if (msg->command == NPU_CMD_PROCESS)
 +		writel(0xffffffff, npu->mbox_sfr +
 +		       offsetof(struct npu_mbox_sfr, grp[2].g));
-+	} else {
++	else
 +		writel(0x10000, npu->mbox_sfr +
 +		       offsetof(struct npu_mbox_sfr, grp[0].g));
-+	}
++
 +	return 0;
++}
++
++static int npu_alloc_mid_locked(struct exynos_npu_device *npu)
++{
++	int i;
++
++	for (i = 0; i < NPU_MAX_MIDS; i++) {
++		u32 mid = (npu->next_mid_hint + i) % NPU_MAX_MIDS;
++
++		if (npu->slots[mid].type == NPU_SLOT_FREE) {
++			npu->next_mid_hint = (mid + 1) % NPU_MAX_MIDS;
++			return mid;
++		}
++	}
++	return -EBUSY;
 +}
 +
 +static irqreturn_t exynos_npu_resp_isr(int irq, void *data)
 +{
-+	struct exynos_npu *npu = data;
++	struct exynos_npu_device *npu = data;
 +	void __iomem *grp3 = npu->mbox_sfr + offsetof(struct npu_mbox_sfr, grp[3]);
 +	u32 val = readl(grp3 + offsetof(struct npu_intr_group, ms));
 +	struct npu_message msg;
@@ -465,17 +755,42 @@ index 000000000..ea602a391
 +	writel(val ? val : 0xffffffff, grp3 + offsetof(struct npu_intr_group, c));
 +	atomic_inc(&npu->irq_resp_cnt);
 +
-+	for (lim = 0; lim < 32 && npu->powered; lim++) {
-+		if (npu_mbox_pop_resp(npu, &msg, &cmd) <= 0)
++	for (lim = 0; lim < 32; lim++) {
++		struct exynos_npu_mid_slot slot = {};
++		int ret;
++
++		spin_lock_irqsave(&npu->mbox_lock, flags);
++		if (!npu->powered) {
++			spin_unlock_irqrestore(&npu->mbox_lock, flags);
 +			break;
-+		spin_lock_irqsave(&npu->resp_lock, flags);
-+		if (npu->resp_waiting && msg.mid == npu->resp_mid) {
-+			npu->resp_msg = msg;
-+			npu->resp_cmd = cmd;
-+			npu->resp_waiting = false;
-+			complete(&npu->resp_done);
 +		}
-+		spin_unlock_irqrestore(&npu->resp_lock, flags);
++		ret = npu_mbox_pop_resp_locked(npu, &msg, &cmd);
++		if (ret > 0 && msg.mid < NPU_MAX_MIDS) {
++			slot = npu->slots[msg.mid];
++			memset(&npu->slots[msg.mid], 0, sizeof(npu->slots[msg.mid]));
++		}
++		spin_unlock_irqrestore(&npu->mbox_lock, flags);
++
++		if (ret <= 0)
++			break;
++
++		if (slot.type == NPU_SLOT_SYNC) {
++			if (slot.resp_msg)
++				*slot.resp_msg = msg;
++			if (slot.resp_cmd)
++				*slot.resp_cmd = cmd;
++			complete(slot.comp);
++		} else if (slot.type == NPU_SLOT_JOB && slot.job) {
++			int err = 0;
++
++			if (msg.command != NPU_CMD_DONE) {
++				dev_err(npu->dev,
++					"PROCESS job fid=%u NDONE err=%#x\n",
++					slot.job->frame_id, cmd.c.ndone.error);
++				err = -EIO;
++			}
++			exynos_npu_job_complete(slot.job, err);
++		}
 +	}
 +
 +	return IRQ_HANDLED;
@@ -483,17 +798,18 @@ index 000000000..ea602a391
 +
 +static void exynos_npu_rprt_work(struct work_struct *w)
 +{
-+	struct exynos_npu *npu = container_of(w, struct exynos_npu, rprt_work);
++	struct exynos_npu_device *npu =
++		container_of(w, struct exynos_npu_device, rprt_work);
 +
-+	mutex_lock(&npu->lock);
++	mutex_lock(&npu->hw_lock);
 +	if (npu->powered)
 +		npu_drain_report_mbox(npu);
-+	mutex_unlock(&npu->lock);
++	mutex_unlock(&npu->hw_lock);
 +}
 +
 +static irqreturn_t exynos_npu_rprt_isr(int irq, void *data)
 +{
-+	struct exynos_npu *npu = data;
++	struct exynos_npu_device *npu = data;
 +	void __iomem *grp4 = npu->mbox_sfr + offsetof(struct npu_mbox_sfr, grp[4]);
 +	u32 val = readl(grp4 + offsetof(struct npu_intr_group, ms));
 +
@@ -503,91 +819,158 @@ index 000000000..ea602a391
 +	return IRQ_HANDLED;
 +}
 +
-+static int npu_send_cmd_locked(struct exynos_npu *npu,
-+			       struct exynos_npu_cmd_req *req)
++int exynos_npu_send_sync_cmd(struct exynos_npu_device *npu, u32 command,
++			     u32 arg0, u32 arg1, u32 length, u32 payload,
++			     u32 timeout_ms, u32 *resp_cmd, u32 *resp_err)
++{
++	DECLARE_COMPLETION_ONSTACK(comp);
++	struct npu_message msg = {}, rmsg = {};
++	struct npu_command cmd = {}, rcmd = {};
++	unsigned long flags;
++	int mid, q_idx, ret;
++
++	q_idx = (command == NPU_CMD_PROCESS) ? MBOX_H2F_HIGH : MBOX_H2F_LOW;
++	if (!timeout_ms)
++		timeout_ms = 3000;
++
++	cmd.c.raw[0] = arg0;
++	cmd.c.raw[1] = arg1;
++	cmd.length = length;
++	cmd.payload = payload;
++
++	mutex_lock(&npu->hw_lock);
++	if (!npu->powered) {
++		mutex_unlock(&npu->hw_lock);
++		return -ENODEV;
++	}
++
++	spin_lock_irqsave(&npu->mbox_lock, flags);
++	mid = npu_alloc_mid_locked(npu);
++	if (mid < 0) {
++		spin_unlock_irqrestore(&npu->mbox_lock, flags);
++		mutex_unlock(&npu->hw_lock);
++		return mid;
++	}
++	npu->slots[mid].type = NPU_SLOT_SYNC;
++	npu->slots[mid].comp = &comp;
++	npu->slots[mid].resp_msg = &rmsg;
++	npu->slots[mid].resp_cmd = &rcmd;
++
++	msg.mid = mid;
++	msg.command = command;
++	ret = npu_mbox_push_cmd_locked(npu, q_idx, &msg, &cmd);
++	if (ret)
++		memset(&npu->slots[mid], 0, sizeof(npu->slots[mid]));
++	spin_unlock_irqrestore(&npu->mbox_lock, flags);
++	mutex_unlock(&npu->hw_lock);
++
++	if (ret)
++		return ret;
++
++	if (!wait_for_completion_timeout(&comp, msecs_to_jiffies(timeout_ms))) {
++		spin_lock_irqsave(&npu->mbox_lock, flags);
++		if (npu->slots[mid].type == NPU_SLOT_SYNC &&
++		    npu->slots[mid].comp == &comp)
++			memset(&npu->slots[mid], 0, sizeof(npu->slots[mid]));
++		spin_unlock_irqrestore(&npu->mbox_lock, flags);
++
++		mutex_lock(&npu->hw_lock);
++		if (npu->powered)
++			npu_drain_report_mbox(npu);
++		mutex_unlock(&npu->hw_lock);
++		return -ETIMEDOUT;
++	}
++
++	if (resp_cmd)
++		*resp_cmd = rmsg.command;
++	if (resp_err)
++		*resp_err = (rmsg.command == NPU_CMD_NDONE) ?
++			    rcmd.c.ndone.error : 0;
++
++	return 0;
++}
++
++int exynos_npu_submit_hw_job(struct exynos_npu_device *npu,
++			     struct exynos_npu_job *job)
 +{
 +	struct npu_message msg = {};
 +	struct npu_command cmd = {};
 +	unsigned long flags;
-+	u64 t0;
-+	u32 mid, timeout_ms;
-+	int q_idx, ret;
++	int mid, ret;
 +
-+	if (!npu->powered)
++	cmd.c.process.oid = job->model->oid;
++	cmd.c.process.fid = job->frame_id;
++	cmd.length = job->frame_av_cnt;
++	cmd.payload = job->frame_av_dma_addr;
++
++	mutex_lock(&npu->hw_lock);
++	if (!npu->powered) {
++		mutex_unlock(&npu->hw_lock);
 +		return -ENODEV;
++	}
++	if (job->model->reset_epoch != npu->reset_epoch || job->model->unloaded) {
++		mutex_unlock(&npu->hw_lock);
++		return -ECANCELED;
++	}
 +
-+	mid = npu->next_mid++;
-+	if (npu->next_mid >= 32)
-+		npu->next_mid = 0;
++	spin_lock_irqsave(&npu->mbox_lock, flags);
++	mid = npu_alloc_mid_locked(npu);
++	if (mid < 0) {
++		spin_unlock_irqrestore(&npu->mbox_lock, flags);
++		mutex_unlock(&npu->hw_lock);
++		return mid;
++	}
++	job->mid = mid;
++	npu->slots[mid].type = NPU_SLOT_JOB;
++	npu->slots[mid].job = job;
 +
 +	msg.mid = mid;
-+	msg.command = req->command;
-+	cmd.c.raw[0] = req->arg0;
-+	cmd.c.raw[1] = req->arg1;
-+	cmd.length = req->length;
-+	cmd.payload = req->payload;
-+
-+	q_idx = (req->command == NPU_CMD_PROCESS) ? MBOX_H2F_HIGH : MBOX_H2F_LOW;
-+	timeout_ms = req->timeout_ms ? req->timeout_ms : 3000;
-+
-+	spin_lock_irqsave(&npu->resp_lock, flags);
-+	reinit_completion(&npu->resp_done);
-+	npu->resp_mid = mid;
-+	npu->resp_waiting = true;
-+	spin_unlock_irqrestore(&npu->resp_lock, flags);
-+
-+	t0 = ktime_get_ns();
-+	ret = npu_mbox_push_cmd(npu, q_idx, &msg, &cmd);
++	msg.command = NPU_CMD_PROCESS;
++	ret = npu_mbox_push_cmd_locked(npu, MBOX_H2F_HIGH, &msg, &cmd);
 +	if (ret) {
-+		spin_lock_irqsave(&npu->resp_lock, flags);
-+		npu->resp_waiting = false;
-+		spin_unlock_irqrestore(&npu->resp_lock, flags);
-+		return ret;
++		memset(&npu->slots[mid], 0, sizeof(npu->slots[mid]));
++		job->mid = -1;
 +	}
++	spin_unlock_irqrestore(&npu->mbox_lock, flags);
++	mutex_unlock(&npu->hw_lock);
 +
-+	if (!wait_for_completion_timeout(&npu->resp_done,
-+					 msecs_to_jiffies(timeout_ms))) {
-+		spin_lock_irqsave(&npu->resp_lock, flags);
-+		npu->resp_waiting = false;
-+		spin_unlock_irqrestore(&npu->resp_lock, flags);
-+		npu_drain_report_mbox(npu);
-+		return -ETIMEDOUT;
-+	}
-+
-+	req->elapsed_us = (u32)div_u64(ktime_get_ns() - t0, 1000);
-+	req->resp_command = npu->resp_msg.command;
-+	req->resp_arg0 = npu->resp_cmd.c.done.fid;
-+	req->resp_error = (npu->resp_msg.command == NPU_CMD_NDONE) ?
-+			  npu->resp_cmd.c.ndone.error : 0;
-+
-+	npu_drain_report_mbox(npu);
-+	return 0;
++	return ret;
 +}
 +
-+/* IP HWACG Q-channel offsets (same on NPU0 0x179f* and NPU1 0x17af*) */
-+static const u32 npu_ip_hwacg_offs[] = {
-+	0xf45ec, 0xf4dec, 0xf40ec, 0xf48ec,
-+	0xf58ec, 0xf5cec, 0xfc0ec, 0xf50ec, 0xf54ec,
-+};
++void exynos_npu_abort_inflight_jobs(struct exynos_npu_device *npu, int err)
++{
++	struct exynos_npu_mid_slot saved[NPU_MAX_MIDS];
++	unsigned long flags;
++	int i;
 +
-+static void npu_hw_clkgate_disable(struct exynos_npu *npu)
++	spin_lock_irqsave(&npu->mbox_lock, flags);
++	memcpy(saved, npu->slots, sizeof(saved));
++	memset(npu->slots, 0, sizeof(npu->slots));
++	spin_unlock_irqrestore(&npu->mbox_lock, flags);
++
++	for (i = 0; i < NPU_MAX_MIDS; i++) {
++		if (saved[i].type == NPU_SLOT_JOB && saved[i].job)
++			exynos_npu_job_complete(saved[i].job, err);
++		else if (saved[i].type == NPU_SLOT_SYNC && saved[i].comp)
++			complete(saved[i].comp);
++	}
++}
++
++static void npu_hw_clkgate_disable(struct exynos_npu_device *npu)
 +{
 +	u32 val;
 +	int i;
 +
-+	/* Disable CMU HWACG */
 +	val = readl(npu->sfr_npu0 + NPU0_CMU_OPT);
 +	writel(val & ~0x30000000, npu->sfr_npu0 + NPU0_CMU_OPT);
 +	val = readl(npu->sfr_npu1 + NPU1_CMU_OPT);
 +	writel(val & ~0x30000000, npu->sfr_npu1 + NPU1_CMU_OPT);
 +
-+	/* Disable SoC QCH */
 +	val = readl(npu->sfr_npu0 + NPU0_CMU_QCH);
 +	writel((val & ~0x7) | 0x6, npu->sfr_npu0 + NPU0_CMU_QCH);
 +	val = readl(npu->sfr_npu1 + NPU1_CMU_QCH);
 +	writel((val & ~0x7) | 0x6, npu->sfr_npu1 + NPU1_CMU_QCH);
 +
-+	/* Disable IP HWACG QCH */
 +	for (i = 0; i < ARRAY_SIZE(npu_ip_hwacg_offs); i++) {
 +		u32 off = npu_ip_hwacg_offs[i];
 +
@@ -598,7 +981,7 @@ index 000000000..ea602a391
 +	}
 +}
 +
-+static void npu_hw_clkgate_enable(struct exynos_npu *npu)
++static void npu_hw_clkgate_enable(struct exynos_npu_device *npu)
 +{
 +	u32 val;
 +	int i;
@@ -623,7 +1006,7 @@ index 000000000..ea602a391
 +	writel(val | 0x30000000, npu->sfr_npu1 + NPU1_CMU_OPT);
 +}
 +
-+static void npu_hw_cmu_init(struct exynos_npu *npu)
++static void npu_hw_cmu_init(struct exynos_npu_device *npu)
 +{
 +	writel(0x00, npu->sfr_npu0 + NPU0_CMU_DIV_CPU);
 +	writel(0x03, npu->sfr_npu0 + NPU0_CMU_DIV_BUSP);
@@ -634,7 +1017,7 @@ index 000000000..ea602a391
 +	writel(0x10, npu->sfr_npu1 + NPU1_CMU_BUS_USER);
 +}
 +
-+static int npu_mbox_handshake(struct exynos_npu *npu)
++static int npu_mbox_handshake(struct exynos_npu_device *npu)
 +{
 +	static const u32 sect_sizes[4] = { 1024, 1024, 2048, 8192 };
 +	void __iomem *hdr_va = npu_mbox_hdr_va(npu);
@@ -684,9 +1067,10 @@ index 000000000..ea602a391
 +	return 0;
 +}
 +
-+static int npu_power_on_locked(struct exynos_npu *npu)
++static int npu_power_on_locked(struct exynos_npu_device *npu)
 +{
 +	const struct firmware *fw = NULL;
++	unsigned long flags;
 +	u32 val;
 +	int ret;
 +
@@ -721,26 +1105,25 @@ index 000000000..ea602a391
 +		return ret;
 +	}
 +
-+	/* Ensure NPU0/NPU1 CMU muxes and dividers are configured */
 +	npu_hw_cmu_init(npu);
 +	if (npu->cur_freq)
 +		clk_set_rate(npu->clk, npu->cur_freq);
 +
-+	/* Keep Cortex-M7 held in reset while loading firmware into TCU SRAM */
++	/* Hold Cortex-M7 in reset while loading NPU.bin into TCU SRAM */
 +	val = readl(npu->pmu_npu_cpu + PMU_NPU_CPU_OUT);
 +	writel(val & ~0x3, npu->pmu_npu_cpu + PMU_NPU_CPU_OUT);
 +	val = readl(npu->pmu_npu_cpu + PMU_NPU_CPU_CFG);
 +	writel(val & ~0x1, npu->pmu_npu_cpu + PMU_NPU_CPU_CFG);
 +
-+	/* Clear TCU and IDP SRAM, then copy NPU.bin into TCU SRAM */
 +	memset_io(npu->tcu_sram, 0, npu->tcu_sram_size);
 +	memset_io(npu->idp_sram, 0, npu->idp_sram_size);
 +	memcpy_toio(npu->tcu_sram, fw->data, fw->size);
 +	wmb();
 +	release_firmware(fw);
 +
-+	/* Clear previous fw_log buffer */
++	spin_lock_irqsave(&npu->log_lock, flags);
 +	npu->fw_log_len = 0;
++	spin_unlock_irqrestore(&npu->log_lock, flags);
 +
 +	/* Configure Cortex-M7 SysTick (26 MHz OSC) and disable HWACG */
 +	writel(0x3f79f, npu->sfr_npu0 + NPU0_CM7_CFG1);
@@ -756,11 +1139,14 @@ index 000000000..ea602a391
 +	if (ret)
 +		goto err_off;
 +
++	spin_lock_irqsave(&npu->mbox_lock, flags);
++	memset(npu->slots, 0, sizeof(npu->slots));
 +	npu->powered = true;
++	spin_unlock_irqrestore(&npu->mbox_lock, flags);
++
 +	enable_irq(npu->irq_resp);
 +	enable_irq(npu->irq_rprt);
 +
-+	/* Give firmware a moment to emit its boot banner */
 +	msleep(20);
 +	npu_drain_report_mbox(npu);
 +
@@ -783,27 +1169,34 @@ index 000000000..ea602a391
 +	return ret;
 +}
 +
-+static int npu_power_off_locked(struct exynos_npu *npu)
++static void npu_power_off_locked(struct exynos_npu_device *npu, bool graceful)
 +{
-+	struct exynos_npu_cmd_req pwr = {
-+		.command = NPU_CMD_POWERDOWN,
-+		.timeout_ms = 1000,
-+	};
++	unsigned long flags;
 +	u32 val;
-+	int ret;
 +
 +	if (!npu->powered)
-+		return 0;
++		return;
 +
-+	/* Ask Cortex-M7 to quiesce DMA and enter WFI */
-+	ret = npu_send_cmd_locked(npu, &pwr);
-+	if (ret)
-+		dev_warn(npu->dev, "POWERDOWN cmd returned %d\n", ret);
++	if (graceful) {
++		/* Release hw_lock briefly to let POWERDOWN complete via IRQ */
++		mutex_unlock(&npu->hw_lock);
++		if (exynos_npu_send_sync_cmd(npu, NPU_CMD_POWERDOWN,
++					     0, 0, 0, 0, 500, NULL, NULL))
++			dev_warn(npu->dev, "POWERDOWN cmd timed out\n");
++		mutex_lock(&npu->hw_lock);
++		if (!npu->powered)
++			return;
++	}
 +
 +	disable_irq(npu->irq_resp);
 +	disable_irq(npu->irq_rprt);
 +	npu_drain_report_mbox(npu);
++
++	spin_lock_irqsave(&npu->mbox_lock, flags);
 +	npu->powered = false;
++	spin_unlock_irqrestore(&npu->mbox_lock, flags);
++
++	npu->reset_epoch++;
 +
 +	npu_hw_clkgate_enable(npu);
 +
@@ -815,14 +1208,59 @@ index 000000000..ea602a391
 +	clk_disable_unprepare(npu->clk);
 +	pm_runtime_put_sync(npu->dev);
 +
-+	dev_info(npu->dev, "NPU powered off cleanly\n");
-+	return 0;
++	dev_info(npu->dev, "NPU powered off%s\n", graceful ? " cleanly" : " (forced)");
++}
++
++int exynos_npu_ensure_powered(struct exynos_npu_device *npu)
++{
++	int ret = 0;
++
++	mutex_lock(&npu->hw_lock);
++	if (!npu->powered)
++		ret = npu_power_on_locked(npu);
++	mutex_unlock(&npu->hw_lock);
++	return ret;
++}
++
++int exynos_npu_hw_reset(struct exynos_npu_device *npu)
++{
++	int ret;
++
++	atomic_inc(&npu->reset_count);
++	mutex_lock(&npu->hw_lock);
++	npu_power_off_locked(npu, false);
++	ret = npu_power_on_locked(npu);
++	mutex_unlock(&npu->hw_lock);
++	return ret;
++}
++
++void exynos_npu_fill_info(struct exynos_npu_device *npu,
++			  struct drm_exynos_npu_info *info)
++{
++	memset(info, 0, sizeof(*info));
++
++	mutex_lock(&npu->hw_lock);
++	info->powered = npu->powered ? 1 : 0;
++	info->idp_sram_size = (u32)npu->idp_sram_size;
++	info->tcu_sram_size = (u32)npu->tcu_sram_size;
++	info->freq_hz = npu->cur_freq;
++	info->irq_resp = atomic_read(&npu->irq_resp_cnt);
++	info->irq_rprt = atomic_read(&npu->irq_rprt_cnt);
++	info->reset_count = atomic_read(&npu->reset_count);
++	if (npu->powered) {
++		void __iomem *h = npu_mbox_hdr_va(npu);
++
++		info->fw_version  = readl(h + offsetof(struct npu_mbox_hdr, version));
++		info->max_slot    = readl(h + offsetof(struct npu_mbox_hdr, max_slot));
++		info->sysmmu_ctrl = readl(npu->sfr_npu0 + NPU0_SYSMMU_CTRL);
++	}
++	mutex_unlock(&npu->hw_lock);
 +}
 +
 +/* Devfreq support for EXYNOS9820_CLK_ACPM_DVFS_NPU */
 +static int exynos_npu_df_target(struct device *dev, unsigned long *freq, u32 flags)
 +{
-+	struct exynos_npu *npu = dev_get_drvdata(dev);
++	struct exynos_npu_device *npu = dev_get_drvdata(dev);
 +	struct dev_pm_opp *opp;
 +	unsigned long rate;
 +	int ret = 0;
@@ -833,221 +1271,30 @@ index 000000000..ea602a391
 +	rate = dev_pm_opp_get_freq(opp);
 +	dev_pm_opp_put(opp);
 +
-+	mutex_lock(&npu->lock);
++	mutex_lock(&npu->hw_lock);
 +	if (npu->powered)
 +		ret = clk_set_rate(npu->clk, rate);
 +	if (!ret) {
 +		npu->cur_freq = rate;
 +		*freq = rate;
 +	}
-+	mutex_unlock(&npu->lock);
++	mutex_unlock(&npu->hw_lock);
 +	return ret;
 +}
 +
 +static int exynos_npu_df_get_cur_freq(struct device *dev, unsigned long *freq)
 +{
-+	struct exynos_npu *npu = dev_get_drvdata(dev);
++	struct exynos_npu_device *npu = dev_get_drvdata(dev);
 +
 +	*freq = npu->cur_freq;
 +	return 0;
 +}
 +
-+/* Char device (/dev/exynos-npu) */
-+static int exynos_npu_open(struct inode *inode, struct file *file)
-+{
-+	struct exynos_npu *npu = container_of(file->private_data,
-+					      struct exynos_npu, miscdev);
-+	int ret = 0;
-+
-+	mutex_lock(&npu->lock);
-+	if (!npu->powered)
-+		ret = npu_power_on_locked(npu);
-+	if (!ret)
-+		npu->open_count++;
-+	mutex_unlock(&npu->lock);
-+
-+	return ret;
-+}
-+
-+static int exynos_npu_release(struct inode *inode, struct file *file)
-+{
-+	struct exynos_npu *npu = container_of(file->private_data,
-+					      struct exynos_npu, miscdev);
-+	int i;
-+
-+	mutex_lock(&npu->lock);
-+	if (npu->open_count > 0)
-+		npu->open_count--;
-+	if (npu->open_count == 0) {
-+		for (i = 0; i < NPU_MAX_BUFS; i++) {
-+			if (npu->bufs[i].in_use) {
-+				dma_free_coherent(npu->dev, npu->bufs[i].size,
-+						  npu->bufs[i].vaddr,
-+						  npu->bufs[i].daddr);
-+				npu->bufs[i].in_use = false;
-+			}
-+		}
-+	}
-+	mutex_unlock(&npu->lock);
-+
-+	return 0;
-+}
-+
-+static int exynos_npu_mmap(struct file *file, struct vm_area_struct *vma)
-+{
-+	struct exynos_npu *npu = container_of(file->private_data,
-+					      struct exynos_npu, miscdev);
-+	unsigned long handle = vma->vm_pgoff;
-+	unsigned long size = vma->vm_end - vma->vm_start;
-+	struct npu_dma_buf *b;
-+	int ret;
-+
-+	if (handle >= NPU_MAX_BUFS)
-+		return -EINVAL;
-+
-+	mutex_lock(&npu->lock);
-+	b = &npu->bufs[handle];
-+	if (!b->in_use || size > b->size) {
-+		mutex_unlock(&npu->lock);
-+		return -EINVAL;
-+	}
-+	vma->vm_pgoff = 0;
-+	ret = dma_mmap_coherent(npu->dev, vma, b->vaddr, b->daddr, size);
-+	mutex_unlock(&npu->lock);
-+
-+	return ret;
-+}
-+
-+static long exynos_npu_ioctl(struct file *file, unsigned int cmd,
-+			     unsigned long arg)
-+{
-+	struct exynos_npu *npu = container_of(file->private_data,
-+					      struct exynos_npu, miscdev);
-+	void __user *uarg = (void __user *)arg;
-+	int ret = 0;
-+
-+	switch (cmd) {
-+	case EXYNOS_NPU_IOC_GET_INFO: {
-+		struct exynos_npu_info info = {};
-+
-+		mutex_lock(&npu->lock);
-+		info.powered = npu->powered;
-+		info.freq_hz = npu->cur_freq;
-+		info.irq_resp = atomic_read(&npu->irq_resp_cnt);
-+		info.irq_rprt = atomic_read(&npu->irq_rprt_cnt);
-+		if (npu->powered) {
-+			void __iomem *h = npu_mbox_hdr_va(npu);
-+
-+			info.signature1   = readl(h + offsetof(struct npu_mbox_hdr, signature1));
-+			info.signature2   = readl(h + offsetof(struct npu_mbox_hdr, signature2));
-+			info.mbox_version = readl(h + offsetof(struct npu_mbox_hdr, version));
-+			info.max_slot     = readl(h + offsetof(struct npu_mbox_hdr, max_slot));
-+			info.debug_code   = readl(h + offsetof(struct npu_mbox_hdr, debug_code));
-+			info.debug_time   = readl(h + offsetof(struct npu_mbox_hdr, debug_time));
-+			info.sysmmu_ctrl  = readl(npu->sfr_npu0 + NPU0_SYSMMU_CTRL);
-+		}
-+		mutex_unlock(&npu->lock);
-+
-+		if (copy_to_user(uarg, &info, sizeof(info)))
-+			return -EFAULT;
-+		return 0;
-+	}
-+
-+	case EXYNOS_NPU_IOC_ALLOC_BUF: {
-+		struct exynos_npu_buf_req req;
-+		size_t sz;
-+		int i, slot = -1;
-+
-+		if (copy_from_user(&req, uarg, sizeof(req)))
-+			return -EFAULT;
-+		if (!req.size || req.size > (64 * 1024 * 1024))
-+			return -EINVAL;
-+		sz = PAGE_ALIGN(req.size);
-+
-+		mutex_lock(&npu->lock);
-+		for (i = 0; i < NPU_MAX_BUFS; i++) {
-+			if (!npu->bufs[i].in_use) {
-+				slot = i;
-+				break;
-+			}
-+		}
-+		if (slot < 0) {
-+			mutex_unlock(&npu->lock);
-+			return -ENOMEM;
-+		}
-+		npu->bufs[slot].vaddr = dma_alloc_coherent(npu->dev, sz,
-+							   &npu->bufs[slot].daddr,
-+							   GFP_KERNEL);
-+		if (!npu->bufs[slot].vaddr) {
-+			mutex_unlock(&npu->lock);
-+			return -ENOMEM;
-+		}
-+		npu->bufs[slot].size = sz;
-+		npu->bufs[slot].in_use = true;
-+		req.handle = slot;
-+		req.daddr = (u32)npu->bufs[slot].daddr;
-+		req.size = (u32)sz;
-+		mutex_unlock(&npu->lock);
-+
-+		if (copy_to_user(uarg, &req, sizeof(req)))
-+			return -EFAULT;
-+		return 0;
-+	}
-+
-+	case EXYNOS_NPU_IOC_FREE_BUF: {
-+		u32 handle;
-+
-+		if (copy_from_user(&handle, uarg, sizeof(handle)))
-+			return -EFAULT;
-+		if (handle >= NPU_MAX_BUFS)
-+			return -EINVAL;
-+
-+		mutex_lock(&npu->lock);
-+		if (npu->bufs[handle].in_use) {
-+			dma_free_coherent(npu->dev, npu->bufs[handle].size,
-+					  npu->bufs[handle].vaddr,
-+					  npu->bufs[handle].daddr);
-+			npu->bufs[handle].in_use = false;
-+		}
-+		mutex_unlock(&npu->lock);
-+		return 0;
-+	}
-+
-+	case EXYNOS_NPU_IOC_SEND_CMD: {
-+		struct exynos_npu_cmd_req req;
-+
-+		if (copy_from_user(&req, uarg, sizeof(req)))
-+			return -EFAULT;
-+
-+		mutex_lock(&npu->lock);
-+		ret = npu_send_cmd_locked(npu, &req);
-+		mutex_unlock(&npu->lock);
-+		if (ret)
-+			return ret;
-+
-+		if (copy_to_user(uarg, &req, sizeof(req)))
-+			return -EFAULT;
-+		return 0;
-+	}
-+
-+	default:
-+		return -ENOTTY;
-+	}
-+}
-+
-+static const struct file_operations exynos_npu_fops = {
-+	.owner          = THIS_MODULE,
-+	.open           = exynos_npu_open,
-+	.release        = exynos_npu_release,
-+	.mmap           = exynos_npu_mmap,
-+	.unlocked_ioctl = exynos_npu_ioctl,
-+};
-+
 +/* Sysfs attributes */
 +static ssize_t power_state_show(struct device *dev,
 +				struct device_attribute *attr, char *buf)
 +{
-+	struct exynos_npu *npu = dev_get_drvdata(dev);
++	struct exynos_npu_device *npu = dev_get_drvdata(dev);
 +
 +	return sysfs_emit(buf, "%u\n", npu->powered ? 1 : 0);
 +}
@@ -1056,17 +1303,20 @@ index 000000000..ea602a391
 +				 struct device_attribute *attr,
 +				 const char *buf, size_t count)
 +{
-+	struct exynos_npu *npu = dev_get_drvdata(dev);
++	struct exynos_npu_device *npu = dev_get_drvdata(dev);
 +	bool en;
-+	int ret;
++	int ret = 0;
 +
 +	ret = kstrtobool(buf, &en);
 +	if (ret)
 +		return ret;
 +
-+	mutex_lock(&npu->lock);
-+	ret = en ? npu_power_on_locked(npu) : npu_power_off_locked(npu);
-+	mutex_unlock(&npu->lock);
++	mutex_lock(&npu->hw_lock);
++	if (en)
++		ret = npu_power_on_locked(npu);
++	else
++		npu_power_off_locked(npu, true);
++	mutex_unlock(&npu->hw_lock);
 +
 +	return ret ? ret : count;
 +}
@@ -1075,15 +1325,16 @@ index 000000000..ea602a391
 +static ssize_t status_show(struct device *dev, struct device_attribute *attr,
 +			   char *buf)
 +{
-+	struct exynos_npu *npu = dev_get_drvdata(dev);
++	struct exynos_npu_device *npu = dev_get_drvdata(dev);
 +	int len = 0;
 +
-+	mutex_lock(&npu->lock);
++	mutex_lock(&npu->hw_lock);
 +	len += sysfs_emit_at(buf, len,
-+			     "powered: %u  freq: %lu MHz  irqs: resp=%d rprt=%d  fw_log: %zu bytes\n",
++			     "powered: %u  freq: %lu MHz  irqs: resp=%d rprt=%d  resets: %d  fw_log: %zu bytes\n",
 +			     npu->powered ? 1 : 0, npu->cur_freq / 1000000,
 +			     atomic_read(&npu->irq_resp_cnt),
 +			     atomic_read(&npu->irq_rprt_cnt),
++			     atomic_read(&npu->reset_count),
 +			     npu->fw_log_len);
 +	if (npu->powered) {
 +		void __iomem *h = npu_mbox_hdr_va(npu);
@@ -1098,7 +1349,7 @@ index 000000000..ea602a391
 +				     readl(h + offsetof(struct npu_mbox_hdr, debug_code)),
 +				     readl(npu->sfr_npu0 + NPU0_SYSMMU_CTRL));
 +	}
-+	mutex_unlock(&npu->lock);
++	mutex_unlock(&npu->hw_lock);
 +
 +	return len;
 +}
@@ -1109,15 +1360,15 @@ index 000000000..ea602a391
 +			   loff_t off, size_t count)
 +{
 +	struct device *dev = kobj_to_dev(kobj);
-+	struct exynos_npu *npu = dev_get_drvdata(dev);
++	struct exynos_npu_device *npu = dev_get_drvdata(dev);
 +	unsigned long flags;
 +	size_t avail = 0;
 +
 +	if (npu->powered) {
-+		mutex_lock(&npu->lock);
++		mutex_lock(&npu->hw_lock);
 +		if (npu->powered)
 +			npu_drain_report_mbox(npu);
-+		mutex_unlock(&npu->lock);
++		mutex_unlock(&npu->hw_lock);
 +	}
 +
 +	spin_lock_irqsave(&npu->log_lock, flags);
@@ -1147,7 +1398,7 @@ index 000000000..ea602a391
 +	.bin_attrs = exynos_npu_bin_attrs,
 +};
 +
-+static const struct attribute_group *exynos_npu_groups[] = {
++const struct attribute_group *exynos_npu_groups[] = {
 +	&exynos_npu_group,
 +	NULL,
 +};
@@ -1167,22 +1418,18 @@ index 000000000..ea602a391
 +	return va ? va : ERR_PTR(-ENOMEM);
 +}
 +
-+static int exynos_npu_probe(struct platform_device *pdev)
++int exynos_npu_hw_init(struct exynos_npu_device *npu, struct platform_device *pdev)
 +{
 +	struct device *dev = &pdev->dev;
-+	struct exynos_npu *npu;
 +	int ret;
 +
-+	npu = devm_kzalloc(dev, sizeof(*npu), GFP_KERNEL);
-+	if (!npu)
-+		return -ENOMEM;
-+
 +	npu->dev = dev;
-+	mutex_init(&npu->lock);
-+	spin_lock_init(&npu->resp_lock);
++	mutex_init(&npu->hw_lock);
++	spin_lock_init(&npu->mbox_lock);
 +	spin_lock_init(&npu->log_lock);
 +	INIT_WORK(&npu->rprt_work, exynos_npu_rprt_work);
-+	init_completion(&npu->resp_done);
++	ida_init(&npu->oid_ida);
++	atomic_set(&npu->next_fid, 0);
 +
 +	npu->fw_log = devm_kzalloc(dev, NPU_FW_LOG_SIZE, GFP_KERNEL);
 +	if (!npu->fw_log)
@@ -1232,8 +1479,6 @@ index 000000000..ea602a391
 +	if (npu->irq_rprt < 0)
 +		return npu->irq_rprt;
 +
-+	platform_set_drvdata(pdev, npu);
-+
 +	ret = devm_request_irq(dev, npu->irq_resp, exynos_npu_resp_isr,
 +			       IRQF_NO_AUTOEN, "exynos-npu-resp", npu);
 +	if (ret)
@@ -1259,53 +1504,937 @@ index 000000000..ea602a391
 +	}
 +
 +	pm_runtime_enable(dev);
-+
-+	npu->miscdev.minor = MISC_DYNAMIC_MINOR;
-+	npu->miscdev.name = "exynos-npu";
-+	npu->miscdev.fops = &exynos_npu_fops;
-+	npu->miscdev.parent = dev;
-+	ret = misc_register(&npu->miscdev);
-+	if (ret) {
-+		pm_runtime_disable(dev);
-+		return dev_err_probe(dev, ret, "misc_register failed\n");
-+	}
-+
-+	dev_info(dev, "Exynos9820 NPU ready (/dev/exynos-npu, initial %lu MHz)\n",
-+		 npu->cur_freq / 1000000);
 +	return 0;
 +}
 +
-+static void exynos_npu_remove(struct platform_device *pdev)
++void exynos_npu_hw_fini(struct exynos_npu_device *npu)
 +{
-+	struct exynos_npu *npu = platform_get_drvdata(pdev);
-+
-+	misc_deregister(&npu->miscdev);
-+	mutex_lock(&npu->lock);
-+	npu_power_off_locked(npu);
-+	mutex_unlock(&npu->lock);
++	mutex_lock(&npu->hw_lock);
++	npu_power_off_locked(npu, true);
++	mutex_unlock(&npu->hw_lock);
 +	cancel_work_sync(&npu->rprt_work);
-+	pm_runtime_disable(&pdev->dev);
++	ida_destroy(&npu->oid_ida);
++	pm_runtime_disable(npu->dev);
++}
+diff --git a/drivers/accel/exynos-npu/exynos_npu_gem.c b/drivers/accel/exynos-npu/exynos_npu_gem.c
+new file mode 100644
+index 000000000..2b30281e8
+--- /dev/null
++++ b/drivers/accel/exynos-npu/exynos_npu_gem.c
+@@ -0,0 +1,147 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Samsung Exynos9820 NPU GEM DMA & PRIME dma-buf support.
++ */
++
++#include <linux/dma-buf.h>
++#include <linux/limits.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_gem.h>
++#include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_print.h>
++#include <drm/drm_utils.h>
++
++#include "exynos_npu.h"
++
++#define EXYNOS_NPU_MAX_BO_SIZE		(128ULL * 1024 * 1024)
++/*
++ * ARM Cortex-M7 maps 0xE0000000-0xFFFFFFFF to its internal Private Peripheral
++ * Bus (PPB), so NPU firmware/DMA buffers must stay below 0xE0000000.
++ * Requesting at least 2 pages ensures dma_alloc_wc() allocates from low CMA
++ * rather than a single order-0 page from upper ZONE_DMA32.
++ */
++#define EXYNOS_NPU_MAX_DMA_ADDR		0xE0000000ULL
++
++struct drm_gem_object *
++exynos_npu_prime_import_sg_table(struct drm_device *dev,
++				 struct dma_buf_attachment *attach,
++				 struct sg_table *sgt)
++{
++	struct drm_gem_object *obj;
++	struct drm_gem_dma_object *dma_obj;
++
++	obj = drm_gem_dma_prime_import_sg_table(dev, attach, sgt);
++	if (IS_ERR(obj))
++		return obj;
++
++	dma_obj = to_drm_gem_dma_obj(obj);
++	if ((u64)dma_obj->dma_addr + obj->size > EXYNOS_NPU_MAX_DMA_ADDR) {
++		drm_err(dev, "imported dma-buf outside NPU DMA window (%pad + %zu)\n",
++			&dma_obj->dma_addr, obj->size);
++		drm_gem_object_put(obj);
++		return ERR_PTR(-ERANGE);
++	}
++
++	return obj;
 +}
 +
-+static const struct of_device_id exynos_npu_of_match[] = {
-+	{ .compatible = "samsung,exynos9820-npu" },
-+	{ }
-+};
-+MODULE_DEVICE_TABLE(of, exynos_npu_of_match);
++int exynos_npu_ioctl_bo_create(struct drm_device *ddev, void *data,
++			       struct drm_file *file)
++{
++	struct drm_exynos_npu_bo_create *args = data;
++	struct drm_gem_dma_object *dma_obj;
++	u32 handle = 0;
++	int cookie, ret;
 +
-+static struct platform_driver exynos_npu_driver = {
-+	.probe = exynos_npu_probe,
-+	.remove = exynos_npu_remove,
-+	.driver = {
-+		.name = "exynos9820-npu",
-+		.of_match_table = exynos_npu_of_match,
-+		.dev_groups = exynos_npu_groups,
-+	},
-+};
-+module_platform_driver(exynos_npu_driver);
++	if (!args->size || args->size > EXYNOS_NPU_MAX_BO_SIZE || args->flags)
++		return -EINVAL;
 +
-+MODULE_DESCRIPTION("Samsung Exynos9820 NPU driver");
-+MODULE_LICENSE("GPL");
++	if (!drm_dev_enter(ddev, &cookie))
++		return -ENODEV;
++
++	dma_obj = drm_gem_dma_create(ddev, max_t(size_t, args->size, 2 * PAGE_SIZE));
++	if (IS_ERR(dma_obj)) {
++		ret = PTR_ERR(dma_obj);
++		goto out_exit;
++	}
++	if ((u64)dma_obj->dma_addr + dma_obj->base.size > EXYNOS_NPU_MAX_DMA_ADDR) {
++		drm_err(ddev, "allocated BO outside Cortex-M7 DMA window (%pad + %zu)\n",
++			&dma_obj->dma_addr, dma_obj->base.size);
++		drm_gem_object_put(&dma_obj->base);
++		ret = -ERANGE;
++		goto out_exit;
++	}
++
++	ret = drm_gem_create_mmap_offset(&dma_obj->base);
++	if (ret) {
++		drm_gem_object_put(&dma_obj->base);
++		goto out_exit;
++	}
++
++	ret = drm_gem_handle_create(file, &dma_obj->base, &handle);
++	if (ret) {
++		drm_gem_object_put(&dma_obj->base);
++		goto out_exit;
++	}
++
++	args->size = dma_obj->base.size;
++	args->handle = handle;
++	args->dma_addr = (u64)dma_obj->dma_addr;
++	args->mmap_offset = drm_vma_node_offset_addr(&dma_obj->base.vma_node);
++
++	/* Drop initial allocation reference; handle now holds its own ref */
++	drm_gem_object_put(&dma_obj->base);
++
++out_exit:
++	drm_dev_exit(cookie);
++	return ret;
++}
++
++int exynos_npu_ioctl_bo_info(struct drm_device *ddev, void *data,
++			     struct drm_file *file)
++{
++	struct drm_exynos_npu_bo_info *args = data;
++	struct drm_gem_object *obj;
++	struct drm_gem_dma_object *dma_obj;
++	int ret = 0;
++
++	obj = drm_gem_object_lookup(file, args->handle);
++	if (!obj)
++		return -ENOENT;
++
++	dma_obj = to_drm_gem_dma_obj(obj);
++	args->size = obj->size;
++	args->dma_addr = (u64)dma_obj->dma_addr;
++	args->flags = obj->import_attach ? DRM_EXYNOS_NPU_BO_IMPORTED : 0;
++
++	if (!obj->import_attach) {
++		ret = drm_gem_create_mmap_offset(obj);
++		if (!ret)
++			args->mmap_offset = drm_vma_node_offset_addr(&obj->vma_node);
++	} else {
++		args->mmap_offset = 0;
++	}
++
++	drm_gem_object_put(obj);
++	return ret;
++}
++
++int exynos_npu_ioctl_bo_wait(struct drm_device *ddev, void *data,
++			     struct drm_file *file)
++{
++	struct drm_exynos_npu_bo_wait *args = data;
++	unsigned long timeout;
++	int cookie, ret;
++
++	if (args->flags)
++		return -EINVAL;
++
++	if (!drm_dev_enter(ddev, &cookie))
++		return -ENODEV;
++
++	timeout = drm_timeout_abs_to_jiffies(args->timeout_ns);
++	ret = drm_gem_dma_resv_wait(file, args->handle, true, timeout);
++
++	drm_dev_exit(cookie);
++	return ret;
++}
+diff --git a/drivers/accel/exynos-npu/exynos_npu_job.c b/drivers/accel/exynos-npu/exynos_npu_job.c
+new file mode 100644
+index 000000000..77be9f381
+--- /dev/null
++++ b/drivers/accel/exynos-npu/exynos_npu_job.c
+@@ -0,0 +1,601 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Samsung Exynos9820 NPU drm_sched job execution, dma_fence / drm_syncobj
++ * synchronization, and NCP model lifecycle management.
++ */
++
++#include <linux/dma-resv.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++
++#include <drm/drm_drv.h>
++#include <drm/drm_gem.h>
++#include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_syncobj.h>
++
++#include "exynos_npu.h"
++
++static struct exynos_npu_job *to_exynos_npu_job(struct drm_sched_job *sched_job)
++{
++	return container_of(sched_job, struct exynos_npu_job, base);
++}
++
++static void exynos_npu_model_release(struct kref *ref)
++{
++	struct exynos_npu_model *model =
++		container_of(ref, struct exynos_npu_model, refcount);
++
++	if (model->oid)
++		ida_free(&model->npu->oid_ida, model->oid);
++	if (model->ncp_bo)
++		drm_gem_object_put(model->ncp_bo);
++	kfree(model);
++}
++
++static void exynos_npu_model_put(struct exynos_npu_model *model)
++{
++	if (model)
++		kref_put(&model->refcount, exynos_npu_model_release);
++}
++
++static const char *exynos_npu_fence_get_driver_name(struct dma_fence *fence)
++{
++	return "exynos-npu";
++}
++
++static const char *exynos_npu_fence_get_timeline_name(struct dma_fence *fence)
++{
++	return "exynos9820-npu";
++}
++
++static const struct dma_fence_ops exynos_npu_fence_ops = {
++	.get_driver_name = exynos_npu_fence_get_driver_name,
++	.get_timeline_name = exynos_npu_fence_get_timeline_name,
++};
++
++static void exynos_npu_job_release(struct kref *ref)
++{
++	struct exynos_npu_job *job =
++		container_of(ref, struct exynos_npu_job, refcount);
++	u32 i;
++
++	if (job->hw_fence) {
++		if (job->hw_fence->ops)
++			dma_fence_put(job->hw_fence);
++		else
++			kfree(job->hw_fence);
++	}
++	dma_fence_put(job->done_fence);
++
++	for (i = 0; i < job->bo_count; i++) {
++		if (job->bos && job->bos[i])
++			drm_gem_object_put(job->bos[i]);
++	}
++	kfree(job->bos);
++	kfree(job->bo_flags);
++
++	if (job->frame_av_bo)
++		drm_gem_object_put(job->frame_av_bo);
++
++	exynos_npu_model_put(job->model);
++	kfree(job);
++}
++
++static void exynos_npu_job_put(struct exynos_npu_job *job)
++{
++	kref_put(&job->refcount, exynos_npu_job_release);
++}
++
++void exynos_npu_job_complete(struct exynos_npu_job *job, int err)
++{
++	if (err)
++		dma_fence_set_error(job->hw_fence, err);
++	dma_fence_signal(job->hw_fence);
++	exynos_npu_job_put(job);
++}
++
++static struct dma_fence *exynos_npu_job_run(struct drm_sched_job *sched_job)
++{
++	struct exynos_npu_job *job = to_exynos_npu_job(sched_job);
++	struct exynos_npu_device *npu = job->npu;
++	struct dma_fence *fence = job->hw_fence;
++	int ret;
++
++	if (unlikely(job->base.s_fence->finished.error))
++		return NULL;
++
++	dma_fence_init(fence, &exynos_npu_fence_ops, &npu->fence_lock,
++		       npu->fence_context, ++npu->fence_seqno);
++
++	/* Take a reference for drm_sched (returned) and one for HW completion */
++	dma_fence_get(fence);
++	kref_get(&job->refcount);
++
++	ret = exynos_npu_submit_hw_job(npu, job);
++	if (ret) {
++		exynos_npu_job_put(job);
++		dma_fence_set_error(fence, ret);
++		dma_fence_signal(fence);
++	}
++
++	return fence;
++}
++
++static enum drm_gpu_sched_stat
++exynos_npu_job_timedout(struct drm_sched_job *bad)
++{
++	struct exynos_npu_job *job = to_exynos_npu_job(bad);
++	struct exynos_npu_device *npu = job->npu;
++	int ret;
++
++	dev_err(npu->dev,
++		"NPU job timed out (oid=%u fid=%u mid=%d), resetting firmware\n",
++		job->model->oid, job->frame_id, job->mid);
++
++	drm_sched_stop(&npu->sched, bad);
++	exynos_npu_abort_inflight_jobs(npu, -ETIMEDOUT);
++
++	ret = exynos_npu_hw_reset(npu);
++	if (ret)
++		dev_err(npu->dev, "NPU reset after timeout failed: %d\n", ret);
++
++	drm_sched_start(&npu->sched, 0);
++	return DRM_GPU_SCHED_STAT_RESET;
++}
++
++static void exynos_npu_job_free(struct drm_sched_job *sched_job)
++{
++	struct exynos_npu_job *job = to_exynos_npu_job(sched_job);
++
++	drm_sched_job_cleanup(sched_job);
++	exynos_npu_job_put(job);
++}
++
++static const struct drm_sched_backend_ops exynos_npu_sched_ops = {
++	.run_job = exynos_npu_job_run,
++	.timedout_job = exynos_npu_job_timedout,
++	.free_job = exynos_npu_job_free,
++};
++
++int exynos_npu_sched_init(struct exynos_npu_device *npu)
++{
++	struct drm_sched_init_args args = {
++		.ops = &exynos_npu_sched_ops,
++		.num_rqs = DRM_SCHED_PRIORITY_COUNT,
++		.credit_limit = NPU_SCHED_CREDITS,
++		.timeout = msecs_to_jiffies(NPU_JOB_TIMEOUT_MS),
++		.name = dev_name(npu->dev),
++		.dev = npu->dev,
++	};
++	int ret;
++
++	mutex_init(&npu->sched_lock);
++	spin_lock_init(&npu->fence_lock);
++	npu->fence_context = dma_fence_context_alloc(1);
++
++	ret = drm_sched_init(&npu->sched, &args);
++	if (ret) {
++		dev_err(npu->dev, "drm_sched_init failed: %d\n", ret);
++		return ret;
++	}
++	return 0;
++}
++
++void exynos_npu_sched_fini(struct exynos_npu_device *npu)
++{
++	drm_sched_fini(&npu->sched);
++}
++
++int exynos_npu_file_open(struct exynos_npu_file_priv *fpriv)
++{
++	struct drm_gpu_scheduler *sched = &fpriv->npu->sched;
++
++	xa_init(&fpriv->models);
++	mutex_init(&fpriv->models_lock);
++
++	return drm_sched_entity_init(&fpriv->sched_entity,
++				     DRM_SCHED_PRIORITY_NORMAL,
++				     &sched, 1, NULL);
++}
++
++static void exynos_npu_model_unload_fw(struct exynos_npu_model *model)
++{
++	struct exynos_npu_device *npu = model->npu;
++
++	if (model->unloaded)
++		return;
++	model->unloaded = true;
++
++	/* Only send PURGE/UNLOAD if firmware is still running this epoch */
++	if (npu->powered && model->reset_epoch == npu->reset_epoch) {
++		exynos_npu_send_sync_cmd(npu, NPU_CMD_PURGE, model->oid,
++					 0, 0, 0, 2000, NULL, NULL);
++		exynos_npu_send_sync_cmd(npu, NPU_CMD_UNLOAD, model->oid,
++					 0, 0, 0, 2000, NULL, NULL);
++	}
++}
++
++void exynos_npu_file_close(struct exynos_npu_file_priv *fpriv)
++{
++	struct exynos_npu_model *model;
++	unsigned long idx;
++
++	/* Wait for all queued jobs from this client to finish before unloading */
++	drm_sched_entity_destroy(&fpriv->sched_entity);
++
++	mutex_lock(&fpriv->models_lock);
++	xa_for_each(&fpriv->models, idx, model) {
++		xa_erase(&fpriv->models, idx);
++		dma_resv_wait_timeout(model->ncp_bo->resv, DMA_RESV_USAGE_READ,
++				      false, msecs_to_jiffies(NPU_JOB_TIMEOUT_MS));
++		exynos_npu_model_unload_fw(model);
++		exynos_npu_model_put(model);
++	}
++	mutex_unlock(&fpriv->models_lock);
++	xa_destroy(&fpriv->models);
++}
++
++int exynos_npu_ioctl_model_load(struct drm_device *ddev, void *data,
++				struct drm_file *file)
++{
++	struct exynos_npu_device *npu = to_exynos_npu(ddev);
++	struct exynos_npu_file_priv *fpriv = file->driver_priv;
++	struct drm_exynos_npu_model_load *args = data;
++	struct drm_gem_object *ncp_bo;
++	struct drm_gem_dma_object *dma_obj;
++	struct exynos_npu_model *model;
++	u32 resp_cmd = 0, resp_err = 0, oid;
++	int cookie, ret;
++
++	if (args->flags || !args->ncp_hdr_size)
++		return -EINVAL;
++
++	if (!drm_dev_enter(ddev, &cookie))
++		return -ENODEV;
++
++	ncp_bo = drm_gem_object_lookup(file, args->ncp_bo_handle);
++	if (!ncp_bo) {
++		ret = -ENOENT;
++		goto out_exit;
++	}
++
++	if ((u64)args->ncp_offset + args->ncp_hdr_size > ncp_bo->size) {
++		ret = -EINVAL;
++		goto out_put_bo;
++	}
++
++	ret = exynos_npu_ensure_powered(npu);
++	if (ret)
++		goto out_put_bo;
++
++	model = kzalloc(sizeof(*model), GFP_KERNEL);
++	if (!model) {
++		ret = -ENOMEM;
++		goto out_put_bo;
++	}
++
++	int oid_id;
++
++	oid_id = ida_alloc_range(&npu->oid_ida, 1, 7, GFP_KERNEL);
++	if (oid_id < 0) {
++		kfree(model);
++		ret = oid_id;
++		goto out_put_bo;
++	}
++	oid = (u32)oid_id;
++	kref_init(&model->refcount);
++	model->npu = npu;
++	model->ncp_bo = ncp_bo; /* takes ownership of lookup ref */
++	model->oid = oid;
++	model->reset_epoch = npu->reset_epoch;
++
++	dma_obj = to_drm_gem_dma_obj(ncp_bo);
++	ret = exynos_npu_send_sync_cmd(npu, NPU_CMD_LOAD, oid, 0,
++				       args->ncp_hdr_size,
++				       (u32)dma_obj->dma_addr + args->ncp_offset,
++				       3000, &resp_cmd, &resp_err);
++	if (ret) {
++		exynos_npu_model_put(model);
++		goto out_exit;
++	}
++
++	args->fw_error = resp_err;
++	if (resp_cmd != NPU_CMD_DONE) {
++		exynos_npu_model_put(model);
++		ret = -EINVAL;
++		goto out_exit;
++	}
++
++	mutex_lock(&fpriv->models_lock);
++	ret = xa_insert(&fpriv->models, oid, model, GFP_KERNEL);
++	mutex_unlock(&fpriv->models_lock);
++	if (ret) {
++		exynos_npu_model_unload_fw(model);
++		exynos_npu_model_put(model);
++		goto out_exit;
++	}
++
++	args->model_id = oid;
++	drm_dev_exit(cookie);
++	return 0;
++
++out_put_bo:
++	drm_gem_object_put(ncp_bo);
++out_exit:
++	drm_dev_exit(cookie);
++	return ret;
++}
++
++int exynos_npu_ioctl_model_unload(struct drm_device *ddev, void *data,
++				  struct drm_file *file)
++{
++	struct exynos_npu_file_priv *fpriv = file->driver_priv;
++	struct drm_exynos_npu_model_unload *args = data;
++	struct exynos_npu_model *model;
++	int cookie, ret = 0;
++
++	if (args->flags)
++		return -EINVAL;
++
++	if (!drm_dev_enter(ddev, &cookie))
++		return -ENODEV;
++
++	mutex_lock(&fpriv->models_lock);
++	model = xa_erase(&fpriv->models, args->model_id);
++	mutex_unlock(&fpriv->models_lock);
++
++	if (!model) {
++		ret = -ENOENT;
++		goto out_exit;
++	}
++
++	/* Wait for all in-flight PROCESS jobs referencing this model to finish */
++	dma_resv_wait_timeout(model->ncp_bo->resv, DMA_RESV_USAGE_READ,
++			      true, msecs_to_jiffies(NPU_JOB_TIMEOUT_MS));
++
++	exynos_npu_model_unload_fw(model);
++	exynos_npu_model_put(model);
++
++out_exit:
++	drm_dev_exit(cookie);
++	return ret;
++}
++
++static int exynos_npu_add_bo_ref(struct exynos_npu_job *job,
++				 struct drm_gem_object *obj, u32 flags)
++{
++	u32 i;
++
++	for (i = 0; i < job->bo_count; i++) {
++		if (job->bos[i] == obj) {
++			job->bo_flags[i] |= flags;
++			drm_gem_object_put(obj);
++			return 0;
++		}
++	}
++
++	job->bos[job->bo_count] = obj;
++	job->bo_flags[job->bo_count] = flags;
++	job->bo_count++;
++	return 0;
++}
++
++int exynos_npu_ioctl_submit(struct drm_device *ddev, void *data,
++			    struct drm_file *file)
++{
++	struct exynos_npu_device *npu = to_exynos_npu(ddev);
++	struct exynos_npu_file_priv *fpriv = file->driver_priv;
++	struct drm_exynos_npu_submit *args = data;
++	struct drm_syncobj *out_syncobj = NULL;
++	struct exynos_npu_model *model = NULL;
++	struct exynos_npu_job *job = NULL;
++	struct drm_gem_dma_object *av_dma;
++	struct ww_acquire_ctx acquire_ctx;
++	u32 max_bos, i;
++	int cookie, ret;
++
++	if (args->flags || !args->frame_av_cnt ||
++	    args->bo_count > NPU_MAX_BO_REFS ||
++	    args->in_sync_count > NPU_MAX_IN_SYNCS)
++		return -EINVAL;
++
++	if (!drm_dev_enter(ddev, &cookie))
++		return -ENODEV;
++
++	/* Look up and pin model */
++	mutex_lock(&fpriv->models_lock);
++	model = xa_load(&fpriv->models, args->model_id);
++	if (model && !model->unloaded)
++		kref_get(&model->refcount);
++	else
++		model = NULL;
++	mutex_unlock(&fpriv->models_lock);
++
++	if (!model) {
++		ret = -ENOENT;
++		goto out_exit;
++	}
++
++	if (!npu->powered || model->reset_epoch != npu->reset_epoch) {
++		ret = -ECANCELED;
++		goto out_put_model;
++	}
++
++	if (args->out_sync) {
++		out_syncobj = drm_syncobj_find(file, args->out_sync);
++		if (!out_syncobj) {
++			ret = -ENOENT;
++			goto out_put_model;
++		}
++	}
++
++	job = kzalloc(sizeof(*job), GFP_KERNEL);
++	if (!job) {
++		ret = -ENOMEM;
++		goto out_put_syncobj;
++	}
++
++	kref_init(&job->refcount);
++	job->npu = npu;
++	job->model = model; /* takes ownership of model ref */
++	model = NULL;
++	job->mid = -1;
++	job->frame_id = (u32)atomic_inc_return(&npu->next_fid);
++	job->frame_av_cnt = args->frame_av_cnt;
++
++	job->hw_fence = kzalloc(sizeof(*job->hw_fence), GFP_KERNEL);
++	if (!job->hw_fence) {
++		ret = -ENOMEM;
++		goto out_put_job;
++	}
++
++	job->frame_av_bo = drm_gem_object_lookup(file, args->frame_av_bo);
++	if (!job->frame_av_bo) {
++		ret = -ENOENT;
++		goto out_put_job;
++	}
++	if ((u64)args->frame_av_offset + (u64)args->frame_av_cnt * 16ULL >
++	    job->frame_av_bo->size) {
++		ret = -EINVAL;
++		goto out_put_job;
++	}
++	av_dma = to_drm_gem_dma_obj(job->frame_av_bo);
++	job->frame_av_dma_addr = (u32)av_dma->dma_addr + args->frame_av_offset;
++
++	/* Collect deduplicated BO list: user refs + frame_av_bo + model->ncp_bo */
++	max_bos = args->bo_count + 2;
++	job->bos = kcalloc(max_bos, sizeof(*job->bos), GFP_KERNEL);
++	job->bo_flags = kcalloc(max_bos, sizeof(*job->bo_flags), GFP_KERNEL);
++	if (!job->bos || !job->bo_flags) {
++		ret = -ENOMEM;
++		goto out_put_job;
++	}
++
++	if (args->bo_count) {
++		struct drm_exynos_npu_bo_ref *refs;
++
++		refs = memdup_array_user(u64_to_user_ptr(args->bos),
++					 args->bo_count, sizeof(*refs));
++		if (IS_ERR(refs)) {
++			ret = PTR_ERR(refs);
++			goto out_put_job;
++		}
++		for (i = 0; i < args->bo_count; i++) {
++			struct drm_gem_object *bo;
++
++			if (refs[i].flags & ~(DRM_EXYNOS_NPU_BO_REF_READ |
++					      DRM_EXYNOS_NPU_BO_REF_WRITE)) {
++				kfree(refs);
++				ret = -EINVAL;
++				goto out_put_job;
++			}
++			bo = drm_gem_object_lookup(file, refs[i].handle);
++			if (!bo) {
++				kfree(refs);
++				ret = -ENOENT;
++				goto out_put_job;
++			}
++			exynos_npu_add_bo_ref(job, bo,
++					      refs[i].flags ? refs[i].flags :
++					      DRM_EXYNOS_NPU_BO_REF_READ);
++		}
++		kfree(refs);
++	}
++
++	/* Ensure frame_av_bo and ncp_bo participate in implicit fencing too */
++	drm_gem_object_get(job->frame_av_bo);
++	exynos_npu_add_bo_ref(job, job->frame_av_bo, DRM_EXYNOS_NPU_BO_REF_READ);
++	drm_gem_object_get(job->model->ncp_bo);
++	exynos_npu_add_bo_ref(job, job->model->ncp_bo, DRM_EXYNOS_NPU_BO_REF_READ);
++
++	ret = drm_sched_job_init(&job->base, &fpriv->sched_entity,
++				 1, file, file->client_id);
++	if (ret)
++		goto out_put_job;
++
++	/* Add explicit input drm_syncobj dependencies */
++	if (args->in_sync_count) {
++		u32 *in_handles;
++
++		in_handles = memdup_array_user(u64_to_user_ptr(args->in_syncs),
++					       args->in_sync_count,
++					       sizeof(*in_handles));
++		if (IS_ERR(in_handles)) {
++			ret = PTR_ERR(in_handles);
++			goto out_cleanup_sched_job;
++		}
++		for (i = 0; i < args->in_sync_count; i++) {
++			ret = drm_sched_job_add_syncobj_dependency(&job->base,
++								   file,
++								   in_handles[i],
++								   0);
++			if (ret) {
++				kfree(in_handles);
++				goto out_cleanup_sched_job;
++			}
++		}
++		kfree(in_handles);
++	}
++
++	/* Lock all BO dma_resv objects and wire up implicit dma_fences */
++	ret = drm_gem_lock_reservations(job->bos, job->bo_count, &acquire_ctx);
++	if (ret)
++		goto out_cleanup_sched_job;
++
++	for (i = 0; i < job->bo_count; i++) {
++		bool is_write = !!(job->bo_flags[i] & DRM_EXYNOS_NPU_BO_REF_WRITE);
++
++		ret = dma_resv_reserve_fences(job->bos[i]->resv, 1);
++		if (ret)
++			goto out_unlock_resv;
++
++		ret = drm_sched_job_add_implicit_dependencies(&job->base,
++							      job->bos[i],
++							      is_write);
++		if (ret)
++			goto out_unlock_resv;
++	}
++
++	/* Point of no return: arm, push to drm_sched, attach output fences */
++	mutex_lock(&npu->sched_lock);
++	drm_sched_job_arm(&job->base);
++	job->done_fence = dma_fence_get(&job->base.s_fence->finished);
++	kref_get(&job->refcount); /* dropped by exynos_npu_job_free() */
++	drm_sched_entity_push_job(&job->base);
++
++	for (i = 0; i < job->bo_count; i++) {
++		enum dma_resv_usage usage =
++			(job->bo_flags[i] & DRM_EXYNOS_NPU_BO_REF_WRITE) ?
++			DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ;
++
++		dma_resv_add_fence(job->bos[i]->resv, job->done_fence, usage);
++	}
++	mutex_unlock(&npu->sched_lock);
++
++	drm_gem_unlock_reservations(job->bos, job->bo_count, &acquire_ctx);
++
++	if (out_syncobj) {
++		drm_syncobj_replace_fence(out_syncobj, job->done_fence);
++		drm_syncobj_put(out_syncobj);
++	}
++
++	args->frame_id = job->frame_id;
++	exynos_npu_job_put(job);
++	drm_dev_exit(cookie);
++	return 0;
++
++out_unlock_resv:
++	drm_gem_unlock_reservations(job->bos, job->bo_count, &acquire_ctx);
++out_cleanup_sched_job:
++	drm_sched_job_cleanup(&job->base);
++out_put_job:
++	exynos_npu_job_put(job);
++out_put_syncobj:
++	if (out_syncobj)
++		drm_syncobj_put(out_syncobj);
++out_put_model:
++	exynos_npu_model_put(model);
++out_exit:
++	drm_dev_exit(cookie);
++	return ret;
++}
+diff --git a/include/uapi/drm/exynos_npu_accel.h b/include/uapi/drm/exynos_npu_accel.h
+new file mode 100644
+index 000000000..8d00a5704
+--- /dev/null
++++ b/include/uapi/drm/exynos_npu_accel.h
+@@ -0,0 +1,153 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * Samsung Exynos9820 (Makalu) NPU DRM Accel UAPI
++ */
++#ifndef _EXYNOS_NPU_ACCEL_H_
++#define _EXYNOS_NPU_ACCEL_H_
++
++#include "drm.h"
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++/**
++ * enum drm_exynos_npu_ioctl_id - Driver-specific DRM Accel IOCTL IDs.
++ */
++enum drm_exynos_npu_ioctl_id {
++	DRM_EXYNOS_NPU_GET_INFO = 0,
++	DRM_EXYNOS_NPU_BO_CREATE,
++	DRM_EXYNOS_NPU_BO_INFO,
++	DRM_EXYNOS_NPU_BO_WAIT,
++	DRM_EXYNOS_NPU_MODEL_LOAD,
++	DRM_EXYNOS_NPU_MODEL_UNLOAD,
++	DRM_EXYNOS_NPU_SUBMIT,
++};
++
++/**
++ * struct drm_exynos_npu_info - Query NPU hardware, firmware, and runtime info.
++ */
++struct drm_exynos_npu_info {
++	__u32 powered;
++	__u32 fw_version;
++	__u32 max_slot;
++	__u32 sysmmu_ctrl;
++	__u32 idp_sram_size;
++	__u32 tcu_sram_size;
++	__u32 irq_resp;
++	__u32 irq_rprt;
++	__u32 reset_count;
++	__u32 pad;
++	__u64 freq_hz;
++};
++
++/**
++ * struct drm_exynos_npu_bo_create - Allocate a 32-bit DMA-coherent GEM BO.
++ */
++struct drm_exynos_npu_bo_create {
++	__u64 size;		/* in: requested bytes; out: page-aligned bytes */
++	__u32 flags;		/* in: MBZ */
++	__u32 handle;		/* out: GEM handle */
++	__u64 dma_addr;		/* out: 32-bit NPU DMA address */
++	__u64 mmap_offset;	/* out: fake offset for mmap(2) */
++};
++
++/**
++ * struct drm_exynos_npu_bo_info - Query DMA address & mmap offset for any GEM BO
++ * (including PRIME-imported dma-bufs).
++ */
++struct drm_exynos_npu_bo_info {
++	__u32 handle;		/* in: GEM handle */
++	__u32 flags;		/* out: bit 0 = imported dma-buf */
++	__u64 size;		/* out: BO size in bytes */
++	__u64 dma_addr;		/* out: 32-bit NPU DMA address */
++	__u64 mmap_offset;	/* out: fake offset for mmap(2) (0 if imported) */
++};
++
++#define DRM_EXYNOS_NPU_BO_IMPORTED	(1U << 0)
++
++/**
++ * struct drm_exynos_npu_bo_wait - Wait on all dma_resv fences attached to a BO.
++ */
++struct drm_exynos_npu_bo_wait {
++	__u32 handle;		/* in: GEM handle */
++	__u32 flags;		/* in: MBZ */
++	__s64 timeout_ns;	/* in: absolute CLOCK_MONOTONIC deadline (ns) */
++};
++
++/**
++ * struct drm_exynos_npu_model_load - Load an NCP v9 graph into NPU firmware.
++ *
++ * The kernel pins @ncp_bo_handle for the lifetime of the loaded model and
++ * automatically purges/unloads it if the DRM file is closed.
++ */
++struct drm_exynos_npu_model_load {
++	__u32 ncp_bo_handle;	/* in: GEM handle containing NCP header + body */
++	__u32 ncp_offset;	/* in: byte offset of ncp_header inside BO */
++	__u32 ncp_hdr_size;	/* in: ncp_header.hdr_size passed to LOAD cmd */
++	__u32 flags;		/* in: MBZ */
++	__u32 model_id;		/* out: kernel-assigned model handle (oid) */
++	__u32 fw_error;		/* out: firmware NDONE error code (0 on DONE) */
++};
++
++/**
++ * struct drm_exynos_npu_model_unload - Purge and unload a loaded NCP model.
++ */
++struct drm_exynos_npu_model_unload {
++	__u32 model_id;		/* in: model handle returned by MODEL_LOAD */
++	__u32 flags;		/* in: MBZ */
++};
++
++/**
++ * struct drm_exynos_npu_bo_ref - Buffer reference for implicit dma_resv sync.
++ */
++struct drm_exynos_npu_bo_ref {
++	__u32 handle;		/* in: GEM handle */
++	__u32 flags;		/* in: READ / WRITE bitmask */
++};
++
++#define DRM_EXYNOS_NPU_BO_REF_READ	(1U << 0)
++#define DRM_EXYNOS_NPU_BO_REF_WRITE	(1U << 1)
++
++/**
++ * struct drm_exynos_npu_submit - Submit an async PROCESS job via drm_sched.
++ *
++ * The scheduler waits for all implicit dma_resv fences on @bos and all
++ * explicit @in_syncs before pushing NPU_CMD_PROCESS to firmware, then signals
++ * @out_sync and attaches the completion dma_fence to every BO in @bos.
++ */
++struct drm_exynos_npu_submit {
++	__u32 model_id;		/* in: loaded model handle */
++	__u32 flags;		/* in: MBZ */
++	__u32 frame_av_bo;	/* in: GEM BO containing address_vector[] */
++	__u32 frame_av_offset;	/* in: byte offset of address_vector[] in BO */
++	__u32 frame_av_cnt;	/* in: number of address_vector entries */
++	__u32 bo_count;		/* in: count of drm_exynos_npu_bo_ref entries */
++	__u64 bos;		/* in: __user pointer to drm_exynos_npu_bo_ref[] */
++	__u32 in_sync_count;	/* in: count of input drm_syncobj handles */
++	__u32 out_sync;		/* in: output drm_syncobj handle (0 = none) */
++	__u64 in_syncs;		/* in: __user pointer to __u32 syncobj handles */
++	__u32 frame_id;		/* out: assigned frame ID */
++	__u32 pad;
++};
++
++#define DRM_IOCTL_EXYNOS_NPU_GET_INFO \
++	DRM_IOR(DRM_COMMAND_BASE + DRM_EXYNOS_NPU_GET_INFO, struct drm_exynos_npu_info)
++#define DRM_IOCTL_EXYNOS_NPU_BO_CREATE \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_EXYNOS_NPU_BO_CREATE, struct drm_exynos_npu_bo_create)
++#define DRM_IOCTL_EXYNOS_NPU_BO_INFO \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_EXYNOS_NPU_BO_INFO, struct drm_exynos_npu_bo_info)
++#define DRM_IOCTL_EXYNOS_NPU_BO_WAIT \
++	DRM_IOW(DRM_COMMAND_BASE + DRM_EXYNOS_NPU_BO_WAIT, struct drm_exynos_npu_bo_wait)
++#define DRM_IOCTL_EXYNOS_NPU_MODEL_LOAD \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_EXYNOS_NPU_MODEL_LOAD, struct drm_exynos_npu_model_load)
++#define DRM_IOCTL_EXYNOS_NPU_MODEL_UNLOAD \
++	DRM_IOW(DRM_COMMAND_BASE + DRM_EXYNOS_NPU_MODEL_UNLOAD, struct drm_exynos_npu_model_unload)
++#define DRM_IOCTL_EXYNOS_NPU_SUBMIT \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_EXYNOS_NPU_SUBMIT, struct drm_exynos_npu_submit)
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif /* _EXYNOS_NPU_ACCEL_H_ */
 diff --git a/arch/arm64/boot/dts/exynos/exynos9820.dtsi b/arch/arm64/boot/dts/exynos/exynos9820.dtsi
 --- a/arch/arm64/boot/dts/exynos/exynos9820.dtsi
 +++ b/arch/arm64/boot/dts/exynos/exynos9820.dtsi

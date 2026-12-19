@@ -1,0 +1,103 @@
+diff --git a/drivers/media/platform/exynos/fimc-is2/vendor/mcd/fimc-is-device-ois_mcu.c b/drivers/media/platform/exynos/fimc-is2/vendor/mcd/fimc-is-device-ois_mcu.c
+--- a/drivers/media/platform/exynos/fimc-is2/vendor/mcd/fimc-is-device-ois_mcu.c
++++ b/drivers/media/platform/exynos/fimc-is2/vendor/mcd/fimc-is-device-ois_mcu.c
+@@ -1077,7 +1077,6 @@ int fimc_is_mcu_open_fw(struct v4l2_subdev *subdev, char *name, u8 **buf, ulong
+ 	const struct firmware *fw_blob = NULL;
+ 	static char fw_name[100];
+ 	struct file *fp = NULL;
+-	mm_segment_t old_fs;
+ 	long nread;
+ 	int fw_requested = 1;
+ 	int retry_count = 0;
+@@ -1095,8 +1094,6 @@ int fimc_is_mcu_open_fw(struct v4l2_subdev *subdev, char *name, u8 **buf, ulong
+ 	client = mcu->client;
+ 
+ 	//fw_sdcard = false;
+-	old_fs = get_fs();
+-	set_fs(KERNEL_DS);
+ 	snprintf(fw_name, sizeof(fw_name), "%s%s", FIMC_IS_OIS_SDCARD_PATH, name);
+ 	fp = filp_open(fw_name, O_RDONLY, 0);
+ 	if (IS_ERR_OR_NULL(fp)) {
+@@ -1115,7 +1112,7 @@ int fimc_is_mcu_open_fw(struct v4l2_subdev *subdev, char *name, u8 **buf, ulong
+ 		goto p_err;
+ 	}
+ 
+-	nread = vfs_read(fp, (char __user *)(*buf), size, &fp->f_pos);
++	nread = kernel_read(fp, *buf, size, &fp->f_pos);
+ 	if (nread != size) {
+ 		err("failed to read firmware file, %ld Bytes\n", nread);
+ 		ret = -EIO;
+@@ -1139,7 +1136,6 @@ int fimc_is_mcu_open_fw(struct v4l2_subdev *subdev, char *name, u8 **buf, ulong
+ request_fw:
+ 	if (fw_requested) {
+ 		snprintf(fw_name, sizeof(fw_name), "%s", name);
+-		set_fs(old_fs);
+ 		retry_count = 3;
+ 		ret = request_firmware(&fw_blob, fw_name, &client->dev);
+ 		while (--retry_count && ret == -EAGAIN) {
+@@ -1201,7 +1197,6 @@ p_err:
+ 		if (!IS_ERR_OR_NULL(fp)) {
+ 			filp_close(fp, current->files);
+ 		}
+-		set_fs(old_fs);
+ 	} else {
+ 		if (!IS_ERR_OR_NULL(fw_blob)) {
+ 			release_firmware(fw_blob);
+@@ -3330,12 +3325,8 @@ int fimc_is_mcu_read_fw_ver(char *name, char *ver)
+ 	ulong size = 0;
+ 	char buf[100] = {0, };
+ 	struct file *fp = NULL;
+-	mm_segment_t old_fs;
+ 	long nread;
+ 
+-	old_fs = get_fs();
+-	set_fs(KERNEL_DS);
+-
+ 	fp = filp_open(name, O_RDONLY, 0);
+ 	if (IS_ERR_OR_NULL(fp)) {
+ 		info("failed to open fw!!!\n");
+@@ -3346,7 +3337,7 @@ int fimc_is_mcu_read_fw_ver(char *name, char *ver)
+ 	size = 4;
+ 	fp->f_pos = 0x80F8;
+ 
+-	nread = vfs_read(fp, (char __user *)(buf), size, &fp->f_pos);
++	nread = kernel_read(fp, buf, size, &fp->f_pos);
+ 	if (nread != size) {
+ 		err("failed to read firmware file, %ld Bytes\n", nread);
+ 		ret = -EIO;
+@@ -3356,7 +3347,6 @@ int fimc_is_mcu_read_fw_ver(char *name, char *ver)
+ exit:
+ 	if (!IS_ERR_OR_NULL(fp))
+ 		filp_close(fp, current->files);
+-	set_fs(old_fs);
+ 
+ 	memcpy(ver, &buf[4], 3);
+ 	memcpy(&ver[3], buf, 4);
+@@ -3542,8 +3532,7 @@ static const struct v4l2_subdev_ops subdev_ops = {
+ 	.core = &core_ops,
+ };
+ 
+-int fimc_is_mcu_probe(struct i2c_client *client,
+-		const struct i2c_device_id *id)
++int fimc_is_mcu_probe(struct i2c_client *client)
+ {
+ 	int ret = 0;
+ 	struct fimc_is_core *core;
+@@ -3790,16 +3779,12 @@ p_err:
+ 	return ret;
+ }
+ 
+-static int mcu_remove(struct i2c_client *client)
++static void mcu_remove(struct i2c_client *client)
+ {
+-	int ret = 0;
+-
+ #ifdef CONFIG_SENSORCORE_MCU_CONTROL
+ 	ois_fw_update_unregister();
+ 	ois_reset_unregister();
+ #endif
+-
+-	return ret;
+ }
+ 
+ static const struct of_device_id exynos_fimc_is_mcu_match[] = {

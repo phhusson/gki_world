@@ -1,0 +1,73 @@
+diff --git a/arch/arm64/boot/dts/exynos/exynos9820-pinctrl.dtsi b/arch/arm64/boot/dts/exynos/exynos9820-pinctrl.dtsi
+index 5d26a2755..57c78633f 100644
+--- a/arch/arm64/boot/dts/exynos/exynos9820-pinctrl.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos9820-pinctrl.dtsi
+@@ -669,6 +669,13 @@ hsi2c10_bus: hsi2c10-bus-pins {
+ 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+ 	};
+ 
++	spi1_bus: spi1-bus-pins {
++		samsung,pins = "gpp0-2", "gpp0-1", "gpp0-0";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
++	};
++
+ 	spi2_bus: spi2-bus-pins {
+ 		samsung,pins = "gpp0-6", "gpp0-5", "gpp0-4";
+ 		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+diff --git a/drivers/iio/adc/exynos_adc.c b/drivers/iio/adc/exynos_adc.c
+index c1a0061b1..1a8166646 100644
+--- a/drivers/iio/adc/exynos_adc.c
++++ b/drivers/iio/adc/exynos_adc.c
+@@ -70,6 +70,7 @@
+ 
+ /* Bit definitions for ADC_V2 */
+ #define ADC_V2_CON1_SOFT_RESET	(1u << 2)
++#define ADC_V2_CON1_SOFT_NON_RESET	(1u << 1)
+ 
+ #define ADC_V2_CON2_OSEL	(1u << 10)
+ #define ADC_V2_CON2_ESEL	(1u << 9)
+@@ -397,6 +398,32 @@ static const struct exynos_adc_data exynos7_adc_data = {
+ 	.start_conv	= exynos_adc_v2_start_conv,
+ };
+ 
++static void exynos_adc_exynos9820_init_hw(struct exynos_adc *info)
++{
++	u32 con2;
++
++	writel(ADC_V2_CON1_SOFT_RESET, ADC_V2_CON1(info->regs));
++	writel(ADC_V2_CON1_SOFT_NON_RESET, ADC_V2_CON1(info->regs));
++
++	con2 = readl(ADC_V2_CON2(info->regs));
++	con2 &= ~ADC_V2_CON2_C_TIME(7);
++	con2 |= ADC_V2_CON2_C_TIME(0);
++	writel(con2, ADC_V2_CON2(info->regs));
++
++	/* Enable interrupts */
++	writel(1, ADC_V2_INT_EN(info->regs));
++}
++
++static const struct exynos_adc_data exynos9820_adc_data = {
++	.num_channels	= MAX_ADC_V1_CHANNELS,
++	.mask		= ADC_DATX_MASK, /* 12 bit ADC resolution */
++
++	.init_hw	= exynos_adc_exynos9820_init_hw,
++	.exit_hw	= exynos_adc_v2_exit_hw,
++	.clear_irq	= exynos_adc_v2_clear_irq,
++	.start_conv	= exynos_adc_v2_start_conv,
++};
++
+ static const struct of_device_id exynos_adc_match[] = {
+ 	{
+ 		.compatible = "samsung,s3c6410-adc",
+@@ -419,6 +446,9 @@ static const struct of_device_id exynos_adc_match[] = {
+ 	}, {
+ 		.compatible = "samsung,exynos7-adc",
+ 		.data = &exynos7_adc_data,
++	}, {
++		.compatible = "samsung,exynos9820-adc",
++		.data = &exynos9820_adc_data,
+ 	},
+ 	{ }
+ };

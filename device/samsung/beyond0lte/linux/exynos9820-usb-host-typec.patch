@@ -1,0 +1,1700 @@
+diff --git a/arch/arm64/boot/dts/exynos/exynos9820.dtsi b/arch/arm64/boot/dts/exynos/exynos9820.dtsi
+index 62cee7410..18f2be37c 100644
+--- a/arch/arm64/boot/dts/exynos/exynos9820.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos9820.dtsi
+@@ -40,7 +40,7 @@ / {
+ 	 * numbering is not cosmetic: pinctrlN has to name the Nth entry of
+ 	 * exynos9820_pin_ctrl[].
+ 	 */
+-	aliases {
++	aliases: aliases {
+ 		pinctrl0 = &pinctrl_alive;
+ 		pinctrl1 = &pinctrl_aud;
+ 		pinctrl2 = &pinctrl_cmgp;
+@@ -103,6 +103,7 @@ cpu0: cpu@0 {
+ 			reg = <0x0>;
+ 			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_CPUCL0>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&ananke_cpu_sleep>;
+ 			capacity-dmips-mhz = <272>;
+ 			dynamic-power-coefficient = <160>;
+ 			operating-points-v2 = <&cpucl0_opp_table>;
+@@ -115,6 +116,7 @@ cpu1: cpu@1 {
+ 			reg = <0x1>;
+ 			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_CPUCL0>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&ananke_cpu_sleep>;
+ 			capacity-dmips-mhz = <272>;
+ 			dynamic-power-coefficient = <160>;
+ 			operating-points-v2 = <&cpucl0_opp_table>;
+@@ -127,6 +129,7 @@ cpu2: cpu@2 {
+ 			reg = <0x2>;
+ 			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_CPUCL0>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&ananke_cpu_sleep>;
+ 			capacity-dmips-mhz = <272>;
+ 			dynamic-power-coefficient = <160>;
+ 			operating-points-v2 = <&cpucl0_opp_table>;
+@@ -139,6 +142,7 @@ cpu3: cpu@3 {
+ 			reg = <0x3>;
+ 			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_CPUCL0>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&ananke_cpu_sleep>;
+ 			capacity-dmips-mhz = <272>;
+ 			dynamic-power-coefficient = <160>;
+ 			operating-points-v2 = <&cpucl0_opp_table>;
+@@ -151,6 +155,7 @@ cpu4: cpu@4 {
+ 			reg = <0x4>;
+ 			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_CPUCL1>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&prometheus_cpu_sleep>;
+ 			capacity-dmips-mhz = <531>;
+ 			dynamic-power-coefficient = <320>;
+ 			operating-points-v2 = <&cpucl1_opp_table>;
+@@ -163,6 +168,7 @@ cpu5: cpu@5 {
+ 			reg = <0x5>;
+ 			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_CPUCL1>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&prometheus_cpu_sleep>;
+ 			capacity-dmips-mhz = <531>;
+ 			dynamic-power-coefficient = <320>;
+ 			operating-points-v2 = <&cpucl1_opp_table>;
+@@ -175,6 +181,7 @@ cpu6: cpu@100 {
+ 			reg = <0x100>;
+ 			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_CPUCL2>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&cheetah_cpu_sleep>;
+ 			capacity-dmips-mhz = <785>;
+ 			dynamic-power-coefficient = <760>;
+ 			operating-points-v2 = <&cpucl2_opp_table>;
+@@ -187,11 +194,46 @@ cpu7: cpu@101 {
+ 			reg = <0x101>;
+ 			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_CPUCL2>;
+ 			enable-method = "psci";
++			cpu-idle-states = <&cheetah_cpu_sleep>;
+ 			capacity-dmips-mhz = <785>;
+ 			dynamic-power-coefficient = <760>;
+ 			operating-points-v2 = <&cpucl2_opp_table>;
+ 			#cooling-cells = <2>;
+ 		};
++
++		idle-states {
++			entry-method = "psci";
++
++			ananke_cpu_sleep: cpu-ananke-sleep {
++				idle-state-name = "c2";
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x00010000>;
++				local-timer-stop;
++				entry-latency-us = <70>;
++				exit-latency-us = <160>;
++				min-residency-us = <2000>;
++			};
++
++			prometheus_cpu_sleep: cpu-prometheus-sleep {
++				idle-state-name = "c2";
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x00010000>;
++				local-timer-stop;
++				entry-latency-us = <150>;
++				exit-latency-us = <190>;
++				min-residency-us = <2500>;
++			};
++
++			cheetah_cpu_sleep: cpu-cheetah-sleep {
++				idle-state-name = "c2";
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x00010000>;
++				local-timer-stop;
++				entry-latency-us = <235>;
++				exit-latency-us = <220>;
++				min-residency-us = <3500>;
++			};
++		};
+ 	};
+ 
+ 	/*
+@@ -297,6 +339,28 @@ timer@10040000 {
+ 				     <GIC_SPI 477 IRQ_TYPE_LEVEL_HIGH>;
+ 		};
+ 
++		watchdog_cl0: watchdog@10050000 {
++			compatible = "samsung,exynos9820-wdt";
++			reg = <0x10050000 0x100>;
++			interrupts = <GIC_SPI 464 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&cmu_peris CLK_GOUT_PERIS_WDT_CLUSTER0_PCLK>,
++				 <&oscclk>;
++			clock-names = "watchdog", "watchdog_src";
++			samsung,syscon-phandle = <&pmu_system_controller>;
++			timeout-sec = <60>;
++		};
++
++		watchdog_cl2: watchdog@10060000 {
++			compatible = "samsung,exynos9820-wdt";
++			reg = <0x10060000 0x100>;
++			interrupts = <GIC_SPI 465 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&cmu_peris CLK_GOUT_PERIS_WDT_CLUSTER2_PCLK>,
++				 <&oscclk>;
++			clock-names = "watchdog", "watchdog_src";
++			samsung,syscon-phandle = <&pmu_system_controller>;
++			status = "disabled";
++		};
++
+ 		/*
+ 		 * The first of the two blocks of the thermal management unit, with
+ 		 * the probes of the three CPU clusters.  The firmware on the APM
+@@ -372,6 +436,44 @@ serial0: serial@10440000 {
+ 			status = "disabled";
+ 		};
+ 
++		/*
++		 * The first full USI block of PERIC0, vendor usi_0, mode register
++		 * at 0x1004 (8 bytes per index from usi1 at 0x100c).  Its SPI
++		 * master is the vendor spi_1, which carries the fingerprint
++		 * sensor on beyond0lte.
++		 */
++		usi0: usi@104500c0 {
++			compatible = "samsung,exynos9820-usi",
++				     "samsung,exynos850-usi";
++			reg = <0x104500c0 0x20>;
++			ranges;
++			#address-cells = <1>;
++			#size-cells = <1>;
++
++			clocks = <&cmu_peric0 CLK_GOUT_PERIC0_USI00_USI_PCLK>,
++				 <&cmu_peric0 CLK_GOUT_PERIC0_USI00_USI_IPCLK>;
++			clock-names = "pclk", "ipclk";
++			samsung,sysreg = <&sysreg_peric0 0x1008>;
++			samsung,clkreq-on;
++			status = "disabled";
++
++			spi_1: spi@10450000 {
++				compatible = "samsung,exynos9820-spi",
++					     "samsung,exynos850-spi";
++				reg = <0x10450000 0x30>;
++				interrupts = <GIC_SPI 382 IRQ_TYPE_LEVEL_HIGH>;
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				clocks = <&cmu_peric0 CLK_GOUT_PERIC0_USI00_USI_PCLK>,
++					 <&cmu_peric0 CLK_GOUT_PERIC0_USI00_USI_IPCLK>;
++				clock-names = "spi", "spi_busclk0";
++				pinctrl-0 = <&spi1_bus>;
++				pinctrl-names = "default";
++				status = "disabled";
++			};
++		};
++
+ 		/*
+ 		 * The second full USI block of PERIC0, vendor usi_1, mode register
+ 		 * at 0x100c.  Its SPI master is the vendor spi_2: the vendor counts
+@@ -675,6 +777,10 @@ usbdrd: usb@10c00000 {
+ 			usbdrd_dwc3: usb@0 {
+ 				compatible = "snps,dwc3";
+ 				reg = <0x0 0x10000>;
++				clocks = <&cmu_fsys0a CLK_GOUT_FSYS0A_USB31DRD_I_USB31DRD_REF_CLK_40>;
++				clock-names = "ref";
++				assigned-clocks = <&cmu_top CLK_DOUT_CMU_FSYS0A_USB31DRD>;
++				assigned-clock-rates = <40000000>;
+ 				interrupts = <GIC_SPI 241 IRQ_TYPE_LEVEL_HIGH>;
+ 				phys = <&usbdrd_phy 0>;
+ 				phy-names = "usb2-phy";
+@@ -690,8 +796,14 @@ usbdrd_dwc3: usb@0 {
+ 				 * The Exynos-derived port in tree, Google gs101,
+ 				 * disables the suspend for the same reason.
+ 				 */
++				snps,quirk-frame-length-adjustment = <0x20>;
++				snps,dis-u2-freeclk-exists-quirk;
+ 				snps,has-lpm-erratum;
++				snps,lpm-nyet-threshold = <0x00>;
++				snps,dis_enblslpm_quirk;
+ 				snps,dis_u2_susphy_quirk;
++				snps,dis_u3_susphy_quirk;
++				maximum-speed = "high-speed";
+ 			};
+ 		};
+ 
+@@ -729,6 +841,14 @@ pinctrl_fsys1: pinctrl@13c40000 {
+ 			interrupts = <GIC_SPI 251 IRQ_TYPE_LEVEL_HIGH>;
+ 		};
+ 
++		trng: rng@13ca1400 {
++			compatible = "samsung,exynos850-trng";
++			reg = <0x13ca1400 0x100>;
++			clocks = <&cmu_fsys1 CLK_GOUT_FSYS1_SSS_I_ACLK>,
++				 <&cmu_fsys1 CLK_GOUT_FSYS1_SSS_I_PCLK>;
++			clock-names = "secss", "pclk";
++		};
++
+ 		mmc_2: mmc@13d00000 {
+ 			compatible = "samsung,exynos7870-dw-mshc-smu";
+ 			reg = <0x13d00000 0x2000>;
+@@ -945,20 +1065,61 @@ reboot: syscon-reboot {
+ 			};
+ 		};
+ 
++		pd_npu0: power-domain@15861d00 {
++			compatible = "samsung,exynos9820-pd";
++			reg = <0x15861d00 0x20>;
++			#power-domain-cells = <0>;
++			label = "NPU0";
++			samsung,need-smc = <0x17920204>;
++		};
++
++		pd_npu1: power-domain@15861d80 {
++			compatible = "samsung,exynos9820-pd";
++			reg = <0x15861d80 0x20>;
++			#power-domain-cells = <0>;
++			label = "NPU1";
++			power-domains = <&pd_npu0>;
++			samsung,need-smc = <0x17a20204>;
++		};
++
+ 		/*
+-		 * UNVERIFIED: The mask is the vendor's own
+-		 * (flexpmu_cal_local_exynos9820.h:287-288 writes 0x15860000 +
+-		 * 0x1e00 with (0x1 << 0) and waits on + 0x1e04 with the same
+-		 * mask), but exynos_pd_power writes the whole word, so the other
+-		 * 31 bits are zeroed and no source says what they hold.  The
+-		 * vendor node also carries need_smc = <0x191b0204>, which this
+-		 * binding has no way to express.
++		 * The mask is the vendor's own (flexpmu_cal_local_exynos9820.h:
++		 * 287-288 writes 0x15860000 + 0x1e00 with (0x1 << 0) and waits
++		 * on + 0x1e04 with the same mask).  need_smc is the D-TZPC page
++		 * the vendor PMUCAL unlocks through EL3 before the DPU's CMU
++		 * and Q-Channel registers can be touched (stock FDT:
++		 * need_smc = <0x191b0204>).
+ 		 */
+ 		pd_dpu: power-domain@15861e00 {
+ 			compatible = "samsung,exynos9820-pd";
+ 			reg = <0x15861e00 0x20>;
+ 			#power-domain-cells = <0>;
+ 			label = "DPU";
++			samsung,need-smc = <0x191b0204>;
++		};
++
++		pd_mfc: power-domain@15862600 {
++			compatible = "samsung,exynos9820-pd";
++			reg = <0x15862600 0x20>;
++			#power-domain-cells = <0>;
++			label = "MFC";
++			samsung,need-smc = <0x18820204>;
++		};
++
++		pd_g2d: power-domain@15862300 {
++			compatible = "samsung,exynos9820-pd";
++			reg = <0x15862300 0x20>;
++			#power-domain-cells = <0>;
++			label = "G2D";
++			samsung,need-smc = <0x18a10204>;
++		};
++
++		pd_isplp: power-domain@15862480 {
++			compatible = "samsung,exynos9820-pd";
++			reg = <0x15862480 0x20>;
++			#power-domain-cells = <0>;
++			label = "ISPLP";
++			samsung,need-smc = <0x17410204>;
+ 		};
+ 
+ 		/*
+@@ -1159,6 +1320,16 @@ cmu_aud: clock-controller@18c00000 {
+ 		 * DMA interrupts go to the controller inside the block, so none is
+ 		 * described.
+ 		 */
++		mfc: codec@188d0000 {
++			compatible = "samsung,exynos9820-mfc";
++			reg = <0x188d0000 0x10000>;
++			interrupts = <GIC_SPI 338 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&cmu_top CLK_DOUT_CMU_MFC_MFC>;
++			clock-names = "mfc";
++			power-domains = <&pd_mfc>;
++			status = "disabled";
++		};
++
+ 		abox: audio-controller@18c50000 {
+ 			compatible = "samsung,exynos9820-abox";
+ 			reg = <0x18c50000 0x10000>;
+@@ -1212,8 +1383,9 @@ sysreg_dpu: syscon@19011000 {
+ 		 */
+ 		decon0: display-controller@19030000 {
+ 			compatible = "samsung,exynos9820-decon";
+-			reg = <0x19030000 0x10000>, <0x19070000 0x10000>;
+-			reg-names = "decon", "dma";
++			reg = <0x19030000 0x10000>, <0x19070000 0x10000>,
++			      <0x19020000 0x10000>;
++			reg-names = "decon", "dma", "dpp";
+ 
+ 			interrupts = <GIC_SPI 183 IRQ_TYPE_LEVEL_HIGH>,
+ 				     <GIC_SPI 184 IRQ_TYPE_LEVEL_HIGH>,
+@@ -1230,8 +1402,7 @@ decon0: display-controller@19030000 {
+ 			clock-names = "aclk", "aclk-dma", "aclk-dpp";
+ 
+ 			power-domains = <&pd_dpu>;
+-			iommus = <&sysmmu_dpud0>, <&sysmmu_dpud1>,
+-				 <&sysmmu_dpud2>;
++			iommus = <&sysmmu_dpud0>, <&sysmmu_dpud1>, <&sysmmu_dpud2>;
+ 			status = "disabled";
+ 
+ 			port {
+@@ -1332,6 +1503,84 @@ sysmmu_dpud2: iommu@190c0000 {
+ 			#iommu-cells = <0>;
+ 		};
+ 
++		sysmmu_g2d0: iommu@18a60000 {
++			compatible = "samsung,exynos-sysmmu";
++			reg = <0x18a60000 0x9000>;
++			interrupts = <GIC_SPI 273 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&cmu_top CLK_DOUT_CMU_G2D_G2D>;
++			clock-names = "sysmmu";
++			power-domains = <&pd_g2d>;
++			#iommu-cells = <0>;
++			status = "disabled";
++		};
++
++		sysmmu_g2d1: iommu@18a80000 {
++			compatible = "samsung,exynos-sysmmu";
++			reg = <0x18a80000 0x9000>;
++			interrupts = <GIC_SPI 275 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&cmu_top CLK_DOUT_CMU_G2D_G2D>;
++			clock-names = "sysmmu";
++			power-domains = <&pd_g2d>;
++			#iommu-cells = <0>;
++			status = "disabled";
++		};
++
++		sysmmu_mscl: iommu@18b90000 {
++			compatible = "samsung,exynos-sysmmu";
++			reg = <0x18b90000 0x9000>;
++			interrupts = <GIC_SPI 277 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&cmu_top CLK_DOUT_CMU_G2D_MSCL>;
++			clock-names = "sysmmu";
++			power-domains = <&pd_g2d>;
++			#iommu-cells = <0>;
++			status = "disabled";
++		};
++
++		sysmmu_isplp: iommu@17450000 {
++			compatible = "samsung,exynos-sysmmu";
++			reg = <0x17450000 0x9000>;
++			interrupts = <GIC_SPI 301 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&cmu_top CLK_DOUT_CMU_ISPLP_BUS>;
++			clock-names = "sysmmu";
++			power-domains = <&pd_isplp>;
++			#iommu-cells = <0>;
++			status = "disabled";
++		};
++
++		g2d: g2d@18a20000 {
++			compatible = "samsung,exynos9820-g2d";
++			reg = <0x18a20000 0xa000>;
++			interrupts = <GIC_SPI 266 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&cmu_top CLK_DOUT_CMU_G2D_G2D>;
++			clock-names = "g2d";
++			power-domains = <&pd_g2d>;
++			iommus = <&sysmmu_g2d0>, <&sysmmu_g2d1>;
++			status = "disabled";
++		};
++
++		scaler0: scaler@18b10000 {
++			compatible = "samsung,exynos9820-scaler";
++			reg = <0x18b10000 0x3000>;
++			interrupts = <GIC_SPI 268 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&cmu_top CLK_DOUT_CMU_G2D_MSCL>;
++			clock-names = "mscl";
++			power-domains = <&pd_g2d>;
++			iommus = <&sysmmu_mscl>;
++			status = "disabled";
++		};
++
++		gdc: gdc@17530000 {
++			compatible = "samsung,exynos9820-gdc";
++			reg = <0x17530000 0x10000>;
++			interrupts = <GIC_SPI 298 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&cmu_top CLK_DOUT_CMU_ISPLP_GDC>,
++				 <&cmu_top CLK_DOUT_CMU_ISPLP_BUS>;
++			clock-names = "gdc", "bus";
++			power-domains = <&pd_isplp>;
++			iommus = <&sysmmu_isplp>;
++			status = "disabled";
++		};
++
+ 		/*
+ 		 * The bias generator of the display D-PHY.  The vendor sources
+ 		 * describe it as a block of its own rather than part of a link
+@@ -1348,6 +1597,7 @@ dsim0_dphy: phy@19161000 {
+ 			reg = <0x19161000 0x800>;
+ 			samsung,dphy-top-syscon = <&dphy_top>;
+ 			samsung,dpu-sysreg = <&sysreg_dpu>;
++			samsung,pmu-syscon = <&pmu_system_controller>;
+ 
+ 			clocks = <&cmu_dpu CLK_GOUT_DPU_AD_APB_MIPI_DSIM0_PCLKS>;
+ 			clock-names = "apb";
+@@ -1356,6 +1606,41 @@ dsim0_dphy: phy@19161000 {
+ 			#phy-cells = <0>;
+ 		};
+ 
++		npu0: npu@178b0000 {
++			compatible = "samsung,exynos9820-npu";
++			reg = <0x19200000 0x80000>,
++			      <0x19300000 0x100000>,
++			      <0x17900000 0x100000>,
++			      <0x17a00000 0x100000>,
++			      <0x15862f00 0x100>,
++			      <0x178b0000 0x200>,
++			      <0x178c0000 0x1000>;
++			reg-names = "tcu_sram", "idp_sram",
++				    "sfr_npu0", "sfr_npu1",
++				    "pmu_npu_cpu", "mbox_sfr", "pwm_npu";
++			interrupts = <GIC_SPI 432 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 433 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-names = "response", "report";
++			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_NPU>;
++			clock-names = "npu";
++			power-domains = <&pd_npu1>;
++			operating-points-v2 = <&npu_opp_table>;
++		};
++
++		ppc_mif: ppc@1a100000 {
++			compatible = "samsung,exynos9820-ppc";
++			reg = <0x1a100000 0x1000>, <0x1a110000 0x1000>,
++			      <0x1a1c0000 0x1000>, <0x1a1d0000 0x1000>,
++			      <0x1a120000 0x1000>, <0x1a130000 0x1000>,
++			      <0x1a140000 0x1000>, <0x1a150000 0x1000>,
++			      <0x1a160000 0x1000>, <0x1a170000 0x1000>;
++			reg-names = "cpucl2_0", "cpucl2_1",
++				    "cpucl0_0", "cpucl0_1",
++				    "g3d_0", "g3d_1", "g3d_2", "g3d_3",
++				    "irps_0", "irps_1";
++			#devfreq-event-cells = <0>;
++		};
++
+ 		/*
+ 		 * Every other clock controller takes its input from this one, so it
+ 		 * is registered before them.
+@@ -1577,6 +1862,12 @@ opp-2210000000 {
+ 			opp-microvolt = <968750>;
+ 			clock-latency-ns = <1000000>;
+ 		};
++
++		opp-2314000000 {
++			opp-hz = /bits/ 64 <2314000000>;
++			opp-microvolt = <1025000>;
++			clock-latency-ns = <1000000>;
++		};
+ 	};
+ 
+ 	cpucl2_opp_table: opp-table-2 {
+@@ -1672,6 +1963,42 @@ opp-2080000000 {
+ 			opp-microvolt = <850000>;
+ 			clock-latency-ns = <1000000>;
+ 		};
++
++		opp-2236000000 {
++			opp-hz = /bits/ 64 <2236000000>;
++			opp-microvolt = <881250>;
++			clock-latency-ns = <1000000>;
++		};
++
++		opp-2340000000 {
++			opp-hz = /bits/ 64 <2340000000>;
++			opp-microvolt = <906250>;
++			clock-latency-ns = <1000000>;
++		};
++
++		opp-2470000000 {
++			opp-hz = /bits/ 64 <2470000000>;
++			opp-microvolt = <962500>;
++			clock-latency-ns = <1000000>;
++		};
++
++		opp-2530000000 {
++			opp-hz = /bits/ 64 <2530000000>;
++			opp-microvolt = <993750>;
++			clock-latency-ns = <1000000>;
++		};
++
++		opp-2600000000 {
++			opp-hz = /bits/ 64 <2600000000>;
++			opp-microvolt = <1025000>;
++			clock-latency-ns = <1000000>;
++		};
++
++		opp-2730000000 {
++			opp-hz = /bits/ 64 <2730000000>;
++			opp-microvolt = <1068750>;
++			clock-latency-ns = <1000000>;
++		};
+ 	};
+ 
+ 	/*
+@@ -1719,6 +2046,123 @@ opp-702000000 {
+ 		};
+ 	};
+ 
++	npu_opp_table: opp-table-npu {
++		compatible = "operating-points-v2";
++
++		opp-167000000 {
++			opp-hz = /bits/ 64 <167000000>;
++		};
++
++		opp-222000000 {
++			opp-hz = /bits/ 64 <222000000>;
++		};
++
++		opp-333000000 {
++			opp-hz = /bits/ 64 <333000000>;
++		};
++
++		opp-334000000 {
++			opp-hz = /bits/ 64 <334000000>;
++		};
++
++		opp-400000000 {
++			opp-hz = /bits/ 64 <400000000>;
++		};
++
++		opp-666000000 {
++			opp-hz = /bits/ 64 <666000000>;
++		};
++
++		opp-800000000 {
++			opp-hz = /bits/ 64 <800000000>;
++		};
++
++		opp-933000000 {
++			opp-hz = /bits/ 64 <933000000>;
++		};
++	};
++
++	bus_mif_opp_table: opp-table-mif {
++		compatible = "operating-points-v2";
++
++		opp-421000000 {
++			opp-hz = /bits/ 64 <421000000>;
++		};
++
++		opp-546000000 {
++			opp-hz = /bits/ 64 <546000000>;
++		};
++
++		opp-676000000 {
++			opp-hz = /bits/ 64 <676000000>;
++		};
++
++		opp-845000000 {
++			opp-hz = /bits/ 64 <845000000>;
++		};
++
++		opp-1014000000 {
++			opp-hz = /bits/ 64 <1014000000>;
++		};
++
++		opp-1352000000 {
++			opp-hz = /bits/ 64 <1352000000>;
++		};
++
++		opp-1539000000 {
++			opp-hz = /bits/ 64 <1539000000>;
++		};
++
++		opp-1794000000 {
++			opp-hz = /bits/ 64 <1794000000>;
++		};
++
++		opp-2093000000 {
++			opp-hz = /bits/ 64 <2093000000>;
++		};
++	};
++
++	bus_int_opp_table: opp-table-int {
++		compatible = "operating-points-v2";
++
++		opp-100000000 {
++			opp-hz = /bits/ 64 <100000000>;
++		};
++
++		opp-200000000 {
++			opp-hz = /bits/ 64 <200000000>;
++		};
++
++		opp-267000000 {
++			opp-hz = /bits/ 64 <267000000>;
++		};
++
++		opp-400000000 {
++			opp-hz = /bits/ 64 <400000000>;
++		};
++
++		opp-534000000 {
++			opp-hz = /bits/ 64 <534000000>;
++		};
++	};
++
++	bus_mif: bus-mif {
++		compatible = "samsung,exynos-bus";
++		clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_MIF>;
++		clock-names = "bus";
++		operating-points-v2 = <&bus_mif_opp_table>;
++		devfreq-events = <&ppc_mif>;
++		exynos,saturation-ratio = <195>;
++	};
++
++	bus_int: bus-int {
++		compatible = "samsung,exynos-bus";
++		clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_INT>;
++		clock-names = "bus";
++		operating-points-v2 = <&bus_int_opp_table>;
++		devfreq = <&bus_mif>;
++	};
++
+ 	/*
+ 	 * Each CPU cluster and the GPU are throttled through cpufreq or devfreq
+ 	 * from 85 C on, and from 92 C on at least to about half of their top
+@@ -1764,8 +2208,8 @@ map0 {
+ 
+ 				map1 {
+ 					trip = <&big_hot>;
+-					cooling-device = <&cpu6 8 THERMAL_NO_LIMIT>,
+-							 <&cpu7 8 THERMAL_NO_LIMIT>;
++					cooling-device = <&cpu6 14 THERMAL_NO_LIMIT>,
++							 <&cpu7 14 THERMAL_NO_LIMIT>;
+ 				};
+ 			};
+ 		};
+diff --git a/drivers/mfd/max77705.c b/drivers/mfd/max77705.c
+index c53f21f54..ff87ae968 100644
+--- a/drivers/mfd/max77705.c
++++ b/drivers/mfd/max77705.c
+@@ -71,7 +71,6 @@ static const struct regmap_irq max77705_irqs[] = {
+ static const struct regmap_irq_chip max77705_irq_chip = {
+ 	.name		= "max77705",
+ 	.status_base	= MAX77705_PMIC_REG_INTSRC,
+-	.ack_base	= MAX77705_PMIC_REG_INTSRC,
+ 	.mask_base	= MAX77705_PMIC_REG_INTSRC_MASK,
+ 	.num_regs	= 1,
+ 	.irqs		= max77705_irqs,
+diff --git a/drivers/phy/samsung/phy-exynos5-usbdrd.c b/drivers/phy/samsung/phy-exynos5-usbdrd.c
+index ff81e9e89..9ab461940 100644
+--- a/drivers/phy/samsung/phy-exynos5-usbdrd.c
++++ b/drivers/phy/samsung/phy-exynos5-usbdrd.c
+@@ -1681,11 +1681,63 @@ static int exynos850_usbdrd_phy_exit(struct phy *phy)
+ 	return 0;
+ }
+ 
++static int exynos850_usbdrd_phy_set_mode(struct phy *phy, enum phy_mode mode,
++				       int submode)
++{
++	struct phy_usb_instance *inst = phy_get_drvdata(phy);
++	struct exynos5_usbdrd_phy *phy_drd = to_usbdrd_phy(inst);
++	void __iomem *regs_base = phy_drd->reg_phy;
++	u32 utmi, hsp, para;
++	int ret;
++
++	if (inst->phy_cfg->id != EXYNOS5_DRDPHY_UTMI)
++		return 0;
++
++	ret = clk_bulk_prepare_enable(phy_drd->drv_data->n_clks, phy_drd->clks);
++	if (ret)
++		return ret;
++
++	guard(mutex)(&phy_drd->phy_mutex);
++
++	utmi = readl(regs_base + EXYNOS850_DRD_UTMI);
++	hsp = readl(regs_base + EXYNOS850_DRD_HSP);
++	para = readl(regs_base + EXYNOS850_DRD_HSPPARACON);
++
++	switch (mode) {
++	case PHY_MODE_USB_HOST:
++		utmi |= UTMI_DP_PULLDOWN | UTMI_DM_PULLDOWN;
++		utmi &= ~(UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID);
++		hsp &= ~(HSP_VBUSVLDEXTSEL | HSP_VBUSVLDEXT);
++		para &= ~(HSPPARACON_SQRX | HSPPARACON_TXRES);
++		para |= FIELD_PREP(HSPPARACON_SQRX, 5) |
++			FIELD_PREP(HSPPARACON_TXRES, 1);
++		break;
++	case PHY_MODE_USB_DEVICE:
++		utmi &= ~(UTMI_DP_PULLDOWN | UTMI_DM_PULLDOWN);
++		utmi |= UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID;
++		hsp |= HSP_VBUSVLDEXTSEL | HSP_VBUSVLDEXT;
++		para &= ~(HSPPARACON_SQRX | HSPPARACON_TXRES);
++		para |= FIELD_PREP(HSPPARACON_SQRX, 3) |
++			FIELD_PREP(HSPPARACON_TXRES, 3);
++		break;
++	default:
++		break;
++	}
++
++	writel(utmi, regs_base + EXYNOS850_DRD_UTMI);
++	writel(hsp, regs_base + EXYNOS850_DRD_HSP);
++	writel(para, regs_base + EXYNOS850_DRD_HSPPARACON);
++
++	clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
++	return 0;
++}
++
+ static const struct phy_ops exynos850_usbdrd_phy_ops = {
+ 	.init		= exynos850_usbdrd_phy_init,
+ 	.exit		= exynos850_usbdrd_phy_exit,
+ 	.power_on	= exynos5_usbdrd_phy_power_on,
+ 	.power_off	= exynos5_usbdrd_phy_power_off,
++	.set_mode	= exynos850_usbdrd_phy_set_mode,
+ 	.owner		= THIS_MODULE,
+ };
+ 
+@@ -2106,9 +2158,27 @@ static const struct exynos5_usbdrd_phy_tuning *exynos990_tunes[PTS_MAX] = {
+  * for this SoC but leaves it disabled on this board, so the phone runs on the
+  * PHY's own defaults and so does this.
+  */
++static const struct exynos5_usbdrd_phy_tuning exynos9820_tunes_utmi_postinit[] = {
++	PHY_TUNING_ENTRY_PHY(EXYNOS850_DRD_HSPPARACON,
++			     (HSPPARACON_TXVREF | HSPPARACON_TXRES |
++			      HSPPARACON_TXPREEMPAMP | HSPPARACON_SQRX |
++			      HSPPARACON_COMPDIS),
++			     (FIELD_PREP_CONST(HSPPARACON_TXVREF, 0xc) |
++			      FIELD_PREP_CONST(HSPPARACON_TXRES, 3) |
++			      FIELD_PREP_CONST(HSPPARACON_TXPREEMPAMP, 3) |
++			      FIELD_PREP_CONST(HSPPARACON_SQRX, 3) |
++			      FIELD_PREP_CONST(HSPPARACON_COMPDIS, 7))),
++	PHY_TUNING_ENTRY_LAST
++};
++
++static const struct exynos5_usbdrd_phy_tuning *exynos9820_tunes[PTS_MAX] = {
++	[PTS_UTMI_POSTINIT] = exynos9820_tunes_utmi_postinit,
++};
++
+ static const struct exynos5_usbdrd_phy_drvdata exynos9820_usbdrd_phy = {
+ 	.phy_cfg		= phy_cfg_exynos850,
+ 	.phy_ops		= &exynos850_usbdrd_phy_ops,
++	.phy_tunes		= exynos9820_tunes,
+ 	.pmu_offset_usbdrd0_phy	= EXYNOS9820_PHY_CTRL_USB20,
+ 	.clk_names		= exynos5_clk_names,
+ 	.n_clks			= ARRAY_SIZE(exynos5_clk_names),
+diff --git a/drivers/power/supply/max77705_charger.c b/drivers/power/supply/max77705_charger.c
+index c7eff705a..e1e0e7bdf 100644
+--- a/drivers/power/supply/max77705_charger.c
++++ b/drivers/power/supply/max77705_charger.c
+@@ -17,6 +17,8 @@
+ #include <linux/platform_device.h>
+ #include <linux/power_supply.h>
+ #include <linux/regmap.h>
++#include <linux/regulator/driver.h>
++#include <linux/regulator/machine.h>
+ 
+ static const char *max77705_charger_model		= "max77705";
+ static const char *max77705_charger_manufacturer	= "Maxim Integrated";
+@@ -43,18 +45,26 @@ static enum power_supply_property max77705_charger_props[] = {
+ static irqreturn_t max77705_aicl_irq(int irq, void *irq_drv_data)
+ {
+ 	struct max77705_charger_data *chg = irq_drv_data;
+-	unsigned int regval, irq_status;
++	unsigned int regval, irq_status, cnfg00;
+ 	int err;
+ 
++	err = regmap_read(chg->regmap, MAX77705_CHG_REG_CNFG_00, &cnfg00);
++	if (err < 0 || (cnfg00 & MAX77705_OTG_CTRL) == MAX77705_OTG_CTRL)
++		return IRQ_HANDLED;
++
+ 	err = regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &irq_status);
+ 	if (err < 0)
+ 		return IRQ_HANDLED;
+ 
+ 	// irq is fiered at the end of current decrease sequence too
+ 	// early check AICL_I bit to guard against that excess irq call
+-	while (!(irq_status & BIT(MAX77705_AICL_I))) {
++	while (!(irq_status & MAX77705_AICL_OK) && (irq_status & MAX77705_CHGIN_OK)) {
++		err = regmap_read(chg->regmap, MAX77705_CHG_REG_CNFG_00, &cnfg00);
++		if (err < 0 || (cnfg00 & MAX77705_OTG_CTRL) == MAX77705_OTG_CTRL)
++			return IRQ_HANDLED;
++
+ 		err = regmap_field_read(chg->rfield[MAX77705_CHG_CHGIN_LIM], &regval);
+-		if (err < 0)
++		if (err < 0 || regval == 0)
+ 			return IRQ_HANDLED;
+ 
+ 		regval--;
+@@ -612,6 +622,56 @@ static int max77705_charger_initialize(struct max77705_charger_data *chg)
+ 
+ }
+ 
++#define MAX77705_CHG_MODE_MASK	(MAX77705_CHG_MASK | MAX77705_OTG_MASK | \
++				 MAX77705_BUCK_MASK | MAX77705_BOOST_MASK)
++
++static int max77705_otg_vbus_enable(struct regulator_dev *rdev)
++{
++	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
++
++	return regmap_update_bits(chg->regmap, MAX77705_CHG_REG_CNFG_00,
++				  MAX77705_CHG_MODE_MASK,
++				  MAX77705_BUCK_MASK | MAX77705_OTG_CTRL);
++}
++
++static int max77705_otg_vbus_disable(struct regulator_dev *rdev)
++{
++	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
++
++	return regmap_update_bits(chg->regmap, MAX77705_CHG_REG_CNFG_00,
++				  MAX77705_CHG_MODE_MASK,
++				  MAX77705_BUCK_MASK | MAX77705_CHG_MASK);
++}
++
++static int max77705_otg_vbus_is_enabled(struct regulator_dev *rdev)
++{
++	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
++	unsigned int val;
++	int ret;
++
++	ret = regmap_read(chg->regmap, MAX77705_CHG_REG_CNFG_00, &val);
++	if (ret)
++		return ret;
++
++	return (val & MAX77705_OTG_CTRL) == MAX77705_OTG_CTRL;
++}
++
++static const struct regulator_ops max77705_otg_vbus_ops = {
++	.enable = max77705_otg_vbus_enable,
++	.disable = max77705_otg_vbus_disable,
++	.is_enabled = max77705_otg_vbus_is_enabled,
++};
++
++static const struct regulator_desc max77705_otg_vbus_desc = {
++	.name = "max77705-otg-vbus",
++	.of_match = of_match_ptr("otg-vbus"),
++	.type = REGULATOR_VOLTAGE,
++	.owner = THIS_MODULE,
++	.ops = &max77705_otg_vbus_ops,
++	.fixed_uV = 5000000,
++	.n_voltages = 1,
++};
++
+ static int max77705_charger_probe(struct i2c_client *i2c)
+ {
+ 	struct power_supply_config pscfg = {};
+@@ -692,6 +752,19 @@ static int max77705_charger_probe(struct i2c_client *i2c)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to enable charge\n");
+ 
++	if (IS_ENABLED(CONFIG_REGULATOR)) {
++		struct regulator_config rcfg = {
++			.dev = dev,
++			.driver_data = chg,
++		};
++		struct regulator_dev *rdev;
++
++		rdev = devm_regulator_register(dev, &max77705_otg_vbus_desc, &rcfg);
++		if (IS_ERR(rdev))
++			dev_warn(dev, "failed to register otg-vbus regulator: %ld\n",
++				 PTR_ERR(rdev));
++	}
++
+ 	return devm_add_action_or_reset(dev, max77705_charger_disable, chg);
+ }
+ 
+diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
+index ceb49f2f8..58cbd3f26 100644
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -389,7 +389,7 @@ static void dwc3_frame_length_adjustment(struct dwc3 *dwc)
+ 
+ 	reg = dwc3_readl(dwc, DWC3_GFLADJ);
+ 	dft = reg & DWC3_GFLADJ_30MHZ_MASK;
+-	if (dft != dwc->fladj) {
++	if (dft != dwc->fladj || !(reg & DWC3_GFLADJ_30MHZ_SDBND_SEL)) {
+ 		reg &= ~DWC3_GFLADJ_30MHZ_MASK;
+ 		reg |= DWC3_GFLADJ_30MHZ_SDBND_SEL | dwc->fladj;
+ 		dwc3_writel(dwc, DWC3_GFLADJ, reg);
+@@ -460,7 +460,9 @@ static void dwc3_ref_clk_period(struct dwc3 *dwc)
+ 	FIELD_MODIFY(DWC3_GFLADJ_240MHZDECR_PLS1, &reg, decr & 1);
+ 
+ 	if (dwc->gfladj_refclk_lpm_sel)
+-		reg |=  DWC3_GFLADJ_REFCLK_LPM_SEL;
++		reg |= DWC3_GFLADJ_REFCLK_LPM_SEL;
++	else
++		reg &= ~DWC3_GFLADJ_REFCLK_LPM_SEL;
+ 
+ 	dwc3_writel(dwc, DWC3_GFLADJ, reg);
+ }
+diff --git a/drivers/usb/typec/Kconfig b/drivers/usb/typec/Kconfig
+index 2f80c2792..8c479cd30 100644
+--- a/drivers/usb/typec/Kconfig
++++ b/drivers/usb/typec/Kconfig
+@@ -100,6 +100,15 @@ config TYPEC_STUSB160X
+ 	  If you choose to build this driver as a dynamically linked module, the
+ 	  module will be called stusb160x.ko.
+ 
++config TYPEC_MAX77705
++	tristate "Maxim MAX77705 USB Type-C/PD controller driver"
++	depends on I2C
++	depends on USB_ROLE_SWITCH
++	select REGMAP_I2C
++	help
++	  Say Y or M here if your system has a Maxim MAX77705 USB Type-C,
++	  Power Delivery, and MUIC controller.
++
+ config TYPEC_WUSB3801
+ 	tristate "Willsemi WUSB3801 Type-C port controller driver"
+ 	depends on I2C
+diff --git a/drivers/usb/typec/Makefile b/drivers/usb/typec/Makefile
+index 8a6a1c663..38f87a758 100644
+--- a/drivers/usb/typec/Makefile
++++ b/drivers/usb/typec/Makefile
+@@ -10,5 +10,6 @@ obj-$(CONFIG_TYPEC_ANX7411)	+= anx7411.o
+ obj-$(CONFIG_TYPEC_HD3SS3220)	+= hd3ss3220.o
+ obj-$(CONFIG_TYPEC_STUSB160X) 	+= stusb160x.o
+ obj-$(CONFIG_TYPEC_RT1719)	+= rt1719.o
++obj-$(CONFIG_TYPEC_MAX77705)	+= max77705-usbc.o
+ obj-$(CONFIG_TYPEC_WUSB3801)	+= wusb3801.o
+ obj-$(CONFIG_TYPEC)		+= mux/
+diff --git a/drivers/usb/typec/max77705-usbc.c b/drivers/usb/typec/max77705-usbc.c
+new file mode 100644
+index 000000000..64d3f23a0
+--- /dev/null
++++ b/drivers/usb/typec/max77705-usbc.c
+@@ -0,0 +1,746 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Maxim MAX77705 USB Type-C, PD, MUIC, and Alt Mode controller driver
++ *
++ * Supports automatic DRP host/peripheral role switching, OTG VBUS control,
++ * CC orientation reporting (for SuperSpeed lane muxing), PD role swaps, and
++ * DisplayPort Alt Mode VDM event hooks.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/usb/pd.h>
++#include <linux/usb/role.h>
++#include <linux/usb/typec.h>
++#include <linux/usb/typec_dp.h>
++#include <linux/usb/typec_mux.h>
++
++/* MAX77705 USBC I2C registers (slave 0x25) */
++#define MAX77705_USBC_REG_UIC_HW_REV		0x00
++#define MAX77705_USBC_REG_UIC_FW_REV		0x01
++#define MAX77705_USBC_REG_UIC_INT		0x02
++#define MAX77705_USBC_REG_CC_INT		0x03
++#define MAX77705_USBC_REG_PD_INT		0x04
++#define MAX77705_USBC_REG_VDM_INT		0x05
++#define MAX77705_USBC_REG_USBC_STATUS1		0x06
++#define MAX77705_USBC_REG_USBC_STATUS2		0x07
++#define MAX77705_USBC_REG_BC_STATUS		0x08
++#define MAX77705_USBC_REG_UIC_FW_MINOR		0x09
++#define MAX77705_USBC_REG_CC_STATUS0		0x0a
++#define MAX77705_USBC_REG_CC_STATUS1		0x0b
++#define MAX77705_USBC_REG_PD_STATUS0		0x0c
++#define MAX77705_USBC_REG_PD_STATUS1		0x0d
++#define MAX77705_USBC_REG_UIC_INT_M		0x0e
++#define MAX77705_USBC_REG_CC_INT_M		0x0f
++#define MAX77705_USBC_REG_PD_INT_M		0x10
++#define MAX77705_USBC_REG_VDM_INT_M		0x11
++
++#define MAX77705_USBC_REG_OPCODE_WRITE		0x21
++#define MAX77705_USBC_REG_OPCODE_END		0x41
++#define MAX77705_USBC_REG_OPCODE_READ		0x51
++#define MAX77705_USBC_REG_MAX			0x71
++
++/* Initial interrupt masks (0 = unmasked, 1 = masked) */
++#define MAX77705_UIC_INT_M_INIT			0x04
++#define MAX77705_CC_INT_M_INIT			0x20
++#define MAX77705_PD_INT_M_INIT			0x00
++#define MAX77705_VDM_INT_M_INIT			0xf0
++
++/* REG_UIC_INT */
++#define MAX77705_UIC_INT_APCMDRES		BIT(7)
++#define MAX77705_UIC_INT_SYSMSG			BIT(6)
++#define MAX77705_UIC_INT_VBUSDET		BIT(5)
++#define MAX77705_UIC_INT_CHGTYP			BIT(1)
++
++/* REG_CC_INT */
++#define MAX77705_CC_INT_VSAFE0V			BIT(6)
++#define MAX77705_CC_INT_CCPINSTAT		BIT(3)
++#define MAX77705_CC_INT_CCISTAT			BIT(2)
++#define MAX77705_CC_INT_CCVCNSTAT		BIT(1)
++#define MAX77705_CC_INT_CCSTAT			BIT(0)
++
++/* REG_PD_INT */
++#define MAX77705_PD_INT_PDMSG			BIT(7)
++#define MAX77705_PD_INT_DATAROLE		BIT(5)
++
++/* REG_BC_STATUS */
++#define MAX77705_BC_VBUSDET			BIT(7)
++#define MAX77705_BC_CHGTYP_MASK			GENMASK(1, 0)
++
++/* REG_CC_STATUS0 */
++#define MAX77705_CC_PINSTAT_MASK		GENMASK(7, 6)
++#define MAX77705_CC_ISTAT_MASK			GENMASK(5, 4)
++#define MAX77705_CC_VCNSTAT			BIT(3)
++#define MAX77705_CC_STAT_MASK			GENMASK(2, 0)
++
++#define MAX77705_CC_PIN_NONE			0
++#define MAX77705_CC_PIN_CC1			1
++#define MAX77705_CC_PIN_CC2			2
++
++#define MAX77705_CCI_NOT_UFP			0
++#define MAX77705_CCI_500MA			1
++#define MAX77705_CCI_1_5A			2
++#define MAX77705_CCI_3_0A			3
++
++#define MAX77705_CC_STAT_NONE			0
++#define MAX77705_CC_STAT_SINK			1
++#define MAX77705_CC_STAT_SOURCE			2
++#define MAX77705_CC_STAT_AUDIO			3
++#define MAX77705_CC_STAT_DEBUG			4
++
++/* REG_CC_STATUS1 */
++#define MAX77705_CC1_VSAFE0V			BIT(3)
++#define MAX77705_CC1_CONNSTAT_WATER		BIT(1)
++#define MAX77705_CC1_ALTMODE			BIT(0)
++
++/* REG_PD_STATUS1 */
++#define MAX77705_PD_DATAROLE_DFP		BIT(7)
++#define MAX77705_PD_PSRDY			BIT(4)
++
++/* REG_PD_STATUS0 messages */
++#define MAX77705_PDMSG_SNK_PSRDY		0x01
++#define MAX77705_PDMSG_SRC_PSRDY		0x04
++#define MAX77705_PDMSG_GET_VBUS_ON		0x17
++#define MAX77705_PDMSG_GET_VBUS_OFF		0x18
++#define MAX77705_PDMSG_PRSWAP_SWAPTOSNK		0x1b
++#define MAX77705_PDMSG_PRSWAP_SWAPTOSRC		0x1d
++#define MAX77705_PDMSG_DP_DISCOVER_ID		0x61
++#define MAX77705_PDMSG_DP_DISCOVER_SVID		0x62
++#define MAX77705_PDMSG_DP_DISCOVER_MODES	0x63
++#define MAX77705_PDMSG_DP_ENTER_MODE		0x64
++#define MAX77705_PDMSG_DP_EXIT_MODE		0x65
++#define MAX77705_PDMSG_DP_STATUS		0x66
++#define MAX77705_PDMSG_DP_CONFIGURE		0x67
++#define MAX77705_PDMSG_DP_ATTENTION		0x68
++
++/* USBC MCU opcodes */
++#define MAX77705_OPCODE_CTRL1_R			0x05
++#define MAX77705_OPCODE_CTRL1_W			0x06
++#define MAX77705_OPCODE_CCCTRL1_R		0x0b
++#define MAX77705_OPCODE_CCCTRL1_W		0x0c
++#define MAX77705_OPCODE_SWAP_REQUEST		0x37
++#define MAX77705_OPCODE_SET_ALTMODE		0x55
++
++#define MAX77705_MUIC_CTRL1_AP_USB		0x09
++
++/* CCCTRL1 bits */
++#define MAX77705_CCCTRL1_CCSRCSNK		BIT(4)
++#define MAX77705_CCCTRL1_CCSNKSRC		BIT(3)
++#define MAX77705_CCCTRL1_CCDETEN		BIT(0)
++
++/* SWAP_REQUEST payload bits */
++#define MAX77705_SWAP_DR_REQ			BIT(0)
++#define MAX77705_SWAP_PR_REQ			BIT(1)
++
++struct max77705_usbc {
++	struct device *dev;
++	struct regmap *regmap;
++	struct regulator *vbus;
++	struct usb_role_switch *role_sw;
++	struct typec_port *port;
++	struct typec_partner *partner;
++
++	struct mutex lock;
++	struct mutex op_lock;
++	struct completion op_done;
++	struct work_struct state_work;
++
++	bool vbus_enabled;
++	bool pd_active;
++	bool dp_active;
++	bool attached;
++	u8 last_cc_stat;
++	atomic_t pending_pd_msg;
++	enum usb_role current_role;
++	enum typec_orientation current_orient;
++};
++
++static const struct regmap_config max77705_usbc_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = MAX77705_USBC_REG_MAX,
++	.cache_type = REGCACHE_NONE,
++};
++
++static int max77705_usbc_opcode_cmd(struct max77705_usbc *usbc, u8 opcode,
++				    const u8 *wdata, size_t wlen,
++				    u8 *rdata, size_t rlen)
++{
++	u8 buf[33];
++	int ret;
++
++	if (wlen > 31 || rlen > 32)
++		return -EINVAL;
++
++	guard(mutex)(&usbc->op_lock);
++
++	reinit_completion(&usbc->op_done);
++
++	buf[0] = opcode;
++	if (wlen)
++		memcpy(&buf[1], wdata, wlen);
++
++	ret = regmap_bulk_write(usbc->regmap, MAX77705_USBC_REG_OPCODE_WRITE,
++				buf, wlen + 1);
++	if (ret)
++		return ret;
++
++	/* Writing 0x41 triggers the MCU to execute the opcode */
++	ret = regmap_write(usbc->regmap, MAX77705_USBC_REG_OPCODE_END, 0x00);
++	if (ret)
++		return ret;
++
++	if (!wait_for_completion_timeout(&usbc->op_done, msecs_to_jiffies(250)))
++		dev_dbg(usbc->dev, "opcode 0x%02x completion timeout, reading directly\n",
++			opcode);
++
++	if (rdata && rlen) {
++		ret = regmap_bulk_read(usbc->regmap,
++				       MAX77705_USBC_REG_OPCODE_READ,
++				       rdata, rlen);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static void max77705_usbc_set_muic_usb(struct max77705_usbc *usbc)
++{
++	u8 val = MAX77705_MUIC_CTRL1_AP_USB;
++	int ret;
++
++	ret = max77705_usbc_opcode_cmd(usbc, MAX77705_OPCODE_CTRL1_W,
++				       &val, 1, NULL, 0);
++	if (ret)
++		dev_warn(usbc->dev, "failed to route MUIC to AP_USB: %d\n", ret);
++}
++
++static void max77705_usbc_set_vbus(struct max77705_usbc *usbc, bool enable)
++{
++	int ret;
++
++	if (!usbc->vbus || usbc->vbus_enabled == enable)
++		return;
++
++	if (enable) {
++		ret = regulator_enable(usbc->vbus);
++		if (ret) {
++			dev_err(usbc->dev, "failed to enable OTG VBUS: %d\n", ret);
++			return;
++		}
++		usbc->vbus_enabled = true;
++		dev_info(usbc->dev, "OTG 5V VBUS enabled\n");
++	} else {
++		ret = regulator_disable(usbc->vbus);
++		if (ret) {
++			dev_err(usbc->dev, "failed to disable OTG VBUS: %d\n", ret);
++			return;
++		}
++		usbc->vbus_enabled = false;
++		dev_info(usbc->dev, "OTG 5V VBUS disabled\n");
++	}
++}
++
++static void max77705_usbc_set_role(struct max77705_usbc *usbc, enum usb_role role)
++{
++	int ret;
++
++	if (!usbc->role_sw || usbc->current_role == role)
++		return;
++
++	ret = usb_role_switch_set_role(usbc->role_sw, role);
++	if (ret) {
++		dev_err(usbc->dev, "failed to set USB role %d: %d\n", role, ret);
++		return;
++	}
++	usbc->current_role = role;
++}
++
++static void max77705_usbc_update_partner(struct max77705_usbc *usbc, bool present,
++					 enum typec_accessory acc)
++{
++	if (present && !usbc->partner) {
++		struct typec_partner_desc desc = {
++			.usb_pd = usbc->pd_active,
++			.accessory = acc,
++		};
++
++		usbc->partner = typec_register_partner(usbc->port, &desc);
++		if (IS_ERR(usbc->partner)) {
++			dev_err(usbc->dev, "failed to register partner: %ld\n",
++				PTR_ERR(usbc->partner));
++			usbc->partner = NULL;
++		}
++	} else if (!present && usbc->partner) {
++		typec_unregister_partner(usbc->partner);
++		usbc->partner = NULL;
++	}
++}
++
++static enum typec_pwr_opmode max77705_cci_to_opmode(u8 cci)
++{
++	switch (cci) {
++	case MAX77705_CCI_1_5A:
++		return TYPEC_PWR_MODE_1_5A;
++	case MAX77705_CCI_3_0A:
++		return TYPEC_PWR_MODE_3_0A;
++	default:
++		return TYPEC_PWR_MODE_USB;
++	}
++}
++
++static void max77705_usbc_sync_state(struct max77705_usbc *usbc, bool from_probe)
++{
++	unsigned int cc_stat0 = 0, cc_stat1 = 0, pd_stat1 = 0, bc_stat = 0;
++	enum typec_orientation orient;
++	enum usb_role role;
++	u8 cc_stat, cc_pin, cci;
++
++	guard(mutex)(&usbc->lock);
++
++	if (regmap_read(usbc->regmap, MAX77705_USBC_REG_CC_STATUS0, &cc_stat0) ||
++	    regmap_read(usbc->regmap, MAX77705_USBC_REG_CC_STATUS1, &cc_stat1) ||
++	    regmap_read(usbc->regmap, MAX77705_USBC_REG_PD_STATUS1, &pd_stat1) ||
++	    regmap_read(usbc->regmap, MAX77705_USBC_REG_BC_STATUS, &bc_stat))
++		return;
++
++	cc_pin = FIELD_GET(MAX77705_CC_PINSTAT_MASK, cc_stat0);
++	cci = FIELD_GET(MAX77705_CC_ISTAT_MASK, cc_stat0);
++	cc_stat = FIELD_GET(MAX77705_CC_STAT_MASK, cc_stat0);
++
++	if (cc_stat1 & MAX77705_CC1_CONNSTAT_WATER) {
++		dev_warn(usbc->dev, "moisture detected on USB-C port, disabling VBUS\n");
++		max77705_usbc_set_vbus(usbc, false);
++		max77705_usbc_set_role(usbc, USB_ROLE_NONE);
++		return;
++	}
++
++	switch (cc_pin) {
++	case MAX77705_CC_PIN_CC1:
++		orient = TYPEC_ORIENTATION_NORMAL;
++		break;
++	case MAX77705_CC_PIN_CC2:
++		orient = TYPEC_ORIENTATION_REVERSE;
++		break;
++	default:
++		orient = TYPEC_ORIENTATION_NONE;
++		break;
++	}
++
++	if (orient != usbc->current_orient) {
++		typec_set_orientation(usbc->port, orient);
++		usbc->current_orient = orient;
++	}
++
++	if (!from_probe && cc_stat == MAX77705_CC_STAT_NONE &&
++	    (cc_pin == MAX77705_CC_PIN_CC1 || cc_pin == MAX77705_CC_PIN_CC2)) {
++		/*
++		 * MAX77705 firmware (hw=0x1a fw=0x1a.0) reports CC_PINSTAT=CC1/CC2
++		 * with CC_STAT=0 when a UFP (Rd) is attached. Debounce briefly
++		 * when VBUS is off so a newly attached PC/charger has time to
++		 * assert VBUSDET/CC_STAT=SINK before we enable OTG 5V boost.
++		 */
++		if (!usbc->vbus_enabled && !(bc_stat & MAX77705_BC_VBUSDET)) {
++			msleep(150);
++			if (regmap_read(usbc->regmap, MAX77705_USBC_REG_CC_STATUS0, &cc_stat0) ||
++			    regmap_read(usbc->regmap, MAX77705_USBC_REG_BC_STATUS, &bc_stat))
++				return;
++			cc_pin = FIELD_GET(MAX77705_CC_PINSTAT_MASK, cc_stat0);
++			cci = FIELD_GET(MAX77705_CC_ISTAT_MASK, cc_stat0);
++			cc_stat = FIELD_GET(MAX77705_CC_STAT_MASK, cc_stat0);
++		}
++		if (cc_stat == MAX77705_CC_STAT_NONE &&
++		    (cc_pin == MAX77705_CC_PIN_CC1 || cc_pin == MAX77705_CC_PIN_CC2)) {
++			if (usbc->vbus_enabled || !(bc_stat & MAX77705_BC_VBUSDET))
++				cc_stat = MAX77705_CC_STAT_SOURCE;
++			else
++				cc_stat = MAX77705_CC_STAT_SINK;
++		}
++	}
++
++	switch (cc_stat) {
++	case MAX77705_CC_STAT_SOURCE:
++		usbc->attached = true;
++		max77705_usbc_set_muic_usb(usbc);
++		max77705_usbc_set_vbus(usbc, true);
++
++		typec_set_pwr_role(usbc->port, TYPEC_SOURCE);
++		typec_set_vconn_role(usbc->port,
++				     (cc_stat0 & MAX77705_CC_VCNSTAT) ?
++				     TYPEC_SOURCE : TYPEC_SINK);
++		typec_set_pwr_opmode(usbc->port,
++				     usbc->pd_active ? TYPEC_PWR_MODE_PD :
++						       TYPEC_PWR_MODE_USB);
++
++		if (usbc->pd_active && !(pd_stat1 & MAX77705_PD_DATAROLE_DFP)) {
++			typec_set_data_role(usbc->port, TYPEC_DEVICE);
++			role = USB_ROLE_DEVICE;
++		} else {
++			typec_set_data_role(usbc->port, TYPEC_HOST);
++			role = USB_ROLE_HOST;
++		}
++		max77705_usbc_update_partner(usbc, true, TYPEC_ACCESSORY_NONE);
++		max77705_usbc_set_role(usbc, role);
++
++		if (usbc->last_cc_stat != cc_stat)
++			dev_info(usbc->dev, "attached as SOURCE/HOST (CC%u)\n",
++				 cc_pin);
++		break;
++
++	case MAX77705_CC_STAT_SINK:
++		usbc->attached = true;
++		max77705_usbc_set_vbus(usbc, false);
++		if (!from_probe)
++			max77705_usbc_set_muic_usb(usbc);
++
++		typec_set_pwr_role(usbc->port, TYPEC_SINK);
++		typec_set_vconn_role(usbc->port,
++				     (cc_stat0 & MAX77705_CC_VCNSTAT) ?
++				     TYPEC_SOURCE : TYPEC_SINK);
++		typec_set_pwr_opmode(usbc->port,
++				     usbc->pd_active ? TYPEC_PWR_MODE_PD :
++						       max77705_cci_to_opmode(cci));
++
++		if (usbc->pd_active && (pd_stat1 & MAX77705_PD_DATAROLE_DFP)) {
++			typec_set_data_role(usbc->port, TYPEC_HOST);
++			role = USB_ROLE_HOST;
++		} else {
++			typec_set_data_role(usbc->port, TYPEC_DEVICE);
++			role = USB_ROLE_DEVICE;
++		}
++		max77705_usbc_update_partner(usbc, true, TYPEC_ACCESSORY_NONE);
++		max77705_usbc_set_role(usbc, role);
++
++		if (usbc->last_cc_stat != cc_stat)
++			dev_info(usbc->dev, "attached as SINK/DEVICE (CC%u, bc=0x%02x)\n",
++				 cc_pin, bc_stat);
++		break;
++
++	case MAX77705_CC_STAT_AUDIO:
++		usbc->attached = true;
++		max77705_usbc_set_vbus(usbc, false);
++		max77705_usbc_update_partner(usbc, true, TYPEC_ACCESSORY_AUDIO);
++		max77705_usbc_set_role(usbc, USB_ROLE_NONE);
++		break;
++
++	case MAX77705_CC_STAT_DEBUG:
++		usbc->attached = true;
++		max77705_usbc_set_vbus(usbc, false);
++		max77705_usbc_update_partner(usbc, true, TYPEC_ACCESSORY_DEBUG);
++		max77705_usbc_set_role(usbc, USB_ROLE_DEVICE);
++		break;
++
++	default: /* CC_STAT_NONE */
++		max77705_usbc_set_vbus(usbc, false);
++		if (usbc->dp_active) {
++			typec_set_mode(usbc->port, TYPEC_STATE_SAFE);
++			usbc->dp_active = false;
++		}
++		usbc->pd_active = false;
++		usbc->attached = false;
++		max77705_usbc_update_partner(usbc, false, TYPEC_ACCESSORY_NONE);
++		typec_set_pwr_role(usbc->port, TYPEC_SINK);
++		typec_set_data_role(usbc->port, TYPEC_DEVICE);
++		typec_set_pwr_opmode(usbc->port, TYPEC_PWR_MODE_USB);
++		if (usbc->current_orient != TYPEC_ORIENTATION_NONE) {
++			typec_set_orientation(usbc->port, TYPEC_ORIENTATION_NONE);
++			usbc->current_orient = TYPEC_ORIENTATION_NONE;
++		}
++		/*
++		 * On probe with an A-to-C legacy cable, VBUS may be present
++		 * without CC determination; keep peripheral role if VBUS is up.
++		 */
++		if (from_probe && (bc_stat & MAX77705_BC_VBUSDET))
++			max77705_usbc_set_role(usbc, USB_ROLE_DEVICE);
++		else
++			max77705_usbc_set_role(usbc, USB_ROLE_NONE);
++
++		if (usbc->last_cc_stat != cc_stat && !from_probe)
++			dev_info(usbc->dev, "detached\n");
++		break;
++	}
++
++	usbc->last_cc_stat = cc_stat;
++}
++
++static void max77705_usbc_handle_pd(struct max77705_usbc *usbc, u8 pd_msg)
++{
++	switch (pd_msg) {
++	case MAX77705_PDMSG_SNK_PSRDY:
++	case MAX77705_PDMSG_SRC_PSRDY:
++		usbc->pd_active = true;
++		typec_set_pwr_opmode(usbc->port, TYPEC_PWR_MODE_PD);
++		if (usbc->partner)
++			typec_partner_set_pd_revision(usbc->partner, 0x0300);
++		dev_info(usbc->dev, "PD contract ready (msg=0x%02x)\n", pd_msg);
++		break;
++
++	case MAX77705_PDMSG_GET_VBUS_ON:
++	case MAX77705_PDMSG_PRSWAP_SWAPTOSRC:
++		guard(mutex)(&usbc->lock);
++		max77705_usbc_set_vbus(usbc, true);
++		break;
++
++	case MAX77705_PDMSG_GET_VBUS_OFF:
++	case MAX77705_PDMSG_PRSWAP_SWAPTOSNK:
++		guard(mutex)(&usbc->lock);
++		max77705_usbc_set_vbus(usbc, false);
++		break;
++
++	case MAX77705_PDMSG_DP_ENTER_MODE:
++	case MAX77705_PDMSG_DP_CONFIGURE:
++	case MAX77705_PDMSG_DP_ATTENTION:
++		usbc->dp_active = true;
++		dev_info(usbc->dev, "DisplayPort Alt Mode event 0x%02x\n", pd_msg);
++		break;
++
++	case MAX77705_PDMSG_DP_EXIT_MODE:
++		usbc->dp_active = false;
++		typec_set_mode(usbc->port, TYPEC_STATE_USB);
++		dev_info(usbc->dev, "DisplayPort Alt Mode exited\n");
++		break;
++
++	default:
++		dev_dbg(usbc->dev, "PD msg 0x%02x\n", pd_msg);
++		break;
++	}
++}
++
++static void max77705_usbc_state_work(struct work_struct *work)
++{
++	struct max77705_usbc *usbc = container_of(work, struct max77705_usbc, state_work);
++	int pd_msg = atomic_xchg(&usbc->pending_pd_msg, 0);
++
++	if (pd_msg)
++		max77705_usbc_handle_pd(usbc, pd_msg);
++
++	max77705_usbc_sync_state(usbc, false);
++}
++
++static irqreturn_t max77705_usbc_irq(int irq, void *data)
++{
++	struct max77705_usbc *usbc = data;
++	unsigned int uic_int = 0, cc_int = 0, pd_int = 0, vdm_int = 0;
++
++	regmap_read(usbc->regmap, MAX77705_USBC_REG_UIC_INT, &uic_int);
++	regmap_read(usbc->regmap, MAX77705_USBC_REG_CC_INT, &cc_int);
++	regmap_read(usbc->regmap, MAX77705_USBC_REG_PD_INT, &pd_int);
++	regmap_read(usbc->regmap, MAX77705_USBC_REG_VDM_INT, &vdm_int);
++
++	if (!(uic_int | cc_int | pd_int | vdm_int))
++		return IRQ_HANDLED;
++
++	dev_info(usbc->dev, "irq uic=0x%02x cc=0x%02x pd=0x%02x vdm=0x%02x\n",
++		 uic_int, cc_int, pd_int, vdm_int);
++
++	if (uic_int & MAX77705_UIC_INT_APCMDRES)
++		complete(&usbc->op_done);
++
++	if (pd_int & MAX77705_PD_INT_PDMSG) {
++		unsigned int pd_msg = 0;
++
++		if (!regmap_read(usbc->regmap, MAX77705_USBC_REG_PD_STATUS0, &pd_msg) &&
++		    pd_msg)
++			atomic_set(&usbc->pending_pd_msg, pd_msg);
++	}
++
++	if (cc_int || (pd_int & (MAX77705_PD_INT_PDMSG | MAX77705_PD_INT_DATAROLE)) ||
++	    (uic_int & (MAX77705_UIC_INT_VBUSDET | MAX77705_UIC_INT_CHGTYP)))
++		schedule_work(&usbc->state_work);
++
++	return IRQ_HANDLED;
++}
++
++static int max77705_usbc_dr_set(struct typec_port *port, enum typec_data_role role)
++{
++	struct max77705_usbc *usbc = typec_get_drvdata(port);
++	u8 req = MAX77705_SWAP_DR_REQ;
++
++	if (!usbc->pd_active)
++		return -EOPNOTSUPP;
++
++	return max77705_usbc_opcode_cmd(usbc, MAX77705_OPCODE_SWAP_REQUEST,
++					&req, 1, NULL, 0);
++}
++
++static int max77705_usbc_pr_set(struct typec_port *port, enum typec_role role)
++{
++	struct max77705_usbc *usbc = typec_get_drvdata(port);
++	u8 req = MAX77705_SWAP_PR_REQ;
++
++	if (!usbc->pd_active)
++		return -EOPNOTSUPP;
++
++	return max77705_usbc_opcode_cmd(usbc, MAX77705_OPCODE_SWAP_REQUEST,
++					&req, 1, NULL, 0);
++}
++
++static int max77705_usbc_try_role(struct typec_port *port, int role)
++{
++	struct max77705_usbc *usbc = typec_get_drvdata(port);
++	u8 ccctrl1 = MAX77705_CCCTRL1_CCDETEN;
++
++	if (role == TYPEC_SOURCE)
++		ccctrl1 |= MAX77705_CCCTRL1_CCSNKSRC;
++	else if (role == TYPEC_SINK)
++		ccctrl1 |= MAX77705_CCCTRL1_CCSRCSNK;
++	else
++		ccctrl1 |= MAX77705_CCCTRL1_CCSRCSNK | MAX77705_CCCTRL1_CCSNKSRC;
++
++	return max77705_usbc_opcode_cmd(usbc, MAX77705_OPCODE_CCCTRL1_W,
++					&ccctrl1, 1, NULL, 0);
++}
++
++static const struct typec_operations max77705_usbc_ops = {
++	.dr_set = max77705_usbc_dr_set,
++	.pr_set = max77705_usbc_pr_set,
++	.try_role = max77705_usbc_try_role,
++};
++
++static int max77705_usbc_probe(struct i2c_client *i2c)
++{
++	struct device *dev = &i2c->dev;
++	struct max77705_usbc *usbc;
++	struct typec_capability cap = {};
++	struct fwnode_handle *connector;
++	unsigned int hw_rev = 0, fw_rev = 0, fw_minor = 0, dummy;
++	int ret;
++
++	usbc = devm_kzalloc(dev, sizeof(*usbc), GFP_KERNEL);
++	if (!usbc)
++		return -ENOMEM;
++
++	usbc->dev = dev;
++	usbc->current_role = USB_ROLE_NONE;
++	usbc->current_orient = TYPEC_ORIENTATION_NONE;
++	usbc->last_cc_stat = 0xff;
++	mutex_init(&usbc->lock);
++	mutex_init(&usbc->op_lock);
++	init_completion(&usbc->op_done);
++	INIT_WORK(&usbc->state_work, max77705_usbc_state_work);
++	i2c_set_clientdata(i2c, usbc);
++
++	usbc->regmap = devm_regmap_init_i2c(i2c, &max77705_usbc_regmap_config);
++	if (IS_ERR(usbc->regmap))
++		return PTR_ERR(usbc->regmap);
++
++	ret = regmap_read(usbc->regmap, MAX77705_USBC_REG_UIC_HW_REV, &hw_rev);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to read USBC HW rev\n");
++	regmap_read(usbc->regmap, MAX77705_USBC_REG_UIC_FW_REV, &fw_rev);
++	regmap_read(usbc->regmap, MAX77705_USBC_REG_UIC_FW_MINOR, &fw_minor);
++
++	usbc->vbus = devm_regulator_get_optional(dev, "vbus");
++	if (IS_ERR(usbc->vbus)) {
++		if (PTR_ERR(usbc->vbus) == -ENODEV)
++			usbc->vbus = NULL;
++		else
++			return dev_err_probe(dev, PTR_ERR(usbc->vbus),
++					     "failed to get vbus regulator\n");
++	}
++
++	connector = device_get_named_child_node(dev, "connector");
++	if (!connector)
++		return dev_err_probe(dev, -ENODEV, "missing connector child node\n");
++
++	usbc->role_sw = fwnode_usb_role_switch_get(connector);
++	if (IS_ERR(usbc->role_sw)) {
++		fwnode_handle_put(connector);
++		return dev_err_probe(dev, PTR_ERR(usbc->role_sw),
++				     "failed to get usb role switch\n");
++	}
++
++	cap.type = TYPEC_PORT_DRP;
++	cap.data = TYPEC_PORT_DRD;
++	cap.prefer_role = TYPEC_SINK;
++	cap.revision = USB_TYPEC_REV_1_2;
++	cap.pd_revision = 0x0300;
++	cap.orientation_aware = true;
++	cap.fwnode = connector;
++	cap.driver_data = usbc;
++	cap.ops = &max77705_usbc_ops;
++
++	usbc->port = typec_register_port(dev, &cap);
++	fwnode_handle_put(connector);
++	if (IS_ERR(usbc->port)) {
++		usb_role_switch_put(usbc->role_sw);
++		return dev_err_probe(dev, PTR_ERR(usbc->port),
++				     "failed to register Type-C port\n");
++	}
++
++	/* Clear any stale pending interrupts before requesting IRQ */
++	regmap_read(usbc->regmap, MAX77705_USBC_REG_UIC_INT, &dummy);
++	regmap_read(usbc->regmap, MAX77705_USBC_REG_CC_INT, &dummy);
++	regmap_read(usbc->regmap, MAX77705_USBC_REG_PD_INT, &dummy);
++	regmap_read(usbc->regmap, MAX77705_USBC_REG_VDM_INT, &dummy);
++
++	ret = devm_request_threaded_irq(dev, i2c->irq, NULL, max77705_usbc_irq,
++					IRQF_ONESHOT, "max77705-usbc", usbc);
++	if (ret) {
++		typec_unregister_port(usbc->port);
++		usb_role_switch_put(usbc->role_sw);
++		return dev_err_probe(dev, ret, "failed to request USBC IRQ\n");
++	}
++
++	/* Unmask UIC, CC, PD, and VDM interrupts */
++	regmap_write(usbc->regmap, MAX77705_USBC_REG_UIC_INT_M, MAX77705_UIC_INT_M_INIT);
++	regmap_write(usbc->regmap, MAX77705_USBC_REG_CC_INT_M, MAX77705_CC_INT_M_INIT);
++	regmap_write(usbc->regmap, MAX77705_USBC_REG_PD_INT_M, MAX77705_PD_INT_M_INIT);
++	regmap_write(usbc->regmap, MAX77705_USBC_REG_VDM_INT_M, MAX77705_VDM_INT_M_INIT);
++
++	/* Sync initial attachment state (e.g. USB cable already plugged at boot) */
++	max77705_usbc_sync_state(usbc, true);
++
++	dev_info(dev, "MAX77705 USBC ready (hw=0x%02x fw=0x%02x.%u vbus=%s)\n",
++		 hw_rev, fw_rev, fw_minor & 0x7, usbc->vbus ? "yes" : "no");
++
++	return 0;
++}
++
++static void max77705_usbc_remove(struct i2c_client *i2c)
++{
++	struct max77705_usbc *usbc = i2c_get_clientdata(i2c);
++
++	cancel_work_sync(&usbc->state_work);
++	max77705_usbc_set_vbus(usbc, false);
++	max77705_usbc_update_partner(usbc, false, TYPEC_ACCESSORY_NONE);
++	typec_unregister_port(usbc->port);
++	usb_role_switch_put(usbc->role_sw);
++}
++
++static void max77705_usbc_shutdown(struct i2c_client *i2c)
++{
++	struct max77705_usbc *usbc = i2c_get_clientdata(i2c);
++
++	max77705_usbc_set_vbus(usbc, false);
++}
++
++static const struct of_device_id max77705_usbc_of_match[] = {
++	{ .compatible = "maxim,max77705-usbc" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, max77705_usbc_of_match);
++
++static struct i2c_driver max77705_usbc_driver = {
++	.driver = {
++		.name = "max77705-usbc",
++		.of_match_table = max77705_usbc_of_match,
++	},
++	.probe = max77705_usbc_probe,
++	.remove = max77705_usbc_remove,
++	.shutdown = max77705_usbc_shutdown,
++};
++module_i2c_driver(max77705_usbc_driver);
++
++MODULE_DESCRIPTION("Maxim MAX77705 USB Type-C/PD/MUIC controller driver");
++MODULE_LICENSE("GPL");

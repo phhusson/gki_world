@@ -1,0 +1,100 @@
+diff --git a/drivers/media/platform/exynos/fimc-is2/fimc-is-video-sensor.c b/drivers/media/platform/exynos/fimc-is2/fimc-is-video-sensor.c
+--- a/drivers/media/platform/exynos/fimc-is2/fimc-is-video-sensor.c
++++ b/drivers/media/platform/exynos/fimc-is2/fimc-is-video-sensor.c
+@@ -710,6 +710,19 @@ static int fimc_is_ssx_video_s_ctrl(struct file *file, void *priv,
+ 				ctrl->value, ret);
+ 			ret = -EINVAL;
+ 		}
+ 		break;
++	case V4L2_CID_FOCUS_ABSOLUTE: {
++		struct v4l2_control act_ctrl = {
++			.id = V4L2_CID_ACTUATOR_SET_POSITION,
++			.value = ctrl->value,
++		};
++
++		ret = fimc_is_sensor_s_ctrl(device, &act_ctrl);
++		if (ret) {
++			err("failed to set focus position : %d (%d)",
++				ctrl->value, ret);
++			ret = -EINVAL;
++		}
++		break;
++	}
+ #ifdef CONFIG_LEDS_IRIS_IRLED_SUPPORT
+ 	case V4L2_CID_IRLED_SET_WIDTH:
+diff --git a/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/actuator/fimc-is-actuator-ak737x.c b/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/actuator/fimc-is-actuator-ak737x.c
+--- a/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/actuator/fimc-is-actuator-ak737x.c
++++ b/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/actuator/fimc-is-actuator-ak737x.c
+@@ -498,13 +498,14 @@ static const struct v4l2_subdev_ops subdev_ops = {
+ };
+ 
+ static struct fimc_is_actuator_ops actuator_ops = {
++	.s_ctrl = sensor_ak737x_actuator_s_ctrl,
++	.g_ctrl = sensor_ak737x_actuator_g_ctrl,
+ #ifdef USE_AF_SLEEP_MODE
+ 	.set_active = sensor_ak737x_actuator_set_active,
+ #endif
+ };
+ 
+-int sensor_ak737x_actuator_probe(struct i2c_client *client,
+-		const struct i2c_device_id *id)
++int sensor_ak737x_actuator_probe(struct i2c_client *client)
+ {
+ 	int ret = 0;
+ 	struct fimc_is_core *core = NULL;
+@@ -618,11 +619,8 @@ p_err:
+ 	return ret;
+ }
+ 
+-static int sensor_ak737x_actuator_remove(struct i2c_client *client)
++static void sensor_ak737x_actuator_remove(struct i2c_client *client)
+ {
+-	int ret = 0;
+-
+-	return ret;
+ }
+ 
+ static const struct of_device_id exynos_fimc_is_ak737x_match[] = {
+diff --git a/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/fimc-is-interface-sensor.h b/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/fimc-is-interface-sensor.h
+--- a/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/fimc-is-interface-sensor.h
++++ b/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/fimc-is-interface-sensor.h
+@@ -522,6 +522,8 @@ struct fimc_is_actuator_ops {
+ 	actuator_func_type actuator_init;
+ 	actuator_func_type actuator_get_status;
+ 	actuator_func_type actuator_set_pos;
+ 	actuator_func_type actuator_cal_data;
++	int (*s_ctrl)(struct v4l2_subdev *subdev, struct v4l2_control *ctrl);
++	int (*g_ctrl)(struct v4l2_subdev *subdev, struct v4l2_control *ctrl);
+ #ifdef USE_AF_SLEEP_MODE
+ 	int (*set_active)(struct v4l2_subdev *subdev, int enable);
+diff --git a/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/modules/fimc-is-device-module-base.c b/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/modules/fimc-is-device-module-base.c
+--- a/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/modules/fimc-is-device-module-base.c
++++ b/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/modules/fimc-is-device-module-base.c
+@@ -613,7 +613,12 @@ static int sensor_module_g_ctrl(struct v4l2_subdev *subdev, struct v4l2_control
+ 		}
+ 		break;
+ 	case V4L2_CID_ACTUATOR_GET_STATUS:
+-		ret = 0;
++		if (sensor_peri->actuator && sensor_peri->actuator->actuator_ops &&
++		    sensor_peri->actuator->actuator_ops->g_ctrl)
++			ret = sensor_peri->actuator->actuator_ops->g_ctrl(
++					sensor_peri->subdev_actuator, ctrl);
++		else
++			ret = 0;
+ 		if (ret) {
+ 			err("[MOD:%s] v4l2_subdev_call(g_ctrl, id:%d) is fail(%d)",
+ 					module->sensor_name, ctrl->id, ret);
+@@ -740,7 +745,12 @@ static int sensor_module_s_ctrl(struct v4l2_subdev *subdev, struct v4l2_control
+ 			}
+ 		}
+ 
+-		ret = 0;
++		if (sensor_peri->actuator && sensor_peri->actuator->actuator_ops &&
++		    sensor_peri->actuator->actuator_ops->s_ctrl)
++			ret = sensor_peri->actuator->actuator_ops->s_ctrl(
++					sensor_peri->subdev_actuator, ctrl);
++		else
++			ret = 0;
+ 		if (ret < 0) {
+ 			err("[MOD:%d] v4l2_subdev_call(s_ctrl, id:%d) is fail(%d)",
+ 					module->sensor_id, ctrl->id, ret);
