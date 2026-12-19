@@ -1,11 +1,46 @@
-# Fetch-only blobs for this device.  Firmware is never committed.
+# Fetch-only / extracted blobs for K-Touch i9 (MT6739).  Firmware is never
+# committed to the repository.
 #
-# Each entry needs: purpose, device_path, dump or url, sha256.
+# Each entry lists: purpose, device_path (under /lib/firmware/), and either
+# extract_partition + extract_path (for read-only extraction from internal
+# Android storage via `gkiw-install firmware`) or a manual note.
 #
-# The mainline PowerVR driver needs powervr/rogue_22.49.21.16_v1.fw for the
-# GE8100 (BVNC 22.49.21.16).  As of this bring-up that exact image is not
-# published in the upstream Imagination powervr linux-firmware branch; place
-# it manually in /usr/lib/firmware/powervr/ or point POWERVR_FW at it before
-# building.
+# Note: the modem image lives on its own raw partition (md1img) and is read
+# directly from there; only files living inside sub-partitions (like Android's
+# `vendor` ext4 partition) need to be listed here.
+#
+# Note: the mainline PowerVR driver needs powervr/rogue_22.49.21.16_v1.fw for
+# the GE8100 (BVNC 22.49.21.16).  That exact image is not inside stock
+# `vendor` (which ships rgx.fw.signed); place it manually in
+# /usr/lib/firmware/powervr/ or point POWERVR_FW at it before building.
+#
+# Note: mt6739-wifi.c and mt6739-consys.c currently open these CONSYS/WiFi/BT/FM
+# blobs from /ro_vendor/firmware/... directly; migrating them to standard
+# request_firmware() will make them pick these up from /lib/firmware/
+# automatically.
 
-firmware: []
+firmware:
+  - purpose: MT6739 CONSYS Wi-Fi RAM firmware
+    device_path: WIFI_RAM_CODE_6755
+    extract_partition: vendor
+    extract_path: firmware/WIFI_RAM_CODE_6755
+
+  - purpose: MT6739 CONSYS ROMv2 patch 1.1 (BT/WMT)
+    device_path: ROMv2_lm_patch_1_1_hdr.bin
+    extract_partition: vendor
+    extract_path: firmware/ROMv2_lm_patch_1_1_hdr.bin
+
+  - purpose: MT6739 CONSYS ROMv2 patch 1.0 (BT/WMT)
+    device_path: ROMv2_lm_patch_1_0_hdr.bin
+    extract_partition: vendor
+    extract_path: firmware/ROMv2_lm_patch_1_0_hdr.bin
+
+  - purpose: MT6739 CONSYS FM radio patch (MT6627 v1)
+    device_path: mt6627_fm_v1_patch.bin
+    extract_partition: vendor
+    extract_path: firmware/mt6627_fm_v1_patch.bin
+
+  - purpose: MT6739 CONSYS FM radio coefficients (MT6627 v1)
+    device_path: mt6627_fm_v1_coeff.bin
+    extract_partition: vendor
+    extract_path: firmware/mt6627_fm_v1_coeff.bin
