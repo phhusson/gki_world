@@ -1120,6 +1120,11 @@ static void apcs_wdt_disarm(void)
 	void *base;
 	int fd;
 
+	/* If Linux bound a watchdog driver to 0xb017000, leave it alone so
+	 * we don't disarm the very /dev/watchdog we are feeding. */
+	if (!access("/sys/bus/platform/devices/b017000.watchdog/driver", F_OK))
+		return;
+
 	/* The APCS block only exists on QCOM; poking 0xb017000 via
 	 * /dev/mem on other SoCs (e.g. exynos9820) raises an SError
 	 * and panics PID 1 during early init. */
