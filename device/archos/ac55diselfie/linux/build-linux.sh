@@ -213,6 +213,9 @@ for f in /tmp/modem/image/wcnss.* /tmp/modem/image/adsp.*; do
 	[ -e "$f" ] && ln -sf "$f" /lib/firmware/
 done
 ln -sf /tmp/persist/WCNSS_qcom_wlan_nv.bin /lib/firmware/wlan/prima/WCNSS_qcom_wlan_nv.bin
+if [ -e /tmp/persist/sensors/sns.reg ]; then
+	ln -sf /tmp/persist/sensors/sns.reg /lib/firmware/sns.reg
+fi
 for fw in a530_pfp.fw a530_pm4.fw; do
 	if [ -e "/tmp/system/etc/firmware/$fw" ]; then
 		ln -sf "/tmp/system/etc/firmware/$fw" "/lib/firmware/$fw"

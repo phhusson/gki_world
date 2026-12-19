@@ -1,0 +1,1185 @@
+diff --git a/drivers/iio/common/Kconfig b/drivers/iio/common/Kconfig
+index 1ccb5ccf3..dcdef4df9 100644
+--- a/drivers/iio/common/Kconfig
++++ b/drivers/iio/common/Kconfig
+@@ -7,6 +7,7 @@ source "drivers/iio/common/cros_ec_sensors/Kconfig"
+ source "drivers/iio/common/hid-sensors/Kconfig"
+ source "drivers/iio/common/inv_sensors/Kconfig"
+ source "drivers/iio/common/ms_sensors/Kconfig"
++source "drivers/iio/common/qcom_smgr/Kconfig"
+ source "drivers/iio/common/scmi_sensors/Kconfig"
+ source "drivers/iio/common/ssp_sensors/Kconfig"
+ source "drivers/iio/common/st_sensors/Kconfig"
+diff --git a/drivers/iio/common/Makefile b/drivers/iio/common/Makefile
+index d3e952239..947bc9214 100644
+--- a/drivers/iio/common/Makefile
++++ b/drivers/iio/common/Makefile
+@@ -12,6 +12,7 @@ obj-y += cros_ec_sensors/
+ obj-y += hid-sensors/
+ obj-y += inv_sensors/
+ obj-y += ms_sensors/
++obj-y += qcom_smgr/
+ obj-y += scmi_sensors/
+ obj-y += ssp_sensors/
+ obj-y += st_sensors/
+diff --git a/drivers/iio/common/qcom_smgr/Kconfig b/drivers/iio/common/qcom_smgr/Kconfig
+new file mode 100644
+index 000000000..b432daf40
+--- /dev/null
++++ b/drivers/iio/common/qcom_smgr/Kconfig
+@@ -0,0 +1,26 @@
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# Qualcomm Sensor Registry (SNS_REG2) and Sensor Manager (SNS_SMGR) drivers
++#
++
++menu "Qualcomm Sensor Core (SSC) drivers"
++
++config QCOM_SNS_REG
++	tristate "Qualcomm Sensor Registry (SNS_REG2) QRTR server"
++	depends on QRTR
++	select FW_LOADER
++	help
++	  Serves the Qualcomm sensor registry file (sns.reg) over QRTR
++	  (QMI service ID 271, SNS_REG2) to the ADSP/SLPI Sensor Island
++	  so it can initialize physical sensors and bring up SNS_SMGR.
++
++config QCOM_SMGR
++	tristate "Qualcomm Sensor Manager (SNS_SMGR) IIO driver"
++	depends on QRTR && IIO
++	help
++	  Connects to the Qualcomm Sensor Manager (QMI service ID 256,
++	  SNS_SMGR) over QRTR and exposes discovered accelerometer,
++	  gyroscope, magnetometer, proximity, ambient light, and
++	  temperature sensors as standard Linux IIO devices.
++
++endmenu
+diff --git a/drivers/iio/common/qcom_smgr/Makefile b/drivers/iio/common/qcom_smgr/Makefile
+new file mode 100644
+index 000000000..875a11a7a
+--- /dev/null
++++ b/drivers/iio/common/qcom_smgr/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_QCOM_SNS_REG) += qcom_sns_reg.o
++obj-$(CONFIG_QCOM_SMGR) += qcom_smgr.o
+diff --git a/drivers/iio/common/qcom_smgr/qcom_smgr.c b/drivers/iio/common/qcom_smgr/qcom_smgr.c
+new file mode 100644
+index 000000000..ab868cf46
+--- /dev/null
++++ b/drivers/iio/common/qcom_smgr/qcom_smgr.c
+@@ -0,0 +1,688 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm Sensor Manager (SNS_SMGR) IIO driver.
++ *
++ * Discovers SNS_SMGR (QMI service 256) over QRTR, enumerates available
++ * physical sensors via ALL_SENSOR_INFO (0x0005), and registers standard
++ * Linux IIO devices for accelerometer, gyroscope, magnetometer, proximity,
++ * ambient light, and temperature readings fetched on demand via
++ * BUFFERING_REQ (0x0021) / BUFFERING_IND (0x0022).
++ */
++
++#include <linux/completion.h>
++#include <linux/iio/iio.h>
++#include <linux/jiffies.h>
++#include <linux/kernel.h>
++#include <linux/kthread.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/net.h>
++#include <linux/platform_device.h>
++#include <linux/qrtr.h>
++#include <linux/slab.h>
++#include <linux/socket.h>
++#include <linux/unaligned.h>
++#include <net/sock.h>
++
++#define SNS_SMGR_SVC_ID		256
++#define SNS_SMGR_MSG_ALL_INFO	0x0005
++#define SNS_SMGR_MSG_BUF_REQ	0x0021
++#define SNS_SMGR_MSG_BUF_IND	0x0022
++
++#define SNS_SMGR_MAX_DEVS	8
++#define SNS_SMGR_CACHE_MS	100
++
++struct qcom_smgr;
++
++struct qcom_smgr_dev {
++	struct qcom_smgr *smgr;
++	struct iio_dev *indio_dev;
++	u8 sensor_id;
++	u8 data_type;
++	u8 report_id;
++	int val[3];
++	unsigned long last_jiffies;
++	bool registered;
++};
++
++struct qcom_smgr {
++	struct platform_device *pdev;
++	struct socket *sock;
++	struct sockaddr_qrtr local;
++	struct sockaddr_qrtr smgr_addr;
++	struct task_struct *thread;
++	struct mutex io_lock;
++	struct completion resp_done;
++	struct completion ind_done;
++
++	bool online;
++	bool pending_resp;
++	u16 txn;
++	u16 expect_resp_mid;
++	u8 expect_ind_rid;
++	int ind_skip;
++	int ind_val[3];
++	bool ind_ok;
++
++	u8 resp_buf[1024];
++	int resp_len;
++
++	struct qcom_smgr_dev *devs[SNS_SMGR_MAX_DEVS];
++	int num_devs;
++};
++
++static struct qcom_smgr *g_smgr;
++
++static const struct iio_chan_spec qcom_smgr_accel_chans[] = {
++	{
++		.type = IIO_ACCEL,
++		.modified = 1,
++		.channel2 = IIO_MOD_X,
++		.scan_index = 0,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
++	},
++	{
++		.type = IIO_ACCEL,
++		.modified = 1,
++		.channel2 = IIO_MOD_Y,
++		.scan_index = 1,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
++	},
++	{
++		.type = IIO_ACCEL,
++		.modified = 1,
++		.channel2 = IIO_MOD_Z,
++		.scan_index = 2,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
++	},
++};
++
++static const struct iio_chan_spec qcom_smgr_gyro_chans[] = {
++	{
++		.type = IIO_ANGL_VEL,
++		.modified = 1,
++		.channel2 = IIO_MOD_X,
++		.scan_index = 0,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
++	},
++	{
++		.type = IIO_ANGL_VEL,
++		.modified = 1,
++		.channel2 = IIO_MOD_Y,
++		.scan_index = 1,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
++	},
++	{
++		.type = IIO_ANGL_VEL,
++		.modified = 1,
++		.channel2 = IIO_MOD_Z,
++		.scan_index = 2,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
++	},
++};
++
++static const struct iio_chan_spec qcom_smgr_mag_chans[] = {
++	{
++		.type = IIO_MAGN,
++		.modified = 1,
++		.channel2 = IIO_MOD_X,
++		.scan_index = 0,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
++	},
++	{
++		.type = IIO_MAGN,
++		.modified = 1,
++		.channel2 = IIO_MOD_Y,
++		.scan_index = 1,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
++	},
++	{
++		.type = IIO_MAGN,
++		.modified = 1,
++		.channel2 = IIO_MOD_Z,
++		.scan_index = 2,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
++	},
++};
++
++static const struct iio_chan_spec qcom_smgr_prox_chans[] = {
++	{
++		.type = IIO_PROXIMITY,
++		.scan_index = 0,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++	},
++};
++
++static const struct iio_chan_spec qcom_smgr_light_chans[] = {
++	{
++		.type = IIO_LIGHT,
++		.scan_index = 0,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
++	},
++};
++
++static const struct iio_chan_spec qcom_smgr_temp_chans[] = {
++	{
++		.type = IIO_TEMP,
++		.scan_index = 0,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
++	},
++};
++
++static int smgr_send(struct qcom_smgr *smgr, const struct sockaddr_qrtr *dst,
++		     const void *buf, size_t len)
++{
++	struct kvec iv = { .iov_base = (void *)buf, .iov_len = len };
++	struct msghdr msg = {
++		.msg_name = (void *)dst,
++		.msg_namelen = sizeof(*dst),
++	};
++
++	return kernel_sendmsg(smgr->sock, &msg, &iv, 1, len);
++}
++
++static int smgr_send_qmi(struct qcom_smgr *smgr, u16 mid,
++			 const u8 *payload, u16 plen)
++{
++	u8 pkt[128];
++
++	if (7 + plen > sizeof(pkt))
++		return -EINVAL;
++	pkt[0] = 0x00; /* QMI REQUEST */
++	put_unaligned_le16(++smgr->txn, pkt + 1);
++	put_unaligned_le16(mid, pkt + 3);
++	put_unaligned_le16(plen, pkt + 5);
++	if (plen)
++		memcpy(pkt + 7, payload, plen);
++
++	return smgr_send(smgr, &smgr->smgr_addr, pkt, 7 + plen);
++}
++
++static int smgr_send_buf_cancel(struct qcom_smgr *smgr, u8 rid)
++{
++	u8 creq[32];
++	u16 cp = 0;
++
++	creq[cp++] = 0x01;
++	put_unaligned_le16(1, creq + cp);
++	cp += 2;
++	creq[cp++] = rid;
++
++	creq[cp++] = 0x02;
++	put_unaligned_le16(1, creq + cp);
++	cp += 2;
++	creq[cp++] = 2; /* Action = DELETE */
++
++	creq[cp++] = 0x03;
++	put_unaligned_le16(4, creq + cp);
++	cp += 2;
++	put_unaligned_le32(0, creq + cp);
++	cp += 4;
++
++	creq[cp++] = 0x04;
++	put_unaligned_le16(1, creq + cp);
++	cp += 2;
++	creq[cp++] = 0;
++
++	return smgr_send_qmi(smgr, SNS_SMGR_MSG_BUF_REQ, creq, cp);
++}
++
++static int smgr_sample_once(struct qcom_smgr_dev *sdev)
++{
++	struct qcom_smgr *smgr = sdev->smgr;
++	u8 rreq[64];
++	u16 rp = 0;
++	int ret;
++
++	if (!smgr->online)
++		return -ENODEV;
++
++	mutex_lock(&smgr->io_lock);
++
++	if (sdev->last_jiffies &&
++	    time_before(jiffies, sdev->last_jiffies + msecs_to_jiffies(SNS_SMGR_CACHE_MS))) {
++		mutex_unlock(&smgr->io_lock);
++		return 0;
++	}
++
++	rreq[rp++] = 0x01;
++	put_unaligned_le16(1, rreq + rp);
++	rp += 2;
++	rreq[rp++] = sdev->report_id;
++
++	rreq[rp++] = 0x02;
++	put_unaligned_le16(1, rreq + rp);
++	rp += 2;
++	rreq[rp++] = 1; /* Action = ADD */
++
++	rreq[rp++] = 0x03;
++	put_unaligned_le16(4, rreq + rp);
++	rp += 2;
++	put_unaligned_le32(10u << 16, rreq + rp); /* 10 Hz Q16 */
++	rp += 4;
++
++	rreq[rp++] = 0x04;
++	put_unaligned_le16(9, rreq + rp);
++	rp += 2;
++	rreq[rp++] = 1; /* count */
++	rreq[rp++] = sdev->sensor_id;
++	rreq[rp++] = sdev->data_type;
++	rreq[rp++] = 0; /* Decimation = SAMPLE */
++	rreq[rp++] = 0; /* Calibration = RAW */
++	put_unaligned_le16(10, rreq + rp); /* SamplingRate = 10 Hz */
++	rp += 2;
++	put_unaligned_le16(0, rreq + rp); /* SampleQuality */
++	rp += 2;
++
++	/* NotifySuspend: proc_type=0 (APPS), send_indications_during_suspend=1 */
++	rreq[rp++] = 0x10;
++	put_unaligned_le16(5, rreq + rp);
++	rp += 2;
++	put_unaligned_le32(0, rreq + rp);
++	rp += 4;
++	rreq[rp++] = 1;
++
++	reinit_completion(&smgr->ind_done);
++	smgr->expect_ind_rid = sdev->report_id;
++	smgr->ind_skip = (sdev->sensor_id == 20) ? 1 : 0;
++	smgr->ind_ok = false;
++
++	ret = smgr_send_qmi(smgr, SNS_SMGR_MSG_BUF_REQ, rreq, rp);
++	if (ret < 0)
++		goto out;
++
++	if (!wait_for_completion_timeout(&smgr->ind_done, msecs_to_jiffies(2000))) {
++		ret = -ETIMEDOUT;
++		goto cancel;
++	}
++
++	if (!smgr->ind_ok) {
++		ret = -EIO;
++		goto cancel;
++	}
++
++	memcpy(sdev->val, smgr->ind_val, sizeof(sdev->val));
++	sdev->last_jiffies = jiffies;
++	ret = 0;
++
++cancel:
++	smgr->expect_ind_rid = 0;
++	smgr_send_buf_cancel(smgr, sdev->report_id);
++out:
++	mutex_unlock(&smgr->io_lock);
++	return ret;
++}
++
++static int qcom_smgr_read_raw(struct iio_dev *indio_dev,
++			      struct iio_chan_spec const *chan,
++			      int *val, int *val2, long mask)
++{
++	struct qcom_smgr_dev *sdev = iio_priv(indio_dev);
++	int ret;
++
++	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++		ret = smgr_sample_once(sdev);
++		if (ret)
++			return ret;
++		*val = sdev->val[chan->scan_index];
++		return IIO_VAL_INT;
++	case IIO_CHAN_INFO_SCALE:
++		*val = 1;
++		*val2 = 65536;
++		return IIO_VAL_FRACTIONAL;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct iio_info qcom_smgr_iio_info = {
++	.read_raw = qcom_smgr_read_raw,
++};
++
++static void smgr_unregister_devs(struct qcom_smgr *smgr)
++{
++	int i;
++
++	for (i = 0; i < smgr->num_devs; i++) {
++		struct qcom_smgr_dev *sdev = smgr->devs[i];
++
++		if (!sdev)
++			continue;
++		if (sdev->registered) {
++			iio_device_unregister(sdev->indio_dev);
++			sdev->registered = false;
++		}
++		if (sdev->indio_dev)
++			iio_device_free(sdev->indio_dev);
++		smgr->devs[i] = NULL;
++	}
++	smgr->num_devs = 0;
++}
++
++static int smgr_register_one(struct qcom_smgr *smgr, const char *name,
++			     u8 sensor_id, u8 data_type,
++			     const struct iio_chan_spec *chans, int nchans)
++{
++	struct qcom_smgr_dev *sdev;
++	struct iio_dev *indio_dev;
++	int ret;
++
++	if (smgr->num_devs >= SNS_SMGR_MAX_DEVS)
++		return -ENOSPC;
++
++	indio_dev = iio_device_alloc(&smgr->pdev->dev, sizeof(*sdev));
++	if (!indio_dev)
++		return -ENOMEM;
++
++	sdev = iio_priv(indio_dev);
++	sdev->smgr = smgr;
++	sdev->indio_dev = indio_dev;
++	sdev->sensor_id = sensor_id;
++	sdev->data_type = data_type;
++	sdev->report_id = 20 + smgr->num_devs;
++
++	indio_dev->name = name;
++	indio_dev->modes = INDIO_DIRECT_MODE;
++	indio_dev->channels = chans;
++	indio_dev->num_channels = nchans;
++	indio_dev->info = &qcom_smgr_iio_info;
++
++	ret = iio_device_register(indio_dev);
++	if (ret) {
++		iio_device_free(indio_dev);
++		return ret;
++	}
++
++	sdev->registered = true;
++	smgr->devs[smgr->num_devs++] = sdev;
++
++	dev_info(&smgr->pdev->dev, "registered IIO device '%s' (sid=%u dt=%u)\n",
++		 name, sensor_id, data_type);
++	return 0;
++}
++
++static void smgr_handle_ind(struct qcom_smgr *smgr, const u8 *buf, int len)
++{
++	u16 p = 7, mlen, end;
++	u8 rid = 0;
++
++	if (len < 7)
++		return;
++	mlen = get_unaligned_le16(buf + 5);
++	end = min_t(int, 7 + mlen, len);
++
++	while (p + 3 <= end) {
++		u8 t = buf[p];
++		u16 l = get_unaligned_le16(buf + p + 1);
++
++		p += 3;
++		if (p + l > end)
++			break;
++		if (t == 0x01 && l == 1) {
++			rid = buf[p];
++		} else if (t == 0x03 && l >= 1 + 12 &&
++			   smgr->expect_ind_rid && rid == smgr->expect_ind_rid) {
++			if (smgr->ind_skip > 0) {
++				smgr->ind_skip--;
++				return;
++			}
++			smgr->ind_val[0] = (s32)get_unaligned_le32(buf + p + 1);
++			smgr->ind_val[1] = (s32)get_unaligned_le32(buf + p + 5);
++			smgr->ind_val[2] = (s32)get_unaligned_le32(buf + p + 9);
++			smgr->ind_ok = true;
++			complete(&smgr->ind_done);
++			return;
++		}
++		p += l;
++	}
++}
++
++static int smgr_thread(void *data)
++{
++	struct qcom_smgr *smgr = data;
++	u8 *buf;
++	int ret;
++
++	buf = kmalloc(1024, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	ret = sock_create_kern(&init_net, AF_QIPCRTR, SOCK_DGRAM,
++			       PF_QIPCRTR, &smgr->sock);
++	if (ret < 0) {
++		dev_err(&smgr->pdev->dev, "QRTR socket failed: %d\n", ret);
++		kfree(buf);
++		return ret;
++	}
++
++	smgr->sock->sk->sk_rcvtimeo = HZ;
++	kernel_getsockname(smgr->sock, (struct sockaddr *)&smgr->local);
++
++	/* Watch for SNS_SMGR (256) coming online or going away. */
++	{
++		struct qrtr_ctrl_pkt lkp = {
++			.cmd = cpu_to_le32(QRTR_TYPE_NEW_LOOKUP),
++		};
++		struct sockaddr_qrtr ctrl = {
++			.sq_family = AF_QIPCRTR,
++			.sq_node = smgr->local.sq_node,
++			.sq_port = QRTR_PORT_CTRL,
++		};
++
++		lkp.server.service = cpu_to_le32(SNS_SMGR_SVC_ID);
++		smgr_send(smgr, &ctrl, &lkp, sizeof(lkp));
++	}
++
++	while (!kthread_should_stop()) {
++		struct sockaddr_qrtr src = {};
++		struct kvec iv = { .iov_base = buf, .iov_len = 1024 };
++		struct msghdr msg = {
++			.msg_name = &src,
++			.msg_namelen = sizeof(src),
++		};
++		bool need_probe = false;
++
++		ret = kernel_recvmsg(smgr->sock, &msg, &iv, 1, 1024, 0);
++		if (ret == -EAGAIN || ret == -EWOULDBLOCK || ret == -ERESTARTSYS)
++			continue;
++		if (ret < 0)
++			break;
++
++		if (src.sq_port == QRTR_PORT_CTRL &&
++		    ret >= (int)sizeof(struct qrtr_ctrl_pkt)) {
++			struct qrtr_ctrl_pkt *c = (struct qrtr_ctrl_pkt *)buf;
++			u32 cmd = le32_to_cpu(c->cmd);
++			u32 svc = le32_to_cpu(c->server.service);
++			u32 node = le32_to_cpu(c->server.node);
++			u32 port = le32_to_cpu(c->server.port);
++
++			if (svc != SNS_SMGR_SVC_ID)
++				continue;
++
++			if (cmd == QRTR_TYPE_NEW_SERVER && !smgr->online) {
++				smgr->smgr_addr.sq_family = AF_QIPCRTR;
++				smgr->smgr_addr.sq_node = node;
++				smgr->smgr_addr.sq_port = port;
++				smgr->online = true;
++				need_probe = true;
++				dev_info(&smgr->pdev->dev,
++					 "SNS_SMGR online at node=%u port=%u\n",
++					 node, port);
++			} else if (cmd == QRTR_TYPE_DEL_SERVER && smgr->online) {
++				smgr->online = false;
++				smgr_unregister_devs(smgr);
++				dev_info(&smgr->pdev->dev, "SNS_SMGR offline\n");
++			}
++			if (need_probe) {
++				/*
++				 * Run probe inside this loop only after releasing
++				 * nothing; ALL_SENSOR_INFO needs us receiving!
++				 */
++				struct kvec req_iv;
++				struct msghdr req_msg;
++				u8 req[7];
++
++				req[0] = 0x00;
++				put_unaligned_le16(++smgr->txn, req + 1);
++				put_unaligned_le16(SNS_SMGR_MSG_ALL_INFO, req + 3);
++				put_unaligned_le16(0, req + 5);
++				req_iv.iov_base = req;
++				req_iv.iov_len = sizeof(req);
++				req_msg.msg_name = &smgr->smgr_addr;
++				req_msg.msg_namelen = sizeof(smgr->smgr_addr);
++				req_msg.msg_control = NULL;
++				req_msg.msg_controllen = 0;
++				req_msg.msg_flags = 0;
++				smgr->pending_resp = true;
++				smgr->expect_resp_mid = SNS_SMGR_MSG_ALL_INFO;
++				kernel_sendmsg(smgr->sock, &req_msg, &req_iv, 1, sizeof(req));
++			}
++			continue;
++		}
++
++		if (ret < 7)
++			continue;
++
++		if (buf[0] == 0x02 && smgr->pending_resp &&
++		    get_unaligned_le16(buf + 3) == smgr->expect_resp_mid) {
++			u16 mid = get_unaligned_le16(buf + 3);
++
++			smgr->resp_len = min_t(int, ret, sizeof(smgr->resp_buf));
++			memcpy(smgr->resp_buf, buf, smgr->resp_len);
++			smgr->pending_resp = false;
++			if (mid == SNS_SMGR_MSG_ALL_INFO && !smgr->num_devs) {
++				u16 pos = 7, mlen = get_unaligned_le16(buf + 5);
++				u16 end = min_t(int, 7 + mlen, smgr->resp_len);
++
++				while (pos + 3 <= end) {
++					u8 t = buf[pos];
++					u16 l = get_unaligned_le16(buf + pos + 1);
++
++					pos += 3;
++					if (pos + l > end)
++						break;
++					if (t == 0x03 && l >= 1) {
++						u8 cnt = buf[pos];
++						u16 p = pos + 1;
++						int i;
++
++						for (i = 0; i < cnt && p + 2 <= pos + l; i++) {
++							u8 sid = buf[p++];
++							u8 slen = buf[p++];
++
++							if (p + slen > pos + l)
++								break;
++							p += slen;
++							switch (sid) {
++							case 0:
++								smgr_register_one(smgr, "qcom-smgr-accel", 0, 0,
++										  qcom_smgr_accel_chans,
++										  ARRAY_SIZE(qcom_smgr_accel_chans));
++								smgr_register_one(smgr, "qcom-smgr-temp", 0, 1,
++										  qcom_smgr_temp_chans,
++										  ARRAY_SIZE(qcom_smgr_temp_chans));
++								break;
++							case 10:
++								smgr_register_one(smgr, "qcom-smgr-gyro", 10, 0,
++										  qcom_smgr_gyro_chans,
++										  ARRAY_SIZE(qcom_smgr_gyro_chans));
++								break;
++							case 20:
++								smgr_register_one(smgr, "qcom-smgr-mag", 20, 0,
++										  qcom_smgr_mag_chans,
++										  ARRAY_SIZE(qcom_smgr_mag_chans));
++								break;
++							case 40:
++								smgr_register_one(smgr, "qcom-smgr-prox", 40, 0,
++										  qcom_smgr_prox_chans,
++										  ARRAY_SIZE(qcom_smgr_prox_chans));
++								smgr_register_one(smgr, "qcom-smgr-light", 40, 1,
++										  qcom_smgr_light_chans,
++										  ARRAY_SIZE(qcom_smgr_light_chans));
++								break;
++							default:
++								break;
++							}
++						}
++					}
++					pos += l;
++				}
++			} else {
++				complete(&smgr->resp_done);
++			}
++		} else if (buf[0] == 0x04 &&
++			   get_unaligned_le16(buf + 3) == SNS_SMGR_MSG_BUF_IND) {
++			smgr_handle_ind(smgr, buf, ret);
++		}
++	}
++
++	smgr_unregister_devs(smgr);
++	sock_release(smgr->sock);
++	smgr->sock = NULL;
++	kfree(buf);
++	return 0;
++}
++
++static int __init qcom_smgr_init(void)
++{
++	struct qcom_smgr *smgr;
++
++	smgr = kzalloc(sizeof(*smgr), GFP_KERNEL);
++	if (!smgr)
++		return -ENOMEM;
++
++	mutex_init(&smgr->io_lock);
++	init_completion(&smgr->resp_done);
++	init_completion(&smgr->ind_done);
++
++	smgr->pdev = platform_device_register_simple("qcom-smgr", -1, NULL, 0);
++	if (IS_ERR(smgr->pdev)) {
++		int ret = PTR_ERR(smgr->pdev);
++
++		kfree(smgr);
++		return ret;
++	}
++
++	smgr->thread = kthread_run(smgr_thread, smgr, "qcom-smgr");
++	if (IS_ERR(smgr->thread)) {
++		int ret = PTR_ERR(smgr->thread);
++
++		platform_device_unregister(smgr->pdev);
++		kfree(smgr);
++		return ret;
++	}
++
++	g_smgr = smgr;
++	return 0;
++}
++
++static void __exit qcom_smgr_exit(void)
++{
++	struct qcom_smgr *smgr = g_smgr;
++
++	if (!smgr)
++		return;
++	if (smgr->thread)
++		kthread_stop(smgr->thread);
++	platform_device_unregister(smgr->pdev);
++	kfree(smgr);
++	g_smgr = NULL;
++}
++
++module_init(qcom_smgr_init);
++module_exit(qcom_smgr_exit);
++
++MODULE_DESCRIPTION("Qualcomm Sensor Manager (SNS_SMGR) IIO driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/iio/common/qcom_smgr/qcom_sns_reg.c b/drivers/iio/common/qcom_smgr/qcom_sns_reg.c
+new file mode 100644
+index 000000000..f4eb0a637
+--- /dev/null
++++ b/drivers/iio/common/qcom_smgr/qcom_sns_reg.c
+@@ -0,0 +1,303 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm Sensor Registry (SNS_REG2) QRTR server.
++ *
++ * Advertises QMI service 271 (SNS_REG2, instance 2) over QRTR and serves
++ * GROUP_READ (msg 0x0004) requests from the ADSP/SLPI Sensor Island using
++ * the sns.reg firmware blob (loaded lazily via request_firmware()).
++ */
++
++#include <linux/firmware.h>
++#include <linux/kernel.h>
++#include <linux/kthread.h>
++#include <linux/module.h>
++#include <linux/net.h>
++#include <linux/platform_device.h>
++#include <linux/qrtr.h>
++#include <linux/slab.h>
++#include <linux/socket.h>
++#include <linux/unaligned.h>
++#include <net/sock.h>
++
++#include "qcom_sns_reg_groups.h"
++
++#define SNS_REG2_SVC_ID		271
++#define SNS_REG2_INST_ID	2
++#define SNS_REG2_MSG_GROUP_READ	0x0004
++#define SNS_REG2_FW_NAME	"sns.reg"
++
++struct qcom_sns_reg {
++	struct platform_device *pdev;
++	struct socket *sock;
++	struct sockaddr_qrtr local;
++	struct task_struct *thread;
++	const struct firmware *fw;
++	bool fw_warned;
++};
++
++static struct qcom_sns_reg *g_sns_reg;
++
++static const struct sns_reg_grp *sns_reg_find_group(u16 gid)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(sns_reg_groups); i++) {
++		if (sns_reg_groups[i].group_id == gid)
++			return &sns_reg_groups[i];
++	}
++	return NULL;
++}
++
++static int sns_reg_send(struct qcom_sns_reg *reg,
++			const struct sockaddr_qrtr *dst,
++			const void *buf, size_t len)
++{
++	struct kvec iv = { .iov_base = (void *)buf, .iov_len = len };
++	struct msghdr msg = {
++		.msg_name = (void *)dst,
++		.msg_namelen = sizeof(*dst),
++	};
++
++	return kernel_sendmsg(reg->sock, &msg, &iv, 1, len);
++}
++
++static int sns_reg_advertise(struct qcom_sns_reg *reg)
++{
++	struct qrtr_ctrl_pkt pkt = {};
++	struct sockaddr_qrtr ctrl = {
++		.sq_family = AF_QIPCRTR,
++		.sq_node = reg->local.sq_node,
++		.sq_port = QRTR_PORT_CTRL,
++	};
++
++	pkt.cmd = cpu_to_le32(QRTR_TYPE_NEW_SERVER);
++	pkt.server.service = cpu_to_le32(SNS_REG2_SVC_ID);
++	pkt.server.instance = cpu_to_le32(SNS_REG2_INST_ID);
++	pkt.server.node = cpu_to_le32(reg->local.sq_node);
++	pkt.server.port = cpu_to_le32(reg->local.sq_port);
++
++	return sns_reg_send(reg, &ctrl, &pkt, sizeof(pkt));
++}
++
++static int sns_reg_ensure_fw(struct qcom_sns_reg *reg)
++{
++	int ret;
++
++	if (reg->fw)
++		return 0;
++
++	ret = request_firmware(&reg->fw, SNS_REG2_FW_NAME, &reg->pdev->dev);
++	if (ret) {
++		if (!reg->fw_warned) {
++			dev_warn(&reg->pdev->dev,
++				 "failed to load %s: %d (will retry)\n",
++				 SNS_REG2_FW_NAME, ret);
++			reg->fw_warned = true;
++		}
++		return ret;
++	}
++
++	dev_info(&reg->pdev->dev, "loaded %s (%zu bytes)\n",
++		 SNS_REG2_FW_NAME, reg->fw->size);
++	return 0;
++}
++
++static void sns_reg_handle_group_read(struct qcom_sns_reg *reg,
++				      const struct sockaddr_qrtr *src,
++				      u16 txn, const u8 *tlv, u16 mlen)
++{
++	const struct sns_reg_grp *g;
++	u16 gid = 0, pos = 0, rpos = 7;
++	bool got_gid = false;
++	u8 resp[320];
++
++	while (pos + 3 <= mlen) {
++		u8 t = tlv[pos];
++		u16 l = get_unaligned_le16(tlv + pos + 1);
++
++		pos += 3;
++		if (pos + l > mlen)
++			break;
++		if (t == 0x01 && l == 2) {
++			gid = get_unaligned_le16(tlv + pos);
++			got_gid = true;
++		}
++		pos += l;
++	}
++	if (!got_gid)
++		return;
++
++	g = sns_reg_find_group(gid);
++	if (!g || sns_reg_ensure_fw(reg) ||
++	    (size_t)(g->offset + g->size) > reg->fw->size) {
++		/* TLV 0x02: sns_common_resp_s_v01 { result=1, err=3 } */
++		resp[rpos++] = 0x02;
++		put_unaligned_le16(2, resp + rpos);
++		rpos += 2;
++		resp[rpos++] = 1;
++		resp[rpos++] = 0x03;
++	} else {
++		/* TLV 0x02: sns_common_resp_s_v01 { result=0, err=0 } */
++		resp[rpos++] = 0x02;
++		put_unaligned_le16(2, resp + rpos);
++		rpos += 2;
++		resp[rpos++] = 0;
++		resp[rpos++] = 0;
++
++		/* TLV 0x03: group_id (u16) */
++		resp[rpos++] = 0x03;
++		put_unaligned_le16(2, resp + rpos);
++		rpos += 2;
++		put_unaligned_le16(gid, resp + rpos);
++		rpos += 2;
++
++		/* TLV 0x04: data (u16 len + bytes) */
++		resp[rpos++] = 0x04;
++		put_unaligned_le16(2 + g->size, resp + rpos);
++		rpos += 2;
++		put_unaligned_le16(g->size, resp + rpos);
++		rpos += 2;
++		memcpy(resp + rpos, reg->fw->data + g->offset, g->size);
++		rpos += g->size;
++	}
++
++	resp[0] = 0x02; /* QMI RESPONSE */
++	put_unaligned_le16(txn, resp + 1);
++	put_unaligned_le16(SNS_REG2_MSG_GROUP_READ, resp + 3);
++	put_unaligned_le16(rpos - 7, resp + 5);
++
++	sns_reg_send(reg, src, resp, rpos);
++}
++
++static int sns_reg_thread(void *data)
++{
++	struct qcom_sns_reg *reg = data;
++	u8 *buf;
++	int ret;
++
++	buf = kmalloc(512, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	ret = sock_create_kern(&init_net, AF_QIPCRTR, SOCK_DGRAM,
++			       PF_QIPCRTR, &reg->sock);
++	if (ret < 0) {
++		dev_err(&reg->pdev->dev, "QRTR socket failed: %d\n", ret);
++		kfree(buf);
++		return ret;
++	}
++
++	reg->sock->sk->sk_rcvtimeo = HZ;
++
++	ret = kernel_getsockname(reg->sock, (struct sockaddr *)&reg->local);
++	if (ret < 0) {
++		dev_err(&reg->pdev->dev, "getsockname failed: %d\n", ret);
++		goto out;
++	}
++
++	/* Auto-bind by issuing an empty NEW_LOOKUP before advertising. */
++	{
++		struct qrtr_ctrl_pkt lkp = {
++			.cmd = cpu_to_le32(QRTR_TYPE_NEW_LOOKUP),
++		};
++		struct sockaddr_qrtr ctrl = {
++			.sq_family = AF_QIPCRTR,
++			.sq_node = reg->local.sq_node,
++			.sq_port = QRTR_PORT_CTRL,
++		};
++
++		sns_reg_send(reg, &ctrl, &lkp, sizeof(lkp));
++		kernel_getsockname(reg->sock, (struct sockaddr *)&reg->local);
++	}
++
++	ret = sns_reg_advertise(reg);
++	if (ret < 0) {
++		dev_err(&reg->pdev->dev, "advertise SNS_REG2 failed: %d\n", ret);
++		goto out;
++	}
++
++	dev_info(&reg->pdev->dev,
++		 "SNS_REG2 server online at node=%u port=%u\n",
++		 reg->local.sq_node, reg->local.sq_port);
++
++	while (!kthread_should_stop()) {
++		struct sockaddr_qrtr src = {};
++		struct kvec iv = { .iov_base = buf, .iov_len = 512 };
++		struct msghdr msg = {
++			.msg_name = &src,
++			.msg_namelen = sizeof(src),
++		};
++		u16 txn, msg_id, mlen;
++
++		ret = kernel_recvmsg(reg->sock, &msg, &iv, 1, 512, 0);
++		if (ret == -EAGAIN || ret == -EWOULDBLOCK || ret == -ERESTARTSYS)
++			continue;
++		if (ret < 0)
++			break;
++		if (src.sq_port == QRTR_PORT_CTRL || ret < 7)
++			continue;
++
++		txn = get_unaligned_le16(buf + 1);
++		msg_id = get_unaligned_le16(buf + 3);
++		mlen = get_unaligned_le16(buf + 5);
++
++		if (buf[0] == 0x00 && msg_id == SNS_REG2_MSG_GROUP_READ &&
++		    7 + mlen <= ret)
++			sns_reg_handle_group_read(reg, &src, txn, buf + 7, mlen);
++	}
++
++out:
++	sock_release(reg->sock);
++	reg->sock = NULL;
++	kfree(buf);
++	return 0;
++}
++
++static int __init qcom_sns_reg_init(void)
++{
++	struct qcom_sns_reg *reg;
++
++	reg = kzalloc(sizeof(*reg), GFP_KERNEL);
++	if (!reg)
++		return -ENOMEM;
++
++	reg->pdev = platform_device_register_simple("qcom-sns-reg", -1, NULL, 0);
++	if (IS_ERR(reg->pdev)) {
++		int ret = PTR_ERR(reg->pdev);
++
++		kfree(reg);
++		return ret;
++	}
++
++	reg->thread = kthread_run(sns_reg_thread, reg, "qcom-sns-reg");
++	if (IS_ERR(reg->thread)) {
++		int ret = PTR_ERR(reg->thread);
++
++		platform_device_unregister(reg->pdev);
++		kfree(reg);
++		return ret;
++	}
++
++	g_sns_reg = reg;
++	return 0;
++}
++
++static void __exit qcom_sns_reg_exit(void)
++{
++	struct qcom_sns_reg *reg = g_sns_reg;
++
++	if (!reg)
++		return;
++	if (reg->thread)
++		kthread_stop(reg->thread);
++	release_firmware(reg->fw);
++	platform_device_unregister(reg->pdev);
++	kfree(reg);
++	g_sns_reg = NULL;
++}
++
++module_init(qcom_sns_reg_init);
++module_exit(qcom_sns_reg_exit);
++
++MODULE_DESCRIPTION("Qualcomm Sensor Registry (SNS_REG2) QRTR server");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/iio/common/qcom_smgr/qcom_sns_reg_groups.h b/drivers/iio/common/qcom_smgr/qcom_sns_reg_groups.h
+new file mode 100644
+index 000000000..aae7e605f
+--- /dev/null
++++ b/drivers/iio/common/qcom_smgr/qcom_sns_reg_groups.h
+@@ -0,0 +1,111 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _QCOM_SNS_REG_GROUPS_H
++#define _QCOM_SNS_REG_GROUPS_H
++
++struct sns_reg_grp {
++	u16 size;
++	u16 offset;
++	u16 group_id;
++};
++
++static const struct sns_reg_grp sns_reg_groups[] = {
++	{  24,     0, 0x0000 },
++	{ 128,   256, 0x0410 },
++	{  16,   512, 0x07d0 },
++	{  12,   768, 0x07d1 },
++	{  24,  1024, 0x07d2 },
++	{  21,  1280, 0x09c4 },
++	{ 234,  1536, 0x0a28 },
++	{  24,  1792, 0x0a32 },
++	{  24,  2048, 0x000a },
++	{   5,  2304, 0x0032 },
++	{   3,  2560, 0x03e8 },
++	{   3,  2816, 0x03e9 },
++	{   3,  3072, 0x03f2 },
++	{   3,  3328, 0x03fc },
++	{  36,  3584, 0x0a3c },
++	{  24,  3840, 0x0a46 },
++	{  10,  4096, 0x0a50 },
++	{  12,  4352, 0x0802 },
++	{ 172,  4608, 0x0a5a },
++	{  52,  4864, 0xffff },
++	{   5,  5120, 0x0a64 },
++	{  16,  5376, 0x0a6e },
++	{  13,  5632, 0x0a78 },
++	{ 256,  5888, 0x0a82 },
++	{ 256,  6144, 0x0a84 },
++	{ 256,  6400, 0x0a85 },
++	{ 256,  6656, 0x0a86 },
++	{ 256,  6912, 0x0a87 },
++	{ 256,  7168, 0x0a88 },
++	{ 224,  7424, 0x0a8c },
++	{ 224,  7680, 0x0a8d },
++	{  34,  7936, 0x0af0 },
++	{   4,  8192, 0x0b54 },
++	{   4,  8448, 0x0b5e },
++	{   4,  8704, 0x0b68 },
++	{   4,  8960, 0x0b72 },
++	{  36,  9216, 0x0b7c },
++	{   8,  9472, 0x0b86 },
++	{ 256,  9728, 0x0a83 },
++	{ 256,  9984, 0x0a8a },
++	{   4, 10240, 0x0b90 },
++	{ 143, 10496, 0x0b9a },
++	{  58, 10752, 0x0ba4 },
++	{  22, 11008, 0x0b9b },
++	{  32, 11264, 0x0bae },
++	{ 256, 11520, 0x0a8b },
++	{ 256, 11776, 0x0bb8 },
++	{ 256, 12032, 0x0a89 },
++	{  58, 12288, 0x0014 },
++	{ 256, 12544, 0x0bc2 },
++	{ 256, 12800, 0x041a },
++	{ 256, 13056, 0x0442 },
++	{ 256, 13312, 0x0443 },
++	{ 256, 13568, 0x0bcc },
++	{ 128, 13824, 0x0438 },
++	{ 128, 14080, 0x0439 },
++	{   3, 14336, 0x0456 },
++	{ 256, 14592, 0x0bea },
++	{  20, 14848, 0x0be0 },
++	{ 256, 15104, 0x0bf4 },
++	{  12, 15360, 0x0bfe },
++	{  24, 15616, 0x0460 },
++	{  24, 15872, 0x046a },
++	{  90, 16128, 0x0c08 },
++	{  24, 16384, 0x0474 },
++	{  24, 16640, 0x0406 },
++	{  14, 16896, 0x0ce4 },
++	{  14, 17152, 0x0ce5 },
++	{  14, 17408, 0x0ce6 },
++	{  14, 17664, 0x0ce7 },
++	{  14, 17920, 0x0ce8 },
++	{  14, 18176, 0x0ce9 },
++	{  14, 18432, 0x0cea },
++	{  14, 18688, 0x0ceb },
++	{  14, 18944, 0x0cec },
++	{  14, 19200, 0x0ced },
++	{  14, 19456, 0x0cee },
++	{  14, 19712, 0x0cef },
++	{  14, 19968, 0x0cf0 },
++	{  14, 20224, 0x0cf1 },
++	{  14, 20480, 0x0cf2 },
++	{  14, 20736, 0x0cf3 },
++	{  14, 20992, 0x0cf4 },
++	{  14, 21248, 0x0cf5 },
++	{  14, 21504, 0x0cf6 },
++	{  14, 21760, 0x0cf7 },
++	{  14, 22016, 0x0cf8 },
++	{  14, 22272, 0x0cf9 },
++	{  14, 22528, 0x0cfa },
++	{  14, 22784, 0x0cfb },
++	{  14, 23040, 0x0cfc },
++	{  14, 23296, 0x0cfd },
++	{  14, 23552, 0x0cfe },
++	{  14, 23808, 0x0cff },
++	{  14, 24064, 0x0d00 },
++	{  14, 24320, 0x0d01 },
++	{  20, 24576, 0x0c12 },
++};
++
++#endif /* _QCOM_SNS_REG_GROUPS_H */
