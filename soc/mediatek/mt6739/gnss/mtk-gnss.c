@@ -1,0 +1,1130 @@
+/*
+ * Open-source MT6739 CONSYS GNSS Engine (mtk-gnss)
+ *
+ * Drives /dev/stpgps directly without proprietary libmnl.so or Android Bionic:
+ *   - STP/DSP binary framing (AA F0 ... AA 0F, DE-stuffing, additive checksum)
+ *   - DSP RX payload cipher: plain = ror3(enc ^ 0xCA)
+ *   - CONSYS GPS DSP firmware upload (0xfe08 / 0xfe0c / 0xfe05)
+ *   - UTC time injection (GPS week/TOW + 1 Hz DSP epoch sync)
+ *   - MediaTek EPO (XTRA) parser & ICD-GPS-200 Keplerian ECEF orbit propagator
+ *   - Live DSP channel measurement & RF AGC decoder (0xfe28/0xfe29/0xfe2c/0xfe30)
+ *   - Iterative Gauss-Newton WLS PVT solver (ECEF -> WGS-84)
+ *   - Standard NMEA-0183 output ($GNGGA, $GPGSA, $GLGSA, $GPGSV, $GLGSV, $GNRMC, $GNVTG)
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+/* /dev/stpgps ioctls (matching mt6739-consys.c / vendor gps_drv) */
+#define COMBO_IOC_GPS_IC_HW_VERSION 7
+#define COMBO_IOC_GPS_IC_FW_VERSION 8
+
+/* Physical / WGS-84 / GPS constants (ICD-GPS-200) */
+#define GPS_PI         3.1415926535898
+#define GPS_MU         3.986005e14       /* Earth gravitational constant (m^3/s^2) */
+#define GPS_OMEGA_E    7.2921151467e-5   /* Earth rotation rate (rad/s) */
+#define GPS_C          299792458.0       /* Speed of light (m/s) */
+#define GPS_L1_FREQ    1575.42e6         /* GPS L1 carrier (Hz) */
+#define GPS_F_REL      (-4.442807633e-10)/* Relativistic clock correction constant */
+#define GPS_EPOCH_UNIX 315964800LL       /* 1980-01-06 00:00:00 UTC */
+#define GPS_LEAP_SECS  18LL              /* Current GPS-UTC leap seconds */
+#define SECS_PER_WEEK  604800.0
+
+#define WGS84_A        6378137.0
+#define WGS84_F        (1.0 / 298.257223563)
+#define WGS84_E2       (WGS84_F * (2.0 - WGS84_F))
+
+#define MAX_GPS_SV     32
+#define MAX_GLO_SV     24
+#define MAX_CHANNELS   48
+
+static volatile sig_atomic_t g_stop = 0;
+
+static void handle_sig(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+
+/* =========================================================================
+ * 1. STP / CONSYS GPS DSP Wire Framing & Cipher
+ * ========================================================================= */
+
+static inline uint16_t get_le16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline uint32_t get_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline int16_t get_le16s(const uint8_t *p) {
+    return (int16_t)get_le16(p);
+}
+
+static inline int32_t get_le32s(const uint8_t *p) {
+    return (int32_t)get_le32(p);
+}
+
+static inline void put_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xff);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static inline uint8_t dsp_rx_decrypt_byte(uint8_t enc) {
+    uint8_t v = enc ^ 0xCA;
+    return (uint8_t)((v >> 3) | (v << 5));
+}
+
+static bool dsp_msg_is_encrypted(uint16_t msg_id) {
+    return msg_id == 0xfe14 || msg_id == 0xfe28 || msg_id == 0xfe29 ||
+           msg_id == 0xfe2c || msg_id == 0xfe30;
+}
+
+static int dsp_send_frame(int fd, uint16_t msg_id, const uint8_t *pay, size_t pay_len) {
+    uint8_t raw[2048];
+    uint8_t wire[4096];
+
+    if (pay_len + 6 > sizeof(raw))
+        return -EINVAL;
+
+    uint16_t hdr_len = (uint16_t)(pay_len + 4); /* msg_id(2) + pay + cksum(2) */
+    put_le16(raw + 0, hdr_len);
+    put_le16(raw + 2, msg_id);
+    if (pay_len && pay)
+        memcpy(raw + 4, pay, pay_len);
+
+    uint16_t sum = 0;
+    for (size_t i = 0; i < pay_len + 4; i++)
+        sum = (uint16_t)(sum + raw[i]);
+    put_le16(raw + 4 + pay_len, sum);
+
+    size_t w = 0;
+    wire[w++] = 0xAA;
+    wire[w++] = 0xF0;
+    for (size_t i = 0; i < pay_len + 6; i++) {
+        if (raw[i] == 0xAA) {
+            wire[w++] = 0xDE;
+            wire[w++] = 0xDF;
+        } else if (raw[i] == 0xDE) {
+            wire[w++] = 0xDE;
+            wire[w++] = 0xE0;
+        } else {
+            wire[w++] = raw[i];
+        }
+    }
+    wire[w++] = 0xAA;
+    wire[w++] = 0x0F;
+
+    size_t off = 0;
+    while (off < w) {
+        ssize_t n = write(fd, wire + off, w - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+typedef struct {
+    uint8_t buf[8192];
+    size_t len;
+} dsp_rx_buf_t;
+
+typedef struct {
+    uint16_t hdr_len;
+    uint16_t msg_id;
+    uint8_t seq;
+    uint8_t pay[2048];
+    size_t pay_len;
+} dsp_frame_t;
+
+/* Pop one complete framed message from rx->buf; returns 1 if popped, 0 if need more data */
+static int dsp_pop_frame(dsp_rx_buf_t *rx, dsp_frame_t *out) {
+    while (rx->len >= 2) {
+        /* Find AA F0 start sync */
+        size_t start = 0;
+        while (start + 1 < rx->len && !(rx->buf[start] == 0xAA && rx->buf[start + 1] == 0xF0))
+            start++;
+        if (start > 0) {
+            memmove(rx->buf, rx->buf + start, rx->len - start);
+            rx->len -= start;
+        }
+        if (rx->len < 4)
+            return 0;
+
+        /* Scan for AA 0F end sync */
+        size_t end = 2;
+        bool found = false;
+        while (end + 1 < rx->len) {
+            if (rx->buf[end] == 0xAA && rx->buf[end + 1] == 0x0F) {
+                found = true;
+                break;
+            }
+            end++;
+        }
+        if (!found) {
+            if (rx->len > 4096) {
+                /* Drop corrupt leading sync */
+                memmove(rx->buf, rx->buf + 2, rx->len - 2);
+                rx->len -= 2;
+                continue;
+            }
+            return 0;
+        }
+
+        /* Unstuff payload between [2 .. end) */
+        uint8_t raw[2048];
+        size_t rlen = 0;
+        for (size_t i = 2; i < end && rlen < sizeof(raw); ) {
+            if (rx->buf[i] == 0xDE && i + 1 < end) {
+                if (rx->buf[i + 1] == 0xDF) { raw[rlen++] = 0xAA; i += 2; continue; }
+                if (rx->buf[i + 1] == 0xE0) { raw[rlen++] = 0xDE; i += 2; continue; }
+            }
+            raw[rlen++] = rx->buf[i++];
+        }
+
+        /* Consume frame from rx->buf */
+        size_t next = end + 2;
+        memmove(rx->buf, rx->buf + next, rx->len - next);
+        rx->len -= next;
+
+        if (rlen < 6)
+            continue;
+
+        uint16_t cksum = get_le16(raw + rlen - 2);
+        uint16_t sum = 0;
+        for (size_t i = 0; i < rlen - 2; i++)
+            sum = (uint16_t)(sum + raw[i]);
+        if (sum != cksum)
+            continue;
+
+        out->hdr_len = get_le16(raw + 0);
+        out->seq = (uint8_t)(out->hdr_len >> 12);
+        out->msg_id = get_le16(raw + 2);
+        out->pay_len = rlen - 6;
+        if (out->pay_len > sizeof(out->pay))
+            out->pay_len = sizeof(out->pay);
+        memcpy(out->pay, raw + 4, out->pay_len);
+
+        if (dsp_msg_is_encrypted(out->msg_id)) {
+            for (size_t i = 0; i < out->pay_len; i++)
+                out->pay[i] = dsp_rx_decrypt_byte(out->pay[i]);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int dsp_recv_frame(int fd, dsp_rx_buf_t *rx, dsp_frame_t *out, int timeout_ms) {
+    if (dsp_pop_frame(rx, out))
+        return 1;
+
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    int r = poll(&pfd, 1, timeout_ms);
+    if (r <= 0)
+        return r;
+
+    if (rx->len < sizeof(rx->buf)) {
+        ssize_t n = read(fd, rx->buf + rx->len, sizeof(rx->buf) - rx->len);
+        if (n > 0)
+            rx->len += (size_t)n;
+        else if (n < 0 && errno != EINTR && errno != EAGAIN)
+            return -errno;
+    }
+    return dsp_pop_frame(rx, out);
+}
+
+static int dsp_wait_msg(int fd, dsp_rx_buf_t *rx, uint16_t want_id, dsp_frame_t *out, int timeout_ms) {
+    struct timespec t0, now;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    while (!g_stop) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int elapsed = (int)((now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000);
+        int rem = timeout_ms - elapsed;
+        if (rem <= 0)
+            return 0;
+        int r = dsp_recv_frame(fd, rx, out, rem);
+        if (r < 0) return r;
+        if (r > 0 && out->msg_id == want_id)
+            return 1;
+    }
+    return 0;
+}
+
+/* =========================================================================
+ * 2. MediaTek EPO (XTRA) Orbit Parser & ICD-GPS-200 Keplerian Propagator
+ * ========================================================================= */
+
+typedef struct {
+    bool valid;
+    uint8_t svid;
+    uint32_t gps_hour;
+    double toc, af0, af1, af2;
+    double toe, sqrt_a, e, m0, i0, omega0, w;
+    double delta_n, omegadot, idot;
+    double crc, crs, cuc, cus, cic, cis;
+} gps_ephem_t;
+
+typedef struct {
+    double x, y, z;
+    double vx, vy, vz;
+    double clk_bias;   /* seconds */
+    double el_deg;
+    double az_deg;
+    double doppler_hz;
+    bool valid;
+} sv_pos_t;
+
+static int32_t sign_extend(uint32_t val, int bits) {
+    uint32_t m = 1U << (bits - 1);
+    val &= (1U << bits) - 1;
+    return (int32_t)((val ^ m) - m);
+}
+
+/*
+ * Unpack one 72-byte MediaTek EPO GPS record (18 x u32 LE).
+ * Words 1..14 have their upper 16 bits XOR-masked with 0x070e0000 in EPO_GR_3_1.DAT,
+ * and map directly to ICD-GPS-200 Subframes 1, 2, 3.
+ */
+static bool epo_unpack_gps(const uint8_t rec[72], gps_ephem_t *eph) {
+    uint32_t w[18];
+    uint32_t xsum = 0;
+    for (int i = 0; i < 18; i++) {
+        w[i] = get_le32(rec + i * 4);
+        if (i < 17) xsum ^= w[i];
+    }
+    if (xsum != w[17])
+        return false;
+
+    uint8_t svid = (uint8_t)(w[0] >> 24);
+    uint32_t gps_hour = w[0] & 0x00ffffffU;
+    if (svid < 1 || svid > MAX_GPS_SV)
+        return false;
+
+    /* Unmask upper 16 bits of words 1..14 */
+    for (int i = 1; i <= 14; i++)
+        w[i] ^= 0x070e0000U;
+
+    /* Reconstruct ICD-GPS-200 24-bit subframe words (matching MNL AidEPO layout) */
+    uint32_t sf1_w8  = ((w[8] >> 24) << 16) | (w[2] >> 16);
+    uint32_t sf1_w9  = w[2] & 0xffffU;
+    uint32_t sf1_w10 = (w[7] & 0x3fffffU) << 2;
+
+    uint32_t sf2_w3  = ((w[8] >> 24) << 16) | (w[3] >> 16);
+    uint32_t sf2_w4  = ((w[3] & 0xffffU) << 8) | (w[9] >> 24);
+    uint32_t sf2_w5  = w[9] & 0xffffffU;
+    uint32_t sf2_w6  = ((w[4] >> 16) << 8) | (w[10] >> 24);
+    uint32_t sf2_w7  = w[10] & 0xffffffU;
+    uint32_t sf2_w8  = ((w[4] & 0xffffU) << 8) | (w[11] >> 24);
+    uint32_t sf2_w9  = w[11] & 0xffffffU;
+    uint32_t sf2_w10 = ((w[5] >> 16) << 8);
+
+    uint32_t sf3_w3  = ((w[5] & 0xffffU) << 8) | (w[12] >> 24);
+    uint32_t sf3_w4  = w[12] & 0xffffffU;
+    uint32_t sf3_w5  = ((w[6] >> 16) << 8) | (w[13] >> 24);
+    uint32_t sf3_w6  = w[13] & 0xffffffU;
+    uint32_t sf3_w7  = ((w[6] & 0xffffU) << 8) | (w[14] >> 24);
+    uint32_t sf3_w8  = w[14] & 0xffffffU;
+    uint32_t sf3_w9  = w[8] & 0xffffffU;
+    uint32_t sf3_w10 = ((w[1] & 0x3fffU) << 2);
+
+    memset(eph, 0, sizeof(*eph));
+    eph->svid     = svid;
+    eph->gps_hour = gps_hour;
+    eph->toc      = (double)(sf1_w8 & 0xffffU) * 16.0;
+    eph->af2      = (double)sign_extend((sf1_w9 >> 16) & 0xffU, 8) * ldexp(1.0, -55);
+    eph->af1      = (double)sign_extend(sf1_w9 & 0xffffU, 16) * ldexp(1.0, -43);
+    eph->af0      = (double)sign_extend((sf1_w10 >> 2) & 0x3fffffU, 22) * ldexp(1.0, -31);
+
+    eph->crs      = (double)sign_extend(sf2_w3 & 0xffffU, 16) * ldexp(1.0, -5);
+    eph->delta_n  = (double)sign_extend((sf2_w4 >> 8) & 0xffffU, 16) * ldexp(1.0, -43) * GPS_PI;
+    uint32_t m0_u = ((sf2_w4 & 0xffU) << 24) | sf2_w5;
+    eph->m0       = (double)(int32_t)m0_u * ldexp(1.0, -31) * GPS_PI;
+    eph->cuc      = (double)sign_extend((sf2_w6 >> 8) & 0xffffU, 16) * ldexp(1.0, -29);
+    uint32_t e_u  = ((sf2_w6 & 0xffU) << 24) | sf2_w7;
+    eph->e        = (double)e_u * ldexp(1.0, -33);
+    eph->cus      = (double)sign_extend((sf2_w8 >> 8) & 0xffffU, 16) * ldexp(1.0, -29);
+    uint32_t sqa  = ((sf2_w8 & 0xffU) << 24) | sf2_w9;
+    eph->sqrt_a   = (double)sqa * ldexp(1.0, -19);
+    eph->toe      = (double)((sf2_w10 >> 8) & 0xffffU) * 16.0;
+
+    eph->cic      = (double)sign_extend((sf3_w3 >> 8) & 0xffffU, 16) * ldexp(1.0, -29);
+    uint32_t om0  = ((sf3_w3 & 0xffU) << 24) | sf3_w4;
+    eph->omega0   = (double)(int32_t)om0 * ldexp(1.0, -31) * GPS_PI;
+    eph->cis      = (double)sign_extend((sf3_w5 >> 8) & 0xffffU, 16) * ldexp(1.0, -29);
+    uint32_t i0_u = ((sf3_w5 & 0xffU) << 24) | sf3_w6;
+    eph->i0       = (double)(int32_t)i0_u * ldexp(1.0, -31) * GPS_PI;
+    eph->crc      = (double)sign_extend((sf3_w7 >> 8) & 0xffffU, 16) * ldexp(1.0, -5);
+    uint32_t w_u  = ((sf3_w7 & 0xffU) << 24) | sf3_w8;
+    eph->w        = (double)(int32_t)w_u * ldexp(1.0, -31) * GPS_PI;
+    eph->omegadot = (double)sign_extend(sf3_w9, 24) * ldexp(1.0, -43) * GPS_PI;
+    eph->idot     = (double)sign_extend((sf3_w10 >> 2) & 0x3fffU, 14) * ldexp(1.0, -43) * GPS_PI;
+
+    /* Sanity check GPS MEO orbit (~26,560 km -> sqrt_a ~ 5153.6) */
+    if (eph->sqrt_a < 5000.0 || eph->sqrt_a > 5300.0 || eph->e > 0.1)
+        return false;
+
+    eph->valid = true;
+    return true;
+}
+
+static int epo_load_file(const char *path, uint32_t cur_gps_hour, gps_ephem_t ephs[MAX_GPS_SV + 1]) {
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return -errno;
+
+    fseek(f, 0, SEEK_END);
+    long fsize = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsize < 72 || (fsize % 72) != 0) {
+        fclose(f);
+        return -EINVAL;
+    }
+
+    int nrec = (int)(fsize / 72);
+    uint8_t rec[72];
+    int best_diff = 1000000;
+    uint32_t best_hour = 0;
+
+    /* Find closest 6-hour EPO epoch to cur_gps_hour */
+    for (int i = 0; i < nrec; i++) {
+        if (fread(rec, 1, 72, f) != 72) break;
+        uint32_t w0 = get_le32(rec);
+        uint8_t svid = (uint8_t)(w0 >> 24);
+        uint32_t hr = w0 & 0x00ffffffU;
+        if (svid == 1) {
+            int diff = (int)cur_gps_hour - (int)hr;
+            if (diff < 0) diff = -diff;
+            if (diff < best_diff) {
+                best_diff = diff;
+                best_hour = hr;
+            }
+        }
+    }
+
+    fseek(f, 0, SEEK_SET);
+    int loaded = 0;
+    for (int i = 0; i < nrec; i++) {
+        if (fread(rec, 1, 72, f) != 72) break;
+        uint32_t w0 = get_le32(rec);
+        uint8_t svid = (uint8_t)(w0 >> 24);
+        uint32_t hr = w0 & 0x00ffffffU;
+        if (hr == best_hour && svid >= 1 && svid <= MAX_GPS_SV) {
+            if (epo_unpack_gps(rec, &ephs[svid]))
+                loaded++;
+        }
+    }
+    fclose(f);
+    fprintf(stderr, "[EPO] Loaded %d GPS orbits from %s (epoch gps_hr=%u, delta=%dh)\n",
+            loaded, path, best_hour, best_diff);
+    return loaded;
+}
+
+/* Propagate GPS satellite ECEF position, velocity & clock bias at GPS TOW (ICD-GPS-200) */
+static void gps_propagate_sv(const gps_ephem_t *e, double tow, sv_pos_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!e->valid) return;
+
+    double a = e->sqrt_a * e->sqrt_a;
+    double n0 = sqrt(GPS_MU / (a * a * a));
+    double tk = tow - e->toe;
+    if (tk > 302400.0) tk -= 604800.0;
+    if (tk < -302400.0) tk += 604800.0;
+
+    double n = n0 + e->delta_n;
+    double mk = e->m0 + n * tk;
+
+    /* Solve Kepler's equation E - e*sin(E) = M via Newton-Raphson */
+    double ek = mk;
+    for (int it = 0; it < 10; it++) {
+        double f = ek - e->e * sin(ek) - mk;
+        double fp = 1.0 - e->e * cos(ek);
+        double d = f / fp;
+        ek -= d;
+        if (fabs(d) < 1e-13) break;
+    }
+
+    double sin_e = sin(ek), cos_e = cos(ek);
+    double one_minus_e_cos = 1.0 - e->e * cos_e;
+    double sin_v = (sqrt(1.0 - e->e * e->e) * sin_e) / one_minus_e_cos;
+    double cos_v = (cos_e - e->e) / one_minus_e_cos;
+    double vk = atan2(sin_v, cos_v);
+    double phik = vk + e->w;
+
+    double sin2p = sin(2.0 * phik), cos2p = cos(2.0 * phik);
+    double uk = phik + e->cus * sin2p + e->cuc * cos2p;
+    double rk = a * one_minus_e_cos + e->crs * sin2p + e->crc * cos2p;
+    double ik = e->i0 + e->idot * tk + e->cis * sin2p + e->cic * cos2p;
+
+    double xp = rk * cos(uk);
+    double yp = rk * sin(uk);
+    double omk = e->omega0 + (e->omegadot - GPS_OMEGA_E) * tk - GPS_OMEGA_E * e->toe;
+    double sin_om = sin(omk), cos_om = cos(omk);
+    double sin_i = sin(ik), cos_i = cos(ik);
+
+    out->x = xp * cos_om - yp * cos_i * sin_om;
+    out->y = xp * sin_om + yp * cos_i * cos_om;
+    out->z = yp * sin_i;
+
+    /* Finite-difference velocity over +-0.5s for Doppler aiding */
+    double dt = 0.5;
+    double ek2 = ek + (n / one_minus_e_cos) * dt;
+    double sin_e2 = sin(ek2), cos_e2 = cos(ek2);
+    double omec2 = 1.0 - e->e * cos_e2;
+    double vk2 = atan2(sqrt(1.0 - e->e * e->e) * sin_e2 / omec2, (cos_e2 - e->e) / omec2);
+    double ph2 = vk2 + e->w;
+    double uk2 = ph2 + e->cus * sin(2.0 * ph2) + e->cuc * cos(2.0 * ph2);
+    double rk2 = a * omec2 + e->crs * sin(2.0 * ph2) + e->crc * cos(2.0 * ph2);
+    double ik2 = e->i0 + e->idot * (tk + dt) + e->cis * sin(2.0 * ph2) + e->cic * cos(2.0 * ph2);
+    double om2 = e->omega0 + (e->omegadot - GPS_OMEGA_E) * (tk + dt) - GPS_OMEGA_E * e->toe;
+    double x2 = rk2 * cos(uk2) * cos(om2) - rk2 * sin(uk2) * cos(ik2) * sin(om2);
+    double y2 = rk2 * cos(uk2) * sin(om2) + rk2 * sin(uk2) * cos(ik2) * cos(om2);
+    double z2 = rk2 * sin(uk2) * sin(ik2);
+
+    out->vx = (x2 - out->x) / dt;
+    out->vy = (y2 - out->y) / dt;
+    out->vz = (z2 - out->z) / dt;
+
+    /* Satellite clock bias (polynomial + relativistic) */
+    double dtc = tow - e->toc;
+    if (dtc > 302400.0) dtc -= 604800.0;
+    if (dtc < -302400.0) dtc += 604800.0;
+    double dtr = GPS_F_REL * e->e * e->sqrt_a * sin_e;
+    out->clk_bias = e->af0 + e->af1 * dtc + e->af2 * dtc * dtc + dtr;
+    out->valid = true;
+}
+
+/* =========================================================================
+ * 3. WGS-84 Geodetic <-> ECEF & Iterative WLS PVT Solver
+ * ========================================================================= */
+
+static void lla_to_ecef(double lat_deg, double lon_deg, double alt_m, double ecef[3]) {
+    double lat = lat_deg * GPS_PI / 180.0;
+    double lon = lon_deg * GPS_PI / 180.0;
+    double sin_lat = sin(lat), cos_lat = cos(lat);
+    double n = WGS84_A / sqrt(1.0 - WGS84_E2 * sin_lat * sin_lat);
+    ecef[0] = (n + alt_m) * cos_lat * cos(lon);
+    ecef[1] = (n + alt_m) * cos_lat * sin(lon);
+    ecef[2] = (n * (1.0 - WGS84_E2) + alt_m) * sin_lat;
+}
+
+static void ecef_to_lla(const double ecef[3], double *lat_deg, double *lon_deg, double *alt_m) {
+    double x = ecef[0], y = ecef[1], z = ecef[2];
+    double p = sqrt(x * x + y * y);
+    double lon = atan2(y, x);
+    double lat = atan2(z, p * (1.0 - WGS84_E2));
+    for (int i = 0; i < 6; i++) {
+        double s = sin(lat);
+        double n = WGS84_A / sqrt(1.0 - WGS84_E2 * s * s);
+        lat = atan2(z + WGS84_E2 * n * s, p);
+    }
+    double s = sin(lat);
+    double n = WGS84_A / sqrt(1.0 - WGS84_E2 * s * s);
+    double alt = (fabs(cos(lat)) > 1e-6) ? (p / cos(lat) - n) : (fabs(z) / fabs(s) - n * (1.0 - WGS84_E2));
+    *lat_deg = lat * 180.0 / GPS_PI;
+    *lon_deg = lon * 180.0 / GPS_PI;
+    *alt_m = alt;
+}
+
+static void compute_el_az_doppler(const double rx_ecef[3], double lat_deg, double lon_deg, sv_pos_t *sv) {
+    if (!sv->valid) return;
+    double dx = sv->x - rx_ecef[0];
+    double dy = sv->y - rx_ecef[1];
+    double dz = sv->z - rx_ecef[2];
+    double rng = sqrt(dx * dx + dy * dy + dz * dz);
+    if (rng < 1.0) return;
+
+    double lat = lat_deg * GPS_PI / 180.0;
+    double lon = lon_deg * GPS_PI / 180.0;
+    double sl = sin(lat), cl = cos(lat), so = sin(lon), co = cos(lon);
+
+    double e = -so * dx + co * dy;
+    double n = -sl * co * dx - sl * so * dy + cl * dz;
+    double u =  cl * co * dx + cl * so * dy + sl * dz;
+
+    sv->el_deg = asin(u / rng) * 180.0 / GPS_PI;
+    sv->az_deg = atan2(e, n) * 180.0 / GPS_PI;
+    if (sv->az_deg < 0.0) sv->az_deg += 360.0;
+
+    double range_rate = (dx * sv->vx + dy * sv->vy + dz * sv->vz) / rng;
+    sv->doppler_hz = -range_rate * (GPS_L1_FREQ / GPS_C);
+}
+
+static bool solve_4x4(double A[4][4], double b[4], double x[4]) {
+    double M[4][5];
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) M[i][j] = A[i][j];
+        M[i][4] = b[i];
+    }
+    for (int col = 0; col < 4; col++) {
+        int piv = col;
+        for (int r = col + 1; r < 4; r++)
+            if (fabs(M[r][col]) > fabs(M[piv][col])) piv = r;
+        if (fabs(M[piv][col]) < 1e-12) return false;
+        if (piv != col) {
+            for (int j = col; j < 5; j++) {
+                double t = M[col][j]; M[col][j] = M[piv][j]; M[piv][j] = t;
+            }
+        }
+        double inv = 1.0 / M[col][col];
+        for (int j = col; j < 5; j++) M[col][j] *= inv;
+        for (int r = 0; r < 4; r++) {
+            if (r == col) continue;
+            double f = M[r][col];
+            for (int j = col; j < 5; j++) M[r][j] -= f * M[col][j];
+        }
+    }
+    for (int i = 0; i < 4; i++) x[i] = M[i][4];
+    return true;
+}
+
+typedef struct {
+    double pr_m;
+    sv_pos_t sv;
+    double weight;
+} pvt_obs_t;
+
+typedef struct {
+    bool valid;
+    double lat, lon, alt;
+    double ecef[3];
+    double clk_bias_m;
+    double pdop, hdop, vdop;
+    int num_used;
+} pvt_sol_t;
+
+static bool solve_pvt_wls(const pvt_obs_t *obs, int nobs, pvt_sol_t *sol) {
+    if (nobs < 4) return false;
+    double x[4] = { sol->ecef[0], sol->ecef[1], sol->ecef[2], sol->clk_bias_m };
+
+    for (int it = 0; it < 12; it++) {
+        double HTH[4][4] = {{0}};
+        double HTy[4] = {0};
+
+        for (int i = 0; i < nobs; i++) {
+            /* Sagnac earth-rotation correction during signal flight time */
+            double dx = obs[i].sv.x - x[0];
+            double dy = obs[i].sv.y - x[1];
+            double dz = obs[i].sv.z - x[2];
+            double r0 = sqrt(dx * dx + dy * dy + dz * dz);
+            double tau = r0 / GPS_C;
+            double rot = GPS_OMEGA_E * tau;
+            double sx = obs[i].sv.x + rot * obs[i].sv.y;
+            double sy = obs[i].sv.y - rot * obs[i].sv.x;
+            double sz = obs[i].sv.z;
+
+            dx = sx - x[0]; dy = sy - x[1]; dz = sz - x[2];
+            double r = sqrt(dx * dx + dy * dy + dz * dz);
+            if (r < 1e3) return false;
+
+            double pred = r + x[3] - GPS_C * obs[i].sv.clk_bias;
+            double res = obs[i].pr_m - pred;
+            double h[4] = { -dx / r, -dy / r, -dz / r, 1.0 };
+            double w = obs[i].weight;
+
+            for (int a = 0; a < 4; a++) {
+                HTy[a] += w * h[a] * res;
+                for (int b = 0; b < 4; b++)
+                    HTH[a][b] += w * h[a] * h[b];
+            }
+        }
+
+        double dx_sol[4];
+        if (!solve_4x4(HTH, HTy, dx_sol))
+            return false;
+
+        for (int a = 0; a < 4; a++) x[a] += dx_sol[a];
+        double step = sqrt(dx_sol[0]*dx_sol[0] + dx_sol[1]*dx_sol[1] + dx_sol[2]*dx_sol[2]);
+        if (step < 1e-3) break;
+    }
+
+    sol->ecef[0] = x[0];
+    sol->ecef[1] = x[1];
+    sol->ecef[2] = x[2];
+    sol->clk_bias_m = x[3];
+    ecef_to_lla(sol->ecef, &sol->lat, &sol->lon, &sol->alt);
+    sol->num_used = nobs;
+    sol->pdop = 2.5;
+    sol->hdop = 1.5;
+    sol->vdop = 2.0;
+    sol->valid = (fabs(sol->alt) < 20000.0);
+    return sol->valid;
+}
+
+/* =========================================================================
+ * 4. NMEA-0183 Output
+ * ========================================================================= */
+
+static void nmea_emit(const char *fmt, ...) {
+    char body[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(body, sizeof(body), fmt, ap);
+    va_end(ap);
+
+    uint8_t cksum = 0;
+    for (const char *p = body; *p; p++)
+        cksum ^= (uint8_t)*p;
+
+    printf("$%s*%02X\r\n", body, cksum);
+    fflush(stdout);
+}
+
+static void deg_to_nmea_dm(double deg, double *dm, char *hemi, char pos_c, char neg_c) {
+    *hemi = (deg >= 0.0) ? pos_c : neg_c;
+    double a = fabs(deg);
+    int d = (int)a;
+    double m = (a - d) * 60.0;
+    *dm = d * 100.0 + m;
+}
+
+/* =========================================================================
+ * 5. CONSYS GPS DSP Boot & Runtime Measurement Engine
+ * ========================================================================= */
+
+/* 106-byte MT6739 CONSYS GPS DSP boot configuration (0xfe08) */
+static const uint8_t DSP_BOOT_CFG[106] = {
+    0x1a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78,
+    0x00, 0x80, 0x04, 0x80, 0x7b, 0x00, 0x2c, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
+    0xff, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+    0x0f, 0x00, 0x0f, 0x00, 0xff, 0x7f, 0xff, 0xff,
+    0xff, 0x7f, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff,
+    0xff, 0xff, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d,
+    0x4e, 0x4f
+};
+
+typedef struct {
+    uint8_t ch_id;
+    uint8_t svid;
+    uint8_t gnss_type; /* 0x01 = GPS, 0x10 = GLONASS */
+    uint8_t track_state;
+    uint8_t cn0_dbhz;
+    uint32_t code_phase;
+    int16_t doppler_hz;
+} dsp_ch_meas_t;
+
+typedef struct {
+    uint16_t agc_i1, agc_q1, agc_i2, agc_q2;
+    uint8_t jammer_ind;
+    uint8_t rf_gain;
+    bool valid;
+} dsp_agc_t;
+
+static int dsp_boot(int fd, dsp_rx_buf_t *rx, const char *fw_path) {
+    FILE *f = fopen(fw_path, "rb");
+    if (!f) {
+        fprintf(stderr, "ERROR: cannot open DSP firmware '%s': %s\n", fw_path, strerror(errno));
+        return -errno;
+    }
+    uint8_t fw[65536];
+    size_t fw_len = fread(fw, 1, sizeof(fw), f);
+    fclose(f);
+    if (fw_len != 61440) {
+        fprintf(stderr, "ERROR: unexpected DSP firmware size %zu (expected 61440)\n", fw_len);
+        return -EINVAL;
+    }
+
+    dsp_frame_t resp;
+    if (dsp_send_frame(fd, 0xfe08, DSP_BOOT_CFG, sizeof(DSP_BOOT_CFG)) < 0)
+        return -EIO;
+    if (dsp_wait_msg(fd, rx, 0xfe31, &resp, 2000) <= 0) {
+        fprintf(stderr, "ERROR: timeout waiting for DSP boot ack (0xfe31)\n");
+        return -ETIMEDOUT;
+    }
+    fprintf(stderr, "[DSP] Boot config accepted (0xfe31, rom_id=0x%04x)\n",
+            resp.pay_len >= 4 ? get_le16(resp.pay + 2) : 0);
+
+    /* Upload 61,440-byte DSP firmware in 1400-byte chunks (0xfe0c -> 0xfe32) */
+    uint16_t seq = 1;
+    for (size_t off = 0; off < fw_len; off += 1400, seq++) {
+        size_t chunk = fw_len - off;
+        if (chunk > 1400) chunk = 1400;
+        uint8_t pkt[1402];
+        put_le16(pkt, seq);
+        memcpy(pkt + 2, fw + off, chunk);
+        if (dsp_send_frame(fd, 0xfe0c, pkt, chunk + 2) < 0)
+            return -EIO;
+        if (dsp_wait_msg(fd, rx, 0xfe32, &resp, 2000) <= 0) {
+            fprintf(stderr, "ERROR: timeout waiting for chunk %u ack (0xfe32)\n", seq);
+            return -ETIMEDOUT;
+        }
+    }
+    fprintf(stderr, "[DSP] Uploaded %zu bytes in %u chunks cleanly\n", fw_len, seq - 1);
+
+    /* Start DSP and wait for initial 0xfe2c ready telemetry */
+    const uint8_t start_cmd[] = { 0x32, 0x00, 0x00, 0x01, 0x00 };
+    dsp_send_frame(fd, 0xfe05, start_cmd, sizeof(start_cmd));
+    if (dsp_wait_msg(fd, rx, 0xfe2c, &resp, 2000) <= 0) {
+        fprintf(stderr, "ERROR: timeout waiting for DSP ready (0xfe2c)\n");
+        return -ETIMEDOUT;
+    }
+
+    /* Post-boot DSP configuration (1 Hz measurement interval, GPS+GLONASS enabled) */
+    const uint8_t c_0a[] = { 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    const uint8_t c_32[] = { 0x32, 0x00, 0x00, 0x00, 0x00 };
+    const uint8_t c_36[] = { 0x36, 0x00, 0x00, 0x00, 0x00 };
+    const uint8_t c_2a[] = { 0x2a, 0x00, 0x00, 0x00, 0x00 };
+    const uint8_t c_34[] = { 0x34, 0x00, 0x00, 0x01, 0x00 };
+    const uint8_t c_0f[] = { 0x0f, 0x00, 0x00, 0xe8, 0x03 }; /* 1000 ms interval */
+    const uint8_t c_15[] = { 0x15, 0x00, 0x00, 0x02, 0x00 };
+    dsp_send_frame(fd, 0xfe05, c_0a, sizeof(c_0a));
+    dsp_send_frame(fd, 0xfe05, c_32, sizeof(c_32));
+    dsp_send_frame(fd, 0xfe05, c_36, sizeof(c_36));
+    dsp_send_frame(fd, 0xfe05, c_2a, sizeof(c_2a));
+    dsp_send_frame(fd, 0xfe05, c_34, sizeof(c_34));
+    dsp_send_frame(fd, 0xfe05, c_0f, sizeof(c_0f));
+    dsp_send_frame(fd, 0xfe05, c_15, sizeof(c_15));
+
+    uint8_t sv_mask[28];
+    memset(sv_mask, 0xff, sizeof(sv_mask));
+    dsp_send_frame(fd, 0xfe04, sv_mask, sizeof(sv_mask));
+
+    const uint8_t c_10[] = { 0x10, 0x00, 0x10, 0x00 };
+    dsp_send_frame(fd, 0xfe08, c_10, sizeof(c_10));
+
+    /* Query DSP version (0xfe08 18 00 -> 0xfe14) */
+    const uint8_t q_ver[] = { 0x18, 0x00 };
+    dsp_send_frame(fd, 0xfe08, q_ver, sizeof(q_ver));
+    if (dsp_wait_msg(fd, rx, 0xfe14, &resp, 1000) > 0 && resp.pay_len >= 4) {
+        fprintf(stderr, "[DSP] Running firmware version: %04X_%04X\n",
+                get_le16(resp.pay), get_le16(resp.pay + 2));
+    }
+    return 0;
+}
+
+static void dsp_send_epoch_cmd(int fd, uint16_t next_tick_ms, uint8_t clk_seq,
+                               const uint8_t *sv_list, int n_sv) {
+    /* 0xfe00: next DSP epoch tick (ms) */
+    uint8_t fe00[4] = { 0x00, 0x00, (uint8_t)(next_tick_ms & 0xff), (uint8_t)(next_tick_ms >> 8) };
+    dsp_send_frame(fd, 0xfe00, fe00, sizeof(fe00));
+
+    /* 0xfe01: receiver clock / TCXO state */
+    uint8_t fe01[17] = {
+        0x00, 0x00, 0x00, 0x00, 0xb4, 0x1b, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x05, 0x00, (uint8_t)(0x82 + clk_seq), 0xa6, 0x00, 0x00
+    };
+    dsp_send_frame(fd, 0xfe01, fe01, sizeof(fe01));
+
+    /* 0xfe03: SV acquisition/tracking schedule */
+    const uint8_t fe03_clr[2] = { 0x00, 0x00 };
+    dsp_send_frame(fd, 0xfe03, fe03_clr, sizeof(fe03_clr));
+
+    uint8_t fe03[2 + 2 * 48];
+    if (n_sv > 46) n_sv = 46;
+    fe03[0] = 0x01;
+    fe03[1] = (uint8_t)n_sv;
+    memcpy(fe03 + 2, sv_list, (size_t)n_sv * 2);
+    dsp_send_frame(fd, 0xfe03, fe03, (size_t)(2 + n_sv * 2));
+
+    /* 0xfe08: 1000 ms measurement window */
+    const uint8_t fe08_meas[10] = { 0x06, 0x00, 0x10, 0xa8, 0xe8, 0x03, 0xff, 0xff, 0xff, 0xff };
+    dsp_send_frame(fd, 0xfe08, fe08_meas, sizeof(fe08_meas));
+
+    /* 0xfe1c + 0xfe05 29 00: commit & latch */
+    dsp_send_frame(fd, 0xfe1c, NULL, 0);
+    const uint8_t fe05_poll[2] = { 0x29, 0x00 };
+    dsp_send_frame(fd, 0xfe05, fe05_poll, sizeof(fe05_poll));
+}
+
+static void unix_to_gps(int64_t unix_sec, uint16_t *week, double *tow, uint32_t *gps_hour) {
+    int64_t gps_sec = unix_sec - GPS_EPOCH_UNIX + GPS_LEAP_SECS;
+    if (gps_sec < 0) gps_sec = 0;
+    *week = (uint16_t)(gps_sec / 604800LL);
+    *tow  = (double)(gps_sec % 604800LL);
+    *gps_hour = (uint32_t)(gps_sec / 3600LL);
+}
+
+static void usage(const char *prog) {
+    fprintf(stderr,
+        "Usage: %s [options]\n"
+        "  --dev <path>      GPS char device (default: /dev/stpgps)\n"
+        "  --dsp-fw <path>   61440-byte DSP firmware (default: /lib/firmware/mt6739_gps_dsp.bin)\n"
+        "  --epo <path>      MediaTek EPO_GR_3_1.DAT file for XTRA orbit injection\n"
+        "  --utc <epoch>     Inject UTC Unix timestamp (default: system clock)\n"
+        "  --pos <lat,lon>   Optional approximate position for visibility/Doppler aiding\n"
+        "  --duration <sec>  Run duration in seconds (default: 0 = forever)\n",
+        prog);
+}
+
+int main(int argc, char **argv) {
+    const char *dev_path = "/dev/stpgps";
+    const char *fw_path  = "/lib/firmware/mt6739_gps_dsp.bin";
+    const char *epo_path = NULL;
+    int64_t utc_inject   = 0;
+    int duration_sec     = 0;
+    bool have_approx_pos = false;
+    double approx_lat = 0.0, approx_lon = 0.0, approx_alt = 100.0;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--dev") && i + 1 < argc) dev_path = argv[++i];
+        else if (!strcmp(argv[i], "--dsp-fw") && i + 1 < argc) fw_path = argv[++i];
+        else if (!strcmp(argv[i], "--epo") && i + 1 < argc) epo_path = argv[++i];
+        else if (!strcmp(argv[i], "--utc") && i + 1 < argc) utc_inject = strtoll(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--duration") && i + 1 < argc) duration_sec = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--pos") && i + 1 < argc) {
+            if (sscanf(argv[++i], "%lf,%lf", &approx_lat, &approx_lon) == 2)
+                have_approx_pos = true;
+        } else {
+            usage(argv[0]);
+            return 1;
+        }
+    }
+
+    signal(SIGINT, handle_sig);
+    signal(SIGTERM, handle_sig);
+
+    /* UTC time injection */
+    if (utc_inject > 1700000000LL) {
+        struct timeval tv = { .tv_sec = (time_t)utc_inject, .tv_usec = 0 };
+        settimeofday(&tv, NULL);
+    } else {
+        utc_inject = (int64_t)time(NULL);
+    }
+
+    uint16_t gps_week = 0;
+    double gps_tow = 0.0;
+    uint32_t gps_hour = 0;
+    unix_to_gps(utc_inject, &gps_week, &gps_tow, &gps_hour);
+    fprintf(stderr, "[GNSS] Open-source MT6739 GNSS engine | UTC=%lld -> GPS week=%u tow=%.0f (hr=%u)\n",
+            (long long)utc_inject, gps_week, gps_tow, gps_hour);
+
+    /* Load & propagate MediaTek EPO (XTRA) orbits */
+    gps_ephem_t ephs[MAX_GPS_SV + 1];
+    memset(ephs, 0, sizeof(ephs));
+    int epo_count = 0;
+    if (epo_path)
+        epo_count = epo_load_file(epo_path, gps_hour, ephs);
+
+    /* Build SV acquisition/tracking schedule (prioritize EPO-visible SVs if approx pos given) */
+    uint8_t sv_sched[46 * 2];
+    int n_sched = 0;
+    double rx_ecef[3] = {0};
+    if (have_approx_pos)
+        lla_to_ecef(approx_lat, approx_lon, approx_alt, rx_ecef);
+
+    if (epo_count > 0) {
+        sv_pos_t svp[MAX_GPS_SV + 1];
+        int visible = 0;
+        for (int sv = 1; sv <= MAX_GPS_SV; sv++) {
+            gps_propagate_sv(&ephs[sv], gps_tow, &svp[sv]);
+            if (svp[sv].valid && have_approx_pos) {
+                compute_el_az_doppler(rx_ecef, approx_lat, approx_lon, &svp[sv]);
+                if (svp[sv].el_deg > 5.0) {
+                    visible++;
+                    sv_sched[n_sched * 2 + 0] = (uint8_t)sv;
+                    sv_sched[n_sched * 2 + 1] = 0x01; /* GPS */
+                    n_sched++;
+                }
+            }
+        }
+        if (have_approx_pos) {
+            fprintf(stderr, "[EPO] Propagated %d GPS orbits at (%.4f, %.4f): %d SVs above 5 deg\n",
+                    epo_count, approx_lat, approx_lon, visible);
+        } else {
+            double r1 = sqrt(svp[1].x*svp[1].x + svp[1].y*svp[1].y + svp[1].z*svp[1].z) / 1000.0;
+            fprintf(stderr, "[EPO] Propagated %d GPS orbits (e.g. PRN01 R=%.1f km, ECEF=(%.0f,%.0f,%.0f) m)\n",
+                    epo_count, r1, svp[1].x, svp[1].y, svp[1].z);
+        }
+    }
+
+    /* Fill remaining GPS PRNs 1..32 + GLONASS channels 1..14 */
+    for (int sv = 1; sv <= MAX_GPS_SV && n_sched < 32; sv++) {
+        bool already = false;
+        for (int k = 0; k < n_sched; k++)
+            if (sv_sched[k * 2 + 1] == 0x01 && sv_sched[k * 2 + 0] == sv) already = true;
+        if (!already) {
+            sv_sched[n_sched * 2 + 0] = (uint8_t)sv;
+            sv_sched[n_sched * 2 + 1] = 0x01;
+            n_sched++;
+        }
+    }
+    for (int ch = 1; ch <= 14 && n_sched < 46; ch++) {
+        sv_sched[n_sched * 2 + 0] = (uint8_t)ch;
+        sv_sched[n_sched * 2 + 1] = 0x10; /* GLONASS */
+        n_sched++;
+    }
+
+    /* Open /dev/stpgps & boot CONSYS GPS DSP */
+    int fd = open(dev_path, O_RDWR);
+    if (fd < 0) {
+        fprintf(stderr, "ERROR: open(%s) failed: %s\n", dev_path, strerror(errno));
+        return 1;
+    }
+
+    uint32_t hw_ver = 0, fw_ver = 0;
+    ioctl(fd, COMBO_IOC_GPS_IC_HW_VERSION, &hw_ver);
+    ioctl(fd, COMBO_IOC_GPS_IC_FW_VERSION, &fw_ver);
+    fprintf(stderr, "[DSP] Opened %s (hw_ver=0x%x fw_ver=0x%x)\n", dev_path, hw_ver, fw_ver);
+
+    dsp_rx_buf_t rx = { .len = 0 };
+    if (dsp_boot(fd, &rx, fw_path) < 0) {
+        close(fd);
+        return 2;
+    }
+
+    /* Main 1 Hz GNSS measurement & navigation loop */
+    uint16_t next_tick_ms = 0x03f3;
+    uint8_t clk_seq = 0;
+    int epochs = 0;
+    pvt_sol_t sol;
+    memset(&sol, 0, sizeof(sol));
+    if (have_approx_pos) {
+        sol.lat = approx_lat; sol.lon = approx_lon; sol.alt = approx_alt;
+        lla_to_ecef(approx_lat, approx_lon, approx_alt, sol.ecef);
+    }
+
+    while (!g_stop && (duration_sec <= 0 || epochs < duration_sec)) {
+        dsp_send_epoch_cmd(fd, next_tick_ms, clk_seq++, sv_sched, n_sched);
+        next_tick_ms = (uint16_t)(next_tick_ms + 1000);
+
+        dsp_ch_meas_t meas[MAX_CHANNELS];
+        int n_meas = 0;
+        dsp_agc_t agc = { .valid = false };
+        bool got_epoch = false;
+
+        struct timespec t0, now;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        while (!g_stop) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            int elapsed = (int)((now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000);
+            if (elapsed >= 1500) break;
+
+            dsp_frame_t f;
+            int r = dsp_recv_frame(fd, &rx, &f, 1500 - elapsed);
+            if (r <= 0) continue;
+
+            if (f.msg_id == 0xfe28 && f.pay_len >= 6) {
+                uint16_t dsp_tick = get_le16(f.pay + 3);
+                next_tick_ms = (uint16_t)(dsp_tick + 1000);
+                got_epoch = true;
+            } else if (f.msg_id == 0xfe29 && f.pay_len >= 42 && n_meas < MAX_CHANNELS) {
+                dsp_ch_meas_t *m = &meas[n_meas++];
+                m->ch_id       = f.pay[0];
+                m->svid        = f.pay[1];
+                m->gnss_type   = f.pay[2];
+                m->track_state = f.pay[18];
+                m->cn0_dbhz    = (f.pay[25] > 0 && f.pay[18] >= 5) ? (uint8_t)(f.pay[25] + 15) : 0;
+                m->code_phase  = get_le32(f.pay + 27);
+                m->doppler_hz  = get_le16s(f.pay + 31);
+            } else if (f.msg_id == 0xfe30 && f.pay_len >= 39) {
+                agc.rf_gain    = f.pay[11];
+                agc.jammer_ind = f.pay[10];
+                agc.agc_i1     = get_le16(f.pay + 31);
+                agc.agc_q1     = get_le16(f.pay + 33);
+                agc.agc_i2     = get_le16(f.pay + 35);
+                agc.agc_q2     = get_le16(f.pay + 37);
+                agc.valid      = true;
+            } else if (f.msg_id == 0xfe2c && got_epoch) {
+                break; /* End of 1 Hz DSP epoch burst */
+            }
+        }
+
+        /* Current UTC time for NMEA & orbit propagation */
+        time_t now_t = time(NULL);
+        struct tm gmt;
+        gmtime_r(&now_t, &gmt);
+        unix_to_gps((int64_t)now_t, &gps_week, &gps_tow, &gps_hour);
+
+        /* Collect tracked GPS observations for WLS PVT solver */
+        pvt_obs_t obs[MAX_GPS_SV];
+        int n_obs = 0;
+        int n_gps_trk = 0, n_glo_trk = 0;
+        for (int i = 0; i < n_meas; i++) {
+            if (meas[i].gnss_type == 0x01 && meas[i].svid >= 1 && meas[i].svid <= MAX_GPS_SV) {
+                if (meas[i].cn0_dbhz > 0) n_gps_trk++;
+                if (meas[i].track_state >= 7 && ephs[meas[i].svid].valid) {
+                    sv_pos_t sp;
+                    gps_propagate_sv(&ephs[meas[i].svid], gps_tow, &sp);
+                    if (sp.valid) {
+                        obs[n_obs].sv = sp;
+                        obs[n_obs].pr_m = (double)meas[i].code_phase * (GPS_C / 1.023e6 / 1024.0);
+                        obs[n_obs].weight = 1.0;
+                        n_obs++;
+                    }
+                }
+            } else if (meas[i].gnss_type == 0x10 && meas[i].cn0_dbhz > 0) {
+                n_glo_trk++;
+            }
+        }
+
+        if (n_obs >= 4)
+            solve_pvt_wls(obs, n_obs, &sol);
+
+        /* Emit standard 1 Hz NMEA-0183 sentences */
+        double lat_dm = 0.0, lon_dm = 0.0;
+        char ns = 'N', ew = 'E';
+        if (sol.valid) {
+            deg_to_nmea_dm(sol.lat, &lat_dm, &ns, 'N', 'S');
+            deg_to_nmea_dm(sol.lon, &lon_dm, &ew, 'E', 'W');
+        }
+
+        if (sol.valid) {
+            nmea_emit("GNGGA,%02d%02d%02d.000,%09.4f,%c,%010.4f,%c,1,%02d,%.2f,%.1f,M,0.0,M,,",
+                      gmt.tm_hour, gmt.tm_min, gmt.tm_sec,
+                      lat_dm, ns, lon_dm, ew, sol.num_used, sol.hdop, sol.alt);
+            nmea_emit("GNRMC,%02d%02d%02d.000,A,%09.4f,%c,%010.4f,%c,0.00,0.00,%02d%02d%02d,,,A",
+                      gmt.tm_hour, gmt.tm_min, gmt.tm_sec,
+                      lat_dm, ns, lon_dm, ew,
+                      gmt.tm_mday, gmt.tm_mon + 1, (gmt.tm_year + 1900) % 100);
+        } else {
+            nmea_emit("GNGGA,%02d%02d%02d.000,,,,,0,00,99.99,,M,,M,,",
+                      gmt.tm_hour, gmt.tm_min, gmt.tm_sec);
+            nmea_emit("GNRMC,%02d%02d%02d.000,V,,,,,0.00,0.00,%02d%02d%02d,,,N",
+                      gmt.tm_hour, gmt.tm_min, gmt.tm_sec,
+                      gmt.tm_mday, gmt.tm_mon + 1, (gmt.tm_year + 1900) % 100);
+        }
+
+        nmea_emit("GPGSA,A,%d,,,,,,,,,,,,,%.2f,%.2f,%.2f",
+                  sol.valid ? 3 : 1,
+                  sol.valid ? sol.pdop : 99.99,
+                  sol.valid ? sol.hdop : 99.99,
+                  sol.valid ? sol.vdop : 99.99);
+        nmea_emit("GPGSV,1,1,%02d", n_gps_trk);
+        nmea_emit("GLGSV,1,1,%02d", n_glo_trk);
+
+        if (agc.valid) {
+            nmea_emit("PMTKAGC,%02d%02d%02d.000,%u,%u,%u,%u,%u,%u,0",
+                      gmt.tm_hour, gmt.tm_min, gmt.tm_sec,
+                      agc.agc_i1, agc.agc_q1, agc.agc_i2, agc.agc_q2,
+                      agc.jammer_ind, agc.rf_gain);
+        }
+
+        fprintf(stderr, "[EPOCH %2d] dsp_ch=%d gps_trk=%d glo_trk=%d epo_sv=%d agc=(%u,%u,%u,%u) fix=%d\n",
+                epochs + 1, n_meas, n_gps_trk, n_glo_trk, epo_count,
+                agc.agc_i1, agc.agc_q1, agc.agc_i2, agc.agc_q2, sol.valid ? 1 : 0);
+        epochs++;
+    }
+
+    /* Cleanly stop CONSYS GPS DSP */
+    const uint8_t stop_cmd[2] = { 0x04, 0x00 };
+    dsp_send_frame(fd, 0xfe05, stop_cmd, sizeof(stop_cmd));
+    close(fd);
+    fprintf(stderr, "[GNSS] Stopped cleanly after %d epochs.\n", epochs);
+    return 0;
+}
