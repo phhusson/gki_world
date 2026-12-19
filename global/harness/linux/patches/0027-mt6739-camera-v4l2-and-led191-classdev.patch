@@ -1,0 +1,1012 @@
+diff --git a/drivers/leds/leds-mt6739-led191.c b/drivers/leds/leds-mt6739-led191.c
+index ff13b0c..e0cbca0 100644
+--- a/drivers/leds/leds-mt6739-led191.c
++++ b/drivers/leds/leds-mt6739-led191.c
+@@ -14,6 +14,7 @@
+ 
+ #include <linux/device.h>
+ #include <linux/gpio/consumer.h>
++#include <linux/leds.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+@@ -31,6 +32,7 @@ struct led191 {
+ 	struct gpio_desc *flash_en;
+ 	struct gpio_desc *flash_mode;
+ 	struct gpio_desc *af_en;
++	struct led_classdev cdev;
+ 	struct mutex lock;
+ 	enum led191_state state;
+ };
+@@ -53,6 +55,27 @@ static void led191_apply(struct led191 *led, enum led191_state state)
+ 		gpiod_set_value_cansleep(led->flash_en, 1);
+ 	}
+ 	led->state = state;
++	led->cdev.brightness = (state == LED191_OFF) ? 0 :
++			       (state == LED191_CHANNEL1) ? 1 : 2;
++}
++
++static int led191_brightness_set_blocking(struct led_classdev *cdev,
++					  enum led_brightness brightness)
++{
++	struct led191 *led = container_of(cdev, struct led191, cdev);
++	enum led191_state state;
++
++	if (brightness == 0)
++		state = LED191_OFF;
++	else if (brightness == 1)
++		state = LED191_CHANNEL1; /* torch */
++	else
++		state = LED191_CHANNEL0; /* flash */
++
++	mutex_lock(&led->lock);
++	led191_apply(led, state);
++	mutex_unlock(&led->lock);
++	return 0;
+ }
+ 
+ static ssize_t state_show(struct device *dev,
+@@ -229,7 +252,14 @@ static int led191_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	dev_info(dev, "LED191 flash/torch driver probed\n");
++	led->cdev.name = "white:flash";
++	led->cdev.max_brightness = 2;
++	led->cdev.brightness_set_blocking = led191_brightness_set_blocking;
++	ret = devm_led_classdev_register(dev, &led->cdev);
++	if (ret)
++		return ret;
++
++	dev_info(dev, "LED191 flash/torch driver probed (/sys/class/leds/white:flash)\n");
+ 	return 0;
+ }
+ 
+diff --git a/drivers/media/platform/mediatek/mt6739-camera/Kconfig b/drivers/media/platform/mediatek/mt6739-camera/Kconfig
+index a117d2e..4f4c247 100644
+--- a/drivers/media/platform/mediatek/mt6739-camera/Kconfig
++++ b/drivers/media/platform/mediatek/mt6739-camera/Kconfig
+@@ -3,8 +3,10 @@
+ config VIDEO_MT6739_CAMERA
+ 	tristate "MediaTek MT6739 front camera driver"
+ 	depends on ARCH_MEDIATEK || COMPILE_TEST
+-	depends on I2C && OF && PM
++	depends on I2C && OF && PM && VIDEO_DEV
+ 	select REGULATOR
++	select VIDEOBUF2_V4L2
++	select VIDEOBUF2_DMA_CONTIG
+ 	help
+ 	  Driver for the MT6739 front camera (GC2385 MIPI RAW10 sensor,
+ 	  MIPI CSI-2 receiver and SENINF/CAMSV capture path).
+@@ -12,8 +14,10 @@ config VIDEO_MT6739_CAMERA
+ config VIDEO_MT6739_CAMERA_GC5025
+ 	tristate "MediaTek MT6739 back camera driver (GC5025)"
+ 	depends on ARCH_MEDIATEK || COMPILE_TEST
+-	depends on I2C && OF && PM
++	depends on I2C && OF && PM && VIDEO_DEV
+ 	select REGULATOR
++	select VIDEOBUF2_V4L2
++	select VIDEOBUF2_DMA_CONTIG
+ 	help
+ 	  Driver for the MT6739 back camera (GC5025 MIPI RAW10 sensor,
+ 	  2-lane CSI port 0 receiver and SENINF/CAMSV capture path).
+diff --git a/drivers/media/platform/mediatek/mt6739-camera/Makefile b/drivers/media/platform/mediatek/mt6739-camera/Makefile
+index e59c6c3..4cd3cce 100644
+--- a/drivers/media/platform/mediatek/mt6739-camera/Makefile
++++ b/drivers/media/platform/mediatek/mt6739-camera/Makefile
+@@ -1,3 +1,3 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+-obj-$(CONFIG_VIDEO_MT6739_CAMERA) += mt6739-camera.o
++obj-$(CONFIG_VIDEO_MT6739_CAMERA) += mt6739-camera-v4l2.o mt6739-camera.o
+ obj-$(CONFIG_VIDEO_MT6739_CAMERA_GC5025) += mt6739-camera-gc5025.o
+diff --git a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c
+index 1631197..fd4a184 100644
+--- a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c
++++ b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c
+@@ -28,7 +28,9 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/kthread.h>
+ #include <linux/sysfs.h>
++#include "mt6739-camera-v4l2.h"
+ 
+ #define GC5025_REG_PAGE		0xfe
+ #define GC5025_PAGE_ZERO	0x00
+@@ -225,6 +227,8 @@ struct mt6739_cam {
+ 	u32 cap_unique;
+ 	u8 cap_min;
+ 	u8 cap_max;
++
++	struct mt6739_cam_v4l2 vcam;
+ };
+ 
+ static int cam_i2c_write(struct mt6739_cam *c, u8 reg, u8 val)
+@@ -746,6 +750,150 @@ out_stats:
+ 	return 0;
+ }
+ 
++/* V4L2 streaming callbacks */
++static int cam_v4l2_start_hw(void *priv)
++{
++	struct mt6739_cam *c = priv;
++	void __iomem *b = c->camsv;
++	int ret;
++
++	mutex_lock(&c->lock);
++	if (!c->powered) {
++		ret = cam_power_on(c);
++		if (ret)
++			goto out;
++		if (!c->chip_id)
++			cam_read_id(c);
++	}
++
++	for (u32 i = 0; i < 32; i++)
++		writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
++		       c->larb2 + LARB2_NON_SEC_CON(i));
++	writel(0, c->larb2 + LARB2_MMU_EN);
++	writel(0, c->larb2 + LARB2_MMU_EN_ALT);
++	writel(1, c->larb2 + LARB2_SW_FLAG);
++
++	ret = cam_camsv_reset(c);
++	if (ret)
++		goto out;
++
++	writel(0, b + CAMSV_MODULE_EN);
++	writel(0, b + CAMSV_IMGO_FBC);
++	writel(CAMSV_FMT_SEL_VAL, b + CAMSV_FMT_SEL);
++	writel(CAMSV_PAK_RAW10_1PIX, b + CAMSV_PAK);
++	writel(CAMSV_TG_PATH_CFG_VAL, b + CAMSV_TG_PATH_CFG);
++	writel(CAMSV_TG_SEN_MODE_VAL & ~0x1, b + CAMSV_TG_SEN_MODE);
++	writel(CAMSV_TG_VF_CON_STOP, b + CAMSV_TG_VF_CON);
++	writel(CAM_WIDTH << 16, b + CAMSV_TG_GRAB_PXL);
++	writel(CAM_HEIGHT << 16, b + CAMSV_TG_GRAB_LIN);
++	writel(CAM_BYTES_PER_LINE - 1, b + CAMSV_IMGO_XSIZE);
++	writel(CAM_HEIGHT - 1, b + CAMSV_IMGO_YSIZE);
++	writel(CAMSV_IMGO_STRIDE_BITS | CAM_BYTES_PER_LINE,
++	       b + CAMSV_IMGO_STRIDE);
++	writel(CAMSV_IMGO_CON_VAL, b + CAMSV_IMGO_CON);
++	writel(CAMSV_IMGO_CON2_VAL, b + CAMSV_IMGO_CON2);
++	writel(0, b + CAMSV_IMGO_CROP);
++	writel(0, b + CAMSV_IMGO_OFST);
++	writel(CAMSV_CLK_EN_VAL, b + CAMSV_CLK_EN);
++
++	cam_seninf_setup(c);
++	ret = cam_sensor_begin_stream(c);
++	if (!ret)
++		usleep_range(10000, 11000);
++out:
++	mutex_unlock(&c->lock);
++	return ret;
++}
++
++static int cam_v4l2_capture_frame(void *priv, dma_addr_t dma_addr)
++{
++	struct mt6739_cam *c = priv;
++	void __iomem *b = c->camsv;
++	u32 status = 0, iters = 0;
++	int ret = 0;
++
++	mutex_lock(&c->lock);
++	writel(lower_32_bits(dma_addr), b + CAMSV_IMGO_BASE);
++	(void)readl(b + CAMSV_INT_STATUS);
++	writel(CAMSV_INT_EN_VAL, b + CAMSV_INT_EN);
++	writel(CAMSV_TG_SEN_MODE_VAL, b + CAMSV_TG_SEN_MODE);
++	writel(CAMSV_TG_VF_CON_START, b + CAMSV_TG_VF_CON);
++	writel(CAMSV_MODULE_EN_VAL, b + CAMSV_MODULE_EN);
++
++	for (;;) {
++		status = readl(b + CAMSV_INT_STATUS);
++		if (status & CAMSV_INT_PASS1_DON)
++			break;
++		if (kthread_should_stop() || iters >= 500) {
++			ret = -ETIMEDOUT;
++			break;
++		}
++		usleep_range(1000, 1100);
++		iters++;
++	}
++
++	writel(0, b + CAMSV_INT_EN);
++	writel(CAMSV_TG_VF_CON_STOP, b + CAMSV_TG_VF_CON);
++	writel(CAMSV_TG_SEN_MODE_VAL & ~0x1, b + CAMSV_TG_SEN_MODE);
++	writel(0, b + CAMSV_MODULE_EN);
++	mutex_unlock(&c->lock);
++	return ret;
++}
++
++static void cam_v4l2_stop_hw(void *priv)
++{
++	struct mt6739_cam *c = priv;
++	void __iomem *b = c->camsv;
++
++	mutex_lock(&c->lock);
++	cam_sensor_end_stream(c);
++	writel(0, b + CAMSV_INT_EN);
++	writel(CAMSV_TG_VF_CON_STOP, b + CAMSV_TG_VF_CON);
++	writel(CAMSV_TG_SEN_MODE_VAL & ~0x1, b + CAMSV_TG_SEN_MODE);
++	writel(0, b + CAMSV_MODULE_EN);
++	mutex_unlock(&c->lock);
++}
++
++static int cam_v4l2_set_exposure(void *priv, s32 val)
++{
++	struct mt6739_cam *c = priv;
++	int ret = 0;
++
++	mutex_lock(&c->lock);
++	if (c->powered) {
++		ret = cam_i2c_write(c, 0xfe, 0x00);
++		if (!ret)
++			ret = cam_i2c_write(c, 0x03, (val >> 8) & 0x3f);
++		if (!ret)
++			ret = cam_i2c_write(c, 0x04, val & 0xff);
++	}
++	mutex_unlock(&c->lock);
++	return ret;
++}
++
++static int cam_v4l2_set_gain(void *priv, s32 val)
++{
++	struct mt6739_cam *c = priv;
++	int ret = 0;
++
++	mutex_lock(&c->lock);
++	if (c->powered) {
++		ret = cam_i2c_write(c, 0xfe, 0x00);
++		if (!ret)
++			ret = cam_i2c_write(c, 0xb6, val & 0x0f);
++	}
++	mutex_unlock(&c->lock);
++	return ret;
++}
++
++static const struct mt6739_cam_v4l2_ops cam_back_v4l2_ops = {
++	.start_hw      = cam_v4l2_start_hw,
++	.capture_frame = cam_v4l2_capture_frame,
++	.stop_hw       = cam_v4l2_stop_hw,
++	.set_exposure  = cam_v4l2_set_exposure,
++	.set_gain      = cam_v4l2_set_gain,
++};
++
+ /* Sysfs interface */
+ static ssize_t chip_id_show(struct device *dev,
+ 			    struct device_attribute *attr, char *buf)
+@@ -1027,6 +1175,30 @@ static int cam_probe(struct platform_device *pdev)
+ 		cam_read_id(c);
+ 	mutex_unlock(&c->lock);
+ 
++	{
++		const struct mt6739_cam_v4l2_cfg vcfg = {
++			.name         = "mt6739-cam-back",
++			.card         = "MT6739 Back Camera (GC5025)",
++			.width        = CAM_WIDTH,
++			.height       = CAM_HEIGHT,
++			.bytesperline = CAM_BYTES_PER_LINE,
++			.sizeimage    = CAM_FRAME_SIZE,
++			.pixfmt       = V4L2_PIX_FMT_SRGGB10P,
++			.exp_min      = 4,
++			.exp_max      = 1960,
++			.exp_def      = 1024,
++			.gain_min     = 0,
++			.gain_max     = 15,
++			.gain_def     = 0,
++			.ops          = &cam_back_v4l2_ops,
++			.priv         = c,
++		};
++
++		ret = mt6739_cam_v4l2_register(dev, &c->vcam, &vcfg);
++		if (ret)
++			dev_warn(dev, "V4L2 register failed: %d\n", ret);
++	}
++
+ 	dev_info(dev, "back camera driver probed, mclk=%lu\n",
+ 		 clk_get_rate(c->mclk));
+ 	return 0;
+@@ -1040,6 +1212,7 @@ static void cam_remove(struct platform_device *pdev)
+ {
+ 	struct mt6739_cam *c = platform_get_drvdata(pdev);
+ 
++	mt6739_cam_v4l2_unregister(&c->vcam);
+ 	mutex_lock(&c->lock);
+ 	cam_power_off(c);
+ 	mutex_unlock(&c->lock);
+diff --git a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-v4l2.c b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-v4l2.c
+new file mode 100644
+index 0000000..c885d0b
+--- /dev/null
++++ b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-v4l2.c
+@@ -0,0 +1,415 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Shared V4L2/vb2 streaming layer for MT6739 CAMSV0 camera drivers
++ * (GC2385 front and GC5025 back).
++ */
++
++#include <linux/kthread.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/videodev2.h>
++#include <media/v4l2-ioctl.h>
++#include <media/videobuf2-dma-contig.h>
++
++#include "mt6739-camera-v4l2.h"
++
++/* Both front and back cameras share CAMSV0 hardware. */
++static DEFINE_MUTEX(mt6739_camsv0_lock);
++
++struct mt6739_cam_buf {
++	struct vb2_v4l2_buffer vb;
++	struct list_head list;
++};
++
++static int vcam_stream_thread(void *data)
++{
++	struct mt6739_cam_v4l2 *vcam = data;
++
++	while (!kthread_should_stop()) {
++		struct mt6739_cam_buf *buf = NULL;
++		unsigned long flags;
++		dma_addr_t dma_addr;
++		int ret;
++
++		wait_event_interruptible_timeout(vcam->buf_wq,
++						 kthread_should_stop() ||
++						 !list_empty(&vcam->buf_list),
++						 msecs_to_jiffies(100));
++		if (kthread_should_stop())
++			break;
++
++		spin_lock_irqsave(&vcam->buf_lock, flags);
++		if (!list_empty(&vcam->buf_list)) {
++			buf = list_first_entry(&vcam->buf_list,
++					       struct mt6739_cam_buf, list);
++			list_del(&buf->list);
++		}
++		spin_unlock_irqrestore(&vcam->buf_lock, flags);
++
++		if (!buf)
++			continue;
++
++		dma_addr = vb2_dma_contig_plane_dma_addr(&buf->vb.vb2_buf, 0);
++		ret = vcam->cfg.ops->capture_frame(vcam->cfg.priv, dma_addr);
++		if (ret) {
++			vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
++			continue;
++		}
++
++		vb2_set_plane_payload(&buf->vb.vb2_buf, 0, vcam->cfg.sizeimage);
++		buf->vb.vb2_buf.timestamp = ktime_get_ns();
++		buf->vb.sequence = vcam->sequence++;
++		buf->vb.field = V4L2_FIELD_NONE;
++		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
++	}
++
++	return 0;
++}
++
++static void vcam_return_all_buffers(struct mt6739_cam_v4l2 *vcam,
++				    enum vb2_buffer_state state)
++{
++	struct mt6739_cam_buf *buf, *tmp;
++	unsigned long flags;
++
++	spin_lock_irqsave(&vcam->buf_lock, flags);
++	list_for_each_entry_safe(buf, tmp, &vcam->buf_list, list) {
++		list_del(&buf->list);
++		vb2_buffer_done(&buf->vb.vb2_buf, state);
++	}
++	spin_unlock_irqrestore(&vcam->buf_lock, flags);
++}
++
++static int vcam_queue_setup(struct vb2_queue *q, unsigned int *nbuffers,
++			    unsigned int *nplanes, unsigned int sizes[],
++			    struct device *alloc_devs[])
++{
++	struct mt6739_cam_v4l2 *vcam = vb2_get_drv_priv(q);
++
++	if (*nbuffers < 2)
++		*nbuffers = 2;
++	if (*nplanes)
++		return sizes[0] < vcam->cfg.sizeimage ? -EINVAL : 0;
++
++	*nplanes = 1;
++	sizes[0] = vcam->cfg.sizeimage;
++	return 0;
++}
++
++static int vcam_buf_prepare(struct vb2_buffer *vb)
++{
++	struct mt6739_cam_v4l2 *vcam = vb2_get_drv_priv(vb->vb2_queue);
++
++	if (vb2_plane_size(vb, 0) < vcam->cfg.sizeimage)
++		return -EINVAL;
++	vb2_set_plane_payload(vb, 0, vcam->cfg.sizeimage);
++	return 0;
++}
++
++static void vcam_buf_queue(struct vb2_buffer *vb)
++{
++	struct mt6739_cam_v4l2 *vcam = vb2_get_drv_priv(vb->vb2_queue);
++	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
++	struct mt6739_cam_buf *buf = container_of(vbuf, struct mt6739_cam_buf, vb);
++	unsigned long flags;
++
++	spin_lock_irqsave(&vcam->buf_lock, flags);
++	list_add_tail(&buf->list, &vcam->buf_list);
++	spin_unlock_irqrestore(&vcam->buf_lock, flags);
++	wake_up_interruptible(&vcam->buf_wq);
++}
++
++static int vcam_start_streaming(struct vb2_queue *q, unsigned int count)
++{
++	struct mt6739_cam_v4l2 *vcam = vb2_get_drv_priv(q);
++	int ret;
++
++	if (!mutex_trylock(&mt6739_camsv0_lock)) {
++		vcam_return_all_buffers(vcam, VB2_BUF_STATE_QUEUED);
++		return -EBUSY;
++	}
++
++	vcam->sequence = 0;
++	ret = vcam->cfg.ops->start_hw(vcam->cfg.priv);
++	if (ret)
++		goto err_unlock;
++
++	v4l2_ctrl_handler_setup(&vcam->ctrl_handler);
++
++	vcam->streaming = true;
++	vcam->stream_thread = kthread_run(vcam_stream_thread, vcam,
++					  "%s-stream", vcam->cfg.name);
++	if (IS_ERR(vcam->stream_thread)) {
++		ret = PTR_ERR(vcam->stream_thread);
++		vcam->stream_thread = NULL;
++		vcam->streaming = false;
++		vcam->cfg.ops->stop_hw(vcam->cfg.priv);
++		goto err_unlock;
++	}
++
++	return 0;
++
++err_unlock:
++	mutex_unlock(&mt6739_camsv0_lock);
++	vcam_return_all_buffers(vcam, VB2_BUF_STATE_QUEUED);
++	return ret;
++}
++
++static void vcam_stop_streaming(struct vb2_queue *q)
++{
++	struct mt6739_cam_v4l2 *vcam = vb2_get_drv_priv(q);
++
++	if (vcam->stream_thread) {
++		kthread_stop(vcam->stream_thread);
++		vcam->stream_thread = NULL;
++	}
++	if (vcam->streaming) {
++		vcam->cfg.ops->stop_hw(vcam->cfg.priv);
++		vcam->streaming = false;
++		mutex_unlock(&mt6739_camsv0_lock);
++	}
++	vcam_return_all_buffers(vcam, VB2_BUF_STATE_ERROR);
++}
++
++static const struct vb2_ops vcam_vb2_ops = {
++	.queue_setup     = vcam_queue_setup,
++	.buf_prepare     = vcam_buf_prepare,
++	.buf_queue       = vcam_buf_queue,
++	.start_streaming = vcam_start_streaming,
++	.stop_streaming  = vcam_stop_streaming,
++	.wait_prepare    = vb2_ops_wait_prepare,
++	.wait_finish     = vb2_ops_wait_finish,
++};
++
++static int vcam_querycap(struct file *file, void *fh,
++			 struct v4l2_capability *cap)
++{
++	struct mt6739_cam_v4l2 *vcam = video_drvdata(file);
++
++	strscpy(cap->driver, vcam->cfg.name, sizeof(cap->driver));
++	strscpy(cap->card, vcam->cfg.card, sizeof(cap->card));
++	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s",
++		 dev_name(vcam->dev));
++	return 0;
++}
++
++static int vcam_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
++{
++	struct mt6739_cam_v4l2 *vcam = video_drvdata(file);
++
++	if (f->index > 0)
++		return -EINVAL;
++	f->pixelformat = vcam->cfg.pixfmt;
++	return 0;
++}
++
++static void vcam_fill_pixfmt(struct mt6739_cam_v4l2 *vcam,
++			     struct v4l2_pix_format *pix)
++{
++	pix->width = vcam->cfg.width;
++	pix->height = vcam->cfg.height;
++	pix->pixelformat = vcam->cfg.pixfmt;
++	pix->field = V4L2_FIELD_NONE;
++	pix->bytesperline = vcam->cfg.bytesperline;
++	pix->sizeimage = vcam->cfg.sizeimage;
++	pix->colorspace = V4L2_COLORSPACE_RAW;
++}
++
++static int vcam_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
++{
++	struct mt6739_cam_v4l2 *vcam = video_drvdata(file);
++
++	vcam_fill_pixfmt(vcam, &f->fmt.pix);
++	return 0;
++}
++
++static int vcam_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
++{
++	struct mt6739_cam_v4l2 *vcam = video_drvdata(file);
++
++	vcam_fill_pixfmt(vcam, &f->fmt.pix);
++	return 0;
++}
++
++static int vcam_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
++{
++	struct mt6739_cam_v4l2 *vcam = video_drvdata(file);
++
++	if (vb2_is_busy(&vcam->queue))
++		return -EBUSY;
++	vcam_fill_pixfmt(vcam, &f->fmt.pix);
++	return 0;
++}
++
++static int vcam_enum_framesizes(struct file *file, void *fh,
++				struct v4l2_frmsizeenum *fsize)
++{
++	struct mt6739_cam_v4l2 *vcam = video_drvdata(file);
++
++	if (fsize->index > 0 || fsize->pixel_format != vcam->cfg.pixfmt)
++		return -EINVAL;
++	fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
++	fsize->discrete.width = vcam->cfg.width;
++	fsize->discrete.height = vcam->cfg.height;
++	return 0;
++}
++
++static int vcam_enum_input(struct file *file, void *fh, struct v4l2_input *inp)
++{
++	struct mt6739_cam_v4l2 *vcam = video_drvdata(file);
++
++	if (inp->index > 0)
++		return -EINVAL;
++	inp->type = V4L2_INPUT_TYPE_CAMERA;
++	strscpy(inp->name, vcam->cfg.card, sizeof(inp->name));
++	return 0;
++}
++
++static int vcam_g_input(struct file *file, void *fh, unsigned int *i)
++{
++	*i = 0;
++	return 0;
++}
++
++static int vcam_s_input(struct file *file, void *fh, unsigned int i)
++{
++	return i == 0 ? 0 : -EINVAL;
++}
++
++static const struct v4l2_ioctl_ops vcam_ioctl_ops = {
++	.vidioc_querycap         = vcam_querycap,
++	.vidioc_enum_fmt_vid_cap = vcam_enum_fmt,
++	.vidioc_g_fmt_vid_cap    = vcam_g_fmt,
++	.vidioc_try_fmt_vid_cap  = vcam_try_fmt,
++	.vidioc_s_fmt_vid_cap    = vcam_s_fmt,
++	.vidioc_enum_framesizes  = vcam_enum_framesizes,
++	.vidioc_enum_input       = vcam_enum_input,
++	.vidioc_g_input          = vcam_g_input,
++	.vidioc_s_input          = vcam_s_input,
++	.vidioc_reqbufs          = vb2_ioctl_reqbufs,
++	.vidioc_querybuf         = vb2_ioctl_querybuf,
++	.vidioc_qbuf             = vb2_ioctl_qbuf,
++	.vidioc_expbuf           = vb2_ioctl_expbuf,
++	.vidioc_dqbuf            = vb2_ioctl_dqbuf,
++	.vidioc_create_bufs      = vb2_ioctl_create_bufs,
++	.vidioc_prepare_buf      = vb2_ioctl_prepare_buf,
++	.vidioc_streamon         = vb2_ioctl_streamon,
++	.vidioc_streamoff        = vb2_ioctl_streamoff,
++};
++
++static const struct v4l2_file_operations vcam_fops = {
++	.owner          = THIS_MODULE,
++	.open           = v4l2_fh_open,
++	.release        = vb2_fop_release,
++	.read           = vb2_fop_read,
++	.poll           = vb2_fop_poll,
++	.mmap           = vb2_fop_mmap,
++	.unlocked_ioctl = video_ioctl2,
++};
++
++static int vcam_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct mt6739_cam_v4l2 *vcam =
++		container_of(ctrl->handler, struct mt6739_cam_v4l2, ctrl_handler);
++
++	switch (ctrl->id) {
++	case V4L2_CID_EXPOSURE:
++		if (vcam->cfg.ops->set_exposure)
++			return vcam->cfg.ops->set_exposure(vcam->cfg.priv, ctrl->val);
++		return 0;
++	case V4L2_CID_ANALOGUE_GAIN:
++		if (vcam->cfg.ops->set_gain)
++			return vcam->cfg.ops->set_gain(vcam->cfg.priv, ctrl->val);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct v4l2_ctrl_ops vcam_ctrl_ops = {
++	.s_ctrl = vcam_s_ctrl,
++};
++
++int mt6739_cam_v4l2_register(struct device *dev,
++			     struct mt6739_cam_v4l2 *vcam,
++			     const struct mt6739_cam_v4l2_cfg *cfg)
++{
++	struct vb2_queue *q = &vcam->queue;
++	struct video_device *vdev = &vcam->vdev;
++	int ret;
++
++	vcam->dev = dev;
++	vcam->cfg = *cfg;
++	mutex_init(&vcam->lock);
++	spin_lock_init(&vcam->buf_lock);
++	INIT_LIST_HEAD(&vcam->buf_list);
++	init_waitqueue_head(&vcam->buf_wq);
++
++	ret = v4l2_device_register(dev, &vcam->v4l2_dev);
++	if (ret)
++		return ret;
++
++	v4l2_ctrl_handler_init(&vcam->ctrl_handler, 2);
++	v4l2_ctrl_new_std(&vcam->ctrl_handler, &vcam_ctrl_ops,
++			  V4L2_CID_EXPOSURE, cfg->exp_min, cfg->exp_max, 1,
++			  cfg->exp_def);
++	v4l2_ctrl_new_std(&vcam->ctrl_handler, &vcam_ctrl_ops,
++			  V4L2_CID_ANALOGUE_GAIN, cfg->gain_min, cfg->gain_max, 1,
++			  cfg->gain_def);
++	if (vcam->ctrl_handler.error) {
++		ret = vcam->ctrl_handler.error;
++		goto err_ctrl;
++	}
++	vcam->v4l2_dev.ctrl_handler = &vcam->ctrl_handler;
++
++	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	q->io_modes = VB2_MMAP | VB2_READ | VB2_DMABUF;
++	q->drv_priv = vcam;
++	q->buf_struct_size = sizeof(struct mt6739_cam_buf);
++	q->ops = &vcam_vb2_ops;
++	q->mem_ops = &vb2_dma_contig_memops;
++	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
++	q->min_queued_buffers = 1;
++	q->lock = &vcam->lock;
++	q->dev = dev;
++	ret = vb2_queue_init(q);
++	if (ret)
++		goto err_ctrl;
++
++	strscpy(vdev->name, cfg->card, sizeof(vdev->name));
++	vdev->v4l2_dev = &vcam->v4l2_dev;
++	vdev->fops = &vcam_fops;
++	vdev->ioctl_ops = &vcam_ioctl_ops;
++	vdev->release = video_device_release_empty;
++	vdev->lock = &vcam->lock;
++	vdev->queue = q;
++	vdev->device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING |
++			    V4L2_CAP_READWRITE;
++	video_set_drvdata(vdev, vcam);
++
++	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
++	if (ret)
++		goto err_ctrl;
++
++	dev_info(dev, "registered V4L2 capture /dev/video%d (%s %ux%u)\n",
++		 vdev->num, cfg->card, cfg->width, cfg->height);
++	return 0;
++
++err_ctrl:
++	v4l2_ctrl_handler_free(&vcam->ctrl_handler);
++	v4l2_device_unregister(&vcam->v4l2_dev);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mt6739_cam_v4l2_register);
++
++void mt6739_cam_v4l2_unregister(struct mt6739_cam_v4l2 *vcam)
++{
++	video_unregister_device(&vcam->vdev);
++	v4l2_ctrl_handler_free(&vcam->ctrl_handler);
++	v4l2_device_unregister(&vcam->v4l2_dev);
++}
++EXPORT_SYMBOL_GPL(mt6739_cam_v4l2_unregister);
++
++MODULE_DESCRIPTION("Shared V4L2 streaming layer for MT6739 cameras");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-v4l2.h b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-v4l2.h
+new file mode 100644
+index 0000000..afc2fbd
+--- /dev/null
++++ b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-v4l2.h
+@@ -0,0 +1,58 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __MT6739_CAMERA_V4L2_H__
++#define __MT6739_CAMERA_V4L2_H__
++
++#include <linux/device.h>
++#include <linux/types.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/videobuf2-v4l2.h>
++
++struct mt6739_cam_v4l2_ops {
++	int (*start_hw)(void *priv);
++	int (*capture_frame)(void *priv, dma_addr_t dma_addr);
++	void (*stop_hw)(void *priv);
++	int (*set_exposure)(void *priv, s32 val);
++	int (*set_gain)(void *priv, s32 val);
++};
++
++struct mt6739_cam_v4l2_cfg {
++	const char *name;
++	const char *card;
++	u32 width;
++	u32 height;
++	u32 bytesperline;
++	u32 sizeimage;
++	u32 pixfmt;
++	s32 exp_min;
++	s32 exp_max;
++	s32 exp_def;
++	s32 gain_min;
++	s32 gain_max;
++	s32 gain_def;
++	const struct mt6739_cam_v4l2_ops *ops;
++	void *priv;
++};
++
++struct mt6739_cam_v4l2 {
++	struct device *dev;
++	struct mt6739_cam_v4l2_cfg cfg;
++	struct v4l2_device v4l2_dev;
++	struct video_device vdev;
++	struct vb2_queue queue;
++	struct v4l2_ctrl_handler ctrl_handler;
++	struct mutex lock;
++	spinlock_t buf_lock;
++	struct list_head buf_list;
++	wait_queue_head_t buf_wq;
++	struct task_struct *stream_thread;
++	bool streaming;
++	u32 sequence;
++};
++
++int mt6739_cam_v4l2_register(struct device *dev,
++			     struct mt6739_cam_v4l2 *vcam,
++			     const struct mt6739_cam_v4l2_cfg *cfg);
++void mt6739_cam_v4l2_unregister(struct mt6739_cam_v4l2 *vcam);
++
++#endif /* __MT6739_CAMERA_V4L2_H__ */
+diff --git a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c
+index d02937d..acd1aa0 100644
+--- a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c
++++ b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c
+@@ -29,7 +29,9 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/kthread.h>
+ #include <linux/sysfs.h>
++#include "mt6739-camera-v4l2.h"
+ 
+ #define GC2385_REG_PAGE		0xfe
+ #define GC2385_PAGE_ZERO	0x00
+@@ -206,6 +208,8 @@ struct mt6739_cam {
+ 	u32 cap_unique;
+ 	u8 cap_min;
+ 	u8 cap_max;
++
++	struct mt6739_cam_v4l2 vcam;
+ };
+ 
+ static int cam_i2c_write(struct mt6739_cam *c, u8 reg, u8 val)
+@@ -723,6 +727,150 @@ out_stats:
+ 	return 0;
+ }
+ 
++/* V4L2 streaming callbacks */
++static int cam_v4l2_start_hw(void *priv)
++{
++	struct mt6739_cam *c = priv;
++	void __iomem *b = c->camsv;
++	int ret;
++
++	mutex_lock(&c->lock);
++	if (!c->powered) {
++		ret = cam_power_on(c);
++		if (ret)
++			goto out;
++		if (!c->chip_id)
++			cam_read_id(c);
++	}
++
++	for (u32 i = 0; i < 32; i++)
++		writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
++		       c->larb2 + LARB2_NON_SEC_CON(i));
++	writel(0, c->larb2 + LARB2_MMU_EN);
++	writel(0, c->larb2 + LARB2_MMU_EN_ALT);
++	writel(1, c->larb2 + LARB2_SW_FLAG);
++
++	ret = cam_camsv_reset(c);
++	if (ret)
++		goto out;
++
++	writel(0, b + CAMSV_MODULE_EN);
++	writel(0, b + CAMSV_IMGO_FBC);
++	writel(CAMSV_FMT_SEL_VAL, b + CAMSV_FMT_SEL);
++	writel(CAMSV_PAK_RAW10_1PIX, b + CAMSV_PAK);
++	writel(CAMSV_TG_PATH_CFG_VAL, b + CAMSV_TG_PATH_CFG);
++	writel(CAMSV_TG_SEN_MODE_VAL & ~0x1, b + CAMSV_TG_SEN_MODE);
++	writel(CAMSV_TG_VF_CON_STOP, b + CAMSV_TG_VF_CON);
++	writel(CAM_WIDTH << 16, b + CAMSV_TG_GRAB_PXL);
++	writel(CAM_HEIGHT << 16, b + CAMSV_TG_GRAB_LIN);
++	writel(CAM_BYTES_PER_LINE - 1, b + CAMSV_IMGO_XSIZE);
++	writel(CAM_HEIGHT - 1, b + CAMSV_IMGO_YSIZE);
++	writel(CAMSV_IMGO_STRIDE_BITS | CAM_BYTES_PER_LINE,
++	       b + CAMSV_IMGO_STRIDE);
++	writel(CAMSV_IMGO_CON_VAL, b + CAMSV_IMGO_CON);
++	writel(CAMSV_IMGO_CON2_VAL, b + CAMSV_IMGO_CON2);
++	writel(0, b + CAMSV_IMGO_CROP);
++	writel(0, b + CAMSV_IMGO_OFST);
++	writel(CAMSV_CLK_EN_VAL, b + CAMSV_CLK_EN);
++
++	cam_seninf_setup(c);
++	ret = cam_sensor_begin_stream(c);
++	if (!ret)
++		usleep_range(10000, 11000);
++out:
++	mutex_unlock(&c->lock);
++	return ret;
++}
++
++static int cam_v4l2_capture_frame(void *priv, dma_addr_t dma_addr)
++{
++	struct mt6739_cam *c = priv;
++	void __iomem *b = c->camsv;
++	u32 status = 0, iters = 0;
++	int ret = 0;
++
++	mutex_lock(&c->lock);
++	writel(lower_32_bits(dma_addr), b + CAMSV_IMGO_BASE);
++	(void)readl(b + CAMSV_INT_STATUS);
++	writel(CAMSV_INT_EN_VAL, b + CAMSV_INT_EN);
++	writel(CAMSV_TG_SEN_MODE_VAL, b + CAMSV_TG_SEN_MODE);
++	writel(CAMSV_TG_VF_CON_START, b + CAMSV_TG_VF_CON);
++	writel(CAMSV_MODULE_EN_VAL, b + CAMSV_MODULE_EN);
++
++	for (;;) {
++		status = readl(b + CAMSV_INT_STATUS);
++		if (status & CAMSV_INT_PASS1_DON)
++			break;
++		if (kthread_should_stop() || iters >= 500) {
++			ret = -ETIMEDOUT;
++			break;
++		}
++		usleep_range(1000, 1100);
++		iters++;
++	}
++
++	writel(0, b + CAMSV_INT_EN);
++	writel(CAMSV_TG_VF_CON_STOP, b + CAMSV_TG_VF_CON);
++	writel(CAMSV_TG_SEN_MODE_VAL & ~0x1, b + CAMSV_TG_SEN_MODE);
++	writel(0, b + CAMSV_MODULE_EN);
++	mutex_unlock(&c->lock);
++	return ret;
++}
++
++static void cam_v4l2_stop_hw(void *priv)
++{
++	struct mt6739_cam *c = priv;
++	void __iomem *b = c->camsv;
++
++	mutex_lock(&c->lock);
++	cam_sensor_end_stream(c);
++	writel(0, b + CAMSV_INT_EN);
++	writel(CAMSV_TG_VF_CON_STOP, b + CAMSV_TG_VF_CON);
++	writel(CAMSV_TG_SEN_MODE_VAL & ~0x1, b + CAMSV_TG_SEN_MODE);
++	writel(0, b + CAMSV_MODULE_EN);
++	mutex_unlock(&c->lock);
++}
++
++static int cam_v4l2_set_exposure(void *priv, s32 val)
++{
++	struct mt6739_cam *c = priv;
++	int ret = 0;
++
++	mutex_lock(&c->lock);
++	if (c->powered) {
++		ret = cam_i2c_write(c, 0xfe, 0x00);
++		if (!ret)
++			ret = cam_i2c_write(c, 0x03, (val >> 8) & 0x3f);
++		if (!ret)
++			ret = cam_i2c_write(c, 0x04, val & 0xff);
++	}
++	mutex_unlock(&c->lock);
++	return ret;
++}
++
++static int cam_v4l2_set_gain(void *priv, s32 val)
++{
++	struct mt6739_cam *c = priv;
++	int ret = 0;
++
++	mutex_lock(&c->lock);
++	if (c->powered) {
++		ret = cam_i2c_write(c, 0xfe, 0x00);
++		if (!ret)
++			ret = cam_i2c_write(c, 0xb6, val & 0x0f);
++	}
++	mutex_unlock(&c->lock);
++	return ret;
++}
++
++static const struct mt6739_cam_v4l2_ops cam_front_v4l2_ops = {
++	.start_hw      = cam_v4l2_start_hw,
++	.capture_frame = cam_v4l2_capture_frame,
++	.stop_hw       = cam_v4l2_stop_hw,
++	.set_exposure  = cam_v4l2_set_exposure,
++	.set_gain      = cam_v4l2_set_gain,
++};
++
+ /* Sysfs interface */
+ static ssize_t chip_id_show(struct device *dev,
+ 			    struct device_attribute *attr, char *buf)
+@@ -1011,6 +1159,30 @@ static int cam_probe(struct platform_device *pdev)
+ 		cam_read_id(c);
+ 	mutex_unlock(&c->lock);
+ 
++	{
++		const struct mt6739_cam_v4l2_cfg vcfg = {
++			.name         = "mt6739-cam-front",
++			.card         = "MT6739 Front Camera (GC2385)",
++			.width        = CAM_WIDTH,
++			.height       = CAM_HEIGHT,
++			.bytesperline = CAM_BYTES_PER_LINE,
++			.sizeimage    = CAM_FRAME_SIZE,
++			.pixfmt       = V4L2_PIX_FMT_SRGGB10P,
++			.exp_min      = 6,
++			.exp_max      = 1240,
++			.exp_def      = 1000,
++			.gain_min     = 0,
++			.gain_max     = 15,
++			.gain_def     = 0,
++			.ops          = &cam_front_v4l2_ops,
++			.priv         = c,
++		};
++
++		ret = mt6739_cam_v4l2_register(dev, &c->vcam, &vcfg);
++		if (ret)
++			dev_warn(dev, "V4L2 register failed: %d\n", ret);
++	}
++
+ 	dev_info(dev, "front camera driver probed, mclk=%lu\n",
+ 		 clk_get_rate(c->mclk));
+ 	return 0;
+@@ -1024,6 +1196,7 @@ static void cam_remove(struct platform_device *pdev)
+ {
+ 	struct mt6739_cam *c = platform_get_drvdata(pdev);
+ 
++	mt6739_cam_v4l2_unregister(&c->vcam);
+ 	mutex_lock(&c->lock);
+ 	cam_power_off(c);
+ 	mutex_unlock(&c->lock);
