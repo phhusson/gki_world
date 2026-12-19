@@ -1,8 +1,8 @@
 diff --git a/drivers/media/platform/qcom/Kconfig b/drivers/media/platform/qcom/Kconfig
-index 4f4d3a68e..86078b3ba 100644
+index 4f4d3a68e..468738fc7 100644
 --- a/drivers/media/platform/qcom/Kconfig
 +++ b/drivers/media/platform/qcom/Kconfig
-@@ -5,3 +5,13 @@ comment "Qualcomm media platform drivers"
+@@ -5,3 +5,15 @@ comment "Qualcomm media platform drivers"
  source "drivers/media/platform/qcom/camss/Kconfig"
  source "drivers/media/platform/qcom/iris/Kconfig"
  source "drivers/media/platform/qcom/venus/Kconfig"
@@ -13,9 +13,11 @@ index 4f4d3a68e..86078b3ba 100644
 +	depends on VIDEO_DEV && I2C && QCOM_MSM7K_RPCCALL && QCOM_MSM7K_ADSP
 +	select VIDEOBUF2_VMALLOC
 +	help
-+	  V4L2 video capture driver for the Qualcomm MSM7200A QDSP5 VFE
-+	  (Video Front End) paired with the Sharp RJ6ABA100 VGA YUV front
-+	  camera sensor on HTC Rhodium (Touch Pro2).
++	  V4L2 dual-camera video capture driver for the Qualcomm MSM7200A
++	  QDSP5 VFE (Video Front End) supporting the Sharp RJ6ABA100 VGA
++	  YUV front camera and the Micron/Aptina MT9T013 3.2MP Bayer rear
++	  camera (with hardware VFE Bayer ISP and VCM autofocus actuator)
++	  on HTC Rhodium (Touch Pro2).
 diff --git a/drivers/media/platform/qcom/Makefile b/drivers/media/platform/qcom/Makefile
 index ea2221a20..cfdfdb97a 100644
 --- a/drivers/media/platform/qcom/Makefile
@@ -27,18 +29,21 @@ index ea2221a20..cfdfdb97a 100644
 +obj-$(CONFIG_VIDEO_MSM7K_VFE) += msm7k-vfe.o
 diff --git a/drivers/media/platform/qcom/msm7k-vfe.c b/drivers/media/platform/qcom/msm7k-vfe.c
 new file mode 100644
-index 000000000..2f1fad09b
+index 000000000..6b79b91bb
 --- /dev/null
 +++ b/drivers/media/platform/qcom/msm7k-vfe.c
-@@ -0,0 +1,1105 @@
+@@ -0,0 +1,2004 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
-+ * Qualcomm MSM7200A QDSP5 VFE (Video Front End) V4L2 capture driver
-+ * with Sharp RJ6ABA100 VGA YUV422 front camera sensor support.
++ * Qualcomm MSM7200A QDSP5 VFE (Video Front End) dual-camera V4L2 capture driver
++ * supporting:
++ *   - Front VGA YUV422 camera: Sharp RJ6ABA100 (640x480 NV21/NV12)
++ *   - Rear 3.2MP Bayer camera: Micron/Aptina MT9T013 (1024x768 & 2048x1536
++ *     NV21/NV12 via QDSP5 VFE hardware Bayer ISP) + VCM autofocus actuator
 + *
-+ * Hardware sequences, QDSP5 VFETASK commands, CAM_PAD_REG routing, and
-+ * RJ6ABA100 power/init verified from HTC Rhodium WinCE CIF.dll and
-+ * adsprtossvccore.dll and live hardware capture.
++ * Hardware sequences, QDSP5 VFETASK commands, CAM_PAD_REG routing, sensor
++ * power/init, and VCM DAC encoding verified from HTC Rhodium WinCE CIF.dll
++ * and adsprtossvccore.dll and live hardware capture.
 + */
 +
 +#include <linux/bits.h>
@@ -58,7 +63,9 @@ index 000000000..2f1fad09b
 +#include <linux/soc/qcom/msm7k-rpccall.h>
 +#include <linux/spinlock.h>
 +#include <linux/swab.h>
++#include <linux/workqueue.h>
 +
++#include <media/v4l2-ctrls.h>
 +#include <media/v4l2-dev.h>
 +#include <media/v4l2-device.h>
 +#include <media/v4l2-ioctl.h>
@@ -66,6 +73,7 @@ index 000000000..2f1fad09b
 +#include <media/videobuf2-vmalloc.h>
 +
 +#include "rj6aba100_regs.h"
++#include "mt9t013_regs.h"
 +
 +/* Modem CLKREGIM ONCRPC procedures and clock IDs */
 +#define CLKREGIM_PROC_ENABLE		6
@@ -94,48 +102,82 @@ index 000000000..2f1fad09b
 +#define TLMM_SH_SELECT			0x410
 +#define TLMM_SH_DATA			0x414
 +#define TLMM_GPIO23_OUT0		0x800
++#define TLMM_GPIO23_OUT2		0x804
 +#define TLMM_GPIO23_OE0			0x810
++#define TLMM_GPIO23_OE2			0x814
++#define TLMM_GPIO23_IN2			0x838
 +#define TLMM_GPIO23_OUT5		0x850
 +#define TLMM_GPIO23_OE5			0x854
 +#define TLMM_GPIO1_OUT1			0xc00
 +#define TLMM_GPIO1_OE1			0xc08
 +
-+/* Rhodium front/rear camera control GPIOs */
++/* Rhodium front/rear camera & VCM control GPIOs */
 +#define GPIO_CAM_MCLK			15
 +#define GPIO_REAR_PWDN			30
++#define GPIO_VCM_PD			33
++#define GPIO_REAR_RST			34
 +#define GPIO_FRONT_RST			109
++
++/* I2C 7-bit addresses on i2c-0 */
++#define MT9T013_I2C_ADDR		0x36
++#define MT9T013_CHIP_ID			0x2600
++#define VCM_I2C_ADDR			0x0c
 +
 +/* QDSP5 VFETASK command IDs */
 +#define VFE_CMD_RESET			0
 +#define VFE_CMD_START			1
 +#define VFE_CMD_STOP			2
++#define VFE_CMD_UPDATE			3
 +#define VFE_CMD_CAMIF_CONFIG		4
 +#define VFE_CMD_ACTIVE_REGION		5
++#define VFE_CMD_BLACK_LEVEL		6
 +#define VFE_CMD_INPUT_CONFIG		7
 +#define VFE_CMD_OUTPUT_CLAMP		8
 +#define VFE_CMD_CHROMA_SUBSAMPLE	9
++#define VFE_CMD_DEFECT_PIXEL		10
++#define VFE_CMD_WHITE_BALANCE		11
++#define VFE_CMD_COLOR_CORRECTION	12
 +#define VFE_CMD_FRAME_SKIP		14
 +#define VFE_CMD_FOV_CROP		15
 +#define VFE_CMD_OUTPUT2_ACK		20
 +
++/* QDSP5 VFE_TABLE command IDs */
++#define VFE_TBL_AXI_OUTPUT		1
++#define VFE_TBL_RGB_GAMMA_BANK1		2
++#define VFE_TBL_RGB_GAMMA_BANK0		3
++
 +/* QDSP5 VFETASK message IDs */
 +#define VFE_MSG_RESET_ACK		0
 +#define VFE_MSG_STOP_ACK		1
++#define VFE_MSG_UPDATE_ACK		2
 +#define VFE_MSG_ILLEGAL_CMD		3
 +#define VFE_MSG_START_ACK		4
 +#define VFE_MSG_OUTPUT2			7
 +#define VFE_MSG_ERROR			13
 +
-+/* Capture geometry (Sharp RJ6ABA100 VGA YUV422 -> VFE NV21/NV12) */
-+#define VFE_WIDTH			640
-+#define VFE_HEIGHT			480
-+#define VFE_Y_SIZE			(VFE_WIDTH * VFE_HEIGHT)
-+#define VFE_UV_SIZE			(VFE_WIDTH * VFE_HEIGHT / 2)
-+#define VFE_FRAME_SIZE			(VFE_Y_SIZE + VFE_UV_SIZE)
-+#define VFE_STAGE_BUFS			3
-+
-+/* RJ6ABA100 CAMIF YUV422 input byte order (outputs semi-planar NV21) */
++/* Input format codes for VFE_CMD_INPUT_CONFIG */
++#define VFE_INPUT_BAYER_DEFAULT		1
 +#define VFE_INPUT_YUV_FMT_YCBCR		4
++
++/* VFE_CMD_START word[2] module enable bits (verified from CIF.dll & live hw) */
++#define VFE_MOD_DEMOSAIC		BIT(0)
++#define VFE_MOD_ROLLOFF			BIT(1)
++#define VFE_MOD_COLOR_CORR		BIT(2)
++#define VFE_MOD_GAMMA			BIT(3)
++#define VFE_MOD_ASF			BIT(4)
++#define VFE_MOD_ABF			BIT(5)
++#define VFE_MOD_OUTPUT			BIT(6)
++
++#define VFE_MOD_BAYER_ISP		(VFE_MOD_DEMOSAIC | VFE_MOD_COLOR_CORR | \
++					 VFE_MOD_GAMMA | VFE_MOD_OUTPUT)
++
++#define VFE_MAX_STAGE_BUFS		3
++
++enum msm7k_cam_id {
++	MSM7K_CAM_FRONT = 0,
++	MSM7K_CAM_REAR = 1,
++	MSM7K_CAM_COUNT = 2,
++};
 +
 +struct msm7k_vfe_fmt {
 +	u32 fourcc;
@@ -145,6 +187,51 @@ index 000000000..2f1fad09b
 +static const struct msm7k_vfe_fmt msm7k_vfe_formats[] = {
 +	{ .fourcc = V4L2_PIX_FMT_NV21, .swap_uv = false },
 +	{ .fourcc = V4L2_PIX_FMT_NV12, .swap_uv = true },
++};
++
++struct msm7k_vfe_mode {
++	u32 width;
++	u32 height;
++	u32 sensor_w;
++	u32 sensor_h;
++	u32 fps;
++	u32 stage_bufs;
++	u16 default_frame_lines;
++	bool full_res;
++};
++
++static const struct msm7k_vfe_mode front_modes[] = {
++	{
++		.width = 640,
++		.height = 480,
++		.sensor_w = 640 * 2,
++		.sensor_h = 480,
++		.fps = 17,
++		.stage_bufs = 3,
++	},
++};
++
++static const struct msm7k_vfe_mode rear_modes[] = {
++	{
++		.width = 1024,
++		.height = 768,
++		.sensor_w = 1044,
++		.sensor_h = 774,
++		.fps = 21,
++		.stage_bufs = 3,
++		.default_frame_lines = 861,
++		.full_res = false,
++	},
++	{
++		.width = 2048,
++		.height = 1536,
++		.sensor_w = 2064,
++		.sensor_h = 1542,
++		.fps = 8,
++		.stage_bufs = 2,
++		.default_frame_lines = 1629,
++		.full_res = true,
++	},
 +};
 +
 +static const char * const msm7k_vfe_supply_names[] = {
@@ -159,6 +246,28 @@ index 000000000..2f1fad09b
 +	struct list_head list;
 +};
 +
++struct msm7k_vfe;
++
++struct msm7k_vfe_chan {
++	struct msm7k_vfe *vfe;
++	enum msm7k_cam_id id;
++	const char *name;
++	const char *input_name;
++	const struct msm7k_vfe_mode *modes;
++	unsigned int num_modes;
++
++	struct video_device vdev;
++	struct vb2_queue queue;
++	struct v4l2_ctrl_handler ctrl_hdl;
++	struct mutex lock;		/* serializes V4L2/VB2 ioctls on this node */
++	spinlock_t buf_lock;		/* protects buf_list */
++	struct list_head buf_list;
++
++	const struct msm7k_vfe_fmt *fmt;
++	const struct msm7k_vfe_mode *mode;
++	u32 sequence;
++};
++
 +struct msm7k_vfe {
 +	struct device *dev;
 +	void __iomem *campad;
@@ -171,25 +280,43 @@ index 000000000..2f1fad09b
 +	struct msm7k_rpc *rpc;
 +	struct msm7k_adsp *adsp;
 +	struct i2c_adapter *i2c_adap;
-+	u16 sensor_addr;
++	u16 front_addr;
++	u16 rear_addr;
++	u16 vcm_addr;
 +
 +	struct regulator_bulk_data supplies[ARRAY_SIZE(msm7k_vfe_supply_names)];
 +
 +	struct v4l2_device v4l2_dev;
-+	struct video_device vdev;
-+	struct vb2_queue queue;
-+	struct mutex lock;		/* serializes V4L2/VB2 ioctls */
-+	struct mutex frame_lock;	/* serializes frame copy vs stop */
-+	spinlock_t buf_lock;		/* protects buf_list */
-+	struct list_head buf_list;
++	struct msm7k_vfe_chan chans[MSM7K_CAM_COUNT];
 +
-+	const struct msm7k_vfe_fmt *fmt;
++	struct mutex hw_lock;		/* serializes active sensor / VFE / I2C */
++	struct mutex frame_lock;	/* serializes frame copy vs stop */
++	struct msm7k_vfe_chan *active;
 +	bool streaming;
-+	u32 sequence;
 +
 +	/* Internal coherent DMA staging buffers for QDSP5 VFE AXI */
-+	void *stage_va[VFE_STAGE_BUFS];
-+	dma_addr_t stage_pa[VFE_STAGE_BUFS];
++	void *stage_va[VFE_MAX_STAGE_BUFS];
++	dma_addr_t stage_pa[VFE_MAX_STAGE_BUFS];
++	u32 stage_count;
++	size_t stage_alloc_size;
++	u32 cur_y_size;
++	u32 cur_uv_size;
++	u32 cur_frame_size;
++
++	/* Rear sensor + VCM control state */
++	u16 vcm_pos;
++	bool vcm_powered;
++	bool ae_auto;
++	u16 rear_exposure;
++	u16 rear_gain;
++	u16 wb_r;
++	u16 wb_g;
++	u16 wb_b;
++
++	/* Software AE work for rear camera */
++	struct work_struct ae_work;
++	atomic_t ae_avg_y;
++	u32 ae_frame_div;
 +
 +	/* Hardware active state tracking for clean rollback */
 +	bool sensor_on;
@@ -206,6 +333,21 @@ index 000000000..2f1fad09b
 +static inline struct msm7k_vfe_buf *to_vfe_buf(struct vb2_buffer *vb)
 +{
 +	return container_of(to_vb2_v4l2_buffer(vb), struct msm7k_vfe_buf, vb);
++}
++
++static inline u32 mode_y_size(const struct msm7k_vfe_mode *m)
++{
++	return m->width * m->height;
++}
++
++static inline u32 mode_uv_size(const struct msm7k_vfe_mode *m)
++{
++	return m->width * m->height / 2;
++}
++
++static inline u32 mode_frame_size(const struct msm7k_vfe_mode *m)
++{
++	return m->width * m->height * 3 / 2;
 +}
 +
 +static void tlmm_cfg_out(struct msm7k_vfe *vfe, int pin, u32 cfg, int val)
@@ -248,6 +390,45 @@ index 000000000..2f1fad09b
 +	regmap_update_bits(vfe->tlmm_gpio23, TLMM_GPIO23_OE0, bit, 0);
 +}
 +
++/* Recover shared i2c-0 (GPIO 60 SCL / GPIO 61 SDA) if a slave holds SDA low */
++/* Must be called with i2c_lock_bus(vfe->i2c_adap, I2C_LOCK_SEGMENT) held */
++static void msm7k_vfe_i2c0_recover_locked(struct msm7k_vfe *vfe)
++{
++	u32 in_val = 0;
++	u32 scl = BIT(60 - 43);
++	u32 sda = BIT(61 - 43);
++	int i;
++
++	regmap_read(vfe->tlmm_gpio23, TLMM_GPIO23_IN2, &in_val);
++	if (in_val & sda)
++		return;
++
++	dev_warn(vfe->dev, "i2c-0 SDA stuck low (IN2=0x%08x), pulsing 16 SCL clocks\n",
++		 in_val);
++	regmap_update_bits(vfe->tlmm_gpio23, TLMM_GPIO23_OE2, sda, 0);
++	regmap_update_bits(vfe->tlmm_gpio23, TLMM_GPIO23_OE2, scl, scl);
++	for (i = 0; i < 16; i++) {
++		regmap_update_bits(vfe->tlmm_gpio23, TLMM_GPIO23_OUT2, scl, 0);
++		udelay(20);
++		regmap_update_bits(vfe->tlmm_gpio23, TLMM_GPIO23_OUT2, scl, scl);
++		udelay(20);
++	}
++	/* Issue I2C STOP: SDA low while SCL low -> SCL high -> release SDA high */
++	regmap_update_bits(vfe->tlmm_gpio23, TLMM_GPIO23_OUT2, scl, 0);
++	udelay(10);
++	regmap_update_bits(vfe->tlmm_gpio23, TLMM_GPIO23_OUT2, sda, 0);
++	regmap_update_bits(vfe->tlmm_gpio23, TLMM_GPIO23_OE2, sda, sda);
++	udelay(10);
++	regmap_update_bits(vfe->tlmm_gpio23, TLMM_GPIO23_OUT2, scl, scl);
++	udelay(10);
++	regmap_update_bits(vfe->tlmm_gpio23, TLMM_GPIO23_OE2, scl | sda, 0);
++	udelay(10);
++
++	regmap_read(vfe->tlmm_gpio23, TLMM_GPIO23_IN2, &in_val);
++	dev_warn(vfe->dev, "i2c-0 recovery done (IN2=0x%08x sda=%u)\n",
++		 in_val, !!(in_val & sda));
++}
++
 +static int clkregim_call1(struct msm7k_vfe *vfe, u32 proc, u32 arg)
 +{
 +	u32 retw[4] = { 0 };
@@ -258,11 +439,12 @@ index 000000000..2f1fad09b
 +			      &arg, 1, retw, &nret);
 +}
 +
-+static int sensor_read_reg8(struct msm7k_vfe *vfe, u8 reg, u8 *val)
++/* Front camera (RJ6ABA100): 8-bit reg, 8-bit data */
++static int front_read_reg8(struct msm7k_vfe *vfe, u8 reg, u8 *val)
 +{
 +	struct i2c_msg msgs[2] = {
-+		{ .addr = vfe->sensor_addr, .flags = 0, .len = 1, .buf = &reg },
-+		{ .addr = vfe->sensor_addr, .flags = I2C_M_RD, .len = 1, .buf = val },
++		{ .addr = vfe->front_addr, .flags = 0, .len = 1, .buf = &reg },
++		{ .addr = vfe->front_addr, .flags = I2C_M_RD, .len = 1, .buf = val },
 +	};
 +	int ret;
 +
@@ -270,11 +452,11 @@ index 000000000..2f1fad09b
 +	return ret == 2 ? 0 : (ret < 0 ? ret : -EIO);
 +}
 +
-+static int sensor_write_reg8(struct msm7k_vfe *vfe, u8 reg, u8 val)
++static int front_write_reg8(struct msm7k_vfe *vfe, u8 reg, u8 val)
 +{
 +	u8 buf[2] = { reg, val };
 +	struct i2c_msg msg = {
-+		.addr = vfe->sensor_addr,
++		.addr = vfe->front_addr,
 +		.flags = 0,
 +		.len = 2,
 +		.buf = buf,
@@ -285,27 +467,179 @@ index 000000000..2f1fad09b
 +	return ret == 1 ? 0 : (ret < 0 ? ret : -EIO);
 +}
 +
-+static int msm7k_vfe_sensor_power_on(struct msm7k_vfe *vfe)
++/* Rear camera (MT9T013): 16-bit BE reg, 16-bit BE data */
++static int mt9t013_read16(struct msm7k_vfe *vfe, u16 reg, u16 *val)
 +{
-+	u8 id0 = 0, id1 = 0;
-+	int ret, i, pin;
++	u8 rbuf[2] = { reg >> 8, reg & 0xff };
++	u8 vbuf[2] = { 0, 0 };
++	struct i2c_msg msgs[2] = {
++		{ .addr = vfe->rear_addr, .flags = 0, .len = 2, .buf = rbuf },
++		{ .addr = vfe->rear_addr, .flags = I2C_M_RD, .len = 2, .buf = vbuf },
++	};
++	int ret;
 +
-+	ret = regulator_bulk_enable(ARRAY_SIZE(vfe->supplies), vfe->supplies);
-+	if (ret) {
-+		dev_err(vfe->dev, "failed to enable camera supplies: %d\n", ret);
-+		return ret;
++	ret = i2c_transfer(vfe->i2c_adap, msgs, 2);
++	if (ret != 2)
++		return ret < 0 ? ret : -EIO;
++	*val = ((u16)vbuf[0] << 8) | vbuf[1];
++	return 0;
++}
++
++static int mt9t013_write16(struct msm7k_vfe *vfe, u16 reg, u16 val)
++{
++	u8 buf[4] = { reg >> 8, reg & 0xff, val >> 8, val & 0xff };
++	struct i2c_msg msg = {
++		.addr = vfe->rear_addr,
++		.flags = 0,
++		.len = 4,
++		.buf = buf,
++	};
++	int ret;
++
++	ret = i2c_transfer(vfe->i2c_adap, &msg, 1);
++	return ret == 1 ? 0 : (ret < 0 ? ret : -EIO);
++}
++
++static int mt9t013_write_table(struct msm7k_vfe *vfe,
++			       const struct mt9t013_reg *regs, size_t count)
++{
++	size_t i;
++	int ret;
++
++	for (i = 0; i < count; i++) {
++		ret = mt9t013_write16(vfe, regs[i].reg, regs[i].val);
++		if (ret) {
++			msleep(5);
++			ret = mt9t013_write16(vfe, regs[i].reg, regs[i].val);
++			if (ret) {
++				dev_err(vfe->dev,
++					"MT9T013 write 0x%04x=0x%04x failed: %d\n",
++					regs[i].reg, regs[i].val, ret);
++				return ret;
++			}
++		}
 +	}
-+	vfe->sensor_on = true;
-+	msleep(20);
++	return 0;
++}
 +
-+	/* Keep rear sensor powered down; pulse front sensor reset */
-+	tlmm_cfg_out(vfe, GPIO_REAR_PWDN, 0x000, 1);
-+	tlmm_cfg_out(vfe, GPIO_FRONT_RST, 0x000, 1);
-+	msleep(5);
-+	tlmm_cfg_out(vfe, GPIO_FRONT_RST, 0x000, 0);
-+	msleep(5);
++/* Convert linear Q5 gain (32=1.0x .. 511=15.97x) to MT9T013 0x305e register.
++ * Bits [11:9] are digital gain (1 = 1.0x; 0 = 0.0x, which zeroes all pixels!). */
++static u16 mt9t013_gain_to_reg(u16 gain_q5)
++{
++	u16 analog;
 +
-+	/* Enable 24 MHz CAM_MCLK on GPIO 15 */
++	if (gain_q5 < 32)
++		gain_q5 = 32;
++	if (gain_q5 > 511)
++		gain_q5 = 511;
++	if (gain_q5 < 64)
++		analog = gain_q5;			/* 1.0x..1.97x: 0x020..0x03f */
++	else if (gain_q5 < 256)
++		analog = 0x0080 | (gain_q5 >> 1);	/* 2.0x..7.94x: 0x0a0..0x0ff */
++	else
++		analog = 0x0180 | (gain_q5 >> 2);	/* 8.0x..15.9x: 0x1c0..0x1ff */
++
++	return 0x0200 | analog;
++}
++
++static int mt9t013_apply_exp_gain(struct msm7k_vfe *vfe,
++				  const struct msm7k_vfe_mode *mode,
++				  u16 exposure, u16 gain_q5)
++{
++	u16 flines = mode->default_frame_lines;
++	u16 reg_gain = mt9t013_gain_to_reg(gain_q5);
++	int ret;
++
++	if (exposure + 8 > flines)
++		flines = exposure + 8;
++
++	ret = mt9t013_write16(vfe, 0x0104, 0x0100);
++	if (ret)
++		return ret;
++	ret = mt9t013_write16(vfe, 0x305e, reg_gain);
++	if (!ret)
++		ret = mt9t013_write16(vfe, 0x300a, flines);
++	if (!ret)
++		ret = mt9t013_write16(vfe, 0x3012, exposure);
++	if (!ret)
++		ret = mt9t013_write16(vfe, 0x0104, 0x0000);
++	return ret;
++}
++
++/* VCM autofocus actuator (I2C0 0x0c, AD5820/DW9710 10-bit DAC) */
++static int vcm_write_raw(struct msm7k_vfe *vfe, u8 b0, u8 b1)
++{
++	u8 buf[2] = { b0, b1 };
++	struct i2c_msg msg = {
++		.addr = vfe->vcm_addr,
++		.flags = 0,
++		.len = 2,
++		.buf = buf,
++	};
++	int ret, try;
++
++	for (try = 0; try < 3; try++) {
++		ret = i2c_transfer(vfe->i2c_adap, &msg, 1);
++		if (ret == 1)
++			return 0;
++		usleep_range(500, 1000);
++	}
++	return ret < 0 ? ret : -EIO;
++}
++
++static int vcm_set_pos(struct msm7k_vfe *vfe, u16 target)
++{
++	int start, step, p, ret = 0;
++
++	if (target > 255)
++		target = 255;
++
++	if (target == 0) {
++		if (vfe->vcm_powered) {
++			/* Smooth return to park before powering down coil */
++			for (step = 1; step <= 4; step++) {
++				p = vfe->vcm_pos - ((int)vfe->vcm_pos * step) / 4;
++				vcm_write_raw(vfe, (p >> 2) & 0x3f, (p << 6) & 0xc0);
++				if (step < 4)
++					msleep(1);
++			}
++			vcm_write_raw(vfe, 0x01, 0x00);
++			msleep(1);
++			tlmm_cfg_out(vfe, GPIO_VCM_PD, 0x000, 0);
++			vfe->vcm_powered = false;
++		}
++		vfe->vcm_pos = 0;
++		return 0;
++	}
++
++	if (!vfe->vcm_powered) {
++		tlmm_cfg_out(vfe, GPIO_VCM_PD, 0x000, 1);
++		usleep_range(1500, 2500);
++		vfe->vcm_powered = true;
++		vfe->vcm_pos = 0;
++	}
++
++	start = vfe->vcm_pos;
++	for (step = 1; step <= 4; step++) {
++		p = start + (((int)target - start) * step) / 4;
++		if (p < 0)
++			p = 0;
++		if (p > 255)
++			p = 255;
++		ret = vcm_write_raw(vfe, (p >> 2) & 0x3f, (p << 6) & 0xc0);
++		if (ret)
++			return ret;
++		vfe->vcm_pos = (u16)p;
++		if (step < 4)
++			msleep(1);
++	}
++	return 0;
++}
++
++static int msm7k_vfe_enable_mclk(struct msm7k_vfe *vfe)
++{
++	int ret;
++
 +	regmap_update_bits(vfe->clkc, CLK_CTL_CAMCLK_NS, BIT(11), BIT(11));
 +	tlmm_cfg_out(vfe, GPIO_CAM_MCLK, 0x1c4, 0);
 +	ret = clkregim_call1(vfe, CLKREGIM_PROC_SEL_CAMCLK, 24000000);
@@ -316,21 +650,56 @@ index 000000000..2f1fad09b
 +	regmap_update_bits(vfe->clkc, CLK_CTL_CAMCLK_NS,
 +			   BIT(11) | BIT(8), BIT(11) | BIT(8));
 +	msleep(5);
++	return 0;
++}
++
++static int msm7k_vfe_front_power_on(struct msm7k_vfe *vfe)
++{
++	u8 id0 = 0, id1 = 0;
++	int ret, i, pin;
++
++	/* Serialize power/reset transitions against shared i2c-0 traffic */
++	i2c_lock_bus(vfe->i2c_adap, I2C_LOCK_SEGMENT);
++	ret = regulator_bulk_enable(ARRAY_SIZE(vfe->supplies), vfe->supplies);
++	if (ret) {
++		i2c_unlock_bus(vfe->i2c_adap, I2C_LOCK_SEGMENT);
++		dev_err(vfe->dev, "failed to enable camera supplies: %d\n", ret);
++		return ret;
++	}
++	vfe->sensor_on = true;
++	msleep(20);
++
++	/* Keep rear sensor in standby (RST high, PWDN high) and VCM off */
++	tlmm_cfg_out(vfe, GPIO_VCM_PD, 0x000, 0);
++	tlmm_cfg_out(vfe, GPIO_REAR_RST, 0x000, 1);
++	tlmm_cfg_out(vfe, GPIO_REAR_PWDN, 0x000, 1);
++	tlmm_cfg_out(vfe, GPIO_FRONT_RST, 0x000, 1);
++	msleep(5);
++	tlmm_cfg_out(vfe, GPIO_FRONT_RST, 0x000, 0);
++	msleep(5);
++
++	ret = msm7k_vfe_enable_mclk(vfe);
++	if (ret) {
++		i2c_unlock_bus(vfe->i2c_adap, I2C_LOCK_SEGMENT);
++		return ret;
++	}
 +
 +	/* Release front sensor reset */
 +	tlmm_cfg_out(vfe, GPIO_FRONT_RST, 0x000, 1);
 +	msleep(20);
++	msm7k_vfe_i2c0_recover_locked(vfe);
++	i2c_unlock_bus(vfe->i2c_adap, I2C_LOCK_SEGMENT);
 +
 +	/* Configure CAMIF parallel data/sync pins (GPIO 0..14) as ALT1 inputs */
 +	for (pin = 0; pin <= 14; pin++)
 +		tlmm_cfg_in(vfe, pin, 0x004);
 +
 +	/* Select bank 1 and verify RJ6ABA100 chip ID (0x5030) */
-+	ret = sensor_write_reg8(vfe, 0x03, 0x01);
++	ret = front_write_reg8(vfe, 0x03, 0x01);
 +	if (!ret)
-+		ret = sensor_read_reg8(vfe, 0x00, &id0);
++		ret = front_read_reg8(vfe, 0x00, &id0);
 +	if (!ret)
-+		ret = sensor_read_reg8(vfe, 0x01, &id1);
++		ret = front_read_reg8(vfe, 0x01, &id1);
 +	if (ret || id0 != 0x50 || id1 != 0x30) {
 +		dev_err(vfe->dev, "RJ6ABA100 ID mismatch: 0x%02x%02x (ret=%d)\n",
 +			id0, id1, ret);
@@ -342,13 +711,13 @@ index 000000000..2f1fad09b
 +		u8 reg = rj6aba100_init_regs[i].reg;
 +		u8 val = rj6aba100_init_regs[i].val;
 +
-+		ret = sensor_write_reg8(vfe, reg, val);
++		ret = front_write_reg8(vfe, reg, val);
 +		if (ret) {
 +			msleep(5);
-+			ret = sensor_write_reg8(vfe, reg, val);
++			ret = front_write_reg8(vfe, reg, val);
 +			if (ret) {
 +				dev_err(vfe->dev,
-+					"sensor init failed at idx=%d (0x%02x=0x%02x): %d\n",
++					"front sensor init failed at idx=%d (0x%02x=0x%02x): %d\n",
 +					i, reg, val, ret);
 +				return ret;
 +			}
@@ -362,19 +731,232 @@ index 000000000..2f1fad09b
 +	return 0;
 +}
 +
++static int msm7k_vfe_rear_power_on(struct msm7k_vfe *vfe,
++				   const struct msm7k_vfe_mode *mode)
++{
++	u16 chip_id = 0;
++	int ret, pin;
++
++	/* Serialize power/reset transitions against shared i2c-0 traffic */
++	i2c_lock_bus(vfe->i2c_adap, I2C_LOCK_SEGMENT);
++	ret = regulator_bulk_enable(ARRAY_SIZE(vfe->supplies), vfe->supplies);
++	if (ret) {
++		i2c_unlock_bus(vfe->i2c_adap, I2C_LOCK_SEGMENT);
++		dev_err(vfe->dev, "failed to enable camera supplies: %d\n", ret);
++		return ret;
++	}
++	vfe->sensor_on = true;
++	msleep(20);
++
++	/* Keep front sensor in reset; power up MT9T013 (DevPowerUpMainSensor) */
++	tlmm_cfg_out(vfe, GPIO_FRONT_RST, 0x000, 0);
++	tlmm_cfg_out(vfe, GPIO_VCM_PD, 0x000, 0);
++	vfe->vcm_powered = false;
++
++	tlmm_cfg_out(vfe, GPIO_REAR_RST, 0x000, 1);
++	msleep(2);
++	tlmm_cfg_out(vfe, GPIO_REAR_PWDN, 0x000, 0);
++	msleep(2);
++
++	ret = msm7k_vfe_enable_mclk(vfe);
++	if (ret) {
++		i2c_unlock_bus(vfe->i2c_adap, I2C_LOCK_SEGMENT);
++		return ret;
++	}
++
++	/* Hardware reset pulse on GPIO 34 (active low) */
++	tlmm_cfg_out(vfe, GPIO_REAR_RST, 0x000, 0);
++	msleep(5);
++	tlmm_cfg_out(vfe, GPIO_REAR_RST, 0x000, 1);
++	msleep(5);
++
++	/* Configure CAMIF parallel data/sync pins (GPIO 0..14) as ALT1 inputs */
++	for (pin = 0; pin <= 14; pin++)
++		tlmm_cfg_in(vfe, pin, 0x005);
++
++	msm7k_vfe_i2c0_recover_locked(vfe);
++	i2c_unlock_bus(vfe->i2c_adap, I2C_LOCK_SEGMENT);
++
++	/* MT9T013 soft reset and chip ID verification (0x2600) */
++	ret = mt9t013_write16(vfe, 0x301a, 0x0009);
++	if (ret) {
++		dev_err(vfe->dev, "MT9T013 soft reset I2C write failed: %d\n", ret);
++		return ret;
++	}
++	msleep(66);
++
++	ret = mt9t013_read16(vfe, 0x0000, &chip_id);
++	if (ret || chip_id != MT9T013_CHIP_ID) {
++		dev_err(vfe->dev, "MT9T013 ID mismatch: 0x%04x (ret=%d)\n",
++			chip_id, ret);
++		return ret ? ret : -ENODEV;
++	}
++	dev_info(vfe->dev, "MT9T013 detected (ID=0x%04x), configuring %ux%u\n",
++		 chip_id, mode->width, mode->height);
++
++	/* Pad slew rate and SMIA config */
++	ret = mt9t013_write16(vfe, 0x306e, 0x7480);
++	if (!ret)
++		ret = mt9t013_write16(vfe, 0x3064, 0x0805);
++	if (!ret)
++		ret = mt9t013_write16(vfe, 0x301a, 0x10c8);
++	if (ret)
++		return ret;
++	msleep(66);
++
++	/* PLL (24 MHz -> 64 MHz PCLK) + analog tuning + resolution mode */
++	ret = mt9t013_write_table(vfe, mt9t013_pll_analog_regs,
++				  ARRAY_SIZE(mt9t013_pll_analog_regs));
++	if (ret)
++		return ret;
++
++	if (mode->full_res)
++		ret = mt9t013_write_table(vfe, mt9t013_full_regs,
++					  ARRAY_SIZE(mt9t013_full_regs));
++	else
++		ret = mt9t013_write_table(vfe, mt9t013_preview_regs,
++					  ARRAY_SIZE(mt9t013_preview_regs));
++	if (ret)
++		return ret;
++
++	/* Release grouped hold and start sensor streaming */
++	ret = mt9t013_write16(vfe, 0x0104, 0x0000);
++	if (!ret)
++		ret = mt9t013_write16(vfe, 0x301a, 0x10cc);
++	if (ret)
++		return ret;
++	msleep(66);
++
++	/* Apply exposure/gain */
++	mt9t013_apply_exp_gain(vfe, mode, vfe->rear_exposure, vfe->rear_gain);
++	if (vfe->vcm_pos > 0) {
++		u16 target = vfe->vcm_pos;
++
++		vfe->vcm_pos = 0;
++		ret = vcm_set_pos(vfe, target);
++		if (ret)
++			dev_warn(vfe->dev, "VCM init move to %u failed: %d\n",
++				 target, ret);
++	} else {
++		/* Brief park pulse matching CIF.dll camsensor_mt9t013_init */
++		tlmm_cfg_out(vfe, GPIO_VCM_PD, 0x000, 1);
++		usleep_range(1500, 2500);
++		ret = vcm_write_raw(vfe, 0x01, 0x00);
++		if (ret)
++			dev_warn(vfe->dev, "VCM probe/park NACK: %d\n", ret);
++		else
++			dev_info(vfe->dev, "VCM autofocus actuator ACK at I2C0 0x%02x\n",
++				 vfe->vcm_addr);
++		tlmm_cfg_out(vfe, GPIO_VCM_PD, 0x000, 0);
++		vfe->vcm_powered = false;
++	}
++
++	return 0;
++}
++
 +static void msm7k_vfe_sensor_power_off(struct msm7k_vfe *vfe)
 +{
++	int pin;
++
 +	if (!vfe->sensor_on)
 +		return;
 +
-+	/* Stop MCLK, assert front reset, keep rear PWDN high so I2C0 stays clean */
++	/* Park VCM cleanly if active */
++	if (vfe->vcm_powered) {
++		u16 saved = vfe->vcm_pos;
++
++		vcm_set_pos(vfe, 0);
++		vfe->vcm_pos = saved;
++	}
++
++	/* Stop rear sensor streaming & tristate pads (CIF.dll MT9D013_Sensor_Suspend) */
++	if (vfe->active && vfe->active->id == MSM7K_CAM_REAR)
++		mt9t013_write16(vfe, 0x301a, 0x1008);
++
++	/* Stop MCLK, enter standby while rails are still up, park CAMIF pins */
++	i2c_lock_bus(vfe->i2c_adap, I2C_LOCK_SEGMENT);
 +	tlmm_cfg_out(vfe, GPIO_CAM_MCLK, 0x1c0, 0);
 +	regmap_update_bits(vfe->clkc, CLK_CTL_CAMCLK_NS, BIT(11) | BIT(8), 0);
++	tlmm_cfg_out(vfe, GPIO_VCM_PD, 0x000, 0);
 +	tlmm_cfg_out(vfe, GPIO_FRONT_RST, 0x000, 0);
 +	tlmm_cfg_out(vfe, GPIO_REAR_PWDN, 0x000, 1);
++	for (pin = 0; pin <= 14; pin++)
++		tlmm_cfg_in(vfe, pin, 0x001);
++	msleep(2);
 +
 +	regulator_bulk_disable(ARRAY_SIZE(vfe->supplies), vfe->supplies);
++	msleep(5);
++	msm7k_vfe_i2c0_recover_locked(vfe);
++	i2c_unlock_bus(vfe->i2c_adap, I2C_LOCK_SEGMENT);
++
++	/* Keep GPIO_REAR_RST=1 and GPIO_REAR_PWDN=1 (vreg_wlan stays always-on;
++	 * driving GPIO_REAR_RST low pulls shared i2c-0 SDA low). */
 +	vfe->sensor_on = false;
++}
++
++static void msm7k_vfe_ae_work(struct work_struct *work)
++{
++	struct msm7k_vfe *vfe = container_of(work, struct msm7k_vfe, ae_work);
++	int avg_y = atomic_read(&vfe->ae_avg_y);
++	u32 exp, gain;
++
++	mutex_lock(&vfe->hw_lock);
++	if (!vfe->streaming || !vfe->active ||
++	    vfe->active->id != MSM7K_CAM_REAR || !vfe->ae_auto) {
++		mutex_unlock(&vfe->hw_lock);
++		return;
++	}
++
++	/* Target mean Y = 115 (deadband 92..138) */
++	if (avg_y >= 92 && avg_y <= 138) {
++		mutex_unlock(&vfe->hw_lock);
++		return;
++	}
++
++	exp = vfe->rear_exposure;
++	gain = vfe->rear_gain;
++
++	if (avg_y < 92) {
++		u32 step = avg_y < 40 ? 45 : 20;
++
++		if (exp < 1400) {
++			exp = min_t(u32, 1400, exp + max_t(u32, 16, exp * step / 100));
++		} else if (gain < 511) {
++			gain = min_t(u32, 511, gain + max_t(u32, 8, gain / 4));
++		}
++	} else {
++		u32 step = avg_y > 190 ? 35 : 18;
++
++		if (gain > 32) {
++			gain = max_t(u32, 32, gain - max_t(u32, 8, gain / 4));
++		} else if (exp > 16) {
++			exp = max_t(u32, 16, exp - max_t(u32, 8, exp * step / 100));
++		}
++	}
++
++	if (exp != vfe->rear_exposure || gain != vfe->rear_gain) {
++		if (!mt9t013_apply_exp_gain(vfe, vfe->active->mode, exp, gain)) {
++			vfe->rear_exposure = (u16)exp;
++			vfe->rear_gain = (u16)gain;
++		}
++	}
++	mutex_unlock(&vfe->hw_lock);
++}
++
++static u32 msm7k_vfe_sample_luma(const u8 *y_plane, u32 w, u32 h)
++{
++	u32 sum = 0, cnt = 0;
++	u32 gx, gy;
++
++	for (gy = 2; gy < 10; gy++) {
++		const u8 *row = y_plane + (gy * h / 12) * w;
++
++		for (gx = 2; gx < 14; gx++) {
++			sum += row[gx * w / 16];
++			cnt++;
++		}
++	}
++	return cnt ? (sum / cnt) : 115;
 +}
 +
 +static void msm7k_vfe_msg_cb(void *priv, u8 task_id, u8 msg_id,
@@ -409,13 +991,14 @@ index 000000000..2f1fad09b
 +	}
 +
 +	mutex_lock(&vfe->frame_lock);
-+	if (vfe->streaming) {
++	if (vfe->streaming && vfe->active) {
++		struct msm7k_vfe_chan *chan = vfe->active;
 +		struct msm7k_vfe_buf *buf = NULL;
 +		unsigned long flags;
 +		int idx = -1;
-+		int i;
++		u32 i;
 +
-+		for (i = 0; i < VFE_STAGE_BUFS; i++) {
++		for (i = 0; i < vfe->stage_count; i++) {
 +			if (w0 == (u32)vfe->stage_pa[i]) {
 +				idx = i;
 +				break;
@@ -423,14 +1006,24 @@ index 000000000..2f1fad09b
 +		}
 +
 +		if (idx >= 0) {
-+			spin_lock_irqsave(&vfe->buf_lock, flags);
-+			if (!list_empty(&vfe->buf_list)) {
-+				buf = list_first_entry(&vfe->buf_list,
++			/* Trigger lightweight software AE every 3rd frame on rear cam */
++			if (chan->id == MSM7K_CAM_REAR && vfe->ae_auto &&
++			    (++vfe->ae_frame_div % 3 == 0)) {
++				u32 avg = msm7k_vfe_sample_luma(vfe->stage_va[idx],
++								chan->mode->width,
++								chan->mode->height);
++				atomic_set(&vfe->ae_avg_y, (int)avg);
++				schedule_work(&vfe->ae_work);
++			}
++
++			spin_lock_irqsave(&chan->buf_lock, flags);
++			if (!list_empty(&chan->buf_list)) {
++				buf = list_first_entry(&chan->buf_list,
 +						       struct msm7k_vfe_buf,
 +						       list);
 +				list_del(&buf->list);
 +			}
-+			spin_unlock_irqrestore(&vfe->buf_lock, flags);
++			spin_unlock_irqrestore(&chan->buf_lock, flags);
 +		}
 +
 +		if (buf) {
@@ -439,23 +1032,23 @@ index 000000000..2f1fad09b
 +			if (dst) {
 +				const u8 *src = vfe->stage_va[idx];
 +
-+				if (vfe->fmt->swap_uv) {
-+					const u16 *suv = (const u16 *)(src + VFE_Y_SIZE);
-+					u16 *duv = (u16 *)(dst + VFE_Y_SIZE);
-+					int j;
++				if (chan->fmt->swap_uv) {
++					const u16 *suv = (const u16 *)(src + vfe->cur_y_size);
++					u16 *duv = (u16 *)(dst + vfe->cur_y_size);
++					u32 j;
 +
-+					memcpy(dst, src, VFE_Y_SIZE);
-+					for (j = 0; j < VFE_UV_SIZE / 2; j++)
++					memcpy(dst, src, vfe->cur_y_size);
++					for (j = 0; j < vfe->cur_uv_size / 2; j++)
 +						duv[j] = swab16(suv[j]);
 +				} else {
-+					memcpy(dst, src, VFE_FRAME_SIZE);
++					memcpy(dst, src, vfe->cur_frame_size);
 +				}
 +			}
 +			buf->vb.vb2_buf.timestamp = ktime_get_ns();
-+			buf->vb.sequence = vfe->sequence++;
++			buf->vb.sequence = chan->sequence++;
 +			buf->vb.field = V4L2_FIELD_NONE;
 +			vb2_set_plane_payload(&buf->vb.vb2_buf, 0,
-+					      VFE_FRAME_SIZE);
++					      vfe->cur_frame_size);
 +			vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
 +		}
 +
@@ -470,16 +1063,18 @@ index 000000000..2f1fad09b
 +
 +static void msm7k_vfe_free_staging(struct msm7k_vfe *vfe)
 +{
-+	int i;
++	u32 i;
 +
-+	for (i = 0; i < VFE_STAGE_BUFS; i++) {
++	for (i = 0; i < VFE_MAX_STAGE_BUFS; i++) {
 +		if (vfe->stage_va[i]) {
-+			dma_free_coherent(vfe->dev, PAGE_ALIGN(VFE_FRAME_SIZE),
++			dma_free_coherent(vfe->dev, vfe->stage_alloc_size,
 +					  vfe->stage_va[i], vfe->stage_pa[i]);
 +			vfe->stage_va[i] = NULL;
 +			vfe->stage_pa[i] = 0;
 +		}
 +	}
++	vfe->stage_count = 0;
++	vfe->stage_alloc_size = 0;
 +}
 +
 +static void msm7k_vfe_hw_teardown(struct msm7k_vfe *vfe)
@@ -507,37 +1102,114 @@ index 000000000..2f1fad09b
 +	msm7k_vfe_free_staging(vfe);
 +}
 +
-+static int msm7k_vfe_configure_pipeline(struct msm7k_vfe *vfe)
++static int msm7k_vfe_send_wb(struct msm7k_vfe *vfe, bool update)
 +{
++	u32 wb[2] = {
++		VFE_CMD_WHITE_BALANCE,
++		(vfe->wb_g & 0x1ffU) |
++		((vfe->wb_b & 0x1ffU) << 9) |
++		((vfe->wb_r & 0x1ffU) << 18),
++	};
++	int ret;
++
++	ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_CMD, wb, ARRAY_SIZE(wb));
++	if (!ret && update) {
++		u32 upd = VFE_CMD_UPDATE;
++
++		ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_CMD, &upd, 1);
++	}
++	return ret;
++}
++
++static int msm7k_vfe_send_bayer_isp(struct msm7k_vfe *vfe)
++{
++	/* Color Correction Matrix + BT.601 RGB->YCbCr from CIF.dll 0x10143a30 */
++	static const u32 ccm[15] = {
++		VFE_CMD_COLOR_CORRECTION,
++		0x0f6c021c, 0x00000f78,
++		0x027e0eee, 0x00000f9a,
++		0x0f660fa4, 0x000001f6,
++		1,
++		0x00800080, 0x07aa07aa,
++		0x00800080, 0x07d607d6,
++		0x00800080, 0x0096004d,
++		0x0000001d,
++	};
++	static const u32 blk[2] = { VFE_CMD_BLACK_LEVEL, 0 };
++	static const u32 defect[5] = { VFE_CMD_DEFECT_PIXEL, 0, 0, 0, 0 };
++	u32 *gamma;
++	int ret;
++
++	ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_CMD, ccm, ARRAY_SIZE(ccm));
++	if (ret)
++		return ret;
++
++	ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_CMD, blk, ARRAY_SIZE(blk));
++	if (ret)
++		return ret;
++
++	ret = msm7k_vfe_send_wb(vfe, false);
++	if (ret)
++		return ret;
++
++	ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_CMD, defect,
++				   ARRAY_SIZE(defect));
++	if (ret)
++		return ret;
++
++	gamma = kmalloc(258 * sizeof(u32), GFP_KERNEL);
++	if (!gamma)
++		return -ENOMEM;
++
++	gamma[0] = VFE_TBL_RGB_GAMMA_BANK0;
++	gamma[1] = 0;
++	memcpy(&gamma[2], vfe_rgb_gamma_lut, sizeof(vfe_rgb_gamma_lut));
++	ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_TABLE, gamma, 258);
++	if (!ret) {
++		msleep(100);
++		gamma[0] = VFE_TBL_RGB_GAMMA_BANK1;
++		ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_TABLE, gamma, 258);
++		if (!ret)
++			msleep(20);
++	}
++	kfree(gamma);
++	return ret;
++}
++
++static int msm7k_vfe_configure_pipeline(struct msm7k_vfe *vfe,
++					struct msm7k_vfe_chan *chan)
++{
++	const struct msm7k_vfe_mode *m = chan->mode;
++	bool is_bayer = (chan->id == MSM7K_CAM_REAR);
 +	u32 camif[9] = {
 +		VFE_CMD_CAMIF_CONFIG,
 +		0x00000000,
 +		0x00000000,
-+		(VFE_HEIGHT << 14) | (VFE_WIDTH * 2),
-+		(VFE_WIDTH * 2) - 1,
-+		VFE_HEIGHT - 1,
++		(m->sensor_h << 14) | m->sensor_w,
++		m->sensor_w - 1,
++		m->sensor_h - 1,
 +		0xffffffff,
 +		0x00000000,
 +		0x0fffffff,
 +	};
 +	u32 active[3] = {
 +		VFE_CMD_ACTIVE_REGION,
-+		(VFE_WIDTH * 2) - 1,
-+		VFE_HEIGHT - 1,
++		m->sensor_w - 1,
++		m->sensor_h - 1,
 +	};
 +	u32 input[4] = {
 +		VFE_CMD_INPUT_CONFIG,
-+		VFE_INPUT_YUV_FMT_YCBCR,
++		is_bayer ? VFE_INPUT_BAYER_DEFAULT : VFE_INPUT_YUV_FMT_YCBCR,
 +		0x00800080,
 +		0x00800080,
 +	};
-+	u32 fov[3] = { VFE_CMD_FOV_CROP, VFE_WIDTH - 1, VFE_HEIGHT - 1 };
++	u32 fov[3] = { VFE_CMD_FOV_CROP, m->width - 1, m->height - 1 };
 +	u32 fskip[3] = { VFE_CMD_FRAME_SKIP, 0x3fffffff, 0x3fffffff };
 +	u32 clamp[3] = { VFE_CMD_OUTPUT_CLAMP, 0x00ffffff, 0x00000000 };
 +	u32 csub[2] = { VFE_CMD_CHROMA_SUBSAMPLE, 1 };
 +	u32 scale2[73];
 +	u32 axi[42];
-+	u32 w64 = VFE_WIDTH / 8;
++	u32 w64 = m->width / 8;
 +	int ret, i;
 +
 +	ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_CMD, camif,
@@ -569,96 +1241,133 @@ index 000000000..2f1fad09b
 +	if (ret)
 +		return ret;
 +
-+	/* Output2 1:1 bypass scaler (640x480) */
++	/* Output2 1:1 bypass scaler */
 +	memset(scale2, 0, sizeof(scale2));
 +	scale2[0] = 1;
 +	scale2[1] = 0;
-+	scale2[2] = (VFE_HEIGHT << 16) | VFE_WIDTH;
-+	scale2[3] = (VFE_HEIGHT << 16) | VFE_WIDTH;
-+	scale2[4] = (VFE_HEIGHT << 16) | VFE_WIDTH;
-+	scale2[5] = (VFE_HEIGHT << 16) | VFE_WIDTH;
-+	scale2[7] = ((VFE_HEIGHT << 16) | VFE_WIDTH) | BIT(31);
-+	scale2[8] = (VFE_HEIGHT << 16) | VFE_WIDTH;
++	scale2[2] = (m->height << 16) | m->width;
++	scale2[3] = (m->height << 16) | m->width;
++	scale2[4] = (m->height << 16) | m->width;
++	scale2[5] = (m->height << 16) | m->width;
++	scale2[7] = ((m->height << 16) | m->width) | BIT(31);
++	scale2[8] = (m->height << 16) | m->width;
 +	ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_SCALE, scale2,
 +				   ARRAY_SIZE(scale2));
 +	if (ret)
 +		return ret;
 +
-+	/* AXI Output2 only (semi-planar 4:2:0, 8-slot ring over 3 staging bufs) */
++	/* AXI Output2 only (semi-planar 4:2:0, 8-slot ring over staging bufs) */
 +	memset(axi, 0, sizeof(axi));
-+	axi[0] = 1;
++	axi[0] = VFE_TBL_AXI_OUTPUT;
 +	axi[1] = 1;
-+	axi[6] = (w64 << 16) | VFE_HEIGHT;
-+	axi[7] = (w64 << 14) | (VFE_HEIGHT << 2) | 1;
-+	axi[8] = (w64 << 16) | (VFE_HEIGHT / 2);
-+	axi[9] = (w64 << 14) | ((VFE_HEIGHT / 2) << 2) | 1;
++	axi[6] = (w64 << 16) | m->height;
++	axi[7] = (w64 << 14) | (m->height << 2) | 1;
++	axi[8] = (w64 << 16) | (m->height / 2);
++	axi[9] = (w64 << 14) | ((m->height / 2) << 2) | 1;
 +	for (i = 0; i < 8; i++) {
-+		int b = i % VFE_STAGE_BUFS;
++		u32 b = i % vfe->stage_count;
 +
 +		axi[26 + i * 2] = (u32)vfe->stage_pa[b];
-+		axi[26 + i * 2 + 1] = (u32)vfe->stage_pa[b] + VFE_Y_SIZE;
++		axi[26 + i * 2 + 1] = (u32)vfe->stage_pa[b] + vfe->cur_y_size;
 +	}
-+	return msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_TABLE, axi,
-+				    ARRAY_SIZE(axi));
++	ret = msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_TABLE, axi,
++				   ARRAY_SIZE(axi));
++	if (ret)
++		return ret;
++
++	if (is_bayer) {
++		msleep(5);
++		ret = msm7k_vfe_send_bayer_isp(vfe);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
 +}
 +
-+static void msm7k_vfe_return_buffers(struct msm7k_vfe *vfe,
++static void msm7k_vfe_return_buffers(struct msm7k_vfe_chan *chan,
 +				     enum vb2_buffer_state state)
 +{
 +	struct msm7k_vfe_buf *buf, *tmp;
 +	unsigned long flags;
 +
-+	spin_lock_irqsave(&vfe->buf_lock, flags);
-+	list_for_each_entry_safe(buf, tmp, &vfe->buf_list, list) {
++	spin_lock_irqsave(&chan->buf_lock, flags);
++	list_for_each_entry_safe(buf, tmp, &chan->buf_list, list) {
 +		list_del(&buf->list);
 +		vb2_buffer_done(&buf->vb.vb2_buf, state);
 +	}
-+	spin_unlock_irqrestore(&vfe->buf_lock, flags);
++	spin_unlock_irqrestore(&chan->buf_lock, flags);
 +}
 +
 +static int msm7k_vfe_queue_setup(struct vb2_queue *q, unsigned int *nbuffers,
 +				 unsigned int *nplanes, unsigned int sizes[],
 +				 struct device *alloc_devs[])
 +{
++	struct msm7k_vfe_chan *chan = vb2_get_drv_priv(q);
++	unsigned int fsize = mode_frame_size(chan->mode);
++
 +	if (*nplanes)
-+		return sizes[0] < VFE_FRAME_SIZE ? -EINVAL : 0;
++		return sizes[0] < fsize ? -EINVAL : 0;
 +
 +	*nplanes = 1;
-+	sizes[0] = VFE_FRAME_SIZE;
++	sizes[0] = fsize;
 +	return 0;
 +}
 +
 +static int msm7k_vfe_buf_prepare(struct vb2_buffer *vb)
 +{
-+	if (vb2_plane_size(vb, 0) < VFE_FRAME_SIZE)
++	struct msm7k_vfe_chan *chan = vb2_get_drv_priv(vb->vb2_queue);
++	unsigned int fsize = mode_frame_size(chan->mode);
++
++	if (vb2_plane_size(vb, 0) < fsize)
 +		return -EINVAL;
 +
-+	vb2_set_plane_payload(vb, 0, VFE_FRAME_SIZE);
++	vb2_set_plane_payload(vb, 0, fsize);
 +	return 0;
 +}
 +
 +static void msm7k_vfe_buf_queue(struct vb2_buffer *vb)
 +{
-+	struct msm7k_vfe *vfe = vb2_get_drv_priv(vb->vb2_queue);
++	struct msm7k_vfe_chan *chan = vb2_get_drv_priv(vb->vb2_queue);
 +	struct msm7k_vfe_buf *buf = to_vfe_buf(vb);
 +	unsigned long flags;
 +
-+	spin_lock_irqsave(&vfe->buf_lock, flags);
-+	list_add_tail(&buf->list, &vfe->buf_list);
-+	spin_unlock_irqrestore(&vfe->buf_lock, flags);
++	spin_lock_irqsave(&chan->buf_lock, flags);
++	list_add_tail(&buf->list, &chan->buf_list);
++	spin_unlock_irqrestore(&chan->buf_lock, flags);
 +}
 +
 +static int msm7k_vfe_start_streaming(struct vb2_queue *q, unsigned int count)
 +{
-+	struct msm7k_vfe *vfe = vb2_get_drv_priv(q);
++	struct msm7k_vfe_chan *chan = vb2_get_drv_priv(q);
++	struct msm7k_vfe *vfe = chan->vfe;
++	const struct msm7k_vfe_mode *m = chan->mode;
 +	u32 rst_cmd = VFE_CMD_RESET;
-+	u32 start_cmd[3] = { VFE_CMD_START, 0x20, 0x40 };
-+	u32 reg;
-+	int ret, i;
++	u32 start_cmd[3] = {
++		VFE_CMD_START,
++		0x20,
++		chan->id == MSM7K_CAM_REAR ? VFE_MOD_BAYER_ISP : VFE_MOD_OUTPUT,
++	};
++	u32 reg, i;
++	int ret;
 +
-+	for (i = 0; i < VFE_STAGE_BUFS; i++) {
++	mutex_lock(&vfe->hw_lock);
++	if (vfe->active) {
++		mutex_unlock(&vfe->hw_lock);
++		msm7k_vfe_return_buffers(chan, VB2_BUF_STATE_QUEUED);
++		return -EBUSY;
++	}
++	vfe->active = chan;
++
++	vfe->cur_y_size = mode_y_size(m);
++	vfe->cur_uv_size = mode_uv_size(m);
++	vfe->cur_frame_size = mode_frame_size(m);
++	vfe->stage_count = m->stage_bufs;
++	vfe->stage_alloc_size = PAGE_ALIGN(vfe->cur_frame_size);
++
++	for (i = 0; i < vfe->stage_count; i++) {
 +		vfe->stage_va[i] = dma_alloc_coherent(vfe->dev,
-+						      PAGE_ALIGN(VFE_FRAME_SIZE),
++						      vfe->stage_alloc_size,
 +						      &vfe->stage_pa[i],
 +						      GFP_KERNEL);
 +		if (!vfe->stage_va[i]) {
@@ -667,7 +1376,10 @@ index 000000000..2f1fad09b
 +		}
 +	}
 +
-+	ret = msm7k_vfe_sensor_power_on(vfe);
++	if (chan->id == MSM7K_CAM_REAR)
++		ret = msm7k_vfe_rear_power_on(vfe, m);
++	else
++		ret = msm7k_vfe_front_power_on(vfe);
 +	if (ret)
 +		goto err_hw;
 +
@@ -743,12 +1455,13 @@ index 000000000..2f1fad09b
 +		goto err_hw;
 +	}
 +
-+	ret = msm7k_vfe_configure_pipeline(vfe);
++	ret = msm7k_vfe_configure_pipeline(vfe, chan);
 +	if (ret)
 +		goto err_hw;
 +
 +	mutex_lock(&vfe->frame_lock);
-+	vfe->sequence = 0;
++	chan->sequence = 0;
++	vfe->ae_frame_div = 0;
 +	vfe->streaming = true;
 +	mutex_unlock(&vfe->frame_lock);
 +
@@ -763,6 +1476,7 @@ index 000000000..2f1fad09b
 +		goto err_stop_flag;
 +	}
 +
++	mutex_unlock(&vfe->hw_lock);
 +	return 0;
 +
 +err_stop_flag:
@@ -771,19 +1485,25 @@ index 000000000..2f1fad09b
 +	mutex_unlock(&vfe->frame_lock);
 +err_hw:
 +	msm7k_vfe_hw_teardown(vfe);
-+	msm7k_vfe_return_buffers(vfe, VB2_BUF_STATE_QUEUED);
++	vfe->active = NULL;
++	mutex_unlock(&vfe->hw_lock);
++	msm7k_vfe_return_buffers(chan, VB2_BUF_STATE_QUEUED);
 +	return ret;
 +}
 +
 +static void msm7k_vfe_stop_streaming(struct vb2_queue *q)
 +{
-+	struct msm7k_vfe *vfe = vb2_get_drv_priv(q);
++	struct msm7k_vfe_chan *chan = vb2_get_drv_priv(q);
++	struct msm7k_vfe *vfe = chan->vfe;
 +	u32 stop_cmd = VFE_CMD_STOP;
 +
 +	mutex_lock(&vfe->frame_lock);
 +	vfe->streaming = false;
 +	mutex_unlock(&vfe->frame_lock);
 +
++	cancel_work_sync(&vfe->ae_work);
++
++	mutex_lock(&vfe->hw_lock);
 +	if (vfe->vfe_en) {
 +		reinit_completion(&vfe->stop_ack);
 +		if (!msm7k_adsp_write_u32(vfe->adsp, QDSP_Q_VFE_CMD, &stop_cmd, 1)) {
@@ -794,7 +1514,10 @@ index 000000000..2f1fad09b
 +	}
 +
 +	msm7k_vfe_hw_teardown(vfe);
-+	msm7k_vfe_return_buffers(vfe, VB2_BUF_STATE_ERROR);
++	vfe->active = NULL;
++	mutex_unlock(&vfe->hw_lock);
++
++	msm7k_vfe_return_buffers(chan, VB2_BUF_STATE_ERROR);
 +}
 +
 +static const struct vb2_ops msm7k_vfe_vb2_ops = {
@@ -807,15 +1530,71 @@ index 000000000..2f1fad09b
 +	.wait_finish = vb2_ops_wait_finish,
 +};
 +
-+static void msm7k_vfe_fill_pix_format(struct v4l2_pix_format *pix,
-+				      const struct msm7k_vfe_fmt *fmt)
++/* Rear camera V4L2 controls (VCM focus, exposure, gain, WB) */
++static int msm7k_vfe_rear_s_ctrl(struct v4l2_ctrl *ctrl)
 +{
-+	pix->width = VFE_WIDTH;
-+	pix->height = VFE_HEIGHT;
++	struct msm7k_vfe_chan *chan =
++		container_of(ctrl->handler, struct msm7k_vfe_chan, ctrl_hdl);
++	struct msm7k_vfe *vfe = chan->vfe;
++	int ret = 0;
++
++	mutex_lock(&vfe->hw_lock);
++	switch (ctrl->id) {
++	case V4L2_CID_FOCUS_ABSOLUTE:
++		if (vfe->streaming && vfe->active == chan)
++			ret = vcm_set_pos(vfe, (u16)ctrl->val);
++		else
++			vfe->vcm_pos = (u16)ctrl->val;
++		break;
++	case V4L2_CID_EXPOSURE_AUTO:
++		vfe->ae_auto = (ctrl->val == V4L2_EXPOSURE_AUTO);
++		break;
++	case V4L2_CID_EXPOSURE:
++		vfe->rear_exposure = (u16)ctrl->val;
++		if (vfe->streaming && vfe->active == chan && !vfe->ae_auto)
++			ret = mt9t013_apply_exp_gain(vfe, chan->mode,
++						     vfe->rear_exposure,
++						     vfe->rear_gain);
++		break;
++	case V4L2_CID_GAIN:
++		vfe->rear_gain = (u16)ctrl->val;
++		if (vfe->streaming && vfe->active == chan && !vfe->ae_auto)
++			ret = mt9t013_apply_exp_gain(vfe, chan->mode,
++						     vfe->rear_exposure,
++						     vfe->rear_gain);
++		break;
++	case V4L2_CID_RED_BALANCE:
++		vfe->wb_r = (u16)ctrl->val;
++		if (vfe->streaming && vfe->active == chan)
++			ret = msm7k_vfe_send_wb(vfe, true);
++		break;
++	case V4L2_CID_BLUE_BALANCE:
++		vfe->wb_b = (u16)ctrl->val;
++		if (vfe->streaming && vfe->active == chan)
++			ret = msm7k_vfe_send_wb(vfe, true);
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++	mutex_unlock(&vfe->hw_lock);
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops msm7k_vfe_rear_ctrl_ops = {
++	.s_ctrl = msm7k_vfe_rear_s_ctrl,
++};
++
++static void msm7k_vfe_fill_pix_format(struct v4l2_pix_format *pix,
++				      const struct msm7k_vfe_fmt *fmt,
++				      const struct msm7k_vfe_mode *mode)
++{
++	pix->width = mode->width;
++	pix->height = mode->height;
 +	pix->pixelformat = fmt->fourcc;
 +	pix->field = V4L2_FIELD_NONE;
-+	pix->bytesperline = VFE_WIDTH;
-+	pix->sizeimage = VFE_FRAME_SIZE;
++	pix->bytesperline = mode->width;
++	pix->sizeimage = mode_frame_size(mode);
 +	pix->colorspace = V4L2_COLORSPACE_SRGB;
 +	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
 +	pix->quantization = V4L2_QUANTIZATION_DEFAULT;
@@ -833,12 +1612,35 @@ index 000000000..2f1fad09b
 +	return &msm7k_vfe_formats[0];
 +}
 +
++static const struct msm7k_vfe_mode *
++msm7k_vfe_find_mode(struct msm7k_vfe_chan *chan, u32 width, u32 height)
++{
++	const struct msm7k_vfe_mode *best = &chan->modes[0];
++	unsigned int i;
++	u64 best_err = U64_MAX;
++
++	for (i = 0; i < chan->num_modes; i++) {
++		s64 dw = (s64)chan->modes[i].width - (s64)width;
++		s64 dh = (s64)chan->modes[i].height - (s64)height;
++		u64 err = (u64)(dw * dw + dh * dh);
++
++		if (err < best_err) {
++			best_err = err;
++			best = &chan->modes[i];
++		}
++	}
++	return best;
++}
++
 +static int msm7k_vfe_querycap(struct file *file, void *fh,
 +			      struct v4l2_capability *cap)
 +{
++	struct msm7k_vfe_chan *chan = video_drvdata(file);
++
 +	strscpy(cap->driver, "msm7k-vfe", sizeof(cap->driver));
-+	strscpy(cap->card, "MSM7200A QDSP5 VFE Camera", sizeof(cap->card));
-+	strscpy(cap->bus_info, "platform:msm7k-vfe", sizeof(cap->bus_info));
++	strscpy(cap->card, chan->name, sizeof(cap->card));
++	snprintf(cap->bus_info, sizeof(cap->bus_info),
++		 "platform:msm7k-vfe:%u", chan->id);
 +	return 0;
 +}
 +
@@ -854,47 +1656,54 @@ index 000000000..2f1fad09b
 +
 +static int msm7k_vfe_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 +{
-+	struct msm7k_vfe *vfe = video_drvdata(file);
++	struct msm7k_vfe_chan *chan = video_drvdata(file);
 +
-+	msm7k_vfe_fill_pix_format(&f->fmt.pix, vfe->fmt);
++	msm7k_vfe_fill_pix_format(&f->fmt.pix, chan->fmt, chan->mode);
 +	return 0;
 +}
 +
 +static int msm7k_vfe_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
 +{
++	struct msm7k_vfe_chan *chan = video_drvdata(file);
 +	const struct msm7k_vfe_fmt *fmt = msm7k_vfe_find_fmt(f->fmt.pix.pixelformat);
++	const struct msm7k_vfe_mode *mode =
++		msm7k_vfe_find_mode(chan, f->fmt.pix.width, f->fmt.pix.height);
 +
-+	msm7k_vfe_fill_pix_format(&f->fmt.pix, fmt);
++	msm7k_vfe_fill_pix_format(&f->fmt.pix, fmt, mode);
 +	return 0;
 +}
 +
 +static int msm7k_vfe_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 +{
-+	struct msm7k_vfe *vfe = video_drvdata(file);
++	struct msm7k_vfe_chan *chan = video_drvdata(file);
 +	const struct msm7k_vfe_fmt *fmt;
++	const struct msm7k_vfe_mode *mode;
 +
-+	if (vb2_is_busy(&vfe->queue))
++	if (vb2_is_busy(&chan->queue))
 +		return -EBUSY;
 +
 +	fmt = msm7k_vfe_find_fmt(f->fmt.pix.pixelformat);
-+	vfe->fmt = fmt;
-+	msm7k_vfe_fill_pix_format(&f->fmt.pix, fmt);
++	mode = msm7k_vfe_find_mode(chan, f->fmt.pix.width, f->fmt.pix.height);
++	chan->fmt = fmt;
++	chan->mode = mode;
++	msm7k_vfe_fill_pix_format(&f->fmt.pix, fmt, mode);
 +	return 0;
 +}
 +
 +static int msm7k_vfe_enum_framesizes(struct file *file, void *fh,
 +				     struct v4l2_frmsizeenum *fsize)
 +{
++	struct msm7k_vfe_chan *chan = video_drvdata(file);
 +	unsigned int i;
 +
-+	if (fsize->index > 0)
++	if (fsize->index >= chan->num_modes)
 +		return -EINVAL;
 +
 +	for (i = 0; i < ARRAY_SIZE(msm7k_vfe_formats); i++) {
 +		if (msm7k_vfe_formats[i].fourcc == fsize->pixel_format) {
 +			fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
-+			fsize->discrete.width = VFE_WIDTH;
-+			fsize->discrete.height = VFE_HEIGHT;
++			fsize->discrete.width = chan->modes[fsize->index].width;
++			fsize->discrete.height = chan->modes[fsize->index].height;
 +			return 0;
 +		}
 +	}
@@ -904,18 +1713,23 @@ index 000000000..2f1fad09b
 +static int msm7k_vfe_enum_frameintervals(struct file *file, void *fh,
 +					 struct v4l2_frmivalenum *fival)
 +{
-+	unsigned int i;
++	struct msm7k_vfe_chan *chan = video_drvdata(file);
++	unsigned int i, m;
 +
-+	if (fival->index > 0 || fival->width != VFE_WIDTH ||
-+	    fival->height != VFE_HEIGHT)
++	if (fival->index > 0)
 +		return -EINVAL;
 +
 +	for (i = 0; i < ARRAY_SIZE(msm7k_vfe_formats); i++) {
-+		if (msm7k_vfe_formats[i].fourcc == fival->pixel_format) {
-+			fival->type = V4L2_FRMIVAL_TYPE_DISCRETE;
-+			fival->discrete.numerator = 1;
-+			fival->discrete.denominator = 17;
-+			return 0;
++		if (msm7k_vfe_formats[i].fourcc != fival->pixel_format)
++			continue;
++		for (m = 0; m < chan->num_modes; m++) {
++			if (chan->modes[m].width == fival->width &&
++			    chan->modes[m].height == fival->height) {
++				fival->type = V4L2_FRMIVAL_TYPE_DISCRETE;
++				fival->discrete.numerator = 1;
++				fival->discrete.denominator = chan->modes[m].fps;
++				return 0;
++			}
 +		}
 +	}
 +	return -EINVAL;
@@ -924,10 +1738,12 @@ index 000000000..2f1fad09b
 +static int msm7k_vfe_enum_input(struct file *file, void *fh,
 +				struct v4l2_input *inp)
 +{
++	struct msm7k_vfe_chan *chan = video_drvdata(file);
++
 +	if (inp->index > 0)
 +		return -EINVAL;
 +
-+	strscpy(inp->name, "Front Camera (RJ6ABA100)", sizeof(inp->name));
++	strscpy(inp->name, chan->input_name, sizeof(inp->name));
 +	inp->type = V4L2_INPUT_TYPE_CAMERA;
 +	return 0;
 +}
@@ -973,6 +1789,96 @@ index 000000000..2f1fad09b
 +	.unlocked_ioctl = video_ioctl2,
 +};
 +
++static int msm7k_vfe_init_chan(struct msm7k_vfe *vfe, enum msm7k_cam_id id)
++{
++	struct msm7k_vfe_chan *chan = &vfe->chans[id];
++	int ret;
++
++	chan->vfe = vfe;
++	chan->id = id;
++	mutex_init(&chan->lock);
++	spin_lock_init(&chan->buf_lock);
++	INIT_LIST_HEAD(&chan->buf_list);
++	chan->fmt = &msm7k_vfe_formats[0];
++
++	if (id == MSM7K_CAM_FRONT) {
++		chan->name = "MSM7200A Front VGA (RJ6ABA100)";
++		chan->input_name = "Front Camera (RJ6ABA100)";
++		chan->modes = front_modes;
++		chan->num_modes = ARRAY_SIZE(front_modes);
++	} else {
++		chan->name = "MSM7200A Rear 3.2MP (MT9T013)";
++		chan->input_name = "Rear Camera (MT9T013 + VCM)";
++		chan->modes = rear_modes;
++		chan->num_modes = ARRAY_SIZE(rear_modes);
++	}
++	chan->mode = &chan->modes[0];
++
++	if (id == MSM7K_CAM_REAR) {
++		v4l2_ctrl_handler_init(&chan->ctrl_hdl, 6);
++		v4l2_ctrl_new_std(&chan->ctrl_hdl, &msm7k_vfe_rear_ctrl_ops,
++				  V4L2_CID_FOCUS_ABSOLUTE, 0, 255, 1, 0);
++		v4l2_ctrl_new_std_menu(&chan->ctrl_hdl, &msm7k_vfe_rear_ctrl_ops,
++				       V4L2_CID_EXPOSURE_AUTO,
++				       V4L2_EXPOSURE_MANUAL,
++				       ~(BIT(V4L2_EXPOSURE_AUTO) | BIT(V4L2_EXPOSURE_MANUAL)),
++				       V4L2_EXPOSURE_AUTO);
++		v4l2_ctrl_new_std(&chan->ctrl_hdl, &msm7k_vfe_rear_ctrl_ops,
++				  V4L2_CID_EXPOSURE, 16, 2000, 1, vfe->rear_exposure);
++		v4l2_ctrl_new_std(&chan->ctrl_hdl, &msm7k_vfe_rear_ctrl_ops,
++				  V4L2_CID_GAIN, 32, 511, 1, vfe->rear_gain);
++		v4l2_ctrl_new_std(&chan->ctrl_hdl, &msm7k_vfe_rear_ctrl_ops,
++				  V4L2_CID_RED_BALANCE, 32, 384, 1, vfe->wb_r);
++		v4l2_ctrl_new_std(&chan->ctrl_hdl, &msm7k_vfe_rear_ctrl_ops,
++				  V4L2_CID_BLUE_BALANCE, 32, 384, 1, vfe->wb_b);
++		if (chan->ctrl_hdl.error) {
++			ret = chan->ctrl_hdl.error;
++			v4l2_ctrl_handler_free(&chan->ctrl_hdl);
++			return ret;
++		}
++		chan->vdev.ctrl_handler = &chan->ctrl_hdl;
++	}
++
++	chan->queue.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	chan->queue.io_modes = VB2_MMAP | VB2_READ;
++	chan->queue.drv_priv = chan;
++	chan->queue.buf_struct_size = sizeof(struct msm7k_vfe_buf);
++	chan->queue.ops = &msm7k_vfe_vb2_ops;
++	chan->queue.mem_ops = &vb2_vmalloc_memops;
++	chan->queue.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
++	chan->queue.min_queued_buffers = 1;
++	chan->queue.lock = &chan->lock;
++	chan->queue.dev = vfe->dev;
++
++	ret = vb2_queue_init(&chan->queue);
++	if (ret) {
++		if (id == MSM7K_CAM_REAR)
++			v4l2_ctrl_handler_free(&chan->ctrl_hdl);
++		return ret;
++	}
++
++	strscpy(chan->vdev.name, chan->name, sizeof(chan->vdev.name));
++	chan->vdev.v4l2_dev = &vfe->v4l2_dev;
++	chan->vdev.fops = &msm7k_vfe_fops;
++	chan->vdev.ioctl_ops = &msm7k_vfe_ioctl_ops;
++	chan->vdev.release = video_device_release_empty;
++	chan->vdev.lock = &chan->lock;
++	chan->vdev.queue = &chan->queue;
++	chan->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE |
++				 V4L2_CAP_STREAMING |
++				 V4L2_CAP_READWRITE;
++	video_set_drvdata(&chan->vdev, chan);
++
++	ret = video_register_device(&chan->vdev, VFL_TYPE_VIDEO, -1);
++	if (ret) {
++		if (id == MSM7K_CAM_REAR)
++			v4l2_ctrl_handler_free(&chan->ctrl_hdl);
++		return ret;
++	}
++
++	return 0;
++}
++
 +static int msm7k_vfe_probe(struct platform_device *pdev)
 +{
 +	struct device *dev = &pdev->dev;
@@ -987,14 +1893,20 @@ index 000000000..2f1fad09b
 +		return -ENOMEM;
 +
 +	vfe->dev = dev;
-+	vfe->fmt = &msm7k_vfe_formats[0];
-+	mutex_init(&vfe->lock);
++	mutex_init(&vfe->hw_lock);
 +	mutex_init(&vfe->frame_lock);
-+	spin_lock_init(&vfe->buf_lock);
-+	INIT_LIST_HEAD(&vfe->buf_list);
++	INIT_WORK(&vfe->ae_work, msm7k_vfe_ae_work);
 +	init_completion(&vfe->reset_ack);
 +	init_completion(&vfe->start_ack);
 +	init_completion(&vfe->stop_ack);
++
++	/* Default rear camera exposure/gain (Q5: 64 = 2.0x) and CIF.dll WB */
++	vfe->ae_auto = true;
++	vfe->rear_exposure = 400;
++	vfe->rear_gain = 64;
++	vfe->wb_r = 128;
++	vfe->wb_g = 128;
++	vfe->wb_b = 180;
 +
 +	vfe->campad = devm_platform_ioremap_resource(pdev, 0);
 +	if (IS_ERR(vfe->campad))
@@ -1029,7 +1941,13 @@ index 000000000..2f1fad09b
 +		return dev_err_probe(dev, ret, "failed to get camera supplies\n");
 +
 +	of_property_read_u32(np, "qcom,sensor-addr", &addr);
-+	vfe->sensor_addr = (u16)addr;
++	vfe->front_addr = (u16)addr;
++	addr = MT9T013_I2C_ADDR;
++	of_property_read_u32(np, "qcom,rear-sensor-addr", &addr);
++	vfe->rear_addr = (u16)addr;
++	addr = VCM_I2C_ADDR;
++	of_property_read_u32(np, "qcom,vcm-addr", &addr);
++	vfe->vcm_addr = (u16)addr;
 +
 +	i2c_np = of_parse_phandle(np, "qcom,sensor-i2c", 0);
 +	if (!i2c_np)
@@ -1060,42 +1978,22 @@ index 000000000..2f1fad09b
 +	if (ret)
 +		goto err_put_adsp;
 +
-+	vfe->queue.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-+	vfe->queue.io_modes = VB2_MMAP | VB2_READ;
-+	vfe->queue.drv_priv = vfe;
-+	vfe->queue.buf_struct_size = sizeof(struct msm7k_vfe_buf);
-+	vfe->queue.ops = &msm7k_vfe_vb2_ops;
-+	vfe->queue.mem_ops = &vb2_vmalloc_memops;
-+	vfe->queue.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
-+	vfe->queue.min_queued_buffers = 1;
-+	vfe->queue.lock = &vfe->lock;
-+	vfe->queue.dev = dev;
-+
-+	ret = vb2_queue_init(&vfe->queue);
++	ret = msm7k_vfe_init_chan(vfe, MSM7K_CAM_FRONT);
 +	if (ret)
 +		goto err_unreg_v4l2;
 +
-+	strscpy(vfe->vdev.name, "msm7k-vfe", sizeof(vfe->vdev.name));
-+	vfe->vdev.v4l2_dev = &vfe->v4l2_dev;
-+	vfe->vdev.fops = &msm7k_vfe_fops;
-+	vfe->vdev.ioctl_ops = &msm7k_vfe_ioctl_ops;
-+	vfe->vdev.release = video_device_release_empty;
-+	vfe->vdev.lock = &vfe->lock;
-+	vfe->vdev.queue = &vfe->queue;
-+	vfe->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE |
-+				V4L2_CAP_STREAMING |
-+				V4L2_CAP_READWRITE;
-+	video_set_drvdata(&vfe->vdev, vfe);
-+
-+	ret = video_register_device(&vfe->vdev, VFL_TYPE_VIDEO, -1);
++	ret = msm7k_vfe_init_chan(vfe, MSM7K_CAM_REAR);
 +	if (ret)
-+		goto err_unreg_v4l2;
++		goto err_unreg_front;
 +
 +	platform_set_drvdata(pdev, vfe);
-+	dev_info(dev, "registered /dev/%s (RJ6ABA100 VGA front camera, 640x480 NV21/NV12)\n",
-+		 video_device_node_name(&vfe->vdev));
++	dev_info(dev, "registered /dev/%s (front RJ6ABA100 VGA) and /dev/%s (rear MT9T013 3.2MP + VCM)\n",
++		 video_device_node_name(&vfe->chans[MSM7K_CAM_FRONT].vdev),
++		 video_device_node_name(&vfe->chans[MSM7K_CAM_REAR].vdev));
 +	return 0;
 +
++err_unreg_front:
++	vb2_video_unregister_device(&vfe->chans[MSM7K_CAM_FRONT].vdev);
 +err_unreg_v4l2:
 +	v4l2_device_unregister(&vfe->v4l2_dev);
 +err_put_adsp:
@@ -1111,7 +2009,10 @@ index 000000000..2f1fad09b
 +{
 +	struct msm7k_vfe *vfe = platform_get_drvdata(pdev);
 +
-+	vb2_video_unregister_device(&vfe->vdev);
++	cancel_work_sync(&vfe->ae_work);
++	vb2_video_unregister_device(&vfe->chans[MSM7K_CAM_REAR].vdev);
++	v4l2_ctrl_handler_free(&vfe->chans[MSM7K_CAM_REAR].ctrl_hdl);
++	vb2_video_unregister_device(&vfe->chans[MSM7K_CAM_FRONT].vdev);
 +	v4l2_device_unregister(&vfe->v4l2_dev);
 +	msm7k_adsp_put(vfe->adsp);
 +	msm7k_rpc_put(vfe->rpc);
@@ -1134,8 +2035,147 @@ index 000000000..2f1fad09b
 +};
 +module_platform_driver(msm7k_vfe_driver);
 +
-+MODULE_DESCRIPTION("Qualcomm MSM7200A QDSP5 VFE V4L2 camera capture driver");
++MODULE_DESCRIPTION("Qualcomm MSM7200A QDSP5 VFE dual-camera V4L2 capture driver");
 +MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/qcom/mt9t013_regs.h b/drivers/media/platform/qcom/mt9t013_regs.h
+new file mode 100644
+index 000000000..3e8d69516
+--- /dev/null
++++ b/drivers/media/platform/qcom/mt9t013_regs.h
+@@ -0,0 +1,133 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Micron/Aptina MT9T013 3.2MP Bayer rear camera sensor register tables
++ * and Qualcomm MSM7200A QDSP5 VFE 10-bit-to-8-bit RGB gamma LUT.
++ *
++ * Verified from HTC Rhodium WinCE CIF.dll (camsensor_mt9t013_mu3m0vc).
++ */
++#ifndef _MT9T013_REGS_H
++#define _MT9T013_REGS_H
++
++#include <linux/types.h>
++
++struct mt9t013_reg {
++	u16 reg;
++	u16 val;
++};
++
++/* Common PLL (24 MHz MCLK -> 64 MHz PCLK) and analog tuning */
++static const struct mt9t013_reg mt9t013_pll_analog_regs[] = {
++	{ 0x0300, 10 },
++	{ 0x0302, 1 },
++	{ 0x0304, 3 },
++	{ 0x0306, 80 },
++	{ 0x0308, 10 },
++	{ 0x030a, 1 },
++	{ 0x0104, 0x0100 }, /* GROUPED_PARAMETER_HOLD = 1 */
++	{ 0x3084, 0x2409 },
++	{ 0x3092, 0x0a49 },
++	{ 0x3094, 0x4949 },
++	{ 0x3096, 0x4950 },
++};
++
++/* Preview mode: 2x2 binned, 1044x774 sensor out -> 1024x768 VFE output */
++static const struct mt9t013_reg mt9t013_preview_regs[] = {
++	{ 0x3004, 0x0004 }, /* x_addr_start = 4 */
++	{ 0x3008, 0x080d }, /* x_addr_end = 2061 */
++	{ 0x3002, 0x0004 }, /* y_addr_start = 4 */
++	{ 0x3006, 0x060d }, /* y_addr_end = 1549 */
++	{ 0x3040, 0x046c }, /* read_mode (2x2 binning) */
++	{ 0x034c, 0x0414 }, /* x_output_size = 1044 */
++	{ 0x034e, 0x0306 }, /* y_output_size = 774 */
++	{ 0x300c, 0x0dd4 }, /* line_length_pck = 3540 */
++	{ 0x300a, 0x035d }, /* frame_length_lines = 861 */
++	{ 0x3012, 0x0180 }, /* coarse_integration_time */
++	{ 0x3014, 0x05b5 }, /* fine_integration_time = 1461 */
++	{ 0x305e, 0x02a0 }, /* global_gain (1.0x digital | 2.0x analog) */
++};
++
++/* Full 3.2MP mode: 2064x1542 sensor out -> 2048x1536 VFE output */
++static const struct mt9t013_reg mt9t013_full_regs[] = {
++	{ 0x3004, 0x0001 }, /* x_addr_start = 1 */
++	{ 0x3008, 0x0810 }, /* x_addr_end = 2064 */
++	{ 0x3002, 0x0004 }, /* y_addr_start = 4 */
++	{ 0x3006, 0x0609 }, /* y_addr_end = 1545 */
++	{ 0x3040, 0x0024 }, /* read_mode (full resolution) */
++	{ 0x034c, 0x0810 }, /* x_output_size = 2064 */
++	{ 0x034e, 0x0606 }, /* y_output_size = 1542 */
++	{ 0x300c, 0x12c0 }, /* line_length_pck = 4800 */
++	{ 0x300a, 0x065d }, /* frame_length_lines = 1629 */
++	{ 0x3012, 0x0280 }, /* coarse_integration_time */
++	{ 0x3014, 0x02dd }, /* fine_integration_time = 733 */
++	{ 0x305e, 0x02a0 }, /* global_gain (1.0x digital | 2.0x analog) */
++};
++
++/* 256 u32 words (MT9T013 chromatix 1024-entry 10-bit to 8-bit RGB gamma LUT) */
++static const u32 vfe_rgb_gamma_lut[256] = {
++	0x02010100, 0x05040403, 0x08070706, 0x0b0a0909,
++	0x0e0d0c0c, 0x11100f0e, 0x13131211, 0x16151514,
++	0x19181717, 0x1b1b1a19, 0x1e1d1c1c, 0x201f1f1e,
++	0x22222121, 0x25242423, 0x27262625, 0x29292828,
++	0x2b2b2a2a, 0x2d2d2c2c, 0x2f2f2e2e, 0x31313030,
++	0x33333232, 0x35353434, 0x37373636, 0x39393838,
++	0x3b3a3a3a, 0x3d3c3c3b, 0x3e3e3d3d, 0x40403f3f,
++	0x42414140, 0x43434342, 0x45454444, 0x47464645,
++	0x48484747, 0x4a494948, 0x4b4b4a4a, 0x4d4c4c4c,
++	0x4e4e4d4d, 0x504f4f4f, 0x51515050, 0x53525251,
++	0x54545353, 0x55555554, 0x57565656, 0x58585757,
++	0x5a595959, 0x5b5b5a5a, 0x5c5c5c5b, 0x5e5d5d5d,
++	0x5f5f5e5e, 0x6060605f, 0x62616161, 0x63636262,
++	0x64646463, 0x66656565, 0x67666666, 0x68686767,
++	0x69696968, 0x6b6a6a6a, 0x6c6b6b6b, 0x6d6d6c6c,
++	0x6e6e6e6d, 0x6f6f6f6f, 0x71707070, 0x72717171,
++	0x73737272, 0x74747473, 0x75757574, 0x76767676,
++	0x78777777, 0x79787878, 0x7a7a7979, 0x7b7b7a7a,
++	0x7c7c7b7b, 0x7d7d7d7c, 0x7e7e7e7d, 0x7f7f7f7e,
++	0x8080807f, 0x81818181, 0x82828282, 0x83838383,
++	0x84848484, 0x85858585, 0x86868686, 0x87878787,
++	0x88888888, 0x89898989, 0x8a8a8a8a, 0x8b8b8b8b,
++	0x8c8c8c8c, 0x8d8d8d8d, 0x8e8e8e8e, 0x8f8f8f8e,
++	0x9090908f, 0x91919190, 0x92929191, 0x93939292,
++	0x94939393, 0x95949494, 0x95959595, 0x96969696,
++	0x97979797, 0x98989897, 0x99999998, 0x9a9a9999,
++	0x9b9a9a9a, 0x9b9b9b9b, 0x9c9c9c9c, 0x9d9d9d9d,
++	0x9e9e9e9d, 0x9f9f9e9e, 0xa09f9f9f, 0xa0a0a0a0,
++	0xa1a1a1a1, 0xa2a2a2a1, 0xa3a3a2a2, 0xa4a3a3a3,
++	0xa4a4a4a4, 0xa5a5a5a4, 0xa6a6a5a5, 0xa7a6a6a6,
++	0xa7a7a7a7, 0xa8a8a8a8, 0xa9a9a8a8, 0xaaa9a9a9,
++	0xaaaaaaaa, 0xabababaa, 0xacacabab, 0xacacacac,
++	0xadadadad, 0xaeaeadad, 0xafaeaeae, 0xafafafaf,
++	0xb0b0b0af, 0xb1b0b0b0, 0xb1b1b1b1, 0xb2b2b2b1,
++	0xb3b2b2b2, 0xb3b3b3b3, 0xb4b4b4b4, 0xb5b5b4b4,
++	0xb5b5b5b5, 0xb6b6b6b5, 0xb7b6b6b6, 0xb7b7b7b7,
++	0xb8b8b8b7, 0xb9b8b8b8, 0xb9b9b9b9, 0xbababab9,
++	0xbbbababa, 0xbbbbbbbb, 0xbcbcbbbb, 0xbcbcbcbc,
++	0xbdbdbdbd, 0xbebdbdbd, 0xbebebebe, 0xbfbfbfbe,
++	0xbfbfbfbf, 0xc0c0c0c0, 0xc1c1c0c0, 0xc1c1c1c1,
++	0xc2c2c2c1, 0xc3c2c2c2, 0xc3c3c3c3, 0xc4c4c3c3,
++	0xc4c4c4c4, 0xc5c5c5c4, 0xc6c5c5c5, 0xc6c6c6c6,
++	0xc7c7c6c6, 0xc7c7c7c7, 0xc8c8c8c7, 0xc9c8c8c8,
++	0xc9c9c9c9, 0xcacac9c9, 0xcacacaca, 0xcbcbcbca,
++	0xcbcbcbcb, 0xcccccccc, 0xcdcccccc, 0xcdcdcdcd,
++	0xcececdcd, 0xcececece, 0xcfcfcfcf, 0xd0cfcfcf,
++	0xd0d0d0d0, 0xd1d1d0d0, 0xd1d1d1d1, 0xd2d2d2d1,
++	0xd2d2d2d2, 0xd3d3d3d3, 0xd4d3d3d3, 0xd4d4d4d4,
++	0xd5d5d5d4, 0xd5d5d5d5, 0xd6d6d6d6, 0xd7d6d6d6,
++	0xd7d7d7d7, 0xd8d8d7d7, 0xd8d8d8d8, 0xd9d9d9d9,
++	0xdad9d9d9, 0xdadadada, 0xdbdbdada, 0xdbdbdbdb,
++	0xdcdcdcdb, 0xdddcdcdc, 0xdddddddd, 0xdededddd,
++	0xdededede, 0xdfdfdfdf, 0xe0dfdfdf, 0xe0e0e0e0,
++	0xe1e1e1e0, 0xe1e1e1e1, 0xe2e2e2e2, 0xe3e3e2e2,
++	0xe3e3e3e3, 0xe4e4e4e3, 0xe5e4e4e4, 0xe5e5e5e5,
++	0xe6e6e6e5, 0xe7e6e6e6, 0xe7e7e7e7, 0xe8e8e8e7,
++	0xe8e8e8e8, 0xe9e9e9e9, 0xeaeae9e9, 0xeaeaeaea,
++	0xebebebeb, 0xececebeb, 0xecececec, 0xedededed,
++	0xeeeeeded, 0xefeeeeee, 0xefefefef, 0xf0f0f0ef,
++	0xf1f0f0f0, 0xf1f1f1f1, 0xf2f2f2f1, 0xf3f3f2f2,
++	0xf3f3f3f3, 0xf4f4f4f4, 0xf5f5f5f4, 0xf6f5f5f5,
++	0xf6f6f6f6, 0xf7f7f7f7, 0xf8f8f7f7, 0xf9f8f8f8,
++	0xf9f9f9f9, 0xfafafafa, 0xfbfbfbfa, 0xfcfbfbfb,
++	0xfcfcfcfc, 0xfdfdfdfd, 0xfefefefd, 0xfffffefe,
++};
++
++#endif /* _MT9T013_REGS_H */
 diff --git a/drivers/media/platform/qcom/rj6aba100_regs.h b/drivers/media/platform/qcom/rj6aba100_regs.h
 new file mode 100644
 index 000000000..a1affd384

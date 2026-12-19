@@ -8,7 +8,7 @@ via Windows Mobile → headless HaRET → U-Boot 2ndstage → `fastboot boot`.
 | Subsystem | Status | Notes |
 | --- | --- | --- |
 | CPU (`ARM1136EJ-S` r1p2, `0x4117b362`) | Working | Pure ARMv6 (`CPU_V6`, no `CPU_V6K`); `ARM_ERRATA_411920`, `HIGH_RES_TIMERS`, `NO_HZ_IDLE`, `COMPAT_32BIT_TIME` enabled |
-| Memory (dual-bank EBI1) | Working | Bank 0 `0x10000000..0x16c00000` (108 MiB) + Bank 1 `0x20000000..0x28000000` (128 MiB); ~215 MiB MemTotal + 16 MiB CMA (`0x26c00000`) |
+| Memory (dual-bank EBI1) | Working | Bank 0 `0x10000000..0x16c00000` (108 MiB) + Bank 1 `0x20000000..0x28000000` (128 MiB); ~200 MiB MemTotal + 32 MiB CMA |
 | Peripheral Port (`0x88000000..0xd0000000`) | Working | `msm7200a_map_io` clears `CP15 c15, c2, 4` and remaps `MT_DEVICE` to `MT_DEVICE_NONSHARED` (`TEX=2, C=0, B=0`) |
 | Interrupt controller (`qcom,msm7200a-vic`) | Working | 64-IRQ VIC at `0xc0000000` |
 | Timer (`qcom,msm7200a-timer`) | Working | 19.2 MHz free-running DGT at `0xc0100000` (clocksource + `sched_clock` + `delay_timer` + IRQ 8 oneshot clockevent) |
@@ -28,6 +28,7 @@ via Windows Mobile → headless HaRET → U-Boot 2ndstage → `fastboot boot`.
 | Vibrator (`htc,msm7200a-dex-vibra`) | Working | Child of `htc-dex` (DEX `0x17`/`0x18`, verified from `OEM_Misc.dll`): `FF_RUMBLE` input + `/sys/class/leds/vibrator` |
 | SDCC1 + Wi-Fi (`mmci-pl18x` + `brcmfmac`) | Working | Mainline `mmci` (QCOM PIO) on SDCC1 (`0xa0400000`, IRQ 24) + `mmc-pwrseq-simple` (GPIO 93 `WL_REG_ON`); Broadcom BCM4325D1 (`0x02d0:0x4325`) firmware `4.216.72.0` boots, brings up `wlan0`, and scans 2.4 GHz APs |
 | USB gadget (`ci_hdrc.0` at `0xa0800000`, IRQ 47) | Working | Enumerates `gkiw-adbd` (`18d1:4ee7`, serial `rhodium-4117b362`) + FunctionFS ADB shell |
+| Cameras (`qcom,msm7200a-vfe`) | Working | Dual-node V4L2 driver (`msm7k-vfe`): `/dev/video0` front VGA `RJ6ABA100` (`640×480` NV21/NV12) + `/dev/video1` rear 3.2 MP `MT9T013` (`1024×768` & `2048×1536` NV21/NV12 via QDSP5 VFE hardware Bayer ISP) + VCM autofocus (`V4L2_CID_FOCUS_ABSOLUTE`), exposure/gain/WB + software AE |
 | `pstore`/`ramoops` (`0x27e00000`, 1 MiB) | Registered | Live at runtime; note that HTC SPL / Windows Mobile zeroes EBI1 Bank 1 on reset, so `ramoops` does not persist across a full reboot through Windows Mobile |
 
 ## Wi-Fi firmware extraction
