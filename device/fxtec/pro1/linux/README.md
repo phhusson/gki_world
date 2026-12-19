@@ -24,7 +24,10 @@ The upstream `msm8998-fxtec-pro1.dts` is the base.  The device patch
   with the Goodix GT9286 touchscreen (`0x14`);
 - wires up Display (`&mdss` with `resets = <&mmcc MDSS_BCR>`, `&mdss_dsi0`,
   `&mdss_dsi0_phy`, `disp_vci_vreg` on GPIO 62, PMI8998 `&lab`/`&ibb`, and
-  the BOE BF060Y8M-AJ0 1080×2160 video-mode AMOLED panel on DSI0).
+  the BOE BF060Y8M-AJ0 1080×2160 video-mode AMOLED panel on DSI0);
+- enables Adreno 540 GPU (`&gpucc`, `&adreno_smmu`, `&adreno_gpu`) with
+  the Pro1-signed `qcom/msm8998/fxtec/a540_zap.mbn` zap shader in
+  `zap_shader_region` (`0xf6400000`).
 
 The SoC layer also carries two MSM8998 display fixes:
 
@@ -134,11 +137,18 @@ Working:
   alongside `wlan0` and `hci0`.  (Note: reading `actual_brightness` issues a
   video-mode DSI BTA read which times out on this panel; write `brightness`
   directly.)
+- Adreno 540 GPU (`5000000.gpu` / `5040000.iommu` / `gpucc` / `a540_zap.mbn`
+  in `zap_shader_region` `0xf6400000`, plus `qcom/{a530_pm4.fw,a530_pfp.fw,
+  a540_gpmu.fw2}`): bound to `msm_dpu`, ringbuffer initialized (`rptr=wptr=19`,
+  `rbbm-status=0x1`), devfreq `257–710 MHz` (`simple_ondemand`), verified via
+  `DRM_IOCTL_MSM_GET_PARAM` on `/dev/dri/renderD128` (`GPU_ID=540`,
+  `CHIP_ID=0x5040001`, `MAX_FREQ=710000097`, live `TIMESTAMP`), 0 SMMU faults
+  and 0 GPU errors alongside Display, `wlan0`, and `hci0`.
 
 Blocked / next:
 
-- **GPU / Venus**: all three SMMUs probe cleanly and Display is up; Adreno
-  540 and Venus video codec (with `0004` 3xx fix) are ready to bring up.
+- **Venus**: all three SMMUs probe cleanly, Display and Adreno 540 are up;
+  Venus video codec (with `0004` 3xx fix) is ready to bring up.
 - **Microphone/audio**: the ADSP is now running and exposes the SLIMbus
   service; the WCD934x codec, SLIMbus controller and sound-card machine nodes
   are still missing.

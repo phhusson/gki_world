@@ -137,11 +137,31 @@ done
 if [ -f "$FW_INITRAMFS" ]; then
 	(cd "$R" && zcat "$FW_INITRAMFS" | cpio -id \
 		'lib/firmware/ath10k/*' \
+		'lib/firmware/qcom/msm8998/fxtec/a540_zap.mbn' \
 		'lib/firmware/qcom/msm8998/fxtec/mba.mbn' \
 		'lib/firmware/qcom/msm8998/fxtec/modem.mbn' \
 		'lib/firmware/qcom/msm8998/fxtec/wlanmdsp.mbn' \
 		'lib/firmware/qcom/msm8998/fxtec/modemuw.jsn' \
 		'lib/firmware/qcom/msm8998/fxtec/modemr.jsn' 2>/dev/null)
+fi
+
+# Adreno 540 microcode/GPMU firmware (generic linux-firmware blobs).
+if [ ! -e "$R/lib/firmware/qcom/a530_pm4.fw" ]; then
+	if [ -f /lib/firmware/qcom/a530_pm4.fw ] &&
+	   [ -f /lib/firmware/qcom/a530_pfp.fw ] &&
+	   [ -f /lib/firmware/qcom/a540_gpmu.fw2 ]; then
+		mkdir -p "$R/lib/firmware/qcom"
+		cp -L /lib/firmware/qcom/a530_pm4.fw \
+			/lib/firmware/qcom/a530_pfp.fw \
+			/lib/firmware/qcom/a540_gpmu.fw2 \
+			"$R/lib/firmware/qcom/"
+	elif [ -f "$ROOT/.bootloader/build-fbx7hd-linux/initramfs.cpio.gz" ]; then
+		(cd "$R" && zcat "$ROOT/.bootloader/build-fbx7hd-linux/initramfs.cpio.gz" | \
+			cpio -id \
+			'lib/firmware/qcom/a530_pm4.fw' \
+			'lib/firmware/qcom/a530_pfp.fw' \
+			'lib/firmware/qcom/a540_gpmu.fw2' 2>/dev/null)
+	fi
 fi
 
 # WCN3990 Bluetooth firmware from host linux-firmware if not already present.
