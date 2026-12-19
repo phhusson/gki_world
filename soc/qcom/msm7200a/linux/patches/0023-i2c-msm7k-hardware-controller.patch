@@ -31,10 +31,10 @@ index fb985769f..281ea1a4f 100644
  obj-$(CONFIG_I2C_RK3X)		+= i2c-rk3x.o
 diff --git a/drivers/i2c/busses/i2c-msm7k.c b/drivers/i2c/busses/i2c-msm7k.c
 new file mode 100644
-index 000000000..e2305e905
+index 000000000..7d69d279d
 --- /dev/null
 +++ b/drivers/i2c/busses/i2c-msm7k.c
-@@ -0,0 +1,619 @@
+@@ -0,0 +1,637 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A hardware I2C controller driver.
@@ -170,22 +170,37 @@ index 000000000..e2305e905
 +
 +	i2c->resets++;
 +
-+	/* Gate I2C clock BEFORE toggling GPIO 60/61 so HW doesn't latch BUS_ERROR */
-+	clk_disable_unprepare(i2c->clk);
-+	udelay(50);
-+
++	/*
++	 * Match WinCE I2C_HWReset_fcn_7500 (nk.exe 0x495d1c..0x495f00):
++	 * switch SCL/SDA to GPIO outputs, gate I2C clock, drive an explicit
++	 * STOP condition (SDA=0, SCL=1 -> SDA=1), switch SDA to input and
++	 * pulse SCL 10x to release any stuck slave, then restore ALT1 + clock.
++	 */
 +	if (i2c->tlmm_cfg0 && i2c->tlmm_gpio23) {
 +		u32 scl_bit = BIT(i2c->scl_gpio - TLMM_BANK2_START);
 +		u32 sda_bit = BIT(i2c->sda_gpio - TLMM_BANK2_START);
 +
-+		/* Switch SCL/SDA to GPIO and pulse SCL 10x to free stuck slaves */
 +		regmap_write(i2c->tlmm_cfg0, TLMM_CFG0_ADDR, i2c->scl_gpio);
 +		regmap_write(i2c->tlmm_cfg0, TLMM_CFG0_DATA, 0x00);
 +		regmap_write(i2c->tlmm_cfg0, TLMM_CFG0_ADDR, i2c->sda_gpio);
 +		regmap_write(i2c->tlmm_cfg0, TLMM_CFG0_DATA, 0x00);
 +		regmap_update_bits(i2c->tlmm_gpio23, TLMM_GPIO_OE_2,
-+				   scl_bit | sda_bit, scl_bit);
++				   scl_bit | sda_bit, scl_bit | sda_bit);
 +
++		clk_disable_unprepare(i2c->clk);
++		udelay(50);
++
++		/* Explicit STOP: SDA=0, SCL=1 -> SDA=1 */
++		regmap_update_bits(i2c->tlmm_gpio23, TLMM_GPIO_OUT_2,
++				   scl_bit | sda_bit, scl_bit);
++		udelay(5);
++		regmap_update_bits(i2c->tlmm_gpio23, TLMM_GPIO_OUT_2,
++				   sda_bit, sda_bit);
++		udelay(5);
++
++		/* Release SDA as input and clock SCL 10x to free stuck slaves */
++		regmap_update_bits(i2c->tlmm_gpio23, TLMM_GPIO_OE_2,
++				   scl_bit | sda_bit, scl_bit);
 +		for (i = 0; i < 10; i++) {
 +			regmap_update_bits(i2c->tlmm_gpio23, TLMM_GPIO_OUT_2,
 +					   scl_bit, 0);
@@ -194,6 +209,9 @@ index 000000000..e2305e905
 +					   scl_bit, scl_bit);
 +			udelay(5);
 +		}
++	} else {
++		clk_disable_unprepare(i2c->clk);
++		udelay(50);
 +	}
 +
 +	msm7k_i2c_set_pins_i2c(i2c);

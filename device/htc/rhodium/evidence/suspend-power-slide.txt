@@ -1,0 +1,77 @@
+HTC Touch Pro2 (Rhodium / MSM7200A) — Power-Button Suspend & Clamshell Slide-Out Wake
+=====================================================================================
+Date: 2026-12-19
+Kernel: Linux rhodium 6.18.65-dirty #120 armv6l GNU/Linux (Debian 13 trixie armel on microSD)
+
+1. Implementation summary
+-------------------------
+- MSM7200A TLMM ARM9 SMEM deep-sleep GPIO wakeup (drivers/gpio/gpio-msm7200a.c):
+  * Verified verbatim from HTC Rhodium WinCE XIP OAL (nk.exe 0x4853e8..0x485528
+    OAL_ProgramSleepWakeupGPIOs):
+      - SMEM + 0xef55c: u32 enable[6]   (1 = ARM9 wakes ARM11 on GPIO)
+      - SMEM + 0xef574: u32 detect[6]   (0 = level, 1 = edge)
+      - SMEM + 0xef58c: u32 polarity[6] (0 = low/falling, 1 = high/rising)
+  * Implemented real .irq_set_wake callback (replacing IRQCHIP_SKIP_SET_WAKE) and
+    syscore suspend/resume hooks that save/restore all 6 TLMM banks, mask non-wake
+    GPIOs, program wake GPIOs into TLMM and SMEM, and promote idle edge wakeups to
+    glitch-proof level wakeups (while keeping already-asserted pins edge-triggered).
+  * Updated pm-msm7200a to log SMSM_INT_INFO pending wakeup bits on mem resume.
+- MicroP-KSC slide-out wakeup & PM callbacks (drivers/mfd/htc-microp.c, board.dts):
+  * Verified from WinCE keypad.dll (uPKeyBlock 0x12934..0x12b50, suspend/resume
+    0x10658/0x106d0): clamshell slide-out wakes via MicroP-KSC IRQ (TLMM GPIO 27
+    active-low) while KSC_REG_KEYBLOCK (0x13 = {0x01, 0x00}) suppresses matrix/front
+    key presses during sleep. (Note: TLMM GPIO 37 is the stylus sensor bStylusOut.)
+  * Added wakeup-source to microp-ksc@67 and wakeup-event-action = <EV_ACT_ASSERTED>
+    to key-power (GPIO 83).
+  * Added suspend/resume PM ops to htc-microp:
+      - KLT: blanks LCD backlight (0x23=0, 0x22=0, MDDI 0x5100=0) and prox sensor
+        on suspend; restores user brightness and prox state on resume.
+      - KSC: turns off QWERTY/front-button LEDs, masks IRQ, enables KSC_REG_KEYBLOCK,
+        drains FIFO, and arms GPIO 27 wakeup on suspend; unblocks keys, restores LEDs,
+        and re-enables IRQ on resume.
+- Display panel suspend/resume (drivers/gpu/drm/mdp2/qcom-mdp2.c):
+  * Added suspend_late (drain DMA2 + MDDI DISPOFF 0x2800 after backlight off) and
+    resume_early (restore 245.76 MHz PMDH clock + TE config + MDDI DISPON 0x2900 +
+    refresh last scanout frame before backlight turns back on).
+- Hardware I2C bus recovery (drivers/i2c/busses/i2c-msm7k.c):
+  * Aligned msm7k_i2c_hw_reset() with WinCE I2C_HWReset_fcn_7500 (nk.exe
+    0x495d1c..0x495f00): explicit STOP condition (SDA=0, SCL=1 -> SDA=1) before the
+    10-clock SCL slave recovery pulses.
+- Debian userspace configuration:
+  * /etc/systemd/logind.conf.d/rhodium-power.conf:
+      [Login]
+      HandlePowerKey=suspend
+      HandlePowerKeyLongPress=poweroff
+  * /usr/lib/systemd/system-sleep/rhodium-wake-cooldown:
+      Holds a 2-second handle-power-key inhibitor on post-resume so waking via
+      Power button never immediately re-suspends.
+
+2. Live hardware verification (4 consecutive mem Apps Power Collapse cycles)
+----------------------------------------------------------------------------
+- Wakeup sysfs:
+    /sys/bus/i2c/devices/0-0067/power/wakeup: enabled
+    /sys/devices/platform/gpio-keys/power/wakeup: enabled
+- Kernel dmesg:
+    [   81.097376] PM: suspend entry (deep)
+    [   81.783256] msm7200a-tlmm: sleep wakeups en=[08000000 00000000 00080000 00000000] det=[00000000 00000000 00000000 00000000] pol=[00000000 00000000 00000000 00000000]
+    [   81.783366] msm7200a-pm: resumed from power-collapse (modem=0x00010829 pending=0x00000000 clk_cntl=0x00640021 clk_sel=0x00000007)
+    [   81.913275] PM: suspend exit
+    [  107.494323] PM: suspend entry (deep)
+    [  108.140098] msm7200a-tlmm: sleep wakeups en=[08000000 00000000 00080000 00000000] det=[00000000 00000000 00000000 00000000] pol=[00000000 00000000 00000000 00000000]
+    [  108.140190] msm7200a-pm: resumed from power-collapse (modem=0x00010829 pending=0x00000000 clk_cntl=0x00640011 clk_sel=0x00000005)
+    [  108.140225] msm7200a-tlmm: wake status bank1=0x00000800   # GPIO 27 (MicroP-KSC slide-out)
+    [  108.252675] PM: suspend exit
+    [  122.964972] PM: suspend entry (deep)
+    [  123.581820] msm7200a-tlmm: sleep wakeups en=[08000000 00000000 00080000 00000000] det=[00000000 00000000 00000000 00000000] pol=[00000000 00000000 00000000 00000000]
+    [  123.581913] msm7200a-pm: resumed from power-collapse (modem=0x00010829 pending=0x00000000 clk_cntl=0x00640021 clk_sel=0x00000007)
+    [  123.581952] msm7200a-tlmm: wake status bank1=0x00000800   # GPIO 27 (MicroP-KSC slide-out)
+    [  123.706218] PM: suspend exit
+    [  146.618453] PM: suspend entry (deep)
+    [  147.234135] msm7200a-tlmm: sleep wakeups en=[08000000 00000000 00080000 00000000] det=[00000000 00000000 00000000 00000000] pol=[00000000 00000000 00000000 00000000]
+    [  147.234273] msm7200a-pm: resumed from power-collapse (modem=0x00010829 pending=0x00000000 clk_cntl=0x00640040 clk_sel=0x00000005)
+    [  147.234373] msm7200a-tlmm: wake status bank3=0x00008000   # GPIO 83 (Power button)
+    [  147.352873] PM: suspend exit
+- Post-resume health:
+    i2c-msm7k: status=0x00000000 clk_ctl=0x0000072d r10=0x00000300 xfers=573 irqs=2707 irq_timeouts=0 naks=0
+    rhodium-backlight actual_brightness: 8
+    User confirmed: Power button suspends cleanly with screen dark, sliding out keyboard wakes cleanly with display restored.

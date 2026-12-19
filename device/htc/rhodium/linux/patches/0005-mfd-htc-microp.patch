@@ -53,10 +53,10 @@ index 865e9f12f..f55f310b4 100644
 +obj-$(CONFIG_MFD_HTC_MICROP)	+= htc-microp.o
 diff --git a/drivers/mfd/htc-microp.c b/drivers/mfd/htc-microp.c
 new file mode 100644
-index 000000000..750c784b7
+index 000000000..87a9c24b3
 --- /dev/null
 +++ b/drivers/mfd/htc-microp.c
-@@ -0,0 +1,1169 @@
+@@ -0,0 +1,1275 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * HTC MicroP I2C microcontroller driver (KLT @ 0x66 and KSC @ 0x67).
@@ -102,6 +102,7 @@ index 000000000..750c784b7
 +#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/of.h>
++#include <linux/pm.h>
 +#include <linux/soc/qcom/msm7k-mddi.h>
 +#include <linux/sysfs.h>
 +#include <linux/workqueue.h>
@@ -174,6 +175,7 @@ index 000000000..750c784b7
 +	bool prox_sysfs_en;
 +	bool prox_input_open;
 +	bool prox_powered;
++	bool prox_was_powered;
 +	int prox_near;
 +
 +	/* KSC members */
@@ -183,6 +185,8 @@ index 000000000..750c784b7
 +	bool ksc_has_irq;
 +	struct led_classdev kbd_led;
 +	struct led_classdev btn_led;
++	enum led_brightness kbd_led_saved;
++	enum led_brightness btn_led_saved;
 +};
 +
 +/*
@@ -931,6 +935,19 @@ index 000000000..750c784b7
 +
 +/* --- MicroP-KSC (0x67): QWERTY keypad FIFO, slide, QWERTY/4-key LEDs --- */
 +
++static int microp_ksc_set_keyblock(struct htc_microp *mp, bool block)
++{
++	u8 data[2] = { block ? 0x01 : 0x00, 0x00 };
++	int ret;
++
++	/* Verified from WinCE keypad.dll uPKeyBlock (0x129dc..0x129f8) */
++	mutex_lock(&mp->lock);
++	ret = microp_write_buf(mp->client, KSC_REG_KEYBLOCK,
++			       data, sizeof(data));
++	mutex_unlock(&mp->lock);
++	return ret;
++}
++
 +static int microp_ksc_kbd_led_set(struct led_classdev *cdev,
 +				  enum led_brightness value)
 +{
@@ -1135,6 +1152,8 @@ index 000000000..750c784b7
 +					     "failed to request KSC IRQ %d\n",
 +					     client->irq);
 +		mp->ksc_has_irq = true;
++		if (device_property_read_bool(&client->dev, "wakeup-source"))
++			device_init_wakeup(&client->dev, true);
 +	}
 +
 +	/* QWERTY slide-out keyboard backlight (KSC reg 0x32 + 0x30) */
@@ -1199,6 +1218,92 @@ index 000000000..750c784b7
 +		device_remove_file(&client->dev, &dev_attr_slide);
 +}
 +
++static int htc_microp_suspend(struct device *dev)
++{
++	struct htc_microp *mp = dev_get_drvdata(dev);
++
++	if (!mp)
++		return 0;
++
++	if (mp->kind == MICROP_KLT) {
++		mutex_lock(&mp->lock);
++		if (mp->bl_brightness) {
++			microp_write_reg(mp->client, KLT_REG_BL_ENABLE, 0x00);
++			microp_write_reg(mp->client, KLT_REG_BL_ALS_CTRL,
++					 KLT_BL_OFF);
++			msm7k_mddi_write_reg(0x5e03, 0);
++			msm7k_mddi_write_reg(0x5100, 0x00);
++			mp->bl_brightness = 0;
++		}
++		if (mp->prox_powered) {
++			mp->prox_was_powered = true;
++			cancel_delayed_work(&mp->prox_work);
++			microp_prox_set_power_locked(mp, false);
++		}
++		mutex_unlock(&mp->lock);
++	} else if (mp->kind == MICROP_KSC) {
++		mp->kbd_led_saved = mp->kbd_led.brightness;
++		mp->btn_led_saved = mp->btn_led.brightness;
++		if (mp->kbd_led_saved != LED_OFF)
++			microp_ksc_kbd_led_set(&mp->kbd_led, LED_OFF);
++		if (mp->btn_led_saved != LED_OFF)
++			microp_ksc_btn_led_set(&mp->btn_led, LED_OFF);
++		if (mp->ksc_has_irq) {
++			disable_irq(mp->client->irq);
++			if (device_may_wakeup(dev)) {
++				/*
++				 * Block matrix/front buttons while suspended
++				 * (WinCE uPKeyBlock(1)) so only clamshell
++				 * slide-out asserts MicroP-KSC IRQ (GPIO 27).
++				 */
++				microp_ksc_set_keyblock(mp, true);
++				microp_ksc_poll(mp->input);
++				enable_irq_wake(mp->client->irq);
++			}
++		}
++	}
++
++	return 0;
++}
++
++static int htc_microp_resume(struct device *dev)
++{
++	struct htc_microp *mp = dev_get_drvdata(dev);
++
++	if (!mp)
++		return 0;
++
++	if (mp->kind == MICROP_KLT) {
++		mutex_lock(&mp->lock);
++		if (mp->prox_was_powered) {
++			mp->prox_was_powered = false;
++			microp_prox_set_power_locked(mp, true);
++			if (mp->prox_irq <= 0)
++				schedule_delayed_work(&mp->prox_work,
++						      msecs_to_jiffies(20));
++		}
++		mutex_unlock(&mp->lock);
++		if (mp->bl)
++			backlight_update_status(mp->bl);
++	} else if (mp->kind == MICROP_KSC) {
++		if (mp->ksc_has_irq && device_may_wakeup(dev)) {
++			disable_irq_wake(mp->client->irq);
++			microp_ksc_set_keyblock(mp, false);
++		}
++		if (mp->kbd_led_saved != LED_OFF)
++			microp_ksc_kbd_led_set(&mp->kbd_led, mp->kbd_led_saved);
++		if (mp->btn_led_saved != LED_OFF)
++			microp_ksc_btn_led_set(&mp->btn_led, mp->btn_led_saved);
++		if (mp->ksc_has_irq)
++			enable_irq(mp->client->irq);
++	}
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(htc_microp_pm_ops,
++				htc_microp_suspend, htc_microp_resume);
++
 +static const struct of_device_id htc_microp_of_match[] = {
 +	{ .compatible = "htc,microp-klt", .data = (void *)MICROP_KLT },
 +	{ .compatible = "htc,microp-ksc", .data = (void *)MICROP_KSC },
@@ -1217,6 +1322,7 @@ index 000000000..750c784b7
 +	.driver = {
 +		.name = "htc-microp",
 +		.of_match_table = htc_microp_of_match,
++		.pm = pm_sleep_ptr(&htc_microp_pm_ops),
 +	},
 +	.probe = htc_microp_probe,
 +	.remove = htc_microp_remove,

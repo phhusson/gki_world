@@ -120,10 +120,10 @@ index 000000000..f4d85827a
 +MACHINE_END
 diff --git a/arch/arm/mach-qcom/pm-msm7200a.c b/arch/arm/mach-qcom/pm-msm7200a.c
 new file mode 100644
-index 000000000..9d5d52c8b
+index 000000000..f63e30eb7
 --- /dev/null
 +++ b/arch/arm/mach-qcom/pm-msm7200a.c
-@@ -0,0 +1,565 @@
+@@ -0,0 +1,566 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A (ARM1136EJ-S) idle clock gating and deep sleep
@@ -603,9 +603,10 @@ index 000000000..9d5d52c8b
 +	writel_relaxed(BIT(0), pm_vic + VIC_INT_MASTEREN);
 +	local_fiq_enable();
 +
-+	pr_info("msm7200a-pm: resumed from %s (modem=0x%08x clk_cntl=0x%08x clk_sel=0x%08x)\n",
++	pr_info("msm7200a-pm: resumed from %s (modem=0x%08x pending=0x%08x clk_cntl=0x%08x clk_sel=0x%08x)\n",
 +		ret == 0 ? "power-collapse" : "sleep-wfi",
 +		readl_relaxed(smsm_modem_state),
++		smsm_int_info ? readl_relaxed(smsm_int_info + 4) : 0,
 +		readl_relaxed(pm_csr + CSR_A11S_CLK_CNTL_PLL),
 +		readl_relaxed(pm_csr + CSR_A11S_CLK_SEL));
 +	return 0;

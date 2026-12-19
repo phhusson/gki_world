@@ -12,6 +12,7 @@
 
 /dts-v1/;
 
+#include <dt-bindings/input/gpio-keys.h>
 #include <dt-bindings/input/input.h>
 #include "qcom-msm7200a.dtsi"
 
@@ -192,6 +193,7 @@
 			gpios = <&tlmm 83 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
 			debounce-interval = <15>;
 			wakeup-source;
+			wakeup-event-action = <EV_ACT_ASSERTED>;
 		};
 
 		key-volume-up {
@@ -366,6 +368,7 @@
 		/* MicroP-KSC IRQ: TLMM GPIO 27 active-low (XIP OAL SYSINTR 0x30) */
 		interrupt-parent = <&tlmm>;
 		interrupts = <27 IRQ_TYPE_LEVEL_LOW>;
+		wakeup-source;
 		/* Orange/FR AZERTY keycap overrides (A<->Q, Z<->W; M stays on row 4) */
 		htc,keymap = <0x25 KEY_A>,
 			     <0x28 KEY_Z>,

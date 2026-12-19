@@ -53,10 +53,10 @@ index 000000000..6bdeb7018
 +obj-$(CONFIG_DRM_QCOM_MDP2) += qcom-mdp2.o
 diff --git a/drivers/gpu/drm/mdp2/qcom-mdp2.c b/drivers/gpu/drm/mdp2/qcom-mdp2.c
 new file mode 100644
-index 000000000..22a645779
+index 000000000..195795f9c
 --- /dev/null
 +++ b/drivers/gpu/drm/mdp2/qcom-mdp2.c
-@@ -0,0 +1,1800 @@
+@@ -0,0 +1,1848 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A MDP 3.0.7 (0x00000307) DRM/KMS driver.
@@ -85,6 +85,7 @@ index 000000000..22a645779
 +#include <linux/mutex.h>
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
++#include <linux/pm.h>
 +#include <linux/regmap.h>
 +#include <linux/soc/qcom/msm7k-mddi.h>
 +#include <linux/soc/qcom/msm7k-rpccall.h>
@@ -1838,6 +1839,52 @@ index 000000000..22a645779
 +	drm_atomic_helper_shutdown(drm);
 +}
 +
++static int qcom_mdp2_suspend_late(struct device *dev)
++{
++	struct drm_device *drm = dev_get_drvdata(dev);
++	struct qcom_mdp2 *mdp = drm_to_mdp2(drm);
++
++	/*
++	 * Runs after htc-microp KLT suspend has already blanked the LCD
++	 * backlight: drain any in-flight DMA2 transfer and issue MDDI
++	 * DISPOFF (0x2800) so the panel glass is cleanly blanked in sleep.
++	 */
++	mutex_lock(&mdp->hw_lock);
++	qcom_mdp2_wait_dma_idle_locked(mdp);
++	qcom_mdp2_mddi_write_reg_locked(mdp, 0x2800, 0x0000);
++	mutex_unlock(&mdp->hw_lock);
++	return 0;
++}
++
++static int qcom_mdp2_resume_early(struct device *dev)
++{
++	struct drm_device *drm = dev_get_drvdata(dev);
++	struct qcom_mdp2 *mdp = drm_to_mdp2(drm);
++
++	/*
++	 * Runs before htc-microp KLT resume restores the backlight: ensure
++	 * 245.76 MHz PMDH clock and MDP tear-check are programmed, unblank
++	 * the panel (DISPON 0x2900), and refresh the last scanout frame.
++	 */
++	mutex_lock(&mdp->hw_lock);
++	if (mdp->clkc)
++		regmap_write(mdp->clkc, CLK_CTL_MDP_NS_REG,
++			     MDP2_PMDH_NS_245MHZ);
++	qcom_mdp2_te_init_locked(mdp);
++	qcom_mdp2_mddi_write_reg_locked(mdp, 0x2900, 0x0000);
++	if (mdp->last_dma_addr && mdp->last_dma_stride)
++		qcom_mdp2_kick_dma2_locked(mdp, mdp->last_dma_addr,
++					   mdp->last_dma_stride,
++					   mdp->last_dma_fourcc,
++					   0, 0, mdp->width, mdp->height);
++	mutex_unlock(&mdp->hw_lock);
++	return 0;
++}
++
++static const struct dev_pm_ops qcom_mdp2_pm_ops = {
++	LATE_SYSTEM_SLEEP_PM_OPS(qcom_mdp2_suspend_late, qcom_mdp2_resume_early)
++};
++
 +static const struct of_device_id qcom_mdp2_of_match[] = {
 +	{ .compatible = "qcom,msm7200a-mdp" },
 +	{ }
@@ -1850,6 +1897,7 @@ index 000000000..22a645779
 +	.driver = {
 +		.name = "qcom-mdp2",
 +		.of_match_table = qcom_mdp2_of_match,
++		.pm = pm_sleep_ptr(&qcom_mdp2_pm_ops),
 +		.dev_groups = qcom_mdp2_groups,
 +	},
 +};
