@@ -1,0 +1,35 @@
+diff --git a/drivers/misc/tzdev/tz_iwsock.c b/drivers/misc/tzdev/tz_iwsock.c
+index b183790cc..a8694027e 100644
+--- a/drivers/misc/tzdev/tz_iwsock.c
++++ b/drivers/misc/tzdev/tz_iwsock.c
+@@ -49,7 +49,7 @@
+ 	DEFINE_WAIT_FUNC(wait, woken_wake_function);				\
+ 	add_wait_queue(&wq, &wait);						\
+ 	while (!(condition))							\
+-		wait_woken(&wait, TASK_UNINTERRUPTIBLE,				\
++		wait_woken(&wait, TASK_IDLE,					\
+ 			MAX_SCHEDULE_TIMEOUT);					\
+ 	remove_wait_queue(&wq, &wait);						\
+ })
+@@ -1257,7 +1257,7 @@ static int tz_iwsock_kthread(void *data)
+ 	(void)data;
+ 
+ 	while (!kthread_should_stop()) {
+-		wait_event(tz_iwsock_wq,
++		wait_event_idle(tz_iwsock_wq,
+ 				!circ_buf_is_empty(&swd_sock_events) ||
+ 				!circ_buf_is_empty(&internal_events_out) ||
+ 				kthread_should_stop());
+diff --git a/drivers/misc/tzdev/tz_kthread_pool_smpboot.c b/drivers/misc/tzdev/tz_kthread_pool_smpboot.c
+index 609b2a5f2..ad7881d79 100644
+--- a/drivers/misc/tzdev/tz_kthread_pool_smpboot.c
++++ b/drivers/misc/tzdev/tz_kthread_pool_smpboot.c
+@@ -126,7 +126,7 @@ static int tz_kthread_pool_wait_for_event(unsigned long cpu)
+ 	DEFINE_WAIT_FUNC(wait, tz_kthread_pool_wake_function);
+ 
+ 	for (;;) {
+-		prepare_to_wait(&tz_cmd_waitqueue, &wait, TASK_UNINTERRUPTIBLE);
++		prepare_to_wait(&tz_cmd_waitqueue, &wait, TASK_IDLE);
+ 		ret = tz_kthread_pool_should_wake(cpu);
+ 		if (ret != KTHREAD_SHOULD_SLEEP)
+ 			break;
