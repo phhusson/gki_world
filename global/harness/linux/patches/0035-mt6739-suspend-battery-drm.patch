@@ -1,0 +1,101 @@
+From: Pierre-Hugues Husson <phh@phh.me>
+Subject: [PATCH] mt6739: suspend/resume hooks for mt6357-battery and mt6739-ovl-kms
+
+- mt6357_battery: cancel bat->work in suspend and reschedule in resume so
+  mt6357_battery_work() never reads hl7005 over a suspended I2C bus.
+- mt6739_ovl_kms: hook up standard drm_mode_config_helper_suspend() and
+  drm_mode_config_helper_resume() so raw mem_sleep=deep blanks the panel
+  and backlight when active and keeps them off on resume if userspace
+  already blanked them.
+
+---
+ drivers/gpu/drm/tiny/mt6739_ovl_kms.c | 20 ++++++++++++++++++++
+ drivers/power/supply/mt6357_battery.c | 22 ++++++++++++++++++++++
+ 2 files changed, 42 insertions(+)
+
+diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+--- a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
++++ b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+@@ -41,6 +41,7 @@
+ #include <drm/drm_gem_dma_helper.h>
+ #include <drm/drm_gem_framebuffer_helper.h>
+ #include <drm/drm_modes.h>
++#include <drm/drm_modeset_helper.h>
+ #include <drm/drm_modeset_helper_vtables.h>
+ #include <drm/drm_plane.h>
+ #include <drm/drm_probe_helper.h>
+@@ -833,12 +834,31 @@ static const struct of_device_id mt6739_ovl_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, mt6739_ovl_of_match);
+ 
++static int mt6739_ovl_suspend(struct device *dev)
++{
++	struct mt6739_ovl_drm *ovl = dev_get_drvdata(dev);
++
++	return drm_mode_config_helper_suspend(&ovl->drm);
++}
++
++static int mt6739_ovl_resume(struct device *dev)
++{
++	struct mt6739_ovl_drm *ovl = dev_get_drvdata(dev);
++
++	return drm_mode_config_helper_resume(&ovl->drm);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(mt6739_ovl_pm_ops,
++				mt6739_ovl_suspend,
++				mt6739_ovl_resume);
++
+ static struct platform_driver mt6739_ovl_platform_driver = {
+ 	.probe = mt6739_ovl_probe,
+ 	.remove = mt6739_ovl_remove,
+ 	.driver = {
+ 		.name = "mt6739-ovl-kms",
+ 		.of_match_table = mt6739_ovl_of_match,
++		.pm = pm_sleep_ptr(&mt6739_ovl_pm_ops),
+ 	},
+ };
+ module_platform_driver(mt6739_ovl_platform_driver);
+diff --git a/drivers/power/supply/mt6357_battery.c b/drivers/power/supply/mt6357_battery.c
+--- a/drivers/power/supply/mt6357_battery.c
++++ b/drivers/power/supply/mt6357_battery.c
+@@ -379,6 +379,7 @@ static int mt6357_battery_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	bat->dev = dev;
++	platform_set_drvdata(pdev, bat);
+ 	bat->regmap = dev_get_regmap(dev->parent, NULL);
+ 	if (!bat->regmap)
+ 		return dev_err_probe(dev, -ENODEV,
+@@ -415,10 +416,31 @@ static const struct of_device_id mt6357_battery_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, mt6357_battery_of_match);
+ 
++static int mt6357_battery_suspend(struct device *dev)
++{
++	struct mt6357_battery *bat = dev_get_drvdata(dev);
++
++	cancel_delayed_work_sync(&bat->work);
++	return 0;
++}
++
++static int mt6357_battery_resume(struct device *dev)
++{
++	struct mt6357_battery *bat = dev_get_drvdata(dev);
++
++	schedule_delayed_work(&bat->work, msecs_to_jiffies(1000));
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(mt6357_battery_pm_ops,
++				mt6357_battery_suspend,
++				mt6357_battery_resume);
++
+ static struct platform_driver mt6357_battery_driver = {
+ 	.driver = {
+ 		.name = "mt6357-battery",
+ 		.of_match_table = mt6357_battery_of_match,
++		.pm = pm_sleep_ptr(&mt6357_battery_pm_ops),
+ 	},
+ 	.probe = mt6357_battery_probe,
+ };
