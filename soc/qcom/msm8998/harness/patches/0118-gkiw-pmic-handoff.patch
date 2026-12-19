@@ -56,7 +56,7 @@ diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-ms
 diff --git a/drivers/fastboot/fb_command.c b/drivers/fastboot/fb_command.c
 --- a/drivers/fastboot/fb_command.c
 +++ b/drivers/fastboot/fb_command.c
-@@ -276,12 +276,18 @@
+@@ -276,16 +276,22 @@
  {
  }
  
@@ -65,13 +65,17 @@ diff --git a/drivers/fastboot/fb_command.c b/drivers/fastboot/fb_command.c
 +{
 +}
 +
+ __weak void gkiw_fastboot_activity(void)
+ {
+ }
+ 
  int fastboot_handle_command(char *cmd_string, char *response)
  {
  	int i;
  	char *cmd_parameter;
  
+ 	gkiw_fastboot_activity();
  	gkiw_board_fastboot_pet();
 +	gkiw_board_fastboot_command();
- 
  	cmd_parameter = cmd_string;
  	strsep(&cmd_parameter, ":");

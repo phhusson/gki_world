@@ -83,7 +83,7 @@ diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-ms
 diff --git a/drivers/fastboot/fb_usb.c b/drivers/fastboot/fb_usb.c
 --- a/drivers/fastboot/fb_usb.c
 +++ b/drivers/fastboot/fb_usb.c
-@@ -20,6 +20,10 @@
+@@ -27,6 +27,10 @@
  {
  }
  
@@ -94,10 +94,10 @@ diff --git a/drivers/fastboot/fb_usb.c b/drivers/fastboot/fb_usb.c
  int fastboot_usb_run(int controller_index, void *buf_addr, u32 buf_size)
  {
  	struct udevice *udc;
-@@ -64,6 +68,7 @@
- 			break;
+@@ -71,6 +75,7 @@
  		}
  #endif
+ 		gkiw_fastboot_poll();
 +		gkiw_board_fastboot_tick();
  		schedule();
  		dm_usb_gadget_handle_interrupts(udc);

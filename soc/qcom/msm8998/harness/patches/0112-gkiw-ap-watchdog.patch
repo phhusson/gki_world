@@ -132,7 +132,7 @@ diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
 diff --git a/drivers/fastboot/fb_command.c b/drivers/fastboot/fb_command.c
 --- a/drivers/fastboot/fb_command.c
 +++ b/drivers/fastboot/fb_command.c
-@@ -271,11 +271,18 @@
+@@ -271,15 +271,21 @@
   *
   * Return: Executed command, or -1 if not recognized
   */
@@ -141,13 +141,17 @@ diff --git a/drivers/fastboot/fb_command.c b/drivers/fastboot/fb_command.c
 +{
 +}
 +
+ __weak void gkiw_fastboot_activity(void)
+ {
+ }
+ 
  int fastboot_handle_command(char *cmd_string, char *response)
  {
  	int i;
  	char *cmd_parameter;
  
+ 	gkiw_fastboot_activity();
 +	gkiw_board_fastboot_pet();
-+
  	cmd_parameter = cmd_string;
  	strsep(&cmd_parameter, ":");
  
