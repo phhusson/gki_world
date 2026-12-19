@@ -31,6 +31,10 @@ if [ ! -f /vendor/firmware/WIFI_RAM_CODE_soc1_0_1_1.bin ]; then
 	fi
 fi
 
+if [ ! -e "/sys/class/net/$IFACE" ] && [ -f /lib/modules/mt6765-wifi.ko ]; then
+	busybox insmod /lib/modules/mt6765-wifi.ko 2>/dev/null || true
+fi
+
 i=0
 while [ ! -e "/sys/class/net/$IFACE" ] && [ "$i" -lt 100 ]; do
 	sleep 0.2

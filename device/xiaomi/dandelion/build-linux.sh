@@ -93,12 +93,21 @@ if ! grep -q mt6765-dandelion "$KERNEL/arch/arm64/boot/dts/mediatek/Makefile"; t
 		>> "$KERNEL/arch/arm64/boot/dts/mediatek/Makefile"
 fi
 
-$KBUILD -j"$JOBS" Image dtbs
+$KBUILD -j"$JOBS" Image dtbs modules_prepare
+if [ -f "$KERNEL/vmlinux.symvers" ]; then
+	cp -f "$KERNEL/vmlinux.symvers" "$KERNEL/Module.symvers"
+fi
 
 # Out-of-tree Novatek NT36xxx SPI touchscreen module (loaded by init).
 NVT_MOD=$ROOT/global/drivers/input/touchscreen/novatek-nt36xxx-spi
 if [ -d "$NVT_MOD" ]; then
 	$KBUILD -j"$JOBS" M="$NVT_MOD" modules
+fi
+
+# Out-of-tree MT6765 CONNSYS/CONNAC1 Wi-Fi module (loaded by wifi-up.sh).
+WIFI_MOD_DIR=$ROOT/global/drivers/net/wireless/mediatek-consys
+if [ -d "$WIFI_MOD_DIR" ]; then
+	$KBUILD -j"$JOBS" M="$WIFI_MOD_DIR" WIFI_MOD=mt6765-wifi modules
 fi
 
 TMP=$(mktemp -d)
@@ -220,10 +229,14 @@ if [ -f "$REGDB_DIR/regulatory.db" ] && [ -f "$REGDB_DIR/regulatory.db.p7s" ]; t
 else
 	echo "warning: $REGDB_DIR/regulatory.db(.p7s) not found; regdb not packaged" >&2
 fi
-# Out-of-tree Novatek NT36xxx SPI touchscreen module.
+# Out-of-tree kernel modules.
 if [ -f "$NVT_MOD/novatek-nt36xxx-spi.ko" ]; then
 	mkdir -p "$TMP/root/lib/modules"
 	cp "$NVT_MOD/novatek-nt36xxx-spi.ko" "$TMP/root/lib/modules/"
+fi
+if [ -f "$WIFI_MOD_DIR/mt6765-wifi.ko" ]; then
+	mkdir -p "$TMP/root/lib/modules"
+	cp "$WIFI_MOD_DIR/mt6765-wifi.ko" "$TMP/root/lib/modules/"
 fi
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$TMP/initramfs.cpio.gz"

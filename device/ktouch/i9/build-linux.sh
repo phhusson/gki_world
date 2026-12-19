@@ -86,7 +86,7 @@ OOT_DRIVERS="
 	global/drivers/net/wireless/mediatek-consys
 "
 for drv in $OOT_DRIVERS; do
-	$KBUILD -j"$JOBS" M="$ROOT/$drv" modules
+	$KBUILD -j"$JOBS" M="$ROOT/$drv" WIFI_MOD=mt6739-wifi modules
 done
 
 TMP=$(mktemp -d)
