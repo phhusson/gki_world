@@ -109,6 +109,14 @@
 			linux,cma-default;
 		};
 
+		/* Secure video bitstream input heap (vendor ion_video_stream, id=3). */
+		vstream_cma: vstream_cma {
+			no-map;
+			size = <0x4800000>;
+			alloc-ranges = <0x0 0x40000000 0xb0000000>;
+			alignment = <0x0 0x400000>;
+		};
+
 		seclog_mem@c0000000 {
 			reg = <0x0 0xc0000000 0x80000>;
 			no-map;
@@ -311,6 +319,12 @@
  * that in place and does not need a mainline CIS clock driver.
  */
 &soc {
+	ufs_srpmb: ufs-srpmb {
+		compatible = "samsung,ufs-srpmb";
+		interrupts = <GIC_SPI 454 IRQ_TYPE_EDGE_RISING>;
+		status = "okay";
+	};
+
 	usi8_i2c: usi@108e00c0 {
 		compatible = "samsung,exynos9820-usi",
 			     "samsung,exynos850-usi";
