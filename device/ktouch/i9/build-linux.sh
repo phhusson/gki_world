@@ -139,8 +139,6 @@ BUSYBOX="$BUSYBOX" \
 CC="$CC" \
 CFLAGS="-DGKIW_WDT_TIMEOUT=30 -DGKIW_WDT_ATTACH_GRACE=30" \
 INITRAMFS_OVERLAY="$OVERLAY" \
-AC50FHE_FW=/nonexistent \
-GPU_FW=/nonexistent \
 "$ROOT/global/harness/linux/build-initramfs.sh" "$TMP/initramfs.cpio.gz"
 
 if [ -z "$DTB" ]; then

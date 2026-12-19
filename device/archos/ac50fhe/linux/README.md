@@ -492,6 +492,7 @@ make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- modules
 BUSYBOX=/path/to/armhf-static-busybox CC=arm-linux-gnueabihf-gcc \
     KERNEL_DIR=$PWD/.bootloader/linux-msm8909 KARCH=arm \
     CROSS_COMPILE=arm-linux-gnueabihf- \
+    AC50FHE_FW=$HOME/tmp/ac50fhe-fw GPU_FW=/usr/lib/firmware/qcom \
     INITRAMFS_OVERLAY=device/archos/ac50fhe/linux/initramfs \
     global/harness/linux/build-initramfs.sh /tmp/gkiw-acm-initramfs.cpio.gz
 ```

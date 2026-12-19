@@ -27,9 +27,11 @@
 # gkiw-modem-data-up brings up an IPv4 cellular data call on wwan0 when the
 # local overlay provides /etc/gkiw/modem-apn.
 #
-# AC50FHE_FW=/path/to/fw (default ~/tmp/ac50fhe-fw) adds the WCNSS firmware
-# from non-hlos/image/wcnss.* and WCNSS_qcom_wlan_nv.bin to
-# /lib/firmware/qcom. The blobs are extracted from the stock ROM dump.
+# AC50FHE_FW=/path/to/fw (opt-in) adds the WCNSS and modem firmware from
+# non-hlos/image/{wcnss,modem}.* and WCNSS_qcom_wlan_nv.bin to /lib/firmware/qcom.
+#
+# GPU_FW=/path/to/qcom-fw (opt-in, e.g. /usr/lib/firmware/qcom) adds Adreno
+# a300_pfp.fw and a300_pm4.fw to /lib/firmware/qcom.
 
 set -eu
 
@@ -133,36 +135,39 @@ if [ -n "${ARMV7_ROOT:-}" ]; then
 	echo "initramfs: added armv7 root $ARMV7_ROOT"
 fi
 
-FW=${AC50FHE_FW:-$HOME/tmp/ac50fhe-fw}
-if [ -d "$FW/non-hlos/image" ] && [ -f "$FW/WCNSS_qcom_wlan_nv.bin" ]; then
-	mkdir -p "$TMP/root/lib/firmware/qcom"
-	cp "$FW/non-hlos/image/wcnss.mdt" "$TMP/root/lib/firmware/qcom/"
-	cp "$FW"/non-hlos/image/wcnss.b* "$TMP/root/lib/firmware/qcom/"
-	cp "$FW/WCNSS_qcom_wlan_nv.bin" "$TMP/root/lib/firmware/qcom/"
-	echo "initramfs: added WCNSS firmware from $FW"
-fi
-
-if [ -f "$FW/non-hlos/image/modem.mdt" ]; then
-	mkdir -p "$TMP/root/lib/firmware/qcom/msm8909"
-	cp "$FW/non-hlos/image/mba.mbn" "$TMP/root/lib/firmware/qcom/msm8909/"
-	cp "$FW/non-hlos/image/modem.mdt" "$TMP/root/lib/firmware/qcom/msm8909/"
-	cp "$FW"/non-hlos/image/modem.b* "$TMP/root/lib/firmware/qcom/msm8909/"
-	echo "initramfs: added modem firmware from $FW"
-fi
-
-# Adreno a3xx firmware, needed for the GPU render node.
-GPU_FW=${GPU_FW:-/usr/lib/firmware/qcom}
-for f in a300_pfp.fw a300_pm4.fw; do
-	if [ -f "$GPU_FW/$f" ]; then
+if [ -n "${AC50FHE_FW:-}" ]; then
+	FW=$AC50FHE_FW
+	if [ -d "$FW/non-hlos/image" ] && [ -f "$FW/WCNSS_qcom_wlan_nv.bin" ]; then
 		mkdir -p "$TMP/root/lib/firmware/qcom"
-		cp "$GPU_FW/$f" "$TMP/root/lib/firmware/qcom/"
-	elif [ -f "$GPU_FW/$f.zst" ] && command -v zstd >/dev/null 2>&1; then
-		mkdir -p "$TMP/root/lib/firmware/qcom"
-		zstd -d -q -o "$TMP/root/lib/firmware/qcom/$f" "$GPU_FW/$f.zst"
-	else
-		echo "initramfs: $f not found, GPU will not load" >&2
+		cp "$FW/non-hlos/image/wcnss.mdt" "$TMP/root/lib/firmware/qcom/"
+		cp "$FW"/non-hlos/image/wcnss.b* "$TMP/root/lib/firmware/qcom/"
+		cp "$FW/WCNSS_qcom_wlan_nv.bin" "$TMP/root/lib/firmware/qcom/"
+		echo "initramfs: added WCNSS firmware from $FW"
 	fi
-done
+
+	if [ -f "$FW/non-hlos/image/modem.mdt" ]; then
+		mkdir -p "$TMP/root/lib/firmware/qcom/msm8909"
+		cp "$FW/non-hlos/image/mba.mbn" "$TMP/root/lib/firmware/qcom/msm8909/"
+		cp "$FW/non-hlos/image/modem.mdt" "$TMP/root/lib/firmware/qcom/msm8909/"
+		cp "$FW"/non-hlos/image/modem.b* "$TMP/root/lib/firmware/qcom/msm8909/"
+		echo "initramfs: added modem firmware from $FW"
+	fi
+fi
+
+# Adreno a3xx firmware (opt-in via GPU_FW=/usr/lib/firmware/qcom).
+if [ -n "${GPU_FW:-}" ]; then
+	for f in a300_pfp.fw a300_pm4.fw; do
+		if [ -f "$GPU_FW/$f" ]; then
+			mkdir -p "$TMP/root/lib/firmware/qcom"
+			cp "$GPU_FW/$f" "$TMP/root/lib/firmware/qcom/"
+		elif [ -f "$GPU_FW/$f.zst" ] && command -v zstd >/dev/null 2>&1; then
+			mkdir -p "$TMP/root/lib/firmware/qcom"
+			zstd -d -q -o "$TMP/root/lib/firmware/qcom/$f" "$GPU_FW/$f.zst"
+		else
+			echo "initramfs: $f not found, GPU will not load" >&2
+		fi
+	done
+fi
 
 cp "$BUSYBOX" "$TMP/root/bin/busybox"
 chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-i2c" "$TMP/root/bin/gkiw-adbd" "$TMP/root/bin/busybox"
