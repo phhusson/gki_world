@@ -46,8 +46,12 @@ KBUILD="make -C $KERNEL ARCH=arm64 CROSS_COMPILE=$CROSS_COMPILE"
 # entry-point markers.  Apply this before configuring: the patch also
 # adds Kconfig symbols (the VDEC driver), and olddefconfig would drop
 # their fragment values if the Kconfig entries did not exist yet.
-for patch in "$ROOT"/global/harness/linux/patches/*.patch; do
+for patch in "$ROOT"/global/harness/linux/patches/00*.patch; do
 	[ -e "$patch" ] || continue
+	case "$(basename "$patch")" in
+	*mt6739*|*mt6357*) ;;
+	*) continue ;;
+	esac
 	if git -C "$KERNEL" apply --check "$patch" 2>/dev/null; then
 		echo "applying $(basename "$patch")"
 		git -C "$KERNEL" apply "$patch"
@@ -166,7 +170,7 @@ mkbootimg \
 	--tags_offset 0x0f000000 \
 	--pagesize 2048 \
 	--header_version 0 \
-	--cmdline "nokaslr mem_sleep_default=s2idle earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8 clk_ignore_unused regulator_ignore_unused initcall_debug watchdog.stop_on_reboot=0" \
+	--cmdline "nokaslr mem_sleep_default=deep earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8 clk_ignore_unused regulator_ignore_unused watchdog.stop_on_reboot=0" \
 	--output "$OUT/boot-linux.img"
 
 echo "built: $OUT/boot-linux.img"

@@ -1,0 +1,43 @@
+diff --git a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c
+index fc01446..a951b7b 100644
+--- a/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c
++++ b/drivers/media/platform/mediatek/mt6739-vdec/mt6739-vdec-core.c
+@@ -70,7 +70,7 @@ static void mvdec_clamp(struct v4l2_pix_format_mplane *pix)
+ static void mvdec_fill_src(struct v4l2_pix_format_mplane *pix)
+ {
+ 	mvdec_clamp(pix);
+-	if (!mvdec_is_h264(pix->pixelformat) && !mvdec_is_vp9(pix->pixelformat))
++	if (!mvdec_is_h264(pix->pixelformat))
+ 		pix->pixelformat = V4L2_PIX_FMT_HEVC_SLICE;
+ 	pix->num_planes = 1;
+ 	pix->field = V4L2_FIELD_NONE;
+@@ -94,7 +94,6 @@ static int mvdec_enum_fmt_out(struct file *file, void *priv,
+ {
+ 	static const u32 fmts[] = {
+ 		V4L2_PIX_FMT_HEVC_SLICE, V4L2_PIX_FMT_H264_SLICE,
+-		V4L2_PIX_FMT_VP9_FRAME,
+ 	};
+ 
+ 	if (f->index >= ARRAY_SIZE(fmts))
+@@ -116,8 +115,7 @@ static int mvdec_enum_framesizes(struct file *file, void *priv,
+ 				 struct v4l2_frmsizeenum *fs)
+ {
+ 	if (fs->index || (fs->pixel_format != V4L2_PIX_FMT_HEVC_SLICE &&
+-			  fs->pixel_format != V4L2_PIX_FMT_H264_SLICE &&
+-			  fs->pixel_format != V4L2_PIX_FMT_VP9_FRAME))
++			  fs->pixel_format != V4L2_PIX_FMT_H264_SLICE))
+ 		return -EINVAL;
+ 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
+ 	fs->stepwise.min_width = MVDEC_MIN_SIZE;
+@@ -257,11 +255,6 @@ static const struct v4l2_ctrl_config mvdec_ctrls[] = {
+ 	  .min = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN,
+ 	  .max = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN,
+ 	  .def = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN },
+-	{ .id = V4L2_CID_STATELESS_VP9_FRAME },
+-	{ .id = V4L2_CID_MPEG_VIDEO_VP9_PROFILE,
+-	  .min = V4L2_MPEG_VIDEO_VP9_PROFILE_0,
+-	  .max = V4L2_MPEG_VIDEO_VP9_PROFILE_0,
+-	  .def = V4L2_MPEG_VIDEO_VP9_PROFILE_0 },
+ };
+ 
+ static int mvdec_init_ctrls(struct mvdec_ctx *ctx)

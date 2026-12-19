@@ -484,18 +484,20 @@ device/ktouch/i9/build-linux.sh \
 # -> .bootloader/build-ktouch-i9/boot-linux.img
 ```
 
-Working on this image:
+Working on this image (`global/harness/linux/patches/0001`..`0031`):
 
-- **eMMC**: mainline `mtk-sd` at HS200, `mmcblk0` 29.1 GiB with 34
-  partitions, `boot0`/`boot1`/`rpmb`. HS400 pad tuning is not ported yet, so
-  the overlay removes `mmc-hs400-1_8v`.
-- **G-sensor**: MEMSIC MC34x3 on i2c1 at `0x4c`, exposed as a standard IIO
-  accelerometer (`in_accel_x_raw`, `in_accel_y_raw`, `in_accel_z_raw`).
-- **Vibrator**: MT6357 VIBR LDO through a small pwrap regmap driver,
-  registered as the `mt6357-vibrator` input FF device.
-- **Validation**: the initramfs runs `gkiw-vibtest`; the earlycon log shows
-  the idle and vibrating accelerometer RMS. A working motor gives a clear
-  increase (about 2.4x on the i9).
+- **Storage**: eMMC (`mmcblk0`, HS200) and microSD (`mmcblk1`, SDR104) via mainline `mtk-sd`.
+- **Display & GPU**: `mt6739-ovl-kms` (4 OVL0 planes + DSI PHY/panel init + `DISP_PWM0` backlight), `mt6739-mdp` (RDMA0 → WROT0 CSC/MM21 detiler), and Imagination PowerVR GE8100 (`powervr`, BVNC `22.49.21.16`) with devfreq + thermal cooling.
+- **Media codecs**:
+  - **VDEC** (`/dev/video1`, `mt6739-vdec`): V4L2 stateless H.264 and HEVC (8-bit 4:2:0) hardware decode to MM21. *MT6739 silicon has no hardware VP9 VLD block (stock vendor uses software `libvp9dec_sa.ca7.so`); VP9 advertisement is disabled in `0031-mt6739-vdec-drop-vp9.patch`.*
+  - **JPEG encoder** (`/dev/video0`, `mtk-jpeg`): hardware NV12M → JPEG encode (`venc_jpg@17030000`).
+  - **H.264 encoder** (`/dev/video2`, `mt6739-venc`): hardware NV12M → H.264 Baseline CAVLC encode (`venc@17020000`, zero external firmware).
+- **Cameras & flash**: front (GC2385) and rear (GC5025, fixed-focus — no VCM actuator on hardware) V4L2/vb2 streaming cameras, plus LED191 rear flash/torch (`led_classdev`).
+- **Audio & FM**: MT6739 AFE + MT6357 codec (speaker, earpiece, headset, mic, ACCDET jack detection) and CONSYS FM radio.
+- **Connectivity**: CONSYS Wi-Fi (`mt6739-wifi`, 2.4/5 GHz), Bluetooth HCI (`mt6739-consys`), GNSS transport (`/dev/stpgps` + open-source `mtk-gnss` engine), and CCCI LTE modem (`mt6739-ccci`).
+- **USB**: dual-role MUSB OTG (`usb0@11200000`) — FunctionFS `adbd`/ACM gadget and USB 2.0 High-Speed Host with HL7005 5V VBUS boost (`hl7005-otg-vbus`).
+- **Input, sensors & haptics**: Hynitron CSTxxx touchscreen (`i2c-0`), physical keys (`mtk-pmic-keys` + GPIO volume), MC34x3 accelerometer (`i2c-1`), EPL259x ALS/proximity (`i2c-1`), and MT6357 vibrator (`mt6357-vibrator`).
+- **Power, thermal & crypto**: HL7005 charger, MT6357 battery/fuel-gauge/RTC/regulators, SPM deep suspend-to-RAM (`mem_sleep_default=deep`) with RTC/key wakeup, CPU/GPU DVFS + thermal zones, EMI bandwidth monitor, TRNG, and HACC crypto.
 
 The mainline `mt6739.dtsi`/board DTS is still WIP; the stock DTB + overlay is
 the reliable path until the mainline DTB boot is made robust.
