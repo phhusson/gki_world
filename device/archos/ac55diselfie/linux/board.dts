@@ -629,7 +629,7 @@
 };
 
 &tlmm {
-	gpio-reserved-ranges = <0 4>, <20 4>;
+	gpio-reserved-ranges = <20 4>;
 
 	/*
 	 * microSD card-detect (stock sdhc2_cd_pin cd_on: GPIO function,
@@ -674,6 +674,13 @@
 		pins = "gpio69", "gpio70", "gpio71", "gpio72", "gpio73", "gpio74";
 		function = "cdc_pdm0";
 		drive-strength = <8>;
+		bias-disable;
+	};
+
+	blsp1_spi1_default: blsp1-spi1-default-state {
+		pins = "gpio0", "gpio1", "gpio2", "gpio3";
+		function = "blsp_spi1";
+		drive-strength = <12>;
 		bias-disable;
 	};
 };
@@ -797,6 +804,32 @@
 };
 
 &soc {
+	blsp1_spi1: spi@78b5000 {
+		compatible = "qcom,spi-qup-v2.2.1";
+		reg = <0x078b5000 0x600>;
+		interrupts = <GIC_SPI 95 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&gcc MSM8937_GCC_BLSP1_QUP1_SPI_APPS_CLK>,
+			 <&gcc GCC_BLSP1_AHB_CLK>;
+		clock-names = "core", "iface";
+		pinctrl-names = "default";
+		pinctrl-0 = <&blsp1_spi1_default>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		fingerprint@0 {
+			compatible = "coretek,fps1196";
+			reg = <0>;
+			spi-max-frequency = <9600000>;
+			spi-cpol;
+			spi-cpha;
+			reset-gpios = <&tlmm 13 GPIO_ACTIVE_LOW>;
+			enable-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;
+			interrupt-parent = <&tlmm>;
+			interrupts = <45 IRQ_TYPE_EDGE_RISING>;
+		};
+	};
+
 	a53pll_c1: clock@b016000 {
 		compatible = "qcom,msm8939-a53pll";
 		reg = <0x0b016000 0x40>;
