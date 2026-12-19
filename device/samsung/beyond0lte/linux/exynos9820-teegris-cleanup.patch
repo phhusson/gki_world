@@ -1,0 +1,909 @@
+From cca36fa60abe5f16240f0c3095c6740a18301718 Mon Sep 17 00:00:00 2001
+From: dev <dev@example.com>
+Date: Sat, 19 Dec 2026 23:09:02 +0100
+Subject: [PATCH] tee: teegris: drop dead stub headers and fix all compiler
+ warnings
+
+---
+ drivers/tee/teegris/core.c                    |   3 +-
+ .../teegris/include/tzdev/tee_client_api.h    | 185 ------------------
+ drivers/tee/teegris/tz_boost.h                |  49 -----
+ drivers/tee/teegris/tz_cma.h                  |  47 -----
+ drivers/tee/teegris/tz_fsdev.h                |  99 ----------
+ drivers/tee/teegris/tz_hotplug.h              |  42 ----
+ drivers/tee/teegris/tz_iwlog_polling.h        |  30 ---
+ drivers/tee/teegris/tz_iwservice.c            |  12 +-
+ drivers/tee/teegris/tz_iwsock.c               |   5 +-
+ drivers/tee/teegris/tz_panic_dump.h           |  31 ---
+ drivers/tee/teegris/tz_platform.c             |   1 +
+ drivers/tee/teegris/tz_uiwsock.c              |   1 +
+ drivers/tee/teegris/tzdev.c                   |  52 +----
+ drivers/tee/teegris/tzdev.h                   |   6 +-
+ drivers/tee/teegris/tzprofiler.h              |  65 ------
+ drivers/tee/teegris/umem.c                    |   1 +
+ 16 files changed, 14 insertions(+), 615 deletions(-)
+ delete mode 100644 drivers/tee/teegris/include/tzdev/tee_client_api.h
+ delete mode 100644 drivers/tee/teegris/tz_boost.h
+ delete mode 100644 drivers/tee/teegris/tz_cma.h
+ delete mode 100644 drivers/tee/teegris/tz_fsdev.h
+ delete mode 100644 drivers/tee/teegris/tz_hotplug.h
+ delete mode 100644 drivers/tee/teegris/tz_iwlog_polling.h
+ delete mode 100644 drivers/tee/teegris/tz_panic_dump.h
+ delete mode 100644 drivers/tee/teegris/tzprofiler.h
+
+diff --git a/drivers/tee/teegris/core.c b/drivers/tee/teegris/core.c
+index 9be731640..7316f10bc 100644
+--- a/drivers/tee/teegris/core.c
++++ b/drivers/tee/teegris/core.c
+@@ -28,6 +28,7 @@
+ #include "teec/iw_messages.h"
+ #include "tz_iwsock.h"
+ #include "tz_mem.h"
++#include "tzdev.h"
+ 
+ #define TEEGRIS_NUM_PARAMS	4
+ #define TEEGRIS_SHM_RLS_TIMEOUT	msecs_to_jiffies(5000)
+@@ -715,8 +716,6 @@ static const struct tee_desc teegris_desc = {
+ 	.owner = THIS_MODULE,
+ };
+ 
+-extern int teegris_transport_init(void);
+-
+ static int __init teegris_init(void)
+ {
+ 	struct tee_shm_pool *pool;
+diff --git a/drivers/tee/teegris/include/tzdev/tee_client_api.h b/drivers/tee/teegris/include/tzdev/tee_client_api.h
+deleted file mode 100644
+index 8e835dbcf..000000000
+--- a/drivers/tee/teegris/include/tzdev/tee_client_api.h
++++ /dev/null
+@@ -1,185 +0,0 @@
+-/*
+- * Copyright (C) 2012-2017 Samsung Electronics, Inc.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#ifndef __TEE_CLIENT_API_H__
+-#define __TEE_CLIENT_API_H__
+-
+-#include <linux/types.h>
+-
+-#define TEEC_CONFIG_SHAREDMEM_MAX_SIZE		0x1000000
+-
+-/* standard error codes */
+-#define TEEC_SUCCESS				0x00000000
+-#define TEEC_ERROR_GENERIC			0xFFFF0000
+-#define TEEC_ERROR_ACCESS_DENIED		0xFFFF0001
+-#define TEEC_ERROR_CANCEL			0xFFFF0002
+-#define TEEC_ERROR_ACCESS_CONFLICT		0xFFFF0003
+-#define TEEC_ERROR_EXCESS_DATA			0xFFFF0004
+-#define TEEC_ERROR_BAD_FORMAT			0xFFFF0005
+-#define TEEC_ERROR_BAD_PARAMETERS		0xFFFF0006
+-#define TEEC_ERROR_BAD_STATE			0xFFFF0007
+-#define TEEC_ERROR_ITEM_NOT_FOUND		0xFFFF0008
+-#define TEEC_ERROR_NOT_IMPLEMENTED		0xFFFF0009
+-#define TEEC_ERROR_NOT_SUPPORTED		0xFFFF000A
+-#define TEEC_ERROR_NO_DATA			0xFFFF000B
+-#define TEEC_ERROR_OUT_OF_MEMORY		0xFFFF000C
+-#define TEEC_ERROR_BUSY				0xFFFF000D
+-#define TEEC_ERROR_COMMUNICATION		0xFFFF000E
+-#define TEEC_ERROR_SECURITY			0xFFFF000F
+-#define TEEC_ERROR_SHORT_BUFFER			0xFFFF0010
+-#define TEEC_ERROR_TARGET_DEAD			0xFFFF3024
+-#define TEEC_ERROR_SIGNATURE_INVALID		0xFFFF3072
+-/* implementation-defined error codes */
+-#define TEEC_ERROR_BAD_FIPS_MODE		0x80000004
+-#define TEEC_ERROR_TA_AUTHORITY_UNKNOWN		0x80000005
+-#define TEEC_ERROR_DEVICE_ACCESS_DENIED		0x80000007
+-#define TEEC_ERROR_CORRUPT_OBJECT		0xF0100001
+-#define TEEC_ERROR_STORAGE_NOT_AVAILABLE	0xF0100003
+-
+-#define TEEC_ORIGIN_API				0x00000001
+-#define TEEC_ORIGIN_COMMS			0x00000002
+-#define TEEC_ORIGIN_TEE				0x00000003
+-#define TEEC_ORIGIN_TRUSTED_APP			0x00000004
+-
+-#define TEEC_MEM_INPUT				0x00000001
+-#define TEEC_MEM_OUTPUT				0x00000002
+-
+-#define TEEC_NONE				0x00000000
+-#define TEEC_VALUE_INPUT			0x00000001
+-#define TEEC_VALUE_OUTPUT			0x00000002
+-#define TEEC_VALUE_INOUT			0x00000003
+-#define TEEC_MEMREF_TEMP_INPUT			0x00000005
+-#define TEEC_MEMREF_TEMP_OUTPUT			0x00000006
+-#define TEEC_MEMREF_TEMP_INOUT			0x00000007
+-#define TEEC_MEMREF_WHOLE			0x0000000C
+-#define TEEC_MEMREF_PARTIAL_INPUT		0x0000000D
+-#define TEEC_MEMREF_PARTIAL_OUTPUT		0x0000000E
+-#define TEEC_MEMREF_PARTIAL_INOUT		0x0000000F
+-
+-#define TEEC_LOGIN_PUBLIC			0x00000000
+-#define TEEC_LOGIN_USER				0x00000001
+-#define TEEC_LOGIN_GROUP			0x00000002
+-#define TEEC_LOGIN_APPLICATION			0x00000004
+-#define TEEC_LOGIN_USER_APPLICATION		0x00000005
+-#define TEEC_LOGIN_GROUP_APPLICATION		0x00000006
+-
+-#define TEEC_PARAM_TYPES(p0, p1, p2, p3)	\
+-	((uint32_t)(((p0) & 0xF)		\
+-	| (((p1) & 0xF) << 4)			\
+-	| (((p2) & 0xF) << 8)			\
+-	| (((p3) & 0xF) << 12)))
+-
+-typedef uint32_t TEEC_Result;
+-
+-typedef struct {
+-	uint32_t timeLow;
+-	uint16_t timeMid;
+-	uint16_t timeHiAndVersion;
+-	uint8_t clockSeqAndNode[8];
+-} TEEC_UUID;
+-
+-typedef struct {
+-	void *imp;
+-} TEEC_Context;
+-
+-typedef struct {
+-	void *imp;
+-} TEEC_Session;
+-
+-typedef struct {
+-	void *buffer;
+-	size_t size;
+-	uint32_t flags;
+-	void *imp;
+-} TEEC_SharedMemory;
+-
+-typedef struct {
+-	void *buffer;
+-	size_t size;
+-} TEEC_TempMemoryReference;
+-
+-typedef struct {
+-	TEEC_SharedMemory *parent;
+-	size_t size;
+-	size_t offset;
+-} TEEC_RegisteredMemoryReference;
+-
+-typedef struct {
+-	uint32_t a;
+-	uint32_t b;
+-} TEEC_Value;
+-
+-typedef union {
+-	TEEC_TempMemoryReference tmpref;
+-	TEEC_RegisteredMemoryReference memref;
+-	TEEC_Value value;
+-} TEEC_Parameter;
+-
+-typedef struct {
+-	uint32_t started;
+-	uint32_t paramTypes;
+-	TEEC_Parameter params[4];
+-	void *imp;
+-} TEEC_Operation;
+-
+-TEEC_Result TEEC_InitializeContext(
+-		const char *name,
+-		TEEC_Context *context);
+-
+-void TEEC_FinalizeContext(
+-		TEEC_Context *context);
+-
+-TEEC_Result TEEC_RegisterSharedMemory(
+-		TEEC_Context *context,
+-		TEEC_SharedMemory *sharedMem);
+-
+-TEEC_Result TEEC_AllocateSharedMemory(
+-		TEEC_Context *context,
+-		TEEC_SharedMemory *sharedMem);
+-
+-void TEEC_ReleaseSharedMemory(
+-		TEEC_SharedMemory *sharedMem);
+-
+-TEEC_Result TEEC_OpenSession(
+-		TEEC_Context *context,
+-		TEEC_Session *session,
+-		const TEEC_UUID *destination,
+-		uint32_t connectionMethod,
+-		void *connectionData,
+-		TEEC_Operation *operation,
+-		uint32_t *returnOrigin);
+-
+-TEEC_Result TEECS_OpenSession(
+-		TEEC_Context *context,
+-		TEEC_Session *session,
+-		const TEEC_UUID *destination,
+-		const void *src_ta_image,
+-		const size_t src_image_size,
+-		uint32_t connectionMethod,
+-		void *connectionData,
+-		TEEC_Operation *operation,
+-		uint32_t *returnOrigin);
+-
+-void TEEC_CloseSession(
+-		TEEC_Session *session);
+-
+-TEEC_Result TEEC_InvokeCommand(
+-		TEEC_Session *session,
+-		uint32_t commandID,
+-		TEEC_Operation *operation,
+-		uint32_t *returnOrigin);
+-
+-void TEEC_RequestCancellation(
+-		TEEC_Operation *operation);
+-
+-#endif /* __TEE_CLIENT_API_H__ */
+diff --git a/drivers/tee/teegris/tz_boost.h b/drivers/tee/teegris/tz_boost.h
+deleted file mode 100644
+index de49cfcbd..000000000
+--- a/drivers/tee/teegris/tz_boost.h
++++ /dev/null
+@@ -1,49 +0,0 @@
+-/*
+- * Copyright (C) 2012-2017 Samsung Electronics, Inc.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#ifndef __TZ_BOOST_H__
+-#define __TZ_BOOST_H__
+-
+-#include <linux/errno.h>
+-#include <linux/pm_qos.h>
+-
+-#ifdef CONFIG_TZDEV_BOOST
+-void tz_boost_enable(void);
+-void tz_boost_disable(void);
+-void tz_boost_set_boost_mask(unsigned int big_cpus_mask);
+-#else
+-static inline void tz_boost_enable(void)
+-{
+-}
+-
+-static inline void tz_boost_disable(void)
+-{
+-}
+-
+-static inline void tz_boost_set_boost_mask(unsigned int big_cpus_mask)
+-{
+-	(void) big_cpus_mask;
+-}
+-#endif /* CONFIG_TZDEV_BOOST */
+-
+-#if defined(TZDEV_BOOST_CLUSTER_1)
+-/* cluster 1 is a high performance cluster */
+-#define TZ_BOOST_CPU_FREQ_MAX_DEFAULT_VALUE	PM_QOS_CLUSTER1_FREQ_MAX_DEFAULT_VALUE
+-#define TZ_BOOST_CPU_FREQ_MIN			PM_QOS_CLUSTER1_FREQ_MIN
+-#elif defined(TZDEV_BOOST_CLUSTER_2)
+-/* cluster 2 is a high performance cluster */
+-#define TZ_BOOST_CPU_FREQ_MAX_DEFAULT_VALUE	PM_QOS_CLUSTER2_FREQ_MAX_DEFAULT_VALUE
+-#define TZ_BOOST_CPU_FREQ_MIN			PM_QOS_CLUSTER2_FREQ_MIN
+-#endif /* TZDEV_BOOST_CLUSTER */
+-
+-#endif /* __TZ_BOOST_H__ */
+diff --git a/drivers/tee/teegris/tz_cma.h b/drivers/tee/teegris/tz_cma.h
+deleted file mode 100644
+index ff8a161de..000000000
+--- a/drivers/tee/teegris/tz_cma.h
++++ /dev/null
+@@ -1,47 +0,0 @@
+-/*
+- * Copyright (C) 2016 Samsung Electronics, Inc.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#ifndef __TZ_CMA_H__
+-#define __TZ_CMA_H__
+-
+-#include <linux/device.h>
+-
+-#if defined(CONFIG_TZDEV_CMA)
+-
+-int tzdev_cma_mem_register(void);
+-void tzdev_cma_mem_init(struct device *dev);
+-void tzdev_cma_mem_release(struct device *dev);
+-
+-#else /* CONFIG_TZDEV_CMA */
+-
+-static inline int tzdev_cma_mem_register(void)
+-{
+-	return 0;
+-}
+-
+-static inline void tzdev_cma_mem_init(struct device *dev)
+-{
+-	(void)dev;
+-
+-	return;
+-}
+-
+-static inline void tzdev_cma_mem_release(struct device *dev)
+-{
+-	(void)dev;
+-
+-	return;
+-}
+-#endif /* CONFIG_TZDEV_CMA */
+-
+-#endif /* __TZ_CMA_H__ */
+diff --git a/drivers/tee/teegris/tz_fsdev.h b/drivers/tee/teegris/tz_fsdev.h
+deleted file mode 100644
+index 2908d31a0..000000000
+--- a/drivers/tee/teegris/tz_fsdev.h
++++ /dev/null
+@@ -1,99 +0,0 @@
+-/*
+- * Copyright (C) 2017 Samsung Electronics, Inc.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#ifndef _TZ_FSDEV_H_
+-#define _TZ_FSDEV_H_
+-
+-#include "tzdev.h"
+-
+-#define TZ_FSDEV_NAME			"nwfsdev"
+-
+-#define TZ_FSDEV_IOC_MAGIC		'f'
+-#define TZ_FSDEV_REG_DAEMON		_IO(TZ_FSDEV_IOC_MAGIC, 0)
+-#define TZ_FSDEV_UNEXPECTED_EXIT	_IOR(TZ_FSDEV_IOC_MAGIC, 1, struct tz_fsdev_child_exit)
+-#define TZ_FSDEV_GET_CMD		_IOW(TZ_FSDEV_IOC_MAGIC, 2, struct tz_fsdev_data)
+-#define TZ_FSDEV_REPLY			_IOR(TZ_FSDEV_IOC_MAGIC, 3, struct tz_fsdev_reply)
+-#define TZ_FSDEV_CREATE_SESSION_BUF	_IOR(TZ_FSDEV_IOC_MAGIC, 4, uint32_t)
+-#define TZ_FSDEV_FREE_SESSION_BUF	_IO(TZ_FSDEV_IOC_MAGIC, 5)
+-#define TZ_FSDEV_GET_WP_CMD		_IOW(TZ_FSDEV_IOC_MAGIC, 6, struct tz_fsdev_wp_command)
+-#define TZ_FSDEV_REPLY_WP_CMD		_IOR(TZ_FSDEV_IOC_MAGIC, 7, struct tz_fsdev_wp_reply)
+-#ifdef CONFIG_COMPAT
+-#define COMPAT_TZ_FSDEV_GET_WP_CMD	_IOW(TZ_FSDEV_IOC_MAGIC, 6, struct compat_tz_fsdev_wp_command)
+-#define COMPAT_TZ_FSDEV_REPLY_WP_CMD	_IOR(TZ_FSDEV_IOC_MAGIC, 7, struct compat_tz_fsdev_wp_reply)
+-#endif /* CONFIG_COMPAT */
+-
+-enum {
+-	NWFS_CMD_CREATE_SESSION,
+-	NWFS_CMD_CLOSE_SESSION,
+-	NWFS_CMD_OPEN_FILE,
+-	NWFS_CMD_CLOSE_FILE,
+-	NWFS_CMD_READ_FILE,
+-	NWFS_CMD_READ_FILE_CONTINUE,
+-	NWFS_CMD_CNT,
+-};
+-
+-/* nwfs_daemon <--> fsdev */
+-struct tz_fsdev_data {
+-	uint32_t session_id;
+-	uint32_t cmd;
+-} __packed;
+-
+-struct tz_fsdev_reply {
+-	uint32_t session_id;
+-	pid_t pid;
+-} __packed;
+-
+-struct tz_fsdev_child_exit {
+-	pid_t pid;
+-	int32_t status;
+-} __packed;
+-
+-/* WP <--> fsdev*/
+-struct tz_fsdev_wp_command {
+-	uint32_t cmd;
+-	uint32_t size;
+-	void *buf;
+-} __packed;
+-
+-struct tz_fsdev_wp_reply {
+-	uint32_t ret;
+-	uint32_t size;
+-	uint32_t is_new_buf;
+-	void *buf;
+-} __packed;
+-
+-#ifdef CONFIG_COMPAT
+-struct compat_tz_fsdev_wp_command {
+-	uint32_t cmd;
+-	uint32_t size;
+-	uint32_t buf;
+-} __packed;
+-
+-struct compat_tz_fsdev_wp_reply {
+-	uint32_t ret;
+-	uint32_t size;
+-	uint32_t is_new_buf;
+-	uint32_t buf;
+-} __packed;
+-#endif /* CONFIG_COMPAT */
+-
+-#ifdef CONFIG_TZ_NWFS
+-int tz_fsdev_initialize(void);
+-#else /* CONFIG_TZ_NWFS */
+-int tz_fsdev_initialize(void)
+-{
+-	return 0;
+-}
+-#endif /* CONFIG_TZ_NWFS */
+-
+-#endif /* _TZ_FSDEV_H_ */
+diff --git a/drivers/tee/teegris/tz_hotplug.h b/drivers/tee/teegris/tz_hotplug.h
+deleted file mode 100644
+index 936b22137..000000000
+--- a/drivers/tee/teegris/tz_hotplug.h
++++ /dev/null
+@@ -1,42 +0,0 @@
+-/*
+- * Copyright (C) 2012-2017, Samsung Electronics Co., Ltd.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#ifndef __TZ_HOTPLUG_H__
+-#define __TZ_HOTPLUG_H__
+-
+-#include <linux/compiler.h>
+-
+-#ifdef CONFIG_TZDEV_HOTPLUG
+-int tz_hotplug_init(void);
+-void tz_hotplug_exit(void);
+-void tz_hotplug_update_nwd_cpu_mask(unsigned long new_mask);
+-void tz_hotplug_notify_swd_cpu_mask_update(void);
+-
+-#else
+-static inline int tz_hotplug_init(void)
+-{
+-	return 0;
+-}
+-static inline void tz_hotplug_exit(void)
+-{
+-}
+-static inline void tz_hotplug_update_nwd_cpu_mask(unsigned long new_mask)
+-{
+-	(void) new_mask;
+-}
+-static inline void tz_hotplug_notify_swd_cpu_mask_update(void)
+-{
+-}
+-#endif /* CONFIG_TZDEV_HOTPLUG */
+-
+-#endif /* __TZ_HOTPLUG_H__ */
+diff --git a/drivers/tee/teegris/tz_iwlog_polling.h b/drivers/tee/teegris/tz_iwlog_polling.h
+deleted file mode 100644
+index 41b806aba..000000000
+--- a/drivers/tee/teegris/tz_iwlog_polling.h
++++ /dev/null
+@@ -1,30 +0,0 @@
+-/*
+- * Copyright (C) 2013-2016 Samsung Electronics, Inc.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#ifndef __TZ_IWLOG_POLLING_H__
+-#define __TZ_IWLOG_POLLING_H__
+-
+-#if defined(CONFIG_TZLOG_POLLING)
+-void tz_iwlog_schedule_delayed_work(void);
+-void tz_iwlog_cancel_delayed_work(void);
+-#else
+-static inline void tz_iwlog_schedule_delayed_work(void)
+-{
+-}
+-
+-static inline void tz_iwlog_cancel_delayed_work(void)
+-{
+-}
+-#endif
+-
+-#endif /* __TZ_IWLOG_POLLING_H__ */
+diff --git a/drivers/tee/teegris/tz_iwservice.c b/drivers/tee/teegris/tz_iwservice.c
+index 872bdca90..1fa563853 100644
+--- a/drivers/tee/teegris/tz_iwservice.c
++++ b/drivers/tee/teegris/tz_iwservice.c
+@@ -14,7 +14,7 @@
+ #include <linux/errno.h>
+ #include <linux/mm.h>
+ 
+-#include "tz_hotplug.h"
++#include "tz_iwservice.h"
+ #include "tz_iwio.h"
+ #include "tz_kthread_pool.h"
+ #include "tzdev.h"
+@@ -60,15 +60,7 @@ unsigned long tz_iwservice_get_user_cpu_mask(void)
+ 
+ static void tz_iwservice_notify_swd_cpu_mask_update(void)
+ {
+-	cpumask_t new_cpus_mask;
+-	unsigned long sk_cpu_mask;
+-
+-	/* Check cores activation */
+-	sk_cpu_mask = tz_iwservice_get_cpu_mask();
+-	cpumask_andnot(&new_cpus_mask, to_cpumask(&sk_cpu_mask), cpu_online_mask);
+-
+-	if (!cpumask_empty(&new_cpus_mask))
+-		tz_hotplug_notify_swd_cpu_mask_update();
++	unsigned long sk_cpu_mask = tz_iwservice_get_cpu_mask();
+ 
+ 	if (sk_cpu_mask)
+ 		tz_kthread_pool_wake_up_all();
+diff --git a/drivers/tee/teegris/tz_iwsock.c b/drivers/tee/teegris/tz_iwsock.c
+index 7f0cc9463..9c176c662 100644
+--- a/drivers/tee/teegris/tz_iwsock.c
++++ b/drivers/tee/teegris/tz_iwsock.c
+@@ -233,7 +233,7 @@ static void tz_iwsock_unpublish_sd(struct sock_desc *sd)
+ 	tz_iwsock_put_sd(sd);
+ }
+ 
+-unsigned long circ_buf_total_size(unsigned long size)
++static unsigned long circ_buf_total_size(unsigned long size)
+ {
+ 	return round_up(size + CIRC_BUF_META_SIZE, sizeof(u32));
+ }
+@@ -954,6 +954,7 @@ void tz_iwsock_release(struct sock_desc *sd)
+ 
+ 		/* Listen socket has connected IWd buffer, so proceed to check
+ 		 * it's state. */
++		fallthrough;
+ 	case TZ_SK_CONNECT_IN_PROGRESS:
+ 	case TZ_SK_CONNECTED:
+ 		/* Mark NWd state as closed */
+@@ -1168,7 +1169,7 @@ ssize_t tz_iwsock_write(struct sock_desc *sd, void *buf, size_t count, int flags
+ 	return ret;
+ }
+ 
+-void tz_iwsock_wake_up_all(void)
++static void tz_iwsock_wake_up_all(void)
+ {
+ 	struct sock_desc *sd;
+ 	int id;
+diff --git a/drivers/tee/teegris/tz_panic_dump.h b/drivers/tee/teegris/tz_panic_dump.h
+deleted file mode 100644
+index 7e0fa885a..000000000
+--- a/drivers/tee/teegris/tz_panic_dump.h
++++ /dev/null
+@@ -1,31 +0,0 @@
+-/*
+- * Copyright (C) 2013-2016 Samsung Electronics, Inc.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#ifndef __TZ_PANIC_DUMP_H__
+-#define __TZ_PANIC_DUMP_H__
+-
+-#include <linux/types.h>
+-
+-#define TZ_PANIC_DUMP_IOC_MAGIC		'c'
+-#define TZ_PANIC_DUMP_GET_SIZE		_IOW(TZ_PANIC_DUMP_IOC_MAGIC, 0, __u32)
+-
+-#if defined(CONFIG_TZ_PANIC_DUMP)
+-int tz_panic_dump_alloc_buffer(void);
+-#else
+-static inline int tz_panic_dump_alloc_buffer(void)
+-{
+-	return 0;
+-}
+-#endif
+-
+-#endif /* __TZ_PANIC_DUMP_H__ */
+diff --git a/drivers/tee/teegris/tz_platform.c b/drivers/tee/teegris/tz_platform.c
+index 65a626b11..303915632 100644
+--- a/drivers/tee/teegris/tz_platform.c
++++ b/drivers/tee/teegris/tz_platform.c
+@@ -15,6 +15,7 @@
+ #include <linux/arm-smccc.h>
+ 
+ #include "tzdev.h"
++#include "tz_platform.h"
+ 
+ /* TZDEV platform specific functions */
+ int __weak tzdev_platform_register(void)
+diff --git a/drivers/tee/teegris/tz_uiwsock.c b/drivers/tee/teegris/tz_uiwsock.c
+index e32b44f8c..07915e05c 100644
+--- a/drivers/tee/teegris/tz_uiwsock.c
++++ b/drivers/tee/teegris/tz_uiwsock.c
+@@ -17,6 +17,7 @@
+ 
+ #include "tzdev.h"
+ #include "tz_iwsock.h"
++#include "tz_uiwsock.h"
+ 
+ #define IS_EINTR(x)				\
+ 	(((x) == -EINTR)			\
+diff --git a/drivers/tee/teegris/tzdev.c b/drivers/tee/teegris/tzdev.c
+index 38909654f..c93ba1a04 100644
+--- a/drivers/tee/teegris/tzdev.c
++++ b/drivers/tee/teegris/tzdev.c
+@@ -40,11 +40,8 @@
+ 
+ 
+ #include "sysdep.h"
+-#include "tz_boost.h"
+ #include "tz_cdev.h"
+-#include "tz_cma.h"
+ #include "tz_deploy_tzar.h"
+-#include "tz_fsdev.h"
+ #include "tz_iw_boot_log.h"
+ #include "tz_iwio.h"
+ #include "tz_iwlog.h"
+@@ -52,12 +49,10 @@
+ #include "tz_iwsock.h"
+ #include "tz_kthread_pool.h"
+ #include "tz_mem.h"
+-#include "tz_panic_dump.h"
+ #include "tz_platform.h"
+ #include "tz_uiwsock.h"
+ #include "tzdev.h"
+ #include "tzlog.h"
+-#include "tzprofiler.h"
+ #include "umem.h"
+ 
+ MODULE_AUTHOR("Jaemin Ryu <jm77.ryu@samsung.com>");
+@@ -238,8 +233,6 @@ int __tzdev_smc_cmd(struct tzdev_smc_data *data)
+ {
+ 	int ret;
+ 
+-	tzprofiler_enter_sw();
+-	tz_iwlog_schedule_delayed_work();
+ 
+ 	tzdev_print(2, "tzdev_smc_cmd: enter: args={0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x}\n",
+ 			data->args[0], data->args[1], data->args[2], data->args[3],
+@@ -250,11 +243,8 @@ int __tzdev_smc_cmd(struct tzdev_smc_data *data)
+ 	tzdev_print(2, "tzdev_smc_cmd: exit: args={0x%x 0x%x 0x%x 0x%x} ret=%d\n",
+ 			data->args[0], data->args[1], data->args[2], data->args[3], ret);
+ 
+-	tz_iwlog_cancel_delayed_work();
+ 	tz_iwlog_read_buffers();
+ 
+-	tzprofiler_wait_for_bufs();
+-	tzprofiler_exit_sw();
+ 
+ 	tz_iwsock_check_notifications();
+ 	tz_iwservice_handle_swd_request();
+@@ -283,12 +273,6 @@ int tzdev_run_init_sequence(void)
+ 			goto out;
+ 		}
+ 
+-		if (tzdev_cma_mem_register()) {
+-			tzdev_print(0, "tzdev_cma_mem_register() failed\n");
+-			ret = -ESHUTDOWN;
+-			goto out;
+-		}
+-
+ 		if (tzdev_alloc_aux_channels()) {
+ 			tzdev_print(0, "tzdev_alloc_AUX_Channels() failed\n");
+ 			ret = -ESHUTDOWN;
+@@ -313,18 +297,6 @@ int tzdev_run_init_sequence(void)
+ 			goto out;
+ 		}
+ 
+-		if (tzprofiler_initialize()) {
+-			tzdev_print(0, "tzprofiler_initialize() failed\n");
+-			ret = -ESHUTDOWN;
+-			goto out;
+-		}
+-
+-		if (tz_panic_dump_alloc_buffer()) {
+-			tzdev_print(0, "tz_panic_dump_alloc_buffer() failed\n");
+-			ret = -ESHUTDOWN;
+-			goto out;
+-		}
+-
+ 		if (tzdev_sysconf(&tz_sysconf)) {
+ 			tzdev_print(0, "tzdev_sysconf() failed\n");
+ 			ret = -ESHUTDOWN;
+@@ -338,13 +310,6 @@ int tzdev_run_init_sequence(void)
+ 		}
+ 
+ 		tzdev_register_iwis();
+-		tz_boost_set_boost_mask(tz_sysconf.swd_sysconf.big_cpus_mask);
+-
+-		if (tz_fsdev_initialize()) {
+-			tzdev_print(0, "tz_fsdev_initialize() failed\n");
+-			ret = -ESHUTDOWN;
+-			goto out;
+-		}
+ 
+ 		if (atomic_cmpxchg(&tzdev_swd_state, TZDEV_SWD_DOWN, TZDEV_SWD_UP)) {
+ 			ret = -ESHUTDOWN;
+@@ -456,17 +421,15 @@ static int tzdev_boost_control(struct file *filp, unsigned int state)
+ 
+ 	switch (state) {
+ 	case TZIO_BOOST_ON:
+-		if (!data->boost_state) {
+-			tz_boost_enable();
++		if (!data->boost_state)
+ 			data->boost_state = 1;
+-		} else {
++		else {
+ 			tzdev_print(0, "Trying to enable boost twice, filp=%pK\n", filp);
+ 			ret = -EBUSY;
+ 		}
+ 		break;
+ 	case TZIO_BOOST_OFF:
+ 		if (data->boost_state) {
+-			tz_boost_disable();
+ 			data->boost_state = 0;
+ 		} else {
+ 			tzdev_print(0, "Trying to disable boost twice, filp=%pK\n", filp);
+@@ -610,14 +573,6 @@ int __init teegris_transport_init(void)
+ 		goto platform_driver_registration_failed;
+ 	}
+ 
+-	rc = tz_hotplug_init();
+-	if (rc) {
+-		tzdev_print(0, "tzdev_init_hotplug() failed with error=%d\n", rc);
+-		goto hotplug_initialization_failed;
+-	}
+-
+-	tzdev_cma_mem_init(tzdev_cdev.device);
+-
+ 	tz_kthread_pool_init();
+ 	tz_ree_time_init();
+ 
+@@ -640,9 +595,6 @@ int __init teegris_transport_init(void)
+ reboot_notifier_registration_failed:
+ 	tzdev_platform_fini();
+ platform_initialization_failed:
+-	tzdev_cma_mem_release(tzdev_cdev.device);
+-	tz_hotplug_exit();
+-hotplug_initialization_failed:
+ 	tzdev_platform_unregister();
+ platform_driver_registration_failed:
+ 	tz_uiwsock_fini();
+diff --git a/drivers/tee/teegris/tzdev.h b/drivers/tee/teegris/tzdev.h
+index da647f41a..6d8fc7298 100644
+--- a/drivers/tee/teegris/tzdev.h
++++ b/drivers/tee/teegris/tzdev.h
+@@ -24,11 +24,11 @@
+ #include "tz_cdev.h"
+ #include "tz_common.h"
+ #include "tz_iwlog.h"
+-#include "tz_iwlog_polling.h"
+-#include "tz_hotplug.h"
+ #include "tzdev_smc.h"
+ #include "tzlog.h"
+-#include "tzprofiler.h"
++
++int teegris_transport_init(void);
++unsigned int tzdev_is_up(void);
+ 
+ #define TZDEV_DRIVER_VERSION(a,b,c)	(((a) << 16) | ((b) << 8) | (c))
+ #define TZDEV_DRIVER_CODE		TZDEV_DRIVER_VERSION(3,0,0)
+diff --git a/drivers/tee/teegris/tzprofiler.h b/drivers/tee/teegris/tzprofiler.h
+deleted file mode 100644
+index 52660be8e..000000000
+--- a/drivers/tee/teegris/tzprofiler.h
++++ /dev/null
+@@ -1,65 +0,0 @@
+-/*
+- * Copyright (C) 2012-2017 Samsung Electronics, Inc.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#ifndef _TZPROFILER_H_
+-#define _TZPROFILER_H_
+-
+-#include "tz_cred.h"
+-#include "tz_iwcbuf.h"
+-#include "tzdev.h"
+-
+-#define TZPROFILER_NAME			"tzprofiler"
+-
+-#define TZDEV_PROFILER_BUF_SIZE	(CONFIG_TZPROFILER_BUF_PG_CNT * PAGE_SIZE - sizeof(struct tz_iwcbuf))
+-
+-struct profiler_buf_entry {
+-	struct list_head list;
+-	struct tz_iwcbuf *tzio_buf;
+-};
+-
+-#define TZPROFILER_IOC_MAGIC		'p'
+-#define TZPROFILER_INCREASE_POOL	_IOW(TZPROFILER_IOC_MAGIC, 0, uint32_t)
+-#define TZPROFILER_START		_IO(TZPROFILER_IOC_MAGIC, 1)
+-#define TZPROFILER_STOP			_IO(TZPROFILER_IOC_MAGIC, 2)
+-#define TZPROFILER_SET_DEPTH		_IOW(TZPROFILER_IOC_MAGIC, 3, uint32_t)
+-#define TZPROFILER_SET_UUID		_IOW(TZPROFILER_IOC_MAGIC, 4, struct tz_uuid)
+-#define TZPROFILER_SET_START_ADDR	_IOW(TZPROFILER_IOC_MAGIC, 5, uint64_t)
+-#define TZPROFILER_SET_STOP_ADDR	_IOW(TZPROFILER_IOC_MAGIC, 6, uint64_t)
+-#define TZPROFILER_SET_STEPS_NUMBER	_IOW(TZPROFILER_IOC_MAGIC, 7, uint32_t)
+-
+-#if defined(CONFIG_TZPROFILER)
+-int tzprofiler_initialize(void);
+-void tzprofiler_enter_sw(void);
+-void tzprofiler_exit_sw(void);
+-void tzprofiler_wait_for_bufs(void);
+-
+-#else /* CONFIG_TZPROFILER */
+-static inline int tzprofiler_initialize(void)
+-{
+-	return 0;
+-}
+-
+-static inline void tzprofiler_enter_sw(void)
+-{
+-}
+-
+-static inline void tzprofiler_exit_sw(void)
+-{
+-}
+-
+-static inline void tzprofiler_wait_for_bufs(void)
+-{
+-}
+-
+-#endif /* CONFIG_TZPROFILER */
+-#endif /* _TZPROFILER_H_ */
+diff --git a/drivers/tee/teegris/umem.c b/drivers/tee/teegris/umem.c
+index 7dec8147c..f1cf409ed 100755
+--- a/drivers/tee/teegris/umem.c
++++ b/drivers/tee/teegris/umem.c
+@@ -24,6 +24,7 @@
+ #include "tz_cdev.h"
+ #include "tz_common.h"
+ #include "tz_mem.h"
++#include "umem.h"
+ #include "tzdev.h"
+ #include "tzlog.h"
+ 
+-- 
+2.53.0
+
