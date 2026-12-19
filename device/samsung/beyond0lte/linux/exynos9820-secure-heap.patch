@@ -24,10 +24,10 @@ index 974467791..655b8d808 100644
 +obj-$(CONFIG_DMABUF_HEAPS_EXYNOS9820_SECURE) += exynos9820_secure_heap.o
 diff --git a/drivers/dma-buf/heaps/exynos9820_secure_heap.c b/drivers/dma-buf/heaps/exynos9820_secure_heap.c
 new file mode 100644
-index 000000000..a8baca23b
+index 000000000..dfae4cfb7
 --- /dev/null
 +++ b/drivers/dma-buf/heaps/exynos9820_secure_heap.c
-@@ -0,0 +1,442 @@
+@@ -0,0 +1,441 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Exynos9820 secure DMA-BUF heaps (PPMPU)
@@ -57,7 +57,7 @@ index 000000000..a8baca23b
 +#include <asm/cacheflush.h>
 +
 +#define ION_SECURE_DMA_BASE		0x80000000UL
-+#define ION_SECURE_DMA_END		0xe0000000UL
++#define ION_SECURE_DMA_END		0xd8000000UL
 +
 +#define SMC_DRM_PPMP_PROT		0x82002110
 +#define SMC_DRM_PPMP_UNPROT		0x82002111
@@ -81,7 +81,6 @@ index 000000000..a8baca23b
 +};
 +
 +static const struct exynos_secure_heap_desc exynos_secure_heaps[] = {
-+	{ "vfw_mem",     "vfw_heap",     2, SZ_64K },
 +	{ "vstream_cma", "vstream_heap", 3, SZ_64K },
 +	{ "vframe_mem",  "vframe_heap",  5, SZ_64K },
 +	{ "vscaler_mem", "vscaler_heap", 6, SZ_64K },

@@ -1,0 +1,435 @@
+From 1609b143d37a8ca85a13b9144146b4e0f94bd8c9 Mon Sep 17 00:00:00 2001
+From: dev <dev@example.com>
+Date: Sat, 19 Dec 2026 19:47:58 +0100
+Subject: [PATCH] exynos9820: s5p-mfc: wire secure playback mode and decoder
+ DMABUF import
+
+---
+ .../media/platform/samsung/s5p-mfc/s5p_mfc.c  | 191 +++++++++++++++++-
+ .../platform/samsung/s5p-mfc/s5p_mfc_common.h |  15 ++
+ .../platform/samsung/s5p-mfc/s5p_mfc_ctrl.c   |   5 +-
+ .../platform/samsung/s5p-mfc/s5p_mfc_opr.c    |   6 +-
+ .../platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c |   6 +-
+ .../platform/samsung/s5p-mfc/s5p_mfc_pm.c     |  28 +++
+ 6 files changed, 241 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+index abda7e77c..94a9cd000 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+@@ -6,8 +6,10 @@
+  * Kamil Debski, <k.debski@samsung.com>
+  */
+ 
++#include <linux/arm-smccc.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
++#include <linux/firmware.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/module.h>
+@@ -43,6 +45,173 @@ static char *mfc_mem_size;
+ module_param_named(mem, mfc_mem_size, charp, 0644);
+ MODULE_PARM_DESC(mem, "Preallocated memory size for the firmware and context buffers");
+ 
++static bool mfc_secure_mode;
++module_param_named(secure_mode, mfc_secure_mode, bool, 0644);
++MODULE_PARM_DESC(secure_mode, "Enable Exynos9820 secure playback mode (vfw_mem + TZPC)");
++
++#define SMC_DRM_PPMP_PROT		0x82002110
++#define SMC_DRM_PPMP_UNPROT		0x82002111
++#define SMC_DRM_PPMP_MFCFW_PROT		0x82002112
++#define SMC_DRM_PPMP_MFCFW_UNPROT	0x82002113
++#define MFC_SECURE_FW_IOVA		0xd8000000U
++#define MFC_SECURE_PROT_ID_VFW		2
++
++struct exynos_mfc_prot_info {
++	u32 chunk_count;
++	u32 dma_addr;
++	u32 flags;
++	u32 chunk_size;
++	u64 bus_address;
++};
++
++static void mfc_flush_poc(void *addr, size_t len)
++{
++	unsigned long p = (unsigned long)addr & ~63UL;
++	unsigned long end = (unsigned long)addr + len;
++
++	for (; p < end; p += 64)
++		asm volatile("dc civac, %0" :: "r"(p) : "memory");
++	asm volatile("dsb sy" ::: "memory");
++}
++
++static int s5p_mfc_secure_enter(struct s5p_mfc_dev *dev)
++{
++	struct exynos_mfc_prot_info *protdesc;
++	const struct firmware *fw_blob;
++	struct arm_smccc_res res = {};
++	struct reserved_mem *rmem;
++	struct device_node *np;
++	void *tmp_va;
++	int ret;
++
++	np = of_find_node_by_name(NULL, "vfw_mem");
++	if (!np) {
++		mfc_err("secure_mode: no vfw_mem reserved-memory node\n");
++		return -ENODEV;
++	}
++	rmem = of_reserved_mem_lookup(np);
++	of_node_put(np);
++	if (!rmem || rmem->size < dev->mem_size) {
++		mfc_err("secure_mode: vfw_mem too small or invalid\n");
++		return -ENOMEM;
++	}
++
++	ret = request_firmware(&fw_blob, dev->variant->fw_name[0],
++			       &dev->plat_dev->dev);
++	if (ret) {
++		mfc_err("secure_mode: request_firmware(%s) failed: %d\n",
++			dev->variant->fw_name[0], ret);
++		return ret;
++	}
++	if (fw_blob->size > dev->fw_buf.size) {
++		release_firmware(fw_blob);
++		return -ENOMEM;
++	}
++
++	tmp_va = memremap(rmem->base, dev->fw_buf.size, MEMREMAP_WB);
++	if (!tmp_va) {
++		release_firmware(fw_blob);
++		return -ENOMEM;
++	}
++	memset(tmp_va, 0, dev->fw_buf.size);
++	memcpy(tmp_va, fw_blob->data, fw_blob->size);
++	mfc_flush_poc(tmp_va, dev->fw_buf.size);
++	memunmap(tmp_va);
++	release_firmware(fw_blob);
++
++	protdesc = kzalloc(sizeof(*protdesc), GFP_KERNEL);
++	if (!protdesc)
++		return -ENOMEM;
++	protdesc->chunk_count = 1;
++	protdesc->dma_addr = MFC_SECURE_FW_IOVA;
++	protdesc->flags = MFC_SECURE_PROT_ID_VFW;
++	protdesc->chunk_size = dev->mem_size;
++	protdesc->bus_address = rmem->base;
++	mfc_flush_poc(protdesc, sizeof(*protdesc));
++
++	arm_smccc_smc(SMC_DRM_PPMP_PROT, virt_to_phys(protdesc),
++		      0, 0, 0, 0, 0, 0, &res);
++	if (res.a0 != 0) {
++		mfc_err("secure_mode: PPMP_PROT(vfw) failed: 0x%lx\n", res.a0);
++		kfree(protdesc);
++		return -EACCES;
++	}
++
++	arm_smccc_smc(SMC_DRM_PPMP_MFCFW_PROT, MFC_SECURE_FW_IOVA,
++		      0, 0, 0, 0, 0, 0, &res);
++	if (res.a0 != 0) {
++		mfc_err("secure_mode: PPMP_MFCFW_PROT failed: 0x%lx\n", res.a0);
++		arm_smccc_smc(SMC_DRM_PPMP_UNPROT, virt_to_phys(protdesc),
++			      0, 0, 0, 0, 0, 0, &res);
++		kfree(protdesc);
++		return -EACCES;
++	}
++
++	dev->normal_mem_base = dev->mem_base;
++	dev->normal_mem_size = dev->mem_size;
++	dev->normal_mem_virt = dev->mem_virt;
++	dev->normal_dma_base[BANK_L_CTX] = dev->dma_base[BANK_L_CTX];
++	dev->normal_dma_base[BANK_R_CTX] = dev->dma_base[BANK_R_CTX];
++	dev->normal_fw_buf = dev->fw_buf;
++
++	dev->secure_pool_base = rmem->base;
++	dev->secure_pool_size = dev->mem_size;
++	dev->secure_fw_iova = MFC_SECURE_FW_IOVA;
++	dev->secure_protdesc = protdesc;
++	dev->secure_mem_prot = true;
++	dev->secure_fw_prot = true;
++	dev->secure_mode = true;
++
++	dev->mem_base = MFC_SECURE_FW_IOVA;
++	dev->mem_virt = NULL;
++	dev->dma_base[BANK_L_CTX] = MFC_SECURE_FW_IOVA;
++	dev->dma_base[BANK_R_CTX] = MFC_SECURE_FW_IOVA;
++	dev->fw_buf.dma = MFC_SECURE_FW_IOVA;
++	dev->fw_buf.virt = NULL;
++	dev->fw_get_done = true;
++
++	mfc_info("secure_mode: enabled (vfw phys=%pa iova=0x%x size=0x%zx)\n",
++		 &rmem->base, MFC_SECURE_FW_IOVA, dev->mem_size);
++	return 0;
++}
++
++static void s5p_mfc_secure_exit(struct s5p_mfc_dev *dev)
++{
++	struct exynos_mfc_prot_info *protdesc = dev->secure_protdesc;
++	struct arm_smccc_res res = {};
++
++	if (!dev->secure_mode)
++		return;
++
++	if (dev->secure_fw_prot) {
++		arm_smccc_smc(SMC_DRM_PPMP_MFCFW_UNPROT, dev->secure_fw_iova,
++			      0, 0, 0, 0, 0, 0, &res);
++		if (res.a0 != 0)
++			mfc_err("secure_mode: PPMP_MFCFW_UNPROT failed: 0x%lx\n", res.a0);
++		dev->secure_fw_prot = false;
++	}
++	if (dev->secure_mem_prot && protdesc) {
++		arm_smccc_smc(SMC_DRM_PPMP_UNPROT, virt_to_phys(protdesc),
++			      0, 0, 0, 0, 0, 0, &res);
++		if (res.a0 != 0)
++			mfc_err("secure_mode: PPMP_UNPROT(vfw) failed: 0x%lx\n", res.a0);
++		else
++			kfree(protdesc);
++		dev->secure_mem_prot = false;
++		dev->secure_protdesc = NULL;
++	}
++
++	dev->mem_base = dev->normal_mem_base;
++	dev->mem_size = dev->normal_mem_size;
++	dev->mem_virt = dev->normal_mem_virt;
++	dev->dma_base[BANK_L_CTX] = dev->normal_dma_base[BANK_L_CTX];
++	dev->dma_base[BANK_R_CTX] = dev->normal_dma_base[BANK_R_CTX];
++	dev->fw_buf = dev->normal_fw_buf;
++	dev->fw_get_done = false;
++	dev->secure_mode = false;
++	mfc_info("secure_mode: disabled\n");
++}
++
+ /* Helper functions for interrupt processing */
+ 
+ /* Remove from hw execution round robin */
+@@ -861,17 +1030,29 @@ static int s5p_mfc_open(struct file *file)
+ 			mfc_err("power on failed\n");
+ 			goto err_pwr_enable;
+ 		}
+-		s5p_mfc_clock_on(dev);
++		if (mfc_secure_mode) {
++			ret = s5p_mfc_secure_enter(dev);
++			if (ret)
++				goto err_load_fw;
++		}
++		ret = s5p_mfc_clock_on(dev);
++		if (ret) {
++			s5p_mfc_secure_exit(dev);
++			goto err_load_fw;
++		}
+ 		ret = s5p_mfc_load_firmware(dev);
+ 		if (ret) {
+ 			s5p_mfc_clock_off(dev);
++			s5p_mfc_secure_exit(dev);
+ 			goto err_load_fw;
+ 		}
+ 		/* Init the FW */
+ 		ret = s5p_mfc_init_hw(dev);
+ 		s5p_mfc_clock_off(dev);
+-		if (ret)
++		if (ret) {
++			s5p_mfc_secure_exit(dev);
+ 			goto err_init_hw;
++		}
+ 	}
+ 	/* Init videobuf2 queue for CAPTURE */
+ 	q = &ctx->vq_dst;
+@@ -879,7 +1060,7 @@ static int s5p_mfc_open(struct file *file)
+ 	q->drv_priv = ctx;
+ 	q->lock = &dev->mfc_mutex;
+ 	if (vdev == dev->vfd_dec) {
+-		q->io_modes = VB2_MMAP;
++		q->io_modes = VB2_MMAP | VB2_DMABUF;
+ 		q->ops = get_dec_queue_ops();
+ 	} else if (vdev == dev->vfd_enc) {
+ 		q->io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
+@@ -906,7 +1087,7 @@ static int s5p_mfc_open(struct file *file)
+ 	q->drv_priv = ctx;
+ 	q->lock = &dev->mfc_mutex;
+ 	if (vdev == dev->vfd_dec) {
+-		q->io_modes = VB2_MMAP;
++		q->io_modes = VB2_MMAP | VB2_DMABUF;
+ 		q->ops = get_dec_queue_ops();
+ 	} else if (vdev == dev->vfd_enc) {
+ 		q->io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
+@@ -946,6 +1127,7 @@ static int s5p_mfc_open(struct file *file)
+ err_load_fw:
+ err_pwr_enable:
+ 	if (dev->num_inst == 1) {
++		s5p_mfc_secure_exit(dev);
+ 		if (s5p_mfc_power_off(dev) < 0)
+ 			mfc_err("power off failed\n");
+ 		timer_delete_sync(&dev->watchdog_timer);
+@@ -1000,6 +1182,7 @@ static int s5p_mfc_release(struct file *file)
+ 			s5p_mfc_deinit_hw(dev);
+ 			timer_delete_sync(&dev->watchdog_timer);
+ 			s5p_mfc_clock_off(dev);
++			s5p_mfc_secure_exit(dev);
+ 			if (s5p_mfc_power_off(dev) < 0)
+ 				mfc_err("Power off failed\n");
+ 		} else {
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h
+index 58dc17680..7e36faa2b 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h
+@@ -347,6 +347,21 @@ struct s5p_mfc_dev {
+ 	enum s5p_mfc_fw_ver fw_ver;
+ 	bool fw_get_done;
+ 	bool risc_on; /* indicates if RISC is on or off */
++
++	/* Exynos9820 secure playback (SVP) state */
++	bool secure_mode;
++	bool secure_prot_active;
++	bool secure_fw_prot;
++	bool secure_mem_prot;
++	phys_addr_t secure_pool_base;
++	size_t secure_pool_size;
++	u32 secure_fw_iova;
++	void *secure_protdesc;
++	dma_addr_t normal_mem_base;
++	size_t normal_mem_size;
++	void *normal_mem_virt;
++	dma_addr_t normal_dma_base[BANK_CTX_NUM];
++	struct s5p_mfc_priv_buf normal_fw_buf;
+ };
+ 
+ /*
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_ctrl.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_ctrl.c
+index 625d77b2b..d6f7fffc5 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_ctrl.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_ctrl.c
+@@ -51,6 +51,9 @@ int s5p_mfc_load_firmware(struct s5p_mfc_dev *dev)
+ 	 * into kernel. */
+ 	mfc_debug_enter();
+ 
++	if (dev->secure_mode)
++		return 0;
++
+ 	/* In case of MFC v12, RET_SYS_INIT response from hardware fails due to
+ 	 * incorrect firmware transfer and therefore it is not able to initialize
+ 	 * the hardware. This causes failed response for SYS_INIT command when
+@@ -214,7 +217,7 @@ int s5p_mfc_init_hw(struct s5p_mfc_dev *dev)
+ 	int ret;
+ 
+ 	mfc_debug_enter();
+-	if (!dev->fw_buf.virt) {
++	if (!dev->fw_buf.virt && !dev->secure_mode) {
+ 		mfc_err("Firmware memory is not allocated.\n");
+ 		return -EINVAL;
+ 	}
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr.c
+index 5ba791fa3..a442e71b1 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr.c
+@@ -41,14 +41,14 @@ int s5p_mfc_alloc_priv_buf(struct s5p_mfc_dev *dev, unsigned int mem_ctx,
+ 
+ 	mfc_debug(3, "Allocating priv: %zu\n", b->size);
+ 
+-	if (dev->mem_virt) {
++	if (dev->mem_virt || dev->secure_mode) {
+ 		start = bitmap_find_next_zero_area(dev->mem_bitmap, bits, 0, count, align);
+ 		if (start > bits)
+ 			goto no_mem;
+ 
+ 		bitmap_set(dev->mem_bitmap, start, count);
+ 		offset = start << PAGE_SHIFT;
+-		b->virt = dev->mem_virt + offset;
++		b->virt = dev->mem_virt ? (dev->mem_virt + offset) : NULL;
+ 		b->dma = dev->mem_base + offset;
+ 	} else {
+ 		struct device *mem_dev = dev->mem_dev[mem_ctx];
+@@ -95,7 +95,7 @@ int s5p_mfc_alloc_generic_buf(struct s5p_mfc_dev *dev, unsigned int mem_ctx,
+ void s5p_mfc_release_priv_buf(struct s5p_mfc_dev *dev,
+ 			      struct s5p_mfc_priv_buf *b)
+ {
+-	if (dev->mem_virt) {
++	if (dev->mem_virt || dev->secure_mode) {
+ 		unsigned int start = (b->dma - dev->mem_base) >> PAGE_SHIFT;
+ 		unsigned int count = b->size >> PAGE_SHIFT;
+ 
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c
+index 028ee2dec..c42ad9b50 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c
+@@ -426,7 +426,8 @@ static int s5p_mfc_alloc_instance_buffer_v6(struct s5p_mfc_ctx *ctx)
+ 		return ret;
+ 	}
+ 
+-	memset(ctx->ctx.virt, 0, ctx->ctx.size);
++	if (ctx->ctx.virt)
++		memset(ctx->ctx.virt, 0, ctx->ctx.size);
+ 	wmb();
+ 
+ 	mfc_debug_leave();
+@@ -455,7 +456,8 @@ static int s5p_mfc_alloc_dev_context_buffer_v6(struct s5p_mfc_dev *dev)
+ 		return ret;
+ 	}
+ 
+-	memset(dev->ctx_buf.virt, 0, buf_size->dev_ctx);
++	if (dev->ctx_buf.virt)
++		memset(dev->ctx_buf.virt, 0, buf_size->dev_ctx);
+ 	wmb();
+ 
+ 	mfc_debug_leave();
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_pm.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_pm.c
+index ae4241408..9fbfcbff4 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_pm.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_pm.c
+@@ -6,6 +6,7 @@
+  *		http://www.samsung.com/
+  */
+ 
++#include <linux/arm-smccc.h>
+ #include <linux/clk.h>
+ #include <linux/err.h>
+ #include <linux/platform_device.h>
+@@ -14,6 +15,11 @@
+ #include "s5p_mfc_debug.h"
+ #include "s5p_mfc_pm.h"
+ 
++#define SMC_PROTECTION_SET		0x82002010
++#define PROT_MFC			0
++#define SMC_PROTECTION_ENABLE		1
++#define SMC_PROTECTION_DISABLE		0
++
+ int s5p_mfc_init_pm(struct s5p_mfc_dev *dev)
+ {
+ 	struct s5p_mfc_pm *pm = &dev->pm;
+@@ -53,12 +59,34 @@ void s5p_mfc_final_pm(struct s5p_mfc_dev *dev)
+ 
+ int s5p_mfc_clock_on(struct s5p_mfc_dev *dev)
+ {
++	if (dev->secure_mode && !dev->secure_prot_active) {
++		struct arm_smccc_res res = {};
++
++		arm_smccc_smc(SMC_PROTECTION_SET, 0, PROT_MFC,
++			      SMC_PROTECTION_ENABLE, 0, 0, 0, 0, &res);
++		if (res.a0 != 0) {
++			mfc_err("SMC_PROTECTION_SET(MFC, ENABLE) failed: 0x%lx\n",
++				res.a0);
++			return -EACCES;
++		}
++		dev->secure_prot_active = true;
++	}
+ 	return clk_enable(dev->pm.clock_gate);
+ }
+ 
+ void s5p_mfc_clock_off(struct s5p_mfc_dev *dev)
+ {
+ 	clk_disable(dev->pm.clock_gate);
++	if (dev->secure_mode && dev->secure_prot_active) {
++		struct arm_smccc_res res = {};
++
++		arm_smccc_smc(SMC_PROTECTION_SET, 0, PROT_MFC,
++			      SMC_PROTECTION_DISABLE, 0, 0, 0, 0, &res);
++		if (res.a0 != 0)
++			mfc_err("SMC_PROTECTION_SET(MFC, DISABLE) failed: 0x%lx\n",
++				res.a0);
++		dev->secure_prot_active = false;
++	}
+ }
+ 
+ int s5p_mfc_power_on(struct s5p_mfc_dev *dev)
+-- 
+2.53.0
+
