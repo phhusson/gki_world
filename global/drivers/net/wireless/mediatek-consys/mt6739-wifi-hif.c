@@ -19,6 +19,64 @@ static int wifi_drv_own(struct mt6739_wifi *w)
 	return -ETIMEDOUT;
 }
 
+static int wifi_dma_xfer(struct mt6739_wifi *w, u32 port,
+			 dma_addr_t mem_dma, u32 aligned, bool tx)
+{
+	u32 port_phys = (u32)w->hif_phys + port;
+	u32 con = readl(w->dma_base + APDMA_CON);
+	u32 override = tx ? mt6739_wifi_dma_con_tx : mt6739_wifi_dma_con_rx;
+	int i;
+
+	if (override) {
+		con = override;
+	} else {
+		/* Match vendor HifPdmaOps (0x626c8): bits 17:16 = 3, bit 0 = dir */
+		con = (con & 0x7ffcfffcu) | (3u << 16) | (tx ? 0u : 1u);
+	}
+
+	writel(readl(w->dma_base + APDMA_INT_FLAG) & ~1u,
+	       w->dma_base + APDMA_INT_FLAG);
+	writel(con, w->dma_base + APDMA_CON);
+	wmb();
+	writel(tx ? (u32)mem_dma : port_phys, w->dma_base + APDMA_SRC);
+	writel(0, w->dma_base + APDMA_SRC2);
+	writel(tx ? port_phys : (u32)mem_dma, w->dma_base + APDMA_DST);
+	writel(0, w->dma_base + APDMA_DST2);
+	writel(aligned & 0xfffffu, w->dma_base + APDMA_LEN);
+	wmb();
+	writel(readl(w->dma_base + APDMA_INT_EN) | 1u,
+	       w->dma_base + APDMA_INT_EN);
+	writel(readl(w->dma_base + APDMA_EN) | 1u,
+	       w->dma_base + APDMA_EN);
+
+	for (i = 0; i < 4000; i++) {
+		if (!(readl(w->dma_base + APDMA_EN) & 1u)) {
+			rmb();
+			writel(readl(w->dma_base + APDMA_INT_FLAG) & ~1u,
+			       w->dma_base + APDMA_INT_FLAG);
+			writel(readl(w->dma_base + APDMA_INT_EN) & ~1u,
+			       w->dma_base + APDMA_INT_EN);
+			return 0;
+		}
+		if (i < 100)
+			cpu_relax();
+		else
+			udelay(2);
+	}
+
+	w->dma_timeouts++;
+	writel(readl(w->dma_base + APDMA_INT_EN) & ~1u,
+	       w->dma_base + APDMA_INT_EN);
+	writel(0, w->dma_base + APDMA_EN);
+	writel(1, w->dma_base + APDMA_STOP);
+	udelay(5);
+	writel(1, w->dma_base + APDMA_RST);
+	udelay(5);
+	writel(0, w->dma_base + APDMA_RST);
+	writel(0, w->dma_base + APDMA_STOP);
+	return -ETIMEDOUT;
+}
+
 static void wifi_pio_write(struct mt6739_wifi *w, u32 port,
 			   const void *buf, u32 len)
 {
@@ -30,8 +88,18 @@ static void wifi_pio_write(struct mt6739_wifi *w, u32 port,
 
 	mutex_lock(&w->hif_lock);
 	writel(0x01000000u | (port_id << 20) | aligned, w->base + HIF_WDMACR);
+	if (mt6739_wifi_use_dma && w->dma_base && w->dma_buf &&
+	    aligned >= MT6739_DMA_MIN_BYTES && aligned <= MT6739_DMA_BUF_SIZE) {
+		memcpy(w->dma_buf, buf, aligned);
+		if (wifi_dma_xfer(w, port, w->dma_addr, aligned, true) == 0) {
+			w->dma_tx_bytes += aligned;
+			mutex_unlock(&w->hif_lock);
+			return;
+		}
+	}
 	for (i = 0; i < words; i++)
 		writel(p[i], w->base + port);
+	w->pio_tx_bytes += aligned;
 	mutex_unlock(&w->hif_lock);
 }
 
@@ -46,12 +114,24 @@ static int wifi_pio_read_port(struct mt6739_wifi *w, u32 port, u32 rlen,
 
 	mutex_lock(&w->hif_lock);
 	writel(0x01000000u | (port_id << 20) | aligned, w->base + HIF_WDMACR);
+	if (mt6739_wifi_use_dma && w->dma_base && w->dma_buf &&
+	    aligned >= MT6739_DMA_MIN_BYTES && aligned <= MT6739_DMA_BUF_SIZE) {
+		if (wifi_dma_xfer(w, port, w->dma_addr, aligned, false) == 0) {
+			u32 copy = min_t(u32, aligned, max_len);
+
+			memcpy(buf, w->dma_buf, copy);
+			w->dma_rx_bytes += aligned;
+			mutex_unlock(&w->hif_lock);
+			return rlen;
+		}
+	}
 	for (i = 0; i < words; i++) {
 		u32 v = readl(w->base + port);
 
 		if (i * 4 < max_len)
 			p[i] = v;
 	}
+	w->pio_rx_bytes += aligned;
 	mutex_unlock(&w->hif_lock);
 	return rlen;
 }

@@ -6,7 +6,7 @@ abstraction over `cfg80211`):
 
 ## `mt6739-wifi` (Gen2 AHB HIF, `0x180f0000`, GIC SPI 234)
 - `mt6739-wifi.h` — register definitions, command/event IDs, `struct mt6739_wifi`
-- `mt6739-wifi-hif.c` — HIF PIO transport, TX credit tracking, firmware/NVRAM loading, TX/RX, IRQ
+- `mt6739-wifi-hif.c` — HIF `AP_DMA_HIF_0` (`0x11000080`) GDMA + PIO transport, TX credit tracking, firmware/NVRAM loading, TX/RX, IRQ
 - `mt6739-wifi-cfg80211.c` — 802.11a/b/g/n 2.4/5 GHz bands, `cfg80211_ops`, WoWLAN
 - `mt6739-wifi-main.c` — `net_device_ops`, `force_5ghz` module param, sysfs, platform driver
 

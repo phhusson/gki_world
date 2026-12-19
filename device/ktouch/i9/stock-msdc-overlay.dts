@@ -1457,4 +1457,15 @@
 			};
 		};
 	};
+
+	/* CONSYS Wi-Fi: map AP_DMA_HIF_0 (GDMA) and fix stock infracfg ID 0x28 -> 7 */
+	fragment@65 {
+		target-path = "/wifi@180f0000";
+		__overlay__ {
+			reg = <0 0x180f0000 0 0x5c>,
+			      <0 0x11000080 0 0x80>; /* AP_DMA_HIF_0 (GDMA) */
+			clocks = <&infracfg_ao 7>; /* CLK_INFRA_AP_DMA */
+			clock-names = "wifi-dma";
+		};
+	};
 };

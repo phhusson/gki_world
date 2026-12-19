@@ -8,6 +8,19 @@ module_param_named(force_5ghz, mt6739_wifi_force_5ghz, bool, 0644);
 MODULE_PARM_DESC(force_5ghz,
 		 "Force 5 GHz band even when disabled in factory NVRAM");
 
+bool mt6739_wifi_use_dma = true;
+module_param_named(dma, mt6739_wifi_use_dma, bool, 0644);
+MODULE_PARM_DESC(dma,
+		 "Use AP_DMA_HIF_0 (GDMA) for HIF transfers >= 64 bytes");
+
+u32 mt6739_wifi_dma_con_tx;
+module_param_named(dma_con_tx, mt6739_wifi_dma_con_tx, uint, 0644);
+MODULE_PARM_DESC(dma_con_tx, "AP_DMA_HIF_0 CON value for TX transfers");
+
+u32 mt6739_wifi_dma_con_rx;
+module_param_named(dma_con_rx, mt6739_wifi_dma_con_rx, uint, 0644);
+MODULE_PARM_DESC(dma_con_rx, "AP_DMA_HIF_0 CON value for RX transfers");
+
 static int mt6739_net_open(struct net_device *ndev)
 {
 	netif_start_queue(ndev);
@@ -98,8 +111,23 @@ static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_WO(boot);
 
+static ssize_t dma_stats_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct mt6739_wifi *w = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf,
+			  "enabled=%d dma_base=%d tx_dma=%llu rx_dma=%llu tx_pio=%llu rx_pio=%llu timeouts=%llu\n",
+			  mt6739_wifi_use_dma, !!w->dma_base,
+			  w->dma_tx_bytes, w->dma_rx_bytes,
+			  w->pio_tx_bytes, w->pio_rx_bytes,
+			  w->dma_timeouts);
+}
+static DEVICE_ATTR_RO(dma_stats);
+
 static struct attribute *mt6739_wifi_attrs[] = {
 	&dev_attr_boot.attr,
+	&dev_attr_dma_stats.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(mt6739_wifi);
@@ -135,10 +163,36 @@ static int mt6739_wifi_probe(struct platform_device *pdev)
 	w->base = devm_ioremap_resource(&pdev->dev, res);
 	if (IS_ERR(w->base))
 		return PTR_ERR(w->base);
+	w->hif_phys = res->start;
+
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+	if (res) {
+		w->dma_base = devm_ioremap_resource(&pdev->dev, res);
+		if (IS_ERR(w->dma_base)) {
+			dev_warn(&pdev->dev, "AP_DMA map failed: %ld\n",
+				 PTR_ERR(w->dma_base));
+			w->dma_base = NULL;
+		} else {
+			int ret;
+
+			w->dma_clk = devm_clk_get_optional(&pdev->dev, "wifi-dma");
+			if (IS_ERR(w->dma_clk))
+				w->dma_clk = NULL;
+			ret = clk_prepare_enable(w->dma_clk);
+			if (ret)
+				dev_warn(&pdev->dev, "wifi-dma clk enable failed: %d\n", ret);
+			dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+			w->dma_buf = dmam_alloc_coherent(&pdev->dev,
+							 MT6739_DMA_BUF_SIZE,
+							 &w->dma_addr, GFP_KERNEL);
+			if (!w->dma_buf)
+				w->dma_base = NULL;
+		}
+	}
 
 	w->irq = platform_get_irq_optional(pdev, 0);
-	dev_info(&pdev->dev, "MT6739 Gen2 AHB Wi-Fi driver ready (irq=%d)\n",
-		 w->irq);
+	dev_info(&pdev->dev, "MT6739 Gen2 AHB Wi-Fi driver ready (irq=%d, dma=%d)\n",
+		 w->irq, !!w->dma_base);
 	return 0;
 }
 
@@ -178,6 +232,7 @@ static void mt6739_wifi_remove(struct platform_device *pdev)
 	}
 
 	mt6739_consys_wifi_power(false);
+	clk_disable_unprepare(w->dma_clk);
 }
 
 static const struct of_device_id mt6739_wifi_of_match[] = {

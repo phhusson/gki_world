@@ -18,9 +18,11 @@
  */
 
 #include <linux/atomic.h>
+#include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/crc32.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/etherdevice.h>
 #include <linux/file.h>
 #include <linux/firmware.h>
@@ -78,6 +80,22 @@ extern int mt6739_consys_wifi_power(bool on);
 #define HIF_D2HRM0R		0x40
 #define HIF_WRPLR		0x50	/* [15:0]=RX0 len, [31:16]=RX1 len */
 #define HIF_WDMACR		0x58	/* BIT(24) | (port<<20) | ALIGN(len,4) */
+
+/* AP_DMA_HIF_0 (GDMA) channel registers (0x11000080) */
+#define APDMA_INT_FLAG		0x00
+#define APDMA_INT_EN		0x04
+#define APDMA_EN		0x08
+#define APDMA_RST		0x0c
+#define APDMA_STOP		0x10
+#define APDMA_FLUSH		0x14
+#define APDMA_CON		0x18
+#define APDMA_SRC		0x1c
+#define APDMA_DST		0x20
+#define APDMA_LEN		0x24
+#define APDMA_SRC2		0x54
+#define APDMA_DST2		0x58
+#define MT6739_DMA_BUF_SIZE	4096
+#define MT6739_DMA_MIN_BYTES	64
 
 /* INIT command IDs (firmware download phase, port WTDR0) */
 #define INIT_CMD_ID_DOWNLOAD	0x01
@@ -274,6 +292,16 @@ struct cmd_add_remove_key {
 struct mt6739_wifi {
 	struct device *dev;
 	void __iomem *base;
+	resource_size_t hif_phys;
+	void __iomem *dma_base;
+	struct clk *dma_clk;
+	u8 *dma_buf;
+	dma_addr_t dma_addr;
+	u64 dma_tx_bytes;
+	u64 dma_rx_bytes;
+	u64 pio_tx_bytes;
+	u64 pio_rx_bytes;
+	u64 dma_timeouts;
 	int irq;
 	bool irq_enabled;
 	struct wiphy *wiphy;
@@ -356,8 +384,11 @@ static inline u8 wifi_next_seq(struct mt6739_wifi *w)
 }
 
 
-/* Module parameter (defined in mt6739-wifi-main.c) */
+/* Module parameters (defined in mt6739-wifi-main.c) */
 extern bool mt6739_wifi_force_5ghz;
+extern bool mt6739_wifi_use_dma;
+extern u32 mt6739_wifi_dma_con_tx;
+extern u32 mt6739_wifi_dma_con_rx;
 
 /* HIF / transport / firmware (mt6739-wifi-hif.c) */
 int wifi_send_cmd(struct mt6739_wifi *w, u8 cid, u8 set_query,
