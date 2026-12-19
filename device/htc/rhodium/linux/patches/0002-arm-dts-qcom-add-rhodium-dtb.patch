@@ -12,10 +12,10 @@ index c7873dcef..e68502d9d 100644
  	qcom-apq8016-sbc.dtb \
 diff --git a/arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts b/arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts
 new file mode 100644
-index 000000000..0a4995339
+index 000000000..740774089
 --- /dev/null
 +++ b/arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,373 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * HTC Touch Pro2 (Rhodium, Qualcomm MSM7200A) board device tree.
@@ -291,7 +291,9 @@ index 000000000..0a4995339
 +			   <19 0x10 1>,
 +			   <20 0x10 0>,
 +			   <21 0x13 0>,
-+			   <108 0x08 1>;
++			   <108 0x08 1>,
++			   /* MDP_VSYNC (panel TE) pin 97: ALT1, pull-down, input (disptools.dll idx 441) */
++			   <97 0x05 0>;
 +};
 +
 +&sdcc1 {
@@ -325,6 +327,9 @@ index 000000000..0a4995339
 +};
 +
 +&mdp {
++	interrupts-extended = <&vic 19 IRQ_TYPE_LEVEL_HIGH>,
++			      <&tlmm 97 IRQ_TYPE_EDGE_RISING>;
++	interrupt-names = "mdp", "te";
 +	width = <480>;
 +	height = <800>;
 +	status = "okay";

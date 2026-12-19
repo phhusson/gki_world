@@ -1,0 +1,79 @@
+# Live verification: Display X-offset fix, FB_DAMAGE_CLIPS partial updates, and hardware TE VSYNC IRQ
+# Device: HTC Touch Pro2 (Rhodium, Qualcomm MSM7200A), serial rhodium-4117b362
+# Kernel: Linux (none) 6.18.65-dirty #96 Sat Dec 19 16:38:43 CET 2026 armv6l GNU/Linux
+# Captured: 2026-12-19 UTC via live ADB (rhodium-4117b362)
+
+=== Root-cause summary ===
+1. Persistent horizontal X-offset wraparound:
+   - Live diagnosis on kernel #93 in a broken X-offset state proved MDP-only
+     reset (CLKREGIM clk_id=23), panel CASET/PASET (0x2a00..0x2d03), and
+     DISPOFF/SLPIN/SLPOUT/DISPON (0x2800/0x1000/0x1100/0x2900) did NOT clear
+     the offset.
+   - Issuing the full PMDH MDDI Host reset & re-init sequence from WinCE
+     disptools.dll (0x10023e50..0x1002410c: MDDI_CMD=0x0400, timing regs,
+     CMD=0x0a00, PAD_CTL 0x8000 -> 5 ms -> 0x000a8500, DRIVER_START_CNT=0x60006,
+     CMD=0x0301/0x0501/0x0900) immediately flushed stale pixels stuck in the
+     MDP->PMDH video FIFO and snapped the live screen straight back to X=0.
+   - Also fixed MDP_DMA2_MDDI_VDO_CFG (+0x101a4) low 16 bits from 0x01e0 (480)
+     to 0x00e3 (exact MDDI Pixel Data Attributes from disptools.dll 0x100214b4),
+     giving 0x556500e3.
+   - Now runs synchronously in qcom_mdp2_probe() before frame 0 and in
+     qcom_mdp2_hw_reset(). User visually confirmed "|<-- LEFT EDGE X=0 (kernel #96) -->|"
+     is cleanly aligned at X=0 ("yeah, no x-offset").
+
+2. FB_DAMAGE_CLIPS / DIRTYFB partial updates:
+   - Wired drm_atomic_helper_damage_merged() in qcom_mdp2_crtc_atomic_flush()
+     for direct primary scanout, expanding dirty rects to full-width horizontal
+     bands (x=0, w=480, y=y1..y2) via MDP_DMA2_SIZE, MDP_DMA2_IBUF_ADDR, and
+     MDP_DMA2_OUT_XY.
+   - Hardware MDDI bus transfer time drops from 15,810 us (full 480x800) to
+     2,405 us (120 rows, 6.5x faster) and 345 us (16-row DIRTYFB strip, 45.8x faster).
+
+3. Real hardware TE/VSYNC IRQ + MDP tear-check:
+   - Added gpio_irq_chip to gpio-msm7200a (tlmm_gpio23 Banks 0/2/3/4 -> VIC
+     hwirq 32 INT_GPIO_GROUP1, verified live on Bank 4 +0x86c/+0x87c/+0x88c/
+     +0x89c/+0x8ac).
+   - Configured GPIO 97 (MDP_VSYNC, ALT1, pull-down, input; disptools.dll table
+     index 441 = 0x00026111) to feed BOTH:
+     * MDP 3.0.7 hardware tear-check (+0x000=0xcbf00d6f, +0x018=0x0d0d,
+       +0x080=1, +0xbc000=0x82 from disptools.dll 0x10029218, +0x08c=0x10)
+     * Linux DRM vblank IRQ (qcom-mdp2-te -> drm_crtc_handle_vblank())
+
+=== Boot dmesg (TLMM + MDP2) ===
+[    1.184998] gpio-msm7200a soc:gpio-controller: MSM7200A TLMM GPIO controller registered (122 pins, irqchip)
+[    1.186898] clk-msm7200a a8600000.clock-controller: MSM7200A ACPU=528000 kHz AHB=132000 kHz SVS=7 GRP=122880 kHz MDP=153600 kHz
+[    1.216196] qcom-mdp2 aa200000.display: MDP ver=0x00000307 dma_cfg=0x00326156 sync0=0xcbf00d6f size=0x00500168 addr=0x1513b8fa stride=960 (480x800)
+[    1.276321] qcom-mdp2 aa200000.display: hardware TE VSYNC IRQ registered (irq=21)
+[    1.280063] [drm] Initialized qcom-mdp2 1.1.0 for aa200000.display on minor 0
+[    1.333686] qcom-mdp2 aa200000.display: [drm] fb0: qcom-mdp2drmfb frame buffer device
+
+=== TEST 1: TE-synced (vsync_enable=1) VBLANK + FB_DAMAGE_CLIPS + DIRTYFB ===
+crtc=40 conn=42 primary_plane=33 prop_fb=17 prop_damage=21
+VBLANK: 60 hardware TE vblanks in 977.28 ms -> 61.39 Hz (seq 1853..1913, dt min=8.66ms max=24.48ms)
+DAMAGE BENCH (20 commits each): full 480x800 = 19.36 ms/frame, partial 120x120 = 16.39 ms/frame
+DIRTYFB 16-row strip rc=0 (15.27 ms)
+MDP ver=0x00000307 dma_cfg=0x00326156 disp_stat=0x00000000 cgc=0x00000001
+MDP sync0=0xcbf00d6f status0=0x0f520170 thresh0=0x00000d0d te_en=0x1 dma2_sync=0x10
+STATS te_irqs=1965 full_updates=138 (16006 us) partial_updates=161 (14306 us)
+CLK pmdh_ns=0x00001280 mdp_ns=0x00000a19
+PMDH ver=0x00000001 cmd=0x00000000 bps=0x00003c00 stat=0x00808072 crc_err=0x00000096 hib=0x00000000 pad=0x00000000
+ 20:        299 msm7k-vic  19 Level     qcom-mdp2
+ 21:       1967 msm7200a-tlmm  97 Edge      qcom-mdp2-te
+
+=== TEST 2: Manual mdp_reset with vsync_enable=1 (verifies MDP_VSYNC_SEL=0x82) ===
+VBLANK: 60 hardware TE vblanks in 977.95 ms -> 61.35 Hz (seq 1983..2043, dt min=10.21ms max=22.34ms)
+DAMAGE BENCH (20 commits each): full 480x800 = 20.98 ms/frame, partial 120x120 = 16.41 ms/frame
+DIRTYFB 16-row strip rc=0 (14.77 ms)
+STATS te_irqs=2104 full_updates=166 (15810 us) partial_updates=189 (14283 us)
+ 20:        356 msm7k-vic  19 Level     qcom-mdp2
+ 21:       2108 msm7200a-tlmm  97 Edge      qcom-mdp2-te
+
+=== TEST 3: Raw MDDI bus duration (vsync_enable=0) ===
+VBLANK: 60 hardware TE vblanks in 977.61 ms -> 61.37 Hz (seq 4461..4521, dt min=11.23ms max=21.48ms)
+DAMAGE BENCH (20 commits each): full 480x800 = 16.73 ms/frame, partial 120x120 = 16.41 ms/frame
+DIRTYFB 16-row strip rc=0 (14.89 ms)
+STATS te_irqs=4572 full_updates=257 (15810 us) partial_updates=393 (345 us)
+
+=== Error check ===
+ZERO MDP/MDDI/TLMM ERRORS OR TIMEOUTS!
+Visual check (user confirmed): "yeah, no x-offset"

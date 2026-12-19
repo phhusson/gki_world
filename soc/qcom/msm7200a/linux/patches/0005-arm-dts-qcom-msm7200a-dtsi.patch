@@ -1,9 +1,9 @@
 diff --git a/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
 new file mode 100644
-index 000000000..4b17a9d3c
+index 000000000..8d70e7cd6
 --- /dev/null
 +++ b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,285 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A (ARM1136EJ-S / ARMv6) SoC device tree.
@@ -121,6 +121,9 @@ index 000000000..4b17a9d3c
 +			compatible = "qcom,msm7200a-gpio";
 +			gpio-controller;
 +			#gpio-cells = <2>;
++			interrupt-controller;
++			#interrupt-cells = <2>;
++			interrupts = <32 IRQ_TYPE_LEVEL_HIGH>;
 +			qcom,tlmm-cfg0 = <&tlmm_cfg0>;
 +			qcom,tlmm-sh = <&tlmm_sh>;
 +			qcom,tlmm-gpio23 = <&tlmm_gpio23>;
@@ -220,7 +223,7 @@ index 000000000..4b17a9d3c
 +
 +		mdp: display@aa200000 {
 +			compatible = "qcom,msm7200a-mdp";
-+			reg = <0xaa200000 0x60000>,
++			reg = <0xaa200000 0xd0000>,
 +			      <0xaa600000 0x1000>;
 +			reg-names = "mdp", "pmdh";
 +			interrupts = <19 IRQ_TYPE_LEVEL_HIGH>;

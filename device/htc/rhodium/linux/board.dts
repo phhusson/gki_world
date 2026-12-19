@@ -273,7 +273,9 @@
 			   <19 0x10 1>,
 			   <20 0x10 0>,
 			   <21 0x13 0>,
-			   <108 0x08 1>;
+			   <108 0x08 1>,
+			   /* MDP_VSYNC (panel TE) pin 97: ALT1, pull-down, input (disptools.dll idx 441) */
+			   <97 0x05 0>;
 };
 
 &sdcc1 {
@@ -307,6 +309,9 @@
 };
 
 &mdp {
+	interrupts-extended = <&vic 19 IRQ_TYPE_LEVEL_HIGH>,
+			      <&tlmm 97 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "mdp", "te";
 	width = <480>;
 	height = <800>;
 	status = "okay";
