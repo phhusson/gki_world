@@ -1,0 +1,87 @@
+HTC Touch Pro2 (Rhodium / MSM7200A) — Live 3G HSDPA Mobile Data (PPP over SMD)
+==============================================================================
+
+Date: 2026-12-19
+Kernel: Linux 6.18.65-dirty #88 armv6l GNU/Linux (CONFIG_PPP=y, CONFIG_PPP_ASYNC=y,
+        CONFIG_PPP_SYNC_TTY=y, CONFIG_PPP_DEFLATE=y, CONFIG_PPP_BSDCOMP=y,
+        CONFIG_PPP_FILTER=y, CONFIG_SLHC=y)
+
+1. Kernel Driver Fixes (`drivers/rpmsg/msm7k_smd.c`)
+----------------------------------------------------
+- Converted `msm7k_smd_channel.tx_lock` from `struct mutex` to `spinlock_t`
+  (`spin_lock_irqsave`/`spin_unlock_irqrestore`) because `ppp_async_push()`
+  invokes `tty->ops->write()` -> `rpmsg_tty_write()` -> `rpmsg_trysend()`
+  while holding `spin_lock_bh(&ap->xmit_lock)`.
+- Raised `SMD_MAX_MTU` to 4096 (matching `ppp_async` `OBUFSIZE = 4096`, within
+  `fifo_size / 2` for both 8 KiB `DS` and 32 KiB `DATA1`) and `SMD_RX_CHUNK_SIZE`
+  to 2048 so full 1500-byte HDLC-escaped PPP frames transmit atomically without
+  stalling `ppp_async`.
+
+2. Split SMD Control / Data Architecture (HTC WinCE MSM7200A AMSS)
+------------------------------------------------------------------
+Probing all 8 `rpmsg_tty` SMD channels confirmed that HTC WinCE AMSS separates
+AT signaling and PPP data across two dedicated SMD channels:
+
+  /dev/ttyRPMSG0 -> DS    (cid=0,  8 KiB FIFO): Out-of-band AT command channel
+  /dev/ttyRPMSG3 -> DATA1 (cid=7, 32 KiB FIFO): Async HDLC PPP (RFC 1661/1662)
+
+Dialing `AT+CGACT=0,1` -> `AT+CGDCONT=1,"IP","plus"` -> `AT+CGDATA="PPP",1` on
+`DS` returns `CONNECT 115200` and `+PCD: 1,1`, immediately starting PPP LCP on
+`DATA1` while leaving `DS` free for concurrent AT queries (`AT+CSQ`, `AT+COPS?`).
+
+3. Live 3G Roaming PPP Bringup (`gkiw-rhodium-ppp -a plus -v`)
+--------------------------------------------------------------
+SIM: Unlocked 1.8 V USIM (Plus Poland, home MCC/MNC 26001, APN "plus")
+Serving network: Orange France (MCC/MNC 20801), AcT=4 (3G HSDPA), roaming
+
+  gkiw-rhodium-ppp: CSQ: +CSQ: 19,99 (-75 dBm)
+  gkiw-rhodium-ppp: COPS: +COPS: 0,0,"Orange France",4
+  gkiw-rhodium-ppp: CGREG: +CGREG: 1,5
+  gkiw-rhodium-ppp: entering PPP data mode (APN=plus)...
+  gkiw-rhodium-ppp: modem CONNECT
+  gkiw-rhodium-ppp: attached /dev/ttyRPMSG3 (chan 4) -> ppp0 (ctrl /dev/ttyRPMSG0)
+  gkiw-rhodium-ppp: LCP OPENED (need_pap=1)
+  gkiw-rhodium-ppp: PAP AUTH OK
+  gkiw-rhodium-ppp: ppp0 UP local=10.11.202.88 peer=10.64.64.64 mtu=1500 dns1=212.2.127.254 dns2=212.2.96.52
+
+Interface & routing (`wlan0` DOWN, 0 TX/RX bytes):
+
+  7: ppp0: <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> mtu 1500 qdisc pfifo_fast qlen 3
+      link/ppp
+      inet 10.11.202.88 peer 10.64.64.64/32 scope global ppp0
+
+  default dev ppp0 scope link
+  10.64.64.64 dev ppp0 scope link  src 10.11.202.88
+
+4. Live End-to-End 3G Internet Verification
+-------------------------------------------
+a) ICMP ping to Cloudflare 1.1.1.1 (routed France -> Plus Poland GGSN -> Internet):
+   PING 1.1.1.1 (1.1.1.1): 56 data bytes
+   64 bytes from 1.1.1.1: seq=0 ttl=56 time=545.335 ms
+   64 bytes from 1.1.1.1: seq=1 ttl=56 time=311.457 ms
+   64 bytes from 1.1.1.1: seq=2 ttl=56 time=327.496 ms
+   64 bytes from 1.1.1.1: seq=3 ttl=56 time=320.780 ms
+   64 bytes from 1.1.1.1: seq=4 ttl=56 time=368.880 ms
+   5 packets transmitted, 5 packets received, 0% packet loss
+   round-trip min/avg/max = 311.457/374.789/545.335 ms
+
+b) ICMP ping to Plus Poland primary DNS (212.2.127.254):
+   3 packets transmitted, 3 packets received, 0% packet loss
+   round-trip min/avg/max = 308.743/325.581/346.211 ms
+
+c) DNS resolution + HTTP fetch (`wget -O - http://example.com`):
+   Resolved example.com -> 104.20.23.154 via 212.2.127.254 and fetched full
+   577-byte HTML response (`<title>Example Domain</title>`).
+
+d) 1 MiB HTTP download throughput benchmark over 3G HSDPA:
+   wget -O /dev/null http://speed.cloudflare.com/__down?bytes=1048576
+   1,048,576 bytes downloaded in 5s (~1.68 Mbps avg, ~3.0 Mbps HSDPA steady-state)
+
+e) `/proc/net/dev` counters after tests (zero errors/drops, `wlan0` idle):
+   wlan0:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
+    ppp0: 1091872     783    0    0    0     0          0         0    29907     569    0    0    0     0       0          0
+
+f) Concurrent AT channel verification on `/dev/ttyRPMSG0` (`DS`) while `ppp0` active:
+   AT+CSQ   -> +CSQ: 20,99 (-73 dBm), OK
+   AT+COPS? -> +COPS: 0,0,"Orange France",4, OK
+   dmesg: 0 kernel warnings/bugs/oops.
