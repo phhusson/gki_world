@@ -90,51 +90,58 @@ done
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-mkdir -p "$TMP/root/bin" "$TMP/root/etc/gkiw" "$TMP/root/lib/modules"
+OVERLAY=$TMP/overlay
+mkdir -p "$OVERLAY/bin" "$OVERLAY/etc/gkiw" "$OVERLAY/lib/modules"
+
 for drv in $OOT_DRIVERS; do
-	cp "$ROOT/$drv"/*.ko "$TMP/root/lib/modules/"
+	cp "$ROOT/$drv"/*.ko "$OVERLAY/lib/modules/"
 done
-# Generic gki_world init: USB gadget (FunctionFS adbd + ACM fallback shell),
-# watchdog daemon petted by host heartbeats.  See global/harness/linux/init.c.
-"$CC" -static -O2 -DGKIW_WDT_TIMEOUT=30 -DGKIW_WDT_ATTACH_GRACE=30 \
-	-o "$TMP/root/init" "$ROOT/global/harness/linux/init.c"
-"$CC" -static -O2 -o "$TMP/root/bin/gkiw-adbd" "$ROOT/global/harness/linux/adbd.c"
-"$CC" -static -O2 -o "$TMP/root/bin/gkiw-v4l2h264" \
+
+# Device-specific test binaries staged into the overlay.
+"$CC" -static -O2 -o "$OVERLAY/bin/gkiw-v4l2h264" \
 	"$ROOT/global/harness/linux/gkiw-v4l2h264.c"
-"$CC" -static -O2 -o "$TMP/root/bin/gkiw-v4l2hevc" \
+"$CC" -static -O2 -o "$OVERLAY/bin/gkiw-v4l2hevc" \
 	"$ROOT/global/harness/linux/gkiw-v4l2hevc.c"
-"$CC" -static -O2 -o "$TMP/root/bin/gkiw-memdump" \
+"$CC" -static -O2 -o "$OVERLAY/bin/gkiw-memdump" \
 	"$ROOT/global/harness/linux/gkiw-memdump.c"
-# The pro1 rootfs has a small musl busybox; the initramfs only needs it and
-# the musl loader/libc.
-BUSYBOX=${BUSYBOX:-$ROOT/.bootloader/pro1-rootfs/bin/busybox}
-MUSL=${MUSL:-$ROOT/.bootloader/pro1-rootfs/lib/ld-musl-aarch64.so.1}
-cp "$BUSYBOX" "$TMP/root/bin/busybox"
-cp "$MUSL" "$TMP/root/lib/ld-musl-aarch64.so.1"
-ln -sf ld-musl-aarch64.so.1 "$TMP/root/lib/libc.musl-aarch64.so.1"
-cp "$ROOT/device/ktouch/i9/harness/boot.sh" "$TMP/root/etc/gkiw/boot.sh"
-cp "$ROOT/device/ktouch/i9/harness/early.sh" "$TMP/root/etc/gkiw/early.sh"
-# Explicit watchdog petting: host loop runs `adb exec-out /bin/pet-wdt`.
-cp "$ROOT/global/harness/linux/pet-wdt.sh" "$TMP/root/bin/pet-wdt"
-chmod +x "$TMP/root/init" "$TMP/root/bin/busybox" "$TMP/root/bin/gkiw-adbd" \
-	"$TMP/root/bin/pet-wdt" "$TMP/root/etc/gkiw/boot.sh" "$TMP/root/etc/gkiw/early.sh"
+
+# Use the local Alpine aarch64 rootfs busybox and musl loader/libc (matching
+# device/xiaomi/dandelion/build-linux.sh); global/harness/linux does not ship
+# a busybox binary.  Override with BUSYBOX=/path/to/busybox MUSL=/path/to/ld.
+BUSYBOX=${BUSYBOX:-$ROOT/.bootloader/alpine-root/bin/busybox}
+MUSL=${MUSL:-$ROOT/.bootloader/alpine-root/lib/ld-musl-aarch64.so.1}
+if [ -f "$MUSL" ]; then
+	cp "$MUSL" "$OVERLAY/lib/ld-musl-aarch64.so.1"
+	ln -sf ld-musl-aarch64.so.1 "$OVERLAY/lib/libc.musl-aarch64.so.1"
+fi
+
+cp "$ROOT/device/ktouch/i9/harness/boot.sh" "$OVERLAY/etc/gkiw/boot.sh"
+cp "$ROOT/device/ktouch/i9/harness/early.sh" "$OVERLAY/etc/gkiw/early.sh"
+chmod +x "$OVERLAY/etc/gkiw/boot.sh" "$OVERLAY/etc/gkiw/early.sh"
+
 # Mainline PowerVR firmware for the GE8100 (BVNC 22.49.21.16).  Not
 # committed to the repository; point POWERVR_FW at a directory containing
 # rogue_22.49.21.16_v1.fw (normally /usr/lib/firmware/powervr).
 PVR_FW=${POWERVR_FW:-/usr/lib/firmware/powervr}
 PVR_FW_NAME=rogue_22.49.21.16_v1.fw
 if [ -f "$PVR_FW/$PVR_FW_NAME" ]; then
-	mkdir -p "$TMP/root/lib/firmware/powervr"
-	cp "$PVR_FW/$PVR_FW_NAME" "$TMP/root/lib/firmware/powervr/"
+	mkdir -p "$OVERLAY/lib/firmware/powervr"
+	cp "$PVR_FW/$PVR_FW_NAME" "$OVERLAY/lib/firmware/powervr/"
 elif [ -f "$PVR_FW/$PVR_FW_NAME.zst" ] && command -v zstd >/dev/null 2>&1; then
-	mkdir -p "$TMP/root/lib/firmware/powervr"
-	zstd -d -q -o "$TMP/root/lib/firmware/powervr/$PVR_FW_NAME" \
+	mkdir -p "$OVERLAY/lib/firmware/powervr"
+	zstd -d -q -o "$OVERLAY/lib/firmware/powervr/$PVR_FW_NAME" \
 		"$PVR_FW/$PVR_FW_NAME.zst"
 else
 	echo "initramfs: $PVR_FW_NAME not found in $PVR_FW; GPU probe will defer" >&2
 fi
-(cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
-	> "$TMP/initramfs.cpio.gz"
+
+BUSYBOX="$BUSYBOX" \
+CC="$CC" \
+CFLAGS="-DGKIW_WDT_TIMEOUT=30 -DGKIW_WDT_ATTACH_GRACE=30" \
+INITRAMFS_OVERLAY="$OVERLAY" \
+AC50FHE_FW=/nonexistent \
+GPU_FW=/nonexistent \
+"$ROOT/global/harness/linux/build-initramfs.sh" "$TMP/initramfs.cpio.gz"
 
 if [ -z "$DTB" ]; then
 	DTB=$KERNEL/arch/arm64/boot/dts/mediatek/mt6739-ktouch-i9.dtb
