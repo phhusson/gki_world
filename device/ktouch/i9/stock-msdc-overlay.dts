@@ -859,7 +859,7 @@
 	fragment@28 {
 		target = <&smi_larb0>;
 		__overlay__ {
-			compatible = "mediatek,mt8167-smi-larb";
+			compatible = "mediatek,mt6739-smi-larb";
 			mediatek,larb-id = <0>;
 			mediatek,smi = <&smi>;
 			clocks = <&clk26m_v>, <&clk26m_v>;
@@ -871,7 +871,7 @@
 	fragment@29 {
 		target = <&smi_larb1>;
 		__overlay__ {
-			compatible = "mediatek,mt8167-smi-larb";
+			compatible = "mediatek,mt6739-smi-larb";
 			mediatek,larb-id = <1>;
 			mediatek,smi = <&smi>;
 			clocks = <&venc_global_con 0>, <&venc_global_con 1>;
@@ -883,7 +883,7 @@
 	fragment@30 {
 		target = <&smi_larb2>;
 		__overlay__ {
-			compatible = "mediatek,mt8167-smi-larb";
+			compatible = "mediatek,mt6739-smi-larb";
 			mediatek,larb-id = <2>;
 			mediatek,smi = <&smi>;
 			clocks = <&imgsys_config 0>, <&imgsys_config 0>;
@@ -1070,6 +1070,7 @@
 					      "img_sen_cam", "img_cam_sv";
 				power-domains = <&scpsys 2>;
 				mediatek,larb2 = <&smi_larb2>;
+				iommus = <&m4u 72>; /* LARB2 port 8: CAM_SV0 */
 				mediatek,i2c-bus = <&i2c3>;
 				i2c-address = <0x37>;
 			};
@@ -1103,6 +1104,7 @@
 					      "img_sen_cam", "img_cam_sv";
 				power-domains = <&scpsys 2>;
 				mediatek,larb2 = <&smi_larb2>;
+				iommus = <&m4u 72>; /* LARB2 port 8: CAM_SV0 */
 				mediatek,i2c-bus = <&i2c2>;
 				i2c-address = <0x37>;
 			};
@@ -1304,6 +1306,7 @@
 		__overlay__ {
 			/delete-property/ clocks;
 			/delete-property/ clock-names;
+			iommus = <&m4u 3>, <&m4u 5>; /* LARB0: MDP_RDMA0, MDP_WROT0 */
 		};
 	};
 
@@ -1313,6 +1316,7 @@
 			interrupts = <0 201 8>; /* IRQ_TYPE_LEVEL_LOW via MT_SYSIRQ */
 			reset-gpios = <&pio 83 0>;
 			bias-gpios = <&pio 16 0>;
+			iommus = <&m4u 0>; /* LARB0: DISP_OVL0 */
 		};
 	};
 
@@ -1379,6 +1383,7 @@
 				 <&venc_global_con 2>;
 			clock-names = "larb", "venc", "jpgenc";
 			power-domains = <&scpsys 1>;
+			iommus = <&m4u 37>, <&m4u 38>; /* LARB1: JPGENC_RDMA, JPGENC_BSDMA */
 		};
 	};
 
@@ -1391,6 +1396,9 @@
 				 <&venc_global_con 2>;
 			clock-names = "larb", "venc", "jpgenc";
 			power-domains = <&scpsys 1>;
+			iommus = <&m4u 32>, <&m4u 33>, <&m4u 34>, <&m4u 35>,
+				 <&m4u 36>, <&m4u 39>, <&m4u 40>, <&m4u 41>,
+				 <&m4u 42>; /* LARB1: VENC_MC..VENC_REF_CHROMA */
 		};
 	};
 };

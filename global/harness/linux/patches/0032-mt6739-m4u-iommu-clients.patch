@@ -1,0 +1,354 @@
+diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+index 76f5686..ccc8d16 100644
+--- a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
++++ b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+@@ -21,6 +21,8 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/delay.h>
++#include <linux/iommu.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/soc/mediatek/mt6739-mdp.h>
+ #include "mt6739_dsi_panel.h"
+@@ -653,15 +655,6 @@ static int mt6739_ovl_probe(struct platform_device *pdev)
+ 	if (IS_ERR(ovl->clk))
+ 		ovl->clk = NULL;
+ 
+-	pm_runtime_enable(dev);
+-	ret = pm_runtime_resume_and_get(dev);
+-	if (ret < 0)
+-		goto err_pm;
+-
+-	ret = clk_prepare_enable(ovl->clk);
+-	if (ret)
+-		goto err_pm_put;
+-
+ 	roi = readl(ovl->regs + OVL_ROI_SIZE);
+ 	ovl->width = roi & 0x1fff;
+ 	ovl->height = (roi >> 16) & 0x1fff;
+@@ -674,6 +667,26 @@ static int mt6739_ovl_probe(struct platform_device *pdev)
+ 			(OVL_CON_VIRT_FLIP | OVL_CON_HORZ_FLIP);
+ 	ovl->active_mask = readl(ovl->regs + OVL_SRC_CON) & 0xf;
+ 
++	/*
++	 * If OVL0 is attached to M4U, quiesce LK's physical bootlogo layer
++	 * before pm_runtime_resume_and_get() enables LARB0 port 0 MMU_EN,
++	 * otherwise OVL0 would fault on LK's physical framebuffer address.
++	 */
++	if (iommu_get_domain_for_dev(dev) && ovl->active_mask) {
++		writel(0, ovl->regs + OVL_SRC_CON);
++		msleep(20);
++		ovl->active_mask = 0;
++	}
++
++	pm_runtime_enable(dev);
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0)
++		goto err_pm;
++
++	ret = clk_prepare_enable(ovl->clk);
++	if (ret)
++		goto err_pm_put;
++
+ 	/* Black background behind transparent overlays */
+ 	writel_relaxed(0xff000000, ovl->regs + OVL_ROI_BGCLR);
+ 
+diff --git a/drivers/media/platform/mediatek/jpeg/mtk_jpeg_core.c b/drivers/media/platform/mediatek/jpeg/mtk_jpeg_core.c
+index cf1b072..69af1a4 100644
+--- a/drivers/media/platform/mediatek/jpeg/mtk_jpeg_core.c
++++ b/drivers/media/platform/mediatek/jpeg/mtk_jpeg_core.c
+@@ -14,6 +14,7 @@
+ #include <linux/module.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/iommu.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+@@ -1116,11 +1117,13 @@ static void mtk_jpeg_clk_on(struct mtk_jpeg_dev *jpeg)
+ 		};
+ 		unsigned int i;
+ 
+-		for (i = 0; i < 11; i++) {
+-			u32 v = readl(jpeg->larb1 + 0x380 + 4 * i);
++		if (!iommu_get_domain_for_dev(jpeg->dev)) {
++			for (i = 0; i < 11; i++) {
++				u32 v = readl(jpeg->larb1 + 0x380 + 4 * i);
+ 
+-			v &= ~BIT(0);
+-			writel(v, jpeg->larb1 + 0x380 + 4 * i);
++				v &= ~BIT(0);
++				writel(v, jpeg->larb1 + 0x380 + 4 * i);
++			}
+ 		}
+ 		writel(0x1, jpeg->larb1 + 0x40);
+ 		for (i = 0; i < 11; i++)
+diff --git a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c
+index fd4a184..9cdf50e 100644
+--- a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c
++++ b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c
+@@ -26,6 +26,7 @@
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/platform_device.h>
++#include <linux/iommu.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/kthread.h>
+@@ -398,12 +399,14 @@ static int cam_power_on(struct mt6739_cam *c)
+ 		}
+ 	}
+ 
+-	/* Keep CAMSV DMA on physical addresses (LARB2 MMU bypass). */
+-	for (i = 0; i < 32; i++)
+-		writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
+-		       c->larb2 + LARB2_NON_SEC_CON(i));
+-	writel(0, c->larb2 + LARB2_MMU_EN);
+-	writel(0, c->larb2 + LARB2_MMU_EN_ALT);
++	/* Keep CAMSV DMA on physical addresses only when not attached to M4U. */
++	if (!iommu_get_domain_for_dev(c->dev)) {
++		for (i = 0; i < 32; i++)
++			writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
++			       c->larb2 + LARB2_NON_SEC_CON(i));
++		writel(0, c->larb2 + LARB2_MMU_EN);
++		writel(0, c->larb2 + LARB2_MMU_EN_ALT);
++	}
+ 	writel(1, c->larb2 + LARB2_SW_FLAG);
+ 
+ 	/* Sensor held in reset/power-down while the rails come up. */
+@@ -658,11 +661,13 @@ static int cam_capture(struct mt6739_cam *c)
+ 			cam_read_id(c);
+ 	}
+ 
+-	for (u32 i = 0; i < 32; i++)
+-		writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
+-		       c->larb2 + LARB2_NON_SEC_CON(i));
+-	writel(0, c->larb2 + LARB2_MMU_EN);
+-	writel(0, c->larb2 + LARB2_MMU_EN_ALT);
++	if (!iommu_get_domain_for_dev(c->dev)) {
++		for (u32 i = 0; i < 32; i++)
++			writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
++			       c->larb2 + LARB2_NON_SEC_CON(i));
++		writel(0, c->larb2 + LARB2_MMU_EN);
++		writel(0, c->larb2 + LARB2_MMU_EN_ALT);
++	}
+ 	writel(1, c->larb2 + LARB2_SW_FLAG);
+ 
+ 	ret = cam_camsv_reset(c);
+@@ -766,11 +771,13 @@ static int cam_v4l2_start_hw(void *priv)
+ 			cam_read_id(c);
+ 	}
+ 
+-	for (u32 i = 0; i < 32; i++)
+-		writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
+-		       c->larb2 + LARB2_NON_SEC_CON(i));
+-	writel(0, c->larb2 + LARB2_MMU_EN);
+-	writel(0, c->larb2 + LARB2_MMU_EN_ALT);
++	if (!iommu_get_domain_for_dev(c->dev)) {
++		for (u32 i = 0; i < 32; i++)
++			writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
++			       c->larb2 + LARB2_NON_SEC_CON(i));
++		writel(0, c->larb2 + LARB2_MMU_EN);
++		writel(0, c->larb2 + LARB2_MMU_EN_ALT);
++	}
+ 	writel(1, c->larb2 + LARB2_SW_FLAG);
+ 
+ 	ret = cam_camsv_reset(c);
+diff --git a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c
+index acd1aa0..a7e7242 100644
+--- a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c
++++ b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c
+@@ -27,6 +27,7 @@
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/platform_device.h>
++#include <linux/iommu.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/kthread.h>
+@@ -374,12 +375,14 @@ static int cam_power_on(struct mt6739_cam *c)
+ 		}
+ 	}
+ 
+-	/* Keep CAMSV DMA on physical addresses (LARB2 MMU bypass). */
+-	for (i = 0; i < 32; i++)
+-		writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
+-		       c->larb2 + LARB2_NON_SEC_CON(i));
+-	writel(0, c->larb2 + LARB2_MMU_EN);
+-	writel(0, c->larb2 + LARB2_MMU_EN_ALT);
++	/* Keep CAMSV DMA on physical addresses only when not attached to M4U. */
++	if (!iommu_get_domain_for_dev(c->dev)) {
++		for (i = 0; i < 32; i++)
++			writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
++			       c->larb2 + LARB2_NON_SEC_CON(i));
++		writel(0, c->larb2 + LARB2_MMU_EN);
++		writel(0, c->larb2 + LARB2_MMU_EN_ALT);
++	}
+ 	writel(1, c->larb2 + LARB2_SW_FLAG);
+ 
+ 	/* Sensor held in reset/power-down while the rails come up. */
+@@ -634,11 +637,13 @@ static int cam_capture(struct mt6739_cam *c)
+ 			cam_read_id(c);
+ 	}
+ 
+-	for (u32 i = 0; i < 32; i++)
+-		writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
+-		       c->larb2 + LARB2_NON_SEC_CON(i));
+-	writel(0, c->larb2 + LARB2_MMU_EN);
+-	writel(0, c->larb2 + LARB2_MMU_EN_ALT);
++	if (!iommu_get_domain_for_dev(c->dev)) {
++		for (u32 i = 0; i < 32; i++)
++			writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
++			       c->larb2 + LARB2_NON_SEC_CON(i));
++		writel(0, c->larb2 + LARB2_MMU_EN);
++		writel(0, c->larb2 + LARB2_MMU_EN_ALT);
++	}
+ 	writel(1, c->larb2 + LARB2_SW_FLAG);
+ 
+ 	ret = cam_camsv_reset(c);
+@@ -743,11 +748,13 @@ static int cam_v4l2_start_hw(void *priv)
+ 			cam_read_id(c);
+ 	}
+ 
+-	for (u32 i = 0; i < 32; i++)
+-		writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
+-		       c->larb2 + LARB2_NON_SEC_CON(i));
+-	writel(0, c->larb2 + LARB2_MMU_EN);
+-	writel(0, c->larb2 + LARB2_MMU_EN_ALT);
++	if (!iommu_get_domain_for_dev(c->dev)) {
++		for (u32 i = 0; i < 32; i++)
++			writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
++			       c->larb2 + LARB2_NON_SEC_CON(i));
++		writel(0, c->larb2 + LARB2_MMU_EN);
++		writel(0, c->larb2 + LARB2_MMU_EN_ALT);
++	}
+ 	writel(1, c->larb2 + LARB2_SW_FLAG);
+ 
+ 	ret = cam_camsv_reset(c);
+diff --git a/drivers/media/platform/mediatek/mt6739-mdp.c b/drivers/media/platform/mediatek/mt6739-mdp.c
+index 6100222..478d2a5 100644
+--- a/drivers/media/platform/mediatek/mt6739-mdp.c
++++ b/drivers/media/platform/mediatek/mt6739-mdp.c
+@@ -17,7 +17,9 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
++#include <linux/iommu.h>
+ #include <linux/iopoll.h>
++#include <linux/pm_runtime.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+@@ -462,13 +464,23 @@ int mt6739_mdp_blit(const struct mt6739_mdp_job *job)
+ 	}
+ 
+ 	mutex_lock(&mdp->hw_lock);
++	pm_runtime_resume_and_get(mdp->dev);
+ 
+ 	mt6739_mdp_enable_clks(mdp);
+ 	if (mdp->larb0) {
+-		int i;
+-		for (i = 0; i < 8; i++)
+-			writel(readl(mdp->larb0 + SMI_LARB_NON_SEC_CON(i)) & ~BIT(0),
+-			       mdp->larb0 + SMI_LARB_NON_SEC_CON(i));
++		bool mmu = !!iommu_get_domain_for_dev(mdp->dev);
++		u32 p3 = readl(mdp->larb0 + SMI_LARB_NON_SEC_CON(3));
++		u32 p5 = readl(mdp->larb0 + SMI_LARB_NON_SEC_CON(5));
++
++		if (mmu) {
++			p3 |= BIT(0);
++			p5 |= BIT(0);
++		} else {
++			p3 &= ~BIT(0);
++			p5 &= ~BIT(0);
++		}
++		writel(p3, mdp->larb0 + SMI_LARB_NON_SEC_CON(3));
++		writel(p5, mdp->larb0 + SMI_LARB_NON_SEC_CON(5));
+ 	}
+ 	mt6739_mdp_reset_hw(mdp);
+ 
+@@ -627,6 +639,7 @@ int mt6739_mdp_blit(const struct mt6739_mdp_job *job)
+ 	writel(readl(mdp->rdma + MDP_RDMA_EN) & ~BIT(0), mdp->rdma + MDP_RDMA_EN);
+ 	writel(0, mdp->rsz + PRZ_ENABLE);
+ 
++	pm_runtime_put(mdp->dev);
+ 	mutex_unlock(&mdp->hw_lock);
+ 	return ret;
+ }
+@@ -1089,6 +1102,10 @@ static int mt6739_mdp_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = devm_pm_runtime_enable(dev);
++	if (ret)
++		return ret;
++
+ 	mdp->mmsys = devm_ioremap(dev, MT6739_MMSYS_BASE, 0x1000);
+ 	mdp->rdma  = devm_ioremap(dev, MT6739_MDP_RDMA0_BASE, 0x1000);
+ 	mdp->rsz   = devm_ioremap(dev, MT6739_MDP_RSZ0_BASE, 0x1000);
+diff --git a/drivers/media/platform/mediatek/mt6739-venc/mt6739-venc.c b/drivers/media/platform/mediatek/mt6739-venc/mt6739-venc.c
+index d3902cf..443e0ed 100644
+--- a/drivers/media/platform/mediatek/mt6739-venc/mt6739-venc.c
++++ b/drivers/media/platform/mediatek/mt6739-venc/mt6739-venc.c
+@@ -12,6 +12,7 @@
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/interrupt.h>
++#include <linux/iommu.h>
+ #include <linux/iopoll.h>
+ #include <linux/io.h>
+ #include <linux/module.h>
+@@ -194,8 +195,8 @@ static int mvenc_alloc_work_bufs(struct mvenc_ctx *ctx)
+ 	struct mvenc_dev *vdev = ctx->dev;
+ 	u32 mb_w = DIV_ROUND_UP(ctx->src_fmt.width, 16);
+ 	u32 mb_h = DIV_ROUND_UP(ctx->src_fmt.height, 16);
+-	size_t luma_sz = (size_t)mb_w * mb_h * 256;
+-	size_t chroma_sz = (size_t)mb_w * mb_h * 128;
++	size_t luma_sz = (size_t)mb_w * ALIGN(mb_h, 2) * 256 + SZ_16K;
++	size_t chroma_sz = (size_t)mb_w * ALIGN(mb_h, 2) * 128 + SZ_16K;
+ 	size_t comv_sz = max_t(size_t, (size_t)mb_w * mb_h * 64, SZ_64K);
+ 	int i, ret;
+ 
+@@ -238,11 +239,13 @@ static int mvenc_hw_power_on(struct mvenc_dev *vdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	for (i = 0; i < 11; i++) {
+-		u32 v = readl(vdev->larb1 + 0x380 + 4 * i);
++	if (!iommu_get_domain_for_dev(vdev->dev)) {
++		for (i = 0; i < 11; i++) {
++			u32 v = readl(vdev->larb1 + 0x380 + 4 * i);
+ 
+-		v &= ~BIT(0);
+-		writel(v, vdev->larb1 + 0x380 + 4 * i);
++			v &= ~BIT(0);
++			writel(v, vdev->larb1 + 0x380 + 4 * i);
++		}
+ 	}
+ 	writel(0x1, vdev->larb1 + 0x40);
+ 	for (i = 0; i < 11; i++)
+diff --git a/drivers/memory/mtk-smi.c b/drivers/memory/mtk-smi.c
+index 3609bfd..a7260d1 100644
+--- a/drivers/memory/mtk-smi.c
++++ b/drivers/memory/mtk-smi.c
+@@ -504,6 +504,11 @@ static const struct mtk_smi_larb_gen mtk_smi_larb_mt6893 = {
+ 	.ostd		            = mtk_smi_larb_mt6893_ostd,
+ };
+ 
++static const struct mtk_smi_larb_gen mtk_smi_larb_mt6739 = {
++	.config_port   = mtk_smi_larb_config_port_gen2_general,
++	.flags_general = MTK_SMI_FLAG_SW_FLAG,
++};
++
+ static const struct mtk_smi_larb_gen mtk_smi_larb_mt8167 = {
+ 	/* mt8167 do not need the port in larb */
+ 	.config_port = mtk_smi_larb_config_port_mt8167,
+@@ -551,6 +556,7 @@ static const struct of_device_id mtk_smi_larb_of_ids[] = {
+ 	{.compatible = "mediatek,mt6779-smi-larb", .data = &mtk_smi_larb_mt6779},
+ 	{.compatible = "mediatek,mt6795-smi-larb", .data = &mtk_smi_larb_mt8173},
+ 	{.compatible = "mediatek,mt6893-smi-larb", .data = &mtk_smi_larb_mt6893},
++	{.compatible = "mediatek,mt6739-smi-larb", .data = &mtk_smi_larb_mt6739},
+ 	{.compatible = "mediatek,mt8167-smi-larb", .data = &mtk_smi_larb_mt8167},
+ 	{.compatible = "mediatek,mt8173-smi-larb", .data = &mtk_smi_larb_mt8173},
+ 	{.compatible = "mediatek,mt8183-smi-larb", .data = &mtk_smi_larb_mt8183},

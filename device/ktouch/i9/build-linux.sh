@@ -152,9 +152,11 @@ if [ -n "$DTB_OVERLAY" ]; then
 	# this GIC/sysirq setup; run the watchdog in simple timeout mode.
 	fdtput -d "$TMP/board.dtb" /toprgu@10007000 interrupts || true
 	# mmsys_config clock provider is not bound yet; rely on LK's enabled
-	# DISP_OVL0 clock + clk_ignore_unused so mt6739-ovl-kms does not defer.
+	# DISP_OVL0/MDP clocks + clk_ignore_unused so they do not defer.
 	fdtput -d "$TMP/board.dtb" /disp_ovl0@1400a000 clocks || true
 	fdtput -d "$TMP/board.dtb" /disp_ovl0@1400a000 clock-names || true
+	fdtput -d "$TMP/board.dtb" /mdp_rdma0@14004000 clocks || true
+	fdtput -d "$TMP/board.dtb" /mdp_rdma0@14004000 clock-names || true
 	DTB=$TMP/board.dtb
 fi
 

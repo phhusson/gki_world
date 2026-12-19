@@ -484,8 +484,9 @@ device/ktouch/i9/build-linux.sh \
 # -> .bootloader/build-ktouch-i9/boot-linux.img
 ```
 
-Working on this image (`global/harness/linux/patches/0001`..`0031`):
+Working on this image (`global/harness/linux/patches/0001`..`0032`):
 
+- **IOMMU (M4U)**: `m4u@10205000` + Gen2 SMI LARB0/1/2 (`mediatek,mt6739-smi-larb`) translating IOVAs for all 6 multimedia clients: `disp_ovl0` (LARB0 p0), `mt6739-mdp` (LARB0 p3/p5), `mtk-jpeg` (LARB1 p5/p6), `mt6739-venc` (LARB1 p0–4/p7–10), and front/back cameras (LARB2 p8 `CAM_SV0`). `mt6739-vdec` stays physical (not behind M4U in silicon).
 - **Storage**: eMMC (`mmcblk0`, HS200) and microSD (`mmcblk1`, SDR104) via mainline `mtk-sd`.
 - **Display & GPU**: `mt6739-ovl-kms` (4 OVL0 planes + DSI PHY/panel init + `DISP_PWM0` backlight), `mt6739-mdp` (RDMA0 → WROT0 CSC/MM21 detiler), and Imagination PowerVR GE8100 (`powervr`, BVNC `22.49.21.16`) with devfreq + thermal cooling.
 - **Media codecs**:
