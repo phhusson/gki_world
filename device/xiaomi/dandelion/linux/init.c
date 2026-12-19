@@ -1333,6 +1333,88 @@ static void handle(const char *line)
 		i2c_scan();
 	} else if (!strcmp(line, "i2cread")) {
 		i2c_read_probe();
+	} else if (!strncmp(line, "i2cwr ", 6)) {
+		/* i2cwr <bus> <addr> <reg> <val>: write one byte */
+		unsigned int bus, addr, reg, val;
+		char path[32];
+		unsigned char buf[2];
+		struct i2c_msg msg;
+		struct i2c_rdwr_ioctl_data args = {
+			.msgs = &msg, .nmsgs = 1,
+		};
+		int fd;
+
+		if (sscanf(line + 6, "%u %u %u %u", &bus, &addr, &reg,
+			   &val) != 4 || bus > 15 || addr > 0x7f ||
+		    reg > 0xff || val > 0xff) {
+			tty_puts("usage: i2cwr <bus> <addr> <reg> <val>\r\n");
+		} else {
+			snprintf(path, sizeof(path), "/dev/i2c-%u", bus);
+			fd = open(path, O_RDWR);
+			if (fd < 0) {
+				tty_printf("i2cwr: open %s: %d\r\n",
+					   path, errno);
+			} else {
+				buf[0] = (unsigned char)reg;
+				buf[1] = (unsigned char)val;
+				msg.addr = (unsigned short)addr;
+				msg.flags = 0;
+				msg.len = 2;
+				msg.buf = buf;
+				errno = 0;
+				if (ioctl(fd, I2C_RDWR, &args) == 1)
+					tty_printf(
+						"i2cwr: %s[%02x]+%02x=%02x ok\r\n",
+						path, addr, reg, val);
+				else
+					tty_printf(
+						"i2cwr: %s[%02x]+%02x=%02x err %d\r\n",
+						path, addr, reg, val, errno);
+				close(fd);
+			}
+		}
+	} else if (!strncmp(line, "i2crd ", 6)) {
+		/* i2crd <bus> <addr> <reg>: read one byte */
+		unsigned int bus, addr, reg;
+		char path[32];
+		unsigned char regbuf, val = 0;
+		struct i2c_msg msgs[2];
+		struct i2c_rdwr_ioctl_data args = {
+			.msgs = msgs, .nmsgs = 2,
+		};
+		int fd;
+
+		if (sscanf(line + 6, "%u %u %u", &bus, &addr, &reg) != 3 ||
+		    bus > 15 || addr > 0x7f || reg > 0xff) {
+			tty_puts("usage: i2crd <bus> <addr> <reg>\r\n");
+		} else {
+			snprintf(path, sizeof(path), "/dev/i2c-%u", bus);
+			fd = open(path, O_RDWR);
+			if (fd < 0) {
+				tty_printf("i2crd: open %s: %d\r\n",
+					   path, errno);
+			} else {
+				regbuf = (unsigned char)reg;
+				msgs[0].addr = (unsigned short)addr;
+				msgs[0].flags = 0;
+				msgs[0].len = 1;
+				msgs[0].buf = &regbuf;
+				msgs[1].addr = (unsigned short)addr;
+				msgs[1].flags = I2C_M_RD;
+				msgs[1].len = 1;
+				msgs[1].buf = &val;
+				errno = 0;
+				if (ioctl(fd, I2C_RDWR, &args) == 2)
+					tty_printf(
+						"i2crd: %s[%02x]+%02x=%02x\r\n",
+						path, addr, reg, val);
+				else
+					tty_printf(
+						"i2crd: %s[%02x]+%02x err %d\r\n",
+						path, addr, reg, errno);
+				close(fd);
+			}
+		}
 	} else if (!strcmp(line, "pinmux")) {
 		pinmux_to_tty();
 	} else if (!strcmp(line, "power")) {
@@ -2159,7 +2241,8 @@ static void kmsg_logger(void)
 
 static const char *const gkiw_commands[] = {
 	"batt", "clk", "deferred", "dmesg", "drm", "earpiece", "help",
-	"hp", "i2c", "i2cread", "i2cscan", "irq", "loopback", "ls",
+	"hp", "i2c", "i2cread", "i2crd", "i2cscan", "i2cwr", "irq",
+	"loopback", "ls",
 	"mdalive", "mdbin", "mdboot", "mdbootmd", "mdbootmdonly",
 	"cops", "mdbootromonly", "mdcert", "mdconst", "mddump", "mdimg", "mdk",
 	"mdpower", "mdramdump", "mdscan", "mdsram", "mdstate", "mdstrings", "pinmux",

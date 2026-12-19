@@ -230,6 +230,25 @@
 			      "i2c", "i2c_dma";
 		status = "okay";
 	};
+
+	/*
+	 * PowerVR GE8320 GPU (BVNC 22.87.104.18).  Core clock is
+	 * CLK_TOP_MFG_SEL (MFGPLL, already muxed and running as left by
+	 * LK); the powervr driver attaches the two MFG SPM domains as
+	 * "a"/"b".  The MFG domain takes the external RT5738 buck as its
+	 * supply (see the &spm override below).
+	 */
+	gpu: gpu@13000000 {
+		compatible = "img,img-rogue";
+		reg = <0x0 0x13000000 0x0 0x80000>;
+		interrupts = <GIC_SPI 259 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&topckgen CLK_TOP_MFG_SEL>;
+		clock-names = "core";
+		power-domains = <&spm MT6765_POWER_DOMAIN_MFG>,
+				<&spm MT6765_POWER_DOMAIN_MFG_CORE0>;
+		power-domain-names = "a", "b";
+		status = "okay";
+	};
 };
 
 
@@ -470,6 +489,10 @@
 };
 
 &i2c6 {
+	reg = <0x0 0x1100d000 0x0 0x1000>,
+	      <0x0 0x11000600 0x0 0x80>;
+	clock-frequency = <400000>;
+	mediatek,ch-offset = <0x100>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&i2c6_pins>;
 	status = "okay";
@@ -493,6 +516,14 @@
 			regulator-always-on;
 		};
 	};
+
+	/*
+	 * Note: the stock DT inherits an ext_buck_vgpu@55 node from
+	 * custom_common.dtsi, but the RT5738 buck is NOT populated on
+	 * dandelion (i2c6 scan only ACKs 0x3e, and stock regulator_summary
+	 * shows gpufreq supplied by PMIC vcore).  So we do not attach a
+	 * domain-supply to MT6765_POWER_DOMAIN_MFG here.
+	 */
 };
 
 &spi0 {

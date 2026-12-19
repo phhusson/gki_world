@@ -172,12 +172,23 @@ for app in sh uname cat ls dmesg head echo sleep date touch sync mount \
 	ln -sf busybox "$TMP/root/bin/$app"
 done
 # Initramfs command dispatch: /bin/<cmd> -> /init (argv[0] dispatch).
-for cmd in batt clk cops deferred drm earpiece hp i2c i2cread i2cscan irq \
-	loopback mdalive mdbin mdboot mdbootmd mdbootmdonly mdbootromonly \
-	mdcert mdconst mddump mdimg mdk mdpower mdramdump mdscan mdsram mdstate \
-	mdstrings peek pinmux play poke power probe rec reg regs sine sndlist sound scpstart dumpmem; do
+for cmd in batt clk cops deferred drm earpiece hp i2c i2cread i2crd i2cscan \
+	i2cwr irq loopback mdalive mdbin mdboot mdbootmd mdbootmdonly \
+	mdbootromonly mdcert mdconst mddump mdimg mdk mdpower mdramdump mdscan \
+	mdsram mdstate mdstrings peek pinmux play poke power probe rec reg regs \
+	sine sndlist sound scpstart dumpmem; do
 	ln -s ../init "$TMP/root/bin/$cmd"
 done
+# PowerVR GE8320 GPU firmware (built from the sibling Imagination_Rogue
+# tree); the powervr driver loads powervr/rogue_<bvnc>_v1.fw via
+# firmware_class.path=/vendor/firmware on the cmdline.
+GPU_FW=$ROOT/../Imagination_Rogue/build/free_rogue_22.87.104.18_v1.1.fw
+if [ -f "$GPU_FW" ]; then
+	mkdir -p "$TMP/root/vendor/firmware/powervr"
+	cp "$GPU_FW" "$TMP/root/vendor/firmware/powervr/rogue_22.87.104.18_v1.fw"
+else
+	echo "warning: $GPU_FW not found; GPU firmware not packaged" >&2
+fi
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$TMP/initramfs.cpio.gz"
 

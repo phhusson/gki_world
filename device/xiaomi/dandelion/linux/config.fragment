@@ -77,3 +77,17 @@ CONFIG_RFKILL=y
 CONFIG_CFG80211=y
 CONFIG_MT6765_WIFI=y
 CONFIG_ARM_MEDIATEK_CCI_DEVFREQ=y
+
+# PowerVR GE8320 GPU bring-up: the driver is built-in (no module loader
+# in the ramdisk) and loads powervr/rogue_22.87.104.18_v1.fw from
+# /vendor/firmware (firmware_class.path on the cmdline).  The RT5738
+# external buck is the MFG domain supply and must also be built-in so
+# scpsys does not defer forever.
+#
+# POWER_SEQUENCING must be =y: DRM_POWERVR carries
+# "depends on POWER_SEQUENCING || !POWER_SEQUENCING", which evaluates
+# to m when POWER_SEQUENCING=m and caps the tristate at m (module),
+# which the ramdisk cannot load.
+CONFIG_POWER_SEQUENCING=y
+CONFIG_DRM_POWERVR=y
+CONFIG_REGULATOR_RT5738=y

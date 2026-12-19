@@ -805,6 +805,39 @@
 					#power-domain-cells = <0>;
 					mediatek,infracfg = <&infracfg>;
 				};
+
+				/*
+				 * MFG (PowerVR GPU) domains.  MFG_ASYNC must
+				 * be powered on before MFG, and MFG before
+				 * MFG_CORE0.  The SRAM pdn ack needs the GPU
+				 * core clock running, so MFG and MFG_CORE0
+				 * carry CLK_TOP_MFG_SEL.
+				 */
+				power-domain@MT6765_POWER_DOMAIN_MFG_ASYNC {
+					reg = <MT6765_POWER_DOMAIN_MFG_ASYNC>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+					#power-domain-cells = <0>;
+					mediatek,infracfg = <&infracfg>;
+
+					power-domain@MT6765_POWER_DOMAIN_MFG {
+						reg = <MT6765_POWER_DOMAIN_MFG>;
+						clocks = <&topckgen CLK_TOP_MFG_SEL>;
+						clock-names = "mfg";
+						#address-cells = <1>;
+						#size-cells = <0>;
+						#power-domain-cells = <0>;
+						mediatek,infracfg = <&infracfg>;
+
+						power-domain@MT6765_POWER_DOMAIN_MFG_CORE0 {
+							reg = <MT6765_POWER_DOMAIN_MFG_CORE0>;
+							clocks = <&topckgen CLK_TOP_MFG_SEL>;
+							clock-names = "mfg";
+							#power-domain-cells = <0>;
+							mediatek,infracfg = <&infracfg>;
+						};
+					};
+				};
 			};
 		};
 

@@ -1,0 +1,173 @@
+diff --git a/drivers/regulator/Kconfig b/drivers/regulator/Kconfig
+index a504a20f9..9edbd9af0 100644
+--- a/drivers/regulator/Kconfig
++++ b/drivers/regulator/Kconfig
+@@ -1268,6 +1268,16 @@ config REGULATOR_RT5033
+ 	  RT5033 PMIC. The device supports multiple regulators like
+ 	  current source, LDO and Buck.
+ 
++config REGULATOR_RT5738
++	tristate "Richtek RT5738 external buck regulator"
++	depends on I2C && REGULATOR
++	help
++	  Say Y here if your board uses a Richtek RT5738 external buck
++	  converter on an I2C bus as a rail supply, e.g. the "ext_buck_vgpu"
++	  GPU core buck on MediaTek MT6765 boards such as the Xiaomi Redmi
++	  9A.  The output voltage is strap-selected by a VSEL pin; this
++	  driver only enables and disables the converter.
++
+ config REGULATOR_RT5120
+ 	tristate "Richtek RT5120 PMIC Regulators"
+ 	depends on MFD_RT5120
+diff --git a/drivers/regulator/Makefile b/drivers/regulator/Makefile
+index b31013760..5047205ee 100644
+--- a/drivers/regulator/Makefile
++++ b/drivers/regulator/Makefile
+@@ -149,6 +149,7 @@ obj-$(CONFIG_REGULATOR_RT4801)	+= rt4801-regulator.o
+ obj-$(CONFIG_REGULATOR_RT4803)	+= rt4803.o
+ obj-$(CONFIG_REGULATOR_RT4831)	+= rt4831-regulator.o
+ obj-$(CONFIG_REGULATOR_RT5033)	+= rt5033-regulator.o
++obj-$(CONFIG_REGULATOR_RT5738)	+= rt5738-regulator.o
+ obj-$(CONFIG_REGULATOR_RT5120)	+= rt5120-regulator.o
+ obj-$(CONFIG_REGULATOR_RT5133)	+= rt5133-regulator.o
+ obj-$(CONFIG_REGULATOR_RT5190A) += rt5190a-regulator.o
+diff --git a/drivers/regulator/rt5738-regulator.c b/drivers/regulator/rt5738-regulator.c
+new file mode 100644
+index 000000000..57d2d14cc
+--- /dev/null
++++ b/drivers/regulator/rt5738-regulator.c
+@@ -0,0 +1,132 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Richtek RT5738 external buck converter regulator.
++ *
++ * Some MT6765 boards (e.g. the Xiaomi Redmi 9A / dandelion) power the
++ * PowerVR GPU core from an external RT5738 buck on the SoC I2C bus; the
++ * vendor device tree names it "ext_buck_vgpu" (compatible
++ * "mediatek,ext_buck_vgpu").  The output voltage is strap-selected by a
++ * VSEL pin, so this driver only enables and disables the converter and
++ * leaves the voltage alone.
++ */
++
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/regmap.h>
++#include <linux/regulator/driver.h>
++#include <linux/regulator/machine.h>
++#include <linux/regulator/of_regulator.h>
++
++#define RT5738_REG_VSEL1	0x01
++#define RT5738_REG_CTRL1	0x02
++#define RT5738_REG_MONITOR	0x05
++#define RT5738_CTRL1_ENABLE	BIT(0)
++
++struct rt5738 {
++	struct regulator_dev *rdev;
++	struct regmap *regmap;
++};
++
++static int rt5738_enable(struct regulator_dev *rdev)
++{
++	struct rt5738 *rt5738 = rdev_get_drvdata(rdev);
++
++	return regmap_update_bits(rt5738->regmap, RT5738_REG_CTRL1,
++				  RT5738_CTRL1_ENABLE, RT5738_CTRL1_ENABLE);
++}
++
++static int rt5738_disable(struct regulator_dev *rdev)
++{
++	struct rt5738 *rt5738 = rdev_get_drvdata(rdev);
++
++	return regmap_update_bits(rt5738->regmap, RT5738_REG_CTRL1,
++				  RT5738_CTRL1_ENABLE, 0);
++}
++
++static int rt5738_is_enabled(struct regulator_dev *rdev)
++{
++	struct rt5738 *rt5738 = rdev_get_drvdata(rdev);
++	unsigned int val;
++	int ret;
++
++	/* MONITOR bit 0 reports the converter running state. */
++	ret = regmap_read(rt5738->regmap, RT5738_REG_MONITOR, &val);
++	if (ret)
++		return ret;
++
++	return !!(val & RT5738_CTRL1_ENABLE);
++}
++
++static const struct regulator_ops rt5738_ops = {
++	.enable = rt5738_enable,
++	.disable = rt5738_disable,
++	.is_enabled = rt5738_is_enabled,
++};
++
++static const struct regulator_desc rt5738_desc = {
++	.name = "ext_buck_vgpu",
++	.ops = &rt5738_ops,
++	.type = REGULATOR_VOLTAGE,
++	.owner = THIS_MODULE,
++};
++
++static int rt5738_probe(struct i2c_client *client)
++{
++	struct regmap_config regmap_config = {
++		.reg_bits = 8,
++		.val_bits = 8,
++		.max_register = RT5738_REG_MONITOR,
++	};
++	struct regulator_init_data *init_data;
++	struct regulator_config config = {};
++	struct rt5738 *rt5738;
++
++	rt5738 = devm_kzalloc(&client->dev, sizeof(*rt5738), GFP_KERNEL);
++	if (!rt5738)
++		return -ENOMEM;
++
++	rt5738->regmap = devm_regmap_init_i2c(client, &regmap_config);
++	if (IS_ERR(rt5738->regmap))
++		return dev_err_probe(&client->dev, PTR_ERR(rt5738->regmap),
++				     "failed to allocate regmap\n");
++
++	init_data = of_get_regulator_init_data(&client->dev,
++					       client->dev.of_node,
++					       &rt5738_desc);
++	if (!init_data)
++		return -ENOMEM;
++
++	config.dev = &client->dev;
++	config.driver_data = rt5738;
++	config.regmap = rt5738->regmap;
++	config.of_node = client->dev.of_node;
++	config.init_data = init_data;
++
++	/* Set the drvdata before registering so the ops can use it. */
++	i2c_set_clientdata(client, rt5738);
++
++	rt5738->rdev = devm_regulator_register(&client->dev, &rt5738_desc,
++					       &config);
++	if (IS_ERR(rt5738->rdev))
++		return dev_err_probe(&client->dev, PTR_ERR(rt5738->rdev),
++				     "failed to register regulator\n");
++
++	return 0;
++}
++
++static const struct of_device_id rt5738_of_match[] = {
++	{ .compatible = "mediatek,ext_buck_vgpu" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, rt5738_of_match);
++
++static struct i2c_driver rt5738_driver = {
++	.driver = {
++		.name = "rt5738-regulator",
++		.of_match_table = rt5738_of_match,
++	},
++	.probe = rt5738_probe,
++};
++module_i2c_driver(rt5738_driver);
++
++MODULE_DESCRIPTION("Richtek RT5738 external buck regulator");
++MODULE_LICENSE("GPL");
+\ No newline at end of file
