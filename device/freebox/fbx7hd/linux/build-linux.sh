@@ -104,6 +104,10 @@ if [ -z "${DTS_DEFINES+x}" ]; then
 	   [ -f "$FBX_FW/$FBX_MSS_FW_DIR/a540_zap.mdt" ]; then
 		DTS_DEFINES="$DTS_DEFINES FBX_GPU"
 	fi
+	if [ -f "$FBX_FW/firmware/image/venus.mdt" ] ||
+	   [ -f "$FBX_FW/$FBX_MSS_FW_DIR/venus.mdt" ]; then
+		DTS_DEFINES="$DTS_DEFINES FBX_VENUS"
+	fi
 fi
 {
 	for d in $DTS_DEFINES; do
@@ -112,6 +116,7 @@ fi
 	echo "#define FBX_MSS_FW_MBA \"$FBX_MSS_FW_DIR/mba.mbn\""
 	echo "#define FBX_MSS_FW_MODEM \"$FBX_MSS_FW_DIR/$FBX_MSS_FW_MODEM_FILE\""
 	echo "#define FBX_GPU_ZAP_FW \"$FBX_MSS_FW_DIR/a540_zap.mdt\""
+	echo "#define FBX_VENUS_FW \"$FBX_MSS_FW_DIR/venus.mdt\""
 	cat "$DEV/linux/board.dts"
 } > "$KERNEL/arch/arm64/boot/dts/qcom/$DTB_NAME.dts"
 grep -q "$DTB_NAME" "$KERNEL/arch/arm64/boot/dts/qcom/Makefile" ||
@@ -179,7 +184,7 @@ if [ -d "$FBX_FW/firmware/image" ]; then
 	mkdir -p "$R/lib/firmware/$FBX_MSS_FW_DIR" \
 		 "$R/lib/firmware/ath10k/WCN3990/hw1.0" \
 		 "$R/lib/firmware/qcom"
-	for f in mba.mbn modem.mdt modem.b* wlanmdsp.mbn modemuw.jsn data.msc; do
+	for f in mba.mbn modem.mdt modem.b* wlanmdsp.mbn modemuw.jsn data.msc venus.mdt venus.b*; do
 		for p in "$FBX_FW/firmware/image"/$f; do
 			[ -e "$p" ] && cp -L "$p" "$R/lib/firmware/$FBX_MSS_FW_DIR/"
 		done

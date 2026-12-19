@@ -25,9 +25,9 @@ local changes other ports keep in `.kernel/v7.3.6` never leak in.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DTS_DEFINES` | `FBX_RPM_REGULATORS FBX_UFS FBX_PMICS FBX_I2C FBX_CPUFREQ FBX_BT` (+ `FBX_WIFI`/`FBX_GPU` when FW is in `FBX_FW`) | optional DT blocks |
+| `DTS_DEFINES` | `FBX_RPM_REGULATORS FBX_UFS FBX_PMICS FBX_I2C FBX_CPUFREQ FBX_BT` (+ `FBX_WIFI`/`FBX_GPU`/`FBX_VENUS` when FW is in `FBX_FW`) | optional DT blocks |
 | `EXTRA_CMDLINE` | empty | appended to the kernel cmdline (`msm.separate_gpu_kms=1` auto-added with `FBX_GPU`) |
-| `FBX_FW` | `~/tmp/firmware-fbx7hd` | Freebox firmware directory (`firmware/image/{mba.mbn,modem.*,wlanmdsp.mbn,bdwlan.bin}`, `a540_zap.*`, `a530_*.fw`, `a540_gpmu.fw2`, or structured `/lib/firmware` tree) |
+| `FBX_FW` | `~/tmp/firmware-fbx7hd` | Freebox firmware directory (`firmware/image/{mba.mbn,modem.*,wlanmdsp.mbn,bdwlan.bin,venus.*}`, `a540_zap.*`, `a530_*.fw`, `a540_gpmu.fw2`, or structured `/lib/firmware` tree) |
 | `FBX_MSS_FW_DIR` | `qcom/apq8098/freebox` | firmware-name directory for `mba.mbn`/`modem.mdt` |
 | `WIFI_ENV` | `~/.config/gkiw/wifi.env` | `WIFI_SSID`/`WIFI_PSK` -> wpa_supplicant.conf |
 
@@ -111,6 +111,18 @@ Working:
   `qcom/{a530_pm4.fw,a530_pfp.fw,a540_gpmu.fw2}`; `GPU_ID=540`, `CHIP_ID=0x5040001`,
   `GMEM=1024 KB`, `devfreq` `257–710 MHz`, verified real GPU PM4 `CP_MEM_WRITE`
   command submission + fence completion over SMMU.
+- Venus video codec (`cc00000.video-codec` + `cd00000.iommu` + `mmcc`): loads
+  Freebox-signed `venus.mdt`/`.b00..b04` via PAS into `venus_mem`
+  (`0x93c00000`), registers `/dev/video0` (decoder: H264/HEVC/VP8/VP9/MPEG2/4/
+  VC1/H263/XVID -> NV12/Q08C) and `/dev/video1` (encoder: NV12 ->
+  H264/HEVC/VP8/MPEG4/H263).  Includes `0004-media-venus-fix-3xx-h264-enc-and-eos.patch`
+  to guard the 4xx-only `H264_TRANSFORM_8X8` property on `HFI_VERSION_3XX` and
+  pass `alloc_len = 1` (with `0xdeadb000 & dma_mask`) on `V4L2_{DEC,ENC}_CMD_STOP`
+  so Venus 3xx's `addr + alloc_len - 1 >= addr` range check doesn't underflow.
+  Verified full 320×240 H.264 hardware encode (High profile Annex-B) ->
+  `V4L2_ENC_CMD_STOP` (`V4L2_BUF_FLAG_LAST`) -> H.264 hardware decode
+  (`SOURCE_CHANGE` -> exact luma `Y=0xa8` NV12) -> `V4L2_DEC_CMD_STOP`
+  (`V4L2_EVENT_EOS` + `V4L2_BUF_FLAG_LAST`) round-trip with zero session errors.
 - WCN3990 WiFi (`remoteproc_mss` + `ath10k_snoc`, `wlan0`):
   `boot.sh` starts the built-in self-contained `rmtfs` (RAM-shadowed EFS from
   `modemst1`/`modemst2`/`fsg`/`fsc` over `/dev/qcom_rmtfs_mem1`) and
@@ -136,8 +148,5 @@ Working:
   (`blsp1_i2c2`/`3` and `blsp2_i2c4`/`5` hang at probe, likely TZ/DSP-owned;
   `blsp1_i2c1` and `blsp2_i2c6` use reserved GPIOs; `blsp2_i2c2` conflicts with
   `blsp2_uart1`.)
-
-Not yet enabled (Freebox-signed firmware present in `~/tmp/firmware-fbx7hd`):
-- **Venus video codec** (`venus.mdt`/`.b*`).
 
 Not described yet: PCIe, display/HDMI, audio.

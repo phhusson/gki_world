@@ -1,0 +1,88 @@
+From: Phh <phh@gki-world.local>
+Subject: [PATCH] media: venus: fix HFI 3xx H.264 encode and EOS drain
+
+Two issues break Venus HFI_VERSION_3XX (MSM8998 / APQ8098) encode and
+drain/EOS handling:
+
+1. venc_set_properties() unconditionally sends
+   HFI_PROPERTY_PARAM_VENC_H264_TRANSFORM_8X8 for H.264, which is only
+   implemented in pkt_session_set_property_4xx(). On HFI_VERSION_3XX it
+   returns -EINVAL, causing H.264 REQBUFS/STREAMON to fail. Guard the
+   property with IS_V4 || IS_V6.
+
+2. V4L2_DEC_CMD_STOP and V4L2_ENC_CMD_STOP send an empty EOS buffer
+   with device_addr = 0xdeadb000 and alloc_len = 0. Venus 3xx firmware's
+   non-secure buffer range validator computes end = addr + alloc_len - 1
+   and checks end >= addr; with alloc_len = 0 this underflows to
+   addr - 1 < addr and rejects the packet with HFI_ERR_SESSION_FATAL
+   (0x1001). Meanwhile, passing device_addr = 0 bypasses the range check
+   but prevents Venus 3xx codecs from propagating HFI_BUFFERFLAG_EOS to
+   the capture FBD. Setting alloc_len = 1 on V3 (and keeping the dummy
+   address within core->res->dma_mask) satisfies the firmware validator
+   and lets both V4L2_DEC_CMD_STOP and V4L2_ENC_CMD_STOP complete with
+   V4L2_BUF_FLAG_LAST and V4L2_EVENT_EOS.
+
+Signed-off-by: Phh <phh@gki-world.local>
+---
+diff --git a/drivers/media/platform/qcom/venus/vdec.c b/drivers/media/platform/qcom/venus/vdec.c
+index 6a43ea191..06abac7b9 100644
+--- a/drivers/media/platform/qcom/venus/vdec.c
++++ b/drivers/media/platform/qcom/venus/vdec.c
+@@ -574,10 +574,13 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
+ 		 * avoids misapplying this quirk and breaking VP9 decode on SC7280.
+ 		 */
+ 
+-		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87))
++		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87)) {
+ 			fdata.device_addr = 0;
+-		else
+-			fdata.device_addr = 0xdeadb000;
++		} else {
++			fdata.device_addr = 0xdeadb000 & inst->core->res->dma_mask;
++			if (IS_V3(inst->core))
++				fdata.alloc_len = 1;
++		}
+ 
+ 		ret = hfi_session_process_buf(inst, &fdata);
+ 
+diff --git a/drivers/media/platform/qcom/venus/venc.c b/drivers/media/platform/qcom/venus/venc.c
+index 79acf7c1e..e0635bc7f 100644
+--- a/drivers/media/platform/qcom/venus/venc.c
++++ b/drivers/media/platform/qcom/venus/venc.c
+@@ -548,7 +548,9 @@ venc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_cmd *cmd)
+ 
+ 		fdata.buffer_type = HFI_BUFFER_INPUT;
+ 		fdata.flags |= HFI_BUFFERFLAG_EOS;
+-		fdata.device_addr = 0xdeadb000;
++		fdata.device_addr = 0xdeadb000 & inst->core->res->dma_mask;
++		if (IS_V3(inst->core))
++			fdata.alloc_len = 1;
+ 
+ 		ret = hfi_session_process_buf(inst, &fdata);
+ 
+@@ -723,15 +725,17 @@ static int venc_set_properties(struct venus_inst *inst)
+ 		if (ret)
+ 			return ret;
+ 
+-		ptype = HFI_PROPERTY_PARAM_VENC_H264_TRANSFORM_8X8;
+-		h264_transform.enable_type = 0;
+-		if (ctr->profile.h264 == V4L2_MPEG_VIDEO_H264_PROFILE_HIGH ||
+-		    ctr->profile.h264 == V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH)
+-			h264_transform.enable_type = ctr->h264_8x8_transform;
++		if (IS_V4(inst->core) || IS_V6(inst->core)) {
++			ptype = HFI_PROPERTY_PARAM_VENC_H264_TRANSFORM_8X8;
++			h264_transform.enable_type = 0;
++			if (ctr->profile.h264 == V4L2_MPEG_VIDEO_H264_PROFILE_HIGH ||
++			    ctr->profile.h264 == V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH)
++				h264_transform.enable_type = ctr->h264_8x8_transform;
+ 
+-		ret = hfi_session_set_property(inst, ptype, &h264_transform);
+-		if (ret)
+-			return ret;
++			ret = hfi_session_set_property(inst, ptype, &h264_transform);
++			if (ret)
++				return ret;
++		}
+ 
+ 		if (ctr->layer_bitrate) {
+ 			unsigned int i;
