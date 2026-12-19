@@ -1,9 +1,9 @@
 diff --git a/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
 new file mode 100644
-index 000000000..aa906b3ed
+index 000000000..fb73134c2
 --- /dev/null
 +++ b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,273 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A (ARM1136EJ-S / ARMv6) SoC device tree.
@@ -139,6 +139,22 @@ index 000000000..aa906b3ed
 +			reg = <0xc0100000 0x100>;
 +			interrupts = <8 IRQ_TYPE_EDGE_RISING>;
 +			clock-frequency = <19200000>;
++		};
++
++		wdt: watchdog@c0100000 {
++			compatible = "qcom,msm7200a-wdt";
++			reg = <0xc0100000 0x10>;
++			qcom,gpt-hwirq = <7>;
++			status = "disabled";
++		};
++
++		nand: nand@a0a00000 {
++			compatible = "qcom,msm7200a-nand-ro";
++			reg = <0xa0a00000 0x1000>,
++			      <0xa9700c00 0x400>;
++			reg-names = "nand", "adm";
++			qcom,adm-channel = <7>;
++			status = "disabled";
 +		};
 +
 +		sdcc1: mmc@a0400000 {

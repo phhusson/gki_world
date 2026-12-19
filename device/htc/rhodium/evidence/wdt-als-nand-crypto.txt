@@ -1,0 +1,142 @@
+# HTC Touch Pro2 (Rhodium / MSM7200A) — Hardware Watchdog, Ambient Light Sensor, Read-Only 512 MiB NAND, and Crypto/TRNG Audit & Benchmark
+# Captured live on rhodium-4117b362 running mainline Linux 6.18.65 (armv6l)
+
+================================================================================
+1. HARDWARE WATCHDOG (qcom-msm7k-wdt, 32.768 kHz CSR GPT + ARM11 FIQ/NMI)
+================================================================================
+Hardware discovery:
+- Confirmed live in U-Boot: 0xc0100020..0xc010005c are RAZ/WI (MSM7200A has no
+  APCS WDT0 block), PM7540 has no programmable PMIC watchdog, and ARM9 does not
+  expose DOG_KEEPALIVE.
+- Uses unused always-on 32.768 kHz CSR GPT (0xc0100000, VIC hwirq 7) routed
+  directly to ARM11 FIQ (NMI-level, fires even with CPSR.I IRQ masked).
+- 96-byte position-independent ARM FIQ handler sends HTC DEX 0x8e + doorbell
+  0xc0100418=1, polls warm-reboot ack 0x01ffc0a0 BIT(4), claims GPIO 25
+  (PS_HOLD), and drives PS_HOLD LOW for instant SoC hardware reset.
+
+Built-in boot + gkiw-wdt live verification (CONFIG_QCOM_MSM7K_WDT=y):
+[    3.587813] qcom-msm7k-wdt c0100000.watchdog: MSM7200A 32.768 kHz GPT FIQ watchdog registered (hwirq=7, fiq=96 B, timeout=30s)
+[    6.043110] gkiw-wdt: opened /dev/watchdog
+[    6.044583] gkiw-wdt: 120s timeout, heartbeat on /gkiw-heartbeat
+[    7.053423] gkiw-wdt: host heartbeat started
+[   16.105661] gkiw-wdt: 10 heartbeats, beating
+
+Userspace ioctl + real hardware FIQ bite test (wdt_als_test):
+  WDT identity='MSM7200A GPT FIQ Watchdog' options=0x8180
+  t=0s: timeout=15s timeleft=15s
+  t=3s: timeleft=12s
+  after ping: timeleft=15s
+  t+2s: timeleft=13s
+  Magic close 'V' sent -> watchdog cleanly disarmed!
+  BITE TEST: set timeout=3s, NOT petting, waiting for hardware FIQ reset...
+  -> Device hard-reset cleanly at t+3s (11:07:09 -> 11:07:17, 5s test + 3s bite).
+
+================================================================================
+2. AMBIENT LIGHT SENSOR (htc-microp-klt-als + MDDI client reg 0x5e03)
+================================================================================
+Reverse-engineered from WinCE backlight_seid.dll (0x10003cb8..0x10003e70) and
+disptools.dll (MDDI_RW_COMMAND 0x10008444, mddi_queue_register_write 0x10022334):
+- Photodiode power is gated by MDDI panel client register 0x5e03 (1=on, 0=off)
+  via MDDI Register Access Packet (type 0x92 / 146) on PMDH MDDI_PRI_PTR
+  (0xaa600008), implemented in qcom-mdp2.c as exported msm7k_mddi_write_reg().
+- MicroP-KLT (i2c-0 0x66) reg 0x22=0x81 enables ADC sampling, reg 0x31 returns
+  2-byte big-endian illuminance raw count.
+
+Live readings (/sys/bus/iio/devices/iio:device1/in_illuminance_raw):
+  initial boot: 6, 10 (under indoor lighting; previously 0 without MDDI 0x5e03)
+  final kernel 3 consecutive reads:
+    read 1: in_illuminance_raw=3
+    read 2: in_illuminance_raw=3
+    read 3: in_illuminance_raw=4
+  (zero MDDI timeouts, display active throughout)
+
+================================================================================
+3. INTERNAL 512 MiB NAND FLASH — STRICTLY READ-ONLY (msm7k-nand-ro)
+================================================================================
+Reverse-engineered from WinCE FLASHDRV.DLL (0x03de3efc, 0x03de5288):
+- Samsung 512 MiB x16 4-bit RS-ECC NAND at EBI2 0xa0a00000:
+  ID=0x5501bcec (maker=0xec dev=0xbc), 2048+64 B page, 128 KiB eraseblock,
+  DEV0_CFG0=0xaa5400c0, DEV0_CFG1=0x0008744a.
+- Direct ARM11 PIO to 0xa0a00010 gets FS_MPU_ERR (BIT 8); reads MUST go through
+  Apps ADM SD3 (0xa9700c00) channel 7 (CRCI_NAND_CMD=5, CRCI_NAND_DATA=4 with
+  len=4 on FLASH_STATUS, OCB on CW0 cmd, OCU on CW3 data).
+- Driver implements ZERO write/erase/OOB-write commands (MTD_CAP_ROM | MTD_NO_ERASE)
+  and dynamically probes the exact hardware MPU boundary at probe time.
+
+Live boot & verification:
+[    2.499328] Creating 2 MTD partitions on "msm7k-nand-ro":
+[    3.316220] msm7k-nand-ro a0a00000.nand: MSM7200A read-only EBI2 NAND: ID=0x5501bcec (maker=0xec dev=0xbc) 512 MiB, page=2048+64 B, blk=128 KiB, cfg0=0xaa5400c0 cfg1=0x0008744a, apps-ro starts at blk 0x120 (36 MiB)
+
+/proc/mtd:
+  dev:    size   erasesize  name
+  mtd0: 02400000 00020000 "nand-mpu-protected"
+  mtd1: 1dc00000 00020000 "nand-apps-ro"
+
+sysfs (/sys/class/mtd/mtd1):
+  type: nand, flags: 0x1000, size: 499122176, erasesize: 131072,
+  writesize: 2048, oobsize: 64, ecc_strength: 4, bad_blocks: 0,
+  corrected_bits: 0, ecc_failures: 0
+
+Live access & throughput tests:
+- /dev/mtd0 read:  "dd: /dev/mtd0: Permission denied" (rc=1, hardware MPU enforced)
+- /dev/mtd1 write: "dd: can't open '/dev/mtd1': Permission denied" (rc=1, read-only)
+- /dev/mtd1 head (0x02400000..0x02401030):
+    00000000: fe 03 00 ea ... (WinCE boot jump)
+    00000040: 45 43 45 43 ... ("ECEC" WinCE ROMHDR magic)
+    00001000: 0a 00 00 ea "0.79.0000" "Rhodiu SPL EVT" "Shipped"
+    00420000: WinCE MBR (ULDR, XIPKERNEL, IMGFS @ 0xbe0000, FAT @ 0xafa0000)
+- Live IMGFS extraction test: extracted remote_apis_clnt.dll (775,780 B) and
+  secproc.dll (143,344 B) directly from /dev/mtd1 with 0 XPR decompression errors.
+- 8 MiB sequential read (dd if=/dev/mtd1 of=/dev/null bs=131072 count=64):
+    1.64s -> 4.88 MiB/s (5.12 MB/s), 0 ECC failures, 0 corrected bits.
+
+================================================================================
+4. HARDWARE CRYPTO / TRNG AUDIT & BENCHMARK (ARM1136EJ-S @ 528 MHz)
+================================================================================
+Hardware & WinCE audit (ground truth):
+1. Direct MMIO Crypto Engine (0xa8400000):
+   - Live kernel ioremap probe proved 0xa8400010..0x03c and 0xa8400100..0x13c
+     are RAZ/WI from ARM11 (wrote 0x12345678 -> read 0x00000000; only +0x008
+     reads 0x00000001), and accesses past +0x140 trigger a hardware MPU abort.
+   - Crypto Engine is MPU-locked to ARM9 SecureMSM on MSM7200A.
+2. Standalone Apps PRNG (qcom,prng / msm_rng):
+   - Not present on 65nm MSM7200A (introduced later on MSM7x30/MSM8x60).
+3. WinCE / AMSS ONCRPC audit (extracted directly from /dev/mtd1 IMGFS):
+   - Full remote_apis_clnt.dll (775 KiB, all 390 exports) contains ZERO crypto
+     or TRNG ONCRPC clients; 0x3000003c (vers 0xbefbc33e) is GSTK (SIM Toolkit),
+     not SECCRYPT.
+   - secproc.dll (143 KiB) is Microsoft Windows Media uDRM (software), not QCE.
+   - Rhodium SPL (0.79.0000) maps 0xa8400000 in its static table and never uses it.
+   - All 39 AMSS ONCRPC services in SMEM expose no usable crypto/TRNG client API.
+
+Live ARM1136EJ-S @ 528 MHz AF_ALG + /dev/urandom + AMSS RPC Benchmarks:
+  (A) Baseline (aes-generic C, lib/crypto/arm SHA, ChaCha20+Jitterentropy CRNG):
+      cbc(aes)-128 (aes-generic):   64B= 0.21 MiB/s (287.6us)  4KiB= 3.67 MiB/s  64KiB= 4.31 MiB/s
+      cbc(aes)-256 (aes-generic):   64B= 0.21 MiB/s (295.8us)  4KiB= 3.17 MiB/s  64KiB= 3.69 MiB/s
+      ctr(aes)-128 (aes-generic):   64B= 0.22 MiB/s (277.7us)  4KiB= 3.90 MiB/s  64KiB= 4.80 MiB/s
+      sha1         (arm asm):       64B= 0.19 MiB/s (315.9us)  4KiB= 6.72 MiB/s  64KiB=13.70 MiB/s  1MiB=14.78 MiB/s
+      sha256       (arm asm):       64B= 0.18 MiB/s (341.2us)  4KiB= 5.65 MiB/s  64KiB=10.46 MiB/s  1MiB=11.15 MiB/s
+      sha512       (arm asm):       64B= 0.18 MiB/s (331.0us)  4KiB= 3.83 MiB/s  64KiB= 5.52 MiB/s  1MiB= 5.72 MiB/s
+      /dev/urandom (ChaCha20):      64B= 4.93 MiB/s ( 12.4us)  4KiB=14.79 MiB/s  64KiB=15.07 MiB/s  1MiB=15.00 MiB/s
+
+  (B) With CONFIG_CRYPTO_AES_ARM=y (aes-arm ARMv6 assembly, priority 200):
+      cbc(aes)-128 (aes-arm):       64B= 0.21 MiB/s (285.5us)  4KiB= 4.31 MiB/s (+17.4%)  64KiB= 4.88 MiB/s (+13.2%)
+      cbc(aes)-256 (aes-arm):       64B= 0.23 MiB/s (259.9us)  4KiB= 3.36 MiB/s (+ 6.0%)  64KiB= 4.03 MiB/s (+ 9.2%)
+      ctr(aes)-128 (aes-arm):       64B= 0.24 MiB/s (250.7us)  4KiB= 4.43 MiB/s (+13.6%)  64KiB= 5.40 MiB/s (+12.5%)
+      /dev/urandom (ChaCha20):      64B= 6.28 MiB/s (  9.7us)  4KiB=12.35 MiB/s            64KiB=14.29 MiB/s  1MiB=14.26 MiB/s
+
+  (C) Live AMSS SMD ONCRPC round-trip floor (200x NULL RPC 0x3000000f proc 0):
+      Run 1: 200 calls in 121,921 us = 609 us/call (err=0)
+      Run 2: 200 calls in 144,021 us = 720 us/call (err=0)
+
+Verdict on usefulness:
+- Hardware crypto/TRNG is NOT accessible to Apps on MSM7200A (0xa8400000 CE is
+  MPU-locked to ARM9; no Apps PRNG block; no WinCE/AMSS crypto or TRNG RPC).
+- Even if ARM9 exposed an ONCRPC crypto/TRNG service over SMD RPCCALL (8 KiB
+  FIFO, ~4 KiB usable payload per RPC), the 609 us minimum RPC round-trip caps
+  theoretical throughput at <= 6.4 MiB/s BEFORE any ARM9/CE work or copies, and
+  adds >50x latency vs /dev/urandom (9.7-12.4 us for 64 B) and >2x latency vs
+  in-kernel aes-arm/sha1/sha256 for small packets.
+- Enabling CONFIG_CRYPTO_AES_ARM=y delivers a real +13-17% AES speedup on
+  ARM1136EJ-S alongside Linux 6.18's ARM assembly SHA-1/SHA-256/SHA-512 and
+  ChaCha20+Jitterentropy CRNG.

@@ -1,0 +1,619 @@
+diff --git a/drivers/mtd/devices/Kconfig b/drivers/mtd/devices/Kconfig
+index e518dfeee..949dc7713 100644
+--- a/drivers/mtd/devices/Kconfig
++++ b/drivers/mtd/devices/Kconfig
+@@ -224,4 +224,13 @@ config BCH_CONST_T
+ 	default 4
+ endif
+ 
++config MTD_MSM7K_NAND_RO
++	tristate "Qualcomm MSM7200A strictly read-only EBI2 NAND driver"
++	depends on ARCH_MSM7200A
++	help
++	  Strictly read-only MTD driver for the internal EBI2 NAND flash on
++	  Qualcomm MSM7200A SoCs accessed via Apps ADM SD3 (channel 7).
++	  Provides hardware 4-bit RS-ECC page reads and automatically detects
++	  the hardware MPU boundary without exposing any write or erase paths.
++
+ endmenu
+diff --git a/drivers/mtd/devices/Makefile b/drivers/mtd/devices/Makefile
+index 9fe4ce9cf..98da5e7b8 100644
+--- a/drivers/mtd/devices/Makefile
++++ b/drivers/mtd/devices/Makefile
+@@ -19,6 +19,7 @@ obj-$(CONFIG_MTD_BCM47XXSFLASH)	+= bcm47xxsflash.o
+ obj-$(CONFIG_MTD_ST_SPI_FSM)    += st_spi_fsm.o
+ obj-$(CONFIG_MTD_POWERNV_FLASH)	+= powernv_flash.o
+ obj-$(CONFIG_MTD_INTEL_DG)	+= mtd_intel_dg.o
++obj-$(CONFIG_MTD_MSM7K_NAND_RO)	+= msm7k-nand-ro.o
+ 
+ 
+ CFLAGS_docg3.o			+= -I$(src)
+diff --git a/drivers/mtd/devices/msm7k-nand-ro.c b/drivers/mtd/devices/msm7k-nand-ro.c
+new file mode 100644
+index 000000000..96ef2f9a8
+--- /dev/null
++++ b/drivers/mtd/devices/msm7k-nand-ro.c
+@@ -0,0 +1,583 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A EBI2 NAND strictly read-only MTD driver via Apps ADM SD3.
++ *
++ * Register map, ADM SD3 (0xa9700c00) channel 7 CRCI handshake, and 4-codeword
++ * page read descriptor list verified verbatim from HTC Rhodium (MSM7200A)
++ * WinCE FLASHDRV.DLL and live hardware testing on the 512 MiB Samsung
++ * K9F4G16U0M NAND flash (ID = 0x5501bcec, 2048+64 B pages, 128 KiB blocks,
++ * x16 bus, 4-bit RS-ECC).
++ *
++ * SAFETY: Strictly READ-ONLY. No write, program, erase, or markbad commands
++ * or MTD callbacks are implemented anywhere in this driver, protecting the
++ * on-board SPL, Radio, and Windows Mobile flash partitions.
++ */
++
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/mtd/mtd.h>
++#include <linux/mtd/partitions.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++/* EBI2 NAND registers (0xa0a00000) */
++#define NAND_FLASH_CMD			0x000
++#define NAND_ADDR0			0x004
++#define NAND_ADDR1			0x008
++#define NAND_FLASH_CHIP_SELECT		0x00c
++#define NAND_EXEC_CMD			0x010
++#define NAND_FLASH_STATUS		0x014
++#define NAND_BUFFER_STATUS		0x018
++#define NAND_DEV0_CFG0			0x020
++#define NAND_DEV0_CFG1			0x024
++#define NAND_READ_ID			0x040
++#define NAND_FLASH_BUF_ACC		0x100
++
++/* Read-only NAND opcodes */
++#define OP_PAGE_READ			0x02U
++#define OP_PAGE_READ_ECC		0x03U
++#define OP_PAGE_READ_ALL		0x04U
++#define NAND_CMD_PAGE_ACC		BIT(4)
++#define NAND_CMD_LAST_PAGE		BIT(5)
++#define NAND_CMD_READ_ECC_PAGE		(OP_PAGE_READ_ECC | NAND_CMD_PAGE_ACC | NAND_CMD_LAST_PAGE)
++
++#define NAND_CS_DM_EN			BIT(2)
++
++#define FS_OP_ERR			BIT(4)
++#define FS_MPU_ERR			BIT(8)
++#define FS_CW_CNTR_SHIFT		12
++#define FS_CW_CNTR_MASK			0x0fU
++
++#define BS_UNCORRECTABLE		BIT(8)
++#define BS_NUM_ERR_MASK			0x1fU
++
++/* Apps ADM SD3 registers (0xa9700c00) */
++#define ADM_CMD_PTR(ch)			(0x000 + 4 * (ch))
++#define ADM_RSLT(ch)			(0x040 + 4 * (ch))
++#define ADM_FLUSH0(ch)			(0x080 + 4 * (ch))
++#define ADM_STATUS(ch)			(0x200 + 4 * (ch))
++
++#define ADM_STATUS_CMD_PTR_RDY		BIT(0)
++#define ADM_STATUS_RSLT_VLD		BIT(1)
++#define ADM_STATUS_CMD_CNT(s)		(((s) >> 26) & 0x7U)
++#define ADM_STATUS_RSLT_CNT(s)		(((s) >> 29) & 0x7U)
++
++#define ADM_RSLT_VLD			BIT(31)
++#define ADM_RSLT_TPD			BIT(1)
++#define ADM_RSLT_FLUSH			BIT(2)
++#define ADM_RSLT_ERR			BIT(3)
++
++/* ADM Single-Mode command flags (verified from FLASHDRV.DLL) */
++#define ADM_CMD_LC			BIT(31)
++#define ADM_CMD_OCU			BIT(21)
++#define ADM_CMD_OCB			BIT(20)
++#define ADM_CMD_DST_CRCI(c)		((u32)(c) << 7)
++#define ADM_CMD_SRC_CRCI(c)		((u32)(c) << 3)
++#define ADM_CRCI_NAND_DATA		4U
++#define ADM_CRCI_NAND_CMD		5U
++
++#define ADM_PTR_LP			BIT(31)
++#define ADM_NAND_CHAN			7U
++
++#define MAX_CWS_PER_PAGE		4U
++#define CW_UD_SIZE			512U
++#define MAX_DESCS			24U
++
++struct adm_single_desc {
++	__le32 cmd;
++	__le32 src;
++	__le32 dst;
++	__le32 len;
++} __packed;
++
++struct msm7k_nand_dma_area {
++	__le32 cmd_ptrs[MAX_DESCS];
++	struct adm_single_desc descs[MAX_DESCS];
++	__le32 params[5];		/* CMD, ADDR0, ADDR1, CS, EXEC */
++	__le32 flash_status[MAX_CWS_PER_PAGE];
++	__le32 buf_status[MAX_CWS_PER_PAGE];
++	u8 page_buf[MAX_CWS_PER_PAGE * CW_UD_SIZE];
++};
++
++struct msm7k_nand_ro {
++	struct device *dev;
++	struct mtd_info mtd;
++	void __iomem *nand;
++	void __iomem *adm;
++	phys_addr_t nand_phys;
++	u32 adm_chan;
++	u32 nand_id;
++	u32 cfg0;
++	u32 cfg1;
++	u32 cws_per_page;
++	u32 page_size;
++	u32 oob_size;
++	u32 block_size;
++	u32 pages_per_block;
++	u32 total_blocks;
++	u32 first_readable_block;
++	struct mutex lock;
++
++	struct msm7k_nand_dma_area *dma;
++	dma_addr_t dma_pa;
++	struct mtd_partition parts[2];
++};
++
++static inline struct msm7k_nand_ro *mtd_to_nand_ro(struct mtd_info *mtd)
++{
++	return container_of(mtd, struct msm7k_nand_ro, mtd);
++}
++
++static int adm_wait_and_pop(struct msm7k_nand_ro *n, u32 *rslt_out)
++{
++	int i;
++	u32 st, rslt;
++
++	for (i = 0; i < 20000; i++) {
++		st = readl(n->adm + ADM_STATUS(n->adm_chan));
++		if (st & ADM_STATUS_RSLT_VLD) {
++			rslt = readl(n->adm + ADM_RSLT(n->adm_chan));
++			if (rslt_out)
++				*rslt_out = rslt;
++			return (rslt & (ADM_RSLT_ERR | ADM_RSLT_FLUSH)) ? -EIO : 0;
++		}
++		udelay(5);
++	}
++
++	/* Flush stalled command on timeout */
++	writel(1, n->adm + ADM_FLUSH0(n->adm_chan));
++	for (i = 0; i < 1000; i++) {
++		st = readl(n->adm + ADM_STATUS(n->adm_chan));
++		if (st & ADM_STATUS_RSLT_VLD) {
++			readl(n->adm + ADM_RSLT(n->adm_chan));
++			break;
++		}
++		udelay(5);
++	}
++	return -ETIMEDOUT;
++}
++
++static void adm_drain_chan(struct msm7k_nand_ro *n)
++{
++	int i;
++	u32 st;
++
++	for (i = 0; i < 16; i++) {
++		st = readl(n->adm + ADM_STATUS(n->adm_chan));
++		if (ADM_STATUS_RSLT_CNT(st)) {
++			readl(n->adm + ADM_RSLT(n->adm_chan));
++			continue;
++		}
++		if (ADM_STATUS_CMD_CNT(st)) {
++			writel(1, n->adm + ADM_FLUSH0(n->adm_chan));
++			udelay(50);
++			continue;
++		}
++		break;
++	}
++}
++
++static int msm7k_nand_drain_cw_locked(struct msm7k_nand_ro *n)
++{
++	u32 st = readl(n->nand + NAND_FLASH_STATUS);
++	u32 rem = (st >> FS_CW_CNTR_SHIFT) & FS_CW_CNTR_MASK;
++	struct msm7k_nand_dma_area *d = n->dma;
++	dma_addr_t pa = n->dma_pa;
++	int i, ret;
++
++	if (!rem || rem > MAX_CWS_PER_PAGE)
++		return 0;
++
++	dev_info(n->dev, "draining %u stale NAND codewords\n", rem);
++	d->params[4] = cpu_to_le32(1);
++	for (i = 0; i < rem; i++) {
++		int p = 0;
++		u32 d_off = offsetof(struct msm7k_nand_dma_area, descs);
++
++		d->descs[p].cmd = cpu_to_le32(ADM_CMD_LC | ADM_CMD_OCB);
++		d->descs[p].src = cpu_to_le32(pa + offsetof(struct msm7k_nand_dma_area, params[4]));
++		d->descs[p].dst = cpu_to_le32(n->nand_phys + NAND_EXEC_CMD);
++		d->descs[p].len = cpu_to_le32(4);
++		d->cmd_ptrs[p] = cpu_to_le32((pa + d_off + p * sizeof(d->descs[0])) >> 3);
++		p++;
++
++		d->descs[p].cmd = cpu_to_le32(ADM_CMD_LC | ADM_CMD_OCU |
++					      ADM_CMD_SRC_CRCI(ADM_CRCI_NAND_DATA));
++		d->descs[p].src = cpu_to_le32(n->nand_phys + NAND_FLASH_STATUS);
++		d->descs[p].dst = cpu_to_le32(pa + offsetof(struct msm7k_nand_dma_area, flash_status[0]));
++		d->descs[p].len = cpu_to_le32(4);
++		d->cmd_ptrs[p] = cpu_to_le32(((pa + d_off + p * sizeof(d->descs[0])) >> 3) | ADM_PTR_LP);
++
++		dma_wmb();
++		writel((u32)(pa >> 3), n->adm + ADM_CMD_PTR(n->adm_chan));
++		ret = adm_wait_and_pop(n, NULL);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static bool page_cw_all_ff(const u8 *buf, size_t len)
++{
++	const u32 *p = (const u32 *)buf;
++	size_t i;
++
++	for (i = 0; i < len / 4; i++) {
++		if (p[i] != 0xffffffffU)
++			return false;
++	}
++	return true;
++}
++
++/*
++ * Read one full page (4 * 512 B = 2048 B) with hardware 4-bit RS-ECC via ADM ch 7.
++ * Returns:
++ *   0         : success (ecc_corrected / ecc_failed updated)
++ *   -EACCES   : hardware EBI2 NAND MPU denied access to this page (FS_MPU_ERR)
++ *   -EIO/-ETIMEDOUT : DMA or controller error
++ */
++static int msm7k_nand_read_page_locked(struct msm7k_nand_ro *n, u32 page,
++				       u8 *out_buf, unsigned int *corrected,
++				       unsigned int *failed)
++{
++	struct msm7k_nand_dma_area *d = n->dma;
++	dma_addr_t pa = n->dma_pa;
++	u32 d_off = offsetof(struct msm7k_nand_dma_area, descs);
++	u32 cw, p = 0;
++	u32 rslt = 0;
++	int ret;
++
++	d->params[0] = cpu_to_le32(NAND_CMD_READ_ECC_PAGE);
++	d->params[1] = cpu_to_le32(page << 16);
++	d->params[2] = cpu_to_le32(page >> 16);
++	d->params[3] = cpu_to_le32(NAND_CS_DM_EN);
++	d->params[4] = cpu_to_le32(1);
++
++	for (cw = 0; cw < n->cws_per_page; cw++) {
++		bool first = (cw == 0);
++		bool last = (cw == n->cws_per_page - 1);
++
++		/* 1. Write CMD, ADDR0, ADDR1, CHIP_SELECT (16 B) */
++		d->descs[p].cmd = cpu_to_le32(ADM_CMD_LC |
++					      (first ? ADM_CMD_OCB : 0) |
++					      ADM_CMD_DST_CRCI(ADM_CRCI_NAND_CMD));
++		d->descs[p].src = cpu_to_le32(pa + offsetof(struct msm7k_nand_dma_area, params[0]));
++		d->descs[p].dst = cpu_to_le32(n->nand_phys + NAND_FLASH_CMD);
++		d->descs[p].len = cpu_to_le32(16);
++		d->cmd_ptrs[p] = cpu_to_le32((pa + d_off + p * sizeof(d->descs[0])) >> 3);
++		p++;
++
++		/* 2. Write EXEC_CMD = 1 (4 B) */
++		d->descs[p].cmd = cpu_to_le32(ADM_CMD_LC);
++		d->descs[p].src = cpu_to_le32(pa + offsetof(struct msm7k_nand_dma_area, params[4]));
++		d->descs[p].dst = cpu_to_le32(n->nand_phys + NAND_EXEC_CMD);
++		d->descs[p].len = cpu_to_le32(4);
++		d->cmd_ptrs[p] = cpu_to_le32((pa + d_off + p * sizeof(d->descs[0])) >> 3);
++		p++;
++
++		/* 3. Wait CRCI_NAND_DATA and read NAND_FLASH_STATUS (4 B) */
++		d->descs[p].cmd = cpu_to_le32(ADM_CMD_LC |
++					      ADM_CMD_SRC_CRCI(ADM_CRCI_NAND_DATA));
++		d->descs[p].src = cpu_to_le32(n->nand_phys + NAND_FLASH_STATUS);
++		d->descs[p].dst = cpu_to_le32(pa + offsetof(struct msm7k_nand_dma_area, flash_status[cw]));
++		d->descs[p].len = cpu_to_le32(4);
++		d->cmd_ptrs[p] = cpu_to_le32((pa + d_off + p * sizeof(d->descs[0])) >> 3);
++		p++;
++
++		/* 4. Read NAND_BUFFER_STATUS (4 B) for ECC bitflip stats */
++		d->descs[p].cmd = cpu_to_le32(ADM_CMD_LC);
++		d->descs[p].src = cpu_to_le32(n->nand_phys + NAND_BUFFER_STATUS);
++		d->descs[p].dst = cpu_to_le32(pa + offsetof(struct msm7k_nand_dma_area, buf_status[cw]));
++		d->descs[p].len = cpu_to_le32(4);
++		d->cmd_ptrs[p] = cpu_to_le32((pa + d_off + p * sizeof(d->descs[0])) >> 3);
++		p++;
++
++		/* 5. Read 512 B codeword from FLASH_BUF_ACC; OCU on final CW */
++		d->descs[p].cmd = cpu_to_le32(ADM_CMD_LC | (last ? ADM_CMD_OCU : 0));
++		d->descs[p].src = cpu_to_le32(n->nand_phys + NAND_FLASH_BUF_ACC);
++		d->descs[p].dst = cpu_to_le32(pa + offsetof(struct msm7k_nand_dma_area, page_buf) +
++					      cw * CW_UD_SIZE);
++		d->descs[p].len = cpu_to_le32(CW_UD_SIZE);
++		d->cmd_ptrs[p] = cpu_to_le32(((pa + d_off + p * sizeof(d->descs[0])) >> 3) |
++					     (last ? ADM_PTR_LP : 0));
++		p++;
++	}
++
++	dma_wmb();
++	writel((u32)(pa >> 3), n->adm + ADM_CMD_PTR(n->adm_chan));
++
++	ret = adm_wait_and_pop(n, &rslt);
++	dma_rmb();
++	if (ret) {
++		dev_err_ratelimited(n->dev,
++				    "ADM read page 0x%x failed: ret=%d rslt=0x%08x\n",
++				    page, ret, rslt);
++		return ret;
++	}
++
++	for (cw = 0; cw < n->cws_per_page; cw++) {
++		u32 fs = le32_to_cpu(d->flash_status[cw]);
++		u32 bs = le32_to_cpu(d->buf_status[cw]);
++		const u8 *cw_data = d->page_buf + cw * CW_UD_SIZE;
++
++		if (fs & FS_MPU_ERR)
++			return -EACCES;
++
++		if ((fs & FS_OP_ERR) && (bs & BS_UNCORRECTABLE)) {
++			if (!page_cw_all_ff(cw_data, CW_UD_SIZE)) {
++				if (failed)
++					(*failed)++;
++			}
++		} else if (bs & BS_NUM_ERR_MASK) {
++			if (corrected)
++				*corrected += bs & BS_NUM_ERR_MASK;
++		}
++	}
++
++	if (out_buf)
++		memcpy(out_buf, d->page_buf, n->page_size);
++	return 0;
++}
++
++static int msm7k_nand_ro_read(struct mtd_info *mtd, loff_t from, size_t len,
++			      size_t *retlen, u_char *buf)
++{
++	struct msm7k_nand_ro *n = mtd_to_nand_ro(mtd);
++	size_t done = 0;
++	unsigned int total_corr = 0, total_fail = 0;
++	int ret = 0;
++
++	*retlen = 0;
++	if (!len)
++		return 0;
++
++	mutex_lock(&n->lock);
++	while (done < len) {
++		u32 page = (u32)(from >> ilog2(n->page_size));
++		u32 col = (u32)(from & (n->page_size - 1));
++		size_t chunk = min_t(size_t, len - done, n->page_size - col);
++		unsigned int corr = 0, fail = 0;
++
++		ret = msm7k_nand_read_page_locked(n, page, NULL, &corr, &fail);
++		if (ret)
++			break;
++
++		memcpy(buf + done, n->dma->page_buf + col, chunk);
++		total_corr += corr;
++		total_fail += fail;
++		from += chunk;
++		done += chunk;
++	}
++	mtd->ecc_stats.corrected += total_corr;
++	mtd->ecc_stats.failed += total_fail;
++	mutex_unlock(&n->lock);
++
++	*retlen = done;
++	if (ret)
++		return ret;
++	if (total_fail)
++		return -EBADMSG;
++	if (total_corr)
++		return -EUCLEAN;
++	return 0;
++}
++
++static int msm7k_nand_ro_block_isbad(struct mtd_info *mtd, loff_t ofs)
++{
++	struct msm7k_nand_ro *n = mtd_to_nand_ro(mtd);
++	u32 page = (u32)(ofs >> ilog2(n->page_size));
++	unsigned int corr = 0, fail = 0;
++	int ret;
++
++	mutex_lock(&n->lock);
++	ret = msm7k_nand_read_page_locked(n, page, NULL, &corr, &fail);
++	mutex_unlock(&n->lock);
++
++	/* MPU-protected blocks are not bad; return 0 so callers know status cleanly */
++	if (ret == -EACCES)
++		return 0;
++	if (ret)
++		return ret;
++	return fail ? 1 : 0;
++}
++
++static u32 msm7k_nand_find_first_readable_block(struct msm7k_nand_ro *n)
++{
++	u32 lo = 0, hi = n->total_blocks;
++
++	while (lo < hi) {
++		u32 mid = lo + ((hi - lo) >> 1);
++		int ret = msm7k_nand_read_page_locked(n, mid * n->pages_per_block,
++						      NULL, NULL, NULL);
++		if (ret == -EACCES)
++			lo = mid + 1;
++		else
++			hi = mid;
++	}
++	return lo;
++}
++
++static int msm7k_nand_ro_probe(struct platform_device *pdev)
++{
++	struct msm7k_nand_ro *n;
++	struct resource *res;
++	u8 maker, devid, id3;
++	u32 total_mb;
++	int ret;
++
++	n = devm_kzalloc(&pdev->dev, sizeof(*n), GFP_KERNEL);
++	if (!n)
++		return -ENOMEM;
++
++	n->dev = &pdev->dev;
++	mutex_init(&n->lock);
++	n->adm_chan = ADM_NAND_CHAN;
++	of_property_read_u32(pdev->dev.of_node, "qcom,adm-channel", &n->adm_chan);
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "nand");
++	if (!res)
++		return -EINVAL;
++	n->nand_phys = res->start;
++	n->nand = devm_ioremap_resource(&pdev->dev, res);
++	if (IS_ERR(n->nand))
++		return PTR_ERR(n->nand);
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "adm");
++	if (!res)
++		return -EINVAL;
++	n->adm = devm_ioremap(&pdev->dev, res->start, resource_size(res));
++	if (!n->adm)
++		return -ENOMEM;
++
++	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	n->dma = dmam_alloc_coherent(&pdev->dev, sizeof(*n->dma),
++				     &n->dma_pa, GFP_KERNEL);
++	if (!n->dma)
++		return -ENOMEM;
++
++	n->nand_id = readl(n->nand + NAND_READ_ID);
++	n->cfg0 = readl(n->nand + NAND_DEV0_CFG0);
++	n->cfg1 = readl(n->nand + NAND_DEV0_CFG1);
++
++	maker = n->nand_id & 0xff;
++	devid = (n->nand_id >> 8) & 0xff;
++	id3 = (n->nand_id >> 24) & 0xff;
++
++	n->cws_per_page = ((n->cfg0 >> 6) & 0x7U) + 1U;
++	if (n->cws_per_page == 0 || n->cws_per_page > MAX_CWS_PER_PAGE)
++		n->cws_per_page = MAX_CWS_PER_PAGE;
++	n->page_size = n->cws_per_page * CW_UD_SIZE;
++	n->oob_size = (id3 & BIT(2)) ? 64U : 32U;
++	n->block_size = 64U * 1024U << ((id3 >> 4) & 0x3U);
++	n->pages_per_block = n->block_size / n->page_size;
++
++	/* Decode Samsung / standard 4-byte NAND ID capacity */
++	switch (devid) {
++	case 0xa1:
++	case 0xb1:
++	case 0xf1:
++		total_mb = 128;
++		break;
++	case 0xaa:
++	case 0xba:
++	case 0xda:
++		total_mb = 256;
++		break;
++	case 0xac:
++	case 0xbc:
++	case 0xdc:
++		total_mb = 512;
++		break;
++	default:
++		total_mb = 512;
++		break;
++	}
++	n->total_blocks = (total_mb * 1024U * 1024U) / n->block_size;
++
++	adm_drain_chan(n);
++	ret = msm7k_nand_drain_cw_locked(n);
++	if (ret)
++		dev_warn(&pdev->dev, "drain stale CW returned %d\n", ret);
++
++	n->first_readable_block = msm7k_nand_find_first_readable_block(n);
++
++	n->mtd.name = "msm7k-nand-ro";
++	n->mtd.dev.parent = &pdev->dev;
++	n->mtd.owner = THIS_MODULE;
++	n->mtd.type = MTD_NANDFLASH;
++	/* Strictly read-only: NO MTD_WRITEABLE, NO write/erase ops */
++	n->mtd.flags = MTD_CAP_ROM | MTD_NO_ERASE;
++	n->mtd.size = (uint64_t)n->total_blocks * n->block_size;
++	n->mtd.erasesize = n->block_size;
++	n->mtd.writesize = n->page_size;
++	n->mtd.writebufsize = n->page_size;
++	n->mtd.oobsize = n->oob_size;
++	n->mtd.ecc_strength = 4;
++	n->mtd.bitflip_threshold = 3;
++	n->mtd._read = msm7k_nand_ro_read;
++	n->mtd._block_isbad = msm7k_nand_ro_block_isbad;
++
++	platform_set_drvdata(pdev, n);
++
++	if (n->first_readable_block > 0 && n->first_readable_block < n->total_blocks) {
++		uint64_t split = (uint64_t)n->first_readable_block * n->block_size;
++
++		n->parts[0].name = "nand-mpu-protected";
++		n->parts[0].offset = 0;
++		n->parts[0].size = split;
++		n->parts[0].mask_flags = MTD_WRITEABLE;
++
++		n->parts[1].name = "nand-apps-ro";
++		n->parts[1].offset = split;
++		n->parts[1].size = n->mtd.size - split;
++		n->parts[1].mask_flags = MTD_WRITEABLE;
++
++		ret = mtd_device_register(&n->mtd, n->parts, 2);
++	} else {
++		ret = mtd_device_register(&n->mtd, NULL, 0);
++	}
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "failed to register read-only NAND MTD\n");
++
++	dev_info(&pdev->dev,
++		 "MSM7200A read-only EBI2 NAND: ID=0x%08x (maker=0x%02x dev=0x%02x) %u MiB, page=%u+%u B, blk=%u KiB, cfg0=0x%08x cfg1=0x%08x, apps-ro starts at blk 0x%x (%u MiB)\n",
++		 n->nand_id, maker, devid, total_mb, n->page_size, n->oob_size,
++		 n->block_size / 1024, n->cfg0, n->cfg1,
++		 n->first_readable_block,
++		 (n->first_readable_block * n->block_size) / (1024 * 1024));
++	return 0;
++}
++
++static void msm7k_nand_ro_remove(struct platform_device *pdev)
++{
++	struct msm7k_nand_ro *n = platform_get_drvdata(pdev);
++
++	mtd_device_unregister(&n->mtd);
++}
++
++static const struct of_device_id msm7k_nand_ro_of_match[] = {
++	{ .compatible = "qcom,msm7200a-nand-ro" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, msm7k_nand_ro_of_match);
++
++static struct platform_driver msm7k_nand_ro_driver = {
++	.probe = msm7k_nand_ro_probe,
++	.remove = msm7k_nand_ro_remove,
++	.driver = {
++		.name = "msm7k-nand-ro",
++		.of_match_table = msm7k_nand_ro_of_match,
++	},
++};
++module_platform_driver(msm7k_nand_ro_driver);
++
++MODULE_DESCRIPTION("Qualcomm MSM7200A strictly read-only EBI2 NAND MTD driver");
++MODULE_LICENSE("GPL");

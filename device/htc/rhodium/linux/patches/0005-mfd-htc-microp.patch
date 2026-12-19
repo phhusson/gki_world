@@ -53,10 +53,10 @@ index 865e9f12f..f55f310b4 100644
 +obj-$(CONFIG_MFD_HTC_MICROP)	+= htc-microp.o
 diff --git a/drivers/mfd/htc-microp.c b/drivers/mfd/htc-microp.c
 new file mode 100644
-index 000000000..6d9d7c835
+index 000000000..f9360a3d8
 --- /dev/null
 +++ b/drivers/mfd/htc-microp.c
-@@ -0,0 +1,1030 @@
+@@ -0,0 +1,1049 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * HTC MicroP I2C microcontroller driver (KLT @ 0x66 and KSC @ 0x67).
@@ -101,6 +101,7 @@ index 000000000..6d9d7c835
 +#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/of.h>
++#include <linux/soc/qcom/msm7k-mddi.h>
 +#include <linux/sysfs.h>
 +#include <linux/workqueue.h>
 +
@@ -344,22 +345,40 @@ index 000000000..6d9d7c835
 +{
 +	struct htc_microp *mp = iio_priv(indio_dev);
 +	u8 buf[2] = {};
-+	int ret;
++	int mddi_ret, ret;
 +
 +	if (mask != IIO_CHAN_INFO_RAW || chan->type != IIO_LIGHT)
 +		return -EINVAL;
 +
 +	mutex_lock(&mp->lock);
++
++	/*
++	 * Per WinCE backlight_seid.dll (0x10003d78..0x10003e60):
++	 *   1. Power the panel-mounted ALS via MDDI client register 0x5e03 = 1
++	 *   2. Enable MicroP-KLT ALS sampling (reg 0x22 = 0x81)
++	 *   3. Wait for ADC integration, then read 16-bit big-endian reg 0x31
++	 *   4. Restore reg 0x22 and power down MDDI 0x5e03 = 0
++	 */
++	mddi_ret = msm7k_mddi_write_reg(0x5e03, 1);
++
 +	ret = microp_write_reg(mp->client, KLT_REG_BL_ALS_CTRL, KLT_ALS_ENABLE);
 +	if (ret)
-+		goto out_unlock;
++		goto out_disable_mddi;
 +
-+	msleep(60);
-+
++	msleep(250);
 +	ret = microp_read_reg(mp->client, KLT_REG_ALS_VALUE, buf, sizeof(buf));
++	if (!ret && !buf[0] && !buf[1]) {
++		/* Allow extra integration time matching WinCE Sleep(1000) */
++		msleep(750);
++		ret = microp_read_reg(mp->client, KLT_REG_ALS_VALUE, buf,
++				      sizeof(buf));
++	}
++
 +	microp_write_reg(mp->client, KLT_REG_BL_ALS_CTRL,
 +			 mp->bl_brightness ? KLT_ALS_DISABLE : KLT_BL_OFF);
-+out_unlock:
++out_disable_mddi:
++	if (!mddi_ret)
++		msm7k_mddi_write_reg(0x5e03, 0);
 +	mutex_unlock(&mp->lock);
 +
 +	if (ret)

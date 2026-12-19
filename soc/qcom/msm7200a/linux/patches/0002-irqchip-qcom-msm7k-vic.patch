@@ -26,10 +26,10 @@ index 3de083f54..10139cd37 100644
 +obj-$(CONFIG_QCOM_MSM7K_VIC)		+= irq-qcom-msm7k-vic.o
 diff --git a/drivers/irqchip/irq-qcom-msm7k-vic.c b/drivers/irqchip/irq-qcom-msm7k-vic.c
 new file mode 100644
-index 000000000..c90b40206
+index 000000000..ba11476b6
 --- /dev/null
 +++ b/drivers/irqchip/irq-qcom-msm7k-vic.c
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,313 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A / MSM7x00 Vectored Interrupt Controller (VIC) driver.
@@ -51,6 +51,7 @@ index 000000000..c90b40206
 +#include <linux/irq.h>
 +#include <linux/irqchip.h>
 +#include <linux/irqdomain.h>
++#include <linux/irqchip/irq-qcom-msm7k-vic.h>
 +#include <linux/of.h>
 +#include <linux/of_address.h>
 +#include <linux/spinlock.h>
@@ -179,6 +180,57 @@ index 000000000..c90b40206
 +	.irq_set_wake	= msm7k_vic_set_wake,
 +};
 +
++void msm7k_vic_fiq_enable(unsigned int hwirq, bool edge)
++{
++	u32 off = vic_bank_off(hwirq);
++	u32 bit = vic_bit(hwirq);
++	unsigned long flags;
++	u32 val;
++
++	if (!vic_base || hwirq >= VIC_NR_IRQS)
++		return;
++
++	raw_spin_lock_irqsave(&vic_lock, flags);
++	writel_relaxed(bit, vic_base + VIC_INT_ENCLEAR0 + off);
++	val = readl_relaxed(vic_base + VIC_INT_TYPE0 + off);
++	if (edge)
++		val |= bit;
++	else
++		val &= ~bit;
++	writel_relaxed(val, vic_base + VIC_INT_TYPE0 + off);
++	writel_relaxed(bit, vic_base + VIC_INT_CLEAR0 + off);
++
++	val = readl_relaxed(vic_base + VIC_INT_SELECT0 + off) | bit;
++	writel_relaxed(val, vic_base + VIC_INT_SELECT0 + off);
++
++	val = readl_relaxed(vic_base + VIC_INT_EN0 + off) | bit;
++	writel_relaxed(val, vic_base + VIC_INT_EN0 + off);
++
++	/* Enable both master IRQ (BIT 0) and master FIQ (BIT 1). */
++	writel_relaxed(BIT(0) | BIT(1), vic_base + VIC_INT_MASTEREN);
++	raw_spin_unlock_irqrestore(&vic_lock, flags);
++}
++EXPORT_SYMBOL_GPL(msm7k_vic_fiq_enable);
++
++void msm7k_vic_fiq_disable(unsigned int hwirq)
++{
++	u32 off = vic_bank_off(hwirq);
++	u32 bit = vic_bit(hwirq);
++	unsigned long flags;
++	u32 val;
++
++	if (!vic_base || hwirq >= VIC_NR_IRQS)
++		return;
++
++	raw_spin_lock_irqsave(&vic_lock, flags);
++	writel_relaxed(bit, vic_base + VIC_INT_ENCLEAR0 + off);
++	val = readl_relaxed(vic_base + VIC_INT_SELECT0 + off) & ~bit;
++	writel_relaxed(val, vic_base + VIC_INT_SELECT0 + off);
++	writel_relaxed(bit, vic_base + VIC_INT_CLEAR0 + off);
++	raw_spin_unlock_irqrestore(&vic_lock, flags);
++}
++EXPORT_SYMBOL_GPL(msm7k_vic_fiq_disable);
++
 +#ifdef CONFIG_PM_SLEEP
 +static int msm7k_vic_suspend(void *data)
 +{
@@ -291,3 +343,19 @@ index 000000000..c90b40206
 +	return 0;
 +}
 +IRQCHIP_DECLARE(qcom_msm7200a_vic, "qcom,msm7200a-vic", msm7k_vic_of_init);
+diff --git a/include/linux/irqchip/irq-qcom-msm7k-vic.h b/include/linux/irqchip/irq-qcom-msm7k-vic.h
+new file mode 100644
+index 000000000..ef84870f0
+--- /dev/null
++++ b/include/linux/irqchip/irq-qcom-msm7k-vic.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __LINUX_IRQCHIP_QCOM_MSM7K_VIC_H
++#define __LINUX_IRQCHIP_QCOM_MSM7K_VIC_H
++
++#include <linux/types.h>
++
++void msm7k_vic_fiq_enable(unsigned int hwirq, bool edge);
++void msm7k_vic_fiq_disable(unsigned int hwirq);
++
++#endif /* __LINUX_IRQCHIP_QCOM_MSM7K_VIC_H */

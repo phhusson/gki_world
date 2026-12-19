@@ -1,0 +1,383 @@
+diff --git a/drivers/watchdog/Kconfig b/drivers/watchdog/Kconfig
+index 05008d937..e3796cbf7 100644
+--- a/drivers/watchdog/Kconfig
++++ b/drivers/watchdog/Kconfig
+@@ -2354,4 +2354,14 @@ config KEEMBAY_WATCHDOG
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called keembay_wdt.
+ 
++config QCOM_MSM7K_WDT
++	tristate "Qualcomm MSM7200A GPT FIQ hardware watchdog"
++	depends on ARCH_MSM7200A && FIQ
++	select WATCHDOG_CORE
++	help
++	  Hardware timer + ARM11 FIQ (NMI) watchdog for Qualcomm MSM7200A
++	  SoCs using the 32.768 kHz CSR General Purpose Timer (GPT) routed
++	  to VIC FIQ to trigger an immediate DEX + PS_HOLD hardware reset
++	  even during IRQ-disabled kernel deadlocks.
++
+ endif # WATCHDOG
+diff --git a/drivers/watchdog/Makefile b/drivers/watchdog/Makefile
+index b680e4d3c..4dd6714f7 100644
+--- a/drivers/watchdog/Makefile
++++ b/drivers/watchdog/Makefile
+@@ -243,3 +243,4 @@ obj-$(CONFIG_MENZ069_WATCHDOG) += menz69_wdt.o
+ obj-$(CONFIG_RAVE_SP_WATCHDOG) += rave-sp-wdt.o
+ obj-$(CONFIG_STPMIC1_WATCHDOG) += stpmic1_wdt.o
+ obj-$(CONFIG_SL28CPLD_WATCHDOG) += sl28cpld_wdt.o
++obj-$(CONFIG_QCOM_MSM7K_WDT) += qcom-msm7k-wdt.o
+diff --git a/drivers/watchdog/qcom-msm7k-wdt.c b/drivers/watchdog/qcom-msm7k-wdt.c
+new file mode 100644
+index 000000000..992e983ee
+--- /dev/null
++++ b/drivers/watchdog/qcom-msm7k-wdt.c
+@@ -0,0 +1,349 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A Hardware Timer + ARM11 FIQ (NMI) Watchdog driver.
++ *
++ * MSM7200A has no dedicated APCS WDT0 block (0xc0100020..0xc01000ff are
++ * RAZ/WI) and PM7540 has no programmable PMIC watchdog. Instead, this driver
++ * uses the unused always-on 32.768 kHz CSR General Purpose Timer (GPT at
++ * 0xc0100000, VIC hwirq 7 = INT_GP_TIMER_EXP) routed directly to ARM11 FIQ
++ * via VIC_INT_SELECT0[7].
++ *
++ * Because Linux only masks CPSR.I (IRQ) during spinlock / irqsave critical
++ * sections while keeping CPSR.F (FIQ) unmasked, an un-petted GPT match fires
++ * an NMI-level FIQ even during hard IRQ-off kernel deadlocks. The 27-insn
++ * position-independent FIQ handler uses only banked FIQ registers (r8..sp)
++ * with zero stack or kernel calls to notify ARM9 (HTC DEX 0x8e) and drive
++ * PS_HOLD (GPIO 25) low for an immediate full SoC hardware reset.
++ */
++
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/irqchip/irq-qcom-msm7k-vic.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++#include <linux/pm.h>
++#include <linux/spinlock.h>
++#include <linux/watchdog.h>
++#include <asm/fiq.h>
++#include <asm/irqflags.h>
++#include <asm/ptrace.h>
++
++#define GPT_MATCH_VAL		0x00
++#define GPT_COUNT_VAL		0x04
++#define GPT_ENABLE		0x08
++#define GPT_CLEAR		0x0c
++
++#define GPT_ENABLE_EN		BIT(0)
++#define GPT_HZ			32768U
++
++#define WDT_DEFAULT_TIMEOUT	30U
++#define WDT_MIN_TIMEOUT		1U
++#define WDT_MAX_TIMEOUT		120U
++#define VIC_HWIRQ_GPT		7U
++
++#define SMEM_DEX_PHYS		0x01ffc000UL
++#define A2M_PHYS		0xc0100400UL
++#define TLMM_SH_PHYS		0xa9100000UL
++#define TLMM_GPIO1_PHYS		0xa9300000UL
++
++struct msm7k_wdt {
++	struct watchdog_device wdd;
++	void __iomem *gpt;
++	void __iomem *smem_dex;
++	void __iomem *a2m;
++	void __iomem *tlmm_sh;
++	void __iomem *tlmm_gpio1;
++	u32 hwirq;
++	u32 match;
++	bool running;
++	spinlock_t lock;
++};
++
++static struct fiq_handler msm7k_wdt_fiq_fh = {
++	.name = "msm7k-gpt-wdt",
++};
++
++/*
++ * Position-independent ARM FIQ handler copied to 0xffff001c.
++ * Banked FIQ registers preloaded via set_fiq_regs():
++ *   r8  = VA of 0x01ffc000 (SMEM DEX: +0x100 cmd, +0xa0 reboot status)
++ *   r9  = VA of 0xc0100400 (A2M doorbell: +0x18 A11S_M2A_4)
++ *   r10 = VA of 0xa9100000 (TLMM_SH: +0x504 owner, +0x410 cfg_addr, +0x414 cfg_data)
++ *   r11 = VA of 0xa9300000 (TLMM_GPIO1: +0xc00 out, +0xc08 oe)
++ *   r12, sp (r13_fiq) = scratch
++ */
++extern unsigned char msm7k_wdt_fiq_start[], msm7k_wdt_fiq_end[];
++
++asm(
++"	.section .text\n"
++"	.arm\n"
++"	.align 2\n"
++"	.global msm7k_wdt_fiq_start\n"
++"	.global msm7k_wdt_fiq_end\n"
++"msm7k_wdt_fiq_start:\n"
++/* 1. Notify ARM9 via HTC DEX 0x8e + doorbell */
++"	mov	r12, #0x8e\n"
++"	str	r12, [r8, #0x100]\n"
++"	mov	r12, #1\n"
++"	str	r12, [r9, #0x18]\n"
++/* 2. Briefly poll SMEM 0x01ffc0a0 BIT(4) for ARM9 warm-reboot ack */
++"	mov	sp, #0x40000\n"
++"1:	ldr	r12, [r8, #0xa0]\n"
++"	tst	r12, #0x10\n"
++"	bne	2f\n"
++"	subs	sp, sp, #1\n"
++"	bne	1b\n"
++/* 3. Claim GPIO 25 (PS_HOLD, BIT(9) in bank 1) and mux func 0 */
++"2:	ldr	r12, [r10, #0x504]\n"
++"	orr	r12, r12, #0x200\n"
++"	str	r12, [r10, #0x504]\n"
++"	mov	r12, #25\n"
++"	str	r12, [r10, #0x410]\n"
++"	mov	r12, #0\n"
++"	str	r12, [r10, #0x414]\n"
++/* 4. Drive PS_HOLD (GPIO 25) output LOW -> immediate SoC hardware reset */
++"	ldr	r12, [r11, #0xc00]\n"
++"	bic	r12, r12, #0x200\n"
++"	str	r12, [r11, #0xc00]\n"
++"	ldr	r12, [r11, #0xc08]\n"
++"	orr	r12, r12, #0x200\n"
++"	str	r12, [r11, #0xc08]\n"
++"3:	b	3b\n"
++"msm7k_wdt_fiq_end:\n"
++);
++
++static void msm7k_wdt_arm_locked(struct msm7k_wdt *wdt, u32 timeout_s)
++{
++	u32 now, match;
++
++	msm7k_vic_fiq_disable(wdt->hwirq);
++
++	/*
++	 * GPT runs in the 32.768 kHz sleep clock domain (~30.5 us/tick).
++	 * Keep GPT free-running (CLR_ON_MATCH=0), compute match relative to
++	 * live GPT_COUNT_VAL, and wait >6 sleep-clock cycles (200 us) for
++	 * GPT_MATCH_VAL to synchronize into the 32 kHz domain before clearing
++	 * any stale VIC latch and unmasking FIQ 7.
++	 */
++	writel_relaxed(GPT_ENABLE_EN, wdt->gpt + GPT_ENABLE);
++	udelay(100);
++	now = readl_relaxed(wdt->gpt + GPT_COUNT_VAL);
++	match = now + timeout_s * GPT_HZ;
++	wdt->match = match;
++	writel_relaxed(match, wdt->gpt + GPT_MATCH_VAL);
++	wmb();
++	udelay(200);
++
++	msm7k_vic_fiq_enable(wdt->hwirq, true);
++	local_fiq_enable();
++	wdt->running = true;
++}
++
++static int msm7k_wdt_start(struct watchdog_device *wdd)
++{
++	struct msm7k_wdt *wdt = watchdog_get_drvdata(wdd);
++	unsigned long flags;
++
++	spin_lock_irqsave(&wdt->lock, flags);
++	msm7k_wdt_arm_locked(wdt, wdd->timeout);
++	spin_unlock_irqrestore(&wdt->lock, flags);
++	return 0;
++}
++
++static int msm7k_wdt_stop(struct watchdog_device *wdd)
++{
++	struct msm7k_wdt *wdt = watchdog_get_drvdata(wdd);
++	unsigned long flags;
++
++	spin_lock_irqsave(&wdt->lock, flags);
++	msm7k_vic_fiq_disable(wdt->hwirq);
++	wdt->running = false;
++	spin_unlock_irqrestore(&wdt->lock, flags);
++	return 0;
++}
++
++static int msm7k_wdt_ping(struct watchdog_device *wdd)
++{
++	struct msm7k_wdt *wdt = watchdog_get_drvdata(wdd);
++	unsigned long flags;
++	u32 now, match;
++
++	spin_lock_irqsave(&wdt->lock, flags);
++	now = readl_relaxed(wdt->gpt + GPT_COUNT_VAL);
++	match = now + wdd->timeout * GPT_HZ;
++	wdt->match = match;
++	writel_relaxed(match, wdt->gpt + GPT_MATCH_VAL);
++	wmb();
++	spin_unlock_irqrestore(&wdt->lock, flags);
++	return 0;
++}
++
++static int msm7k_wdt_set_timeout(struct watchdog_device *wdd,
++				 unsigned int timeout)
++{
++	wdd->timeout = timeout;
++	if (watchdog_active(wdd))
++		return msm7k_wdt_ping(wdd);
++	return 0;
++}
++
++static unsigned int msm7k_wdt_get_timeleft(struct watchdog_device *wdd)
++{
++	struct msm7k_wdt *wdt = watchdog_get_drvdata(wdd);
++	unsigned long flags;
++	s32 rem;
++
++	spin_lock_irqsave(&wdt->lock, flags);
++	if (!wdt->running) {
++		spin_unlock_irqrestore(&wdt->lock, flags);
++		return wdd->timeout;
++	}
++	rem = (s32)(wdt->match - readl_relaxed(wdt->gpt + GPT_COUNT_VAL));
++	spin_unlock_irqrestore(&wdt->lock, flags);
++
++	if (rem <= 0)
++		return 0;
++	return DIV_ROUND_UP((u32)rem, GPT_HZ);
++}
++
++static const struct watchdog_info msm7k_wdt_info = {
++	.options = WDIOF_SETTIMEOUT | WDIOF_KEEPALIVEPING | WDIOF_MAGICCLOSE,
++	.identity = "MSM7200A GPT FIQ Watchdog",
++};
++
++static const struct watchdog_ops msm7k_wdt_ops = {
++	.owner = THIS_MODULE,
++	.start = msm7k_wdt_start,
++	.stop = msm7k_wdt_stop,
++	.ping = msm7k_wdt_ping,
++	.set_timeout = msm7k_wdt_set_timeout,
++	.get_timeleft = msm7k_wdt_get_timeleft,
++};
++
++static int msm7k_wdt_probe(struct platform_device *pdev)
++{
++	struct msm7k_wdt *wdt;
++	struct resource *res;
++	struct pt_regs fiq_regs = {};
++	size_t fiq_len = msm7k_wdt_fiq_end - msm7k_wdt_fiq_start;
++	int ret;
++
++	wdt = devm_kzalloc(&pdev->dev, sizeof(*wdt), GFP_KERNEL);
++	if (!wdt)
++		return -ENOMEM;
++
++	spin_lock_init(&wdt->lock);
++	wdt->hwirq = VIC_HWIRQ_GPT;
++	of_property_read_u32(pdev->dev.of_node, "qcom,gpt-hwirq", &wdt->hwirq);
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -EINVAL;
++	/* Shared CSR page with timer@c0100000: map GPT +0x00..+0x0f directly */
++	wdt->gpt = devm_ioremap(&pdev->dev, res->start, resource_size(res));
++	if (!wdt->gpt)
++		return -ENOMEM;
++
++	wdt->smem_dex = devm_ioremap(&pdev->dev, SMEM_DEX_PHYS, 0x1000);
++	wdt->a2m = devm_ioremap(&pdev->dev, A2M_PHYS, 0x100);
++	wdt->tlmm_sh = devm_ioremap(&pdev->dev, TLMM_SH_PHYS, 0x1000);
++	wdt->tlmm_gpio1 = devm_ioremap(&pdev->dev, TLMM_GPIO1_PHYS, 0x1000);
++	if (!wdt->smem_dex || !wdt->a2m || !wdt->tlmm_sh || !wdt->tlmm_gpio1)
++		return -ENOMEM;
++
++	msm7k_vic_fiq_disable(wdt->hwirq);
++
++	ret = claim_fiq(&msm7k_wdt_fiq_fh);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret, "failed to claim FIQ\n");
++
++	fiq_regs.ARM_r8 = (unsigned long)wdt->smem_dex;
++	fiq_regs.ARM_r9 = (unsigned long)wdt->a2m;
++	fiq_regs.ARM_r10 = (unsigned long)wdt->tlmm_sh;
++	fiq_regs.ARM_fp = (unsigned long)wdt->tlmm_gpio1;
++	set_fiq_regs(&fiq_regs);
++	set_fiq_handler(msm7k_wdt_fiq_start, fiq_len);
++
++	wdt->wdd.info = &msm7k_wdt_info;
++	wdt->wdd.ops = &msm7k_wdt_ops;
++	wdt->wdd.min_timeout = WDT_MIN_TIMEOUT;
++	wdt->wdd.max_timeout = WDT_MAX_TIMEOUT;
++	wdt->wdd.timeout = WDT_DEFAULT_TIMEOUT;
++	wdt->wdd.parent = &pdev->dev;
++	watchdog_set_drvdata(&wdt->wdd, wdt);
++	watchdog_init_timeout(&wdt->wdd, 0, &pdev->dev);
++	watchdog_stop_on_unregister(&wdt->wdd);
++
++	platform_set_drvdata(pdev, wdt);
++
++	ret = devm_watchdog_register_device(&pdev->dev, &wdt->wdd);
++	if (ret) {
++		release_fiq(&msm7k_wdt_fiq_fh);
++		return dev_err_probe(&pdev->dev, ret,
++				     "failed to register watchdog\n");
++	}
++
++	dev_info(&pdev->dev,
++		 "MSM7200A 32.768 kHz GPT FIQ watchdog registered (hwirq=%u, fiq=%zu B, timeout=%us)\n",
++		 wdt->hwirq, fiq_len, wdt->wdd.timeout);
++	return 0;
++}
++
++static void msm7k_wdt_remove(struct platform_device *pdev)
++{
++	struct msm7k_wdt *wdt = platform_get_drvdata(pdev);
++
++	msm7k_vic_fiq_disable(wdt->hwirq);
++	release_fiq(&msm7k_wdt_fiq_fh);
++}
++
++#ifdef CONFIG_PM_SLEEP
++static int msm7k_wdt_suspend(struct device *dev)
++{
++	struct msm7k_wdt *wdt = dev_get_drvdata(dev);
++	unsigned long flags;
++
++	spin_lock_irqsave(&wdt->lock, flags);
++	if (wdt->running)
++		msm7k_vic_fiq_disable(wdt->hwirq);
++	spin_unlock_irqrestore(&wdt->lock, flags);
++	return 0;
++}
++
++static int msm7k_wdt_resume(struct device *dev)
++{
++	struct msm7k_wdt *wdt = dev_get_drvdata(dev);
++	unsigned long flags;
++
++	spin_lock_irqsave(&wdt->lock, flags);
++	if (wdt->running)
++		msm7k_wdt_arm_locked(wdt, wdt->wdd.timeout);
++	spin_unlock_irqrestore(&wdt->lock, flags);
++	return 0;
++}
++#endif
++
++static SIMPLE_DEV_PM_OPS(msm7k_wdt_pm_ops, msm7k_wdt_suspend, msm7k_wdt_resume);
++
++static const struct of_device_id msm7k_wdt_of_match[] = {
++	{ .compatible = "qcom,msm7200a-wdt" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, msm7k_wdt_of_match);
++
++static struct platform_driver msm7k_wdt_driver = {
++	.probe = msm7k_wdt_probe,
++	.remove = msm7k_wdt_remove,
++	.driver = {
++		.name = "qcom-msm7k-wdt",
++		.of_match_table = msm7k_wdt_of_match,
++		.pm = &msm7k_wdt_pm_ops,
++	},
++};
++module_platform_driver(msm7k_wdt_driver);
++
++MODULE_DESCRIPTION("Qualcomm MSM7200A GPT FIQ (NMI) hardware watchdog driver");
++MODULE_LICENSE("GPL");
