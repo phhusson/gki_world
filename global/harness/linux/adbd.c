@@ -101,6 +101,7 @@ enum {
 
 static int adbd_log_fd = -1;
 static int adbd_kmsg_fd = -1;
+static int adbd_kmsg_disabled = -1;
 
 static void logmsg(const char *fmt, ...)
 {
@@ -117,27 +118,39 @@ static void logmsg(const char *fmt, ...)
 		len = sizeof(buf) - 1;
 
 	/*
-	 * Log to /adbd.log (pulled over sync) and /dev/kmsg (fbcon).
-	 * Keep call sites sparse: per-packet logging stalls the loop.
+	 * Log to /adbd.log (or GKIW_ADBD_LOG_PATH) and /dev/kmsg (unless
+	 * GKIW_ADBD_NO_KMSG=1). Keep call sites sparse: per-packet logging
+	 * stalls the loop.
 	 */
-	if (adbd_log_fd < 0)
-		adbd_log_fd = open("/adbd.log", O_WRONLY | O_CREAT | O_APPEND,
-				   0644);
+	if (adbd_log_fd < 0) {
+		const char *path = getenv("GKIW_ADBD_LOG_PATH");
+
+		if (!path || !*path)
+			path = "/adbd.log";
+		adbd_log_fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+	}
 	if (adbd_log_fd >= 0) {
 		ssize_t ignored = write(adbd_log_fd, buf, len);
 
 		(void)ignored;
 	}
-	/* Mirror to the kernel log so the ACM console `dmesg`
-	 * command shows adbd's view when adb itself is down.
-	 * Nonblocking: never let logging stall the main loop. */
-	if (adbd_kmsg_fd < 0)
-		adbd_kmsg_fd = open("/dev/kmsg",
-				    O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-	if (adbd_kmsg_fd >= 0) {
-		ssize_t ignored = write(adbd_kmsg_fd, buf, len);
+	if (adbd_kmsg_disabled < 0) {
+		const char *v = getenv("GKIW_ADBD_NO_KMSG");
 
-		(void)ignored;
+		adbd_kmsg_disabled = (v && *v && strcmp(v, "0") != 0) ? 1 : 0;
+	}
+	if (!adbd_kmsg_disabled) {
+		/* Mirror to the kernel log so the ACM console `dmesg`
+		 * command shows adbd's view when adb itself is down.
+		 * Nonblocking: never let logging stall the main loop. */
+		if (adbd_kmsg_fd < 0)
+			adbd_kmsg_fd = open("/dev/kmsg",
+					    O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+		if (adbd_kmsg_fd >= 0) {
+			ssize_t ignored = write(adbd_kmsg_fd, buf, len);
+
+			(void)ignored;
+		}
 	}
 }
 
