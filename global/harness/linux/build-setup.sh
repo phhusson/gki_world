@@ -89,6 +89,9 @@ done
 	exit 1
 }
 [ -f "$DTB" ] || { echo "build-setup: missing DTB: $DTB" >&2; exit 1; }
+if [ ! -f "$BUSYBOX" ] && [ "$BUSYBOX" = "$ROOT/.bootloader/alpine-root/bin/busybox" ]; then
+	"$ROOT/global/harness/linux/scripts/fetch-alpine-root.sh" "$ROOT/.bootloader/alpine-root"
+fi
 [ -f "$BUSYBOX" ] || { echo "build-setup: missing busybox: $BUSYBOX" >&2; exit 1; }
 
 OUT=${OUT:-$ROOT/.bootloader/setup-$BOARD}
