@@ -405,12 +405,8 @@ static int epl259x_resume(struct device *dev)
 {
 	struct iio_dev *indio_dev = dev_get_drvdata(dev);
 	struct epl259x_data *data = iio_priv(indio_dev);
-	int ret;
 
-	mutex_lock(&data->lock);
-	ret = epl259x_init(data);
-	mutex_unlock(&data->lock);
-	return ret;
+	return epl259x_init(data);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(epl259x_pm_ops, epl259x_suspend, epl259x_resume);
