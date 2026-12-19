@@ -194,7 +194,7 @@ mkbootimg \
 	--tags_offset 0x0f000000 \
 	--pagesize 2048 \
 	--header_version 0 \
-	--cmdline "nokaslr mem_sleep_default=deep earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8 clk_ignore_unused regulator_ignore_unused watchdog.stop_on_reboot=0" \
+	--cmdline "nokaslr mem_sleep_default=deep earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8 clk_ignore_unused watchdog.stop_on_reboot=0" \
 	--output "$OUT/boot-linux.img"
 
 echo "built: $OUT/boot-linux.img"

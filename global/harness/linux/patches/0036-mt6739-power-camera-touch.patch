@@ -1,0 +1,174 @@
+From: Pierre-Hugues Husson <phh@phh.me>
+Subject: [PATCH] mt6739: power down cameras after probe and put CST340 in deep sleep when closed/suspended
+
+- mt6739-camera / mt6739-camera-gc5025: call cam_power_off() after
+  cam_read_id() in probe so vcama (2.8V), vcamd (1.2V), and vcamio (1.8V)
+  drop from users=2 to users=0 when no camera is open.
+- hynitron_cstxxx: send CST3XX_DEEP_SLEEP_CMD (0xD1 0x05) when no client
+  has /dev/input/eventX open or on system suspend, and wake via
+  hyn_reset_proc() on open/resume.
+
+---
+ drivers/input/touchscreen/hynitron_cstxxx.c                      | 82 +++++++++++++++++++++++++++++++
+ drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c |  4 +-
+ drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c        |  4 +-
+ 3 files changed, 88 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/input/touchscreen/hynitron_cstxxx.c b/drivers/input/touchscreen/hynitron_cstxxx.c
+--- a/drivers/input/touchscreen/hynitron_cstxxx.c
++++ b/drivers/input/touchscreen/hynitron_cstxxx.c
+@@ -41,6 +41,7 @@ struct hynitron_ts_data {
+ 	struct input_dev *input_dev;
+ 	struct touchscreen_properties prop;
+ 	struct gpio_desc *reset_gpio;
++	bool sleeping;
+ };
+ 
+ /*
+@@ -48,6 +49,7 @@ struct hynitron_ts_data {
+  * based on observation and testing.
+  */
+ #define CST3XX_FIRMWARE_INFO_START_CMD		0x01d1
++#define CST3XX_DEEP_SLEEP_CMD			0x05d1
+ #define CST3XX_FIRMWARE_INFO_END_CMD		0x09d1
+ #define CST3XX_FIRMWARE_CHK_CODE_REG		0xfcd1
+ #define CST3XX_FIRMWARE_VERSION_REG		0x08d2
+@@ -417,3 +419,79 @@ static int cst3xx_input_dev_int(struct i2c_client *client)
+ 	return 0;
+ }
+ 
++static int cst3xx_enter_sleep(struct i2c_client *client)
++{
++	struct hynitron_ts_data *ts_data = i2c_get_clientdata(client);
++	unsigned char buf[2];
++	int err;
++
++	if (ts_data->sleeping)
++		return 0;
++
++	put_unaligned_le16(CST3XX_DEEP_SLEEP_CMD, buf);
++	err = cst3xx_i2c_write(client, buf, 2);
++	if (err)
++		dev_warn(&client->dev, "failed to enter deep sleep: %d\n", err);
++	else
++		ts_data->sleeping = true;
++
++	return err;
++}
++
++static void cst3xx_exit_sleep(struct i2c_client *client)
++{
++	struct hynitron_ts_data *ts_data = i2c_get_clientdata(client);
++
++	if (!ts_data->sleeping)
++		return;
++
++	hyn_reset_proc(client, 60);
++	ts_data->sleeping = false;
++}
++
++static int hyn_input_open(struct input_dev *dev)
++{
++	struct hynitron_ts_data *ts_data = input_get_drvdata(dev);
++	struct i2c_client *client = ts_data->client;
++
++	cst3xx_exit_sleep(client);
++	enable_irq(client->irq);
++	return 0;
++}
++
++static void hyn_input_close(struct input_dev *dev)
++{
++	struct hynitron_ts_data *ts_data = input_get_drvdata(dev);
++	struct i2c_client *client = ts_data->client;
++
++	disable_irq(client->irq);
++	cst3xx_enter_sleep(client);
++}
++
++static int hyn_suspend(struct device *dev)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct hynitron_ts_data *ts_data = i2c_get_clientdata(client);
++
++	if (input_device_enabled(ts_data->input_dev)) {
++		disable_irq(client->irq);
++		cst3xx_enter_sleep(client);
++	}
++	return 0;
++}
++
++static int hyn_resume(struct device *dev)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct hynitron_ts_data *ts_data = i2c_get_clientdata(client);
++
++	if (input_device_enabled(ts_data->input_dev)) {
++		cst3xx_exit_sleep(client);
++		enable_irq(client->irq);
++	}
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(hyn_pm_ops, hyn_suspend, hyn_resume);
++
+ static int hyn_probe(struct i2c_client *client)
+ {
+ 	struct hynitron_ts_data *ts_data;
+@@ -460,13 +532,17 @@ static int hyn_probe(struct i2c_client *client)
+ 
+ 	err = devm_request_threaded_irq(&client->dev, client->irq,
+ 					NULL, hyn_interrupt_handler,
+-					IRQF_ONESHOT,
++					IRQF_ONESHOT | IRQF_NO_AUTOEN,
+ 					"Hynitron Touch Int", client);
+ 	if (err) {
+ 		dev_err(&client->dev, "failed to request IRQ: %d\n", err);
+ 		return err;
+ 	}
+ 
++	ts_data->input_dev->open = hyn_input_open;
++	ts_data->input_dev->close = hyn_input_close;
++	cst3xx_enter_sleep(client);
++
+ 	return 0;
+ }
+ 
+@@ -495,6 +571,7 @@ static struct i2c_driver hynitron_i2c_driver = {
+ 	.driver = {
+ 		.name = "Hynitron-TS",
+ 		.of_match_table = hyn_dt_match,
++		.pm = pm_sleep_ptr(&hyn_pm_ops),
+ 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ 	},
+ 	.id_table = hyn_tpd_id,
+diff --git a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c
+--- a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c
++++ b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c
+@@ -1178,8 +1178,10 @@ static int cam_probe(struct platform_device *pdev)
+ 
+ 	mutex_lock(&c->lock);
+ 	ret = cam_power_on(c);
+-	if (!ret)
++	if (!ret) {
+ 		cam_read_id(c);
++		cam_power_off(c);
++	}
+ 	mutex_unlock(&c->lock);
+ 
+ 	{
+diff --git a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c
+--- a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c
++++ b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c
+@@ -1162,8 +1162,10 @@ static int cam_probe(struct platform_device *pdev)
+ 
+ 	mutex_lock(&c->lock);
+ 	ret = cam_power_on(c);
+-	if (!ret)
++	if (!ret) {
+ 		cam_read_id(c);
++		cam_power_off(c);
++	}
+ 	mutex_unlock(&c->lock);
+ 
+ 	{
