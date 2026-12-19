@@ -21,7 +21,7 @@ if [ ! -d "$DEST/.git" ]; then
 	git -C "$DEST" remote add origin "$REPO"
 fi
 
-if ! git -C "$DEST" cat-file -e "${REF}^{commit}" 2>/dev/null; then
+if ! git -C "$DEST" rev-parse --verify HEAD >/dev/null 2>&1; then
 	MIRROR_ROOT=${GKIW_GIT_MIRROR:-$ROOT/.bootloader/mirror}
 	LINUX_MIRROR="$MIRROR_ROOT/linux.git"
 	if [ -d "$LINUX_MIRROR" ] || [ -n "${GKIW_GIT_MIRROR:-}" ]; then
@@ -38,5 +38,5 @@ if ! git -C "$DEST" cat-file -e "${REF}^{commit}" 2>/dev/null; then
 		echo "fetching Linux $REF from $REPO"
 		git -C "$DEST" fetch --depth=1 origin "$REF"
 	fi
-	git -C "$DEST" checkout -q -f --detach "$REF"
+	git -C "$DEST" checkout -q -f --detach FETCH_HEAD
 fi
