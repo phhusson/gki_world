@@ -827,7 +827,7 @@ static int dsp_boot(int fd, dsp_rx_buf_t *rx, const char *fw_path) {
 }
 
 static void dsp_send_epoch_cmd(int fd, uint16_t next_tick_ms, uint8_t clk_seq,
-                               const uint8_t *sv_list, int n_sv) {
+                               const uint8_t *sv_list, int n_sv, bool send_sched) {
     /* 0xfe00: next DSP epoch tick (ms) */
     uint8_t fe00[4] = { 0x00, 0x00, (uint8_t)(next_tick_ms & 0xff), (uint8_t)(next_tick_ms >> 8) };
     dsp_send_frame(fd, 0xfe00, fe00, sizeof(fe00));
@@ -839,16 +839,18 @@ static void dsp_send_epoch_cmd(int fd, uint16_t next_tick_ms, uint8_t clk_seq,
     };
     dsp_send_frame(fd, 0xfe01, fe01, sizeof(fe01));
 
-    /* 0xfe03: SV acquisition/tracking schedule */
-    const uint8_t fe03_clr[2] = { 0x00, 0x00 };
-    dsp_send_frame(fd, 0xfe03, fe03_clr, sizeof(fe03_clr));
+    if (send_sched) {
+        /* 0xfe03: SV acquisition/tracking schedule (only on init / rescan) */
+        const uint8_t fe03_clr[2] = { 0x00, 0x00 };
+        dsp_send_frame(fd, 0xfe03, fe03_clr, sizeof(fe03_clr));
 
-    uint8_t fe03[2 + 2 * 48];
-    if (n_sv > 46) n_sv = 46;
-    fe03[0] = 0x01;
-    fe03[1] = (uint8_t)n_sv;
-    memcpy(fe03 + 2, sv_list, (size_t)n_sv * 2);
-    dsp_send_frame(fd, 0xfe03, fe03, (size_t)(2 + n_sv * 2));
+        uint8_t fe03[2 + 2 * 48];
+        if (n_sv > 46) n_sv = 46;
+        fe03[0] = 0x01;
+        fe03[1] = (uint8_t)n_sv;
+        memcpy(fe03 + 2, sv_list, (size_t)n_sv * 2);
+        dsp_send_frame(fd, 0xfe03, fe03, (size_t)(2 + n_sv * 2));
+    }
 
     /* 0xfe08: 1000 ms measurement window */
     const uint8_t fe08_meas[10] = { 0x06, 0x00, 0x10, 0xa8, 0xe8, 0x03, 0xff, 0xff, 0xff, 0xff };
@@ -1008,7 +1010,7 @@ int main(int argc, char **argv) {
     }
 
     while (!g_stop && (duration_sec <= 0 || epochs < duration_sec)) {
-        dsp_send_epoch_cmd(fd, next_tick_ms, clk_seq++, sv_sched, n_sched);
+        dsp_send_epoch_cmd(fd, next_tick_ms, clk_seq++, sv_sched, n_sched, (epochs == 0));
         next_tick_ms = (uint16_t)(next_tick_ms + 1000);
 
         dsp_ch_meas_t meas[MAX_CHANNELS];
@@ -1033,13 +1035,21 @@ int main(int argc, char **argv) {
                 got_epoch = true;
             } else if (f.msg_id == 0xfe29 && f.pay_len >= 42 && n_meas < MAX_CHANNELS) {
                 dsp_ch_meas_t *m = &meas[n_meas++];
+                bool locked = (f.pay[18] == 0x05 && f.pay[5] == 0x14);
+                bool bit_sync = (locked && f.pay[21] == 0x05);
                 m->ch_id       = f.pay[0];
                 m->svid        = f.pay[1];
                 m->gnss_type   = f.pay[2];
-                m->track_state = f.pay[18];
-                m->cn0_dbhz    = (f.pay[25] > 0 && f.pay[18] >= 5) ? (uint8_t)(f.pay[25] + 15) : 0;
+                m->track_state = bit_sync ? 7 : (locked ? 5 : f.pay[18]);
+                m->cn0_dbhz    = locked ? f.pay[3] : 0;
                 m->code_phase  = get_le32(f.pay + 27);
                 m->doppler_hz  = get_le16s(f.pay + 31);
+                if (locked) {
+                    fprintf(stderr, "[LOCK] ch=%02u sv=%02u sys=%02x cn0=%02u dB-Hz dop=%+5d Hz sync=%u tow=%04x\n",
+                            m->ch_id, m->svid, m->gnss_type, m->cn0_dbhz,
+                            m->doppler_hz, (unsigned)bit_sync,
+                            (unsigned)get_le16(f.pay + 23));
+                }
             } else if (f.msg_id == 0xfe30 && f.pay_len >= 39) {
                 agc.rf_gain    = f.pay[11];
                 agc.jammer_ind = f.pay[10];

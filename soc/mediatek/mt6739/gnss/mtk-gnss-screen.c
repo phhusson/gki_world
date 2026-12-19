@@ -226,9 +226,14 @@ static int display_open(struct display *d) {
 }
 
 static void display_flush(struct display *d) {
-    struct drm_mode_fb_dirty_cmd dirty = {0};
-    dirty.fb_id = d->fb_id;
-    ioctl(d->fd, DRM_IOCTL_MODE_DIRTYFB, &dirty);
+    struct drm_mode_crtc crtc = {0};
+    crtc.crtc_id = d->crtc_id;
+    crtc.fb_id = d->fb_id;
+    crtc.set_connectors_ptr = (uintptr_t)&d->connector_id;
+    crtc.count_connectors = 1;
+    crtc.mode = d->mode;
+    crtc.mode_valid = 1;
+    ioctl(d->fd, DRM_IOCTL_MODE_SETCRTC, &crtc);
 }
 
 static void display_close(struct display *d) {
