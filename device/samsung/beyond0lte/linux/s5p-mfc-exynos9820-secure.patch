@@ -1,5 +1,5 @@
 diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
-index abda7e77c..94a9cd000 100644
+index abda7e77c..2c25aba4f 100644
 --- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
 +++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
 @@ -6,8 +6,10 @@
@@ -13,7 +13,7 @@ index abda7e77c..94a9cd000 100644
  #include <linux/interrupt.h>
  #include <linux/io.h>
  #include <linux/module.h>
-@@ -43,6 +45,173 @@ static char *mfc_mem_size;
+@@ -43,6 +45,199 @@ static char *mfc_mem_size;
  module_param_named(mem, mfc_mem_size, charp, 0644);
  MODULE_PARM_DESC(mem, "Preallocated memory size for the firmware and context buffers");
  
@@ -119,6 +119,24 @@ index abda7e77c..94a9cd000 100644
 +		return -EACCES;
 +	}
 +
++	/*
++	 * Keep PROT_MFC enabled for the whole secure session (until after
++	 * s5p_mfc_deinit_hw() resets MFC) rather than toggling it on every
++	 * clock_on/clock_off, which dropped TZPC protection mid-session.
++	 */
++	arm_smccc_smc(0x82002010, 0, 0 /* PROT_MFC */, 1, 0, 0, 0, 0, &res);
++	if (res.a0 != 0) {
++		mfc_err("secure_mode: SMC_PROTECTION_SET(MFC, ENABLE) failed: 0x%lx\n",
++			res.a0);
++		arm_smccc_smc(SMC_DRM_PPMP_MFCFW_UNPROT, MFC_SECURE_FW_IOVA,
++			      0, 0, 0, 0, 0, 0, &res);
++		arm_smccc_smc(SMC_DRM_PPMP_UNPROT, virt_to_phys(protdesc),
++			      0, 0, 0, 0, 0, 0, &res);
++		kfree(protdesc);
++		return -EACCES;
++	}
++	dev->secure_prot_active = true;
++
 +	dev->normal_mem_base = dev->mem_base;
 +	dev->normal_mem_size = dev->mem_size;
 +	dev->normal_mem_virt = dev->mem_virt;
@@ -155,6 +173,14 @@ index abda7e77c..94a9cd000 100644
 +	if (!dev->secure_mode)
 +		return;
 +
++	if (dev->secure_prot_active) {
++		arm_smccc_smc(0x82002010, 0, 0 /* PROT_MFC */, 0,
++			      0, 0, 0, 0, &res);
++		if (res.a0 != 0)
++			mfc_err("secure_mode: SMC_PROTECTION_SET(MFC, DISABLE) failed: 0x%lx\n",
++				res.a0);
++		dev->secure_prot_active = false;
++	}
 +	if (dev->secure_fw_prot) {
 +		arm_smccc_smc(SMC_DRM_PPMP_MFCFW_UNPROT, dev->secure_fw_iova,
 +			      0, 0, 0, 0, 0, 0, &res);
@@ -187,7 +213,7 @@ index abda7e77c..94a9cd000 100644
  /* Helper functions for interrupt processing */
  
  /* Remove from hw execution round robin */
-@@ -861,17 +1030,29 @@ static int s5p_mfc_open(struct file *file)
+@@ -861,17 +1056,29 @@ static int s5p_mfc_open(struct file *file)
  			mfc_err("power on failed\n");
  			goto err_pwr_enable;
  		}
@@ -219,7 +245,7 @@ index abda7e77c..94a9cd000 100644
  	}
  	/* Init videobuf2 queue for CAPTURE */
  	q = &ctx->vq_dst;
-@@ -879,7 +1060,7 @@ static int s5p_mfc_open(struct file *file)
+@@ -879,7 +1086,7 @@ static int s5p_mfc_open(struct file *file)
  	q->drv_priv = ctx;
  	q->lock = &dev->mfc_mutex;
  	if (vdev == dev->vfd_dec) {
@@ -228,7 +254,7 @@ index abda7e77c..94a9cd000 100644
  		q->ops = get_dec_queue_ops();
  	} else if (vdev == dev->vfd_enc) {
  		q->io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
-@@ -906,7 +1087,7 @@ static int s5p_mfc_open(struct file *file)
+@@ -906,7 +1113,7 @@ static int s5p_mfc_open(struct file *file)
  	q->drv_priv = ctx;
  	q->lock = &dev->mfc_mutex;
  	if (vdev == dev->vfd_dec) {
@@ -237,7 +263,7 @@ index abda7e77c..94a9cd000 100644
  		q->ops = get_dec_queue_ops();
  	} else if (vdev == dev->vfd_enc) {
  		q->io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
-@@ -946,6 +1127,7 @@ static int s5p_mfc_open(struct file *file)
+@@ -946,6 +1153,7 @@ static int s5p_mfc_open(struct file *file)
  err_load_fw:
  err_pwr_enable:
  	if (dev->num_inst == 1) {
@@ -245,7 +271,7 @@ index abda7e77c..94a9cd000 100644
  		if (s5p_mfc_power_off(dev) < 0)
  			mfc_err("power off failed\n");
  		timer_delete_sync(&dev->watchdog_timer);
-@@ -1000,6 +1182,7 @@ static int s5p_mfc_release(struct file *file)
+@@ -1000,6 +1208,7 @@ static int s5p_mfc_release(struct file *file)
  			s5p_mfc_deinit_hw(dev);
  			timer_delete_sync(&dev->watchdog_timer);
  			s5p_mfc_clock_off(dev);
@@ -450,62 +476,3 @@ index 028ee2dec..c42ad9b50 100644
  	wmb();
  
  	mfc_debug_leave();
-diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_pm.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_pm.c
-index ae4241408..9fbfcbff4 100644
---- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_pm.c
-+++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_pm.c
-@@ -6,6 +6,7 @@
-  *		http://www.samsung.com/
-  */
- 
-+#include <linux/arm-smccc.h>
- #include <linux/clk.h>
- #include <linux/err.h>
- #include <linux/platform_device.h>
-@@ -14,6 +15,11 @@
- #include "s5p_mfc_debug.h"
- #include "s5p_mfc_pm.h"
- 
-+#define SMC_PROTECTION_SET		0x82002010
-+#define PROT_MFC			0
-+#define SMC_PROTECTION_ENABLE		1
-+#define SMC_PROTECTION_DISABLE		0
-+
- int s5p_mfc_init_pm(struct s5p_mfc_dev *dev)
- {
- 	struct s5p_mfc_pm *pm = &dev->pm;
-@@ -53,12 +59,34 @@ void s5p_mfc_final_pm(struct s5p_mfc_dev *dev)
- 
- int s5p_mfc_clock_on(struct s5p_mfc_dev *dev)
- {
-+	if (dev->secure_mode && !dev->secure_prot_active) {
-+		struct arm_smccc_res res = {};
-+
-+		arm_smccc_smc(SMC_PROTECTION_SET, 0, PROT_MFC,
-+			      SMC_PROTECTION_ENABLE, 0, 0, 0, 0, &res);
-+		if (res.a0 != 0) {
-+			mfc_err("SMC_PROTECTION_SET(MFC, ENABLE) failed: 0x%lx\n",
-+				res.a0);
-+			return -EACCES;
-+		}
-+		dev->secure_prot_active = true;
-+	}
- 	return clk_enable(dev->pm.clock_gate);
- }
- 
- void s5p_mfc_clock_off(struct s5p_mfc_dev *dev)
- {
- 	clk_disable(dev->pm.clock_gate);
-+	if (dev->secure_mode && dev->secure_prot_active) {
-+		struct arm_smccc_res res = {};
-+
-+		arm_smccc_smc(SMC_PROTECTION_SET, 0, PROT_MFC,
-+			      SMC_PROTECTION_DISABLE, 0, 0, 0, 0, &res);
-+		if (res.a0 != 0)
-+			mfc_err("SMC_PROTECTION_SET(MFC, DISABLE) failed: 0x%lx\n",
-+				res.a0);
-+		dev->secure_prot_active = false;
-+	}
- }
- 
- int s5p_mfc_power_on(struct s5p_mfc_dev *dev)
