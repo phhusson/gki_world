@@ -93,6 +93,7 @@ mkdir -p "$R/bin" "$R/sbin" "$R/usr/bin" "$R/usr/sbin" "$R/lib" "$R/usr/lib" \
 "$CC" -static -O2 -s -o "$R/bin/gkiw-adbd" "$ROOT/global/harness/linux/adbd.c"
 "$CC" -static -O2 -s -o "$R/bin/rmtfs" "$ROOT/device/freebox/fbx7hd/linux/rmtfs.c"
 "$CC" -static -O2 -s -o "$R/bin/tqftpserv" "$ROOT/device/freebox/fbx7hd/linux/tqftpserv.c"
+"$CC" -static -O2 -s -o "$R/bin/gkiw-bt" "$ROOT/global/harness/linux/gkiw-bt.c"
 cp "$ROOT/global/harness/linux/pet-wdt.sh" "$R/bin/pet-wdt"
 cp "$ROOT/global/harness/linux/logcat.sh" "$R/bin/logcat"
 cp "$ROOT/global/harness/linux/gkiw-wifi-up.sh" "$R/bin/gkiw-wifi-up"
@@ -143,6 +144,16 @@ if [ -f "$FW_INITRAMFS" ]; then
 		'lib/firmware/qcom/msm8998/fxtec/modemr.jsn' 2>/dev/null)
 fi
 
+# WCN3990 Bluetooth firmware from host linux-firmware if not already present.
+if [ ! -e "$R/lib/firmware/qca/crbtfw21.tlv" ] &&
+   [ ! -e "$R/lib/firmware/qca/crbtfw21.tlv.zst" ] &&
+   [ -d /lib/firmware/qca ]; then
+	mkdir -p "$R/lib/firmware/qca"
+	for f in /lib/firmware/qca/crbtfw*.tlv* /lib/firmware/qca/crnv*.bin*; do
+		[ -e "$f" ] && cp -L "$f" "$R/lib/firmware/qca/"
+	done
+fi
+
 WIFI_ENV=${WIFI_ENV:-$HOME/.config/gkiw/wifi.env}
 if [ -f "$WIFI_ENV" ]; then
 	# shellcheck disable=SC1090
@@ -157,7 +168,7 @@ if [ -f "$WIFI_ENV" ]; then
 fi
 
 chmod +x "$R/init" "$R/bin/busybox" "$R/bin/gkiw-adbd" "$R/bin/pet-wdt" \
-	"$R/bin/logcat" "$R/bin/rmtfs" "$R/bin/tqftpserv" \
+	"$R/bin/logcat" "$R/bin/rmtfs" "$R/bin/tqftpserv" "$R/bin/gkiw-bt" \
 	"$R/bin/gkiw-wifi-up" "$R/bin/gkiw-wifi-dhcpc" "$R/etc/gkiw/boot.sh"
 
 (cd "$R" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \

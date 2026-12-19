@@ -102,10 +102,14 @@ Working:
   `msm8998.dtsi`'s `qcom,no-msa-ready-indicator` on `&wifi` brings up
   `WLAN.HL.1.0-01521-QCAHLSWMTPLZ-1` and `wlan0`; verified live 2.4 GHz and
   5 GHz SSID scan via `iw dev wlan0 scan`.
+- WCN3990 Bluetooth (`blsp1_uart3` / `qcom,wcn3990-bt` / `hci_qca`, `hci0`):
+  downloads `qca/crbtfw21.tlv` + `qca/crnv21.bin` (`.zst` supported via
+  `CONFIG_FW_LOADER_COMPRESS_ZSTD`), `QCA SOC Version 0x40010214`,
+  `ROM 0x201`, `3.2 Mbps` UART; verified live over-the-air BLE scan
+  (`gkiw-bt uscan 5`) running alongside `wlan0`.
 
 Blocked / next:
 
-- **Bluetooth**: WCN3990 BT (`blsp1_uart3` / `hci_qca`) not yet enabled/tested.
 - **GPU / Display / Venus**: all three SMMUs now probe cleanly; Adreno 540,
   MDP5/BOE OLED display, and Venus video codec (with `0004` 3xx fix) are ready
   to bring up.
