@@ -118,10 +118,10 @@ index f3c0d1006..ad1e2623a 100644
  obj-$(CONFIG_CHARGER_BQ2415X)	+= bq2415x_charger.o
 diff --git a/drivers/power/supply/qcom-pmi8950-fg.c b/drivers/power/supply/qcom-pmi8950-fg.c
 new file mode 100644
-index 000000000..acf8ffe62
+index 000000000..a1f1796dd
 --- /dev/null
 +++ b/drivers/power/supply/qcom-pmi8950-fg.c
-@@ -0,0 +1,1214 @@
+@@ -0,0 +1,1249 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal battery gauge and charger status for the PMI8950 PMIC
@@ -157,6 +157,7 @@ index 000000000..acf8ffe62
 +#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/of.h>
++#include <linux/interrupt.h>
 +#include <linux/platform_device.h>
 +#include <linux/power_supply.h>
 +#include <linux/regmap.h>
@@ -1228,6 +1229,19 @@ index 000000000..acf8ffe62
 +	.get_property = fg_usb_get_property,
 +};
 +
++/*
++ * The gauge asserts the fg-soc interrupts for SOC/charge events (the
++ * stock DTB names them high-soc..update-soc).  State is read on demand
++ * through the power_supply properties, so the handler only lets the
++ * qpnpint ack flow clear the arbiter and peripheral latches; claiming
++ * them is what keeps the periph IRQ line from storming on the FG APID
++ * (an unclaimed SPMI APID latches its status bit forever).
++ */
++static irqreturn_t pmi8950_fg_irq_handler(int irq, void *data)
++{
++	return IRQ_HANDLED;
++}
++
 +static int pmi8950_fg_probe(struct platform_device *pdev)
 +{
 +	struct pmi8950_fg *fg;
@@ -1248,6 +1262,27 @@ index 000000000..acf8ffe62
 +		return -ENODEV;
 +	}
 +	mutex_init(&fg->lock);
++
++	/*
++	 * Claim the FG SOC interrupts the stock DTB declares for
++	 * qcom,fg-soc@4000 (ids 0-6).  Best effort: a failure here only
++	 * costs the storm protection, not the gauge.
++	 */
++	for (i = 0; i < 7; i++) {
++		ret = platform_get_irq(pdev, i);
++		if (ret == -ENODEV || ret == -EINVAL)
++			break;
++		if (ret < 0) {
++			dev_err(&pdev->dev, "FG irq %d lookup: %d\n", i, ret);
++			break;
++		}
++		ret = devm_request_threaded_irq(&pdev->dev, ret, NULL,
++						pmi8950_fg_irq_handler,
++						IRQF_ONESHOT, "pmi8950-fg", fg);
++		if (ret)
++			dev_err(&pdev->dev, "cannot claim FG irq %d: %d\n",
++				i, ret);
++	}
 +
 +	cfg.drv_data = fg;
 +	fg->battery = devm_power_supply_register(&pdev->dev,

@@ -115,6 +115,12 @@ mkdir -p "$TMP/root/bin" "$TMP/root/lib"
 	"$ROOT/global/harness/linux/adbd.c"
 "$CC" -static -O2 -s -o "$TMP/root/bin/i2cscan" \
 	"$ROOT/global/harness/linux/i2cscan.c"
+"$CC" -static -O2 -s -o "$TMP/root/bin/gkiw-bt" \
+	"$ROOT/global/harness/linux/gkiw-bt.c"
+"$CC" -static -O2 -s -o "$TMP/root/bin/gkiw-arec" \
+	"$ROOT/global/harness/linux/gkiw-arec.c" -lm
+"$CC" -static -O2 -s -o "$TMP/root/bin/gkiw-amixer" \
+	"$ROOT/global/harness/linux/gkiw-amixer.c"
 BUSYBOX=${BUSYBOX:-$ROOT/.bootloader/pro1-rootfs/bin/busybox}
 MUSL=${MUSL:-$ROOT/.bootloader/pro1-rootfs/lib/ld-musl-aarch64.so.1}
 cp "$BUSYBOX" "$TMP/root/bin/busybox"
@@ -130,19 +136,120 @@ for link in "$(dirname "$BUSYBOX")"/*; do
 	[ -L "$link" ] || continue
 	ln -sf /bin/busybox "$TMP/root/bin/${link##*/}"
 done
+mkdir -p "$TMP/root/sbin" "$TMP/root/usr/sbin" "$TMP/root/usr/lib"
+for app in ip ifconfig route udhcpc arp; do
+	ln -sf /bin/busybox "$TMP/root/sbin/$app"
+done
 cp "$MUSL" "$TMP/root/lib/ld-musl-aarch64.so.1"
 ln -sf ld-musl-aarch64.so.1 "$TMP/root/lib/libc.musl-aarch64.so.1"
+
+# WiFi runtime: iw + libnl from pro1-rootfs, and wpa_supplicant + deps
+# from $OUT/wifi-root (Alpine 3.20 aarch64) when present.
+PRO1_ROOT=$(dirname "$(dirname "$BUSYBOX")")
+if [ -x "$PRO1_ROOT/usr/sbin/iw" ]; then
+	cp "$PRO1_ROOT/usr/sbin/iw" "$TMP/root/usr/sbin/iw"
+	cp -a "$PRO1_ROOT"/usr/lib/libnl-3.so.200* \
+	      "$PRO1_ROOT"/usr/lib/libnl-genl-3.so.200* \
+	      "$TMP/root/usr/lib/"
+fi
+WIFI_ROOT=${WIFI_ROOT:-$OUT/wifi-root}
+if [ -x "$WIFI_ROOT/sbin/wpa_supplicant" ]; then
+	cp -a "$WIFI_ROOT"/sbin/wpa_supplicant "$WIFI_ROOT"/sbin/wpa_cli \
+	      "$TMP/root/sbin/"
+	cp -a "$WIFI_ROOT"/lib/libcrypto.so.3 "$WIFI_ROOT"/lib/libssl.so.3 \
+	      "$TMP/root/lib/"
+	cp -a "$WIFI_ROOT"/usr/lib/libdbus-1.so.3* \
+	      "$WIFI_ROOT"/usr/lib/libpcsclite* \
+	      "$WIFI_ROOT"/usr/lib/libcrypto.so.3 \
+	      "$WIFI_ROOT"/usr/lib/libssl.so.3 \
+	      "$TMP/root/usr/lib/"
+fi
+
+# Generate /etc/wpa_supplicant/wpa_supplicant.conf (mode 0600, hashed PSK)
+# from ~/.config/gkiw/wifi.env when present.
+WIFI_ENV=${WIFI_ENV:-$HOME/.config/gkiw/wifi.env}
+if [ -f "$WIFI_ENV" ]; then
+	(
+		unset WIFI_SSID WIFI_PSK
+		# shellcheck disable=SC1090
+		. "$WIFI_ENV"
+		[ -n "${WIFI_SSID:-}" ] && [ -n "${WIFI_PSK:-}" ] || {
+			echo "build-linux: $WIFI_ENV must define WIFI_SSID and WIFI_PSK" >&2
+			exit 1
+		}
+		mkdir -p "$TMP/root/etc/wpa_supplicant"
+		WIFI_SSID="$WIFI_SSID" WIFI_PSK="$WIFI_PSK" \
+			python3 - "$TMP/root/etc/wpa_supplicant/wpa_supplicant.conf" <<'PY'
+import hashlib, os, sys
+ssid = os.environ["WIFI_SSID"].encode("utf-8")
+psk = os.environ["WIFI_PSK"].encode("utf-8")
+if len(psk) == 64 and all(c in b"0123456789abcdefABCDEF" for c in psk):
+    psk_field = psk.decode("ascii").lower()
+else:
+    psk_field = hashlib.pbkdf2_hmac("sha1", psk, ssid, 4096, 32).hex()
+path = sys.argv[1]
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write("ctrl_interface=/run/wpa_supplicant\n")
+    f.write("update_config=0\n")
+    f.write("network={\n")
+    f.write("\tssid=" + ssid.hex() + "\n")
+    f.write("\tpsk=" + psk_field + "\n")
+    f.write("}\n")
+os.chmod(path, 0o600)
+PY
+		echo "initramfs: added WiFi configuration from $WIFI_ENV"
+	)
+fi
+
+cat > "$TMP/root/bin/gkiw-wcnss-up" <<'SH'
+#!/bin/sh
+set -eu
+mkdir -p /tmp/modem /tmp/persist /tmp/system /lib/firmware/wlan/prima /lib/firmware/qcom
+mountpoint -q /tmp/modem 2>/dev/null || mount -t vfat -o ro /dev/mmcblk0p1 /tmp/modem
+mountpoint -q /tmp/persist 2>/dev/null || mount -t ext4 -o ro /dev/mmcblk0p26 /tmp/persist
+mountpoint -q /tmp/system 2>/dev/null || mount -t ext4 -o ro /dev/mmcblk0p24 /tmp/system
+for f in /tmp/modem/image/wcnss.* /tmp/modem/image/adsp.*; do
+	[ -e "$f" ] && ln -sf "$f" /lib/firmware/
+done
+ln -sf /tmp/persist/WCNSS_qcom_wlan_nv.bin /lib/firmware/wlan/prima/WCNSS_qcom_wlan_nv.bin
+for fw in a530_pfp.fw a530_pm4.fw; do
+	if [ -e "/tmp/system/etc/firmware/$fw" ]; then
+		ln -sf "/tmp/system/etc/firmware/$fw" "/lib/firmware/$fw"
+		ln -sf "/tmp/system/etc/firmware/$fw" "/lib/firmware/qcom/$fw"
+	fi
+done
+for rp in /sys/class/remoteproc/remoteproc*; do
+	[ -d "$rp" ] || continue
+	if [ "$(cat "$rp/state" 2>/dev/null)" != "running" ]; then
+		echo start > "$rp/state"
+	fi
+done
+i=0
+while [ ! -e /sys/class/net/wlan0 ] && [ "$i" -lt 50 ]; do
+	usleep 100000
+	i=$((i + 1))
+done
+if [ -x /bin/gkiw-wifi-up ] && [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]; then
+	/bin/gkiw-wifi-up
+fi
+SH
+
 cp "$ROOT/global/harness/linux/pet-wdt.sh" "$TMP/root/bin/pet-wdt"
 cp "$ROOT/global/harness/linux/logcat.sh" "$TMP/root/bin/logcat"
+cp "$ROOT/global/harness/linux/gkiw-wifi-up.sh" "$TMP/root/bin/gkiw-wifi-up"
+cp "$ROOT/global/harness/linux/gkiw-wifi-dhcpc.sh" "$TMP/root/bin/gkiw-wifi-dhcpc"
 chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-adbd" \
 	"$TMP/root/bin/busybox" "$TMP/root/bin/pet-wdt" \
-	"$TMP/root/bin/logcat" "$TMP/root/bin/i2cscan"
+	"$TMP/root/bin/logcat" "$TMP/root/bin/i2cscan" \
+	"$TMP/root/bin/gkiw-bt" "$TMP/root/bin/gkiw-wcnss-up" \
+	"$TMP/root/bin/gkiw-wifi-up" "$TMP/root/bin/gkiw-wifi-dhcpc"
 
 mkdir -p "$OUT"
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$OUT/initramfs.cpio.gz"
 
-GKIW_CMDLINE="console=tty0 ignore_loglevel loglevel=8 log_buf_len=1M nokaslr clk_ignore_unused regulator_ignore_unused oops=panic panic=10 androidboot.serialno=$SERIAL" \
+GKIW_CMDLINE="console=tty0 ignore_loglevel loglevel=8 log_buf_len=8M nokaslr clk_ignore_unused regulator_ignore_unused oops=panic panic=10 androidboot.serialno=$SERIAL" \
 	"$ROOT/soc/qcom/msm8937/linux/mklinuximg.sh" \
 	"$KERNEL/arch/arm64/boot/Image" \
 	"$KERNEL/arch/arm64/boot/dts/qcom/msm8937-ac55diselfie.dtb" \

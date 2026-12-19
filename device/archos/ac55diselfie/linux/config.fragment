@@ -22,16 +22,27 @@ CONFIG_LEDS_AW2013=y
 CONFIG_TOUCHSCREEN_GOODIX=y
 
 # Display pipeline: MDP5 + DSI host 0 + 28nm DSI PHY (board.dts enables
-# the mdss/dsi0/phy nodes; the panel bridge and the WLED4 backlight come
-# with the panel work).  defconfig already enables MDP5/DSI/28NM_PHY/
-# MDSS/PANEL but leaves DRM, DRM_KMS_HELPER and DRM_MSM as modules --
-# this image carries no modules, so force them built-in.
+# the mdss/dsi0/phy nodes).  defconfig already enables MDP5/DSI/
+# 28NM_PHY/MDSS/PANEL but leaves DRM, DRM_KMS_HELPER and DRM_MSM as
+# modules -- this image carries no modules, so force them built-in.
 CONFIG_DRM=y
 CONFIG_DRM_KMS_HELPER=y
 CONFIG_DRM_MSM=y
 CONFIG_DRM_MSM_MDP5=y
 CONFIG_DRM_MSM_DSI=y
 CONFIG_DRM_MSM_DSI_28NM_PHY=y
+# Trim unused DRM_MSM blocks so the uncompressed Image stays well under the
+# 44 MiB mklinuximg budget (0x80200000..0x82e00000).
+CONFIG_DRM_MSM_MDP4=n
+CONFIG_DRM_MSM_DPU=n
+CONFIG_DRM_MSM_DP=n
+CONFIG_DRM_MSM_HDMI=n
+CONFIG_DRM_MSM_DSI_20NM_PHY=n
+CONFIG_DRM_MSM_DSI_28NM_8960_PHY=n
+CONFIG_DRM_MSM_DSI_14NM_PHY=n
+CONFIG_DRM_MSM_DSI_10NM_PHY=n
+CONFIG_DRM_MSM_DSI_7NM_PHY=n
+CONFIG_NFS_FS=n
 # DRM_MSM carries "depends on QCOM_LLCC || QCOM_LLCC=n" (and the same for
 # QCOM_OCMEM/QCOM_COMMAND_DB/QCOM_AOSS_QMP/QCOM_SMEM).  The "|| X=n" tail
 # keeps the dependency true at any value, but with X=m the expression
@@ -40,3 +51,87 @@ CONFIG_DRM_MSM_DSI_28NM_PHY=y
 # OCMEM as =m, so pin them built-in; the others are already =y.
 CONFIG_QCOM_LLCC=y
 CONFIG_QCOM_OCMEM=y
+
+# Panel + backlight: dedicated ILI9885 driver (device patch 0004,
+# compatible "ilitek,ili9885") sending the stock DCS init sequence decoded
+# from the t401 DTB on-command blob, and the in-tree PMI8950 WLED4
+# backlight driver under the pmic@3 SPMI node (board.dts).  Both
+# built-in: this image carries no modules.  BACKLIGHT_CLASS_DEVICE is =m in
+# defconfig; the panel driver depends on it, so pin it built-in too.
+CONFIG_DRM_PANEL_ILITEK_ILI9885=y
+CONFIG_BACKLIGHT_CLASS_DEVICE=y
+CONFIG_BACKLIGHT_QCOM_WLED=y
+
+# Panel source-driver bias rails: the PMI8950 (SPMI USID 3) LAB/IBB boost
+# converters generate the ~5.5 V / ~5.7 V the ILI9885 source drivers need
+# (stock t401 qcom,panel-supply-entries "lab"/"ibb").  pmi8950.dtsi already
+# carries the labibb node (compatible "qcom,pmi8950-lab-ibb" /
+# "qcom,pmi8998-lab-ibb", the latter matching the in-tree driver), but the
+# driver was never enabled -- so with the backlight on and the DCS logic
+# powered the panel still showed black: its source drivers were unpowered.
+# board.dts makes lab/ibb always-on at the stock LCD voltages.
+CONFIG_REGULATOR_QCOM_LABIBB=y
+
+# Hardware buttons: pm8937 PON (pwrkey = Power, resin = Volume Down) and
+# reboot-mode; defconfig leaves QCOM_PON as =m.  GPIO keys (Volume Up) and
+# PM8941_PWRKEY are already built-in.
+CONFIG_POWER_RESET_QCOM_PON=y
+
+# WCNSS (Pronto v3) WiFi + Bluetooth (wcn36xx + btqcomsmd).  defconfig
+# ships these (and RFKILL/PIL_INFO/RPROC_COMMON) as modules; this image
+# carries no modules, so pin them =y to avoid the olddefconfig =m cap.
+CONFIG_RFKILL=y
+CONFIG_RPMSG_QCOM_GLINK=y
+CONFIG_RPMSG_QCOM_GLINK_SMEM=y
+CONFIG_QCOM_PIL_INFO=y
+CONFIG_QCOM_RPROC_COMMON=y
+CONFIG_QCOM_SYSMON=y
+CONFIG_QRTR=y
+CONFIG_QRTR_SMD=y
+CONFIG_QCOM_WCNSS_PIL=y
+CONFIG_QCOM_WCNSS_CTRL=y
+CONFIG_CFG80211=y
+CONFIG_MAC80211=y
+CONFIG_CRYPTO_CCM=y
+CONFIG_CRYPTO_GCM=y
+CONFIG_CRYPTO_ECDH=y
+CONFIG_WCN36XX=y
+CONFIG_BT=y
+CONFIG_BT_QCOMSMD=y
+
+# Trim unused server/desktop subsystems to leave ample room in the 44 MiB
+# uncompressed Image budget for ADSP/QDSP6/ALSA.
+CONFIG_XEN=n
+CONFIG_ACPI=n
+CONFIG_EFI=n
+CONFIG_VIRTUALIZATION=n
+CONFIG_PCI=n
+CONFIG_ATA=n
+CONFIG_VFIO=n
+
+# Audio / Microphone: QDSP6 ADSP remoteproc (remoteproc@c200000) + APR +
+# Q6CORE/Q6AFE/Q6ASM/Q6ADM + WCD analog/digital codecs.
+CONFIG_QCOM_Q6V5_COMMON=y
+CONFIG_QCOM_Q6V5_PAS=y
+CONFIG_QCOM_APR=y
+CONFIG_SOUND=y
+CONFIG_SND=y
+CONFIG_SND_SOC=y
+CONFIG_SND_SOC_QCOM=y
+CONFIG_SND_SOC_QDSP6_COMMON=y
+CONFIG_SND_SOC_QDSP6_CORE=y
+CONFIG_SND_SOC_QDSP6_AFE=y
+CONFIG_SND_SOC_QDSP6_AFE_CLOCKS=y
+CONFIG_SND_SOC_QDSP6_AFE_DAI=y
+CONFIG_SND_SOC_QDSP6_ASM=y
+CONFIG_SND_SOC_QDSP6_ASM_DAI=y
+CONFIG_SND_SOC_QDSP6_ADM=y
+CONFIG_SND_SOC_QDSP6_ROUTING=y
+CONFIG_SND_SOC_QDSP6=y
+CONFIG_SND_SOC_MSM8916_WCD_ANALOG=y
+CONFIG_SND_SOC_MSM8916_WCD_DIGITAL=y
+CONFIG_SND_SOC_QCOM_COMMON=y
+CONFIG_SOUNDWIRE=y
+CONFIG_SND_SOC_QDSP6_USB=n
+CONFIG_SND_SOC_QCOM_SDW=y
+CONFIG_SND_SOC_SM8250=y

@@ -61,8 +61,13 @@ if [ -f /run/wpa_supplicant.pid ] &&
    kill -0 "$(cat /run/wpa_supplicant.pid 2>/dev/null)" 2>/dev/null; then
 	:
 else
-	"$WPA" -B -P /run/wpa_supplicant.pid -D nl80211 -i "$IFACE" \
-		-c "$CONF" -f /tmp/wpa_supplicant.log
+	if "$WPA" -h 2>&1 | grep -q -- '  -f ='; then
+		"$WPA" -B -P /run/wpa_supplicant.pid -D nl80211 -i "$IFACE" \
+			-c "$CONF" -f /tmp/wpa_supplicant.log
+	else
+		"$WPA" -B -P /run/wpa_supplicant.pid -D nl80211 -i "$IFACE" \
+			-c "$CONF"
+	fi
 fi
 
 if [ -n "$WPA_CLI" ]; then

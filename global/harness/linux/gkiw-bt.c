@@ -43,8 +43,8 @@ struct sockaddr_hci {
 
 /* Must match include/net/bluetooth/hci_sock.h (32-bit: unsigned long = 4). */
 struct hci_filter {
-	unsigned long type_mask;
-	unsigned long event_mask[2];
+	uint32_t type_mask;
+	uint32_t event_mask[2];
 	unsigned short opcode;
 };
 
@@ -95,7 +95,7 @@ static int hci_open(int dev)
 	if (!use_user_channel) {
 		struct hci_filter flt = {
 			.type_mask = 1UL << HCI_EVENT_PKT,
-			.event_mask = { ~0UL, ~0UL },
+			.event_mask = { ~0U, ~0U },
 			.opcode = 0,
 		};
 

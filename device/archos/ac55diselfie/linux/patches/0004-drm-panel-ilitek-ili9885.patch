@@ -1,0 +1,369 @@
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+index 67fc67134..854df9ef4 100644
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -370,6 +370,16 @@ config DRM_PANEL_ILITEK_ILI9881C
+ 	  Say Y if you want to enable support for panels based on the
+ 	  Ilitek ILI9881c controller.
+ 
++config DRM_PANEL_ILITEK_ILI9885
++	tristate "Ilitek ILI9885-based panels"
++	depends on OF
++	depends on DRM_MIPI_DSI
++	depends on BACKLIGHT_CLASS_DEVICE
++	help
++	  Say Y if you want to enable support for panels based on the
++	  Ilitek ILI9885 controller (Archos 55 Diamond Selfie TXD
++	  t550qzpa-s16 1080x1920 video-mode panel).
++
+ config DRM_PANEL_ILITEK_ILI9882T
+ 	tristate "Ilitek ILI9882t-based panels"
+ 	depends on OF
+diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+index 3b523cf37..f178d4919 100644
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -38,6 +38,7 @@ obj-$(CONFIG_DRM_PANEL_ILITEK_ILI9806E_DSI) += panel-ilitek-ili9806e-dsi.o
+ obj-$(CONFIG_DRM_PANEL_ILITEK_ILI9806E_SPI) += panel-ilitek-ili9806e-spi.o
+ obj-$(CONFIG_DRM_PANEL_ILITEK_ILI9881C) += panel-ilitek-ili9881c.o
+ obj-$(CONFIG_DRM_PANEL_ILITEK_ILI9882T) += panel-ilitek-ili9882t.o
++obj-$(CONFIG_DRM_PANEL_ILITEK_ILI9885) += panel-ilitek-ili9885.o
+ obj-$(CONFIG_DRM_PANEL_INNOLUX_EJ030NA) += panel-innolux-ej030na.o
+ obj-$(CONFIG_DRM_PANEL_INNOLUX_P079ZCA) += panel-innolux-p079zca.o
+ obj-$(CONFIG_DRM_PANEL_JADARD_JD9365DA_H3) += panel-jadard-jd9365da-h3.o
+diff --git a/drivers/gpu/drm/panel/panel-ilitek-ili9885.c b/drivers/gpu/drm/panel/panel-ilitek-ili9885.c
+new file mode 100644
+index 000000000..949a6d7cb
+--- /dev/null
++++ b/drivers/gpu/drm/panel/panel-ilitek-ili9885.c
+@@ -0,0 +1,330 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Ilitek ILI9885 MIPI-DSI video-mode panel driver.
++ *
++ * Used by the Archos 55 Diamond Selfie (AC55DISELFIE, MSM8937) with the
++ * TXD t550qzpa-s16 1080x1920 panel.  The DCS init sequence below was
++ * decoded from the stock QRD t401 DTB blob
++ * qcom,mdss_dsi_txd_t550qzpa_s16_ili9885_1080p_video /
++ * qcom,mdss-dsi-on-command.  The qcom mdss on-command entry format is
++ * [type][01][00 00][delay u16 LE][len incl. cmd][cmd][data len-1], with
++ * type 0x29 = DCS long write and 0x05 = DCS short write; the trailing
++ * zero parameter of the stock sleep-out/display-on entries is dropped
++ * here (plain DCS short writes).
++ */
++
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/gpio/consumer.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regulator/consumer.h>
++#include <linux/string.h>
++
++#include <drm/drm_mipi_dsi.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_of.h>
++#include <drm/drm_panel.h>
++#include <drm/drm_print.h>
++
++#include <video/mipi_display.h>
++
++/* Init sequence decoded from the stock t401 DTB qcom,mdss-dsi-on-command
++ * blob (qcom mdss format: [type][01][00 00][delay u16 LE][len incl cmd]
++ * [cmd][data len-1]; type 0x29 = DCS long write, 0x05 = short write).
++ * The trailing zero parameter of the stock sleep-out/display-on entries
++ * is dropped here: plain DCS short writes. */
++static const u8 ili9885_cmd00_data[] = {
++	0x98, 0x85, 0x0a,
++};
++static const u8 ili9885_cmd01_data[] = {
++	0x70, 0x19, 0x23, 0x00, 0x0f, 0x0f, 0x00,
++};
++static const u8 ili9885_cmd02_data[] = {
++	0x55, 0x05, 0x34, 0x6b, 0x67, 0xc0,
++};
++static const u8 ili9885_cmd03_data[] = {
++	0x13, 0x13, 0xea, 0x22,
++};
++static const u8 ili9885_cmd04_data[] = {
++	0x33, 0x33, 0x05, 0x03, 0x59, 0x59, 0x22, 0x26, 0x22,
++};
++static const u8 ili9885_cmd05_data[] = {
++	0x8b, 0x00, 0x00, 0x00, 0x01, 0x83, 0x01, 0x83, 0x01, 0x83,
++};
++static const u8 ili9885_cmd06_data[] = {
++	0x76, 0x1e, 0x32, 0x00, 0x46, 0x00, 0x02,
++};
++static const u8 ili9885_cmd07_data[] = {
++	0x8f, 0x05, 0x52, 0x13, 0xe1, 0x33, 0x5b, 0x09,
++};
++static const u8 ili9885_cmd08_data[] = {
++	0x00, 0x00, 0x08, 0x17, 0x23, 0x65, 0x77, 0x44, 0x87, 0x00, 0x00, 0x09,
++};
++static const u8 ili9885_cmd09_data[] = {
++	0x9b, 0xc7, 0x73, 0x00, 0x58, 0x55, 0x55, 0x55, 0x55, 0x54, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x25, 0x4d, 0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0x55,
++	0x55, 0x55, 0x55, 0x32, 0x77, 0x55, 0x43, 0x55, 0x5e, 0xff, 0x55,
++};
++static const u8 ili9885_cmd10_data[] = {
++	0x36, 0x36, 0xa1, 0xf6, 0xf6, 0x47, 0x07, 0x55, 0x15, 0x63, 0x23, 0x71,
++	0x31, 0x6e, 0x36, 0x85, 0x36, 0x36, 0x36, 0x36, 0x36, 0x36, 0xa8, 0xf6,
++	0xf6, 0x4e, 0x0e, 0x5c, 0x1c, 0x6a, 0x2a, 0x78, 0x38, 0x76, 0x35, 0x8c,
++	0x36, 0x36, 0x36, 0x36, 0x18, 0x70, 0x61, 0x00, 0x4e, 0xbb, 0x70, 0x80,
++	0x00, 0x4e, 0xbb, 0xf7, 0x00, 0x4e, 0xbb, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x07,
++};
++static const u8 ili9885_cmd11_data[] = {
++	0x51, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x96, 0x95, 0x10, 0x11, 0x00, 0x0a,
++	0x00, 0x0f, 0x00, 0x00, 0x00, 0x70, 0x01, 0x10, 0x00, 0x40, 0x80, 0xc0,
++	0x00, 0x00, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xcc, 0xcc,
++	0x22, 0x33, 0x33, 0x00, 0x11, 0x00, 0x11, 0x00, 0x11, 0x00, 0x11, 0xcc,
++	0xdd, 0x22, 0xcc, 0xcc, 0xcc, 0xcc,
++};
++static const u8 ili9885_cmd12_data[] = {
++	0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
++};
++static const u8 ili9885_cmd13_data[] = {
++	0x22, 0x10, 0x02, 0x02, 0x0f, 0x40, 0x00, 0x07, 0x00, 0x04, 0x00, 0x00,
++	0xc0, 0xb9, 0x77, 0x00, 0x55, 0x05, 0x1f,
++};
++static const u8 ili9885_cmd14_data[] = {
++	0x00, 0x77, 0x00, 0x77, 0x00, 0x75, 0x00, 0xc2, 0x00, 0xda, 0x00, 0xee,
++	0x00, 0xff, 0x01, 0x0e, 0x01, 0x1b, 0x01, 0x47, 0x01, 0x6b, 0x01, 0xa1,
++	0x01, 0xcc, 0x02, 0x0f, 0x02, 0x46, 0x02, 0x47, 0x02, 0x7a, 0x02, 0xb2,
++	0x02, 0xd6, 0x03, 0x06, 0x03, 0x25, 0x03, 0x4c, 0x03, 0x58, 0x03, 0x65,
++	0x03, 0x74, 0x03, 0x86, 0x03, 0xa8, 0x03, 0xab, 0x03, 0xc4, 0x03, 0xd0,
++	0x00, 0x18, 0x00, 0x77, 0x00, 0x75, 0x00, 0xc2, 0x00, 0xda, 0x00, 0xee,
++	0x00, 0xff, 0x01, 0x0e, 0x01, 0x1b, 0x01, 0x47, 0x01, 0x6b, 0x01, 0xa1,
++	0x01, 0xcc, 0x02, 0x0f, 0x02, 0x46, 0x02, 0x47, 0x02, 0x7a, 0x02, 0xb2,
++	0x02, 0xd6, 0x03, 0x06, 0x03, 0x25, 0x03, 0x4c, 0x03, 0x58, 0x03, 0x65,
++	0x03, 0x74, 0x03, 0x86, 0x03, 0xa8, 0x03, 0xab, 0x03, 0xc4, 0x03, 0xd0,
++	0x01, 0x01,
++};
++static const u8 ili9885_cmd15_data[] = {
++	0x00, 0x47, 0x00, 0x70, 0x00, 0x9e, 0x00, 0xbe, 0x00, 0xd6, 0x00, 0xeb,
++	0x00, 0xfd, 0x01, 0x0d, 0x01, 0x1c, 0x01, 0x4c, 0x01, 0x72, 0x01, 0xac,
++	0x01, 0xda, 0x02, 0x20, 0x02, 0x58, 0x02, 0x5a, 0x02, 0x90, 0x02, 0xcf,
++	0x02, 0xf8, 0x03, 0x2d, 0x03, 0x4e, 0x03, 0x79, 0x03, 0x86, 0x03, 0x93,
++	0x03, 0x9f, 0x03, 0xae, 0x03, 0xbd, 0x03, 0xc7, 0x03, 0xcd, 0x03, 0xd0,
++	0x00, 0x47, 0x00, 0x70, 0x00, 0x9e, 0x00, 0xbe, 0x00, 0xd6, 0x00, 0xeb,
++	0x00, 0xfd, 0x01, 0x0d, 0x01, 0x1c, 0x01, 0x4c, 0x01, 0x72, 0x01, 0xac,
++	0x01, 0xda, 0x02, 0x20, 0x02, 0x58, 0x02, 0x5a, 0x02, 0x90, 0x02, 0xcf,
++	0x02, 0xf8, 0x03, 0x2d, 0x03, 0x4e, 0x03, 0x79, 0x03, 0x86, 0x03, 0x93,
++	0x03, 0x9f, 0x03, 0xae, 0x03, 0xbd, 0x03, 0xc7, 0x03, 0xcd, 0x03, 0xd0,
++	0x01, 0x01,
++};
++
++struct ili9885_cmd {
++	u8	cmd;
++	u16	delay_ms;
++	u8	len;
++	const u8 *data;
++};
++
++static const struct ili9885_cmd ili9885_init[] = {
++	{ 0xb0, 120,   3, ili9885_cmd00_data },
++	{ 0xc4,   0,   7, ili9885_cmd01_data },
++	{ 0xd0,   0,   6, ili9885_cmd02_data },
++	{ 0xd2,   0,   4, ili9885_cmd03_data },
++	{ 0xd3,   0,   9, ili9885_cmd04_data },
++	{ 0xd5,   0,  10, ili9885_cmd05_data },
++	{ 0xec,   0,   7, ili9885_cmd06_data },
++	{ 0xef,   0,   8, ili9885_cmd07_data },
++	{ 0xd6,   0,  12, ili9885_cmd08_data },
++	{ 0xeb,   0,  35, ili9885_cmd09_data },
++	{ 0xe5,   0,  73, ili9885_cmd10_data },
++	{ 0xea,   0,  66, ili9885_cmd11_data },
++	{ 0xed,   0,  23, ili9885_cmd12_data },
++	{ 0xee,   0,  19, ili9885_cmd13_data },
++	{ 0xc7,   0, 122, ili9885_cmd14_data },
++	{ 0xc7,   0, 122, ili9885_cmd15_data },
++	{ 0x11, 120,   0, NULL },
++	{ 0x29,  20,   0, NULL },
++};
++
++struct ili9885 {
++	struct drm_panel	panel;
++	struct mipi_dsi_device	*dsi;
++	struct regulator	*power;
++	struct gpio_desc	*reset_gpio;
++};
++
++#define to_ili9885(x)	container_of(x, struct ili9885, panel)
++
++static int ili9885_prepare(struct drm_panel *panel)
++{
++	struct ili9885 *ctx = to_ili9885(panel);
++	struct mipi_dsi_multi_context mctx = { .dsi = ctx->dsi };
++	unsigned int i;
++	int ret;
++
++	ret = regulator_enable(ctx->power);
++	if (ret)
++		return ret;
++
++	msleep(10);
++
++	/* Stock t401 qcom,mdss-dsi-reset-sequence = <1 20 0 20 1 120>
++	 * (active-low reset-gpios: 0 = deasserted/high, 1 = asserted/low).
++	 */
++	if (ctx->reset_gpio) {
++		gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++		msleep(20);
++		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++		msleep(20);
++		gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++		msleep(120);
++	}
++
++	for (i = 0; i < ARRAY_SIZE(ili9885_init); i++) {
++		const struct ili9885_cmd *cmd = &ili9885_init[i];
++		u8 buf[124];
++
++		buf[0] = cmd->cmd;
++		if (cmd->len) {
++			memcpy(buf + 1, cmd->data, cmd->len);
++			mipi_dsi_generic_write_multi(&mctx, buf, cmd->len + 1);
++		} else {
++			mipi_dsi_dcs_write_buffer_multi(&mctx, buf, 1);
++		}
++		if (mctx.accum_err) {
++			DRM_DEV_ERROR(&ctx->dsi->dev,
++				      "ili9885: cmd %u (%#04x) failed: %d\n",
++				      i, cmd->cmd, mctx.accum_err);
++			goto disable_power;
++		}
++
++		if (cmd->delay_ms)
++			mipi_dsi_msleep(&mctx, cmd->delay_ms);
++	}
++
++	if (mctx.accum_err)
++		goto disable_power;
++
++	return 0;
++
++disable_power:
++	if (ctx->reset_gpio)
++		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	regulator_disable(ctx->power);
++	return mctx.accum_err;
++}
++
++static int ili9885_unprepare(struct drm_panel *panel)
++{
++	struct ili9885 *ctx = to_ili9885(panel);
++
++	if (ctx->reset_gpio)
++		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++
++	regulator_disable(ctx->power);
++
++	return 0;
++}
++
++static const struct drm_display_mode ili9885_mode = {
++	.clock = 146183,
++	.hdisplay = 1080,
++	.hsync_start = 1080 + 70,
++	.hsync_end = 1080 + 70 + 18,
++	.htotal = 1080 + 70 + 18 + 70,
++	.vdisplay = 1920,
++	.vsync_start = 1920 + 24,
++	.vsync_end = 1920 + 24 + 8,
++	.vtotal = 1920 + 24 + 8 + 16,
++	.type = DRM_MODE_TYPE_DRIVER,
++};
++
++static int ili9885_get_modes(struct drm_panel *panel,
++			     struct drm_connector *connector)
++{
++	struct drm_display_mode *mode;
++
++	mode = drm_mode_duplicate(connector->dev, &ili9885_mode);
++	if (!mode)
++		return 0;
++
++	drm_mode_set_name(mode);
++	drm_mode_probed_add(connector, mode);
++
++	return 1;
++}
++
++static const struct drm_panel_funcs ili9885_funcs = {
++	.prepare	= ili9885_prepare,
++	.unprepare	= ili9885_unprepare,
++	.get_modes	= ili9885_get_modes,
++};
++
++static int ili9885_dsi_probe(struct mipi_dsi_device *dsi)
++{
++	struct ili9885 *ctx;
++	int ret;
++
++	ctx = devm_drm_panel_alloc(&dsi->dev, struct ili9885, panel,
++				   &ili9885_funcs, DRM_MODE_CONNECTOR_DSI);
++	if (IS_ERR(ctx))
++		return PTR_ERR(ctx);
++
++	mipi_dsi_set_drvdata(dsi, ctx);
++	ctx->dsi = dsi;
++
++	ctx->power = devm_regulator_get(&dsi->dev, "power");
++	if (IS_ERR(ctx->power))
++		return dev_err_probe(&dsi->dev, PTR_ERR(ctx->power),
++				     "couldn't get the power regulator\n");
++
++	ctx->reset_gpio = devm_gpiod_get_optional(&dsi->dev, "reset",
++						  GPIOD_OUT_LOW);
++	if (IS_ERR(ctx->reset_gpio))
++		return dev_err_probe(&dsi->dev, PTR_ERR(ctx->reset_gpio),
++				     "couldn't get the reset gpio\n");
++
++	ctx->panel.prepare_prev_first = true;
++
++	ret = drm_panel_of_backlight(&ctx->panel);
++	if (ret)
++		return ret;
++
++	drm_panel_add(&ctx->panel);
++
++	/* stock t401: burst video mode, h-sync pulse, LP init cmds, RGB888, 4 lanes */
++	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
++			  MIPI_DSI_MODE_VIDEO_SYNC_PULSE | MIPI_DSI_MODE_LPM;
++	dsi->format = MIPI_DSI_FMT_RGB888;
++	dsi->lanes = 4;
++
++	return mipi_dsi_attach(dsi);
++}
++
++static void ili9885_dsi_remove(struct mipi_dsi_device *dsi)
++{
++	struct ili9885 *ctx = mipi_dsi_get_drvdata(dsi);
++
++	mipi_dsi_detach(dsi);
++	drm_panel_remove(&ctx->panel);
++}
++
++static const struct of_device_id ili9885_of_match[] = {
++	{ .compatible = "ilitek,ili9885" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ili9885_of_match);
++
++static struct mipi_dsi_driver ili9885_dsi_driver = {
++	.probe		= ili9885_dsi_probe,
++	.remove		= ili9885_dsi_remove,
++	.driver = {
++		.name		= "panel-ilitek-ili9885",
++		.of_match_table	= ili9885_of_match,
++	},
++};
++module_mipi_dsi_driver(ili9885_dsi_driver);
++
++MODULE_DESCRIPTION("Ilitek ILI9885 DSI panel driver");
++MODULE_AUTHOR("Archos 55 Diamond Selfie bring-up");
++MODULE_LICENSE("GPL v2");

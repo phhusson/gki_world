@@ -6,7 +6,8 @@
  * eMMC on SDCC1 (HS400), microSD on SDCC2, the RPM regulators those
  * need, PM8937/PMI8950 battery monitoring + charge control (out-of-tree
  * qcom-pmi8950-fg, device patch 0002), the display pipeline (MDP5 + DSI
- * host + PHY, panel pending), and ramoops/pstore.  WiFi/BT and the modem
+ * host + PHY + ILI9885 panel + PMI8950 WLED4 backlight), and
+ * ramoops/pstore.  WiFi/BT and the modem
  * are deliberately not populated yet.
  *
  * Board IDs come from the stock QRD SKU1 DTB (msm-id 0x126, board-id
@@ -19,8 +20,13 @@
 
 #include <dt-bindings/arm/qcom,ids.h>
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/soc/qcom,apr.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
+#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
 
 #include "msm8937.dtsi"
 #include "pm8937.dtsi"
@@ -51,6 +57,19 @@
 		regulator-max-microvolt = <3700000>;
 		regulator-always-on;
 		regulator-boot-on;
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-0 = <&gpio_keys_default>;
+		pinctrl-names = "default";
+
+		key-volup {
+			label = "Volume Up";
+			linux,code = <KEY_VOLUMEUP>;
+			gpios = <&tlmm 91 GPIO_ACTIVE_LOW>;
+			debounce-interval = <15>;
+		};
 	};
 };
 
@@ -172,6 +191,23 @@
 		gauge@4000 {
 			compatible = "qcom,pmi8950-fg";
 			reg = <0x4000>;
+
+			/*
+			 * FG SOC interrupts, mirroring the stock DTB's
+			 * qcom,fg-soc@4000 node (ids 0-6).  The gauge
+			 * asserts them for SOC/charge events; the driver
+			 * claims them with a no-op handler (state is read
+			 * on demand) so the qpnpint ack flow clears the
+			 * latches -- an unclaimed SPMI APID would storm
+			 * the periph IRQ line on the first event.
+			 */
+			interrupts = <0x2 0x40 0x0 0x2>, <0x2 0x40 0x1 0x2>,
+				     <0x2 0x40 0x2 0x2>, <0x2 0x40 0x3 0x2>,
+				     <0x2 0x40 0x4 0x2>, <0x2 0x40 0x5 0x2>,
+				     <0x2 0x40 0x6 0x2>;
+			interrupt-names = "high-soc", "low-soc", "full-soc",
+					  "empty-soc", "delta-soc",
+					  "first-est-done", "update-soc";
 			/*
 			 * Stock itech-3000mah battery profile (qcom,fg-profile-data
 			 * from the QRD DTB in the Archos OTA boot.img; the Archos
@@ -187,6 +223,103 @@
 			>;
 		};
 	};
+
+	/*
+	 * PMI8950 secondary SPMI slave (USID 3): pmi8950.dtsi already
+	 * describes it -- labibb boost regulators (driver not built, so
+	 * the node stays inert), a PWM, and the WLED4 backlight at
+	 * control page 0xd8 / sink page 0xd9 (the 2ndstage U-Boot
+	 * addresses the same sink page for its brightness helpers).
+	 * Enable the WLED4 node: qcom-spmi-pmic hands it the PMIC-wide
+	 * regmap and the in-tree qcom-wled driver binds it as the panel
+	 * backlight.  Keep the dtsi OVP/short interrupts: they route
+	 * through the arbiter's qpnpint irq domain (the spmi node is the
+	 * first #interrupt-cells ancestor), and the driver's handlers
+	 * ack the latch.  Without them the WLED APID stays unclaimed and
+	 * its first interrupt storms the periph IRQ line.
+	 */
+	pmic@1 {
+		pm8937_codec: audio-codec@f000 {
+			compatible = "qcom,pm8950-wcd-analog-codec";
+			reg = <0xf000>;
+			interrupt-parent = <&spmi_bus>;
+			interrupts = <0x1 0xf0 0x0 IRQ_TYPE_NONE>,
+				     <0x1 0xf0 0x1 IRQ_TYPE_NONE>,
+				     <0x1 0xf0 0x2 IRQ_TYPE_NONE>,
+				     <0x1 0xf0 0x3 IRQ_TYPE_NONE>,
+				     <0x1 0xf0 0x4 IRQ_TYPE_NONE>,
+				     <0x1 0xf0 0x5 IRQ_TYPE_NONE>,
+				     <0x1 0xf0 0x6 IRQ_TYPE_NONE>,
+				     <0x1 0xf0 0x7 IRQ_TYPE_NONE>,
+				     <0x1 0xf1 0x0 IRQ_TYPE_NONE>,
+				     <0x1 0xf1 0x1 IRQ_TYPE_NONE>,
+				     <0x1 0xf1 0x2 IRQ_TYPE_NONE>,
+				     <0x1 0xf1 0x3 IRQ_TYPE_NONE>,
+				     <0x1 0xf1 0x4 IRQ_TYPE_NONE>,
+				     <0x1 0xf1 0x5 IRQ_TYPE_NONE>;
+			interrupt-names = "cdc_spk_cnp_int",
+					  "cdc_spk_clip_int",
+					  "cdc_spk_ocp_int",
+					  "mbhc_ins_rem_det1",
+					  "mbhc_but_rel_det",
+					  "mbhc_but_press_det",
+					  "mbhc_ins_rem_det",
+					  "mbhc_switch_int",
+					  "cdc_ear_ocp_int",
+					  "cdc_hphr_ocp_int",
+					  "cdc_hphl_ocp_det",
+					  "cdc_ear_cnp_int",
+					  "cdc_hphr_cnp_int",
+					  "cdc_hphl_cnp_int";
+			#sound-dai-cells = <1>;
+			qcom,micbias-lvl = <2800>;
+			vdd-cdc-io-supply = <&pm8937_l5>;
+			vdd-cdc-tx-rx-cx-supply = <&pm8937_s4>;
+			vdd-micbias-supply = <&pm8937_l13>;
+			status = "okay";
+		};
+	};
+
+	pmic@3 {
+		pmi8950_wled: leds@d800 {
+			status = "okay";
+			/* Stock t401: qcom,led-strings-list = [00 01], ovp 29.5 V,
+			 * ilim 980 mA, fs_curr 20 mA, switch freq 800 kHz.
+			 * Leaving enabled-strings unset enables unused strings and
+			 * storms wled_ovp_irq (~43k IRQs/s). */
+			qcom,enabled-strings = <0 1>;
+			qcom,ovp-millivolt = <29500>;
+			qcom,current-boost-limit = <970>;
+			qcom,current-limit-microamp = <20000>;
+			qcom,switching-freq = <800>;
+			/* 12-bit sink registers, 0xfff max (stock t401
+			 * bl-max-level); light up at ~50% when the panel
+			 * enables. */
+			default-brightness = <2048>;
+		};
+	};
+};
+
+/*
+ * PMI8950 LAB/IBB boost rails feed the ILI9885 source drivers (stock t401
+ * panel-supply "lab"/"ibb", init-lcd 5.5 V / 5.7 V).  pmi8950.dtsi carries
+ * the labibb node; CONFIG_REGULATOR_QCOM_LABIBB (now built) binds it via the
+ * "qcom,pmi8998-lab-ibb" fallback compatible.  Force both always-on at the
+ * stock LCD voltages so the panel source drivers are powered for the display
+ * (previously unpowered: backlight on, DCS logic alive, but black screen).
+ */
+&lab {
+	regulator-always-on;
+	regulator-boot-on;
+	regulator-min-microvolt = <5500000>;
+	regulator-max-microvolt = <5500000>;
+};
+
+&ibb {
+	regulator-always-on;
+	regulator-boot-on;
+	regulator-min-microvolt = <5700000>;
+	regulator-max-microvolt = <5700000>;
 };
 
 /* eMMC on SDCC1 (stock: VCC 2.9 V on L8, VCCQ 1.8 V on L5, HS400 1.8 V). */
@@ -314,12 +447,18 @@
  * controller and DSI host 0 with its 28nm PHY.  All exist in
  * msm8937.dtsi but ship disabled; mdp carries no status of its own and
  * follows the mdss parent, so only mdss/dsi0/phy need enabling (dsi1
- * stays off -- the panel hangs off dsi0).  No panel bridge is attached to
- * the DSI output yet (mdss_dsi0_out has no remote-endpoint), so dsi_bind
- * has nothing to attach and the DRM card registers only once a panel
- * bridge lands; this step brings the MDP/DSI/PHY hardware up (clocks,
- * PHY PLLs, IRQs) and proves the pipeline probes.  The backlight is the
- * PMI8950 WLED4 (2ndstage "gkiw backlight"), handled with the panel work.
+ * stays off -- the panel hangs off dsi0).
+ *
+ * Panel: TXD t550qzpa-s16 (Ilitek ILI9885), 1080x1920@60 video-mode
+ * burst, 4 lanes, RGB888.  The timing-only panel-simple descriptor
+ * (device patch 0004, compatible "ilitek,ili9885") relies on the LK-state
+ * bring-up: the stock LK leaves the panel powered and configured, so no
+ * DCS init sequence is sent -- mainline only re-establishes the DSI link
+ * and starts video with matching timing.  A proper ili9885 driver with
+ * the decoded init sequence is the follow-up.
+ *
+ * Backlight: PMI8950 WLED4 under the new pmic@3 SPMI node (see above);
+ * the panel framework enables it automatically at modeset.
  */
 &mdss {
 	status = "okay";
@@ -327,9 +466,47 @@
 
 &mdss_dsi0 {
 	status = "okay";
+
+	/* Stock t401 powers the DSI block from pm8937 L2 (1.2 V vdda),
+	 * L6 (1.8 V vddio) and L17 (2.8 V vdd).  Without L6 the DSI
+	 * PHY/ctrl analog is unpowered and the DSI PLL never locks. */
+	vdda-supply = <&pm8937_l2>;
+	vddio-supply = <&pm8937_l6>;
+	pinctrl-0 = <&mdss_dsi_active>;
+	pinctrl-1 = <&mdss_dsi_suspend>;
+	pinctrl-names = "default", "sleep";
+
+	panel@0 {
+		compatible = "ilitek,ili9885";
+		reg = <0>;
+
+		power-supply = <&pm8937_l17>;
+		reset-gpios = <&tlmm 60 GPIO_ACTIVE_LOW>;
+		backlight = <&pmi8950_wled>;
+
+		port {
+			panel0_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	remote-endpoint = <&panel0_in>;
+	/* lane_map_0123 (stock t401): logical->physical identity. */
+	data-lanes = <0 1 2 3>;
 };
 
 &mdss_dsi0_phy {
+	status = "okay";
+	/* Phy analog IO rail, stock t401 vddio-supply = pm8937 L6 (1.8 V);
+	 * enabled by msm_dsi_phy_enable before the PLL comes up. */
+	vddio-supply = <&pm8937_l6>;
+};
+
+/* Adreno 505 GPU (msm8937.dtsi defines gpu + adreno_smmu + gpu_opp_table). */
+&gpu {
 	status = "okay";
 };
 
@@ -346,6 +523,7 @@
 		vdd_s3-supply = <&vph_pwr>;
 		vdd_s4-supply = <&vph_pwr>;
 
+		vdd_l1_l19-supply = <&pm8937_s3>;
 		vdd_l2_l23-supply = <&pm8937_s3>;
 		vdd_l4_l5_l6_l7_l16-supply = <&pm8937_s4>;
 		vdd_l8_l11_l12_l17_l22-supply = <&vph_pwr>;
@@ -390,6 +568,11 @@
 		/* AW2013 VCC (chip power, 2.8 V); the Goodix touch AVDD28
 		 * (2.8 V analog) shares this rail when touch lands.  Stock
 		 * t401 sets l10 to 2.8 V. */
+		pm8937_l9: l9 {
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3300000>;
+		};
+
 		pm8937_l10: l10 {
 			regulator-min-microvolt = <2800000>;
 			regulator-max-microvolt = <2800000>;
@@ -408,6 +591,18 @@
 		pm8937_l13: l13 {
 			regulator-min-microvolt = <3075000>;
 			regulator-max-microvolt = <3075000>;
+		};
+
+		/* Display / panel VDD (stock t401: 2.8-2.9 V, init 2.8 V). */
+		pm8937_l17: l17 {
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2900000>;
+		};
+
+		/* WCNSS IRIS RF analog rail (stock t401: 1.225-1.35 V). */
+		pm8937_l19: l19 {
+			regulator-min-microvolt = <1225000>;
+			regulator-max-microvolt = <1350000>;
 		};
 	};
 };
@@ -432,5 +627,246 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-up;
+	};
+
+	/*
+	 * Stock t401 pmx_mdss mdss_dsi_active/suspend: gpio60 is the panel
+	 * reset (controlled via reset-gpios on panel@0), gpio98 and gpio99
+	 * are driven high when the display is active.
+	 */
+	mdss_dsi_active: mdss-dsi-active-state {
+		pins = "gpio98", "gpio99";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+		output-high;
+	};
+
+	mdss_dsi_suspend: mdss-dsi-suspend-state {
+		pins = "gpio98", "gpio99";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		input-enable;
+	};
+
+	gpio_keys_default: gpio-keys-default-state {
+		pins = "gpio91";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	cdc_pdm_lines_active: cdc-pdm-lines-active-state {
+		pins = "gpio69", "gpio70", "gpio71", "gpio72", "gpio73", "gpio74";
+		function = "cdc_pdm0";
+		drive-strength = <8>;
+		bias-disable;
+	};
+};
+
+&pm8937_resin {
+	linux,code = <KEY_VOLUMEDOWN>;
+	status = "okay";
+};
+
+/*
+ * WCNSS (Pronto v3) WiFi + Bluetooth subsystem.  Stock t401 rails:
+ * vddpx/vdddig on L5 (1.8 V), vddxo on L7 (1.8 V), vddrfa on L19
+ * (1.225-1.35 V), vddpa on L9 (3.0-3.3 V).
+ */
+&wcnss {
+	vddpx-supply = <&pm8937_l5>;
+	status = "okay";
+};
+
+&wcnss_iris {
+	compatible = "qcom,wcn3620";
+	vddxo-supply = <&pm8937_l7>;
+	vddrfa-supply = <&pm8937_l19>;
+	vddpa-supply = <&pm8937_l9>;
+	vdddig-supply = <&pm8937_l5>;
+};
+
+&wcnss_mem {
+	status = "okay";
+};
+
+&wcnss_bt {
+	/* Factory BD_ADDR from /persist/bluetooth/.bt_nv.bin (LSB-first):
+	 * f0:9a:51:0e:d0:e4.
+	 */
+	local-bd-address = [e4 d0 0e 51 9a f0];
+};
+
+&wcnss_wifi {
+	/* Derived from factory BT BD_ADDR - 1 (same Archos OUI f0:9a:51;
+	 * WCNSS_qcom_wlan_nv.bin carries no MAC and modem NV#4678 is not
+	 * yet queried).
+	 */
+	local-mac-address = [f0 9a 51 0e d0 e3];
+};
+
+/*
+ * ADSP / LPASS (QDSP6) remoteproc for audio (microphone/speaker/headset).
+ * Stock t401: qcom,lpass@c200000, GIC 293 (0x125), SMD edge 1 IRQ 289
+ * (0x121) bitmask 0x100 (apcs1 8), remote-pid 2, firmware "adsp.mdt".
+ */
+&adsp_mem {
+	status = "okay";
+};
+
+&soc {
+	lpass: remoteproc@c200000 {
+		compatible = "qcom,msm8953-adsp-pil";
+		reg = <0x0c200000 0x100>;
+
+		interrupts-extended = <&intc GIC_SPI 293 IRQ_TYPE_EDGE_RISING>,
+				      <&adsp_smp2p_in 0 IRQ_TYPE_EDGE_RISING>,
+				      <&adsp_smp2p_in 1 IRQ_TYPE_EDGE_RISING>,
+				      <&adsp_smp2p_in 2 IRQ_TYPE_EDGE_RISING>,
+				      <&adsp_smp2p_in 3 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "wdog", "fatal", "ready",
+				  "handover", "stop-ack";
+
+		clocks = <&rpmcc RPM_SMD_XO_CLK_SRC>;
+		clock-names = "xo";
+
+		power-domains = <&rpmpd RPMPD_VDDCX>;
+		power-domain-names = "cx";
+
+		memory-region = <&adsp_mem>;
+
+		qcom,smem-states = <&adsp_smp2p_out 0>;
+		qcom,smem-state-names = "stop";
+
+		smd-edge {
+			interrupts = <GIC_SPI 289 IRQ_TYPE_EDGE_RISING>;
+			label = "lpass";
+			mboxes = <&apcs1 8>;
+			qcom,smd-edge = <1>;
+			qcom,remote-pid = <2>;
+
+			apr {
+				compatible = "qcom,apr-v2";
+				qcom,smd-channels = "apr_audio_svc";
+				qcom,domain = <APR_DOMAIN_ADSP>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				q6core: service@3 {
+					reg = <APR_SVC_ADSP_CORE>;
+					compatible = "qcom,q6core";
+				};
+
+				q6afe: service@4 {
+					compatible = "qcom,q6afe";
+					reg = <APR_SVC_AFE>;
+					q6afedai: dais {
+						compatible = "qcom,q6afe-dais";
+						#address-cells = <1>;
+						#size-cells = <0>;
+						#sound-dai-cells = <1>;
+
+						dai@16 {
+							reg = <PRIMARY_MI2S_RX>;
+							qcom,sd-lines = <0 1>;
+						};
+						dai@21 {
+							reg = <TERTIARY_MI2S_TX>;
+							qcom,sd-lines = <0 1>;
+						};
+					};
+
+					q6afecc: clock-controller {
+						compatible = "qcom,q6afe-clocks";
+						#clock-cells = <2>;
+					};
+				};
+
+				q6asm: service@7 {
+					compatible = "qcom,q6asm";
+					reg = <APR_SVC_ASM>;
+					q6asmdai: dais {
+						compatible = "qcom,q6asm-dais";
+						#address-cells = <1>;
+						#size-cells = <0>;
+						#sound-dai-cells = <1>;
+
+						dai@0 {
+							reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
+							direction = <Q6ASM_DAI_RX>;
+						};
+						dai@1 {
+							reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
+							direction = <Q6ASM_DAI_TX>;
+						};
+					};
+				};
+
+				q6adm: service@8 {
+					compatible = "qcom,q6adm";
+					reg = <APR_SVC_ADM>;
+					q6routing: routing {
+						compatible = "qcom,q6adm-routing";
+						#sound-dai-cells = <0>;
+					};
+				};
+			};
+		};
+	};
+
+	wcd_digital: audio-codec@c0f0000 {
+		compatible = "qcom,msm8916-wcd-digital-codec";
+		reg = <0x0c0f0000 0x400>;
+		clocks = <&q6afecc LPASS_CLK_ID_INTERNAL_DIGITAL_CODEC_CORE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+			 <&q6afecc LPASS_CLK_ID_MCLK_1 LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+		clock-names = "ahbix-clk", "mclk";
+		assigned-clocks = <&q6afecc LPASS_CLK_ID_MCLK_1 LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+		assigned-clock-rates = <9600000>;
+		#sound-dai-cells = <1>;
+		pinctrl-0 = <&cdc_pdm_lines_active>;
+		pinctrl-names = "default";
+		status = "okay";
+	};
+};
+
+&{/} {
+	sound {
+		compatible = "qcom,qrb2210-sndcard";
+		model = "ac55diselfie";
+		widgets =
+			"Microphone", "Handset Mic",
+			"Microphone", "Headset Mic";
+		audio-routing =
+			"AMIC1", "MIC BIAS Internal1",
+			"AMIC2", "MIC BIAS Internal2";
+
+		mm1-dai-link {
+			link-name = "MultiMedia1";
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
+			};
+		};
+
+		mm2-dai-link {
+			link-name = "MultiMedia2";
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
+			};
+		};
+
+		ter-mi2s-tx-dai-link {
+			link-name = "Tertiary MI2S Capture";
+			cpu {
+				sound-dai = <&q6afedai TERTIARY_MI2S_TX>;
+			};
+			platform {
+				sound-dai = <&q6routing>;
+			};
+			codec {
+				sound-dai = <&wcd_digital 1>, <&pm8937_codec 1>;
+			};
+		};
 	};
 };

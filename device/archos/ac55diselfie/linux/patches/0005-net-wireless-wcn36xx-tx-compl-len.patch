@@ -1,0 +1,13 @@
+diff --git a/drivers/net/wireless/ath/wcn36xx/smd.c b/drivers/net/wireless/ath/wcn36xx/smd.c
+index c0b477345..81c2a24b3 100644
+--- a/drivers/net/wireless/ath/wcn36xx/smd.c
++++ b/drivers/net/wireless/ath/wcn36xx/smd.c
+@@ -2657,7 +2657,7 @@ static int wcn36xx_smd_tx_compl_ind(struct wcn36xx *wcn, void *buf, size_t len)
+ {
+ 	struct wcn36xx_hal_tx_compl_ind_msg *rsp = buf;
+ 
+-	if (len != sizeof(*rsp)) {
++	if (len < sizeof(*rsp)) {
+ 		wcn36xx_warn("Bad TX complete indication\n");
+ 		return -EIO;
+ 	}
