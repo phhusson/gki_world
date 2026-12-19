@@ -1,0 +1,69 @@
+HTC Touch Pro2 (Rhodium / MSM7200A) — Debian 13 (trixie) armel microSD boot
+===========================================================================
+
+Summary
+-------
+Installed a minimal CLI + systemd Debian 13 (trixie) `armel` (ARM EABI
+soft-float, ARMv5TE baseline — compatible with pure ARMv6 ARM1136EJ-S without
+ARMv6K/VFP) rootfs on the 58.2 GiB microSD card, booted directly by U-Boot
+2ndstage `gkiw sdboot 0:1` without an initramfs:
+
+  - `/dev/mmcblk1p1` (512 MiB FAT32, mounted at `/boot`):
+      /2ndstage/zImage                        (5,877,896 B, Linux 6.18.65 #109)
+      /2ndstage/dtbs/msm7200a-htc-rhodium.dtb (9,806 B)
+      /2ndstage/cmdline                       (root=/dev/mmcblk1p2 rootwait rw fbcon=rotate:1 console=tty1 ...)
+  - `/dev/mmcblk1p2` (57.7 GiB ext4, mounted at `/`):
+      Debian GNU/Linux 13 (trixie) 13.8 `armel` minimal CLI + systemd
+      Packages: systemd, systemd-resolved, udev, dbus, openssh-client/server,
+                screen, tmux, wpasupplicant, iproute2, curl, htop, nano,
+                vim-tiny, kbd, sudo, e2fsprogs, dosfstools, ppp, rfkill
+      Services:
+        - rhodium-usb-gadget.service: composite ECM (`usb0` 172.16.42.1/24) + FunctionFS `gkiw-adbd`
+        - rhodium-zram.service: 160 MiB LZ4 compressed swap (`/dev/zram0`)
+        - rhodium-fw-rebind.service: rebinds built-in `a0400000.mmc` (`wlan0`) and `serial0-0` (`hci0`) once `/lib/firmware/brcm/` is mounted
+        - rhodium-resize-root.service: first-boot online `resize2fs /dev/mmcblk1p2` (auto-disabled after expanding to 57 GiB)
+
+Kernel config additions (`soc/qcom/msm7200a/config.fragment`)
+-------------------------------------------------------------
+Enabled systemd/distro prerequisites (`CGROUPS`, `MEMCG`, `BPF_SYSCALL`,
+`CGROUP_BPF`, `INOTIFY_USER`, `FHANDLE`, `AUTOFS_FS`, `SYSVIPC`, `POSIX_MQUEUE`,
+`SECCOMP`, `NAMESPACES`, `TMPFS_{POSIX_ACL,XATTR}`, `EXT4_FS_{POSIX_ACL,SECURITY}`,
+`NLS_UTF8`, `BLK_DEV`, `BLK_DEV_WRITE_MOUNTED`, `BLK_DEV_LOOP`, `ZRAM` + LZ4/LZO,
+`IPV6`, `TUN`, `USB_CONFIGFS_{ECM,RNDIS}`, `FRAMEBUFFER_CONSOLE_ROTATION`, and
+`FONT_{8x16,10x18,TER16x32}`).
+
+Live verification on hardware (`rhodium-4117b362`)
+--------------------------------------------------
+$ adb -s rhodium-4117b362 shell "cat /etc/os-release; dpkg --print-architecture; uname -a"
+PRETTY_NAME="Debian GNU/Linux 13 (trixie)"
+VERSION="13 (trixie)"
+DEBIAN_VERSION_FULL=13.8
+armel
+Linux rhodium 6.18.65-dirty #109 Sat Dec 19 21:29:14 CET 2026 armv6l GNU/Linux
+
+$ adb -s rhodium-4117b362 shell "systemctl is-system-running; systemctl --failed --no-pager"
+running
+  UNIT LOAD ACTIVE SUB DESCRIPTION
+0 loaded units listed.
+
+$ adb -s rhodium-4117b362 shell "df -h / /boot; free -m; swapon --show; ip -br addr; ls /sys/class/bluetooth/"
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/root        57G  253M   57G   1% /
+/dev/mmcblk1p1  511M  5.7M  506M   2% /boot
+               total        used        free      shared  buff/cache   available
+Mem:             219          47         126           2          54         171
+Swap:            159           0         159
+NAME       TYPE      SIZE USED PRIO
+/dev/zram0 partition 160M   0B  100
+lo               UNKNOWN        127.0.0.1/8 ::1/128
+sit0@NONE        DOWN
+wlan0            DOWN
+usb0             UP             172.16.42.1/24 fe80::72:68ff:fe6f:6402/64
+hci0
+
+$ ssh phh@fe80::72:68ff:fe6f:6402%enp14s0u4 "hostname; id; ssh -V; screen -v; tmux -V"
+rhodium
+uid=1000(phh) gid=1000(phh) groups=1000(phh),20(dialout),27(sudo),29(audio),44(video),46(plugdev),102(netdev),996(input)
+OpenSSH_10.0p2 Debian-7+deb13u4, OpenSSL 3.5.9 29 Sep 2026
+Screen version 4.09.01 (GNU) 20-Aug-23
+tmux 3.5a
