@@ -1,24 +1,36 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Build the F(x)tec Pro1 Linux kernel + DTB with the MSM8998 CPRh/OSM
-# cpufreq series.
+# Build the F(x)tec Pro1 Linux kernel, DTB, and bootable development image.
 #
 # Usage:
 #   device/fxtec/pro1/linux/build-linux.sh [--kernel <dir>]
 #
 # Environment:
-#   KERNEL         kernel checkout (default: .kernel/v7.3.6)
+#   KERNEL         kernel checkout (default: .kernel/pro1-v7.3.6, a git
+#                  worktree of .kernel/v7.3.6 so other ports' local changes
+#                  never leak into this build)
 #   JOBS           parallel build jobs
 #   CROSS_COMPILE  default: aarch64-linux-gnu-
+#   SERIAL         USB serial for androidboot.serialno (default 530e1917)
+#   ROOTFS         Alpine aarch64 tree providing busybox/musl/iw/wpa
+#                  (default .bootloader/pro1-rootfs)
+#   FW_INITRAMFS   initramfs archive supplying /lib/firmware/qcom/msm8998/fxtec
+#                  and /lib/firmware/ath10k/WCN3990/hw1.0 (default
+#                  .bootloader/pro1-initramfs.cpio.gz)
 
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
-KERNEL=${KERNEL:-$ROOT/.kernel/v7.3.6}
+DEV=$ROOT/device/fxtec/pro1
+KERNEL=${KERNEL:-$ROOT/.kernel/pro1-v7.3.6}
 OUT=$ROOT/.bootloader/build-msm8998-linux
 JOBS=${JOBS:-$(nproc)}
 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
+CC=${CC:-${CROSS_COMPILE}gcc}
+SERIAL=${SERIAL:-530e1917}
+ROOTFS=${ROOTFS:-$ROOT/.bootloader/pro1-rootfs}
+FW_INITRAMFS=${FW_INITRAMFS:-$ROOT/.bootloader/pro1-initramfs.cpio.gz}
 
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -27,15 +39,15 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
+if [ ! -f "$KERNEL/Makefile" ]; then
+	echo "creating kernel worktree $KERNEL from .kernel/v7.3.6"
+	git -C "$ROOT/.kernel/v7.3.6" worktree add --detach "$KERNEL" v7.3.6
+fi
+
 KBUILD="make -C $KERNEL ARCH=arm64 CROSS_COMPILE=$CROSS_COMPILE"
 
-[ -f "$KERNEL/Makefile" ] || {
-	echo "missing kernel tree: $KERNEL" >&2
-	exit 1
-}
-
 for patch in "$ROOT"/soc/qcom/msm8998/linux/patches/*.patch \
-	     "$ROOT"/device/fxtec/pro1/linux/patches/*.patch; do
+	     "$DEV"/linux/patches/*.patch; do
 	[ -e "$patch" ] || continue
 	if git -C "$KERNEL" apply --check "$patch" 2>/dev/null; then
 		echo "applying $(basename "$patch")"
@@ -49,13 +61,16 @@ for patch in "$ROOT"/soc/qcom/msm8998/linux/patches/*.patch \
 done
 
 $KBUILD defconfig
-"$KERNEL/scripts/kconfig/merge_config.sh" -m -O "$KERNEL" \
+CONF_TMP=$(mktemp -d)
+"$KERNEL/scripts/kconfig/merge_config.sh" -m -O "$CONF_TMP" \
 	"$KERNEL/.config" \
 	"$ROOT/soc/qcom/msm8998/linux/config.fragment" \
-	"$ROOT/device/fxtec/pro1/linux/config.fragment" >/dev/null
+	"$DEV/linux/config.fragment" >/dev/null
+cp "$CONF_TMP/.config" "$KERNEL/.config"
+rm -rf "$CONF_TMP"
 $KBUILD olddefconfig
 
-$KBUILD -j"$JOBS" Image dtbs
+$KBUILD -j"$JOBS" Image qcom/msm8998-fxtec-pro1.dtb
 
 mkdir -p "$OUT"
 cp "$KERNEL/arch/arm64/boot/Image" "$OUT/Image"
@@ -64,3 +79,104 @@ cp "$KERNEL/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dtb" \
 
 echo "built: $OUT/Image"
 echo "built: $OUT/msm8998-fxtec-pro1.dtb"
+
+# Build a self-contained ADB + WiFi boot image when ROOTFS is available.
+[ -x "$ROOTFS/bin/busybox" ] || exit 0
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+R=$TMP/root
+mkdir -p "$R/bin" "$R/sbin" "$R/usr/bin" "$R/usr/sbin" "$R/lib" "$R/usr/lib" \
+	"$R/etc/gkiw" "$R/lib/firmware" "$R/tmp" "$R/run" "$R/var/run" "$R/mnt"
+
+"$CC" -static -O2 -s -o "$R/init" "$ROOT/global/harness/linux/init.c"
+"$CC" -static -O2 -s -o "$R/bin/gkiw-adbd" "$ROOT/global/harness/linux/adbd.c"
+"$CC" -static -O2 -s -o "$R/bin/rmtfs" "$ROOT/device/freebox/fbx7hd/linux/rmtfs.c"
+"$CC" -static -O2 -s -o "$R/bin/tqftpserv" "$ROOT/device/freebox/fbx7hd/linux/tqftpserv.c"
+cp "$ROOT/global/harness/linux/pet-wdt.sh" "$R/bin/pet-wdt"
+cp "$ROOT/global/harness/linux/logcat.sh" "$R/bin/logcat"
+cp "$ROOT/global/harness/linux/gkiw-wifi-up.sh" "$R/bin/gkiw-wifi-up"
+cp "$ROOT/global/harness/linux/gkiw-wifi-dhcpc.sh" "$R/bin/gkiw-wifi-dhcpc"
+cp "$DEV/linux/boot.sh" "$R/etc/gkiw/boot.sh"
+
+cp "$ROOTFS/bin/busybox" "$R/bin/busybox"
+for d in bin sbin usr/bin usr/sbin; do
+	[ -d "$ROOTFS/$d" ] || continue
+	for link in "$ROOTFS/$d"/*; do
+		[ -L "$link" ] || continue
+		case "$(readlink "$link")" in
+		*busybox) ln -sf /bin/busybox "$R/$d/${link##*/}" ;;
+		esac
+	done
+done
+cp "$ROOTFS/lib/ld-musl-aarch64.so.1" "$R/lib/"
+ln -sf ld-musl-aarch64.so.1 "$R/lib/libc.musl-aarch64.so.1"
+
+add_bin() {
+	src=$ROOTFS/$1
+	[ -e "$src" ] || return 0
+	mkdir -p "$R/$(dirname "$1")"
+	cp -L "$src" "$R/$1"
+	"${CROSS_COMPILE}readelf" -d "$src" 2>/dev/null |
+		sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' |
+		while read -r lib; do
+			for dir in lib usr/lib; do
+				if [ -e "$ROOTFS/$dir/$lib" ] && [ ! -e "$R/$dir/$lib" ]; then
+					cp -L "$ROOTFS/$dir/$lib" "$R/$dir/$lib"
+					add_bin "$dir/$lib"
+				fi
+			done
+		done
+}
+for b in usr/sbin/iw sbin/iw usr/sbin/wpa_supplicant sbin/wpa_supplicant \
+	usr/sbin/wpa_cli sbin/wpa_cli; do
+	add_bin "$b"
+done
+
+if [ -f "$FW_INITRAMFS" ]; then
+	(cd "$R" && zcat "$FW_INITRAMFS" | cpio -id \
+		'lib/firmware/ath10k/*' \
+		'lib/firmware/qcom/msm8998/fxtec/mba.mbn' \
+		'lib/firmware/qcom/msm8998/fxtec/modem.mbn' \
+		'lib/firmware/qcom/msm8998/fxtec/wlanmdsp.mbn' \
+		'lib/firmware/qcom/msm8998/fxtec/modemuw.jsn' \
+		'lib/firmware/qcom/msm8998/fxtec/modemr.jsn' 2>/dev/null)
+fi
+
+WIFI_ENV=${WIFI_ENV:-$HOME/.config/gkiw/wifi.env}
+if [ -f "$WIFI_ENV" ]; then
+	# shellcheck disable=SC1090
+	. "$WIFI_ENV"
+	mkdir -p "$R/etc/wpa_supplicant"
+	{
+		echo "ctrl_interface=/run/wpa_supplicant"
+		echo "update_config=0"
+		wpa_passphrase "$WIFI_SSID" "$WIFI_PSK" | grep -v '#psk='
+	} > "$R/etc/wpa_supplicant/wpa_supplicant.conf"
+	chmod 600 "$R/etc/wpa_supplicant/wpa_supplicant.conf"
+fi
+
+chmod +x "$R/init" "$R/bin/busybox" "$R/bin/gkiw-adbd" "$R/bin/pet-wdt" \
+	"$R/bin/logcat" "$R/bin/rmtfs" "$R/bin/tqftpserv" \
+	"$R/bin/gkiw-wifi-up" "$R/bin/gkiw-wifi-dhcpc" "$R/etc/gkiw/boot.sh"
+
+(cd "$R" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
+	> "$OUT/initramfs.cpio.gz"
+
+CMDLINE="ignore_loglevel loglevel=8 nokaslr clk_ignore_unused pd_ignore_unused oops=panic panic=10 watchdog.open_timeout=60 androidboot.serialno=$SERIAL ${EXTRA_CMDLINE:-}"
+
+GKIW_BOOTIMG_HEADER_SIZE=0 \
+GKIW_BOOTIMG_COMPRESS=gzip \
+GKIW_BOOTIMG_BASE=0x80000000 \
+GKIW_BOOTIMG_PAGESIZE=4096 \
+GKIW_BOOTIMG_KERNEL_OFFSET=0x08000000 \
+GKIW_BOOTIMG_RAMDISK_OFFSET=0x10000000 \
+GKIW_BOOTIMG_SECOND_OFFSET=0x0f000000 \
+GKIW_BOOTIMG_TAGS_OFFSET=0x00000100 \
+GKIW_BOOTIMG_RAMDISK="$OUT/initramfs.cpio.gz" \
+GKIW_BOOTIMG_SECOND="$OUT/msm8998-fxtec-pro1.dtb" \
+GKIW_BOOTIMG_CMDLINE="$CMDLINE" \
+	"$ROOT/global/harness/2ndstage/scripts/mkbootimg.sh" \
+	"$OUT/Image" "$OUT/boot-linux.img"
+
+echo "built: $OUT/boot-linux.img"

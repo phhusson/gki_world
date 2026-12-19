@@ -13,13 +13,20 @@ CONFIG_QCOM_SPM=y
 CONFIG_QCOM_CPR3=y
 CONFIG_ARM_QCOM_CPUFREQ_HW=y
 
-# Harness: devtmpfs, pstore and the USB ACM console.
+# Harness: devtmpfs, pstore, /dev/mem, and USB ACM + ADB (FunctionFS).
 CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_DEVMEM=y
+# CONFIG_STRICT_DEVMEM is not set
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_GZIP=y
 CONFIG_CONFIGFS_FS=y
 CONFIG_USB_GADGET=y
 CONFIG_USB_CONFIGFS=y
+CONFIG_USB_LIBCOMPOSITE=y
 CONFIG_USB_CONFIGFS_ACM=y
+CONFIG_USB_CONFIGFS_F_FS=y
+CONFIG_USB_F_FS=y
 CONFIG_USB_DWC3=y
 CONFIG_USB_DWC3_QCOM=y
 CONFIG_PHY_QCOM_QUSB2=y
@@ -32,7 +39,10 @@ CONFIG_PSTORE_FTRACE=y
 CONFIG_MAGIC_SYSRQ=y
 CONFIG_DEBUG_FS=y
 
-# PM8998 PON watchdog for the host-barked userspace owner.
+# Watchdogs: AP/KPSS and PM8998 PON backstop.
+CONFIG_WATCHDOG=y
+CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y
+CONFIG_QCOM_WDT=y
 CONFIG_PM8916_WATCHDOG=y
 
 # UFS: the Pro1 root disk, and the way to rewrite the second stage from Linux.
@@ -48,9 +58,11 @@ CONFIG_PHY_QCOM_QMP_UFS=y
 CONFIG_PHY_QCOM_QMP=y
 CONFIG_PHY_QCOM_QMP_USB=y
 
-# Diagnostic: the bootloader leaves the SMMUs active; skip the reset path.
-# CONFIG_ARM_SMMU is not set
-# CONFIG_QCOM_IOMMU is not set
+# SMMU and multimedia/GPU clock controllers (needed for anoc2 WiFi SMMU and
+# clean probing of GPU/MMSS SMMUs).
+CONFIG_ARM_SMMU=y
+CONFIG_MSM_GPUCC_8998=y
+CONFIG_MSM_MMCC_8998=y
 
 # Qualcomm PON MFD: it populates the PON children (pwrkey/resin/watchdog).
 # Without it the PM8916 watchdog device is never created and the PMIC
@@ -70,10 +82,15 @@ CONFIG_NFC_NXP_NCI_I2C=y
 # /lib/firmware/ath10k/WCN3990/hw1.0/.
 CONFIG_CFG80211=y
 CONFIG_MAC80211=y
+CONFIG_WLAN=y
 CONFIG_ATH10K=y
 CONFIG_ATH10K_SNOC=y
+CONFIG_ATH10K_DEBUG=y
 CONFIG_QCOM_RPROC_COMMON=y
 CONFIG_QCOM_QMI_HELPERS=y
+CONFIG_QCOM_SYSMON=y
+CONFIG_QCOM_PD_MAPPER=y
+CONFIG_QCOM_PDR_HELPERS=y
 
 # Remoteproc cores for ADSP/MSS/SLPI (audio, modem, sensors and camera) and
 # to keep QCOM_RPROC_COMMON built in for ath10k SNOC.
