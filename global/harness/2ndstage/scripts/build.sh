@@ -161,8 +161,25 @@ make -C "$UBOOT_SRC" O="$BUILD" olddefconfig
 make -C "$UBOOT_SRC" O="$BUILD" -j"$JOBS" CROSS_COMPILE="$CROSS_COMPILE"
 
 if [ "${GKIW_BOOTIMG_APPEND_DTB:-0}" = "1" ]; then
+	if [ -z "${GKIW_BOOTIMG_DTB:-}" ] && [ -n "${GKIW_BOOTIMG_DTS:-}" ]; then
+		dts_path=$GKIW_BOOTIMG_DTS
+		case "$dts_path" in
+		/*) ;;
+		*) dts_path="$ROOT/$dts_path" ;;
+		esac
+		if [ ! -f "$dts_path" ]; then
+			echo "build.sh: GKIW_BOOTIMG_DTS not found: $dts_path" >&2
+			exit 1
+		fi
+		command -v dtc >/dev/null 2>&1 || {
+			echo "build.sh: dtc not found (required to compile $dts_path)" >&2
+			exit 1
+		}
+		GKIW_BOOTIMG_DTB="$BUILD/stock-lk.dtb"
+		dtc -q -I dts -O dtb -o "$GKIW_BOOTIMG_DTB" "$dts_path"
+	fi
 	if [ -z "${GKIW_BOOTIMG_DTB:-}" ]; then
-		echo "build.sh: GKIW_BOOTIMG_APPEND_DTB=1 requires GKIW_BOOTIMG_DTB=/path/to/stock.dtb" >&2
+		echo "build.sh: GKIW_BOOTIMG_APPEND_DTB=1 requires GKIW_BOOTIMG_DTB=/path/to/stock.dtb (or GKIW_BOOTIMG_DTS)" >&2
 		exit 1
 	fi
 	if [ ! -f "$GKIW_BOOTIMG_DTB" ]; then
