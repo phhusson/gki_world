@@ -636,7 +636,8 @@ static int play_tone(enum play_output out)
 	const char *name = out == PLAY_HEADPHONE ? "headphone" :
 			   out == PLAY_EARPIECE ? "earpiece" : "speaker";
 	const char *level = out == PLAY_HEADPHONE ? "-32 dB" :
-			    out == PLAY_EARPIECE ? "-20 dB" : "-30 dB";
+			    out == PLAY_EARPIECE ? "0 dB" : "-30 dB";
+	const int gain = out == PLAY_EARPIECE ? 10 : 1;
 	unsigned int written = 0;
 	int pb, i, j, n;
 
@@ -689,7 +690,8 @@ static int play_tone(enum play_output out)
 		return -1;
 	}
 	for (i = 0; i < (int)period; i++) {
-		short v = play_sine[i % 48];
+		int s = (int)play_sine[i % 48] * gain;
+		short v = s > 32767 ? 32767 : (s < -32767 ? -32767 : (short)s);
 
 		((short *)buf)[2 * i] = v;
 		((short *)buf)[2 * i + 1] = v;
