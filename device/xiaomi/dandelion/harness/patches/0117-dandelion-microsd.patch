@@ -1,0 +1,37 @@
+diff --git a/arch/arm/dts/mt6765-dandelion.dts b/arch/arm/dts/mt6765-dandelion.dts
+--- a/arch/arm/dts/mt6765-dandelion.dts
++++ b/arch/arm/dts/mt6765-dandelion.dts
+@@ -23,6 +23,8 @@
+ 
+ 	aliases {
+ 		serial0 = &uart0;
++		mmc0 = &mmc0;
++		mmc1 = &mmc1;
+ 	};
+ 
+ 	chosen {
+@@ -54,6 +56,24 @@
+ 		cap-mmc-highspeed;
+ 		max-frequency = <200000000>;
+ 		status = "okay";
++	};
++
++	clk_msdc1: msdc1_clk {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <200000000>;
++	};
++
++	mmc1: mmc@11240000 {
++		compatible = "mediatek,mt6765-mmc";
++		reg = <0x0 0x11240000 0x0 0x10000>;
++		clocks = <&clk_msdc1>, <&clk_msdc1>;
++		clock-names = "source", "hclk";
++		bus-width = <4>;
++		cap-sd-highspeed;
++		no-1-8-v;
++		max-frequency = <50000000>;
++		status = "okay";
+ 	};
+ 
+ 	/*

@@ -1,0 +1,34 @@
+diff --git a/board/mediatek/mt6765/board.c b/board/mediatek/mt6765/board.c
+--- a/board/mediatek/mt6765/board.c
++++ b/board/mediatek/mt6765/board.c
+@@ -759,8 +759,29 @@
+ #define MTK_INFRA0_MSDC0_CG_CLR	0x8c
+ #define MTK_INFRA0_MSDC0_BIT	2
++#define MTK_INFRA3_MSDC1_BIT	4
++#define MTK_INFRA5_CG_CLR	0xc4
++#define MTK_INFRA5_MSDC1_SELF	1
++#define MTK_INFRA5_MSDC1_SRC	10
++#define MT6357_LDO_VMC_CON0	0x1ab0
++#define MT6357_LDO_VMCH_CON0	0x1ac4
++#define MT6357_VMCH_ANA_CON0	0x1c38
++#define MT6357_VMC_ANA_CON0	0x1c3c
+ 
+ static void mt6765_storage_clocks_enable(void)
+ {
+-	writel(BIT(MTK_INFRA0_MSDC0_BIT),
++	u32 val;
++
++	writel(BIT(MTK_INFRA0_MSDC0_BIT) | BIT(MTK_INFRA3_MSDC1_BIT),
+ 	       (void __iomem *)(0x10001000 + MTK_INFRA0_MSDC0_CG_CLR));
++	writel(BIT(MTK_INFRA5_MSDC1_SELF) | BIT(MTK_INFRA5_MSDC1_SRC),
++	       (void __iomem *)(0x10001000 + MTK_INFRA5_CG_CLR));
++
++	val = mt6357_pwrap_read(MT6357_VMC_ANA_CON0);
++	mt6357_pwrap_write(MT6357_VMC_ANA_CON0, (val & ~0x0f00) | 0x0b00);
++	val = mt6357_pwrap_read(MT6357_VMCH_ANA_CON0);
++	mt6357_pwrap_write(MT6357_VMCH_ANA_CON0, (val & ~0x0700) | 0x0300);
++	val = mt6357_pwrap_read(MT6357_LDO_VMC_CON0);
++	mt6357_pwrap_write(MT6357_LDO_VMC_CON0, val | BIT(0));
++	val = mt6357_pwrap_read(MT6357_LDO_VMCH_CON0);
++	mt6357_pwrap_write(MT6357_LDO_VMCH_CON0, val | BIT(0));
+ }
