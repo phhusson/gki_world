@@ -125,9 +125,24 @@ cp "$ROOT/global/harness/linux/pet-wdt.sh" "$TMP/root/bin/pet-wdt"
 cp "$ROOT/global/harness/linux/logcat.sh" "$TMP/root/bin/logcat"
 cp "$ROOT/device/xiaomi/dandelion/linux/wifi-up.sh" "$TMP/root/bin/gkiw-wifi-up"
 cp "$ROOT/global/harness/linux/gkiw-wifi-dhcpc.sh" "$TMP/root/bin/gkiw-wifi-dhcpc"
+cp "$ROOT/device/xiaomi/dandelion/linux/gnss-field.sh" "$TMP/root/bin/gnss-field"
 chmod +x "$TMP/root/bin/gkiw-adbd" "$TMP/root/bin/busybox" \
 	"$TMP/root/bin/pet-wdt" "$TMP/root/bin/logcat" \
-	"$TMP/root/bin/gkiw-wifi-up" "$TMP/root/bin/gkiw-wifi-dhcpc"
+	"$TMP/root/bin/gkiw-wifi-up" "$TMP/root/bin/gkiw-wifi-dhcpc" \
+	"$TMP/root/bin/gnss-field"
+# Open-source CONSYS GNSS engine, DSP firmware extractor, and DRM field viewer.
+GNSS_SRC=$ROOT/soc/mediatek/mt6739/gnss
+"$CC" -static -O2 -s \
+	-o "$TMP/root/bin/mt6765-extract-dsp-fw" \
+	"$ROOT/soc/mediatek/mt6765/gnss/extract-dsp-fw.c"
+"$CC" -static -O2 -s \
+	-o "$TMP/root/bin/mtk-gnss" \
+	"$GNSS_SRC/mtk-gnss.c" -lm
+if [ -f /usr/include/libdrm/drm.h ]; then
+	"$CC" -static -O2 -s -I/usr/include/libdrm \
+		-o "$TMP/root/bin/mtk-gnss-screen" \
+		"$GNSS_SRC/mtk-gnss-screen.c" -lm
+fi
 # WiFi userspace (wpa_supplicant, wpa_cli, iw + musl shared libs) if fetched.
 WIFI_ROOT=$ROOT/.bootloader/alpine-wifi-aarch64
 if [ -x "$WIFI_ROOT/sbin/wpa_supplicant" ]; then
