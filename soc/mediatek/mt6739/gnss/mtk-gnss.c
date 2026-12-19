@@ -745,16 +745,26 @@ static int dsp_boot(int fd, dsp_rx_buf_t *rx, const char *fw_path) {
     uint8_t fw[65536];
     size_t fw_len = fread(fw, 1, sizeof(fw), f);
     fclose(f);
-    if (fw_len != 61440) {
-        fprintf(stderr, "ERROR: unexpected DSP firmware size %zu (expected 61440)\n", fw_len);
+    if (fw_len != 61440 && fw_len != 63612) {
+        fprintf(stderr, "ERROR: unexpected DSP firmware size %zu (expected 61440 or 63612)\n", fw_len);
         return -EINVAL;
+    }
+
+    uint8_t boot_cfg[sizeof(DSP_BOOT_CFG)];
+    memcpy(boot_cfg, DSP_BOOT_CFG, sizeof(boot_cfg));
+    if (fw_len == 63612) {
+        /* MT6765_DSP_0015_0134 header (wcnt=0x7c3e, sum=0x000c, 46 chunks) */
+        static const uint8_t mt6765_hdr[10] = {
+            0x3e, 0x7c, 0x00, 0x80, 0x04, 0x80, 0x0c, 0x00, 0x2e, 0x00,
+        };
+        memcpy(boot_cfg + 14, mt6765_hdr, sizeof(mt6765_hdr));
     }
 
     dsp_frame_t resp;
     usleep(50000);
     int got_boot = 0;
     for (int attempt = 0; attempt < 5 && !g_stop; attempt++) {
-        if (dsp_send_frame(fd, 0xfe08, DSP_BOOT_CFG, sizeof(DSP_BOOT_CFG)) < 0)
+        if (dsp_send_frame(fd, 0xfe08, boot_cfg, sizeof(boot_cfg)) < 0)
             return -EIO;
         if (dsp_wait_msg(fd, rx, 0xfe31, &resp, 500) > 0) {
             got_boot = 1;

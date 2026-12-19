@@ -28,10 +28,10 @@ index 81856512d..bdda267d2 100644
  obj-$(CONFIG_BT_NXPUART)	+= btnxpuart.o
 diff --git a/drivers/bluetooth/mt6765_bt.c b/drivers/bluetooth/mt6765_bt.c
 new file mode 100644
-index 000000000..4608d1736
+index 000000000..22c31d8a3
 --- /dev/null
 +++ b/drivers/bluetooth/mt6765_bt.c
-@@ -0,0 +1,446 @@
+@@ -0,0 +1,680 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MediaTek MT6765 CONNSYS/CONNAC1 Bluetooth HCI over BTIF (PIO + STP) driver.
@@ -45,13 +45,20 @@ index 000000000..4608d1736
 +#include <linux/clk.h>
 +#include <linux/completion.h>
 +#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
 +#include <linux/io.h>
++#include <linux/kfifo.h>
 +#include <linux/kthread.h>
++#include <linux/miscdevice.h>
 +#include <linux/mod_devicetable.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/platform_device.h>
++#include <linux/poll.h>
 +#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
 +#include <net/bluetooth/bluetooth.h>
 +#include <net/bluetooth/hci_core.h>
 +
@@ -71,10 +78,24 @@ index 000000000..4608d1736
 +#define BTIF_LSR_THRE		BIT(5)
 +
 +#define STP_TYPE_BT		0x00
++#define STP_TYPE_GPS		0x02
 +#define STP_TYPE_WMT		0x04
 +#define STP_TYPE_FWLOG		0x05
 +
 +#define WMT_OP_FUNC_CTRL	0x06
++
++/* /dev/stpgps ioctls (matching vendor gps_drv / mtk-gnss) */
++#define COMBO_IOC_GPS_HWVER		6
++#define COMBO_IOC_GPS_IC_HW_VERSION	7
++#define COMBO_IOC_GPS_IC_FW_VERSION	8
++#define COMBO_IOC_D1_EFUSE_GET		9
++#define COMBO_IOC_RTC_FLAG		10
++#define COMBO_IOC_CO_CLOCK_FLAG		11
++#define COMBO_IOC_TRIGGER_WMT_ASSERT	12
++#define COMBO_IOC_WMT_STATUS		13
++#define COMBO_IOC_TAKE_GPS_WAKELOCK	14
++#define COMBO_IOC_GIVE_GPS_WAKELOCK	15
++#define COMBO_IOC_GET_GPS_LNA_PIN	16
 +
 +struct mt6765_bt {
 +	struct device *dev;
@@ -90,6 +111,15 @@ index 000000000..4608d1736
 +	u8 wmt_rx[128];
 +	int wmt_rx_len;
 +	bool bt_on;
++
++	/* GNSS (/dev/stpgps, STP_TYPE_GPS) */
++	struct mutex gps_lock;
++	struct miscdevice gps_miscdev;
++	struct gpio_desc *gps_lna_gpio;
++	bool gps_on;
++	spinlock_t gps_rx_lock;
++	wait_queue_head_t gps_rx_wq;
++	DECLARE_KFIFO(gps_rx_fifo, u8, 16384);
 +};
 +
 +static void btif_hw_init(struct mt6765_bt *b)
@@ -220,6 +250,13 @@ index 000000000..4608d1736
 +				dev_info(b->dev, "WMT async len=%u: %*ph\n",
 +					 len, min_t(int, len, 16), buf);
 +			}
++		} else if (type == STP_TYPE_GPS) {
++			unsigned long flags;
++
++			spin_lock_irqsave(&b->gps_rx_lock, flags);
++			kfifo_in(&b->gps_rx_fifo, buf, len);
++			spin_unlock_irqrestore(&b->gps_rx_lock, flags);
++			wake_up_interruptible(&b->gps_rx_wq);
 +		} else if (type == STP_TYPE_BT && b->hdev && len > 1) {
 +			struct sk_buff *skb = bt_skb_alloc(len - 1, GFP_KERNEL);
 +
@@ -288,9 +325,10 @@ index 000000000..4608d1736
 +	return ret;
 +}
 +
-+static int mt6765_bt_func_ctrl(struct mt6765_bt *b, bool on)
++static int mt6765_wmt_func_ctrl(struct mt6765_bt *b, u8 subsys, bool on)
 +{
-+	u8 param[2] = { 0x00, on ? 0x01 : 0x00 }; /* subsys 0 = BT */
++	const char *name = subsys == STP_TYPE_GPS ? "GPS" : "BT";
++	u8 param[2] = { subsys, on ? 0x01 : 0x00 };
 +	u8 evt[16];
 +	int elen, attempt, max_attempts = on ? 20 : 1;
 +	int timeout_ms = on ? 500 : 2000;
@@ -321,17 +359,192 @@ index 000000000..4608d1736
 +			msleep(250);
 +	}
 +	if (elen < 0) {
-+		dev_warn(b->dev, "WMT FUNC_CTRL BT %s failed: %d (LSR=0x%x)\n",
-+			 on ? "ON" : "OFF", elen, readl(b->btif + BTIF_LSR));
++		dev_warn(b->dev, "WMT FUNC_CTRL %s %s failed: %d (LSR=0x%x)\n",
++			 name, on ? "ON" : "OFF", elen,
++			 readl(b->btif + BTIF_LSR));
 +		return elen;
 +	}
 +
-+	dev_info(b->dev, "WMT FUNC_CTRL BT %s evt len=%d: %*ph\n",
-+		 on ? "ON" : "OFF", elen, elen, evt);
++	dev_info(b->dev, "WMT FUNC_CTRL %s %s evt len=%d: %*ph\n",
++		 name, on ? "ON" : "OFF", elen, elen, evt);
 +	if (elen >= 5 && evt[4] != 0x00)
 +		return -EIO;
 +	return 0;
 +}
++
++static int mt6765_bt_func_ctrl(struct mt6765_bt *b, bool on)
++{
++	return mt6765_wmt_func_ctrl(b, STP_TYPE_BT, on);
++}
++
++/* ===================== /dev/stpgps (STP_TYPE_GPS) ===================== */
++
++static int stpgps_open(struct inode *inode, struct file *file)
++{
++	struct mt6765_bt *b = container_of(file->private_data,
++					   struct mt6765_bt, gps_miscdev);
++	unsigned long flags;
++	int ret = 0;
++
++	file->private_data = b;
++
++	mutex_lock(&b->gps_lock);
++	if (!b->gps_on) {
++		spin_lock_irqsave(&b->gps_rx_lock, flags);
++		kfifo_reset(&b->gps_rx_fifo);
++		spin_unlock_irqrestore(&b->gps_rx_lock, flags);
++
++		if (b->gps_lna_gpio)
++			gpiod_set_value_cansleep(b->gps_lna_gpio, 1);
++
++		ret = mt6765_wmt_func_ctrl(b, STP_TYPE_GPS, true);
++		if (ret) {
++			if (b->gps_lna_gpio)
++				gpiod_set_value_cansleep(b->gps_lna_gpio, 0);
++			dev_err(b->dev, "stpgps: WMT GPS power-on failed: %d\n",
++				ret);
++		} else {
++			b->gps_on = true;
++			dev_info(b->dev, "stpgps: GPS powered on\n");
++		}
++	}
++	mutex_unlock(&b->gps_lock);
++	return ret;
++}
++
++static int stpgps_release(struct inode *inode, struct file *file)
++{
++	struct mt6765_bt *b = file->private_data;
++
++	mutex_lock(&b->gps_lock);
++	if (b->gps_on) {
++		mt6765_wmt_func_ctrl(b, STP_TYPE_GPS, false);
++		if (b->gps_lna_gpio)
++			gpiod_set_value_cansleep(b->gps_lna_gpio, 0);
++		b->gps_on = false;
++		dev_info(b->dev, "stpgps: GPS powered off\n");
++	}
++	mutex_unlock(&b->gps_lock);
++	return 0;
++}
++
++static ssize_t stpgps_read(struct file *file, char __user *buf,
++			   size_t count, loff_t *ppos)
++{
++	struct mt6765_bt *b = file->private_data;
++	unsigned int copied = 0;
++	u8 tmp[1024];
++	unsigned long flags;
++	int ret;
++
++	if (!count)
++		return 0;
++
++	if (kfifo_is_empty(&b->gps_rx_fifo)) {
++		if (file->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++		ret = wait_event_interruptible(b->gps_rx_wq,
++					       !kfifo_is_empty(&b->gps_rx_fifo) ||
++					       !b->gps_on);
++		if (ret)
++			return ret;
++		if (!b->gps_on && kfifo_is_empty(&b->gps_rx_fifo))
++			return 0;
++	}
++
++	spin_lock_irqsave(&b->gps_rx_lock, flags);
++	copied = kfifo_out(&b->gps_rx_fifo, tmp,
++			   min_t(size_t, count, sizeof(tmp)));
++	spin_unlock_irqrestore(&b->gps_rx_lock, flags);
++
++	if (copied && copy_to_user(buf, tmp, copied))
++		return -EFAULT;
++	return copied;
++}
++
++static ssize_t stpgps_write(struct file *file, const char __user *buf,
++			    size_t count, loff_t *ppos)
++{
++	struct mt6765_bt *b = file->private_data;
++	u8 kbuf[1024];
++	size_t sent = 0;
++	int ret;
++
++	if (!count)
++		return 0;
++
++	while (sent < count) {
++		size_t chunk = min_t(size_t, count - sent, sizeof(kbuf));
++
++		if (copy_from_user(kbuf, buf + sent, chunk))
++			return sent ? sent : -EFAULT;
++		ret = stp_send_pkt(b, STP_TYPE_GPS, kbuf, chunk);
++		if (ret)
++			return sent ? sent : ret;
++		sent += chunk;
++	}
++	return sent;
++}
++
++static __poll_t stpgps_poll(struct file *file, poll_table *wait)
++{
++	struct mt6765_bt *b = file->private_data;
++	__poll_t mask = EPOLLOUT | EPOLLWRNORM;
++
++	poll_wait(file, &b->gps_rx_wq, wait);
++	if (!kfifo_is_empty(&b->gps_rx_fifo))
++		mask |= EPOLLIN | EPOLLRDNORM;
++	return mask;
++}
++
++static long stpgps_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	u32 val;
++
++	switch (cmd) {
++	case COMBO_IOC_GPS_HWVER:
++	case COMBO_IOC_GPS_IC_HW_VERSION:
++	case COMBO_IOC_GPS_IC_FW_VERSION:
++		val = 0x8a00;
++		if (copy_to_user((void __user *)arg, &val, sizeof(val)))
++			return -EFAULT;
++		return 0;
++	case COMBO_IOC_RTC_FLAG:
++		return 0;
++	case COMBO_IOC_CO_CLOCK_FLAG:
++		return 1;
++	case COMBO_IOC_D1_EFUSE_GET:
++	case COMBO_IOC_TRIGGER_WMT_ASSERT:
++	case COMBO_IOC_WMT_STATUS:
++	case COMBO_IOC_TAKE_GPS_WAKELOCK:
++	case COMBO_IOC_GIVE_GPS_WAKELOCK:
++		return 0;
++	case COMBO_IOC_GET_GPS_LNA_PIN:
++		val = 91;
++		if (copy_to_user((void __user *)arg, &val, sizeof(val)))
++			return -EFAULT;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static long stpgps_compat_ioctl(struct file *file, unsigned int cmd,
++				unsigned long arg)
++{
++	return stpgps_ioctl(file, cmd, (unsigned long)compat_ptr(arg));
++}
++
++static const struct file_operations stpgps_fops = {
++	.owner = THIS_MODULE,
++	.open = stpgps_open,
++	.release = stpgps_release,
++	.read = stpgps_read,
++	.write = stpgps_write,
++	.poll = stpgps_poll,
++	.unlocked_ioctl = stpgps_ioctl,
++	.compat_ioctl = stpgps_compat_ioctl,
++};
 +
 +static int mt6765_hci_open(struct hci_dev *hdev)
 +{
@@ -401,6 +614,17 @@ index 000000000..4608d1736
 +	mutex_init(&b->stp_lock);
 +	mutex_init(&b->wmt_lock);
 +	init_completion(&b->wmt_done);
++	mutex_init(&b->gps_lock);
++	spin_lock_init(&b->gps_rx_lock);
++	init_waitqueue_head(&b->gps_rx_wq);
++	INIT_KFIFO(b->gps_rx_fifo);
++
++	b->gps_lna_gpio = devm_gpiod_get_optional(dev, "gps-lna", GPIOD_OUT_LOW);
++	if (IS_ERR(b->gps_lna_gpio)) {
++		dev_warn(dev, "failed to get gps-lna gpio: %ld\n",
++			 PTR_ERR(b->gps_lna_gpio));
++		b->gps_lna_gpio = NULL;
++	}
 +
 +	b->btif = devm_platform_ioremap_resource(pdev, 0);
 +	if (IS_ERR(b->btif))
@@ -439,6 +663,14 @@ index 000000000..4608d1736
 +
 +	b->hdev = hdev;
 +	platform_set_drvdata(pdev, b);
++
++	b->gps_miscdev.minor = MISC_DYNAMIC_MINOR;
++	b->gps_miscdev.name = "stpgps";
++	b->gps_miscdev.fops = &stpgps_fops;
++	b->gps_miscdev.parent = dev;
++	if (misc_register(&b->gps_miscdev) == 0)
++		dev_info(dev, "registered GNSS char device /dev/stpgps\n");
++
 +	dev_info(dev, "registered Bluetooth %s over BTIF (LSR=0x%x)\n",
 +		 hdev->name, readl(b->btif + BTIF_LSR));
 +	return 0;
@@ -452,6 +684,8 @@ index 000000000..4608d1736
 +{
 +	struct mt6765_bt *b = platform_get_drvdata(pdev);
 +
++	if (b->gps_miscdev.this_device)
++		misc_deregister(&b->gps_miscdev);
 +	if (b->hdev) {
 +		hci_unregister_dev(b->hdev);
 +		hci_free_dev(b->hdev);
