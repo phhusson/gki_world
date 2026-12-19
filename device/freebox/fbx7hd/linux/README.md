@@ -49,8 +49,12 @@ pre-boot hook.
   forever if init never opens it.
 - A PSCI reset (Linux `reboot`, U-Boot `reset`) also returns to the 2ndstage,
   but it does **not** retain DDR.
-- The PM8998 PON watchdog node exists but is disabled: what ABL does with a
-  PMIC bite on this board is not known.
+- The PM8998 PON watchdog (`qcom,pm8916-wdt`, `/dev/watchdog1`, pretimeout IRQ
+  `pm8916_wdt`, `RESET_TYPE_HARD`) is also enabled and owned by `init` as a
+  120 s PMIC backstop alongside `kpss-wdt` (`/dev/watchdog0`).  Verified both
+  the S1 pretimeout bark IRQ and a real S2 hard-reset bite (while keeping
+  `kpss-wdt` petted): PM8998 cold-resets cleanly back into ABL -> 2ndstage
+  fastboot.
 
 Early-boot debugging without UART: the kernel log can be read straight from
 RAM after a watchdog bite.  Build without `log_buf_len=` so `__log_buf` is
@@ -89,7 +93,10 @@ Working:
   SoC thermal zones (`tsens`, `thermal_zone0..18`);
 - `qcom-socinfo` (`/sys/devices/soc0`: `Snapdragon`, `APQ8098`, `soc_id=319`,
   `revision=2.1`, `serial_number=2369662923`);
-- USB2 peripheral (adb via FunctionFS), APSS watchdog with host heartbeat;
+- USB2 peripheral (adb via FunctionFS), dual watchdogs with host heartbeat:
+  APSS (`qcom,kpss-wdt`, `/dev/watchdog0`, warm reset preserving DDR) and
+  PM8998 PON (`qcom,pm8916-wdt`, `/dev/watchdog1`, verified S1 pretimeout bark
+  IRQ and S2 hard-reset bite recovering cleanly to 2ndstage fastboot);
 - UFS (SK hynix `H28S6D302BMR`, `265.8 MB/s` read);
 - PM8998 RPM regulators, PM8005 (`s1` at `752 mV`), SPMI/PON (`pm8941_pwrkey`);
 - PM8998 RTC (`/dev/rtc0`), PM8998 VADC (`iio:device0`: `die_temp`, `xo_therm`,
