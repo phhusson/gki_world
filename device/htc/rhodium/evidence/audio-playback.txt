@@ -1,0 +1,73 @@
+# Live Linux 6.18.65 Audio Playback Evidence — HTC Touch Pro2 (Rhodium / MSM7200A)
+
+Kernel: Linux (none) 6.18.65-dirty #93 Sat Dec 19 15:46:40 CET 2026 armv6l GNU/Linux
+
+## Hardware & Protocol Summary (Reverse-Engineered from WinCE wavedev.dll, adsprtossvccore.dll, remote_apis_clnt.S000)
+
+- QDSP5 AUDPPTASK: module ID 3 (`QDSP_MOD_AUDPPTASK`), message task ID 9 (`QDSP_TASK_AUDPP`)
+- QDSP5 command queues (image 1):
+  - `QDSP_Q_AUDPP_CMD1` (`0x626`): `AUDPP_CMD_CFG` (`0x0004`, enable=`0xffff` / disable=`0x0000`)
+  - `QDSP_Q_AUDPP_CMD2` (`0x62a`): `AUDPP_CMD_PCM_INTF` (`0x0001`, 24 u16 words, obj 5, intf_type 8, dual 4800B ping-pong DMA buffers, 8..48 kHz mono/stereo S16_LE) & `AUDPP_CMD_PCM_INTF_2` (`0x0002`, 8 u16 words buffer refill)
+  - `QDSP_Q_AUDPP_CMD3` (`0x62e`): `AUDPP_CMD_CFG_OBJ_PARAMS` (`0x0000`, 11 u16 words, obj 5 mask `cmd[6]=0x8000`, `VOLUME_PAN` Q13 volume + center pan)
+- QDSP5 DSP->ARM11 messages on `QDSP_TASK_AUDPP` (9):
+  - `0x07` (`AUDPP_MSG_CFG_MSG`): `data[0]=0xffff` enabled / `0x0000` disabled
+  - `0x03` (`AUDPP_MSG_HOST_PCM_INTF`): `data[2]=3` (playback), `data[3]` buf_id
+- Modem ONCRPC:
+  - `SND` (`0x30000002`, `0xaa2b1a44`): proc 2 `snd_set_device(dev=1 Speaker / 0 Handset, ear_mute=0, mic_mute=1)` + proc 3 `snd_set_volume(17, 1, 5)`
+  - `AUDMGR` (`0x30000013`, v0): `tx_rate=0`, `rx_rate=9`, `def_method=5` (`HOST_PCM`), `codec=4` (`PCM`), `snd_method=1` (`AUDIO`)
+- External Speaker Amplifier (TPA2016D2):
+  - Power/enable GPIO: TLMM GPIO 84 (`htc,spk-en-gpios`, active-high; GPIO 85 = `htc,ear-en-gpios`)
+  - I2C0 (`0x58`, 8-bit `0xb0`): regs `0x01..0x07` (`0xc2, 0x05, 0x0b, 0x00, gain_dB, 0x3a, 0xc0`; shutdown `reg 1 = 0x20` + GPIO 84 low)
+  - PM7540 speaker/lineout gain: reg `0x93` (`00, 04, 01, 04`) via SMEM `+0xfb9c0` + HTC DEX `0x1c(0x10)`
+
+## Live Probe & ALSA Devices
+
+```
+[    4.549176] msm7k-adsp ac000000.adsp: QDSP5 ADSP RTOS ready (irq=27)
+[    4.757011] msm7k-audrec htc-dex:audio: ALSA playback+capture ready (pb=0x26c44000 rec=0x26c50000 tpa2016=yes)
+[    5.059908]   #0: Qualcomm MSM7200A QDSP5 Audio
+
+$ ls -l /dev/snd
+crw-------    1 0        0         116,   0 Dec 19 14:52 controlC0
+crw-------    1 0        0         116,  24 Dec 19 14:52 pcmC0D0c
+crw-------    1 0        0         116,  16 Dec 19 14:52 pcmC0D0p
+crw-------    1 0        0         116,  33 Dec 19 14:52 timer
+
+$ gkiw-amixer list
+Playback Route
+Playback Volume
+Speaker Amp Gain
+```
+
+## Live Speaker & Earpiece Playback Verification
+
+1. Default Speaker playback (`48000 Hz`, 2 ch, `S16_LE`) — user audibly confirmed `"speaker test succeeded"`:
+```
+$ gkiw-aplay 2 440
+using /dev/snd/pcmC0D0p
+hw_params: 48000 Hz, 2 ch, period 1024 frames
+played 96000 frames (0 underruns)
+
+$ gkiw-aplay 1 660
+using /dev/snd/pcmC0D0p
+hw_params: 48000 Hz, 2 ch, period 1024 frames
+played 48000 frames (1 underruns)
+```
+
+2. ALSA mixer controls & Earpiece route switch (`Playback Route`, `Playback Volume`, `Speaker Amp Gain`) + 3-note chime (523/659/784 Hz):
+```
+'Playback Route' type 3 count 1 value 0 (enum item 0)
+'Playback Volume' type 2 count 1 value 80
+'Speaker Amp Gain' type 2 count 1 value 12
+set 'Playback Route' = Earpiece (1)
+using /dev/snd/pcmC0D0p
+hw_params: 48000 Hz, 2 ch, period 1024 frames
+played 96000 frames (4 underruns)
+set 'Playback Route' = Speaker (0)
+set 'Playback Volume' = 90 (90)
+set 'Speaker Amp Gain' = 16 (16)
+using /dev/snd/pcmC0D0p -> 523 Hz 48000 frames (0 underruns)
+using /dev/snd/pcmC0D0p -> 659 Hz 48000 frames (0 underruns)
+using /dev/snd/pcmC0D0p -> 784 Hz 48000 frames (1 underruns)
+```
+Zero kernel warnings, zero I2C/TPA2016 errors, zero ADSP/ONCRPC timeouts.

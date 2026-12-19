@@ -12,10 +12,10 @@ index c7873dcef..e68502d9d 100644
  	qcom-apq8016-sbc.dtb \
 diff --git a/arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts b/arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts
 new file mode 100644
-index 000000000..47aa1b464
+index 000000000..0a4995339
 --- /dev/null
 +++ b/arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,368 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * HTC Touch Pro2 (Rhodium, Qualcomm MSM7200A) board device tree.
@@ -104,6 +104,10 @@ index 000000000..47aa1b464
 +			compatible = "htc,msm7200a-audrec";
 +			qcom,smem = <&smem>;
 +			qcom,adsp = <&adsp>;
++			/* Speaker/earphone amp GPIOs & TPA2016D2 verified from wavedev.dll */
++			htc,spk-en-gpios = <&tlmm 84 GPIO_ACTIVE_HIGH>;
++			htc,ear-en-gpios = <&tlmm 85 GPIO_ACTIVE_HIGH>;
++			htc,spk-amp = <&tpa2016>;
 +		};
 +
 +		regulators {
@@ -196,6 +200,12 @@ index 000000000..47aa1b464
 +			reg = <0x38>;
 +			vdd-supply = <&vreg_bma150>;
 +			vddio-supply = <&vreg_bma150>;
++		};
++
++		/* Speaker amplifier (8-bit 0xb0, powered/enabled via GPIO 84) */
++		tpa2016: amplifier@58 {
++			compatible = "ti,tpa2016d2";
++			reg = <0x58>;
 +		};
 +
 +		microp-klt@66 {
