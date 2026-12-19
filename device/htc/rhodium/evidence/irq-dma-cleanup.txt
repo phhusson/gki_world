@@ -1,0 +1,97 @@
+HTC Touch Pro2 (Rhodium / MSM7200A) — Hardware IRQ, SDCC ADM DMA & vreg_wlan Cleanup
+======================================================================================
+Date: 2026-12-19
+Kernel: Linux rhodium 6.18.65-dirty #118 armv6l GNU/Linux (Debian 13 trixie armel on microSD)
+
+1. Summary of cleanups
+----------------------
+- TLMM Bank 1 & Bank 5 IRQ + Apps ownership + dual-edge emulation (gpio-msm7200a):
+  * Verified verbatim from WinCE keypad.dll (0x1002424c..0x10024a1c) and XIP OAL
+    (nk.exe 0x49bf7c..0x49c074):
+      Bank 1 (GPIOs 16..42, 0xa9300c00, VIC 33): edge=0xc50 pos=0xc58 en=0xc60
+        clr=0xc68 stat=0xc70 owner=tlmm_sh+0x504
+      Bank 5 (GPIOs 107..121, 0xa9200800, VIC 32): in=0x844 (fixed from 0x864),
+        edge=0x8c0 pos=0x8bc en=0x8b8 clr=0x8b4 stat=0x8b0 owner=tlmm_cfg0+0x114
+  * Emulates IRQ_TYPE_EDGE_BOTH via WinCE OAL's opposite-level polarity flip
+    (nk.exe 0x4844a4..0x484550).
+- Direct GPIO buttons (gpio-keys replacing 50 ms gpio-keys-polled):
+  * Power (GPIO 83, Bank 3 -> VIC 32, wakeup-source), Volume Up (GPIO 39, Bank 1 -> VIC 33),
+    Volume Down (GPIO 40, Bank 1 -> VIC 33), End Call (GPIO 18, Bank 1 -> VIC 33).
+  * Bonus: SDCC2 card-detect GPIO 38 (Bank 1 -> VIC 33) now uses hardware IRQ instead of polling.
+- MicroP-KSC QWERTY keyboard IRQ & MicroP-KLT proximity IRQ (htc-microp):
+  * Verified from WinCE keypad.dll (SYSINTR_KEYBOARD_GENERAL = 0x30) and XIP OAL
+    (nk.exe 0x47e158..0x47e180, 0x4841d4..0x4841f0): TLMM GPIO 27 active-low level IRQ.
+  * Threaded IRQF_ONESHOT handler drains KSC FIFO (0x10) and slide (0x11); idle I2C
+    transfers dropped from ~29,197 (50 ms polling) to 30 boot transfers (0/s idle).
+  * MicroP-KLT proximity sensor (GPIO 90, Bank 3 -> VIC 32) switched to dual-edge IRQ
+    when powered on (replacing 100 ms delayed_work polling).
+- Hardware I2C IRQ (i2c-msm7k, VIC hwirq 34 INT_PWB_I2C):
+  * Live VIC RAW_STATUS0/1 edge scan proved MSM7200A INT_PWB_I2C is VIC hwirq 34
+    (VIC1 BIT(2), IRQ_TYPE_EDGE_RISING; VIC 11 is INT_UART3).
+  * Upgraded i2c-msm7k to sleep on wait_for_completion_timeout() driven by VIC 34 edge IRQs
+    (129 IRQs across 35 transfers, irq_timeouts=0, naks=0).
+- Real vreg_wlan regulator on sdcc1:
+  * Added nominal 2850 mV fixed constraints to htc-dex-regulator &vreg_wlan (BIT 15),
+    repointed &sdcc1 vmmc-supply from dummy vreg_wlan_3v3 to &vreg_wlan (shared with &vfe),
+    and deleted the dummy fixed regulator.
+- SDCC1 (Wi-Fi) & SDCC2 (microSD) ADM BOX_MODE CRCI DMA:
+  * Verified ADM BOX_MODE peripheral FIFO layout (zero FIFO stride, burst RAM stride,
+    SRC/DST CRCI in bits [6:3]/[10:7]) from WinCE Serial_BTUR_DM.dll (0x10009f18..0x1000a014).
+  * Upgraded msm7k-adm to subsys_initcall, BOX_MODE prep_slave_sg, flush drain on
+    terminate_all, and RSLT_VLD completion polling in tx_status for UP ARMv6 cache safety.
+  * Wired mmci_dmae_* ops into mmci QCOM non-DML variant with ADM completion wait before
+    dma_unmap_sg(); assigned ADM ch 8 CRCI 6 to sdcc1 and ADM ch 10 CRCI 7 to sdcc2.
+
+2. Live /proc/interrupts
+------------------------
+           CPU0
+ 16:      10668 msm7k-vic   8 Edge      msm7k_dgt
+ 17:       1561 msm7k-vic  21 Level     a9700c00.dma-controller
+ 20:        674 msm7k-vic  52 Level     msm_serial0
+ 21:        750 msm7k-vic  19 Level     qcom-mdp2
+ 22:       5772 msm7200a-tlmm  97 Edge      qcom-mdp2-te
+ 23:         52 msm7k-vic  47 Level     a0800000.usb
+ 24:          0 msm7k-vic  30 Edge      qcom-tssc-sample
+ 25:          0 msm7k-vic  31 Edge      qcom-tssc-pen-up
+ 26:        109 msm7k-vic  34 Edge      a9900000.i2c
+ 27:          1 msm7200a-tlmm  90 Edge      htc-prox
+ 28:          0 msm7200a-tlmm  27 Level     htc-microp-ksc
+ 29:       3913 msm7k-vic  24 Level     mmci-pl18x (cmd)
+ 30:       4200 msm7k-vic  26 Level     mmci-pl18x (cmd)
+ 31:         12 msm7k-vic   0 Edge      soc:smd
+ 32:          0 msm7200a-tlmm  38 Edge      a0500000.mmc cd
+ 33:          0 msm7k-vic   1 Level     arm-pmu
+ 34:          0 msm7k-vic  23 Edge      ac000000.adsp
+ 35:          0 msm7200a-tlmm  83 Edge      Power
+ 36:          0 msm7200a-tlmm  39 Edge      Volume Up
+ 37:          0 msm7200a-tlmm  40 Edge      Volume Down
+ 38:          0 msm7200a-tlmm  18 Edge      End Call
+FIQ:              msm7k-gpt-wdt
+Err:          0
+
+3. Live dmesg highlights
+------------------------
+[    0.066829] qcom-msm7k-adm a9700c00.dma-controller: MSM7200A ADM SD3 DMA engine ready (5 channels, mask=0x0570, irq=17)
+[    1.757323] htc-microp 0-0066: HTC MicroP-KLT ready (fw=0x0a88, proximity-irq)
+[    1.763598] htc-microp 0-0067: HTC MicroP-KSC ready (fw=0x0488 slide=closed, irq)
+[    1.763901] i2c-msm7k a9900000.i2c: MSM7200A hardware I2C ready (200 kHz, clk_ctl=0x072d, irq)
+[    1.792085] mmci-pl18x a0400000.mmc: DMA channels RX dma0chan3, TX dma0chan3
+[    1.793206] mmci-pl18x a0500000.mmc: DMA channels RX dma0chan4, TX dma0chan4
+[    1.999555] input: gpio-keys as /devices/platform/gpio-keys/input/input5
+[   68.872903] brcmfmac: brcmf_c_preinit_dcmds: Firmware: BCM4325/6 wl0: Apr 16 2009 17:45:43 version 4.216.72.0
+
+4. Live I2C VIC 34 edge IRQ stats
+---------------------------------
+Before sysfs reads: xfers=30 irqs=109 irq_timeouts=0 irq_fallbacks=3 naks=0
+After  sysfs reads: xfers=35 irqs=129 irq_timeouts=0 irq_fallbacks=3 naks=0
+(MicroP-KLT fw=0x0a88, MicroP-KSC fw=0x0488, slide=0)
+
+5. Live SDCC2 ADM DMA benchmark & data integrity vs PIO
+-------------------------------------------------------
+- PIO baseline (32 MiB direct read /dev/mmcblk1):  7.9 MB/s (82,709 boot IRQs on SDCC2)
+- ADM DMA (64 MiB direct read /dev/mmcblk1):       9.6 MB/s (9.2 MB/s timed: 1.14s sys / 7.37s real = ~15% CPU; only 569 SDCC2 IRQs for 64 MiB; 4,200 boot IRQs = ~20x reduction)
+- ADM DMA ext4 write (8 MiB random, conv=fsync):   7.1 MB/s (0.340s sys / 1.231s real)
+- ADM DMA ext4 uncached readback (8 MiB):         10.5 MB/s (0.327s sys / 1.007s real)
+- SHA256 match: 66cd7f04220f45bddb2df85ef6c689eb4180c6bd44b90f11b4cda99043e4c0d2 (bit-exact)
+- SDCC1 Wi-Fi over ADM DMA + &vreg_wlan: wlan0 UP (192.168.1.245), 4/4 pings 0% loss (min 3.48 ms)
+- NAND RO coexistence (/dev/mtd1, ADM ch 7): 1 MiB read at 5.3 MB/s, zero errors

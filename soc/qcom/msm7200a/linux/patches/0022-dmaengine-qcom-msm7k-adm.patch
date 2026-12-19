@@ -30,10 +30,10 @@ index 50f1e7014..b3e9f58d5 100644
  obj-$(CONFIG_QCOM_GPI_DMA) += gpi.o
 diff --git a/drivers/dma/qcom/msm7k-adm.c b/drivers/dma/qcom/msm7k-adm.c
 new file mode 100644
-index 000000000..c1a7779af
+index 000000000..93e30ca45
 --- /dev/null
 +++ b/drivers/dma/qcom/msm7k-adm.c
-@@ -0,0 +1,732 @@
+@@ -0,0 +1,796 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A Application Data Mover (ADM / DMOV) DMA engine driver.
@@ -237,6 +237,32 @@ index 000000000..c1a7779af
 +	       achan->adev->regs + ADM_CH_CMD_PTR(achan->hw_ch));
 +}
 +
++/* Caller holds achan->vc.lock */
++static void msm7k_adm_poll_chan_locked(struct msm7k_adm_chan *achan)
++{
++	struct msm7k_adm *adev = achan->adev;
++	u32 ch = achan->hw_ch;
++
++	while (readl_relaxed(adev->regs + ADM_CH_STATUS_SD(ch)) &
++	       ADM_CH_STATUS_RSLT_VLD) {
++		u32 rslt = readl_relaxed(adev->regs + ADM_CH_RSLT(ch));
++
++		if (achan->curr) {
++			struct msm7k_adm_desc *desc = achan->curr;
++
++			achan->curr = NULL;
++			if (rslt & ADM_CH_RSLT_ERR) {
++				desc->error = -EIO;
++				dev_err_ratelimited(adev->dev,
++					"ch%u DMA error rslt=0x%08x\n",
++					ch, rslt);
++			}
++			vchan_cookie_complete(&desc->vd);
++		}
++	}
++	msm7k_adm_start_next(achan);
++}
++
 +static irqreturn_t msm7k_adm_irq(int irq, void *data)
 +{
 +	struct msm7k_adm *adev = data;
@@ -252,29 +278,12 @@ index 000000000..c1a7779af
 +	for_each_set_bit(ch, &pending, ADM_MAX_CHANNELS) {
 +		struct msm7k_adm_chan *achan = adev->hw_map[ch];
 +		unsigned long flags;
-+		u32 rslt;
 +
 +		if (!achan)
 +			continue;
 +
 +		spin_lock_irqsave(&achan->vc.lock, flags);
-+		while (readl_relaxed(adev->regs + ADM_CH_STATUS_SD(ch)) &
-+		       ADM_CH_STATUS_RSLT_VLD) {
-+			rslt = readl_relaxed(adev->regs + ADM_CH_RSLT(ch));
-+			if (achan->curr) {
-+				struct msm7k_adm_desc *desc = achan->curr;
-+
-+				achan->curr = NULL;
-+				if (rslt & ADM_CH_RSLT_ERR) {
-+					desc->error = -EIO;
-+					dev_err_ratelimited(adev->dev,
-+						"ch%u DMA error rslt=0x%08x\n",
-+						ch, rslt);
-+				}
-+				vchan_cookie_complete(&desc->vd);
-+			}
-+		}
-+		msm7k_adm_start_next(achan);
++		msm7k_adm_poll_chan_locked(achan);
 +		spin_unlock_irqrestore(&achan->vc.lock, flags);
 +	}
 +
@@ -440,53 +449,79 @@ index 000000000..c1a7779af
 +	struct msm7k_adm_chan *achan = to_adm_chan(chan);
 +	struct msm7k_adm *adev = achan->adev;
 +	struct msm7k_adm_desc *desc;
-+	struct adm_desc_single *hw;
++	struct adm_desc_box *box;
 +	struct scatterlist *sg;
 +	size_t n_descs = 0, total = 0;
++	u32 burst, crci_flags, row_len_val, row_off_val;
 +	unsigned int i, idx = 0;
-+	u32 crci_flags;
 +
 +	if (!sg_len || (dir != DMA_MEM_TO_DEV && dir != DMA_DEV_TO_MEM))
 +		return NULL;
 +
++	if (dir == DMA_MEM_TO_DEV)
++		burst = achan->slave.dst_maxburst * achan->slave.dst_addr_width;
++	else
++		burst = achan->slave.src_maxburst * achan->slave.src_addr_width;
++
++	if (!burst)
++		burst = 64;
++	if (burst > ADM_MAX_BOX_DIM || (burst & 3))
++		return NULL;
++
++	/*
++	 * MSM7200A ADM peripheral FIFO transfers use BOX_MODE with zero stride
++	 * on the FIFO side and burst-sized stride on RAM (verified from WinCE
++	 * Serial_BTUR_DM.dll 0x10009f18..0x1000a014). Reject unaligned/partial
++	 * segments so callers (e.g. SDIO byte mode) fall back cleanly to PIO.
++	 */
 +	for_each_sg(sgl, sg, sg_len, i) {
-+		if (!sg_dma_len(sg))
++		size_t len = sg_dma_len(sg);
++
++		if (!len || (len % burst) != 0 || (sg_dma_address(sg) & 3))
 +			return NULL;
-+		n_descs += DIV_ROUND_UP(sg_dma_len(sg), ADM_MAX_SINGLE_LEN);
-+		total += sg_dma_len(sg);
++		n_descs += DIV_ROUND_UP(len / burst, ADM_MAX_BOX_DIM);
++		total += len;
 +	}
 +
-+	desc = msm7k_adm_alloc_desc(adev, n_descs * sizeof(*hw));
++	desc = msm7k_adm_alloc_desc(adev, n_descs * sizeof(*box));
 +	if (!desc)
 +		return NULL;
 +
-+	crci_flags = (dir == DMA_MEM_TO_DEV) ?
-+		     ADM_CMD_DST_CRCI(achan->crci) :
-+		     ADM_CMD_SRC_CRCI(achan->crci);
++	if (dir == DMA_MEM_TO_DEV) {
++		crci_flags = ADM_CMD_DST_CRCI(achan->crci);
++		row_off_val = burst << 16;	/* src_stride=burst, dst_stride=0 */
++	} else {
++		crci_flags = ADM_CMD_SRC_CRCI(achan->crci);
++		row_off_val = burst;		/* src_stride=0, dst_stride=burst */
++	}
++	row_len_val = (burst << 16) | burst;
 +
-+	hw = desc->cmd_cpu + 8;
++	box = desc->cmd_cpu + 8;
 +	for_each_sg(sgl, sg, sg_len, i) {
 +		dma_addr_t addr = sg_dma_address(sg);
-+		size_t rem = sg_dma_len(sg);
++		size_t rows_rem = sg_dma_len(sg) / burst;
 +
-+		while (rem) {
-+			size_t chunk = min_t(size_t, rem, ADM_MAX_SINGLE_LEN);
-+			u32 cmd = ADM_CMD_TYPE_SINGLE | crci_flags;
++		while (rows_rem) {
++			u32 rows = (u32)min_t(size_t, rows_rem, ADM_MAX_BOX_DIM);
++			u32 cmd = ADM_CMD_TYPE_BOX | crci_flags;
 +
 +			if (idx == n_descs - 1)
 +				cmd |= ADM_CMD_LC;
 +
-+			hw[idx].cmd = cpu_to_le32(cmd);
++			box[idx].cmd = cpu_to_le32(cmd);
 +			if (dir == DMA_MEM_TO_DEV) {
-+				hw[idx].src = cpu_to_le32((u32)addr);
-+				hw[idx].dst = cpu_to_le32((u32)achan->slave.dst_addr);
++				box[idx].src = cpu_to_le32((u32)addr);
++				box[idx].dst = cpu_to_le32((u32)achan->slave.dst_addr);
 +			} else {
-+				hw[idx].src = cpu_to_le32((u32)achan->slave.src_addr);
-+				hw[idx].dst = cpu_to_le32((u32)addr);
++				box[idx].src = cpu_to_le32((u32)achan->slave.src_addr);
++				box[idx].dst = cpu_to_le32((u32)addr);
 +			}
-+			hw[idx].len = cpu_to_le32((u32)chunk);
-+			addr += chunk;
-+			rem -= chunk;
++			box[idx].row_len = cpu_to_le32(row_len_val);
++			box[idx].num_rows = cpu_to_le32((rows << 16) | rows);
++			box[idx].row_offset = cpu_to_le32(row_off_val);
++
++			addr += (size_t)rows * burst;
++			rows_rem -= rows;
 +			idx++;
 +		}
 +	}
@@ -532,18 +567,28 @@ index 000000000..c1a7779af
 +	size_t residue = 0;
 +
 +	ret = dma_cookie_status(chan, cookie, txstate);
-+	if (ret == DMA_COMPLETE || !txstate)
++	if (ret == DMA_COMPLETE)
 +		return ret;
 +
++	/*
++	 * Poll hardware RSLT_VLD here too so callers finalizing DMA inside
++	 * another peripheral's hard IRQ (e.g. mmci_data_irq on UP ARMv6)
++	 * can confirm ADM has finished writing to DRAM before dma_unmap_sg().
++	 */
 +	spin_lock_irqsave(&achan->vc.lock, flags);
-+	vd = vchan_find_desc(&achan->vc, cookie);
-+	if (vd)
-+		residue = to_adm_desc(vd)->xfer_len;
-+	else if (achan->curr && achan->curr->vd.tx.cookie == cookie)
-+		residue = achan->curr->xfer_len;
++	msm7k_adm_poll_chan_locked(achan);
++	ret = dma_cookie_status(chan, cookie, txstate);
++	if (ret != DMA_COMPLETE && txstate) {
++		vd = vchan_find_desc(&achan->vc, cookie);
++		if (vd)
++			residue = to_adm_desc(vd)->xfer_len;
++		else if (achan->curr && achan->curr->vd.tx.cookie == cookie)
++			residue = achan->curr->xfer_len;
++	}
 +	spin_unlock_irqrestore(&achan->vc.lock, flags);
 +
-+	dma_set_residue(txstate, residue);
++	if (ret != DMA_COMPLETE && txstate)
++		dma_set_residue(txstate, residue);
 +	return ret;
 +}
 +
@@ -552,11 +597,20 @@ index 000000000..c1a7779af
 +	struct msm7k_adm_chan *achan = to_adm_chan(chan);
 +	struct msm7k_adm *adev = achan->adev;
 +	unsigned long flags;
++	int i;
 +	LIST_HEAD(head);
 +
 +	spin_lock_irqsave(&achan->vc.lock, flags);
 +	if (achan->curr) {
 +		writel(0, adev->regs + ADM_CH_FLUSH_STATE0(achan->hw_ch));
++		for (i = 0; i < 1000; i++) {
++			if (readl_relaxed(adev->regs + ADM_CH_STATUS_SD(achan->hw_ch)) &
++			    ADM_CH_STATUS_RSLT_VLD) {
++				readl_relaxed(adev->regs + ADM_CH_RSLT(achan->hw_ch));
++				break;
++			}
++			udelay(1);
++		}
 +		list_add_tail(&achan->curr->vd.node, &head);
 +		achan->curr = NULL;
 +	}
@@ -762,7 +816,17 @@ index 000000000..c1a7779af
 +		.of_match_table = msm7k_adm_of_match,
 +	},
 +};
-+module_platform_driver(msm7k_adm_driver);
++static int __init msm7k_adm_init(void)
++{
++	return platform_driver_register(&msm7k_adm_driver);
++}
++subsys_initcall(msm7k_adm_init);
++
++static void __exit msm7k_adm_exit(void)
++{
++	platform_driver_unregister(&msm7k_adm_driver);
++}
++module_exit(msm7k_adm_exit);
 +
 +MODULE_DESCRIPTION("Qualcomm MSM7200A ADM / DMOV DMA engine driver");
 +MODULE_LICENSE("GPL");

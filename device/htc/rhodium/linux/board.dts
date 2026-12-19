@@ -142,9 +142,11 @@
 				regulator-name = "vreg_gp5";
 			};
 
-			/* Shared I2C0 / camera IO rail; disabling pulls I2C0 SDA low */
+			/* Shared I2C0 / camera IO / WLAN rail; disabling pulls I2C0 SDA low */
 			vreg_wlan: wlan {
 				regulator-name = "vreg_wlan";
+				regulator-min-microvolt = <2850000>;
+				regulator-max-microvolt = <2850000>;
 				regulator-boot-on;
 				regulator-always-on;
 			};
@@ -173,14 +175,6 @@
 		regulator-always-on;
 	};
 
-	vreg_wlan_3v3: regulator-wlan-3v3 {
-		compatible = "regulator-fixed";
-		regulator-name = "vreg-wlan-3v3";
-		regulator-min-microvolt = <3300000>;
-		regulator-max-microvolt = <3300000>;
-		regulator-always-on;
-	};
-
 	wlan_pwrseq: wlan-pwrseq {
 		compatible = "mmc-pwrseq-simple";
 		reset-gpios = <&tlmm 93 GPIO_ACTIVE_LOW>;
@@ -188,33 +182,37 @@
 		power-off-delay-us = <100000>;
 	};
 
-	/* Direct TLMM GPIO buttons verified from WinCE keypad.dll (0x10002dcc) */
+	/* Direct TLMM GPIO buttons verified from WinCE keypad.dll & XIP OAL */
 	gpio-keys {
-		compatible = "gpio-keys-polled";
-		poll-interval = <50>;
+		compatible = "gpio-keys";
 
 		key-power {
 			label = "Power";
 			linux,code = <KEY_POWER>;
 			gpios = <&tlmm 83 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+			debounce-interval = <15>;
+			wakeup-source;
 		};
 
 		key-volume-up {
 			label = "Volume Up";
 			linux,code = <KEY_VOLUMEUP>;
 			gpios = <&tlmm 39 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+			debounce-interval = <15>;
 		};
 
 		key-volume-down {
 			label = "Volume Down";
 			linux,code = <KEY_VOLUMEDOWN>;
 			gpios = <&tlmm 40 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+			debounce-interval = <15>;
 		};
 
 		key-end {
 			label = "End Call";
 			linux,code = <KEY_END>;
 			gpios = <&tlmm 18 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+			debounce-interval = <15>;
 		};
 	};
 };
@@ -244,7 +242,7 @@
 };
 
 &sdcc1 {
-	vmmc-supply = <&vreg_wlan_3v3>;
+	vmmc-supply = <&vreg_wlan>;
 	mmc-pwrseq = <&wlan_pwrseq>;
 	non-removable;
 	status = "okay";
@@ -365,6 +363,9 @@
 	microp-ksc@67 {
 		compatible = "htc,microp-ksc";
 		reg = <0x67>;
+		/* MicroP-KSC IRQ: TLMM GPIO 27 active-low (XIP OAL SYSINTR 0x30) */
+		interrupt-parent = <&tlmm>;
+		interrupts = <27 IRQ_TYPE_LEVEL_LOW>;
 		/* Orange/FR AZERTY keycap overrides (A<->Q, Z<->W; M stays on row 4) */
 		htc,keymap = <0x25 KEY_A>,
 			     <0x28 KEY_Z>,

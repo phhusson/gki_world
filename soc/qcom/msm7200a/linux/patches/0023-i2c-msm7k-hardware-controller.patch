@@ -31,10 +31,10 @@ index fb985769f..281ea1a4f 100644
  obj-$(CONFIG_I2C_RK3X)		+= i2c-rk3x.o
 diff --git a/drivers/i2c/busses/i2c-msm7k.c b/drivers/i2c/busses/i2c-msm7k.c
 new file mode 100644
-index 000000000..f70b6f5d6
+index 000000000..e2305e905
 --- /dev/null
 +++ b/drivers/i2c/busses/i2c-msm7k.c
-@@ -0,0 +1,533 @@
+@@ -0,0 +1,619 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A hardware I2C controller driver.
@@ -48,16 +48,20 @@ index 000000000..f70b6f5d6
 +
 +#include <linux/bitops.h>
 +#include <linux/clk.h>
++#include <linux/completion.h>
 +#include <linux/delay.h>
 +#include <linux/err.h>
 +#include <linux/i2c.h>
++#include <linux/interrupt.h>
 +#include <linux/io.h>
 +#include <linux/iopoll.h>
++#include <linux/jiffies.h>
 +#include <linux/mfd/syscon.h>
 +#include <linux/module.h>
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
 +#include <linux/pm.h>
++#include <linux/preempt.h>
 +#include <linux/regmap.h>
 +
 +#define I2C_WRITE_DATA			0x00
@@ -94,6 +98,9 @@ index 000000000..f70b6f5d6
 +	struct i2c_adapter adap;
 +	void __iomem *base;
 +	struct clk *clk;
++	int irq;
++	bool use_irq;
++	struct completion done;
 +	struct regmap *tlmm_cfg0;
 +	struct regmap *tlmm_gpio23;
 +	u32 bus_freq;
@@ -102,6 +109,9 @@ index 000000000..f70b6f5d6
 +	u32 sda_gpio;
 +	u32 pinmux_cfg;
 +	unsigned long xfers;
++	unsigned long irqs;
++	unsigned long irq_timeouts;
++	unsigned long irq_fallbacks;
 +	unsigned long naks;
 +	unsigned long errs;
 +	unsigned long resets;
@@ -195,46 +205,101 @@ index 000000000..f70b6f5d6
 +	}
 +}
 +
-+static int msm7k_i2c_wait_tx(struct msm7k_i2c *i2c, u32 *status_out)
++static irqreturn_t msm7k_i2c_irq(int irq, void *data)
++{
++	struct msm7k_i2c *i2c = data;
++
++	i2c->irqs++;
++	complete(&i2c->done);
++	return IRQ_HANDLED;
++}
++
++static inline bool msm7k_i2c_status_ready(u32 status, bool is_rx)
++{
++	if (is_rx)
++		return !!(status & (I2C_STATUS_RD_BUFFER_FULL |
++				    I2C_STATUS_ARB_LOST |
++				    I2C_STATUS_BUS_ERROR));
++	return !(status & I2C_STATUS_WR_BUFFER_FULL);
++}
++
++static int msm7k_i2c_wait_event(struct msm7k_i2c *i2c, bool is_rx,
++				u32 *status_out)
 +{
 +	u32 status;
 +	int ret;
 +
-+	ret = readl_poll_timeout_atomic(i2c->base + I2C_STATUS, status,
-+					!(status & I2C_STATUS_WR_BUFFER_FULL),
-+					1, MSM7K_I2C_TIMEOUT_US);
++	status = readl(i2c->base + I2C_STATUS);
++	if (msm7k_i2c_status_ready(status, is_rx))
++		goto check;
++
++	if (i2c->use_irq && !in_atomic() && !irqs_disabled()) {
++		unsigned long deadline = jiffies + msecs_to_jiffies(10);
++
++		while (!msm7k_i2c_status_ready(status, is_rx)) {
++			unsigned long left = time_before(jiffies, deadline) ?
++					     deadline - jiffies : 1;
++
++			if (!wait_for_completion_timeout(&i2c->done, left)) {
++				i2c->irq_timeouts++;
++				status = readl(i2c->base + I2C_STATUS);
++				if (msm7k_i2c_status_ready(status, is_rx))
++					goto check;
++				if (status_out)
++					*status_out = status;
++				return -ETIMEDOUT;
++			}
++			status = readl(i2c->base + I2C_STATUS);
++			if (!msm7k_i2c_status_ready(status, is_rx)) {
++				i2c->irq_fallbacks++;
++				reinit_completion(&i2c->done);
++				status = readl(i2c->base + I2C_STATUS);
++			}
++		}
++		goto check;
++	}
++
++	if (is_rx)
++		ret = readl_poll_timeout_atomic(i2c->base + I2C_STATUS, status,
++						status & (I2C_STATUS_RD_BUFFER_FULL |
++							  I2C_STATUS_ARB_LOST |
++							  I2C_STATUS_BUS_ERROR),
++						1, MSM7K_I2C_TIMEOUT_US);
++	else
++		ret = readl_poll_timeout_atomic(i2c->base + I2C_STATUS, status,
++						!(status & I2C_STATUS_WR_BUFFER_FULL),
++						1, MSM7K_I2C_TIMEOUT_US);
++	if (ret) {
++		if (status_out)
++			*status_out = status;
++		return -ETIMEDOUT;
++	}
++
++check:
 +	if (status_out)
 +		*status_out = status;
-+	if (ret)
-+		return -ETIMEDOUT;
-+
 +	if (status & (I2C_STATUS_ARB_LOST | I2C_STATUS_BUS_ERROR))
 +		return -EAGAIN;
-+	if (status & I2C_STATUS_PACKET_NACKED)
++	if (!is_rx && (status & I2C_STATUS_PACKET_NACKED))
 +		return -ENXIO;
-+
 +	return 0;
++}
++
++static inline void msm7k_i2c_write_tx(struct msm7k_i2c *i2c, u32 val)
++{
++	if (i2c->use_irq)
++		reinit_completion(&i2c->done);
++	writel(val, i2c->base + I2C_WRITE_DATA);
++}
++
++static int msm7k_i2c_wait_tx(struct msm7k_i2c *i2c, u32 *status_out)
++{
++	return msm7k_i2c_wait_event(i2c, false, status_out);
 +}
 +
 +static int msm7k_i2c_wait_rx(struct msm7k_i2c *i2c, u32 *status_out)
 +{
-+	u32 status;
-+	int ret;
-+
-+	ret = readl_poll_timeout_atomic(i2c->base + I2C_STATUS, status,
-+					status & (I2C_STATUS_RD_BUFFER_FULL |
-+						  I2C_STATUS_ARB_LOST |
-+						  I2C_STATUS_BUS_ERROR),
-+					1, MSM7K_I2C_TIMEOUT_US);
-+	if (status_out)
-+		*status_out = status;
-+	if (ret)
-+		return -ETIMEDOUT;
-+
-+	if (status & (I2C_STATUS_ARB_LOST | I2C_STATUS_BUS_ERROR))
-+		return -EAGAIN;
-+
-+	return 0;
++	return msm7k_i2c_wait_event(i2c, true, status_out);
 +}
 +
 +static void msm7k_i2c_wait_bus_idle(struct msm7k_i2c *i2c)
@@ -265,7 +330,7 @@ index 000000000..f70b6f5d6
 +
 +		if (is_last_msg)
 +			val |= I2C_WRITE_DATA_LAST_BYTE;
-+		writel(val, i2c->base + I2C_WRITE_DATA);
++		msm7k_i2c_write_tx(i2c, val);
 +		ret = msm7k_i2c_wait_tx(i2c, &status);
 +		if (!ret && (msg->flags & I2C_M_RD) &&
 +		    (readl(i2c->base + I2C_STATUS) & I2C_STATUS_RD_BUFFER_FULL))
@@ -282,8 +347,7 @@ index 000000000..f70b6f5d6
 +		if (readl(i2c->base + I2C_STATUS) & I2C_STATUS_RD_BUFFER_FULL)
 +			(void)readl(i2c->base + I2C_READ_DATA);
 +
-+		writel(addr | I2C_WRITE_DATA_START_BYTE,
-+		       i2c->base + I2C_WRITE_DATA);
++		msm7k_i2c_write_tx(i2c, addr | I2C_WRITE_DATA_START_BYTE);
 +		ret = msm7k_i2c_wait_tx(i2c, &status);
 +		if (ret)
 +			goto out;
@@ -293,6 +357,8 @@ index 000000000..f70b6f5d6
 +			 * Arm LAST_BYTE after the read address is ACKed so the
 +			 * single incoming data byte gets NACK + STOP.
 +			 */
++			if (i2c->use_irq)
++				reinit_completion(&i2c->done);
 +			if (is_last_msg)
 +				writel(I2C_WRITE_DATA_LAST_BYTE,
 +				       i2c->base + I2C_WRITE_DATA);
@@ -307,6 +373,8 @@ index 000000000..f70b6f5d6
 +			goto out;
 +		}
 +
++		if (i2c->use_irq)
++			reinit_completion(&i2c->done);
 +		for (i = 0; i < msg->len; i++) {
 +			ret = msm7k_i2c_wait_rx(i2c, &status);
 +			if (ret)
@@ -321,6 +389,8 @@ index 000000000..f70b6f5d6
 +				writel(I2C_WRITE_DATA_LAST_BYTE,
 +				       i2c->base + I2C_WRITE_DATA);
 +
++			if (i2c->use_irq && i + 1 < msg->len)
++				reinit_completion(&i2c->done);
 +			msg->buf[i] = readl(i2c->base + I2C_READ_DATA) & 0xff;
 +		}
 +		if (is_last_msg)
@@ -329,7 +399,7 @@ index 000000000..f70b6f5d6
 +	}
 +
 +	/* Write transaction */
-+	writel(addr | I2C_WRITE_DATA_START_BYTE, i2c->base + I2C_WRITE_DATA);
++	msm7k_i2c_write_tx(i2c, addr | I2C_WRITE_DATA_START_BYTE);
 +	ret = msm7k_i2c_wait_tx(i2c, &status);
 +	if (ret)
 +		goto out;
@@ -339,7 +409,7 @@ index 000000000..f70b6f5d6
 +
 +		if (is_last_msg && i == msg->len - 1)
 +			val |= I2C_WRITE_DATA_LAST_BYTE;
-+		writel(val, i2c->base + I2C_WRITE_DATA);
++		msm7k_i2c_write_tx(i2c, val);
 +		ret = msm7k_i2c_wait_tx(i2c, &status);
 +		if (ret)
 +			goto out;
@@ -404,11 +474,13 @@ index 000000000..f70b6f5d6
 +	}
 +
 +	return sysfs_emit(buf,
-+		"status=0x%08x clk_ctl=0x%08x cfg60=0x%02x cfg61=0x%02x oe2=0x%08x in2=0x%08x\n"
-+		"xfers=%lu naks=%lu errs=%lu resets=%lu last_err_addr=0x%02x last_err_status=0x%08x\n",
++		"status=0x%08x clk_ctl=0x%08x r10=0x%08x cfg60=0x%02x cfg61=0x%02x oe2=0x%08x in2=0x%08x\n"
++		"xfers=%lu irqs=%lu irq_timeouts=%lu irq_fallbacks=%lu naks=%lu errs=%lu resets=%lu last_err_addr=0x%02x last_err_status=0x%08x\n",
 +		readl(i2c->base + I2C_STATUS), readl(i2c->base + I2C_CLK_CTL),
++		readl(i2c->base + 0x10),
 +		c60, c61, oe2, in2,
-+		i2c->xfers, i2c->naks, i2c->errs, i2c->resets,
++		i2c->xfers, i2c->irqs, i2c->irq_timeouts, i2c->irq_fallbacks,
++		i2c->naks, i2c->errs, i2c->resets,
 +		i2c->last_err_addr, i2c->last_err_status);
 +}
 +static DEVICE_ATTR_RO(stats);
@@ -487,6 +559,19 @@ index 000000000..f70b6f5d6
 +	writel(i2c->clk_ctl_val, i2c->base + I2C_CLK_CTL);
 +	usleep_range(1000, 1500);
 +
++	init_completion(&i2c->done);
++	i2c->irq = platform_get_irq_optional(pdev, 0);
++	if (i2c->irq > 0) {
++		ret = devm_request_irq(dev, i2c->irq, msm7k_i2c_irq,
++				       0, dev_name(dev), i2c);
++		if (ret) {
++			dev_warn(dev, "failed to request IRQ %d (%d), using polling\n",
++				 i2c->irq, ret);
++		} else {
++			i2c->use_irq = true;
++		}
++	}
++
 +	i2c->adap.owner = THIS_MODULE;
 +	i2c->adap.algo = &msm7k_i2c_algo;
 +	i2c->adap.retries = 3;
@@ -509,8 +594,9 @@ index 000000000..f70b6f5d6
 +		return dev_err_probe(dev, ret, "failed to register i2c adapter\n");
 +	}
 +
-+	dev_info(dev, "MSM7200A hardware I2C ready (%u kHz, clk_ctl=0x%04x)\n",
-+		 i2c->bus_freq / 1000, i2c->clk_ctl_val);
++	dev_info(dev, "MSM7200A hardware I2C ready (%u kHz, clk_ctl=0x%04x, %s)\n",
++		 i2c->bus_freq / 1000, i2c->clk_ctl_val,
++		 i2c->use_irq ? "irq" : "polled");
 +	return 0;
 +}
 +

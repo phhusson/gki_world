@@ -1,9 +1,9 @@
 diff --git a/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
 new file mode 100644
-index 000000000..010f5b65c
+index 000000000..cac6fff29
 --- /dev/null
 +++ b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,305 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A (ARM1136EJ-S / ARMv6) SoC device tree.
@@ -123,7 +123,8 @@ index 000000000..010f5b65c
 +			#gpio-cells = <2>;
 +			interrupt-controller;
 +			#interrupt-cells = <2>;
-+			interrupts = <32 IRQ_TYPE_LEVEL_HIGH>;
++			interrupts = <32 IRQ_TYPE_LEVEL_HIGH>,
++				     <33 IRQ_TYPE_LEVEL_HIGH>;
 +			qcom,tlmm-cfg0 = <&tlmm_cfg0>;
 +			qcom,tlmm-sh = <&tlmm_sh>;
 +			qcom,tlmm-gpio23 = <&tlmm_gpio23>;
@@ -155,7 +156,7 @@ index 000000000..010f5b65c
 +			compatible = "qcom,msm7200a-adm";
 +			reg = <0xa9700c00 0x400>;
 +			interrupts = <21 IRQ_TYPE_LEVEL_HIGH>;
-+			#dma-cells = <1>;
++			#dma-cells = <2>;
 +			qcom,adm-channels = <4 5 6 8 10>;
 +			status = "disabled";
 +		};
@@ -163,7 +164,7 @@ index 000000000..010f5b65c
 +		i2c0: i2c@a9900000 {
 +			compatible = "qcom,msm7200a-i2c";
 +			reg = <0xa9900000 0x1000>;
-+			interrupts = <11 IRQ_TYPE_LEVEL_HIGH>;
++			interrupts = <34 IRQ_TYPE_EDGE_RISING>;
 +			clocks = <&clkc 12>;
 +			clock-frequency = <200000>;
 +			qcom,tlmm-cfg0 = <&tlmm_cfg0>;
@@ -191,6 +192,8 @@ index 000000000..010f5b65c
 +			interrupts = <24 IRQ_TYPE_LEVEL_HIGH>;
 +			clocks = <&clkc 1>, <&clkc 0>;
 +			clock-names = "mclk", "apb_pclk";
++			dmas = <&adm 8 6>;
++			dma-names = "rx";
 +			bus-width = <4>;
 +			max-frequency = <25000000>;
 +			status = "disabled";
@@ -203,6 +206,8 @@ index 000000000..010f5b65c
 +			interrupts = <26 IRQ_TYPE_LEVEL_HIGH>;
 +			clocks = <&clkc 3>, <&clkc 2>;
 +			clock-names = "mclk", "apb_pclk";
++			dmas = <&adm 10 7>;
++			dma-names = "rx";
 +			bus-width = <4>;
 +			max-frequency = <25000000>;
 +			status = "disabled";

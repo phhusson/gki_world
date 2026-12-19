@@ -1164,23 +1164,25 @@ index ec296fa14..a46ab1bc1 100644
  obj-$(CONFIG_GPIO_ZYNQMP_MODEPIN)	+= gpio-zynqmp-modepin.o
 diff --git a/drivers/gpio/gpio-msm7200a.c b/drivers/gpio/gpio-msm7200a.c
 new file mode 100644
-index 000000000..cc8ccb6c3
+index 000000000..938c4a7a2
 --- /dev/null
 +++ b/drivers/gpio/gpio-msm7200a.c
-@@ -0,0 +1,480 @@
+@@ -0,0 +1,556 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A TLMM GPIO & pinmux driver.
 + *
-+ * Bank layout verified from HTC Rhodium (MSM7200A) WinCE sdhcwln.dll:
-+ *   Bank 0 (  0.. 15): cfg=0xa9000020/24, out=0xa9200800, oe=0xa9200810, in=0xa9200834
-+ *   Bank 1 ( 16.. 42): cfg=0xa9100410/14, out=0xa9300c00, oe=0xa9300c08, in=0xa9300c20
-+ *   Bank 2 ( 43.. 67): cfg=0xa9000020/24, out=0xa9200804, oe=0xa9200814, in=0xa9200838
-+ *   Bank 3 ( 68.. 94): cfg=0xa9000020/24, out=0xa9200808, oe=0xa9200818, in=0xa920083c
-+ *   Bank 4 ( 95..106): cfg=0xa9000020/24, out=0xa920080c, oe=0xa920081c, in=0xa9200840
-+ *   Bank 5 (107..121): cfg=0xa9000020/24, out=0xa9200850, oe=0xa9200854, in=0xa9200864
++ * Bank & IRQ layout verified from HTC Rhodium (MSM7200A) WinCE sdhcwln.dll,
++ * keypad.dll (0x1002424c..0x10024a1c), and XIP OAL (nk.exe 0x49bf7c..0x49c074):
++ *   Bank 0 (  0.. 15): cfg=0xa9000020/24, owner=0xa9000100, out=0xa9200800, oe=0xa9200810, in=0xa9200834, irq=0x860..0x8a0 (VIC 32)
++ *   Bank 1 ( 16.. 42): cfg=0xa9100410/14, owner=0xa9100504, out=0xa9300c00, oe=0xa9300c08, in=0xa9300c20, irq=0xc50..0xc70 (VIC 33)
++ *   Bank 2 ( 43.. 67): cfg=0xa9000020/24, owner=0xa9000108, out=0xa9200804, oe=0xa9200814, in=0xa9200838, irq=0x864..0x8a4 (VIC 32)
++ *   Bank 3 ( 68.. 94): cfg=0xa9000020/24, owner=0xa900010c, out=0xa9200808, oe=0xa9200818, in=0xa920083c, irq=0x868..0x8a8 (VIC 32)
++ *   Bank 4 ( 95..106): cfg=0xa9000020/24, owner=0xa9000110, out=0xa920080c, oe=0xa920081c, in=0xa9200840, irq=0x86c..0x8ac (VIC 32)
++ *   Bank 5 (107..121): cfg=0xa9000020/24, owner=0xa9000114, out=0xa9200850, oe=0xa9200854, in=0xa9200844, irq=0x8b0..0x8c0 (VIC 32)
 + */
 +
++#include <linux/bitmap.h>
 +#include <linux/bitops.h>
 +#include <linux/gpio/driver.h>
 +#include <linux/irq.h>
@@ -1198,8 +1200,8 @@ index 000000000..cc8ccb6c3
 +struct msm7200a_gpio_bank {
 +	u8 start;
 +	u8 end;
-+	bool bank1;	/* true = tlmm_sh + tlmm_gpio1, false = tlmm_cfg0 + tlmm_gpio23 */
-+	bool has_irq;	/* true = IRQ regs verified on tlmm_gpio23 -> VIC IRQ 32 */
++	bool bank1;	/* true = tlmm_sh + tlmm_gpio1 (VIC 33), false = tlmm_cfg0 + tlmm_gpio23 (VIC 32) */
++	u16 owner_off;
 +	u16 out_off;
 +	u16 oe_off;
 +	u16 in_off;
@@ -1211,12 +1213,12 @@ index 000000000..cc8ccb6c3
 +};
 +
 +static const struct msm7200a_gpio_bank msm7200a_banks[] = {
-+	{   0,  15, false, true,  0x800, 0x810, 0x834, 0x860, 0x870, 0x880, 0x890, 0x8a0 },
-+	{  16,  42, true,  false, 0xc00, 0xc08, 0xc20, 0,     0,     0,     0,     0     },
-+	{  43,  67, false, true,  0x804, 0x814, 0x838, 0x864, 0x874, 0x884, 0x894, 0x8a4 },
-+	{  68,  94, false, true,  0x808, 0x818, 0x83c, 0x868, 0x878, 0x888, 0x898, 0x8a8 },
-+	{  95, 106, false, true,  0x80c, 0x81c, 0x840, 0x86c, 0x87c, 0x88c, 0x89c, 0x8ac },
-+	{ 107, 121, false, false, 0x850, 0x854, 0x864, 0,     0,     0,     0,     0     },
++	{   0,  15, false, 0x100, 0x800, 0x810, 0x834, 0x860, 0x870, 0x880, 0x890, 0x8a0 },
++	{  16,  42, true,  0x504, 0xc00, 0xc08, 0xc20, 0xc50, 0xc58, 0xc60, 0xc68, 0xc70 },
++	{  43,  67, false, 0x108, 0x804, 0x814, 0x838, 0x864, 0x874, 0x884, 0x894, 0x8a4 },
++	{  68,  94, false, 0x10c, 0x808, 0x818, 0x83c, 0x868, 0x878, 0x888, 0x898, 0x8a8 },
++	{  95, 106, false, 0x110, 0x80c, 0x81c, 0x840, 0x86c, 0x87c, 0x88c, 0x89c, 0x8ac },
++	{ 107, 121, false, 0x114, 0x850, 0x854, 0x844, 0x8c0, 0x8bc, 0x8b8, 0x8b4, 0x8b0 },
 +};
 +
 +struct msm7200a_gpio {
@@ -1225,6 +1227,9 @@ index 000000000..cc8ccb6c3
 +	struct regmap *tlmm_sh;		/* 0xa9100000 */
 +	struct regmap *tlmm_gpio23;	/* 0xa9200000 */
 +	struct regmap *tlmm_gpio1;	/* 0xa9300000 */
++	int irq_group1;			/* VIC 32: banks 0, 2, 3, 4, 5 */
++	int irq_group2;			/* VIC 33: bank 1 (GPIOs 16..42) */
++	DECLARE_BITMAP(dual_edge, MSM7200A_NGPIO);
 +	spinlock_t lock;
 +};
 +
@@ -1411,6 +1416,39 @@ index 000000000..cc8ccb6c3
 +	}
 +}
 +
++static bool msm7200a_bank_irq_ready(struct msm7200a_gpio *mg,
++				    const struct msm7200a_gpio_bank *b)
++{
++	return b->bank1 ? (mg->irq_group2 > 0) : (mg->irq_group1 > 0);
++}
++
++static void msm7200a_claim_apps_owner_locked(struct msm7200a_gpio *mg,
++					     const struct msm7200a_gpio_bank *b,
++					     u32 bit)
++{
++	struct regmap *rm = b->bank1 ? mg->tlmm_sh : mg->tlmm_cfg0;
++
++	regmap_update_bits(rm, b->owner_off, bit, bit);
++}
++
++/*
++ * MSM7200A TLMM hardware has single-polarity level/edge detection. Emulate
++ * IRQ_TYPE_EDGE_BOTH the same way WinCE OAL (nk.exe 0x4844a4..0x484550) does:
++ * arm level-triggered detection for the opposite of the current pin state.
++ */
++static void msm7200a_arm_dual_edge_locked(struct msm7200a_gpio *mg,
++					  const struct msm7200a_gpio_bank *b,
++					  u32 bit)
++{
++	struct regmap *rm = msm7200a_bank_rm(mg, b);
++	unsigned int val = 0;
++
++	regmap_read(rm, b->in_off, &val);
++	regmap_update_bits(rm, b->int_edge, bit, 0);
++	regmap_update_bits(rm, b->int_pos, bit, (val & bit) ? 0 : bit);
++	regmap_write(rm, b->int_clr, bit);
++}
++
 +static void msm7200a_gpio_irq_ack(struct irq_data *d)
 +{
 +	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
@@ -1419,8 +1457,8 @@ index 000000000..cc8ccb6c3
 +	u32 bit;
 +	const struct msm7200a_gpio_bank *b = msm7200a_find_bank(gpio, &bit);
 +
-+	if (b && b->has_irq)
-+		regmap_write(mg->tlmm_gpio23, b->int_clr, bit);
++	if (b && msm7200a_bank_irq_ready(mg, b))
++		regmap_write(msm7200a_bank_rm(mg, b), b->int_clr, bit);
 +}
 +
 +static void msm7200a_gpio_irq_mask(struct irq_data *d)
@@ -1432,9 +1470,9 @@ index 000000000..cc8ccb6c3
 +	unsigned long flags;
 +	const struct msm7200a_gpio_bank *b = msm7200a_find_bank(gpio, &bit);
 +
-+	if (b && b->has_irq) {
++	if (b && msm7200a_bank_irq_ready(mg, b)) {
 +		spin_lock_irqsave(&mg->lock, flags);
-+		regmap_update_bits(mg->tlmm_gpio23, b->int_en, bit, 0);
++		regmap_update_bits(msm7200a_bank_rm(mg, b), b->int_en, bit, 0);
 +		spin_unlock_irqrestore(&mg->lock, flags);
 +	}
 +	gpiochip_disable_irq(gc, gpio);
@@ -1450,9 +1488,13 @@ index 000000000..cc8ccb6c3
 +	const struct msm7200a_gpio_bank *b = msm7200a_find_bank(gpio, &bit);
 +
 +	gpiochip_enable_irq(gc, gpio);
-+	if (b && b->has_irq) {
++	if (b && msm7200a_bank_irq_ready(mg, b)) {
 +		spin_lock_irqsave(&mg->lock, flags);
-+		regmap_update_bits(mg->tlmm_gpio23, b->int_en, bit, bit);
++		msm7200a_claim_apps_owner_locked(mg, b, bit);
++		if (test_bit(gpio, mg->dual_edge))
++			msm7200a_arm_dual_edge_locked(mg, b, bit);
++		regmap_update_bits(msm7200a_bank_rm(mg, b), b->int_en,
++				   bit, bit);
 +		spin_unlock_irqrestore(&mg->lock, flags);
 +	}
 +}
@@ -1463,11 +1505,11 @@ index 000000000..cc8ccb6c3
 +	struct msm7200a_gpio *mg = gpiochip_get_data(gc);
 +	unsigned int gpio = irqd_to_hwirq(d);
 +	u32 bit;
-+	bool edge, pos;
++	bool edge = false, pos = false, dual = false;
 +	unsigned long flags;
 +	const struct msm7200a_gpio_bank *b = msm7200a_find_bank(gpio, &bit);
 +
-+	if (!b || !b->has_irq)
++	if (!b || !msm7200a_bank_irq_ready(mg, b))
 +		return -ENOTSUPP;
 +
 +	switch (type & IRQ_TYPE_SENSE_MASK) {
@@ -1478,6 +1520,9 @@ index 000000000..cc8ccb6c3
 +	case IRQ_TYPE_EDGE_FALLING:
 +		edge = true;
 +		pos = false;
++		break;
++	case IRQ_TYPE_EDGE_BOTH:
++		dual = true;
 +		break;
 +	case IRQ_TYPE_LEVEL_HIGH:
 +		edge = false;
@@ -1492,13 +1537,23 @@ index 000000000..cc8ccb6c3
 +	}
 +
 +	spin_lock_irqsave(&mg->lock, flags);
-+	regmap_update_bits(mg->tlmm_gpio23, b->int_edge, bit, edge ? bit : 0);
-+	regmap_update_bits(mg->tlmm_gpio23, b->int_pos, bit, pos ? bit : 0);
-+	if (edge)
-+		regmap_write(mg->tlmm_gpio23, b->int_clr, bit);
++	msm7200a_claim_apps_owner_locked(mg, b, bit);
++	if (dual) {
++		set_bit(gpio, mg->dual_edge);
++		msm7200a_arm_dual_edge_locked(mg, b, bit);
++	} else {
++		struct regmap *rm = msm7200a_bank_rm(mg, b);
++
++		clear_bit(gpio, mg->dual_edge);
++		regmap_update_bits(rm, b->int_edge, bit, edge ? bit : 0);
++		regmap_update_bits(rm, b->int_pos, bit, pos ? bit : 0);
++		if (edge)
++			regmap_write(rm, b->int_clr, bit);
++	}
 +	spin_unlock_irqrestore(&mg->lock, flags);
 +
-+	irq_set_handler_locked(d, edge ? handle_edge_irq : handle_level_irq);
++	irq_set_handler_locked(d, (edge || dual) ? handle_edge_irq :
++						   handle_level_irq);
 +	return 0;
 +}
 +
@@ -1508,7 +1563,7 @@ index 000000000..cc8ccb6c3
 +	.irq_mask = msm7200a_gpio_irq_mask,
 +	.irq_unmask = msm7200a_gpio_irq_unmask,
 +	.irq_set_type = msm7200a_gpio_irq_set_type,
-+	.flags = IRQCHIP_IMMUTABLE,
++	.flags = IRQCHIP_IMMUTABLE | IRQCHIP_SKIP_SET_WAKE,
 +	GPIOCHIP_IRQ_RESOURCE_HELPERS,
 +};
 +
@@ -1517,30 +1572,41 @@ index 000000000..cc8ccb6c3
 +	struct gpio_chip *gc = irq_desc_get_handler_data(desc);
 +	struct msm7200a_gpio *mg = gpiochip_get_data(gc);
 +	struct irq_chip *chip = irq_desc_get_chip(desc);
++	unsigned int parent_irq = irq_desc_get_irq(desc);
++	bool want_bank1 = (mg->irq_group2 > 0 && parent_irq == mg->irq_group2);
 +	int i;
 +
 +	chained_irq_enter(chip, desc);
 +
 +	for (i = 0; i < ARRAY_SIZE(msm7200a_banks); i++) {
 +		const struct msm7200a_gpio_bank *b = &msm7200a_banks[i];
++		struct regmap *rm = msm7200a_bank_rm(mg, b);
 +		unsigned int en = 0, stat = 0;
 +		unsigned long pending;
 +
-+		if (!b->has_irq)
++		if (b->bank1 != want_bank1)
 +			continue;
 +
-+		regmap_read(mg->tlmm_gpio23, b->int_en, &en);
++		regmap_read(rm, b->int_en, &en);
 +		if (!en)
 +			continue;
 +
-+		regmap_read(mg->tlmm_gpio23, b->int_stat, &stat);
++		regmap_read(rm, b->int_stat, &stat);
 +		pending = stat & en;
 +		while (pending) {
 +			unsigned int bit_idx = __ffs(pending);
++			unsigned int gpio = b->start + bit_idx;
 +
 +			pending &= ~BIT(bit_idx);
-+			generic_handle_domain_irq(gc->irq.domain,
-+						  b->start + bit_idx);
++			if (test_bit(gpio, mg->dual_edge)) {
++				unsigned long flags;
++
++				spin_lock_irqsave(&mg->lock, flags);
++				msm7200a_arm_dual_edge_locked(mg, b,
++							      BIT(bit_idx));
++				spin_unlock_irqrestore(&mg->lock, flags);
++			}
++			generic_handle_domain_irq(gc->irq.domain, gpio);
 +		}
 +	}
 +
@@ -1551,7 +1617,7 @@ index 000000000..cc8ccb6c3
 +{
 +	struct device *dev = &pdev->dev;
 +	struct msm7200a_gpio *mg;
-+	int irq, i, ret;
++	int i, ret;
 +
 +	mg = devm_kzalloc(dev, sizeof(*mg), GFP_KERNEL);
 +	if (!mg)
@@ -1596,28 +1662,34 @@ index 000000000..cc8ccb6c3
 +	mg->gc.get = msm7200a_gpio_get;
 +	mg->gc.set = msm7200a_gpio_set;
 +
-+	irq = platform_get_irq_optional(pdev, 0);
-+	if (irq > 0) {
++	mg->irq_group1 = platform_get_irq_optional(pdev, 0);
++	mg->irq_group2 = platform_get_irq_optional(pdev, 1);
++	if (mg->irq_group1 > 0 || mg->irq_group2 > 0) {
 +		struct gpio_irq_chip *girq = &mg->gc.irq;
++		unsigned int nparents = 0;
 +
 +		/* Mask & clear stale bootloader GPIO interrupts */
 +		for (i = 0; i < ARRAY_SIZE(msm7200a_banks); i++) {
-+			if (!msm7200a_banks[i].has_irq)
++			const struct msm7200a_gpio_bank *b = &msm7200a_banks[i];
++			struct regmap *rm = msm7200a_bank_rm(mg, b);
++
++			if (!msm7200a_bank_irq_ready(mg, b))
 +				continue;
-+			regmap_write(mg->tlmm_gpio23,
-+				     msm7200a_banks[i].int_en, 0);
-+			regmap_write(mg->tlmm_gpio23,
-+				     msm7200a_banks[i].int_clr, 0xffffffffU);
++			regmap_write(rm, b->int_en, 0);
++			regmap_write(rm, b->int_clr, 0xffffffffU);
 +		}
 +
 +		gpio_irq_chip_set_chip(girq, &msm7200a_gpio_irqchip);
 +		girq->parent_handler = msm7200a_gpio_irq_handler;
-+		girq->num_parents = 1;
-+		girq->parents = devm_kcalloc(dev, 1, sizeof(*girq->parents),
++		girq->parents = devm_kcalloc(dev, 2, sizeof(*girq->parents),
 +					     GFP_KERNEL);
 +		if (!girq->parents)
 +			return -ENOMEM;
-+		girq->parents[0] = irq;
++		if (mg->irq_group1 > 0)
++			girq->parents[nparents++] = mg->irq_group1;
++		if (mg->irq_group2 > 0)
++			girq->parents[nparents++] = mg->irq_group2;
++		girq->num_parents = nparents;
 +		girq->default_type = IRQ_TYPE_NONE;
 +		girq->handler = handle_bad_irq;
 +	}
@@ -1627,7 +1699,11 @@ index 000000000..cc8ccb6c3
 +		return ret;
 +
 +	dev_info(dev, "MSM7200A TLMM GPIO controller registered (%d pins%s)\n",
-+		 MSM7200A_NGPIO, irq > 0 ? ", irqchip" : "");
++		 MSM7200A_NGPIO,
++		 (mg->irq_group1 > 0 && mg->irq_group2 > 0) ?
++			", irqchip (group1+group2)" :
++		 (mg->irq_group1 > 0 || mg->irq_group2 > 0) ?
++			", irqchip" : "");
 +	return 0;
 +}
 +
@@ -1649,10 +1725,10 @@ index 000000000..cc8ccb6c3
 +MODULE_DESCRIPTION("Qualcomm MSM7200A TLMM GPIO controller");
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/mmc/host/mmci.c b/drivers/mmc/host/mmci.c
-index 416bdb184..6860e5c34 100644
+index 416bdb184..3a8c54582 100644
 --- a/drivers/mmc/host/mmci.c
 +++ b/drivers/mmc/host/mmci.c
-@@ -685,6 +685,22 @@ static u32 mmci_get_dctrl_cfg(struct mmci_host *host)
+@@ -685,6 +685,32 @@ static u32 mmci_get_dctrl_cfg(struct mmci_host *host)
  	return MCI_DPSM_ENABLE | mmci_dctrl_blksz(host);
  }
  
@@ -1663,6 +1739,16 @@ index 416bdb184..6860e5c34 100644
 +}
 +
 +static struct mmci_host_ops qcom_pio_variant_ops = {
++#ifdef CONFIG_DMA_ENGINE
++	.prep_data = mmci_dmae_prep_data,
++	.unprep_data = mmci_dmae_unprep_data,
++	.get_next_data = mmci_dmae_get_next_data,
++	.dma_setup = mmci_dmae_setup,
++	.dma_release = mmci_dmae_release,
++	.dma_start = mmci_dmae_start,
++	.dma_finalize = mmci_dmae_finalize,
++	.dma_error = mmci_dmae_error,
++#endif
 +	.get_datactrl_cfg = qcom_pio_get_dctrl_cfg,
 +};
 +
@@ -1675,6 +1761,83 @@ index 416bdb184..6860e5c34 100644
  static u32 ux500v2_get_dctrl_cfg(struct mmci_host *host)
  {
  	return MCI_DPSM_ENABLE | (host->data->blksz << 16);
+@@ -838,6 +864,7 @@ struct mmci_dmae_priv {
+ 	struct dma_chan	*rx_channel;
+ 	struct dma_chan	*tx_channel;
+ 	struct dma_async_tx_descriptor	*desc_current;
++	dma_cookie_t cookie;
+ 	struct mmci_dmae_next next_data;
+ };
+ 
+@@ -923,10 +950,10 @@ void mmci_dmae_release(struct mmci_host *host)
+ {
+ 	struct mmci_dmae_priv *dmae = host->dma_priv;
+ 
++	if (dmae->tx_channel && dmae->tx_channel != dmae->rx_channel)
++		dma_release_channel(dmae->tx_channel);
+ 	if (dmae->rx_channel)
+ 		dma_release_channel(dmae->rx_channel);
+-	if (dmae->tx_channel)
+-		dma_release_channel(dmae->tx_channel);
+ 	dmae->rx_channel = dmae->tx_channel = NULL;
+ }
+ 
+@@ -978,6 +1005,28 @@ void mmci_dmae_finalize(struct mmci_host *host, struct mmc_data *data)
+ 		udelay(10);
+ 	}
+ 
++	/*
++	 * Ensure the DMA engine has retired its final burst to DRAM before
++	 * unmapping/invalidating CPU caches on non-coherent platforms.
++	 */
++	if (!(status & MCI_RXDATAAVLBLMASK) && dmae->cur && dmae->cookie > 0) {
++		for (i = 0; i < 200; i++) {
++			if (dmaengine_tx_status(dmae->cur, dmae->cookie, NULL) ==
++			    DMA_COMPLETE)
++				break;
++			udelay(10);
++		}
++		if (i == 200) {
++			dev_err(mmc_dev(host->mmc),
++				"DMA completion timeout, falling back to PIO\n");
++			mmci_dma_error(host);
++			mmci_dma_release(host);
++			if (!data->error)
++				data->error = -EIO;
++			return;
++		}
++	}
++
+ 	/*
+ 	 * Check to see whether we still have some data left in the FIFO -
+ 	 * this catches DMA controllers which are unable to monitor the
+@@ -1004,6 +1053,7 @@ void mmci_dmae_finalize(struct mmci_host *host, struct mmc_data *data)
+ 	host->dma_in_progress = false;
+ 	dmae->cur = NULL;
+ 	dmae->desc_current = NULL;
++	dmae->cookie = 0;
+ }
+ 
+ /* prepares DMA channel and DMA descriptor, returns non-zero on failure */
+@@ -1106,14 +1156,17 @@ int mmci_dmae_prep_data(struct mmci_host *host,
+ int mmci_dmae_start(struct mmci_host *host, unsigned int *datactrl)
+ {
+ 	struct mmci_dmae_priv *dmae = host->dma_priv;
++	dma_cookie_t cookie;
+ 	int ret;
+ 
+ 	host->dma_in_progress = true;
+-	ret = dma_submit_error(dmaengine_submit(dmae->desc_current));
++	cookie = dmaengine_submit(dmae->desc_current);
++	ret = dma_submit_error(cookie);
+ 	if (ret < 0) {
+ 		host->dma_in_progress = false;
+ 		return ret;
+ 	}
++	dmae->cookie = cookie;
+ 	dma_async_issue_pending(dmae->cur);
+ 
+ 	*datactrl |= MCI_DPSM_DMAENABLE;
 diff --git a/drivers/mmc/host/mmci.h b/drivers/mmc/host/mmci.h
 index 4d3647f9e..fd59a8bd9 100644
 --- a/drivers/mmc/host/mmci.h

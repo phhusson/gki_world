@@ -53,10 +53,10 @@ index 865e9f12f..f55f310b4 100644
 +obj-$(CONFIG_MFD_HTC_MICROP)	+= htc-microp.o
 diff --git a/drivers/mfd/htc-microp.c b/drivers/mfd/htc-microp.c
 new file mode 100644
-index 000000000..5867ef3d1
+index 000000000..750c784b7
 --- /dev/null
 +++ b/drivers/mfd/htc-microp.c
-@@ -0,0 +1,1092 @@
+@@ -0,0 +1,1169 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * HTC MicroP I2C microcontroller driver (KLT @ 0x66 and KSC @ 0x67).
@@ -97,6 +97,7 @@ index 000000000..5867ef3d1
 +#include <linux/i2c.h>
 +#include <linux/iio/iio.h>
 +#include <linux/input.h>
++#include <linux/interrupt.h>
 +#include <linux/leds.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
@@ -167,6 +168,7 @@ index 000000000..5867ef3d1
 +	/* Proximity sensor (attached to KLT for rev<3 KLT GPO + rev>=3 GPIO 99) */
 +	struct gpio_desc *prox_pwr_gpio;
 +	struct gpio_desc *prox_det_gpio;
++	int prox_irq;
 +	struct input_dev *prox_input;
 +	struct delayed_work prox_work;
 +	bool prox_sysfs_en;
@@ -178,6 +180,7 @@ index 000000000..5867ef3d1
 +	struct input_dev *input;
 +	u16 keymap[128];
 +	int slide_open;
++	bool ksc_has_irq;
 +	struct led_classdev kbd_led;
 +	struct led_classdev btn_led;
 +};
@@ -592,6 +595,34 @@ index 000000000..5867ef3d1
 +	return ret;
 +}
 +
++static void microp_prox_report_locked(struct htc_microp *mp)
++{
++	int near;
++
++	if (!mp->prox_powered || !mp->prox_det_gpio)
++		return;
++
++	near = gpiod_get_value_cansleep(mp->prox_det_gpio);
++	if (near >= 0) {
++		mp->prox_near = near;
++		if (mp->prox_input) {
++			input_report_switch(mp->prox_input, SW_FRONT_PROXIMITY,
++					    near);
++			input_sync(mp->prox_input);
++		}
++	}
++}
++
++static irqreturn_t microp_prox_irq_thread(int irq, void *data)
++{
++	struct htc_microp *mp = data;
++
++	mutex_lock(&mp->lock);
++	microp_prox_report_locked(mp);
++	mutex_unlock(&mp->lock);
++	return IRQ_HANDLED;
++}
++
 +static int microp_prox_set_power_locked(struct htc_microp *mp, bool on)
 +{
 +	int ret = 0;
@@ -606,16 +637,26 @@ index 000000000..5867ef3d1
 +						   KLT_GPO_PROX_PWR);
 +		if (mp->prox_det_gpio)
 +			gpiod_direction_input(mp->prox_det_gpio);
++		if (!ret) {
++			mp->prox_powered = true;
++			if (mp->prox_irq > 0) {
++				msleep(20);
++				microp_prox_report_locked(mp);
++				enable_irq(mp->prox_irq);
++			}
++		}
 +	} else {
-+		if (mp->prox_det_gpio)
++		if (mp->prox_irq > 0)
++			disable_irq(mp->prox_irq);
++		else if (mp->prox_det_gpio)
 +			gpiod_direction_output_raw(mp->prox_det_gpio, 0);
 +		if (mp->prox_pwr_gpio)
 +			gpiod_direction_output(mp->prox_pwr_gpio, 0);
 +		ret = microp_klt_gpo_update_locked(mp, KLT_GPO_PROX_PWR, 0);
++		if (!ret)
++			mp->prox_powered = false;
 +	}
 +
-+	if (!ret)
-+		mp->prox_powered = on;
 +	return ret;
 +}
 +
@@ -623,22 +664,13 @@ index 000000000..5867ef3d1
 +{
 +	struct htc_microp *mp = container_of(to_delayed_work(work),
 +					     struct htc_microp, prox_work);
-+	int near;
 +
 +	mutex_lock(&mp->lock);
 +	if (!mp->prox_powered || !mp->prox_det_gpio) {
 +		mutex_unlock(&mp->lock);
 +		return;
 +	}
-+	near = gpiod_get_value_cansleep(mp->prox_det_gpio);
-+	if (near >= 0) {
-+		mp->prox_near = near;
-+		if (mp->prox_input) {
-+			input_report_switch(mp->prox_input, SW_FRONT_PROXIMITY,
-+					    near);
-+			input_sync(mp->prox_input);
-+		}
-+	}
++	microp_prox_report_locked(mp);
 +	if (mp->prox_input_open || mp->prox_sysfs_en)
 +		schedule_delayed_work(&mp->prox_work,
 +				      msecs_to_jiffies(PROX_POLL_MS));
@@ -653,7 +685,7 @@ index 000000000..5867ef3d1
 +	mutex_lock(&mp->lock);
 +	mp->prox_input_open = true;
 +	ret = microp_prox_set_power_locked(mp, true);
-+	if (!ret)
++	if (!ret && mp->prox_irq <= 0)
 +		schedule_delayed_work(&mp->prox_work, msecs_to_jiffies(20));
 +	mutex_unlock(&mp->lock);
 +	return ret;
@@ -696,7 +728,7 @@ index 000000000..5867ef3d1
 +	mp->prox_sysfs_en = en;
 +	if (en || mp->prox_input_open) {
 +		ret = microp_prox_set_power_locked(mp, true);
-+		if (!ret)
++		if (!ret && mp->prox_irq <= 0)
 +			schedule_delayed_work(&mp->prox_work,
 +					      msecs_to_jiffies(20));
 +	} else {
@@ -841,11 +873,26 @@ index 000000000..5867ef3d1
 +
 +	mp->prox_det_gpio = devm_gpiod_get_optional(&client->dev,
 +						    "htc,prox-detect",
-+						    GPIOD_OUT_LOW);
++						    GPIOD_IN);
 +	if (IS_ERR(mp->prox_det_gpio))
 +		return PTR_ERR(mp->prox_det_gpio);
 +
 +	if (mp->prox_det_gpio) {
++		int pirq = gpiod_to_irq(mp->prox_det_gpio);
++
++		if (pirq > 0) {
++			ret = devm_request_threaded_irq(&client->dev, pirq,
++							NULL,
++							microp_prox_irq_thread,
++							IRQF_TRIGGER_RISING |
++							IRQF_TRIGGER_FALLING |
++							IRQF_ONESHOT |
++							IRQF_NO_AUTOEN,
++							"htc-prox", mp);
++			if (!ret)
++				mp->prox_irq = pirq;
++		}
++
 +		mp->prox_input = devm_input_allocate_device(&client->dev);
 +		if (!mp->prox_input)
 +			return -ENOMEM;
@@ -875,7 +922,10 @@ index 000000000..5867ef3d1
 +		return ret;
 +
 +	dev_info(&client->dev, "HTC MicroP-KLT ready (fw=0x%04x%s)\n",
-+		 mp->fw_version, mp->prox_det_gpio ? ", proximity" : "");
++		 mp->fw_version,
++		 mp->prox_det_gpio ?
++			(mp->prox_irq > 0 ? ", proximity-irq" : ", proximity-poll") :
++			"");
 +	return 0;
 +}
 +
@@ -975,6 +1025,14 @@ index 000000000..5867ef3d1
 +	}
 +}
 +
++static irqreturn_t microp_ksc_irq_thread(int irq, void *data)
++{
++	struct htc_microp *mp = data;
++
++	microp_ksc_poll(mp->input);
++	return IRQ_HANDLED;
++}
++
 +static ssize_t slide_show(struct device *dev, struct device_attribute *attr,
 +			  char *buf)
 +{
@@ -1050,10 +1108,12 @@ index 000000000..5867ef3d1
 +	}
 +	input_set_capability(mp->input, EV_SW, SW_KEYPAD_SLIDE);
 +
-+	ret = input_setup_polling(mp->input, microp_ksc_poll);
-+	if (ret)
-+		return ret;
-+	input_set_poll_interval(mp->input, 50);
++	if (client->irq <= 0) {
++		ret = input_setup_polling(mp->input, microp_ksc_poll);
++		if (ret)
++			return ret;
++		input_set_poll_interval(mp->input, 50);
++	}
 +
 +	ret = input_register_device(mp->input);
 +	if (ret)
@@ -1061,6 +1121,21 @@ index 000000000..5867ef3d1
 +
 +	input_report_switch(mp->input, SW_KEYPAD_SLIDE, mp->slide_open);
 +	input_sync(mp->input);
++
++	if (client->irq > 0) {
++		/* Drain any queued boot keys so active-low IRQ line deasserts */
++		microp_ksc_poll(mp->input);
++
++		ret = devm_request_threaded_irq(&client->dev, client->irq,
++						NULL, microp_ksc_irq_thread,
++						IRQF_ONESHOT,
++						"htc-microp-ksc", mp);
++		if (ret)
++			return dev_err_probe(&client->dev, ret,
++					     "failed to request KSC IRQ %d\n",
++					     client->irq);
++		mp->ksc_has_irq = true;
++	}
 +
 +	/* QWERTY slide-out keyboard backlight (KSC reg 0x32 + 0x30) */
 +	mp->kbd_led.name = "rhodium::kbd_backlight";
@@ -1085,8 +1160,10 @@ index 000000000..5867ef3d1
 +	if (ret)
 +		return ret;
 +
-+	dev_info(&client->dev, "HTC MicroP-KSC ready (fw=0x%04x slide=%s)\n",
-+		 mp->fw_version, mp->slide_open ? "open" : "closed");
++	dev_info(&client->dev,
++		 "HTC MicroP-KSC ready (fw=0x%04x slide=%s, %s)\n",
++		 mp->fw_version, mp->slide_open ? "open" : "closed",
++		 mp->ksc_has_irq ? "irq" : "polled");
 +	return 0;
 +}
 +
