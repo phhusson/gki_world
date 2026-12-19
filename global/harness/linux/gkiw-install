@@ -199,6 +199,7 @@ cmd_firmware() {
 	cur_dev_path=""
 	cur_part=""
 	cur_src=""
+	cur_script=""
 	cur_sha=""
 	extracted=0
 
@@ -207,13 +208,31 @@ cmd_firmware() {
 		dev=$(find_partition_dev "$cur_part" || true)
 		if [ -z "$dev" ]; then
 			log "WARN: partition '$cur_part' not found for $cur_dev_path"
+			cur_dev_path=""; cur_part=""; cur_src=""; cur_script=""; cur_sha=""
 			return 0
 		fi
 		if mount -o ro "$dev" "$tmp_mnt" 2>/dev/null; then
 			if [ -f "$tmp_mnt/$cur_src" ]; then
 				dst="$root/lib/firmware/$cur_dev_path"
 				mkdir -p "$(dirname "$dst")"
-				cp "$tmp_mnt/$cur_src" "$dst"
+				if [ -n "$cur_script" ]; then
+					helper="$cur_script"
+					if [ ! -x "$helper" ] && [ -n "$boot_dir" ] && [ -n "$board" ] && [ -x "$boot_dir/gki_world/$board/usr/bin/$cur_script" ]; then
+						helper="$boot_dir/gki_world/$board/usr/bin/$cur_script"
+					elif [ ! -x "$helper" ] && command -v "$cur_script" >/dev/null 2>&1; then
+						helper=$(command -v "$cur_script")
+					fi
+					if [ -x "$helper" ]; then
+						"$helper" "$tmp_mnt/$cur_src" "$dst"
+					else
+						log "WARN: extract_script '$cur_script' not found for $cur_dev_path"
+						umount "$tmp_mnt"
+						cur_dev_path=""; cur_part=""; cur_src=""; cur_script=""; cur_sha=""
+						return 0
+					fi
+				else
+					cp "$tmp_mnt/$cur_src" "$dst"
+				fi
 				if [ -n "$cur_sha" ] && command -v sha256sum >/dev/null 2>&1; then
 					got=$(sha256sum "$dst" | awk '{print $1}')
 					if [ "$got" != "$cur_sha" ]; then
@@ -232,6 +251,7 @@ cmd_firmware() {
 		cur_dev_path=""
 		cur_part=""
 		cur_src=""
+		cur_script=""
 		cur_sha=""
 	}
 
@@ -249,6 +269,9 @@ cmd_firmware() {
 			;;
 		*"extract_path:"*)
 			cur_src=$(echo "$line" | sed 's/.*extract_path:[[:space:]]*//; s/["'\'']//g')
+			;;
+		*"extract_script:"*)
+			cur_script=$(echo "$line" | sed 's/.*extract_script:[[:space:]]*//; s/["'\'']//g')
 			;;
 		*"sha256:"*)
 			cur_sha=$(echo "$line" | sed 's/.*sha256:[[:space:]]*//; s/["'\'']//g')

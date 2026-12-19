@@ -27,6 +27,7 @@
 #       [--modules "global/drivers/... ..."] \
 #       [--firmware-file <src>:<rel-dst>]... \
 #       [--firmware-yaml /path/to/firmware.yaml] \
+#       [--bin /path/to/helper]... \
 #       [--overlay /path/to/board-etc-overlay] \
 #       [--cmdline "console=tty0 ..."] \
 #       [--wifi-root /path/to/alpine-wifi-aarch64] \
@@ -44,6 +45,7 @@ DTB=""
 MODULES=""
 FW_FILES=""
 FW_YAML=""
+EXTRA_BINS=""
 BOARD_OVERLAY=""
 CMDLINE="nokaslr mem_sleep_default=deep clk_ignore_unused regulator_ignore_unused loglevel=7"
 OUT=""
@@ -67,6 +69,7 @@ while [ $# -gt 0 ]; do
 	--modules) MODULES=$2; shift 2 ;;
 	--firmware-file) FW_FILES="$FW_FILES $2"; shift 2 ;;
 	--firmware-yaml) FW_YAML=$2; shift 2 ;;
+	--bin) EXTRA_BINS="$EXTRA_BINS $2"; shift 2 ;;
 	--overlay) BOARD_OVERLAY=$2; shift 2 ;;
 	--early-sh) EARLY_SH=$2; shift 2 ;;
 	--cmdline) CMDLINE=$2; shift 2 ;;
@@ -183,6 +186,12 @@ fi
 
 cp "$BUSYBOX" "$RD/bin/busybox"
 cp "$ROOT/global/harness/linux/gkiw-install" "$RD/usr/bin/gkiw-install"
+for bin in $EXTRA_BINS; do
+	[ -x "$bin" ] || { echo "build-setup: missing executable helper: $bin" >&2; exit 1; }
+	mkdir -p "$OUT/gki_world/$BOARD/usr/bin"
+	cp "$bin" "$RD/usr/bin/"
+	cp "$bin" "$OUT/gki_world/$BOARD/usr/bin/"
+done
 cp "$ROOT/global/harness/linux/gkiw-wifi-up.sh" "$RD/bin/gkiw-wifi-up"
 cp "$ROOT/global/harness/linux/gkiw-wifi-dhcpc.sh" "$RD/bin/gkiw-wifi-dhcpc"
 cp "$ROOT/global/harness/linux/pet-wdt.sh" "$RD/bin/pet-wdt"

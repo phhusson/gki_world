@@ -35,6 +35,9 @@ if [ -f "$PVR_FW/$PVR_FW_NAME" ]; then
 	FW_ARGS="--firmware-file $PVR_FW/$PVR_FW_NAME:powervr/$PVR_FW_NAME"
 fi
 
+# Build the dependency-free C GPS DSP firmware extractor for gkiw-install.
+make -C "$ROOT/soc/mediatek/mt6739/gnss" extract-dsp-fw
+
 # shellcheck disable=SC2086
 exec "$ROOT/global/harness/linux/build-setup.sh" \
 	--board ktouch-i9 \
@@ -43,6 +46,7 @@ exec "$ROOT/global/harness/linux/build-setup.sh" \
 	--dtb "$DTB" \
 	--modules "global/drivers/power/supply/hl7005 global/drivers/iio/accel/mc34x3 global/drivers/iio/light/epl259x" \
 	--firmware-yaml "$ROOT/device/ktouch/i9/firmware.yaml" \
+	--bin "$ROOT/soc/mediatek/mt6739/gnss/extract-dsp-fw" \
 	--early-sh "$ROOT/device/ktouch/i9/harness/early.sh" \
 	--cmdline "nokaslr mem_sleep_default=deep clk_ignore_unused regulator_ignore_unused loglevel=7" \
 	--out "$OUT" \
