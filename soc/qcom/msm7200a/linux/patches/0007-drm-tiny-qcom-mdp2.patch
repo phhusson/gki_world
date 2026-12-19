@@ -31,10 +31,10 @@ index 48d30bf61..394881e21 100644
  obj-$(CONFIG_TINYDRM_ILI9163)		+= ili9163.o
 diff --git a/drivers/gpu/drm/tiny/qcom-mdp2.c b/drivers/gpu/drm/tiny/qcom-mdp2.c
 new file mode 100644
-index 000000000..ca9670dec
+index 000000000..f1a024eb6
 --- /dev/null
 +++ b/drivers/gpu/drm/tiny/qcom-mdp2.c
-@@ -0,0 +1,1220 @@
+@@ -0,0 +1,1330 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A MDP 3.0.7 (0x00000307) DRM/KMS driver.
@@ -66,6 +66,7 @@ index 000000000..ca9670dec
 +#include <linux/regmap.h>
 +#include <linux/soc/qcom/msm7k-mddi.h>
 +#include <linux/soc/qcom/msm7k-rpccall.h>
++#include <linux/workqueue.h>
 +
 +#include <drm/clients/drm_client_setup.h>
 +#include <drm/drm_atomic.h>
@@ -142,6 +143,9 @@ index 000000000..ca9670dec
 +#define MDP_DMA2_IBUF_ADDR		0x10188
 +#define MDP_DMA2_IBUF_Y_STRIDE		0x1018c
 +#define MDP_DMA2_OUT_XY			0x10194
++#define MDP_DMA2_MDDI_CLIENT_ID		0x101a0
++#define MDP_DMA2_MDDI_VDO_CFG		0x101a4
++#define MDP_DMA2_MDDI_VDO_RGB565	0x55650000U
 +
 +/* MDP IRQ bits (verified from disptools.dll 0x10015ca0 & 0x10015d20) */
 +#define MDP_INTR_DL0_ROI_DONE		BIT(0)
@@ -182,10 +186,12 @@ index 000000000..ca9670dec
 +#define PPP_PACK_NV21			0x00000102U
 +#define PPP_PACK_NV12			0x00000201U
 +
-+/* CLK_CTL offsets & CLKREGIM RPC (verified from remote_apis_clnt.dll) */
++/* CLK_CTL offsets & CLKREGIM RPC (verified from remote_apis_clnt.dll & disptools.dll) */
 +#define CLK_CTL_PMDH_NS_REG		0x02c
 +#define CLK_CTL_MDP_NS_REG		0x08c
++#define CLKREGIM_PROC_SEC_RESET		2
 +#define CLKREGIM_PROC_CONFIG_MDH_CLK	29
++#define CLKRGM_MDP_CLK_ID		23
 +
 +/* PMDH MDDI Host registers (0xaa600000, verified from WinCE disptools.dll) */
 +#define MDDI_CMD			0x000
@@ -243,6 +249,13 @@ index 000000000..ca9670dec
 +	dma_addr_t mddi_pkt_dma;
 +	u8 *mddi_rev_cpu;
 +	dma_addr_t mddi_rev_dma;
++
++	/* Deferred one-shot MDP hw reset once msm7k-rpccall is ready */
++	struct delayed_work reset_work;
++	int reset_retries;
++	dma_addr_t last_dma_addr;
++	u32 last_dma_stride;
++	u32 last_dma_fourcc;
 +};
 +
 +static struct qcom_mdp2 *g_mdp2;
@@ -462,15 +475,21 @@ index 000000000..ca9670dec
 +	writel(intr_en | MDP_INTR_DL0_DMA2_TERM_DONE,
 +	       mdp->regs + MDP_INTR_ENABLE);
 +
-+	writel(qcom_mdp2_dma_cfg_for_fmt(mdp, fourcc),
-+	       mdp->regs + MDP_DMA_CONFIG);
 +	writel((mdp->height << 16) | mdp->width, mdp->regs + MDP_DMA2_SIZE);
 +	writel((u32)addr, mdp->regs + MDP_DMA2_IBUF_ADDR);
 +	writel(stride, mdp->regs + MDP_DMA2_IBUF_Y_STRIDE);
 +	writel(0, mdp->regs + MDP_DMA2_OUT_XY);
++	writel(0, mdp->regs + MDP_DMA2_MDDI_CLIENT_ID);
++	writel(MDP_DMA2_MDDI_VDO_RGB565 | mdp->width,
++	       mdp->regs + MDP_DMA2_MDDI_VDO_CFG);
++	writel(qcom_mdp2_dma_cfg_for_fmt(mdp, fourcc),
++	       mdp->regs + MDP_DMA_CONFIG);
 +
 +	/* Ensure scanout buffer writes are visible to MDP DMA before kick. */
 +	wmb();
++	mdp->last_dma_addr = addr;
++	mdp->last_dma_stride = stride;
++	mdp->last_dma_fourcc = fourcc;
 +	mdp->dma_busy = true;
 +	writel(0, mdp->regs + MDP_DMA_START);
 +}
@@ -1033,11 +1052,97 @@ index 000000000..ca9670dec
 +}
 +static DEVICE_ATTR_WO(mdh_clk_khz);
 +
++static int qcom_mdp2_hw_reset(struct qcom_mdp2 *mdp)
++{
++	u32 clk_id = CLKRGM_MDP_CLK_ID;
++	u32 lcd0, lcd1, r5c, r80, r84, r88;
++	u32 csc[10], csc_bias[4];
++	int i, ret;
++
++	if (!mdp->rpc) {
++		struct msm7k_rpc *rpc = msm7k_rpc_get(mdp->dev);
++
++		if (IS_ERR(rpc))
++			return PTR_ERR(rpc);
++		mdp->rpc = rpc;
++	}
++
++	mutex_lock(&mdp->hw_lock);
++	qcom_mdp2_wait_dma_idle_locked(mdp);
++
++	/* Save MDP bus/CSC registers across hardware reset (disptools.dll 0x1001fbd4) */
++	lcd0 = readl(mdp->regs + 0x0003c);
++	lcd1 = readl(mdp->regs + 0x00040);
++	r5c  = readl(mdp->regs + 0x0005c);
++	r80  = readl(mdp->regs + 0x00080);
++	r84  = readl(mdp->regs + 0x00084);
++	r88  = readl(mdp->regs + 0x00088);
++	for (i = 0; i < 10; i++)
++		csc[i] = readl(mdp->regs + 0x40400 + i * 4);
++	for (i = 0; i < 4; i++)
++		csc_bias[i] = readl(mdp->regs + 0x40580 + i * 4);
++
++	writel(0, mdp->regs + MDP_INTR_ENABLE);
++	ret = msm7k_rpc_call(mdp->rpc, MSM7K_RPC_PROG_CLKREGIM,
++			     MSM7K_RPC_VERS_CLKREGIM,
++			     CLKREGIM_PROC_SEC_RESET,
++			     &clk_id, 1, NULL, NULL);
++	if (!ret) {
++		writel(0, mdp->regs + MDP_INTR_ENABLE);
++		writel(~0U, mdp->regs + MDP_INTR_CLEAR);
++		writel(r5c ? r5c : 1, mdp->regs + 0x0005c);
++		writel(lcd0 ? lcd0 : 0x98020000U, mdp->regs + 0x0003c);
++		writel(lcd1 ? lcd1 : 0x9c020000U, mdp->regs + 0x00040);
++		writel(r80 ? r80 : 1, mdp->regs + 0x00080);
++		writel(r84 ? r84 : 1, mdp->regs + 0x00084);
++		writel(r88 ? r88 : 1, mdp->regs + 0x00088);
++		writel(0, mdp->regs + 0x101f8);
++		writel(0, mdp->regs + 0x101fc);
++		writel(1, mdp->regs + MDP_CGC_EN);
++		for (i = 0; i < 10; i++)
++			writel(csc[i], mdp->regs + 0x40400 + i * 4);
++		for (i = 0; i < 4; i++)
++			writel(csc_bias[i], mdp->regs + 0x40580 + i * 4);
++		mdp->dma_busy = false;
++		if (mdp->last_dma_addr)
++			qcom_mdp2_kick_dma2_locked(mdp, mdp->last_dma_addr,
++						   mdp->last_dma_stride,
++						   mdp->last_dma_fourcc);
++	}
++	mutex_unlock(&mdp->hw_lock);
++
++	dev_info(mdp->dev, "MDP hw reset (clk_id=%u) -> %d\n", clk_id, ret);
++	return ret;
++}
++
++static void qcom_mdp2_reset_work(struct work_struct *work)
++{
++	struct qcom_mdp2 *mdp = container_of(to_delayed_work(work),
++					     struct qcom_mdp2, reset_work);
++	int ret;
++
++	ret = qcom_mdp2_hw_reset(mdp);
++	if (ret == -EPROBE_DEFER && mdp->reset_retries++ < 30)
++		schedule_delayed_work(&mdp->reset_work, msecs_to_jiffies(500));
++}
++
++static ssize_t mdp_reset_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct qcom_mdp2 *mdp = drm_to_mdp2(dev_get_drvdata(dev));
++	int ret = qcom_mdp2_hw_reset(mdp);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(mdp_reset);
++
 +static struct attribute *qcom_mdp2_attrs[] = {
 +	&dev_attr_hw_status.attr,
 +	&dev_attr_vsync_enable.attr,
 +	&dev_attr_mdp_clk_fast.attr,
 +	&dev_attr_mdh_clk_khz.attr,
++	&dev_attr_mdp_reset.attr,
 +	NULL,
 +};
 +ATTRIBUTE_GROUPS(qcom_mdp2);
@@ -1224,13 +1329,18 @@ index 000000000..ca9670dec
 +		return ret;
 +
 +	drm_client_setup_with_fourcc(drm, DRM_FORMAT_RGB565);
++
++	INIT_DELAYED_WORK(&mdp->reset_work, qcom_mdp2_reset_work);
++	schedule_delayed_work(&mdp->reset_work, msecs_to_jiffies(1000));
 +	return 0;
 +}
 +
 +static void qcom_mdp2_remove(struct platform_device *pdev)
 +{
 +	struct drm_device *drm = platform_get_drvdata(pdev);
++	struct qcom_mdp2 *mdp = drm_to_mdp2(drm);
 +
++	cancel_delayed_work_sync(&mdp->reset_work);
 +	g_mdp2 = NULL;
 +	drm_dev_unregister(drm);
 +	drm_atomic_helper_shutdown(drm);
