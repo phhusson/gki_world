@@ -1,0 +1,77 @@
+HTC Touch Pro2 (Rhodium / MSM7200A) — U-Boot 2ndstage `gkiw sdboot` evidence
+============================================================================
+
+Summary
+-------
+Upgraded `global/harness/2ndstage/patches/0112-gkiw-sdboot.patch` to support
+ARM32 `zImage` (`bootz`) and board-configurable `GKIW_SDBOOT_*` load addresses
+while keeping existing ARM64 `Image`/`Image.gz` (`booti`) defaults intact.
+Added a Qualcomm MSM7200A SDCC2 PIO `DM_MMC` driver (`msm7k_sdcc`) and wired
+microSD VDD (`vreg_gp6` via HTC DEX 0x15 BIT(23)), TLMM pinmux (GPIOs 62..67
+ALT2 cfg=0x48 + GPIO 38 active-low CD), DT node `mmc@a0500000`, EBI1 Bank 0
+load addresses, and `CONFIG_BOOTCOMMAND="gkiw sdboot 0:1; fastboot usb 0"`.
+
+1. Empty FAT32 fallback + SDXC card enumeration + FAT32 read
+------------------------------------------------------------
+Booted `u-boot-dtb.bin` (325,680 B) via HaRET with no `/2ndstage` directory on
+the 58.2 GiB FAT32 microSD card:
+
+  - Console log (`gkiw-fastboot log`):
+      MMC:   mmc@a0500000: 0
+      gkiw: sdboot: no matching /2ndstage payload on mmc 0:1
+    Fell back cleanly to `fastboot usb 0` (`rhodium-4117b362`).
+
+  - `fastboot -s rhodium-4117b362 oem "uboot-cmd:mmc info"`:
+      Device: mmc@a0500000
+      Manufacturer ID: 45
+      OEM: 5344
+      Name: NCard
+      Bus Speed: 25000000
+      Mode: SD High Speed (50MHz)
+      Rd Block Len: 512
+      SD version 3.0
+      High Capacity: Yes
+      Capacity: 58.2 GiB
+      Bus Width: 4-bit
+
+  - `fastboot -s rhodium-4117b362 oem "uboot-cmd:fatls mmc 0:1"`:
+      1232   EncFiltLog.menc
+
+  - `fastboot -s rhodium-4117b362 oem "uboot-cmd:fatload mmc 0:1 ..."`:
+      /2ndstage.raw/dtbs/msm7200a-htc-rhodium.dtb -> 9806 bytes read in 196 ms
+      /2ndstage.raw/zImage                        -> 5239360 bytes read in 4887 ms (1 MiB/s)
+      /2ndstage.raw/initramfs                     -> 8372482 bytes read in 7764 ms (1 MiB/s)
+
+2. Automatic `/2ndstage/boot.img` sdboot (Android v0 `bootm`, no fastboot)
+--------------------------------------------------------------------------
+Staged 13.0 MiB Android v0 `/2ndstage/boot.img` tagged `gkiw_sdboot=bootimg` on
+`/dev/mmcblk1p1`, rebooted to Windows Mobile, and launched `prun /haret.exe
+/default.txt`. U-Boot 2ndstage automatically loaded `/2ndstage/boot.img` and
+booted straight into Linux USB ADB (`rhodium-4117b362`) without entering
+fastboot:
+
+  $ adb -s rhodium-4117b362 shell "cat /proc/cmdline"
+  ignore_loglevel loglevel=8 panic=10 oops=panic gkiw_sdboot=bootimg
+
+3. Automatic raw ARM32 `/2ndstage` sdboot (`zImage` + `bootz`, no fastboot)
+---------------------------------------------------------------------------
+Removed `/2ndstage/boot.img` and staged raw ARM32 payload on `/dev/mmcblk1p1`:
+  /2ndstage/zImage                           (5,239,360 B)
+  /2ndstage/dtbs/msm7200a-htc-rhodium.dtb    (9,806 B)
+  /2ndstage/initramfs                        (8,372,482 B)
+  /2ndstage/cmdline                          (70 B: "... gkiw_sdboot=raw_zimage")
+
+Rebooted to Windows Mobile and launched `prun /haret.exe /default.txt`. U-Boot
+2ndstage automatically loaded the DTB (0x11e00000), zImage (0x11000000),
+initramfs (0x12000000), and cmdline, and ran `bootz` straight into Linux USB
+ADB (`rhodium-4117b362`) without entering fastboot:
+
+  $ adb -s rhodium-4117b362 shell "cat /proc/cmdline; uname -a; dmesg | grep -E 'Machine model|Kernel command line|mmc1|mmcblk1'"
+  ignore_loglevel loglevel=8 panic=10 oops=panic gkiw_sdboot=raw_zimage
+  Linux (none) 6.18.65-dirty #107 Sat Dec 19 20:02:36 CET 2026 armv6l GNU/Linux
+  [    0.000000] OF: fdt: Machine model: HTC Touch Pro2 (Rhodium)
+  [    0.000000] Kernel command line: ignore_loglevel loglevel=8 panic=10 oops=panic gkiw_sdboot=raw_zimage
+  [    3.742673] mmci-pl18x a0500000.mmc: mmc1: PL180 manf 51 rev0 at 0xa0500000 irq 26,0 (pio)
+  [    4.333711] mmc1: host does not support reading read-only switch, assuming write-enable
+  [    4.433648] mmc1: new SDXC card at address b368
+  [    4.465928] mmcblk1: mmc1:b368 NCard 58.2 GiB

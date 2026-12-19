@@ -1,6 +1,11 @@
 --- a/cmd/gkiw.c
 +++ b/cmd/gkiw.c
-@@ -11,7 +11,9 @@
+@@ -7,11 +7,14 @@
+  */
+ 
+ #include <command.h>
++#include <config.h>
+ #include <console.h>
  #include <cpu_func.h>
  #include <dm.h>
  #include <env.h>
@@ -10,15 +15,31 @@
  #include <linux/string.h>
  #include <linux/stringify.h>
  #include <linux/types.h>
-@@ -485,6 +487,199 @@
+@@ -485,6 +488,242 @@
  	return 0;
  }
  
-+#if CONFIG_IS_ENABLED(FS_FAT) && CONFIG_IS_ENABLED(CMD_BOOTI)
++#if CONFIG_IS_ENABLED(FS_FAT) && \
++	(CONFIG_IS_ENABLED(CMD_BOOTI) || CONFIG_IS_ENABLED(CMD_BOOTZ) || \
++	 CONFIG_IS_ENABLED(CMD_BOOTM))
++#ifndef GKIW_SDBOOT_FDT_ADDR
 +#define GKIW_SDBOOT_FDT_ADDR		0x40f00000UL
++#endif
++#ifndef GKIW_SDBOOT_FDT_MAX
++#define GKIW_SDBOOT_FDT_MAX		0x00400000UL
++#endif
++#ifndef GKIW_SDBOOT_RAMDISK_ADDR
 +#define GKIW_SDBOOT_RAMDISK_ADDR	0x45000000UL
++#endif
++#ifndef GKIW_SDBOOT_RAMDISK_MAX
++#define GKIW_SDBOOT_RAMDISK_MAX		0x03000000UL
++#endif
++#ifndef GKIW_SDBOOT_KERNEL_ADDR
 +#define GKIW_SDBOOT_KERNEL_ADDR		0x48000000UL
++#endif
++#ifndef GKIW_SDBOOT_KERNEL_MAX
 +#define GKIW_SDBOOT_KERNEL_MAX		0x07000000UL
++#endif
 +#define GKIW_SDBOOT_SCRATCH_ADDR	((ulong)CONFIG_FASTBOOT_BUF_ADDR)
 +#define GKIW_SDBOOT_SCRATCH_MAX		((loff_t)CONFIG_FASTBOOT_BUF_SIZE)
 +
@@ -50,6 +71,7 @@
 +
 +static int gkiw_sd_try_bootimg(const char *devpart, const char *dir)
 +{
++#if CONFIG_IS_ENABLED(CMD_BOOTM)
 +	char path[160];
 +	char cmd[64];
 +	loff_t len = 0;
@@ -72,37 +94,55 @@
 +	snprintf(cmd, sizeof(cmd), "bootm 0x%lx", GKIW_SDBOOT_SCRATCH_ADDR);
 +	run_command(cmd, 0);
 +	return -EIO;
++#else
++	return -ENOENT;
++#endif
 +}
 +
 +static int gkiw_sd_try_raw(const char *devpart, const char *dir,
 +			   const char *dtb_path)
 +{
++#if CONFIG_IS_ENABLED(CMD_BOOTI) || CONFIG_IS_ENABLED(CMD_BOOTZ)
 +	char kpath[160], rpath[160], cpath[160];
 +	char rd_arg[48] = "-";
 +	char cmd[128];
++	bool is_zimage = false;
 +	bool is_gz = false;
 +	loff_t len = 0;
 +
 +	if (!gkiw_sd_exists(devpart, dtb_path))
 +		return -ENOENT;
 +
-+	snprintf(kpath, sizeof(kpath), "%s/Image", dir);
-+	if (!gkiw_sd_exists(devpart, kpath)) {
-+		snprintf(kpath, sizeof(kpath), "%s/Image.gz", dir);
-+		if (!gkiw_sd_exists(devpart, kpath))
-+			return -ENOENT;
-+		is_gz = true;
++#if CONFIG_IS_ENABLED(CMD_BOOTZ)
++	snprintf(kpath, sizeof(kpath), "%s/zImage", dir);
++	if (gkiw_sd_exists(devpart, kpath))
++		is_zimage = true;
++#endif
++#if CONFIG_IS_ENABLED(CMD_BOOTI)
++	if (!is_zimage) {
++		snprintf(kpath, sizeof(kpath), "%s/Image", dir);
++		if (!gkiw_sd_exists(devpart, kpath)) {
++			snprintf(kpath, sizeof(kpath), "%s/Image.gz", dir);
++			if (!gkiw_sd_exists(devpart, kpath))
++				return -ENOENT;
++			is_gz = true;
++		}
 +	}
++#else
++	if (!is_zimage)
++		return -ENOENT;
++#endif
 +
 +	printf("gkiw: sdboot: loading %s\n", dtb_path);
 +	if (gkiw_sd_read(devpart, dtb_path, GKIW_SDBOOT_FDT_ADDR,
-+			 0x00400000, &len) || len <= 0) {
++			 GKIW_SDBOOT_FDT_MAX, &len) || len <= 0) {
 +		printf("gkiw: sdboot: failed to read %s\n", dtb_path);
 +		return -EIO;
 +	}
 +
 +	printf("gkiw: sdboot: loading %s\n", kpath);
 +	if (is_gz) {
++#if CONFIG_IS_ENABLED(GZIP)
 +		unsigned long gz_len;
 +
 +		if (gkiw_sd_read(devpart, kpath, GKIW_SDBOOT_SCRATCH_ADDR,
@@ -119,6 +159,10 @@
 +		}
 +		printf("gkiw: sdboot: decompressed Image.gz -> %lu bytes\n",
 +		       gz_len);
++#else
++		printf("gkiw: sdboot: GZIP not enabled for %s\n", kpath);
++		return -ENOTSUPP;
++#endif
 +	} else {
 +		if (gkiw_sd_read(devpart, kpath, GKIW_SDBOOT_KERNEL_ADDR,
 +				 GKIW_SDBOOT_KERNEL_MAX, &len) || len <= 0) {
@@ -131,7 +175,7 @@
 +	if (gkiw_sd_exists(devpart, rpath)) {
 +		printf("gkiw: sdboot: loading %s\n", rpath);
 +		if (gkiw_sd_read(devpart, rpath, GKIW_SDBOOT_RAMDISK_ADDR,
-+				 0x03000000, &len) || len <= 0) {
++				 GKIW_SDBOOT_RAMDISK_MAX, &len) || len <= 0) {
 +			printf("gkiw: sdboot: failed to read %s\n", rpath);
 +			return -EIO;
 +		}
@@ -159,10 +203,14 @@
 +	       rd_arg);
 +	gkiw_sd_arm_wdt();
 +	gkiw_board_preboot();
-+	snprintf(cmd, sizeof(cmd), "booti 0x%lx %s 0x%lx",
++	snprintf(cmd, sizeof(cmd), "%s 0x%lx %s 0x%lx",
++		 is_zimage ? "bootz" : "booti",
 +		 GKIW_SDBOOT_KERNEL_ADDR, rd_arg, GKIW_SDBOOT_FDT_ADDR);
 +	run_command(cmd, 0);
 +	return -EIO;
++#else
++	return -ENOENT;
++#endif
 +}
 +
 +static int gkiw_do_sdboot(int argc, char *const argv[])
@@ -210,7 +258,7 @@
  static int do_gkiw(struct cmd_tbl *cmdtp, int flag, int argc,
  		   char *const argv[])
  {
-@@ -505,6 +700,8 @@
+@@ -505,6 +744,8 @@
  		return gkiw_do_fastboot(argc - 1, argv + 1);
  	if (!strcmp(argv[1], "pet"))
  		return gkiw_do_pet(argc - 1, argv + 1);
@@ -219,7 +267,7 @@
  
  	return CMD_RET_USAGE;
  }
-@@ -518,4 +715,5 @@
+@@ -518,4 +759,5 @@
  	   "gkiw backlight [on|off|<0-1023>] - set the LCD backlight\n"
  	   "gkiw log [previous|current|clear] - show or clear the 2ndstage console log\n"
  	   "gkiw fastboot - set the persistent flag and reset into LK fastboot\n"

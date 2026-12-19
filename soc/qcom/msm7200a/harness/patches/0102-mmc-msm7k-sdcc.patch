@@ -1,0 +1,497 @@
+diff --git a/drivers/mmc/Kconfig b/drivers/mmc/Kconfig
+index b3731dfe4a1..5b2c6685064 100644
+--- a/drivers/mmc/Kconfig
++++ b/drivers/mmc/Kconfig
+@@ -103,6 +103,13 @@ config ARM_PL180_MMCI
+ 	  This selects the ARM(R) AMBA(R) PrimeCell Multimedia Card
+ 	  Interface (PL180, PL181 and compatible) support.
+ 	  If you have an ARM(R) platform with a Multimedia Card slot,
++
++config MMC_MSM7K_SDCC
++	bool "Qualcomm MSM7200A SDCC (PL180 PIO) support"
++	depends on DM_MMC && ARCH_MSM7200A
++	help
++	  Support the Qualcomm MSM7200A SDCC1/SDCC2 (PL180-derived) MMC/SD
++	  controllers in PIO mode with direct CLK_CTL M/N clock control.
+ 	  say Y here.
+ 
+ config MMC_QUIRKS
+diff --git a/drivers/mmc/Makefile b/drivers/mmc/Makefile
+index 5130b46f29c..529019d542a 100644
+--- a/drivers/mmc/Makefile
++++ b/drivers/mmc/Makefile
+@@ -85,4 +85,5 @@ obj-$(CONFIG_MMC_UNIPHIER)		+= tmio-common.o uniphier-sd.o
+ obj-$(CONFIG_RENESAS_SDHI)		+= tmio-common.o renesas-sdhi.o
+ obj-$(CONFIG_MMC_BCM2835)		+= bcm2835_sdhost.o
+ obj-$(CONFIG_MMC_MTK)			+= mtk-sd.o
++obj-$(CONFIG_MMC_MSM7K_SDCC)		+= msm7k_sdcc.o
+ obj-$(CONFIG_MMC_SDHCI_F_SDH30)		+= f_sdh30.o
+diff --git a/drivers/mmc/msm7k_sdcc.c b/drivers/mmc/msm7k_sdcc.c
+new file mode 100644
+index 00000000000..e4f1dcfb6a3
+--- /dev/null
++++ b/drivers/mmc/msm7k_sdcc.c
+@@ -0,0 +1,463 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Qualcomm MSM7200A SDCC (PL180-derived, PIO mode) U-Boot DM_MMC driver.
++ *
++ * Register layout, QCOM FIFO / block-size encoding, and CLK_CTL SDC1/SDC2
++ * M/N divider tables verified from HTC Rhodium WinCE SDHC.dll / sdhcwln.dll
++ * and mainline Linux mmci.c (variant_qcom) + clk-msm7200a.c.
++ */
++
++#include <dm.h>
++#include <dm/device_compat.h>
++#include <errno.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/string.h>
++#include <mmc.h>
++
++/* CLK_CTL offsets (0xa8600000) */
++#define CLK_CTL_GLBL_ENA		0x000
++#define CLK_CTL_SDC1_H_BIT		BIT(7)
++#define CLK_CTL_SDC2_H_BIT		BIT(8)
++#define CLK_CTL_SDC1_MD			0x0a0
++#define CLK_CTL_SDC1_NS			0x0a4
++#define CLK_CTL_SDC2_MD			0x0a8
++#define CLK_CTL_SDC2_NS			0x0ac
++
++#define SDC_NS_MNCNTR_RST		BIT(7)
++#define SDC_NS_MNCNTR_EN		BIT(8)
++#define SDC_NS_MCLK_ENA			BIT(9)
++#define SDC_NS_ROOT_ENA			BIT(11)
++
++/* Qualcomm SDCC (PL180 variant_qcom) registers */
++#define MCI_POWER			0x00
++#define MCI_PWR_OFF			0x00
++#define MCI_PWR_UP			0x02
++#define MCI_PWR_ON			0x03
++
++#define MCI_CLOCK			0x04
++#define MCI_CLK_ENABLE			BIT(8)
++#define MCI_CLK_4BIT_BUS		BIT(11)
++#define MCI_CLK_FLOWENA			BIT(12)
++#define MCI_CLK_SELECT_IN_FBCLK		BIT(15)
++
++#define MCI_ARGUMENT			0x08
++#define MCI_COMMAND			0x0c
++#define MCI_CPSM_RESPONSE		BIT(6)
++#define MCI_CPSM_LONGRSP		BIT(7)
++#define MCI_CPSM_ENABLE			BIT(10)
++#define MCI_CPSM_DATCMD			BIT(12)
++
++#define MCI_RESP0			0x14
++#define MCI_RESP1			0x18
++#define MCI_RESP2			0x1c
++#define MCI_RESP3			0x20
++#define MCI_DATATIMER			0x24
++#define MCI_DATALENGTH			0x28
++#define MCI_DATACTRL			0x2c
++#define MCI_DPSM_ENABLE			BIT(0)
++#define MCI_DPSM_DIRECTION		BIT(1)
++
++#define MCI_STATUS			0x34
++#define MCI_STA_CCRCFAIL		BIT(0)
++#define MCI_STA_DCRCFAIL		BIT(1)
++#define MCI_STA_CTIMEOUT		BIT(2)
++#define MCI_STA_DTIMEOUT		BIT(3)
++#define MCI_STA_TXUNDERR		BIT(4)
++#define MCI_STA_RXOVERR			BIT(5)
++#define MCI_STA_CMDRESPEND		BIT(6)
++#define MCI_STA_CMDSENT			BIT(7)
++#define MCI_STA_DATAEND			BIT(8)
++#define MCI_STA_STARTBITERR		BIT(9)
++#define MCI_STA_DATABLKEND		BIT(10)
++#define MCI_STA_TXFIFO_HALFEMPTY	BIT(14)
++#define MCI_STA_RXFIFO_HALFFULL		BIT(15)
++#define MCI_STA_TXFIFO_EMPTY		BIT(18)
++#define MCI_STA_RXDATAAVLBL		BIT(21)
++
++#define MCI_CLEAR			0x38
++#define MCI_CLEAR_ALL			0x000007ff
++#define MCI_MASK0			0x3c
++#define MCI_MASK1			0x40
++#define MCI_FIFO			0x80
++
++#define MCI_DATA_ERR_MASK	(MCI_STA_DCRCFAIL | MCI_STA_DTIMEOUT | \
++				 MCI_STA_TXUNDERR | MCI_STA_RXOVERR | \
++				 MCI_STA_STARTBITERR)
++
++struct msm7k_sdc_rate {
++	u32 rate;
++	u32 md;
++	u32 ns;
++};
++
++/* Verified from HTC Rhodium WinCE sdhcwln.dll & Linux clk-msm7200a.c */
++static const struct msm7k_sdc_rate msm7k_sdc_rates[] = {
++	{   400000, 0x0003ff9b, 0xff9e0b78 },
++	{  2000000, 0x0001ff3f, 0xff400b69 },
++	{  4000000, 0x0001ff9f, 0xffa00b69 },
++	{  8000000, 0x0001ffcf, 0xffd00b69 },
++	{ 14400000, 0x0001fffa, 0xfffb0b5c },
++	{ 19200000, 0x0002ffe5, 0xffe70b44 },
++	{ 20000000, 0x0006ff9b, 0xffa10b69 },
++	{ 25000000, 0x0001fff5, 0xfff60b44 },
++};
++
++struct msm7k_sdcc_plat {
++	struct mmc_config cfg;
++	struct mmc mmc;
++};
++
++struct msm7k_sdcc_priv {
++	void __iomem *base;
++	void __iomem *clk_ctl;
++	void __iomem *cd_reg;
++	u32 cd_bit;
++	bool cd_active_low;
++	u32 sdc_id;
++	u32 cur_clock;
++};
++
++static inline void msm7k_sdcc_sync(struct msm7k_sdcc_priv *priv)
++{
++	/* Wait >= 3 MCLK cycles between SDCC control register writes. */
++	udelay(priv->cur_clock < 1000000 ? 30 : 2);
++}
++
++static void msm7k_sdcc_set_mclk(struct msm7k_sdcc_priv *priv, u32 target)
++{
++	u32 md_off = (priv->sdc_id == 1) ? CLK_CTL_SDC1_MD : CLK_CTL_SDC2_MD;
++	u32 ns_off = (priv->sdc_id == 1) ? CLK_CTL_SDC1_NS : CLK_CTL_SDC2_NS;
++	const struct msm7k_sdc_rate *r = &msm7k_sdc_rates[0];
++	int i;
++
++	if (!priv->clk_ctl)
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(msm7k_sdc_rates); i++) {
++		if (msm7k_sdc_rates[i].rate <= target)
++			r = &msm7k_sdc_rates[i];
++	}
++
++	if (priv->cur_clock == r->rate)
++		return;
++
++	writel(r->ns | SDC_NS_MNCNTR_RST, priv->clk_ctl + ns_off);
++	writel(r->md, priv->clk_ctl + md_off);
++	writel(r->ns, priv->clk_ctl + ns_off);
++	priv->cur_clock = r->rate;
++	udelay(50);
++}
++
++static int msm7k_sdcc_pio_read(struct msm7k_sdcc_priv *priv, u8 *buf,
++			       u32 remain)
++{
++	int timeout = 2000000;
++	u32 status;
++
++	while (remain > 0) {
++		status = readl(priv->base + MCI_STATUS);
++		if (status & MCI_DATA_ERR_MASK)
++			goto err;
++
++		if (status & MCI_STA_RXFIFO_HALFFULL) {
++			u32 n = min(remain, 32U);
++			u32 words = n / 4;
++			u32 i;
++
++			for (i = 0; i < words; i++) {
++				u32 w = readl(priv->base + MCI_FIFO);
++
++				memcpy(buf, &w, 4);
++				buf += 4;
++			}
++			remain -= words * 4;
++			timeout = 2000000;
++		} else if (status & MCI_STA_RXDATAAVLBL) {
++			u32 w = readl(priv->base + MCI_FIFO);
++			u32 n = min(remain, 4U);
++
++			memcpy(buf, &w, n);
++			buf += n;
++			remain -= n;
++			timeout = 2000000;
++		} else if (--timeout <= 0) {
++			return -ETIMEDOUT;
++		}
++	}
++
++	timeout = 500000;
++	do {
++		status = readl(priv->base + MCI_STATUS);
++		if (status & MCI_DATA_ERR_MASK)
++			goto err;
++		if (status & (MCI_STA_DATAEND | MCI_STA_DATABLKEND))
++			return 0;
++	} while (--timeout > 0);
++
++	return -ETIMEDOUT;
++
++err:
++	if (status & MCI_STA_DTIMEOUT)
++		return -ETIMEDOUT;
++	if (status & MCI_STA_DCRCFAIL)
++		return -EILSEQ;
++	return -EIO;
++}
++
++static int msm7k_sdcc_pio_write(struct msm7k_sdcc_priv *priv, const u8 *buf,
++				u32 remain)
++{
++	int timeout = 2000000;
++	u32 status;
++
++	while (remain > 0) {
++		status = readl(priv->base + MCI_STATUS);
++		if (status & MCI_DATA_ERR_MASK)
++			goto err;
++
++		if (status & (MCI_STA_TXFIFO_EMPTY | MCI_STA_TXFIFO_HALFEMPTY)) {
++			u32 maxb = (status & MCI_STA_TXFIFO_EMPTY) ? 64U : 32U;
++			u32 n = min(remain, maxb);
++			u32 words = (n + 3) / 4;
++			u32 i;
++
++			for (i = 0; i < words; i++) {
++				u32 w = 0;
++				u32 copy = min(remain, 4U);
++
++				memcpy(&w, buf, copy);
++				writel(w, priv->base + MCI_FIFO);
++				buf += copy;
++				remain -= copy;
++			}
++			timeout = 2000000;
++		} else if (--timeout <= 0) {
++			return -ETIMEDOUT;
++		}
++	}
++
++	timeout = 500000;
++	do {
++		status = readl(priv->base + MCI_STATUS);
++		if (status & MCI_DATA_ERR_MASK)
++			goto err;
++		if (status & (MCI_STA_DATAEND | MCI_STA_DATABLKEND))
++			return 0;
++	} while (--timeout > 0);
++
++	return -ETIMEDOUT;
++
++err:
++	if (status & MCI_STA_DTIMEOUT)
++		return -ETIMEDOUT;
++	if (status & MCI_STA_DCRCFAIL)
++		return -EILSEQ;
++	return -EIO;
++}
++
++static int msm7k_sdcc_send_cmd(struct udevice *dev, struct mmc_cmd *cmd,
++			       struct mmc_data *data)
++{
++	struct msm7k_sdcc_priv *priv = dev_get_priv(dev);
++	u32 cmdreg, status, wait_mask, dctrl = 0, data_len = 0;
++	int timeout, ret = 0;
++
++	writel(MCI_CLEAR_ALL, priv->base + MCI_CLEAR);
++	writel(0, priv->base + MCI_DATACTRL);
++	msm7k_sdcc_sync(priv);
++
++	if (data) {
++		data_len = data->blocks * data->blocksize;
++		dctrl = MCI_DPSM_ENABLE | (data->blocksize << 4);
++		if (data->flags & MMC_DATA_READ)
++			dctrl |= MCI_DPSM_DIRECTION;
++
++		writel(0x02000000, priv->base + MCI_DATATIMER);
++		writel(data_len, priv->base + MCI_DATALENGTH);
++		if (data->flags & MMC_DATA_READ) {
++			writel(dctrl, priv->base + MCI_DATACTRL);
++			msm7k_sdcc_sync(priv);
++		}
++	}
++
++	cmdreg = (cmd->cmdidx & 0x3f) | MCI_CPSM_ENABLE;
++	wait_mask = MCI_STA_CTIMEOUT | MCI_STA_CCRCFAIL;
++	if (cmd->resp_type & MMC_RSP_PRESENT) {
++		cmdreg |= MCI_CPSM_RESPONSE;
++		wait_mask |= MCI_STA_CMDRESPEND;
++		if (cmd->resp_type & MMC_RSP_136)
++			cmdreg |= MCI_CPSM_LONGRSP;
++	} else {
++		wait_mask |= MCI_STA_CMDSENT;
++	}
++	if (data)
++		cmdreg |= MCI_CPSM_DATCMD;
++
++	writel(cmd->cmdarg, priv->base + MCI_ARGUMENT);
++	writel(cmdreg, priv->base + MCI_COMMAND);
++	msm7k_sdcc_sync(priv);
++
++	timeout = 500000;
++	do {
++		status = readl(priv->base + MCI_STATUS);
++		if (status & wait_mask)
++			break;
++	} while (--timeout > 0);
++
++	writel(wait_mask, priv->base + MCI_CLEAR);
++
++	if (timeout <= 0 || (status & MCI_STA_CTIMEOUT)) {
++		ret = -ETIMEDOUT;
++		goto out;
++	}
++	if ((status & MCI_STA_CCRCFAIL) && (cmd->resp_type & MMC_RSP_CRC)) {
++		ret = -EILSEQ;
++		goto out;
++	}
++
++	if (cmd->resp_type & MMC_RSP_PRESENT) {
++		cmd->response[0] = readl(priv->base + MCI_RESP0);
++		cmd->response[1] = readl(priv->base + MCI_RESP1);
++		cmd->response[2] = readl(priv->base + MCI_RESP2);
++		cmd->response[3] = readl(priv->base + MCI_RESP3);
++	}
++
++	if (data) {
++		if (data->flags & MMC_DATA_READ) {
++			ret = msm7k_sdcc_pio_read(priv, (u8 *)data->dest,
++						  data_len);
++		} else {
++			writel(dctrl, priv->base + MCI_DATACTRL);
++			msm7k_sdcc_sync(priv);
++			ret = msm7k_sdcc_pio_write(priv, (const u8 *)data->src,
++						   data_len);
++		}
++	}
++
++out:
++	if (data || ret) {
++		writel(0, priv->base + MCI_DATACTRL);
++		writel(MCI_CLEAR_ALL, priv->base + MCI_CLEAR);
++		msm7k_sdcc_sync(priv);
++	}
++	return ret;
++}
++
++static int msm7k_sdcc_set_ios(struct udevice *dev)
++{
++	struct msm7k_sdcc_priv *priv = dev_get_priv(dev);
++	struct mmc *mmc = mmc_get_mmc_dev(dev);
++	u32 clkreg = MCI_CLK_FLOWENA | MCI_CLK_SELECT_IN_FBCLK;
++
++	if (mmc->clock)
++		msm7k_sdcc_set_mclk(priv, mmc->clock);
++
++	if (!mmc->clk_disable && mmc->clock)
++		clkreg |= MCI_CLK_ENABLE;
++	if (mmc->bus_width == 4)
++		clkreg |= MCI_CLK_4BIT_BUS;
++
++	writel(clkreg, priv->base + MCI_CLOCK);
++	msm7k_sdcc_sync(priv);
++	return 0;
++}
++
++static int msm7k_sdcc_get_cd(struct udevice *dev)
++{
++	struct msm7k_sdcc_priv *priv = dev_get_priv(dev);
++	bool high;
++
++	if (!priv->cd_reg)
++		return 1;
++
++	high = !!(readl(priv->cd_reg) & BIT(priv->cd_bit));
++	return priv->cd_active_low ? !high : high;
++}
++
++static int msm7k_sdcc_probe(struct udevice *dev)
++{
++	struct msm7k_sdcc_plat *plat = dev_get_plat(dev);
++	struct mmc_uclass_priv *upriv = dev_get_uclass_priv(dev);
++	struct msm7k_sdcc_priv *priv = dev_get_priv(dev);
++	struct mmc_config *cfg = &plat->cfg;
++	u32 clk_ctl_addr, cd_addr, h_bit;
++
++	priv->base = dev_read_addr_ptr(dev);
++	if (!priv->base)
++		return -EINVAL;
++
++	clk_ctl_addr = dev_read_u32_default(dev, "qcom,clk-ctl", 0xa8600000);
++	priv->clk_ctl = (void __iomem *)(uintptr_t)clk_ctl_addr;
++	priv->sdc_id = dev_read_u32_default(dev, "qcom,sdc-id", 2);
++
++	cd_addr = dev_read_u32_default(dev, "qcom,cd-in-reg", 0);
++	if (cd_addr) {
++		priv->cd_reg = (void __iomem *)(uintptr_t)cd_addr;
++		priv->cd_bit = dev_read_u32_default(dev, "qcom,cd-bit", 0);
++		priv->cd_active_low = dev_read_bool(dev, "qcom,cd-active-low");
++	}
++
++	/* Enable AHB bus clock and bring SDCC core clock up at 400 kHz. */
++	h_bit = (priv->sdc_id == 1) ? CLK_CTL_SDC1_H_BIT : CLK_CTL_SDC2_H_BIT;
++	setbits_le32(priv->clk_ctl + CLK_CTL_GLBL_ENA, h_bit);
++	udelay(20);
++	msm7k_sdcc_set_mclk(priv, 400000);
++
++	/* Power-cycle SDCC block and mask all IRQs. */
++	writel(MCI_PWR_OFF, priv->base + MCI_POWER);
++	mdelay(2);
++	writel(MCI_PWR_UP, priv->base + MCI_POWER);
++	mdelay(2);
++	writel(MCI_PWR_ON, priv->base + MCI_POWER);
++	mdelay(2);
++	writel(0, priv->base + MCI_MASK0);
++	writel(0, priv->base + MCI_MASK1);
++	writel(MCI_CLEAR_ALL, priv->base + MCI_CLEAR);
++	writel(MCI_CLK_ENABLE | MCI_CLK_FLOWENA | MCI_CLK_SELECT_IN_FBCLK,
++	       priv->base + MCI_CLOCK);
++	mdelay(2);
++
++	cfg->name = dev->name;
++	cfg->voltages = MMC_VDD_27_28 | MMC_VDD_28_29 | MMC_VDD_29_30 |
++			MMC_VDD_30_31 | MMC_VDD_32_33 | MMC_VDD_33_34;
++	cfg->host_caps = MMC_MODE_4BIT | MMC_MODE_HS;
++	cfg->f_min = 400000;
++	cfg->f_max = dev_read_u32_default(dev, "max-frequency", 25000000);
++	cfg->b_max = 128;
++
++	plat->mmc.priv = priv;
++	upriv->mmc = &plat->mmc;
++	return 0;
++}
++
++static int msm7k_sdcc_bind(struct udevice *dev)
++{
++	struct msm7k_sdcc_plat *plat = dev_get_plat(dev);
++
++	return mmc_bind(dev, &plat->mmc, &plat->cfg);
++}
++
++static const struct dm_mmc_ops msm7k_sdcc_ops = {
++	.send_cmd = msm7k_sdcc_send_cmd,
++	.set_ios = msm7k_sdcc_set_ios,
++	.get_cd = msm7k_sdcc_get_cd,
++};
++
++static const struct udevice_id msm7k_sdcc_ids[] = {
++	{ .compatible = "qcom,msm7200a-sdcc" },
++	{ }
++};
++
++U_BOOT_DRIVER(msm7k_sdcc) = {
++	.name = "msm7k_sdcc",
++	.id = UCLASS_MMC,
++	.of_match = msm7k_sdcc_ids,
++	.bind = msm7k_sdcc_bind,
++	.probe = msm7k_sdcc_probe,
++	.ops = &msm7k_sdcc_ops,
++	.priv_auto = sizeof(struct msm7k_sdcc_priv),
++	.plat_auto = sizeof(struct msm7k_sdcc_plat),
++};

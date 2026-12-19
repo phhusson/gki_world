@@ -1,9 +1,9 @@
 diff --git a/arch/arm/dts/msm7200a-htc-rhodium.dts b/arch/arm/dts/msm7200a-htc-rhodium.dts
 new file mode 100644
-index 0000000000..f1a2b3c4d5
+index 00000000000..5198aecc0aa
 --- /dev/null
 +++ b/arch/arm/dts/msm7200a-htc-rhodium.dts
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,97 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * U-Boot dev second stage for the HTC Touch Pro2 (Rhodium, MSM7200A).
@@ -86,11 +86,24 @@ index 0000000000..f1a2b3c4d5
 +				};
 +			};
 +		};
++
++		sdcc2: mmc@a0500000 {
++			compatible = "qcom,msm7200a-sdcc";
++			reg = <0xa0500000 0x1000>;
++			qcom,clk-ctl = <0xa8600000>;
++			qcom,sdc-id = <2>;
++			qcom,cd-in-reg = <0xa9300c20>;
++			qcom,cd-bit = <22>;
++			qcom,cd-active-low;
++			max-frequency = <25000000>;
++			bootph-all;
++			status = "okay";
++		};
 +	};
 +};
 diff --git a/board/htc/gkiw-rhodium/Makefile b/board/htc/gkiw-rhodium/Makefile
 new file mode 100644
-index 0000000000..a1b2c3d4e5
+index 00000000000..44327e50711
 --- /dev/null
 +++ b/board/htc/gkiw-rhodium/Makefile
 @@ -0,0 +1,2 @@
@@ -98,10 +111,10 @@ index 0000000000..a1b2c3d4e5
 +obj-y += gkiw-rhodium.o
 diff --git a/board/htc/gkiw-rhodium/gkiw-rhodium.c b/board/htc/gkiw-rhodium/gkiw-rhodium.c
 new file mode 100644
-index 0000000000..e1f2a3b4c5
+index 00000000000..ccb042efec9
 --- /dev/null
 +++ b/board/htc/gkiw-rhodium/gkiw-rhodium.c
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,432 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * gki_world development second stage for the HTC Touch Pro2 (Rhodium, MSM7200A).
@@ -146,15 +159,22 @@ index 0000000000..e1f2a3b4c5
 +#define DEX_DATA_IN		0x20
 +#define DEX_DATA_OUT		0x24
 +
++#define DEX_CMD_PMIC_REG_ON	0x15
 +#define DEX_CMD_GET_BATTERY	0x8a
 +#define DEX_CMD_NOTIFY_REBOOT	0x8e
++#define DEX_VREG_GP6_BIT	BIT(23)	/* 2.85 V microSD VDD */
 +
 +/* GPIO banks (MSM7200A TLMM):
++ *   Bank 0/2..5 cfg: 0xa9000020/24; Bank 1 cfg: 0xa9100410/14.
 + *   Bank 1 (GPIOs 16..42): GPIO 25 = PS_HOLD, GPIO 28 = VBUS/charger status,
-+ *                          GPIO 32 = charge current ISET0 (1 = 900 mA AC).
-+ *   Bank 2 (GPIOs 43..67): GPIO 44 = charger enable (active low: 0 = on).
++ *                          GPIO 32 = charge current ISET0 (1 = 900 mA AC),
++ *                          GPIO 38 = microSD card-detect (active low).
++ *   Bank 2 (GPIOs 43..67): GPIO 44 = charger enable (active low: 0 = on),
++ *                          GPIOs 62..67 = SDCC2 microSD (ALT2, cfg=0x48).
 + *   Bank 3 (GPIOs 68..94): GPIO 88 = charge current ISET1 (1 = 500 mA USB).
 + */
++#define MSM7K_GPIO_CFG0_ADDR	0xa9000020
++#define MSM7K_GPIO_CFG0_DATA	0xa9000024
 +#define MSM7K_GPIO_CFG_ADDR	0xa9100410
 +#define MSM7K_GPIO_CFG_DATA	0xa9100414
 +#define MSM7K_GPIO_OWNER_1	0xa9100504
@@ -169,7 +189,10 @@ index 0000000000..e1f2a3b4c5
 +#define MSM7K_PS_HOLD_BIT	BIT(9)
 +#define MSM7K_VBUS_BIT		BIT(12)	/* GPIO 28 */
 +#define MSM7K_CHG_ISET0_BIT	BIT(16)	/* GPIO 32 */
++#define MSM7K_SD_CD_GPIO	38
++#define MSM7K_SD_CD_BIT		BIT(22)	/* GPIO 38 */
 +#define MSM7K_CHG_EN_N_BIT	BIT(1)	/* GPIO 44 */
++#define MSM7K_SDCC2_OE2_MASK	GENMASK(24, 19)	/* GPIOs 62..67 */
 +#define MSM7K_CHG_ISET1_BIT	BIT(20)	/* GPIO 88 */
 +
 +#define GKIW_BANK0_BASE		0x10000000
@@ -177,14 +200,14 @@ index 0000000000..e1f2a3b4c5
 +#define GKIW_BANK1_BASE		0x20000000
 +#define GKIW_BANK1_SIZE		0x07e00000	/* 126 MiB; stops below pstore@27e00000 */
 +
-+static int msm7k_dex_cmd(u32 cmd)
++static int msm7k_dex_cmd_data(u32 cmd, u32 data_in)
 +{
 +	void __iomem *dex = (void __iomem *)MSM7K_DEX_BASE;
 +	u32 serial = readl(dex + DEX_SERIAL) + 1;
 +	int i;
 +
 +	writel(cmd, dex + DEX_COMMAND);
-+	writel(0, dex + DEX_DATA_IN);
++	writel(data_in, dex + DEX_DATA_IN);
 +	writel(serial, dex + DEX_SERIAL);
 +	writel(1, (void __iomem *)MSM7K_A2M_INT_6);
 +
@@ -198,6 +221,11 @@ index 0000000000..e1f2a3b4c5
 +	}
 +
 +	return -ETIMEDOUT;
++}
++
++static int msm7k_dex_cmd(u32 cmd)
++{
++	return msm7k_dex_cmd_data(cmd, 0);
 +}
 +
 +int arch_cpu_init(void)
@@ -217,8 +245,30 @@ index 0000000000..e1f2a3b4c5
 +	return 0;
 +}
 +
++static void rhodium_sdcc2_init(void)
++{
++	int pin;
++
++	/* Power on microSD VDD rail (vreg_gp6 = 2.85 V) before initr_mmc(). */
++	msm7k_dex_cmd_data(DEX_CMD_PMIC_REG_ON, DEX_VREG_GP6_BIT);
++	mdelay(10);
++
++	/* Mux GPIOs 62..67 to SDCC2 (ALT2, cfg=0x48, OE=1; WinCE SDHC.dll). */
++	for (pin = 62; pin <= 67; pin++) {
++		writel(pin, (void __iomem *)MSM7K_GPIO_CFG0_ADDR);
++		writel(0x48, (void __iomem *)MSM7K_GPIO_CFG0_DATA);
++	}
++	setbits_le32((void __iomem *)MSM7K_GPIO_OE_2, MSM7K_SDCC2_OE2_MASK);
++
++	/* Configure GPIO 38 as pull-up input for active-low microSD CD. */
++	writel(MSM7K_SD_CD_GPIO, (void __iomem *)MSM7K_GPIO_CFG_ADDR);
++	writel(0x03, (void __iomem *)MSM7K_GPIO_CFG_DATA);
++	clrbits_le32((void __iomem *)MSM7K_GPIO_OE_1, MSM7K_SD_CD_BIT);
++}
++
 +int board_init(void)
 +{
++	rhodium_sdcc2_init();
 +	return 0;
 +}
 +
@@ -499,7 +549,7 @@ index 0000000000..e1f2a3b4c5
 +};
 diff --git a/board/htc/gkiw-rhodium/gkiw-rhodium.env b/board/htc/gkiw-rhodium/gkiw-rhodium.env
 new file mode 100644
-index 0000000000..f5e4d3c2b1
+index 00000000000..7533b10cf1b
 --- /dev/null
 +++ b/board/htc/gkiw-rhodium/gkiw-rhodium.env
 @@ -0,0 +1,14 @@
@@ -509,7 +559,7 @@ index 0000000000..f5e4d3c2b1
 +
 +bootdelay=1
 +bootretry=-1
-+bootcmd=fastboot usb 0
++bootcmd=gkiw sdboot 0:1; fastboot usb 0
 +
 +fastbootcmd=echo "Fastboot Mode"; fastboot usb 0
 +serial#=rhodium
@@ -519,7 +569,7 @@ index 0000000000..f5e4d3c2b1
 +fdt_high=0x14f00000
 diff --git a/configs/gkiw-rhodium_defconfig b/configs/gkiw-rhodium_defconfig
 new file mode 100644
-index 0000000000..a9b8c7d6e5
+index 00000000000..670294401b5
 --- /dev/null
 +++ b/configs/gkiw-rhodium_defconfig
 @@ -0,0 +1,34 @@
@@ -552,18 +602,17 @@ index 0000000000..a9b8c7d6e5
 +CONFIG_BAUDRATE=115200
 +CONFIG_BOOTDELAY=1
 +CONFIG_USE_BOOTCOMMAND=y
-+CONFIG_BOOTCOMMAND="fastboot usb 0"
++CONFIG_BOOTCOMMAND="gkiw sdboot 0:1; fastboot usb 0"
 +CONFIG_CMD_BOOTM=y
 +CONFIG_ANDROID_BOOT_IMAGE=y
 +# CONFIG_DISPLAY_CPUINFO is not set
 +CONFIG_SYS_DCACHE_OFF=y
-+CONFIG_SYS_ICACHE_OFF=y
 diff --git a/include/configs/gkiw-rhodium.h b/include/configs/gkiw-rhodium.h
 new file mode 100644
-index 0000000000..c1d2e3f4a5
+index 00000000000..7f12f94f190
 --- /dev/null
 +++ b/include/configs/gkiw-rhodium.h
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,27 @@
 +/* SPDX-License-Identifier: GPL-2.0+ */
 +/*
 + * HTC Touch Pro2 (Rhodium, MSM7200A) dev second stage.
@@ -576,5 +625,18 @@ index 0000000000..c1d2e3f4a5
 +#define CFG_SYS_TIMER_RATE	32768
 +#define CFG_SYS_TIMER_COUNTER	0xc0100004
 +#define CFG_SYS_HZ_CLOCK	32768
++
++/*
++ * EBI1 Bank 0 (0x10000000..0x16c00000) load addresses for `gkiw sdboot` raw
++ * zImage + initramfs + DTB boot.  All regions sit safely below WinCE
++ * framebuffer@15100000 (initrd_high/fdt_high = 0x14f00000) and above the
++ * decompressed kernel (0x10008000..0x10d00000).
++ */
++#define GKIW_SDBOOT_KERNEL_ADDR		0x11000000UL
++#define GKIW_SDBOOT_KERNEL_MAX		0x00e00000UL
++#define GKIW_SDBOOT_FDT_ADDR		0x11e00000UL
++#define GKIW_SDBOOT_FDT_MAX		0x00200000UL
++#define GKIW_SDBOOT_RAMDISK_ADDR	0x12000000UL
++#define GKIW_SDBOOT_RAMDISK_MAX		0x02f00000UL
 +
 +#endif /* __CONFIG_GKIW_RHODIUM_H */
