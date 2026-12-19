@@ -606,6 +606,19 @@
 		};
 	};
 
+	spi4_pins: spi4-pins {
+		pins-mi {
+			pinmux = <0x0d02>;
+			input-enable;
+			bias-disable;
+		};
+
+		pins-bus {
+			pinmux = <0x0e02 0x0f02 0x1002>;
+			bias-disable;
+		};
+	};
+
 	i2c4_pins: i2c4-pins {
 		pins {
 			pinmux = <0x6901 0x6a01>;
@@ -846,7 +859,15 @@
 };
 
 &spi4 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&spi4_pins>;
 	status = "okay";
+
+	accel@0 {
+		compatible = "silan,sc7a20";
+		reg = <0>;
+		spi-max-frequency = <4000000>;
+	};
 };
 
 &spi5 {
