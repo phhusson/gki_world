@@ -73,11 +73,27 @@ if ! grep -q mt6739-ktouch-i9 "$KERNEL/arch/arm64/boot/dts/mediatek/Makefile"; t
 		>> "$KERNEL/arch/arm64/boot/dts/mediatek/Makefile"
 fi
 
-$KBUILD -j"$JOBS" Image dtbs
+$KBUILD -j"$JOBS" Image dtbs modules_prepare
+# Reuse vmlinux.symvers so out-of-tree modules resolve all built-in symbols
+# without compiling hundreds of unused defconfig in-tree modules.
+cp -f "$KERNEL/vmlinux.symvers" "$KERNEL/Module.symvers"
+
+# Build reusable out-of-tree peripheral drivers from global/drivers/.
+OOT_DRIVERS="
+	global/drivers/power/supply/hl7005
+	global/drivers/iio/accel/mc34x3
+	global/drivers/iio/light/epl259x
+"
+for drv in $OOT_DRIVERS; do
+	$KBUILD -j"$JOBS" M="$ROOT/$drv" modules
+done
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-mkdir -p "$TMP/root/bin" "$TMP/root/etc/gkiw" "$TMP/root/lib"
+mkdir -p "$TMP/root/bin" "$TMP/root/etc/gkiw" "$TMP/root/lib/modules"
+for drv in $OOT_DRIVERS; do
+	cp "$ROOT/$drv"/*.ko "$TMP/root/lib/modules/"
+done
 # Generic gki_world init: USB gadget (FunctionFS adbd + ACM fallback shell),
 # watchdog daemon petted by host heartbeats.  See global/harness/linux/init.c.
 "$CC" -static -O2 -DGKIW_WDT_TIMEOUT=30 -DGKIW_WDT_ATTACH_GRACE=30 \
@@ -97,10 +113,11 @@ cp "$BUSYBOX" "$TMP/root/bin/busybox"
 cp "$MUSL" "$TMP/root/lib/ld-musl-aarch64.so.1"
 ln -sf ld-musl-aarch64.so.1 "$TMP/root/lib/libc.musl-aarch64.so.1"
 cp "$ROOT/device/ktouch/i9/harness/boot.sh" "$TMP/root/etc/gkiw/boot.sh"
+cp "$ROOT/device/ktouch/i9/harness/early.sh" "$TMP/root/etc/gkiw/early.sh"
 # Explicit watchdog petting: host loop runs `adb exec-out /bin/pet-wdt`.
 cp "$ROOT/global/harness/linux/pet-wdt.sh" "$TMP/root/bin/pet-wdt"
 chmod +x "$TMP/root/init" "$TMP/root/bin/busybox" "$TMP/root/bin/gkiw-adbd" \
-	"$TMP/root/bin/pet-wdt" "$TMP/root/etc/gkiw/boot.sh"
+	"$TMP/root/bin/pet-wdt" "$TMP/root/etc/gkiw/boot.sh" "$TMP/root/etc/gkiw/early.sh"
 # Mainline PowerVR firmware for the GE8100 (BVNC 22.49.21.16).  Not
 # committed to the repository; point POWERVR_FW at a directory containing
 # rogue_22.49.21.16_v1.fw (normally /usr/lib/firmware/powervr).

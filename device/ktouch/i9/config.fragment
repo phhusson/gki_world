@@ -54,14 +54,11 @@ CONFIG_ARM64_PA_BITS_48=y
 # CONFIG_ARM64_PA_BITS_52 is not set
 # CONFIG_ARM64_LPA2 is not set
 
-# MEMSIC MC34x3 accelerometer on i2c1.
-CONFIG_MC34X3=y
-
+# MC34x3 accelerometer and EPL259x ALS/PS are built out-of-tree from
+# global/drivers/iio/{accel/mc34x3,light/epl259x} and loaded by boot.sh.
 # MT6357 PMIC vibrator (VIBR LDO via the PMIC wrapper).
 CONFIG_INPUT_MT6357_VIBRATOR=y
 
-# Elan EPL259x ALS + proximity on i2c1 at 0x49.
-CONFIG_EPL259X=y
 # Hynitron CST3xx touchscreen on i2c0 at 0x1a.
 CONFIG_TOUCHSCREEN_HYNITRON_CSTXXX=y
 # MT6357 PMIC RTC (/dev/rtc0).
@@ -123,9 +120,10 @@ CONFIG_USB_CONFIGFS=y
 CONFIG_USB_CONFIGFS_ACM=y
 CONFIG_USB_CONFIGFS_F_FS=y
 CONFIG_PHY_MTK_MT6739_USB=y
-# Battery charger (HL7005 on i2c1) and MT6357 battery voltage/capacity.
+# MT6357 battery voltage/capacity (HL7005 charger is built out-of-tree from
+# global/drivers/power/supply/hl7005 and loaded by boot.sh).
 CONFIG_POWER_SUPPLY=y
-CONFIG_CHARGER_HL7005=y
+CONFIG_REGMAP_I2C=y
 CONFIG_BATTERY_MT6357=y
 
 # MT6739 front camera bring-up (GC2385 on I2C3).

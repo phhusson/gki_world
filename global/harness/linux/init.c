@@ -1202,6 +1202,21 @@ int main(void)
 		_exit(0);
 	}
 
+	/*
+	 * Run optional early hook before USB gadget setup so out-of-tree
+	 * modules (e.g. charger/VBUS regulators) can probe before UDC binds.
+	 */
+	if (!access("/etc/gkiw/early.sh", R_OK)) {
+		pid_t ep = fork();
+
+		if (ep == 0) {
+			execl("/bin/busybox", "sh", "/etc/gkiw/early.sh", NULL);
+			_exit(127);
+		}
+		if (ep > 0)
+			waitpid(ep, NULL, 0);
+	}
+
 	setup_gadget();
 	gkiw_mark(0x474b0003);
 

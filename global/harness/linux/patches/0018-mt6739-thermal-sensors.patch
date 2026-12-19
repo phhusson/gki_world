@@ -489,3 +489,34 @@ index 000000000..fadca078f
 +
 +MODULE_DESCRIPTION("MediaTek MT6739 SoC die & board NTC thermal driver");
 +MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/mediatek/mt6739-devinfo.c b/drivers/soc/mediatek/mt6739-devinfo.c
+--- a/drivers/soc/mediatek/mt6739-devinfo.c
++++ b/drivers/soc/mediatek/mt6739-devinfo.c
+@@ -53,6 +53,19 @@ struct mtk_devinfo {
+ 	bool misc_registered;
+ };
+ 
++static struct mtk_devinfo *mtk_devinfo_instance;
++
++int mt6739_devinfo_get(u32 index, u32 *val)
++{
++	if (!mtk_devinfo_instance || !mtk_devinfo_instance->data)
++		return -EPROBE_DEFER;
++	if (index >= mtk_devinfo_instance->size)
++		return -EINVAL;
++	*val = mtk_devinfo_instance->data[index];
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mt6739_devinfo_get);
++
+ static int mtk_devinfo_parse_blob(struct mtk_devinfo *di, const void *blob,
+ 				  int len)
+ {
+@@ -257,6 +270,7 @@ static int mtk_devinfo_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	platform_set_drvdata(pdev, di);
++	mtk_devinfo_instance = di;
+ 
+ 	proc_create_single_data("efuse", 0444, NULL, mtk_devinfo_show, di);
+ 
