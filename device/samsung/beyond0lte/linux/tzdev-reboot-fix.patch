@@ -1,0 +1,57 @@
+From 00d77bb1f7f42ddc51d9c4e7af7d5984b93a2162 Mon Sep 17 00:00:00 2001
+From: dev <dev@example.com>
+Date: Sat, 19 Dec 2026 22:46:31 +0100
+Subject: [PATCH] misc: tzdev: avoid kthread_stop deadlock in reboot notifier
+
+---
+ drivers/misc/tzdev/tz_ree_time.c |  5 ++++-
+ drivers/misc/tzdev/tzdev.c       | 18 ++++++------------
+ 2 files changed, 10 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/misc/tzdev/tz_ree_time.c b/drivers/misc/tzdev/tz_ree_time.c
+index 2f3628ece..6f5a1169e 100644
+--- a/drivers/misc/tzdev/tz_ree_time.c
++++ b/drivers/misc/tzdev/tz_ree_time.c
+@@ -93,6 +93,9 @@ int tz_ree_time_init(void)
+ 
+ void tz_ree_time_fini(void)
+ {
+-	kthread_stop(ree_time_kthread);
++	if (ree_time_kthread && !IS_ERR(ree_time_kthread)) {
++		kthread_stop(ree_time_kthread);
++		ree_time_kthread = NULL;
++	}
+ }
+ 
+diff --git a/drivers/misc/tzdev/tzdev.c b/drivers/misc/tzdev/tzdev.c
+index 4cf6db0c9..4744837ef 100644
+--- a/drivers/misc/tzdev/tzdev.c
++++ b/drivers/misc/tzdev/tzdev.c
+@@ -574,18 +574,12 @@ static int exit_tzdev(struct notifier_block *cb, unsigned long code, void *unuse
+ 
+ 	atomic_set(&tzdev_nwd_state, TZDEV_NWD_DOWN);
+ 
+-	tzdev_umem_unregister();
+-	tzdev_platform_unregister();
+-	tz_cdev_unregister(&tzdev_cdev);
+-	tzdev_cma_mem_release(tzdev_cdev.device);
+-	tz_ree_time_fini();
+-	tz_kthread_pool_fini();
+-	tz_hotplug_exit();
+-
+-	tz_uiwsock_fini();
+-	tz_iwsock_fini();
+-
+-	tzdev_print(0, "tzdev exit done.\n");
++	/*
++	 * Do not block on kthread_stop() inside the reboot notifier:
++	 * tz_ree_time_kthread sleeps indefinitely in tz_iwsock_accept/read
++	 * and would deadlock kernel_restart().
++	 */
++	tzdev_print(0, "tzdev reboot notify done (code=%lu).\n", code);
+ 
+ 	return NOTIFY_DONE;
+ }
+-- 
+2.53.0
+

@@ -1,0 +1,5287 @@
+From faca254c3c22d348498fdae6456f494d4cbb4393 Mon Sep 17 00:00:00 2001
+From: dev <dev@example.com>
+Date: Sat, 19 Dec 2026 22:48:21 +0100
+Subject: [PATCH] tee: teegris: move tzdev transport into drivers/tee/teegris
+
+---
+ drivers/misc/Kconfig                          |   1 -
+ drivers/misc/Makefile                         |   1 -
+ drivers/misc/tzdev/Kconfig                    | 254 -----
+ drivers/misc/tzdev/Makefile                   |  55 --
+ drivers/misc/tzdev/include/Makefile.include   |   1 -
+ drivers/misc/tzdev/ion_fd2phys.c              | 348 -------
+ drivers/misc/tzdev/ion_fd2phys_v1.c           | 251 -----
+ drivers/misc/tzdev/lib/Makefile               |   2 -
+ drivers/misc/tzdev/teec/Makefile              |   4 -
+ drivers/misc/tzdev/teec/context.c             | 266 ------
+ drivers/misc/tzdev/teec/misc.c                | 185 ----
+ drivers/misc/tzdev/teec/misc.h                |  46 -
+ drivers/misc/tzdev/teec/session.c             | 903 ------------------
+ drivers/misc/tzdev/teec/shared_memory.c       | 361 -------
+ drivers/misc/tzdev/teec/types.h               |  61 --
+ drivers/misc/tzdev/tz_boost.c                 |  58 --
+ drivers/misc/tzdev/tz_cma.c                   | 107 ---
+ drivers/misc/tzdev/tz_hotplug.c               | 149 ---
+ drivers/misc/tzdev/tz_kthread_pool_notifier.c | 324 -------
+ drivers/misc/tzdev/tz_msm_platform.c          | 648 -------------
+ drivers/misc/tzdev/tztui.h                    |  40 -
+ drivers/misc/tzdev/tztui_fts.c                | 543 -----------
+ drivers/scsi/scsi_srpmb-teegris.c             |   2 +-
+ drivers/tee/teegris/Kconfig                   |  62 +-
+ drivers/tee/teegris/Makefile                  |  30 +-
+ drivers/tee/teegris/core.c                    |   6 +
+ .../teegris}/include/tzdev/tee_client_api.h   |   0
+ .../teegris}/include/tzdev/tzdev.h            |   0
+ .../tzdev => tee/teegris}/lib/circ_buf.c      |   0
+ .../tzdev => tee/teegris}/lib/circ_buf.h      |   0
+ .../teegris}/lib/circ_buf_packet.c            |   0
+ .../teegris}/lib/circ_buf_packet.h            |   0
+ .../{misc/tzdev => tee/teegris}/startup.tzar  | Bin
+ .../tzdev => tee/teegris}/startup_old.tzar    | Bin
+ drivers/{misc/tzdev => tee/teegris}/sysdep.c  |   0
+ drivers/{misc/tzdev => tee/teegris}/sysdep.h  |   0
+ .../tzdev => tee/teegris}/teec/iw_messages.h  |   0
+ .../{misc/tzdev => tee/teegris}/tz_boost.h    |   0
+ drivers/{misc/tzdev => tee/teegris}/tz_cdev.c |   0
+ drivers/{misc/tzdev => tee/teegris}/tz_cdev.h |   0
+ drivers/{misc/tzdev => tee/teegris}/tz_cma.h  |   0
+ .../{misc/tzdev => tee/teegris}/tz_common.h   |   0
+ drivers/{misc/tzdev => tee/teegris}/tz_cred.c |   0
+ drivers/{misc/tzdev => tee/teegris}/tz_cred.h |   0
+ .../tzdev => tee/teegris}/tz_deploy_tzar.c    |   0
+ .../tzdev => tee/teegris}/tz_deploy_tzar.h    |   0
+ .../{misc/tzdev => tee/teegris}/tz_fsdev.h    |   0
+ .../{misc/tzdev => tee/teegris}/tz_hotplug.h  |   0
+ .../tzdev => tee/teegris}/tz_iw_boot_log.c    |   0
+ .../tzdev => tee/teegris}/tz_iw_boot_log.h    |   0
+ .../{misc/tzdev => tee/teegris}/tz_iwcbuf.h   |   0
+ drivers/{misc/tzdev => tee/teegris}/tz_iwio.c |   0
+ drivers/{misc/tzdev => tee/teegris}/tz_iwio.h |   0
+ .../{misc/tzdev => tee/teegris}/tz_iwlog.c    |   0
+ .../{misc/tzdev => tee/teegris}/tz_iwlog.h    |   0
+ .../tzdev => tee/teegris}/tz_iwlog_polling.h  |   0
+ .../tzdev => tee/teegris}/tz_iwservice.c      |   0
+ .../tzdev => tee/teegris}/tz_iwservice.h      |   0
+ .../{misc/tzdev => tee/teegris}/tz_iwsock.c   |   0
+ .../{misc/tzdev => tee/teegris}/tz_iwsock.h   |   0
+ .../tzdev => tee/teegris}/tz_kthread_pool.h   |   0
+ .../teegris}/tz_kthread_pool_smpboot.c        |   0
+ drivers/{misc/tzdev => tee/teegris}/tz_mem.c  |   0
+ drivers/{misc/tzdev => tee/teegris}/tz_mem.h  |   0
+ .../tzdev => tee/teegris}/tz_panic_dump.h     |   0
+ .../{misc/tzdev => tee/teegris}/tz_platform.c |   0
+ .../{misc/tzdev => tee/teegris}/tz_platform.h |   0
+ .../{misc/tzdev => tee/teegris}/tz_ree_time.c |   0
+ .../{misc/tzdev => tee/teegris}/tz_ree_time.h |   0
+ .../{misc/tzdev => tee/teegris}/tz_uiwsock.c  |   0
+ .../{misc/tzdev => tee/teegris}/tz_uiwsock.h  |   0
+ drivers/{misc/tzdev => tee/teegris}/tzdev.c   |   4 +-
+ drivers/{misc/tzdev => tee/teegris}/tzdev.h   |   0
+ .../{misc/tzdev => tee/teegris}/tzdev_smc.h   |   0
+ drivers/{misc/tzdev => tee/teegris}/tzirs.c   |   0
+ drivers/{misc/tzdev => tee/teegris}/tzirs.h   |   0
+ drivers/{misc/tzdev => tee/teegris}/tzlog.h   |   0
+ .../{misc/tzdev => tee/teegris}/tzprofiler.h  |   0
+ drivers/{misc/tzdev => tee/teegris}/umem.c    |   0
+ drivers/{misc/tzdev => tee/teegris}/umem.h    |   0
+ 80 files changed, 93 insertions(+), 4619 deletions(-)
+ delete mode 100644 drivers/misc/tzdev/Kconfig
+ delete mode 100644 drivers/misc/tzdev/Makefile
+ delete mode 100644 drivers/misc/tzdev/include/Makefile.include
+ delete mode 100644 drivers/misc/tzdev/ion_fd2phys.c
+ delete mode 100644 drivers/misc/tzdev/ion_fd2phys_v1.c
+ delete mode 100644 drivers/misc/tzdev/lib/Makefile
+ delete mode 100644 drivers/misc/tzdev/teec/Makefile
+ delete mode 100644 drivers/misc/tzdev/teec/context.c
+ delete mode 100644 drivers/misc/tzdev/teec/misc.c
+ delete mode 100644 drivers/misc/tzdev/teec/misc.h
+ delete mode 100644 drivers/misc/tzdev/teec/session.c
+ delete mode 100644 drivers/misc/tzdev/teec/shared_memory.c
+ delete mode 100644 drivers/misc/tzdev/teec/types.h
+ delete mode 100644 drivers/misc/tzdev/tz_boost.c
+ delete mode 100644 drivers/misc/tzdev/tz_cma.c
+ delete mode 100644 drivers/misc/tzdev/tz_hotplug.c
+ delete mode 100644 drivers/misc/tzdev/tz_kthread_pool_notifier.c
+ delete mode 100644 drivers/misc/tzdev/tz_msm_platform.c
+ delete mode 100644 drivers/misc/tzdev/tztui.h
+ delete mode 100644 drivers/misc/tzdev/tztui_fts.c
+ rename drivers/{misc/tzdev => tee/teegris}/include/tzdev/tee_client_api.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/include/tzdev/tzdev.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/lib/circ_buf.c (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/lib/circ_buf.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/lib/circ_buf_packet.c (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/lib/circ_buf_packet.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/startup.tzar (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/startup_old.tzar (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/sysdep.c (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/sysdep.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/teec/iw_messages.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_boost.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_cdev.c (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_cdev.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_cma.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_common.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_cred.c (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_cred.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_deploy_tzar.c (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_deploy_tzar.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_fsdev.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_hotplug.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_iw_boot_log.c (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_iw_boot_log.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_iwcbuf.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_iwio.c (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_iwio.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_iwlog.c (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_iwlog.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_iwlog_polling.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_iwservice.c (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_iwservice.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_iwsock.c (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_iwsock.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_kthread_pool.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_kthread_pool_smpboot.c (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_mem.c (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_mem.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_panic_dump.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_platform.c (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_platform.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_ree_time.c (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_ree_time.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_uiwsock.c (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tz_uiwsock.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tzdev.c (99%)
+ rename drivers/{misc/tzdev => tee/teegris}/tzdev.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tzdev_smc.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tzirs.c (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tzirs.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tzlog.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/tzprofiler.h (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/umem.c (100%)
+ rename drivers/{misc/tzdev => tee/teegris}/umem.h (100%)
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 5ced846ba..182d19be1 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -653,4 +653,3 @@ source "drivers/misc/amd-sbi/Kconfig"
+ source "drivers/misc/rp1/Kconfig"
+ endmenu
+ 
+-source "drivers/misc/tzdev/Kconfig"
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index 16bba1189..41a284e9a 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -77,4 +77,3 @@ obj-$(CONFIG_MCHP_LAN966X_PCI)	+= lan966x-pci.o
+ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+-obj-$(CONFIG_TZDEV) += tzdev/
+diff --git a/drivers/misc/tzdev/Kconfig b/drivers/misc/tzdev/Kconfig
+deleted file mode 100644
+index 1451b11b7..000000000
+--- a/drivers/misc/tzdev/Kconfig
++++ /dev/null
+@@ -1,254 +0,0 @@
+-config TZDEV
+-	tristate "Samsung TZ Based Secure OS Support"
+-	default n
+-	depends on ARM || ARM64
+-	help
+-	  Samsung TZ Based Secure OS interface driver.
+-
+-if TZDEV
+-config TZDEV_SK_PFNS_64BIT
+-	bool "Secure kernel works with 64-bit PFNs"
+-	default n
+-	help
+-	  Enables passing of PFNs into secure kernel as 64-bit values. Should
+-	  correspond to similar config in SK.
+-
+-config TZDEV_USE_ARM_CALLING_CONVENTION
+-	bool "Comply to ARM calling convention"
+-	default y
+-	help
+-	  Comply to ARM calling convention. New software architectures use
+-	  EL3 code comply to this convention compared to old architectures
+-	  when Secure kernel contains non-compatible commands handler.
+-
+-config TZDEV_CMA
+-	bool "Allocate TrustZone environment CMA region"
+-	depends on (CMA || DMA_CMA) && !ARCH_MSM
+-	default n
+-	help
+-	  Use CMA region to allocate TrustZone environment memory.
+-
+-config TZDEV_MEMRESSZ
+-	hex "TrustZone environment memory reservation size"
+-	depends on TZDEV_CMA
+-	default 0x01000000
+-	help
+-	  Provide reservation of memory for usage in secure world - allocation size.
+-
+-config TZDEV_MEMRESSZPROT
+-	hex "TrustZone environment memory reservation size - protected"
+-	depends on TZDEV_CMA
+-	help
+-	  Provide reservation of memory for usage in secure world - bootloader-protected size.
+-
+-config TZDEV_MEMRESADDR
+-	hex "TrustZone environment memory reservation address"
+-	depends on TZDEV_CMA
+-	help
+-	  Provide reservation of memory for usage in secure world - allocation address.
+-
+-config TZDEV_IWI_EVENT
+-	int "IWI_EVENT interrupt number"
+-	default 280 if ARCH_MSM
+-	default 125 if ARCH_EXYNOS3
+-	default 113 if ARCH_EXYNOS4
+-	default 501 if ARCH_EXYNOS5
+-	default 446 if ARCH_EXYNOS7
+-
+-config TZDEV_IWI_PANIC
+-	int "IWI_PANIC interrupt number"
+-	default 0 if ARCH_MSM
+-	default 126 if ARCH_EXYNOS3
+-	default 114 if ARCH_EXYNOS4
+-	default 502 if ARCH_EXYNOS5
+-	default 447 if ARCH_EXYNOS7
+-
+-config TZDEV_SWD_PANIC_IS_CRITICAL
+-	bool "Panic NWd if secure world panics"
+-	default n
+-	help
+-	  Enable support of NWd panic generation in tzdev when secure world panics.
+-
+-config TZDEV_NWD_PANIC_ON_CLOSE
+-	bool "Panic NWd if tzdev is closed"
+-	default n
+-	help
+-	  Panic system on crash/close of NWd components.
+-
+-config TZLOG
+-	bool "TZDEV LOGGER support"
+-	default n
+-	help
+-	  Enable support for Samsung Secure OS Logger.
+-
+-config TZLOG_POLLING
+-	bool "TZDEV LOGGER polling"
+-	depends on TZLOG
+-	default n
+-	help
+-	  Enable periodic logs polling by TZDEV.
+-
+-config TZLOG_POLLING_PERIOD
+-	int "TZDEV LOGGER polling period (in ms)"
+-	depends on TZLOG_POLLING
+-	default 100
+-	help
+-	  Define logs polling period in milliseconds. The resolution is 1/Hz ms
+-	  rounded down (e.g. for Hz = 100, value 117 would mean 110 ms period).
+-
+-config TZLOG_PG_CNT
+-	int "TZDEV LOGGER per-CPU buffer size (in pages)"
+-	depends on TZLOG
+-	default 1
+-	help
+-	  Select TZDEV logger buffer size in pages per CPU.
+-
+-config TZDEV_SK_MULTICORE
+-	bool "TZDEV SK multicore"
+-	default n
+-	help
+-	  Define if secure kernel can work in multicore mode.
+-
+-config ION_FD2PHYS
+-	tristate "ION FD to physical address converter"
+-	depends on ION && (ARCH_EXYNOS || ARCH_MSM || ARCH_WHALE || ARCH_MT6755 || ARCH_MT6735 || ARCH_RANCHU || MACH_MT6757)
+-	default y
+-	help
+-	  Provide a method for userspace to get physical address from ION buffer
+-	  descriptor.
+-
+-config TZIRS
+-	bool "Integrity reporting system"
+-	default n
+-	help
+-	  Enable Integrity reporintg system for Samsung Secure OS.
+-
+-config TZTUI
+-	bool "Trusted user interface"
+-	default n
+-	help
+-	  Enable Trusted user interface support for Samsung Secure OS.
+-
+-config TZDEV_HOTPLUG
+-	bool "Core hotplug"
+-	depends on HOTPLUG_CPU
+-	default n
+-	help
+-	  Enable CPU Cores requested by Samsung Secure OS.
+-
+-config TZDEV_BOOST
+-	bool "TZ booster"
+-	depends on ARCH_EXYNOS
+-	default n
+-	help
+-	  Switch high performance cluster to maximum frequency by NWd client
+-	  request.
+-
+-config TZ_BOOT_LOG
+-	bool "TZ boot stage log"
+-	default n
+-	help
+-	  Provide ability to print TZ boot stage logs.
+-
+-config TZ_BOOT_LOG_PG_CNT
+-	int "TZ boot stage log buffer size (in pages)"
+-	depends on TZ_BOOT_LOG
+-	default 1
+-	help
+-	  Select TZ boot stage logger buffer size in pages.
+-
+-config TZDEV_QC_CRYPTO_CLOCKS_MANAGEMENT
+-	bool "TZDEV crypto clock management"
+-	default n
+-	help
+-	  Enable QC HW crypto clock management.
+-
+-config TZDEV_QC_CRYPTO_CLOCKS_USR_MNG
+-	bool "User crypto clock management"
+-	depends on TZDEV_QC_CRYPTO_CLOCKS_MANAGEMENT
+-	default n
+-	help
+-	  Enable QC HW crypto clock management from User space. If disabled,
+-	  QC HW clock disable/enable is done in TZDEV.
+-
+-config TZDEV_DEBUG
+-	bool "Debug extensions"
+-	default n
+-	help
+-	  Debug extensions for samsung TZ Based Secure OS interface driver.
+-
+-config TZ_NWFS
+-	bool "Normal world file system interface driver"
+-	default n
+-	help
+-	  Normal world file system interface driver.
+-
+-config TZDEV_DEPLOY_TZAR
+-	bool "tzdev deploy startup.tzar"
+-	default n
+-	help
+-	  Deploy startup.tzar when tzdev init.
+-
+-choice
+-	prompt "Choose per-cpu kthread workers variant"
+-	default TZDEV_KTHREADS_NOTIFIER
+-	help
+-	  This option selects implementation to manage per-cpu kthreads.
+-
+-	config TZDEV_KTHREADS_NOTIFIER
+-		bool "Use old-style cpu notifiers"
+-	config TZDEV_KTHREADS_SMPBOOT
+-		depends on TZDEV_SK_MULTICORE
+-		bool "Use smpboot hotplug subsystem"
+-endchoice
+-
+-if TZDEV_DEBUG
+-
+-config TZ_TELEMETRY
+-	bool "Telemetry module"
+-	select TZ_TRANSPORT
+-	default n
+-	help
+-	  Enable Telemetry module. It is used for collecting runtime information
+-	  about Secure OS state.
+-
+-config TZPROFILER
+-	bool "TZDEV PROFILING support"
+-	default n
+-	help
+-	  Enable support for secure kernel and userspace profiling.
+-
+-config TZPROFILER_BUF_PG_CNT
+-	int "TZDEV PROFILER buffer size (in pages)"
+-	depends on TZPROFILER
+-	default 1
+-	help
+-	  Select TZDEV profiler buffer size in pages. Profiler uses pool
+-	  of buffers. This is size of each buffer. Minimum size is a 1 page.
+-	  Select the sufficient size for profiling of the target.
+-
+-config TZPROFILER_BUFS_CNT
+-	int "TZDEV PROFILER buffers quantity"
+-	depends on TZPROFILER
+-	default 20
+-	help
+-	  Select the sufficient pool size for profiling of the target.
+-	  Profiler uses two mechanisms for profiler data transferring.
+-	  1. Circular buffer.
+-	  2. Buffer replacing if according to the point 1 NWd had no time for
+-	     cleaning the previous buffer.
+-	  The profiler stops working if there are no free buffers in pool.
+-
+-config TZ_PANIC_DUMP
+-	bool "TZ panic dump module"
+-	depends on TZDEV
+-	default n
+-	help
+-	  Enable panic dump module. This module allocates the buffer that will
+-	  receive SWd memory contents when secure kernel panic
+-	  occurs (if proper option is set in secure kernel config) and
+-	  provides interface for userspace to access said memory contents.
+-
+-endif #TZDEV_DEBUG
+-
+-endif #TZDEV
+diff --git a/drivers/misc/tzdev/Makefile b/drivers/misc/tzdev/Makefile
+deleted file mode 100644
+index 7758d8d8d..000000000
+--- a/drivers/misc/tzdev/Makefile
++++ /dev/null
+@@ -1,55 +0,0 @@
+-subdir-ccflags-y += -I$(srctree)/drivers/misc/tzdev/include
+-ccflags-y += -I$(srctree)/drivers/misc/tzdev/include
+-ccflags-y += -I$(srctree)/drivers/misc/tzdev
+-ccflags-$(CONFIG_TZDEV_DEPLOY_TZAR) += -D"_STR(s)=\#s" -D"KBUILD_SRC=_STR($(KBUILD_SRC))"
+-
+-# Build everything as one module/core object so it works both built-in and as
+-# a loadable module (lib/ and teec/ used to be separate built-in.a archives).
+-tzdev_core-y := sysdep.o
+-tzdev_core-y += tz_cdev.o
+-tzdev_core-y += tz_cred.o
+-tzdev_core-y += tz_iwio.o
+-tzdev_core-y += tz_iwservice.o
+-tzdev_core-y += tz_iwsock.o
+-tzdev_core-y += tz_mem.o
+-tzdev_core-y += tz_platform.o
+-tzdev_core-y += tz_ree_time.o
+-tzdev_core-y += tz_uiwsock.o
+-tzdev_core-y += tzdev.o
+-tzdev_core-y += umem.o
+-
+-tzdev_core-y += lib/circ_buf.o
+-tzdev_core-y += lib/circ_buf_packet.o
+-
+-tzdev_core-y += teec/context.o
+-tzdev_core-y += teec/misc.o
+-tzdev_core-y += teec/session.o
+-tzdev_core-y += teec/shared_memory.o
+-
+-tzdev_core-$(CONFIG_TZDEV_KTHREADS_NOTIFIER)	+= tz_kthread_pool_notifier.o
+-tzdev_core-$(CONFIG_TZDEV_KTHREADS_SMPBOOT)	+= tz_kthread_pool_smpboot.o
+-
+-ifeq ($(CONFIG_SOC_EXYNOS9820), y)
+-tzdev_core-$(CONFIG_ION_FD2PHYS)		+= ion_fd2phys_v1.o
+-ccflags-y += -DTZDEV_BOOST_CLUSTER_2
+-else
+-tzdev_core-$(CONFIG_ION_FD2PHYS)		+= ion_fd2phys.o
+-ccflags-y += -DTZDEV_BOOST_CLUSTER_1
+-endif
+-tzdev_core-$(CONFIG_MSM_SCM)			+= tz_msm_platform.o
+-tzdev_core-$(CONFIG_TZDEV_BOOST)		+= tz_boost.o
+-tzdev_core-$(CONFIG_TZDEV_CMA)			+= tz_cma.o
+-tzdev_core-$(CONFIG_TZDEV_DEPLOY_TZAR)		+= tz_deploy_tzar.o
+-tzdev_core-$(CONFIG_TZDEV_HOTPLUG)		+= tz_hotplug.o
+-tzdev_core-$(CONFIG_TZIRS)			+= tzirs.o
+-tzdev_core-$(CONFIG_TZLOG)			+= tz_iwlog.o
+-tzdev_core-$(CONFIG_TZLOG_POLLING)		+= tz_iwlog_polling.o
+-tzdev_core-$(CONFIG_TZPROFILER)			+= tzprofiler.o
+-tzdev_core-$(CONFIG_TZTUI)			+= tztui_fts.o
+-tzdev_core-$(CONFIG_TZ_BOOT_LOG)		+= tz_iw_boot_log.o
+-tzdev_core-$(CONFIG_TZ_NWFS)			+= tz_fsdev.o
+-tzdev_core-$(CONFIG_TZ_PANIC_DUMP)		+= tz_panic_dump.o
+-tzdev_core-$(CONFIG_TZ_TELEMETRY)		+= tz_telemetry.o
+-tzdev_core-$(CONFIG_TZ_TRANSPORT)		+= tz_transport.o
+-
+-obj-$(CONFIG_TZDEV)				+= tzdev_core.o
+diff --git a/drivers/misc/tzdev/include/Makefile.include b/drivers/misc/tzdev/include/Makefile.include
+deleted file mode 100644
+index ded820d6d..000000000
+--- a/drivers/misc/tzdev/include/Makefile.include
++++ /dev/null
+@@ -1 +0,0 @@
+-ccflags-$(CONFIG_TZDEV) += -I$(srctree)/drivers/misc/tzdev/include
+diff --git a/drivers/misc/tzdev/ion_fd2phys.c b/drivers/misc/tzdev/ion_fd2phys.c
+deleted file mode 100644
+index bb52a33a9..000000000
+--- a/drivers/misc/tzdev/ion_fd2phys.c
++++ /dev/null
+@@ -1,348 +0,0 @@
+-/*
+- * Copyright (C) 2012-2018 Samsung Electronics, Inc.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#define pr_fmt(fmt) "IONFD2PHYS: " fmt
+-/* #define DEBUG */
+-
+-#include <linux/uaccess.h>
+-#include <linux/device.h>
+-#include <linux/fs.h>
+-#include <linux/init.h>
+-#include <linux/ion.h>
+-#include <linux/kernel.h>
+-#include <linux/mm.h>
+-#include <linux/module.h>
+-#include <linux/slab.h>
+-
+-#if defined(CONFIG_ARCH_MSM)
+-#include <linux/msm_ion.h>
+-#endif
+-
+-#include "tz_cdev.h"
+-#include "tzdev.h"
+-
+-#define TZDEV_MAX_PFNS_COUNT	(SIZE_MAX / sizeof(sk_pfn_t))
+-
+-struct ionfd2phys {
+-	int fd;
+-	size_t nr_pfns;
+-	sk_pfn_t *pfns;
+-};
+-
+-#ifdef CONFIG_COMPAT
+-struct ionfd2phys32 {
+-	int fd;
+-	unsigned int nr_pfns;
+-	u32 pfns;
+-};
+-#endif
+-
+-#if defined(CONFIG_ARCH_EXYNOS)
+-extern struct ion_device *ion_exynos;
+-#elif defined(CONFIG_ARCH_WHALE) || defined(CONFIG_ARCH_RANCHU)
+-extern struct ion_device *idev;
+-#elif defined(CONFIG_ARCH_MT6755) || defined(CONFIG_ARCH_MT6735) || defined(CONFIG_MACH_MT6757)
+-extern struct ion_device *g_ion_device;
+-#endif
+-
+-static struct ion_client *client;
+-
+-static long __ionfd2phys_ioctl(int fd, size_t nr_pfns, sk_pfn_t *pfns)
+-{
+-	int ret;
+-	struct ion_handle *handle;
+-	void *addr;
+-	int pfn;
+-	size_t size = 0;
+-
+-	handle = ion_import_dma_buf(client, fd);
+-	if (IS_ERR_OR_NULL(handle)) {
+-		pr_err("Failed to import an ION FD\n");
+-		ret = handle ? PTR_ERR(handle) : -EINVAL;
+-		goto out;
+-	}
+-
+-	ret = ion_phys(client, handle, (ion_phys_addr_t *)&addr, &size);
+-	if (ret) {
+-		pr_err("Failed ION FD: ion_phys()\n");
+-		addr = ion_map_kernel(client, handle);
+-		if (IS_ERR_OR_NULL(addr)) {
+-			pr_err("Failed to map an ION FD\n");
+-			ret = addr ? PTR_ERR(addr) : -EINVAL;
+-			goto handle_free;
+-		}
+-
+-		/* There is no kernel public API for getting imported buffer
+-		*  size. So just use what user has supplied */
+-		for (pfn = 0; pfn < nr_pfns; ++pfn) {
+-			pfns[pfn] = vmalloc_to_pfn(addr);
+-			addr += PAGE_SIZE;
+-		}
+-		ion_unmap_kernel(client, handle);
+-	} else {
+-		for (pfn = 0; pfn < nr_pfns; ++pfn) {
+-			pfns[pfn] = (sk_pfn_t)((unsigned long)addr >> PAGE_SHIFT);
+-			addr += PAGE_SIZE;
+-		}
+-	}
+-
+-	ret = 0;
+-
+-handle_free:
+-	ion_free(client, handle);
+-out:
+-	return ret;
+-}
+-
+-static long ionfd2phys_ioctl(struct file *file, unsigned int cmd,
+-		unsigned long arg)
+-{
+-	int ret;
+-	struct ionfd2phys data;
+-	sk_pfn_t *pfns;
+-
+-	if (copy_from_user(&data, (void __user *)arg, sizeof(data))) {
+-		pr_err("Failed ION FD: copy_from_user()\n");
+-		ret = -EFAULT;
+-		goto out;
+-	}
+-
+-	if (data.nr_pfns > TZDEV_MAX_PFNS_COUNT) {
+-		ret = -EINVAL;
+-		goto out;
+-	}
+-
+-	pfns = kzalloc(data.nr_pfns * sizeof(sk_pfn_t), GFP_KERNEL);
+-	if (!pfns) {
+-		pr_err("Failed ION FD: kzalloc(%zu)\n", data.nr_pfns);
+-		ret = -ENOMEM;
+-		goto out;
+-	}
+-
+-	ret = __ionfd2phys_ioctl(data.fd, data.nr_pfns, pfns);
+-	if (ret) {
+-		pr_err("Failed ION FD: __ionfd2phys_ioctl()\n");
+-		goto pfns_free;
+-	}
+-
+-	if (copy_to_user((void __user *)data.pfns, pfns,
+-				data.nr_pfns * sizeof(sk_pfn_t))) {
+-		pr_err("Failed ION FD: copy_to_user()\n");
+-		ret = -EFAULT;
+-		goto pfns_free;
+-	}
+-
+-pfns_free:
+-	kfree(pfns);
+-out:
+-	return ret;
+-}
+-
+-#ifdef CONFIG_COMPAT
+-static long compat_ionfd2phys_ioctl(struct file *file, unsigned int cmd,
+-		unsigned long arg)
+-{
+-	int ret;
+-	struct ionfd2phys32 data;
+-	sk_pfn_t *pfns;
+-
+-	if (copy_from_user(&data, (void __user *)arg, sizeof(data))) {
+-		pr_err("Failed ION FD: copy_from_user()\n");
+-		ret = -EFAULT;
+-		goto out;
+-	}
+-
+-	if (data.nr_pfns > TZDEV_MAX_PFNS_COUNT) {
+-		ret = -EINVAL;
+-		goto out;
+-	}
+-
+-	pfns = kzalloc(data.nr_pfns * sizeof(sk_pfn_t), GFP_KERNEL);
+-	if (!pfns) {
+-		pr_err("Failed ION FD: kzalloc(%d)\n", data.nr_pfns);
+-		ret = -ENOMEM;
+-		goto out;
+-	}
+-
+-	ret = __ionfd2phys_ioctl(data.fd, (size_t)data.nr_pfns, pfns);
+-	if (ret) {
+-		pr_err("Failed ION FD: __ionfd2phys_ioctl()\n");
+-		goto pfns_free;
+-	}
+-
+-	if (copy_to_user(compat_ptr(data.pfns), pfns,
+-				data.nr_pfns * sizeof(sk_pfn_t))) {
+-		pr_err("Failed ION FD: copy_to_user()\n");
+-		ret = -EFAULT;
+-		goto pfns_free;
+-	}
+-
+-pfns_free:
+-	kfree(pfns);
+-out:
+-	return ret;
+-}
+-#endif
+-
+-static const struct file_operations ionfd2phys_fops = {
+-	.unlocked_ioctl = ionfd2phys_ioctl,
+-#ifdef CONFIG_COMPAT
+-	.compat_ioctl = compat_ionfd2phys_ioctl,
+-#endif
+-};
+-
+-static struct tz_cdev ionfd2phys_cdev = {
+-	.name = "ionfd2phys",
+-	.fops = &ionfd2phys_fops,
+-	.owner = THIS_MODULE,
+-};
+-
+-static ssize_t system_heap_id_show(struct device *dev, struct device_attribute *attr,
+-			char *buf)
+-{
+-#if defined(CONFIG_ARCH_EXYNOS) || defined(CONFIG_ARCH_RANCHU)
+-	return sprintf(buf, "%d\n", ION_HEAP_TYPE_SYSTEM);
+-#elif defined(CONFIG_ARCH_WHALE)
+-	/* This is dirty hack for Whale platform. This platform uses
+-	 * DTS/device tree to get information about preallocated ION heaps and
+-	 * in DTS/device tree system heap has ID 1, but kernel headers defines
+-	 * system heap ID as ION_HEAP_TYPE_SYSTEM and system heap ID
+-	 * is zero */
+-#define ION_HEAP_TYPE_SYSTEM_WHALE (1)
+-	return sprintf(buf, "%d\n", ION_HEAP_TYPE_SYSTEM_WHALE);
+-#elif defined(CONFIG_ARCH_MT6755)
+-	/* This is dirty hack for MT6755 platform. This platform uses
+-	 * DTS/device tree to get information about preallocated ION heaps and
+-	 * in DTS/device tree system heap has ID 1, but kernel headers defines
+-	 * system heap ID as ION_HEAP_TYPE_SYSTEM and system heap ID
+-	 * is zero */
+-#define ION_HEAP_TYPE_SYSTEM_MT6755 (1)
+-	return sprintf(buf, "%d\n", ION_HEAP_TYPE_SYSTEM_MT6755);
+-#elif defined(CONFIG_ARCH_MT6735)
+-	/* This is dirty hack for MT6735 platform. This platform does
+-	 * not have ion_system_heap. Instead, ion_mm_heap should be used,
+-	 * which is listed in a separate platform-specific enum, and has type
+-	 * value 10 */
+-#define ION_HEAP_TYPE_MM_MT6735 (10)
+-	return sprintf(buf, "%d\n", ION_HEAP_TYPE_MM_MT6735);
+-#elif defined(CONFIG_MACH_MT6757)
+-	/* This is dirty hack for MT6757 platform. This platform does
+-	 * not have ion_system_heap. Instead, ion_mm_heap should be used,
+-	 * which is listed in a separate platform-specific enum, and has type
+-	 * value 10 */
+-#define ION_HEAP_TYPE_MM_MT6757 (10)
+-	return sprintf(buf, "%d\n", ION_HEAP_TYPE_MM_MT6757);
+-
+-#elif defined(CONFIG_ARCH_MSM)
+-	return sprintf(buf, "%d\n", ION_SYSTEM_HEAP_ID);
+-#endif
+-	return -ENOSYS;
+-}
+-
+-static DEVICE_ATTR(system_heap_id, S_IRUGO, system_heap_id_show, NULL);
+-
+-static ssize_t ionfd2phys_id_show(struct device *dev, struct device_attribute *attr,
+-			char *buf)
+-{
+-	return sprintf(buf, "%d\n", 0);
+-}
+-
+-static DEVICE_ATTR(ionfd2phys_id, S_IRUGO, ionfd2phys_id_show, NULL);
+-
+-static int __init ionfd2phys_init(void)
+-{
+-	int ret;
+-
+-#if defined(CONFIG_ARCH_EXYNOS)
+-	struct ion_device *ion_dev = ion_exynos;
+-#elif defined(CONFIG_ARCH_WHALE) || defined(CONFIG_ARCH_RANCHU)
+-	struct ion_device *ion_dev = idev;
+-#elif defined(CONFIG_ARCH_MT6755) || defined(CONFIG_ARCH_MT6735) || defined(CONFIG_MACH_MT6757)
+-	struct ion_device *ion_dev = g_ion_device;
+-#endif
+-	pr_devel("module init\n");
+-
+-#if defined(CONFIG_ARCH_EXYNOS) || defined(CONFIG_ARCH_WHALE) || defined(CONFIG_ARCH_MT6755) \
+- || defined(CONFIG_ARCH_MT6735) || defined(CONFIG_ARCH_RANCHU) || defined(CONFIG_MACH_MT6757)
+-	if (!ion_dev) {
+-		pr_err("Failed to get ion device\n");
+-		return 0;
+-	}
+-
+-	client = ion_client_create(ion_dev, "IONFD2PHYS");
+-#elif defined(CONFIG_ARCH_MSM)
+-/* The msm_ion_client_create() function has two parameters for old version of
+- * linux kernel. This parameter is not used by function. In more fresh version
+- * of linux kernel the function contains only one parameter. New version of
+- * linux kernel is used for MSM8939/MSM8996, so parameter is 1
+- */
+-#if defined(CONFIG_ARCH_MSM8939) || defined(CONFIG_ARCH_MSM8996)
+-	client = msm_ion_client_create("IONFD2PHYS");
+-#else
+-	client = msm_ion_client_create(-1, "IONFD2PHYS");
+-#endif
+-#endif
+-	if (IS_ERR_OR_NULL(client)) {
+-		pr_err("Failed to create an ION client\n");
+-		ret = client ? PTR_ERR(client) : -ENOSYS;
+-		goto out;
+-	}
+-
+-	ret = tz_cdev_register(&ionfd2phys_cdev);
+-	if (ret)
+-		goto ion_destroy;
+-
+-	ret = device_create_file(ionfd2phys_cdev.device, &dev_attr_system_heap_id);
+-	if (ret) {
+-		pr_err("system_heap_id sysfs file creation failed\n");
+-		goto out_unregister;
+-	}
+-
+-	ret = device_create_file(ionfd2phys_cdev.device, &dev_attr_ionfd2phys_id);
+-	if (ret) {
+-		pr_err("ionfd2phys_id sysfs file creation failed\n");
+-		goto out_remove_file;
+-	}
+-	return 0;
+-
+-out_remove_file:
+-	device_remove_file(ionfd2phys_cdev.device, &dev_attr_system_heap_id);
+-out_unregister:
+-	tz_cdev_unregister(&ionfd2phys_cdev);
+-ion_destroy:
+-	ion_client_destroy(client);
+-out:
+-	return ret;
+-}
+-
+-static void __exit ionfd2phys_exit(void)
+-{
+-	pr_devel("module exit\n");
+-	tz_cdev_unregister(&ionfd2phys_cdev);
+-	ion_client_destroy(client);
+-}
+-
+-#if defined(CONFIG_ARCH_WHALE) || defined(CONFIG_ARCH_RANCHU)
+-/* On Whale and Ranchu platforms ION driver starts as module,
+- * so ionfd2phys_init() is executed when there is
+- * no idev in the system. To avoid this situation
+- * ionfd2phys_init() is moved to late_initcall
+- * section */
+-late_initcall(ionfd2phys_init);
+-#else
+-module_init(ionfd2phys_init);
+-#endif
+-module_exit(ionfd2phys_exit);
+-
+-MODULE_LICENSE("GPL");
+-MODULE_AUTHOR("Sergey Fedorov <s.fedorov@samsung.com>");
+diff --git a/drivers/misc/tzdev/ion_fd2phys_v1.c b/drivers/misc/tzdev/ion_fd2phys_v1.c
+deleted file mode 100644
+index adba84a5f..000000000
+--- a/drivers/misc/tzdev/ion_fd2phys_v1.c
++++ /dev/null
+@@ -1,251 +0,0 @@
+-/*
+- * Copyright (C) 2018 Samsung Electronics, Inc.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#define pr_fmt(fmt) "IONFD2PHYS: " fmt
+-/* #define DEBUG */
+-
+-#include <linux/uaccess.h>
+-#include <linux/device.h>
+-#include <linux/dma-buf.h>
+-#include <linux/ioctl.h>
+-#include <linux/fs.h>
+-#include <linux/init.h>
+-#include <linux/kernel.h>
+-#include <linux/mm.h>
+-#include <linux/module.h>
+-#include <linux/slab.h>
+-
+-#include "tz_cdev.h"
+-#include "tzdev.h"
+-
+-#define TZDEV_MAX_PFNS_COUNT	(SIZE_MAX / sizeof(sk_pfn_t))
+-
+-struct ionfd2phys {
+-	int fd;
+-	size_t nr_pfns;
+-	sk_pfn_t *pfns;
+-};
+-
+-#ifdef CONFIG_COMPAT
+-struct ionfd2phys32 {
+-	int fd;
+-	unsigned int nr_pfns;
+-	u32 pfns;
+-};
+-#endif
+-
+-static long __ionfd2phys_ioctl(int fd, size_t nr_pfns, sk_pfn_t *pfns)
+-{
+-	int ret = 0;
+-	struct dma_buf *d_buf;
+-	void *addr, *vaddr;
+-	size_t pfn;
+-
+-	d_buf = dma_buf_get(fd);
+-	if (IS_ERR_OR_NULL(d_buf)) {
+-		ret = PTR_ERR(d_buf);
+-		pr_err("Failed to get dma buf %d\n", ret);
+-		return ret;
+-	}
+-
+-	vaddr = dma_buf_vmap(d_buf);
+-	if (IS_ERR_OR_NULL(vaddr)) {
+-		ret = PTR_ERR(vaddr);
+-		pr_err("Failed to vmap dma buf %d\n", ret);
+-		goto put_dma_buf;
+-	}
+-
+-	addr = vaddr;
+-	/* There is no kernel public API for getting imported buffer
+-	*  size. So just use what user has supplied */
+-	for (pfn = 0; pfn < nr_pfns; ++pfn) {
+-		pfns[pfn] = vmalloc_to_pfn(addr);
+-		addr += PAGE_SIZE;
+-	}
+-	dma_buf_vunmap(d_buf, vaddr);
+-
+-put_dma_buf:
+-	dma_buf_put(d_buf);
+-
+-	return ret;
+-}
+-
+-static long ionfd2phys_ioctl(struct file *file, unsigned int cmd,
+-		unsigned long arg)
+-{
+-	int ret;
+-	struct ionfd2phys data;
+-	sk_pfn_t *pfns;
+-
+-	if (copy_from_user(&data, (void __user *)arg, sizeof(data))) {
+-		pr_err("Failed ION FD: copy_from_user()\n");
+-		ret = -EFAULT;
+-		goto out;
+-	}
+-
+-	if (data.nr_pfns > TZDEV_MAX_PFNS_COUNT) {
+-		ret = -EINVAL;
+-		goto out;
+-	}
+-
+-	pfns = kzalloc(data.nr_pfns * sizeof(sk_pfn_t), GFP_KERNEL);
+-	if (!pfns) {
+-		pr_err("Failed ION FD: kzalloc(%zu)\n", data.nr_pfns);
+-		ret = -ENOMEM;
+-		goto out;
+-	}
+-
+-	ret = __ionfd2phys_ioctl(data.fd, data.nr_pfns, pfns);
+-	if (ret) {
+-		pr_err("Failed ION FD: __ionfd2phys_ioctl()\n");
+-		goto pfns_free;
+-	}
+-
+-	if (copy_to_user((void __user *)data.pfns, pfns,
+-				data.nr_pfns * sizeof(sk_pfn_t))) {
+-		pr_err("Failed ION FD: copy_to_user()\n");
+-		ret = -EFAULT;
+-		goto pfns_free;
+-	}
+-
+-pfns_free:
+-	kfree(pfns);
+-out:
+-	return ret;
+-}
+-
+-#ifdef CONFIG_COMPAT
+-static long compat_ionfd2phys_ioctl(struct file *file, unsigned int cmd,
+-		unsigned long arg)
+-{
+-	int ret;
+-	struct ionfd2phys32 data;
+-	sk_pfn_t *pfns;
+-
+-	if (copy_from_user(&data, (void __user *)arg, sizeof(data))) {
+-		pr_err("Failed ION FD: copy_from_user()\n");
+-		ret = -EFAULT;
+-		goto out;
+-	}
+-
+-	if (data.nr_pfns > TZDEV_MAX_PFNS_COUNT) {
+-		ret = -EINVAL;
+-		goto out;
+-	}
+-
+-	pfns = kzalloc(data.nr_pfns * sizeof(sk_pfn_t), GFP_KERNEL);
+-	if (!pfns) {
+-		pr_err("Failed ION FD: kzalloc(%d)\n", data.nr_pfns);
+-		ret = -ENOMEM;
+-		goto out;
+-	}
+-
+-	ret = __ionfd2phys_ioctl(data.fd, (size_t)data.nr_pfns, pfns);
+-	if (ret) {
+-		pr_err("Failed ION FD: __ionfd2phys_ioctl()\n");
+-		goto pfns_free;
+-	}
+-
+-	if (copy_to_user(compat_ptr(data.pfns), pfns,
+-				data.nr_pfns * sizeof(sk_pfn_t))) {
+-		pr_err("Failed ION FD: copy_to_user()\n");
+-		ret = -EFAULT;
+-		goto pfns_free;
+-	}
+-
+-pfns_free:
+-	kfree(pfns);
+-out:
+-	return ret;
+-}
+-#endif
+-
+-static struct file_operations ionfd2phys_fops = {
+-	.unlocked_ioctl = ionfd2phys_ioctl,
+-#ifdef CONFIG_COMPAT
+-	.compat_ioctl = compat_ionfd2phys_ioctl,
+-#endif
+-};
+-
+-static struct tz_cdev ionfd2phys_cdev = {
+-	.name = "ionfd2phys",
+-	.fops = &ionfd2phys_fops,
+-	.owner = THIS_MODULE,
+-};
+-
+-static ssize_t system_heap_id_show(struct device *dev, struct device_attribute *attr,
+-			char *buf)
+-{
+-#if defined(CONFIG_SOC_EXYNOS9820)
+-	/* This is dirty hack for ex9820 platform. This platform uses
+-	 * DTS/device tree to get information about preallocated ION heaps and
+-	 * in DTS/device tree system heap has ID 1, but kernel headers defines
+-	 * system heap ID as ION_HEAP_TYPE_SYSTEM and system heap ID
+-	 * is zero */
+-#define ION_HEAP_TYPE_SYSTEM_EX9820 (1)
+-	return sprintf(buf, "%d\n", ION_HEAP_TYPE_SYSTEM_EX9820);
+-#endif
+-	return -ENOSYS;
+-}
+-
+-static DEVICE_ATTR(system_heap_id, S_IRUGO, system_heap_id_show, NULL);
+-
+-static ssize_t ionfd2phys_id_show(struct device *dev, struct device_attribute *attr,
+-			char *buf)
+-{
+-	return sprintf(buf, "%d\n", 1);
+-}
+-
+-static DEVICE_ATTR(ionfd2phys_id, S_IRUGO, ionfd2phys_id_show, NULL);
+-
+-static int __init ionfd2phys_init(void)
+-{
+-	int ret;
+-
+-	ret = tz_cdev_register(&ionfd2phys_cdev);
+-	if (ret) {
+-		pr_err("Unable to register ionfd2phys char device %d\n", ret);
+-		return ret;
+-	}
+-
+-	ret = device_create_file(ionfd2phys_cdev.device, &dev_attr_system_heap_id);
+-	if (ret) {
+-		pr_err("system_heap_id sysfs file creation failed\n");
+-		goto out_unregister;
+-	}
+-
+-	ret = device_create_file(ionfd2phys_cdev.device, &dev_attr_ionfd2phys_id);
+-	if (ret) {
+-		pr_err("ionfd2phys_id sysfs file creation failed\n");
+-		goto out_remove_file;
+-	}
+-	return 0;
+-
+-out_remove_file:
+-	device_remove_file(ionfd2phys_cdev.device, &dev_attr_system_heap_id);
+-out_unregister:
+-	tz_cdev_unregister(&ionfd2phys_cdev);
+-
+-	return ret;
+-}
+-
+-static void __exit ionfd2phys_exit(void)
+-{
+-	tz_cdev_unregister(&ionfd2phys_cdev);
+-}
+-
+-module_init(ionfd2phys_init);
+-module_exit(ionfd2phys_exit);
+-
+-MODULE_LICENSE("GPL");
+-MODULE_AUTHOR("Artem Kuzin <a.kuzin@samsung.com>");
+diff --git a/drivers/misc/tzdev/lib/Makefile b/drivers/misc/tzdev/lib/Makefile
+deleted file mode 100644
+index 3281200fc..000000000
+--- a/drivers/misc/tzdev/lib/Makefile
++++ /dev/null
+@@ -1,2 +0,0 @@
+-obj-y	+= circ_buf.o
+-obj-y	+= circ_buf_packet.o
+diff --git a/drivers/misc/tzdev/teec/Makefile b/drivers/misc/tzdev/teec/Makefile
+deleted file mode 100644
+index 90bc530e2..000000000
+--- a/drivers/misc/tzdev/teec/Makefile
++++ /dev/null
+@@ -1,4 +0,0 @@
+-obj-y	+= context.o
+-obj-y	+= misc.o
+-obj-y	+= session.o
+-obj-y	+= shared_memory.o
+diff --git a/drivers/misc/tzdev/teec/context.c b/drivers/misc/tzdev/teec/context.c
+deleted file mode 100644
+index 7ff119154..000000000
+--- a/drivers/misc/tzdev/teec/context.c
++++ /dev/null
+@@ -1,266 +0,0 @@
+-/*
+- * Copyright (C) 2012-2018, Samsung Electronics Co., Ltd.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#include <linux/err.h>
+-#include <linux/mutex.h>
+-#include <linux/slab.h>
+-#include <linux/string.h>
+-
+-#include <tzdev/tee_client_api.h>
+-
+-#include "iw_messages.h"
+-#include "misc.h"
+-#include "types.h"
+-#include "tz_iwsock.h"
+-#include "tzlog.h"
+-
+-#define CONTEXT_NAME_SAMSUNG	"TEE Samsung"
+-
+-static uint32_t tzdev_teec_context_init(TEEC_Context *context)
+-{
+-	struct tzdev_teec_context *ctx;
+-	uint32_t result;
+-
+-	tzdev_teec_debug("Enter, context = %pK\n", context);
+-
+-	ctx = kmalloc(sizeof(struct tzdev_teec_context), GFP_KERNEL);
+-	if (!ctx) {
+-		tzdev_teec_error("Failed to allocate context struct\n");
+-		result = TEEC_ERROR_OUT_OF_MEMORY;
+-		goto out;
+-	}
+-
+-	mutex_init(&ctx->mutex);
+-	ctx->socket = NULL;
+-	ctx->serial = 0;
+-	ctx->id = 0;
+-
+-	context->imp = ctx;
+-
+-	result = TEEC_SUCCESS;
+-
+-out:
+-	tzdev_teec_debug("Exit, context = %pK result = %x\n", context, result);
+-
+-	return result;
+-}
+-
+-static void tzdev_teec_context_fini(TEEC_Context *context)
+-{
+-	struct tzdev_teec_context *ctx = context->imp;
+-
+-	tzdev_teec_debug("Enter, context = %pK\n", context);
+-
+-	context->imp = NULL;
+-
+-	mutex_destroy(&ctx->mutex);
+-
+-	kfree(ctx);
+-
+-	tzdev_teec_debug("Exit, context = %pK\n", context);
+-}
+-
+-static uint32_t tzdev_teec_initialize_context(TEEC_Context *context, uint32_t *origin)
+-{
+-	struct tzdev_teec_context *ctx = context->imp;
+-	struct cmd_initialize_context cmd;
+-	struct cmd_reply_initialize_context ack;
+-	uint32_t result;
+-	int ret;
+-
+-	tzdev_teec_debug("Enter, context = %pK\n", context);
+-
+-	*origin = TEEC_ORIGIN_API;
+-
+-	cmd.base.cmd = CMD_INITIALIZE_CONTEXT;
+-	cmd.base.serial = ctx->serial;
+-
+-	ret = tzdev_teec_send_then_recv(ctx->socket,
+-			&cmd, sizeof(cmd), 0x0,
+-			&ack, sizeof(ack), 0x0,
+-			&result, origin);
+-	if (ret < 0) {
+-		tzdev_teec_error("Failed to xmit initialize context, ret = %d\n", ret);
+-		goto out;
+-	}
+-
+-	ret = tzdev_teec_check_reply(&ack.base, CMD_REPLY_INITIALIZE_CONTEXT,
+-			ctx->serial, &result, origin);
+-	if (ret) {
+-		tzdev_teec_error("Failed to check initialize context reply, ret = %d\n", ret);
+-		goto out;
+-	}
+-
+-	result = ack.base.result;
+-	*origin = ack.base.origin;
+-
+-	ctx->id = ack.ctx_id;
+-
+-out:
+-	ctx->serial++;
+-
+-	tzdev_teec_fixup_origin(result, origin);
+-
+-	tzdev_teec_debug("Exit, context = %pK\n", context);
+-
+-	return result;
+-}
+-
+-static uint32_t tzdev_teec_finalize_context(TEEC_Context *context, uint32_t *origin)
+-{
+-	struct tzdev_teec_context *ctx = context->imp;
+-	struct cmd_finalize_context cmd;
+-	struct cmd_reply_finalize_context ack;
+-	uint32_t result;
+-	int ret;
+-
+-	tzdev_teec_debug("Enter, context = %pK\n", context);
+-
+-	*origin = TEEC_ORIGIN_API;
+-
+-	cmd.base.cmd = CMD_FINALIZE_CONTEXT;
+-	cmd.base.serial = ctx->serial;
+-
+-	ret = tzdev_teec_send_then_recv(ctx->socket,
+-			&cmd, sizeof(cmd), 0x0,
+-			&ack, sizeof(ack), 0x0,
+-			&result, origin);
+-	if (ret < 0) {
+-		tzdev_teec_error("Failed to xmit finalize context, ret = %d\n", ret);
+-		goto out;
+-	}
+-
+-	ret = tzdev_teec_check_reply(&ack.base, CMD_REPLY_FINALIZE_CONTEXT,
+-			ctx->serial, &result, origin);
+-	if (ret) {
+-		tzdev_teec_error("Failed to check finalize context reply, ret = %d\n", ret);
+-		goto out;
+-	}
+-
+-	result = ack.base.result;
+-	*origin = ack.base.origin;
+-
+-out:
+-	ctx->serial++;
+-
+-	tzdev_teec_fixup_origin(result, origin);
+-
+-	tzdev_teec_debug("Exit, context = %pK\n", context);
+-
+-	return result;
+-}
+-
+-static uint32_t tzdev_teec_context_check_args(const char *name, TEEC_Context *context)
+-{
+-	if (!context) {
+-		tzdev_teec_error("Null context passed\n");
+-		return TEEC_ERROR_BAD_PARAMETERS;
+-	}
+-
+-	if (name && strncmp(name, CONTEXT_NAME_SAMSUNG, sizeof(CONTEXT_NAME_SAMSUNG))) {
+-		tzdev_teec_error("Unsupported TEE name = \"%s\"\n", name);
+-		return TEEC_ERROR_BAD_PARAMETERS;
+-	}
+-
+-	return TEEC_SUCCESS;
+-}
+-
+-TEEC_Result TEEC_InitializeContext(const char *name, TEEC_Context *context)
+-{
+-	struct tzdev_teec_context *ctx;
+-	struct sock_desc *sd;
+-	uint32_t result;
+-	uint32_t origin;
+-	int ret;
+-
+-	tzdev_teec_debug("Enter, context = %pK\n", context);
+-
+-	origin = TEEC_ORIGIN_API;
+-
+-	result = tzdev_teec_context_check_args(name, context);
+-	if (result != TEEC_SUCCESS)
+-		goto out;
+-
+-	result = tzdev_teec_context_init(context);
+-	if (result != TEEC_SUCCESS)
+-		goto out;
+-
+-	ctx = context->imp;
+-
+-	sd = tz_iwsock_socket(1);
+-	if (IS_ERR(sd))
+-		goto out_fini_context;
+-
+-	ret = tzdev_teec_connect(sd, ROOT_TASK_SOCK, &result, &origin);
+-	if (ret < 0) {
+-		tzdev_teec_error("Failed to connect to root task, context = %pK ret = %d\n",
+-				context, ret);
+-		goto out_disconnect;
+-	}
+-
+-	ctx->socket = sd;
+-
+-	result = tzdev_teec_initialize_context(context, &origin);
+-	if (result != TEEC_SUCCESS) {
+-		tzdev_teec_error("Failed to initialize context, context = %pK\n", context);
+-		goto out_disconnect;
+-	}
+-
+-	tzdev_teec_debug("Success, context = %pK socket = %u id = %u\n",
+-			context, ctx->socket->id, ctx->id);
+-	goto out;
+-
+-out_disconnect:
+-	tzdev_teec_disconnect(sd);
+-out_fini_context:
+-	tzdev_teec_context_fini(context);
+-out:
+-	tzdev_teec_debug("Exit, context = %pK result = %x origin = %u\n", context, result, origin);
+-
+-	return result;
+-}
+-
+-void TEEC_FinalizeContext(TEEC_Context *context)
+-{
+-	struct tzdev_teec_context *ctx;
+-	uint32_t result;
+-	uint32_t origin;
+-
+-	tzdev_teec_debug("Enter, context = %pK\n", context);
+-
+-	origin = TEEC_ORIGIN_API;
+-
+-	if (!context || !context->imp) {
+-		tzdev_teec_error("Null context passed\n");
+-		result = TEEC_ERROR_BAD_PARAMETERS;
+-		goto out;
+-	}
+-
+-	ctx = context->imp;
+-
+-	result = tzdev_teec_finalize_context(context, &origin);
+-	if (result != TEEC_SUCCESS) {
+-		tzdev_teec_error("Failed to finalize context, context = %pK socket = %u id = %u\n",
+-				context, ctx->socket->id, ctx->id);
+-		goto out_fini;
+-	}
+-
+-	tzdev_teec_debug("Success, context = %pK socket = %u id = %u\n",
+-			context, ctx->socket->id, ctx->id);
+-
+-out_fini:
+-	tzdev_teec_disconnect(ctx->socket);
+-	tzdev_teec_context_fini(context);
+-out:
+-	tzdev_teec_debug("Exit, context = %pK result = %x origin = %u\n", context, result, origin);
+-}
+diff --git a/drivers/misc/tzdev/teec/misc.c b/drivers/misc/tzdev/teec/misc.c
+deleted file mode 100644
+index ac7844ae6..000000000
+--- a/drivers/misc/tzdev/teec/misc.c
++++ /dev/null
+@@ -1,185 +0,0 @@
+-/*
+- * Copyright (C) 2012-2017, Samsung Electronics Co., Ltd.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#include <linux/anon_inodes.h>
+-#include <linux/atomic.h>
+-#include <linux/completion.h>
+-#include <linux/delay.h>
+-#include <linux/file.h>
+-#include <linux/ioctl.h>
+-#include <linux/kernel.h>
+-#include <linux/mm.h>
+-#include <linux/module.h>
+-#include <linux/mutex.h>
+-#include <linux/slab.h>
+-#include <linux/spinlock.h>
+-#include <linux/types.h>
+-
+-#include <tzdev/tee_client_api.h>
+-
+-#include "misc.h"
+-#include "sysdep.h"
+-#include "tz_iwsock.h"
+-#include "tz_kthread_pool.h"
+-#include "tzlog.h"
+-
+-#define MAX_CONNECTION_ATTEMPTS 20
+-#define CONNECTION_ATTEMPT_TIMEOUT 100
+-
+-int tzdev_teec_connect(struct sock_desc *socket, char *name,
+-				uint32_t *result, uint32_t *origin)
+-{
+-	int ret;
+-	unsigned int attempt;
+-
+-	*origin = TEEC_ORIGIN_COMMS;
+-	*result = TEEC_SUCCESS;
+-
+-	for (attempt = 0; attempt < MAX_CONNECTION_ATTEMPTS; attempt++) {
+-		ret = tz_iwsock_connect(socket, name, 0);
+-		if (ret == 0)
+-			return ret;
+-
+-		tzdev_teec_info("Failed to connect to %s socket, error = %d, retrying...\n",
+-				name, ret);
+-
+-		msleep(CONNECTION_ATTEMPT_TIMEOUT);
+-	}
+-
+-	tzdev_teec_error("Failed to connect to %s socket after %d retries\n",
+-			name, MAX_CONNECTION_ATTEMPTS);
+-
+-	*result = tzdev_teec_error_to_tee_error(ret);
+-
+-	return ret;
+-}
+-
+-void tzdev_teec_disconnect(struct sock_desc *socket)
+-{
+-	tz_iwsock_release(socket);
+-}
+-
+-int tzdev_teec_send(struct sock_desc *socket, void *data, uint32_t size, int flags,
+-		uint32_t *result, uint32_t *origin)
+-{
+-	int ret;
+-
+-	*origin = TEEC_ORIGIN_COMMS;
+-	*result = TEEC_SUCCESS;
+-
+-	ret = tz_iwsock_write(socket, data, size, flags);
+-	if (ret >= 0 && ret != size)
+-		ret = -EMSGSIZE;
+-	if (ret < 0)
+-		*result = tzdev_teec_error_to_tee_error(ret);
+-
+-	return ret;
+-}
+-
+-int tzdev_teec_recv(struct sock_desc *socket, void *data, uint32_t size, int flags,
+-		uint32_t *result, uint32_t *origin)
+-{
+-	int ret;
+-
+-	*origin = TEEC_ORIGIN_COMMS;
+-	*result = TEEC_SUCCESS;
+-
+-	ret = tz_iwsock_read(socket, data, size, flags);
+-	if (ret > 0 && ret != size)
+-		ret = -EMSGSIZE;
+-	if (!ret)
+-		ret = -ECONNRESET;
+-	if (ret < 0)
+-		*result = tzdev_teec_error_to_tee_error(ret);
+-
+-	return ret;
+-}
+-
+-int tzdev_teec_send_then_recv(struct sock_desc *socket,
+-		void *send_data, uint32_t send_size, int send_flags,
+-		void *recv_data, uint32_t recv_size, int recv_flags,
+-		uint32_t *result, uint32_t *origin)
+-{
+-	int ret;
+-
+-	ret = tzdev_teec_send(socket, send_data, send_size, send_flags,
+-			result, origin);
+-	if (ret < 0)
+-		return ret;
+-
+-	ret = tzdev_teec_recv(socket, recv_data, recv_size, recv_flags,
+-			result, origin);
+-	if (ret < 0)
+-		return ret;
+-
+-	return 0;
+-}
+-
+-int tzdev_teec_check_reply(struct cmd_reply *reply, uint32_t cmd, uint32_t serial,
+-		uint32_t *result, uint32_t *origin)
+-{
+-	int ret;
+-
+-	*origin = TEEC_ORIGIN_COMMS;
+-	*result = TEEC_SUCCESS;
+-
+-	if (reply->base.cmd != cmd) {
+-		tzdev_teec_error("Received wrong reply = %u, expected = %u\n",
+-				reply->base.cmd, cmd);
+-		ret = -ECOMM;
+-		goto out;
+-	}
+-
+-	if (reply->base.serial != serial) {
+-		tzdev_teec_error("Received wrong reply serial = %u, expected = %u\n",
+-				reply->base.serial, serial);
+-		ret = -ECOMM;
+-		goto out;
+-	}
+-
+-	return 0;
+-
+-out:
+-	*result = tzdev_teec_error_to_tee_error(ret);
+-
+-	return ret;
+-}
+-
+-uint32_t tzdev_teec_error_to_tee_error(int error)
+-{
+-	switch (error) {
+-	case -EINVAL:
+-		return TEEC_ERROR_BAD_PARAMETERS;
+-	case -ENOMEM:
+-		return TEEC_ERROR_OUT_OF_MEMORY;
+-	case -EPIPE:
+-	case -ENOTCONN:
+-	case -ECONNREFUSED:
+-	case -EMSGSIZE:
+-	case -ECOMM:
+-		return TEEC_ERROR_COMMUNICATION;
+-	case -ECONNRESET:
+-		return TEEC_ERROR_TARGET_DEAD;
+-	case -ECANCELED:
+-		return TEEC_ERROR_CANCEL;
+-	default:
+-		tzdev_teec_error("Unknown error code = %d\n", error);
+-		return TEEC_ERROR_GENERIC;
+-	}
+-}
+-
+-void tzdev_teec_fixup_origin(uint32_t result, uint32_t *origin)
+-{
+-	if (result == TEEC_ERROR_TARGET_DEAD)
+-		*origin = TEEC_ORIGIN_TEE;
+-}
+diff --git a/drivers/misc/tzdev/teec/misc.h b/drivers/misc/tzdev/teec/misc.h
+deleted file mode 100644
+index 18bd92cb1..000000000
+--- a/drivers/misc/tzdev/teec/misc.h
++++ /dev/null
+@@ -1,46 +0,0 @@
+-/*
+- * Copyright (C) 2012-2017, Samsung Electronics Co., Ltd.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#ifndef __TZDEV_TEEC_MISC_H__
+-#define __TZDEV_TEEC_MISC_H__
+-
+-#include <linux/types.h>
+-
+-#include "iw_messages.h"
+-#include "tz_iwsock.h"
+-
+-#define PARAM_TYPE_GET(types, nr)	(((types) >> ((nr) * 4)) & 0xF)
+-#define PARAM_TYPE_SET(types, nr)	(((types) & 0xF) << ((nr) * 4))
+-
+-#define MAX_PARAM_COUNT				4
+-
+-int tzdev_teec_connect(struct sock_desc *socket, char *name,
+-				uint32_t *result, uint32_t *origin);
+-void tzdev_teec_disconnect(struct sock_desc *socket);
+-
+-int tzdev_teec_send(struct sock_desc *socket, void *data, uint32_t size, int flags,
+-		uint32_t *result, uint32_t *origin);
+-int tzdev_teec_recv(struct sock_desc *socket, void *data, uint32_t size, int flags,
+-		uint32_t *result, uint32_t *origin);
+-int tzdev_teec_send_then_recv(struct sock_desc *socket,
+-		void *send_data, uint32_t send_size, int send_flags,
+-		void *recv_data, uint32_t recv_size, int recv_flags,
+-		uint32_t *result, uint32_t *origin);
+-
+-int tzdev_teec_check_reply(struct cmd_reply *reply, uint32_t cmd,
+-		uint32_t serial, uint32_t *result, uint32_t *origin);
+-
+-uint32_t tzdev_teec_error_to_tee_error(int error);
+-void tzdev_teec_fixup_origin(uint32_t result, uint32_t *origin);
+-
+-#endif /* __TZDEV_TEEC_MISC_H__ */
+diff --git a/drivers/misc/tzdev/teec/session.c b/drivers/misc/tzdev/teec/session.c
+deleted file mode 100644
+index 5fa1ecad7..000000000
+--- a/drivers/misc/tzdev/teec/session.c
++++ /dev/null
+@@ -1,903 +0,0 @@
+-/*
+- * Copyright (C) 2012-2018, Samsung Electronics Co., Ltd.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#include <linux/completion.h>
+-#include <linux/list.h>
+-#include <linux/mutex.h>
+-#include <linux/slab.h>
+-#include <linux/socket.h>
+-
+-#include <asm/barrier.h>
+-#include <asm/cmpxchg.h>
+-
+-#include <tzdev/tee_client_api.h>
+-
+-#include "iw_messages.h"
+-#include "misc.h"
+-#include "sysdep.h"
+-#include "types.h"
+-#include "tz_iwsock.h"
+-#include "tzlog.h"
+-
+-enum {
+-	TZDEV_TEEC_OPERATION_NOT_STARTED,
+-	TZDEV_TEEC_OPERATION_COMMAND_BEGIN,
+-	TZDEV_TEEC_OPERATION_COMMAND_END,
+-	TZDEV_TEEC_OPERATION_CANCEL_BEGIN,
+-	TZDEV_TEEC_OPERATION_CANCEL_END,
+-};
+-
+-static DEFINE_MUTEX(tzdev_teec_operation_lock);
+-static LIST_HEAD(tzdev_teec_operation_cancel_list);
+-
+-static void tzdev_teec_convert_uuid(struct tz_uuid *uuid, const TEEC_UUID *teec_uuid)
+-{
+-	unsigned int i;
+-
+-	uuid->time_low = teec_uuid->timeLow;
+-	uuid->time_mid = teec_uuid->timeMid;
+-	uuid->time_hi_and_version = teec_uuid->timeHiAndVersion;
+-	for (i = 0; i < 8; ++i)
+-		uuid->clock_seq_and_node[i] = teec_uuid->clockSeqAndNode[i];
+-}
+-
+-static uint32_t tzdev_teec_session_init(TEEC_Context *context, TEEC_Session *session)
+-{
+-	struct tzdev_teec_session *ses;
+-	uint32_t result;
+-
+-	tzdev_teec_debug("Enter, context = %pK session = %pK\n", context, session);
+-
+-	ses = kmalloc(sizeof(struct tzdev_teec_session), GFP_KERNEL);
+-	if (!ses) {
+-		tzdev_teec_error("Failed to allocate session struct\n");
+-		result = TEEC_ERROR_OUT_OF_MEMORY;
+-		goto out;
+-	}
+-
+-	mutex_init(&ses->mutex);
+-	init_completion(&ses->cancel);
+-	ses->context = context;
+-	ses->socket = NULL;
+-	ses->serial = 0;
+-
+-	session->imp = ses;
+-
+-	result = TEEC_SUCCESS;
+-
+-out:
+-	tzdev_teec_debug("Exit, context = %pK session = %pK\n", context, session);
+-
+-	return result;
+-}
+-
+-static void tzdev_teec_session_fini(TEEC_Session *session)
+-{
+-	struct tzdev_teec_session *ses = session->imp;
+-
+-	tzdev_teec_debug("Enter, session = %pK\n", session);
+-
+-	session->imp = NULL;
+-
+-	mutex_destroy(&ses->mutex);
+-
+-	kfree(ses);
+-
+-	tzdev_teec_debug("Exit, session = %pK\n", session);
+-}
+-
+-static uint32_t tzdev_teec_operation_begin(TEEC_Session *session, TEEC_Operation *operation)
+-{
+-	struct tzdev_teec_session *ses = session->imp;
+-	struct tzdev_teec_operation *op;
+-	uint32_t result = TEEC_SUCCESS;
+-
+-	mutex_lock(&tzdev_teec_operation_lock);
+-
+-	list_for_each_entry(op, &tzdev_teec_operation_cancel_list, link) {
+-		if (op->operation == operation) {
+-			list_del(&op->link);
+-			result = TEEC_ERROR_CANCEL;
+-			goto out;
+-		}
+-	}
+-
+-	reinit_completion(&ses->cancel);
+-	operation->imp = session;
+-
+-	set_mb(operation->started, TZDEV_TEEC_OPERATION_COMMAND_BEGIN);
+-
+-out:
+-	mutex_unlock(&tzdev_teec_operation_lock);
+-
+-	if (result == TEEC_ERROR_CANCEL)
+-		kfree(op);
+-
+-	return result;
+-}
+-
+-static void tzdev_teec_operation_end(TEEC_Operation *operation)
+-{
+-	TEEC_Session *session = operation->imp;
+-	struct tzdev_teec_session *ses = session->imp;
+-	uint32_t old_started;
+-
+-	old_started = xchg(&operation->started, TZDEV_TEEC_OPERATION_COMMAND_END);
+-
+-	BUG_ON(old_started != TZDEV_TEEC_OPERATION_COMMAND_BEGIN
+-			&& old_started != TZDEV_TEEC_OPERATION_CANCEL_BEGIN
+-			&& old_started != TZDEV_TEEC_OPERATION_CANCEL_END);
+-
+-	if (unlikely(old_started == TZDEV_TEEC_OPERATION_CANCEL_BEGIN))
+-		wait_for_completion(&ses->cancel);
+-}
+-
+-static uint32_t tzdev_teec_operation_add_to_cancel_list(TEEC_Operation *operation)
+-{
+-	struct tzdev_teec_operation *op;
+-
+-	list_for_each_entry(op, &tzdev_teec_operation_cancel_list, link) {
+-		if (op->operation == operation)
+-			return TEEC_ERROR_CANCEL;
+-	}
+-
+-	op = kmalloc(sizeof(struct tzdev_teec_operation), GFP_KERNEL);
+-	if (!op) {
+-		tzdev_teec_error("Failed to allocate operation struct\n");
+-		return TEEC_ERROR_OUT_OF_MEMORY;
+-	}
+-
+-	INIT_LIST_HEAD(&op->link);
+-	op->operation = operation;
+-	list_add(&op->link, &tzdev_teec_operation_cancel_list);
+-
+-	return TEEC_ERROR_CANCEL;
+-}
+-
+-static uint32_t tzdev_teec_operation_cancel_begin(TEEC_Operation *operation)
+-{
+-	uint32_t old_started;
+-	uint32_t result;
+-
+-	mutex_lock(&tzdev_teec_operation_lock);
+-
+-	old_started = xchg(&operation->started, TZDEV_TEEC_OPERATION_CANCEL_BEGIN);
+-
+-	switch (old_started) {
+-	case TZDEV_TEEC_OPERATION_NOT_STARTED:
+-		result = tzdev_teec_operation_add_to_cancel_list(operation);
+-		break;
+-	case TZDEV_TEEC_OPERATION_COMMAND_BEGIN:
+-		result = TEEC_SUCCESS;
+-		break;
+-	default:
+-		tzdev_teec_error("Trying to cancel operation with started = %u\n", old_started);
+-		result = TEEC_ERROR_BAD_STATE;
+-		break;
+-	}
+-
+-	mutex_unlock(&tzdev_teec_operation_lock);
+-
+-	return result;
+-}
+-
+-static void tzdev_teec_operation_cancel_end(TEEC_Operation *operation)
+-{
+-	TEEC_Session *session = operation->imp;
+-	struct tzdev_teec_session *ses = session->imp;
+-	uint32_t old_started;
+-
+-	old_started = xchg(&operation->started, TZDEV_TEEC_OPERATION_CANCEL_END);
+-
+-	BUG_ON(old_started != TZDEV_TEEC_OPERATION_COMMAND_END
+-			&& old_started != TZDEV_TEEC_OPERATION_CANCEL_BEGIN);
+-
+-	complete(&ses->cancel);
+-}
+-
+-static uint32_t tzdev_teec_operation_init(TEEC_Session *session,
+-		TEEC_Operation *operation, struct tee_operation *op,
+-		uint32_t *origin)
+-{
+-	TEEC_RegisteredMemoryReference *memref;
+-	TEEC_SharedMemory *sharedMem;
+-	struct tzdev_teec_session *ses;
+-	struct tzdev_teec_shared_memory *shm;
+-	unsigned int i, j;
+-	uint32_t type;
+-	uint32_t result;
+-
+-	tzdev_teec_debug("Enter, session = %pK operation = %pK\n", session, operation);
+-
+-	*origin = TEEC_ORIGIN_API;
+-
+-	result = tzdev_teec_operation_begin(session, operation);
+-	if (result != TEEC_SUCCESS)
+-		goto out;
+-
+-	ses = session->imp;
+-
+-	for (i = 0; i < MAX_PARAM_COUNT; ++i) {
+-		type = PARAM_TYPE_GET(operation->paramTypes, i);
+-
+-		ses->tmpref[i].exists = false;
+-
+-		switch (type) {
+-		case TEEC_NONE:
+-		case TEEC_VALUE_OUTPUT:
+-			op->tee_param_types |= PARAM_TYPE_SET(type, i);
+-			memset(&op->tee_params[i], 0x0, sizeof(struct entry_point_params));
+-			break;
+-		case TEEC_VALUE_INPUT:
+-		case TEEC_VALUE_INOUT:
+-			op->tee_param_types |= PARAM_TYPE_SET(type, i);
+-			op->tee_params[i].val.a = operation->params[i].value.a;
+-			op->tee_params[i].val.b = operation->params[i].value.b;
+-			break;
+-		case TEEC_MEMREF_TEMP_INPUT:
+-		case TEEC_MEMREF_TEMP_OUTPUT:
+-		case TEEC_MEMREF_TEMP_INOUT:
+-			op->tee_param_types |= PARAM_TYPE_SET(type, i);
+-
+-			if (operation->params[i].tmpref.buffer == NULL) {
+-				op->tee_params[i].shared_buffer_description.offset = 0;
+-				op->tee_params[i].shared_buffer_description.size = 0;
+-				op->tee_params[i].shared_buffer_description.id = 0;
+-			} else {
+-				ses->tmpref[i].shmem.buffer = operation->params[i].tmpref.buffer;
+-				ses->tmpref[i].shmem.size = operation->params[i].tmpref.size;
+-				ses->tmpref[i].exists = true;
+-
+-				if (type == TEEC_MEMREF_TEMP_INPUT)
+-					ses->tmpref[i].shmem.flags = TEEC_MEM_INPUT;
+-				else if (type == TEEC_MEMREF_TEMP_OUTPUT)
+-					ses->tmpref[i].shmem.flags = TEEC_MEM_OUTPUT;
+-				else
+-					ses->tmpref[i].shmem.flags = TEEC_MEM_INPUT | TEEC_MEM_OUTPUT;
+-
+-				result = TEEC_RegisterSharedMemory(ses->context, &ses->tmpref[i].shmem);
+-				if (result != TEEC_SUCCESS)
+-					goto out_free_tmpref;
+-
+-				shm = ses->tmpref[i].shmem.imp;
+-
+-				op->tee_params[i].shared_buffer_description.offset = shm->offset;
+-				op->tee_params[i].shared_buffer_description.id = shm->id;
+-				op->tee_params[i].shared_buffer_description.size = (unsigned int)ses->tmpref[i].shmem.size;
+-			}
+-
+-			break;
+-		case TEEC_MEMREF_WHOLE:
+-			sharedMem = operation->params[i].memref.parent;
+-
+-			switch (sharedMem->flags) {
+-			case TEEC_MEM_INPUT:
+-				op->tee_param_types |= PARAM_TYPE_SET(TEEC_MEMREF_TEMP_INPUT, i);
+-				break;
+-			case TEEC_MEM_OUTPUT:
+-				op->tee_param_types |= PARAM_TYPE_SET(TEEC_MEMREF_TEMP_OUTPUT, i);
+-				break;
+-			case TEEC_MEM_INPUT | TEEC_MEM_OUTPUT:
+-				op->tee_param_types |= PARAM_TYPE_SET(TEEC_MEMREF_TEMP_INOUT, i);
+-				break;
+-			default:
+-				result = TEEC_ERROR_BAD_PARAMETERS;
+-				goto out_free_tmpref;
+-			}
+-
+-			shm = sharedMem->imp;
+-
+-			op->tee_params[i].shared_buffer_description.offset = shm->offset;
+-			op->tee_params[i].shared_buffer_description.id = shm->id;
+-			op->tee_params[i].shared_buffer_description.size = (unsigned int)sharedMem->size;
+-			break;
+-		case TEEC_MEMREF_PARTIAL_INPUT:
+-		case TEEC_MEMREF_PARTIAL_OUTPUT:
+-		case TEEC_MEMREF_PARTIAL_INOUT:
+-			memref = &operation->params[i].memref;
+-			sharedMem = memref->parent;
+-
+-			op->tee_param_types |= PARAM_TYPE_SET((type +
+-					TEEC_MEMREF_TEMP_INPUT - TEEC_MEMREF_PARTIAL_INPUT), i);
+-
+-			shm = sharedMem->imp;
+-
+-			op->tee_params[i].shared_buffer_description.offset = shm->offset + (unsigned int)memref->offset;
+-			op->tee_params[i].shared_buffer_description.id = shm->id;
+-			op->tee_params[i].shared_buffer_description.size = (unsigned int)memref->size;
+-			break;
+-		default:
+-			result = TEEC_ERROR_BAD_PARAMETERS;
+-			goto out_free_tmpref;
+-		}
+-	}
+-
+-	result = TEEC_SUCCESS;
+-	goto out;
+-
+-out_free_tmpref:
+-	for (j = 0; j < i; j++) {
+-		if (ses->tmpref[j].exists)
+-			TEEC_ReleaseSharedMemory(&ses->tmpref[j].shmem);
+-	}
+-
+-	tzdev_teec_operation_end(operation);
+-out:
+-	tzdev_teec_debug("Exit, session = %pK operation = %pK\n", session, operation);
+-
+-	return result;
+-}
+-
+-static void tzdev_teec_operation_fini(TEEC_Operation *operation,
+-		struct tee_operation *op)
+-{
+-	TEEC_Session *session;
+-	struct tzdev_teec_session *ses;
+-	unsigned int i;
+-	uint32_t type;
+-
+-	tzdev_teec_debug("Enter, operation = %pK\n", operation);
+-
+-	session = operation->imp;
+-	ses = session->imp;
+-
+-	tzdev_teec_operation_end(operation);
+-
+-	for (i = 0; i < MAX_PARAM_COUNT; ++i) {
+-		type = PARAM_TYPE_GET(operation->paramTypes, i);
+-
+-		if (ses->tmpref[i].exists)
+-			TEEC_ReleaseSharedMemory(&ses->tmpref[i].shmem);
+-
+-		if (!op)
+-			continue;
+-
+-		switch (type) {
+-		case TEEC_VALUE_OUTPUT:
+-		case TEEC_VALUE_INOUT:
+-			operation->params[i].value.a = op->tee_params[i].val.a;
+-			operation->params[i].value.b = op->tee_params[i].val.b;
+-			break;
+-		case TEEC_MEMREF_TEMP_OUTPUT:
+-		case TEEC_MEMREF_TEMP_INOUT:
+-			operation->params[i].tmpref.size = op->tee_params[i].shared_buffer_description.size;
+-			break;
+-		case TEEC_MEMREF_PARTIAL_OUTPUT:
+-		case TEEC_MEMREF_PARTIAL_INOUT:
+-			operation->params[i].memref.size = op->tee_params[i].shared_buffer_description.size;
+-			break;
+-		case TEEC_MEMREF_WHOLE:
+-			if (operation->params[i].memref.parent->flags & TEEC_MEM_OUTPUT)
+-				operation->params[i].memref.size = op->tee_params[i].shared_buffer_description.size;
+-			break;
+-		default:
+-			break;
+-		}
+-	}
+-
+-	tzdev_teec_debug("Exit, operation = %pK\n", operation);
+-}
+-
+-static uint32_t tzdev_teec_prepare_session(TEEC_Session *session,
+-		const TEEC_UUID *destination, struct tzdev_teec_shared_memory *shm, size_t shm_size, uint32_t *origin)
+-{
+-	struct tzdev_teec_session *ses = session->imp;
+-	struct tzdev_teec_context *ctx = ses->context->imp;
+-	struct cmd_prepare_session cmd;
+-	struct cmd_prepare_session_reply ack;
+-	uint32_t result;
+-	int ret;
+-
+-	tzdev_teec_debug("Enter, session = %pK\n", session);
+-
+-	*origin = TEEC_ORIGIN_API;
+-
+-	memset(&cmd, 0, sizeof(cmd));
+-
+-	cmd.base.cmd = CMD_PREPARE_SESSION;
+-	cmd.base.serial = ses->serial;
+-	cmd.ctx_id = ctx->id;
+-
+-	if (shm && shm_size != 0) {
+-		cmd.buf_desc.offset = shm->offset;
+-		cmd.buf_desc.id = shm->id;
+-		cmd.buf_desc.size = (unsigned int)shm_size;
+-	}
+-
+-	tzdev_teec_convert_uuid(&cmd.ta_uuid, destination);
+-
+-	ret = tzdev_teec_send_then_recv(ses->socket,
+-			&cmd, sizeof(cmd), 0x0,
+-			&ack, sizeof(ack), 0x0,
+-			&result, origin);
+-	if (ret < 0) {
+-		tzdev_teec_error("Failed to xmit prepare session, ret = %d\n", ret);
+-		goto out;
+-	}
+-
+-	ret = tzdev_teec_check_reply(&ack.base, CMD_REPLY_PREPARE_SESSION,
+-			ses->serial, &result, origin);
+-	if (ret) {
+-		tzdev_teec_error("Failed to check prepare session reply, ret = %d\n", ret);
+-		goto out;
+-	}
+-
+-	result = ack.base.result;
+-	*origin = ack.base.origin;
+-
+-out:
+-	ses->serial++;
+-
+-	tzdev_teec_fixup_origin(result, origin);
+-
+-	tzdev_teec_debug("Exit, session = %pK\n", session);
+-
+-	return result;
+-}
+-
+-static void tzdev_teec_prepare_connection_data(uint32_t conn_meth, void *conn_data, void *buf)
+-{
+-	switch(conn_meth) {
+-	case TEEC_LOGIN_PUBLIC:
+-	case TEEC_LOGIN_USER:
+-	case TEEC_LOGIN_APPLICATION:
+-	case TEEC_LOGIN_USER_APPLICATION:
+-		break;
+-	case TEEC_LOGIN_GROUP:
+-	case TEEC_LOGIN_GROUP_APPLICATION:
+-		memcpy(buf, conn_data, sizeof(uint32_t));
+-		break;
+-	default:
+-		BUG();
+-	}
+-}
+-
+-static uint32_t tzdev_teec_open_session(TEEC_Session *session, TEEC_Operation *operation,
+-		uint32_t connectionMethod, void *connectionData, uint32_t *origin)
+-{
+-	struct tzdev_teec_session *ses = session->imp;
+-	struct cmd_open_session cmd;
+-	struct cmd_reply_open_session ack;
+-	struct tee_operation *op = NULL;
+-	uint32_t result;
+-	int ret;
+-
+-	tzdev_teec_debug("Enter, session = %pK\n", session);
+-
+-	*origin = TEEC_ORIGIN_API;
+-
+-	memset(&cmd, 0, sizeof(cmd));
+-
+-	if (operation) {
+-		result = tzdev_teec_operation_init(session, operation, &cmd.op, origin);
+-		if (result != TEEC_SUCCESS)
+-			goto out;
+-	}
+-
+-	cmd.base.cmd = CMD_OPEN_SESSION;
+-	cmd.base.serial = ses->serial;
+-	cmd.cancel_time = IWD_TIMEOUT_INFINITY;
+-	cmd.conn_meth = connectionMethod;
+-
+-	tzdev_teec_prepare_connection_data(connectionMethod, connectionData, cmd.conn_data);
+-
+-	ret = tzdev_teec_send_then_recv(ses->socket,
+-			&cmd, sizeof(cmd), 0x0,
+-			&ack, sizeof(ack), 0x0,
+-			&result, origin);
+-	if (ret < 0) {
+-		tzdev_teec_error("Failed to xmit open session, ret = %d\n", ret);
+-		goto out_fini_op;
+-	}
+-
+-	ret = tzdev_teec_check_reply(&ack.base, CMD_REPLY_OPEN_SESSION,
+-			ses->serial, &result, origin);
+-	if (ret) {
+-		tzdev_teec_error("Failed to check open session reply, ret = %d\n", ret);
+-		goto out_fini_op;
+-	}
+-
+-	result = ack.base.result;
+-	*origin = ack.base.origin;
+-
+-	op = &ack.op;
+-
+-out_fini_op:
+-	if (operation)
+-		tzdev_teec_operation_fini(operation, op);
+-
+-	ses->serial++;
+-
+-out:
+-	tzdev_teec_fixup_origin(result, origin);
+-
+-	tzdev_teec_debug("Exit, session = %pK\n", session);
+-
+-	return result;
+-}
+-
+-static uint32_t tzdev_teec_close_session(TEEC_Session *session, uint32_t *origin)
+-{
+-	struct tzdev_teec_session *ses = session->imp;
+-	struct cmd_close_session cmd;
+-	struct cmd_reply_close_session ack;
+-	uint32_t result;
+-	int ret;
+-
+-	tzdev_teec_debug("Enter, session = %pK\n", session);
+-
+-	*origin = TEEC_ORIGIN_API;
+-
+-	memset(&cmd, 0, sizeof(cmd));
+-
+-	cmd.base.cmd = CMD_CLOSE_SESSION;
+-	cmd.base.serial = ses->serial;
+-
+-	ret = tzdev_teec_send_then_recv(ses->socket,
+-			&cmd, sizeof(cmd), 0x0,
+-			&ack, sizeof(ack), 0x0,
+-			&result, origin);
+-	if (ret < 0) {
+-		tzdev_teec_error("Failed to xmit close session, ret = %d\n", ret);
+-		goto out;
+-	}
+-
+-	ret = tzdev_teec_check_reply(&ack.base, CMD_REPLY_CLOSE_SESSION,
+-			ses->serial, &result, origin);
+-	if (ret) {
+-		tzdev_teec_error("Failed to check close session reply, ret = %d\n", ret);
+-		goto out;
+-	}
+-
+-	result = ack.base.result;
+-	*origin = ack.base.origin;
+-
+-out:
+-	ses->serial++;
+-
+-	tzdev_teec_fixup_origin(result, origin);
+-
+-	tzdev_teec_debug("Exit, session = %pK\n", session);
+-
+-	return result;
+-}
+-
+-static uint32_t tzdev_teec_invoke_cmd(TEEC_Session *session, TEEC_Operation *operation,
+-		uint32_t cmd_id, uint32_t *origin)
+-{
+-	struct tzdev_teec_session *ses = session->imp;
+-	struct cmd_invoke_command cmd;
+-	struct cmd_reply_invoke_command ack;
+-	struct tee_operation *op = NULL;
+-	uint32_t result;
+-	int ret;
+-
+-	tzdev_teec_debug("Enter, session = %pK operation = %pK\n", session, operation);
+-
+-	*origin = TEEC_ORIGIN_API;
+-
+-	memset(&cmd, 0, sizeof(cmd));
+-
+-	if (operation) {
+-		result = tzdev_teec_operation_init(session, operation, &cmd.op, origin);
+-		if (result != TEEC_SUCCESS)
+-			goto out;
+-	}
+-
+-	cmd.base.cmd = CMD_INVOKE_COMMAND;
+-	cmd.base.serial = ses->serial;
+-	cmd.cancel_time = IWD_TIMEOUT_INFINITY;
+-	cmd.tee_cmd_id = cmd_id;
+-
+-	ret = tzdev_teec_send_then_recv(ses->socket,
+-			&cmd, sizeof(cmd), 0x0,
+-			&ack, sizeof(ack), 0x0,
+-			&result, origin);
+-	if (ret < 0) {
+-		tzdev_teec_error("Failed to xmit invoke command, ret = %d\n", ret);
+-		goto out_fini_op;
+-	}
+-
+-	ret = tzdev_teec_check_reply(&ack.base, CMD_REPLY_INVOKE_COMMAND,
+-			ses->serial, &result, origin);
+-	if (ret) {
+-		tzdev_teec_error("Failed to check invoke command reply, ret = %d\n", ret);
+-		goto out_fini_op;
+-	}
+-
+-	result = ack.base.result;
+-	*origin = ack.base.origin;
+-
+-	op = &ack.op;
+-
+-out_fini_op:
+-	if (operation)
+-		tzdev_teec_operation_fini(operation, op);
+-
+-	ses->serial++;
+-
+-out:
+-	tzdev_teec_fixup_origin(result, origin);
+-
+-	tzdev_teec_debug("Exit, session = %pK\n", session);
+-
+-	return result;
+-}
+-
+-static uint32_t tzdev_teec_cancel_cmd(TEEC_Operation *operation, uint32_t *origin)
+-{
+-	TEEC_Session *session = operation->imp;
+-	struct tzdev_teec_session *ses = session->imp;
+-	struct cmd_cancellation cmd;
+-	uint32_t result;
+-	int ret;
+-
+-	cmd.base.cmd = CMD_CANCELLATION;
+-	cmd.base.serial = 0;
+-	cmd.op_serial = ses->serial;
+-
+-	ret = tzdev_teec_send(ses->socket,
+-			&cmd, sizeof(cmd), MSG_OOB,
+-			&result, origin);
+-	if (ret < 0)
+-		tzdev_teec_error("Failed to send cancellation request, ret = %d\n", ret);
+-	else if (ret != sizeof(cmd))
+-		tzdev_teec_error("Failed to send cancellation request due to invalid size, ret = %d\n", ret);
+-
+-	return result;
+-}
+-
+-static uint32_t tzdev_teec_session_check_args(TEEC_Context *context,
+-		TEEC_Session *session, const TEEC_UUID *destination,
+-		uint32_t connectionMethod, void *connectionData)
+-{
+-	if (!context) {
+-		tzdev_teec_error("Null context passed\n");
+-		return TEEC_ERROR_BAD_PARAMETERS;
+-	}
+-
+-	if (!session) {
+-		tzdev_teec_error("Null session passed\n");
+-		return TEEC_ERROR_BAD_PARAMETERS;
+-	}
+-
+-	if (!destination) {
+-		tzdev_teec_error("Null destination passed\n");
+-		return TEEC_ERROR_BAD_PARAMETERS;
+-	}
+-
+-	switch(connectionMethod) {
+-	case TEEC_LOGIN_PUBLIC:
+-	case TEEC_LOGIN_USER:
+-	case TEEC_LOGIN_APPLICATION:
+-	case TEEC_LOGIN_USER_APPLICATION:
+-		if (connectionData) {
+-			tzdev_teec_error("Unexpected non-null connection data passed\n");
+-			return TEEC_ERROR_BAD_PARAMETERS;
+-		}
+-		break;
+-	case TEEC_LOGIN_GROUP:
+-	case TEEC_LOGIN_GROUP_APPLICATION:
+-		if (!connectionData) {
+-			tzdev_teec_error("Unexpected null connection data passed\n");
+-			return TEEC_ERROR_BAD_PARAMETERS;
+-		}
+-		break;
+-	default:
+-		tzdev_teec_error("Unknown connection method passed = %u\n", connectionMethod);
+-		return TEEC_ERROR_BAD_PARAMETERS;
+-	}
+-
+-	return TEEC_SUCCESS;
+-}
+-
+-TEEC_Result TEEC_OpenSession(TEEC_Context *context, TEEC_Session *session,
+-		const TEEC_UUID *destination, uint32_t connectionMethod,
+-		void *connectionData, TEEC_Operation *operation,
+-		uint32_t *returnOrigin)
+-{
+-	return TEECS_OpenSession(context, session, destination, NULL, 0,
+-				connectionMethod, connectionData, operation, returnOrigin);
+-}
+-
+-TEEC_Result TEECS_OpenSession(TEEC_Context *context, TEEC_Session *session,
+-		const TEEC_UUID *destination, const void *src_ta_image,
+-		const size_t src_image_size, uint32_t connectionMethod,
+-		void *connectionData, TEEC_Operation *operation,
+-		uint32_t *returnOrigin)
+-{
+-	TEEC_SharedMemory sharedMem;
+-	struct tzdev_teec_session *ses;
+-	struct sock_desc *sd;
+-	uint32_t result;
+-	uint32_t origin;
+-	int ret;
+-
+-	tzdev_teec_debug("Enter, context = %pK session = %pK operation = %pK\n",
+-			context, session, operation);
+-
+-	origin = TEEC_ORIGIN_API;
+-
+-	result = tzdev_teec_session_check_args(context, session, destination,
+-			connectionMethod, connectionData);
+-	if (result != TEEC_SUCCESS)
+-		goto out;
+-
+-	tzdev_teec_session_init(context, session);
+-
+-	sd = tz_iwsock_socket(1);
+-	if (IS_ERR(sd))
+-		goto out_fini_session;
+-
+-	ret = tzdev_teec_connect(sd, ROOT_TASK_SOCK, &result, &origin);
+-	if (ret < 0) {
+-		tzdev_teec_error("Failed to connect to root task, session = %pK ret = %d\n",
+-				session, ret);
+-		goto out_disconnect;
+-	}
+-
+-	ses = session->imp;
+-	ses->socket = sd;
+-	memset(&sharedMem, 0, sizeof(sharedMem));
+-
+-	if (src_ta_image && src_image_size != 0) {
+-		sharedMem.size = src_image_size;
+-		sharedMem.flags = TEEC_MEM_INPUT;
+-		sharedMem.buffer = (void *)src_ta_image;
+-
+-		ret = TEEC_RegisterSharedMemory(context, &sharedMem);
+-		if (result != TEEC_SUCCESS) {
+-			tzdev_teec_error("Failed to allocate shared memory for TA, session = %pK\n", session);
+-			goto out_disconnect;
+-		}
+-	}
+-
+-	result = tzdev_teec_prepare_session(session, destination, (struct tzdev_teec_shared_memory *)sharedMem.imp, sharedMem.size, &origin);
+-	if (result != TEEC_SUCCESS) {
+-		tzdev_teec_error("Failed to prepare session, session = %pK\n", session);
+-		goto out_release_shared_memory;
+-	}
+-	
+-	if (src_ta_image && src_image_size != 0)
+-		TEEC_ReleaseSharedMemory(&sharedMem);
+-
+-	result = tzdev_teec_open_session(session, operation, connectionMethod,
+-			connectionData, &origin);
+-	if (result != TEEC_SUCCESS) {
+-		tzdev_teec_error("Failed to open session, session = %pK\n", session);
+-		goto out_disconnect;
+-	}
+-
+-	tzdev_teec_debug("Success, context = %pK session = %pK socket = %u\n",
+-			context, session, ses->socket->id);
+-	goto out;
+-
+-out_release_shared_memory:
+-	if (src_ta_image && src_image_size != 0)
+-		TEEC_ReleaseSharedMemory(&sharedMem);
+-
+-out_disconnect:
+-	tzdev_teec_disconnect(sd);
+-out_fini_session:
+-	tzdev_teec_session_fini(session);
+-out:
+-	if (returnOrigin)
+-		*returnOrigin = origin;
+-
+-	tzdev_teec_debug("Exit, context = %pK session = %pK operation = %pK result = %x origin = %u\n",
+-			context, session, operation, result, origin);
+-
+-	return result;
+-}
+-
+-void TEEC_CloseSession(TEEC_Session *session)
+-{
+-	struct tzdev_teec_session *ses;
+-	uint32_t result;
+-	uint32_t origin;
+-
+-	tzdev_teec_debug("Enter, session = %pK\n", session);
+-
+-	origin = TEEC_ORIGIN_API;
+-
+-	if (!session || !session->imp) {
+-		tzdev_teec_error("Null session passed\n");
+-		result = TEEC_ERROR_BAD_PARAMETERS;
+-		goto out;
+-	}
+-
+-	ses = session->imp;
+-
+-	result = tzdev_teec_close_session(session, &origin);
+-	if (result != TEEC_SUCCESS) {
+-		tzdev_teec_error("Failed to close session, session = %pK socket = %u\n",
+-				session, ses->socket->id);
+-		goto out_fini;
+-	}
+-
+-	tzdev_teec_debug("Success, session = %pK socket = %u\n", session, ses->socket->id);
+-
+-out_fini:
+-	tzdev_teec_disconnect(ses->socket);
+-	tzdev_teec_session_fini(session);
+-out:
+-	tzdev_teec_debug("Exit, session = %pK result = %x origin = %u\n", session, result, origin);
+-}
+-
+-TEEC_Result TEEC_InvokeCommand(TEEC_Session *session, uint32_t commandID,
+-		TEEC_Operation *operation, uint32_t *returnOrigin)
+-{
+-	struct tzdev_teec_session *ses;
+-	uint32_t result;
+-	uint32_t origin;
+-
+-	tzdev_teec_debug("Enter, session = %pK operation = %pK\n", session, operation);
+-
+-	origin = TEEC_ORIGIN_API;
+-
+-	if (!session || !session->imp) {
+-		tzdev_teec_error("Null session passed\n");
+-		result = TEEC_ERROR_BAD_PARAMETERS;
+-		goto out;
+-	}
+-
+-	ses = session->imp;
+-
+-	mutex_lock(&ses->mutex);
+-	result = tzdev_teec_invoke_cmd(session, operation, commandID, &origin);
+-	mutex_unlock(&ses->mutex);
+-
+-	if (result != TEEC_SUCCESS) {
+-		tzdev_teec_error("Failed request invoke command, session = %pK socket = %u\n",
+-				session, ses->socket->id);
+-		goto out;
+-	}
+-
+-	tzdev_teec_debug("Success, session = %pK socket = %u\n", session, ses->socket->id);
+-
+-out:
+-	if (returnOrigin)
+-		*returnOrigin = origin;
+-
+-	tzdev_teec_debug("Exit, session = %pK operation = %pK\n", session, operation);
+-
+-	return result;
+-}
+-
+-void TEEC_RequestCancellation(TEEC_Operation *operation)
+-{
+-	uint32_t origin;
+-	uint32_t result;
+-
+-	tzdev_teec_debug("Enter, operation = %pK\n", operation);
+-
+-	origin = TEEC_ORIGIN_API;
+-	result = TEEC_SUCCESS;
+-
+-	if (!operation) {
+-		tzdev_teec_error("Null operation passed\n");
+-		result = TEEC_ERROR_BAD_PARAMETERS;
+-		goto out;
+-	}
+-
+-	result = tzdev_teec_operation_cancel_begin(operation);
+-	if (result != TEEC_SUCCESS)
+-		goto out;
+-
+-	result = tzdev_teec_cancel_cmd(operation, &origin);
+-
+-	tzdev_teec_operation_cancel_end(operation);
+-
+-out:
+-	tzdev_teec_debug("Enter, operation = %pK result = %x origin = %u\n", operation, result, origin);
+-}
+diff --git a/drivers/misc/tzdev/teec/shared_memory.c b/drivers/misc/tzdev/teec/shared_memory.c
+deleted file mode 100644
+index 837f25d6e..000000000
+--- a/drivers/misc/tzdev/teec/shared_memory.c
++++ /dev/null
+@@ -1,361 +0,0 @@
+-/*
+- * Copyright (C) 2012-2018, Samsung Electronics Co., Ltd.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#include <linux/slab.h>
+-#include <linux/vmalloc.h>
+-#include <asm/page.h>
+-
+-#include <tzdev/tee_client_api.h>
+-
+-#include "iw_messages.h"
+-#include "misc.h"
+-#include "types.h"
+-#include "tz_mem.h"
+-#include "tzlog.h"
+-
+-#define PTR_ALIGN_PGDN(p)	((typeof(p))(((uintptr_t)(p)) & PAGE_MASK))
+-
+-static void tzdev_teec_release_shared_memory(void *data)
+-{
+-	struct tzdev_teec_shared_memory *shm = data;
+-	complete(&shm->released);
+-}
+-
+-static uint32_t tzdev_teec_shared_memory_init(TEEC_Context *context, TEEC_SharedMemory *sharedMem,
+-		struct page **pages, unsigned int num_pages)
+-{
+-	struct tzdev_teec_shared_memory *shm;
+-	uint32_t result;
+-	void *addr;
+-	size_t size;
+-	unsigned int offset;
+-	int ret;
+-
+-	tzdev_teec_debug("Enter, context = %pK sharedMem = %pK buffer = %pK size = %zu flags = %x\n",
+-			context, sharedMem, sharedMem->buffer, sharedMem->size, sharedMem->flags);
+-
+-	shm = kmalloc(sizeof(struct tzdev_teec_shared_memory), GFP_KERNEL);
+-	if (!shm) {
+-		tzdev_teec_error("Failed to allocate shared memory struct\n");
+-		result = TEEC_ERROR_OUT_OF_MEMORY;
+-		goto out;
+-	}
+-
+-	addr = PTR_ALIGN_PGDN(sharedMem->buffer);
+-	offset = (unsigned int)OFFSET_IN_PAGE((uintptr_t)sharedMem->buffer);
+-	size = PAGE_ALIGN(sharedMem->size + offset);
+-
+-	shm->id = 0;
+-
+-	if (sharedMem->size) {
+-		ret = tzdev_mem_register(addr, size,
+-				(sharedMem->flags & TEEC_MEM_OUTPUT) ? 1 : 0,
+-				tzdev_teec_release_shared_memory, shm);
+-		if (ret < 0) {
+-			tzdev_teec_error("Failed to register shared memory, ret = %d\n", ret);
+-			result = tzdev_teec_error_to_tee_error(ret);
+-			kfree(shm);
+-			goto out;
+-		}
+-
+-		shm->id = ret;
+-	}
+-
+-	init_completion(&shm->released);
+-	shm->context = context;
+-	shm->pages = pages;
+-	shm->num_pages = num_pages;
+-	shm->offset = offset;
+-
+-	sharedMem->imp = shm;
+-
+-	result = TEEC_SUCCESS;
+-
+-out:
+-	tzdev_teec_debug("Exit, context = %pK sharedMem = %pK buffer = %pK size = %zu flags = %x\n",
+-			context, sharedMem, sharedMem->buffer, sharedMem->size, sharedMem->flags);
+-
+-	return result;
+-}
+-
+-static void tzdev_teec_shared_memory_fini(TEEC_SharedMemory *sharedMem)
+-{
+-	struct tzdev_teec_shared_memory *shm = sharedMem->imp;
+-
+-	tzdev_teec_debug("Enter, sharedMem = %pK id = %u\n", sharedMem, shm->id);
+-
+-	sharedMem->imp = NULL;
+-
+-	if (shm->id) {
+-		BUG_ON(tzdev_mem_release(shm->id));
+-		wait_for_completion(&shm->released);
+-	}
+-
+-	kfree(shm);
+-
+-	tzdev_teec_debug("Exit, sharedMem = %pK\n", sharedMem);
+-}
+-
+-static uint32_t tzdev_teec_grant_shared_memory_rights(TEEC_SharedMemory *sharedMem, uint32_t *origin)
+-{
+-	struct tzdev_teec_shared_memory *shm = sharedMem->imp;
+-	struct tzdev_teec_context *ctx = shm->context->imp;
+-	struct cmd_set_shared_memory_rights cmd;
+-	struct cmd_reply_set_shared_memory_rights ack;
+-	uint32_t result;
+-	int ret;
+-
+-	tzdev_teec_debug("Enter, sharedMem = %pK\n", sharedMem);
+-
+-	*origin = TEEC_ORIGIN_API;
+-
+-	cmd.base.cmd = CMD_SET_SHMEM_RIGHTS;
+-	cmd.base.serial = ctx->serial;
+-	cmd.buf_desc.offset = shm->offset;
+-	cmd.buf_desc.size = (unsigned int)(sharedMem->size);
+-	cmd.buf_desc.id = shm->id;
+-
+-	ret = tzdev_teec_send_then_recv(ctx->socket,
+-			&cmd, sizeof(cmd), 0x0,
+-			&ack, sizeof(ack), 0x0,
+-			&result, origin);
+-	if (ret < 0) {
+-		tzdev_teec_error("Failed to xmit set shmem rights, ret = %d\n", ret);
+-		goto out;
+-	}
+-
+-	ret = tzdev_teec_check_reply(&ack.base, CMD_REPLY_SET_SHMEM_RIGHTS,
+-			ctx->serial, &result, origin);
+-	if (ret) {
+-		tzdev_teec_error("Failed to check set shmem rights reply, ret = %d\n", ret);
+-		goto out;
+-	}
+-
+-	result = ack.base.result;
+-	*origin = ack.base.origin;
+-
+-out:
+-	ctx->serial++;
+-
+-	tzdev_teec_fixup_origin(result, origin);
+-
+-	tzdev_teec_debug("Exit, sharedMem = %pK\n", sharedMem);
+-
+-	return result;
+-}
+-
+-static uint32_t tzdev_teec_register_shared_memory(TEEC_Context *context,
+-		TEEC_SharedMemory *sharedMem, struct page **pages,
+-		unsigned int num_pages, uint32_t *origin)
+-{
+-	struct tzdev_teec_context *ctx = context->imp;
+-	uint32_t result;
+-
+-	tzdev_teec_debug("Enter, context = %pK sharedMem = %pK\n", context, sharedMem);
+-
+-	*origin = TEEC_ORIGIN_API;
+-
+-	result = tzdev_teec_shared_memory_init(context, sharedMem, pages, num_pages);
+-	if (result != TEEC_SUCCESS) {
+-		tzdev_teec_error("Failed to create shared memory, context = %pK sharedMem = %pK\n",
+-				context, sharedMem);
+-		goto out;
+-	}
+-
+-	if (sharedMem->size) {
+-		mutex_lock(&ctx->mutex);
+-		result = tzdev_teec_grant_shared_memory_rights(sharedMem, origin);
+-		mutex_unlock(&ctx->mutex);
+-
+-		if (result != TEEC_SUCCESS) {
+-			tzdev_teec_error("Failed to grant shared memory rights, context = %pK sharedMem = %pK\n",
+-					context, sharedMem);
+-			tzdev_teec_shared_memory_fini(sharedMem);
+-			goto out;
+-		}
+-	}
+-
+-out:
+-	tzdev_teec_fixup_origin(result, origin);
+-
+-	tzdev_teec_debug("Exit, context = %pK sharedMem = %pK\n", context, sharedMem);
+-
+-	return result;
+-}
+-
+-static uint32_t tzdev_teec_shared_memory_check_args(TEEC_Context *context,
+-		TEEC_SharedMemory *sharedMem, bool null_buffer)
+-{
+-	if (!sharedMem) {
+-		tzdev_teec_error("Null shared memory passed\n");
+-		return TEEC_ERROR_BAD_PARAMETERS;
+-	}
+-
+-	if (null_buffer)
+-		sharedMem->buffer = NULL;
+-
+-	if (!context) {
+-		tzdev_teec_error("Null context passed\n");
+-		return TEEC_ERROR_BAD_PARAMETERS;
+-	}
+-
+-	if (sharedMem->size > TEEC_CONFIG_SHAREDMEM_MAX_SIZE) {
+-		tzdev_teec_error("Too big shared memory requested, size = %zu max = %u\n",
+-				sharedMem->size, TEEC_CONFIG_SHAREDMEM_MAX_SIZE);
+-		return TEEC_ERROR_BAD_PARAMETERS;
+-	}
+-
+-	if (sharedMem->flags & ~(TEEC_MEM_INPUT | TEEC_MEM_OUTPUT)) {
+-		tzdev_teec_error("Invalid flags passed, flags = %x\n", sharedMem->flags);
+-		return TEEC_ERROR_BAD_PARAMETERS;
+-	}
+-
+-	if (!sharedMem->buffer && !null_buffer) {
+-		tzdev_teec_error("No buffer provided for shared memory\n");
+-		return TEEC_ERROR_NO_DATA;
+-	}
+-
+-	return TEEC_SUCCESS;
+-}
+-
+-TEEC_Result TEEC_RegisterSharedMemory(TEEC_Context *context, TEEC_SharedMemory *sharedMem)
+-{
+-	struct tzdev_teec_shared_memory *shm;
+-	uint32_t result;
+-	uint32_t origin;
+-
+-	tzdev_teec_debug("Enter, context = %pK sharedMem = %pK\n", context, sharedMem);
+-
+-	origin = TEEC_ORIGIN_API;
+-
+-	result = tzdev_teec_shared_memory_check_args(context, sharedMem, false);
+-	if (result != TEEC_SUCCESS)
+-		goto out;
+-
+-	result = tzdev_teec_register_shared_memory(context, sharedMem, NULL, 0, &origin);
+-	if (result != TEEC_SUCCESS)
+-		goto out;
+-
+-	shm = sharedMem->imp;
+-
+-	tzdev_teec_debug("Success, context = %pK sharedMem = %pK id = %u\n",
+-			context, sharedMem, shm->id);
+-
+-out:
+-	tzdev_teec_debug("Exit, context = %pK sharedMem = %pK result = %x origin = %u\n",
+-			context, sharedMem, result, origin);
+-
+-	return result;
+-}
+-
+-TEEC_Result TEEC_AllocateSharedMemory(TEEC_Context *context, TEEC_SharedMemory *sharedMem)
+-{
+-	struct tzdev_teec_shared_memory *shm;
+-	struct page **pages;
+-	unsigned int num_pages;
+-	unsigned int i, j;
+-	uint32_t result;
+-	uint32_t origin;
+-
+-	tzdev_teec_debug("Enter, context = %pK sharedMem = %pK\n", context, sharedMem);
+-
+-	origin = TEEC_ORIGIN_API;
+-
+-	result = tzdev_teec_shared_memory_check_args(context, sharedMem, true);
+-	if (result != TEEC_SUCCESS)
+-		goto out;
+-
+-	num_pages = (unsigned int)NUM_PAGES(sharedMem->size);
+-	if (!num_pages)
+-		num_pages = 1;
+-
+-	pages = kcalloc(num_pages, sizeof(struct page *), GFP_KERNEL);
+-	if (!pages) {
+-		tzdev_teec_error("Failed to allocate pages for shared memory\n");
+-		result = TEEC_ERROR_OUT_OF_MEMORY;
+-		goto out;
+-	}
+-
+-	for (i = 0; i < num_pages; ++i) {
+-		pages[i] = alloc_page(GFP_KERNEL);
+-		if (!pages[i])
+-			goto out_free_pages;
+-	}
+-
+-	sharedMem->buffer = vmap(pages, num_pages, VM_MAP, PAGE_KERNEL);
+-	if (!sharedMem->buffer) {
+-		tzdev_teec_error("Failed to vmap shared memory pages\n");
+-		result = TEEC_ERROR_OUT_OF_MEMORY;
+-		goto out_free_pages;
+-	}
+-
+-	result = tzdev_teec_register_shared_memory(context, sharedMem, pages, num_pages, &origin);
+-	if (result != TEEC_SUCCESS)
+-		goto out_unmap_buffer;
+-
+-	shm = sharedMem->imp;
+-
+-	tzdev_teec_debug("Success, context = %pK sharedMem = %pK id = %u\n",
+-			context, sharedMem, shm->id);
+-	goto out;
+-
+-out_unmap_buffer:
+-	vunmap(sharedMem->buffer);
+-	sharedMem->buffer = NULL;
+-out_free_pages:
+-	for (j = 0; j < i; ++j)
+-		__free_page(pages[j]);
+-	kfree(pages);
+-out:
+-	tzdev_teec_debug("Exit, context = %pK sharedMem = %pK result = %x origin = %u\n",
+-			context, sharedMem, result, origin);
+-
+-	return result;
+-}
+-
+-void TEEC_ReleaseSharedMemory(TEEC_SharedMemory *sharedMem)
+-{
+-	struct tzdev_teec_shared_memory *shm;
+-	unsigned int i;
+-	uint32_t result = TEEC_SUCCESS;
+-	uint32_t origin;
+-
+-	tzdev_teec_debug("Enter, sharedMem = %pK\n", sharedMem);
+-
+-	origin = TEEC_ORIGIN_API;
+-
+-	if (!sharedMem || !sharedMem->imp) {
+-		tzdev_teec_error("Null shared memory passed\n");
+-		result = TEEC_ERROR_BAD_PARAMETERS;
+-		goto out;
+-	}
+-
+-	shm = sharedMem->imp;
+-	if (shm->num_pages) {
+-		vunmap(sharedMem->buffer);
+-
+-		for (i = 0; i < shm->num_pages; ++i)
+-			__free_page(shm->pages[i]);
+-
+-		kfree(shm->pages);
+-
+-		sharedMem->buffer = NULL;
+-		sharedMem->size = 0;
+-	}
+-
+-	tzdev_teec_shared_memory_fini(sharedMem);
+-
+-out:
+-	tzdev_teec_debug("Exit, sharedMem = %pK result = %x origin = %u\n",
+-			sharedMem, result, origin);
+-}
+diff --git a/drivers/misc/tzdev/teec/types.h b/drivers/misc/tzdev/teec/types.h
+deleted file mode 100644
+index 1e81dbceb..000000000
+--- a/drivers/misc/tzdev/teec/types.h
++++ /dev/null
+@@ -1,61 +0,0 @@
+-/*
+- * Copyright (C) 2012-2017, Samsung Electronics Co., Ltd.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#ifndef __TZDEV_TEEC_TYPES_H__
+-#define __TZDEV_TEEC_TYPES_H__
+-
+-#include <linux/completion.h>
+-#include <linux/list.h>
+-#include <linux/mutex.h>
+-#include <linux/types.h>
+-
+-#include <tzdev/tee_client_api.h>
+-
+-#include "misc.h"
+-
+-struct tzdev_teec_context {
+-	struct mutex mutex;
+-	struct sock_desc *socket;
+-	unsigned int serial;
+-	unsigned int id;
+-};
+-
+-struct tzdev_teec_tmpref {
+-	TEEC_SharedMemory shmem;
+-	bool exists;
+-};
+-
+-struct tzdev_teec_session {
+-	TEEC_Context *context;
+-	struct tzdev_teec_tmpref tmpref[MAX_PARAM_COUNT];
+-	struct mutex mutex;
+-	struct completion cancel;
+-	struct sock_desc *socket;
+-	unsigned int serial;
+-};
+-
+-struct tzdev_teec_shared_memory {
+-	TEEC_Context *context;
+-	struct completion released;
+-	struct page **pages;
+-	unsigned int num_pages;
+-	unsigned int offset;
+-	unsigned int id;
+-};
+-
+-struct tzdev_teec_operation {
+-	TEEC_Operation *operation;
+-	struct list_head link;
+-};
+-
+-#endif /* __TZDEV_TEEC_TYPES_H__ */
+diff --git a/drivers/misc/tzdev/tz_boost.c b/drivers/misc/tzdev/tz_boost.c
+deleted file mode 100644
+index e0522f464..000000000
+--- a/drivers/misc/tzdev/tz_boost.c
++++ /dev/null
+@@ -1,58 +0,0 @@
+-/*
+- * Copyright (C) 2016 Samsung Electronics, Inc.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#include <linux/mutex.h>
+-#include <linux/pm_qos.h>
+-
+-#include "tz_boost.h"
+-#include "tz_hotplug.h"
+-
+-static int tz_boost_users = 0;
+-static struct pm_qos_request tz_boost_qos;
+-static unsigned int cpu_boost_mask;
+-static DEFINE_MUTEX(tz_boost_lock);
+-
+-void tz_boost_set_boost_mask(unsigned int big_cpus_mask)
+-{
+-	cpu_boost_mask = big_cpus_mask;
+-}
+-
+-void tz_boost_enable(void)
+-{
+-	mutex_lock(&tz_boost_lock);
+-
+-	if (!tz_boost_users) {
+-		tz_hotplug_update_nwd_cpu_mask(cpu_boost_mask);
+-		pm_qos_add_request(&tz_boost_qos, TZ_BOOST_CPU_FREQ_MIN,
+-				TZ_BOOST_CPU_FREQ_MAX_DEFAULT_VALUE);
+-	}
+-
+-	tz_boost_users++;
+-
+-	mutex_unlock(&tz_boost_lock);
+-}
+-
+-void tz_boost_disable(void)
+-{
+-	mutex_lock(&tz_boost_lock);
+-
+-	tz_boost_users--;
+-	BUG_ON(tz_boost_users < 0);
+-
+-	if (!tz_boost_users) {
+-		pm_qos_remove_request(&tz_boost_qos);
+-		tz_hotplug_update_nwd_cpu_mask(0x0);
+-	}
+-
+-	mutex_unlock(&tz_boost_lock);
+-}
+diff --git a/drivers/misc/tzdev/tz_cma.c b/drivers/misc/tzdev/tz_cma.c
+deleted file mode 100644
+index 896dd43d9..000000000
+--- a/drivers/misc/tzdev/tz_cma.c
++++ /dev/null
+@@ -1,107 +0,0 @@
+-/*
+- * Copyright (C) 2012-2016 Samsung Electronics, Inc.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#include <linux/errno.h>	/* cma.h needs this */
+-#if defined(CONFIG_DMA_CMA)
+-#include <linux/dma-mapping.h>
+-#include <linux/dma-contiguous.h>
+-#elif defined(CONFIG_CMA)
+-#include <linux/cma.h>
+-#endif
+-#include <linux/dma-mapping.h>
+-#include <linux/device.h>
+-#include <linux/highmem.h>
+-#include <linux/mm.h>
+-
+-#include "sysdep.h"
+-#include "tzdev.h"
+-
+-static dma_addr_t tzdev_cma_addr = 0;
+-
+-#if defined(CONFIG_DMA_CMA)
+-static struct page *tzdev_page = NULL;
+-#endif /* CONFIG_DMA_CMA */
+-
+-int tzdev_cma_mem_register(void)
+-{
+-	void *ptr;
+-	struct page *p;
+-	unsigned long pfn;
+-
+-	if (!tzdev_cma_addr)
+-		return 0;
+-
+-	for (pfn = __phys_to_pfn(tzdev_cma_addr);
+-		pfn < __phys_to_pfn(tzdev_cma_addr +
+-			CONFIG_TZDEV_MEMRESSZ - CONFIG_TZDEV_MEMRESSZPROT);
+-		pfn++) {
+-		p = pfn_to_page(pfn);
+-		ptr = kmap(p);
+-		/*
+-		 * We can just invalidate here, but kernel doesn't
+-		 * export cache invalidation functions.
+-		 */
+-		__flush_dcache_area(ptr, PAGE_SIZE);
+-		kunmap(p);
+-	}
+-	outer_inv_range(tzdev_cma_addr, tzdev_cma_addr +
+-		CONFIG_TZDEV_MEMRESSZ - CONFIG_TZDEV_MEMRESSZPROT);
+-
+-	return tzdev_smc_mem_reg((unsigned long)__phys_to_pfn(tzdev_cma_addr),
+-		(unsigned long)(get_order(CONFIG_TZDEV_MEMRESSZ) + PAGE_SHIFT));
+-}
+-
+-void tzdev_cma_mem_init(struct device *dev)
+-{
+-#if defined(CONFIG_DMA_CMA)
+-	static struct page *tzdev_page = NULL;
+-
+-	tzdev_page = dma_alloc_from_contiguous(dev,
+-			(CONFIG_TZDEV_MEMRESSZ - CONFIG_TZDEV_MEMRESSZPROT) >> PAGE_SHIFT,
+-			get_order(CONFIG_TZDEV_MEMRESSZ));
+-	if (!tzdev_page) {
+-		tzdev_print(0, "Allocation CMA region failed;"
+-			" Memory will not be registered in SWd\n");
+-		return;
+-	}
+-	tzdev_cma_addr = page_to_phys(tzdev_page);
+-#elif defined(CONFIG_CMA)
+-	struct cma_info tzdev_cma_info;
+-
+-	if (cma_info(&tzdev_cma_info, dev, NULL) < 0) {
+-		tzdev_print(0, "Getting CMA info failed;"
+-			" Memory will not be registered in SWd\n");
+-		return;
+-	}
+-	tzdev_cma_addr = cma_alloc(dev, NULL,
+-		tzdev_cma_info.total_size, 0);
+-#endif /* CONFIG_CMA */
+-	if (!tzdev_cma_addr || IS_ERR_VALUE(tzdev_cma_addr)) {
+-		tzdev_print(0, "Allocation CMA region failed;"
+-			" Memory will not be registered in SWd\n");
+-		return;
+-	}
+-}
+-
+-void tzdev_cma_mem_release(struct device *dev)
+-{
+-	if (tzdev_cma_addr) {
+-#if defined(CONFIG_DMA_CMA)
+-		dma_release_from_contiguous(dev, tzdev_page,
+-				(CONFIG_TZDEV_MEMRESSZ - CONFIG_TZDEV_MEMRESSZPROT) >> PAGE_SHIFT);
+-#elif defined(CONFIG_CMA)
+-		cma_free(tzdev_cma_addr);
+-#endif
+-	}
+-	tzdev_cma_addr = 0;
+-}
+diff --git a/drivers/misc/tzdev/tz_hotplug.c b/drivers/misc/tzdev/tz_hotplug.c
+deleted file mode 100644
+index 53157f3f8..000000000
+--- a/drivers/misc/tzdev/tz_hotplug.c
++++ /dev/null
+@@ -1,149 +0,0 @@
+-/*
+- * Copyright (C) 2012-2017, Samsung Electronics Co., Ltd.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#include <linux/completion.h>
+-#include <linux/cpu.h>
+-#include <linux/cpumask.h>
+-#include <linux/kthread.h>
+-#include <linux/seqlock.h>
+-
+-#include "sysdep.h"
+-#include "tz_hotplug.h"
+-#include "tz_iwservice.h"
+-#include "tzdev.h"
+-
+-static DECLARE_COMPLETION(tz_hotplug_comp);
+-
+-static cpumask_t nwd_cpu_mask;
+-static unsigned int tzdev_hotplug_run;
+-static DEFINE_SEQLOCK(tzdev_hotplug_lock);
+-
+-static int tz_hotplug_callback(struct notifier_block *nfb,
+-			unsigned long action, void *hcpu);
+-
+-static struct notifier_block tz_hotplug_notifier = {
+-	.notifier_call = tz_hotplug_callback,
+-};
+-
+-void tz_hotplug_notify_swd_cpu_mask_update(void)
+-{
+-	complete(&tz_hotplug_comp);
+-}
+-
+-static void tz_hotplug_cpus_up(cpumask_t mask)
+-{
+-	int cpu;
+-
+-	for_each_cpu_mask(cpu, mask)
+-		if (!cpu_online(cpu)) {
+-			tzdev_print(0, "tzdev: enable cpu%d\n", cpu);
+-			cpu_up(cpu);
+-		}
+-}
+-
+-void tz_hotplug_update_nwd_cpu_mask(unsigned long new_mask)
+-{
+-	cpumask_t new_cpus_mask;
+-	unsigned long new_mask_tmp = new_mask;
+-
+-	write_seqlock(&tzdev_hotplug_lock);
+-
+-	cpumask_copy(&nwd_cpu_mask, to_cpumask(&new_mask_tmp));
+-
+-	write_sequnlock(&tzdev_hotplug_lock);
+-
+-	cpumask_andnot(&new_cpus_mask, to_cpumask(&new_mask_tmp), cpu_online_mask);
+-
+-	tz_hotplug_cpus_up(new_cpus_mask);
+-}
+-
+-static int tz_hotplug_cpu(void *data)
+-{
+-	int ret, seq;
+-	cpumask_t new_cpu_mask;
+-	cpumask_t nwd_cpu_mask_local;
+-	unsigned long sk_cpu_mask;
+-
+-	while (tzdev_hotplug_run) {
+-		ret = wait_for_completion_interruptible(&tz_hotplug_comp);
+-
+-		do {
+-			seq = read_seqbegin(&tzdev_hotplug_lock);
+-			cpumask_copy(&nwd_cpu_mask_local, &nwd_cpu_mask);
+-		} while (read_seqretry(&tzdev_hotplug_lock, seq));
+-
+-		sk_cpu_mask = tz_iwservice_get_cpu_mask();
+-		cpumask_or(&new_cpu_mask, to_cpumask(&sk_cpu_mask), &nwd_cpu_mask_local);
+-
+-		tz_hotplug_cpus_up(new_cpu_mask);
+-	}
+-
+-	return 0;
+-}
+-
+-static int tz_hotplug_callback(struct notifier_block *nfb,
+-			unsigned long action, void *hcpu)
+-{
+-	int seq, set;
+-	unsigned long sk_cpu_mask;
+-	cpumask_t swd_cpu_mask;
+-
+-	if (action == CPU_DOWN_PREPARE) {
+-		do {
+-			sk_cpu_mask = tz_iwservice_get_cpu_mask();
+-			cpumask_copy(&swd_cpu_mask, to_cpumask(&sk_cpu_mask));
+-			seq = read_seqbegin(&tzdev_hotplug_lock);
+-			set = cpu_isset((unsigned long)hcpu, swd_cpu_mask);
+-			set |= cpu_isset((unsigned long)hcpu, nwd_cpu_mask);
+-		} while (read_seqretry(&tzdev_hotplug_lock, seq));
+-
+-		if (set) {
+-			tzdev_print(0, "deny cpu%ld shutdown\n", (unsigned long) hcpu);
+-			return NOTIFY_BAD;
+-		}
+-	}
+-
+-	return NOTIFY_OK;
+-}
+-
+-static int tz_hotplug_cpu_down_callback(unsigned int cpu)
+-{
+-	void *hcpu = (void *)(long)cpu;
+-
+-	return tz_hotplug_callback(&tz_hotplug_notifier, CPU_DOWN_PREPARE, hcpu);
+-}
+-
+-int tz_hotplug_init(void)
+-{
+-	void *th;
+-
+-	sysdep_register_cpu_notifier(&tz_hotplug_notifier,
+-		NULL,
+-		tz_hotplug_cpu_down_callback);
+-
+-	tzdev_hotplug_run = 1;
+-	th = kthread_run(tz_hotplug_cpu, NULL, "tzdev_hotplug");
+-	if (IS_ERR(th)) {
+-		printk("Can't start tzdev_cpu_hotplug thread\n");
+-		return PTR_ERR(th);
+-	}
+-	return 0;
+-}
+-
+-void tz_hotplug_exit(void)
+-{
+-	tzdev_hotplug_run = 0;
+-	complete(&tz_hotplug_comp);
+-
+-	sysdep_unregister_cpu_notifier(&tz_hotplug_notifier);
+-}
+diff --git a/drivers/misc/tzdev/tz_kthread_pool_notifier.c b/drivers/misc/tzdev/tz_kthread_pool_notifier.c
+deleted file mode 100644
+index b060b49d9..000000000
+--- a/drivers/misc/tzdev/tz_kthread_pool_notifier.c
++++ /dev/null
+@@ -1,324 +0,0 @@
+-/*
+- * Copyright (C) 2012-2017, Samsung Electronics Co., Ltd.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#include <linux/atomic.h>
+-#include <linux/completion.h>
+-#include <linux/cpu.h>
+-#include <linux/cpumask.h>
+-#include <linux/err.h>
+-#include <linux/kthread.h>
+-#include <linux/list.h>
+-#include <linux/module.h>
+-#include <linux/percpu.h>
+-#include <linux/sched.h>
+-#include <linux/slab.h>
+-#include <linux/smp.h>
+-#include <linux/version.h>
+-
+-#include "sysdep.h"
+-#include "tzdev.h"
+-#include "tzlog.h"
+-#include "tz_iwservice.h"
+-#include "tz_mem.h"
+-
+-enum {
+-	KTHREAD_SHOULD_SLEEP,
+-	KTHREAD_SHOULD_RUN,
+-	KTHREAD_SHOULD_STOP,
+-};
+-
+-static atomic_t tz_kthread_pool_fini_done = ATOMIC_INIT(0);
+-
+-static DEFINE_PER_CPU(struct task_struct *, worker);
+-static DECLARE_WAIT_QUEUE_HEAD(tz_cmd_waitqueue);
+-static atomic_t tz_nr_cmds = ATOMIC_INIT(0);
+-
+-static int tz_kthread_pool_cpu_callback(struct notifier_block *nfb, unsigned long action, void *hcpu);
+-
+-static struct notifier_block tz_cpu_notifier = {
+-	.notifier_call = tz_kthread_pool_cpu_callback,
+-};
+-
+-static int tz_kthread_pool_cmd_get(void)
+-{
+-	return atomic_dec_if_positive(&tz_nr_cmds) >= 0;
+-}
+-
+-static int tz_kthread_pool_should_wake(unsigned long cpu)
+-{
+-	unsigned long sk_cpu_mask;
+-	cpumask_t cpu_mask;
+-	cpumask_t outstanding_cpu_mask;
+-	cpumask_t requested_cpu_mask;
+-
+-	if (kthread_should_stop()) {
+-		tzdev_kthread_info("Requested kthread stop on cpu = %lx\n", cpu);
+-		return KTHREAD_SHOULD_STOP;
+-	}
+-
+-	sk_cpu_mask = tz_iwservice_get_cpu_mask();
+-
+-	cpumask_copy(&requested_cpu_mask, to_cpumask(&sk_cpu_mask));
+-	cpumask_and(&cpu_mask, &requested_cpu_mask, cpu_online_mask);
+-	cpumask_andnot(&outstanding_cpu_mask, &requested_cpu_mask, &cpu_mask);
+-
+-	tzdev_kthread_info("cpu mask iwservice = %lx\n",
+-			sk_cpu_mask);
+-	tzdev_kthread_info("cpu mask requested = %*pb\n",
+-			cpumask_pr_args(&requested_cpu_mask));
+-	tzdev_kthread_info("cpu mask effective = %*pb\n",
+-			cpumask_pr_args(&cpu_mask));
+-	tzdev_kthread_info("cpu mask outstanding = %*pb\n",
+-			cpumask_pr_args(&outstanding_cpu_mask));
+-
+-	if (cpu_isset(cpu, cpu_mask)) {
+-		tzdev_kthread_debug("Direct cpu hit = %lu\n", cpu);
+-		tz_kthread_pool_cmd_get();
+-		return KTHREAD_SHOULD_RUN;
+-	} else if (!cpumask_empty(&outstanding_cpu_mask)) {
+-		tzdev_kthread_debug("No proper cpus to satisfy requested affinity\n");
+-		tz_kthread_pool_cmd_get();
+-		return KTHREAD_SHOULD_RUN;
+-	}
+-
+-	if (tz_kthread_pool_cmd_get()) {
+-		tzdev_kthread_debug("Handle initial cmd on cpu = %lu\n", cpu);
+-		return KTHREAD_SHOULD_RUN;
+-	}
+-
+-	return KTHREAD_SHOULD_SLEEP;
+-}
+-
+-static int tz_kthread_pool_wake_function(wait_queue_t *wait, unsigned int mode, int sync,
+-				  void *key)
+-{
+-	unsigned long cpu = (unsigned long)key;
+-
+-	/*
+-	 * Avoid a wakeup if enter to SWd should be done from
+-	 * user thread context
+-	 */
+-	if (cpu == raw_smp_processor_id())
+-		return 0;
+-	return autoremove_wake_function(wait, mode, sync, key);
+-}
+-
+-static int tz_kthread_pool_wait_for_event(unsigned long cpu)
+-{
+-	int ret;
+-	DEFINE_WAIT_FUNC(wait, tz_kthread_pool_wake_function);
+-
+-	for (;;) {
+-		prepare_to_wait(&tz_cmd_waitqueue, &wait, TASK_UNINTERRUPTIBLE);
+-		ret = tz_kthread_pool_should_wake(cpu);
+-		if (ret != KTHREAD_SHOULD_SLEEP)
+-			break;
+-		schedule();
+-	}
+-	finish_wait(&tz_cmd_waitqueue, &wait);
+-
+-	return ret;
+-}
+-
+-static void tz_kthread_pool_wake_up_all_but(unsigned long cpu)
+-{
+-	__wake_up(&tz_cmd_waitqueue, TASK_NORMAL, 0, (void *)cpu);
+-}
+-
+-void tz_kthread_pool_wake_up_all(void)
+-{
+-	tz_kthread_pool_wake_up_all_but(NR_CPUS);
+-}
+-
+-static int tz_worker_handler(void *arg)
+-{
+-	unsigned long cpu = (unsigned long)arg;
+-
+-	tzdev_kthread_info("Kthread on CPU %lu is alive.\n", cpu);
+-
+-	while (!kthread_should_stop()) {
+-		int ret;
+-
+-		ret = tz_kthread_pool_wait_for_event(cpu);
+-
+-		switch (ret) {
+-		case KTHREAD_SHOULD_STOP:
+-			goto out;
+-		case KTHREAD_SHOULD_RUN:
+-			if (!kthread_should_stop())
+-				WARN_ON(cpu != raw_smp_processor_id());
+-			else
+-				tzdev_kthread_info("Kthread on CPU %lu should stop but already got command\n", cpu);
+-
+-			tzdev_kthread_debug("Enter SWd from kthread on cpu = %lu\n", cpu);
+-			tzdev_smc_schedule();
+-			tzdev_kthread_debug("Exit SWd from kthread on cpu = %lu\n", cpu);
+-			break;
+-		default:
+-			BUG();
+-		}
+-	}
+-out:
+-	tzdev_kthread_info("Kthread on CPU %lu is stopped.\n", cpu);
+-
+-	return 0;
+-}
+-
+-static int tz_kthread_pool_cpu_callback(struct notifier_block *nfb, unsigned long action, void *hcpu)
+-{
+-	struct task_struct *t = NULL;
+-	unsigned long cpu = (unsigned long)(hcpu);
+-
+-#ifndef CONFIG_TZDEV_SK_MULTICORE
+-	if (cpu >= NR_SW_CPU_IDS)
+-		return NOTIFY_DONE;
+-#endif /* CONFIG_TZDEV_SK_MULTICORE */
+-
+-	switch (action) {
+-	case CPU_UP_PREPARE:
+-		t = kthread_create_on_node(tz_worker_handler,
+-				hcpu, cpu_to_node(cpu),
+-				"worker thread/%ld", cpu);
+-		if (IS_ERR(t)) {
+-			tzdev_kthread_error("Failed to create worker thread on cpu %ld, error %ld\n",
+-					cpu, PTR_ERR(t));
+-			return notifier_from_errno(PTR_ERR(t));
+-		}
+-		kthread_bind(t, cpu);
+-		per_cpu(worker, cpu) = t;
+-		tzdev_kthread_debug("Created kthread on cpu = %lu\n", cpu);
+-		break;
+-	case CPU_ONLINE:
+-		wake_up_process(per_cpu(worker, cpu));
+-		break;
+-#ifdef CONFIG_HOTPLUG_CPU
+-	case CPU_UP_CANCELED:
+-		kthread_bind(per_cpu(worker, cpu), cpumask_any(cpu_online_mask));
+-		tzdev_kthread_debug("Unbinded kthread from cpu = %lu\n", cpu);
+-		/* fall through */
+-	case CPU_DEAD:
+-	case CPU_DEAD_FROZEN:
+-		if (!per_cpu(worker, cpu))
+-			break;
+-		kthread_stop(per_cpu(worker, cpu));
+-		per_cpu(worker, cpu) = NULL;
+-		tzdev_kthread_debug("Request to stop kthread on cpu = %lu\n", cpu);
+-		break;
+-#endif /* CONFIG_HOTPLUG_CPU */
+-	}
+-
+-	return NOTIFY_OK;
+-}
+-
+-static int tz_kthread_pool_cpu_up_callback(unsigned int cpu)
+-{
+-	int err;
+-	void *hcpu = (void *)(long)cpu;
+-
+-	err = tz_kthread_pool_cpu_callback(&tz_cpu_notifier, CPU_UP_PREPARE, hcpu);
+-	BUG_ON(err != NOTIFY_OK && err != NOTIFY_DONE);
+-
+-	tz_kthread_pool_cpu_callback(&tz_cpu_notifier, CPU_ONLINE, hcpu);
+-
+-	return 0;
+-}
+-
+-static int tz_kthread_pool_cpu_down_callback(unsigned int cpu)
+-{
+-	void *hcpu = (void *)(long)cpu;
+-
+-	tz_kthread_pool_cpu_callback(&tz_cpu_notifier, CPU_UP_CANCELED, hcpu);
+-
+-	return 0;
+-}
+-
+-int tz_kthread_pool_init(void)
+-{
+-	int err;
+-	/* Only NR_SW_CPU_IDS workers exist (1 unless SK_MULTICORE); the
+-	 * callback rejects every cpu >= NR_SW_CPU_IDS with NOTIFY_DONE, so
+-	 * always bring up cpu 0 instead of whichever cpu we happen to run on
+-	 * (a module loaded from a shell can be on any cpu and would BUG). */
+-	void *cpu = (void *)0;
+-
+-	err = tz_kthread_pool_cpu_callback(&tz_cpu_notifier, CPU_UP_PREPARE, cpu);
+-	BUG_ON(err != NOTIFY_OK && err != NOTIFY_DONE);
+-
+-	tz_kthread_pool_cpu_callback(&tz_cpu_notifier, CPU_ONLINE, cpu);
+-
+-	sysdep_register_cpu_notifier(&tz_cpu_notifier,
+-		tz_kthread_pool_cpu_up_callback,
+-		tz_kthread_pool_cpu_down_callback);
+-
+-	return 0;
+-}
+-
+-
+-void tz_kthread_pool_fini(void)
+-{
+-	unsigned int cpu;
+-	struct task_struct *t;
+-
+-	if (atomic_cmpxchg(&tz_kthread_pool_fini_done, 0, 1))
+-		return;
+-
+-	sysdep_unregister_cpu_notifier(&tz_cpu_notifier);
+-
+-	for_each_possible_cpu(cpu) {
+-		t = per_cpu(worker, cpu);
+-		if (t) {
+-			per_cpu(worker, cpu) = NULL;
+-			kthread_stop(t);
+-		}
+-	}
+-}
+-
+-void tz_kthread_pool_cmd_send(void)
+-{
+-	atomic_inc(&tz_nr_cmds);
+-	tz_kthread_pool_wake_up_all();
+-}
+-
+-void tz_kthread_pool_enter_swd(void)
+-{
+-#ifdef CONFIG_TZDEV_SK_MULTICORE
+-	unsigned long cpu;
+-	unsigned long sk_cpu_mask;
+-	unsigned long sk_user_cpu_mask;
+-	cpumask_t requested_cpu_mask;
+-	cpumask_t requested_user_cpu_mask;
+-
+-	sk_cpu_mask = tz_iwservice_get_cpu_mask();
+-	smp_rmb();
+-	sk_user_cpu_mask = tz_iwservice_get_user_cpu_mask();
+-
+-	cpumask_copy(&requested_cpu_mask, to_cpumask(&sk_cpu_mask));
+-	cpumask_copy(&requested_user_cpu_mask, to_cpumask(&sk_user_cpu_mask));
+-
+-	cpu = get_cpu();
+-	if (!sk_user_cpu_mask || cpu_isset(cpu, requested_user_cpu_mask) ||
+-			cpu_isset(cpu, requested_cpu_mask)) {
+-		tz_kthread_pool_wake_up_all_but(cpu);
+-
+-		tzdev_kthread_debug("Enter SWd directly on cpu = %lu\n", cpu);
+-		tzdev_smc_schedule();
+-		tzdev_kthread_debug("Exit SWd directly on cpu = %lu\n", cpu);
+-	} else {
+-		tz_kthread_pool_cmd_send();
+-	}
+-	put_cpu();
+-
+-#else /* CONFIG_TZDEV_SK_MULTICORE */
+-	tz_kthread_pool_cmd_send();
+-#endif /* CONFIG_TZDEV_SK_MULTICORE */
+-}
+diff --git a/drivers/misc/tzdev/tz_msm_platform.c b/drivers/misc/tzdev/tz_msm_platform.c
+deleted file mode 100644
+index d9d4f9441..000000000
+--- a/drivers/misc/tzdev/tz_msm_platform.c
++++ /dev/null
+@@ -1,648 +0,0 @@
+-/*
+- * Copyright (C) 2012-2018, Samsung Electronics Co., Ltd.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#include <linux/atomic.h>
+-#include <linux/clk.h>
+-#include <linux/device.h>
+-#include <linux/err.h>
+-#include <linux/hrtimer.h>
+-#include <linux/kernel.h>
+-#include <linux/module.h>
+-#include <linux/mutex.h>
+-#include <linux/of.h>
+-#include <linux/platform_device.h>
+-#include <linux/suspend.h>
+-#include <linux/timer.h>
+-#include <linux/workqueue.h>
+-
+-#if defined(CONFIG_ARCH_MSM) && defined(CONFIG_MSM_SCM)
+-#if defined(CONFIG_ARCH_MSM8939) || defined(CONFIG_ARCH_MSM8996)
+-#include <asm/cacheflush.h>
+-#include <soc/qcom/scm.h>
+-#include <soc/qcom/qseecomi.h>
+-#else
+-#error "Unsupported target! The only MSM8996 and MSM8939 are supported for Qualcomm chipset"
+-#endif
+-#endif
+-
+-#include "tzdev.h"
+-#include "tzlog.h"
+-#include "tz_iwlog.h"
+-#include "tz_platform.h"
+-#include "tz_kthread_pool.h"
+-
+-/* Define a tzdev device structure for use with dev_debug() etc */
+-static struct device_driver tzdev_drv = {
+-	.name = "tzdev"
+-};
+-
+-static struct device tzd = {
+-	.driver = &tzdev_drv
+-};
+-
+-static struct device *tzdev_dev = &tzd;
+-
+-#define QSEE_CE_CLK_100MHZ	100000000
+-
+-#define QSEE_CLK_ON             0x1
+-#define QSEE_CLK_OFF            0x0
+-
+-/* svc_id and cmd_id to call QSEE 3-rd party smc handler */
+-#define TZ_SVC_EXECUTIVE_EXT		250
+-#define TZ_CMD_ID_EXEC_SMC_EXT		1
+-
+-#define SCM_V2_EBUSY			-12
+-
+-#define SCM_TZM_FNID(s, c) (((((s) & 0xFF) << 8) | ((c) & 0xFF)) | 0x33000000)
+-
+-#define TZ_EXECUTIVE_EXT_ID_PARAM_ID \
+-		TZ_SYSCALL_CREATE_PARAM_ID_4( \
+-		TZ_SYSCALL_PARAM_TYPE_BUF_RW, TZ_SYSCALL_PARAM_TYPE_VAL,\
+-		TZ_SYSCALL_PARAM_TYPE_BUF_RW, TZ_SYSCALL_PARAM_TYPE_VAL)
+-
+-static struct workqueue_struct *tzdev_msm_workq;
+-
+-struct tzdev_msm_work {
+-	struct work_struct work;
+-	struct completion done;
+-	int ret;
+-	union {
+-		unsigned long val;
+-		void *ptr;
+-	} data;
+-};
+-
+-struct tzdev_msm_msg {
+-	uint32_t p0;
+-	uint32_t p1;
+-	uint32_t p2;
+-	uint32_t p3;
+-	uint32_t p4;
+-	uint32_t p5;
+-	uint32_t p6;
+-	__s64 tv_sec;
+-	__s32 tv_nsec;
+-	uint32_t crypto_clk;
+-};
+-
+-struct tzdev_msm_ret_msg {
+-	uint32_t p0;
+-	uint32_t p1;
+-	uint32_t p2;
+-	uint32_t p3;
+-	uint32_t timer_remains_ms;
+-};
+-
+-#if defined(CONFIG_TZDEV_QC_CRYPTO_CLOCKS_MANAGEMENT)
+-static int tzdev_qc_pm_clock_enable(void);
+-static void tzdev_qc_pm_clock_disable(void);
+-
+-static struct clk *tzdev_core_src = NULL;
+-static struct clk *tzdev_core_clk = NULL;
+-static struct clk *tzdev_iface_clk = NULL;
+-static struct clk *tzdev_bus_clk = NULL;
+-static DEFINE_MUTEX(tzdev_qc_clk_mutex);
+-static int tzdev_qc_clk_users = 0;
+-#endif /* CONFIG_TZDEV_QC_CRYPTO_CLOCKS_MANAGEMENT */
+-
+-#if defined(CONFIG_TZDEV_QC_CRYPTO_CLOCKS_USR_MNG)
+-static unsigned long tzdev_qc_clk = QSEE_CLK_OFF;
+-#else /* CONFIG_TZDEV_QC_CRYPTO_CLOCKS_USR_MNG */
+-static unsigned long tzdev_qc_clk = QSEE_CLK_ON;
+-#endif /* CONFIG_TZDEV_QC_CRYPTO_CLOCKS_USR_MNG */
+-
+-static DEFINE_MUTEX(tzdev_init_seq_mutex);
+-
+-static ssize_t tzdev_run_init_sequence_store(struct device *dev,
+-		struct device_attribute *attr, const char *buf, size_t count)
+-{
+-	ssize_t ret;
+-
+-	(void) dev;
+-	(void) attr;
+-	(void) buf;
+-
+-	mutex_lock(&tzdev_init_seq_mutex);
+-	ret = tzdev_run_init_sequence();
+-	mutex_unlock(&tzdev_init_seq_mutex);
+-
+-	if (ret)
+-		return ret;
+-
+-	return count;
+-}
+-
+-static DEVICE_ATTR(init_seq, S_IWUSR | S_IWGRP, NULL, tzdev_run_init_sequence_store);
+-
+-#define BF_SMC_SUCCESS		0
+-#define BF_SMC_INTERRUPTED	1
+-#define BF_SMC_KERNEL_PANIC	2
+-
+-DEFINE_MUTEX(tzdev_smc_lock);
+-
+-struct hrtimer tzdev_get_event_timer;
+-
+-static enum hrtimer_restart tzdev_get_event_timer_handler(struct hrtimer *timer)
+-{
+-	tz_kthread_pool_cmd_send();
+-
+-	return HRTIMER_NORESTART;
+-}
+-
+-static int tzdev_scm_call(struct tzdev_smc_data *data)
+-{
+-	struct tzdev_msm_msg msm_msg = {
+-		data->args[0], data->args[1], data->args[2], data->args[3], data->args[4],
+-		data->args[5], data->args[6], 0, 0, tzdev_qc_clk
+-	};
+-	struct tzdev_msm_ret_msg ret_msg = {0, 0, 0, 0, 0};
+-	struct scm_desc desc = {0};
+-	struct timespec ts;
+-	void *scm_buf;
+-	int ret;
+-
+-	BUG_ON(raw_smp_processor_id() != 0);
+-
+-	scm_buf = kzalloc(PAGE_ALIGN(sizeof(msm_msg)), GFP_KERNEL);
+-	if (!scm_buf)
+-		return -ENOMEM;
+-
+-	getnstimeofday(&ts);
+-	msm_msg.tv_sec = ts.tv_sec;
+-	msm_msg.tv_nsec = ts.tv_nsec;
+-	memcpy(scm_buf, &msm_msg, sizeof(msm_msg));
+-	dmac_flush_range(scm_buf, (unsigned char *)scm_buf + sizeof(msm_msg));
+-
+-	desc.arginfo = TZ_EXECUTIVE_EXT_ID_PARAM_ID;
+-	desc.args[0] = virt_to_phys(scm_buf);
+-	desc.args[1] = sizeof(msm_msg);
+-	desc.args[2] = virt_to_phys(scm_buf);
+-	desc.args[3] = sizeof(ret_msg);
+-
+-	mutex_lock(&tzdev_smc_lock);
+-	hrtimer_cancel(&tzdev_get_event_timer);
+-
+-#if defined(CONFIG_TZDEV_QC_CRYPTO_CLOCKS_MANAGEMENT) && !defined(CONFIG_TZDEV_QC_CRYPTO_CLOCKS_USR_MNG)
+-	ret = tzdev_qc_pm_clock_enable();
+-	if (ret)
+-		goto out;
+-#endif
+-
+-	do {
+-		ret = scm_call2(SCM_TZM_FNID(TZ_SVC_EXECUTIVE_EXT,
+-				TZ_CMD_ID_EXEC_SMC_EXT), &desc);
+-	} while (!ret && desc.ret[0] == BF_SMC_INTERRUPTED);
+-
+-#if defined(CONFIG_TZDEV_QC_CRYPTO_CLOCKS_MANAGEMENT) && !defined(CONFIG_TZDEV_QC_CRYPTO_CLOCKS_USR_MNG)
+-	tzdev_qc_pm_clock_disable();
+-#endif
+-
+-	if (ret) {
+-		tzdev_print(0, "scm_call() failed: %d\n", ret);
+-		if (ret == SCM_V2_EBUSY)
+-			ret = -EBUSY;
+-		goto out;
+-	}
+-
+-	if (desc.ret[0] == BF_SMC_KERNEL_PANIC) {
+-		static unsigned int panic_msg_printed;
+-
+-		tz_iwlog_read_buffers();
+-
+-		if (!panic_msg_printed) {
+-			tzdev_print(0, "Secure kernel panicked\n");
+-			panic_msg_printed = 1;
+-		}
+-
+-#if defined(CONFIG_TZDEV_SWD_PANIC_IS_CRITICAL)
+-		panic("Secure kernel panicked\n");
+-#else
+-		ret = -EIO;
+-		goto out;
+-#endif
+-	}
+-
+-	dmac_flush_range(scm_buf, (unsigned char *)scm_buf + sizeof(ret_msg));
+-	memcpy(&ret_msg, scm_buf, sizeof(ret_msg));
+-
+-	if (ret_msg.timer_remains_ms) {
+-		unsigned long secs;
+-		unsigned long nsecs;
+-		secs = ret_msg.timer_remains_ms / MSEC_PER_SEC;
+-		nsecs = (ret_msg.timer_remains_ms % MSEC_PER_SEC) * NSEC_PER_MSEC;
+-
+-		hrtimer_start(&tzdev_get_event_timer,
+-				ktime_set(secs, nsecs), HRTIMER_MODE_REL);
+-	}
+-
+-out:
+-	mutex_unlock(&tzdev_smc_lock);
+-
+-	kfree(scm_buf);
+-
+-	data->args[0] = ret_msg.p0;
+-	data->args[1] = ret_msg.p1;
+-	data->args[2] = ret_msg.p2;
+-	data->args[3] = ret_msg.p3;
+-
+-	return ret;
+-}
+-
+-static void tzdev_smc_call_routed(struct work_struct *work)
+-{
+-	struct tzdev_msm_work *msm_work = container_of(work, struct tzdev_msm_work, work);
+-
+-	msm_work->ret = tzdev_scm_call(msm_work->data.ptr);
+-
+-	complete(&msm_work->done);
+-}
+-
+-int tzdev_platform_smc_call(struct tzdev_smc_data *data)
+-{
+-	struct tzdev_msm_work msm_work;
+-
+-	/* If current smc request is schedulable one then it's guaranteed
+-	 * that request done via kernel worker thread pinned to cpu 0
+-	 * and such request could be invoked directly.
+-	 * Otherwise it must be routed to cpu 0.
+-	 */
+-	if (likely(data->args[0] == TZDEV_SMC_SCHEDULE))
+-		return tzdev_scm_call(data);
+-
+-	INIT_WORK_ONSTACK(&msm_work.work, tzdev_smc_call_routed);
+-	init_completion(&msm_work.done);
+-	msm_work.data.ptr = data;
+-
+-	BUG_ON(!queue_work_on(0, tzdev_msm_workq, &msm_work.work));
+-
+-	wait_for_completion(&msm_work.done);
+-
+-	return msm_work.ret;
+-}
+-
+-#if defined(CONFIG_TZDEV_QC_CRYPTO_CLOCKS_MANAGEMENT)
+-static int tzdev_qc_pm_clock_initialize(void)
+-{
+-	int ret = 0;
+-	int freq_val = 0;
+-#if defined(CONFIG_ARCH_MSM8939)
+-	const char *prop_name = "qcom,freq-val";
+-#else /* CONFIG_ARCH_MSM8939 */
+-	const char *prop_name = "qcom,ce-opp-freq";
+-#endif /* CONFIG_ARCH_MSM8939 */
+-
+-	tzdev_core_src = clk_get(tzdev_dev, "core_clk_src");
+-	if (IS_ERR(tzdev_core_src)) {
+-		tzdev_print(0, "no tzdev_core_src, ret = %d\n", ret);
+-		ret = PTR_ERR(tzdev_core_src);
+-		goto error;
+-	}
+-	if (of_property_read_u32(tzdev_dev->of_node, prop_name, &freq_val)) {
+-		freq_val = QSEE_CE_CLK_100MHZ;
+-		tzdev_print(0, "Unable to get frequency value from \"%s\" property. " \
+-			       "Set default: %d\n", prop_name, freq_val);
+-	}
+-	ret = clk_set_rate(tzdev_core_src, freq_val);
+-	if (ret) {
+-		tzdev_print(0, "clk_set_rate failed, ret = %d\n", ret);
+-		ret = -EIO;
+-		goto put_core_src_clk;
+-	}
+-
+-	tzdev_core_clk = clk_get(tzdev_dev, "core_clk");
+-	if (IS_ERR(tzdev_core_clk)) {
+-		tzdev_print(0, "no tzdev_core_clk\n");
+-		ret = PTR_ERR(tzdev_core_clk);
+-		goto clear_core_clk;
+-	}
+-	tzdev_iface_clk = clk_get(tzdev_dev, "iface_clk");
+-	if (IS_ERR(tzdev_iface_clk)) {
+-		tzdev_print(0, "no tzdev_iface_clk\n");
+-		ret = PTR_ERR(tzdev_iface_clk);
+-		goto put_core_clk;
+-	}
+-	tzdev_bus_clk = clk_get(tzdev_dev, "bus_clk");
+-	if (IS_ERR(tzdev_bus_clk)) {
+-		tzdev_print(0, "no tzdev_bus_clk\n");
+-		ret = PTR_ERR(tzdev_bus_clk);
+-		goto put_iface_clk;
+-	}
+-
+-	tzdev_print(0, "Got QC HW crypto clks\n");
+-	return ret;
+-
+-put_iface_clk:
+-	clk_put(tzdev_iface_clk);
+-	tzdev_bus_clk = NULL;
+-
+-put_core_clk:
+-	clk_put(tzdev_core_clk);
+-	tzdev_iface_clk = NULL;
+-
+-clear_core_clk:
+-	tzdev_core_clk = NULL;
+-
+-put_core_src_clk:
+-	clk_put(tzdev_core_src);
+-
+-error:
+-	tzdev_core_src = NULL;
+-
+-	return ret;
+-}
+-
+-static void tzdev_qc_pm_clock_finalize(void)
+-{
+-	clk_put(tzdev_bus_clk);
+-	clk_put(tzdev_iface_clk);
+-	clk_put(tzdev_core_clk);
+-	clk_put(tzdev_core_src);
+-}
+-#endif /* CONFIG_TZDEV_QC_CRYPTO_CLOCKS_MANAGEMENT */
+-
+-static int tzdev_qc_probe(struct platform_device *pdev)
+-{
+-	tzdev_dev->of_node = pdev->dev.of_node;
+-
+-#if defined(CONFIG_TZDEV_QC_CRYPTO_CLOCKS_MANAGEMENT)
+-	tzdev_qc_pm_clock_initialize();
+-#endif /* CONFIG_TZDEV_QC_CRYPTO_CLOCKS_MANAGEMENT */
+-
+-	hrtimer_init(&tzdev_get_event_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+-	tzdev_get_event_timer.function = tzdev_get_event_timer_handler;
+-
+-	return 0;
+-}
+-
+-static int tzdev_qc_remove(struct platform_device *pdev)
+-{
+-#if defined(CONFIG_TZDEV_QC_CRYPTO_CLOCKS_MANAGEMENT)
+-	tzdev_qc_pm_clock_finalize();
+-#endif /* CONFIG_TZDEV_QC_CRYPTO_CLOCKS_MANAGEMENT */
+-
+-	hrtimer_cancel(&tzdev_get_event_timer);
+-
+-	return 0;
+-}
+-
+-static int tzdev_qc_suspend(struct platform_device *pdev, pm_message_t state)
+-{
+-	return 0;
+-}
+-
+-static int tzdev_qc_resume(struct platform_device *pdev)
+-{
+-	return 0;
+-}
+-
+-struct of_device_id tzdev_qc_match[] = {
+-	{
+-		.compatible = "qcom,tzd",
+-	},
+-	{}
+-};
+-
+-struct platform_driver tzdev_qc_plat_driver = {
+-	.probe = tzdev_qc_probe,
+-	.remove = tzdev_qc_remove,
+-	.suspend = tzdev_qc_suspend,
+-	.resume = tzdev_qc_resume,
+-
+-	.driver = {
+-		.name = "tzdev",
+-		.owner = THIS_MODULE,
+-		.of_match_table = tzdev_qc_match,
+-	},
+-};
+-
+-#if defined(CONFIG_TZDEV_QC_CRYPTO_CLOCKS_MANAGEMENT)
+-static int tzdev_qc_pm_clock_enable(void)
+-{
+-	int ret;
+-
+-	mutex_lock(&tzdev_qc_clk_mutex);
+-
+-	ret = clk_prepare_enable(tzdev_core_clk);
+-	if (ret) {
+-		tzdev_print(0, "failed to enable core clk, ret=%d\n", ret);
+-		goto out;
+-	}
+-
+-	ret = clk_prepare_enable(tzdev_iface_clk);
+-	if (ret) {
+-		tzdev_print(0, "failed to enable iface clk, ret=%d\n", ret);
+-		goto unprepare_core_clk;
+-	}
+-
+-	ret = clk_prepare_enable(tzdev_bus_clk);
+-	if (ret) {
+-		tzdev_print(0, "failed to enable bus clk, ret=%d\n\n", ret);
+-		goto unprepare_iface_clk;
+-	}
+-
+-	tzdev_qc_clk_users++;
+-
+-#if defined(CONFIG_TZDEV_QC_CRYPTO_CLOCKS_USR_MNG)
+-	if (tzdev_qc_clk_users == 1)
+-		tzdev_qc_clk = QSEE_CLK_ON;
+-#endif /* CONFIG_TZDEV_QC_CRYPTO_CLOCKS_USR_MNG */
+-
+-	goto out;
+-
+-unprepare_iface_clk:
+-	clk_disable_unprepare(tzdev_iface_clk);
+-unprepare_core_clk:
+-	clk_disable_unprepare(tzdev_core_clk);
+-out:
+-	mutex_unlock(&tzdev_qc_clk_mutex);
+-
+-	return ret;
+-}
+-
+-static void tzdev_qc_pm_clock_disable(void)
+-{
+-	mutex_lock(&tzdev_qc_clk_mutex);
+-
+-	tzdev_qc_clk_users--;
+-	BUG_ON(tzdev_qc_clk_users < 0);
+-
+-	clk_disable_unprepare(tzdev_iface_clk);
+-	clk_disable_unprepare(tzdev_core_clk);
+-	clk_disable_unprepare(tzdev_bus_clk);
+-
+-#if defined(CONFIG_TZDEV_QC_CRYPTO_CLOCKS_USR_MNG)
+-	if (!tzdev_qc_clk_users)
+-		tzdev_qc_clk = QSEE_CLK_OFF;
+-#endif /* CONFIG_TZDEV_QC_CRYPTO_CLOCKS_USR_MNG */
+-
+-	mutex_unlock(&tzdev_qc_clk_mutex);
+-}
+-#endif /* CONFIG_TZDEV_QC_CRYPTO_CLOCKS_MANAGEMENT */
+-
+-int tzdev_platform_register(void)
+-{
+-	return platform_driver_register(&tzdev_qc_plat_driver);
+-}
+-
+-void tzdev_platform_unregister(void)
+-{
+-	platform_driver_unregister(&tzdev_qc_plat_driver);
+-}
+-
+-int tzdev_platform_init(void)
+-{
+-	struct workqueue_struct *workq;
+-	struct workqueue_attrs *attrs;
+-	struct tz_cdev *tzdev_cdev;
+-	int ret;
+-
+-	tzdev_cdev = tzdev_get_cdev();
+-
+-	ret = device_create_file(tzdev_cdev->device, &dev_attr_init_seq);
+-	if (ret) {
+-		tzdev_print(0, "device_create_file() failed, error=%d\n", ret);
+-		return ret;
+-	}
+-
+-	workq = create_singlethread_workqueue("tzdev_msm_workq");
+-	if (!workq) {
+-		tzdev_print(0, "create_singlethread_workqueue() failed\n");
+-		ret = -ENOMEM;
+-		goto out_free_sysfs;
+-	}
+-
+-	attrs = alloc_workqueue_attrs(GFP_KERNEL);
+-	if (!attrs) {
+-		tzdev_print(0, "alloc_workqueue_attrs() failed\n");
+-		ret = -ENOMEM;
+-		goto out_free_workq;
+-	}
+-
+-	attrs->nice = 0;
+-	attrs->no_numa = true;
+-
+-	/* Bind workqueue to cpu 0 */
+-	cpumask_clear(attrs->cpumask);
+-	cpumask_set_cpu(0, attrs->cpumask);
+-
+-	ret = apply_workqueue_attrs(workq, attrs);
+-	if (ret) {
+-		tzdev_print(0, "apply_workqueue_attrs() failed, ret=%d\n", ret);
+-		goto out_free_attrs;
+-	}
+-
+-	free_workqueue_attrs(attrs);
+-
+-	tzdev_msm_workq = workq;
+-
+-	return 0;
+-
+-out_free_attrs:
+-	free_workqueue_attrs(attrs);
+-out_free_workq:
+-	destroy_workqueue(workq);
+-out_free_sysfs:
+-	device_remove_file(tzdev_cdev->device, &dev_attr_init_seq);
+-
+-	return ret;
+-}
+-
+-int tzdev_platform_fini(void)
+-{
+-	if (tzdev_msm_workq) {
+-		flush_workqueue(tzdev_msm_workq);
+-		destroy_workqueue(tzdev_msm_workq);
+-		tzdev_msm_workq = NULL;
+-	}
+-
+-	return 0;
+-}
+-
+-int tzdev_platform_open(struct inode *inode, struct file *filp)
+-{
+-	(void)inode;
+-	(void)filp;
+-
+-	return tzdev_run_init_sequence();
+-}
+-
+-#if defined(CONFIG_TZDEV_QC_CRYPTO_CLOCKS_USR_MNG)
+-static int tzdev_set_crypto_clk(struct file *filp, unsigned int state)
+-{
+-	struct tzdev_fd_data *data = filp->private_data;
+-	int ret = 0;
+-
+-	mutex_lock(&data->mutex);
+-
+-	switch (state) {
+-	case TZIO_CRYPTO_CLOCK_ON:
+-		if (!data->crypto_clk_state) {
+-			ret = tzdev_qc_pm_clock_enable();
+-			if (!ret)
+-				data->crypto_clk_state = 1;
+-		} else {
+-			tzdev_print(0, "Trying to enable crypto clocks twice, filp=%pK\n", filp);
+-			ret = -EBUSY;
+-		}
+-		break;
+-	case TZIO_CRYPTO_CLOCK_OFF:
+-		if (data->crypto_clk_state) {
+-			tzdev_qc_pm_clock_disable();
+-			data->crypto_clk_state = 0;
+-		} else {
+-			tzdev_print(0, "Trying to disable crypto clocks twice, filp=%pK\n", filp);
+-			ret = -EBUSY;
+-		}
+-		break;
+-	default:
+-		tzdev_print(0, "Unknown crypto clocks request, state=%u filp=%pK\n", state, filp);
+-		ret = -EINVAL;
+-		break;
+-	}
+-
+-	mutex_unlock(&data->mutex);
+-
+-	return ret;
+-}
+-
+-long tzdev_fd_platform_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+-{
+-	switch (cmd) {
+-	case TZIO_CRYPTO_CLOCK_CONTROL:
+-		return tzdev_set_crypto_clk(filp, arg);
+-	default:
+-		return -ENOTTY;
+-	}
+-}
+-
+-int tzdev_fd_platform_close(struct inode *inode, struct file *filp)
+-{
+-	struct tzdev_fd_data *data = filp->private_data;
+-
+-	(void)inode;
+-
+-	if (data->crypto_clk_state)
+-		tzdev_set_crypto_clk(filp, TZIO_CRYPTO_CLOCK_OFF);
+-
+-	return 0;
+-}
+-
+-uint32_t tzdev_platform_get_sysconf_flags(void)
+-{
+-	uint32_t flags = 0;
+-
+-	flags |= SYSCONF_NWD_CRYPTO_CLOCK_MANAGEMENT;
+-
+-	return flags;
+-}
+-#endif /* CONFIG_TZDEV_QC_CRYPTO_CLOCKS_USR_MNG */
+diff --git a/drivers/misc/tzdev/tztui.h b/drivers/misc/tzdev/tztui.h
+deleted file mode 100644
+index 7c5ed49d7..000000000
+--- a/drivers/misc/tzdev/tztui.h
++++ /dev/null
+@@ -1,40 +0,0 @@
+-/*
+- * Copyright (C) 2015 Samsung Electronics, Inc.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#ifndef __TZTUI_H__
+-#define __TZTUI_H__
+-
+-#include "tzdev.h"
+-
+-/*#define TZTUI_DEBUG*/
+-
+-#ifdef TZTUI_DEBUG
+-#define DBG(...)    pr_info( "[tztui] DBG : " __VA_ARGS__)
+-#define ERR(...)    pr_alert("[tztui] ERR : " __VA_ARGS__)
+-#else
+-#define DBG(...)
+-#define ERR(...)    pr_alert("[tztui] ERR : " __VA_ARGS__)
+-#endif
+-
+-
+-/* SMC Commands list */
+-#define TZTUI_SMC_TUI_EVENT         0x0000000a
+-
+-/* TUI Events list */
+-#define TUI_EVENT_TOUCH_IRQ         0x00000001
+-#define TUI_EVENT_CANCEL            0x00000002
+-#define TUI_EVENT_TIMEOUT           0x00000004
+-
+-#define tztui_smc_tui_event(tui_event)        tzdev_smc_cmd(TZTUI_SMC_TUI_EVENT, tui_event, 0x0ul, 0x0ul, 0)
+-
+-#endif  /* __TZTUI_H__ */
+diff --git a/drivers/misc/tzdev/tztui_fts.c b/drivers/misc/tzdev/tztui_fts.c
+deleted file mode 100644
+index d2cfa4ecf..000000000
+--- a/drivers/misc/tzdev/tztui_fts.c
++++ /dev/null
+@@ -1,543 +0,0 @@
+-/*
+- * Copyright (C) 2012-2018, Samsung Electronics Co., Ltd.
+- *
+- * This software is licensed under the terms of the GNU General Public
+- * License version 2, as published by the Free Software Foundation, and
+- * may be copied, distributed, and modified under those terms.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- */
+-
+-#include <linux/kernel.h>
+-#include <linux/spinlock.h>
+-#include <linux/module.h>
+-#include <linux/interrupt.h>
+-#include <linux/ioctl.h>
+-#include <linux/errno.h>
+-#include <linux/fs.h>
+-#include <linux/version.h>
+-#include <linux/types.h>
+-#include <linux/clk.h>
+-#include <asm/io.h>
+-#include <linux/i2c.h>
+-#include <linux/pm.h>
+-#include <linux/pm_runtime.h>
+-#include <linux/gpio.h>
+-#include <linux/delay.h>
+-#include <linux/input.h>
+-#include <linux/kthread.h>
+-
+-#include <linux/completion.h>
+-#include <linux/atomic.h>
+-
+-#include <linux/kallsyms.h>
+-#include <linux/irq.h>
+-#include <linux/irqdesc.h>
+-#include <linux/suspend.h>
+-
+-#include "../../input/touchscreen/stm/fts_ts.h"
+-#include "tz_cdev.h"
+-#include "tztui.h"
+-
+-
+-MODULE_AUTHOR("Egor Uleyskiy <e.uleyskiy@samsung.com>");
+-MODULE_DESCRIPTION("TZTUI driver"); /* TrustZone Trusted User Interface */
+-MODULE_LICENSE("GPL");
+-int tztui_verbosity = 2;
+-module_param(tztui_verbosity, int, 0644);
+-MODULE_PARM_DESC(tztui_verbosity, "0: normal, 1: verbose, 2: debug");
+-
+-
+-#define TUI_OFFLINE                 0x0
+-#define TUI_ONLINE                  0x1
+-
+-#define TZTUI_IOCTL_OPEN_SESSION    0x10
+-#define TZTUI_IOCTL_CLOSE_SESSION   0x11
+-#define TZTUI_IOCTL_CANCEL          0x12
+-
+-#define TZTUI_IOCTL_BLANK_FB        0x20
+-#define TZTUI_IOCTL_UNBLANK_FB      0x21
+-
+-#define TZTUI_IOCTL_GETINFO         0x30
+-
+-
+-
+-
+-struct dummy_qup_i2c_dev {
+-	struct device *dev;
+-};
+-
+-static DEFINE_SPINLOCK(tui_event_lock);
+-static DEFINE_MUTEX(tui_mode_mutex);
+-static DECLARE_WAIT_QUEUE_HEAD(irq_wait_queue);
+-
+-static bool tui_status = false;
+-static int tui_mode = TUI_OFFLINE;
+-static unsigned int tui_event_flag = 0;
+-static volatile int thread_handler_stop = 0;
+-
+-static struct device *local_dev, *local_i2c_dev;
+-static struct fts_ts_info *local_fts_info;
+-
+-static irq_handler_t local_irq_handler;
+-
+-static struct task_struct *ts;
+-static const char i2c_dev_name[] = "1-0049";
+-static atomic_t touch_requested;
+-
+-static struct completion irq_completion;
+-static struct wake_lock wakelock;
+-
+-static int request_touch(void);
+-static int release_touch(void);
+-
+-static int fts_pm_notify(struct notifier_block *b, unsigned long ev, void *p)
+-{
+-	(void)b;
+-	(void)p;
+-	DBG("%s: ev=%lu", __func__, ev);
+-	if (ev == PM_SUSPEND_PREPARE ||
+-		ev == PM_HIBERNATION_PREPARE)
+-		release_touch();
+-	return NOTIFY_DONE;
+-}
+-
+-static struct notifier_block fts_pm_notifier;
+-
+-int tui_get_current(void)
+-{
+-	int mode;
+-
+-	mutex_lock(&tui_mode_mutex);
+-	mode = tui_mode;
+-	mutex_unlock(&tui_mode_mutex);
+-	return mode;
+-}
+-
+-int tui_set_mode(int mode)
+-{
+-	int ret_val = (-EINVAL);
+-
+-	DBG("%s(%d) : Enter", __func__, mode);
+-	mutex_lock(&tui_mode_mutex);
+-	if (mode == tui_mode)
+-		ret_val = (-EALREADY);
+-	else if (mode == TUI_ONLINE) {
+-		ret_val = request_touch();
+-		if (!ret_val) {
+-			tui_mode = mode;
+-			tui_event_flag = 0;
+-			thread_handler_stop = 0;
+-		}
+-	}
+-	else if (mode == TUI_OFFLINE) {
+-		ret_val = release_touch();
+-		if (!ret_val)
+-			tui_mode = mode;
+-	}
+-	mutex_unlock(&tui_mode_mutex);
+-	return ret_val;
+-}
+-
+-void tui_set_event(unsigned int event)
+-{
+-	unsigned long flags;
+-
+-	spin_lock_irqsave(&tui_event_lock, flags);
+-	tui_event_flag |= event;
+-	spin_unlock_irqrestore(&tui_event_lock, flags);
+-	wake_up(&irq_wait_queue);
+-}
+-
+-/* Get pointer to synaptic driver on i2c bus */
+-struct device *get_fts_device(const char *name)
+-{
+-	struct device *dev = NULL;
+-	DBG("%s() : Enter", __func__);
+-	dev = bus_find_device_by_name(&i2c_bus_type, NULL, name);
+-	return dev;
+-}
+-
+-int thread_handler(void *data)
+-{
+-	unsigned long flags, event;
+-	(void)data;
+-
+-	do {
+-		if (wait_event_interruptible(irq_wait_queue, (tui_event_flag || thread_handler_stop)) == ERESTARTSYS)
+-			break;
+-
+-		spin_lock_irqsave(&tui_event_lock, flags);
+-		event = tui_event_flag;
+-		tui_event_flag = 0;
+-		spin_unlock_irqrestore(&tui_event_lock, flags);
+-
+-		if (thread_handler_stop || kthread_should_stop())
+-			break;
+-
+-		if (event) {
+-			tztui_smc_tui_event(event);
+-			complete(&irq_completion);
+-		}
+-	} while (1);
+-	return 0;
+-}
+-
+-/* GPIO irq handler */
+-static irqreturn_t tui_fts_irq(int irq, void *data)
+-{
+-	(void)irq;
+-	(void)data;
+-
+-	tui_set_event(TUI_EVENT_TOUCH_IRQ);
+-	wait_for_completion_interruptible_timeout(&irq_completion, msecs_to_jiffies(10 * MSEC_PER_SEC));
+-
+-	return IRQ_HANDLED;
+-}
+-
+-static irq_handler_t find_irqhandler(int irq, void *dev_id)
+-{
+-	typedef struct irq_desc* (*irq_to_desc_func_t) (unsigned int irq);
+-	irq_to_desc_func_t irq_to_desc = NULL;
+-	struct irq_desc *desc;
+-	struct irqaction *action = NULL;
+-	struct irqaction *action_ptr = NULL;
+-	unsigned long flags;
+-
+-	irq_to_desc = (irq_to_desc_func_t)((void **)kallsyms_lookup_name("irq_to_desc"));
+-	if (!irq_to_desc)
+-		return NULL;
+-
+-	desc = irq_to_desc(irq);
+-	if (!desc)
+-		return NULL;
+-
+-	raw_spin_lock_irqsave(&desc->lock, flags);
+-	action_ptr = desc->action;
+-	while (1) {
+-		action = action_ptr;
+-		if (!action) {
+-			raw_spin_unlock_irqrestore(&desc->lock, flags);
+-			return NULL;
+-		}
+-		if (action->dev_id == dev_id) {
+-			DBG("FOUND thread_fn=%pK", action->thread_fn);
+-			DBG("FOUND handler=%pK", action->handler);
+-			break;
+-		}
+-
+-		action_ptr = action->next;
+-	}
+-
+-	if (!action->handler) {
+-		raw_spin_unlock_irqrestore(&desc->lock, flags);
+-		return NULL;
+-	}
+-
+-	raw_spin_unlock_irqrestore(&desc->lock, flags);
+-	return action->thread_fn;
+-}
+-
+-/* Get pointer to qup-i2c device connected to touch controller */
+-struct device *get_i2c_device(struct fts_ts_info *fts_info)
+-{
+-	struct device *dev = NULL;
+-	struct i2c_adapter *i2c_adapt;
+-	struct dummy_qup_i2c_dev *qup_dev;
+-
+-	DBG("%s() : Enter", __func__);
+-	if (fts_info && fts_info->client) {
+-		i2c_adapt = fts_info->client->adapter;
+-		if (i2c_adapt) {
+-			qup_dev = i2c_get_adapdata(i2c_adapt);
+-			if (qup_dev)
+-				dev = qup_dev->dev;
+-		}
+-	}
+-	return dev;
+-}
+-
+-/* Find synaptic touch driver by name and try to disallow its working */
+-static int request_touch(void)
+-{
+-	int retval = -EFAULT;
+-	struct device *dev = NULL, *i2c_dev = NULL;
+-	struct fts_ts_info *fts_info;
+-
+-	irq_handler_t irqhandler = NULL;
+-
+-	(void)tui_fts_irq;
+-
+-	DBG("%s() : Enter", __func__);
+-	if (atomic_read(&touch_requested) == 1)
+-		return -EALREADY;
+-
+-
+-	dev = get_fts_device(i2c_dev_name);
+-	if (!dev) {
+-		ERR("FTS Device %s not found.", i2c_dev_name);
+-		retval = -ENXIO;
+-		goto exit_err;
+-	}
+-	fts_info = dev_get_drvdata(dev);
+-	if (!fts_info) {
+-		ERR("Touchscreen driver internal data is empty.");
+-		retval = -EFAULT;
+-		goto exit_err;
+-	}
+-	wake_lock(&wakelock);
+-	wake_lock(&fts_info->wakelock);
+-
+-	/*mutex_lock(&fts_info->device_mutex);*/
+-	if (fts_info->touch_stopped) {
+-		DBG("Sensor stopped.");
+-		retval = -EBUSY;
+-		goto exit_err;
+-	}
+-
+-	if (pm_runtime_get(fts_info->client->adapter->dev.parent) < 0)
+-		ERR("pm_runtime_get error");
+-
+-	INIT_COMPLETION(fts_info->st_powerdown);
+-	/*INIT_COMPLETION(info->st_interrupt);*/
+-
+-	i2c_dev = get_i2c_device(fts_info);
+-	if (!i2c_dev) {
+-		ERR("QUP-I2C Device not found.");
+-		retval = -ENXIO;
+-		goto exit_err2;
+-	}
+-
+-	DBG("start");
+-
+-	irqhandler = find_irqhandler(fts_info->irq, fts_info);
+-	if (!irqhandler)
+-		ERR("irqhandler not found");
+-
+-
+-	synchronize_irq(fts_info->client->irq);
+-	local_irq_handler = irqhandler;
+-
+-	fts_info->touch_stopped = true;
+-	/* disable irq */
+-	if (fts_info->irq_enabled) {
+-		disable_irq(fts_info->irq);
+-		free_irq(fts_info->irq, fts_info);
+-		DBG("Disable IRQ of fts_touch");
+-		fts_info->irq_enabled = false;
+-	}
+-
+-	local_dev = dev;
+-	local_i2c_dev = i2c_dev;
+-	local_fts_info = fts_info;
+-
+-	INIT_COMPLETION(irq_completion);
+-	retval = request_threaded_irq(fts_info->irq, NULL, tui_fts_irq, IRQF_TRIGGER_LOW | IRQF_ONESHOT, "tztui", tui_fts_irq);
+-	/*retval = request_irq(fts_info->irq, tui_fts_irq, IRQF_TRIGGER_LOW | IRQF_ONESHOT, "tztui", tui_fts_irq);*/
+-
+-	if (retval < 0) {
+-		ERR("Request IRQ failed:%d", retval);
+-		goto exit_err3;
+-	}
+-
+-	atomic_set(&touch_requested, 1);
+-	fts_pm_notifier.notifier_call = fts_pm_notify;
+-	fts_pm_notifier.priority = 0;
+-	retval = register_pm_notifier(&fts_pm_notifier);
+-
+-	if (retval < 0) {
+-		DBG("register_pm_notifier: retval=%d", retval);
+-		goto exit_err4;
+-	}
+-
+-	DBG("Touch requested");
+-	return 0;
+-
+-exit_err4:
+-	retval = unregister_pm_notifier(&fts_pm_notifier);
+-	if (retval < 0)
+-		DBG("unregister_pm_notifier: retval=%d", retval);
+-
+-exit_err3:
+-	disable_irq(fts_info->irq);
+-	retval = request_threaded_irq(fts_info->irq, NULL, irqhandler, IRQF_TRIGGER_LOW | IRQF_ONESHOT, FTS_TS_DRV_NAME, fts_info);
+-	if (retval < 0)
+-		ERR("Request IRQ FATAL:%d", retval);
+-
+-	fts_info->irq_enabled = true;
+-	wake_unlock(&fts_info->wakelock);
+-	wake_unlock(&wakelock);
+-	complete(&fts_info->st_powerdown);
+-exit_err2:
+-	pm_runtime_put(fts_info->client->adapter->dev.parent);
+-exit_err:
+-	fts_info->touch_stopped = false;
+-	local_dev = NULL;
+-	local_fts_info = NULL;
+-	local_i2c_dev = NULL;
+-	local_irq_handler = NULL;
+-
+-	return retval;
+-}
+-
+-
+-/* Release synaptic touch driver */
+-static int release_touch(void)
+-{
+-	int retval = -EFAULT;
+-	struct fts_ts_info *fts_info = local_fts_info;
+-	struct device *i2c_dev = local_i2c_dev, *dev = local_dev;
+-	irq_handler_t irqhandler = local_irq_handler;
+-
+-	(void) i2c_dev;
+-	(void) dev;
+-
+-	DBG("%s() : Enter", __func__);
+-	if (atomic_read(&touch_requested) != 1)
+-		return -EALREADY;
+-
+-	synchronize_irq(fts_info->client->irq);
+-	fts_info->touch_stopped = false;
+-	if (!fts_info->irq_enabled) {
+-		disable_irq(fts_info->irq);
+-		free_irq(fts_info->irq, tui_fts_irq);
+-		retval = request_threaded_irq(fts_info->irq, NULL, irqhandler, IRQF_TRIGGER_LOW | IRQF_ONESHOT, FTS_TS_DRV_NAME, fts_info);
+-		if (retval < 0) {
+-			ERR("Request IRQ failed:%d", retval);
+-			goto exit_err;
+-		}
+-		fts_info->irq_enabled = true;
+-		DBG("fts_touch irqhandler restored");
+-	}
+-	retval = pm_runtime_put(fts_info->client->adapter->dev.parent);
+-	/*mutex_unlock(&fts_info->device_mutex);*/
+-	if (retval < 0)
+-		ERR("pm_runtime_put fauled:%d", retval);
+-
+-	retval = unregister_pm_notifier(&fts_pm_notifier);
+-	DBG("%s: retval=%d", __func__, retval);
+-	wake_unlock(&fts_info->wakelock);
+-	wake_unlock(&wakelock);
+-	complete(&fts_info->st_powerdown);
+-exit_err:
+-	atomic_set(&touch_requested, 0);
+-	return retval;
+-}
+-
+-static long tztui_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+-{
+-	int rc = -ENOTTY;
+-	(void)arg;
+-	(void)file;
+-
+-	switch (cmd) {
+-	case TZTUI_IOCTL_OPEN_SESSION:
+-		rc = tui_set_mode(TUI_ONLINE);
+-		break;
+-
+-	case TZTUI_IOCTL_CLOSE_SESSION:
+-		rc = tui_set_mode(TUI_OFFLINE);
+-		break;
+-
+-	case TZTUI_IOCTL_CANCEL:
+-		if (tui_get_current() == TUI_ONLINE) {
+-			tui_set_event(TUI_EVENT_CANCEL);
+-			rc = 0;
+-		} else
+-			rc = -EPERM;
+-
+-		break;
+-
+-	default:
+-		return -ENOTTY; /* Wrong or not-implemented function */
+-	}
+-	return rc;
+-}
+-
+-static int tztui_open(struct inode *inode, struct file *filp)
+-{
+-	mutex_lock(&tui_mode_mutex);
+-	if (!tui_status) {
+-		tui_status = true;
+-		mutex_unlock(&tui_mode_mutex);
+-		return 0;
+-	}
+-	else {
+-		mutex_unlock(&tui_mode_mutex);
+-		ERR("TUI Device already used");
+-		return -EBUSY;
+-	}
+-}
+-
+-static int tztui_release(struct inode *inode, struct file *filp)
+-{
+-	mutex_lock(&tui_mode_mutex);
+-	tui_status = false;
+-	mutex_unlock(&tui_mode_mutex);
+-	return 0;
+-}
+-
+-
+-static const struct file_operations tztui_fops = {
+-	.owner = THIS_MODULE,
+-	.open = tztui_open,
+-	.release = tztui_release,
+-	.unlocked_ioctl = tztui_ioctl,
+-};
+-
+-static struct tz_cdev tztui_cdev = {
+-	.name = "tztui",
+-	.fops = &tztui_fops,
+-	.owner = THIS_MODULE,
+-};
+-
+-static int __init tztui_init(void)
+-{
+-	int rc;
+-	int cpu_num = 0;
+-	(void)cpu_num;
+-	(void)ts;
+-	(void)thread_handler_stop;
+-	(void)irq_wait_queue;
+-
+-	wake_lock_init(&wakelock, WAKE_LOCK_SUSPEND, "tztui_wakelock");
+-	ts = kthread_create(thread_handler, NULL, "per_cpu_thread");
+-	kthread_bind(ts, cpu_num);
+-	if (!IS_ERR(ts))
+-		wake_up_process(ts);
+-	else {
+-		ERR("Failed to bind thread to CPU %d", cpu_num);
+-		return -1;
+-	}
+-
+-	init_completion(&irq_completion);
+-
+-	rc = tz_cdev_register(&tztui_cdev);
+-	if (rc) {
+-		thread_handler_stop = 1;
+-		wake_up(&irq_wait_queue);
+-		kthread_stop(ts);
+-		ts = NULL;
+-	}
+-
+-	return rc;
+-}
+-
+-static void __exit tztui_exit(void)
+-{
+-	tui_set_mode(TUI_OFFLINE);
+-	wake_lock_destroy(&wakelock);
+-	if (ts) {
+-		thread_handler_stop = 1;
+-		wake_up(&irq_wait_queue);
+-		kthread_stop(ts);
+-		ts = NULL;
+-	}
+-	tz_cdev_unregister(&tztui_cdev);
+-}
+-
+-module_init(tztui_init);
+-module_exit(tztui_exit);
+diff --git a/drivers/scsi/scsi_srpmb-teegris.c b/drivers/scsi/scsi_srpmb-teegris.c
+index 2e894adb2..4a6852578 100644
+--- a/drivers/scsi/scsi_srpmb-teegris.c
++++ b/drivers/scsi/scsi_srpmb-teegris.c
+@@ -40,7 +40,7 @@
+ 
+ #include "scsi_srpmb.h"
+ 
+-#include "../misc/tzdev/tz_iwsock.h"
++#include "../tee/teegris/tz_iwsock.h"
+ 
+ #define SRPMB_DEVICE_PROPNAME	"samsung,ufs-srpmb"
+ #define SMC_SRPMB_WSM		0x82003811
+diff --git a/drivers/tee/teegris/Kconfig b/drivers/tee/teegris/Kconfig
+index 38a3033ca..8cf35834a 100644
+--- a/drivers/tee/teegris/Kconfig
++++ b/drivers/tee/teegris/Kconfig
+@@ -1,8 +1,62 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ config TEEGRIS
+ 	tristate "Samsung TEEgris Trusted Execution Environment"
+-	depends on TZDEV
++	depends on ARM64
+ 	help
+-	  This implements a generic Linux TEE subsystem driver
+-	  (/dev/tee*) for Samsung TEEgris using the tzdev inter-world
+-	  socket and shared memory transport.
++	  This implements a generic Linux TEE subsystem driver (/dev/tee*)
++	  for Samsung TEEgris, including the inter-world socket (tz_iwsock)
++	  and shared memory transport.
++
++if TEEGRIS
++
++config TZDEV_USE_ARM_CALLING_CONVENTION
++	bool "Use ARM calling convention for SMC"
++	default y
++
++config TZDEV_SK_PFNS_64BIT
++	bool "Use 64-bit PFNs for secure world shmem registration"
++	default n
++
++config TZDEV_SK_MULTICORE
++	bool "Enable multicore secure world execution"
++	default y
++
++config TZDEV_KTHREADS_SMPBOOT
++	bool "Use smpboot kthread pool for SWd workers"
++	default y
++
++config TZDEV_IWI_EVENT
++	int "IWI event IRQ number"
++	default 500
++
++config TZDEV_IWI_PANIC
++	int "IWI panic IRQ number"
++	default 501
++
++config TZDEV_DEPLOY_TZAR
++	bool "Deploy startup.tzar container on boot"
++	default y
++
++config TZLOG
++	bool "Enable secure world log forwarding"
++	default y
++
++config TZLOG_PG_CNT
++	int "Secure world log buffer page count"
++	depends on TZLOG
++	default 8
++
++config TZ_BOOT_LOG
++	bool "Enable secure world boot log"
++	default y
++
++config TZ_BOOT_LOG_PG_CNT
++	int "Secure world boot log buffer page count"
++	depends on TZ_BOOT_LOG
++	default 4
++
++config TZIRS
++	bool "Enable TEEgris IRS service"
++	default y
++
++endif
+diff --git a/drivers/tee/teegris/Makefile b/drivers/tee/teegris/Makefile
+index d5a0cb728..1d0fddb9a 100644
+--- a/drivers/tee/teegris/Makefile
++++ b/drivers/tee/teegris/Makefile
+@@ -1,6 +1,30 @@
+ # SPDX-License-Identifier: GPL-2.0
+-ccflags-y += -I$(srctree)/drivers/misc/tzdev
+-ccflags-y += -I$(srctree)/drivers/misc/tzdev/include
++ccflags-y += -I$(srctree)/drivers/tee/teegris
++ccflags-y += -I$(srctree)/drivers/tee/teegris/include
++ccflags-$(CONFIG_TZDEV_DEPLOY_TZAR) += -D"_STR(s)=\#s" -D"KBUILD_SRC=_STR($(KBUILD_SRC))"
++ccflags-$(CONFIG_SOC_EXYNOS9820) += -DTZDEV_BOOST_CLUSTER_2
+ 
+ obj-$(CONFIG_TEEGRIS) += teegris.o
+-teegris-objs := core.o
++
++teegris-y := core.o
++teegris-y += sysdep.o
++teegris-y += tz_cdev.o
++teegris-y += tz_cred.o
++teegris-y += tz_iwio.o
++teegris-y += tz_iwservice.o
++teegris-y += tz_iwsock.o
++teegris-y += tz_mem.o
++teegris-y += tz_platform.o
++teegris-y += tz_ree_time.o
++teegris-y += tz_uiwsock.o
++teegris-y += tzdev.o
++teegris-y += umem.o
++
++teegris-y += lib/circ_buf.o
++teegris-y += lib/circ_buf_packet.o
++
++teegris-$(CONFIG_TZDEV_KTHREADS_SMPBOOT) += tz_kthread_pool_smpboot.o
++teegris-$(CONFIG_TZDEV_DEPLOY_TZAR)      += tz_deploy_tzar.o
++teegris-$(CONFIG_TZIRS)                  += tzirs.o
++teegris-$(CONFIG_TZLOG)                  += tz_iwlog.o
++teegris-$(CONFIG_TZ_BOOT_LOG)            += tz_iw_boot_log.o
+diff --git a/drivers/tee/teegris/core.c b/drivers/tee/teegris/core.c
+index 944e847f4..9be731640 100644
+--- a/drivers/tee/teegris/core.c
++++ b/drivers/tee/teegris/core.c
+@@ -715,11 +715,17 @@ static const struct tee_desc teegris_desc = {
+ 	.owner = THIS_MODULE,
+ };
+ 
++extern int teegris_transport_init(void);
++
+ static int __init teegris_init(void)
+ {
+ 	struct tee_shm_pool *pool;
+ 	int ret;
+ 
++	ret = teegris_transport_init();
++	if (ret)
++		return ret;
++
+ 	pool = kzalloc_obj(*pool);
+ 	if (!pool)
+ 		return -ENOMEM;
+diff --git a/drivers/misc/tzdev/include/tzdev/tee_client_api.h b/drivers/tee/teegris/include/tzdev/tee_client_api.h
+similarity index 100%
+rename from drivers/misc/tzdev/include/tzdev/tee_client_api.h
+rename to drivers/tee/teegris/include/tzdev/tee_client_api.h
+diff --git a/drivers/misc/tzdev/include/tzdev/tzdev.h b/drivers/tee/teegris/include/tzdev/tzdev.h
+similarity index 100%
+rename from drivers/misc/tzdev/include/tzdev/tzdev.h
+rename to drivers/tee/teegris/include/tzdev/tzdev.h
+diff --git a/drivers/misc/tzdev/lib/circ_buf.c b/drivers/tee/teegris/lib/circ_buf.c
+similarity index 100%
+rename from drivers/misc/tzdev/lib/circ_buf.c
+rename to drivers/tee/teegris/lib/circ_buf.c
+diff --git a/drivers/misc/tzdev/lib/circ_buf.h b/drivers/tee/teegris/lib/circ_buf.h
+similarity index 100%
+rename from drivers/misc/tzdev/lib/circ_buf.h
+rename to drivers/tee/teegris/lib/circ_buf.h
+diff --git a/drivers/misc/tzdev/lib/circ_buf_packet.c b/drivers/tee/teegris/lib/circ_buf_packet.c
+similarity index 100%
+rename from drivers/misc/tzdev/lib/circ_buf_packet.c
+rename to drivers/tee/teegris/lib/circ_buf_packet.c
+diff --git a/drivers/misc/tzdev/lib/circ_buf_packet.h b/drivers/tee/teegris/lib/circ_buf_packet.h
+similarity index 100%
+rename from drivers/misc/tzdev/lib/circ_buf_packet.h
+rename to drivers/tee/teegris/lib/circ_buf_packet.h
+diff --git a/drivers/misc/tzdev/startup.tzar b/drivers/tee/teegris/startup.tzar
+similarity index 100%
+rename from drivers/misc/tzdev/startup.tzar
+rename to drivers/tee/teegris/startup.tzar
+diff --git a/drivers/misc/tzdev/startup_old.tzar b/drivers/tee/teegris/startup_old.tzar
+similarity index 100%
+rename from drivers/misc/tzdev/startup_old.tzar
+rename to drivers/tee/teegris/startup_old.tzar
+diff --git a/drivers/misc/tzdev/sysdep.c b/drivers/tee/teegris/sysdep.c
+similarity index 100%
+rename from drivers/misc/tzdev/sysdep.c
+rename to drivers/tee/teegris/sysdep.c
+diff --git a/drivers/misc/tzdev/sysdep.h b/drivers/tee/teegris/sysdep.h
+similarity index 100%
+rename from drivers/misc/tzdev/sysdep.h
+rename to drivers/tee/teegris/sysdep.h
+diff --git a/drivers/misc/tzdev/teec/iw_messages.h b/drivers/tee/teegris/teec/iw_messages.h
+similarity index 100%
+rename from drivers/misc/tzdev/teec/iw_messages.h
+rename to drivers/tee/teegris/teec/iw_messages.h
+diff --git a/drivers/misc/tzdev/tz_boost.h b/drivers/tee/teegris/tz_boost.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_boost.h
+rename to drivers/tee/teegris/tz_boost.h
+diff --git a/drivers/misc/tzdev/tz_cdev.c b/drivers/tee/teegris/tz_cdev.c
+similarity index 100%
+rename from drivers/misc/tzdev/tz_cdev.c
+rename to drivers/tee/teegris/tz_cdev.c
+diff --git a/drivers/misc/tzdev/tz_cdev.h b/drivers/tee/teegris/tz_cdev.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_cdev.h
+rename to drivers/tee/teegris/tz_cdev.h
+diff --git a/drivers/misc/tzdev/tz_cma.h b/drivers/tee/teegris/tz_cma.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_cma.h
+rename to drivers/tee/teegris/tz_cma.h
+diff --git a/drivers/misc/tzdev/tz_common.h b/drivers/tee/teegris/tz_common.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_common.h
+rename to drivers/tee/teegris/tz_common.h
+diff --git a/drivers/misc/tzdev/tz_cred.c b/drivers/tee/teegris/tz_cred.c
+similarity index 100%
+rename from drivers/misc/tzdev/tz_cred.c
+rename to drivers/tee/teegris/tz_cred.c
+diff --git a/drivers/misc/tzdev/tz_cred.h b/drivers/tee/teegris/tz_cred.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_cred.h
+rename to drivers/tee/teegris/tz_cred.h
+diff --git a/drivers/misc/tzdev/tz_deploy_tzar.c b/drivers/tee/teegris/tz_deploy_tzar.c
+similarity index 100%
+rename from drivers/misc/tzdev/tz_deploy_tzar.c
+rename to drivers/tee/teegris/tz_deploy_tzar.c
+diff --git a/drivers/misc/tzdev/tz_deploy_tzar.h b/drivers/tee/teegris/tz_deploy_tzar.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_deploy_tzar.h
+rename to drivers/tee/teegris/tz_deploy_tzar.h
+diff --git a/drivers/misc/tzdev/tz_fsdev.h b/drivers/tee/teegris/tz_fsdev.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_fsdev.h
+rename to drivers/tee/teegris/tz_fsdev.h
+diff --git a/drivers/misc/tzdev/tz_hotplug.h b/drivers/tee/teegris/tz_hotplug.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_hotplug.h
+rename to drivers/tee/teegris/tz_hotplug.h
+diff --git a/drivers/misc/tzdev/tz_iw_boot_log.c b/drivers/tee/teegris/tz_iw_boot_log.c
+similarity index 100%
+rename from drivers/misc/tzdev/tz_iw_boot_log.c
+rename to drivers/tee/teegris/tz_iw_boot_log.c
+diff --git a/drivers/misc/tzdev/tz_iw_boot_log.h b/drivers/tee/teegris/tz_iw_boot_log.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_iw_boot_log.h
+rename to drivers/tee/teegris/tz_iw_boot_log.h
+diff --git a/drivers/misc/tzdev/tz_iwcbuf.h b/drivers/tee/teegris/tz_iwcbuf.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_iwcbuf.h
+rename to drivers/tee/teegris/tz_iwcbuf.h
+diff --git a/drivers/misc/tzdev/tz_iwio.c b/drivers/tee/teegris/tz_iwio.c
+similarity index 100%
+rename from drivers/misc/tzdev/tz_iwio.c
+rename to drivers/tee/teegris/tz_iwio.c
+diff --git a/drivers/misc/tzdev/tz_iwio.h b/drivers/tee/teegris/tz_iwio.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_iwio.h
+rename to drivers/tee/teegris/tz_iwio.h
+diff --git a/drivers/misc/tzdev/tz_iwlog.c b/drivers/tee/teegris/tz_iwlog.c
+similarity index 100%
+rename from drivers/misc/tzdev/tz_iwlog.c
+rename to drivers/tee/teegris/tz_iwlog.c
+diff --git a/drivers/misc/tzdev/tz_iwlog.h b/drivers/tee/teegris/tz_iwlog.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_iwlog.h
+rename to drivers/tee/teegris/tz_iwlog.h
+diff --git a/drivers/misc/tzdev/tz_iwlog_polling.h b/drivers/tee/teegris/tz_iwlog_polling.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_iwlog_polling.h
+rename to drivers/tee/teegris/tz_iwlog_polling.h
+diff --git a/drivers/misc/tzdev/tz_iwservice.c b/drivers/tee/teegris/tz_iwservice.c
+similarity index 100%
+rename from drivers/misc/tzdev/tz_iwservice.c
+rename to drivers/tee/teegris/tz_iwservice.c
+diff --git a/drivers/misc/tzdev/tz_iwservice.h b/drivers/tee/teegris/tz_iwservice.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_iwservice.h
+rename to drivers/tee/teegris/tz_iwservice.h
+diff --git a/drivers/misc/tzdev/tz_iwsock.c b/drivers/tee/teegris/tz_iwsock.c
+similarity index 100%
+rename from drivers/misc/tzdev/tz_iwsock.c
+rename to drivers/tee/teegris/tz_iwsock.c
+diff --git a/drivers/misc/tzdev/tz_iwsock.h b/drivers/tee/teegris/tz_iwsock.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_iwsock.h
+rename to drivers/tee/teegris/tz_iwsock.h
+diff --git a/drivers/misc/tzdev/tz_kthread_pool.h b/drivers/tee/teegris/tz_kthread_pool.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_kthread_pool.h
+rename to drivers/tee/teegris/tz_kthread_pool.h
+diff --git a/drivers/misc/tzdev/tz_kthread_pool_smpboot.c b/drivers/tee/teegris/tz_kthread_pool_smpboot.c
+similarity index 100%
+rename from drivers/misc/tzdev/tz_kthread_pool_smpboot.c
+rename to drivers/tee/teegris/tz_kthread_pool_smpboot.c
+diff --git a/drivers/misc/tzdev/tz_mem.c b/drivers/tee/teegris/tz_mem.c
+similarity index 100%
+rename from drivers/misc/tzdev/tz_mem.c
+rename to drivers/tee/teegris/tz_mem.c
+diff --git a/drivers/misc/tzdev/tz_mem.h b/drivers/tee/teegris/tz_mem.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_mem.h
+rename to drivers/tee/teegris/tz_mem.h
+diff --git a/drivers/misc/tzdev/tz_panic_dump.h b/drivers/tee/teegris/tz_panic_dump.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_panic_dump.h
+rename to drivers/tee/teegris/tz_panic_dump.h
+diff --git a/drivers/misc/tzdev/tz_platform.c b/drivers/tee/teegris/tz_platform.c
+similarity index 100%
+rename from drivers/misc/tzdev/tz_platform.c
+rename to drivers/tee/teegris/tz_platform.c
+diff --git a/drivers/misc/tzdev/tz_platform.h b/drivers/tee/teegris/tz_platform.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_platform.h
+rename to drivers/tee/teegris/tz_platform.h
+diff --git a/drivers/misc/tzdev/tz_ree_time.c b/drivers/tee/teegris/tz_ree_time.c
+similarity index 100%
+rename from drivers/misc/tzdev/tz_ree_time.c
+rename to drivers/tee/teegris/tz_ree_time.c
+diff --git a/drivers/misc/tzdev/tz_ree_time.h b/drivers/tee/teegris/tz_ree_time.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_ree_time.h
+rename to drivers/tee/teegris/tz_ree_time.h
+diff --git a/drivers/misc/tzdev/tz_uiwsock.c b/drivers/tee/teegris/tz_uiwsock.c
+similarity index 100%
+rename from drivers/misc/tzdev/tz_uiwsock.c
+rename to drivers/tee/teegris/tz_uiwsock.c
+diff --git a/drivers/misc/tzdev/tz_uiwsock.h b/drivers/tee/teegris/tz_uiwsock.h
+similarity index 100%
+rename from drivers/misc/tzdev/tz_uiwsock.h
+rename to drivers/tee/teegris/tz_uiwsock.h
+diff --git a/drivers/misc/tzdev/tzdev.c b/drivers/tee/teegris/tzdev.c
+similarity index 99%
+rename from drivers/misc/tzdev/tzdev.c
+rename to drivers/tee/teegris/tzdev.c
+index 4744837ef..38909654f 100644
+--- a/drivers/misc/tzdev/tzdev.c
++++ b/drivers/tee/teegris/tzdev.c
+@@ -588,7 +588,7 @@ static struct notifier_block tzdev_reboot_nb = {
+ 	.notifier_call = exit_tzdev,
+ };
+ 
+-static int __init init_tzdev(void)
++int __init teegris_transport_init(void)
+ {
+ 	int rc;
+ 
+@@ -652,5 +652,3 @@ static int __init init_tzdev(void)
+ 
+ 	return rc;
+ }
+-
+-module_init(init_tzdev);
+diff --git a/drivers/misc/tzdev/tzdev.h b/drivers/tee/teegris/tzdev.h
+similarity index 100%
+rename from drivers/misc/tzdev/tzdev.h
+rename to drivers/tee/teegris/tzdev.h
+diff --git a/drivers/misc/tzdev/tzdev_smc.h b/drivers/tee/teegris/tzdev_smc.h
+similarity index 100%
+rename from drivers/misc/tzdev/tzdev_smc.h
+rename to drivers/tee/teegris/tzdev_smc.h
+diff --git a/drivers/misc/tzdev/tzirs.c b/drivers/tee/teegris/tzirs.c
+similarity index 100%
+rename from drivers/misc/tzdev/tzirs.c
+rename to drivers/tee/teegris/tzirs.c
+diff --git a/drivers/misc/tzdev/tzirs.h b/drivers/tee/teegris/tzirs.h
+similarity index 100%
+rename from drivers/misc/tzdev/tzirs.h
+rename to drivers/tee/teegris/tzirs.h
+diff --git a/drivers/misc/tzdev/tzlog.h b/drivers/tee/teegris/tzlog.h
+similarity index 100%
+rename from drivers/misc/tzdev/tzlog.h
+rename to drivers/tee/teegris/tzlog.h
+diff --git a/drivers/misc/tzdev/tzprofiler.h b/drivers/tee/teegris/tzprofiler.h
+similarity index 100%
+rename from drivers/misc/tzdev/tzprofiler.h
+rename to drivers/tee/teegris/tzprofiler.h
+diff --git a/drivers/misc/tzdev/umem.c b/drivers/tee/teegris/umem.c
+similarity index 100%
+rename from drivers/misc/tzdev/umem.c
+rename to drivers/tee/teegris/umem.c
+diff --git a/drivers/misc/tzdev/umem.h b/drivers/tee/teegris/umem.h
+similarity index 100%
+rename from drivers/misc/tzdev/umem.h
+rename to drivers/tee/teegris/umem.h
+-- 
+2.53.0
+
