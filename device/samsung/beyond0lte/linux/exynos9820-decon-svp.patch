@@ -1,5 +1,5 @@
 diff --git a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
-index 01f9a407a..4741e27c8 100644
+index 01f9a407a..ec7360f84 100644
 --- a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
 +++ b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
 @@ -14,6 +14,7 @@
@@ -68,6 +68,17 @@ index 01f9a407a..4741e27c8 100644
  static void decon_idma_write_mask(struct exynos9820_decon *decon,
  				  unsigned int win, u32 reg, u32 val, u32 mask)
  {
+@@ -414,8 +459,8 @@ static int decon_idma_init_ch(struct exynos9820_decon *decon, unsigned int win)
+ 	decon_dpp_write_mask(decon, win, DPP_ENABLE, 0,
+ 			     DPP_ALL_CLOCK_GATE_EN_MASK);
+ 	decon_dpp_write_mask(decon, win, DPP_DYNAMIC_GATING_EN, 0, DPP_DG_EN_ALL);
+-	decon_dpp_write_mask(decon, win, DPP_LINECNT_CON, DPP_LC_ENABLE,
+-			     DPP_LC_ENABLE);
++	/* Match S-Boot (lc=0); enabling DPP_LC_ENABLE isn't needed for scanout */
++	decon_dpp_write_mask(decon, win, DPP_LINECNT_CON, 0, DPP_LC_ENABLE);
+ 
+ 	return 0;
+ }
 @@ -619,7 +664,11 @@ static void decon_idma_setup(struct exynos9820_decon *decon, unsigned int ch_idx
  	{
  		u32 addr0 = lower_32_bits(exynos_drm_fb_dma_addr(fb, 0));
@@ -147,7 +158,19 @@ index 01f9a407a..4741e27c8 100644
  static void decon_stop(struct exynos9820_decon *decon)
  {
  	u32 val;
-@@ -1517,6 +1530,7 @@ static void decon_disable_plane(struct exynos_drm_crtc *crtc,
+@@ -1378,10 +1391,7 @@ static void decon_atomic_enable(struct exynos_drm_crtc *crtc)
+ 	 * not fatal to the rest of the pipeline, so it is reported and the
+ 	 * mode set goes on; what follows will simply not show a picture.
+ 	 */
+-	{
+-		int idma_ret = decon_idma_init(decon);
+-
+-	}
++	decon_idma_init(decon);
+ 	dev_dbg(decon->dev, "decon stage: idma init done\n");
+ 	;
+ 
+@@ -1517,6 +1527,7 @@ static void decon_disable_plane(struct exynos_drm_crtc *crtc,
  					decon->plane_win[ch_idx]);
  		decon->plane_win[ch_idx] = -1;
  	}
@@ -155,7 +178,7 @@ index 01f9a407a..4741e27c8 100644
  }
  
  static bool no_scanout;
-@@ -1568,40 +1582,46 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
+@@ -1568,40 +1579,45 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
  	 * reset.  Starting the scanout or arming the trigger any earlier
  	 * points the block at a panel that cannot answer yet.
  	 */
@@ -207,7 +230,6 @@ index 01f9a407a..4741e27c8 100644
 +				 DECON_GLOBAL_CONTROL_DECON_EN |
 +				 DECON_GLOBAL_CONTROL_DECON_EN_F);
 +		writel(req, decon->regs + DECON_SHADOW_REG_UPDATE_REQ);
-+		decon_set_trigger(decon, true);
 +
 +		if (readl_poll_timeout(decon->regs + DECON_GLOBAL_CONTROL, val,
 +				       val & DECON_GLOBAL_CONTROL_RUN_STATUS,
@@ -228,7 +250,7 @@ index 01f9a407a..4741e27c8 100644
  	}
  
  	/*
-@@ -1918,6 +1938,30 @@ static int decon_regs_show(struct seq_file *s, void *unused)
+@@ -1918,6 +1934,30 @@ static int decon_regs_show(struct seq_file *s, void *unused)
  		   readl(decon->regs + DECON_OUTFIFO_TH_CONTROL_0),
  		   readl(decon->regs + DECON_OUTFIFO_DATA_ORDER_CONTROL),
  		   readl(decon->regs + DECON_CLOCK_CONTROL_0));
