@@ -1,0 +1,228 @@
+--- a/cmd/gkiw.c
++++ b/cmd/gkiw.c
+@@ -11,7 +11,9 @@
+ #include <cpu_func.h>
+ #include <dm.h>
+ #include <env.h>
++#include <fs.h>
+ #include <gkiw.h>
++#include <gzip.h>
+ #include <linux/string.h>
+ #include <linux/stringify.h>
+ #include <linux/types.h>
+@@ -485,6 +487,199 @@
+ 	return 0;
+ }
+ 
++#if CONFIG_IS_ENABLED(FS_FAT) && CONFIG_IS_ENABLED(CMD_BOOTI)
++#define GKIW_SDBOOT_FDT_ADDR		0x40f00000UL
++#define GKIW_SDBOOT_RAMDISK_ADDR	0x45000000UL
++#define GKIW_SDBOOT_KERNEL_ADDR		0x48000000UL
++#define GKIW_SDBOOT_KERNEL_MAX		0x07000000UL
++#define GKIW_SDBOOT_SCRATCH_ADDR	((ulong)CONFIG_FASTBOOT_BUF_ADDR)
++#define GKIW_SDBOOT_SCRATCH_MAX		((loff_t)CONFIG_FASTBOOT_BUF_SIZE)
++
++static bool gkiw_sd_exists(const char *devpart, const char *path)
++{
++	if (fs_set_blk_dev("mmc", devpart, FS_TYPE_FAT))
++		return false;
++	return fs_exists(path);
++}
++
++static int gkiw_sd_read(const char *devpart, const char *path, ulong addr,
++			loff_t maxsize, loff_t *actread)
++{
++	if (fs_set_blk_dev("mmc", devpart, FS_TYPE_FAT))
++		return -ENODEV;
++	return fs_read(path, addr, 0, maxsize, actread);
++}
++
++static void gkiw_sd_arm_wdt(void)
++{
++	int ret = gkiw_wdt_arm(GKIW_WDT_DEFAULT_MS);
++
++	if (ret)
++		printf("gkiw: sdboot: cannot arm watchdog (%d)\n", ret);
++	else
++		printf("gkiw: sdboot: watchdog armed for %u ms\n",
++		       GKIW_WDT_DEFAULT_MS);
++}
++
++static int gkiw_sd_try_bootimg(const char *devpart, const char *dir)
++{
++	char path[160];
++	char cmd[64];
++	loff_t len = 0;
++
++	snprintf(path, sizeof(path), "%s/boot.img", dir);
++	if (!gkiw_sd_exists(devpart, path))
++		return -ENOENT;
++
++	printf("gkiw: sdboot: loading %s\n", path);
++	if (gkiw_sd_read(devpart, path, GKIW_SDBOOT_SCRATCH_ADDR,
++			 GKIW_SDBOOT_SCRATCH_MAX, &len) || len <= 0) {
++		printf("gkiw: sdboot: failed to read %s\n", path);
++		return -EIO;
++	}
++
++	printf("gkiw: sdboot: booting %s (%llu bytes)\n", path,
++	       (unsigned long long)len);
++	gkiw_sd_arm_wdt();
++	gkiw_board_preboot();
++	snprintf(cmd, sizeof(cmd), "bootm 0x%lx", GKIW_SDBOOT_SCRATCH_ADDR);
++	run_command(cmd, 0);
++	return -EIO;
++}
++
++static int gkiw_sd_try_raw(const char *devpart, const char *dir,
++			   const char *dtb_path)
++{
++	char kpath[160], rpath[160], cpath[160];
++	char rd_arg[48] = "-";
++	char cmd[128];
++	bool is_gz = false;
++	loff_t len = 0;
++
++	if (!gkiw_sd_exists(devpart, dtb_path))
++		return -ENOENT;
++
++	snprintf(kpath, sizeof(kpath), "%s/Image", dir);
++	if (!gkiw_sd_exists(devpart, kpath)) {
++		snprintf(kpath, sizeof(kpath), "%s/Image.gz", dir);
++		if (!gkiw_sd_exists(devpart, kpath))
++			return -ENOENT;
++		is_gz = true;
++	}
++
++	printf("gkiw: sdboot: loading %s\n", dtb_path);
++	if (gkiw_sd_read(devpart, dtb_path, GKIW_SDBOOT_FDT_ADDR,
++			 0x00400000, &len) || len <= 0) {
++		printf("gkiw: sdboot: failed to read %s\n", dtb_path);
++		return -EIO;
++	}
++
++	printf("gkiw: sdboot: loading %s\n", kpath);
++	if (is_gz) {
++		unsigned long gz_len;
++
++		if (gkiw_sd_read(devpart, kpath, GKIW_SDBOOT_SCRATCH_ADDR,
++				 GKIW_SDBOOT_SCRATCH_MAX, &len) || len <= 0) {
++			printf("gkiw: sdboot: failed to read %s\n", kpath);
++			return -EIO;
++		}
++		gz_len = (unsigned long)len;
++		if (gunzip((void *)GKIW_SDBOOT_KERNEL_ADDR,
++			   GKIW_SDBOOT_KERNEL_MAX,
++			   (void *)GKIW_SDBOOT_SCRATCH_ADDR, &gz_len)) {
++			printf("gkiw: sdboot: gunzip failed for %s\n", kpath);
++			return -EIO;
++		}
++		printf("gkiw: sdboot: decompressed Image.gz -> %lu bytes\n",
++		       gz_len);
++	} else {
++		if (gkiw_sd_read(devpart, kpath, GKIW_SDBOOT_KERNEL_ADDR,
++				 GKIW_SDBOOT_KERNEL_MAX, &len) || len <= 0) {
++			printf("gkiw: sdboot: failed to read %s\n", kpath);
++			return -EIO;
++		}
++	}
++
++	snprintf(rpath, sizeof(rpath), "%s/initramfs", dir);
++	if (gkiw_sd_exists(devpart, rpath)) {
++		printf("gkiw: sdboot: loading %s\n", rpath);
++		if (gkiw_sd_read(devpart, rpath, GKIW_SDBOOT_RAMDISK_ADDR,
++				 0x03000000, &len) || len <= 0) {
++			printf("gkiw: sdboot: failed to read %s\n", rpath);
++			return -EIO;
++		}
++		snprintf(rd_arg, sizeof(rd_arg), "0x%lx:0x%llx",
++			 GKIW_SDBOOT_RAMDISK_ADDR, (unsigned long long)len);
++	}
++
++	snprintf(cpath, sizeof(cpath), "%s/cmdline", dir);
++	if (gkiw_sd_exists(devpart, cpath)) {
++		char cmdline[1024];
++
++		if (!gkiw_sd_read(devpart, cpath, (ulong)cmdline,
++				  sizeof(cmdline) - 1, &len) && len > 0) {
++			while (len > 0 && (cmdline[len - 1] == '\n' ||
++					   cmdline[len - 1] == '\r' ||
++					   cmdline[len - 1] == ' '))
++				len--;
++			cmdline[len] = '\0';
++			env_set("bootargs", cmdline);
++			printf("gkiw: sdboot: cmdline='%s'\n", cmdline);
++		}
++	}
++
++	printf("gkiw: sdboot: booting %s + %s (rd=%s)\n", kpath, dtb_path,
++	       rd_arg);
++	gkiw_sd_arm_wdt();
++	gkiw_board_preboot();
++	snprintf(cmd, sizeof(cmd), "booti 0x%lx %s 0x%lx",
++		 GKIW_SDBOOT_KERNEL_ADDR, rd_arg, GKIW_SDBOOT_FDT_ADDR);
++	run_command(cmd, 0);
++	return -EIO;
++}
++
++static int gkiw_do_sdboot(int argc, char *const argv[])
++{
++	const char *devpart = (argc >= 2) ? argv[1] : "1:1";
++	const char *serial = env_get("serial#");
++	const char *board = CONFIG_DEFAULT_DEVICE_TREE;
++	char dir[128], dtb[160];
++
++	if (fs_set_blk_dev("mmc", devpart, FS_TYPE_FAT)) {
++		printf("gkiw: sdboot: no FAT filesystem on mmc %s\n", devpart);
++		return CMD_RET_FAILURE;
++	}
++
++	if (serial && *serial) {
++		snprintf(dir, sizeof(dir), "/2ndstage-%s", serial);
++		if (!gkiw_sd_try_bootimg(devpart, dir))
++			return 0;
++		snprintf(dtb, sizeof(dtb), "%s/dtb", dir);
++		if (!gkiw_sd_try_raw(devpart, dir, dtb))
++			return 0;
++	}
++
++	if (!gkiw_sd_try_bootimg(devpart, "/2ndstage"))
++		return 0;
++
++	if (board && *board) {
++		snprintf(dtb, sizeof(dtb), "/2ndstage/dtbs/%s.dtb", board);
++		if (!gkiw_sd_try_raw(devpart, "/2ndstage", dtb))
++			return 0;
++	}
++
++	printf("gkiw: sdboot: no matching /2ndstage payload on mmc %s\n",
++	       devpart);
++	return CMD_RET_FAILURE;
++}
++#else
++static int gkiw_do_sdboot(int argc, char *const argv[])
++{
++	printf("gkiw: sdboot not enabled in this build\n");
++	return CMD_RET_FAILURE;
++}
++#endif
++
+ static int do_gkiw(struct cmd_tbl *cmdtp, int flag, int argc,
+ 		   char *const argv[])
+ {
+@@ -505,6 +700,8 @@
+ 		return gkiw_do_fastboot(argc - 1, argv + 1);
+ 	if (!strcmp(argv[1], "pet"))
+ 		return gkiw_do_pet(argc - 1, argv + 1);
++	if (!strcmp(argv[1], "sdboot"))
++		return gkiw_do_sdboot(argc - 1, argv + 1);
+ 
+ 	return CMD_RET_USAGE;
+ }
+@@ -518,4 +715,5 @@
+ 	   "gkiw backlight [on|off|<0-1023>] - set the LCD backlight\n"
+ 	   "gkiw log [previous|current|clear] - show or clear the 2ndstage console log\n"
+ 	   "gkiw fastboot - set the persistent flag and reset into LK fastboot\n"
+-	   "gkiw pet - kick the running watchdog");
++	   "gkiw pet - kick the running watchdog\n"
++	   "gkiw sdboot [dev:part] - boot /2ndstage payload from FAT32 microSD");

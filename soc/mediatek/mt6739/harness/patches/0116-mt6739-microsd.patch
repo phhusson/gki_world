@@ -1,0 +1,67 @@
+--- a/drivers/mmc/mtk-sd.c
++++ b/drivers/mmc/mtk-sd.c
+@@ -1752,7 +1752,8 @@
+ 
+ 	host->src_clk_freq = clk_get_rate(&host->src_clk);
+ 	if ((s32)host->src_clk_freq <= 0)
+-		host->src_clk_freq = 384000000;
++		host->src_clk_freq = dev_read_u32_default(dev, "clock-frequency",
++							  384000000);
+ 	printf("msdc: src_clk_freq=%u dma=%d\n", host->src_clk_freq,
+ 		host->dev_comp->use_dma_mode);
+ 
+--- a/board/mediatek/mt6739/board.c
++++ b/board/mediatek/mt6739/board.c
+@@ -869,6 +869,34 @@
+ 
+ 	gkiw_detect_lk_ram();
+ 
++	/*
++	 * Ungate MSDC0 + MSDC1 infra clocks, power MT6357 VMC/VMCH (3.0V),
++	 * and mux GPIO71..76 (MSDC1 CMD/CLK/DAT0..3) BEFORE initr_mmc()
++	 * probes mmc@11240000 (touching unclocked MSDC1 hangs the bus).
++	 */
++	writel(BIT(2) | BIT(4), (void __iomem *)(MTK_INFRA_AO_BASE + 0x8c));
++	writel(BIT(0) | BIT(1) | BIT(31), (void __iomem *)(MTK_INFRA_AO_BASE + 0xc4));
++	{
++		u16 val;
++		u32 r;
++
++		if (!gkiw_pwrap_read(0x1c3c, &val)) /* MT6357_VMC_ANA_CON0 */
++			gkiw_pwrap_write(0x1c3c, (val & ~0x0f00) | 0x0b00);
++		if (!gkiw_pwrap_read(0x1c38, &val)) /* MT6357_VMCH_ANA_CON0 */
++			gkiw_pwrap_write(0x1c38, (val & ~0x0700) | 0x0300);
++		if (!gkiw_pwrap_read(0x1ab0, &val)) /* MT6357_LDO_VMC_CON0 */
++			gkiw_pwrap_write(0x1ab0, val | BIT(0));
++		if (!gkiw_pwrap_read(0x1ac4, &val)) /* MT6357_LDO_VMCH_CON0 */
++			gkiw_pwrap_write(0x1ac4, val | BIT(0));
++
++		/* GPIO71 (0x10005380[31:28]) and GPIO72..76 (0x10005390[19:0]) = mode 1 */
++		r = readl((void __iomem *)0x10005380);
++		writel((r & ~0xf0000000U) | 0x10000000U, (void __iomem *)0x10005380);
++		r = readl((void __iomem *)0x10005390);
++		writel((r & ~0x000fffffU) | 0x00011111U, (void __iomem *)0x10005390);
++		mdelay(10);
++	}
++
+ 	/* Blue: board_init reached, C framebuffer write works. */
+ 	gkiw_usb_stage(1);
+ 
+@@ -929,14 +957,9 @@
+ 		}
+ 	}
+ 
+-	/*
+-	 * MSDC0 infra gates (active-low in the CG_CLR regs): infra1 hclk
+-	 * bit2, infra3 self bit0 + source bit31.  U-Boot has no MT6739
+-	 * clock driver, so enable them here for the mtk-sd probe that
+-	 * fastboot flashing triggers.
+-	 */
+-	writel(BIT(2), (void __iomem *)(MTK_INFRA_AO_BASE + 0x8c));
+-	writel(BIT(0) | BIT(31), (void __iomem *)(MTK_INFRA_AO_BASE + 0xc4));
++	/* MSDC0 + MSDC1 infra gates were already enabled in board_init(). */
++	writel(BIT(2) | BIT(4), (void __iomem *)(MTK_INFRA_AO_BASE + 0x8c));
++	writel(BIT(0) | BIT(1) | BIT(31), (void __iomem *)(MTK_INFRA_AO_BASE + 0xc4));
+ 
+ 	/* LK programs the same HL7005; do it again after a warm reset. */
+ 	gkiw_charger_init();

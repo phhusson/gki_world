@@ -1,0 +1,16 @@
+--- a/drivers/usb/musb-new/mt6739.c
++++ b/drivers/usb/musb-new/mt6739.c
+@@ -217,6 +217,13 @@
+ 	glue->phy += MTK_USBPHY_OFFSET;
+ 
+ 	mt6739_usb_clocks_enable();
++	/*
++	 * Release the USB 2.0 PHY from LK's suspend/UART state during probe,
++	 * not only in mt6739_musb_enable(), so kernels booted directly via
++	 * `gkiw sdboot` (without entering `fastboot usb 0`) still see USB
++	 * attach cleanly.
++	 */
++	mt6739_usb_phy_recover(glue->phy);
+ 
+ 	memset(&pdata, 0, sizeof(pdata));
+ 	pdata.min_power = 250;	/* 500 mA, in mA/2 units */

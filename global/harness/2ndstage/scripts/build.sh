@@ -170,6 +170,27 @@ GKIW_QCDT_PMIC_REV_0="${GKIW_QCDT_PMIC_REV_0:-0}" \
 GKIW_QCDT_PMIC_REV_1="${GKIW_QCDT_PMIC_REV_1:-0}" \
 GKIW_QCDT_PMIC_REV_2="${GKIW_QCDT_PMIC_REV_2:-0}" \
 GKIW_QCDT_PMIC_REV_3="${GKIW_QCDT_PMIC_REV_3:-0}" \
+if [ "${GKIW_BOOTIMG_APPEND_DTB:-0}" = "1" ]; then
+	if [ -z "${GKIW_BOOTIMG_DTB:-}" ]; then
+		echo "build.sh: GKIW_BOOTIMG_APPEND_DTB=1 requires GKIW_BOOTIMG_DTB=/path/to/stock.dtb" >&2
+		exit 1
+	fi
+	if [ ! -f "$GKIW_BOOTIMG_DTB" ]; then
+		echo "build.sh: GKIW_BOOTIMG_DTB not found: $GKIW_BOOTIMG_DTB" >&2
+		exit 1
+	fi
+	if [ -n "${GKIW_BOOTIMG_DTB_SHA256:-}" ] && [ "${GKIW_BOOTIMG_DTB_ALLOW_MISMATCH:-0}" != "1" ]; then
+		actual_sha=$(sha256sum "$GKIW_BOOTIMG_DTB" | awk '{print $1}')
+		if [ "$actual_sha" != "$GKIW_BOOTIMG_DTB_SHA256" ]; then
+			echo "build.sh: GKIW_BOOTIMG_DTB SHA-256 mismatch!" >&2
+			echo "  expected: $GKIW_BOOTIMG_DTB_SHA256" >&2
+			echo "  actual:   $actual_sha ($GKIW_BOOTIMG_DTB)" >&2
+			echo "  pass the stock device DTB (or GKIW_BOOTIMG_DTB_ALLOW_MISMATCH=1 to override)" >&2
+			exit 1
+		fi
+	fi
+fi
+
 "$ROOT/global/harness/2ndstage/scripts/mkbootimg.sh" \
 	"$BUILD/$UBOOT_PAYLOAD" "$BUILD/$GKIW_FLASH_IMAGE" \
 	"${GKIW_BOOTIMG_DTB:-$BUILD/u-boot.dtb}"
