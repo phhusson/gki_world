@@ -102,6 +102,12 @@
 				reg = <0x6a>;
 				monitored-battery = <&battery>;
 				input-current-limit-microamp = <500000>;
+
+				hl7005_vbus: otg-vbus {
+					regulator-name = "hl7005-otg-vbus";
+					regulator-min-microvolt = <5000000>;
+					regulator-max-microvolt = <5000000>;
+				};
 			};
 		};
 	};
@@ -896,7 +902,7 @@
 	};
 
 	/* Kernel console in the 2ndstage pstore region (0x5c000000). */
-	/* USB2 musb gadget (mainline mediatek musb glue + MT6739 SIF PHY). */
+	/* USB2 musb dual-role OTG (mainline mediatek musb glue + MT6739 SIF PHY). */
 	fragment@34 {
 		target-path = "/usb0@11200000";
 		__overlay__ {
@@ -905,8 +911,18 @@
 			clocks = <&infracfg_ao 5>, <&topckgen 10>, <&topckgen 9>;
 			clock-names = "main", "mcu", "univpll";
 			phys = <&usbphy>;
-			dr_mode = "peripheral";
+			vbus-supply = <&hl7005_vbus>;
+			dr_mode = "otg";
+			usb-role-switch;
 			status = "okay";
+
+			connector {
+				compatible = "gpio-usb-b-connector", "usb-b-connector";
+				label = "micro-USB";
+				type = "micro";
+				id-gpios = <&pio 1 0>;
+				vbus-supply = <&hl7005_vbus>;
+			};
 		};
 	};
 
