@@ -2391,6 +2391,20 @@ int main(int argc, char **argv)
 	if (dispatch_command(argc, argv))
 		return 0;
 
+	/* Load out-of-tree touchscreen module once /vendor firmware is mounted. */
+	if (!access("/lib/modules/novatek-nt36xxx-spi.ko", R_OK)) {
+		pid_t p = fork();
+
+		if (p == 0) {
+			execl("/bin/busybox", "busybox", "insmod",
+			      "/lib/modules/novatek-nt36xxx-spi.ko",
+			      (char *)NULL);
+			_exit(127);
+		}
+		if (p > 0)
+			waitpid(p, NULL, 0);
+	}
+
 	setup_gadget();
 	install_applets();
 

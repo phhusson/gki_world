@@ -95,6 +95,12 @@ fi
 
 $KBUILD -j"$JOBS" Image dtbs
 
+# Out-of-tree Novatek NT36xxx SPI touchscreen module (loaded by init).
+NVT_MOD=$ROOT/global/drivers/input/touchscreen/novatek-nt36xxx-spi
+if [ -d "$NVT_MOD" ]; then
+	$KBUILD -j"$JOBS" M="$NVT_MOD" modules
+fi
+
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/root/dev" "$TMP/root/proc" "$TMP/root/bin" "$TMP/root/sbin" \
@@ -198,6 +204,11 @@ if [ -f "$REGDB_DIR/regulatory.db" ] && [ -f "$REGDB_DIR/regulatory.db.p7s" ]; t
 		"$TMP/root/lib/firmware/"
 else
 	echo "warning: $REGDB_DIR/regulatory.db(.p7s) not found; regdb not packaged" >&2
+fi
+# Out-of-tree Novatek NT36xxx SPI touchscreen module.
+if [ -f "$NVT_MOD/novatek-nt36xxx-spi.ko" ]; then
+	mkdir -p "$TMP/root/lib/modules"
+	cp "$NVT_MOD/novatek-nt36xxx-spi.ko" "$TMP/root/lib/modules/"
 fi
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$TMP/initramfs.cpio.gz"
