@@ -95,10 +95,10 @@ index 1c6daa1e6..ff9106beb 100644
 +obj-$(CONFIG_MTK_MT6357_THERMAL) += mt6357_thermal.o
 diff --git a/drivers/thermal/mediatek/mt6357_thermal.c b/drivers/thermal/mediatek/mt6357_thermal.c
 new file mode 100644
-index 000000000..d5226fbf9
+index 000000000..85233e330
 --- /dev/null
 +++ b/drivers/thermal/mediatek/mt6357_thermal.c
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,263 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MediaTek MT6357 PMIC thermal sensor driver
@@ -118,7 +118,7 @@ index 000000000..d5226fbf9
 +#include <linux/regmap.h>
 +#include <linux/thermal.h>
 +
-+#define MT6357_TS_NUM_SENSORS		3
++#define MT6357_TS_NUM_SENSORS		4
 +
 +#define MT6357_EFUSE_DEGC_CALI_MASK	0x3f
 +#define MT6357_EFUSE_ADC_CALI_EN_BIT	BIT(8)
@@ -142,13 +142,76 @@ index 000000000..d5226fbf9
 +	"chip_temp",
 +	"vcore_temp",
 +	"vproc_temp",
++	"batt_temp",
 +};
 +
 +static const int mt6357_ts_factors[MT6357_TS_NUM_SENSORS] = {
 +	1681, /* chip_temp (PMIC die) */
 +	1863, /* vcore_temp (tsbuck1) */
 +	1863, /* vproc_temp (tsbuck2) */
++	0,    /* batt_temp (external 100K NTC) */
 +};
++
++/* BAT_NTC_100 table from MT6765 vendor mtk_battery_table.h (100K pull-up to 1.8V) */
++static const struct {
++	int temp_mc;
++	int res_ohm;
++} mt6357_batt_ntc_table[] = {
++	{ -40000, 4251119 },
++	{ -35000, 3005599 },
++	{ -30000, 2149225 },
++	{ -25000, 1554881 },
++	{ -20000, 1135037 },
++	{ -15000,  837879 },
++	{ -10000,  624188 },
++	{  -5000,  469132 },
++	{      0,  355612 },
++	{   5000,  271800 },
++	{  10000,  209410 },
++	{  15000,  162551 },
++	{  20000,  127080 },
++	{  25000,  100000 },
++	{  30000,   79232 },
++	{  35000,   63187 },
++	{  40000,   50687 },
++	{  45000,   40904 },
++	{  50000,   33195 },
++	{  55000,   27091 },
++	{  60000,   22224 },
++};
++
++static int mt6357_batt_ntc_mv_to_temp(int mv)
++{
++	s64 res;
++	int i, n = ARRAY_SIZE(mt6357_batt_ntc_table);
++
++	if (mv <= 0)
++		return mt6357_batt_ntc_table[n - 1].temp_mc;
++	if (mv >= 1800)
++		return mt6357_batt_ntc_table[0].temp_mc;
++
++	res = div_s64((s64)100000 * mv, 1800 - mv);
++
++	if (res >= mt6357_batt_ntc_table[0].res_ohm)
++		return mt6357_batt_ntc_table[0].temp_mc;
++	if (res <= mt6357_batt_ntc_table[n - 1].res_ohm)
++		return mt6357_batt_ntc_table[n - 1].temp_mc;
++
++	for (i = 0; i < n - 1; i++) {
++		int r0 = mt6357_batt_ntc_table[i].res_ohm;
++		int r1 = mt6357_batt_ntc_table[i + 1].res_ohm;
++
++		if (res <= r0 && res >= r1) {
++			int t0 = mt6357_batt_ntc_table[i].temp_mc;
++			int t1 = mt6357_batt_ntc_table[i + 1].temp_mc;
++
++			return t0 + (int)div_s64((s64)(t1 - t0) * (r0 - res),
++						 r0 - r1);
++		}
++	}
++
++	return 25000;
++}
 +
 +static void mt6357_ts_calc_cali(struct mt6357_ts_sensor *s, int factor,
 +				s32 o_vts, s32 degc_cali,
@@ -183,7 +246,10 @@ index 000000000..d5226fbf9
 +		return ret;
 +
 +	mv = (raw * 1800) / 4096;
-+	*temp = s->intercept + (s32)div_s64((s64)s->slope1 * mv, s->slope2);
++	if (s->slope2 == 0)
++		*temp = mt6357_batt_ntc_mv_to_temp(mv);
++	else
++		*temp = s->intercept + (s32)div_s64((s64)s->slope1 * mv, s->slope2);
 +
 +	return 0;
 +}
@@ -260,8 +326,10 @@ index 000000000..d5226fbf9
 +	for (i = 0; i < MT6357_TS_NUM_SENSORS; i++) {
 +		struct thermal_zone_device *tzd;
 +
-+		mt6357_ts_calc_cali(&mt->sensors[i], mt6357_ts_factors[i],
-+				    o_vts[i], degc_cali, o_slope, o_slope_sign);
++		if (mt6357_ts_factors[i] != 0)
++			mt6357_ts_calc_cali(&mt->sensors[i],
++					    mt6357_ts_factors[i], o_vts[i],
++					    degc_cali, o_slope, o_slope_sign);
 +
 +		tzd = devm_thermal_of_zone_register(dev, i, &mt->sensors[i],
 +						    &mt6357_thermal_ops);

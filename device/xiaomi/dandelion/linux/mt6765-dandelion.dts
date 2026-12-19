@@ -367,6 +367,41 @@
 				};
 			};
 		};
+
+		batt-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&pmic_thermal 3>;
+
+			trips {
+				batt_alert: trip-alert {
+					temperature = <45000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				batt_crit: trip-crit {
+					temperature = <60000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&batt_alert>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+
+	vibrator {
+		compatible = "regulator-haptic";
+		haptic-supply = <&mt6357_vibr_reg>;
+		min-microvolt = <2800000>;
+		max-microvolt = <2800000>;
 	};
 
 	/*
@@ -948,8 +983,13 @@
 		compatible = "mediatek,mt6357-thermal";
 		io-channels = <&pmic_adc MT6357_AUXADC_CHIP_TEMP>,
 			      <&pmic_adc MT6357_AUXADC_VCORE_TEMP>,
-			      <&pmic_adc MT6357_AUXADC_VPROC_TEMP>;
-		io-channel-names = "chip_temp", "vcore_temp", "vproc_temp";
+			      <&pmic_adc MT6357_AUXADC_VPROC_TEMP>,
+			      <&pmic_adc MT6357_AUXADC_BAT_TEMP>;
+		io-channel-names = "chip_temp", "vcore_temp", "vproc_temp", "batt_temp";
 		#thermal-sensor-cells = <1>;
 	};
+};
+
+&mt6357_vldo28_reg {
+	regulator-always-on;
 };
