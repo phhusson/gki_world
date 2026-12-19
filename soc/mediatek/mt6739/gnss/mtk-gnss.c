@@ -657,17 +657,25 @@ static bool solve_pvt_wls(const pvt_obs_t *obs, int nobs, pvt_sol_t *sol) {
         if (step < 1e-3) break;
     }
 
+    double rx_ecef[3] = { x[0], x[1], x[2] };
+    double lat = 0.0, lon = 0.0, alt = 0.0;
+    ecef_to_lla(rx_ecef, &lat, &lon, &alt);
+    if (fabs(alt) >= 20000.0 || !isfinite(lat) || !isfinite(lon) || !isfinite(alt))
+        return false;
+
     sol->ecef[0] = x[0];
     sol->ecef[1] = x[1];
     sol->ecef[2] = x[2];
     sol->clk_bias_m = x[3];
-    ecef_to_lla(sol->ecef, &sol->lat, &sol->lon, &sol->alt);
+    sol->lat = lat;
+    sol->lon = lon;
+    sol->alt = alt;
     sol->num_used = nobs;
     sol->pdop = 2.5;
     sol->hdop = 1.5;
     sol->vdop = 2.0;
-    sol->valid = (fabs(sol->alt) < 20000.0);
-    return sol->valid;
+    sol->valid = true;
+    return true;
 }
 
 /* =========================================================================
@@ -727,6 +735,8 @@ typedef struct {
     uint8_t cn0_dbhz;
     uint32_t code_phase;
     int16_t doppler_hz;
+    double t_tx;       /* Decoded satellite transmit time (mod 98304s, seconds) */
+    bool t_tx_valid;
 } dsp_ch_meas_t;
 
 typedef struct {
@@ -1054,6 +1064,23 @@ int main(int argc, char **argv) {
                 m->cn0_dbhz    = locked ? f.pay[3] : 0;
                 m->code_phase  = get_le32(f.pay + 27);
                 m->doppler_hz  = get_le16s(f.pay + 31);
+                m->t_tx        = 0.0;
+                m->t_tx_valid  = false;
+                if (bit_sync && m->gnss_type == 0x01) {
+                    /*
+                     * MT6765/CONNAC1 0xfe29 transmit time fields:
+                     *   p23..24 (u16) = Z-count (1.5s units, mod 65536)
+                     *   p25..26 (u16) = whole 65536-chip blocks within 1.5s
+                     *   p27..28 (u16) = integer C/A chips
+                     *   p29..30 (u16) = fractional chip (1/65536 chip)
+                     */
+                    double z_cnt = (double)get_le16(f.pay + 23);
+                    double chips = (double)get_le16(f.pay + 25) * 65536.0
+                                 + (double)get_le16(f.pay + 27)
+                                 + (double)get_le16(f.pay + 29) / 65536.0;
+                    m->t_tx = z_cnt * 1.5 + chips / 1.023e6;
+                    m->t_tx_valid = true;
+                }
                 if (locked) {
                     fprintf(stderr, "[LOCK] ch=%02u sv=%02u sys=%02x cn0=%02u dB-Hz dop=%+5d Hz sync=%u tow=%04x\n",
                             m->ch_id, m->svid, m->gnss_type, m->cn0_dbhz,
@@ -1083,17 +1110,22 @@ int main(int argc, char **argv) {
         pvt_obs_t obs[MAX_GPS_SV];
         int n_obs = 0;
         int n_gps_trk = 0, n_glo_trk = 0;
+        double t_tx_ref = 0.0;
+        bool have_ref = false;
+        const double wrap_s = 65536.0 * 1.5; /* 98304.0 s */
+
         for (int i = 0; i < n_meas; i++) {
             if (meas[i].gnss_type == 0x01 && meas[i].svid >= 1 && meas[i].svid <= MAX_GPS_SV) {
                 if (meas[i].cn0_dbhz > 0) n_gps_trk++;
-                if (meas[i].track_state >= 7 && ephs[meas[i].svid].valid) {
-                    sv_pos_t sp;
-                    gps_propagate_sv(&ephs[meas[i].svid], gps_tow, &sp);
-                    if (sp.valid) {
-                        obs[n_obs].sv = sp;
-                        obs[n_obs].pr_m = (double)meas[i].code_phase * (GPS_C / 1.023e6 / 1024.0);
-                        obs[n_obs].weight = 1.0;
-                        n_obs++;
+                if (meas[i].track_state >= 7 && meas[i].t_tx_valid && ephs[meas[i].svid].valid) {
+                    double tt = meas[i].t_tx;
+                    if (!have_ref) {
+                        t_tx_ref = tt;
+                        have_ref = true;
+                    } else if (tt - t_tx_ref > wrap_s * 0.5) {
+                        t_tx_ref = tt;
+                    } else if (t_tx_ref - tt < wrap_s * 0.5 && tt > t_tx_ref) {
+                        t_tx_ref = tt;
                     }
                 }
             } else if (meas[i].gnss_type == 0x10 && meas[i].cn0_dbhz > 0) {
@@ -1101,8 +1133,41 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (n_obs >= 4)
-            solve_pvt_wls(obs, n_obs, &sol);
+        if (have_ref) {
+            double t_rx_ref = t_tx_ref + 0.075; /* nominal ~75 ms light travel */
+            for (int i = 0; i < n_meas && n_obs < MAX_GPS_SV; i++) {
+                if (meas[i].gnss_type == 0x01 && meas[i].svid >= 1 && meas[i].svid <= MAX_GPS_SV &&
+                    meas[i].track_state >= 7 && meas[i].t_tx_valid && ephs[meas[i].svid].valid) {
+                    double tt = meas[i].t_tx;
+                    double dt = t_rx_ref - tt;
+                    if (dt < -wrap_s * 0.5) dt += wrap_s;
+                    if (dt > wrap_s * 0.5) dt -= wrap_s;
+                    if (dt < 0.0 || dt > 0.25)
+                        continue;
+
+                    double wrap_base = floor(gps_tow / wrap_s) * wrap_s;
+                    double sv_tow = wrap_base + tt;
+                    if (sv_tow - gps_tow > wrap_s * 0.5) sv_tow -= wrap_s;
+                    if (gps_tow - sv_tow > wrap_s * 0.5) sv_tow += wrap_s;
+
+                    sv_pos_t sp;
+                    gps_propagate_sv(&ephs[meas[i].svid], sv_tow, &sp);
+                    if (sp.valid) {
+                        obs[n_obs].sv = sp;
+                        obs[n_obs].pr_m = dt * GPS_C;
+                        obs[n_obs].weight = (meas[i].cn0_dbhz >= 25) ? 1.0 : 0.25;
+                        n_obs++;
+                    }
+                }
+            }
+        }
+
+        if (n_obs >= 4) {
+            if (solve_pvt_wls(obs, n_obs, &sol)) {
+                fprintf(stderr, "[FIX] lat=%.6f lon=%.6f alt=%.1f m n_obs=%d clk_bias=%.1f m\n",
+                        sol.lat, sol.lon, sol.alt, n_obs, sol.clk_bias_m);
+            }
+        }
 
         /* Emit standard 1 Hz NMEA-0183 sentences */
         double lat_dm = 0.0, lon_dm = 0.0;
