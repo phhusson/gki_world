@@ -1,5 +1,5 @@
 diff --git a/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts b/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
-index f5558495c..b1205ed4d 100644
+index f5558495c..db94a7dc0 100644
 --- a/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
 +++ b/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
 @@ -9,6 +9,9 @@
@@ -82,7 +82,7 @@ index f5558495c..b1205ed4d 100644
  /* GT9286 analog supply */
  &vreg_l28_3p0 {
  	regulator-min-microvolt = <2800000>;
-@@ -714,3 +755,402 @@ &wifi {
+@@ -714,3 +755,630 @@ &wifi {
  	vdd-1.3-rfa-supply = <&vreg_l17a_1p3>;
  	vdd-3.3-ch0-supply = <&vreg_l25a_3p3>;
  };
@@ -360,6 +360,7 @@ index f5558495c..b1205ed4d 100644
 +};
 +
 +&adreno_gpu {
++	#cooling-cells = <2>;
 +	status = "okay";
 +
 +	zap-shader {
@@ -481,6 +482,233 @@ index f5558495c..b1205ed4d 100644
 +
 +			codec {
 +				sound-dai = <&wcd9340 1>;
++			};
++		};
++	};
++};
++
++/* PM8998 VADC board thermistors & voltage rails (verified from stock DTB). */
++&pm8998_adc {
++	channel@4c {
++		reg = <ADC5_XO_THERM_100K_PU>;
++		label = "xo_therm";
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++	};
++
++	channel@4d {
++		reg = <ADC5_AMUX_THM1_100K_PU>;
++		label = "msm_therm";
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++	};
++
++	channel@51 {
++		reg = <ADC5_AMUX_THM5_100K_PU>;
++		label = "quiet_therm";
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++	};
++
++	channel@83 {
++		reg = <ADC5_VPH_PWR>;
++		label = "vph_pwr";
++		qcom,hw-settle-time = <200>;
++	};
++};
++
++&pm8998_adc_tm {
++	status = "okay";
++
++	xo-thermistor@1 {
++		reg = <1>;
++		io-channels = <&pm8998_adc ADC5_XO_THERM_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time-us = <200>;
++	};
++
++	msm-thermistor@2 {
++		reg = <2>;
++		io-channels = <&pm8998_adc ADC5_AMUX_THM1_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time-us = <200>;
++	};
++
++	quiet-thermistor@3 {
++		reg = <3>;
++		io-channels = <&pm8998_adc ADC5_AMUX_THM5_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time-us = <200>;
++	};
++};
++
++/* Thermal zones for board thermistors and CPU/GPU cooling maps. */
++/ {
++	thermal-zones {
++		cpu0-thermal {
++			cooling-maps {
++				map0 {
++					trip = <&cpu0_alert0>;
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		cpu1-thermal {
++			cooling-maps {
++				map0 {
++					trip = <&cpu1_alert0>;
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		cpu2-thermal {
++			cooling-maps {
++				map0 {
++					trip = <&cpu2_alert0>;
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		cpu3-thermal {
++			cooling-maps {
++				map0 {
++					trip = <&cpu3_alert0>;
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		cpu4-thermal {
++			cooling-maps {
++				map0 {
++					trip = <&cpu4_alert0>;
++					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		cpu5-thermal {
++			cooling-maps {
++				map0 {
++					trip = <&cpu5_alert0>;
++					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		cpu6-thermal {
++			cooling-maps {
++				map0 {
++					trip = <&cpu6_alert0>;
++					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		cpu7-thermal {
++			cooling-maps {
++				map0 {
++					trip = <&cpu7_alert0>;
++					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		gpu-bottom-thermal {
++			trips {
++				gpu1_passive: gpu-passive {
++					temperature = <75000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&gpu1_passive>;
++					cooling-device = <&adreno_gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		gpu-top-thermal {
++			trips {
++				gpu2_passive: gpu-passive {
++					temperature = <75000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&gpu2_passive>;
++					cooling-device = <&adreno_gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		pm8998-thermal {
++			cooling-maps {
++				map0 {
++					trip = <&pm8998_alert0>;
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++							 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		xo-thermal {
++			thermal-sensors = <&pm8998_adc_tm 1>;
++
++			trips {
++				xo_alert0: xo-alert0 {
++					temperature = <105000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++				xo_crit: xo-crit {
++					temperature = <125000>;
++					hysteresis = <2000>;
++					type = "critical";
++				};
++			};
++		};
++
++		msm-thermal {
++			thermal-sensors = <&pm8998_adc_tm 2>;
++
++			trips {
++				msm_alert0: msm-alert0 {
++					temperature = <105000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++				msm_crit: msm-crit {
++					temperature = <125000>;
++					hysteresis = <2000>;
++					type = "critical";
++				};
++			};
++		};
++
++		quiet-thermal {
++			thermal-sensors = <&pm8998_adc_tm 3>;
++
++			trips {
++				quiet_alert0: quiet-alert0 {
++					temperature = <105000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++				quiet_crit: quiet-crit {
++					temperature = <125000>;
++					hysteresis = <2000>;
++					type = "critical";
++				};
 +			};
 +		};
 +	};

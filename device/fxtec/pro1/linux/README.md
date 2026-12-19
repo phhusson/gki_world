@@ -32,7 +32,13 @@ The upstream `msm8998-fxtec-pro1.dts` is the base.  The device patch
   `slim` at `0x171c0000`, `wcd9340` / `wcd9340_ifd` with `MCLK` routed to
   `DMIC0`/`DMIC1`/`DMIC2`/`DMIC4` and `AMIC2`, APR v2 under
   `&remoteproc_adsp/glink-edge` with `q6core`/`q6afe`/`q6asm`/`q6adm`, and
-  `sound` using `qcom,apq8096-sndcard`).
+  `sound` using `qcom,apq8096-sndcard`);
+- enables PM8998 VADC board thermistors (`xo_therm`, `msm_therm`,
+  `quiet_therm`, `vph_pwr`) and `pm8998_adc_tm` thermal zones (`xo-thermal`,
+  `msm-thermal`, `quiet-thermal`), adds `#cooling-cells = <2>` on
+  `&adreno_gpu`, and connects cooling maps (`cpu0..3-thermal` → `cpufreq-cpu0`,
+  `cpu4..7-thermal` → `cpufreq-cpu4`, `gpu-{bottom,top}-thermal` →
+  `devfreq-5000000.gpu`, and `pm8998-thermal` → both clusters).
 
 The SoC layer also carries MSM8998 display and audio fixes:
 
@@ -166,6 +172,23 @@ Working:
   - `DMIC4`/`DMIC5` (`MIC BIAS4`): `min=-297 max=619 rms=71.92 nonzero=46643/48000`
   - `DMIC2`/`DMIC3` (`MIC BIAS3`): quiet (`min=0 max=1 rms=0.03 nonzero=49/48000`)
   Zero SMMU faults and zero underruns alongside Display, Adreno 540, and `hci0`.
+- Thermal sensors & cooling (23 live zones, 3 cooling devices):
+  - `tsens0` (13 zones: `cpu0..7`, `clust0-mhm`, `clust1-mhm`, `cluster1-l2`,
+    `gpu-bottom`, `gpu-top`) and `tsens1` (6 zones: `modem`, `mem`, `wlan`,
+    `q6-dsp`, `camera`, `multimedia`);
+  - `pm8998_temp` (`pm8998-thermal`) and `pm8998_adc_tm` (`xo-thermal`,
+    `msm-thermal`, `quiet-thermal`) reading live board temperatures
+    (`36–43 °C` at idle);
+  - Cooling maps bound: `cpu0..3-thermal` → `cpufreq-cpu0` (`max=21`),
+    `cpu4..7-thermal` → `cpufreq-cpu4` (`max=29`), `gpu-{bottom,top}-thermal`
+    → `devfreq-5000000.gpu` (`max=6`), `pm8998-thermal` → `cpufreq-cpu0` +
+    `cpufreq-cpu4`.
+- PM8998 VADC (`iio:device0`): `die_temp`, `xo_therm`, `msm_therm`,
+  `quiet_therm`, and `vph_pwr` (`4.297 V`).
+- RTC (`rtc0`): `rtc-pm8xxx` (`800f000.spmi:pmic@0:rtc@6000`).
+- Hardware crypto: ARMv8 Crypto Extensions (`cbc`/`ccm`/`ctr`/`cts`/`ecb`/
+  `essiv`/`gcm`/`rfc4106`/`xctr`/`xts-aes-ce`), `crc32`/`crc32c`, and
+  `AF_ALG` userspace crypto APIs (`QCE` remains `BROKEN` upstream in v7.3).
 
 Blocked / next:
 
