@@ -1,0 +1,116 @@
+# Freebox fbx7hd (batfish) Linux
+
+Freebox fbx7hd system-on-module (APQ8098 / Snapdragon 835, board-id 5/2,
+"batfish", also matches `freebox,fbx7hd-refrit`) on a minimal carrier that
+only wires USB2.  The first stage is the Freebox ABL; the gki_world 2ndstage
+(U-Boot, product `freebox-fbx7hd-batfish`) sits in `bank1` and answers
+fastboot on serial `2369662923`.
+
+## Build and boot
+
+```sh
+device/freebox/fbx7hd/linux/build-linux.sh
+# -> .bootloader/build-fbx7hd-linux/boot-linux.img
+
+# host heartbeat: keep it running for the whole session
+device/freebox/fbx7hd/linux/gkiw-fbx-heartbeat.sh &
+
+fastboot -s 2369662923 boot .bootloader/build-fbx7hd-linux/boot-linux.img
+adb -s 2369662923 shell
+```
+
+The kernel is v7.3.6 built in its own worktree (`.kernel/fbx7hd-v7.3.6`), so
+local changes other ports keep in `.kernel/v7.3.6` never leak in.
+`build-linux.sh` options:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DTS_DEFINES` | `FBX_RPM_REGULATORS FBX_UFS FBX_PMICS FBX_I2C FBX_CPUFREQ` | optional DT blocks (`FBX_GPU`, `FBX_WIFI` are off by default) |
+| `EXTRA_CMDLINE` | empty | appended to the kernel cmdline |
+| `FBX_FW` | `~/tmp/fbx7hd-fw` | tree copied to `/lib/firmware` in the initramfs |
+| `FBX_MSS_FW_DIR` | `qcom/msm8998/oneplus` | firmware-name directory for `mba.mbn`/`modem.mbn` |
+| `WIFI_ENV` | `~/.config/gkiw/wifi.env` | `WIFI_SSID`/`WIFI_PSK` -> wpa_supplicant.conf |
+
+The image is an Android v0 boot image with the Android default load
+addresses, so the 2ndstage puts the kernel at its own `kernel_addr_r`
+(`0xf6400000`).  `fastboot boot` works; `fastboot stage` followed by
+`fastboot oem uboot-cmd:bootm a0000000` is the same boot without the fastboot
+pre-boot hook.
+
+## Recovery loop (verified)
+
+- The 2ndstage arms the APSS watchdog (`0x17817000`, 30 s) and keeps it armed
+  across the handoff.  A bite is a warm reset: ABL boots the 2ndstage again
+  and DDR is retained (the 2ndstage log and RAM contents survive).
+- Linux binds `qcom,kpss-wdt` to that block; `init` owns `/dev/watchdog` and
+  only pets it while the host stamps `/gkiw-heartbeat` over adb (the
+  heartbeat script).  Losing the host reboots into the 2ndstage in ~15 s.
+- `watchdog.open_timeout=60` stops the kernel from keeping the watchdog alive
+  forever if init never opens it.
+- A PSCI reset (Linux `reboot`, U-Boot `reset`) also returns to the 2ndstage,
+  but it does **not** retain DDR.
+- The PM8998 PON watchdog node exists but is disabled: what ABL does with a
+  PMIC bite on this board is not known.
+
+Early-boot debugging without UART: the kernel log can be read straight from
+RAM after a watchdog bite.  Build without `log_buf_len=` so `__log_buf` is
+static, compute its physical address (`0xf6400000 + (__log_buf - _text)` from
+`System.map`, `nokaslr`), and dump it with `fastboot oem pstore:<addr>:<size>`
+in 8–16 KiB chunks (the 2ndstage only services its watchdog between
+commands).
+
+## Memory map
+
+The `/reserved-memory` layout is the msm8998.dtsi one; it matches the map in
+the 2ndstage DT.  Board additions:
+
+| Region | Address | Size |
+|---|---|---|
+| ramoops | `0x89200000` | 1 MiB (same window as 2ndstage `gkiw-pstore`) |
+| 2ndstage log | `0x89100000` | 128 KiB |
+| init progress marker | `0x9c000000` | 4 KiB |
+| fastboot buffer | `0xa0000000` | 128 MiB (2ndstage) |
+
+## Storage
+
+UFS (SK hynix H28S6D302BMR, 32 GB) works with the PM8998 RPM rails.
+`sda4` = persist (ext4), `sda7` = `bank1` (2ndstage fbx image), `sda8` =
+userdata (ext4), `sdh` = `fbx7hd_bank0_1.2` (stock rescue image; its kernel,
+DTBs and rootfs are encrypted `SKRY` payloads).
+
+## Status
+
+Working:
+- 8 CPUs with cpuidle, CPU DVFS (`qcom-cpufreq-hw` + `qcom-cpr3` + `qcom_spm`,
+  `schedutil`, verified hardware scaling 300–1900.8 MHz on Silver and
+  300–2361.6 MHz on Gold with closed-loop CPRh voltage scaling on SAW4),
+  thermal zones (`tsens`, `thermal_zone0..18`), `/dev/hwrng`;
+- USB2 peripheral (adb via FunctionFS), APSS watchdog with host heartbeat;
+- UFS (SK hynix `H28S6D302BMR`, `265.8 MB/s` read);
+- PM8998 RPM regulators, PM8005 (`s1` at `752 mV`), SPMI/PON (`pm8941_pwrkey`);
+- PM8998 RTC (`/dev/rtc0`), PM8998 VADC (`iio:device0`, `die_temp`);
+- GPIOs: `gpiochip0` (TLMM, 150), `gpiochip1` (PM8998, 26), `gpiochip2` (PM8005, 4);
+- `qcom_stats` (`/sys/kernel/debug/qcom_stats/{vlow,vmin}`);
+- BLSP I2C (PIO mode, all scan empty on the bare SoM):
+  `blsp1_i2c4` (`c178000`), `blsp1_i2c5` (`c179000`), `blsp1_i2c6` (`c17a000`),
+  `blsp2_i2c1` (`c1b5000`), `blsp2_i2c3` (`c1b7000`).
+  (`blsp1_i2c2`/`3` and `blsp2_i2c4`/`5` hang at probe, likely TZ/DSP-owned;
+  `blsp1_i2c1` and `blsp2_i2c6` use reserved GPIOs; `blsp2_i2c2` conflicts with
+  `blsp2_uart1`.)
+
+Blocked — **WiFi (WCN3990)**: the WLAN firmware runs on the modem DSP.  The
+MSS comes up to its PBL, but the PBL rejects the publicly available msm8998
+MBA (OnePlus 5, OEM_ID `0x2A70`) with status `0xef0a000b`.  The module is
+secure-boot fused to Freebox keys (XBL/ABL chain: `Freebox SHA256 CA`,
+OEM_ID `0x014C`, HW_ID `30020000014C0001`), so only Freebox-signed
+`mba.mbn`/`modem.mbn` can run.  Those live in the encrypted Freebox firmware
+and are not available online.  The DT (`FBX_WIFI`) and config side are in
+place for when signed images are available.
+
+Blocked — **Adreno 540 GPU** (`FBX_GPU`): with `"qcom,msm8998"` in the
+root `compatible` (for `ubwc_config`) and `msm.separate_gpu_kms=1` on the
+cmdline, `card0` and `renderD128` register; however, opening `renderD128`
+hangs the SoC in `a5xx_hw_init()` because this fused chip has no
+Freebox-signed `a540_zap.mbn` zap shader to leave secure mode.
+
+Not described yet: PCIe, display/HDMI, audio.

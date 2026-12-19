@@ -1,0 +1,490 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Freebox fbx7hd system-on-module (APQ8098 / Snapdragon 835), "batfish"
+ * revision, on a minimal USB2-only carrier board.
+ *
+ * Development board tree for gki_world: USB peripheral (adb), UFS, the
+ * harness pstore/log windows and the watchdogs the second stage hands over.
+ * The reserved-memory map is the msm8998.dtsi one; it matches the map the
+ * 2ndstage DT (dumped from the module) carries.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/gpio/gpio.h>
+#include "msm8998.dtsi"
+#include "pm8998.dtsi"
+#ifdef FBX_PMICS
+/*
+ * PM8005 (VDD_GFX).  There is no PMI8998 on this module: SPMI SID 2 does
+ * not answer (pmic-spmi 0-02 probe fails with -EIO).
+ */
+#include "pm8005.dtsi"
+#endif
+
+/ {
+	model = "Freebox fbx7hd (batfish)";
+	compatible = "freebox,fbx7hd-batfish", "freebox,fbx7hd-refrit",
+		     "freebox,fbx7hd", "qcom,apq8098", "qcom,msm8998";
+	chassis-type = "embedded";
+	qcom,msm-id = <0x124 0x00>;
+	qcom,board-id = <0x05 0x02>;
+
+	chosen {
+	};
+
+	reserved-memory {
+		/*
+		 * Same window and layout as the 2ndstage gkiw-pstore node, so
+		 * `gkiw-fastboot pstore --addr 0x89200000 --size 0x100000`
+		 * reads the previous Linux boot.
+		 */
+		ramoops@89200000 {
+			compatible = "ramoops";
+			reg = <0x0 0x89200000 0x0 0x100000>;
+			no-map;
+			console-size = <0x60000>;
+			ecc-size = <16>;
+			ftrace-size = <0x10000>;
+			pmsg-size = <0x20000>;
+			record-size = <0x10000>;
+		};
+
+		/* 2ndstage console log ring (two 64 KiB slots). */
+		gkiw_uboot_log: memory@89100000 {
+			reg = <0x0 0x89100000 0x0 0x20000>;
+			no-map;
+		};
+
+		/* init.c progress marker page (GKIW_MARKER_ADDR). */
+		gkiw_marker: memory@9c000000 {
+			reg = <0x0 0x9c000000 0x0 0x1000>;
+			no-map;
+		};
+	};
+
+	/*
+	 * AP/KPSS watchdog: the 2ndstage arms it before the handoff.  qcom-wdt
+	 * notices it running and the watchdog core keeps it alive until the
+	 * init heartbeat owner opens it.
+	 */
+	vph_pwr: vph-pwr-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vph_pwr";
+		regulator-min-microvolt = <3700000>;
+		regulator-max-microvolt = <3700000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	watchdog@17817000 {
+		compatible = "qcom,kpss-wdt";
+		reg = <0x0 0x17817000 0x0 0x1000>;
+		clocks = <&sleep_clk>;
+		clock-names = "sleep";
+		interrupts = <GIC_SPI 3 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 4 IRQ_TYPE_LEVEL_HIGH>;
+		timeout-sec = <25>;
+	};
+};
+
+#ifdef FBX_RPM_REGULATORS
+/*
+ * PM8998 RPM regulators: the standard SDM835 reference rail set (as on the
+ * MTP).  The BOB-fed LDO inputs are left unspecified: this module has no
+ * PMI8998.
+ */
+&rpm_requests {
+	regulators-0 {
+		compatible = "qcom,rpm-pm8998-regulators";
+
+		vdd_s1-supply = <&vph_pwr>;
+		vdd_s2-supply = <&vph_pwr>;
+		vdd_s3-supply = <&vph_pwr>;
+		vdd_s4-supply = <&vph_pwr>;
+		vdd_s5-supply = <&vph_pwr>;
+		vdd_s6-supply = <&vph_pwr>;
+		vdd_s7-supply = <&vph_pwr>;
+		vdd_s8-supply = <&vph_pwr>;
+		vdd_s9-supply = <&vph_pwr>;
+		vdd_s10-supply = <&vph_pwr>;
+		vdd_s11-supply = <&vph_pwr>;
+		vdd_s12-supply = <&vph_pwr>;
+		vdd_s13-supply = <&vph_pwr>;
+		vdd_l1_l27-supply = <&vreg_s7a_1p025>;
+		vdd_l2_l8_l17-supply = <&vreg_s3a_1p35>;
+		vdd_l3_l11-supply = <&vreg_s7a_1p025>;
+		vdd_l4_l5-supply = <&vreg_s7a_1p025>;
+		vdd_l6-supply = <&vreg_s5a_2p04>;
+		vdd_l7_l12_l14_l15-supply = <&vreg_s5a_2p04>;
+		vdd_l26-supply = <&vreg_s3a_1p35>;
+		vdd_lvs1_lvs2-supply = <&vreg_s4a_1p8>;
+
+		vreg_s3a_1p35: s3 {
+			regulator-min-microvolt = <1352000>;
+			regulator-max-microvolt = <1352000>;
+		};
+
+		vreg_s4a_1p8: s4 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-allow-set-load;
+		};
+
+		vreg_s5a_2p04: s5 {
+			regulator-min-microvolt = <1904000>;
+			regulator-max-microvolt = <2040000>;
+		};
+
+		vreg_s7a_1p025: s7 {
+			regulator-min-microvolt = <900000>;
+			regulator-max-microvolt = <1028000>;
+		};
+
+		vreg_l1a_0p875: l1 {
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <880000>;
+		};
+
+		vreg_l2a_1p2: l2 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+		};
+
+		vreg_l3a_1p0: l3 {
+			regulator-min-microvolt = <1000000>;
+			regulator-max-microvolt = <1000000>;
+		};
+
+		vreg_l5a_0p8: l5 {
+			regulator-min-microvolt = <800000>;
+			regulator-max-microvolt = <800000>;
+		};
+
+		vreg_l6a_1p8: l6 {
+			regulator-min-microvolt = <1808000>;
+			regulator-max-microvolt = <1808000>;
+		};
+
+		vreg_l7a_1p8: l7 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		vreg_l8a_1p2: l8 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+		};
+
+		vreg_l9a_1p8: l9 {
+			regulator-min-microvolt = <1808000>;
+			regulator-max-microvolt = <2960000>;
+		};
+
+		vreg_l10a_1p8: l10 {
+			regulator-min-microvolt = <1808000>;
+			regulator-max-microvolt = <2960000>;
+		};
+
+		vreg_l11a_1p0: l11 {
+			regulator-min-microvolt = <1000000>;
+			regulator-max-microvolt = <1000000>;
+		};
+
+		vreg_l12a_1p8: l12 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		vreg_l13a_2p95: l13 {
+			regulator-min-microvolt = <1808000>;
+			regulator-max-microvolt = <2960000>;
+		};
+
+		vreg_l14a_1p88: l14 {
+			regulator-min-microvolt = <1880000>;
+			regulator-max-microvolt = <1880000>;
+		};
+
+		vreg_l15a_1p8: l15 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		vreg_l16a_2p7: l16 {
+			regulator-min-microvolt = <2704000>;
+			regulator-max-microvolt = <2704000>;
+		};
+
+		vreg_l17a_1p3: l17 {
+			regulator-min-microvolt = <1304000>;
+			regulator-max-microvolt = <1304000>;
+		};
+
+		vreg_l18a_2p7: l18 {
+			regulator-min-microvolt = <2704000>;
+			regulator-max-microvolt = <2704000>;
+		};
+
+		vreg_l19a_3p0: l19 {
+			regulator-min-microvolt = <3008000>;
+			regulator-max-microvolt = <3008000>;
+		};
+
+		vreg_l20a_2p95: l20 {
+			regulator-min-microvolt = <2960000>;
+			regulator-max-microvolt = <2960000>;
+			regulator-allow-set-load;
+		};
+
+		vreg_l21a_2p95: l21 {
+			regulator-min-microvolt = <2960000>;
+			regulator-max-microvolt = <2960000>;
+			regulator-system-load = <800000>;
+			regulator-allow-set-load;
+		};
+
+		vreg_l22a_2p85: l22 {
+			regulator-min-microvolt = <2864000>;
+			regulator-max-microvolt = <2864000>;
+		};
+
+		vreg_l23a_3p3: l23 {
+			regulator-min-microvolt = <3312000>;
+			regulator-max-microvolt = <3312000>;
+		};
+
+		vreg_l24a_3p075: l24 {
+			regulator-min-microvolt = <3088000>;
+			regulator-max-microvolt = <3088000>;
+		};
+
+		vreg_l25a_3p3: l25 {
+			regulator-min-microvolt = <3104000>;
+			regulator-max-microvolt = <3312000>;
+		};
+
+		vreg_l26a_1p2: l26 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-allow-set-load;
+		};
+
+		vreg_l28_3p0: l28 {
+			regulator-min-microvolt = <3008000>;
+			regulator-max-microvolt = <3008000>;
+		};
+
+		vreg_lvs1a_1p8: lvs1 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		vreg_lvs2a_1p8: lvs2 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+	};
+
+};
+
+&ufshc {
+	vcc-supply = <&vreg_l20a_2p95>;
+	vccq-supply = <&vreg_l26a_1p2>;
+	vccq2-supply = <&vreg_s4a_1p8>;
+	vdd-hba-supply = <&vreg_l26a_1p2>;
+	vcc-max-microamp = <750000>;
+	vccq-max-microamp = <560000>;
+	vccq2-max-microamp = <750000>;
+};
+
+&ufsphy {
+	vdda-phy-supply = <&vreg_l1a_0p875>;
+	vdda-pll-supply = <&vreg_l2a_1p2>;
+};
+
+&qusb2phy {
+	vdd-supply = <&vreg_l1a_0p875>;
+	vdda-pll-supply = <&vreg_l12a_1p8>;
+	vdda-phy-dpdm-supply = <&vreg_l24a_3p075>;
+};
+#else
+/*
+ * Bring-up without RPM regulator votes: the rails stay as ABL left them, like
+ * in the 2ndstage.  These placeholders only satisfy the msm8998.dtsi labels.
+ */
+/ {
+	vreg_l1a_0p875: vreg-l1a-dummy {
+		compatible = "regulator-fixed";
+		regulator-name = "vreg_l1a_0p875";
+	};
+
+	vreg_l2a_1p2: vreg-l2a-dummy {
+		compatible = "regulator-fixed";
+		regulator-name = "vreg_l2a_1p2";
+	};
+
+	vreg_lvs2a_1p8: vreg-lvs2a-dummy {
+		compatible = "regulator-fixed";
+		regulator-name = "vreg_lvs2a_1p8";
+	};
+};
+#endif
+
+/* PMIC PON watchdog: the 2ndstage may leave it armed as a 90 s backstop. */
+&pm8998_pon {
+	watchdog {
+		compatible = "qcom,pm8916-wdt";
+		interrupts = <0x0 0x8 0x6 IRQ_TYPE_EDGE_RISING>;
+		timeout-sec = <90>;
+		status = "disabled";
+	};
+};
+
+/*
+ * UFS: SK hynix H28S6D302BMR, 32 GB (supplies are set above).
+ */
+#ifdef FBX_UFS
+&ufshc {
+	status = "okay";
+};
+
+&ufsphy {
+	status = "okay";
+};
+#endif
+
+/*
+ * The carrier only wires USB2: run DWC3 as a high-speed peripheral on the
+ * QUSB2 PHY (same path as the 2ndstage), with the QMP USB3 PHY off.
+ */
+&usb3 {
+	status = "okay";
+	qcom,select-utmi-as-pipe-clk;
+};
+
+&usb3_dwc3 {
+	/delete-property/ extcon;
+	phys = <&qusb2phy>;
+	phy-names = "usb2-phy";
+	maximum-speed = "high-speed";
+	dr_mode = "peripheral";
+};
+
+&usb3phy {
+	status = "disabled";
+};
+
+&qusb2phy {
+	status = "okay";
+};
+
+/* No CoreSight on this board tree; the msm8998 topology hangs late_initcall. */
+&etf { status = "disabled"; };
+&etr { status = "disabled"; };
+&etm1 { status = "disabled"; };
+&etm2 { status = "disabled"; };
+&etm3 { status = "disabled"; };
+&etm4 { status = "disabled"; };
+&etm5 { status = "disabled"; };
+&etm6 { status = "disabled"; };
+&etm7 { status = "disabled"; };
+&etm8 { status = "disabled"; };
+&funnel1 { status = "disabled"; };
+&funnel2 { status = "disabled"; };
+&funnel3 { status = "disabled"; };
+&funnel4 { status = "disabled"; };
+&funnel5 { status = "disabled"; };
+&replicator1 { status = "disabled"; };
+&stm { status = "disabled"; };
+
+&tlmm {
+	/* Secure-world owned pins (same set as the other msm8998 boards). */
+	gpio-reserved-ranges = <0 4>, <81 4>;
+};
+
+#if defined(FBX_WIFI) && defined(FBX_RPM_REGULATORS)
+/*
+ * WCN3990: the WLAN firmware (wlanmdsp.mbn) runs on the modem DSP, so the
+ * MSS has to be up (plus rmtfs/tqftpserv/pd-mapper in userspace) before
+ * ath10k_snoc finds the wlfw QMI service.
+ */
+&remoteproc_mss {
+	status = "okay";
+	firmware-name = FBX_MSS_FW_MBA, FBX_MSS_FW_MODEM;
+};
+
+&wifi {
+	status = "okay";
+	vdd-0.8-cx-mx-supply = <&vreg_l5a_0p8>;
+	vdd-1.8-xo-supply = <&vreg_l7a_1p8>;
+	vdd-1.3-rfa-supply = <&vreg_l17a_1p3>;
+	vdd-3.3-ch0-supply = <&vreg_l25a_3p3>;
+};
+#endif
+
+#ifdef FBX_PMICS
+&pm8005_regulators {
+	vdd_s1-supply = <&vph_pwr>;
+
+	pm8005_s1: s1 { /* VDD_GFX supply */
+		regulator-min-microvolt = <524000>;
+		regulator-max-microvolt = <1100000>;
+		regulator-enable-ramp-delay = <500>;
+		/* No GPU consumer for this rail yet. */
+		regulator-always-on;
+	};
+};
+#endif
+
+#ifdef FBX_CPUFREQ
+/* CPU DVFS: CPRh corners plus OSM (soc/qcom/msm8998/linux patches). */
+&apc_cprh {
+	status = "okay";
+};
+
+&cpufreq_hw {
+	status = "okay";
+};
+#endif
+
+#ifdef FBX_GPU
+/*
+ * Adreno 540.  The zap shader must be signed for this (Freebox-fused) SoC,
+ * so no zap-shader node: msm falls back to SECVID_TRUST_CNTL.
+ */
+&gpucc {
+	status = "okay";
+};
+
+&adreno_smmu {
+	status = "okay";
+};
+
+&adreno_gpu {
+	status = "okay";
+};
+#endif
+
+#ifdef FBX_I2C
+/*
+ * BLSP I2C buses (PIO mode, no BAM DMA).
+ * Verified accessible (all scan empty on the bare SoM):
+ *   blsp1_i2c4 (c178000), blsp1_i2c5 (c179000), blsp1_i2c6 (c17a000),
+ *   blsp2_i2c1 (c1b5000), blsp2_i2c3 (c1b7000).
+ * Hung at probe (likely TZ/ADSP/SLPI-owned QUPs):
+ *   blsp1_i2c2 (c176000), blsp1_i2c3 (c177000),
+ *   blsp2_i2c4 (c1b8000), blsp2_i2c5 (c1b9000).
+ * Skipped (reserved / UART conflict):
+ *   blsp1_i2c1 (gpio2/3 in gpio-reserved-ranges <0 4>),
+ *   blsp2_i2c2 (gpio6/7 used by blsp2_uart1 func2),
+ *   blsp2_i2c6 (gpio83/84 in gpio-reserved-ranges <81 4>).
+ */
+&blsp1_i2c4 { status = "okay"; /delete-property/ dmas; /delete-property/ dma-names; };
+&blsp1_i2c5 { status = "okay"; /delete-property/ dmas; /delete-property/ dma-names; };
+&blsp1_i2c6 { status = "okay"; /delete-property/ dmas; /delete-property/ dma-names; };
+&blsp2_i2c1 { status = "okay"; /delete-property/ dmas; /delete-property/ dma-names; };
+&blsp2_i2c3 { status = "okay"; /delete-property/ dmas; /delete-property/ dma-names; };
+#endif
