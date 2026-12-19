@@ -1,0 +1,26 @@
+diff --git a/drivers/soc/samsung/exynos-pmu.c b/drivers/soc/samsung/exynos-pmu.c
+index 2d4d6dc2f..9275093c5 100644
+--- a/drivers/soc/samsung/exynos-pmu.c
++++ b/drivers/soc/samsung/exynos-pmu.c
+@@ -469,6 +469,21 @@ static int exynos_cpupm_reboot_notifier(struct notifier_block *nb,
+ 	switch (event) {
+ 	case SYS_POWER_OFF:
+ 	case SYS_RESTART:
++		if (pmu_context->pmu_data == &exynos9820_pmu_data) {
++			unsigned int cpu;
++
++			/*
++			 * On Exynos9820, setting sys_inreboot while secondary
++			 * CPUs are still online leaves cpuidle/PMU handshakes
++			 * half-armed and hard-locks during device_shutdown().
++			 * Park secondary CPUs cleanly while PMU/ACPM are live.
++			 */
++			set_cpus_allowed_ptr(current, cpumask_of(0));
++			for_each_online_cpu(cpu) {
++				if (cpu != 0)
++					remove_cpu(cpu);
++			}
++		}
+ 		raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
+ 		pmu_context->sys_inreboot = true;
+ 		raw_spin_unlock_irqrestore(&pmu_context->cpupm_lock, flags);
