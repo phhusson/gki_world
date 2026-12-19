@@ -38,10 +38,10 @@ index b32a2597d..b329b8091 100644
  obj-$(CONFIG_SENSORS_APDS990X)	+= apds990x.o
 diff --git a/drivers/misc/qcom-msm7k-grp.c b/drivers/misc/qcom-msm7k-grp.c
 new file mode 100644
-index 000000000..3d9841cb7
+index 000000000..ff450976f
 --- /dev/null
 +++ b/drivers/misc/qcom-msm7k-grp.c
-@@ -0,0 +1,494 @@
+@@ -0,0 +1,629 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A 2D/3D Graphics Processor (GRP / ATI Imageon 0x5130) driver.
@@ -58,6 +58,7 @@ index 000000000..3d9841cb7
 +
 +#include <linux/clk.h>
 +#include <linux/delay.h>
++#include <linux/dma-buf.h>
 +#include <linux/dma-mapping.h>
 +#include <linux/fs.h>
 +#include <linux/io.h>
@@ -67,6 +68,7 @@ index 000000000..3d9841cb7
 +#include <linux/mutex.h>
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
++#include <linux/scatterlist.h>
 +#include <linux/uaccess.h>
 +
 +#define GRP_REG_CHIP_ID			0x0000
@@ -145,9 +147,17 @@ index 000000000..3d9841cb7
 +	u32 reserved;
 +};
 +
++struct msm7k_grp_dmabuf {
++	u32 offset;	/* byte offset from gpu_user_base, page-aligned */
++	u32 size;	/* byte size, page-aligned */
++	s32 fd;		/* out: exported dma_buf fd */
++	u32 flags;	/* O_CLOEXEC / O_RDWR */
++};
++
 +#define MSM7K_GRP_IOC_INFO		_IOR('G', 1, struct msm7k_grp_info)
 +#define MSM7K_GRP_IOC_SUBMIT		_IOWR('G', 2, struct msm7k_grp_submit)
 +#define MSM7K_GRP_IOC_LOAD_UCODE	_IOW('G', 3, struct msm7k_grp_ucode)
++#define MSM7K_GRP_IOC_EXPORT_DMABUF	_IOWR('G', 4, struct msm7k_grp_dmabuf)
 +
 +struct msm7k_grp {
 +	struct device *dev;
@@ -319,6 +329,116 @@ index 000000000..3d9841cb7
 +	return ret;
 +}
 +
++struct msm7k_grp_dmabuf_obj {
++	struct msm7k_grp *g;
++	u32 offset;
++	u32 size;
++};
++
++static struct sg_table *grp_dmabuf_map(struct dma_buf_attachment *attach,
++				       enum dma_data_direction dir)
++{
++	struct msm7k_grp_dmabuf_obj *obj = attach->dmabuf->priv;
++	dma_addr_t dma = obj->g->base_dma + GRP_USER_OFFSET + obj->offset;
++	struct sg_table *sgt;
++	int ret;
++
++	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
++	if (!sgt)
++		return ERR_PTR(-ENOMEM);
++
++	ret = sg_alloc_table(sgt, 1, GFP_KERNEL);
++	if (ret) {
++		kfree(sgt);
++		return ERR_PTR(ret);
++	}
++
++	sg_set_page(sgt->sgl, phys_to_page(dma), obj->size, 0);
++	sg_dma_address(sgt->sgl) = dma;
++	sg_dma_len(sgt->sgl) = obj->size;
++	return sgt;
++}
++
++static void grp_dmabuf_unmap(struct dma_buf_attachment *attach,
++			     struct sg_table *sgt,
++			     enum dma_data_direction dir)
++{
++	sg_free_table(sgt);
++	kfree(sgt);
++}
++
++static int grp_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
++{
++	struct msm7k_grp_dmabuf_obj *obj = dmabuf->priv;
++	dma_addr_t dma = obj->g->base_dma + GRP_USER_OFFSET + obj->offset;
++	unsigned long size = vma->vm_end - vma->vm_start;
++
++	if (size > obj->size || vma->vm_pgoff != 0)
++		return -EINVAL;
++
++	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
++	return remap_pfn_range(vma, vma->vm_start, __phys_to_pfn(dma), size,
++			       vma->vm_page_prot);
++}
++
++static void grp_dmabuf_release(struct dma_buf *dmabuf)
++{
++	struct msm7k_grp_dmabuf_obj *obj = dmabuf->priv;
++
++	put_device(obj->g->dev);
++	kfree(obj);
++}
++
++static const struct dma_buf_ops grp_dmabuf_ops = {
++	.map_dma_buf = grp_dmabuf_map,
++	.unmap_dma_buf = grp_dmabuf_unmap,
++	.mmap = grp_dmabuf_mmap,
++	.release = grp_dmabuf_release,
++};
++
++static int grp_export_dmabuf(struct msm7k_grp *g, struct msm7k_grp_dmabuf *req)
++{
++	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
++	struct msm7k_grp_dmabuf_obj *obj;
++	struct dma_buf *dmabuf;
++	int fd;
++
++	if (!req->size || !PAGE_ALIGNED(req->offset) || !PAGE_ALIGNED(req->size))
++		return -EINVAL;
++	if (req->offset > GRP_USER_SIZE || req->size > GRP_USER_SIZE - req->offset)
++		return -EINVAL;
++
++	obj = kzalloc(sizeof(*obj), GFP_KERNEL);
++	if (!obj)
++		return -ENOMEM;
++
++	get_device(g->dev);
++	obj->g = g;
++	obj->offset = req->offset;
++	obj->size = req->size;
++
++	exp_info.ops = &grp_dmabuf_ops;
++	exp_info.size = req->size;
++	exp_info.flags = O_RDWR | (req->flags & O_CLOEXEC);
++	exp_info.priv = obj;
++
++	dmabuf = dma_buf_export(&exp_info);
++	if (IS_ERR(dmabuf)) {
++		put_device(g->dev);
++		kfree(obj);
++		return PTR_ERR(dmabuf);
++	}
++
++	fd = dma_buf_fd(dmabuf, exp_info.flags);
++	if (fd < 0) {
++		dma_buf_put(dmabuf);
++		return fd;
++	}
++
++	req->fd = fd;
++	return 0;
++}
++
 +static long grp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 +{
 +	struct msm7k_grp *g = container_of(file->private_data,
@@ -390,6 +510,21 @@ index 000000000..3d9841cb7
 +
 +		kfree(pairs);
 +		return ret;
++	}
++	case MSM7K_GRP_IOC_EXPORT_DMABUF: {
++		struct msm7k_grp_dmabuf req;
++		int ret;
++
++		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
++			return -EFAULT;
++
++		ret = grp_export_dmabuf(g, &req);
++		if (ret)
++			return ret;
++
++		if (copy_to_user((void __user *)arg, &req, sizeof(req)))
++			return -EFAULT;
++		return 0;
 +	}
 +	default:
 +		return -ENOTTY;

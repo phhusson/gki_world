@@ -31,38 +31,51 @@ index 48d30bf61..394881e21 100644
  obj-$(CONFIG_TINYDRM_ILI9163)		+= ili9163.o
 diff --git a/drivers/gpu/drm/tiny/qcom-mdp2.c b/drivers/gpu/drm/tiny/qcom-mdp2.c
 new file mode 100644
-index 000000000..c059e42c7
+index 000000000..28d3afdb1
 --- /dev/null
 +++ b/drivers/gpu/drm/tiny/qcom-mdp2.c
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,1027 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
-+ * Minimal Qualcomm MSM7200A MDP 2.2 / 3.0 DMA2 DRM/KMS driver.
++ * Qualcomm MSM7200A MDP 3.0.7 (0x00000307) DRM/KMS driver.
 + *
-+ * The bootloader (WinCE / MDDI client init) leaves the MDDI link and panel
-+ * initialized and MDP_DMA_CONFIG configured for 16-bit RGB565 scanout.  This
-+ * driver takes over MDP DMA2 scanout to provide standard DRM/KMS dumb buffers,
-+ * double buffering / atomic page flips, custom framebuffer stride
-+ * (MDP_DMA2_IBUF_Y_STRIDE), IRQ-paced command-mode frame updates
-+ * (DL0_DMA2_TERM_DONE), and fbdev emulation (/dev/fb0).
++ * Register map, DMA2 formats, and MDP PPP (Pixel Processing Pipeline) 2D
++ * hardware blit/scale/rotate/CSC/alpha-blend sequences verified from HTC
++ * Touch Pro2 (Rhodium) WinCE disptools.dll (mdp_drv.c, mddihost.c) and live
++ * hardware inspection:
++ *   - Primary + Overlay DRM planes
++ *   - Direct zero-copy DMA2 scanout for full-screen unscaled RGB565/BGR565/
++ *     RGB888/BGR888 (including DRM PRIME zero-copy buffers from /dev/msm7k-grp)
++ *   - Hardware MDP PPP acceleration for XRGB8888/ARGB8888/XBGR8888/ABGR8888,
++ *     NV21/NV12 YUV->RGB CSC, 0.25x..4x scaling, 90/180/270 deg rotation &
++ *     H/V flip, and hardware alpha-blended overlay composition
++ *   - Pipelined async DMA2 scanout + IRQ completion (DL0_ROI_DONE, DL0_DMA2_TERM_DONE)
++ *   - Dynamic clock gating (IDL) and MDDI/MDP refresh-rate diagnostics
 + */
 +
 +#include <linux/completion.h>
 +#include <linux/dma-mapping.h>
 +#include <linux/interrupt.h>
 +#include <linux/io.h>
++#include <linux/mfd/syscon.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/soc/qcom/msm7k-rpccall.h>
 +
 +#include <drm/clients/drm_client_setup.h>
 +#include <drm/drm_atomic.h>
 +#include <drm/drm_atomic_helper.h>
++#include <drm/drm_blend.h>
 +#include <drm/drm_connector.h>
++#include <drm/drm_crtc.h>
++#include <drm/drm_crtc_helper.h>
 +#include <drm/drm_damage_helper.h>
 +#include <drm/drm_device.h>
 +#include <drm/drm_drv.h>
++#include <drm/drm_encoder.h>
 +#include <drm/drm_fb_dma_helper.h>
 +#include <drm/drm_fbdev_dma.h>
 +#include <drm/drm_fourcc.h>
@@ -71,38 +84,150 @@ index 000000000..c059e42c7
 +#include <drm/drm_gem_framebuffer_helper.h>
 +#include <drm/drm_mode_config.h>
 +#include <drm/drm_modes.h>
++#include <drm/drm_plane.h>
++#include <drm/drm_plane_helper.h>
 +#include <drm/drm_probe_helper.h>
 +#include <drm/drm_simple_kms_helper.h>
 +#include <drm/drm_vblank.h>
 +
++/* MDP core & sync registers (0xaa200000) */
++#define MDP_SYNC_CONFIG_0		0x00300
++#define MDP_SYNC_CONFIG_1		0x00304
++#define MDP_SYNC_CONFIG_2		0x00308
++#define MDP_SYNC_STATUS_0		0x0030c
++#define MDP_SYNC_THRESH_0		0x00310
 +#define MDP_INTR_ENABLE			0x00020
 +#define MDP_INTR_STATUS			0x00024
 +#define MDP_INTR_CLEAR			0x00028
++#define MDP_DISPLAY_STATUS		0x00038
++#define MDP_CGC_EN			0x00060
 +#define MDP_HW_VERSION			0x00070
++
++/* MDP PPP (2D Pixel Processing Pipeline) registers (verified from disptools.dll) */
++#define MDP_PPP_START			0x00030
++#define MDP_PPP_START_VAL		0x00001000U
 +#define MDP_DMA_START			0x10044
++#define MDP_PPP_SCALE_PHASE_CFG		0x10104
++#define MDP_PPP_SRC_SIZE		0x10108
++#define MDP_PPP_SRCP0_ADDR		0x1010c
++#define MDP_PPP_SRCP1_ADDR		0x10110
++#define MDP_PPP_SRC_YSTRIDE1		0x1011c
++#define MDP_PPP_SRC_FORMAT		0x10124
++#define MDP_PPP_SRC_UNPACK_PATTERN1	0x10128
++#define MDP_PPP_OP_MODE			0x10138
++#define MDP_PPP_SCALE_PHASEX_INIT	0x1013c
++#define MDP_PPP_SCALE_PHASEY_INIT	0x10140
++#define MDP_PPP_SCALE_PHASEX_STEP	0x10144
++#define MDP_PPP_SCALE_PHASEY_STEP	0x10148
++#define MDP_PPP_BLEND_PARAM		0x1014c
++#define MDP_PPP_OUT_FORMAT		0x10150
++#define MDP_PPP_OUT_PACK_PATTERN1	0x10154
++#define MDP_PPP_OUT_SIZE		0x10164
++#define MDP_PPP_OUTP0_ADDR		0x10168
++#define MDP_PPP_OUTP1_ADDR		0x1016c
++#define MDP_PPP_OUT_YSTRIDE1		0x10178
++#define MDP_PPP_EDGE_REP_L_R		0x101b8
++#define MDP_PPP_EDGE_REP_T_B		0x101bc
++#define MDP_PPP_BG_SRCP0_ADDR		0x101c0
++#define MDP_PPP_BG_SRCP1_ADDR		0x101c4
++#define MDP_PPP_BG_YSTRIDE1		0x101cc
++#define MDP_PPP_BG_SRC_FORMAT		0x101d4
++#define MDP_PPP_BG_SRC_UNPACK_PATTERN1	0x101d8
++
++/* MDP DMA2 registers (+0x10180) */
 +#define MDP_DMA_CONFIG			0x10180
 +#define MDP_DMA2_SIZE			0x10184
 +#define MDP_DMA2_IBUF_ADDR		0x10188
 +#define MDP_DMA2_IBUF_Y_STRIDE		0x1018c
 +#define MDP_DMA2_OUT_XY			0x10194
 +
++/* MDP IRQ bits (verified from disptools.dll 0x10015ca0 & 0x10015d20) */
++#define MDP_INTR_DL0_ROI_DONE		BIT(0)
 +#define MDP_INTR_DL0_DMA2_TERM_DONE	BIT(2)
++
++/* MDP_DMA_CONFIG bits (boot RGB888 = 0x00226156, RGB565 = 0x00326156) */
++#define MDP_DMA_PACK_PATTERN_MASK	(0x3fU << 10)
++#define MDP_DMA_PACK_PATTERN_RGB	0x00006000U /* (1<<14)|(2<<12)|(0<<10) */
++#define MDP_DMA_PACK_PATTERN_BGR	0x00004800U /* (1<<14)|(0<<12)|(2<<10) */
 +#define MDP_DMA_IBUF_FORMAT_RGB565	BIT(20)
++
++/* MDP_PPP_OP_MODE bits (verified from WinCE disptools.dll 0x10014750..0x10015168) */
++#define PPP_OP_SCALE_X_ON		BIT(0)
++#define PPP_OP_SCALE_Y_ON		BIT(1)
++#define PPP_OP_CSC_ON			BIT(2)
++#define PPP_OP_SRC_YCBCR		BIT(3)
++#define PPP_OP_ROT_ON			BIT(8)
++#define PPP_OP_ROT_90			BIT(9)
++#define PPP_OP_FLIP_LR			BIT(10)
++#define PPP_OP_FLIP_UD			BIT(11)
++#define PPP_OP_BLEND_ON			BIT(12)
++#define PPP_OP_BLEND_CONST_ALPHA	BIT(14)
++#define PPP_OP_CHROMA_UPSAMPLE_420	(0x7U << 17)
++
++/* MDP PPP SRC/OUT format constants (verified verbatim from disptools.dll) */
++#define PPP_SRC_FMT_RGB565		0x00024216U
++#define PPP_SRC_FMT_RGB888		0x0002443fU
++#define PPP_SRC_FMT_ARGB8888		0x000267ffU
++#define PPP_SRC_FMT_NV21_NV12		0x0012223fU
++
++#define PPP_OUT_FMT_RGB565		0x00012416U
++#define PPP_OUT_FMT_RGB888		0x0002243fU
++
++#define PPP_PACK_RGB			0x00020001U
++#define PPP_PACK_BGR			0x00010002U
++#define PPP_PACK_ARGB			0x03020001U
++#define PPP_PACK_ABGR			0x03010002U
++#define PPP_PACK_NV21			0x00000102U
++#define PPP_PACK_NV12			0x00000201U
++
++/* CLK_CTL offsets & CLKREGIM RPC (verified from remote_apis_clnt.dll) */
++#define CLK_CTL_PMDH_NS_REG		0x02c
++#define CLK_CTL_MDP_NS_REG		0x08c
++#define CLKREGIM_PROC_CONFIG_MDH_CLK	29
++
++/* PMDH MDDI Host registers (0xaa600000) */
++#define MDDI_CMD			0x000
++#define MDDI_VERSION			0x004
++#define MDDI_BPS			0x00c
++#define MDDI_STAT			0x018
++#define MDDI_INTEN			0x028
++#define MDDI_REV_CRC_ERR		0x048
++#define MDDI_HIBERNATION		0x064
++#define MDDI_PAD_CTL			0x074
 +
 +struct qcom_mdp2 {
 +	struct drm_device drm;
++	struct device *dev;
 +	void __iomem *regs;
++	void __iomem *pmdh;
++	struct regmap *clkc;
++	struct msm7k_rpc *rpc;
 +	int irq;
 +	u32 width;
 +	u32 height;
-+	struct drm_simple_display_pipe pipe;
++	u32 boot_dma_cfg;
++	u32 boot_sync_cfg0;
++
++	struct drm_crtc crtc;
++	struct drm_encoder encoder;
 +	struct drm_connector conn;
-+	struct mutex dma_lock;
++	struct drm_plane primary_plane;
++	struct drm_plane overlay_plane;
++
++	struct mutex hw_lock;
 +	struct completion dma_done;
++	struct completion ppp_done;
++	bool dma_busy;
++
++	/* Double-buffered 480x800 RGB565 PPP composition target */
++	void *comp_cpu[2];
++	dma_addr_t comp_dma[2];
++	size_t comp_size;
++	unsigned int comp_idx;
 +};
 +
 +#define drm_to_mdp2(d)		container_of(d, struct qcom_mdp2, drm)
-+#define pipe_to_mdp2(p)		container_of(p, struct qcom_mdp2, pipe)
++#define crtc_to_mdp2(c)		container_of(c, struct qcom_mdp2, crtc)
 +#define conn_to_mdp2(c)		container_of(c, struct qcom_mdp2, conn)
 +
 +static irqreturn_t qcom_mdp2_irq(int irq, void *data)
@@ -116,18 +241,52 @@ index 000000000..c059e42c7
 +
 +	writel(status, mdp->regs + MDP_INTR_CLEAR);
 +
++	if (status & MDP_INTR_DL0_ROI_DONE)
++		complete(&mdp->ppp_done);
 +	if (status & MDP_INTR_DL0_DMA2_TERM_DONE)
 +		complete(&mdp->dma_done);
 +
 +	return IRQ_HANDLED;
 +}
 +
-+static void qcom_mdp2_kick(struct qcom_mdp2 *mdp, dma_addr_t addr, u32 stride)
++static void qcom_mdp2_wait_dma_idle_locked(struct qcom_mdp2 *mdp)
 +{
 +	unsigned long rem;
++
++	if (!mdp->dma_busy)
++		return;
++
++	rem = wait_for_completion_timeout(&mdp->dma_done, msecs_to_jiffies(100));
++	if (!rem)
++		dev_warn_ratelimited(mdp->drm.dev, "MDP DMA2 transfer timed out\n");
++	mdp->dma_busy = false;
++}
++
++static u32 qcom_mdp2_dma_cfg_for_fmt(struct qcom_mdp2 *mdp, u32 fourcc)
++{
++	u32 cfg = (mdp->boot_dma_cfg & ~(MDP_DMA_IBUF_FORMAT_RGB565 |
++					 MDP_DMA_PACK_PATTERN_MASK));
++
++	switch (fourcc) {
++	case DRM_FORMAT_RGB565:
++		return cfg | MDP_DMA_IBUF_FORMAT_RGB565 | MDP_DMA_PACK_PATTERN_RGB;
++	case DRM_FORMAT_BGR565:
++		return cfg | MDP_DMA_IBUF_FORMAT_RGB565 | MDP_DMA_PACK_PATTERN_BGR;
++	case DRM_FORMAT_RGB888:
++		return cfg | MDP_DMA_PACK_PATTERN_RGB;
++	case DRM_FORMAT_BGR888:
++		return cfg | MDP_DMA_PACK_PATTERN_BGR;
++	default:
++		return cfg | MDP_DMA_IBUF_FORMAT_RGB565 | MDP_DMA_PACK_PATTERN_RGB;
++	}
++}
++
++static void qcom_mdp2_kick_dma2_locked(struct qcom_mdp2 *mdp, dma_addr_t addr,
++				       u32 stride, u32 fourcc)
++{
 +	u32 intr_en;
 +
-+	mutex_lock(&mdp->dma_lock);
++	qcom_mdp2_wait_dma_idle_locked(mdp);
 +
 +	reinit_completion(&mdp->dma_done);
 +	writel(MDP_INTR_DL0_DMA2_TERM_DONE, mdp->regs + MDP_INTR_CLEAR);
@@ -135,15 +294,8 @@ index 000000000..c059e42c7
 +	writel(intr_en | MDP_INTR_DL0_DMA2_TERM_DONE,
 +	       mdp->regs + MDP_INTR_ENABLE);
 +
-+	/*
-+	 * WinCE / TouchFLO 3D switches MDP_DMA_CONFIG between RGB565
-+	 * (0x00326156, BIT(20)=1) and RGB888 (0x00226156, BIT(20)=0).
-+	 * Force RGB565 input packing before every kick so 16-bpp DRM
-+	 * buffers never scan out as 24-bpp (2/3-width horizontal wrap).
-+	 */
-+	writel(readl(mdp->regs + MDP_DMA_CONFIG) | MDP_DMA_IBUF_FORMAT_RGB565,
++	writel(qcom_mdp2_dma_cfg_for_fmt(mdp, fourcc),
 +	       mdp->regs + MDP_DMA_CONFIG);
-+
 +	writel((mdp->height << 16) | mdp->width, mdp->regs + MDP_DMA2_SIZE);
 +	writel((u32)addr, mdp->regs + MDP_DMA2_IBUF_ADDR);
 +	writel(stride, mdp->regs + MDP_DMA2_IBUF_Y_STRIDE);
@@ -151,15 +303,228 @@ index 000000000..c059e42c7
 +
 +	/* Ensure scanout buffer writes are visible to MDP DMA before kick. */
 +	wmb();
++	mdp->dma_busy = true;
 +	writel(0, mdp->regs + MDP_DMA_START);
-+
-+	rem = wait_for_completion_timeout(&mdp->dma_done, msecs_to_jiffies(100));
-+	if (!rem)
-+		dev_warn_ratelimited(mdp->drm.dev, "MDP DMA2 transfer timed out\n");
-+
-+	mutex_unlock(&mdp->dma_lock);
 +}
 +
++static bool qcom_mdp2_ppp_src_fmt(u32 fourcc, u32 *src_fmt, u32 *unpack,
++				  bool *is_yuv, bool *has_alpha)
++{
++	*is_yuv = false;
++	*has_alpha = false;
++	switch (fourcc) {
++	case DRM_FORMAT_RGB565:
++		*src_fmt = PPP_SRC_FMT_RGB565;
++		*unpack = PPP_PACK_RGB;
++		return true;
++	case DRM_FORMAT_BGR565:
++		*src_fmt = PPP_SRC_FMT_RGB565;
++		*unpack = PPP_PACK_BGR;
++		return true;
++	case DRM_FORMAT_RGB888:
++		*src_fmt = PPP_SRC_FMT_RGB888;
++		*unpack = PPP_PACK_RGB;
++		return true;
++	case DRM_FORMAT_BGR888:
++		*src_fmt = PPP_SRC_FMT_RGB888;
++		*unpack = PPP_PACK_BGR;
++		return true;
++	case DRM_FORMAT_XRGB8888:
++		*src_fmt = PPP_SRC_FMT_ARGB8888;
++		*unpack = PPP_PACK_ARGB;
++		return true;
++	case DRM_FORMAT_ARGB8888:
++		*src_fmt = PPP_SRC_FMT_ARGB8888;
++		*unpack = PPP_PACK_ARGB;
++		*has_alpha = true;
++		return true;
++	case DRM_FORMAT_XBGR8888:
++		*src_fmt = PPP_SRC_FMT_ARGB8888;
++		*unpack = PPP_PACK_ABGR;
++		return true;
++	case DRM_FORMAT_ABGR8888:
++		*src_fmt = PPP_SRC_FMT_ARGB8888;
++		*unpack = PPP_PACK_ABGR;
++		*has_alpha = true;
++		return true;
++	case DRM_FORMAT_NV21:
++		*src_fmt = PPP_SRC_FMT_NV21_NV12;
++		*unpack = PPP_PACK_NV21;
++		*is_yuv = true;
++		return true;
++	case DRM_FORMAT_NV12:
++		*src_fmt = PPP_SRC_FMT_NV21_NV12;
++		*unpack = PPP_PACK_NV12;
++		*is_yuv = true;
++		return true;
++	default:
++		return false;
++	}
++}
++
++static int qcom_mdp2_ppp_blit_locked(struct qcom_mdp2 *mdp,
++				     struct drm_plane_state *st,
++				     dma_addr_t dst_base, u32 dst_stride,
++				     bool blend)
++{
++	struct drm_framebuffer *fb = st->fb;
++	u32 fourcc = fb->format->format;
++	u32 src_fmt, unpack, op_mode = 0, intr_en;
++	bool is_yuv, has_alpha;
++	u32 src_w = drm_rect_width(&st->src) >> 16;
++	u32 src_h = drm_rect_height(&st->src) >> 16;
++	u32 dst_x = st->dst.x1;
++	u32 dst_y = st->dst.y1;
++	u32 dst_w = drm_rect_width(&st->dst);
++	u32 dst_h = drm_rect_height(&st->dst);
++	u32 rot = st->rotation;
++	bool rot90 = (rot & (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270)) != 0;
++	u32 scale_dst_w = rot90 ? dst_h : dst_w;
++	u32 scale_dst_h = rot90 ? dst_w : dst_h;
++	dma_addr_t src_p0, src_p1 = 0, dst_addr;
++	u32 src_stride0 = fb->pitches[0];
++	u32 src_stride1 = fb->pitches[1];
++	unsigned long rem;
++
++	if (!src_w || !src_h || !dst_w || !dst_h)
++		return 0;
++	if (!qcom_mdp2_ppp_src_fmt(fourcc, &src_fmt, &unpack, &is_yuv, &has_alpha))
++		return -EINVAL;
++
++	if (is_yuv) {
++		src_w &= ~1U;
++		src_h &= ~1U;
++		if (!src_w || !src_h)
++			return 0;
++		op_mode |= PPP_OP_CHROMA_UPSAMPLE_420 | PPP_OP_CSC_ON |
++			   PPP_OP_SRC_YCBCR;
++		src_p0 = drm_fb_dma_get_gem_addr(fb, st, 0);
++		src_p1 = drm_fb_dma_get_gem_addr(fb, st, 1);
++		if (!src_stride1)
++			src_stride1 = src_stride0;
++	} else {
++		src_p0 = drm_fb_dma_get_gem_addr(fb, st, 0);
++	}
++
++	/* Rotation / reflection mapping to MDP 3.0.7 OP_MODE */
++	if (rot & DRM_MODE_ROTATE_90)
++		op_mode |= PPP_OP_ROT_ON | PPP_OP_ROT_90;
++	else if (rot & DRM_MODE_ROTATE_180)
++		op_mode |= PPP_OP_ROT_ON | PPP_OP_FLIP_LR | PPP_OP_FLIP_UD;
++	else if (rot & DRM_MODE_ROTATE_270)
++		op_mode |= PPP_OP_ROT_ON | PPP_OP_ROT_90 | PPP_OP_FLIP_LR |
++			   PPP_OP_FLIP_UD;
++	if (rot & DRM_MODE_REFLECT_X)
++		op_mode = (op_mode | PPP_OP_ROT_ON) ^ PPP_OP_FLIP_LR;
++	if (rot & DRM_MODE_REFLECT_Y)
++		op_mode = (op_mode | PPP_OP_ROT_ON) ^ PPP_OP_FLIP_UD;
++
++	/* Hardware scaling (Q3.29 phase step, 0.25x..4x) */
++	if (src_w != scale_dst_w || src_h != scale_dst_h)
++		op_mode |= PPP_OP_SCALE_X_ON | PPP_OP_SCALE_Y_ON;
++
++	/* Hardware alpha blending onto RGB565 background */
++	dst_addr = dst_base + dst_y * dst_stride + dst_x * 2U;
++	if (blend) {
++		u32 alpha = st->alpha >> 8; /* 0..255 */
++
++		if (has_alpha) {
++			/* Per-pixel alpha from ARGB8888 / ABGR8888 */
++			op_mode |= PPP_OP_BLEND_ON | PPP_OP_ROT_ON;
++			writel(0, mdp->regs + MDP_PPP_BLEND_PARAM);
++		} else if (alpha < 255) {
++			/* Constant plane alpha */
++			op_mode |= PPP_OP_BLEND_ON | PPP_OP_BLEND_CONST_ALPHA |
++				   PPP_OP_ROT_ON;
++			writel(alpha << 24, mdp->regs + MDP_PPP_BLEND_PARAM);
++		} else {
++			blend = false;
++		}
++	}
++
++	/* Enable direct register access (MDP_CGC_EN = 1) */
++	writel(1, mdp->regs + MDP_CGC_EN);
++	writel(0, mdp->regs + MDP_PPP_EDGE_REP_L_R);
++	writel(0, mdp->regs + MDP_PPP_EDGE_REP_T_B);
++	writel(0x04000400, mdp->regs + MDP_PPP_SCALE_PHASE_CFG);
++
++	writel((src_h << 16) | src_w, mdp->regs + MDP_PPP_SRC_SIZE);
++	writel((u32)src_p0, mdp->regs + MDP_PPP_SRCP0_ADDR);
++	writel((u32)src_p1, mdp->regs + MDP_PPP_SRCP1_ADDR);
++	writel((src_stride1 << 16) | src_stride0, mdp->regs + MDP_PPP_SRC_YSTRIDE1);
++	writel(src_fmt, mdp->regs + MDP_PPP_SRC_FORMAT);
++	writel(unpack, mdp->regs + MDP_PPP_SRC_UNPACK_PATTERN1);
++	writel(op_mode, mdp->regs + MDP_PPP_OP_MODE);
++
++	if (op_mode & (PPP_OP_SCALE_X_ON | PPP_OP_SCALE_Y_ON)) {
++		u32 step_x = (u32)div_u64((u64)src_w << 29, scale_dst_w);
++		u32 step_y = (u32)div_u64((u64)src_h << 29, scale_dst_h);
++
++		writel(0, mdp->regs + MDP_PPP_SCALE_PHASEX_INIT);
++		writel(0, mdp->regs + MDP_PPP_SCALE_PHASEY_INIT);
++		writel(step_x, mdp->regs + MDP_PPP_SCALE_PHASEX_STEP);
++		writel(step_y, mdp->regs + MDP_PPP_SCALE_PHASEY_STEP);
++	}
++
++	if (blend) {
++		writel((u32)dst_addr, mdp->regs + MDP_PPP_BG_SRCP0_ADDR);
++		writel(0, mdp->regs + MDP_PPP_BG_SRCP1_ADDR);
++		writel((dst_stride << 16) | dst_stride,
++		       mdp->regs + MDP_PPP_BG_YSTRIDE1);
++		writel(PPP_SRC_FMT_RGB565, mdp->regs + MDP_PPP_BG_SRC_FORMAT);
++		writel(PPP_PACK_RGB, mdp->regs + MDP_PPP_BG_SRC_UNPACK_PATTERN1);
++	} else {
++		writel(0, mdp->regs + MDP_PPP_BLEND_PARAM);
++	}
++
++	writel(PPP_OUT_FMT_RGB565, mdp->regs + MDP_PPP_OUT_FORMAT);
++	writel(PPP_PACK_RGB, mdp->regs + MDP_PPP_OUT_PACK_PATTERN1);
++	writel((dst_h << 16) | dst_w, mdp->regs + MDP_PPP_OUT_SIZE);
++	writel((u32)dst_addr, mdp->regs + MDP_PPP_OUTP0_ADDR);
++	writel(0, mdp->regs + MDP_PPP_OUTP1_ADDR);
++	writel(dst_stride, mdp->regs + MDP_PPP_OUT_YSTRIDE1);
++
++	reinit_completion(&mdp->ppp_done);
++	writel(MDP_INTR_DL0_ROI_DONE, mdp->regs + MDP_INTR_CLEAR);
++	intr_en = readl(mdp->regs + MDP_INTR_ENABLE);
++	writel(intr_en | MDP_INTR_DL0_ROI_DONE, mdp->regs + MDP_INTR_ENABLE);
++
++	wmb();
++	writel(MDP_PPP_START_VAL, mdp->regs + MDP_PPP_START);
++
++	rem = wait_for_completion_timeout(&mdp->ppp_done, msecs_to_jiffies(100));
++	if (!rem) {
++		dev_warn_ratelimited(mdp->drm.dev, "MDP PPP blit timed out\n");
++		return -ETIMEDOUT;
++	}
++	return 0;
++}
++
++static bool qcom_mdp2_is_direct_dma2(struct qcom_mdp2 *mdp,
++				     struct drm_plane_state *st)
++{
++	u32 fourcc;
++
++	if (!st || !st->fb || !st->visible)
++		return false;
++	if (st->rotation != DRM_MODE_ROTATE_0)
++		return false;
++	if (st->src.x1 != 0 || st->src.y1 != 0)
++		return false;
++	if ((drm_rect_width(&st->src) >> 16) != mdp->width ||
++	    (drm_rect_height(&st->src) >> 16) != mdp->height)
++		return false;
++	if (st->dst.x1 != 0 || st->dst.y1 != 0 ||
++	    drm_rect_width(&st->dst) != mdp->width ||
++	    drm_rect_height(&st->dst) != mdp->height)
++		return false;
++
++	fourcc = st->fb->format->format;
++	return fourcc == DRM_FORMAT_RGB565 || fourcc == DRM_FORMAT_BGR565 ||
++	       fourcc == DRM_FORMAT_RGB888 || fourcc == DRM_FORMAT_BGR888;
++}
++
++/* ---- DRM Connector ---- */
 +static int qcom_mdp2_conn_get_modes(struct drm_connector *connector)
 +{
 +	struct qcom_mdp2 *mdp = conn_to_mdp2(connector);
@@ -197,41 +562,115 @@ index 000000000..c059e42c7
 +	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
 +};
 +
-+static void qcom_mdp2_pipe_enable(struct drm_simple_display_pipe *pipe,
-+				  struct drm_crtc_state *crtc_state,
-+				  struct drm_plane_state *plane_state)
++/* ---- DRM Planes (Primary + Overlay) ---- */
++static int qcom_mdp2_plane_atomic_check(struct drm_plane *plane,
++					struct drm_atomic_state *state)
 +{
-+	struct qcom_mdp2 *mdp = pipe_to_mdp2(pipe);
-+	struct drm_framebuffer *fb = plane_state->fb;
-+	dma_addr_t addr;
++	struct drm_plane_state *new_st = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_crtc_state *crtc_st;
 +
-+	if (!fb)
-+		return;
++	if (!new_st->crtc)
++		return 0;
 +
-+	addr = drm_fb_dma_get_gem_addr(fb, plane_state, 0);
-+	qcom_mdp2_kick(mdp, addr, fb->pitches[0]);
++	crtc_st = drm_atomic_get_crtc_state(state, new_st->crtc);
++	if (IS_ERR(crtc_st))
++		return PTR_ERR(crtc_st);
++
++	return drm_atomic_helper_check_plane_state(new_st, crtc_st,
++						   DRM_PLANE_NO_SCALING / 4,
++						   DRM_PLANE_NO_SCALING * 4,
++						   plane->type == DRM_PLANE_TYPE_OVERLAY,
++						   true);
 +}
 +
-+static void qcom_mdp2_pipe_disable(struct drm_simple_display_pipe *pipe)
++static void qcom_mdp2_plane_atomic_update(struct drm_plane *plane,
++					  struct drm_atomic_state *state)
++{
++	/* Composition and DMA2 kick are executed atomically in crtc atomic_flush */
++}
++
++static const struct drm_plane_helper_funcs qcom_mdp2_plane_helper_funcs = {
++	.atomic_check = qcom_mdp2_plane_atomic_check,
++	.atomic_update = qcom_mdp2_plane_atomic_update,
++};
++
++static const struct drm_plane_funcs qcom_mdp2_plane_funcs = {
++	.update_plane = drm_atomic_helper_update_plane,
++	.disable_plane = drm_atomic_helper_disable_plane,
++	.destroy = drm_plane_cleanup,
++	.reset = drm_atomic_helper_plane_reset,
++	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
++};
++
++static const u32 qcom_mdp2_formats[] = {
++	DRM_FORMAT_RGB565,
++	DRM_FORMAT_BGR565,
++	DRM_FORMAT_RGB888,
++	DRM_FORMAT_BGR888,
++	DRM_FORMAT_XRGB8888,
++	DRM_FORMAT_ARGB8888,
++	DRM_FORMAT_XBGR8888,
++	DRM_FORMAT_ABGR8888,
++	DRM_FORMAT_NV21,
++	DRM_FORMAT_NV12,
++};
++
++/* ---- DRM CRTC ---- */
++static void qcom_mdp2_crtc_atomic_enable(struct drm_crtc *crtc,
++					 struct drm_atomic_state *state)
 +{
 +}
 +
-+static void qcom_mdp2_pipe_update(struct drm_simple_display_pipe *pipe,
-+				  struct drm_plane_state *old_state)
++static void qcom_mdp2_crtc_atomic_disable(struct drm_crtc *crtc,
++					  struct drm_atomic_state *state)
 +{
-+	struct qcom_mdp2 *mdp = pipe_to_mdp2(pipe);
-+	struct drm_plane_state *state = pipe->plane.state;
-+	struct drm_crtc *crtc = &pipe->crtc;
-+	struct drm_framebuffer *fb = state->fb;
-+	struct drm_rect rect;
++	struct qcom_mdp2 *mdp = crtc_to_mdp2(crtc);
 +
-+	if (fb && crtc->state->active) {
-+		if (old_state->fb != fb ||
-+		    drm_atomic_helper_damage_merged(old_state, state, &rect)) {
-+			dma_addr_t addr = drm_fb_dma_get_gem_addr(fb, state, 0);
++	mutex_lock(&mdp->hw_lock);
++	qcom_mdp2_wait_dma_idle_locked(mdp);
++	mutex_unlock(&mdp->hw_lock);
++}
 +
-+			qcom_mdp2_kick(mdp, addr, fb->pitches[0]);
++static void qcom_mdp2_crtc_atomic_flush(struct drm_crtc *crtc,
++					struct drm_atomic_state *state)
++{
++	struct qcom_mdp2 *mdp = crtc_to_mdp2(crtc);
++	struct drm_plane_state *pst = mdp->primary_plane.state;
++	struct drm_plane_state *ost = mdp->overlay_plane.state;
++	bool prim_on = pst && pst->fb && pst->visible;
++	bool ovl_on = ost && ost->fb && ost->visible;
++
++	if (crtc->state->active && (prim_on || ovl_on)) {
++		mutex_lock(&mdp->hw_lock);
++
++		if (prim_on && !ovl_on && qcom_mdp2_is_direct_dma2(mdp, pst)) {
++			dma_addr_t addr = drm_fb_dma_get_gem_addr(pst->fb, pst, 0);
++
++			qcom_mdp2_kick_dma2_locked(mdp, addr,
++						   pst->fb->pitches[0],
++						   pst->fb->format->format);
++		} else {
++			unsigned int idx = mdp->comp_idx;
++			dma_addr_t dst_dma = mdp->comp_dma[idx];
++			u32 dst_stride = mdp->width * 2U;
++
++			mdp->comp_idx ^= 1U;
++			if (!prim_on)
++				memset(mdp->comp_cpu[idx], 0, mdp->comp_size);
++			else
++				qcom_mdp2_ppp_blit_locked(mdp, pst, dst_dma,
++							  dst_stride, false);
++
++			if (ovl_on)
++				qcom_mdp2_ppp_blit_locked(mdp, ost, dst_dma,
++							  dst_stride, true);
++
++			qcom_mdp2_kick_dma2_locked(mdp, dst_dma, dst_stride,
++						   DRM_FORMAT_RGB565);
 +		}
++
++		mutex_unlock(&mdp->hw_lock);
 +	}
 +
 +	if (crtc->state->event) {
@@ -242,14 +681,19 @@ index 000000000..c059e42c7
 +	}
 +}
 +
-+static const struct drm_simple_display_pipe_funcs qcom_mdp2_pipe_funcs = {
-+	.enable = qcom_mdp2_pipe_enable,
-+	.disable = qcom_mdp2_pipe_disable,
-+	.update = qcom_mdp2_pipe_update,
++static const struct drm_crtc_helper_funcs qcom_mdp2_crtc_helper_funcs = {
++	.atomic_enable = qcom_mdp2_crtc_atomic_enable,
++	.atomic_disable = qcom_mdp2_crtc_atomic_disable,
++	.atomic_flush = qcom_mdp2_crtc_atomic_flush,
 +};
 +
-+static const u32 qcom_mdp2_formats[] = {
-+	DRM_FORMAT_RGB565,
++static const struct drm_crtc_funcs qcom_mdp2_crtc_funcs = {
++	.set_config = drm_atomic_helper_set_config,
++	.page_flip = drm_atomic_helper_page_flip,
++	.destroy = drm_crtc_cleanup,
++	.reset = drm_atomic_helper_crtc_reset,
++	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
 +};
 +
 +static const struct drm_mode_config_funcs qcom_mdp2_mode_config_funcs = {
@@ -263,20 +707,179 @@ index 000000000..c059e42c7
 +static const struct drm_driver qcom_mdp2_drm_driver = {
 +	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
 +	.name = "qcom-mdp2",
-+	.desc = "Qualcomm MSM7200A MDP 2.2 DMA2 DRM",
++	.desc = "Qualcomm MSM7200A MDP 3.0.7 DRM/KMS",
 +	.major = 1,
-+	.minor = 0,
++	.minor = 1,
 +	.fops = &qcom_mdp2_fops,
 +	DRM_GEM_DMA_DRIVER_OPS,
 +	DRM_FBDEV_DMA_DRIVER_OPS,
 +};
++
++/* ---- Refresh-rate & MDP/MDDI hardware diagnostics sysfs ---- */
++static ssize_t hw_status_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct drm_device *drm = dev_get_drvdata(dev);
++	struct qcom_mdp2 *mdp = drm_to_mdp2(drm);
++	u32 pmdh_ns = 0, mdp_ns = 0;
++	ssize_t len = 0;
++
++	if (mdp->clkc) {
++		regmap_read(mdp->clkc, CLK_CTL_PMDH_NS_REG, &pmdh_ns);
++		regmap_read(mdp->clkc, CLK_CTL_MDP_NS_REG, &mdp_ns);
++	}
++
++	len += sysfs_emit_at(buf, len,
++		"MDP ver=0x%08x dma_cfg=0x%08x disp_stat=0x%08x cgc=0x%08x\n",
++		readl(mdp->regs + MDP_HW_VERSION),
++		readl(mdp->regs + MDP_DMA_CONFIG),
++		readl(mdp->regs + MDP_DISPLAY_STATUS),
++		readl(mdp->regs + MDP_CGC_EN));
++	len += sysfs_emit_at(buf, len,
++		"MDP sync0=0x%08x sync1=0x%08x sync2=0x%08x status0=0x%08x thresh0=0x%08x\n",
++		readl(mdp->regs + MDP_SYNC_CONFIG_0),
++		readl(mdp->regs + MDP_SYNC_CONFIG_1),
++		readl(mdp->regs + MDP_SYNC_CONFIG_2),
++		readl(mdp->regs + MDP_SYNC_STATUS_0),
++		readl(mdp->regs + MDP_SYNC_THRESH_0));
++	len += sysfs_emit_at(buf, len,
++		"CLK pmdh_ns=0x%08x mdp_ns=0x%08x\n", pmdh_ns, mdp_ns);
++	if (mdp->pmdh) {
++		len += sysfs_emit_at(buf, len,
++			"PMDH ver=0x%08x cmd=0x%08x bps=0x%08x stat=0x%08x crc_err=0x%08x hib=0x%08x pad=0x%08x\n",
++			readl(mdp->pmdh + MDDI_VERSION),
++			readl(mdp->pmdh + MDDI_CMD),
++			readl(mdp->pmdh + MDDI_BPS),
++			readl(mdp->pmdh + MDDI_STAT),
++			readl(mdp->pmdh + MDDI_REV_CRC_ERR),
++			readl(mdp->pmdh + MDDI_HIBERNATION),
++			readl(mdp->pmdh + MDDI_PAD_CTL));
++	}
++	return len;
++}
++static DEVICE_ATTR_RO(hw_status);
++
++static ssize_t vsync_enable_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct qcom_mdp2 *mdp = drm_to_mdp2(dev_get_drvdata(dev));
++	u32 sc0 = readl(mdp->regs + MDP_SYNC_CONFIG_0);
++
++	return sysfs_emit(buf, "%u (sync_cfg0=0x%08x)\n",
++			  !!(sc0 & (BIT(19) | BIT(20))), sc0);
++}
++
++static ssize_t vsync_enable_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct qcom_mdp2 *mdp = drm_to_mdp2(dev_get_drvdata(dev));
++	unsigned int en;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &en);
++	if (ret)
++		return ret;
++
++	mutex_lock(&mdp->hw_lock);
++	qcom_mdp2_wait_dma_idle_locked(mdp);
++	if (en)
++		writel(mdp->boot_sync_cfg0, mdp->regs + MDP_SYNC_CONFIG_0);
++	else
++		writel(mdp->boot_sync_cfg0 & ~(BIT(19) | BIT(20)),
++		       mdp->regs + MDP_SYNC_CONFIG_0);
++	mutex_unlock(&mdp->hw_lock);
++	return count;
++}
++static DEVICE_ATTR_RW(vsync_enable);
++
++static ssize_t mdp_clk_fast_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct qcom_mdp2 *mdp = drm_to_mdp2(dev_get_drvdata(dev));
++	u32 val = 0;
++
++	if (!mdp->clkc)
++		return -ENODEV;
++	regmap_read(mdp->clkc, CLK_CTL_MDP_NS_REG, &val);
++	return sysfs_emit(buf, "0x%08x\n", val);
++}
++
++static ssize_t mdp_clk_fast_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct qcom_mdp2 *mdp = drm_to_mdp2(dev_get_drvdata(dev));
++	unsigned int fast;
++	int ret;
++
++	if (!mdp->clkc)
++		return -ENODEV;
++	ret = kstrtouint(buf, 0, &fast);
++	if (ret)
++		return ret;
++
++	/* Values verified from WinCE disptools.dll (0x100275c4):
++	 *   0 -> 0x0a21 (PLL1 768MHz / 5 = 153.6 MHz, default)
++	 *   1 -> 0x0a19 (PLL1 768MHz / 4 = 192.0 MHz, fast mode)
++	 */
++	mutex_lock(&mdp->hw_lock);
++	qcom_mdp2_wait_dma_idle_locked(mdp);
++	regmap_write(mdp->clkc, CLK_CTL_MDP_NS_REG, fast ? 0x0a19U : 0x0a21U);
++	mutex_unlock(&mdp->hw_lock);
++	return count;
++}
++static DEVICE_ATTR_RW(mdp_clk_fast);
++
++static ssize_t mdh_clk_khz_store(struct device *dev,
++				 struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct qcom_mdp2 *mdp = drm_to_mdp2(dev_get_drvdata(dev));
++	unsigned int max_khz;
++	u32 args[3], ret_khz = 0;
++	int nret = 1, ret;
++
++	ret = kstrtouint(buf, 0, &max_khz);
++	if (ret || max_khz < 80000 || max_khz > 200000)
++		return -EINVAL;
++
++	if (!mdp->rpc) {
++		struct msm7k_rpc *rpc = msm7k_rpc_get(dev);
++
++		if (IS_ERR(rpc))
++			return PTR_ERR(rpc);
++		mdp->rpc = rpc;
++	}
++
++	args[0] = 0;		/* PMDH */
++	args[1] = 80000;	/* min_khz */
++	args[2] = max_khz;	/* max_khz */
++	ret = msm7k_rpc_call(mdp->rpc, MSM7K_RPC_PROG_CLKREGIM,
++			     MSM7K_RPC_VERS_CLKREGIM,
++			     CLKREGIM_PROC_CONFIG_MDH_CLK,
++			     args, 3, &ret_khz, &nret);
++	dev_info(dev, "config_mdh_clk(max=%u) -> ret=%d actual=%u kHz\n",
++		 max_khz, ret, ret_khz);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(mdh_clk_khz);
++
++static struct attribute *qcom_mdp2_attrs[] = {
++	&dev_attr_hw_status.attr,
++	&dev_attr_vsync_enable.attr,
++	&dev_attr_mdp_clk_fast.attr,
++	&dev_attr_mdh_clk_khz.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(qcom_mdp2);
 +
 +static int qcom_mdp2_probe(struct platform_device *pdev)
 +{
 +	struct qcom_mdp2 *mdp;
 +	struct drm_device *drm;
 +	u32 hw_ver, dma_cfg, dma_size, dma_addr, dma_stride;
-+	int ret;
++	int i, ret;
 +
 +	mdp = devm_drm_dev_alloc(&pdev->dev, &qcom_mdp2_drm_driver,
 +				 struct qcom_mdp2, drm);
@@ -284,12 +887,22 @@ index 000000000..c059e42c7
 +		return PTR_ERR(mdp);
 +
 +	drm = &mdp->drm;
-+	mutex_init(&mdp->dma_lock);
++	mdp->dev = &pdev->dev;
++	mutex_init(&mdp->hw_lock);
 +	init_completion(&mdp->dma_done);
++	init_completion(&mdp->ppp_done);
 +
 +	mdp->regs = devm_platform_ioremap_resource(pdev, 0);
 +	if (IS_ERR(mdp->regs))
 +		return PTR_ERR(mdp->regs);
++
++	mdp->pmdh = devm_platform_ioremap_resource(pdev, 1);
++	if (IS_ERR(mdp->pmdh))
++		mdp->pmdh = NULL;
++
++	mdp->clkc = syscon_regmap_lookup_by_phandle(pdev->dev.of_node, "qcom,clkc");
++	if (IS_ERR(mdp->clkc))
++		mdp->clkc = NULL;
 +
 +	mdp->irq = platform_get_irq(pdev, 0);
 +	if (mdp->irq < 0)
@@ -305,15 +918,34 @@ index 000000000..c059e42c7
 +	dma_size = readl(mdp->regs + MDP_DMA2_SIZE);
 +	dma_addr = readl(mdp->regs + MDP_DMA2_IBUF_ADDR);
 +	dma_stride = readl(mdp->regs + MDP_DMA2_IBUF_Y_STRIDE);
++	mdp->boot_dma_cfg = dma_cfg;
++	mdp->boot_sync_cfg0 = readl(mdp->regs + MDP_SYNC_CONFIG_0);
 +
 +	dev_info(&pdev->dev,
-+		 "MDP ver=0x%08x dma_cfg=0x%08x size=0x%08x addr=0x%08x stride=%u (%ux%u)\n",
-+		 hw_ver, dma_cfg, dma_size, dma_addr, dma_stride,
-+		 mdp->width, mdp->height);
++		 "MDP ver=0x%08x dma_cfg=0x%08x sync0=0x%08x size=0x%08x addr=0x%08x stride=%u (%ux%u)\n",
++		 hw_ver, dma_cfg, mdp->boot_sync_cfg0, dma_size, dma_addr,
++		 dma_stride, mdp->width, mdp->height);
 +
 +	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
 +	if (ret)
 +		return ret;
++
++	/* Double-buffered PPP composition surfaces (480x800 RGB565 each) */
++	mdp->comp_size = PAGE_ALIGN(mdp->width * mdp->height * 2U);
++	for (i = 0; i < 2; i++) {
++		mdp->comp_cpu[i] = dmam_alloc_coherent(&pdev->dev,
++						       mdp->comp_size,
++						       &mdp->comp_dma[i],
++						       GFP_KERNEL);
++		if (!mdp->comp_cpu[i])
++			return -ENOMEM;
++	}
++
++	/* Enable 192 MHz PMDH fast mode (0x0a19 from WinCE disptools.dll
++	 * 0x10027618) so full 480x800 MDDI scanout hits ~58 Hz instead of 30 Hz.
++	 */
++	if (mdp->clkc)
++		regmap_write(mdp->clkc, CLK_CTL_MDP_NS_REG, 0x0a19U);
 +
 +	/* Mask stale MDP IRQs before registering handler. */
 +	writel(0, mdp->regs + MDP_INTR_ENABLE);
@@ -328,29 +960,71 @@ index 000000000..c059e42c7
 +	if (ret)
 +		return ret;
 +
-+	drm->mode_config.min_width = mdp->width;
-+	drm->mode_config.min_height = mdp->height;
++	drm->mode_config.min_width = 16;
++	drm->mode_config.min_height = 16;
 +	drm->mode_config.max_width = 2048;
 +	drm->mode_config.max_height = 2048;
 +	drm->mode_config.funcs = &qcom_mdp2_mode_config_funcs;
++
++	/* Primary plane: all formats + rotation + 0.25x..4x scaling */
++	drm_plane_helper_add(&mdp->primary_plane, &qcom_mdp2_plane_helper_funcs);
++	ret = drm_universal_plane_init(drm, &mdp->primary_plane, 0,
++				       &qcom_mdp2_plane_funcs,
++				       qcom_mdp2_formats,
++				       ARRAY_SIZE(qcom_mdp2_formats), NULL,
++				       DRM_PLANE_TYPE_PRIMARY, NULL);
++	if (ret)
++		return ret;
++	drm_plane_create_rotation_property(&mdp->primary_plane,
++					   DRM_MODE_ROTATE_0,
++					   DRM_MODE_ROTATE_0 |
++					   DRM_MODE_ROTATE_90 |
++					   DRM_MODE_ROTATE_180 |
++					   DRM_MODE_ROTATE_270 |
++					   DRM_MODE_REFLECT_X |
++					   DRM_MODE_REFLECT_Y);
++	drm_plane_enable_fb_damage_clips(&mdp->primary_plane);
++
++	/* Overlay plane: all formats + alpha blending + rotation + scaling + position */
++	drm_plane_helper_add(&mdp->overlay_plane, &qcom_mdp2_plane_helper_funcs);
++	ret = drm_universal_plane_init(drm, &mdp->overlay_plane, BIT(0),
++				       &qcom_mdp2_plane_funcs,
++				       qcom_mdp2_formats,
++				       ARRAY_SIZE(qcom_mdp2_formats), NULL,
++				       DRM_PLANE_TYPE_OVERLAY, NULL);
++	if (ret)
++		return ret;
++	drm_plane_create_alpha_property(&mdp->overlay_plane);
++	drm_plane_create_rotation_property(&mdp->overlay_plane,
++					   DRM_MODE_ROTATE_0,
++					   DRM_MODE_ROTATE_0 |
++					   DRM_MODE_ROTATE_90 |
++					   DRM_MODE_ROTATE_180 |
++					   DRM_MODE_ROTATE_270 |
++					   DRM_MODE_REFLECT_X |
++					   DRM_MODE_REFLECT_Y);
++
++	drm_crtc_helper_add(&mdp->crtc, &qcom_mdp2_crtc_helper_funcs);
++	ret = drm_crtc_init_with_planes(drm, &mdp->crtc, &mdp->primary_plane,
++					NULL, &qcom_mdp2_crtc_funcs, NULL);
++	if (ret)
++		return ret;
++
++	mdp->encoder.possible_crtcs = drm_crtc_mask(&mdp->crtc);
++	ret = drm_simple_encoder_init(drm, &mdp->encoder, DRM_MODE_ENCODER_DSI);
++	if (ret)
++		return ret;
 +
 +	drm_connector_helper_add(&mdp->conn, &qcom_mdp2_conn_helper_funcs);
 +	ret = drm_connector_init(drm, &mdp->conn, &qcom_mdp2_conn_funcs,
 +				 DRM_MODE_CONNECTOR_DSI);
 +	if (ret)
 +		return ret;
-+
-+	ret = drm_simple_display_pipe_init(drm, &mdp->pipe,
-+					   &qcom_mdp2_pipe_funcs,
-+					   qcom_mdp2_formats,
-+					   ARRAY_SIZE(qcom_mdp2_formats),
-+					   NULL, &mdp->conn);
++	ret = drm_connector_attach_encoder(&mdp->conn, &mdp->encoder);
 +	if (ret)
 +		return ret;
 +
-+	drm_plane_enable_fb_damage_clips(&mdp->pipe.plane);
 +	drm_mode_config_reset(drm);
-+
 +	platform_set_drvdata(pdev, drm);
 +
 +	ret = drm_dev_register(drm, 0);
@@ -381,9 +1055,10 @@ index 000000000..c059e42c7
 +	.driver = {
 +		.name = "qcom-mdp2",
 +		.of_match_table = qcom_mdp2_of_match,
++		.dev_groups = qcom_mdp2_groups,
 +	},
 +};
 +module_platform_driver(qcom_mdp2_driver);
 +
-+MODULE_DESCRIPTION("Minimal Qualcomm MSM7200A MDP 2.2 DRM/KMS driver");
++MODULE_DESCRIPTION("Qualcomm MSM7200A MDP 3.0.7 DRM/KMS driver");
 +MODULE_LICENSE("GPL");

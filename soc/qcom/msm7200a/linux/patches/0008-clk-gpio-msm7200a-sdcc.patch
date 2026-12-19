@@ -30,10 +30,10 @@ index 61ec08404..24da03e83 100644
  obj-$(CONFIG_COMMON_CLK_SI544)		+= clk-si544.o
 diff --git a/drivers/clk/clk-msm7200a.c b/drivers/clk/clk-msm7200a.c
 new file mode 100644
-index 000000000..c53459a6d
+index 000000000..c0677a7f9
 --- /dev/null
 +++ b/drivers/clk/clk-msm7200a.c
-@@ -0,0 +1,472 @@
+@@ -0,0 +1,1039 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A CLK_CTL (0xa8600000) SDCC clock provider.
@@ -47,13 +47,18 @@ index 000000000..c53459a6d
 +
 +#include <linux/bitops.h>
 +#include <linux/clk-provider.h>
++#include <linux/delay.h>
 +#include <linux/io.h>
 +#include <linux/module.h>
++#include <linux/mutex.h>
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
++#include <linux/soc/qcom/msm7k-rpccall.h>
 +#include <linux/spinlock.h>
 +
 +#define GLBL_CLK_ENA		0x000
++#define GRP_NS_REG		0x084
++#define MDP_NS_REG		0x08c
 +#define SDC1_MD_REG		0x0a0
 +#define SDC1_NS_REG		0x0a4
 +#define SDC2_MD_REG		0x0a8
@@ -62,6 +67,24 @@ index 000000000..c53459a6d
 +#define UART1DM_NS_REG		0x0d4
 +#define UART2DM_MD_REG		0x0d8
 +#define UART2DM_NS_REG		0x0dc
++#define PLL0_MODE_REG		0x300
++#define PLL1_MODE_REG		0x31c
++#define PLL2_MODE_REG		0x338
++#define PLL3_MODE_REG		0x354
++
++/* CSR A11S registers (0xc0100100) — verified from WinCE clkregim.dll */
++#define A11S_CLK_CNTL_PLL	0x00
++#define A11S_CLK_SEL		0x04
++#define A11S_VDD_SVS_PLEVEL	0x24
++
++#define A11S_RAMP_COUNT		0x00640000U
++#define A11S_VDD_STROBE		0x10U
++
++/* Modem CLKREGIM ONCRPC procedures (prog 0x3000000f, vers 0x1c5ace2a) */
++#define CLKREGIM_PROC_PLL_REQUEST		5
++#define CLKREGIM_PROC_GET_CLK_FREQ_KHZ		36
++#define CLKREGIM_PROC_GET_PERF_LEVEL_FREQ_KHZ	37
++#define CLKREGIM_PROC_REGISTER_CPU_RESOURCE	48
 +
 +#define SDC_NS_MNCNTR_RST	BIT(7)
 +#define SDC_NS_MNCNTR_EN	BIT(8)
@@ -79,7 +102,36 @@ index 000000000..c53459a6d
 +	MSM7200A_UART2DM_H_CLK = 6,
 +	MSM7200A_UART2DM_CLK   = 7,
 +	MSM7200A_GRP_CLK       = 8,
-+	MSM7200A_NUM_CLKS      = 9,
++	MSM7200A_ACPU_CLK      = 9,
++	MSM7200A_AHB_CLK       = 10,
++	MSM7200A_MDP_CLK       = 11,
++	MSM7200A_NUM_CLKS      = 12,
++};
++
++struct msm7200a_acpu_opp {
++	unsigned long rate;	/* Hz */
++	u8 pll;			/* 0=TCXO, 1=PLL0, 2=PLL1, 3=PLL2 */
++	u8 src;			/* A11S_CLK_CNTL_PLL source select */
++	u8 div;			/* divider - 1 */
++	u8 ahb_div;		/* A11S_CLK_SEL[2:1] (AHB div - 1) */
++	u8 vdd_plevel;		/* Hardware SVS voltage level (0..7) */
++	u8 axi_lvl;		/* CLKREGIM AXI resource level (0..3) */
++};
++
++/*
++ * Verified verbatim from HTC Rhodium (MSM7200A) WinCE clkregim.dll
++ * (perf/cfg tables at 0x02228058 and 0x02228148):
++ *   PLL0 = 245.76 MHz (src=4), PLL1 = 768.0 MHz (src=1), PLL2 = 1056.0 MHz (src=2)
++ */
++static const struct msm7200a_acpu_opp msm7200a_acpu_opps[] = {
++	{  19200000, 0, 0, 0, 0, 0, 0 },
++	{  61440000, 1, 4, 3, 0, 1, 0 },
++	{  81920000, 1, 4, 2, 1, 2, 0 },
++	{ 122880000, 1, 4, 1, 1, 3, 1 },
++	{ 245760000, 1, 4, 0, 2, 4, 1 },
++	{ 256000000, 2, 1, 2, 1, 5, 3 },
++	{ 384000000, 2, 1, 1, 2, 6, 3 },
++	{ 528000000, 3, 2, 1, 3, 7, 3 },
 +};
 +
 +struct msm7200a_sdc_rate {
@@ -134,8 +186,378 @@ index 000000000..c53459a6d
 +	unsigned long cur_rate;
 +};
 +
++struct msm7200a_clk_ns {
++	struct clk_hw hw;
++	void __iomem *base;
++	spinlock_t *lock;
++	u32 bit;
++	u32 ns_off;
++};
++
++struct msm7200a_clk_acpu {
++	struct clk_hw hw;
++	struct device *dev;
++	void __iomem *clk_ctl;
++	void __iomem *a11s;
++	spinlock_t *lock;
++	struct mutex dvfs_lock;
++	struct msm7k_rpc *rpc;
++	int cur_idx;
++	int cur_axi_lvl;
++	int axi_floor;
++};
++
++struct msm7200a_clk_ahb {
++	struct clk_hw hw;
++	struct msm7200a_clk_acpu *acpu;
++};
++
 +#define to_clk_h(h)	container_of(h, struct msm7200a_clk_h, hw)
 +#define to_clk_sdc(h)	container_of(h, struct msm7200a_clk_sdc, hw)
++#define to_clk_ns(h)	container_of(h, struct msm7200a_clk_ns, hw)
++#define to_clk_acpu(h)	container_of(h, struct msm7200a_clk_acpu, hw)
++#define to_clk_ahb(h)	container_of(h, struct msm7200a_clk_ahb, hw)
++
++static unsigned long msm7200a_src_rate(u32 src)
++{
++	switch (src & 7U) {
++	case 0:
++		return 19200000;	/* TCXO */
++	case 1:
++		return 768000000;	/* PLL1 */
++	case 2:
++		return 1056000000;	/* PLL2 */
++	case 3:
++		return 864000000;	/* PLL3 */
++	case 4:
++		return 245760000;	/* PLL0 */
++	default:
++		return 0;
++	}
++}
++
++static unsigned long msm7200a_ns_recalc_rate(struct clk_hw *hw,
++					     unsigned long parent_rate)
++{
++	struct msm7200a_clk_ns *c = to_clk_ns(hw);
++	u32 ns = readl(c->base + c->ns_off);
++	unsigned long src_rate = msm7200a_src_rate(ns & 7U);
++	u32 div = ((ns >> 3) & 0xfU) + 1U;
++
++	return src_rate ? src_rate / div : 0;
++}
++
++static int msm7200a_ns_enable(struct clk_hw *hw)
++{
++	struct msm7200a_clk_ns *c = to_clk_ns(hw);
++	unsigned long flags;
++	u32 val;
++
++	if (!c->bit)
++		return 0;
++
++	spin_lock_irqsave(c->lock, flags);
++	val = readl(c->base + GLBL_CLK_ENA) | c->bit;
++	writel(val, c->base + GLBL_CLK_ENA);
++	spin_unlock_irqrestore(c->lock, flags);
++	return 0;
++}
++
++static void msm7200a_ns_disable(struct clk_hw *hw)
++{
++	struct msm7200a_clk_ns *c = to_clk_ns(hw);
++	unsigned long flags;
++	u32 val;
++
++	if (!c->bit)
++		return;
++
++	spin_lock_irqsave(c->lock, flags);
++	val = readl(c->base + GLBL_CLK_ENA) & ~c->bit;
++	writel(val, c->base + GLBL_CLK_ENA);
++	spin_unlock_irqrestore(c->lock, flags);
++}
++
++static int msm7200a_ns_is_enabled(struct clk_hw *hw)
++{
++	struct msm7200a_clk_ns *c = to_clk_ns(hw);
++
++	if (!c->bit)
++		return !!(readl(c->base + c->ns_off) & BIT(9));
++	return !!(readl(c->base + GLBL_CLK_ENA) & c->bit);
++}
++
++static const struct clk_ops msm7200a_ns_ops = {
++	.enable = msm7200a_ns_enable,
++	.disable = msm7200a_ns_disable,
++	.is_enabled = msm7200a_ns_is_enabled,
++	.recalc_rate = msm7200a_ns_recalc_rate,
++};
++
++static bool msm7200a_pll_is_on(void __iomem *clk_ctl, u8 pll)
++{
++	u32 off;
++
++	switch (pll) {
++	case 0:
++		return true; /* TCXO */
++	case 1:
++		off = PLL0_MODE_REG;
++		break;
++	case 2:
++		off = PLL1_MODE_REG;
++		break;
++	case 3:
++		off = PLL2_MODE_REG;
++		break;
++	default:
++		return false;
++	}
++	return (readl(clk_ctl + off) & 7U) == 7U;
++}
++
++static struct msm7k_rpc *msm7200a_get_rpc(struct msm7200a_clk_acpu *acpu)
++{
++	struct msm7k_rpc *rpc;
++
++	if (acpu->rpc)
++		return acpu->rpc;
++
++	rpc = msm7k_rpc_get(acpu->dev);
++	if (!IS_ERR(rpc))
++		acpu->rpc = rpc;
++	return acpu->rpc;
++}
++
++static int msm7200a_set_axi_resource(struct msm7200a_clk_acpu *acpu, int level)
++{
++	struct msm7k_rpc *rpc;
++	u32 arg;
++	int ret;
++
++	if (level < acpu->axi_floor)
++		level = acpu->axi_floor;
++	if (level == acpu->cur_axi_lvl)
++		return 0;
++
++	rpc = msm7200a_get_rpc(acpu);
++	if (!rpc)
++		return 0;
++
++	arg = (u32)level;
++	ret = msm7k_rpc_call(rpc, MSM7K_RPC_PROG_CLKREGIM,
++			     MSM7K_RPC_VERS_CLKREGIM,
++			     CLKREGIM_PROC_REGISTER_CPU_RESOURCE,
++			     &arg, 1, NULL, NULL);
++	if (!ret)
++		acpu->cur_axi_lvl = level;
++	return ret;
++}
++
++static int msm7200a_set_vdd_plevel(void __iomem *a11s, u8 plevel)
++{
++	u32 req = (((u32)(plevel & 7U)) | A11S_VDD_STROBE) << 3;
++	int i;
++
++	if ((readl(a11s + A11S_VDD_SVS_PLEVEL) & 7U) == plevel)
++		return 0;
++
++	for (i = 0; i < 10; i++) {
++		writel(req, a11s + A11S_VDD_SVS_PLEVEL);
++		udelay(62);
++		if ((readl(a11s + A11S_VDD_SVS_PLEVEL) & 7U) == plevel)
++			return 0;
++	}
++	return -ETIMEDOUT;
++}
++
++static void msm7200a_acpu_step(struct msm7200a_clk_acpu *acpu,
++			       const struct msm7200a_acpu_opp *next)
++{
++	unsigned long flags;
++	u32 sel, cntl, cur_ahb;
++
++	spin_lock_irqsave(acpu->lock, flags);
++
++	sel = readl(acpu->a11s + A11S_CLK_SEL);
++	cur_ahb = (sel >> 1) & 3U;
++
++	/* Raise AHB divider before stepping CPU clock up */
++	if (next->ahb_div > cur_ahb) {
++		sel = (sel & ~6U) | ((u32)next->ahb_div << 1);
++		writel(sel, acpu->a11s + A11S_CLK_SEL);
++	}
++
++	/* Program the inactive PLL bank and glitch-free flip A11S_CLK_SEL[0] */
++	cntl = (readl(acpu->a11s + A11S_CLK_CNTL_PLL) & 0x0000ffffU) |
++	       A11S_RAMP_COUNT;
++	if (!(sel & 1U)) {
++		/* Bank 0 active -> program Bank 1 [6:0] and switch to Bank 1 */
++		cntl = (cntl & ~0x007fU) | ((u32)next->src << 4) | next->div;
++		writel(cntl, acpu->a11s + A11S_CLK_CNTL_PLL);
++		sel |= 1U;
++		writel(sel, acpu->a11s + A11S_CLK_SEL);
++	} else {
++		/* Bank 1 active -> program Bank 0 [14:8] and switch to Bank 0 */
++		cntl = (cntl & ~0x7f00U) | ((u32)next->src << 12) |
++		       ((u32)next->div << 8);
++		writel(cntl, acpu->a11s + A11S_CLK_CNTL_PLL);
++		sel &= ~1U;
++		writel(sel, acpu->a11s + A11S_CLK_SEL);
++	}
++
++	udelay(50);
++
++	/* Lower AHB divider after stepping CPU clock down */
++	if (next->ahb_div < cur_ahb) {
++		sel = (sel & ~6U) | ((u32)next->ahb_div << 1);
++		writel(sel, acpu->a11s + A11S_CLK_SEL);
++	}
++
++	spin_unlock_irqrestore(acpu->lock, flags);
++}
++
++static unsigned long msm7200a_acpu_read_rate(void __iomem *a11s, int *out_idx)
++{
++	u32 sel = readl(a11s + A11S_CLK_SEL);
++	u32 cntl = readl(a11s + A11S_CLK_CNTL_PLL);
++	u32 bank = (sel & 1U) ? (cntl & 0x7fU) : ((cntl >> 8) & 0x7fU);
++	u32 src = (bank >> 4) & 7U;
++	u32 div = (bank & 0xfU) + 1U;
++	unsigned long src_rate = msm7200a_src_rate(src);
++	unsigned long rate = src_rate ? src_rate / div : 0;
++	int i;
++
++	if (out_idx) {
++		*out_idx = ARRAY_SIZE(msm7200a_acpu_opps) - 1;
++		for (i = 0; i < ARRAY_SIZE(msm7200a_acpu_opps); i++) {
++			if (msm7200a_acpu_opps[i].rate == rate) {
++				*out_idx = i;
++				break;
++			}
++		}
++	}
++	return rate;
++}
++
++static unsigned long msm7200a_acpu_recalc_rate(struct clk_hw *hw,
++					       unsigned long parent_rate)
++{
++	struct msm7200a_clk_acpu *acpu = to_clk_acpu(hw);
++
++	return msm7200a_acpu_read_rate(acpu->a11s, NULL);
++}
++
++static int msm7200a_acpu_find_opp(unsigned long rate)
++{
++	int best = 0;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(msm7200a_acpu_opps); i++) {
++		if (msm7200a_acpu_opps[i].rate <= rate)
++			best = i;
++	}
++	return best;
++}
++
++static int msm7200a_acpu_determine_rate(struct clk_hw *hw,
++					struct clk_rate_request *req)
++{
++	int idx = msm7200a_acpu_find_opp(req->rate);
++
++	req->rate = msm7200a_acpu_opps[idx].rate;
++	return 0;
++}
++
++static int msm7200a_acpu_set_rate(struct clk_hw *hw, unsigned long rate,
++				  unsigned long parent_rate)
++{
++	struct msm7200a_clk_acpu *acpu = to_clk_acpu(hw);
++	int target_idx = msm7200a_acpu_find_opp(rate);
++	const struct msm7200a_acpu_opp *target = &msm7200a_acpu_opps[target_idx];
++	int cur_idx, idx, ret = 0;
++
++	mutex_lock(&acpu->dvfs_lock);
++
++	msm7200a_acpu_read_rate(acpu->a11s, &cur_idx);
++	if (cur_idx == target_idx)
++		goto out_unlock;
++
++	/* Verify target PLL (and all intermediate PLLs) are enabled */
++	if (target_idx > cur_idx) {
++		for (idx = cur_idx + 1; idx <= target_idx; idx++) {
++			if (!msm7200a_pll_is_on(acpu->clk_ctl,
++						msm7200a_acpu_opps[idx].pll)) {
++				dev_err(acpu->dev,
++					"ACPU target PLL%u is off\n",
++					msm7200a_acpu_opps[idx].pll - 1);
++				ret = -EIO;
++				goto out_unlock;
++			}
++		}
++
++		/* Raise AXI bus and hardware SVS voltage BEFORE raising clock */
++		msm7200a_set_axi_resource(acpu, target->axi_lvl);
++		ret = msm7200a_set_vdd_plevel(acpu->a11s, target->vdd_plevel);
++		if (ret) {
++			dev_err(acpu->dev, "SVS voltage raise to %u timed out\n",
++				target->vdd_plevel);
++			goto out_unlock;
++		}
++
++		/* Step monotonically (every step <= 144 MHz, well under 256 MHz limit) */
++		for (idx = cur_idx + 1; idx <= target_idx; idx++)
++			msm7200a_acpu_step(acpu, &msm7200a_acpu_opps[idx]);
++	} else {
++		for (idx = cur_idx - 1; idx >= target_idx; idx--) {
++			if (!msm7200a_pll_is_on(acpu->clk_ctl,
++						msm7200a_acpu_opps[idx].pll)) {
++				dev_err(acpu->dev,
++					"ACPU target PLL%u is off\n",
++					msm7200a_acpu_opps[idx].pll - 1);
++				ret = -EIO;
++				goto out_unlock;
++			}
++		}
++
++		/* Step frequency DOWN first, then lower SVS voltage and AXI bus */
++		for (idx = cur_idx - 1; idx >= target_idx; idx--)
++			msm7200a_acpu_step(acpu, &msm7200a_acpu_opps[idx]);
++
++		ret = msm7200a_set_vdd_plevel(acpu->a11s, target->vdd_plevel);
++		if (ret)
++			dev_warn(acpu->dev, "SVS voltage lower to %u timed out\n",
++				 target->vdd_plevel);
++		msm7200a_set_axi_resource(acpu, target->axi_lvl);
++		ret = 0;
++	}
++
++	acpu->cur_idx = target_idx;
++
++out_unlock:
++	mutex_unlock(&acpu->dvfs_lock);
++	return ret;
++}
++
++static const struct clk_ops msm7200a_acpu_ops = {
++	.recalc_rate = msm7200a_acpu_recalc_rate,
++	.determine_rate = msm7200a_acpu_determine_rate,
++	.set_rate = msm7200a_acpu_set_rate,
++};
++
++static unsigned long msm7200a_ahb_recalc_rate(struct clk_hw *hw,
++					      unsigned long parent_rate)
++{
++	struct msm7200a_clk_ahb *ahb = to_clk_ahb(hw);
++	unsigned long acpu_rate = msm7200a_acpu_read_rate(ahb->acpu->a11s, NULL);
++	u32 ahb_div = ((readl(ahb->acpu->a11s + A11S_CLK_SEL) >> 1) & 3U) + 1U;
++
++	return acpu_rate / ahb_div;
++}
++
++static const struct clk_ops msm7200a_ahb_ops = {
++	.recalc_rate = msm7200a_ahb_recalc_rate,
++};
 +
 +static int msm7200a_h_enable(struct clk_hw *hw)
 +{
@@ -292,6 +714,7 @@ index 000000000..c53459a6d
 +
 +struct msm7200a_clkc {
 +	void __iomem *base;
++	void __iomem *a11s;
 +	spinlock_t lock;
 +	struct msm7200a_clk_h sdc1_h;
 +	struct msm7200a_clk_sdc sdc1;
@@ -301,9 +724,91 @@ index 000000000..c53459a6d
 +	struct msm7200a_clk_sdc uart1dm;
 +	struct msm7200a_clk_h uart2dm_h;
 +	struct msm7200a_clk_sdc uart2dm;
-+	struct msm7200a_clk_h grp;
++	struct msm7200a_clk_ns grp;
++	struct msm7200a_clk_acpu acpu;
++	struct msm7200a_clk_ahb ahb;
++	struct msm7200a_clk_ns mdp;
 +	struct clk_hw_onecell_data *onecell;
 +};
++
++static ssize_t svs_plevel_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct msm7200a_clkc *cc = dev_get_drvdata(dev);
++	u32 reg;
++
++	if (!cc->a11s)
++		return -ENODEV;
++	reg = readl(cc->a11s + A11S_VDD_SVS_PLEVEL);
++	return sysfs_emit(buf, "%u (raw=0x%08x)\n", reg & 7U, reg);
++}
++static DEVICE_ATTR_RO(svs_plevel);
++
++static ssize_t axi_level_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct msm7200a_clkc *cc = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "cur=%d floor=%d ebi1_ns=0x%08x\n",
++			  cc->acpu.cur_axi_lvl, cc->acpu.axi_floor,
++			  readl(cc->base + 0xe0));
++}
++
++static ssize_t axi_level_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct msm7200a_clkc *cc = dev_get_drvdata(dev);
++	unsigned int lvl;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &lvl);
++	if (ret || lvl > 4)
++		return -EINVAL;
++
++	mutex_lock(&cc->acpu.dvfs_lock);
++	cc->acpu.axi_floor = lvl;
++	ret = msm7200a_set_axi_resource(&cc->acpu,
++					msm7200a_acpu_opps[cc->acpu.cur_idx].axi_lvl);
++	mutex_unlock(&cc->acpu.dvfs_lock);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(axi_level);
++
++static ssize_t amss_clks_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct msm7200a_clkc *cc = dev_get_drvdata(dev);
++	struct msm7k_rpc *rpc;
++	ssize_t len = 0;
++	u32 id;
++
++	rpc = msm7200a_get_rpc(&cc->acpu);
++	if (!rpc)
++		return sysfs_emit(buf, "rpc unavailable\n");
++
++	for (id = 0; id < 48 && len < PAGE_SIZE - 64; id++) {
++		u32 ret_khz = 0;
++		int nret = 1;
++		int ret = msm7k_rpc_call(rpc, MSM7K_RPC_PROG_CLKREGIM,
++					 MSM7K_RPC_VERS_CLKREGIM,
++					 CLKREGIM_PROC_GET_CLK_FREQ_KHZ,
++					 &id, 1, &ret_khz, &nret);
++		if (!ret && nret >= 1 && ret_khz > 0)
++			len += sysfs_emit_at(buf, len, "clk[%2u] = %u kHz\n",
++					     id, ret_khz);
++	}
++	return len;
++}
++static DEVICE_ATTR_RO(amss_clks);
++
++static struct attribute *msm7200a_clk_attrs[] = {
++	&dev_attr_svs_plevel.attr,
++	&dev_attr_axi_level.attr,
++	&dev_attr_amss_clks.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(msm7200a_clk);
 +
 +static unsigned long msm7200a_detect_rate(void __iomem *base, u32 md_off,
 +					  u32 ns_off,
@@ -343,7 +848,13 @@ index 000000000..c53459a6d
 +	if (IS_ERR(cc->base))
 +		return PTR_ERR(cc->base);
 +
++	cc->a11s = devm_platform_ioremap_resource(pdev, 1);
++	if (IS_ERR(cc->a11s))
++		cc->a11s = NULL;
++
++	platform_set_drvdata(pdev, cc);
 +	spin_lock_init(&cc->lock);
++	mutex_init(&cc->acpu.dvfs_lock);
 +	cc->onecell->num = MSM7200A_NUM_CLKS;
 +
 +	/* SDC1 HCLK (PCLK) */
@@ -468,24 +979,79 @@ index 000000000..c53459a6d
 +		return ret;
 +	cc->onecell->hws[MSM7200A_UART2DM_CLK] = &cc->uart2dm.hw;
 +
-+	/* GRP 3D GPU clock (GLBL_CLK_ENA BIT(3)) */
++	/* GRP 3D GPU clock (GLBL_CLK_ENA BIT(3), GRP_NS_REG +0x84) */
 +	init.name = "grp_clk";
-+	init.ops = &msm7200a_h_ops;
++	init.ops = &msm7200a_ns_ops;
++	init.flags = CLK_GET_RATE_NOCACHE;
 +	cc->grp.hw.init = &init;
 +	cc->grp.base = cc->base;
 +	cc->grp.lock = &cc->lock;
 +	cc->grp.bit = BIT(3);
++	cc->grp.ns_off = GRP_NS_REG;
 +	ret = devm_clk_hw_register(dev, &cc->grp.hw);
 +	if (ret)
 +		return ret;
 +	cc->onecell->hws[MSM7200A_GRP_CLK] = &cc->grp.hw;
++
++	/* MDP display clock (MDP_NS_REG +0x8c) */
++	init.name = "mdp_clk";
++	init.ops = &msm7200a_ns_ops;
++	init.flags = CLK_GET_RATE_NOCACHE;
++	cc->mdp.hw.init = &init;
++	cc->mdp.base = cc->base;
++	cc->mdp.lock = &cc->lock;
++	cc->mdp.bit = 0;
++	cc->mdp.ns_off = MDP_NS_REG;
++	ret = devm_clk_hw_register(dev, &cc->mdp.hw);
++	if (ret)
++		return ret;
++	cc->onecell->hws[MSM7200A_MDP_CLK] = &cc->mdp.hw;
++
++	/* ACPU DVFS clock + AHB clock (CSR A11S 0xc0100100) */
++	if (cc->a11s) {
++		unsigned long boot_acpu;
++
++		cc->acpu.dev = dev;
++		cc->acpu.clk_ctl = cc->base;
++		cc->acpu.a11s = cc->a11s;
++		cc->acpu.lock = &cc->lock;
++		cc->acpu.cur_axi_lvl = -1;
++		boot_acpu = msm7200a_acpu_read_rate(cc->a11s, &cc->acpu.cur_idx);
++
++		init.name = "acpu_clk";
++		init.ops = &msm7200a_acpu_ops;
++		init.flags = CLK_GET_RATE_NOCACHE;
++		cc->acpu.hw.init = &init;
++		ret = devm_clk_hw_register(dev, &cc->acpu.hw);
++		if (ret)
++			return ret;
++		cc->onecell->hws[MSM7200A_ACPU_CLK] = &cc->acpu.hw;
++
++		init.name = "ahb_clk";
++		init.ops = &msm7200a_ahb_ops;
++		init.flags = CLK_GET_RATE_NOCACHE;
++		cc->ahb.hw.init = &init;
++		cc->ahb.acpu = &cc->acpu;
++		ret = devm_clk_hw_register(dev, &cc->ahb.hw);
++		if (ret)
++			return ret;
++		cc->onecell->hws[MSM7200A_AHB_CLK] = &cc->ahb.hw;
++
++		dev_info(dev,
++			 "MSM7200A ACPU=%lu kHz AHB=%lu kHz SVS=%u GRP=%lu kHz MDP=%lu kHz\n",
++			 boot_acpu / 1000,
++			 msm7200a_ahb_recalc_rate(&cc->ahb.hw, 0) / 1000,
++			 readl(cc->a11s + A11S_VDD_SVS_PLEVEL) & 7U,
++			 msm7200a_ns_recalc_rate(&cc->grp.hw, 0) / 1000,
++			 msm7200a_ns_recalc_rate(&cc->mdp.hw, 0) / 1000);
++	}
 +
 +	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get,
 +					  cc->onecell);
 +	if (ret)
 +		return ret;
 +
-+	dev_info(dev, "MSM7200A SDCC/UARTDM clock controller registered\n");
++	dev_info(dev, "MSM7200A clock controller registered\n");
 +	return 0;
 +}
 +
@@ -500,6 +1066,7 @@ index 000000000..c53459a6d
 +	.driver = {
 +		.name = "clk-msm7200a",
 +		.of_match_table = msm7200a_clk_of_match,
++		.dev_groups = msm7200a_clk_groups,
 +	},
 +};
 +builtin_platform_driver(msm7200a_clk_driver);

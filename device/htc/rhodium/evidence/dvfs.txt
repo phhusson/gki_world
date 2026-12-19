@@ -1,0 +1,40 @@
+HTC Touch Pro2 (Rhodium / Qualcomm MSM7200A) — Mainline Linux 6.18.65 CPU DVFS + Hardware SVS + AXI Bus Scaling Live Evidence
+=============================================================================================================================
+
+Driver:  drivers/clk/clk-msm7200a.c (MSM7200A_ACPU_CLK + AHB_CLK + GRP_CLK + MDP_CLK) + cpufreq-dt
+Source:  Reverse-engineered verbatim from WinCE clkregim.dll (0x02228058/0x02228148/0x022293e0/0x02229e34)
+         and remote_apis_clnt.dll (CLKREGIM ONCRPC prog 0x3000000f, vers 0x1c5ace2a)
+
+1. Boot probe & cpufreq sysfs
+-----------------------------
+[    1.186836] clk-msm7200a a8600000.clock-controller: MSM7200A ACPU=528000 kHz AHB=132000 kHz SVS=7 GRP=122880 kHz MDP=153600 kHz
+scaling_driver                = cpufreq-dt
+scaling_available_governors   = ondemand userspace powersave performance
+scaling_governor (default)    = ondemand
+scaling_available_frequencies = 122880 245760 256000 384000 528000
+
+2. Live 5-OPP DVFS Sweep (Hardware A11S PLL bank switch + Hardware SVS 0xc0100124 + AMSS AXI RPC proc 48)
+---------------------------------------------------------------------------------------------------------
+OPP (kHz) | HW ACPU (kHz) | HW AHB (kHz) | SVS PLevel (0xc0100124) | AXI Resource | 25k Loop | Net Batt Charge
+----------+---------------+--------------+-------------------------+--------------+----------+----------------
+   122880 |        122880 |        61440 | 3 (raw=0x0000001b)      | 1 (61.44MHz) |  14.87 s | +42 mA
+   245760 |        245760 |        81920 | 4 (raw=0x00000024)      | 1 (61.44MHz) |   8.98 s | +42 mA
+   256000 |        256000 |       128000 | 5 (raw=0x0000002d)      | 3 (160.0MHz) |   5.30 s | +38 mA
+   384000 |        384000 |       128000 | 6 (raw=0x00000036)      | 3 (160.0MHz) |   4.12 s | +34 mA
+   528000 |        528000 |       132000 | 7 (raw=0x0000003f)      | 3 (160.0MHz) |   4.05 s | +32 mA
+
+3. AMSS CLKREGIM Live Bus/Peripheral Clock Audit (proc 36 get_clk_freq_khz)
+---------------------------------------------------------------------------
+At 528 MHz (AXI level 3 and level 4 — 160 MHz is the hardware ceiling):
+  clk[ 0] (MCPU)      = 320000 kHz
+  clk[ 1] (EBI1/AXI)  = 160000 kHz
+  clk[ 2] (AHB/PCLK)  =  80000 kHz
+  clk[33] (GRP 3D)    = 122880 kHz (GRP_NS_REG 0xa8600084 = 0x0a8c, PLL0/2)
+  clk[35] (ADSP)      = 245760 kHz
+  clk[37] (MDP/VFE)   = 245760 kHz
+  clk[43] (MDDI/PMDH) =  81920 kHz (PMDH_NS_REG 0xa860008c default 0x0a21 = 153.6 MHz, fast 0x0a19 = 192.0 MHz)
+
+At 122.88 MHz (AXI level 1):
+  clk[ 0] (MCPU)      = 122880 kHz
+  clk[ 1] (EBI1/AXI)  =  61440 kHz
+  clk[ 2] (AHB/PCLK)  =  30720 kHz

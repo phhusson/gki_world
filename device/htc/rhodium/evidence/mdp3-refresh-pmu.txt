@@ -1,0 +1,50 @@
+HTC Touch Pro2 (Rhodium / Qualcomm MSM7200A) — MDP 3.0.7 DRM/KMS, 58Hz MDDI Refresh Headroom, Zero-Copy 3D Gears, and ARM1136 PMU Live Evidence
+================================================================================================================================================
+
+1. Display Refresh-Rate Headroom (PMDH_NS_REG 0xa860008c, verified from WinCE disptools.dll 0x10027618)
+-------------------------------------------------------------------------------------------------------
+MDP ver=0x00000307 dma_cfg=0x00326156 sync0=0x00000000 cgc=0x00000001
+PMDH ver=0x00000001 stat=0x0023c001 crc_err=0x00000096 hib=0x00000000
+
+- Default boot PMDH (0xa860008c = 0x0a21, 153.6 MHz):
+    Pure MDP PAGE_FLIP: 120 frames in 3.957s = 30.33 Hz (avg 32.98 ms, min 30.60 ms, max 35.50 ms)
+- AMSS config_mdh_clk(proc 29, max=125/155/192 MHz -> 0x080c = 122.88 MHz):
+    Pure MDP PAGE_FLIP: 120 frames in 3.975s = 30.19 Hz (avg 33.12 ms)
+- Fast mode PMDH (0xa860008c = 0x0a19, PLL1 768MHz/4 = 192.0 MHz, now default in qcom-mdp2):
+    Pure MDP PAGE_FLIP: 120 frames in 2.063s = 58.17 Hz (avg 17.19 ms, min 15.87 ms, max 31.90 ms)
+    Post-test PMDH crc_err = 0x00000096 (0 new CRC errors across 370+ frames!)
+
+2. MDP 3.0.7 Hardware PPP + Multi-Plane DRM/KMS Feature Suite (ZERO timeouts!)
+------------------------------------------------------------------------------
+DRM KMS: 480x800, crtcs=1 conns=1 planes=2
+  plane[0] id=33 (PRIMARY) formats(10): RG16 BG16 RG24 BG24 XR24 AR24 XB24 AB24 NV21 NV12
+  plane[1] id=36 (OVERLAY) formats(10): RG16 BG16 RG24 BG24 XR24 AR24 XB24 AB24 NV21 NV12
+
+Test 1   (Direct RGB888 24-bpp DMA2):        ret=0 (0.5 ms async kick)
+Test 2   (XRGB8888 32-bpp via MDP PPP):      ret=0 (18.0 ms incl. prior DMA2 sync)
+Test 3   (NV21 YUV 4:2:0 -> RGB565 CSC PPP): ret=0 (16.6 ms)
+Test 4   (2x Hardware Scaling 240x400->480x800): ret=0 (17.3 ms)
+Test 5.1 (Hardware Rotate 90 deg PPP):       ret=0 (16.2 ms)
+Test 5.2 (Hardware Rotate 180 deg PPP):      ret=0 (16.9 ms)
+Test 5.3 (Hardware Rotate 270 deg PPP):      ret=0 (16.6 ms)
+Test 6   (Primary + ARGB8888 Overlay Alpha): ret=0 (16.7 ms)
+
+3. Zero-Copy Triple-Buffered 3D Gears (/dev/msm7k-grp DMA-BUF -> DRM PRIME -> qcom-mdp2 @ 58 Hz)
+------------------------------------------------------------------------------------------------
+3D Gears ZERO-COPY: GPU chip=0x51301002 DRM 480x800 3 PRIME FBs (0x00110000, 0x001cc000, 0x00288000)
+- Before (14.1 fps): xform=14.5ms, gpu=5.0ms, copy=32.0ms, flip=18.9ms
+- After  (56.9-58.4 fps):
+    3D Gears: frame=117 quads=215 fps=58.4 (xform=2.1ms gpu=7.4ms copy=0.0ms flip=7.6ms)
+    3D Gears: frame=232 quads=208 fps=57.0 (xform=2.2ms gpu=7.3ms copy=0.0ms flip=7.9ms)
+    Continuous ondemand DVFS: frame=114 quads=215 fps=56.9 (xform=2.4ms gpu=7.3ms copy=0.0ms flip=7.8ms)
+    (4.1x speedup; all 3 zero-copy PRIME surfaces verified artifact-free in gears_zc2.png)
+
+4. ARM1136J-S Hardware PMU Live Counters (perf_event_open on arm,arm1136-pmu)
+-----------------------------------------------------------------------------
+[    2.902950] hw perfevents: enabled with armv6_1136 PMU driver, 3 (00000007) counters available
+  0xff CPU_CYCLES                  : compute=  20720122  mem_8MB=  43245058
+  0x07 INSTRUCTIONS                : compute=  10028649  mem_8MB=   2667154
+  0x0b DCACHE_MISS                 : compute=      1014  mem_8MB=    267844
+  0x10 EXT_DATA_ACCESS (AXI/EBI1)  : compute=      1016  mem_8MB=    267064
+  0x11 LSU_STALL_BUS_FULL          : compute=      6935  mem_8MB=     31501
+  0x12 WRITEBUF_DRAIN              : compute=         0  mem_8MB=         0

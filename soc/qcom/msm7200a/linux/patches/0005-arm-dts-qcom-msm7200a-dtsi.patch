@@ -1,9 +1,9 @@
 diff --git a/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
 new file mode 100644
-index 000000000..018c22349
+index 000000000..aa906b3ed
 --- /dev/null
 +++ b/arch/arm/boot/dts/qcom/qcom-msm7200a.dtsi
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,257 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A (ARM1136EJ-S / ARMv6) SoC device tree.
@@ -28,12 +28,44 @@ index 000000000..018c22349
 +			device_type = "cpu";
 +			compatible = "arm,arm1136j-s";
 +			reg = <0>;
++			clocks = <&clkc 9>;
++			operating-points-v2 = <&cpu0_opp_table>;
++			clock-latency-ns = <150000>;
++		};
++	};
++
++	cpu0_opp_table: opp-table-cpu0 {
++		compatible = "operating-points-v2";
++
++		opp-122880000 {
++			opp-hz = /bits/ 64 <122880000>;
++		};
++
++		opp-245760000 {
++			opp-hz = /bits/ 64 <245760000>;
++		};
++
++		opp-256000000 {
++			opp-hz = /bits/ 64 <256000000>;
++		};
++
++		opp-384000000 {
++			opp-hz = /bits/ 64 <384000000>;
++		};
++
++		opp-528000000 {
++			opp-hz = /bits/ 64 <528000000>;
 +		};
 +	};
 +
 +	usb_nop_phy: usb-phy {
 +		compatible = "usb-nop-xceiv";
 +		#phy-cells = <0>;
++	};
++
++	pmu {
++		compatible = "arm,arm1136-pmu";
++		interrupts = <1 IRQ_TYPE_LEVEL_HIGH>;
 +	};
 +
 +	soc: soc {
@@ -59,7 +91,9 @@ index 000000000..018c22349
 +
 +		clkc: clock-controller@a8600000 {
 +			compatible = "qcom,msm7200a-clk", "syscon";
-+			reg = <0xa8600000 0x1000>;
++			reg = <0xa8600000 0x1000>,
++			      <0xc0100100 0x100>;
++			reg-names = "clk-ctl", "a11s";
 +			#clock-cells = <1>;
 +		};
 +
@@ -161,8 +195,11 @@ index 000000000..018c22349
 +
 +		mdp: display@aa200000 {
 +			compatible = "qcom,msm7200a-mdp";
-+			reg = <0xaa200000 0x20000>;
++			reg = <0xaa200000 0x60000>,
++			      <0xaa600000 0x1000>;
++			reg-names = "mdp", "pmdh";
 +			interrupts = <19 IRQ_TYPE_LEVEL_HIGH>;
++			qcom,clkc = <&clkc>;
 +			status = "disabled";
 +		};
 +
