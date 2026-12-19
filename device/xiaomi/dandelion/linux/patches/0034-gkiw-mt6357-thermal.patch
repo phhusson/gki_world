@@ -1,0 +1,296 @@
+diff --git a/drivers/mfd/mt6397-core.c b/drivers/mfd/mt6397-core.c
+index 3e58d0764..1ef2ac59b 100644
+--- a/drivers/mfd/mt6397-core.c
++++ b/drivers/mfd/mt6397-core.c
+@@ -109,6 +109,12 @@ static const struct resource mt6357_keys_resources[] = {
+ 	DEFINE_RES_IRQ_NAMED(MT6357_IRQ_HOMEKEY_R, "homekey_r"),
+ };
+ 
++static const struct resource mt6357_accdet_resources[] = {
++	DEFINE_RES_IRQ_NAMED(MT6357_IRQ_ACCDET, "accdet_irq"),
++	DEFINE_RES_IRQ_NAMED(MT6357_IRQ_ACCDET_EINT0, "accdet_eint0"),
++	DEFINE_RES_IRQ_NAMED(MT6357_IRQ_ACCDET_EINT1, "accdet_eint1"),
++};
++
+ static const struct resource mt6331_keys_resources[] = {
+ 	DEFINE_RES_IRQ_NAMED(MT6331_IRQ_STATUS_PWRKEY, "powerkey"),
+ 	DEFINE_RES_IRQ_NAMED(MT6331_IRQ_STATUS_HOMEKEY, "homekey"),
+@@ -174,11 +180,19 @@ static const struct mfd_cell mt6357_devs[] = {
+ 	}, {
+ 		.name = "mt6357-sound",
+ 		.of_compatible = "mediatek,mt6357-sound"
++	}, {
++		.name = "mt6357-accdet",
++		.num_resources = ARRAY_SIZE(mt6357_accdet_resources),
++		.resources = mt6357_accdet_resources,
++		.of_compatible = "mediatek,mt6357-accdet",
+ 	}, {
+ 		.name = "mt6357-keys",
+ 		.num_resources = ARRAY_SIZE(mt6357_keys_resources),
+ 		.resources = mt6357_keys_resources,
+ 		.of_compatible = "mediatek,mt6357-keys"
++	}, {
++		.name = "mt6357-thermal",
++		.of_compatible = "mediatek,mt6357-thermal",
+ 	},
+ };
+ 
+@@ -378,19 +392,24 @@ static int mt6397_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, pmic);
+ 
+-	pmic->irq = platform_get_irq(pdev, 0);
+-	if (pmic->irq <= 0)
+-		return pmic->irq;
+-
+-	ret = pmic_core->irq_init(pmic);
+-	if (ret)
+-		return ret;
++	pmic->irq = platform_get_irq_optional(pdev, 0);
++	if (pmic->irq > 0) {
++		ret = pmic_core->irq_init(pmic);
++		if (ret)
++			return ret;
++	}
+ 
++	/*
++	 * gkiw: the MT6357 IRQ line is owned by the pwrap on this board.
++	 * The regulator/auxadc children work without the PMIC IRQ domain,
++	 * so do not fail the whole MFD when the child has no IRQ.
++	 */
+ 	ret = devm_mfd_add_devices(&pdev->dev, PLATFORM_DEVID_NONE,
+ 				   pmic_core->cells, pmic_core->cell_size,
+ 				   NULL, 0, pmic->irq_domain);
+ 	if (ret) {
+-		irq_domain_remove(pmic->irq_domain);
++		if (pmic->irq_domain)
++			irq_domain_remove(pmic->irq_domain);
+ 		dev_err(&pdev->dev, "failed to add child devices: %d\n", ret);
+ 	}
+ 
+diff --git a/drivers/thermal/mediatek/Kconfig b/drivers/thermal/mediatek/Kconfig
+index d82c86d9b..5afff8d6c 100644
+--- a/drivers/thermal/mediatek/Kconfig
++++ b/drivers/thermal/mediatek/Kconfig
+@@ -34,4 +34,12 @@ config MTK_LVTS_THERMAL_DEBUGFS
+        help
+          Enable this option to debug the internals of the device driver.
+ 
++config MTK_MT6357_THERMAL
++	tristate "MediaTek MT6357 PMIC thermal sensor driver"
++	depends on MFD_MT6397 && IIO
++	help
++	  Enable this option to expose the MT6357 PMIC die temperature
++	  (chip_temp) and buck regulator temperatures (vcore_temp,
++	  vproc_temp) as thermal zones using factory efuse calibration.
++
+ endif
+diff --git a/drivers/thermal/mediatek/Makefile b/drivers/thermal/mediatek/Makefile
+index 1c6daa1e6..ff9106beb 100644
+--- a/drivers/thermal/mediatek/Makefile
++++ b/drivers/thermal/mediatek/Makefile
+@@ -1,2 +1,3 @@
+ obj-$(CONFIG_MTK_SOC_THERMAL)	+= auxadc_thermal.o
+ obj-$(CONFIG_MTK_LVTS_THERMAL)	+= lvts_thermal.o
++obj-$(CONFIG_MTK_MT6357_THERMAL) += mt6357_thermal.o
+diff --git a/drivers/thermal/mediatek/mt6357_thermal.c b/drivers/thermal/mediatek/mt6357_thermal.c
+new file mode 100644
+index 000000000..d5226fbf9
+--- /dev/null
++++ b/drivers/thermal/mediatek/mt6357_thermal.c
+@@ -0,0 +1,195 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6357 PMIC thermal sensor driver
++ *
++ * Exposes calibrated die temperature (chip_temp) and buck regulator
++ * temperatures (vcore_temp / tsbuck1, vproc_temp / tsbuck2) using the
++ * PMIC AUXADC IIO channels and factory efuse calibration registers
++ * (AUXADC_DIG_3_ELR6..ELR11).
++ */
++
++#include <linux/iio/consumer.h>
++#include <linux/math64.h>
++#include <linux/mfd/mt6357/registers.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/thermal.h>
++
++#define MT6357_TS_NUM_SENSORS		3
++
++#define MT6357_EFUSE_DEGC_CALI_MASK	0x3f
++#define MT6357_EFUSE_ADC_CALI_EN_BIT	BIT(8)
++#define MT6357_EFUSE_O_VTS_MASK		0x1fff
++#define MT6357_EFUSE_O_SLOPE_MASK	0x3f
++#define MT6357_EFUSE_O_SLOPE_SIGN_BIT	BIT(8)
++#define MT6357_EFUSE_ID_BIT		BIT(4)
++
++struct mt6357_ts_sensor {
++	struct iio_channel *chan;
++	s32 slope1;
++	s32 slope2;
++	s32 intercept;
++};
++
++struct mt6357_thermal {
++	struct mt6357_ts_sensor sensors[MT6357_TS_NUM_SENSORS];
++};
++
++static const char *const mt6357_ts_names[MT6357_TS_NUM_SENSORS] = {
++	"chip_temp",
++	"vcore_temp",
++	"vproc_temp",
++};
++
++static const int mt6357_ts_factors[MT6357_TS_NUM_SENSORS] = {
++	1681, /* chip_temp (PMIC die) */
++	1863, /* vcore_temp (tsbuck1) */
++	1863, /* vproc_temp (tsbuck2) */
++};
++
++static void mt6357_ts_calc_cali(struct mt6357_ts_sensor *s, int factor,
++				s32 o_vts, s32 degc_cali,
++				s32 o_slope, s32 o_slope_sign)
++{
++	s64 vbe_t;
++	s32 denom;
++
++	s->slope1 = 100 * 1000 * 10;
++	if (o_slope_sign == 0)
++		s->slope2 = -(factor + o_slope);
++	else
++		s->slope2 = -(factor - o_slope);
++
++	vbe_t = -((s64)(o_vts * 1800) / 4096) * 1000;
++
++	if (o_slope_sign == 0)
++		denom = -(factor + o_slope * 10);
++	else
++		denom = -(factor - o_slope * 10);
++
++	s->intercept = (s32)div_s64(vbe_t * 1000, denom) + degc_cali * 500;
++}
++
++static int mt6357_ts_get_temp(struct thermal_zone_device *tz, int *temp)
++{
++	struct mt6357_ts_sensor *s = thermal_zone_device_priv(tz);
++	int raw, mv, ret;
++
++	ret = iio_read_channel_raw(s->chan, &raw);
++	if (ret < 0)
++		return ret;
++
++	mv = (raw * 1800) / 4096;
++	*temp = s->intercept + (s32)div_s64((s64)s->slope1 * mv, s->slope2);
++
++	return 0;
++}
++
++static const struct thermal_zone_device_ops mt6357_thermal_ops = {
++	.get_temp = mt6357_ts_get_temp,
++};
++
++static int mt6357_thermal_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct regmap *regmap;
++	struct mt6357_thermal *mt;
++	unsigned int elr6, elr7, elr8, elr9, elr10, elr11;
++	s32 degc_cali, o_slope, o_slope_sign, id, adc_cali_en;
++	s32 o_vts[MT6357_TS_NUM_SENSORS];
++	int i, ret;
++
++	/* Regmap is from SoC PMIC Wrapper, parent of the mt6397 MFD */
++	regmap = dev_get_regmap(dev->parent->parent, NULL);
++	if (!regmap)
++		return dev_err_probe(dev, -ENODEV, "failed to get regmap\n");
++
++	mt = devm_kzalloc(dev, sizeof(*mt), GFP_KERNEL);
++	if (!mt)
++		return -ENOMEM;
++
++	for (i = 0; i < MT6357_TS_NUM_SENSORS; i++) {
++		mt->sensors[i].chan = devm_iio_channel_get(dev, mt6357_ts_names[i]);
++		if (IS_ERR(mt->sensors[i].chan))
++			return dev_err_probe(dev, PTR_ERR(mt->sensors[i].chan),
++					     "failed to get %s iio channel\n",
++					     mt6357_ts_names[i]);
++	}
++
++	ret = regmap_read(regmap, MT6357_AUXADC_DIG_3_ELR6, &elr6);
++	ret |= regmap_read(regmap, MT6357_AUXADC_DIG_3_ELR7, &elr7);
++	ret |= regmap_read(regmap, MT6357_AUXADC_DIG_3_ELR8, &elr8);
++	ret |= regmap_read(regmap, MT6357_AUXADC_DIG_3_ELR9, &elr9);
++	ret |= regmap_read(regmap, MT6357_AUXADC_DIG_3_ELR10, &elr10);
++	ret |= regmap_read(regmap, MT6357_AUXADC_DIG_3_ELR11, &elr11);
++	if (ret)
++		return dev_err_probe(dev, -EIO, "failed to read efuse registers\n");
++
++	degc_cali = elr6 & MT6357_EFUSE_DEGC_CALI_MASK;
++	adc_cali_en = !!(elr6 & MT6357_EFUSE_ADC_CALI_EN_BIT);
++	o_vts[0] = elr7 & MT6357_EFUSE_O_VTS_MASK;
++	o_slope = elr8 & MT6357_EFUSE_O_SLOPE_MASK;
++	o_slope_sign = !!(elr8 & MT6357_EFUSE_O_SLOPE_SIGN_BIT);
++	id = !!(elr9 & MT6357_EFUSE_ID_BIT);
++	o_vts[1] = elr10 & MT6357_EFUSE_O_VTS_MASK;
++	o_vts[2] = elr11 & MT6357_EFUSE_O_VTS_MASK;
++
++	if (!id)
++		o_slope = 0;
++
++	if (!adc_cali_en) {
++		o_vts[0] = 1600;
++		o_vts[1] = 1600;
++		o_vts[2] = 1600;
++		degc_cali = 50;
++		o_slope = 0;
++		o_slope_sign = 0;
++	}
++
++	if (degc_cali < 38 || degc_cali > 60)
++		degc_cali = 53;
++
++	dev_info(dev,
++		 "cali_en=%d id=%d degc=%d o_slope=%d sign=%d o_vts=%d,%d,%d\n",
++		 adc_cali_en, id, degc_cali, o_slope, o_slope_sign,
++		 o_vts[0], o_vts[1], o_vts[2]);
++
++	for (i = 0; i < MT6357_TS_NUM_SENSORS; i++) {
++		struct thermal_zone_device *tzd;
++
++		mt6357_ts_calc_cali(&mt->sensors[i], mt6357_ts_factors[i],
++				    o_vts[i], degc_cali, o_slope, o_slope_sign);
++
++		tzd = devm_thermal_of_zone_register(dev, i, &mt->sensors[i],
++						    &mt6357_thermal_ops);
++		if (IS_ERR(tzd)) {
++			ret = PTR_ERR(tzd);
++			if (ret == -ENODEV)
++				continue;
++			return dev_err_probe(dev, ret,
++					     "failed to register zone %d\n", i);
++		}
++	}
++
++	return 0;
++}
++
++static const struct of_device_id mt6357_thermal_of_match[] = {
++	{ .compatible = "mediatek,mt6357-thermal" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6357_thermal_of_match);
++
++static struct platform_driver mt6357_thermal_driver = {
++	.probe = mt6357_thermal_probe,
++	.driver = {
++		.name = "mt6357-thermal",
++		.of_match_table = mt6357_thermal_of_match,
++	},
++};
++module_platform_driver(mt6357_thermal_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6357 PMIC thermal sensor driver");
++MODULE_LICENSE("GPL");

@@ -10,6 +10,7 @@
 /dts-v1/;
 
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/iio/adc/mediatek,mt6357-auxadc.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/thermal/thermal.h>
@@ -293,6 +294,74 @@
 
 				bl_crit: trip-crit {
 					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+		};
+
+		pmic-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&pmic_thermal 0>;
+
+			trips {
+				pmic_alert: trip-alert {
+					temperature = <100000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				pmic_crit: trip-crit {
+					temperature = <125000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&pmic_alert>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		pmic-vcore-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&pmic_thermal 1>;
+
+			trips {
+				vcore_alert: trip-alert {
+					temperature = <100000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				vcore_crit: trip-crit {
+					temperature = <125000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+		};
+
+		pmic-vproc-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&pmic_thermal 2>;
+
+			trips {
+				vproc_alert: trip-alert {
+					temperature = <100000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				vproc_crit: trip-crit {
+					temperature = <125000>;
 					hysteresis = <2000>;
 					type = "critical";
 				};
@@ -872,4 +941,15 @@
 
 &thermal {
 	status = "okay";
+};
+
+&mt6357_pmic {
+	pmic_thermal: thermal {
+		compatible = "mediatek,mt6357-thermal";
+		io-channels = <&pmic_adc MT6357_AUXADC_CHIP_TEMP>,
+			      <&pmic_adc MT6357_AUXADC_VCORE_TEMP>,
+			      <&pmic_adc MT6357_AUXADC_VPROC_TEMP>;
+		io-channel-names = "chip_temp", "vcore_temp", "vproc_temp";
+		#thermal-sensor-cells = <1>;
+	};
 };
