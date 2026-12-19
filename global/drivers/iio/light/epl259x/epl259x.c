@@ -379,6 +379,42 @@ static int epl259x_probe(struct i2c_client *client)
 	return 0;
 }
 
+static void epl259x_remove(struct i2c_client *client)
+{
+	struct iio_dev *indio_dev = i2c_get_clientdata(client);
+	struct epl259x_data *data = iio_priv(indio_dev);
+
+	mutex_lock(&data->lock);
+	epl259x_write(data, EPL259X_REG_RESET, EPL259X_POWER_OFF);
+	mutex_unlock(&data->lock);
+}
+
+static int epl259x_suspend(struct device *dev)
+{
+	struct iio_dev *indio_dev = dev_get_drvdata(dev);
+	struct epl259x_data *data = iio_priv(indio_dev);
+	int ret;
+
+	mutex_lock(&data->lock);
+	ret = epl259x_write(data, EPL259X_REG_RESET, EPL259X_POWER_OFF);
+	mutex_unlock(&data->lock);
+	return ret;
+}
+
+static int epl259x_resume(struct device *dev)
+{
+	struct iio_dev *indio_dev = dev_get_drvdata(dev);
+	struct epl259x_data *data = iio_priv(indio_dev);
+	int ret;
+
+	mutex_lock(&data->lock);
+	ret = epl259x_init(data);
+	mutex_unlock(&data->lock);
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(epl259x_pm_ops, epl259x_suspend, epl259x_resume);
+
 static const struct i2c_device_id epl259x_id[] = {
 	{ "epl259x", 0 },
 	{ }
@@ -395,8 +431,10 @@ static struct i2c_driver epl259x_driver = {
 	.driver = {
 		.name = EPL259X_DRV_NAME,
 		.of_match_table = epl259x_of_match,
+		.pm = pm_sleep_ptr(&epl259x_pm_ops),
 	},
 	.probe = epl259x_probe,
+	.remove = epl259x_remove,
 	.id_table = epl259x_id,
 };
 module_i2c_driver(epl259x_driver);

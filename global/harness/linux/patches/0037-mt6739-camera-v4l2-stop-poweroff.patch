@@ -1,0 +1,35 @@
+From: Pierre-Hugues Husson <phh@phh.me>
+Subject: [PATCH] mt6739-camera: power off sensor and vcam* rails on V4L2 STREAMOFF
+
+cam_v4l2_stop_hw() stopped the sensor stream and CAMSV_MODULE_EN but left
+c->powered=true, keeping vcama/vcamd/vcamio enabled after closing V4L2
+capture. Call cam_power_off(c) in cam_v4l2_stop_hw() for both GC2385 and
+GC5025.
+
+---
+ drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c | 1 +
+ drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c        | 1 +
+ 2 files changed, 2 insertions(+)
+
+diff --git a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c
+--- a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c
++++ b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c
+@@ -858,6 +858,7 @@ static void cam_v4l2_stop_hw(void *priv)
+ 	writel(CAMSV_TG_VF_CON_STOP, b + CAMSV_TG_VF_CON);
+ 	writel(CAMSV_TG_SEN_MODE_VAL & ~0x1, b + CAMSV_TG_SEN_MODE);
+ 	writel(0, b + CAMSV_MODULE_EN);
++	cam_power_off(c);
+ 	mutex_unlock(&c->lock);
+ }
+ 
+diff --git a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c
+--- a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c
++++ b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c
+@@ -835,6 +835,7 @@ static void cam_v4l2_stop_hw(void *priv)
+ 	writel(CAMSV_TG_VF_CON_STOP, b + CAMSV_TG_VF_CON);
+ 	writel(CAMSV_TG_SEN_MODE_VAL & ~0x1, b + CAMSV_TG_SEN_MODE);
+ 	writel(0, b + CAMSV_MODULE_EN);
++	cam_power_off(c);
+ 	mutex_unlock(&c->lock);
+ }
+ 
