@@ -1,0 +1,354 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# gkiw-install: install gki_world kernel overlays, firmware, and optional
+# Debian rootfs from a /2ndstage + /gki_world FAT32 boot partition.
+#
+# Designed to run both inside the minimal setupper initramfs AND later from
+# an installed distribution (e.g. to re-apply updated modules or extract
+# newly added firmware from read-only internal Android partitions).
+#
+# Boot partition layout:
+#   /2ndstage/dtbs/<board>.dtb
+#   /2ndstage/Image.gz
+#   /2ndstage/initramfs
+#   /2ndstage/cmdline
+#   /gki_world/common/lib/firmware/...
+#   /gki_world/<board>/lib/modules/<kver>/extra/*.ko
+#   /gki_world/<board>/lib/firmware/...
+#   /gki_world/<board>/firmware.yaml
+#   /gki_world/<board>/etc/...
+
+set -eu
+
+log() { echo "gkiw-install: $*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+
+find_boot_mount() {
+	for d in /boot /mnt/boot /mnt/gkiw-boot; do
+		if [ -d "$d/gki_world" ] || [ -d "$d/2ndstage" ]; then
+			echo "$d"
+			return 0
+		fi
+	done
+	return 1
+}
+
+detect_board() {
+	boot_dir=$1
+	if [ -d "$boot_dir/gki_world" ]; then
+		found=""
+		count=0
+		for d in "$boot_dir/gki_world"/*; do
+			[ -d "$d" ] || continue
+			name=$(basename "$d")
+			[ "$name" = "common" ] && continue
+			found=$name
+			count=$((count + 1))
+		done
+		if [ "$count" -eq 1 ]; then
+			echo "$found"
+			return 0
+		fi
+	fi
+	if [ -r /proc/device-tree/compatible ]; then
+		compat=$(tr '\0' ' ' < /proc/device-tree/compatible)
+		for tok in $compat; do
+			cand=$(echo "$tok" | tr ',' '-')
+			if [ -d "$boot_dir/gki_world/$cand" ]; then
+				echo "$cand"
+				return 0
+			fi
+		done
+	fi
+	return 1
+}
+
+fetch_url() {
+	url=$1
+	out=$2
+	if command -v curl >/dev/null 2>&1; then
+		curl -fSL --retry 3 -o "$out" "$url"
+	elif command -v wget >/dev/null 2>&1; then
+		wget -O "$out" "$url"
+	elif [ -x /bin/busybox ]; then
+		/bin/busybox wget -O "$out" "$url"
+	else
+		die "neither curl nor wget is available"
+	fi
+}
+
+cmd_status() {
+	boot_dir=${1:-}
+	if [ -z "$boot_dir" ]; then
+		boot_dir=$(find_boot_mount || true)
+	fi
+	echo "boot_dir=${boot_dir:-<not mounted>}"
+	if [ -n "$boot_dir" ] && [ -d "$boot_dir/gki_world" ]; then
+		board=$(detect_board "$boot_dir" || echo "<ambiguous>")
+		echo "board=$board"
+		echo "overlays:"
+		for d in "$boot_dir/gki_world"/*; do
+			[ -d "$d" ] && echo "  $(basename "$d")"
+		done
+		if [ -n "$board" ] && [ -d "$boot_dir/gki_world/$board/lib/modules" ]; then
+			echo "module_kvers:"
+			for k in "$boot_dir/gki_world/$board/lib/modules"/*; do
+				[ -d "$k" ] && echo "  $(basename "$k")"
+			done
+		fi
+	fi
+}
+
+copy_overlay_tree() {
+	src=$1
+	dst=$2
+	[ -d "$src" ] || return 0
+	log "applying overlay $src -> $dst"
+	for sub in lib etc usr; do
+		[ -d "$src/$sub" ] || continue
+		mkdir -p "$dst/$sub"
+		cp -rf "$src/$sub/." "$dst/$sub/"
+	done
+}
+
+cmd_overlay() {
+	boot_dir=""
+	board=""
+	root="/"
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--boot) boot_dir=$2; shift 2 ;;
+		--board) board=$2; shift 2 ;;
+		--root) root=$2; shift 2 ;;
+		*) die "unknown overlay option: $1" ;;
+		esac
+	done
+
+	[ -n "$boot_dir" ] || boot_dir=$(find_boot_mount || true)
+	[ -n "$boot_dir" ] || die "cannot find mounted boot partition (use --boot <dir>)"
+	[ -n "$board" ] || board=$(detect_board "$boot_dir" || true)
+	[ -n "$board" ] || die "cannot detect board (use --board <name>)"
+
+	copy_overlay_tree "$boot_dir/gki_world/common" "$root"
+	copy_overlay_tree "$boot_dir/gki_world/$board" "$root"
+
+	if [ -d "$root/lib/modules" ] && command -v depmod >/dev/null 2>&1; then
+		for kdir in "$root/lib/modules"/*; do
+			[ -d "$kdir" ] || continue
+			kver=$(basename "$kdir")
+			log "running depmod -a -b $root $kver"
+			depmod -a -b "$root" "$kver" || true
+		done
+	fi
+	log "overlay install complete for $board -> $root"
+}
+
+find_partition_dev() {
+	label=$1
+	if [ -e "/dev/disk/by-partlabel/$label" ]; then
+		echo "/dev/disk/by-partlabel/$label"
+		return 0
+	fi
+	for ue in /sys/block/mmcblk0/mmcblk0p*/uevent; do
+		[ -r "$ue" ] || continue
+		if grep -qx "PARTNAME=$label" "$ue"; then
+			devname=$(sed -n 's/^DEVNAME=//p' "$ue")
+			echo "/dev/$devname"
+			return 0
+		fi
+	done
+	return 1
+}
+
+cmd_firmware() {
+	boot_dir=""
+	board=""
+	manifest=""
+	root="/"
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--boot) boot_dir=$2; shift 2 ;;
+		--board) board=$2; shift 2 ;;
+		--manifest) manifest=$2; shift 2 ;;
+		--root) root=$2; shift 2 ;;
+		*) die "unknown firmware option: $1" ;;
+		esac
+	done
+
+	if [ -z "$manifest" ]; then
+		[ -n "$boot_dir" ] || boot_dir=$(find_boot_mount || true)
+		[ -n "$boot_dir" ] || die "specify --manifest or mount boot partition"
+		[ -n "$board" ] || board=$(detect_board "$boot_dir" || true)
+		[ -n "$board" ] || die "cannot detect board (use --board <name>)"
+		manifest="$boot_dir/gki_world/$board/firmware.yaml"
+	fi
+	[ -f "$manifest" ] || die "manifest not found: $manifest"
+
+	# Also copy any pre-staged firmware from /gki_world/<board>/lib/firmware/.
+	if [ -n "$boot_dir" ] && [ -n "$board" ] && [ -d "$boot_dir/gki_world/$board/lib/firmware" ]; then
+		mkdir -p "$root/lib/firmware"
+		cp -rf "$boot_dir/gki_world/$board/lib/firmware/." "$root/lib/firmware/"
+	fi
+
+	# Parse simple firmware.yaml entries with extract_partition + extract_path +
+	# device_path (+ optional sha256).  Always mounts internal storage read-only.
+	tmp_mnt=$(mktemp -d)
+	trap 'umount "$tmp_mnt" 2>/dev/null || true; rmdir "$tmp_mnt" 2>/dev/null || true' EXIT
+
+	cur_dev_path=""
+	cur_part=""
+	cur_src=""
+	cur_sha=""
+	extracted=0
+
+	flush_entry() {
+		[ -n "$cur_dev_path" ] && [ -n "$cur_part" ] && [ -n "$cur_src" ] || return 0
+		dev=$(find_partition_dev "$cur_part" || true)
+		if [ -z "$dev" ]; then
+			log "WARN: partition '$cur_part' not found for $cur_dev_path"
+			return 0
+		fi
+		if mount -o ro "$dev" "$tmp_mnt" 2>/dev/null; then
+			if [ -f "$tmp_mnt/$cur_src" ]; then
+				dst="$root/lib/firmware/$cur_dev_path"
+				mkdir -p "$(dirname "$dst")"
+				cp "$tmp_mnt/$cur_src" "$dst"
+				if [ -n "$cur_sha" ] && command -v sha256sum >/dev/null 2>&1; then
+					got=$(sha256sum "$dst" | awk '{print $1}')
+					if [ "$got" != "$cur_sha" ]; then
+						log "WARN: sha256 mismatch for $cur_dev_path (got $got expected $cur_sha)"
+					fi
+				fi
+				log "extracted $cur_part:$cur_src -> $dst"
+				extracted=$((extracted + 1))
+			else
+				log "WARN: $cur_src not found on $cur_part ($dev)"
+			fi
+			umount "$tmp_mnt"
+		else
+			log "WARN: failed to mount $dev read-only"
+		fi
+		cur_dev_path=""
+		cur_part=""
+		cur_src=""
+		cur_sha=""
+	}
+
+	while IFS= read -r line; do
+		case "$line" in
+		*"- "*device_path:*)
+			flush_entry
+			cur_dev_path=$(echo "$line" | sed 's/.*device_path:[[:space:]]*//; s/["'\'']//g')
+			;;
+		*"device_path:"*)
+			cur_dev_path=$(echo "$line" | sed 's/.*device_path:[[:space:]]*//; s/["'\'']//g')
+			;;
+		*"extract_partition:"*)
+			cur_part=$(echo "$line" | sed 's/.*extract_partition:[[:space:]]*//; s/["'\'']//g')
+			;;
+		*"extract_path:"*)
+			cur_src=$(echo "$line" | sed 's/.*extract_path:[[:space:]]*//; s/["'\'']//g')
+			;;
+		*"sha256:"*)
+			cur_sha=$(echo "$line" | sed 's/.*sha256:[[:space:]]*//; s/["'\'']//g')
+			;;
+		esac
+	done < "$manifest"
+	flush_entry
+	log "firmware extraction finished ($extracted blob(s) extracted)"
+}
+
+cmd_debootstrap() {
+	target_dev=""
+	mount_dir="/mnt/target"
+	suite="trixie"
+	mirror="https://deb.debian.org/debian"
+	boot_dir=""
+	board=""
+	format=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--target) target_dev=$2; shift 2 ;;
+		--mount) mount_dir=$2; shift 2 ;;
+		--suite) suite=$2; shift 2 ;;
+		--mirror) mirror=$2; shift 2 ;;
+		--boot) boot_dir=$2; shift 2 ;;
+		--board) board=$2; shift 2 ;;
+		--format) format=1; shift ;;
+		*) die "unknown debootstrap option: $1" ;;
+		esac
+	done
+
+	[ -n "$target_dev" ] || die "debootstrap requires --target <block-dev> (e.g. /dev/mmcblk1p2)"
+	[ -b "$target_dev" ] || die "not a block device: $target_dev"
+	[ -n "$boot_dir" ] || boot_dir=$(find_boot_mount || true)
+	[ -n "$boot_dir" ] || die "cannot find mounted boot partition (use --boot <dir>)"
+	[ -n "$board" ] || board=$(detect_board "$boot_dir" || true)
+	[ -n "$board" ] || die "cannot detect board (use --board <name>)"
+
+	if [ "$format" -eq 1 ]; then
+		command -v mkfs.ext4 >/dev/null 2>&1 || die "mkfs.ext4 not available"
+		log "formatting $target_dev as ext4 (LABEL=gkiw-root)"
+		mkfs.ext4 -F -L gkiw-root "$target_dev"
+	fi
+
+	mkdir -p "$mount_dir"
+	mount "$target_dev" "$mount_dir"
+
+	if ! command -v debootstrap >/dev/null 2>&1; then
+		log "fetching debootstrap tarball from $mirror"
+		tmp_d=$(mktemp -d)
+		fetch_url "https://salsa.debian.org/installer-team/debootstrap/-/archive/master/debootstrap-master.tar.gz" "$tmp_d/db.tar.gz"
+		tar -xzf "$tmp_d/db.tar.gz" -C "$tmp_d"
+		export DEBOOTSTRAP_DIR="$tmp_d/debootstrap-master"
+		sh "$DEBOOTSTRAP_DIR/debootstrap" --arch=arm64 "$suite" "$mount_dir" "$mirror"
+		rm -rf "$tmp_d"
+	else
+		debootstrap --arch=arm64 "$suite" "$mount_dir" "$mirror"
+	fi
+
+	# Basic fstab mounting the rootfs and FAT32 boot partition.
+	cat > "$mount_dir/etc/fstab" <<EOF
+LABEL=gkiw-root  /      ext4  errors=remount-ro  0  1
+LABEL=GKIWBOOT   /boot  vfat  defaults,nofail    0  2
+EOF
+
+	cmd_overlay --boot "$boot_dir" --board "$board" --root "$mount_dir"
+	if [ -f "$boot_dir/gki_world/$board/firmware.yaml" ]; then
+		cmd_firmware --boot "$boot_dir" --board "$board" --root "$mount_dir"
+	fi
+	log "debootstrap complete on $target_dev ($mount_dir)."
+	log "Update $boot_dir/2ndstage/cmdline with root=LABEL=gkiw-root rw rootwait to boot it."
+}
+
+usage() {
+	cat <<'EOF'
+Usage: gkiw-install <command> [options]
+
+Commands:
+  status [boot_dir]
+      Show detected boot partition, board name, overlays, and module kvers.
+
+  overlay [--boot <dir>] [--board <name>] [--root <target>]
+      Copy /gki_world/common and /gki_world/<board> onto <target> (default /)
+      and run depmod -a for installed kernel versions.
+
+  firmware [--boot <dir>] [--board <name>] [--manifest <yaml>] [--root <target>]
+      Extract blobs listed in firmware.yaml from read-only internal Android
+      partitions into <target>/lib/firmware/ (plus any pre-staged blobs).
+
+  debootstrap --target <dev> [--format] [--mount <dir>] [--suite <name>]
+              [--mirror <url>] [--boot <dir>] [--board <name>]
+      Example Debian arm64 bootstrap onto <dev>, then apply overlay + firmware.
+EOF
+}
+
+case "${1:-}" in
+status) shift; cmd_status "$@" ;;
+overlay) shift; cmd_overlay "$@" ;;
+firmware) shift; cmd_firmware "$@" ;;
+debootstrap) shift; cmd_debootstrap "$@" ;;
+""|-h|--help|help) usage ;;
+*) die "unknown command: $1" ;;
+esac
