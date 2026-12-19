@@ -31,10 +31,10 @@ index 48d30bf61..394881e21 100644
  obj-$(CONFIG_TINYDRM_ILI9163)		+= ili9163.o
 diff --git a/drivers/gpu/drm/tiny/qcom-mdp2.c b/drivers/gpu/drm/tiny/qcom-mdp2.c
 new file mode 100644
-index 000000000..e53d48199
+index 000000000..ca9670dec
 --- /dev/null
 +++ b/drivers/gpu/drm/tiny/qcom-mdp2.c
-@@ -0,0 +1,1116 @@
+@@ -0,0 +1,1220 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A MDP 3.0.7 (0x00000307) DRM/KMS driver.
@@ -187,19 +187,26 @@ index 000000000..e53d48199
 +#define CLK_CTL_MDP_NS_REG		0x08c
 +#define CLKREGIM_PROC_CONFIG_MDH_CLK	29
 +
-+/* PMDH MDDI Host registers (0xaa600000) */
++/* PMDH MDDI Host registers (0xaa600000, verified from WinCE disptools.dll) */
 +#define MDDI_CMD			0x000
 +#define MDDI_VERSION			0x004
 +#define MDDI_PRI_PTR			0x008
-+#define MDDI_BPS			0x00c
-+#define MDDI_STAT			0x018
++#define MDDI_BPS			0x010
++#define MDDI_SPM			0x014
 +#define MDDI_INT			0x018
++#define MDDI_INT_REV_DATA_AVAIL		BIT(2)
 +#define MDDI_INT_PRI_LINK_LIST_DONE	BIT(15)
-+#define MDDI_INTEN			0x028
++#define MDDI_INTEN			0x01c
++#define MDDI_REV_PTR			0x020
++#define MDDI_REV_SIZE			0x024
++#define MDDI_STAT			0x028
 +#define MDDI_LINK_STAT			0x028
++#define MDDI_REV_PKT_CNT		0x044
 +#define MDDI_REV_CRC_ERR		0x048
 +#define MDDI_HIBERNATION		0x064
 +#define MDDI_PAD_CTL			0x074
++
++#define MDDI_REV_BUF_SIZE		96
 +
 +struct qcom_mdp2 {
 +	struct drm_device drm;
@@ -231,9 +238,11 @@ index 000000000..e53d48199
 +	size_t comp_size;
 +	unsigned int comp_idx;
 +
-+	/* Coherent 64-byte MDDI Register Access Packet buffer (type 0x92) */
++	/* Coherent MDDI Register Access Packet + reverse-link buffers */
 +	u8 *mddi_pkt_cpu;
 +	dma_addr_t mddi_pkt_dma;
++	u8 *mddi_rev_cpu;
++	dma_addr_t mddi_rev_dma;
 +};
 +
 +static struct qcom_mdp2 *g_mdp2;
@@ -343,6 +352,83 @@ index 000000000..e53d48199
 +	return ret;
 +}
 +EXPORT_SYMBOL_GPL(msm7k_mddi_write_reg);
++
++/*
++ * Read a single 32-bit MDDI client register via Register Access Packet (type 0x92)
++ * with reverse encapsulation (link_controller_flags = 0x11, read_write_info = 0x8001).
++ * Verified verbatim from WinCE disptools.dll (0x100221a8, 0x10023480, 0x10023e7c).
++ */
++int msm7k_mddi_read_reg(u32 reg, u32 *val)
++{
++	struct qcom_mdp2 *mdp = g_mdp2;
++	u8 *p;
++	u16 pkt_type;
++	u32 pkt_reg;
++	int i, ret = 0;
++
++	if (!mdp || !mdp->pmdh || !mdp->mddi_pkt_cpu || !mdp->mddi_rev_cpu || !val)
++		return -ENODEV;
++
++	mutex_lock(&mdp->hw_lock);
++	qcom_mdp2_wait_dma_idle_locked(mdp);
++
++	memset(mdp->mddi_rev_cpu, 0, MDDI_REV_BUF_SIZE);
++	p = mdp->mddi_pkt_cpu;
++	memset(p, 0, 64);
++
++	/* MDDI host linked-list header (16 bytes) */
++	p[0] = 0x11;			/* end_of_list | rev_encap_req */
++	p[2] = 14;			/* packet_header_count = 14 */
++	p[4] = 0;			/* packet_data_count = 0 */
++
++	/* MDDI Register Access Read Request Packet (14 bytes at +16) */
++	p[16] = 14;			/* packet_length = 14 */
++	p[18] = 0x92;			/* packet_type = 146 (Reg Access) */
++	p[22] = 0x01;			/* read_write_info = 0x8001 (read 1 reg) */
++	p[23] = 0x80;
++	p[24] = reg & 0xff;		/* register_address */
++	p[25] = (reg >> 8) & 0xff;
++	p[26] = (reg >> 16) & 0xff;
++	p[27] = (reg >> 24) & 0xff;
++
++	dma_wmb();
++
++	writel((u32)mdp->mddi_rev_dma, mdp->pmdh + MDDI_REV_PTR);
++	writel(MDDI_REV_BUF_SIZE, mdp->pmdh + MDDI_REV_SIZE);
++	writel(MDDI_INT_PRI_LINK_LIST_DONE | MDDI_INT_REV_DATA_AVAIL,
++	       mdp->pmdh + MDDI_INT);
++	writel((u32)mdp->mddi_pkt_dma, mdp->pmdh + MDDI_PRI_PTR);
++
++	for (i = 0; i < 400; i++) {
++		if (readl(mdp->pmdh + MDDI_INT) & MDDI_INT_REV_DATA_AVAIL)
++			break;
++		udelay(100);
++	}
++
++	dma_rmb();
++
++	if (i == 400) {
++		ret = -ETIMEDOUT;
++	} else {
++		const u8 *r = mdp->mddi_rev_cpu;
++
++		pkt_type = (u16)r[2] | ((u16)r[3] << 8);
++		pkt_reg = (u32)r[8] | ((u32)r[9] << 8) |
++			  ((u32)r[10] << 16) | ((u32)r[11] << 24);
++		if (pkt_type == 0x0092 && pkt_reg == reg) {
++			*val = (u32)r[14] | ((u32)r[15] << 8) |
++			       ((u32)r[16] << 16) | ((u32)r[17] << 24);
++		} else {
++			ret = -EIO;
++		}
++	}
++
++	writel(MDDI_INT_REV_DATA_AVAIL, mdp->pmdh + MDDI_INT);
++
++	mutex_unlock(&mdp->hw_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(msm7k_mddi_read_reg);
 +
 +static u32 qcom_mdp2_dma_cfg_for_fmt(struct qcom_mdp2 *mdp, u32 fourcc)
 +{
@@ -1027,7 +1113,25 @@ index 000000000..e53d48199
 +						&mdp->mddi_pkt_dma, GFP_KERNEL);
 +	if (!mdp->mddi_pkt_cpu)
 +		return -ENOMEM;
++
++	mdp->mddi_rev_cpu = dmam_alloc_coherent(&pdev->dev, 256,
++						&mdp->mddi_rev_dma, GFP_KERNEL);
++	if (!mdp->mddi_rev_cpu)
++		return -ENOMEM;
++	writel((u32)mdp->mddi_rev_dma, mdp->pmdh + MDDI_REV_PTR);
++	writel(MDDI_REV_BUF_SIZE, mdp->pmdh + MDDI_REV_SIZE);
 +	g_mdp2 = mdp;
++
++	/*
++	 * Disable MDDI panel hardware auto-backlight (0x6a17=1, 0x5e03=0) and
++	 * set a bright manual default (0x5100=0xc6, WinCE level 8) so Linux
++	 * backlight sysfs controls brightness cleanly even if WinCE booted with
++	 * auto-backlight enabled.
++	 */
++	msm7k_mddi_write_reg(0x5e03, 0);
++	msm7k_mddi_write_reg(0x6a17, 1);
++	msm7k_mddi_write_reg(0x5304, 0x00);
++	msm7k_mddi_write_reg(0x5100, 0xc6);
 +
 +	/* Enable 192 MHz PMDH fast mode (0x0a19 from WinCE disptools.dll
 +	 * 0x10027618) so full 480x800 MDDI scanout hits ~58 Hz instead of 30 Hz.
@@ -1153,10 +1257,10 @@ index 000000000..e53d48199
 +MODULE_LICENSE("GPL");
 diff --git a/include/linux/soc/qcom/msm7k-mddi.h b/include/linux/soc/qcom/msm7k-mddi.h
 new file mode 100644
-index 000000000..923834e14
+index 000000000..0f260b7f8
 --- /dev/null
 +++ b/include/linux/soc/qcom/msm7k-mddi.h
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,21 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef __LINUX_SOC_QCOM_MSM7K_MDDI_H
 +#define __LINUX_SOC_QCOM_MSM7K_MDDI_H
@@ -1165,8 +1269,13 @@ index 000000000..923834e14
 +
 +#if IS_ENABLED(CONFIG_DRM_QCOM_MDP2)
 +int msm7k_mddi_write_reg(u32 reg, u32 val);
++int msm7k_mddi_read_reg(u32 reg, u32 *val);
 +#else
 +static inline int msm7k_mddi_write_reg(u32 reg, u32 val)
++{
++	return -ENODEV;
++}
++static inline int msm7k_mddi_read_reg(u32 reg, u32 *val)
 +{
 +	return -ENODEV;
 +}

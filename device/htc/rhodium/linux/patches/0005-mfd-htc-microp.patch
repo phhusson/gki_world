@@ -53,10 +53,10 @@ index 865e9f12f..f55f310b4 100644
 +obj-$(CONFIG_MFD_HTC_MICROP)	+= htc-microp.o
 diff --git a/drivers/mfd/htc-microp.c b/drivers/mfd/htc-microp.c
 new file mode 100644
-index 000000000..f9360a3d8
+index 000000000..5867ef3d1
 --- /dev/null
 +++ b/drivers/mfd/htc-microp.c
-@@ -0,0 +1,1049 @@
+@@ -0,0 +1,1092 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * HTC MicroP I2C microcontroller driver (KLT @ 0x66 and KSC @ 0x67).
@@ -339,12 +339,21 @@ index 000000000..f9360a3d8
 +	},
 +};
 +
++/*
++ * WinCE backlight_seid.dll (0x100060ec) 10-step WRDISBV (MDDI 0x5100) LUT
++ * for Rhodium's Novatek/Seid MDDI panel (levels 1..10).
++ */
++static const u8 klt_mddi_bl_lut[KLT_BL_MAX_LEVEL] = {
++	0x06, 0x0d, 0x23, 0x3c, 0x5f, 0x8c, 0xa9, 0xc6, 0xe3, 0xff
++};
++
 +static int microp_klt_read_raw(struct iio_dev *indio_dev,
 +			       struct iio_chan_spec const *chan,
 +			       int *val, int *val2, long mask)
 +{
 +	struct htc_microp *mp = iio_priv(indio_dev);
 +	u8 buf[2] = {};
++	u32 msb = 0, lsb = 0;
 +	int mddi_ret, ret;
 +
 +	if (mask != IIO_CHAN_INFO_RAW || chan->type != IIO_LIGHT)
@@ -353,11 +362,13 @@ index 000000000..f9360a3d8
 +	mutex_lock(&mp->lock);
 +
 +	/*
-+	 * Per WinCE backlight_seid.dll (0x10003d78..0x10003e60):
++	 * Per WinCE backlight_seid.dll (0x10003d78..0x10003e60 & 0x100044f8):
 +	 *   1. Power the panel-mounted ALS via MDDI client register 0x5e03 = 1
 +	 *   2. Enable MicroP-KLT ALS sampling (reg 0x22 = 0x81)
-+	 *   3. Wait for ADC integration, then read 16-bit big-endian reg 0x31
-+	 *   4. Restore reg 0x22 and power down MDDI 0x5e03 = 0
++	 *   3. Read the panel's 10-bit MDDI ALS (0x5a00 MSB / 0x5b00 LSB)
++	 *      and MicroP-KLT 16-bit big-endian ADC (reg 0x31)
++	 *   4. Restore manual backlight mode (reg 0x22 = 0x80, MDDI 0x5e03 = 0,
++	 *      MDDI 0x6a17 = 1) so hardware auto-backlight stays disabled.
 +	 */
 +	mddi_ret = msm7k_mddi_write_reg(0x5e03, 1);
 +
@@ -366,25 +377,37 @@ index 000000000..f9360a3d8
 +		goto out_disable_mddi;
 +
 +	msleep(250);
-+	ret = microp_read_reg(mp->client, KLT_REG_ALS_VALUE, buf, sizeof(buf));
-+	if (!ret && !buf[0] && !buf[1]) {
-+		/* Allow extra integration time matching WinCE Sleep(1000) */
-+		msleep(750);
++
++	/* Prefer panel's 10-bit MDDI ALS (0x5a00/0x5b00) when available */
++	if (!mddi_ret &&
++	    msm7k_mddi_read_reg(0x5b00, &lsb) == 0 &&
++	    msm7k_mddi_read_reg(0x5a00, &msb) == 0) {
++		*val = (int)(((msb & 0x03) << 8) | (lsb & 0xff));
++		ret = 0;
++	} else {
 +		ret = microp_read_reg(mp->client, KLT_REG_ALS_VALUE, buf,
 +				      sizeof(buf));
++		if (!ret && !buf[0] && !buf[1]) {
++			msleep(750);
++			ret = microp_read_reg(mp->client, KLT_REG_ALS_VALUE,
++					      buf, sizeof(buf));
++		}
++		if (!ret)
++			*val = ((int)buf[0] << 8) | buf[1];
 +	}
 +
 +	microp_write_reg(mp->client, KLT_REG_BL_ALS_CTRL,
 +			 mp->bl_brightness ? KLT_ALS_DISABLE : KLT_BL_OFF);
 +out_disable_mddi:
-+	if (!mddi_ret)
++	if (!mddi_ret) {
 +		msm7k_mddi_write_reg(0x5e03, 0);
++		msm7k_mddi_write_reg(0x6a17, 1);
++	}
 +	mutex_unlock(&mp->lock);
 +
 +	if (ret)
 +		return ret;
 +
-+	*val = ((int)buf[0] << 8) | buf[1];
 +	return IIO_VAL_INT;
 +}
 +
@@ -396,7 +419,7 @@ index 000000000..f9360a3d8
 +{
 +	struct htc_microp *mp = bl_get_data(bd);
 +	int level = backlight_get_brightness(bd);
-+	int ret;
++	int prev, ret;
 +
 +	if (level < 0)
 +		level = 0;
@@ -404,12 +427,31 @@ index 000000000..f9360a3d8
 +		level = KLT_BL_MAX_LEVEL;
 +
 +	mutex_lock(&mp->lock);
++	prev = mp->bl_brightness;
 +	if (level == 0) {
 +		ret = microp_write_reg(mp->client, KLT_REG_BL_ENABLE, 0x00);
 +		if (!ret)
 +			ret = microp_write_reg(mp->client, KLT_REG_BL_ALS_CTRL,
 +					       KLT_BL_OFF);
++		msm7k_mddi_write_reg(0x5e03, 0);
++		msm7k_mddi_write_reg(0x5100, 0x00);
 +	} else {
++		/*
++		 * Disable hardware auto-backlight in both the MDDI panel
++		 * controller (disptools.dll 0x10008d7c: 0x6a17=1, 0x5e03=0)
++		 * and MicroP-KLT (0x22=0x80), then program both MDDI WRDISBV
++		 * (backlight_seid.dll 0x10003c8c: 0x5100=LUT[level-1]) and
++		 * MicroP-KLT level (0x24=level-1, 0x23=1).
++		 */
++		msm7k_mddi_write_reg(0x5e03, 0);
++		if (level <= 2)
++			msm7k_mddi_write_reg(0x5303, 0x80);
++		else
++			msm7k_mddi_write_reg(level <= prev ? 0x5303 : 0x5304,
++					     0x00);
++		msm7k_mddi_write_reg(0x6a17, 1);
++		msm7k_mddi_write_reg(0x5100, klt_mddi_bl_lut[level - 1]);
++
 +		ret = microp_write_reg(mp->client, KLT_REG_BL_ALS_CTRL,
 +				       KLT_ALS_DISABLE);
 +		if (!ret)
@@ -745,17 +787,18 @@ index 000000000..f9360a3d8
 +	if (ret)
 +		return ret;
 +
-+	/* LCD Backlight */
++	/* LCD Backlight — switch MicroP-KLT to manual mode (level 8) at boot */
 +	bl_props.type = BACKLIGHT_PLATFORM;
 +	bl_props.max_brightness = KLT_BL_MAX_LEVEL;
-+	bl_props.brightness = KLT_BL_MAX_LEVEL;
-+	mp->bl_brightness = KLT_BL_MAX_LEVEL;
++	bl_props.brightness = 8;
++	mp->bl_brightness = 8;
 +	mp->bl = devm_backlight_device_register(&client->dev,
 +						"rhodium-backlight",
 +						&client->dev, mp,
 +						&microp_klt_bl_ops, &bl_props);
 +	if (IS_ERR(mp->bl))
 +		return PTR_ERR(mp->bl);
++	backlight_update_status(mp->bl);
 +
 +	/* Notification LEDs (MicroP-KLT reg 0x50) */
 +	mp->green_led.name = "green:status";
