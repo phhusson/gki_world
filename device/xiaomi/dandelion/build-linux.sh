@@ -189,6 +189,16 @@ if [ -f "$GPU_FW" ]; then
 else
 	echo "warning: $GPU_FW not found; GPU firmware not packaged" >&2
 fi
+# Wireless regulatory database (cfg80211 loads regulatory.db + .p7s from
+# /lib/firmware at boot).
+REGDB_DIR=${REGDB_DIR:-/lib/firmware}
+if [ -f "$REGDB_DIR/regulatory.db" ] && [ -f "$REGDB_DIR/regulatory.db.p7s" ]; then
+	mkdir -p "$TMP/root/lib/firmware"
+	cp "$REGDB_DIR/regulatory.db" "$REGDB_DIR/regulatory.db.p7s" \
+		"$TMP/root/lib/firmware/"
+else
+	echo "warning: $REGDB_DIR/regulatory.db(.p7s) not found; regdb not packaged" >&2
+fi
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$TMP/initramfs.cpio.gz"
 
