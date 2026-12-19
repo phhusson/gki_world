@@ -1,0 +1,129 @@
+diff --git a/drivers/media/platform/mediatek/jpeg/mtk_jpeg_core.c b/drivers/media/platform/mediatek/jpeg/mtk_jpeg_core.c
+index f4eebd757..cf1b072dc 100644
+--- a/drivers/media/platform/mediatek/jpeg/mtk_jpeg_core.c
++++ b/drivers/media/platform/mediatek/jpeg/mtk_jpeg_core.c
+@@ -1109,10 +1109,40 @@ static void mtk_jpeg_clk_on(struct mtk_jpeg_dev *jpeg)
+ 				      jpeg->variant->clks);
+ 	if (ret)
+ 		dev_err(jpeg->dev, "Failed to open jpeg clk: %d\n", ret);
++
++	if (jpeg->larb1) {
++		static const u32 larb1_vc[11] = {
++			3, 1, 2, 1, 1, 3, 2, 1, 1, 1, 5
++		};
++		unsigned int i;
++
++		for (i = 0; i < 11; i++) {
++			u32 v = readl(jpeg->larb1 + 0x380 + 4 * i);
++
++			v &= ~BIT(0);
++			writel(v, jpeg->larb1 + 0x380 + 4 * i);
++		}
++		writel(0x1, jpeg->larb1 + 0x40);
++		for (i = 0; i < 11; i++)
++			writel(larb1_vc[i], jpeg->larb1 + 0x200 + 4 * i);
++		if (jpeg->mmsys)
++			writel(BIT(0) | BIT(2) | BIT(3), jpeg->mmsys + 0x108);
++		if (jpeg->venc_gcon) {
++			/*
++			 * Route the shared VCODEC SRAM mux (0x17000020) to
++			 * JPGENC (0x4) and select encoder mode (0x10 = 0).
++			 */
++			writel(0x4, jpeg->venc_gcon + 0x20);
++			writel(0x0, jpeg->venc_gcon + 0x10);
++		}
++	}
+ }
+ 
+ static void mtk_jpeg_clk_off(struct mtk_jpeg_dev *jpeg)
+ {
++	if (jpeg->venc_gcon)
++		writel(0x0, jpeg->venc_gcon + 0x20);
++
+ 	clk_bulk_disable_unprepare(jpeg->variant->num_clks,
+ 				   jpeg->variant->clks);
+ }
+@@ -1288,6 +1318,12 @@ static int mtk_jpeg_single_core_init(struct platform_device *pdev,
+ 		return ret;
+ 	}
+ 
++	if (jpeg->variant->mt6739_larb1) {
++		jpeg->larb1 = devm_ioremap(&pdev->dev, 0x17010000, SZ_4K);
++		jpeg->mmsys = devm_ioremap(&pdev->dev, 0x14000000, SZ_4K);
++		jpeg->venc_gcon = devm_ioremap(&pdev->dev, 0x17000000, SZ_4K);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -1877,6 +1913,12 @@ static struct clk_bulk_data mtk_jpeg_clocks[] = {
+ 	{ .id = "jpgenc" },
+ };
+ 
++static struct clk_bulk_data mt6739_jpeg_enc_clocks[] = {
++	{ .id = "larb" },
++	{ .id = "venc" },
++	{ .id = "jpgenc" },
++};
++
+ static struct clk_bulk_data mt8173_jpeg_dec_clocks[] = {
+ 	{ .id = "jpgdec-smi" },
+ 	{ .id = "jpgdec" },
+@@ -1939,6 +1981,23 @@ static const struct mtk_jpeg_variant mtk8195_jpegdec_drvdata = {
+ 	.jpeg_worker = mtk_jpegdec_worker,
+ };
+ 
++static const struct mtk_jpeg_variant mt6739_jpeg_drvdata = {
++	.clks = mt6739_jpeg_enc_clocks,
++	.num_clks = ARRAY_SIZE(mt6739_jpeg_enc_clocks),
++	.formats = mtk_jpeg_enc_formats,
++	.num_formats = MTK_JPEG_ENC_NUM_FORMATS,
++	.qops = &mtk_jpeg_enc_qops,
++	.irq_handler = mtk_jpeg_enc_irq,
++	.hw_reset = mtk_jpeg_enc_reset,
++	.m2m_ops = &mtk_jpeg_enc_m2m_ops,
++	.dev_name = "mtk-jpeg-enc",
++	.ioctl_ops = &mtk_jpeg_enc_ioctl_ops,
++	.out_q_default_fourcc = V4L2_PIX_FMT_YUYV,
++	.cap_q_default_fourcc = V4L2_PIX_FMT_JPEG,
++	.multi_core = false,
++	.mt6739_larb1 = true,
++};
++
+ static const struct of_device_id mtk_jpeg_match[] = {
+ 	{
+ 		.compatible = "mediatek,mt8173-jpgdec",
+@@ -1952,6 +2011,10 @@ static const struct of_device_id mtk_jpeg_match[] = {
+ 		.compatible = "mediatek,mtk-jpgenc",
+ 		.data = &mtk_jpeg_drvdata,
+ 	},
++	{
++		.compatible = "mediatek,mt6739-jpgenc",
++		.data = &mt6739_jpeg_drvdata,
++	},
+ 	{
+ 		.compatible = "mediatek,mt8195-jpgenc",
+ 		.data = &mtk8195_jpegenc_drvdata,
+diff --git a/drivers/media/platform/mediatek/jpeg/mtk_jpeg_core.h b/drivers/media/platform/mediatek/jpeg/mtk_jpeg_core.h
+index 02ed0ed5b..4dec711cd 100644
+--- a/drivers/media/platform/mediatek/jpeg/mtk_jpeg_core.h
++++ b/drivers/media/platform/mediatek/jpeg/mtk_jpeg_core.h
+@@ -82,6 +82,7 @@ struct mtk_jpeg_variant {
+ 	bool multi_core;
+ 	void (*jpeg_worker)(struct work_struct *work);
+ 	bool support_34bit;
++	bool mt6739_larb1;
+ };
+ 
+ struct mtk_jpeg_src_buf {
+@@ -234,6 +235,10 @@ struct mtk_jpeg_dev {
+ 	void __iomem *reg_decbase[MTK_JPEGDEC_HW_MAX];
+ 	struct mtk_jpegdec_comp_dev *dec_hw_dev[MTK_JPEGDEC_HW_MAX];
+ 	atomic_t hw_index;
++
++	void __iomem *larb1;
++	void __iomem *mmsys;
++	void __iomem *venc_gcon;
+ };
+ 
+ /**

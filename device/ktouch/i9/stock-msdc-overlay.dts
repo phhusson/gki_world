@@ -1353,4 +1353,16 @@
 			gps-lna-gpios = <&pio 103 0>;
 		};
 	};
+
+	/* Hardware JPEG encoder (MT6739 JPGENC at 0x17030000, IRQ 0xd6) */
+	fragment@62 {
+		target-path = "/venc_jpg@17030000";
+		__overlay__ {
+			compatible = "mediatek,mt6739-jpgenc";
+			clocks = <&venc_global_con 0>, <&venc_global_con 1>,
+				 <&venc_global_con 2>;
+			clock-names = "larb", "venc", "jpgenc";
+			power-domains = <&scpsys 1>;
+		};
+	};
 };
