@@ -320,9 +320,21 @@ static bool epo_unpack_gps(const uint8_t rec[72], gps_ephem_t *eph) {
     if (svid < 1 || svid > MAX_GPS_SV)
         return false;
 
-    /* Unmask upper 16 bits of words 1..14 */
+    /*
+     * Unmask MediaTek EPO_GR_3_1.DAT obfuscation:
+     *  - Upper 16 bits of words 1..14 are XOR-masked with 0x070e0000.
+     *  - Words 2, 3, 4, 5, 6, 8 also carry (svid << 12) in bits [17:12],
+     *    plus fixed lower-byte masks (verified 96/96 records across 3 days).
+     */
     for (int i = 1; i <= 14; i++)
         w[i] ^= 0x070e0000U;
+    uint32_t sv_mask = (uint32_t)svid << 12;
+    w[2] ^= sv_mask ^ 0xce00U;
+    w[3] ^= sv_mask ^ 0x3000U;
+    w[4] ^= sv_mask ^ 0x2000U;
+    w[5] ^= sv_mask ^ 0xce00U;
+    w[6] ^= sv_mask;
+    w[8] ^= sv_mask ^ 0x3000U;
 
     /* Reconstruct ICD-GPS-200 24-bit subframe words (matching MNL AidEPO layout) */
     uint32_t sf1_w8  = ((w[8] >> 24) << 16) | (w[2] >> 16);
@@ -613,7 +625,10 @@ typedef struct {
 } pvt_sol_t;
 
 static bool solve_pvt_wls(const pvt_obs_t *obs, int nobs, pvt_sol_t *sol) {
-    if (nobs < 4) return false;
+    if (nobs < 4) {
+        sol->valid = false;
+        return false;
+    }
     double x[4] = { sol->ecef[0], sol->ecef[1], sol->ecef[2], sol->clk_bias_m };
 
     for (int it = 0; it < 12; it++) {
@@ -634,7 +649,10 @@ static bool solve_pvt_wls(const pvt_obs_t *obs, int nobs, pvt_sol_t *sol) {
 
             dx = sx - x[0]; dy = sy - x[1]; dz = sz - x[2];
             double r = sqrt(dx * dx + dy * dy + dz * dz);
-            if (r < 1e3) return false;
+            if (r < 1e3) {
+                sol->valid = false;
+                return false;
+            }
 
             double pred = r + x[3] - GPS_C * obs[i].sv.clk_bias;
             double res = obs[i].pr_m - pred;
@@ -649,8 +667,10 @@ static bool solve_pvt_wls(const pvt_obs_t *obs, int nobs, pvt_sol_t *sol) {
         }
 
         double dx_sol[4];
-        if (!solve_4x4(HTH, HTy, dx_sol))
+        if (!solve_4x4(HTH, HTy, dx_sol)) {
+            sol->valid = false;
             return false;
+        }
 
         for (int a = 0; a < 4; a++) x[a] += dx_sol[a];
         double step = sqrt(dx_sol[0]*dx_sol[0] + dx_sol[1]*dx_sol[1] + dx_sol[2]*dx_sol[2]);
@@ -660,8 +680,10 @@ static bool solve_pvt_wls(const pvt_obs_t *obs, int nobs, pvt_sol_t *sol) {
     double rx_ecef[3] = { x[0], x[1], x[2] };
     double lat = 0.0, lon = 0.0, alt = 0.0;
     ecef_to_lla(rx_ecef, &lat, &lon, &alt);
-    if (fabs(alt) >= 20000.0 || !isfinite(lat) || !isfinite(lon) || !isfinite(alt))
+    if (fabs(alt) >= 20000.0 || !isfinite(lat) || !isfinite(lon) || !isfinite(alt)) {
+        sol->valid = false;
         return false;
+    }
 
     sol->ecef[0] = x[0];
     sol->ecef[1] = x[1];
