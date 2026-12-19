@@ -21,7 +21,22 @@ The upstream `msm8998-fxtec-pro1.dts` is the base.  The device patch
   U-Boot arms before the handoff;
 - enables `blsp1_i2c6` (`c17a000`) with the NXP NCI controller (`0x28`) and
   the AW9523B key expander (`0x58`), and keeps `blsp2_i2c1` (`c1b5000`)
-  with the Goodix GT9286 touchscreen (`0x14`).
+  with the Goodix GT9286 touchscreen (`0x14`);
+- wires up Display (`&mdss` with `resets = <&mmcc MDSS_BCR>`, `&mdss_dsi0`,
+  `&mdss_dsi0_phy`, `disp_vci_vreg` on GPIO 62, PMI8998 `&lab`/`&ibb`, and
+  the BOE BF060Y8M-AJ0 1080×2160 video-mode AMOLED panel on DSI0).
+
+The SoC layer also carries two MSM8998 display fixes:
+
+- `0005-iommu-arm-smmu-qcom-add-msm8998-mdss.patch`: adds `qcom,msm8998-mdss`
+  to `qcom_smmu_client_of_match[]` so `mmss_smmu` uses an identity default
+  domain instead of attaching an empty DMA domain while bootloader
+  continuous splash is still scanning out;
+- `0006-clk-qcom-mmcc-msm8998-add-byte-intf-div-clks.patch`: adds the missing
+  `mdss_byte{0,1}_intf_div_clk` 2-bit CDIV dividers (`0x237c`/`0x2380`) so
+  `dsi_link_clk_set_rate_6g()` setting `byte_intf_clk = byte_clk / 2` for
+  the 10nm PHY does not halve `byte0_clk_src` and the DSI PLL (which
+  otherwise drops refresh rate to ~30.5 Hz).
 
 The CPRh/OSM cpufreq nodes are enabled (`qcom-cpufreq-hw` + `qcom-cpr3` +
 `qcom_spm` for L2 SAW4 AVS).
@@ -107,12 +122,23 @@ Working:
   `CONFIG_FW_LOADER_COMPRESS_ZSTD`), `QCA SOC Version 0x40010214`,
   `ROM 0x201`, `3.2 Mbps` UART; verified live over-the-air BLE scan
   (`gkiw-bt uscan 5`) running alongside `wlan0`.
+- Display (`qcom,msm8998-mdss` / DPU1 3.0 + DSI0 10nm PHY + BOE BF060Y8M-AJ0
+  / SW43404 1080×2160 AMOLED + PMI8998 LAB/IBB + `disp_vci_vreg` GPIO 62):
+  `/dev/dri/card0`, `/dev/fb0` (`1080x2160` 32bpp `msmdrmfb` + `fbcon`),
+  `card0-DSI-1` `connected`/`enabled`, full 60 Hz scanout (`dsi0_pll_bit_clk`
+  991.6 MHz, `mdss_byte0_clk` 123.95 MHz, `mdss_byte0_intf_clk` 61.98 MHz,
+  `mdss_pclk0_clk` 165.27 MHz, verified `INTF_1` frame counter advancing at
+  ~61 fps with zero underruns and zero SMMU faults), RGBW color bar test
+  drawn to `/dev/fb0`, and MIPI DCS backlight writes
+  (`/sys/class/backlight/c994000.dsi.0/brightness`, 0..255) verified
+  alongside `wlan0` and `hci0`.  (Note: reading `actual_brightness` issues a
+  video-mode DSI BTA read which times out on this panel; write `brightness`
+  directly.)
 
 Blocked / next:
 
-- **GPU / Display / Venus**: all three SMMUs now probe cleanly; Adreno 540,
-  MDP5/BOE OLED display, and Venus video codec (with `0004` 3xx fix) are ready
-  to bring up.
+- **GPU / Venus**: all three SMMUs probe cleanly and Display is up; Adreno
+  540 and Venus video codec (with `0004` 3xx fix) are ready to bring up.
 - **Microphone/audio**: the ADSP is now running and exposes the SLIMbus
   service; the WCD934x codec, SLIMbus controller and sound-card machine nodes
   are still missing.

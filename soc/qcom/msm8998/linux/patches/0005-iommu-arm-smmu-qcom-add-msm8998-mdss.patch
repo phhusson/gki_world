@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Sat, 19 Dec 2026 22:55:00 +0100
+Subject: [PATCH] iommu/arm-smmu-qcom: add qcom,msm8998-mdss to client match list
+
+MSM8998 MDSS uses the "qcom,msm8998-mdss" compatible (DPU1) rather than
+"qcom,mdss". Without it in qcom_smmu_client_of_match[], mmss_smmu attaches
+MDSS (SID 0) to a default empty IOMMU_DOMAIN_DMA at SMMU probe time,
+immediately faulting active bootloader continuous splash DMA and hanging
+the SoC before drm/msm can take over and attach its own domain.
+
+Add "qcom,msm8998-mdss" so qcom_smmu_def_domain_type() returns
+IOMMU_DOMAIN_IDENTITY, matching all other Qualcomm DPU MDSS platforms.
+
+---
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+index 795e8ec7e..227caffa0 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+@@ -409,6 +409,7 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
+ 	{ .compatible = "qcom,glymur-mdss" },
+ 	{ .compatible = "qcom,mdp4" },
+ 	{ .compatible = "qcom,mdss" },
++	{ .compatible = "qcom,msm8998-mdss" },
+ 	{ .compatible = "qcom,qcm2290-mdss" },
+ 	{ .compatible = "qcom,sar2130p-mdss" },
+ 	{ .compatible = "qcom,sc7180-mdss" },

@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Sat, 19 Dec 2026 23:05:00 +0100
+Subject: [PATCH] clk: qcom: mmcc-msm8998: add mdss_byte{0,1}_intf_div_clk dividers
+
+On MSM8998 (as on SDM660), the MDSS DSI byte interface clocks sit behind
+dedicated 2-bit CDIV registers (0x237c for byte0, 0x2380 for byte1) between
+byte{0,1}_clk_src and mdss_byte{0,1}_intf_clk.
+
+Without these dividers, mdss_byte0_intf_clk inherits CLK_SET_RATE_PARENT
+directly from byte0_clk_src, so dsi_link_clk_set_rate_6g() calling
+clk_set_rate(byte_intf_clk, byte_clk_rate / 2) for the 10nm PHY halves
+byte0_clk_src and the DSI PLL out_div, cutting the panel refresh rate in
+half (30.5 Hz instead of 60 Hz).
+
+Add mdss_byte0_intf_div_clk and mdss_byte1_intf_div_clk and reparent
+mdss_byte{0,1}_intf_clk to them, matching mmcc-sdm660.
+
+---
+diff --git a/drivers/clk/qcom/mmcc-msm8998.c b/drivers/clk/qcom/mmcc-msm8998.c
+index 5c37be700..fcaa7e91d 100644
+--- a/drivers/clk/qcom/mmcc-msm8998.c
++++ b/drivers/clk/qcom/mmcc-msm8998.c
+@@ -1568,6 +1568,21 @@ static struct clk_branch mdss_dp_aux_clk = {
+ 	},
+ };
+ 
++static struct clk_regmap_div mdss_byte0_intf_div_clk = {
++	.reg = 0x237c,
++	.shift = 0,
++	.width = 2,
++	.clkr = {
++		.hw.init = &(struct clk_init_data){
++			.name = "mdss_byte0_intf_div_clk",
++			.parent_hws = (const struct clk_hw *[]){ &byte0_clk_src.clkr.hw },
++			.num_parents = 1,
++			.ops = &clk_regmap_div_ops,
++			.flags = CLK_GET_RATE_NOCACHE,
++		},
++	},
++};
++
+ static struct clk_branch mdss_byte0_intf_clk = {
+ 	.halt_reg = 0x2374,
+ 	.clkr = {
+@@ -1575,10 +1590,25 @@ static struct clk_branch mdss_byte0_intf_clk = {
+ 		.enable_mask = BIT(0),
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "mdss_byte0_intf_clk",
+-			.parent_hws = (const struct clk_hw *[]){ &byte0_clk_src.clkr.hw },
++			.parent_hws = (const struct clk_hw *[]){ &mdss_byte0_intf_div_clk.clkr.hw },
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+-			.flags = CLK_SET_RATE_PARENT,
++			.flags = CLK_SET_RATE_PARENT | CLK_GET_RATE_NOCACHE,
++		},
++	},
++};
++
++static struct clk_regmap_div mdss_byte1_intf_div_clk = {
++	.reg = 0x2380,
++	.shift = 0,
++	.width = 2,
++	.clkr = {
++		.hw.init = &(struct clk_init_data){
++			.name = "mdss_byte1_intf_div_clk",
++			.parent_hws = (const struct clk_hw *[]){ &byte1_clk_src.clkr.hw },
++			.num_parents = 1,
++			.ops = &clk_regmap_div_ops,
++			.flags = CLK_GET_RATE_NOCACHE,
+ 		},
+ 	},
+ };
+@@ -1590,10 +1620,10 @@ static struct clk_branch mdss_byte1_intf_clk = {
+ 		.enable_mask = BIT(0),
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "mdss_byte1_intf_clk",
+-			.parent_hws = (const struct clk_hw *[]){ &byte1_clk_src.clkr.hw },
++			.parent_hws = (const struct clk_hw *[]){ &mdss_byte1_intf_div_clk.clkr.hw },
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+-			.flags = CLK_SET_RATE_PARENT,
++			.flags = CLK_SET_RATE_PARENT | CLK_GET_RATE_NOCACHE,
+ 		},
+ 	},
+ };
+@@ -2772,6 +2802,8 @@ static struct clk_regmap *mmcc_msm8998_clocks[] = {
+ 	[MNOC_MAXI_CLK] = &mnoc_maxi_clk.clkr,
+ 	[VMEM_MAXI_CLK] = &vmem_maxi_clk.clkr,
+ 	[VMEM_AHB_CLK] = &vmem_ahb_clk.clkr,
++	[VMEM_AHB_CLK + 1] = &mdss_byte0_intf_div_clk.clkr,
++	[VMEM_AHB_CLK + 2] = &mdss_byte1_intf_div_clk.clkr,
+ };
+ 
+ static struct gdsc *mmcc_msm8998_gdscs[] = {
