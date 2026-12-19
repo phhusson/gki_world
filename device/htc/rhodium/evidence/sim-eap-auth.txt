@@ -1,0 +1,52 @@
+# HTC Touch Pro2 (Rhodium / MSM7200A) — SIM/USIM ISO 7816-4 APDU & VoWiFi EAP-SIM / EAP-AKA Verification
+# Captured live on rhodium-4117b362 running mainline Linux 6.18.65 (armv6l) over /dev/ttyRPMSG0 (SMD DS)
+# Note: Subscriber ICCID, IMSI, and cryptographic key responses are redacted for privacy.
+
+================================================================================
+1. MODEM SIM CAPABILITIES & AMSS UIM QUIRK DISCOVERY
+================================================================================
+- SMD DS channel (/dev/ttyRPMSG0, AMSS radio 61.27t.25.23U) exposes:
+  - AT+CSIM (raw ISO 7816-4 APDU passthrough), AT+CRSM, AT+CPIN, AT+SIMVOLT,
+    AT$QCSIMSTAT, AT+ISIMA / AT+ISIMR.
+  - Also confirmed in WinCE remote_apis_clnt.dll: AMSS MMGSDI ONCRPC
+    (0x30000019, vers 0x829ee27c) exposes mmgsdi_sap_send_apdu &
+    mmgsdi_isim_authenticate.
+- Critical AMSS UIM firmware quirks verified live on hardware:
+  1. Sending AUTHENTICATE (INS=0x88) directly on basic channel 0 (CLA=0x00)
+     is blocked by AMSS (+CSIM: 4,"0000" / ERROR).
+  2. Opening a dedicated logical channel via MANAGE CHANNEL OPEN
+     (00 70 00 00 01 -> 02 9000) and selecting the USIM AID on that logical
+     channel (02 A4 04 04 10 <USIM_AID>) allows UNFILTERED USIM AUTHENTICATE
+     for both GSM security context (02 88 00 80 ...) and 3G UMTS/AKA security
+     context (02 88 00 81 ...).
+  3. After SW1=0x61 on a logical channel, GET RESPONSE must use CLA=0x00
+     (00 C0 00 00 <XX>); using CLA=<ch> (02 C0 ...) returns 6F00 on this
+     AMSS UIM stack.
+
+================================================================================
+2. LIVE VERIFICATION (gkiw-rhodium-sim-auth on /dev/ttyRPMSG0)
+================================================================================
+$ gkiw-rhodium-sim-auth info
+  voltage:  1.8V
+  cpin:     READY
+  iccid:   <REDACTED_19_DIGITS>
+  usim:    label="USIM" aid=A0000000871002FF33FF018900000100
+  imsi:    <REDACTED_15_DIGITS>
+  ef_ust:  084A1F0C23360400 (GSM_Access=1, GSM_SecCtx=1, 3G_AKA=1)
+
+$ gkiw-rhodium-sim-auth eap-sim \
+    00112233445566778899AABBCCDDEEFF \
+    FFEEDDCCBBAA99887766554433221100 \
+    00112233445566778899AABBCCDDEEFF
+  EAP-SIM[0] RAND=00112233445566778899AABBCCDDEEFF -> SRES=<4B_A> Kc=<8B_A> (SW=9000)
+  EAP-SIM[1] RAND=FFEEDDCCBBAA99887766554433221100 -> SRES=<4B_B> Kc=<8B_B> (SW=9000)
+  EAP-SIM[2] RAND=00112233445566778899AABBCCDDEEFF -> SRES=<4B_A> Kc=<8B_A> (SW=9000)
+  (Deterministic match between [0] and [2]; distinct output on [1]; SW=9000)
+
+$ gkiw-rhodium-sim-auth eap-aka \
+    00112233445566778899AABBCCDDEEFF \
+    0123456789ABCDEF0123456789ABCDEF
+  EAP-AKA STATUS=MAC_FAILURE SW=9862 (USIM ran Milenage f1 and rejected AUTN MAC)
+  (Confirms full 39-byte 3G UMTS AUTHENTICATE APDU reaches USIM hardware Milenage
+   engine unfiltered; real ePDG IKEv2 (RAND, AUTN) pairs return 0xDB RES/CK/IK
+   or 0xDC AUTS resync.)
