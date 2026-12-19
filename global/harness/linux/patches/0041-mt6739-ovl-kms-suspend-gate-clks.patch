@@ -1,0 +1,35 @@
+diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+--- a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
++++ b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+@@ -838,15 +838,29 @@ MODULE_DEVICE_TABLE(of, mt6739_ovl_of_match);
+ static int mt6739_ovl_suspend(struct device *dev)
+ {
+ 	struct mt6739_ovl_drm *ovl = dev_get_drvdata(dev);
++	int ret;
+ 
+-	return drm_mode_config_helper_suspend(&ovl->drm);
++	ret = drm_mode_config_helper_suspend(&ovl->drm);
++	if (ret)
++		return ret;
++
++	clk_bulk_disable_unprepare(ovl->num_clks, ovl->clks);
++	return 0;
+ }
+ 
+ static int mt6739_ovl_resume(struct device *dev)
+ {
+ 	struct mt6739_ovl_drm *ovl = dev_get_drvdata(dev);
++	int ret;
++
++	ret = clk_bulk_prepare_enable(ovl->num_clks, ovl->clks);
++	if (ret)
++		return ret;
+ 
+-	return drm_mode_config_helper_resume(&ovl->drm);
++	ret = drm_mode_config_helper_resume(&ovl->drm);
++	if (ret)
++		clk_bulk_disable_unprepare(ovl->num_clks, ovl->clks);
++	return ret;
+ }
+ 
+ static DEFINE_SIMPLE_DEV_PM_OPS(mt6739_ovl_pm_ops,
