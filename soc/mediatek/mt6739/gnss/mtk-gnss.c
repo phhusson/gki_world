@@ -751,9 +751,17 @@ static int dsp_boot(int fd, dsp_rx_buf_t *rx, const char *fw_path) {
     }
 
     dsp_frame_t resp;
-    if (dsp_send_frame(fd, 0xfe08, DSP_BOOT_CFG, sizeof(DSP_BOOT_CFG)) < 0)
-        return -EIO;
-    if (dsp_wait_msg(fd, rx, 0xfe31, &resp, 2000) <= 0) {
+    usleep(50000);
+    int got_boot = 0;
+    for (int attempt = 0; attempt < 5 && !g_stop; attempt++) {
+        if (dsp_send_frame(fd, 0xfe08, DSP_BOOT_CFG, sizeof(DSP_BOOT_CFG)) < 0)
+            return -EIO;
+        if (dsp_wait_msg(fd, rx, 0xfe31, &resp, 500) > 0) {
+            got_boot = 1;
+            break;
+        }
+    }
+    if (!got_boot) {
         fprintf(stderr, "ERROR: timeout waiting for DSP boot ack (0xfe31)\n");
         return -ETIMEDOUT;
     }
@@ -1105,8 +1113,48 @@ int main(int argc, char **argv) {
                   sol.valid ? sol.pdop : 99.99,
                   sol.valid ? sol.hdop : 99.99,
                   sol.valid ? sol.vdop : 99.99);
-        nmea_emit("GPGSV,1,1,%02d", n_gps_trk);
-        nmea_emit("GLGSV,1,1,%02d", n_glo_trk);
+
+        /* Emit standard $GPGSV and $GLGSV sentences with PRN, el, az, C/N0 */
+        for (int sys = 0; sys < 2; sys++) {
+            uint8_t want_type = (sys == 0) ? 0x01 : 0x10;
+            const char *talker = (sys == 0) ? "GPGSV" : "GLGSV";
+            int prns[MAX_CHANNELS], els[MAX_CHANNELS], azs[MAX_CHANNELS], cn0s[MAX_CHANNELS];
+            int cnt = 0;
+            for (int i = 0; i < n_meas; i++) {
+                if (meas[i].gnss_type != want_type || meas[i].cn0_dbhz == 0)
+                    continue;
+                int prn = meas[i].svid + (sys == 1 ? 64 : 0);
+                int el = 0, az = 0;
+                if (sys == 0 && meas[i].svid >= 1 && meas[i].svid <= MAX_GPS_SV &&
+                    ephs[meas[i].svid].valid && have_approx_pos) {
+                    sv_pos_t sp;
+                    gps_propagate_sv(&ephs[meas[i].svid], gps_tow, &sp);
+                    if (sp.valid) {
+                        compute_el_az_doppler(rx_ecef, approx_lat, approx_lon, &sp);
+                        el = (int)(sp.el_deg > 0 ? sp.el_deg : 0);
+                        az = (int)sp.az_deg;
+                    }
+                }
+                prns[cnt] = prn; els[cnt] = el; azs[cnt] = az; cn0s[cnt] = meas[i].cn0_dbhz;
+                cnt++;
+            }
+            if (cnt == 0) {
+                nmea_emit("%s,1,1,00", talker);
+            } else {
+                int nmsg = (cnt + 3) / 4;
+                for (int m = 0; m < nmsg; m++) {
+                    char line[160];
+                    int off = snprintf(line, sizeof(line), "%s,%d,%d,%02d", talker, nmsg, m + 1, cnt);
+                    for (int k = 0; k < 4 && (m * 4 + k) < cnt; k++) {
+                        int idx = m * 4 + k;
+                        off += snprintf(line + off, sizeof(line) - (size_t)off,
+                                        ",%02d,%02d,%03d,%02d",
+                                        prns[idx], els[idx], azs[idx], cn0s[idx]);
+                    }
+                    nmea_emit("%s", line);
+                }
+            }
+        }
 
         if (agc.valid) {
             nmea_emit("PMTKAGC,%02d%02d%02d.000,%u,%u,%u,%u,%u,%u,0",
