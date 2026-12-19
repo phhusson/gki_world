@@ -390,6 +390,18 @@
 	mediatek,micbias0-microvolt = <1900000>;
 	mediatek,micbias1-microvolt = <1900000>;
 
+	/*
+	 * Hardware power-key long-press reset (safety net for sealed battery).
+	 * mtk-pmic-keys.c defaults to LP_DISABLE and explicitly clears
+	 * RG_PWRKEY_RST_EN in MT6357_TOP_RST_MISC (0x14c) when this property is
+	 * absent, so it must be set explicitly.  LP_ONEKEY arms the Power key;
+	 * power-off-time-sec is the raw 2-bit RG_PWRKEY_RST_TD value (0 = 8 s).
+	 */
+	keys {
+		mediatek,long-press-mode = <1>;
+		power-off-time-sec = <0>;
+	};
+
 	sound {
 		compatible = "mediatek,mt6357-sound";
 		vaud28-supply = <&mt6357_vaud28_reg>;
