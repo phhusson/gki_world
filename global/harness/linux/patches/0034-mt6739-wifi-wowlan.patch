@@ -1,0 +1,132 @@
+From: Pierre-Hugues Husson <phh@phh.me>
+Subject: [PATCH] mt6739: add Wi-Fi WoWLAN (SET_SYSTEM_SUSPEND) and enable SPM CONN2AP wakeup
+
+Implement cfg80211 WoWLAN (WIPHY_WOWLAN_DISCONNECT | WIPHY_WOWLAN_ANY) in
+mt6739-wifi using MediaTek wlan/gen2 CMD_ID_SET_SYSTEM_SUSPEND (0x60) and
+enable_irq_wake(), matching abbradar/mt6625l-wlan-gen2. Enable
+R12_CONN2AP_SPM_WAKEUP_B (BIT 5, 0x20) in mt6739-spm's default wake mask
+(0x45 -> 0x65).
+
+---
+ drivers/net/wireless/mediatek/mt6739-wifi.c | 65 +++++++++++++++++++++
+ drivers/soc/mediatek/mt6739-spm.c           |  4 +-
+ 2 files changed, 67 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt6739-wifi.c b/drivers/net/wireless/mediatek/mt6739-wifi.c
+--- a/drivers/net/wireless/mediatek/mt6739-wifi.c
++++ b/drivers/net/wireless/mediatek/mt6739-wifi.c
+@@ -98,6 +98,8 @@
+ #define CMD_ID_SCAN_CANCEL	0x1f
+ #define CMD_ID_CH_PRIVILEGE	0x20
+ #define CMD_ID_SET_TX_POWER	0x28
++#define CMD_ID_SET_WOWLAN	0x41
++#define CMD_ID_SET_SYSTEM_SUSPEND 0x60
+ #define CMD_ID_GET_NIC_CAP	0x80
+ #define CMD_ID_GET_LINK_QUALITY	0x81
+ #define CMD_ID_BASIC_CONFIG	0xc1
+@@ -445,6 +445,8 @@ struct mt6739_wifi {
+ 	struct work_struct tx_work;
+ 
+ 	bool fw_ready;
++	bool wowlan_enabled;
++	bool irq_wake_enabled;
+ 	bool enable_5ghz;
+ 	atomic_t seq;
+ 	u8 mac_addr[ETH_ALEN];
+ };
+@@ -1753,6 +1757,60 @@ static int mt6739_wifi_set_power_mgmt(struct wiphy *wiphy,
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_PM
++static const struct wiphy_wowlan_support mt6739_wifi_wowlan = {
++	.flags = WIPHY_WOWLAN_DISCONNECT | WIPHY_WOWLAN_ANY,
++};
++
++static int mt6739_wifi_cfg_suspend(struct wiphy *wiphy,
++				   struct cfg80211_wowlan *wow)
++{
++	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
++	u8 suspend_flag = 1;
++	int ret;
++
++	if (!w->fw_ready || !wow)
++		return 0;
++
++	ret = wifi_send_cmd(w, CMD_ID_SET_SYSTEM_SUSPEND, 1,
++			    &suspend_flag, sizeof(suspend_flag), NULL, 0, 1000);
++	if (ret)
++		dev_warn(w->dev, "SET_SYSTEM_SUSPEND(1) failed: %d\n", ret);
++
++	w->wowlan_enabled = true;
++	if (w->irq > 0 && !enable_irq_wake(w->irq))
++		w->irq_wake_enabled = true;
++
++	return 0;
++}
++
++static int mt6739_wifi_cfg_resume(struct wiphy *wiphy)
++{
++	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
++	u8 suspend_flag = 0;
++	int ret;
++
++	if (w->irq_wake_enabled) {
++		disable_irq_wake(w->irq);
++		w->irq_wake_enabled = false;
++	}
++
++	if (!w->wowlan_enabled)
++		return 0;
++
++	w->wowlan_enabled = false;
++	if (!w->fw_ready)
++		return 0;
++
++	ret = wifi_send_cmd(w, CMD_ID_SET_SYSTEM_SUSPEND, 1,
++			    &suspend_flag, sizeof(suspend_flag), NULL, 0, 1000);
++	if (ret)
++		dev_warn(w->dev, "SET_SYSTEM_SUSPEND(0) failed: %d\n", ret);
++
++	return 0;
++}
++#endif
++
+ static const struct cfg80211_ops mt6739_cfg80211_ops = {
+ 	.scan = mt6739_wifi_scan,
+ 	.abort_scan = mt6739_wifi_abort_scan,
+@@ -1765,6 +1823,10 @@ static const struct cfg80211_ops mt6739_cfg80211_ops = {
+ 	.get_station = mt6739_wifi_get_station,
+ 	.get_channel = mt6739_wifi_get_channel,
+ 	.set_power_mgmt = mt6739_wifi_set_power_mgmt,
++#ifdef CONFIG_PM
++	.suspend = mt6739_wifi_cfg_suspend,
++	.resume = mt6739_wifi_cfg_resume,
++#endif
+ };
+ 
+ static int mt6739_net_open(struct net_device *ndev)
+@@ -1869,6 +1931,9 @@ static int wifi_register_cfg80211(struct mt6739_wifi *w)
+ 	wiphy->max_scan_ie_len = 256;
+ 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
+ 	wiphy->flags |= WIPHY_FLAG_PS_ON_BY_DEFAULT;
++#ifdef CONFIG_PM
++	wiphy->wowlan = &mt6739_wifi_wowlan;
++#endif
+ 	ether_addr_copy(wiphy->perm_addr, w->mac_addr);
+ 
+ 	ret = wiphy_register(wiphy);
+diff --git a/drivers/soc/mediatek/mt6739-spm.c b/drivers/soc/mediatek/mt6739-spm.c
+--- a/drivers/soc/mediatek/mt6739-spm.c
++++ b/drivers/soc/mediatek/mt6739-spm.c
+@@ -60,8 +60,8 @@
+ #define MT6739_DEFAULT_PCM_FLAGS	0x0000039bU
+ #define MT6739_DEFAULT_PCM_FLAGS1	0x00000398U
+ 
+-/* R12_PCM_TIMER (BIT 0) | R12_KP_IRQ_B (BIT 2) | R12_EINT_EVENT_B (BIT 6) */
+-#define MT6739_DEFAULT_WAKE_SRC		0x00000045U
++/* R12_PCM_TIMER (0) | R12_KP_IRQ_B (2) | R12_CONN2AP_SPM_WAKEUP_B (5) | R12_EINT_EVENT_B (6) */
++#define MT6739_DEFAULT_WAKE_SRC		0x00000065U
+ 
+ /* Fallback spmfw partition (/dev/mmcblk0p16) if LK did not preload SPMFW */
+ #define MT6739_SPMFW_SIZE		0x00010000UL
