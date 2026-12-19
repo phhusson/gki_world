@@ -8,7 +8,7 @@
 
 set -eu
 
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
 . "$ROOT/global/harness/linux/linux.conf"
 
 DEST=${1:-$ROOT/.kernel/linux-6.18.y}
