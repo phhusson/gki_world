@@ -1,0 +1,27 @@
+diff --git a/drivers/clk/qcom/a53-pll.c b/drivers/clk/qcom/a53-pll.c
+index 0549b214f..005b0e0bf 100644
+--- a/drivers/clk/qcom/a53-pll.c
++++ b/drivers/clk/qcom/a53-pll.c
+@@ -106,6 +106,22 @@ static int qcom_a53pll_probe(struct platform_device *pdev)
+ 	if (IS_ERR(regmap))
+ 		return PTR_ERR(regmap);
+ 
++	/*
++	 * On dual-cluster SoCs like MSM8937 the bootloader only configures the
++	 * boot cluster's PLL (USER_CTL=0x9, CONFIG_CTL=0x7805c765) and leaves
++	 * the secondary cluster's PLL with USER_CTL=0.  Enable the main output
++	 * and apply the SR2 defaults if the PLL was left uninitialized.
++	 */
++	{
++		u32 user_ctl = 0;
++
++		regmap_read(regmap, 0x10, &user_ctl);
++		if (!user_ctl) {
++			regmap_write(regmap, 0x14, 0x7805c765);
++			regmap_write(regmap, 0x10, 0x00000009);
++		}
++	}
++
+ 	pll->l_reg = 0x04;
+ 	pll->m_reg = 0x08;
+ 	pll->n_reg = 0x0c;

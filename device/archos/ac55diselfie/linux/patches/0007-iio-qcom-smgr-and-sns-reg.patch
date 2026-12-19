@@ -65,10 +65,10 @@ index 000000000..875a11a7a
 +obj-$(CONFIG_QCOM_SMGR) += qcom_smgr.o
 diff --git a/drivers/iio/common/qcom_smgr/qcom_smgr.c b/drivers/iio/common/qcom_smgr/qcom_smgr.c
 new file mode 100644
-index 000000000..ab868cf46
+index 000000000..80d3bed6b
 --- /dev/null
 +++ b/drivers/iio/common/qcom_smgr/qcom_smgr.c
-@@ -0,0 +1,688 @@
+@@ -0,0 +1,696 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm Sensor Manager (SNS_SMGR) IIO driver.
@@ -565,8 +565,16 @@ index 000000000..ab868cf46
 +		};
 +		bool need_probe = false;
 +
-+		ret = kernel_recvmsg(smgr->sock, &msg, &iv, 1, 1024, 0);
-+		if (ret == -EAGAIN || ret == -EWOULDBLOCK || ret == -ERESTARTSYS)
++		ret = kernel_recvmsg(smgr->sock, &msg, &iv, 1, 1024, MSG_DONTWAIT);
++		if (ret == -EAGAIN || ret == -EWOULDBLOCK) {
++			wait_event_interruptible_timeout(
++				*sk_sleep(smgr->sock->sk),
++				!skb_queue_empty(&smgr->sock->sk->sk_receive_queue) ||
++				kthread_should_stop(),
++				msecs_to_jiffies(50));
++			continue;
++		}
++		if (ret == -ERESTARTSYS)
 +			continue;
 +		if (ret < 0)
 +			break;

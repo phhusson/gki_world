@@ -1,0 +1,368 @@
+diff --git a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
+index 169768e3d..89e776323 100644
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -225,6 +225,14 @@ config INPUT_PM8XXX_VIBRATOR
+ 	  To compile this driver as module, choose M here: the
+ 	  module will be called pm8xxx-vibrator.
+ 
++config INPUT_QCOM_SPMI_HAPTICS
++	tristate "Qualcomm PMI8950 SPMI Haptics support"
++	depends on MFD_SPMI_PMIC
++	select INPUT_FF_MEMLESS
++	help
++	  This option enables device driver support for the LRA/ERM haptics
++	  peripheral on Qualcomm PMI8950/PMI8994 SPMI PMICs.
++
+ config INPUT_PMIC8XXX_PWRKEY
+ 	tristate "PMIC8XXX power key support"
+ 	depends on MFD_PM8XXX
+diff --git a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
+index 1339619f0..60dda5b51 100644
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -67,6 +67,7 @@ obj-$(CONFIG_INPUT_PCSPKR)		+= pcspkr.o
+ obj-$(CONFIG_INPUT_PF1550_ONKEY)	+= pf1550-onkey.o
+ obj-$(CONFIG_INPUT_PM8941_PWRKEY)	+= pm8941-pwrkey.o
+ obj-$(CONFIG_INPUT_PM8XXX_VIBRATOR)	+= pm8xxx-vibrator.o
++obj-$(CONFIG_INPUT_QCOM_SPMI_HAPTICS)	+= qcom-spmi-haptics.o
+ obj-$(CONFIG_INPUT_PMIC8XXX_PWRKEY)	+= pmic8xxx-pwrkey.o
+ obj-$(CONFIG_INPUT_POWERMATE)		+= powermate.o
+ obj-$(CONFIG_INPUT_PWM_BEEPER)		+= pwm-beeper.o
+diff --git a/drivers/input/misc/qcom-spmi-haptics.c b/drivers/input/misc/qcom-spmi-haptics.c
+new file mode 100644
+index 000000000..4cc9bc781
+--- /dev/null
++++ b/drivers/input/misc/qcom-spmi-haptics.c
+@@ -0,0 +1,331 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm SPMI Haptics driver for PMI8950/PMI8994 (peripheral type 0x15,
++ * subtype 0x09, register base 0xc000).
++ *
++ * Exposes a force-feedback memless input device (FF_RUMBLE) driven in direct
++ * play mode.
++ */
++
++#include <linux/input.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/spmi.h>
++#include <linux/workqueue.h>
++
++#define HAP_TYPE_REG			0x04
++#define HAP_TYPE_HAPTICS		0x15
++#define HAP_STATUS1_REG			0x0a
++
++#define PON_SPARE_USID			0x02
++#define PON_SPARE_REG			0x088c
++#define PON_SPARE_HAPTICS_BIT		BIT(1)
++
++#define HAP_EN_CTL1_REG			0x46
++#define HAP_EN_CTL1_ENABLE		BIT(7)
++
++#define HAP_ACT_TYPE_REG		0x4c
++#define HAP_ACT_TYPE_LRA		0x00
++#define HAP_ACT_TYPE_ERM		0x01
++
++#define HAP_WAV_SHAPE_REG		0x4d
++#define HAP_WAV_SHAPE_SINE		0x00
++#define HAP_WAV_SHAPE_SQUARE		0x01
++
++#define HAP_PLAY_MODE_REG		0x4e
++#define HAP_PLAY_MODE_DIRECT		0x00
++
++#define HAP_LRA_AUTO_RES_REG		0x4f
++#define HAP_LRA_AUTO_RES_QWD		(2 << 4)
++#define HAP_LRA_HIGH_Z_OPT1		(1 << 2)
++
++#define HAP_VMAX_CFG_REG		0x51
++#define HAP_VMAX_MV_STEP		116
++#define HAP_VMAX_MIN_CODE		0x01
++#define HAP_VMAX_MAX_CODE		0x1f
++
++#define HAP_ILIM_CFG_REG		0x52
++#define HAP_ILIM_400MA			0x00
++#define HAP_ILIM_800MA			0x01
++
++#define HAP_SC_DEB_REG			0x53
++#define HAP_RATE_CFG1_REG		0x54
++#define HAP_RATE_CFG2_REG		0x55
++#define HAP_INT_PWM_REG			0x56
++#define HAP_BRAKE_REG			0x5c
++#define HAP_WAV_S_REG_BASE		0x60
++#define HAP_WAV_S_COUNT			8
++
++#define HAP_PLAY_REG			0x70
++#define HAP_PLAY_EN			BIT(7)
++
++struct qcom_spmi_haptics {
++	struct device *dev;
++	struct regmap *regmap;
++	struct input_dev *input;
++	struct work_struct work;
++	u32 base;
++	u32 vmax_mv;
++	u32 ilim_ma;
++	u32 play_rate_us;
++	u32 wave_samples[HAP_WAV_S_COUNT];
++	bool is_lra;
++	bool square_wave;
++	bool active;
++	u16 magnitude;
++};
++
++static int hap_write(struct qcom_spmi_haptics *hap, u16 offset, u8 val)
++{
++	return regmap_write(hap->regmap, hap->base + offset, val);
++}
++
++static int hap_set_vmax(struct qcom_spmi_haptics *hap, u32 mv)
++{
++	u32 code = clamp_t(u32, DIV_ROUND_CLOSEST(mv, HAP_VMAX_MV_STEP),
++			   HAP_VMAX_MIN_CODE, HAP_VMAX_MAX_CODE);
++
++	return hap_write(hap, HAP_VMAX_CFG_REG, code << 1);
++}
++
++static void hap_set_pon_spare(struct qcom_spmi_haptics *hap, bool on)
++{
++	struct spmi_device *sdev = to_spmi_device(hap->dev->parent);
++	u8 val = 0;
++
++	if (sdev->ctrl->read_cmd(sdev->ctrl, SPMI_CMD_EXT_READL,
++				 PON_SPARE_USID, PON_SPARE_REG, &val, 1))
++		return;
++
++	if (on)
++		val |= PON_SPARE_HAPTICS_BIT;
++	else
++		val &= ~PON_SPARE_HAPTICS_BIT;
++
++	sdev->ctrl->write_cmd(sdev->ctrl, SPMI_CMD_EXT_WRITEL,
++			      PON_SPARE_USID, PON_SPARE_REG, &val, 1);
++}
++
++static void qcom_spmi_haptics_stop(struct qcom_spmi_haptics *hap)
++{
++	hap_write(hap, HAP_PLAY_REG, 0);
++	hap_write(hap, HAP_EN_CTL1_REG, 0);
++	hap_set_pon_spare(hap, false);
++}
++
++static void qcom_spmi_haptics_work(struct work_struct *work)
++{
++	struct qcom_spmi_haptics *hap =
++		container_of(work, struct qcom_spmi_haptics, work);
++	u32 mv;
++
++	if (!hap->active || !hap->magnitude) {
++		qcom_spmi_haptics_stop(hap);
++		return;
++	}
++
++	mv = mult_frac(hap->vmax_mv, hap->magnitude, U16_MAX);
++	if (mv < HAP_VMAX_MV_STEP)
++		mv = HAP_VMAX_MV_STEP;
++
++	hap_set_pon_spare(hap, true);
++	hap_set_vmax(hap, mv);
++	hap_write(hap, HAP_BRAKE_REG, 0x00);
++	hap_write(hap, HAP_EN_CTL1_REG, HAP_EN_CTL1_ENABLE);
++	hap_write(hap, HAP_PLAY_REG, HAP_PLAY_EN);
++}
++
++static int qcom_spmi_haptics_play(struct input_dev *dev, void *data,
++				  struct ff_effect *effect)
++{
++	struct qcom_spmi_haptics *hap = input_get_drvdata(dev);
++	u16 mag = effect->u.rumble.strong_magnitude;
++
++	if (!mag)
++		mag = effect->u.rumble.weak_magnitude;
++
++	hap->magnitude = mag;
++	hap->active = !!mag;
++	schedule_work(&hap->work);
++
++	return 0;
++}
++
++static void qcom_spmi_haptics_close(struct input_dev *dev)
++{
++	struct qcom_spmi_haptics *hap = input_get_drvdata(dev);
++
++	hap->active = false;
++	hap->magnitude = 0;
++	cancel_work_sync(&hap->work);
++	qcom_spmi_haptics_stop(hap);
++}
++
++static int qcom_spmi_haptics_init_hw(struct qcom_spmi_haptics *hap)
++{
++	unsigned int type = 0;
++	u32 rate_code;
++	int ret, i;
++
++	ret = regmap_read(hap->regmap, hap->base + HAP_TYPE_REG, &type);
++	if (ret)
++		return ret;
++
++	if (type != HAP_TYPE_HAPTICS) {
++		dev_err(hap->dev, "unexpected peripheral type 0x%02x\n", type);
++		return -ENODEV;
++	}
++
++	qcom_spmi_haptics_stop(hap);
++
++	ret = hap_write(hap, HAP_ACT_TYPE_REG,
++			hap->is_lra ? HAP_ACT_TYPE_LRA : HAP_ACT_TYPE_ERM);
++	if (ret)
++		return ret;
++
++	ret = hap_write(hap, HAP_WAV_SHAPE_REG,
++			hap->square_wave ? HAP_WAV_SHAPE_SQUARE : HAP_WAV_SHAPE_SINE);
++	if (ret)
++		return ret;
++
++	ret = hap_write(hap, HAP_PLAY_MODE_REG, HAP_PLAY_MODE_DIRECT);
++	if (ret)
++		return ret;
++
++	if (hap->is_lra) {
++		ret = hap_write(hap, HAP_LRA_AUTO_RES_REG,
++				HAP_LRA_AUTO_RES_QWD | HAP_LRA_HIGH_Z_OPT1);
++		if (ret)
++			return ret;
++	}
++
++	ret = hap_set_vmax(hap, hap->vmax_mv);
++	if (ret)
++		return ret;
++
++	ret = hap_write(hap, HAP_ILIM_CFG_REG,
++			hap->ilim_ma >= 800 ? HAP_ILIM_800MA : HAP_ILIM_400MA);
++	if (ret)
++		return ret;
++
++	rate_code = clamp_t(u32, DIV_ROUND_CLOSEST(hap->play_rate_us, 5), 1, 0xfff);
++	ret = hap_write(hap, HAP_RATE_CFG1_REG, rate_code & 0xff);
++	if (ret)
++		return ret;
++	ret = hap_write(hap, HAP_RATE_CFG2_REG, (rate_code >> 8) & 0x0f);
++	if (ret)
++		return ret;
++
++	ret = hap_write(hap, HAP_INT_PWM_REG, 0x01);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < HAP_WAV_S_COUNT; i++) {
++		ret = hap_write(hap, HAP_WAV_S_REG_BASE + i,
++				hap->wave_samples[i] & 0x3f);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int qcom_spmi_haptics_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct qcom_spmi_haptics *hap;
++	u32 val;
++	int ret, i;
++
++	hap = devm_kzalloc(dev, sizeof(*hap), GFP_KERNEL);
++	if (!hap)
++		return -ENOMEM;
++
++	hap->dev = dev;
++	hap->regmap = dev_get_regmap(dev->parent, NULL);
++	if (!hap->regmap)
++		return -ENODEV;
++
++	ret = device_property_read_u32(dev, "reg", &hap->base);
++	if (ret)
++		return ret;
++
++	hap->vmax_mv = 2000;
++	device_property_read_u32(dev, "qcom,vmax-mv", &hap->vmax_mv);
++
++	hap->ilim_ma = 800;
++	device_property_read_u32(dev, "qcom,ilim-ma", &hap->ilim_ma);
++
++	hap->play_rate_us = 4165;
++	device_property_read_u32(dev, "qcom,wave-play-rate-us", &hap->play_rate_us);
++
++	hap->is_lra = true;
++	if (!device_property_read_u32(dev, "qcom,actuator-type", &val))
++		hap->is_lra = (val == 0);
++
++	hap->square_wave = true;
++	if (!device_property_read_u32(dev, "qcom,wave-shape", &val))
++		hap->square_wave = (val == 1);
++
++	for (i = 0; i < HAP_WAV_S_COUNT; i++)
++		hap->wave_samples[i] = 0x3e;
++	device_property_read_u32_array(dev, "qcom,wave-samples",
++				       hap->wave_samples, HAP_WAV_S_COUNT);
++
++	INIT_WORK(&hap->work, qcom_spmi_haptics_work);
++
++	ret = qcom_spmi_haptics_init_hw(hap);
++	if (ret)
++		return ret;
++
++	hap->input = devm_input_allocate_device(dev);
++	if (!hap->input)
++		return -ENOMEM;
++
++	hap->input->name = "qcom-spmi-haptics";
++	hap->input->id.bustype = BUS_HOST;
++	hap->input->close = qcom_spmi_haptics_close;
++	input_set_drvdata(hap->input, hap);
++	input_set_capability(hap->input, EV_FF, FF_RUMBLE);
++
++	ret = input_ff_create_memless(hap->input, NULL, qcom_spmi_haptics_play);
++	if (ret)
++		return ret;
++
++	ret = input_register_device(hap->input);
++	if (ret)
++		return ret;
++
++	platform_set_drvdata(pdev, hap);
++	return 0;
++}
++
++static void qcom_spmi_haptics_remove(struct platform_device *pdev)
++{
++	struct qcom_spmi_haptics *hap = platform_get_drvdata(pdev);
++
++	cancel_work_sync(&hap->work);
++	qcom_spmi_haptics_stop(hap);
++}
++
++static const struct of_device_id qcom_spmi_haptics_of_match[] = {
++	{ .compatible = "qcom,pmi8950-haptics" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, qcom_spmi_haptics_of_match);
++
++static struct platform_driver qcom_spmi_haptics_driver = {
++	.probe = qcom_spmi_haptics_probe,
++	.remove = qcom_spmi_haptics_remove,
++	.shutdown = qcom_spmi_haptics_remove,
++	.driver = {
++		.name = "qcom-spmi-haptics",
++		.of_match_table = qcom_spmi_haptics_of_match,
++	},
++};
++module_platform_driver(qcom_spmi_haptics_driver);
++
++MODULE_DESCRIPTION("Qualcomm PMI8950 SPMI Haptics driver");
++MODULE_LICENSE("GPL");

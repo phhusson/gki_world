@@ -281,6 +281,19 @@
 	};
 
 	pmic@3 {
+		pmi8950_haptics: haptics@c000 {
+			compatible = "qcom,pmi8950-haptics";
+			reg = <0xc000>;
+			/* Hardware populates an ERM motor (verified against
+			 * bootloader default ACT_TYPE=1; stock DTS template
+			 * says "lra" which is silent). */
+			qcom,actuator-type = <1>;
+			qcom,vmax-mv = <2000>;
+			qcom,ilim-ma = <800>;
+			qcom,wave-play-rate-us = <4165>;
+			qcom,wave-samples = <0x3e 0x3e 0x3e 0x3e 0x3e 0x3e 0x3e 0x3e>;
+		};
+
 		pmi8950_wled: leds@d800 {
 			status = "okay";
 			/* Stock t401: qcom,led-strings-list = [00 01], ovp 29.5 V,
@@ -737,7 +750,122 @@
 	};
 };
 
+&cpu0 {
+	clocks = <&apcs0>;
+	clock-names = "cpu";
+};
+
+&cpu1 {
+	clocks = <&apcs0>;
+	clock-names = "cpu";
+};
+
+&cpu2 {
+	clocks = <&apcs0>;
+	clock-names = "cpu";
+};
+
+&cpu3 {
+	clocks = <&apcs0>;
+	clock-names = "cpu";
+};
+
+&cpu4 {
+	clocks = <&apcs1>;
+	clock-names = "cpu";
+};
+
+&cpu5 {
+	clocks = <&apcs1>;
+	clock-names = "cpu";
+};
+
+&cpu6 {
+	clocks = <&apcs1>;
+	clock-names = "cpu";
+};
+
+&cpu7 {
+	clocks = <&apcs1>;
+	clock-names = "cpu";
+};
+
+&apcs1 {
+	clocks = <&a53pll_c1>, <&gcc GPLL0_EARLY>, <&rpmcc RPM_SMD_XO_CLK_SRC>;
+	clock-names = "pll", "aux", "ref";
+	#clock-cells = <0>;
+};
+
 &soc {
+	a53pll_c1: clock@b016000 {
+		compatible = "qcom,msm8939-a53pll";
+		reg = <0x0b016000 0x40>;
+		clocks = <&xo_board>;
+		clock-names = "xo";
+		#clock-cells = <0>;
+		operating-points-v2 = <&pll_opp_table_c1>;
+
+		pll_opp_table_c1: opp-table {
+			compatible = "operating-points-v2";
+
+			opp-960000000 {
+				opp-hz = /bits/ 64 <960000000>;
+			};
+			opp-1094400000 {
+				opp-hz = /bits/ 64 <1094400000>;
+			};
+			opp-1209600000 {
+				opp-hz = /bits/ 64 <1209600000>;
+			};
+			opp-1248000000 {
+				opp-hz = /bits/ 64 <1248000000>;
+			};
+			opp-1344000000 {
+				opp-hz = /bits/ 64 <1344000000>;
+			};
+			opp-1401600000 {
+				opp-hz = /bits/ 64 <1401600000>;
+			};
+		};
+	};
+
+	apcs0: mailbox@b111000 {
+		compatible = "qcom,msm8939-apcs-kpss-global", "syscon";
+		reg = <0x0b111000 0x1000>;
+		clocks = <&a53pll_c0>, <&gcc GPLL0_EARLY>, <&rpmcc RPM_SMD_XO_CLK_SRC>;
+		clock-names = "pll", "aux", "ref";
+		#clock-cells = <0>;
+		#mbox-cells = <1>;
+		assigned-clocks = <&apcs0>;
+		assigned-clock-rates = <768000000>;
+	};
+
+	a53pll_c0: clock@b116000 {
+		compatible = "qcom,msm8939-a53pll";
+		reg = <0x0b116000 0x40>;
+		clocks = <&xo_board>;
+		clock-names = "xo";
+		#clock-cells = <0>;
+		operating-points-v2 = <&pll_opp_table_c0>;
+
+		pll_opp_table_c0: opp-table {
+			compatible = "operating-points-v2";
+
+			opp-768000000 {
+				opp-hz = /bits/ 64 <768000000>;
+			};
+			opp-902400000 {
+				opp-hz = /bits/ 64 <902400000>;
+			};
+			opp-998400000 {
+				opp-hz = /bits/ 64 <998400000>;
+			};
+			opp-1094400000 {
+				opp-hz = /bits/ 64 <1094400000>;
+			};
+		};
+	};
+
 	venus: video-codec@1d00000 {
 		compatible = "qcom,msm8937-venus";
 		reg = <0x01d00000 0xff000>;
