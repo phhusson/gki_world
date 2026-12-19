@@ -166,19 +166,9 @@ if [ -n "$DTB_OVERLAY" ]; then
 	# Boolean properties cannot be overridden by an overlay; drop HS400
 	# until the pad tuning is ported.
 	fdtput -d "$TMP/board.dtb" /msdc@11230000 mmc-hs400-1_8v
-	# The stock mmsys node lists itself as its own CAM_MDP clock, which
-	# makes the clock core report a dependency cycle once mainline binds it.
-	fdtput -d "$TMP/board.dtb" /mmsys_config@14000000 clocks || true
-	fdtput -d "$TMP/board.dtb" /mmsys_config@14000000 clock-names || true
 	# Requesting the TOPRGU pretimeout IRQ wedges in devm_request_irq on
 	# this GIC/sysirq setup; run the watchdog in simple timeout mode.
 	fdtput -d "$TMP/board.dtb" /toprgu@10007000 interrupts || true
-	# mmsys_config clock provider is not bound yet; rely on LK's enabled
-	# DISP_OVL0/MDP clocks + clk_ignore_unused so they do not defer.
-	fdtput -d "$TMP/board.dtb" /disp_ovl0@1400a000 clocks || true
-	fdtput -d "$TMP/board.dtb" /disp_ovl0@1400a000 clock-names || true
-	fdtput -d "$TMP/board.dtb" /mdp_rdma0@14004000 clocks || true
-	fdtput -d "$TMP/board.dtb" /mdp_rdma0@14004000 clock-names || true
 	DTB=$TMP/board.dtb
 fi
 
@@ -194,7 +184,7 @@ mkbootimg \
 	--tags_offset 0x0f000000 \
 	--pagesize 2048 \
 	--header_version 0 \
-	--cmdline "nokaslr mem_sleep_default=deep earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8 clk_ignore_unused watchdog.stop_on_reboot=0" \
+	--cmdline "nokaslr mem_sleep_default=deep earlycon=gkiw keep_bootcon ignore_loglevel loglevel=8 watchdog.stop_on_reboot=0" \
 	--output "$OUT/boot-linux.img"
 
 echo "built: $OUT/boot-linux.img"

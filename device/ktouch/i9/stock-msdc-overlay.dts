@@ -744,6 +744,8 @@
 		target = <&mmsys_config>;
 		__overlay__ {
 			compatible = "mediatek,mt6739-mmsys", "syscon";
+			/delete-property/ clocks;
+			/delete-property/ clock-names;
 			#clock-cells = <1>;
 			#reset-cells = <1>;
 		};
@@ -754,7 +756,20 @@
 		target = <&disp_ovl0>;
 		__overlay__ {
 			compatible = "mediatek,mt6739-disp-ovl";
-			clocks = <&mmsys_config 12>;
+			clocks = <&mmsys_config 0>,  /* SMI_COMMON */
+				 <&mmsys_config 1>,  /* SMI_LARB0 */
+				 <&mmsys_config 2>,  /* GALS_COMM0 */
+				 <&mmsys_config 3>,  /* GALS_COMM1 */
+				 <&mmsys_config 12>, /* DISP_OVL0 */
+				 <&mmsys_config 13>, /* DISP_RDMA0 */
+				 <&mmsys_config 15>, /* DISP_COLOR0 */
+				 <&mmsys_config 16>, /* DISP_CCORR0 */
+				 <&mmsys_config 17>, /* DISP_AAL0 */
+				 <&mmsys_config 18>, /* DISP_GAMMA0 */
+				 <&mmsys_config 19>, /* DISP_DITHER0 */
+				 <&mmsys_config 20>, /* DSI_MM_CLOCK */
+				 <&mmsys_config 21>, /* DSI_INTERF */
+				 <&mmsys_config 24>; /* F26M_HRT */
 			power-domains = <&scpsys 0>;
 		};
 	};
@@ -1325,8 +1340,6 @@
 	fragment@53 {
 		target-path = "/mdp_rdma0@14004000";
 		__overlay__ {
-			/delete-property/ clocks;
-			/delete-property/ clock-names;
 			iommus = <&m4u 3>, <&m4u 5>; /* LARB0: MDP_RDMA0, MDP_WROT0 */
 		};
 	};

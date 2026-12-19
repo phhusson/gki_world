@@ -102,6 +102,6 @@ exec "$ROOT/global/harness/linux/build-setup.sh" \
 	--firmware-yaml "$ROOT/device/ktouch/i9/firmware.yaml" \
 	--bin "$ROOT/soc/mediatek/mt6739/gnss/extract-dsp-fw" \
 	--early-sh "$ROOT/device/ktouch/i9/harness/early.sh" \
-	--cmdline "nokaslr mem_sleep_default=deep clk_ignore_unused loglevel=7" \
+	--cmdline "nokaslr mem_sleep_default=deep loglevel=7" \
 	--out "$OUT" \
 	$FW_ARGS

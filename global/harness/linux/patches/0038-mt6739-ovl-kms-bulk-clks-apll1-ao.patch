@@ -1,0 +1,65 @@
+diff --git a/drivers/clk/mediatek/clk-mt6739.c b/drivers/clk/mediatek/clk-mt6739.c
+--- a/drivers/clk/mediatek/clk-mt6739.c
++++ b/drivers/clk/mediatek/clk-mt6739.c
+@@ -328,7 +328,7 @@ static const struct mtk_pll_data mt6739_plls[] = {
+ 	MT6739_PLL(CLK_APMIXED_MSDCPLL, "msdcpll", 0x250, 0x25c,
+ 		   PLL_AO, 0x254, 0x254),
+ 	MT6739_PLL(CLK_APMIXED_APLL1, "apll1", 0x270, 0x27c,
+-		   0, 0x274, 0x274),
++		   PLL_AO, 0x274, 0x274),
+ };
+ 
+ static int clk_mt6739_apmixed_probe(struct platform_device *pdev)
+diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+--- a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
++++ b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+@@ -101,7 +101,8 @@ struct mt6739_ovl_drm {
+ 	struct drm_connector connector;
+ 	struct mt6739_ovl_plane planes[MT6739_OVL_NUM_LAYERS];
+ 	void __iomem *regs;
+-	struct clk *clk;
++	struct clk_bulk_data *clks;
++	int num_clks;
+ 	int irq;
+ 	u32 width;
+ 	u32 height;
+@@ -652,9 +653,9 @@ static int mt6739_ovl_probe(struct platform_device *pdev)
+ 	if (IS_ERR(ovl->regs))
+ 		return PTR_ERR(ovl->regs);
+ 
+-	ovl->clk = devm_clk_get_optional(dev, NULL);
+-	if (IS_ERR(ovl->clk))
+-		ovl->clk = NULL;
++	ovl->num_clks = devm_clk_bulk_get_all(dev, &ovl->clks);
++	if (ovl->num_clks < 0)
++		return ovl->num_clks;
+ 
+ 	roi = readl(ovl->regs + OVL_ROI_SIZE);
+ 	ovl->width = roi & 0x1fff;
+@@ -684,7 +685,7 @@ static int mt6739_ovl_probe(struct platform_device *pdev)
+ 	if (ret < 0)
+ 		goto err_pm;
+ 
+-	ret = clk_prepare_enable(ovl->clk);
++	ret = clk_bulk_prepare_enable(ovl->num_clks, ovl->clks);
+ 	if (ret)
+ 		goto err_pm_put;
+ 
+@@ -797,7 +798,7 @@ static int mt6739_ovl_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ err_clk:
+-	clk_disable_unprepare(ovl->clk);
++	clk_bulk_disable_unprepare(ovl->num_clks, ovl->clks);
+ err_pm_put:
+ 	pm_runtime_put_sync(dev);
+ err_pm:
+@@ -823,7 +824,7 @@ static void mt6739_ovl_remove(struct platform_device *pdev)
+ 		}
+ 	}
+ 
+-	clk_disable_unprepare(ovl->clk);
++	clk_bulk_disable_unprepare(ovl->num_clks, ovl->clks);
+ 	pm_runtime_put_sync(&pdev->dev);
+ 	pm_runtime_disable(&pdev->dev);
+ }
