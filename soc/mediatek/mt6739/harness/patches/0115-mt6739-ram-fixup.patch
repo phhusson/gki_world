@@ -1,0 +1,146 @@
+diff --git a/board/mediatek/mt6739/board.c b/board/mediatek/mt6739/board.c
+--- a/board/mediatek/mt6739/board.c
++++ b/board/mediatek/mt6739/board.c
+@@ -15,6 +15,7 @@
+ #include <env.h>
+ #include <fastboot.h>
+ #include <i2c.h>
++#include <fdt_support.h>
+ #include <linux/libfdt.h>
+ #include <init.h>
+ #include <log.h>
+@@ -32,6 +33,9 @@
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
++static u64 gkiw_ram_base;
++static u64 gkiw_ram_size;
++
+ #if CONFIG_IS_ENABLED(GKIW_BRINGUP_BEACONS)
+ #define MTK_WDT_BASE		0x10007000
+ #define MTK_WDT_MODE		0x00
+@@ -219,6 +223,101 @@
+ }
+ 
+ /*
++ * LK already detects the installed DRAM and patches /memory in the device
++ * tree it leaves at tags_addr (0x44000000).  The boot image's second-stage
++ * DTB still carries the bringup floor (512 MiB), so copy the real bank from
++ * LK's tree and use it to fix up the Linux /memory node.  This handles both
++ * 2 GiB and 3 GiB board variants without hard-coding a size.
++ */
++static void gkiw_detect_lk_ram(void)
++{
++	const void *fdt = (const void *)0x44000000;
++	const fdt32_t *reg;
++	const char *name;
++	u64 base, size;
++	int node, off, len, ac, sc;
++
++	if (fdt_check_header(fdt))
++		return;
++
++	ac = fdt_address_cells(fdt, 0);
++	sc = fdt_size_cells(fdt, 0);
++	if (ac < 1 || ac > 2 || sc < 1 || sc > 2)
++		return;
++
++	off = -1;
++	fdt_for_each_subnode(node, fdt, 0) {
++		name = fdt_get_name(fdt, node, NULL);
++		if (name && !strncmp(name, "memory", 6)) {
++			off = node;
++			break;
++		}
++	}
++	if (off < 0)
++		return;
++
++	reg = fdt_getprop(fdt, off, "reg", &len);
++	if (!reg || len < 4 * (ac + sc))
++		return;
++
++	if (ac == 2)
++		base = ((u64)fdt32_to_cpu(reg[0]) << 32) |
++		       fdt32_to_cpu(reg[1]);
++	else
++		base = fdt32_to_cpu(reg[0]);
++	reg += ac;
++	if (sc == 2)
++		size = ((u64)fdt32_to_cpu(reg[0]) << 32) |
++		       fdt32_to_cpu(reg[1]);
++	else
++		size = fdt32_to_cpu(reg[0]);
++
++	if (!size)
++		return;
++
++	gkiw_ram_base = base;
++	gkiw_ram_size = size;
++}
++
++int ft_board_setup(void *blob, struct bd_info *bd)
++{
++	int ret;
++
++	if (!gkiw_ram_size)
++		gkiw_detect_lk_ram();
++	if (!gkiw_ram_size)
++		return 0;
++
++	printf("gkiw: Linux memory 0x%llx..0x%llx (%llu MiB)\n",
++	       (unsigned long long)gkiw_ram_base,
++	       (unsigned long long)(gkiw_ram_base + gkiw_ram_size - 1),
++	       (unsigned long long)(gkiw_ram_size >> 20));
++
++	ret = fdt_fixup_memory(blob, gkiw_ram_base, gkiw_ram_size);
++	if (ret)
++		return ret;
++
++	/* Keep a single "/memory" node even when the source DTB used memory@... */
++	for (;;) {
++		int node, found = -1;
++
++		fdt_for_each_subnode(node, blob, 0) {
++			const char *name = fdt_get_name(blob, node, NULL);
++
++			if (name && !strncmp(name, "memory@", 7)) {
++				found = node;
++				break;
++			}
++		}
++		if (found < 0)
++			break;
++		fdt_del_node(blob, found);
++	}
++
++	return 0;
++}
++
++/*
+  * LK puts the MTK efuse devinfo in /chosen/atag,devinfo in the DTB it passes
+  * at tags_addr (0x44000000).  The property is { u32 data_size; u32 data[]; }
+  * in native endian; data[10] carries 0x56ab0000 | HRID size, and the HRID
+@@ -768,6 +867,8 @@
+ 	/* Address of the ATAG/boot parameters block passed to Linux. */
+ 	gd->bd->bi_boot_params = CFG_SYS_SDRAM_BASE + 0x100;
+ 
++	gkiw_detect_lk_ram();
++
+ 	/* Blue: board_init reached, C framebuffer write works. */
+ 	gkiw_usb_stage(1);
+ 
+@@ -779,6 +880,13 @@
+ 	/* Cyan: board_late_init reached. */
+ 	gkiw_usb_stage(2);
+ 
++	if (gkiw_ram_size)
++		printf("gkiw: LK RAM 0x%llx, %llu MiB (U-Boot uses the 512 MiB floor)\n",
++		       (unsigned long long)gkiw_ram_base,
++		       (unsigned long long)(gkiw_ram_size >> 20));
++	else
++		printf("gkiw: no DRAM size in LK FDT\n");
++
+ #if CONFIG_IS_ENABLED(CONSOLE_RECORD)
+ 	/* Start a clean recording for the fastboot session and crash log. */
+ 	console_record_reset_enable();
