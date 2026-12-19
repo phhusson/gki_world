@@ -1,0 +1,96 @@
+diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
+index 2a0ab553c..d090edf79 100644
+--- a/drivers/media/platform/qcom/venus/core.c
++++ b/drivers/media/platform/qcom/venus/core.c
+@@ -792,6 +792,42 @@ static const struct venus_resources msm8939_res = {
+ 	.enc_nodename = "video-encoder",
+ };
+ 
++static const struct freq_tbl msm8937_freq_table[] = {
++	{ 352800, 360000000 },	/* 1080p @ 30 + 720p @ 30 */
++	{ 244800, 320000000 },	/* 1080p @ 30 */
++	{ 194400, 308571428 },
++	{ 108000, 240000000 },	/* 720p @ 30 */
++	{  48000, 166150000 },
++};
++
++static const struct reg_val msm8937_reg_preset[] = {
++	{ 0xe0020, 0x05555556 },
++	{ 0xe0024, 0x05555556 },
++	{ 0x80124, 0x00000003 },
++};
++
++static const struct venus_resources msm8937_res = {
++	.freq_tbl = msm8937_freq_table,
++	.freq_tbl_size = ARRAY_SIZE(msm8937_freq_table),
++	.reg_tbl = msm8937_reg_preset,
++	.reg_tbl_size = ARRAY_SIZE(msm8937_reg_preset),
++	.clks = { "core", "iface", "bus", "tbu" },
++	.clks_num = 4,
++	.vcodec_clks = { "vcodec0_core" },
++	.vcodec_clks_num = 1,
++	.vcodec_pmdomains = (const char *[]) { "venus", "vcodec0" },
++	.vcodec_pmdomains_num = 2,
++	.max_load = 352800,
++	.hfi_version = HFI_VERSION_3XX,
++	.vmem_id = VIDC_RESOURCE_NONE,
++	.vmem_size = 0,
++	.vmem_addr = 0,
++	.dma_mask = 0xddc00000 - 1,
++	.fwname = "qcom/venus-3.0/venus.mdt",
++	.dec_nodename = "video-decoder",
++	.enc_nodename = "video-encoder",
++};
++
+ static const struct freq_tbl msm8996_freq_table[] = {
+ 	{ 1944000, 520000000 },	/* 4k UHD @ 60 (decode only) */
+ 	{  972000, 520000000 },	/* 4k UHD @ 30 */
+@@ -1232,6 +1268,7 @@ static const struct venus_resources qcm2290_res = {
+ 
+ static const struct of_device_id venus_dt_match[] = {
+ 	{ .compatible = "qcom,msm8916-venus", .data = &msm8916_res, },
++	{ .compatible = "qcom,msm8937-venus", .data = &msm8937_res, },
+ 	{ .compatible = "qcom,msm8939-venus", .data = &msm8939_res, },
+ 	{ .compatible = "qcom,msm8996-venus", .data = &msm8996_res, },
+ 	{ .compatible = "qcom,msm8998-venus", .data = &msm8998_res, },
+diff --git a/drivers/media/platform/qcom/venus/hfi_cmds.c b/drivers/media/platform/qcom/venus/hfi_cmds.c
+index 3ae063094..97d70be91 100644
+--- a/drivers/media/platform/qcom/venus/hfi_cmds.c
++++ b/drivers/media/platform/qcom/venus/hfi_cmds.c
+@@ -1177,6 +1177,17 @@ pkt_session_set_property_3xx(struct hfi_session_set_property_pkt *pkt,
+ 	case HFI_PROPERTY_PARAM_VDEC_CONTINUE_DATA_TRANSFER:
+ 		/* for 3xx fw version session_continue is used */
+ 		break;
++	case HFI_PROPERTY_PARAM_VENC_H264_TRANSFORM_8X8: {
++		/*
++		 * Same ID and payload as 4xx; venc sets it unconditionally for
++		 * H.264, so without this every 3xx encoder session fails.
++		 */
++		struct hfi_h264_8x8_transform *in = pdata, *tm = prop_data;
++
++		tm->enable_type = in->enable_type;
++		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*tm);
++		break;
++	}
+ 	default:
+ 		ret = pkt_session_set_property_1x(pkt, cookie, ptype, pdata);
+ 		break;
+diff --git a/drivers/media/platform/qcom/venus/hfi_msgs.c b/drivers/media/platform/qcom/venus/hfi_msgs.c
+index ed6b4e5e5..2471f40df 100644
+--- a/drivers/media/platform/qcom/venus/hfi_msgs.c
++++ b/drivers/media/platform/qcom/venus/hfi_msgs.c
+@@ -324,7 +324,13 @@ sys_get_prop_image_version(struct venus_core *core,
+ 	if (ret)
+ 		goto done;
+ 
+-	dev_err(dev, VDBGL "error reading F/W version\n");
++	/* msm8917/msm8937/msm8953 ship "VIDEO.VE_ULT.3.1-00025" style images */
++	ret = sscanf(img_ver, "14:VIDEO.VE_ULT.%u.%u-%u",
++		     &core->venus_ver.major, &core->venus_ver.minor, &core->venus_ver.rev);
++	if (ret)
++		goto done;
++
++	dev_err(dev, VDBGL "error reading F/W version (%.32s)\n", img_ver);
+ 	return;
+ 
+ done:

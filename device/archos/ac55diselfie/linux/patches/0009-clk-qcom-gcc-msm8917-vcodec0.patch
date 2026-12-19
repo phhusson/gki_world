@@ -1,0 +1,47 @@
+diff --git a/drivers/clk/qcom/gcc-msm8917.c b/drivers/clk/qcom/gcc-msm8917.c
+index 2f561a950..b6145223e 100644
+--- a/drivers/clk/qcom/gcc-msm8917.c
++++ b/drivers/clk/qcom/gcc-msm8917.c
+@@ -715,6 +715,19 @@ static const struct clk_parent_data gcc_cpp_data[] = {
+ 	{ .hw = &gpll6.hw },
+ };
+ 
++/*
++ * MSM8937 VCODEC0_CFG_RCGR selects GPLL6 with source 2, not 3 as CPP does:
++ * the downstream msm8937 table programs div_src_val 0x20c/0x208/0x206/0x205
++ * for its 166.15/240/308.57/360 MHz GPLL6 rates.  With source 3 the RCG
++ * switches to a dead input, the root never updates and the Venus core
++ * clock stops ("rcg didn't update its configuration").
++ */
++static const struct parent_map gcc_vcodec0_map_msm8937[] = {
++	{ P_XO, 0 },
++	{ P_GPLL0, 1 },
++	{ P_GPLL6, 2 },
++};
++
+ static const struct freq_tbl ftbl_cpp_clk_src[] = {
+ 	F(133330000, P_GPLL0, 6, 0, 0),
+ 	F(160000000, P_GPLL0, 5, 0, 0),
+@@ -3276,7 +3289,12 @@ static struct clk_branch gcc_venus0_axi_clk = {
+ 
+ static struct clk_branch gcc_venus0_core0_vcodec0_clk = {
+ 	.halt_reg = 0x4c02c,
+-	.halt_check = BRANCH_HALT,
++	/*
++	 * venus_core0_gdsc is HW_CTRL: the core powers itself up on demand, so
++	 * the CBCR reports CLK_OFF until the firmware starts using it (same as
++	 * msm8953).
++	 */
++	.halt_check = BRANCH_HALT_SKIP,
+ 	.clkr = {
+ 		.enable_reg = 0x4c02c,
+ 		.enable_mask = BIT(0),
+@@ -4101,7 +4119,7 @@ static void msm8937_clock_override(void)
+ 	/*
+ 	 * Set below clocks for use specific msm8937 parent map.
+ 	 */
+-	vcodec0_clk_src.parent_map = gcc_cpp_map;
++	vcodec0_clk_src.parent_map = gcc_vcodec0_map_msm8937;
+ 	vcodec0_clk_src.clkr.hw.init = &vcodec0_clk_src_init_msm8937;
+ 
+ 	/*

@@ -716,7 +716,52 @@
 	status = "okay";
 };
 
+&venus_mem {
+	alignment = <0x0 0x400000>;
+	size = <0x0 0x800000>;
+	status = "okay";
+};
+
+/*
+ * Mark VENUS_NS as a v1 secure context, like msm8916/msm8939 do.  For
+ * "qcom,msm-iommu-v1-sec" qcom_iommu still programs the bank normally;
+ * the only effect is that probe runs qcom_iommu_sec_ptbl_init() and hands
+ * TZ its secure page-table pool.  Without that, TZ cannot set up the
+ * venus_fw secure context and PAS_AUTH_AND_RESET(9) fails with
+ * QCOM_SCM_EINVAL_ARG.  (On msm8916 the GPU's qcom_iommu also triggers
+ * this; on msm8937 the GPU sits behind arm-smmu, so nothing else does.)
+ */
+&apps_iommu {
+	iommu-ctx@16000 {
+		compatible = "qcom,msm-iommu-v1-sec";
+	};
+};
+
 &soc {
+	venus: video-codec@1d00000 {
+		compatible = "qcom,msm8937-venus";
+		reg = <0x01d00000 0xff000>;
+		interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&gcc VENUS_GDSC>,
+				<&gcc VENUS_CORE0_GDSC>;
+		power-domain-names = "venus", "vcodec0";
+		clocks = <&gcc GCC_VENUS0_VCODEC0_CLK>,
+			 <&gcc GCC_VENUS0_AHB_CLK>,
+			 <&gcc GCC_VENUS0_AXI_CLK>,
+			 <&gcc GCC_VENUS_TBU_CLK>,
+			 <&gcc GCC_VENUS0_CORE0_VCODEC0_CLK>;
+		clock-names = "core", "iface", "bus", "tbu", "vcodec0_core";
+		iommus = <&apps_iommu 0x16>;
+		memory-region = <&venus_mem>;
+
+		video-decoder {
+			compatible = "venus-decoder";
+		};
+
+		video-encoder {
+			compatible = "venus-encoder";
+		};
+	};
 	lpass: remoteproc@c200000 {
 		compatible = "qcom,msm8953-adsp-pil";
 		reg = <0x0c200000 0x100>;

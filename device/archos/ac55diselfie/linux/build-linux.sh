@@ -205,12 +205,15 @@ fi
 cat > "$TMP/root/bin/gkiw-wcnss-up" <<'SH'
 #!/bin/sh
 set -eu
-mkdir -p /tmp/modem /tmp/persist /tmp/system /lib/firmware/wlan/prima /lib/firmware/qcom
+mkdir -p /tmp/modem /tmp/persist /tmp/system /lib/firmware/wlan/prima /lib/firmware/qcom /lib/firmware/qcom/venus-3.0
 mountpoint -q /tmp/modem 2>/dev/null || mount -t vfat -o ro /dev/mmcblk0p1 /tmp/modem
 mountpoint -q /tmp/persist 2>/dev/null || mount -t ext4 -o ro /dev/mmcblk0p26 /tmp/persist
 mountpoint -q /tmp/system 2>/dev/null || mount -t ext4 -o ro /dev/mmcblk0p24 /tmp/system
 for f in /tmp/modem/image/wcnss.* /tmp/modem/image/adsp.*; do
 	[ -e "$f" ] && ln -sf "$f" /lib/firmware/
+done
+for f in /tmp/modem/image/venus.*; do
+	[ -e "$f" ] && ln -sf "$f" /lib/firmware/qcom/venus-3.0/
 done
 ln -sf /tmp/persist/WCNSS_qcom_wlan_nv.bin /lib/firmware/wlan/prima/WCNSS_qcom_wlan_nv.bin
 if [ -e /tmp/persist/sensors/sns.reg ]; then
