@@ -56,6 +56,7 @@ index 000000000..15b4ad75c
 +#include <linux/delay.h>
 +#include <linux/etherdevice.h>
 +#include <linux/file.h>
++#include <linux/firmware.h>
 +#include <linux/fs.h>
 +#include <linux/ieee80211.h>
 +#include <linux/interrupt.h>
@@ -1091,46 +1092,36 @@ index 000000000..15b4ad75c
 +
 +static int wifi_load_firmware(struct mt6739_wifi *w)
 +{
-+	const char *path = "/ro_vendor/firmware/WIFI_RAM_CODE_6755";
-+	struct file *f;
-+	loff_t size, rpos = 0;
-+	u8 *buf;
++	const char *fw_name = "WIFI_RAM_CODE_6755";
++	const struct firmware *fw;
++	const u8 *buf;
++	size_t size;
 +	const struct mtkw_hdr *hdr;
 +	u32 nsec, i, start_addr = 0x0006a000;
 +	u8 start_pkt[24];
 +	int ret;
 +
-+	f = filp_open(path, O_RDONLY, 0);
-+	if (IS_ERR(f)) {
-+		dev_err(w->dev, "open %s failed: %ld\n", path, PTR_ERR(f));
-+		return PTR_ERR(f);
++	ret = request_firmware(&fw, fw_name, w->dev);
++	if (ret) {
++		dev_err(w->dev, "request_firmware %s failed: %d\n", fw_name, ret);
++		return ret;
 +	}
-+	size = i_size_read(file_inode(f));
++	buf = fw->data;
++	size = fw->size;
 +	if (size < sizeof(*hdr)) {
-+		filp_close(f, NULL);
++		release_firmware(fw);
 +		return -EINVAL;
 +	}
-+	buf = vmalloc(size);
-+	if (!buf) {
-+		filp_close(f, NULL);
-+		return -ENOMEM;
-+	}
-+	if (kernel_read(f, buf, size, &rpos) != size) {
-+		filp_close(f, NULL);
-+		vfree(buf);
-+		return -EIO;
-+	}
-+	filp_close(f, NULL);
 +
 +	hdr = (const struct mtkw_hdr *)buf;
 +	if (memcmp(hdr->magic, "MTKW", 4) != 0) {
 +		dev_err(w->dev, "bad FW magic: %4ph\n", hdr->magic);
-+		vfree(buf);
++		release_firmware(fw);
 +		return -EINVAL;
 +	}
 +	nsec = le32_to_cpu(hdr->num_sections);
-+	dev_info(w->dev, "loading %s: nsec=%u ver=%#x size=%lld\n",
-+		 path, nsec, le32_to_cpu(hdr->version), (long long)size);
++	dev_info(w->dev, "loading %s: nsec=%u ver=%#x size=%zu\n",
++		 fw_name, nsec, le32_to_cpu(hdr->version), size);
 +
 +	for (i = 0; i < nsec; i++) {
 +		const struct mtkw_section *s =
@@ -1142,16 +1133,16 @@ index 000000000..15b4ad75c
 +		if (i == 0)
 +			start_addr = dest;
 +		if ((u64)foff + slen > (u64)size) {
-+			vfree(buf);
++			release_firmware(fw);
 +			return -EINVAL;
 +		}
 +		ret = wifi_download_section(w, dest, buf + foff, slen);
 +		if (ret) {
-+			vfree(buf);
++			release_firmware(fw);
 +			return ret;
 +		}
 +	}
-+	vfree(buf);
++	release_firmware(fw);
 +
 +	(void)readl(w->base + HIF_WHISR);
 +	msleep(5);
@@ -2309,6 +2300,7 @@ index 000000000..639e4a20c
 +#include <linux/arm-smccc.h>
 +#include <linux/delay.h>
 +#include <linux/device.h>
++#include <linux/firmware.h>
 +#include <linux/fs.h>
 +#include <linux/file.h>
 +#include <linux/io.h>
@@ -2718,59 +2710,47 @@ index 000000000..639e4a20c
 +	return 0;
 +}
 +
-+static int consys_download_patch_file(struct mt6739_consys *c, const char *path,
++static int consys_download_patch_file(struct mt6739_consys *c, const char *name,
 +				      bool is_first, bool is_final)
 +{
-+	struct file *f;
-+	loff_t size, pos = 28;	/* Skip 28-byte (0x1c) MediaTek ROMv2 patch header */
-+	u8 *buf, *chunk;
++	const struct firmware *fw;
++	size_t size, pos = 28;	/* Skip 28-byte (0x1c) MediaTek ROMv2 patch header */
++	const u8 *buf;
++	u8 *chunk;
 +	const int max_frag = 1000;
 +	u32 addr;
 +	int ret = 0, frag = 0;
 +
-+	f = filp_open(path, O_RDONLY, 0);
-+	if (IS_ERR(f)) {
-+		dev_err(c->dev, "open patch %s failed: %ld\n", path, PTR_ERR(f));
-+		return PTR_ERR(f);
++	ret = request_firmware(&fw, name, c->dev);
++	if (ret) {
++		dev_err(c->dev, "request_firmware %s failed: %d\n", name, ret);
++		return ret;
 +	}
-+	size = i_size_read(file_inode(f));
++	buf = fw->data;
++	size = fw->size;
 +	if (size <= 28) {
-+		filp_close(f, NULL);
++		release_firmware(fw);
 +		return -EINVAL;
 +	}
-+	buf = vmalloc(size);
 +	chunk = kmalloc(1 + max_frag, GFP_KERNEL);
-+	if (!buf || !chunk) {
-+		vfree(buf);
-+		kfree(chunk);
-+		filp_close(f, NULL);
++	if (!chunk) {
++		release_firmware(fw);
 +		return -ENOMEM;
-+	}
-+	{
-+		loff_t rpos = 0;
-+		ssize_t rd = kernel_read(f, buf, size, &rpos);
-+
-+		filp_close(f, NULL);
-+		if (rd != size) {
-+			vfree(buf);
-+			kfree(chunk);
-+			return -EIO;
-+		}
 +	}
 +
 +	/* Target address from ROMv2 header bytes 0x19..0x1b: {0x00, b1, b2, b3} */
 +	addr = ((u32)buf[0x19] << 8) | ((u32)buf[0x1a] << 16) | ((u32)buf[0x1b] << 24);
-+	dev_info(c->dev, "downloading patch %s (seq=%u/%u addr=%#x payload=%lld)\n",
-+		 path, buf[0x18] & 0xf, buf[0x18] >> 4, addr, (long long)(size - 30));
++	dev_info(c->dev, "downloading patch %s (seq=%u/%u addr=%#x payload=%zu)\n",
++		 name, buf[0x18] & 0xf, buf[0x18] >> 4, addr, size - 30);
 +	ret = consys_set_patch_addr(c, addr);
 +	if (ret) {
-+		vfree(buf);
 +		kfree(chunk);
++		release_firmware(fw);
 +		return ret;
 +	}
 +
 +	while (pos < size) {
-+		int n = min_t(loff_t, max_frag, size - pos);
++		int n = min_t(size_t, max_frag, size - pos);
 +		u8 flag, evt[16];
 +		int elen;
 +
@@ -2791,7 +2771,7 @@ index 000000000..639e4a20c
 +			       flag == 0x03 ? 6000 : 2000);
 +		if (elen < 5 || evt[4] != 0x00) {
 +			dev_err(c->dev, "patch %s frag %d (flag=%u) failed: elen=%d evt=%*ph\n",
-+				path, frag, flag, elen, max(0, min(elen, 8)), evt);
++				name, frag, flag, elen, max(0, min(elen, 8)), evt);
 +			ret = -EIO;
 +			break;
 +		}
@@ -2800,9 +2780,9 @@ index 000000000..639e4a20c
 +	}
 +
 +	if (!ret)
-+		dev_info(c->dev, "patch %s OK (%d frags)\n", path, frag);
-+	vfree(buf);
++		dev_info(c->dev, "patch %s OK (%d frags)\n", name, frag);
 +	kfree(chunk);
++	release_firmware(fw);
 +	return ret;
 +}
 +
@@ -2956,7 +2936,7 @@ index 000000000..639e4a20c
 +
 +	/* 10. Download BOTH ROMv2 patch sections in order:
 +	 *     seq 1 (1_1 -> 0xf00a0000), WMT RESET, then seq 2 (1_0 -> 0x00060000), WMT RESET */
-+	ret = consys_download_patch_file(c, "/ro_vendor/firmware/ROMv2_lm_patch_1_1_hdr.bin", true, true);
++	ret = consys_download_patch_file(c, "ROMv2_lm_patch_1_1_hdr.bin", true, true);
 +	if (ret)
 +		return ret;
 +	{
@@ -2968,7 +2948,7 @@ index 000000000..639e4a20c
 +		if (ret < 0)
 +			return ret;
 +	}
-+	ret = consys_download_patch_file(c, "/ro_vendor/firmware/ROMv2_lm_patch_1_0_hdr.bin", true, true);
++	ret = consys_download_patch_file(c, "ROMv2_lm_patch_1_0_hdr.bin", true, true);
 +	if (ret)
 +		return ret;
 +	{

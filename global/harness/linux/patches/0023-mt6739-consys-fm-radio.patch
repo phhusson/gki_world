@@ -195,38 +195,29 @@ diff --git a/drivers/soc/mediatek/mt6739-consys.c b/drivers/soc/mediatek/mt6739-
 +	return -ETIMEDOUT;
 +}
 +
-+static int fm_download_bin(struct mt6739_consys *c, u8 op, const char *path)
++static int fm_download_bin(struct mt6739_consys *c, u8 op, const char *name)
 +{
-+	struct file *f;
-+	loff_t pos = 0;
-+	ssize_t sz;
-+	u8 *buf, *seg;
++	const struct firmware *fw;
++	const u8 *buf;
++	size_t sz;
++	u8 *seg;
 +	int nseg, i, ret = 0;
 +
-+	f = filp_open(path, O_RDONLY, 0);
-+	if (IS_ERR(f)) {
-+		dev_err(c->dev, "FM: cannot open %s (%ld)\n", path, PTR_ERR(f));
-+		return PTR_ERR(f);
++	ret = request_firmware(&fw, name, c->dev);
++	if (ret) {
++		dev_err(c->dev, "FM: request_firmware %s failed (%d)\n", name, ret);
++		return ret;
 +	}
-+	sz = i_size_read(file_inode(f));
-+	if (sz <= 0 || sz > 65536) {
-+		filp_close(f, NULL);
++	buf = fw->data;
++	sz = fw->size;
++	if (!sz || sz > 65536) {
++		release_firmware(fw);
 +		return -EINVAL;
 +	}
-+	buf = kmalloc(sz, GFP_KERNEL);
 +	seg = kmalloc(2 + 512, GFP_KERNEL);
-+	if (!buf || !seg) {
-+		kfree(buf);
-+		kfree(seg);
-+		filp_close(f, NULL);
++	if (!seg) {
++		release_firmware(fw);
 +		return -ENOMEM;
-+	}
-+	ret = kernel_read(f, buf, sz, &pos);
-+	filp_close(f, NULL);
-+	if (ret != sz) {
-+		kfree(buf);
-+		kfree(seg);
-+		return -EIO;
 +	}
 +
 +	nseg = DIV_ROUND_UP(sz, 512);
@@ -242,8 +233,8 @@ diff --git a/drivers/soc/mediatek/mt6739-consys.c b/drivers/soc/mediatek/mt6739-
 +			break;
 +		ret = 0;
 +	}
-+	kfree(buf);
 +	kfree(seg);
++	release_firmware(fw);
 +	return ret;
 +}
 +
@@ -293,10 +284,10 @@ diff --git a/drivers/soc/mediatek/mt6739-consys.c b/drivers/soc/mediatek/mt6739-
 +	fm_set_bits(c, 0x61, 0xfffc, 0x0000);
 +
 +	/* Download DSP patch and coefficient tables */
-+	ret = fm_download_bin(c, 0x12, "/ro_vendor/firmware/mt6627_fm_v1_patch.bin");
++	ret = fm_download_bin(c, 0x12, "mt6627_fm_v1_patch.bin");
 +	if (ret)
 +		return ret;
-+	ret = fm_download_bin(c, 0x13, "/ro_vendor/firmware/mt6627_fm_v1_coeff.bin");
++	ret = fm_download_bin(c, 0x13, "mt6627_fm_v1_coeff.bin");
 +	if (ret)
 +		return ret;
 +
