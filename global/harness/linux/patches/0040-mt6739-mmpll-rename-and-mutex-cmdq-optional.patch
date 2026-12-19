@@ -1,0 +1,52 @@
+diff --git a/drivers/clk/mediatek/clk-mt6739.c b/drivers/clk/mediatek/clk-mt6739.c
+--- a/drivers/clk/mediatek/clk-mt6739.c
++++ b/drivers/clk/mediatek/clk-mt6739.c
+@@ -328,13 +328,12 @@ static const struct mtk_pll_data mt6739_plls[] = {
+ 	MT6739_PLL(CLK_APMIXED_MSDCPLL, "msdcpll", 0x250, 0x25c,
+ 		   PLL_AO, 0x254, 0x254),
+ 	/*
+-	 * Live dump of 0x1000c200..0x1000c2a0 on K-Touch i9 shows 0x270 is an
+-	 * always-on 600 MHz PLL (0x40000181, PCW 0x031713b1, pwr 0x80000001),
+-	 * likely MMPLL/disp PLL rather than APLL1 (0x2a0: 0x00000187,
+-	 * 0x3c7ea932). Unpreparing 0x270 hangs SETCRTC and panel_reinit, so
+-	 * keep PLL_AO until the exact APMIXEDSYS PLL map is confirmed.
++	 * Live dump of 0x1000c200..0x1000c2a0 on K-Touch i9 confirmed 0x270 is
++	 * the always-on 600 MHz MMPLL (0x40000181, PCW 0x031713b1, pwr
++	 * 0x80000001); unpreparing it hangs SETCRTC and panel_reinit. APLL1
++	 * sits at 0x2a0 (0x00000187, PCW 0x3c7ea932) and is not yet modelled.
+ 	 */
+-	MT6739_PLL(CLK_APMIXED_APLL1, "apll1", 0x270, 0x27c,
++	MT6739_PLL(CLK_APMIXED_MMPLL, "mmpll", 0x270, 0x27c,
+ 		   PLL_AO, 0x274, 0x274),
+ };
+ 
+diff --git a/drivers/soc/mediatek/mtk-mutex.c b/drivers/soc/mediatek/mtk-mutex.c
+--- a/drivers/soc/mediatek/mtk-mutex.c
++++ b/drivers/soc/mediatek/mtk-mutex.c
+@@ -1120,9 +1120,11 @@ static int mtk_mutex_probe(struct platform_device *pdev)
+ 	mtx->addr = regs->start;
+ 
+ 	/* CMDQ is optional */
+-	ret = cmdq_dev_get_client_reg(dev, &mtx->cmdq_reg, 0);
+-	if (ret)
+-		dev_dbg(dev, "No mediatek,gce-client-reg!\n");
++	if (of_property_present(dev->of_node, "mediatek,gce-client-reg")) {
++		ret = cmdq_dev_get_client_reg(dev, &mtx->cmdq_reg, 0);
++		if (ret)
++			dev_dbg(dev, "Failed to parse mediatek,gce-client-reg!\n");
++	}
+ 
+ 	platform_set_drvdata(pdev, mtx);
+ 
+diff --git a/include/dt-bindings/clock/mediatek,mt6739-clk.h b/include/dt-bindings/clock/mediatek,mt6739-clk.h
+--- a/include/dt-bindings/clock/mediatek,mt6739-clk.h
++++ b/include/dt-bindings/clock/mediatek,mt6739-clk.h
+@@ -100,7 +100,7 @@
+ #define CLK_APMIXED_UNIVPLL		2
+ #define CLK_APMIXED_MFGPLL		3
+ #define CLK_APMIXED_MSDCPLL		4
+-#define CLK_APMIXED_APLL1		5
++#define CLK_APMIXED_MMPLL		5
+ #define CLK_APMIXED_NR_CLK		6
+ 
+ #endif /* _DT_BINDINGS_CLK_MT6739_H */
