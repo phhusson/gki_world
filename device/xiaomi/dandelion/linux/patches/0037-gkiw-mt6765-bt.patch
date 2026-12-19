@@ -1,0 +1,453 @@
+diff --git a/drivers/bluetooth/Kconfig b/drivers/bluetooth/Kconfig
+index 7df69ccb6..e36732d52 100644
+--- a/drivers/bluetooth/Kconfig
++++ b/drivers/bluetooth/Kconfig
+@@ -511,4 +511,11 @@ config BT_INTEL_PCIE
+ 
+ 	  Say Y here to compiler support for Intel Bluetooth PCIe device into
+ 	  the kernel or say M to compile it as module (btintel_pcie)
++
++config BT_MT6765
++	tristate "MediaTek MT6765 CONNSYS Bluetooth over BTIF driver"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	help
++	  Enable Bluetooth HCI transport over the MT6765 BTIF (PIO + STP)
++	  interface to the CONNSYS/CONNAC1 subsystem.
+ endmenu
+diff --git a/drivers/bluetooth/Makefile b/drivers/bluetooth/Makefile
+index 81856512d..bdda267d2 100644
+--- a/drivers/bluetooth/Makefile
++++ b/drivers/bluetooth/Makefile
+@@ -28,6 +28,7 @@ obj-$(CONFIG_BT_BCM)		+= btbcm.o
+ obj-$(CONFIG_BT_RTL)		+= btrtl.o
+ obj-$(CONFIG_BT_QCA)		+= btqca.o
+ obj-$(CONFIG_BT_MTK)		+= btmtk.o
++obj-$(CONFIG_BT_MT6765)		+= mt6765_bt.o
+ 
+ obj-$(CONFIG_BT_VIRTIO)		+= virtio_bt.o
+ obj-$(CONFIG_BT_NXPUART)	+= btnxpuart.o
+diff --git a/drivers/bluetooth/mt6765_bt.c b/drivers/bluetooth/mt6765_bt.c
+new file mode 100644
+index 000000000..9461a1a74
+--- /dev/null
++++ b/drivers/bluetooth/mt6765_bt.c
+@@ -0,0 +1,419 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6765 CONNSYS/CONNAC1 Bluetooth HCI over BTIF (PIO + STP) driver.
++ *
++ * Uses the AP BTIF block (0x1100c000) in pure PIO mode with MediaTek STP
++ * framing to talk WMT (type 4) and BT H4 HCI (type 2) to CONNSYS.
++ * Assumes CONNSYS is already powered on and has soc1_0_ram_bt_1_1_hdr.bin
++ * loaded (done by mt6765-wifi).
++ */
++
++#include <linux/clk.h>
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/kthread.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <net/bluetooth/bluetooth.h>
++#include <net/bluetooth/hci_core.h>
++
++#define BTIF_RBR		0x00
++#define BTIF_THR		0x00
++#define BTIF_IER		0x04
++#define BTIF_IIR		0x08
++#define BTIF_FIFOCTRL		0x08
++#define BTIF_FAKELCR		0x0c
++#define BTIF_LSR		0x14
++#define BTIF_SLEEP_EN		0x48
++#define BTIF_DMA_EN		0x4c
++#define BTIF_TRI_LVL		0x60
++#define BTIF_WAK		0x64
++
++#define BTIF_LSR_DR		BIT(0)
++#define BTIF_LSR_THRE		BIT(5)
++
++#define STP_TYPE_BT		0x00
++#define STP_TYPE_WMT		0x04
++#define STP_TYPE_FWLOG		0x05
++
++#define WMT_OP_FUNC_CTRL	0x06
++
++struct mt6765_bt {
++	struct device *dev;
++	void __iomem *btif;
++	struct clk *clk;
++	struct hci_dev *hdev;
++	struct task_struct *rx_thread;
++	struct mutex stp_lock;
++	struct mutex wmt_lock;
++	struct completion wmt_done;
++	bool wmt_waiting;
++	u8 wmt_expected_op;
++	u8 wmt_rx[128];
++	int wmt_rx_len;
++	bool bt_on;
++};
++
++static void btif_hw_init(struct mt6765_bt *b)
++{
++	writel(0, b->btif + BTIF_IER);
++	writel(0, b->btif + BTIF_DMA_EN);
++	writel(0, b->btif + BTIF_SLEEP_EN);
++	writel(0, b->btif + BTIF_FAKELCR);
++	writel(0x06, b->btif + BTIF_FIFOCTRL); /* CLR_TX | CLR_RX */
++	writel(0x01, b->btif + BTIF_WAK);
++	dsb(sy);
++
++	while (readl(b->btif + BTIF_LSR) & BTIF_LSR_DR)
++		(void)readl(b->btif + BTIF_RBR);
++}
++
++static int btif_tx_bytes(struct mt6765_bt *b, const u8 *buf, int len)
++{
++	int i, tries;
++
++	writel(0x01, b->btif + BTIF_WAK);
++	for (i = 0; i < len; i++) {
++		for (tries = 0; tries < 50000; tries++) {
++			if (readl(b->btif + BTIF_LSR) & BTIF_LSR_THRE)
++				break;
++			udelay(2);
++		}
++		if (tries >= 50000)
++			return -ETIMEDOUT;
++		writel(buf[i], b->btif + BTIF_THR);
++	}
++	return len;
++}
++
++static int btif_rx_byte(struct mt6765_bt *b, u8 *out, int timeout_ms)
++{
++	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
++
++	do {
++		if (readl(b->btif + BTIF_LSR) & BTIF_LSR_DR) {
++			*out = (u8)(readl(b->btif + BTIF_RBR) & 0xff);
++			return 0;
++		}
++		usleep_range(200, 500);
++	} while (time_before(jiffies, deadline));
++
++	return -ETIMEDOUT;
++}
++
++static int stp_send_pkt(struct mt6765_bt *b, u8 type, const u8 *data, u16 len)
++{
++	u8 hdr[4], ftr[2] = { 0, 0 };
++	int ret;
++
++	hdr[0] = 0x80;
++	hdr[1] = (u8)((type << 4) | ((len >> 8) & 0x0f));
++	hdr[2] = (u8)(len & 0xff);
++	hdr[3] = 0x00;
++
++	mutex_lock(&b->stp_lock);
++	ret = btif_tx_bytes(b, hdr, 4);
++	if (ret >= 0 && len)
++		ret = btif_tx_bytes(b, data, len);
++	if (ret >= 0)
++		ret = btif_tx_bytes(b, ftr, 2);
++	mutex_unlock(&b->stp_lock);
++
++	return ret < 0 ? ret : 0;
++}
++
++static int mt6765_bt_rx_thread(void *arg)
++{
++	struct mt6765_bt *b = arg;
++	u8 ch, hdr[4], ftr[2];
++	u8 *buf;
++
++	buf = kmalloc(2048, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	while (!kthread_should_stop()) {
++		u8 type;
++		u16 len;
++		int i;
++
++		if (btif_rx_byte(b, &ch, 50) < 0)
++			continue;
++		if ((ch & 0x80) == 0) {
++			dev_info_ratelimited(b->dev,
++					     "STP drop non-sync byte %#02x\n",
++					     ch);
++			continue;
++		}
++		hdr[0] = ch;
++		if (btif_rx_byte(b, &hdr[1], 100) < 0 ||
++		    btif_rx_byte(b, &hdr[2], 100) < 0 ||
++		    btif_rx_byte(b, &hdr[3], 100) < 0)
++			continue;
++
++		type = (hdr[1] >> 4) & 0x0f;
++		len = ((u16)(hdr[1] & 0x0f) << 8) | hdr[2];
++		if (len > 2048) {
++			dev_warn(b->dev,
++				 "STP bad len=%u hdr=%02x %02x %02x %02x\n",
++				 len, hdr[0], hdr[1], hdr[2], hdr[3]);
++			continue;
++		}
++
++		for (i = 0; i < len; i++) {
++			if (btif_rx_byte(b, &buf[i], 100) < 0)
++				break;
++		}
++		if (i < len)
++			continue;
++		btif_rx_byte(b, &ftr[0], 100);
++		btif_rx_byte(b, &ftr[1], 100);
++
++		if (type == STP_TYPE_WMT) {
++			if (b->wmt_waiting && len >= 2 &&
++			    buf[0] == 0x02 && buf[1] == b->wmt_expected_op) {
++				int copy = min_t(int, len, sizeof(b->wmt_rx));
++
++				memcpy(b->wmt_rx, buf, copy);
++				b->wmt_rx_len = copy;
++				b->wmt_waiting = false;
++				complete(&b->wmt_done);
++			} else {
++				dev_info(b->dev, "WMT async len=%u: %*ph\n",
++					 len, min_t(int, len, 16), buf);
++			}
++		} else if (type == STP_TYPE_BT && b->hdev && len > 1) {
++			struct sk_buff *skb = bt_skb_alloc(len - 1, GFP_KERNEL);
++
++			if (skb) {
++				hci_skb_pkt_type(skb) = buf[0];
++				skb_put_data(skb, buf + 1, len - 1);
++				hci_recv_frame(b->hdev, skb);
++			}
++		} else if (type == STP_TYPE_FWLOG) {
++			dev_info(b->dev, "FWLOG len=%u: %*pE\n",
++				 len, min_t(int, len, 128), buf);
++		} else {
++			dev_info(b->dev, "STP rx type=%u len=%u: %*ph\n",
++				 type, len, min_t(int, len, 24), buf);
++		}
++	}
++
++	kfree(buf);
++	return 0;
++}
++
++static int mt6765_wmt_cmd(struct mt6765_bt *b, u8 op, const u8 *param,
++			  u16 plen, u8 *evt, int evt_max, int timeout_ms)
++{
++	u8 *pkt;
++	int ret;
++
++	pkt = kmalloc(4 + plen, GFP_KERNEL);
++	if (!pkt)
++		return -ENOMEM;
++
++	pkt[0] = 0x01; /* WMT CMD */
++	pkt[1] = op;
++	pkt[2] = plen & 0xff;
++	pkt[3] = (plen >> 8) & 0xff;
++	if (plen)
++		memcpy(pkt + 4, param, plen);
++
++	mutex_lock(&b->wmt_lock);
++	reinit_completion(&b->wmt_done);
++	b->wmt_expected_op = op;
++	b->wmt_rx_len = 0;
++	b->wmt_waiting = true;
++
++	ret = stp_send_pkt(b, STP_TYPE_WMT, pkt, 4 + plen);
++	kfree(pkt);
++	if (ret) {
++		b->wmt_waiting = false;
++		mutex_unlock(&b->wmt_lock);
++		return ret;
++	}
++
++	if (!wait_for_completion_timeout(&b->wmt_done,
++					 msecs_to_jiffies(timeout_ms))) {
++		b->wmt_waiting = false;
++		dev_warn(b->dev, "WMT op=0x%02x timeout (LSR=0x%x)\n",
++			 op, readl(b->btif + BTIF_LSR));
++		mutex_unlock(&b->wmt_lock);
++		return -ETIMEDOUT;
++	}
++
++	ret = min(b->wmt_rx_len, evt_max);
++	if (evt && ret > 0)
++		memcpy(evt, b->wmt_rx, ret);
++	mutex_unlock(&b->wmt_lock);
++	return ret;
++}
++
++static int mt6765_bt_func_ctrl(struct mt6765_bt *b, bool on)
++{
++	u8 param[2] = { 0x00, on ? 0x01 : 0x00 }; /* subsys 0 = BT */
++	u8 evt[16];
++	int elen;
++
++	elen = mt6765_wmt_cmd(b, WMT_OP_FUNC_CTRL, param, sizeof(param),
++			      evt, sizeof(evt), 3000);
++	if (elen < 0)
++		return elen;
++
++	dev_info(b->dev, "WMT FUNC_CTRL BT %s evt len=%d: %*ph\n",
++		 on ? "ON" : "OFF", elen, elen, evt);
++	if (elen >= 5 && evt[4] != 0x00)
++		return -EIO;
++	return 0;
++}
++
++static int mt6765_hci_open(struct hci_dev *hdev)
++{
++	struct mt6765_bt *b = hci_get_drvdata(hdev);
++	int ret;
++
++	ret = mt6765_bt_func_ctrl(b, true);
++	if (!ret)
++		b->bt_on = true;
++	return ret;
++}
++
++static int mt6765_hci_close(struct hci_dev *hdev)
++{
++	struct mt6765_bt *b = hci_get_drvdata(hdev);
++
++	if (b->bt_on) {
++		mt6765_bt_func_ctrl(b, false);
++		b->bt_on = false;
++	}
++	return 0;
++}
++
++static int mt6765_hci_flush(struct hci_dev *hdev)
++{
++	return 0;
++}
++
++static int mt6765_hci_send(struct hci_dev *hdev, struct sk_buff *skb)
++{
++	struct mt6765_bt *b = hci_get_drvdata(hdev);
++	u8 *buf;
++	int ret;
++
++	buf = kmalloc(1 + skb->len, GFP_KERNEL);
++	if (!buf) {
++		kfree_skb(skb);
++		return -ENOMEM;
++	}
++	buf[0] = hci_skb_pkt_type(skb);
++	memcpy(buf + 1, skb->data, skb->len);
++
++	ret = stp_send_pkt(b, STP_TYPE_BT, buf, 1 + skb->len);
++	kfree(buf);
++	if (ret) {
++		hdev->stat.err_tx++;
++		kfree_skb(skb);
++		return ret;
++	}
++	hdev->stat.byte_tx += skb->len;
++	kfree_skb(skb);
++	return 0;
++}
++
++static int mt6765_bt_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct mt6765_bt *b;
++	struct hci_dev *hdev;
++	int ret;
++
++	b = devm_kzalloc(dev, sizeof(*b), GFP_KERNEL);
++	if (!b)
++		return -ENOMEM;
++
++	b->dev = dev;
++	mutex_init(&b->stp_lock);
++	mutex_init(&b->wmt_lock);
++	init_completion(&b->wmt_done);
++
++	b->btif = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(b->btif))
++		return PTR_ERR(b->btif);
++
++	b->clk = devm_clk_get_optional_enabled(dev, "btif");
++	if (IS_ERR(b->clk))
++		return dev_err_probe(dev, PTR_ERR(b->clk),
++				     "failed to get btif clock\n");
++
++	btif_hw_init(b);
++
++	b->rx_thread = kthread_run(mt6765_bt_rx_thread, b, "mt6765-btif-rx");
++	if (IS_ERR(b->rx_thread))
++		return PTR_ERR(b->rx_thread);
++
++	hdev = hci_alloc_dev();
++	if (!hdev) {
++		ret = -ENOMEM;
++		goto err_stop;
++	}
++
++	hdev->bus = HCI_VIRTUAL;
++	hci_set_drvdata(hdev, b);
++	hdev->open = mt6765_hci_open;
++	hdev->close = mt6765_hci_close;
++	hdev->flush = mt6765_hci_flush;
++	hdev->send = mt6765_hci_send;
++	SET_HCIDEV_DEV(hdev, dev);
++
++	ret = hci_register_dev(hdev);
++	if (ret) {
++		hci_free_dev(hdev);
++		goto err_stop;
++	}
++
++	b->hdev = hdev;
++	platform_set_drvdata(pdev, b);
++	dev_info(dev, "registered Bluetooth %s over BTIF (LSR=0x%x)\n",
++		 hdev->name, readl(b->btif + BTIF_LSR));
++	return 0;
++
++err_stop:
++	kthread_stop(b->rx_thread);
++	return ret;
++}
++
++static void mt6765_bt_remove(struct platform_device *pdev)
++{
++	struct mt6765_bt *b = platform_get_drvdata(pdev);
++
++	if (b->hdev) {
++		hci_unregister_dev(b->hdev);
++		hci_free_dev(b->hdev);
++	}
++	if (b->rx_thread)
++		kthread_stop(b->rx_thread);
++}
++
++static const struct of_device_id mt6765_bt_of_match[] = {
++	{ .compatible = "mediatek,mt6765-btif" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6765_bt_of_match);
++
++static struct platform_driver mt6765_bt_driver = {
++	.probe = mt6765_bt_probe,
++	.remove = mt6765_bt_remove,
++	.driver = {
++		.name = "mt6765-bt",
++		.of_match_table = mt6765_bt_of_match,
++	},
++};
++module_platform_driver(mt6765_bt_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6765 CONNSYS Bluetooth over BTIF driver");
++MODULE_LICENSE("GPL");
