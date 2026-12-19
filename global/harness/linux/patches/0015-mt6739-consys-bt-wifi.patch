@@ -2037,32 +2037,30 @@ index 000000000..15b4ad75c
 +		w->enable_5ghz = force;
 +	}
 +
-+	/* Load factory WIFI NVRAM if mounted read-only at /ro_nvdata/APCFG/APRDEB/WIFI */
++	/* Load factory WIFI NVRAM from /lib/firmware/mt6739_wifi_nvram if present */
 +	{
-+		struct file *nf = filp_open("/ro_nvdata/APCFG/APRDEB/WIFI", O_RDONLY, 0);
++		const struct firmware *nvfw;
 +
-+		if (!IS_ERR(nf)) {
++		if (!firmware_request_nowarn(&nvfw, "mt6739_wifi_nvram", w->dev)) {
 +			u8 *nv = kzalloc(1024, GFP_KERNEL);
-+			loff_t npos = 0;
 +
-+			if (nv) {
-+				ssize_t nr = kernel_read(nf, nv, 1024, &npos);
++			if (nv && nvfw->size > 0) {
++				size_t nr = min_t(size_t, nvfw->size, 1024);
 +
-+				if (nr > 0) {
-+					if (nv[0xd0]) {
-+						w->enable_5ghz = true;
-+					} else if (w->enable_5ghz) {
-+						memset(nv + 0x50, 0x20, 0x74);
-+						nv[0xd0] = 1;
-+					}
-+					wifi_send_cmd(w, CMD_ID_ACCESS_NVRAM, 1,
-+						      nv, 1024, NULL, 0, 0);
-+					dev_info(w->dev, "loaded WIFI NVRAM (%zd bytes, 5GHz=%s)\n",
-+						 nr, w->enable_5ghz ? "on" : "off");
++				memcpy(nv, nvfw->data, nr);
++				if (nv[0xd0]) {
++					w->enable_5ghz = true;
++				} else if (w->enable_5ghz) {
++					memset(nv + 0x50, 0x20, 0x74);
++					nv[0xd0] = 1;
 +				}
-+				kfree(nv);
++				wifi_send_cmd(w, CMD_ID_ACCESS_NVRAM, 1,
++					      nv, 1024, NULL, 0, 0);
++				dev_info(w->dev, "loaded WIFI NVRAM (%zu bytes, 5GHz=%s)\n",
++					 nr, w->enable_5ghz ? "on" : "off");
 +			}
-+			filp_close(nf, NULL);
++			kfree(nv);
++			release_firmware(nvfw);
 +		}
 +	}
 +
