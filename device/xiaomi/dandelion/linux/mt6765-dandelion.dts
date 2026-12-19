@@ -12,6 +12,7 @@
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/thermal/thermal.h>
 #include "mt6765.dtsi"
 #include "mt6357.dtsi"
 
@@ -135,6 +136,168 @@
 		constant-charge-voltage-max-microvolt = <4400000>;
 		precharge-current-microamp = <180000>;
 		charge-term-current-microamp = <120000>;
+	};
+
+	/* Board NTC thermistors (NCP15WF104F03RC, 390K pull-up to 1.8V). */
+	ap_therm: thermal-sensor-ap {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&auxadc 0>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table =
+			<(-40000) 1653>, <(-35000) 1598>, <(-30000) 1529>, <(-25000) 1444>,
+			<(-20000) 1344>, <(-15000) 1232>, <(-10000) 1111>, <(-5000) 985>,
+			<0 860>, <5000 740>, <10000 629>, <15000 530>,
+			<20000 442>, <25000 367>, <30000 304>, <35000 251>,
+			<40000 207>, <45000 171>, <50000 141>, <55000 117>,
+			<60000 97>, <65000 81>, <70000 67>, <75000 56>,
+			<80000 47>, <85000 40>, <90000 34>, <95000 29>,
+			<100000 25>, <105000 21>, <110000 18>, <115000 15>,
+			<120000 13>, <125000 12>;
+	};
+
+	mdpa_therm: thermal-sensor-mdpa {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&auxadc 1>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table =
+			<(-40000) 1653>, <(-35000) 1598>, <(-30000) 1529>, <(-25000) 1444>,
+			<(-20000) 1344>, <(-15000) 1232>, <(-10000) 1111>, <(-5000) 985>,
+			<0 860>, <5000 740>, <10000 629>, <15000 530>,
+			<20000 442>, <25000 367>, <30000 304>, <35000 251>,
+			<40000 207>, <45000 171>, <50000 141>, <55000 117>,
+			<60000 97>, <65000 81>, <70000 67>, <75000 56>,
+			<80000 47>, <85000 40>, <90000 34>, <95000 29>,
+			<100000 25>, <105000 21>, <110000 18>, <115000 15>,
+			<120000 13>, <125000 12>;
+	};
+
+	backlight_therm: thermal-sensor-backlight {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&auxadc 4>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table =
+			<(-40000) 1653>, <(-35000) 1598>, <(-30000) 1529>, <(-25000) 1444>,
+			<(-20000) 1344>, <(-15000) 1232>, <(-10000) 1111>, <(-5000) 985>,
+			<0 860>, <5000 740>, <10000 629>, <15000 530>,
+			<20000 442>, <25000 367>, <30000 304>, <35000 251>,
+			<40000 207>, <45000 171>, <50000 141>, <55000 117>,
+			<60000 97>, <65000 81>, <70000 67>, <75000 56>,
+			<80000 47>, <85000 40>, <90000 34>, <95000 29>,
+			<100000 25>, <105000 21>, <110000 18>, <115000 15>,
+			<120000 13>, <125000 12>;
+	};
+
+	thermal-zones {
+		cpu-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&thermal 0>;
+
+			trips {
+				cpu_alert: trip-alert {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_hot: trip-hot {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_crit: trip-crit {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_alert>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map1 {
+					trip = <&cpu_hot>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		ap-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&ap_therm>;
+
+			trips {
+				ap_alert: trip-alert {
+					temperature = <50000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				ap_crit: trip-crit {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&ap_alert>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		mdpa-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&mdpa_therm>;
+
+			trips {
+				mdpa_alert: trip-alert {
+					temperature = <55000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				mdpa_crit: trip-crit {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+		};
+
+		backlight-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&backlight_therm>;
+
+			trips {
+				bl_alert: trip-alert {
+					temperature = <55000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				bl_crit: trip-crit {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+		};
 	};
 
 	/*
@@ -701,4 +864,12 @@
 &cci {
 	proc-supply = <&mt6357_vproc_reg>;
 	sram-supply = <&mt6357_vsram_proc_reg>;
+};
+
+&auxadc {
+	status = "okay";
+};
+
+&thermal {
+	status = "okay";
 };
