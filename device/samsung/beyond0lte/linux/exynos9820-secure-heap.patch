@@ -1,16 +1,3 @@
-From cffed954b3be046436466b8ba6038c6f965a1a03 Mon Sep 17 00:00:00 2001
-From: dev <dev@example.com>
-Date: Sat, 19 Dec 2026 19:30:37 +0100
-Subject: [PATCH] exynos9820: beyond0lte: add vstream_heap secure dma-heap and
- ufs-srpmb DT node
-
----
- drivers/dma-buf/heaps/Kconfig                 |   7 +
- drivers/dma-buf/heaps/Makefile                |   1 +
- .../dma-buf/heaps/exynos9820_secure_heap.c    | 408 ++++++++++++++++++
- 3 files changed, 416 insertions(+)
- create mode 100644 drivers/dma-buf/heaps/exynos9820_secure_heap.c
-
 diff --git a/drivers/dma-buf/heaps/Kconfig b/drivers/dma-buf/heaps/Kconfig
 index bb729e915..7cd7a56c0 100644
 --- a/drivers/dma-buf/heaps/Kconfig
@@ -37,17 +24,19 @@ index 974467791..655b8d808 100644
 +obj-$(CONFIG_DMABUF_HEAPS_EXYNOS9820_SECURE) += exynos9820_secure_heap.o
 diff --git a/drivers/dma-buf/heaps/exynos9820_secure_heap.c b/drivers/dma-buf/heaps/exynos9820_secure_heap.c
 new file mode 100644
-index 000000000..1330837c6
+index 000000000..a8baca23b
 --- /dev/null
 +++ b/drivers/dma-buf/heaps/exynos9820_secure_heap.c
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,442 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
-+ * Exynos9820 secure DMA-BUF heap (vstream_heap, protection_id = 3)
++ * Exynos9820 secure DMA-BUF heaps (PPMPU)
 + *
-+ * Backs secure video input bitstream buffers with contiguous memory from the
-+ * vstream_cma reserved-memory region and protects/unprotects them in the
-+ * secure monitor via SMC_DRM_PPMP_PROT / SMC_DRM_PPMP_UNPROT.
++ * Backs secure video decoder buffers (vfw_heap, vstream_heap, vframe_heap,
++ * vscaler_heap) with no-map reserved-memory carveouts managed via gen_pool
++ * (eliminating kernel linear-map aliases and speculative-read SErrors) and
++ * protects/unprotects them in the secure monitor via
++ * SMC_DRM_PPMP_PROT / SMC_DRM_PPMP_UNPROT.
 + */
 +
 +#define pr_fmt(fmt) "exynos9820_secure_heap: " fmt
@@ -67,11 +56,6 @@ index 000000000..1330837c6
 +#include <linux/spinlock.h>
 +#include <asm/cacheflush.h>
 +
-+#define VSTREAM_CMA_NAME		"vstream_cma"
-+#define VSTREAM_HEAP_NAME		"vstream_heap"
-+#define VSTREAM_PROT_ID			3
-+#define VSTREAM_PROT_ALIGN		SZ_64K
-+
 +#define ION_SECURE_DMA_BASE		0x80000000UL
 +#define ION_SECURE_DMA_END		0xe0000000UL
 +
@@ -89,14 +73,31 @@ index 000000000..1330837c6
 +	u64 bus_address;
 +};
 +
++struct exynos_secure_heap_desc {
++	const char *rmem_name;
++	const char *heap_name;
++	unsigned int prot_id;
++	unsigned int prot_align;
++};
++
++static const struct exynos_secure_heap_desc exynos_secure_heaps[] = {
++	{ "vfw_mem",     "vfw_heap",     2, SZ_64K },
++	{ "vstream_cma", "vstream_heap", 3, SZ_64K },
++	{ "vframe_mem",  "vframe_heap",  5, SZ_64K },
++	{ "vscaler_mem", "vscaler_heap", 6, SZ_64K },
++};
++
++/* Shared secure IOVA pool across all protected heaps */
++static struct gen_pool *g_iova_pool;
++static DEFINE_SPINLOCK(g_iova_lock);
++
 +struct exynos_secure_heap {
 +	struct dma_heap *heap;
 +	struct gen_pool *phys_pool;
 +	spinlock_t phys_lock;
 +	phys_addr_t phys_base;
 +	size_t phys_size;
-+	struct gen_pool *iova_pool;
-+	spinlock_t iova_lock;
++	const char *name;
 +	unsigned int prot_id;
 +	unsigned int prot_align;
 +};
@@ -141,14 +142,13 @@ index 000000000..1330837c6
 +	spin_unlock(&sheap->phys_lock);
 +}
 +
-+static int exynos_secure_iova_alloc(struct exynos_secure_heap *sheap,
-+				    unsigned long size, u32 *out_iova)
++static int exynos_secure_iova_alloc(unsigned long size, u32 *out_iova)
 +{
 +	unsigned long addr;
 +
-+	spin_lock(&sheap->iova_lock);
-+	addr = gen_pool_alloc(sheap->iova_pool, size);
-+	spin_unlock(&sheap->iova_lock);
++	spin_lock(&g_iova_lock);
++	addr = gen_pool_alloc(g_iova_pool, size);
++	spin_unlock(&g_iova_lock);
 +	if (!addr)
 +		return -ENOMEM;
 +
@@ -156,12 +156,11 @@ index 000000000..1330837c6
 +	return 0;
 +}
 +
-+static void exynos_secure_iova_free(struct exynos_secure_heap *sheap,
-+				    u32 iova, unsigned long size)
++static void exynos_secure_iova_free(u32 iova, unsigned long size)
 +{
-+	spin_lock(&sheap->iova_lock);
-+	gen_pool_free(sheap->iova_pool, iova, size);
-+	spin_unlock(&sheap->iova_lock);
++	spin_lock(&g_iova_lock);
++	gen_pool_free(g_iova_pool, iova, size);
++	spin_unlock(&g_iova_lock);
 +}
 +
 +static int exynos_secure_attach(struct dma_buf *dmabuf,
@@ -240,19 +239,21 @@ index 000000000..1330837c6
 +			      virt_to_phys(buffer->protdesc), 0, 0, 0, 0, 0, 0,
 +			      &res);
 +		if (res.a0 != DRMDRV_OK) {
-+			pr_err("PPMP_UNPROT failed: a0=0x%lx iova=0x%x phys=%pa len=0x%lx\n",
-+			       res.a0, buffer->sec_iova, &buffer->phys, buffer->len);
++			pr_err("%s: PPMP_UNPROT failed: a0=0x%lx id=%u iova=0x%x phys=%pa len=0x%lx\n",
++			       sheap->name, res.a0, sheap->prot_id,
++			       buffer->sec_iova, &buffer->phys, buffer->len);
 +			/* Do not return still-protected memory/IOVA to pool */
 +			kfree(buffer);
 +			return;
 +		}
-+		pr_info("PPMP_UNPROT ok: iova=0x%x phys=%pa len=0x%lx\n",
-+			buffer->sec_iova, &buffer->phys, buffer->len);
++		pr_info("%s: PPMP_UNPROT ok: id=%u iova=0x%x phys=%pa len=0x%lx\n",
++			sheap->name, sheap->prot_id, buffer->sec_iova,
++			&buffer->phys, buffer->len);
 +		buffer->protected = false;
 +	}
 +
 +	if (buffer->sec_iova)
-+		exynos_secure_iova_free(sheap, buffer->sec_iova, buffer->len);
++		exynos_secure_iova_free(buffer->sec_iova, buffer->len);
 +	if (buffer->protdesc)
 +		kfree(buffer->protdesc);
 +	if (buffer->phys)
@@ -303,11 +304,11 @@ index 000000000..1330837c6
 +	protdesc = kzalloc(sizeof(*protdesc), GFP_KERNEL);
 +	if (!protdesc) {
 +		ret = -ENOMEM;
-+		goto err_release_cma;
++		goto err_release_phys;
 +	}
 +	buffer->protdesc = protdesc;
 +
-+	ret = exynos_secure_iova_alloc(sheap, aligned_len, &buffer->sec_iova);
++	ret = exynos_secure_iova_alloc(aligned_len, &buffer->sec_iova);
 +	if (ret)
 +		goto err_free_protdesc;
 +
@@ -322,15 +323,16 @@ index 000000000..1330837c6
 +	arm_smccc_smc(SMC_DRM_PPMP_PROT, virt_to_phys(protdesc),
 +		      0, 0, 0, 0, 0, 0, &res);
 +	if (res.a0 != DRMDRV_OK) {
-+		pr_err("PPMP_PROT failed: a0=0x%lx id=%u iova=0x%x phys=%pa len=0x%lx\n",
-+		       res.a0, sheap->prot_id, buffer->sec_iova,
++		pr_err("%s: PPMP_PROT failed: a0=0x%lx id=%u iova=0x%x phys=%pa len=0x%lx\n",
++		       sheap->name, res.a0, sheap->prot_id, buffer->sec_iova,
 +		       &buffer->phys, aligned_len);
 +		ret = -EACCES;
 +		goto err_free_iova;
 +	}
 +	buffer->protected = true;
-+	pr_info("PPMP_PROT ok: id=%u iova=0x%x phys=%pa len=0x%lx\n",
-+		sheap->prot_id, buffer->sec_iova, &buffer->phys, aligned_len);
++	pr_info("%s: PPMP_PROT ok: id=%u iova=0x%x phys=%pa len=0x%lx\n",
++		sheap->name, sheap->prot_id, buffer->sec_iova,
++		&buffer->phys, aligned_len);
 +
 +	exp_info.exp_name = dma_heap_get_name(heap);
 +	exp_info.ops = &exynos_secure_buf_ops;
@@ -349,15 +351,16 @@ index 000000000..1330837c6
 +	arm_smccc_smc(SMC_DRM_PPMP_UNPROT, virt_to_phys(protdesc),
 +		      0, 0, 0, 0, 0, 0, &res);
 +	if (res.a0 != DRMDRV_OK) {
-+		pr_err("PPMP_UNPROT rollback failed: a0=0x%lx\n", res.a0);
++		pr_err("%s: PPMP_UNPROT rollback failed: a0=0x%lx\n",
++		       sheap->name, res.a0);
 +		kfree(buffer);
 +		return ERR_PTR(ret);
 +	}
 +err_free_iova:
-+	exynos_secure_iova_free(sheap, buffer->sec_iova, aligned_len);
++	exynos_secure_iova_free(buffer->sec_iova, aligned_len);
 +err_free_protdesc:
 +	kfree(protdesc);
-+err_release_cma:
++err_release_phys:
 +	exynos_secure_phys_free(sheap, buffer->phys, aligned_len);
 +err_free_buf:
 +	kfree(buffer);
@@ -368,22 +371,23 @@ index 000000000..1330837c6
 +	.allocate = exynos_secure_allocate,
 +};
 +
-+static int __init exynos9820_secure_heap_init(void)
++static int __init exynos_secure_register_one(const struct exynos_secure_heap_desc *desc)
 +{
 +	struct dma_heap_export_info exp_info = {};
 +	struct exynos_secure_heap *sheap;
 +	struct reserved_mem *rmem;
 +	struct device_node *np;
 +
-+	np = of_find_node_by_name(NULL, VSTREAM_CMA_NAME);
++	np = of_find_node_by_name(NULL, desc->rmem_name);
 +	if (!np) {
-+		pr_info("no %s reserved-memory node found\n", VSTREAM_CMA_NAME);
-+		return -ENODEV;
++		pr_info("no %s reserved-memory node found, skipping %s\n",
++			desc->rmem_name, desc->heap_name);
++		return 0;
 +	}
 +	rmem = of_reserved_mem_lookup(np);
 +	of_node_put(np);
 +	if (!rmem || !rmem->size) {
-+		pr_err("failed to look up %s reserved-memory\n", VSTREAM_CMA_NAME);
++		pr_err("failed to look up %s reserved-memory\n", desc->rmem_name);
 +		return -ENODEV;
 +	}
 +
@@ -391,14 +395,14 @@ index 000000000..1330837c6
 +	if (!sheap)
 +		return -ENOMEM;
 +
++	sheap->name = desc->heap_name;
 +	sheap->phys_base = rmem->base;
 +	sheap->phys_size = rmem->size;
-+	sheap->prot_id = VSTREAM_PROT_ID;
-+	sheap->prot_align = VSTREAM_PROT_ALIGN;
++	sheap->prot_id = desc->prot_id;
++	sheap->prot_align = desc->prot_align;
 +	spin_lock_init(&sheap->phys_lock);
-+	spin_lock_init(&sheap->iova_lock);
 +
-+	sheap->phys_pool = gen_pool_create(ilog2(VSTREAM_PROT_ALIGN), -1);
++	sheap->phys_pool = gen_pool_create(ilog2(desc->prot_align), -1);
 +	if (!sheap->phys_pool) {
 +		kfree(sheap);
 +		return -ENOMEM;
@@ -410,21 +414,7 @@ index 000000000..1330837c6
 +		return -ENOMEM;
 +	}
 +
-+	sheap->iova_pool = gen_pool_create(PAGE_SHIFT, -1);
-+	if (!sheap->iova_pool) {
-+		gen_pool_destroy(sheap->phys_pool);
-+		kfree(sheap);
-+		return -ENOMEM;
-+	}
-+	if (gen_pool_add(sheap->iova_pool, ION_SECURE_DMA_BASE,
-+			 ION_SECURE_DMA_END - ION_SECURE_DMA_BASE, -1)) {
-+		gen_pool_destroy(sheap->iova_pool);
-+		gen_pool_destroy(sheap->phys_pool);
-+		kfree(sheap);
-+		return -ENOMEM;
-+	}
-+
-+	exp_info.name = VSTREAM_HEAP_NAME;
++	exp_info.name = desc->heap_name;
 +	exp_info.ops = &exynos_secure_heap_ops;
 +	exp_info.priv = sheap;
 +
@@ -432,23 +422,51 @@ index 000000000..1330837c6
 +	if (IS_ERR(sheap->heap)) {
 +		int ret = PTR_ERR(sheap->heap);
 +
-+		gen_pool_destroy(sheap->iova_pool);
 +		gen_pool_destroy(sheap->phys_pool);
 +		kfree(sheap);
 +		return ret;
 +	}
 +
 +	pr_info("registered /dev/dma_heap/%s (no-map %pa+0x%zx, prot_id=%u, align=0x%x)\n",
-+		VSTREAM_HEAP_NAME, &sheap->phys_base, sheap->phys_size,
++		desc->heap_name, &sheap->phys_base, sheap->phys_size,
 +		sheap->prot_id, sheap->prot_align);
++	return 0;
++}
++
++static int __init exynos9820_secure_heap_init(void)
++{
++	int i, registered = 0, ret;
++
++	g_iova_pool = gen_pool_create(PAGE_SHIFT, -1);
++	if (!g_iova_pool)
++		return -ENOMEM;
++	if (gen_pool_add(g_iova_pool, ION_SECURE_DMA_BASE,
++			 ION_SECURE_DMA_END - ION_SECURE_DMA_BASE, -1)) {
++		gen_pool_destroy(g_iova_pool);
++		g_iova_pool = NULL;
++		return -ENOMEM;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(exynos_secure_heaps); i++) {
++		ret = exynos_secure_register_one(&exynos_secure_heaps[i]);
++		if (ret == 0)
++			registered++;
++		else
++			pr_err("failed to register %s: %d\n",
++			       exynos_secure_heaps[i].heap_name, ret);
++	}
++
++	if (!registered) {
++		gen_pool_destroy(g_iova_pool);
++		g_iova_pool = NULL;
++		return -ENODEV;
++	}
++
 +	return 0;
 +}
 +module_init(exynos9820_secure_heap_init);
 +
-+MODULE_DESCRIPTION("Exynos9820 Secure DMA-BUF Heap (PPMPU)");
++MODULE_DESCRIPTION("Exynos9820 Secure DMA-BUF Heaps (PPMPU)");
 +MODULE_LICENSE("GPL");
 +MODULE_IMPORT_NS("DMA_BUF");
 +MODULE_IMPORT_NS("DMA_BUF_HEAP");
--- 
-2.53.0
-
