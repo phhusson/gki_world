@@ -1,0 +1,169 @@
+From 0c4979b6dc17d207da5c59f99cb7868ffdb77d0e Mon Sep 17 00:00:00 2001
+From: dev <dev@example.com>
+Date: Sun, 20 Dec 2026 00:00:28 +0100
+Subject: [PATCH] drm/exynos: decon9820: fix full DECON takeover (keep_decon=0)
+
+---
+ drivers/gpu/drm/exynos/exynos9820_drm_decon.c | 78 +++++++++----------
+ 1 file changed, 38 insertions(+), 40 deletions(-)
+
+diff --git a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
+index ec7360f84..fb978a8f5 100644
+--- a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
++++ b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
+@@ -823,11 +823,11 @@ static void decon_setup_window(struct exynos9820_decon *decon,
+ 	       DECON_WIN_ENDPTR_Y_F(mode->vdisplay - 1),
+ 	       decon->regs + DECON_WIN_END_POSITION(DECON_WIN));
+ 
+-	/* map default channels; overlays stay disabled until updated */
+-	for (u32 i = 0; i < DECON_WINDOWS_NR; i++)
+-		decon_write_mask(decon, DECON_DATA_PATH_CONTROL_1,
+-				 DECON_WIN_CHMAP_F(i, decon->dpp_ch[i]),
+-				 DECON_WIN_CHMAP_MASK(i));
++	/*
++	 * Leave overlay windows unmapped (chmap=0) until a plane is actually
++	 * enabled in decon_update_plane(), matching S-Boot's running state.
++	 */
++	writel(0, decon->regs + DECON_DATA_PATH_CONTROL_1);
+ 	/* Clear any stale bootloader windows; planes enable their own on flush */
+ 	writel(0, decon->regs + DECON_DATA_PATH_CONTROL_0);
+ }
+@@ -1271,17 +1271,16 @@ static irqreturn_t decon_te_irq(int irq, void *data)
+ 
+ static void decon_stop(struct exynos9820_decon *decon)
+ {
+-	u32 val;
++	u32 before, val;
+ 	int ret;
+ 
+-	decon_set_trigger(decon, false);
++	before = readl(decon->regs + DECON_GLOBAL_CONTROL);
+ 
+ 	/*
+-	 * DECON_EN_F is a shadowed field, so clearing it changes nothing
+-	 * until a global shadow update carries the new value across.  The
+-	 * vendor pairs the two in every stop path it has
+-	 * (decon_reg.c:1515-1521, :1546-1548, :2087-2088); without the
+-	 * request the poll below can only time out.
++	 * DECON_EN_F is a shadowed field, so in command mode the hardware
++	 * only latches the clear on the next TE trigger.  Keep the trigger
++	 * armed while waiting for the current frame to finish cleanly, then
++	 * mask it so no new frame starts while reprogramming.
+ 	 */
+ 	decon_write_mask(decon, DECON_GLOBAL_CONTROL, 0,
+ 			 DECON_GLOBAL_CONTROL_DECON_EN_F);
+@@ -1289,15 +1288,17 @@ static void decon_stop(struct exynos9820_decon *decon)
+ 
+ 	ret = readl_poll_timeout(decon->regs + DECON_GLOBAL_CONTROL, val,
+ 				 val & DECON_GLOBAL_CONTROL_IDLE_STATUS,
+-				 100, DECON_RUN_TIMEOUT_US);
++				 100, 35000);
++	decon_set_trigger(decon, false);
++
+ 	if (ret) {
+ 		/*
+-		 * The vendor falls back to an immediate stop here
+-		 * (decon_reg.c:1872-1883), which clears both enable bits at
+-		 * once instead of waiting for the frame to end.
++		 * Fall back to an immediate stop if the per-frame stop did
++		 * not finish (e.g. TE stopped or panel offline).
+ 		 */
+-		dev_dbg(decon->dev,
+-			 "per frame stop timed out, stopping at once\n");
++		dev_warn(decon->dev,
++			 "decon_stop: per-frame stop timed out (before=0x%x val=0x%x), forcing\n",
++			 before, val);
+ 		decon_write_mask(decon, DECON_GLOBAL_CONTROL, 0,
+ 				 DECON_GLOBAL_CONTROL_DECON_EN |
+ 				 DECON_GLOBAL_CONTROL_DECON_EN_F);
+@@ -1307,11 +1308,28 @@ static void decon_stop(struct exynos9820_decon *decon)
+ 					 val & DECON_GLOBAL_CONTROL_IDLE_STATUS,
+ 					 100, DECON_RUN_TIMEOUT_US);
+ 		if (ret)
+-			;
++			dev_warn(decon->dev, "decon_stop: force stop still busy (0x%x)\n", val);
++	} else {
++		dev_info(decon->dev, "decon_stop: clean idle (before=0x%x after=0x%x)\n",
++			 before, val);
+ 	}
+ 
+ 	writel(0, decon->regs + DECON_INTERRUPT_ENABLE);
+ 	writel(~0, decon->regs + DECON_INTERRUPT_PENDING);
++
++	/*
++	 * Perform a DECON soft-reset after going idle so OUTFIFO/blender
++	 * internal counters start cleanly at line 0 on takeover.
++	 */
++	decon_write_mask(decon, DECON_GLOBAL_CONTROL,
++			 DECON_GLOBAL_CONTROL_SRESET,
++			 DECON_GLOBAL_CONTROL_SRESET);
++	if (readl_poll_timeout(decon->regs + DECON_GLOBAL_CONTROL, val,
++			       !(val & DECON_GLOBAL_CONTROL_SRESET),
++			       10, 10000))
++		dev_warn(decon->dev, "decon_stop: SRESET did not clear (0x%x)\n", val);
++	else
++		dev_info(decon->dev, "decon_stop: SRESET done (global=0x%x)\n", val);
+ }
+ 
+ /* ------------------------------------------------------------- KMS pipe */
+@@ -1362,7 +1380,6 @@ static void decon_atomic_enable(struct exynos_drm_crtc *crtc)
+ 	 */
+ 	decon_stop(decon);
+ 	dev_dbg(decon->dev, "decon stage: stopped\n");
+-	;
+ 
+ 	/*
+ 	 * This panel is command mode.  Left in video mode the block expects
+@@ -1373,31 +1390,14 @@ static void decon_atomic_enable(struct exynos_drm_crtc *crtc)
+ 			 DECON_GLOBAL_CONTROL_OPERATION_MODE_CMD,
+ 			 DECON_GLOBAL_CONTROL_OPERATION_MODE_CMD);
+ 
+-	/*
+-	 * The vendor programs the DECON block first (decon_reg_init() clears
+-	 * CLOCK_CONTROL_0, which gates the internal blocks) and only then the
+-	 * input channel (dpp_reg_init()).  The IDMA reset completes only when
+-	 * the block has a clock, so this order is not cosmetic: with the
+-	 * gates still closed the SRESET bit never clears.
+-	 */
+ 	decon_setup_output(decon, mode);
+ 	dev_dbg(decon->dev, "decon stage: output programmed\n");
+-	;
+ 
+-	/*
+-	 * The input channel is brought up once per power on, not per commit:
+-	 * its reset clears itself only when the block is done and everything
+-	 * else here is frame independent (dpp_reg.c:993-1001).  A failure is
+-	 * not fatal to the rest of the pipeline, so it is reported and the
+-	 * mode set goes on; what follows will simply not show a picture.
+-	 */
+ 	decon_idma_init(decon);
+ 	dev_dbg(decon->dev, "decon stage: idma init done\n");
+-	;
+ 
+ 	decon_setup_window(decon, mode);
+ 	dev_dbg(decon->dev, "decon stage: window programmed\n");
+-	;
+ 
+ 	/*
+ 	 * The state has to say "powered" before anything can raise an
+@@ -1605,6 +1605,7 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
+ 				 DECON_GLOBAL_CONTROL_DECON_EN_F,
+ 				 DECON_GLOBAL_CONTROL_DECON_EN |
+ 				 DECON_GLOBAL_CONTROL_DECON_EN_F);
++		decon_set_trigger(decon, true);
+ 		writel(req, decon->regs + DECON_SHADOW_REG_UPDATE_REQ);
+ 
+ 		if (readl_poll_timeout(decon->regs + DECON_GLOBAL_CONTROL, val,
+@@ -1612,9 +1613,6 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
+ 				       100, DECON_RUN_TIMEOUT_US))
+ 			dev_dbg(decon->dev, "command-mode DECON did not report run\n");
+ 
+-		if (sw_trig)
+-			msleep(30);
+-		decon_set_trigger(decon, true);
+ 		decon->started = true;
+ 		exynos_crtc_handle_event(crtc);
+ 		return;
+-- 
+2.53.0
+
