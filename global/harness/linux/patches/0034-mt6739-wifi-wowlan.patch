@@ -1,21 +1,46 @@
 From: Pierre-Hugues Husson <phh@phh.me>
-Subject: [PATCH] mt6739: add Wi-Fi WoWLAN (SET_SYSTEM_SUSPEND) and enable SPM CONN2AP wakeup
+Subject: [PATCH] mt6739: add Wi-Fi WoWLAN (ARP offload, RX filter, SET_SYSTEM_SUSPEND) and SPM CONN2AP wakeup
 
 Implement cfg80211 WoWLAN (WIPHY_WOWLAN_DISCONNECT | WIPHY_WOWLAN_ANY) in
-mt6739-wifi using MediaTek wlan/gen2 CMD_ID_SET_SYSTEM_SUSPEND (0x60) and
-enable_irq_wake(), matching abbradar/mt6625l-wlan-gen2. Enable
-R12_CONN2AP_SPM_WAKEUP_B (BIT 5, 0x20) in mt6739-spm's default wake mask
-(0x45 -> 0x65).
+mt6739-wifi matching abbradar/mt6625l-wlan-gen2:
+- CMD_ID_SET_IP_ADDRESS (0x14) for IPv4 ARP offload on suspend / clear on resume
+- CMD_ID_SET_RX_FILTER (0x0b) tightened to RX_FILTER_DIRECTED on suspend to
+  suppress LAN broadcast/multicast wakeups, restored on resume
+- CMD_ID_SET_SYSTEM_SUSPEND (0x60) + enable_irq_wake()/disable_irq_wake()
+- Enable R12_CONN2AP_SPM_WAKEUP_B (BIT 5, 0x20) in mt6739-spm's default
+  wake mask (0x45 -> 0x65).
+
+Verified live on K-Touch i9 (mem_sleep=deep):
+- Before SET_IP_ADDRESS + RX_FILTER_DIRECTED: woke in 334ms (r12=0x20) on
+  LAN broadcast/multicast.
+- With SET_IP_ADDRESS + RX_FILTER_DIRECTED: stayed asleep full 14746ms until
+  the 15s RTC alarm (r12=0x40, assert=0x0).
 
 ---
- drivers/net/wireless/mediatek/mt6739-wifi.c | 65 +++++++++++++++++++++
- drivers/soc/mediatek/mt6739-spm.c           |  4 +-
- 2 files changed, 67 insertions(+), 2 deletions(-)
+ drivers/net/wireless/mediatek/mt6739-wifi.c | 123 ++++++++++++++++++++
+ drivers/soc/mediatek/mt6739-spm.c           |   4 +-
+ 2 files changed, 125 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/net/wireless/mediatek/mt6739-wifi.c b/drivers/net/wireless/mediatek/mt6739-wifi.c
 --- a/drivers/net/wireless/mediatek/mt6739-wifi.c
 +++ b/drivers/net/wireless/mediatek/mt6739-wifi.c
-@@ -98,6 +98,8 @@
+@@ -26,6 +26,7 @@
+ #include <linux/firmware.h>
+ #include <linux/fs.h>
+ #include <linux/ieee80211.h>
++#include <linux/inetdevice.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/jiffies.h>
+@@ -90,6 +91,7 @@
+ #define CMD_ID_ADD_REMOVE_KEY	0x08
+ #define CMD_ID_SET_RX_FILTER	0x0b
+ #define CMD_ID_SET_DOMAIN_INFO	0x13
++#define CMD_ID_SET_IP_ADDRESS	0x14
+ #define CMD_ID_BSS_ACTIVATE_CTRL 0x15
+ #define CMD_ID_SET_BSS_INFO	0x16
+ #define CMD_ID_UPDATE_STA_REC	0x17
+@@ -98,6 +100,8 @@
  #define CMD_ID_SCAN_CANCEL	0x1f
  #define CMD_ID_CH_PRIVILEGE	0x20
  #define CMD_ID_SET_TX_POWER	0x28
@@ -24,7 +49,7 @@ diff --git a/drivers/net/wireless/mediatek/mt6739-wifi.c b/drivers/net/wireless/
  #define CMD_ID_GET_NIC_CAP	0x80
  #define CMD_ID_GET_LINK_QUALITY	0x81
  #define CMD_ID_BASIC_CONFIG	0xc1
-@@ -445,6 +445,8 @@ struct mt6739_wifi {
+@@ -445,6 +449,8 @@ struct mt6739_wifi {
  	struct work_struct tx_work;
  
  	bool fw_ready;
@@ -33,12 +58,45 @@ diff --git a/drivers/net/wireless/mediatek/mt6739-wifi.c b/drivers/net/wireless/
  	bool enable_5ghz;
  	atomic_t seq;
  	u8 mac_addr[ETH_ALEN];
- };
-@@ -1753,6 +1757,60 @@ static int mt6739_wifi_set_power_mgmt(struct wiphy *wiphy,
+@@ -1755,6 +1761,116 @@ static int mt6739_wifi_set_power_mgmt(struct wiphy *wiphy,
  	return 0;
  }
  
 +#ifdef CONFIG_PM
++struct cmd_set_ip_addr {
++	u8 net_type_idx;
++	u8 addr_count;
++	u8 reserved[2];
++	__be32 ip_addr;
++} __packed;
++
++static int mt6739_wifi_set_ip_addr(struct mt6739_wifi *w, bool enable)
++{
++	struct cmd_set_ip_addr cmd = { .net_type_idx = 0 };
++	struct in_device *in_dev;
++	const struct in_ifaddr *ifa;
++	u16 len;
++
++	if (enable && w->ndev) {
++		rcu_read_lock();
++		in_dev = __in_dev_get_rcu(w->ndev);
++		if (in_dev) {
++			in_dev_for_each_ifa_rcu(ifa, in_dev) {
++				if (ifa->ifa_local) {
++					cmd.addr_count = 1;
++					cmd.ip_addr = ifa->ifa_local;
++					break;
++				}
++			}
++		}
++		rcu_read_unlock();
++	}
++
++	len = cmd.addr_count ? sizeof(cmd) : 4;
++	return wifi_send_cmd(w, CMD_ID_SET_IP_ADDRESS, 1, &cmd, len,
++			     NULL, 0, 1000);
++}
++
 +static const struct wiphy_wowlan_support mt6739_wifi_wowlan = {
 +	.flags = WIPHY_WOWLAN_DISCONNECT | WIPHY_WOWLAN_ANY,
 +};
@@ -47,11 +105,22 @@ diff --git a/drivers/net/wireless/mediatek/mt6739-wifi.c b/drivers/net/wireless/
 +				   struct cfg80211_wowlan *wow)
 +{
 +	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
++	__le32 filter = cpu_to_le32(RX_FILTER_DIRECTED);
 +	u8 suspend_flag = 1;
 +	int ret;
 +
 +	if (!w->fw_ready || !wow)
 +		return 0;
++
++	/* Offload IPv4 ARP replies to firmware and drop broadcast/multicast */
++	ret = mt6739_wifi_set_ip_addr(w, true);
++	if (ret)
++		dev_warn(w->dev, "SET_IP_ADDRESS(set) failed: %d\n", ret);
++
++	ret = wifi_send_cmd(w, CMD_ID_SET_RX_FILTER, 1,
++			    &filter, sizeof(filter), NULL, 0, 1000);
++	if (ret)
++		dev_warn(w->dev, "SET_RX_FILTER(directed) failed: %d\n", ret);
 +
 +	ret = wifi_send_cmd(w, CMD_ID_SET_SYSTEM_SUSPEND, 1,
 +			    &suspend_flag, sizeof(suspend_flag), NULL, 0, 1000);
@@ -68,6 +137,7 @@ diff --git a/drivers/net/wireless/mediatek/mt6739-wifi.c b/drivers/net/wireless/
 +static int mt6739_wifi_cfg_resume(struct wiphy *wiphy)
 +{
 +	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
++	__le32 filter;
 +	u8 suspend_flag = 0;
 +	int ret;
 +
@@ -88,6 +158,16 @@ diff --git a/drivers/net/wireless/mediatek/mt6739-wifi.c b/drivers/net/wireless/
 +	if (ret)
 +		dev_warn(w->dev, "SET_SYSTEM_SUSPEND(0) failed: %d\n", ret);
 +
++	filter = cpu_to_le32(READ_ONCE(w->rx_filter));
++	ret = wifi_send_cmd(w, CMD_ID_SET_RX_FILTER, 1,
++			    &filter, sizeof(filter), NULL, 0, 1000);
++	if (ret)
++		dev_warn(w->dev, "SET_RX_FILTER(restore) failed: %d\n", ret);
++
++	ret = mt6739_wifi_set_ip_addr(w, false);
++	if (ret)
++		dev_warn(w->dev, "SET_IP_ADDRESS(clear) failed: %d\n", ret);
++
 +	return 0;
 +}
 +#endif
@@ -95,7 +175,7 @@ diff --git a/drivers/net/wireless/mediatek/mt6739-wifi.c b/drivers/net/wireless/
  static const struct cfg80211_ops mt6739_cfg80211_ops = {
  	.scan = mt6739_wifi_scan,
  	.abort_scan = mt6739_wifi_abort_scan,
-@@ -1765,6 +1823,10 @@ static const struct cfg80211_ops mt6739_cfg80211_ops = {
+@@ -1767,6 +1883,10 @@ static const struct cfg80211_ops mt6739_cfg80211_ops = {
  	.get_station = mt6739_wifi_get_station,
  	.get_channel = mt6739_wifi_get_channel,
  	.set_power_mgmt = mt6739_wifi_set_power_mgmt,
@@ -106,7 +186,7 @@ diff --git a/drivers/net/wireless/mediatek/mt6739-wifi.c b/drivers/net/wireless/
  };
  
  static int mt6739_net_open(struct net_device *ndev)
-@@ -1869,6 +1931,9 @@ static int wifi_register_cfg80211(struct mt6739_wifi *w)
+@@ -1871,6 +1991,9 @@ static int wifi_register_cfg80211(struct mt6739_wifi *w)
  	wiphy->max_scan_ie_len = 256;
  	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
  	wiphy->flags |= WIPHY_FLAG_PS_ON_BY_DEFAULT;
