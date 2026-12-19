@@ -19,6 +19,10 @@
 	model = "HTC Touch Pro2 (Rhodium)";
 	compatible = "htc,rhodium", "qcom,msm7200a";
 
+	aliases {
+		i2c0 = &i2c0;
+	};
+
 	chosen {
 		bootargs = "ignore_loglevel loglevel=8 panic=10 oops=panic";
 	};
@@ -169,45 +173,6 @@
 		regulator-always-on;
 	};
 
-	i2c0: i2c-gpio-0 {
-		compatible = "i2c-gpio";
-		sda-gpios = <&tlmm 61 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
-		scl-gpios = <&tlmm 60 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
-		i2c-gpio,delay-us = <5>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		accelerometer@38 {
-			compatible = "bosch,bma150";
-			reg = <0x38>;
-			vdd-supply = <&vreg_bma150>;
-			vddio-supply = <&vreg_bma150>;
-		};
-
-		/* Speaker amplifier (8-bit 0xb0, powered/enabled via GPIO 84) */
-		tpa2016: amplifier@58 {
-			compatible = "ti,tpa2016d2";
-			reg = <0x58>;
-		};
-
-		microp-klt@66 {
-			compatible = "htc,microp-klt";
-			reg = <0x66>;
-			/* Proximity sensor GPIOs verified from WinCE OEM_Misc.dll (0x1000e5c0) */
-			htc,prox-power-gpios = <&tlmm 99 GPIO_ACTIVE_HIGH>;
-			htc,prox-detect-gpios = <&tlmm 90 GPIO_ACTIVE_LOW>;
-		};
-
-		microp-ksc@67 {
-			compatible = "htc,microp-ksc";
-			reg = <0x67>;
-			/* Orange/FR AZERTY keycap overrides (A<->Q, Z<->W; M stays on row 4) */
-			htc,keymap = <0x25 KEY_A>,
-				     <0x28 KEY_Z>,
-				     <0x05 KEY_Q>,
-				     <0x3d KEY_W>;
-		};
-	};
 	vreg_wlan_3v3: regulator-wlan-3v3 {
 		compatible = "regulator-fixed";
 		regulator-name = "vreg-wlan-3v3";
@@ -370,4 +335,40 @@
 
 &nand {
 	status = "okay";
+};
+
+&i2c0 {
+	clock-frequency = <200000>;
+	status = "okay";
+
+	accelerometer@38 {
+		compatible = "bosch,bma150";
+		reg = <0x38>;
+		vdd-supply = <&vreg_bma150>;
+		vddio-supply = <&vreg_bma150>;
+	};
+
+	/* Speaker amplifier (8-bit 0xb0, powered/enabled via GPIO 84) */
+	tpa2016: amplifier@58 {
+		compatible = "ti,tpa2016d2";
+		reg = <0x58>;
+	};
+
+	microp-klt@66 {
+		compatible = "htc,microp-klt";
+		reg = <0x66>;
+		/* Proximity sensor GPIOs verified from WinCE OEM_Misc.dll (0x1000e5c0) */
+		htc,prox-power-gpios = <&tlmm 99 GPIO_ACTIVE_HIGH>;
+		htc,prox-detect-gpios = <&tlmm 90 GPIO_ACTIVE_LOW>;
+	};
+
+	microp-ksc@67 {
+		compatible = "htc,microp-ksc";
+		reg = <0x67>;
+		/* Orange/FR AZERTY keycap overrides (A<->Q, Z<->W; M stays on row 4) */
+		htc,keymap = <0x25 KEY_A>,
+			     <0x28 KEY_Z>,
+			     <0x05 KEY_Q>,
+			     <0x3d KEY_W>;
+	};
 };

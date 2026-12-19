@@ -1,0 +1,48 @@
+HTC Touch Pro2 (Rhodium / MSM7200A) — Hardware I2C Controller (`i2c-msm7k`)
+===========================================================================
+
+Summary
+-------
+Replaced bit-banged `i2c-gpio` on GPIO 60/61 with a native Qualcomm MSM7200A
+hardware I2C controller driver (`drivers/i2c/busses/i2c-msm7k.c`), reverse-
+engineered verbatim from HTC Rhodium WinCE `nk.exe` (`EnableI2CController`,
+`I2C_HWReset_fcn_7500`, `I2C_WriteMultiBytes_fcn_7500`,
+`I2C_ReadMultiBytes_fcn_7500`):
+
+  - MMIO base: `0xa9900000` (size `0x1000`, VIC IRQ 11)
+    - `+0x00` `I2C_WRITE_DATA`: `[7:0]` byte, `BIT(8)` `START_BYTE`, `BIT(9)` `LAST_BYTE`
+    - `+0x04` `I2C_CLK_CTL`: `(hs_div << 8) | fs_div` = `0x072d` at 200 kHz from 19.2 MHz TCXO
+    - `+0x08` `I2C_STATUS`: `WR_BUFFER_FULL (BIT 0)`, `RD_BUFFER_FULL (BIT 1)`,
+      `PACKET_NACKED (BIT 3)`, `ARB_LOST (BIT 6)`, `BUS_ERROR (BIT 7)`, `BUS_ACTIVE (BIT 8)`
+    - `+0x0c` `I2C_READ_DATA`: `[7:0]` received byte
+  - Clock: `MSM7200A_I2C_CLK` (`<&clkc 12>`, `I2C_NS_REG 0xa8600068 = 0x0a00`,
+    19.2 MHz TCXO) — must be enabled before any MMIO access to `0xa9900000`.
+  - Pinmux: TLMM GPIO 60 (SCL) and GPIO 61 (SDA) ALT1 (`cfg=0x04`, Bank 2 OUT/OE=1),
+    with 10-clock GPIO SCL bus recovery when resetting on transient bus errors.
+  - Protocol details verified live on hardware:
+    - Single-byte read: send `addr | START_BYTE`, wait TX ACK, arm `LAST_BYTE`,
+      wait `RD_BUFFER_FULL`, read `I2C_READ_DATA`.
+    - Multi-byte read (`len >= 2`): arm `LAST_BYTE` before reading byte `len - 2`.
+    - Wait for `!(WR_BUFFER_FULL | BUS_ACTIVE)` after `is_last_msg` so back-to-back
+      transfers wait for STOP completion.
+
+Live verification on hardware (`rhodium-4117b362`, Debian 13 trixie armel)
+--------------------------------------------------------------------------
+  $ cat /sys/bus/i2c/devices/i2c-0/name
+  Qualcomm MSM7200A I2C
+
+  dmesg:
+  [    1.733408] htc-microp 0-0066: HTC MicroP-KLT ready (fw=0x0a88, proximity)
+  [    1.737993] htc-microp 0-0067: HTC MicroP-KSC ready (fw=0x0488 slide=closed)
+  [    1.738288] i2c-msm7k a9900000.i2c: MSM7200A hardware I2C ready (200 kHz, clk_ctl=0x072d)
+  [    1.785148] bma180 0-0038: mounting matrix not found: using identity...
+
+  Live IIO / LED / Stress verification:
+  - BMA150 accelerometer (`0x38`): `in_accel_x_raw=-12`, `y=-1`, `z=-262`, `in_temp_raw=137`
+  - MicroP-KLT ALS (`0x66`): `in_illuminance_raw=111`, backlight brightness `8`
+  - MicroP-KSC (`0x67`): `fw=0x0488`, QWERTY LED toggle ON/OFF passed
+  - 100-read rapid back-to-back stress loop across BMA150 + MicroP-KLT: `STRESS_100_READS_OK`
+  - Sustained polling stats (`/sys/devices/platform/soc/a9900000.i2c/stats`):
+      status=0x00000000 clk_ctl=0x0000072d
+      xfers=6121 naks=0 (0 new errors across >1,500 consecutive sustained transfers)
+  - `systemctl is-system-running` = `running` (`0` failed units)

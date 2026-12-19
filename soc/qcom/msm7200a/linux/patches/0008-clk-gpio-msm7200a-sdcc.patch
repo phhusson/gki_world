@@ -30,10 +30,10 @@ index 61ec08404..24da03e83 100644
  obj-$(CONFIG_COMMON_CLK_SI544)		+= clk-si544.o
 diff --git a/drivers/clk/clk-msm7200a.c b/drivers/clk/clk-msm7200a.c
 new file mode 100644
-index 000000000..00991c8c6
+index 000000000..c14f4248f
 --- /dev/null
 +++ b/drivers/clk/clk-msm7200a.c
-@@ -0,0 +1,1044 @@
+@@ -0,0 +1,1099 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A CLK_CTL (0xa8600000) SDCC clock provider.
@@ -57,6 +57,7 @@ index 000000000..00991c8c6
 +#include <linux/spinlock.h>
 +
 +#define GLBL_CLK_ENA		0x000
++#define I2C_NS_REG		0x068
 +#define GRP_NS_REG		0x084
 +#define MDP_NS_REG		0x08c
 +#define SDC1_MD_REG		0x0a0
@@ -105,7 +106,8 @@ index 000000000..00991c8c6
 +	MSM7200A_ACPU_CLK      = 9,
 +	MSM7200A_AHB_CLK       = 10,
 +	MSM7200A_MDP_CLK       = 11,
-+	MSM7200A_NUM_CLKS      = 12,
++	MSM7200A_I2C_CLK       = 12,
++	MSM7200A_NUM_CLKS      = 13,
 +};
 +
 +struct msm7200a_acpu_opp {
@@ -296,6 +298,44 @@ index 000000000..00991c8c6
 +	.enable = msm7200a_ns_enable,
 +	.disable = msm7200a_ns_disable,
 +	.is_enabled = msm7200a_ns_is_enabled,
++	.recalc_rate = msm7200a_ns_recalc_rate,
++};
++
++#define I2C_NS_EN_VAL		(BIT(11) | BIT(9))
++
++static int msm7200a_i2c_enable(struct clk_hw *hw)
++{
++	struct msm7200a_clk_ns *c = to_clk_ns(hw);
++	unsigned long flags;
++
++	spin_lock_irqsave(c->lock, flags);
++	writel(I2C_NS_EN_VAL, c->base + c->ns_off);
++	spin_unlock_irqrestore(c->lock, flags);
++	udelay(50);
++	return 0;
++}
++
++static void msm7200a_i2c_disable(struct clk_hw *hw)
++{
++	struct msm7200a_clk_ns *c = to_clk_ns(hw);
++	unsigned long flags;
++
++	spin_lock_irqsave(c->lock, flags);
++	writel(0, c->base + c->ns_off);
++	spin_unlock_irqrestore(c->lock, flags);
++}
++
++static int msm7200a_i2c_is_enabled(struct clk_hw *hw)
++{
++	struct msm7200a_clk_ns *c = to_clk_ns(hw);
++
++	return (readl(c->base + c->ns_off) & I2C_NS_EN_VAL) == I2C_NS_EN_VAL;
++}
++
++static const struct clk_ops msm7200a_i2c_ops = {
++	.enable = msm7200a_i2c_enable,
++	.disable = msm7200a_i2c_disable,
++	.is_enabled = msm7200a_i2c_is_enabled,
 +	.recalc_rate = msm7200a_ns_recalc_rate,
 +};
 +
@@ -733,6 +773,7 @@ index 000000000..00991c8c6
 +	struct msm7200a_clk_acpu acpu;
 +	struct msm7200a_clk_ahb ahb;
 +	struct msm7200a_clk_ns mdp;
++	struct msm7200a_clk_ns i2c;
 +	struct clk_hw_onecell_data *onecell;
 +};
 +
@@ -1011,6 +1052,20 @@ index 000000000..00991c8c6
 +	if (ret)
 +		return ret;
 +	cc->onecell->hws[MSM7200A_MDP_CLK] = &cc->mdp.hw;
++
++	/* I2C core clock (I2C_NS_REG +0x68, 19.2 MHz TCXO) */
++	init.name = "i2c_clk";
++	init.ops = &msm7200a_i2c_ops;
++	init.flags = CLK_GET_RATE_NOCACHE;
++	cc->i2c.hw.init = &init;
++	cc->i2c.base = cc->base;
++	cc->i2c.lock = &cc->lock;
++	cc->i2c.bit = 0;
++	cc->i2c.ns_off = I2C_NS_REG;
++	ret = devm_clk_hw_register(dev, &cc->i2c.hw);
++	if (ret)
++		return ret;
++	cc->onecell->hws[MSM7200A_I2C_CLK] = &cc->i2c.hw;
 +
 +	/* ACPU DVFS clock + AHB clock (CSR A11S 0xc0100100) */
 +	if (cc->a11s) {

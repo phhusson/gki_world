@@ -1,0 +1,570 @@
+diff --git a/drivers/i2c/busses/Kconfig b/drivers/i2c/busses/Kconfig
+index 4515ded43..78ba55318 100644
+--- a/drivers/i2c/busses/Kconfig
++++ b/drivers/i2c/busses/Kconfig
+@@ -1063,6 +1063,14 @@ config I2C_QCOM_GENI
+ 	  This driver can also be built as a module.  If so, the module
+ 	  will be called i2c-qcom-geni.
+ 
++config I2C_MSM7K
++	tristate "Qualcomm MSM7200A hardware I2C controller"
++	depends on ARCH_MSM7200A || COMPILE_TEST
++	select MFD_SYSCON
++	help
++	  Support for the hardware I2C controller (0xa9900000) found on
++	  Qualcomm MSM7200A SoCs.
++
+ config I2C_QUP
+ 	tristate "Qualcomm QUP based I2C controller"
+ 	depends on ARCH_QCOM || COMPILE_TEST
+diff --git a/drivers/i2c/busses/Makefile b/drivers/i2c/busses/Makefile
+index fb985769f..281ea1a4f 100644
+--- a/drivers/i2c/busses/Makefile
++++ b/drivers/i2c/busses/Makefile
+@@ -100,6 +100,7 @@ obj-$(CONFIG_I2C_PXA)		+= i2c-pxa.o
+ obj-$(CONFIG_I2C_PXA_PCI)	+= i2c-pxa-pci.o
+ obj-$(CONFIG_I2C_QCOM_CCI)	+= i2c-qcom-cci.o
+ obj-$(CONFIG_I2C_QCOM_GENI)	+= i2c-qcom-geni.o
++obj-$(CONFIG_I2C_MSM7K)		+= i2c-msm7k.o
+ obj-$(CONFIG_I2C_QUP)		+= i2c-qup.o
+ obj-$(CONFIG_I2C_RIIC)		+= i2c-riic.o
+ obj-$(CONFIG_I2C_RK3X)		+= i2c-rk3x.o
+diff --git a/drivers/i2c/busses/i2c-msm7k.c b/drivers/i2c/busses/i2c-msm7k.c
+new file mode 100644
+index 000000000..f70b6f5d6
+--- /dev/null
++++ b/drivers/i2c/busses/i2c-msm7k.c
+@@ -0,0 +1,533 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A hardware I2C controller driver.
++ *
++ * Register layout, clock divider formula, pinmux ALT1 setup, single/multi-byte
++ * read LAST_BYTE protocol, and 10-clock SCL bus recovery sequence verified from
++ * HTC Rhodium (MSM7200A) WinCE nk.exe (EnableI2CController,
++ * I2C_HWReset_fcn_7500, I2C_WriteMultiBytes_fcn_7500,
++ * I2C_ReadMultiBytes_fcn_7500).
++ */
++
++#include <linux/bitops.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/i2c.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm.h>
++#include <linux/regmap.h>
++
++#define I2C_WRITE_DATA			0x00
++#define I2C_CLK_CTL			0x04
++#define I2C_STATUS			0x08
++#define I2C_READ_DATA			0x0c
++
++#define I2C_WRITE_DATA_START_BYTE	BIT(8)
++#define I2C_WRITE_DATA_LAST_BYTE	BIT(9)
++
++#define I2C_STATUS_WR_BUFFER_FULL	BIT(0)
++#define I2C_STATUS_RD_BUFFER_FULL	BIT(1)
++#define I2C_STATUS_PACKET_NACKED	BIT(3)
++#define I2C_STATUS_ARB_LOST		BIT(6)
++#define I2C_STATUS_BUS_ERROR		BIT(7)
++#define I2C_STATUS_BUS_ACTIVE		BIT(8)
++#define I2C_STATUS_ERR_MASK		(I2C_STATUS_BUS_ERROR | \
++					 I2C_STATUS_ARB_LOST | \
++					 I2C_STATUS_PACKET_NACKED)
++
++/* TLMM Bank 2 (GPIOs 43..67) registers for SCL/SDA pinmux and bus recovery */
++#define TLMM_CFG0_ADDR			0x020
++#define TLMM_CFG0_DATA			0x024
++#define TLMM_GPIO_OUT_2			0x804
++#define TLMM_GPIO_OE_2			0x814
++#define TLMM_GPIO_IN_2			0x838
++#define TLMM_BANK2_START		43
++
++#define MSM7K_I2C_TIMEOUT_US		5000
++#define MSM7K_I2C_DEFAULT_FREQ		200000
++
++struct msm7k_i2c {
++	struct device *dev;
++	struct i2c_adapter adap;
++	void __iomem *base;
++	struct clk *clk;
++	struct regmap *tlmm_cfg0;
++	struct regmap *tlmm_gpio23;
++	u32 bus_freq;
++	u32 clk_ctl_val;
++	u32 scl_gpio;
++	u32 sda_gpio;
++	u32 pinmux_cfg;
++	unsigned long xfers;
++	unsigned long naks;
++	unsigned long errs;
++	unsigned long resets;
++	u32 last_err_status;
++	u16 last_err_addr;
++};
++
++static void msm7k_i2c_set_pins_i2c(struct msm7k_i2c *i2c)
++{
++	u32 scl_bit, sda_bit, mask;
++
++	if (!i2c->tlmm_cfg0 || !i2c->tlmm_gpio23)
++		return;
++
++	scl_bit = BIT(i2c->scl_gpio - TLMM_BANK2_START);
++	sda_bit = BIT(i2c->sda_gpio - TLMM_BANK2_START);
++	mask = scl_bit | sda_bit;
++
++	regmap_write(i2c->tlmm_cfg0, TLMM_CFG0_ADDR, i2c->scl_gpio);
++	regmap_write(i2c->tlmm_cfg0, TLMM_CFG0_DATA, i2c->pinmux_cfg);
++	regmap_write(i2c->tlmm_cfg0, TLMM_CFG0_ADDR, i2c->sda_gpio);
++	regmap_write(i2c->tlmm_cfg0, TLMM_CFG0_DATA, i2c->pinmux_cfg);
++	regmap_update_bits(i2c->tlmm_gpio23, TLMM_GPIO_OUT_2, mask, mask);
++	regmap_update_bits(i2c->tlmm_gpio23, TLMM_GPIO_OE_2, mask, mask);
++	udelay(50);
++}
++
++static void msm7k_i2c_compute_clk_ctl(struct msm7k_i2c *i2c)
++{
++	unsigned long clk_rate = clk_get_rate(i2c->clk);
++	u32 fs_div, hs_div;
++
++	if (!clk_rate)
++		clk_rate = 19200000;
++
++	/*
++	 * Matches WinCE EnableI2CController (0x495fd8..0x49605c):
++	 *   hs_div = clamp(clk / (3 * bus_freq) - 1, 3, 7)
++	 *   fs_div = clamp(clk / (2 * bus_freq) - 3, 3, 255)
++	 * For 19.2 MHz TCXO and 200 kHz bus: hs_div=7, fs_div=45 -> 0x072d.
++	 */
++	hs_div = clk_rate / (3 * i2c->bus_freq);
++	hs_div = (hs_div > 1) ? (hs_div - 1) : 0;
++	hs_div = clamp_t(u32, hs_div, 3, 7);
++
++	fs_div = clk_rate / (2 * i2c->bus_freq);
++	fs_div = (fs_div > 3) ? (fs_div - 3) : 0;
++	fs_div = clamp_t(u32, fs_div, 3, 255);
++
++	i2c->clk_ctl_val = (hs_div << 8) | fs_div;
++}
++
++static void msm7k_i2c_hw_reset(struct msm7k_i2c *i2c)
++{
++	int i;
++
++	i2c->resets++;
++
++	/* Gate I2C clock BEFORE toggling GPIO 60/61 so HW doesn't latch BUS_ERROR */
++	clk_disable_unprepare(i2c->clk);
++	udelay(50);
++
++	if (i2c->tlmm_cfg0 && i2c->tlmm_gpio23) {
++		u32 scl_bit = BIT(i2c->scl_gpio - TLMM_BANK2_START);
++		u32 sda_bit = BIT(i2c->sda_gpio - TLMM_BANK2_START);
++
++		/* Switch SCL/SDA to GPIO and pulse SCL 10x to free stuck slaves */
++		regmap_write(i2c->tlmm_cfg0, TLMM_CFG0_ADDR, i2c->scl_gpio);
++		regmap_write(i2c->tlmm_cfg0, TLMM_CFG0_DATA, 0x00);
++		regmap_write(i2c->tlmm_cfg0, TLMM_CFG0_ADDR, i2c->sda_gpio);
++		regmap_write(i2c->tlmm_cfg0, TLMM_CFG0_DATA, 0x00);
++		regmap_update_bits(i2c->tlmm_gpio23, TLMM_GPIO_OE_2,
++				   scl_bit | sda_bit, scl_bit);
++
++		for (i = 0; i < 10; i++) {
++			regmap_update_bits(i2c->tlmm_gpio23, TLMM_GPIO_OUT_2,
++					   scl_bit, 0);
++			udelay(5);
++			regmap_update_bits(i2c->tlmm_gpio23, TLMM_GPIO_OUT_2,
++					   scl_bit, scl_bit);
++			udelay(5);
++		}
++	}
++
++	msm7k_i2c_set_pins_i2c(i2c);
++
++	if (!clk_prepare_enable(i2c->clk)) {
++		udelay(50);
++		writel(i2c->clk_ctl_val, i2c->base + I2C_CLK_CTL);
++		usleep_range(1000, 1500);
++	}
++}
++
++static int msm7k_i2c_wait_tx(struct msm7k_i2c *i2c, u32 *status_out)
++{
++	u32 status;
++	int ret;
++
++	ret = readl_poll_timeout_atomic(i2c->base + I2C_STATUS, status,
++					!(status & I2C_STATUS_WR_BUFFER_FULL),
++					1, MSM7K_I2C_TIMEOUT_US);
++	if (status_out)
++		*status_out = status;
++	if (ret)
++		return -ETIMEDOUT;
++
++	if (status & (I2C_STATUS_ARB_LOST | I2C_STATUS_BUS_ERROR))
++		return -EAGAIN;
++	if (status & I2C_STATUS_PACKET_NACKED)
++		return -ENXIO;
++
++	return 0;
++}
++
++static int msm7k_i2c_wait_rx(struct msm7k_i2c *i2c, u32 *status_out)
++{
++	u32 status;
++	int ret;
++
++	ret = readl_poll_timeout_atomic(i2c->base + I2C_STATUS, status,
++					status & (I2C_STATUS_RD_BUFFER_FULL |
++						  I2C_STATUS_ARB_LOST |
++						  I2C_STATUS_BUS_ERROR),
++					1, MSM7K_I2C_TIMEOUT_US);
++	if (status_out)
++		*status_out = status;
++	if (ret)
++		return -ETIMEDOUT;
++
++	if (status & (I2C_STATUS_ARB_LOST | I2C_STATUS_BUS_ERROR))
++		return -EAGAIN;
++
++	return 0;
++}
++
++static void msm7k_i2c_wait_bus_idle(struct msm7k_i2c *i2c)
++{
++	u32 status;
++
++	/*
++	 * WR_BUFFER_FULL clears as soon as the last byte moves into the shift
++	 * register, ~50 us before the final byte + STOP complete at 200 kHz.
++	 * Wait for BUS_ACTIVE to drop so back-to-back transfers never collide
++	 * with an in-flight STOP.
++	 */
++	readl_poll_timeout_atomic(i2c->base + I2C_STATUS, status,
++				  !(status & (I2C_STATUS_WR_BUFFER_FULL |
++					      I2C_STATUS_BUS_ACTIVE)),
++				  1, MSM7K_I2C_TIMEOUT_US);
++}
++
++static int msm7k_i2c_xfer_msg(struct msm7k_i2c *i2c, struct i2c_msg *msg,
++			      bool is_last_msg, u32 *status_out)
++{
++	u32 addr = i2c_8bit_addr_from_msg(msg);
++	u32 status = 0;
++	int i, ret;
++
++	if (msg->len == 0) {
++		u32 val = addr | I2C_WRITE_DATA_START_BYTE;
++
++		if (is_last_msg)
++			val |= I2C_WRITE_DATA_LAST_BYTE;
++		writel(val, i2c->base + I2C_WRITE_DATA);
++		ret = msm7k_i2c_wait_tx(i2c, &status);
++		if (!ret && (msg->flags & I2C_M_RD) &&
++		    (readl(i2c->base + I2C_STATUS) & I2C_STATUS_RD_BUFFER_FULL))
++			(void)readl(i2c->base + I2C_READ_DATA);
++		if (!ret && is_last_msg)
++			msm7k_i2c_wait_bus_idle(i2c);
++		if (status_out)
++			*status_out = status;
++		return ret;
++	}
++
++	if (msg->flags & I2C_M_RD) {
++		/* Flush any stale byte sitting in the RX buffer */
++		if (readl(i2c->base + I2C_STATUS) & I2C_STATUS_RD_BUFFER_FULL)
++			(void)readl(i2c->base + I2C_READ_DATA);
++
++		writel(addr | I2C_WRITE_DATA_START_BYTE,
++		       i2c->base + I2C_WRITE_DATA);
++		ret = msm7k_i2c_wait_tx(i2c, &status);
++		if (ret)
++			goto out;
++
++		if (msg->len == 1) {
++			/*
++			 * Arm LAST_BYTE after the read address is ACKed so the
++			 * single incoming data byte gets NACK + STOP.
++			 */
++			if (is_last_msg)
++				writel(I2C_WRITE_DATA_LAST_BYTE,
++				       i2c->base + I2C_WRITE_DATA);
++
++			ret = msm7k_i2c_wait_rx(i2c, &status);
++			if (ret)
++				goto out;
++
++			msg->buf[0] = readl(i2c->base + I2C_READ_DATA) & 0xff;
++			if (is_last_msg)
++				msm7k_i2c_wait_bus_idle(i2c);
++			goto out;
++		}
++
++		for (i = 0; i < msg->len; i++) {
++			ret = msm7k_i2c_wait_rx(i2c, &status);
++			if (ret)
++				goto out;
++
++			/*
++			 * Reading I2C_READ_DATA clocks the next byte; arm
++			 * LAST_BYTE before reading byte (len - 2) so the final
++			 * byte (len - 1) receives NACK + STOP.
++			 */
++			if (is_last_msg && i == msg->len - 2)
++				writel(I2C_WRITE_DATA_LAST_BYTE,
++				       i2c->base + I2C_WRITE_DATA);
++
++			msg->buf[i] = readl(i2c->base + I2C_READ_DATA) & 0xff;
++		}
++		if (is_last_msg)
++			msm7k_i2c_wait_bus_idle(i2c);
++		goto out;
++	}
++
++	/* Write transaction */
++	writel(addr | I2C_WRITE_DATA_START_BYTE, i2c->base + I2C_WRITE_DATA);
++	ret = msm7k_i2c_wait_tx(i2c, &status);
++	if (ret)
++		goto out;
++
++	for (i = 0; i < msg->len; i++) {
++		u32 val = msg->buf[i];
++
++		if (is_last_msg && i == msg->len - 1)
++			val |= I2C_WRITE_DATA_LAST_BYTE;
++		writel(val, i2c->base + I2C_WRITE_DATA);
++		ret = msm7k_i2c_wait_tx(i2c, &status);
++		if (ret)
++			goto out;
++	}
++
++	if (is_last_msg)
++		msm7k_i2c_wait_bus_idle(i2c);
++out:
++	if (status_out)
++		*status_out = status;
++	return ret;
++}
++
++static int msm7k_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[],
++			  int num)
++{
++	struct msm7k_i2c *i2c = i2c_get_adapdata(adap);
++	u32 status, est = 0;
++	int i, ret;
++
++	i2c->xfers++;
++	status = readl(i2c->base + I2C_STATUS);
++	if (status & I2C_STATUS_RD_BUFFER_FULL)
++		(void)readl(i2c->base + I2C_READ_DATA);
++
++	for (i = 0; i < num; i++) {
++		ret = msm7k_i2c_xfer_msg(i2c, &msgs[i], i == num - 1, &est);
++		if (ret) {
++			if (ret == -ENXIO) {
++				i2c->naks++;
++				msm7k_i2c_wait_bus_idle(i2c);
++			} else {
++				i2c->errs++;
++				i2c->last_err_status = est;
++				i2c->last_err_addr = msgs[i].addr;
++				dev_dbg(i2c->dev,
++					"addr 0x%02x msg %d/%d (flags=0x%x len=%u) err %d status=0x%08x\n",
++					msgs[i].addr, i + 1, num,
++					msgs[i].flags, msgs[i].len, ret, est);
++				msm7k_i2c_hw_reset(i2c);
++			}
++			return ret;
++		}
++	}
++
++	return num;
++}
++
++static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
++			  char *buf)
++{
++	struct msm7k_i2c *i2c = dev_get_drvdata(dev);
++	unsigned int c60 = 0, c61 = 0, oe2 = 0, in2 = 0;
++
++	if (i2c->tlmm_cfg0 && i2c->tlmm_gpio23) {
++		regmap_write(i2c->tlmm_cfg0, TLMM_CFG0_ADDR, i2c->scl_gpio);
++		regmap_read(i2c->tlmm_cfg0, TLMM_CFG0_DATA, &c60);
++		regmap_write(i2c->tlmm_cfg0, TLMM_CFG0_ADDR, i2c->sda_gpio);
++		regmap_read(i2c->tlmm_cfg0, TLMM_CFG0_DATA, &c61);
++		regmap_read(i2c->tlmm_gpio23, TLMM_GPIO_OE_2, &oe2);
++		regmap_read(i2c->tlmm_gpio23, TLMM_GPIO_IN_2, &in2);
++	}
++
++	return sysfs_emit(buf,
++		"status=0x%08x clk_ctl=0x%08x cfg60=0x%02x cfg61=0x%02x oe2=0x%08x in2=0x%08x\n"
++		"xfers=%lu naks=%lu errs=%lu resets=%lu last_err_addr=0x%02x last_err_status=0x%08x\n",
++		readl(i2c->base + I2C_STATUS), readl(i2c->base + I2C_CLK_CTL),
++		c60, c61, oe2, in2,
++		i2c->xfers, i2c->naks, i2c->errs, i2c->resets,
++		i2c->last_err_addr, i2c->last_err_status);
++}
++static DEVICE_ATTR_RO(stats);
++
++static struct attribute *msm7k_i2c_attrs[] = {
++	&dev_attr_stats.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(msm7k_i2c);
++
++static u32 msm7k_i2c_func(struct i2c_adapter *adap)
++{
++	return I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL;
++}
++
++static const struct i2c_algorithm msm7k_i2c_algo = {
++	.xfer = msm7k_i2c_xfer,
++	.functionality = msm7k_i2c_func,
++};
++
++static int msm7k_i2c_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct msm7k_i2c *i2c;
++	int ret, bus_id;
++
++	i2c = devm_kzalloc(dev, sizeof(*i2c), GFP_KERNEL);
++	if (!i2c)
++		return -ENOMEM;
++
++	i2c->dev = dev;
++	i2c->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(i2c->base))
++		return PTR_ERR(i2c->base);
++
++	i2c->clk = devm_clk_get(dev, NULL);
++	if (IS_ERR(i2c->clk))
++		return dev_err_probe(dev, PTR_ERR(i2c->clk),
++				     "failed to get i2c clock\n");
++
++	if (of_property_read_u32(dev->of_node, "clock-frequency",
++				 &i2c->bus_freq))
++		i2c->bus_freq = MSM7K_I2C_DEFAULT_FREQ;
++	if (i2c->bus_freq < 10000 || i2c->bus_freq > 400000)
++		i2c->bus_freq = MSM7K_I2C_DEFAULT_FREQ;
++
++	i2c->tlmm_cfg0 = syscon_regmap_lookup_by_phandle(dev->of_node,
++							 "qcom,tlmm-cfg0");
++	if (IS_ERR(i2c->tlmm_cfg0))
++		i2c->tlmm_cfg0 = NULL;
++
++	i2c->tlmm_gpio23 = syscon_regmap_lookup_by_phandle(dev->of_node,
++							   "qcom,tlmm-gpio23");
++	if (IS_ERR(i2c->tlmm_gpio23))
++		i2c->tlmm_gpio23 = NULL;
++
++	if (of_property_read_u32(dev->of_node, "qcom,scl-pin", &i2c->scl_gpio))
++		i2c->scl_gpio = 60;
++	if (of_property_read_u32(dev->of_node, "qcom,sda-pin", &i2c->sda_gpio))
++		i2c->sda_gpio = 61;
++	if (of_property_read_u32(dev->of_node, "qcom,pinmux-cfg",
++				 &i2c->pinmux_cfg))
++		i2c->pinmux_cfg = 0x04;
++
++	/*
++	 * Enable I2C core clock BEFORE any MMIO access to 0xa9900000 —
++	 * accessing the controller with I2C_NS_REG gated causes an external
++	 * AHB abort on MSM7200A.
++	 */
++	ret = clk_prepare_enable(i2c->clk);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to enable i2c clock\n");
++
++	msm7k_i2c_set_pins_i2c(i2c);
++	msm7k_i2c_compute_clk_ctl(i2c);
++	writel(i2c->clk_ctl_val, i2c->base + I2C_CLK_CTL);
++	usleep_range(1000, 1500);
++
++	i2c->adap.owner = THIS_MODULE;
++	i2c->adap.algo = &msm7k_i2c_algo;
++	i2c->adap.retries = 3;
++	i2c->adap.dev.parent = dev;
++	i2c->adap.dev.of_node = dev->of_node;
++	strscpy(i2c->adap.name, "Qualcomm MSM7200A I2C", sizeof(i2c->adap.name));
++	i2c_set_adapdata(&i2c->adap, i2c);
++
++	platform_set_drvdata(pdev, i2c);
++
++	bus_id = of_alias_get_id(dev->of_node, "i2c");
++	if (bus_id >= 0) {
++		i2c->adap.nr = bus_id;
++		ret = i2c_add_numbered_adapter(&i2c->adap);
++	} else {
++		ret = i2c_add_adapter(&i2c->adap);
++	}
++	if (ret) {
++		clk_disable_unprepare(i2c->clk);
++		return dev_err_probe(dev, ret, "failed to register i2c adapter\n");
++	}
++
++	dev_info(dev, "MSM7200A hardware I2C ready (%u kHz, clk_ctl=0x%04x)\n",
++		 i2c->bus_freq / 1000, i2c->clk_ctl_val);
++	return 0;
++}
++
++static void msm7k_i2c_remove(struct platform_device *pdev)
++{
++	struct msm7k_i2c *i2c = platform_get_drvdata(pdev);
++
++	i2c_del_adapter(&i2c->adap);
++	clk_disable_unprepare(i2c->clk);
++}
++
++static int msm7k_i2c_suspend(struct device *dev)
++{
++	struct msm7k_i2c *i2c = dev_get_drvdata(dev);
++
++	clk_disable_unprepare(i2c->clk);
++	return 0;
++}
++
++static int msm7k_i2c_resume(struct device *dev)
++{
++	struct msm7k_i2c *i2c = dev_get_drvdata(dev);
++	int ret;
++
++	ret = clk_prepare_enable(i2c->clk);
++	if (ret)
++		return ret;
++
++	msm7k_i2c_set_pins_i2c(i2c);
++	writel(i2c->clk_ctl_val, i2c->base + I2C_CLK_CTL);
++	usleep_range(1000, 1500);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(msm7k_i2c_pm_ops,
++				msm7k_i2c_suspend, msm7k_i2c_resume);
++
++static const struct of_device_id msm7k_i2c_of_match[] = {
++	{ .compatible = "qcom,msm7200a-i2c" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, msm7k_i2c_of_match);
++
++static struct platform_driver msm7k_i2c_driver = {
++	.probe = msm7k_i2c_probe,
++	.remove = msm7k_i2c_remove,
++	.driver = {
++		.name = "i2c-msm7k",
++		.of_match_table = msm7k_i2c_of_match,
++		.pm = pm_sleep_ptr(&msm7k_i2c_pm_ops),
++		.dev_groups = msm7k_i2c_groups,
++	},
++};
++module_platform_driver(msm7k_i2c_driver);
++
++MODULE_DESCRIPTION("Qualcomm MSM7200A hardware I2C controller driver");
++MODULE_LICENSE("GPL");
