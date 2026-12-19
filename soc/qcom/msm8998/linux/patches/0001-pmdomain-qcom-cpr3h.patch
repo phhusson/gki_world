@@ -551,7 +551,7 @@ new file mode 100644
 index 000000000..0cf77f3d2
 --- /dev/null
 +++ b/drivers/pmdomain/qcom/cpr3.c
-@@ -0,0 +1,2950 @@
+@@ -0,0 +1,2957 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Copyright (c) 2013-2020, The Linux Foundation. All rights reserved.
@@ -2949,6 +2949,7 @@ index 000000000..0cf77f3d2
 +		goto unlock;
 +	}
 +	thread->num_corners = ret;
++	ret = 0;
 +
 +	thread->corners = devm_kcalloc(drv->dev,
 +				       thread->num_corners +
@@ -3128,17 +3129,23 @@ index 000000000..0cf77f3d2
 +			   corner->quot_adjust, corner->freq);
 +
 +	for (i = 0; i < thread->desc->num_fuse_corners; i++, fuse++)
-+		seq_printf(s, "fuse %d - uV=[%d %d %d] quot=%d freq=%lu\n",
++		seq_printf(s, "fuse %d - uV=[%d %d %d] quot=%d\n",
 +			   i, fuse->min_uV, fuse->uV, fuse->max_uV,
-+			   fuse->quot, corner->freq);
++			   fuse->quot);
 +
-+	seq_printf(s, "requested voltage: %d uV\n", thread->corner->last_uV);
++	if (thread->corner) {
++		seq_printf(s, "requested voltage: %d uV\n", thread->corner->last_uV);
++		ro_sel = thread->corner->fuse_corner->ring_osc_idx;
++	} else if (thread->num_corners) {
++		ro_sel = thread->corners[0].fuse_corner->ring_osc_idx;
++	} else {
++		return 0;
++	}
 +
-+	ro_sel = corner->fuse_corner->ring_osc_idx;
-+	quot = cpr_read(thread, CPR3_REG_TARGET_QUOT(i, ro_sel));
++	quot = cpr_read(thread, CPR3_REG_TARGET_QUOT(thread->desc->hw_tid, ro_sel));
 +	seq_printf(s, "quot_target (%u) = %#02X\n", ro_sel, quot);
 +
-+	reg = cpr_read(thread, CPR3_REG_RESULT0(i));
++	reg = cpr_read(thread, CPR3_REG_RESULT0(thread->desc->hw_tid));
 +	seq_printf(s, "cpr_result_0 = %#02X\n  [", reg);
 +	for (i = 0; i < ARRAY_SIZE(result0_fields); i++)
 +		seq_printf(s, "%s%s = %u",
@@ -3147,7 +3154,7 @@ index 000000000..0cf77f3d2
 +			   (reg >> result0_fields[i].shift) &
 +				result0_fields[i].mask);
 +	seq_puts(s, "]\n");
-+	reg = cpr_read(thread, CPR3_REG_RESULT1(i));
++	reg = cpr_read(thread, CPR3_REG_RESULT1(thread->desc->hw_tid));
 +	seq_printf(s, "cpr_result_1 = %#02X\n  [", reg);
 +	for (i = 0; i < ARRAY_SIZE(result1_fields); i++)
 +		seq_printf(s, "%s%s = %u",
@@ -3156,7 +3163,7 @@ index 000000000..0cf77f3d2
 +			   (reg >> result1_fields[i].shift) &
 +				result1_fields[i].mask);
 +	seq_puts(s, "]\n");
-+	reg = cpr_read(thread, CPR3_REG_RESULT2(i));
++	reg = cpr_read(thread, CPR3_REG_RESULT2(thread->desc->hw_tid));
 +	seq_printf(s, "cpr_result_2 = %#02X\n  [", reg);
 +	for (i = 0; i < ARRAY_SIZE(result2_fields); i++)
 +		seq_printf(s, "%s%s = %u",

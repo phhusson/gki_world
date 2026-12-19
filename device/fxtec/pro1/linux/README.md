@@ -23,8 +23,8 @@ The upstream `msm8998-fxtec-pro1.dts` is the base.  The device patch
   the AW9523B key expander (`0x58`), and keeps `blsp2_i2c1` (`c1b5000`)
   with the Goodix GT9286 touchscreen (`0x14`).
 
-The CPRh/OSM cpufreq nodes stay disabled.  Enabling them currently hangs
-this board and is being debugged separately.
+The CPRh/OSM cpufreq nodes are enabled (`qcom-cpufreq-hw` + `qcom-cpr3` +
+`qcom_spm` for L2 SAW4 AVS).
 
 The device tree has no front-camera (`s5k4h7`) or audio machine nodes yet;
 the SMB138X charger also has no mainline driver.
@@ -78,6 +78,9 @@ without touching the phone.
 Working:
 
 - UFS, USB ACM console + heartbeat, AP watchdog, PM8998 PON watchdog;
+- CPU DVFS (`qcom-cpufreq-hw` + `qcom-cpr3` + `qcom_spm`, `schedutil`,
+  verified hardware scaling 300–1900.8 MHz on Silver and 300–2361.6 MHz on
+  Gold with closed-loop CPRh voltage scaling on SAW4);
 - Goodix GT9286 touchscreen (input device registered);
 - NXP NCI NFC (`/dev/nfc0`, `nxp-nci_i2c` bound);
 - AW9523B pinctrl/GPIO expander (`0x58` bound);
@@ -113,9 +116,8 @@ Blocked / next:
 - **Gsensor**: the SLPI is now running; the sensor QMI stack is still missing.
 - **Front camera**: no mainline `s5k4h7` driver; CAMSS/CCI/CSIPHY nodes are
   still disabled.
-- **CPU DVFS**: CPRh/OSM hangs the board; nodes kept disabled.
 
-## Expected cpufreq result (once the CPRh/OSM hang is fixed)
+## Verified cpufreq result
 
 ```text
 /sys/devices/system/cpu/cpufreq/policy0/scaling_driver     qcom-cpufreq-hw
