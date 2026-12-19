@@ -83,6 +83,7 @@ OOT_DRIVERS="
 	global/drivers/power/supply/hl7005
 	global/drivers/iio/accel/mc34x3
 	global/drivers/iio/light/epl259x
+	global/drivers/net/wireless/mediatek-consys
 "
 for drv in $OOT_DRIVERS; do
 	$KBUILD -j"$JOBS" M="$ROOT/$drv" modules

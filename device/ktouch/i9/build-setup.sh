@@ -74,13 +74,7 @@ if [ -z "$DTB" ]; then
 	dtc -q -@ -I dts -O dtb -o "$OVERLAY_DTB" "$ROOT/device/ktouch/i9/stock-msdc-overlay.dts"
 	fdtoverlay -i "$DTB" -o "$MERGED_DTB" "$OVERLAY_DTB"
 	fdtput -d "$MERGED_DTB" /msdc@11230000 mmc-hs400-1_8v || true
-	fdtput -d "$MERGED_DTB" /mmsys_config@14000000 clocks || true
-	fdtput -d "$MERGED_DTB" /mmsys_config@14000000 clock-names || true
 	fdtput -d "$MERGED_DTB" /toprgu@10007000 interrupts || true
-	fdtput -d "$MERGED_DTB" /disp_ovl0@1400a000 clocks || true
-	fdtput -d "$MERGED_DTB" /disp_ovl0@1400a000 clock-names || true
-	fdtput -d "$MERGED_DTB" /mdp_rdma0@14004000 clocks || true
-	fdtput -d "$MERGED_DTB" /mdp_rdma0@14004000 clock-names || true
 	DTB="$MERGED_DTB"
 fi
 
@@ -98,7 +92,7 @@ exec "$ROOT/global/harness/linux/build-setup.sh" \
 	--dtb-name mt6739-ktouch-i9 \
 	--kernel "$KERNEL" \
 	--dtb "$DTB" \
-	--modules "global/drivers/power/supply/hl7005 global/drivers/iio/accel/mc34x3 global/drivers/iio/light/epl259x" \
+	--modules "global/drivers/power/supply/hl7005 global/drivers/iio/accel/mc34x3 global/drivers/iio/light/epl259x global/drivers/net/wireless/mediatek-consys" \
 	--firmware-yaml "$ROOT/device/ktouch/i9/firmware.yaml" \
 	--bin "$ROOT/soc/mediatek/mt6739/gnss/extract-dsp-fw" \
 	--early-sh "$ROOT/device/ktouch/i9/harness/early.sh" \
