@@ -1,0 +1,395 @@
+diff --git a/drivers/leds/flash/Kconfig b/drivers/leds/flash/Kconfig
+index 9b6dd3f1f..6e5c60e56 100644
+--- a/drivers/leds/flash/Kconfig
++++ b/drivers/leds/flash/Kconfig
+@@ -92,6 +92,16 @@ config LEDS_QCOM_FLASH
+ 
+ 	  This driver can be built as a module, it will be called "leds-qcom-flash".
+ 
++config LEDS_QCOM_PMI8950_FLASH
++	tristate "LED support for flash module inside Qualcomm PMI8950/PMI8994"
++	depends on MFD_SPMI_PMIC || COMPILE_TEST
++	depends on LEDS_CLASS_FLASH && OF
++	select REGMAP
++	help
++	  This option enables support for the dual-channel SPMI flash/torch
++	  LED module (type 0x18, subtype 0x01) found in Qualcomm PMI8950 and
++	  PMI8994 PMICs.
++
+ config LEDS_RT4505
+ 	tristate "LED support for RT4505 flashlight controller"
+ 	depends on I2C && OF
+diff --git a/drivers/leds/flash/Makefile b/drivers/leds/flash/Makefile
+index 44e6c1b4b..8904854f9 100644
+--- a/drivers/leds/flash/Makefile
++++ b/drivers/leds/flash/Makefile
+@@ -8,6 +8,7 @@ obj-$(CONFIG_LEDS_KTD2692)	+= leds-ktd2692.o
+ obj-$(CONFIG_LEDS_LM3601X)	+= leds-lm3601x.o
+ obj-$(CONFIG_LEDS_MAX77693)	+= leds-max77693.o
+ obj-$(CONFIG_LEDS_QCOM_FLASH)	+= leds-qcom-flash.o
++obj-$(CONFIG_LEDS_QCOM_PMI8950_FLASH)	+= leds-qcom-pmi8950-flash.o
+ obj-$(CONFIG_LEDS_RT4505)	+= leds-rt4505.o
+ obj-$(CONFIG_LEDS_RT8515)	+= leds-rt8515.o
+ obj-$(CONFIG_LEDS_S2M_FLASH)	+= leds-s2m-flash.o
+diff --git a/drivers/leds/flash/leds-qcom-pmi8950-flash.c b/drivers/leds/flash/leds-qcom-pmi8950-flash.c
+new file mode 100644
+index 000000000..5485c3940
+--- /dev/null
++++ b/drivers/leds/flash/leds-qcom-pmi8950-flash.c
+@@ -0,0 +1,356 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm PMI8950/PMI8994 dual-channel SPMI flash/torch LED driver.
++ *
++ * Peripheral base 0xd300 on PMI8950 LSID1 (type 0x18, subtype 0x01).
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/led-class-flash.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++
++#define FLASH_TYPE_REG			0x04
++#define FLASH_TYPE_VAL			0x18
++#define FLASH_SUBTYPE_REG		0x05
++#define FLASH_SUBTYPE_PMI8950_VAL	0x01
++
++#define FLASH_SAFETY_TIMER		0x40
++#define FLASH_SAFETY_TIMER_MASK		GENMASK(6, 0)
++#define FLASH_TIMER_STEP_US		10000
++#define FLASH_TIMER_MAX_US		1280000
++
++#define FLASH_MAX_CURR			0x41
++#define FLASH_LED0_CURR			0x42
++#define FLASH_LED1_CURR			0x43
++#define FLASH_CLAMP_CURR		0x44
++#define FLASH_CURR_STEP_UA		12500
++#define FLASH_CURR_MAX_UA		1000000
++#define TORCH_CURR_MAX_UA		200000
++
++#define FLASH_ENABLE_CONTROL		0x46
++#define FLASH_MODULE_ENABLE		BIT(7)
++#define FLASH_LED0_ENABLE		BIT(6)
++#define FLASH_LED1_ENABLE		BIT(5)
++
++#define FLASH_STROBE_CTRL		0x47
++#define FLASH_STROBE_LED0_SW		BIT(7)
++#define FLASH_STROBE_LED1_SW		BIT(6)
++
++#define FLASH_TMR_CTRL			0x48
++#define FLASH_TMR_EN			BIT(7)
++
++struct pmi8950_flash_led {
++	struct led_classdev_flash fled_cdev;
++	struct pmi8950_flash *parent;
++	u32 chan;
++	u32 torch_max_ua;
++	u32 flash_max_ua;
++	u32 flash_max_timeout_us;
++	u32 flash_curr_ua;
++	u32 timeout_us;
++	bool strobing;
++};
++
++struct pmi8950_flash {
++	struct device *dev;
++	struct regmap *regmap;
++	struct mutex lock;
++	u32 base;
++};
++
++static inline u8 ua_to_reg(u32 ua)
++{
++	if (ua == 0)
++		return 0;
++	return min_t(u32, ua / FLASH_CURR_STEP_UA, 0x7f);
++}
++
++static inline u8 us_to_timer_reg(u32 us)
++{
++	if (us < FLASH_TIMER_STEP_US)
++		return 0;
++	return min_t(u32, (us / FLASH_TIMER_STEP_US) - 1, FLASH_SAFETY_TIMER_MASK);
++}
++
++static int pmi8950_flash_write(struct pmi8950_flash *f, u16 off, u8 val)
++{
++	return regmap_write(f->regmap, f->base + off, val);
++}
++
++static int pmi8950_flash_update(struct pmi8950_flash *f, u16 off, u8 mask, u8 val)
++{
++	return regmap_update_bits(f->regmap, f->base + off, mask, val);
++}
++
++static int pmi8950_flash_set_chan(struct pmi8950_flash_led *led, u32 ua,
++				  bool flash_mode, bool on)
++{
++	struct pmi8950_flash *f = led->parent;
++	u8 curr_reg = led->chan ? FLASH_LED1_CURR : FLASH_LED0_CURR;
++	u8 en_bit = led->chan ? FLASH_LED1_ENABLE : FLASH_LED0_ENABLE;
++	u8 strobe_bit = led->chan ? FLASH_STROBE_LED1_SW : FLASH_STROBE_LED0_SW;
++	int ret;
++
++	if (!on || ua == 0) {
++		ret = pmi8950_flash_update(f, FLASH_STROBE_CTRL, strobe_bit, 0);
++		if (ret)
++			return ret;
++		ret = pmi8950_flash_write(f, curr_reg, 0);
++		if (ret)
++			return ret;
++		return pmi8950_flash_update(f, FLASH_ENABLE_CONTROL,
++					    FLASH_MODULE_ENABLE, 0);
++	}
++
++	ret = pmi8950_flash_update(f, FLASH_TMR_CTRL, FLASH_TMR_EN,
++				   flash_mode ? FLASH_TMR_EN : 0);
++	if (ret)
++		return ret;
++
++	if (flash_mode) {
++		ret = pmi8950_flash_write(f, FLASH_SAFETY_TIMER,
++					  us_to_timer_reg(led->timeout_us));
++		if (ret)
++			return ret;
++	}
++
++	ret = pmi8950_flash_write(f, curr_reg, ua_to_reg(ua));
++	if (ret)
++		return ret;
++
++	ret = pmi8950_flash_update(f, FLASH_ENABLE_CONTROL,
++				   FLASH_MODULE_ENABLE | en_bit,
++				   FLASH_MODULE_ENABLE | en_bit);
++	if (ret)
++		return ret;
++
++	return pmi8950_flash_update(f, FLASH_STROBE_CTRL, strobe_bit, strobe_bit);
++}
++
++static int pmi8950_torch_brightness_set(struct led_classdev *cdev,
++					enum led_brightness brightness)
++{
++	struct led_classdev_flash *fled_cdev = lcdev_to_flcdev(cdev);
++	struct pmi8950_flash_led *led = container_of(fled_cdev,
++						     struct pmi8950_flash_led,
++						     fled_cdev);
++	u32 ua;
++	int ret;
++
++	mutex_lock(&led->parent->lock);
++	if (brightness == LED_OFF) {
++		led->strobing = false;
++		ret = pmi8950_flash_set_chan(led, 0, false, false);
++	} else {
++		ua = min_t(u32, (u32)brightness * FLASH_CURR_STEP_UA,
++			   led->torch_max_ua);
++		led->strobing = false;
++		ret = pmi8950_flash_set_chan(led, ua, false, true);
++	}
++	mutex_unlock(&led->parent->lock);
++	return ret;
++}
++
++static int pmi8950_flash_brightness_set(struct led_classdev_flash *fled_cdev,
++					u32 brightness)
++{
++	struct pmi8950_flash_led *led = container_of(fled_cdev,
++						     struct pmi8950_flash_led,
++						     fled_cdev);
++
++	mutex_lock(&led->parent->lock);
++	led->flash_curr_ua = min_t(u32, brightness, led->flash_max_ua);
++	mutex_unlock(&led->parent->lock);
++	return 0;
++}
++
++static int pmi8950_flash_strobe_set(struct led_classdev_flash *fled_cdev,
++				    bool state)
++{
++	struct pmi8950_flash_led *led = container_of(fled_cdev,
++						     struct pmi8950_flash_led,
++						     fled_cdev);
++	int ret;
++
++	mutex_lock(&led->parent->lock);
++	led->strobing = state;
++	ret = pmi8950_flash_set_chan(led, led->flash_curr_ua, true, state);
++	mutex_unlock(&led->parent->lock);
++	return ret;
++}
++
++static int pmi8950_flash_strobe_get(struct led_classdev_flash *fled_cdev,
++				    bool *state)
++{
++	struct pmi8950_flash_led *led = container_of(fled_cdev,
++						     struct pmi8950_flash_led,
++						     fled_cdev);
++	unsigned int val = 0;
++	u8 strobe_bit = led->chan ? FLASH_STROBE_LED1_SW : FLASH_STROBE_LED0_SW;
++	int ret;
++
++	mutex_lock(&led->parent->lock);
++	ret = regmap_read(led->parent->regmap,
++			  led->parent->base + FLASH_STROBE_CTRL, &val);
++	if (!ret)
++		*state = led->strobing && !!(val & strobe_bit);
++	mutex_unlock(&led->parent->lock);
++	return ret;
++}
++
++static int pmi8950_flash_timeout_set(struct led_classdev_flash *fled_cdev,
++				     u32 timeout)
++{
++	struct pmi8950_flash_led *led = container_of(fled_cdev,
++						     struct pmi8950_flash_led,
++						     fled_cdev);
++
++	mutex_lock(&led->parent->lock);
++	led->timeout_us = clamp_t(u32, timeout, FLASH_TIMER_STEP_US,
++				  led->flash_max_timeout_us);
++	mutex_unlock(&led->parent->lock);
++	return 0;
++}
++
++static const struct led_flash_ops pmi8950_flash_ops = {
++	.flash_brightness_set = pmi8950_flash_brightness_set,
++	.strobe_set = pmi8950_flash_strobe_set,
++	.strobe_get = pmi8950_flash_strobe_get,
++	.timeout_set = pmi8950_flash_timeout_set,
++};
++
++static int pmi8950_flash_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct pmi8950_flash *f;
++	struct fwnode_handle *child;
++	unsigned int type = 0, subtype = 0;
++	int ret;
++
++	f = devm_kzalloc(dev, sizeof(*f), GFP_KERNEL);
++	if (!f)
++		return -ENOMEM;
++
++	f->dev = dev;
++	f->regmap = dev_get_regmap(dev->parent, NULL);
++	if (!f->regmap)
++		return -ENODEV;
++
++	ret = fwnode_property_read_u32(dev->fwnode, "reg", &f->base);
++	if (ret)
++		return ret;
++
++	ret = regmap_read(f->regmap, f->base + FLASH_TYPE_REG, &type);
++	if (ret)
++		return ret;
++	ret = regmap_read(f->regmap, f->base + FLASH_SUBTYPE_REG, &subtype);
++	if (ret)
++		return ret;
++
++	if (type != FLASH_TYPE_VAL || subtype != FLASH_SUBTYPE_PMI8950_VAL) {
++		dev_err(dev, "unsupported flash type=%#x subtype=%#x\n",
++			type, subtype);
++		return -ENODEV;
++	}
++
++	mutex_init(&f->lock);
++	platform_set_drvdata(pdev, f);
++
++	/* Ensure outputs are off at probe */
++	pmi8950_flash_write(f, FLASH_STROBE_CTRL, 0);
++	pmi8950_flash_write(f, FLASH_LED0_CURR, 0);
++	pmi8950_flash_write(f, FLASH_LED1_CURR, 0);
++	pmi8950_flash_update(f, FLASH_ENABLE_CONTROL, FLASH_MODULE_ENABLE, 0);
++
++	device_for_each_child_node(dev, child) {
++		struct pmi8950_flash_led *led;
++		struct led_init_data init_data = { .fwnode = child };
++		struct led_classdev *cdev;
++		u32 chan = 0;
++
++		if (fwnode_property_read_u32(child, "reg", &chan) || chan > 1)
++			continue;
++
++		led = devm_kzalloc(dev, sizeof(*led), GFP_KERNEL);
++		if (!led) {
++			fwnode_handle_put(child);
++			return -ENOMEM;
++		}
++
++		led->parent = f;
++		led->chan = chan;
++		led->torch_max_ua = TORCH_CURR_MAX_UA;
++		led->flash_max_ua = FLASH_CURR_MAX_UA;
++		led->flash_max_timeout_us = FLASH_TIMER_MAX_US;
++
++		fwnode_property_read_u32(child, "led-max-microamp",
++					 &led->torch_max_ua);
++		fwnode_property_read_u32(child, "flash-max-microamp",
++					 &led->flash_max_ua);
++		fwnode_property_read_u32(child, "flash-max-timeout-us",
++					 &led->flash_max_timeout_us);
++
++		led->torch_max_ua = min_t(u32, led->torch_max_ua,
++					  TORCH_CURR_MAX_UA);
++		led->flash_max_ua = min_t(u32, led->flash_max_ua,
++					  FLASH_CURR_MAX_UA);
++		led->flash_max_timeout_us = min_t(u32, led->flash_max_timeout_us,
++						  FLASH_TIMER_MAX_US);
++		led->flash_curr_ua = led->flash_max_ua;
++		led->timeout_us = led->flash_max_timeout_us;
++
++		pmi8950_flash_write(f, FLASH_MAX_CURR,
++				    ua_to_reg(led->flash_max_ua));
++		pmi8950_flash_write(f, FLASH_CLAMP_CURR,
++				    ua_to_reg(led->torch_max_ua));
++
++		cdev = &led->fled_cdev.led_cdev;
++		cdev->brightness_set_blocking = pmi8950_torch_brightness_set;
++		cdev->max_brightness = led->torch_max_ua / FLASH_CURR_STEP_UA;
++		cdev->flags = LED_DEV_CAP_FLASH;
++
++		led->fled_cdev.ops = &pmi8950_flash_ops;
++		led->fled_cdev.brightness.min = FLASH_CURR_STEP_UA;
++		led->fled_cdev.brightness.max = led->flash_max_ua;
++		led->fled_cdev.brightness.step = FLASH_CURR_STEP_UA;
++		led->fled_cdev.brightness.val = led->flash_curr_ua;
++		led->fled_cdev.timeout.min = FLASH_TIMER_STEP_US;
++		led->fled_cdev.timeout.max = led->flash_max_timeout_us;
++		led->fled_cdev.timeout.step = FLASH_TIMER_STEP_US;
++		led->fled_cdev.timeout.val = led->timeout_us;
++
++		ret = devm_led_classdev_flash_register_ext(dev, &led->fled_cdev,
++							   &init_data);
++		if (ret) {
++			fwnode_handle_put(child);
++			return dev_err_probe(dev, ret,
++					     "failed to register flash LED %u\n",
++					     chan);
++		}
++	}
++
++	return 0;
++}
++
++static const struct of_device_id pmi8950_flash_of_match[] = {
++	{ .compatible = "qcom,pmi8950-flash-led" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, pmi8950_flash_of_match);
++
++static struct platform_driver pmi8950_flash_driver = {
++	.probe = pmi8950_flash_probe,
++	.driver = {
++		.name = "leds-qcom-pmi8950-flash",
++		.of_match_table = pmi8950_flash_of_match,
++	},
++};
++module_platform_driver(pmi8950_flash_driver);
++
++MODULE_DESCRIPTION("Qualcomm PMI8950 SPMI flash/torch LED driver");
++MODULE_LICENSE("GPL");
