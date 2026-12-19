@@ -1,0 +1,35 @@
+diff --git a/drivers/clk/mediatek/clk-mt6739.c b/drivers/clk/mediatek/clk-mt6739.c
+--- a/drivers/clk/mediatek/clk-mt6739.c
++++ b/drivers/clk/mediatek/clk-mt6739.c
+@@ -327,6 +327,13 @@ static const struct mtk_pll_data mt6739_plls[] = {
+ 		   0, 0x244, 0x244),
+ 	MT6739_PLL(CLK_APMIXED_MSDCPLL, "msdcpll", 0x250, 0x25c,
+ 		   PLL_AO, 0x254, 0x254),
++	/*
++	 * Live dump of 0x1000c200..0x1000c2a0 on K-Touch i9 shows 0x270 is an
++	 * always-on 600 MHz PLL (0x40000181, PCW 0x031713b1, pwr 0x80000001),
++	 * likely MMPLL/disp PLL rather than APLL1 (0x2a0: 0x00000187,
++	 * 0x3c7ea932). Unpreparing 0x270 hangs SETCRTC and panel_reinit, so
++	 * keep PLL_AO until the exact APMIXEDSYS PLL map is confirmed.
++	 */
+ 	MT6739_PLL(CLK_APMIXED_APLL1, "apll1", 0x270, 0x27c,
+ 		   PLL_AO, 0x274, 0x274),
+ };
+diff --git a/drivers/soc/mediatek/mtk-mmsys.c b/drivers/soc/mediatek/mtk-mmsys.c
+--- a/drivers/soc/mediatek/mtk-mmsys.c
++++ b/drivers/soc/mediatek/mtk-mmsys.c
+@@ -429,9 +429,11 @@ static int mtk_mmsys_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	/* CMDQ is optional */
+-	ret = cmdq_dev_get_client_reg(dev, &mmsys->cmdq_base, 0);
+-	if (ret)
+-		dev_dbg(dev, "No mediatek,gce-client-reg!\n");
++	if (of_property_present(dev->of_node, "mediatek,gce-client-reg")) {
++		ret = cmdq_dev_get_client_reg(dev, &mmsys->cmdq_base, 0);
++		if (ret)
++			dev_dbg(dev, "Failed to parse mediatek,gce-client-reg!\n");
++	}
+ 
+ 	platform_set_drvdata(pdev, mmsys);
+ 
