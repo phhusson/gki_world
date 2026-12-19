@@ -1,0 +1,34 @@
+# Fetch-only blobs for Samsung Galaxy S10e (beyond0lte / SM-G970F).
+# Firmware is never committed to git.
+#
+# TEEgris startup.tzar is embedded uncompressed inside the stock kernel image
+# (recovery partition /dev/sda15, offset 0x1b659d8 on this unit) rather than
+# stored as a standalone file on /vendor.  Use linux/extract-tzar.c to extract
+# it:
+#
+#   gcc -O2 -o extract-tzar device/samsung/beyond0lte/linux/extract-tzar.c
+#   ./extract-tzar /dev/sda15 /lib/firmware/teegris
+#
+# Container header: magic 7f a5 54 41 00 00 00 01, little-endian uint32 size
+# at offset +8, entry count at +12, first entry name "bin/libtzld.so" at +24.
+
+firmware:
+  - purpose: TEEgris secure world startup container (loaded via request_firmware)
+    device_path: /lib/firmware/teegris/startup.tzar
+    extract_partition: recovery
+    extract_tool: linux/extract-tzar.c
+    extract_cmd: extract-tzar /dev/sda15 /lib/firmware/teegris
+    size: 5048986
+    sha256: ccda9140d20fcd08e8b43f0d3873849b28dfb8b52dae32eb028eac95035ec496
+
+  - purpose: Widevine DRM trusted application (loaded via /dev/tee0 request_firmware)
+    device_path: /lib/firmware/teegris/00000000-0000-0000-0000-00575644524d.ta
+    extract_partition: vendor
+    extract_path: tee/00000000-0000-0000-0000-00575644524d
+    size: 85305
+
+  - purpose: Exynos9820 MFC video codec firmware
+    device_path: /lib/firmware/mfc_fw.bin
+    extract_partition: vendor
+    extract_path: firmware/mfc_fw.bin
+    size: 685288
