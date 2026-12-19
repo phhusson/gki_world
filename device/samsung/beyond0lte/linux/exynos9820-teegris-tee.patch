@@ -1,0 +1,876 @@
+From 75e8483b714dfebbf5c7c3ba7efb88b881812a54 Mon Sep 17 00:00:00 2001
+From: dev <dev@example.com>
+Date: Sat, 19 Dec 2026 22:44:57 +0100
+Subject: [PATCH] tee: teegris: add drivers/tee frontend for Samsung TEEgris
+
+---
+ drivers/misc/tzdev/tz_iwsock.c |   3 +-
+ drivers/misc/tzdev/tz_mem.c    |   2 +
+ drivers/tee/Kconfig            |   1 +
+ drivers/tee/Makefile           |   1 +
+ drivers/tee/teegris/Kconfig    |   8 +
+ drivers/tee/teegris/Makefile   |   6 +
+ drivers/tee/teegris/core.c     | 762 +++++++++++++++++++++++++++++++++
+ include/uapi/linux/tee.h       |   1 +
+ 8 files changed, 783 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/tee/teegris/Kconfig
+ create mode 100644 drivers/tee/teegris/Makefile
+ create mode 100644 drivers/tee/teegris/core.c
+
+diff --git a/drivers/misc/tzdev/tz_iwsock.c b/drivers/misc/tzdev/tz_iwsock.c
+index a8694027e..7f0cc9463 100644
+--- a/drivers/misc/tzdev/tz_iwsock.c
++++ b/drivers/misc/tzdev/tz_iwsock.c
+@@ -1358,8 +1358,9 @@ void tz_iwsock_fini(void)
+ 	}
+ }
+ 
+-/* Exported for in-kernel socket users (scsi_srpmb-teegris). */
++/* Exported for in-kernel socket users (scsi_srpmb-teegris, drivers/tee/teegris). */
+ EXPORT_SYMBOL_GPL(tz_iwsock_socket);
++EXPORT_SYMBOL_GPL(tz_iwsock_connect);
+ EXPORT_SYMBOL_GPL(tz_iwsock_listen);
+ EXPORT_SYMBOL_GPL(tz_iwsock_accept);
+ EXPORT_SYMBOL_GPL(tz_iwsock_release);
+diff --git a/drivers/misc/tzdev/tz_mem.c b/drivers/misc/tzdev/tz_mem.c
+index 0756822c4..b10a53777 100644
+--- a/drivers/misc/tzdev/tz_mem.c
++++ b/drivers/misc/tzdev/tz_mem.c
+@@ -462,6 +462,8 @@ int tzdev_mem_release(unsigned int id)
+ {
+ 	return _tzdev_mem_release(id, 0);
+ }
++EXPORT_SYMBOL_GPL(tzdev_mem_register);
++EXPORT_SYMBOL_GPL(tzdev_mem_release);
+ 
+ void tzdev_mem_release_panic_handler(void)
+ {
+diff --git a/drivers/tee/Kconfig b/drivers/tee/Kconfig
+index 98c3ad083..1e15ff784 100644
+--- a/drivers/tee/Kconfig
++++ b/drivers/tee/Kconfig
+@@ -21,5 +21,6 @@ source "drivers/tee/optee/Kconfig"
+ source "drivers/tee/amdtee/Kconfig"
+ source "drivers/tee/tstee/Kconfig"
+ source "drivers/tee/qcomtee/Kconfig"
++source "drivers/tee/teegris/Kconfig"
+ 
+ endif
+diff --git a/drivers/tee/Makefile b/drivers/tee/Makefile
+index 3239b91de..b080fe09e 100644
+--- a/drivers/tee/Makefile
++++ b/drivers/tee/Makefile
+@@ -8,3 +8,4 @@ obj-$(CONFIG_OPTEE) += optee/
+ obj-$(CONFIG_AMDTEE) += amdtee/
+ obj-$(CONFIG_ARM_TSTEE) += tstee/
+ obj-$(CONFIG_QCOMTEE) += qcomtee/
++obj-$(CONFIG_TEEGRIS) += teegris/
+diff --git a/drivers/tee/teegris/Kconfig b/drivers/tee/teegris/Kconfig
+new file mode 100644
+index 000000000..38a3033ca
+--- /dev/null
++++ b/drivers/tee/teegris/Kconfig
+@@ -0,0 +1,8 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config TEEGRIS
++	tristate "Samsung TEEgris Trusted Execution Environment"
++	depends on TZDEV
++	help
++	  This implements a generic Linux TEE subsystem driver
++	  (/dev/tee*) for Samsung TEEgris using the tzdev inter-world
++	  socket and shared memory transport.
+diff --git a/drivers/tee/teegris/Makefile b/drivers/tee/teegris/Makefile
+new file mode 100644
+index 000000000..d5a0cb728
+--- /dev/null
++++ b/drivers/tee/teegris/Makefile
+@@ -0,0 +1,6 @@
++# SPDX-License-Identifier: GPL-2.0
++ccflags-y += -I$(srctree)/drivers/misc/tzdev
++ccflags-y += -I$(srctree)/drivers/misc/tzdev/include
++
++obj-$(CONFIG_TEEGRIS) += teegris.o
++teegris-objs := core.o
+diff --git a/drivers/tee/teegris/core.c b/drivers/tee/teegris/core.c
+new file mode 100644
+index 000000000..944e847f4
+--- /dev/null
++++ b/drivers/tee/teegris/core.c
+@@ -0,0 +1,762 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Linux TEE subsystem driver for Samsung TEEgris.
++ *
++ * Exposes standard /dev/tee* (TEE_IOC_VERSION, TEE_IOC_SHM_ALLOC,
++ * TEE_IOC_OPEN_SESSION, TEE_IOC_INVOKE, TEE_IOC_CLOSE_SESSION) on top
++ * of the tzdev inter-world socket (tz_iwsock) and shared memory
++ * (tzdev_mem_register) transport.
++ */
++
++#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++
++#include <linux/completion.h>
++#include <linux/err.h>
++#include <linux/firmware.h>
++#include <linux/kernel.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/tee_core.h>
++#include <linux/tee_drv.h>
++#include <linux/types.h>
++#include <linux/vmalloc.h>
++#include <linux/xarray.h>
++
++#include "teec/iw_messages.h"
++#include "tz_iwsock.h"
++#include "tz_mem.h"
++
++#define TEEGRIS_NUM_PARAMS	4
++#define TEEGRIS_SHM_RLS_TIMEOUT	msecs_to_jiffies(5000)
++
++/* GlobalPlatform param types encoded in struct tee_operation.tee_param_types */
++#define TEEGRIS_PARAM_NONE		0x0
++#define TEEGRIS_PARAM_VALUE_INPUT	0x1
++#define TEEGRIS_PARAM_VALUE_OUTPUT	0x2
++#define TEEGRIS_PARAM_VALUE_INOUT	0x3
++#define TEEGRIS_PARAM_MEMREF_INPUT	0x5
++#define TEEGRIS_PARAM_MEMREF_OUTPUT	0x6
++#define TEEGRIS_PARAM_MEMREF_INOUT	0x7
++#define TEEGRIS_PARAM_TYPES(t0, t1, t2, t3) \
++	((t0) | ((t1) << 4) | ((t2) << 8) | ((t3) << 12))
++
++struct teegris_shm_wait {
++	struct completion released;
++	struct xarray *xa;
++	u32 id;
++};
++
++struct teegris_session {
++	struct sock_desc *sock;
++	struct mutex lock;
++	u32 serial;
++	void *ta_buf;
++	u32 ta_shm_id;
++	struct teegris_shm_wait ta_wait;
++};
++
++struct teegris_ctx {
++	struct sock_desc *ctx_sock;
++	struct mutex lock;
++	u32 serial;
++	u32 ctx_id;
++	u32 group_id;
++	struct xarray sessions;
++};
++
++static struct tee_device *teegris_teedev;
++static DEFINE_XARRAY(teegris_shm_waits);
++
++static void teegris_shm_release_cb(void *data)
++{
++	struct teegris_shm_wait *wait = data;
++
++	if (wait)
++		complete(&wait->released);
++}
++
++static int teegris_release_mem(u32 id, struct teegris_shm_wait *wait)
++{
++	int ret;
++
++	if (!id)
++		return 0;
++
++	ret = tzdev_mem_release(id);
++	if (!ret && wait) {
++		if (!wait_for_completion_timeout(&wait->released,
++						 TEEGRIS_SHM_RLS_TIMEOUT))
++			pr_warn("timeout waiting for shm id %u release\n", id);
++	}
++
++	return ret;
++}
++
++static int teegris_transact(struct sock_desc *sd,
++			    const void *req, size_t req_len,
++			    void *rep, size_t rep_len)
++{
++	ssize_t n;
++
++	if (!sd)
++		return -ENOTCONN;
++
++	n = tz_iwsock_write(sd, (void *)req, req_len, 0);
++	if (n < 0)
++		return (int)n;
++	if ((size_t)n != req_len)
++		return -EIO;
++
++	memset(rep, 0, rep_len);
++	n = tz_iwsock_read(sd, rep, rep_len, 0);
++	if (n < 0)
++		return (int)n;
++	if ((size_t)n < sizeof(struct cmd_reply))
++		return -EPROTO;
++
++	return 0;
++}
++
++static struct sock_desc *teegris_connect_root(void)
++{
++	struct sock_desc *sd;
++	int ret;
++
++	sd = tz_iwsock_socket(1);
++	if (IS_ERR(sd))
++		return sd;
++
++	ret = tz_iwsock_connect(sd, ROOT_TASK_SOCK, 0);
++	if (ret) {
++		tz_iwsock_release(sd);
++		return ERR_PTR(ret);
++	}
++
++	return sd;
++}
++
++static int teegris_grant_shm_rights(struct teegris_ctx *tctx, u32 id, u32 size)
++{
++	struct cmd_set_shared_memory_rights req = {
++		.buf_desc = {
++			.offset = 0,
++			.size = size,
++			.id = id,
++		},
++	};
++	struct cmd_reply_set_shared_memory_rights rep;
++	int ret;
++
++	mutex_lock(&tctx->lock);
++	req.base.cmd = CMD_SET_SHMEM_RIGHTS;
++	req.base.serial = tctx->serial++;
++	ret = teegris_transact(tctx->ctx_sock, &req, sizeof(req),
++			       &rep, sizeof(rep));
++	mutex_unlock(&tctx->lock);
++
++	if (ret)
++		return ret;
++	if (rep.base.base.cmd != CMD_REPLY_SET_SHMEM_RIGHTS)
++		return -EPROTO;
++	if (rep.base.result) {
++		pr_err("SET_SHMEM_RIGHTS failed: id=%u res=0x%x origin=0x%x\n",
++		       id, rep.base.result, rep.base.origin);
++		return -EACCES;
++	}
++
++	return 0;
++}
++
++static void teegris_uuid_to_tz(tz_uuid_t *dst, const u8 src[TEE_IOCTL_UUID_LEN])
++{
++	dst->time_low = be32_to_cpup((__be32 *)&src[0]);
++	dst->time_mid = be16_to_cpup((__be16 *)&src[4]);
++	dst->time_hi_and_version = be16_to_cpup((__be16 *)&src[6]);
++	memcpy(dst->clock_seq_and_node, &src[8], 8);
++}
++
++static int teegris_encode_params(const struct tee_param *params, u32 num_params,
++				 struct tee_operation *op)
++{
++	u32 types[TEEGRIS_NUM_PARAMS] = {};
++	u32 i;
++
++	memset(op, 0, sizeof(*op));
++	if (num_params > TEEGRIS_NUM_PARAMS)
++		return -EINVAL;
++
++	for (i = 0; i < num_params; i++) {
++		const struct tee_param *p = &params[i];
++
++		switch (p->attr & TEE_IOCTL_PARAM_ATTR_TYPE_MASK) {
++		case TEE_IOCTL_PARAM_ATTR_TYPE_NONE:
++			types[i] = TEEGRIS_PARAM_NONE;
++			break;
++		case TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INPUT:
++			types[i] = TEEGRIS_PARAM_VALUE_INPUT;
++			op->tee_params[i].val.a = lower_32_bits(p->u.value.a);
++			op->tee_params[i].val.b = lower_32_bits(p->u.value.b);
++			break;
++		case TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_OUTPUT:
++			types[i] = TEEGRIS_PARAM_VALUE_OUTPUT;
++			break;
++		case TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INOUT:
++			types[i] = TEEGRIS_PARAM_VALUE_INOUT;
++			op->tee_params[i].val.a = lower_32_bits(p->u.value.a);
++			op->tee_params[i].val.b = lower_32_bits(p->u.value.b);
++			break;
++		case TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT:
++		case TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_OUTPUT:
++		case TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT:
++			if (!p->u.memref.shm) {
++				types[i] = TEEGRIS_PARAM_NONE;
++				break;
++			}
++			if (!p->u.memref.shm->sec_world_id)
++				return -EINVAL;
++			if ((p->attr & TEE_IOCTL_PARAM_ATTR_TYPE_MASK) ==
++			    TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT)
++				types[i] = TEEGRIS_PARAM_MEMREF_INPUT;
++			else if ((p->attr & TEE_IOCTL_PARAM_ATTR_TYPE_MASK) ==
++				 TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_OUTPUT)
++				types[i] = TEEGRIS_PARAM_MEMREF_OUTPUT;
++			else
++				types[i] = TEEGRIS_PARAM_MEMREF_INOUT;
++
++			op->tee_params[i].shared_buffer_description.offset =
++				lower_32_bits(p->u.memref.shm_offs);
++			op->tee_params[i].shared_buffer_description.size =
++				lower_32_bits(p->u.memref.size);
++			op->tee_params[i].shared_buffer_description.id =
++				lower_32_bits(p->u.memref.shm->sec_world_id);
++			break;
++		default:
++			return -EINVAL;
++		}
++	}
++
++	op->tee_param_types = TEEGRIS_PARAM_TYPES(types[0], types[1],
++						  types[2], types[3]);
++	return 0;
++}
++
++static void teegris_decode_params(const struct tee_operation *op,
++				  struct tee_param *params, u32 num_params)
++{
++	u32 i;
++
++	for (i = 0; i < num_params && i < TEEGRIS_NUM_PARAMS; i++) {
++		struct tee_param *p = &params[i];
++
++		switch (p->attr & TEE_IOCTL_PARAM_ATTR_TYPE_MASK) {
++		case TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_OUTPUT:
++		case TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INOUT:
++			p->u.value.a = op->tee_params[i].val.a;
++			p->u.value.b = op->tee_params[i].val.b;
++			break;
++		case TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_OUTPUT:
++		case TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT:
++			if (p->u.memref.shm)
++				p->u.memref.size =
++					op->tee_params[i].shared_buffer_description.size;
++			break;
++		default:
++			break;
++		}
++	}
++}
++
++static void teegris_get_version(struct tee_device *teedev __always_unused,
++				struct tee_ioctl_version_data *vers)
++{
++	vers->impl_id = TEE_IMPL_ID_TEEGRIS;
++	vers->impl_caps = 0;
++	vers->gen_caps = TEE_GEN_CAP_GP | TEE_GEN_CAP_MEMREF_NULL;
++}
++
++static int teegris_open(struct tee_context *ctx)
++{
++	struct teegris_ctx *tctx;
++	struct cmd_initialize_context req = { .base = { CMD_INITIALIZE_CONTEXT, 0 } };
++	struct cmd_reply_initialize_context rep;
++	int ret;
++
++	tctx = kzalloc_obj(*tctx);
++	if (!tctx)
++		return -ENOMEM;
++
++	mutex_init(&tctx->lock);
++	xa_init_flags(&tctx->sessions, XA_FLAGS_ALLOC);
++
++	tctx->ctx_sock = teegris_connect_root();
++	if (IS_ERR(tctx->ctx_sock)) {
++		ret = PTR_ERR(tctx->ctx_sock);
++		goto err_free;
++	}
++
++	req.base.serial = tctx->serial++;
++	ret = teegris_transact(tctx->ctx_sock, &req, sizeof(req),
++			       &rep, sizeof(rep));
++	if (ret)
++		goto err_sock;
++
++	if (rep.base.base.cmd != CMD_REPLY_INITIALIZE_CONTEXT) {
++		ret = -EPROTO;
++		goto err_sock;
++	}
++	if (rep.base.result) {
++		pr_err("INITIALIZE_CONTEXT failed: res=0x%x origin=0x%x\n",
++		       rep.base.result, rep.base.origin);
++		ret = -EIO;
++		goto err_sock;
++	}
++
++	tctx->ctx_id = rep.ctx_id;
++	tctx->group_id = rep.group_id;
++	ctx->data = tctx;
++	return 0;
++
++err_sock:
++	tz_iwsock_release(tctx->ctx_sock);
++err_free:
++	xa_destroy(&tctx->sessions);
++	mutex_destroy(&tctx->lock);
++	kfree(tctx);
++	return ret;
++}
++
++static void teegris_destroy_session(struct teegris_session *sess)
++{
++	if (sess->sock) {
++		struct cmd_close_session req;
++		struct cmd_reply_close_session rep;
++
++		mutex_lock(&sess->lock);
++		req.base.cmd = CMD_CLOSE_SESSION;
++		req.base.serial = sess->serial++;
++		(void)teegris_transact(sess->sock, &req, sizeof(req),
++				       &rep, sizeof(rep));
++		mutex_unlock(&sess->lock);
++
++		tz_iwsock_release(sess->sock);
++		sess->sock = NULL;
++	}
++
++	if (sess->ta_shm_id) {
++		(void)teegris_release_mem(sess->ta_shm_id, &sess->ta_wait);
++		sess->ta_shm_id = 0;
++	}
++
++	vfree(sess->ta_buf);
++	sess->ta_buf = NULL;
++	mutex_destroy(&sess->lock);
++	kfree(sess);
++}
++
++static void teegris_cleanup_sessions(struct teegris_ctx *tctx)
++{
++	struct teegris_session *sess;
++	unsigned long idx;
++
++	xa_for_each(&tctx->sessions, idx, sess) {
++		xa_erase(&tctx->sessions, idx);
++		teegris_destroy_session(sess);
++	}
++}
++
++static void teegris_close_context(struct tee_context *ctx)
++{
++	struct teegris_ctx *tctx = ctx->data;
++
++	if (!tctx)
++		return;
++
++	/*
++	 * Close sessions and finalize the SWd context while still running
++	 * in the owning task's PID, since TEEgris validates client
++	 * credentials on CMD_CLOSE_SESSION and CMD_FINALIZE_CONTEXT.
++	 */
++	teegris_cleanup_sessions(tctx);
++
++	if (tctx->ctx_sock) {
++		struct cmd_finalize_context req;
++		struct cmd_reply_finalize_context rep;
++
++		mutex_lock(&tctx->lock);
++		req.base.cmd = CMD_FINALIZE_CONTEXT;
++		req.base.serial = tctx->serial++;
++		(void)teegris_transact(tctx->ctx_sock, &req, sizeof(req),
++				       &rep, sizeof(rep));
++		mutex_unlock(&tctx->lock);
++
++		tz_iwsock_release(tctx->ctx_sock);
++		tctx->ctx_sock = NULL;
++	}
++}
++
++static void teegris_release(struct tee_context *ctx)
++{
++	struct teegris_ctx *tctx = ctx->data;
++
++	if (!tctx)
++		return;
++
++	teegris_close_context(ctx);
++	xa_destroy(&tctx->sessions);
++	mutex_destroy(&tctx->lock);
++	kfree(tctx);
++	ctx->data = NULL;
++}
++
++static int teegris_load_ta(struct teegris_ctx *tctx,
++			   struct teegris_session *sess,
++			   const u8 uuid[TEE_IOCTL_UUID_LEN],
++			   u32 *out_size)
++{
++	const struct firmware *fw = NULL;
++	char path[64];
++	size_t aligned_size;
++	int ret, id;
++
++	snprintf(path, sizeof(path), "teegris/%pUb.ta", uuid);
++	ret = request_firmware(&fw, path, &teegris_teedev->dev);
++	if (ret) {
++		snprintf(path, sizeof(path), "teegris/%pUb", uuid);
++		ret = request_firmware(&fw, path, &teegris_teedev->dev);
++		if (ret) {
++			pr_err("failed to load TA firmware %pUb: %d\n", uuid, ret);
++			return ret;
++		}
++	}
++
++	aligned_size = PAGE_ALIGN(fw->size);
++	sess->ta_buf = vzalloc(aligned_size);
++	if (!sess->ta_buf) {
++		release_firmware(fw);
++		return -ENOMEM;
++	}
++
++	memcpy(sess->ta_buf, fw->data, fw->size);
++	*out_size = (u32)fw->size;
++	release_firmware(fw);
++
++	init_completion(&sess->ta_wait.released);
++	id = tzdev_mem_register(sess->ta_buf, aligned_size, 0,
++				teegris_shm_release_cb, &sess->ta_wait);
++	if (id < 0) {
++		vfree(sess->ta_buf);
++		sess->ta_buf = NULL;
++		return id;
++	}
++
++	sess->ta_shm_id = (u32)id;
++	ret = teegris_grant_shm_rights(tctx, sess->ta_shm_id, *out_size);
++	if (ret) {
++		(void)teegris_release_mem(sess->ta_shm_id, &sess->ta_wait);
++		sess->ta_shm_id = 0;
++		vfree(sess->ta_buf);
++		sess->ta_buf = NULL;
++		return ret;
++	}
++
++	return 0;
++}
++
++static int teegris_open_session(struct tee_context *ctx,
++				struct tee_ioctl_open_session_arg *arg,
++				struct tee_param *param)
++{
++	struct teegris_ctx *tctx = ctx->data;
++	struct teegris_session *sess;
++	struct cmd_prepare_session prep_req = {};
++	struct cmd_prepare_session_reply prep_rep;
++	struct cmd_open_session open_req = {};
++	struct cmd_reply_open_session open_rep;
++	u32 ta_size = 0;
++	u32 sess_id;
++	int ret;
++
++	sess = kzalloc_obj(*sess);
++	if (!sess)
++		return -ENOMEM;
++	mutex_init(&sess->lock);
++
++	ret = teegris_load_ta(tctx, sess, arg->uuid, &ta_size);
++	if (ret)
++		goto err_free;
++
++	sess->sock = teegris_connect_root();
++	if (IS_ERR(sess->sock)) {
++		ret = PTR_ERR(sess->sock);
++		sess->sock = NULL;
++		goto err_destroy;
++	}
++
++	prep_req.base.cmd = CMD_PREPARE_SESSION;
++	prep_req.base.serial = sess->serial++;
++	teegris_uuid_to_tz(&prep_req.ta_uuid, arg->uuid);
++	prep_req.ctx_id = tctx->ctx_id;
++	prep_req.buf_desc.offset = 0;
++	prep_req.buf_desc.size = ta_size;
++	prep_req.buf_desc.id = sess->ta_shm_id;
++
++	ret = teegris_transact(sess->sock, &prep_req, sizeof(prep_req),
++			       &prep_rep, sizeof(prep_rep));
++	if (ret)
++		goto err_destroy;
++	if (prep_rep.base.base.cmd != CMD_REPLY_PREPARE_SESSION) {
++		ret = -EPROTO;
++		goto err_destroy;
++	}
++	if (prep_rep.base.result) {
++		arg->ret = prep_rep.base.result;
++		arg->ret_origin = prep_rep.base.origin;
++		teegris_destroy_session(sess);
++		return 0;
++	}
++
++	open_req.base.cmd = CMD_OPEN_SESSION;
++	open_req.base.serial = sess->serial++;
++	open_req.conn_meth = arg->clnt_login;
++	open_req.cancel_time = IWD_TIMEOUT_INFINITY;
++	ret = teegris_encode_params(param, arg->num_params, &open_req.op);
++	if (ret)
++		goto err_destroy;
++
++	ret = teegris_transact(sess->sock, &open_req, sizeof(open_req),
++			       &open_rep, sizeof(open_rep));
++	if (ret)
++		goto err_destroy;
++	if (open_rep.base.base.cmd != CMD_REPLY_OPEN_SESSION) {
++		ret = -EPROTO;
++		goto err_destroy;
++	}
++
++	arg->ret = open_rep.base.result;
++	arg->ret_origin = open_rep.base.origin;
++	if (open_rep.base.result) {
++		teegris_destroy_session(sess);
++		return 0;
++	}
++
++	teegris_decode_params(&open_rep.op, param, arg->num_params);
++
++	ret = xa_alloc(&tctx->sessions, &sess_id, sess, xa_limit_32b, GFP_KERNEL);
++	if (ret)
++		goto err_destroy;
++
++	arg->session = sess_id;
++	return 0;
++
++err_destroy:
++	teegris_destroy_session(sess);
++	return ret;
++
++err_free:
++	mutex_destroy(&sess->lock);
++	kfree(sess);
++	return ret;
++}
++
++static int teegris_close_session(struct tee_context *ctx, u32 session)
++{
++	struct teegris_ctx *tctx = ctx->data;
++	struct teegris_session *sess;
++
++	sess = xa_erase(&tctx->sessions, session);
++	if (!sess)
++		return -EINVAL;
++
++	teegris_destroy_session(sess);
++	return 0;
++}
++
++static int teegris_invoke_func(struct tee_context *ctx,
++			       struct tee_ioctl_invoke_arg *arg,
++			       struct tee_param *param)
++{
++	struct teegris_ctx *tctx = ctx->data;
++	struct teegris_session *sess;
++	struct cmd_invoke_command req = {};
++	struct cmd_reply_invoke_command rep;
++	int ret;
++
++	sess = xa_load(&tctx->sessions, arg->session);
++	if (!sess)
++		return -EINVAL;
++
++	req.tee_cmd_id = arg->func;
++	req.cancel_time = IWD_TIMEOUT_INFINITY;
++	ret = teegris_encode_params(param, arg->num_params, &req.op);
++	if (ret)
++		return ret;
++
++	mutex_lock(&sess->lock);
++	req.base.cmd = CMD_INVOKE_COMMAND;
++	req.base.serial = sess->serial++;
++	ret = teegris_transact(sess->sock, &req, sizeof(req),
++			       &rep, sizeof(rep));
++	mutex_unlock(&sess->lock);
++
++	if (ret)
++		return ret;
++	if (rep.base.base.cmd != CMD_REPLY_INVOKE_COMMAND)
++		return -EPROTO;
++
++	arg->ret = rep.base.result;
++	arg->ret_origin = rep.base.origin;
++	teegris_decode_params(&rep.op, param, arg->num_params);
++	return 0;
++}
++
++static int teegris_shm_register_dyn(struct tee_context *ctx,
++				    struct tee_shm *shm,
++				    struct page **pages __always_unused,
++				    size_t num_pages __always_unused,
++				    unsigned long start __always_unused)
++{
++	struct teegris_ctx *tctx = ctx ? ctx->data : NULL;
++	struct teegris_shm_wait *wait;
++	int id, ret;
++
++	if (!tctx || !shm->kaddr || !shm->size)
++		return -EINVAL;
++
++	wait = kzalloc_obj(*wait);
++	if (!wait)
++		return -ENOMEM;
++
++	init_completion(&wait->released);
++
++	id = tzdev_mem_register(shm->kaddr, shm->size, 1,
++				teegris_shm_release_cb, wait);
++	if (id < 0) {
++		kfree(wait);
++		return id;
++	}
++
++	wait->id = (u32)id;
++	ret = xa_insert(&teegris_shm_waits, wait->id, wait, GFP_KERNEL);
++	if (ret) {
++		(void)teegris_release_mem(wait->id, wait);
++		kfree(wait);
++		return ret;
++	}
++
++	ret = teegris_grant_shm_rights(tctx, wait->id, (u32)shm->size);
++	if (ret) {
++		xa_erase(&teegris_shm_waits, wait->id);
++		(void)teegris_release_mem(wait->id, wait);
++		kfree(wait);
++		return ret;
++	}
++
++	shm->sec_world_id = wait->id;
++	return 0;
++}
++
++static int teegris_shm_unregister_dyn(struct tee_context *ctx __always_unused,
++				      struct tee_shm *shm)
++{
++	struct teegris_shm_wait *wait;
++	u32 id = lower_32_bits(shm->sec_world_id);
++	int ret;
++
++	if (!id)
++		return 0;
++
++	wait = xa_erase(&teegris_shm_waits, id);
++	ret = teegris_release_mem(id, wait);
++	kfree(wait);
++	shm->sec_world_id = 0;
++	return ret;
++}
++
++static int teegris_pool_alloc(struct tee_shm_pool *pool __always_unused,
++			      struct tee_shm *shm, size_t size, size_t align)
++{
++	return tee_dyn_shm_alloc_helper(shm, size, align,
++					teegris_shm_register_dyn);
++}
++
++static void teegris_pool_free(struct tee_shm_pool *pool __always_unused,
++			      struct tee_shm *shm)
++{
++	tee_dyn_shm_free_helper(shm, teegris_shm_unregister_dyn);
++}
++
++static void teegris_pool_destroy(struct tee_shm_pool *pool)
++{
++	kfree(pool);
++}
++
++static const struct tee_shm_pool_ops teegris_pool_ops = {
++	.alloc = teegris_pool_alloc,
++	.free = teegris_pool_free,
++	.destroy_pool = teegris_pool_destroy,
++};
++
++static const struct tee_driver_ops teegris_ops = {
++	.get_version = teegris_get_version,
++	.open = teegris_open,
++	.close_context = teegris_close_context,
++	.release = teegris_release,
++	.open_session = teegris_open_session,
++	.close_session = teegris_close_session,
++	.invoke_func = teegris_invoke_func,
++};
++
++static const struct tee_desc teegris_desc = {
++	.name = "teegris-clnt",
++	.ops = &teegris_ops,
++	.owner = THIS_MODULE,
++};
++
++static int __init teegris_init(void)
++{
++	struct tee_shm_pool *pool;
++	int ret;
++
++	pool = kzalloc_obj(*pool);
++	if (!pool)
++		return -ENOMEM;
++	pool->ops = &teegris_pool_ops;
++
++	teegris_teedev = tee_device_alloc(&teegris_desc, NULL, pool, NULL);
++	if (IS_ERR(teegris_teedev)) {
++		ret = PTR_ERR(teegris_teedev);
++		teegris_teedev = NULL;
++		kfree(pool);
++		return ret;
++	}
++
++	ret = tee_device_register(teegris_teedev);
++	if (ret) {
++		tee_device_unregister(teegris_teedev);
++		teegris_teedev = NULL;
++		return ret;
++	}
++
++	pr_info("registered TEEgris TEE device (%s)\n",
++		dev_name(&teegris_teedev->dev));
++	return 0;
++}
++
++static void __exit teegris_exit(void)
++{
++	if (teegris_teedev) {
++		tee_device_unregister(teegris_teedev);
++		teegris_teedev = NULL;
++	}
++	xa_destroy(&teegris_shm_waits);
++}
++
++module_init(teegris_init);
++module_exit(teegris_exit);
++
++MODULE_AUTHOR("phh");
++MODULE_DESCRIPTION("Samsung TEEgris TEE subsystem driver");
++MODULE_LICENSE("GPL");
+diff --git a/include/uapi/linux/tee.h b/include/uapi/linux/tee.h
+index 5203977ed..fdb03325a 100644
+--- a/include/uapi/linux/tee.h
++++ b/include/uapi/linux/tee.h
+@@ -60,6 +60,7 @@
+ #define TEE_IMPL_ID_AMDTEE	2
+ #define TEE_IMPL_ID_TSTEE	3
+ #define TEE_IMPL_ID_QTEE	4
++#define TEE_IMPL_ID_TEEGRIS	5
+ 
+ /*
+  * OP-TEE specific capabilities
+-- 
+2.53.0
+
