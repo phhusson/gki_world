@@ -205,10 +205,11 @@ if [ -n "$EARLY_SH" ] && [ -f "$EARLY_SH" ]; then
 fi
 
 # Symlink /bin/sh and common tools to busybox.
-for app in sh ash mount umount mkdir cp mv rm ls cat echo grep sed awk tar \
+for app in sh ash mount umount mkdir rmdir cp mv rm ls cat echo grep sed awk tar \
 	   gzip gunzip wget chmod chown ln find tr cut head tail df du dmesg \
 	   ps kill sleep sync touch uname ip ifconfig route udhcpc sha256sum \
-	   fdisk mkfs.vfat chroot depmod insmod rmmod lsmod; do
+	   fdisk mkfs.vfat chroot depmod insmod rmmod lsmod mktemp dirname \
+	   basename which; do
 	ln -sf /bin/busybox "$RD/bin/$app"
 done
 

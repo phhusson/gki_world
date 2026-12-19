@@ -257,10 +257,11 @@ cmd_firmware() {
 
 	while IFS= read -r line; do
 		case "$line" in
-		*"- "*device_path:*)
+		*"- "*)
 			flush_entry
-			cur_dev_path=$(echo "$line" | sed 's/.*device_path:[[:space:]]*//; s/["'\'']//g')
 			;;
+		esac
+		case "$line" in
 		*"device_path:"*)
 			cur_dev_path=$(echo "$line" | sed 's/.*device_path:[[:space:]]*//; s/["'\'']//g')
 			;;
