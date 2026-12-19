@@ -1,15 +1,5 @@
-From 2aa3a897c0781666710d6e97303955c9842a12e4 Mon Sep 17 00:00:00 2001
-From: dev <dev@example.com>
-Date: Sat, 19 Dec 2026 20:16:32 +0100
-Subject: [PATCH] exynos9820: svp: end-to-end secure H.264 decode +
- /dev/exynos_svp + DECON TZPC
-
----
- drivers/gpu/drm/exynos/exynos9820_drm_decon.c | 49 +++++++++++++++++++
- 1 file changed, 49 insertions(+)
-
 diff --git a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
-index 01f9a407a..4d8a3ecdd 100644
+index 01f9a407a..4741e27c8 100644
 --- a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
 +++ b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
 @@ -14,6 +14,7 @@
@@ -78,18 +68,86 @@ index 01f9a407a..4d8a3ecdd 100644
  static void decon_idma_write_mask(struct exynos9820_decon *decon,
  				  unsigned int win, u32 reg, u32 val, u32 mask)
  {
-@@ -619,7 +664,10 @@ static void decon_idma_setup(struct exynos9820_decon *decon, unsigned int ch_idx
+@@ -619,7 +664,11 @@ static void decon_idma_setup(struct exynos9820_decon *decon, unsigned int ch_idx
  	{
  		u32 addr0 = lower_32_bits(exynos_drm_fb_dma_addr(fb, 0));
  		u32 stride_px = fb->pitches[0] / fb->format->cpp[0];
 +		bool is_sec = (addr0 >= EXYNOS_SEC_IOVA_BASE &&
-+			       addr0 < EXYNOS_SEC_IOVA_END);
++			       addr0 < EXYNOS_SEC_IOVA_END &&
++			       !(addr0 >= 0xca000000U && addr0 < 0xcc000000U));
  
 +		decon_set_ch_prot(decon, ch_idx, is_sec);
  		writel(addr0, decon->idma_regs[ch_idx] + IDMA_IN_BASE_ADDR_Y);
  		if (is_afbc) {
  			writel(addr0, decon->idma_regs[ch_idx] + IDMA_IN_BASE_ADDR_C);
-@@ -1517,6 +1565,7 @@ static void decon_disable_plane(struct exynos_drm_crtc *crtc,
+@@ -779,9 +828,8 @@ static void decon_setup_window(struct exynos9820_decon *decon,
+ 		decon_write_mask(decon, DECON_DATA_PATH_CONTROL_1,
+ 				 DECON_WIN_CHMAP_F(i, decon->dpp_ch[i]),
+ 				 DECON_WIN_CHMAP_MASK(i));
+-	/* Clear any stale bootloader windows (e.g. S-Boot enables window 5 on ch 0) */
+-	writel(DECON_WIN_EN_F(DECON_WIN),
+-	       decon->regs + DECON_DATA_PATH_CONTROL_0);
++	/* Clear any stale bootloader windows; planes enable their own on flush */
++	writel(0, decon->regs + DECON_DATA_PATH_CONTROL_0);
+ }
+ 
+ /* ------------------------------------------------------------------ DSC */
+@@ -1093,14 +1141,9 @@ static void decon_setup_output(struct exynos9820_decon *decon,
+ 			 DECON_CLOCK_CONTROL_0_CG_MASK |
+ 			 DECON_CLOCK_CONTROL_0_QACTIVE_MASK);
+ 
+-	/*
+-	 * This board only uses DECON0, so let it use every SRAM block: a
+-	 * larger OUTFIFO pre-fills further ahead and is what keeps the DSIM
+-	 * command-mode transfer from underrunning on the first frame.
+-	 */
+-	decon_write_mask(decon, DECON_SRAM_SHARE_ENABLE,
+-			 DECON_ALL_SRAM_SHARE_ENABLE,
+-			 DECON_ALL_SRAM_SHARE_ENABLE);
++	/* Match vendor decon_reg_set_sram_share(0, DECON_FIFO_04K) / S-Boot 0x1000 */
++	writel(DECON_SRAM0_SHARE_ENABLE_F,
++	       decon->regs + DECON_SRAM_SHARE_ENABLE);
+ 
+ 	/* command mode, driven by the panel's TE */
+ 	decon_write_mask(decon, DECON_GLOBAL_CONTROL,
+@@ -1226,36 +1269,6 @@ static irqreturn_t decon_te_irq(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
+-static int decon_start(struct exynos9820_decon *decon)
+-{
+-	u32 val;
+-
+-	/*
+-	 * The vendor's decon_reg_direct_on_off(1) sets both enable bits; the
+-	 * run status only appears once DECON_EN is set too (decon_reg.c:68-75,
+-	 * :1835-1843).
+-	 */
+-	decon_write_mask(decon, DECON_GLOBAL_CONTROL,
+-			 DECON_GLOBAL_CONTROL_DECON_EN |
+-			 DECON_GLOBAL_CONTROL_DECON_EN_F,
+-			 DECON_GLOBAL_CONTROL_DECON_EN |
+-			 DECON_GLOBAL_CONTROL_DECON_EN_F);
+-	decon_shadow_update(decon);
+-
+-	/*
+-	 * In command mode the block stays idle between TE-triggered frames,
+-	 * so RUN_STATUS does not stay set and the video-mode poll below can
+-	 * only time out.  The enable is what matters; the TE drives the
+-	 * frames from here.
+-	 */
+-	if (readl_poll_timeout(decon->regs + DECON_GLOBAL_CONTROL, val,
+-			       val & DECON_GLOBAL_CONTROL_RUN_STATUS,
+-			       100, DECON_RUN_TIMEOUT_US))
+-		dev_dbg(decon->dev, "command-mode DECON did not report run\n");
+-
+-	return 0;
+-}
+-
+ static void decon_stop(struct exynos9820_decon *decon)
+ {
+ 	u32 val;
+@@ -1517,6 +1530,7 @@ static void decon_disable_plane(struct exynos_drm_crtc *crtc,
  					decon->plane_win[ch_idx]);
  		decon->plane_win[ch_idx] = -1;
  	}
@@ -97,6 +155,107 @@ index 01f9a407a..4d8a3ecdd 100644
  }
  
  static bool no_scanout;
--- 
-2.53.0
-
+@@ -1568,40 +1582,46 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
+ 	 * reset.  Starting the scanout or arming the trigger any earlier
+ 	 * points the block at a panel that cannot answer yet.
+ 	 */
++	/*
++	 * Program window enables and latch pending plane shadow updates
++	 * BEFORE arming the trigger or starting DECON on the first commit.
++	 * Otherwise the first TE / SW trigger fires with win0 enabled and
++	 * IDMA0 BASE_ADDR_Y still at 0x0, causing a SysMMU fault storm.
++	 */
+ 	if (!decon->started) {
+-		/*
+-		 * The shadow update requested by the start path is only
+-		 * consumed on a trigger, so the trigger has to be armed
+-		 * before the block is told to run; otherwise the request
+-		 * stays pending forever in command mode.
+-		 */
+-		decon_set_trigger(decon, true);
+-		if (decon_start(decon)) {
+-			;
+-			/*
+-			 * Nothing will scan out, so the event cannot wait for a
+-			 * vblank.  Hand it back at once and try again on the
+-			 * next commit rather than latching the failure in.
+-			 */
+-			spin_lock_irq(&crtc->base.dev->event_lock);
+-			if (crtc->base.state->event) {
+-				drm_crtc_send_vblank_event(&crtc->base,
+-							   crtc->base.state->event);
+-				crtc->base.state->event = NULL;
++		u32 new_en = 0;
++		u32 req = DECON_SHADOW_REG_UPDATE_REQ_GLOBAL | decon->win_dirty;
++		u32 i;
++
++		for (i = 0; i < DECON_WINDOWS_NR; i++) {
++			if (decon->plane_win[i] >= 0) {
++				new_en |= DECON_WIN_EN_F(decon->plane_win[i]);
++				req |= DECON_SHADOW_REG_UPDATE_REQ_WIN(
++						decon->plane_win[i]);
+ 			}
+-			spin_unlock_irq(&crtc->base.dev->event_lock);
+-			return;
+ 		}
++		writel(new_en, decon->regs + DECON_DATA_PATH_CONTROL_0);
++		decon->win_dirty = 0;
++
++		decon_write_mask(decon, DECON_GLOBAL_CONTROL,
++				 DECON_GLOBAL_CONTROL_DECON_EN |
++				 DECON_GLOBAL_CONTROL_DECON_EN_F,
++				 DECON_GLOBAL_CONTROL_DECON_EN |
++				 DECON_GLOBAL_CONTROL_DECON_EN_F);
++		writel(req, decon->regs + DECON_SHADOW_REG_UPDATE_REQ);
++		decon_set_trigger(decon, true);
++
++		if (readl_poll_timeout(decon->regs + DECON_GLOBAL_CONTROL, val,
++				       val & DECON_GLOBAL_CONTROL_RUN_STATUS,
++				       100, DECON_RUN_TIMEOUT_US))
++			dev_dbg(decon->dev, "command-mode DECON did not report run\n");
+ 
+-		/*
+-		 * Bring-up: the DSIM starts sending as soon as the trigger
+-		 * fires, so give the IDMA a moment to fill the DECON OUTFIFO
+-		 * first; without this the first command-mode frame underruns.
+-		 */
+ 		if (sw_trig)
+ 			msleep(30);
+ 		decon_set_trigger(decon, true);
+ 		decon->started = true;
++		exynos_crtc_handle_event(crtc);
++		return;
+ 	}
+ 
+ 	/*
+@@ -1918,6 +1938,30 @@ static int decon_regs_show(struct seq_file *s, void *unused)
+ 		   readl(decon->regs + DECON_OUTFIFO_TH_CONTROL_0),
+ 		   readl(decon->regs + DECON_OUTFIFO_DATA_ORDER_CONTROL),
+ 		   readl(decon->regs + DECON_CLOCK_CONTROL_0));
++	seq_printf(s,
++		   "sram=%#x extra_pend=%#x bg=%#x scaled=%#x qos=%#x/%#x\n",
++		   readl(decon->regs + DECON_SRAM_SHARE_ENABLE),
++		   readl(decon->regs + DECON_EXTRA_INTERRUPT_PENDING),
++		   readl(decon->regs + DECON_BLENDER_BG_IMAGE_SIZE),
++		   readl(decon->regs + DECON_SCALED_SIZE_CONTROL_0),
++		   readl(decon->dma_regs + DPU_DMA_QOS_LUT07_00),
++		   readl(decon->dma_regs + DPU_DMA_QOS_LUT15_08));
++	seq_printf(s,
++		   "w0: con=%#x start=%#x end=%#x | idma0: src=%#x img=%#x out=%#x | dpp0: in=%#x img=%#x lc=%#x\n",
++		   readl(decon->regs + DECON_WIN_CONTROL_0(0)),
++		   readl(decon->regs + DECON_WIN_START_POSITION(0)),
++		   readl(decon->regs + DECON_WIN_END_POSITION(0)),
++		   readl(decon->idma_regs[0] + IDMA_SRC_SIZE),
++		   readl(decon->idma_regs[0] + IDMA_IMG_SIZE),
++		   readl(decon->idma_regs[0] + IDMA_OUT_CON),
++		   readl(decon->dpp_regs[0] + DPP_IN_CON),
++		   readl(decon->dpp_regs[0] + DPP_IMG_SIZE),
++		   readl(decon->dpp_regs[0] + DPP_LINECNT_CON));
++	seq_printf(s,
++		   "w5: con=%#x start=%#x end=%#x\n",
++		   readl(decon->regs + DECON_WIN_CONTROL_0(5)),
++		   readl(decon->regs + DECON_WIN_START_POSITION(5)),
++		   readl(decon->regs + DECON_WIN_END_POSITION(5)));
+ 	seq_printf(s, "te_irq=%d te_count=%lu\n", decon->te_irq,
+ 		   decon->te_count);
+ 	if (decon->eint_base) {
