@@ -1,0 +1,84 @@
+# HTC Touch Pro2 (Rhodium / MSM7200A) — Qualcomm ADM / DMOV DMA Engine
+# Captured live on rhodium-4117b362 running mainline Linux 6.18.65 (armv6l)
+
+================================================================================
+1. HARDWARE DISCOVERY (Apps ADM Security Domain 3 @ 0xa9700c00)
+================================================================================
+- Live SD3 channel audit on 0xa9700c00..0xa9700fff:
+  - Channels 0..3, 11..15: RAZ in SD3 (Modem/other security domains, untouched).
+  - Channels 4, 5, 6, 7, 8, 9, 10: Apps SD3 (STATUS_SD BIT(0) CMD_PTR_RDY = 1).
+    - ch 7: reserved strictly for read-only EBI2 NAND (msm7k-nand-ro).
+    - ch 9: left untouched (WinCE left FLUSH0=0x8000c003).
+    - ch 4, 5, 6, 8, 10: exposed as mainline dmaengine channels dma0chan0..4.
+- Live VIC IRQ identification:
+  - VIC_RAW_STATUS0 (+0xa0) toggled 0x00000000 -> 0x00200000 -> 0x00000000
+    (BIT 21 = VIC hwirq 21, Level-High = INT_ADM_AARM) cleanly on ch 4
+    completion and ADM_CH_RSLT(4) pop.
+- Live ADM v1 BOX_MODE halfword order verification:
+  - row_len    = [31:16] src_row_len | [15:0] dst_row_len
+  - num_rows   = [31:16] src_rows    | [15:0] dst_rows
+  - row_offset = [31:16] src_stride  | [15:0] dst_stride
+  (Opposite halfword order from later ADM3 qcom_adm.c; verified bit-exact.)
+
+================================================================================
+2. PROBE, SYSFS, AND INTERRUPTS
+================================================================================
+[    1.180115] qcom-msm7k-adm a9700c00.dma-controller: MSM7200A ADM SD3 DMA engine ready (5 channels, mask=0x0570, irq=17)
+[    2.495386] Creating 2 MTD partitions on "msm7k-nand-ro":
+[    3.311241] msm7k-nand-ro a0a00000.nand: MSM7200A read-only EBI2 NAND: ID=0x5501bcec ...
+
+/sys/class/dma/:
+  dma0chan0 -> ../../devices/platform/soc/a9700c00.dma-controller/dma/dma0chan0
+  dma0chan1 -> ../../devices/platform/soc/a9700c00.dma-controller/dma/dma0chan1
+  dma0chan2 -> ../../devices/platform/soc/a9700c00.dma-controller/dma/dma0chan2
+  dma0chan3 -> ../../devices/platform/soc/a9700c00.dma-controller/dma/dma0chan3
+  dma0chan4 -> ../../devices/platform/soc/a9700c00.dma-controller/dma/dma0chan4
+
+/proc/interrupts (before -> after 2 benchmark runs):
+  17:       1670 msm7k-vic  21 Level     a9700c00.dma-controller
+  17:       3340 msm7k-vic  21 Level     a9700c00.dma-controller
+  (+1,670 hardware IRQs, zero timeouts, zero DMA errors)
+
+================================================================================
+3. LIVE FUNCTIONAL TESTS (mainline dmaengine API via adm_bench.ko)
+================================================================================
+1D DMA_MEMCPY (SINGLE_MODE, chained descriptors up to 17x64 KiB in 1 IRQ):
+  1D       1 B: ok=1
+  1D      13 B: ok=1
+  1D      64 B: ok=1
+  1D    4096 B: ok=1
+  1D   65536 B: ok=1
+  1D  262144 B: ok=1
+  1D 1048576 B: ok=1
+
+2D DMA_INTERLEAVE (hardware BOX_MODE rectangular stride copy):
+  2D BOX 240x400 RGB565 sub-rect (480B/row, stride 960->960):   ret=0 ok=1
+  2D BOX 320x240 XRGB8888 repack (1280B/row, stride 1920->1280): ret=0 ok=1
+
+Concurrent 4-channel parallel DMA (dma0chan0..3):
+  4x256KiB parallel (1 MiB total): ok=1 in 15,860 us (63 MiB/s)
+
+NAND Coexistence (ch 7 untouched, tested immediately after ADM DMA):
+  dd if=/dev/mtd1 bs=131072 count=32 of=/dev/null -> 32+0 records in/out
+  head matches WinCE "ECEC" ROMHDR; ecc_failures=0, bad_blocks=0
+
+================================================================================
+4. THROUGHPUT BENCHMARKS (ARM1136EJ-S @ 528 MHz, EBI1/AXI @ 160 MHz)
+================================================================================
+1D Memcpy (ADM DMA vs CPU):
+  Size     Iters | ADM coherent (DMA/FB)  | ADM cached (w/ sync)  | CPU cached            | CPU uncached (DMA/FB)
+  4 KiB     200x |  26.3 MiB/s (  148 us) |  44.3 MiB/s (   88 us)| 493.5 MiB/s (   7 us) |  54.9 MiB/s (   71 us)
+  64 KiB     64x |  78.0 MiB/s (  801 us) |  81.6 MiB/s (  765 us)| 142.4 MiB/s ( 438 us) |  54.9 MiB/s ( 1136 us)
+  256 KiB    32x |  90.2 MiB/s ( 2770 us) |  87.7 MiB/s ( 2850 us)| 121.7 MiB/s (2053 us) |  54.5 MiB/s ( 4584 us)
+  1 MiB      16x | 102.0 MiB/s ( 9799 us) |  75.1 MiB/s (13311 us)| 121.2 MiB/s (8247 us) |  54.5 MiB/s (18335 us)
+
+2D Hardware BOX_MODE UI Blit (ADM BOX_MODE vs CPU row-by-row memcpy):
+  Case                     | ADM BOX_MODE (DMA/FB)   | CPU uncached (DMA/FB)  | CPU cached
+  200x200 RGB565 subrect   | 45.5-83.1 MiB/s (0.92-1.68ms) | 43.1 MiB/s (1.77ms) | 108.0 MiB/s (0.71ms)
+  480x400 RGB565 half-FB   | 99.3 MiB/s      (3.69ms)      | 54.0 MiB/s (6.78ms) | 118.5 MiB/s (3.09ms)
+  240x800 RGB565 tall      | 63.6-98.2 MiB/s (3.73-5.75ms) | 52.8 MiB/s (6.92ms) | 115.3 MiB/s (3.17ms)
+
+Takeaway:
+- On coherent/uncached DMA & framebuffer memory (MDP/GPU/VDEC/camera buffers),
+  ADM reaches 102.0 MiB/s (1D) and 99.3 MiB/s (2D BOX_MODE) — ~1.85x faster
+  than ARM1136 CPU memcpy (~54 MiB/s) while freeing the CPU during transfers.

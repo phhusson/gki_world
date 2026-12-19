@@ -1,0 +1,768 @@
+diff --git a/drivers/dma/qcom/Kconfig b/drivers/dma/qcom/Kconfig
+index ace75d7b8..bc6a96e08 100644
+--- a/drivers/dma/qcom/Kconfig
++++ b/drivers/dma/qcom/Kconfig
+@@ -1,4 +1,15 @@
+ # SPDX-License-Identifier: GPL-2.0-only
++config QCOM_MSM7K_ADM
++	tristate "Qualcomm MSM7200A ADM / DMOV DMA support"
++	depends on ARCH_QCOM && !PHYS_ADDR_T_64BIT
++	select DMA_ENGINE
++	select DMA_VIRTUAL_CHANNELS
++	help
++	  Enable support for the Qualcomm MSM7200A Application Data Mover
++	  (ADM / DMOV) Apps Security Domain 3 DMA controller, supporting
++	  1D memcpy, 2D hardware BOX_MODE interleaved transfers, and
++	  CRCI-paced slave DMA.
++
+ config QCOM_ADM
+ 	tristate "Qualcomm ADM support"
+ 	depends on (ARCH_QCOM || COMPILE_TEST) && !PHYS_ADDR_T_64BIT
+diff --git a/drivers/dma/qcom/Makefile b/drivers/dma/qcom/Makefile
+index 50f1e7014..b3e9f58d5 100644
+--- a/drivers/dma/qcom/Makefile
++++ b/drivers/dma/qcom/Makefile
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: GPL-2.0
++obj-$(CONFIG_QCOM_MSM7K_ADM) += msm7k-adm.o
+ obj-$(CONFIG_QCOM_ADM) += qcom_adm.o
+ obj-$(CONFIG_QCOM_BAM_DMA) += bam_dma.o
+ obj-$(CONFIG_QCOM_GPI_DMA) += gpi.o
+diff --git a/drivers/dma/qcom/msm7k-adm.c b/drivers/dma/qcom/msm7k-adm.c
+new file mode 100644
+index 000000000..c1a7779af
+--- /dev/null
++++ b/drivers/dma/qcom/msm7k-adm.c
+@@ -0,0 +1,732 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM7200A Application Data Mover (ADM / DMOV) DMA engine driver.
++ *
++ * Register layout, Apps Security Domain 3 (0xa9700c00), channel ownership
++ * (ch 4, 5, 6, 8, 10; ch 7 reserved for read-only EBI2 NAND), VIC IRQ 21
++ * (INT_ADM_AARM), and 1D SINGLE_MODE / 2D BOX_MODE descriptor formats
++ * verified live on HTC Touch Pro2 (Rhodium / MSM7200A) and WinCE FLASHDRV.DLL.
++ *
++ * Supports:
++ *   - DMA_MEMCPY      (1D single/chained ADM_CMD_TYPE_SINGLE transfers)
++ *   - DMA_INTERLEAVE  (2D hardware ADM_CMD_TYPE_BOX rectangular stride copies)
++ *   - DMA_SLAVE       (CRCI-paced peripheral scatter-gather transfers)
++ */
++
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/dma-mapping.h>
++#include <linux/dmaengine.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_dma.h>
++#include <linux/platform_device.h>
++#include <linux/scatterlist.h>
++#include <linux/slab.h>
++
++#include "../dmaengine.h"
++#include "../virt-dma.h"
++
++/* Apps Security Domain 3 (0xa9700c00) register offsets */
++#define ADM_CH_CMD_PTR(ch)		(0x000 + 4 * (ch))
++#define ADM_CH_RSLT(ch)			(0x040 + 4 * (ch))
++#define ADM_CH_FLUSH_STATE0(ch)		(0x080 + 4 * (ch))
++#define ADM_CH_STATUS_SD(ch)		(0x200 + 4 * (ch))
++#define ADM_CH_RSLT_CONF(ch)		(0x300 + 4 * (ch))
++#define ADM_SD_IRQ_STATUS		0x380
++
++#define ADM_CH_STATUS_CMD_RDY		BIT(0)
++#define ADM_CH_STATUS_RSLT_VLD		BIT(1)
++
++#define ADM_CH_RSLT_VALID		BIT(31)
++#define ADM_CH_RSLT_ERR			BIT(3)
++#define ADM_CH_RSLT_FLUSH		BIT(2)
++#define ADM_CH_RSLT_TPD			BIT(1)
++
++#define ADM_RSLT_CONF_IRQ_EN		BIT(0)
++#define ADM_RSLT_CONF_FLUSH_EN		BIT(1)
++
++/* Command pointer list entry */
++#define ADM_CPLE_LP			BIT(31)
++
++/* Command descriptor flags */
++#define ADM_CMD_LC			BIT(31)
++#define ADM_CMD_DST_CRCI(n)		(((u32)(n) & 0xfU) << 7)
++#define ADM_CMD_SRC_CRCI(n)		(((u32)(n) & 0xfU) << 3)
++#define ADM_CMD_TYPE_SINGLE		0x0U
++#define ADM_CMD_TYPE_BOX		0x3U
++
++/* 8-byte aligned max chunk per SINGLE descriptor (hw max is 65535) */
++#define ADM_MAX_SINGLE_LEN		65528U
++#define ADM_MAX_BOX_DIM			65535U
++#define ADM_MAX_CHANNELS		16
++
++struct adm_desc_single {
++	__le32 cmd;
++	__le32 src;
++	__le32 dst;
++	__le32 len;
++} __packed;
++
++/*
++ * MSM7200A ADM v1 BOX_MODE descriptor (live-verified on silicon):
++ *   row_len:    [31:16] src_row_len | [15:0] dst_row_len
++ *   num_rows:   [31:16] src_rows    | [15:0] dst_rows
++ *   row_offset: [31:16] src_stride  | [15:0] dst_stride
++ */
++struct adm_desc_box {
++	__le32 cmd;
++	__le32 src;
++	__le32 dst;
++	__le32 row_len;
++	__le32 num_rows;
++	__le32 row_offset;
++} __packed;
++
++struct msm7k_adm_desc {
++	struct virt_dma_desc vd;
++	struct msm7k_adm *adev;
++	void *raw_buf;
++	void *cmd_cpu;
++	dma_addr_t cmd_dma;
++	size_t map_len;
++	size_t xfer_len;
++	int error;
++};
++
++struct msm7k_adm_chan {
++	struct virt_dma_chan vc;
++	struct msm7k_adm *adev;
++	u32 hw_ch;
++	u32 crci;
++	struct msm7k_adm_desc *curr;
++	struct dma_slave_config slave;
++};
++
++struct msm7k_adm {
++	struct dma_device ddev;
++	struct device *dev;
++	void __iomem *regs;
++	int irq;
++	u32 chan_mask;
++	unsigned int num_chans;
++	struct msm7k_adm_chan *chans;
++	struct msm7k_adm_chan *hw_map[ADM_MAX_CHANNELS];
++};
++
++static inline struct msm7k_adm_chan *to_adm_chan(struct dma_chan *c)
++{
++	return container_of(c, struct msm7k_adm_chan, vc.chan);
++}
++
++static inline struct msm7k_adm_desc *to_adm_desc(struct virt_dma_desc *vd)
++{
++	return container_of(vd, struct msm7k_adm_desc, vd);
++}
++
++static void msm7k_adm_desc_free(struct virt_dma_desc *vd)
++{
++	struct msm7k_adm_desc *desc = to_adm_desc(vd);
++
++	if (desc->cmd_dma)
++		dma_unmap_single(desc->adev->dev, desc->cmd_dma,
++				 desc->map_len, DMA_TO_DEVICE);
++	kfree(desc->raw_buf);
++	kfree(desc);
++}
++
++static struct msm7k_adm_desc *msm7k_adm_alloc_desc(struct msm7k_adm *adev,
++						   size_t list_bytes)
++{
++	struct msm7k_adm_desc *desc;
++	/* Reserve 8 bytes at start for 1 CPLE + 8 bytes for alignment slack */
++	size_t map_len = ALIGN(8 + list_bytes, 8);
++
++	desc = kzalloc(sizeof(*desc), GFP_NOWAIT);
++	if (!desc)
++		return NULL;
++
++	desc->adev = adev;
++	desc->raw_buf = kzalloc(map_len + 8, GFP_NOWAIT);
++	if (!desc->raw_buf) {
++		kfree(desc);
++		return NULL;
++	}
++
++	desc->cmd_cpu = PTR_ALIGN(desc->raw_buf, 8);
++	desc->map_len = map_len;
++	return desc;
++}
++
++static int msm7k_adm_map_desc(struct msm7k_adm_desc *desc)
++{
++	__le32 *cple = desc->cmd_cpu;
++	dma_addr_t pa;
++
++	/* First map to get physical address, then populate CPLE, then sync */
++	pa = dma_map_single(desc->adev->dev, desc->cmd_cpu,
++			    desc->map_len, DMA_TO_DEVICE);
++	if (dma_mapping_error(desc->adev->dev, pa))
++		return -ENOMEM;
++
++	desc->cmd_dma = pa;
++	dma_sync_single_for_cpu(desc->adev->dev, pa, 8, DMA_TO_DEVICE);
++	cple[0] = cpu_to_le32(ADM_CPLE_LP | ((u32)(pa + 8) >> 3));
++	dma_sync_single_for_device(desc->adev->dev, pa, 8, DMA_TO_DEVICE);
++	return 0;
++}
++
++/* Caller holds achan->vc.lock */
++static void msm7k_adm_start_next(struct msm7k_adm_chan *achan)
++{
++	struct virt_dma_desc *vd;
++	struct msm7k_adm_desc *desc;
++
++	if (achan->curr)
++		return;
++
++	vd = vchan_next_desc(&achan->vc);
++	if (!vd)
++		return;
++
++	list_del(&vd->node);
++	desc = to_adm_desc(vd);
++	achan->curr = desc;
++
++	dma_wmb();
++	writel((u32)(desc->cmd_dma >> 3),
++	       achan->adev->regs + ADM_CH_CMD_PTR(achan->hw_ch));
++}
++
++static irqreturn_t msm7k_adm_irq(int irq, void *data)
++{
++	struct msm7k_adm *adev = data;
++	u32 status;
++	unsigned long pending;
++	int ch;
++
++	status = readl_relaxed(adev->regs + ADM_SD_IRQ_STATUS) & adev->chan_mask;
++	if (!status)
++		return IRQ_NONE;
++
++	pending = status;
++	for_each_set_bit(ch, &pending, ADM_MAX_CHANNELS) {
++		struct msm7k_adm_chan *achan = adev->hw_map[ch];
++		unsigned long flags;
++		u32 rslt;
++
++		if (!achan)
++			continue;
++
++		spin_lock_irqsave(&achan->vc.lock, flags);
++		while (readl_relaxed(adev->regs + ADM_CH_STATUS_SD(ch)) &
++		       ADM_CH_STATUS_RSLT_VLD) {
++			rslt = readl_relaxed(adev->regs + ADM_CH_RSLT(ch));
++			if (achan->curr) {
++				struct msm7k_adm_desc *desc = achan->curr;
++
++				achan->curr = NULL;
++				if (rslt & ADM_CH_RSLT_ERR) {
++					desc->error = -EIO;
++					dev_err_ratelimited(adev->dev,
++						"ch%u DMA error rslt=0x%08x\n",
++						ch, rslt);
++				}
++				vchan_cookie_complete(&desc->vd);
++			}
++		}
++		msm7k_adm_start_next(achan);
++		spin_unlock_irqrestore(&achan->vc.lock, flags);
++	}
++
++	return IRQ_HANDLED;
++}
++
++static struct dma_async_tx_descriptor *
++msm7k_adm_prep_dma_memcpy(struct dma_chan *chan, dma_addr_t dst,
++			  dma_addr_t src, size_t len, unsigned long flags)
++{
++	struct msm7k_adm_chan *achan = to_adm_chan(chan);
++	struct msm7k_adm *adev = achan->adev;
++	struct msm7k_adm_desc *desc;
++	struct adm_desc_single *hw;
++	size_t n_descs, rem, off;
++	unsigned int i;
++
++	if (!len)
++		return NULL;
++
++	n_descs = DIV_ROUND_UP(len, ADM_MAX_SINGLE_LEN);
++	desc = msm7k_adm_alloc_desc(adev, n_descs * sizeof(*hw));
++	if (!desc)
++		return NULL;
++
++	hw = desc->cmd_cpu + 8;
++	rem = len;
++	off = 0;
++	for (i = 0; i < n_descs; i++) {
++		size_t chunk = min_t(size_t, rem, ADM_MAX_SINGLE_LEN);
++		u32 cmd = ADM_CMD_TYPE_SINGLE;
++
++		if (i == n_descs - 1)
++			cmd |= ADM_CMD_LC;
++
++		hw[i].cmd = cpu_to_le32(cmd);
++		hw[i].src = cpu_to_le32((u32)(src + off));
++		hw[i].dst = cpu_to_le32((u32)(dst + off));
++		hw[i].len = cpu_to_le32((u32)chunk);
++
++		off += chunk;
++		rem -= chunk;
++	}
++
++	desc->xfer_len = len;
++	if (msm7k_adm_map_desc(desc)) {
++		kfree(desc->raw_buf);
++		kfree(desc);
++		return NULL;
++	}
++
++	return vchan_tx_prep(&achan->vc, &desc->vd, flags);
++}
++
++static struct dma_async_tx_descriptor *
++msm7k_adm_prep_interleaved_dma(struct dma_chan *chan,
++			       struct dma_interleaved_template *xt,
++			       unsigned long flags)
++{
++	struct msm7k_adm_chan *achan = to_adm_chan(chan);
++	struct msm7k_adm *adev = achan->adev;
++	struct msm7k_adm_desc *desc;
++	size_t row_len, src_icg, dst_icg, src_stride, dst_stride;
++	size_t total_rows, n_descs, rem_rows, row_done;
++	unsigned int i;
++
++	if (!xt || xt->dir != DMA_MEM_TO_MEM || xt->frame_size != 1 ||
++	    !xt->numf || !xt->sgl[0].size || !xt->src_inc || !xt->dst_inc)
++		return NULL;
++
++	row_len = xt->sgl[0].size;
++	src_icg = dmaengine_get_src_icg(xt, &xt->sgl[0]);
++	dst_icg = dmaengine_get_dst_icg(xt, &xt->sgl[0]);
++	src_stride = row_len + src_icg;
++	dst_stride = row_len + dst_icg;
++	total_rows = xt->numf;
++
++	/* Fast hardware 2D BOX_MODE when row_len and strides fit in 16 bits */
++	if (row_len <= ADM_MAX_BOX_DIM &&
++	    src_stride <= ADM_MAX_BOX_DIM &&
++	    dst_stride <= ADM_MAX_BOX_DIM) {
++		struct adm_desc_box *box;
++
++		n_descs = DIV_ROUND_UP(total_rows, ADM_MAX_BOX_DIM);
++		desc = msm7k_adm_alloc_desc(adev, n_descs * sizeof(*box));
++		if (!desc)
++			return NULL;
++
++		box = desc->cmd_cpu + 8;
++		rem_rows = total_rows;
++		row_done = 0;
++		for (i = 0; i < n_descs; i++) {
++			u32 rows = (u32)min_t(size_t, rem_rows, ADM_MAX_BOX_DIM);
++			u32 cmd = ADM_CMD_TYPE_BOX;
++
++			if (i == n_descs - 1)
++				cmd |= ADM_CMD_LC;
++
++			box[i].cmd = cpu_to_le32(cmd);
++			box[i].src = cpu_to_le32((u32)(xt->src_start +
++						       row_done * src_stride));
++			box[i].dst = cpu_to_le32((u32)(xt->dst_start +
++						       row_done * dst_stride));
++			box[i].row_len = cpu_to_le32(((u32)row_len << 16) |
++						     (u32)row_len);
++			box[i].num_rows = cpu_to_le32((rows << 16) | rows);
++			box[i].row_offset = cpu_to_le32(((u32)src_stride << 16) |
++							(u32)dst_stride);
++
++			row_done += rows;
++			rem_rows -= rows;
++		}
++	} else {
++		/* Fallback: chained SINGLE_MODE descriptors for huge strides */
++		struct adm_desc_single *hw;
++		size_t per_row = DIV_ROUND_UP(row_len, ADM_MAX_SINGLE_LEN);
++		size_t idx = 0;
++
++		n_descs = total_rows * per_row;
++		desc = msm7k_adm_alloc_desc(adev, n_descs * sizeof(*hw));
++		if (!desc)
++			return NULL;
++
++		hw = desc->cmd_cpu + 8;
++		for (row_done = 0; row_done < total_rows; row_done++) {
++			size_t rem = row_len, off = 0;
++
++			while (rem) {
++				size_t chunk = min_t(size_t, rem, ADM_MAX_SINGLE_LEN);
++				u32 cmd = ADM_CMD_TYPE_SINGLE;
++
++				if (idx == n_descs - 1)
++					cmd |= ADM_CMD_LC;
++
++				hw[idx].cmd = cpu_to_le32(cmd);
++				hw[idx].src = cpu_to_le32((u32)(xt->src_start +
++							row_done * src_stride + off));
++				hw[idx].dst = cpu_to_le32((u32)(xt->dst_start +
++							row_done * dst_stride + off));
++				hw[idx].len = cpu_to_le32((u32)chunk);
++				off += chunk;
++				rem -= chunk;
++				idx++;
++			}
++		}
++	}
++
++	desc->xfer_len = row_len * total_rows;
++	if (msm7k_adm_map_desc(desc)) {
++		kfree(desc->raw_buf);
++		kfree(desc);
++		return NULL;
++	}
++
++	return vchan_tx_prep(&achan->vc, &desc->vd, flags);
++}
++
++static struct dma_async_tx_descriptor *
++msm7k_adm_prep_slave_sg(struct dma_chan *chan, struct scatterlist *sgl,
++			unsigned int sg_len, enum dma_transfer_direction dir,
++			unsigned long flags, void *context)
++{
++	struct msm7k_adm_chan *achan = to_adm_chan(chan);
++	struct msm7k_adm *adev = achan->adev;
++	struct msm7k_adm_desc *desc;
++	struct adm_desc_single *hw;
++	struct scatterlist *sg;
++	size_t n_descs = 0, total = 0;
++	unsigned int i, idx = 0;
++	u32 crci_flags;
++
++	if (!sg_len || (dir != DMA_MEM_TO_DEV && dir != DMA_DEV_TO_MEM))
++		return NULL;
++
++	for_each_sg(sgl, sg, sg_len, i) {
++		if (!sg_dma_len(sg))
++			return NULL;
++		n_descs += DIV_ROUND_UP(sg_dma_len(sg), ADM_MAX_SINGLE_LEN);
++		total += sg_dma_len(sg);
++	}
++
++	desc = msm7k_adm_alloc_desc(adev, n_descs * sizeof(*hw));
++	if (!desc)
++		return NULL;
++
++	crci_flags = (dir == DMA_MEM_TO_DEV) ?
++		     ADM_CMD_DST_CRCI(achan->crci) :
++		     ADM_CMD_SRC_CRCI(achan->crci);
++
++	hw = desc->cmd_cpu + 8;
++	for_each_sg(sgl, sg, sg_len, i) {
++		dma_addr_t addr = sg_dma_address(sg);
++		size_t rem = sg_dma_len(sg);
++
++		while (rem) {
++			size_t chunk = min_t(size_t, rem, ADM_MAX_SINGLE_LEN);
++			u32 cmd = ADM_CMD_TYPE_SINGLE | crci_flags;
++
++			if (idx == n_descs - 1)
++				cmd |= ADM_CMD_LC;
++
++			hw[idx].cmd = cpu_to_le32(cmd);
++			if (dir == DMA_MEM_TO_DEV) {
++				hw[idx].src = cpu_to_le32((u32)addr);
++				hw[idx].dst = cpu_to_le32((u32)achan->slave.dst_addr);
++			} else {
++				hw[idx].src = cpu_to_le32((u32)achan->slave.src_addr);
++				hw[idx].dst = cpu_to_le32((u32)addr);
++			}
++			hw[idx].len = cpu_to_le32((u32)chunk);
++			addr += chunk;
++			rem -= chunk;
++			idx++;
++		}
++	}
++
++	desc->xfer_len = total;
++	if (msm7k_adm_map_desc(desc)) {
++		kfree(desc->raw_buf);
++		kfree(desc);
++		return NULL;
++	}
++
++	return vchan_tx_prep(&achan->vc, &desc->vd, flags);
++}
++
++static int msm7k_adm_slave_config(struct dma_chan *chan,
++				  struct dma_slave_config *cfg)
++{
++	struct msm7k_adm_chan *achan = to_adm_chan(chan);
++
++	memcpy(&achan->slave, cfg, sizeof(*cfg));
++	return 0;
++}
++
++static void msm7k_adm_issue_pending(struct dma_chan *chan)
++{
++	struct msm7k_adm_chan *achan = to_adm_chan(chan);
++	unsigned long flags;
++
++	spin_lock_irqsave(&achan->vc.lock, flags);
++	if (vchan_issue_pending(&achan->vc) && !achan->curr)
++		msm7k_adm_start_next(achan);
++	spin_unlock_irqrestore(&achan->vc.lock, flags);
++}
++
++static enum dma_status msm7k_adm_tx_status(struct dma_chan *chan,
++					   dma_cookie_t cookie,
++					   struct dma_tx_state *txstate)
++{
++	struct msm7k_adm_chan *achan = to_adm_chan(chan);
++	struct virt_dma_desc *vd;
++	enum dma_status ret;
++	unsigned long flags;
++	size_t residue = 0;
++
++	ret = dma_cookie_status(chan, cookie, txstate);
++	if (ret == DMA_COMPLETE || !txstate)
++		return ret;
++
++	spin_lock_irqsave(&achan->vc.lock, flags);
++	vd = vchan_find_desc(&achan->vc, cookie);
++	if (vd)
++		residue = to_adm_desc(vd)->xfer_len;
++	else if (achan->curr && achan->curr->vd.tx.cookie == cookie)
++		residue = achan->curr->xfer_len;
++	spin_unlock_irqrestore(&achan->vc.lock, flags);
++
++	dma_set_residue(txstate, residue);
++	return ret;
++}
++
++static int msm7k_adm_terminate_all(struct dma_chan *chan)
++{
++	struct msm7k_adm_chan *achan = to_adm_chan(chan);
++	struct msm7k_adm *adev = achan->adev;
++	unsigned long flags;
++	LIST_HEAD(head);
++
++	spin_lock_irqsave(&achan->vc.lock, flags);
++	if (achan->curr) {
++		writel(0, adev->regs + ADM_CH_FLUSH_STATE0(achan->hw_ch));
++		list_add_tail(&achan->curr->vd.node, &head);
++		achan->curr = NULL;
++	}
++	vchan_get_all_descriptors(&achan->vc, &head);
++	spin_unlock_irqrestore(&achan->vc.lock, flags);
++
++	vchan_dma_desc_free_list(&achan->vc, &head);
++	return 0;
++}
++
++static void msm7k_adm_synchronize(struct dma_chan *chan)
++{
++	struct msm7k_adm_chan *achan = to_adm_chan(chan);
++
++	vchan_synchronize(&achan->vc);
++}
++
++static void msm7k_adm_free_chan_resources(struct dma_chan *chan)
++{
++	vchan_free_chan_resources(to_virt_chan(chan));
++}
++
++static struct dma_chan *msm7k_adm_of_xlate(struct of_phandle_args *dma_spec,
++					   struct of_dma *ofdma)
++{
++	struct msm7k_adm *adev = ofdma->of_dma_data;
++	u32 hw_ch;
++
++	if (dma_spec->args_count < 1)
++		return NULL;
++
++	hw_ch = dma_spec->args[0];
++	if (hw_ch >= ADM_MAX_CHANNELS || !adev->hw_map[hw_ch])
++		return NULL;
++
++	adev->hw_map[hw_ch]->crci = (dma_spec->args_count >= 2) ?
++				    dma_spec->args[1] : 0;
++	return dma_get_slave_channel(&adev->hw_map[hw_ch]->vc.chan);
++}
++
++static const u32 msm7k_adm_default_chans[] = { 4, 5, 6, 8, 10 };
++
++static int msm7k_adm_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct msm7k_adm *adev;
++	struct resource *res;
++	u32 hw_chans[ADM_MAX_CHANNELS];
++	int n_chans, i, ret;
++
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	adev = devm_kzalloc(dev, sizeof(*adev), GFP_KERNEL);
++	if (!adev)
++		return -ENOMEM;
++	adev->dev = dev;
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -EINVAL;
++
++	/* Shared Apps SD3 window (0xa9700c00) with msm7k-nand-ro (ch 7) */
++	adev->regs = devm_ioremap(dev, res->start, resource_size(res));
++	if (!adev->regs)
++		return -ENOMEM;
++
++	adev->irq = platform_get_irq(pdev, 0);
++	if (adev->irq < 0)
++		return adev->irq;
++
++	n_chans = of_property_count_u32_elems(dev->of_node, "qcom,adm-channels");
++	if (n_chans > 0 && n_chans <= ADM_MAX_CHANNELS) {
++		ret = of_property_read_u32_array(dev->of_node, "qcom,adm-channels",
++						 hw_chans, n_chans);
++		if (ret)
++			return ret;
++	} else {
++		n_chans = ARRAY_SIZE(msm7k_adm_default_chans);
++		memcpy(hw_chans, msm7k_adm_default_chans,
++		       sizeof(msm7k_adm_default_chans));
++	}
++
++	adev->chans = devm_kcalloc(dev, n_chans, sizeof(*adev->chans), GFP_KERNEL);
++	if (!adev->chans)
++		return -ENOMEM;
++
++	INIT_LIST_HEAD(&adev->ddev.channels);
++
++	for (i = 0; i < n_chans; i++) {
++		u32 ch = hw_chans[i];
++		struct msm7k_adm_chan *achan;
++		u32 st;
++
++		if (ch >= ADM_MAX_CHANNELS || adev->hw_map[ch])
++			continue;
++
++		st = readl_relaxed(adev->regs + ADM_CH_STATUS_SD(ch));
++		if (!(st & ADM_CH_STATUS_CMD_RDY)) {
++			dev_warn(dev, "ADM SD3 ch%u not ready (status=0x%08x), skipping\n",
++				 ch, st);
++			continue;
++		}
++
++		/* Drain any leftover result before enabling IRQ on this channel */
++		writel(ADM_RSLT_CONF_FLUSH_EN, adev->regs + ADM_CH_RSLT_CONF(ch));
++		while (readl_relaxed(adev->regs + ADM_CH_STATUS_SD(ch)) &
++		       ADM_CH_STATUS_RSLT_VLD)
++			readl_relaxed(adev->regs + ADM_CH_RSLT(ch));
++
++		achan = &adev->chans[adev->num_chans++];
++		achan->adev = adev;
++		achan->hw_ch = ch;
++		achan->vc.desc_free = msm7k_adm_desc_free;
++		vchan_init(&achan->vc, &adev->ddev);
++		adev->hw_map[ch] = achan;
++		adev->chan_mask |= BIT(ch);
++	}
++
++	if (!adev->num_chans)
++		return dev_err_probe(dev, -ENODEV, "no ready ADM SD3 channels\n");
++
++	ret = devm_request_irq(dev, adev->irq, msm7k_adm_irq, IRQF_SHARED,
++			       dev_name(dev), adev);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request ADM IRQ %d\n",
++				     adev->irq);
++
++	/* Enable result IRQ on all owned Apps SD3 channels */
++	for (i = 0; i < adev->num_chans; i++)
++		writel(ADM_RSLT_CONF_IRQ_EN | ADM_RSLT_CONF_FLUSH_EN,
++		       adev->regs + ADM_CH_RSLT_CONF(adev->chans[i].hw_ch));
++
++	dma_cap_set(DMA_MEMCPY, adev->ddev.cap_mask);
++	dma_cap_set(DMA_INTERLEAVE, adev->ddev.cap_mask);
++	dma_cap_set(DMA_SLAVE, adev->ddev.cap_mask);
++
++	adev->ddev.dev = dev;
++	adev->ddev.device_prep_dma_memcpy = msm7k_adm_prep_dma_memcpy;
++	adev->ddev.device_prep_interleaved_dma = msm7k_adm_prep_interleaved_dma;
++	adev->ddev.device_prep_slave_sg = msm7k_adm_prep_slave_sg;
++	adev->ddev.device_config = msm7k_adm_slave_config;
++	adev->ddev.device_issue_pending = msm7k_adm_issue_pending;
++	adev->ddev.device_tx_status = msm7k_adm_tx_status;
++	adev->ddev.device_terminate_all = msm7k_adm_terminate_all;
++	adev->ddev.device_synchronize = msm7k_adm_synchronize;
++	adev->ddev.device_free_chan_resources = msm7k_adm_free_chan_resources;
++	adev->ddev.src_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_1_BYTE) |
++				     BIT(DMA_SLAVE_BUSWIDTH_2_BYTES) |
++				     BIT(DMA_SLAVE_BUSWIDTH_4_BYTES);
++	adev->ddev.dst_addr_widths = adev->ddev.src_addr_widths;
++	adev->ddev.directions = BIT(DMA_MEM_TO_MEM) |
++				BIT(DMA_MEM_TO_DEV) |
++				BIT(DMA_DEV_TO_MEM);
++	adev->ddev.residue_granularity = DMA_RESIDUE_GRANULARITY_DESCRIPTOR;
++
++	platform_set_drvdata(pdev, adev);
++
++	ret = dma_async_device_register(&adev->ddev);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to register dmaengine\n");
++
++	ret = of_dma_controller_register(dev->of_node, msm7k_adm_of_xlate, adev);
++	if (ret) {
++		dma_async_device_unregister(&adev->ddev);
++		return dev_err_probe(dev, ret, "failed to register OF DMA\n");
++	}
++
++	dev_info(dev,
++		 "MSM7200A ADM SD3 DMA engine ready (%u channels, mask=0x%04x, irq=%d)\n",
++		 adev->num_chans, adev->chan_mask, adev->irq);
++	return 0;
++}
++
++static void msm7k_adm_remove(struct platform_device *pdev)
++{
++	struct msm7k_adm *adev = platform_get_drvdata(pdev);
++	unsigned int i;
++
++	of_dma_controller_free(pdev->dev.of_node);
++	dma_async_device_unregister(&adev->ddev);
++
++	for (i = 0; i < adev->num_chans; i++) {
++		u32 ch = adev->chans[i].hw_ch;
++
++		writel(ADM_RSLT_CONF_FLUSH_EN, adev->regs + ADM_CH_RSLT_CONF(ch));
++		tasklet_kill(&adev->chans[i].vc.task);
++	}
++}
++
++static const struct of_device_id msm7k_adm_of_match[] = {
++	{ .compatible = "qcom,msm7200a-adm" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, msm7k_adm_of_match);
++
++static struct platform_driver msm7k_adm_driver = {
++	.probe = msm7k_adm_probe,
++	.remove = msm7k_adm_remove,
++	.driver = {
++		.name = "qcom-msm7k-adm",
++		.of_match_table = msm7k_adm_of_match,
++	},
++};
++module_platform_driver(msm7k_adm_driver);
++
++MODULE_DESCRIPTION("Qualcomm MSM7200A ADM / DMOV DMA engine driver");
++MODULE_LICENSE("GPL");
