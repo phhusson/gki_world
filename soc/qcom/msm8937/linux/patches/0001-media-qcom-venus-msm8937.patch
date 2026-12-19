@@ -76,7 +76,7 @@ index 3ae063094..97d70be91 100644
  		ret = pkt_session_set_property_1x(pkt, cookie, ptype, pdata);
  		break;
 diff --git a/drivers/media/platform/qcom/venus/hfi_msgs.c b/drivers/media/platform/qcom/venus/hfi_msgs.c
-index ed6b4e5e5..2471f40df 100644
+index ed6b4e5e5..f7a0a7c2e 100644
 --- a/drivers/media/platform/qcom/venus/hfi_msgs.c
 +++ b/drivers/media/platform/qcom/venus/hfi_msgs.c
 @@ -324,7 +324,13 @@ sys_get_prop_image_version(struct venus_core *core,
@@ -87,7 +87,7 @@ index ed6b4e5e5..2471f40df 100644
 +	/* msm8917/msm8937/msm8953 ship "VIDEO.VE_ULT.3.1-00025" style images */
 +	ret = sscanf(img_ver, "14:VIDEO.VE_ULT.%u.%u-%u",
 +		     &core->venus_ver.major, &core->venus_ver.minor, &core->venus_ver.rev);
-+	if (ret)
++	if (ret == 3)
 +		goto done;
 +
 +	dev_err(dev, VDBGL "error reading F/W version (%.32s)\n", img_ver);
