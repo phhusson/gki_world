@@ -25,10 +25,10 @@ local changes other ports keep in `.kernel/v7.3.6` never leak in.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DTS_DEFINES` | `FBX_RPM_REGULATORS FBX_UFS FBX_PMICS FBX_I2C FBX_CPUFREQ FBX_BT` | optional DT blocks (`FBX_GPU`, `FBX_WIFI` are off by default) |
-| `EXTRA_CMDLINE` | empty | appended to the kernel cmdline |
-| `FBX_FW` | `~/tmp/fbx7hd-fw` | tree copied to `/lib/firmware` in the initramfs |
-| `FBX_MSS_FW_DIR` | `qcom/msm8998/oneplus` | firmware-name directory for `mba.mbn`/`modem.mbn` |
+| `DTS_DEFINES` | `FBX_RPM_REGULATORS FBX_UFS FBX_PMICS FBX_I2C FBX_CPUFREQ FBX_BT` (+ `FBX_WIFI`/`FBX_GPU` when FW is in `FBX_FW`) | optional DT blocks |
+| `EXTRA_CMDLINE` | empty | appended to the kernel cmdline (`msm.separate_gpu_kms=1` auto-added with `FBX_GPU`) |
+| `FBX_FW` | `~/tmp/firmware-fbx7hd` | Freebox firmware directory (`firmware/image/{mba.mbn,modem.*,wlanmdsp.mbn,bdwlan.bin}`, `a540_zap.*`, `a530_*.fw`, `a540_gpmu.fw2`, or structured `/lib/firmware` tree) |
+| `FBX_MSS_FW_DIR` | `qcom/apq8098/freebox` | firmware-name directory for `mba.mbn`/`modem.mdt` |
 | `WIFI_ENV` | `~/.config/gkiw/wifi.env` | `WIFI_SSID`/`WIFI_PSK` -> wpa_supplicant.conf |
 
 The image is an Android v0 boot image with the Android default load
@@ -105,6 +105,21 @@ Working:
   (Upstream v7.3 marks `CRYPTO_DEV_QCE` `BROKEN` due to TZ races and lower
   throughput than ARMv8 CE; `qcom,prng-ee` has no TRNG support in `qcom-rng`,
   and UFS ICE on MSM8998 is v2.x while mainline `qcom-ice` requires v3+.)
+- Adreno 540 GPU (`5000000.gpu` + `5040000.iommu` + `gpucc`, headless DRM
+  `/dev/dri/renderD128` via `msm.separate_gpu_kms=1`): loads Freebox-signed
+  `a540_zap.mdt`/`.b00..b02` via PAS into `gpu_mem` (`0x95600000`), plus
+  `qcom/{a530_pm4.fw,a530_pfp.fw,a540_gpmu.fw2}`; `GPU_ID=540`, `CHIP_ID=0x5040001`,
+  `GMEM=1024 KB`, `devfreq` `257–710 MHz`, verified real GPU PM4 `CP_MEM_WRITE`
+  command submission + fence completion over SMMU.
+- WCN3990 WiFi (`remoteproc_mss` + `ath10k_snoc`, `wlan0`):
+  `boot.sh` starts the built-in self-contained `rmtfs` (RAM-shadowed EFS from
+  `modemst1`/`modemst2`/`fsg`/`fsc` over `/dev/qcom_rmtfs_mem1`) and
+  `tqftpserv` (QRTR service `4096`, serving `/readonly/firmware/image/wlanmdsp.mbn`
+  and `/readwrite/*`), then starts `4080000.remoteproc` (`mba.mbn` + `modem.mdt`
+  from Freebox firmware).  In-kernel `qcom_pd_mapper` handles `msm/modem/wlan_pd`,
+  `ath10k_snoc` loads Freebox's `bdwlan.bin` as `board.bin`, registers `wlan0`
+  (`WLAN.HL.1.0-01202-QCAHLSWMTPLZ-1.221523.2`), and scans 5 GHz SSIDs cleanly
+  alongside WCN3990 Bluetooth.
 - WCN3990 Bluetooth (`blsp1_uart3` / `qcom,wcn3990-bt` / `hci_qca`, `hci0`):
   downloads `qca/crbtfw21.tlv` + `qca/crnv21.bin` (`.zst` supported via
   `CONFIG_FW_LOADER_COMPRESS_ZSTD`, copied from host `/lib/firmware/qca` when
@@ -122,19 +137,7 @@ Working:
   `blsp1_i2c1` and `blsp2_i2c6` use reserved GPIOs; `blsp2_i2c2` conflicts with
   `blsp2_uart1`.)
 
-Blocked — **WiFi (WCN3990)**: the WLAN firmware runs on the modem DSP.  The
-MSS comes up to its PBL, but the PBL rejects the publicly available msm8998
-MBA (OnePlus 5, OEM_ID `0x2A70`) with status `0xef0a000b`.  The module is
-secure-boot fused to Freebox keys (XBL/ABL chain: `Freebox SHA256 CA`,
-OEM_ID `0x014C`, HW_ID `30020000014C0001`), so only Freebox-signed
-`mba.mbn`/`modem.mbn` can run.  Those live in the encrypted Freebox firmware
-and are not available online.  The DT (`FBX_WIFI`) and config side are in
-place for when signed images are available.
-
-Blocked — **Adreno 540 GPU** (`FBX_GPU`): with `"qcom,msm8998"` in the
-root `compatible` (for `ubwc_config`) and `msm.separate_gpu_kms=1` on the
-cmdline, `card0` and `renderD128` register; however, opening `renderD128`
-hangs the SoC in `a5xx_hw_init()` because this fused chip has no
-Freebox-signed `a540_zap.mbn` zap shader to leave secure mode.
+Not yet enabled (Freebox-signed firmware present in `~/tmp/firmware-fbx7hd`):
+- **Venus video codec** (`venus.mdt`/`.b*`).
 
 Not described yet: PCIe, display/HDMI, audio.

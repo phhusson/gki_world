@@ -165,6 +165,7 @@
 		vreg_l5a_0p8: l5 {
 			regulator-min-microvolt = <800000>;
 			regulator-max-microvolt = <800000>;
+			regulator-allow-set-load;
 		};
 
 		vreg_l6a_1p8: l6 {
@@ -607,8 +608,7 @@
 
 #ifdef FBX_GPU
 /*
- * Adreno 540.  The zap shader must be signed for this (Freebox-fused) SoC,
- * so no zap-shader node: msm falls back to SECVID_TRUST_CNTL.
+ * Adreno 540 with Freebox-signed zap shader (loaded via PAS into gpu_mem).
  */
 &gpucc {
 	status = "okay";
@@ -620,6 +620,11 @@
 
 &adreno_gpu {
 	status = "okay";
+
+	zap-shader {
+		memory-region = <&gpu_mem>;
+		firmware-name = FBX_GPU_ZAP_FW;
+	};
 };
 #endif
 

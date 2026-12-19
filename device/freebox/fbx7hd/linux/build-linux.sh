@@ -36,7 +36,7 @@ JOBS=${JOBS:-$(nproc)}
 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
 CC=${CC:-${CROSS_COMPILE}gcc}
 SERIAL=${SERIAL:-2369662923}
-FBX_FW=${FBX_FW:-$HOME/tmp/fbx7hd-fw}
+FBX_FW=${FBX_FW:-$HOME/tmp/firmware-fbx7hd}
 ROOTFS=${ROOTFS:-$ROOT/.bootloader/pro1-rootfs}
 DTB_NAME=apq8098-freebox-fbx7hd-batfish
 
@@ -91,14 +91,27 @@ if grep -q '^CONFIG_STRICT_DEVMEM=y' "$KERNEL/.config"; then
 	exit 1
 fi
 
-# DTS_DEFINES="FBX_RPM_REGULATORS FBX_UFS FBX_PMICS FBX_I2C FBX_CPUFREQ FBX_BT" (optional: FBX_GPU, FBX_WIFI)
-FBX_MSS_FW_DIR=${FBX_MSS_FW_DIR:-qcom/msm8998/oneplus}
+# DTS_DEFINES="FBX_RPM_REGULATORS FBX_UFS FBX_PMICS FBX_I2C FBX_CPUFREQ FBX_BT" (+ FBX_WIFI, FBX_GPU when FW present)
+FBX_MSS_FW_DIR=${FBX_MSS_FW_DIR:-qcom/apq8098/freebox}
+FBX_MSS_FW_MODEM_FILE=${FBX_MSS_FW_MODEM_FILE:-modem.mdt}
+if [ -z "${DTS_DEFINES+x}" ]; then
+	DTS_DEFINES="FBX_RPM_REGULATORS FBX_UFS FBX_PMICS FBX_I2C FBX_CPUFREQ FBX_BT"
+	if [ -f "$FBX_FW/firmware/image/mba.mbn" ] ||
+	   [ -f "$FBX_FW/$FBX_MSS_FW_DIR/mba.mbn" ]; then
+		DTS_DEFINES="$DTS_DEFINES FBX_WIFI"
+	fi
+	if [ -f "$FBX_FW/a540_zap.mdt" ] ||
+	   [ -f "$FBX_FW/$FBX_MSS_FW_DIR/a540_zap.mdt" ]; then
+		DTS_DEFINES="$DTS_DEFINES FBX_GPU"
+	fi
+fi
 {
-	for d in ${DTS_DEFINES-FBX_RPM_REGULATORS FBX_UFS FBX_PMICS FBX_I2C FBX_CPUFREQ FBX_BT}; do
+	for d in $DTS_DEFINES; do
 		echo "#define $d"
 	done
 	echo "#define FBX_MSS_FW_MBA \"$FBX_MSS_FW_DIR/mba.mbn\""
-	echo "#define FBX_MSS_FW_MODEM \"$FBX_MSS_FW_DIR/modem.mbn\""
+	echo "#define FBX_MSS_FW_MODEM \"$FBX_MSS_FW_DIR/$FBX_MSS_FW_MODEM_FILE\""
+	echo "#define FBX_GPU_ZAP_FW \"$FBX_MSS_FW_DIR/a540_zap.mdt\""
 	cat "$DEV/linux/board.dts"
 } > "$KERNEL/arch/arm64/boot/dts/qcom/$DTB_NAME.dts"
 grep -q "$DTB_NAME" "$KERNEL/arch/arm64/boot/dts/qcom/Makefile" ||
@@ -153,13 +166,37 @@ cp "$ROOT/global/harness/linux/pet-wdt.sh" "$R/bin/pet-wdt"
 cp "$ROOT/global/harness/linux/logcat.sh" "$R/bin/logcat"
 "$CC" -static -O2 -s -o "$R/bin/i2cscan" "$ROOT/global/harness/linux/i2cscan.c"
 "$CC" -static -O2 -s -o "$R/bin/gkiw-bt" "$ROOT/global/harness/linux/gkiw-bt.c"
+"$CC" -static -O2 -s -o "$R/bin/rmtfs" "$DEV/linux/rmtfs.c"
+"$CC" -static -O2 -s -o "$R/bin/tqftpserv" "$DEV/linux/tqftpserv.c"
 cp "$DEV/linux/boot.sh" "$R/etc/gkiw/boot.sh"
 cp "$ROOT/global/harness/linux/gkiw-wifi-up.sh" "$R/bin/gkiw-wifi-up"
 cp "$ROOT/global/harness/linux/gkiw-wifi-dhcpc.sh" "$R/bin/gkiw-wifi-dhcpc"
 chmod +x "$R/init" "$R/bin/busybox" "$R/bin/gkiw-adbd" "$R/bin/pet-wdt" \
-	"$R/bin/logcat" "$R/bin/i2cscan" "$R/bin/gkiw-bt" "$R/bin/gkiw-wifi-up" "$R/bin/gkiw-wifi-dhcpc"
+	"$R/bin/logcat" "$R/bin/i2cscan" "$R/bin/gkiw-bt" "$R/bin/rmtfs" \
+	"$R/bin/tqftpserv" "$R/bin/gkiw-wifi-up" "$R/bin/gkiw-wifi-dhcpc"
 
-if [ -d "$FBX_FW" ]; then
+if [ -d "$FBX_FW/firmware/image" ]; then
+	mkdir -p "$R/lib/firmware/$FBX_MSS_FW_DIR" \
+		 "$R/lib/firmware/ath10k/WCN3990/hw1.0" \
+		 "$R/lib/firmware/qcom"
+	for f in mba.mbn modem.mdt modem.b* wlanmdsp.mbn modemuw.jsn data.msc; do
+		for p in "$FBX_FW/firmware/image"/$f; do
+			[ -e "$p" ] && cp -L "$p" "$R/lib/firmware/$FBX_MSS_FW_DIR/"
+		done
+	done
+	for p in "$FBX_FW"/a540_zap.*; do
+		[ -e "$p" ] && cp -L "$p" "$R/lib/firmware/$FBX_MSS_FW_DIR/"
+	done
+	for f in a530_pm4.fw a530_pfp.fw a540_gpmu.fw2; do
+		[ -e "$FBX_FW/$f" ] && cp -L "$FBX_FW/$f" "$R/lib/firmware/qcom/"
+	done
+	[ -e "$FBX_FW/firmware/image/bdwlan.bin" ] &&
+		cp -L "$FBX_FW/firmware/image/bdwlan.bin" \
+		      "$R/lib/firmware/ath10k/WCN3990/hw1.0/board.bin"
+	for f in /lib/firmware/ath10k/WCN3990/hw1.0/firmware-5.bin*; do
+		[ -e "$f" ] && cp -L "$f" "$R/lib/firmware/ath10k/WCN3990/hw1.0/"
+	done
+elif [ -d "$FBX_FW" ]; then
 	cp -a "$FBX_FW"/. "$R/lib/firmware/"
 fi
 # WCN3990 Bluetooth firmware from host linux-firmware if not already provided.
@@ -193,7 +230,11 @@ mkdir -p "$OUT"
 	> "$OUT/initramfs.cpio.gz"
 cp "$KERNEL/arch/arm64/boot/dts/qcom/$DTB_NAME.dtb" "$OUT/"
 
-CMDLINE="ignore_loglevel loglevel=8 nokaslr clk_ignore_unused pd_ignore_unused oops=panic panic=10 watchdog.open_timeout=60 androidboot.serialno=$SERIAL ${EXTRA_CMDLINE:-}"
+GPU_CMDLINE=
+case " $DTS_DEFINES " in
+*" FBX_GPU "*) GPU_CMDLINE="msm.separate_gpu_kms=1" ;;
+esac
+CMDLINE="ignore_loglevel loglevel=8 nokaslr clk_ignore_unused pd_ignore_unused oops=panic panic=10 watchdog.open_timeout=60 androidboot.serialno=$SERIAL $GPU_CMDLINE ${EXTRA_CMDLINE:-}"
 
 GKIW_BOOTIMG_HEADER_SIZE=0 \
 GKIW_BOOTIMG_COMPRESS=gzip \
