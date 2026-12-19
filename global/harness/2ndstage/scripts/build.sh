@@ -66,9 +66,29 @@ if [ ! -d "$UBOOT_SRC/.git" ]; then
 	git -C "$UBOOT_SRC" remote add origin "$UBOOT_REPO"
 fi
 
-git -C "$UBOOT_SRC" fetch --depth=1 origin "$UBOOT_REF"
-git -C "$UBOOT_SRC" checkout -q -f --detach FETCH_HEAD
-git -C "$UBOOT_SRC" reset -q --hard FETCH_HEAD
+# Skip network entirely when the pinned commit is already present locally.
+# If absent, use a local bare mirror (default .bootloader/mirror/u-boot.git)
+# when present or when GKIW_GIT_MIRROR is explicitly set.
+if ! git -C "$UBOOT_SRC" cat-file -e "${UBOOT_REF}^{commit}" 2>/dev/null; then
+	MIRROR_ROOT=${GKIW_GIT_MIRROR:-$ROOT/.bootloader/mirror}
+	UBOOT_MIRROR="$MIRROR_ROOT/u-boot.git"
+	if [ -d "$UBOOT_MIRROR" ] || [ -n "${GKIW_GIT_MIRROR:-}" ]; then
+		mkdir -p "$MIRROR_ROOT"
+		if [ ! -d "$UBOOT_MIRROR" ]; then
+			echo "cloning U-Boot mirror into $UBOOT_MIRROR"
+			git clone --mirror "$UBOOT_REPO" "$UBOOT_MIRROR"
+		elif ! git -C "$UBOOT_MIRROR" cat-file -e "${UBOOT_REF}^{commit}" 2>/dev/null; then
+			echo "updating U-Boot mirror in $UBOOT_MIRROR"
+			git -C "$UBOOT_MIRROR" remote update --prune
+		fi
+		git -C "$UBOOT_SRC" fetch --depth=1 "$UBOOT_MIRROR" "$UBOOT_REF"
+	else
+		git -C "$UBOOT_SRC" fetch --depth=1 origin "$UBOOT_REF"
+	fi
+fi
+
+git -C "$UBOOT_SRC" checkout -q -f --detach "$UBOOT_REF"
+git -C "$UBOOT_SRC" reset -q --hard "$UBOOT_REF"
 git -C "$UBOOT_SRC" clean -qfd
 
 # Generic patches live in global/, SoC support patches in the SoC layer and
