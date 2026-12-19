@@ -1,0 +1,384 @@
+diff --git a/drivers/cpufreq/cpufreq-dt-platdev.c b/drivers/cpufreq/cpufreq-dt-platdev.c
+index 47dd76a..0776b2a 100644
+--- a/drivers/cpufreq/cpufreq-dt-platdev.c
++++ b/drivers/cpufreq/cpufreq-dt-platdev.c
+@@ -136,6 +136,7 @@ static const struct of_device_id blocklist[] __initconst = {
+ 	{ .compatible = "mediatek,mt7623", },
+ 	{ .compatible = "mediatek,mt8167", },
+ 	{ .compatible = "mediatek,mt817x", },
++	{ .compatible = "mediatek,mt6739", },
+ 	{ .compatible = "mediatek,mt8173", },
+ 	{ .compatible = "mediatek,mt8176", },
+ 	{ .compatible = "mediatek,mt8183", },
+diff --git a/drivers/cpufreq/mediatek-cpufreq.c b/drivers/cpufreq/mediatek-cpufreq.c
+index 5d50a23..0fde8dc 100644
+--- a/drivers/cpufreq/mediatek-cpufreq.c
++++ b/drivers/cpufreq/mediatek-cpufreq.c
+@@ -250,7 +250,7 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
+ 	 * If the new voltage or the intermediate voltage is higher than the
+ 	 * current voltage, scale up voltage first.
+ 	 */
+-	target_vproc = max(inter_vproc, vproc);
++	target_vproc = clk_is_match(cpu_clk, info->inter_clk) ? vproc : max(inter_vproc, vproc);
+ 	if (pre_vproc <= target_vproc) {
+ 		ret = mtk_cpufreq_set_voltage(info, target_vproc);
+ 		if (ret) {
+@@ -261,32 +261,43 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
+ 		}
+ 	}
+ 
+-	/* Reparent the CPU clock to intermediate clock. */
+-	ret = clk_set_parent(cpu_clk, info->inter_clk);
+-	if (ret) {
+-		dev_err(cpu_dev,
+-			"cpu%d: failed to re-parent cpu clock!\n", policy->cpu);
+-		mtk_cpufreq_set_voltage(info, pre_vproc);
+-		goto out;
+-	}
++	if (clk_is_match(cpu_clk, info->inter_clk)) {
++		/* Direct glitch-free PLL scaling (e.g. MT6739 ARMPLL). */
++		ret = clk_set_rate(cpu_clk, freq_hz);
++		if (ret) {
++			dev_err(cpu_dev,
++				"cpu%d: failed to scale cpu clock rate!\n", policy->cpu);
++			mtk_cpufreq_set_voltage(info, pre_vproc);
++			goto out;
++		}
++	} else {
++		/* Reparent the CPU clock to intermediate clock. */
++		ret = clk_set_parent(cpu_clk, info->inter_clk);
++		if (ret) {
++			dev_err(cpu_dev,
++				"cpu%d: failed to re-parent cpu clock!\n", policy->cpu);
++			mtk_cpufreq_set_voltage(info, pre_vproc);
++			goto out;
++		}
+ 
+-	/* Set the original PLL to target rate. */
+-	ret = clk_set_rate(armpll, freq_hz);
+-	if (ret) {
+-		dev_err(cpu_dev,
+-			"cpu%d: failed to scale cpu clock rate!\n", policy->cpu);
+-		clk_set_parent(cpu_clk, armpll);
+-		mtk_cpufreq_set_voltage(info, pre_vproc);
+-		goto out;
+-	}
++		/* Set the original PLL to target rate. */
++		ret = clk_set_rate(armpll, freq_hz);
++		if (ret) {
++			dev_err(cpu_dev,
++				"cpu%d: failed to scale cpu clock rate!\n", policy->cpu);
++			clk_set_parent(cpu_clk, armpll);
++			mtk_cpufreq_set_voltage(info, pre_vproc);
++			goto out;
++		}
+ 
+-	/* Set parent of CPU clock back to the original PLL. */
+-	ret = clk_set_parent(cpu_clk, armpll);
+-	if (ret) {
+-		dev_err(cpu_dev,
+-			"cpu%d: failed to re-parent cpu clock!\n", policy->cpu);
+-		mtk_cpufreq_set_voltage(info, inter_vproc);
+-		goto out;
++		/* Set parent of CPU clock back to the original PLL. */
++		ret = clk_set_parent(cpu_clk, armpll);
++		if (ret) {
++			dev_err(cpu_dev,
++				"cpu%d: failed to re-parent cpu clock!\n", policy->cpu);
++			mtk_cpufreq_set_voltage(info, inter_vproc);
++			goto out;
++		}
+ 	}
+ 
+ 	/*
+@@ -716,6 +727,15 @@ static const struct mtk_cpufreq_platform_data mt7988_platform_data = {
+ 	.ccifreq_supported = true,
+ };
+ 
++static const struct mtk_cpufreq_platform_data mt6739_platform_data = {
++	.min_volt_shift = 100000,
++	.max_volt_shift = 200000,
++	.proc_max_volt = 1300000,
++	.sram_min_volt = 1050000,
++	.sram_max_volt = 1300000,
++	.ccifreq_supported = false,
++};
++
+ static const struct mtk_cpufreq_platform_data mt8183_platform_data = {
+ 	.min_volt_shift = 100000,
+ 	.max_volt_shift = 200000,
+@@ -754,6 +774,7 @@ static const struct of_device_id mtk_cpufreq_machines[] __initconst __maybe_unus
+ 	{ .compatible = "mediatek,mt817x", .data = &mt2701_platform_data },
+ 	{ .compatible = "mediatek,mt8173", .data = &mt2701_platform_data },
+ 	{ .compatible = "mediatek,mt8176", .data = &mt2701_platform_data },
++	{ .compatible = "mediatek,mt6739", .data = &mt6739_platform_data },
+ 	{ .compatible = "mediatek,mt8183", .data = &mt8183_platform_data },
+ 	{ .compatible = "mediatek,mt8186", .data = &mt8186_platform_data },
+ 	{ .compatible = "mediatek,mt8365", .data = &mt2701_platform_data },
+diff --git a/drivers/gpu/drm/imagination/pvr_power.c b/drivers/gpu/drm/imagination/pvr_power.c
+index 793c85a..b19bafc 100644
+--- a/drivers/gpu/drm/imagination/pvr_power.c
++++ b/drivers/gpu/drm/imagination/pvr_power.c
+@@ -467,6 +467,14 @@ pvr_devfreq_init(struct pvr_device *pvr_dev)
+ 	if (err)
+ 		return err;
+ 
++	if (of_property_present(dev->of_node, "vcore-supply")) {
++		static const char * const supply_names[] = { "vcore", NULL };
++
++		err = devm_pm_opp_set_regulators(dev, supply_names);
++		if (err)
++			return err;
++	}
++
+ 	err = devm_pm_opp_of_add_table(dev);
+ 	if (err == -ENODEV)
+ 		return 0;
+diff --git a/drivers/regulator/mt6357-regulator.c b/drivers/regulator/mt6357-regulator.c
+index cdf4712..1846c09 100644
+--- a/drivers/regulator/mt6357-regulator.c
++++ b/drivers/regulator/mt6357-regulator.c
+@@ -386,10 +386,10 @@ static struct mt6357_regulator_info mt6357_regulators[] = {
+ 
+ 	MT6357_LDO1("ldo-vsram-proc", VSRAM_PROC, 518750, 1312500, 6250,
+ 		   buck_volt_range1, MT6357_LDO_VSRAM_PROC_CON0,
+-		   MT6357_LDO_VSRAM_CON0, 0x7f00),
++		   MT6357_LDO_VSRAM_CON0, 0x7f),
+ 	MT6357_LDO1("ldo-vsram-others", VSRAM_OTHERS, 518750, 1312500, 6250,
+ 		   buck_volt_range1, MT6357_LDO_VSRAM_OTHERS_CON0,
+-		   MT6357_LDO_VSRAM_CON1, 0x7f00),
++		   MT6357_LDO_VSRAM_CON1, 0x7f),
+ 
+ 	MT6357_REG_FIXED("ldo-vaud28", VAUD28, 2800000),
+ 	MT6357_REG_FIXED("ldo-vaux18", VAUX18, 1800000),
+diff --git a/drivers/regulator/mtk-dvfsrc-regulator.c b/drivers/regulator/mtk-dvfsrc-regulator.c
+index c0c9a67..69e8219 100644
+--- a/drivers/regulator/mtk-dvfsrc-regulator.c
++++ b/drivers/regulator/mtk-dvfsrc-regulator.c
+@@ -135,6 +135,22 @@ static const struct dvfsrc_regulator_pdata mt6893_data = {
+ 	.size = ARRAY_SIZE(mt6893_regulators),
+ };
+ 
++static const unsigned int mt6739_voltages[] = {
++	1118750,
++	1125000,
++	1137500,
++	1150000,
++};
++
++static const struct regulator_desc mt6739_regulators[] = {
++	MTK_DVFSRC_VREG("dvfsrc-vcore", VCORE, mt6739_voltages),
++};
++
++static const struct dvfsrc_regulator_pdata mt6739_data = {
++	.descs = mt6739_regulators,
++	.size = ARRAY_SIZE(mt6739_regulators),
++};
++
+ static const unsigned int mt8183_voltages[] = {
+ 	725000,
+ 	800000,
+@@ -208,6 +224,7 @@ static int dvfsrc_vcore_regulator_probe(struct platform_device *pdev)
+ }
+ 
+ static const struct of_device_id mtk_dvfsrc_regulator_match[] = {
++	{ .compatible = "mediatek,mt6739-dvfsrc-regulator", .data = &mt6739_data },
+ 	{ .compatible = "mediatek,mt6873-dvfsrc-regulator", .data = &mt6873_data },
+ 	{ .compatible = "mediatek,mt6893-dvfsrc-regulator", .data = &mt6893_data },
+ 	{ .compatible = "mediatek,mt8183-dvfsrc-regulator", .data = &mt8183_data },
+diff --git a/drivers/soc/mediatek/mtk-dvfsrc.c b/drivers/soc/mediatek/mtk-dvfsrc.c
+index af35d71..e1f9d10 100644
+--- a/drivers/soc/mediatek/mtk-dvfsrc.c
++++ b/drivers/soc/mediatek/mtk-dvfsrc.c
+@@ -35,6 +35,8 @@
+ 
+ #define MTK_SIP_DVFSRC_INIT		0x0
+ #define MTK_SIP_DVFSRC_START		0x1
++#define MTK_SIP_MT6739_SPM_VCOREFS_ARGS	0xC2000220UL
++#define DVFSRC_MT6739_SW_REQ_VCORE	GENMASK(21, 20)
+ 
+ struct dvfsrc_bw_constraints {
+ 	u16 max_dram_nom_bw;
+@@ -103,6 +105,12 @@ enum dvfsrc_regs {
+ 	DVFSRC_REGS_MAX,
+ };
+ 
++static const int dvfsrc_mt6739_regs[] = {
++	[DVFSRC_SW_REQ] = 0x04,
++	[DVFSRC_VCORE] = 0x18,
++	[DVFSRC_LEVEL] = 0x50,
++};
++
+ static const int dvfsrc_mt8183_regs[] = {
+ 	[DVFSRC_SW_REQ] = 0x4,
+ 	[DVFSRC_SW_REQ2] = 0x8,
+@@ -216,6 +224,111 @@ static u32 dvfsrc_get_current_level_v2(struct mtk_dvfsrc *dvfsrc)
+ 	return 0;
+ }
+ 
++static u32 dvfsrc_get_vcore_level_mt6739(struct mtk_dvfsrc *dvfsrc)
++{
++	u32 vc = FIELD_GET(DVFSRC_MT6739_SW_REQ_VCORE,
++			   dvfsrc_readl(dvfsrc, DVFSRC_VCORE));
++	u32 dr = FIELD_GET(DVFSRC_MT6739_SW_REQ_VCORE,
++			   dvfsrc_readl(dvfsrc, DVFSRC_SW_REQ));
++
++	if (vc >= 2 && dr >= 1)
++		return 3;
++	return min_t(u32, vc, 2);
++}
++
++static void dvfsrc_set_vcore_level_mt6739(struct mtk_dvfsrc *dvfsrc, u32 level)
++{
++	/*
++	 * MT6739 DVFSRC 4-OPP mapping (from stock spm_set_vcore_dvfs):
++	 *   level 0 (1.05000V, DDR 1066): vcore_req=0, sw_req=0 -> LEVEL 0x10000
++	 *   level 1 (1.08750V, DDR 1066): vcore_req=1, sw_req=0 -> LEVEL 0x20000
++	 *   level 2 (1.11875V, DDR 1066): vcore_req=2, sw_req=0 -> LEVEL 0x40000
++	 *   level 3 (1.15000V, DDR 1344): vcore_req=2, sw_req=1 -> LEVEL 0x80000
++	 */
++	static const u32 vcore_map[4] = { 0, 1, 2, 2 };
++	static const u32 ddr_map[4]   = { 0, 0, 0, 1 };
++	u32 val, idx = min_t(u32, level, 3);
++
++	val = dvfsrc_readl(dvfsrc, DVFSRC_VCORE);
++	val &= ~DVFSRC_MT6739_SW_REQ_VCORE;
++	val |= FIELD_PREP(DVFSRC_MT6739_SW_REQ_VCORE, vcore_map[idx]);
++	dvfsrc_writel(dvfsrc, DVFSRC_VCORE, val);
++
++	val = dvfsrc_readl(dvfsrc, DVFSRC_SW_REQ);
++	val &= ~DVFSRC_MT6739_SW_REQ_VCORE;
++	val |= FIELD_PREP(DVFSRC_MT6739_SW_REQ_VCORE, ddr_map[idx]);
++	dvfsrc_writel(dvfsrc, DVFSRC_SW_REQ, val);
++}
++
++static void dvfsrc_set_opp_level_mt6739(struct mtk_dvfsrc *dvfsrc, u32 level)
++{
++	dvfsrc_set_vcore_level_mt6739(dvfsrc, level);
++}
++
++static void dvfsrc_set_dram_bw_mt6739(struct mtk_dvfsrc *dvfsrc, u64 bw)
++{
++	/* Threshold: >2 GB/s requests highest OPP (DDR 1344 MHz / 1.15V). */
++	u32 lvl = bw > 2000000ULL ? 3 : 0;
++
++	dvfsrc_set_vcore_level_mt6739(dvfsrc, lvl);
++}
++
++static void dvfsrc_mt6739_hw_init(struct mtk_dvfsrc *dvfsrc)
++{
++	/* MT6357 vcore VOSEL = (uV - 518750) / 6250 for OPP0..OPP3 (high->low) */
++	static const u32 vcore_vosel[4] = { 0x65, 0x63, 0x61, 0x60 };
++	struct arm_smccc_res ares;
++	unsigned int i;
++
++	/*
++	 * Exact stock spm_vcorefs_init sequence:
++	 * 0) Set SPM DRAM dummy read addresses (0xC2000225)
++	 * 1) Program PMIC-WRAP vcore VOSEL table in ATF (CMD 2)
++	 * 2) Init SPM DVFS FW (CMD 0) and start common scenario (CMD 1, 0x410:
++	 *    SPM_FLAG_RUN_COMMON_SCENARIO | SPM_FLAG_DIS_VCORE_DFS — scales
++	 *    vcore via SPM+PMIC-WRAP while keeping LPDDR3 at 1344 MHz).
++	 * 3) Initialize DVFSRC registers (0x10012000) and release HW locks
++	 */
++	arm_smccc_smc(0xC2000225UL, 0x40000000UL, 0x80000000UL, 0, 0, 0, 0, 0, &ares);
++	for (i = 0; i < 4; i++)
++		arm_smccc_smc(MTK_SIP_MT6739_SPM_VCOREFS_ARGS, 2, i,
++			      vcore_vosel[i], 0, 0, 0, 0, &ares);
++	arm_smccc_smc(MTK_SIP_MT6739_SPM_VCOREFS_ARGS, 0, 0, 0, 0, 0, 0, 0, &ares);
++	arm_smccc_smc(MTK_SIP_MT6739_SPM_VCOREFS_ARGS, 1, 0x410, 0, 0, 0, 0, 0, &ares);
++
++	writel(0x00010000, dvfsrc->regs + 0x60);
++	writel(0x00130002, dvfsrc->regs + 0x64);
++	writel(0x01010100, dvfsrc->regs + 0x68);
++	writel(0x01130102, dvfsrc->regs + 0x6c);
++	writel(0x01130113, dvfsrc->regs + 0x70);
++	writel(0x01130113, dvfsrc->regs + 0x74);
++	writel(0x01130113, dvfsrc->regs + 0x78);
++	writel(0x01130113, dvfsrc->regs + 0x7c);
++	writel(0x0000000c, dvfsrc->regs + 0x90);
++	writel(0x000000ff, dvfsrc->regs + 0x4c);
++	writel(0x00000010, dvfsrc->regs + 0x0c);
++	writel(0x00000010, dvfsrc->regs + 0x1c);
++	writel(0x00000000, dvfsrc->regs + 0x10);
++	writel(0x00000000, dvfsrc->regs + 0x14);
++	writel(0x00000000, dvfsrc->regs + 0x34);
++	writel(0x00000000, dvfsrc->regs + 0x44);
++	writel(0x00111001, dvfsrc->regs + 0x04);
++	writel(0x0c200000, dvfsrc->regs + 0x18);
++	writel(0x00080000, dvfsrc->regs + 0x80);
++	writel(0x0000803b, dvfsrc->regs + 0x00);
++	writel(0x0000023b, dvfsrc->regs + 0x00);
++
++	/* Release boot-time HW policy locks (stock dvfsrc_hw_policy_mask(1)) */
++	writel(readl(dvfsrc->regs + 0x04) & ~0x000f000f, dvfsrc->regs + 0x04);
++	writel(readl(dvfsrc->regs + 0x2c) | 0x29, dvfsrc->regs + 0x2c);
++	writel(readl(dvfsrc->regs + 0x18) & ~0x0c000000, dvfsrc->regs + 0x18);
++	writel(0, dvfsrc->regs + 0x28);
++
++	dev_info(dvfsrc->dev, "MT6739 DVFSRC init: level=%#x sw_req=%#x vcore_req=%#x smc=%#lx\n",
++		 readl(dvfsrc->regs + 0x50), readl(dvfsrc->regs + 0x04),
++		 readl(dvfsrc->regs + 0x18), ares.a0);
++}
++
+ static u32 dvfsrc_get_vcore_level_v1(struct mtk_dvfsrc *dvfsrc)
+ {
+ 	u32 val = dvfsrc_readl(dvfsrc, DVFSRC_SW_REQ2);
+@@ -422,6 +535,17 @@ static int mtk_dvfsrc_probe(struct platform_device *pdev)
+ 	if (IS_ERR(dvfsrc->regs))
+ 		return PTR_ERR(dvfsrc->regs);
+ 
++	if (of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6739-dvfsrc")) {
++		dvfsrc->dram_type = 0;
++		dvfsrc->curr_opps = &dvfsrc->dvd->opps_desc[0];
++		platform_set_drvdata(pdev, dvfsrc);
++		dvfsrc_mt6739_hw_init(dvfsrc);
++		ret = devm_of_platform_populate(&pdev->dev);
++		if (ret)
++			return dev_err_probe(&pdev->dev, ret, "Failed to populate child devices\n");
++		return 0;
++	}
++
+ 	arm_smccc_smc(MTK_SIP_DVFSRC_VCOREFS_CONTROL, MTK_SIP_DVFSRC_INIT,
+ 		      0, 0, 0, 0, 0, 0, &ares);
+ 	if (ares.a0)
+@@ -509,6 +633,31 @@ static const struct dvfsrc_opp_desc dvfsrc_opp_mt8183_desc[] = {
+ 	}
+ };
+ 
++static const struct dvfsrc_opp dvfsrc_opp_mt6739_lp3[] = {
++	{ 0, 0 }, { 1, 0 }, { 2, 0 }, { 3, 1 },
++};
++
++static const struct dvfsrc_opp_desc dvfsrc_opp_mt6739_desc[] = {
++	[0] = {
++		.opps = dvfsrc_opp_mt6739_lp3,
++		.num_opp = ARRAY_SIZE(dvfsrc_opp_mt6739_lp3),
++	},
++};
++
++static const struct dvfsrc_soc_data mt6739_data = {
++	.opps_desc = dvfsrc_opp_mt6739_desc,
++	.regs = dvfsrc_mt6739_regs,
++	.get_target_level = dvfsrc_get_target_level_v1,
++	.get_current_level = dvfsrc_get_current_level_v1,
++	.get_vcore_level = dvfsrc_get_vcore_level_mt6739,
++	.set_dram_bw = dvfsrc_set_dram_bw_mt6739,
++	.set_opp_level = dvfsrc_set_opp_level_mt6739,
++	.set_vcore_level = dvfsrc_set_vcore_level_mt6739,
++	.wait_for_opp_level = dvfsrc_wait_for_opp_level_v1,
++	.wait_for_vcore_level = dvfsrc_wait_for_vcore_level_v1,
++	.bw_constraints = &dvfsrc_bw_constr_v1,
++};
++
+ static const struct dvfsrc_soc_data mt8183_data = {
+ 	.opps_desc = dvfsrc_opp_mt8183_desc,
+ 	.regs = dvfsrc_mt8183_regs,
+@@ -557,6 +706,7 @@ static const struct dvfsrc_soc_data mt8195_data = {
+ };
+ 
+ static const struct of_device_id mtk_dvfsrc_of_match[] = {
++	{ .compatible = "mediatek,mt6739-dvfsrc", .data = &mt6739_data },
+ 	{ .compatible = "mediatek,mt6893-dvfsrc", .data = &mt6893_data },
+ 	{ .compatible = "mediatek,mt8183-dvfsrc", .data = &mt8183_data },
+ 	{ .compatible = "mediatek,mt8195-dvfsrc", .data = &mt8195_data },

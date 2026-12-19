@@ -484,7 +484,7 @@ device/ktouch/i9/build-linux.sh \
 # -> .bootloader/build-ktouch-i9/boot-linux.img
 ```
 
-Working on this image (`global/harness/linux/patches/0001`..`0032`):
+Working on this image (`global/harness/linux/patches/0001`..`0033`):
 
 - **IOMMU (M4U)**: `m4u@10205000` + Gen2 SMI LARB0/1/2 (`mediatek,mt6739-smi-larb`) translating IOVAs for all 6 multimedia clients: `disp_ovl0` (LARB0 p0), `mt6739-mdp` (LARB0 p3/p5), `mtk-jpeg` (LARB1 p5/p6), `mt6739-venc` (LARB1 p0–4/p7–10), and front/back cameras (LARB2 p8 `CAM_SV0`). `mt6739-vdec` stays physical (not behind M4U in silicon).
 - **Storage**: eMMC (`mmcblk0`, HS200) and microSD (`mmcblk1`, SDR104) via mainline `mtk-sd`.
@@ -498,7 +498,7 @@ Working on this image (`global/harness/linux/patches/0001`..`0032`):
 - **Connectivity**: CONSYS Wi-Fi (`mt6739-wifi`, 2.4/5 GHz), Bluetooth HCI (`mt6739-consys`), GNSS transport (`/dev/stpgps` + open-source `mtk-gnss` engine), and CCCI LTE modem (`mt6739-ccci`).
 - **USB**: dual-role MUSB OTG (`usb0@11200000`) — FunctionFS `adbd`/ACM gadget and USB 2.0 High-Speed Host with HL7005 5V VBUS boost (`hl7005-otg-vbus`).
 - **Input, sensors & haptics**: Hynitron CSTxxx touchscreen (`i2c-0`), physical keys (`mtk-pmic-keys` + GPIO volume), MC34x3 accelerometer (`i2c-1`), EPL259x ALS/proximity (`i2c-1`), and MT6357 vibrator (`mt6357-vibrator`).
-- **Power, thermal & crypto**: HL7005 charger, MT6357 battery/fuel-gauge/RTC/regulators, SPM deep suspend-to-RAM (`mem_sleep_default=deep`) with RTC/key wakeup, CPU/GPU DVFS + thermal zones, EMI bandwidth monitor, TRNG, and HACC crypto.
+- **Power, thermal & crypto**: HL7005 charger, MT6357 battery/fuel-gauge/RTC/regulators (including `vsram_proc` VOSEL mask fix), SPM deep suspend-to-RAM (`mem_sleep_default=deep`) with RTC/key wakeup, `mediatek-cpufreq` (`vproc` + `vsram-proc` tracking), MT6739 DVFSRC/VcoreFS (`dvfsrc-vcore` over SPM+PMIC-WRAP) coupled to PowerVR GPU devfreq (380–570 MHz, 1.11875–1.150 V), thermal zones, EMI bandwidth monitor, TRNG, and HACC crypto.
 
 The mainline `mt6739.dtsi`/board DTS is still WIP; the stock DTB + overlay is
 the reliable path until the mainline DTB boot is made robust.

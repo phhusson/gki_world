@@ -1141,6 +1141,7 @@
 			power-domains = <&scpsys 3>, <&scpsys 4>;
 			power-domain-names = "a", "b";
 			operating-points-v2 = <&gpu_opp_table>;
+			vcore-supply = <&dvfsrc_vcore>;
 			status = "okay";
 		};
 	};
@@ -1187,15 +1188,19 @@
 
 				opp-380000000 {
 					opp-hz = /bits/ 64 <380000000>;
+					opp-microvolt = <1118750>;
 				};
 				opp-450000000 {
 					opp-hz = /bits/ 64 <450000000>;
+					opp-microvolt = <1125000>;
 				};
 				opp-510000000 {
 					opp-hz = /bits/ 64 <510000000>;
+					opp-microvolt = <1137500>;
 				};
 				opp-570000000 {
 					opp-hz = /bits/ 64 <570000000>;
+					opp-microvolt = <1150000>;
 				};
 			};
 		};
@@ -1205,8 +1210,10 @@
 		target = <&cpu0>;
 		__overlay__ {
 			#cooling-cells = <2>;
-			clocks = <&apmixed 0>;
-			cpu-supply = <&mt6357_vproc_reg>;
+			clocks = <&apmixed 0>, <&apmixed 0>;
+			clock-names = "cpu", "intermediate";
+			proc-supply = <&mt6357_vproc_reg>;
+			sram-supply = <&mt6357_vsram_proc_reg>;
 			operating-points-v2 = <&cpu_opp_table>;
 			clock-latency-ns = <100000>;
 		};
@@ -1216,8 +1223,10 @@
 		target = <&cpu1>;
 		__overlay__ {
 			#cooling-cells = <2>;
-			clocks = <&apmixed 0>;
-			cpu-supply = <&mt6357_vproc_reg>;
+			clocks = <&apmixed 0>, <&apmixed 0>;
+			clock-names = "cpu", "intermediate";
+			proc-supply = <&mt6357_vproc_reg>;
+			sram-supply = <&mt6357_vsram_proc_reg>;
 			operating-points-v2 = <&cpu_opp_table>;
 			clock-latency-ns = <100000>;
 		};
@@ -1227,8 +1236,10 @@
 		target = <&cpu2>;
 		__overlay__ {
 			#cooling-cells = <2>;
-			clocks = <&apmixed 0>;
-			cpu-supply = <&mt6357_vproc_reg>;
+			clocks = <&apmixed 0>, <&apmixed 0>;
+			clock-names = "cpu", "intermediate";
+			proc-supply = <&mt6357_vproc_reg>;
+			sram-supply = <&mt6357_vsram_proc_reg>;
 			operating-points-v2 = <&cpu_opp_table>;
 			clock-latency-ns = <100000>;
 		};
@@ -1238,8 +1249,10 @@
 		target = <&cpu3>;
 		__overlay__ {
 			#cooling-cells = <2>;
-			clocks = <&apmixed 0>;
-			cpu-supply = <&mt6357_vproc_reg>;
+			clocks = <&apmixed 0>, <&apmixed 0>;
+			clock-names = "cpu", "intermediate";
+			proc-supply = <&mt6357_vproc_reg>;
+			sram-supply = <&mt6357_vsram_proc_reg>;
 			operating-points-v2 = <&cpu_opp_table>;
 			clock-latency-ns = <100000>;
 		};
@@ -1399,6 +1412,27 @@
 			iommus = <&m4u 32>, <&m4u 33>, <&m4u 34>, <&m4u 35>,
 				 <&m4u 36>, <&m4u 39>, <&m4u 40>, <&m4u 41>,
 				 <&m4u 42>; /* LARB1: VENC_MC..VENC_REF_CHROMA */
+		};
+	};
+
+	/* DVFSRC (VcoreFS): hardware DDR + vcore OPP arbiter (0x10012000) */
+	fragment@64 {
+		target-path = "/dvfsrc_top@10012000";
+		__overlay__ {
+			compatible = "mediatek,mt6739-dvfsrc";
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			dvfsrc-regulator {
+				compatible = "mediatek,mt6739-dvfsrc-regulator";
+
+				dvfsrc_vcore: dvfsrc-vcore {
+					regulator-name = "dvfsrc-vcore";
+					regulator-min-microvolt = <1118750>;
+					regulator-max-microvolt = <1150000>;
+					regulator-always-on;
+				};
+			};
 		};
 	};
 };
