@@ -25,7 +25,7 @@ local changes other ports keep in `.kernel/v7.3.6` never leak in.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DTS_DEFINES` | `FBX_RPM_REGULATORS FBX_UFS FBX_PMICS FBX_I2C FBX_CPUFREQ` | optional DT blocks (`FBX_GPU`, `FBX_WIFI` are off by default) |
+| `DTS_DEFINES` | `FBX_RPM_REGULATORS FBX_UFS FBX_PMICS FBX_I2C FBX_CPUFREQ FBX_BT` | optional DT blocks (`FBX_GPU`, `FBX_WIFI` are off by default) |
 | `EXTRA_CMDLINE` | empty | appended to the kernel cmdline |
 | `FBX_FW` | `~/tmp/fbx7hd-fw` | tree copied to `/lib/firmware` in the initramfs |
 | `FBX_MSS_FW_DIR` | `qcom/msm8998/oneplus` | firmware-name directory for `mba.mbn`/`modem.mbn` |
@@ -84,11 +84,35 @@ Working:
 - 8 CPUs with cpuidle, CPU DVFS (`qcom-cpufreq-hw` + `qcom-cpr3` + `qcom_spm`,
   `schedutil`, verified hardware scaling 300–1900.8 MHz on Silver and
   300–2361.6 MHz on Gold with closed-loop CPRh voltage scaling on SAW4),
-  thermal zones (`tsens`, `thermal_zone0..18`), `/dev/hwrng`;
+  ARMv8 CPU PMU (`arm,armv8-pmuv3`, GIC PPI 6, 7 counters on CPUs 0–7, verified
+  hardware counters + overflow sampling IRQs on both Silver and Gold clusters),
+  SoC thermal zones (`tsens`, `thermal_zone0..18`);
+- `qcom-socinfo` (`/sys/devices/soc0`: `Snapdragon`, `APQ8098`, `soc_id=319`,
+  `revision=2.1`, `serial_number=2369662923`);
 - USB2 peripheral (adb via FunctionFS), APSS watchdog with host heartbeat;
 - UFS (SK hynix `H28S6D302BMR`, `265.8 MB/s` read);
 - PM8998 RPM regulators, PM8005 (`s1` at `752 mV`), SPMI/PON (`pm8941_pwrkey`);
-- PM8998 RTC (`/dev/rtc0`), PM8998 VADC (`iio:device0`, `die_temp`);
+- PM8998 RTC (`/dev/rtc0`), PM8998 VADC (`iio:device0`: `die_temp`, `xo_therm`,
+  `msm_therm`, `quiet_therm`, `vph_pwr`, `vcoin`; `amux_thm2`/`3`/`4` are
+  unpopulated on the SoM);
+- PM8998 thermal sensors & alarms: `pm8998_temp` (`pm8998-thermal`, IRQ
+  `temp-alarm`) and `pm8998_adc_tm` (`xo-thermal`, `msm-thermal`,
+  `quiet-thermal`, IRQ `pm-adc-tm5`);
+- Hardware crypto: ARMv8 Crypto Extensions (`aes`, `pmull`, `sha1`, `sha2`,
+  `crc32`) via built-in `*-aes-ce` (`cbc`/`ctr`/`ecb`/`xts`/`ccm`/`gcm`),
+  `sha{1,256,512}-lib`, `crc32{,c}-lib`, plus `AF_ALG` userspace crypto API
+  (verified NIST vectors through `cbc-aes-ce`, `sha1-lib`, `sha256-lib`).
+  (Upstream v7.3 marks `CRYPTO_DEV_QCE` `BROKEN` due to TZ races and lower
+  throughput than ARMv8 CE; `qcom,prng-ee` has no TRNG support in `qcom-rng`,
+  and UFS ICE on MSM8998 is v2.x while mainline `qcom-ice` requires v3+.)
+- WCN3990 Bluetooth (`blsp1_uart3` / `qcom,wcn3990-bt` / `hci_qca`, `hci0`):
+  downloads `qca/crbtfw21.tlv` + `qca/crnv21.bin` (`.zst` supported via
+  `CONFIG_FW_LOADER_COMPRESS_ZSTD`, copied from host `/lib/firmware/qca` when
+  not in `FBX_FW`), `QCA SOC Version 0x40010214`, `ROM 0x201`, `3.2 Mbps` UART,
+  verified live over-the-air BLE scan (`gkiw-bt uscan 5`).  Because `crnv21.bin`
+  carries the default placeholder address (`39:90:21:64:07:00`), `btqca` sets
+  `HCI_QUIRK_USE_BDADDR_PROPERTY` until a public BD address is supplied via DT
+  `local-bd-address` or `MGMT_OP_SET_PUBLIC_ADDRESS`.
 - GPIOs: `gpiochip0` (TLMM, 150), `gpiochip1` (PM8998, 26), `gpiochip2` (PM8005, 4);
 - `qcom_stats` (`/sys/kernel/debug/qcom_stats/{vlow,vmin}`);
 - BLSP I2C (PIO mode, all scan empty on the bare SoM):

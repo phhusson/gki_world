@@ -91,10 +91,10 @@ if grep -q '^CONFIG_STRICT_DEVMEM=y' "$KERNEL/.config"; then
 	exit 1
 fi
 
-# DTS_DEFINES="FBX_RPM_REGULATORS FBX_UFS FBX_PMICS FBX_I2C FBX_CPUFREQ" (optional: FBX_GPU, FBX_WIFI)
+# DTS_DEFINES="FBX_RPM_REGULATORS FBX_UFS FBX_PMICS FBX_I2C FBX_CPUFREQ FBX_BT" (optional: FBX_GPU, FBX_WIFI)
 FBX_MSS_FW_DIR=${FBX_MSS_FW_DIR:-qcom/msm8998/oneplus}
 {
-	for d in ${DTS_DEFINES-FBX_RPM_REGULATORS FBX_UFS FBX_PMICS FBX_I2C FBX_CPUFREQ}; do
+	for d in ${DTS_DEFINES-FBX_RPM_REGULATORS FBX_UFS FBX_PMICS FBX_I2C FBX_CPUFREQ FBX_BT}; do
 		echo "#define $d"
 	done
 	echo "#define FBX_MSS_FW_MBA \"$FBX_MSS_FW_DIR/mba.mbn\""
@@ -152,14 +152,24 @@ done
 cp "$ROOT/global/harness/linux/pet-wdt.sh" "$R/bin/pet-wdt"
 cp "$ROOT/global/harness/linux/logcat.sh" "$R/bin/logcat"
 "$CC" -static -O2 -s -o "$R/bin/i2cscan" "$ROOT/global/harness/linux/i2cscan.c"
+"$CC" -static -O2 -s -o "$R/bin/gkiw-bt" "$ROOT/global/harness/linux/gkiw-bt.c"
 cp "$DEV/linux/boot.sh" "$R/etc/gkiw/boot.sh"
 cp "$ROOT/global/harness/linux/gkiw-wifi-up.sh" "$R/bin/gkiw-wifi-up"
 cp "$ROOT/global/harness/linux/gkiw-wifi-dhcpc.sh" "$R/bin/gkiw-wifi-dhcpc"
 chmod +x "$R/init" "$R/bin/busybox" "$R/bin/gkiw-adbd" "$R/bin/pet-wdt" \
-	"$R/bin/logcat" "$R/bin/i2cscan" "$R/bin/gkiw-wifi-up" "$R/bin/gkiw-wifi-dhcpc"
+	"$R/bin/logcat" "$R/bin/i2cscan" "$R/bin/gkiw-bt" "$R/bin/gkiw-wifi-up" "$R/bin/gkiw-wifi-dhcpc"
 
 if [ -d "$FBX_FW" ]; then
 	cp -a "$FBX_FW"/. "$R/lib/firmware/"
+fi
+# WCN3990 Bluetooth firmware from host linux-firmware if not already provided.
+if [ ! -e "$R/lib/firmware/qca/crbtfw21.tlv" ] &&
+   [ ! -e "$R/lib/firmware/qca/crbtfw21.tlv.zst" ] &&
+   [ -d /lib/firmware/qca ]; then
+	mkdir -p "$R/lib/firmware/qca"
+	for f in /lib/firmware/qca/crbtfw*.tlv* /lib/firmware/qca/crnv*.bin*; do
+		[ -e "$f" ] && cp -L "$f" "$R/lib/firmware/qca/"
+	done
 fi
 
 WIFI_ENV=${WIFI_ENV:-$HOME/.config/gkiw/wifi.env}

@@ -87,6 +87,11 @@
 			     <GIC_SPI 4 IRQ_TYPE_LEVEL_HIGH>;
 		timeout-sec = <25>;
 	};
+
+	pmu {
+		compatible = "arm,armv8-pmuv3";
+		interrupts = <GIC_PPI 6 IRQ_TYPE_LEVEL_HIGH>;
+	};
 };
 
 #ifdef FBX_RPM_REGULATORS
@@ -170,6 +175,7 @@
 		vreg_l7a_1p8: l7 {
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
+			regulator-allow-set-load;
 		};
 
 		vreg_l8a_1p2: l8 {
@@ -220,6 +226,7 @@
 		vreg_l17a_1p3: l17 {
 			regulator-min-microvolt = <1304000>;
 			regulator-max-microvolt = <1304000>;
+			regulator-allow-set-load;
 		};
 
 		vreg_l18a_2p7: l18 {
@@ -263,6 +270,7 @@
 		vreg_l25a_3p3: l25 {
 			regulator-min-microvolt = <3104000>;
 			regulator-max-microvolt = <3312000>;
+			regulator-allow-set-load;
 		};
 
 		vreg_l26a_1p2: l26 {
@@ -343,6 +351,121 @@
 	};
 };
 
+&pm8998_adc {
+	channel@4c {
+		reg = <ADC5_XO_THERM_100K_PU>;
+		label = "xo_therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+	};
+
+	channel@4d {
+		reg = <ADC5_AMUX_THM1_100K_PU>;
+		label = "msm_therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+	};
+
+	channel@51 {
+		reg = <ADC5_AMUX_THM5_100K_PU>;
+		label = "quiet_therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+	};
+
+	channel@83 {
+		reg = <ADC5_VPH_PWR>;
+		label = "vph_pwr";
+		qcom,hw-settle-time = <200>;
+	};
+
+	channel@85 {
+		reg = <ADC5_VCOIN>;
+		label = "vcoin";
+		qcom,hw-settle-time = <200>;
+	};
+};
+
+&pm8998_adc_tm {
+	status = "okay";
+
+	xo-thermistor@1 {
+		reg = <1>;
+		io-channels = <&pm8998_adc ADC5_XO_THERM_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+
+	msm-thermistor@2 {
+		reg = <2>;
+		io-channels = <&pm8998_adc ADC5_AMUX_THM1_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+
+	quiet-thermistor@3 {
+		reg = <3>;
+		io-channels = <&pm8998_adc ADC5_AMUX_THM5_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+};
+
+/ {
+	thermal-zones {
+		xo-thermal {
+			thermal-sensors = <&pm8998_adc_tm 1>;
+
+			trips {
+				xo-alert0 {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+				xo-crit {
+					temperature = <125000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+		};
+
+		msm-thermal {
+			thermal-sensors = <&pm8998_adc_tm 2>;
+
+			trips {
+				msm-alert0 {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+				msm-crit {
+					temperature = <125000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+		};
+
+		quiet-thermal {
+			thermal-sensors = <&pm8998_adc_tm 3>;
+
+			trips {
+				quiet-alert0 {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+				quiet-crit {
+					temperature = <125000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+		};
+	};
+};
+
 /*
  * UFS: SK hynix H28S6D302BMR, 32 GB (supplies are set above).
  */
@@ -404,6 +527,38 @@
 	/* Secure-world owned pins (same set as the other msm8998 boards). */
 	gpio-reserved-ranges = <0 4>, <81 4>;
 };
+
+#if defined(FBX_BT) && defined(FBX_RPM_REGULATORS)
+/*
+ * WCN3990 Bluetooth over BLSP1 UART3 (serdev).  Unlike WCN3990 WiFi, BT runs
+ * directly on the WCN3990 chip using Qualcomm-signed crbtfw/crnv firmware.
+ */
+&blsp1_uart3 {
+	status = "okay";
+
+	bluetooth {
+		compatible = "qcom,wcn3990-bt";
+
+		vddio-supply = <&vreg_s4a_1p8>;
+		vddxo-supply = <&vreg_l7a_1p8>;
+		vddrf-supply = <&vreg_l17a_1p3>;
+		vddch0-supply = <&vreg_l25a_3p3>;
+		max-speed = <3200000>;
+	};
+};
+
+&blsp1_uart3_on {
+	rx-pins {
+		/delete-property/ bias-disable;
+		bias-pull-up;
+	};
+
+	cts-pins {
+		/delete-property/ bias-disable;
+		bias-pull-down;
+	};
+};
+#endif
 
 #if defined(FBX_WIFI) && defined(FBX_RPM_REGULATORS)
 /*
