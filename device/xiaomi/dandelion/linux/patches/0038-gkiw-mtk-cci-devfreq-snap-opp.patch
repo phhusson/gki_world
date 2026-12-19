@@ -1,0 +1,25 @@
+diff --git a/drivers/devfreq/mtk-cci-devfreq.c b/drivers/devfreq/mtk-cci-devfreq.c
+index 4c22be728..b7df72118 100644
+--- a/drivers/devfreq/mtk-cci-devfreq.c
++++ b/drivers/devfreq/mtk-cci-devfreq.c
+@@ -152,6 +152,12 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
+ 
+ 	voltage = dev_pm_opp_get_voltage(opp);
+ 	dev_pm_opp_put(opp);
++	*freq = opp_rate;
++
++	if (drv->pre_freq == opp_rate) {
++		ret = 0;
++		goto out_unlock;
++	}
+ 
+ 	pre_voltage = regulator_get_voltage(drv->proc_reg);
+ 	if (pre_voltage < 0) {
+@@ -423,6 +429,7 @@ static const struct mtk_ccifreq_platform_data mt8186_platform_data = {
+ };
+ 
+ static const struct of_device_id mtk_ccifreq_machines[] = {
++	{ .compatible = "mediatek,mt6765-cci", .data = &mt8186_platform_data },
+ 	{ .compatible = "mediatek,mt8183-cci", .data = &mt8183_platform_data },
+ 	{ .compatible = "mediatek,mt8186-cci", .data = &mt8186_platform_data },
+ 	{ },

@@ -28,10 +28,10 @@ index 81856512d..bdda267d2 100644
  obj-$(CONFIG_BT_NXPUART)	+= btnxpuart.o
 diff --git a/drivers/bluetooth/mt6765_bt.c b/drivers/bluetooth/mt6765_bt.c
 new file mode 100644
-index 000000000..9461a1a74
+index 000000000..4608d1736
 --- /dev/null
 +++ b/drivers/bluetooth/mt6765_bt.c
-@@ -0,0 +1,419 @@
+@@ -0,0 +1,446 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MediaTek MT6765 CONNSYS/CONNAC1 Bluetooth HCI over BTIF (PIO + STP) driver.
@@ -275,8 +275,8 @@ index 000000000..9461a1a74
 +	if (!wait_for_completion_timeout(&b->wmt_done,
 +					 msecs_to_jiffies(timeout_ms))) {
 +		b->wmt_waiting = false;
-+		dev_warn(b->dev, "WMT op=0x%02x timeout (LSR=0x%x)\n",
-+			 op, readl(b->btif + BTIF_LSR));
++		dev_dbg(b->dev, "WMT op=0x%02x timeout (LSR=0x%x)\n",
++			op, readl(b->btif + BTIF_LSR));
 +		mutex_unlock(&b->wmt_lock);
 +		return -ETIMEDOUT;
 +	}
@@ -292,12 +292,39 @@ index 000000000..9461a1a74
 +{
 +	u8 param[2] = { 0x00, on ? 0x01 : 0x00 }; /* subsys 0 = BT */
 +	u8 evt[16];
-+	int elen;
++	int elen, attempt, max_attempts = on ? 20 : 1;
++	int timeout_ms = on ? 500 : 2000;
 +
-+	elen = mt6765_wmt_cmd(b, WMT_OP_FUNC_CTRL, param, sizeof(param),
-+			      evt, sizeof(evt), 3000);
-+	if (elen < 0)
++	/*
++	 * CONNSYS is booted asynchronously by mt6765-wifi (finishes ~4.6s
++	 * after boot).  Avoid sending WMT traffic while firmware/patch loading
++	 * is still in flight, then retry briefly if CONNSYS is still starting.
++	 */
++	if (on) {
++		s64 boot_ms = ktime_to_ms(ktime_get_boottime());
++
++		if (boot_ms < 6000) {
++			dev_info(b->dev, "waiting %lld ms for CONNSYS boot\n",
++				 6000 - boot_ms);
++			msleep(6000 - boot_ms);
++		}
++	}
++
++	for (attempt = 0; attempt < max_attempts; attempt++) {
++		elen = mt6765_wmt_cmd(b, WMT_OP_FUNC_CTRL, param, sizeof(param),
++				      evt, sizeof(evt), timeout_ms);
++		if (elen != -ETIMEDOUT)
++			break;
++		if (on && attempt == 0)
++			dev_info(b->dev, "waiting for CONNSYS WMT ready\n");
++		if (on && attempt + 1 < max_attempts)
++			msleep(250);
++	}
++	if (elen < 0) {
++		dev_warn(b->dev, "WMT FUNC_CTRL BT %s failed: %d (LSR=0x%x)\n",
++			 on ? "ON" : "OFF", elen, readl(b->btif + BTIF_LSR));
 +		return elen;
++	}
 +
 +	dev_info(b->dev, "WMT FUNC_CTRL BT %s evt len=%d: %*ph\n",
 +		 on ? "ON" : "OFF", elen, elen, evt);
