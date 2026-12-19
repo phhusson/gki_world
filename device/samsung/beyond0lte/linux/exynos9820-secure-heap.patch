@@ -24,10 +24,10 @@ index 974467791..655b8d808 100644
 +obj-$(CONFIG_DMABUF_HEAPS_EXYNOS9820_SECURE) += exynos9820_secure_heap.o
 diff --git a/drivers/dma-buf/heaps/exynos9820_secure_heap.c b/drivers/dma-buf/heaps/exynos9820_secure_heap.c
 new file mode 100644
-index 000000000..dfae4cfb7
+index 000000000..a3ed2fa14
 --- /dev/null
 +++ b/drivers/dma-buf/heaps/exynos9820_secure_heap.c
-@@ -0,0 +1,441 @@
+@@ -0,0 +1,603 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Exynos9820 secure DMA-BUF heaps (PPMPU)
@@ -47,6 +47,7 @@ index 000000000..dfae4cfb7
 +#include <linux/err.h>
 +#include <linux/genalloc.h>
 +#include <linux/log2.h>
++#include <linux/miscdevice.h>
 +#include <linux/mm.h>
 +#include <linux/module.h>
 +#include <linux/of.h>
@@ -54,7 +55,28 @@ index 000000000..dfae4cfb7
 +#include <linux/scatterlist.h>
 +#include <linux/slab.h>
 +#include <linux/spinlock.h>
++#include <linux/uaccess.h>
 +#include <asm/cacheflush.h>
++
++#define EXYNOS_SVP_IOC_MAGIC		'S'
++
++struct exynos_svp_buf_info {
++	s32 fd;
++	u32 prot_id;
++	u32 iova;
++	u32 size;
++	u64 phys;
++};
++
++struct exynos_svp_staging_info {
++	u64 phys;
++	u32 size;
++	u32 pad;
++};
++
++#define EXYNOS_SVP_IOC_GET_INFO		_IOWR(EXYNOS_SVP_IOC_MAGIC, 1, struct exynos_svp_buf_info)
++#define EXYNOS_SVP_IOC_ALLOC_STAGING	_IOWR(EXYNOS_SVP_IOC_MAGIC, 2, struct exynos_svp_staging_info)
++#define EXYNOS_SVP_IOC_FLUSH_STAGING	_IOW(EXYNOS_SVP_IOC_MAGIC, 3, struct exynos_svp_staging_info)
 +
 +#define ION_SECURE_DMA_BASE		0x80000000UL
 +#define ION_SECURE_DMA_END		0xd8000000UL
@@ -269,6 +291,140 @@ index 000000000..dfae4cfb7
 +	.mmap = exynos_secure_mmap,
 +};
 +
++struct exynos_svp_file {
++	void *staging_va;
++	phys_addr_t staging_pa;
++	size_t staging_size;
++	struct mutex lock;
++};
++
++static int exynos_svp_open(struct inode *inode, struct file *file)
++{
++	struct exynos_svp_file *sf;
++
++	sf = kzalloc(sizeof(*sf), GFP_KERNEL);
++	if (!sf)
++		return -ENOMEM;
++	mutex_init(&sf->lock);
++	file->private_data = sf;
++	return 0;
++}
++
++static int exynos_svp_release(struct inode *inode, struct file *file)
++{
++	struct exynos_svp_file *sf = file->private_data;
++
++	if (sf->staging_va)
++		free_pages_exact(sf->staging_va, sf->staging_size);
++	kfree(sf);
++	return 0;
++}
++
++static int exynos_svp_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	struct exynos_svp_file *sf = file->private_data;
++	unsigned long size = vma->vm_end - vma->vm_start;
++
++	if (!sf->staging_va || size > sf->staging_size)
++		return -EINVAL;
++	return remap_pfn_range(vma, vma->vm_start,
++			       sf->staging_pa >> PAGE_SHIFT,
++			       size, vma->vm_page_prot);
++}
++
++static long exynos_svp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct exynos_svp_file *sf = file->private_data;
++
++	switch (cmd) {
++	case EXYNOS_SVP_IOC_GET_INFO: {
++		struct exynos_svp_buf_info info;
++		struct exynos_secure_buffer *buf;
++		struct dma_buf *dmabuf;
++
++		if (copy_from_user(&info, (void __user *)arg, sizeof(info)))
++			return -EFAULT;
++		dmabuf = dma_buf_get(info.fd);
++		if (IS_ERR(dmabuf))
++			return PTR_ERR(dmabuf);
++		if (dmabuf->ops != &exynos_secure_buf_ops) {
++			dma_buf_put(dmabuf);
++			return -EINVAL;
++		}
++		buf = dmabuf->priv;
++		info.phys = buf->phys;
++		info.iova = buf->sec_iova;
++		info.size = buf->len;
++		info.prot_id = buf->heap->prot_id;
++		dma_buf_put(dmabuf);
++		if (copy_to_user((void __user *)arg, &info, sizeof(info)))
++			return -EFAULT;
++		return 0;
++	}
++	case EXYNOS_SVP_IOC_ALLOC_STAGING: {
++		struct exynos_svp_staging_info st;
++		size_t sz;
++
++		if (copy_from_user(&st, (void __user *)arg, sizeof(st)))
++			return -EFAULT;
++		sz = PAGE_ALIGN(st.size);
++		if (!sz || sz > SZ_8M)
++			return -EINVAL;
++		mutex_lock(&sf->lock);
++		if (sf->staging_va)
++			free_pages_exact(sf->staging_va, sf->staging_size);
++		sf->staging_va = alloc_pages_exact(sz, GFP_KERNEL | GFP_DMA32 | __GFP_ZERO);
++		if (!sf->staging_va) {
++			sf->staging_size = 0;
++			mutex_unlock(&sf->lock);
++			return -ENOMEM;
++		}
++		sf->staging_size = sz;
++		sf->staging_pa = virt_to_phys(sf->staging_va);
++		st.phys = sf->staging_pa;
++		st.size = sz;
++		mutex_unlock(&sf->lock);
++		if (copy_to_user((void __user *)arg, &st, sizeof(st)))
++			return -EFAULT;
++		return 0;
++	}
++	case EXYNOS_SVP_IOC_FLUSH_STAGING: {
++		struct exynos_svp_staging_info st;
++		size_t sz;
++
++		if (copy_from_user(&st, (void __user *)arg, sizeof(st)))
++			return -EFAULT;
++		mutex_lock(&sf->lock);
++		if (!sf->staging_va) {
++			mutex_unlock(&sf->lock);
++			return -EINVAL;
++		}
++		sz = st.size && st.size <= sf->staging_size ? st.size : sf->staging_size;
++		dcache_clean_inval_poc((unsigned long)sf->staging_va,
++				       (unsigned long)sf->staging_va + sz);
++		mutex_unlock(&sf->lock);
++		return 0;
++	}
++	default:
++		return -ENOTTY;
++	}
++}
++
++static const struct file_operations exynos_svp_fops = {
++	.owner = THIS_MODULE,
++	.open = exynos_svp_open,
++	.release = exynos_svp_release,
++	.mmap = exynos_svp_mmap,
++	.unlocked_ioctl = exynos_svp_ioctl,
++};
++
++static struct miscdevice exynos_svp_misc = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "exynos_svp",
++	.fops = &exynos_svp_fops,
++};
++
++
 +static struct dma_buf *exynos_secure_allocate(struct dma_heap *heap,
 +					      unsigned long len,
 +					      u32 fd_flags,
@@ -460,6 +616,12 @@ index 000000000..dfae4cfb7
 +		g_iova_pool = NULL;
 +		return -ENODEV;
 +	}
++
++	ret = misc_register(&exynos_svp_misc);
++	if (ret)
++		pr_err("failed to register /dev/exynos_svp: %d\n", ret);
++	else
++		pr_info("registered /dev/exynos_svp\n");
 +
 +	return 0;
 +}

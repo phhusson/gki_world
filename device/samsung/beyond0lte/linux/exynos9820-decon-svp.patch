@@ -1,0 +1,102 @@
+From 2aa3a897c0781666710d6e97303955c9842a12e4 Mon Sep 17 00:00:00 2001
+From: dev <dev@example.com>
+Date: Sat, 19 Dec 2026 20:16:32 +0100
+Subject: [PATCH] exynos9820: svp: end-to-end secure H.264 decode +
+ /dev/exynos_svp + DECON TZPC
+
+---
+ drivers/gpu/drm/exynos/exynos9820_drm_decon.c | 49 +++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
+index 01f9a407a..4d8a3ecdd 100644
+--- a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
++++ b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
+@@ -14,6 +14,7 @@
+  * Copyright (C) 2026 Artur Szafraniec <ganggg111@gmail.com>
+  */
+ 
++#include <linux/arm-smccc.h>
+ #include <linux/clk.h>
+ #include <linux/component.h>
+ #include <linux/debugfs.h>
+@@ -99,6 +100,7 @@ struct exynos9820_decon {
+ 	void __iomem *dpp_regs[DECON_WINDOWS_NR];	/* DPP per channel */
+ 	u32 dpp_ch[DECON_WINDOWS_NR];			/* WIN_CHMAP channel */
+ 	int plane_win[DECON_WINDOWS_NR];		/* assigned HW window, -1 if off */
++	unsigned long sec_prot_mask;			/* TZPC-protected DPP channels */
+ 	u32 win_dirty;					/* windows to shadow-update */
+ 	struct clk_bulk_data clks[DECON_NR_CLOCKS];
+ 	/* set before any interrupt source is enabled, see decon_atomic_enable() */
+@@ -132,6 +134,49 @@ static void decon_write_mask(struct exynos9820_decon *decon, u32 reg, u32 val,
+ 
+ /* ----------------------------------------------------------------- IDMA */
+ 
++#define SMC_PROTECTION_SET		0x82002010
++#define SMC_PROTECTION_ENABLE		1
++#define SMC_PROTECTION_DISABLE		0
++#define EXYNOS_SEC_IOVA_BASE		0x80000000U
++#define EXYNOS_SEC_IOVA_END		0xd8000000U
++
++static const u32 decon_dpp_prot_id[DECON_WINDOWS_NR] = {
++	[0] = 3,  /* PROT_GF0 */
++	[1] = 4,  /* PROT_GF1 */
++	[2] = 5,  /* PROT_VG */
++	[3] = 6,  /* PROT_VGF */
++	[4] = 9,  /* PROT_VGS */
++	[5] = 10, /* PROT_VGRFS */
++};
++
++static void decon_set_ch_prot(struct exynos9820_decon *decon,
++			      unsigned int ch_idx, bool secure)
++{
++	struct arm_smccc_res res = {};
++	bool cur;
++
++	if (ch_idx >= DECON_WINDOWS_NR)
++		return;
++	cur = test_bit(ch_idx, &decon->sec_prot_mask);
++	if (cur == secure)
++		return;
++
++	arm_smccc_smc(SMC_PROTECTION_SET, 0, decon_dpp_prot_id[ch_idx],
++		      secure ? SMC_PROTECTION_ENABLE : SMC_PROTECTION_DISABLE,
++		      0, 0, 0, 0, &res);
++	if (res.a0 != 0) {
++		dev_err(decon->dev, "SMC_PROTECTION_SET(ch=%u prot=%u en=%d) failed: 0x%lx\n",
++			ch_idx, decon_dpp_prot_id[ch_idx], secure, res.a0);
++		return;
++	}
++	if (secure)
++		set_bit(ch_idx, &decon->sec_prot_mask);
++	else
++		clear_bit(ch_idx, &decon->sec_prot_mask);
++	dev_info(decon->dev, "DPP ch=%u (%s) TZPC protection %s\n",
++		 ch_idx, decon_channels[ch_idx].name, secure ? "enabled" : "disabled");
++}
++
+ static void decon_idma_write_mask(struct exynos9820_decon *decon,
+ 				  unsigned int win, u32 reg, u32 val, u32 mask)
+ {
+@@ -619,7 +664,10 @@ static void decon_idma_setup(struct exynos9820_decon *decon, unsigned int ch_idx
+ 	{
+ 		u32 addr0 = lower_32_bits(exynos_drm_fb_dma_addr(fb, 0));
+ 		u32 stride_px = fb->pitches[0] / fb->format->cpp[0];
++		bool is_sec = (addr0 >= EXYNOS_SEC_IOVA_BASE &&
++			       addr0 < EXYNOS_SEC_IOVA_END);
+ 
++		decon_set_ch_prot(decon, ch_idx, is_sec);
+ 		writel(addr0, decon->idma_regs[ch_idx] + IDMA_IN_BASE_ADDR_Y);
+ 		if (is_afbc) {
+ 			writel(addr0, decon->idma_regs[ch_idx] + IDMA_IN_BASE_ADDR_C);
+@@ -1517,6 +1565,7 @@ static void decon_disable_plane(struct exynos_drm_crtc *crtc,
+ 					decon->plane_win[ch_idx]);
+ 		decon->plane_win[ch_idx] = -1;
+ 	}
++	decon_set_ch_prot(decon, ch_idx, false);
+ }
+ 
+ static bool no_scanout;
+-- 
+2.53.0
+
