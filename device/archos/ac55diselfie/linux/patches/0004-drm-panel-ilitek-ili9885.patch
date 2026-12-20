@@ -33,10 +33,10 @@ index 3b523cf37..f178d4919 100644
  obj-$(CONFIG_DRM_PANEL_JADARD_JD9365DA_H3) += panel-jadard-jd9365da-h3.o
 diff --git a/drivers/gpu/drm/panel/panel-ilitek-ili9885.c b/drivers/gpu/drm/panel/panel-ilitek-ili9885.c
 new file mode 100644
-index 000000000..09906cdc1
+index 000000000..9362c6602
 --- /dev/null
 +++ b/drivers/gpu/drm/panel/panel-ilitek-ili9885.c
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,404 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Ilitek ILI9885 MIPI-DSI video-mode panel driver.
@@ -265,9 +265,16 @@ index 000000000..09906cdc1
 +	return 0;
 +}
 +
++/*
++ * QMS-style variable refresh rate modes: all share the exact same pixel clock
++ * (182.729 MHz, 1096 Mbps/lane, verified clean at 75 Hz), horizontal timings,
++ * vsync pulse (8), and vertical back porch (16).  Refresh rate is varied
++ * purely by extending the vertical front porch (vfp), avoiding DSI PLL relock
++ * and panel re-init.
++ */
 +static const struct drm_display_mode ili9885_modes[] = {
 +	{
-+		.clock = 146183,
++		.clock = 182729,	/* 75.00 Hz (vfp = 24) */
 +		.hdisplay = 1080,
 +		.hsync_start = 1080 + 70,
 +		.hsync_end = 1080 + 70 + 18,
@@ -279,15 +286,63 @@ index 000000000..09906cdc1
 +		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
 +	},
 +	{
-+		.clock = 182729,	/* 75 Hz (1096 Mbps/lane, verified clean) */
++		.clock = 182729,	/* 60.00 Hz (vfp = 516) */
 +		.hdisplay = 1080,
 +		.hsync_start = 1080 + 70,
 +		.hsync_end = 1080 + 70 + 18,
 +		.htotal = 1080 + 70 + 18 + 70,
 +		.vdisplay = 1920,
-+		.vsync_start = 1920 + 24,
-+		.vsync_end = 1920 + 24 + 8,
-+		.vtotal = 1920 + 24 + 8 + 16,
++		.vsync_start = 1920 + 516,
++		.vsync_end = 1920 + 516 + 8,
++		.vtotal = 1920 + 516 + 8 + 16,
++		.type = DRM_MODE_TYPE_DRIVER,
++	},
++	{
++		.clock = 182729,	/* 50.00 Hz (vfp = 1008) */
++		.hdisplay = 1080,
++		.hsync_start = 1080 + 70,
++		.hsync_end = 1080 + 70 + 18,
++		.htotal = 1080 + 70 + 18 + 70,
++		.vdisplay = 1920,
++		.vsync_start = 1920 + 1008,
++		.vsync_end = 1920 + 1008 + 8,
++		.vtotal = 1920 + 1008 + 8 + 16,
++		.type = DRM_MODE_TYPE_DRIVER,
++	},
++	{
++		.clock = 182729,	/* 48.00 Hz (vfp = 1131) */
++		.hdisplay = 1080,
++		.hsync_start = 1080 + 70,
++		.hsync_end = 1080 + 70 + 18,
++		.htotal = 1080 + 70 + 18 + 70,
++		.vdisplay = 1920,
++		.vsync_start = 1920 + 1131,
++		.vsync_end = 1920 + 1131 + 8,
++		.vtotal = 1920 + 1131 + 8 + 16,
++		.type = DRM_MODE_TYPE_DRIVER,
++	},
++	{
++		.clock = 182729,	/* 30.00 Hz (vfp = 2976) */
++		.hdisplay = 1080,
++		.hsync_start = 1080 + 70,
++		.hsync_end = 1080 + 70 + 18,
++		.htotal = 1080 + 70 + 18 + 70,
++		.vdisplay = 1920,
++		.vsync_start = 1920 + 2976,
++		.vsync_end = 1920 + 2976 + 8,
++		.vtotal = 1920 + 2976 + 8 + 16,
++		.type = DRM_MODE_TYPE_DRIVER,
++	},
++	{
++		.clock = 182729,	/* 24.00 Hz (vfp = 4206) */
++		.hdisplay = 1080,
++		.hsync_start = 1080 + 70,
++		.hsync_end = 1080 + 70 + 18,
++		.htotal = 1080 + 70 + 18 + 70,
++		.vdisplay = 1920,
++		.vsync_start = 1920 + 4206,
++		.vsync_end = 1920 + 4206 + 8,
++		.vtotal = 1920 + 4206 + 8 + 16,
 +		.type = DRM_MODE_TYPE_DRIVER,
 +	},
 +};
