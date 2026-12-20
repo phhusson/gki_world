@@ -1,0 +1,314 @@
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index 0665573e3..57bb2232d 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -7,5 +7,14 @@ obj-$(CONFIG_MTK_PMIC_WRAP) += mtk-pmic-wrap.o
+ obj-$(CONFIG_MTK_REGULATOR_COUPLER) += mtk-regulator-coupler.o
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
++obj-$(CONFIG_MTK_MT6739_VDEC_PROBE) += mt6739-vdec-probe.o
++obj-$(CONFIG_MTK_MT6739_DEVINFO) += mt6739-devinfo.o
++obj-$(CONFIG_MTK_MT6739_LOGSTORE) += mt6739-logstore.o
++obj-$(CONFIG_MTK_MT6739_EMI_BWMON) += mt6739-emi-bwmon.o
++obj-$(CONFIG_MTK_MT6739_CCCI) += mt6739-ccci.o
+ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
+ obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
++obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
++obj-$(CONFIG_MTK_MT6765_SPM) += mt6765-spm.o
++obj-$(CONFIG_MTK_MT6765_SPM) += mt6765-dvfsrc.o
++obj-$(CONFIG_MTK_MT6765_SPM) += mt6765-sspm.o
+diff --git a/drivers/soc/mediatek/mt6765-sspm.c b/drivers/soc/mediatek/mt6765-sspm.c
+new file mode 100644
+index 000000000..16eea6ec4
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6765-sspm.c
+@@ -0,0 +1,289 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Minimal MediaTek MT6765 SSPM (System-level System Power Management)
++ * mailbox driver for bring-up and MCDI handshake inspection.
++ */
++
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/platform_device.h>
++#include <linux/spinlock.h>
++
++#define SSPM_MBOX_MAX			5
++#define SSPM_MBOX_SLOTS			32
++#define SSPM_MBOX_SLOT_SIZE		4
++
++#define MBOX_IN_IRQ_OFS			0x0
++#define MBOX_OUT_IRQ_OFS		0x4
++
++/* IPI_ID_PLATFORM on mbox 0 */
++#define IPI_ID_PLATFORM			0
++#define PLT_INIT			0x504c5401
++
++/* MCDI shared mailbox (mbox 3) slots */
++#define MCDI_MBOX			3
++#define MCDI_MBOX_CLUSTER_0_CAN_OFF	0
++#define MCDI_MBOX_CLUSTER_1_CAN_OFF	1
++#define MCDI_MBOX_BUCK_POWER_OFF_MASK	2
++#define MCDI_MBOX_CLUSTER_0_ATF_DONE	3
++#define MCDI_MBOX_CLUSTER_1_ATF_DONE	4
++#define MCDI_MBOX_PAUSE_ACTION		6
++#define MCDI_MBOX_AVAIL_CPU_MASK	7
++#define MCDI_MBOX_CPU_CLUSTER_PWR_STAT	8
++#define MCDI_MBOX_ACTION_STAT		9
++#define MCDI_MBOX_CLUSTER_0_CNT		10
++#define MCDI_MBOX_CLUSTER_1_CNT		11
++#define MCDI_MBOX_CPU_ISOLATION_MASK	12
++#define MCDI_MBOX_PAUSE_ACK		13
++#define MCDI_MBOX_PENDING_ON_EVENT	14
++#define MCDI_MBOX_PROF_CMD		15
++#define MCDI_MBOX_PROF_CLUSTER		16
++#define MCDI_MBOX_AP_READY		17
++
++struct mt6765_sspm_mbox {
++	void __iomem *base;
++	void __iomem *ctrl;
++	spinlock_t lock;
++};
++
++struct mt6765_sspm {
++	struct device *dev;
++	void __iomem *cfgreg;
++	struct mt6765_sspm_mbox mbox[SSPM_MBOX_MAX];
++	phys_addr_t share_phys;
++	resource_size_t share_size;
++};
++
++static struct mt6765_sspm *g_sspm;
++
++int mt6765_sspm_mbox_read(unsigned int mbox, unsigned int slot, u32 *val);
++int mt6765_sspm_mbox_write(unsigned int mbox, unsigned int slot, u32 val);
++
++int mt6765_sspm_mbox_read(unsigned int mbox, unsigned int slot, u32 *val)
++{
++	if (!g_sspm || mbox >= SSPM_MBOX_MAX || slot >= SSPM_MBOX_SLOTS || !val)
++		return -EINVAL;
++
++	*val = readl(g_sspm->mbox[mbox].base + slot * SSPM_MBOX_SLOT_SIZE);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mt6765_sspm_mbox_read);
++
++int mt6765_sspm_mbox_write(unsigned int mbox, unsigned int slot, u32 val)
++{
++	if (!g_sspm || mbox >= SSPM_MBOX_MAX || slot >= SSPM_MBOX_SLOTS)
++		return -EINVAL;
++
++	writel(val, g_sspm->mbox[mbox].base + slot * SSPM_MBOX_SLOT_SIZE);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mt6765_sspm_mbox_write);
++
++static ssize_t mbox_show(struct device *dev, char *buf, unsigned int idx)
++{
++	struct mt6765_sspm *sspm = dev_get_drvdata(dev);
++	struct mt6765_sspm_mbox *m = &sspm->mbox[idx];
++	ssize_t len = 0;
++	int i;
++
++	len += sysfs_emit_at(buf, len, "in_irq=0x%08x out_irq=0x%08x\n",
++			     readl(m->ctrl + MBOX_IN_IRQ_OFS),
++			     readl(m->ctrl + MBOX_OUT_IRQ_OFS));
++	for (i = 0; i < SSPM_MBOX_SLOTS; i += 4) {
++		len += sysfs_emit_at(buf, len,
++				     "%02d: %08x %08x %08x %08x\n", i,
++				     readl(m->base + (i + 0) * 4),
++				     readl(m->base + (i + 1) * 4),
++				     readl(m->base + (i + 2) * 4),
++				     readl(m->base + (i + 3) * 4));
++	}
++	return len;
++}
++
++#define MBOX_ATTR(n)							\
++static ssize_t mbox##n##_show(struct device *dev,			\
++			      struct device_attribute *attr, char *buf)	\
++{									\
++	return mbox_show(dev, buf, n);					\
++}									\
++static DEVICE_ATTR_RO(mbox##n)
++
++MBOX_ATTR(0);
++MBOX_ATTR(1);
++MBOX_ATTR(2);
++MBOX_ATTR(3);
++MBOX_ATTR(4);
++
++static ssize_t mcdi_show(struct device *dev, struct device_attribute *attr,
++			 char *buf)
++{
++	struct mt6765_sspm *sspm = dev_get_drvdata(dev);
++	void __iomem *b = sspm->mbox[MCDI_MBOX].base;
++
++	return sysfs_emit(buf,
++		"c0_can_off=%u c1_can_off=%u buck_off_mask=0x%x\n"
++		"c0_atf_done=%u c1_atf_done=%u pause_action=%u pause_ack=%u\n"
++		"avail_cpu_mask=0x%x pwr_stat=0x%x action_stat=0x%x\n"
++		"c0_cnt=%u c1_cnt=%u iso_mask=0x%x pending_evt=0x%x\n"
++		"prof_cmd=%u prof_cluster=%u ap_ready=%u\n",
++		readl(b + MCDI_MBOX_CLUSTER_0_CAN_OFF * 4),
++		readl(b + MCDI_MBOX_CLUSTER_1_CAN_OFF * 4),
++		readl(b + MCDI_MBOX_BUCK_POWER_OFF_MASK * 4),
++		readl(b + MCDI_MBOX_CLUSTER_0_ATF_DONE * 4),
++		readl(b + MCDI_MBOX_CLUSTER_1_ATF_DONE * 4),
++		readl(b + MCDI_MBOX_PAUSE_ACTION * 4),
++		readl(b + MCDI_MBOX_PAUSE_ACK * 4),
++		readl(b + MCDI_MBOX_AVAIL_CPU_MASK * 4),
++		readl(b + MCDI_MBOX_CPU_CLUSTER_PWR_STAT * 4),
++		readl(b + MCDI_MBOX_ACTION_STAT * 4),
++		readl(b + MCDI_MBOX_CLUSTER_0_CNT * 4),
++		readl(b + MCDI_MBOX_CLUSTER_1_CNT * 4),
++		readl(b + MCDI_MBOX_CPU_ISOLATION_MASK * 4),
++		readl(b + MCDI_MBOX_PENDING_ON_EVENT * 4),
++		readl(b + MCDI_MBOX_PROF_CMD * 4),
++		readl(b + MCDI_MBOX_PROF_CLUSTER * 4),
++		readl(b + MCDI_MBOX_AP_READY * 4));
++}
++static DEVICE_ATTR_RO(mcdi);
++
++static ssize_t plt_init_store(struct device *dev,
++			      struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct mt6765_sspm *sspm = dev_get_drvdata(dev);
++	struct mt6765_sspm_mbox *m = &sspm->mbox[0];
++	unsigned long flags;
++	int i;
++	u32 ack = 0;
++
++	if (!sspm->share_phys || !sspm->share_size)
++		return -ENODEV;
++
++	spin_lock_irqsave(&m->lock, flags);
++	writel(PLT_INIT, m->base + 0);
++	writel(lower_32_bits(sspm->share_phys), m->base + 4);
++	writel(lower_32_bits(sspm->share_size), m->base + 8);
++	writel(BIT(IPI_ID_PLATFORM), m->ctrl + MBOX_IN_IRQ_OFS);
++
++	for (i = 0; i < 1000; i++) {
++		ack = readl(m->ctrl + MBOX_IN_IRQ_OFS);
++		if (!(ack & BIT(IPI_ID_PLATFORM)))
++			break;
++		udelay(10);
++	}
++	spin_unlock_irqrestore(&m->lock, flags);
++
++	dev_info(dev, "PLT_INIT phys=%pa size=0x%zx in_irq=0x%x after %d polls\n",
++		 &sspm->share_phys, (size_t)sspm->share_size, ack, i);
++	return count;
++}
++static DEVICE_ATTR_WO(plt_init);
++
++static ssize_t mcdi_ready_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct mt6765_sspm *sspm = dev_get_drvdata(dev);
++	void __iomem *b = sspm->mbox[MCDI_MBOX].base;
++	unsigned int val;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &val);
++	if (ret)
++		return ret;
++
++	if (val) {
++		writel(0xff, b + MCDI_MBOX_AVAIL_CPU_MASK * 4);
++		writel(1, b + MCDI_MBOX_AP_READY * 4);
++	} else {
++		writel(0, b + MCDI_MBOX_AP_READY * 4);
++	}
++	return count;
++}
++static DEVICE_ATTR_WO(mcdi_ready);
++
++static struct attribute *mt6765_sspm_attrs[] = {
++	&dev_attr_mbox0.attr,
++	&dev_attr_mbox1.attr,
++	&dev_attr_mbox2.attr,
++	&dev_attr_mbox3.attr,
++	&dev_attr_mbox4.attr,
++	&dev_attr_mcdi.attr,
++	&dev_attr_plt_init.attr,
++	&dev_attr_mcdi_ready.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(mt6765_sspm);
++
++static int mt6765_sspm_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct mt6765_sspm *sspm;
++	struct device_node *rmem_np;
++	struct reserved_mem *rmem;
++	int i;
++
++	sspm = devm_kzalloc(dev, sizeof(*sspm), GFP_KERNEL);
++	if (!sspm)
++		return -ENOMEM;
++
++	sspm->dev = dev;
++	sspm->cfgreg = devm_platform_ioremap_resource_byname(pdev, "cfgreg");
++	if (IS_ERR(sspm->cfgreg))
++		return PTR_ERR(sspm->cfgreg);
++
++	for (i = 0; i < SSPM_MBOX_MAX; i++) {
++		char name[16];
++
++		spin_lock_init(&sspm->mbox[i].lock);
++		snprintf(name, sizeof(name), "mbox%d_base", i);
++		sspm->mbox[i].base = devm_platform_ioremap_resource_byname(pdev, name);
++		if (IS_ERR(sspm->mbox[i].base))
++			return PTR_ERR(sspm->mbox[i].base);
++
++		snprintf(name, sizeof(name), "mbox%d_ctrl", i);
++		sspm->mbox[i].ctrl = devm_platform_ioremap_resource_byname(pdev, name);
++		if (IS_ERR(sspm->mbox[i].ctrl))
++			return PTR_ERR(sspm->mbox[i].ctrl);
++	}
++
++	rmem_np = of_parse_phandle(dev->of_node, "memory-region", 0);
++	if (rmem_np) {
++		rmem = of_reserved_mem_lookup(rmem_np);
++		if (rmem) {
++			sspm->share_phys = rmem->base;
++			sspm->share_size = rmem->size;
++		}
++		of_node_put(rmem_np);
++	}
++
++	platform_set_drvdata(pdev, sspm);
++	g_sspm = sspm;
++
++	dev_info(dev, "MT6765 SSPM ready (share=%pa size=0x%zx)\n",
++		 &sspm->share_phys, (size_t)sspm->share_size);
++	return 0;
++}
++
++static const struct of_device_id mt6765_sspm_of_match[] = {
++	{ .compatible = "mediatek,mt6765-sspm" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, mt6765_sspm_of_match);
++
++static struct platform_driver mt6765_sspm_driver = {
++	.probe = mt6765_sspm_probe,
++	.driver = {
++		.name = "mt6765-sspm",
++		.of_match_table = mt6765_sspm_of_match,
++		.dev_groups = mt6765_sspm_groups,
++	},
++};
++module_platform_driver(mt6765_sspm_driver);
++
++MODULE_DESCRIPTION("Minimal MediaTek MT6765 SSPM mailbox driver");
++MODULE_LICENSE("GPL");
