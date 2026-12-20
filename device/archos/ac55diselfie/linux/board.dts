@@ -21,6 +21,8 @@
 #include <dt-bindings/arm/qcom,ids.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/interconnect/qcom,msm8937.h>
+#include <dt-bindings/interconnect/qcom,rpm-icc.h>
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/soc/qcom,apr.h>
@@ -528,6 +530,11 @@
 	status = "okay";
 };
 
+&mdp {
+	interconnects = <&snoc_mm MAS_MDP RPM_ACTIVE_TAG &bimc SLV_EBI RPM_ACTIVE_TAG>;
+	interconnect-names = "mdp0-mem";
+};
+
 &mdss_dsi0 {
 	status = "okay";
 
@@ -914,6 +921,28 @@
 };
 
 &soc {
+	bimc: interconnect@400000 {
+		compatible = "qcom,msm8937-bimc";
+		reg = <0x00400000 0x5a000>;
+		#interconnect-cells = <2>;
+	};
+
+	pcnoc: interconnect@500000 {
+		compatible = "qcom,msm8937-pcnoc";
+		reg = <0x00500000 0x13080>;
+		#interconnect-cells = <2>;
+	};
+
+	snoc: interconnect@580000 {
+		compatible = "qcom,msm8937-snoc";
+		reg = <0x00580000 0x16080>;
+		#interconnect-cells = <2>;
+
+		snoc_mm: interconnect-snoc {
+			compatible = "qcom,msm8937-snoc-mm";
+			#interconnect-cells = <2>;
+		};
+	};
 	blsp1_spi1: spi@78b5000 {
 		compatible = "qcom,spi-qup-v2.2.1";
 		reg = <0x078b5000 0x600>;
