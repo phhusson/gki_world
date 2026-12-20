@@ -1782,7 +1782,7 @@ static void vterm_feed(struct vterm *t, const uint8_t *buf, size_t len)
  * Rhodium Hardware Input: AZERTY/QWERTY Keyboard + LEDs + Zoom Bar + Touch
  * ============================================================================ */
 
-static bool g_azerty = true; /* French Touch Pro2 default; toggleable via Ctrl+Fn+L or [AZ] pill */
+static bool g_swap_qwerty = false; /* Kernel htc-microp-ksc already emits native FR AZERTY keycodes; true swaps A<->Q, Z<->W */
 static bool g_shift_held = false;
 static int  g_shift_sticky = 0; /* 0=off, 1=one-shot, 2=caps-lock */
 static bool g_fn_held = false;
@@ -1855,58 +1855,69 @@ static void handle_slide(int open)
 	relayout_all();
 }
 
-/* Complete symbol table under Fn (accessible on both AZERTY and QWERTY) */
-static char map_fn_char(uint16_t code)
+/*
+ * Authentic HTC Touch Pro2 French (eT9.Rhodium.040C.kmap.txt) Fn layer:
+ *   - All printed 040C legends match verbatim (1..0, U..P, H..L, N/M, accents).
+ *   - Unprinted Fn keys (T, Y, Q, G, W, X, C, V, B, ',') carry shell symbols
+ *     (~ ` | \ [ ] { } < >) so every ASCII symbol is 1-chord reachable.
+ */
+static const char *map_fn_str(uint16_t code)
 {
 	switch (code) {
-	case KEY_1: return '!';
-	case KEY_2: return '@';
-	case KEY_3: return '#';
-	case KEY_4: return '$';
-	case KEY_5: return '%';
-	case KEY_6: return '^';
-	case KEY_7: return '&';
-	case KEY_8: return '*';
-	case KEY_9: return '(';
-	case KEY_0: return ')';
+	/* Row 1 (printed) */
+	case KEY_1: return "!";
+	case KEY_2: return "@";
+	case KEY_3: return "#";
+	case KEY_4: return "$";
+	case KEY_5: return "%";
+	case KEY_6: return "^";
+	case KEY_7: return "&";
+	case KEY_8: return "*";
+	case KEY_9: return "(";
+	case KEY_0: return ")";
 
-	case KEY_Q: return '~';
-	case KEY_W: return '`';
-	case KEY_E: return '|';
-	case KEY_R: return '\\';
-	case KEY_T: return '/';
-	case KEY_Y: return '-';
-	case KEY_U: return '_';
-	case KEY_I: return '=';
-	case KEY_O: return '+';
-	case KEY_P: return '?';
+	/* Row 2: A Z E R (printed accents), T Y (shell), U I O P (printed) */
+	case KEY_A: return "\xc3\xa0"; /* à */
+	case KEY_Z: return "\xc3\xa8"; /* è */
+	case KEY_E: return "\xe2\x82\xac"; /* € */
+	case KEY_R: return "\xc3\xa9"; /* é */
+	case KEY_T: return "~";
+	case KEY_Y: return "`";
+	case KEY_U: return "+";
+	case KEY_I: return "=";
+	case KEY_O: return "-";
+	case KEY_P: return "_";
 
-	case KEY_A: return '[';
-	case KEY_S: return ']';
-	case KEY_D: return '{';
-	case KEY_F: return '}';
-	case KEY_G: return '<';
-	case KEY_H: return '>';
-	case KEY_J: return ';';
-	case KEY_K: return ':';
-	case KEY_L: return '\'';
+	/* Row 3: Q (shell), S D F (printed accents), G (shell), H J K L (printed) */
+	case KEY_Q: return "|";
+	case KEY_S: return "\xc3\xaa"; /* ê */
+	case KEY_D: return "\xc3\xb4"; /* ô */
+	case KEY_F: return "\xc3\xb9"; /* ù */
+	case KEY_G: return "\\";
+	case KEY_H: return ";";
+	case KEY_J: return ":";
+	case KEY_K: return "'";
+	case KEY_L: return "\"";
 
-	case KEY_Z: return '"';
-	case KEY_X: return ',';
-	case KEY_C: return '.';
-	case KEY_V: return '-';
-	case KEY_B: return '_';
-	case KEY_N: return '/';
-	case KEY_M: return '?';
-	case KEY_COMMA: return ';';
-	case KEY_DOT:   return ':';
-	case KEY_MAIL:  return '|';
-	case KEY_SPACE: return '\t';
-	default: return 0;
+	/* Row 4: W X C V B (shell), N M (printed) */
+	case KEY_W: return "[";
+	case KEY_X: return "]";
+	case KEY_C: return "{";
+	case KEY_V: return "}";
+	case KEY_B: return "<";
+	case KEY_N: return "/";
+	case KEY_M: return "?";
+
+	/* Row 5 */
+	case KEY_COMMA: return ">";
+	case KEY_DOT:   return ":";
+	case KEY_MAIL:  return "|";
+	case KEY_SPACE: return "\t";
+	default: return NULL;
 	}
 }
 
-static char map_base_char(uint16_t code, bool azerty)
+static char map_base_char(uint16_t code, bool swap_qwerty)
 {
 	switch (code) {
 	case KEY_1: return '1';
@@ -1919,8 +1930,8 @@ static char map_base_char(uint16_t code, bool azerty)
 	case KEY_8: return '8';
 	case KEY_9: return '9';
 	case KEY_0: return '0';
-	case KEY_Q: return azerty ? 'a' : 'q';
-	case KEY_W: return azerty ? 'z' : 'w';
+	case KEY_A: return swap_qwerty ? 'q' : 'a';
+	case KEY_Z: return swap_qwerty ? 'w' : 'z';
 	case KEY_E: return 'e';
 	case KEY_R: return 'r';
 	case KEY_T: return 't';
@@ -1929,7 +1940,7 @@ static char map_base_char(uint16_t code, bool azerty)
 	case KEY_I: return 'i';
 	case KEY_O: return 'o';
 	case KEY_P: return 'p';
-	case KEY_A: return azerty ? 'q' : 'a';
+	case KEY_Q: return swap_qwerty ? 'a' : 'q';
 	case KEY_S: return 's';
 	case KEY_D: return 'd';
 	case KEY_F: return 'f';
@@ -1938,7 +1949,7 @@ static char map_base_char(uint16_t code, bool azerty)
 	case KEY_J: return 'j';
 	case KEY_K: return 'k';
 	case KEY_L: return 'l';
-	case KEY_Z: return azerty ? 'w' : 'z';
+	case KEY_W: return swap_qwerty ? 'z' : 'w';
 	case KEY_X: return 'x';
 	case KEY_C: return 'c';
 	case KEY_V: return 'v';
@@ -2040,13 +2051,15 @@ static void handle_key_event(uint16_t code, int value)
 		case KEY_2: switch_tab(1); break;
 		case KEY_3: switch_tab(2); break;
 		case KEY_4: switch_tab(3); break;
+		case KEY_LEFT:  switch_tab((g_cur_tab + MAX_TABS - 1) % MAX_TABS); break;
+		case KEY_RIGHT: switch_tab((g_cur_tab + 1) % MAX_TABS); break;
 		case KEY_R:
 			g_rot = (g_rot == ROT_LAND_CCW) ? ROT_LAND_CW :
 				(g_rot == ROT_LAND_CW)  ? ROT_PORTRAIT : ROT_LAND_CCW;
 			relayout_all();
 			break;
 		case KEY_L:
-			g_azerty = !g_azerty;
+			g_swap_qwerty = !g_swap_qwerty;
 			g_status_dirty = true;
 			break;
 		case KEY_F:
@@ -2083,7 +2096,7 @@ static void handle_key_event(uint16_t code, int value)
 	/* Hardware convenience keys */
 	if (code == KEY_SEND) {
 		if (fn) {
-			g_azerty = !g_azerty;
+			g_swap_qwerty = !g_swap_qwerty;
 			g_status_dirty = true;
 		} else {
 			g_font_idx = (g_font_idx + 1) % NUM_RHODIUM_FONTS;
@@ -2165,11 +2178,24 @@ static void handle_key_event(uint16_t code, int value)
 		seq = fn ? "\x1b[H" : (t->app_cursor ? "\x1bOD" : "\x1b[D");
 		break;
 	default: {
-		char c = 0;
 		if (fn) {
-			c = map_fn_char(code);
+			const char *fs = map_fn_str(code);
+			if (fs) {
+				if (ctrl && strlen(fs) == 1) {
+					char c = fs[0];
+					if (c == '[') c = 0x1b;
+					else if (c == '\\') c = 0x1c;
+					else if (c == ']') c = 0x1d;
+					else if (c == '^') c = 0x1e;
+					else if (c == '_') c = 0x1f;
+					else if (c == '@') c = 0;
+					out[out_len++] = c;
+				} else {
+					seq = fs;
+				}
+			}
 		} else {
-			c = map_base_char(code, g_azerty);
+			char c = map_base_char(code, g_swap_qwerty);
 			if (c && shift) {
 				if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
 				else if (c == ',') c = ';';
@@ -2185,23 +2211,23 @@ static void handle_key_event(uint16_t code, int value)
 				else if (c == '9') c = '(';
 				else if (c == '0') c = ')';
 			}
-		}
-		if (c) {
-			if (ctrl) {
-				if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 1);
-				else if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 1);
-				else if (c == ' ' || c == '@') c = 0;
-				else if (c == '[') c = 0x1b;
-				else if (c == '\\') c = 0x1c;
-				else if (c == ']') c = 0x1d;
-				else if (c == '^') c = 0x1e;
-				else if (c == '_') c = 0x1f;
+			if (c) {
+				if (ctrl) {
+					if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 1);
+					else if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 1);
+					else if (c == ' ' || c == '@') c = 0;
+					else if (c == '[') c = 0x1b;
+					else if (c == '\\') c = 0x1c;
+					else if (c == ']') c = 0x1d;
+					else if (c == '^') c = 0x1e;
+					else if (c == '_') c = 0x1f;
+				}
+				if (g_alt_sticky) {
+					out[out_len++] = '\x1b';
+					g_alt_sticky = false;
+				}
+				out[out_len++] = c;
 			}
-			if (g_alt_sticky) {
-				out[out_len++] = '\x1b';
-				g_alt_sticky = false;
-			}
-			out[out_len++] = c;
 		}
 		break;
 	}
@@ -2330,7 +2356,7 @@ static void render_status_bar(void)
 	}
 
 	/* Quick touch / modifier pills */
-	x = draw_pill(x, g_azerty ? "AZ" : "QW", col_bar_fg, col_bar_active, BTN_LAYOUT);
+	x = draw_pill(x, g_swap_qwerty ? "SWP" : "FR", col_bar_fg, col_bar_active, BTN_LAYOUT);
 	x = draw_pill(x, "CTL", (g_ctrl_held || g_ctrl_sticky) ? col_cursor_fg : col_bar_fg,
 		      (g_ctrl_held || g_ctrl_sticky) ? col_bar_warn : col_bar_active, BTN_CTRL);
 	x = draw_pill(x, "ESC", col_bar_fg, col_bar_active, BTN_ESC);
@@ -2406,14 +2432,14 @@ static void render_help_overlay(void)
 		"  ZOOM BAR: scrollback (alt-screen: PgUp/PgDn) | Fn+Zoom = Backlight",
 		"",
 		"HOTKEYS (Ctrl + Fn + key):",
-		"  1..4 = Switch/spawn tab   F = Font size   R = Rotate   L = AZERTY/QWERTY",
+		"  1..4 or Left/Right = Switch/spawn tab   F = Font   R = Rotate   L = FR/SWP",
 		"  Up/Dn = Backlight +/-     A = Meta/Alt    H = This help",
 		"",
-		"FN SYMBOL MAP (positional):",
-		"  1..0 : ! @ # $ % ^ & * ( )",
-		"  Q..P : ~ ` | \\ / - _ = + ?",
-		"  A..L : [ ] { } < > ; : '     (Fn+BS = Del, Fn+Arrows = PgUp/Dn/Home/End)",
-		"  Z..M : \" , . - _ / ?         (Fn+Space = Tab, Fn+,/. = ;/:)",
+		"FN SYMBOL MAP (HTC Touch Pro2 040C FR + shell extras):",
+		"  1..0 : ! @ # $ % ^ & * ( )      (numbers direct, Shift = symbols)",
+		"  A..P : a` e` EUR e' ~ ` + = - _   (U=+ I== O=- P=_  T=~ Y=`)",
+		"  Q..L : | e^ o^ u` \\ ; : ' \"      (H=; J=: K=' L=\"  Q=| G=\\)",
+		"  W..M : [ ] { } < / ?             (N=/ M=?  Fn+,=> Fn+BS=Del)",
 		"",
 		"Press any key or tap screen to close.",
 	};
@@ -2617,7 +2643,7 @@ static void handle_touch_tap(int lx, int ly)
 				case BTN_TAB1: switch_tab(1); break;
 				case BTN_TAB2: switch_tab(2); break;
 				case BTN_TAB3: switch_tab(3); break;
-				case BTN_LAYOUT: g_azerty = !g_azerty; g_status_dirty = true; break;
+				case BTN_LAYOUT: g_swap_qwerty = !g_swap_qwerty; g_status_dirty = true; break;
 				case BTN_CTRL: g_ctrl_sticky = !g_ctrl_sticky; g_status_dirty = true; break;
 				case BTN_ESC: vterm_write_pty(t, "\x1b", 1); break;
 				case BTN_TABKEY: vterm_write_pty(t, "\t", 1); break;
@@ -2761,8 +2787,8 @@ int main(int argc, char **argv)
 	int ch;
 	while ((ch = getopt_long(argc, argv, "qaf:r:z:c:b:", opts, NULL)) != -1) {
 		switch (ch) {
-		case 'q': g_azerty = false; break;
-		case 'a': g_azerty = true; break;
+		case 'q': g_swap_qwerty = true; break;
+		case 'a': g_swap_qwerty = false; break;
 		case 'f': g_font_idx = atoi(optarg) % NUM_RHODIUM_FONTS; break;
 		case 'r': force_rot = atoi(optarg); break;
 		case 'z': want_hz = atoi(optarg); break;
