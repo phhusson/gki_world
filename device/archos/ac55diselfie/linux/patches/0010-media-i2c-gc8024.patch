@@ -1,5 +1,5 @@
 diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
-index 5c52007f9..211d0e76f 100644
+index 5c52007f9..e2a2d9893 100644
 --- a/drivers/media/i2c/Kconfig
 +++ b/drivers/media/i2c/Kconfig
 @@ -110,6 +110,15 @@ config VIDEO_GC2145
@@ -19,7 +19,7 @@ index 5c52007f9..211d0e76f 100644
  	tristate "Hynix Hi-556 sensor support"
  	help
 diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
-index d04bd5724..18d4690bb 100644
+index d04bd5724..814f4d68d 100644
 --- a/drivers/media/i2c/Makefile
 +++ b/drivers/media/i2c/Makefile
 @@ -42,6 +42,7 @@ obj-$(CONFIG_VIDEO_GC0310) += gc0310.o
@@ -32,10 +32,10 @@ index d04bd5724..18d4690bb 100644
  obj-$(CONFIG_VIDEO_HI847) += hi847.o
 diff --git a/drivers/media/i2c/gc8024.c b/drivers/media/i2c/gc8024.c
 new file mode 100644
-index 000000000..69eb6c363
+index 000000000..0f71d3364
 --- /dev/null
 +++ b/drivers/media/i2c/gc8024.c
-@@ -0,0 +1,558 @@
+@@ -0,0 +1,566 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * GalaxyCore GC8024 8MP MIPI CSI-2 image sensor driver.
@@ -532,7 +532,9 @@ index 000000000..69eb6c363
 +	s->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
 +	s->pad.flags = MEDIA_PAD_FL_SOURCE;
 +
-+	v4l2_ctrl_handler_init(&s->ctrls, 2);
++	struct v4l2_fwnode_device_properties props;
++
++	v4l2_ctrl_handler_init(&s->ctrls, 4);
 +	link_freq = v4l2_ctrl_new_int_menu(&s->ctrls, NULL,
 +					   V4L2_CID_LINK_FREQ,
 +					   ARRAY_SIZE(gc8024_link_freq) - 1,
@@ -541,8 +543,14 @@ index 000000000..69eb6c363
 +		link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 +	s->pixel_rate = v4l2_ctrl_new_std(&s->ctrls, NULL, V4L2_CID_PIXEL_RATE,
 +					 GC8024_PIXEL_RATE_1632,
-+					 GC8024_PIXEL_RATE_1920, 1,
++					 GC8024_PIXEL_RATE_3264, 1,
 +					 s->cur_mode->pixel_rate);
++	ret = v4l2_fwnode_device_parse(dev, &props);
++	if (ret)
++		goto err_ctrl;
++	ret = v4l2_ctrl_new_fwnode_properties(&s->ctrls, NULL, &props);
++	if (ret)
++		goto err_ctrl;
 +	if (s->ctrls.error) {
 +		ret = s->ctrls.error;
 +		goto err_ctrl;

@@ -32,10 +32,10 @@ index d04bd5724..814f4d68d 100644
  obj-$(CONFIG_VIDEO_OV2640) += ov2640.o
 diff --git a/drivers/media/i2c/ov13853.c b/drivers/media/i2c/ov13853.c
 new file mode 100644
-index 000000000..41d266d76
+index 000000000..2d049198e
 --- /dev/null
 +++ b/drivers/media/i2c/ov13853.c
-@@ -0,0 +1,621 @@
+@@ -0,0 +1,632 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * OmniVision OV13853 13MP MIPI CSI-2 image sensor driver.
@@ -535,9 +535,10 @@ index 000000000..41d266d76
 +static int ov13853_init_controls(struct ov13853 *s)
 +{
 +	struct v4l2_ctrl_handler *hdl = &s->ctrls;
++	struct v4l2_fwnode_device_properties props;
 +	int ret;
 +
-+	v4l2_ctrl_handler_init(hdl, 2);
++	v4l2_ctrl_handler_init(hdl, 4);
 +	s->link_freq = v4l2_ctrl_new_int_menu(hdl, NULL, V4L2_CID_LINK_FREQ,
 +					      ARRAY_SIZE(ov13853_link_freq) - 1,
 +					      0, ov13853_link_freq);
@@ -547,6 +548,16 @@ index 000000000..41d266d76
 +	s->pixel_rate = v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_PIXEL_RATE,
 +					  240000000ULL, 480000000ULL, 1,
 +					  ov13853_modes[0].pixel_rate);
++	ret = v4l2_fwnode_device_parse(&s->client->dev, &props);
++	if (ret) {
++		v4l2_ctrl_handler_free(hdl);
++		return ret;
++	}
++	ret = v4l2_ctrl_new_fwnode_properties(hdl, NULL, &props);
++	if (ret) {
++		v4l2_ctrl_handler_free(hdl);
++		return ret;
++	}
 +	if (hdl->error) {
 +		ret = hdl->error;
 +		v4l2_ctrl_handler_free(hdl);
