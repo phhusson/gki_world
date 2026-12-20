@@ -253,6 +253,17 @@ Working:
     `1500 mA` flash, `1280 ms` timeout).
   - Verified sysfs torch write/readback (`brightness = 5`, `rc=0`, empty
     `flash_fault`, zero errors) on both channels.
+- Vibrator / haptics (`&pmi8998_haptics` at SID 3 `c000`,
+  `0006-input-misc-add-qcom-spmi-haptics.patch`):
+  - Probes cleanly as `input0` (`qcom-spmi-haptics`, `type=0x15
+    subtype=0x09`, `FF_RUMBLE` LRA direct play mode, `3200 mV` vmax,
+    `5000 us` play rate).
+  - Verified live via PMI8998 regmap `0-03`: `STATUS1 (0xc00a)` and
+    `EN_CTL1 (0xc046)` transition `0x00/0x00` → `0x82/0x80` during
+    `FF_RUMBLE` playback and back to `0x00/0x00` on stop.
+  - Note: automated accelerometer validation is not yet possible because
+    the BMI160 is attached to SLPI (`SNS_SMGR`, service `256`, not yet
+    started without `sensors.qti` / `sns.reg`).
 
 Blocked / next:
 
