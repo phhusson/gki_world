@@ -1,0 +1,406 @@
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index 0665573e3..d478ef7b0 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -7,5 +7,13 @@ obj-$(CONFIG_MTK_PMIC_WRAP) += mtk-pmic-wrap.o
+ obj-$(CONFIG_MTK_REGULATOR_COUPLER) += mtk-regulator-coupler.o
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
++obj-$(CONFIG_MTK_MT6739_VDEC_PROBE) += mt6739-vdec-probe.o
++obj-$(CONFIG_MTK_MT6739_DEVINFO) += mt6739-devinfo.o
++obj-$(CONFIG_MTK_MT6739_LOGSTORE) += mt6739-logstore.o
++obj-$(CONFIG_MTK_MT6739_EMI_BWMON) += mt6739-emi-bwmon.o
++obj-$(CONFIG_MTK_MT6739_CCCI) += mt6739-ccci.o
+ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
+ obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
++obj-$(CONFIG_MTK_MT6765_CCCI) += mt6765-ccci.o
++obj-$(CONFIG_MTK_MT6765_SPM) += mt6765-spm.o
++obj-$(CONFIG_MTK_MT6765_SPM) += mt6765-dvfsrc.o
+diff --git a/drivers/soc/mediatek/mt6765-spm.c b/drivers/soc/mediatek/mt6765-spm.c
+--- a/drivers/soc/mediatek/mt6765-spm.c
++++ b/drivers/soc/mediatek/mt6765-spm.c
+@@ -79,9 +79,12 @@
+ #define MT6765_SPMFW_PHYS		0x5d000000UL
+ #define MT6765_SPMFW_SIZE		0x00010000UL
+ #define MT6765_SPMFW_MAGIC		0x53504d32U
++#define MT6765_SPMFW_PART_PATH		"/dev/mmcblk0p23"
+ #define MT6765_SPMFW_PART_DEV		MKDEV(179, 23)
+ #define MT6765_SPM_BASE_PHYS		0x10006000UL
+ #define MT6765_SPM_IRQ_STA		0x158
++
++int mt6765_spm_ensure_fw(void);
+ 
+ static void __iomem *mtk_spmfw;
+ static void __iomem *mtk_spm_base;
+@@ -127,11 +130,15 @@
+ 		goto out_free;
+ 	}
+ 
+-	file = bdev_file_open_by_dev(MT6765_SPMFW_PART_DEV, BLK_OPEN_READ,
+-				     NULL, NULL);
++	file = bdev_file_open_by_path(MT6765_SPMFW_PART_PATH, BLK_OPEN_READ,
++				      NULL, NULL);
+ 	if (IS_ERR(file)) {
+-		ret = PTR_ERR(file);
+-		goto out_free;
++		file = bdev_file_open_by_dev(MT6765_SPMFW_PART_DEV,
++					     BLK_OPEN_READ, NULL, NULL);
++		if (IS_ERR(file)) {
++			ret = PTR_ERR(file);
++			goto out_free;
++		}
+ 	}
+ 
+ 	n = kernel_read(file, hdr, 0x200, &(loff_t){ 0 });
+@@ -209,6 +216,12 @@
+ 	mtk_spm_fw_initialized = true;
+ 	return 0;
+ }
++
++int mt6765_spm_ensure_fw(void)
++{
++	return mt6765_spm_init_firmware();
++}
++EXPORT_SYMBOL_GPL(mt6765_spm_ensure_fw);
+ 
+ static irqreturn_t mtk_spm_irq_handler(int irq, void *data)
+ {
+diff --git a/drivers/soc/mediatek/mt6765-dvfsrc.c b/drivers/soc/mediatek/mt6765-dvfsrc.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6765-dvfsrc.c
+@@ -0,0 +1,334 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6765 DVFSRC (DRAM/VCORE dynamic voltage and frequency scaling)
++ * bring-up driver.
++ *
++ * Initializes the DVFSRC controller with the stock SPMFW_LP4X_2CH_3200
++ * register sequence after ensuring SPM firmware is loaded via
++ * mt6765_spm_ensure_fw(), and exposes a simple sysfs control interface:
++ *   - enable    : write 1 to load spmfw and enable DVFSRC
++ *   - level     : current active DVFSRC level (0..15, decoded from 0xDC)
++ *   - ddr_opp   : software DDR OPP floor request (0..2, SW_REQ[1:0])
++ *   - vcore_opp : software VCORE OPP floor request (0..3, SW_REQ[5:4])
++ *   - sw_bw     : software EMI bandwidth request in 100 MB/s units (SW_BW_0)
++ *   - regs      : register snapshot
++ */
++
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++extern int mt6765_spm_ensure_fw(void);
++
++#define DVFSRC_BASIC_CONTROL		0x000
++#define DVFSRC_SW_REQ			0x004
++#define DVFSRC_EMI_REQUEST		0x00c
++#define DVFSRC_EMI_REQUEST3		0x014
++#define DVFSRC_EMI_HRT			0x018
++#define DVFSRC_EMI_QOS0			0x024
++#define DVFSRC_EMI_QOS1			0x028
++#define DVFSRC_EMI_MD2SPM0		0x030
++#define DVFSRC_EMI_MD2SPM1		0x034
++#define DVFSRC_EMI_MD2SPM2		0x038
++#define DVFSRC_EMI_MD2SPM0_T		0x03c
++#define DVFSRC_EMI_MD2SPM1_T		0x040
++#define DVFSRC_EMI_MD2SPM2_T		0x044
++#define DVFSRC_VCORE_REQUEST		0x048
++#define DVFSRC_VCORE_HRT		0x050
++#define DVFSRC_VCORE_MD2SPM1_T		0x06c
++#define DVFSRC_MD_SW_CONTROL		0x084
++#define DVFSRC_INT_EN			0x09c
++#define DVFSRC_TIMEOUT_NEXTREQ		0x0d8
++#define DVFSRC_LEVEL			0x0dc
++#define DVFSRC_LEVEL_LABEL_0_1		0x0e0
++#define DVFSRC_LEVEL_LABEL_2_3		0x0e4
++#define DVFSRC_LEVEL_LABEL_4_5		0x0e8
++#define DVFSRC_LEVEL_LABEL_6_7		0x0ec
++#define DVFSRC_LEVEL_LABEL_8_9		0x0f0
++#define DVFSRC_LEVEL_LABEL_10_11	0x0f4
++#define DVFSRC_LEVEL_LABEL_12_13	0x0f8
++#define DVFSRC_LEVEL_LABEL_14_15	0x0fc
++#define DVFSRC_SW_BW_0			0x160
++#define DVFSRC_QOS_EN			0x180
++#define DVFSRC_FORCE			0x300
++#define DVFSRC_RSRV_1			0x604
++
++struct dvfsrc_reg_val {
++	u32 offset;
++	u32 val;
++};
++
++/* Stock MT6765 SPMFW_LP4X_2CH_3200 initialization table. */
++static const struct dvfsrc_reg_val mt6765_dvfsrc_lp4x_init[] = {
++	{ DVFSRC_EMI_REQUEST,		0x00240009 },
++	{ DVFSRC_EMI_REQUEST3,		0x09000000 },
++	{ DVFSRC_EMI_HRT,		0x003E362C },
++	{ DVFSRC_EMI_QOS0,		0x00000033 },
++	{ DVFSRC_EMI_QOS1,		0x0000004C },
++	{ DVFSRC_EMI_MD2SPM0,		0x0000003F },
++	{ DVFSRC_EMI_MD2SPM1,		0x00000000 },
++	{ DVFSRC_EMI_MD2SPM2,		0x000080C0 },
++	{ DVFSRC_EMI_MD2SPM0_T,		0x00000007 },
++	{ DVFSRC_EMI_MD2SPM1_T,		0x00000038 },
++	{ DVFSRC_EMI_MD2SPM2_T,		0x000080C0 },
++	{ DVFSRC_VCORE_MD2SPM1_T,	0x000080C0 },
++	{ DVFSRC_VCORE_REQUEST,		0x000C0000 },
++	{ DVFSRC_VCORE_HRT,		0x00000036 },
++	{ DVFSRC_MD_SW_CONTROL,		0x20000000 },
++	{ DVFSRC_TIMEOUT_NEXTREQ,	0x00000014 },
++	{ DVFSRC_INT_EN,		0x00000003 },
++	{ DVFSRC_LEVEL_LABEL_0_1,	0x00010000 },
++	{ DVFSRC_LEVEL_LABEL_2_3,	0x00020101 },
++	{ DVFSRC_LEVEL_LABEL_4_5,	0x01020012 },
++	{ DVFSRC_LEVEL_LABEL_6_7,	0x02120112 },
++	{ DVFSRC_LEVEL_LABEL_8_9,	0x00230013 },
++	{ DVFSRC_LEVEL_LABEL_10_11,	0x01230113 },
++	{ DVFSRC_LEVEL_LABEL_12_13,	0x02230213 },
++	{ DVFSRC_LEVEL_LABEL_14_15,	0x03230323 },
++	{ DVFSRC_FORCE,			0x20000000 },
++	{ DVFSRC_RSRV_1,		0x0000000C },
++	{ DVFSRC_QOS_EN,		0x0000407F },
++	{ DVFSRC_BASIC_CONTROL,		0x0000407B },
++	{ DVFSRC_FORCE,			0x00000000 },
++	{ DVFSRC_BASIC_CONTROL,		0x0000017B },
++};
++
++struct mt6765_dvfsrc {
++	void __iomem *base;
++	struct mutex lock;
++	bool enabled;
++};
++
++static int mt6765_dvfsrc_enable(struct mt6765_dvfsrc *d)
++{
++	unsigned int i;
++	int ret;
++
++	if (d->enabled)
++		return 0;
++
++	ret = mt6765_spm_ensure_fw();
++	if (ret)
++		return ret;
++
++	for (i = 0; i < ARRAY_SIZE(mt6765_dvfsrc_lp4x_init); i++)
++		writel(mt6765_dvfsrc_lp4x_init[i].val,
++		       d->base + mt6765_dvfsrc_lp4x_init[i].offset);
++
++	d->enabled = true;
++	return 0;
++}
++
++static ssize_t enable_show(struct device *dev,
++			   struct device_attribute *attr, char *buf)
++{
++	struct mt6765_dvfsrc *d = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", d->enabled ? 1 : 0);
++}
++
++static ssize_t enable_store(struct device *dev,
++			    struct device_attribute *attr,
++			    const char *buf, size_t count)
++{
++	struct mt6765_dvfsrc *d = dev_get_drvdata(dev);
++	unsigned int val;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &val);
++	if (ret)
++		return ret;
++	if (!val)
++		return -EINVAL;
++
++	mutex_lock(&d->lock);
++	ret = mt6765_dvfsrc_enable(d);
++	mutex_unlock(&d->lock);
++	if (ret)
++		return ret;
++
++	dev_info(dev, "DVFSRC enabled (level_raw=%#x)\n",
++		 readl(d->base + DVFSRC_LEVEL));
++	return count;
++}
++static DEVICE_ATTR_RW(enable);
++
++static ssize_t level_show(struct device *dev,
++			  struct device_attribute *attr, char *buf)
++{
++	struct mt6765_dvfsrc *d = dev_get_drvdata(dev);
++	u32 raw = readl(d->base + DVFSRC_LEVEL);
++	u32 cur = raw >> 16;
++
++	return sysfs_emit(buf, "%d (raw=%#x)\n", cur ? ffs(cur) - 1 : -1, raw);
++}
++static DEVICE_ATTR_RO(level);
++
++static ssize_t ddr_opp_show(struct device *dev,
++			    struct device_attribute *attr, char *buf)
++{
++	struct mt6765_dvfsrc *d = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", readl(d->base + DVFSRC_SW_REQ) & 0x3);
++}
++
++static ssize_t ddr_opp_store(struct device *dev,
++			     struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	struct mt6765_dvfsrc *d = dev_get_drvdata(dev);
++	unsigned int val;
++	u32 req;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &val);
++	if (ret)
++		return ret;
++	if (val > 2)
++		return -EINVAL;
++
++	mutex_lock(&d->lock);
++	req = readl(d->base + DVFSRC_SW_REQ);
++	req = (req & ~0x3U) | val;
++	writel(req, d->base + DVFSRC_SW_REQ);
++	udelay(50);
++	mutex_unlock(&d->lock);
++
++	return count;
++}
++static DEVICE_ATTR_RW(ddr_opp);
++
++static ssize_t vcore_opp_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct mt6765_dvfsrc *d = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", (readl(d->base + DVFSRC_SW_REQ) >> 4) & 0x3);
++}
++
++static ssize_t vcore_opp_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct mt6765_dvfsrc *d = dev_get_drvdata(dev);
++	unsigned int val;
++	u32 req;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &val);
++	if (ret)
++		return ret;
++	if (val > 3)
++		return -EINVAL;
++
++	mutex_lock(&d->lock);
++	req = readl(d->base + DVFSRC_SW_REQ);
++	req = (req & ~(0x3U << 4)) | (val << 4);
++	writel(req, d->base + DVFSRC_SW_REQ);
++	udelay(50);
++	mutex_unlock(&d->lock);
++
++	return count;
++}
++static DEVICE_ATTR_RW(vcore_opp);
++
++static ssize_t sw_bw_show(struct device *dev,
++			  struct device_attribute *attr, char *buf)
++{
++	struct mt6765_dvfsrc *d = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", readl(d->base + DVFSRC_SW_BW_0));
++}
++
++static ssize_t sw_bw_store(struct device *dev,
++			   struct device_attribute *attr,
++			   const char *buf, size_t count)
++{
++	struct mt6765_dvfsrc *d = dev_get_drvdata(dev);
++	unsigned int val;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &val);
++	if (ret)
++		return ret;
++	if (val > 0x1ff)
++		return -EINVAL;
++
++	mutex_lock(&d->lock);
++	writel(val, d->base + DVFSRC_SW_BW_0);
++	udelay(50);
++	mutex_unlock(&d->lock);
++
++	return count;
++}
++static DEVICE_ATTR_RW(sw_bw);
++
++static ssize_t regs_show(struct device *dev,
++			 struct device_attribute *attr, char *buf)
++{
++	struct mt6765_dvfsrc *d = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf,
++			  "basic_ctrl=%#x\nsw_req=%#x\nlevel=%#x\nsw_bw_0=%#x\nqos_en=%#x\nforce=%#x\n",
++			  readl(d->base + DVFSRC_BASIC_CONTROL),
++			  readl(d->base + DVFSRC_SW_REQ),
++			  readl(d->base + DVFSRC_LEVEL),
++			  readl(d->base + DVFSRC_SW_BW_0),
++			  readl(d->base + DVFSRC_QOS_EN),
++			  readl(d->base + DVFSRC_FORCE));
++}
++static DEVICE_ATTR_RO(regs);
++
++static struct attribute *mt6765_dvfsrc_attrs[] = {
++	&dev_attr_enable.attr,
++	&dev_attr_level.attr,
++	&dev_attr_ddr_opp.attr,
++	&dev_attr_vcore_opp.attr,
++	&dev_attr_sw_bw.attr,
++	&dev_attr_regs.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(mt6765_dvfsrc);
++
++static int mt6765_dvfsrc_probe(struct platform_device *pdev)
++{
++	struct mt6765_dvfsrc *d;
++
++	d = devm_kzalloc(&pdev->dev, sizeof(*d), GFP_KERNEL);
++	if (!d)
++		return -ENOMEM;
++
++	d->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(d->base))
++		return PTR_ERR(d->base);
++
++	mutex_init(&d->lock);
++	platform_set_drvdata(pdev, d);
++	dev_info(&pdev->dev, "MT6765 DVFSRC ready (basic_ctrl=%#x)\n",
++		 readl(d->base + DVFSRC_BASIC_CONTROL));
++	return 0;
++}
++
++static const struct of_device_id mt6765_dvfsrc_of_match[] = {
++	{ .compatible = "mediatek,mt6765-dvfsrc" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, mt6765_dvfsrc_of_match);
++
++static struct platform_driver mt6765_dvfsrc_driver = {
++	.probe = mt6765_dvfsrc_probe,
++	.driver = {
++		.name = "mt6765-dvfsrc",
++		.of_match_table = mt6765_dvfsrc_of_match,
++		.dev_groups = mt6765_dvfsrc_groups,
++	},
++};
++module_platform_driver(mt6765_dvfsrc_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6765 DVFSRC bring-up driver");
++MODULE_LICENSE("GPL");
