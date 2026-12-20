@@ -114,6 +114,10 @@ without touching the phone.
 Working:
 
 - UFS, USB ACM console + heartbeat, AP watchdog, PM8998 PON watchdog;
+- SD card (`c0a4900.mmc` / `sdhci_msm`, CD `gpio95`): verified live
+  `mmcblk0` (`NCard 58.2 GiB`, `p1`) at full UHS-I SDR104 (`200 MHz`,
+  4-bit, `1.80 V`), `45.8 MB/s` sustained non-destructive read with zero
+  errors;
 - CPU DVFS (`qcom-cpufreq-hw` + `qcom-cpr3` + `qcom_spm`, `schedutil`,
   verified hardware scaling 300–1900.8 MHz on Silver and 300–2361.6 MHz on
   Gold with closed-loop CPRh voltage scaling on SAW4);
@@ -180,6 +184,19 @@ Working:
   - `DMIC4`/`DMIC5` (`MIC BIAS4`): `min=-297 max=619 rms=71.92 nonzero=46643/48000`
   - `DMIC2`/`DMIC3` (`MIC BIAS3`): quiet (`min=0 max=1 rms=0.03 nonzero=49/48000`)
   Zero SMMU faults and zero underruns alongside Display, Adreno 540, and `hci0`.
+- Speakers / Audio playback (`qcom,sdm845-sndcard` + `qcom,soundwire-v1.3.0`
+  `swm@c85` + `wcd9340-gpio@42` + dual `wsa881x` `speaker@0,1`/`@0,2`,
+  `CONFIG_SOUNDWIRE_QCOM=y`, `CONFIG_REGMAP_SOUNDWIRE=y`,
+  `CONFIG_GPIO_WCD934X=y`, `CONFIG_GPIO_SHARED_PROXY=y`,
+  `CONFIG_SND_SOC_WSA881X=y`, `CONFIG_SND_SOC_QCOM_SDW=y`,
+  `CONFIG_SND_SOC_SDM845=y`, `qcom,dout-ports = <6>`, `qcom,din-ports = <6>`):
+  both SoundWire speakers bind (`Attached`), `0 [fxtecpro1]` registers
+  `pcmC0D0p` (`SLIMBUS_0_RX` playback), and a 3-second 440 Hz 48 kHz
+  stereo `S16_LE` sine wave (`144000/144000` frames) via `SLIM RX{0,1} MUX =
+  AIF1_PB`, `RX INT{7,8}_1 MIX1 INP0 = RX{0,1}`, `COMP{7,8} Switch = 1`,
+  `RX{7,8} Digital Volume = 84`, `Spkr{Left,Right} PA Volume = 10`,
+  `COMP/BOOST/DAC Switch = 1`, `VISENSE Switch = 0` was audibly confirmed
+  with zero errors and zero underruns.
 - Thermal sensors & cooling (23 live zones, 3 cooling devices):
   - `tsens0` (13 zones: `cpu0..7`, `clust0-mhm`, `clust1-mhm`, `cluster1-l2`,
     `gpu-bottom`, `gpu-top`) and `tsens1` (6 zones: `modem`, `mem`, `wlan`,
