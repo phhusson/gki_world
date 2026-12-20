@@ -180,6 +180,30 @@
 		qcom,pre-scaling = <1 3>;
 		label = "vph_pwr";
 	};
+
+	/* Stock QRD SKU1 thermistors (ratiometric, hw-settle-time 200 us).
+	 * case_therm (0x13) reads 1351 mV (~3 C), not populated as 100k NTC.
+	 */
+	channel@32 {
+		reg = <VADC_LR_MUX3_XO_THERM>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		label = "xo_therm";
+	};
+
+	channel@36 {
+		reg = <VADC_LR_MUX7_HW_ID>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		label = "pa_therm0";
+	};
+
+	channel@3c {
+		reg = <VADC_LR_MUX3_BUF_XO_THERM>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		label = "xo_therm_buf";
+	};
 };
 
 /*
@@ -1434,6 +1458,92 @@
 			};
 			codec {
 				sound-dai = <&wcd_digital 0>, <&pm8937_codec 0>;
+			};
+		};
+	};
+
+	pmi8950_chg_therm: thermal-sensor-chg {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pmi8950_vadc VADC_SPARE2>;
+		io-channel-names = "sensor-channel";
+	};
+
+	xo_therm: thermal-sensor-xo {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pm8937_vadc VADC_LR_MUX3_XO_THERM>;
+		io-channel-names = "sensor-channel";
+	};
+
+	xo_buf_therm: thermal-sensor-xo-buf {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pm8937_vadc VADC_LR_MUX3_BUF_XO_THERM>;
+		io-channel-names = "sensor-channel";
+	};
+
+	pa0_therm: thermal-sensor-pa0 {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pm8937_vadc VADC_LR_MUX7_HW_ID>;
+		io-channel-names = "sensor-channel";
+	};
+
+	thermal-zones {
+		pmi8950-chg-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <5000>;
+			thermal-sensors = <&pmi8950_chg_therm>;
+
+			trips {
+				chg-crit {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+		};
+
+		xo-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <5000>;
+			thermal-sensors = <&xo_therm>;
+
+			trips {
+				xo-crit {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+		};
+
+		xo-buf-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <5000>;
+			thermal-sensors = <&xo_buf_therm>;
+
+			trips {
+				xo-buf-crit {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+		};
+
+		pa0-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <5000>;
+			thermal-sensors = <&pa0_therm>;
+
+			trips {
+				pa0-crit {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
 			};
 		};
 	};
