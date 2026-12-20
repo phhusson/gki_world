@@ -1,0 +1,124 @@
+HTC Touch Pro2 (Rhodium / MSM7200A) — QDSP5 MP3 & AAC ALSA Compress-Offload + Apps Power Collapse
+==================================================================================================
+Date: 2026-12-20
+Kernel: Linux rhodium 6.18.65-dirty #126/#127 armv6l GNU/Linux (Debian 13 trixie armel on microSD)
+
+1. Implementation Summary
+-------------------------
+- QDSP5 tunnel-mode decoder protocol reverse-engineered from WinCE wavedev.dll,
+  adsprtossvccore.dll, and nk.exe:
+  * Modules / tasks / queues (msm7k-adsp.h, msm7k-adsp.c):
+      - QDSP_MOD_AUDPLAY0TASK = 2, QDSP_TASK_AUDPLAY0 = 10
+      - QDSP_Q_AUDPLAY0_CMD   = 0x63e (32-bit word command queue)
+      - Added msm7k_adsp_set_irq_wake(), suspend_noirq pending-mailbox check
+        (aborts suspend if QDSP5 already posted a message), and resume
+        msm7k_adsp_drain_msgs() (drains waiting DEC_NEEDS_DATA after VIC edge
+        latches reset across ARM11 Apps Power Collapse).
+  * Mainline ALSA Compress-Offload (CONFIG_SND_COMPRESS_OFFLOAD=y,
+    /dev/snd/comprC0D0) in sound/arm/msm7k-audrec.c:
+      - AUDMGR enable: def_method=2 (PLAYBACK), codec=2 (MP3), rx_rate=9 (48 kHz),
+        snd_method=1 (AUDIO); speaker/earpiece routing + TPA2016D2 amp + PM7540
+        reg 0x93 + SMEM_AUDIO_FORCE_ADIE_AWAKE (BIT 3).
+      - AUDPP_CMD_CFG_DEC_TYPE (0x0001): 0xc000 | dec_type (2 = MP3, 5 = AAC),
+        waiting for AUDPP_MSG_STATUS_MSG (0x01) INIT (1).
+      - AUDPP_CMD_CFG_ADEC_PARAMS (0x0000): 6 u16 words for MP3, 23 u16 words
+        for AAC (ADTS/LOAS/ADIF/RAW, AAC-LC/MAIN/SSR/LTP/HE/HE-PS) +
+        AUDPLAY_CMD_AAC_DUAL_MONO (cmd_id=1, stereo=3) + AUDPP_OBJ_DEC0 (obj 0)
+        volume/pan.
+      - Bitstream feeding via 64 KiB coherent DMA staging buffer
+        (max fragment 61440 B = 0x7800 half-words = ~3.84s @ 128 kbps; QDSP5 has
+        a 16-bit byte length limit < 65536), AUDPLAY_CMD_BITSTREAM_DATA_AVAIL
+        (cmd_id=0, 6 u32 words), AUDPLAY_MSG_DEC_NEEDS_DATA (msg_id=1) /
+        AUDPLAY_MSG_DEC_EMPTY (msg_id=2), partial-frame tail preservation via
+        memmove(), and SNDRV_COMPRESS_DRAIN with FIFO flush + fallback timer.
+  * Apps Power Collapse ADSP wakeup fix (arch/arm/mach-qcom/pm-msm7200a.c):
+      - Fixed SMEM_ITEM_SMSM_INT_INFO TOC index from 89 to 95 (verified from
+        WinCE nk.exe 0x1b824 smem_find(86)+9 and smem.bin TOC: SMEM[94..97] =
+        0x23a8/0x23b8/0x23e8/0x23f0).
+      - Verified from WinCE nk.exe 0x11ba4..0x11be4 that SMSM_INT_INFO BIT(9)
+        (0x00000200, included in default wakeup_mask=0x00040200) maps to VIC
+        hwirq 23 (INT_ADSP_A11), waking ARM11 automatically whenever QDSP5
+        finishes a bitstream chunk and asserts DEC_NEEDS_DATA.
+
+2. Device Enumeration
+---------------------
+  /dev/snd/comprC0D0 (char 116:2)
+  /proc/asound/card0/compr0/info:
+    card: 0
+    device: 0
+    stream: PLAYBACK
+    id: QDSP5 MP3/AAC Offload
+  dmesg:
+    msm7k-audrec htc-dex:audio: ALSA playback+capture+offload ready (pb=0x25c44000 rec=0x25c50000 comp=0x25c60000 tpa2016=yes)
+
+3. Live Hardware Verification — MP3 + 3x ARM11 Apps Power Collapse (hello.mp3)
+------------------------------------------------------------------------------
+Command: compr_play --frag 61440 --frags 4 --suspend 3 --sec 16 /root/hello.mp3
+(MP3 48000 Hz stereo 128 kbps, speaker output via TPA2016D2)
+
+  Input: /root/hello.mp3 codec=MP3 rate=48000 ch=2 offset=45 size=2982720 frag=61440x4
+  Caps: dir=0 codecs=2 [2, 6] frag=4096..61440 frags=2..16
+  Started playback (buffered 122880 bytes)
+  [suspend #3] Entering mem Apps Power Collapse while QDSP5 plays...
+  [suspend #3] Woke up! wall_dt=2853 ms copied=61440
+  [suspend #2] Entering mem Apps Power Collapse while QDSP5 plays...
+  [suspend #2] Woke up! wall_dt=4019 ms copied=122880
+  [suspend #1] Entering mem Apps Power Collapse while QDSP5 plays...
+  [suspend #1] Woke up! wall_dt=3965 ms copied=184320
+  t=15533 ms wrote=491520 copied=245760 off=0
+  Reached --sec 16, stopping cleanly
+
+Kernel dmesg:
+  [  112.995048] msm7k-audrec htc-dex:audio: comp QDSP5 MP3 tunnel decoder ready (img=1 48000 Hz, 2 ch, fmt=0x0)
+  [  113.524438] PM: suspend entry (deep)
+  [  114.141632] msm7200a-pm: resumed from power-collapse (modem=0x00010829 pending=0x00000200 clk_cntl=0x00640011 clk_sel=0x00000005)
+  [  114.300770] PM: suspend exit
+  [  114.301822] PM: suspend entry (deep)
+  [  115.342540] msm7200a-pm: resumed from power-collapse (modem=0x00010829 pending=0x00000200 clk_cntl=0x00640040 clk_sel=0x00000005)
+  [  115.524717] PM: suspend exit
+  [  115.529167] PM: suspend entry (deep)
+  [  116.563568] msm7200a-pm: resumed from power-collapse (modem=0x00010829 pending=0x00000200 clk_cntl=0x00640040 clk_sel=0x00000005)
+  [  116.715715] PM: suspend exit
+
+4. Live Hardware Verification — AAC + 3x ARM11 Apps Power Collapse (hello.aac)
+------------------------------------------------------------------------------
+Command: compr_play --frag 61440 --frags 4 --suspend 3 --sec 16 /root/hello.aac
+(AAC-LC ADTS 48000 Hz stereo 132 kbps, speaker output via TPA2016D2)
+
+  Input: /root/hello.aac codec=AAC rate=48000 ch=2 offset=0 size=2989648 frag=61440x4
+  Caps: dir=0 codecs=2 [2, 6] frag=4096..61440 frags=2..16
+  Started playback (buffered 122880 bytes)
+  [suspend #3] Entering mem Apps Power Collapse while QDSP5 plays...
+  [suspend #3] Woke up! wall_dt=1289 ms copied=0
+  [suspend #2] Entering mem Apps Power Collapse while QDSP5 plays...
+  [suspend #2] Woke up! wall_dt=723 ms copied=0
+  [suspend #1] Entering mem Apps Power Collapse while QDSP5 plays...
+  [suspend #1] Woke up! wall_dt=881 ms copied=61440
+  t=14119 ms wrote=491520 copied=245760 off=0
+  Reached --sec 16, stopping cleanly
+
+Kernel dmesg:
+  [  171.910572] msm7k-audrec htc-dex:audio: comp QDSP5 AAC tunnel decoder ready (img=1 48000 Hz, 2 ch, fmt=0x2)
+  [  172.443378] PM: suspend entry (deep)
+  [  173.069402] msm7200a-pm: resumed from power-collapse (modem=0x00010829 pending=0x00000200 clk_cntl=0x00640011 clk_sel=0x00000005)
+  [  173.234020] PM: suspend exit
+  [  173.735485] PM: suspend entry (deep)
+  [  174.348098] msm7200a-pm: resumed from power-collapse (modem=0x00010829 pending=0x00000200 clk_cntl=0x00640011 clk_sel=0x00000005)
+  [  174.458282] PM: suspend exit
+  [  174.738113] PM: suspend entry (deep)
+  [  175.519412] msm7200a-pm: resumed from power-collapse (modem=0x00010829 pending=0x00000200 clk_cntl=0x00640041 clk_sel=0x00000003)
+  [  175.618777] PM: suspend exit
+
+5. EOF Drain & PCM Regression Verification (Kernel #127)
+--------------------------------------------------------
+- MP3 truncated odd-byte EOF drain (65,491 B):
+    Started playback (buffered 65491 bytes)
+    EOF reached (65491 bytes written), draining...
+    Drain complete! total_copied=65491
+- AAC truncated EOF drain (65,536 B):
+    Started playback (buffered 65536 bytes)
+    EOF reached (65536 bytes written), draining...
+    Drain complete! total_copied=65536
+- ALSA PCM capture regression (/dev/snd/pcmC0D0c, 16 kHz mono):
+    HW_PARAMS rate=16000 ret=0, PREPARE ret=0, START ret=0
+    PERIOD #0 frames=1024 min=-127 max=74 avg_abs=35

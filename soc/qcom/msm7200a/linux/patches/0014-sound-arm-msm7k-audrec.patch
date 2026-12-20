@@ -1,17 +1,19 @@
 diff --git a/sound/arm/Kconfig b/sound/arm/Kconfig
-index dea2c661b..8a2b07c20 100644
+index dea2c661b..c964d4739 100644
 --- a/sound/arm/Kconfig
 +++ b/sound/arm/Kconfig
-@@ -28,6 +28,16 @@ config SND_PXA2XX_AC97
+@@ -28,6 +28,18 @@ config SND_PXA2XX_AC97
  	  Say Y or M if you want to support any AC97 codec attached to
  	  the PXA2xx AC97 interface.
  
 +config SND_MSM7K_AUDREC
-+	tristate "Qualcomm MSM7200A QDSP5 audio playback and capture"
++	tristate "Qualcomm MSM7200A QDSP5 audio playback, capture, and compress offload"
 +	depends on ARCH_QCOM && MFD_HTC_DEX && QCOM_MSM7K_ADSP
 +	select SND_PCM
++	select SND_COMPRESS_OFFLOAD
 +	help
-+	  ALSA PCM playback (AUDPPTASK HostPCM) and capture (AUDRECTASK)
++	  ALSA PCM playback (AUDPPTASK HostPCM), capture (AUDRECTASK), and
++	  ALSA compress-offload MP3/AAC hardware decoding (AUDPLAY0TASK)
 +	  driver for Qualcomm MSM7200A devices running HTC WinCE AMSS
 +	  firmware, with PM7540 audio control via HTC DEX and optional
 +	  TPA2016D2 I2C speaker amplifier support.
@@ -32,10 +34,10 @@ index 899edb4bb..2be6fb1b0 100644
 +snd-msm7k-audrec-y		:= msm7k-audrec.o
 diff --git a/sound/arm/msm7k-audrec.c b/sound/arm/msm7k-audrec.c
 new file mode 100644
-index 000000000..07e8d8447
+index 000000000..dd91f97b8
 --- /dev/null
 +++ b/sound/arm/msm7k-audrec.c
-@@ -0,0 +1,1454 @@
+@@ -0,0 +1,2353 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A / HTC WinCE AMSS QDSP5 ALSA PCM playback & capture driver.
@@ -68,6 +70,8 @@ index 000000000..07e8d8447
 +#include <linux/soc/qcom/msm7k-adsp.h>
 +#include <linux/soc/qcom/msm7k-rpccall.h>
 +#include <linux/spinlock.h>
++#include <linux/workqueue.h>
++#include <sound/compress_driver.h>
 +#include <sound/control.h>
 +#include <sound/core.h>
 +#include <sound/initval.h>
@@ -98,8 +102,10 @@ index 000000000..07e8d8447
 +#define AUDMGR_TX_RATE_8000		1
 +#define AUDMGR_TX_RATE_16000		4
 +#define AUDMGR_RX_RATE_48000		9
++#define AUDMGR_DEF_METHOD_PLAYBACK	2
 +#define AUDMGR_DEF_METHOD_RECORD	4
 +#define AUDMGR_DEF_METHOD_HOST_PCM	5
++#define AUDMGR_CODEC_MP3		2
 +#define AUDMGR_CODEC_PCM		4
 +#define AUDMGR_SND_METHOD_VOICE		0
 +#define AUDMGR_SND_METHOD_AUDIO		1
@@ -111,19 +117,36 @@ index 000000000..07e8d8447
 +#define AUDPREPROC_MSG_CFG_DONE		0x01
 +
 +/* QDSP5 AUDPP commands & message IDs (verified from audppcmd.c / wavedev.dll) */
++#define AUDPP_CMD_CFG_DEC_TYPE		0x0001
 +#define AUDPP_CMD_CFG			0x0004
++#define AUDPP_CMD_CFG_ADEC_PARAMS	0x0000
 +#define AUDPP_CMD_PCM_INTF		0x0001
 +#define AUDPP_CMD_PCM_INTF_2		0x0002
 +#define AUDPP_CMD_CFG_OBJ_PARAMS	0x0000
++#define AUDPP_OBJ_DEC0			0
 +#define AUDPP_OBJ_HOSTPCM_PB		5
 +#define AUDPP_INTF_TYPE_PB		8
 +#define AUDPP_OBJ_PARAM_VOL_PAN		0x0000
++
++#define AUDPP_DEC_TYPE_MP3		2
++#define AUDPP_DEC_TYPE_AAC		5
++
++#define AUDPP_DEC_STATUS_SLEEP		0
++#define AUDPP_DEC_STATUS_INIT		1
++#define AUDPP_DEC_STATUS_CFG		2
++#define AUDPP_DEC_STATUS_PLAY		3
 +
 +#define AUDPP_MSG_STATUS_MSG		0x01
 +#define AUDPP_MSG_HOST_PCM_INTF		0x03
 +#define AUDPP_MSG_PCMDMAMISSED		0x05
 +#define AUDPP_MSG_CFG_MSG		0x07
 +#define AUDPP_HOSTPCM_DIR_PB		3
++
++/* QDSP5 AUDPLAY0TASK commands & messages (verified from wavedev.dll 0x10056254/0x1005493c) */
++#define AUDPLAY_CMD_BITSTREAM_DATA_AVAIL	0
++#define AUDPLAY_CMD_AAC_DUAL_MONO		1
++#define AUDPLAY_MSG_DEC_NEEDS_DATA		0x01
++#define AUDPLAY_MSG_DEC_EMPTY			0x02
 +
 +/* Capture DMA ring */
 +#define AUDREC_NUM_PKTS			8
@@ -137,6 +160,17 @@ index 000000000..07e8d8447
 +#define AUDPB_NUM_SLOTS			2
 +#define AUDPB_DMA_SIZE			16384
 +
++/*
++ * Compress-offload bitstream DMA staging buffer.
++ * QDSP5 AUDPLAY_CMD_BITSTREAM_DATA_AVAIL has a 16-bit byte limit (< 65536);
++ * 61440 B (0x7800 half-words) gives ~3.84s of 128 kbps audio per ADSP IRQ.
++ */
++#define AUDCOMP_DMA_SIZE		65536
++#define AUDCOMP_MIN_FRAG_SIZE		4096
++#define AUDCOMP_MAX_FRAG_SIZE		61440
++#define AUDCOMP_MIN_FRAGS		2
++#define AUDCOMP_MAX_FRAGS		16
++
 +enum msm7k_pb_route {
 +	PB_ROUTE_SPEAKER = 0,
 +	PB_ROUTE_EARPIECE = 1,
@@ -149,6 +183,7 @@ index 000000000..07e8d8447
 +	struct msm7k_adsp *adsp;
 +	struct snd_card *card;
 +	struct snd_pcm *pcm;
++	struct snd_compr compr;
 +
 +	struct regmap *smem;
 +	struct gpio_desc *spk_en_gpio;
@@ -163,7 +198,12 @@ index 000000000..07e8d8447
 +	void *pb_dma_buf;
 +	dma_addr_t pb_dma_phys;
 +
++	/* Compress-offload bitstream DMA */
++	void *comp_dma_buf;
++	dma_addr_t comp_dma_phys;
++
 +	struct mutex hw_lock;
++	struct mutex comp_lock;
 +	spinlock_t lock;
 +
 +	/* Capture stream state */
@@ -186,13 +226,34 @@ index 000000000..07e8d8447
 +	u32 pb_audmgr_handle;
 +	bool pb_audmgr_got_handle;
 +
++	/* Compress-offload playback state */
++	bool comp_open;
++	bool comp_hw_active;
++	bool comp_running;
++	bool comp_paused;
++	bool comp_draining;
++	bool comp_dsp_ready;
++	bool comp_wake_armed;
++	struct snd_compr_stream *comp_stream;
++	struct snd_codec comp_codec;
++	u32 comp_chunk_bytes;
++	u64 comp_written_total;
++	u64 comp_fed_total;
++	u64 comp_copied_total;
++	u32 comp_inflight;
++	u32 comp_tail_bytes;
++	u32 comp_irq_cnt;
++	u32 comp_audmgr_handle;
++	bool comp_audmgr_got_handle;
++	struct delayed_work comp_drain_work;
++
 +	/* Mixer settings */
 +	unsigned int pb_route;		/* enum msm7k_pb_route */
 +	unsigned int pb_volume;		/* 0..100 */
 +	unsigned int spk_gain;		/* TPA2016D2 0..30 dB */
 +
 +	/* AUDMGR callback state (serialized by hw_lock) */
-+	bool audmgr_for_pb;
++	u8 audmgr_owner;		/* 0=rec, 1=pb, 2=comp */
 +	struct completion audmgr_ready_comp;
 +	struct completion audmgr_dis_comp;
 +
@@ -204,6 +265,8 @@ index 000000000..07e8d8447
 +
 +	struct completion audpp_cfg_comp;
 +	u16 audpp_cfg_status;
++	struct completion comp_init_comp;
++	struct completion comp_sleep_comp;
 +};
 +
 +static const struct snd_pcm_hardware msm7k_audrec_hw = {
@@ -248,7 +311,7 @@ index 000000000..07e8d8447
 +
 +static void msm7k_audio_update_adie_awake(struct msm7k_audrec *rec)
 +{
-+	bool awake = rec->hw_active || rec->pb_hw_active;
++	bool awake = rec->hw_active || rec->pb_hw_active || rec->comp_hw_active;
 +
 +	regmap_update_bits(rec->smem, SMEM_AUDIO_FLAGS_OFF,
 +			   SMEM_AUDIO_FORCE_ADIE_AWAKE,
@@ -372,20 +435,29 @@ index 000000000..07e8d8447
 +	return (u16)((vol_pct * 0x3800U) / 100U);
 +}
 +
-+static int msm7k_audpb_send_volume(struct msm7k_audrec *rec)
++static int msm7k_audpp_send_obj_volume(struct msm7k_audrec *rec,
++				       unsigned int obj)
 +{
 +	u16 cmd[11];
 +
++	if (obj > 5)
++		return -EINVAL;
++
 +	memset(cmd, 0, sizeof(cmd));
 +	cmd[0] = AUDPP_CMD_CFG_OBJ_PARAMS;
-+	/* Object bitmask loop in audppcmd_3 (0x1005074c): obj 5 -> word[6] */
-+	cmd[6] = 0x8000;
++	/* Object bitmask loop in audppcmd_3 (0x1005074c): obj N -> word[1 + N] */
++	cmd[1 + obj] = 0x8000;
 +	cmd[8] = AUDPP_OBJ_PARAM_VOL_PAN;
 +	cmd[9] = msm7k_audpb_vol_to_q13(rec->pb_volume);
 +	cmd[10] = 0x0000; /* center pan */
 +
 +	return msm7k_adsp_write_u16(rec->adsp, QDSP_Q_AUDPP_CMD3,
 +				    cmd, ARRAY_SIZE(cmd));
++}
++
++static int msm7k_audpb_send_volume(struct msm7k_audrec *rec)
++{
++	return msm7k_audpp_send_obj_volume(rec, AUDPP_OBJ_HOSTPCM_PB);
 +}
 +
 +static void msm7k_audrec_audmgr_cb(void *priv, u32 proc,
@@ -398,13 +470,16 @@ index 000000000..07e8d8447
 +		return;
 +
 +	status = args[1];
-+	dev_dbg(rec->dev, "AUDMGR_CB pb=%d status=%u handle=0x%x\n",
-+		rec->audmgr_for_pb, status, nargs > 3 ? args[3] : 0);
++	dev_dbg(rec->dev, "AUDMGR_CB owner=%u status=%u handle=0x%x\n",
++		rec->audmgr_owner, status, nargs > 3 ? args[3] : 0);
 +
 +	if (status == AUDMGR_STATUS_READY && nargs > 3) {
-+		if (rec->audmgr_for_pb) {
++		if (rec->audmgr_owner == 1) {
 +			rec->pb_audmgr_handle = args[3];
 +			rec->pb_audmgr_got_handle = true;
++		} else if (rec->audmgr_owner == 2) {
++			rec->comp_audmgr_handle = args[3];
++			rec->comp_audmgr_got_handle = true;
 +		} else {
 +			rec->rec_audmgr_handle = args[3];
 +			rec->rec_audmgr_got_handle = true;
@@ -416,12 +491,195 @@ index 000000000..07e8d8447
 +	}
 +}
 +
++static void msm7k_comp_feed_locked(struct msm7k_audrec *rec)
++{
++	struct snd_compr_stream *stream = rec->comp_stream;
++	struct snd_compr_runtime *rt;
++	u64 avail, pos;
++	u32 space, take, total, send_bytes, first;
++	u32 cmd[6];
++	int ret;
++
++	if (!rec->comp_hw_active || !rec->comp_running || rec->comp_paused ||
++	    !rec->comp_dsp_ready || !stream || !stream->runtime ||
++	    !stream->runtime->buffer)
++		return;
++
++	rt = stream->runtime;
++	avail = rec->comp_written_total - rec->comp_fed_total;
++	space = rec->comp_chunk_bytes - rec->comp_tail_bytes;
++	take = (u32)min_t(u64, avail, space);
++	total = rec->comp_tail_bytes + take;
++
++	if (total < 4) {
++		if (rec->comp_draining && avail <= 3) {
++			/* Discard <4 stray trailing bytes (cannot form an MP3/AAC frame) */
++			rec->comp_fed_total = rec->comp_written_total;
++			rec->comp_copied_total = rec->comp_written_total;
++			rec->comp_tail_bytes = 0;
++			mod_delayed_work(system_wq, &rec->comp_drain_work,
++					 msecs_to_jiffies(150));
++			return;
++		}
++		if (total < 2)
++			return;
++	}
++
++	/*
++	 * QDSP5 AUDPLAY_CMD_BITSTREAM_DATA_AVAIL takes 16-bit half-word count.
++	 * Keep odd trailing byte in ring buffer unless draining.
++	 */
++	if (total & 1) {
++		if (take > 0) {
++			take--;
++			total--;
++		} else if (rec->comp_draining) {
++			((u8 *)rec->comp_dma_buf)[total] = 0;
++			total++;
++		} else {
++			return;
++		}
++	}
++
++	if (take > 0) {
++		pos = rec->comp_fed_total;
++		pos = do_div(pos, rt->buffer_size);
++		first = min_t(u32, take, (u32)(rt->buffer_size - pos));
++		memcpy((u8 *)rec->comp_dma_buf + rec->comp_tail_bytes,
++		       rt->buffer + pos, first);
++		if (first < take)
++			memcpy((u8 *)rec->comp_dma_buf + rec->comp_tail_bytes + first,
++			       rt->buffer, take - first);
++		rec->comp_fed_total += take;
++	}
++
++	send_bytes = total;
++	rec->comp_inflight = send_bytes;
++	rec->comp_tail_bytes = 0;
++	rec->comp_dsp_ready = false;
++
++	wmb();
++
++	cmd[0] = AUDPLAY_CMD_BITSTREAM_DATA_AVAIL;
++	cmd[1] = 0; /* decoder_id */
++	cmd[2] = (u32)rec->comp_dma_phys;
++	cmd[3] = send_bytes >> 1; /* 16-bit half-words */
++	cmd[4] = 0; /* partition_number */
++	cmd[5] = 0;
++
++	ret = msm7k_adsp_write_u32(rec->adsp, QDSP_Q_AUDPLAY0_CMD,
++				   cmd, ARRAY_SIZE(cmd));
++	if (ret) {
++		dev_err(rec->dev, "AUDPLAY bitstream send failed: %d\n", ret);
++		rec->comp_dsp_ready = true;
++	} else if (rec->comp_draining && rec->comp_fed_total == rec->comp_written_total) {
++		/*
++		 * Fallback timeout in case the final buffer ends with a
++		 * truncated partial frame for which QDSP5 won't request more data.
++		 */
++		unsigned long fallback_ms = max_t(unsigned long, 500, send_bytes / 4);
++
++		mod_delayed_work(system_wq, &rec->comp_drain_work,
++				 msecs_to_jiffies(fallback_ms));
++	}
++}
++
++static void msm7k_comp_handle_adsp_msg(struct msm7k_audrec *rec,
++				       u8 msg_id, const u16 *data, int nwords)
++{
++	u32 dec_id, words_consumed = 0, bytes_consumed = 0, rem;
++	struct snd_compr_stream *stream = NULL;
++	bool notify_elapsed = false;
++
++	if (rec->comp_irq_cnt < 6) {
++		u32 w0 = nwords >= 2 ? (data[0] | ((u32)data[1] << 16)) : 0;
++		u32 w1 = nwords >= 4 ? (data[2] | ((u32)data[3] << 16)) : 0;
++		u32 w2 = nwords >= 6 ? (data[4] | ((u32)data[5] << 16)) : 0;
++		u32 w3 = nwords >= 8 ? (data[6] | ((u32)data[7] << 16)) : 0;
++		u32 w4 = nwords >= 10 ? (data[8] | ((u32)data[9] << 16)) : 0;
++		u32 w5 = nwords >= 12 ? (data[10] | ((u32)data[11] << 16)) : 0;
++
++		dev_dbg(rec->dev,
++			"AUDPLAY0 msg=%u nw=%d w=[%x %x %x %x %x %x] inflight=%u\n",
++			msg_id, nwords, w0, w1, w2, w3, w4, w5,
++			rec->comp_inflight);
++	}
++	rec->comp_irq_cnt++;
++
++	if (msg_id != AUDPLAY_MSG_DEC_NEEDS_DATA &&
++	    msg_id != AUDPLAY_MSG_DEC_EMPTY)
++		return;
++
++	dec_id = nwords >= 2 ? (data[0] | ((u32)data[1] << 16)) : 0;
++	if (msg_id == AUDPLAY_MSG_DEC_NEEDS_DATA) {
++		words_consumed = nwords >= 4 ? (data[2] | ((u32)data[3] << 16)) : 0;
++		bytes_consumed = words_consumed << 1;
++	}
++	(void)dec_id;
++
++	mutex_lock(&rec->comp_lock);
++	if (!rec->comp_hw_active) {
++		mutex_unlock(&rec->comp_lock);
++		return;
++	}
++
++	if (rec->comp_inflight > 0) {
++		if (bytes_consumed > rec->comp_inflight)
++			bytes_consumed = rec->comp_inflight;
++
++		rec->comp_copied_total += bytes_consumed;
++		rem = rec->comp_inflight - bytes_consumed;
++		if (rem > 0) {
++			/*
++			 * If draining and DSP could not consume a trailing
++			 * partial frame, drop it so drain completes cleanly.
++			 */
++			if (rec->comp_draining &&
++			    rec->comp_fed_total == rec->comp_written_total &&
++			    bytes_consumed == 0) {
++				rec->comp_copied_total += rem;
++				rem = 0;
++			} else {
++				memmove(rec->comp_dma_buf,
++					(u8 *)rec->comp_dma_buf + bytes_consumed,
++					rem);
++			}
++		}
++		rec->comp_tail_bytes = rem;
++		rec->comp_inflight = 0;
++		notify_elapsed = true;
++	}
++
++	rec->comp_dsp_ready = true;
++	stream = rec->comp_stream;
++	msm7k_comp_feed_locked(rec);
++	mutex_unlock(&rec->comp_lock);
++
++	if (notify_elapsed && stream)
++		snd_compr_fragment_elapsed(stream);
++}
++
 +static void msm7k_audpb_handle_adsp_msg(struct msm7k_audrec *rec,
 +					u8 msg_id, const u16 *data, int nwords)
 +{
 +	if (msg_id == AUDPP_MSG_CFG_MSG) {
 +		rec->audpp_cfg_status = nwords > 0 ? data[0] : 0;
 +		complete_all(&rec->audpp_cfg_comp);
++		return;
++	}
++
++	if (msg_id == AUDPP_MSG_STATUS_MSG && nwords >= 2) {
++		u16 dec_id = data[0];
++		u16 status = data[1];
++
++		dev_dbg(rec->dev, "AUDPP STATUS dec=%u status=%u reason=%u\n",
++			dec_id, status, nwords >= 3 ? data[2] : 0);
++		if (dec_id == 0) {
++			if (status == AUDPP_DEC_STATUS_INIT)
++				complete_all(&rec->comp_init_comp);
++			else if (status == AUDPP_DEC_STATUS_SLEEP)
++				complete_all(&rec->comp_sleep_comp);
++		}
 +		return;
 +	}
 +
@@ -495,6 +753,11 @@ index 000000000..07e8d8447
 +
 +	if (task_id == QDSP_TASK_AUDPP) {
 +		msm7k_audpb_handle_adsp_msg(rec, msg_id, data, nwords);
++		return;
++	}
++
++	if (task_id == QDSP_TASK_AUDPLAY0) {
++		msm7k_comp_handle_adsp_msg(rec, msg_id, data, nwords);
 +		return;
 +	}
 +
@@ -584,7 +847,7 @@ index 000000000..07e8d8447
 +	msm7k_adsp_disable(rec->adsp, QDSP_MOD_AUDPREPROCTASK);
 +
 +	if (rec->rec_audmgr_got_handle) {
-+		rec->audmgr_for_pb = false;
++		rec->audmgr_owner = 0;
 +		reinit_completion(&rec->audmgr_dis_comp);
 +		msm7k_rpc_call(rec->rpc, MSM7K_RPC_PROG_AUDMGR,
 +			       MSM7K_RPC_VERS_AUDMGR, AUDMGR_PROC_DISABLE,
@@ -594,7 +857,7 @@ index 000000000..07e8d8447
 +		rec->rec_audmgr_got_handle = false;
 +	}
 +
-+	if (!rec->pb_hw_active)
++	if (!rec->pb_hw_active && !rec->comp_hw_active)
 +		msm7k_audrec_snd_set_device(rec, SND_DEVICE_CURRENT, 1, 1);
 +	msm7k_audrec_set_mic_bias(rec, false);
 +	rec->hw_active = false;
@@ -636,7 +899,7 @@ index 000000000..07e8d8447
 +		goto err_bias;
 +	}
 +
-+	rec->audmgr_for_pb = false;
++	rec->audmgr_owner = 0;
 +	rec->rec_audmgr_got_handle = false;
 +	reinit_completion(&rec->audmgr_ready_comp);
 +
@@ -723,7 +986,7 @@ index 000000000..07e8d8447
 +	msm7k_adsp_disable(rec->adsp, QDSP_MOD_AUDPREPROCTASK);
 +err_audmgr:
 +	if (rec->rec_audmgr_got_handle) {
-+		rec->audmgr_for_pb = false;
++		rec->audmgr_owner = 0;
 +		reinit_completion(&rec->audmgr_dis_comp);
 +		msm7k_rpc_call(rec->rpc, MSM7K_RPC_PROG_AUDMGR,
 +			       MSM7K_RPC_VERS_AUDMGR, AUDMGR_PROC_DISABLE,
@@ -733,7 +996,7 @@ index 000000000..07e8d8447
 +		rec->rec_audmgr_got_handle = false;
 +	}
 +err_snd:
-+	if (!rec->pb_hw_active)
++	if (!rec->pb_hw_active && !rec->comp_hw_active)
 +		msm7k_audrec_snd_set_device(rec, SND_DEVICE_CURRENT, 1, 1);
 +err_bias:
 +	msm7k_audrec_set_mic_bias(rec, false);
@@ -780,7 +1043,7 @@ index 000000000..07e8d8447
 +	msm7k_adsp_disable(rec->adsp, QDSP_MOD_AUDPPTASK);
 +
 +	if (rec->pb_audmgr_got_handle) {
-+		rec->audmgr_for_pb = true;
++		rec->audmgr_owner = 1;
 +		reinit_completion(&rec->audmgr_dis_comp);
 +		msm7k_rpc_call(rec->rpc, MSM7K_RPC_PROG_AUDMGR,
 +			       MSM7K_RPC_VERS_AUDMGR, AUDMGR_PROC_DISABLE,
@@ -790,7 +1053,7 @@ index 000000000..07e8d8447
 +		rec->pb_audmgr_got_handle = false;
 +	}
 +
-+	if (!rec->hw_active)
++	if (!rec->hw_active && !rec->comp_hw_active)
 +		msm7k_audrec_snd_set_device(rec, SND_DEVICE_CURRENT, 1, 1);
 +	msm7k_audio_update_adie_awake(rec);
 +}
@@ -817,6 +1080,9 @@ index 000000000..07e8d8447
 +	dma_addr_t p1 = rec->pb_dma_phys + AUDPB_SLOT_BYTES;
 +	int ret;
 +
++	if (rec->comp_hw_active)
++		return -EBUSY;
++
 +	if (rec->pb_hw_active)
 +		msm7k_audpb_stop_hw_locked(rec);
 +
@@ -838,7 +1104,7 @@ index 000000000..07e8d8447
 +		dev_warn(rec->dev, "snd_set_volume failed: %d\n", ret);
 +
 +	/* Enable AUDMGR HostPCM playback session */
-+	rec->audmgr_for_pb = true;
++	rec->audmgr_owner = 1;
 +	rec->pb_audmgr_got_handle = false;
 +	reinit_completion(&rec->audmgr_ready_comp);
 +
@@ -930,7 +1196,7 @@ index 000000000..07e8d8447
 +	msm7k_adsp_disable(rec->adsp, QDSP_MOD_AUDPPTASK);
 +err_audmgr:
 +	if (rec->pb_audmgr_got_handle) {
-+		rec->audmgr_for_pb = true;
++		rec->audmgr_owner = 1;
 +		reinit_completion(&rec->audmgr_dis_comp);
 +		msm7k_rpc_call(rec->rpc, MSM7K_RPC_PROG_AUDMGR,
 +			       MSM7K_RPC_VERS_AUDMGR, AUDMGR_PROC_DISABLE,
@@ -940,13 +1206,622 @@ index 000000000..07e8d8447
 +		rec->pb_audmgr_got_handle = false;
 +	}
 +err_snd:
-+	if (!rec->hw_active)
++	if (!rec->hw_active && !rec->comp_hw_active)
 +		msm7k_audrec_snd_set_device(rec, SND_DEVICE_CURRENT, 1, 1);
 +err_awake:
 +	rec->pb_hw_active = false;
 +	msm7k_audio_update_adie_awake(rec);
 +	return ret;
 +}
++
++/* ==================== Compress-Offload hardware lifecycle ==================== */
++
++static void msm7k_comp_drain_work_fn(struct work_struct *work)
++{
++	struct msm7k_audrec *rec = container_of(work, struct msm7k_audrec,
++						comp_drain_work.work);
++	struct snd_compr_stream *stream = NULL;
++
++	mutex_lock(&rec->comp_lock);
++	if (rec->comp_draining && rec->comp_stream) {
++		rec->comp_draining = false;
++		rec->comp_running = false;
++		stream = rec->comp_stream;
++	}
++	mutex_unlock(&rec->comp_lock);
++
++	if (stream)
++		snd_compr_drain_notify(stream);
++}
++
++static bool msm7k_comp_rate_valid(u32 rate)
++{
++	switch (rate) {
++	case 8000:
++	case 11025:
++	case 12000:
++	case 16000:
++	case 22050:
++	case 24000:
++	case 32000:
++	case 44100:
++	case 48000:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static u16 msm7k_comp_aac_format(u32 snd_format)
++{
++	switch (snd_format) {
++	case SND_AUDIOSTREAMFORMAT_RAW:
++		return 0xffff;
++	case SND_AUDIOSTREAMFORMAT_MP4LOAS:
++		return 0x0001;
++	case SND_AUDIOSTREAMFORMAT_ADIF:
++		return 0x0002;
++	case SND_AUDIOSTREAMFORMAT_MP2ADTS:
++	case SND_AUDIOSTREAMFORMAT_MP4ADTS:
++	case SND_AUDIOSTREAMFORMAT_UNDEFINED:
++	default:
++		return 0x0000; /* ADTS */
++	}
++}
++
++static void msm7k_comp_stop_hw_locked(struct msm7k_audrec *rec)
++{
++	u16 dec_dis[6] = { AUDPP_CMD_CFG_DEC_TYPE, 0x8000, 0, 0, 0, 0 };
++	u16 cfg_stop[3] = { AUDPP_CMD_CFG, 0x0000, 0x0000 };
++
++	cancel_delayed_work_sync(&rec->comp_drain_work);
++
++	if (!rec->comp_hw_active)
++		return;
++
++	mutex_lock(&rec->comp_lock);
++	rec->comp_running = false;
++	rec->comp_paused = false;
++	rec->comp_draining = false;
++	rec->comp_dsp_ready = false;
++	rec->comp_inflight = 0;
++	rec->comp_tail_bytes = 0;
++	rec->comp_hw_active = false;
++	mutex_unlock(&rec->comp_lock);
++
++	msm7k_audpb_set_speaker_amp(rec, false);
++
++	if (rec->comp_wake_armed) {
++		msm7k_adsp_set_irq_wake(rec->adsp, false);
++		rec->comp_wake_armed = false;
++	}
++
++	/* Disable decoder channel 0 and wait for SLEEP status */
++	reinit_completion(&rec->comp_sleep_comp);
++	if (msm7k_adsp_write_u16(rec->adsp, QDSP_Q_AUDPP_CMD1,
++				 dec_dis, ARRAY_SIZE(dec_dis)) == 0)
++		wait_for_completion_timeout(&rec->comp_sleep_comp,
++					    msecs_to_jiffies(250));
++
++	/* Disable AUDPP post-processor */
++	reinit_completion(&rec->audpp_cfg_comp);
++	if (msm7k_adsp_write_u16(rec->adsp, QDSP_Q_AUDPP_CMD1,
++				 cfg_stop, ARRAY_SIZE(cfg_stop)) == 0)
++		wait_for_completion_timeout(&rec->audpp_cfg_comp,
++					    msecs_to_jiffies(250));
++
++	msm7k_adsp_disable(rec->adsp, QDSP_MOD_AUDPLAY0TASK);
++	msm7k_adsp_disable(rec->adsp, QDSP_MOD_AUDPPTASK);
++
++	if (rec->comp_audmgr_got_handle) {
++		rec->audmgr_owner = 2;
++		reinit_completion(&rec->audmgr_dis_comp);
++		msm7k_rpc_call(rec->rpc, MSM7K_RPC_PROG_AUDMGR,
++			       MSM7K_RPC_VERS_AUDMGR, AUDMGR_PROC_DISABLE,
++			       &rec->comp_audmgr_handle, 1, NULL, NULL);
++		wait_for_completion_timeout(&rec->audmgr_dis_comp,
++					    msecs_to_jiffies(500));
++		rec->comp_audmgr_got_handle = false;
++	}
++
++	if (!rec->hw_active && !rec->pb_hw_active)
++		msm7k_audrec_snd_set_device(rec, SND_DEVICE_CURRENT, 1, 1);
++	msm7k_audio_update_adie_awake(rec);
++}
++
++static int msm7k_comp_start_hw_locked(struct msm7k_audrec *rec)
++{
++	u32 snd_dev = (rec->pb_route == PB_ROUTE_EARPIECE) ?
++		      SND_DEVICE_HANDSET : SND_DEVICE_SPEAKER;
++	u32 am_args[8] = {
++		1,
++		AUDMGR_TX_RATE_NONE,
++		AUDMGR_RX_RATE_48000,
++		AUDMGR_DEF_METHOD_PLAYBACK,
++		AUDMGR_CODEC_MP3,
++		AUDMGR_SND_METHOD_AUDIO,
++		0x11111111,
++		0x33445566,
++	};
++	u16 cfg_en[3] = { AUDPP_CMD_CFG, 0xffff, 0x0000 };
++	u16 dec_en[6] = { AUDPP_CMD_CFG_DEC_TYPE, 0, 0, 0, 0, 0 };
++	u16 adec_cmd[23];
++	u16 dec_type;
++	int adec_len;
++	int ret;
++
++	if (rec->pb_hw_active)
++		return -EBUSY;
++
++	if (rec->comp_hw_active)
++		msm7k_comp_stop_hw_locked(rec);
++
++	if (rec->comp_codec.id == SND_AUDIOCODEC_MP3)
++		dec_type = AUDPP_DEC_TYPE_MP3;
++	else if (rec->comp_codec.id == SND_AUDIOCODEC_AAC)
++		dec_type = AUDPP_DEC_TYPE_AAC;
++	else
++		return -EINVAL;
++
++	mutex_lock(&rec->comp_lock);
++	rec->comp_hw_active = true;
++	rec->comp_running = false;
++	rec->comp_paused = false;
++	rec->comp_draining = false;
++	rec->comp_dsp_ready = false;
++	rec->comp_inflight = 0;
++	rec->comp_tail_bytes = 0;
++	rec->comp_irq_cnt = 0;
++	mutex_unlock(&rec->comp_lock);
++
++	msm7k_audio_update_adie_awake(rec);
++
++	/* Route modem audio path and set codec audio volume (WinCE uses 5) */
++	ret = msm7k_audrec_snd_set_device(rec, snd_dev, 0,
++					  rec->hw_active ? 0 : 1);
++	if (ret) {
++		dev_err(rec->dev, "comp snd_set_device(%u) failed: %d\n",
++			snd_dev, ret);
++		goto err_awake;
++	}
++
++	ret = msm7k_audpb_snd_set_volume(rec, SND_DEVICE_CURRENT,
++					 SND_METHOD_AUDIO, 5);
++	if (ret)
++		dev_warn(rec->dev, "comp snd_set_volume failed: %d\n", ret);
++
++	/* Enable AUDMGR playback session */
++	rec->audmgr_owner = 2;
++	rec->comp_audmgr_got_handle = false;
++	reinit_completion(&rec->audmgr_ready_comp);
++
++	ret = msm7k_rpc_call(rec->rpc, MSM7K_RPC_PROG_AUDMGR,
++			     MSM7K_RPC_VERS_AUDMGR, AUDMGR_PROC_ENABLE,
++			     am_args, ARRAY_SIZE(am_args), NULL, NULL);
++	if (ret) {
++		dev_err(rec->dev, "audmgr_enable(comp) failed: %d\n", ret);
++		goto err_snd;
++	}
++
++	if (!wait_for_completion_timeout(&rec->audmgr_ready_comp,
++					 msecs_to_jiffies(1000))) {
++		dev_err(rec->dev, "audmgr(comp) codec config timeout\n");
++		ret = -ETIMEDOUT;
++		goto err_audmgr;
++	}
++
++	/* Enable QDSP5 AUDPPTASK (mod 3) and AUDPLAY0TASK (mod 2) */
++	ret = msm7k_adsp_enable(rec->adsp, QDSP_MOD_AUDPPTASK);
++	if (ret)
++		goto err_audmgr;
++
++	ret = msm7k_adsp_enable(rec->adsp, QDSP_MOD_AUDPLAY0TASK);
++	if (ret)
++		goto err_audpp;
++
++	/* Arm QDSP5 IRQ as Apps Power Collapse wakeup source */
++	if (msm7k_adsp_set_irq_wake(rec->adsp, true) == 0)
++		rec->comp_wake_armed = true;
++
++	/* Enable AUDPP post-processor */
++	rec->audpp_cfg_status = 0;
++	reinit_completion(&rec->audpp_cfg_comp);
++	ret = msm7k_adsp_write_u16(rec->adsp, QDSP_Q_AUDPP_CMD1,
++				   cfg_en, ARRAY_SIZE(cfg_en));
++	if (ret)
++		goto err_audplay;
++
++	if (!wait_for_completion_timeout(&rec->audpp_cfg_comp,
++					 msecs_to_jiffies(500)) ||
++	    rec->audpp_cfg_status != 0xffff) {
++		dev_err(rec->dev, "comp AUDPP_CMD_CFG failed (status=0x%04x)\n",
++			rec->audpp_cfg_status);
++		ret = -EIO;
++		goto err_audplay;
++	}
++
++	/* Enable decoder channel 0 (dec_type 2=MP3, 5=AAC) and wait for INIT */
++	dec_en[1] = 0xc000 | dec_type;
++	reinit_completion(&rec->comp_init_comp);
++	ret = msm7k_adsp_write_u16(rec->adsp, QDSP_Q_AUDPP_CMD1,
++				   dec_en, ARRAY_SIZE(dec_en));
++	if (ret)
++		goto err_audpp_cfg;
++
++	if (!wait_for_completion_timeout(&rec->comp_init_comp,
++					 msecs_to_jiffies(500))) {
++		dev_err(rec->dev, "comp AUDPP_CMD_CFG_DEC_TYPE(%u) INIT timeout\n",
++			dec_type);
++		ret = -ETIMEDOUT;
++		goto err_dec_type;
++	}
++
++	/* Configure decoder parameters (tunnel mode -> AUDPP -> DAC) */
++	memset(adec_cmd, 0, sizeof(adec_cmd));
++	adec_cmd[0] = AUDPP_CMD_CFG_ADEC_PARAMS;
++	adec_cmd[2] = 0; /* decoder_id */
++	adec_cmd[3] = 0; /* tunnel mode */
++	adec_cmd[4] = 0; /* output mode */
++	adec_cmd[5] = (u16)rec->comp_codec.sample_rate;
++
++	if (dec_type == AUDPP_DEC_TYPE_MP3) {
++		adec_len = 6;
++		adec_cmd[1] = adec_len;
++	} else {
++		u32 mode = rec->comp_codec.options.generic.reserved[0];
++		u16 obj = 2; /* AAC-LC */
++		u16 sbr = 0, ps = 0;
++
++		if (rec->comp_codec.profile == SND_AUDIOPROFILE_AAC) {
++			if (rec->comp_codec.level & SND_AUDIOMODE_AAC_MAIN)
++				obj = 1;
++			else if (rec->comp_codec.level & SND_AUDIOMODE_AAC_SSR)
++				obj = 3;
++			else if (rec->comp_codec.level & SND_AUDIOMODE_AAC_LTP)
++				obj = 4;
++			else if (rec->comp_codec.level & SND_AUDIOMODE_AAC_HE_PS) {
++				obj = 2;
++				sbr = 1;
++				ps = 1;
++			} else if (rec->comp_codec.level & SND_AUDIOMODE_AAC_HE) {
++				obj = 2;
++				sbr = 1;
++			}
++		}
++		(void)mode;
++
++		adec_len = 23;
++		adec_cmd[1] = adec_len;
++		adec_cmd[6] = msm7k_comp_aac_format(rec->comp_codec.format);
++		adec_cmd[7] = obj;
++		adec_cmd[12] = sbr;
++		adec_cmd[13] = ps;
++		adec_cmd[14] = (u16)rec->comp_codec.ch_in;
++	}
++
++	ret = msm7k_adsp_write_u16(rec->adsp, QDSP_Q_AUDPP_CMD2,
++				   adec_cmd, adec_len);
++	if (ret)
++		goto err_dec_type;
++
++	/* For AAC, send AUDPLAY_CMD_AAC_DUAL_MONO (stereo/default = 3) */
++	if (dec_type == AUDPP_DEC_TYPE_AAC) {
++		u32 aac_dm[3] = { AUDPLAY_CMD_AAC_DUAL_MONO, 0, 3 };
++
++		ret = msm7k_adsp_write_u32(rec->adsp, QDSP_Q_AUDPLAY0_CMD,
++					   aac_dm, ARRAY_SIZE(aac_dm));
++		if (ret)
++			goto err_dec_type;
++	}
++
++	/* Program decoder object 0 volume & pan */
++	ret = msm7k_audpp_send_obj_volume(rec, AUDPP_OBJ_DEC0);
++	if (ret)
++		goto err_dec_type;
++
++	dev_info(rec->dev, "comp QDSP5 %s tunnel decoder ready (img=%u %u Hz, %u ch, fmt=0x%x)\n",
++		 dec_type == AUDPP_DEC_TYPE_MP3 ? "MP3" : "AAC",
++		 msm7k_adsp_get_image_id(rec->adsp),
++		 rec->comp_codec.sample_rate, rec->comp_codec.ch_in,
++		 rec->comp_codec.format);
++	return 0;
++
++err_dec_type:
++	dec_en[1] = 0x8000;
++	msm7k_adsp_write_u16(rec->adsp, QDSP_Q_AUDPP_CMD1,
++			     dec_en, ARRAY_SIZE(dec_en));
++err_audpp_cfg:
++	cfg_en[1] = 0x0000;
++	msm7k_adsp_write_u16(rec->adsp, QDSP_Q_AUDPP_CMD1,
++			     cfg_en, ARRAY_SIZE(cfg_en));
++err_audplay:
++	if (rec->comp_wake_armed) {
++		msm7k_adsp_set_irq_wake(rec->adsp, false);
++		rec->comp_wake_armed = false;
++	}
++	msm7k_adsp_disable(rec->adsp, QDSP_MOD_AUDPLAY0TASK);
++err_audpp:
++	msm7k_adsp_disable(rec->adsp, QDSP_MOD_AUDPPTASK);
++err_audmgr:
++	if (rec->comp_audmgr_got_handle) {
++		rec->audmgr_owner = 2;
++		reinit_completion(&rec->audmgr_dis_comp);
++		msm7k_rpc_call(rec->rpc, MSM7K_RPC_PROG_AUDMGR,
++			       MSM7K_RPC_VERS_AUDMGR, AUDMGR_PROC_DISABLE,
++			       &rec->comp_audmgr_handle, 1, NULL, NULL);
++		wait_for_completion_timeout(&rec->audmgr_dis_comp,
++					    msecs_to_jiffies(500));
++		rec->comp_audmgr_got_handle = false;
++	}
++err_snd:
++	if (!rec->hw_active && !rec->pb_hw_active)
++		msm7k_audrec_snd_set_device(rec, SND_DEVICE_CURRENT, 1, 1);
++err_awake:
++	mutex_lock(&rec->comp_lock);
++	rec->comp_hw_active = false;
++	mutex_unlock(&rec->comp_lock);
++	msm7k_audio_update_adie_awake(rec);
++	return ret;
++}
++
++/* ==================== ALSA Compress-Offload operations ==================== */
++
++static int msm7k_comp_open(struct snd_compr_stream *stream)
++{
++	struct msm7k_audrec *rec = stream->device->private_data;
++
++	mutex_lock(&rec->hw_lock);
++	if (rec->comp_open) {
++		mutex_unlock(&rec->hw_lock);
++		return -EBUSY;
++	}
++	rec->comp_open = true;
++	rec->comp_stream = stream;
++	stream->runtime->private_data = rec;
++	mutex_unlock(&rec->hw_lock);
++	return 0;
++}
++
++static int msm7k_comp_free(struct snd_compr_stream *stream)
++{
++	struct msm7k_audrec *rec = stream->device->private_data;
++
++	mutex_lock(&rec->hw_lock);
++	msm7k_comp_stop_hw_locked(rec);
++	mutex_lock(&rec->comp_lock);
++	rec->comp_stream = NULL;
++	rec->comp_written_total = 0;
++	rec->comp_fed_total = 0;
++	rec->comp_copied_total = 0;
++	mutex_unlock(&rec->comp_lock);
++	rec->comp_open = false;
++	mutex_unlock(&rec->hw_lock);
++	return 0;
++}
++
++static int msm7k_comp_set_params(struct snd_compr_stream *stream,
++				 struct snd_compr_params *params)
++{
++	struct msm7k_audrec *rec = stream->device->private_data;
++	int ret;
++
++	if (params->codec.id != SND_AUDIOCODEC_MP3 &&
++	    params->codec.id != SND_AUDIOCODEC_AAC)
++		return -EINVAL;
++
++	if (!msm7k_comp_rate_valid(params->codec.sample_rate))
++		return -EINVAL;
++
++	if (params->codec.ch_in < 1 || params->codec.ch_in > 2)
++		return -EINVAL;
++
++	if (params->buffer.fragment_size < AUDCOMP_MIN_FRAG_SIZE ||
++	    params->buffer.fragment_size > AUDCOMP_MAX_FRAG_SIZE ||
++	    params->buffer.fragments < AUDCOMP_MIN_FRAGS ||
++	    params->buffer.fragments > AUDCOMP_MAX_FRAGS)
++		return -EINVAL;
++
++	mutex_lock(&rec->hw_lock);
++	rec->comp_codec = params->codec;
++	rec->comp_chunk_bytes = params->buffer.fragment_size & ~1U;
++	mutex_lock(&rec->comp_lock);
++	rec->comp_written_total = 0;
++	rec->comp_fed_total = 0;
++	rec->comp_copied_total = 0;
++	mutex_unlock(&rec->comp_lock);
++
++	ret = msm7k_comp_start_hw_locked(rec);
++	mutex_unlock(&rec->hw_lock);
++	return ret;
++}
++
++static int msm7k_comp_get_params(struct snd_compr_stream *stream,
++				 struct snd_codec *params)
++{
++	struct msm7k_audrec *rec = stream->device->private_data;
++
++	mutex_lock(&rec->hw_lock);
++	*params = rec->comp_codec;
++	mutex_unlock(&rec->hw_lock);
++	return 0;
++}
++
++static int msm7k_comp_trigger(struct snd_compr_stream *stream, int cmd)
++{
++	struct msm7k_audrec *rec = stream->device->private_data;
++	int ret = 0;
++
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++		mutex_lock(&rec->hw_lock);
++		if (!rec->comp_hw_active) {
++			ret = msm7k_comp_start_hw_locked(rec);
++			if (ret) {
++				mutex_unlock(&rec->hw_lock);
++				return ret;
++			}
++		}
++		if (rec->pb_route == PB_ROUTE_SPEAKER)
++			msm7k_audpb_set_speaker_amp(rec, true);
++		mutex_lock(&rec->comp_lock);
++		rec->comp_running = true;
++		rec->comp_paused = false;
++		rec->comp_draining = false;
++		msm7k_comp_feed_locked(rec);
++		mutex_unlock(&rec->comp_lock);
++		mutex_unlock(&rec->hw_lock);
++		return 0;
++
++	case SNDRV_PCM_TRIGGER_STOP:
++		mutex_lock(&rec->hw_lock);
++		msm7k_comp_stop_hw_locked(rec);
++		mutex_lock(&rec->comp_lock);
++		rec->comp_written_total = 0;
++		rec->comp_fed_total = 0;
++		rec->comp_copied_total = 0;
++		mutex_unlock(&rec->comp_lock);
++		mutex_unlock(&rec->hw_lock);
++		return 0;
++
++	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
++		mutex_lock(&rec->comp_lock);
++		rec->comp_paused = true;
++		mutex_unlock(&rec->comp_lock);
++		return 0;
++
++	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
++		mutex_lock(&rec->comp_lock);
++		rec->comp_paused = false;
++		msm7k_comp_feed_locked(rec);
++		mutex_unlock(&rec->comp_lock);
++		return 0;
++
++	case SND_COMPR_TRIGGER_DRAIN:
++		mutex_lock(&rec->comp_lock);
++		rec->comp_draining = true;
++		msm7k_comp_feed_locked(rec);
++		if (rec->comp_inflight > 0 &&
++		    rec->comp_fed_total == rec->comp_written_total) {
++			unsigned long fallback_ms =
++				max_t(unsigned long, 500, rec->comp_inflight / 4);
++
++			mod_delayed_work(system_wq, &rec->comp_drain_work,
++					 msecs_to_jiffies(fallback_ms));
++		}
++		mutex_unlock(&rec->comp_lock);
++		return 0;
++
++	default:
++		return -EINVAL;
++	}
++}
++
++static int msm7k_comp_pointer(struct snd_compr_stream *stream,
++			      struct snd_compr_tstamp64 *tstamp)
++{
++	struct msm7k_audrec *rec = stream->device->private_data;
++	u64 copied, off;
++
++	mutex_lock(&rec->comp_lock);
++	copied = rec->comp_copied_total;
++	mutex_unlock(&rec->comp_lock);
++
++	off = copied;
++	if (stream->runtime->buffer_size)
++		off = do_div(off, stream->runtime->buffer_size);
++	else
++		off = 0;
++
++	tstamp->byte_offset = (u32)off;
++	tstamp->copied_total = copied;
++	tstamp->sampling_rate = rec->comp_codec.sample_rate;
++	return 0;
++}
++
++static int msm7k_comp_ack(struct snd_compr_stream *stream, size_t bytes)
++{
++	struct msm7k_audrec *rec = stream->device->private_data;
++
++	mutex_lock(&rec->comp_lock);
++	rec->comp_written_total += bytes;
++	if (rec->comp_running && !rec->comp_paused)
++		msm7k_comp_feed_locked(rec);
++	mutex_unlock(&rec->comp_lock);
++	return 0;
++}
++
++static int msm7k_comp_get_caps(struct snd_compr_stream *stream,
++			       struct snd_compr_caps *caps)
++{
++	caps->direction = SND_COMPRESS_PLAYBACK;
++	caps->min_fragment_size = AUDCOMP_MIN_FRAG_SIZE;
++	caps->max_fragment_size = AUDCOMP_MAX_FRAG_SIZE;
++	caps->min_fragments = AUDCOMP_MIN_FRAGS;
++	caps->max_fragments = AUDCOMP_MAX_FRAGS;
++	caps->num_codecs = 2;
++	caps->codecs[0] = SND_AUDIOCODEC_MP3;
++	caps->codecs[1] = SND_AUDIOCODEC_AAC;
++	return 0;
++}
++
++static const u32 msm7k_comp_sample_rates[] = {
++	8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000,
++};
++
++static int msm7k_comp_get_codec_caps(struct snd_compr_stream *stream,
++				     struct snd_compr_codec_caps *codec)
++{
++	struct snd_codec_desc *d = &codec->descriptor[0];
++
++	if (codec->codec != SND_AUDIOCODEC_MP3 &&
++	    codec->codec != SND_AUDIOCODEC_AAC)
++		return -EINVAL;
++
++	codec->num_descriptors = 1;
++	memset(d, 0, sizeof(*d));
++	d->max_ch = 2;
++	d->num_sample_rates = ARRAY_SIZE(msm7k_comp_sample_rates);
++	memcpy(d->sample_rates, msm7k_comp_sample_rates,
++	       sizeof(msm7k_comp_sample_rates));
++	d->min_buffer = AUDCOMP_MIN_FRAG_SIZE;
++
++	if (codec->codec == SND_AUDIOCODEC_MP3) {
++		d->bit_rate[0] = 32000;
++		d->bit_rate[1] = 320000;
++		d->num_bitrates = 2;
++		d->rate_control = SND_RATECONTROLMODE_CONSTANTBITRATE |
++				  SND_RATECONTROLMODE_VARIABLEBITRATE;
++	} else {
++		d->bit_rate[0] = 16000;
++		d->bit_rate[1] = 320000;
++		d->num_bitrates = 2;
++		d->profiles = SND_AUDIOPROFILE_AAC;
++		d->modes = SND_AUDIOMODE_AAC_MAIN |
++			   SND_AUDIOMODE_AAC_LC |
++			   SND_AUDIOMODE_AAC_SSR |
++			   SND_AUDIOMODE_AAC_LTP |
++			   SND_AUDIOMODE_AAC_HE |
++			   SND_AUDIOMODE_AAC_HE_PS;
++		d->formats = SND_AUDIOSTREAMFORMAT_MP2ADTS |
++			     SND_AUDIOSTREAMFORMAT_MP4ADTS |
++			     SND_AUDIOSTREAMFORMAT_MP4LOAS |
++			     SND_AUDIOSTREAMFORMAT_ADIF |
++			     SND_AUDIOSTREAMFORMAT_RAW;
++	}
++	return 0;
++}
++
++static struct snd_compr_ops msm7k_comp_ops = {
++	.open		= msm7k_comp_open,
++	.free		= msm7k_comp_free,
++	.set_params	= msm7k_comp_set_params,
++	.get_params	= msm7k_comp_get_params,
++	.trigger	= msm7k_comp_trigger,
++	.pointer	= msm7k_comp_pointer,
++	.ack		= msm7k_comp_ack,
++	.get_caps	= msm7k_comp_get_caps,
++	.get_codec_caps	= msm7k_comp_get_codec_caps,
++};
 +
 +/* ==================== ALSA PCM operations ==================== */
 +
@@ -1166,7 +2041,7 @@ index 000000000..07e8d8447
 +		return 0;
 +	}
 +	rec->pb_route = val;
-+	if (rec->pb_hw_active) {
++	if (rec->pb_hw_active || rec->comp_hw_active) {
 +		u32 snd_dev = (val == PB_ROUTE_EARPIECE) ?
 +			      SND_DEVICE_HANDSET : SND_DEVICE_SPEAKER;
 +
@@ -1221,6 +2096,8 @@ index 000000000..07e8d8447
 +	rec->pb_volume = (unsigned int)val;
 +	if (rec->pb_hw_active)
 +		msm7k_audpb_send_volume(rec);
++	if (rec->comp_hw_active)
++		msm7k_audpp_send_obj_volume(rec, AUDPP_OBJ_DEC0);
 +	mutex_unlock(&rec->hw_lock);
 +	return 1;
 +}
@@ -1311,13 +2188,17 @@ index 000000000..07e8d8447
 +	rec->spk_gain = 12;
 +
 +	mutex_init(&rec->hw_lock);
++	mutex_init(&rec->comp_lock);
 +	spin_lock_init(&rec->lock);
++	INIT_DELAYED_WORK(&rec->comp_drain_work, msm7k_comp_drain_work_fn);
 +	init_completion(&rec->audmgr_ready_comp);
 +	init_completion(&rec->audmgr_dis_comp);
 +	init_completion(&rec->preproc_cfg_comp);
 +	init_completion(&rec->rec_cfg_comp);
 +	init_completion(&rec->rec_param_comp);
 +	init_completion(&rec->audpp_cfg_comp);
++	init_completion(&rec->comp_init_comp);
++	init_completion(&rec->comp_sleep_comp);
 +
 +	rec->dex = htc_dex_get(&pdev->dev);
 +	if (IS_ERR(rec->dex))
@@ -1382,6 +2263,13 @@ index 000000000..07e8d8447
 +		goto err_put_amp;
 +	}
 +
++	rec->comp_dma_buf = dmam_alloc_coherent(&pdev->dev, AUDCOMP_DMA_SIZE,
++						&rec->comp_dma_phys, GFP_KERNEL);
++	if (!rec->comp_dma_buf) {
++		ret = -ENOMEM;
++		goto err_put_amp;
++	}
++
 +	ret = msm7k_rpc_register_server(rec->rpc, MSM7K_RPC_PROG_AUDMGR_CB,
 +					MSM7K_RPC_VERS_AUDMGR_CB,
 +					msm7k_audrec_audmgr_cb, rec);
@@ -1389,6 +2277,8 @@ index 000000000..07e8d8447
 +		goto err_put_amp;
 +
 +	msm7k_adsp_register_task(rec->adsp, QDSP_TASK_AUDPP,
++				 msm7k_audrec_adsp_cb, rec);
++	msm7k_adsp_register_task(rec->adsp, QDSP_TASK_AUDPLAY0,
 +				 msm7k_audrec_adsp_cb, rec);
 +	msm7k_adsp_register_task(rec->adsp, QDSP_TASK_AUDPREPROC,
 +				 msm7k_audrec_adsp_cb, rec);
@@ -1419,6 +2309,14 @@ index 000000000..07e8d8447
 +				       AUDPB_SLOT_BYTES * 16);
 +	rec->pcm = pcm;
 +
++	rec->compr.name = "QDSP5 Offload";
++	rec->compr.ops = &msm7k_comp_ops;
++	rec->compr.private_data = rec;
++	ret = snd_compress_new(card, 0, SND_COMPRESS_PLAYBACK,
++			       "QDSP5 MP3/AAC Offload", &rec->compr);
++	if (ret)
++		goto err_card;
++
 +	for (i = 0; i < ARRAY_SIZE(msm7k_audio_controls); i++) {
 +		ret = snd_ctl_add(card, snd_ctl_new1(&msm7k_audio_controls[i], rec));
 +		if (ret)
@@ -1431,9 +2329,9 @@ index 000000000..07e8d8447
 +
 +	platform_set_drvdata(pdev, rec);
 +	dev_info(&pdev->dev,
-+		 "ALSA playback+capture ready (pb=0x%08x rec=0x%08x tpa2016=%s)\n",
++		 "ALSA playback+capture+offload ready (pb=0x%08x rec=0x%08x comp=0x%08x tpa2016=%s)\n",
 +		 (u32)rec->pb_dma_phys, (u32)rec->dma_phys,
-+		 rec->tpa2016 ? "yes" : "no");
++		 (u32)rec->comp_dma_phys, rec->tpa2016 ? "yes" : "no");
 +	return 0;
 +
 +err_card:
@@ -1441,6 +2339,7 @@ index 000000000..07e8d8447
 +err_unreg:
 +	msm7k_adsp_unregister_task(rec->adsp, QDSP_TASK_AUDREC);
 +	msm7k_adsp_unregister_task(rec->adsp, QDSP_TASK_AUDPREPROC);
++	msm7k_adsp_unregister_task(rec->adsp, QDSP_TASK_AUDPLAY0);
 +	msm7k_adsp_unregister_task(rec->adsp, QDSP_TASK_AUDPP);
 +	msm7k_rpc_unregister_server(rec->rpc, MSM7K_RPC_PROG_AUDMGR_CB);
 +err_put_amp:
@@ -1459,11 +2358,13 @@ index 000000000..07e8d8447
 +
 +	snd_card_free(rec->card);
 +	mutex_lock(&rec->hw_lock);
++	msm7k_comp_stop_hw_locked(rec);
 +	msm7k_audpb_stop_hw_locked(rec);
 +	msm7k_audrec_stop_hw_locked(rec);
 +	mutex_unlock(&rec->hw_lock);
 +	msm7k_adsp_unregister_task(rec->adsp, QDSP_TASK_AUDREC);
 +	msm7k_adsp_unregister_task(rec->adsp, QDSP_TASK_AUDPREPROC);
++	msm7k_adsp_unregister_task(rec->adsp, QDSP_TASK_AUDPLAY0);
 +	msm7k_adsp_unregister_task(rec->adsp, QDSP_TASK_AUDPP);
 +	msm7k_rpc_unregister_server(rec->rpc, MSM7K_RPC_PROG_AUDMGR_CB);
 +	if (rec->tpa2016)

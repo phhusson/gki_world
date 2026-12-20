@@ -120,7 +120,7 @@ index 000000000..f4d85827a
 +MACHINE_END
 diff --git a/arch/arm/mach-qcom/pm-msm7200a.c b/arch/arm/mach-qcom/pm-msm7200a.c
 new file mode 100644
-index 000000000..f63e30eb7
+index 000000000..7b23c072a
 --- /dev/null
 +++ b/arch/arm/mach-qcom/pm-msm7200a.c
 @@ -0,0 +1,566 @@
@@ -138,8 +138,8 @@ index 000000000..f63e30eb7
 + *       +0x414  A2M_INT_5          SMSM doorbell to ARM9 (write ~0U)
 + *       +0x440  A11S_PWRDOWN       BIT(0) enables hardware powerdown on WFI
 + *   - SMEM TOC (0x01f00000 + 0x40):
-+ *       SMEM[89] SMSM_INT_INFO     wakeup mask (0x00040200)
 + *       SMEM[94] SMSM_SHARED_STATE [0]={0, apps_state}, [1]={1, modem_state}
++ *       SMEM[95] SMSM_INT_INFO     wakeup mask (0x00040200) & pending bits
 + *       SMEM[96] SMSM_SLEEP_DELAY  sleep timeout in 32.768 kHz ticks
 + *       SMEM[97] SMSM_LIMIT_SLEEP  sleep limit (0 = allow full power collapse)
 + *   - SPL power-collapse resume hook:
@@ -191,8 +191,8 @@ index 000000000..f63e30eb7
 +#define CSR_A11S_PWRDOWN		0x440
 +
 +#define SMEM_TOC_OFF			0x0040
-+#define SMEM_ITEM_SMSM_INT_INFO		89
 +#define SMEM_ITEM_SMSM_SHARED_STATE	94
++#define SMEM_ITEM_SMSM_INT_INFO		95
 +#define SMEM_ITEM_SMSM_SLEEP_DELAY	96
 +#define SMEM_ITEM_SMSM_LIMIT_SLEEP	97
 +

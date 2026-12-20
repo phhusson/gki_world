@@ -38,10 +38,10 @@ index b7f1d2a57..e06ae123f 100644
  obj-$(CONFIG_QCOM_UBWC_CONFIG) += ubwc_config.o
 diff --git a/drivers/soc/qcom/msm7k-adsp.c b/drivers/soc/qcom/msm7k-adsp.c
 new file mode 100644
-index 000000000..0fc4a2063
+index 000000000..52a54179a
 --- /dev/null
 +++ b/drivers/soc/qcom/msm7k-adsp.c
-@@ -0,0 +1,513 @@
+@@ -0,0 +1,578 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A QDSP5 ADSP RTOS driver.
@@ -101,6 +101,7 @@ index 000000000..0fc4a2063
 +	spinlock_t task_lock;
 +
 +	int active_count;
++	int wake_count;
 +	u32 image_id;
 +	bool mod_ready[ADSP_MAX_MODULES];
 +	struct completion mod_comp[ADSP_MAX_MODULES];
@@ -440,6 +441,29 @@ index 000000000..0fc4a2063
 +}
 +EXPORT_SYMBOL_GPL(msm7k_adsp_get_image_id);
 +
++int msm7k_adsp_set_irq_wake(struct msm7k_adsp *adsp, bool on)
++{
++	int ret = 0;
++
++	if (!adsp || adsp->irq <= 0)
++		return 0;
++
++	mutex_lock(&adsp->state_lock);
++	if (on) {
++		if (adsp->wake_count == 0)
++			ret = irq_set_irq_wake(adsp->irq, 1);
++		if (!ret)
++			adsp->wake_count++;
++	} else if (adsp->wake_count > 0) {
++		adsp->wake_count--;
++		if (adsp->wake_count == 0)
++			ret = irq_set_irq_wake(adsp->irq, 0);
++	}
++	mutex_unlock(&adsp->state_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(msm7k_adsp_set_irq_wake);
++
 +struct msm7k_adsp *msm7k_adsp_get(struct device *dev)
 +{
 +	struct device_node *np;
@@ -537,6 +561,44 @@ index 000000000..0fc4a2063
 +	msm7k_rpc_put(adsp->rpc);
 +}
 +
++#ifdef CONFIG_PM_SLEEP
++static int msm7k_adsp_suspend_noirq(struct device *dev)
++{
++	struct msm7k_adsp *adsp = dev_get_drvdata(dev);
++	u32 tag;
++
++	if (READ_ONCE(adsp->active_count) <= 0 || READ_ONCE(adsp->wake_count) <= 0)
++		return 0;
++
++	/* Abort suspend if QDSP5 already posted a pending mailbox message */
++	tag = readl(adsp->base + ADSP_READ_CTRL) & 0xe0000000U;
++	if (tag == 0xa0000000U || tag == 0xc0000000U) {
++		dev_dbg(dev, "ADSP message pending during suspend_noirq, aborting\n");
++		return -EBUSY;
++	}
++	return 0;
++}
++
++static int msm7k_adsp_resume(struct device *dev)
++{
++	struct msm7k_adsp *adsp = dev_get_drvdata(dev);
++
++	/*
++	 * After ARM11 Apps Power Collapse, VIC edge latches are reset, so any
++	 * QDSP5 IRQ that woke ARM9/ARM11 may not re-assert on VIC 23. Drain
++	 * the shared mailbox immediately to service waiting DEC_NEEDS_DATA.
++	 */
++	if (READ_ONCE(adsp->active_count) > 0)
++		msm7k_adsp_drain_msgs(adsp);
++	return 0;
++}
++
++static const struct dev_pm_ops msm7k_adsp_pm_ops = {
++	.suspend_noirq = msm7k_adsp_suspend_noirq,
++	.resume = msm7k_adsp_resume,
++};
++#endif
++
 +static const struct of_device_id msm7k_adsp_of_match[] = {
 +	{ .compatible = "qcom,msm7200a-adsp" },
 +	{ }
@@ -549,6 +611,9 @@ index 000000000..0fc4a2063
 +	.driver = {
 +		.name = "msm7k-adsp",
 +		.of_match_table = msm7k_adsp_of_match,
++#ifdef CONFIG_PM_SLEEP
++		.pm = &msm7k_adsp_pm_ops,
++#endif
 +	},
 +};
 +module_platform_driver(msm7k_adsp_driver);
@@ -1121,10 +1186,10 @@ index 000000000..255fbc673
 +MODULE_LICENSE("GPL");
 diff --git a/include/linux/soc/qcom/msm7k-adsp.h b/include/linux/soc/qcom/msm7k-adsp.h
 new file mode 100644
-index 000000000..f1fdcfbb1
+index 000000000..4a643afa1
 --- /dev/null
 +++ b/include/linux/soc/qcom/msm7k-adsp.h
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,81 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Qualcomm MSM7200A QDSP5 ADSP RTOS mailbox and module lifecycle interface.
@@ -1142,6 +1207,7 @@ index 000000000..f1fdcfbb1
 +struct msm7k_adsp;
 +
 +/* QDSP5 ADSP_RTOS module IDs (verified from adsprtossvccore.dll + CIF.dll + QTV.dll) */
++#define QDSP_MOD_AUDPLAY0TASK		2
 +#define QDSP_MOD_AUDPPTASK		3
 +#define QDSP_MOD_VIDEOTASK		4
 +#define QDSP_MOD_VIDEO_TURBO		12
@@ -1157,6 +1223,7 @@ index 000000000..f1fdcfbb1
 +#define QDSP_TASK_VIDEO			4
 +#define QDSP_TASK_VFE			7
 +#define QDSP_TASK_AUDPP			9
++#define QDSP_TASK_AUDPLAY0		10
 +#define QDSP_TASK_AUDREC		16
 +#define QDSP_TASK_AUDPREPROC		17
 +
@@ -1181,6 +1248,7 @@ index 000000000..f1fdcfbb1
 +#define QDSP_Q_AUDPREPROC		0x632
 +#define QDSP_Q_AUDREC_CMD		0x636
 +#define QDSP_Q_AUDREC_ACK		0x63a
++#define QDSP_Q_AUDPLAY0_CMD		0x63e
 +
 +typedef void (*msm7k_adsp_msg_cb_t)(void *priv, u8 task_id, u8 msg_id,
 +				    const u16 *data, int nwords);
@@ -1195,6 +1263,7 @@ index 000000000..f1fdcfbb1
 +int msm7k_adsp_enable(struct msm7k_adsp *adsp, u32 mod_id);
 +int msm7k_adsp_disable(struct msm7k_adsp *adsp, u32 mod_id);
 +u32 msm7k_adsp_get_image_id(struct msm7k_adsp *adsp);
++int msm7k_adsp_set_irq_wake(struct msm7k_adsp *adsp, bool on);
 +
 +int msm7k_adsp_write_u16(struct msm7k_adsp *adsp, u32 q_off,
 +			 const u16 *cmd, int count);
