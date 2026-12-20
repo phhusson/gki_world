@@ -26,10 +26,10 @@ index ec4452ee9..4450ba46a 100644
 +obj-$(CONFIG_QCOM_MSM7K_TIMER)		+= timer-qcom-msm7k.o
 diff --git a/drivers/clocksource/timer-qcom-msm7k.c b/drivers/clocksource/timer-qcom-msm7k.c
 new file mode 100644
-index 000000000..a557b8080
+index 000000000..5d8a60f55
 --- /dev/null
 +++ b/drivers/clocksource/timer-qcom-msm7k.c
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,246 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A / MSM7x00 CSR Timer (DGT) clocksource and clockevent.
@@ -105,8 +105,21 @@ index 000000000..a557b8080
 +		return false;
 +	writel_relaxed(DGT_ENABLE_EN, dgt_base + DGT_ENABLE);
 +	writel_relaxed(DGT_ENABLE_EN, dgt_base + GPT_ENABLE);
-+	if (!collapsed)
++	if (!collapsed) {
++		if (dgt_armed) {
++			now_dgt = readl_relaxed(dgt_base + DGT_COUNT_VAL);
++			if ((s32)(now_dgt - dgt_saved_match) >= 0) {
++				u32 match = now_dgt + 384U;
++
++				writel_relaxed(match, dgt_base + DGT_MATCH_VAL);
++				while ((s32)(readl_relaxed(dgt_base + DGT_COUNT_VAL) - match) >= 0) {
++					match = readl_relaxed(dgt_base + DGT_COUNT_VAL) + 384U;
++					writel_relaxed(match, dgt_base + DGT_MATCH_VAL);
++				}
++			}
++		}
 +		return true;
++	}
 +
 +	now_dgt = readl_relaxed(dgt_base + DGT_COUNT_VAL);
 +	now_gpt = readl_relaxed(dgt_base + GPT_COUNT_VAL);

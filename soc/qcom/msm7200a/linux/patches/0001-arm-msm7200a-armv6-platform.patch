@@ -120,10 +120,10 @@ index 000000000..f4d85827a
 +MACHINE_END
 diff --git a/arch/arm/mach-qcom/pm-msm7200a.c b/arch/arm/mach-qcom/pm-msm7200a.c
 new file mode 100644
-index 000000000..35f9cb90a
+index 000000000..ccedb9c8c
 --- /dev/null
 +++ b/arch/arm/mach-qcom/pm-msm7200a.c
-@@ -0,0 +1,988 @@
+@@ -0,0 +1,995 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A (ARM1136EJ-S) idle clock gating and deep sleep
@@ -797,6 +797,7 @@ index 000000000..35f9cb90a
 +	u32 saved_clk_cntl, saved_vote = 0, type0;
 +	u32 clk_pll, clk_sel, ahb_div, src_div, src_sel;
 +	u32 apps, modem = 0, bootflag, idle_wake, sleep_ticks, sleep_us;
++	unsigned long acpu_rate;
 +	ktime_t sleep_len, delta_next;
 +	s64 sleep_ms;
 +	int elapsed, ret;
@@ -813,11 +814,26 @@ index 000000000..35f9cb90a
 +		sleep_ms = 60000;
 +
 +	/*
-+	 * Bail cleanly if any VIC IRQ is pending or a non-wakeup-capable
-+	 * peripheral (I2C, microSD SDCC2, 3D GPU, or USB HS) is active.
++	 * Bail cleanly if any VIC IRQ is pending, ACPU > 256 MHz (avoid
++	 * violating the 256 MHz single-step limit when restoring PLL from
++	 * 19.2 MHz on PC exit), a DEX mailbox call is in flight, or a
++	 * non-wakeup-capable peripheral (I2C, SDCC2, 3D GPU, USB HS) is active.
 +	 */
-+	if (readl_relaxed(pm_vic + VIC_IRQ_STATUS0) ||
++	clk_sel = readl_relaxed(pm_csr + CSR_A11S_CLK_SEL);
++	clk_pll = readl_relaxed(pm_csr + CSR_A11S_CLK_CNTL_PLL);
++	if (clk_sel & BIT(0)) {
++		src_div = clk_pll & 0xfU;
++		src_sel = (clk_pll >> 4) & 0xfU;
++	} else {
++		src_div = (clk_pll >> 8) & 0xfU;
++		src_sel = (clk_pll >> 12) & 0xfU;
++	}
++	acpu_rate = msm7k_a11s_src_rate(src_sel) / (src_div + 1U);
++	if (acpu_rate == 0 || acpu_rate > 256000000 ||
++	    readl_relaxed(pm_vic + VIC_IRQ_STATUS0) ||
 +	    readl_relaxed(pm_vic + VIC_IRQ_STATUS1) ||
++	    (readl_relaxed(pm_smem + SMEM_DEX_SERIAL_OFF) !=
++	     readl_relaxed(pm_smem + SMEM_DEX_SERIAL_OFF + 4)) ||
 +	    (pm_clk_ctl && ((readl_relaxed(pm_clk_ctl + CLK_CTL_I2C_NS) &
 +			     CLK_CTL_I2C_NS_EN) ||
 +			    (readl_relaxed(pm_clk_ctl + CLK_CTL_GLBL_CLK_ENA) &
@@ -855,17 +871,8 @@ index 000000000..35f9cb90a
 +	sleep_ticks = (u32)div_u64((u64)sleep_ms * 32768ULL, 1000U);
 +	sleep_us = (u32)sleep_ms * 1000U;
 +
-+	/* Save current ARM11 PLL source/dividers */
-+	clk_sel = readl_relaxed(pm_csr + CSR_A11S_CLK_SEL);
-+	clk_pll = readl_relaxed(pm_csr + CSR_A11S_CLK_CNTL_PLL);
++	/* Save AHB divider & CLK_CNTL (clk_sel/src_div/src_sel already captured above) */
 +	ahb_div = (clk_sel >> 1) & 0x3U;
-+	if (clk_sel & BIT(0)) {
-+		src_div = clk_pll & 0xfU;
-+		src_sel = (clk_pll >> 4) & 0xfU;
-+	} else {
-+		src_div = (clk_pll >> 8) & 0xfU;
-+		src_sel = (clk_pll >> 12) & 0xfU;
-+	}
 +	saved_clk_cntl = readl_relaxed(pm_csr + CSR_A11S_CLK_CNTL);
 +
 +	if (smsm_int_info) {

@@ -59,5 +59,8 @@ Kernel: Linux 6.18.65-dirty (#138 -> #141/#142, armv6l, CONFIG_CPU_IDLE=y, menu 
    exact monotonic wall-clock time, display/Wi-Fi/SSH/input fully responsive; awake-instant ADC
    reads 200-210 mA at 122.88 MHz with true collapsed-average lower.)
 
-- Kernel #142 built & staged to `/boot/2ndstage/zImage` with `PC-NO-XO` enabled by default and
-  `GLBL_CLK_ENA` busy guard (`GRP | SDC2_H | USB_HS`).
+- Kernel #143 live-verified on battery across automatic AC-unplug transition
+  (`usb_online=0`, `adbd=off`, `usb_pm=suspended`), full 5.4 MB Wi-Fi `scp` burst
+  at 494.7 KB/s (bit-exact SHA256 `6a1ce5ed...`) with `acpu <= 256 MHz` + aborted-PC
+  DGT expiry re-arm + DEX-busy + `GLBL_CLK_ENA` guards, followed by immediate
+  `PC-NO-XO` resumption (`pc=14 -> 23`, exact `t0=290.27 -> t1=296.37` across `sleep 6`).
