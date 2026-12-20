@@ -1128,44 +1128,67 @@
 	};
 };
 
+&{/cpus} {
+	idle-states {
+		entry-method = "psci";
+
+		cpu_sleep: cpu-sleep {
+			compatible = "arm,idle-state";
+			local-timer-stop;
+			arm,psci-suspend-param = <0x00010001>;
+			entry-latency-us = <600>;
+			exit-latency-us = <600>;
+			min-residency-us = <1200>;
+		};
+	};
+};
+
 &cpu0 {
 	proc-supply = <&mt6357_vproc_reg>;
 	sram-supply = <&mt6357_vsram_proc_reg>;
+	cpu-idle-states = <&cpu_sleep>;
 };
 
 &cpu1 {
 	proc-supply = <&mt6357_vproc_reg>;
 	sram-supply = <&mt6357_vsram_proc_reg>;
+	cpu-idle-states = <&cpu_sleep>;
 };
 
 &cpu2 {
 	proc-supply = <&mt6357_vproc_reg>;
 	sram-supply = <&mt6357_vsram_proc_reg>;
+	cpu-idle-states = <&cpu_sleep>;
 };
 
 &cpu3 {
 	proc-supply = <&mt6357_vproc_reg>;
 	sram-supply = <&mt6357_vsram_proc_reg>;
+	cpu-idle-states = <&cpu_sleep>;
 };
 
 &cpu4 {
 	proc-supply = <&mt6357_vproc_reg>;
 	sram-supply = <&mt6357_vsram_proc_reg>;
+	cpu-idle-states = <&cpu_sleep>;
 };
 
 &cpu5 {
 	proc-supply = <&mt6357_vproc_reg>;
 	sram-supply = <&mt6357_vsram_proc_reg>;
+	cpu-idle-states = <&cpu_sleep>;
 };
 
 &cpu6 {
 	proc-supply = <&mt6357_vproc_reg>;
 	sram-supply = <&mt6357_vsram_proc_reg>;
+	cpu-idle-states = <&cpu_sleep>;
 };
 
 &cpu7 {
 	proc-supply = <&mt6357_vproc_reg>;
 	sram-supply = <&mt6357_vsram_proc_reg>;
+	cpu-idle-states = <&cpu_sleep>;
 };
 
 &cci {
@@ -1203,6 +1226,13 @@
 };
 
 / {
+	clk13m: clk13m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <13000000>;
+		clock-output-names = "clk13m";
+	};
+
 	reserved-memory {
 		sspm_share: sspm-share {
 			no-map;
@@ -1221,6 +1251,13 @@
 		dvfsrc: dvfsrc@10012000 {
 			compatible = "mediatek,mt6765-dvfsrc";
 			reg = <0x0 0x10012000 0x0 0x1000>;
+		};
+
+		sys_timer: timer@10017000 {
+			compatible = "mediatek,mt6765-timer";
+			reg = <0x0 0x10017000 0x0 0x1000>;
+			interrupts = <GIC_SPI 194 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clk13m>;
 		};
 
 		sspm: sspm@10440000 {
