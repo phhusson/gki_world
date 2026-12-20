@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <grp.h>
 #include <ifaddrs.h>
 #include <linux/input.h>
 #include <linux/kd.h>
@@ -1159,6 +1160,78 @@ static void vterm_resize(struct vterm *t, int new_cols, int new_rows)
 	}
 }
 
+static const char *g_user = "phh";
+
+/* Parse /etc/passwd and /etc/group directly (safe in static glibc without NSS) */
+static bool lookup_user_passwd(const char *user, uid_t *out_uid, gid_t *out_gid,
+			       char *out_home, size_t home_sz,
+			       char *out_shell, size_t shell_sz)
+{
+	FILE *f = fopen("/etc/passwd", "r");
+	if (!f)
+		return false;
+	char line[512];
+	bool found = false;
+	while (fgets(line, sizeof(line), f)) {
+		char *nl = strchr(line, '\n');
+		if (nl) *nl = '\0';
+		char *p = line;
+		char *name = strsep(&p, ":");
+		(void)strsep(&p, ":"); /* pw */
+		char *uid_s = strsep(&p, ":");
+		char *gid_s = strsep(&p, ":");
+		(void)strsep(&p, ":"); /* gecos */
+		char *home = strsep(&p, ":");
+		char *shell = strsep(&p, ":");
+		if (name && uid_s && gid_s && home && strcmp(name, user) == 0) {
+			*out_uid = (uid_t)strtoul(uid_s, NULL, 10);
+			*out_gid = (gid_t)strtoul(gid_s, NULL, 10);
+			snprintf(out_home, home_sz, "%s", home);
+			snprintf(out_shell, shell_sz, "%s",
+				 (shell && shell[0]) ? shell : "/bin/bash");
+			found = true;
+			break;
+		}
+	}
+	fclose(f);
+	return found;
+}
+
+static int lookup_user_groups(const char *user, gid_t primary_gid,
+			      gid_t *gids, int max_gids)
+{
+	int n = 0;
+	if (max_gids > 0)
+		gids[n++] = primary_gid;
+	FILE *f = fopen("/etc/group", "r");
+	if (!f)
+		return n;
+	char line[1024];
+	while (fgets(line, sizeof(line), f) && n < max_gids) {
+		char *nl = strchr(line, '\n');
+		if (nl) *nl = '\0';
+		char *p = line;
+		(void)strsep(&p, ":"); /* name */
+		(void)strsep(&p, ":"); /* pw */
+		char *gid_s = strsep(&p, ":");
+		char *members = strsep(&p, ":");
+		if (!gid_s || !members || !members[0])
+			continue;
+		gid_t gid = (gid_t)strtoul(gid_s, NULL, 10);
+		if (gid == primary_gid)
+			continue;
+		char *m;
+		while ((m = strsep(&members, ",")) != NULL) {
+			if (strcmp(m, user) == 0) {
+				gids[n++] = gid;
+				break;
+			}
+		}
+	}
+	fclose(f);
+	return n;
+}
+
 static int vterm_spawn(struct vterm *t, int cols, int rows, const char *shell_cmd)
 {
 	memset(t, 0, sizeof(*t));
@@ -1171,7 +1244,22 @@ static int vterm_spawn(struct vterm *t, int cols, int rows, const char *shell_cm
 	t->cursor_visible = true;
 	t->auto_wrap = true;
 	t->sb = calloc((size_t)SCROLLBACK_LINES * MAX_COLS, sizeof(struct cell));
-	snprintf(t->title, sizeof(t->title), "root@rhodium");
+
+	uid_t uid = 0;
+	gid_t gid = 0;
+	char home[128] = "/root";
+	char shell[128] = "/bin/bash";
+	const char *user = "root";
+	gid_t supp_gids[32];
+	int n_supp = 0;
+
+	if (g_user && g_user[0] &&
+	    lookup_user_passwd(g_user, &uid, &gid, home, sizeof(home),
+			       shell, sizeof(shell))) {
+		user = g_user;
+		n_supp = lookup_user_groups(user, gid, supp_gids, 32);
+	}
+	snprintf(t->title, sizeof(t->title), "%s@rhodium", user);
 
 	vterm_resize(t, cols, rows);
 
@@ -1188,21 +1276,33 @@ static int vterm_spawn(struct vterm *t, int cols, int rows, const char *shell_cm
 		return -1;
 	}
 	if (pid == 0) {
-		/* Child shell */
+		/* Child shell: drop privileges cleanly to target user */
+		if (uid != 0 || gid != 0) {
+			if (fchown(0, uid, gid) != 0) {}
+			if (n_supp > 0 && setgroups((size_t)n_supp, supp_gids) != 0) {}
+			if (setgid(gid) != 0) {}
+			if (setuid(uid) != 0) {}
+		}
 		setenv("TERM", "xterm-256color", 1);
 		setenv("COLORTERM", "truecolor", 1);
 		setenv("LANG", "C.UTF-8", 1);
-		setenv("HOME", "/root", 1);
-		setenv("USER", "root", 1);
-		setenv("LOGNAME", "root", 1);
-		setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
-		if (chdir("/root") != 0) {
+		setenv("HOME", home, 1);
+		setenv("USER", user, 1);
+		setenv("LOGNAME", user, 1);
+		setenv("SHELL", shell, 1);
+		setenv("PATH", uid == 0 ?
+		       "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" :
+		       "/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games", 1);
+		if (chdir(home) != 0) {
 			if (chdir("/") != 0) {}
 		}
 		if (shell_cmd && shell_cmd[0]) {
-			execl("/bin/bash", "-bash", "-c", shell_cmd, NULL);
+			execl(shell, shell, "-c", shell_cmd, NULL);
 		} else {
-			execl("/bin/bash", "-bash", "-l", NULL);
+			char argv0[140];
+			const char *base = strrchr(shell, '/');
+			snprintf(argv0, sizeof(argv0), "-%s", base ? base + 1 : shell);
+			execl(shell, argv0, "-l", NULL);
 			execl("/bin/sh", "-sh", NULL);
 		}
 		_exit(127);
@@ -2846,18 +2946,20 @@ int main(int argc, char **argv)
 		{ "font",   required_argument, NULL, 'f' },
 		{ "rot",    required_argument, NULL, 'r' },
 		{ "hz",     required_argument, NULL, 'z' },
+		{ "user",   required_argument, NULL, 'u' },
 		{ "cmd",    required_argument, NULL, 'c' },
 		{ "bench",  required_argument, NULL, 'b' },
 		{ NULL, 0, NULL, 0 }
 	};
 	int ch;
-	while ((ch = getopt_long(argc, argv, "qaf:r:z:c:b:", opts, NULL)) != -1) {
+	while ((ch = getopt_long(argc, argv, "qaf:r:z:u:c:b:", opts, NULL)) != -1) {
 		switch (ch) {
 		case 'q': g_swap_qwerty = true; break;
 		case 'a': g_swap_qwerty = false; break;
 		case 'f': g_font_idx = atoi(optarg) % NUM_RHODIUM_FONTS; break;
 		case 'r': force_rot = atoi(optarg); break;
 		case 'z': want_hz = atoi(optarg); break;
+		case 'u': g_user = optarg; break;
 		case 'c': init_cmd = optarg; break;
 		case 'b': benchmark_secs = atoi(optarg); break;
 		default: break;
