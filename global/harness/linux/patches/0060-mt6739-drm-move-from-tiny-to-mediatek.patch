@@ -1,0 +1,83 @@
+diff --git a/drivers/gpu/drm/Makefile b/drivers/gpu/drm/Makefile
+--- a/drivers/gpu/drm/Makefile
++++ b/drivers/gpu/drm/Makefile
+@@ -205,6 +205,7 @@
+ obj-$(CONFIG_DRM_ATMEL_HLCDC)	+= atmel-hlcdc/
+ obj-$(CONFIG_DRM_RCAR_DU) += renesas/
+ obj-$(CONFIG_DRM_MEDIATEK) += mediatek/
++obj-$(CONFIG_DRM_MT6739_OVL_KMS) += mediatek/
+ obj-$(CONFIG_DRM_MESON)	+= meson/
+ obj-y			+= i2c/
+ obj-y			+= panel/
+diff --git a/drivers/gpu/drm/tiny/Kconfig b/drivers/gpu/drm/tiny/Kconfig
+--- a/drivers/gpu/drm/tiny/Kconfig
++++ b/drivers/gpu/drm/tiny/Kconfig
+@@ -13,15 +13,6 @@
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called appletbdrm.
+ 
+-config DRM_MT6739_OVL_KMS
+-	tristate "MediaTek MT6739 OVL0 minimal KMS"
+-	depends on DRM && OF
+-	select DRM_GEM_DMA_HELPER
+-	select DRM_KMS_HELPER
+-	help
+-	  Minimal KMS/DRM driver for MediaTek MT6739 DISP_OVL0 reusing
+-	  bootloader-initialized DSI0/panel video-mode scanout.
+-
+ config DRM_ARCPGU
+ 	tristate "ARC PGU"
+ 	depends on DRM && OF
+diff --git a/drivers/gpu/drm/tiny/Makefile b/drivers/gpu/drm/tiny/Makefile
+--- a/drivers/gpu/drm/tiny/Makefile
++++ b/drivers/gpu/drm/tiny/Makefile
+@@ -1,7 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+ obj-$(CONFIG_DRM_APPLETBDRM)		+= appletbdrm.o
+-obj-$(CONFIG_DRM_MT6739_OVL_KMS)	+= mt6739_ovl_kms.o mt6739_dsi_panel.o panel-ktouch-i9-st7701s.o
+ obj-$(CONFIG_DRM_ARCPGU)		+= arcpgu.o
+ obj-$(CONFIG_DRM_BOCHS)			+= bochs.o
+ obj-$(CONFIG_DRM_CIRRUS_QEMU)		+= cirrus-qemu.o
+diff --git a/drivers/gpu/drm/mediatek/Kconfig b/drivers/gpu/drm/mediatek/Kconfig
+--- a/drivers/gpu/drm/mediatek/Kconfig
++++ b/drivers/gpu/drm/mediatek/Kconfig
+@@ -36,3 +36,13 @@
+ 	select SND_SOC_HDMI_CODEC if SND_SOC
+ 	help
+ 	  DRM/KMS HDMI driver for Mediatek SoCs
++
++config DRM_MT6739_OVL_KMS
++	tristate "MediaTek MT6739 OVL0 KMS"
++	depends on DRM && OF
++	select DRM_GEM_DMA_HELPER
++	select DRM_KMS_HELPER
++	help
++	  KMS/DRM driver for MediaTek MT6739 DISP_OVL0 + DSI0/MIPITX0
++	  with 4 overlay planes, MDP offload, seamless refresh-rate
++	  modeset, and mm power-domain management.
+diff --git a/drivers/gpu/drm/mediatek/Makefile b/drivers/gpu/drm/mediatek/Makefile
+--- a/drivers/gpu/drm/mediatek/Makefile
++++ b/drivers/gpu/drm/mediatek/Makefile
+@@ -26,3 +26,5 @@
+ obj-$(CONFIG_DRM_MEDIATEK_HDMI) += mtk_hdmi_ddc.o
+ 
+ obj-$(CONFIG_DRM_MEDIATEK_DP) += mtk_dp.o
++
++obj-$(CONFIG_DRM_MT6739_OVL_KMS) += mt6739_ovl_kms.o mt6739_dsi_panel.o panel-ktouch-i9-st7701s.o
+diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/mediatek/mt6739_ovl_kms.c
+similarity index 100%
+rename from drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+rename to drivers/gpu/drm/mediatek/mt6739_ovl_kms.c
+diff --git a/drivers/gpu/drm/tiny/mt6739_dsi_panel.c b/drivers/gpu/drm/mediatek/mt6739_dsi_panel.c
+similarity index 100%
+rename from drivers/gpu/drm/tiny/mt6739_dsi_panel.c
+rename to drivers/gpu/drm/mediatek/mt6739_dsi_panel.c
+diff --git a/drivers/gpu/drm/tiny/mt6739_dsi_panel.h b/drivers/gpu/drm/mediatek/mt6739_dsi_panel.h
+similarity index 100%
+rename from drivers/gpu/drm/tiny/mt6739_dsi_panel.h
+rename to drivers/gpu/drm/mediatek/mt6739_dsi_panel.h
+diff --git a/drivers/gpu/drm/tiny/panel-ktouch-i9-st7701s.c b/drivers/gpu/drm/mediatek/panel-ktouch-i9-st7701s.c
+similarity index 100%
+rename from drivers/gpu/drm/tiny/panel-ktouch-i9-st7701s.c
+rename to drivers/gpu/drm/mediatek/panel-ktouch-i9-st7701s.c
