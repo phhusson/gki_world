@@ -1,0 +1,456 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Tiny zero-dependency Wi-Fi TUI wrapper around wpa_cli for HTC Rhodium.
+# Works without sudo for users in the 'netdev' group.
+
+set -u
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+IFACE="${1:-wlan0}"
+WPA="/usr/sbin/wpa_cli"
+IP="/usr/sbin/ip"
+
+# Colors (Tokyo Night)
+C_RST=$'\e[0m'
+C_BOLD=$'\e[1m'
+C_DIM=$'\e[2m'
+C_CYAN=$'\e[36m'
+C_BLUE=$'\e[34m'
+C_GREEN=$'\e[32m'
+C_YELLOW=$'\e[33m'
+C_RED=$'\e[31m'
+C_REV=$'\e[7m'
+
+MODE="scan"     # scan | saved
+SEL=0
+MSG=""
+MSG_COL="$C_CYAN"
+
+# Scan arrays
+SCAN_SSIDS=()
+SCAN_SIGS=()
+SCAN_SECS=()
+
+# Saved arrays
+SAVED_IDS=()
+SAVED_SSIDS=()
+SAVED_FLAGS=()
+
+cleanup() {
+	printf '\e[?25h\e[?1049l%s' "$C_RST"
+	stty sane 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+wpa() {
+	"$WPA" -i "$IFACE" "$@" 2>/dev/null
+}
+
+sig_bars() {
+	local dbm="$1"
+	if   (( dbm >= -55 )); then printf '%s▂▄▆█%s' "$C_GREEN"  "$C_RST"
+	elif (( dbm >= -67 )); then printf '%s▂▄▆ %s' "$C_GREEN"  "$C_RST"
+	elif (( dbm >= -78 )); then printf '%s▂▄  %s' "$C_YELLOW" "$C_RST"
+	else                        printf '%s▂   %s' "$C_RED"    "$C_RST"
+	fi
+}
+
+load_saved() {
+	SAVED_IDS=()
+	SAVED_SSIDS=()
+	SAVED_FLAGS=()
+	local line id ssid bssid flags
+	while IFS=$'\t' read -r id ssid bssid flags; do
+		[[ "$id" =~ ^[0-9]+$ ]] || continue
+		SAVED_IDS+=("$id")
+		SAVED_SSIDS+=("$ssid")
+		SAVED_FLAGS+=("${flags:-}")
+	done < <(wpa list_networks | tail -n +2)
+}
+
+find_saved_id() {
+	local target="$1" i
+	for i in "${!SAVED_SSIDS[@]}"; do
+		if [[ "${SAVED_SSIDS[$i]}" == "$target" ]]; then
+			printf '%s' "${SAVED_IDS[$i]}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+do_scan() {
+	MSG="Scanning $IFACE..."
+	MSG_COL="$C_YELLOW"
+	draw
+	wpa scan >/dev/null || true
+	sleep 2
+	load_saved
+	SCAN_SSIDS=()
+	SCAN_SIGS=()
+	SCAN_SECS=()
+	local sig sec ssid
+	while IFS=$'\t' read -r sig sec ssid; do
+		[[ -n "$ssid" ]] || continue
+		SCAN_SIGS+=("$sig")
+		SCAN_SECS+=("$sec")
+		SCAN_SSIDS+=("$ssid")
+	done < <(wpa scan_results | tail -n +2 | awk -F'\t' '
+		NF >= 5 && $5 != "" && $5 !~ /^\\x00/ {
+			sig = $3 + 0
+			fl = $4
+			ssid = $5
+			if (!(ssid in best) || sig > best[ssid]) {
+				best[ssid] = sig
+				if (fl ~ /WPA2/) sec[ssid] = "WPA2"
+				else if (fl ~ /WPA/) sec[ssid] = "WPA "
+				else if (fl ~ /WEP/) sec[ssid] = "WEP "
+				else sec[ssid] = "OPEN"
+			}
+		}
+		END {
+			for (s in best)
+				printf "%d\t%s\t%s\n", best[s], sec[s], s
+		}
+	' | sort -rn -k1,1)
+	SEL=0
+	MSG="Found ${#SCAN_SSIDS[@]} networks"
+	MSG_COL="$C_GREEN"
+}
+
+get_status() {
+	ST_STATE="UNKNOWN"
+	ST_SSID="-"
+	ST_IP="-"
+	ST_RSSI=""
+	local k v
+	while IFS='=' read -r k v; do
+		case "$k" in
+			wpa_state) ST_STATE="$v" ;;
+			ssid)      ST_SSID="$v" ;;
+			ip_address) ST_IP="$v" ;;
+		esac
+	done < <(wpa status)
+	if [[ "$ST_IP" == "-" || -z "$ST_IP" ]]; then
+		ST_IP=$("$IP" -4 -o addr show dev "$IFACE" 2>/dev/null | awk '{print $4}' | head -n 1)
+		[[ -n "$ST_IP" ]] || ST_IP="no-ip"
+	fi
+	ST_RSSI=$(wpa signal_poll | awk -F= '/^RSSI=/{print $2}')
+}
+
+draw() {
+	local cols rows
+	cols=$(tput cols 2>/dev/null || printf 80)
+	rows=$(tput lines 2>/dev/null || printf 24)
+	(( cols < 40 )) && cols=40
+	(( rows < 12 )) && rows=12
+
+	get_status
+
+	printf '\e[H\e[2J'
+	local bar_w=$(( cols - 2 ))
+	local hline
+	hline=$(printf '%*s' "$bar_w" '' | tr ' ' '─')
+
+	# Header box
+	printf '%s╭%s╮%s\n' "$C_CYAN" "$hline" "$C_RST"
+	local st_col="$C_YELLOW"
+	[[ "$ST_STATE" == "COMPLETED" ]] && st_col="$C_GREEN"
+	[[ "$ST_STATE" == "DISCONNECTED" || "$ST_STATE" == "INACTIVE" ]] && st_col="$C_RED"
+	local rssi_txt=""
+	[[ -n "$ST_RSSI" ]] && rssi_txt=" (${ST_RSSI} dBm)"
+	printf '%s│%s %sWi-Fi [%s]%s  State: %s%s%s  SSID: %s%s%s%s  IP: %s%s%s\n' \
+		"$C_CYAN" "$C_RST" "$C_BOLD" "$IFACE" "$C_RST" \
+		"$st_col" "$ST_STATE" "$C_RST" \
+		"$C_BOLD" "$ST_SSID" "$C_RST" "$rssi_txt" \
+		"$C_CYAN" "$ST_IP" "$C_RST"
+	printf '%s╰%s╯%s\n' "$C_CYAN" "$hline" "$C_RST"
+
+	# List area
+	local list_h=$(( rows - 7 ))
+	(( list_h < 3 )) && list_h=3
+
+	if [[ "$MODE" == "scan" ]]; then
+		printf ' %sNearby Networks%s  %s(↑/↓ move, Enter connect, r rescan, s saved, m manual, d disc, q quit)%s\n' \
+			"$C_BOLD" "$C_RST" "$C_DIM" "$C_RST"
+		local total=${#SCAN_SSIDS[@]}
+		if (( total == 0 )); then
+			printf '\n  %sNo networks found. Press r to rescan or m for manual SSID.%s\n' "$C_DIM" "$C_RST"
+		else
+			(( SEL >= total )) && SEL=$(( total - 1 ))
+			(( SEL < 0 )) && SEL=0
+			local start=0
+			(( SEL >= list_h )) && start=$(( SEL - list_h + 1 ))
+			local i end=$(( start + list_h ))
+			(( end > total )) && end=$total
+			for (( i = start; i < end; i++ )); do
+				local ssid="${SCAN_SSIDS[$i]}"
+				local sig="${SCAN_SIGS[$i]}"
+				local sec="${SCAN_SECS[$i]}"
+				local badge=""
+				if [[ "$ST_STATE" == "COMPLETED" && "$ssid" == "$ST_SSID" ]]; then
+					badge=" ${C_GREEN}[connected]${C_RST}"
+				elif find_saved_id "$ssid" >/dev/null; then
+					badge=" ${C_CYAN}[saved]${C_RST}"
+				fi
+				if (( i == SEL )); then
+					printf ' %s▸%s %s %4ddBm  %-4s  %s%s%s%s\n' \
+						"$C_CYAN" "$C_RST" "$(sig_bars "$sig")" "$sig" "$sec" \
+						"$C_REV$C_BOLD" " $ssid " "$C_RST" "$badge"
+				else
+					printf '   %s %4ddBm  %-4s   %s%s\n' \
+						"$(sig_bars "$sig")" "$sig" "$sec" "$ssid" "$badge"
+				fi
+			done
+		fi
+	else
+		printf ' %sSaved Networks%s  %s(↑/↓ move, Enter connect, x forget, b/Esc back, q quit)%s\n' \
+			"$C_BOLD" "$C_RST" "$C_DIM" "$C_RST"
+		local total=${#SAVED_IDS[@]}
+		if (( total == 0 )); then
+			printf '\n  %sNo saved networks.%s\n' "$C_DIM" "$C_RST"
+		else
+			(( SEL >= total )) && SEL=$(( total - 1 ))
+			(( SEL < 0 )) && SEL=0
+			local start=0
+			(( SEL >= list_h )) && start=$(( SEL - list_h + 1 ))
+			local i end=$(( start + list_h ))
+			(( end > total )) && end=$total
+			for (( i = start; i < end; i++ )); do
+				local id="${SAVED_IDS[$i]}"
+				local ssid="${SAVED_SSIDS[$i]}"
+				local fl="${SAVED_FLAGS[$i]}"
+				local tag=""
+				[[ "$fl" == *CURRENT* ]] && tag=" ${C_GREEN}[CURRENT]${C_RST}"
+				[[ "$fl" == *DISABLED* ]] && tag=" ${C_DIM}[disabled]${C_RST}"
+				if (( i == SEL )); then
+					printf ' %s▸%s #%2s  %s%s%s%s\n' \
+						"$C_CYAN" "$C_RST" "$id" "$C_REV$C_BOLD" " $ssid " "$C_RST" "$tag"
+				else
+					printf '   #%2s   %s%s\n' "$id" "$ssid" "$tag"
+				fi
+			done
+		fi
+	fi
+
+	# Bottom status message
+	printf '\e[%d;1H%s%s%s\e[K' "$rows" "$MSG_COL" "$MSG" "$C_RST"
+}
+
+prompt_line() {
+	local label="$1"
+	local rows
+	rows=$(tput lines 2>/dev/null || printf 24)
+	printf '\e[%d;1H\e[K\e[?25h%s%s%s' "$rows" "$C_BOLD$C_CYAN" "$label" "$C_RST"
+	stty echo icanon 2>/dev/null || true
+	local val=""
+	IFS= read -er val || val=""
+	stty -echo -icanon 2>/dev/null || true
+	printf '\e[?25l'
+	REPLY="$val"
+}
+
+wait_connect() {
+	local target="$1" i
+	for (( i = 1; i <= 10; i++ )); do
+		get_status
+		if [[ "$ST_STATE" == "COMPLETED" && "$ST_SSID" == "$target" ]]; then
+			MSG="Connected to $target ($ST_IP)"
+			MSG_COL="$C_GREEN"
+			return 0
+		fi
+		MSG="Connecting to $target... (${i}s, $ST_STATE)"
+		MSG_COL="$C_YELLOW"
+		draw
+		sleep 1
+	done
+	MSG="Timed out connecting to $target (state: $ST_STATE)"
+	MSG_COL="$C_RED"
+	return 1
+}
+
+connect_new() {
+	local ssid="$1" sec="$2" hidden="${3:-0}"
+	local psk=""
+	if [[ "$sec" != "OPEN" ]]; then
+		prompt_line "Passphrase for '$ssid' (empty=cancel): "
+		psk="$REPLY"
+		if [[ -z "$psk" ]]; then
+			MSG="Cancelled"
+			MSG_COL="$C_DIM"
+			return
+		fi
+		if (( ${#psk} < 8 )); then
+			MSG="Error: WPA passphrase must be at least 8 chars"
+			MSG_COL="$C_RED"
+			return
+		fi
+	fi
+
+	local nid
+	nid=$(wpa add_network | tail -n 1)
+	if ! [[ "$nid" =~ ^[0-9]+$ ]]; then
+		MSG="Failed to add network (check netdev permissions)"
+		MSG_COL="$C_RED"
+		return
+	fi
+	wpa set_network "$nid" ssid "\"$ssid\"" >/dev/null
+	if [[ "$hidden" == "1" ]]; then
+		wpa set_network "$nid" scan_ssid 1 >/dev/null
+	fi
+	if [[ -z "$psk" ]]; then
+		wpa set_network "$nid" key_mgmt NONE >/dev/null
+	else
+		wpa set_network "$nid" psk "\"$psk\"" >/dev/null
+	fi
+	wpa enable_network "$nid" >/dev/null
+	wpa select_network "$nid" >/dev/null
+	wpa save_config >/dev/null || true
+	load_saved
+	wait_connect "$ssid" || true
+}
+
+connect_selected_scan() {
+	(( ${#SCAN_SSIDS[@]} == 0 )) && return
+	local ssid="${SCAN_SSIDS[$SEL]}"
+	local sec="${SCAN_SECS[$SEL]}"
+	local nid
+	if nid=$(find_saved_id "$ssid"); then
+		wpa enable_network "$nid" >/dev/null
+		wpa select_network "$nid" >/dev/null
+		wpa save_config >/dev/null || true
+		wait_connect "$ssid" || true
+	else
+		connect_new "$ssid" "$sec" 0
+	fi
+}
+
+manual_add() {
+	prompt_line "SSID (empty=cancel): "
+	local ssid="$REPLY"
+	[[ -z "$ssid" ]] && { MSG="Cancelled"; MSG_COL="$C_DIM"; return; }
+	prompt_line "Passphrase (empty for open network): "
+	local psk="$REPLY"
+	if [[ -z "$psk" ]]; then
+		connect_new "$ssid" "OPEN" 1
+	else
+		if (( ${#psk} < 8 )); then
+			MSG="Error: WPA passphrase must be at least 8 chars"
+			MSG_COL="$C_RED"
+			return
+		fi
+		local nid
+		nid=$(wpa add_network | tail -n 1)
+		if ! [[ "$nid" =~ ^[0-9]+$ ]]; then
+			MSG="Failed to add network"
+			MSG_COL="$C_RED"
+			return
+		fi
+		wpa set_network "$nid" ssid "\"$ssid\"" >/dev/null
+		wpa set_network "$nid" scan_ssid 1 >/dev/null
+		wpa set_network "$nid" psk "\"$psk\"" >/dev/null
+		wpa enable_network "$nid" >/dev/null
+		wpa select_network "$nid" >/dev/null
+		wpa save_config >/dev/null || true
+		load_saved
+		wait_connect "$ssid" || true
+	fi
+}
+
+if ! wpa ping | grep -q PONG; then
+	echo "wifi: cannot talk to wpa_supplicant on $IFACE (is wpa_supplicant@$IFACE running?)" >&2
+	exit 1
+fi
+
+printf '\e[?1049h\e[?25l'
+stty -echo -icanon min 1 time 0 2>/dev/null || true
+
+do_scan
+
+while true; do
+	draw
+	key=""
+	IFS= read -rsn1 key || break
+	if [[ "$key" == $'\e' ]]; then
+		k2=""
+		if IFS= read -rsn1 -t 0.05 k2; then
+			if [[ "$k2" == "[" || "$k2" == "O" ]]; then
+				k3=""
+				IFS= read -rsn1 -t 0.05 k3 || true
+				case "$k3" in
+					A) (( SEL > 0 )) && SEL=$(( SEL - 1 )) ;;
+					B) SEL=$(( SEL + 1 )) ;;
+					3) # Delete key
+						IFS= read -rsn1 -t 0.05 _ || true
+						if [[ "$MODE" == "saved" && ${#SAVED_IDS[@]} -gt 0 ]]; then
+							local_id="${SAVED_IDS[$SEL]}"
+							local_ss="${SAVED_SSIDS[$SEL]}"
+							wpa remove_network "$local_id" >/dev/null
+							wpa save_config >/dev/null || true
+							load_saved
+							MSG="Removed saved network '$local_ss'"
+							MSG_COL="$C_YELLOW"
+						fi
+						;;
+				esac
+			fi
+		else
+			if [[ "$MODE" == "saved" ]]; then
+				MODE="scan"
+				SEL=0
+			else
+				break
+			fi
+		fi
+		continue
+	fi
+
+	case "$key" in
+		q|Q) break ;;
+		k|K) (( SEL > 0 )) && SEL=$(( SEL - 1 )) ;;
+		j|J) SEL=$(( SEL + 1 )) ;;
+		r|R) MODE="scan"; do_scan ;;
+		s|S)
+			if [[ "$MODE" == "scan" ]]; then
+				MODE="saved"; SEL=0; load_saved; MSG="Saved networks (${#SAVED_IDS[@]})"; MSG_COL="$C_CYAN"
+			else
+				MODE="scan"; SEL=0
+			fi
+			;;
+		b|B) MODE="scan"; SEL=0 ;;
+		m|M) manual_add ;;
+		d|D)
+			wpa disconnect >/dev/null
+			MSG="Disconnected $IFACE"
+			MSG_COL="$C_YELLOW"
+			;;
+		c|C)
+			wpa reconnect >/dev/null
+			MSG="Reconnecting $IFACE..."
+			MSG_COL="$C_CYAN"
+			;;
+		x|X)
+			if [[ "$MODE" == "saved" && ${#SAVED_IDS[@]} -gt 0 ]]; then
+				local_id="${SAVED_IDS[$SEL]}"
+				local_ss="${SAVED_SSIDS[$SEL]}"
+				wpa remove_network "$local_id" >/dev/null
+				wpa save_config >/dev/null || true
+				load_saved
+				MSG="Removed saved network '$local_ss'"
+				MSG_COL="$C_YELLOW"
+			fi
+			;;
+		"") # Enter
+			if [[ "$MODE" == "scan" ]]; then
+				connect_selected_scan
+			elif (( ${#SAVED_IDS[@]} > 0 )); then
+				local_id="${SAVED_IDS[$SEL]}"
+				local_ss="${SAVED_SSIDS[$SEL]}"
+				wpa enable_network "$local_id" >/dev/null
+				wpa select_network "$local_id" >/dev/null
+				wpa save_config >/dev/null || true
+				wait_connect "$local_ss" || true
+			fi
+			;;
+	esac
+done
