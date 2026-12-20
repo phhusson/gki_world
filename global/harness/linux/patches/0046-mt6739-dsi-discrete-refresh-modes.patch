@@ -1,0 +1,316 @@
+diff --git a/drivers/gpu/drm/tiny/mt6739_dsi_panel.h b/drivers/gpu/drm/tiny/mt6739_dsi_panel.h
+--- a/drivers/gpu/drm/tiny/mt6739_dsi_panel.h
++++ b/drivers/gpu/drm/tiny/mt6739_dsi_panel.h
+@@ -13,5 +13,10 @@
+ int mt6739_dsi_panel_reinit(struct mt6739_dsi_panel *dp);
+ bool mt6739_dsi_panel_is_active(struct mt6739_dsi_panel *dp);
+ int mt6739_dsi_panel_read_id(struct mt6739_dsi_panel *dp, u8 id[3]);
++u32 mt6739_dsi_panel_get_pll_mhz(struct mt6739_dsi_panel *dp);
++void mt6739_dsi_panel_get_timings(struct mt6739_dsi_panel *dp,
++				  u32 *vsa, u32 *vbp,
++				  u32 *hsa, u32 *hbp, u32 *hfp);
++void mt6739_dsi_panel_set_vfp(struct mt6739_dsi_panel *dp, u32 vfp);
+ 
+ #endif /* __MT6739_DSI_PANEL_H__ */
+diff --git a/drivers/gpu/drm/tiny/mt6739_dsi_panel.c b/drivers/gpu/drm/tiny/mt6739_dsi_panel.c
+--- a/drivers/gpu/drm/tiny/mt6739_dsi_panel.c
++++ b/drivers/gpu/drm/tiny/mt6739_dsi_panel.c
+@@ -15,12 +15,18 @@
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/math64.h>
++#include <linux/moduleparam.h>
+ #include <linux/mutex.h>
+ 
+ #include <video/mipi_display.h>
+ 
+ #include "mt6739_dsi_panel.h"
+ 
++static unsigned int max_dsi_clock = 182;
++module_param(max_dsi_clock, uint, 0444);
++MODULE_PARM_DESC(max_dsi_clock,
++		 "Maximum DSI0 MIPITX0 PLL clock in MHz (default 182; 234 enables up to 87Hz)");
++
+ /* Physical MMIO bases on MT6739 */
+ #define MT6739_MMSYS_BASE		0x14000000
+ #define MT6739_DISP_PWM0_BASE		0x1100e000
+@@ -134,6 +140,9 @@
+ 	struct mutex lock;
+ 	bool enabled;
+ 	u8 brightness;
++	u32 pll_mhz;
++	u32 vsa, vbp, vfp;
++	u32 hsa, hbp, hfp;
+ };
+ 
+ struct st7701_cmd {
+@@ -442,20 +451,35 @@
+ 	return 0;
+ }
+ 
++static void mt6739_mipitx_set_pll(struct mt6739_dsi_panel *dp, u32 pll_mhz)
++{
++	void __iomem *tx = dp->mipitx;
++	u64 data_rate_hz = (u64)pll_mhz * 2000000ULL;
++	u32 pcw = (u32)div_u64((data_rate_hz * 4ULL) << 24, 26000000ULL);
++	u32 con1 = readl(tx + MIPITX_PLL_CON1);
++
++	writel(con1 & ~PLL_EN, tx + MIPITX_PLL_CON1);
++	udelay(5);
++	writel(pcw, tx + MIPITX_PLL_CON0);
++	udelay(5);
++	writel(con1 | PLL_EN, tx + MIPITX_PLL_CON1);
++	usleep_range(100, 200);
++}
++
+ static void mt6739_dsi_start_video(struct mt6739_dsi_panel *dp)
+ {
+ 	void __iomem *dsi = dp->dsi;
+ 
+-	/* Exact 480x800 2-lane RGB888 sync-pulse video timings */
++	/* 480x800 2-lane RGB888 sync-pulse video timings */
+ 	writel(0x2c0305a0, dsi + DSI_PSCTRL);  /* 24-bit RGB888, 1440 bytes/line */
+-	writel(10, dsi + DSI_VSA_NL);
+-	writel(20, dsi + DSI_VBP_NL);
+-	writel(20, dsi + DSI_VFP_NL);
++	writel(dp->vsa, dsi + DSI_VSA_NL);
++	writel(dp->vbp, dsi + DSI_VBP_NL);
++	writel(dp->vfp, dsi + DSI_VFP_NL);
+ 	writel(800, dsi + DSI_VACT_NL);
+ 	writel((800U << 16) | 480U, dsi + DSI_SIZE_CON);
+-	writel(20, dsi + DSI_HSA_WC);
+-	writel(80, dsi + DSI_HBP_WC);
+-	writel(80, dsi + DSI_HFP_WC);
++	writel(dp->hsa, dsi + DSI_HSA_WC);
++	writel(dp->hbp, dsi + DSI_HBP_WC);
++	writel(dp->hfp, dsi + DSI_HFP_WC);
+ 	writel(0x00010000, dsi + DSI_HSTX_CKL_WC);
+ 
+ 	/* Enable HS clock lane */
+@@ -521,8 +545,8 @@
+ 	u8 id[3] = {};
+ 	int i, ret;
+ 
+-	/* 1. Power on MIPITX0 PHY & lock 182 MHz PLL (364 Mbps/lane) */
+-	mt6739_mipitx_power_on(dp, 182);
++	/* 1. Power on MIPITX0 PHY & lock PLL */
++	mt6739_mipitx_power_on(dp, dp->pll_mhz);
+ 
+ 	/* 2. Init DSI0 host in Command Mode */
+ 	mt6739_dsi_hw_init(dp);
+@@ -661,6 +685,43 @@
+ 	return ret;
+ }
+ 
++u32 mt6739_dsi_panel_get_pll_mhz(struct mt6739_dsi_panel *dp)
++{
++	return dp ? dp->pll_mhz : 182;
++}
++
++void mt6739_dsi_panel_get_timings(struct mt6739_dsi_panel *dp,
++				  u32 *vsa, u32 *vbp,
++				  u32 *hsa, u32 *hbp, u32 *hfp)
++{
++	if (!dp) {
++		*vsa = 10; *vbp = 20;
++		*hsa = 20; *hbp = 80; *hfp = 80;
++		return;
++	}
++	*vsa = dp->vsa;
++	*vbp = dp->vbp;
++	*hsa = dp->hsa;
++	*hbp = dp->hbp;
++	*hfp = dp->hfp;
++}
++
++void mt6739_dsi_panel_set_vfp(struct mt6739_dsi_panel *dp, u32 vfp)
++{
++	if (!dp)
++		return;
++
++	mutex_lock(&dp->lock);
++	if (vfp < 2)
++		vfp = 2;
++	if (vfp != dp->vfp) {
++		dp->vfp = vfp;
++		if (dp->enabled)
++			writel(vfp, dp->dsi + DSI_VFP_NL);
++	}
++	mutex_unlock(&dp->lock);
++}
++
+ struct mt6739_dsi_panel *mt6739_dsi_panel_init(struct device *dev)
+ {
+ 	struct mt6739_dsi_panel *dp;
+@@ -681,6 +742,14 @@
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	dp->brightness = 200;
++	dp->pll_mhz = clamp_t(u32, max_dsi_clock, 182, 234);
++	if (dp->pll_mhz > 182) {
++		dp->vsa = 2; dp->vbp = 6; dp->vfp = 375; /* ~60 Hz default */
++		dp->hsa = 20; dp->hbp = 48; dp->hfp = 48;
++	} else {
++		dp->vsa = 10; dp->vbp = 20; dp->vfp = 43; /* ~60 Hz default */
++		dp->hsa = 20; dp->hbp = 80; dp->hfp = 80;
++	}
+ 
+ 	/* Register standard Linux backlight device (/sys/class/backlight/mt6739-backlight) */
+ 	if (dp->pwm) {
+@@ -721,9 +790,14 @@
+ 
+ 	if (lk_active) {
+ 		dp->enabled = true;
++		if (dp->pll_mhz > 182) {
++			mt6739_dsi_stop_video(dp);
++			mt6739_mipitx_set_pll(dp, dp->pll_mhz);
++			mt6739_dsi_start_video(dp);
++		}
+ 		mt6739_bl_apply(dp, dp->brightness);
+-		dev_info(dev, "MT6739 DSI0+MIPITX0 seamless handoff from bootloader (reinit supported, bl=%u)\n",
+-			 dp->brightness);
++		dev_info(dev, "MT6739 DSI0+MIPITX0 seamless handoff from bootloader (pll=%uMHz, bl=%u)\n",
++			 dp->pll_mhz, dp->brightness);
+ 	} else {
+ 		int ret = mt6739_dsi_panel_enable_locked(dp);
+ 		if (ret)
+diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+--- a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
++++ b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+@@ -478,6 +478,9 @@
+ 	       ovl->regs + OVL_INTEN);
+ }
+ 
++static void mt6739_ovl_apply_mode_vfp(struct mt6739_ovl_drm *ovl,
++				    const struct drm_display_mode *mode);
++
+ static void mt6739_ovl_crtc_atomic_flush(struct drm_crtc *crtc,
+ 					 struct drm_atomic_state *state)
+ {
+@@ -487,6 +490,10 @@
+ 		return;
+ 
+ 	crtc->state->event = NULL;
++	if (drm_atomic_crtc_needs_modeset(crtc->state))
++		mt6739_ovl_apply_mode_vfp(to_ovl_drm(crtc->dev),
++					  &crtc->state->adjusted_mode);
++
+ 	spin_lock_irq(&crtc->dev->event_lock);
+ 	if (drm_crtc_vblank_get(crtc) == 0)
+ 		drm_crtc_arm_vblank_event(crtc, event);
+@@ -495,10 +502,28 @@
+ 	spin_unlock_irq(&crtc->dev->event_lock);
+ }
+ 
++static void mt6739_ovl_apply_mode_vfp(struct mt6739_ovl_drm *ovl,
++				    const struct drm_display_mode *mode)
++{
++	u32 vsa, vbp, hsa, hbp, hfp;
++
++	if (!ovl->dsi_panel || !mode || mode->vtotal <= mode->vdisplay)
++		return;
++
++	mt6739_dsi_panel_get_timings(ovl->dsi_panel, &vsa, &vbp, &hsa, &hbp, &hfp);
++	if (mode->vtotal > mode->vdisplay + vsa + vbp) {
++		u32 vfp = mode->vtotal - mode->vdisplay - vsa - vbp;
++
++		mt6739_dsi_panel_set_vfp(ovl->dsi_panel, vfp);
++	}
++}
++
+ static void mt6739_ovl_crtc_atomic_enable(struct drm_crtc *crtc,
+ 					  struct drm_atomic_state *state)
+ {
+ 	struct mt6739_ovl_drm *ovl = to_ovl_drm(crtc->dev);
++
++	mt6739_ovl_apply_mode_vfp(ovl, &crtc->state->adjusted_mode);
+ 	mt6739_dsi_panel_enable(ovl->dsi_panel);
+ 	drm_crtc_vblank_on(crtc);
+ }
+@@ -533,32 +558,72 @@
+ 	.destroy = drm_encoder_cleanup,
+ };
+ 
+-static int mt6739_ovl_connector_get_modes(struct drm_connector *connector)
++static int mt6739_ovl_add_mode(struct drm_connector *connector,
++			       u32 w, u32 h, u32 vsa, u32 vbp, u32 vfp,
++			       u32 hsa, u32 hbp, u32 hfp,
++			       u32 target_hz, bool preferred)
+ {
+-	struct mt6739_ovl_drm *ovl = to_ovl_drm(connector->dev);
+ 	struct drm_display_mode *mode;
+ 
+ 	mode = drm_mode_create(connector->dev);
+ 	if (!mode)
+ 		return 0;
+ 
+-	/* Exact ST7701S (st8802_fwvga_zh269_jz) timings: HFP=30, HSA=10, HBP=30; VFP=20, VSA=10, VBP=20 */
+-	mode->hdisplay = ovl->width;
+-	mode->hsync_start = ovl->width + 30;
+-	mode->hsync_end = ovl->width + 40;
+-	mode->htotal = ovl->width + 70;
+-	mode->vdisplay = ovl->height;
+-	mode->vsync_start = ovl->height + 20;
+-	mode->vsync_end = ovl->height + 30;
+-	mode->vtotal = ovl->height + 50;
+-	mode->clock = (mode->htotal * mode->vtotal * 60) / 1000;
+-	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
++	mode->hdisplay = w;
++	mode->hsync_start = w + hfp / 3;
++	mode->hsync_end = mode->hsync_start + hsa / 3;
++	mode->htotal = w + (hfp + hsa + hbp) / 3;
++	mode->vdisplay = h;
++	mode->vsync_start = h + vfp;
++	mode->vsync_end = mode->vsync_start + vsa;
++	mode->vtotal = mode->vsync_end + vbp;
++	mode->clock = (mode->htotal * mode->vtotal * target_hz) / 1000;
++	mode->type = DRM_MODE_TYPE_DRIVER | (preferred ? DRM_MODE_TYPE_PREFERRED : 0);
+ 	drm_mode_set_name(mode);
+ 	drm_mode_probed_add(connector, mode);
+-
+ 	return 1;
+ }
+ 
++static int mt6739_ovl_connector_get_modes(struct drm_connector *connector)
++{
++	struct mt6739_ovl_drm *ovl = to_ovl_drm(connector->dev);
++	u32 pll_mhz = mt6739_dsi_panel_get_pll_mhz(ovl->dsi_panel);
++	u32 vsa, vbp, hsa, hbp, hfp;
++	u64 total_bytes_per_sec, line_bytes;
++	int count = 0;
++	/* Discrete rates: 86Hz (when pll>=234), 60Hz (preferred), 50Hz, 48Hz, 40Hz */
++	static const u32 rates[] = { 86, 60, 50, 48, 40 };
++	int i;
++
++	mt6739_dsi_panel_get_timings(ovl->dsi_panel, &vsa, &vbp, &hsa, &hbp, &hfp);
++	total_bytes_per_sec = (u64)pll_mhz * 2000000ULL * 2ULL / 8ULL;
++	/*
++	 * MT6739 DSI0 sync-pulse video mode has ~108 bytes/line of packet and
++	 * HS/LP transition overhead beyond WC (calibrated against live vblank
++	 * at both 182 MHz / 61.62 Hz and 234 MHz / 87.24 Hz).
++	 */
++	line_bytes = (u64)ovl->width * 3ULL + hsa + hbp + hfp + 108ULL;
++
++	for (i = 0; i < ARRAY_SIZE(rates); i++) {
++		u32 hz = rates[i];
++		u64 vtotal;
++		u32 vfp;
++
++		if (hz > 60 && pll_mhz < 234)
++			continue;
++
++		vtotal = div64_u64(total_bytes_per_sec, line_bytes * hz);
++		if (vtotal <= ovl->height + vsa + vbp + 2)
++			continue;
++		vfp = (u32)(vtotal - ovl->height - vsa - vbp);
++		count += mt6739_ovl_add_mode(connector, ovl->width, ovl->height,
++					     vsa, vbp, vfp, hsa, hbp, hfp,
++					     hz, hz == 60);
++	}
++
++	return count;
++}
++
+ static const struct drm_connector_helper_funcs mt6739_ovl_conn_helper_funcs = {
+ 	.get_modes = mt6739_ovl_connector_get_modes,
+ };
