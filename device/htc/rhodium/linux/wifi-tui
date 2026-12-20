@@ -150,7 +150,8 @@ draw() {
 	printf '\e[H\e[2J'
 	local bar_w=$(( cols - 2 ))
 	local hline
-	hline=$(printf '%*s' "$bar_w" '' | tr ' ' '─')
+	printf -v hline '%*s' "$bar_w" ''
+	hline="${hline// /─}"
 
 	# Header box
 	printf '%s╭%s╮%s\n' "$C_CYAN" "$hline" "$C_RST"
