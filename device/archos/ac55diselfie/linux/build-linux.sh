@@ -260,6 +260,8 @@ SH
 "$CC" -static -O2 -s -I"$ROOT/global/harness/linux" \
 	-o "$TMP/root/bin/gkiw-gnss-screen" \
 	"$ROOT/device/archos/ac55diselfie/linux/gkiw-gnss-field.c"
+"$CC" -static -O2 -s -o "$TMP/root/bin/gkiw-fm-bridge" \
+	"$ROOT/device/archos/ac55diselfie/linux/fm_audio_bridge.c"
 
 mkdir -p "$TMP/root/etc/gkiw"
 echo 5555 > "$TMP/root/etc/gkiw/adb-tcp"
@@ -286,7 +288,8 @@ chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-adbd" \
 	"$TMP/root/bin/logcat" "$TMP/root/bin/i2cscan" \
 	"$TMP/root/bin/gkiw-bt" "$TMP/root/bin/gkiw-wcnss-up" \
 	"$TMP/root/bin/gkiw-wifi-up" "$TMP/root/bin/gkiw-wifi-dhcpc" \
-	"$TMP/root/bin/rmtfs" "$TMP/root/bin/memshare" "$TMP/root/bin/gkiw-gnss-screen"
+	"$TMP/root/bin/rmtfs" "$TMP/root/bin/memshare" "$TMP/root/bin/gkiw-gnss-screen" \
+	"$TMP/root/bin/gkiw-fm-bridge"
 
 mkdir -p "$OUT"
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
