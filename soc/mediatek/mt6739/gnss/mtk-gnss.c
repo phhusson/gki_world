@@ -623,7 +623,81 @@ typedef struct {
     int num_used;
 } pvt_sol_t;
 
-static bool solve_pvt_wls(const pvt_obs_t *obs, int nobs, pvt_sol_t *sol) {
+/*
+ * Saastamoinen tropospheric delay model (meters) using standard atmosphere
+ * (P0=1013.25 hPa, T0=15 C, RH=50%). Valid for h < 11 km; clamps el >= 5 deg.
+ */
+static double tropo_saastamoinen(double el_rad, double alt_m) {
+    if (alt_m < -500.0) alt_m = -500.0;
+    if (alt_m > 11000.0) alt_m = 11000.0;
+    if (el_rad < 5.0 * GPS_PI / 180.0) el_rad = 5.0 * GPS_PI / 180.0;
+
+    double h_km = alt_m * 1e-3;
+    double p = 1013.25 * pow(1.0 - 2.2557e-5 * alt_m, 5.2568);
+    double t = 288.15 - 6.5e-3 * alt_m;
+    double rh = 0.50;
+    double e = rh * 6.108 * exp((17.15 * (t - 273.15)) / (t - 38.45));
+    double z = 0.5 * GPS_PI - el_rad;
+    double tz = cos(z);
+    if (tz < 0.08) tz = 0.08;
+
+    double d_dry = 0.002277 * p;
+    double d_wet = 0.002277 * (1255.0 / t + 0.05) * e;
+    double b = 1.156 - 0.145 * h_km; /* coarse Saastamoinen B term */
+    double tan_z = tan(z);
+    return (d_dry + d_wet - b * tan_z * tan_z) / tz;
+}
+
+/*
+ * Klobuchar ionospheric L1 delay model (ICD-GPS-200 Section 20.3.3.5.2.5).
+ * Uses default quiet mid-latitude alpha/beta coefficients when no broadcast
+ * subframe 4 page 18 parameters are available.
+ */
+static double iono_klobuchar(double lat_deg, double lon_deg,
+                             double el_rad, double az_rad, double gps_tow) {
+    static const double a[4] = { 1.118e-8, 1.490e-8, -5.960e-8, -1.192e-7 };
+    static const double b[4] = { 1.167e5,  1.147e5, -1.311e5,  -1.966e5  };
+
+    if (el_rad < 0.0) el_rad = 0.0;
+    double el_sc = el_rad / GPS_PI;
+    double lat_sc = lat_deg / 180.0;
+    double lon_sc = lon_deg / 180.0;
+
+    /* Earth-centered angle (semi-circles) */
+    double psi = 0.0137 / (el_sc + 0.11) - 0.022;
+    /* Sub-ionospheric latitude (semi-circles) */
+    double phi_i = lat_sc + psi * cos(az_rad);
+    if (phi_i > 0.416) phi_i = 0.416;
+    if (phi_i < -0.416) phi_i = -0.416;
+    /* Sub-ionospheric longitude (semi-circles) */
+    double lam_i = lon_sc + (psi * sin(az_rad)) / cos(phi_i * GPS_PI);
+    /* Geomagnetic latitude (semi-circles) */
+    double phi_m = phi_i + 0.064 * cos((lam_i - 1.617) * GPS_PI);
+
+    /* Local time (seconds) */
+    double t = 43200.0 * lam_i + gps_tow;
+    t = fmod(t, 86400.0);
+    if (t < 0.0) t += 86400.0;
+
+    /* Slant factor */
+    double f_slant = 1.0 + 16.0 * pow(0.53 - el_sc, 3.0);
+
+    double amp = a[0] + phi_m * (a[1] + phi_m * (a[2] + phi_m * a[3]));
+    if (amp < 0.0) amp = 0.0;
+    double per = b[0] + phi_m * (b[1] + phi_m * (b[2] + phi_m * b[3]));
+    if (per < 72000.0) per = 72000.0;
+
+    double x = 2.0 * GPS_PI * (t - 50400.0) / per;
+    double d_iono_s;
+    if (fabs(x) < 1.57)
+        d_iono_s = f_slant * (5.0e-9 + amp * (1.0 - x * x * 0.5 + x * x * x * x / 24.0));
+    else
+        d_iono_s = f_slant * 5.0e-9;
+
+    return d_iono_s * GPS_C;
+}
+
+static bool solve_pvt_wls(const pvt_obs_t *obs, int nobs, double gps_tow, pvt_sol_t *sol) {
     if (nobs < 4) {
         sol->valid = false;
         return false;
@@ -633,6 +707,21 @@ static bool solve_pvt_wls(const pvt_obs_t *obs, int nobs, pvt_sol_t *sol) {
     for (int it = 0; it < 12; it++) {
         double HTH[4][4] = {{0}};
         double HTy[4] = {0};
+
+        double cur_lat = 0.0, cur_lon = 0.0, cur_alt = 0.0;
+        double sl = 0.0, cl = 0.0, so = 0.0, co = 0.0;
+        bool use_atmo = false;
+        double r_rx = sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+        if (r_rx > 6.0e6 && r_rx < 7.0e6) {
+            ecef_to_lla(x, &cur_lat, &cur_lon, &cur_alt);
+            if (isfinite(cur_lat) && isfinite(cur_lon) && isfinite(cur_alt)) {
+                double lat_r = cur_lat * GPS_PI / 180.0;
+                double lon_r = cur_lon * GPS_PI / 180.0;
+                sl = sin(lat_r); cl = cos(lat_r);
+                so = sin(lon_r); co = cos(lon_r);
+                use_atmo = true;
+            }
+        }
 
         for (int i = 0; i < nobs; i++) {
             /* Sagnac earth-rotation correction during signal flight time */
@@ -653,7 +742,21 @@ static bool solve_pvt_wls(const pvt_obs_t *obs, int nobs, pvt_sol_t *sol) {
                 return false;
             }
 
-            double pred = r + x[3] - GPS_C * obs[i].sv.clk_bias;
+            double atmo_m = 0.0;
+            if (use_atmo) {
+                double e_enu = -so * dx + co * dy;
+                double n_enu = -sl * co * dx - sl * so * dy + cl * dz;
+                double u_enu =  cl * co * dx + cl * so * dy + sl * dz;
+                double su = u_enu / r;
+                if (su > 1.0) su = 1.0;
+                if (su < -1.0) su = -1.0;
+                double el_rad = asin(su);
+                double az_rad = atan2(e_enu, n_enu);
+                atmo_m = tropo_saastamoinen(el_rad, cur_alt)
+                       + iono_klobuchar(cur_lat, cur_lon, el_rad, az_rad, gps_tow);
+            }
+
+            double pred = r + x[3] - GPS_C * obs[i].sv.clk_bias + atmo_m;
             double res = obs[i].pr_m - pred;
             double h[4] = { -dx / r, -dy / r, -dz / r, 1.0 };
             double w = obs[i].weight;
@@ -1207,7 +1310,7 @@ int main(int argc, char **argv) {
         }
 
         if (n_obs >= 4) {
-            if (solve_pvt_wls(obs, n_obs, &sol)) {
+            if (solve_pvt_wls(obs, n_obs, gps_tow, &sol)) {
                 fprintf(stderr, "[FIX] lat=%.6f lon=%.6f alt=%.1f m n_obs=%d clk_bias=%.1f m\n",
                         sol.lat, sol.lon, sol.alt, n_obs, sol.clk_bias_m);
             }
