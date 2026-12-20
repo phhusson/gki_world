@@ -1,0 +1,133 @@
+diff --git a/drivers/gpu/drm/tiny/mt6739_dsi_panel.c b/drivers/gpu/drm/tiny/mt6739_dsi_panel.c
+--- a/drivers/gpu/drm/tiny/mt6739_dsi_panel.c
++++ b/drivers/gpu/drm/tiny/mt6739_dsi_panel.c
+@@ -546,11 +546,15 @@
+ 	mt6739_dsi_dcs_write(dp, MIPI_DCS_ENTER_SLEEP_MODE, NULL, 0);
+ 	msleep(120);
+ 
+-	/* 3. Assert panel reset low */
++	/* 3. Assert panel reset low and drop external LCD bias (GPIO16) */
+ 	if (dp->reset_gpio) {
+ 		gpiod_direction_output(dp->reset_gpio, 0);
+ 		msleep(20);
+ 	}
++	if (dp->bias_gpio) {
++		gpiod_direction_output(dp->bias_gpio, 0);
++		msleep(10);
++	}
+ 
+ 	/* 4. Power off MIPITX0 PHY */
+ 	mt6739_mipitx_power_off(dp);
+diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+--- a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
++++ b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+@@ -107,6 +107,7 @@
+ 	u32 width;
+ 	u32 height;
+ 	bool flip_180;
++	bool hw_powered;
+ 	u32 active_mask;
+ 	struct mt6739_dsi_panel *dsi_panel;
+ };
+@@ -519,11 +520,15 @@
+ 	}
+ }
+ 
++static void mt6739_ovl_hw_power_on(struct mt6739_ovl_drm *ovl);
++static void mt6739_ovl_hw_power_off(struct mt6739_ovl_drm *ovl);
++
+ static void mt6739_ovl_crtc_atomic_enable(struct drm_crtc *crtc,
+ 					  struct drm_atomic_state *state)
+ {
+ 	struct mt6739_ovl_drm *ovl = to_ovl_drm(crtc->dev);
+ 
++	mt6739_ovl_hw_power_on(ovl);
+ 	mt6739_ovl_apply_mode_vfp(ovl, &crtc->state->adjusted_mode);
+ 	mt6739_dsi_panel_enable(ovl->dsi_panel);
+ 	drm_crtc_vblank_on(crtc);
+@@ -536,6 +541,7 @@
+ 
+ 	drm_crtc_vblank_off(crtc);
+ 	mt6739_dsi_panel_disable(ovl->dsi_panel);
++	mt6739_ovl_hw_power_off(ovl);
+ }
+ 
+ static const struct drm_crtc_helper_funcs mt6739_ovl_crtc_helper_funcs = {
+@@ -887,6 +893,7 @@
+ 	}
+ 
+ 	platform_set_drvdata(pdev, ovl);
++	ovl->hw_powered = true;
+ 	device_create_file(dev, &dev_attr_panel_reinit);
+ 	dev_info(dev, "MT6739 OVL0 KMS ready: %ux%u, %d planes, flip_180=%d, irq=%d\n",
+ 		 ovl->width, ovl->height, MT6739_OVL_NUM_LAYERS,
+@@ -992,19 +999,32 @@
+ 		iounmap(base);
+ }
+ 
+-static int mt6739_ovl_suspend(struct device *dev)
++static void mt6739_ovl_hw_power_off(struct mt6739_ovl_drm *ovl)
+ {
+-	struct mt6739_ovl_drm *ovl = dev_get_drvdata(dev);
++	if (!ovl->hw_powered)
++		return;
+ 
+ 	mt6739_disp_save_restore(false);
+-	return drm_mode_config_helper_suspend(&ovl->drm);
++	clk_bulk_disable_unprepare(ovl->num_clks, ovl->clks);
++	pm_runtime_put_sync(ovl->drm.dev);
++	ovl->hw_powered = false;
+ }
+ 
+-static int mt6739_ovl_resume(struct device *dev)
++static void mt6739_ovl_hw_power_on(struct mt6739_ovl_drm *ovl)
+ {
+-	struct mt6739_ovl_drm *ovl = dev_get_drvdata(dev);
+-	void __iomem *mmsys = ioremap(0x14000000, 0x1000);
++	void __iomem *mmsys;
++
++	int ret;
++
++	if (ovl->hw_powered)
++		return;
++
++	pm_runtime_resume_and_get(ovl->drm.dev);
++	ret = clk_bulk_prepare_enable(ovl->num_clks, ovl->clks);
++	if (ret)
++		dev_warn(ovl->drm.dev, "OVL0 clk_bulk_prepare_enable failed: %d\n", ret);
+ 
++	mmsys = ioremap(0x14000000, 0x1000);
+ 	if (mmsys) {
+ 		writel(0x013fb00f, mmsys + 0x108); /* MMSYS_CG_CLR0: display + GALS + DSI */
+ 		iounmap(mmsys);
+@@ -1014,9 +1034,29 @@
+ 		       ovl->regs + OVL_ROI_SIZE);
+ 	writel_relaxed(0x81000001, ovl->regs + 0x024); /* OVL_DATAPATH_CON */
+ 	writel_relaxed(0xff000000, ovl->regs + OVL_ROI_BGCLR);
+-	writel(0x1f, ovl->regs + 0x000); /* OVL_STA/DATAPATH_CON reset default */
++	writel(0x1f, ovl->regs + 0x000);
+ 	writel(1, ovl->regs + OVL_EN);
+ 	mt6739_disp_save_restore(true);
++	ovl->hw_powered = true;
++}
++
++static int mt6739_ovl_suspend(struct device *dev)
++{
++	struct mt6739_ovl_drm *ovl = dev_get_drvdata(dev);
++
++	if (ovl->hw_powered)
++		mt6739_disp_save_restore(false);
++	return drm_mode_config_helper_suspend(&ovl->drm);
++}
++
++static int mt6739_ovl_resume(struct device *dev)
++{
++	struct mt6739_ovl_drm *ovl = dev_get_drvdata(dev);
++
++	if (ovl->hw_powered) {
++		ovl->hw_powered = false;
++		mt6739_ovl_hw_power_on(ovl);
++	}
+ 
+ 	return drm_mode_config_helper_resume(&ovl->drm);
+ }
