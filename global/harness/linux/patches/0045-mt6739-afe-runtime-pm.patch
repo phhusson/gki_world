@@ -1,0 +1,249 @@
+diff --git a/sound/soc/mediatek/mt6739/mt6739-afe-clk.c b/sound/soc/mediatek/mt6739/mt6739-afe-clk.c
+--- a/sound/soc/mediatek/mt6739/mt6739-afe-clk.c
++++ b/sound/soc/mediatek/mt6739/mt6739-afe-clk.c
+@@ -150,9 +150,8 @@
+ 		 clk_get_rate(afe_priv->clk[CLK_TOP_MUX_AUD_BUS]));
+ 
+ 	/* Enable the audio system dynamic clock management, as the vendor does. */
+-	regmap_update_bits(afe->regmap, AUDIO_TOP_CON0,
+-			   AHB_IDLE_EN_EXT_MASK_SFT,
+-			   AHB_IDLE_EN_EXT_MASK_SFT);
++	writel(readl(afe->base_addr + AUDIO_TOP_CON0) | AHB_IDLE_EN_EXT_MASK_SFT,
++	       afe->base_addr + AUDIO_TOP_CON0);
+ 
+ 	return 0;
+ 
+diff --git a/sound/soc/mediatek/mt6739/mt6739-afe-pcm.c b/sound/soc/mediatek/mt6739/mt6739-afe-pcm.c
+--- a/sound/soc/mediatek/mt6739/mt6739-afe-pcm.c
++++ b/sound/soc/mediatek/mt6739/mt6739-afe-pcm.c
+@@ -385,8 +385,24 @@
+ 	{"UL_MONO_2_CH1", "ADDA_UL_CH2", "ADDA Capture"},
+ };
+ 
++static int mt6739_afe_pcm_open(struct snd_soc_component *component,
++			       struct snd_pcm_substream *substream)
++{
++	return pm_runtime_resume_and_get(component->dev);
++}
++
++static int mt6739_afe_pcm_close(struct snd_soc_component *component,
++				struct snd_pcm_substream *substream)
++{
++	pm_runtime_mark_last_busy(component->dev);
++	pm_runtime_put_autosuspend(component->dev);
++	return 0;
++}
++
+ static const struct snd_soc_component_driver mt6739_afe_pcm_dai_component = {
+ 	.name = "mt6739-afe-pcm-dai",
++	.open = mt6739_afe_pcm_open,
++	.close = mt6739_afe_pcm_close,
+ };
+ 
+ static const struct mtk_base_memif_data memif_data[MT6739_MEMIF_NUM] = {
+@@ -603,10 +619,55 @@
+ 	},
+ };
+ 
++static void mt6739_afe_mmio_update(struct mtk_base_afe *afe, unsigned int reg,
++				   unsigned int mask, unsigned int val)
++{
++	unsigned int v = readl(afe->base_addr + reg);
++
++	v = (v & ~mask) | (val & mask);
++	writel(v, afe->base_addr + reg);
++}
++
++static int mt6739_afe_reg_read(void *context, unsigned int reg,
++			       unsigned int *val)
++{
++	struct mtk_base_afe *afe = context;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(afe->dev);
++	if (ret < 0)
++		return ret;
++
++	*val = readl(afe->base_addr + reg);
++
++	pm_runtime_mark_last_busy(afe->dev);
++	pm_runtime_put_autosuspend(afe->dev);
++	return 0;
++}
++
++static int mt6739_afe_reg_write(void *context, unsigned int reg,
++				unsigned int val)
++{
++	struct mtk_base_afe *afe = context;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(afe->dev);
++	if (ret < 0)
++		return ret;
++
++	writel(val, afe->base_addr + reg);
++
++	pm_runtime_mark_last_busy(afe->dev);
++	pm_runtime_put_autosuspend(afe->dev);
++	return 0;
++}
++
+ static const struct regmap_config mt6739_afe_regmap_config = {
+ 	.reg_bits = 32,
+ 	.reg_stride = 4,
+ 	.val_bits = 32,
++	.reg_read = mt6739_afe_reg_read,
++	.reg_write = mt6739_afe_reg_write,
+ 	/*
+ 	 * The MT6739 AFE window is 0x1000 bytes and the MT6357 MTKAIF/aud_pad
+ 	 * registers live at 0xe00+, beyond the mt6797 AFE_MAX_REGISTER.
+@@ -621,7 +682,7 @@
+ 	unsigned int status;
+ 	int i;
+ 
+-	regmap_read(afe->regmap, AFE_IRQ_MCU_STATUS, &status);
++	status = readl(afe->base_addr + AFE_IRQ_MCU_STATUS);
+ 
+ 	for (i = 0; i < MT6739_MEMIF_NUM; i++) {
+ 		struct mtk_base_afe_memif *memif = &afe->memif[i];
+@@ -640,7 +701,7 @@
+ 	 * IRQ number).  The miss bits are level-triggered too: leaving one
+ 	 * set keeps the AFE interrupt asserted forever.
+ 	 */
+-	regmap_write(afe->regmap, AFE_IRQ_MCU_CLR, status & 0x1fff1fff);
++	writel(status & 0x1fff1fff, afe->base_addr + AFE_IRQ_MCU_CLR);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -652,9 +713,9 @@
+ 	int retry = 0;
+ 
+ 	/* disable AFE */
+-	regmap_update_bits(afe->regmap, AFE_DAC_CON0, AFE_ON_MASK_SFT, 0x0);
++	mt6739_afe_mmio_update(afe, AFE_DAC_CON0, AFE_ON_MASK_SFT, 0x0);
+ 	do {
+-		regmap_read(afe->regmap, AFE_DAC_CON0, &afe_on_retm);
++		afe_on_retm = readl(afe->base_addr + AFE_DAC_CON0);
+ 		if ((afe_on_retm & AFE_ON_RETM_MASK_SFT) == 0)
+ 			break;
+ 
+@@ -665,7 +726,7 @@
+ 		dev_warn(afe->dev, "%s(), retry %d\n", __func__, retry);
+ 
+ 	/* make sure all irq status are cleared */
+-	regmap_update_bits(afe->regmap, AFE_IRQ_MCU_CLR, 0xffff, 0xffff);
++	mt6739_afe_mmio_update(afe, AFE_IRQ_MCU_CLR, 0xffff, 0xffff);
+ 
+ 	return mt6739_afe_disable_clock(afe);
+ }
+@@ -680,26 +741,26 @@
+ 		return ret;
+ 
+ 	/* irq signal to mcu only */
+-	regmap_write(afe->regmap, AFE_IRQ_MCU_EN, AFE_IRQ_MCU_EN_MASK_SFT);
++	writel(AFE_IRQ_MCU_EN_MASK_SFT, afe->base_addr + AFE_IRQ_MCU_EN);
+ 
+ 	/* force all memif use normal mode */
+-	regmap_update_bits(afe->regmap, AFE_MEMIF_HDALIGN,
+-			   0x7ff << 16, 0x7ff << 16);
++	mt6739_afe_mmio_update(afe, AFE_MEMIF_HDALIGN,
++			       0x7ff << 16, 0x7ff << 16);
+ 	/* force cpu use normal mode when access sram data */
+-	regmap_update_bits(afe->regmap, AFE_MEMIF_MSB,
+-			   CPU_COMPACT_MODE_MASK_SFT, 0);
++	mt6739_afe_mmio_update(afe, AFE_MEMIF_MSB,
++			       CPU_COMPACT_MODE_MASK_SFT, 0);
+ 	/* force cpu use 8_24 format when writing 32bit data */
+-	regmap_update_bits(afe->regmap, AFE_MEMIF_MSB,
+-			   CPU_HD_ALIGN_MASK_SFT, 0);
++	mt6739_afe_mmio_update(afe, AFE_MEMIF_MSB,
++			       CPU_HD_ALIGN_MASK_SFT, 0);
+ 
+ 	/* set all output port to 24bit */
+-	regmap_update_bits(afe->regmap, AFE_CONN_24BIT,
+-			   0x3fffffff, 0x3fffffff);
++	mt6739_afe_mmio_update(afe, AFE_CONN_24BIT,
++			       0x3fffffff, 0x3fffffff);
+ 
+ 	/* enable AFE */
+-	regmap_update_bits(afe->regmap, AFE_DAC_CON0,
+-			   AFE_ON_MASK_SFT,
+-			   0x1 << AFE_ON_SFT);
++	mt6739_afe_mmio_update(afe, AFE_DAC_CON0,
++			       AFE_ON_MASK_SFT,
++			       0x1 << AFE_ON_SFT);
+ 
+ 	return 0;
+ }
+@@ -779,15 +840,14 @@
+ 	if (IS_ERR(afe->base_addr))
+ 		return PTR_ERR(afe->base_addr);
+ 
+-	afe->regmap = devm_regmap_init_mmio(&pdev->dev, afe->base_addr,
+-					    &mt6739_afe_regmap_config);
++	afe->regmap = devm_regmap_init(&pdev->dev, NULL, afe,
++				       &mt6739_afe_regmap_config);
+ 	if (IS_ERR(afe->regmap))
+ 		return PTR_ERR(afe->regmap);
+ 
+ 	{
+-		unsigned int val = 0;
++		unsigned int val = readl(afe->base_addr + AFE_DAC_CON0);
+ 
+-		regmap_read(afe->regmap, AFE_DAC_CON0, &val);
+ 		dev_dbg(dev, "AFE: DAC_CON0=0x%x\n", val);
+ 	}
+ 
+@@ -856,11 +916,15 @@
+ 
+ 	platform_set_drvdata(pdev, afe);
+ 
++	pm_runtime_set_autosuspend_delay(dev, 500);
++	pm_runtime_use_autosuspend(dev);
+ 	pm_runtime_enable(dev);
+ 	if (!pm_runtime_enabled(dev))
+ 		goto err_pm_disable;
+ 	dev_dbg(dev, "AFE: runtime resume\n");
+-	pm_runtime_get_sync(&pdev->dev);
++	ret = pm_runtime_resume_and_get(&pdev->dev);
++	if (ret)
++		goto err_pm_disable;
+ 	dev_dbg(dev, "AFE: runtime resumed\n");
+ 
+ 	/* register component */
+@@ -868,7 +932,7 @@
+ 					      NULL, 0);
+ 	if (ret) {
+ 		dev_warn(dev, "err_platform\n");
+-		goto err_pm_disable;
++		goto err_pm_put;
+ 	}
+ 	dev_dbg(dev, "AFE: platform component registered\n");
+ 
+@@ -878,12 +942,17 @@
+ 				     afe->num_dai_drivers);
+ 	if (ret) {
+ 		dev_warn(dev, "err_dai_component\n");
+-		goto err_pm_disable;
++		goto err_pm_put;
+ 	}
+ 	dev_dbg(dev, "AFE: DAI component registered\n");
+ 
++	pm_runtime_mark_last_busy(dev);
++	pm_runtime_put_autosuspend(dev);
++
+ 	return 0;
+ 
++err_pm_put:
++	pm_runtime_put_sync_suspend(dev);
+ err_pm_disable:
+ 	pm_runtime_disable(dev);
+ 
+@@ -895,7 +964,6 @@
+ 	pm_runtime_disable(&pdev->dev);
+ 	if (!pm_runtime_status_suspended(&pdev->dev))
+ 		mt6739_afe_runtime_suspend(&pdev->dev);
+-	pm_runtime_put_sync(&pdev->dev);
+ }
+ 
+ static const struct of_device_id mt6739_afe_pcm_dt_match[] = {
