@@ -1,0 +1,132 @@
+diff --git a/drivers/gpu/drm/panel/panel-himax-hx83102.c b/drivers/gpu/drm/panel/panel-himax-hx83102.c
+--- a/drivers/gpu/drm/panel/panel-himax-hx83102.c
++++ b/drivers/gpu/drm/panel/panel-himax-hx83102.c
+@@ -13,6 +13,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/thermal.h>
+ 
+ #include <drm/drm_connector.h>
+ #include <drm/drm_crtc.h>
+@@ -63,6 +64,8 @@ struct hx83102 {
+ 	struct regulator *avee;
+ 	struct regulator *avdd;
+ 	struct gpio_desc *enable_gpio;
++	unsigned long bl_thermal_state;
++	bool enabled;
+ };
+ 
+ struct hx83102_panel_desc {
+@@ -961,7 +964,10 @@ static const struct hx83102_panel_desc starry_2082109qfh040022_50e_desc = {
+ 
+ static int hx83102_enable(struct drm_panel *panel)
+ {
++	struct hx83102 *ctx = panel_to_hx83102(panel);
++
+ 	msleep(130);
++	ctx->enabled = true;
+ 	return 0;
+ }
+ 
+@@ -971,6 +977,7 @@ static int hx83102_disable(struct drm_panel *panel)
+ 	struct mipi_dsi_device *dsi = ctx->dsi;
+ 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
+ 
++	ctx->enabled = false;
+ 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+ 
+ 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
+@@ -1094,13 +1101,19 @@ static const struct drm_panel_funcs hx83102_drm_funcs = {
+ 	.get_orientation = hx83102_get_orientation,
+ };
+ 
++#define HX83102_BL_MAX_COOLING_STATE	3
++
+ static int hx83102_bl_update_status(struct backlight_device *bl)
+ {
+-	struct mipi_dsi_device *dsi = bl_get_data(bl);
++	struct hx83102 *ctx = bl_get_data(bl);
+ 	u16 brightness = backlight_get_brightness(bl);
+-	u8 payload[2] = { brightness >> 8, brightness & 0xff };
++	u32 cap = (bl->props.max_brightness *
++		   (HX83102_BL_MAX_COOLING_STATE + 1 - ctx->bl_thermal_state)) /
++		  (HX83102_BL_MAX_COOLING_STATE + 1);
++	u16 effective = min_t(u32, brightness, cap);
++	u8 payload[2] = { effective >> 8, effective & 0xff };
+ 
+-	return mipi_dsi_dcs_write(dsi, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
++	return mipi_dsi_dcs_write(ctx->dsi, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+ 				  payload, sizeof(payload));
+ }
+ 
+@@ -1108,6 +1121,46 @@ static const struct backlight_ops hx83102_bl_ops = {
+ 	.update_status = hx83102_bl_update_status,
+ };
+ 
++static int hx83102_bl_get_max_state(struct thermal_cooling_device *cdev,
++				    unsigned long *state)
++{
++	*state = HX83102_BL_MAX_COOLING_STATE;
++	return 0;
++}
++
++static int hx83102_bl_get_cur_state(struct thermal_cooling_device *cdev,
++				    unsigned long *state)
++{
++	struct hx83102 *ctx = cdev->devdata;
++
++	*state = ctx->bl_thermal_state;
++	return 0;
++}
++
++static int hx83102_bl_set_cur_state(struct thermal_cooling_device *cdev,
++				    unsigned long state)
++{
++	struct hx83102 *ctx = cdev->devdata;
++
++	if (state > HX83102_BL_MAX_COOLING_STATE)
++		return -EINVAL;
++
++	if (ctx->bl_thermal_state == state)
++		return 0;
++
++	ctx->bl_thermal_state = state;
++	if (ctx->enabled && ctx->base.backlight)
++		return backlight_update_status(ctx->base.backlight);
++
++	return 0;
++}
++
++static const struct thermal_cooling_device_ops hx83102_bl_cooling_ops = {
++	.get_max_state = hx83102_bl_get_max_state,
++	.get_cur_state = hx83102_bl_get_cur_state,
++	.set_cur_state = hx83102_bl_set_cur_state,
++};
++
+ static int hx83102_panel_add(struct hx83102 *ctx)
+ {
+ 	struct device *dev = &ctx->dsi->dev;
+@@ -1148,10 +1201,21 @@ static int hx83102_panel_add(struct hx83102 *ctx)
+ 		};
+ 
+ 		ctx->base.backlight = devm_backlight_device_register(
+-			dev, dev_name(dev), dev, ctx->dsi,
++			dev, dev_name(dev), dev, ctx,
+ 			&hx83102_bl_ops, &props);
+ 		if (IS_ERR(ctx->base.backlight))
+ 			return PTR_ERR(ctx->base.backlight);
++
++		if (IS_ENABLED(CONFIG_THERMAL_OF)) {
++			struct thermal_cooling_device *cdev;
++
++			cdev = devm_thermal_of_cooling_device_register(
++				dev, dev->of_node, "panel-backlight", ctx,
++				&hx83102_bl_cooling_ops);
++			if (IS_ERR(cdev))
++				dev_warn(dev, "failed to register backlight cooling device: %ld\n",
++					 PTR_ERR(cdev));
++		}
+ 	}
+ 
+ 	ctx->base.funcs = &hx83102_drm_funcs;

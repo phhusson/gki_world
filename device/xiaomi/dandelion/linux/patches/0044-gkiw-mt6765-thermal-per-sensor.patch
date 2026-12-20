@@ -1,0 +1,76 @@
+diff --git a/drivers/thermal/mediatek/auxadc_thermal.c b/drivers/thermal/mediatek/auxadc_thermal.c
+index 9ee2e7283..0b50652cd 100644
+--- a/drivers/thermal/mediatek/auxadc_thermal.c
++++ b/drivers/thermal/mediatek/auxadc_thermal.c
+@@ -866,6 +890,33 @@ static int mtk_read_temp(struct thermal_zone_device *tz, int *temperature)
+ 	return 0;
+ }
+ 
++struct mtk_thermal_sensor {
++	struct mtk_thermal *mt;
++	int idx;
++};
++
++static int mtk_read_sensor_temp(struct thermal_zone_device *tz, int *temperature)
++{
++	struct mtk_thermal_sensor *s = thermal_zone_device_priv(tz);
++	struct mtk_thermal *mt = s->mt;
++	const struct mtk_thermal_data *conf = mt->conf;
++	int temp;
++	u32 raw;
++
++	raw = readl(mt->thermal_base + conf->msr[s->idx]);
++	temp = mt->raw_to_mcelsius(mt, conf->bank_data[0].sensors[s->idx], raw);
++	if (!mtk_thermal_temp_is_valid(temp))
++		temp = THERMAL_TEMP_INVALID;
++
++	*temperature = temp;
++
++	return 0;
++}
++
++static const struct thermal_zone_device_ops mtk_thermal_sensor_ops = {
++	.get_temp = mtk_read_sensor_temp,
++};
++
+ static const struct thermal_zone_device_ops mtk_thermal_ops = {
+ 	.get_temp = mtk_read_temp,
+ };
+@@ -1294,6 +1349,37 @@ static int mtk_thermal_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		dev_warn(&pdev->dev, "error in thermal_add_hwmon_sysfs");
+ 
++	if (!mt->conf->need_switch_bank && mt->conf->num_banks == 1) {
++		int num_s = mt->conf->bank_data[0].num_sensors;
++		struct mtk_thermal_sensor *sensors;
++
++		sensors = devm_kcalloc(&pdev->dev, num_s, sizeof(*sensors),
++				       GFP_KERNEL);
++		if (!sensors)
++			return -ENOMEM;
++
++		for (i = 0; i < num_s; i++) {
++			struct thermal_zone_device *stz;
++
++			sensors[i].mt = mt;
++			sensors[i].idx = i;
++			stz = devm_thermal_of_zone_register(&pdev->dev, i + 1,
++							    &sensors[i],
++							    &mtk_thermal_sensor_ops);
++			if (IS_ERR(stz)) {
++				if (PTR_ERR(stz) == -ENODEV)
++					continue;
++				return PTR_ERR(stz);
++			}
++
++			ret = devm_thermal_add_hwmon_sysfs(&pdev->dev, stz);
++			if (ret)
++				dev_warn(&pdev->dev,
++					 "error in thermal_add_hwmon_sysfs for sensor %d\n",
++					 i + 1);
++		}
++	}
++
+ 	return 0;
+ }
+ 

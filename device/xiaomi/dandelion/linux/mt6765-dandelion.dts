@@ -264,6 +264,63 @@
 			};
 		};
 
+		cpu-l-thermal {
+			polling-delay-passive = <500>;
+			polling-delay = <2000>;
+			thermal-sensors = <&thermal 1>;
+		};
+
+		cpu-ll-thermal {
+			polling-delay-passive = <500>;
+			polling-delay = <2000>;
+			thermal-sensors = <&thermal 2>;
+		};
+
+		gpu-thermal {
+			polling-delay-passive = <500>;
+			polling-delay = <2000>;
+			thermal-sensors = <&thermal 3>;
+
+			trips {
+				gpu_alert: trip-alert {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				gpu_crit: trip-crit {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&gpu_alert>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		soc-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&thermal 4>;
+		};
+
+		soc2-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&thermal 5>;
+		};
+
+		tsabb-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&thermal 6>;
+		};
+
 		mdpa-thermal {
 			polling-delay-passive = <1000>;
 			polling-delay = <5000>;
@@ -280,6 +337,14 @@
 					temperature = <85000>;
 					hysteresis = <2000>;
 					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&mdpa_alert>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
@@ -300,6 +365,13 @@
 					temperature = <85000>;
 					hysteresis = <2000>;
 					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&bl_alert>;
+					cooling-device = <&panel_bl THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
@@ -350,6 +422,15 @@
 					type = "critical";
 				};
 			};
+
+			cooling-maps {
+				map0 {
+					trip = <&vcore_alert>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
 		};
 
 		pmic-vproc-thermal {
@@ -368,6 +449,14 @@
 					temperature = <125000>;
 					hysteresis = <2000>;
 					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&vproc_alert>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
@@ -513,6 +602,22 @@
 	 * "a"/"b".  The MFG domain takes the external RT5738 buck as its
 	 * supply (see the &spm override below).
 	 */
+	gpu_opp_table: gpu-opp-table {
+		compatible = "operating-points-v2";
+
+		opp-400000000 {
+			opp-hz = /bits/ 64 <400000000>;
+		};
+
+		opp-500000000 {
+			opp-hz = /bits/ 64 <500000000>;
+		};
+
+		opp-650000000 {
+			opp-hz = /bits/ 64 <650000000>;
+		};
+	};
+
 	gpu: gpu@13000000 {
 		compatible = "img,img-rogue";
 		reg = <0x0 0x13000000 0x0 0x80000>;
@@ -522,6 +627,8 @@
 		power-domains = <&spm MT6765_POWER_DOMAIN_MFG>,
 				<&spm MT6765_POWER_DOMAIN_MFG_CORE0>;
 		power-domain-names = "a", "b";
+		operating-points-v2 = <&gpu_opp_table>;
+		#cooling-cells = <2>;
 		status = "okay";
 	};
 };
@@ -975,10 +1082,11 @@
 	#size-cells = <0>;
 	status = "okay";
 
-	panel@0 {
+	panel_bl: panel@0 {
 		compatible = "boe,hx83012d";
 		reg = <0>;
 		status = "okay";
+		#cooling-cells = <2>;
 		enable-gpios = <&pio 45 GPIO_ACTIVE_HIGH>;
 		pp1800-supply = <&lcd_ldo18>;
 		avdd-supply = <&lcd_bias_p>;
