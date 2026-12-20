@@ -1,0 +1,15 @@
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.c
+index 606e18973..2a7097849 100644
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.c
+@@ -135,8 +135,8 @@ int mdp5_pipe_release(struct drm_atomic_commit *s, struct mdp5_hw_pipe *hwpipe)
+ 
+ 	new_state = &state->hwpipe;
+ 
+-	if (WARN_ON(!new_state->hwpipe_to_plane[hwpipe->idx]))
+-		return -EINVAL;
++	if (!new_state->hwpipe_to_plane[hwpipe->idx])
++		return 0;
+ 
+ 	DBG("%s: release from plane %s", hwpipe->name,
+ 		new_state->hwpipe_to_plane[hwpipe->idx]->name);
