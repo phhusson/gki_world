@@ -578,7 +578,30 @@
 
 /* Adreno 505 GPU (msm8937.dtsi defines gpu + adreno_smmu + gpu_opp_table). */
 &gpu {
+	interconnects = <&bimc MAS_OXILI RPM_ACTIVE_TAG &bimc SLV_EBI RPM_ACTIVE_TAG>;
+	interconnect-names = "gfx-mem";
 	status = "okay";
+};
+
+&gpu_opp_table {
+	opp-19200000 {
+		opp-peak-kBps = <0>;
+	};
+	opp-216000000 {
+		opp-peak-kBps = <585000>;
+	};
+	opp-300000000 {
+		opp-peak-kBps = <1000000>;
+	};
+	opp-375000000 {
+		opp-peak-kBps = <1500000>;
+	};
+	opp-400000000 {
+		opp-peak-kBps = <1800000>;
+	};
+	opp-450000000 {
+		opp-peak-kBps = <2000000>;
+	};
 };
 
 /*
@@ -1269,6 +1292,9 @@
 			 <&gcc GCC_VENUS0_CORE0_VCODEC0_CLK>;
 		clock-names = "core", "iface", "bus", "tbu", "vcodec0_core";
 		iommus = <&apps_iommu 0x16>;
+		interconnects = <&snoc_mm MAS_VENUS RPM_ACTIVE_TAG &bimc SLV_EBI RPM_ACTIVE_TAG>,
+				<&bimc MAS_APPS_PROC RPM_ACTIVE_TAG &pcnoc SLV_VENUS_CFG RPM_ACTIVE_TAG>;
+		interconnect-names = "video-mem", "cpu-cfg";
 		memory-region = <&venus_mem>;
 
 		video-decoder {

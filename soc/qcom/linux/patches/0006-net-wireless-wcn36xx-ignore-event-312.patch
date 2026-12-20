@@ -1,0 +1,29 @@
+diff --git a/drivers/net/wireless/ath/wcn36xx/smd.c b/drivers/net/wireless/ath/wcn36xx/smd.c
+index c0b477345..0793d2e9d 100644
+--- a/drivers/net/wireless/ath/wcn36xx/smd.c
++++ b/drivers/net/wireless/ath/wcn36xx/smd.c
+@@ -2657,7 +2657,7 @@ static int wcn36xx_smd_tx_compl_ind(struct wcn36xx *wcn, void *buf, size_t len)
+ {
+ 	struct wcn36xx_hal_tx_compl_ind_msg *rsp = buf;
+ 
+-	if (len != sizeof(*rsp)) {
++	if (len < sizeof(*rsp)) {
+ 		wcn36xx_warn("Bad TX complete indication\n");
+ 		return -EIO;
+ 	}
+@@ -3312,6 +3312,7 @@ int wcn36xx_smd_rsp_process(struct rpmsg_device *rpdev,
+ 		break;
+ 
+ 	case WCN36XX_HAL_COEX_IND:
++	case 312: /* Unhandled indication sent by WCN3620 API 1.5.1.2 on suspend */
+ 	case WCN36XX_HAL_AVOID_FREQ_RANGE_IND:
+ 	case WCN36XX_HAL_DEL_BA_IND:
+ 	case WCN36XX_HAL_OTA_TX_COMPL_IND:
+@@ -3371,6 +3372,7 @@ static void wcn36xx_ind_smd_work(struct work_struct *work)
+ 		switch (msg_header->msg_type) {
+ 		case WCN36XX_HAL_COEX_IND:
+ 		case WCN36XX_HAL_DEL_BA_IND:
++		case 312:
+ 		case WCN36XX_HAL_AVOID_FREQ_RANGE_IND:
+ 			break;
+ 		case WCN36XX_HAL_OTA_TX_COMPL_IND:
