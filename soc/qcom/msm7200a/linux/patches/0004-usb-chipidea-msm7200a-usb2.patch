@@ -1,8 +1,8 @@
 diff --git a/drivers/usb/chipidea/ci_hdrc_usb2.c b/drivers/usb/chipidea/ci_hdrc_usb2.c
-index 8ffa1e95d..1a05615b1 100644
+index 8ffa1e95d..34ae7c719 100644
 --- a/drivers/usb/chipidea/ci_hdrc_usb2.c
 +++ b/drivers/usb/chipidea/ci_hdrc_usb2.c
-@@ -38,10 +38,19 @@ static const struct ci_hdrc_platform_data ci_zevio_pdata = {
+@@ -38,10 +38,39 @@ static const struct ci_hdrc_platform_data ci_zevio_pdata = {
  	.flags		= CI_HDRC_REGS_SHARED | CI_HDRC_FORCE_FULLSPEED,
  };
  
@@ -14,6 +14,26 @@ index 8ffa1e95d..1a05615b1 100644
 +			  CI_HDRC_FORCE_VBUS_ACTIVE_ALWAYS,
 +};
 +
++static struct ci_hdrc_usb2_priv *msm7k_ci_priv;
++
++bool msm7k_usb_gadget_state(bool *bound, bool *configured);
++bool msm7k_usb_gadget_state(bool *bound, bool *configured)
++{
++	struct ci_hdrc *ci;
++
++	if (!msm7k_ci_priv || !msm7k_ci_priv->ci_pdev)
++		return false;
++	ci = platform_get_drvdata(msm7k_ci_priv->ci_pdev);
++	if (!ci)
++		return false;
++	if (bound)
++		*bound = (ci->driver != NULL);
++	if (configured)
++		*configured = (ci->gadget.state == USB_STATE_CONFIGURED);
++	return true;
++}
++EXPORT_SYMBOL_GPL(msm7k_usb_gadget_state);
++
  static const struct of_device_id ci_hdrc_usb2_of_match[] = {
  	{ .compatible = "chipidea,usb2" },
  	{ .compatible = "xlnx,zynq-usb-2.20a", .data = &ci_zynq_pdata },
@@ -22,6 +42,24 @@ index 8ffa1e95d..1a05615b1 100644
  	{ }
  };
  MODULE_DEVICE_TABLE(of, ci_hdrc_usb2_of_match);
+@@ -94,6 +123,8 @@ static int ci_hdrc_usb2_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	platform_set_drvdata(pdev, priv);
++	if (data == &ci_msm7200a_pdata)
++		msm7k_ci_priv = priv;
+ 
+ 	pm_runtime_no_callbacks(dev);
+ 	pm_runtime_enable(dev);
+@@ -109,6 +140,8 @@ static void ci_hdrc_usb2_remove(struct platform_device *pdev)
+ {
+ 	struct ci_hdrc_usb2_priv *priv = platform_get_drvdata(pdev);
+ 
++	if (msm7k_ci_priv == priv)
++		msm7k_ci_priv = NULL;
+ 	pm_runtime_disable(&pdev->dev);
+ 	ci_hdrc_remove_device(priv->ci_pdev);
+ 	clk_disable_unprepare(priv->clk);
 diff --git a/drivers/usb/phy/phy-generic.c b/drivers/usb/phy/phy-generic.c
 index 8423be59e..db92dc8fd 100644
 --- a/drivers/usb/phy/phy-generic.c

@@ -30,10 +30,10 @@ index 61ec08404..24da03e83 100644
  obj-$(CONFIG_COMMON_CLK_SI544)		+= clk-si544.o
 diff --git a/drivers/clk/clk-msm7200a.c b/drivers/clk/clk-msm7200a.c
 new file mode 100644
-index 000000000..c14f4248f
+index 000000000..38d15dee9
 --- /dev/null
 +++ b/drivers/clk/clk-msm7200a.c
-@@ -0,0 +1,1099 @@
+@@ -0,0 +1,1178 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A CLK_CTL (0xa8600000) SDCC clock provider.
@@ -68,6 +68,7 @@ index 000000000..c14f4248f
 +#define UART1DM_NS_REG		0x0d4
 +#define UART2DM_MD_REG		0x0d8
 +#define UART2DM_NS_REG		0x0dc
++#define USBH_NS_REG		0x2c0
 +#define PLL0_MODE_REG		0x300
 +#define PLL1_MODE_REG		0x31c
 +#define PLL2_MODE_REG		0x338
@@ -107,7 +108,8 @@ index 000000000..c14f4248f
 +	MSM7200A_AHB_CLK       = 10,
 +	MSM7200A_MDP_CLK       = 11,
 +	MSM7200A_I2C_CLK       = 12,
-+	MSM7200A_NUM_CLKS      = 13,
++	MSM7200A_USB_HS_CLK    = 13,
++	MSM7200A_NUM_CLKS      = 14,
 +};
 +
 +struct msm7200a_acpu_opp {
@@ -336,6 +338,68 @@ index 000000000..c14f4248f
 +	.enable = msm7200a_i2c_enable,
 +	.disable = msm7200a_i2c_disable,
 +	.is_enabled = msm7200a_i2c_is_enabled,
++	.recalc_rate = msm7200a_ns_recalc_rate,
++};
++
++/*
++ * USB HS clock enable/disable sequence verified verbatim from WinCE
++ * msm7500usbfnhs.dll (0x10016bcc..0x10016c54):
++ *   Enable:  GLBL_CLK_ENA |= BIT(2), USBH_NS (+0x2c0) |= BIT(8), BIT(11), BIT(9),
++ *            GLBL_CLK_ENA |= BIT(25).
++ *   Disable: GLBL_CLK_ENA &= ~BIT(25), USBH_NS &= ~BIT(9), ~BIT(11), ~BIT(8).
++ */
++static int msm7200a_usbh_enable(struct clk_hw *hw)
++{
++	struct msm7200a_clk_ns *c = to_clk_ns(hw);
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(c->lock, flags);
++	val = readl(c->base + GLBL_CLK_ENA) | BIT(2);
++	writel(val, c->base + GLBL_CLK_ENA);
++	val = readl(c->base + c->ns_off) | BIT(8);
++	writel(val, c->base + c->ns_off);
++	val = readl(c->base + c->ns_off) | BIT(11);
++	writel(val, c->base + c->ns_off);
++	val = readl(c->base + c->ns_off) | BIT(9);
++	writel(val, c->base + c->ns_off);
++	val = readl(c->base + GLBL_CLK_ENA) | BIT(25);
++	writel(val, c->base + GLBL_CLK_ENA);
++	spin_unlock_irqrestore(c->lock, flags);
++	udelay(50);
++	return 0;
++}
++
++static void msm7200a_usbh_disable(struct clk_hw *hw)
++{
++	struct msm7200a_clk_ns *c = to_clk_ns(hw);
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(c->lock, flags);
++	val = readl(c->base + GLBL_CLK_ENA) & ~BIT(25);
++	writel(val, c->base + GLBL_CLK_ENA);
++	val = readl(c->base + c->ns_off) & ~BIT(9);
++	writel(val, c->base + c->ns_off);
++	val = readl(c->base + c->ns_off) & ~BIT(11);
++	writel(val, c->base + c->ns_off);
++	val = readl(c->base + c->ns_off) & ~BIT(8);
++	writel(val, c->base + c->ns_off);
++	spin_unlock_irqrestore(c->lock, flags);
++}
++
++static int msm7200a_usbh_is_enabled(struct clk_hw *hw)
++{
++	struct msm7200a_clk_ns *c = to_clk_ns(hw);
++
++	return (readl(c->base + GLBL_CLK_ENA) & BIT(25)) &&
++	       (readl(c->base + c->ns_off) & BIT(9));
++}
++
++static const struct clk_ops msm7200a_usbh_ops = {
++	.enable = msm7200a_usbh_enable,
++	.disable = msm7200a_usbh_disable,
++	.is_enabled = msm7200a_usbh_is_enabled,
 +	.recalc_rate = msm7200a_ns_recalc_rate,
 +};
 +
@@ -774,6 +838,7 @@ index 000000000..c14f4248f
 +	struct msm7200a_clk_ahb ahb;
 +	struct msm7200a_clk_ns mdp;
 +	struct msm7200a_clk_ns i2c;
++	struct msm7200a_clk_ns usbh;
 +	struct clk_hw_onecell_data *onecell;
 +};
 +
@@ -1066,6 +1131,20 @@ index 000000000..c14f4248f
 +	if (ret)
 +		return ret;
 +	cc->onecell->hws[MSM7200A_I2C_CLK] = &cc->i2c.hw;
++
++	/* USB HS clock (GLBL_CLK_ENA BIT(2)|BIT(25), USBH_NS_REG +0x2c0) */
++	init.name = "usb_hs_clk";
++	init.ops = &msm7200a_usbh_ops;
++	init.flags = CLK_GET_RATE_NOCACHE;
++	cc->usbh.hw.init = &init;
++	cc->usbh.base = cc->base;
++	cc->usbh.lock = &cc->lock;
++	cc->usbh.bit = BIT(25);
++	cc->usbh.ns_off = USBH_NS_REG;
++	ret = devm_clk_hw_register(dev, &cc->usbh.hw);
++	if (ret)
++		return ret;
++	cc->onecell->hws[MSM7200A_USB_HS_CLK] = &cc->usbh.hw;
 +
 +	/* ACPU DVFS clock + AHB clock (CSR A11S 0xc0100100) */
 +	if (cc->a11s) {

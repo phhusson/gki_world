@@ -27,10 +27,10 @@ index 99a820d38..939f4b974 100644
 +obj-$(CONFIG_BATTERY_HTC_RHODIUM)	+= htc_rhodium_battery.o
 diff --git a/drivers/power/supply/htc_rhodium_battery.c b/drivers/power/supply/htc_rhodium_battery.c
 new file mode 100644
-index 000000000..b64781ced
+index 000000000..3d34d1b99
 --- /dev/null
 +++ b/drivers/power/supply/htc_rhodium_battery.c
-@@ -0,0 +1,402 @@
+@@ -0,0 +1,562 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * HTC Touch Pro2 (Rhodium, MSM7200A) battery and USB charger driver.
@@ -40,13 +40,14 @@ index 000000000..b64781ced
 + *   - HTC DEX 0x8a refreshes 5x u16 ADC readings in SMEM 0x01ffc110:
 + *       batt_vol:       mV = raw * 1370.51669 / 1250
 + *       batt_charge:    mA = raw * 306.7901   / 1250  (USB 500 mA sense)
++ *                       mA = raw * 293.5791   / 1250  (AC  900 mA sense)
 + *       batt_discharge: mA = raw * 811.68831  / 1250
 + *       batt_temp:      12-bit NTC ADC, Beta=4360, T0=25C (298.15K)
-+ *   - TLMM GPIOs:
++ *   - TLMM GPIOs (battery.dll 0x1000bd00):
 + *       GPIO 28 (bank 1, BIT(12)): VBUS / charger online input
-+ *       GPIO 32 (bank 1, BIT(16)): ISET0 (1 = 900 mA AC, 0 = USB)
++ *       GPIO 32 (bank 1, BIT(16)): ISET0 (1 = 900 mA AC, 0 = 500 mA USB)
 + *       GPIO 44 (bank 2, BIT(1)):  CHG_EN_N (0 = charging enabled, 1 = off)
-+ *       GPIO 88 (bank 3, BIT(20)): ISET1 (1 = 500 mA USB)
++ *       GPIO 88 (bank 3, BIT(20)): ISET1 (0 = 900 mA AC, 1 = 500 mA USB)
 + */
 +
 +#include <linux/bitops.h>
@@ -59,6 +60,9 @@ index 000000000..b64781ced
 +#include <linux/platform_device.h>
 +#include <linux/power_supply.h>
 +#include <linux/regmap.h>
++#include <linux/workqueue.h>
++
++extern bool __weak msm7k_usb_gadget_state(bool *bound, bool *configured);
 +
 +#define GPIO_OUT_1_OFF		0xc00
 +#define GPIO_OE_1_OFF		0xc08
@@ -74,6 +78,8 @@ index 000000000..b64781ced
 +#define CHG_ISET1_BIT		BIT(20)	/* GPIO 88 */
 +
 +#define SAMPLE_CACHE_MS		2000
++#define CHG_POLL_MS		2000
++#define AC_DETECT_DELAY_MS	3000
 +
 +struct rhodium_batt {
 +	struct device *dev;
@@ -82,11 +88,15 @@ index 000000000..b64781ced
 +	struct regmap *tlmm_gpio23;
 +	struct power_supply *batt_psy;
 +	struct power_supply *usb_psy;
++	struct delayed_work chg_work;
 +
 +	struct mutex lock;
 +	unsigned long last_update;
++	unsigned long vbus_since;
 +	bool valid;
 +	bool chg_enabled;
++	bool ac_mode;
++	int force_limit_ua; /* 0 = auto, 500000 = USB, 900000 = AC */
 +	int mv;
 +	int chg_ma;
 +	int dchg_ma;
@@ -156,19 +166,107 @@ index 000000000..b64781ced
 +	return ((mv - 3400) * 100) / (4180 - 3400);
 +}
 +
-+static void rhodium_set_charger_usb(struct rhodium_batt *rb, bool enable)
++static void rhodium_apply_charger_locked(struct rhodium_batt *rb, bool enable,
++					 bool ac_mode)
 +{
-+	/* Select 500 mA USB mode (GPIO 32 = 0, GPIO 88 = 1). */
-+	regmap_update_bits(rb->tlmm_gpio1, GPIO_OUT_1_OFF, CHG_ISET0_BIT, 0);
-+	regmap_update_bits(rb->tlmm_gpio1, GPIO_OE_1_OFF, CHG_ISET0_BIT, CHG_ISET0_BIT);
-+	regmap_update_bits(rb->tlmm_gpio23, GPIO_OUT_3_OFF, CHG_ISET1_BIT, CHG_ISET1_BIT);
-+	regmap_update_bits(rb->tlmm_gpio23, GPIO_OE_3_OFF, CHG_ISET1_BIT, CHG_ISET1_BIT);
-+
-+	/* GPIO 44 is active-low charger enable. */
-+	regmap_update_bits(rb->tlmm_gpio23, GPIO_OUT_2_OFF, CHG_EN_N_BIT,
-+			   enable ? 0 : CHG_EN_N_BIT);
-+	regmap_update_bits(rb->tlmm_gpio23, GPIO_OE_2_OFF, CHG_EN_N_BIT, CHG_EN_N_BIT);
++	/*
++	 * Verified from WinCE battery.dll (0x1000bd00):
++	 *   AC  900 mA: GPIO 32 (ISET0) = 1, GPIO 88 (ISET1) = 0
++	 *   USB 500 mA: GPIO 32 (ISET0) = 0, GPIO 88 (ISET1) = 1
++	 *   Disabled:   GPIO 44 (CHG_EN_N) = 1, ISET0 = 0, ISET1 = 0
++	 */
++	if (!enable) {
++		regmap_update_bits(rb->tlmm_gpio23, GPIO_OUT_2_OFF, CHG_EN_N_BIT, CHG_EN_N_BIT);
++		regmap_update_bits(rb->tlmm_gpio23, GPIO_OE_2_OFF, CHG_EN_N_BIT, CHG_EN_N_BIT);
++		regmap_update_bits(rb->tlmm_gpio1, GPIO_OUT_1_OFF, CHG_ISET0_BIT, 0);
++		regmap_update_bits(rb->tlmm_gpio1, GPIO_OE_1_OFF, CHG_ISET0_BIT, CHG_ISET0_BIT);
++		regmap_update_bits(rb->tlmm_gpio23, GPIO_OUT_3_OFF, CHG_ISET1_BIT, 0);
++		regmap_update_bits(rb->tlmm_gpio23, GPIO_OE_3_OFF, CHG_ISET1_BIT, CHG_ISET1_BIT);
++	} else if (ac_mode) {
++		regmap_update_bits(rb->tlmm_gpio1, GPIO_OUT_1_OFF, CHG_ISET0_BIT, CHG_ISET0_BIT);
++		regmap_update_bits(rb->tlmm_gpio1, GPIO_OE_1_OFF, CHG_ISET0_BIT, CHG_ISET0_BIT);
++		regmap_update_bits(rb->tlmm_gpio23, GPIO_OUT_3_OFF, CHG_ISET1_BIT, 0);
++		regmap_update_bits(rb->tlmm_gpio23, GPIO_OE_3_OFF, CHG_ISET1_BIT, CHG_ISET1_BIT);
++		regmap_update_bits(rb->tlmm_gpio23, GPIO_OUT_2_OFF, CHG_EN_N_BIT, 0);
++		regmap_update_bits(rb->tlmm_gpio23, GPIO_OE_2_OFF, CHG_EN_N_BIT, CHG_EN_N_BIT);
++	} else {
++		regmap_update_bits(rb->tlmm_gpio1, GPIO_OUT_1_OFF, CHG_ISET0_BIT, 0);
++		regmap_update_bits(rb->tlmm_gpio1, GPIO_OE_1_OFF, CHG_ISET0_BIT, CHG_ISET0_BIT);
++		regmap_update_bits(rb->tlmm_gpio23, GPIO_OUT_3_OFF, CHG_ISET1_BIT, CHG_ISET1_BIT);
++		regmap_update_bits(rb->tlmm_gpio23, GPIO_OE_3_OFF, CHG_ISET1_BIT, CHG_ISET1_BIT);
++		regmap_update_bits(rb->tlmm_gpio23, GPIO_OUT_2_OFF, CHG_EN_N_BIT, 0);
++		regmap_update_bits(rb->tlmm_gpio23, GPIO_OE_2_OFF, CHG_EN_N_BIT, CHG_EN_N_BIT);
++	}
 +	rb->chg_enabled = enable;
++	rb->ac_mode = enable && ac_mode;
++}
++
++static bool rhodium_eval_charger_locked(struct rhodium_batt *rb, bool online)
++{
++	bool bound = false, configured = false;
++	bool want_ac = false;
++	bool changed = false;
++
++	if (!online) {
++		rb->vbus_since = 0;
++		want_ac = (rb->force_limit_ua >= 900000);
++	} else {
++		if (!rb->vbus_since)
++			rb->vbus_since = jiffies;
++		if (rb->force_limit_ua >= 900000) {
++			want_ac = true;
++		} else if (rb->force_limit_ua > 0) {
++			want_ac = false;
++		} else if (msm7k_usb_gadget_state &&
++			   msm7k_usb_gadget_state(&bound, &configured)) {
++			if (configured) {
++				want_ac = false;
++			} else if (bound &&
++				   time_after(jiffies,
++					      rb->vbus_since + msecs_to_jiffies(AC_DETECT_DELAY_MS))) {
++				want_ac = true;
++			}
++		}
++	}
++
++	if (rb->chg_enabled && want_ac != rb->ac_mode) {
++		rhodium_apply_charger_locked(rb, true, want_ac);
++		rb->valid = false;
++		changed = true;
++		dev_info(rb->dev, "charger mode -> %s\n",
++			 want_ac ? "AC 900 mA (wall charger)" : "USB 500 mA");
++	}
++	return changed;
++}
++
++static void rhodium_chg_poll_work(struct work_struct *work)
++{
++	struct rhodium_batt *rb = container_of(work, struct rhodium_batt,
++					       chg_work.work);
++	unsigned int in1 = 0;
++	bool online, changed = false;
++
++	regmap_read(rb->tlmm_gpio1, GPIO_IN_1_OFF, &in1);
++	online = !!(in1 & VBUS_BIT);
++
++	mutex_lock(&rb->lock);
++	if (online != rb->online) {
++		rb->online = online;
++		rb->valid = false;
++		changed = true;
++	}
++	if (rhodium_eval_charger_locked(rb, online))
++		changed = true;
++	mutex_unlock(&rb->lock);
++
++	if (changed) {
++		if (rb->usb_psy)
++			power_supply_changed(rb->usb_psy);
++		if (rb->batt_psy)
++			power_supply_changed(rb->batt_psy);
++	}
++
++	schedule_delayed_work(&rb->chg_work, msecs_to_jiffies(CHG_POLL_MS));
 +}
 +
 +static int rhodium_update_sample(struct rhodium_batt *rb, bool force)
@@ -191,14 +289,16 @@ index 000000000..b64781ced
 +	}
 +
 +	regmap_read(rb->tlmm_gpio1, GPIO_IN_1_OFF, &in1);
++	rb->online = !!(in1 & VBUS_BIT);
++	rhodium_eval_charger_locked(rb, rb->online);
 +
 +	rb->present = raw.batt_vol != 0;
 +	rb->mv = ((u32)raw.batt_vol * 137052U) / 125000U;
-+	rb->chg_ma = ((u32)raw.batt_charge * 30679U) / 125000U;
++	rb->chg_ma = ((u32)raw.batt_charge *
++		      (rb->ac_mode ? 29358U : 30679U)) / 125000U;
 +	rb->dchg_ma = ((u32)raw.batt_discharge * 81169U) / 125000U;
 +	rb->net_ma = rb->chg_ma - rb->dchg_ma;
 +	rb->deci_c = rhodium_ntc_to_deci_c(raw.batt_temp);
-+	rb->online = !!(in1 & VBUS_BIT);
 +	rb->last_update = jiffies;
 +	rb->valid = true;
 +
@@ -287,10 +387,11 @@ index 000000000..b64781ced
 +	mutex_lock(&rb->lock);
 +	switch (val->intval) {
 +	case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
-+		rhodium_set_charger_usb(rb, true);
++		rhodium_apply_charger_locked(rb, true, rb->ac_mode);
++		rhodium_eval_charger_locked(rb, rb->online);
 +		break;
 +	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
-+		rhodium_set_charger_usb(rb, false);
++		rhodium_apply_charger_locked(rb, false, false);
 +		break;
 +	default:
 +		mutex_unlock(&rb->lock);
@@ -323,7 +424,9 @@ index 000000000..b64781ced
 +
 +static enum power_supply_property rhodium_usb_props[] = {
 +	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_USB_TYPE,
 +	POWER_SUPPLY_PROP_CURRENT_MAX,
++	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 +};
 +
 +static int rhodium_usb_get_prop(struct power_supply *psy,
@@ -338,12 +441,52 @@ index 000000000..b64781ced
 +		regmap_read(rb->tlmm_gpio1, GPIO_IN_1_OFF, &in1);
 +		val->intval = !!(in1 & VBUS_BIT);
 +		return 0;
++	case POWER_SUPPLY_PROP_USB_TYPE:
++		regmap_read(rb->tlmm_gpio1, GPIO_IN_1_OFF, &in1);
++		if (!(in1 & VBUS_BIT))
++			val->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
++		else
++			val->intval = rb->ac_mode ? POWER_SUPPLY_USB_TYPE_DCP :
++						    POWER_SUPPLY_USB_TYPE_SDP;
++		return 0;
 +	case POWER_SUPPLY_PROP_CURRENT_MAX:
-+		val->intval = 500000;
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		val->intval = rb->ac_mode ? 900000 : 500000;
 +		return 0;
 +	default:
 +		return -EINVAL;
 +	}
++}
++
++static int rhodium_usb_set_prop(struct power_supply *psy,
++				enum power_supply_property psp,
++				const union power_supply_propval *val)
++{
++	struct rhodium_batt *rb = power_supply_get_drvdata(psy);
++
++	if (psp != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT)
++		return -EINVAL;
++
++	mutex_lock(&rb->lock);
++	if (val->intval <= 0)
++		rb->force_limit_ua = 0; /* auto */
++	else if (val->intval >= 900000)
++		rb->force_limit_ua = 900000;
++	else
++		rb->force_limit_ua = 500000;
++	rhodium_eval_charger_locked(rb, rb->online);
++	rb->valid = false;
++	mutex_unlock(&rb->lock);
++
++	power_supply_changed(rb->usb_psy);
++	power_supply_changed(rb->batt_psy);
++	return 0;
++}
++
++static int rhodium_usb_prop_is_writeable(struct power_supply *psy,
++					 enum power_supply_property psp)
++{
++	return psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT;
 +}
 +
 +static const char *const rhodium_usb_supplied_to[] = {
@@ -353,9 +496,14 @@ index 000000000..b64781ced
 +static const struct power_supply_desc rhodium_usb_desc = {
 +	.name = "usb",
 +	.type = POWER_SUPPLY_TYPE_USB,
++	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
++		     BIT(POWER_SUPPLY_USB_TYPE_SDP) |
++		     BIT(POWER_SUPPLY_USB_TYPE_DCP),
 +	.properties = rhodium_usb_props,
 +	.num_properties = ARRAY_SIZE(rhodium_usb_props),
 +	.get_property = rhodium_usb_get_prop,
++	.set_property = rhodium_usb_set_prop,
++	.property_is_writeable = rhodium_usb_prop_is_writeable,
 +};
 +
 +static int rhodium_batt_probe(struct platform_device *pdev)
@@ -387,7 +535,10 @@ index 000000000..b64781ced
 +		return dev_err_probe(&pdev->dev, PTR_ERR(rb->tlmm_gpio23),
 +				     "failed to lookup qcom,tlmm-gpio23\n");
 +
-+	rhodium_set_charger_usb(rb, true);
++	INIT_DELAYED_WORK(&rb->chg_work, rhodium_chg_poll_work);
++	platform_set_drvdata(pdev, rb);
++
++	rhodium_apply_charger_locked(rb, true, false);
 +
 +	psy_cfg.drv_data = rb;
 +	psy_cfg.fwnode = dev_fwnode(&pdev->dev);
@@ -413,7 +564,15 @@ index 000000000..b64781ced
 +			 rb->mv, rb->net_ma, rb->chg_ma, rb->dchg_ma,
 +			 rb->deci_c / 10, abs(rb->deci_c) % 10, rb->online);
 +
++	schedule_delayed_work(&rb->chg_work, msecs_to_jiffies(CHG_POLL_MS));
 +	return 0;
++}
++
++static void rhodium_batt_remove(struct platform_device *pdev)
++{
++	struct rhodium_batt *rb = platform_get_drvdata(pdev);
++
++	cancel_delayed_work_sync(&rb->chg_work);
 +}
 +
 +static const struct of_device_id rhodium_batt_of_match[] = {
@@ -424,6 +583,7 @@ index 000000000..b64781ced
 +
 +static struct platform_driver rhodium_batt_driver = {
 +	.probe = rhodium_batt_probe,
++	.remove = rhodium_batt_remove,
 +	.driver = {
 +		.name = "htc-rhodium-battery",
 +		.of_match_table = rhodium_batt_of_match,
