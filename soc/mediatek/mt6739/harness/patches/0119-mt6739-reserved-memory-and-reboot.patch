@@ -1,0 +1,237 @@
+--- a/board/mediatek/mt6739/board.c
++++ b/board/mediatek/mt6739/board.c
+@@ -279,6 +279,142 @@
+ 	gkiw_ram_size = size;
+ }
+ 
++static int gkiw_add_reserved_mem(void *blob, int rm_off, const char *name,
++				 u64 base, u64 size, bool nomap)
++{
++	fdt32_t reg[4];
++	int off, ac, sc, ret;
++
++	off = fdt_subnode_offset(blob, rm_off, name);
++	if (off >= 0)
++		return 0;
++
++	ac = fdt_address_cells(blob, rm_off);
++	sc = fdt_size_cells(blob, rm_off);
++	if (ac < 1 || ac > 2 || sc < 1 || sc > 2)
++		return -EINVAL;
++
++	off = fdt_add_subnode(blob, rm_off, name);
++	if (off < 0)
++		return off;
++
++	if (ac == 2) {
++		reg[0] = cpu_to_fdt32(base >> 32);
++		reg[1] = cpu_to_fdt32(base & 0xffffffffu);
++	} else {
++		reg[0] = cpu_to_fdt32(base & 0xffffffffu);
++	}
++	if (sc == 2) {
++		reg[ac] = cpu_to_fdt32(size >> 32);
++		reg[ac + 1] = cpu_to_fdt32(size & 0xffffffffu);
++	} else {
++		reg[ac] = cpu_to_fdt32(size & 0xffffffffu);
++	}
++
++	ret = fdt_setprop(blob, off, "reg", reg, sizeof(fdt32_t) * (ac + sc));
++	if (ret)
++		return ret;
++	if (nomap) {
++		ret = fdt_setprop_empty(blob, off, "no-map");
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++/*
++ * Preloader/LK reserves these ranges via mblock_reserve-R rather than always
++ * placing them in the static DTB at 0x44000000.  In particular, LK programs
++ * EMI MPU RO protection over parts of 0x62000000..0x69e00000 (MD1 modem
++ * image), where Normal-world writes silently drop and reads return modem
++ * image bytes.
++ */
++static const struct {
++	const char *name;
++	u64 base;
++	u64 size;
++	bool nomap;
++} gkiw_lk_reserved[] = {
++	{ "atf-reserved@44600000",	0x44600000, 0x00040000, true },
++	{ "md1-reserved@62000000",	0x62000000, 0x14c00000, true },
++	{ "mcupm-reserved@77ab0000",	0x77ab0000, 0x00010000, true },
++	{ "spm-reserved@77ac0000",	0x77ac0000, 0x00020000, true },
++	{ "logstore-reserved@7ff7f000",	0x7ff7f000, 0x00080000, true },
++	{ "emi-reserved@7ffff000",	0x7ffff000, 0x00001000, true },
++	{ "atf-log-reserved@bfe00000",	0xbfe00000, 0x00040000, true },
++};
++
++static int gkiw_fixup_reserved_memory(void *blob)
++{
++	const void *lk = (const void *)0x44000000;
++	int rm_off, lk_rm, node, ret, i;
++
++	rm_off = fdt_path_offset(blob, "/reserved-memory");
++	if (rm_off < 0) {
++		rm_off = fdt_add_subnode(blob, 0, "reserved-memory");
++		if (rm_off < 0)
++			return rm_off;
++		fdt_setprop_u32(blob, rm_off, "#address-cells", 2);
++		fdt_setprop_u32(blob, rm_off, "#size-cells", 2);
++		fdt_setprop_empty(blob, rm_off, "ranges");
++	}
++
++	/* Forward any runtime /reserved-memory subnodes published by LK. */
++	if (!fdt_check_header(lk)) {
++		lk_rm = fdt_path_offset(lk, "/reserved-memory");
++		if (lk_rm >= 0) {
++			fdt_for_each_subnode(node, lk, lk_rm) {
++				const char *name = fdt_get_name(lk, node, NULL);
++				const fdt32_t *reg;
++				int len, ac, sc;
++				u64 base, size;
++				bool nomap;
++
++				if (!name || fdt_subnode_offset(blob, rm_off, name) >= 0)
++					continue;
++				reg = fdt_getprop(lk, node, "reg", &len);
++				ac = fdt_address_cells(lk, lk_rm);
++				sc = fdt_size_cells(lk, lk_rm);
++				if (!reg || ac < 1 || ac > 2 || sc < 1 || sc > 2 ||
++				    len < (int)(sizeof(fdt32_t) * (ac + sc)))
++					continue;
++				base = (ac == 2) ? (((u64)fdt32_to_cpu(reg[0]) << 32) |
++						    fdt32_to_cpu(reg[1])) :
++						   fdt32_to_cpu(reg[0]);
++				reg += ac;
++				size = (sc == 2) ? (((u64)fdt32_to_cpu(reg[0]) << 32) |
++						    fdt32_to_cpu(reg[1])) :
++						   fdt32_to_cpu(reg[0]);
++				if (!size)
++					continue;
++				nomap = fdt_getprop(lk, node, "no-map", NULL) != NULL;
++				ret = gkiw_add_reserved_mem(blob, rm_off, name,
++							    base, size, nomap);
++				if (ret)
++					printf("gkiw: reserve %s failed (%d)\n",
++					       name, ret);
++			}
++		}
++	}
++
++	/* Ensure LK's mblock_reserve-R firmware/EMI-MPU windows are reserved. */
++	for (i = 0; i < ARRAY_SIZE(gkiw_lk_reserved); i++) {
++		ret = gkiw_add_reserved_mem(blob, rm_off,
++					    gkiw_lk_reserved[i].name,
++					    gkiw_lk_reserved[i].base,
++					    gkiw_lk_reserved[i].size,
++					    gkiw_lk_reserved[i].nomap);
++		if (ret) {
++			printf("gkiw: reserve %s failed (%d)\n",
++			       gkiw_lk_reserved[i].name, ret);
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
+ int ft_board_setup(void *blob, struct bd_info *bd)
+ {
+ 	int ret;
+@@ -314,7 +450,7 @@
+ 		fdt_del_node(blob, found);
+ 	}
+ 
+-	return 0;
++	return gkiw_fixup_reserved_memory(blob);
+ }
+ 
+ /*
+@@ -403,8 +539,12 @@
+ #define MTK_RTC_PROT_UNLOCK1	0x586a
+ #define MTK_RTC_PROT_UNLOCK2	0x9136
+ #define MTK_RTC_PDN1_FAC_RESET	BIT(4)
++#define MTK_RTC_PDN1_FAST_BOOT	BIT(13)
+ #define MTK_RTC_BBPU_CBUSY	BIT(6)
+ 
++#define MTK_WDT_NONRST2		0x10007024
++#define MTK_WDT_NONRST2_FASTBOOT BIT(2)
++
+ static int gkiw_pwrap_wait(u32 fsm)
+ {
+ 	u32 i, val;
+@@ -484,7 +624,7 @@
+ 	return -ETIMEDOUT;
+ }
+ 
+-static int gkiw_rtc_set_recovery(void)
++static int gkiw_rtc_set_pdn1_bit(u16 bit, bool enable)
+ {
+ 	u16 pdn1;
+ 	int ret;
+@@ -509,7 +649,10 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	pdn1 |= MTK_RTC_PDN1_FAC_RESET;
++	if (enable)
++		pdn1 |= bit;
++	else
++		pdn1 &= ~bit;
+ 	ret = gkiw_pwrap_write(MTK_RTC_PDN1, pdn1);
+ 	if (ret)
+ 		return ret;
+@@ -517,17 +660,42 @@
+ 	return gkiw_rtc_trigger();
+ }
+ 
++static void mt6739_wdt_fastboot_set(bool enable)
++{
++	void __iomem *reg = (void __iomem *)MTK_WDT_NONRST2;
++	u32 val = readl(reg);
++
++	if (enable)
++		val |= MTK_WDT_NONRST2_FASTBOOT;
++	else
++		val &= ~MTK_WDT_NONRST2_FASTBOOT;
++	writel(val, reg);
++}
++
++int gkiw_board_fastboot_reset(void)
++{
++	mt6739_wdt_fastboot_set(true);
++	return gkiw_rtc_set_pdn1_bit(MTK_RTC_PDN1_FAST_BOOT, true);
++}
++
+ int fastboot_set_reboot_flag(enum fastboot_reboot_reason reason)
+ {
+ 	int ret;
+ 
+-	if (reason != FASTBOOT_REBOOT_REASON_RECOVERY)
++	switch (reason) {
++	case FASTBOOT_REBOOT_REASON_BOOTLOADER:
++		ret = gkiw_board_fastboot_reset();
++		printf("gkiw: bootloader reboot flag %s (%d)\n",
++		       ret ? "failed" : "set", ret);
++		return ret;
++	case FASTBOOT_REBOOT_REASON_RECOVERY:
++		ret = gkiw_rtc_set_pdn1_bit(MTK_RTC_PDN1_FAC_RESET, true);
++		printf("gkiw: recovery reboot flag %s (%d)\n",
++		       ret ? "failed" : "set", ret);
++		return ret;
++	default:
+ 		return 0;
+-
+-	ret = gkiw_rtc_set_recovery();
+-	printf("gkiw: recovery reboot flag %s (%d)\n",
+-	       ret ? "failed" : "set", ret);
+-	return ret;
++	}
+ }
+ 
+ static int gkiw_charger_get(struct udevice **chip)

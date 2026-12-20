@@ -1,0 +1,100 @@
+diff --git a/drivers/fastboot/fb_block.c b/drivers/fastboot/fb_block.c
+index 68593244ab9..c1ef3255f26 100644
+--- a/drivers/fastboot/fb_block.c
++++ b/drivers/fastboot/fb_block.c
+@@ -10,6 +10,7 @@
+ #include <fb_block.h>
+ #include <image-sparse.h>
+ #include <malloc.h>
++#include <memalign.h>
+ #include <part.h>
+ 
+ /**
+@@ -222,6 +223,61 @@ void fastboot_block_erase(const char *part_name, char *response)
+ 				 fb_mmc_get_boot_offset(), response);
+ }
+ 
++static int fb_block_verify_raw(struct blk_desc *dev_desc, lbaint_t start,
++			       const void *buffer, u32 download_bytes,
++			       const char *name)
++{
++	const u32 max_buf = 64 * 1024;
++	const u8 *src = buffer;
++	lbaint_t chunk_blks, blk, rem_blks;
++	u32 rem_bytes = download_bytes;
++	u8 *buf;
++
++	if (!download_bytes)
++		return 0;
++
++	chunk_blks = max_buf / dev_desc->blksz;
++	if (!chunk_blks)
++		chunk_blks = 1;
++
++	buf = memalign(ARCH_DMA_MINALIGN, chunk_blks * dev_desc->blksz);
++	if (!buf) {
++		pr_err("failed to allocate verify buffer for '%s'\n", name);
++		return -ENOMEM;
++	}
++
++	blk = start;
++	rem_blks = DIV_ROUND_UP(download_bytes, dev_desc->blksz);
++	while (rem_blks) {
++		lbaint_t cnt = min(rem_blks, chunk_blks);
++		lbaint_t read_blks = blk_dread(dev_desc, blk, cnt, buf);
++		u32 cmp_bytes;
++
++		if (read_blks != cnt) {
++			pr_err("readback failed on '%s' at block " LBAFU "\n",
++			       name, blk);
++			free(buf);
++			return -EIO;
++		}
++
++		cmp_bytes = min(rem_bytes, (u32)(cnt * dev_desc->blksz));
++		if (memcmp(buf, src, cmp_bytes)) {
++			pr_err("readback mismatch on '%s' at block " LBAFU "\n",
++			       name, blk);
++			free(buf);
++			return -EIO;
++		}
++
++		blk += cnt;
++		rem_blks -= cnt;
++		src += cmp_bytes;
++		rem_bytes -= cmp_bytes;
++	}
++
++	free(buf);
++	return 0;
++}
++
+ void fastboot_block_write_raw_disk(struct blk_desc *dev_desc, const char *disk_name,
+ 				   void *buffer, u32 download_bytes, char *response)
+ {
+@@ -248,6 +304,12 @@ void fastboot_block_write_raw_disk(struct blk_desc *dev_desc, const char *disk_n
+ 		return;
+ 	}
+ 
++	if (fb_block_verify_raw(dev_desc, fb_mmc_get_boot_offset(), buffer,
++				download_bytes, disk_name)) {
++		fastboot_fail("readback verification failed", response);
++		return;
++	}
++
+ 	printf("........ wrote " LBAFU " bytes to '%s'\n", blkcnt * dev_desc->blksz,
+ 	       disk_name);
+ 	fastboot_okay(NULL, response);
+@@ -280,6 +342,12 @@ void fastboot_block_write_raw_image(struct blk_desc *dev_desc,
+ 		return;
+ 	}
+ 
++	if (fb_block_verify_raw(dev_desc, info->start, buffer,
++				download_bytes, part_name)) {
++		fastboot_fail("readback verification failed", response);
++		return;
++	}
++
+ 	printf("........ wrote " LBAFU " bytes to '%s'\n", blkcnt * info->blksz,
+ 	       part_name);
+ 	fastboot_okay(NULL, response);
