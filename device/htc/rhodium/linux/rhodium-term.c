@@ -2379,7 +2379,7 @@ static void render_status_bar(void)
 	localtime_r(&now_t, &tm_now);
 	char right[96];
 	if (sw >= 700) {
-		snprintf(right, sizeof(right), "%s %dM %dHz %d%%%+dmA %02d:%02d",
+		snprintf(right, sizeof(right), "%s %dMHz %dHz %d%%%+dmA %02d:%02d",
 			 g_cached_ip, g_cached_mhz, g_drm.cur_hz,
 			 g_cached_batt, g_cached_ma, tm_now.tm_hour, tm_now.tm_min);
 	} else {
