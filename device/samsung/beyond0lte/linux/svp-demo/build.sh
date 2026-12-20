@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+CC=${CC:-aarch64-linux-gnu-gcc}
+
+"$CC" -O2 -Wall -static "$DIR/tee_wvdrm_test.c" -o "$DIR/tee_wvdrm_test"
+"$CC" -O2 -Wall -static "$DIR/svp_play_tee.c" -o "$DIR/svp_play_tee"
+ls -lh "$DIR/tee_wvdrm_test" "$DIR/svp_play_tee"
