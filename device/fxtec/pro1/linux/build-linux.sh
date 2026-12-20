@@ -91,7 +91,7 @@ mkdir -p "$R/bin" "$R/sbin" "$R/usr/bin" "$R/usr/sbin" "$R/lib" "$R/usr/lib" \
 
 "$CC" -static -O2 -s -o "$R/init" "$ROOT/global/harness/linux/init.c"
 "$CC" -static -O2 -s -o "$R/bin/gkiw-adbd" "$ROOT/global/harness/linux/adbd.c"
-"$CC" -static -O2 -s -o "$R/bin/rmtfs" "$ROOT/device/freebox/fbx7hd/linux/rmtfs.c"
+"$CC" -static -O2 -s -o "$R/bin/rmtfs" "$ROOT/soc/qcom/rmtfs.c"
 "$CC" -static -O2 -s -o "$R/bin/tqftpserv" "$ROOT/device/freebox/fbx7hd/linux/tqftpserv.c"
 "$CC" -static -O2 -s -o "$R/bin/gkiw-bt" "$ROOT/global/harness/linux/gkiw-bt.c"
 cp "$ROOT/global/harness/linux/pet-wdt.sh" "$R/bin/pet-wdt"
@@ -140,6 +140,9 @@ if [ -f "$FW_INITRAMFS" ]; then
 		'lib/firmware/qcom/msm8998/fxtec/adsp.mbn' \
 		'lib/firmware/qcom/msm8998/fxtec/adspr.jsn' \
 		'lib/firmware/qcom/msm8998/fxtec/adspua.jsn' \
+		'lib/firmware/qcom/msm8998/fxtec/slpi_v2.mbn' \
+		'lib/firmware/qcom/msm8998/fxtec/slpir.jsn' \
+		'lib/firmware/qcom/msm8998/fxtec/slpius.jsn' \
 		'lib/firmware/qcom/msm8998/fxtec/a540_zap.mbn' \
 		'lib/firmware/qcom/msm8998/fxtec/mba.mbn' \
 		'lib/firmware/qcom/msm8998/fxtec/modem.mbn' \

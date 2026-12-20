@@ -209,7 +209,8 @@ mkdir -p /tmp/modem /tmp/persist /tmp/system /lib/firmware/wlan/prima /lib/firmw
 mountpoint -q /tmp/modem 2>/dev/null || mount -t vfat -o ro /dev/mmcblk0p1 /tmp/modem
 mountpoint -q /tmp/persist 2>/dev/null || mount -t ext4 -o ro /dev/mmcblk0p26 /tmp/persist
 mountpoint -q /tmp/system 2>/dev/null || mount -t ext4 -o ro /dev/mmcblk0p24 /tmp/system
-for f in /tmp/modem/image/wcnss.* /tmp/modem/image/adsp.*; do
+for f in /tmp/modem/image/wcnss.* /tmp/modem/image/adsp.* \
+	 /tmp/modem/image/mba.mbn /tmp/modem/image/modem.*; do
 	[ -e "$f" ] && ln -sf "$f" /lib/firmware/
 done
 for f in /tmp/modem/image/venus.*; do
@@ -225,6 +226,10 @@ for fw in a530_pfp.fw a530_pm4.fw; do
 		ln -sf "/tmp/system/etc/firmware/$fw" "/lib/firmware/qcom/$fw"
 	fi
 done
+if [ -x /bin/rmtfs ] && [ -c /dev/qcom_rmtfs_mem1 ]; then
+	pidof rmtfs >/dev/null 2>&1 || (/bin/rmtfs >/tmp/rmtfs.log 2>&1 </dev/null &)
+	sleep 1
+fi
 for rp in /sys/class/remoteproc/remoteproc*; do
 	[ -d "$rp" ] || continue
 	if [ "$(cat "$rp/state" 2>/dev/null)" != "running" ]; then
@@ -241,6 +246,27 @@ if [ -x /bin/gkiw-wifi-up ] && [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]; t
 fi
 SH
 
+"$CC" -static -O2 -s -o "$TMP/root/bin/rmtfs" "$ROOT/soc/qcom/rmtfs.c"
+"$CC" -static -O2 -s -I"$ROOT/global/harness/linux" \
+	-o "$TMP/root/bin/gkiw-gnss-screen" \
+	"$ROOT/device/archos/ac55diselfie/linux/gkiw-gnss-field.c"
+
+mkdir -p "$TMP/root/etc/gkiw"
+echo 5555 > "$TMP/root/etc/gkiw/adb-tcp"
+: > "$TMP/root/etc/gkiw/field-heartbeat"
+cat > "$TMP/root/etc/gkiw/boot.sh" <<'SH'
+#!/bin/sh
+mkdir -p /tmp /run
+/bin/gkiw-wcnss-up >/tmp/wcnss-up.log 2>&1 || true
+if [ -x /bin/gkiw-adbd ] && [ -e /etc/gkiw/adb-tcp ]; then
+	/bin/gkiw-adbd --tcp >/tmp/adbd-tcp.log 2>&1 </dev/null &
+fi
+if [ -x /bin/gkiw-gnss-screen ]; then
+	/bin/gkiw-gnss-screen >/tmp/gnss-screen.log 2>&1 </dev/null &
+fi
+SH
+chmod +x "$TMP/root/etc/gkiw/boot.sh"
+
 cp "$ROOT/global/harness/linux/pet-wdt.sh" "$TMP/root/bin/pet-wdt"
 cp "$ROOT/global/harness/linux/logcat.sh" "$TMP/root/bin/logcat"
 cp "$ROOT/global/harness/linux/gkiw-wifi-up.sh" "$TMP/root/bin/gkiw-wifi-up"
@@ -249,7 +275,8 @@ chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-adbd" \
 	"$TMP/root/bin/busybox" "$TMP/root/bin/pet-wdt" \
 	"$TMP/root/bin/logcat" "$TMP/root/bin/i2cscan" \
 	"$TMP/root/bin/gkiw-bt" "$TMP/root/bin/gkiw-wcnss-up" \
-	"$TMP/root/bin/gkiw-wifi-up" "$TMP/root/bin/gkiw-wifi-dhcpc"
+	"$TMP/root/bin/gkiw-wifi-up" "$TMP/root/bin/gkiw-wifi-dhcpc" \
+	"$TMP/root/bin/rmtfs" "$TMP/root/bin/gkiw-gnss-screen"
 
 mkdir -p "$OUT"
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
