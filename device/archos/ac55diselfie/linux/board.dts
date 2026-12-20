@@ -517,11 +517,11 @@
  *
  * Panel: TXD t550qzpa-s16 (Ilitek ILI9885), 1080x1920@60 video-mode
  * burst, 4 lanes, RGB888.  The timing-only panel-simple descriptor
- * (device patch 0004, compatible "ilitek,ili9885") relies on the LK-state
- * bring-up: the stock LK leaves the panel powered and configured, so no
- * DCS init sequence is sent -- mainline only re-establishes the DSI link
- * and starts video with matching timing.  A proper ili9885 driver with
- * the decoded init sequence is the follow-up.
+ * Display panel: Ilitek ILI9885 (device patch 0004, compatible
+ * "ilitek,ili9885") owns the full panel power-on, stock reset sequence
+ * (<1 20 0 20 1 120>), and DCS/generic init table decoded from stock t401
+ * qcom,mdss_dsi_txd_t550qzpa_s16_ili9885_1080p_video, with clean
+ * unprepare/power-off on blank and full re-init on unblank.
  *
  * Backlight: PMI8950 WLED4 under the new pmic@3 SPMI node (see above);
  * the panel framework enables it automatically at modeset.
