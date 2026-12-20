@@ -13,6 +13,7 @@
 #include <dt-bindings/iio/adc/mediatek,mt6357-auxadc.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/memory/mtk-memory-port.h>
 #include <dt-bindings/pinctrl/mt65xx.h>
 #include <dt-bindings/thermal/thermal.h>
 #include "mt6765.dtsi"
@@ -452,6 +453,9 @@
 		reg-names = "seninf", "camsv", "mipi-rx", "i2c", "larb3";
 		interrupt-parent = <&sysirq>;
 		interrupts = <GIC_SPI 88 IRQ_TYPE_LEVEL_LOW>;
+		iommus = <&iommu MTK_M4U_ID(3, 12)>,
+			 <&iommu MTK_M4U_ID(3, 13)>,
+			 <&iommu MTK_M4U_ID(3, 14)>;
 		status = "okay";
 	};
 
@@ -467,6 +471,9 @@
 		mediatek,camera-hw = <&cam_front>;
 		mediatek,i2c-bus = <&i2c2>;
 		sensor-addr = <0x20>;
+		iommus = <&iommu MTK_M4U_ID(3, 12)>,
+			 <&iommu MTK_M4U_ID(3, 13)>,
+			 <&iommu MTK_M4U_ID(3, 14)>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&cam_main_pins>;
 		reset-gpios = <&pio 101 GPIO_ACTIVE_HIGH>;
@@ -1086,6 +1093,51 @@
 		emi_bwmon: emi@10219000 {
 			compatible = "mediatek,mt6765-emi";
 			reg = <0x0 0x10219000 0x0 0x1000>;
+		};
+
+		smi_common: smi@14002000 {
+			compatible = "mediatek,mt6765-smi-common";
+			reg = <0x0 0x14002000 0x0 0x1000>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			power-domains = <&spm MT6765_POWER_DOMAIN_MM>;
+			clocks = <&mmsys CLK_MM_SMI_COMMON>,
+				 <&mmsys CLK_MM_SMI_COMMON>,
+				 <&mmsys CLK_MM_SMI_COMM0>,
+				 <&mmsys CLK_MM_SMI_COMM1>;
+			clock-names = "apb", "smi", "gals0", "gals1";
+		};
+
+		larb0: larb@14003000 {
+			compatible = "mediatek,mt6765-smi-larb";
+			reg = <0x0 0x14003000 0x0 0x1000>;
+			mediatek,larb-id = <0>;
+			mediatek,smi = <&smi_common>;
+			power-domains = <&spm MT6765_POWER_DOMAIN_MM>;
+			clocks = <&mmsys CLK_MM_SMI_LARB0>,
+				 <&mmsys CLK_MM_SMI_LARB0>;
+			clock-names = "apb", "smi";
+		};
+
+		larb3: larb@1a002000 {
+			compatible = "mediatek,mt6765-smi-larb";
+			reg = <0x0 0x1a002000 0x0 0x1000>;
+			mediatek,larb-id = <3>;
+			mediatek,smi = <&smi_common>;
+			power-domains = <&spm MT6765_POWER_DOMAIN_CAM>;
+			clocks = <&camsys CLK_CAM_LARB3>,
+				 <&camsys CLK_CAM_LARB3>,
+				 <&mmsys CLK_MM_SMI_CAM>;
+			clock-names = "apb", "smi", "gals";
+		};
+
+		iommu: iommu@10205000 {
+			compatible = "mediatek,mt6765-m4u";
+			reg = <0x0 0x10205000 0x0 0x1000>;
+			interrupt-parent = <&sysirq>;
+			interrupts = <GIC_SPI 158 IRQ_TYPE_LEVEL_LOW>;
+			#iommu-cells = <1>;
+			mediatek,larbs = <&larb0 &larb3>;
 		};
 	};
 };
