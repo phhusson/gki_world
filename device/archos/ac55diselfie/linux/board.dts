@@ -718,6 +718,13 @@
 		bias-pull-up;
 	};
 
+	cam_mclk0_default: cam-mclk0-default-state {
+		pins = "gpio26";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
 	cam_mclk2_default: cam-mclk2-default-state {
 		pins = "gpio28";
 		function = "cam_mclk";
@@ -897,6 +904,28 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 
+			ov13853@10 {
+				compatible = "ovti,ov13853";
+				reg = <0x10>;
+				clocks = <&gcc GCC_CAMSS_MCLK0_CLK>;
+				clock-names = "xclk";
+				pinctrl-names = "default";
+				pinctrl-0 = <&cam_mclk0_default>;
+				avdd-supply = <&pm8937_l22>;
+				dvdd-supply = <&pm8937_l23>;
+				dovdd-supply = <&pm8937_l6>;
+				reset-gpios = <&tlmm 36 GPIO_ACTIVE_LOW>;
+				powerdown-gpios = <&tlmm 35 GPIO_ACTIVE_LOW>;
+
+				port {
+					ov13853_ep: endpoint {
+						clock-lanes = <7>;
+						data-lanes = <0 1 2 3>;
+						remote-endpoint = <&csiphy0_ep>;
+					};
+				};
+			};
+
 			gc8024@37 {
 				compatible = "galaxycore,gc8024";
 				reg = <0x37>;
@@ -1015,6 +1044,15 @@
 		ports {
 			#address-cells = <1>;
 			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				csiphy0_ep: endpoint {
+					clock-lanes = <7>;
+					data-lanes = <0 1 2 3>;
+					remote-endpoint = <&ov13853_ep>;
+				};
+			};
 
 			port@1 {
 				reg = <1>;
