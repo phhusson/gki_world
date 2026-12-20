@@ -78,17 +78,31 @@ static void mt6739_net_set_rx_mode(struct net_device *ndev)
 {
 	struct mt6739_wifi *w = *(struct mt6739_wifi **)netdev_priv(ndev);
 	u32 filter = RX_FILTER_DIRECTED | RX_FILTER_MULTICAST | RX_FILTER_BROADCAST;
+	struct netdev_hw_addr *ha;
+	unsigned long flags;
+	u32 count = 0;
 
 	if (ndev->flags & IFF_PROMISC)
 		filter |= RX_FILTER_PROMISCUOUS;
-	if (ndev->flags & IFF_ALLMULTI)
+	if ((ndev->flags & IFF_ALLMULTI) ||
+	    netdev_mc_count(ndev) > MT6739_MAX_MCAST_ADDRS)
 		filter |= RX_FILTER_ALL_MULTICAST;
 
-	if (filter != READ_ONCE(w->rx_filter)) {
-		WRITE_ONCE(w->rx_filter, filter);
-		if (w->fw_ready)
-			schedule_work(&w->rx_mode_work);
+	spin_lock_irqsave(&w->mcast_lock, flags);
+	if (netdev_mc_count(ndev) <= MT6739_MAX_MCAST_ADDRS) {
+		netdev_for_each_mc_addr(ha, ndev) {
+			if (count >= MT6739_MAX_MCAST_ADDRS)
+				break;
+			ether_addr_copy(w->mcast_addrs[count++], ha->addr);
+		}
 	}
+	w->mcast_count = count;
+	w->mcast_dirty = true;
+	spin_unlock_irqrestore(&w->mcast_lock, flags);
+
+	WRITE_ONCE(w->rx_filter, filter);
+	if (w->fw_ready)
+		schedule_work(&w->rx_mode_work);
 }
 
 const struct net_device_ops mt6739_netdev_ops = {
@@ -178,11 +192,66 @@ static ssize_t sta_stats_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(sta_stats);
 
+static ssize_t rssi_monitor_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct mt6739_wifi *w = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "enable=%u max=%d min=%d\n",
+			  w->rssi_mon.enable, w->rssi_mon.max_rssi,
+			  w->rssi_mon.min_rssi);
+}
+
+static ssize_t rssi_monitor_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct mt6739_wifi *w = dev_get_drvdata(dev);
+	int en = 0, hi = -40, lo = -80;
+	int n, ret;
+
+	n = sscanf(buf, "%d %d %d", &en, &hi, &lo);
+	if (n < 1)
+		return -EINVAL;
+	ret = wifi_set_rssi_monitor(w, en != 0, hi, lo);
+	return ret < 0 ? ret : count;
+}
+static DEVICE_ATTR_RW(rssi_monitor);
+
+static ssize_t bt_coex_store(struct device *dev,
+			     struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct mt6739_wifi *w = dev_get_drvdata(dev);
+	u8 ipc[24] = { 0 };
+	size_t n = 0;
+	int ret;
+
+	while (n < sizeof(ipc) && *buf) {
+		unsigned int byte;
+
+		while (*buf == ' ' || *buf == '\t' || *buf == '\n')
+			buf++;
+		if (!*buf)
+			break;
+		if (sscanf(buf, "%2x", &byte) != 1)
+			return -EINVAL;
+		ipc[n++] = byte;
+		while (*buf && *buf != ' ' && *buf != '\t' && *buf != '\n')
+			buf++;
+	}
+	ret = wifi_set_bt_coex(w, ipc, n);
+	return ret < 0 ? ret : count;
+}
+static DEVICE_ATTR_WO(bt_coex);
+
 static struct attribute *mt6739_wifi_attrs[] = {
 	&dev_attr_boot.attr,
 	&dev_attr_dma_stats.attr,
 	&dev_attr_link_quality.attr,
 	&dev_attr_sta_stats.attr,
+	&dev_attr_rssi_monitor.attr,
+	&dev_attr_bt_coex.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(mt6739_wifi);
@@ -203,6 +272,7 @@ static int mt6739_wifi_probe(struct platform_device *pdev)
 	mutex_init(&w->hif_lock);
 	mutex_init(&w->cmd_lock);
 	spin_lock_init(&w->credit_lock);
+	spin_lock_init(&w->mcast_lock);
 	init_waitqueue_head(&w->tx_credit_wq);
 	init_completion(&w->cmd_done);
 	init_completion(&w->auth_done);

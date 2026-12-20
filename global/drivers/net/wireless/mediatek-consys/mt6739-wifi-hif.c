@@ -416,6 +416,9 @@ void wifi_rx_mode_work_fn(struct work_struct *work)
 {
 	struct mt6739_wifi *w = container_of(work, struct mt6739_wifi,
 					     rx_mode_work);
+	struct cmd_set_mcast_list mc;
+	unsigned long flags;
+	bool send_mc;
 	__le32 filter;
 
 	if (!w->fw_ready)
@@ -424,6 +427,24 @@ void wifi_rx_mode_work_fn(struct work_struct *work)
 	filter = cpu_to_le32(READ_ONCE(w->rx_filter));
 	wifi_send_cmd(w, CMD_ID_SET_RX_FILTER, 1, &filter, sizeof(filter),
 		      NULL, 0, 0);
+
+	memset(&mc, 0, sizeof(mc));
+	spin_lock_irqsave(&w->mcast_lock, flags);
+	send_mc = w->mcast_dirty;
+	if (send_mc) {
+		u32 n = min_t(u32, w->mcast_count, MT6739_MAX_MCAST_ADDRS);
+
+		mc.num_addr = cpu_to_le32(n);
+		mc.net_type_idx = 0;
+		if (n)
+			memcpy(mc.addrs, w->mcast_addrs, n * ETH_ALEN);
+		w->mcast_dirty = false;
+	}
+	spin_unlock_irqrestore(&w->mcast_lock, flags);
+
+	if (send_mc)
+		wifi_send_cmd(w, CMD_ID_SET_MCAST_LIST, 1, &mc, sizeof(mc),
+			      NULL, 0, 0);
 }
 
 static void wifi_handle_mgmt(struct mt6739_wifi *w, const u8 *pkt, int len)
@@ -949,6 +970,37 @@ void wifi_set_ampdu_ba(struct mt6739_wifi *w, bool tx_ampdu, u16 rx_ba_size)
 		      NULL, 0, 0);
 	dev_info(w->dev, "HT AMPDU/BA configured (tx_ampdu=%d rx_ba=%u)\n",
 		 tx_ampdu, rx_ba_size);
+}
+
+int wifi_set_rssi_monitor(struct mt6739_wifi *w, bool enable,
+			  s8 max_rssi, s8 min_rssi)
+{
+	struct cmd_rssi_monitor cmd = { 0 };
+
+	if (!w->fw_ready)
+		return -ENETDOWN;
+
+	cmd.enable = enable ? 1 : 0;
+	if (enable) {
+		cmd.max_rssi = clamp_t(int, max_rssi, -120, -10);
+		cmd.min_rssi = clamp_t(int, min_rssi, -120, -10);
+	}
+	w->rssi_mon = cmd;
+	return wifi_send_cmd(w, CMD_ID_RSSI_MONITOR, 1, &cmd, sizeof(cmd),
+			     NULL, 0, 0);
+}
+
+int wifi_set_bt_coex(struct mt6739_wifi *w, const u8 *ipc, size_t len)
+{
+	u8 buf[24] = { 0 };
+
+	if (!w->fw_ready)
+		return -ENETDOWN;
+	if (!ipc || len > sizeof(buf))
+		return -EINVAL;
+	memcpy(buf, ipc, len);
+	return wifi_send_cmd(w, CMD_ID_SET_BT_COEX, 1, buf, sizeof(buf),
+			     NULL, 0, 0);
 }
 
 

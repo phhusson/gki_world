@@ -126,8 +126,11 @@ extern int mt6739_consys_wifi_power(bool on);
 #define CMD_ID_GET_LINK_QUALITY	0x81
 #define CMD_ID_QUERY_STATISTICS	0x82
 #define CMD_ID_QUERY_STA_STATS	0x85
+#define CMD_ID_RSSI_MONITOR	0xa1
 #define CMD_ID_BASIC_CONFIG	0xc1
+#define CMD_ID_SET_MCAST_LIST	0xc3
 #define CMD_ID_ACCESS_NVRAM	0xef
+#define CMD_ID_SET_BT_COEX	0xf1
 
 /* Runtime Wi-Fi event IDs */
 #define EVENT_ID_CMD_RESULT	0x01
@@ -325,6 +328,22 @@ struct cmd_query_sta_stats {
 	u8 pad[18];
 } __packed;
 
+#define MT6739_MAX_MCAST_ADDRS	32
+
+struct cmd_set_mcast_list {
+	__le32 num_addr;
+	u8 net_type_idx;
+	u8 pad[3];
+	u8 addrs[MT6739_MAX_MCAST_ADDRS][ETH_ALEN];
+} __packed;
+
+struct cmd_rssi_monitor {
+	u8 enable;
+	s8 max_rssi;
+	s8 min_rssi;
+	u8 pad;
+} __packed;
+
 
 
 struct mt6739_wifi {
@@ -406,6 +425,11 @@ struct mt6739_wifi {
 	/* Power save & RX filter */
 	u8 ps_profile;
 	u32 rx_filter;
+	spinlock_t mcast_lock;
+	u8 mcast_addrs[MT6739_MAX_MCAST_ADDRS][ETH_ALEN];
+	u32 mcast_count;
+	bool mcast_dirty;
+	struct cmd_rssi_monitor rssi_mon;
 	struct work_struct rx_mode_work;
 	struct work_struct bcn_timeout_work;
 
@@ -449,6 +473,9 @@ void wifi_apply_ps_profile(struct mt6739_wifi *w, u8 profile);
 void wifi_set_rx_filter(struct mt6739_wifi *w, u32 filter);
 void wifi_update_wmm_params(struct mt6739_wifi *w, const u8 *ie, int ie_len);
 void wifi_set_ampdu_ba(struct mt6739_wifi *w, bool tx_ampdu, u16 rx_ba_size);
+int wifi_set_rssi_monitor(struct mt6739_wifi *w, bool enable,
+			  s8 max_rssi, s8 min_rssi);
+int wifi_set_bt_coex(struct mt6739_wifi *w, const u8 *ipc, size_t len);
 void wifi_tx_work_fn(struct work_struct *work);
 void wifi_rx_mode_work_fn(struct work_struct *work);
 void wifi_bcn_timeout_fn(struct work_struct *work);

@@ -660,6 +660,19 @@ static int mt6739_wifi_set_power_mgmt(struct wiphy *wiphy,
 	return 0;
 }
 
+static int mt6739_wifi_set_cqm_rssi_config(struct wiphy *wiphy,
+					   struct net_device *ndev,
+					   s32 rssi_thold, u32 rssi_hyst)
+{
+	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
+
+	if (!rssi_thold)
+		return wifi_set_rssi_monitor(w, false, 0, 0);
+	return wifi_set_rssi_monitor(w, true,
+				     rssi_thold + (s32)rssi_hyst,
+				     rssi_thold - (s32)rssi_hyst);
+}
+
 #ifdef CONFIG_PM
 struct cmd_set_ip_addr {
 	u8 net_type_idx;
@@ -782,6 +795,7 @@ const struct cfg80211_ops mt6739_cfg80211_ops = {
 	.get_station = mt6739_wifi_get_station,
 	.get_channel = mt6739_wifi_get_channel,
 	.set_power_mgmt = mt6739_wifi_set_power_mgmt,
+	.set_cqm_rssi_config = mt6739_wifi_set_cqm_rssi_config,
 #ifdef CONFIG_PM
 	.suspend = mt6739_wifi_cfg_suspend,
 	.resume = mt6739_wifi_cfg_resume,
