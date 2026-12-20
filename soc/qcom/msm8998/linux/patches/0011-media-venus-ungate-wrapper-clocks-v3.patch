@@ -1,0 +1,36 @@
+From: Antigravity <antigravity@local>
+Subject: [PATCH] media: venus: ungate WRAPPER_CLOCK_CONFIG before V3 reg_tbl writes
+
+Bootloaders that leave VIDEO_TOP_GDSC powered on can hand over Venus with
+WRAPPER_CLOCK_CONFIG (0x0cce0004) non-zero (0x007f001f on F(x)tec Pro1
+MSM8998, vs 0x00000000 on fbx7hd APQ8098). With those wrapper clock gates
+set, any direct AP read or write to the VBIF window (0x0cc80000..0x0cc80588)
+silently stalls the issuing CPU core.
+
+Clear WRAPPER_CLOCK_CONFIG to 0 before programming reg_tbl on
+HFI_VERSION_3XX.
+
+Signed-off-by: Antigravity <antigravity@local>
+---
+diff --git a/drivers/media/platform/qcom/venus/hfi_venus.c b/drivers/media/platform/qcom/venus/hfi_venus.c
+index bd82066bb..c05f29387 100644
+--- a/drivers/media/platform/qcom/venus/hfi_venus.c
++++ b/drivers/media/platform/qcom/venus/hfi_venus.c
+@@ -371,6 +371,17 @@ static void venus_set_registers(struct venus_hfi_device *hdev)
+ 	unsigned int count = res->reg_tbl_size;
+ 	unsigned int i;
+ 
++	/*
++	 * Ensure internal Venus/VBIF wrapper clocks are ungated before
++	 * programming reg_tbl: bootloaders that leave VIDEO_TOP_GDSC on
++	 * can hand over WRAPPER_CLOCK_CONFIG non-zero (e.g. 0x007f001f on
++	 * F(x)tec Pro1), which stalls VBIF MMIO accesses.
++	 */
++	if (IS_V3(hdev->core)) {
++		writel(0, hdev->core->wrapper_base + WRAPPER_CLOCK_CONFIG);
++		mb();
++	}
++
+ 	for (i = 0; i < count; i++)
+ 		writel(tbl[i].value, hdev->core->base + tbl[i].reg);
+ }

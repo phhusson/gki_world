@@ -327,29 +327,34 @@ Working:
 
 Blocked / next:
 
-- **Venus (`cc00000.video-codec`)**: `venus.mdt`/`.b00..b04` load into
-  `venus_mem` (`0x93c00000`) and `qcom_pas_auth_and_reset(9)` returns `0`;
-  `WRAP_VER` (`0x0cce0000`) reads `0x30430709`, `CPU_CS`/`WRAPPER`
-  (`0x0cce0xxx`, `0x0cce2010`) respond normally, and every `VIDEO_TOP`/
-  `MNOC`/`SMMU`/`VMEM`/`GCC_SYSNOC` clock & GDSC is confirmed running
-  (`BCR=0`, `THR_BCR=0`, `GDSC=0xa0282000`, `CORE=0x6221`, `AHB=0x20008001`,
-  `AXI=0x6221`, `MAXI=0x6221`, `MNOC_MAXI=0x1`, `GCC_SYSNOC=0x20008001`,
-  `SMMU_AHB=0x20008001`, `SMMU_AXI=0x2000e221`, `VMEM_BCR=0`,
-  `VMEM_MAXI=0x2000c221`, `VMEM_AHB=0x20008001`).  However, **any read or
-  write to the VBIF window (`0x0cc80000..0x0cc80588`) hangs the CPU**, even
-  **before** `qcom_pas_auth_and_reset(9)`, with `VIDEO_CORE_CLK_SRC=200MHz`,
-  after toggling `VIDEO_TOP_BCR` (`0x1020`), and with `S0_GDSC`/`S1_GDSC`
-  (`0x1040`/`0x1044`) uncollapsed.  Skipping VBIF writes boots cleanly, with
-  `venus_boot_core()` timing out (`ctrl_status=0x0`, `-110`).  Likely
-  difference in `fbx7hd` vs retail Pro1 TZ/XPU or an undocumented clock/rail
-  gating `0x0cc80000` (needs comparison with stock Android `msm_vidc` or
-  `fbx7hd`).
 - **Firmware extraction**: [device/fxtec/pro1/firmware.yaml](../firmware.yaml)
   documents every verified blob (`modem_a`, `bluetooth_a`, `vendor_a`) with
   SHA256 checksums for `gkiw-install firmware --board fxtec-pro1`.
 - **Sensors (userspace)**: SLPI and its QMI sensor services (`263`/`264`/
   `280`/`288`/`306`) are live on QRTR node `9`; no userspace sensor daemon
   (`libssc` / `iio-sensor-proxy`) is bundled in the minimal initramfs yet.
+
+## Verified Venus video codec result
+
+Pro1's bootloader hands over `VIDEO_TOP_GDSC` powered on with
+`WRAPPER_CLOCK_CONFIG` (`0x0cce0004`) set to `0x007f001f` (vs `0x00000000`
+on `fbx7hd`), stalling any AP read/write to VBIF (`0x0cc80000..0x0cc80588`).
+Patch `soc/qcom/msm8998/linux/patches/0011-media-venus-ungate-wrapper-clocks-v3.patch`
+clears `WRAPPER_CLOCK_CONFIG` before programming `reg_tbl` on
+`HFI_VERSION_3XX`, after which all 8 preset registers read back cleanly,
+`venus_boot_core()` returns `0`, and `/dev/video6` (`qcom-venus-decoder`) +
+`/dev/video7` (`qcom-venus-encoder`) pass full H.264 encode → EOS → decode →
+EOS:
+
+```text
+ENC VIDIOC_ENCODER_CMD(STOP) ret=0 errno=0
+ENC H264 total=433 bytes got_LAST=1 head=00 00 00 01 67
+DEC SOURCE_CHANGE=1 CAP=384x256 stride=384
+DEC VIDIOC_DECODER_CMD(STOP) ret=0 errno=0
+DEC dqbuf idx=0 bytes=147456 Y_avg=0xa8 (expected ~0xa8) flags=0x4009
+DEC ok_y=1 got_LAST=1
+PASS: Full Venus H.264 hardware encode -> EOS -> decode -> EOS round-trip!
+```
 
 ## Verified cpufreq result
 
