@@ -118,10 +118,10 @@ index f3c0d1006..ad1e2623a 100644
  obj-$(CONFIG_CHARGER_BQ2415X)	+= bq2415x_charger.o
 diff --git a/drivers/power/supply/qcom-pmi8950-fg.c b/drivers/power/supply/qcom-pmi8950-fg.c
 new file mode 100644
-index 000000000..68bd54657
+index 000000000..88df32a05
 --- /dev/null
 +++ b/drivers/power/supply/qcom-pmi8950-fg.c
-@@ -0,0 +1,1483 @@
+@@ -0,0 +1,1542 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal battery gauge and charger status for the PMI8950 PMIC
@@ -276,6 +276,8 @@ index 000000000..68bd54657
 +#define PMI8950_USB_RT_STS		0x10
 +#define PMI8950_USB_USBIN_UV		BIT(0)
 +#define PMI8950_USB_USBIN_SRC_DET	BIT(2)
++#define PMI8950_USB_CMD_IL		0x40
++#define PMI8950_USB_USBIN_SUSPEND	BIT(4)
 +
 +#define FG_ADDR(pid, reg)		(((pid) << 8) | (reg))
 +
@@ -1409,10 +1411,57 @@ index 000000000..68bd54657
 +	return ret ? ret : count;
 +}
 +
++static ssize_t usbin_suspend_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct power_supply *psy = fg_psy(dev);
++	struct pmi8950_fg *fg = power_supply_get_drvdata(psy);
++	u8 cmd_il;
++	int ret;
++
++	mutex_lock(&fg->lock);
++	ret = fg_read(fg, FG_ADDR(PMI8950_USB_PID, PMI8950_USB_CMD_IL),
++		      &cmd_il);
++	mutex_unlock(&fg->lock);
++	if (ret)
++		return ret;
++	return sysfs_emit(buf, "%d\n", !!(cmd_il & PMI8950_USB_USBIN_SUSPEND));
++}
++
++static ssize_t usbin_suspend_store(struct device *dev,
++				   struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	struct power_supply *psy = fg_psy(dev);
++	struct pmi8950_fg *fg = power_supply_get_drvdata(psy);
++	bool suspend;
++	u8 cmd_il;
++	int ret;
++
++	if (kstrtobool(buf, &suspend))
++		return -EINVAL;
++
++	mutex_lock(&fg->lock);
++	ret = fg_read(fg, FG_ADDR(PMI8950_USB_PID, PMI8950_USB_CMD_IL),
++		      &cmd_il);
++	if (!ret) {
++		cmd_il = suspend ? (cmd_il | PMI8950_USB_USBIN_SUSPEND) :
++			(cmd_il & ~PMI8950_USB_USBIN_SUSPEND);
++		ret = fg_write(fg, FG_ADDR(PMI8950_USB_PID, PMI8950_USB_CMD_IL),
++			       cmd_il);
++	}
++	mutex_unlock(&fg->lock);
++
++	dev_info(fg->dev, "usbin_suspend=%d (cmd_il write ret=%d)\n",
++		 suspend, ret);
++	return ret ? ret : count;
++}
++
 +static DEVICE_ATTR_RW(charge_enabled);
 +static DEVICE_ATTR_RW(float_voltage_mv);
 +static DEVICE_ATTR_RW(fastchg_current_ma);
 +static DEVICE_ATTR_RW(term_current_ma);
++static DEVICE_ATTR_RW(usbin_suspend);
 +
 +static struct device_attribute *pmi8950_battery_attrs[] = {
 +	&dev_attr_charge_enabled,
@@ -1545,6 +1594,16 @@ index 000000000..68bd54657
 +						   pmi8950_battery_attrs[i]);
 +			return ret;
 +		}
++	}
++
++	ret = device_create_file(&fg->usb->dev, &dev_attr_usbin_suspend);
++	if (ret) {
++		dev_err(&pdev->dev, "cannot create usbin_suspend attr: %d\n",
++			ret);
++		for (i = 0; pmi8950_battery_attrs[i]; i++)
++			device_remove_file(&fg->battery->dev,
++					   pmi8950_battery_attrs[i]);
++		return ret;
 +	}
 +
 +	platform_set_drvdata(pdev, fg);
