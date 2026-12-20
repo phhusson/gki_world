@@ -13,9 +13,12 @@
  *   reset_pin = 0xffff.
  * - gid=3329 (0x0d01) triggers the same TLMM_EAST GPIO 0 read; mask to 0xff.
  * - SLPI reads gid=2690 (0x0a82) for the primary sensor table stored at
- *   offset 0x1700 (gid=2680 in sensors.qti). Default slot_mask=0x1d enables
- *   all four verified working sensors (ACCEL, MAG, HALL_EFFECT, PROX_LIGHT)
- *   and skips slot 1 (gyro, sid=10), which currently hits err_qdi.c:435.
+ *   offset 0x1700 (gid=2680 in sensors.qti). Default slot_mask=0x1f enables
+ *   all five verified working sensors (ACCEL, GYRO, MAG, HALL_EFFECT,
+ *   PROX_LIGHT).
+ * - Returning NOT FOUND for gid=10 (5 zero bytes in sns.reg) avoids an
+ *   err_qdi.c:435 user-PD crash in the Invensense ICM gyro driver and lets
+ *   gyro probe cleanly.
  */
 
 #include <errno.h>
@@ -127,7 +130,7 @@ static void put_u16(uint8_t *p, uint16_t v)
 int main(int argc, char **argv)
 {
 	const char *path = argc > 1 ? argv[1] : "/lib/firmware/qcom/msm8998/fxtec/sns.reg";
-	unsigned slot_mask = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 0) : 0x1d;
+	unsigned slot_mask = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 0) : 0x1f;
 	ssize_t n;
 	int rfd, fd;
 
@@ -171,7 +174,7 @@ int main(int argc, char **argv)
 
 		if (msg == 0x0004 && tlv_len >= 5 && req[7] == 0x01) {
 			uint16_t gid = req[10] | (req[11] << 8);
-			const struct sns_reg_group *g = find_group(gid);
+			const struct sns_reg_group *g = (gid == 10) ? NULL : find_group(gid);
 
 			/* TLV 0x02: sns_common_resp_s_v01 (u8 result, u8 err) */
 			resp[off++] = 0x02;

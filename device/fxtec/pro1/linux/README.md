@@ -194,15 +194,16 @@ Working:
   `qcom_pd_mapper` `slpi_root_pd`/`slpi_sensor_pd` instance `90` +
   `sns_reg2d` serving `persist:/sensors/sns.reg` on `SNS_REG2_SVC 271:0 v2`):
   `SNS_SMGR` (service `256` on QRTR node `9`) enumerates and streams live
-  data simultaneously with `slot_mask=0x1d` and zero crashes:
+  data simultaneously with `slot_mask=0x1f` (and `gid=10` returning
+  `NOT FOUND` to avoid an `err_qdi.c:435` user-PD crash) and zero SLPI
+  crashes:
   - `ACCEL` (`sid=0`): `Invensense ICM ACC` (I2C `0x68`, `gpio=118`)
+  - `GYRO` (`sid=10`): `Invensense ICM GYRO` (I2C `0x68`, `gpio=118`)
   - `MAG` (`sid=20`): `MMC3630KJ Magnetometer` (MEMSIC, I2C `0x30`)
   - `HALL_EFFECT` (`sid=80`): `BU52053NVX ROHM_Hall_Effect` (ROHM, I2C
     `0x20`, `gpio=124`)
   - `PROX_LIGHT` (`sid=40`): `PA22A Proximity` + `PA22A Light` (TXC, I2C
     `0x1e`)
-  (Gyro `sid=10` in slot `0x02` is currently excluded because `gid=10`
-  triggers `err_qdi.c:435:EF:M8998AAAAAAAAQ1:1:` inside the SLPI user PD.)
   `CM3526 UVS` (`sid=100`, Capella) also enumerates when `0x2600` is served
   at `gid=2690`.
 - Front camera (`qcom,camera@2`, `s5k4h7` at `1-0010` chip id `0x487b` +
