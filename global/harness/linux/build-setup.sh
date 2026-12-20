@@ -233,6 +233,34 @@ if command -v mkbootimg >/dev/null 2>&1; then
 		--header_version 0 \
 		--cmdline "$CMDLINE" \
 		--output "$OUT/setup-$BOARD.img"
+else
+	python3 - "$KERNEL/arch/arm64/boot/Image" "$OUT/2ndstage/initramfs" "$DTB" "$CMDLINE" "$OUT/setup-$BOARD.img" <<'PYEOF'
+import struct, sys
+kern = open(sys.argv[1], "rb").read()
+ramd = open(sys.argv[2], "rb").read()
+sec = open(sys.argv[3], "rb").read()
+cmdline = sys.argv[4].encode("ascii")[:511]
+pagesz = 2048
+base = 0x40000000
+hdr = struct.pack(
+    "<8s10I16s512s32s1024s",
+    b"ANDROID!",
+    len(kern), base + 0x08000000,
+    len(ramd), base + 0x05000000,
+    len(sec), base + 0x00f00000,
+    base + 0x0f000000, pagesz,
+    0, 0,
+    b"", cmdline, b"\x00" * 32, b"",
+)
+def pad(b):
+    r = len(b) % pagesz
+    return b + (b"\x00" * (pagesz - r) if r else b"")
+with open(sys.argv[5], "wb") as f:
+    f.write(pad(hdr))
+    f.write(pad(kern))
+    f.write(pad(ramd))
+    f.write(pad(sec))
+PYEOF
 fi
 
 echo "built setup tree: $OUT"
