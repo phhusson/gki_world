@@ -1,5 +1,24 @@
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_crtc.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_crtc.c
+index 4c4a897fc..ecb2791e4 100644
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_crtc.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_crtc.c
+@@ -543,6 +543,14 @@ static void mdp5_crtc_atomic_enable(struct drm_crtc *crtc,
+ 	if (WARN_ON(mdp5_crtc->enabled))
+ 		return;
+ 
++	if (crtc->state->adjusted_mode.clock) {
++		/* 4 B/px with 2x headroom for prefetch/compositing. */
++		u32 mode_bw = div_u64((u64)crtc->state->adjusted_mode.clock * 8, 1000);
++
++		WRITE_ONCE(mdp5_kms->peak_bw_mbps,
++			   clamp_t(u32, mode_bw, 1000, 6400));
++	}
++
+ 	pm_runtime_get_sync(dev);
+ 
+ 	if (mdp5_crtc->lm_cursor_enabled) {
 diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
-index 3934cd060..378435d9f 100644
+index 3934cd060..1a67676c4 100644
 --- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
 +++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
 @@ -777,7 +777,20 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
@@ -24,7 +43,7 @@ index 3934cd060..378435d9f 100644
  {
  	struct icc_path *path0 = msm_icc_get(&pdev->dev, "mdp0-mem");
  	struct icc_path *path1 = msm_icc_get(&pdev->dev, "mdp1-mem");
-@@ -797,12 +810,11 @@ static int mdp5_setup_interconnect(struct platform_device *pdev)
+@@ -797,12 +810,12 @@ static int mdp5_setup_interconnect(struct platform_device *pdev)
  		return 0;
  	}
  
@@ -32,16 +51,17 @@ index 3934cd060..378435d9f 100644
 +	mdp5_kms->path0 = path0;
 +	mdp5_kms->path1 = IS_ERR(path1) ? NULL : path1;
 +	mdp5_kms->path_rot = IS_ERR(path_rot) ? NULL : path_rot;
++	mdp5_kms->peak_bw_mbps = 6400;
  
 -	if (!IS_ERR_OR_NULL(path1))
 -		icc_set_bw(path1, 0, MBps_to_icc(6400));
 -	if (!IS_ERR_OR_NULL(path_rot))
 -		icc_set_bw(path_rot, 0, MBps_to_icc(6400));
-+	mdp5_set_interconnect_bw(mdp5_kms, 6400);
++	mdp5_set_interconnect_bw(mdp5_kms, mdp5_kms->peak_bw_mbps);
  
  	return 0;
  }
-@@ -821,7 +833,7 @@ static int mdp5_dev_probe(struct platform_device *pdev)
+@@ -821,7 +834,7 @@ static int mdp5_dev_probe(struct platform_device *pdev)
  	if (!mdp5_kms)
  		return -ENOMEM;
  
@@ -50,7 +70,7 @@ index 3934cd060..378435d9f 100644
  	if (ret)
  		return ret;
  
-@@ -872,10 +884,15 @@ static __maybe_unused int mdp5_runtime_suspend(struct device *dev)
+@@ -872,10 +885,15 @@ static __maybe_unused int mdp5_runtime_suspend(struct device *dev)
  	struct platform_device *pdev = to_platform_device(dev);
  	struct msm_drm_private *priv = platform_get_drvdata(pdev);
  	struct mdp5_kms *mdp5_kms = to_mdp5_kms(to_mdp_kms(priv->kms));
@@ -67,7 +87,7 @@ index 3934cd060..378435d9f 100644
  }
  
  static __maybe_unused int mdp5_runtime_resume(struct device *dev)
-@@ -883,10 +900,16 @@ static __maybe_unused int mdp5_runtime_resume(struct device *dev)
+@@ -883,10 +901,16 @@ static __maybe_unused int mdp5_runtime_resume(struct device *dev)
  	struct platform_device *pdev = to_platform_device(dev);
  	struct msm_drm_private *priv = platform_get_drvdata(pdev);
  	struct mdp5_kms *mdp5_kms = to_mdp5_kms(to_mdp_kms(priv->kms));
@@ -76,7 +96,7 @@ index 3934cd060..378435d9f 100644
  	DBG("");
  
 -	return mdp5_enable(mdp5_kms);
-+	mdp5_set_interconnect_bw(mdp5_kms, 6400);
++	mdp5_set_interconnect_bw(mdp5_kms, READ_ONCE(mdp5_kms->peak_bw_mbps));
 +	ret = mdp5_enable(mdp5_kms);
 +	if (ret)
 +		mdp5_set_interconnect_bw(mdp5_kms, 0);
@@ -86,16 +106,17 @@ index 3934cd060..378435d9f 100644
  
  static const struct dev_pm_ops mdp5_pm_ops = {
 diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
-index 7bf2172fc..5835dba0b 100644
+index 7bf2172fc..3c25611b0 100644
 --- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
 +++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
-@@ -56,6 +56,10 @@ struct mdp5_kms {
+@@ -56,6 +56,11 @@ struct mdp5_kms {
  	struct clk *tbu_rt_clk;
  	struct clk *vsync_clk;
  
 +	struct icc_path *path0;
 +	struct icc_path *path1;
 +	struct icc_path *path_rot;
++	u32 peak_bw_mbps;
 +
  	/*
  	 * lock to protect access to global resources: ie., following register:
