@@ -904,6 +904,19 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 
+			dw9718s: vcm@c {
+				compatible = "dongwoon,dw9718s";
+				reg = <0x0c>;
+				vdd-supply = <&pm8937_l17>;
+			};
+
+			eeprom@50 {
+				compatible = "atmel,24c64";
+				reg = <0x50>;
+				vcc-supply = <&pm8937_l17>;
+				read-only;
+			};
+
 			ov13853@10 {
 				compatible = "ovti,ov13853";
 				reg = <0x10>;
@@ -916,6 +929,7 @@
 				dovdd-supply = <&pm8937_l6>;
 				reset-gpios = <&tlmm 36 GPIO_ACTIVE_LOW>;
 				powerdown-gpios = <&tlmm 35 GPIO_ACTIVE_LOW>;
+				lens-focus = <&dw9718s>;
 
 				port {
 					ov13853_ep: endpoint {
