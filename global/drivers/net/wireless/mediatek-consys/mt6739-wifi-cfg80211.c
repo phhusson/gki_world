@@ -694,6 +694,134 @@ static int mt6739_wifi_sched_scan_stop(struct wiphy *wiphy,
 	return wifi_pscn_action(w, false);
 }
 
+static void mt6739_wifi_update_mgmt_frame_regs(struct wiphy *wiphy,
+					       struct wireless_dev *wdev,
+					       struct mgmt_frame_regs *upd)
+{
+	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
+
+	WRITE_ONCE(w->mgmt_reg_mask, upd->interface_stypes);
+}
+
+static int mt6739_wifi_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
+			       struct cfg80211_mgmt_tx_params *params,
+			       u64 *cookie)
+{
+	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
+	u64 c;
+	int ret;
+
+	if (!w->fw_ready)
+		return -ENETDOWN;
+	if (!params->buf || params->len < 24 || params->len > 1500)
+		return -EINVAL;
+
+	c = (u64)atomic64_inc_return(&w->cookie_seq);
+	*cookie = c;
+	ret = wifi_tx_mgmt(w, params->buf, params->len);
+	cfg80211_mgmt_tx_status(wdev, c, params->buf, params->len,
+				ret == 0, GFP_KERNEL);
+	return ret;
+}
+
+static int mt6739_wifi_remain_on_channel(struct wiphy *wiphy,
+					 struct wireless_dev *wdev,
+					 struct ieee80211_channel *chan,
+					 unsigned int duration, u64 *cookie)
+{
+	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
+	u64 c;
+
+	if (!w->fw_ready)
+		return -ENETDOWN;
+	if (w->roc_active)
+		return -EBUSY;
+
+	c = (u64)atomic64_inc_return(&w->cookie_seq);
+	*cookie = c;
+	w->roc_active = true;
+	w->roc_cookie = c;
+	w->roc_chan = chan;
+
+	wifi_ch_privilege(w, true, chan->hw_value, w->mac_addr);
+	cfg80211_ready_on_channel(wdev, c, chan, duration, GFP_KERNEL);
+	schedule_delayed_work(&w->roc_work, msecs_to_jiffies(duration));
+	return 0;
+}
+
+static int mt6739_wifi_cancel_remain_on_channel(struct wiphy *wiphy,
+						struct wireless_dev *wdev,
+						u64 cookie)
+{
+	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
+	struct ieee80211_channel *chan;
+
+	if (!w->roc_active || w->roc_cookie != cookie)
+		return -ENOENT;
+
+	cancel_delayed_work_sync(&w->roc_work);
+	chan = w->roc_chan;
+	w->roc_active = false;
+	w->roc_chan = NULL;
+	if (chan && w->fw_ready)
+		wifi_ch_privilege(w, false, chan->hw_value, w->mac_addr);
+	if (chan)
+		cfg80211_remain_on_channel_expired(wdev, cookie, chan,
+						   GFP_KERNEL);
+	return 0;
+}
+
+static int mt6739_wifi_set_pmksa(struct wiphy *wiphy, struct net_device *ndev,
+				 struct cfg80211_pmksa *pmksa)
+{
+	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
+	int i, free_idx = -1;
+
+	if (!pmksa->bssid || !pmksa->pmkid)
+		return -EINVAL;
+	for (i = 0; i < MT6739_MAX_PMKSA; i++) {
+		if (w->pmksa[i].valid &&
+		    ether_addr_equal(w->pmksa[i].bssid, pmksa->bssid)) {
+			memcpy(w->pmksa[i].pmkid, pmksa->pmkid, WLAN_PMKID_LEN);
+			return 0;
+		}
+		if (!w->pmksa[i].valid && free_idx < 0)
+			free_idx = i;
+	}
+	if (free_idx < 0)
+		free_idx = 0;
+	w->pmksa[free_idx].valid = true;
+	ether_addr_copy(w->pmksa[free_idx].bssid, pmksa->bssid);
+	memcpy(w->pmksa[free_idx].pmkid, pmksa->pmkid, WLAN_PMKID_LEN);
+	return 0;
+}
+
+static int mt6739_wifi_del_pmksa(struct wiphy *wiphy, struct net_device *ndev,
+				 struct cfg80211_pmksa *pmksa)
+{
+	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
+	int i;
+
+	if (!pmksa->bssid)
+		return -EINVAL;
+	for (i = 0; i < MT6739_MAX_PMKSA; i++) {
+		if (w->pmksa[i].valid &&
+		    ether_addr_equal(w->pmksa[i].bssid, pmksa->bssid)) {
+			memset(&w->pmksa[i], 0, sizeof(w->pmksa[i]));
+			return 0;
+		}
+	}
+	return -ENOENT;
+}
+
+static int mt6739_wifi_flush_pmksa(struct wiphy *wiphy, struct net_device *ndev)
+{
+	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
+
+	memset(w->pmksa, 0, sizeof(w->pmksa));
+	return 0;
+}
+
 #ifdef CONFIG_PM
 struct cmd_set_ip_addr {
 	u8 net_type_idx;
@@ -819,12 +947,31 @@ const struct cfg80211_ops mt6739_cfg80211_ops = {
 	.set_cqm_rssi_config = mt6739_wifi_set_cqm_rssi_config,
 	.sched_scan_start = mt6739_wifi_sched_scan_start,
 	.sched_scan_stop = mt6739_wifi_sched_scan_stop,
+	.update_mgmt_frame_registrations = mt6739_wifi_update_mgmt_frame_regs,
+	.mgmt_tx = mt6739_wifi_mgmt_tx,
+	.remain_on_channel = mt6739_wifi_remain_on_channel,
+	.cancel_remain_on_channel = mt6739_wifi_cancel_remain_on_channel,
+	.set_pmksa = mt6739_wifi_set_pmksa,
+	.del_pmksa = mt6739_wifi_del_pmksa,
+	.flush_pmksa = mt6739_wifi_flush_pmksa,
 #ifdef CONFIG_PM
 	.suspend = mt6739_wifi_cfg_suspend,
 	.resume = mt6739_wifi_cfg_resume,
 #endif
 };
 
+
+static const struct ieee80211_txrx_stypes
+mt6739_mgmt_stypes[NUM_NL80211_IFTYPES] = {
+	[NL80211_IFTYPE_STATION] = {
+		.tx = BIT(IEEE80211_STYPE_ACTION >> 4) |
+		      BIT(IEEE80211_STYPE_PROBE_RESP >> 4) |
+		      BIT(IEEE80211_STYPE_AUTH >> 4),
+		.rx = BIT(IEEE80211_STYPE_ACTION >> 4) |
+		      BIT(IEEE80211_STYPE_PROBE_REQ >> 4) |
+		      BIT(IEEE80211_STYPE_AUTH >> 4),
+	},
+};
 
 int wifi_register_cfg80211(struct mt6739_wifi *w)
 {
@@ -851,6 +998,8 @@ int wifi_register_cfg80211(struct mt6739_wifi *w)
 	wiphy->max_sched_scan_reqs = 1;
 	wiphy->max_sched_scan_ssids = MT6739_MAX_SCHED_SSIDS;
 	wiphy->max_match_sets = MT6739_MAX_SCHED_SSIDS;
+	wiphy->max_remain_on_channel_duration = 5000;
+	wiphy->mgmt_stypes = mt6739_mgmt_stypes;
 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
 	wiphy->flags |= WIPHY_FLAG_PS_ON_BY_DEFAULT;
 #ifdef CONFIG_PM

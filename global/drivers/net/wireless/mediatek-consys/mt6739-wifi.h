@@ -360,6 +360,13 @@ struct cmd_packet_keep_alive {
 
 #define MT6739_PSCN_PARAM_SIZE	1376
 #define MT6739_MAX_SCHED_SSIDS	7
+#define MT6739_MAX_PMKSA	8
+
+struct mt6739_pmksa_entry {
+	bool valid;
+	u8 bssid[ETH_ALEN];
+	u8 pmkid[WLAN_PMKID_LEN];
+};
 
 
 
@@ -450,6 +457,15 @@ struct mt6739_wifi {
 	struct work_struct rx_mode_work;
 	struct work_struct bcn_timeout_work;
 
+	/* Userspace mgmt RX/TX, remain-on-channel, PMKSA cache */
+	u32 mgmt_reg_mask;
+	atomic64_t cookie_seq;
+	bool roc_active;
+	u64 roc_cookie;
+	struct ieee80211_channel *roc_chan;
+	struct delayed_work roc_work;
+	struct mt6739_pmksa_entry pmksa[MT6739_MAX_PMKSA];
+
 	/* TX workqueue (ndo_start_xmit runs in atomic context; HIF uses mutex) */
 	struct sk_buff_head tx_q;
 	struct work_struct tx_work;
@@ -502,6 +518,7 @@ void wifi_tx_work_fn(struct work_struct *work);
 void wifi_rx_mode_work_fn(struct work_struct *work);
 void wifi_bcn_timeout_fn(struct work_struct *work);
 void wifi_scan_timeout_fn(struct work_struct *work);
+void wifi_roc_timeout_fn(struct work_struct *work);
 int wifi_boot(struct mt6739_wifi *w);
 
 /* cfg80211 / bands / WoWLAN (mt6739-wifi-cfg80211.c) */

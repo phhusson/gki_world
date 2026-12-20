@@ -392,6 +392,24 @@ void wifi_scan_timeout_fn(struct work_struct *work)
 	wifi_finish_scan(w, false);
 }
 
+void wifi_roc_timeout_fn(struct work_struct *work)
+{
+	struct mt6739_wifi *w = container_of(work, struct mt6739_wifi,
+					     roc_work.work);
+	struct ieee80211_channel *chan = w->roc_chan;
+	u64 cookie = w->roc_cookie;
+
+	if (!w->roc_active)
+		return;
+	w->roc_active = false;
+	w->roc_chan = NULL;
+	if (chan && w->fw_ready)
+		wifi_ch_privilege(w, false, chan->hw_value, w->mac_addr);
+	if (chan && w->wiphy)
+		cfg80211_remain_on_channel_expired(&w->wdev, cookie, chan,
+						   GFP_KERNEL);
+}
+
 void wifi_update_bss_info(struct mt6739_wifi *w, bool active,
 				 bool connected, bool encrypted);
 
@@ -516,6 +534,26 @@ static void wifi_handle_mgmt(struct mt6739_wifi *w, const u8 *pkt, int len)
 		netif_carrier_off(w->ndev);
 		cfg80211_disconnected(w->ndev, reason, NULL, 0, false, GFP_KERNEL);
 		return;
+	}
+
+	/* Forward registered mgmt frames (e.g. Action / Probe Req / Auth) to userspace */
+	if (w->ndev && (w->mgmt_reg_mask & BIT(stype >> 4))) {
+		int freq = pkt[10] ?
+			ieee80211_channel_to_frequency(pkt[10],
+				pkt[10] > 14 ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ) :
+			(w->channel ?
+				ieee80211_channel_to_frequency(w->channel,
+					w->channel > 14 ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ) :
+				2412);
+		struct cfg80211_rx_info info = {
+			.freq = freq,
+			.sig_dbm = (pkt[9] >= 20 && pkt[9] <= 220) ?
+				   (pkt[9] / 2 - 110) : -60,
+			.buf = (const u8 *)mgmt,
+			.len = mgmt_len,
+		};
+
+		cfg80211_rx_mgmt_ext(&w->wdev, &info);
 	}
 
 	/* Handle Beacon / Probe Response for cfg80211 scan */
