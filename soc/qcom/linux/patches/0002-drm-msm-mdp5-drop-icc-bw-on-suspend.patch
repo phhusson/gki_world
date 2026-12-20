@@ -18,10 +18,76 @@ index 4c4a897fc..ecb2791e4 100644
  
  	if (mdp5_crtc->lm_cursor_enabled) {
 diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
-index 3934cd060..1a67676c4 100644
+index 3934cd060..740830bfb 100644
 --- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
 +++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
-@@ -777,7 +777,20 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
+@@ -213,6 +213,57 @@ static void mdp5_kms_destroy(struct msm_kms *kms)
+ 	mdp5_destroy(mdp5_kms);
+ }
+ 
++static bool mdp5_is_vfp_only_mode_change(const struct drm_display_mode *old,
++					 const struct drm_display_mode *new)
++{
++	return old->clock == new->clock &&
++	       old->hdisplay == new->hdisplay &&
++	       old->hsync_start == new->hsync_start &&
++	       old->hsync_end == new->hsync_end &&
++	       old->htotal == new->htotal &&
++	       old->vdisplay == new->vdisplay &&
++	       (old->vsync_end - old->vsync_start) == (new->vsync_end - new->vsync_start) &&
++	       (old->vtotal - old->vsync_start) == (new->vtotal - new->vsync_start) &&
++	       old->vtotal != new->vtotal;
++}
++
++static bool mdp5_try_seamless_vfp(struct msm_kms *kms,
++				  struct drm_atomic_commit *state)
++{
++	struct drm_crtc *crtc;
++	struct drm_crtc_state *old_cstate, *new_cstate;
++	int i, seamless_cnt = 0;
++
++	for_each_oldnew_crtc_in_state(state, crtc, old_cstate, new_cstate, i) {
++		if (!old_cstate->active || !new_cstate->active ||
++		    new_cstate->active_changed || new_cstate->connectors_changed)
++			return false;
++		if (!new_cstate->mode_changed)
++			continue;
++		if (!mdp5_is_vfp_only_mode_change(&old_cstate->adjusted_mode,
++						  &new_cstate->adjusted_mode))
++			return false;
++		seamless_cnt++;
++	}
++	if (!seamless_cnt)
++		return false;
++
++	for_each_oldnew_crtc_in_state(state, crtc, old_cstate, new_cstate, i) {
++		struct drm_encoder *encoder;
++
++		if (!new_cstate->mode_changed)
++			continue;
++		drm_for_each_encoder_mask(encoder, crtc->dev,
++					  new_cstate->encoder_mask) {
++			if (mdp5_vid_encoder_update_vtotal(encoder,
++						&new_cstate->adjusted_mode))
++				return false;
++		}
++	}
++
++	return true;
++}
++
+ static const struct mdp_kms_funcs kms_funcs = {
+ 	.base = {
+ 		.hw_init         = mdp5_hw_init,
+@@ -228,6 +279,7 @@ static const struct mdp_kms_funcs kms_funcs = {
+ 		.prepare_commit  = mdp5_prepare_commit,
+ 		.wait_flush      = mdp5_wait_flush,
+ 		.complete_commit = mdp5_complete_commit,
++		.try_seamless_vfp = mdp5_try_seamless_vfp,
+ 		.destroy         = mdp5_kms_destroy,
+ 	},
+ 	.set_irqmask         = mdp5_set_irqmask,
+@@ -777,7 +829,20 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
  	return ret;
  }
  
@@ -43,7 +109,7 @@ index 3934cd060..1a67676c4 100644
  {
  	struct icc_path *path0 = msm_icc_get(&pdev->dev, "mdp0-mem");
  	struct icc_path *path1 = msm_icc_get(&pdev->dev, "mdp1-mem");
-@@ -797,12 +810,12 @@ static int mdp5_setup_interconnect(struct platform_device *pdev)
+@@ -797,12 +862,12 @@ static int mdp5_setup_interconnect(struct platform_device *pdev)
  		return 0;
  	}
  
@@ -61,7 +127,7 @@ index 3934cd060..1a67676c4 100644
  
  	return 0;
  }
-@@ -821,7 +834,7 @@ static int mdp5_dev_probe(struct platform_device *pdev)
+@@ -821,7 +886,7 @@ static int mdp5_dev_probe(struct platform_device *pdev)
  	if (!mdp5_kms)
  		return -ENOMEM;
  
@@ -70,7 +136,7 @@ index 3934cd060..1a67676c4 100644
  	if (ret)
  		return ret;
  
-@@ -872,10 +885,15 @@ static __maybe_unused int mdp5_runtime_suspend(struct device *dev)
+@@ -872,10 +937,15 @@ static __maybe_unused int mdp5_runtime_suspend(struct device *dev)
  	struct platform_device *pdev = to_platform_device(dev);
  	struct msm_drm_private *priv = platform_get_drvdata(pdev);
  	struct mdp5_kms *mdp5_kms = to_mdp5_kms(to_mdp_kms(priv->kms));
@@ -87,7 +153,7 @@ index 3934cd060..1a67676c4 100644
  }
  
  static __maybe_unused int mdp5_runtime_resume(struct device *dev)
-@@ -883,10 +901,16 @@ static __maybe_unused int mdp5_runtime_resume(struct device *dev)
+@@ -883,10 +953,16 @@ static __maybe_unused int mdp5_runtime_resume(struct device *dev)
  	struct platform_device *pdev = to_platform_device(dev);
  	struct msm_drm_private *priv = platform_get_drvdata(pdev);
  	struct mdp5_kms *mdp5_kms = to_mdp5_kms(to_mdp_kms(priv->kms));
@@ -106,7 +172,7 @@ index 3934cd060..1a67676c4 100644
  
  static const struct dev_pm_ops mdp5_pm_ops = {
 diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
-index 7bf2172fc..3c25611b0 100644
+index 7bf2172fc..732b93d13 100644
 --- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
 +++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
 @@ -56,6 +56,11 @@ struct mdp5_kms {
@@ -121,3 +187,12 @@ index 7bf2172fc..3c25611b0 100644
  	/*
  	 * lock to protect access to global resources: ie., following register:
  	 *	- REG_MDP5_DISP_INTF_SEL
+@@ -290,6 +295,8 @@ struct drm_crtc *mdp5_crtc_init(struct drm_device *dev,
+ 
+ struct drm_encoder *mdp5_encoder_init(struct drm_device *dev,
+ 		struct mdp5_interface *intf, struct mdp5_ctl *ctl);
++int mdp5_vid_encoder_update_vtotal(struct drm_encoder *encoder,
++				   const struct drm_display_mode *mode);
+ void mdp5_encoder_set_intf_mode(struct drm_encoder *encoder, bool cmd_mode);
+ int mdp5_encoder_get_linecount(struct drm_encoder *encoder);
+ u32 mdp5_encoder_get_framecount(struct drm_encoder *encoder);
