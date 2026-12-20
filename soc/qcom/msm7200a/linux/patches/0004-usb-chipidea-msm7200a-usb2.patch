@@ -1,8 +1,41 @@
 diff --git a/drivers/usb/chipidea/ci_hdrc_usb2.c b/drivers/usb/chipidea/ci_hdrc_usb2.c
-index 8ffa1e95d..34ae7c719 100644
+index 8ffa1e95d..5a070f3ca 100644
 --- a/drivers/usb/chipidea/ci_hdrc_usb2.c
 +++ b/drivers/usb/chipidea/ci_hdrc_usb2.c
-@@ -38,10 +38,39 @@ static const struct ci_hdrc_platform_data ci_zevio_pdata = {
+@@ -6,21 +6,32 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/delay.h>
+ #include <linux/dma-mapping.h>
++#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/phy/phy.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/property.h>
+ #include <linux/usb/chipidea.h>
++#include <linux/usb/gadget.h>
+ #include <linux/usb/hcd.h>
+ #include <linux/usb/ulpi.h>
+ 
+ #include "ci.h"
+ 
+ struct ci_hdrc_usb2_priv {
++	struct device		*dev;
+ 	struct platform_device	*ci_pdev;
+ 	struct clk		*clk;
++	struct gpio_desc	*vbus_gpio;
++	struct mutex		vbus_lock;
++	bool			vbus_online;
++	bool			clk_on;
+ };
+ 
+ static const struct ci_hdrc_platform_data ci_default_pdata = {
+@@ -38,14 +49,78 @@ static const struct ci_hdrc_platform_data ci_zevio_pdata = {
  	.flags		= CI_HDRC_REGS_SHARED | CI_HDRC_FORCE_FULLSPEED,
  };
  
@@ -42,24 +75,218 @@ index 8ffa1e95d..34ae7c719 100644
  	{ }
  };
  MODULE_DEVICE_TABLE(of, ci_hdrc_usb2_of_match);
-@@ -94,6 +123,8 @@ static int ci_hdrc_usb2_probe(struct platform_device *pdev)
+ 
++static void ci_hdrc_usb2_sync_vbus(struct ci_hdrc_usb2_priv *priv)
++{
++	struct ci_hdrc *ci;
++	bool online;
++
++	if (!priv->vbus_gpio || !priv->ci_pdev)
++		return;
++	ci = platform_get_drvdata(priv->ci_pdev);
++	if (!ci)
++		return;
++
++	mutex_lock(&priv->vbus_lock);
++	online = gpiod_get_value_cansleep(priv->vbus_gpio) > 0;
++	if (online != priv->vbus_online) {
++		priv->vbus_online = online;
++		dev_info(priv->dev, "VBUS %s -> %s USB controller\n",
++			 online ? "present" : "absent",
++			 online ? "enabling" : "power-gating");
++		if (online)
++			usb_gadget_vbus_connect(&ci->gadget);
++		else
++			usb_gadget_vbus_disconnect(&ci->gadget);
++	}
++	mutex_unlock(&priv->vbus_lock);
++}
++
++static irqreturn_t ci_hdrc_usb2_vbus_irq(int irq, void *data)
++{
++	struct ci_hdrc_usb2_priv *priv = data;
++
++	msleep(50);
++	ci_hdrc_usb2_sync_vbus(priv);
++	return IRQ_HANDLED;
++}
++
+ static int ci_hdrc_usb2_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -70,15 +145,37 @@ static int ci_hdrc_usb2_probe(struct platform_device *pdev)
+ 	if (!priv)
+ 		return -ENOMEM;
+ 
++	priv->dev = dev;
++	mutex_init(&priv->vbus_lock);
++
+ 	priv->clk = devm_clk_get_optional(dev, NULL);
+ 	if (IS_ERR(priv->clk))
+ 		return PTR_ERR(priv->clk);
+ 
++	priv->vbus_gpio = devm_gpiod_get_optional(dev, "vbus", GPIOD_IN);
++	if (IS_ERR(priv->vbus_gpio))
++		return PTR_ERR(priv->vbus_gpio);
++
++	if (priv->vbus_gpio) {
++		ci_pdata->flags &= ~CI_HDRC_FORCE_VBUS_ACTIVE_ALWAYS;
++		ci_pdata->flags |= CI_HDRC_SUPPORTS_RUNTIME_PM;
++	}
++
+ 	ret = clk_prepare_enable(priv->clk);
+ 	if (ret) {
+ 		dev_err(dev, "failed to enable the clock: %d\n", ret);
+ 		return ret;
+ 	}
++	priv->clk_on = true;
++
++	platform_set_drvdata(pdev, priv);
++	if (priv->vbus_gpio) {
++		pm_runtime_set_active(dev);
++		pm_runtime_enable(dev);
++	} else {
++		pm_runtime_no_callbacks(dev);
++		pm_runtime_enable(dev);
++	}
+ 
+ 	ci_pdata->name = dev_name(dev);
+ 
+@@ -90,18 +187,37 @@ static int ci_hdrc_usb2_probe(struct platform_device *pdev)
+ 			dev_err(dev,
+ 				"failed to register ci_hdrc platform device: %d\n",
+ 				ret);
+-		goto clk_err;
++		goto rpm_err;
  	}
  
- 	platform_set_drvdata(pdev, priv);
+-	platform_set_drvdata(pdev, priv);
 +	if (data == &ci_msm7200a_pdata)
 +		msm7k_ci_priv = priv;
  
- 	pm_runtime_no_callbacks(dev);
- 	pm_runtime_enable(dev);
-@@ -109,6 +140,8 @@ static void ci_hdrc_usb2_remove(struct platform_device *pdev)
+-	pm_runtime_no_callbacks(dev);
+-	pm_runtime_enable(dev);
++	if (priv->vbus_gpio) {
++		int irq = gpiod_to_irq(priv->vbus_gpio);
++
++		ci_hdrc_usb2_sync_vbus(priv);
++		if (irq > 0) {
++			ret = devm_request_threaded_irq(dev, irq, NULL,
++							ci_hdrc_usb2_vbus_irq,
++							IRQF_TRIGGER_RISING |
++							IRQF_TRIGGER_FALLING |
++							IRQF_ONESHOT,
++							"usb-vbus", priv);
++			if (ret)
++				dev_warn(dev, "failed to request VBUS IRQ %d: %d\n",
++					 irq, ret);
++		}
++	}
+ 
+ 	return 0;
+ 
+-clk_err:
+-	clk_disable_unprepare(priv->clk);
++rpm_err:
++	pm_runtime_disable(dev);
++	if (priv->clk_on) {
++		clk_disable_unprepare(priv->clk);
++		priv->clk_on = false;
++	}
+ 	return ret;
+ }
+ 
+@@ -109,17 +225,88 @@ static void ci_hdrc_usb2_remove(struct platform_device *pdev)
  {
  	struct ci_hdrc_usb2_priv *priv = platform_get_drvdata(pdev);
  
+-	pm_runtime_disable(&pdev->dev);
 +	if (msm7k_ci_priv == priv)
 +		msm7k_ci_priv = NULL;
- 	pm_runtime_disable(&pdev->dev);
++	pm_runtime_get_sync(&pdev->dev);
  	ci_hdrc_remove_device(priv->ci_pdev);
- 	clk_disable_unprepare(priv->clk);
+-	clk_disable_unprepare(priv->clk);
++	pm_runtime_disable(&pdev->dev);
++	pm_runtime_put_noidle(&pdev->dev);
++	if (priv->clk_on) {
++		clk_disable_unprepare(priv->clk);
++		priv->clk_on = false;
++	}
++}
++
++static int ci_hdrc_usb2_runtime_suspend(struct device *dev)
++{
++	struct ci_hdrc_usb2_priv *priv = dev_get_drvdata(dev);
++
++	if (priv->vbus_gpio && priv->clk_on) {
++		clk_disable_unprepare(priv->clk);
++		priv->clk_on = false;
++	}
++	return 0;
++}
++
++static int ci_hdrc_usb2_runtime_resume(struct device *dev)
++{
++	struct ci_hdrc_usb2_priv *priv = dev_get_drvdata(dev);
++	int ret = 0;
++
++	if (!priv->clk_on) {
++		ret = clk_prepare_enable(priv->clk);
++		if (!ret)
++			priv->clk_on = true;
++	}
++	return ret;
+ }
+ 
++static int ci_hdrc_usb2_suspend(struct device *dev)
++{
++	struct ci_hdrc_usb2_priv *priv = dev_get_drvdata(dev);
++
++	if (priv->vbus_gpio && priv->clk_on) {
++		clk_disable_unprepare(priv->clk);
++		priv->clk_on = false;
++	}
++	return 0;
++}
++
++static int ci_hdrc_usb2_resume(struct device *dev)
++{
++	struct ci_hdrc_usb2_priv *priv = dev_get_drvdata(dev);
++	int ret = 0;
++
++	if (!priv->clk_on) {
++		ret = clk_prepare_enable(priv->clk);
++		if (!ret)
++			priv->clk_on = true;
++	}
++	return ret;
++}
++
++static void ci_hdrc_usb2_complete(struct device *dev)
++{
++	struct ci_hdrc_usb2_priv *priv = dev_get_drvdata(dev);
++
++	if (priv->vbus_gpio)
++		ci_hdrc_usb2_sync_vbus(priv);
++}
++
++static const struct dev_pm_ops ci_hdrc_usb2_pm_ops = {
++	SET_SYSTEM_SLEEP_PM_OPS(ci_hdrc_usb2_suspend, ci_hdrc_usb2_resume)
++	.complete = ci_hdrc_usb2_complete,
++	SET_RUNTIME_PM_OPS(ci_hdrc_usb2_runtime_suspend,
++			   ci_hdrc_usb2_runtime_resume, NULL)
++};
++
+ static struct platform_driver ci_hdrc_usb2_driver = {
+ 	.probe	= ci_hdrc_usb2_probe,
+ 	.remove = ci_hdrc_usb2_remove,
+ 	.driver	= {
+ 		.name		= "chipidea-usb2",
+ 		.of_match_table	= ci_hdrc_usb2_of_match,
++		.pm		= &ci_hdrc_usb2_pm_ops,
+ 	},
+ };
+ module_platform_driver(ci_hdrc_usb2_driver);
 diff --git a/drivers/usb/phy/phy-generic.c b/drivers/usb/phy/phy-generic.c
 index 8423be59e..db92dc8fd 100644
 --- a/drivers/usb/phy/phy-generic.c
