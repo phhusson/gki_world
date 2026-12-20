@@ -1,0 +1,38 @@
+# Kernel / Boot Polish & Hardware Audio Polish
+# Live verification on HTC Touch Pro2 (rhodium-4117b362), Linux 6.18.65 #131/#132 (armv6l)
+
+## 1. Kernel / Boot Polish
+- brcmfmac cfg80211.c: downgraded legacy BCM4325 country iovar -EBADE (-52) to brcmf_dbg(INFO, ...)
+- board.dts (&sdcc2): added disable-wp; (microSD has no mechanical WP switch)
+- soc/qcom/msm7200a/config.fragment: enabled CONFIG_STRICT_KERNEL_RWX=y and CONFIG_STRICT_MODULE_RWX=y
+
+$ dmesg -l err,warn (Linux 6.18.65-dirty #132)
+[    0.000575] hw-breakpoint: CPUID feature registers not supported. Assuming v6 debug is present.
+[    0.035971] hw-breakpoint: Failed to enable monitor mode on CPU 0.
+[    0.981728] mtdblock: MTD device 'nand-mpu-protected' is NAND, please consider using UBI block devices instead.
+[    1.708573] mtdblock: MTD device 'nand-apps-ro' is NAND, please consider using UBI block devices instead.
+[    1.995241] check access for rdinit=/init failed: -2, ignoring
+[   50.603158] brcmfmac mmc0:0001:1: Direct firmware load for brcm/brcmfmac4325-sdio.htc,rhodium.bin failed with error -2
+[   50.780311] brcmfmac mmc0:0001:1: Direct firmware load for brcm/brcmfmac4325-sdio.clm_blob failed with error -2
+(Zero brcmfmac -52 country errors, zero CONFIG_STRICT_KERNEL_RWX warnings, zero sdcc2 WP warnings.)
+
+## 2. ARM11 Apps Power Collapse Regression Check with CONFIG_STRICT_KERNEL_RWX=y
+$ rtcwake -m mem -s 6
+[  184.954903] PM: suspend entry (deep)
+[  185.551648] msm7200a-tlmm: sleep wakeups en=[08000000 00000000 40080000 00000000] ...
+[  185.551762] msm7200a-pm: resumed from power-collapse (modem=0x00010829 pending=0x00000000 clk_cntl=0x00640021 clk_sel=0x00000007)
+[  185.723022] PM: suspend exit
+
+## 3. Hardware Audio Polish (alsa-utils + Physical Volume Key Daemon)
+- Installed alsa-utils 1.2.14-1 (amixer/aplay/arecord) on Debian 13 armel
+- Deployed native C daemon device/htc/rhodium/linux/rhodium-volkeys.c -> /usr/local/bin/rhodium-volkeys
+  + /etc/systemd/system/rhodium-volkeys.service (~376 KiB RSS) mapping physical gpio-keys
+  KEY_VOLUMEUP (GPIO 39) / KEY_VOLUMEDOWN (GPIO 40) to ALSA "Playback Volume" (0..100, step 5).
+
+$ systemctl is-active rhodium-volkeys
+active
+$ amixer sget Playback
+Simple mixer control 'Playback',0
+  Capabilities: volume volume-joined enum
+  Items: 'Speaker' 'Earpiece'
+  Item0: 'Speaker'

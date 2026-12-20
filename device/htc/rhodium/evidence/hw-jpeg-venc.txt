@@ -1,0 +1,57 @@
+# QDSP5 Hardware JPEG Codec (/dev/msm7k-jpeg) & H.263 Video Encoder (/dev/msm7k-venc)
+# Live verification on HTC Touch Pro2 (rhodium-4117b362), Linux 6.18.65 #132 (armv6l)
+
+## Reverse-Engineered QDSP5 Protocol (from WinCE CIF.dll & adsprtossvccore.dll)
+- Queue table base (adsprtossvccore.dll image 0/1 = 0x1cd0 / 0x1c60):
+  - QDSP_Q_VIDEO_ENC_CMD  = 0x061a (q[5])
+  - QDSP_Q_JPEG_ACTION_CMD = 0x0656 (q[21])
+  - QDSP_Q_JPEG_CFG_CMD   = 0x0652 (q[22])
+- QDSP5 Modules & Tasks:
+  - QDSP_MOD_JPEGTASK (43), QDSP_TASK_JPEG (8)
+  - QDSP_MOD_VIDEOENCTASK (38), QDSP_TASK_VIDEOENC (5)
+- Shared 3 MiB contiguous DMA buffer, CLKRGM_VDC_CLK (0x58), and mutex in
+  drivers/misc/qcom-msm7k-vdec.c (zero extra RAM, mutual exclusion with /dev/msm7k-vdec).
+- JPEGTASK encode uses NV21 (Cr, Cb) input, 32-phase polyphase filter table
+  (CIF.dll 0x10143f68), and Q16 unsigned reciprocal quantization tables
+  (65535 / Q[i]) in natural 8x8 order (converted internally in kernel from
+  standard 1..255 JPEG quantization tables / auto-scaled quality).
+
+## 1. Live HW JPEG Encode & Decode (640x480 NV21, q=85)
+$ /root/jpeg_test /tmp/hw_test_k132.jpg
+JPEG DMA: total=3145728 in=0x0(1048576) out=0x100000(1572864)
+HW JPEG ENCODE 640x480 q=85: ret=0 status=0 out_len=13741 bytes in 34.76 ms (last_msg=1 arg=0x26680000)
+  scan head: f9 81 6a 45 ... tail: 0e 53 ff d9
+  wrote /tmp/hw_test_k132.jpg
+HW JPEG DECODE 640x480 1:1: ret=0 status=0 y_len=307200 c_len=153600 in 40.25 ms (last_msg=5 arg=0x266c0000)
+  Round-trip HW Enc -> HW Dec (1:1) PSNR: Y=51.21 dB, CbCr=54.63 dB
+HW JPEG DECODE 640x480 1/2->320x240: ret=0 status=0 y_len=76800 c_len=38400 in 27.52 ms
+
+Stock host ffmpeg decode of /tmp/hw_test_k132.jpg (0 warnings/errors):
+  k132 ffmpeg JPEG PSNR: Y=51.35 dB, Cb=53.79 dB, Cr=55.91 dB
+
+## 2. Live HW H.263 Video Encode (352x288 CIF NV21, 15 frames: 1 I + 14 P, QP=10)
+$ /root/venc_test /tmp/hw_test_k132.h263
+VENC DMA: total=3145728 in=0x0 recon0=0xc0000 recon1=0x140000 pkt0=0x1c0000 pkt1=0x240000
+VIDEOENCTASK started 352x288 H.263 (image_id=1)
+  frame  0 (I): hw=11.57 ms, bytes= 2630, intra=396 inter=  0 nzMV=  0 ac=   0
+  frame  1 (P): hw=30.95 ms, bytes=  836, intra=  0 inter=396 nzMV=391 ac=  31
+  frame  2 (P): hw=31.01 ms, bytes=  700, intra=  0 inter=396 nzMV=331 ac=  60
+  frame  3 (P): hw=30.96 ms, bytes=  911, intra=  1 inter=395 nzMV=327 ac= 123
+  frame  4 (P): hw=30.90 ms, bytes=  618, intra=  1 inter=395 nzMV=325 ac=  35
+  frame  5 (P): hw=30.92 ms, bytes=  612, intra=  0 inter=396 nzMV=287 ac=  60
+  frame  6 (P): hw=30.89 ms, bytes=  586, intra=  1 inter=395 nzMV=267 ac=  58
+  frame  7 (P): hw=30.90 ms, bytes=  645, intra=  1 inter=395 nzMV=259 ac=  77
+  frame  8 (P): hw=30.89 ms, bytes=  389, intra=  1 inter=395 nzMV=217 ac=  18
+  frame  9 (P): hw=30.96 ms, bytes=  517, intra=  0 inter=396 nzMV=231 ac=  51
+  frame 10 (P): hw=31.03 ms, bytes=  461, intra=  1 inter=395 nzMV=201 ac=  46
+  frame 11 (P): hw=30.97 ms, bytes=  631, intra=  1 inter=395 nzMV=179 ac= 110
+  frame 12 (P): hw=31.02 ms, bytes=  344, intra=  1 inter=395 nzMV=143 ac=  26
+  frame 13 (P): hw=30.91 ms, bytes=  367, intra=  0 inter=396 nzMV=116 ac=  49
+  frame 14 (P): hw=30.90 ms, bytes=  353, intra=  1 inter=395 nzMV=108 ac=  45
+Wrote /tmp/hw_test_k132.h263 (10600 bytes total for 15 frames, ~32.3 fps P-frame HW encode)
+
+Stock host ffmpeg -v warning -f h263 decode of all 15 frames (0 warnings/errors, 2280960 bytes):
+  frame  0: Y=48.57 dB, Cb=47.66 dB, Cr=47.45 dB
+  frame  1: Y=50.12 dB, Cb=46.72 dB, Cr=42.58 dB
+  frame  8: Y=51.98 dB, Cb=44.38 dB, Cr=42.66 dB
+  frame 14: Y=49.81 dB, Cb=42.33 dB, Cr=41.74 dB

@@ -100,7 +100,7 @@ index 20b890f7a..0a3f8d53d 100644
  	BRCMF_SDIO_DEVICE(SDIO_DEVICE_ID_BROADCOM_4330, WCC),
  	BRCMF_SDIO_DEVICE(SDIO_DEVICE_ID_BROADCOM_4334, WCC),
 diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
-index 1ca879ffb..27e1a5ec6 100644
+index 1ca879ffb..1aa814226 100644
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
 @@ -1488,6 +1488,29 @@ brcmf_run_escan(struct brcmf_cfg80211_info *cfg, struct brcmf_if *ifp,
@@ -267,6 +267,18 @@ index 1ca879ffb..27e1a5ec6 100644
  	} else {
  		brcmf_get_bwcap(ifp, bw_cap);
  	}
+@@ -8269,7 +8362,10 @@ static void brcmf_cfg80211_reg_notifier(struct wiphy *wiphy,
+ 
+ 	err = brcmf_fil_iovar_data_get(ifp, "country", &ccreq, sizeof(ccreq));
+ 	if (err) {
+-		bphy_err(drvr, "Country code iovar returned err = %d\n", err);
++		if (err == -EBADE)
++			brcmf_dbg(INFO, "Country code iovar unsupported\n");
++		else
++			bphy_err(drvr, "Country code iovar returned err = %d\n", err);
+ 		return;
+ 	}
+ 
 diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c
 index dcd8a296d..0b49073ff 100644
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c
@@ -548,27 +560,3 @@ index 5beceea8f..f3dcb7788 100644
  	if (!bus->sdio_core)
  		goto fail;
  
-diff --git a/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h b/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h
-index df3b67ba4..7de0324c4 100644
---- a/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h
-+++ b/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h
-@@ -22,6 +22,7 @@
- #define BRCM_CC_43238_CHIP_ID		43238
- #define BRCM_CC_43241_CHIP_ID		0x4324
- #define BRCM_CC_43242_CHIP_ID		43242
-+#define BRCM_CC_4325_CHIP_ID		0x4325
- #define BRCM_CC_4329_CHIP_ID		0x4329
- #define BRCM_CC_4330_CHIP_ID		0x4330
- #define BRCM_CC_4334_CHIP_ID		0x4334
-diff --git a/include/linux/mmc/sdio_ids.h b/include/linux/mmc/sdio_ids.h
-index dce89c110..810ed96f5 100644
---- a/include/linux/mmc/sdio_ids.h
-+++ b/include/linux/mmc/sdio_ids.h
-@@ -56,6 +56,7 @@
- #define SDIO_VENDOR_ID_BROADCOM			0x02d0
- #define SDIO_DEVICE_ID_BROADCOM_NINTENDO_WII	0x044b
- #define SDIO_DEVICE_ID_BROADCOM_43241		0x4324
-+#define SDIO_DEVICE_ID_BROADCOM_4325		0x4325
- #define SDIO_DEVICE_ID_BROADCOM_4329		0x4329
- #define SDIO_DEVICE_ID_BROADCOM_4330		0x4330
- #define SDIO_DEVICE_ID_BROADCOM_4334		0x4334

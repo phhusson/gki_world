@@ -673,10 +673,10 @@ index 000000000..ff450976f
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/misc/qcom-msm7k-vdec.c b/drivers/misc/qcom-msm7k-vdec.c
 new file mode 100644
-index 000000000..83509bce2
+index 000000000..d2e3064fd
 --- /dev/null
 +++ b/drivers/misc/qcom-msm7k-vdec.c
-@@ -0,0 +1,737 @@
+@@ -0,0 +1,1926 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A QDSP5 Hardware Video Decoder (VIDEOTASK) driver.
@@ -802,11 +802,167 @@ index 000000000..83509bce2
 +#define MSM7K_VDEC_IOC_START_EX		_IOWR('V', 5, struct msm7k_vdec_start_ex)
 +#define MSM7K_VDEC_IOC_DECODE_H264	_IOWR('V', 6, struct msm7k_vdec_h264)
 +
++/*
++ * QDSP5 JPEGTASK (/dev/msm7k-jpeg) and VIDEOENCTASK (/dev/msm7k-venc)
++ * shared DMA layouts (mutually exclusive with VIDEOTASK under v->lock).
++ */
++#define JPEG_IN_OFFSET			0x000000
++#define JPEG_IN_SIZE			0x100000
++#define JPEG_OUT_OFFSET			0x100000
++#define JPEG_OUT_SIZE			0x180000
++#define JPEG_PP_OFFSET			0x280000
++#define JPEG_PP_SIZE			0x080000
++#define JPEG_ENC_PP_CHUNK		0x004000 /* 16 KiB (+4B guard per buf) */
++
++#define JPEG_CMD_ENC_CFG		0
++#define JPEG_CMD_DEC_CFG		1
++
++#define JPEG_ACTION_ENC_START		1
++#define JPEG_ACTION_ENC_OUT_BUF		2
++#define JPEG_ACTION_DEC_START		3
++#define JPEG_ACTION_DEC_OUT_BUF		4
++#define JPEG_ACTION_DEC_IN_BUF		5
++#define JPEG_ACTION_IDLE		6
++
++#define JPEG_MSG_ENC_ACK		0
++#define JPEG_MSG_ENC_OUTPUT		1
++#define JPEG_MSG_ENC_IDLE		2
++#define JPEG_MSG_ENC_ERROR		3
++#define JPEG_MSG_DEC_ACK		4
++#define JPEG_MSG_DEC_OUTPUT		5
++#define JPEG_MSG_DEC_INPUT_REQ		6
++#define JPEG_MSG_DEC_IDLE		7
++#define JPEG_MSG_ILLEGAL_CMD		8
++
++#define VENC_IN_OFFSET			0x000000
++#define VENC_IN_SIZE			0x0c0000
++#define VENC_RECON0_OFFSET		0x0c0000
++#define VENC_RECON1_OFFSET		0x140000
++#define VENC_RECON_SIZE			0x080000
++#define VENC_PKT0_OFFSET		0x1c0000
++#define VENC_PKT1_OFFSET		0x240000
++#define VENC_PKT_SIZE			0x080000
++
++#define VENC_CMD_CFG			0
++#define VENC_CMD_START			1
++#define VENC_CMD_IDLE			2
++#define VENC_CMD_FRAME			3
++#define VENC_CMD_UPDATE			5
++
++#define VENC_MSG_FRAME_DONE		0
++#define VENC_MSG_STATUS			1
++#define VENC_MSG_ACK			2
++#define VENC_MSG_ERROR			3
++
++struct msm7k_jpeg_info {
++	__u32 total_size;
++	__u32 in_offset;
++	__u32 in_size;
++	__u32 out_offset;
++	__u32 out_size;
++};
++
++struct msm7k_jpeg_encode {
++	__u16 width;
++	__u16 height;
++	__u16 format;		/* 0=H2V2 (4:2:0), 1=H2V1 (4:2:2), 2=H1V2 */
++	__u16 rotation;		/* 0=0, 1=90, 2=180, 3=270 */
++	__u16 quality;		/* 1..100 (used if qtable_y[0]==0) */
++	__u16 restart_interval;
++	__u32 in_y_off;
++	__u32 in_cbcr_off;
++	__u32 out_off;
++	__u32 out_max;
++	__u16 qtable_y[64];	/* natural 8x8 order, 1..255; 0=auto from quality */
++	__u16 qtable_c[64];
++	__u32 timeout_ms;
++	__u32 out_len;		/* out: entropy scan bytes written at out_off */
++	__u32 status;		/* out: 0=ok, else error */
++	__u32 last_msg_id;
++	__u32 last_msg_arg;
++};
++
++struct msm7k_jpeg_decode {
++	__u16 width;
++	__u16 height;
++	__u16 format;		/* 0=H2V2, 1=H2V1, 2=H1V2 */
++	__u16 downscale;	/* 0=1:1, 1=1/2, 2=1/4, 3=1/8 */
++	__u16 restart_interval;
++	__u16 reserved;
++	__u32 in_off;		/* raw scan data offset (post-SOS) */
++	__u32 in_len;
++	__u32 out_y_off;
++	__u32 out_cbcr_off;
++	__u8 qtable_y[64];
++	__u8 qtable_c[64];
++	__u8 dc_y_bits[16];
++	__u8 dc_y_vals[12];
++	__u8 dc_c_bits[16];
++	__u8 dc_c_vals[12];
++	__u8 ac_y_bits[16];
++	__u8 ac_y_vals[162];
++	__u8 ac_c_bits[16];
++	__u8 ac_c_vals[162];
++	__u32 timeout_ms;
++	__u32 out_y_len;	/* out */
++	__u32 out_cbcr_len;	/* out */
++	__u32 status;		/* out: 0=ok, else error */
++	__u32 last_msg_id;
++	__u32 last_msg_arg;
++};
++
++#define MSM7K_JPEG_IOC_INFO		_IOR('J', 1, struct msm7k_jpeg_info)
++#define MSM7K_JPEG_IOC_ENCODE		_IOWR('J', 2, struct msm7k_jpeg_encode)
++#define MSM7K_JPEG_IOC_DECODE		_IOWR('J', 3, struct msm7k_jpeg_decode)
++
++struct msm7k_venc_info {
++	__u32 total_size;
++	__u32 in_offset;
++	__u32 in_size;
++	__u32 recon0_offset;
++	__u32 recon1_offset;
++	__u32 recon_size;
++	__u32 pkt0_offset;
++	__u32 pkt1_offset;
++	__u32 pkt_size;
++};
++
++struct msm7k_venc_start {
++	__u16 width;
++	__u16 height;
++	__u16 codec;		/* 0=MPEG-4, 1=H.263, 2=H.264 */
++	__u16 flags;		/* bit0=short_header/H.263, bits[2:1]=mv_mode */
++	__u16 qp_min;		/* default 2 */
++	__u16 qp_max;		/* default 31 */
++	__u16 intra_refresh;
++	__u16 search_range;	/* bits[1:0]=x_search, bits[3:2]=y_search */
++	__u32 image_id;		/* out */
++};
++
++struct msm7k_venc_encode {
++	__u16 qp;		/* 2..31 */
++	__u16 is_p_frame;	/* 0=I-frame, 1=P-frame */
++	__u32 in_y_off;
++	__u32 in_cbcr_off;
++	__u32 timeout_ms;
++	__u32 pkt_offset;	/* out: DMA offset of DSP MB packet buffer */
++	__u32 status;		/* out: 0=ok */
++	__u16 msg_words[8];	/* out: raw DSP FRAME_DONE payload words */
++	__u32 last_msg_id;
++};
++
++#define MSM7K_VENC_IOC_INFO		_IOR('E', 1, struct msm7k_venc_info)
++#define MSM7K_VENC_IOC_START		_IOWR('E', 2, struct msm7k_venc_start)
++#define MSM7K_VENC_IOC_ENCODE		_IOWR('E', 3, struct msm7k_venc_encode)
++#define MSM7K_VENC_IOC_STOP		_IO('E', 4)
++
 +struct msm7k_vdec {
 +	struct device *dev;
 +	struct msm7k_adsp *adsp;
 +	struct msm7k_rpc *rpc;
 +	struct miscdevice miscdev;
++	struct miscdevice jpeg_miscdev;
++	struct miscdevice venc_miscdev;
 +	struct mutex lock;
 +
 +	u8 *dma_cpu;
@@ -827,6 +983,48 @@ index 000000000..83509bce2
 +	u32 last_msg_arg;
 +	u32 subframes_done;
 +	bool frame_error;
++
++	/* JPEGTASK state (guarded by v->lock) */
++	bool jpeg_active;
++	bool jpeg_is_dec;
++	bool jpeg_error;
++	struct completion jpeg_comp;
++	struct completion jpeg_idle_comp;
++	u32 jpeg_last_msg_id;
++	u32 jpeg_last_msg_arg;
++	u32 jpeg_pp0_phys;
++	u32 jpeg_pp1_phys;
++	u32 jpeg_pp_c0_phys;
++	u32 jpeg_pp_c1_phys;
++	u32 jpeg_pp_chunk;
++	u32 jpeg_strip_y_sz;
++	u32 jpeg_strip_c_sz;
++	u32 jpeg_out_off;
++	u32 jpeg_out_max;
++	u32 jpeg_out_pos;
++	u32 jpeg_out_y_off;
++	u32 jpeg_out_c_off;
++	u32 jpeg_out_y_max;
++	u32 jpeg_out_c_max;
++	u32 jpeg_out_y_pos;
++	u32 jpeg_out_c_pos;
++	u32 jpeg_dec_in_phys;
++	u32 jpeg_dec_in_len;
++
++	/* VIDEOENCTASK state (guarded by v->lock) */
++	bool venc_active;
++	bool venc_clk_on;
++	bool venc_error;
++	u16 venc_width;
++	u16 venc_height;
++	u16 venc_codec;
++	u8 venc_buf_idx;
++	u32 venc_frame_num;
++	struct completion venc_start_comp;
++	struct completion venc_idle_comp;
++	struct completion venc_frame_comp;
++	u16 venc_msg_words[8];
++	u32 venc_last_msg_id;
 +};
 +
 +static int msm7k_vdec_clk_rpc(struct msm7k_vdec *v, u32 proc, u32 clk_id)
@@ -888,6 +1086,9 @@ index 000000000..83509bce2
 +{
 +	u16 cmd[2] = { VDEC_CMD_START, 0 };
 +	int ret;
++
++	if (v->jpeg_active || v->venc_active)
++		return -EBUSY;
 +
 +	if (v->active) {
 +		if (v->codec_mod == codec_mod)
@@ -1317,6 +1518,963 @@ index 000000000..83509bce2
 +	.release = msm7k_vdec_release,
 +};
 +
++/*
++ * Standard ITU-T.81 Annex K quantization tables (natural 8x8 order) and
++ * QDSP5 JPEGTASK 32-phase polyphase filter table (verified from CIF.dll
++ * 0x10143e30, 0x10143db0, and 0x10143f68).
++ */
++static const u8 jpeg_std_qtable_y[64] = {
++	16, 11, 10, 16, 24,  40,  51,  61,
++	12, 12, 14, 19, 26,  58,  60,  55,
++	14, 13, 16, 24, 40,  57,  69,  56,
++	14, 17, 22, 29, 51,  87,  80,  62,
++	18, 22, 37, 56, 68, 109, 103,  77,
++	24, 35, 55, 64, 81, 104, 113,  92,
++	49, 64, 78, 87, 103, 121, 120, 101,
++	72, 92, 95, 98, 112, 100, 103,  99,
++};
++
++static const u8 jpeg_std_qtable_c[64] = {
++	17, 18, 24, 47, 99, 99, 99, 99,
++	18, 21, 26, 66, 99, 99, 99, 99,
++	24, 26, 56, 99, 99, 99, 99, 99,
++	47, 66, 99, 99, 99, 99, 99, 99,
++	99, 99, 99, 99, 99, 99, 99, 99,
++	99, 99, 99, 99, 99, 99, 99, 99,
++	99, 99, 99, 99, 99, 99, 99, 99,
++	99, 99, 99, 99, 99, 99, 99, 99,
++};
++
++static const u8 jpeg_enc_polyphase[256] = {
++	0x00, 0x00, 0x00, 0x00, 0x00, 0xfc, 0x07, 0x00,
++	0xff, 0x00, 0x00, 0x00, 0xf9, 0xf3, 0xd7, 0x80,
++	0xfe, 0x00, 0x00, 0x00, 0xf3, 0xdb, 0xc7, 0xc1,
++	0xfe, 0x00, 0x00, 0x00, 0xed, 0xbf, 0xb7, 0x42,
++	0xfd, 0x00, 0x00, 0x00, 0xe8, 0x9b, 0xc7, 0x83,
++	0xfc, 0x00, 0x00, 0x00, 0xe4, 0x6f, 0xd7, 0xc4,
++	0xfc, 0x00, 0x00, 0x00, 0xe0, 0x43, 0xf7, 0x45,
++	0xfb, 0x00, 0x00, 0x00, 0xde, 0x0f, 0x27, 0x87,
++	0xfa, 0x00, 0x00, 0x00, 0xdb, 0xd7, 0x56, 0xc8,
++	0xfa, 0x00, 0x00, 0x00, 0xd9, 0x9b, 0x86, 0x09,
++	0xf9, 0x00, 0x00, 0x00, 0xd8, 0x5b, 0xc6, 0x8a,
++	0xf8, 0x00, 0x00, 0x00, 0xd7, 0x17, 0x16, 0xcc,
++	0xf8, 0x00, 0x00, 0x00, 0xd7, 0xcf, 0x55, 0x4d,
++	0xf7, 0x00, 0x00, 0x00, 0xd7, 0x87, 0x95, 0xce,
++	0xf7, 0x00, 0x00, 0x00, 0xd8, 0x3b, 0xe5, 0x4f,
++	0xf6, 0x00, 0x00, 0x00, 0xd8, 0xeb, 0x24, 0xd1,
++	0xf6, 0x00, 0x00, 0x00, 0xda, 0x9b, 0x64, 0x92,
++	0xf6, 0x00, 0x00, 0x00, 0xdb, 0x4b, 0xa4, 0x13,
++	0xf6, 0x00, 0x00, 0x00, 0xdd, 0xfb, 0xe3, 0x14,
++	0xf5, 0x00, 0x00, 0x00, 0xdf, 0xa7, 0x13, 0xd6,
++	0xf5, 0x00, 0x00, 0x00, 0xe1, 0x57, 0x33, 0xd7,
++	0xf5, 0x00, 0x00, 0x00, 0xe3, 0x07, 0x53, 0xd8,
++	0xf6, 0x00, 0x00, 0x00, 0xe6, 0xb3, 0x62, 0x19,
++	0xf6, 0x00, 0x00, 0x00, 0xe8, 0x63, 0x62, 0x5a,
++	0xf6, 0x00, 0x00, 0x00, 0xeb, 0x17, 0x52, 0xdb,
++	0xf7, 0x00, 0x00, 0x00, 0xee, 0xcb, 0x31, 0x9c,
++	0xf8, 0x00, 0x00, 0x00, 0xf1, 0x7f, 0x01, 0x1d,
++	0xf9, 0x00, 0x00, 0x00, 0xf3, 0x37, 0xb1, 0x1d,
++	0xfa, 0x00, 0x00, 0x00, 0xf6, 0xf3, 0x60, 0x1e,
++	0xfb, 0x00, 0x00, 0x00, 0xf9, 0xaf, 0xf0, 0x5e,
++	0xfc, 0x00, 0x00, 0x00, 0xfb, 0x73, 0x60, 0xdf,
++	0xfe, 0x00, 0x00, 0x00, 0xfe, 0x37, 0xc0, 0x5f,
++};
++
++static u16 jpeg_scale_q(u8 base, u16 quality)
++{
++	u32 scale, val;
++
++	if (quality < 1)
++		quality = 1;
++	if (quality > 100)
++		quality = 100;
++	scale = (quality < 50) ? (5000 / quality) : (200 - quality * 2);
++	val = ((u32)base * scale + 50) / 100;
++	if (val < 1)
++		val = 1;
++	if (val > 255)
++		val = 255;
++	return val;
++}
++
++static void msm7k_jpeg_msg_cb(void *priv, u8 task_id, u8 msg_id,
++			      const u16 *data, int nwords)
++{
++	struct msm7k_vdec *v = priv;
++	u32 w[4] = { 0 };
++	int i;
++
++	for (i = 0; i < 4 && (i * 2 + 1) < nwords; i++)
++		w[i] = (u32)data[i * 2] | ((u32)data[i * 2 + 1] << 16);
++
++	dev_dbg(v->dev, "JPEGTASK msg=%u nwords=%d w0=0x%08x w1=0x%08x w2=0x%08x w3=0x%08x\n",
++		msg_id, nwords, w[0], w[1], w[2], w[3]);
++
++	v->jpeg_last_msg_id = msg_id;
++	v->jpeg_last_msg_arg = w[0];
++
++	switch (msg_id) {
++	case JPEG_MSG_ENC_ACK:
++	case JPEG_MSG_DEC_ACK:
++		break;
++	case JPEG_MSG_ENC_OUTPUT: {
++		u32 phys = w[0];
++		u32 bytes = w[1];
++		u32 flags = w[2];
++		u8 *src = NULL;
++
++		if (phys == v->jpeg_pp0_phys)
++			src = v->dma_cpu + (phys - (u32)v->dma_phys);
++		else if (phys == v->jpeg_pp1_phys)
++			src = v->dma_cpu + (phys - (u32)v->dma_phys);
++
++		if (src && bytes) {
++			u32 avail = v->jpeg_out_max > v->jpeg_out_pos ?
++				    v->jpeg_out_max - v->jpeg_out_pos : 0;
++			u32 cp = min(bytes, avail);
++
++			if (cp) {
++				memcpy(v->dma_cpu + v->jpeg_out_off + v->jpeg_out_pos,
++				       src, cp);
++				v->jpeg_out_pos += cp;
++			}
++			if (cp < bytes)
++				v->jpeg_error = true;
++		}
++		if (flags & 1) {
++			complete_all(&v->jpeg_comp);
++		} else {
++			u32 act[3] = { JPEG_ACTION_ENC_OUT_BUF, phys,
++				       v->jpeg_pp_chunk };
++
++			msm7k_adsp_write_u32(v->adsp, QDSP_Q_JPEG_ACTION_CMD,
++					     act, 3);
++		}
++		break;
++	}
++	case JPEG_MSG_DEC_OUTPUT: {
++		u32 y_phys = w[0];
++		u32 c_phys = w[1];
++		u32 flags = w[3];
++		u8 *y_src = NULL;
++		u8 *c_src = NULL;
++
++		if (y_phys == v->jpeg_pp0_phys) {
++			y_src = v->dma_cpu + (y_phys - (u32)v->dma_phys);
++			c_src = v->dma_cpu + (v->jpeg_pp_c0_phys - (u32)v->dma_phys);
++		} else if (y_phys == v->jpeg_pp1_phys) {
++			y_src = v->dma_cpu + (y_phys - (u32)v->dma_phys);
++			c_src = v->dma_cpu + (v->jpeg_pp_c1_phys - (u32)v->dma_phys);
++		}
++
++		if (y_src && c_src) {
++			u32 y_rem = v->jpeg_out_y_max > v->jpeg_out_y_pos ?
++				    v->jpeg_out_y_max - v->jpeg_out_y_pos : 0;
++			u32 c_rem = v->jpeg_out_c_max > v->jpeg_out_c_pos ?
++				    v->jpeg_out_c_max - v->jpeg_out_c_pos : 0;
++			u32 y_cp = min(v->jpeg_strip_y_sz, y_rem);
++			u32 c_cp = min(v->jpeg_strip_c_sz, c_rem);
++
++			if (y_cp) {
++				memcpy(v->dma_cpu + v->jpeg_out_y_off + v->jpeg_out_y_pos,
++				       y_src, y_cp);
++				v->jpeg_out_y_pos += y_cp;
++			}
++			if (c_cp) {
++				memcpy(v->dma_cpu + v->jpeg_out_c_off + v->jpeg_out_c_pos,
++				       c_src, c_cp);
++				v->jpeg_out_c_pos += c_cp;
++			}
++		}
++
++		if ((flags & 1) || (flags >> 16)) {
++			if (flags >> 16)
++				v->jpeg_error = true;
++			complete_all(&v->jpeg_comp);
++		} else {
++			u32 act[4] = { JPEG_ACTION_DEC_OUT_BUF, y_phys,
++				       v->jpeg_strip_y_sz, c_phys };
++
++			msm7k_adsp_write_u32(v->adsp, QDSP_Q_JPEG_ACTION_CMD,
++					     act, 4);
++		}
++		break;
++	}
++	case JPEG_MSG_DEC_INPUT_REQ: {
++		u32 act[4] = { JPEG_ACTION_DEC_IN_BUF, v->jpeg_dec_in_phys,
++			       0, 1 };
++
++		msm7k_adsp_write_u32(v->adsp, QDSP_Q_JPEG_ACTION_CMD, act, 4);
++		break;
++	}
++	case JPEG_MSG_ENC_IDLE:
++	case JPEG_MSG_DEC_IDLE:
++		complete_all(&v->jpeg_idle_comp);
++		break;
++	case JPEG_MSG_ENC_ERROR:
++	case JPEG_MSG_ILLEGAL_CMD:
++		dev_err(v->dev, "JPEGTASK error msg=%u arg=0x%08x\n",
++			msg_id, w[0]);
++		v->jpeg_error = true;
++		complete_all(&v->jpeg_comp);
++		break;
++	default:
++		break;
++	}
++}
++
++static int msm7k_jpeg_power_on(struct msm7k_vdec *v)
++{
++	int ret;
++
++	if (v->active || v->venc_active || v->jpeg_active)
++		return -EBUSY;
++
++	ret = msm7k_vdec_clk_rpc(v, CLKREGIM_PROC_ENABLE, VDEC_CLK_ID);
++	if (ret)
++		dev_warn(v->dev, "JPEG CLKREGIM enable failed: %d\n", ret);
++
++	ret = msm7k_adsp_register_task(v->adsp, QDSP_TASK_JPEG,
++				       msm7k_jpeg_msg_cb, v);
++	if (ret) {
++		msm7k_vdec_clk_rpc(v, CLKREGIM_PROC_DISABLE, VDEC_CLK_ID);
++		return ret;
++	}
++
++	ret = msm7k_adsp_enable(v->adsp, QDSP_MOD_JPEGTASK);
++	if (ret) {
++		msm7k_adsp_unregister_task(v->adsp, QDSP_TASK_JPEG);
++		msm7k_vdec_clk_rpc(v, CLKREGIM_PROC_DISABLE, VDEC_CLK_ID);
++		return ret;
++	}
++
++	v->jpeg_active = true;
++	return 0;
++}
++
++static void msm7k_jpeg_power_off(struct msm7k_vdec *v)
++{
++	u32 idle_cmd = JPEG_ACTION_IDLE;
++
++	if (!v->jpeg_active)
++		return;
++
++	reinit_completion(&v->jpeg_idle_comp);
++	if (!msm7k_adsp_write_u32(v->adsp, QDSP_Q_JPEG_ACTION_CMD,
++				  &idle_cmd, 1))
++		wait_for_completion_timeout(&v->jpeg_idle_comp,
++					    msecs_to_jiffies(200));
++
++	msm7k_adsp_disable(v->adsp, QDSP_MOD_JPEGTASK);
++	msm7k_adsp_unregister_task(v->adsp, QDSP_TASK_JPEG);
++	msm7k_vdec_clk_rpc(v, CLKREGIM_PROC_DISABLE, VDEC_CLK_ID);
++	v->jpeg_active = false;
++}
++
++static int msm7k_jpeg_encode_locked(struct msm7k_vdec *v,
++				    struct msm7k_jpeg_encode *req)
++{
++	u8 cfg[624];
++	u32 act = JPEG_ACTION_ENC_START;
++	u32 timeout_ms = req->timeout_ms ? req->timeout_ms : 2000;
++	u32 y_size, c_size;
++	int i, ret;
++
++	if (!req->width || !req->height || req->format > 2 || req->rotation > 3)
++		return -EINVAL;
++
++	y_size = (u32)req->width * req->height;
++	c_size = (req->format == 0) ? (y_size / 2) : y_size;
++	if (req->in_y_off + y_size > JPEG_PP_OFFSET ||
++	    req->in_cbcr_off + c_size > JPEG_PP_OFFSET ||
++	    req->out_off + req->out_max > JPEG_PP_OFFSET ||
++	    !req->out_max)
++		return -EINVAL;
++
++	ret = msm7k_jpeg_power_on(v);
++	if (ret)
++		return ret;
++
++	memset(cfg, 0, sizeof(cfg));
++	v->jpeg_is_dec = false;
++	v->jpeg_error = false;
++	v->jpeg_last_msg_id = 0xff;
++	v->jpeg_last_msg_arg = 0;
++	v->jpeg_out_off = req->out_off;
++	v->jpeg_out_max = req->out_max;
++	v->jpeg_out_pos = 0;
++	v->jpeg_pp_chunk = JPEG_ENC_PP_CHUNK;
++	v->jpeg_pp0_phys = (u32)v->dma_phys + JPEG_PP_OFFSET;
++	v->jpeg_pp1_phys = (u32)v->dma_phys + JPEG_PP_OFFSET + 0x8000;
++
++	/*
++	 * JPEG_ENC_CFG_CMD (624 bytes = 156 u32 words, CIF.dll 0x100ccd90):
++	 *   +0:  cmd_id = 0
++	 *   +4:  u16 process_cfg = fmt[1:0] | (rot[1:0]<<8) | (num_frags<<10)
++	 *   +6:  u16 restart_interval
++	 *   +8:  u16 enc_height, +10: enc_width
++	 *   +12: u16 in_height,  +14: in_width
++	 *   +16: u16 frag_height
++	 *   +20: u32 frag0_y_phys, +24: frag0_cbcr_phys
++	 *   +88: u32 out0_phys, +92: out0_len_minus4
++	 *   +96: u32 out1_phys, +100: out1_len_minus4
++	 *   +104..+231: u16 luma_qtable[64]
++	 *   +232..+359: u16 chroma_qtable[64]
++	 *   +360: u32 scale_cfg0 = (height<<16) | width
++	 *   +364: u32 scale_cfg1 = 0
++	 *   +368..+623: polyphase filter table (256B)
++	 */
++	*(u32 *)(cfg + 0) = JPEG_CMD_ENC_CFG;
++	*(u16 *)(cfg + 4) = (req->format & 3) | ((req->rotation & 3) << 8) |
++			    (1 << 10); /* 1 fragment */
++	*(u16 *)(cfg + 6) = req->restart_interval;
++	*(u16 *)(cfg + 8) = req->height;
++	*(u16 *)(cfg + 10) = req->width;
++	*(u16 *)(cfg + 12) = req->height;
++	*(u16 *)(cfg + 14) = req->width;
++	*(u16 *)(cfg + 16) = req->height;
++	*(u32 *)(cfg + 20) = (u32)v->dma_phys + req->in_y_off;
++	*(u32 *)(cfg + 24) = (u32)v->dma_phys + req->in_cbcr_off;
++	*(u32 *)(cfg + 88) = v->jpeg_pp0_phys;
++	*(u32 *)(cfg + 92) = v->jpeg_pp_chunk;
++	*(u32 *)(cfg + 96) = v->jpeg_pp1_phys;
++	*(u32 *)(cfg + 100) = v->jpeg_pp_chunk;
++
++	{
++		bool custom_qy = req->qtable_y[0] != 0;
++		bool custom_qc = req->qtable_c[0] != 0;
++		u16 quality = req->quality ? req->quality : 85;
++
++		for (i = 0; i < 64; i++) {
++			u16 qy = custom_qy ? req->qtable_y[i] :
++				 jpeg_scale_q(jpeg_std_qtable_y[i], quality);
++			u16 qc = custom_qc ? req->qtable_c[i] :
++				 jpeg_scale_q(jpeg_std_qtable_c[i], quality);
++
++			if (qy < 1)
++				qy = 1;
++			if (qy > 255)
++				qy = 255;
++			if (qc < 1)
++				qc = 1;
++			if (qc > 255)
++				qc = 255;
++
++			/*
++			 * JPEGTASK multiplies DCT coefficients by Q16 unsigned
++			 * reciprocals (65535 / Q[i]) in natural 8x8 order
++			 * (CIF.dll 0x100cc8b0..0x100cc9d4), while the UAPI
++			 * exposes standard 1..255 JPEG quantization values for
++			 * JFIF DQT.
++			 */
++			*(u16 *)(cfg + 104 + i * 2) = (u16)(65535U / qy);
++			*(u16 *)(cfg + 232 + i * 2) = (u16)(65535U / qc);
++			req->qtable_y[i] = qy;
++			req->qtable_c[i] = qc;
++		}
++	}
++
++	*(u32 *)(cfg + 360) = ((u32)(req->height & 0xfff) << 16) |
++			      (req->width & 0xfff);
++	*(u32 *)(cfg + 364) = 0;
++	memcpy(cfg + 368, jpeg_enc_polyphase, sizeof(jpeg_enc_polyphase));
++
++	wmb();
++	reinit_completion(&v->jpeg_comp);
++
++	ret = msm7k_adsp_write_u32(v->adsp, QDSP_Q_JPEG_CFG_CMD,
++				   (const u32 *)cfg, sizeof(cfg) / 4);
++	if (ret)
++		goto out_off;
++
++	ret = msm7k_adsp_write_u32(v->adsp, QDSP_Q_JPEG_ACTION_CMD, &act, 1);
++	if (ret)
++		goto out_off;
++
++	if (!wait_for_completion_timeout(&v->jpeg_comp,
++					 msecs_to_jiffies(timeout_ms))) {
++		dev_err(v->dev, "JPEG encode timeout (last_msg=%u arg=0x%08x out=%u)\n",
++			v->jpeg_last_msg_id, v->jpeg_last_msg_arg,
++			v->jpeg_out_pos);
++		ret = -ETIMEDOUT;
++		goto out_off;
++	}
++
++	rmb();
++	req->out_len = v->jpeg_out_pos;
++	req->last_msg_id = v->jpeg_last_msg_id;
++	req->last_msg_arg = v->jpeg_last_msg_arg;
++	req->status = v->jpeg_error ? -EIO : 0;
++	ret = v->jpeg_error ? -EIO : 0;
++
++out_off:
++	msm7k_jpeg_power_off(v);
++	return ret;
++}
++
++static int msm7k_jpeg_decode_locked(struct msm7k_vdec *v,
++				    struct msm7k_jpeg_decode *req)
++{
++	u8 cfg[600];
++	u32 act = JPEG_ACTION_DEC_START;
++	u32 timeout_ms = req->timeout_ms ? req->timeout_ms : 2000;
++	u16 aligned_w, aligned_h, out_w, out_h;
++	u32 strip_y, strip_c;
++	int ret;
++
++	if (!req->width || !req->height || req->format > 2 || req->downscale > 3 ||
++	    !req->in_len || req->in_off + req->in_len > JPEG_PP_OFFSET)
++		return -EINVAL;
++
++	aligned_w = ALIGN(req->width, 16);
++	aligned_h = (req->format == 0) ? ALIGN(req->height, 16) :
++					 ALIGN(req->height, 8);
++	out_w = aligned_w >> req->downscale;
++	out_h = aligned_h >> req->downscale;
++	strip_y = (u32)out_w * 16;
++	strip_c = (req->format == 0) ? ((u32)out_w * 8) : strip_y;
++
++	if (strip_y > 0x20000 || strip_c > 0x20000)
++		return -EINVAL;
++
++	v->jpeg_out_y_max = (u32)out_w * out_h;
++	v->jpeg_out_c_max = (req->format == 0) ? (v->jpeg_out_y_max / 2) :
++						 v->jpeg_out_y_max;
++	if (req->out_y_off + v->jpeg_out_y_max > JPEG_PP_OFFSET ||
++	    req->out_cbcr_off + v->jpeg_out_c_max > JPEG_PP_OFFSET)
++		return -EINVAL;
++
++	ret = msm7k_jpeg_power_on(v);
++	if (ret)
++		return ret;
++
++	memset(cfg, 0, sizeof(cfg));
++	v->jpeg_is_dec = true;
++	v->jpeg_error = false;
++	v->jpeg_last_msg_id = 0xff;
++	v->jpeg_last_msg_arg = 0;
++	v->jpeg_strip_y_sz = strip_y;
++	v->jpeg_strip_c_sz = strip_c;
++	v->jpeg_out_y_off = req->out_y_off;
++	v->jpeg_out_c_off = req->out_cbcr_off;
++	v->jpeg_out_y_pos = 0;
++	v->jpeg_out_c_pos = 0;
++	v->jpeg_dec_in_phys = (u32)v->dma_phys + req->in_off;
++	v->jpeg_dec_in_len = req->in_len;
++
++	v->jpeg_pp0_phys = (u32)v->dma_phys + JPEG_PP_OFFSET + 0x00000;
++	v->jpeg_pp_c0_phys = (u32)v->dma_phys + JPEG_PP_OFFSET + 0x20000;
++	v->jpeg_pp1_phys = (u32)v->dma_phys + JPEG_PP_OFFSET + 0x40000;
++	v->jpeg_pp_c1_phys = (u32)v->dma_phys + JPEG_PP_OFFSET + 0x60000;
++
++	/*
++	 * JPEG_DEC_CFG_CMD (600 bytes = 150 u32 words, CIF.dll 0x100d7b70):
++	 *   +0:   cmd_id = 1
++	 *   +4:   u16 aligned_height, +6: u16 aligned_width
++	 *   +8:   u32 fmt[1:0] | (downscale[1:0] << 16)
++	 *   +12:  u16 restart_interval
++	 *   +20:  u32 in_phys, +24: in_len, +28: is_eof (1)
++	 *   +32:  { pp_y0_phys, strip_y, pp_c0_phys }
++	 *   +44:  { pp_y1_phys, strip_y, pp_c1_phys }
++	 *   +56:  u8 qtable_y[64], +120: u8 qtable_c[64]
++	 *   +184: dc_y_bits[16], +200: dc_y_vals[12]
++	 *   +212: dc_c_bits[16], +228: dc_c_vals[12]
++	 *   +240: ac_y_bits[16], +256: ac_y_vals[162] (+2 pad)
++	 *   +420: ac_c_bits[16], +436: ac_c_vals[162] (+2 pad)
++	 */
++	*(u32 *)(cfg + 0) = JPEG_CMD_DEC_CFG;
++	*(u16 *)(cfg + 4) = aligned_h;
++	*(u16 *)(cfg + 6) = aligned_w;
++	*(u32 *)(cfg + 8) = (req->format & 3) | ((u32)(req->downscale & 3) << 16);
++	*(u16 *)(cfg + 12) = req->restart_interval;
++	*(u32 *)(cfg + 20) = v->jpeg_dec_in_phys;
++	*(u32 *)(cfg + 24) = req->in_len;
++	*(u32 *)(cfg + 28) = 1;
++	*(u32 *)(cfg + 32) = v->jpeg_pp0_phys;
++	*(u32 *)(cfg + 36) = strip_y;
++	*(u32 *)(cfg + 40) = v->jpeg_pp_c0_phys;
++	*(u32 *)(cfg + 44) = v->jpeg_pp1_phys;
++	*(u32 *)(cfg + 48) = strip_y;
++	*(u32 *)(cfg + 52) = v->jpeg_pp_c1_phys;
++	memcpy(cfg + 56, req->qtable_y, 64);
++	memcpy(cfg + 120, req->qtable_c, 64);
++	memcpy(cfg + 184, req->dc_y_bits, 16);
++	memcpy(cfg + 200, req->dc_y_vals, 12);
++	memcpy(cfg + 212, req->dc_c_bits, 16);
++	memcpy(cfg + 228, req->dc_c_vals, 12);
++	memcpy(cfg + 240, req->ac_y_bits, 16);
++	memcpy(cfg + 256, req->ac_y_vals, 162);
++	memcpy(cfg + 420, req->ac_c_bits, 16);
++	memcpy(cfg + 436, req->ac_c_vals, 162);
++
++	wmb();
++	reinit_completion(&v->jpeg_comp);
++
++	ret = msm7k_adsp_write_u32(v->adsp, QDSP_Q_JPEG_CFG_CMD,
++				   (const u32 *)cfg, sizeof(cfg) / 4);
++	if (ret)
++		goto out_off;
++
++	ret = msm7k_adsp_write_u32(v->adsp, QDSP_Q_JPEG_ACTION_CMD, &act, 1);
++	if (ret)
++		goto out_off;
++
++	if (!wait_for_completion_timeout(&v->jpeg_comp,
++					 msecs_to_jiffies(timeout_ms))) {
++		dev_err(v->dev, "JPEG decode timeout (last_msg=%u arg=0x%08x y=%u)\n",
++			v->jpeg_last_msg_id, v->jpeg_last_msg_arg,
++			v->jpeg_out_y_pos);
++		ret = -ETIMEDOUT;
++		goto out_off;
++	}
++
++	rmb();
++	req->out_y_len = v->jpeg_out_y_pos;
++	req->out_cbcr_len = v->jpeg_out_c_pos;
++	req->last_msg_id = v->jpeg_last_msg_id;
++	req->last_msg_arg = v->jpeg_last_msg_arg;
++	req->status = v->jpeg_error ? -EIO : 0;
++	ret = v->jpeg_error ? -EIO : 0;
++
++out_off:
++	msm7k_jpeg_power_off(v);
++	return ret;
++}
++
++static long msm7k_jpeg_ioctl(struct file *file, unsigned int cmd,
++			     unsigned long arg)
++{
++	struct msm7k_vdec *v = container_of(file->private_data,
++					    struct msm7k_vdec, jpeg_miscdev);
++	int ret;
++
++	switch (cmd) {
++	case MSM7K_JPEG_IOC_INFO: {
++		struct msm7k_jpeg_info info = {
++			.total_size = v->dma_size,
++			.in_offset = JPEG_IN_OFFSET,
++			.in_size = JPEG_IN_SIZE,
++			.out_offset = JPEG_OUT_OFFSET,
++			.out_size = JPEG_OUT_SIZE,
++		};
++
++		if (copy_to_user((void __user *)arg, &info, sizeof(info)))
++			return -EFAULT;
++		return 0;
++	}
++	case MSM7K_JPEG_IOC_ENCODE: {
++		struct msm7k_jpeg_encode *req;
++
++		req = memdup_user((void __user *)arg, sizeof(*req));
++		if (IS_ERR(req))
++			return PTR_ERR(req);
++
++		mutex_lock(&v->lock);
++		ret = msm7k_jpeg_encode_locked(v, req);
++		mutex_unlock(&v->lock);
++
++		if (copy_to_user((void __user *)arg, req, sizeof(*req)))
++			ret = -EFAULT;
++		kfree(req);
++		return ret;
++	}
++	case MSM7K_JPEG_IOC_DECODE: {
++		struct msm7k_jpeg_decode *req;
++
++		req = memdup_user((void __user *)arg, sizeof(*req));
++		if (IS_ERR(req))
++			return PTR_ERR(req);
++
++		mutex_lock(&v->lock);
++		ret = msm7k_jpeg_decode_locked(v, req);
++		mutex_unlock(&v->lock);
++
++		if (copy_to_user((void __user *)arg, req, sizeof(*req)))
++			ret = -EFAULT;
++		kfree(req);
++		return ret;
++	}
++	default:
++		return -ENOTTY;
++	}
++}
++
++static int msm7k_jpeg_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	struct msm7k_vdec *v = container_of(file->private_data,
++					    struct msm7k_vdec, jpeg_miscdev);
++	unsigned long size = vma->vm_end - vma->vm_start;
++
++	if (vma->vm_pgoff != 0 || size > v->dma_size)
++		return -EINVAL;
++
++	return dma_mmap_coherent(v->dev, vma, v->dma_cpu, v->dma_phys, size);
++}
++
++static const struct file_operations msm7k_jpeg_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = msm7k_jpeg_ioctl,
++	.mmap = msm7k_jpeg_mmap,
++};
++
++/*
++ * QDSP5 VIDEOENCTASK (/dev/msm7k-venc) Hardware Video Encoder.
++ * Performs hardware ME/MC, 8x8 DCT, quantization, IDCT/IQ reconstruction,
++ * and Run-Level packet generation for H.263 / MPEG-4 / H.264.
++ */
++static void msm7k_venc_msg_cb(void *priv, u8 task_id, u8 msg_id,
++			      const u16 *data, int nwords)
++{
++	struct msm7k_vdec *v = priv;
++	u16 arg0 = nwords > 0 ? data[0] : 0;
++
++	dev_dbg(v->dev, "VIDEOENCTASK msg=%u nwords=%d data0=0x%04x data1=0x%04x\n",
++		msg_id, nwords, arg0, nwords > 1 ? data[1] : 0);
++
++	v->venc_last_msg_id = msg_id;
++
++	switch (msg_id) {
++	case VENC_MSG_FRAME_DONE:
++		memset(v->venc_msg_words, 0, sizeof(v->venc_msg_words));
++		if (nwords > 0)
++			memcpy(v->venc_msg_words, data,
++			       min_t(int, nwords, 8) * sizeof(u16));
++		v->venc_error = false;
++		complete_all(&v->venc_frame_comp);
++		break;
++	case VENC_MSG_STATUS:
++		if (arg0 == 1)
++			complete_all(&v->venc_start_comp);
++		else if (arg0 == 2)
++			complete_all(&v->venc_idle_comp);
++		break;
++	case VENC_MSG_ACK:
++		break;
++	case VENC_MSG_ERROR:
++		dev_err(v->dev, "VIDEOENCTASK error arg=0x%04x\n", arg0);
++		v->venc_error = true;
++		complete_all(&v->venc_frame_comp);
++		complete_all(&v->venc_start_comp);
++		break;
++	default:
++		break;
++	}
++}
++
++static void msm7k_venc_stop_locked(struct msm7k_vdec *v)
++{
++	u16 idle_cmd[1] = { VENC_CMD_IDLE };
++
++	if (!v->venc_active)
++		return;
++
++	reinit_completion(&v->venc_idle_comp);
++	if (!msm7k_adsp_write_u16(v->adsp, QDSP_Q_VIDEO_ENC_CMD, idle_cmd, 1))
++		wait_for_completion_timeout(&v->venc_idle_comp,
++					    msecs_to_jiffies(200));
++
++	msm7k_adsp_disable(v->adsp, QDSP_MOD_VIDEOENCTASK);
++	msm7k_adsp_unregister_task(v->adsp, QDSP_TASK_VIDEOENC);
++	if (v->venc_clk_on) {
++		msm7k_vdec_clk_rpc(v, CLKREGIM_PROC_DISABLE, VDEC_CLK_ID);
++		v->venc_clk_on = false;
++	}
++	v->venc_active = false;
++}
++
++static int msm7k_venc_start_locked(struct msm7k_vdec *v,
++				   struct msm7k_venc_start *req)
++{
++	u16 cfg[7] = { 0 };
++	u16 upd[3] = { 0 };
++	u16 start_cmd[1] = { VENC_CMD_START };
++	u16 mb_w, mb_h;
++	u8 qp_min = req->qp_min ? req->qp_min : 2;
++	u8 qp_max = req->qp_max ? req->qp_max : 31;
++	int ret;
++
++	if (v->active || v->jpeg_active || v->venc_active)
++		return -EBUSY;
++
++	if (!req->width || !req->height || (req->width & 15) ||
++	    (req->height & 15) || req->width > 640 || req->height > 480 ||
++	    req->codec > 2)
++		return -EINVAL;
++
++	ret = msm7k_vdec_clk_rpc(v, CLKREGIM_PROC_ENABLE, VDEC_CLK_ID);
++	if (ret)
++		dev_warn(v->dev, "VENC CLKREGIM enable failed: %d\n", ret);
++	else
++		v->venc_clk_on = true;
++
++	ret = msm7k_adsp_register_task(v->adsp, QDSP_TASK_VIDEOENC,
++				       msm7k_venc_msg_cb, v);
++	if (ret)
++		goto err_clk;
++
++	ret = msm7k_adsp_enable(v->adsp, QDSP_MOD_VIDEOENCTASK);
++	if (ret)
++		goto err_unreg;
++
++	mb_w = req->width >> 4;
++	mb_h = req->height >> 4;
++
++	/*
++	 * cmd 0 CONFIG (7 u16 words, CIF.dll 0x100f8e2c..0x100f9030):
++	 *   w[0]: 0
++	 *   w[1]: codec[7:0] (0=MP4, 1=H263, 2=H264) | (3<<11) fixed-QP RC off
++	 *   w[2]: (short_hdr<<1) | (mv_mode<<2) | (x_srch<<8) | (y_srch<<10)
++	 *   w[3]: intra_refresh_mbs
++	 *   w[4]: intra/inter thresholds (0)
++	 *   w[5]: (mb_w << 8) | mb_h
++	 *   w[6]: 0
++	 */
++	cfg[0] = VENC_CMD_CFG;
++	cfg[1] = (req->codec & 0xff) | (3 << 11);
++	cfg[2] = ((req->flags & 1) << 1) |
++		 (((req->flags >> 1) & 3) << 2) |
++		 ((req->search_range & 3) << 8) |
++		 (((req->search_range >> 2) & 3) << 10);
++	cfg[3] = req->intra_refresh;
++	cfg[4] = 0;
++	cfg[5] = (mb_w << 8) | mb_h;
++	cfg[6] = 0;
++
++	upd[0] = VENC_CMD_UPDATE;
++	upd[1] = 0;
++	upd[2] = ((u16)qp_max << 8) | qp_min;
++
++	v->venc_error = false;
++	reinit_completion(&v->venc_start_comp);
++
++	ret = msm7k_adsp_write_u16(v->adsp, QDSP_Q_VIDEO_ENC_CMD, cfg, 7);
++	if (ret)
++		goto err_dis;
++
++	ret = msm7k_adsp_write_u16(v->adsp, QDSP_Q_VIDEO_ENC_CMD, upd, 3);
++	if (ret)
++		goto err_dis;
++
++	ret = msm7k_adsp_write_u16(v->adsp, QDSP_Q_VIDEO_ENC_CMD, start_cmd, 1);
++	if (ret)
++		goto err_dis;
++
++	if (!wait_for_completion_timeout(&v->venc_start_comp,
++					 msecs_to_jiffies(1000)) ||
++	    v->venc_error) {
++		dev_err(v->dev, "VIDEOENCTASK START timeout/error\n");
++		ret = -ETIMEDOUT;
++		goto err_dis;
++	}
++
++	v->venc_width = req->width;
++	v->venc_height = req->height;
++	v->venc_codec = req->codec;
++	v->venc_buf_idx = 0;
++	v->venc_frame_num = 0;
++	v->venc_active = true;
++	req->image_id = msm7k_adsp_get_image_id(v->adsp);
++	dev_info(v->dev, "VIDEOENCTASK started: %ux%u codec=%u img=%u\n",
++		 req->width, req->height, req->codec, req->image_id);
++	return 0;
++
++err_dis:
++	msm7k_adsp_disable(v->adsp, QDSP_MOD_VIDEOENCTASK);
++err_unreg:
++	msm7k_adsp_unregister_task(v->adsp, QDSP_TASK_VIDEOENC);
++err_clk:
++	if (v->venc_clk_on) {
++		msm7k_vdec_clk_rpc(v, CLKREGIM_PROC_DISABLE, VDEC_CLK_ID);
++		v->venc_clk_on = false;
++	}
++	return ret;
++}
++
++static int msm7k_venc_encode_locked(struct msm7k_vdec *v,
++				    struct msm7k_venc_encode *req)
++{
++	u16 cmd[18] = { 0 };
++	u32 y_size = (u32)v->venc_width * v->venc_height;
++	u32 c_size = y_size / 2;
++	u32 in_y_phys, in_c_phys, ref_phys, recon_phys, pkt_off, pkt_phys;
++	u32 timeout_ms = req->timeout_ms ? req->timeout_ms : 1000;
++	u8 qp = clamp_t(u16, req->qp ? req->qp : 10, 2, 31);
++	int ret;
++
++	if (!v->venc_active)
++		return -EINVAL;
++
++	if (req->in_y_off + y_size > VENC_IN_SIZE ||
++	    req->in_cbcr_off + c_size > VENC_IN_SIZE)
++		return -EINVAL;
++
++	in_y_phys = (u32)v->dma_phys + req->in_y_off;
++	in_c_phys = (u32)v->dma_phys + req->in_cbcr_off;
++
++	if (v->venc_buf_idx == 0) {
++		recon_phys = (u32)v->dma_phys + VENC_RECON0_OFFSET;
++		ref_phys = v->venc_frame_num ?
++			   ((u32)v->dma_phys + VENC_RECON1_OFFSET) : 0xfeedfeedU;
++		pkt_off = VENC_PKT0_OFFSET;
++	} else {
++		recon_phys = (u32)v->dma_phys + VENC_RECON1_OFFSET;
++		ref_phys = (u32)v->dma_phys + VENC_RECON0_OFFSET;
++		pkt_off = VENC_PKT1_OFFSET;
++	}
++	pkt_phys = (u32)v->dma_phys + pkt_off;
++
++	/*
++	 * cmd 3 ENCODE_FRAME (18 u16 words, CIF.dll 0x100e21d4 + 0x100f2bd0):
++	 *   w[0]:     3
++	 *   w[1]:     qp[7:0] | (buf_idx[6:0]<<8) | (is_p_frame<<15)
++	 *   w[2..3]:  0 (RC target)
++	 *   w[4..5]:  in_y_phys (hi16, lo16)
++	 *   w[6..7]:  in_cbcr_phys (hi16, lo16)
++	 *   w[8..9]:  ref_phys (hi16, lo16)
++	 *   w[10..11]: pkt_phys (hi16, lo16)
++	 *   w[12..13]: pkt_size (hi16, lo16)
++	 *   w[14..15]: recon_phys (hi16, lo16)
++	 *   w[16..17]: recon_phys (hi16, lo16)
++	 */
++	cmd[0] = VENC_CMD_FRAME;
++	cmd[1] = qp | ((u16)v->venc_buf_idx << 8) |
++		 (req->is_p_frame ? 0x8000 : 0);
++	cmd[4] = in_y_phys >> 16;
++	cmd[5] = in_y_phys & 0xffff;
++	cmd[6] = in_c_phys >> 16;
++	cmd[7] = in_c_phys & 0xffff;
++	cmd[8] = ref_phys >> 16;
++	cmd[9] = ref_phys & 0xffff;
++	cmd[10] = pkt_phys >> 16;
++	cmd[11] = pkt_phys & 0xffff;
++	cmd[12] = VENC_PKT_SIZE >> 16;
++	cmd[13] = VENC_PKT_SIZE & 0xffff;
++	cmd[14] = recon_phys >> 16;
++	cmd[15] = recon_phys & 0xffff;
++	cmd[16] = recon_phys >> 16;
++	cmd[17] = recon_phys & 0xffff;
++
++	wmb();
++	v->venc_error = false;
++	reinit_completion(&v->venc_frame_comp);
++
++	ret = msm7k_adsp_write_u16(v->adsp, QDSP_Q_VIDEO_ENC_CMD, cmd, 18);
++	if (ret)
++		return ret;
++
++	if (!wait_for_completion_timeout(&v->venc_frame_comp,
++					 msecs_to_jiffies(timeout_ms))) {
++		dev_err(v->dev, "VIDEOENCTASK frame timeout (last_msg=%u)\n",
++			v->venc_last_msg_id);
++		return -ETIMEDOUT;
++	}
++
++	rmb();
++	memcpy(req->msg_words, v->venc_msg_words, sizeof(req->msg_words));
++	req->last_msg_id = v->venc_last_msg_id;
++	req->pkt_offset = pkt_off;
++	req->status = v->venc_error ? -EIO : 0;
++
++	if (!v->venc_error) {
++		v->venc_buf_idx ^= 1;
++		v->venc_frame_num++;
++	}
++	return v->venc_error ? -EIO : 0;
++}
++
++static long msm7k_venc_ioctl(struct file *file, unsigned int cmd,
++			     unsigned long arg)
++{
++	struct msm7k_vdec *v = container_of(file->private_data,
++					    struct msm7k_vdec, venc_miscdev);
++	int ret;
++
++	switch (cmd) {
++	case MSM7K_VENC_IOC_INFO: {
++		struct msm7k_venc_info info = {
++			.total_size = v->dma_size,
++			.in_offset = VENC_IN_OFFSET,
++			.in_size = VENC_IN_SIZE,
++			.recon0_offset = VENC_RECON0_OFFSET,
++			.recon1_offset = VENC_RECON1_OFFSET,
++			.recon_size = VENC_RECON_SIZE,
++			.pkt0_offset = VENC_PKT0_OFFSET,
++			.pkt1_offset = VENC_PKT1_OFFSET,
++			.pkt_size = VENC_PKT_SIZE,
++		};
++
++		if (copy_to_user((void __user *)arg, &info, sizeof(info)))
++			return -EFAULT;
++		return 0;
++	}
++	case MSM7K_VENC_IOC_START: {
++		struct msm7k_venc_start req;
++
++		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
++			return -EFAULT;
++
++		mutex_lock(&v->lock);
++		ret = msm7k_venc_start_locked(v, &req);
++		mutex_unlock(&v->lock);
++
++		if (copy_to_user((void __user *)arg, &req, sizeof(req)))
++			return -EFAULT;
++		return ret;
++	}
++	case MSM7K_VENC_IOC_ENCODE: {
++		struct msm7k_venc_encode req;
++
++		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
++			return -EFAULT;
++
++		mutex_lock(&v->lock);
++		ret = msm7k_venc_encode_locked(v, &req);
++		mutex_unlock(&v->lock);
++
++		if (copy_to_user((void __user *)arg, &req, sizeof(req)))
++			return -EFAULT;
++		return ret;
++	}
++	case MSM7K_VENC_IOC_STOP:
++		mutex_lock(&v->lock);
++		msm7k_venc_stop_locked(v);
++		mutex_unlock(&v->lock);
++		return 0;
++	default:
++		return -ENOTTY;
++	}
++}
++
++static int msm7k_venc_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	struct msm7k_vdec *v = container_of(file->private_data,
++					    struct msm7k_vdec, venc_miscdev);
++	unsigned long size = vma->vm_end - vma->vm_start;
++
++	if (vma->vm_pgoff != 0 || size > v->dma_size)
++		return -EINVAL;
++
++	return dma_mmap_coherent(v->dev, vma, v->dma_cpu, v->dma_phys, size);
++}
++
++static int msm7k_venc_release(struct inode *inode, struct file *file)
++{
++	struct msm7k_vdec *v = container_of(file->private_data,
++					    struct msm7k_vdec, venc_miscdev);
++
++	mutex_lock(&v->lock);
++	msm7k_venc_stop_locked(v);
++	mutex_unlock(&v->lock);
++	return 0;
++}
++
++static const struct file_operations msm7k_venc_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = msm7k_venc_ioctl,
++	.mmap = msm7k_venc_mmap,
++	.release = msm7k_venc_release,
++};
++
 +static int msm7k_vdec_probe(struct platform_device *pdev)
 +{
 +	struct msm7k_vdec *v;
@@ -1330,6 +2488,11 @@ index 000000000..83509bce2
 +	mutex_init(&v->lock);
 +	init_completion(&v->start_comp);
 +	init_completion(&v->frame_comp);
++	init_completion(&v->jpeg_comp);
++	init_completion(&v->jpeg_idle_comp);
++	init_completion(&v->venc_start_comp);
++	init_completion(&v->venc_idle_comp);
++	init_completion(&v->venc_frame_comp);
 +
 +	v->adsp = msm7k_adsp_get(&pdev->dev);
 +	if (IS_ERR(v->adsp))
@@ -1368,11 +2531,33 @@ index 000000000..83509bce2
 +	if (ret)
 +		goto err_free_dma;
 +
++	v->jpeg_miscdev.minor = MISC_DYNAMIC_MINOR;
++	v->jpeg_miscdev.name = "msm7k-jpeg";
++	v->jpeg_miscdev.fops = &msm7k_jpeg_fops;
++	v->jpeg_miscdev.parent = &pdev->dev;
++
++	ret = misc_register(&v->jpeg_miscdev);
++	if (ret)
++		goto err_dereg_vdec;
++
++	v->venc_miscdev.minor = MISC_DYNAMIC_MINOR;
++	v->venc_miscdev.name = "msm7k-venc";
++	v->venc_miscdev.fops = &msm7k_venc_fops;
++	v->venc_miscdev.parent = &pdev->dev;
++
++	ret = misc_register(&v->venc_miscdev);
++	if (ret)
++		goto err_dereg_jpeg;
++
 +	platform_set_drvdata(pdev, v);
-+	dev_info(&pdev->dev, "MSM7200A QDSP5 VIDEOTASK decoder ready (dma=0x%08x)\n",
++	dev_info(&pdev->dev, "MSM7200A QDSP5 VDEC/JPEG/VENC ready (dma=0x%08x)\n",
 +		 (u32)v->dma_phys);
 +	return 0;
 +
++err_dereg_jpeg:
++	misc_deregister(&v->jpeg_miscdev);
++err_dereg_vdec:
++	misc_deregister(&v->miscdev);
 +err_free_dma:
 +	dma_free_coherent(&pdev->dev, v->dma_size, v->dma_cpu, v->dma_phys);
 +err_put_rpc:
@@ -1388,8 +2573,12 @@ index 000000000..83509bce2
 +
 +	mutex_lock(&v->lock);
 +	msm7k_vdec_stop_locked(v);
++	msm7k_venc_stop_locked(v);
++	msm7k_jpeg_power_off(v);
 +	mutex_unlock(&v->lock);
 +
++	misc_deregister(&v->venc_miscdev);
++	misc_deregister(&v->jpeg_miscdev);
 +	misc_deregister(&v->miscdev);
 +	dma_free_coherent(&pdev->dev, v->dma_size, v->dma_cpu, v->dma_phys);
 +	msm7k_rpc_put(v->rpc);
