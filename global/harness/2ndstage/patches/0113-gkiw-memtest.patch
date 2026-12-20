@@ -32,7 +32,7 @@
  	show_regs(pt_regs);
 --- a/cmd/gkiw.c
 +++ b/cmd/gkiw.c
-@@ -724,6 +724,159 @@
+@@ -724,6 +724,219 @@
  }
  #endif
  
@@ -105,29 +105,53 @@
 +	return ok;
 +}
 +
-+static int gkiw_do_memtest(int argc, char *const argv[])
++static bool gkiw_mt_in_reserved(unsigned long addr)
 +{
-+	unsigned long start, size, step = 0x10000;
++	const void *fdt = gd->fdt_blob;
++	int rm, node, ac, sc, len;
++
++	if (!fdt || fdt_check_header(fdt))
++		return false;
++	rm = fdt_path_offset(fdt, "/reserved-memory");
++	if (rm < 0)
++		return false;
++	ac = fdt_address_cells(fdt, rm);
++	sc = fdt_size_cells(fdt, rm);
++	if (ac < 1 || ac > 2 || sc < 1 || sc > 2)
++		return false;
++
++	fdt_for_each_subnode(node, fdt, rm) {
++		const fdt32_t *reg = fdt_getprop(fdt, node, "reg", &len);
++		u64 base, size;
++
++		if (!reg || len < (int)(sizeof(fdt32_t) * (ac + sc)))
++			continue;
++		base = (ac == 2) ? (((u64)fdt32_to_cpu(reg[0]) << 32) |
++				    fdt32_to_cpu(reg[1])) :
++				   fdt32_to_cpu(reg[0]);
++		reg += ac;
++		size = (sc == 2) ? (((u64)fdt32_to_cpu(reg[0]) << 32) |
++				    fdt32_to_cpu(reg[1])) :
++				   fdt32_to_cpu(reg[0]);
++		if (size && addr >= base && addr < base + size)
++			return true;
++	}
++
++	return false;
++}
++
++static void gkiw_mt_scan_range(unsigned long start, unsigned long size,
++			       unsigned long step, bool skip_reserved,
++			       unsigned long *bad_count, unsigned long *skipped)
++{
 +	unsigned long addr, end;
 +	unsigned long bad_start = 0, bad_end = 0;
 +	unsigned long bad_esr = 0, cur_esr = 0;
-+	unsigned long bad_count = 0, skipped = 0;
 +	bool in_bad = false;
 +	unsigned long skip_start = gd->relocaddr;
 +	unsigned long skip_end = gd->ram_top;
 +
-+	if (argc < 3 || argc > 4)
-+		return CMD_RET_USAGE;
-+
-+	start = hextoul(argv[1], NULL);
-+	size = hextoul(argv[2], NULL);
-+	if (argc == 4)
-+		step = hextoul(argv[3], NULL);
-+	if (!size || !step)
-+		return CMD_RET_USAGE;
-+
 +	start = ALIGN(start, 8);
-+	step = ALIGN(step, 8);
 +	end = start + size;
 +
 +	printf("gkiw: memtest 0x%08lx..0x%08lx step=0x%lx (skip U-Boot 0x%08lx..0x%08lx)\n",
@@ -136,7 +160,8 @@
 +	for (addr = start; addr < end; addr += step) {
 +		bool ok;
 +
-+		if (addr >= skip_start && addr < skip_end) {
++		if ((addr >= skip_start && addr < skip_end) ||
++		    (skip_reserved && gkiw_mt_in_reserved(addr))) {
 +			if (in_bad) {
 +				printf("gkiw: bad 0x%08lx..0x%08lx (%s esr=0x%lx)\n",
 +				       bad_start, bad_end,
@@ -144,13 +169,13 @@
 +				       bad_esr);
 +				in_bad = false;
 +			}
-+			skipped++;
++			(*skipped)++;
 +			continue;
 +		}
 +
 +		ok = gkiw_mt_probe_u64(addr, &cur_esr);
 +		if (!ok) {
-+			bad_count++;
++			(*bad_count)++;
 +			if (!in_bad || (bool)bad_esr != (bool)cur_esr) {
 +				if (in_bad)
 +					printf("gkiw: bad 0x%08lx..0x%08lx (%s esr=0x%lx)\n",
@@ -176,6 +201,41 @@
 +		       bad_start, bad_end,
 +		       bad_esr ? "FAULT" : "RO/MISMATCH",
 +		       bad_esr);
++}
++
++static int gkiw_do_memtest(int argc, char *const argv[])
++{
++	unsigned long step = 0x10000;
++	unsigned long bad_count = 0, skipped = 0;
++
++	if (argc == 1 || argc == 2) {
++		if (argc == 2)
++			step = hextoul(argv[1], NULL);
++		if (!step)
++			return CMD_RET_USAGE;
++		step = ALIGN(step, 8);
++
++		printf("gkiw: memtest: scanning gd->ram_base..+ram_size only (limited to RAM known/mapped by U-Boot/LK; usually not full DRAM)\n");
++		if (!gd->ram_size) {
++			printf("gkiw: memtest: no DRAM range available\n");
++			return CMD_RET_FAILURE;
++		}
++		gkiw_mt_scan_range(gd->ram_base, gd->ram_size,
++				   step, true, &bad_count, &skipped);
++	} else if (argc == 3 || argc == 4) {
++		unsigned long start = hextoul(argv[1], NULL);
++		unsigned long size = hextoul(argv[2], NULL);
++
++		if (argc == 4)
++			step = hextoul(argv[3], NULL);
++		if (!size || !step)
++			return CMD_RET_USAGE;
++		step = ALIGN(step, 8);
++		gkiw_mt_scan_range(start, size, step, false,
++				   &bad_count, &skipped);
++	} else {
++		return CMD_RET_USAGE;
++	}
 +
 +	printf("gkiw: memtest done: %lu bad step(s), %lu skipped\n",
 +	       bad_count, skipped);
@@ -192,7 +252,7 @@
  static int do_gkiw(struct cmd_tbl *cmdtp, int flag, int argc,
  		   char *const argv[])
  {
-@@ -746,6 +896,8 @@
+@@ -746,6 +967,8 @@
  		return gkiw_do_pet(argc - 1, argv + 1);
  	if (!strcmp(argv[1], "sdboot"))
  		return gkiw_do_sdboot(argc - 1, argv + 1);
@@ -201,10 +261,10 @@
  
  	return CMD_RET_USAGE;
  }
-@@ -760,4 +912,5 @@
+@@ -760,4 +983,5 @@
  	   "gkiw log [previous|current|clear] - show or clear the 2ndstage console log\n"
  	   "gkiw fastboot - set the persistent flag and reset into LK fastboot\n"
  	   "gkiw pet - kick the running watchdog\n"
 -	   "gkiw sdboot [dev:part] - boot /2ndstage payload from FAT32 microSD");
 +	   "gkiw sdboot [dev:part] - boot /2ndstage payload from FAT32 microSD\n"
-+	   "gkiw memtest <addr> <size> [step] - fault/SError-safe non-destructive RAM probe");
++	   "gkiw memtest [step|<addr> <size> [step]] - fault/SError-safe non-destructive RAM probe");
