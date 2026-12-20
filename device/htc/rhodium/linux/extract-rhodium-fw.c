@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Extract Broadcom BCM4325D1 Wi-Fi, NVRAM, and Bluetooth firmware blobs
- * directly from the HTC Touch Pro2 (Rhodium / MSM7200A) stock Windows Mobile
- * IMGFS partition on read-only internal NAND (/dev/mtd1, "nand-apps-ro").
+ * Extract Broadcom BCM4325D1 Wi-Fi, NVRAM (with factory MAC from NAND
+ * calibration block +0x100000), and Bluetooth firmware blobs directly from
+ * the HTC Touch Pro2 (Rhodium / MSM7200A) stock Windows Mobile read-only
+ * internal NAND (/dev/mtd1, "nand-apps-ro").
  *
  * Note: /dev/mtd0 ("nand-mpu-protected", 0x00000000..0x02400000) is locked by
- * the ARM9 MPU and returns -EACCES to Apps reads; the WinCE IMGFS filesystem
- * resides on /dev/mtd1 ("nand-apps-ro").
+ * the ARM9 MPU and returns -EACCES to Apps reads; both the factory Wi-Fi
+ * calibration NVRAM (offset 0x00100000, verified from WinCE bcmsddhd.dll
+ * dev_GetEEPROMpoint 0x50100000) and the WinCE IMGFS filesystem reside on
+ * /dev/mtd1 ("nand-apps-ro").
  *
  * Usage:
  *   extract-rhodium-fw [<mtd-or-image>] [<output-dir>]
  *       Extract all Rhodium Wi-Fi + Bluetooth firmware blobs into <output-dir>
- *       (defaults: /dev/mtd1 -> /lib/firmware/brcm).
+ *       (defaults: /dev/mtd1 -> /lib/firmware/brcm), patching macaddr= in
+ *       brcmfmac4325-sdio.txt from the factory calibration block at +0x100000.
  *
- *   extract-rhodium-fw --get <imgfs-name> <out-file> [--strip-cr] [<mtd-or-image>]
+ *   extract-rhodium-fw --get <imgfs-name> <out-file> [--strip-cr] [--patch-mac] [<mtd-or-image>]
  *       Extract a single named IMGFS regular file (case-insensitive; supports
  *       '*' wildcards) to <out-file>.
  *
@@ -41,6 +45,9 @@
 #define DEFAULT_MTD_PATH	"/dev/mtd1"
 #define DEFAULT_OUT_DIR		"/lib/firmware/brcm"
 
+#define WIFI_CALIB_OFFSET	0x00100000ULL /* FlashDrv 0x50100000 in bcmsddhd.dll */
+#define WIFI_CALIB_SIZE		512U
+
 #define IMGFS_HDR_BLK_SIG	0x2f5314ceU
 #define IMGFS_FILE_HDR_SIG	0xfffff6feU
 #define IMGFS_NAME_HDR_SIG	0xfffffefbU
@@ -59,6 +66,7 @@ struct fw_target {
 	const char *pattern;	/* IMGFS filename / glob (case-insensitive) */
 	const char *out_name;	/* output filename under output-dir */
 	bool strip_cr;		/* strip '\r' (for brcmfmac nvram.txt) */
+	bool patch_mac;		/* patch macaddr= from NAND +0x100000 */
 	bool extracted;
 };
 
@@ -310,17 +318,70 @@ static int imgfs_read_name(const struct imgfs_ctx *ctx, const uint8_t *hdr,
 	return 0;
 }
 
+static bool is_valid_mac_str(const char *s)
+{
+	for (int i = 0; i < 17; i++) {
+		if (i == 2 || i == 5 || i == 8 || i == 11 || i == 14) {
+			if (s[i] != ':')
+				return false;
+		} else {
+			if (!isxdigit((unsigned char)s[i]))
+				return false;
+		}
+	}
+	/* Reject known placeholder MACs (bcmsddhd.dll 0x14dc4..0x14e84) */
+	if (strncasecmp(s, "00:11:22:33:44:55", 17) == 0 ||
+	    strncasecmp(s, "00:11:22:33:44:88", 17) == 0 ||
+	    strncasecmp(s, "00:00:00:00:00:00", 17) == 0 ||
+	    strncasecmp(s, "ff:ff:ff:ff:ff:ff", 17) == 0)
+		return false;
+	return true;
+}
+
+/*
+ * Read the unit's factory Wi-Fi MAC address from HTC Rhodium NAND calibration
+ * block at /dev/mtd1 + 0x100000 (WinCE bcmsddhd.dll dev_GetEEPROMpoint reads
+ * 467 bytes at FlashDrv address 0x50100000 and verifies leading "manfid=").
+ */
+static int read_factory_wifi_mac(int fd, char mac_out[18])
+{
+	char buf[WIFI_CALIB_SIZE + 1];
+	char *p;
+
+	if (pread_full(fd, buf, WIFI_CALIB_SIZE, WIFI_CALIB_OFFSET) < 0)
+		return -EIO;
+	buf[WIFI_CALIB_SIZE] = '\0';
+
+	if (strncmp(buf, "manfid=", 7) != 0)
+		return -ENOENT;
+
+	p = strstr(buf, "macaddr=");
+	if (!p)
+		return -ENOENT;
+	p += 8;
+	if ((size_t)(p - buf) + 17 > WIFI_CALIB_SIZE)
+		return -ENOENT;
+	if (!is_valid_mac_str(p))
+		return -EINVAL;
+
+	memcpy(mac_out, p, 17);
+	mac_out[17] = '\0';
+	return 0;
+}
+
 static int imgfs_extract_file(const struct imgfs_ctx *ctx, const uint8_t *hdr,
 			      const char *name, const char *out_path,
-			      bool strip_cr)
+			      bool strip_cr, const char *override_mac)
 {
 	uint32_t file_size = rd32(hdr + 24);
 	uint32_t dt_off = rd32(hdr + 44);
 	uint32_t dt_sz = rd32(hdr + 48);
 	uint8_t *dt = NULL, *cbuf = NULL, *ubuf = NULL;
+	char *text_buf = NULL;
 	FILE *out = NULL;
 	uint32_t written = 0, raw_total = 0;
 	size_t max_blk;
+	bool patched_mac = false;
 	int rc = 0;
 
 	if (!dt_off || !dt_sz || dt_sz > 1024 * 1024) {
@@ -333,7 +394,9 @@ static int imgfs_extract_file(const struct imgfs_ctx *ctx, const uint8_t *hdr,
 	max_blk = ctx->data_blk_size > 8192 ? ctx->data_blk_size : 8192;
 	cbuf = malloc(max_blk);
 	ubuf = malloc(max_blk);
-	if (!dt || !cbuf || !ubuf) {
+	if (override_mac && file_size <= 65536)
+		text_buf = malloc(file_size + 1);
+	if (!dt || !cbuf || !ubuf || (override_mac && file_size <= 65536 && !text_buf)) {
 		rc = -ENOMEM;
 		goto out_free;
 	}
@@ -383,7 +446,13 @@ static int imgfs_extract_file(const struct imgfs_ctx *ctx, const uint8_t *hdr,
 			emit = file_size - raw_total;
 		raw_total += emit;
 
-		if (strip_cr) {
+		if (text_buf) {
+			for (uint32_t j = 0; j < emit; j++) {
+				if (strip_cr && ubuf[j] == '\r')
+					continue;
+				text_buf[written++] = (char)ubuf[j];
+			}
+		} else if (strip_cr) {
 			for (uint32_t j = 0; j < emit; j++) {
 				if (ubuf[j] == '\r')
 					continue;
@@ -412,6 +481,21 @@ static int imgfs_extract_file(const struct imgfs_ctx *ctx, const uint8_t *hdr,
 		goto out_free;
 	}
 
+	if (text_buf) {
+		char *p;
+
+		text_buf[written] = '\0';
+		p = strstr(text_buf, "macaddr=");
+		if (p && (size_t)((p + 8) - text_buf) + 17 <= written) {
+			memcpy(p + 8, override_mac, 17);
+			patched_mac = true;
+		}
+		if (fwrite(text_buf, 1, written, out) != written) {
+			rc = -errno;
+			goto out_free;
+		}
+	}
+
 	if (fclose(out) != 0) {
 		out = NULL;
 		rc = -errno;
@@ -419,12 +503,16 @@ static int imgfs_extract_file(const struct imgfs_ctx *ctx, const uint8_t *hdr,
 	}
 	out = NULL;
 
-	printf("extracted %s -> %s (%u bytes%s)\n",
-	       name, out_path, written, strip_cr ? ", CR stripped" : "");
+	printf("extracted %s -> %s (%u bytes%s%s%s)\n",
+	       name, out_path, written,
+	       strip_cr ? ", CR stripped" : "",
+	       patched_mac ? ", factory macaddr=" : "",
+	       patched_mac ? override_mac : "");
 
 out_free:
 	if (out)
 		fclose(out);
+	free(text_buf);
 	free(ubuf);
 	free(cbuf);
 	free(dt);
@@ -461,7 +549,7 @@ static void usage(const char *prog)
 	fprintf(stderr,
 		"Usage:\n"
 		"  %s [<mtd-or-image>] [<output-dir>]\n"
-		"  %s --get <imgfs-name> <out-file> [--strip-cr] [<mtd-or-image>]\n"
+		"  %s --get <imgfs-name> <out-file> [--strip-cr] [--patch-mac] [<mtd-or-image>]\n"
 		"  %s --list [<mtd-or-image>]\n",
 		prog, prog, prog);
 }
@@ -471,15 +559,18 @@ int main(int argc, char **argv)
 	bool list_mode = false;
 	bool get_mode = false;
 	bool strip_cr = false;
+	bool patch_mac = false;
 	const char *in_path = DEFAULT_MTD_PATH;
 	const char *out_dir = DEFAULT_OUT_DIR;
 	const char *get_pat = NULL;
 	const char *get_out = NULL;
+	char factory_mac[18] = {0};
+	bool has_factory_mac = false;
 
 	struct fw_target defaults[] = {
-		{ "rtecdc.bin",      "brcmfmac4325-sdio.bin",       false, false },
-		{ "nvram.txt",       "brcmfmac4325-sdio.txt",       true,  false },
-		{ "BCM4325D1_*.hcd", "BCM4325D1.htc,rhodium.hcd",   false, false },
+		{ "rtecdc.bin",      "brcmfmac4325-sdio.bin",       false, false, false },
+		{ "nvram.txt",       "brcmfmac4325-sdio.txt",       true,  true,  false },
+		{ "BCM4325D1_*.hcd", "BCM4325D1.htc,rhodium.hcd",   false, false, false },
 	};
 	size_t n_defaults = sizeof(defaults) / sizeof(defaults[0]);
 
@@ -505,6 +596,8 @@ int main(int argc, char **argv)
 		for (i = 4; i < argc; i++) {
 			if (strcmp(argv[i], "--strip-cr") == 0)
 				strip_cr = true;
+			else if (strcmp(argv[i], "--patch-mac") == 0)
+				patch_mac = true;
 			else
 				in_path = argv[i];
 		}
@@ -530,6 +623,15 @@ int main(int argc, char **argv)
 	if (imgfs_find_superblock(fd, in_path, &ctx) < 0) {
 		close(fd);
 		return 1;
+	}
+
+	if (!list_mode && (!get_mode || patch_mac)) {
+		if (read_factory_wifi_mac(fd, factory_mac) == 0)
+			has_factory_mac = true;
+		else
+			fprintf(stderr,
+				"warning: factory Wi-Fi MAC not found at +0x%llx; keeping stock nvram.txt macaddr\n",
+				(unsigned long long)WIFI_CALIB_OFFSET);
 	}
 
 	if (!list_mode && !get_mode) {
@@ -573,8 +675,11 @@ int main(int argc, char **argv)
 
 			if (get_mode) {
 				if (!get_found && name_matches(get_pat, name)) {
+					const char *mac = (patch_mac && has_factory_mac) ?
+							  factory_mac : NULL;
 					if (imgfs_extract_file(&ctx, hdr, name,
-							       get_out, strip_cr) < 0)
+							       get_out, strip_cr,
+							       mac) < 0)
 						err = 1;
 					get_found = true;
 				}
@@ -583,6 +688,7 @@ int main(int argc, char **argv)
 
 			for (size_t t = 0; t < n_defaults; t++) {
 				char dst[512];
+				const char *mac;
 
 				if (defaults[t].extracted)
 					continue;
@@ -590,8 +696,11 @@ int main(int argc, char **argv)
 					continue;
 				snprintf(dst, sizeof(dst), "%s/%s",
 					 out_dir, defaults[t].out_name);
+				mac = (defaults[t].patch_mac && has_factory_mac) ?
+				      factory_mac : NULL;
 				if (imgfs_extract_file(&ctx, hdr, name,
-						       dst, defaults[t].strip_cr) < 0)
+						       dst, defaults[t].strip_cr,
+						       mac) < 0)
 					err = 1;
 				else
 					defaults[t].extracted = true;

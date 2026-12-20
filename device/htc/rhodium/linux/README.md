@@ -49,7 +49,7 @@ zig cc -target arm-linux-musleabi -mcpu=arm1136j_s -O2 -static \
 
 This extracts (bit-exact):
 - `rtecdc.bin` → `/lib/firmware/brcm/brcmfmac4325-sdio.bin` (313,500 B)
-- `nvram.txt` (with `\r` stripped) → `/lib/firmware/brcm/brcmfmac4325-sdio.txt` (450 B)
+- `nvram.txt` (CR stripped, with per-unit factory `macaddr=` patched from `/dev/mtd1` offset `0x00100000`, matching WinCE `bcmsddhd.dll` `dev_GetEEPROMpoint`) → `/lib/firmware/brcm/brcmfmac4325-sdio.txt` (450 B)
 - `BCM4325D1_004.002.004.0071.0072.hcd` → `/lib/firmware/brcm/BCM4325D1.htc,rhodium.hcd` (8,245 B)
 
 ## Building
