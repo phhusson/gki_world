@@ -261,22 +261,15 @@ static int epl259x_init(struct epl259x_data *data)
 	if (ret)
 		goto out;
 
-	/* Enable continuous ALS + PS measurements. */
-	ret = epl259x_write(data, EPL259X_REG_RESET, EPL259X_POWER_OFF);
-	if (ret)
-		goto out;
+	/* Leave the chip powered off at idle; epl259x_read_raw() wakes on demand. */
 	ret = epl259x_write(data, EPL259X_REG_ENABLE, EPL259X_MODE_ALS_PS);
 	if (ret)
 		goto out;
-	ret = epl259x_write(data, EPL259X_REG_RESET,
-			    EPL259X_POWER_ON | EPL259X_RESETN_RUN);
+	ret = epl259x_write(data, EPL259X_REG_RESET, EPL259X_POWER_OFF);
 	if (ret)
 		goto out;
 
 	mutex_unlock(&data->lock);
-
-	/* ALS sensing takes roughly 33 ms at the default settings. */
-	msleep(100);
 	return 0;
 
 out:
@@ -295,12 +288,21 @@ static int epl259x_read_raw(struct iio_dev *indio_dev,
 	switch (mask) {
 	case IIO_CHAN_INFO_RAW:
 		mutex_lock(&data->lock);
-		if (chan->type == IIO_LIGHT)
-			ret = epl259x_read_block(data, EPL259X_REG_ALS_STATUS,
-						 buf, sizeof(buf));
-		else
-			ret = epl259x_read_block(data, EPL259X_REG_PS_STATUS,
-						 buf, sizeof(buf));
+		ret = epl259x_write(data, EPL259X_REG_RESET,
+				    EPL259X_POWER_ON | EPL259X_RESETN_RUN);
+		if (!ret) {
+			/* ALS/PS sensing takes roughly 33 ms at defaults. */
+			msleep(50);
+			if (chan->type == IIO_LIGHT)
+				ret = epl259x_read_block(data,
+							 EPL259X_REG_ALS_STATUS,
+							 buf, sizeof(buf));
+			else
+				ret = epl259x_read_block(data,
+							 EPL259X_REG_PS_STATUS,
+							 buf, sizeof(buf));
+		}
+		epl259x_write(data, EPL259X_REG_RESET, EPL259X_POWER_OFF);
 		mutex_unlock(&data->lock);
 		if (ret)
 			return ret;

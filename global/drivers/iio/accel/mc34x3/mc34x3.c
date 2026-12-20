@@ -140,9 +140,16 @@ static int mc34x3_read_raw(struct iio_dev *indio_dev,
 
 	switch (mask) {
 	case IIO_CHAN_INFO_RAW:
+		ret = i2c_smbus_write_byte_data(data->client, MC34X3_REG_MODE,
+						data->mode_wake);
+		if (ret < 0)
+			return ret;
+		msleep(20);
 		ret = i2c_smbus_read_i2c_block_data(data->client,
 						    MC34X3_REG_DATA,
 						    sizeof(buf), buf);
+		i2c_smbus_write_byte_data(data->client, MC34X3_REG_MODE,
+					  MC34X3_MODE_STANDBY);
 		if (ret < 0)
 			return ret;
 		*val = (s16)(buf[chan->channel * 2] |
@@ -236,6 +243,10 @@ static int mc34x3_probe(struct i2c_client *client)
 				 (s16)(buf[4] | (buf[5] << 8)));
 	}
 
+	/* Return to STANDBY at idle; wake on demand in read_raw()/suspend(). */
+	i2c_smbus_write_byte_data(client, MC34X3_REG_MODE,
+				  MC34X3_MODE_STANDBY);
+
 	if (client->irq > 0) {
 		ret = devm_request_threaded_irq(&client->dev, client->irq,
 						NULL, mc34x3_irq_thread,
@@ -283,6 +294,8 @@ static int mc34x3_suspend(struct device *dev)
 	struct mc34x3_data *data = i2c_get_clientdata(client);
 
 	if (client->irq > 0 && device_may_wakeup(dev)) {
+		i2c_smbus_write_byte_data(client, MC34X3_REG_MODE,
+					  data->mode_wake);
 		mc34x3_clear_irq(client);
 		if (!enable_irq_wake(client->irq))
 			data->irq_wake_enabled = true;
@@ -300,8 +313,11 @@ static int mc34x3_resume(struct device *dev)
 		disable_irq_wake(client->irq);
 		data->irq_wake_enabled = false;
 	}
-	if (client->irq > 0)
+	if (client->irq > 0) {
 		mc34x3_clear_irq(client);
+		i2c_smbus_write_byte_data(client, MC34X3_REG_MODE,
+					  MC34X3_MODE_STANDBY);
+	}
 
 	return 0;
 }
