@@ -120,10 +120,10 @@ index 000000000..f4d85827a
 +MACHINE_END
 diff --git a/arch/arm/mach-qcom/pm-msm7200a.c b/arch/arm/mach-qcom/pm-msm7200a.c
 new file mode 100644
-index 000000000..bec1b5e33
+index 000000000..02b4d5189
 --- /dev/null
 +++ b/arch/arm/mach-qcom/pm-msm7200a.c
-@@ -0,0 +1,1008 @@
+@@ -0,0 +1,1036 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A (ARM1136EJ-S) idle clock gating and deep sleep
@@ -161,6 +161,7 @@ index 000000000..bec1b5e33
 +#include <linux/of_address.h>
 +#include <linux/suspend.h>
 +#include <linux/tick.h>
++#include <linux/timekeeping.h>
 +#include <asm/barrier.h>
 +#include <asm/cacheflush.h>
 +#include <asm/memory.h>
@@ -292,6 +293,10 @@ index 000000000..bec1b5e33
 +module_param(idle_pc_count, ulong, 0444);
 +static unsigned long idle_pc_aborted;
 +module_param(idle_pc_aborted, ulong, 0444);
++static unsigned long idle_pc_modem_busy;
++module_param(idle_pc_modem_busy, ulong, 0444);
++static unsigned long idle_pc_sleepexit;
++module_param(idle_pc_sleepexit, ulong, 0444);
 +static unsigned long idle_pc_gpt_ok;
 +module_param(idle_pc_gpt_ok, ulong, 0444);
 +static unsigned int idle_pc_last_pending;
@@ -805,11 +810,16 @@ index 000000000..bec1b5e33
 +	u32 clk_pll, clk_sel, ahb_div, src_div, src_sel;
 +	u32 apps, modem = 0, bootflag, idle_wake, sleep_ticks, sleep_us;
 +	unsigned long acpu_rate;
-+	ktime_t sleep_len, delta_next;
++	ktime_t sleep_len;
 +	s64 sleep_ms;
 +	int elapsed, ret;
 +
-+	sleep_len = tick_nohz_get_sleep_length(&delta_next);
++	/*
++	 * Read the already-programmed next timer event without calling
++	 * tick_nohz_get_sleep_length(), which mutates ts->timer_expires_base
++	 * and is only valid before tick_nohz_idle_stop_tick() in governors.
++	 */
++	sleep_len = ktime_sub(tick_nohz_get_next_hrtimer(), ktime_get());
 +	sleep_ms = ktime_to_ms(sleep_len);
 +	if (sleep_ms < (s64)idle_pc_min_ms) {
 +		msm7k_do_wfi_tcxo();
@@ -846,6 +856,17 @@ index 000000000..bec1b5e33
 +			    (readl_relaxed(pm_clk_ctl + CLK_CTL_GLBL_CLK_ENA) &
 +			     CLK_CTL_GLBL_BUSY_MASK)))) {
 +		idle_pc_aborted++;
++		msm7k_do_wfi_tcxo();
++		return 1;
++	}
++
++	/*
++	 * Ensure modem SMSM has fully returned to RUN (and cleared any prior
++	 * SLEEPEXIT / SLEEPING bits) before starting a new sleep handshake.
++	 */
++	modem = readl_relaxed(smsm_modem_state);
++	if (!(modem & SMSM_RUN) || (modem & SMSM_MODEM_SLEEP_ACK_MASK)) {
++		idle_pc_modem_busy++;
 +		msm7k_do_wfi_tcxo();
 +		return 1;
 +	}
@@ -932,7 +953,14 @@ index 000000000..bec1b5e33
 +		udelay(10);
 +	}
 +
-+	if (!(modem & SMSM_MODEM_SLEEP_ACK_MASK)) {
++	if (!(modem & (BIT(6) | BIT(7))) || (modem & SMSM_SLEEPEXIT)) {
++		/*
++		 * Modem timed out or explicitly rejected sleep via SMSM_SLEEPEXIT
++		 * (BIT 12) / TIMEWAIT (BIT 18) — NEVER enter WFI with masked VIC
++		 * when modem is not actually entering sleep!
++		 */
++		if (modem & SMSM_SLEEPEXIT)
++			idle_pc_sleepexit++;
 +		ret = 1;
 +	} else {
 +		u32 vote = readl_relaxed(pm_smem + SMEM_APPS_SLEEP_VOTE_OFF);

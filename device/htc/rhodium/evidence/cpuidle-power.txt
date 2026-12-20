@@ -65,3 +65,20 @@ Kernel: Linux 6.18.65-dirty (#138 -> #141/#142, armv6l, CONFIG_CPU_IDLE=y, menu 
   `cpu_suspend`): 59 idle power collapses (`11.27 s`) + 515 cleanly handled aborts
   + 77 `htc-microp-ksc` keyboard/slide IRQs (`uptime 250.24 s`), staying 100%
   responsive to keyboard slide, typing, buttons, and Wi-Fi SSH.
+
+- Kernel #145/#146 10-minute live soak test + final stability & USB fixes:
+  * Fixed SMSM `SMSM_SLEEPEXIT` AB-BA deadlock in `msm7k_cpuidle_pc_no_xo()`: verify
+    `modem` has returned to `SMSM_RUN` with all sleep/exit bits clear before starting
+    a new handshake (`idle_pc_modem_busy`), and only enter `cpu_suspend()` when
+    `modem & (BIT(6) | BIT(7))` and `!(modem & SMSM_SLEEPEXIT)` (`idle_pc_sleepexit`).
+  * 10-minute live soak on `#145` (including Power-button suspend/resume, USB unplug,
+    and 5.47 MB `scp` upload at 452 KB/s): 0 hangs, `348` idle power collapses
+    (`70.4 s`), `2,722` aborts, and `59` `idle_pc_modem_busy` races cleanly caught.
+  * Replaced `tick_nohz_get_sleep_length()` in `msm7k_cpuidle_pc_no_xo()` with
+    `ktime_sub(tick_nohz_get_next_hrtimer(), ktime_get())` to avoid mutating
+    `ts->timer_expires_base` after `tick_nohz_idle_stop_tick()` (fixes
+    `WARN_ON_ONCE(ts->timer_expires_base)` in `tick_nohz_idle_exit/enter`).
+  * Fixed `ci_hdrc_usb2_probe()` initial VBUS sync (`vbus_synced` flag instead of
+    seeding `vbus_online = true`) so booting with USB plugged in calls
+    `usb_gadget_vbus_connect()` and enumerates ADB immediately.
+  * Enabled `PC-NO-XO` by default in `#146`.

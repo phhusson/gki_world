@@ -1,8 +1,8 @@
 diff --git a/drivers/usb/chipidea/ci_hdrc_usb2.c b/drivers/usb/chipidea/ci_hdrc_usb2.c
-index 8ffa1e95d..acf9f4340 100644
+index 8ffa1e95d..9bf502ea3 100644
 --- a/drivers/usb/chipidea/ci_hdrc_usb2.c
 +++ b/drivers/usb/chipidea/ci_hdrc_usb2.c
-@@ -6,21 +6,36 @@
+@@ -6,21 +6,37 @@
   */
  
  #include <linux/clk.h>
@@ -34,12 +34,13 @@ index 8ffa1e95d..acf9f4340 100644
 +	struct regmap		*smem;
 +	struct mutex		vbus_lock;
 +	bool			vbus_managed;
++	bool			vbus_synced;
 +	bool			vbus_online;
 +	bool			clk_on;
  };
  
  static const struct ci_hdrc_platform_data ci_default_pdata = {
-@@ -38,14 +53,101 @@ static const struct ci_hdrc_platform_data ci_zevio_pdata = {
+@@ -38,14 +54,102 @@ static const struct ci_hdrc_platform_data ci_zevio_pdata = {
  	.flags		= CI_HDRC_REGS_SHARED | CI_HDRC_FORCE_FULLSPEED,
  };
  
@@ -91,7 +92,8 @@ index 8ffa1e95d..acf9f4340 100644
 +		return;
 +
 +	mutex_lock(&priv->vbus_lock);
-+	if (online != priv->vbus_online) {
++	if (!priv->vbus_synced || online != priv->vbus_online) {
++		priv->vbus_synced = true;
 +		priv->vbus_online = online;
 +		dev_info(priv->dev, "VBUS %s -> %s USB controller\n",
 +			 online ? "present" : "absent",
@@ -141,7 +143,7 @@ index 8ffa1e95d..acf9f4340 100644
  static int ci_hdrc_usb2_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -70,15 +172,49 @@ static int ci_hdrc_usb2_probe(struct platform_device *pdev)
+@@ -70,15 +174,49 @@ static int ci_hdrc_usb2_probe(struct platform_device *pdev)
  	if (!priv)
  		return -ENOMEM;
  
@@ -191,7 +193,7 @@ index 8ffa1e95d..acf9f4340 100644
  
  	ci_pdata->name = dev_name(dev);
  
-@@ -90,18 +226,41 @@ static int ci_hdrc_usb2_probe(struct platform_device *pdev)
+@@ -90,18 +228,40 @@ static int ci_hdrc_usb2_probe(struct platform_device *pdev)
  			dev_err(dev,
  				"failed to register ci_hdrc platform device: %d\n",
  				ret);
@@ -206,8 +208,7 @@ index 8ffa1e95d..acf9f4340 100644
 -	pm_runtime_no_callbacks(dev);
 -	pm_runtime_enable(dev);
 +	if (priv->vbus_managed) {
-+		/* Force initial sync (vbus_online starts false; if absent, power-gate!) */
-+		priv->vbus_online = true;
++		/* Force initial sync so boot-time VBUS state is applied */
 +		ci_hdrc_usb2_sync_vbus(priv);
 +		if (priv->vbus_gpio) {
 +			int irq = gpiod_to_irq(priv->vbus_gpio);
@@ -239,7 +240,7 @@ index 8ffa1e95d..acf9f4340 100644
  	return ret;
  }
  
-@@ -109,17 +268,88 @@ static void ci_hdrc_usb2_remove(struct platform_device *pdev)
+@@ -109,17 +269,88 @@ static void ci_hdrc_usb2_remove(struct platform_device *pdev)
  {
  	struct ci_hdrc_usb2_priv *priv = platform_get_drvdata(pdev);
  
