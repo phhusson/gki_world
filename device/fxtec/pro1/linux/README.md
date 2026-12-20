@@ -284,6 +284,13 @@ Working:
     `1500 mA` flash, `1280 ms` timeout).
   - Verified sysfs torch write/readback (`brightness = 5`, `rc=0`, empty
     `flash_fault`, zero errors) on both channels.
+- Notification LED (`&pmi8998_lpg`, `CONFIG_LEDS_QCOM_LPG=y`,
+  `CONFIG_LEDS_CLASS_MULTICOLOR=y`, `CONFIG_QCOM_PBS=y`):
+  - Registered `/sys/class/leds/rgb:status` (`multi_index: blue green red`,
+    `max_brightness: 511`) on TRILED channels `led@3` (blue, `d046=0x20`),
+    `led@4` (green, `d046=0x40`), and `led@5` (red, `d046=0x80`).
+  - Visually verified white (`255 255 255`, `d046=0xe0`) and individual
+    channels in order **blue → green → red**.
 - Vibrator / haptics (`&pmi8998_haptics` at SID 3 `c000`,
   `0006-input-misc-add-qcom-spmi-haptics.patch`):
   - Probes cleanly as `input0` (`qcom-spmi-haptics`, `type=0x15
