@@ -247,6 +247,12 @@ Working:
     `512` → readback `0x0200` (`512`).
   - `gc5025` uses on-sensor OTP (`gc5025_otp`) with no external AF actuator;
     `s5k4h7` has no external EEPROM or AF actuator.
+- Camera flash / torch LED (`&pmi8998_flash` at `d300`, `leds-qcom-flash`):
+  - Registered `white:flash` (`led-sources = <1>`) and `yellow:flash`
+    (`led-sources = <2>`), matching stock `led_flash0` (`500 mA` torch,
+    `1500 mA` flash, `1280 ms` timeout).
+  - Verified sysfs torch write/readback (`brightness = 5`, `rc=0`, empty
+    `flash_fault`, zero errors) on both channels.
 
 Blocked / next:
 
