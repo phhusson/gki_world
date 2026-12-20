@@ -150,7 +150,9 @@ static int find_part_by_label(const char *label, char *devout, size_t devsz)
 	glob_t gl;
 	int found = -1;
 
-	if (glob("/sys/block/sd*/sd*/uevent", 0, NULL, &gl) != 0)
+	int r = glob("/sys/block/sd*/sd*/uevent", 0, NULL, &gl);
+	glob("/sys/block/mmcblk*/mmcblk*p*/uevent", r == 0 ? GLOB_APPEND : 0, NULL, &gl);
+	if (gl.gl_pathc == 0)
 		return -1;
 
 	for (size_t i = 0; i < gl.gl_pathc && found < 0; i++) {
