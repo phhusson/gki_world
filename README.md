@@ -66,7 +66,7 @@ entries also support `fastboot flash` from the second stage.
 
 Mainline Linux support by SoC. "Kernel" is the tree the layer is tested
 against and **State** is how far the bring-up goes. "Watchdog" means Linux
-owns the timer; MT6739 and MT6765 keep the second-stage watchdog as the
+owns the timer; MT6765 keeps the second-stage watchdog as the
 recovery path, and Exynos 9820 uses a userspace `/dev/mem` owner rather than a
 mainline driver.
 
@@ -74,7 +74,7 @@ mainline driver.
 |-----|--------|-------|-----|----------|------------------|---------|-------|
 | Amlogic G12A (S905X2) | — | Config only | No | No | No | No | Second stage only; no Linux board tree |
 | HiSilicon Kirin 970 (hi3670) | — | Config only | No | No | No | No | Berkeley board tree still to be written |
-| MediaTek MT6739 | 6.18.y | Userspace | No | No | Yes (eMMC) | WIP | Stock DTB + overlay; sensors, audio capture, VDEC WIP |
+| MediaTek MT6739 | 6.18.y | Userspace | Yes | Yes | Yes (eMMC) | Yes | OVL0/DSI0 KMS (`mm` off-0), PowerVR GE8100 (48/49 Vulkan), deep suspend + RTC/pwrkey wake, audio, cameras, thermal/DVFS |
 | MediaTek MT6765 | 6.18.y | Userspace | Yes | No | Yes (eMMC HS200) | Yes | DSI panel, charger/PMIC, audio, I2C |
 | Qualcomm MSM8909 | 6.18-rc6 | Userspace | Yes | Yes | Yes (eMMC) | Yes | MDP3/DSI, WiFi/BT, modem, GNSS, audio |
 | Qualcomm MSM8916 | — | Config only | No | No | No | No | Device still scaffolded |
@@ -93,7 +93,7 @@ mainline driver.
 | Archos 50f Helium (`ac50fhe`) | MSM8909 | 6.18-rc6 | Userspace | Yes | Yes | Yes (eMMC) | Yes | WiFi/BT, modem, GNSS, audio, sensors |
 | F(x)tec Pro1 (`pro1`) | MSM8998 | v7.3.6 | Userspace | Yes | Yes | Yes (UFS) | No | Touch/NFC/QMI; WiFi/audio/camera/DVFS blocked |
 | Honor View 10 (`berkeley`) | Kirin 970 | — | None | — | — | — | — | Second stage verified; no mainline BKL board tree yet |
-| K-Touch i9 (`i9`) | MT6739 | 6.18.y | Userspace | No | No | Yes (eMMC) | WIP | Stock DTB + overlay; g-sensor/vibrator/ALS, audio capture |
+| K-Touch i9 (`i9`) | MT6739 | 6.18.y | Userspace | Yes | Yes | Yes (eMMC) | Yes | OVL0/DSI0 KMS (48/50/60 Hz, `mm` off-0), GE8100 (48/49 Vulkan), deep suspend + RTC wake, audio (spk/hp/ep/mic), GC2385/GC5025, thermal/DVFS |
 | Samsung Galaxy S10e (`beyond0lte`) | Exynos 9820 | v7.2.0 | Userspace | Yes | Yes* | Yes (UFS) | WIP | Touch/sensors/audio/BT; simpledrm only, panel and modem missing |
 | Samsung Galaxy S24 (`e1s`) | Exynos 2400 | — | None | — | — | — | — | Scaffolded second stage only |
 | Xiaomi Redmi 9A (`dandelion`) | MT6765 | 6.18.y | Userspace | Yes | No | Yes (eMMC HS200) | Yes | DSI panel, charger/PMIC, audio, I2C |
