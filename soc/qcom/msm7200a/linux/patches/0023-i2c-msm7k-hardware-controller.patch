@@ -31,10 +31,10 @@ index fb985769f..281ea1a4f 100644
  obj-$(CONFIG_I2C_RK3X)		+= i2c-rk3x.o
 diff --git a/drivers/i2c/busses/i2c-msm7k.c b/drivers/i2c/busses/i2c-msm7k.c
 new file mode 100644
-index 000000000..7d69d279d
+index 000000000..5bda722e4
 --- /dev/null
 +++ b/drivers/i2c/busses/i2c-msm7k.c
-@@ -0,0 +1,637 @@
+@@ -0,0 +1,646 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A hardware I2C controller driver.
@@ -448,6 +448,10 @@ index 000000000..7d69d279d
 +	u32 status, est = 0;
 +	int i, ret;
 +
++	ret = clk_prepare_enable(i2c->clk);
++	if (ret)
++		return ret;
++
 +	i2c->xfers++;
 +	status = readl(i2c->base + I2C_STATUS);
 +	if (status & I2C_STATUS_RD_BUFFER_FULL)
@@ -469,10 +473,12 @@ index 000000000..7d69d279d
 +					msgs[i].flags, msgs[i].len, ret, est);
 +				msm7k_i2c_hw_reset(i2c);
 +			}
++			clk_disable_unprepare(i2c->clk);
 +			return ret;
 +		}
 +	}
 +
++	clk_disable_unprepare(i2c->clk);
 +	return num;
 +}
 +
@@ -481,6 +487,7 @@ index 000000000..7d69d279d
 +{
 +	struct msm7k_i2c *i2c = dev_get_drvdata(dev);
 +	unsigned int c60 = 0, c61 = 0, oe2 = 0, in2 = 0;
++	u32 st = 0, ctl = 0, r10 = 0;
 +
 +	if (i2c->tlmm_cfg0 && i2c->tlmm_gpio23) {
 +		regmap_write(i2c->tlmm_cfg0, TLMM_CFG0_ADDR, i2c->scl_gpio);
@@ -491,11 +498,17 @@ index 000000000..7d69d279d
 +		regmap_read(i2c->tlmm_gpio23, TLMM_GPIO_IN_2, &in2);
 +	}
 +
++	if (!clk_prepare_enable(i2c->clk)) {
++		st = readl(i2c->base + I2C_STATUS);
++		ctl = readl(i2c->base + I2C_CLK_CTL);
++		r10 = readl(i2c->base + 0x10);
++		clk_disable_unprepare(i2c->clk);
++	}
++
 +	return sysfs_emit(buf,
 +		"status=0x%08x clk_ctl=0x%08x r10=0x%08x cfg60=0x%02x cfg61=0x%02x oe2=0x%08x in2=0x%08x\n"
 +		"xfers=%lu irqs=%lu irq_timeouts=%lu irq_fallbacks=%lu naks=%lu errs=%lu resets=%lu last_err_addr=0x%02x last_err_status=0x%08x\n",
-+		readl(i2c->base + I2C_STATUS), readl(i2c->base + I2C_CLK_CTL),
-+		readl(i2c->base + 0x10),
++		st, ctl, r10,
 +		c60, c61, oe2, in2,
 +		i2c->xfers, i2c->irqs, i2c->irq_timeouts, i2c->irq_fallbacks,
 +		i2c->naks, i2c->errs, i2c->resets,
@@ -576,6 +589,7 @@ index 000000000..7d69d279d
 +	msm7k_i2c_compute_clk_ctl(i2c);
 +	writel(i2c->clk_ctl_val, i2c->base + I2C_CLK_CTL);
 +	usleep_range(1000, 1500);
++	clk_disable_unprepare(i2c->clk);
 +
 +	init_completion(&i2c->done);
 +	i2c->irq = platform_get_irq_optional(pdev, 0);
@@ -607,10 +621,8 @@ index 000000000..7d69d279d
 +	} else {
 +		ret = i2c_add_adapter(&i2c->adap);
 +	}
-+	if (ret) {
-+		clk_disable_unprepare(i2c->clk);
++	if (ret)
 +		return dev_err_probe(dev, ret, "failed to register i2c adapter\n");
-+	}
 +
 +	dev_info(dev, "MSM7200A hardware I2C ready (%u kHz, clk_ctl=0x%04x, %s)\n",
 +		 i2c->bus_freq / 1000, i2c->clk_ctl_val,
@@ -623,14 +635,10 @@ index 000000000..7d69d279d
 +	struct msm7k_i2c *i2c = platform_get_drvdata(pdev);
 +
 +	i2c_del_adapter(&i2c->adap);
-+	clk_disable_unprepare(i2c->clk);
 +}
 +
 +static int msm7k_i2c_suspend(struct device *dev)
 +{
-+	struct msm7k_i2c *i2c = dev_get_drvdata(dev);
-+
-+	clk_disable_unprepare(i2c->clk);
 +	return 0;
 +}
 +
@@ -646,6 +654,7 @@ index 000000000..7d69d279d
 +	msm7k_i2c_set_pins_i2c(i2c);
 +	writel(i2c->clk_ctl_val, i2c->base + I2C_CLK_CTL);
 +	usleep_range(1000, 1500);
++	clk_disable_unprepare(i2c->clk);
 +	return 0;
 +}
 +

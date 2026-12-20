@@ -27,10 +27,10 @@ index 99a820d38..939f4b974 100644
 +obj-$(CONFIG_BATTERY_HTC_RHODIUM)	+= htc_rhodium_battery.o
 diff --git a/drivers/power/supply/htc_rhodium_battery.c b/drivers/power/supply/htc_rhodium_battery.c
 new file mode 100644
-index 000000000..3d34d1b99
+index 000000000..91f238ba2
 --- /dev/null
 +++ b/drivers/power/supply/htc_rhodium_battery.c
-@@ -0,0 +1,562 @@
+@@ -0,0 +1,593 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * HTC Touch Pro2 (Rhodium, MSM7200A) battery and USB charger driver.
@@ -63,7 +63,9 @@ index 000000000..3d34d1b99
 +#include <linux/workqueue.h>
 +
 +extern bool __weak msm7k_usb_gadget_state(bool *bound, bool *configured);
++extern void __weak msm7k_usb_set_vbus(bool online);
 +
++#define SMEM_VBUS_STATUS_OFF	0xfc00c	/* ARM9 PMIC VBUS online (msm7500usbfnhs.dll 0x9fe8) */
 +#define GPIO_OUT_1_OFF		0xc00
 +#define GPIO_OE_1_OFF		0xc08
 +#define GPIO_IN_1_OFF		0xc20
@@ -84,6 +86,7 @@ index 000000000..3d34d1b99
 +struct rhodium_batt {
 +	struct device *dev;
 +	struct htc_dex *dex;
++	struct regmap *smem;
 +	struct regmap *tlmm_gpio1;
 +	struct regmap *tlmm_gpio23;
 +	struct power_supply *batt_psy;
@@ -239,25 +242,38 @@ index 000000000..3d34d1b99
 +	return changed;
 +}
 +
++static bool rhodium_read_vbus_online(struct rhodium_batt *rb)
++{
++	unsigned int val = 0;
++
++	if (rb->smem) {
++		regmap_read(rb->smem, SMEM_VBUS_STATUS_OFF, &val);
++		return val != 0;
++	}
++	return false;
++}
++
 +static void rhodium_chg_poll_work(struct work_struct *work)
 +{
 +	struct rhodium_batt *rb = container_of(work, struct rhodium_batt,
 +					       chg_work.work);
-+	unsigned int in1 = 0;
-+	bool online, changed = false;
++	bool online, changed = false, vbus_changed = false;
 +
-+	regmap_read(rb->tlmm_gpio1, GPIO_IN_1_OFF, &in1);
-+	online = !!(in1 & VBUS_BIT);
++	online = rhodium_read_vbus_online(rb);
 +
 +	mutex_lock(&rb->lock);
 +	if (online != rb->online) {
 +		rb->online = online;
 +		rb->valid = false;
 +		changed = true;
++		vbus_changed = true;
 +	}
 +	if (rhodium_eval_charger_locked(rb, online))
 +		changed = true;
 +	mutex_unlock(&rb->lock);
++
++	if (vbus_changed && msm7k_usb_set_vbus)
++		msm7k_usb_set_vbus(online);
 +
 +	if (changed) {
 +		if (rb->usb_psy)
@@ -272,7 +288,7 @@ index 000000000..3d34d1b99
 +static int rhodium_update_sample(struct rhodium_batt *rb, bool force)
 +{
 +	struct htc_dex_batt_raw raw;
-+	unsigned int in1 = 0;
++	bool online, vbus_changed = false;
 +	int ret;
 +
 +	mutex_lock(&rb->lock);
@@ -288,8 +304,11 @@ index 000000000..3d34d1b99
 +		return ret;
 +	}
 +
-+	regmap_read(rb->tlmm_gpio1, GPIO_IN_1_OFF, &in1);
-+	rb->online = !!(in1 & VBUS_BIT);
++	online = rhodium_read_vbus_online(rb);
++	if (online != rb->online) {
++		rb->online = online;
++		vbus_changed = true;
++	}
 +	rhodium_eval_charger_locked(rb, rb->online);
 +
 +	rb->present = raw.batt_vol != 0;
@@ -303,6 +322,8 @@ index 000000000..3d34d1b99
 +	rb->valid = true;
 +
 +	mutex_unlock(&rb->lock);
++	if (vbus_changed && msm7k_usb_set_vbus)
++		msm7k_usb_set_vbus(online);
 +	return 0;
 +}
 +
@@ -434,16 +455,15 @@ index 000000000..3d34d1b99
 +				union power_supply_propval *val)
 +{
 +	struct rhodium_batt *rb = power_supply_get_drvdata(psy);
-+	unsigned int in1 = 0;
++	bool online;
 +
 +	switch (psp) {
 +	case POWER_SUPPLY_PROP_ONLINE:
-+		regmap_read(rb->tlmm_gpio1, GPIO_IN_1_OFF, &in1);
-+		val->intval = !!(in1 & VBUS_BIT);
++		val->intval = rhodium_read_vbus_online(rb) ? 1 : 0;
 +		return 0;
 +	case POWER_SUPPLY_PROP_USB_TYPE:
-+		regmap_read(rb->tlmm_gpio1, GPIO_IN_1_OFF, &in1);
-+		if (!(in1 & VBUS_BIT))
++		online = rhodium_read_vbus_online(rb);
++		if (!online)
 +			val->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 +		else
 +			val->intval = rb->ac_mode ? POWER_SUPPLY_USB_TYPE_DCP :
@@ -522,6 +542,17 @@ index 000000000..3d34d1b99
 +	rb->dex = htc_dex_get(&pdev->dev);
 +	if (IS_ERR(rb->dex))
 +		return PTR_ERR(rb->dex);
++
++	{
++		struct device_node *smem_np =
++			of_find_compatible_node(NULL, NULL, "qcom,msm7200a-smem");
++		if (smem_np) {
++			rb->smem = syscon_node_to_regmap(smem_np);
++			if (IS_ERR(rb->smem))
++				rb->smem = NULL;
++			of_node_put(smem_np);
++		}
++	}
 +
 +	rb->tlmm_gpio1 = syscon_regmap_lookup_by_phandle(pdev->dev.of_node,
 +							 "qcom,tlmm-gpio1");

@@ -1,0 +1,63 @@
+HTC Touch Pro2 (Rhodium, Qualcomm MSM7200A) — cpuidle (WFI / WFI-TCXO / Idle PC-NO-XO) & Idle Power Optimization Evidence
+Date: 2026-12-20
+Kernel: Linux 6.18.65-dirty (#138 -> #141/#142, armv6l, CONFIG_CPU_IDLE=y, menu governor)
+
+1. Summary of Changes
+---------------------
+- MSM7200A cpuidle driver (`arch/arm/mach-qcom/pm-msm7200a.c`, `drivers/clocksource/timer-qcom-msm7k.c`,
+  `drivers/gpio/gpio-msm7200a.c`):
+  * State 0 (`WFI`): plain ARM11 `dsb + wfi` (never sets `A11S_CLK_SLEEP_EN=0x7f` which gates CSR/DGT).
+  * State 1 (`WFI-TCXO`): glitch-free dual-bank `A11S_CLK_SEL` switch down to 19.2 MHz TCXO (when ACPU <= 256 MHz,
+    respecting the 256 MHz single-step limit) + safe `A11S_CLK_SLEEP_EN BIT(0)` (`wfi_sleep_en_mask=1`, verified monotonic).
+  * State 2 (`PC-NO-XO`): WinCE/XDAndroid-style Idle Apps Power Collapse (`limit_sleep=1`, TCXO/display/Wi-Fi on),
+    saving/restoring full VIC state, programming SMEM wakeup bitmaps (`0xef55c..0xef58c`) for all enabled GPIO IRQs,
+    setting WinCE-verified `SMSM_INT_INFO` bits (`BIT(9)` ADSP + `BIT(18)` GPIO + `BIT(22/23)` TSSC), guarding against
+    active non-wake peripherals (`I2C_NS`, `GLBL_CLK_ENA` GRP/SDCC2/USB_HS), and reprogramming `DGT_MATCH_VAL` strictly
+    after VIC restore with a future-check loop.
+- Idle peripheral clock & bus gating:
+  * `qcom-msm7k-grp`: gates 122.88 MHz `grp_clk` OFF unless `/dev/msm7k-grp` is open.
+  * `i2c-msm7k`: gates 19.2 MHz `i2c_clk` OFF outside active I2C transfers (`clk_summary`: `0 0 N`).
+  * `clk-msm7200a` + `qcom-mdp2`: lowers 122.88 MHz OPP AXI vote to `axi_lvl=1` (61.44 MHz) while adding refcounted
+    `msm7200a_axi_vote(true/false)` around MDP2 frame transfers (held 100 ms after DMA2 idle) so MDP2 never underflows.
+  * `qcom-mdp2`: uses `drm_crtc_vblank_on_config()` with `offdelay_ms=50` so `qcom-mdp2-te` (GPIO 97) drops from 62 Hz
+    continuous spam to ~1-2 Hz on static display.
+  * `mmci` (`variant_qcom`) + `&sdcc1`: enabled `.supports_sdio_irq = true` + `cap-sdio-irq;` (verified `BIT(22)`
+    `MCI_ST_SDIOIT` from WinCE `sdhcwln.dll` `0x8a20..0x8a78`), eliminating 100 Hz `ksdioirqd/mmc0` SDIO polling.
+  * `brcmfmac`: sets `pm2_sleep_ret = 50` ms (vs 200 ms FW default) and `bcn_li_dtim = 3` in `PM_FAST`.
+  * `htc_rhodium_battery` + `ci_hdrc_usb2`: switched VBUS detection from GPIO 28 (verified from `battery.dll` `0x697c` to be
+    `MAIN_BATTERY_PRESENT`) to real ARM9 PMIC VBUS word SMEM `0x01ffc00c` (verified from `msm7500usbfnhs.dll` `0x9fe8`),
+    power-gating `usb_hs_clk` (64 MHz) and gating `gkiw-adbd` via udev when unplugged.
+
+2. Live Verification Results (Kernel #141, unplugged on battery, backlight=1, screen on, Wi-Fi connected)
+--------------------------------------------------------------------------------------------------------
+- Boot & hardware state:
+  usb_online=0  adbd=off  usb_pm=suspended  bl=1
+  mmc0/caps=0x40000109 (MMC_CAP_SDIO_IRQ active)
+  clk_summary: usb_hs_clk=N, i2c_clk=N, grp_clk=N, sdc2_clk=N
+  qcom-mdp2-te: 62 Hz -> 1.2 Hz (311/5s -> 6/5s)
+  mmci-pl18x (sdcc1 Wi-Fi): 72 Hz -> 18 Hz (no 100 Hz ksdioirqd polling)
+  msm7k_dgt: 170 Hz -> 9.8 Hz
+
+- Silent zero-fork, zero-SSH-traffic A/B idle measurement (`bl=1`, `ondemand`):
+  Baseline (#136, no cpuidle): ~250-300 mA
+  WFI-TCXO only (#141, PC-NO-XO off):
+    s=1 curr=-227000uA volt=3817000uV freq=122880
+    s=2 curr=-228000uA volt=3817000uV freq=384000
+    s=3 curr=-304000uA volt=3806000uV freq=528000
+    s=4 curr=-241000uA volt=3815000uV freq=384000
+    s=5 curr=-227000uA volt=3816000uV freq=122880
+    (quiet dip observed: -159000uA between Wi-Fi bursts)
+
+  PC-NO-XO enabled (#141, idle_pc_max_ms=500, 93-96% collapsed duty cycle):
+    s=1 curr=-200000uA volt=3815000uV freq=122880 pc=160 st2_us=30700858
+    s=2 curr=-210000uA volt=3808000uV freq=122880 pc=174 st2_us=33424743
+    s=3 curr=-210000uA volt=3814000uV freq=122880 pc=189 st2_us=36142325
+    s=4 curr=-214000uA volt=3816000uV freq=122880 pc=199 st2_us=38891103
+    s=5 curr=-208000uA volt=3815000uV freq=122880 pc=210 st2_us=41783538
+    s=6 curr=-210000uA volt=3816000uV freq=122880 pc=219 st2_us=44642861
+  (219+ consecutive hardware idle Apps Power Collapses, 2.7-2.9 s collapsed per 3.0 s window,
+   exact monotonic wall-clock time, display/Wi-Fi/SSH/input fully responsive; awake-instant ADC
+   reads 200-210 mA at 122.88 MHz with true collapsed-average lower.)
+
+- Kernel #142 built & staged to `/boot/2ndstage/zImage` with `PC-NO-XO` enabled by default and
+  `GLBL_CLK_ENA` busy guard (`GRP | SDC2_H | USB_HS`).

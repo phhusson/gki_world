@@ -38,10 +38,10 @@ index b32a2597d..b329b8091 100644
  obj-$(CONFIG_SENSORS_APDS990X)	+= apds990x.o
 diff --git a/drivers/misc/qcom-msm7k-grp.c b/drivers/misc/qcom-msm7k-grp.c
 new file mode 100644
-index 000000000..ff450976f
+index 000000000..50f211a03
 --- /dev/null
 +++ b/drivers/misc/qcom-msm7k-grp.c
-@@ -0,0 +1,629 @@
+@@ -0,0 +1,680 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A 2D/3D Graphics Processor (GRP / ATI Imageon 0x5130) driver.
@@ -164,6 +164,7 @@ index 000000000..ff450976f
 +	void __iomem *regs;
 +	void __iomem *imem;
 +	struct clk *clk;
++	int open_cnt;
 +	struct miscdevice miscdev;
 +	struct mutex lock;
 +
@@ -547,8 +548,43 @@ index 000000000..ff450976f
 +			       vma->vm_page_prot);
 +}
 +
++static int grp_open(struct inode *inode, struct file *file)
++{
++	struct msm7k_grp *g = container_of(file->private_data,
++					   struct msm7k_grp, miscdev);
++	int ret = 0;
++
++	mutex_lock(&g->lock);
++	if (g->open_cnt == 0 && g->clk) {
++		ret = clk_prepare_enable(g->clk);
++		if (!ret)
++			grp_hw_init_rb(g, g->use_imem_rb ? 0x00020000U :
++				       (GRP_GPU_START + GRP_RB_OFFSET));
++	}
++	if (!ret)
++		g->open_cnt++;
++	mutex_unlock(&g->lock);
++	return ret;
++}
++
++static int grp_release(struct inode *inode, struct file *file)
++{
++	struct msm7k_grp *g = container_of(file->private_data,
++					   struct msm7k_grp, miscdev);
++
++	mutex_lock(&g->lock);
++	if (g->open_cnt > 0 && --g->open_cnt == 0 && g->clk) {
++		writel(0, g->regs + GRP_REG_CP_CSQ_CNTL);
++		clk_disable_unprepare(g->clk);
++	}
++	mutex_unlock(&g->lock);
++	return 0;
++}
++
 +static const struct file_operations grp_fops = {
 +	.owner = THIS_MODULE,
++	.open = grp_open,
++	.release = grp_release,
 +	.unlocked_ioctl = grp_ioctl,
 +	.mmap = grp_mmap,
 +};
@@ -579,9 +615,14 @@ index 000000000..ff450976f
 +	if (IS_ERR(g->imem))
 +		g->imem = NULL;
 +
-+	g->clk = devm_clk_get_optional_enabled(dev, NULL);
++	g->clk = devm_clk_get_optional(dev, NULL);
 +	if (IS_ERR(g->clk))
 +		return PTR_ERR(g->clk);
++	if (g->clk) {
++		ret = clk_prepare_enable(g->clk);
++		if (ret)
++			return ret;
++	}
 +
 +	g->chip_id = readl(g->regs + GRP_REG_CHIP_ID);
 +	if ((g->chip_id >> 16) != 0x5130)
@@ -632,6 +673,12 @@ index 000000000..ff450976f
 +		 readl(g->regs + GRP_REG_CP_ME_CNTL),
 +		 readl(g->regs + GRP_REG_RBBM_STATUS));
 +
++	/* Gate off 122.88 MHz GPU clock until /dev/msm7k-grp is opened */
++	if (g->clk) {
++		writel(0, g->regs + GRP_REG_CP_CSQ_CNTL);
++		clk_disable_unprepare(g->clk);
++	}
++
 +	g->miscdev.minor = MISC_DYNAMIC_MINOR;
 +	g->miscdev.name = "msm7k-grp";
 +	g->miscdev.fops = &grp_fops;
@@ -649,7 +696,11 @@ index 000000000..ff450976f
 +	struct msm7k_grp *g = platform_get_drvdata(pdev);
 +
 +	misc_deregister(&g->miscdev);
-+	writel(0, g->regs + GRP_REG_CP_CSQ_CNTL);
++	if (g->open_cnt > 0 && g->clk) {
++		writel(0, g->regs + GRP_REG_CP_CSQ_CNTL);
++		clk_disable_unprepare(g->clk);
++		g->open_cnt = 0;
++	}
 +	dma_free_coherent(g->dev, g->alloc_size, g->alloc_cpu, g->alloc_dma);
 +}
 +

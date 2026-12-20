@@ -120,10 +120,10 @@ index 000000000..f4d85827a
 +MACHINE_END
 diff --git a/arch/arm/mach-qcom/pm-msm7200a.c b/arch/arm/mach-qcom/pm-msm7200a.c
 new file mode 100644
-index 000000000..7b23c072a
+index 000000000..35f9cb90a
 --- /dev/null
 +++ b/arch/arm/mach-qcom/pm-msm7200a.c
-@@ -0,0 +1,566 @@
+@@ -0,0 +1,988 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A (ARM1136EJ-S) idle clock gating and deep sleep
@@ -150,14 +150,17 @@ index 000000000..7b23c072a
 + */
 +
 +#include <linux/bits.h>
++#include <linux/cpuidle.h>
 +#include <linux/delay.h>
 +#include <linux/init.h>
 +#include <linux/io.h>
 +#include <linux/irqflags.h>
++#include <linux/math64.h>
 +#include <linux/moduleparam.h>
 +#include <linux/of.h>
 +#include <linux/of_address.h>
 +#include <linux/suspend.h>
++#include <linux/tick.h>
 +#include <asm/barrier.h>
 +#include <asm/cacheflush.h>
 +#include <asm/memory.h>
@@ -165,22 +168,40 @@ index 000000000..7b23c072a
 +
 +#define MSM7K_VIC_PA			0xc0000000
 +#define MSM7K_CSR_PA			0xc0100000
++#define MSM7K_CLK_CTL_PA		0xa8600000
 +#define MSM7K_SMEM_PA			0x01f00000
 +#define MSM7K_SMEM_SIZE			0x00100000
 +
++#define CLK_CTL_GLBL_CLK_ENA		0x000
++#define CLK_CTL_GLBL_BUSY_MASK		(BIT(3) | BIT(8) | BIT(25)) /* GRP, SDC2_H, USB_HS */
++#define CLK_CTL_I2C_NS			0x068
++#define CLK_CTL_I2C_NS_EN		BIT(9)
++
 +#define VIC_INT_SELECT0			0x00
++#define VIC_INT_SELECT1			0x04
 +#define VIC_INT_EN0			0x10
++#define VIC_INT_EN1			0x14
 +#define VIC_INT_ENCLEAR0		0x20
 +#define VIC_INT_ENCLEAR1		0x24
 +#define VIC_INT_TYPE0			0x40
++#define VIC_INT_TYPE1			0x44
++#define VIC_INT_POLARITY0		0x50
++#define VIC_INT_POLARITY1		0x54
 +#define VIC_INT_MASTEREN		0x64
++#define VIC_CONFIG			0x68
 +#define VIC_IRQ_STATUS0			0x80
 +#define VIC_IRQ_STATUS1			0x84
 +#define VIC_FIQ_STATUS0			0x90
 +#define VIC_FIQ_STATUS1			0x94
 +#define VIC_INT_CLEAR0			0xb0
++#define VIC_INT_CLEAR1			0xb4
 +#define VIC_IRQ_A9_M2A_5		BIT(5)
 +#define VIC_IRQ_A9_M2A_6		BIT(6)
++
++extern void msm7k_dgt_idle_save(void);
++extern bool msm7k_dgt_idle_restore(bool collapsed, u32 approx_us);
++extern int msm7200a_gpio_idle_prepare(void);
++extern void msm7200a_gpio_idle_restore(void);
 +
 +#define CSR_DGT_ENABLE			0x018
 +#define CSR_A11S_CLK_CNTL_PLL		0x100
@@ -225,6 +246,7 @@ index 000000000..7b23c072a
 +
 +static void __iomem *pm_csr;
 +static void __iomem *pm_vic;
++static void __iomem *pm_clk_ctl;
 +static void __iomem *pm_smem;
 +static resource_size_t pm_smem_size;
 +
@@ -248,6 +270,32 @@ index 000000000..7b23c072a
 +module_param(limit_sleep, uint, 0644);
 +MODULE_PARM_DESC(limit_sleep,
 +		 "SMEM SMSM_LIMIT_SLEEP for mem (1=PC no XO off [default], 0=PC+XO off)");
++
++static unsigned int wfi_sleep_en_mask = 1;
++module_param(wfi_sleep_en_mask, uint, 0644);
++MODULE_PARM_DESC(wfi_sleep_en_mask,
++		 "CSR A11S_CLK_SLEEP_EN bits for WFI-TCXO (default 1 = A11S core gate)");
++
++static unsigned int idle_pc_min_ms = 50;
++module_param(idle_pc_min_ms, uint, 0644);
++MODULE_PARM_DESC(idle_pc_min_ms,
++		 "Minimum predicted sleep (ms) to enter idle PC-NO-XO (default 50)");
++
++static unsigned int idle_pc_max_ms = 250;
++module_param(idle_pc_max_ms, uint, 0644);
++MODULE_PARM_DESC(idle_pc_max_ms,
++		 "Maximum ARM9 sleep timer (ms) during idle PC-NO-XO (0=uncapped, default 250)");
++
++static unsigned long wfi_tcxo_count;
++module_param(wfi_tcxo_count, ulong, 0444);
++static unsigned long idle_pc_count;
++module_param(idle_pc_count, ulong, 0444);
++static unsigned long idle_pc_aborted;
++module_param(idle_pc_aborted, ulong, 0444);
++static unsigned long idle_pc_gpt_ok;
++module_param(idle_pc_gpt_ok, ulong, 0444);
++static unsigned int idle_pc_last_pending;
++module_param(idle_pc_last_pending, uint, 0444);
 +
 +static void __iomem *msm7k_smem_item(unsigned int id, u32 *out_size)
 +{
@@ -634,6 +682,373 @@ index 000000000..7b23c072a
 +	.enter = msm7k_suspend_enter,
 +};
 +
++#ifdef CONFIG_CPU_IDLE
++static inline void msm7k_cpu_wfi(void)
++{
++	asm volatile(
++		"mov r0, #0\n"
++		"mcr p15, 0, r0, c7, c10, 4\n"
++		"mcr p15, 0, r0, c7, c0, 4\n"
++		: : : "r0", "memory");
++}
++
++static void msm7k_do_wfi_cg(void)
++{
++	/*
++	 * Plain ARM11 WFI without touching A11S_CLK_SLEEP_EN: setting 0x7f
++	 * in A11S_CLK_SLEEP_EN gates the CSR/DGT 19.2 MHz timer clock during
++	 * WFI and freezes kernel timekeeping/timers.
++	 */
++	msm7k_cpu_wfi();
++}
++
++static unsigned long msm7k_a11s_src_rate(u32 src)
++{
++	switch (src & 7U) {
++	case 0:
++		return 19200000;
++	case 1:
++		return 768000000;
++	case 2:
++		return 1056000000;
++	case 3:
++		return 864000000;
++	case 4:
++		return 245760000;
++	default:
++		return 0;
++	}
++}
++
++static void msm7k_do_wfi_tcxo(void)
++{
++	u32 sel, cntl, bank, src, div, sleep_en = 0, mask;
++	unsigned long rate;
++
++	sel = readl_relaxed(pm_csr + CSR_A11S_CLK_SEL);
++	cntl = readl_relaxed(pm_csr + CSR_A11S_CLK_CNTL_PLL);
++	bank = (sel & 1U) ? (cntl & 0x7fU) : ((cntl >> 8) & 0x7fU);
++	src = (bank >> 4) & 7U;
++	div = (bank & 0xfU) + 1U;
++	rate = msm7k_a11s_src_rate(src) / div;
++
++	/*
++	 * Respect the MSM7200A 256 MHz single-step ACPU frequency delta limit:
++	 * drop to 19.2 MHz TCXO only when current ACPU rate <= 256 MHz
++	 * (e.g. ondemand idle 122.88 MHz / 245.76 MHz).
++	 */
++	if (rate == 0 || rate <= 19200000 || rate > 256000000) {
++		msm7k_do_wfi_cg();
++		return;
++	}
++
++	/*
++	 * Program the inactive PLL bank to TCXO (src=0, div=0) and switch
++	 * glitch-free without touching AHB divider (keeps AHB <= 9.6 MHz
++	 * during WFI and avoids any AHB glitch across the 5 us ramp).
++	 */
++	cntl = (cntl & 0x0000ffffU) | 0x00640000U;
++	if (!(sel & 1U)) {
++		cntl &= ~0x007fU;
++		writel_relaxed(cntl, pm_csr + CSR_A11S_CLK_CNTL_PLL);
++		writel_relaxed(sel | 1U, pm_csr + CSR_A11S_CLK_SEL);
++	} else {
++		cntl &= ~0x7f00U;
++		writel_relaxed(cntl, pm_csr + CSR_A11S_CLK_CNTL_PLL);
++		writel_relaxed(sel & ~1U, pm_csr + CSR_A11S_CLK_SEL);
++	}
++
++	wfi_tcxo_count++;
++
++	mask = wfi_sleep_en_mask & 0x7fU;
++	if (mask) {
++		sleep_en = readl_relaxed(pm_csr + CSR_A11S_CLK_SLEEP_EN);
++		writel_relaxed(sleep_en | mask, pm_csr + CSR_A11S_CLK_SLEEP_EN);
++	}
++	msm7k_cpu_wfi();
++	if (mask)
++		writel_relaxed(sleep_en & ~mask, pm_csr + CSR_A11S_CLK_SLEEP_EN);
++
++	/* Switch back to the untouched original PLL bank */
++	writel_relaxed(sel, pm_csr + CSR_A11S_CLK_SEL);
++	udelay(10);
++}
++
++static int msm7k_cpuidle_wfi_cg(struct cpuidle_device *dev,
++				struct cpuidle_driver *drv, int index)
++{
++	msm7k_do_wfi_cg();
++	return index;
++}
++
++static int msm7k_cpuidle_wfi_tcxo(struct cpuidle_device *dev,
++				  struct cpuidle_driver *drv, int index)
++{
++	msm7k_do_wfi_tcxo();
++	return index;
++}
++
++static int msm7k_cpuidle_pc_no_xo(struct cpuidle_device *dev,
++				  struct cpuidle_driver *drv, int index)
++{
++	u32 *tramp = (u32 *)phys_to_virt(PHYS_OFFSET);
++	u32 saved_tramp[7];
++	u32 v_sel[2], v_en[2], v_type[2], v_pol[2], v_cfg, v_master;
++	u32 saved_clk_cntl, saved_vote = 0, type0;
++	u32 clk_pll, clk_sel, ahb_div, src_div, src_sel;
++	u32 apps, modem = 0, bootflag, idle_wake, sleep_ticks, sleep_us;
++	ktime_t sleep_len, delta_next;
++	s64 sleep_ms;
++	int elapsed, ret;
++
++	sleep_len = tick_nohz_get_sleep_length(&delta_next);
++	sleep_ms = ktime_to_ms(sleep_len);
++	if (sleep_ms < (s64)idle_pc_min_ms) {
++		msm7k_do_wfi_tcxo();
++		return 1;
++	}
++	if (idle_pc_max_ms && sleep_ms > (s64)idle_pc_max_ms)
++		sleep_ms = idle_pc_max_ms;
++	if (sleep_ms > 60000)
++		sleep_ms = 60000;
++
++	/*
++	 * Bail cleanly if any VIC IRQ is pending or a non-wakeup-capable
++	 * peripheral (I2C, microSD SDCC2, 3D GPU, or USB HS) is active.
++	 */
++	if (readl_relaxed(pm_vic + VIC_IRQ_STATUS0) ||
++	    readl_relaxed(pm_vic + VIC_IRQ_STATUS1) ||
++	    (pm_clk_ctl && ((readl_relaxed(pm_clk_ctl + CLK_CTL_I2C_NS) &
++			     CLK_CTL_I2C_NS_EN) ||
++			    (readl_relaxed(pm_clk_ctl + CLK_CTL_GLBL_CLK_ENA) &
++			     CLK_CTL_GLBL_BUSY_MASK)))) {
++		idle_pc_aborted++;
++		msm7k_do_wfi_tcxo();
++		return 1;
++	}
++
++	if (msm7200a_gpio_idle_prepare()) {
++		idle_pc_aborted++;
++		msm7k_do_wfi_tcxo();
++		return 1;
++	}
++
++	/* Save full VIC state (syscore does not run in cpuidle) */
++	v_sel[0] = readl_relaxed(pm_vic + VIC_INT_SELECT0);
++	v_sel[1] = readl_relaxed(pm_vic + VIC_INT_SELECT1);
++	v_en[0] = readl_relaxed(pm_vic + VIC_INT_EN0);
++	v_en[1] = readl_relaxed(pm_vic + VIC_INT_EN1);
++	v_type[0] = readl_relaxed(pm_vic + VIC_INT_TYPE0);
++	v_type[1] = readl_relaxed(pm_vic + VIC_INT_TYPE1);
++	v_pol[0] = readl_relaxed(pm_vic + VIC_INT_POLARITY0);
++	v_pol[1] = readl_relaxed(pm_vic + VIC_INT_POLARITY1);
++	v_cfg = readl_relaxed(pm_vic + VIC_CONFIG);
++	v_master = readl_relaxed(pm_vic + VIC_INT_MASTEREN);
++
++	/* Match WinCE SetSMSMWakeupMask(idle): ADSP + GPIO + TSSC if enabled */
++	idle_wake = SMSM_WAKEUP_MASK_DEFAULT;
++	if (v_en[0] & BIT(30))
++		idle_wake |= BIT(22);
++	if (v_en[0] & BIT(31))
++		idle_wake |= BIT(23);
++
++	sleep_ticks = (u32)div_u64((u64)sleep_ms * 32768ULL, 1000U);
++	sleep_us = (u32)sleep_ms * 1000U;
++
++	/* Save current ARM11 PLL source/dividers */
++	clk_sel = readl_relaxed(pm_csr + CSR_A11S_CLK_SEL);
++	clk_pll = readl_relaxed(pm_csr + CSR_A11S_CLK_CNTL_PLL);
++	ahb_div = (clk_sel >> 1) & 0x3U;
++	if (clk_sel & BIT(0)) {
++		src_div = clk_pll & 0xfU;
++		src_sel = (clk_pll >> 4) & 0xfU;
++	} else {
++		src_div = (clk_pll >> 8) & 0xfU;
++		src_sel = (clk_pll >> 12) & 0xfU;
++	}
++	saved_clk_cntl = readl_relaxed(pm_csr + CSR_A11S_CLK_CNTL);
++
++	if (smsm_int_info) {
++		writel_relaxed(idle_wake, smsm_int_info);
++		writel_relaxed(0, smsm_int_info + 4);
++	}
++	if (smsm_sleep_delay)
++		writel_relaxed(sleep_ticks, smsm_sleep_delay);
++	if (smsm_limit_sleep)
++		writel_relaxed(1, smsm_limit_sleep);
++
++	msm7k_dgt_idle_save();
++
++	memcpy(saved_tramp, tramp, sizeof(saved_tramp));
++	tramp[0] = 0xe3a00000;
++	tramp[1] = 0xee070f17;
++	tramp[2] = 0xee080f17;
++	tramp[3] = 0xee0f0f92;
++	tramp[4] = 0xee070f9a;
++	tramp[5] = 0xe51ff004;
++	tramp[6] = __pa_symbol(cpu_resume_arm);
++	flush_icache_range((unsigned long)tramp,
++			   (unsigned long)tramp + sizeof(saved_tramp));
++
++	bootflag = readl_relaxed(pm_smem + SMEM_SPL_BOOTFLAG_OFF);
++	writel_relaxed(bootflag | SPL_BOOTFLAG_PC_RESUME,
++		       pm_smem + SMEM_SPL_BOOTFLAG_OFF);
++
++	local_fiq_disable();
++
++	writel_relaxed(~0U, pm_vic + VIC_INT_ENCLEAR0);
++	writel_relaxed(~0U, pm_vic + VIC_INT_ENCLEAR1);
++	type0 = readl_relaxed(pm_vic + VIC_INT_TYPE0);
++	writel_relaxed(type0 | VIC_IRQ_A9_M2A_6, pm_vic + VIC_INT_TYPE0);
++	writel_relaxed(VIC_IRQ_A9_M2A_5 | VIC_IRQ_A9_M2A_6,
++		       pm_vic + VIC_INT_CLEAR0);
++	writel_relaxed(VIC_IRQ_A9_M2A_6, pm_vic + VIC_INT_SELECT0);
++	writel_relaxed(VIC_IRQ_A9_M2A_6, pm_vic + VIC_INT_EN0);
++	writel_relaxed(BIT(1), pm_vic + VIC_INT_MASTEREN);
++
++	apps = readl_relaxed(smsm_apps_state);
++	apps = (apps & ~SMSM_RUN) | SMSM_SLEEP;
++	writel_relaxed(apps, smsm_apps_state);
++	msm7k_ring_smsm();
++
++	for (elapsed = 0; elapsed < 50000; elapsed += 10) {
++		modem = readl_relaxed(smsm_modem_state);
++		if (modem & SMSM_MODEM_SLEEP_ACK_MASK)
++			break;
++		udelay(10);
++	}
++
++	if (!(modem & SMSM_MODEM_SLEEP_ACK_MASK)) {
++		ret = 1;
++	} else {
++		u32 vote = readl_relaxed(pm_smem + SMEM_APPS_SLEEP_VOTE_OFF);
++
++		writeb_relaxed(HTC_DEX_CMD_ENTER_SLEEP,
++			       pm_smem + SMEM_DEX_COMMAND_OFF);
++		writel_relaxed(readl_relaxed(pm_smem + SMEM_DEX_SERIAL_OFF) + 1,
++			       pm_smem + SMEM_DEX_SERIAL_OFF);
++		saved_vote = vote & APPS_SLEEP_VOTE_MASK;
++		writel_relaxed(vote & ~APPS_SLEEP_VOTE_MASK,
++			       pm_smem + SMEM_APPS_SLEEP_VOTE_OFF);
++		udelay(500);
++		writel_relaxed(VIC_IRQ_A9_M2A_5 | VIC_IRQ_A9_M2A_6,
++			       pm_vic + VIC_INT_CLEAR0);
++		wmb();
++		ret = cpu_suspend(0, msm7k_pc_finisher);
++		vote = readl_relaxed(pm_smem + SMEM_APPS_SLEEP_VOTE_OFF);
++		writel_relaxed(vote | saved_vote,
++			       pm_smem + SMEM_APPS_SLEEP_VOTE_OFF);
++	}
++
++	asm volatile("mcr p15, 0, %0, c15, c2, 4" : : "r"(0));
++	/* Re-enable DGT immediately for udelay(); reprogram DGT_MATCH after VIC restore */
++	writel_relaxed(BIT(0), pm_csr + CSR_DGT_ENABLE);
++	if (ret == 0) {
++		msm7k_restore_a11s_clk(ahb_div, src_div, src_sel);
++		idle_pc_count++;
++	} else {
++		idle_pc_aborted++;
++	}
++	msm7k_set_pc_clkgate(false, saved_clk_cntl);
++	writel_relaxed(bootflag & ~SPL_BOOTFLAG_PC_RESUME,
++		       pm_smem + SMEM_SPL_BOOTFLAG_OFF);
++	memcpy(tramp, saved_tramp, sizeof(saved_tramp));
++	flush_icache_range((unsigned long)tramp,
++			   (unsigned long)tramp + sizeof(saved_tramp));
++
++	if (ret == 0) {
++		apps = readl_relaxed(smsm_apps_state);
++		apps = (apps & ~SMSM_SLEEP) | SMSM_PC_EXIT;
++		writel_relaxed(apps, smsm_apps_state);
++		msm7k_ring_smsm();
++
++		for (elapsed = 0; elapsed < 500000; elapsed++) {
++			if (!(readl_relaxed(smsm_modem_state) &
++			      SMSM_MODEM_SLEEPING))
++				break;
++			cpu_relax();
++		}
++
++		apps = readl_relaxed(smsm_apps_state);
++		apps = (apps & ~SMSM_PC_EXIT) | SMSM_RUN;
++		writel_relaxed(apps, smsm_apps_state);
++		msm7k_ring_smsm();
++	} else {
++		apps = readl_relaxed(smsm_apps_state);
++		writel_relaxed(apps | SMSM_SLEEPEXIT, smsm_apps_state);
++		msm7k_ring_smsm();
++
++		for (elapsed = 0; elapsed < 500000; elapsed++) {
++			if (readl_relaxed(smsm_modem_state) & SMSM_SLEEPEXIT)
++				break;
++			cpu_relax();
++		}
++
++		apps = readl_relaxed(smsm_apps_state);
++		apps = (apps & ~(SMSM_SLEEP | SMSM_SLEEPEXIT)) | SMSM_RUN;
++		writel_relaxed(apps, smsm_apps_state);
++		msm7k_ring_smsm();
++	}
++
++	if (smsm_int_info)
++		idle_pc_last_pending = readl_relaxed(smsm_int_info + 4);
++
++	/* Restore full VIC state without clearing pending non-DEM IRQs */
++	writel_relaxed(~0U, pm_vic + VIC_INT_ENCLEAR0);
++	writel_relaxed(~0U, pm_vic + VIC_INT_ENCLEAR1);
++	writel_relaxed(VIC_IRQ_A9_M2A_5 | VIC_IRQ_A9_M2A_6,
++		       pm_vic + VIC_INT_CLEAR0);
++	writel_relaxed(v_sel[0], pm_vic + VIC_INT_SELECT0);
++	writel_relaxed(v_sel[1], pm_vic + VIC_INT_SELECT1);
++	writel_relaxed(v_type[0], pm_vic + VIC_INT_TYPE0);
++	writel_relaxed(v_type[1], pm_vic + VIC_INT_TYPE1);
++	writel_relaxed(v_pol[0], pm_vic + VIC_INT_POLARITY0);
++	writel_relaxed(v_pol[1], pm_vic + VIC_INT_POLARITY1);
++	writel_relaxed(v_cfg, pm_vic + VIC_CONFIG);
++	writel_relaxed(v_en[0], pm_vic + VIC_INT_EN0);
++	writel_relaxed(v_en[1], pm_vic + VIC_INT_EN1);
++	writel_relaxed(v_master, pm_vic + VIC_INT_MASTEREN);
++
++	/* Re-arm DGT clocksource + match AFTER VIC IRQ 8 is unmasked */
++	if (msm7k_dgt_idle_restore(ret == 0, sleep_us) && ret == 0)
++		idle_pc_gpt_ok++;
++
++	msm7200a_gpio_idle_restore();
++	local_fiq_enable();
++
++	return (ret == 0) ? index : 1;
++}
++
++static struct cpuidle_driver msm7200a_cpuidle_driver = {
++	.name = "msm7200a_idle",
++	.owner = THIS_MODULE,
++	.states = {
++		[0] = {
++			.name = "WFI",
++			.desc = "ARM11 WFI",
++			.exit_latency = 2,
++			.target_residency = 10,
++			.enter = msm7k_cpuidle_wfi_cg,
++		},
++		[1] = {
++			.name = "WFI-TCXO",
++			.desc = "ARM11 19.2 MHz TCXO WFI",
++			.exit_latency = 100,
++			.target_residency = 500,
++			.enter = msm7k_cpuidle_wfi_tcxo,
++		},
++		[2] = {
++			.name = "PC-NO-XO",
++			.desc = "ARM11 Idle PC (TCXO on)",
++			.exit_latency = 3000,
++			.target_residency = 50000,
++			.enter = msm7k_cpuidle_pc_no_xo,
++		},
++	},
++	.state_count = 3,
++};
++#endif
++
 +static int __init msm7200a_pm_init(void)
 +{
 +	struct device_node *smem_np;
@@ -656,6 +1071,7 @@ index 000000000..7b23c072a
 +
 +	pm_csr = ioremap(MSM7K_CSR_PA, 0x500);
 +	pm_vic = ioremap(MSM7K_VIC_PA, 0x1000);
++	pm_clk_ctl = ioremap(MSM7K_CLK_CTL_PA, 0x100);
 +	if (!pm_csr || !pm_vic || !pm_smem) {
 +		pr_err("msm7200a-pm: failed to map CSR/VIC/SMEM\n");
 +		return -ENOMEM;
@@ -684,6 +1100,12 @@ index 000000000..7b23c072a
 +	}
 +
 +	suspend_set_ops(&msm7k_suspend_ops);
++#ifdef CONFIG_CPU_IDLE
++	if (cpuidle_register(&msm7200a_cpuidle_driver, NULL))
++		pr_warn("msm7200a-pm: failed to register cpuidle driver\n");
++	else
++		pr_info("msm7200a-pm: cpuidle registered (WFI, WFI-TCXO, PC-NO-XO)\n");
++#endif
 +	pr_info("msm7200a-pm: ready (standby + mem power-collapse, apps=0x%08x modem=0x%08x)\n",
 +		readl_relaxed(smsm_apps_state),
 +		readl_relaxed(smsm_modem_state));

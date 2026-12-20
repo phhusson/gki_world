@@ -30,10 +30,10 @@ index 61ec08404..24da03e83 100644
  obj-$(CONFIG_COMMON_CLK_SI544)		+= clk-si544.o
 diff --git a/drivers/clk/clk-msm7200a.c b/drivers/clk/clk-msm7200a.c
 new file mode 100644
-index 000000000..38d15dee9
+index 000000000..d26b613e4
 --- /dev/null
 +++ b/drivers/clk/clk-msm7200a.c
-@@ -0,0 +1,1178 @@
+@@ -0,0 +1,1208 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A CLK_CTL (0xa8600000) SDCC clock provider.
@@ -132,11 +132,10 @@ index 000000000..38d15dee9
 +	{  61440000, 1, 4, 3, 0, 1, 0 },
 +	{  81920000, 1, 4, 2, 1, 2, 0 },
 +	/*
-+	 * Keep AXI/EBI1 at level 3 (160 MHz) for active cpufreq OPPs so 192 MHz
-+	 * fast-mode PMDH MDDI scanout (58 Hz) never underruns EBI1 mid-frame
-+	 * when ondemand idles ACPU down to 122.88/245.76 MHz.
++	 * Drop AXI/EBI1 to 61.44 MHz (level 1) at 122.88 MHz idle OPP to save
++	 * idle power; active OPPs (245.76..528 MHz) hold level 3 (160 MHz).
 +	 */
-+	{ 122880000, 1, 4, 1, 1, 3, 3 },
++	{ 122880000, 1, 4, 1, 1, 3, 1 },
 +	{ 245760000, 1, 4, 0, 2, 4, 3 },
 +	{ 256000000, 2, 1, 2, 1, 5, 3 },
 +	{ 384000000, 2, 1, 1, 2, 6, 3 },
@@ -214,7 +213,10 @@ index 000000000..38d15dee9
 +	int cur_idx;
 +	int cur_axi_lvl;
 +	int axi_floor;
++	int axi_vote_count;
 +};
++
++static struct msm7200a_clk_acpu *msm7200a_acpu_inst;
 +
 +struct msm7200a_clk_ahb {
 +	struct clk_hw hw;
@@ -441,11 +443,15 @@ index 000000000..38d15dee9
 +static int msm7200a_set_axi_resource(struct msm7200a_clk_acpu *acpu, int level)
 +{
 +	struct msm7k_rpc *rpc;
++	int floor;
 +	u32 arg;
 +	int ret;
 +
-+	if (level < acpu->axi_floor)
-+		level = acpu->axi_floor;
++	floor = acpu->axi_floor;
++	if (acpu->axi_vote_count > 0 && floor < 3)
++		floor = 3;
++	if (level < floor)
++		level = floor;
 +	if (level == acpu->cur_axi_lvl)
 +		return 0;
 +
@@ -462,6 +468,29 @@ index 000000000..38d15dee9
 +		acpu->cur_axi_lvl = level;
 +	return ret;
 +}
++
++void msm7200a_axi_vote(bool high);
++void msm7200a_axi_vote(bool high)
++{
++	struct msm7200a_clk_acpu *acpu = msm7200a_acpu_inst;
++
++	if (!acpu)
++		return;
++
++	mutex_lock(&acpu->dvfs_lock);
++	if (high) {
++		acpu->axi_vote_count++;
++		if (acpu->axi_vote_count == 1)
++			msm7200a_set_axi_resource(acpu, 3);
++	} else if (acpu->axi_vote_count > 0) {
++		acpu->axi_vote_count--;
++		if (acpu->axi_vote_count == 0)
++			msm7200a_set_axi_resource(acpu,
++						  msm7200a_acpu_opps[acpu->cur_idx].axi_lvl);
++	}
++	mutex_unlock(&acpu->dvfs_lock);
++}
++EXPORT_SYMBOL_GPL(msm7200a_axi_vote);
 +
 +static int msm7200a_set_vdd_plevel(void __iomem *a11s, u8 plevel)
 +{
@@ -1156,6 +1185,7 @@ index 000000000..38d15dee9
 +		cc->acpu.lock = &cc->lock;
 +		cc->acpu.cur_axi_lvl = -1;
 +		boot_acpu = msm7200a_acpu_read_rate(cc->a11s, &cc->acpu.cur_idx);
++		msm7200a_acpu_inst = &cc->acpu;
 +
 +		init.name = "acpu_clk";
 +		init.ops = &msm7200a_acpu_ops;
@@ -1243,10 +1273,10 @@ index ec296fa14..a46ab1bc1 100644
  obj-$(CONFIG_GPIO_ZYNQMP_MODEPIN)	+= gpio-zynqmp-modepin.o
 diff --git a/drivers/gpio/gpio-msm7200a.c b/drivers/gpio/gpio-msm7200a.c
 new file mode 100644
-index 000000000..6e2001733
+index 000000000..39f1b4ebf
 --- /dev/null
 +++ b/drivers/gpio/gpio-msm7200a.c
-@@ -0,0 +1,804 @@
+@@ -0,0 +1,920 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A TLMM GPIO & pinmux driver.
@@ -1333,6 +1363,8 @@ index 000000000..6e2001733
 +#endif
 +	spinlock_t lock;
 +};
++
++static struct msm7200a_gpio *msm7200a_gpio_inst;
 +
 +static const struct msm7200a_gpio_bank *msm7200a_find_bank(unsigned int gpio,
 +							   u32 *bit)
@@ -1872,6 +1904,118 @@ index 000000000..6e2001733
 +};
 +#endif
 +
++int msm7200a_gpio_idle_prepare(void);
++int msm7200a_gpio_idle_prepare(void)
++{
++	struct msm7200a_gpio *mg = msm7200a_gpio_inst;
++	u32 wake_enable[MSM7200A_SMEM_WAKE_WORDS] = {};
++	u32 wake_detect[MSM7200A_SMEM_WAKE_WORDS] = {};
++	u32 wake_polarity[MSM7200A_SMEM_WAKE_WORDS] = {};
++	int i;
++
++	if (!mg || !mg->smem)
++		return 0;
++
++	if (!mg->smem_base_saved) {
++		for (i = 0; i < MSM7200A_SMEM_WAKE_WORDS; i++)
++			regmap_read(mg->smem,
++				    MSM7200A_SMEM_WAKE_ENABLE + i * 4,
++				    &mg->smem_wake_base[i]);
++		mg->smem_base_saved = true;
++	}
++
++	for (i = 0; i < MSM7200A_SMEM_WAKE_WORDS; i++) {
++		wake_enable[i] = mg->smem_wake_base[i];
++		regmap_read(mg->smem, MSM7200A_SMEM_WAKE_DETECT + i * 4,
++			    &wake_detect[i]);
++		regmap_read(mg->smem, MSM7200A_SMEM_WAKE_POLARITY + i * 4,
++			    &wake_polarity[i]);
++	}
++
++	for (i = 0; i < ARRAY_SIZE(msm7200a_banks); i++) {
++		const struct msm7200a_gpio_bank *b = &msm7200a_banks[i];
++		struct regmap *rm = msm7200a_bank_rm(mg, b);
++		unsigned int en = 0, stat = 0, edge = 0, pos = 0, in_val = 0;
++		unsigned int gpio;
++
++		if (!msm7200a_bank_irq_ready(mg, b))
++			continue;
++
++		regmap_read(rm, b->int_en, &en);
++		if (!en)
++			continue;
++
++		regmap_read(rm, b->int_stat, &stat);
++		if (stat & en)
++			return -EBUSY;
++
++		regmap_read(rm, b->int_edge, &edge);
++		regmap_read(rm, b->int_pos, &pos);
++		regmap_read(rm, b->in_off, &in_val);
++
++		for (gpio = b->start; gpio <= b->end; gpio++) {
++			u32 bit = BIT(gpio - b->start);
++			bool cur_high, g_edge, g_pos;
++			unsigned int w = gpio >> 5;
++			u32 sb = BIT(gpio & 31);
++
++			if (!(en & bit))
++				continue;
++
++			cur_high = !!(in_val & bit);
++			g_edge = !!(edge & bit);
++			g_pos = !!(pos & bit);
++
++			if (test_bit(gpio, mg->dual_edge)) {
++				g_edge = false;
++				g_pos = !cur_high;
++			} else if (g_edge) {
++				if (g_pos && !cur_high) {
++					g_edge = false;
++					g_pos = true;
++				} else if (!g_pos && cur_high) {
++					g_edge = false;
++					g_pos = false;
++				}
++			}
++
++			wake_enable[w] |= sb;
++			if (g_edge)
++				wake_detect[w] |= sb;
++			else
++				wake_detect[w] &= ~sb;
++			if (g_pos)
++				wake_polarity[w] |= sb;
++			else
++				wake_polarity[w] &= ~sb;
++		}
++	}
++
++	for (i = 0; i < MSM7200A_SMEM_WAKE_WORDS; i++) {
++		regmap_write(mg->smem, MSM7200A_SMEM_WAKE_ENABLE + i * 4,
++			     wake_enable[i]);
++		regmap_write(mg->smem, MSM7200A_SMEM_WAKE_DETECT + i * 4,
++			     wake_detect[i]);
++		regmap_write(mg->smem, MSM7200A_SMEM_WAKE_POLARITY + i * 4,
++			     wake_polarity[i]);
++	}
++	return 0;
++}
++
++void msm7200a_gpio_idle_restore(void);
++void msm7200a_gpio_idle_restore(void)
++{
++	struct msm7200a_gpio *mg = msm7200a_gpio_inst;
++	int i;
++
++	if (!mg || !mg->smem || !mg->smem_base_saved)
++		return;
++
++	for (i = 0; i < MSM7200A_SMEM_WAKE_WORDS; i++)
++		regmap_write(mg->smem, MSM7200A_SMEM_WAKE_ENABLE + i * 4,
++			     mg->smem_wake_base[i]);
++}
++
 +static void msm7200a_gpio_irq_handler(struct irq_desc *desc)
 +{
 +	struct gpio_chip *gc = irq_desc_get_handler_data(desc);
@@ -2016,6 +2160,8 @@ index 000000000..6e2001733
 +	if (ret)
 +		return ret;
 +
++	msm7200a_gpio_inst = mg;
++
 +#ifdef CONFIG_PM_SLEEP
 +	if (mg->irq_group1 > 0 || mg->irq_group2 > 0) {
 +		mg->syscore.ops = &msm7200a_gpio_syscore_ops;
@@ -2052,10 +2198,18 @@ index 000000000..6e2001733
 +MODULE_DESCRIPTION("Qualcomm MSM7200A TLMM GPIO controller");
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/mmc/host/mmci.c b/drivers/mmc/host/mmci.c
-index 416bdb184..3a8c54582 100644
+index 416bdb184..6017800a5 100644
 --- a/drivers/mmc/host/mmci.c
 +++ b/drivers/mmc/host/mmci.c
-@@ -685,6 +685,32 @@ static u32 mmci_get_dctrl_cfg(struct mmci_host *host)
+@@ -364,6 +364,7 @@ static struct variant_data variant_qcom = {
+ 	.irq_pio_mask		= MCI_IRQ_PIO_MASK,
+ 	.start_err		= MCI_STARTBITERR,
+ 	.opendrain		= MCI_ROD,
++	.supports_sdio_irq	= true,
+ 	.init			= qcom_variant_init,
+ };
+ 
+@@ -685,6 +686,32 @@ static u32 mmci_get_dctrl_cfg(struct mmci_host *host)
  	return MCI_DPSM_ENABLE | mmci_dctrl_blksz(host);
  }
  
@@ -2088,7 +2242,7 @@ index 416bdb184..3a8c54582 100644
  static u32 ux500v2_get_dctrl_cfg(struct mmci_host *host)
  {
  	return MCI_DPSM_ENABLE | (host->data->blksz << 16);
-@@ -838,6 +864,7 @@ struct mmci_dmae_priv {
+@@ -838,6 +865,7 @@ struct mmci_dmae_priv {
  	struct dma_chan	*rx_channel;
  	struct dma_chan	*tx_channel;
  	struct dma_async_tx_descriptor	*desc_current;
@@ -2096,7 +2250,7 @@ index 416bdb184..3a8c54582 100644
  	struct mmci_dmae_next next_data;
  };
  
-@@ -923,10 +950,10 @@ void mmci_dmae_release(struct mmci_host *host)
+@@ -923,10 +951,10 @@ void mmci_dmae_release(struct mmci_host *host)
  {
  	struct mmci_dmae_priv *dmae = host->dma_priv;
  
@@ -2109,7 +2263,7 @@ index 416bdb184..3a8c54582 100644
  	dmae->rx_channel = dmae->tx_channel = NULL;
  }
  
-@@ -978,6 +1005,28 @@ void mmci_dmae_finalize(struct mmci_host *host, struct mmc_data *data)
+@@ -978,6 +1006,28 @@ void mmci_dmae_finalize(struct mmci_host *host, struct mmc_data *data)
  		udelay(10);
  	}
  
@@ -2138,7 +2292,7 @@ index 416bdb184..3a8c54582 100644
  	/*
  	 * Check to see whether we still have some data left in the FIFO -
  	 * this catches DMA controllers which are unable to monitor the
-@@ -1004,6 +1053,7 @@ void mmci_dmae_finalize(struct mmci_host *host, struct mmc_data *data)
+@@ -1004,6 +1054,7 @@ void mmci_dmae_finalize(struct mmci_host *host, struct mmc_data *data)
  	host->dma_in_progress = false;
  	dmae->cur = NULL;
  	dmae->desc_current = NULL;
@@ -2146,7 +2300,7 @@ index 416bdb184..3a8c54582 100644
  }
  
  /* prepares DMA channel and DMA descriptor, returns non-zero on failure */
-@@ -1106,14 +1156,17 @@ int mmci_dmae_prep_data(struct mmci_host *host,
+@@ -1106,14 +1157,17 @@ int mmci_dmae_prep_data(struct mmci_host *host,
  int mmci_dmae_start(struct mmci_host *host, unsigned int *datactrl)
  {
  	struct mmci_dmae_priv *dmae = host->dma_priv;

@@ -53,10 +53,10 @@ index 000000000..6bdeb7018
 +obj-$(CONFIG_DRM_QCOM_MDP2) += qcom-mdp2.o
 diff --git a/drivers/gpu/drm/mdp2/qcom-mdp2.c b/drivers/gpu/drm/mdp2/qcom-mdp2.c
 new file mode 100644
-index 000000000..195795f9c
+index 000000000..869e0d440
 --- /dev/null
 +++ b/drivers/gpu/drm/mdp2/qcom-mdp2.c
-@@ -0,0 +1,1848 @@
+@@ -0,0 +1,1886 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A MDP 3.0.7 (0x00000307) DRM/KMS driver.
@@ -115,6 +115,8 @@ index 000000000..195795f9c
 +#include <drm/drm_probe_helper.h>
 +#include <drm/drm_simple_kms_helper.h>
 +#include <drm/drm_vblank.h>
++
++extern void __weak msm7200a_axi_vote(bool high);
 +
 +/* MDP core & tear-check registers (0xaa200000, verified from disptools.dll 0x10016458) */
 +#define MDP_SYNC_CONFIG_0		0x00000
@@ -308,6 +310,8 @@ index 000000000..195795f9c
 +	struct completion dma_done;
 +	struct completion ppp_done;
 +	bool dma_busy;
++	bool axi_voted;
++	struct delayed_work axi_release_work;
 +
 +	/* Double-buffered 480x800 RGB565 PPP composition target */
 +	void *comp_cpu[2];
@@ -1153,8 +1157,14 @@ index 000000000..195795f9c
 +		mutex_unlock(&mdp->hw_lock);
 +	}
 +
-+	if (mdp->te_irq > 0)
-+		drm_crtc_vblank_on(crtc);
++	if (mdp->te_irq > 0) {
++		const struct drm_vblank_crtc_config vcfg = {
++			.offdelay_ms = 50,
++			.disable_immediate = false,
++		};
++
++		drm_crtc_vblank_on_config(crtc, &vcfg);
++	}
 +}
 +
 +static void qcom_mdp2_crtc_atomic_disable(struct drm_crtc *crtc,
@@ -1192,6 +1202,10 @@ index 000000000..195795f9c
 +
 +	if (crtc->state->active && (prim_on || ovl_on)) {
 +		mutex_lock(&mdp->hw_lock);
++		if (!mdp->axi_voted && msm7200a_axi_vote) {
++			msm7200a_axi_vote(true);
++			mdp->axi_voted = true;
++		}
 +
 +		if (prim_on && !ovl_on && qcom_mdp2_is_direct_dma2(mdp, pst)) {
 +			struct drm_rect damage;
@@ -1249,6 +1263,9 @@ index 000000000..195795f9c
 +		}
 +
 +		mutex_unlock(&mdp->hw_lock);
++		if (mdp->axi_voted)
++			mod_delayed_work(system_wq, &mdp->axi_release_work,
++					 msecs_to_jiffies(100));
 +	}
 +
 +	if (crtc->state->event) {
@@ -1562,6 +1579,20 @@ index 000000000..195795f9c
 +	return ret;
 +}
 +
++static void qcom_mdp2_axi_release_work(struct work_struct *work)
++{
++	struct qcom_mdp2 *mdp = container_of(work, struct qcom_mdp2,
++					     axi_release_work.work);
++
++	mutex_lock(&mdp->hw_lock);
++	qcom_mdp2_wait_dma_idle_locked(mdp);
++	if (mdp->axi_voted && msm7200a_axi_vote) {
++		msm7200a_axi_vote(false);
++		mdp->axi_voted = false;
++	}
++	mutex_unlock(&mdp->hw_lock);
++}
++
 +static void qcom_mdp2_reset_work(struct work_struct *work)
 +{
 +	struct qcom_mdp2 *mdp = container_of(to_delayed_work(work),
@@ -1815,6 +1846,9 @@ index 000000000..195795f9c
 +			return ret;
 +	}
 +
++	INIT_DELAYED_WORK(&mdp->axi_release_work, qcom_mdp2_axi_release_work);
++	INIT_DELAYED_WORK(&mdp->reset_work, qcom_mdp2_reset_work);
++
 +	drm_mode_config_reset(drm);
 +	platform_set_drvdata(pdev, drm);
 +
@@ -1824,7 +1858,6 @@ index 000000000..195795f9c
 +
 +	drm_client_setup_with_fourcc(drm, DRM_FORMAT_RGB565);
 +
-+	INIT_DELAYED_WORK(&mdp->reset_work, qcom_mdp2_reset_work);
 +	return 0;
 +}
 +
@@ -1834,6 +1867,11 @@ index 000000000..195795f9c
 +	struct qcom_mdp2 *mdp = drm_to_mdp2(drm);
 +
 +	cancel_delayed_work_sync(&mdp->reset_work);
++	cancel_delayed_work_sync(&mdp->axi_release_work);
++	if (mdp->axi_voted && msm7200a_axi_vote) {
++		msm7200a_axi_vote(false);
++		mdp->axi_voted = false;
++	}
 +	g_mdp2 = NULL;
 +	drm_dev_unregister(drm);
 +	drm_atomic_helper_shutdown(drm);
