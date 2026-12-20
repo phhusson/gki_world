@@ -232,7 +232,7 @@ for rp in /sys/class/remoteproc/remoteproc*; do
 	fi
 done
 i=0
-while [ ! -e /sys/class/net/wlan0 ] && [ "$i" -lt 50 ]; do
+while [ ! -e /sys/class/net/wlan0 ] && [ "$i" -lt 150 ]; do
 	usleep 100000
 	i=$((i + 1))
 done

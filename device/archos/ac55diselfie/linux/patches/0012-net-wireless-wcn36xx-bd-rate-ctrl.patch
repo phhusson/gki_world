@@ -1,0 +1,18 @@
+diff --git a/drivers/net/wireless/ath/wcn36xx/txrx.c b/drivers/net/wireless/ath/wcn36xx/txrx.c
+index 882699879..71c5fa697 100644
+--- a/drivers/net/wireless/ath/wcn36xx/txrx.c
++++ b/drivers/net/wireless/ath/wcn36xx/txrx.c
+@@ -531,7 +531,12 @@ static void wcn36xx_set_tx_data(struct wcn36xx_tx_bd *bd,
+ 	bool is_data_qos = ieee80211_is_data_qos(hdr->frame_control);
+ 	u16 tid = 0;
+ 
+-	bd->bd_rate = WCN36XX_BD_RATE_DATA;
++	/* On WCN3620 (CNSS-PR-4-0-00317, API 1.5.1.2), WCN36XX_BD_RATE_DATA (0)
++	 * and WCN36XX_BD_RATE_MGMT (2) drop QoS data frames over the air;
++	 * WCN36XX_BD_RATE_CTRL (3) transmits reliably with full MCS rate ctrl.
++	 */
++	bd->bd_rate = (wcn->rf_id == RF_IRIS_WCN3620) ?
++		WCN36XX_BD_RATE_CTRL : WCN36XX_BD_RATE_DATA;
+ 
+ 	/*
+ 	 * For not unicast frames mac80211 will not set sta pointer so use
