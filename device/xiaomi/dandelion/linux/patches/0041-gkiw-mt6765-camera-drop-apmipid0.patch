@@ -1,0 +1,29 @@
+From: gki_world
+Subject: [PATCH] media: mt6765-cam: do not claim/disable DSI MIPID0 26 MHz clock
+
+CLK_APMIXED_MIPID0_26M (apmipid0) is the DSI display TX D-PHY 26 MHz
+reference clock, not a camera CSI clock. Disabling it in
+cam_clks_disable() after a capture drops display EMI bandwidth from
+~594 MB/s to ~268 MB/s and triggers flickering horizontal barcode bars
+on fbcon.
+
+---
+--- a/drivers/media/platform/mediatek/mt6765-cam.c
++++ b/drivers/media/platform/mediatek/mt6765-cam.c
+@@ -974,7 +974,6 @@
+ 	CLK_MM_SMI_CAM,
+ 	CLK_APMIPI0,
+ 	CLK_APMIPI1,
+-	CLK_APMIPID0,
+ 	CLK_I2C,
+ 	CLK_I2C_DMA,
+ 	CLK_NUM,
+@@ -983,7 +982,7 @@
+ static const char * const cam_clk_names[CLK_NUM] = {
+ 	"mclk", "mclk_src", "seninf_sel", "seninf_src", "camtm_sel",
+ 	"cam", "camtg", "seninf", "camsv0", "camsv1", "camsv2",
+-	"larb3", "mm_smi_cam", "apmipi0", "apmipi1", "apmipid0",
++	"larb3", "mm_smi_cam", "apmipi0", "apmipi1",
+ 	"i2c", "i2c_dma",
+ };
+ 
