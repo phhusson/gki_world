@@ -77,7 +77,7 @@ mainline driver.
 | Amlogic G12A (S905X2) | — | Config only | No | No | No | No | Second stage only; no Linux board tree |
 | HiSilicon Kirin 970 (hi3670) | — | Config only | No | No | No | No | Berkeley board tree still to be written |
 | MediaTek MT6739 | 6.18.y | Userspace | Yes | Yes | Yes (eMMC) | Yes | OVL0/DSI0 KMS (`mm` off-0), PowerVR GE8100 (48/49 Vulkan), deep suspend + RTC/pwrkey wake, audio, cameras, thermal/DVFS |
-| MediaTek MT6765 | 6.18.y | Userspace | Yes | No | Yes (eMMC HS200) | Yes | DSI panel, charger/PMIC, audio, I2C |
+| MediaTek MT6765 | 6.18.y | Userspace | Yes | No | Yes (eMMC HS400) | Yes | DSI panel, PowerVR GE8320 (49/49 Vulkan, 57.8k+ dEQP-VK pass), charger/PMIC, audio, I2C, cameras, thermal/DVFS, M4U IOMMU, 2 GiB RAM |
 | Qualcomm MSM7200A | 6.18.y | Userspace | Yes | Yes | Yes (NAND RO) | Yes | MDP3/MDDI KMS (48–81 Hz QMS), Imageon 3D GPU, ADM DMA, hw I2C/TLMM IRQ, DVFS/SVS, cpuidle PC-NO-XO + deep Power Collapse, QDSP5 audio/offload/VDEC/VENC, VFE cameras, SMD/modem/GNSS |
 | Qualcomm MSM8909 | 6.18-rc6 | Userspace | Yes | Yes | Yes (eMMC) | Yes | MDP3/DSI, WiFi/BT, modem, GNSS, audio |
 | Qualcomm MSM8916 | — | Config only | No | No | No | No | Device still scaffolded |
@@ -102,7 +102,7 @@ mainline driver.
 | K-Touch i9 (`i9`) | MT6739 | 6.18.y | Userspace | Yes | Yes | Yes (eMMC) | Yes | OVL0/DSI0 KMS (48/50/60 Hz, `mm` off-0), GE8100 (48/49 Vulkan), deep suspend + RTC wake, audio (spk/hp/ep/mic), GC2385/GC5025, thermal/DVFS |
 | Samsung Galaxy S10e (`beyond0lte`) | Exynos 9820 | v7.2.0 | Userspace | Yes | Yes* | Yes (UFS) | WIP | Touch/sensors/audio/BT; simpledrm only, panel and modem missing |
 | Samsung Galaxy S24 (`e1s`) | Exynos 2400 | — | None | — | — | — | — | Scaffolded second stage only |
-| Xiaomi Redmi 9A (`dandelion`) | MT6765 | 6.18.y | Userspace | Yes | No | Yes (eMMC HS200) | Yes | DSI panel, charger/PMIC, audio, I2C |
+| Xiaomi Redmi 9A (`dandelion`) | MT6765 | 6.18.y | Userspace | Yes | No | Yes (eMMC HS400) | Yes | DSI panel, PowerVR GE8320 (49/49 Vulkan, 57.8k+ dEQP-VK pass), charger/PMIC, audio, I2C, cameras, thermal/DVFS, M4U IOMMU, 2 GiB RAM |
 
 ## Kernel targets
 
