@@ -1,0 +1,250 @@
+From: gki_world
+Subject: [PATCH] soc: mediatek: mt6739-emi-bwmon: add MT6765 register layout
+
+---
+--- a/drivers/soc/mediatek/mt6739-emi-bwmon.c
++++ b/drivers/soc/mediatek/mt6739-emi-bwmon.c
+@@ -21,16 +21,7 @@
+ 
+ #define EMI_BMEN	0x400
+ #define EMI_BCNT	0x408
+-#define EMI_TACT	0x410
+-#define EMI_WACT	0x418
+-#define EMI_TSCT	0x420
+-#define EMI_WSCT	0x428
+-#define EMI_BACT	0x430
+ #define EMI_MSEL	0x440
+-#define EMI_WSCT2	0x458
+-#define EMI_WSCT3	0x460
+-#define EMI_MSEL2	0x468
+-#define EMI_WSCT4	0x4b0
+ #define EMI_BMEN2	0x4e8
+ #define EMI_BMRW0	0x4f8
+ 
+@@ -39,22 +30,69 @@
+ #define EMI_BMEN_R	BIT(8)
+ #define EMI_BMEN_W	BIT(9)
+ 
+-/* Each EMI bus monitor word count represents 8 bytes (64-bit word). */
+-#define EMI_WORD_BYTES	8ULL
+-
+-static const char * const mt6739_emi_masters[8] = {
+-	"apmcu",
+-	"mm",
+-	"mdmcu",
+-	"mdhw",
+-	"perisys",
+-	"gpu",
+-	"connsys",
+-	"apmcu2",
++struct emi_bwmon_cfg {
++	u32 tact;
++	u32 wact;
++	u32 tsct;
++	u32 wsct[4];
++	u32 msel2;
++	u32 bmen_rw;
++	u64 word_bytes;
++	const char * const masters[8];
++	u8 live_m[4];
++};
++
++static const struct emi_bwmon_cfg mt6739_emi_cfg = {
++	.tact = 0x410,
++	.wact = 0x418,
++	.tsct = 0x420,
++	.wsct = { 0x428, 0x458, 0x460, 0x4b0 },
++	.msel2 = 0x468,
++	.bmen_rw = EMI_BMEN_R | EMI_BMEN_W,
++	.word_bytes = 8ULL,
++	.masters = {
++		"apmcu",
++		"mm",
++		"mdmcu",
++		"mdhw",
++		"perisys",
++		"gpu",
++		"connsys",
++		"apmcu2",
++	},
++	.live_m = { BIT(0), BIT(1), BIT(5),
++		    BIT(2) | BIT(3) | BIT(4) | BIT(6) | BIT(7) },
++};
++
++static const struct emi_bwmon_cfg mt6765_emi_cfg = {
++	.tact = 0x410,
++	/*
++	 * Use EMI_WACT (0x420) for tsct so total reports word/beat bandwidth
++	 * rather than transaction count (0x418).
++	 */
++	.tsct = 0x420,
++	.wact = 0x420,
++	.wsct = { 0x428, 0x458, 0x460, 0x464 },
++	.msel2 = 0x468,
++	.bmen_rw = EMI_BMEN_R,
++	.word_bytes = 16ULL,
++	.masters = {
++		"mp0",
++		"mp1",
++		"mm0",
++		"md_mm",
++		"md_dma",
++		"mm1",
++		"gpu",
++		"peri",
++	},
++	.live_m = { BIT(0) | BIT(1), BIT(2) | BIT(5), BIT(6),
++		    BIT(3) | BIT(4) | BIT(7) },
+ };
+ 
+ struct mt6739_emi_bwmon {
+ 	void __iomem *base;
++	const struct emi_bwmon_cfg *cfg;
+ 	struct mutex lock;
+ 	unsigned int sample_ms;
+ };
+@@ -71,7 +109,8 @@
+ 				 unsigned int ms,
+ 				 struct emi_window_res *res)
+ {
+-	u32 bmen_cfg = ((u32)m0 << 16) | EMI_BMEN_R | EMI_BMEN_W;
++	const struct emi_bwmon_cfg *cfg = bm->cfg;
++	u32 bmen_cfg = ((u32)m0 << 16) | cfg->bmen_rw;
+ 	u32 tsct0, bcnt0, w0[4];
+ 	u32 tsct1, bcnt1, w1[4];
+ 	ktime_t t0, t1;
+@@ -82,15 +121,15 @@
+ 	udelay(20);
+ 
+ 	writel((u32)m1 | ((u32)m2 << 16), bm->base + EMI_MSEL);
+-	writel((u32)m3, bm->base + EMI_MSEL2);
++	writel((u32)m3, bm->base + cfg->msel2);
+ 	writel(0xffffffffU, bm->base + EMI_BMRW0);
+ 
+ 	bcnt0 = readl(bm->base + EMI_BCNT);
+-	tsct0 = readl(bm->base + EMI_TSCT);
+-	w0[0] = readl(bm->base + EMI_WSCT);
+-	w0[1] = readl(bm->base + EMI_WSCT2);
+-	w0[2] = readl(bm->base + EMI_WSCT3);
+-	w0[3] = readl(bm->base + EMI_WSCT4);
++	tsct0 = readl(bm->base + cfg->tsct);
++	w0[0] = readl(bm->base + cfg->wsct[0]);
++	w0[1] = readl(bm->base + cfg->wsct[1]);
++	w0[2] = readl(bm->base + cfg->wsct[2]);
++	w0[3] = readl(bm->base + cfg->wsct[3]);
+ 
+ 	t0 = ktime_get();
+ 	writel(bmen_cfg | EMI_BMEN_EN, bm->base + EMI_BMEN);
+@@ -101,11 +140,11 @@
+ 	t1 = ktime_get();
+ 
+ 	bcnt1 = readl(bm->base + EMI_BCNT);
+-	tsct1 = readl(bm->base + EMI_TSCT);
+-	w1[0] = readl(bm->base + EMI_WSCT);
+-	w1[1] = readl(bm->base + EMI_WSCT2);
+-	w1[2] = readl(bm->base + EMI_WSCT3);
+-	w1[3] = readl(bm->base + EMI_WSCT4);
++	tsct1 = readl(bm->base + cfg->tsct);
++	w1[0] = readl(bm->base + cfg->wsct[0]);
++	w1[1] = readl(bm->base + cfg->wsct[1]);
++	w1[2] = readl(bm->base + cfg->wsct[2]);
++	w1[3] = readl(bm->base + cfg->wsct[3]);
+ 
+ 	writel(0, bm->base + EMI_BMEN);
+ 
+@@ -118,9 +157,10 @@
+ 	res->wsct[3] = w1[3] - w0[3];
+ }
+ 
+-static u64 words_to_mbps_x10(u32 words, u64 elapsed_us)
+-{
+-	return div64_u64((u64)words * EMI_WORD_BYTES * 10ULL, elapsed_us);
++static u64 words_to_mbps_x10(const struct emi_bwmon_cfg *cfg,
++			     u32 words, u64 elapsed_us)
++{
++	return div64_u64((u64)words * cfg->word_bytes * 10ULL, elapsed_us);
+ }
+ 
+ static ssize_t sample_ms_show(struct device *dev,
+@@ -172,12 +212,12 @@
+ 	mutex_unlock(&bm->lock);
+ 
+ 	for (i = 0; i < 4; i++) {
+-		m_x10[i] = words_to_mbps_x10(r_lo.wsct[i], r_lo.elapsed_us);
+-		m_x10[i + 4] = words_to_mbps_x10(r_hi.wsct[i], r_hi.elapsed_us);
++		m_x10[i] = words_to_mbps_x10(bm->cfg, r_lo.wsct[i], r_lo.elapsed_us);
++		m_x10[i + 4] = words_to_mbps_x10(bm->cfg, r_hi.wsct[i], r_hi.elapsed_us);
+ 	}
+ 
+-	total_x10 = (words_to_mbps_x10(r_lo.tsct, r_lo.elapsed_us) +
+-		     words_to_mbps_x10(r_hi.tsct, r_hi.elapsed_us)) / 2;
++	total_x10 = (words_to_mbps_x10(bm->cfg, r_lo.tsct, r_lo.elapsed_us) +
++		     words_to_mbps_x10(bm->cfg, r_hi.tsct, r_hi.elapsed_us)) / 2;
+ 	emi_mhz = div64_u64((u64)r_lo.bcnt + r_hi.bcnt,
+ 			    r_lo.elapsed_us + r_hi.elapsed_us);
+ 
+@@ -191,7 +231,7 @@
+ 		u64 pct_x10 = total_x10 ? div64_u64(m_x10[i] * 1000ULL, total_x10) : 0;
+ 
+ 		len += sysfs_emit_at(buf, len, "M%d %-8s %6llu.%llu MB/s (%3llu.%llu%%)\n",
+-				     i, mt6739_emi_masters[i],
++				     i, bm->cfg->masters[i],
+ 				     m_x10[i] / 10, m_x10[i] % 10,
+ 				     pct_x10 / 10, pct_x10 % 10);
+ 	}
+@@ -208,17 +248,17 @@
+ 	u64 tot, cpu, mm, gpu, other, emi_mhz;
+ 
+ 	mutex_lock(&bm->lock);
+-	/* Single atomic window: M0=apmcu, M1=mm, M5=gpu, rest=other */
+-	mt6739_emi_measure_4(bm, BIT(0), BIT(1), BIT(5),
+-			     BIT(2) | BIT(3) | BIT(4) | BIT(6) | BIT(7),
++	mt6739_emi_measure_4(bm,
++			     bm->cfg->live_m[0], bm->cfg->live_m[1],
++			     bm->cfg->live_m[2], bm->cfg->live_m[3],
+ 			     bm->sample_ms, &r);
+ 	mutex_unlock(&bm->lock);
+ 
+-	tot = words_to_mbps_x10(r.tsct, r.elapsed_us);
+-	cpu = words_to_mbps_x10(r.wsct[0], r.elapsed_us);
+-	mm = words_to_mbps_x10(r.wsct[1], r.elapsed_us);
+-	gpu = words_to_mbps_x10(r.wsct[2], r.elapsed_us);
+-	other = words_to_mbps_x10(r.wsct[3], r.elapsed_us);
++	tot = words_to_mbps_x10(bm->cfg, r.tsct, r.elapsed_us);
++	cpu = words_to_mbps_x10(bm->cfg, r.wsct[0], r.elapsed_us);
++	mm = words_to_mbps_x10(bm->cfg, r.wsct[1], r.elapsed_us);
++	gpu = words_to_mbps_x10(bm->cfg, r.wsct[2], r.elapsed_us);
++	other = words_to_mbps_x10(bm->cfg, r.wsct[3], r.elapsed_us);
+ 	emi_mhz = div64_u64(r.bcnt, r.elapsed_us);
+ 
+ 	return sysfs_emit(buf,
+@@ -248,6 +288,10 @@
+ 	if (!bm)
+ 		return -ENOMEM;
+ 
++	bm->cfg = of_device_get_match_data(&pdev->dev);
++	if (!bm->cfg)
++		bm->cfg = &mt6739_emi_cfg;
++
+ 	bm->base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(bm->base))
+ 		return PTR_ERR(bm->base);
+@@ -256,13 +300,15 @@
+ 	bm->sample_ms = 100;
+ 	platform_set_drvdata(pdev, bm);
+ 
+-	dev_info(&pdev->dev, "MT6739 EMI bus monitor ready (8 masters)\n");
++	dev_info(&pdev->dev, "MTK EMI bus monitor ready (8 masters, %lluB/beat)\n",
++		 bm->cfg->word_bytes);
+ 	return 0;
+ }
+ 
+ static const struct of_device_id mt6739_emi_bwmon_of_match[] = {
+-	{ .compatible = "mediatek,mt6739-emi" },
+-	{ .compatible = "mediatek,emi" },
++	{ .compatible = "mediatek,mt6739-emi", .data = &mt6739_emi_cfg },
++	{ .compatible = "mediatek,mt6765-emi", .data = &mt6765_emi_cfg },
++	{ .compatible = "mediatek,emi", .data = &mt6739_emi_cfg },
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, mt6739_emi_bwmon_of_match);
