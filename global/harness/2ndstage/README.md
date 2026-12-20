@@ -513,7 +513,20 @@ global/harness/2ndstage/host/gkiw-fastboot pstore \
 # to keep it alive.  Pet once, or loop every few seconds; stop petting and the
 # target resets back to the first stage.
 global/harness/2ndstage/host/gkiw-fastboot --serial <serial> pet --interval 5
+
+# Non-destructive, fault/SError-safe RAM probe (uses dc civac to bypass
+# D-cache and catches EMI-MPU RO windows and data aborts).  Without a range,
+# scans gd->ram_base..+ram_size (limited to RAM known/mapped by U-Boot/LK;
+# usually not the full physical DRAM range) and skips /reserved-memory.
+fastboot oem 'uboot-cmd:gkiw memtest'
+fastboot oem 'uboot-cmd:gkiw memtest 0x62000000 0x0a000000 0x10000'
 ```
+
+Raw fastboot writes (`fastboot_block_write_raw_image()` and
+`fastboot_block_write_raw_disk()`) are read back and `memcmp()`'d against the
+download buffer (`0028-fastboot-verify-write.patch`), reporting
+`readback verification failed` instead of returning `OKAY` when writes do not
+persist (e.g. bootloader-protected partitions).
 
 `fastboot` must be in `PATH`; override with `FASTBOOT=/path/to/fastboot`.
 

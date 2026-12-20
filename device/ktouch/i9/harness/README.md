@@ -502,3 +502,14 @@ Working on this image (`global/harness/linux/patches/0001`..`0033`):
 
 The mainline `mt6739.dtsi`/board DTS is still WIP; the stock DTB + overlay is
 the reliable path until the mainline DTB boot is made robust.
+
+`2ndstage` notes on K-Touch i9 (`0119-mt6739-reserved-memory-and-reboot.patch`):
+
+- `ft_board_setup()` dynamically forwards all runtime `mblock-1..10`
+  `/reserved-memory` nodes from LK's FDT at `0x44000000` (forcing `no-map` on
+  `mblock-*-ccci` to prevent speculative accesses into EMI-MPU RO modem windows),
+  so the Linux DTS only keeps `lk-fdt@44000000`.
+- `MTK_RTC_BASE` is `0x500` (MT6357, `RTC_PDN1 = 0x5b4`, not `0x980`). Setting
+  `MTK_WDT_NONRST2` bit 2 and `MT6357_RTC_PDN1` bit 13 makes
+  `fastboot reboot-bootloader` land directly in stock LK fastboot
+  (`0123456789ABCDEF`).
