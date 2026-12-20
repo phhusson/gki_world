@@ -217,6 +217,11 @@ done
 for f in /tmp/modem/image/venus.*; do
 	[ -e "$f" ] && ln -sf "$f" /lib/firmware/qcom/venus-3.0/
 done
+if [ -d /sys/bus/platform/drivers/qcom-venus ] && \
+   [ ! -e /sys/bus/platform/drivers/qcom-venus/1d00000.video-codec ] && \
+   [ -e /lib/firmware/qcom/venus-3.0/venus.mdt ]; then
+	echo 1d00000.video-codec > /sys/bus/platform/drivers/qcom-venus/bind 2>/dev/null || true
+fi
 ln -sf /tmp/persist/WCNSS_qcom_wlan_nv.bin /lib/firmware/wlan/prima/WCNSS_qcom_wlan_nv.bin
 if [ -e /tmp/persist/sensors/sns.reg ]; then
 	ln -sf /tmp/persist/sensors/sns.reg /lib/firmware/sns.reg
