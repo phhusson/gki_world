@@ -112,13 +112,16 @@ extern int mt6739_consys_wifi_power(bool on);
 #define CMD_ID_BSS_ACTIVATE_CTRL 0x15
 #define CMD_ID_SET_BSS_INFO	0x16
 #define CMD_ID_UPDATE_STA_REC	0x17
+#define CMD_ID_PM_BSS_CREATED	0x19
 #define CMD_ID_SET_BSS_PM_INFO	0x1a
+#define CMD_ID_UPDATE_BEACON	0x1c
 #define CMD_ID_SCAN_REQ_V2	0x1e
 #define CMD_ID_SCAN_CANCEL	0x1f
 #define CMD_ID_CH_PRIVILEGE	0x20
 #define CMD_ID_UPDATE_WMM_PARAMS 0x21
 #define CMD_ID_SET_TX_AMPDU	0x23
 #define CMD_ID_SET_TX_POWER	0x28
+#define CMD_ID_SWITCH_OP_MODE	0x2b
 #define CMD_ID_SET_WOWLAN	0x41
 #define CMD_ID_PSCN_ACTION	0x43
 #define CMD_ID_PSCN_SET_PARAM	0x44
@@ -466,6 +469,12 @@ struct mt6739_wifi {
 	struct delayed_work roc_work;
 	struct mt6739_pmksa_entry pmksa[MT6739_MAX_PMKSA];
 
+	/* SoftAP state (net_type_idx = 1) */
+	bool ap_active;
+	u8 ap_channel;
+	u8 ap_ssid[32];
+	u8 ap_ssid_len;
+
 	/* TX workqueue (ndo_start_xmit runs in atomic context; HIF uses mutex) */
 	struct sk_buff_head tx_q;
 	struct work_struct tx_work;
@@ -514,6 +523,12 @@ int wifi_set_keep_alive(struct mt6739_wifi *w, bool enable, u8 index,
 int wifi_pscn_action(struct mt6739_wifi *w, bool start);
 int wifi_pscn_set_param(struct mt6739_wifi *w,
 			struct cfg80211_sched_scan_request *req);
+int wifi_update_beacon(struct mt6739_wifi *w, u8 net_type, u16 cap_info,
+		       const u8 *ies, u16 ie_len);
+int wifi_start_softap(struct mt6739_wifi *w, u8 ch, const u8 *ssid,
+		      u8 ssid_len, u16 bcn_int, u8 dtim, u16 cap_info,
+		      const u8 *ies, u16 ie_len);
+int wifi_stop_softap(struct mt6739_wifi *w);
 void wifi_tx_work_fn(struct work_struct *work);
 void wifi_rx_mode_work_fn(struct work_struct *work);
 void wifi_bcn_timeout_fn(struct work_struct *work);

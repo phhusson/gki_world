@@ -1136,6 +1136,153 @@ int wifi_pscn_set_param(struct mt6739_wifi *w,
 	return ret;
 }
 
+int wifi_update_beacon(struct mt6739_wifi *w, u8 net_type, u16 cap_info,
+		       const u8 *ies, u16 ie_len)
+{
+	u8 *buf;
+	int ret;
+
+	if (!w->fw_ready)
+		return -ENETDOWN;
+	if (ie_len > 600)
+		return -EINVAL;
+
+	buf = kzalloc(8 + ie_len, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	buf[0] = 1;			/* type: beacon IE template */
+	buf[1] = net_type;		/* 1 = P2P / AP */
+	*(__le16 *)(buf + 4) = cpu_to_le16(cap_info);
+	*(__le16 *)(buf + 6) = cpu_to_le16(ie_len);
+	if (ies && ie_len)
+		memcpy(buf + 8, ies, ie_len);
+
+	ret = wifi_send_cmd(w, CMD_ID_UPDATE_BEACON, 1, buf, 8 + ie_len,
+			    NULL, 0, 0);
+	kfree(buf);
+	return ret;
+}
+
+int wifi_start_softap(struct mt6739_wifi *w, u8 ch, const u8 *ssid,
+		      u8 ssid_len, u16 bcn_int, u8 dtim, u16 cap_info,
+		      const u8 *ies, u16 ie_len)
+{
+	struct cmd_set_bss_info bss;
+	u8 act[4] = { 1, 1, 0, 0 };	/* net_type=1 (P2P/AP), active=1 */
+	u8 op_mode[4] = { 2, 0, 0, 0 };	/* OP_MODE_ACCESS_POINT = 2 */
+	u8 pm[8] = { 0 };
+	u8 default_ies[64];
+	int ret;
+
+	if (!w->fw_ready)
+		return -ENETDOWN;
+	if (ssid_len == 0 || ssid_len > 32)
+		return -EINVAL;
+
+	/* 1. Activate P2P/AP network & switch op mode to AP */
+	wifi_send_cmd(w, CMD_ID_BSS_ACTIVATE_CTRL, 1, act, sizeof(act),
+		      NULL, 0, 0);
+	wifi_send_cmd(w, CMD_ID_SWITCH_OP_MODE, 1, op_mode, sizeof(op_mode),
+		      NULL, 0, 0);
+
+	/* 2. Configure BSS info for AP mode (net_type_idx = 1) */
+	memset(&bss, 0, sizeof(bss));
+	bss.net_type_idx = 1;
+	bss.conn_state = 0;		/* CONNECTED / ACTIVE */
+	bss.op_mode = 2;		/* AP */
+	bss.ssid_len = ssid_len;
+	memcpy(bss.ssid, ssid, ssid_len);
+	ether_addr_copy(bss.bssid, w->mac_addr);
+	bss.op_rate_set = cpu_to_le16(ch > 14 ? 0x0ff0 : 0x0fff);
+	bss.basic_rate_set = cpu_to_le16(ch > 14 ? 0x0150 : 0x000f);
+	bss.ap_sta_rec_idx = 0xff;	/* STA_REC_INDEX_NOT_FOUND for AP */
+	bss.non_ht_basic_phy = ch > 14 ? 0 : 1;
+	bss.phy_type_set = ch > 14 ? 0x01 : 0x03;
+	ether_addr_copy(bss.own_mac, w->mac_addr);
+	bss.is_ap_mode = 1;		/* offset 62: p2pFuncIsAPMode() in nicUpdateBss */
+	bss.is_net_absent = 0;		/* offset 63: fgIsNetAbsent */
+	bss.active = 1;
+	bss.rf_band = ch > 14 ? 2 : 1;
+	bss.primary_ch = ch;
+	bss.bcn_interval = cpu_to_le16(bcn_int ? bcn_int : 100);
+	bss.dtim_period = dtim ? dtim : 1;
+	bss.sync_magic = 0x72;
+	wifi_send_cmd(w, CMD_ID_SET_BSS_INFO, 1, &bss, sizeof(bss),
+		      NULL, 0, 0);
+
+	/* 3. Upload beacon IEs BEFORE PM_BSS_CREATED (matches p2pFuncStartGO) */
+	if (!ies || !ie_len) {
+		u8 *p = default_ies;
+
+		*p++ = WLAN_EID_SSID;
+		*p++ = ssid_len;
+		memcpy(p, ssid, ssid_len);
+		p += ssid_len;
+		*p++ = WLAN_EID_SUPP_RATES;
+		*p++ = 8;
+		*p++ = 0x82; *p++ = 0x84; *p++ = 0x8b; *p++ = 0x96;
+		*p++ = 0x0c; *p++ = 0x12; *p++ = 0x18; *p++ = 0x24;
+		*p++ = WLAN_EID_DS_PARAMS;
+		*p++ = 1;
+		*p++ = ch;
+		*p++ = WLAN_EID_TIM;
+		*p++ = 4;
+		*p++ = 0; *p++ = bss.dtim_period; *p++ = 0; *p++ = 0;
+		*p++ = WLAN_EID_EXT_SUPP_RATES;
+		*p++ = 4;
+		*p++ = 0x30; *p++ = 0x48; *p++ = 0x60; *p++ = 0x6c;
+		ies = default_ies;
+		ie_len = p - default_ies;
+		cap_info = 0x0401; /* ESS | Short Slot */
+	}
+
+	ret = wifi_update_beacon(w, 1, cap_info, ies, ie_len);
+
+	/* 4. Notify PM that AP BSS is created (starts hardware beacon TX) */
+	pm[0] = 1;
+	pm[1] = bss.dtim_period;
+	*(__le16 *)(pm + 2) = bss.bcn_interval;
+	wifi_send_cmd(w, CMD_ID_PM_BSS_CREATED, 1, pm, sizeof(pm),
+		      NULL, 0, 0);
+	w->ap_active = true;
+	w->ap_channel = ch;
+	w->ap_ssid_len = ssid_len;
+	memcpy(w->ap_ssid, ssid, ssid_len);
+	dev_info(w->dev, "SoftAP started: ssid='%.*s' ch=%u bssid=%pM ie_len=%u ret=%d\n",
+		 ssid_len, ssid, ch, w->mac_addr, ie_len, ret);
+	return ret;
+}
+
+int wifi_stop_softap(struct mt6739_wifi *w)
+{
+	struct cmd_set_bss_info bss;
+	u8 act[4] = { 1, 0, 0, 0 };	/* net_type=1, active=0 */
+
+	if (!w->fw_ready || !w->ap_active)
+		return 0;
+
+	memset(&bss, 0, sizeof(bss));
+	bss.net_type_idx = 1;
+	bss.conn_state = 1;		/* DISCONNECTED */
+	bss.op_mode = 2;
+	bss.is_ap_mode = 1;
+	bss.is_net_absent = 0;
+	bss.active = 0;
+	bss.rf_band = w->ap_channel > 14 ? 2 : 1;
+	bss.primary_ch = w->ap_channel ? w->ap_channel : 1;
+	bss.bcn_interval = cpu_to_le16(100);
+	bss.dtim_period = 1;
+	bss.sync_magic = 0x72;
+	wifi_send_cmd(w, CMD_ID_SET_BSS_INFO, 1, &bss, sizeof(bss),
+		      NULL, 0, 0);
+	wifi_send_cmd(w, CMD_ID_BSS_ACTIVATE_CTRL, 1, act, sizeof(act),
+		      NULL, 0, 0);
+	w->ap_active = false;
+	dev_info(w->dev, "SoftAP stopped\n");
+	return 0;
+}
+
 
 int wifi_boot(struct mt6739_wifi *w)
 {

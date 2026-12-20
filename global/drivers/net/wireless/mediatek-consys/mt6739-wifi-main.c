@@ -284,6 +284,39 @@ static ssize_t keep_alive_store(struct device *dev,
 }
 static DEVICE_ATTR_WO(keep_alive);
 
+static ssize_t softap_show(struct device *dev,
+			   struct device_attribute *attr, char *buf)
+{
+	struct mt6739_wifi *w = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "active=%d ch=%u ssid=%.*s\n",
+			  w->ap_active, w->ap_channel,
+			  w->ap_ssid_len, w->ap_ssid);
+}
+
+static ssize_t softap_store(struct device *dev,
+			    struct device_attribute *attr,
+			    const char *buf, size_t count)
+{
+	struct mt6739_wifi *w = dev_get_drvdata(dev);
+	int en = 0, ch = 1;
+	char ssid[33] = { 0 };
+	int n, ret;
+
+	n = sscanf(buf, "%d %d %32s", &en, &ch, ssid);
+	if (n < 1)
+		return -EINVAL;
+	if (!en) {
+		ret = wifi_stop_softap(w);
+		return ret < 0 ? ret : count;
+	}
+	if (n < 3)
+		return -EINVAL;
+	ret = wifi_start_softap(w, ch, ssid, strlen(ssid), 100, 1, 0, NULL, 0);
+	return ret < 0 ? ret : count;
+}
+static DEVICE_ATTR_RW(softap);
+
 static struct attribute *mt6739_wifi_attrs[] = {
 	&dev_attr_boot.attr,
 	&dev_attr_dma_stats.attr,
@@ -292,6 +325,7 @@ static struct attribute *mt6739_wifi_attrs[] = {
 	&dev_attr_rssi_monitor.attr,
 	&dev_attr_bt_coex.attr,
 	&dev_attr_keep_alive.attr,
+	&dev_attr_softap.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(mt6739_wifi);
@@ -376,6 +410,8 @@ static void mt6739_wifi_remove(struct platform_device *pdev)
 	if (w->fw_ready) {
 		u8 act[4] = { 0, 0, 0, 0 };
 
+		if (w->ap_active)
+			wifi_stop_softap(w);
 		if (READ_ONCE(w->connected)) {
 			wifi_update_bss_info(w, false, false, false);
 			wifi_ch_privilege(w, false, w->channel, w->bssid);

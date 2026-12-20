@@ -822,6 +822,62 @@ static int mt6739_wifi_flush_pmksa(struct wiphy *wiphy, struct net_device *ndev)
 	return 0;
 }
 
+static int mt6739_wifi_change_iface(struct wiphy *wiphy,
+				    struct net_device *ndev,
+				    enum nl80211_iftype type,
+				    struct vif_params *params)
+{
+	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
+
+	if (type != NL80211_IFTYPE_STATION && type != NL80211_IFTYPE_AP)
+		return -EOPNOTSUPP;
+	if (w->ap_active && type != NL80211_IFTYPE_AP)
+		wifi_stop_softap(w);
+	ndev->ieee80211_ptr->iftype = type;
+	return 0;
+}
+
+static int mt6739_wifi_start_ap(struct wiphy *wiphy, struct net_device *ndev,
+				struct cfg80211_ap_settings *settings)
+{
+	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
+	u8 ch = settings->chandef.chan ? settings->chandef.chan->hw_value : 1;
+	u16 cap = 0x0401;
+	const u8 *ies = NULL;
+	u16 ie_len = 0;
+
+	if (settings->beacon.head && settings->beacon.head_len >= 36) {
+		cap = le16_to_cpup((const __le16 *)(settings->beacon.head + 34));
+		ies = settings->beacon.head + 36;
+		ie_len = settings->beacon.head_len - 36;
+	}
+	return wifi_start_softap(w, ch, settings->ssid, settings->ssid_len,
+				 settings->beacon_interval,
+				 settings->dtim_period, cap, ies, ie_len);
+}
+
+static int mt6739_wifi_change_beacon(struct wiphy *wiphy,
+				     struct net_device *ndev,
+				     struct cfg80211_ap_update *info)
+{
+	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
+	u16 cap = 0x0401;
+
+	if (!info->beacon.head || info->beacon.head_len < 36)
+		return -EINVAL;
+	cap = le16_to_cpup((const __le16 *)(info->beacon.head + 34));
+	return wifi_update_beacon(w, 1, cap, info->beacon.head + 36,
+				  info->beacon.head_len - 36);
+}
+
+static int mt6739_wifi_stop_ap(struct wiphy *wiphy, struct net_device *ndev,
+			       unsigned int link_id)
+{
+	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
+
+	return wifi_stop_softap(w);
+}
+
 #ifdef CONFIG_PM
 struct cmd_set_ip_addr {
 	u8 net_type_idx;
@@ -954,6 +1010,10 @@ const struct cfg80211_ops mt6739_cfg80211_ops = {
 	.set_pmksa = mt6739_wifi_set_pmksa,
 	.del_pmksa = mt6739_wifi_del_pmksa,
 	.flush_pmksa = mt6739_wifi_flush_pmksa,
+	.change_virtual_intf = mt6739_wifi_change_iface,
+	.start_ap = mt6739_wifi_start_ap,
+	.change_beacon = mt6739_wifi_change_beacon,
+	.stop_ap = mt6739_wifi_stop_ap,
 #ifdef CONFIG_PM
 	.suspend = mt6739_wifi_cfg_suspend,
 	.resume = mt6739_wifi_cfg_resume,
@@ -987,7 +1047,8 @@ int wifi_register_cfg80211(struct mt6739_wifi *w)
 		return -ENOMEM;
 	*(struct mt6739_wifi **)wiphy_priv(wiphy) = w;
 	set_wiphy_dev(wiphy, w->dev);
-	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
+	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) |
+				 BIT(NL80211_IFTYPE_AP);
 	wiphy->bands[NL80211_BAND_2GHZ] = &mt6739_band_2ghz;
 	if (w->enable_5ghz)
 		wiphy->bands[NL80211_BAND_5GHZ] = &mt6739_band_5ghz;
