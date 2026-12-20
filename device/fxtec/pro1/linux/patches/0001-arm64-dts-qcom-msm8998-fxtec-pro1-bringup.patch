@@ -138,7 +138,7 @@ index f5558495c..efd1488e6 100644
  /* GT9286 analog supply */
  &vreg_l28_3p0 {
  	regulator-min-microvolt = <2800000>;
-@@ -714,3 +811,1011 @@ &wifi {
+@@ -714,3 +811,1033 @@ &wifi {
  	vdd-1.3-rfa-supply = <&vreg_l17a_1p3>;
  	vdd-3.3-ch0-supply = <&vreg_l25a_3p3>;
  };
@@ -1148,5 +1148,27 @@ index f5558495c..efd1488e6 100644
 +		reg = <0xc000>;
 +		qcom,vmax-mv = <3200>;
 +		qcom,wave-play-rate-us = <5000>;
++	};
++};
++
++/ {
++	battery: battery {
++		compatible = "simple-battery";
++		charge-full-design-microamp-hours = <3200000>;
++		voltage-min-design-microvolt = <3400000>;
++		voltage-max-design-microvolt = <4395000>;
++	};
++};
++
++&pmi8998_charger {
++	monitored-battery = <&battery>;
++	status = "okay";
++};
++
++&pmi8998_lsid0 {
++	pmi8998_fg: fuel-gauge@4000 {
++		compatible = "qcom,pmi8998-fg";
++		reg = <0x4000>;
++		monitored-battery = <&battery>;
 +	};
 +};

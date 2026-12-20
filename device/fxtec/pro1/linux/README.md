@@ -187,6 +187,19 @@ Working:
 - PM8998 VADC (`iio:device0`): `die_temp`, `xo_therm`, `msm_therm`,
   `quiet_therm`, and `vph_pwr` (`4.297 V`).
 - RTC (`rtc0`): `rtc-pm8xxx` (`800f000.spmi:pmic@0:rtc@6000`).
+- Battery, fuel gauge & charger (`pmi8998_rradc` + `pmi8998_charger` /
+  `qcom_smbx` + `pmi8998_fg` / `0007-power-supply-add-qcom-fg.patch` +
+  `simple-battery` `3200 mAh` / `3.4–4.395 V`, matching hardware
+  `FLOAT_VOLTAGE_CFG=0x79`):
+  - `pmi8998-charger`: `STATUS=Charging`, `ONLINE=1`, `USB_TYPE=SDP`,
+    `VOLTAGE_NOW=4.805 V`, `CURRENT_MAX=500 mA`, `CURRENT_NOW=479 mA`;
+  - `qcom-battery` (`qcom,pmi8998-fg`, read-only FG gen3 `0x4000`/`0x4100`):
+    `PRESENT=1`, `STATUS=Charging`, `HEALTH=Good`, `TECHNOLOGY=Li-ion`,
+    `CAPACITY=91%`, `VOLTAGE_NOW=4.204 V`, `CURRENT_NOW=+248 mA`,
+    `TEMP=35.7 °C`;
+  - `pmi8998-rradc` (`iio:device1`): `usbin_i`, `usbin_v`, `batt_id`,
+    `batt`, `pmi8998_skin` (`33.8 °C`), `pmi8998_die` (`39.9 °C`), `chg`
+    (`44.1 °C`).
 - Hardware crypto: ARMv8 Crypto Extensions (`cbc`/`ccm`/`ctr`/`cts`/`ecb`/
   `essiv`/`gcm`/`rfc4106`/`xctr`/`xts-aes-ce`), `crc32`/`crc32c`, and
   `AF_ALG` userspace crypto APIs (`QCE` remains `BROKEN` upstream in v7.3).
