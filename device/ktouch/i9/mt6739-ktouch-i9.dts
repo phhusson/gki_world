@@ -69,6 +69,22 @@
 			reg = <0x0 0xbfe00000 0x0 0x00040000>;
 			no-map;
 		};
+
+		/*
+		 * Preloader/LK modem image, EMI MPU protected windows, CCCI
+		 * shared memory (0x72000000), and cacheable bank4
+		 * (0x76000000..0x76bfffff).
+		 */
+		md1-reserved@62000000 {
+			reg = <0x0 0x62000000 0x0 0x14c00000>;
+			no-map;
+		};
+
+		/* Preserve preloader/LK console log store (/proc/lk). */
+		logstore-reserved@7ff7f000 {
+			reg = <0x0 0x7ff7f000 0x0 0x00080000>;
+			no-map;
+		};
 	};
 
 	mtk-devinfo@44000000 {

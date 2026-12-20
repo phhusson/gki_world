@@ -1035,6 +1035,28 @@
 				reg = <0 0x77ac0000 0 0x20000>;
 				no-map;
 			};
+
+			/*
+			 * Preloader/LK modem image, EMI MPU protected windows,
+			 * CCCI shared memory (0x72000000), and cacheable bank4
+			 * (0x76000000..0x76bfffff).  Without this reservation
+			 * Linux allocates RO EMI-MPU pages inside 0x62000000..
+			 * 0x69e00000 where writes are silently dropped and reads
+			 * return modem image bytes (caught by memtest=4).
+			 */
+			md1-reserved@62000000 {
+				reg = <0 0x62000000 0 0x14c00000>;
+				no-map;
+			};
+
+			/*
+			 * Preserve preloader/LK console log store (mblock-2-log_store)
+			 * mapped by mtk_logstore so Linux does not overwrite /proc/lk.
+			 */
+			logstore-reserved@7ff7f000 {
+				reg = <0 0x7ff7f000 0 0x80000>;
+				no-map;
+			};
 		};
 	};
 
