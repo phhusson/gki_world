@@ -1,0 +1,72 @@
+diff --git a/drivers/power/supply/mt6357_battery.c b/drivers/power/supply/mt6357_battery.c
+--- a/drivers/power/supply/mt6357_battery.c
++++ b/drivers/power/supply/mt6357_battery.c
+@@ -38,6 +38,12 @@
+ #define MT6357_BAT_NTC_PULLUP_OHM	16900
+ #define MT6357_AUXADC_RAW_WAIT_US	1000
+ 
++#define MT6357_REG_FGADC_CON0		0xd08
++#define MT6357_REG_FGADC_CON1		0xd0a
++#define MT6357_REG_FGADC_CUR_CON0	0xd8a
++/* MT6357 UNIT_FGCURRENT: 158.122 uA/LSB for 10 mOhm R_FG (signed 16-bit). */
++#define MT6357_FG_UNIT_CURRENT_NA	158122
++
+ #define MT6357_BATTERY_POLL_MS		30000
+ #define MT6357_BATTERY_NO_TEMP_DC	(-1000)
+ 
+@@ -262,6 +268,37 @@
+ 	return 0;
+ }
+ 
++static int mt6357_battery_read_ua(struct mt6357_battery *bat, int *ua)
++{
++	unsigned int con1 = 0, raw = 0;
++	int ret, i;
++	s16 sraw;
++
++	/* Trigger FG_SW_READ_PRE (BIT(0) in FGADC_CON1), wait for latch (BIT(15)). */
++	ret = regmap_update_bits(bat->regmap, MT6357_REG_FGADC_CON1,
++				 BIT(0), BIT(0));
++	if (ret)
++		return ret;
++	for (i = 0; i < 20; i++) {
++		ret = regmap_read(bat->regmap, MT6357_REG_FGADC_CON1, &con1);
++		if (ret)
++			return ret;
++		if (con1 & BIT(15))
++			break;
++		usleep_range(500, 1000);
++	}
++	ret = regmap_read(bat->regmap, MT6357_REG_FGADC_CUR_CON0, &raw);
++	regmap_update_bits(bat->regmap, MT6357_REG_FGADC_CON1,
++			   BIT(0) | BIT(3), BIT(3));
++	regmap_update_bits(bat->regmap, MT6357_REG_FGADC_CON1, BIT(3), 0);
++	if (ret)
++		return ret;
++
++	sraw = (s16)(raw & 0xffff);
++	*ua = (int)div_s64((s64)sraw * MT6357_FG_UNIT_CURRENT_NA, 1000);
++	return 0;
++}
++
+ static int mt6357_battery_get_property(struct power_supply *psy,
+ 				       enum power_supply_property psp,
+ 				       union power_supply_propval *val)
+@@ -284,6 +321,9 @@
+ 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+ 		ret = mt6357_battery_read_uv(bat, &val->intval);
+ 		break;
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		ret = mt6357_battery_read_ua(bat, &val->intval);
++		break;
+ 	case POWER_SUPPLY_PROP_TEMP:
+ 		ret = mt6357_battery_read_temp_dc(bat, &val->intval);
+ 		break;
+@@ -354,6 +394,7 @@
+ 	POWER_SUPPLY_PROP_PRESENT,
+ 	POWER_SUPPLY_PROP_TECHNOLOGY,
+ 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
+ 	POWER_SUPPLY_PROP_TEMP,
+ 	POWER_SUPPLY_PROP_CAPACITY,
+ 	POWER_SUPPLY_PROP_CAPACITY_LEVEL,

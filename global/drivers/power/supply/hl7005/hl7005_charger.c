@@ -139,9 +139,9 @@ static int hl7005_status_from_state(unsigned int status, unsigned int monitor,
 	bool online = (monitor & HL7005_MONITOR_VUSB_VALID) ||
 		      stat == HL7005_STATUS_STAT_CHARGING;
 
-	if (!online)
+	if (!online || (ctrl0 & HL7005_CTRL0_HZ_MODE))
 		return POWER_SUPPLY_STATUS_DISCHARGING;
-	if (ctrl0 & (HL7005_CTRL0_CE | HL7005_CTRL0_HZ_MODE))
+	if (ctrl0 & HL7005_CTRL0_CE)
 		return POWER_SUPPLY_STATUS_NOT_CHARGING;
 
 	switch (stat) {
@@ -239,7 +239,9 @@ static int hl7005_get_property(struct power_supply *psy,
 		ret = regmap_read(chg->regmap, HL7005_REG_CTRL0, &ctrl0);
 		if (ret)
 			break;
-		if (ctrl0 & (HL7005_CTRL0_CE | HL7005_CTRL0_HZ_MODE))
+		if (ctrl0 & HL7005_CTRL0_HZ_MODE)
+			val->intval = POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE;
+		else if (ctrl0 & HL7005_CTRL0_CE)
 			val->intval = POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
 		else
 			val->intval = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
@@ -346,6 +348,13 @@ static int hl7005_set_property(struct power_supply *psy,
 					HL7005_CTRL0_OPA_MODE,
 					HL7005_CTRL0_CE);
 			break;
+		case POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE:
+			/* Hi-Z disconnects VBUS from the system rail while keeping USB D+/D- up. */
+			ret = regmap_update_bits(chg->regmap, HL7005_REG_CTRL0,
+					HL7005_CTRL0_CE | HL7005_CTRL0_HZ_MODE |
+					HL7005_CTRL0_OPA_MODE,
+					HL7005_CTRL0_HZ_MODE);
+			break;
 		default:
 			ret = -EINVAL;
 			break;
@@ -400,7 +409,8 @@ static const struct power_supply_desc hl7005_desc = {
 	.property_is_writeable = hl7005_property_is_writeable,
 	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
 			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) |
-			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE_AWAKE),
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE_AWAKE) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE),
 };
 
 static int hl7005_pet_watchdog(struct hl7005_charger *chg)
