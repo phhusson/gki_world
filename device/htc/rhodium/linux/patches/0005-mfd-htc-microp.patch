@@ -53,10 +53,10 @@ index 865e9f12f..f55f310b4 100644
 +obj-$(CONFIG_MFD_HTC_MICROP)	+= htc-microp.o
 diff --git a/drivers/mfd/htc-microp.c b/drivers/mfd/htc-microp.c
 new file mode 100644
-index 000000000..87a9c24b3
+index 000000000..7756df3b5
 --- /dev/null
 +++ b/drivers/mfd/htc-microp.c
-@@ -0,0 +1,1275 @@
+@@ -0,0 +1,1321 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * HTC MicroP I2C microcontroller driver (KLT @ 0x66 and KSC @ 0x67).
@@ -156,6 +156,7 @@ index 000000000..87a9c24b3
 +	/* KLT members */
 +	struct backlight_device *bl;
 +	int bl_brightness;
++	bool bl_suspended;
 +	struct led_classdev green_led;
 +	struct led_classdev amber_led;
 +	struct led_classdev caps_led;
@@ -1218,6 +1219,45 @@ index 000000000..87a9c24b3
 +		device_remove_file(&client->dev, &dev_attr_slide);
 +}
 +
++static int htc_microp_prepare(struct device *dev)
++{
++	struct htc_microp *mp = dev_get_drvdata(dev);
++
++	if (!mp || mp->kind != MICROP_KLT)
++		return 0;
++
++	/*
++	 * Blank the LCD backlight in .prepare (before slower devices such as
++	 * brcmfmac SDIO Wi-Fi run .suspend) so the screen goes dark right away.
++	 */
++	mutex_lock(&mp->lock);
++	if (mp->bl_brightness) {
++		microp_write_reg(mp->client, KLT_REG_BL_ENABLE, 0x00);
++		microp_write_reg(mp->client, KLT_REG_BL_ALS_CTRL, KLT_BL_OFF);
++		msm7k_mddi_write_reg(0x5e03, 0);
++		msm7k_mddi_write_reg(0x5100, 0x00);
++		mp->bl_brightness = 0;
++		mp->bl_suspended = true;
++	}
++	mutex_unlock(&mp->lock);
++
++	return 0;
++}
++
++static void htc_microp_complete(struct device *dev)
++{
++	struct htc_microp *mp = dev_get_drvdata(dev);
++
++	if (!mp || mp->kind != MICROP_KLT || !mp->bl)
++		return;
++
++	/* Restore backlight if suspend aborted before htc_microp_resume() ran */
++	if (mp->bl_suspended) {
++		mp->bl_suspended = false;
++		backlight_update_status(mp->bl);
++	}
++}
++
 +static int htc_microp_suspend(struct device *dev)
 +{
 +	struct htc_microp *mp = dev_get_drvdata(dev);
@@ -1234,6 +1274,7 @@ index 000000000..87a9c24b3
 +			msm7k_mddi_write_reg(0x5e03, 0);
 +			msm7k_mddi_write_reg(0x5100, 0x00);
 +			mp->bl_brightness = 0;
++			mp->bl_suspended = true;
 +		}
 +		if (mp->prox_powered) {
 +			mp->prox_was_powered = true;
@@ -1283,8 +1324,10 @@ index 000000000..87a9c24b3
 +						      msecs_to_jiffies(20));
 +		}
 +		mutex_unlock(&mp->lock);
-+		if (mp->bl)
++		if (mp->bl && mp->bl_suspended) {
++			mp->bl_suspended = false;
 +			backlight_update_status(mp->bl);
++		}
 +	} else if (mp->kind == MICROP_KSC) {
 +		if (mp->ksc_has_irq && device_may_wakeup(dev)) {
 +			disable_irq_wake(mp->client->irq);
@@ -1301,8 +1344,11 @@ index 000000000..87a9c24b3
 +	return 0;
 +}
 +
-+static DEFINE_SIMPLE_DEV_PM_OPS(htc_microp_pm_ops,
-+				htc_microp_suspend, htc_microp_resume);
++static const struct dev_pm_ops htc_microp_pm_ops = {
++	.prepare = pm_sleep_ptr(htc_microp_prepare),
++	.complete = pm_sleep_ptr(htc_microp_complete),
++	SYSTEM_SLEEP_PM_OPS(htc_microp_suspend, htc_microp_resume)
++};
 +
 +static const struct of_device_id htc_microp_of_match[] = {
 +	{ .compatible = "htc,microp-klt", .data = (void *)MICROP_KLT },
