@@ -1,0 +1,50 @@
+From f191884629ae3a02ee55cb32b5356b6913f3f344 Mon Sep 17 00:00:00 2001
+From: dev <dev@example.com>
+Date: Sun, 20 Dec 2026 14:08:05 +0100
+Subject: [PATCH] ufs: exynos9820: skip unsupported sync mask DME writes and
+ cap to HS-G2
+
+---
+ drivers/ufs/host/ufs-exynos.c | 19 ++++++++++++++++---
+ 1 file changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/ufs/host/ufs-exynos.c b/drivers/ufs/host/ufs-exynos.c
+index 135454a8e..747e1c81a 100644
+--- a/drivers/ufs/host/ufs-exynos.c
++++ b/drivers/ufs/host/ufs-exynos.c
+@@ -945,7 +945,8 @@ static int exynos_ufs_pre_pwr_mode(struct ufs_hba *hba,
+ 		int gear = max_t(u32, dev_req_params->gear_rx,
+ 				 dev_req_params->gear_tx);
+ 
+-		exynos_ufs_config_sync_pattern_mask(ufs, dev_req_params);
++		if (!(ufs->opts & EXYNOS_UFS_OPT_SKIP_CONFIG_PHY_ATTR))
++			exynos_ufs_config_sync_pattern_mask(ufs, dev_req_params);
+ 
+ 		/*
+ 		 * Tell the PHY what is being asked of it before it is asked to
+@@ -1801,8 +1802,20 @@ static int exynos_ufs_negotiate_pwr_mode(struct ufs_hba *hba,
+ 	ufshcd_init_host_params(&host_params);
+ 
+ 	/* This driver only support symmetric gear setting e.g. hs_tx_gear == hs_rx_gear */
+-	host_params.hs_tx_gear = exynos_ufs_get_hs_gear(hba);
+-	host_params.hs_rx_gear = exynos_ufs_get_hs_gear(hba);
++	if (of_device_is_compatible(hba->dev->of_node, "samsung,exynos9820-ufs")) {
++		/*
++		 * HS-G3 Rate B triggers intermittent PA/DL errors
++		 * (pa_err=0x80000010, dl_err=0x80000002) right after power
++		 * mode change, deadlocking ufshcd_err_handler against
++		 * ufshcd_async_scan during boot.  Cap to HS-G2 until the
++		 * Exynos9820 HS-G3 PHY calibration is tightened.
++		 */
++		host_params.hs_tx_gear = UFS_HS_G2;
++		host_params.hs_rx_gear = UFS_HS_G2;
++	} else {
++		host_params.hs_tx_gear = exynos_ufs_get_hs_gear(hba);
++		host_params.hs_rx_gear = exynos_ufs_get_hs_gear(hba);
++	}
+ 
+ 	return ufshcd_negotiate_pwr_params(&host_params, dev_max_params, dev_req_params);
+ }
+-- 
+2.53.0
+
