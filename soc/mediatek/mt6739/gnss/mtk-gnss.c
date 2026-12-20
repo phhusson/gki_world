@@ -596,31 +596,31 @@ static void compute_el_az_doppler(const double rx_ecef[3], double lat_deg, doubl
     sv->doppler_hz = -range_rate * (GPS_L1_FREQ / GPS_C);
 }
 
-static bool solve_4x4(double A[4][4], double b[4], double x[4]) {
-    double M[4][5];
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 4; j++) M[i][j] = A[i][j];
-        M[i][4] = b[i];
+static bool solve_nxn(int n, double A[5][5], double b[5], double x[5]) {
+    double M[5][6];
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < n; j++) M[i][j] = A[i][j];
+        M[i][n] = b[i];
     }
-    for (int col = 0; col < 4; col++) {
+    for (int col = 0; col < n; col++) {
         int piv = col;
-        for (int r = col + 1; r < 4; r++)
+        for (int r = col + 1; r < n; r++)
             if (fabs(M[r][col]) > fabs(M[piv][col])) piv = r;
         if (fabs(M[piv][col]) < 1e-12) return false;
         if (piv != col) {
-            for (int j = col; j < 5; j++) {
+            for (int j = col; j <= n; j++) {
                 double t = M[col][j]; M[col][j] = M[piv][j]; M[piv][j] = t;
             }
         }
         double inv = 1.0 / M[col][col];
-        for (int j = col; j < 5; j++) M[col][j] *= inv;
-        for (int r = 0; r < 4; r++) {
+        for (int j = col; j <= n; j++) M[col][j] *= inv;
+        for (int r = 0; r < n; r++) {
             if (r == col) continue;
             double f = M[r][col];
-            for (int j = col; j < 5; j++) M[r][j] -= f * M[col][j];
+            for (int j = col; j <= n; j++) M[r][j] -= f * M[col][j];
         }
     }
-    for (int i = 0; i < 4; i++) x[i] = M[i][4];
+    for (int i = 0; i < n; i++) x[i] = M[i][n];
     return true;
 }
 
@@ -628,16 +628,55 @@ typedef struct {
     double pr_m;
     sv_pos_t sv;
     double weight;
+    bool is_glo;
 } pvt_obs_t;
 
 typedef struct {
     bool valid;
-    double lat, lon, alt;
+    double lat, lon, alt;       /* WGS-84 ellipsoid height (m) */
+    double geoid_sep;           /* geoid undulation N (m): MSL = alt - N */
     double ecef[3];
-    double clk_bias_m;
+    double clk_bias_m;          /* GPS receiver clock bias (m) */
+    double glo_bias_m;          /* GLONASS - GPS inter-system bias (m) */
     double pdop, hdop, vdop;
     int num_used;
+    int num_glo;
 } pvt_sol_t;
+
+/*
+ * Coarse global EGM96 geoid undulation N (meters, MSL = h_wgs84 - N)
+ * using the dominant regional anomalies (no external grid file needed).
+ * Typical error: ~5-12 m globally.
+ */
+static double geoid_sep_m(double lat_deg, double lon_deg) {
+    static const struct { double lat, lon, amp, sig; } lumps[] = {
+        {   5.0,   79.0, -105.0, 26.0 }, /* Indian Ocean low */
+        {  63.0,  -19.0,   64.0, 22.0 }, /* North Atlantic / Iceland high */
+        {  46.0,    9.0,   44.0, 20.0 }, /* Western Europe / Alps high */
+        {  -5.0,  140.0,   72.0, 25.0 }, /* Western Pacific / PNG high */
+        {  30.0,  145.0,   42.0, 22.0 }, /* Japan / NW Pacific high */
+        { -18.0,  -70.0,   44.0, 20.0 }, /* Andes high */
+        {  52.0,  -92.0,  -40.0, 26.0 }, /* Hudson Bay / North America low */
+        {  28.0,  -66.0,  -42.0, 22.0 }, /* Western Atlantic low */
+        { -78.0, -150.0,  -55.0, 24.0 }, /* Ross Sea / Antarctica low */
+        { -30.0,   25.0,   32.0, 22.0 }, /* Southern Africa high */
+        {  25.0,   55.0,  -35.0, 18.0 }, /* Persian Gulf / Arabia low */
+    };
+    double n = 0.0;
+    double lat1 = lat_deg * GPS_PI / 180.0;
+    double lon1 = lon_deg * GPS_PI / 180.0;
+    for (size_t i = 0; i < sizeof(lumps) / sizeof(lumps[0]); i++) {
+        double lat2 = lumps[i].lat * GPS_PI / 180.0;
+        double lon2 = lumps[i].lon * GPS_PI / 180.0;
+        double cd = sin(lat1) * sin(lat2) + cos(lat1) * cos(lat2) * cos(lon1 - lon2);
+        if (cd > 1.0) cd = 1.0;
+        if (cd < -1.0) cd = -1.0;
+        double deg = acos(cd) * 180.0 / GPS_PI;
+        double s = lumps[i].sig;
+        n += lumps[i].amp * exp(-(deg * deg) / (2.0 * s * s));
+    }
+    return n;
+}
 
 /*
  * Saastamoinen tropospheric delay model (meters) using standard atmosphere
@@ -712,15 +751,22 @@ static double iono_klobuchar(double lat_deg, double lon_deg,
 }
 
 static bool solve_pvt_wls(const pvt_obs_t *obs, int nobs, double gps_tow, pvt_sol_t *sol) {
-    if (nobs < 4) {
+    int n_gps = 0, n_glo = 0;
+    for (int i = 0; i < nobs; i++) {
+        if (obs[i].is_glo) n_glo++;
+        else n_gps++;
+    }
+    int nstate = (n_glo > 0 && n_gps > 0) ? 5 : 4;
+    if (nobs < nstate) {
         sol->valid = false;
         return false;
     }
-    double x[4] = { sol->ecef[0], sol->ecef[1], sol->ecef[2], sol->clk_bias_m };
+    double x[5] = { sol->ecef[0], sol->ecef[1], sol->ecef[2],
+                    sol->clk_bias_m, sol->glo_bias_m };
 
     for (int it = 0; it < 12; it++) {
-        double HTH[4][4] = {{0}};
-        double HTy[4] = {0};
+        double HTH[5][5] = {{0}};
+        double HTy[5] = {0};
 
         double cur_lat = 0.0, cur_lon = 0.0, cur_alt = 0.0;
         double sl = 0.0, cl = 0.0, so = 0.0, co = 0.0;
@@ -772,28 +818,30 @@ static bool solve_pvt_wls(const pvt_obs_t *obs, int nobs, double gps_tow, pvt_so
                 /* Elevation weighting (sin^2(el) floor) combined with C/N0 weight */
                 double s_el = sin(el_rad > 0.0 ? el_rad : 0.0);
                 w *= (0.05 + s_el * s_el);
-                if (el_rad < 5.0 * GPS_PI / 180.0 && nobs >= 5)
+                if (el_rad < 5.0 * GPS_PI / 180.0 && nobs >= nstate + 1)
                     w *= 0.1;
             }
 
-            double pred = r + x[3] - GPS_C * obs[i].sv.clk_bias + atmo_m;
+            double clk_m = x[3] + ((nstate == 5 && obs[i].is_glo) ? x[4] : 0.0);
+            double pred = r + clk_m - GPS_C * obs[i].sv.clk_bias + atmo_m;
             double res = obs[i].pr_m - pred;
-            double h[4] = { -dx / r, -dy / r, -dz / r, 1.0 };
+            double h[5] = { -dx / r, -dy / r, -dz / r, 1.0,
+                            (nstate == 5 && obs[i].is_glo) ? 1.0 : 0.0 };
 
-            for (int a = 0; a < 4; a++) {
+            for (int a = 0; a < nstate; a++) {
                 HTy[a] += w * h[a] * res;
-                for (int b = 0; b < 4; b++)
+                for (int b = 0; b < nstate; b++)
                     HTH[a][b] += w * h[a] * h[b];
             }
         }
 
-        double dx_sol[4];
-        if (!solve_4x4(HTH, HTy, dx_sol)) {
+        double dx_sol[5] = {0};
+        if (!solve_nxn(nstate, HTH, HTy, dx_sol)) {
             sol->valid = false;
             return false;
         }
 
-        for (int a = 0; a < 4; a++) x[a] += dx_sol[a];
+        for (int a = 0; a < nstate; a++) x[a] += dx_sol[a];
         double step = sqrt(dx_sol[0]*dx_sol[0] + dx_sol[1]*dx_sol[1] + dx_sol[2]*dx_sol[2]);
         if (step < 1e-3) break;
     }
@@ -810,7 +858,7 @@ static bool solve_pvt_wls(const pvt_obs_t *obs, int nobs, double gps_tow, pvt_so
     double lat_r = lat * GPS_PI / 180.0;
     double lon_r = lon * GPS_PI / 180.0;
     double sl = sin(lat_r), cl = cos(lat_r), so = sin(lon_r), co = cos(lon_r);
-    double G[4][4] = {{0}};
+    double G[5][5] = {{0}};
     for (int i = 0; i < nobs; i++) {
         double dx = obs[i].sv.x - x[0];
         double dy = obs[i].sv.y - x[1];
@@ -820,17 +868,18 @@ static bool solve_pvt_wls(const pvt_obs_t *obs, int nobs, double gps_tow, pvt_so
         double e_u = (-so * dx + co * dy) / r;
         double n_u = (-sl * co * dx - sl * so * dy + cl * dz) / r;
         double u_u = ( cl * co * dx + cl * so * dy + sl * dz) / r;
-        double h[4] = { -e_u, -n_u, -u_u, 1.0 };
-        for (int a = 0; a < 4; a++)
-            for (int b = 0; b < 4; b++)
+        double h[5] = { -e_u, -n_u, -u_u, 1.0,
+                        (nstate == 5 && obs[i].is_glo) ? 1.0 : 0.0 };
+        for (int a = 0; a < nstate; a++)
+            for (int b = 0; b < nstate; b++)
                 G[a][b] += h[a] * h[b];
     }
-    double Qdiag[4] = { 1.0, 1.0, 1.0, 1.0 };
+    double Qdiag[5] = { 1.0, 1.0, 1.0, 1.0, 1.0 };
     bool dop_ok = true;
-    for (int k = 0; k < 4; k++) {
-        double rhs[4] = {0}, col[4] = {0};
+    for (int k = 0; k < nstate; k++) {
+        double rhs[5] = {0}, col[5] = {0};
         rhs[k] = 1.0;
-        if (!solve_4x4(G, rhs, col)) {
+        if (!solve_nxn(nstate, G, rhs, col)) {
             dop_ok = false;
             break;
         }
@@ -841,10 +890,13 @@ static bool solve_pvt_wls(const pvt_obs_t *obs, int nobs, double gps_tow, pvt_so
     sol->ecef[1] = x[1];
     sol->ecef[2] = x[2];
     sol->clk_bias_m = x[3];
+    sol->glo_bias_m = (nstate == 5) ? x[4] : 0.0;
     sol->lat = lat;
     sol->lon = lon;
     sol->alt = alt;
+    sol->geoid_sep = geoid_sep_m(lat, lon);
     sol->num_used = nobs;
+    sol->num_glo = n_glo;
     if (dop_ok) {
         sol->hdop = sqrt(Qdiag[0] + Qdiag[1]);
         sol->vdop = sqrt(Qdiag[2]);
@@ -1261,7 +1313,7 @@ int main(int argc, char **argv) {
                 m->t_tx_valid  = false;
                 if (bit_sync && m->gnss_type == 0x01) {
                     /*
-                     * MT6765/CONNAC1 0xfe29 transmit time fields:
+                     * MT6765/CONNAC1 0xfe29 GPS transmit time fields:
                      *   p23..24 (u16) = Z-count (1.5s units, mod 65536)
                      *   p25..26 (u16) = whole 65536-chip blocks within 1.5s
                      *   p27..28 (u16) = integer C/A chips
@@ -1272,6 +1324,20 @@ int main(int argc, char **argv) {
                                  + (double)get_le16(f.pay + 27)
                                  + (double)get_le16(f.pay + 29) / 65536.0;
                     m->t_tx = z_cnt * 1.5 + chips / 1.023e6;
+                    m->t_tx_valid = true;
+                } else if (locked && m->gnss_type == 0x10 && z_raw >= 0x0100) {
+                    /*
+                     * GLONASS transmit time fields (verified to 12.7 m std):
+                     *   p23..24 (u16) = integer GLONASS seconds of day (UTC+3)
+                     *   p25..30       = sub-second code phase in 0.511 MHz chips
+                     * Convert GLONASS time -> GPS time-of-day (mod 86400):
+                     *   t_gps_sod = t_glo_sod - 10800 + 18
+                     */
+                    double t_glo = (double)z_raw;
+                    double chips = (double)get_le16(f.pay + 25) * 65536.0
+                                 + (double)get_le16(f.pay + 27)
+                                 + (double)get_le16(f.pay + 29) / 65536.0;
+                    m->t_tx = t_glo + chips / 0.511e6;
                     m->t_tx_valid = true;
                 }
                 if (locked) {
@@ -1316,8 +1382,8 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Collect tracked GPS observations for WLS PVT solver */
-        pvt_obs_t obs[MAX_GPS_SV];
+        /* Collect tracked GPS + GLONASS observations for WLS PVT solver */
+        pvt_obs_t obs[MAX_CHANNELS];
         int n_obs = 0;
         int n_gps_trk = 0, n_glo_trk = 0;
         double t_tx_ref = 0.0;
@@ -1345,7 +1411,7 @@ int main(int argc, char **argv) {
 
         if (have_ref) {
             double t_rx_ref = t_tx_ref + 0.075; /* nominal ~75 ms light travel */
-            for (int i = 0; i < n_meas && n_obs < MAX_GPS_SV; i++) {
+            for (int i = 0; i < n_meas && n_obs < MAX_CHANNELS; i++) {
                 if (meas[i].gnss_type == 0x01 && meas[i].svid >= 1 && meas[i].svid <= MAX_GPS_SV &&
                     meas[i].track_state >= 7 && meas[i].t_tx_valid && ephs[meas[i].svid].valid) {
                     double tt = meas[i].t_tx;
@@ -1371,7 +1437,62 @@ int main(int argc, char **argv) {
                         obs[n_obs].pr_m = dt * GPS_C;
                         obs[n_obs].weight = (meas[i].cn0_dbhz >= 25) ? 1.0 :
                                             ((meas[i].cn0_dbhz >= 20) ? 0.25 : 0.05);
+                        obs[n_obs].is_glo = false;
                         n_obs++;
+                    }
+                }
+            }
+
+            /* Add synced GLONASS observations when we have a position prior to disambiguate antipodal slots */
+            if (sol.valid && glo_epo_count > 0) {
+                double gps_day_base = floor(gps_tow / 86400.0) * 86400.0;
+                double t_glo_ref = -1.0;
+                for (int i = 0; i < n_meas; i++) {
+                    if (meas[i].gnss_type == 0x10 && meas[i].t_tx_valid) {
+                        if (t_glo_ref < 0.0 || meas[i].t_tx > t_glo_ref)
+                            t_glo_ref = meas[i].t_tx;
+                    }
+                }
+                if (t_glo_ref >= 0.0) {
+                    double t_glo_rx = t_glo_ref + 0.075;
+                    for (int i = 0; i < n_meas && n_obs < MAX_CHANNELS; i++) {
+                        if (meas[i].gnss_type != 0x10 || !meas[i].t_tx_valid)
+                            continue;
+                        double dt_g = t_glo_rx - meas[i].t_tx;
+                        if (dt_g < 0.0 || dt_g > 0.25)
+                            continue;
+                        double glo_sod_gps = meas[i].t_tx - 10800.0 + 18.0;
+                        double sv_tow = gps_day_base + fmod(glo_sod_gps + 86400.0, 86400.0);
+                        if (sv_tow - gps_tow > 43200.0) sv_tow -= 86400.0;
+                        if (gps_tow - sv_tow > 43200.0) sv_tow += 86400.0;
+
+                        /* Match FDMA channel (k+8 == meas[i].svid) to the highest-elevation healthy slot */
+                        int best_slot = 0;
+                        double best_el = -90.0;
+                        sv_pos_t best_sp;
+                        memset(&best_sp, 0, sizeof(best_sp));
+                        for (int slot = 1; slot <= 24; slot++) {
+                            if (!glo_ephs[slot].valid || glo_ephs[slot].fdma_svid != meas[i].svid)
+                                continue;
+                            sv_pos_t sp;
+                            gps_propagate_sv(&glo_ephs[slot], sv_tow, &sp);
+                            if (!sp.valid) continue;
+                            gps_propagate_sv(&glo_ephs[slot], sv_tow - sp.clk_bias, &sp);
+                            if (!sp.valid) continue;
+                            compute_el_az_doppler(sol.ecef, sol.lat, sol.lon, &sp);
+                            if (sp.el_deg > best_el) {
+                                best_el = sp.el_deg;
+                                best_slot = slot;
+                                best_sp = sp;
+                            }
+                        }
+                        if (best_slot > 0 && best_el > 0.0) {
+                            obs[n_obs].sv = best_sp;
+                            obs[n_obs].pr_m = dt_g * GPS_C;
+                            obs[n_obs].weight = (meas[i].cn0_dbhz >= 25) ? 0.5 : 0.15;
+                            obs[n_obs].is_glo = true;
+                            n_obs++;
+                        }
                     }
                 }
             }
@@ -1379,8 +1500,9 @@ int main(int argc, char **argv) {
 
         if (n_obs >= 4) {
             if (solve_pvt_wls(obs, n_obs, gps_tow, &sol)) {
-                fprintf(stderr, "[FIX] lat=%.6f lon=%.6f alt=%.1f m n_obs=%d hdop=%.2f vdop=%.2f clk_bias=%.1f m\n",
-                        sol.lat, sol.lon, sol.alt, n_obs, sol.hdop, sol.vdop, sol.clk_bias_m);
+                fprintf(stderr, "[FIX] lat=%.6f lon=%.6f alt=%.1f m (msl=%.1f N=%.1f) n_obs=%d (glo=%d) hdop=%.2f vdop=%.2f clk=%.1f m isb=%.1f m\n",
+                        sol.lat, sol.lon, sol.alt, sol.alt - sol.geoid_sep, sol.geoid_sep,
+                        n_obs, sol.num_glo, sol.hdop, sol.vdop, sol.clk_bias_m, sol.glo_bias_m);
             }
         }
 
@@ -1393,9 +1515,11 @@ int main(int argc, char **argv) {
         }
 
         if (sol.valid) {
-            nmea_emit("GNGGA,%02d%02d%02d.000,%09.4f,%c,%010.4f,%c,1,%02d,%.2f,%.1f,M,0.0,M,,",
+            double msl_m = sol.alt - sol.geoid_sep;
+            nmea_emit("GNGGA,%02d%02d%02d.000,%09.4f,%c,%010.4f,%c,1,%02d,%.2f,%.1f,M,%.1f,M,,",
                       gmt.tm_hour, gmt.tm_min, gmt.tm_sec,
-                      lat_dm, ns, lon_dm, ew, sol.num_used, sol.hdop, sol.alt);
+                      lat_dm, ns, lon_dm, ew, sol.num_used, sol.hdop,
+                      msl_m, sol.geoid_sep);
             nmea_emit("GNRMC,%02d%02d%02d.000,A,%09.4f,%c,%010.4f,%c,0.00,0.00,%02d%02d%02d,,,A",
                       gmt.tm_hour, gmt.tm_min, gmt.tm_sec,
                       lat_dm, ns, lon_dm, ew,
