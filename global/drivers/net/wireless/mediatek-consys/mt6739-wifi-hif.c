@@ -1522,6 +1522,38 @@ int wifi_boot(struct mt6739_wifi *w)
 		ret = wifi_send_cmd(w, CMD_ID_GET_NIC_CAP, 0,
 				    cap_req, sizeof(cap_req),
 				    resp, sizeof(resp), 2000);
+		if (ret < 0 && (wcir & WCIR_WLAN_READY)) {
+			dev_warn(w->dev,
+				 "warm FW unresponsive (%d), resetting Wi-Fi subsystem\n",
+				 ret);
+			mt6739_consys_wifi_power(false);
+			msleep(50);
+			ret = mt6739_consys_wifi_power(true);
+			if (ret) {
+				dev_err(w->dev, "consys wifi power on failed: %d\n", ret);
+				return ret;
+			}
+			msleep(20);
+			ret = wifi_drv_own(w);
+			if (ret)
+				return ret;
+			writel(0xffffff0fu, w->base + HIF_WHIER);
+			writel(readl(w->base + HIF_WHCR) & 0xfffeff0fu, w->base + HIF_WHCR);
+			(void)readl(w->base + HIF_WHISR);
+			(void)readl(w->base + HIF_WTSR0);
+			(void)readl(w->base + HIF_WTSR1);
+			ret = wifi_load_firmware(w);
+			if (ret)
+				return ret;
+			w->tc1_credits = MT6739_TC1_INIT_CREDITS;
+			w->tc4_credits = MT6739_TC4_INIT_CREDITS;
+			if (w->irq_enabled)
+				writel(WHLPCR_INT_EN_SET, w->base + HIF_WHLPCR);
+			msleep(20);
+			ret = wifi_send_cmd(w, CMD_ID_GET_NIC_CAP, 0,
+					    cap_req, sizeof(cap_req),
+					    resp, sizeof(resp), 2000);
+		}
 		if (ret >= 12)
 			dev_info(w->dev, "NIC cap: product=%#06x fw_ver=%#06x\n",
 				 le16_to_cpup((const __le16 *)(resp + 8)),

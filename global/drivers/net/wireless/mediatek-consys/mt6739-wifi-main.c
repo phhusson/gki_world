@@ -457,9 +457,10 @@ static void mt6739_wifi_remove(struct platform_device *pdev)
 	/*
 	 * Do not send WMT FUNC_CTRL(subsys=3, on=0) here: on MT6739 it leaves
 	 * WCIR_WLAN_READY set while tearing down the RX path, breaking warm
-	 * rmmod/insmod reloads. Leave the firmware running for the next probe.
+	 * rmmod/insmod reloads. Leave the firmware running for the next probe,
+	 * and do not drop vcn33 underneath running firmware.
 	 */
-	if (w->vcn33_enabled) {
+	if (w->vcn33_enabled && !(readl(w->base + HIF_WCIR) & WCIR_WLAN_READY)) {
 		regulator_disable(w->vcn33);
 		w->vcn33_enabled = false;
 	}
