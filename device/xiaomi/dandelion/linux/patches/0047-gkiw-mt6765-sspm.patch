@@ -19,10 +19,10 @@ index 0665573e3..57bb2232d 100644
 +obj-$(CONFIG_MTK_MT6765_SPM) += mt6765-sspm.o
 diff --git a/drivers/soc/mediatek/mt6765-sspm.c b/drivers/soc/mediatek/mt6765-sspm.c
 new file mode 100644
-index 000000000..16eea6ec4
+index 000000000..9283a913d
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6765-sspm.c
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,305 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal MediaTek MT6765 SSPM (System-level System Power Management)
@@ -175,11 +175,8 @@ index 000000000..16eea6ec4
 +}
 +static DEVICE_ATTR_RO(mcdi);
 +
-+static ssize_t plt_init_store(struct device *dev,
-+			      struct device_attribute *attr,
-+			      const char *buf, size_t count)
++static int mt6765_sspm_send_plt_init(struct mt6765_sspm *sspm)
 +{
-+	struct mt6765_sspm *sspm = dev_get_drvdata(dev);
 +	struct mt6765_sspm_mbox *m = &sspm->mbox[0];
 +	unsigned long flags;
 +	int i;
@@ -202,9 +199,19 @@ index 000000000..16eea6ec4
 +	}
 +	spin_unlock_irqrestore(&m->lock, flags);
 +
-+	dev_info(dev, "PLT_INIT phys=%pa size=0x%zx in_irq=0x%x after %d polls\n",
++	dev_info(sspm->dev, "PLT_INIT phys=%pa size=0x%zx in_irq=0x%x after %d polls\n",
 +		 &sspm->share_phys, (size_t)sspm->share_size, ack, i);
-+	return count;
++	return (ack & BIT(IPI_ID_PLATFORM)) ? -ETIMEDOUT : 0;
++}
++
++static ssize_t plt_init_store(struct device *dev,
++			      struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct mt6765_sspm *sspm = dev_get_drvdata(dev);
++	int ret = mt6765_sspm_send_plt_init(sspm);
++
++	return ret ? ret : count;
 +}
 +static DEVICE_ATTR_WO(plt_init);
 +
@@ -291,6 +298,15 @@ index 000000000..16eea6ec4
 +
 +	dev_info(dev, "MT6765 SSPM ready (share=%pa size=0x%zx)\n",
 +		 &sspm->share_phys, (size_t)sspm->share_size);
++
++	if (sspm->share_phys && sspm->share_size &&
++	    mt6765_sspm_send_plt_init(sspm) == 0) {
++		void __iomem *b = sspm->mbox[MCDI_MBOX].base;
++
++		writel(0xff, b + MCDI_MBOX_AVAIL_CPU_MASK * 4);
++		writel(1, b + MCDI_MBOX_AP_READY * 4);
++		dev_info(dev, "SSPM MCDI AP_READY asserted\n");
++	}
 +	return 0;
 +}
 +
