@@ -1798,6 +1798,9 @@ static bool g_shift_used = false;
 static bool g_fn_used = false;
 static bool g_ctrl_used = false;
 static int  g_backlight = 8;
+static uint64_t g_bl_toast_until_ms = 0;
+static int  g_zoom_bl_acc = 0;
+static bool g_zoom_bl_active = false;
 
 static void sync_hw_leds(void)
 {
@@ -1812,6 +1815,7 @@ static void set_backlight(int lvl)
 	if (lvl < 1) lvl = 1;
 	if (lvl > 10) lvl = 10;
 	g_backlight = lvl;
+	g_bl_toast_until_ms = now_ms() + 1500;
 	char buf[8];
 	snprintf(buf, sizeof(buf), "%d\n", lvl);
 	write_sysfs_str("/sys/class/backlight/rhodium-backlight/brightness", buf);
@@ -2372,6 +2376,11 @@ static void render_status_bar(void)
 		x = draw_pill(x, "CAP", col_cursor_fg, palette_256[2], 0);
 	if (g_alt_sticky)
 		x = draw_pill(x, "ALT", col_cursor_fg, palette_256[5], 0);
+	if (g_bl_toast_until_ms && now_ms() < g_bl_toast_until_ms) {
+		char bls[12];
+		snprintf(bls, sizeof(bls), "BL:%d", g_backlight);
+		x = draw_pill(x, bls, col_cursor_fg, palette_256[6], 0);
+	}
 
 	/* Right-aligned system telemetry */
 	time_t now_t = time(NULL);
@@ -2738,9 +2747,29 @@ static void handle_zoom_events(int fd)
 	struct input_event ev;
 	struct vterm *t = &g_tabs[g_cur_tab];
 	while (read(fd, &ev, sizeof(ev)) == sizeof(ev)) {
+		if (ev.type == EV_KEY && ev.code == BTN_TOUCH && ev.value == 0) {
+			g_zoom_bl_acc = 0;
+			if (g_zoom_bl_active) {
+				g_zoom_bl_active = false;
+				if (g_fn_sticky == 1) {
+					g_fn_sticky = 0;
+					sync_hw_leds();
+					g_status_dirty = true;
+				}
+			}
+			continue;
+		}
 		if (ev.type == EV_REL && ev.code == REL_WHEEL && ev.value != 0) {
 			if (g_fn_held || g_fn_sticky > 0) {
-				set_backlight(g_backlight + (ev.value > 0 ? 1 : -1));
+				if (g_fn_held)
+					g_fn_used = true;
+				g_zoom_bl_active = true;
+				g_zoom_bl_acc += ev.value;
+				if (g_zoom_bl_acc >= 2 || g_zoom_bl_acc <= -2) {
+					int delta = g_zoom_bl_acc / 2;
+					g_zoom_bl_acc %= 2;
+					set_backlight(g_backlight + delta);
+				}
 			} else if (!t->alt_screen) {
 				t->sb_view += ev.value * 3;
 				if (t->sb_view < 0) t->sb_view = 0;
@@ -2878,7 +2907,7 @@ int main(int argc, char **argv)
 			}
 		}
 
-		int timeout = (g_bell_flash) ? 100 : 1000;
+		int timeout = (g_bell_flash || g_bl_toast_until_ms) ? 100 : 1000;
 		int pr = poll(pfds, (nfds_t)nfds, timeout);
 		if (pr < 0 && errno != EINTR)
 			break;
@@ -2927,6 +2956,10 @@ int main(int argc, char **argv)
 
 		if (g_bell_flash && now_ms() >= g_bell_until_ms) {
 			g_bell_flash = false;
+			g_status_dirty = true;
+		}
+		if (g_bl_toast_until_ms && now_ms() >= g_bl_toast_until_ms) {
+			g_bl_toast_until_ms = 0;
 			g_status_dirty = true;
 		}
 		refresh_sysinfo();
