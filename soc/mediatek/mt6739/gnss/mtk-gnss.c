@@ -1675,8 +1675,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Fill remaining GPS PRNs 1..32, GLONASS FDMA 1..14, and Galileo E01..E36 (cap at 46 for MT6765 DSP) */
-    int gps_cap = have_approx_pos ? n_sched : 20;
+    /* Fill remaining GPS PRNs 1..32 and GLONASS FDMA 1..14 (cap at 46 for CONSYS DSP) */
+    int gps_cap = have_approx_pos ? n_sched : 32;
     for (int sv = 1; sv <= MAX_GPS_SV && n_sched < gps_cap; sv++) {
         bool already = false;
         for (int k = 0; k < n_sched; k++)
@@ -1687,7 +1687,7 @@ int main(int argc, char **argv) {
             n_sched++;
         }
     }
-    for (int ch = 1; ch <= 14 && n_sched < 38; ch++) {
+    for (int ch = 1; ch <= 14 && n_sched < 46; ch++) {
         sv_sched[n_sched * 2 + 0] = (uint8_t)ch;
         sv_sched[n_sched * 2 + 1] = 0x10; /* GLONASS */
         n_sched++;
