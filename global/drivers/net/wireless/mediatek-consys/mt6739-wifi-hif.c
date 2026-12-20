@@ -155,16 +155,14 @@ static int wifi_pio_read_rx0_poll(struct mt6739_wifi *w, void *buf, u32 max_len,
 
 static void wifi_release_tx_credits(struct mt6739_wifi *w)
 {
-	u32 wtsr0 = readl(w->base + HIF_WTSR0);
-	u32 wtsr1 = readl(w->base + HIF_WTSR1);
-	u32 tc1_rel = (wtsr0 >> 8) & 0xff;
-	u32 tc4_rel = wtsr1 & 0xff;
 	unsigned long flags;
-
-	if (!tc1_rel && !tc4_rel)
-		return;
+	u32 wtsr0, wtsr1, tc1_rel, tc4_rel;
 
 	spin_lock_irqsave(&w->credit_lock, flags);
+	wtsr0 = readl(w->base + HIF_WTSR0);
+	wtsr1 = readl(w->base + HIF_WTSR1);
+	tc1_rel = (wtsr0 >> 8) & 0xff;
+	tc4_rel = wtsr1 & 0xff;
 	if (tc1_rel)
 		w->tc1_credits = min_t(int, w->tc1_credits + tc1_rel,
 				       MT6739_TC1_MAX_CREDITS);
@@ -173,22 +171,41 @@ static void wifi_release_tx_credits(struct mt6739_wifi *w)
 				       MT6739_TC4_MAX_CREDITS);
 	spin_unlock_irqrestore(&w->credit_lock, flags);
 
-	wake_up_all(&w->tx_credit_wq);
+	if (tc1_rel || tc4_rel)
+		wake_up_all(&w->tx_credit_wq);
 }
 
-static void wifi_consume_credit(struct mt6739_wifi *w, bool is_tc4)
+static int wifi_consume_credit(struct mt6739_wifi *w, bool is_tc4)
 {
+	unsigned long deadline = jiffies + msecs_to_jiffies(is_tc4 ? 500 : 200);
 	unsigned long flags;
 	int *cred = is_tc4 ? &w->tc4_credits : &w->tc1_credits;
 
-	wait_event_timeout(w->tx_credit_wq,
-			   READ_ONCE(*cred) > 0 || (!is_tc4 && !READ_ONCE(w->connected)),
-			   msecs_to_jiffies(20));
+	for (;;) {
+		spin_lock_irqsave(&w->credit_lock, flags);
+		if (*cred > 0) {
+			(*cred)--;
+			spin_unlock_irqrestore(&w->credit_lock, flags);
+			return 0;
+		}
+		spin_unlock_irqrestore(&w->credit_lock, flags);
 
-	spin_lock_irqsave(&w->credit_lock, flags);
-	if (*cred > 0)
-		(*cred)--;
-	spin_unlock_irqrestore(&w->credit_lock, flags);
+		if (!is_tc4 && !READ_ONCE(w->connected))
+			return -ENOTCONN;
+
+		/* Poll WTSR0/1 in case an IRQ was coalesced or missed. */
+		wifi_release_tx_credits(w);
+		if (READ_ONCE(*cred) > 0)
+			continue;
+
+		if (time_after_eq(jiffies, deadline))
+			return -EAGAIN;
+
+		wait_event_timeout(w->tx_credit_wq,
+				   READ_ONCE(*cred) > 0 ||
+				   (!is_tc4 && !READ_ONCE(w->connected)),
+				   msecs_to_jiffies(5));
+	}
 }
 
 int wifi_send_cmd(struct mt6739_wifi *w, u8 cid, u8 set_query,
@@ -205,7 +222,12 @@ int wifi_send_cmd(struct mt6739_wifi *w, u8 cid, u8 set_query,
 		return -ENOMEM;
 
 	mutex_lock(&w->cmd_lock);
-	wifi_consume_credit(w, true);
+	ret = wifi_consume_credit(w, true);
+	if (ret) {
+		mutex_unlock(&w->cmd_lock);
+		kfree(pkt);
+		return ret;
+	}
 	seq = wifi_next_seq(w);
 	*(__le16 *)(pkt + 0) = cpu_to_le16(total);
 	pkt[2] = 0x00;
@@ -257,7 +279,10 @@ int wifi_tx_mgmt(struct mt6739_wifi *w, const void *frame, u16 flen)
 	if (!pkt)
 		return -ENOMEM;
 
-	wifi_consume_credit(w, true);
+	if (wifi_consume_credit(w, true)) {
+		kfree(pkt);
+		return -EBUSY;
+	}
 
 	/* 16-byte HIF_TX_HEADER_T for 802.11 MGMT (matches nicTxCmd + authSendAuthFrame) */
 	*(__le16 *)(pkt + 0) = cpu_to_le16(16 + flen);
@@ -298,7 +323,17 @@ void wifi_tx_work_fn(struct work_struct *work)
 			continue;
 		}
 
-		wifi_consume_credit(w, false);
+		if (wifi_consume_credit(w, false)) {
+			if (!READ_ONCE(w->connected)) {
+				w->ndev->stats.tx_dropped++;
+				dev_kfree_skb(skb);
+				continue;
+			}
+			skb_queue_head(&w->tx_q, skb);
+			netif_stop_queue(w->ndev);
+			schedule_work(&w->tx_work);
+			break;
+		}
 
 		memset(pkt, 0, 16);
 		*(__le16 *)(pkt + 0) = cpu_to_le16(16 + flen);
