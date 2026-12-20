@@ -1,6 +1,6 @@
 --- a/board/mediatek/mt6739/board.c
 +++ b/board/mediatek/mt6739/board.c
-@@ -279,6 +279,142 @@
+@@ -279,6 +279,106 @@
  	gkiw_ram_size = size;
  }
  
@@ -48,32 +48,16 @@
 +	return 0;
 +}
 +
-+/*
-+ * Preloader/LK reserves these ranges via mblock_reserve-R rather than always
-+ * placing them in the static DTB at 0x44000000.  In particular, LK programs
-+ * EMI MPU RO protection over parts of 0x62000000..0x69e00000 (MD1 modem
-+ * image), where Normal-world writes silently drop and reads return modem
-+ * image bytes.
-+ */
-+static const struct {
-+	const char *name;
-+	u64 base;
-+	u64 size;
-+	bool nomap;
-+} gkiw_lk_reserved[] = {
-+	{ "atf-reserved@44600000",	0x44600000, 0x00040000, true },
-+	{ "md1-reserved@62000000",	0x62000000, 0x14c00000, true },
-+	{ "mcupm-reserved@77ab0000",	0x77ab0000, 0x00010000, true },
-+	{ "spm-reserved@77ac0000",	0x77ac0000, 0x00020000, true },
-+	{ "logstore-reserved@7ff7f000",	0x7ff7f000, 0x00080000, true },
-+	{ "emi-reserved@7ffff000",	0x7ffff000, 0x00001000, true },
-+	{ "atf-log-reserved@bfe00000",	0xbfe00000, 0x00040000, true },
-+};
-+
 +static int gkiw_fixup_reserved_memory(void *blob)
 +{
 +	const void *lk = (const void *)0x44000000;
-+	int rm_off, lk_rm, node, ret, i;
++	int rm_off, lk_rm, node, ret;
++
++	if (fdt_check_header(lk))
++		return 0;
++	lk_rm = fdt_path_offset(lk, "/reserved-memory");
++	if (lk_rm < 0)
++		return 0;
 +
 +	rm_off = fdt_path_offset(blob, "/reserved-memory");
 +	if (rm_off < 0) {
@@ -85,56 +69,36 @@
 +		fdt_setprop_empty(blob, rm_off, "ranges");
 +	}
 +
-+	/* Forward any runtime /reserved-memory subnodes published by LK. */
-+	if (!fdt_check_header(lk)) {
-+		lk_rm = fdt_path_offset(lk, "/reserved-memory");
-+		if (lk_rm >= 0) {
-+			fdt_for_each_subnode(node, lk, lk_rm) {
-+				const char *name = fdt_get_name(lk, node, NULL);
-+				const fdt32_t *reg;
-+				int len, ac, sc;
-+				u64 base, size;
-+				bool nomap;
++	/* Forward all runtime /reserved-memory subnodes (mblock-*) from LK. */
++	fdt_for_each_subnode(node, lk, lk_rm) {
++		const char *name = fdt_get_name(lk, node, NULL);
++		const fdt32_t *reg;
++		int len, ac, sc;
++		u64 base, size;
++		bool nomap;
 +
-+				if (!name || fdt_subnode_offset(blob, rm_off, name) >= 0)
-+					continue;
-+				reg = fdt_getprop(lk, node, "reg", &len);
-+				ac = fdt_address_cells(lk, lk_rm);
-+				sc = fdt_size_cells(lk, lk_rm);
-+				if (!reg || ac < 1 || ac > 2 || sc < 1 || sc > 2 ||
-+				    len < (int)(sizeof(fdt32_t) * (ac + sc)))
-+					continue;
-+				base = (ac == 2) ? (((u64)fdt32_to_cpu(reg[0]) << 32) |
-+						    fdt32_to_cpu(reg[1])) :
-+						   fdt32_to_cpu(reg[0]);
-+				reg += ac;
-+				size = (sc == 2) ? (((u64)fdt32_to_cpu(reg[0]) << 32) |
-+						    fdt32_to_cpu(reg[1])) :
-+						   fdt32_to_cpu(reg[0]);
-+				if (!size)
-+					continue;
-+				nomap = fdt_getprop(lk, node, "no-map", NULL) != NULL;
-+				ret = gkiw_add_reserved_mem(blob, rm_off, name,
-+							    base, size, nomap);
-+				if (ret)
-+					printf("gkiw: reserve %s failed (%d)\n",
-+					       name, ret);
-+			}
-+		}
-+	}
-+
-+	/* Ensure LK's mblock_reserve-R firmware/EMI-MPU windows are reserved. */
-+	for (i = 0; i < ARRAY_SIZE(gkiw_lk_reserved); i++) {
-+		ret = gkiw_add_reserved_mem(blob, rm_off,
-+					    gkiw_lk_reserved[i].name,
-+					    gkiw_lk_reserved[i].base,
-+					    gkiw_lk_reserved[i].size,
-+					    gkiw_lk_reserved[i].nomap);
-+		if (ret) {
-+			printf("gkiw: reserve %s failed (%d)\n",
-+			       gkiw_lk_reserved[i].name, ret);
-+			return ret;
-+		}
++		if (!name || fdt_subnode_offset(blob, rm_off, name) >= 0)
++			continue;
++		reg = fdt_getprop(lk, node, "reg", &len);
++		ac = fdt_address_cells(lk, lk_rm);
++		sc = fdt_size_cells(lk, lk_rm);
++		if (!reg || ac < 1 || ac > 2 || sc < 1 || sc > 2 ||
++		    len < (int)(sizeof(fdt32_t) * (ac + sc)))
++			continue;
++		base = (ac == 2) ? (((u64)fdt32_to_cpu(reg[0]) << 32) |
++				    fdt32_to_cpu(reg[1])) :
++				   fdt32_to_cpu(reg[0]);
++		reg += ac;
++		size = (sc == 2) ? (((u64)fdt32_to_cpu(reg[0]) << 32) |
++				    fdt32_to_cpu(reg[1])) :
++				   fdt32_to_cpu(reg[0]);
++		if (!size)
++			continue;
++		nomap = fdt_getprop(lk, node, "no-map", NULL) != NULL;
++		ret = gkiw_add_reserved_mem(blob, rm_off, name,
++					    base, size, nomap);
++		if (ret)
++			printf("gkiw: reserve %s failed (%d)\n", name, ret);
 +	}
 +
 +	return 0;

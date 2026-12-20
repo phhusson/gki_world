@@ -32,7 +32,7 @@
  	show_regs(pt_regs);
 --- a/cmd/gkiw.c
 +++ b/cmd/gkiw.c
-@@ -724,6 +724,156 @@
+@@ -724,6 +724,159 @@
  }
  #endif
  
@@ -72,14 +72,17 @@
 +		     "isb\n"
 +		     "ldr %[orig], [%[addr]]\n"
 +		     "str %[pat1], [%[addr]]\n"
++		     "dc civac, %[addr]\n"
 +		     "dsb sy\n"
 +		     "isb\n"
 +		     "ldr %[v1], [%[addr]]\n"
 +		     "str %[pat2], [%[addr]]\n"
++		     "dc civac, %[addr]\n"
 +		     "dsb sy\n"
 +		     "isb\n"
 +		     "ldr %[v2], [%[addr]]\n"
 +		     "str %[orig], [%[addr]]\n"
++		     "dc civac, %[addr]\n"
 +		     "dsb sy\n"
 +		     "isb\n"
 +		     "1:\n"
