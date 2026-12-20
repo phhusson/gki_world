@@ -1,0 +1,52 @@
+diff --git a/drivers/pmdomain/mediatek/mtk-scpsys.c b/drivers/pmdomain/mediatek/mtk-scpsys.c
+--- a/drivers/pmdomain/mediatek/mtk-scpsys.c
++++ b/drivers/pmdomain/mediatek/mtk-scpsys.c
+@@ -26,6 +26,7 @@
+ 
+ #define MTK_SCPD_ACTIVE_WAKEUP		BIT(0)
+ #define MTK_SCPD_FWAIT_SRAM		BIT(1)
++#define MTK_SCPD_NO_STAY_ON		BIT(2)
+ #define MTK_SCPD_CAPS(_scpd, _x)	((_scpd)->data->caps & (_x))
+ 
+ #define SPM_VDE_PWR_CON			0x0210
+@@ -509,6 +510,8 @@
+ 		genpd->power_on = scpsys_power_on;
+ 		if (MTK_SCPD_CAPS(scpd, MTK_SCPD_ACTIVE_WAKEUP))
+ 			genpd->flags |= GENPD_FLAG_ACTIVE_WAKEUP;
++		if (MTK_SCPD_CAPS(scpd, MTK_SCPD_NO_STAY_ON))
++			genpd->flags |= GENPD_FLAG_NO_STAY_ON;
+ 	}
+ 
+ 	return scp;
+@@ -1055,6 +1058,7 @@
+ 		.sram_pdn_bits = BIT(5),
+ 		.sram_pdn_ack_bits = BIT(6),
+ 		.clk_id = {CLK_NONE},
++		.caps = MTK_SCPD_NO_STAY_ON,
+ 	},
+ 	[MT6739_POWER_DOMAIN_ISP] = {
+ 		.name = "isp",
+@@ -1064,6 +1068,7 @@
+ 		.sram_pdn_bits = BIT(5),
+ 		.sram_pdn_ack_bits = BIT(6),
+ 		.clk_id = {CLK_NONE},
++		.caps = MTK_SCPD_NO_STAY_ON,
+ 	},
+ 	[MT6739_POWER_DOMAIN_MFG0] = {
+ 		.name = "mfg",
+@@ -1073,6 +1078,7 @@
+ 		.sram_pdn_ack_bits = BIT(6),
+ 		.clk_id = {CLK_NONE},
+ 		.bus_prot_mask = BIT(21) | BIT(22),
++		.caps = MTK_SCPD_NO_STAY_ON,
+ 	},
+ 	[MT6739_POWER_DOMAIN_MFG1] = {
+ 		.name = "mfg_core0",
+@@ -1081,6 +1087,7 @@
+ 		.sram_pdn_bits = BIT(5),
+ 		.sram_pdn_ack_bits = BIT(6),
+ 		.clk_id = {CLK_NONE},
++		.caps = MTK_SCPD_NO_STAY_ON,
+ 	},
+ };
+ 
