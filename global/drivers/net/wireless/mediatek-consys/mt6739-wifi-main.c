@@ -392,7 +392,7 @@ static int mt6739_wifi_probe(struct platform_device *pdev)
 		}
 	}
 
-	w->vcn33 = devm_regulator_get_optional(&pdev->dev, "vcn33");
+	w->vcn33 = regulator_get_optional(&pdev->dev, "vcn33");
 	if (IS_ERR(w->vcn33)) {
 		dev_warn(&pdev->dev, "vcn33 regulator get failed: %ld\n",
 			 PTR_ERR(w->vcn33));
@@ -463,6 +463,14 @@ static void mt6739_wifi_remove(struct platform_device *pdev)
 	if (w->vcn33_enabled && !(readl(w->base + HIF_WCIR) & WCIR_WLAN_READY)) {
 		regulator_disable(w->vcn33);
 		w->vcn33_enabled = false;
+	}
+	/*
+	 * Only release the consumer handle when vcn33 is not held enabled;
+	 * devm_regulator_put() warns on _regulator_put() if enable_count > 0.
+	 */
+	if (w->vcn33 && !w->vcn33_enabled) {
+		regulator_put(w->vcn33);
+		w->vcn33 = NULL;
 	}
 	clk_disable_unprepare(w->dma_clk);
 }
