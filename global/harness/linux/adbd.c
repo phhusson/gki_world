@@ -584,6 +584,7 @@ static bool rx_got_header;
 
 static pthread_t ep_wr_main_thread;
 static pthread_mutex_t ep_wr_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ep_wr_cond;
 static bool ep_wr_active;
 static struct timespec ep_wr_deadline;
 
@@ -601,19 +602,27 @@ static void ep_wr_timeout_sig(int sig)
 static void *ep_wr_watchdog_main(void *arg)
 {
 	(void)arg;
+	pthread_mutex_lock(&ep_wr_lock);
 	for (;;) {
-		struct timespec now;
-		bool expired = false;
+		struct timespec now, dl;
 
-		usleep(50000);
+		while (!ep_wr_active)
+			pthread_cond_wait(&ep_wr_cond, &ep_wr_lock);
+
+		dl = ep_wr_deadline;
+		pthread_cond_timedwait(&ep_wr_cond, &ep_wr_lock, &dl);
 		clock_gettime(CLOCK_MONOTONIC, &now);
-		pthread_mutex_lock(&ep_wr_lock);
-		if (ep_wr_active && ts_reached(&now, &ep_wr_deadline))
-			expired = true;
-		pthread_mutex_unlock(&ep_wr_lock);
-		if (expired)
+		if (ep_wr_active && ts_reached(&now, &ep_wr_deadline)) {
+			/* Disarm until ep_wr_begin() sets a new deadline,
+			 * avoiding a spin if the main thread takes a moment
+			 * to notice EINTR. */
+			ep_wr_active = false;
+			pthread_mutex_unlock(&ep_wr_lock);
 			pthread_kill(ep_wr_main_thread, SIGUSR1);
+			pthread_mutex_lock(&ep_wr_lock);
+		}
 	}
+	pthread_mutex_unlock(&ep_wr_lock);
 	return NULL;
 }
 
@@ -622,6 +631,7 @@ static void ep_wr_begin(const struct timespec *deadline)
 	pthread_mutex_lock(&ep_wr_lock);
 	ep_wr_deadline = *deadline;
 	ep_wr_active = true;
+	pthread_cond_signal(&ep_wr_cond);
 	pthread_mutex_unlock(&ep_wr_lock);
 }
 
@@ -2209,7 +2219,13 @@ int main(int argc, char **argv)
 		pthread_sigmask(SIG_UNBLOCK, &set, NULL);
 	}
 	{
+		pthread_condattr_t attr;
 		pthread_t tid;
+
+		pthread_condattr_init(&attr);
+		pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+		pthread_cond_init(&ep_wr_cond, &attr);
+		pthread_condattr_destroy(&attr);
 
 		if (pthread_create(&tid, NULL, ep_wr_watchdog_main, NULL) == 0)
 			pthread_detach(tid);
@@ -2384,7 +2400,24 @@ int main(int argc, char **argv)
 			}
 		}
 
-		ret = poll(pfds, nfds, 100);
+		/* Avoid idle 10 Hz timer wakeups: TCP mode still checks
+		 * tcp_control_path() once per second, USB mode only
+		 * needs a 1 s tick while waiting for CNXN, and a short
+		 * poll only while a service is at EOF waiting to be
+		 * reaped. */
+		{
+			int poll_ms = (tcp_mode || (enabled && !got_cnx)) ?
+				      1000 : 5000;
+
+			for (i = 0; i < MAX_SERVICES; i++) {
+				if (services[i].used && services[i].pid > 0 &&
+				    services[i].out_eof) {
+					poll_ms = 50;
+					break;
+				}
+			}
+			ret = poll(pfds, nfds, poll_ms);
+		}
 		if (ret < 0) {
 			if (errno == EINTR)
 				continue;
