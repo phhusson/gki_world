@@ -969,8 +969,11 @@ int main(int argc, char **argv) {
     gps_ephem_t ephs[MAX_GPS_SV + 1];
     memset(ephs, 0, sizeof(ephs));
     int epo_count = 0;
-    if (epo_path)
+    uint32_t loaded_epo_hour = 0;
+    if (epo_path) {
         epo_count = epo_load_file(epo_path, gps_hour, ephs);
+        loaded_epo_hour = gps_hour;
+    }
 
     /* Build SV acquisition/tracking schedule (prioritize EPO-visible SVs if approx pos given) */
     uint8_t sv_sched[46 * 2];
@@ -1126,6 +1129,18 @@ int main(int argc, char **argv) {
         struct tm gmt;
         gmtime_r(&now_t, &gmt);
         unix_to_gps((int64_t)now_t, &gps_week, &gps_tow, &gps_hour);
+
+        /* Refresh closest 6-hour EPO orbit set as GPS time advances */
+        if (epo_path && labs((long)gps_hour - (long)loaded_epo_hour) >= 3) {
+            gps_ephem_t next_ephs[MAX_GPS_SV + 1];
+            memset(next_ephs, 0, sizeof(next_ephs));
+            int n = epo_load_file(epo_path, gps_hour, next_ephs);
+            if (n > 0) {
+                memcpy(ephs, next_ephs, sizeof(ephs));
+                epo_count = n;
+                loaded_epo_hour = gps_hour;
+            }
+        }
 
         /* Collect tracked GPS observations for WLS PVT solver */
         pvt_obs_t obs[MAX_GPS_SV];
