@@ -1,0 +1,20 @@
+diff --git a/sound/soc/codecs/msm8916-wcd-digital.c b/sound/soc/codecs/msm8916-wcd-digital.c
+index cfadea2aa..3cca28344 100644
+--- a/sound/soc/codecs/msm8916-wcd-digital.c
++++ b/sound/soc/codecs/msm8916-wcd-digital.c
+@@ -1085,13 +1085,11 @@ static int msm8916_wcd_digital_startup(struct snd_pcm_substream *substream,
+ 	mclk_rate = clk_get_rate(msm8916_wcd->mclk);
+ 	switch (mclk_rate) {
+ 	case 12288000:
+-		snd_soc_component_update_bits(component, LPASS_CDC_TOP_CTL,
+-				    TOP_CTL_DIG_MCLK_FREQ_MASK,
++		snd_soc_component_write(component, LPASS_CDC_TOP_CTL,
+ 				    TOP_CTL_DIG_MCLK_FREQ_F_12_288MHZ);
+ 		break;
+ 	case 9600000:
+-		snd_soc_component_update_bits(component, LPASS_CDC_TOP_CTL,
+-				    TOP_CTL_DIG_MCLK_FREQ_MASK,
++		snd_soc_component_write(component, LPASS_CDC_TOP_CTL,
+ 				    TOP_CTL_DIG_MCLK_FREQ_F_9_6MHZ);
+ 		break;
+ 	default:

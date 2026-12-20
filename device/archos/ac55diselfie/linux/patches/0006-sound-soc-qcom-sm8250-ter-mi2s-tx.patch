@@ -1,5 +1,5 @@
 diff --git a/sound/soc/qcom/sm8250.c b/sound/soc/qcom/sm8250.c
-index 76dc3a3f4..7dcdf4982 100644
+index 76dc3a3f4..0a069fe9e 100644
 --- a/sound/soc/qcom/sm8250.c
 +++ b/sound/soc/qcom/sm8250.c
 @@ -97,10 +97,11 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
@@ -15,3 +15,62 @@ index 76dc3a3f4..7dcdf4982 100644
  		snd_soc_dai_set_fmt(cpu_dai, fmt);
  		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
  		break;
+@@ -153,9 +154,33 @@ static int sm8250_snd_hw_free(struct snd_pcm_substream *substream)
+ 	return qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
+ }
+ 
++static void sm8250_snd_shutdown(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++
++	switch (cpu_dai->id) {
++	case PRIMARY_MI2S_RX:
++		snd_soc_dai_set_sysclk(cpu_dai,
++			Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT, 0,
++			SNDRV_PCM_STREAM_PLAYBACK);
++		break;
++	case TERTIARY_MI2S_RX:
++	case TERTIARY_MI2S_TX:
++		snd_soc_dai_set_sysclk(cpu_dai,
++			Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT, 0,
++			substream->stream);
++		break;
++	default:
++		break;
++	}
++
++	qcom_snd_sdw_shutdown(substream);
++}
++
+ static const struct snd_soc_ops sm8250_be_ops = {
+ 	.startup = sm8250_snd_startup,
+-	.shutdown = qcom_snd_sdw_shutdown,
++	.shutdown = sm8250_snd_shutdown,
+ 	.hw_free = sm8250_snd_hw_free,
+ 	.prepare = sm8250_snd_prepare,
+ };
+@@ -200,6 +225,23 @@ static int sm8250_platform_probe(struct platform_device *pdev)
+ 		return ret;
+ 
+ 	card->driver_name = of_device_get_match_data(dev);
++	{
++		void __iomem *mic_iomux, *spkr_iomux;
++		struct resource *res;
++
++		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "mic-iomux");
++		if (res) {
++			mic_iomux = devm_ioremap_resource(dev, res);
++			if (!IS_ERR(mic_iomux))
++				writel(readl(mic_iomux) | BIT(21) | BIT(1), mic_iomux);
++		}
++		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "spkr-iomux");
++		if (res) {
++			spkr_iomux = devm_ioremap_resource(dev, res);
++			if (!IS_ERR(spkr_iomux))
++				writel(readl(spkr_iomux) | BIT(17) | BIT(16), spkr_iomux);
++		}
++	}
+ 	sm8250_add_be_ops(card);
+ 	return devm_snd_soc_register_card(dev, card);
+ }

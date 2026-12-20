@@ -279,6 +279,10 @@
 					  "cdc_hphl_cnp_int";
 			#sound-dai-cells = <1>;
 			qcom,micbias-lvl = <2800>;
+			qcom,micbias1-ext-cap;
+			qcom,hphl-jack-type-normally-open;
+			qcom,mbhc-vthreshold-low = <75 150 237 450 500>;
+			qcom,mbhc-vthreshold-high = <75 150 237 450 500>;
 			vdd-cdc-io-supply = <&pm8937_l5>;
 			vdd-cdc-tx-rx-cx-supply = <&pm8937_s4>;
 			vdd-micbias-supply = <&pm8937_l13>;
@@ -1372,7 +1376,7 @@
 			 <&q6afecc LPASS_CLK_ID_MCLK_1 LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
 		clock-names = "ahbix-clk", "mclk";
 		assigned-clocks = <&q6afecc LPASS_CLK_ID_MCLK_1 LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
-		assigned-clock-rates = <9600000>;
+		assigned-clock-rates = <12288000>;
 		#sound-dai-cells = <1>;
 		pinctrl-0 = <&cdc_pdm_lines_active>;
 		pinctrl-names = "default";
@@ -1383,6 +1387,8 @@
 &{/} {
 	sound {
 		compatible = "qcom,qrb2210-sndcard";
+		reg = <0x0 0x0c051000 0x0 0x4>, <0x0 0x0c051004 0x0 0x4>;
+		reg-names = "mic-iomux", "spkr-iomux";
 		model = "ac55diselfie";
 		widgets =
 			"Microphone", "Handset Mic",

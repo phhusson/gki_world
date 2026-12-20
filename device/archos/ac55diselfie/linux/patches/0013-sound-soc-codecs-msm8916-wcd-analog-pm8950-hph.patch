@@ -1,0 +1,51 @@
+diff --git a/sound/soc/codecs/msm8916-wcd-analog.c b/sound/soc/codecs/msm8916-wcd-analog.c
+index 87f8a47cc..343efec8f 100644
+--- a/sound/soc/codecs/msm8916-wcd-analog.c
++++ b/sound/soc/codecs/msm8916-wcd-analog.c
+@@ -715,7 +715,7 @@ static int pm8916_wcd_analog_enable_hphl_pa(struct snd_soc_dapm_widget *w,
+ 	struct pm8916_wcd_analog_priv *priv = dev_get_drvdata(component->dev);
+ 
+ 	/* This quirk is not required for revisions prior to CAJON_2_0 */
+-	if (priv->codec_version < 4)
++	if (priv->codec_version < 3)
+ 		return 0;
+ 
+ 	switch (event) {
+@@ -742,7 +742,7 @@ static int pm8916_wcd_analog_enable_hphr_pa(struct snd_soc_dapm_widget *w,
+ 	struct pm8916_wcd_analog_priv *priv = dev_get_drvdata(component->dev);
+ 
+ 	/* This quirk is not required for revisions prior to CAJON_2_0 */
+-	if (priv->codec_version < 4)
++	if (priv->codec_version < 3)
+ 		return 0;
+ 
+ 	switch (event) {
+@@ -785,13 +785,17 @@ static const struct wcd_reg_seq pm8916_data = {
+ };
+ 
+ static const struct reg_default wcd_reg_defaults_pm8950[] = {
+-	{CDC_A_RX_COM_OCP_CTL, 0xd1},
++	{CDC_A_RX_COM_OCP_CTL, 0x12},
+ 	{CDC_A_RX_COM_OCP_COUNT, 0xff},
+ 	{CDC_D_SEC_ACCESS, 0xa5},
+ 	{CDC_D_PERPH_RESET_CTL3, 0x0f},
+ 	{CDC_A_TX_1_2_OPAMP_BIAS, 0x4c},
+ 	{CDC_A_NCP_FBCTRL, 0xa8},
+-	{CDC_A_NCP_VCTRL, 0xa4},
++	{CDC_A_NCP_VCTRL, 0xa7},
++	{CDC_A_NCP_CLIM_ADDR, 0x00},
++	{CDC_A_RX_COM_BIAS_DAC, 0x18},
++	{CDC_A_RX_HPH_L_TEST, 0x80},
++	{CDC_A_RX_HPH_R_TEST, 0x80},
+ 	{CDC_A_SPKR_DRV_CTL, 0x69},
+ 	{CDC_A_SPKR_DRV_DBG, 0x01},
+ 	{CDC_A_SEC_ACCESS, 0xa5},
+@@ -802,7 +806,7 @@ static const struct reg_default wcd_reg_defaults_pm8950[] = {
+ 	{CDC_A_SPKR_OCP_CTL, 0xe1},
+ 	{CDC_A_RX_HPH_BIAS_PA, 0xfa},
+ 	{CDC_A_MASTER_BIAS_CTL, 0x30},
+-	{CDC_A_MICB_1_INT_RBIAS, 0x00},
++	{CDC_A_MICB_1_INT_RBIAS, 0x59},
+ };
+ 
+ static const struct wcd_reg_seq pm8950_data = {
