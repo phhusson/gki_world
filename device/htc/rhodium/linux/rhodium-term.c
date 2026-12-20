@@ -202,13 +202,17 @@ struct drm_state {
 	uint32_t mode_blob;
 	int target_hz;
 	int cur_hz;
-	/* Dumb buffer */
-	uint32_t gem_handle;
-	uint32_t fb_id;
+	/* Double-buffered DRM dumb buffers + cached RAM shadow buffer */
+	uint32_t gem_handle[2];
+	uint32_t fb_id[2];
+	uint16_t *scanout[2];
+	int cur_buf;
+	int stale_min[2];
+	int stale_max[2];
 	uint32_t pitch;
 	uint32_t stride_px;
 	uint64_t map_size;
-	uint16_t *fb;
+	uint16_t *fb; /* Cached RAM shadow buffer drawn to by CPU */
 	/* Dirty tracking in physical panel Y coordinates [0..PANEL_H] */
 	int dirty_py_min;
 	int dirty_py_max;
@@ -432,50 +436,62 @@ static int drm_init(struct drm_state *d, int want_hz)
 	d->prop_plane_crtc_h = drm_find_prop(d->fd, d->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H");
 	d->prop_plane_damage = drm_find_prop(d->fd, d->plane_id, DRM_MODE_OBJECT_PLANE, "FB_DAMAGE_CLIPS");
 
-	/* Create 480x800 RGB565 dumb buffer */
-	struct drm_mode_create_dumb cd;
-	memset(&cd, 0, sizeof(cd));
-	cd.width = PANEL_W;
-	cd.height = PANEL_H;
-	cd.bpp = 16;
-	if (ioctl(d->fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd) < 0) {
-		perror("CREATE_DUMB");
-		return -1;
-	}
-	d->gem_handle = cd.handle;
-	d->pitch = cd.pitch;
-	d->stride_px = cd.pitch / 2;
-	d->map_size = cd.size;
+	/* Create double-buffered 480x800 RGB565 dumb buffers + cached shadow buffer */
+	for (int b = 0; b < 2; b++) {
+		struct drm_mode_create_dumb cd;
+		memset(&cd, 0, sizeof(cd));
+		cd.width = PANEL_W;
+		cd.height = PANEL_H;
+		cd.bpp = 16;
+		if (ioctl(d->fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd) < 0) {
+			perror("CREATE_DUMB");
+			return -1;
+		}
+		d->gem_handle[b] = cd.handle;
+		d->pitch = cd.pitch;
+		d->stride_px = cd.pitch / 2;
+		d->map_size = cd.size;
 
-	struct drm_mode_fb_cmd2 fb2;
-	memset(&fb2, 0, sizeof(fb2));
-	fb2.width = PANEL_W;
-	fb2.height = PANEL_H;
-	fb2.pixel_format = DRM_FORMAT_RGB565;
-	fb2.handles[0] = cd.handle;
-	fb2.pitches[0] = cd.pitch;
-	if (ioctl(d->fd, DRM_IOCTL_MODE_ADDFB2, &fb2) < 0) {
-		perror("ADDFB2");
-		return -1;
-	}
-	d->fb_id = fb2.fb_id;
+		struct drm_mode_fb_cmd2 fb2;
+		memset(&fb2, 0, sizeof(fb2));
+		fb2.width = PANEL_W;
+		fb2.height = PANEL_H;
+		fb2.pixel_format = DRM_FORMAT_RGB565;
+		fb2.handles[0] = cd.handle;
+		fb2.pitches[0] = cd.pitch;
+		if (ioctl(d->fd, DRM_IOCTL_MODE_ADDFB2, &fb2) < 0) {
+			perror("ADDFB2");
+			return -1;
+		}
+		d->fb_id[b] = fb2.fb_id;
 
-	struct drm_mode_map_dumb md;
-	memset(&md, 0, sizeof(md));
-	md.handle = cd.handle;
-	if (ioctl(d->fd, DRM_IOCTL_MODE_MAP_DUMB, &md) < 0) {
-		perror("MAP_DUMB");
-		return -1;
-	}
-	d->fb = mmap(NULL, d->map_size, PROT_READ | PROT_WRITE, MAP_SHARED, d->fd, md.offset);
-	if (d->fb == MAP_FAILED) {
-		perror("mmap dumb");
-		return -1;
+		struct drm_mode_map_dumb md;
+		memset(&md, 0, sizeof(md));
+		md.handle = cd.handle;
+		if (ioctl(d->fd, DRM_IOCTL_MODE_MAP_DUMB, &md) < 0) {
+			perror("MAP_DUMB");
+			return -1;
+		}
+		d->scanout[b] = mmap(NULL, d->map_size, PROT_READ | PROT_WRITE,
+				     MAP_SHARED, d->fd, md.offset);
+		if (d->scanout[b] == MAP_FAILED) {
+			perror("mmap dumb");
+			return -1;
+		}
+		d->stale_min[b] = PANEL_H;
+		d->stale_max[b] = 0;
 	}
 
-	/* Clear framebuffer to background color */
+	d->fb = malloc((size_t)d->pitch * PANEL_H);
+	if (!d->fb)
+		return -1;
+
+	/* Clear shadow + both scanout buffers to background color */
 	for (uint32_t i = 0; i < d->stride_px * PANEL_H; i++)
 		d->fb[i] = col_default_bg;
+	memcpy(d->scanout[0], d->fb, (size_t)d->pitch * PANEL_H);
+	memcpy(d->scanout[1], d->fb, (size_t)d->pitch * PANEL_H);
+	d->cur_buf = 0;
 
 	/* Initial atomic modeset */
 	uint32_t objs[3] = { d->conn_id, d->crtc_id, d->plane_id };
@@ -492,7 +508,7 @@ static int drm_init(struct drm_state *d, int want_hz)
 	uint64_t vals[13] = {
 		d->crtc_id,
 		1, d->mode_blob,
-		d->fb_id, d->crtc_id,
+		d->fb_id[0], d->crtc_id,
 		0, 0,
 		(uint64_t)PANEL_W << 16, (uint64_t)PANEL_H << 16,
 		0, 0,
@@ -537,6 +553,20 @@ static void drm_flush(struct drm_state *d)
 	d->dirty_py_max = 0;
 
 	int band_h = py2 - py1;
+	int front = d->cur_buf;
+	int back = front ^ 1;
+
+	/* Sync union of back buffer's stale region and current dirty band from shadow */
+	int cp1 = py1, cp2 = py2;
+	if (d->stale_min[back] < cp1) cp1 = d->stale_min[back];
+	if (d->stale_max[back] > cp2) cp2 = d->stale_max[back];
+	memcpy((uint8_t *)d->scanout[back] + (size_t)cp1 * d->pitch,
+	       (const uint8_t *)d->fb + (size_t)cp1 * d->pitch,
+	       (size_t)(cp2 - cp1) * d->pitch);
+	d->stale_min[back] = PANEL_H;
+	d->stale_max[back] = 0;
+	if (py1 < d->stale_min[front]) d->stale_min[front] = py1;
+	if (py2 > d->stale_max[front]) d->stale_max[front] = py2;
 
 	struct drm_mode_rect rect = {
 		.x1 = 0,
@@ -552,9 +582,9 @@ static void drm_flush(struct drm_state *d)
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 
 	uint32_t objs[1] = { d->plane_id };
-	uint32_t cnts[1] = { 1 };
-	uint32_t props[1] = { dmg_blob ? d->prop_plane_damage : d->prop_plane_fb_id };
-	uint64_t vals[1]  = { dmg_blob ? (uint64_t)dmg_blob : (uint64_t)d->fb_id };
+	uint32_t cnts[1] = { dmg_blob ? 2U : 1U };
+	uint32_t props[2] = { d->prop_plane_fb_id, d->prop_plane_damage };
+	uint64_t vals[2]  = { (uint64_t)d->fb_id[back], (uint64_t)dmg_blob };
 
 	struct drm_mode_atomic at;
 	memset(&at, 0, sizeof(at));
@@ -565,6 +595,7 @@ static void drm_flush(struct drm_state *d)
 	at.props_ptr = (uint64_t)(uintptr_t)props;
 	at.prop_values_ptr = (uint64_t)(uintptr_t)vals;
 	ioctl(d->fd, DRM_IOCTL_MODE_ATOMIC, &at);
+	d->cur_buf = back;
 
 	clock_gettime(CLOCK_MONOTONIC, &t1);
 	d->last_commit_us = (uint32_t)((t1.tv_sec - t0.tv_sec) * 1000000L +
@@ -583,15 +614,21 @@ static void drm_flush(struct drm_state *d)
 
 static void drm_cleanup(struct drm_state *d)
 {
-	if (d->fb && d->fb != MAP_FAILED)
-		munmap(d->fb, d->map_size);
+	free(d->fb);
+	d->fb = NULL;
+	for (int b = 0; b < 2; b++) {
+		if (d->scanout[b] && d->scanout[b] != MAP_FAILED)
+			munmap(d->scanout[b], d->map_size);
+	}
 	if (d->fd >= 0) {
 		drm_destroy_blob(d->fd, d->mode_blob);
-		if (d->fb_id)
-			ioctl(d->fd, DRM_IOCTL_MODE_RMFB, &d->fb_id);
-		if (d->gem_handle) {
-			struct drm_mode_destroy_dumb dd = { .handle = d->gem_handle };
-			ioctl(d->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+		for (int b = 0; b < 2; b++) {
+			if (d->fb_id[b])
+				ioctl(d->fd, DRM_IOCTL_MODE_RMFB, &d->fb_id[b]);
+			if (d->gem_handle[b]) {
+				struct drm_mode_destroy_dumb dd = { .handle = d->gem_handle[b] };
+				ioctl(d->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+			}
 		}
 		ioctl(d->fd, DRM_IOCTL_DROP_MASTER, 0);
 		close(d->fd);
