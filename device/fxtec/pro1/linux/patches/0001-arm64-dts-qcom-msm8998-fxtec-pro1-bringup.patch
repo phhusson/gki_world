@@ -1,5 +1,5 @@
 diff --git a/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts b/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
-index f5558495c..2e9fe9641 100644
+index f5558495c..fecbbee71 100644
 --- a/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
 +++ b/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
 @@ -9,6 +9,9 @@
@@ -38,7 +38,7 @@ index f5558495c..2e9fe9641 100644
  	};
  
  	ts_vio_vreg: ts-vio-vreg {
-@@ -614,6 +625,34 @@ mdp_vsync_n: mdp-vsync-n-state {
+@@ -614,6 +625,69 @@ mdp_vsync_n: mdp-vsync-n-state {
  		drive-strength = <2>;
  	};
  
@@ -49,6 +49,13 @@ index f5558495c..2e9fe9641 100644
 +		drive-strength = <2>;
 +	};
 +
++	cci0_default: cci0-default-state {
++		pins = "gpio17", "gpio18";
++		function = "cci_i2c";
++		bias-pull-up;
++		drive-strength = <2>;
++	};
++
 +	cci1_default: cci1-default-state {
 +		pins = "gpio19", "gpio20";
 +		function = "cci_i2c";
@@ -56,9 +63,37 @@ index f5558495c..2e9fe9641 100644
 +		drive-strength = <2>;
 +	};
 +
++	cam_mclk0_default: cam-mclk0-default-state {
++		pins = "gpio13";
++		function = "cam_mclk";
++		bias-disable;
++		drive-strength = <2>;
++	};
++
++	cam_mclk1_default: cam-mclk1-default-state {
++		pins = "gpio14";
++		function = "cam_mclk";
++		bias-disable;
++		drive-strength = <2>;
++	};
++
 +	cam_mclk2_default: cam-mclk2-default-state {
 +		pins = "gpio15";
 +		function = "cam_mclk";
++		bias-disable;
++		drive-strength = <2>;
++	};
++
++	cam_rear0_reset_default: cam-rear0-reset-default-state {
++		pins = "gpio30";
++		function = "gpio";
++		bias-disable;
++		drive-strength = <2>;
++	};
++
++	cam_rear1_reset_default: cam-rear1-reset-default-state {
++		pins = "gpio23";
++		function = "gpio";
 +		bias-disable;
 +		drive-strength = <2>;
 +	};
@@ -73,7 +108,7 @@ index f5558495c..2e9fe9641 100644
  	gpio_kb_pins_extra: gpio-kb-pins-extra-state {
  		pins = "gpio21", "gpio32", "gpio33", "gpio114",
  		       "gpio128", "gpio129";
-@@ -700,6 +739,29 @@ &usb3phy {
+@@ -700,6 +774,29 @@ &usb3phy {
  	vdda-pll-supply = <&vreg_l2a_1p2>;
  };
  
@@ -103,7 +138,7 @@ index f5558495c..2e9fe9641 100644
  /* GT9286 analog supply */
  &vreg_l28_3p0 {
  	regulator-min-microvolt = <2800000>;
-@@ -714,3 +776,858 @@ &wifi {
+@@ -714,3 +811,963 @@ &wifi {
  	vdd-1.3-rfa-supply = <&vreg_l17a_1p3>;
  	vdd-3.3-ch0-supply = <&vreg_l25a_3p3>;
  };
@@ -735,7 +770,39 @@ index f5558495c..2e9fe9641 100644
 +	};
 +};
 +
-+/* Camera: MSM8998 CAMSS + CCI v2 + Samsung S5K4H7 front camera. */
++/* Camera: MSM8998 CAMSS + CCI v2 + S5K4H7 front + rear cameras. */
++/ {
++	rear_cam_vdig_reg: rear-cam-vdig-reg {
++		compatible = "regulator-fixed";
++		regulator-name = "rear_cam_vdig";
++		regulator-min-microvolt = <1352000>;
++		regulator-max-microvolt = <1352000>;
++		enable-active-high;
++		gpio = <&pm8998_gpios 20 GPIO_ACTIVE_HIGH>;
++		vin-supply = <&vreg_s3a_1p35>;
++	};
++
++	rear_cam0_vana_reg: rear-cam0-vana-reg {
++		compatible = "regulator-fixed";
++		regulator-name = "rear_cam0_vana";
++		regulator-min-microvolt = <3312000>;
++		regulator-max-microvolt = <3312000>;
++		enable-active-high;
++		gpio = <&tlmm 29 GPIO_ACTIVE_HIGH>;
++		vin-supply = <&vreg_bob>;
++	};
++
++	rear_cam1_vana_reg: rear-cam1-vana-reg {
++		compatible = "regulator-fixed";
++		regulator-name = "rear_cam1_vana";
++		regulator-min-microvolt = <2800000>;
++		regulator-max-microvolt = <2800000>;
++		enable-active-high;
++		gpio = <&tlmm 27 GPIO_ACTIVE_HIGH>;
++		vin-supply = <&vreg_bob>;
++	};
++};
++
 +&soc {
 +	cci: cci@ca0c000 {
 +		compatible = "qcom,msm8996-cci";
@@ -762,7 +829,7 @@ index f5558495c..2e9fe9641 100644
 +			      "cci";
 +
 +		pinctrl-names = "default";
-+		pinctrl-0 = <&cci1_default>;
++		pinctrl-0 = <&cci0_default &cci1_default>;
 +		power-domains = <&mmcc CAMSS_TOP_GDSC>;
 +
 +		cci_i2c0: i2c-bus@0 {
@@ -770,6 +837,33 @@ index f5558495c..2e9fe9641 100644
 +			clock-frequency = <400000>;
 +			#address-cells = <1>;
 +			#size-cells = <0>;
++
++			camera@10 {
++				compatible = "sony,imx363";
++				reg = <0x10>;
++
++				clocks = <&mmcc CAMSS_MCLK0_CLK>;
++				assigned-clocks = <&mmcc CAMSS_MCLK0_CLK>;
++				assigned-clock-rates = <24000000>;
++
++				vio-supply = <&vreg_lvs1a_1p8>;
++				vana-supply = <&rear_cam0_vana_reg>;
++				vdig-supply = <&rear_cam_vdig_reg>;
++
++				reset-gpios = <&tlmm 30 GPIO_ACTIVE_LOW>;
++
++				pinctrl-names = "default";
++				pinctrl-0 = <&cam_mclk0_default &cam_rear0_reset_default>;
++
++				port {
++					imx363_ep: endpoint {
++						clock-lanes = <0>;
++						data-lanes = <1 2 3 4>;
++						link-frequencies = /bits/ 64 <337500000 669000000>;
++						remote-endpoint = <&csiphy0_ep>;
++					};
++				};
++			};
 +		};
 +
 +		cci_i2c1: i2c-bus@1 {
@@ -802,6 +896,34 @@ index f5558495c..2e9fe9641 100644
 +						data-lanes = <1 2>;
 +						link-frequencies = /bits/ 64 <450000000>;
 +						remote-endpoint = <&csiphy2_ep>;
++					};
++				};
++			};
++
++			camera@37 {
++				compatible = "galaxycore,gc5025";
++				reg = <0x37>;
++
++				clocks = <&mmcc CAMSS_MCLK1_CLK>;
++				assigned-clocks = <&mmcc CAMSS_MCLK1_CLK>;
++				assigned-clock-rates = <24000000>;
++
++				vio-supply = <&vreg_lvs1a_1p8>;
++				vana-supply = <&rear_cam1_vana_reg>;
++				vdig-supply = <&rear_cam_vdig_reg>;
++
++				reset-gpios = <&tlmm 23 GPIO_ACTIVE_LOW>;
++				standby-gpios = <&tlmm 28 GPIO_ACTIVE_HIGH>;
++
++				pinctrl-names = "default";
++				pinctrl-0 = <&cam_mclk1_default &cam_rear1_reset_default>;
++
++				port {
++					gc5025_ep: endpoint {
++						clock-lanes = <0>;
++						data-lanes = <1 2>;
++						link-frequencies = /bits/ 64 <540000000>;
++						remote-endpoint = <&csiphy1_ep>;
 +					};
 +				};
 +			};
@@ -950,6 +1072,24 @@ index f5558495c..2e9fe9641 100644
 +		ports {
 +			#address-cells = <1>;
 +			#size-cells = <0>;
++
++			port@0 {
++				reg = <0>;
++
++				csiphy0_ep: endpoint {
++					data-lanes = <0 1 2 3>;
++					remote-endpoint = <&imx363_ep>;
++				};
++			};
++
++			port@1 {
++				reg = <1>;
++
++				csiphy1_ep: endpoint {
++					data-lanes = <0 1>;
++					remote-endpoint = <&gc5025_ep>;
++				};
++			};
 +
 +			port@2 {
 +				reg = <2>;

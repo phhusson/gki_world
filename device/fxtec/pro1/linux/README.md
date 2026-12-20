@@ -211,6 +211,30 @@ Working:
   `msm_csiphy_5_0_1_hwreg.h` / `msm_csiphy_2phase_lane_config_v50`),
   `0010-clk-qcom-mmcc-msm8998-mclk-mnd-width.patch` (`.mnd_width = 8` on
   `mclk{0..3}_clk_src`), and `0002-media-i2c-add-s5k4h7.patch`.
+- Rear main camera (`qcom,camera@0`, `imx363` at `0-0010` chip id `0x0363` +
+  `cci_i2c0` + `camss@ca00020` `csiphy0` → `csid0` → `ispif0` →
+  `vfe0_rdi0` → `/dev/video0`): verified live 4-lane RAW10 Bayer (`SRGGB10P`)
+  capture using the exact `libmmcamera_imx363.so` init (32 regs) and mode
+  tables (76 regs each) at both `2016x1512` (`3810240 bytes: min=0 max=255
+  mean=43.87 nonzero=3806442/3810240 seq=0`, 337.5 MHz link / 280 MHz pixel
+  rate) and `4032x3024` (`15240960 bytes: min=0 max=255 mean=43.54
+  nonzero=15229074/15240960 seq=0`, 669 MHz link / 840 MHz pixel rate).
+  Supported by `0003-media-i2c-add-imx363.patch`, `rear_cam_vdig_reg`
+  (`pm8998_gpios 20`), `rear_cam0_vana_reg` (`tlmm 29`), and skipping
+  `vfe_get()`/`vfe_put()` in `vfe_parent_dev_ops_get()/put()` for
+  `CAMSS_660` in `0009-media-qcom-camss-add-msm8998.patch`.
+- Rear aux camera (`qcom,camera@1`, `gc5025` at `1-0037` chip id `0x5025` +
+  `cci_i2c1` + `camss@ca00020` `csiphy1` → `csid1` → `ispif0` →
+  `vfe0_rdi0` → `/dev/video0`): verified live 2-lane RAW10 Bayer (`SRGGB10P`)
+  capture using the exact `libmmcamera_gc5025.so` init (117 regs) and stream
+  tables at `2592x1944` (`6298560 bytes: min=0 max=255 mean=48.15
+  nonzero=6292513/6298560 seq=0`, 540 MHz link / 288 MHz pixel rate).
+  Supported by `0004-media-i2c-add-gc5025.patch`, `rear_cam_vdig_reg`
+  (`pm8998_gpios 20`), `rear_cam1_vana_reg` (`tlmm 27`), `reset-gpios`
+  (`tlmm 23`), and `standby-gpios` (`tlmm 28`, required active-high).
+- All three cameras (`imx363`, `gc5025`, `s5k4h7`) capture frames
+  back-to-back in a single boot with zero timeouts, zero SMMU faults, and
+  zero errors.
 
 Blocked / next:
 
