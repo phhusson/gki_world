@@ -321,20 +321,19 @@ static bool epo_unpack_gps(const uint8_t rec[72], gps_ephem_t *eph) {
         return false;
 
     /*
-     * Unmask MediaTek EPO_GR_3_1.DAT obfuscation:
-     *  - Upper 16 bits of words 1..14 are XOR-masked with 0x070e0000.
-     *  - Words 2, 3, 4, 5, 6, 8 also carry (svid << 12) in bits [17:12],
-     *    plus fixed lower-byte masks (verified 96/96 records across 3 days).
+     * Unmask MediaTek EPO_GR_3_1.DAT obfuscation (exact libmnl.so algorithm):
+     *   key  = rec[0x3c]  (w[15] byte 0, 0x1c on current MTK EPO files)
+     *   k2   = ~key & 0xff
+     *   mask = (key << 22) | (k2 << 1) | ((k2 ^ rec[3]) << 12)
+     * Applied to words 2..13 (byte offsets 0x08..0x34 inclusive).
      */
-    for (int i = 1; i <= 14; i++)
-        w[i] ^= 0x070e0000U;
-    uint32_t sv_mask = (uint32_t)svid << 12;
-    w[2] ^= sv_mask ^ 0xce00U;
-    w[3] ^= sv_mask ^ 0x3000U;
-    w[4] ^= sv_mask ^ 0x2000U;
-    w[5] ^= sv_mask ^ 0xce00U;
-    w[6] ^= sv_mask;
-    w[8] ^= sv_mask ^ 0x3000U;
+    uint8_t key = rec[0x3c];
+    if (key != 0) {
+        uint32_t k2 = (uint32_t)(~key & 0xffU);
+        uint32_t mask = ((uint32_t)key << 22) | (k2 << 1) | ((k2 ^ rec[3]) << 12);
+        for (int i = 2; i < 14; i++)
+            w[i] ^= mask;
+    }
 
     /* Reconstruct ICD-GPS-200 24-bit subframe words (matching MNL AidEPO layout) */
     uint32_t sf1_w8  = ((w[8] >> 24) << 16) | (w[2] >> 16);
