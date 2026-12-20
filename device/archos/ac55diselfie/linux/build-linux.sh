@@ -250,6 +250,11 @@ while [ ! -e /sys/class/net/wlan0 ] && [ "$i" -lt 150 ]; do
 	usleep 100000
 	i=$((i + 1))
 done
+if [ -e /sys/bus/rpmsg/devices/remoteproc2:smd-edge.APPS_FM.-1.-1/driver_override ] && \
+   [ ! -e /sys/bus/rpmsg/drivers/rpmsg_chrdev/remoteproc2:smd-edge.APPS_FM.-1.-1 ]; then
+	echo rpmsg_chrdev > /sys/bus/rpmsg/devices/remoteproc2:smd-edge.APPS_FM.-1.-1/driver_override 2>/dev/null || true
+	echo remoteproc2:smd-edge.APPS_FM.-1.-1 > /sys/bus/rpmsg/drivers/rpmsg_chrdev/bind 2>/dev/null || true
+fi
 if [ -x /bin/gkiw-wifi-up ] && [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]; then
 	/bin/gkiw-wifi-up
 fi
