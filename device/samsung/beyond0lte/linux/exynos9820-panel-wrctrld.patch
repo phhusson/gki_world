@@ -1,0 +1,102 @@
+From 1819b235ef79daf2de8e425634059563e1ba7136 Mon Sep 17 00:00:00 2001
+From: dev <dev@example.com>
+Date: Sun, 20 Dec 2026 13:39:51 +0100
+Subject: [PATCH] drm/panel: s6e3fa7-beyond0: enable WRCTRLD and drop
+ max-brightness gamma/AOR override
+
+---
+ .../drm/panel/panel-samsung-s6e3fa7-beyond0.c | 67 ++-----------------
+ 1 file changed, 7 insertions(+), 60 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c b/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c
+index 2c333d2cc..0e13bc04e 100644
+--- a/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c
++++ b/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c
+@@ -99,29 +99,8 @@ S6E3FA7_SEQ(seq_ffc, 0xc5, 0x09, 0x10, 0xc8, 0x1d, 0x39, 0x0f, 0x26,
+ S6E3FA7_SEQ(seq_partial, 0xc4, 0x5b, 0x41, 0x74, 0x0e, 0x00, 0x72,
+ 	    0x5a, 0x72, 0x72);
+ 
+-/* Maximum-brightness gamma from the vendor's beyond0 table. */
+-S6E3FA7_SEQ(seq_gamma, 0xca, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00,
+-	    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+-	    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+-	    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80);
+-S6E3FA7_SEQ(seq_aor, 0xb1, 0x00, 0x0c);
+-S6E3FA7_SEQ(seq_elvss, 0xb5, 0x19, 0xdc, 0x16, 0x01, 0x34, 0x67, 0x9a,
+-	    0xcd, 0x01, 0x22, 0x33, 0x44, 0x00, 0x00, 0x04, 0x44, 0x99,
+-	    0x09, 0x01, 0x11, 0x10, 0x00, 0x00);
+-S6E3FA7_SEQ(seq_vgh_vint, 0xf4, 0xeb, 0x23);
+-S6E3FA7_SEQ(seq_acl, 0xb4, 0x00, 0x00, 0x00, 0x48, 0x00, 0x9c, 0x55,
+-	    0x55, 0x55, 0x3f, 0xb7, 0x12, 0x00);
+-S6E3FA7_SEQ(seq_acl_dim, 0xb4, 0x20);
++S6E3FA7_SEQ(seq_wrctrld, 0x53, 0x20);
+ S6E3FA7_SEQ(seq_acl_off, 0x55, 0x00);
+-S6E3FA7_SEQ(seq_irc, 0xb8, 0x80, 0x00, 0x00, 0x00, 0x80, 0x61, 0x27,
+-	    0x2d, 0x48, 0xbf, 0x33, 0x69, 0x12, 0x7a, 0xda, 0x00, 0x00,
+-	    0x00, 0x00, 0x3c, 0x3c, 0x3c, 0x14, 0x14, 0x14, 0x14, 0x14,
+-	    0x14);
+-S6E3FA7_SEQ(seq_irc_on, 0xb8, 0x80);
+-S6E3FA7_SEQ(seq_poc2, 0xeb, 0x02, 0x1a, 0x33, 0x5e, 0x8c, 0xb3, 0xd9,
+-	    0xff);
+-S6E3FA7_SEQ(seq_poc3, 0xeb, 0xff);
+-S6E3FA7_SEQ(seq_gamma_update, 0xf7, 0x03);
+ 
+ /* DSU: tell the DDIC the 1080x2280 frame it has to time, before set-bl */
+ S6E3FA7_SEQ(seq_caset, 0x2a, 0x00, 0x00, 0x04, 0x37);
+@@ -221,47 +200,15 @@ static int s6e3fa7_on(struct s6e3fa7 *priv)
+ 	if (ret)
+ 		return ret;
+ 
+-	/* Brightness condition: gamma, AOR, ELVSS, VINT, ACL and IRC. */
+-	ret = s6e3fa7_write(dsi, seq_key2_on, sizeof(seq_key2_on));
+-	if (ret)
+-		return ret;
+-	ret = s6e3fa7_write(dsi, seq_gamma, sizeof(seq_gamma));
+-	if (ret)
+-		return ret;
+-	ret = s6e3fa7_write(dsi, seq_aor, sizeof(seq_aor));
+-	if (ret)
+-		return ret;
+-	ret = s6e3fa7_write(dsi, seq_elvss, sizeof(seq_elvss));
+-	if (ret)
+-		return ret;
+-	ret = s6e3fa7_write(dsi, seq_vgh_vint, sizeof(seq_vgh_vint));
+-	if (ret)
+-		return ret;
+-	ret = s6e3fa7_write(dsi, seq_acl, sizeof(seq_acl));
+-	if (ret)
+-		return ret;
+-	ret = s6e3fa7_write(dsi, seq_acl_dim, sizeof(seq_acl_dim));
++	/*
++	 * Enable DCS brightness control (WRCTRLD BCTRL=1) instead of
++	 * forcing the vendor maximum-brightness gamma / AOR=0x000c
++	 * (~99.5% duty cycle) table, which overheats the panel on white.
++	 */
++	ret = s6e3fa7_write(dsi, seq_wrctrld, sizeof(seq_wrctrld));
+ 	if (ret)
+ 		return ret;
+ 	ret = s6e3fa7_write(dsi, seq_acl_off, sizeof(seq_acl_off));
+-	if (ret)
+-		return ret;
+-	ret = s6e3fa7_write(dsi, seq_irc, sizeof(seq_irc));
+-	if (ret)
+-		return ret;
+-	ret = s6e3fa7_write(dsi, seq_irc_on, sizeof(seq_irc_on));
+-	if (ret)
+-		return ret;
+-	ret = s6e3fa7_write(dsi, seq_poc2, sizeof(seq_poc2));
+-	if (ret)
+-		return ret;
+-	ret = s6e3fa7_write(dsi, seq_poc3, sizeof(seq_poc3));
+-	if (ret)
+-		return ret;
+-	ret = s6e3fa7_write(dsi, seq_gamma_update, sizeof(seq_gamma_update));
+-	if (ret)
+-		return ret;
+-	ret = s6e3fa7_write(dsi, seq_key2_off, sizeof(seq_key2_off));
+ 	if (ret)
+ 		return ret;
+ 
+-- 
+2.53.0
+
