@@ -120,10 +120,10 @@ index 000000000..f4d85827a
 +MACHINE_END
 diff --git a/arch/arm/mach-qcom/pm-msm7200a.c b/arch/arm/mach-qcom/pm-msm7200a.c
 new file mode 100644
-index 000000000..ccedb9c8c
+index 000000000..bec1b5e33
 --- /dev/null
 +++ b/arch/arm/mach-qcom/pm-msm7200a.c
-@@ -0,0 +1,995 @@
+@@ -0,0 +1,1008 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A (ARM1136EJ-S) idle clock gating and deep sleep
@@ -574,6 +574,13 @@ index 000000000..ccedb9c8c
 +		 */
 +		u32 vote = readl_relaxed(pm_smem + SMEM_APPS_SLEEP_VOTE_OFF);
 +
++		/*
++		 * Clear ONLY M2A_5 (SMSM doorbell) after modem sleep ACK — NEVER
++		 * clear M2A_6 (DEM wakeup/abort FIQ), matching WinCE nk.exe 0x2a5b8
++		 * (mov r2, #32; str r2, [VIC+0xb0]). Clearing M2A_6 here would
++		 * swallow an early ARM9 abort FIQ and deadlock ARM11 in WFI.
++		 */
++		writel_relaxed(VIC_IRQ_A9_M2A_5, pm_vic + VIC_INT_CLEAR0);
 +		writeb_relaxed(HTC_DEX_CMD_ENTER_SLEEP,
 +			       pm_smem + SMEM_DEX_COMMAND_OFF);
 +		writel_relaxed(readl_relaxed(pm_smem + SMEM_DEX_SERIAL_OFF) + 1,
@@ -581,11 +588,11 @@ index 000000000..ccedb9c8c
 +		saved_vote = vote & APPS_SLEEP_VOTE_MASK;
 +		writel_relaxed(vote & ~APPS_SLEEP_VOTE_MASK,
 +			       pm_smem + SMEM_APPS_SLEEP_VOTE_OFF);
-+		udelay(1000);
-+		writel_relaxed(VIC_IRQ_A9_M2A_5 | VIC_IRQ_A9_M2A_6,
-+			       pm_vic + VIC_INT_CLEAR0);
 +		wmb();
-+		ret = cpu_suspend(0, msm7k_pc_finisher);
++		if (readl_relaxed(pm_vic + VIC_FIQ_STATUS0) & VIC_IRQ_A9_M2A_6)
++			ret = 1;
++		else
++			ret = cpu_suspend(0, msm7k_pc_finisher);
 +		vote = readl_relaxed(pm_smem + SMEM_APPS_SLEEP_VOTE_OFF);
 +		writel_relaxed(vote | saved_vote,
 +			       pm_smem + SMEM_APPS_SLEEP_VOTE_OFF);
@@ -930,6 +937,12 @@ index 000000000..ccedb9c8c
 +	} else {
 +		u32 vote = readl_relaxed(pm_smem + SMEM_APPS_SLEEP_VOTE_OFF);
 +
++		/*
++		 * Match WinCE nk.exe 0x2a5b4..0x2a614: clear ONLY M2A_5 (never
++		 * M2A_6!) and do not sleep before WFI, so an early ARM9 wakeup
++		 * or abort FIQ is never swallowed into a permanent WFI deadlock.
++		 */
++		writel_relaxed(VIC_IRQ_A9_M2A_5, pm_vic + VIC_INT_CLEAR0);
 +		writeb_relaxed(HTC_DEX_CMD_ENTER_SLEEP,
 +			       pm_smem + SMEM_DEX_COMMAND_OFF);
 +		writel_relaxed(readl_relaxed(pm_smem + SMEM_DEX_SERIAL_OFF) + 1,
@@ -937,11 +950,11 @@ index 000000000..ccedb9c8c
 +		saved_vote = vote & APPS_SLEEP_VOTE_MASK;
 +		writel_relaxed(vote & ~APPS_SLEEP_VOTE_MASK,
 +			       pm_smem + SMEM_APPS_SLEEP_VOTE_OFF);
-+		udelay(500);
-+		writel_relaxed(VIC_IRQ_A9_M2A_5 | VIC_IRQ_A9_M2A_6,
-+			       pm_vic + VIC_INT_CLEAR0);
 +		wmb();
-+		ret = cpu_suspend(0, msm7k_pc_finisher);
++		if (readl_relaxed(pm_vic + VIC_FIQ_STATUS0) & VIC_IRQ_A9_M2A_6)
++			ret = 1;
++		else
++			ret = cpu_suspend(0, msm7k_pc_finisher);
 +		vote = readl_relaxed(pm_smem + SMEM_APPS_SLEEP_VOTE_OFF);
 +		writel_relaxed(vote | saved_vote,
 +			       pm_smem + SMEM_APPS_SLEEP_VOTE_OFF);

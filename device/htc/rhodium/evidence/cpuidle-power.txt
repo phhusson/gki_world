@@ -59,8 +59,9 @@ Kernel: Linux 6.18.65-dirty (#138 -> #141/#142, armv6l, CONFIG_CPU_IDLE=y, menu 
    exact monotonic wall-clock time, display/Wi-Fi/SSH/input fully responsive; awake-instant ADC
    reads 200-210 mA at 122.88 MHz with true collapsed-average lower.)
 
-- Kernel #143 live-verified on battery across automatic AC-unplug transition
-  (`usb_online=0`, `adbd=off`, `usb_pm=suspended`), full 5.4 MB Wi-Fi `scp` burst
-  at 494.7 KB/s (bit-exact SHA256 `6a1ce5ed...`) with `acpu <= 256 MHz` + aborted-PC
-  DGT expiry re-arm + DEX-busy + `GLBL_CLK_ENA` guards, followed by immediate
-  `PC-NO-XO` resumption (`pc=14 -> 23`, exact `t0=290.27 -> t1=296.37` across `sleep 6`).
+- Kernel #144 live-verified on battery after fixing lost-FIQ WFI deadlock (clearing
+  ONLY `VIC_IRQ_A9_M2A_5`, never `M2A_6`, matching WinCE `nk.exe` `0x2a5b8`, removing
+  pre-WFI `udelay`, and checking `VIC_FIQ_STATUS0 & VIC_IRQ_A9_M2A_6` before
+  `cpu_suspend`): 59 idle power collapses (`11.27 s`) + 515 cleanly handled aborts
+  + 77 `htc-microp-ksc` keyboard/slide IRQs (`uptime 250.24 s`), staying 100%
+  responsive to keyboard slide, typing, buttons, and Wi-Fi SSH.
