@@ -48,7 +48,8 @@ KBUILD="make -C $KERNEL ARCH=arm64 CROSS_COMPILE=$CROSS_COMPILE"
 # soc/qcom/msm8937/linux/patches and
 # device/archos/ac55diselfie/linux/patches are the recorded form of every
 # local kernel change.
-for patch in "$ROOT"/soc/qcom/msm8937/linux/patches/*.patch \
+for patch in "$ROOT"/soc/qcom/linux/patches/*.patch \
+	     "$ROOT"/soc/qcom/msm8937/linux/patches/*.patch \
 	     "$ROOT"/device/archos/ac55diselfie/linux/patches/*.patch; do
 	[ -e "$patch" ] || continue
 	if git -C "$KERNEL" apply --check "$patch" 2>/dev/null; then

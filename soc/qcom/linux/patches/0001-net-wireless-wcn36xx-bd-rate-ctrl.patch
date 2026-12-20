@@ -1,0 +1,46 @@
+diff --git a/drivers/net/wireless/ath/wcn36xx/main.c b/drivers/net/wireless/ath/wcn36xx/main.c
+index ad8a4bd91..5e782c532 100644
+--- a/drivers/net/wireless/ath/wcn36xx/main.c
++++ b/drivers/net/wireless/ath/wcn36xx/main.c
+@@ -1611,6 +1611,9 @@ static int wcn36xx_probe(struct platform_device *pdev)
+ 		goto out_wq;
+ 	}
+ 
++	wcn->force_ctrl_bd_rate = of_property_read_bool(pdev->dev.of_node,
++							"qcom,broken-fw-forced-ctrl-bd-rate");
++
+ 	addr = of_get_property(pdev->dev.of_node, "local-mac-address", &ret);
+ 	if (addr && ret != ETH_ALEN) {
+ 		wcn36xx_err("invalid local-mac-address\n");
+diff --git a/drivers/net/wireless/ath/wcn36xx/txrx.c b/drivers/net/wireless/ath/wcn36xx/txrx.c
+index 882699879..7af62638b 100644
+--- a/drivers/net/wireless/ath/wcn36xx/txrx.c
++++ b/drivers/net/wireless/ath/wcn36xx/txrx.c
+@@ -531,7 +531,12 @@ static void wcn36xx_set_tx_data(struct wcn36xx_tx_bd *bd,
+ 	bool is_data_qos = ieee80211_is_data_qos(hdr->frame_control);
+ 	u16 tid = 0;
+ 
+-	bd->bd_rate = WCN36XX_BD_RATE_DATA;
++	/* Some firmware (e.g. WCN3620 CNSS-PR-4-0-00317, API 1.5.1.2) drops
++	 * QoS data frames over the air with BD_RATE_DATA (0) / BD_RATE_MGMT (2);
++	 * use BD_RATE_CTRL (3) when opted in via DT.
++	 */
++	bd->bd_rate = wcn->force_ctrl_bd_rate ?
++		WCN36XX_BD_RATE_CTRL : WCN36XX_BD_RATE_DATA;
+ 
+ 	/*
+ 	 * For not unicast frames mac80211 will not set sta pointer so use
+diff --git a/drivers/net/wireless/ath/wcn36xx/wcn36xx.h b/drivers/net/wireless/ath/wcn36xx/wcn36xx.h
+index 8c43f67bd..ef42683a0 100644
+--- a/drivers/net/wireless/ath/wcn36xx/wcn36xx.h
++++ b/drivers/net/wireless/ath/wcn36xx/wcn36xx.h
+@@ -289,6 +289,9 @@ struct wcn36xx {
+ 	/* RF module */
+ 	unsigned		rf_id;
+ 
++	/* Workaround for firmware dropping data frames with BD_RATE_DATA */
++	bool			force_ctrl_bd_rate;
++
+ #ifdef CONFIG_WCN36XX_DEBUGFS
+ 	/* Debug file system entry */
+ 	struct wcn36xx_dfs_entry    dfs;
