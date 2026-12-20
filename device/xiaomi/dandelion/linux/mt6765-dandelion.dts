@@ -1242,13 +1242,6 @@
 		clock-output-names = "clk13m";
 	};
 
-	bl_pwm: backlight {
-		compatible = "pwm-backlight";
-		pwms = <&disp_pwm 0 500000>;
-		brightness-levels = <0 4 8 16 32 64 128 255>;
-		default-brightness-level = <6>;
-	};
-
 	reserved-memory {
 		sspm_share: sspm-share {
 			no-map;
@@ -1274,15 +1267,6 @@
 			reg = <0x0 0x10017000 0x0 0x1000>;
 			interrupts = <GIC_SPI 194 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&clk13m>;
-		};
-
-		disp_pwm: pwm@1100e000 {
-			compatible = "mediatek,mt8183-disp-pwm";
-			reg = <0x0 0x1100e000 0x0 0x1000>;
-			#pwm-cells = <2>;
-			clocks = <&topckgen CLK_TOP_DISP_PWM_SEL>,
-				 <&infracfg CLK_IFR_DISP_PWM>;
-			clock-names = "main", "mm";
 		};
 
 		sspm: sspm@10440000 {
