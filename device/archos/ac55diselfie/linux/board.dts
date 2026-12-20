@@ -841,44 +841,70 @@
 	};
 };
 
+/ {
+	cpus {
+		idle-states {
+			entry-method = "psci";
+
+			cpu_sleep_0: cpu-sleep-0 {
+				compatible = "arm,idle-state";
+				idle-state-name = "standalone-power-collapse";
+				arm,psci-suspend-param = <0x40000003>;
+				entry-latency-us = <125>;
+				exit-latency-us = <180>;
+				min-residency-us = <595>;
+				local-timer-stop;
+			};
+		};
+	};
+};
+
 &cpu0 {
 	clocks = <&apcs0>;
 	clock-names = "cpu";
+	cpu-idle-states = <&cpu_sleep_0>;
 };
 
 &cpu1 {
 	clocks = <&apcs0>;
 	clock-names = "cpu";
+	cpu-idle-states = <&cpu_sleep_0>;
 };
 
 &cpu2 {
 	clocks = <&apcs0>;
 	clock-names = "cpu";
+	cpu-idle-states = <&cpu_sleep_0>;
 };
 
 &cpu3 {
 	clocks = <&apcs0>;
 	clock-names = "cpu";
+	cpu-idle-states = <&cpu_sleep_0>;
 };
 
 &cpu4 {
 	clocks = <&apcs1>;
 	clock-names = "cpu";
+	cpu-idle-states = <&cpu_sleep_0>;
 };
 
 &cpu5 {
 	clocks = <&apcs1>;
 	clock-names = "cpu";
+	cpu-idle-states = <&cpu_sleep_0>;
 };
 
 &cpu6 {
 	clocks = <&apcs1>;
 	clock-names = "cpu";
+	cpu-idle-states = <&cpu_sleep_0>;
 };
 
 &cpu7 {
 	clocks = <&apcs1>;
 	clock-names = "cpu";
+	cpu-idle-states = <&cpu_sleep_0>;
 };
 
 &apcs1 {
