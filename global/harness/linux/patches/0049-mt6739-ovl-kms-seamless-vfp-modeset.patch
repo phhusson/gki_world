@@ -1,0 +1,66 @@
+diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+--- a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
++++ b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+@@ -486,13 +486,14 @@
+ {
+ 	struct drm_pending_vblank_event *event = crtc->state->event;
+ 
++	if (crtc->state->active)
++		mt6739_ovl_apply_mode_vfp(to_ovl_drm(crtc->dev),
++					  &crtc->state->adjusted_mode);
++
+ 	if (!event)
+ 		return;
+ 
+ 	crtc->state->event = NULL;
+-	if (drm_atomic_crtc_needs_modeset(crtc->state))
+-		mt6739_ovl_apply_mode_vfp(to_ovl_drm(crtc->dev),
+-					  &crtc->state->adjusted_mode);
+ 
+ 	spin_lock_irq(&crtc->dev->event_lock);
+ 	if (drm_crtc_vblank_get(crtc) == 0)
+@@ -648,9 +649,43 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++static int mt6739_ovl_atomic_check(struct drm_device *dev,
++				   struct drm_atomic_state *state)
++{
++	struct drm_crtc *crtc;
++	struct drm_crtc_state *old_cs, *new_cs;
++	int i, ret;
++
++	ret = drm_atomic_helper_check(dev, state);
++	if (ret)
++		return ret;
++
++	/*
++	 * All discrete modes share the same active geometry and fixed DSI PLL,
++	 * differing only in VFP.  Clear mode_changed so switching refresh rates
++	 * updates DSI_VFP_NL seamlessly without disabling/re-enabling the panel.
++	 */
++	for_each_oldnew_crtc_in_state(state, crtc, old_cs, new_cs, i) {
++		const struct drm_display_mode *om = &old_cs->mode;
++		const struct drm_display_mode *nm = &new_cs->mode;
++
++		if (old_cs->active && new_cs->active &&
++		    new_cs->mode_changed && !new_cs->active_changed &&
++		    om->hdisplay == nm->hdisplay &&
++		    om->vdisplay == nm->vdisplay &&
++		    om->htotal == nm->htotal &&
++		    om->vtotal != nm->vtotal) {
++			new_cs->mode_changed = false;
++			new_cs->no_vblank = false;
++		}
++	}
++
++	return 0;
++}
++
+ static const struct drm_mode_config_funcs mt6739_ovl_mode_config_funcs = {
+ 	.fb_create = drm_gem_fb_create,
+-	.atomic_check = drm_atomic_helper_check,
++	.atomic_check = mt6739_ovl_atomic_check,
+ 	.atomic_commit = drm_atomic_helper_commit,
+ };
+ 
