@@ -197,6 +197,11 @@ Working:
   `RX{7,8} Digital Volume = 84`, `Spkr{Left,Right} PA Volume = 10`,
   `COMP/BOOST/DAC Switch = 1`, `VISENSE Switch = 0` was audibly confirmed
   with zero errors and zero underruns.
+  - **3.5mm headset (`HPHL`/`HPHR`)**: verified live 4 s 440 Hz stereo
+    playback (`192000/192000` frames) via `SLIM RX{0,1} MUX = AIF1_PB`,
+    `RX INT{1,2}_1 MIX1 INP0 = RX{0,1}`, `RX INT{1,2} DEM MUX =
+    CLSH_DSM_OUT`, `COMP{1,2} Switch = 1`, `RX{1,2} Digital Volume = 84`,
+    `HPH{L,R} Volume = 16` (audibly confirmed).
 - Thermal sensors & cooling (23 live zones, 3 cooling devices):
   - `tsens0` (13 zones: `cpu0..7`, `clust0-mhm`, `clust1-mhm`, `cluster1-l2`,
     `gpu-bottom`, `gpu-top`) and `tsens1` (6 zones: `modem`, `mem`, `wlan`,
