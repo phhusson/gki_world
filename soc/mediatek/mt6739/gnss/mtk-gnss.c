@@ -1312,8 +1312,8 @@ static void deg_to_nmea_dm(double deg, double *dm, char *hemi, char pos_c, char 
  * 5. CONSYS GPS DSP Boot & Runtime Measurement Engine
  * ========================================================================= */
 
-/* 106-byte MT6739 CONSYS GPS DSP boot configuration (0xfe08) */
-static const uint8_t DSP_BOOT_CFG[106] = {
+/* 106-byte MT6739/MT6765 CONSYS GPS DSP boot configuration (0xfe08) */
+static uint8_t DSP_BOOT_CFG[106] = {
     0x1a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78,
     0x00, 0x80, 0x04, 0x80, 0x7b, 0x00, 0x2c, 0x00,
@@ -1321,7 +1321,7 @@ static const uint8_t DSP_BOOT_CFG[106] = {
     0xff, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
     0x0f, 0x00, 0x0f, 0x00, 0xff, 0x7f, 0xff, 0xff,
     0xff, 0x7f, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff,
-    0xff, 0xff, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xff, 0xff, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, /* byte 58: 0x03=G+R+E, 0x06=G+C, 0x07=G+R+E+C */
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -1502,6 +1502,7 @@ static void usage(const char *prog) {
         "  --epo <path>      MediaTek EPO_GR_3_1.DAT file for XTRA orbit injection\n"
         "  --utc <epoch>     Inject UTC Unix timestamp (default: system clock)\n"
         "  --pos <lat,lon>   Optional approximate position for visibility/Doppler aiding\n"
+        "  --b58 <hex>       DSP_BOOT_CFG[58] constellation mask (default: 0x07 = G+R+E+C)\n"
         "  --duration <sec>  Run duration in seconds (default: 0 = forever)\n",
         prog);
 }
@@ -1523,6 +1524,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--epo") && i + 1 < argc) epo_path = argv[++i];
         else if (!strcmp(argv[i], "--utc") && i + 1 < argc) utc_inject = strtoll(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--duration") && i + 1 < argc) duration_sec = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--b58") && i + 1 < argc) DSP_BOOT_CFG[58] = (uint8_t)strtol(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--pos") && i + 1 < argc) {
             if (sscanf(argv[++i], "%lf,%lf", &approx_lat, &approx_lon) == 2)
                 have_approx_pos = true;
@@ -1626,11 +1628,11 @@ int main(int argc, char **argv) {
         sv_sched[n_sched * 2 + 1] = 0x10; /* GLONASS */
         n_sched++;
     }
-    /* Build separate Galileo acquisition list (appended after first GPS fix so GPS correlators aren't starved) */
+    /* Build separate Galileo + BeiDou acquisition list (sent post-fix with primary GPS+GLONASS) */
     uint8_t gal_sched_buf[32 * 2];
     int n_gal_sched = 0;
     if (gal_rnx_count > 0 && have_approx_pos) {
-        for (int sv = 1; sv <= MAX_GAL_SV && n_gal_sched < 12; sv++) {
+        for (int sv = 1; sv <= MAX_GAL_SV && n_gal_sched < 10; sv++) {
             sv_pos_t sp;
             gps_propagate_sv(&gal_ephs[sv], gps_tow, &sp);
             if (!sp.valid) continue;
@@ -1644,8 +1646,25 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[POS] Prior (%.4f, %.4f): %d/%d Galileo SVs above 10 deg queued (post-fix)\n",
                 approx_lat, approx_lon, n_gal_sched, gal_rnx_count);
     }
+    int bds_sched = 0;
+    if (bds_rnx_count > 0 && have_approx_pos && (DSP_BOOT_CFG[58] & 0x04)) {
+        for (int sv = 6; sv <= MAX_BDS_SV && n_gal_sched < 20; sv++) {
+            sv_pos_t sp;
+            gps_propagate_sv(&bds_ephs[sv], gps_tow - 14.0, &sp);
+            if (!sp.valid) continue;
+            compute_el_az_doppler(rx_ecef, approx_lat, approx_lon, &sp);
+            if (sp.el_deg > 10.0) {
+                gal_sched_buf[n_gal_sched * 2 + 0] = (uint8_t)sv;
+                gal_sched_buf[n_gal_sched * 2 + 1] = 0x20; /* BeiDou */
+                n_gal_sched++;
+                bds_sched++;
+            }
+        }
+        fprintf(stderr, "[POS] Prior (%.4f, %.4f): %d/%d BeiDou SVs above 10 deg queued (post-fix)\n",
+                approx_lat, approx_lon, bds_sched, bds_rnx_count);
+    }
     if (n_gal_sched == 0) {
-        for (int sv = 1; sv <= MAX_GAL_SV && n_gal_sched < 12; sv++) {
+        for (int sv = 1; sv <= MAX_GAL_SV && n_gal_sched < 10; sv++) {
             if (gal_rnx_count == 0 || gal_ephs[sv].valid) {
                 gal_sched_buf[n_gal_sched * 2 + 0] = (uint8_t)sv;
                 gal_sched_buf[n_gal_sched * 2 + 1] = 0x04; /* Galileo */
@@ -1731,7 +1750,7 @@ int main(int argc, char **argv) {
                 dsp_ch_meas_t *m = &meas[n_meas++];
                 bool locked = (f.pay[18] == 0x05 &&
                                (f.pay[5] == 0x14 || (f.pay[2] == 0x04 && f.pay[5] == 0x10) ||
-                                (f.pay[2] == 0x20 && f.pay[5] == 0x10)));
+                                (f.pay[2] == 0x20 && (f.pay[5] == 0x01 || f.pay[5] == 0x10 || f.pay[5] == 0x14))));
                 uint16_t z_raw = get_le16(f.pay + 23);
                 /*
                  * MT6765/CONNAC1 sets p21=0x06 on some locks and p21=0x00 on
