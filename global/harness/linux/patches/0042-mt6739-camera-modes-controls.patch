@@ -633,7 +633,7 @@
 +		.height       = 1080,
 +		.bytesperline = (1920 * 10) / 8,
 +		.sizeimage    = ((1920 * 10) / 8) * 1080,
-+		.fps          = 45,
++		.fps          = 30,
 +	},
 +	{
 +		.name         = "preview",
@@ -641,7 +641,7 @@
 +		.height       = 972,
 +		.bytesperline = (1296 * 10) / 8,
 +		.sizeimage    = ((1296 * 10) / 8) * 972,
-+		.fps          = 50,
++		.fps          = 30,
 +	},
 +	{
 +		.name         = "slim_video",
@@ -649,7 +649,7 @@
 +		.height       = 720,
 +		.bytesperline = (1280 * 10) / 8,
 +		.sizeimage    = ((1280 * 10) / 8) * 720,
-+		.fps          = 60,
++		.fps          = 30,
 +	},
 +	{
 +		.name         = "hs_video",
@@ -657,7 +657,7 @@
 +		.height       = 480,
 +		.bytesperline = (640 * 10) / 8,
 +		.sizeimage    = ((640 * 10) / 8) * 480,
-+		.fps          = 60,
++		.fps          = 30,
 +	},
 +};
 +
@@ -682,7 +682,7 @@
  	struct mt6739_cam_v4l2 vcam;
  };
  
-@@ -334,6 +400,54 @@
+@@ -334,6 +400,23 @@
  	if (!ret)
  		ret = cam_write_table(c, gc5025_init_post,
  				      ARRAY_SIZE(gc5025_init_post));
@@ -690,43 +690,12 @@
 +		const struct gc5025_mode_cfg *m = &gc5025_hw_modes[c->mode_idx];
 +		u16 hb = c->hblank ? (u16)c->hblank : m->hb;
 +		u16 vb = c->vblank ? (u16)c->vblank : m->vb;
-+		u16 row_start = 0x001c + (((CAM_HEIGHT - m->height) / 2) & ~1U);
-+		u16 col_start = 0x0004 + (((CAM_WIDTH - m->width) / 2) & ~1U);
-+		/*
-+		 * Shrink the sensor readout window (0x09..0x10) to unlock higher
-+		 * frame rates, keeping a small border offset (0x91..0x94 = 2,3)
-+		 * and padding out_h/out_w slightly so CAMSV always sees enough
-+		 * active lines/pixels for PASS1_DON.
-+		 */
-+		u16 pad_h = (c->mode_idx == 0) ? 0 : (m->width >= 1920 ? 24 : 16);
-+		u16 pad_w = (c->mode_idx == 0) ? 0 : (m->width >= 1920 ? 16 : 0);
-+		u16 win_h = m->height + pad_h + 4;
-+		u16 win_w = m->width + pad_w + 16;
-+		u16 out_h = m->height + pad_h;
-+		u16 out_w = m->width + pad_w;
 +
 +		ret = cam_i2c_write(c, GC5025_REG_PAGE, GC5025_PAGE_ZERO);
 +		ret |= cam_i2c_write(c, 0x05, (hb >> 8) & 0x0f);
 +		ret |= cam_i2c_write(c, 0x06, hb & 0xff);
 +		ret |= cam_i2c_write(c, 0x07, (vb >> 8) & 0x1f);
 +		ret |= cam_i2c_write(c, 0x08, vb & 0xff);
-+		ret |= cam_i2c_write(c, 0x09, (row_start >> 8) & 0x0f);
-+		ret |= cam_i2c_write(c, 0x0a, row_start & 0xff);
-+		ret |= cam_i2c_write(c, 0x0b, (col_start >> 8) & 0x0f);
-+		ret |= cam_i2c_write(c, 0x0c, col_start & 0xff);
-+		ret |= cam_i2c_write(c, 0x0d, (win_h >> 8) & 0x0f);
-+		ret |= cam_i2c_write(c, 0x0e, win_h & 0xff);
-+		ret |= cam_i2c_write(c, 0x0f, (win_w >> 8) & 0x0f);
-+		ret |= cam_i2c_write(c, 0x10, win_w & 0xff);
-+		ret |= cam_i2c_write(c, 0x90, 0x01);
-+		ret |= cam_i2c_write(c, 0x91, 0x00);
-+		ret |= cam_i2c_write(c, 0x92, 0x02);
-+		ret |= cam_i2c_write(c, 0x93, 0x00);
-+		ret |= cam_i2c_write(c, 0x94, 0x03);
-+		ret |= cam_i2c_write(c, 0x95, (out_h >> 8) & 0x0f);
-+		ret |= cam_i2c_write(c, 0x96, out_h & 0xff);
-+		ret |= cam_i2c_write(c, 0x97, (out_w >> 8) & 0x0f);
-+		ret |= cam_i2c_write(c, 0x98, out_w & 0xff);
 +		if (c->dgain) {
 +			ret |= cam_i2c_write(c, 0xb1, (c->dgain >> 6) & 0x0f);
 +			ret |= cam_i2c_write(c, 0xb2, (c->dgain << 2) & 0xfc);
@@ -737,7 +706,7 @@
  	if (ret)
  		dev_err(c->dev, "sensor stream on failed: %d\n", ret);
  	return ret;
-@@ -398,12 +512,14 @@
+@@ -398,12 +481,14 @@
  		}
  	}
  
@@ -758,7 +727,7 @@
  	writel(1, c->larb2 + LARB2_SW_FLAG);
  
  	/* Sensor held in reset/power-down while the rails come up. */
-@@ -658,11 +774,13 @@
+@@ -658,11 +743,13 @@
  			cam_read_id(c);
  	}
  
@@ -777,7 +746,7 @@
  	writel(1, c->larb2 + LARB2_SW_FLAG);
  
  	ret = cam_camsv_reset(c);
-@@ -766,11 +884,13 @@
+@@ -766,11 +853,13 @@
  			cam_read_id(c);
  	}
  
@@ -796,7 +765,7 @@
  	writel(1, c->larb2 + LARB2_SW_FLAG);
  
  	ret = cam_camsv_reset(c);
-@@ -784,12 +904,16 @@
+@@ -784,12 +873,18 @@
  	writel(CAMSV_TG_PATH_CFG_VAL, b + CAMSV_TG_PATH_CFG);
  	writel(CAMSV_TG_SEN_MODE_VAL & ~0x1, b + CAMSV_TG_SEN_MODE);
  	writel(CAMSV_TG_VF_CON_STOP, b + CAMSV_TG_VF_CON);
@@ -808,9 +777,11 @@
 -	       b + CAMSV_IMGO_STRIDE);
 +	{
 +		const struct mt6739_cam_mode *m = &gc5025_v4l2_modes[c->mode_idx];
++		u32 x0 = ((CAM_WIDTH - m->width) / 2) & ~1U;
++		u32 y0 = ((CAM_HEIGHT - m->height) / 2) & ~1U;
 +
-+		writel(m->width << 16, b + CAMSV_TG_GRAB_PXL);
-+		writel(m->height << 16, b + CAMSV_TG_GRAB_LIN);
++		writel(((x0 + m->width) << 16) | x0, b + CAMSV_TG_GRAB_PXL);
++		writel(((y0 + m->height) << 16) | y0, b + CAMSV_TG_GRAB_LIN);
 +		writel(m->bytesperline - 1, b + CAMSV_IMGO_XSIZE);
 +		writel(m->height - 1, b + CAMSV_IMGO_YSIZE);
 +		writel(CAMSV_IMGO_STRIDE_BITS | m->bytesperline,
@@ -819,7 +790,7 @@
  	writel(CAMSV_IMGO_CON_VAL, b + CAMSV_IMGO_CON);
  	writel(CAMSV_IMGO_CON2_VAL, b + CAMSV_IMGO_CON2);
  	writel(0, b + CAMSV_IMGO_CROP);
-@@ -887,12 +1011,82 @@
+@@ -887,12 +982,82 @@
  	return ret;
  }
  
@@ -907,7 +878,7 @@
  };
  
  /* Sysfs interface */
-@@ -1187,12 +1381,23 @@
+@@ -1187,12 +1352,23 @@
  			.bytesperline = CAM_BYTES_PER_LINE,
  			.sizeimage    = CAM_FRAME_SIZE,
  			.pixfmt       = V4L2_PIX_FMT_SRGGB10P,
