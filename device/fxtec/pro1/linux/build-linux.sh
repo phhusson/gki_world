@@ -91,9 +91,10 @@ mkdir -p "$R/bin" "$R/sbin" "$R/usr/bin" "$R/usr/sbin" "$R/lib" "$R/usr/lib" \
 
 "$CC" -static -O2 -s -o "$R/init" "$ROOT/global/harness/linux/init.c"
 "$CC" -static -O2 -s -o "$R/bin/gkiw-adbd" "$ROOT/global/harness/linux/adbd.c"
-"$CC" -static -O2 -s -o "$R/bin/rmtfs" "$ROOT/device/freebox/fbx7hd/linux/rmtfs.c"
+"$CC" -static -O2 -s -o "$R/bin/rmtfs" "$ROOT/soc/qcom/rmtfs.c"
 "$CC" -static -O2 -s -o "$R/bin/tqftpserv" "$ROOT/device/freebox/fbx7hd/linux/tqftpserv.c"
 "$CC" -static -O2 -s -o "$R/bin/gkiw-bt" "$ROOT/global/harness/linux/gkiw-bt.c"
+"$CC" -static -O2 -s -o "$R/bin/sns_reg2d" "$DEV/linux/sns_reg2d.c"
 cp "$ROOT/global/harness/linux/pet-wdt.sh" "$R/bin/pet-wdt"
 cp "$ROOT/global/harness/linux/logcat.sh" "$R/bin/logcat"
 cp "$ROOT/global/harness/linux/gkiw-wifi-up.sh" "$R/bin/gkiw-wifi-up"
@@ -140,12 +141,19 @@ if [ -f "$FW_INITRAMFS" ]; then
 		'lib/firmware/qcom/msm8998/fxtec/adsp.mbn' \
 		'lib/firmware/qcom/msm8998/fxtec/adspr.jsn' \
 		'lib/firmware/qcom/msm8998/fxtec/adspua.jsn' \
+		'lib/firmware/qcom/msm8998/fxtec/slpi_v2.mbn' \
+		'lib/firmware/qcom/msm8998/fxtec/slpir.jsn' \
+		'lib/firmware/qcom/msm8998/fxtec/slpius.jsn' \
 		'lib/firmware/qcom/msm8998/fxtec/a540_zap.mbn' \
 		'lib/firmware/qcom/msm8998/fxtec/mba.mbn' \
 		'lib/firmware/qcom/msm8998/fxtec/modem.mbn' \
 		'lib/firmware/qcom/msm8998/fxtec/wlanmdsp.mbn' \
 		'lib/firmware/qcom/msm8998/fxtec/modemuw.jsn' \
 		'lib/firmware/qcom/msm8998/fxtec/modemr.jsn' 2>/dev/null)
+fi
+if [ -f "$HOME/tmp/firmware-pro1/sns.reg" ]; then
+	mkdir -p "$R/lib/firmware/qcom/msm8998/fxtec"
+	cp "$HOME/tmp/firmware-pro1/sns.reg" "$R/lib/firmware/qcom/msm8998/fxtec/sns.reg"
 fi
 
 # Adreno 540 microcode/GPMU firmware (generic linux-firmware blobs).
@@ -192,6 +200,7 @@ fi
 
 chmod +x "$R/init" "$R/bin/busybox" "$R/bin/gkiw-adbd" "$R/bin/pet-wdt" \
 	"$R/bin/logcat" "$R/bin/rmtfs" "$R/bin/tqftpserv" "$R/bin/gkiw-bt" \
+	"$R/bin/sns_reg2d" \
 	"$R/bin/gkiw-wifi-up" "$R/bin/gkiw-wifi-dhcpc" "$R/etc/gkiw/boot.sh"
 
 (cd "$R" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \

@@ -22,6 +22,10 @@ if [ -x /bin/tqftpserv ] && [ -d "$FW_DIR" ]; then
 	/bin/tqftpserv "$FW_DIR" &
 fi
 
+if [ -x /bin/sns_reg2d ] && [ -f "$FW_DIR/sns.reg" ]; then
+	/bin/sns_reg2d "$FW_DIR/sns.reg" &
+fi
+
 # Start the MSM8998 MSS (hosting WCN3990 WiFi firmware) once rmtfs and
 # tqftpserv have published their QRTR services.
 for r in /sys/class/remoteproc/remoteproc*; do

@@ -191,10 +191,20 @@ Working:
   `essiv`/`gcm`/`rfc4106`/`xctr`/`xts-aes-ce`), `crc32`/`crc32c`, and
   `AF_ALG` userspace crypto APIs (`QCE` remains `BROKEN` upstream in v7.3).
 - Sensors (`remoteproc_slpi` + `slpi_v2.mbn` + `slpir.jsn`/`slpius.jsn` +
-  `qcom_pd_mapper` `slpi_root_pd`/`slpi_sensor_pd` instance `90`): SLPI boots
-  in ~245 ms and advertises live Qualcomm sensor QMI services over QRTR node
-  `9` (`66` servreg inst `90`, `263`, `264`, `280` inst `10`, `288` inst `50`,
-  `306`), ready for userspace sensor clients (e.g. `libssc`/IIO).
+  `qcom_pd_mapper` `slpi_root_pd`/`slpi_sensor_pd` instance `90` +
+  `sns_reg2d` serving `persist:/sensors/sns.reg` on `SNS_REG2_SVC 271:0 v2`):
+  `SNS_SMGR` (service `256` on QRTR node `9`) enumerates and streams live
+  data simultaneously with `slot_mask=0x1d` and zero crashes:
+  - `ACCEL` (`sid=0`): `Invensense ICM ACC` (I2C `0x68`, `gpio=118`)
+  - `MAG` (`sid=20`): `MMC3630KJ Magnetometer` (MEMSIC, I2C `0x30`)
+  - `HALL_EFFECT` (`sid=80`): `BU52053NVX ROHM_Hall_Effect` (ROHM, I2C
+    `0x20`, `gpio=124`)
+  - `PROX_LIGHT` (`sid=40`): `PA22A Proximity` + `PA22A Light` (TXC, I2C
+    `0x1e`)
+  (Gyro `sid=10` in slot `0x02` is currently excluded because `gid=10`
+  triggers `err_qdi.c:435:EF:M8998AAAAAAAAQ1:1:` inside the SLPI user PD.)
+  `CM3526 UVS` (`sid=100`, Capella) also enumerates when `0x2600` is served
+  at `gid=2690`.
 - Front camera (`qcom,camera@2`, `s5k4h7` at `1-0010` chip id `0x487b` +
   `cci@ca0c000` + `camss@ca00020` `csiphy2` → `csid2` → `ispif0` →
   `vfe0_rdi0` → `/dev/video0`): verified live RAW10 Bayer capture using
