@@ -1,0 +1,139 @@
+From 513e440a558e0ee02abf18f20034a7a6d2460acc Mon Sep 17 00:00:00 2001
+From: dev <dev@example.com>
+Date: Sun, 20 Dec 2026 12:40:33 +0100
+Subject: [PATCH] drm/exynos9820: match S-Boot golden D-PHY config, fix
+ transfer_finish race, move TEON last
+
+---
+ drivers/gpu/drm/bridge/samsung-dsim.c         |  8 ++++++
+ .../drm/panel/panel-samsung-s6e3fa7-beyond0.c | 26 ++++++++++++-------
+ drivers/phy/samsung/phy-exynos9820-dsim.c     | 20 +++++---------
+ 3 files changed, 30 insertions(+), 24 deletions(-)
+
+diff --git a/drivers/gpu/drm/bridge/samsung-dsim.c b/drivers/gpu/drm/bridge/samsung-dsim.c
+index 3f16a59f7..db41bdbe0 100644
+--- a/drivers/gpu/drm/bridge/samsung-dsim.c
++++ b/drivers/gpu/drm/bridge/samsung-dsim.c
+@@ -1910,6 +1910,14 @@ static bool samsung_dsim_transfer_finish(struct samsung_dsim *dsi)
+ 
+ 	spin_lock_irqsave(&dsi->transfer_lock, flags);
+ 
++	if (list_empty(&dsi->transfer_list) ||
++	    xfer != list_first_entry(&dsi->transfer_list,
++				     struct samsung_dsim_transfer, list)) {
++		start = !list_empty(&dsi->transfer_list);
++		spin_unlock_irqrestore(&dsi->transfer_lock, flags);
++		return start;
++	}
++
+ 	list_del_init(&xfer->list);
+ 	start = !list_empty(&dsi->transfer_list);
+ 
+diff --git a/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c b/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c
+index 59653e6e0..9ae8dd483 100644
+--- a/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c
++++ b/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c
+@@ -175,15 +175,6 @@ static int s6e3fa7_on(struct s6e3fa7 *priv)
+ 	 * No DCS read here: a read right after sleep-out (BTA turnaround)
+ 	 * poisons the rest of the init stream on this link.
+ 	 */
+-	ret = s6e3fa7_write(dsi, seq_key1_on, sizeof(seq_key1_on));
+-	if (ret)
+-		return ret;
+-	ret = s6e3fa7_write(dsi, seq_te_on, sizeof(seq_te_on));
+-	if (ret)
+-		return ret;
+-	ret = s6e3fa7_write(dsi, seq_key1_off, sizeof(seq_key1_off));
+-	if (ret)
+-		return ret;
+ 	ret = s6e3fa7_write(dsi, seq_key2_on, sizeof(seq_key2_on));
+ 	if (ret)
+ 		return ret;
+@@ -333,7 +324,22 @@ static int s6e3fa7_prepare(struct drm_panel *panel)
+ 		return ret;
+ 
+ 	/* display is on now, so the brightness write takes effect */
+-	return s6e3fa7_set_brightness(priv, priv->backlight->props.brightness);
++	ret = s6e3fa7_set_brightness(priv, priv->backlight->props.brightness);
++	if (ret)
++		return ret;
++
++	/*
++	 * Enable TE last: on Exynos9820 DSIM, sending DCS 0x35 (TEON)
++	 * immediately latches LINK_STATUS0 to 0x06000000 and blocks any
++	 * further SFR packets until TE begins ticking.
++	 */
++	ret = s6e3fa7_write(priv->dsi, seq_key1_on, sizeof(seq_key1_on));
++	if (ret)
++		return ret;
++	ret = s6e3fa7_write(priv->dsi, seq_te_on, sizeof(seq_te_on));
++	if (ret)
++		return ret;
++	return s6e3fa7_write(priv->dsi, seq_key1_off, sizeof(seq_key1_off));
+ }
+ 
+ static int s6e3fa7_unprepare(struct drm_panel *panel)
+diff --git a/drivers/phy/samsung/phy-exynos9820-dsim.c b/drivers/phy/samsung/phy-exynos9820-dsim.c
+index 7edb2b8f3..7eea9dd57 100644
+--- a/drivers/phy/samsung/phy-exynos9820-dsim.c
++++ b/drivers/phy/samsung/phy-exynos9820-dsim.c
+@@ -193,7 +193,7 @@ static const struct exynos9820_dsim_phy_timing exynos9820_dsim_phy_timings[] = {
+ 		.clk_trail = 65,
+ 		.hs_prepare = 46, .hs_zero = 7, .hs_trail = 58,
+ 		.lpx = 34, .hs_exit = 7,
+-		.ulps_exit = 0x1c2,
++		.ulps_exit = 0x1a9,
+ 		.pll_p = 2, .pll_m = 176, .pll_s = 2, .pll_k = 0xd89e,
+ 	},
+ };
+@@ -235,7 +235,7 @@ static const u32 exynos9820_dsim_phy_bias_con[] = {
+ 
+ static const u32 exynos9820_dsim_phy_pll_con[] = {
+ 	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+-	0x00000500, 0x0000008e, 0x00001450, 0x00000a28,
++	0x00000500, 0x00000000, 0x00001450, 0x00000000,
+ };
+ 
+ static const u32 exynos9820_dsim_phy_mc_gnr_con[] = {
+@@ -244,7 +244,7 @@ static const u32 exynos9820_dsim_phy_mc_gnr_con[] = {
+ 
+ /* EDGE_CON[14:12] = 3'b111 selects D-PHY; C-PHY would be 3'b001 */
+ static const u32 exynos9820_dsim_phy_mc_ana_con[] = {
+-	0x00007033, 0x00000000, 0x00000002,
++	0x00007133, 0x00000000, 0x00000000,
+ };
+ 
+ static const u32 exynos9820_dsim_phy_md_gnr_con[] = {
+@@ -252,7 +252,7 @@ static const u32 exynos9820_dsim_phy_md_gnr_con[] = {
+ };
+ 
+ static const u32 exynos9820_dsim_phy_md_ana_con[] = {
+-	0x00007033, 0x00000000, 0x00000000, 0x00000000,
++	0x00007133, 0x00000000, 0x00000000, 0x00000000,
+ };
+ 
+ struct exynos9820_dsim_phy {
+@@ -407,18 +407,10 @@ static void exynos9820_dsim_phy_set_pll(struct exynos9820_dsim_phy *phy)
+ 	exynos9820_dsim_phy_update(phy, DSIM_PHY_PLL_CON6,
+ 				   DSIM_PHY_WCLK_BUF_SFT_CNT(EXYNOS9820_DSIM_PHY_WCLK_BUF_SFT_CNT),
+ 				   DSIM_PHY_WCLK_BUF_SFT_CNT_MASK);
+-	exynos9820_dsim_phy_update(phy, DSIM_PHY_PLL_CON7,
+-				   DSIM_PHY_PLL_LOCK_CNT(EXYNOS9820_DSIM_PHY_PLL_LOCK_CNT_MULT *
+-							 t->pll_p),
+-				   DSIM_PHY_PLL_LOCK_CNT_MASK);
+-
+-	/* frequency dithering, as the vendor enables it for this panel */
+-	exynos9820_dsim_phy_update(phy, DSIM_PHY_PLL_CON3,
+-				   DSIM_PHY_DITHER_MFR(EXYNOS9820_DSIM_PHY_DITHER_MFR) |
+-				   DSIM_PHY_DITHER_MRR(EXYNOS9820_DSIM_PHY_DITHER_MRR),
++	exynos9820_dsim_phy_update(phy, DSIM_PHY_PLL_CON3, 0,
+ 				   DSIM_PHY_DITHER_MFR_MASK |
+ 				   DSIM_PHY_DITHER_MRR_MASK);
+-	exynos9820_dsim_phy_update(phy, DSIM_PHY_PLL_CON4, DSIM_PHY_DITHER_EN,
++	exynos9820_dsim_phy_update(phy, DSIM_PHY_PLL_CON4, 0,
+ 				   DSIM_PHY_DITHER_EN);
+ }
+ 
+-- 
+2.53.0
+
