@@ -53,6 +53,19 @@ if [ "$LOG" = "/tmp/gnss.nmea" ] && [ -d /mnt/sd ] && [ -w /mnt/sd ]; then
 	LOG="/mnt/sd/gnss.nmea"
 fi
 
+# Auto-use cached MediaTek EPO orbit file when present (unless caller passed --epo).
+case " $EXTRA_ARGS " in
+*" --epo "*) ;;
+*)
+	for epo in /mnt/sd/EPO_GR_3_1.DAT /lib/firmware/EPO_GR_3_1.DAT /tmp/EPO_GR_3_1.DAT; do
+		if [ -s "$epo" ]; then
+			EXTRA_ARGS="$EXTRA_ARGS --epo $epo"
+			break
+		fi
+	done
+	;;
+esac
+
 echo "[gnss-field] dsp_fw=$DSP_FW log=$LOG" >&2
 # shellcheck disable=SC2086
 exec /bin/mtk-gnss --dev /dev/stpgps --dsp-fw "$DSP_FW" $EXTRA_ARGS \
