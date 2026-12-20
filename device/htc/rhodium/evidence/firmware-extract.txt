@@ -34,44 +34,11 @@ Live brcmfmac reload verification (a0400000.mmc unbind/bind):
 e1ffc92b49385a369c3dc953032cce996d2ebe11a0f9d37055ba048d906c5c2e  BCM4325D1.htc,rhodium.hcd
 cmp against /lib/firmware/brcm/*: BIT_EXACT_MATCH
 
-4. Factory Bluetooth BD_ADDR provisioning (kernel #121)
--------------------------------------------------------
-Reverse-engineered from HTC SPL (Rhodiu SPL EVT 0x52da8..0x52dd0), WinCE
-Serial_BTUR_DM.dll (0x1000aa50..0x1000abe4), and WinCE BRCMInit.dll
-(0x104004..0x104228 -> 0x103d40):
-- /dev/mtd1 offset 0x00103000 (FlashDrv 0x50103000, physical NAND 0x02503000)
-  stores the unit's 6-byte factory BD_ADDR in Bluetooth HCI little-endian order
-  (HTC Corp OUI 00:09:2D).
-- SPL copies those 6 bytes on every boot into SMI shared RAM at PA 0x00081c34
-  (WinCE uncached VA 0xba081c34).
-- Linux exposes PA 0x00081000..0x00081fff via mainline nvmem-rmem
-  (spl-bootinfo@81000 / fixed-layout bt-bdaddr@c34), btbcm_check_bdaddr()
-  recognizes BCM4325D1's placeholder 43:25:00:00:00:00 as HCI_QUIRK_INVALID_BDADDR,
-  and hci_bcm reads nvmem-cells = <&bt_bdaddr> ("bd-address") so HCI core
-  automatically programs the factory BD_ADDR via HCI_VS_Write_BD_ADDR (0xfc01).
-
-Live verification on Linux 6.18.65-dirty #121:
-  [    0.000000] OF: reserved mem: 0x00081000..0x00081fff (4 KiB) nomap non-reusable spl-bootinfo@81000
-  /sys/bus/nvmem/devices/rmem2 -> ../../../devices/platform/81000.spl-bootinfo/rmem2
-  $ /usr/local/bin/extract-rhodium-fw --bt-mac /dev/mtd1
-  00:09:2D:XX:XX:XX
-  $ hciconfig -a
-  hci0: Type: Primary  Bus: UART
-        BD Address: 00:09:2D:XX:XX:XX  ACL MTU: 1021:7  SCO MTU: 64:1
-        UP RUNNING
-  $ bluetoothctl list
-  Controller 00:09:2D:XX:XX:XX rhodium [default]
-  - Persists across `hciconfig hci0 down && hciconfig hci0 up`
-  - `hcitool inq --length=4` discovered 2 nearby BR/EDR devices
-  - `bcm4325-fm` (/dev/radio0) registered cleanly
-
-5. Additional modes verified
+4. Additional modes verified
 ----------------------------
 - --get single-file mode:
     extract-rhodium-fw --get nvram.txt /tmp/fw_verify/nv.txt --strip-cr /dev/mtd1 -> GET_MATCH
 - --list mode:
     extract-rhodium-fw --list /dev/mtd1 | wc -l -> 5604
-- --bt-mac mode:
-    extract-rhodium-fw --bt-mac /dev/mtd1 -> 00:09:2D:XX:XX:XX
 - /dev/mtd0 diagnostic:
     error: /dev/mtd0 returned EACCES (on HTC Rhodium, /dev/mtd0 is ARM9 MPU-protected; use /dev/mtd1)

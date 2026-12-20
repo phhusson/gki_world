@@ -52,13 +52,6 @@ This extracts (bit-exact):
 - `nvram.txt` (CR stripped, with per-unit factory `macaddr=` patched from `/dev/mtd1` offset `0x00100000`, matching WinCE `bcmsddhd.dll` `dev_GetEEPROMpoint`) → `/lib/firmware/brcm/brcmfmac4325-sdio.txt` (450 B)
 - `BCM4325D1_004.002.004.0071.0072.hcd` → `/lib/firmware/brcm/BCM4325D1.htc,rhodium.hcd` (8,245 B)
 
-The per-unit factory Bluetooth BD_ADDR is stored in 6 raw HCI little-endian
-bytes at `/dev/mtd1` offset `0x00103000` (inspectable with
-`extract-rhodium-fw --bt-mac /dev/mtd1`). HTC SPL copies it to SMI shared RAM
-`PA 0x00081c34` on every boot, where the kernel reads it automatically via
-`nvmem-rmem` (`spl-bootinfo@81000` / `bt-bdaddr@c34`) and programs it into
-BCM4325D1 via `btbcm_set_bdaddr` (`HCI_VS_Write_BD_ADDR 0xfc01`).
-
 ## Building
 
 1. Apply `soc/qcom/msm7200a/linux/patches/*.patch` and

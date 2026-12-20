@@ -1,0 +1,147 @@
+From 88f3da460930900daa9a9b8fa016e66be0c124fe Mon Sep 17 00:00:00 2001
+From: dev <dev@example.com>
+Date: Sun, 20 Dec 2026 13:27:55 +0100
+Subject: [PATCH] drm/exynos9820: use FUNCRST-only DSIM reset, golden INTMSK,
+ TEON in enable
+
+---
+ drivers/gpu/drm/bridge/samsung-dsim.c         | 28 +++++-------
+ .../drm/panel/panel-samsung-s6e3fa7-beyond0.c | 43 +++++++++----------
+ 2 files changed, 30 insertions(+), 41 deletions(-)
+
+diff --git a/drivers/gpu/drm/bridge/samsung-dsim.c b/drivers/gpu/drm/bridge/samsung-dsim.c
+index db41bdbe0..64b926182 100644
+--- a/drivers/gpu/drm/bridge/samsung-dsim.c
++++ b/drivers/gpu/drm/bridge/samsung-dsim.c
+@@ -558,7 +558,7 @@ static const unsigned int imx8mm_dsim_reg_values[NUM_REG_VALUES] = {
+  * entries would carry lives in the D-PHY driver on this SoC.
+  */
+ static const unsigned int exynos9820_reg_values[NUM_REG_VALUES] = {
+-	[RESET_TYPE] = BIT(8) | BIT(0),	/* FUNCRST | SWRST */
++	[RESET_TYPE] = BIT(8),	/* FUNCRST only; SWRST breaks command-mode TE after takeover */
+ 	[STOP_STATE_CNT] = 0xa,
+ };
+ 
+@@ -2108,19 +2108,9 @@ static int samsung_dsim_init(struct samsung_dsim *dsi)
+ 		return 0;
+ 
+ 	dev_dbg(dsi->dev, "dsim init: reset\n");
+-	;
+ 	samsung_dsim_reset(dsi);
+-	;
+ 	dev_dbg(dsi->dev, "dsim init: reset done\n");
+ 
+-	/*
+-	 * The mainline flow only writes the interrupt mask from the
+-	 * SW-reset-release interrupt.  On this block that status can be
+-	 * missed when the IRQ is enabled after the reset, which leaves
+-	 * RX-done masked and makes every DCS read time out.  Wait for the
+-	 * reset to actually release first: writing the mask while the
+-	 * block is still resetting gets it wiped by the reset defaults.
+-	 */
+ 	ret = readl_poll_timeout(dsi->reg_base +
+ 				 dsi->driver_data->reg_ofs[DSIM_INTSRC_REG],
+ 				 val, val & DSIM_INT_SW_RST_RELEASE, 100, 100000);
+@@ -2129,12 +2119,15 @@ static int samsung_dsim_init(struct samsung_dsim *dsi)
+ 				   DSIM_INT_SW_RST_RELEASE);
+ 	dev_dbg(dsi->dev, "dsim init: reset released (%d)\n", ret);
+ 
+-	mask = ~(DSIM_INT_RX_DONE | DSIM_INT_SFR_FIFO_EMPTY |
+-		 DSIM_INT_SFR_HDR_FIFO_EMPTY | DSIM_INT_RX_ECC_ERR |
+-		 DSIM_INT_RX_CRC_ERR | DSIM_INT_RX_TIMEOUT |
+-		 DSIM_INT_BTA_TIMEOUT | DSIM_INT_FRAME_DONE |
+-		 DSIM_INT_RX_TE | DSIM_INT_UNDER_RUN |
+-		 DSIM_INT_ABNORMAL_CMD | DSIM_INT_SW_RST_RELEASE);
++	if (dsi->plat_data->hw_type == DSIM_TYPE_EXYNOS9820)
++		mask = 0x8e7b4447;
++	else
++		mask = (u32)~(DSIM_INT_RX_DONE | DSIM_INT_SFR_FIFO_EMPTY |
++			      DSIM_INT_SFR_HDR_FIFO_EMPTY | DSIM_INT_RX_ECC_ERR |
++			      DSIM_INT_RX_CRC_ERR | DSIM_INT_RX_TIMEOUT |
++			      DSIM_INT_BTA_TIMEOUT | DSIM_INT_FRAME_DONE |
++			      DSIM_INT_RX_TE | DSIM_INT_UNDER_RUN |
++			      DSIM_INT_ABNORMAL_CMD | DSIM_INT_SW_RST_RELEASE);
+ 	samsung_dsim_write(dsi, DSIM_INTMSK_REG, mask);
+ 
+ 	samsung_dsim_enable_irq(dsi);
+@@ -2155,7 +2148,6 @@ static int samsung_dsim_init(struct samsung_dsim *dsi)
+ 
+ 	dev_dbg(dsi->dev, "dsim init: link\n");
+ 	ret = samsung_dsim_init_link(dsi);
+-	;
+ 	dev_dbg(dsi->dev, "dsim init: link done (%d)\n", ret);
+ 	if (ret)
+ 		goto err_clk;
+diff --git a/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c b/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c
+index 9ae8dd483..2c333d2cc 100644
+--- a/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c
++++ b/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c
+@@ -324,22 +324,7 @@ static int s6e3fa7_prepare(struct drm_panel *panel)
+ 		return ret;
+ 
+ 	/* display is on now, so the brightness write takes effect */
+-	ret = s6e3fa7_set_brightness(priv, priv->backlight->props.brightness);
+-	if (ret)
+-		return ret;
+-
+-	/*
+-	 * Enable TE last: on Exynos9820 DSIM, sending DCS 0x35 (TEON)
+-	 * immediately latches LINK_STATUS0 to 0x06000000 and blocks any
+-	 * further SFR packets until TE begins ticking.
+-	 */
+-	ret = s6e3fa7_write(priv->dsi, seq_key1_on, sizeof(seq_key1_on));
+-	if (ret)
+-		return ret;
+-	ret = s6e3fa7_write(priv->dsi, seq_te_on, sizeof(seq_te_on));
+-	if (ret)
+-		return ret;
+-	return s6e3fa7_write(priv->dsi, seq_key1_off, sizeof(seq_key1_off));
++	return s6e3fa7_set_brightness(priv, priv->backlight->props.brightness);
+ }
+ 
+ static int s6e3fa7_unprepare(struct drm_panel *panel)
+@@ -360,13 +345,25 @@ static int s6e3fa7_unprepare(struct drm_panel *panel)
+ 
+ static int s6e3fa7_enable(struct drm_panel *panel)
+ {
++	struct s6e3fa7 *priv = to_s6e3fa7(panel);
++	int ret;
++
++	if (keep_panel)
++		return 0;
++
+ 	/*
+-	 * Display-on and brightness already went out at the end of
+-	 * prepare(); by enable time DECON is scanning and SFR writes
+-	 * starve on the busy header FIFO.  The backlight device still
+-	 * drives later brightness changes through update_status.
++	 * Send TEON after DECON and DSIM atomic_enable() so DECON is
++	 * already armed when the panel starts emitting TE.
+ 	 */
+-	return 0;
++	ret = s6e3fa7_write(priv->dsi, seq_key1_on, sizeof(seq_key1_on));
++	if (ret)
++		return ret;
++	ret = s6e3fa7_write(priv->dsi, seq_te_on, sizeof(seq_te_on));
++	if (ret)
++		return ret;
++	ret = s6e3fa7_write(priv->dsi, seq_key1_off, sizeof(seq_key1_off));
++	dev_info(&priv->dsi->dev, "panel: TEON sent in enable (ret=%d)\n", ret);
++	return ret;
+ }
+ 
+ static int s6e3fa7_disable(struct drm_panel *panel)
+@@ -483,8 +480,8 @@ static int s6e3fa7_probe(struct mipi_dsi_device *dsi)
+ 				     "Failed to register backlight\n");
+ 
+ 	priv->panel.backlight = priv->backlight;
+-	/* visible as soon as the panel comes up, without userspace */
+-	priv->backlight->props.brightness = 200;
++	/* start dim until userspace sets brightness */
++	priv->backlight->props.brightness = 40;
+ 
+ 	dsi->lanes = 4;
+ 	dsi->format = MIPI_DSI_FMT_RGB888;
+-- 
+2.53.0
+

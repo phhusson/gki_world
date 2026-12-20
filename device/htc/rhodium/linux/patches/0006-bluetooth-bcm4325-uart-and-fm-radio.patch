@@ -1,24 +1,8 @@
 diff --git a/drivers/bluetooth/btbcm.c b/drivers/bluetooth/btbcm.c
-index 3a3a56ddb..0b53b1013 100644
+index 3a3a56ddb..0c315e975 100644
 --- a/drivers/bluetooth/btbcm.c
 +++ b/drivers/bluetooth/btbcm.c
-@@ -27,6 +27,7 @@
- #define BDADDR_BCM43430A0 (&(bdaddr_t) {{0xac, 0x1f, 0x12, 0xa0, 0x43, 0x43}})
- #define BDADDR_BCM43430A1 (&(bdaddr_t) {{0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa}})
- #define BDADDR_BCM4324B3 (&(bdaddr_t) {{0x00, 0x00, 0x00, 0xb3, 0x24, 0x43}})
-+#define BDADDR_BCM4325D1 (&(bdaddr_t) {{0x00, 0x00, 0x00, 0x00, 0x25, 0x43}})
- #define BDADDR_BCM4330B1 (&(bdaddr_t) {{0x00, 0x00, 0x00, 0xb1, 0x30, 0x43}})
- #define BDADDR_BCM4334B0 (&(bdaddr_t) {{0x00, 0x00, 0x00, 0xb0, 0x34, 0x43}})
- #define BDADDR_BCM4345C5 (&(bdaddr_t) {{0xac, 0x1f, 0x00, 0xc5, 0x45, 0x43}})
-@@ -125,6 +126,7 @@ int btbcm_check_bdaddr(struct hci_dev *hdev)
- 	    !bacmp(&bda->bdaddr, BDADDR_BCM20702A1) ||
- 	    !bacmp(&bda->bdaddr, BDADDR_BCM2076B1) ||
- 	    !bacmp(&bda->bdaddr, BDADDR_BCM4324B3) ||
-+	    !bacmp(&bda->bdaddr, BDADDR_BCM4325D1) ||
- 	    !bacmp(&bda->bdaddr, BDADDR_BCM4330B1) ||
- 	    !bacmp(&bda->bdaddr, BDADDR_BCM4334B0) ||
- 	    !bacmp(&bda->bdaddr, BDADDR_BCM4345C5) ||
-@@ -511,6 +513,8 @@ static const struct bcm_subver_table bcm_uart_subver_table[] = {
+@@ -511,6 +511,8 @@ static const struct bcm_subver_table bcm_uart_subver_table[] = {
  	{ 0x420d, "BCM4349B1"	},	/* 002.002.013 */
  	{ 0x420e, "BCM4349B1"	},	/* 002.002.014 */
  	{ 0x4217, "BCM4329B1"   },	/* 002.002.023 */
@@ -28,18 +12,10 @@ index 3a3a56ddb..0b53b1013 100644
  	{ 0x4106, "BCM4335A0"	},	/* 002.001.006 */
  	{ 0x410c, "BCM43430B0"	},	/* 002.001.012 */
 diff --git a/drivers/bluetooth/hci_bcm.c b/drivers/bluetooth/hci_bcm.c
-index 0a54a7cf2..20edcf5b1 100644
+index 0a54a7cf2..e2cd6909d 100644
 --- a/drivers/bluetooth/hci_bcm.c
 +++ b/drivers/bluetooth/hci_bcm.c
-@@ -25,6 +25,7 @@
- #include <linux/interrupt.h>
- #include <linux/dmi.h>
- #include <linux/pm_runtime.h>
-+#include <linux/nvmem-consumer.h>
- #include <linux/serdev.h>
- 
- #include <net/bluetooth/bluetooth.h>
-@@ -61,6 +62,7 @@ struct bcm_device_data {
+@@ -61,6 +61,7 @@ struct bcm_device_data {
  	bool	no_early_set_baudrate;
  	bool	drive_rts_on_open;
  	bool	no_uart_clock_set;
@@ -47,28 +23,15 @@ index 0a54a7cf2..20edcf5b1 100644
  	u32	max_autobaud_speed;
  	u32	max_speed;
  };
-@@ -149,6 +151,8 @@ struct bcm_device {
+@@ -149,6 +150,7 @@ struct bcm_device {
  	bool			use_autobaud_mode;
  	u8			pcm_int_params[5];
  	u32			max_autobaud_speed;
-+	bdaddr_t		bdaddr;
 +	struct platform_device	*fm_pdev;
  };
  
  /* generic bcm uart resources */
-@@ -647,6 +651,11 @@ static int bcm_setup(struct hci_uart *hu)
- 	if (hci_test_quirk(hu->hdev, HCI_QUIRK_INVALID_BDADDR))
- 		hci_set_quirk(hu->hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
- 
-+	if (bcm->dev && bacmp(&bcm->dev->bdaddr, BDADDR_ANY)) {
-+		bacpy(&hu->hdev->public_addr, &bcm->dev->bdaddr);
-+		hci_set_quirk(hu->hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
-+	}
-+
- 	if (!bcm_request_irq(bcm))
- 		err = bcm_setup_sleep(hu);
- 
-@@ -1051,7 +1060,9 @@ static int bcm_gpio_set_device_wakeup(struct bcm_device *dev, bool awake)
+@@ -1051,7 +1053,9 @@ static int bcm_gpio_set_device_wakeup(struct bcm_device *dev, bool awake)
  static int bcm_gpio_set_shutdown(struct bcm_device *dev, bool powered)
  {
  	gpiod_set_value_cansleep(dev->shutdown, powered);
@@ -79,7 +42,7 @@ index 0a54a7cf2..20edcf5b1 100644
  		/*
  		 * The reset line is asserted on powerdown and deasserted
  		 * on poweron so the inverse of powered is used. Notice
-@@ -1060,6 +1071,7 @@ static int bcm_gpio_set_shutdown(struct bcm_device *dev, bool powered)
+@@ -1060,6 +1064,7 @@ static int bcm_gpio_set_shutdown(struct bcm_device *dev, bool powered)
  		 * description.
  		 */
  		gpiod_set_value_cansleep(dev->reset, !powered);
@@ -87,47 +50,11 @@ index 0a54a7cf2..20edcf5b1 100644
  	return 0;
  }
  
-@@ -1558,17 +1570,77 @@ static int bcm_serdev_probe(struct serdev_device *serdev)
+@@ -1558,17 +1563,41 @@ static int bcm_serdev_probe(struct serdev_device *serdev)
  			bcmdev->oper_speed = data->max_speed;
  	}
  
 -	return hci_uart_register_device(&bcmdev->serdev_hu, &bcm_proto);
-+	{
-+		struct nvmem_cell *bdaddr_cell;
-+
-+		bdaddr_cell = nvmem_cell_get(&serdev->dev, "bd-address");
-+		if (IS_ERR(bdaddr_cell)) {
-+			err = PTR_ERR(bdaddr_cell);
-+			if (err == -EPROBE_DEFER)
-+				return err;
-+			if (err != -ENOENT && err != -ENOSYS)
-+				dev_warn(&serdev->dev,
-+					 "Failed to get \"bd-address\" nvmem cell (%d)\n",
-+					 err);
-+		} else {
-+			size_t len;
-+			u8 *buf = nvmem_cell_read(bdaddr_cell, &len);
-+
-+			nvmem_cell_put(bdaddr_cell);
-+			if (IS_ERR(buf)) {
-+				dev_warn(&serdev->dev,
-+					 "Failed to read nvmem bd-address (%ld)\n",
-+					 PTR_ERR(buf));
-+			} else {
-+				if (len == sizeof(bdaddr_t) &&
-+				    bacmp((const bdaddr_t *)buf, BDADDR_ANY) &&
-+				    bacmp((const bdaddr_t *)buf, BDADDR_NONE))
-+					bacpy(&bcmdev->bdaddr,
-+					      (const bdaddr_t *)buf);
-+				else
-+					dev_warn(&serdev->dev,
-+						 "Ignoring invalid nvmem bd-address (len=%zu)\n",
-+						 len);
-+				kfree(buf);
-+			}
-+		}
-+	}
-+
 +	err = hci_uart_register_device(&bcmdev->serdev_hu, &bcm_proto);
 +	if (err)
 +		return err;
@@ -166,7 +93,7 @@ index 0a54a7cf2..20edcf5b1 100644
  static struct bcm_device_data bcm4354_device_data = {
  	.no_early_set_baudrate = true,
  };
-@@ -1587,6 +1659,7 @@ static struct bcm_device_data cyw55572_device_data = {
+@@ -1587,6 +1616,7 @@ static struct bcm_device_data cyw55572_device_data = {
  
  static const struct of_device_id bcm_bluetooth_of_match[] = {
  	{ .compatible = "brcm,bcm20702a1" },

@@ -24,16 +24,11 @@
  *   extract-rhodium-fw --list [<mtd-or-image>]
  *       List all regular files in the IMGFS partition.
  *
- *   extract-rhodium-fw --bt-mac [<mtd-or-image>]
- *       Print the unit's factory Bluetooth BD_ADDR from /dev/mtd1+0x103000.
- *
  * Build (native or pure ARMv6 ARM1136EJ-S static):
  *   gcc -O2 -Wall -Wextra -o extract-rhodium-fw extract-rhodium-fw.c
  *   zig cc -target arm-linux-musleabi -mcpu=arm1136j_s -O2 -static \
  *       -Wall -Wextra -o extract-rhodium-fw extract-rhodium-fw.c
  */
-
-#define _POSIX_C_SOURCE 200809L
 
 #include <ctype.h>
 #include <errno.h>
@@ -52,8 +47,6 @@
 
 #define WIFI_CALIB_OFFSET	0x00100000ULL /* FlashDrv 0x50100000 in bcmsddhd.dll */
 #define WIFI_CALIB_SIZE		512U
-#define BT_BDADDR_OFFSET	0x00103000ULL /* FlashDrv 0x50103000 in SPL 0x52da8 */
-#define BT_BDADDR_SIZE		6U
 
 #define IMGFS_HDR_BLK_SIG	0x2f5314ceU
 #define IMGFS_FILE_HDR_SIG	0xfffff6feU
@@ -376,28 +369,6 @@ static int read_factory_wifi_mac(int fd, char mac_out[18])
 	return 0;
 }
 
-static int read_factory_bt_mac(int fd, char mac_out[18])
-{
-	uint8_t raw[BT_BDADDR_SIZE];
-	bool all_zero = true, all_ff = true;
-
-	if (pread_full(fd, raw, sizeof(raw), BT_BDADDR_OFFSET) < 0)
-		return -EIO;
-	for (size_t i = 0; i < sizeof(raw); i++) {
-		if (raw[i] != 0x00)
-			all_zero = false;
-		if (raw[i] != 0xff)
-			all_ff = false;
-	}
-	if (all_zero || all_ff)
-		return -ENOENT;
-
-	/* Stored in HCI little-endian wire order (raw[5] = MSB .. raw[0] = LSB) */
-	snprintf(mac_out, 18, "%02X:%02X:%02X:%02X:%02X:%02X",
-		 raw[5], raw[4], raw[3], raw[2], raw[1], raw[0]);
-	return 0;
-}
-
 static int imgfs_extract_file(const struct imgfs_ctx *ctx, const uint8_t *hdr,
 			      const char *name, const char *out_path,
 			      bool strip_cr, const char *override_mac)
@@ -579,16 +550,14 @@ static void usage(const char *prog)
 		"Usage:\n"
 		"  %s [<mtd-or-image>] [<output-dir>]\n"
 		"  %s --get <imgfs-name> <out-file> [--strip-cr] [--patch-mac] [<mtd-or-image>]\n"
-		"  %s --list [<mtd-or-image>]\n"
-		"  %s --bt-mac [<mtd-or-image>]\n",
-		prog, prog, prog, prog);
+		"  %s --list [<mtd-or-image>]\n",
+		prog, prog, prog);
 }
 
 int main(int argc, char **argv)
 {
 	bool list_mode = false;
 	bool get_mode = false;
-	bool bt_mac_mode = false;
 	bool strip_cr = false;
 	bool patch_mac = false;
 	const char *in_path = DEFAULT_MTD_PATH;
@@ -612,10 +581,6 @@ int main(int argc, char **argv)
 
 	if (argc >= 2 && strcmp(argv[1], "--list") == 0) {
 		list_mode = true;
-		if (argc >= 3)
-			in_path = argv[2];
-	} else if (argc >= 2 && strcmp(argv[1], "--bt-mac") == 0) {
-		bt_mac_mode = true;
 		if (argc >= 3)
 			in_path = argv[2];
 	} else if (argc >= 2 && strcmp(argv[1], "--get") == 0) {
@@ -651,21 +616,6 @@ int main(int argc, char **argv)
 	if (fd < 0) {
 		perror(in_path);
 		return 1;
-	}
-
-	if (bt_mac_mode) {
-		char bt_mac[18];
-
-		if (read_factory_bt_mac(fd, bt_mac) < 0) {
-			fprintf(stderr,
-				"error: factory Bluetooth BD_ADDR not found at +0x%llx\n",
-				(unsigned long long)BT_BDADDR_OFFSET);
-			close(fd);
-			return 1;
-		}
-		printf("%s\n", bt_mac);
-		close(fd);
-		return 0;
 	}
 
 	struct imgfs_ctx ctx;

@@ -12,10 +12,10 @@ index c7873dcef..e68502d9d 100644
  	qcom-apq8016-sbc.dtb \
 diff --git a/arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts b/arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts
 new file mode 100644
-index 000000000..193eda299
+index 000000000..36fb719b9
 --- /dev/null
 +++ b/arch/arm/boot/dts/qcom/qcom-msm7200a-htc-rhodium.dts
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,378 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * HTC Touch Pro2 (Rhodium, Qualcomm MSM7200A) board device tree.
@@ -76,26 +76,6 @@ index 000000000..193eda299
 +		gkiw-log@27f00000 {
 +			reg = <0x27f00000 0x00020000>;
 +			no-map;
-+		};
-+
-+		/* HTC SPL boot-info in SMI shared RAM (PA 0x00081000..0x00082000).
-+		 * SPL copies factory BT BD_ADDR (6B LE) from NAND 0x50103000 to
-+		 * PA 0x00081c34 (verified from SPL 0x52da8 & Serial_BTUR_DM.dll).
-+		 */
-+		spl_bootinfo: spl-bootinfo@81000 {
-+			compatible = "nvmem-rmem";
-+			reg = <0x00081000 0x00001000>;
-+			no-map;
-+
-+			nvmem-layout {
-+				compatible = "fixed-layout";
-+				#address-cells = <1>;
-+				#size-cells = <1>;
-+
-+				bt_bdaddr: bt-bdaddr@c34 {
-+					reg = <0xc34 0x6>;
-+				};
-+			};
 +		};
 +	};
 +
@@ -304,8 +284,6 @@ index 000000000..193eda299
 +		reset-gpios = <&tlmm 31 GPIO_ACTIVE_LOW>;
 +		device-wakeup-gpios = <&tlmm 35 GPIO_ACTIVE_HIGH>;
 +		max-speed = <921600>;
-+		nvmem-cells = <&bt_bdaddr>;
-+		nvmem-cell-names = "bd-address";
 +	};
 +};
 +
