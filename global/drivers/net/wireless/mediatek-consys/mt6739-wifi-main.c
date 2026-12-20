@@ -148,10 +148,41 @@ static ssize_t link_quality_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(link_quality);
 
+static ssize_t sta_stats_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct mt6739_wifi *w = dev_get_drvdata(dev);
+	struct cmd_query_sta_stats req;
+	u8 resp[48] = { 0 };
+	int ret;
+
+	if (!w->fw_ready || !READ_ONCE(w->connected))
+		return sysfs_emit(buf, "disconnected\n");
+	memset(&req, 0, sizeof(req));
+	req.sta_rec_idx = 0;
+	ether_addr_copy(req.mac_addr, w->bssid);
+	ret = wifi_send_cmd(w, CMD_ID_QUERY_STA_STATS, 0,
+			    &req, sizeof(req), resp, sizeof(resp), 500);
+	if (ret < 0)
+		return sysfs_emit(buf, "err=%d\n", ret);
+	if (ret < 8 + 40)
+		return sysfs_emit(buf, "short len=%d raw=%*ph\n",
+				  ret, min(ret, 48), resp);
+	return sysfs_emit(buf,
+			  "len=%d valid=%u per=%u rcpi=%u speed_500k=%u tx_total=%u tx_fail=%u tx_retry=%u\n",
+			  ret, resp[8 + 4] & 1, resp[8 + 18], resp[8 + 19],
+			  le16_to_cpup((const __le16 *)(resp + 8 + 24)),
+			  le32_to_cpup((const __le32 *)(resp + 8 + 28)),
+			  le32_to_cpup((const __le32 *)(resp + 8 + 32)),
+			  le32_to_cpup((const __le32 *)(resp + 8 + 36)));
+}
+static DEVICE_ATTR_RO(sta_stats);
+
 static struct attribute *mt6739_wifi_attrs[] = {
 	&dev_attr_boot.attr,
 	&dev_attr_dma_stats.attr,
 	&dev_attr_link_quality.attr,
+	&dev_attr_sta_stats.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(mt6739_wifi);

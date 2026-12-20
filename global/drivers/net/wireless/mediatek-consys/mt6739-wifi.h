@@ -116,11 +116,16 @@ extern int mt6739_consys_wifi_power(bool on);
 #define CMD_ID_SCAN_REQ_V2	0x1e
 #define CMD_ID_SCAN_CANCEL	0x1f
 #define CMD_ID_CH_PRIVILEGE	0x20
+#define CMD_ID_UPDATE_WMM_PARAMS 0x21
+#define CMD_ID_SET_TX_AMPDU	0x23
 #define CMD_ID_SET_TX_POWER	0x28
 #define CMD_ID_SET_WOWLAN	0x41
 #define CMD_ID_SET_SYSTEM_SUSPEND 0x60
+#define CMD_ID_SET_RX_BA_SIZE	0x74
 #define CMD_ID_GET_NIC_CAP	0x80
 #define CMD_ID_GET_LINK_QUALITY	0x81
+#define CMD_ID_QUERY_STATISTICS	0x82
+#define CMD_ID_QUERY_STA_STATS	0x85
 #define CMD_ID_BASIC_CONFIG	0xc1
 #define CMD_ID_ACCESS_NVRAM	0xef
 
@@ -288,6 +293,38 @@ struct cmd_add_remove_key {
 	u8 pad[16];
 } __packed;
 
+struct cmd_csum_offload {
+	u8 mac_addr[ETH_ALEN];	/* ff:ff:ff:ff:ff:ff = leave MAC unchanged */
+	u8 reserved[2];
+	__le16 rx_csum;		/* offset 8: 0x0007 = IP+TCP+UDP */
+	__le16 tx_csum;		/* offset 10: 0x0007 = IP+TCP+UDP */
+} __packed;
+
+struct wmm_ac_param {
+	__le16 cw_min;
+	__le16 cw_max;
+	__le16 txop_limit;
+	__le16 aifs;
+	u8 is_no_ack;
+	u8 is_acm;
+} __packed;
+
+struct cmd_update_wmm_params {
+	struct wmm_ac_param ac[4];
+	u8 net_type_idx;
+	u8 wmm_param_set;
+	u8 pad[2];
+} __packed;
+
+struct cmd_query_sta_stats {
+	u8 sta_rec_idx;
+	u8 reserved0;
+	u8 is_reset;
+	u8 reserved1;
+	u8 mac_addr[ETH_ALEN];
+	u8 pad[18];
+} __packed;
+
 
 
 struct mt6739_wifi {
@@ -361,6 +398,9 @@ struct mt6739_wifi {
 	/* Live link quality cache */
 	s8 last_rssi_dbm;
 	u16 last_link_speed_500k;	/* units of 0.5 Mbps */
+	u32 last_tx_total;
+	u32 last_tx_fail;
+	u32 last_tx_retries;
 	unsigned long last_lq_jiffies;
 
 	/* Power save & RX filter */
@@ -407,6 +447,8 @@ void wifi_ch_privilege(struct mt6739_wifi *w, bool acquire,
 		       u8 channel, const u8 *bssid);
 void wifi_apply_ps_profile(struct mt6739_wifi *w, u8 profile);
 void wifi_set_rx_filter(struct mt6739_wifi *w, u32 filter);
+void wifi_update_wmm_params(struct mt6739_wifi *w, const u8 *ie, int ie_len);
+void wifi_set_ampdu_ba(struct mt6739_wifi *w, bool tx_ampdu, u16 rx_ba_size);
 void wifi_tx_work_fn(struct work_struct *work);
 void wifi_rx_mode_work_fn(struct work_struct *work);
 void wifi_bcn_timeout_fn(struct work_struct *work);

@@ -338,7 +338,8 @@ void wifi_tx_work_fn(struct work_struct *work)
 		memset(pkt, 0, 16);
 		*(__le16 *)(pkt + 0) = cpu_to_le16(16 + flen);
 		pkt[2] = 0x0e;			/* Ethernet header offset (14) */
-		pkt[3] = 1 << 2;		/* TC1 = BE (0x04) */
+		pkt[3] = (1 << 2) |
+			 (skb->ip_summed == CHECKSUM_PARTIAL ? 0x03 : 0x00);
 		pkt[4] = 14;			/* Ethernet header len */
 		pkt[5] = is_1x ? 0x40 : 0x00;	/* fgIs802_1x = bit 6 (unencrypted EAPOL) */
 		pkt[10] = 0;			/* ucStaRecIndex = 0 (AP) */
@@ -900,6 +901,56 @@ void wifi_apply_ps_profile(struct mt6739_wifi *w, u8 profile)
 	wifi_send_cmd(w, CMD_ID_POWER_SAVE_MODE, 1, ps, sizeof(ps), NULL, 0, 0);
 }
 
+void wifi_update_wmm_params(struct mt6739_wifi *w, const u8 *ie, int ie_len)
+{
+	const u8 *wmm;
+	struct cmd_update_wmm_params cmd;
+	int i;
+
+	if (!ie || ie_len <= 0)
+		return;
+	wmm = cfg80211_find_vendor_ie(WLAN_OUI_MICROSOFT,
+				      WLAN_OUI_TYPE_MICROSOFT_WMM,
+				      ie, ie_len);
+	/* WMM Parameter Element: id(1) len(1=24) OUI(3) type(1=2) subtype(1=1) ver(1) qos_info(1) rsv(1) ac[4](16) */
+	if (!wmm || wmm[1] != 24 || wmm[6] != 0x01)
+		return;
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.net_type_idx = 0;
+	cmd.wmm_param_set = wmm[8] & 0x0f;
+	for (i = 0; i < 4; i++) {
+		const u8 *ac = wmm + 10 + i * 4;
+		u8 aci_aifsn = ac[0];
+		u8 ecw = ac[1];
+		u16 txop = ac[2] | ((u16)ac[3] << 8);
+
+		cmd.ac[i].cw_min = cpu_to_le16((1u << (ecw & 0x0f)) - 1);
+		cmd.ac[i].cw_max = cpu_to_le16((1u << (ecw >> 4)) - 1);
+		cmd.ac[i].txop_limit = cpu_to_le16(txop);
+		cmd.ac[i].aifs = cpu_to_le16(aci_aifsn & 0x0f);
+		cmd.ac[i].is_no_ack = 0;
+		cmd.ac[i].is_acm = (aci_aifsn >> 4) & 1;
+	}
+	wifi_send_cmd(w, CMD_ID_UPDATE_WMM_PARAMS, 1, &cmd, sizeof(cmd),
+		      NULL, 0, 0);
+	dev_info(w->dev, "WMM EDCA updated (param_set=%u BE_txop=%u)\n",
+		 cmd.wmm_param_set, le16_to_cpu(cmd.ac[0].txop_limit));
+}
+
+void wifi_set_ampdu_ba(struct mt6739_wifi *w, bool tx_ampdu, u16 rx_ba_size)
+{
+	u8 ampdu[4] = { tx_ampdu ? 1 : 0, 0, 0, 0 };
+	u8 rx_ba[4] = { 0, 0, rx_ba_size & 0xff, (rx_ba_size >> 8) & 0xff };
+
+	wifi_send_cmd(w, CMD_ID_SET_TX_AMPDU, 1, ampdu, sizeof(ampdu),
+		      NULL, 0, 0);
+	wifi_send_cmd(w, CMD_ID_SET_RX_BA_SIZE, 1, rx_ba, sizeof(rx_ba),
+		      NULL, 0, 0);
+	dev_info(w->dev, "HT AMPDU/BA configured (tx_ampdu=%d rx_ba=%u)\n",
+		 tx_ampdu, rx_ba_size);
+}
+
 
 int wifi_boot(struct mt6739_wifi *w)
 {
@@ -1048,12 +1099,15 @@ int wifi_boot(struct mt6739_wifi *w)
 			ether_addr_copy(w->mac_addr, resp + 8);
 	}
 
-	/* Set basic config / native MAC address (CMD 0xc1, set=1, 12B, no csum offload) */
+	/* Set basic config / native MAC address (CMD 0xc1, set=1, 12B) + enable HW TX CSUM offload */
 	{
-		u8 bcfg[12] = { 0 };
+		struct cmd_csum_offload bcfg;
 
-		ether_addr_copy(bcfg, w->mac_addr);
-		wifi_send_cmd(w, CMD_ID_BASIC_CONFIG, 1, bcfg, sizeof(bcfg),
+		memset(&bcfg, 0, sizeof(bcfg));
+		ether_addr_copy(bcfg.mac_addr, w->mac_addr);
+		bcfg.rx_csum = cpu_to_le16(0x0000);	/* keep SW RX check for now */
+		bcfg.tx_csum = cpu_to_le16(0x0007);	/* IP + TCP + UDP */
+		wifi_send_cmd(w, CMD_ID_BASIC_CONFIG, 1, &bcfg, sizeof(bcfg),
 			      NULL, 0, 0);
 	}
 

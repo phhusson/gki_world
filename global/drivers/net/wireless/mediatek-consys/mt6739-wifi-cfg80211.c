@@ -428,6 +428,10 @@ static int mt6739_wifi_connect(struct wiphy *wiphy, struct net_device *ndev,
 	w->aid = w->assoc_aid;
 	wifi_update_bss_info(w, true, true, encrypted);
 	wifi_update_sta_rec(w, bssid, 3, w->aid);
+	if (w->wmm_enabled && w->assoc_resp_ie_len > 0)
+		wifi_update_wmm_params(w, w->assoc_resp_ie, w->assoc_resp_ie_len);
+	if (w->ht_enabled)
+		wifi_set_ampdu_ba(w, true, 16);
 	{
 		u8 pm[12] = { 0 };
 
@@ -562,9 +566,10 @@ static int mt6739_wifi_get_station(struct wiphy *wiphy, struct net_device *ndev,
 	if (!READ_ONCE(w->connected) || !ether_addr_equal(mac, w->bssid))
 		return -ENOENT;
 
-	/* Query firmware link quality at most once per 500ms */
+	/* Query firmware link quality & STA stats at most once per 500ms */
 	if (time_after(jiffies, w->last_lq_jiffies + msecs_to_jiffies(500))) {
-		u8 resp[32] = { 0 };
+		struct cmd_query_sta_stats req;
+		u8 resp[48] = { 0 };
 		int ret = wifi_send_cmd(w, CMD_ID_GET_LINK_QUALITY, 0,
 					NULL, 0, resp, sizeof(resp), 500);
 
@@ -577,6 +582,24 @@ static int mt6739_wifi_get_station(struct wiphy *wiphy, struct net_device *ndev,
 			if (speed > 0 && speed <= 300)
 				w->last_link_speed_500k = speed;
 		}
+		memset(&req, 0, sizeof(req));
+		req.sta_rec_idx = 0;
+		ether_addr_copy(req.mac_addr, w->bssid);
+		memset(resp, 0, sizeof(resp));
+		ret = wifi_send_cmd(w, CMD_ID_QUERY_STA_STATS, 0,
+				    &req, sizeof(req), resp, sizeof(resp), 500);
+		if (ret >= 8 + 40 && (resp[8 + 4] & 1)) {
+			const u8 *ev = resp + 8;
+			u16 speed = le16_to_cpup((const __le16 *)(ev + 24));
+
+			if (ev[19] >= 20 && ev[19] <= 220)
+				WRITE_ONCE(w->last_rssi_dbm, (s8)(ev[19] / 2 - 110));
+			if (speed > 0 && speed <= 300)
+				w->last_link_speed_500k = speed;
+			w->last_tx_total = le32_to_cpup((const __le32 *)(ev + 28));
+			w->last_tx_fail = le32_to_cpup((const __le32 *)(ev + 32));
+			w->last_tx_retries = le32_to_cpup((const __le32 *)(ev + 36));
+		}
 		w->last_lq_jiffies = jiffies;
 	}
 
@@ -584,12 +607,16 @@ static int mt6739_wifi_get_station(struct wiphy *wiphy, struct net_device *ndev,
 			BIT_ULL(NL80211_STA_INFO_RX_BYTES) |
 			BIT_ULL(NL80211_STA_INFO_TX_BYTES) |
 			BIT_ULL(NL80211_STA_INFO_RX_PACKETS) |
-			BIT_ULL(NL80211_STA_INFO_TX_PACKETS);
+			BIT_ULL(NL80211_STA_INFO_TX_PACKETS) |
+			BIT_ULL(NL80211_STA_INFO_TX_FAILED) |
+			BIT_ULL(NL80211_STA_INFO_TX_RETRIES);
 	sinfo->signal = READ_ONCE(w->last_rssi_dbm);
 	sinfo->rx_bytes = ndev->stats.rx_bytes;
 	sinfo->tx_bytes = ndev->stats.tx_bytes;
 	sinfo->rx_packets = ndev->stats.rx_packets;
 	sinfo->tx_packets = ndev->stats.tx_packets;
+	sinfo->tx_failed = w->last_tx_fail;
+	sinfo->tx_retries = w->last_tx_retries;
 
 	if (w->last_link_speed_500k) {
 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
@@ -806,6 +833,8 @@ int wifi_register_cfg80211(struct mt6739_wifi *w)
 	}
 	*(struct mt6739_wifi **)netdev_priv(ndev) = w;
 	ndev->netdev_ops = &mt6739_netdev_ops;
+	ndev->features |= NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM;
+	ndev->hw_features |= NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM;
 	SET_NETDEV_DEV(ndev, w->dev);
 	eth_hw_addr_set(ndev, w->mac_addr);
 
