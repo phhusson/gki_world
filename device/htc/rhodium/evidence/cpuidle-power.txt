@@ -82,3 +82,25 @@ Kernel: Linux 6.18.65-dirty (#138 -> #141/#142, armv6l, CONFIG_CPU_IDLE=y, menu 
     seeding `vbus_online = true`) so booting with USB plugged in calls
     `usb_gadget_vbus_connect()` and enumerates ADB immediately.
   * Enabled `PC-NO-XO` by default in `#146`.
+
+- Kernel #149/#150 extra idle & suspend power optimizations (live-verified):
+  * Bluetooth full power-down + UART2DM clock shutdown when `hci0` is DOWN /
+    rfkill-blocked (`drivers/tty/serial/msm_serial.c` fixes `pclk` leak in
+    `msm_shutdown()`; `drivers/bluetooth/hci_bcm.c` wires
+    `HCI_QUIRK_NON_PERSISTENT_SETUP` + `bcm_shutdown()` + closed-serdev guards
+    in `bcm_suspend()`/`bcm_resume()`): verified `uart2dm_clk = 0 N` (14.7 MHz),
+    `uart2dm_h_clk = 0 N` (64 MHz), `gpio-91 (BT_REG_ON) = lo`, `gpio-31 = lo`,
+    `serial0-0-vbat/vddio = 0`, plus full live `rfkill unblock` -> `hciconfig
+    hci0 up` (firmware reload -> `UP RUNNING`) -> `down` -> `rfkill block` cycle.
+  * Dynamic `MDP_CLK` (`GLBL_CLK_ENA BIT(9)`, clk_id 20) + `PMDH_CLK` (245.76 MHz,
+    `CLK_CTL + 0x8c`, clk_id 56) idle clock gating (`clk-msm7200a.c` +
+    `qcom-mdp2.c`, verified verbatim from WinCE `disptools.dll` `0x0d300`/`0x24540`
+    and `clkregim.dll` `0x1c24`/`0x1e54`): gates both clocks off 100 ms after last
+    frame once PMDH auto-hibernates (`MDDI_STAT BIT(0) == 0`); 365+ gate/wake
+    cycles at boot with zero warnings and `mdp_clk = N`, `pmdh_clk = N` in
+    `clk_summary`.
+  * Suspend MDDI SerDes PAD power-down (`PMDH + 0x68 = 0` + `MDDI_CMD_POWERDOWN`
+    + `MDDI_CMD_RESET` + both display clocks off in zero-RPC `suspend_late`,
+    re-initialized in `resume_early` + redraw/AXI vote in `resume`): live-verified
+    2 s `mem` power-collapse suspend & resume (`resumed from power-collapse`,
+    all idle clocks immediately `N`, zero warnings).

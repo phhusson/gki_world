@@ -53,10 +53,10 @@ index 000000000..6bdeb7018
 +obj-$(CONFIG_DRM_QCOM_MDP2) += qcom-mdp2.o
 diff --git a/drivers/gpu/drm/mdp2/qcom-mdp2.c b/drivers/gpu/drm/mdp2/qcom-mdp2.c
 new file mode 100644
-index 000000000..869e0d440
+index 000000000..c23b0f5b0
 --- /dev/null
 +++ b/drivers/gpu/drm/mdp2/qcom-mdp2.c
-@@ -0,0 +1,1886 @@
+@@ -0,0 +1,2095 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A MDP 3.0.7 (0x00000307) DRM/KMS driver.
@@ -223,11 +223,21 @@ index 000000000..869e0d440
 +#define PPP_PACK_NV12			0x00000201U
 +
 +/* CLK_CTL offsets & CLKREGIM RPC (verified from remote_apis_clnt.dll & disptools.dll) */
++#define CLK_CTL_GLBL_CLK_ENA		0x000
++#define CLK_CTL_GLBL_MDP_EN		BIT(9)
 +#define CLK_CTL_PMDH_NS_REG		0x02c
 +#define CLK_CTL_MDP_NS_REG		0x08c
 +#define CLKREGIM_PROC_SEC_RESET		2
 +#define CLKREGIM_PROC_CONFIG_MDH_CLK	29
 +#define CLKRGM_MDP_CLK_ID		23
++
++/* PMDH MDDI Host commands (verified from WinCE disptools.dll) */
++#define MDDI_CMD_POWERDOWN		0x0100U
++#define MDDI_CMD_RESET			0x0400U
++#define MDDI_CMD_HIBERNATE		0x0600U
++#define MDDI_CMD_LINK_ACTIVE		0x0900U
++#define MDDI_STAT_LINK_ACTIVE		BIT(0)
++#define MDDI_STAT_LINK_HIBERNATING	BIT(1)
 +
 +/* PMDH MDDI Host registers (0xaa600000, verified from WinCE disptools.dll) */
 +#define MDDI_CMD			0x000
@@ -311,6 +321,12 @@ index 000000000..869e0d440
 +	struct completion ppp_done;
 +	bool dma_busy;
 +	bool axi_voted;
++	bool hw_active;
++	bool mdp_clk_gated;
++	bool pmdh_clk_gated;
++	bool clk_gate_en;
++	u32 cur_pmdh_ns;
++	u64 clk_gate_count;
 +	struct delayed_work axi_release_work;
 +
 +	/* Double-buffered 480x800 RGB565 PPP composition target */
@@ -456,6 +472,67 @@ index 000000000..869e0d440
 +	mdp->dma_busy = false;
 +}
 +
++static void qcom_mdp2_clks_enable_locked(struct qcom_mdp2 *mdp)
++{
++	if (!mdp->clkc)
++		return;
++
++	if (mdp->mdp_clk_gated) {
++		regmap_update_bits(mdp->clkc, CLK_CTL_GLBL_CLK_ENA,
++				   CLK_CTL_GLBL_MDP_EN, CLK_CTL_GLBL_MDP_EN);
++		mdp->mdp_clk_gated = false;
++	}
++	if (mdp->pmdh_clk_gated) {
++		u32 ns = mdp->cur_pmdh_ns ? mdp->cur_pmdh_ns : MDP2_PMDH_NS_245MHZ;
++
++		/* Enable root (BIT 11) before branch (BIT 9), clkregim.dll 0x1c24 */
++		regmap_write(mdp->clkc, CLK_CTL_MDP_NS_REG,
++			     (ns & ~BIT(9)) | BIT(11));
++		regmap_write(mdp->clkc, CLK_CTL_MDP_NS_REG,
++			     ns | BIT(11) | BIT(9));
++		udelay(10);
++		mdp->pmdh_clk_gated = false;
++	}
++}
++
++static void qcom_mdp2_clks_disable_locked(struct qcom_mdp2 *mdp,
++					  bool gate_pmdh)
++{
++	if (!mdp->clkc)
++		return;
++
++	if (!mdp->mdp_clk_gated) {
++		regmap_update_bits(mdp->clkc, CLK_CTL_GLBL_CLK_ENA,
++				   CLK_CTL_GLBL_MDP_EN, 0);
++		mdp->mdp_clk_gated = true;
++	}
++	if (gate_pmdh && !mdp->pmdh_clk_gated) {
++		u32 ns = mdp->cur_pmdh_ns ? mdp->cur_pmdh_ns : MDP2_PMDH_NS_245MHZ;
++
++		/* Disable branch (BIT 9) before root (BIT 11), clkregim.dll 0x1e54 */
++		regmap_write(mdp->clkc, CLK_CTL_MDP_NS_REG, ns & ~BIT(9));
++		regmap_write(mdp->clkc, CLK_CTL_MDP_NS_REG,
++			     ns & ~(BIT(11) | BIT(9)));
++		mdp->pmdh_clk_gated = true;
++	}
++}
++
++static void qcom_mdp2_wake_locked(struct qcom_mdp2 *mdp)
++{
++	if (!mdp->axi_voted && msm7200a_axi_vote) {
++		msm7200a_axi_vote(true);
++		mdp->axi_voted = true;
++	}
++	qcom_mdp2_clks_enable_locked(mdp);
++	mdp->hw_active = true;
++}
++
++static void qcom_mdp2_schedule_idle(struct qcom_mdp2 *mdp)
++{
++	mod_delayed_work(system_wq, &mdp->axi_release_work,
++			 msecs_to_jiffies(100));
++}
++
 +/*
 + * Send a single 32-bit MDDI Register Access Packet (type 146 / 0x92) to the
 + * primary MDDI panel controller via PMDH MDDI_PRI_PTR (+0x008).
@@ -532,8 +609,10 @@ index 000000000..869e0d440
 +		return -ENODEV;
 +
 +	mutex_lock(&mdp->hw_lock);
++	qcom_mdp2_wake_locked(mdp);
 +	ret = qcom_mdp2_mddi_write_reg_locked(mdp, reg, val);
 +	mutex_unlock(&mdp->hw_lock);
++	qcom_mdp2_schedule_idle(mdp);
 +	return ret;
 +}
 +EXPORT_SYMBOL_GPL(msm7k_mddi_write_reg);
@@ -598,6 +677,7 @@ index 000000000..869e0d440
 +		return -ENODEV;
 +
 +	mutex_lock(&mdp->hw_lock);
++	qcom_mdp2_wake_locked(mdp);
 +	qcom_mdp2_wait_dma_idle_locked(mdp);
 +
 +	memset(mdp->mddi_rev_cpu, 0, MDDI_REV_BUF_SIZE);
@@ -654,6 +734,7 @@ index 000000000..869e0d440
 +	writel(MDDI_INT_REV_DATA_AVAIL, mdp->pmdh + MDDI_INT);
 +
 +	mutex_unlock(&mdp->hw_lock);
++	qcom_mdp2_schedule_idle(mdp);
 +	return ret;
 +}
 +EXPORT_SYMBOL_GPL(msm7k_mddi_read_reg);
@@ -1195,17 +1276,16 @@ index 000000000..869e0d440
 +	if (crtc->state->active && target_hz >= (int)MDP2_REFRESH_MIN_HZ &&
 +	    (u32)target_hz != mdp->cur_refresh_hz) {
 +		mutex_lock(&mdp->hw_lock);
++		qcom_mdp2_wake_locked(mdp);
 +		qcom_mdp2_set_refresh_locked(mdp, (u32)target_hz);
 +		mutex_unlock(&mdp->hw_lock);
++		qcom_mdp2_schedule_idle(mdp);
 +		drm_calc_timestamping_constants(crtc, &crtc->state->mode);
 +	}
 +
 +	if (crtc->state->active && (prim_on || ovl_on)) {
 +		mutex_lock(&mdp->hw_lock);
-+		if (!mdp->axi_voted && msm7200a_axi_vote) {
-+			msm7200a_axi_vote(true);
-+			mdp->axi_voted = true;
-+		}
++		qcom_mdp2_wake_locked(mdp);
 +
 +		if (prim_on && !ovl_on && qcom_mdp2_is_direct_dma2(mdp, pst)) {
 +			struct drm_rect damage;
@@ -1263,9 +1343,7 @@ index 000000000..869e0d440
 +		}
 +
 +		mutex_unlock(&mdp->hw_lock);
-+		if (mdp->axi_voted)
-+			mod_delayed_work(system_wq, &mdp->axi_release_work,
-+					 msecs_to_jiffies(100));
++		qcom_mdp2_schedule_idle(mdp);
 +	}
 +
 +	if (crtc->state->event) {
@@ -1322,13 +1400,19 @@ index 000000000..869e0d440
 +{
 +	struct drm_device *drm = dev_get_drvdata(dev);
 +	struct qcom_mdp2 *mdp = drm_to_mdp2(drm);
-+	u32 pmdh_ns = 0, mdp_ns = 0;
++	u32 pmdh_ns = 0, mdp_ns = 0, glbl = 0;
++	bool was_mdp_gated, was_pmdh_gated;
 +	ssize_t len = 0;
 +
++	mutex_lock(&mdp->hw_lock);
++	was_mdp_gated = mdp->mdp_clk_gated;
++	was_pmdh_gated = mdp->pmdh_clk_gated;
 +	if (mdp->clkc) {
++		regmap_read(mdp->clkc, CLK_CTL_GLBL_CLK_ENA, &glbl);
 +		regmap_read(mdp->clkc, CLK_CTL_PMDH_NS_REG, &pmdh_ns);
 +		regmap_read(mdp->clkc, CLK_CTL_MDP_NS_REG, &mdp_ns);
 +	}
++	qcom_mdp2_wake_locked(mdp);
 +
 +	len += sysfs_emit_at(buf, len,
 +		"MDP ver=0x%08x dma_cfg=0x%08x disp_stat=0x%08x cgc=0x%08x\n",
@@ -1344,9 +1428,9 @@ index 000000000..869e0d440
 +		readl(mdp->regs + MDP_TEAR_CHECK_EN),
 +		readl(mdp->regs + MDP_DMA2_SYNC_EN));
 +	len += sysfs_emit_at(buf, len,
-+		"STATS te_irqs=%llu full_updates=%llu (%u us) partial_updates=%llu (%u us)\n",
++		"STATS te_irqs=%llu full_updates=%llu (%u us) partial_updates=%llu (%u us) clk_gates=%llu\n",
 +		mdp->te_irq_count, mdp->full_updates, mdp->last_full_us,
-+		mdp->partial_updates, mdp->last_partial_us);
++		mdp->partial_updates, mdp->last_partial_us, mdp->clk_gate_count);
 +	len += sysfs_emit_at(buf, len,
 +		"PANEL refresh=%u Hz (0x0680=0x%02x d480=0x%02x d680=0x%02x max=%u Hz)\n",
 +		mdp->cur_refresh_hz,
@@ -1357,7 +1441,9 @@ index 000000000..869e0d440
 +		    mdp->cur_total_clks > 8U ? mdp->cur_total_clks - 8U : 0U),
 +		qcom_mdp2_max_refresh_hz(mdp));
 +	len += sysfs_emit_at(buf, len,
-+		"CLK pmdh_ns=0x%08x mdp_ns=0x%08x\n", pmdh_ns, mdp_ns);
++		"CLK glbl=0x%08x pmdh_ns=0x%08x mdp_ns=0x%08x gated=(mdp=%u pmdh=%u)\n",
++		glbl, pmdh_ns, mdp_ns,
++		was_mdp_gated ? 1U : 0U, was_pmdh_gated ? 1U : 0U);
 +	if (mdp->pmdh) {
 +		len += sysfs_emit_at(buf, len,
 +			"PMDH ver=0x%08x cmd=0x%08x bps=0x%08x stat=0x%08x crc_err=0x%08x hib=0x%08x pad=0x%08x\n",
@@ -1369,6 +1455,8 @@ index 000000000..869e0d440
 +			readl(mdp->pmdh + MDDI_HIBERNATION),
 +			readl(mdp->pmdh + MDDI_PAD_CTL));
 +	}
++	mutex_unlock(&mdp->hw_lock);
++	qcom_mdp2_schedule_idle(mdp);
 +	return len;
 +}
 +static DEVICE_ATTR_RO(hw_status);
@@ -1377,12 +1465,19 @@ index 000000000..869e0d440
 +				 struct device_attribute *attr, char *buf)
 +{
 +	struct qcom_mdp2 *mdp = drm_to_mdp2(dev_get_drvdata(dev));
++	u32 sync_cfg0, dma2_sync, status0;
++
++	mutex_lock(&mdp->hw_lock);
++	qcom_mdp2_wake_locked(mdp);
++	sync_cfg0 = readl(mdp->regs + MDP_SYNC_CONFIG_0);
++	dma2_sync = readl(mdp->regs + MDP_DMA2_SYNC_EN);
++	status0 = readl(mdp->regs + MDP_SYNC_STATUS_0);
++	mutex_unlock(&mdp->hw_lock);
++	qcom_mdp2_schedule_idle(mdp);
 +
 +	return sysfs_emit(buf, "%u (sync_cfg0=0x%08x dma2_sync=0x%02x status0=0x%08x)\n",
 +			  mdp->vsync_en ? 1U : 0U,
-+			  readl(mdp->regs + MDP_SYNC_CONFIG_0),
-+			  readl(mdp->regs + MDP_DMA2_SYNC_EN),
-+			  readl(mdp->regs + MDP_SYNC_STATUS_0));
++			  sync_cfg0, dma2_sync, status0);
 +}
 +
 +static ssize_t vsync_enable_store(struct device *dev,
@@ -1398,10 +1493,12 @@ index 000000000..869e0d440
 +		return ret;
 +
 +	mutex_lock(&mdp->hw_lock);
++	qcom_mdp2_wake_locked(mdp);
 +	qcom_mdp2_wait_dma_idle_locked(mdp);
 +	mdp->vsync_en = !!en;
 +	qcom_mdp2_te_init_locked(mdp);
 +	mutex_unlock(&mdp->hw_lock);
++	qcom_mdp2_schedule_idle(mdp);
 +	return count;
 +}
 +static DEVICE_ATTR_RW(vsync_enable);
@@ -1438,13 +1535,48 @@ index 000000000..869e0d440
 +	 *   2 -> 0x0a19 (PLL1 960MHz / 4 = 240.0 MHz, WinCE fast mode)
 +	 */
 +	mutex_lock(&mdp->hw_lock);
++	qcom_mdp2_wake_locked(mdp);
 +	qcom_mdp2_wait_dma_idle_locked(mdp);
-+	regmap_write(mdp->clkc, CLK_CTL_MDP_NS_REG,
-+		     fast == 2 ? 0x0a19U : (fast ? MDP2_PMDH_NS_245MHZ : 0x0a21U));
++	mdp->cur_pmdh_ns = fast == 2 ? 0x0a19U :
++			   (fast ? MDP2_PMDH_NS_245MHZ : 0x0a21U);
++	regmap_write(mdp->clkc, CLK_CTL_MDP_NS_REG, mdp->cur_pmdh_ns);
 +	mutex_unlock(&mdp->hw_lock);
++	qcom_mdp2_schedule_idle(mdp);
 +	return count;
 +}
 +static DEVICE_ATTR_RW(mdp_clk_fast);
++
++static ssize_t mdp_clk_gate_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct qcom_mdp2 *mdp = drm_to_mdp2(dev_get_drvdata(dev));
++
++	return sysfs_emit(buf, "%u (count=%llu)\n",
++			  mdp->clk_gate_en ? 1U : 0U, mdp->clk_gate_count);
++}
++
++static ssize_t mdp_clk_gate_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct qcom_mdp2 *mdp = drm_to_mdp2(dev_get_drvdata(dev));
++	bool en;
++	int ret;
++
++	ret = kstrtobool(buf, &en);
++	if (ret)
++		return ret;
++
++	mutex_lock(&mdp->hw_lock);
++	mdp->clk_gate_en = en;
++	if (!en)
++		qcom_mdp2_clks_enable_locked(mdp);
++	mutex_unlock(&mdp->hw_lock);
++	if (en)
++		qcom_mdp2_schedule_idle(mdp);
++	return count;
++}
++static DEVICE_ATTR_RW(mdp_clk_gate);
 +
 +static ssize_t allow_partial_refresh_rates_show(struct device *dev,
 +						struct device_attribute *attr,
@@ -1528,6 +1660,7 @@ index 000000000..869e0d440
 +	}
 +
 +	mutex_lock(&mdp->hw_lock);
++	qcom_mdp2_wake_locked(mdp);
 +	qcom_mdp2_wait_dma_idle_locked(mdp);
 +
 +	/* Save MDP bus/CSC registers across hardware reset (disptools.dll 0x1001fbd4) */
@@ -1574,6 +1707,7 @@ index 000000000..869e0d440
 +						   0, 0, mdp->width, mdp->height);
 +	}
 +	mutex_unlock(&mdp->hw_lock);
++	qcom_mdp2_schedule_idle(mdp);
 +
 +	dev_info(mdp->dev, "MDP hw reset (clk_id=%u) -> %d\n", clk_id, ret);
 +	return ret;
@@ -1583,13 +1717,37 @@ index 000000000..869e0d440
 +{
 +	struct qcom_mdp2 *mdp = container_of(work, struct qcom_mdp2,
 +					     axi_release_work.work);
++	bool link_hibernated = false;
 +
 +	mutex_lock(&mdp->hw_lock);
++	if (!mdp->hw_active) {
++		mutex_unlock(&mdp->hw_lock);
++		return;
++	}
 +	qcom_mdp2_wait_dma_idle_locked(mdp);
++	if (mdp->pmdh) {
++		int i;
++
++		if (readl(mdp->pmdh + MDDI_STAT) & MDDI_STAT_LINK_ACTIVE)
++			writel(MDDI_CMD_HIBERNATE, mdp->pmdh + MDDI_CMD);
++		for (i = 0; i < 200; i++) {
++			if (!(readl(mdp->pmdh + MDDI_STAT) &
++			      MDDI_STAT_LINK_ACTIVE)) {
++				link_hibernated = true;
++				break;
++			}
++			udelay(10);
++		}
++	}
++	if (mdp->clk_gate_en) {
++		qcom_mdp2_clks_disable_locked(mdp, link_hibernated);
++		mdp->clk_gate_count++;
++	}
 +	if (mdp->axi_voted && msm7200a_axi_vote) {
 +		msm7200a_axi_vote(false);
 +		mdp->axi_voted = false;
 +	}
++	mdp->hw_active = false;
 +	mutex_unlock(&mdp->hw_lock);
 +}
 +
@@ -1619,6 +1777,7 @@ index 000000000..869e0d440
 +	&dev_attr_hw_status.attr,
 +	&dev_attr_vsync_enable.attr,
 +	&dev_attr_mdp_clk_fast.attr,
++	&dev_attr_mdp_clk_gate.attr,
 +	&dev_attr_allow_partial_refresh_rates.attr,
 +	&dev_attr_mdh_clk_khz.attr,
 +	&dev_attr_mdp_reset.attr,
@@ -1643,6 +1802,11 @@ index 000000000..869e0d440
 +	mutex_init(&mdp->hw_lock);
 +	init_completion(&mdp->dma_done);
 +	init_completion(&mdp->ppp_done);
++	INIT_DELAYED_WORK(&mdp->axi_release_work, qcom_mdp2_axi_release_work);
++	INIT_DELAYED_WORK(&mdp->reset_work, qcom_mdp2_reset_work);
++	mdp->cur_pmdh_ns = MDP2_PMDH_NS_245MHZ;
++	mdp->clk_gate_en = true;
++	mdp->hw_active = true;
 +
 +	mdp->regs = devm_platform_ioremap_resource(pdev, 0);
 +	if (IS_ERR(mdp->regs))
@@ -1717,26 +1881,19 @@ index 000000000..869e0d440
 +	 * Reset PMDH MDDI host synchronously before sending any register
 +	 * packets or video frames so stale pixels left in the MDP->PMDH FIFO
 +	 * by the bootloader never cause persistent horizontal X-offset.
-+	 */
-+	mutex_lock(&mdp->hw_lock);
-+	qcom_mdp2_pmdh_reset_locked(mdp);
-+	mutex_unlock(&mdp->hw_lock);
-+
-+	/*
 +	 * Disable MDDI panel hardware auto-backlight (0x6a17=1, 0x5e03=0),
 +	 * set a bright manual default (0x5100=0xc6, WinCE level 8), and
 +	 * ensure panel Tearing Effect output is enabled (0x3500=0, 0x4400/01=0).
 +	 */
-+	msm7k_mddi_write_reg(0x5e03, 0);
-+	msm7k_mddi_write_reg(0x6a17, 1);
-+	msm7k_mddi_write_reg(0x5304, 0x00);
-+	msm7k_mddi_write_reg(0x5100, 0xc6);
-+	msm7k_mddi_write_reg(0x3500, 0x00);
-+	msm7k_mddi_write_reg(0x4400, 0x00);
-+	msm7k_mddi_write_reg(0x4401, 0x00);
-+
-+	/* Program MDP hardware tear-check engine (GPIO 97 MDP_VSYNC) */
 +	mutex_lock(&mdp->hw_lock);
++	qcom_mdp2_pmdh_reset_locked(mdp);
++	qcom_mdp2_mddi_write_reg_locked(mdp, 0x5e03, 0);
++	qcom_mdp2_mddi_write_reg_locked(mdp, 0x6a17, 1);
++	qcom_mdp2_mddi_write_reg_locked(mdp, 0x5304, 0x00);
++	qcom_mdp2_mddi_write_reg_locked(mdp, 0x5100, 0xc6);
++	qcom_mdp2_mddi_write_reg_locked(mdp, 0x3500, 0x00);
++	qcom_mdp2_mddi_write_reg_locked(mdp, 0x4400, 0x00);
++	qcom_mdp2_mddi_write_reg_locked(mdp, 0x4401, 0x00);
 +	qcom_mdp2_te_init_locked(mdp);
 +	mutex_unlock(&mdp->hw_lock);
 +
@@ -1747,7 +1904,7 @@ index 000000000..869e0d440
 +	 * client MDDI register-write reception).
 +	 */
 +	if (mdp->clkc)
-+		regmap_write(mdp->clkc, CLK_CTL_MDP_NS_REG, MDP2_PMDH_NS_245MHZ);
++		regmap_write(mdp->clkc, CLK_CTL_MDP_NS_REG, mdp->cur_pmdh_ns);
 +
 +	/* Mask stale MDP IRQs before registering handler. */
 +	writel(0, mdp->regs + MDP_INTR_ENABLE);
@@ -1846,9 +2003,6 @@ index 000000000..869e0d440
 +			return ret;
 +	}
 +
-+	INIT_DELAYED_WORK(&mdp->axi_release_work, qcom_mdp2_axi_release_work);
-+	INIT_DELAYED_WORK(&mdp->reset_work, qcom_mdp2_reset_work);
-+
 +	drm_mode_config_reset(drm);
 +	platform_set_drvdata(pdev, drm);
 +
@@ -1857,6 +2011,8 @@ index 000000000..869e0d440
 +		return ret;
 +
 +	drm_client_setup_with_fourcc(drm, DRM_FORMAT_RGB565);
++	mod_delayed_work(system_wq, &mdp->axi_release_work,
++			 msecs_to_jiffies(5000));
 +
 +	return 0;
 +}
@@ -1868,28 +2024,85 @@ index 000000000..869e0d440
 +
 +	cancel_delayed_work_sync(&mdp->reset_work);
 +	cancel_delayed_work_sync(&mdp->axi_release_work);
++	mutex_lock(&mdp->hw_lock);
++	qcom_mdp2_clks_enable_locked(mdp);
 +	if (mdp->axi_voted && msm7200a_axi_vote) {
 +		msm7200a_axi_vote(false);
 +		mdp->axi_voted = false;
 +	}
++	mutex_unlock(&mdp->hw_lock);
 +	g_mdp2 = NULL;
 +	drm_dev_unregister(drm);
 +	drm_atomic_helper_shutdown(drm);
++}
++
++static int qcom_mdp2_suspend(struct device *dev)
++{
++	struct drm_device *drm = dev_get_drvdata(dev);
++	struct qcom_mdp2 *mdp = drm_to_mdp2(drm);
++
++	/*
++	 * Drop AXI vote in normal suspend while msm7k-rpccall/SMD is still
++	 * active; suspend_late/resume_early must never issue ONCRPC calls.
++	 */
++	cancel_delayed_work_sync(&mdp->axi_release_work);
++	mutex_lock(&mdp->hw_lock);
++	if (mdp->axi_voted && msm7200a_axi_vote) {
++		msm7200a_axi_vote(false);
++		mdp->axi_voted = false;
++	}
++	mutex_unlock(&mdp->hw_lock);
++	return 0;
++}
++
++static int qcom_mdp2_resume(struct device *dev)
++{
++	struct drm_device *drm = dev_get_drvdata(dev);
++	struct qcom_mdp2 *mdp = drm_to_mdp2(drm);
++
++	mutex_lock(&mdp->hw_lock);
++	qcom_mdp2_wake_locked(mdp);
++	if (mdp->last_dma_addr && mdp->last_dma_stride)
++		qcom_mdp2_kick_dma2_locked(mdp, mdp->last_dma_addr,
++					   mdp->last_dma_stride,
++					   mdp->last_dma_fourcc,
++					   0, 0, mdp->width, mdp->height);
++	mutex_unlock(&mdp->hw_lock);
++	qcom_mdp2_schedule_idle(mdp);
++	return 0;
 +}
 +
 +static int qcom_mdp2_suspend_late(struct device *dev)
 +{
 +	struct drm_device *drm = dev_get_drvdata(dev);
 +	struct qcom_mdp2 *mdp = drm_to_mdp2(drm);
++	int i;
 +
 +	/*
 +	 * Runs after htc-microp KLT suspend has already blanked the LCD
-+	 * backlight: drain any in-flight DMA2 transfer and issue MDDI
-+	 * DISPOFF (0x2800) so the panel glass is cleanly blanked in sleep.
++	 * backlight: pure MMIO clock enable -> DISPOFF (0x2800) -> full
++	 * WinCE mddi_host_disable_link (0x0100 powerdown, 0x0400 reset,
++	 * SerDes PAD +0x68 = 0) -> gate PMDH + MDP clocks off. Zero RPC.
 +	 */
 +	mutex_lock(&mdp->hw_lock);
++	qcom_mdp2_clks_enable_locked(mdp);
 +	qcom_mdp2_wait_dma_idle_locked(mdp);
 +	qcom_mdp2_mddi_write_reg_locked(mdp, 0x2800, 0x0000);
++	if (mdp->pmdh) {
++		if (readl(mdp->pmdh + MDDI_STAT) & MDDI_STAT_LINK_ACTIVE) {
++			writel(MDDI_CMD_POWERDOWN, mdp->pmdh + MDDI_CMD);
++			for (i = 0; i < 1000; i++) {
++				if (!(readl(mdp->pmdh + MDDI_STAT) &
++				      MDDI_STAT_LINK_ACTIVE))
++					break;
++				udelay(10);
++			}
++		}
++		writel(MDDI_CMD_RESET, mdp->pmdh + MDDI_CMD);
++		writel(0, mdp->pmdh + 0x068);
++	}
++	qcom_mdp2_clks_disable_locked(mdp, true);
++	mdp->hw_active = false;
 +	mutex_unlock(&mdp->hw_lock);
 +	return 0;
 +}
@@ -1900,26 +2113,22 @@ index 000000000..869e0d440
 +	struct qcom_mdp2 *mdp = drm_to_mdp2(drm);
 +
 +	/*
-+	 * Runs before htc-microp KLT resume restores the backlight: ensure
-+	 * 245.76 MHz PMDH clock and MDP tear-check are programmed, unblank
-+	 * the panel (DISPON 0x2900), and refresh the last scanout frame.
++	 * Runs before htc-microp KLT resume restores the backlight: pure MMIO
++	 * clock enable -> PMDH SerDes PAD & link re-init -> DISPON (0x2900).
++	 * Zero RPC (full frame refresh + AXI vote run in qcom_mdp2_resume).
 +	 */
 +	mutex_lock(&mdp->hw_lock);
-+	if (mdp->clkc)
-+		regmap_write(mdp->clkc, CLK_CTL_MDP_NS_REG,
-+			     MDP2_PMDH_NS_245MHZ);
++	qcom_mdp2_clks_enable_locked(mdp);
++	qcom_mdp2_pmdh_reset_locked(mdp);
 +	qcom_mdp2_te_init_locked(mdp);
 +	qcom_mdp2_mddi_write_reg_locked(mdp, 0x2900, 0x0000);
-+	if (mdp->last_dma_addr && mdp->last_dma_stride)
-+		qcom_mdp2_kick_dma2_locked(mdp, mdp->last_dma_addr,
-+					   mdp->last_dma_stride,
-+					   mdp->last_dma_fourcc,
-+					   0, 0, mdp->width, mdp->height);
++	mdp->hw_active = true;
 +	mutex_unlock(&mdp->hw_lock);
 +	return 0;
 +}
 +
 +static const struct dev_pm_ops qcom_mdp2_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(qcom_mdp2_suspend, qcom_mdp2_resume)
 +	LATE_SYSTEM_SLEEP_PM_OPS(qcom_mdp2_suspend_late, qcom_mdp2_resume_early)
 +};
 +

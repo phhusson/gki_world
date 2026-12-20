@@ -1,5 +1,5 @@
 diff --git a/drivers/tty/serial/msm_serial.c b/drivers/tty/serial/msm_serial.c
-index bfa44b01c..0e47ded0a 100644
+index bfa44b01c..11c959f07 100644
 --- a/drivers/tty/serial/msm_serial.c
 +++ b/drivers/tty/serial/msm_serial.c
 @@ -1175,7 +1175,7 @@ static int msm_set_baud_rate(struct uart_port *port, unsigned int baud,
@@ -11,3 +11,11 @@ index bfa44b01c..0e47ded0a 100644
  
  	msm_write(port, msm_port->imr, MSM_UART_IMR);
  
+@@ -1263,6 +1263,7 @@ static void msm_shutdown(struct uart_port *port)
+ 		msm_release_dma(msm_port);
+ 
+ 	clk_disable_unprepare(msm_port->clk);
++	clk_disable_unprepare(msm_port->pclk);
+ 	dev_pm_opp_set_rate(port->dev, 0);
+ 
+ 	free_irq(port->irq, port);

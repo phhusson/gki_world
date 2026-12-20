@@ -30,10 +30,10 @@ index 61ec08404..24da03e83 100644
  obj-$(CONFIG_COMMON_CLK_SI544)		+= clk-si544.o
 diff --git a/drivers/clk/clk-msm7200a.c b/drivers/clk/clk-msm7200a.c
 new file mode 100644
-index 000000000..d26b613e4
+index 000000000..52d8f78de
 --- /dev/null
 +++ b/drivers/clk/clk-msm7200a.c
-@@ -0,0 +1,1208 @@
+@@ -0,0 +1,1274 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A CLK_CTL (0xa8600000) SDCC clock provider.
@@ -109,7 +109,8 @@ index 000000000..d26b613e4
 +	MSM7200A_MDP_CLK       = 11,
 +	MSM7200A_I2C_CLK       = 12,
 +	MSM7200A_USB_HS_CLK    = 13,
-+	MSM7200A_NUM_CLKS      = 14,
++	MSM7200A_PMDH_CLK      = 14,
++	MSM7200A_NUM_CLKS      = 15,
 +};
 +
 +struct msm7200a_acpu_opp {
@@ -340,6 +341,56 @@ index 000000000..d26b613e4
 +	.enable = msm7200a_i2c_enable,
 +	.disable = msm7200a_i2c_disable,
 +	.is_enabled = msm7200a_i2c_is_enabled,
++	.recalc_rate = msm7200a_ns_recalc_rate,
++};
++
++/*
++ * PMDH MDDI host clock (CLK_CTL + 0x8c, clk_id 56) enable/disable sequence
++ * verified verbatim from WinCE clkregim.dll (0x01c24..0x01c6c, 0x01e54..0x01e94):
++ *   Enable:  root (BIT 11) first, then branch (BIT 9).
++ *   Disable: branch (BIT 9) first, then root (BIT 11).
++ */
++static int msm7200a_pmdh_enable(struct clk_hw *hw)
++{
++	struct msm7200a_clk_ns *c = to_clk_ns(hw);
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(c->lock, flags);
++	val = (readl(c->base + c->ns_off) & 0x67fU) | BIT(11);
++	writel(val, c->base + c->ns_off);
++	val = (readl(c->base + c->ns_off) & 0xc7fU) | BIT(9);
++	writel(val, c->base + c->ns_off);
++	spin_unlock_irqrestore(c->lock, flags);
++	return 0;
++}
++
++static void msm7200a_pmdh_disable(struct clk_hw *hw)
++{
++	struct msm7200a_clk_ns *c = to_clk_ns(hw);
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(c->lock, flags);
++	val = readl(c->base + c->ns_off) & 0xc7fU;
++	writel(val, c->base + c->ns_off);
++	val = readl(c->base + c->ns_off) & 0x67fU;
++	writel(val, c->base + c->ns_off);
++	spin_unlock_irqrestore(c->lock, flags);
++}
++
++static int msm7200a_pmdh_is_enabled(struct clk_hw *hw)
++{
++	struct msm7200a_clk_ns *c = to_clk_ns(hw);
++
++	return (readl(c->base + c->ns_off) & (BIT(11) | BIT(9))) ==
++	       (BIT(11) | BIT(9));
++}
++
++static const struct clk_ops msm7200a_pmdh_ops = {
++	.enable = msm7200a_pmdh_enable,
++	.disable = msm7200a_pmdh_disable,
++	.is_enabled = msm7200a_pmdh_is_enabled,
 +	.recalc_rate = msm7200a_ns_recalc_rate,
 +};
 +
@@ -868,6 +919,7 @@ index 000000000..d26b613e4
 +	struct msm7200a_clk_ns mdp;
 +	struct msm7200a_clk_ns i2c;
 +	struct msm7200a_clk_ns usbh;
++	struct msm7200a_clk_ns pmdh;
 +	struct clk_hw_onecell_data *onecell;
 +};
 +
@@ -1133,19 +1185,33 @@ index 000000000..d26b613e4
 +		return ret;
 +	cc->onecell->hws[MSM7200A_GRP_CLK] = &cc->grp.hw;
 +
-+	/* MDP display clock (MDP_NS_REG +0x8c) */
++	/* MDP display clock (GLBL_CLK_ENA BIT(9), verified from clkregim.dll clk_id 20) */
 +	init.name = "mdp_clk";
 +	init.ops = &msm7200a_ns_ops;
-+	init.flags = CLK_GET_RATE_NOCACHE;
++	init.flags = CLK_GET_RATE_NOCACHE | CLK_IGNORE_UNUSED;
 +	cc->mdp.hw.init = &init;
 +	cc->mdp.base = cc->base;
 +	cc->mdp.lock = &cc->lock;
-+	cc->mdp.bit = 0;
++	cc->mdp.bit = BIT(9);
 +	cc->mdp.ns_off = MDP_NS_REG;
 +	ret = devm_clk_hw_register(dev, &cc->mdp.hw);
 +	if (ret)
 +		return ret;
 +	cc->onecell->hws[MSM7200A_MDP_CLK] = &cc->mdp.hw;
++
++	/* PMDH MDDI host clock (CLK_CTL +0x8c, verified from clkregim.dll clk_id 56) */
++	init.name = "pmdh_clk";
++	init.ops = &msm7200a_pmdh_ops;
++	init.flags = CLK_GET_RATE_NOCACHE | CLK_IGNORE_UNUSED;
++	cc->pmdh.hw.init = &init;
++	cc->pmdh.base = cc->base;
++	cc->pmdh.lock = &cc->lock;
++	cc->pmdh.bit = 0;
++	cc->pmdh.ns_off = MDP_NS_REG;
++	ret = devm_clk_hw_register(dev, &cc->pmdh.hw);
++	if (ret)
++		return ret;
++	cc->onecell->hws[MSM7200A_PMDH_CLK] = &cc->pmdh.hw;
 +
 +	/* I2C core clock (I2C_NS_REG +0x68, 19.2 MHz TCXO) */
 +	init.name = "i2c_clk";

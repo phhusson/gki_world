@@ -28,7 +28,7 @@ index 3a3a56ddb..0b53b1013 100644
  	{ 0x4106, "BCM4335A0"	},	/* 002.001.006 */
  	{ 0x410c, "BCM43430B0"	},	/* 002.001.012 */
 diff --git a/drivers/bluetooth/hci_bcm.c b/drivers/bluetooth/hci_bcm.c
-index 0a54a7cf2..20edcf5b1 100644
+index 0a54a7cf2..dd71bd1c7 100644
 --- a/drivers/bluetooth/hci_bcm.c
 +++ b/drivers/bluetooth/hci_bcm.c
 @@ -25,6 +25,7 @@
@@ -56,7 +56,87 @@ index 0a54a7cf2..20edcf5b1 100644
  };
  
  /* generic bcm uart resources */
-@@ -647,6 +651,11 @@ static int bcm_setup(struct hci_uart *hu)
+@@ -547,16 +551,19 @@ static int bcm_close(struct hci_uart *hu)
+ 	if (bdev) {
+ 		if (IS_ENABLED(CONFIG_PM) && bdev->irq_acquired) {
+ 			devm_free_irq(bdev->dev, bdev->irq, bdev);
++			bdev->irq_acquired = false;
+ 			device_init_wakeup(bdev->dev, false);
+ 			pm_runtime_dont_use_autosuspend(bdev->dev);
+ 			pm_runtime_disable(bdev->dev);
+ 		}
+ 
+-		err = bcm_gpio_set_power(bdev, false);
+-		if (err)
+-			bt_dev_err(hu->hdev, "Failed to power down");
+-		else
+-			pm_runtime_set_suspended(bdev->dev);
++		if (bdev->res_enabled) {
++			err = bcm_gpio_set_power(bdev, false);
++			if (err)
++				bt_dev_err(hu->hdev, "Failed to power down");
++			else
++				pm_runtime_set_suspended(bdev->dev);
++		}
+ 	}
+ 	mutex_unlock(&bcm_device_lock);
+ 
+@@ -579,6 +586,37 @@ static int bcm_flush(struct hci_uart *hu)
+ 	return 0;
+ }
+ 
++static int bcm_shutdown(struct hci_dev *hdev)
++{
++	struct hci_uart *hu = hci_get_drvdata(hdev);
++	struct bcm_device *bdev = NULL;
++
++	if (hu && hu->serdev)
++		bdev = serdev_device_get_drvdata(hu->serdev);
++	if (!bdev)
++		return 0;
++
++	mutex_lock(&bcm_device_lock);
++	if (IS_ENABLED(CONFIG_PM) && bdev->irq_acquired) {
++		devm_free_irq(bdev->dev, bdev->irq, bdev);
++		bdev->irq_acquired = false;
++		device_init_wakeup(bdev->dev, false);
++		pm_runtime_dont_use_autosuspend(bdev->dev);
++		pm_runtime_disable(bdev->dev);
++	}
++	if (bdev->res_enabled) {
++		int err = bcm_gpio_set_power(bdev, false);
++
++		if (err)
++			bt_dev_err(hdev, "Failed to power down");
++		else
++			pm_runtime_set_suspended(bdev->dev);
++	}
++	bdev->is_suspended = false;
++	mutex_unlock(&bcm_device_lock);
++	return 0;
++}
++
+ static int bcm_setup(struct hci_uart *hu)
+ {
+ 	struct bcm_data *bcm = hu->priv;
+@@ -589,6 +627,16 @@ static int bcm_setup(struct hci_uart *hu)
+ 
+ 	bt_dev_dbg(hu->hdev, "hu %p", hu);
+ 
++	if (bcm->dev && bcm->dev->shutdown) {
++		if (!bcm->dev->res_enabled) {
++			err = bcm_gpio_set_power(bcm->dev, true);
++			if (err)
++				return err;
++		}
++		hci_set_quirk(hu->hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
++		hu->hdev->shutdown = bcm_shutdown;
++	}
++
+ 	hu->hdev->set_diag = bcm_set_diag;
+ 	hu->hdev->set_bdaddr = btbcm_set_bdaddr;
+ 
+@@ -647,6 +695,11 @@ static int bcm_setup(struct hci_uart *hu)
  	if (hci_test_quirk(hu->hdev, HCI_QUIRK_INVALID_BDADDR))
  		hci_set_quirk(hu->hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
  
@@ -68,7 +148,39 @@ index 0a54a7cf2..20edcf5b1 100644
  	if (!bcm_request_irq(bcm))
  		err = bcm_setup_sleep(hu);
  
-@@ -1051,7 +1060,9 @@ static int bcm_gpio_set_device_wakeup(struct bcm_device *dev, bool awake)
+@@ -834,7 +887,8 @@ static int bcm_suspend(struct device *dev)
+ 	 */
+ 	mutex_lock(&bcm_device_lock);
+ 
+-	if (!bdev->hu)
++	if (!bdev->hu || !bdev->res_enabled ||
++	    !test_bit(HCI_UART_PROTO_READY, &bdev->hu->flags))
+ 		goto unlock;
+ 
+ 	if (pm_runtime_active(dev))
+@@ -868,8 +922,11 @@ static int bcm_resume(struct device *dev)
+ 	 */
+ 	mutex_lock(&bcm_device_lock);
+ 
+-	if (!bdev->hu)
+-		goto unlock;
++	if (!bdev->hu || !bdev->res_enabled ||
++	    !test_bit(HCI_UART_PROTO_READY, &bdev->hu->flags)) {
++		mutex_unlock(&bcm_device_lock);
++		return 0;
++	}
+ 
+ 	if (device_may_wakeup(dev) && bdev->irq > 0) {
+ 		disable_irq_wake(bdev->irq);
+@@ -878,7 +935,6 @@ static int bcm_resume(struct device *dev)
+ 
+ 	err = bcm_resume_device(dev);
+ 
+-unlock:
+ 	mutex_unlock(&bcm_device_lock);
+ 
+ 	if (!err) {
+@@ -1051,7 +1107,9 @@ static int bcm_gpio_set_device_wakeup(struct bcm_device *dev, bool awake)
  static int bcm_gpio_set_shutdown(struct bcm_device *dev, bool powered)
  {
  	gpiod_set_value_cansleep(dev->shutdown, powered);
@@ -79,7 +191,7 @@ index 0a54a7cf2..20edcf5b1 100644
  		/*
  		 * The reset line is asserted on powerdown and deasserted
  		 * on poweron so the inverse of powered is used. Notice
-@@ -1060,6 +1071,7 @@ static int bcm_gpio_set_shutdown(struct bcm_device *dev, bool powered)
+@@ -1060,6 +1118,7 @@ static int bcm_gpio_set_shutdown(struct bcm_device *dev, bool powered)
  		 * description.
  		 */
  		gpiod_set_value_cansleep(dev->reset, !powered);
@@ -87,7 +199,7 @@ index 0a54a7cf2..20edcf5b1 100644
  	return 0;
  }
  
-@@ -1558,17 +1570,77 @@ static int bcm_serdev_probe(struct serdev_device *serdev)
+@@ -1558,17 +1617,83 @@ static int bcm_serdev_probe(struct serdev_device *serdev)
  			bcmdev->oper_speed = data->max_speed;
  	}
  
@@ -132,6 +244,12 @@ index 0a54a7cf2..20edcf5b1 100644
 +	if (err)
 +		return err;
 +
++	if (bcmdev->shutdown && bcmdev->serdev_hu.hdev) {
++		hci_set_quirk(bcmdev->serdev_hu.hdev,
++			      HCI_QUIRK_NON_PERSISTENT_SETUP);
++		bcmdev->serdev_hu.hdev->shutdown = bcm_shutdown;
++	}
++
 +	if (data && data->has_fm && bcmdev->serdev_hu.hdev) {
 +		struct hci_dev *hdev = bcmdev->serdev_hu.hdev;
 +
@@ -166,7 +284,7 @@ index 0a54a7cf2..20edcf5b1 100644
  static struct bcm_device_data bcm4354_device_data = {
  	.no_early_set_baudrate = true,
  };
-@@ -1587,6 +1659,7 @@ static struct bcm_device_data cyw55572_device_data = {
+@@ -1587,6 +1712,7 @@ static struct bcm_device_data cyw55572_device_data = {
  
  static const struct of_device_id bcm_bluetooth_of_match[] = {
  	{ .compatible = "brcm,bcm20702a1" },
