@@ -1,6 +1,6 @@
 --- a/board/mediatek/mt6739/board.c
 +++ b/board/mediatek/mt6739/board.c
-@@ -279,6 +279,106 @@
+@@ -279,6 +279,107 @@
  	gkiw_ram_size = size;
  }
  
@@ -94,7 +94,8 @@
 +				   fdt32_to_cpu(reg[0]);
 +		if (!size)
 +			continue;
-+		nomap = fdt_getprop(lk, node, "no-map", NULL) != NULL;
++		nomap = fdt_getprop(lk, node, "no-map", NULL) != NULL ||
++			(strstr(name, "ccci") != NULL);
 +		ret = gkiw_add_reserved_mem(blob, rm_off, name,
 +					    base, size, nomap);
 +		if (ret)
