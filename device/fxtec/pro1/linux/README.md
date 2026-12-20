@@ -235,6 +235,18 @@ Working:
 - All three cameras (`imx363`, `gc5025`, `s5k4h7`) capture frames
   back-to-back in a single boot with zero timeouts, zero SMMU faults, and
   zero errors.
+- Camera EEPROM & AF (`imx363` / `cci_i2c0`, matching
+  `vendor_a/etc/camera/camera_config.xml`):
+  - `at24` (`0-0050`, `atmel,24c64` / Sunny BL24SA64CS, `vcc-supply =
+    <&vreg_lvs1a_1p8>`, read-only): verified 8192-byte calibration dump at
+    `/sys/bus/i2c/devices/0-0050/eeprom` (header
+    `01 05 13 03 17 03 01 00`).
+  - `lc898217xc` (`0-0072`, `onnn,lc898217xc`, `0005-media-i2c-add-lc898217xc.patch`,
+    linked via `lens-focus = <&imx363_lens>`): probes cleanly (`init reg
+    0xe0=0x00`), verified `V4L2_CID_FOCUS_ABSOLUTE` register `0x84` write
+    `512` → readback `0x0200` (`512`).
+  - `gc5025` uses on-sensor OTP (`gc5025_otp`) with no external AF actuator;
+    `s5k4h7` has no external EEPROM or AF actuator.
 
 Blocked / next:
 
