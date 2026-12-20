@@ -53,13 +53,13 @@ if [ "$LOG" = "/tmp/gnss.nmea" ] && [ -d /mnt/sd ] && [ -w /mnt/sd ]; then
 	LOG="/mnt/sd/gnss.nmea"
 fi
 
-# Auto-use cached MediaTek EPO orbit file when present (unless caller passed --epo).
+# Auto-use cached RINEX v3/v4 broadcast orbit file when present (unless caller passed --rinex).
 case " $EXTRA_ARGS " in
-*" --epo "*) ;;
+*" --rinex "*) ;;
 *)
-	for epo in /mnt/sd/EPO_GR_3_1.DAT /lib/firmware/EPO_GR_3_1.DAT /tmp/EPO_GR_3_1.DAT; do
-		if [ -s "$epo" ]; then
-			EXTRA_ARGS="$EXTRA_ARGS --epo $epo"
+	for rnx in /mnt/sd/brdc.rnx /lib/firmware/brdc.rnx /tmp/brdc.rnx; do
+		if [ -s "$rnx" ]; then
+			EXTRA_ARGS="$EXTRA_ARGS --rinex $rnx"
 			break
 		fi
 	done
