@@ -51,9 +51,11 @@ The SoC layer also carries MSM8998 display and audio fixes:
   `dsi_link_clk_set_rate_6g()` setting `byte_intf_clk = byte_clk / 2` for
   the 10nm PHY does not halve `byte0_clk_src` and the DSI PLL (which
   otherwise drops refresh rate to ~30.5 Hz);
-- `0007-soc-qcom-pd-mapper-add-msm8998-adsp.patch`: adds `&adsp_audio_pd` and
-  `&adsp_root_pd` (`instance_id = 74`, matching `adspua.jsn`/`adspr.jsn`) to
-  `msm8998_domains[]` so `avs/audio` resolves and APR services register;
+- `0007-soc-qcom-pd-mapper-add-msm8998-adsp.patch`: adds `&adsp_audio_pd`/
+  `&adsp_root_pd` (`instance_id = 74`, matching `adspua.jsn`/`adspr.jsn`) and
+  `&slpi_root_pd`/`&slpi_sensor_pd` (`instance_id = 90`, matching
+  `slpir.jsn`/`slpius.jsn`) to `msm8998_domains[]` so `avs/audio` resolves
+  and ADSP/SLPI services register;
 - `0008-asoc-qcom-apq8096-fix-slim-rx-ports.patch`: sets `SLIM_MAX_RX_PORTS`
   from `16` to `13` to match `rx_ch` and `WCD934X_RX_MAX` so
   `wcd934x_set_channel_map()` succeeds and initializes `tx_chs[]`/`rx_chs[]`.
@@ -61,8 +63,7 @@ The SoC layer also carries MSM8998 display and audio fixes:
 The CPRh/OSM cpufreq nodes are enabled (`qcom-cpufreq-hw` + `qcom-cpr3` +
 `qcom_spm` for L2 SAW4 AVS).
 
-The device tree has no front-camera (`s5k4h7`) nodes yet; the SMB138X charger
-also has no mainline driver.
+The SMB138X charger has no mainline driver.
 
 ## Build
 
@@ -189,6 +190,27 @@ Working:
 - Hardware crypto: ARMv8 Crypto Extensions (`cbc`/`ccm`/`ctr`/`cts`/`ecb`/
   `essiv`/`gcm`/`rfc4106`/`xctr`/`xts-aes-ce`), `crc32`/`crc32c`, and
   `AF_ALG` userspace crypto APIs (`QCE` remains `BROKEN` upstream in v7.3).
+- Sensors (`remoteproc_slpi` + `slpi_v2.mbn` + `slpir.jsn`/`slpius.jsn` +
+  `qcom_pd_mapper` `slpi_root_pd`/`slpi_sensor_pd` instance `90`): SLPI boots
+  in ~245 ms and advertises live Qualcomm sensor QMI services over QRTR node
+  `9` (`66` servreg inst `90`, `263`, `264`, `280` inst `10`, `288` inst `50`,
+  `306`), ready for userspace sensor clients (e.g. `libssc`/IIO).
+- Front camera (`qcom,camera@2`, `s5k4h7` at `1-0010` chip id `0x487b` +
+  `cci@ca0c000` + `camss@ca00020` `csiphy2` → `csid2` → `ispif0` →
+  `vfe0_rdi0` → `/dev/video0`): verified live RAW10 Bayer capture using
+  the exact `libmmcamera_s5k4h7yx.so` init and mode tables (`{0x0101, 0x03}`
+  in init, `0x0114=0x01` 2-lane) at both `1512x1134` (`2150064 bytes: min=0
+  max=255 mean=44.41 nonzero=2147993/2150064 seq=0`, 450 MHz link / 280 MHz
+  pixel rate) and `3024x2268` (`8582112 bytes: min=0 max=255 mean=44.98
+  nonzero=8574637/8582112 seq=0`, 576 MHz link / 316 MHz pixel rate) with
+  zero timeouts, zero SMMU faults, and zero errors.  Supported by
+  `0009-media-qcom-camss-add-msm8998.patch` (adds `qcom,msm8998-camss`, fixes
+  `vfe_parent_dev_ops_get()` for 4-CSID/2-VFE, allocates `camss->ispif` for
+  `CAMSS_660`, fixes `csiphy_set_clock_rates()` so `csi2_phy` does not clobber
+  `timer_clk_rate`, and adds `csiphy_msm8998_config_lanes()` matching
+  `msm_csiphy_5_0_1_hwreg.h` / `msm_csiphy_2phase_lane_config_v50`),
+  `0010-clk-qcom-mmcc-msm8998-mclk-mnd-width.patch` (`.mnd_width = 8` on
+  `mclk{0..3}_clk_src`), and `0002-media-i2c-add-s5k4h7.patch`.
 
 Blocked / next:
 
@@ -212,9 +234,9 @@ Blocked / next:
 - **Firmware extraction**: [device/fxtec/pro1/firmware.yaml](../firmware.yaml)
   documents every verified blob (`modem_a`, `bluetooth_a`, `vendor_a`) with
   SHA256 checksums for `gkiw-install firmware --board fxtec-pro1`.
-- **Gsensor**: the SLPI is now running; the sensor QMI stack is still missing.
-- **Front camera**: no mainline `s5k4h7` driver; CAMSS/CCI/CSIPHY nodes are
-  still disabled.
+- **Sensors (userspace)**: SLPI and its QMI sensor services (`263`/`264`/
+  `280`/`288`/`306`) are live on QRTR node `9`; no userspace sensor daemon
+  (`libssc` / `iio-sensor-proxy`) is bundled in the minimal initramfs yet.
 
 ## Verified cpufreq result
 
