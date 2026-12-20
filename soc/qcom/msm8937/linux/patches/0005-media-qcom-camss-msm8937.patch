@@ -1,0 +1,106 @@
+diff --git a/drivers/media/platform/qcom/camss/camss-ispif.c b/drivers/media/platform/qcom/camss/camss-ispif.c
+index 20ccd7b1f..3ff223e60 100644
+--- a/drivers/media/platform/qcom/camss/camss-ispif.c
++++ b/drivers/media/platform/qcom/camss/camss-ispif.c
+@@ -164,6 +164,9 @@ static irqreturn_t ispif_isr_8x96(int irq, void *dev)
+ 	struct camss *camss = ispif->camss;
+ 	u32 value0, value1, value2, value3, value4, value5;
+ 
++	if (!ispif->power_count)
++		return IRQ_NONE;
++
+ 	value0 = readl_relaxed(ispif->base + ISPIF_VFE_m_IRQ_STATUS_0(0));
+ 	value1 = readl_relaxed(ispif->base + ISPIF_VFE_m_IRQ_STATUS_1(0));
+ 	value2 = readl_relaxed(ispif->base + ISPIF_VFE_m_IRQ_STATUS_2(0));
+@@ -231,10 +234,21 @@ static irqreturn_t ispif_isr_8x16(int irq, void *dev)
+ 	struct ispif_device *ispif = dev;
+ 	struct camss *camss = ispif->camss;
+ 	u32 value0, value1, value2;
++	u32 value3, value4, value5;
++
++	if (!ispif->power_count)
++		return IRQ_NONE;
+ 
+ 	value0 = readl_relaxed(ispif->base + ISPIF_VFE_m_IRQ_STATUS_0(0));
+ 	value1 = readl_relaxed(ispif->base + ISPIF_VFE_m_IRQ_STATUS_1(0));
+ 	value2 = readl_relaxed(ispif->base + ISPIF_VFE_m_IRQ_STATUS_2(0));
++	/* MSM8937 ISPIF exposes two VFE IRQ banks; clear bank 1 to avoid storms. */
++	value3 = readl_relaxed(ispif->base + ISPIF_VFE_m_IRQ_STATUS_0(1));
++	value4 = readl_relaxed(ispif->base + ISPIF_VFE_m_IRQ_STATUS_1(1));
++	value5 = readl_relaxed(ispif->base + ISPIF_VFE_m_IRQ_STATUS_2(1));
++	writel_relaxed(value3, ispif->base + ISPIF_VFE_m_IRQ_CLEAR_0(1));
++	writel_relaxed(value4, ispif->base + ISPIF_VFE_m_IRQ_CLEAR_1(1));
++	writel_relaxed(value5, ispif->base + ISPIF_VFE_m_IRQ_CLEAR_2(1));
+ 
+ 	writel_relaxed(value0, ispif->base + ISPIF_VFE_m_IRQ_CLEAR_0(0));
+ 	writel_relaxed(value1, ispif->base + ISPIF_VFE_m_IRQ_CLEAR_1(0));
+@@ -382,8 +396,10 @@ static int ispif_set_power(struct v4l2_subdev *sd, int on)
+ 			goto exit;
+ 		}
+ 
++		ispif->power_count++;
+ 		ret = ispif_reset(ispif, line->vfe_id);
+ 		if (ret < 0) {
++			ispif->power_count--;
+ 			pm_runtime_put_sync(dev);
+ 			camss_disable_clocks(ispif->nclocks, ispif->clock);
+ 			goto exit;
+@@ -391,15 +407,15 @@ static int ispif_set_power(struct v4l2_subdev *sd, int on)
+ 
+ 		ispif->intf_cmd[line->vfe_id].cmd_0 = CMD_ALL_NO_CHANGE;
+ 		ispif->intf_cmd[line->vfe_id].cmd_1 = CMD_ALL_NO_CHANGE;
+-
+-		ispif->power_count++;
+ 	} else {
+ 		if (ispif->power_count == 0) {
+ 			dev_err(dev, "ispif power off on power_count == 0\n");
+ 			goto exit;
+ 		} else if (ispif->power_count == 1) {
++			ispif->power_count--;
+ 			camss_disable_clocks(ispif->nclocks, ispif->clock);
+ 			pm_runtime_put_sync(dev);
++			goto exit;
+ 		}
+ 
+ 		ispif->power_count--;
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe-vbif.c b/drivers/media/platform/qcom/camss/camss-vfe-vbif.c
+index 911f8da02..3d3437d63 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe-vbif.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-vbif.c
+@@ -24,8 +24,8 @@ void vfe_vbif_write_reg(struct vfe_device *vfe, u32 reg, u32 val)
+ 
+ int vfe_vbif_apply_settings(struct vfe_device *vfe)
+ {
+-	vfe_vbif_write_reg(vfe, VBIF_FIXED_SORT_EN, 0xfff);
+-	vfe_vbif_write_reg(vfe, VBIF_FIXED_SORT_SEL0, 0x555000);
++	/* MSM8937 stock t401.dts: vbif-regs = <0x124>, vbif-settings = <0x03>. */
++	vfe_vbif_write_reg(vfe, 0x124, 0x03);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index 68491b16d..15b3c4156 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -173,8 +173,8 @@ static const struct camss_subdev_resources csiphy_res_8x39[] = {
+ 		.interrupt = { "csiphy0" },
+ 		.csiphy = {
+ 			.id = 0,
+-			.hw_ops = &csiphy_ops_2ph_1_0,
+-			.formats = &csiphy_formats_8x16
++			.hw_ops = &csiphy_ops_3ph_1_0,
++			.formats = &csiphy_formats_8x96
+ 		}
+ 	},
+ 
+@@ -192,8 +192,8 @@ static const struct camss_subdev_resources csiphy_res_8x39[] = {
+ 		.interrupt = { "csiphy1" },
+ 		.csiphy = {
+ 			.id = 1,
+-			.hw_ops = &csiphy_ops_2ph_1_0,
+-			.formats = &csiphy_formats_8x16
++			.hw_ops = &csiphy_ops_3ph_1_0,
++			.formats = &csiphy_formats_8x96
+ 		}
+ 	}
+ };
