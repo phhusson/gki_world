@@ -245,6 +245,45 @@ static ssize_t bt_coex_store(struct device *dev,
 }
 static DEVICE_ATTR_WO(bt_coex);
 
+static ssize_t keep_alive_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct mt6739_wifi *w = dev_get_drvdata(dev);
+	int en = 0, idx = 0, consumed = 0;
+	u32 period_ms = 0;
+	u8 pkt[256];
+	u16 plen = 0;
+	int ret;
+
+	if (sscanf(buf, "%d %d %n", &en, &idx, &consumed) < 2)
+		return -EINVAL;
+	if (!en) {
+		ret = wifi_set_keep_alive(w, false, idx, NULL, 0, 0);
+		return ret < 0 ? ret : count;
+	}
+	buf += consumed;
+	if (sscanf(buf, "%u %n", &period_ms, &consumed) < 1)
+		return -EINVAL;
+	buf += consumed;
+	while (plen < sizeof(pkt) && *buf) {
+		unsigned int byte;
+
+		while (*buf == ' ' || *buf == '\t' || *buf == '\n')
+			buf++;
+		if (!*buf)
+			break;
+		if (sscanf(buf, "%2x", &byte) != 1)
+			return -EINVAL;
+		pkt[plen++] = byte;
+		while (*buf && *buf != ' ' && *buf != '\t' && *buf != '\n')
+			buf++;
+	}
+	ret = wifi_set_keep_alive(w, true, idx, pkt, plen, period_ms);
+	return ret < 0 ? ret : count;
+}
+static DEVICE_ATTR_WO(keep_alive);
+
 static struct attribute *mt6739_wifi_attrs[] = {
 	&dev_attr_boot.attr,
 	&dev_attr_dma_stats.attr,
@@ -252,6 +291,7 @@ static struct attribute *mt6739_wifi_attrs[] = {
 	&dev_attr_sta_stats.attr,
 	&dev_attr_rssi_monitor.attr,
 	&dev_attr_bt_coex.attr,
+	&dev_attr_keep_alive.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(mt6739_wifi);

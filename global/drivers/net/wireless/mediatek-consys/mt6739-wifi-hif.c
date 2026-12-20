@@ -1003,6 +1003,101 @@ int wifi_set_bt_coex(struct mt6739_wifi *w, const u8 *ipc, size_t len)
 			     NULL, 0, 0);
 }
 
+int wifi_set_keep_alive(struct mt6739_wifi *w, bool enable, u8 index,
+			const u8 *pkt, u16 pkt_len, u32 period_ms)
+{
+	struct cmd_packet_keep_alive *cmd;
+	int ret;
+
+	if (!w->fw_ready)
+		return -ENETDOWN;
+	if (enable && (!pkt || pkt_len == 0 || pkt_len > sizeof(cmd->pkt_data)))
+		return -EINVAL;
+
+	cmd = kzalloc(sizeof(*cmd), GFP_KERNEL);
+	if (!cmd)
+		return -ENOMEM;
+
+	cmd->enable = enable ? 1 : 0;
+	cmd->index = index;
+	if (enable) {
+		cmd->pkt_len = cpu_to_le16(pkt_len);
+		memcpy(cmd->pkt_data, pkt, pkt_len);
+		ether_addr_copy(cmd->src_mac, w->mac_addr);
+		if (READ_ONCE(w->connected))
+			ether_addr_copy(cmd->dst_mac, w->bssid);
+		cmd->period_msec = cpu_to_le32(period_ms);
+	}
+	ret = wifi_send_cmd(w, CMD_ID_PACKET_KEEP_ALIVE, 1, cmd, sizeof(*cmd),
+			    NULL, 0, 0);
+	kfree(cmd);
+	return ret;
+}
+
+int wifi_pscn_action(struct mt6739_wifi *w, bool start)
+{
+	u8 cmd[4] = { start ? 0 : 1, 0, 0, 0 };
+
+	if (!w->fw_ready)
+		return -ENETDOWN;
+	return wifi_send_cmd(w, CMD_ID_PSCN_ACTION, 1, cmd, sizeof(cmd),
+			     NULL, 0, 0);
+}
+
+int wifi_pscn_set_param(struct mt6739_wifi *w,
+			struct cfg80211_sched_scan_request *req)
+{
+	u8 *buf;
+	u8 *nlo;
+	int i, n, ret;
+	u32 period_ms;
+
+	if (!w->fw_ready)
+		return -ENETDOWN;
+
+	buf = kzalloc(MT6739_PSCN_PARAM_SIZE, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	nlo = buf + 2;
+	n = min_t(int, req->n_ssids, MT6739_MAX_SCHED_SSIDS);
+	for (i = 0; i < n; i++) {
+		u8 len = min_t(u8, req->ssids[i].ssid_len, 32);
+
+		if (!len)
+			continue;
+		*(__le32 *)(nlo + 4 + i * 36) = cpu_to_le32(len);
+		memcpy(nlo + 8 + i * 36, req->ssids[i].ssid, len);
+	}
+	n = min_t(int, req->n_match_sets, MT6739_MAX_SCHED_SSIDS);
+	for (i = 0; i < n; i++) {
+		u8 len = min_t(u8, req->match_sets[i].ssid.ssid_len, 32);
+
+		if (!len)
+			continue;
+		*(__le32 *)(nlo + 260 + i * 36) = cpu_to_le32(len);
+		memcpy(nlo + 264 + i * 36, req->match_sets[i].ssid.ssid, len);
+	}
+
+	buf[1368] = 1; /* nlo_en */
+	period_ms = (req->n_scan_plans > 0 && req->scan_plans[0].interval) ?
+		    req->scan_plans[0].interval * 1000u : 30000u;
+	*(__le32 *)(buf + 1372) = cpu_to_le32(period_ms);
+
+	if (!is_zero_ether_addr(req->mac_addr)) {
+		u8 mac_cmd[16] = { 0 };
+
+		ether_addr_copy(mac_cmd, req->mac_addr);
+		wifi_send_cmd(w, CMD_ID_PSCN_SET_MAC_ADDR, 1,
+			      mac_cmd, sizeof(mac_cmd), NULL, 0, 0);
+	}
+
+	ret = wifi_send_cmd(w, CMD_ID_PSCN_SET_PARAM, 1,
+			    buf, MT6739_PSCN_PARAM_SIZE, NULL, 0, 0);
+	kfree(buf);
+	return ret;
+}
+
 
 int wifi_boot(struct mt6739_wifi *w)
 {

@@ -673,6 +673,27 @@ static int mt6739_wifi_set_cqm_rssi_config(struct wiphy *wiphy,
 				     rssi_thold - (s32)rssi_hyst);
 }
 
+static int mt6739_wifi_sched_scan_start(struct wiphy *wiphy,
+					struct net_device *ndev,
+					struct cfg80211_sched_scan_request *req)
+{
+	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
+	int ret;
+
+	ret = wifi_pscn_set_param(w, req);
+	if (ret < 0)
+		return ret;
+	return wifi_pscn_action(w, true);
+}
+
+static int mt6739_wifi_sched_scan_stop(struct wiphy *wiphy,
+				       struct net_device *ndev, u64 reqid)
+{
+	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
+
+	return wifi_pscn_action(w, false);
+}
+
 #ifdef CONFIG_PM
 struct cmd_set_ip_addr {
 	u8 net_type_idx;
@@ -796,6 +817,8 @@ const struct cfg80211_ops mt6739_cfg80211_ops = {
 	.get_channel = mt6739_wifi_get_channel,
 	.set_power_mgmt = mt6739_wifi_set_power_mgmt,
 	.set_cqm_rssi_config = mt6739_wifi_set_cqm_rssi_config,
+	.sched_scan_start = mt6739_wifi_sched_scan_start,
+	.sched_scan_stop = mt6739_wifi_sched_scan_stop,
 #ifdef CONFIG_PM
 	.suspend = mt6739_wifi_cfg_suspend,
 	.resume = mt6739_wifi_cfg_resume,
@@ -825,6 +848,9 @@ int wifi_register_cfg80211(struct mt6739_wifi *w)
 	wiphy->n_cipher_suites = mt6739_num_cipher_suites;
 	wiphy->max_scan_ssids = 1;
 	wiphy->max_scan_ie_len = 256;
+	wiphy->max_sched_scan_reqs = 1;
+	wiphy->max_sched_scan_ssids = MT6739_MAX_SCHED_SSIDS;
+	wiphy->max_match_sets = MT6739_MAX_SCHED_SSIDS;
 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
 	wiphy->flags |= WIPHY_FLAG_PS_ON_BY_DEFAULT;
 #ifdef CONFIG_PM

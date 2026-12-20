@@ -120,12 +120,16 @@ extern int mt6739_consys_wifi_power(bool on);
 #define CMD_ID_SET_TX_AMPDU	0x23
 #define CMD_ID_SET_TX_POWER	0x28
 #define CMD_ID_SET_WOWLAN	0x41
+#define CMD_ID_PSCN_ACTION	0x43
+#define CMD_ID_PSCN_SET_PARAM	0x44
+#define CMD_ID_PSCN_SET_MAC_ADDR 0x47
 #define CMD_ID_SET_SYSTEM_SUSPEND 0x60
 #define CMD_ID_SET_RX_BA_SIZE	0x74
 #define CMD_ID_GET_NIC_CAP	0x80
 #define CMD_ID_GET_LINK_QUALITY	0x81
 #define CMD_ID_QUERY_STATISTICS	0x82
 #define CMD_ID_QUERY_STA_STATS	0x85
+#define CMD_ID_PACKET_KEEP_ALIVE 0xa0
 #define CMD_ID_RSSI_MONITOR	0xa1
 #define CMD_ID_BASIC_CONFIG	0xc1
 #define CMD_ID_SET_MCAST_LIST	0xc3
@@ -344,6 +348,19 @@ struct cmd_rssi_monitor {
 	u8 pad;
 } __packed;
 
+struct cmd_packet_keep_alive {
+	u8 enable;
+	u8 index;
+	__le16 pkt_len;
+	u8 pkt_data[256];
+	u8 src_mac[ETH_ALEN];
+	u8 dst_mac[ETH_ALEN];
+	__le32 period_msec;
+} __packed;
+
+#define MT6739_PSCN_PARAM_SIZE	1376
+#define MT6739_MAX_SCHED_SSIDS	7
+
 
 
 struct mt6739_wifi {
@@ -476,6 +493,11 @@ void wifi_set_ampdu_ba(struct mt6739_wifi *w, bool tx_ampdu, u16 rx_ba_size);
 int wifi_set_rssi_monitor(struct mt6739_wifi *w, bool enable,
 			  s8 max_rssi, s8 min_rssi);
 int wifi_set_bt_coex(struct mt6739_wifi *w, const u8 *ipc, size_t len);
+int wifi_set_keep_alive(struct mt6739_wifi *w, bool enable, u8 index,
+			const u8 *pkt, u16 pkt_len, u32 period_ms);
+int wifi_pscn_action(struct mt6739_wifi *w, bool start);
+int wifi_pscn_set_param(struct mt6739_wifi *w,
+			struct cfg80211_sched_scan_request *req);
 void wifi_tx_work_fn(struct work_struct *work);
 void wifi_rx_mode_work_fn(struct work_struct *work);
 void wifi_bcn_timeout_fn(struct work_struct *work);
