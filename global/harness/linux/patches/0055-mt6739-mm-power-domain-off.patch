@@ -1,0 +1,111 @@
+diff --git a/drivers/soc/mediatek/mtk-mutex.c b/drivers/soc/mediatek/mtk-mutex.c
+index 38179e8cd..7e2efe3ce 100644
+--- a/drivers/soc/mediatek/mtk-mutex.c
++++ b/drivers/soc/mediatek/mtk-mutex.c
+@@ -8,6 +8,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <linux/soc/mediatek/mtk-mmsys.h>
+ #include <linux/soc/mediatek/mtk-mutex.h>
+@@ -875,7 +876,17 @@ int mtk_mutex_prepare(struct mtk_mutex *mutex)
+ {
+ 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
+ 						 mutex[mutex->id]);
+-	return clk_prepare_enable(mtx->clk);
++	int ret;
++
++	ret = pm_runtime_resume_and_get(mtx->dev);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(mtx->clk);
++	if (ret)
++		pm_runtime_put(mtx->dev);
++
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(mtk_mutex_prepare);
+ 
+@@ -884,6 +895,7 @@ void mtk_mutex_unprepare(struct mtk_mutex *mutex)
+ 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
+ 						 mutex[mutex->id]);
+ 	clk_disable_unprepare(mtx->clk);
++	pm_runtime_put(mtx->dev);
+ }
+ EXPORT_SYMBOL_GPL(mtk_mutex_unprepare);
+ 
+@@ -1120,13 +1132,16 @@ static int mtk_mutex_probe(struct platform_device *pdev)
+ 	mtx->addr = regs->start;
+ 
+ 	/* CMDQ is optional */
+-	ret = cmdq_dev_get_client_reg(dev, &mtx->cmdq_reg, 0);
+-	if (ret)
+-		dev_dbg(dev, "No mediatek,gce-client-reg!\n");
++	if (of_property_present(dev->of_node, "mediatek,gce-client-reg")) {
++		ret = cmdq_dev_get_client_reg(dev, &mtx->cmdq_reg, 0);
++		if (ret)
++			dev_dbg(dev, "Failed to parse mediatek,gce-client-reg!\n");
++	}
+ 
+ 	platform_set_drvdata(pdev, mtx);
++	mtx->dev = dev;
+ 
+-	return 0;
++	return devm_pm_runtime_enable(dev);
+ }
+ 
+ static const struct of_device_id mutex_driver_dt_match[] = {
+diff --git a/drivers/pmdomain/mediatek/mtk-scpsys.c b/drivers/pmdomain/mediatek/mtk-scpsys.c
+--- a/drivers/pmdomain/mediatek/mtk-scpsys.c
++++ b/drivers/pmdomain/mediatek/mtk-scpsys.c
+@@ -1043,7 +1043,6 @@ static const struct scp_domain_data scp_domain_data_mt6739[] = {
+ 		.sram_pdn_bits = BIT(5),
+ 		.sram_pdn_ack_bits = BIT(6),
+ 		.clk_id = {CLK_NONE},
+-		.bus_prot_mask = BIT(1),
+ 	},
+ 	[MT6739_POWER_DOMAIN_VEN] = {
+ 		.name = "ven",
+diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+--- a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
++++ b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+@@ -23,6 +23,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/delay.h>
+ #include <linux/iommu.h>
++#include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/soc/mediatek/mt6739-mdp.h>
+ #include "mt6739_dsi_panel.h"
+@@ -1001,11 +1002,28 @@
+ 
+ static void mt6739_ovl_hw_power_off(struct mt6739_ovl_drm *ovl)
+ {
++	void __iomem *rdma;
++
+ 	if (!ovl->hw_powered)
+ 		return;
+ 
+ 	mt6739_disp_save_restore(false);
++	/* Stop OVL0 and RDMA0 so SMI drains before mm bus_prot_enable() */
++	writel(0, ovl->regs + OVL_EN);
++	rdma = ioremap(0x1400b000, 0x100);
++	if (rdma) {
++		writel(0, rdma + 0x010); /* RDMA_GLOBAL_CON */
++		iounmap(rdma);
++	}
++	usleep_range(2000, 3000);
+ 	clk_bulk_disable_unprepare(ovl->num_clks, ovl->clks);
++	/*
++	 * mm stays on through boot for seamless LK handoff; once OVL0 has
++	 * saved DISPSYS state and stopped DMA, let genpd power mm off even
++	 * while unbound DT sub-nodes hold sync_state().
++	 */
++	if (ovl->drm.dev->pm_domain)
++		pd_to_genpd(ovl->drm.dev->pm_domain)->stay_on = false;
+ 	pm_runtime_put_sync(ovl->drm.dev);
+ 	ovl->hw_powered = false;
+ }
