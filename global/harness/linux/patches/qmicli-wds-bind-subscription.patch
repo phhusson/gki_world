@@ -1,0 +1,239 @@
+diff --git a/src/qmicli/qmicli-wds.c b/src/qmicli/qmicli-wds.c
+index ac015027..62bce2a3 100644
+--- a/src/qmicli/qmicli-wds.c
++++ b/src/qmicli/qmicli-wds.c
+@@ -87,6 +87,8 @@ static gboolean noop_flag;
+ static gboolean reset_packet_statistics_flag;
+ #endif
+ static gchar *bind_data_port_str;
++static gchar *bind_subscription_str;
++static gboolean get_bind_subscription_flag;
+ static gchar *bind_mux_str;
+ static gchar *set_ip_family_str;
+ static gboolean get_channel_rates_flag;
+@@ -240,6 +242,18 @@ static GOptionEntry entries[] = {
+       "[a2-mux-rmnet0-7|#]"
+     },
+ #endif
++#if defined HAVE_QMI_MESSAGE_WDS_BIND_SUBSCRIPTION
++    { "wds-bind-subscription", 0, 0, G_OPTION_ARG_STRING, &bind_subscription_str,
++      "Bind subscription to be used with `--client-no-release-cid'",
++      "[#]"
++    },
++#endif
++#if defined HAVE_QMI_MESSAGE_WDS_GET_BIND_SUBSCRIPTION
++    { "wds-get-bind-subscription", 0, 0, G_OPTION_ARG_NONE, &get_bind_subscription_flag,
++      "Get the bound subscription",
++      NULL
++    },
++#endif
+ #if defined HAVE_QMI_MESSAGE_WDS_BIND_MUX_DATA_PORT
+     { "wds-bind-mux-data-port", 0, 0, G_OPTION_ARG_STRING, &bind_mux_str,
+       "Bind qmux data port to controller device (allowed keys: mux-id, ep-type (undefined|hsusb|pcie|embedded|bam-dmux), ep-iface-number) to be used with `--client-no-release-cid'",
+@@ -335,6 +349,7 @@ qmicli_wds_options_enabled (void)
+     n_actions = (!!start_network_str +
+                  !!stop_network_str +
+                  !!bind_data_port_str +
++                 get_bind_subscription_flag +
+                  !!bind_mux_str +
+                  !!set_ip_family_str +
+                  get_current_settings_flag +
+@@ -369,6 +384,16 @@ qmicli_wds_options_enabled (void)
+ #endif
+                  noop_flag);
+ 
++    if (bind_subscription_str) {
++        /* --wds-bind-subscription is a modifier for one autoconnect action. */
++        if (n_actions > 1) {
++            g_printerr ("error: too many WDS actions requested\n");
++            exit (EXIT_FAILURE);
++        }
++        checked = TRUE;
++        return TRUE;
++    }
++
+     if (n_actions > 1) {
+         g_printerr ("error: too many WDS actions requested\n");
+         exit (EXIT_FAILURE);
+@@ -2737,6 +2762,100 @@ bind_data_port_ready (QmiClientWds *client,
+ 
+ #endif /* HAVE_QMI_MESSAGE_WDS_BIND_DATA_PORT */
+ 
++#if defined HAVE_QMI_MESSAGE_WDS_BIND_SUBSCRIPTION
++
++static void
++bind_subscription_ready (QmiClientWds *client,
++                         GAsyncResult *res)
++{
++    g_autoptr(QmiMessageWdsBindSubscriptionOutput) output = NULL;
++    g_autoptr(GError)                             error = NULL;
++
++    output = qmi_client_wds_bind_subscription_finish (client, res, &error);
++    if (!output) {
++        g_printerr ("error: operation failed: %s\n", error->message);
++        operation_shutdown (FALSE);
++        return;
++    }
++
++    if (!qmi_message_wds_bind_subscription_output_get_result (output, &error)) {
++        g_printerr ("error: couldn't bind subscription: %s\n", error->message);
++        operation_shutdown (FALSE);
++        return;
++    }
++
++    g_print ("[%s] Subscription bound successfully\n",
++             qmi_device_get_path_display (ctx->device));
++
++#if defined HAVE_QMI_MESSAGE_WDS_GET_AUTOCONNECT_SETTINGS
++    if (get_autoconnect_settings_flag) {
++        qmi_client_wds_get_autoconnect_settings (client,
++                                                 NULL,
++                                                 10,
++                                                 ctx->cancellable,
++                                                 (GAsyncReadyCallback) get_autoconnect_settings_ready,
++                                                 NULL);
++        return;
++    }
++#endif
++
++#if defined HAVE_QMI_MESSAGE_WDS_SET_AUTOCONNECT_SETTINGS
++    if (set_autoconnect_settings_str) {
++        QmiMessageWdsSetAutoconnectSettingsInput *input;
++
++        input = set_autoconnect_settings_input_create (set_autoconnect_settings_str);
++        if (!input) {
++            operation_shutdown (FALSE);
++            return;
++        }
++        qmi_client_wds_set_autoconnect_settings (client,
++                                                 input,
++                                                 10,
++                                                 ctx->cancellable,
++                                                 (GAsyncReadyCallback) set_autoconnect_settings_ready,
++                                                 NULL);
++        qmi_message_wds_set_autoconnect_settings_input_unref (input);
++        return;
++    }
++#endif
++
++    operation_shutdown (TRUE);
++}
++
++#endif /* HAVE_QMI_MESSAGE_WDS_BIND_SUBSCRIPTION */
++
++#if defined HAVE_QMI_MESSAGE_WDS_GET_BIND_SUBSCRIPTION
++
++static void
++get_bind_subscription_ready (QmiClientWds *client,
++                             GAsyncResult *res)
++{
++    g_autoptr(QmiMessageWdsGetBindSubscriptionOutput) output = NULL;
++    g_autoptr(GError)                                error = NULL;
++    QmiSubscriptionType                              subscription_id;
++
++    output = qmi_client_wds_get_bind_subscription_finish (client, res, &error);
++    if (!output) {
++        g_printerr ("error: operation failed: %s\n", error->message);
++        operation_shutdown (FALSE);
++        return;
++    }
++
++    if (!qmi_message_wds_get_bind_subscription_output_get_result (output, &error)) {
++        g_printerr ("error: couldn't get bound subscription: %s\n", error->message);
++        operation_shutdown (FALSE);
++        return;
++    }
++
++    if (qmi_message_wds_get_bind_subscription_output_get_subscription_id (output, &subscription_id, NULL))
++        g_print ("[%s] Subscription: '%u'\n",
++                 qmi_device_get_path_display (ctx->device), (guint) subscription_id);
++
++    operation_shutdown (TRUE);
++}
++
++#endif /* HAVE_QMI_MESSAGE_WDS_GET_BIND_SUBSCRIPTION */
++
+ #if defined HAVE_QMI_MESSAGE_WDS_BIND_MUX_DATA_PORT
+ 
+ typedef struct {
+@@ -3184,6 +3303,36 @@ qmicli_wds_run (QmiDevice *device,
+     ctx->network_started_id = 0;
+     ctx->packet_status_timeout_id = 0;
+ 
++#if defined HAVE_QMI_MESSAGE_WDS_BIND_SUBSCRIPTION
++    /*
++     * Bind Subscription and AutoConnect settings are per-client state.  Allow
++     * --wds-bind-subscription to be combined with an autoconnect action so
++     * both run in the same QMI client (and QRTR port).
++     */
++    if (bind_subscription_str &&
++        (get_autoconnect_settings_flag || set_autoconnect_settings_str)) {
++        g_autoptr(QmiMessageWdsBindSubscriptionInput) input = NULL;
++        g_autoptr(GError)                             error = NULL;
++        guint                                         subscription_id;
++
++        g_debug ("Binding subscription before autoconnect action...");
++        subscription_id = strtoul (bind_subscription_str, NULL, 0);
++        input = qmi_message_wds_bind_subscription_input_new ();
++        if (!qmi_message_wds_bind_subscription_input_set_subscription_id (input, (QmiSubscriptionType) subscription_id, &error)) {
++            g_printerr ("error: couldn't set subscription: '%s'\n", error->message);
++            operation_shutdown (FALSE);
++            return;
++        }
++        qmi_client_wds_bind_subscription (ctx->client,
++                                          input,
++                                          10,
++                                          ctx->cancellable,
++                                          (GAsyncReadyCallback) bind_subscription_ready,
++                                          NULL);
++        return;
++    }
++#endif
++
+ #if defined HAVE_QMI_MESSAGE_WDS_START_NETWORK
+     if (start_network_str) {
+         QmiMessageWdsStartNetworkInput *input = NULL;
+@@ -3256,6 +3405,43 @@ qmicli_wds_run (QmiDevice *device,
+     }
+ #endif /* HAVE_QMI_MESSAGE_WDS_BIND_MUX_DATA_PORT */
+ 
++#if defined HAVE_QMI_MESSAGE_WDS_BIND_SUBSCRIPTION
++    if (bind_subscription_str) {
++        g_autoptr(QmiMessageWdsBindSubscriptionInput) input = NULL;
++        g_autoptr(GError)                             error = NULL;
++        guint                                         subscription_id;
++
++        g_debug ("Binding subscription...");
++        subscription_id = strtoul (bind_subscription_str, NULL, 0);
++        input = qmi_message_wds_bind_subscription_input_new ();
++        if (!qmi_message_wds_bind_subscription_input_set_subscription_id (input, (QmiSubscriptionType) subscription_id, &error)) {
++            g_printerr ("error: couldn't set subscription: '%s'\n", error->message);
++            operation_shutdown (FALSE);
++            return;
++        }
++        qmi_client_wds_bind_subscription (client,
++                                           input,
++                                           10,
++                                           ctx->cancellable,
++                                           (GAsyncReadyCallback) bind_subscription_ready,
++                                           NULL);
++        return;
++    }
++#endif /* HAVE_QMI_MESSAGE_WDS_BIND_SUBSCRIPTION */
++
++#if defined HAVE_QMI_MESSAGE_WDS_GET_BIND_SUBSCRIPTION
++    if (get_bind_subscription_flag) {
++        g_debug ("Getting bound subscription...");
++        qmi_client_wds_get_bind_subscription (client,
++                                               NULL,
++                                               10,
++                                               ctx->cancellable,
++                                               (GAsyncReadyCallback) get_bind_subscription_ready,
++                                               NULL);
++        return;
++    }
++#endif /* HAVE_QMI_MESSAGE_WDS_GET_BIND_SUBSCRIPTION */
++
+ #if defined HAVE_QMI_MESSAGE_WDS_BIND_MUX_DATA_PORT
+     if (bind_mux_str) {
+         QmiMessageWdsBindMuxDataPortInput *input;

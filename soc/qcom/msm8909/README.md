@@ -1020,7 +1020,7 @@ ARMV7_ROOT=~/armhf-root global/harness/linux/build-qmicli.sh
 ```
 
 The script uses `~/armhf-sysroot`, the `arm-linux-gnueabihf` cross
-toolchain and applies `patches/0002-qmicli-wds-bind-subscription.patch`.
+toolchain and applies `patches/qmicli-wds-bind-subscription.patch`.
 The patch adds `--wds-bind-subscription` / `--wds-get-bind-subscription`
 and allows the bind to be combined with one autoconnect action so both
 run in the same QMI client (the QRTR client id is per-process;
