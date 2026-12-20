@@ -1,0 +1,388 @@
+diff --git a/drivers/gpu/drm/tiny/Makefile b/drivers/gpu/drm/tiny/Makefile
+--- a/drivers/gpu/drm/tiny/Makefile
++++ b/drivers/gpu/drm/tiny/Makefile
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+ obj-$(CONFIG_DRM_APPLETBDRM)		+= appletbdrm.o
+-obj-$(CONFIG_DRM_MT6739_OVL_KMS)	+= mt6739_ovl_kms.o mt6739_dsi_panel.o
++obj-$(CONFIG_DRM_MT6739_OVL_KMS)	+= mt6739_ovl_kms.o mt6739_dsi_panel.o panel-ktouch-i9-st7701s.o
+ obj-$(CONFIG_DRM_ARCPGU)		+= arcpgu.o
+ obj-$(CONFIG_DRM_BOCHS)			+= bochs.o
+ obj-$(CONFIG_DRM_CIRRUS_QEMU)		+= cirrus-qemu.o
+diff --git a/drivers/gpu/drm/tiny/mt6739_dsi_panel.h b/drivers/gpu/drm/tiny/mt6739_dsi_panel.h
+--- a/drivers/gpu/drm/tiny/mt6739_dsi_panel.h
++++ b/drivers/gpu/drm/tiny/mt6739_dsi_panel.h
+@@ -7,12 +7,47 @@
+ struct device;
+ struct mt6739_dsi_panel;
+ 
++struct mt6739_dsi_panel_cmd {
++	u8 cmd;
++	u8 len; /* 0xff = delay_ms in data[0] */
++	u8 data[16];
++};
++
++#define MT6739_PANEL_CMD(c, ...)	\
++	{ .cmd = (c), .len = sizeof((u8[]){ __VA_ARGS__ }), .data = { __VA_ARGS__ } }
++#define MT6739_PANEL_CMD0(c)		{ .cmd = (c), .len = 0 }
++#define MT6739_PANEL_DELAY(ms)		{ .cmd = 0, .len = 0xff, .data = { (ms) } }
++
++struct mt6739_dsi_panel_timing {
++	u32 pll_mhz;
++	u32 vsa, vbp, vfp;
++	u32 hsa, hbp, hfp;
++};
++
++struct mt6739_dsi_panel_desc {
++	const char *name;
++	u32 width;
++	u32 height;
++	u32 lanes;
++	u32 line_overhead_bytes;
++	const struct mt6739_dsi_panel_cmd *init_seq;
++	size_t init_seq_len;
++	const struct mt6739_dsi_panel_timing *stock_timing;
++	const struct mt6739_dsi_panel_timing *oc_timing;
++	const u32 *refresh_rates;
++	size_t num_refresh_rates;
++	u32 preferred_hz;
++};
++
++extern const struct mt6739_dsi_panel_desc ktouch_i9_st7701s_desc;
++
+ struct mt6739_dsi_panel *mt6739_dsi_panel_init(struct device *dev);
+ int mt6739_dsi_panel_enable(struct mt6739_dsi_panel *dp);
+ int mt6739_dsi_panel_disable(struct mt6739_dsi_panel *dp);
+ int mt6739_dsi_panel_reinit(struct mt6739_dsi_panel *dp);
+ bool mt6739_dsi_panel_is_active(struct mt6739_dsi_panel *dp);
+ int mt6739_dsi_panel_read_id(struct mt6739_dsi_panel *dp, u8 id[3]);
++const struct mt6739_dsi_panel_desc *mt6739_dsi_panel_get_desc(struct mt6739_dsi_panel *dp);
+ u32 mt6739_dsi_panel_get_pll_mhz(struct mt6739_dsi_panel *dp);
+ void mt6739_dsi_panel_get_timings(struct mt6739_dsi_panel *dp,
+ 				  u32 *vsa, u32 *vbp,
+diff --git a/drivers/gpu/drm/tiny/mt6739_dsi_panel.c b/drivers/gpu/drm/tiny/mt6739_dsi_panel.c
+--- a/drivers/gpu/drm/tiny/mt6739_dsi_panel.c
++++ b/drivers/gpu/drm/tiny/mt6739_dsi_panel.c
+@@ -17,6 +17,8 @@
+ #include <linux/math64.h>
+ #include <linux/moduleparam.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_device.h>
+ 
+ #include <video/mipi_display.h>
+ 
+@@ -138,6 +140,7 @@
+ 	struct gpio_desc *bias_gpio;
+ 	struct backlight_device *bl;
+ 	struct mutex lock;
++	const struct mt6739_dsi_panel_desc *desc;
+ 	bool enabled;
+ 	u8 brightness;
+ 	u32 pll_mhz;
+@@ -145,72 +148,9 @@
+ 	u32 hsa, hbp, hfp;
+ };
+ 
+-struct st7701_cmd {
+-	u8 cmd;
+-	u8 len; /* 0xff = delay_ms in data[0] */
+-	u8 data[16];
+-};
+-
+-#define ST_CMD(c, ...)	{ .cmd = (c), .len = sizeof((u8[]){ __VA_ARGS__ }), .data = { __VA_ARGS__ } }
+-#define ST_CMD0(c)	{ .cmd = (c), .len = 0 }
+-#define ST_DELAY(ms)	{ .cmd = 0, .len = 0xff, .data = { (ms) } }
+-
+-/*
+- * Exact 44-entry ST7701S (st8802_fwvga_zh269_jz) 480x800 DCS init sequence
+- * extracted from the K-Touch i9 stock kernel.
+- */
+-static const struct st7701_cmd st7701s_init_seq[] = {
+-	ST_CMD0(0x01), /* SWRESET */
+-	ST_DELAY(120),
+-	ST_CMD(0xff, 0x77, 0x01, 0x00, 0x00, 0x11),
+-	ST_CMD(0xd1, 0x11),
+-	ST_CMD0(0x11), /* SLPOUT */
+-	ST_DELAY(120),
+-	ST_CMD(0xff, 0x77, 0x01, 0x00, 0x00, 0x10),
+-	ST_CMD(0xc0, 0x63, 0x00),
+-	ST_CMD(0xc1, 0x0d, 0x02),
+-	ST_CMD(0xc2, 0x37, 0x02),
+-	ST_CMD(0xc7, 0x04),
+-	ST_CMD(0xcc, 0x10),
+-	ST_CMD(0xb0, 0x02, 0x13, 0x1b, 0x0d, 0x10, 0x05, 0x08, 0x07,
+-		     0x07, 0x24, 0x04, 0x11, 0x0e, 0x2c, 0x33, 0x1d),
+-	ST_CMD(0xb1, 0x05, 0x13, 0x1b, 0x0d, 0x11, 0x05, 0x08, 0x07,
+-		     0x07, 0x24, 0x04, 0x11, 0x0e, 0x2c, 0x33, 0x1d),
+-	ST_CMD(0xff, 0x77, 0x01, 0x00, 0x00, 0x11),
+-	ST_CMD(0xb0, 0xb5),
+-	ST_CMD(0xb1, 0x7f),
+-	ST_CMD(0xb2, 0x05),
+-	ST_CMD(0xb3, 0x80),
+-	ST_CMD(0xb5, 0x4c),
+-	ST_CMD(0xb7, 0x85),
+-	ST_CMD(0xb8, 0x30),
+-	ST_CMD(0xbb, 0x00),
+-	ST_CMD(0xc1, 0x08),
+-	ST_CMD(0xc2, 0x08),
+-	ST_CMD(0xd0, 0x88),
+-	ST_DELAY(100),
+-	ST_CMD(0xe0, 0x00, 0x00, 0x02),
+-	ST_CMD(0xe1, 0x01, 0xa0, 0x03, 0xa0, 0x02, 0xa0, 0x04, 0xa0,
+-		     0x00, 0x44, 0x44),
+-	ST_CMD(0xe2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+-		     0x00, 0x00, 0x00, 0x00),
+-	ST_CMD(0xe3, 0x00, 0x00, 0x33, 0x33),
+-	ST_CMD(0xe4, 0x44, 0x44),
+-	ST_CMD(0xe5, 0x01, 0x26, 0xa0, 0x80, 0x03, 0x28, 0xa0, 0x80,
+-		     0x05, 0x2a, 0xa0, 0x80, 0x07, 0x2c, 0xa0, 0x80),
+-	ST_CMD(0xe6, 0x00, 0x00, 0x33, 0x33),
+-	ST_CMD(0xe7, 0x44, 0x44),
+-	ST_CMD(0xe8, 0x02, 0x26, 0xa0, 0x80, 0x04, 0x28, 0xa0, 0x80,
+-		     0x06, 0x2a, 0xa0, 0x80, 0x08, 0x2c, 0xa0, 0x80),
+-	ST_CMD(0xeb, 0x00, 0x00, 0xe4, 0xe4, 0x44, 0x00, 0x40),
+-	ST_CMD(0xed, 0xff, 0xf0, 0x17, 0x65, 0x4a, 0xbf, 0xbf, 0xff,
+-		     0xff, 0xfb, 0xfb, 0xa4, 0x56, 0x71, 0x0f, 0xff),
+-	ST_CMD(0xff, 0x77, 0x01, 0x00, 0x00, 0x13),
+-	ST_CMD(0xe6, 0x16),
+-	ST_CMD(0xff, 0x77, 0x01, 0x00, 0x00, 0x00),
+-	ST_CMD(0x36, 0x10),
+-	ST_CMD0(0x29), /* DISPON */
+-	ST_DELAY(20),
++static const struct of_device_id mt6739_dsi_panel_matches[] = {
++	{ .compatible = "ktouch,i9-st7701s", .data = &ktouch_i9_st7701s_desc },
++	{ /* sentinel */ }
+ };
+ 
+ /* =========================================================================
+@@ -570,9 +510,9 @@
+ 		dev_info(dp->dev, "ST7701S panel ID (0x04): %02x %02x %02x\n",
+ 			 id[0], id[1], id[2]);
+ 
+-	/* 5. Send full 44-entry ST7701S DCS init sequence */
+-	for (i = 0; i < ARRAY_SIZE(st7701s_init_seq); i++) {
+-		const struct st7701_cmd *c = &st7701s_init_seq[i];
++	/* 5. Send panel DCS init sequence */
++	for (i = 0; i < dp->desc->init_seq_len; i++) {
++		const struct mt6739_dsi_panel_cmd *c = &dp->desc->init_seq[i];
+ 
+ 		if (c->len == 0xff) {
+ 			msleep(c->data[0]);
+@@ -685,6 +625,11 @@
+ 	return ret;
+ }
+ 
++const struct mt6739_dsi_panel_desc *mt6739_dsi_panel_get_desc(struct mt6739_dsi_panel *dp)
++{
++	return dp ? dp->desc : &ktouch_i9_st7701s_desc;
++}
++
+ u32 mt6739_dsi_panel_get_pll_mhz(struct mt6739_dsi_panel *dp)
+ {
+ 	return dp ? dp->pll_mhz : 182;
+@@ -741,15 +686,35 @@
+ 	if (!dp->mmsys || !dp->mipitx || !dp->dsi)
+ 		return ERR_PTR(-ENOMEM);
+ 
++	const struct mt6739_dsi_panel_timing *t;
++	struct device_node *panel_np;
++	const struct of_device_id *match;
++
+ 	dp->brightness = 200;
+-	dp->pll_mhz = clamp_t(u32, max_dsi_clock, 182, 234);
+-	if (dp->pll_mhz > 182) {
+-		dp->vsa = 2; dp->vbp = 6; dp->vfp = 375; /* ~60 Hz default */
+-		dp->hsa = 20; dp->hbp = 48; dp->hfp = 48;
+-	} else {
+-		dp->vsa = 10; dp->vbp = 20; dp->vfp = 43; /* ~60 Hz default */
+-		dp->hsa = 20; dp->hbp = 80; dp->hfp = 80;
+-	}
++
++	panel_np = of_get_child_by_name(dev->of_node, "panel");
++	if (panel_np) {
++		match = of_match_node(mt6739_dsi_panel_matches, panel_np);
++		of_node_put(panel_np);
++		if (match)
++			dp->desc = match->data;
++	}
++	if (!dp->desc)
++		dp->desc = &ktouch_i9_st7701s_desc;
++
++	t = dp->desc->stock_timing;
++	if (dp->desc->oc_timing && max_dsi_clock > dp->desc->stock_timing->pll_mhz)
++		t = dp->desc->oc_timing;
++
++	dp->pll_mhz = clamp_t(u32, max_dsi_clock,
++			      dp->desc->stock_timing->pll_mhz,
++			      t->pll_mhz);
++	dp->vsa = t->vsa;
++	dp->vbp = t->vbp;
++	dp->vfp = t->vfp;
++	dp->hsa = t->hsa;
++	dp->hbp = t->hbp;
++	dp->hfp = t->hfp;
+ 
+ 	/* Register standard Linux backlight device (/sys/class/backlight/mt6739-backlight) */
+ 	if (dp->pwm) {
+diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+--- a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
++++ b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+@@ -587,29 +587,26 @@
+ static int mt6739_ovl_connector_get_modes(struct drm_connector *connector)
+ {
+ 	struct mt6739_ovl_drm *ovl = to_ovl_drm(connector->dev);
++	const struct mt6739_dsi_panel_desc *desc =
++		mt6739_dsi_panel_get_desc(ovl->dsi_panel);
+ 	u32 pll_mhz = mt6739_dsi_panel_get_pll_mhz(ovl->dsi_panel);
+ 	u32 vsa, vbp, hsa, hbp, hfp;
+ 	u64 total_bytes_per_sec, line_bytes;
+ 	int count = 0;
+-	/* Discrete rates: 86Hz (when pll>=234), 60Hz (preferred), 50Hz, 48Hz, 40Hz */
+-	static const u32 rates[] = { 86, 60, 50, 48, 40 };
+-	int i;
++	size_t i;
+ 
+ 	mt6739_dsi_panel_get_timings(ovl->dsi_panel, &vsa, &vbp, &hsa, &hbp, &hfp);
+-	total_bytes_per_sec = (u64)pll_mhz * 2000000ULL * 2ULL / 8ULL;
+-	/*
+-	 * MT6739 DSI0 sync-pulse video mode has ~108 bytes/line of packet and
+-	 * HS/LP transition overhead beyond WC (calibrated against live vblank
+-	 * at both 182 MHz / 61.62 Hz and 234 MHz / 87.24 Hz).
+-	 */
+-	line_bytes = (u64)ovl->width * 3ULL + hsa + hbp + hfp + 108ULL;
++	total_bytes_per_sec = (u64)pll_mhz * 2000000ULL * desc->lanes / 8ULL;
++	line_bytes = (u64)ovl->width * 3ULL + hsa + hbp + hfp +
++		     desc->line_overhead_bytes;
+ 
+-	for (i = 0; i < ARRAY_SIZE(rates); i++) {
+-		u32 hz = rates[i];
++	for (i = 0; i < desc->num_refresh_rates; i++) {
++		u32 hz = desc->refresh_rates[i];
+ 		u64 vtotal;
+ 		u32 vfp;
+ 
+-		if (hz > 60 && pll_mhz < 234)
++		if (hz > desc->preferred_hz &&
++		    (!desc->oc_timing || pll_mhz < desc->oc_timing->pll_mhz))
+ 			continue;
+ 
+ 		vtotal = div64_u64(total_bytes_per_sec, line_bytes * hz);
+@@ -618,7 +615,7 @@
+ 		vfp = (u32)(vtotal - ovl->height - vsa - vbp);
+ 		count += mt6739_ovl_add_mode(connector, ovl->width, ovl->height,
+ 					     vsa, vbp, vfp, hsa, hbp, hfp,
+-					     hz, hz == 60);
++					     hz, hz == desc->preferred_hz);
+ 	}
+ 
+ 	return count;
+diff --git a/drivers/gpu/drm/tiny/panel-ktouch-i9-st7701s.c b/drivers/gpu/drm/tiny/panel-ktouch-i9-st7701s.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/gpu/drm/tiny/panel-ktouch-i9-st7701s.c
+@@ -0,0 +1,103 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * K-Touch i9 ST7701S (st8802_fwvga_zh269_jz) 480x800 DSI panel descriptor.
++ *
++ * Non-stock 234 MHz (468 Mbps/lane) link and >60 Hz refresh rates are gated
++ * on mt6739_dsi_panel.max_dsi_clock.
++ */
++
++#include <linux/array_size.h>
++
++#include "mt6739_dsi_panel.h"
++
++/*
++ * Exact 44-entry ST7701S (st8802_fwvga_zh269_jz) 480x800 DCS init sequence
++ * extracted from the K-Touch i9 stock kernel.
++ */
++static const struct mt6739_dsi_panel_cmd ktouch_i9_st7701s_init_seq[] = {
++	MT6739_PANEL_CMD0(0x01), /* SWRESET */
++	MT6739_PANEL_DELAY(120),
++	MT6739_PANEL_CMD(0xff, 0x77, 0x01, 0x00, 0x00, 0x11),
++	MT6739_PANEL_CMD(0xd1, 0x11),
++	MT6739_PANEL_CMD0(0x11), /* SLPOUT */
++	MT6739_PANEL_DELAY(120),
++	MT6739_PANEL_CMD(0xff, 0x77, 0x01, 0x00, 0x00, 0x10),
++	MT6739_PANEL_CMD(0xc0, 0x63, 0x00),
++	MT6739_PANEL_CMD(0xc1, 0x0d, 0x02),
++	MT6739_PANEL_CMD(0xc2, 0x37, 0x02),
++	MT6739_PANEL_CMD(0xc7, 0x04),
++	MT6739_PANEL_CMD(0xcc, 0x10),
++	MT6739_PANEL_CMD(0xb0, 0x02, 0x13, 0x1b, 0x0d, 0x10, 0x05, 0x08, 0x07,
++			       0x07, 0x24, 0x04, 0x11, 0x0e, 0x2c, 0x33, 0x1d),
++	MT6739_PANEL_CMD(0xb1, 0x05, 0x13, 0x1b, 0x0d, 0x11, 0x05, 0x08, 0x07,
++			       0x07, 0x24, 0x04, 0x11, 0x0e, 0x2c, 0x33, 0x1d),
++	MT6739_PANEL_CMD(0xff, 0x77, 0x01, 0x00, 0x00, 0x11),
++	MT6739_PANEL_CMD(0xb0, 0xb5),
++	MT6739_PANEL_CMD(0xb1, 0x7f),
++	MT6739_PANEL_CMD(0xb2, 0x05),
++	MT6739_PANEL_CMD(0xb3, 0x80),
++	MT6739_PANEL_CMD(0xb5, 0x4c),
++	MT6739_PANEL_CMD(0xb7, 0x85),
++	MT6739_PANEL_CMD(0xb8, 0x30),
++	MT6739_PANEL_CMD(0xbb, 0x00),
++	MT6739_PANEL_CMD(0xc1, 0x08),
++	MT6739_PANEL_CMD(0xc2, 0x08),
++	MT6739_PANEL_CMD(0xd0, 0x88),
++	MT6739_PANEL_DELAY(100),
++	MT6739_PANEL_CMD(0xe0, 0x00, 0x00, 0x02),
++	MT6739_PANEL_CMD(0xe1, 0x01, 0xa0, 0x03, 0xa0, 0x02, 0xa0, 0x04, 0xa0,
++			       0x00, 0x44, 0x44),
++	MT6739_PANEL_CMD(0xe2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++			       0x00, 0x00, 0x00, 0x00),
++	MT6739_PANEL_CMD(0xe3, 0x00, 0x00, 0x33, 0x33),
++	MT6739_PANEL_CMD(0xe4, 0x44, 0x44),
++	MT6739_PANEL_CMD(0xe5, 0x01, 0x26, 0xa0, 0x80, 0x03, 0x28, 0xa0, 0x80,
++			       0x05, 0x2a, 0xa0, 0x80, 0x07, 0x2c, 0xa0, 0x80),
++	MT6739_PANEL_CMD(0xe6, 0x00, 0x00, 0x33, 0x33),
++	MT6739_PANEL_CMD(0xe7, 0x44, 0x44),
++	MT6739_PANEL_CMD(0xe8, 0x02, 0x26, 0xa0, 0x80, 0x04, 0x28, 0xa0, 0x80,
++			       0x06, 0x2a, 0xa0, 0x80, 0x08, 0x2c, 0xa0, 0x80),
++	MT6739_PANEL_CMD(0xeb, 0x00, 0x00, 0xe4, 0xe4, 0x44, 0x00, 0x40),
++	MT6739_PANEL_CMD(0xed, 0xff, 0xf0, 0x17, 0x65, 0x4a, 0xbf, 0xbf, 0xff,
++			       0xff, 0xfb, 0xfb, 0xa4, 0x56, 0x71, 0x0f, 0xff),
++	MT6739_PANEL_CMD(0xff, 0x77, 0x01, 0x00, 0x00, 0x13),
++	MT6739_PANEL_CMD(0xe6, 0x16),
++	MT6739_PANEL_CMD(0xff, 0x77, 0x01, 0x00, 0x00, 0x00),
++	MT6739_PANEL_CMD(0x36, 0x10),
++	MT6739_PANEL_CMD0(0x29), /* DISPON */
++	MT6739_PANEL_DELAY(20),
++};
++
++static const struct mt6739_dsi_panel_timing ktouch_i9_st7701s_stock = {
++	.pll_mhz = 182,
++	.vsa = 10, .vbp = 20, .vfp = 43, /* ~60 Hz */
++	.hsa = 20, .hbp = 80, .hfp = 80,
++};
++
++static const struct mt6739_dsi_panel_timing ktouch_i9_st7701s_oc = {
++	.pll_mhz = 234,
++	.vsa = 2, .vbp = 6, .vfp = 363, /* ~60 Hz default; VFP=9 gives ~86 Hz */
++	.hsa = 20, .hbp = 48, .hfp = 48,
++};
++
++static const u32 ktouch_i9_st7701s_rates[] = { 86, 60, 50, 48, 40 };
++
++const struct mt6739_dsi_panel_desc ktouch_i9_st7701s_desc = {
++	.name = "ktouch,i9-st7701s",
++	.width = 480,
++	.height = 800,
++	.lanes = 2,
++	/*
++	 * MT6739 DSI0 sync-pulse video mode has ~108 bytes/line of packet and
++	 * HS/LP transition overhead beyond WC (calibrated against live vblank
++	 * at both 182 MHz / 61.62 Hz and 234 MHz / 87.24 Hz).
++	 */
++	.line_overhead_bytes = 108,
++	.init_seq = ktouch_i9_st7701s_init_seq,
++	.init_seq_len = ARRAY_SIZE(ktouch_i9_st7701s_init_seq),
++	.stock_timing = &ktouch_i9_st7701s_stock,
++	.oc_timing = &ktouch_i9_st7701s_oc,
++	.refresh_rates = ktouch_i9_st7701s_rates,
++	.num_refresh_rates = ARRAY_SIZE(ktouch_i9_st7701s_rates),
++	.preferred_hz = 60,
++};
