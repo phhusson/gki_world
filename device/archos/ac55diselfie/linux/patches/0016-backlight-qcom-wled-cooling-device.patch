@@ -1,0 +1,115 @@
+diff --git a/drivers/video/backlight/qcom-wled.c b/drivers/video/backlight/qcom-wled.c
+index 3ce3bade3..0bf4f14a3 100644
+--- a/drivers/video/backlight/qcom-wled.c
++++ b/drivers/video/backlight/qcom-wled.c
+@@ -12,6 +12,7 @@
+ #include <linux/of_address.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
++#include <linux/thermal.h>
+ 
+ /* From DT binding */
+ #define WLED_MAX_STRINGS				4
+@@ -202,6 +203,9 @@ struct wled {
+ 
+ 	struct wled_config cfg;
+ 	struct delayed_work ovp_work;
++	struct backlight_device *bl;
++	struct thermal_cooling_device *cdev;
++	unsigned long cooling_state;
+ 
+ 	/* Configures the brightness. Applicable for wled3, wled4 and wled5 */
+ 	int (*wled_set_brightness)(struct wled *wled, u16 brightness);
+@@ -429,13 +433,23 @@ static int wled5_ovp_delay(struct wled *wled)
+ 	return delay_us;
+ }
+ 
++#define WLED_COOLING_MAX_STATE	4
++
++static const unsigned int wled_cooling_pct[WLED_COOLING_MAX_STATE + 1] = {
++	100, 75, 50, 35, 20,
++};
++
+ static int wled_update_status(struct backlight_device *bl)
+ {
+ 	struct wled *wled = bl_get_data(bl);
+ 	u16 brightness = backlight_get_brightness(bl);
++	u16 cap;
+ 	int rc = 0;
+ 
+ 	mutex_lock(&wled->lock);
++	cap = (wled->max_brightness * wled_cooling_pct[wled->cooling_state]) / 100;
++	if (brightness > cap)
++		brightness = cap;
+ 	if (brightness) {
+ 		rc = wled->wled_set_brightness(wled, brightness);
+ 		if (rc < 0) {
+@@ -1649,6 +1663,43 @@ static int wled_configure_ovp_irq(struct wled *wled,
+ 	return 0;
+ }
+ 
++static int wled_cdev_get_max_state(struct thermal_cooling_device *cdev,
++				   unsigned long *state)
++{
++	*state = WLED_COOLING_MAX_STATE;
++	return 0;
++}
++
++static int wled_cdev_get_cur_state(struct thermal_cooling_device *cdev,
++				   unsigned long *state)
++{
++	struct wled *wled = cdev->devdata;
++
++	*state = wled->cooling_state;
++	return 0;
++}
++
++static int wled_cdev_set_cur_state(struct thermal_cooling_device *cdev,
++				   unsigned long state)
++{
++	struct wled *wled = cdev->devdata;
++
++	if (state > WLED_COOLING_MAX_STATE)
++		return -EINVAL;
++
++	if (wled->cooling_state == state)
++		return 0;
++
++	wled->cooling_state = state;
++	return wled_update_status(wled->bl);
++}
++
++static const struct thermal_cooling_device_ops wled_cdev_ops = {
++	.get_max_state = wled_cdev_get_max_state,
++	.get_cur_state = wled_cdev_get_cur_state,
++	.set_cur_state = wled_cdev_set_cur_state,
++};
++
+ static const struct backlight_ops wled_ops = {
+ 	.update_status = wled_update_status,
+ };
+@@ -1763,7 +1814,23 @@ static int wled_probe(struct platform_device *pdev)
+ 	bl = devm_backlight_device_register(&pdev->dev, wled->name,
+ 					    &pdev->dev, wled,
+ 					    &wled_ops, &props);
+-	return PTR_ERR_OR_ZERO(bl);
++	if (IS_ERR(bl))
++		return PTR_ERR(bl);
++
++	wled->bl = bl;
++	if (of_property_present(pdev->dev.of_node, "#cooling-cells")) {
++		wled->cdev = devm_thermal_of_cooling_device_register(&pdev->dev,
++				0, "qcom-wled", wled,
++				&wled_cdev_ops);
++		if (IS_ERR(wled->cdev)) {
++			dev_warn(&pdev->dev,
++				 "failed to register cooling device: %ld\n",
++				 PTR_ERR(wled->cdev));
++			wled->cdev = NULL;
++		}
++	}
++
++	return 0;
+ };
+ 
+ static void wled_remove(struct platform_device *pdev)
