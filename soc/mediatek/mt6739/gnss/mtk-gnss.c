@@ -1080,7 +1080,15 @@ int main(int argc, char **argv) {
             } else if (f.msg_id == 0xfe29 && f.pay_len >= 42 && n_meas < MAX_CHANNELS) {
                 dsp_ch_meas_t *m = &meas[n_meas++];
                 bool locked = (f.pay[18] == 0x05 && f.pay[5] == 0x14);
-                bool bit_sync = (locked && (f.pay[21] == 0x05 || f.pay[21] == 0x06));
+                uint16_t z_raw = get_le16(f.pay + 23);
+                /*
+                 * MT6765/CONNAC1 sets p21=0x06 on some locks and p21=0x00 on
+                 * others even after decoding the live GPS HOW Z-count.
+                 * Unsynced channels count up from 0x0001, so treat any GPS
+                 * channel with z_raw >= 0x0100 as TOW-synced.
+                 */
+                bool bit_sync = (locked && (f.pay[21] == 0x05 || f.pay[21] == 0x06 ||
+                                (f.pay[2] == 0x01 && z_raw >= 0x0100)));
                 m->ch_id       = f.pay[0];
                 m->svid        = f.pay[1];
                 m->gnss_type   = f.pay[2];
@@ -1106,10 +1114,10 @@ int main(int argc, char **argv) {
                     m->t_tx_valid = true;
                 }
                 if (locked) {
-                    fprintf(stderr, "[LOCK] ch=%02u sv=%02u sys=%02x cn0=%02u dB-Hz dop=%+5d Hz sync=%u tow=%04x\n",
+                    fprintf(stderr, "[LOCK] ch=%02u sv=%02u sys=%02x cn0=%02u dB-Hz dop=%+5d Hz sync=%u p21=%02x tow=%04x\n",
                             m->ch_id, m->svid, m->gnss_type, m->cn0_dbhz,
                             m->doppler_hz, (unsigned)bit_sync,
-                            (unsigned)get_le16(f.pay + 23));
+                            (unsigned)f.pay[21], (unsigned)get_le16(f.pay + 23));
                 }
             } else if (f.msg_id == 0xfe30 && f.pay_len >= 39) {
                 agc.rf_gain    = f.pay[11];
