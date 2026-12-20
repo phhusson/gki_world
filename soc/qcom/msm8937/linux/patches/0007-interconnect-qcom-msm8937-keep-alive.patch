@@ -1,0 +1,28 @@
+diff --git a/drivers/interconnect/qcom/msm8937.c b/drivers/interconnect/qcom/msm8937.c
+index a9a84f276..7643d2afa 100644
+--- a/drivers/interconnect/qcom/msm8937.c
++++ b/drivers/interconnect/qcom/msm8937.c
+@@ -1200,6 +1200,7 @@ static const struct qcom_icc_desc msm8937_bimc = {
+ 	.bus_clk_desc = &bimc_clk,
+ 	.regmap_cfg = &msm8937_bimc_regmap_config,
+ 	.qos_offset = 0x8000,
++	.keep_alive = true,
+ 	.ab_coeff = 154,
+ };
+ 
+@@ -1301,6 +1302,7 @@ static const struct qcom_icc_desc msm8937_snoc = {
+ 	.bus_clk_desc = &bus_1_clk,
+ 	.regmap_cfg = &msm8937_snoc_regmap_config,
+ 	.qos_offset = 0x7000,
++	.keep_alive = true,
+ };
+ 
+ static struct qcom_icc_node * const msm8937_snoc_mm_nodes[] = {
+@@ -1340,7 +1342,6 @@ static struct platform_driver msm8937_noc_driver = {
+ 	.driver = {
+ 		.name = "qnoc-msm8937",
+ 		.of_match_table = msm8937_noc_of_match,
+-		.sync_state = icc_sync_state,
+ 	},
+ };
+ module_platform_driver(msm8937_noc_driver);
