@@ -104,3 +104,22 @@ Kernel: Linux 6.18.65-dirty (#138 -> #141/#142, armv6l, CONFIG_CPU_IDLE=y, menu 
     re-initialized in `resume_early` + redraw/AXI vote in `resume`): live-verified
     2 s `mem` power-collapse suspend & resume (`resumed from power-collapse`,
     all idle clocks immediately `N`, zero warnings).
+
+- Kernel #151 deep-suspend `SMSM_SLEEP_DELAY` wraparound fix + handshake guards
+  (`arch/arm/mach-qcom/pm-msm7200a.c`, live-verified):
+  * Root-caused immediate (< 1 s) wakeups on default `sleep_timeout_ms=0`:
+    Rhodium's ARM9 AMSS adds ~11 ms (~350-393 sclk ticks) of sleep overhead to
+    `SMEM[96]` (`SMSM_SLEEP_DELAY`) in 32-bit unsigned arithmetic, so values
+    `>= 0xfffffeb8` (including `~0U = 0xffffffff`) wrap modulo 2^32 and fire an
+    immediate (~15 ms) timer wakeup with `pending=0x00000000` (measured cutoff:
+    `131071988 ms` = `0xfffffe76` slept cleanly; `131071990 ms` = `0xfffffeb8`
+    and `0xffffffff` woke immediately).
+  * Capped `msm7k_sleep_delay_ticks()` to `0x7fffffff` (~18.2 h) when
+    `sleep_timeout_ms == 0` (or exceeds `0x7fffffff` ticks), and added the
+    `SMSM_RUN` pre-entry wait + `SMSM_SLEEPEXIT` ACK rejection guard to
+    `msm7k_enter_power_collapse()`.
+  * Verified live on `#151` (`sleep_timeout_ms=0`, `limit_sleep=1`, `idle_pc=27`,
+    all idle clocks `mdp_clk`/`pmdh_clk`/`uart2dm*`/`usb_hs_clk`/`grp_clk`/`i2c_clk`/`sdc2*`
+    gated `N`): 6 s RTC-alarm `mem` power-collapse slept full 6 s (`slept=6s`,
+    `resumed from power-collapse`), plus Power-button suspend (14 s slide-out
+    wake `bank1=0x00000800` & 3m52s Power wake `bank3=0x00008000`).

@@ -120,10 +120,10 @@ index 000000000..f4d85827a
 +MACHINE_END
 diff --git a/arch/arm/mach-qcom/pm-msm7200a.c b/arch/arm/mach-qcom/pm-msm7200a.c
 new file mode 100644
-index 000000000..02b4d5189
+index 000000000..7770618a9
 --- /dev/null
 +++ b/arch/arm/mach-qcom/pm-msm7200a.c
-@@ -0,0 +1,1036 @@
+@@ -0,0 +1,1060 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A (ARM1136EJ-S) idle clock gating and deep sleep
@@ -364,11 +364,24 @@ index 000000000..02b4d5189
 +	}
 +}
 +
++/*
++ * Rhodium's ARM9 AMSS adds ~11 ms (~350-393 sclk ticks) of sleep overhead to
++ * SMSM_SLEEP_DELAY in 32-bit unsigned arithmetic: values >= 0xfffffeb8
++ * (including ~0U = 0xffffffff) wrap modulo 2^32 and trigger an immediate
++ * (~15 ms) wakeup. Cap indefinite / huge sleep delays to 0x7fffffff (~18.2 h)
++ * so they never wrap in signed or unsigned arithmetic.
++ */
++#define SMSM_SLEEP_DELAY_MAX_TICKS	0x7fffffffU
++
 +static u32 msm7k_sleep_delay_ticks(void)
 +{
++	u64 ticks;
++
 +	if (!sleep_timeout_ms)
-+		return ~0U;
-+	return (u32)div_u64((u64)sleep_timeout_ms * 32768ULL, 1000U);
++		return SMSM_SLEEP_DELAY_MAX_TICKS;
++	ticks = div_u64((u64)sleep_timeout_ms * 32768ULL, 1000U);
++	return (ticks > SMSM_SLEEP_DELAY_MAX_TICKS) ?
++	       SMSM_SLEEP_DELAY_MAX_TICKS : (u32)ticks;
 +}
 +
 +static int msm7k_pc_finisher(unsigned long arg)
@@ -554,6 +567,17 @@ index 000000000..02b4d5189
 +	writel_relaxed(VIC_IRQ_A9_M2A_6, pm_vic + VIC_INT_EN0);
 +	writel_relaxed(BIT(1), pm_vic + VIC_INT_MASTEREN);
 +
++	/*
++	 * Wait for modem SMSM to finish any prior idle PC exit (SMSM_RUN set
++	 * and sleep-ACK bits clear) before starting the deep-sleep handshake.
++	 */
++	for (elapsed = 0; elapsed < 100000; elapsed += 10) {
++		modem = readl_relaxed(smsm_modem_state);
++		if ((modem & SMSM_RUN) && !(modem & SMSM_MODEM_SLEEP_ACK_MASK))
++			break;
++		udelay(10);
++	}
++
 +	/* Request Apps Power Collapse via SMSM */
 +	apps = readl_relaxed(smsm_apps_state);
 +	apps = (apps & ~SMSM_RUN) | SMSM_SLEEP;
@@ -567,7 +591,7 @@ index 000000000..02b4d5189
 +		udelay(10);
 +	}
 +
-+	if (!(modem & SMSM_MODEM_SLEEP_ACK_MASK)) {
++	if (!(modem & (BIT(6) | BIT(7))) || (modem & SMSM_SLEEPEXIT)) {
 +		pr_warn("msm7200a-pm: modem did not ack sleep (modem=0x%08x)\n",
 +			modem);
 +		ret = 1;
