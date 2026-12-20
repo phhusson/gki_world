@@ -117,11 +117,14 @@ static ssize_t dma_stats_show(struct device *dev, struct device_attribute *attr,
 	struct mt6739_wifi *w = dev_get_drvdata(dev);
 
 	return sysfs_emit(buf,
-			  "enabled=%d dma_base=%d tx_dma=%llu rx_dma=%llu tx_pio=%llu rx_pio=%llu timeouts=%llu\n",
+			  "enabled=%d dma_base=%d tx_dma=%llu rx_dma=%llu tx_pio=%llu rx_pio=%llu timeouts=%llu tc1=%d tc4=%d qlen=%u qstop=%d\n",
 			  mt6739_wifi_use_dma, !!w->dma_base,
 			  w->dma_tx_bytes, w->dma_rx_bytes,
 			  w->pio_tx_bytes, w->pio_rx_bytes,
-			  w->dma_timeouts);
+			  w->dma_timeouts,
+			  READ_ONCE(w->tc1_credits), READ_ONCE(w->tc4_credits),
+			  skb_queue_len(&w->tx_q),
+			  w->ndev ? netif_queue_stopped(w->ndev) : -1);
 }
 static DEVICE_ATTR_RO(dma_stats);
 
