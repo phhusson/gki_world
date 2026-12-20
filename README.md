@@ -11,9 +11,10 @@ the ones you would actually send upstream.
 latest-release builds and the test module work. The first device (Archos 50b
 Helium, MSM8916) is scaffolded but does not boot yet. The development second
 stage runs on Amlogic G12A, HiSilicon Kirin 970, MediaTek MT6739/MT6765,
-Qualcomm MSM8909/MSM8998 and Samsung Exynos 9820, with Exynos 2400
+Qualcomm MSM7200A/MSM8909/MSM8998 and Samsung Exynos 9820, with Exynos 2400
 scaffolded. Mainline Linux reaches userspace on the Archos 50f Helium,
-F(x)tec Pro1, Galaxy S10e, K-Touch i9 and Redmi 9A (dandelion). The feature
+F(x)tec Pro1, Galaxy S10e, HTC Touch Pro2 (rhodium), K-Touch i9 and Redmi 9A
+(dandelion). The feature
 matrices in [Support](#support) are the authoritative summary. The normative
 design is [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and the hands-on
 workflow is [docs/bringup.md](docs/bringup.md).
@@ -53,6 +54,7 @@ these SoCs. "Internal storage" means U-Boot can reach the phone's eMMC or UFS;
 | HiSilicon Kirin 970 (hi3670) | Honor View 10 | Yes | Yes | Yes (UFS) | Yes (simplefb) | Verified |
 | MediaTek MT6739 | K-Touch i9 | Yes | Yes | No | No | Verified |
 | MediaTek MT6765 | Redmi 9A | Yes | Yes | Yes (eMMC) | No | Verified |
+| Qualcomm MSM7200A | HTC Touch Pro2 | Yes | Yes | No (microSD) | No | Verified |
 | Qualcomm MSM8909 | Archos 50f Helium | Yes | Yes | Yes (eMMC) | No | Verified |
 | Qualcomm MSM8998 | F(x)tec Pro1 | Yes | Yes (PMIC/AP) | No | Yes (simplefb) | Verified |
 | Samsung Exynos 9820 | Galaxy S10e | Yes | Yes | Yes (UFS) | Yes (simplefb) | Verified |
@@ -76,6 +78,7 @@ mainline driver.
 | HiSilicon Kirin 970 (hi3670) | — | Config only | No | No | No | No | Berkeley board tree still to be written |
 | MediaTek MT6739 | 6.18.y | Userspace | Yes | Yes | Yes (eMMC) | Yes | OVL0/DSI0 KMS (`mm` off-0), PowerVR GE8100 (48/49 Vulkan), deep suspend + RTC/pwrkey wake, audio, cameras, thermal/DVFS |
 | MediaTek MT6765 | 6.18.y | Userspace | Yes | No | Yes (eMMC HS200) | Yes | DSI panel, charger/PMIC, audio, I2C |
+| Qualcomm MSM7200A | 6.18.y | Userspace | Yes | Yes | Yes (NAND RO) | Yes | MDP3/MDDI KMS (48–81 Hz QMS), Imageon 3D GPU, ADM DMA, hw I2C/TLMM IRQ, DVFS/SVS, cpuidle PC-NO-XO + deep Power Collapse, QDSP5 audio/offload/VDEC/VENC, VFE cameras, SMD/modem/GNSS |
 | Qualcomm MSM8909 | 6.18-rc6 | Userspace | Yes | Yes | Yes (eMMC) | Yes | MDP3/DSI, WiFi/BT, modem, GNSS, audio |
 | Qualcomm MSM8916 | — | Config only | No | No | No | No | Device still scaffolded |
 | Qualcomm MSM8998 | v7.3.6 | Userspace | Yes | Yes | Yes (UFS) | No | Touch, NFC, QMI; WiFi/audio/camera/DVFS blocked |
@@ -93,6 +96,7 @@ mainline driver.
 | Archos 50f Helium (`ac50fhe`) | MSM8909 | 6.18-rc6 | Userspace | Yes | Yes | Yes (eMMC) | Yes | WiFi/BT, modem, GNSS, audio, sensors |
 | F(x)tec Pro1 (`pro1`) | MSM8998 | v7.3.6 | Userspace | Yes | Yes | Yes (UFS) | No | Touch/NFC/QMI; WiFi/audio/camera/DVFS blocked |
 | Honor View 10 (`berkeley`) | Kirin 970 | — | None | — | — | — | — | Second stage verified; no mainline BKL board tree yet |
+| HTC Touch Pro2 (`rhodium`) | MSM7200A | 6.18.y | Userspace | Yes | Yes | Yes (NAND RO) | Yes | Debian 13 `armel`, MDP3/MDDI KMS (48–64/81 Hz), Imageon 3D, BCM4325 WiFi/BT/FM, QWERTY/slide/zoom/touch, MicroP backlight/ALS/prox/LEDs, 900 mA AC charge, cpuidle + deep PC + instant pwrkey/slide wake, QDSP5 audio/MP3+AAC/VDEC/VENC, dual cameras, 3G/PPP/GNSS |
 | K-Touch i9 (`i9`) | MT6739 | 6.18.y | Userspace | Yes | Yes | Yes (eMMC) | Yes | OVL0/DSI0 KMS (48/50/60 Hz, `mm` off-0), GE8100 (48/49 Vulkan), deep suspend + RTC wake, audio (spk/hp/ep/mic), GC2385/GC5025, thermal/DVFS |
 | Samsung Galaxy S10e (`beyond0lte`) | Exynos 9820 | v7.2.0 | Userspace | Yes | Yes* | Yes (UFS) | WIP | Touch/sensors/audio/BT; simpledrm only, panel and modem missing |
 | Samsung Galaxy S24 (`e1s`) | Exynos 2400 | — | None | — | — | — | — | Scaffolded second stage only |
