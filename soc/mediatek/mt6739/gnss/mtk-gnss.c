@@ -641,11 +641,9 @@ static double tropo_saastamoinen(double el_rad, double alt_m) {
     double tz = cos(z);
     if (tz < 0.08) tz = 0.08;
 
-    double d_dry = 0.002277 * p;
-    double d_wet = 0.002277 * (1255.0 / t + 0.05) * e;
-    double b = 1.156 - 0.145 * h_km; /* coarse Saastamoinen B term */
+    double b = 1.156 - 0.145 * h_km; /* coarse Saastamoinen B term (hPa) */
     double tan_z = tan(z);
-    return (d_dry + d_wet - b * tan_z * tan_z) / tz;
+    return 0.002277 * (p + (1255.0 / t + 0.05) * e - b * tan_z * tan_z) / tz;
 }
 
 /*
