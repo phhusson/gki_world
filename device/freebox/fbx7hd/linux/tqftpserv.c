@@ -188,6 +188,18 @@ static int resolve_ro_path(const char *req, char *out, size_t outsz)
 			return 0;
 	}
 
+	if (strncmp(req, "/readonly/firmware/image/", 25) == 0) {
+		const char *rel = req + 25;
+
+		snprintf(out, outsz, "%s/%s", g_fw_dir, rel);
+		if (stat(out, &st) == 0 && S_ISREG(st.st_mode))
+			return 0;
+
+		snprintf(out, outsz, "/mnt/modem/image/%s", rel);
+		if (stat(out, &st) == 0 && S_ISREG(st.st_mode))
+			return 0;
+	}
+
 	snprintf(out, outsz, "%s/%s", g_fw_dir, name);
 	if (stat(out, &st) == 0 && S_ISREG(st.st_mode))
 		return 0;
@@ -493,17 +505,12 @@ static void handle_wrq(const struct sockaddr_qrtr *peer,
 	mkdir("/tmp/tftp-rw", 0755);
 	char path[512];
 	snprintf(path, sizeof(path), "/tmp/tftp-rw/%s", name);
-	int ffd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	if (ffd < 0) {
-		logmsg("WRQ %s -> open failed (%s)", path, strerror(errno));
-		send_error(sfd, peer, TFTP_ERR_ACCESS, "Open failed");
-		close(sfd);
-		return;
-	}
 
 	size_t blksize = 512;
 	size_t wsize = 1;
 	size_t seek_off = 0;
+	int has_seek = 0;
+	int has_unlink = 0;
 	int has_opts = 0;
 	uint8_t oack[512];
 	size_t oack_len = 2;
@@ -534,12 +541,33 @@ static void handle_wrq(const struct sockaddr_qrtr *peer,
 			append_opt(oack, &oack_len, sizeof(oack), "wsize", "1");
 		} else if (strcasecmp(k, "seek") == 0) {
 			seek_off = (size_t)strtoull(v, NULL, 10);
+			has_seek = 1;
 			append_opt(oack, &oack_len, sizeof(oack), "seek", v);
+		} else if (strcasecmp(k, "unlink") == 0) {
+			has_unlink = 1;
+			append_opt(oack, &oack_len, sizeof(oack), "unlink", v);
 		} else if (strcasecmp(k, "tsize") == 0 ||
 			   strcasecmp(k, "timeout") == 0 ||
 			   strcasecmp(k, "timeoutms") == 0) {
 			append_opt(oack, &oack_len, sizeof(oack), k, v);
 		}
+	}
+
+	if (has_unlink) {
+		unlink(path);
+		logmsg("UNLINK %s -> %s", filename, path);
+		sendto(sfd, oack, oack_len, 0,
+		       (const struct sockaddr *)peer, sizeof(*peer));
+		close(sfd);
+		return;
+	}
+
+	int ffd = open(path, O_WRONLY | O_CREAT | (has_seek ? 0 : O_TRUNC), 0644);
+	if (ffd < 0) {
+		logmsg("WRQ %s -> open failed (%s)", path, strerror(errno));
+		send_error(sfd, peer, TFTP_ERR_ACCESS, "Open failed");
+		close(sfd);
+		return;
 	}
 
 	logmsg("WRQ %s -> %s (blksize=%zu wsize=%zu)", filename, path, blksize, wsize);

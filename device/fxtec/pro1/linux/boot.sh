@@ -7,9 +7,10 @@ mkdir -p /sys/kernel/debug
 mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
 
 FW_DIR=/lib/firmware/qcom/msm8998/fxtec
-if [ ! -f "$FW_DIR/wlanmdsp.mbn" ] && [ -b /dev/sde5 ]; then
+if [ -b /dev/sde5 ]; then
 	mkdir -p /mnt/modem
-	if mount -o ro /dev/sde5 /mnt/modem 2>/dev/null && [ -d /mnt/modem/image ]; then
+	mount -o ro /dev/sde5 /mnt/modem 2>/dev/null
+	if [ ! -f "$FW_DIR/wlanmdsp.mbn" ] && [ -d /mnt/modem/image ]; then
 		FW_DIR=/mnt/modem/image
 	fi
 fi
