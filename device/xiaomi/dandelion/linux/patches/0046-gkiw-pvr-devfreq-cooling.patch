@@ -1,17 +1,18 @@
 diff --git a/drivers/gpu/drm/imagination/pvr_device.c b/drivers/gpu/drm/imagination/pvr_device.c
-index b2275cb73..dd917a60f 100644
+index b2275cb73..306bc5b7d 100644
 --- a/drivers/gpu/drm/imagination/pvr_device.c
 +++ b/drivers/gpu/drm/imagination/pvr_device.c
-@@ -18,6 +18,8 @@
+@@ -18,6 +18,9 @@
  #include <linux/clk.h>
  #include <linux/compiler_attributes.h>
  #include <linux/compiler_types.h>
++#include <linux/delay.h>
 +#include <linux/devfreq.h>
 +#include <linux/devfreq_cooling.h>
  #include <linux/dma-mapping.h>
  #include <linux/err.h>
  #include <linux/firmware.h>
-@@ -25,6 +27,7 @@
+@@ -25,6 +28,7 @@
  #include <linux/interrupt.h>
  #include <linux/of.h>
  #include <linux/platform_device.h>
@@ -19,7 +20,24 @@ index b2275cb73..dd917a60f 100644
  #include <linux/pm_runtime.h>
  #include <linux/reset.h>
  #include <linux/slab.h>
-@@ -561,6 +564,100 @@ pvr_device_gpu_fini(struct pvr_device *pvr_dev)
+@@ -119,6 +123,16 @@ static int pvr_device_clk_init(struct pvr_device *pvr_dev)
+ 	pvr_dev->sys_clk = sys_clk;
+ 	pvr_dev->mem_clk = mem_clk;
+ 
++	pvr_dev->pll_clk = devm_clk_get_optional(drm_dev->dev, "pll");
++	if (IS_ERR(pvr_dev->pll_clk))
++		return dev_err_probe(drm_dev->dev, PTR_ERR(pvr_dev->pll_clk),
++				     "failed to get pll clock\n");
++
++	pvr_dev->sub_clk = devm_clk_get_optional(drm_dev->dev, "sub");
++	if (IS_ERR(pvr_dev->sub_clk))
++		return dev_err_probe(drm_dev->dev, PTR_ERR(pvr_dev->sub_clk),
++				     "failed to get sub clock\n");
++
+ 	return 0;
+ }
+ 
+@@ -561,6 +575,142 @@ pvr_device_gpu_fini(struct pvr_device *pvr_dev)
  	}
  }
  
@@ -37,15 +55,27 @@ index b2275cb73..dd917a60f 100644
 +	target_freq = dev_pm_opp_get_freq(opp);
 +	dev_pm_opp_put(opp);
 +
-+	dev_info(dev, "devfreq: setting core_clk to %lu Hz\n", target_freq);
-+	err = clk_set_rate(pvr_dev->core_clk, target_freq);
++	dev_dbg(dev, "devfreq: setting core_clk to %lu Hz\n", target_freq);
++	if (pvr_dev->pll_clk && pvr_dev->sub_clk) {
++		int p_err = clk_prepare_enable(pvr_dev->core_clk);
++
++		if (p_err)
++			return p_err;
++		clk_set_parent(pvr_dev->core_clk, pvr_dev->sub_clk);
++		err = clk_set_rate(pvr_dev->pll_clk, target_freq);
++		udelay(20);
++		clk_set_parent(pvr_dev->core_clk, pvr_dev->pll_clk);
++		clk_disable_unprepare(pvr_dev->core_clk);
++	} else {
++		err = clk_set_rate(pvr_dev->core_clk, target_freq);
++	}
 +	if (err) {
 +		dev_err(dev, "failed to set core clock to %lu Hz: %d\n",
 +			target_freq, err);
 +		return err;
 +	}
 +
-+	*freq = clk_get_rate(pvr_dev->core_clk);
++	*freq = target_freq;
 +	return 0;
 +}
 +
@@ -61,16 +91,30 @@ index b2275cb73..dd917a60f 100644
 +				      struct devfreq_dev_status *stat)
 +{
 +	struct pvr_device *pvr_dev = to_pvr_device(dev_get_drvdata(dev));
++	ktime_t now = ktime_get();
++	unsigned long flags;
++	u64 total_ns, busy_ns;
++
++	spin_lock_irqsave(&pvr_dev->devfreq_lock, flags);
++	total_ns = ktime_to_ns(ktime_sub(now, pvr_dev->last_sample));
++	busy_ns = pvr_dev->busy_ns;
++	if (pvr_dev->is_busy) {
++		busy_ns += ktime_to_ns(ktime_sub(now, pvr_dev->busy_start));
++		pvr_dev->busy_start = now;
++	}
++	pvr_dev->busy_ns = 0;
++	pvr_dev->last_sample = now;
++	spin_unlock_irqrestore(&pvr_dev->devfreq_lock, flags);
 +
 +	stat->current_frequency = clk_get_rate(pvr_dev->core_clk);
-+	stat->total_time = 100;
-+	stat->busy_time = 0;
++	stat->total_time = div_u64(total_ns, NSEC_PER_USEC);
++	stat->busy_time = div_u64(min(busy_ns, total_ns), NSEC_PER_USEC);
 +	return 0;
 +}
 +
 +static struct devfreq_dev_profile pvr_devfreq_profile = {
 +	.timer = DEVFREQ_TIMER_DELAYED,
-+	.polling_ms = 0,
++	.polling_ms = 50,
 +	.target = pvr_devfreq_target,
 +	.get_cur_freq = pvr_devfreq_get_cur_freq,
 +	.get_dev_status = pvr_devfreq_get_dev_status,
@@ -85,13 +129,29 @@ index b2275cb73..dd917a60f 100644
 +	if (!of_property_present(dev->of_node, "operating-points-v2"))
 +		return;
 +
++	spin_lock_init(&pvr_dev->devfreq_lock);
++	pvr_dev->last_sample = ktime_get();
++	pvr_dev->busy_ns = 0;
++	pvr_dev->is_busy = false;
++
 +	err = devm_pm_opp_of_add_table(dev);
 +	if (err) {
 +		dev_warn(dev, "failed to add GPU OPP table: %d\n", err);
 +		return;
 +	}
 +
-+	pvr_devfreq_profile.initial_freq = clk_get_rate(pvr_dev->core_clk);
++	{
++		unsigned long init_freq = clk_get_rate(pvr_dev->core_clk);
++		struct dev_pm_opp *opp;
++
++		opp = dev_pm_opp_find_freq_floor(dev, &init_freq);
++		if (!IS_ERR(opp)) {
++			dev_pm_opp_put(opp);
++			pvr_devfreq_profile.initial_freq = init_freq;
++		} else {
++			pvr_devfreq_profile.initial_freq = clk_get_rate(pvr_dev->core_clk);
++		}
++	}
 +	df = devm_devfreq_add_device(dev, &pvr_devfreq_profile,
 +				     DEVFREQ_GOV_SIMPLE_ONDEMAND, NULL);
 +	if (IS_ERR(df)) {
@@ -120,7 +180,7 @@ index b2275cb73..dd917a60f 100644
  /**
   * pvr_device_init() - Initialize a PowerVR device
   * @pvr_dev: Target PowerVR device.
-@@ -628,6 +725,8 @@ pvr_device_init(struct pvr_device *pvr_dev)
+@@ -628,6 +778,8 @@ pvr_device_init(struct pvr_device *pvr_dev)
  
  	pm_runtime_put(dev);
  
@@ -129,7 +189,7 @@ index b2275cb73..dd917a60f 100644
  	return 0;
  
  err_device_gpu_fini:
-@@ -650,6 +749,10 @@ pvr_device_fini(struct pvr_device *pvr_dev)
+@@ -650,6 +802,10 @@ pvr_device_fini(struct pvr_device *pvr_dev)
  	 * Deinitialization stages are performed in reverse order compared to
  	 * the initialization stages in pvr_device_init().
  	 */
@@ -141,7 +201,7 @@ index b2275cb73..dd917a60f 100644
  	pvr_device_gpu_fini(pvr_dev);
  }
 diff --git a/drivers/gpu/drm/imagination/pvr_device.h b/drivers/gpu/drm/imagination/pvr_device.h
-index ec53ff275..652d75819 100644
+index ec53ff275..d711e04f6 100644
 --- a/drivers/gpu/drm/imagination/pvr_device.h
 +++ b/drivers/gpu/drm/imagination/pvr_device.h
 @@ -34,9 +34,15 @@
@@ -160,16 +220,75 @@ index ec53ff275..652d75819 100644
  /* Forward declaration from <linux/pwrseq/consumer.h> */
  struct pwrseq_desc;
  
-@@ -146,6 +152,12 @@ struct pvr_device {
+@@ -144,8 +150,32 @@ struct pvr_device {
+ 	 * This may be used on some platforms to provide an independent clock to the Memory
+ 	 * Interface (MEMIF). If present, this needs to be enabled/disabled together with @core_clk.
  	 */
++	/** @mem_clk: Optional memory clock.
++	 *
++	 * This may be used on some platforms to provide an independent clock to the Memory
++	 * Interface (MEMIF). If present, this needs to be enabled/disabled together with @core_clk.
++	 */
  	struct clk *mem_clk;
  
++	/** @pll_clk: Optional main PLL parent clock for safe mux parking during DVFS. */
++	struct clk *pll_clk;
++
++	/** @sub_clk: Optional auxiliary parent clock (e.g. clk26m) for safe mux parking. */
++	struct clk *sub_clk;
++
 +	/** @devfreq: Optional devfreq device for GPU frequency scaling. */
 +	struct devfreq *devfreq;
 +
 +	/** @cooling: Optional thermal cooling device for @devfreq. */
 +	struct thermal_cooling_device *cooling;
 +
++	/** @devfreq_lock: Protects devfreq busy-time accounting fields. */
++	spinlock_t devfreq_lock;
++	ktime_t busy_start;
++	ktime_t last_sample;
++	u64 busy_ns;
++	bool is_busy;
++
  	/**
  	 * @power: Optional power domain devices.
  	 *
+diff --git a/drivers/gpu/drm/imagination/pvr_power.c b/drivers/gpu/drm/imagination/pvr_power.c
+index a79944579..332b05ffd 100644
+--- a/drivers/gpu/drm/imagination/pvr_power.c
++++ b/drivers/gpu/drm/imagination/pvr_power.c
+@@ -372,6 +372,18 @@ pvr_power_device_suspend(struct device *dev)
+ 
+ 	err = pvr_dev->device_data->pwr_ops->power_off(pvr_dev);
+ 
++	if (pvr_dev->devfreq) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&pvr_dev->devfreq_lock, flags);
++		if (pvr_dev->is_busy) {
++			pvr_dev->busy_ns += ktime_to_ns(ktime_sub(ktime_get(),
++								  pvr_dev->busy_start));
++			pvr_dev->is_busy = false;
++		}
++		spin_unlock_irqrestore(&pvr_dev->devfreq_lock, flags);
++	}
++
+ err_drm_dev_exit:
+ 	drm_dev_exit(idx);
+ 
+@@ -400,6 +412,15 @@ pvr_power_device_resume(struct device *dev)
+ 			goto err_power_off;
+ 	}
+ 
++	if (pvr_dev->devfreq) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&pvr_dev->devfreq_lock, flags);
++		pvr_dev->busy_start = ktime_get();
++		pvr_dev->is_busy = true;
++		spin_unlock_irqrestore(&pvr_dev->devfreq_lock, flags);
++	}
++
+ 	drm_dev_exit(idx);
+ 
+ 	return 0;
