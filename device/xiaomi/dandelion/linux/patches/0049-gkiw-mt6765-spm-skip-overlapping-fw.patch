@@ -1,0 +1,35 @@
+diff --git a/drivers/soc/mediatek/mt6765-spm.c b/drivers/soc/mediatek/mt6765-spm.c
+--- a/drivers/soc/mediatek/mt6765-spm.c
++++ b/drivers/soc/mediatek/mt6765-spm.c
+@@ -28,6 +28,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/kernel.h>
++#include <linux/mm.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+@@ -118,6 +119,12 @@ static int mt6765_spm_load_firmware(void)
+ 		return 0;
+ 
+ 	if (!mtk_spmfw) {
++		if (pfn_is_map_memory(__phys_to_pfn(MT6765_SPMFW_PHYS))) {
++			dev_warn(mtk_spm_dev,
++				 "spm-fw %#lx is not nomap (overlapped by initrd?), skipping load\n",
++				 MT6765_SPMFW_PHYS);
++			return -ENODEV;
++		}
+ 		mtk_spmfw = ioremap(MT6765_SPMFW_PHYS, MT6765_SPMFW_SIZE);
+ 		if (!mtk_spmfw)
+ 			return -ENOMEM;
+@@ -268,7 +275,9 @@ static const struct platform_suspend_ops mtk_spm_suspend_ops = {
+ 
+ static void mtk_spm_fw_work_fn(struct work_struct *work)
+ {
+-	if (!mt6765_spm_init_firmware())
++	int ret = mt6765_spm_init_firmware();
++
++	if (!ret || ret == -ENODEV || ret == -ENOMEM)
+ 		return;
+ 
+ 	if (mtk_spm_fw_attempts++ < 20)
