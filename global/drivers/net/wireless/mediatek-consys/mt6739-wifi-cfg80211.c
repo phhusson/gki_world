@@ -496,14 +496,14 @@ static int mt6739_wifi_add_key(struct wiphy *wiphy, struct net_device *ndev,
 
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.add_remove = 1;
-	cmd.tx_key = pairwise ? 1 : 0; /* PTK=1, GTK/IGTK=0 */
+	cmd.tx_key = (pairwise || w->ap_active) ? 1 : 0;
 	cmd.key_type = pairwise ? 1 : 0;
-	cmd.is_authenticator = 0;
+	cmd.is_authenticator = w->ap_active ? 1 : 0;
 	if (pairwise && mac_addr)
 		ether_addr_copy(cmd.peer_addr, mac_addr);
 	else
 		eth_broadcast_addr(cmd.peer_addr);
-	cmd.net_type_idx = 0;
+	cmd.net_type_idx = w->ap_active ? 1 : 0;
 	cmd.algo_id = algo;
 	cmd.key_id = key_index;
 	cmd.key_len = params->key_len;
@@ -514,8 +514,9 @@ static int mt6739_wifi_add_key(struct wiphy *wiphy, struct net_device *ndev,
 	if (pairwise)
 		msleep(20);
 
-	dev_dbg(w->dev, "ADD_KEY idx=%u pairwise=%d algo=%u len=%d peer=%pM\n",
-		key_index, pairwise, algo, params->key_len, cmd.peer_addr);
+	dev_dbg(w->dev, "ADD_KEY net=%u idx=%u pairwise=%d tx=%u auth=%u algo=%u len=%d peer=%pM\n",
+		cmd.net_type_idx, key_index, pairwise, cmd.tx_key,
+		cmd.is_authenticator, algo, params->key_len, cmd.peer_addr);
 	return wifi_send_cmd(w, CMD_ID_ADD_REMOVE_KEY, 1, &cmd, sizeof(cmd),
 			     NULL, 0, 0);
 }
@@ -533,11 +534,12 @@ static int mt6739_wifi_del_key(struct wiphy *wiphy, struct net_device *ndev,
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.add_remove = 0;
 	cmd.key_type = pairwise ? 1 : 0;
+	cmd.is_authenticator = w->ap_active ? 1 : 0;
 	if (pairwise && mac_addr)
 		ether_addr_copy(cmd.peer_addr, mac_addr);
 	else
 		eth_broadcast_addr(cmd.peer_addr);
-	cmd.net_type_idx = 0;
+	cmd.net_type_idx = w->ap_active ? 1 : 0;
 	cmd.key_id = key_index;
 	return wifi_send_cmd(w, CMD_ID_ADD_REMOVE_KEY, 1, &cmd, sizeof(cmd),
 			     NULL, 0, 0);
@@ -703,6 +705,17 @@ static void mt6739_wifi_update_mgmt_frame_regs(struct wiphy *wiphy,
 	WRITE_ONCE(w->mgmt_reg_mask, upd->interface_stypes);
 }
 
+static int mt6739_wifi_probe_client(struct wiphy *wiphy, struct net_device *dev,
+				    const u8 *peer, u64 *cookie)
+{
+	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
+	u64 c = (u64)atomic64_inc_return(&w->cookie_seq);
+
+	*cookie = c;
+	cfg80211_probe_status(dev, peer, c, true, 0, false, GFP_KERNEL);
+	return 0;
+}
+
 static int mt6739_wifi_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 			       struct cfg80211_mgmt_tx_params *params,
 			       u64 *cookie)
@@ -716,9 +729,20 @@ static int mt6739_wifi_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 	if (!params->buf || params->len < 24 || params->len > 1500)
 		return -EINVAL;
 
+	u8 net_idx = w->ap_active ? 1 : 0;
+	u8 sta_idx = 0;
+
+	if (w->ap_active) {
+		const struct ieee80211_mgmt *m =
+			(const struct ieee80211_mgmt *)params->buf;
+
+		sta_idx = (READ_ONCE(w->ap_client_connected) &&
+			   ether_addr_equal(m->da, w->ap_client_mac)) ?
+			  1 : 0xff;
+	}
 	c = (u64)atomic64_inc_return(&w->cookie_seq);
 	*cookie = c;
-	ret = wifi_tx_mgmt(w, params->buf, params->len);
+	ret = wifi_tx_mgmt_net(w, params->buf, params->len, net_idx, sta_idx);
 	cfg80211_mgmt_tx_status(wdev, c, params->buf, params->len,
 				ret == 0, GFP_KERNEL);
 	return ret;
@@ -837,23 +861,49 @@ static int mt6739_wifi_change_iface(struct wiphy *wiphy,
 	return 0;
 }
 
+static int wifi_build_beacon_ies(const struct cfg80211_beacon_data *bcn,
+				 u16 *cap_out, u8 *out, u16 max_len)
+{
+	u16 head_ie_len = 0, tail_len = 0, total;
+
+	if (!bcn->head || bcn->head_len < 36)
+		return 0;
+	*cap_out = le16_to_cpup((const __le16 *)(bcn->head + 34));
+	head_ie_len = bcn->head_len - 36;
+	tail_len = bcn->tail ? bcn->tail_len : 0;
+	total = min_t(u16, head_ie_len + tail_len, max_len);
+	if (head_ie_len && total) {
+		u16 n = min(head_ie_len, total);
+
+		memcpy(out, bcn->head + 36, n);
+		if (tail_len && n < total)
+			memcpy(out + n, bcn->tail, total - n);
+	}
+	return total;
+}
+
 static int mt6739_wifi_start_ap(struct wiphy *wiphy, struct net_device *ndev,
 				struct cfg80211_ap_settings *settings)
 {
 	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
 	u8 ch = settings->chandef.chan ? settings->chandef.chan->hw_value : 1;
 	u16 cap = 0x0401;
-	const u8 *ies = NULL;
-	u16 ie_len = 0;
+	u8 *ies;
+	int ie_len, ret;
+	bool encrypted = settings->privacy ||
+			 settings->crypto.n_ciphers_pairwise > 0 ||
+			 settings->crypto.cipher_group != 0;
 
-	if (settings->beacon.head && settings->beacon.head_len >= 36) {
-		cap = le16_to_cpup((const __le16 *)(settings->beacon.head + 34));
-		ies = settings->beacon.head + 36;
-		ie_len = settings->beacon.head_len - 36;
-	}
-	return wifi_start_softap(w, ch, settings->ssid, settings->ssid_len,
-				 settings->beacon_interval,
-				 settings->dtim_period, cap, ies, ie_len);
+	ies = kmalloc(600, GFP_KERNEL);
+	if (!ies)
+		return -ENOMEM;
+	ie_len = wifi_build_beacon_ies(&settings->beacon, &cap, ies, 600);
+	ret = wifi_start_softap(w, ch, settings->ssid, settings->ssid_len,
+				settings->beacon_interval,
+				settings->dtim_period, cap, ies, ie_len,
+				encrypted);
+	kfree(ies);
+	return ret;
 }
 
 static int mt6739_wifi_change_beacon(struct wiphy *wiphy,
@@ -862,12 +912,56 @@ static int mt6739_wifi_change_beacon(struct wiphy *wiphy,
 {
 	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
 	u16 cap = 0x0401;
+	u8 *ies;
+	int ie_len, ret;
 
-	if (!info->beacon.head || info->beacon.head_len < 36)
+	ies = kmalloc(600, GFP_KERNEL);
+	if (!ies)
+		return -ENOMEM;
+	ie_len = wifi_build_beacon_ies(&info->beacon, &cap, ies, 600);
+	if (ie_len <= 0) {
+		kfree(ies);
 		return -EINVAL;
-	cap = le16_to_cpup((const __le16 *)(info->beacon.head + 34));
-	return wifi_update_beacon(w, 1, cap, info->beacon.head + 36,
-				  info->beacon.head_len - 36);
+	}
+	ret = wifi_update_beacon(w, 1, cap, ies, ie_len);
+	kfree(ies);
+	return ret;
+}
+
+static int mt6739_wifi_add_station(struct wiphy *wiphy, struct net_device *ndev,
+				   const u8 *mac, struct station_parameters *params)
+{
+	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
+
+	if (!w->ap_active || !mac)
+		return 0;
+	ether_addr_copy(w->ap_client_mac, mac);
+	w->ap_client_aid = params->aid ? params->aid : 1;
+	w->ap_client_state = 3;
+	WRITE_ONCE(w->ap_client_connected, true);
+	netif_carrier_on(ndev);
+	schedule_work(&w->ap_sta_work);
+	flush_work(&w->ap_sta_work);
+	return 0;
+}
+
+static int mt6739_wifi_change_station(struct wiphy *wiphy,
+				      struct net_device *ndev, const u8 *mac,
+				      struct station_parameters *params)
+{
+	return 0;
+}
+
+static int mt6739_wifi_del_station(struct wiphy *wiphy, struct net_device *ndev,
+				   struct station_del_parameters *params)
+{
+	struct mt6739_wifi *w = *(struct mt6739_wifi **)wiphy_priv(wiphy);
+
+	if (w->ap_active) {
+		WRITE_ONCE(w->ap_client_connected, false);
+		netif_carrier_off(ndev);
+	}
+	return 0;
 }
 
 static int mt6739_wifi_stop_ap(struct wiphy *wiphy, struct net_device *ndev,
@@ -1014,6 +1108,10 @@ const struct cfg80211_ops mt6739_cfg80211_ops = {
 	.start_ap = mt6739_wifi_start_ap,
 	.change_beacon = mt6739_wifi_change_beacon,
 	.stop_ap = mt6739_wifi_stop_ap,
+	.add_station = mt6739_wifi_add_station,
+	.change_station = mt6739_wifi_change_station,
+	.del_station = mt6739_wifi_del_station,
+	.probe_client = mt6739_wifi_probe_client,
 #ifdef CONFIG_PM
 	.suspend = mt6739_wifi_cfg_suspend,
 	.resume = mt6739_wifi_cfg_resume,
@@ -1030,6 +1128,22 @@ mt6739_mgmt_stypes[NUM_NL80211_IFTYPES] = {
 		.rx = BIT(IEEE80211_STYPE_ACTION >> 4) |
 		      BIT(IEEE80211_STYPE_PROBE_REQ >> 4) |
 		      BIT(IEEE80211_STYPE_AUTH >> 4),
+	},
+	[NL80211_IFTYPE_AP] = {
+		.tx = BIT(IEEE80211_STYPE_AUTH >> 4) |
+		      BIT(IEEE80211_STYPE_ASSOC_RESP >> 4) |
+		      BIT(IEEE80211_STYPE_REASSOC_RESP >> 4) |
+		      BIT(IEEE80211_STYPE_DEAUTH >> 4) |
+		      BIT(IEEE80211_STYPE_DISASSOC >> 4) |
+		      BIT(IEEE80211_STYPE_ACTION >> 4) |
+		      BIT(IEEE80211_STYPE_PROBE_RESP >> 4),
+		.rx = BIT(IEEE80211_STYPE_AUTH >> 4) |
+		      BIT(IEEE80211_STYPE_ASSOC_REQ >> 4) |
+		      BIT(IEEE80211_STYPE_REASSOC_REQ >> 4) |
+		      BIT(IEEE80211_STYPE_DEAUTH >> 4) |
+		      BIT(IEEE80211_STYPE_DISASSOC >> 4) |
+		      BIT(IEEE80211_STYPE_ACTION >> 4) |
+		      BIT(IEEE80211_STYPE_PROBE_REQ >> 4),
 	},
 };
 
@@ -1062,7 +1176,9 @@ int wifi_register_cfg80211(struct mt6739_wifi *w)
 	wiphy->max_remain_on_channel_duration = 5000;
 	wiphy->mgmt_stypes = mt6739_mgmt_stypes;
 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
-	wiphy->flags |= WIPHY_FLAG_PS_ON_BY_DEFAULT;
+	wiphy->flags |= WIPHY_FLAG_PS_ON_BY_DEFAULT |
+			WIPHY_FLAG_REPORTS_OBSS;
+	wiphy->features |= NL80211_FEATURE_SK_TX_STATUS;
 #ifdef CONFIG_PM
 	wiphy->wowlan = &mt6739_wifi_wowlan;
 #endif

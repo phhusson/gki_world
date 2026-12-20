@@ -471,6 +471,7 @@ struct mt6739_wifi {
 
 	/* SoftAP state (net_type_idx = 1) */
 	bool ap_active;
+	bool ap_encrypted;
 	bool ap_client_connected;
 	u8 ap_channel;
 	u8 ap_ssid[32];
@@ -535,7 +536,7 @@ int wifi_update_beacon(struct mt6739_wifi *w, u8 net_type, u16 cap_info,
 		       const u8 *ies, u16 ie_len);
 int wifi_start_softap(struct mt6739_wifi *w, u8 ch, const u8 *ssid,
 		      u8 ssid_len, u16 bcn_int, u8 dtim, u16 cap_info,
-		      const u8 *ies, u16 ie_len);
+		      const u8 *ies, u16 ie_len, bool encrypted);
 int wifi_stop_softap(struct mt6739_wifi *w);
 void wifi_tx_work_fn(struct work_struct *work);
 void wifi_rx_mode_work_fn(struct work_struct *work);

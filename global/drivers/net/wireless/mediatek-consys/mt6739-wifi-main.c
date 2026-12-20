@@ -312,7 +312,8 @@ static ssize_t softap_store(struct device *dev,
 	}
 	if (n < 3)
 		return -EINVAL;
-	ret = wifi_start_softap(w, ch, ssid, strlen(ssid), 100, 1, 0, NULL, 0);
+	ret = wifi_start_softap(w, ch, ssid, strlen(ssid), 100, 1, 0, NULL, 0,
+				false);
 	return ret < 0 ? ret : count;
 }
 static DEVICE_ATTR_RW(softap);
