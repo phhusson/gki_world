@@ -1,0 +1,49 @@
+# rhodium-term — Hardware-Accelerated DRM/KMS Landscape Agent Terminal
+# Live verification on HTC Touch Pro2 (rhodium-4117b362), Linux 6.18.65 #132 (armv6l)
+
+## Architecture
+- Standalone C99 binary (device/htc/rhodium/linux/rhodium-term.c + rhodium-fonts.h +
+  rhodium-term.service), zero X11/Wayland/libdrm dependencies.
+- Direct /dev/dri/card0 DRM Atomic Modesetting on qcom-mdp2 (MDP 3.0.7):
+  - Zero-copy 480x800 RGB565 DMA2 dumb buffer with pre-rotated glyph blitting
+    and FB_DAMAGE_CLIPS partial horizontal-band updates (~3.46 ms atomic commit
+    vs 15.4 ms full frame; optional --hz <48..81> for HDMI-QMS refresh override,
+    locked at rock-solid 60 Hz by default with zero idle commits).
+  - Cleanly detaches fbcon (/sys/class/vtconsole/vtcon1/bind=0 + KD_GRAPHICS)
+    so kernel console never fights DRM.
+- Auto-rotation & keyboard ergonomics:
+  - SW_KEYPAD_SLIDE auto-rotates between Landscape 800x480 CCW (slid open,
+    rhodium::kbd_backlight ON) and Portrait 480x800 (closed, kbd_backlight OFF).
+  - Full xterm-256color + 24-bit TrueColor VT100 emulator with 4 PTY tabs,
+    800-line scrollback, alternate screen, DECSTBM scroll regions, SGR mouse,
+    UTF-8 + pixel-sharp procedural Unicode box-drawing / block elements /
+    Braille spinners, and 4 embedded monospace fonts (6x10, 7x14, 8x16, 10x18).
+  - Physical htc-microp-ksc keyboard with French AZERTY & US QWERTY layouts,
+    sticky/lock Shift/Fn/Ctrl driving hardware rhodium::caps & rhodium::fn LEDs,
+    capacitive TSSC Zoom Bar scrollback & Fn+brightness, touch status bar pills,
+    and built-in Ctrl+Fn+H / [?] cheat-sheet overlay.
+
+## Live Verification (rhodium-4117b362)
+$ /usr/local/bin/rhodium-term --rot 1 --bench 3 ...
+rhodium-term stats: rot=1 font=7x14 (114x32) partial=14 (min=3463 us) full=2 cur_hz=60
+
+$ systemctl status rhodium-term.service --no-pager
+● rhodium-term.service - HTC Rhodium DRM/KMS Accelerated Landscape Agent Terminal
+     Loaded: loaded (/etc/systemd/system/rhodium-term.service; enabled; preset: enabled)
+     Active: active (running)
+     Memory: 1.8M (peak: 2M)
+     CGroup: /system.slice/rhodium-term.service
+             ├─428 /usr/local/bin/rhodium-term
+             └─432 -bash -l
+
+$ ps -o pid,rss,vsz,comm -C rhodium-term
+  PID   RSS    VSZ COMMAND
+  428  1116   2420 rhodium-term
+
+$ cat /sys/class/vtconsole/vtcon1/bind
+0
+$ grep -E 'STATS|PANEL' /sys/devices/platform/soc/aa200000.display/hw_status
+STATS te_irqs=65665 full_updates=289 (31335 us) partial_updates=4180 (4490 us)
+PANEL refresh=60 Hz (0x0680=0x32 d480=0x57 d680=0x5c max=64 Hz)
+
+User visual confirmation on hardware: "rock solid, orientation's good".
