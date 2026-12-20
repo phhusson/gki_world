@@ -1,0 +1,58 @@
+diff --git a/drivers/firmware/psci/psci.c b/drivers/firmware/psci/psci.c
+index e73bae6cb..ff7c3ecba 100644
+--- a/drivers/firmware/psci/psci.c
++++ b/drivers/firmware/psci/psci.c
+@@ -12,6 +12,7 @@
+ #include <linux/debugfs.h>
+ #include <linux/errno.h>
+ #include <linux/linkage.h>
++#include <linux/moduleparam.h>
+ #include <linux/of.h>
+ #include <linux/pm.h>
+ #include <linux/printk.h>
+@@ -579,6 +580,33 @@ static void __init psci_init_system_off2(void)
+ 		psci_system_off2_hibernate_supported = true;
+ }
+ 
++static unsigned int psci_system_pc_state = 0x41000353;
++module_param_named(system_pc_state, psci_system_pc_state, uint, 0644);
++
++static int psci_system_pc_suspend(unsigned long state)
++{
++	return psci_to_linux_errno(
++		psci_ops.cpu_suspend((u32)state, __pa_symbol(cpu_resume)));
++}
++
++static int psci_system_pc_enter(suspend_state_t state)
++{
++	int ret;
++
++	pr_info("system-pc enter: cpu_suspend state=%#x\n",
++		psci_system_pc_state);
++	pm_set_resume_via_firmware();
++	ret = cpu_suspend(psci_system_pc_state, psci_system_pc_suspend);
++	pr_info("system-pc exit: ret=%d\n", ret);
++	return ret;
++}
++
++static const struct platform_suspend_ops psci_system_pc_ops = {
++	.valid		= suspend_valid_only_mem,
++	.enter		= psci_system_pc_enter,
++	.begin		= psci_system_suspend_begin,
++};
++
+ static void __init psci_init_system_suspend(void)
+ {
+ 	int ret;
+@@ -590,6 +618,11 @@ static void __init psci_init_system_suspend(void)
+ 
+ 	if (ret != PSCI_RET_NOT_SUPPORTED)
+ 		suspend_set_ops(&psci_suspend_ops);
++	else if (of_machine_is_compatible("qcom,msm8937") && psci_ops.cpu_suspend) {
++		pr_info("SYSTEM_SUSPEND unsupported; registering CPU_SUSPEND system-pc fallback (%#x)\n",
++			psci_system_pc_state);
++		suspend_set_ops(&psci_system_pc_ops);
++	}
+ }
+ 
+ static void __init psci_init_cpu_suspend(void)
