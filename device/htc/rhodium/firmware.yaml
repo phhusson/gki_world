@@ -1,0 +1,49 @@
+# Fetch-only firmware blobs for HTC Touch Pro2 (Rhodium, Qualcomm MSM7200A).
+# Firmware is never committed to git.
+#
+# All Linux-loaded firmware blobs live inside the stock Windows Mobile IMGFS
+# partition on read-only internal NAND (/dev/mtd1, "nand-apps-ro", 476 MiB).
+# Note that /dev/mtd0 ("nand-mpu-protected", 36 MiB) is locked by the ARM9 MPU
+# and returns -EACCES to Apps reads; modem AMSS, QDSP5 (audio/VFE/VDEC/GNSS),
+# and MicroP firmware are booted by SPL/ARM9 or internal MCU flash and require
+# no Linux firmware files.
+#
+# Use linux/extract-rhodium-fw.c to extract all blobs directly from /dev/mtd1
+# (or from a raw /dev/mtd1 dump):
+#
+#   # Cross-compile static ARMv6 (pure ARM1136EJ-S) binary:
+#   zig cc -target arm-linux-musleabi -mcpu=arm1136j_s -O2 -static \
+#       -o extract-rhodium-fw device/htc/rhodium/linux/extract-rhodium-fw.c
+#   # Or build natively on the device:
+#   gcc -O2 -o extract-rhodium-fw device/htc/rhodium/linux/extract-rhodium-fw.c
+#
+#   # Extract all Wi-Fi + Bluetooth firmware blobs:
+#   ./extract-rhodium-fw /dev/mtd1 /lib/firmware/brcm
+
+firmware:
+  - purpose: Broadcom BCM4325D1 SDIO Wi-Fi firmware (brcmfmac, v4.216.72.0)
+    device_path: brcm/brcmfmac4325-sdio.bin
+    extract_partition: nand-apps-ro
+    extract_path: rtecdc.bin
+    extract_tool: linux/extract-rhodium-fw.c
+    extract_cmd: extract-rhodium-fw --get rtecdc.bin /lib/firmware/brcm/brcmfmac4325-sdio.bin /dev/mtd1
+    size: 313500
+    sha256: 8df58e5a9da000f2e1457aebea259ea9b25f260d5e73a6892d77b7383a3eb24c
+
+  - purpose: Broadcom BCM4325D1 Wi-Fi board NVRAM (CR stripped for Linux brcmfmac)
+    device_path: brcm/brcmfmac4325-sdio.txt
+    extract_partition: nand-apps-ro
+    extract_path: nvram.txt
+    extract_tool: linux/extract-rhodium-fw.c
+    extract_cmd: extract-rhodium-fw --get nvram.txt /lib/firmware/brcm/brcmfmac4325-sdio.txt --strip-cr /dev/mtd1
+    size: 450
+    sha256: 5cd6a97dbf36faa28e7ddfb418d9f644b9cc2add337d86a3175ab5c1d1074664
+
+  - purpose: Broadcom BCM4325D1 UART Bluetooth/FM patchram (hci_bcm, build 0072)
+    device_path: brcm/BCM4325D1.htc,rhodium.hcd
+    extract_partition: nand-apps-ro
+    extract_path: BCM4325D1_004.002.004.0071.0072.hcd
+    extract_tool: linux/extract-rhodium-fw.c
+    extract_cmd: extract-rhodium-fw --get BCM4325D1_*.hcd /lib/firmware/brcm/BCM4325D1.htc,rhodium.hcd /dev/mtd1
+    size: 8245
+    sha256: e1ffc92b49385a369c3dc953032cce996d2ebe11a0f9d37055ba048d906c5c2e

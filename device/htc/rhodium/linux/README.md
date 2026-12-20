@@ -32,14 +32,25 @@ via Windows Mobile → headless HaRET → U-Boot 2ndstage → `fastboot boot`.
 | Cameras (`qcom,msm7200a-vfe`) | Working | Dual-node V4L2 driver (`msm7k-vfe`): `/dev/video0` front VGA `RJ6ABA100` (`640×480` NV21/NV12) + `/dev/video1` rear 3.2 MP `MT9T013` (`1024×768` & `2048×1536` NV21/NV12 via QDSP5 VFE hardware Bayer ISP) + VCM autofocus (`V4L2_CID_FOCUS_ABSOLUTE`), exposure/gain/WB + software AE |
 | `pstore`/`ramoops` (`0x27e00000`, 1 MiB) | Registered | Live at runtime; note that HTC SPL / Windows Mobile zeroes EBI1 Bank 1 on reset, so `ramoops` does not persist across a full reboot through Windows Mobile |
 
-## Wi-Fi firmware extraction
+## Wi-Fi & Bluetooth firmware extraction
 
-The BCM4325D1 firmware and board NVRAM are proprietary and not stored in this
-repository. Extract them from Windows Mobile on the device (e.g. via SynCE
-`pcp`) and bundle them into your initramfs or rootfs under `/lib/firmware/brcm/`:
+The Broadcom BCM4325D1 Wi-Fi firmware, board NVRAM, and Bluetooth/FM patchram
+are proprietary and not stored in this repository. They are listed in
+`device/htc/rhodium/firmware.yaml` and can be extracted directly from the
+read-only internal NAND IMGFS partition (`/dev/mtd1`, `"nand-apps-ro"`; note
+`/dev/mtd0` is ARM9 MPU-protected and returns `-EACCES`) using
+`device/htc/rhodium/linux/extract-rhodium-fw.c`:
 
-- `/Windows/rtecdc.bin` → `/lib/firmware/brcm/brcmfmac4325-sdio.bin`
-- `/Windows/nvram.txt` (strip `\r` line endings) → `/lib/firmware/brcm/brcmfmac4325-sdio.txt`
+```sh
+zig cc -target arm-linux-musleabi -mcpu=arm1136j_s -O2 -static \
+    -o extract-rhodium-fw device/htc/rhodium/linux/extract-rhodium-fw.c
+./extract-rhodium-fw /dev/mtd1 /lib/firmware/brcm
+```
+
+This extracts (bit-exact):
+- `rtecdc.bin` → `/lib/firmware/brcm/brcmfmac4325-sdio.bin` (313,500 B)
+- `nvram.txt` (with `\r` stripped) → `/lib/firmware/brcm/brcmfmac4325-sdio.txt` (450 B)
+- `BCM4325D1_004.002.004.0071.0072.hcd` → `/lib/firmware/brcm/BCM4325D1.htc,rhodium.hcd` (8,245 B)
 
 ## Building
 

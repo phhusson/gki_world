@@ -1,0 +1,35 @@
+HTC Touch Pro2 (Rhodium / MSM7200A) — On-Device NAND IMGFS Firmware Extraction
+==============================================================================
+Date: 2026-12-20
+Kernel: Linux rhodium 6.18.65-dirty #120 armv6l GNU/Linux (Debian 13 trixie armel)
+Tool: device/htc/rhodium/linux/extract-rhodium-fw.c (compiled static ARM1136EJ-S)
+Manifest: device/htc/rhodium/firmware.yaml
+
+1. NAND layout (/proc/mtd)
+--------------------------
+dev:    size   erasesize  name
+mtd0: 02400000 00020000 "nand-mpu-protected"   # ARM9 MPU-locked (-EACCES)
+mtd1: 1dc00000 00020000 "nand-apps-ro"         # Read-only WinCE IMGFS (5,604 regular files)
+
+2. Live extraction directly from /dev/mtd1
+------------------------------------------
+$ /usr/local/bin/extract-rhodium-fw /dev/mtd1 /tmp/fw_verify
+extracted rtecdc.bin -> /tmp/fw_verify/brcmfmac4325-sdio.bin (313500 bytes)
+extracted BCM4325D1_004.002.004.0071.0072.hcd -> /tmp/fw_verify/BCM4325D1.htc,rhodium.hcd (8245 bytes)
+extracted nvram.txt -> /tmp/fw_verify/brcmfmac4325-sdio.txt (450 bytes, CR stripped)
+
+3. Bit-exact SHA256 verification against WinCE-pulled /lib/firmware/brcm/
+-------------------------------------------------------------------------
+8df58e5a9da000f2e1457aebea259ea9b25f260d5e73a6892d77b7383a3eb24c  brcmfmac4325-sdio.bin
+5cd6a97dbf36faa28e7ddfb418d9f644b9cc2add337d86a3175ab5c1d1074664  brcmfmac4325-sdio.txt
+e1ffc92b49385a369c3dc953032cce996d2ebe11a0f9d37055ba048d906c5c2e  BCM4325D1.htc,rhodium.hcd
+cmp against /lib/firmware/brcm/*: BIT_EXACT_MATCH
+
+4. Additional modes verified
+----------------------------
+- --get single-file mode:
+    extract-rhodium-fw --get nvram.txt /tmp/fw_verify/nv.txt --strip-cr /dev/mtd1 -> GET_MATCH
+- --list mode:
+    extract-rhodium-fw --list /dev/mtd1 | wc -l -> 5604
+- /dev/mtd0 diagnostic:
+    error: /dev/mtd0 returned EACCES (on HTC Rhodium, /dev/mtd0 is ARM9 MPU-protected; use /dev/mtd1)
