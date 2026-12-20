@@ -270,7 +270,8 @@ int wifi_send_cmd(struct mt6739_wifi *w, u8 cid, u8 set_query,
 }
 
 /* Transmit raw 802.11 management frame over TC4 (HIF_WTDR1) */
-int wifi_tx_mgmt(struct mt6739_wifi *w, const void *frame, u16 flen)
+int wifi_tx_mgmt_net(struct mt6739_wifi *w, const void *frame, u16 flen,
+		     u8 net_type, u8 sta_rec_idx)
 {
 	u32 total = ALIGN(16 + flen, 4);
 	u8 *pkt;
@@ -289,8 +290,8 @@ int wifi_tx_mgmt(struct mt6739_wifi *w, const void *frame, u16 flen)
 	pkt[2] = (24 + 16) >> 1;	/* 20: (hdr_len + 16) / 2 */
 	pkt[3] = (3 << 6) | (4 << 2);	/* 0xd0: MGMT(3)<<6 | TC4<<2 */
 	pkt[4] = 24;			/* 802.11 MAC header len */
-	pkt[5] = 0x80;			/* fgIs802_11=1, net=0 */
-	pkt[10] = 0;			/* ucStaRecIndex = 0 */
+	pkt[5] = 0x80 | ((net_type & 0x3) << 4); /* fgIs802_11=1, net */
+	pkt[10] = sta_rec_idx;		/* ucStaRecIndex */
 	pkt[11] = 0x00;
 	pkt[12] = wifi_next_seq(w);
 	pkt[13] = 0x05;			/* bit0=TX_DONE req | bit2=mgmt */
@@ -299,6 +300,11 @@ int wifi_tx_mgmt(struct mt6739_wifi *w, const void *frame, u16 flen)
 	wifi_pio_write(w, HIF_WTDR1, pkt, total);
 	kfree(pkt);
 	return 0;
+}
+
+int wifi_tx_mgmt(struct mt6739_wifi *w, const void *frame, u16 flen)
+{
+	return wifi_tx_mgmt_net(w, frame, flen, 0, 0);
 }
 
 /* Transmit 802.3 Ethernet data frame over TC1 BE (HIF_WTDR0) */
@@ -317,14 +323,19 @@ void wifi_tx_work_fn(struct work_struct *work)
 		u32 total = ALIGN(16 + flen, 4);
 		bool is_1x = (skb->protocol == htons(ETH_P_PAE));
 
-		if (total > MT6739_TX_BUF_SIZE - 4 || !READ_ONCE(w->connected)) {
+		bool link_up = READ_ONCE(w->connected) ||
+			       READ_ONCE(w->ap_client_connected);
+		bool is_ap = READ_ONCE(w->ap_active);
+
+		if (total > MT6739_TX_BUF_SIZE - 4 || !link_up) {
 			w->ndev->stats.tx_dropped++;
 			dev_kfree_skb(skb);
 			continue;
 		}
 
 		if (wifi_consume_credit(w, false)) {
-			if (!READ_ONCE(w->connected)) {
+			if (!READ_ONCE(w->connected) &&
+			    !READ_ONCE(w->ap_client_connected)) {
 				w->ndev->stats.tx_dropped++;
 				dev_kfree_skb(skb);
 				continue;
@@ -341,8 +352,8 @@ void wifi_tx_work_fn(struct work_struct *work)
 		pkt[3] = (1 << 2) |
 			 (skb->ip_summed == CHECKSUM_PARTIAL ? 0x03 : 0x00);
 		pkt[4] = 14;			/* Ethernet header len */
-		pkt[5] = is_1x ? 0x40 : 0x00;	/* fgIs802_1x = bit 6 (unencrypted EAPOL) */
-		pkt[10] = 0;			/* ucStaRecIndex = 0 (AP) */
+		pkt[5] = (is_1x ? 0x40 : 0x00) | (is_ap ? 0x10 : 0x00);
+		pkt[10] = is_ap ? 1 : 0;	/* ucStaRecIndex: 0=AP, 1=SoftAP client */
 		pkt[11] = is_1x ? 0x20 : 0x00;	/* fgIs1x = bit 5 */
 
 		/* Handle both linear and non-linear/paged SKBs safely */
@@ -486,6 +497,77 @@ static void wifi_handle_mgmt(struct mt6739_wifi *w, const u8 *pkt, int len)
 	if (READ_ONCE(w->connected) && ether_addr_equal(mgmt->bssid, w->bssid) &&
 	    pkt[9] >= 20 && pkt[9] <= 220)
 		WRITE_ONCE(w->last_rssi_dbm, (s8)(pkt[9] / 2 - 110));
+
+	/* Handle Auth / Assoc / Deauth for open SoftAP mode */
+	if (READ_ONCE(w->ap_active) && ether_addr_equal(mgmt->da, w->mac_addr)) {
+		if (stype == IEEE80211_STYPE_AUTH && mgmt_len >= 30) {
+			u16 alg = le16_to_cpu(mgmt->u.auth.auth_alg);
+			u16 txn = le16_to_cpu(mgmt->u.auth.auth_transaction);
+			u8 resp[32] = { 0 };
+			struct ieee80211_mgmt *r = (struct ieee80211_mgmt *)resp;
+
+			dev_info(w->dev, "SoftAP RX AUTH from %pM alg=%u txn=%u\n",
+				 mgmt->sa, alg, txn);
+			if (alg == WLAN_AUTH_OPEN && txn == 1) {
+				r->frame_control = cpu_to_le16(
+					IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_AUTH);
+				ether_addr_copy(r->da, mgmt->sa);
+				ether_addr_copy(r->sa, w->mac_addr);
+				ether_addr_copy(r->bssid, w->mac_addr);
+				r->seq_ctrl = cpu_to_le16((++w->mgmt_seq) << 4);
+				r->u.auth.auth_alg = cpu_to_le16(WLAN_AUTH_OPEN);
+				r->u.auth.auth_transaction = cpu_to_le16(2);
+				r->u.auth.status_code = cpu_to_le16(0);
+				ether_addr_copy(w->ap_client_mac, mgmt->sa);
+				w->ap_client_state = 2;
+				w->ap_client_aid = 1;
+				wifi_tx_mgmt_net(w, resp, 30, 1, 0xff);
+				schedule_work(&w->ap_sta_work);
+			}
+			return;
+		}
+		if (stype == IEEE80211_STYPE_ASSOC_REQ && mgmt_len >= 28) {
+			u8 resp[64] = { 0 };
+			struct ieee80211_mgmt *r = (struct ieee80211_mgmt *)resp;
+			u8 *p = r->u.assoc_resp.variable;
+
+			dev_info(w->dev, "SoftAP RX ASSOC_REQ from %pM\n", mgmt->sa);
+			r->frame_control = cpu_to_le16(
+				IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_ASSOC_RESP);
+			ether_addr_copy(r->da, mgmt->sa);
+			ether_addr_copy(r->sa, w->mac_addr);
+			ether_addr_copy(r->bssid, w->mac_addr);
+			r->seq_ctrl = cpu_to_le16((++w->mgmt_seq) << 4);
+			r->u.assoc_resp.capab_info = cpu_to_le16(0x0401);
+			r->u.assoc_resp.status_code = cpu_to_le16(0);
+			r->u.assoc_resp.aid = cpu_to_le16(0xc001);
+			*p++ = WLAN_EID_SUPP_RATES;
+			*p++ = 8;
+			*p++ = 0x82; *p++ = 0x84; *p++ = 0x8b; *p++ = 0x96;
+			*p++ = 0x0c; *p++ = 0x12; *p++ = 0x18; *p++ = 0x24;
+			*p++ = WLAN_EID_EXT_SUPP_RATES;
+			*p++ = 4;
+			*p++ = 0x30; *p++ = 0x48; *p++ = 0x60; *p++ = 0x6c;
+			ether_addr_copy(w->ap_client_mac, mgmt->sa);
+			w->ap_client_state = 3;
+			w->ap_client_aid = 1;
+			WRITE_ONCE(w->ap_client_connected, true);
+			netif_carrier_on(w->ndev);
+			wifi_tx_mgmt_net(w, resp, p - resp, 1, 1);
+			schedule_work(&w->ap_sta_work);
+			return;
+		}
+		if ((stype == IEEE80211_STYPE_DEAUTH ||
+		     stype == IEEE80211_STYPE_DISASSOC) &&
+		    READ_ONCE(w->ap_client_connected) &&
+		    ether_addr_equal(mgmt->sa, w->ap_client_mac)) {
+			dev_info(w->dev, "SoftAP client %pM disconnected\n",
+				 mgmt->sa);
+			WRITE_ONCE(w->ap_client_connected, false);
+			netif_carrier_off(w->ndev);
+			return;
+		}
+	}
 
 	/* Handle Auth response */
 	if (stype == IEEE80211_STYPE_AUTH && READ_ONCE(w->auth_waiting) &&
@@ -1254,6 +1336,36 @@ int wifi_start_softap(struct mt6739_wifi *w, u8 ch, const u8 *ssid,
 	return ret;
 }
 
+void wifi_ap_sta_work_fn(struct work_struct *work)
+{
+	struct mt6739_wifi *w = container_of(work, struct mt6739_wifi,
+					     ap_sta_work);
+	struct cmd_update_sta_rec sta;
+	u8 resp[32] = { 0 };
+	int ret;
+
+	if (!w->fw_ready || !w->ap_active)
+		return;
+
+	memset(&sta, 0, sizeof(sta));
+	sta.index = 1;
+	sta.sta_type = 0x21;		/* STA_TYPE_LEGACY_CLIENT */
+	ether_addr_copy(sta.mac_addr, w->ap_client_mac);
+	sta.assoc_id = cpu_to_le16(w->ap_client_aid);
+	sta.listen_interval = cpu_to_le16(10);
+	sta.net_type_idx = 1;		/* P2P / AP */
+	sta.desired_phy_type_set = w->ap_channel > 14 ? 0x01 : 0x03;
+	sta.desired_non_ht_rates = cpu_to_le16(w->ap_channel > 14 ? 0x0ff0 : 0x0fff);
+	sta.bss_basic_rates = cpu_to_le16(w->ap_channel > 14 ? 0x0150 : 0x000f);
+	sta.sta_state = w->ap_client_state;
+	sta.rcpi = 120;
+	sta.need_resp = 1;
+	ret = wifi_send_cmd(w, CMD_ID_UPDATE_STA_REC, 1, &sta, sizeof(sta),
+			    resp, sizeof(resp), 1000);
+	dev_info(w->dev, "SoftAP STA_REC(%pM state=%u aid=%u) ret=%d\n",
+		 w->ap_client_mac, w->ap_client_state, w->ap_client_aid, ret);
+}
+
 int wifi_stop_softap(struct mt6739_wifi *w)
 {
 	struct cmd_set_bss_info bss;
@@ -1261,6 +1373,10 @@ int wifi_stop_softap(struct mt6739_wifi *w)
 
 	if (!w->fw_ready || !w->ap_active)
 		return 0;
+
+	WRITE_ONCE(w->ap_client_connected, false);
+	if (w->ndev)
+		netif_carrier_off(w->ndev);
 
 	memset(&bss, 0, sizeof(bss));
 	bss.net_type_idx = 1;

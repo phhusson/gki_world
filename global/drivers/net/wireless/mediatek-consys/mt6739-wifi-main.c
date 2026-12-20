@@ -41,7 +41,7 @@ static netdev_tx_t mt6739_net_xmit(struct sk_buff *skb, struct net_device *ndev)
 {
 	struct mt6739_wifi *w = *(struct mt6739_wifi **)netdev_priv(ndev);
 
-	if (!READ_ONCE(w->connected)) {
+	if (!READ_ONCE(w->connected) && !READ_ONCE(w->ap_client_connected)) {
 		dev_kfree_skb(skb);
 		ndev->stats.tx_dropped++;
 		return NETDEV_TX_OK;
@@ -357,6 +357,7 @@ static int mt6739_wifi_probe(struct platform_device *pdev)
 	INIT_WORK(&w->tx_work, wifi_tx_work_fn);
 	INIT_WORK(&w->rx_mode_work, wifi_rx_mode_work_fn);
 	INIT_WORK(&w->bcn_timeout_work, wifi_bcn_timeout_fn);
+	INIT_WORK(&w->ap_sta_work, wifi_ap_sta_work_fn);
 	platform_set_drvdata(pdev, w);
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
@@ -438,6 +439,7 @@ static void mt6739_wifi_remove(struct platform_device *pdev)
 	cancel_work_sync(&w->tx_work);
 	cancel_work_sync(&w->rx_mode_work);
 	cancel_work_sync(&w->bcn_timeout_work);
+	cancel_work_sync(&w->ap_sta_work);
 	skb_queue_purge(&w->tx_q);
 
 	if (w->ndev) {
