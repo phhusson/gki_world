@@ -119,7 +119,14 @@ Working:
   Gold with closed-loop CPRh voltage scaling on SAW4);
 - Goodix GT9286 touchscreen (input device registered);
 - NXP NCI NFC (`/dev/nfc0`, `nxp-nci_i2c` bound);
-- AW9523B pinctrl/GPIO expander (`0x58` bound);
+- AW9523B pinctrl/GPIO expander (`0x58` bound, `gpio-ranges = <&aw9523 0 0 16>`)
+  and QWERTY keyboard (`matrix-keypad`, `CONFIG_KEYBOARD_MATRIX=y`, 8×8
+  matrix `P0_0..7` rows / `P1_0..7` cols, 61-key `linux,keymap` from stock
+  `aw9523b.c`): verified live `EV_KEY` press/release events (`KEY_A=30`,
+  `KEY_Q=16`, `KEY_ENTER=28`) alongside `Keyboard extra keys`
+  (`KEY_RIGHTSHIFT=54`), `Hall sensors` (`SW_KEYPAD_SLIDE` on `tlmm 124`,
+  verified `low` closed → `high` open), and `keyboard-leds`
+  (`white:kbd_backlight`, `yellow:capslock`);
 - I2C inventory: `c179000` empty, `c17a000` NFC + AW9523B, `c1b5000`
   SMB138X (`0x08`/`0x09`, no mainline driver) + Goodix;
 - QMI over QRTR (`CONFIG_QRTR` + `CONFIG_QRTR_SMD`) — the Q6V5 and ath10k
