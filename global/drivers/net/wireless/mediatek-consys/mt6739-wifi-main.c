@@ -128,9 +128,30 @@ static ssize_t dma_stats_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(dma_stats);
 
+static ssize_t link_quality_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct mt6739_wifi *w = dev_get_drvdata(dev);
+	u8 resp[32] = { 0 };
+	int ret;
+
+	if (!w->fw_ready)
+		return sysfs_emit(buf, "fw_not_ready\n");
+	ret = wifi_send_cmd(w, CMD_ID_GET_LINK_QUALITY, 0,
+			    NULL, 0, resp, sizeof(resp), 500);
+	if (ret < 0)
+		return sysfs_emit(buf, "err=%d\n", ret);
+	return sysfs_emit(buf, "len=%d rssi=%d speed_500k=%u raw=%*ph\n",
+			  ret, (s8)resp[8],
+			  le16_to_cpup((const __le16 *)(resp + 10)),
+			  min(ret, 24), resp);
+}
+static DEVICE_ATTR_RO(link_quality);
+
 static struct attribute *mt6739_wifi_attrs[] = {
 	&dev_attr_boot.attr,
 	&dev_attr_dma_stats.attr,
+	&dev_attr_link_quality.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(mt6739_wifi);
@@ -193,6 +214,13 @@ static int mt6739_wifi_probe(struct platform_device *pdev)
 		}
 	}
 
+	w->vcn33 = devm_regulator_get_optional(&pdev->dev, "vcn33");
+	if (IS_ERR(w->vcn33)) {
+		dev_warn(&pdev->dev, "vcn33 regulator get failed: %ld\n",
+			 PTR_ERR(w->vcn33));
+		w->vcn33 = NULL;
+	}
+
 	w->irq = platform_get_irq_optional(pdev, 0);
 	dev_info(&pdev->dev, "MT6739 Gen2 AHB Wi-Fi driver ready (irq=%d, dma=%d)\n",
 		 w->irq, !!w->dma_base);
@@ -203,6 +231,16 @@ static void mt6739_wifi_remove(struct platform_device *pdev)
 {
 	struct mt6739_wifi *w = platform_get_drvdata(pdev);
 
+	if (w->fw_ready) {
+		u8 act[4] = { 0, 0, 0, 0 };
+
+		if (READ_ONCE(w->connected)) {
+			wifi_update_bss_info(w, false, false, false);
+			wifi_ch_privilege(w, false, w->channel, w->bssid);
+		}
+		wifi_send_cmd(w, CMD_ID_BSS_ACTIVATE_CTRL, 1, act, sizeof(act),
+			      NULL, 0, 0);
+	}
 	WRITE_ONCE(w->connected, false);
 	w->fw_ready = false;
 	wake_up_all(&w->tx_credit_wq);
@@ -234,7 +272,15 @@ static void mt6739_wifi_remove(struct platform_device *pdev)
 		w->wiphy = NULL;
 	}
 
-	mt6739_consys_wifi_power(false);
+	/*
+	 * Do not send WMT FUNC_CTRL(subsys=3, on=0) here: on MT6739 it leaves
+	 * WCIR_WLAN_READY set while tearing down the RX path, breaking warm
+	 * rmmod/insmod reloads. Leave the firmware running for the next probe.
+	 */
+	if (w->vcn33_enabled) {
+		regulator_disable(w->vcn33);
+		w->vcn33_enabled = false;
+	}
 	clk_disable_unprepare(w->dma_clk);
 }
 

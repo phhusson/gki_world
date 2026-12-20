@@ -38,6 +38,7 @@
 #include <linux/netdevice.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/vmalloc.h>
@@ -295,6 +296,8 @@ struct mt6739_wifi {
 	resource_size_t hif_phys;
 	void __iomem *dma_base;
 	struct clk *dma_clk;
+	struct regulator *vcn33;
+	bool vcn33_enabled;
 	u8 *dma_buf;
 	dma_addr_t dma_addr;
 	u64 dma_tx_bytes;

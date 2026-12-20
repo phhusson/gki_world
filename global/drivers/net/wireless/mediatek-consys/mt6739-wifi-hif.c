@@ -830,11 +830,17 @@ void wifi_update_sta_rec(struct mt6739_wifi *w, const u8 *bssid,
 		sta.ht_cap_info = cpu_to_le16(w->ap_ht_cap);
 		sta.ampdu_param = w->ap_ampdu_param;
 	}
+	if (w->last_rssi_dbm < 0 && w->last_rssi_dbm > -110)
+		sta.rcpi = clamp_t(int, (w->last_rssi_dbm + 110) * 2, 20, 220);
+	else
+		sta.rcpi = 120;
 	sta.need_resp = 1;
 	ret = wifi_send_cmd(w, CMD_ID_UPDATE_STA_REC, 1, &sta, sizeof(sta),
 			    resp, sizeof(resp), 1000);
-	dev_dbg(w->dev, "UPDATE_STA_REC(state=%u ht=%d qos=%d) ret=%d\n",
-		state, w->ht_enabled, w->wmm_enabled, ret);
+	dev_info(w->dev,
+		 "UPDATE_STA_REC(state=%u ht=%d qos=%d phy=%#x mcs=%#x htcap=%#x rcpi=%u) ret=%d\n",
+		 state, w->ht_enabled, w->wmm_enabled, sta.desired_phy_type_set,
+		 sta.mcs_set, le16_to_cpu(sta.ht_cap_info), sta.rcpi, ret);
 }
 
 void wifi_update_bss_info(struct mt6739_wifi *w, bool active,
@@ -904,12 +910,30 @@ int wifi_boot(struct mt6739_wifi *w)
 	if (w->fw_ready)
 		return 0;
 
-	ret = mt6739_consys_wifi_power(true);
-	if (ret) {
-		dev_err(w->dev, "consys wifi power on failed: %d\n", ret);
-		return ret;
+	if (w->vcn33 && !w->vcn33_enabled) {
+		ret = regulator_enable(w->vcn33);
+		if (ret)
+			dev_warn(w->dev, "vcn33 enable failed: %d\n", ret);
+		else
+			w->vcn33_enabled = true;
 	}
-	msleep(20);
+
+	/*
+	 * WMT FUNC_CTRL(subsys=3, on=0) does not clear WCIR_WLAN_READY on
+	 * MT6739, so on warm reload the firmware is already running and calling
+	 * consys power off/on leaves RX dead. Reuse the running firmware when
+	 * WLAN_READY is already set.
+	 */
+	if ((readl(w->base + HIF_WCIR) &
+	     (WCIR_CHIP_ID_MASK | WCIR_WLAN_READY)) !=
+	    (WCIR_CHIP_ID_MT6739 | WCIR_WLAN_READY)) {
+		ret = mt6739_consys_wifi_power(true);
+		if (ret) {
+			dev_err(w->dev, "consys wifi power on failed: %d\n", ret);
+			return ret;
+		}
+		msleep(20);
+	}
 
 	ret = wifi_drv_own(w);
 	if (ret)
@@ -925,10 +949,18 @@ int wifi_boot(struct mt6739_wifi *w)
 	writel(0xffffff0fu, w->base + HIF_WHIER);
 	writel(readl(w->base + HIF_WHCR) & 0xfffeff0fu, w->base + HIF_WHCR);
 	(void)readl(w->base + HIF_WHISR);
+	(void)readl(w->base + HIF_WTSR0);
+	(void)readl(w->base + HIF_WTSR1);
 
-	ret = wifi_load_firmware(w);
-	if (ret)
-		return ret;
+	if (wcir & WCIR_WLAN_READY) {
+		dev_info(w->dev, "Wi-Fi FW already running (WCIR=%#x), skipping download\n",
+			 wcir);
+		ret = 0;
+	} else {
+		ret = wifi_load_firmware(w);
+		if (ret)
+			return ret;
+	}
 
 	/* Reset TX credit counters */
 	w->tc1_credits = MT6739_TC1_INIT_CREDITS;
