@@ -946,6 +946,9 @@ struct service {
 	enum sync_state sync_state;
 	int sync_fd;
 	uint32_t sync_data_remaining;
+	int sync_recv_fd;
+	uint32_t sync_recv_mtime;
+	bool wrte_in_flight;
 };
 
 static struct service services[MAX_SERVICES];
@@ -1046,8 +1049,11 @@ static void destroy_service(struct service *svc)
 	free(svc->inbuf);
 	if (svc->sync_fd >= 0)
 		close(svc->sync_fd);
+	if (svc->sync_recv_fd >= 0)
+		close(svc->sync_recv_fd);
 	memset(svc, 0, sizeof(*svc));
-	svc->fd_in = svc->fd_out = svc->fd_err = svc->sync_fd = -1;
+	svc->fd_in = svc->fd_out = svc->fd_err = svc->sync_fd =
+		svc->sync_recv_fd = -1;
 	svc->pid = -1;
 }
 
@@ -1469,10 +1475,39 @@ static void sync_fail_close(struct service *svc, const char *msg)
 	destroy_service(svc);
 }
 
+static unsigned char sync_chunkbuf[8 + CHUNK];
+
+/* Advance a flow-controlled sync RECV transfer by at most one WRTE packet. */
+static void sync_recv_step(struct service *svc)
+{
+	ssize_t n;
+
+	if (svc->sync_recv_fd < 0 || svc->wrte_in_flight || ep_broken)
+		return;
+	for (;;) {
+		n = read(svc->sync_recv_fd, sync_chunkbuf + 8, CHUNK);
+		if (n < 0 && errno == EINTR)
+			continue;
+		break;
+	}
+	if (n > 0) {
+		put_le32(sync_chunkbuf, SYNC_DATA);
+		put_le32(sync_chunkbuf + 4, (uint32_t)n);
+		svc_send_wrte(svc, sync_chunkbuf, 8 + (uint32_t)n);
+		svc->wrte_in_flight = true;
+		return;
+	}
+	close(svc->sync_recv_fd);
+	svc->sync_recv_fd = -1;
+	put_le32(sync_chunkbuf, SYNC_DONE);
+	put_le32(sync_chunkbuf + 4, svc->sync_recv_mtime);
+	svc_send_wrte(svc, sync_chunkbuf, 8);
+	svc->wrte_in_flight = true;
+}
+
 /* Process sync input.  Returns false if the service was destroyed. */
 static bool sync_machine(struct service *svc)
 {
-	static unsigned char chunkbuf[8 + CHUNK];
 
 	for (;;) {
 		if (svc->sync_state == SYNC_REQ) {
@@ -1494,6 +1529,8 @@ static bool sync_machine(struct service *svc)
 			svc_consume(svc, 8 + len);
 
 			if (id == SYNC_QUIT) {
+				send_packet(PKT_CLSE, svc->local_id,
+					    svc->remote_id, NULL, 0);
 				destroy_service(svc);
 				return false;
 			} else if (id == SYNC_STAT) {
@@ -1589,28 +1626,13 @@ static bool sync_machine(struct service *svc)
 					return false;
 				}
 				done_time = (uint32_t)st.st_mtime;
-				for (;;) {
-					ssize_t n = read(fd, chunkbuf + 8, CHUNK);
-
-					if (n < 0) {
-						if (errno == EINTR)
-							continue;
-						break;
-					}
-					if (n == 0)
-						break;
-					put_le32(chunkbuf, SYNC_DATA);
-					put_le32(chunkbuf + 4, n);
-					svc_send_wrte(svc, chunkbuf, 8 + n);
-					if (ep_broken)
-						break;
-				}
-				close(fd);
-				put_le32(chunkbuf, SYNC_DONE);
-				put_le32(chunkbuf + 4, done_time);
-				svc_send_wrte(svc, chunkbuf, 8);
-				if (ep_broken)
-					return svc->used;
+				if (svc->sync_recv_fd >= 0)
+					close(svc->sync_recv_fd);
+				svc->sync_recv_fd = fd;
+				svc->sync_recv_mtime = done_time;
+				svc->wrte_in_flight = false;
+				sync_recv_step(svc);
+				return true;
 			} else {
 				sync_fail_close(svc, "unknown sync request");
 				return false;
@@ -1686,7 +1708,8 @@ static struct service *alloc_service(void)
 			memset(&services[i], 0, sizeof(services[i]));
 			services[i].used = true;
 			services[i].fd_in = services[i].fd_out =
-				services[i].fd_err = services[i].sync_fd = -1;
+				services[i].fd_err = services[i].sync_fd =
+				services[i].sync_recv_fd = -1;
 			services[i].pid = -1;
 			services[i].local_id = next_local_id++;
 			logmsg("alloc svc slot %d id=%u\n", i, services[i].local_id);
@@ -2012,8 +2035,17 @@ static void handle_packet(uint32_t cmd, uint32_t arg0, uint32_t arg1,
 		send_cnx();
 		return;
 	}
-	if (cmd == PKT_AUTH || cmd == PKT_OKAY) {
-		/* unauthenticated daemon; host flow-control acks ignored */
+	if (cmd == PKT_AUTH) {
+		/* unauthenticated daemon */
+		return;
+	}
+	if (cmd == PKT_OKAY) {
+		svc = find_service_by_local(arg1);
+		if (svc) {
+			svc->wrte_in_flight = false;
+			if (svc->kind == SVC_SYNC && svc->sync_recv_fd >= 0)
+				sync_recv_step(svc);
+		}
 		return;
 	}
 	if (!got_cnx)
@@ -2219,7 +2251,8 @@ int main(int argc, char **argv)
 
 	for (i = 0; i < MAX_SERVICES; i++) {
 		services[i].fd_in = services[i].fd_out =
-			services[i].fd_err = services[i].sync_fd = -1;
+			services[i].fd_err = services[i].sync_fd =
+			services[i].sync_recv_fd = -1;
 		services[i].pid = -1;
 	}
 
