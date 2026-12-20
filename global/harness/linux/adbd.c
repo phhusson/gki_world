@@ -1504,6 +1504,8 @@ static bool sync_machine(struct service *svc)
 			svc_consume(svc, 8 + len);
 
 			if (id == SYNC_QUIT) {
+				send_packet(PKT_CLSE, svc->local_id,
+					    svc->remote_id, NULL, 0);
 				destroy_service(svc);
 				return false;
 			} else if (id == SYNC_STAT) {
@@ -1580,7 +1582,6 @@ static bool sync_machine(struct service *svc)
 				fchmod(fd, mode & 07777);
 				svc->sync_fd = fd;
 				svc->sync_state = SYNC_SEND_HDR;
-				sync_status(svc, SYNC_OKAY, NULL);
 			} else if (id == SYNC_RECV) {
 				struct stat st;
 				int fd = open(path, O_RDONLY);
@@ -2548,7 +2549,6 @@ int main(int argc, char **argv)
 				ssize_t n = read(pfds[j].fd, io_buf, sizeof(io_buf));
 
 				if (n > 0) {
-					logmsg("svc %u child read %zd (err=%d)\n", svc->local_id, n, is_err_fd);
 					svc_child_output(svc, is_err_fd,
 							 io_buf, n);
 					if (ep_broken)
