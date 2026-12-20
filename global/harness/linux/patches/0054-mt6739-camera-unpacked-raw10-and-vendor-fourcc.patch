@@ -1,0 +1,381 @@
+diff --git a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-v4l2.h b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-v4l2.h
+--- a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-v4l2.h
++++ b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-v4l2.h
+@@ -8,6 +8,14 @@
+ #include <media/v4l2-device.h>
+ #include <media/videobuf2-v4l2.h>
+ 
++/*
++ * MediaTek CAMSV LSB-first packed 10-bit Bayer (4 pixels in 5 bytes).
++ * Distinct from V4L2_PIX_FMT_S*10P which specifies MIPI CSI-2 MSB-first
++ * packing.
++ */
++#define V4L2_PIX_FMT_MTISP_SBGGR10	v4l2_fourcc('M', 'B', '1', '0')
++#define V4L2_PIX_FMT_MTISP_SRGGB10	v4l2_fourcc('M', 'R', '1', '0')
++
+ struct mt6739_cam_mode {
+ 	const char *name;
+ 	u32 width;
+@@ -22,6 +30,7 @@
+ 	int (*capture_frame)(void *priv, dma_addr_t dma_addr);
+ 	void (*stop_hw)(void *priv);
+ 	int (*set_mode)(void *priv, unsigned int mode_idx);
++	int (*set_packed)(void *priv, bool packed);
+ 	int (*set_exposure)(void *priv, s32 val);
+ 	int (*set_gain)(void *priv, s32 val);
+ 	int (*set_digital_gain)(void *priv, s32 val);
+@@ -37,6 +46,7 @@
+ 	u32 bytesperline;
+ 	u32 sizeimage;
+ 	u32 pixfmt;
++	u32 pixfmt_packed;
+ 	const struct mt6739_cam_mode *modes;
+ 	unsigned int num_modes;
+ 	s32 exp_min;
+@@ -72,6 +82,8 @@
+ 	struct task_struct *stream_thread;
+ 	bool streaming;
+ 	unsigned int cur_mode;
++	u32 cur_pixfmt;
++	bool cur_packed;
+ 	u32 sequence;
+ };
+ 
+diff --git a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-v4l2.c b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-v4l2.c
+--- a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-v4l2.c
++++ b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-v4l2.c
+@@ -194,14 +194,38 @@
+ 	return 0;
+ }
+ 
++static bool vcam_is_valid_pixfmt(const struct mt6739_cam_v4l2 *vcam, u32 fmt)
++{
++	if (fmt == vcam->cfg.pixfmt)
++		return true;
++	return vcam->cfg.pixfmt_packed && fmt == vcam->cfg.pixfmt_packed;
++}
++
++static bool vcam_fmt_is_packed(const struct mt6739_cam_v4l2 *vcam, u32 fmt)
++{
++	return vcam->cfg.pixfmt_packed && fmt == vcam->cfg.pixfmt_packed;
++}
++
++static u32 vcam_bytesperline(u32 width, bool packed)
++{
++	return packed ? (width * 10) / 8 : width * 2;
++}
++
+ static int vcam_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
+ {
+ 	struct mt6739_cam_v4l2 *vcam = video_drvdata(file);
+ 
+-	if (f->index > 0)
+-		return -EINVAL;
+-	f->pixelformat = vcam->cfg.pixfmt;
+-	return 0;
++	if (f->index == 0) {
++		f->pixelformat = vcam->cfg.pixfmt;
++		return 0;
++	}
++	if (f->index == 1 && vcam->cfg.pixfmt_packed) {
++		f->pixelformat = vcam->cfg.pixfmt_packed;
++		strscpy(f->description, "10-bit Bayer MTK Packed",
++			sizeof(f->description));
++		return 0;
++	}
++	return -EINVAL;
+ }
+ 
+ static const struct mt6739_cam_mode *vcam_get_mode(struct mt6739_cam_v4l2 *vcam,
+@@ -238,23 +262,20 @@
+ }
+ 
+ static void vcam_fill_pixfmt_mode(struct mt6739_cam_v4l2 *vcam,
+-				  unsigned int idx,
++				  unsigned int idx, u32 pixfmt,
+ 				  struct v4l2_pix_format *pix)
+ {
+ 	const struct mt6739_cam_mode *m = vcam_get_mode(vcam, idx);
+-
+-	if (m) {
+-		pix->width = m->width;
+-		pix->height = m->height;
+-		pix->bytesperline = m->bytesperline;
+-		pix->sizeimage = m->sizeimage;
+-	} else {
+-		pix->width = vcam->cfg.width;
+-		pix->height = vcam->cfg.height;
+-		pix->bytesperline = vcam->cfg.bytesperline;
+-		pix->sizeimage = vcam->cfg.sizeimage;
+-	}
+-	pix->pixelformat = vcam->cfg.pixfmt;
++	bool packed = vcam_fmt_is_packed(vcam, pixfmt);
++	u32 w = m ? m->width : vcam->cfg.width;
++	u32 h = m ? m->height : vcam->cfg.height;
++	u32 bpl = vcam_bytesperline(w, packed);
++
++	pix->width = w;
++	pix->height = h;
++	pix->bytesperline = bpl;
++	pix->sizeimage = bpl * h;
++	pix->pixelformat = pixfmt;
+ 	pix->field = V4L2_FIELD_NONE;
+ 	pix->colorspace = V4L2_COLORSPACE_RAW;
+ }
+@@ -262,7 +283,7 @@
+ static void vcam_fill_pixfmt(struct mt6739_cam_v4l2 *vcam,
+ 			     struct v4l2_pix_format *pix)
+ {
+-	vcam_fill_pixfmt_mode(vcam, vcam->cur_mode, pix);
++	vcam_fill_pixfmt_mode(vcam, vcam->cur_mode, vcam->cur_pixfmt, pix);
+ }
+ 
+ static int vcam_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
+@@ -276,36 +297,48 @@
+ static int vcam_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
+ {
+ 	struct mt6739_cam_v4l2 *vcam = video_drvdata(file);
++	u32 pixfmt = vcam_is_valid_pixfmt(vcam, f->fmt.pix.pixelformat) ?
++		     f->fmt.pix.pixelformat : vcam->cfg.pixfmt;
+ 	unsigned int idx = vcam_find_mode(vcam, f->fmt.pix.width,
+ 					  f->fmt.pix.height);
+ 
+-	vcam_fill_pixfmt_mode(vcam, idx, &f->fmt.pix);
++	vcam_fill_pixfmt_mode(vcam, idx, pixfmt, &f->fmt.pix);
+ 	return 0;
+ }
+ 
+ static int vcam_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
+ {
+ 	struct mt6739_cam_v4l2 *vcam = video_drvdata(file);
++	u32 pixfmt;
++	bool packed;
+ 	unsigned int idx;
+ 	int ret;
+ 
+ 	if (vb2_is_busy(&vcam->queue))
+ 		return -EBUSY;
+ 
++	pixfmt = vcam_is_valid_pixfmt(vcam, f->fmt.pix.pixelformat) ?
++		 f->fmt.pix.pixelformat : vcam->cfg.pixfmt;
++	packed = vcam_fmt_is_packed(vcam, pixfmt);
+ 	idx = vcam_find_mode(vcam, f->fmt.pix.width, f->fmt.pix.height);
+ 	if (vcam->cfg.ops->set_mode) {
+ 		ret = vcam->cfg.ops->set_mode(vcam->cfg.priv, idx);
+ 		if (ret)
+ 			return ret;
+ 	}
+-	vcam->cur_mode = idx;
+-	if (vcam->cfg.modes && vcam->cfg.num_modes) {
+-		vcam->cfg.width = vcam->cfg.modes[idx].width;
+-		vcam->cfg.height = vcam->cfg.modes[idx].height;
+-		vcam->cfg.bytesperline = vcam->cfg.modes[idx].bytesperline;
+-		vcam->cfg.sizeimage = vcam->cfg.modes[idx].sizeimage;
++	if (vcam->cfg.ops->set_packed) {
++		ret = vcam->cfg.ops->set_packed(vcam->cfg.priv, packed);
++		if (ret)
++			return ret;
+ 	}
+-	vcam_fill_pixfmt_mode(vcam, idx, &f->fmt.pix);
++	vcam->cur_mode = idx;
++	vcam->cur_pixfmt = pixfmt;
++	vcam->cur_packed = packed;
++	vcam_fill_pixfmt_mode(vcam, idx, pixfmt, &f->fmt.pix);
++	vcam->cfg.width = f->fmt.pix.width;
++	vcam->cfg.height = f->fmt.pix.height;
++	vcam->cfg.bytesperline = f->fmt.pix.bytesperline;
++	vcam->cfg.sizeimage = f->fmt.pix.sizeimage;
+ 	return 0;
+ }
+ 
+@@ -315,7 +348,7 @@
+ 	struct mt6739_cam_v4l2 *vcam = video_drvdata(file);
+ 	const struct mt6739_cam_mode *m;
+ 
+-	if (fsize->pixel_format != vcam->cfg.pixfmt)
++	if (!vcam_is_valid_pixfmt(vcam, fsize->pixel_format))
+ 		return -EINVAL;
+ 	if (vcam->cfg.modes && vcam->cfg.num_modes) {
+ 		if (fsize->index >= vcam->cfg.num_modes)
+@@ -340,7 +373,7 @@
+ 	struct mt6739_cam_v4l2 *vcam = video_drvdata(file);
+ 	unsigned int i;
+ 
+-	if (fival->pixel_format != vcam->cfg.pixfmt || fival->index > 0)
++	if (!vcam_is_valid_pixfmt(vcam, fival->pixel_format) || fival->index > 0)
+ 		return -EINVAL;
+ 	if (vcam->cfg.modes && vcam->cfg.num_modes) {
+ 		for (i = 0; i < vcam->cfg.num_modes; i++) {
+@@ -463,6 +496,10 @@
+ 
+ 	vcam->dev = dev;
+ 	vcam->cfg = *cfg;
++	vcam->cur_pixfmt = cfg->pixfmt;
++	vcam->cur_packed = false;
++	vcam->cfg.bytesperline = vcam_bytesperline(vcam->cfg.width, false);
++	vcam->cfg.sizeimage = vcam->cfg.bytesperline * vcam->cfg.height;
+ 	mutex_init(&vcam->lock);
+ 	spin_lock_init(&vcam->buf_lock);
+ 	INIT_LIST_HEAD(&vcam->buf_list);
+diff --git a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c
+--- a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c
++++ b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c
+@@ -107,6 +107,7 @@
+ /* CAMSV values used for the GC2385 1600x1200 RAW10 stream. */
+ #define CAMSV_FMT_SEL_VAL	0x01000001
+ #define CAMSV_PAK_RAW10_1PIX	0x00000002
++#define CAMSV_PAK_UNPACKED	0x00000000
+ #define CAMSV_TG_SEN_MODE_VAL	0x00000005
+ #define CAMSV_TG_PATH_CFG_VAL	0x00001000	/* YUV_U2S_DIS */
+ #define CAMSV_TG_VF_CON_STOP	0x00001000
+@@ -263,6 +264,7 @@
+ 	u8 cap_max;
+ 
+ 	unsigned int mode_idx;
++	bool packed;
+ 	s32 hblank;
+ 	s32 vblank;
+ 	s32 dgain;
+@@ -837,21 +839,22 @@
+ 	writel(0, b + CAMSV_MODULE_EN);
+ 	writel(0, b + CAMSV_IMGO_FBC);
+ 	writel(CAMSV_FMT_SEL_VAL, b + CAMSV_FMT_SEL);
+-	writel(CAMSV_PAK_RAW10_1PIX, b + CAMSV_PAK);
++	writel(c->packed ? CAMSV_PAK_RAW10_1PIX : CAMSV_PAK_UNPACKED,
++	       b + CAMSV_PAK);
+ 	writel(CAMSV_TG_PATH_CFG_VAL, b + CAMSV_TG_PATH_CFG);
+ 	writel(CAMSV_TG_SEN_MODE_VAL & ~0x1, b + CAMSV_TG_SEN_MODE);
+ 	writel(CAMSV_TG_VF_CON_STOP, b + CAMSV_TG_VF_CON);
+ 	{
+ 		const struct mt6739_cam_mode *m = &gc2385_v4l2_modes[c->mode_idx];
++		u32 bpl = c->packed ? (m->width * 10) / 8 : m->width * 2;
+ 		u32 x0 = ((CAM_WIDTH - m->width) / 2) & ~1U;
+ 		u32 y0 = ((CAM_HEIGHT - m->height) / 2) & ~1U;
+ 
+ 		writel(((x0 + m->width) << 16) | x0, b + CAMSV_TG_GRAB_PXL);
+ 		writel(((y0 + m->height) << 16) | y0, b + CAMSV_TG_GRAB_LIN);
+-		writel(m->bytesperline - 1, b + CAMSV_IMGO_XSIZE);
++		writel(bpl - 1, b + CAMSV_IMGO_XSIZE);
+ 		writel(m->height - 1, b + CAMSV_IMGO_YSIZE);
+-		writel(CAMSV_IMGO_STRIDE_BITS | m->bytesperline,
+-		       b + CAMSV_IMGO_STRIDE);
++		writel(CAMSV_IMGO_STRIDE_BITS | bpl, b + CAMSV_IMGO_STRIDE);
+ 	}
+ 	writel(CAMSV_IMGO_CON_VAL, b + CAMSV_IMGO_CON);
+ 	writel(CAMSV_IMGO_CON2_VAL, b + CAMSV_IMGO_CON2);
+@@ -962,6 +965,16 @@
+ 	return 0;
+ }
+ 
++static int cam_v4l2_set_packed(void *priv, bool packed)
++{
++	struct mt6739_cam *c = priv;
++
++	mutex_lock(&c->lock);
++	c->packed = packed;
++	mutex_unlock(&c->lock);
++	return 0;
++}
++
+ static int cam_v4l2_set_digital_gain(void *priv, s32 val)
+ {
+ 	struct mt6739_cam *c = priv;
+@@ -1021,6 +1034,7 @@
+ 	.capture_frame    = cam_v4l2_capture_frame,
+ 	.stop_hw          = cam_v4l2_stop_hw,
+ 	.set_mode         = cam_v4l2_set_mode,
++	.set_packed       = cam_v4l2_set_packed,
+ 	.set_exposure     = cam_v4l2_set_exposure,
+ 	.set_gain         = cam_v4l2_set_gain,
+ 	.set_digital_gain = cam_v4l2_set_digital_gain,
+@@ -1326,7 +1340,8 @@
+ 			.height       = CAM_HEIGHT,
+ 			.bytesperline = CAM_BYTES_PER_LINE,
+ 			.sizeimage    = CAM_FRAME_SIZE,
+-			.pixfmt       = V4L2_PIX_FMT_SBGGR10P,
++			.pixfmt       = V4L2_PIX_FMT_SBGGR10,
++			.pixfmt_packed = V4L2_PIX_FMT_MTISP_SBGGR10,
+ 			.modes        = gc2385_v4l2_modes,
+ 			.num_modes    = ARRAY_SIZE(gc2385_v4l2_modes),
+ 			.exp_min      = 6,
+diff --git a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c
+--- a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c
++++ b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c
+@@ -107,6 +107,7 @@
+ /* CAMSV values used for the GC5025 2592x1944 RAW10 stream. */
+ #define CAMSV_FMT_SEL_VAL	0x01000001
+ #define CAMSV_PAK_RAW10_1PIX	0x00000002
++#define CAMSV_PAK_UNPACKED	0x00000000
+ #define CAMSV_TG_SEN_MODE_VAL	0x00000005
+ #define CAMSV_TG_PATH_CFG_VAL	0x00001000	/* YUV_U2S_DIS */
+ #define CAMSV_TG_VF_CON_STOP	0x00001000
+@@ -290,6 +291,7 @@
+ 	u8 cap_max;
+ 
+ 	unsigned int mode_idx;
++	bool packed;
+ 	s32 hblank;
+ 	s32 vblank;
+ 	s32 dgain;
+@@ -869,21 +871,22 @@
+ 	writel(0, b + CAMSV_MODULE_EN);
+ 	writel(0, b + CAMSV_IMGO_FBC);
+ 	writel(CAMSV_FMT_SEL_VAL, b + CAMSV_FMT_SEL);
+-	writel(CAMSV_PAK_RAW10_1PIX, b + CAMSV_PAK);
++	writel(c->packed ? CAMSV_PAK_RAW10_1PIX : CAMSV_PAK_UNPACKED,
++	       b + CAMSV_PAK);
+ 	writel(CAMSV_TG_PATH_CFG_VAL, b + CAMSV_TG_PATH_CFG);
+ 	writel(CAMSV_TG_SEN_MODE_VAL & ~0x1, b + CAMSV_TG_SEN_MODE);
+ 	writel(CAMSV_TG_VF_CON_STOP, b + CAMSV_TG_VF_CON);
+ 	{
+ 		const struct mt6739_cam_mode *m = &gc5025_v4l2_modes[c->mode_idx];
++		u32 bpl = c->packed ? (m->width * 10) / 8 : m->width * 2;
+ 		u32 x0 = ((CAM_WIDTH - m->width) / 2) & ~1U;
+ 		u32 y0 = ((CAM_HEIGHT - m->height) / 2) & ~1U;
+ 
+ 		writel(((x0 + m->width) << 16) | x0, b + CAMSV_TG_GRAB_PXL);
+ 		writel(((y0 + m->height) << 16) | y0, b + CAMSV_TG_GRAB_LIN);
+-		writel(m->bytesperline - 1, b + CAMSV_IMGO_XSIZE);
++		writel(bpl - 1, b + CAMSV_IMGO_XSIZE);
+ 		writel(m->height - 1, b + CAMSV_IMGO_YSIZE);
+-		writel(CAMSV_IMGO_STRIDE_BITS | m->bytesperline,
+-		       b + CAMSV_IMGO_STRIDE);
++		writel(CAMSV_IMGO_STRIDE_BITS | bpl, b + CAMSV_IMGO_STRIDE);
+ 	}
+ 	writel(CAMSV_IMGO_CON_VAL, b + CAMSV_IMGO_CON);
+ 	writel(CAMSV_IMGO_CON2_VAL, b + CAMSV_IMGO_CON2);
+@@ -994,6 +997,16 @@
+ 	return 0;
+ }
+ 
++static int cam_v4l2_set_packed(void *priv, bool packed)
++{
++	struct mt6739_cam *c = priv;
++
++	mutex_lock(&c->lock);
++	c->packed = packed;
++	mutex_unlock(&c->lock);
++	return 0;
++}
++
+ static int cam_v4l2_set_digital_gain(void *priv, s32 val)
+ {
+ 	struct mt6739_cam *c = priv;
+@@ -1053,6 +1066,7 @@
+ 	.capture_frame    = cam_v4l2_capture_frame,
+ 	.stop_hw          = cam_v4l2_stop_hw,
+ 	.set_mode         = cam_v4l2_set_mode,
++	.set_packed       = cam_v4l2_set_packed,
+ 	.set_exposure     = cam_v4l2_set_exposure,
+ 	.set_gain         = cam_v4l2_set_gain,
+ 	.set_digital_gain = cam_v4l2_set_digital_gain,
+@@ -1351,7 +1365,8 @@
+ 			.height       = CAM_HEIGHT,
+ 			.bytesperline = CAM_BYTES_PER_LINE,
+ 			.sizeimage    = CAM_FRAME_SIZE,
+-			.pixfmt       = V4L2_PIX_FMT_SRGGB10P,
++			.pixfmt       = V4L2_PIX_FMT_SRGGB10,
++			.pixfmt_packed = V4L2_PIX_FMT_MTISP_SRGGB10,
+ 			.modes        = gc5025_v4l2_modes,
+ 			.num_modes    = ARRAY_SIZE(gc5025_v4l2_modes),
+ 			.exp_min      = 4,
