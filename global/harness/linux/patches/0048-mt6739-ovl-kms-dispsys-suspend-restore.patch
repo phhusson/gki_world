@@ -1,0 +1,96 @@
+diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+--- a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
++++ b/drivers/gpu/drm/tiny/mt6739_ovl_kms.c
+@@ -896,16 +896,92 @@
+ };
+ MODULE_DEVICE_TABLE(of, mt6739_ovl_of_match);
+ 
++struct mt6739_disp_reg_save {
++	u32 phys;
++	u32 off;
++	u32 val;
++};
++
++static struct mt6739_disp_reg_save mt6739_disp_regs[] = {
++	/* MMSYS display pipeline muxes (OVL0 -> COLOR0 -> ... -> DSI0) */
++	{ 0x14000000, 0xf0c }, { 0x14000000, 0xf20 }, { 0x14000000, 0xf24 },
++	{ 0x14000000, 0xf30 }, { 0x14000000, 0xf4c },
++	/* DISP_RDMA0 */
++	{ 0x1400b000, 0x014 }, { 0x1400b000, 0x018 }, { 0x1400b000, 0x01c },
++	{ 0x1400b000, 0x030 }, { 0x1400b000, 0x034 }, { 0x1400b000, 0x03c },
++	{ 0x1400b000, 0x040 }, { 0x1400b000, 0x0bc }, { 0x1400b000, 0x010 },
++	/* DISP_COLOR0 (bypass + dimensions + start) */
++	{ 0x1400d000, 0x400 }, { 0x1400d000, 0x408 }, { 0x1400d000, 0x418 },
++	{ 0x1400d000, 0x41c }, { 0x1400d000, 0x420 }, { 0x1400d000, 0x434 },
++	{ 0x1400d000, 0x438 }, { 0x1400d000, 0xc08 }, { 0x1400d000, 0xc10 },
++	{ 0x1400d000, 0xc00 },
++	/* DISP_CCORR0 */
++	{ 0x1400e000, 0x030 }, { 0x1400e000, 0x020 }, { 0x1400e000, 0x00c },
++	{ 0x1400e000, 0x000 },
++	/* DISP_AAL0 */
++	{ 0x1400f000, 0x030 }, { 0x1400f000, 0x020 }, { 0x1400f000, 0x00c },
++	{ 0x1400f000, 0x000 },
++	/* DISP_GAMMA0 */
++	{ 0x14010000, 0x030 }, { 0x14010000, 0x020 }, { 0x14010000, 0x000 },
++	/* DISP_DITHER0 */
++	{ 0x14011000, 0x030 }, { 0x14011000, 0x020 }, { 0x14011000, 0x00c },
++	{ 0x14011000, 0x000 },
++	/* DISP_MUTEX0 (restore EN last) */
++	{ 0x14001000, 0x004 }, { 0x14001000, 0x02c }, { 0x14001000, 0x030 },
++	{ 0x14001000, 0x020 },
++};
++
++static void mt6739_disp_save_restore(bool restore)
++{
++	size_t i;
++	u32 cur_phys = 0;
++	void __iomem *base = NULL;
++
++	for (i = 0; i < ARRAY_SIZE(mt6739_disp_regs); i++) {
++		struct mt6739_disp_reg_save *r = &mt6739_disp_regs[i];
++
++		if (r->phys != cur_phys) {
++			if (base)
++				iounmap(base);
++			cur_phys = r->phys;
++			base = ioremap(cur_phys, 0x1000);
++		}
++		if (!base)
++			continue;
++		if (restore)
++			writel(r->val, base + r->off);
++		else
++			r->val = readl(base + r->off);
++	}
++	if (base)
++		iounmap(base);
++}
++
+ static int mt6739_ovl_suspend(struct device *dev)
+ {
+ 	struct mt6739_ovl_drm *ovl = dev_get_drvdata(dev);
+ 
++	mt6739_disp_save_restore(false);
+ 	return drm_mode_config_helper_suspend(&ovl->drm);
+ }
+ 
+ static int mt6739_ovl_resume(struct device *dev)
+ {
+ 	struct mt6739_ovl_drm *ovl = dev_get_drvdata(dev);
++	void __iomem *mmsys = ioremap(0x14000000, 0x1000);
++
++	if (mmsys) {
++		writel(0x013fb00f, mmsys + 0x108); /* MMSYS_CG_CLR0: display + GALS + DSI */
++		iounmap(mmsys);
++	}
++
++	writel_relaxed((ovl->height << 16) | ovl->width,
++		       ovl->regs + OVL_ROI_SIZE);
++	writel_relaxed(0x81000001, ovl->regs + 0x024); /* OVL_DATAPATH_CON */
++	writel_relaxed(0xff000000, ovl->regs + OVL_ROI_BGCLR);
++	writel(0x1f, ovl->regs + 0x000); /* OVL_STA/DATAPATH_CON reset default */
++	writel(1, ovl->regs + OVL_EN);
++	mt6739_disp_save_restore(true);
+ 
+ 	return drm_mode_config_helper_resume(&ovl->drm);
+ }
