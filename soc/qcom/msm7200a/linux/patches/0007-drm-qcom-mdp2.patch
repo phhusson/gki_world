@@ -53,10 +53,10 @@ index 000000000..6bdeb7018
 +obj-$(CONFIG_DRM_QCOM_MDP2) += qcom-mdp2.o
 diff --git a/drivers/gpu/drm/mdp2/qcom-mdp2.c b/drivers/gpu/drm/mdp2/qcom-mdp2.c
 new file mode 100644
-index 000000000..c23b0f5b0
+index 000000000..a374d38da
 --- /dev/null
 +++ b/drivers/gpu/drm/mdp2/qcom-mdp2.c
-@@ -0,0 +1,2095 @@
+@@ -0,0 +1,2109 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm MSM7200A MDP 3.0.7 (0x00000307) DRM/KMS driver.
@@ -478,8 +478,12 @@ index 000000000..c23b0f5b0
 +		return;
 +
 +	if (mdp->mdp_clk_gated) {
++		u32 val;
++
 +		regmap_update_bits(mdp->clkc, CLK_CTL_GLBL_CLK_ENA,
 +				   CLK_CTL_GLBL_MDP_EN, CLK_CTL_GLBL_MDP_EN);
++		regmap_read(mdp->clkc, CLK_CTL_GLBL_CLK_ENA, &val);
++		udelay(10);
 +		mdp->mdp_clk_gated = false;
 +	}
 +	if (mdp->pmdh_clk_gated) {
@@ -1725,6 +1729,16 @@ index 000000000..c23b0f5b0
 +		return;
 +	}
 +	qcom_mdp2_wait_dma_idle_locked(mdp);
++	/* Ensure MDP DMA2->PMDH output FIFO has fully drained before hibernating */
++	{
++		int j;
++
++		for (j = 0; j < 200; j++) {
++			if (!(readl(mdp->regs + MDP_DISPLAY_STATUS) & BIT(2)))
++				break;
++			udelay(10);
++		}
++	}
 +	if (mdp->pmdh) {
 +		int i;
 +
