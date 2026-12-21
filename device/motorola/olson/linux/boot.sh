@@ -1,0 +1,105 @@
+#!/bin/busybox sh
+# Motorola Razr 2019 (olson) boot hook.
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+echo "gkiw-olson: boot hook start" > /dev/kmsg
+mkdir -p /sys/kernel/debug
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+
+FW_DIR=/mnt/modem/image
+if [ -b /dev/sdf14 ]; then
+	mkdir -p /mnt/modem /lib/firmware/qcom/sdm670/olson
+	if mount -o ro /dev/sdf14 /mnt/modem 2>/dev/null && [ -d "$FW_DIR" ]; then
+		echo "gkiw-olson: mounted sdf14" > /dev/kmsg
+		for f in "$FW_DIR"/*; do
+			[ -e "$f" ] || continue
+			base=${f##*/}
+			ln -sf "$f" "/lib/firmware/qcom/sdm670/olson/$base"
+			case "$base" in
+			mba.mbn|modem.*|wlanmdsp.mbn|bdwlan.*)
+				ln -sf "$f" "/lib/firmware/$base"
+				;;
+			esac
+		done
+		echo "gkiw-olson: symlinks done" > /dev/kmsg
+		if [ -f "$FW_DIR/bdwlan.bin" ]; then
+			mkdir -p /lib/firmware/ath10k/WCN3990/hw1.0
+			ln -sf "$FW_DIR/bdwlan.bin" /lib/firmware/ath10k/WCN3990/hw1.0/board.bin
+		fi
+	fi
+fi
+
+if [ -x /bin/rmtfs ] && [ -c /dev/qcom_rmtfs_mem1 ]; then
+	mkdir -p /tmp/rmtfs
+	ln -sf /dev/sdb13 /tmp/rmtfs/modem_fs1
+	ln -sf /dev/sdb14 /tmp/rmtfs/modem_fs2
+	ln -sf /dev/sdb15 /tmp/rmtfs/modem_fsc
+	if [ -b /dev/sdf13 ]; then
+		ln -sf /dev/sdf13 /tmp/rmtfs/modem_fsg
+	elif [ -b /dev/sde13 ]; then
+		ln -sf /dev/sde13 /tmp/rmtfs/modem_fsg
+	fi
+	/bin/rmtfs -o /tmp/rmtfs &
+	echo "gkiw-olson: started rmtfs" > /dev/kmsg
+fi
+
+if [ -x /bin/tqftpserv ] && [ -d "$FW_DIR" ]; then
+	/bin/tqftpserv "$FW_DIR" &
+	echo "gkiw-olson: started tqftpserv" > /dev/kmsg
+fi
+
+# Prepare hexagonrpcd virtual rootfs from persist (sdb2) and vendor_b (sdf20)
+# so SENSORS_PD on ADSP receives registry/config files immediately on attach.
+if [ -x /bin/hexagonrpcd ]; then
+	mkdir -p /mnt/persist /mnt/vendor_part
+	[ -b /dev/sdb2 ] && mount -o ro /dev/sdb2 /mnt/persist 2>/dev/null || true
+	if [ -b /dev/sdf20 ]; then
+		mount -o ro /dev/sdf20 /mnt/vendor_part 2>/dev/null || true
+	elif [ -b /dev/sde20 ]; then
+		mount -o ro /dev/sde20 /mnt/vendor_part 2>/dev/null || true
+	fi
+	if [ -d /mnt/persist/sensors/registry ] && [ -d /mnt/vendor_part/etc/sensors/config ]; then
+		mkdir -p /tmp/hrpc/sensors /tmp/hrpc/socinfo /tmp/hrpc/acdb /tmp/hrpc/dsp/adsp
+		ln -sfn /mnt/vendor_part/etc/sensors/config /tmp/hrpc/sensors/config
+		ln -sfn /mnt/persist/sensors/registry /tmp/hrpc/sensors/registry
+		cp /mnt/vendor_part/etc/sensors/sns_reg_config /tmp/hrpc/sensors/sns_reg.conf 2>/dev/null || true
+		cp /sys/devices/soc0/soc_id /tmp/hrpc/socinfo/soc_id 2>/dev/null || true
+		cp /sys/devices/soc0/revision /tmp/hrpc/socinfo/revision 2>/dev/null || true
+		echo -n MTP > /tmp/hrpc/socinfo/hw_platform
+		echo -n Unknown > /tmp/hrpc/socinfo/platform_subtype
+		echo -n 0 > /tmp/hrpc/socinfo/platform_subtype_id
+		echo -n 65536 > /tmp/hrpc/socinfo/platform_version
+		(
+			for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+				[ -c /dev/fastrpc-adsp ] && break
+				sleep 0.5
+			done
+			if [ -c /dev/fastrpc-adsp ]; then
+				(
+					sleep 1
+					for _ in 1 2 3 4 5; do
+						/bin/hexagonrpcd -f /dev/fastrpc-adsp -d adsp -s -R /tmp/hrpc > /tmp/hrpc.log 2>&1
+						sleep 1
+					done
+				) &
+				echo "gkiw-olson: started hexagonrpcd (sensorspd)" > /dev/kmsg
+			fi
+		) &
+	fi
+fi
+
+# Start SDM710 MSS (hosting WCN3990 WiFi firmware) and ADSP/SSC once rmtfs
+# and tqftpserv have published their QRTR services.
+for r in /sys/class/remoteproc/remoteproc*; do
+	[ -e "$r/name" ] || continue
+	name=$(cat "$r/name" 2>/dev/null)
+	case "$name" in
+	4080000.remoteproc|adsp)
+		(sleep 1; [ "$(cat "$r/state" 2>/dev/null)" = "offline" ] &&
+			echo start > "$r/state" 2>/dev/null) &
+		;;
+	esac
+done
+
+echo "gkiw-olson: boot hook done" > /dev/kmsg

@@ -1,0 +1,131 @@
+# Fetch-only firmware blobs for Motorola Razr 2019 (olson, XT2000-2, SDM710).
+# Firmware is never committed to git.
+#
+# All blobs below can be extracted read-only from the phone's internal UFS
+# storage. On olson (slot B), modem_b is /dev/sdf14 and vendor_b is /dev/sdf20.
+
+firmware:
+  # --- Venus video codec (modem_b:/image/venus.*) ---
+  - purpose: Venus video codec firmware header
+    device_path: qcom/sdm670/olson/venus.mdt
+    extract_partition: modem_b
+    extract_path: image/venus.mdt
+    sha256: 118f11e9784969323810ca73592a580b62e604f2afae99f618f02e81e56da829
+
+  - purpose: Venus video codec firmware segment 0
+    device_path: qcom/sdm670/olson/venus.b00
+    extract_partition: modem_b
+    extract_path: image/venus.b00
+    sha256: 7191c63a258f225638e0d128971b3fcd7de11a07abf1ccdb93695f9f76aef931
+
+  - purpose: Venus video codec firmware segment 1
+    device_path: qcom/sdm670/olson/venus.b01
+    extract_partition: modem_b
+    extract_path: image/venus.b01
+    sha256: b570243be1461785db9fd9cf828a34498209d0897e30ce385b70eae5f212357a
+
+  - purpose: Venus video codec firmware segment 2
+    device_path: qcom/sdm670/olson/venus.b02
+    extract_partition: modem_b
+    extract_path: image/venus.b02
+    sha256: 3c9632bb5fd5d94b3d31a9e4dc8215c61ae40089240754a85a0526d306bfe46d
+
+  - purpose: Venus video codec firmware segment 3
+    device_path: qcom/sdm670/olson/venus.b03
+    extract_partition: modem_b
+    extract_path: image/venus.b03
+    sha256: dd87d8b5ce7370433ff2de068007be26df61b171126a8642a64a7a3f0af2878a
+
+  - purpose: Venus video codec firmware segment 4
+    device_path: qcom/sdm670/olson/venus.b04
+    extract_partition: modem_b
+    extract_path: image/venus.b04
+    sha256: 43b09596e1496809aaa964b34c146580f0566c86bc9d7218a1288fd15fb93424
+
+  # --- Adreno 616 GPU zap shader (vendor_b:/firmware/) ---
+  - purpose: Adreno 616 zap shader header
+    device_path: qcom/sdm670/olson/a615_zap.mdt
+    extract_partition: vendor_b
+    extract_path: firmware/a615_zap.mdt
+    sha256: 1c2d90019e2521de59bde1ef81d40f3dc571ac603b7304b27a101ce4ed5c91b9
+
+  - purpose: Adreno 616 zap shader segment 0
+    device_path: qcom/sdm670/olson/a615_zap.b00
+    extract_partition: vendor_b
+    extract_path: firmware/a615_zap.b00
+    sha256: b2975f6a4c28a98197c1d694f6e275e71b23ec7e31e32ff5d1f83fdb80a94282
+
+  - purpose: Adreno 616 zap shader segment 1
+    device_path: qcom/sdm670/olson/a615_zap.b01
+    extract_partition: vendor_b
+    extract_path: firmware/a615_zap.b01
+    sha256: 054a528ddc739b1d772e2e733f2184288d81b9f64cbecb43f97de06f6d800d88
+
+  - purpose: Adreno 616 zap shader segment 2
+    device_path: qcom/sdm670/olson/a615_zap.b02
+    extract_partition: vendor_b
+    extract_path: firmware/a615_zap.b02
+    sha256: 961a83d8819e0b88ec3de6b42f01383798d2c1da373d1b0efa0a89e3b9aceed8
+
+  # --- AW869x haptic waveform SRAM firmware (vendor_b:/firmware/) ---
+  - purpose: Awinic AW869x haptic waveform firmware
+    device_path: aw869x_haptic.bin
+    extract_partition: vendor_b
+    extract_path: firmware/aw869x_haptic.bin
+    sha256: 5e44daaf89f6514574636e3ef400d390c0753b98090dff06bfe1bc4b9b0b99e7
+
+  # --- FPC1020 fingerprint TrustZone application (modem_b:/image/fpctzappfingerprint.*) ---
+  # Packed contiguously as .mdt + .b00..b07 via soc/qcom/qsee-pack.c for QSEECOM APP_START.
+  - purpose: FPC1020 fingerprint TA metadata header
+    device_path: qcom/sdm670/olson/fpctzappfingerprint.mdt
+    extract_partition: modem_b
+    extract_path: image/fpctzappfingerprint.mdt
+    sha256: c4501e98172f444aa33e36f49175470e215f00d49ab2c279c4bfa5fc66eeccf4
+
+  - purpose: FPC1020 fingerprint TA segment 0
+    device_path: qcom/sdm670/olson/fpctzappfingerprint.b00
+    extract_partition: modem_b
+    extract_path: image/fpctzappfingerprint.b00
+    sha256: 17401a9aa56da31a82fcb3dfae5d82a10a3e175463e97c9909c1d90e15320428
+
+  - purpose: FPC1020 fingerprint TA segment 1
+    device_path: qcom/sdm670/olson/fpctzappfingerprint.b01
+    extract_partition: modem_b
+    extract_path: image/fpctzappfingerprint.b01
+    sha256: e552c3dd99f9ffd0787eb0779ec8517b21a8a4a8b126bd63b17c28422e0a811a
+
+  - purpose: FPC1020 fingerprint TA segment 2
+    device_path: qcom/sdm670/olson/fpctzappfingerprint.b02
+    extract_partition: modem_b
+    extract_path: image/fpctzappfingerprint.b02
+    sha256: 0ee9b2f2659a654203c601e0f90b46ee6fa1839833a97107e3bcac33e743ad0a
+
+  - purpose: FPC1020 fingerprint TA segment 3
+    device_path: qcom/sdm670/olson/fpctzappfingerprint.b03
+    extract_partition: modem_b
+    extract_path: image/fpctzappfingerprint.b03
+    sha256: c78510106493864166435434629567dbaa04bd879135700e149b832af3dd38a5
+
+  - purpose: FPC1020 fingerprint TA segment 4
+    device_path: qcom/sdm670/olson/fpctzappfingerprint.b04
+    extract_partition: modem_b
+    extract_path: image/fpctzappfingerprint.b04
+    sha256: e8a8a09957afba8954a3e4aaaac7aabaaefddfc580f8e32415c9a323cd799a79
+
+  - purpose: FPC1020 fingerprint TA segment 5
+    device_path: qcom/sdm670/olson/fpctzappfingerprint.b05
+    extract_partition: modem_b
+    extract_path: image/fpctzappfingerprint.b05
+    sha256: 2b3a503951d88ee68fdad857ec1d5e14ec9c4e85736b5335083dc3da4425e798
+
+  - purpose: FPC1020 fingerprint TA segment 6
+    device_path: qcom/sdm670/olson/fpctzappfingerprint.b06
+    extract_partition: modem_b
+    extract_path: image/fpctzappfingerprint.b06
+    sha256: 5808db6f7e20eea67f78e3f7b1f701619cea7f049e03e1a3595f818a7cdff748
+
+  - purpose: FPC1020 fingerprint TA segment 7
+    device_path: qcom/sdm670/olson/fpctzappfingerprint.b07
+    extract_partition: modem_b
+    extract_path: image/fpctzappfingerprint.b07
+    sha256: 8317c771cc04827817b50130f960b97759b35247274a0e043198660eae2b7800

@@ -1,0 +1,687 @@
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -748,6 +748,15 @@ config VIDEO_S5K5E9
+ 	help
+ 	  Minimal V4L2 sensor driver for Samsung S5K5E9 5MP raw camera sensor.
+ 
++config VIDEO_IMX519
++	tristate "Sony IMX519 sensor support"
++	depends on I2C && VIDEO_DEV
++	select MEDIA_CONTROLLER
++	select VIDEO_V4L2_SUBDEV_API
++	select V4L2_FWNODE
++	help
++	  Minimal V4L2 sensor driver for Sony IMX519 16MP raw camera sensor.
++
+ config VIDEO_S5K6A3
+ 	tristate "Samsung S5K6A3 sensor support"
+ 	help
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -126,6 +126,7 @@ obj-$(CONFIG_VIDEO_RJ54N1) += rj54n1cb0c.o
+ obj-$(CONFIG_VIDEO_S5C73M3) += s5c73m3/
+ obj-$(CONFIG_VIDEO_S5K5BAF) += s5k5baf.o
+ obj-$(CONFIG_VIDEO_S5K5E9) += s5k5e9.o
++obj-$(CONFIG_VIDEO_IMX519) += imx519.o
+ obj-$(CONFIG_VIDEO_S5K6A3) += s5k6a3.o
+ obj-$(CONFIG_VIDEO_SAA6588) += saa6588.o
+ obj-$(CONFIG_VIDEO_SAA6752HS) += saa6752hs.o
+diff --git a/drivers/media/i2c/imx519.c b/drivers/media/i2c/imx519.c
+new file mode 100644
+index 000000000..68c8bbcfc
+--- /dev/null
++++ b/drivers/media/i2c/imx519.c
+@@ -0,0 +1,350 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Minimal V4L2 subdev driver for Sony IMX519 (16 MP, 4656x3496, 4-lane CSI-2).
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/regulator/consumer.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-subdev.h>
++
++#include "imx519_regs.h"
++
++#define IMX519_REG_CHIP_ID	0x0016
++#define IMX519_CHIP_ID		0x0519
++#define IMX519_REG_MODE_SELECT	0x0100
++#define IMX519_REG_FRAME_COUNT	0x0005
++#define IMX519_WIDTH		4656
++#define IMX519_HEIGHT		3496
++#define IMX519_MBUS_CODE	MEDIA_BUS_FMT_SRGGB10_1X10
++#define IMX519_LINK_FREQ	600000000ULL
++
++static const char * const imx519_supply_names[] = {
++	"vio",
++	"vdig",
++	"vana",
++};
++
++struct imx519 {
++	struct i2c_client *client;
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++	struct v4l2_ctrl_handler ctrls;
++	struct clk *xclk;
++	struct gpio_desc *reset_gpio;
++	struct regulator_bulk_data supplies[ARRAY_SIZE(imx519_supply_names)];
++	bool powered;
++};
++
++static inline struct imx519 *to_imx519(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct imx519, sd);
++}
++
++static int imx519_read_reg16(struct imx519 *s, u16 reg, u16 *val)
++{
++	u8 regbuf[2] = { reg >> 8, reg & 0xff };
++	u8 valbuf[2];
++	struct i2c_msg msgs[2] = {
++		{ .addr = s->client->addr, .flags = 0, .len = 2, .buf = regbuf },
++		{ .addr = s->client->addr, .flags = I2C_M_RD, .len = 2, .buf = valbuf },
++	};
++	int ret = i2c_transfer(s->client->adapter, msgs, 2);
++
++	if (ret != 2)
++		return ret < 0 ? ret : -EIO;
++	*val = ((u16)valbuf[0] << 8) | valbuf[1];
++	return 0;
++}
++
++static int imx519_read_reg8(struct imx519 *s, u16 reg, u8 *val)
++{
++	u8 regbuf[2] = { reg >> 8, reg & 0xff };
++	struct i2c_msg msgs[2] = {
++		{ .addr = s->client->addr, .flags = 0, .len = 2, .buf = regbuf },
++		{ .addr = s->client->addr, .flags = I2C_M_RD, .len = 1, .buf = val },
++	};
++	int ret = i2c_transfer(s->client->adapter, msgs, 2);
++
++	return ret == 2 ? 0 : (ret < 0 ? ret : -EIO);
++}
++
++static int imx519_write_reg8(struct imx519 *s, u16 reg, u8 val)
++{
++	u8 buf[3] = { reg >> 8, reg & 0xff, val };
++	int ret = i2c_master_send(s->client, buf, 3);
++
++	return ret == 3 ? 0 : (ret < 0 ? ret : -EIO);
++}
++
++static int imx519_write_table(struct imx519 *s, const struct imx519_reg *regs,
++			      size_t count)
++{
++	size_t i;
++	int ret;
++
++	for (i = 0; i < count; i++) {
++		ret = imx519_write_reg8(s, regs[i].reg, regs[i].val);
++		if (ret) {
++			dev_err(&s->client->dev,
++				"write 0x%04x=0x%02x failed: %d\n",
++				regs[i].reg, regs[i].val, ret);
++			return ret;
++		}
++	}
++	return 0;
++}
++
++static int imx519_power_on(struct imx519 *s)
++{
++	int ret;
++
++	if (s->powered)
++		return 0;
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(s->supplies), s->supplies);
++	if (ret)
++		return ret;
++
++	msleep(2);
++
++	ret = clk_prepare_enable(s->xclk);
++	if (ret) {
++		regulator_bulk_disable(ARRAY_SIZE(s->supplies), s->supplies);
++		return ret;
++	}
++
++	gpiod_set_value_cansleep(s->reset_gpio, 1);
++	msleep(5);
++	gpiod_set_value_cansleep(s->reset_gpio, 0);
++	msleep(10);
++
++	s->powered = true;
++	return 0;
++}
++
++static void imx519_power_off(struct imx519 *s)
++{
++	if (!s->powered)
++		return;
++
++	gpiod_set_value_cansleep(s->reset_gpio, 1);
++	clk_disable_unprepare(s->xclk);
++	regulator_bulk_disable(ARRAY_SIZE(s->supplies), s->supplies);
++	s->powered = false;
++}
++
++static int imx519_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index > 0)
++		return -EINVAL;
++	code->code = IMX519_MBUS_CODE;
++	return 0;
++}
++
++static int imx519_enum_frame_size(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state,
++				  struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->index > 0 || fse->code != IMX519_MBUS_CODE)
++		return -EINVAL;
++	fse->min_width = fse->max_width = IMX519_WIDTH;
++	fse->min_height = fse->max_height = IMX519_HEIGHT;
++	return 0;
++}
++
++static int imx519_get_fmt(struct v4l2_subdev *sd,
++			  struct v4l2_subdev_state *state,
++			  struct v4l2_subdev_format *fmt)
++{
++	struct v4l2_mbus_framefmt *mf = &fmt->format;
++
++	mf->width = IMX519_WIDTH;
++	mf->height = IMX519_HEIGHT;
++	mf->code = IMX519_MBUS_CODE;
++	mf->field = V4L2_FIELD_NONE;
++	mf->colorspace = V4L2_COLORSPACE_RAW;
++	return 0;
++}
++
++static int imx519_set_stream(struct v4l2_subdev *sd, int enable)
++{
++	struct imx519 *s = to_imx519(sd);
++	int ret;
++
++	if (enable) {
++		ret = imx519_power_on(s);
++		if (ret)
++			return ret;
++		ret = imx519_write_table(s, imx519_init_regs,
++					 ARRAY_SIZE(imx519_init_regs));
++		if (ret)
++			goto err_off;
++		ret = imx519_write_table(s, imx519_mode_4656x3496_regs,
++					 ARRAY_SIZE(imx519_mode_4656x3496_regs));
++		if (ret)
++			goto err_off;
++		/* Sensible default exposure (2000 lines) and analog gain */
++		imx519_write_reg8(s, 0x0202, 0x07);
++		imx519_write_reg8(s, 0x0203, 0xd0);
++		imx519_write_reg8(s, 0x0204, 0x01);
++		imx519_write_reg8(s, 0x0205, 0x00);
++		ret = imx519_write_reg8(s, IMX519_REG_MODE_SELECT, 0x01);
++		if (ret)
++			goto err_off;
++		{
++			u8 mode = 0, fc1 = 0, fc2 = 0;
++
++			msleep(100);
++			imx519_read_reg8(s, IMX519_REG_MODE_SELECT, &mode);
++			imx519_read_reg8(s, IMX519_REG_FRAME_COUNT, &fc1);
++			msleep(100);
++			imx519_read_reg8(s, IMX519_REG_FRAME_COUNT, &fc2);
++			dev_info(&s->client->dev,
++				 "IMX519 streaming started (mode=0x%02x fc=%u->%u)\n",
++				 mode, fc1, fc2);
++		}
++		return 0;
++	}
++
++	imx519_write_reg8(s, IMX519_REG_MODE_SELECT, 0x00);
++	imx519_power_off(s);
++	return 0;
++
++err_off:
++	imx519_power_off(s);
++	return ret;
++}
++
++static const struct v4l2_subdev_video_ops imx519_video_ops = {
++	.s_stream = imx519_set_stream,
++};
++
++static const struct v4l2_subdev_pad_ops imx519_pad_ops = {
++	.enum_mbus_code = imx519_enum_mbus_code,
++	.enum_frame_size = imx519_enum_frame_size,
++	.get_fmt = imx519_get_fmt,
++	.set_fmt = imx519_get_fmt,
++};
++
++static const struct v4l2_subdev_ops imx519_subdev_ops = {
++	.video = &imx519_video_ops,
++	.pad = &imx519_pad_ops,
++};
++
++static const s64 imx519_link_freq[] = { IMX519_LINK_FREQ };
++
++static int imx519_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct imx519 *s;
++	u16 chip_id = 0;
++	int i, ret;
++
++	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
++	if (!s)
++		return -ENOMEM;
++
++	s->client = client;
++	s->xclk = devm_clk_get(dev, "xclk");
++	if (IS_ERR(s->xclk))
++		return dev_err_probe(dev, PTR_ERR(s->xclk), "failed to get xclk\n");
++
++	s->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(s->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(s->reset_gpio), "failed to get reset gpio\n");
++
++	for (i = 0; i < ARRAY_SIZE(imx519_supply_names); i++)
++		s->supplies[i].supply = imx519_supply_names[i];
++
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(s->supplies), s->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get regulators\n");
++
++	ret = imx519_power_on(s);
++	if (ret)
++		return dev_err_probe(dev, ret, "power on failed\n");
++
++	ret = imx519_read_reg16(s, IMX519_REG_CHIP_ID, &chip_id);
++	imx519_power_off(s);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to read chip ID\n");
++
++	if (chip_id != IMX519_CHIP_ID)
++		return dev_err_probe(dev, -ENODEV,
++				     "unexpected chip ID 0x%04x (expected 0x%04x)\n",
++				     chip_id, IMX519_CHIP_ID);
++
++	dev_info(dev, "Sony IMX519 detected (id=0x%04x)\n", chip_id);
++
++	v4l2_i2c_subdev_init(&s->sd, client, &imx519_subdev_ops);
++	s->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	s->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++
++	v4l2_ctrl_handler_init(&s->ctrls, 2);
++	v4l2_ctrl_new_int_menu(&s->ctrls, NULL, V4L2_CID_LINK_FREQ,
++			       ARRAY_SIZE(imx519_link_freq) - 1, 0,
++			       imx519_link_freq);
++	v4l2_ctrl_new_std(&s->ctrls, NULL, V4L2_CID_PIXEL_RATE,
++			  480000000, 480000000, 1, 480000000);
++	s->sd.ctrl_handler = &s->ctrls;
++	if (s->ctrls.error) {
++		ret = s->ctrls.error;
++		goto err_ctrl;
++	}
++
++	s->pad.flags = MEDIA_PAD_FL_SOURCE;
++	ret = media_entity_pads_init(&s->sd.entity, 1, &s->pad);
++	if (ret)
++		goto err_ctrl;
++
++	ret = v4l2_async_register_subdev_sensor(&s->sd);
++	if (ret)
++		goto err_entity;
++
++	return 0;
++
++err_entity:
++	media_entity_cleanup(&s->sd.entity);
++err_ctrl:
++	v4l2_ctrl_handler_free(&s->ctrls);
++	return ret;
++}
++
++static void imx519_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct imx519 *s = to_imx519(sd);
++
++	v4l2_async_unregister_subdev(sd);
++	media_entity_cleanup(&sd->entity);
++	v4l2_ctrl_handler_free(&s->ctrls);
++	imx519_power_off(s);
++}
++
++static const struct of_device_id imx519_of_match[] = {
++	{ .compatible = "sony,imx519" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, imx519_of_match);
++
++static struct i2c_driver imx519_driver = {
++	.driver = {
++		.name = "imx519",
++		.of_match_table = imx519_of_match,
++	},
++	.probe = imx519_probe,
++	.remove = imx519_remove,
++};
++module_i2c_driver(imx519_driver);
++
++MODULE_DESCRIPTION("Sony IMX519 camera sensor driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/i2c/imx519_regs.h b/drivers/media/i2c/imx519_regs.h
+new file mode 100644
+index 000000000..76e42681c
+--- /dev/null
++++ b/drivers/media/i2c/imx519_regs.h
+@@ -0,0 +1,295 @@
++/* Auto-extracted from Motorola olson sunny_imx519_dphy.bin */
++struct imx519_reg { u16 reg; u8 val; };
++
++static const struct imx519_reg imx519_init_regs[] = {
++	{ 0x0136, 0x18 },
++	{ 0x0137, 0x00 },
++	{ 0x3c7e, 0x01 },
++	{ 0x3c7f, 0x0c },
++	{ 0x3020, 0x00 },
++	{ 0x3e35, 0x01 },
++	{ 0x3f7f, 0x01 },
++	{ 0x5637, 0x11 },
++	{ 0x5657, 0x11 },
++	{ 0x5659, 0x12 },
++	{ 0x5933, 0x11 },
++	{ 0x5953, 0x11 },
++	{ 0x5955, 0x12 },
++	{ 0x5ab3, 0x11 },
++	{ 0x5ad3, 0x11 },
++	{ 0x5ad5, 0x12 },
++	{ 0x5c15, 0x2a },
++	{ 0x5c17, 0x80 },
++	{ 0x5c19, 0x31 },
++	{ 0x5c1b, 0x87 },
++	{ 0x5c25, 0x25 },
++	{ 0x5c27, 0x7b },
++	{ 0x5c29, 0x2a },
++	{ 0x5c2b, 0x80 },
++	{ 0x5c2d, 0x31 },
++	{ 0x5c2f, 0x87 },
++	{ 0x5c35, 0x2b },
++	{ 0x5c37, 0x81 },
++	{ 0x5c39, 0x31 },
++	{ 0x5c3b, 0x87 },
++	{ 0x5c45, 0x25 },
++	{ 0x5c47, 0x7b },
++	{ 0x5c49, 0x2a },
++	{ 0x5c4b, 0x80 },
++	{ 0x5c4d, 0x31 },
++	{ 0x5c4f, 0x87 },
++	{ 0x5c55, 0x2d },
++	{ 0x5c57, 0x83 },
++	{ 0x5c59, 0x32 },
++	{ 0x5c5b, 0x88 },
++	{ 0x5c65, 0x29 },
++	{ 0x5c67, 0x7f },
++	{ 0x5c69, 0x2e },
++	{ 0x5c6b, 0x84 },
++	{ 0x5c6d, 0x32 },
++	{ 0x5c6f, 0x88 },
++	{ 0x5e69, 0x04 },
++	{ 0x5f18, 0x10 },
++	{ 0x5f1a, 0x0e },
++	{ 0x5f20, 0x12 },
++	{ 0x5f22, 0x10 },
++	{ 0x5f24, 0x0e },
++	{ 0x5f28, 0x10 },
++	{ 0x5f2a, 0x0e },
++	{ 0x5f30, 0x12 },
++	{ 0x5f32, 0x10 },
++	{ 0x5f34, 0x0e },
++	{ 0x5f38, 0x0f },
++	{ 0x5f39, 0x0d },
++	{ 0x5f3c, 0x11 },
++	{ 0x5f3d, 0x0f },
++	{ 0x5f3e, 0x0d },
++	{ 0x5fd1, 0x00 },
++	{ 0x7600, 0x01 },
++	{ 0x79a0, 0x01 },
++	{ 0x79a1, 0x01 },
++	{ 0x79a2, 0x01 },
++	{ 0x79a3, 0x01 },
++	{ 0x79a4, 0x01 },
++	{ 0x79a5, 0x20 },
++	{ 0x79a9, 0x00 },
++	{ 0x79aa, 0x01 },
++	{ 0x79ad, 0x00 },
++	{ 0x79af, 0x00 },
++	{ 0x8173, 0x01 },
++	{ 0x835c, 0x01 },
++	{ 0x8a74, 0x01 },
++	{ 0x8c1f, 0x00 },
++	{ 0x8c27, 0x00 },
++	{ 0x8c3b, 0x03 },
++	{ 0x9004, 0x1a },
++	{ 0x920c, 0x6a },
++	{ 0x920d, 0x22 },
++	{ 0x920e, 0x6a },
++	{ 0x920f, 0x23 },
++	{ 0x9214, 0x6a },
++	{ 0x9215, 0x20 },
++	{ 0x9216, 0x6a },
++	{ 0x9217, 0x21 },
++	{ 0x9218, 0x63 },
++	{ 0x9219, 0x38 },
++	{ 0x921a, 0x63 },
++	{ 0x921b, 0x39 },
++	{ 0x921c, 0x63 },
++	{ 0x921d, 0x3a },
++	{ 0x921e, 0x63 },
++	{ 0x921f, 0x3b },
++	{ 0x9220, 0x63 },
++	{ 0x9221, 0x3e },
++	{ 0x9222, 0x63 },
++	{ 0x9223, 0x68 },
++	{ 0x9224, 0x63 },
++	{ 0x9225, 0x69 },
++	{ 0x9226, 0x63 },
++	{ 0x9227, 0x6a },
++	{ 0x9228, 0x63 },
++	{ 0x9229, 0x6b },
++	{ 0x922a, 0x93 },
++	{ 0x922b, 0x95 },
++	{ 0x922c, 0x93 },
++	{ 0x922d, 0x97 },
++	{ 0x922e, 0x93 },
++	{ 0x922f, 0x99 },
++	{ 0x9230, 0x93 },
++	{ 0x9231, 0xc5 },
++	{ 0x9232, 0x93 },
++	{ 0x9233, 0xc7 },
++	{ 0x9234, 0x93 },
++	{ 0x9235, 0xc9 },
++	{ 0x995c, 0x8c },
++	{ 0x995d, 0x00 },
++	{ 0x995e, 0x00 },
++	{ 0x9963, 0x64 },
++	{ 0x9964, 0x50 },
++	{ 0xaa0a, 0x26 },
++	{ 0xae03, 0x04 },
++	{ 0xae04, 0x03 },
++	{ 0xae05, 0x03 },
++	{ 0x38a4, 0x06 },
++	{ 0x38a5, 0x10 },
++	{ 0x38a6, 0x04 },
++	{ 0x38a7, 0x8d },
++	{ 0x38a8, 0x06 },
++	{ 0x38a9, 0x10 },
++	{ 0x38aa, 0x04 },
++	{ 0x38ab, 0x8d },
++	{ 0x38a3, 0x01 },
++	{ 0x38ac, 0x00 },
++	{ 0x0c12, 0x32 },
++	{ 0x0c14, 0x00 },
++	{ 0x0c15, 0x00 },
++	{ 0x0c16, 0x00 },
++	{ 0x0c17, 0x00 },
++	{ 0x0c18, 0x5d },
++	{ 0x0c19, 0xc0 },
++	{ 0x0c1a, 0x00 },
++	{ 0x0c1b, 0x01 },
++	{ 0x3e50, 0x00 },
++};
++
++static const struct imx519_reg imx519_mode_4656x3496_regs[] = {
++	{ 0x0111, 0x02 },
++	{ 0x0112, 0x0a },
++	{ 0x0113, 0x0a },
++	{ 0x0114, 0x03 },
++	{ 0x0342, 0x20 },
++	{ 0x0343, 0x80 },
++	{ 0x0340, 0x15 },
++	{ 0x0341, 0xe8 },
++	{ 0x0344, 0x00 },
++	{ 0x0345, 0x00 },
++	{ 0x0346, 0x00 },
++	{ 0x0347, 0x00 },
++	{ 0x0348, 0x12 },
++	{ 0x0349, 0x2f },
++	{ 0x034a, 0x0d },
++	{ 0x034b, 0xa7 },
++	{ 0x0220, 0x00 },
++	{ 0x0221, 0x11 },
++	{ 0x0222, 0x01 },
++	{ 0x0900, 0x00 },
++	{ 0x0901, 0x11 },
++	{ 0x0902, 0x0a },
++	{ 0x3f4c, 0x01 },
++	{ 0x3f4d, 0x01 },
++	{ 0x4254, 0x7f },
++	{ 0x0401, 0x00 },
++	{ 0x0404, 0x00 },
++	{ 0x0405, 0x10 },
++	{ 0x0408, 0x00 },
++	{ 0x0409, 0x00 },
++	{ 0x040a, 0x00 },
++	{ 0x040b, 0x00 },
++	{ 0x040c, 0x12 },
++	{ 0x040d, 0x30 },
++	{ 0x040e, 0x0d },
++	{ 0x040f, 0xa8 },
++	{ 0x034c, 0x12 },
++	{ 0x034d, 0x30 },
++	{ 0x034e, 0x0d },
++	{ 0x034f, 0xa8 },
++	{ 0x0301, 0x06 },
++	{ 0x0303, 0x02 },
++	{ 0x0305, 0x04 },
++	{ 0x0306, 0x01 },
++	{ 0x0307, 0x5e },
++	{ 0x0309, 0x0a },
++	{ 0x030b, 0x01 },
++	{ 0x030d, 0x02 },
++	{ 0x030e, 0x00 },
++	{ 0x030f, 0xc8 },
++	{ 0x0310, 0x01 },
++	{ 0x0820, 0x25 },
++	{ 0x0821, 0x80 },
++	{ 0x0822, 0x00 },
++	{ 0x0823, 0x00 },
++	{ 0x0106, 0x00 },
++	{ 0x0b00, 0x00 },
++	{ 0x3230, 0x00 },
++	{ 0x3f14, 0x01 },
++	{ 0x3f3c, 0x01 },
++	{ 0x3f0d, 0x0a },
++	{ 0x3c06, 0x01 },
++	{ 0x3c07, 0x83 },
++	{ 0x3c0a, 0x00 },
++	{ 0x3c0b, 0x00 },
++	{ 0x3f78, 0x00 },
++	{ 0x3f79, 0x30 },
++	{ 0x3f7c, 0x00 },
++	{ 0x3f7d, 0x00 },
++	{ 0x0202, 0x03 },
++	{ 0x0203, 0xe8 },
++	{ 0x0224, 0x01 },
++	{ 0x0225, 0xf4 },
++	{ 0x0204, 0x00 },
++	{ 0x0205, 0x00 },
++	{ 0x0216, 0x00 },
++	{ 0x0217, 0x00 },
++	{ 0x020e, 0x01 },
++	{ 0x020f, 0x00 },
++	{ 0x0218, 0x01 },
++	{ 0x0219, 0x00 },
++	{ 0x3e20, 0x01 },
++	{ 0x3e37, 0x01 },
++	{ 0x3912, 0x00 },
++	{ 0x3909, 0x00 },
++	{ 0x390a, 0x00 },
++	{ 0x390b, 0x01 },
++	{ 0x3902, 0x25 },
++	{ 0x3903, 0x02 },
++	{ 0x3904, 0x03 },
++	{ 0x3905, 0x00 },
++	{ 0x3906, 0x01 },
++	{ 0x3907, 0x04 },
++	{ 0x3908, 0x05 },
++	{ 0x3920, 0x76 },
++	{ 0x3921, 0x00 },
++	{ 0x3928, 0x01 },
++	{ 0x3900, 0x01 },
++	{ 0x3900, 0x01 },
++	{ 0x3920, 0x4c },
++	{ 0x3921, 0x33 },
++	{ 0x3928, 0x01 },
++	{ 0x3900, 0x01 },
++	{ 0x3900, 0x01 },
++	{ 0x3920, 0x4f },
++	{ 0x3921, 0x66 },
++	{ 0x3928, 0x01 },
++	{ 0x3900, 0x01 },
++	{ 0x3900, 0x01 },
++	{ 0x3920, 0x51 },
++	{ 0x3921, 0x08 },
++	{ 0x3928, 0x01 },
++	{ 0x3900, 0x01 },
++	{ 0x3900, 0x01 },
++	{ 0x3920, 0x52 },
++	{ 0x3921, 0x02 },
++	{ 0x3928, 0x01 },
++	{ 0x3900, 0x01 },
++	{ 0x3900, 0x01 },
++	{ 0xb6d2, 0x0a },
++	{ 0xb6d2, 0x50 },
++	{ 0x3920, 0x4e },
++	{ 0x3921, 0x0c },
++	{ 0x3928, 0x01 },
++	{ 0x3900, 0x01 },
++	{ 0x3900, 0x01 },
++	{ 0x3943, 0x00 },
++	{ 0x3900, 0x01 },
++	{ 0x3901, 0x01 },
++	{ 0x3237, 0x01 },
++	{ 0x38a4, 0x06 },
++	{ 0x38a5, 0xd2 },
++	{ 0x38a6, 0x05 },
++	{ 0x38a7, 0x1f },
++	{ 0x38a8, 0x04 },
++	{ 0x38a9, 0x8c },
++	{ 0x38aa, 0x03 },
++	{ 0x38ab, 0x8d },
++	{ 0x38b4, 0x6a },
++};

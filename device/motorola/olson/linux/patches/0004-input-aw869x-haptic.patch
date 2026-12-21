@@ -1,0 +1,326 @@
+diff --git a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
+index cc2558630..27d8f32b1 100644
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -137,6 +137,14 @@ config INPUT_AW86927
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called aw86927.
+ 
++config INPUT_AW869X_HAPTIC
++	tristate "Awinic AW869x (0x91) Haptic FF_RUMBLE Driver"
++	depends on I2C && INPUT
++	select INPUT_FF_MEMLESS
++	help
++	  Minimal FF_RUMBLE driver for Awinic AW869x (chip ID 0x91)
++	  haptic driver as used on Motorola Razr 2019 (olson).
++
+ config INPUT_BBNSM_PWRKEY
+ 	tristate "NXP BBNSM Power Key Driver"
+ 	depends on ARCH_MXC || COMPILE_TEST
+diff --git a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
+index f5ebfa9d9..0e33ccfb3 100644
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -23,6 +23,7 @@ obj-$(CONFIG_INPUT_ATI_REMOTE2)		+= ati_remote2.o
+ obj-$(CONFIG_INPUT_ATLAS_BTNS)		+= atlas_btns.o
+ obj-$(CONFIG_INPUT_ATMEL_CAPTOUCH)	+= atmel_captouch.o
+ obj-$(CONFIG_INPUT_AW86927)		+= aw86927.o
++obj-$(CONFIG_INPUT_AW869X_HAPTIC)	+= aw869x-haptic.o
+ obj-$(CONFIG_INPUT_BBNSM_PWRKEY)	+= nxp-bbnsm-pwrkey.o
+ obj-$(CONFIG_INPUT_BMA150)		+= bma150.o
+ obj-$(CONFIG_INPUT_CM109)		+= cm109.o
+diff --git a/drivers/input/misc/aw869x-haptic.c b/drivers/input/misc/aw869x-haptic.c
+new file mode 100644
+index 000000000..2b1881239
+--- /dev/null
++++ b/drivers/input/misc/aw869x-haptic.c
+@@ -0,0 +1,289 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Minimal FF_RUMBLE driver for Awinic AW869x (chip ID 0x91) LRA haptic
++ * driver as used on Motorola Razr 2019 (olson).
++ */
++
++#include <linux/delay.h>
++#include <linux/firmware.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/input.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/workqueue.h>
++
++#define AW869X_REG_ID		0x00
++#define AW869X_REG_SYSST	0x01
++#define AW869X_REG_SYSINT	0x02
++#define AW869X_REG_SYSCTRL	0x04
++#define AW869X_REG_GO		0x05
++#define AW869X_REG_WAVSEQ1	0x07
++#define AW869X_REG_WAVSEQ1_ALT	0x0c
++#define AW869X_REG_WAVSEQ2_ALT	0x0d
++#define AW869X_REG_WAVLOOP1	0x0f
++#define AW869X_REG_BASE_ADDRH	0x21
++#define AW869X_REG_BASE_ADDRL	0x22
++#define AW869X_REG_FIFO_AEH	0x23
++#define AW869X_REG_FIFO_AEL	0x24
++#define AW869X_REG_FIFO_AFH	0x25
++#define AW869X_REG_FIFO_AFL	0x26
++#define AW869X_REG_GAIN		0x34
++#define AW869X_REG_BST_CFG	0x36
++#define AW869X_REG_DRV_LEVEL	0x39
++#define AW869X_REG_RAMADDRH	0x40
++#define AW869X_REG_RAMADDRL	0x41
++#define AW869X_REG_RAMDATA	0x42
++
++#define AW869X_CHIPID_91	0x91
++#define AW869X_SYSCTRL_STANDBY	BIT(0)
++#define AW869X_SYSCTRL_RAMINIT	BIT(5)
++#define AW869X_FW_NAME		"aw869x_haptic.bin"
++
++struct aw869x_haptic {
++	struct i2c_client *client;
++	struct input_dev *input;
++	struct gpio_desc *reset_gpio;
++	struct work_struct work;
++	struct mutex lock;
++	bool ram_loaded;
++	u16 magnitude;
++};
++
++static int aw869x_wr(struct i2c_client *client, u8 reg, u8 val)
++{
++	return i2c_smbus_write_byte_data(client, reg, val);
++}
++
++static int aw869x_rd(struct i2c_client *client, u8 reg)
++{
++	return i2c_smbus_read_byte_data(client, reg);
++}
++
++static int aw869x_write_ram(struct aw869x_haptic *h, const struct firmware *fw)
++{
++	const u8 *ram;
++	size_t rlen, i;
++	u16 base, af;
++	int sc;
++
++	if (fw->size < 8)
++		return -EINVAL;
++
++	ram = fw->data + 4;
++	rlen = fw->size - 4;
++	base = ((u16)fw->data[2] << 8) | fw->data[3];
++	if (!base)
++		base = 0x1000;
++	af = base - (base >> 2);
++
++	sc = aw869x_rd(h->client, AW869X_REG_SYSCTRL);
++	if (sc < 0)
++		return sc;
++	aw869x_wr(h->client, AW869X_REG_SYSCTRL, (sc & ~AW869X_SYSCTRL_STANDBY) | AW869X_SYSCTRL_STANDBY);
++	usleep_range(2000, 3000);
++	aw869x_wr(h->client, AW869X_REG_SYSCTRL, (sc & ~AW869X_SYSCTRL_RAMINIT) | AW869X_SYSCTRL_RAMINIT);
++
++	aw869x_wr(h->client, AW869X_REG_BASE_ADDRH, base >> 8);
++	aw869x_wr(h->client, AW869X_REG_BASE_ADDRL, base & 0xff);
++	aw869x_wr(h->client, AW869X_REG_FIFO_AEH, (base >> 10) & 0xff);
++	aw869x_wr(h->client, AW869X_REG_FIFO_AEL, (base >> 2) & 0xff);
++	aw869x_wr(h->client, AW869X_REG_FIFO_AFH, af >> 8);
++	aw869x_wr(h->client, AW869X_REG_FIFO_AFL, af & 0xff);
++	aw869x_wr(h->client, AW869X_REG_RAMADDRH, base >> 8);
++	aw869x_wr(h->client, AW869X_REG_RAMADDRL, base & 0xff);
++
++	for (i = 0; i < rlen; i++)
++		aw869x_wr(h->client, AW869X_REG_RAMDATA, ram[i]);
++
++	sc = aw869x_rd(h->client, AW869X_REG_SYSCTRL);
++	if (sc >= 0)
++		aw869x_wr(h->client, AW869X_REG_SYSCTRL, sc & ~AW869X_SYSCTRL_RAMINIT);
++
++	h->ram_loaded = true;
++	dev_info(&h->client->dev, "loaded %zu bytes SRAM (base=0x%04x)\n", rlen, base);
++	return 0;
++}
++
++static int aw869x_load_ram(struct aw869x_haptic *h)
++{
++	const struct firmware *fw;
++	int ret;
++
++	ret = request_firmware(&fw, AW869X_FW_NAME, &h->client->dev);
++	if (ret) {
++		dev_warn(&h->client->dev, "failed to load %s: %d\n",
++			 AW869X_FW_NAME, ret);
++		return ret;
++	}
++
++	ret = aw869x_write_ram(h, fw);
++	release_firmware(fw);
++	return ret;
++}
++
++static void aw869x_fw_cb(const struct firmware *fw, void *ctx)
++{
++	struct aw869x_haptic *h = ctx;
++
++	if (!fw) {
++		dev_warn(&h->client->dev, "async load of %s failed\n",
++			 AW869X_FW_NAME);
++		return;
++	}
++
++	mutex_lock(&h->lock);
++	if (!h->ram_loaded)
++		aw869x_write_ram(h, fw);
++	mutex_unlock(&h->lock);
++	release_firmware(fw);
++}
++
++static void aw869x_work_fn(struct work_struct *work)
++{
++	struct aw869x_haptic *h = container_of(work, struct aw869x_haptic, work);
++	u16 mag;
++
++	mutex_lock(&h->lock);
++	mag = h->magnitude;
++
++	if (!mag) {
++		aw869x_wr(h->client, AW869X_REG_GO, 0x00);
++		aw869x_wr(h->client, AW869X_REG_SYSCTRL, 0x05);
++		mutex_unlock(&h->lock);
++		return;
++	}
++
++	if (!h->ram_loaded && aw869x_load_ram(h)) {
++		mutex_unlock(&h->lock);
++		return;
++	}
++
++	/* Scale 16-bit FF magnitude to AW869x drive level 0x00..0x3f. */
++	aw869x_wr(h->client, AW869X_REG_SYSCTRL, 0x00);
++	aw869x_wr(h->client, AW869X_REG_WAVSEQ1, 0x02);
++	aw869x_wr(h->client, AW869X_REG_WAVSEQ1_ALT, 0x02);
++	aw869x_wr(h->client, AW869X_REG_WAVSEQ2_ALT, 0x00);
++	aw869x_wr(h->client, AW869X_REG_WAVLOOP1, 0x0f);
++	aw869x_wr(h->client, AW869X_REG_GAIN, 0x7f);
++	aw869x_wr(h->client, AW869X_REG_BST_CFG, 0x01);
++	aw869x_wr(h->client, AW869X_REG_DRV_LEVEL, (mag * 0x3fU) / 0xffffU);
++	aw869x_rd(h->client, AW869X_REG_SYSINT);
++	aw869x_wr(h->client, AW869X_REG_GO, 0x01);
++	mutex_unlock(&h->lock);
++}
++
++static int aw869x_play(struct input_dev *dev, void *data, struct ff_effect *effect)
++{
++	struct aw869x_haptic *h = input_get_drvdata(dev);
++	u32 mag;
++
++	if (effect->type != FF_RUMBLE)
++		return 0;
++
++	mag = max(effect->u.rumble.strong_magnitude,
++		  effect->u.rumble.weak_magnitude);
++	h->magnitude = mag;
++	schedule_work(&h->work);
++	return 0;
++}
++
++static void aw869x_close(struct input_dev *dev)
++{
++	struct aw869x_haptic *h = input_get_drvdata(dev);
++
++	cancel_work_sync(&h->work);
++	mutex_lock(&h->lock);
++	aw869x_wr(h->client, AW869X_REG_GO, 0x00);
++	aw869x_wr(h->client, AW869X_REG_SYSCTRL, 0x05);
++	mutex_unlock(&h->lock);
++}
++
++static int aw869x_probe(struct i2c_client *client)
++{
++	struct aw869x_haptic *h;
++	int id, ret;
++
++	h = devm_kzalloc(&client->dev, sizeof(*h), GFP_KERNEL);
++	if (!h)
++		return -ENOMEM;
++
++	h->client = client;
++	mutex_init(&h->lock);
++	INIT_WORK(&h->work, aw869x_work_fn);
++	i2c_set_clientdata(client, h);
++
++	h->reset_gpio = devm_gpiod_get_optional(&client->dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(h->reset_gpio))
++		return PTR_ERR(h->reset_gpio);
++	if (h->reset_gpio) {
++		gpiod_set_value_cansleep(h->reset_gpio, 0);
++		usleep_range(1000, 2000);
++		gpiod_set_value_cansleep(h->reset_gpio, 1);
++		usleep_range(3500, 4500);
++	}
++
++	id = aw869x_rd(client, AW869X_REG_ID);
++	if (id < 0)
++		return id;
++	if (id != AW869X_CHIPID_91)
++		dev_warn(&client->dev, "unexpected chip ID 0x%02x\n", id);
++	else
++		dev_info(&client->dev, "AW869x haptic (id=0x%02x) ready\n", id);
++
++	h->input = devm_input_allocate_device(&client->dev);
++	if (!h->input)
++		return -ENOMEM;
++
++	h->input->name = "aw869x-haptic";
++	h->input->id.bustype = BUS_I2C;
++	h->input->dev.parent = &client->dev;
++	h->input->close = aw869x_close;
++	input_set_drvdata(h->input, h);
++	input_set_capability(h->input, EV_FF, FF_RUMBLE);
++
++	ret = input_ff_create_memless(h->input, NULL, aw869x_play);
++	if (ret)
++		return ret;
++
++	ret = input_register_device(h->input);
++	if (ret)
++		return ret;
++
++	ret = request_firmware_nowait(THIS_MODULE, FW_ACTION_UEVENT,
++				      AW869X_FW_NAME, &client->dev,
++				      GFP_KERNEL, h, aw869x_fw_cb);
++	if (ret)
++		dev_warn(&client->dev, "request_firmware_nowait failed: %d\n", ret);
++
++	return 0;
++}
++
++static void aw869x_remove(struct i2c_client *client)
++{
++	struct aw869x_haptic *h = i2c_get_clientdata(client);
++
++	cancel_work_sync(&h->work);
++	aw869x_wr(client, AW869X_REG_GO, 0x00);
++	aw869x_wr(client, AW869X_REG_SYSCTRL, 0x05);
++}
++
++static const struct of_device_id aw869x_of_match[] = {
++	{ .compatible = "awinic,aw869x-haptic" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, aw869x_of_match);
++
++static struct i2c_driver aw869x_driver = {
++	.driver = {
++		.name = "aw869x-haptic",
++		.of_match_table = aw869x_of_match,
++	},
++	.probe = aw869x_probe,
++	.remove = aw869x_remove,
++};
++module_i2c_driver(aw869x_driver);
++
++MODULE_DESCRIPTION("Minimal FF_RUMBLE driver for Awinic AW869x haptic");
++MODULE_LICENSE("GPL");

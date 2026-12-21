@@ -1,0 +1,25 @@
+diff --git a/drivers/power/supply/max17042_battery.c b/drivers/power/supply/max17042_battery.c
+index ad7e3b5b1..628b27006 100644
+--- a/drivers/power/supply/max17042_battery.c
++++ b/drivers/power/supply/max17042_battery.c
+@@ -1088,6 +1088,20 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
+ 		regmap_write(chip->regmap, MAX17042_LearnCFG, 0x0007);
+ 	}
+ 
++	if (device_property_present(dev, "label")) {
++		const char *psy_name = NULL;
++		struct power_supply_desc *desc;
++
++		if (!device_property_read_string(dev, "label", &psy_name)) {
++			desc = devm_kmemdup(dev, max17042_desc, sizeof(*desc),
++					    GFP_KERNEL);
++			if (!desc)
++				return -ENOMEM;
++			desc->name = psy_name;
++			max17042_desc = desc;
++		}
++	}
++
+ 	chip->battery = devm_power_supply_register(dev, max17042_desc,
+ 						   &psy_cfg);
+ 	if (IS_ERR(chip->battery)) {

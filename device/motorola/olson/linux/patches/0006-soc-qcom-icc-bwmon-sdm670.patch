@@ -1,0 +1,31 @@
+diff --git a/drivers/soc/qcom/icc-bwmon.c b/drivers/soc/qcom/icc-bwmon.c
+index 597f9025e..3cc273de6 100644
+--- a/drivers/soc/qcom/icc-bwmon.c
++++ b/drivers/soc/qcom/icc-bwmon.c
+@@ -827,6 +827,18 @@ static const struct icc_bwmon_data msm8998_bwmon_data = {
+ 	.global_regmap_cfg = &msm8998_bwmon_global_regmap_cfg,
+ };
+ 
++static const struct icc_bwmon_data sdm670_bwmon_data = {
++	.sample_ms = 4,
++	.count_unit_kb = 64,
++	.zone1_thres_count = 16,
++	.zone3_thres_count = 1,
++	.quirks = BWMON_HAS_GLOBAL_IRQ,
++	.regmap_fields = msm8998_bwmon_reg_fields,
++	.regmap_cfg = &msm8998_bwmon_regmap_cfg,
++	.global_regmap_fields = msm8998_bwmon_global_reg_fields,
++	.global_regmap_cfg = &msm8998_bwmon_global_regmap_cfg,
++};
++
+ static const struct icc_bwmon_data sdm845_cpu_bwmon_data = {
+ 	.sample_ms = 4,
+ 	.count_unit_kb = 64,
+@@ -859,6 +871,7 @@ static const struct icc_bwmon_data sc7280_llcc_bwmon_data = {
+ static const struct of_device_id bwmon_of_match[] = {
+ 	/* BWMONv4, separate monitor and global register spaces */
+ 	{ .compatible = "qcom,msm8998-bwmon", .data = &msm8998_bwmon_data },
++	{ .compatible = "qcom,sdm670-bwmon", .data = &sdm670_bwmon_data },
+ 	/* BWMONv4, unified register space */
+ 	{ .compatible = "qcom,sdm845-bwmon", .data = &sdm845_cpu_bwmon_data },
+ 	/* BWMONv5 */

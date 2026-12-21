@@ -1,0 +1,560 @@
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+index 967265ed6..ac38598b9 100644
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -67,6 +67,24 @@ config DRM_PANEL_BOE_HIMAX8279D
+ 	  24 bit RGB per pixel. It provides a MIPI DSI interface to
+ 	  the host and has a built-in LED backlight.
+ 
++config DRM_PANEL_BOE_OLSON_INNER
++	tristate "Motorola Razr 2019 (olson) inner BOE 876x2142 panel"
++	depends on OF
++	depends on DRM_MIPI_DSI
++	depends on BACKLIGHT_CLASS_DEVICE
++	help
++	  Say Y here to enable support for the BOE 6.2" foldable OLED
++	  DSI command mode inner panel on Motorola Razr 2019 (olson).
++
++config DRM_PANEL_BOE_OLSON_OUTER
++	tristate "Motorola Razr 2019 (olson) outer BOE 800x600 panel"
++	depends on OF
++	depends on DRM_MIPI_DSI
++	depends on BACKLIGHT_CLASS_DEVICE
++	help
++	  Say Y here to enable support for the BOE 2.69" 800x600 DSI
++	  command mode outer Quick View panel on Motorola Razr 2019 (olson).
++
+ config DRM_PANEL_BOE_TD4320
+ 	tristate "BOE TD4320 DSI panel"
+ 	depends on OF
+diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+index 3615a761b..9463ab6de 100644
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -72,6 +72,8 @@ obj-$(CONFIG_DRM_PANEL_RENESAS_R69328) += panel-renesas-r69328.o
+ obj-$(CONFIG_DRM_PANEL_RONBO_RB070D30) += panel-ronbo-rb070d30.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_AMS581VF01) += panel-samsung-ams581vf01.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_AMS639RQ08) += panel-samsung-ams639rq08.o
++obj-$(CONFIG_DRM_PANEL_BOE_OLSON_INNER) += panel-boe-olson-inner.o
++obj-$(CONFIG_DRM_PANEL_BOE_OLSON_OUTER) += panel-boe-olson-outer.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_ATNA33XC20) += panel-samsung-atna33xc20.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_DB7430) += panel-samsung-db7430.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_LD9040) += panel-samsung-ld9040.o
+diff --git a/drivers/gpu/drm/panel/panel-boe-olson-inner.c b/drivers/gpu/drm/panel/panel-boe-olson-inner.c
+new file mode 100644
+index 000000000..266e39907
+--- /dev/null
++++ b/drivers/gpu/drm/panel/panel-boe-olson-inner.c
+@@ -0,0 +1,254 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Motorola Razr 2019 (olson) inner foldable OLED display panel driver.
++ * Panel: mipi_mot_cmd_boe_876x2142_620 (BOE 6.2", 1080x2142 timing / 876x2142
++ * visible, 4-lane DSI command mode).
++ */
++
++#include <linux/backlight.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regulator/consumer.h>
++
++#include <video/mipi_display.h>
++
++#include <drm/drm_mipi_dsi.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_panel.h>
++
++struct boe_olson_inner {
++	struct drm_panel panel;
++	struct mipi_dsi_device *dsi;
++	struct regulator_bulk_data supplies[2];
++	struct gpio_desc *reset_gpio;
++};
++
++static inline struct boe_olson_inner *to_boe_olson_inner(struct drm_panel *panel)
++{
++	return container_of(panel, struct boe_olson_inner, panel);
++}
++
++static void boe_olson_inner_reset(struct boe_olson_inner *ctx)
++{
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	msleep(11);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	usleep_range(1000, 2000);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	usleep_range(1000, 2000);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	msleep(21);
++}
++
++static int boe_olson_inner_on(struct boe_olson_inner *ctx)
++{
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0xd0);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x99, 0x00);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x40);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9a, 0x00);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
++
++	mipi_dsi_dcs_set_tear_on_multi(&dsi_ctx, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x5e, 0x01);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xc2, 0x08);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x20);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_POWER_SAVE, 0x00);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS, 0x00, 0x00);
++
++	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
++	mipi_dsi_msleep(&dsi_ctx, 120);
++	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
++
++	return dsi_ctx.accum_err;
++}
++
++static int boe_olson_inner_prepare(struct drm_panel *panel)
++{
++	struct boe_olson_inner *ctx = to_boe_olson_inner(panel);
++	int ret;
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++	if (ret)
++		return ret;
++
++	boe_olson_inner_reset(ctx);
++
++	ret = boe_olson_inner_on(ctx);
++	if (ret < 0) {
++		gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++		regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++	}
++
++	return ret;
++}
++
++static int boe_olson_inner_unprepare(struct drm_panel *panel)
++{
++	struct boe_olson_inner *ctx = to_boe_olson_inner(panel);
++
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++
++	return 0;
++}
++
++static int boe_olson_inner_disable(struct drm_panel *panel)
++{
++	struct boe_olson_inner *ctx = to_boe_olson_inner(panel);
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++
++	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
++	mipi_dsi_msleep(&dsi_ctx, 35);
++	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
++	mipi_dsi_msleep(&dsi_ctx, 120);
++
++	return dsi_ctx.accum_err;
++}
++
++static const struct drm_display_mode boe_olson_inner_mode = {
++	.clock = (1080 + 44 + 12 + 32) * (2142 + 8 + 4 + 4) * 60 / 1000,
++	.hdisplay = 1080,
++	.hsync_start = 1080 + 44,
++	.hsync_end = 1080 + 44 + 12,
++	.htotal = 1080 + 44 + 12 + 32,
++	.vdisplay = 2142,
++	.vsync_start = 2142 + 8,
++	.vsync_end = 2142 + 8 + 4,
++	.vtotal = 2142 + 8 + 4 + 4,
++	.width_mm = 62,
++	.height_mm = 172,
++};
++
++static int boe_olson_inner_get_modes(struct drm_panel *panel,
++				     struct drm_connector *connector)
++{
++	struct drm_display_mode *mode;
++
++	mode = drm_mode_duplicate(connector->dev, &boe_olson_inner_mode);
++	if (!mode)
++		return -ENOMEM;
++
++	drm_mode_set_name(mode);
++	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
++	connector->display_info.width_mm = mode->width_mm;
++	connector->display_info.height_mm = mode->height_mm;
++	drm_mode_probed_add(connector, mode);
++
++	return 1;
++}
++
++static const struct drm_panel_funcs boe_olson_inner_funcs = {
++	.prepare = boe_olson_inner_prepare,
++	.unprepare = boe_olson_inner_unprepare,
++	.disable = boe_olson_inner_disable,
++	.get_modes = boe_olson_inner_get_modes,
++};
++
++static int boe_olson_inner_bl_update_status(struct backlight_device *bl)
++{
++	struct mipi_dsi_device *dsi = bl_get_data(bl);
++	u16 brightness = backlight_get_brightness(bl);
++
++	return mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
++}
++
++static const struct backlight_ops boe_olson_inner_bl_ops = {
++	.update_status = boe_olson_inner_bl_update_status,
++};
++
++static struct backlight_device *
++boe_olson_inner_create_backlight(struct mipi_dsi_device *dsi)
++{
++	struct device *dev = &dsi->dev;
++	const struct backlight_properties props = {
++		.type = BACKLIGHT_RAW,
++		.brightness = 2000,
++		.max_brightness = 0x0d7a,
++	};
++
++	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
++					      &boe_olson_inner_bl_ops, &props);
++}
++
++static int boe_olson_inner_probe(struct mipi_dsi_device *dsi)
++{
++	struct device *dev = &dsi->dev;
++	struct boe_olson_inner *ctx;
++	int ret;
++
++	ctx = devm_drm_panel_alloc(dev, struct boe_olson_inner, panel,
++				   &boe_olson_inner_funcs,
++				   DRM_MODE_CONNECTOR_DSI);
++	if (IS_ERR(ctx))
++		return PTR_ERR(ctx);
++
++	ctx->supplies[0].supply = "vci";
++	ctx->supplies[1].supply = "vio";
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(ctx->supplies),
++				      ctx->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get regulators\n");
++
++	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(ctx->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
++				     "failed to get reset-gpios\n");
++
++	ctx->dsi = dsi;
++	mipi_dsi_set_drvdata(dsi, ctx);
++
++	dsi->lanes = 4;
++	dsi->format = MIPI_DSI_FMT_RGB888;
++	dsi->mode_flags = MIPI_DSI_MODE_LPM | MIPI_DSI_CLOCK_NON_CONTINUOUS;
++
++	ctx->panel.backlight = boe_olson_inner_create_backlight(dsi);
++	if (IS_ERR(ctx->panel.backlight))
++		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
++				     "failed to create backlight\n");
++
++	ctx->panel.prepare_prev_first = true;
++	drm_panel_add(&ctx->panel);
++
++	ret = mipi_dsi_attach(dsi);
++	if (ret < 0) {
++		drm_panel_remove(&ctx->panel);
++		return dev_err_probe(dev, ret, "failed to attach to DSI host\n");
++	}
++
++	return 0;
++}
++
++static void boe_olson_inner_remove(struct mipi_dsi_device *dsi)
++{
++	struct boe_olson_inner *ctx = mipi_dsi_get_drvdata(dsi);
++	int ret;
++
++	ret = mipi_dsi_detach(dsi);
++	if (ret < 0)
++		dev_err(&dsi->dev, "failed to detach from DSI host: %d\n", ret);
++
++	drm_panel_remove(&ctx->panel);
++}
++
++static const struct of_device_id boe_olson_inner_of_match[] = {
++	{ .compatible = "motorola,olson-boe-inner" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, boe_olson_inner_of_match);
++
++static struct mipi_dsi_driver boe_olson_inner_driver = {
++	.probe = boe_olson_inner_probe,
++	.remove = boe_olson_inner_remove,
++	.driver = {
++		.name = "panel-boe-olson-inner",
++		.of_match_table = boe_olson_inner_of_match,
++	},
++};
++module_mipi_dsi_driver(boe_olson_inner_driver);
++
++MODULE_DESCRIPTION("Motorola Razr 2019 (olson) inner BOE 876x2142 DSI panel");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/gpu/drm/panel/panel-boe-olson-outer.c b/drivers/gpu/drm/panel/panel-boe-olson-outer.c
+new file mode 100644
+index 000000000..1220b0b4d
+--- /dev/null
++++ b/drivers/gpu/drm/panel/panel-boe-olson-outer.c
+@@ -0,0 +1,252 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Motorola Razr 2019 (olson) outer Quick View display panel driver.
++ * Panel: mipi_mot_cmd_boe_800x600_269 (BOE 2.69", 800x600, 2-lane DSI cmd mode).
++ */
++
++#include <linux/backlight.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regulator/consumer.h>
++
++#include <video/mipi_display.h>
++
++#include <drm/drm_mipi_dsi.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_panel.h>
++
++struct boe_olson_outer {
++	struct drm_panel panel;
++	struct mipi_dsi_device *dsi;
++	struct regulator_bulk_data supplies[2];
++	struct gpio_desc *reset_gpio;
++};
++
++static inline struct boe_olson_outer *to_boe_olson_outer(struct drm_panel *panel)
++{
++	return container_of(panel, struct boe_olson_outer, panel);
++}
++
++static void boe_olson_outer_reset(struct boe_olson_outer *ctx)
++{
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	usleep_range(2000, 3000);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	msleep(35);
++}
++
++static int boe_olson_outer_on(struct boe_olson_outer *ctx)
++{
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x40);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x24, 0x50);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x47, 0x13);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x50);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xc0, 0x20);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x60);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x95, 0xce);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
++
++	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
++	mipi_dsi_msleep(&dsi_ctx, 120);
++
++	mipi_dsi_dcs_set_tear_on_multi(&dsi_ctx, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x20);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS, 0x00);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_POWER_SAVE, 0x00);
++
++	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
++
++	return dsi_ctx.accum_err;
++}
++
++static int boe_olson_outer_prepare(struct drm_panel *panel)
++{
++	struct boe_olson_outer *ctx = to_boe_olson_outer(panel);
++	int ret;
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++	if (ret)
++		return ret;
++
++	boe_olson_outer_reset(ctx);
++
++	ret = boe_olson_outer_on(ctx);
++	if (ret < 0) {
++		gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++		regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++	}
++
++	return ret;
++}
++
++static int boe_olson_outer_unprepare(struct drm_panel *panel)
++{
++	struct boe_olson_outer *ctx = to_boe_olson_outer(panel);
++
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++
++	return 0;
++}
++
++static int boe_olson_outer_disable(struct drm_panel *panel)
++{
++	struct boe_olson_outer *ctx = to_boe_olson_outer(panel);
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++
++	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
++	mipi_dsi_msleep(&dsi_ctx, 35);
++	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
++	mipi_dsi_msleep(&dsi_ctx, 120);
++
++	return dsi_ctx.accum_err;
++}
++
++static const struct drm_display_mode boe_olson_outer_mode = {
++	.clock = (800 + 44 + 12 + 32) * (600 + 8 + 4 + 4) * 60 / 1000,
++	.hdisplay = 800,
++	.hsync_start = 800 + 44,
++	.hsync_end = 800 + 44 + 12,
++	.htotal = 800 + 44 + 12 + 32,
++	.vdisplay = 600,
++	.vsync_start = 600 + 8,
++	.vsync_end = 600 + 8 + 4,
++	.vtotal = 600 + 8 + 4 + 4,
++	.width_mm = 55,
++	.height_mm = 41,
++};
++
++static int boe_olson_outer_get_modes(struct drm_panel *panel,
++				     struct drm_connector *connector)
++{
++	struct drm_display_mode *mode;
++
++	mode = drm_mode_duplicate(connector->dev, &boe_olson_outer_mode);
++	if (!mode)
++		return -ENOMEM;
++
++	drm_mode_set_name(mode);
++	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
++	connector->display_info.width_mm = mode->width_mm;
++	connector->display_info.height_mm = mode->height_mm;
++	drm_mode_probed_add(connector, mode);
++
++	return 1;
++}
++
++static const struct drm_panel_funcs boe_olson_outer_funcs = {
++	.prepare = boe_olson_outer_prepare,
++	.unprepare = boe_olson_outer_unprepare,
++	.disable = boe_olson_outer_disable,
++	.get_modes = boe_olson_outer_get_modes,
++};
++
++static int boe_olson_outer_bl_update_status(struct backlight_device *bl)
++{
++	struct mipi_dsi_device *dsi = bl_get_data(bl);
++	u8 brightness = backlight_get_brightness(bl);
++
++	return mipi_dsi_dcs_write(dsi, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
++				  &brightness, 1);
++}
++
++static const struct backlight_ops boe_olson_outer_bl_ops = {
++	.update_status = boe_olson_outer_bl_update_status,
++};
++
++static struct backlight_device *
++boe_olson_outer_create_backlight(struct mipi_dsi_device *dsi)
++{
++	struct device *dev = &dsi->dev;
++	const struct backlight_properties props = {
++		.type = BACKLIGHT_RAW,
++		.brightness = 200,
++		.max_brightness = 255,
++	};
++
++	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
++					      &boe_olson_outer_bl_ops, &props);
++}
++
++static int boe_olson_outer_probe(struct mipi_dsi_device *dsi)
++{
++	struct device *dev = &dsi->dev;
++	struct boe_olson_outer *ctx;
++	int ret;
++
++	ctx = devm_drm_panel_alloc(dev, struct boe_olson_outer, panel,
++				   &boe_olson_outer_funcs,
++				   DRM_MODE_CONNECTOR_DSI);
++	if (IS_ERR(ctx))
++		return PTR_ERR(ctx);
++
++	ctx->supplies[0].supply = "vci";
++	ctx->supplies[1].supply = "vio";
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(ctx->supplies),
++				      ctx->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get regulators\n");
++
++	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(ctx->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
++				     "failed to get reset-gpios\n");
++
++	ctx->dsi = dsi;
++	mipi_dsi_set_drvdata(dsi, ctx);
++
++	dsi->lanes = 2;
++	dsi->format = MIPI_DSI_FMT_RGB888;
++	dsi->mode_flags = MIPI_DSI_MODE_LPM | MIPI_DSI_CLOCK_NON_CONTINUOUS;
++
++	ctx->panel.backlight = boe_olson_outer_create_backlight(dsi);
++	if (IS_ERR(ctx->panel.backlight))
++		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
++				     "failed to create backlight\n");
++
++	ctx->panel.prepare_prev_first = true;
++	drm_panel_add(&ctx->panel);
++
++	ret = mipi_dsi_attach(dsi);
++	if (ret < 0) {
++		drm_panel_remove(&ctx->panel);
++		return dev_err_probe(dev, ret, "failed to attach to DSI host\n");
++	}
++
++	return 0;
++}
++
++static void boe_olson_outer_remove(struct mipi_dsi_device *dsi)
++{
++	struct boe_olson_outer *ctx = mipi_dsi_get_drvdata(dsi);
++	int ret;
++
++	ret = mipi_dsi_detach(dsi);
++	if (ret < 0)
++		dev_err(&dsi->dev, "failed to detach from DSI host: %d\n", ret);
++
++	drm_panel_remove(&ctx->panel);
++}
++
++static const struct of_device_id boe_olson_outer_of_match[] = {
++	{ .compatible = "motorola,olson-boe-outer" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, boe_olson_outer_of_match);
++
++static struct mipi_dsi_driver boe_olson_outer_driver = {
++	.probe = boe_olson_outer_probe,
++	.remove = boe_olson_outer_remove,
++	.driver = {
++		.name = "panel-boe-olson-outer",
++		.of_match_table = boe_olson_outer_of_match,
++	},
++};
++module_mipi_dsi_driver(boe_olson_outer_driver);
++
++MODULE_DESCRIPTION("Motorola Razr 2019 (olson) outer BOE 800x600 DSI panel");
++MODULE_LICENSE("GPL");

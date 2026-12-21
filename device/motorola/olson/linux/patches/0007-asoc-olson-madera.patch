@@ -1,0 +1,410 @@
+diff --git a/sound/soc/qcom/Kconfig b/sound/soc/qcom/Kconfig
+index e6e24f3b9..ebcf0583f 100644
+--- a/sound/soc/qcom/Kconfig
++++ b/sound/soc/qcom/Kconfig
+@@ -252,4 +252,13 @@ config SND_SOC_X1E80100
+ 	  X1E80100 SoC-based systems.
+ 	  Say Y or M if you want to use audio device on this SoCs.
+ 
++config SND_SOC_OLSON_MADERA
++	tristate "ASoC Machine driver for Motorola Razr 2019 (olson)"
++	depends on QCOM_APR && SLIMBUS && MFD_CS47L90
++	select SND_SOC_QDSP6
++	select SND_SOC_CS47L90
++	help
++	  Minimal ASoC machine driver for Motorola Razr 2019 (olson)
++	  with CS47L90 codec over SPI/SLIMbus.
++
+ endif #SND_SOC_QCOM
+diff --git a/sound/soc/qcom/Makefile b/sound/soc/qcom/Makefile
+index 985ce2ae2..4974d419c 100644
+--- a/sound/soc/qcom/Makefile
++++ b/sound/soc/qcom/Makefile
+@@ -39,6 +39,7 @@ obj-$(CONFIG_SND_SOC_SC7180) += snd-soc-sc7180.o
+ obj-$(CONFIG_SND_SOC_SC7280) += snd-soc-sc7280.o
+ obj-$(CONFIG_SND_SOC_SC8280XP) += snd-soc-sc8280xp.o
+ obj-$(CONFIG_SND_SOC_SDM845) += snd-soc-sdm845.o
++obj-$(CONFIG_SND_SOC_OLSON_MADERA) += olson-madera.o
+ obj-$(CONFIG_SND_SOC_SM8250) += snd-soc-sm8250.o
+ obj-$(CONFIG_SND_SOC_QCOM_COMMON) += snd-soc-qcom-common.o
+ obj-$(CONFIG_SND_SOC_QCOM_SDW) += snd-soc-qcom-sdw.o
+diff --git a/sound/soc/qcom/olson-madera.c b/sound/soc/qcom/olson-madera.c
+new file mode 100644
+index 000000000..04c776f0a
+--- /dev/null
++++ b/sound/soc/qcom/olson-madera.c
+@@ -0,0 +1,374 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Minimal ASoC machine driver for Motorola Razr 2019 (olson):
++ * QDSP6 (MultiMedia1 <-> SLIMBUS_0_TX) + Cirrus Logic CS47L90 (SPI/SLIMbus).
++ */
++
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slimbus.h>
++#include <sound/core.h>
++#include <sound/pcm.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++#include <dt-bindings/sound/qcom,q6asm.h>
++#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
++#include <linux/mfd/madera/core.h>
++#include "../codecs/madera.h"
++
++static struct slim_device *olson_slim_dev;
++static struct slim_stream_runtime *olson_slim_tx;
++static struct slim_stream_runtime *olson_slim_rx;
++static unsigned int olson_tx_ch[2] = { 128, 129 };
++static unsigned int olson_rx_ch[2] = { 128, 129 };
++
++static int olson_slim_probe(struct slim_device *sdev)
++{
++	olson_slim_dev = sdev;
++	dev_info(&sdev->dev, "madera SLIMbus device probed (status=%d laddr=0x%x)\n",
++		 sdev->status, sdev->laddr);
++	return 0;
++}
++
++static int olson_slim_device_status(struct slim_device *sdev,
++				    enum slim_device_status s)
++{
++	dev_info(&sdev->dev, "madera SLIMbus status=%d laddr=0x%x\n",
++		 s, sdev->laddr);
++	return 0;
++}
++
++static const struct slim_device_id olson_slim_id[] = {
++	{ 0x01fa, 0x6364, 0, 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(slim, olson_slim_id);
++
++static struct slim_driver olson_slim_driver = {
++	.driver = {
++		.name = "olson-madera-slim",
++	},
++	.probe = olson_slim_probe,
++	.device_status = olson_slim_device_status,
++	.id_table = olson_slim_id,
++};
++
++static int olson_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
++				    struct snd_pcm_hw_params *params)
++{
++	struct snd_interval *rate = hw_param_interval(params,
++						      SNDRV_PCM_HW_PARAM_RATE);
++	struct snd_interval *channels = hw_param_interval(params,
++							  SNDRV_PCM_HW_PARAM_CHANNELS);
++
++	rate->min = rate->max = 48000;
++	channels->min = channels->max = 2;
++	return 0;
++}
++
++static int olson_snd_hw_params(struct snd_pcm_substream *substream,
++			       struct snd_pcm_hw_params *params)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
++	struct snd_soc_component *comp = codec_dai->component;
++	int ret;
++
++	pr_info("olson-madera: hw_params stream=%d rate=%u ch=%u\n",
++		substream->stream, params_rate(params), params_channels(params));
++
++	ret = snd_soc_component_set_sysclk(comp, MADERA_CLK_SYSCLK_1,
++					   MADERA_CLK_SRC_FLL1, 98304000,
++					   SND_SOC_CLOCK_IN);
++	pr_info("olson-madera: set_sysclk ret=%d\n", ret);
++	ret = snd_soc_component_set_pll(comp, MADERA_FLL1_REFCLK,
++					MADERA_FLL_SRC_MCLK2, 32768,
++					98304000);
++	pr_info("olson-madera: set_pll(FLL1) ret=%d\n", ret);
++
++	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
++		ret = snd_soc_dai_set_channel_map(cpu_dai, 2, olson_tx_ch, 0, NULL);
++		pr_info("olson-madera: set_channel_map(TX) ret=%d\n", ret);
++		if (ret)
++			return ret;
++	} else {
++		ret = snd_soc_dai_set_channel_map(cpu_dai, 0, NULL, 2, olson_rx_ch);
++		pr_info("olson-madera: set_channel_map(RX) ret=%d\n", ret);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int olson_snd_prepare(struct snd_pcm_substream *substream)
++{
++	bool is_cap = substream->stream == SNDRV_PCM_STREAM_CAPTURE;
++	struct slim_stream_runtime **rt = is_cap ? &olson_slim_tx : &olson_slim_rx;
++	struct slim_stream_config cfg = {
++		.rate = 48000,
++		.bps = 16,
++		.ch_count = 2,
++		.chs = is_cap ? olson_tx_ch : olson_rx_ch,
++		.port_mask = is_cap ? (BIT(8) | BIT(9)) : (BIT(0) | BIT(1)),
++		.direction = substream->stream,
++	};
++	int ret;
++
++	if (!olson_slim_dev)
++		return 0;
++
++	if (!*rt) {
++		*rt = slim_stream_allocate(olson_slim_dev,
++					   is_cap ? "cs47l90-tx" : "cs47l90-rx");
++		if (IS_ERR(*rt)) {
++			ret = PTR_ERR(*rt);
++			*rt = NULL;
++			pr_err("olson-madera: slim_stream_allocate failed: %d\n", ret);
++			return ret;
++		}
++	}
++
++	ret = slim_stream_prepare(*rt, &cfg);
++	pr_info("olson-madera: slim_stream_prepare(%s) ret=%d\n",
++		is_cap ? "TX" : "RX", ret);
++	if (ret)
++		return ret;
++
++	ret = slim_stream_enable(*rt);
++	pr_info("olson-madera: slim_stream_enable(%s) ret=%d\n",
++		is_cap ? "TX" : "RX", ret);
++	return ret;
++}
++
++static int olson_snd_hw_free(struct snd_pcm_substream *substream)
++{
++	struct slim_stream_runtime **rt =
++		substream->stream == SNDRV_PCM_STREAM_CAPTURE ?
++		&olson_slim_tx : &olson_slim_rx;
++
++	if (*rt) {
++		slim_stream_disable(*rt);
++		slim_stream_unprepare(*rt);
++		slim_stream_free(*rt);
++		*rt = NULL;
++	}
++	return 0;
++}
++
++static int olson_spk_init(struct snd_soc_pcm_runtime *rtd)
++{
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
++	int ret;
++
++	ret = snd_soc_dai_set_fmt(cpu_dai, SND_SOC_DAIFMT_I2S |
++				  SND_SOC_DAIFMT_NB_NF |
++				  SND_SOC_DAIFMT_CBP_CFP);
++	if (ret)
++		dev_warn(rtd->dev, "cs47l90-aif1 set_fmt failed: %d\n", ret);
++
++	ret = snd_soc_dai_set_fmt(codec_dai, SND_SOC_DAIFMT_I2S |
++				  SND_SOC_DAIFMT_NB_NF |
++				  SND_SOC_DAIFMT_CBC_CFC);
++	if (ret)
++		dev_warn(rtd->dev, "cs35l41 set_fmt failed: %d\n", ret);
++
++	ret = snd_soc_component_set_sysclk(codec_dai->component, 0, 0,
++					   1536000, SND_SOC_CLOCK_IN);
++	if (ret)
++		dev_warn(rtd->dev, "cs35l41 component set_sysclk failed: %d\n", ret);
++
++	ret = snd_soc_dai_set_sysclk(codec_dai, 0, 1536000, SND_SOC_CLOCK_IN);
++	if (ret)
++		dev_warn(rtd->dev, "cs35l41 set_sysclk failed: %d\n", ret);
++
++	return 0;
++}
++
++static const struct snd_soc_pcm_stream olson_spk_params = {
++	.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	.rate_min = 48000,
++	.rate_max = 48000,
++	.channels_min = 2,
++	.channels_max = 2,
++};
++
++static const struct snd_soc_ops olson_be_ops = {
++	.hw_params = olson_snd_hw_params,
++	.prepare = olson_snd_prepare,
++	.hw_free = olson_snd_hw_free,
++};
++
++SND_SOC_DAILINK_DEFS(mm1,
++	DAILINK_COMP_ARRAY(COMP_CPU("MultiMedia1")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(slim_tx,
++	DAILINK_COMP_ARRAY(COMP_CPU("SLIMBUS_0_TX")),
++	DAILINK_COMP_ARRAY(COMP_CODEC("cs47l90-codec", "cs47l90-slim1")),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(slim_rx,
++	DAILINK_COMP_ARRAY(COMP_CPU("SLIMBUS_0_RX")),
++	DAILINK_COMP_ARRAY(COMP_CODEC("cs47l90-codec", "cs47l90-slim1")),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(spk_amp,
++	DAILINK_COMP_ARRAY(COMP_CODEC("cs47l90-codec", "cs47l90-aif1")),
++	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "cs35l41-pcm")));
++
++static struct snd_soc_dai_link olson_dai_links[] = {
++	{
++		.name = "MultiMedia1",
++		.stream_name = "MultiMedia1",
++		.dynamic = 1,
++		.trigger = { SND_SOC_DPCM_TRIGGER_POST, SND_SOC_DPCM_TRIGGER_POST },
++		.ignore_suspend = 1,
++		.ignore_pmdown_time = 1,
++		SND_SOC_DAILINK_REG(mm1),
++	},
++	{
++		.name = "SLIMBUS_0_TX",
++		.stream_name = "SLIMBUS_0_TX",
++		.no_pcm = 1,
++		.capture_only = 1,
++		.ignore_suspend = 1,
++		.be_hw_params_fixup = olson_be_hw_params_fixup,
++		.ops = &olson_be_ops,
++		SND_SOC_DAILINK_REG(slim_tx),
++	},
++	{
++		.name = "SLIMBUS_0_RX",
++		.stream_name = "SLIMBUS_0_RX",
++		.no_pcm = 1,
++		.playback_only = 1,
++		.ignore_suspend = 1,
++		.be_hw_params_fixup = olson_be_hw_params_fixup,
++		.ops = &olson_be_ops,
++		SND_SOC_DAILINK_REG(slim_rx),
++	},
++	{
++		.name = "CS47L90-CS35L41",
++		.stream_name = "Speaker",
++		.c2c_params = &olson_spk_params,
++		.num_c2c_params = 1,
++		.init = olson_spk_init,
++		.ignore_suspend = 1,
++		SND_SOC_DAILINK_REG(spk_amp),
++	},
++};
++
++static const struct snd_soc_dapm_route olson_audio_routes[] = {
++	{ "IN2ALN", NULL, "MICBIAS2A" },
++	{ "IN1ALN", NULL, "MICBIAS2B" },
++	{ "IN2RN", NULL, "MICBIAS2C" },
++	{ "IN1ARN", NULL, "MICBIAS2D" },
++	{ "IN1BRN", NULL, "MICBIAS1A" },
++	{ "IN1BRN", NULL, "MICBIAS1B" },
++};
++
++static struct snd_soc_codec_conf olson_codec_conf[] = {
++	{
++		.dlc = COMP_CODEC_CONF(NULL),
++		.name_prefix = "SPK",
++	},
++};
++
++static int olson_snd_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *asm_np, *afe_np, *route_np, *spk_np;
++	struct snd_soc_card *card;
++	int ret;
++
++	asm_np = of_parse_phandle(dev->of_node, "qcom,asm-dai", 0);
++	afe_np = of_parse_phandle(dev->of_node, "qcom,afe-dai", 0);
++	route_np = of_parse_phandle(dev->of_node, "qcom,routing", 0);
++	spk_np = of_parse_phandle(dev->of_node, "motorola,speaker-amp", 0);
++	if (!asm_np || !afe_np || !route_np || !spk_np) {
++		dev_err(dev, "missing qcom,{asm-dai,afe-dai,routing} or motorola,speaker-amp phandles\n");
++		of_node_put(asm_np);
++		of_node_put(afe_np);
++		of_node_put(route_np);
++		of_node_put(spk_np);
++		return -EINVAL;
++	}
++
++	olson_dai_links[0].cpus->of_node = asm_np;
++	olson_dai_links[0].platforms->of_node = asm_np;
++
++	olson_dai_links[1].cpus->of_node = afe_np;
++	olson_dai_links[1].platforms->of_node = route_np;
++
++	olson_dai_links[2].cpus->of_node = afe_np;
++	olson_dai_links[2].platforms->of_node = route_np;
++
++	olson_dai_links[3].codecs->of_node = spk_np;
++	olson_codec_conf[0].dlc.of_node = spk_np;
++
++	dev_dbg(dev, "registering card: asm=%pOF afe=%pOF route=%pOF\n",
++		asm_np, afe_np, route_np);
++
++	card = devm_kzalloc(dev, sizeof(*card), GFP_KERNEL);
++	if (!card)
++		return -ENOMEM;
++
++	card->dev = dev;
++	card->name = "olson-madera";
++	card->owner = THIS_MODULE;
++	card->dai_link = olson_dai_links;
++	card->num_links = ARRAY_SIZE(olson_dai_links);
++	card->dapm_routes = olson_audio_routes;
++	card->num_dapm_routes = ARRAY_SIZE(olson_audio_routes);
++	card->codec_conf = olson_codec_conf;
++	card->num_configs = ARRAY_SIZE(olson_codec_conf);
++
++	ret = devm_snd_soc_register_card(dev, card);
++	if (ret)
++		dev_err_probe(dev, ret, "failed to register sound card\n");
++
++	of_node_put(asm_np);
++	of_node_put(afe_np);
++	of_node_put(route_np);
++	of_node_put(spk_np);
++	return ret;
++}
++
++static const struct of_device_id olson_snd_of_match[] = {
++	{ .compatible = "motorola,olson-madera-snd" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, olson_snd_of_match);
++
++static struct platform_driver olson_snd_driver = {
++	.driver = {
++		.name = "olson-madera-snd",
++		.of_match_table = olson_snd_of_match,
++	},
++	.probe = olson_snd_probe,
++};
++
++static int __init olson_madera_init(void)
++{
++	int ret;
++
++	ret = slim_driver_register(&olson_slim_driver);
++	if (ret)
++		return ret;
++	return platform_driver_register(&olson_snd_driver);
++}
++module_init(olson_madera_init);
++
++static void __exit olson_madera_exit(void)
++{
++	platform_driver_unregister(&olson_snd_driver);
++	slim_driver_unregister(&olson_slim_driver);
++}
++module_exit(olson_madera_exit);
++
++MODULE_DESCRIPTION("Motorola Razr 2019 (olson) CS47L90 ASoC machine driver");
++MODULE_LICENSE("GPL");

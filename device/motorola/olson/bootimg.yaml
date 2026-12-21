@@ -1,0 +1,39 @@
+# Data for the shared boot image tool.
+#
+# Measured from the pulled boot_b.img on Motorola Razr 2019 (olson, XT2000-2,
+# slot _b, MBM-3.0-olson_retail-2732d1a6d1-201119).
+
+format: android-boot-v2
+pagesize: 4096
+cmdline: >-
+  console=ttyMSM0,115200n8 earlycon=msm_geni_serial,0xA84000
+  androidboot.hardware=qcom androidboot.console=ttyMSM0
+  video=vfb:640x400,bpp=32,memsize=3072000 msm_rtb.filter=0x237
+  ehci-hcd.park=3 lpm_levels.sleep_disabled=1 service_locator.enable=1
+  androidboot.configfs=true androidboot.usbcontroller=a600000.dwc3
+  swiotlb=1 loop.max_part=7
+compression: gzip
+append_dtb: true
+qcdt: false
+avb: disabled
+
+template:
+  dump: local (ZF6225P53D boot_b.img)
+  build: MBM-3.0-olson_retail-2732d1a6d1-201119
+  sha256: 954c111d66aac66f9cf0489597fbcbfb3d36211b15ffb4d7beca8b90a92be317
+
+qcom:
+  base: 0x00000000
+  kernel_offset: 0x00008000
+  ramdisk_offset: 0x01000000
+  second_offset: 0x00f00000
+  tags_offset: 0x00000100
+  dtb_offset: 0x01f00000
+  os_version: 10.0.0
+  os_patch_level: 2020-12
+
+secondstage:
+  note: >-
+    ABL loads a gzipped u-boot-dtb.bin (U-Boot uses its separate embedded DTB)
+    with the stock SDM710 dtb-1.dtb placed in the Android v2 header DTB section
+    so ABL's dtbo_b overlay succeeds.

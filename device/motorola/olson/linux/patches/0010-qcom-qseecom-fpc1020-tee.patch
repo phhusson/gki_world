@@ -1,0 +1,953 @@
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index 226265b31..01b9ed438 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -107,10 +107,12 @@ enum qcom_scm_qseecom_tz_owner {
+ enum qcom_scm_qseecom_tz_svc {
+ 	QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER	= 0,
+ 	QSEECOM_TZ_SVC_APP_MGR			= 1,
++	QSEECOM_TZ_SVC_LISTENER			= 2,
+ 	QSEECOM_TZ_SVC_INFO			= 6,
+ };
+ 
+ enum qcom_scm_qseecom_tz_cmd_app {
++	QSEECOM_TZ_CMD_APP_START		= 1,
+ 	QSEECOM_TZ_CMD_APP_SEND			= 1,
+ 	QSEECOM_TZ_CMD_APP_LOOKUP		= 3,
+ };
+@@ -1900,7 +1902,7 @@ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
+  *
+  * Return: Zero on success, nonzero on failure.
+  */
+-static int qcom_scm_qseecom_get_version(u32 *version)
++int qcom_scm_qseecom_get_version(u32 *version)
+ {
+ 	struct qcom_scm_desc desc = {};
+ 	struct qcom_scm_qseecom_resp res = {};
+@@ -1920,6 +1922,7 @@ static int qcom_scm_qseecom_get_version(u32 *version)
+ 	*version = res.result;
+ 	return 0;
+ }
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_get_version);
+ 
+ /**
+  * qcom_scm_qseecom_app_get_id() - Query the app ID for a given QSEE app name.
+@@ -1994,6 +1997,16 @@ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
+  *
+  * Return: Zero on success, nonzero on failure.
+  */
++static qcom_scm_listener_cb qseecom_lst_cb;
++static void *qseecom_lst_ctx;
++
++void qcom_scm_qseecom_set_listener_cb(qcom_scm_listener_cb cb, void *ctx)
++{
++	qseecom_lst_cb = cb;
++	qseecom_lst_ctx = ctx;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_set_listener_cb);
++
+ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+ 			      void *rsp, size_t rsp_size)
+ {
+@@ -2020,6 +2033,42 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+ 
+ 	status = qcom_scm_qseecom_call(&desc, &res);
+ 
++	if (!status && (res.result == QSEECOM_RESULT_INCOMPLETE ||
++			res.result == QSEECOM_RESULT_BLOCKED_ON_LISTENER)) {
++		void *lbuf = memremap(0x9f600000, 0x7000, MEMREMAP_WC);
++		struct qcom_scm_desc rdesc;
++		struct qcom_scm_qseecom_resp rres;
++		int i, cb_ret;
++
++		for (i = 0; i < 64 && (res.result == QSEECOM_RESULT_INCOMPLETE ||
++				       res.result == QSEECOM_RESULT_BLOCKED_ON_LISTENER); i++) {
++			rmb();
++			cb_ret = -1;
++			if (lbuf && qseecom_lst_cb)
++				cb_ret = qseecom_lst_cb((u32)res.data, lbuf,
++							0x7000, qseecom_lst_ctx);
++			else
++				pr_info("qseecom: lst[%d] no cb id=0x%llx\n",
++					i, (unsigned long long)res.data);
++			wmb();
++
++			memset(&rdesc, 0, sizeof(rdesc));
++			memset(&rres, 0, sizeof(rres));
++			rdesc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
++			rdesc.svc = QSEECOM_TZ_SVC_LISTENER;
++			rdesc.cmd = 3; /* TZ_OS_LISTENER_RESPONSE_HANDLER_ID */
++			rdesc.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_VAL, QCOM_SCM_VAL);
++			rdesc.args[0] = res.data;
++			rdesc.args[1] = (u32)cb_ret;
++			status = qcom_scm_qseecom_call(&rdesc, &rres);
++			if (status)
++				break;
++			res = rres;
++		}
++		if (lbuf)
++			memunmap(lbuf);
++	}
++
+ 	if (status)
+ 		return status;
+ 
+@@ -2030,6 +2079,190 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+ }
+ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send);
+ 
++int qcom_scm_qseecom_app_start_buf(const void *img_data, size_t mdt_len,
++				   size_t img_len, u32 *app_id,
++				   u64 *result, u64 *resp_type, u64 *resp_data)
++{
++	struct qcom_scm_qseecom_resp res = {};
++	struct qcom_scm_desc desc = {};
++	size_t alloc_len;
++	void *buf;
++	int status;
++
++	if (!__scm || !img_data || !mdt_len || !img_len || mdt_len > img_len)
++		return -EINVAL;
++
++	alloc_len = PAGE_ALIGN(img_len);
++	buf = memremap(0x9e400000, alloc_len, MEMREMAP_WC);
++	if (!buf)
++		return -ENOMEM;
++
++	memcpy(buf, img_data, img_len);
++
++	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
++	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
++	desc.cmd = QSEECOM_TZ_CMD_APP_START;
++	desc.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_VAL, QCOM_SCM_VAL);
++	desc.args[0] = mdt_len;
++	desc.args[1] = img_len;
++	desc.args[2] = 0x9e400000;
++
++	status = qcom_scm_qseecom_call(&desc, &res);
++	memunmap(buf);
++
++	if (result)
++		*result = res.result;
++	if (resp_type)
++		*resp_type = res.resp_type;
++	if (resp_data)
++		*resp_data = res.data;
++
++	if (status)
++		return status;
++
++	if (res.result == QSEECOM_RESULT_SUCCESS &&
++	    res.resp_type == QSEECOM_SCM_RES_APP_ID && app_id)
++		*app_id = res.data;
++
++	return res.result == QSEECOM_RESULT_SUCCESS ? 0 : -EIO;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_start_buf);
++
++int qcom_scm_qseecom_app_send_buf(u32 app_id, const void *req, size_t req_size,
++				  void *rsp, size_t rsp_size)
++{
++	int status;
++
++	if (!__scm || !req || !req_size || !rsp || !rsp_size)
++		return -EINVAL;
++
++	void *req_buf __free(qcom_tzmem) = qcom_tzmem_alloc(__scm->mempool,
++							    req_size, GFP_KERNEL);
++	if (!req_buf)
++		return -ENOMEM;
++
++	void *rsp_buf __free(qcom_tzmem) = qcom_tzmem_alloc(__scm->mempool,
++							    rsp_size, GFP_KERNEL);
++	if (!rsp_buf)
++		return -ENOMEM;
++
++	memcpy(req_buf, req, req_size);
++	memset(rsp_buf, 0, rsp_size);
++
++	status = qcom_scm_qseecom_app_send(app_id, req_buf, req_size,
++					   rsp_buf, rsp_size);
++	if (!status)
++		memcpy(rsp, rsp_buf, rsp_size);
++
++	return status;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send_buf);
++
++int qcom_scm_qseecom_app_send_shm_buf(u32 app_id, void *shm, size_t shm_size,
++				      size_t req_size, void *rsp, size_t rsp_size)
++{
++	const phys_addr_t shm_base = 0x9f400000;
++	int status;
++	void *shm_buf;
++	u32 shm_phys;
++
++	if (!__scm || !shm || !shm_size || shm_size > 0x400000 ||
++	    !req_size || !rsp || !rsp_size || req_size < sizeof(u64))
++		return -EINVAL;
++
++	shm_buf = memremap(shm_base, PAGE_ALIGN(shm_size), MEMREMAP_WC);
++	if (!shm_buf)
++		return -ENOMEM;
++
++	void *req_buf __free(qcom_tzmem) = qcom_tzmem_alloc(__scm->mempool,
++							    req_size, GFP_KERNEL);
++	if (!req_buf) {
++		memunmap(shm_buf);
++		return -ENOMEM;
++	}
++
++	void *rsp_buf __free(qcom_tzmem) = qcom_tzmem_alloc(__scm->mempool,
++							    rsp_size, GFP_KERNEL);
++	if (!rsp_buf) {
++		memunmap(shm_buf);
++		return -ENOMEM;
++	}
++
++	memcpy(shm_buf, shm, shm_size);
++	memset(req_buf, 0, req_size);
++	memset(rsp_buf, 0, rsp_size);
++
++	shm_phys = (u32)shm_base;
++	{
++		u32 hdr[2] = { (u32)shm_size, shm_phys };
++
++		memcpy(req_buf, hdr, sizeof(hdr));
++	}
++	wmb();
++
++	status = qcom_scm_qseecom_app_send(app_id, req_buf, req_size,
++					   rsp_buf, rsp_size);
++	rmb();
++	if (!status) {
++		memcpy(shm, shm_buf, shm_size);
++		memcpy(rsp, rsp_buf, rsp_size);
++	}
++	pr_debug("qseecom: send_shm app=%u shm=0x%x(0x%zx) status=%d rsp0=%d\n",
++		 app_id, shm_phys, shm_size, status,
++		 (!status && rsp_size >= 4) ? *(s32 *)rsp : 0);
++
++	memunmap(shm_buf);
++	return status;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send_shm_buf);
++
++int qcom_scm_qseecom_listener_register(u32 id, size_t sb_len,
++				       u64 *result, u64 *resp_type,
++				       u64 *resp_data)
++{
++	const phys_addr_t lst_base = 0x9f600000;
++	struct qcom_scm_qseecom_resp res = {};
++	struct qcom_scm_desc desc = {};
++	void *buf;
++	int status;
++
++	if (!__scm || !sb_len || sb_len > 0x100000)
++		return -EINVAL;
++
++	buf = memremap(lst_base, PAGE_ALIGN(sb_len), MEMREMAP_WC);
++	if (!buf)
++		return -ENOMEM;
++	memset(buf, 0, sb_len);
++	wmb();
++
++	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
++	desc.svc = QSEECOM_TZ_SVC_LISTENER;
++	desc.cmd = 1;
++	desc.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_RW, QCOM_SCM_VAL);
++	desc.args[0] = id;
++	desc.args[1] = lst_base;
++	desc.args[2] = PAGE_ALIGN(sb_len);
++
++	status = qcom_scm_qseecom_call(&desc, &res);
++	memunmap(buf);
++
++	if (result)
++		*result = res.result;
++	if (resp_type)
++		*resp_type = res.resp_type;
++	if (resp_data)
++		*resp_data = res.data;
++
++	pr_info("qseecom: register_listener id=0x%x sb=0x%lx status=%d res=0x%llx type=0x%llx data=0x%llx\n",
++		id, PAGE_ALIGN(sb_len), status,
++		(unsigned long long)res.result,
++		(unsigned long long)res.resp_type,
++		(unsigned long long)res.data);
++
++	return status;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_listener_register);
++
+ /*
+  * We do not yet support re-entrant calls via the qseecom interface. To prevent
+  + any potential issues with this, only allow validated machines for now.
+@@ -2053,6 +2286,7 @@ static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
+ 	{ .compatible = "microsoft,blackrock" },
+ 	{ .compatible = "microsoft,romulus13", },
+ 	{ .compatible = "microsoft,romulus15", },
++	{ .compatible = "motorola,olson" },
+ 	{ .compatible = "qcom,hamoa-iot-evk" },
+ 	{ .compatible = "qcom,sc8180x-primus" },
+ 	{ .compatible = "qcom,x1e001de-devkit" },
+diff --git a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
+index cc2558630..12553e1cf 100644
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -137,6 +137,21 @@ config INPUT_AW86927
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called aw86927.
+ 
++config INPUT_AW869X_HAPTIC
++	tristate "Awinic AW869x (0x91) Haptic FF_RUMBLE Driver"
++	depends on I2C && INPUT
++	select INPUT_FF_MEMLESS
++	help
++	  Minimal FF_RUMBLE driver for Awinic AW869x (chip ID 0x91)
++	  haptic driver as used on Motorola Razr 2019 (olson).
++
++config INPUT_FPC1020_TEE
++	tristate "FPC1020 TEE GPIO/IRQ and QSEECom helper"
++	depends on QCOM_QSEECOM && GPIOLIB
++	help
++	  Minimal GPIO/IRQ helper and QSEECom app lookup interface for
++	  TrustZone-backed FPC1020 fingerprint sensors.
++
+ config INPUT_BBNSM_PWRKEY
+ 	tristate "NXP BBNSM Power Key Driver"
+ 	depends on ARCH_MXC || COMPILE_TEST
+diff --git a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
+index f5ebfa9d9..73868e298 100644
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -23,6 +23,8 @@ obj-$(CONFIG_INPUT_ATI_REMOTE2)		+= ati_remote2.o
+ obj-$(CONFIG_INPUT_ATLAS_BTNS)		+= atlas_btns.o
+ obj-$(CONFIG_INPUT_ATMEL_CAPTOUCH)	+= atmel_captouch.o
+ obj-$(CONFIG_INPUT_AW86927)		+= aw86927.o
++obj-$(CONFIG_INPUT_AW869X_HAPTIC)	+= aw869x-haptic.o
++obj-$(CONFIG_INPUT_FPC1020_TEE)		+= fpc1020_tee.o
+ obj-$(CONFIG_INPUT_BBNSM_PWRKEY)	+= nxp-bbnsm-pwrkey.o
+ obj-$(CONFIG_INPUT_BMA150)		+= bma150.o
+ obj-$(CONFIG_INPUT_CM109)		+= cm109.o
+diff --git a/include/linux/firmware/qcom/qcom_scm.h b/include/linux/firmware/qcom/qcom_scm.h
+index 5045f8fe8..016689ae6 100644
+--- a/include/linux/firmware/qcom/qcom_scm.h
++++ b/include/linux/firmware/qcom/qcom_scm.h
+@@ -169,17 +169,43 @@ int qcom_scm_shm_bridge_delete(u64 handle);
+ 
+ #ifdef CONFIG_QCOM_QSEECOM
+ 
++int qcom_scm_qseecom_get_version(u32 *version);
+ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id);
++int qcom_scm_qseecom_app_start_buf(const void *img_data, size_t mdt_len,
++				   size_t img_len, u32 *app_id,
++				   u64 *result, u64 *resp_type, u64 *resp_data);
+ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+ 			      void *rsp, size_t rsp_size);
++int qcom_scm_qseecom_app_send_buf(u32 app_id, const void *req, size_t req_size,
++				  void *rsp, size_t rsp_size);
++int qcom_scm_qseecom_app_send_shm_buf(u32 app_id, void *shm, size_t shm_size,
++				      size_t req_size, void *rsp, size_t rsp_size);
++typedef int (*qcom_scm_listener_cb)(u32 id, void *buf, size_t len, void *ctx);
++void qcom_scm_qseecom_set_listener_cb(qcom_scm_listener_cb cb, void *ctx);
++int qcom_scm_qseecom_listener_register(u32 id, size_t sb_len,
++				       u64 *result, u64 *resp_type,
++				       u64 *resp_data);
+ 
+ #else /* CONFIG_QCOM_QSEECOM */
+ 
++static inline int qcom_scm_qseecom_get_version(u32 *version)
++{
++	return -EINVAL;
++}
++
+ static inline int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+ {
+ 	return -EINVAL;
+ }
+ 
++static inline int qcom_scm_qseecom_app_start_buf(const void *img_data,
++						 size_t mdt_len, size_t img_len,
++						 u32 *app_id, u64 *result,
++						 u64 *resp_type, u64 *resp_data)
++{
++	return -EINVAL;
++}
++
+ static inline int qcom_scm_qseecom_app_send(u32 app_id,
+ 					    void *req, size_t req_size,
+ 					    void *rsp, size_t rsp_size)
+@@ -187,6 +213,35 @@ static inline int qcom_scm_qseecom_app_send(u32 app_id,
+ 	return -EINVAL;
+ }
+ 
++static inline int qcom_scm_qseecom_app_send_buf(u32 app_id, const void *req,
++						size_t req_size, void *rsp,
++						size_t rsp_size)
++{
++	return -EINVAL;
++}
++
++static inline int qcom_scm_qseecom_app_send_shm_buf(u32 app_id, void *shm,
++						    size_t shm_size,
++						    size_t req_size, void *rsp,
++						    size_t rsp_size)
++{
++	return -EINVAL;
++}
++
++typedef int (*qcom_scm_listener_cb)(u32 id, void *buf, size_t len, void *ctx);
++static inline void qcom_scm_qseecom_set_listener_cb(qcom_scm_listener_cb cb,
++						     void *ctx)
++{
++}
++
++static inline int qcom_scm_qseecom_listener_register(u32 id, size_t sb_len,
++						     u64 *result,
++						     u64 *resp_type,
++						     u64 *resp_data)
++{
++	return -EINVAL;
++}
++
+ #endif /* CONFIG_QCOM_QSEECOM */
+ 
+ int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,
+diff --git a/drivers/input/misc/fpc1020_tee.c b/drivers/input/misc/fpc1020_tee.c
+new file mode 100644
+index 000000000..a81d5121f
+--- /dev/null
++++ b/drivers/input/misc/fpc1020_tee.c
+@@ -0,0 +1,531 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Minimal FPC1020 TEE GPIO/IRQ helper + /dev/qseecom chardev for
++ * Motorola Razr 2019 (olson).
++ *
++ * Exposes a small ioctl interface over mainline qcom_scm_qseecom_* so
++ * userspace can query QSEE version, look up TA IDs, load TA images
++ * (QSEECOM_TZ_CMD_APP_START), and send/receive TA command buffers.
++ */
++
++#include <linux/clk.h>
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/ioctl.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/sysfs.h>
++#include <linux/uaccess.h>
++#include <linux/vmalloc.h>
++
++#define QSEECOM_MAX_IMG_SIZE	(8 * 1024 * 1024)
++#define QSEECOM_MAX_MSG_SIZE	(256 * 1024)
++
++struct qseecom_ioc_app_id {
++	char name[64];
++	__u32 app_id;
++};
++
++struct qseecom_ioc_app_load {
++	__u32 mdt_len;
++	__u32 img_len;
++	__u64 img_ptr;
++	__u32 app_id;
++	__u32 _pad;
++	__u64 result;
++	__u64 resp_type;
++	__u64 resp_data;
++};
++
++struct qseecom_ioc_app_send {
++	__u32 app_id;
++	__u32 req_len;
++	__u32 rsp_len;
++	__u32 _pad;
++	__u64 req_ptr;
++	__u64 rsp_ptr;
++};
++
++struct qseecom_ioc_app_send_shm {
++	__u32 app_id;
++	__u32 shm_len;
++	__u64 shm_ptr;
++	__u32 req_len;
++	__u32 rsp_len;
++	__u64 rsp_ptr;
++};
++
++struct qseecom_ioc_listener_reg {
++	__u32 id;
++	__u32 sb_len;
++	__u64 result;
++	__u64 resp_type;
++	__u64 resp_data;
++};
++
++struct qseecom_ioc_listener_msg {
++	__u32 id;
++	__u32 len;
++	__s32 status;
++	__u32 _pad;
++	__u64 buf_ptr;
++};
++
++#define QSEECOM_LST_BUF_SIZE	0x7000
++
++#define QSEECOM_IOC_GET_VERSION	_IOR('Q', 1, __u32)
++#define QSEECOM_IOC_APP_GET_ID	_IOWR('Q', 2, struct qseecom_ioc_app_id)
++#define QSEECOM_IOC_APP_LOAD	_IOWR('Q', 3, struct qseecom_ioc_app_load)
++#define QSEECOM_IOC_APP_SEND	_IOWR('Q', 4, struct qseecom_ioc_app_send)
++#define QSEECOM_IOC_APP_SEND_SHM _IOWR('Q', 5, struct qseecom_ioc_app_send_shm)
++#define QSEECOM_IOC_LISTENER_REG _IOWR('Q', 6, struct qseecom_ioc_listener_reg)
++#define QSEECOM_IOC_LISTENER_RECV _IOWR('Q', 7, struct qseecom_ioc_listener_msg)
++#define QSEECOM_IOC_LISTENER_RESP _IOW('Q', 8, struct qseecom_ioc_listener_msg)
++
++struct fpc1020_tee {
++	struct device *dev;
++	struct gpio_desc *irq_gpio;
++	struct gpio_desc *reset_gpio;
++	struct clk_bulk_data *clks;
++	int num_clks;
++	struct miscdevice misc;
++	int irq;
++	atomic_t irq_cnt;
++	struct mutex lst_lock;
++	struct completion lst_req_ready;
++	struct completion lst_rsp_done;
++	u32 lst_id;
++	u32 lst_len;
++	s32 lst_status;
++	u8 *lst_buf;
++};
++
++static int fpc1020_lst_cb(u32 id, void *buf, size_t len, void *ctx)
++{
++	struct fpc1020_tee *fpc = ctx;
++	size_t n = min_t(size_t, len, QSEECOM_LST_BUF_SIZE);
++	long t;
++
++	if (!fpc->lst_buf)
++		return -1;
++
++	mutex_lock(&fpc->lst_lock);
++	memcpy(fpc->lst_buf, buf, n);
++	fpc->lst_id = id;
++	fpc->lst_len = n;
++	fpc->lst_status = -1;
++	reinit_completion(&fpc->lst_rsp_done);
++	complete(&fpc->lst_req_ready);
++
++	t = wait_for_completion_interruptible_timeout(&fpc->lst_rsp_done,
++						      msecs_to_jiffies(5000));
++	if (t > 0) {
++		memcpy(buf, fpc->lst_buf, n);
++		t = fpc->lst_status;
++	} else {
++		dev_warn(fpc->dev, "listener id=0x%x timed out\n", id);
++		t = -1;
++	}
++	mutex_unlock(&fpc->lst_lock);
++	return (int)t;
++}
++
++static const char *const qsee_probe_apps[] = {
++	"qcom.tz.uefisecapp",
++	"keymaster",
++	"cmnlib",
++	"cmnlib64",
++	"widevine",
++	"fpctzappfingerprint",
++	"fingerpr",
++	"gptest",
++};
++
++static long qseecom_dev_ioctl(struct file *file, unsigned int cmd,
++			      unsigned long arg)
++{
++	void __user *uarg = (void __user *)arg;
++
++	switch (cmd) {
++	case QSEECOM_IOC_GET_VERSION: {
++		u32 ver = 0;
++		int ret = qcom_scm_qseecom_get_version(&ver);
++
++		if (ret)
++			return ret;
++		return put_user(ver, (__u32 __user *)uarg);
++	}
++	case QSEECOM_IOC_APP_GET_ID: {
++		struct qseecom_ioc_app_id req;
++		int ret;
++
++		if (copy_from_user(&req, uarg, sizeof(req)))
++			return -EFAULT;
++		req.name[sizeof(req.name) - 1] = '\0';
++		req.app_id = 0;
++		ret = qcom_scm_qseecom_app_get_id(req.name, &req.app_id);
++		if (ret)
++			return ret;
++		return copy_to_user(uarg, &req, sizeof(req)) ? -EFAULT : 0;
++	}
++	case QSEECOM_IOC_APP_LOAD: {
++		struct qseecom_ioc_app_load req;
++		void *img;
++		u32 app_id = 0;
++		u64 result = 0, resp_type = 0, resp_data = 0;
++		int ret;
++
++		if (copy_from_user(&req, uarg, sizeof(req)))
++			return -EFAULT;
++		if (!req.mdt_len || !req.img_len || req.mdt_len > req.img_len ||
++		    req.img_len > QSEECOM_MAX_IMG_SIZE)
++			return -EINVAL;
++
++		img = vmalloc(req.img_len);
++		if (!img)
++			return -ENOMEM;
++
++		if (copy_from_user(img, u64_to_user_ptr(req.img_ptr), req.img_len)) {
++			vfree(img);
++			return -EFAULT;
++		}
++
++		ret = qcom_scm_qseecom_app_start_buf(img, req.mdt_len,
++						     req.img_len, &app_id,
++						     &result, &resp_type,
++						     &resp_data);
++		vfree(img);
++
++		req.app_id = app_id;
++		req.result = result;
++		req.resp_type = resp_type;
++		req.resp_data = resp_data;
++		if (copy_to_user(uarg, &req, sizeof(req)))
++			return -EFAULT;
++		return ret;
++	}
++	case QSEECOM_IOC_APP_SEND: {
++		struct qseecom_ioc_app_send req;
++		void *req_buf, *rsp_buf;
++		int ret;
++
++		if (copy_from_user(&req, uarg, sizeof(req)))
++			return -EFAULT;
++		if (!req.req_len || !req.rsp_len ||
++		    req.req_len > QSEECOM_MAX_MSG_SIZE ||
++		    req.rsp_len > QSEECOM_MAX_MSG_SIZE)
++			return -EINVAL;
++
++		req_buf = kvmalloc(req.req_len, GFP_KERNEL);
++		rsp_buf = kvmalloc(req.rsp_len, GFP_KERNEL);
++		if (!req_buf || !rsp_buf) {
++			kvfree(req_buf);
++			kvfree(rsp_buf);
++			return -ENOMEM;
++		}
++
++		if (copy_from_user(req_buf, u64_to_user_ptr(req.req_ptr),
++				   req.req_len)) {
++			ret = -EFAULT;
++			goto out_free;
++		}
++
++		ret = qcom_scm_qseecom_app_send_buf(req.app_id, req_buf,
++						    req.req_len, rsp_buf,
++						    req.rsp_len);
++		if (!ret && copy_to_user(u64_to_user_ptr(req.rsp_ptr), rsp_buf,
++					 req.rsp_len))
++			ret = -EFAULT;
++out_free:
++		kvfree(req_buf);
++		kvfree(rsp_buf);
++		return ret;
++	}
++	case QSEECOM_IOC_APP_SEND_SHM: {
++		struct fpc1020_tee *fpc =
++			container_of(file->private_data, struct fpc1020_tee, misc);
++		struct qseecom_ioc_app_send_shm req;
++		void *shm_buf, *rsp_buf;
++		int ret;
++
++		if (copy_from_user(&req, uarg, sizeof(req)))
++			return -EFAULT;
++		if (!req.shm_len || !req.req_len || !req.rsp_len ||
++		    req.shm_len > QSEECOM_MAX_MSG_SIZE ||
++		    req.req_len > QSEECOM_MAX_MSG_SIZE ||
++		    req.rsp_len > QSEECOM_MAX_MSG_SIZE)
++			return -EINVAL;
++
++		shm_buf = kvmalloc(req.shm_len, GFP_KERNEL);
++		rsp_buf = kvmalloc(req.rsp_len, GFP_KERNEL);
++		if (!shm_buf || !rsp_buf) {
++			kvfree(shm_buf);
++			kvfree(rsp_buf);
++			return -ENOMEM;
++		}
++
++		if (copy_from_user(shm_buf, u64_to_user_ptr(req.shm_ptr),
++				   req.shm_len)) {
++			ret = -EFAULT;
++			goto out_shm_free;
++		}
++
++		ret = clk_bulk_prepare_enable(fpc->num_clks, fpc->clks);
++		if (ret)
++			goto out_shm_free;
++
++		ret = qcom_scm_qseecom_app_send_shm_buf(req.app_id, shm_buf,
++							req.shm_len,
++							req.req_len, rsp_buf,
++							req.rsp_len);
++		clk_bulk_disable_unprepare(fpc->num_clks, fpc->clks);
++		if (!ret) {
++			if (copy_to_user(u64_to_user_ptr(req.shm_ptr), shm_buf,
++					 req.shm_len) ||
++			    copy_to_user(u64_to_user_ptr(req.rsp_ptr), rsp_buf,
++					 req.rsp_len))
++				ret = -EFAULT;
++		}
++out_shm_free:
++		kvfree(shm_buf);
++		kvfree(rsp_buf);
++		return ret;
++	}
++	case QSEECOM_IOC_LISTENER_REG: {
++		struct qseecom_ioc_listener_reg req;
++		u64 res = 0, type = 0, data = 0;
++		int ret;
++
++		if (copy_from_user(&req, uarg, sizeof(req)))
++			return -EFAULT;
++		ret = qcom_scm_qseecom_listener_register(req.id, req.sb_len,
++							 &res, &type, &data);
++		req.result = res;
++		req.resp_type = type;
++		req.resp_data = data;
++		if (copy_to_user(uarg, &req, sizeof(req)))
++			return -EFAULT;
++		return ret;
++	}
++	case QSEECOM_IOC_LISTENER_RECV: {
++		struct fpc1020_tee *fpc =
++			container_of(file->private_data, struct fpc1020_tee, misc);
++		struct qseecom_ioc_listener_msg msg;
++		size_t n;
++		int ret;
++
++		if (copy_from_user(&msg, uarg, sizeof(msg)))
++			return -EFAULT;
++		ret = wait_for_completion_interruptible(&fpc->lst_req_ready);
++		if (ret)
++			return ret;
++		n = min_t(size_t, msg.len ? msg.len : fpc->lst_len, fpc->lst_len);
++		if (copy_to_user(u64_to_user_ptr(msg.buf_ptr), fpc->lst_buf, n))
++			return -EFAULT;
++		msg.id = fpc->lst_id;
++		msg.len = fpc->lst_len;
++		if (copy_to_user(uarg, &msg, sizeof(msg)))
++			return -EFAULT;
++		return 0;
++	}
++	case QSEECOM_IOC_LISTENER_RESP: {
++		struct fpc1020_tee *fpc =
++			container_of(file->private_data, struct fpc1020_tee, misc);
++		struct qseecom_ioc_listener_msg msg;
++		size_t n;
++
++		if (copy_from_user(&msg, uarg, sizeof(msg)))
++			return -EFAULT;
++		n = min_t(size_t, msg.len, QSEECOM_LST_BUF_SIZE);
++		if (n && copy_from_user(fpc->lst_buf, u64_to_user_ptr(msg.buf_ptr), n))
++			return -EFAULT;
++		fpc->lst_status = msg.status;
++		complete(&fpc->lst_rsp_done);
++		return 0;
++	}
++	default:
++		return -ENOTTY;
++	}
++}
++
++static const struct file_operations qseecom_fops = {
++	.owner		= THIS_MODULE,
++	.unlocked_ioctl	= qseecom_dev_ioctl,
++};
++
++static irqreturn_t fpc1020_irq_handler(int irq, void *data)
++{
++	struct fpc1020_tee *fpc = data;
++
++	atomic_inc(&fpc->irq_cnt);
++	sysfs_notify(&fpc->dev->kobj, NULL, "irq");
++	return IRQ_HANDLED;
++}
++
++static ssize_t irq_show(struct device *dev, struct device_attribute *attr,
++			char *buf)
++{
++	struct fpc1020_tee *fpc = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", gpiod_get_value_cansleep(fpc->irq_gpio));
++}
++static DEVICE_ATTR_RO(irq);
++
++static ssize_t irq_cnt_show(struct device *dev, struct device_attribute *attr,
++			    char *buf)
++{
++	struct fpc1020_tee *fpc = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", atomic_read(&fpc->irq_cnt));
++}
++static DEVICE_ATTR_RO(irq_cnt);
++
++static ssize_t hw_reset_store(struct device *dev, struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct fpc1020_tee *fpc = dev_get_drvdata(dev);
++	unsigned long val;
++	int ret;
++
++	ret = kstrtoul(buf, 0, &val);
++	if (ret)
++		return ret;
++	if (!val)
++		return count;
++
++	gpiod_set_value_cansleep(fpc->reset_gpio, 0);
++	usleep_range(5000, 6000);
++	gpiod_set_value_cansleep(fpc->reset_gpio, 1);
++	usleep_range(5000, 6000);
++
++	dev_info(dev, "hw_reset pulsed (irq=%d irq_cnt=%d)\n",
++		 gpiod_get_value_cansleep(fpc->irq_gpio),
++		 atomic_read(&fpc->irq_cnt));
++	return count;
++}
++static DEVICE_ATTR_WO(hw_reset);
++
++static ssize_t qsee_apps_show(struct device *dev, struct device_attribute *attr,
++			      char *buf)
++{
++	ssize_t len = 0;
++	u32 app_id;
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(qsee_probe_apps); i++) {
++		app_id = 0;
++		ret = qcom_scm_qseecom_app_get_id(qsee_probe_apps[i], &app_id);
++		if (!ret)
++			len += sysfs_emit_at(buf, len, "%s: loaded (app_id=%u)\n",
++					     qsee_probe_apps[i], app_id);
++		else
++			len += sysfs_emit_at(buf, len, "%s: err=%d\n",
++					     qsee_probe_apps[i], ret);
++	}
++	return len;
++}
++static DEVICE_ATTR_RO(qsee_apps);
++
++static struct attribute *fpc1020_attrs[] = {
++	&dev_attr_irq.attr,
++	&dev_attr_irq_cnt.attr,
++	&dev_attr_hw_reset.attr,
++	&dev_attr_qsee_apps.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(fpc1020);
++
++static int fpc1020_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct fpc1020_tee *fpc;
++	int ret;
++
++	fpc = devm_kzalloc(dev, sizeof(*fpc), GFP_KERNEL);
++	if (!fpc)
++		return -ENOMEM;
++
++	fpc->dev = dev;
++	platform_set_drvdata(pdev, fpc);
++
++	fpc->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(fpc->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(fpc->reset_gpio),
++				     "failed to get reset gpio\n");
++
++	fpc->irq_gpio = devm_gpiod_get(dev, "irq", GPIOD_IN);
++	if (IS_ERR(fpc->irq_gpio))
++		return dev_err_probe(dev, PTR_ERR(fpc->irq_gpio),
++				     "failed to get irq gpio\n");
++
++	fpc->irq = gpiod_to_irq(fpc->irq_gpio);
++	if (fpc->irq < 0)
++		return dev_err_probe(dev, fpc->irq, "failed to map irq gpio\n");
++
++	ret = devm_request_threaded_irq(dev, fpc->irq, NULL, fpc1020_irq_handler,
++					IRQF_TRIGGER_RISING | IRQF_ONESHOT,
++					dev_name(dev), fpc);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request irq %d\n", fpc->irq);
++
++	fpc->num_clks = devm_clk_bulk_get_all(dev, &fpc->clks);
++	if (fpc->num_clks < 0)
++		return dev_err_probe(dev, fpc->num_clks,
++				     "failed to get qup ahb clocks\n");
++
++	mutex_init(&fpc->lst_lock);
++	init_completion(&fpc->lst_req_ready);
++	init_completion(&fpc->lst_rsp_done);
++	fpc->lst_buf = devm_kzalloc(dev, QSEECOM_LST_BUF_SIZE, GFP_KERNEL);
++	if (!fpc->lst_buf)
++		return -ENOMEM;
++
++	fpc->misc.minor = MISC_DYNAMIC_MINOR;
++	fpc->misc.name = "qseecom";
++	fpc->misc.fops = &qseecom_fops;
++	fpc->misc.parent = dev;
++	ret = misc_register(&fpc->misc);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to register /dev/qseecom\n");
++
++	qcom_scm_qseecom_set_listener_cb(fpc1020_lst_cb, fpc);
++
++	device_init_wakeup(dev, true);
++	dev_info(dev, "fpc1020 TEE helper + /dev/qseecom ready (irq=%d val=%d)\n",
++		 fpc->irq, gpiod_get_value_cansleep(fpc->irq_gpio));
++	return 0;
++}
++
++static void fpc1020_remove(struct platform_device *pdev)
++{
++	struct fpc1020_tee *fpc = platform_get_drvdata(pdev);
++
++	qcom_scm_qseecom_set_listener_cb(NULL, NULL);
++	misc_deregister(&fpc->misc);
++}
++
++static const struct of_device_id fpc1020_of_match[] = {
++	{ .compatible = "fpc,fpc1020" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, fpc1020_of_match);
++
++static struct platform_driver fpc1020_driver = {
++	.driver = {
++		.name = "fpc1020_tee",
++		.of_match_table = fpc1020_of_match,
++		.dev_groups = fpc1020_groups,
++	},
++	.probe = fpc1020_probe,
++	.remove = fpc1020_remove,
++};
++module_platform_driver(fpc1020_driver);
++
++MODULE_DESCRIPTION("Minimal FPC1020 TEE GPIO/IRQ and /dev/qseecom helper");
++MODULE_LICENSE("GPL");

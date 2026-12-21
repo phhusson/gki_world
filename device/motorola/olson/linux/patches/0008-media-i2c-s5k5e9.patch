@@ -1,0 +1,506 @@
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index cdd7ba5da..e45108ff8 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -739,6 +739,15 @@ config VIDEO_S5K5BAF
+ 	  This is a V4L2 sensor driver for Samsung S5K5BAF 2M
+ 	  camera sensor with an embedded SoC image signal processor.
+ 
++config VIDEO_S5K5E9
++	tristate "Samsung S5K5E9 sensor support"
++	depends on I2C && VIDEO_DEV
++	select MEDIA_CONTROLLER
++	select VIDEO_V4L2_SUBDEV_API
++	select V4L2_FWNODE
++	help
++	  Minimal V4L2 sensor driver for Samsung S5K5E9 5MP raw camera sensor.
++
+ config VIDEO_S5K6A3
+ 	tristate "Samsung S5K6A3 sensor support"
+ 	help
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index 57cdd8dc9..674bff619 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -125,6 +125,7 @@ obj-$(CONFIG_VIDEO_RDACM21) += rdacm21.o
+ obj-$(CONFIG_VIDEO_RJ54N1) += rj54n1cb0c.o
+ obj-$(CONFIG_VIDEO_S5C73M3) += s5c73m3/
+ obj-$(CONFIG_VIDEO_S5K5BAF) += s5k5baf.o
++obj-$(CONFIG_VIDEO_S5K5E9) += s5k5e9.o
+ obj-$(CONFIG_VIDEO_S5K6A3) += s5k6a3.o
+ obj-$(CONFIG_VIDEO_SAA6588) += saa6588.o
+ obj-$(CONFIG_VIDEO_SAA6752HS) += saa6752hs.o
+diff --git a/drivers/media/i2c/s5k5e9.c b/drivers/media/i2c/s5k5e9.c
+new file mode 100644
+index 000000000..c067b6c92
+--- /dev/null
++++ b/drivers/media/i2c/s5k5e9.c
+@@ -0,0 +1,364 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Minimal V4L2 subdev driver for Samsung S5K5E9 (5 MP, 2592x1944, 2-lane CSI-2).
++ * Currently brings up power/clock/reset, verifies chip ID 0x559b, and registers
++ * with the V4L2 media graph.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/regulator/consumer.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-subdev.h>
++
++#include "s5k5e9_regs.h"
++
++#define S5K5E9_REG_CHIP_ID	0x0000
++#define S5K5E9_CHIP_ID		0x559b
++#define S5K5E9_REG_MODE_SELECT	0x0100
++#define S5K5E9_WIDTH		2592
++#define S5K5E9_HEIGHT		1944
++#define S5K5E9_MBUS_CODE	MEDIA_BUS_FMT_SGRBG10_1X10
++#define S5K5E9_LINK_FREQ	438000000ULL
++
++static const char * const s5k5e9_supply_names[] = {
++	"vio",
++	"vdig",
++	"vana",
++};
++
++struct s5k5e9 {
++	struct i2c_client *client;
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++	struct v4l2_ctrl_handler ctrls;
++	struct clk *xclk;
++	struct gpio_desc *reset_gpio;
++	struct regulator_bulk_data supplies[ARRAY_SIZE(s5k5e9_supply_names)];
++	bool powered;
++};
++
++static inline struct s5k5e9 *to_s5k5e9(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct s5k5e9, sd);
++}
++
++static int s5k5e9_read_reg16(struct s5k5e9 *s, u16 reg, u16 *val)
++{
++	u8 regbuf[2] = { reg >> 8, reg & 0xff };
++	u8 valbuf[2];
++	struct i2c_msg msgs[2] = {
++		{
++			.addr = s->client->addr,
++			.flags = 0,
++			.len = 2,
++			.buf = regbuf,
++		},
++		{
++			.addr = s->client->addr,
++			.flags = I2C_M_RD,
++			.len = 2,
++			.buf = valbuf,
++		},
++	};
++	int ret;
++
++	ret = i2c_transfer(s->client->adapter, msgs, 2);
++	if (ret != 2)
++		return ret < 0 ? ret : -EIO;
++
++	*val = ((u16)valbuf[0] << 8) | valbuf[1];
++	return 0;
++}
++
++static int s5k5e9_read_reg8(struct s5k5e9 *s, u16 reg, u8 *val)
++{
++	u8 regbuf[2] = { reg >> 8, reg & 0xff };
++	struct i2c_msg msgs[2] = {
++		{ .addr = s->client->addr, .flags = 0, .len = 2, .buf = regbuf },
++		{ .addr = s->client->addr, .flags = I2C_M_RD, .len = 1, .buf = val },
++	};
++	int ret = i2c_transfer(s->client->adapter, msgs, 2);
++
++	return ret == 2 ? 0 : (ret < 0 ? ret : -EIO);
++}
++
++static int s5k5e9_write_reg8(struct s5k5e9 *s, u16 reg, u8 val)
++{
++	u8 buf[3] = { reg >> 8, reg & 0xff, val };
++	int ret;
++
++	ret = i2c_master_send(s->client, buf, 3);
++	return ret == 3 ? 0 : (ret < 0 ? ret : -EIO);
++}
++
++static int s5k5e9_power_on(struct s5k5e9 *s)
++{
++	int ret;
++
++	if (s->powered)
++		return 0;
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(s->supplies), s->supplies);
++	if (ret)
++		return ret;
++
++	msleep(2);
++
++	ret = clk_prepare_enable(s->xclk);
++	if (ret) {
++		regulator_bulk_disable(ARRAY_SIZE(s->supplies), s->supplies);
++		return ret;
++	}
++
++	gpiod_set_value_cansleep(s->reset_gpio, 1);
++	msleep(5);
++	gpiod_set_value_cansleep(s->reset_gpio, 0);
++	msleep(10);
++
++	s->powered = true;
++	return 0;
++}
++
++static void s5k5e9_power_off(struct s5k5e9 *s)
++{
++	if (!s->powered)
++		return;
++
++	gpiod_set_value_cansleep(s->reset_gpio, 1);
++	clk_disable_unprepare(s->xclk);
++	regulator_bulk_disable(ARRAY_SIZE(s->supplies), s->supplies);
++	s->powered = false;
++}
++
++static int s5k5e9_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index > 0)
++		return -EINVAL;
++	code->code = S5K5E9_MBUS_CODE;
++	return 0;
++}
++
++static int s5k5e9_enum_frame_size(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state,
++				  struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->index > 0 || fse->code != S5K5E9_MBUS_CODE)
++		return -EINVAL;
++	fse->min_width = fse->max_width = S5K5E9_WIDTH;
++	fse->min_height = fse->max_height = S5K5E9_HEIGHT;
++	return 0;
++}
++
++static int s5k5e9_get_fmt(struct v4l2_subdev *sd,
++			  struct v4l2_subdev_state *state,
++			  struct v4l2_subdev_format *fmt)
++{
++	struct v4l2_mbus_framefmt *mf = &fmt->format;
++
++	mf->width = S5K5E9_WIDTH;
++	mf->height = S5K5E9_HEIGHT;
++	mf->code = S5K5E9_MBUS_CODE;
++	mf->field = V4L2_FIELD_NONE;
++	mf->colorspace = V4L2_COLORSPACE_RAW;
++	return 0;
++}
++
++static int s5k5e9_write_table(struct s5k5e9 *s, const struct s5k5e9_reg *regs,
++			      size_t count)
++{
++	size_t i;
++	int ret;
++
++	for (i = 0; i < count; i++) {
++		ret = s5k5e9_write_reg8(s, regs[i].reg, regs[i].val);
++		if (ret) {
++			dev_err(&s->client->dev,
++				"write 0x%04x=0x%02x failed: %d\n",
++				regs[i].reg, regs[i].val, ret);
++			return ret;
++		}
++	}
++	return 0;
++}
++
++static int s5k5e9_set_stream(struct v4l2_subdev *sd, int enable)
++{
++	struct s5k5e9 *s = to_s5k5e9(sd);
++	int ret;
++
++	if (enable) {
++		ret = s5k5e9_power_on(s);
++		if (ret)
++			return ret;
++		ret = s5k5e9_write_table(s, s5k5e9_init_regs,
++					 ARRAY_SIZE(s5k5e9_init_regs));
++		if (ret)
++			goto err_off;
++		ret = s5k5e9_write_table(s, s5k5e9_mode_2592x1944_regs,
++					 ARRAY_SIZE(s5k5e9_mode_2592x1944_regs));
++		if (ret)
++			goto err_off;
++		/* Sensible default exposure (1000 lines) and analog gain (2x) */
++		s5k5e9_write_reg8(s, 0x0202, 0x03);
++		s5k5e9_write_reg8(s, 0x0203, 0xe8);
++		s5k5e9_write_reg8(s, 0x0204, 0x00);
++		s5k5e9_write_reg8(s, 0x0205, 0x40);
++		ret = s5k5e9_write_reg8(s, S5K5E9_REG_MODE_SELECT, 0x01);
++		if (ret)
++			goto err_off;
++		{
++			u8 mode = 0, fc1 = 0, fc2 = 0;
++
++			msleep(100);
++			s5k5e9_read_reg8(s, 0x0100, &mode);
++			s5k5e9_read_reg8(s, 0x0005, &fc1);
++			msleep(100);
++			s5k5e9_read_reg8(s, 0x0005, &fc2);
++			dev_info(&s->client->dev,
++				 "S5K5E9 streaming started (mode=0x%02x fc=%u->%u)\n",
++				 mode, fc1, fc2);
++		}
++		return 0;
++	}
++
++	s5k5e9_write_reg8(s, S5K5E9_REG_MODE_SELECT, 0x00);
++	s5k5e9_power_off(s);
++	return 0;
++
++err_off:
++	s5k5e9_power_off(s);
++	return ret;
++}
++
++static const struct v4l2_subdev_video_ops s5k5e9_video_ops = {
++	.s_stream = s5k5e9_set_stream,
++};
++
++static const struct v4l2_subdev_pad_ops s5k5e9_pad_ops = {
++	.enum_mbus_code = s5k5e9_enum_mbus_code,
++	.enum_frame_size = s5k5e9_enum_frame_size,
++	.get_fmt = s5k5e9_get_fmt,
++	.set_fmt = s5k5e9_get_fmt,
++};
++
++static const struct v4l2_subdev_ops s5k5e9_subdev_ops = {
++	.video = &s5k5e9_video_ops,
++	.pad = &s5k5e9_pad_ops,
++};
++
++static const s64 s5k5e9_link_freq[] = { S5K5E9_LINK_FREQ };
++
++static int s5k5e9_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct s5k5e9 *s;
++	u16 chip_id = 0;
++	int i, ret;
++
++	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
++	if (!s)
++		return -ENOMEM;
++
++	s->client = client;
++	s->xclk = devm_clk_get(dev, "xclk");
++	if (IS_ERR(s->xclk))
++		return dev_err_probe(dev, PTR_ERR(s->xclk), "failed to get xclk\n");
++
++	s->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(s->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(s->reset_gpio), "failed to get reset gpio\n");
++
++	for (i = 0; i < ARRAY_SIZE(s5k5e9_supply_names); i++)
++		s->supplies[i].supply = s5k5e9_supply_names[i];
++
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(s->supplies), s->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get regulators\n");
++
++	ret = s5k5e9_power_on(s);
++	if (ret)
++		return dev_err_probe(dev, ret, "power on failed\n");
++
++	ret = s5k5e9_read_reg16(s, S5K5E9_REG_CHIP_ID, &chip_id);
++	s5k5e9_power_off(s);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to read chip ID\n");
++
++	if (chip_id != S5K5E9_CHIP_ID)
++		return dev_err_probe(dev, -ENODEV,
++				     "unexpected chip ID 0x%04x (expected 0x%04x)\n",
++				     chip_id, S5K5E9_CHIP_ID);
++
++	dev_info(dev, "Samsung S5K5E9 detected (id=0x%04x)\n", chip_id);
++
++	v4l2_i2c_subdev_init(&s->sd, client, &s5k5e9_subdev_ops);
++	s->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	s->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++
++	v4l2_ctrl_handler_init(&s->ctrls, 2);
++	v4l2_ctrl_new_int_menu(&s->ctrls, NULL, V4L2_CID_LINK_FREQ,
++			       ARRAY_SIZE(s5k5e9_link_freq) - 1, 0,
++			       s5k5e9_link_freq);
++	v4l2_ctrl_new_std(&s->ctrls, NULL, V4L2_CID_PIXEL_RATE,
++			  180000000, 180000000, 1, 180000000);
++	s->sd.ctrl_handler = &s->ctrls;
++	if (s->ctrls.error) {
++		ret = s->ctrls.error;
++		goto err_ctrl;
++	}
++
++	s->pad.flags = MEDIA_PAD_FL_SOURCE;
++	ret = media_entity_pads_init(&s->sd.entity, 1, &s->pad);
++	if (ret)
++		goto err_ctrl;
++
++	ret = v4l2_async_register_subdev_sensor(&s->sd);
++	if (ret)
++		goto err_entity;
++
++	return 0;
++
++err_entity:
++	media_entity_cleanup(&s->sd.entity);
++err_ctrl:
++	v4l2_ctrl_handler_free(&s->ctrls);
++	return ret;
++}
++
++static void s5k5e9_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct s5k5e9 *s = to_s5k5e9(sd);
++
++	v4l2_async_unregister_subdev(sd);
++	media_entity_cleanup(&sd->entity);
++	v4l2_ctrl_handler_free(&s->ctrls);
++	s5k5e9_power_off(s);
++}
++
++static const struct of_device_id s5k5e9_of_match[] = {
++	{ .compatible = "samsung,s5k5e9" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, s5k5e9_of_match);
++
++static struct i2c_driver s5k5e9_driver = {
++	.driver = {
++		.name = "s5k5e9",
++		.of_match_table = s5k5e9_of_match,
++	},
++	.probe = s5k5e9_probe,
++	.remove = s5k5e9_remove,
++};
++module_i2c_driver(s5k5e9_driver);
++
++MODULE_DESCRIPTION("Samsung S5K5E9 camera sensor driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/i2c/s5k5e9_regs.h b/drivers/media/i2c/s5k5e9_regs.h
+new file mode 100644
+index 000000000..5245b6ea4
+--- /dev/null
++++ b/drivers/media/i2c/s5k5e9_regs.h
+@@ -0,0 +1,98 @@
++/* Auto-extracted from Motorola olson sunny_s5k5e9.bin */
++struct s5k5e9_reg { u16 reg; u8 val; };
++
++static const struct s5k5e9_reg s5k5e9_init_regs[] = {
++	{ 0x0100, 0x00 },
++	{ 0x0a02, 0x3f },
++	{ 0x3b45, 0x01 },
++	{ 0x0b05, 0x01 },
++	{ 0x392f, 0x01 },
++	{ 0x3930, 0x00 },
++	{ 0x3924, 0x7f },
++	{ 0x3925, 0xfd },
++	{ 0x3c08, 0xff },
++	{ 0x3c09, 0xff },
++	{ 0x3c31, 0xff },
++	{ 0x3c32, 0xff },
++	{ 0x3290, 0x10 },
++	{ 0x3200, 0x01 },
++	{ 0x3074, 0x06 },
++	{ 0x3075, 0x2f },
++	{ 0x308a, 0x20 },
++	{ 0x308b, 0x08 },
++	{ 0x308c, 0x0b },
++	{ 0x3081, 0x07 },
++	{ 0x307b, 0x85 },
++	{ 0x307a, 0x0a },
++	{ 0x3079, 0x0a },
++	{ 0x306e, 0x71 },
++	{ 0x306f, 0x28 },
++	{ 0x301f, 0x20 },
++	{ 0x3012, 0x4e },
++	{ 0x306b, 0x9a },
++	{ 0x3091, 0x16 },
++	{ 0x30c4, 0x06 },
++	{ 0x306a, 0x79 },
++	{ 0x30b0, 0xff },
++	{ 0x306d, 0x08 },
++	{ 0x3084, 0x16 },
++	{ 0x3070, 0x0f },
++	{ 0x30c2, 0x05 },
++	{ 0x3069, 0x87 },
++	{ 0x30b8, 0x2a },
++	{ 0x30ba, 0x2e },
++	{ 0x3080, 0x08 },
++	{ 0x3083, 0x14 },
++};
++
++static const struct s5k5e9_reg s5k5e9_mode_2592x1944_regs[] = {
++	{ 0x0100, 0x00 },
++	{ 0x0136, 0x18 },
++	{ 0x0137, 0x00 },
++	{ 0x0301, 0x06 },
++	{ 0x0305, 0x04 },
++	{ 0x0306, 0x00 },
++	{ 0x0307, 0x5f },
++	{ 0x3c1f, 0x00 },
++	{ 0x030d, 0x04 },
++	{ 0x030e, 0x00 },
++	{ 0x030f, 0x92 },
++	{ 0x3c17, 0x00 },
++	{ 0x0340, 0x07 },
++	{ 0x0341, 0xee },
++	{ 0x0342, 0x0c },
++	{ 0x0343, 0x28 },
++	{ 0x0344, 0x00 },
++	{ 0x0345, 0x08 },
++	{ 0x0346, 0x00 },
++	{ 0x0347, 0x08 },
++	{ 0x0348, 0x0a },
++	{ 0x0349, 0x27 },
++	{ 0x034a, 0x07 },
++	{ 0x034b, 0x9f },
++	{ 0x034c, 0x0a },
++	{ 0x034d, 0x20 },
++	{ 0x034e, 0x07 },
++	{ 0x034f, 0x98 },
++	{ 0x0381, 0x01 },
++	{ 0x0383, 0x01 },
++	{ 0x0385, 0x01 },
++	{ 0x0387, 0x01 },
++	{ 0x0900, 0x00 },
++	{ 0x0901, 0x00 },
++	{ 0x0204, 0x00 },
++	{ 0x0205, 0x20 },
++	{ 0x0200, 0x0b },
++	{ 0x0201, 0x9c },
++	{ 0x0202, 0x00 },
++	{ 0x0203, 0x02 },
++	{ 0x0820, 0x03 },
++	{ 0x0821, 0x6c },
++	{ 0x0822, 0x00 },
++	{ 0x0823, 0x00 },
++	{ 0x0112, 0x0a },
++	{ 0x0113, 0x0a },
++	{ 0x0114, 0x01 },
++	{ 0x3929, 0x0f },
++	{ 0x0101, 0x03 },
++};

@@ -1,0 +1,856 @@
+diff --git a/board/qualcomm/gkiw-olson/Makefile b/board/qualcomm/gkiw-olson/Makefile
+new file mode 100644
+index 00000000000..d7ee784a370
+--- /dev/null
++++ b/board/qualcomm/gkiw-olson/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0+
++obj-y += gkiw-olson.o
+diff --git a/board/qualcomm/gkiw-olson/gkiw-olson.c b/board/qualcomm/gkiw-olson/gkiw-olson.c
+new file mode 100644
+index 00000000000..0a01ede45f8
+--- /dev/null
++++ b/board/qualcomm/gkiw-olson/gkiw-olson.c
+@@ -0,0 +1,660 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * gki_world development second stage for Motorola Razr 2019 (olson, SDM710).
++ */
++
++#include <asm/io.h>
++#include <blk.h>
++#include <dm.h>
++#include <env.h>
++#include <fastboot.h>
++#include <fdtdec.h>
++#include <init.h>
++#include <linux/bitops.h>
++#include <linux/errno.h>
++#include <linux/libfdt.h>
++#include <linux/math64.h>
++#include <linux/sizes.h>
++#include <lmb.h>
++#include <log.h>
++#include <memalign.h>
++#include <part_efi.h>
++#include <spmi/spmi.h>
++#include <u-boot/crc.h>
++#include <vsprintf.h>
++
++DECLARE_GLOBAL_DATA_PTR;
++
++/*
++ * SDM670/SDM710 IMEM restart reason: qcom,msm-imem@146bf000 + 0x65c.
++ * Verified on ZF6225P53D live devicetree.
++ */
++#define QCOM_IMEM_RESTART_REASON	0x146bf65c
++#define QCOM_RESTART_BOOTLOADER		0x77665500
++#define QCOM_RESTART_RECOVERY		0x77665502
++
++/*
++ * PM660 (SPMI USID 0): VADC (0x3100), FG-gen3 BATT_INFO (0x4100),
++ * SMB2 charger (0x1000 / 0x1600).  Same register maps as PM8998/PMI8998.
++ */
++#define PM660_SPMI_USID			0
++
++#define PM660_VADC_PID			0x31
++#define PM660_VADC_STATUS1		0x08
++#define PM660_VADC_STATUS1_MASK		0x3
++#define PM660_VADC_STATUS1_EOC		0x1
++#define PM660_VADC_DIG_PARAM		0x42
++#define PM660_VADC_DIG_PARAM_VAL	(0x2 << 4 | 0x2 << 2)
++#define PM660_VADC_FAST_AVG_CTL		0x43
++#define PM660_VADC_CH_SEL_CTL		0x44
++#define PM660_VADC_DELAY_CTL		0x45
++#define PM660_VADC_EN_CTL1		0x46
++#define PM660_VADC_EN			BIT(7)
++#define PM660_VADC_CONV_REQ		0x47
++#define PM660_VADC_CONV_REQ_SET		BIT(7)
++#define PM660_VADC_DATA0		0x50
++#define PM660_VADC_DATA1		0x51
++#define PM660_VADC_CH_VBAT_SNS		0x84
++#define PM660_VADC_CH_VPH_PWR		0x83
++#define PM660_VADC_FULL_SCALE_CODE	0x4000
++#define PM660_VADC_VREF_UV		1875000
++#define PM660_VADC_VBAT_PRESCALE	3
++#define PM660_VADC_MAX_CODE		0x7fff
++#define PM660_VADC_CONV_RETRIES		100
++
++#define PM660_FG_BATT_INFO_PID		0x41
++#define PM660_FG_VOLTAGE		0xa0
++#define PM660_FG_CURRENT		0xa2
++#define PM660_FG_CURRENT_LSB_UA		488281
++#define PM660_FG_VOLTAGE_LSB_UV		122070
++
++#define PM660_CHGR_PID			0x10
++#define PM660_CHGR_STATUS1		0x06
++#define PM660_CHGR_STATUS1_MASK		GENMASK(2, 0)
++#define PM660_CHGR_TRICKLE		0
++#define PM660_CHGR_PRE			1
++#define PM660_CHGR_FAST			2
++#define PM660_CHGR_FULLON		3
++#define PM660_CHGR_TAPER		4
++#define PM660_CHGR_MISC_PID		0x16
++#define PM660_CHGR_POWER_PATH_STATUS	0x0b
++#define PM660_CHGR_USE_USBIN		BIT(4)
++#define PM660_CHGR_VALID_INPUT		BIT(0)
++
++/*
++ * SDM670/SDM710 AP/KPSS watchdog: qcom,wdt@17980000.
++ * Verified on ZF6225P53D live devicetree.
++ */
++#define QCOM_AP_WDT_BASE		0x17980000
++#define QCOM_AP_WDT_RST			0x04
++#define QCOM_AP_WDT_EN			0x08
++#define QCOM_AP_WDT_BARK		0x10
++#define QCOM_AP_WDT_BITE		0x14
++#define QCOM_AP_WDT_RATE		32764
++#define QCOM_AP_WDT_MAX_TICKS		0xfffff
++
++static inline void gkiw_ap_wdt_wr(u32 off, u32 val)
++{
++	writel(val, (void __iomem *)(QCOM_AP_WDT_BASE + off));
++}
++
++static void gkiw_ap_wdt_arm(int seconds)
++{
++	u32 ticks;
++
++	if (seconds < 1)
++		seconds = 1;
++	if (seconds > 30)
++		seconds = 30;
++	ticks = (u32)seconds * QCOM_AP_WDT_RATE;
++	if (ticks > QCOM_AP_WDT_MAX_TICKS)
++		ticks = QCOM_AP_WDT_MAX_TICKS;
++
++	gkiw_ap_wdt_wr(QCOM_AP_WDT_EN, 0);
++	gkiw_ap_wdt_wr(QCOM_AP_WDT_RST, 1);
++	gkiw_ap_wdt_wr(QCOM_AP_WDT_BARK,
++		       ticks > QCOM_AP_WDT_RATE ? ticks - QCOM_AP_WDT_RATE : ticks);
++	gkiw_ap_wdt_wr(QCOM_AP_WDT_BITE, ticks);
++	gkiw_ap_wdt_wr(QCOM_AP_WDT_EN, 1);
++}
++
++static void gkiw_ap_wdt_pet(void)
++{
++	gkiw_ap_wdt_wr(QCOM_AP_WDT_RST, 1);
++}
++
++void qcom_board_init(void)
++{
++	gkiw_ap_wdt_arm(30);
++}
++
++void gkiw_fastboot_activity(void)
++{
++	gkiw_ap_wdt_pet();
++}
++
++int gkiw_board_pet(void)
++{
++	gkiw_ap_wdt_pet();
++	return 0;
++}
++
++/*
++ * Qualcomm A/B GPT attributes on boot_a (scsi 4) / boot_b (scsi 5):
++ *   bits 48..49: priority (0..3)
++ *   bit  50:     active
++ *   bits 51..53: tries remaining (0..7)
++ *   bit  54:     successful boot
++ *   bit  55:     unbootable
++ */
++#define QCOM_AB_ATTR_ACTIVE		BIT_ULL(50)
++#define QCOM_AB_ATTR_TRIES_MASK		GENMASK_ULL(53, 51)
++#define QCOM_AB_ATTR_TRIES_MAX		(7ULL << 51)
++#define QCOM_AB_ATTR_SUCCESSFUL		BIT_ULL(54)
++#define QCOM_AB_ATTR_UNBOOTABLE		BIT_ULL(55)
++
++static bool gpt_name_eq(const efi_char16_t *name, const char *ascii)
++{
++	int i;
++
++	for (i = 0; i < PARTNAME_SZ; i++) {
++		u16 c = le16_to_cpu(name[i]);
++
++		if (c != (u8)ascii[i])
++			return false;
++		if (!ascii[i])
++			return true;
++	}
++	return false;
++}
++
++static int olson_mark_lun_boot_successful(int devnum, const char *partname,
++					  bool *was_active)
++{
++	struct blk_desc *desc = blk_get_devnum_by_uclass_id(UCLASS_SCSI,
++							    devnum);
++	gpt_header *pri_hdr, *bak_hdr;
++	u8 *pri_buf = NULL, *bak_buf = NULL, *arr = NULL;
++	u32 blksz, num_ents, ent_sz, arr_bytes, arr_blks;
++	u64 ent_lba, bak_hdr_lba, bak_ent_lba;
++	int i, ret = -ENOENT;
++	bool found = false;
++
++	*was_active = false;
++	if (!desc || !desc->blksz)
++		return -ENODEV;
++	blksz = desc->blksz;
++	if (blksz < sizeof(gpt_header))
++		return -EINVAL;
++
++	pri_buf = memalign(ARCH_DMA_MINALIGN, blksz);
++	bak_buf = memalign(ARCH_DMA_MINALIGN, blksz);
++	if (!pri_buf || !bak_buf) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	pri_hdr = (gpt_header *)pri_buf;
++	bak_hdr = (gpt_header *)bak_buf;
++
++	if (blk_dread(desc, 1, 1, pri_buf) != 1) {
++		ret = -EIO;
++		goto out;
++	}
++	if (le64_to_cpu(pri_hdr->signature) != GPT_HEADER_SIGNATURE_UBOOT) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	num_ents = le32_to_cpu(pri_hdr->num_partition_entries);
++	ent_sz = le32_to_cpu(pri_hdr->sizeof_partition_entry);
++	ent_lba = le64_to_cpu(pri_hdr->partition_entry_lba);
++	bak_hdr_lba = le64_to_cpu(pri_hdr->alternate_lba);
++	if (!num_ents || ent_sz < sizeof(gpt_entry)) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	arr_bytes = num_ents * ent_sz;
++	arr_blks = DIV_ROUND_UP(arr_bytes, blksz);
++	arr = memalign(ARCH_DMA_MINALIGN, arr_blks * blksz);
++	if (!arr) {
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	if (blk_dread(desc, ent_lba, arr_blks, arr) != arr_blks) {
++		ret = -EIO;
++		goto out;
++	}
++
++	for (i = 0; i < num_ents; i++) {
++		gpt_entry *e = (gpt_entry *)(arr + i * ent_sz);
++		u64 old_attr, new_attr;
++
++		if (!gpt_name_eq(e->partition_name, partname))
++			continue;
++		found = true;
++		old_attr = le64_to_cpu(e->attributes.raw);
++		if (!(old_attr & QCOM_AB_ATTR_ACTIVE)) {
++			ret = 0;
++			goto out;
++		}
++		*was_active = true;
++		new_attr = (old_attr & ~(QCOM_AB_ATTR_UNBOOTABLE |
++					 QCOM_AB_ATTR_TRIES_MASK)) |
++			   QCOM_AB_ATTR_SUCCESSFUL | QCOM_AB_ATTR_TRIES_MAX;
++		if (new_attr == old_attr) {
++			printf("gkiw: %s (scsi %d) already marked successful (attrs=0x%016llx)\n",
++			       partname, devnum, old_attr);
++			ret = 0;
++			goto out;
++		}
++
++		e->attributes.raw = cpu_to_le64(new_attr);
++
++		/* Update primary GPT entry array + header CRC. */
++		pri_hdr->partition_entry_array_crc32 =
++			cpu_to_le32(crc32(0, arr, arr_bytes));
++		pri_hdr->header_crc32 = 0;
++		pri_hdr->header_crc32 =
++			cpu_to_le32(crc32(0, (const u8 *)pri_hdr,
++					  le32_to_cpu(pri_hdr->header_size)));
++
++		if (blk_dwrite(desc, ent_lba, arr_blks, arr) != arr_blks ||
++		    blk_dwrite(desc, 1, 1, pri_buf) != 1) {
++			ret = -EIO;
++			goto out;
++		}
++
++		/* Update backup GPT entry array + header if valid. */
++		if (bak_hdr_lba &&
++		    blk_dread(desc, bak_hdr_lba, 1, bak_buf) == 1 &&
++		    le64_to_cpu(bak_hdr->signature) ==
++		    GPT_HEADER_SIGNATURE_UBOOT) {
++			bak_ent_lba = le64_to_cpu(bak_hdr->partition_entry_lba);
++			bak_hdr->partition_entry_array_crc32 =
++				pri_hdr->partition_entry_array_crc32;
++			bak_hdr->header_crc32 = 0;
++			bak_hdr->header_crc32 = cpu_to_le32(
++				crc32(0, (const u8 *)bak_hdr,
++				      le32_to_cpu(bak_hdr->header_size)));
++			if (blk_dwrite(desc, bak_ent_lba, arr_blks, arr) !=
++			    arr_blks ||
++			    blk_dwrite(desc, bak_hdr_lba, 1, bak_buf) != 1) {
++				ret = -EIO;
++				goto out;
++			}
++		}
++
++		printf("gkiw: %s (scsi %d) marked successful: 0x%016llx -> 0x%016llx\n",
++		       partname, devnum, old_attr, new_attr);
++		ret = 0;
++		break;
++	}
++
++	if (!found)
++		ret = -ENOENT;
++
++out:
++	free(arr);
++	free(bak_buf);
++	free(pri_buf);
++	return ret;
++}
++
++int gkiw_board_mark_slot_successful(void)
++{
++	static const struct {
++		int lun;
++		const char *name;
++	} slots[] = {
++		{ 4, "boot_a" },
++		{ 5, "boot_b" },
++	};
++	int i, ret;
++	bool active;
++
++	for (i = 0; i < ARRAY_SIZE(slots); i++) {
++		ret = olson_mark_lun_boot_successful(slots[i].lun,
++						     slots[i].name, &active);
++		if (ret)
++			return ret;
++		if (active)
++			return 0;
++	}
++
++	printf("gkiw: no active boot_a/boot_b slot found\n");
++	return -ENOENT;
++}
++
++void gkiw_board_preboot(void)
++{
++	int seconds = CONFIG_GKIW_WDT_TIMEOUT_MS / 1000;
++
++	if (seconds < 1)
++		seconds = 1;
++	if (seconds > 30)
++		seconds = 30;
++
++	gkiw_ap_wdt_arm(seconds);
++	printf("gkiw: AP watchdog armed for %d s\n", seconds);
++}
++
++#define GKIW_RESERVED_PASSES	8
++
++static phys_addr_t gkiw_ram_top_below_reserved(phys_addr_t top,
++					       phys_size_t needed)
++{
++	const void *fdt = gd->fdt_blob;
++	int parent, node, pass;
++
++	if (!fdt)
++		return top;
++
++	parent = fdt_path_offset(fdt, "/reserved-memory");
++	if (parent < 0)
++		return top;
++
++	for (pass = 0; pass < GKIW_RESERVED_PASSES; pass++) {
++		phys_addr_t was = top;
++
++		fdt_for_each_subnode(node, fdt, parent) {
++			fdt_size_t size;
++			fdt_addr_t start;
++
++			start = fdtdec_get_addr_size_auto_parent(fdt, parent,
++								 node, "reg", 0,
++								 &size, false);
++			if (start == FDT_ADDR_T_NONE || !size)
++				continue;
++
++			if (start < top && start + size > top - needed)
++				top = start;
++		}
++
++		if (top == was)
++			break;
++	}
++
++	return top;
++}
++
++phys_addr_t board_get_usable_ram_top(phys_size_t total_size)
++{
++	return gkiw_ram_top_below_reserved(SZ_4G, total_size +
++					   CONFIG_SYS_MALLOC_LEN + SZ_32M);
++}
++
++void qcom_late_init(void)
++{
++#if CONFIG_IS_ENABLED(FASTBOOT)
++	phys_addr_t addr = CONFIG_FASTBOOT_BUF_ADDR;
++
++	if (lmb_alloc_mem(LMB_MEM_ALLOC_ADDR, 0, &addr,
++			  CONFIG_FASTBOOT_BUF_SIZE, LMB_NONE)) {
++		log_err("%s: cannot reserve fastboot buffer\n", __func__);
++		return;
++	}
++
++	env_set_hex("fastboot_addr_r", addr);
++	env_set_hex("loadaddr", addr);
++#endif
++}
++
++int fastboot_set_reboot_flag(enum fastboot_reboot_reason reason)
++{
++	void __iomem *restart_reason = (void __iomem *)QCOM_IMEM_RESTART_REASON;
++	u32 value;
++
++	switch (reason) {
++	case FASTBOOT_REBOOT_REASON_BOOTLOADER:
++	case FASTBOOT_REBOOT_REASON_FASTBOOTD:
++		value = QCOM_RESTART_BOOTLOADER;
++		break;
++	case FASTBOOT_REBOOT_REASON_RECOVERY:
++		value = QCOM_RESTART_RECOVERY;
++		break;
++	default:
++		return 0;
++	}
++
++	writel(value, restart_reason);
++	readl(restart_reason);
++
++	return 0;
++}
++
++#if CONFIG_IS_ENABLED(SPMI_MSM)
++static int pm660_read(struct udevice *bus, u8 pid, u8 reg, u8 *val)
++{
++	int ret = spmi_reg_read(bus, PM660_SPMI_USID, pid, reg);
++
++	if (ret < 0)
++		return ret;
++	*val = ret;
++	return 0;
++}
++
++static int pm660_write(struct udevice *bus, u8 pid, u8 reg, u8 val)
++{
++	return spmi_reg_write(bus, PM660_SPMI_USID, pid, reg, val);
++}
++
++static int pm660_read16(struct udevice *bus, u8 pid, u8 reg, u16 *value)
++{
++	u8 lo, hi;
++	int ret;
++
++	ret = pm660_read(bus, pid, reg, &lo);
++	if (ret)
++		return ret;
++	ret = pm660_read(bus, pid, reg + 1, &hi);
++	if (ret)
++		return ret;
++	*value = ((u16)hi << 8) | lo;
++	return 0;
++}
++
++static int pm660_vadc_convert(struct udevice *bus, u8 channel, u16 *code)
++{
++	u8 lo, hi, status = 0;
++	int ret, i;
++
++	ret = pm660_write(bus, PM660_VADC_PID, PM660_VADC_DIG_PARAM,
++			  PM660_VADC_DIG_PARAM_VAL);
++	if (ret)
++		return ret;
++	ret = pm660_write(bus, PM660_VADC_PID, PM660_VADC_FAST_AVG_CTL, 0);
++	if (ret)
++		return ret;
++	ret = pm660_write(bus, PM660_VADC_PID, PM660_VADC_CH_SEL_CTL, channel);
++	if (ret)
++		return ret;
++	ret = pm660_write(bus, PM660_VADC_PID, PM660_VADC_DELAY_CTL, 0);
++	if (ret)
++		return ret;
++	ret = pm660_write(bus, PM660_VADC_PID, PM660_VADC_EN_CTL1,
++			  PM660_VADC_EN);
++	if (ret)
++		return ret;
++	ret = pm660_write(bus, PM660_VADC_PID, PM660_VADC_CONV_REQ,
++			  PM660_VADC_CONV_REQ_SET);
++	if (ret)
++		goto out;
++
++	for (i = 0; i < PM660_VADC_CONV_RETRIES; i++) {
++		ret = pm660_read(bus, PM660_VADC_PID, PM660_VADC_STATUS1,
++				 &status);
++		if (ret)
++			goto out;
++		if ((status & PM660_VADC_STATUS1_MASK) ==
++		    PM660_VADC_STATUS1_EOC)
++			break;
++	}
++	if (i == PM660_VADC_CONV_RETRIES) {
++		ret = -ETIMEDOUT;
++		goto out;
++	}
++
++	ret = pm660_read(bus, PM660_VADC_PID, PM660_VADC_DATA0, &lo);
++	if (ret)
++		goto out;
++	ret = pm660_read(bus, PM660_VADC_PID, PM660_VADC_DATA1, &hi);
++	if (ret)
++		goto out;
++	*code = ((u16)hi << 8) | lo;
++
++out:
++	pm660_write(bus, PM660_VADC_PID, PM660_VADC_EN_CTL1, 0);
++	return ret;
++}
++
++static int pm660_battery_voltage_uv(struct udevice *bus, int *uv)
++{
++	static const u8 channels[] = {
++		PM660_VADC_CH_VBAT_SNS,
++		PM660_VADC_CH_VPH_PWR,
++	};
++	u16 code;
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(channels); i++) {
++		ret = pm660_vadc_convert(bus, channels[i], &code);
++		if (ret || !code || code > PM660_VADC_MAX_CODE)
++			continue;
++		*uv = div_u64((u64)code * PM660_VADC_VREF_UV *
++			      PM660_VADC_VBAT_PRESCALE,
++			      PM660_VADC_FULL_SCALE_CODE);
++		if (*uv >= 2500000 && *uv <= 5200000)
++			return 0;
++	}
++
++	/* Fallback to FG-gen3 voltage register. */
++	ret = pm660_read16(bus, PM660_FG_BATT_INFO_PID, PM660_FG_VOLTAGE,
++			   &code);
++	if (ret)
++		return ret;
++	*uv = div_u64((u64)code * PM660_FG_VOLTAGE_LSB_UV, 1000);
++	if (*uv >= 2500000 && *uv <= 5200000)
++		return 0;
++	return -ENODATA;
++}
++
++static int pm660_battery_current_ua(struct udevice *bus, int *ua)
++{
++	u16 raw;
++	int ret;
++
++	ret = pm660_read16(bus, PM660_FG_BATT_INFO_PID, PM660_FG_CURRENT,
++			   &raw);
++	if (ret)
++		return ret;
++	/* FG reports charging as negative; invert so charging is positive. */
++	*ua = -((int)((s64)(s16)raw * PM660_FG_CURRENT_LSB_UA / 1000));
++	return 0;
++}
++
++static int pm660_charger_status(struct udevice *bus, int *online, int *charging)
++{
++	u8 st1, pp;
++	int ret;
++
++	ret = pm660_read(bus, PM660_CHGR_PID, PM660_CHGR_STATUS1, &st1);
++	if (ret)
++		return ret;
++	ret = pm660_read(bus, PM660_CHGR_MISC_PID,
++			 PM660_CHGR_POWER_PATH_STATUS, &pp);
++	if (ret)
++		return ret;
++
++	*online = (pp & (PM660_CHGR_USE_USBIN | PM660_CHGR_VALID_INPUT)) ? 1 : 0;
++	switch (st1 & PM660_CHGR_STATUS1_MASK) {
++	case PM660_CHGR_TRICKLE:
++	case PM660_CHGR_PRE:
++	case PM660_CHGR_FAST:
++	case PM660_CHGR_FULLON:
++	case PM660_CHGR_TAPER:
++		*charging = 1;
++		break;
++	default:
++		*charging = 0;
++		break;
++	}
++	return 0;
++}
++
++int gkiw_board_battery_uv(int *uv)
++{
++	struct udevice *bus;
++	int ret = uclass_get_device(UCLASS_SPMI, 0, &bus);
++
++	if (ret)
++		return ret;
++	return pm660_battery_voltage_uv(bus, uv);
++}
++
++int gkiw_fastboot_battery(const char *name, char *value, int len)
++{
++	struct udevice *bus;
++	int uv, ua, online, charging, ret;
++
++	ret = uclass_get_device(UCLASS_SPMI, 0, &bus);
++	if (ret)
++		return ret;
++
++	if (!strcmp(name, "battery-voltage")) {
++		ret = pm660_battery_voltage_uv(bus, &uv);
++		if (ret)
++			return ret;
++		snprintf(value, len, "%d", (uv + 500) / 1000);
++		return 0;
++	}
++
++	if (!strcmp(name, "battery-current")) {
++		ret = pm660_battery_current_ua(bus, &ua);
++		if (ret)
++			return ret;
++		snprintf(value, len, "%d", (ua + 500) / 1000);
++		return 0;
++	}
++
++	ret = pm660_charger_status(bus, &online, &charging);
++	if (ret)
++		return ret;
++
++	if (!strcmp(name, "charger-online")) {
++		snprintf(value, len, "%d", online);
++	} else if (!strcmp(name, "battery-status")) {
++		ret = pm660_battery_current_ua(bus, &ua);
++		if (ret)
++			snprintf(value, len, "%s",
++				 charging ? "Charging" : "Discharging");
++		else
++			snprintf(value, len, "%s",
++				 ua > 0 ? "Charging" : "Discharging");
++	} else if (!strcmp(name, "battery-current-sign")) {
++		ret = pm660_battery_current_ua(bus, &ua);
++		if (ret)
++			snprintf(value, len, "%d", charging ? 1 : -1);
++		else
++			snprintf(value, len, "%d",
++				 ua > 0 ? 1 : (ua < 0 ? -1 : 0));
++	} else {
++		return -ENOENT;
++	}
++
++	return 0;
++}
++#endif /* CONFIG_IS_ENABLED(SPMI_MSM) */
++
++void gkiw_board_hang(void)
++{
++	/*
++	 * Ask ABL for fastboot and let the AP watchdog bite so a synchronous
++	 * abort or panic resets automatically instead of hanging the phone.
++	 */
++	writel(QCOM_RESTART_BOOTLOADER,
++	       (void __iomem *)QCOM_IMEM_RESTART_REASON);
++	readl((void __iomem *)QCOM_IMEM_RESTART_REASON);
++	gkiw_ap_wdt_arm(1);
++}
+diff --git a/board/qualcomm/gkiw-olson/gkiw-olson.env b/board/qualcomm/gkiw-olson/gkiw-olson.env
+new file mode 100644
+index 00000000000..2579445e28f
+--- /dev/null
++++ b/board/qualcomm/gkiw-olson/gkiw-olson.env
+@@ -0,0 +1,13 @@
++stdin=serial
++stdout=serial,vidconsole
++stderr=serial,vidconsole
++
++bootdelay=1
++bootretry=-1
++bootcmd=fastboot usb 0
++
++fastbootcmd=echo "Fastboot Mode"; fastboot usb 0
++
++kernel_addr_r=0x88000000
++ramdisk_addr_r=0x90000000
++fdt_addr_r=0x8f000000
+diff --git a/dts/upstream/src/arm64/qcom/sdm670-motorola-olson.dts b/dts/upstream/src/arm64/qcom/sdm670-motorola-olson.dts
+new file mode 100644
+index 00000000000..2dcb12a622c
+--- /dev/null
++++ b/dts/upstream/src/arm64/qcom/sdm670-motorola-olson.dts
+@@ -0,0 +1,157 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Minimal U-Boot device tree for Motorola Razr 2019 (olson, XT2000-2, SDM710).
++ */
++
++/dts-v1/;
++
++#include "sdm670.dtsi"
++
++/ {
++	model = "Motorola Razr 2019 (olson)";
++	compatible = "motorola,olson", "qcom,sdm670";
++
++	qcom,msm-id = <0x168 0x0 0x189 0x0>;
++	qcom,board-id = <0x0 0x0>;
++
++	aliases { };
++
++	chosen {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		framebuffer0: framebuffer@9c000000 {
++			compatible = "simple-framebuffer";
++			reg = <0 0x9c000000 0 0x01a00000>;
++			width = <876>;
++			height = <2142>;
++			stride = <(876 * 4)>;
++			format = "a8r8g8b8";
++		};
++	};
++
++	memory@80000000 {
++		device_type = "memory";
++		reg = <0 0x80000000 0 0x80000000>,
++		      <1 0x00000000 0 0xfd6c0000>;
++	};
++
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		cont_splash_region@9c000000 {
++			reg = <0 0x9c000000 0 0x01a00000>;
++			no-map;
++		};
++
++		ramoops@af000000 {
++			compatible = "ramoops";
++			reg = <0 0xaf000000 0 0x000c0000>;
++			record-size = <0x0003f800>;
++			console-size = <0x00040000>;
++			pmsg-size = <0x00040000>;
++			no-map;
++		};
++
++		gkiw_log: gkiw-log@af0c0000 {
++			reg = <0 0xaf0c0000 0 0x00020000>;
++			no-map;
++		};
++	};
++};
++
++&soc {
++	ufs_mem_hc: ufshc@1d84000 {
++		compatible = "qcom,sdm845-ufshc", "qcom,ufshc",
++			     "jedec,ufs-2.0";
++		reg = <0 0x01d84000 0 0x3000>;
++		interrupts = <GIC_SPI 265 IRQ_TYPE_LEVEL_HIGH>;
++		phys = <&ufs_mem_phy>;
++		phy-names = "ufsphy";
++		lanes-per-direction = <1>;
++		power-domains = <&gcc UFS_PHY_GDSC>;
++		#reset-cells = <1>;
++		resets = <&gcc GCC_UFS_PHY_BCR>;
++		reset-names = "rst";
++
++		clock-names =
++			"core_clk",
++			"bus_aggr_clk",
++			"iface_clk",
++			"core_clk_unipro",
++			"ice_core_clk",
++			"tx_lane0_sync_clk",
++			"rx_lane0_sync_clk";
++		clocks =
++			<&gcc GCC_UFS_PHY_AXI_CLK>,
++			<&gcc GCC_AGGRE_UFS_PHY_AXI_CLK>,
++			<&gcc GCC_UFS_PHY_AHB_CLK>,
++			<&gcc GCC_UFS_PHY_UNIPRO_CORE_CLK>,
++			<&gcc GCC_UFS_PHY_ICE_CORE_CLK>,
++			<&gcc GCC_UFS_PHY_TX_SYMBOL_0_CLK>,
++			<&gcc GCC_UFS_PHY_RX_SYMBOL_0_CLK>;
++		freq-table-hz =
++			<50000000 200000000>,
++			<0 0>,
++			<0 0>,
++			<37500000 150000000>,
++			<75000000 300000000>,
++			<0 0>,
++			<0 0>;
++
++		status = "okay";
++		bootph-all;
++	};
++
++	ufs_mem_phy: phy@1d87000 {
++		compatible = "qcom,sdm845-qmp-ufs-phy";
++		reg = <0 0x01d87000 0 0xe00>;
++
++		clocks = <&gcc GCC_UFS_MEM_CLKREF_CLK>,
++			 <&gcc GCC_UFS_PHY_PHY_AUX_CLK>,
++			 <&gcc GCC_UFS_MEM_CLKREF_CLK>;
++		clock-names = "ref", "ref_aux", "qref";
++
++		power-domains = <&gcc UFS_PHY_GDSC>;
++
++		resets = <&ufs_mem_hc 0>;
++		reset-names = "ufsphy";
++
++		#phy-cells = <0>;
++		status = "okay";
++		bootph-all;
++	};
++};
++
++&spmi_bus {
++	status = "okay";
++	bootph-all;
++};
++
++&usb_1_hsphy {
++	/delete-property/ nvmem-cells;
++	status = "okay";
++	bootph-all;
++};
++
++&usb_1 {
++	qcom,select-utmi-as-pipe-clk;
++	/delete-property/ interconnects;
++	status = "okay";
++};
++
++&usb_1_dwc3 {
++	phys = <&usb_1_hsphy>;
++	phy-names = "usb2-phy";
++	maximum-speed = "high-speed";
++	dr_mode = "peripheral";
++	status = "okay";
++	bootph-all;
++};
++
++&gcc {
++	bootph-all;
++};
