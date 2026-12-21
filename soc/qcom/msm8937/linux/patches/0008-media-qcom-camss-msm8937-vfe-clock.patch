@@ -1,0 +1,30 @@
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+index 55c0a0ee3..35c9fc5fd 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -980,6 +980,15 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
+ 					min_rate = tmp;
+ 			}
+ 
++			/*
++			 * On MSM8937 (CAMSS_8x39), RDI0's small UB overflows at 80 MHz
++			 * when streaming 4208x3120 RAW10 at 480 MHz pixel rate (75 MHz
++			 * + 5% leaves only ~6% headroom). Scale by 1.5x so it selects
++			 * 160 MHz.
++			 */
++			if (vfe->camss->res->version == CAMSS_8x39)
++				min_rate = div_u64(min_rate * 3, 2);
++
+ 			camss_add_clock_margin(&min_rate);
+ 
+ 			for (j = 0; j < clock->nfreqs; j++)
+@@ -1061,6 +1070,9 @@ static int vfe_check_clock_rates(struct vfe_device *vfe)
+ 					min_rate = tmp;
+ 			}
+ 
++			if (vfe->camss->res->version == CAMSS_8x39)
++				min_rate = div_u64(min_rate * 3, 2);
++
+ 			camss_add_clock_margin(&min_rate);
+ 
+ 			rate = clk_get_rate(clock->clk);
