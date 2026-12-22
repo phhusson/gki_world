@@ -1,3 +1,41 @@
+--- a/drivers/rng/msm_rng.c
++++ b/drivers/rng/msm_rng.c
+@@ -46,9 +46,11 @@
+ 	u32 val;
+ 	int ret;
+ 
+-	ret = clk_enable(&priv->clk);
+-	if (ret < 0)
+-		return ret;
++	if (!priv->skip_init) {
++		ret = clk_enable(&priv->clk);
++		if (ret < 0)
++			return ret;
++	}
+ 
+ 	/* calculate max size bytes to transfer back to caller */
+ 	maxsize = min_t(size_t, MAX_HW_FIFO_SIZE, len);
+@@ -70,7 +72,8 @@
+ 			break;
+ 	} while (currsize < maxsize);
+ 
+-	clk_disable(&priv->clk);
++	if (!priv->skip_init)
++		clk_disable(&priv->clk);
+ 
+ 	return 0;
+ }
+--- a/board/qualcomm/gkiw-msm8937/gkiw-msm8937.c
++++ b/board/qualcomm/gkiw-msm8937/gkiw-msm8937.c
+@@ -249,6 +249,8 @@
+ 
+ 	setbits_le32(gcc + QCOM_GCC_SDCC2_APPS_CBCR, BIT(0));
+ 	setbits_le32(gcc + QCOM_GCC_SDCC2_AHB_CBCR, BIT(0));
++	/* Vote GCC_PRNG_AHB_CLK (APCS_CLOCK_BRANCH_ENA_VOTE BIT(8)) on. */
++	setbits_le32(gcc + 0x45004, BIT(8));
+ 	/* Enable pull-ups on SDC2 cmd/data (16 mA clk, 8 mA cmd/data). */
+ 	writel(0x00001fdb, (void __iomem *)QCOM_TLMM_SDC2_HDRV_PULL_CTL);
+ 	udelay(100);
 --- a/dts/upstream/src/arm64/qcom/msm8937-ac55diselfie.dts
 +++ b/dts/upstream/src/arm64/qcom/msm8937-ac55diselfie.dts
 @@ -112,6 +112,13 @@
@@ -5,7 +43,7 @@
  		ranges = <0 0 0 0xffffffff>;
  
 +		rng@e3000 {
-+			compatible = "qcom,prng";
++			compatible = "qcom,prng-ee";
 +			reg = <0x000e3000 0x1000>;
 +			clocks = <&gcc GCC_PRNG_AHB_CLK>;
 +			clock-names = "core";
