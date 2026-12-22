@@ -89,6 +89,12 @@ if [ -x /bin/hexagonrpcd ]; then
 	fi
 fi
 
+# Start TCP ADB listener when opted in via /etc/gkiw/adb-tcp.
+if [ -e /etc/gkiw/adb-tcp ] && [ -x /bin/gkiw-adbd ]; then
+	(while true; do /bin/gkiw-adbd --tcp 5555; sleep 1; done) &
+	echo "gkiw-olson: started gkiw-adbd --tcp 5555" > /dev/kmsg
+fi
+
 # Start SDM710 MSS (hosting WCN3990 WiFi firmware) and ADSP/SSC once rmtfs
 # and tqftpserv have published their QRTR services.
 for r in /sys/class/remoteproc/remoteproc*; do

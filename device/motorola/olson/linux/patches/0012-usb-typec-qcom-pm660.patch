@@ -1,0 +1,401 @@
+diff --git a/drivers/usb/typec/tcpm/qcom/Makefile b/drivers/usb/typec/tcpm/qcom/Makefile
+index cc23042b9..1741800d5 100644
+--- a/drivers/usb/typec/tcpm/qcom/Makefile
++++ b/drivers/usb/typec/tcpm/qcom/Makefile
+@@ -3,5 +3,6 @@
+ obj-$(CONFIG_TYPEC_QCOM_PMIC)		+= qcom_pmic_tcpm.o
+ qcom_pmic_tcpm-y			+= qcom_pmic_typec.o \
+ 					   qcom_pmic_typec_port.o \
++					   qcom_pmic_typec_pm660_port.o \
+ 					   qcom_pmic_typec_pdphy.o \
+ 					   qcom_pmic_typec_pdphy_stub.o \
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c
+index 3766790c1..444fcd015 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c
+@@ -27,6 +27,11 @@
+ struct pmic_typec_resources {
+ 	const struct pmic_typec_pdphy_resources	*pdphy_res;
+ 	const struct pmic_typec_port_resources	*port_res;
++	int (*port_probe)(struct platform_device *pdev,
++			  struct pmic_typec *tcpm,
++			  const struct pmic_typec_port_resources *res,
++			  struct regmap *regmap,
++			  u32 base);
+ };
+ 
+ static int qcom_pmic_typec_init(struct tcpc_dev *tcpc)
+@@ -66,8 +71,11 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = qcom_pmic_typec_port_probe(pdev, tcpm,
+-					 res->port_res, regmap, base);
++	if (res->port_probe)
++		ret = res->port_probe(pdev, tcpm, res->port_res, regmap, base);
++	else
++		ret = qcom_pmic_typec_port_probe(pdev, tcpm,
++						 res->port_res, regmap, base);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -150,9 +158,15 @@ static const struct pmic_typec_resources pmi632_typec_res = {
+ 	.port_res = &pm8150b_port_res,
+ };
+ 
++static const struct pmic_typec_resources pm660_typec_res = {
++	.pdphy_res = &pm8150b_pdphy_res,
++	.port_probe = qcom_pmic_typec_pm660_port_probe,
++};
++
+ static const struct of_device_id qcom_pmic_typec_table[] = {
+ 	{ .compatible = "qcom,pm8150b-typec", .data = &pm8150b_typec_res },
+ 	{ .compatible = "qcom,pmi632-typec", .data = &pmi632_typec_res },
++	{ .compatible = "qcom,pm660-typec", .data = &pm660_typec_res },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, qcom_pmic_typec_table);
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.h b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.h
+index 2ca83a46c..f6cf9cf32 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.h
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.h
+@@ -26,6 +26,12 @@ struct pmic_typec_port_resources {
+ 
+ extern const struct pmic_typec_port_resources pm8150b_port_res;
+ 
++int qcom_pmic_typec_pm660_port_probe(struct platform_device *pdev,
++				     struct pmic_typec *tcpm,
++				     const struct pmic_typec_port_resources *res,
++				     struct regmap *regmap,
++				     u32 base);
++
+ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
+ 			       struct pmic_typec *tcpm,
+ 			       const struct pmic_typec_port_resources *res,
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pm660_port.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pm660_port.c
+new file mode 100644
+index 000000000..66469e633
+--- /dev/null
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pm660_port.c
+@@ -0,0 +1,321 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Minimal PM660/SMB2 Type-C port backend for qcom_pmic_tcpm.
++ * Uses the USBIN/TYPE_C register block at 0x1300 on PM660.
++ */
++
++#include <linux/err.h>
++#include <linux/interrupt.h>
++#include <linux/kernel.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/slab.h>
++#include <linux/usb/tcpm.h>
++#include <linux/usb/typec_mux.h>
++
++#include "qcom_pmic_typec.h"
++#include "qcom_pmic_typec_port.h"
++
++/* Offsets relative to USBIN base (0x1300) on PM660 (see qcom_smbx.c) */
++#define PM660_TYPEC_STATUS_1			0x0b
++#define PM660_UFP_TYPEC_RDSTD			BIT(7)
++#define PM660_UFP_TYPEC_RD1P5			BIT(6)
++#define PM660_UFP_TYPEC_RD3P0			BIT(5)
++
++#define PM660_TYPEC_STATUS_2			0x0c
++#define PM660_DFP_TYPEC_RA_OPEN			BIT(7)
++#define PM660_DFP_TYPEC_RD_OPEN			BIT(3)
++#define PM660_DFP_TYPEC_RD_RA_VCONN		BIT(2)
++#define PM660_DFP_TYPEC_RD_RD			BIT(1)
++#define PM660_DFP_TYPEC_RA_RA			BIT(0)
++
++#define PM660_TYPEC_STATUS_4			0x0e
++#define PM660_UFP_DFP_MODE_STATUS		BIT(7) /* 1 = DFP (source/host) */
++#define PM660_TYPEC_VBUS_STATUS			BIT(6)
++#define PM660_TYPEC_DEBOUNCE_DONE		BIT(4)
++#define PM660_TYPEC_CC_ORIENTATION		BIT(1)
++#define PM660_TYPEC_CC_ATTACHED			BIT(0)
++
++#define PM660_TYPEC_CFG_2			0x59
++#define PM660_TYPEC_UFP_MODE			BIT(1)
++
++#define PM660_TYPEC_SEC_ACCESS			0xd0
++#define PM660_TYPEC_SEC_ACCESS_MAGIC		0xa5
++
++#define PM660_TYPEC_SW_CTRL			0x68
++#define PM660_VCONN_EN_ORIENTATION		BIT(6)
++#define PM660_VCONN_EN_SRC			BIT(4)
++#define PM660_VCONN_EN_VALUE			BIT(3)
++#define PM660_TYPEC_POWER_ROLE_CMD_MASK		GENMASK(2, 0)
++#define PM660_UFP_EN_CMD			BIT(2)
++#define PM660_DFP_EN_CMD			BIT(1)
++#define PM660_TYPEC_DISABLE_CMD			BIT(0)
++
++/* OTG command register is at 0x1140 (base 0x1300 - 0x200 + 0x40) */
++#define PM660_OTG_CMD_REG			(-0x200 + 0x40)
++#define PM660_OTG_EN_BIT			BIT(0)
++
++struct pmic_typec_port {
++	struct device		*dev;
++	struct tcpm_port	*tcpm_port;
++	struct regmap		*regmap;
++	u32			base;
++	int			typec_irq;
++	int			vbus_irq;
++	bool			vbus_enabled;
++	enum typec_cc_status	cc1;
++	enum typec_cc_status	cc2;
++};
++
++static int pm660_port_get_vbus(struct tcpc_dev *tcpc)
++{
++	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
++	struct pmic_typec_port *port = tcpm->pmic_typec_port;
++	unsigned int val = 0;
++
++	if (port->vbus_enabled)
++		return 1;
++
++	regmap_read(port->regmap, port->base + PM660_TYPEC_STATUS_4, &val);
++	return !!(val & PM660_TYPEC_VBUS_STATUS);
++}
++
++static int pm660_port_get_cc(struct tcpc_dev *tcpc,
++			     enum typec_cc_status *cc1,
++			     enum typec_cc_status *cc2)
++{
++	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
++	struct pmic_typec_port *port = tcpm->pmic_typec_port;
++	unsigned int s1 = 0, s2 = 0, s4 = 0;
++	enum typec_cc_status active = TYPEC_CC_OPEN;
++	enum typec_cc_status other = TYPEC_CC_OPEN;
++
++	regmap_read(port->regmap, port->base + PM660_TYPEC_STATUS_1, &s1);
++	regmap_read(port->regmap, port->base + PM660_TYPEC_STATUS_2, &s2);
++	regmap_read(port->regmap, port->base + PM660_TYPEC_STATUS_4, &s4);
++
++	if (!(s4 & PM660_TYPEC_CC_ATTACHED)) {
++		*cc1 = TYPEC_CC_OPEN;
++		*cc2 = TYPEC_CC_OPEN;
++		goto out;
++	}
++
++	if (s4 & PM660_UFP_DFP_MODE_STATUS) {
++		if (s2 & PM660_DFP_TYPEC_RD_OPEN) {
++			active = TYPEC_CC_RD;
++		} else if (s2 & PM660_DFP_TYPEC_RD_RA_VCONN) {
++			active = TYPEC_CC_RD;
++			other = TYPEC_CC_RA;
++		} else if (s2 & PM660_DFP_TYPEC_RD_RD) {
++			active = TYPEC_CC_RD;
++			other = TYPEC_CC_RD;
++		} else if (s2 & PM660_DFP_TYPEC_RA_RA) {
++			active = TYPEC_CC_RA;
++			other = TYPEC_CC_RA;
++		} else if (s2 & PM660_DFP_TYPEC_RA_OPEN) {
++			active = TYPEC_CC_RA;
++		}
++	} else {
++		if (s1 & PM660_UFP_TYPEC_RD3P0)
++			active = TYPEC_CC_RP_3_0;
++		else if (s1 & PM660_UFP_TYPEC_RD1P5)
++			active = TYPEC_CC_RP_1_5;
++		else if (s1 & PM660_UFP_TYPEC_RDSTD)
++			active = TYPEC_CC_RP_DEF;
++	}
++
++	if (s4 & PM660_TYPEC_CC_ORIENTATION) {
++		*cc1 = other;
++		*cc2 = active;
++	} else {
++		*cc1 = active;
++		*cc2 = other;
++	}
++
++out:
++	port->cc1 = *cc1;
++	port->cc2 = *cc2;
++	return 0;
++}
++
++static int pm660_port_set_cc(struct tcpc_dev *tcpc, enum typec_cc_status cc)
++{
++	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
++	struct pmic_typec_port *port = tcpm->pmic_typec_port;
++	unsigned int val;
++
++	switch (cc) {
++	case TYPEC_CC_RD:
++		val = PM660_UFP_EN_CMD;
++		break;
++	case TYPEC_CC_RP_DEF:
++	case TYPEC_CC_RP_1_5:
++	case TYPEC_CC_RP_3_0:
++		val = PM660_DFP_EN_CMD;
++		break;
++	case TYPEC_CC_OPEN:
++	default:
++		val = PM660_TYPEC_DISABLE_CMD;
++		break;
++	}
++
++	return regmap_update_bits(port->regmap,
++				  port->base + PM660_TYPEC_SW_CTRL,
++				  PM660_TYPEC_POWER_ROLE_CMD_MASK, val);
++}
++
++static int pm660_port_set_polarity(struct tcpc_dev *tcpc,
++				   enum typec_cc_polarity polarity)
++{
++	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
++	struct pmic_typec_port *port = tcpm->pmic_typec_port;
++	unsigned int val = (polarity == TYPEC_POLARITY_CC2) ?
++			   PM660_VCONN_EN_ORIENTATION : 0;
++
++	return regmap_update_bits(port->regmap,
++				  port->base + PM660_TYPEC_SW_CTRL,
++				  PM660_VCONN_EN_ORIENTATION, val);
++}
++
++static int pm660_port_set_vconn(struct tcpc_dev *tcpc, bool on)
++{
++	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
++	struct pmic_typec_port *port = tcpm->pmic_typec_port;
++	unsigned int val = PM660_VCONN_EN_SRC | (on ? PM660_VCONN_EN_VALUE : 0);
++
++	return regmap_update_bits(port->regmap,
++				  port->base + PM660_TYPEC_SW_CTRL,
++				  PM660_VCONN_EN_SRC | PM660_VCONN_EN_VALUE,
++				  val);
++}
++
++static int pm660_port_set_vbus(struct tcpc_dev *tcpc, bool on, bool charge)
++{
++	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
++	struct pmic_typec_port *port = tcpm->pmic_typec_port;
++	int ret;
++
++	ret = regmap_update_bits(port->regmap,
++				 (int)port->base + PM660_OTG_CMD_REG,
++				 PM660_OTG_EN_BIT, on ? PM660_OTG_EN_BIT : 0);
++	if (!ret) {
++		port->vbus_enabled = on;
++		if (port->tcpm_port)
++			tcpm_vbus_change(port->tcpm_port);
++	}
++	return ret;
++}
++
++static int pm660_port_start_toggling(struct tcpc_dev *tcpc,
++				     enum typec_port_type port_type,
++				     enum typec_cc_status cc)
++{
++	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
++	struct pmic_typec_port *port = tcpm->pmic_typec_port;
++	unsigned int val = 0;
++
++	if (port_type == TYPEC_PORT_SNK)
++		val = PM660_UFP_EN_CMD;
++	else if (port_type == TYPEC_PORT_SRC)
++		val = PM660_DFP_EN_CMD;
++
++	return regmap_update_bits(port->regmap,
++				  port->base + PM660_TYPEC_SW_CTRL,
++				  PM660_TYPEC_POWER_ROLE_CMD_MASK, val);
++}
++
++static irqreturn_t pm660_port_typec_isr(int irq, void *data)
++{
++	struct pmic_typec_port *port = data;
++
++	if (port->tcpm_port) {
++		tcpm_cc_change(port->tcpm_port);
++		tcpm_vbus_change(port->tcpm_port);
++	}
++	return IRQ_HANDLED;
++}
++
++static int pm660_port_start(struct pmic_typec *tcpm,
++			    struct tcpm_port *tcpm_port)
++{
++	struct pmic_typec_port *port = tcpm->pmic_typec_port;
++
++	port->tcpm_port = tcpm_port;
++	/* Unlock SEC_ACCESS and clear forced-UFP mode so PM660 advertises Rp. */
++	regmap_write(port->regmap, port->base + PM660_TYPEC_SEC_ACCESS,
++		     PM660_TYPEC_SEC_ACCESS_MAGIC);
++	regmap_update_bits(port->regmap, port->base + PM660_TYPEC_CFG_2,
++			   PM660_TYPEC_UFP_MODE, 0);
++	if (port->typec_irq > 0)
++		enable_irq(port->typec_irq);
++	if (port->vbus_irq > 0)
++		enable_irq(port->vbus_irq);
++
++	tcpm_cc_change(tcpm_port);
++	tcpm_vbus_change(tcpm_port);
++	return 0;
++}
++
++static void pm660_port_stop(struct pmic_typec *tcpm)
++{
++	struct pmic_typec_port *port = tcpm->pmic_typec_port;
++
++	if (port->typec_irq > 0)
++		disable_irq(port->typec_irq);
++	if (port->vbus_irq > 0)
++		disable_irq(port->vbus_irq);
++	port->tcpm_port = NULL;
++}
++
++int qcom_pmic_typec_pm660_port_probe(struct platform_device *pdev,
++				     struct pmic_typec *tcpm,
++				     const struct pmic_typec_port_resources *res,
++				     struct regmap *regmap,
++				     u32 base)
++{
++	struct device *dev = &pdev->dev;
++	struct pmic_typec_port *port;
++	int ret;
++
++	port = devm_kzalloc(dev, sizeof(*port), GFP_KERNEL);
++	if (!port)
++		return -ENOMEM;
++
++	port->dev = dev;
++	port->regmap = regmap;
++	port->base = base;
++
++	port->typec_irq = platform_get_irq_byname_optional(pdev, "type-c-change");
++	if (port->typec_irq > 0) {
++		ret = devm_request_threaded_irq(dev, port->typec_irq, NULL,
++						pm660_port_typec_isr,
++						IRQF_ONESHOT | IRQF_NO_AUTOEN,
++						"pm660-type-c-change", port);
++		if (ret)
++			return ret;
++	}
++
++	port->vbus_irq = platform_get_irq_byname_optional(pdev, "usbin-plugin");
++	if (port->vbus_irq > 0) {
++		ret = devm_request_threaded_irq(dev, port->vbus_irq, NULL,
++						pm660_port_typec_isr,
++						IRQF_ONESHOT | IRQF_NO_AUTOEN,
++						"pm660-usbin-plugin", port);
++		if (ret)
++			return ret;
++	}
++
++	tcpm->pmic_typec_port = port;
++	tcpm->tcpc.get_vbus = pm660_port_get_vbus;
++	tcpm->tcpc.get_cc = pm660_port_get_cc;
++	tcpm->tcpc.set_cc = pm660_port_set_cc;
++	tcpm->tcpc.set_polarity = pm660_port_set_polarity;
++	tcpm->tcpc.set_vconn = pm660_port_set_vconn;
++	tcpm->tcpc.set_vbus = pm660_port_set_vbus;
++	tcpm->tcpc.start_toggling = pm660_port_start_toggling;
++
++	tcpm->port_start = pm660_port_start;
++	tcpm->port_stop = pm660_port_stop;
++
++	return 0;
++}

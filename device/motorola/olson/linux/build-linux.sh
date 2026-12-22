@@ -120,6 +120,44 @@ if [ -x "$ROOT/.bootloader/stock-olson/hexagonrpcd" ]; then
 	chmod +x "$R/bin/hexagonrpcd"
 fi
 
+# WiFi runtime + hashed wpa_supplicant.conf + ADB-over-TCP opt-in.
+WIFI_ROOT=$ROOT/.bootloader/alpine-wifi-aarch64
+if [ -x "$WIFI_ROOT/sbin/wpa_supplicant" ]; then
+	cp -L "$WIFI_ROOT/sbin/wpa_supplicant" "$WIFI_ROOT/sbin/wpa_cli" "$R/sbin/"
+	chmod +x "$R/sbin/wpa_supplicant" "$R/sbin/wpa_cli"
+	for lib in libcrypto.so.3 libssl.so.3 libdbus-1.so.3 libgcc_s.so.1 \
+		   libnl-3.so.200 libnl-genl-3.so.200 libnl-route-3.so.200 \
+		   libpcsclite.so.1; do
+		[ -e "$WIFI_ROOT/usr/lib/$lib" ] && cp -L "$WIFI_ROOT/usr/lib/$lib" "$R/usr/lib/$lib"
+	done
+	cp "$ROOT/global/harness/linux/gkiw-wifi-up.sh" "$R/bin/gkiw-wifi-up"
+	cp "$ROOT/global/harness/linux/gkiw-wifi-dhcpc.sh" "$R/bin/gkiw-wifi-dhcpc"
+	chmod +x "$R/bin/gkiw-wifi-up" "$R/bin/gkiw-wifi-dhcpc"
+fi
+WIFI_ENV=${WIFI_ENV:-$HOME/.config/gkiw/wifi.env}
+if [ -f "$WIFI_ENV" ]; then
+	(
+		unset WIFI_SSID WIFI_PSK
+		. "$WIFI_ENV"
+		mkdir -p "$R/etc/wpa_supplicant"
+		WIFI_SSID="$WIFI_SSID" WIFI_PSK="$WIFI_PSK" \
+			python3 - "$R/etc/wpa_supplicant/wpa_supplicant.conf" <<'PY'
+import hashlib, os, sys
+ssid = os.environ["WIFI_SSID"].strip().encode("utf-8")
+psk = os.environ["WIFI_PSK"].strip().encode("utf-8")
+if len(psk) == 64 and all(c in b"0123456789abcdefABCDEF" for c in psk):
+    psk_field = psk.decode("ascii").lower()
+else:
+    psk_field = hashlib.pbkdf2_hmac("sha1", psk, ssid, 4096, 32).hex()
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write("ctrl_interface=/run/wpa_supplicant\nupdate_config=0\nnetwork={\n")
+    f.write(f"\tssid={ssid.hex()}\n\tpsk={psk_field}\n}}\n")
+PY
+	)
+	: > "$R/etc/gkiw/adb-tcp"
+fi
+
 chmod +x "$R/init" "$R/bin/busybox" "$R/bin/gkiw-adbd" "$R/bin/i2cscan" \
 	"$R/bin/rmtfs" "$R/bin/tqftpserv" \
 	"$R/bin/pet-wdt" "$R/bin/logcat" "$R/etc/gkiw/boot.sh"

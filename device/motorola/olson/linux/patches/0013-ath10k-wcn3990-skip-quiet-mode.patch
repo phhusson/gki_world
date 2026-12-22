@@ -1,0 +1,17 @@
+diff --git a/drivers/net/wireless/ath/ath10k/thermal.c b/drivers/net/wireless/ath/ath10k/thermal.c
+index 8b15ec07b..2bbeeae47 100644
+--- a/drivers/net/wireless/ath/ath10k/thermal.c
++++ b/drivers/net/wireless/ath/ath10k/thermal.c
+@@ -133,6 +133,12 @@ void ath10k_thermal_set_throttling(struct ath10k *ar)
+ 	if (!test_bit(WMI_SERVICE_THERM_THROT, ar->wmi.svc_map))
+ 		return;
+ 
++	/* Olson's WCN3990 WLAN.HL.2.0.1-00853 firmware crashes (WLAN RT
++	 * PC=b001b9d0) on WMI_TLV_PDEV_SET_QUIET_MODE_CMDID.
++	 */
++	if (ar->hw_rev == ATH10K_HW_WCN3990)
++		return;
++
+ 	if (!ar->wmi.ops->gen_pdev_set_quiet_mode)
+ 		return;
+ 

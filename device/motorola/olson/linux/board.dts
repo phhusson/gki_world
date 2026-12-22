@@ -11,6 +11,8 @@
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/iio/qcom,spmi-vadc.h>
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include <dt-bindings/phy/phy-qcom-qmp.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/power/qcom-rpmpd.h>
 #include <dt-bindings/reset/qcom,sdm845-aoss.h>
@@ -20,6 +22,7 @@
 #include <dt-bindings/sound/qcom,q6asm.h>
 #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
 #include <dt-bindings/thermal/thermal.h>
+#include <dt-bindings/usb/pd.h>
 #include "sdm670.dtsi"
 #include "pm660.dtsi"
 #include "pm660l.dtsi"
@@ -376,7 +379,7 @@
 			label = "Flip Hall Sensor";
 			linux,input-type = <EV_SW>;
 			linux,code = <SW_LID>;
-			gpios = <&tlmm 133 GPIO_ACTIVE_LOW>;
+			gpios = <&tlmm 133 GPIO_ACTIVE_HIGH>;
 			debounce-interval = <200>;
 		};
 	};
@@ -1153,6 +1156,79 @@
 	status = "okay";
 };
 
+&spmi_bus {
+	pmic@0 {
+		pm660_typec: typec@1300 {
+			compatible = "qcom,pm660-typec";
+			reg = <0x1300>, <0x1700>;
+			interrupts = <0x0 0x13 0x7 IRQ_TYPE_EDGE_RISING>,
+				     <0x0 0x17 0x0 IRQ_TYPE_EDGE_RISING>,
+				     <0x0 0x17 0x1 IRQ_TYPE_EDGE_RISING>,
+				     <0x0 0x17 0x2 IRQ_TYPE_EDGE_RISING>,
+				     <0x0 0x17 0x3 IRQ_TYPE_EDGE_RISING>,
+				     <0x0 0x17 0x4 IRQ_TYPE_EDGE_RISING>,
+				     <0x0 0x17 0x5 IRQ_TYPE_EDGE_RISING>,
+				     <0x0 0x17 0x6 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "type-c-change",
+					  "sig-tx",
+					  "sig-rx",
+					  "msg-tx",
+					  "msg-rx",
+					  "msg-tx-failed",
+					  "msg-tx-discarded",
+					  "msg-rx-discarded";
+			vdd-pdphy-supply = <&vreg_l7b_3p125>;
+
+			connector {
+				compatible = "usb-c-connector";
+				power-role = "dual";
+				data-role = "dual";
+				self-powered;
+
+				source-pdos = <PDO_FIXED(5000, 500, PDO_FIXED_DUAL_ROLE | PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP)>;
+				sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_DUAL_ROLE | PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP)>;
+				op-sink-microwatt = <2500000>;
+
+				altmodes {
+					displayport {
+						svid = /bits/ 16 <0xff01>;
+						vdo = <0x00001c46>;
+					};
+				};
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					port@0 {
+						reg = <0>;
+
+						pm660_typec_hs_in: endpoint {
+							remote-endpoint = <&usb_1_dwc3_hs>;
+						};
+					};
+
+					port@1 {
+						reg = <1>;
+
+						pm660_typec_ss_in: endpoint {
+							remote-endpoint = <&usb_1_qmpphy_out>;
+						};
+					};
+
+					port@2 {
+						reg = <2>;
+
+						pm660_typec_sbu_out: endpoint {
+							remote-endpoint = <&usb_c_sbu_mux_ep>;
+						};
+					};
+				};
+			};
+		};
+	};
+};
+
 &pm660_adc {
 	status = "okay";
 };
@@ -1176,16 +1252,205 @@
 	status = "okay";
 };
 
+&soc {
+	usb-c-sbu-mux {
+		compatible = "gpio-sbu-mux";
+
+		enable-gpios = <&tlmm 50 GPIO_ACTIVE_HIGH>;
+		select-gpios = <&tlmm 40 GPIO_ACTIVE_HIGH>;
+
+		mode-switch;
+		orientation-switch;
+
+		port {
+			usb_c_sbu_mux_ep: endpoint {
+				remote-endpoint = <&pm660_typec_sbu_out>;
+			};
+		};
+	};
+
+	usb_1_qmpphy: phy@88e8000 {
+		compatible = "qcom,sdm845-qmp-usb3-dp-phy";
+		reg = <0 0x088e8000 0 0x3000>;
+		status = "okay";
+
+		clocks = <&gcc GCC_USB3_PRIM_PHY_AUX_CLK>,
+			 <&gcc GCC_USB3_PRIM_CLKREF_CLK>,
+			 <&gcc GCC_USB3_PRIM_PHY_COM_AUX_CLK>,
+			 <&gcc GCC_USB3_PRIM_PHY_PIPE_CLK>,
+			 <&gcc GCC_USB_PHY_CFG_AHB2PHY_CLK>;
+		clock-names = "aux",
+			      "ref",
+			      "com_aux",
+			      "usb3_pipe",
+			      "cfg_ahb";
+
+		resets = <&gcc GCC_USB3_PHY_PRIM_BCR>,
+			 <&gcc GCC_USB3_DP_PHY_PRIM_BCR>;
+		reset-names = "phy", "common";
+
+		vdda-phy-supply = <&vreg_l1a_1p225>;
+		vdda-pll-supply = <&vreg_l1b_0p925>;
+
+		#clock-cells = <1>;
+		#phy-cells = <1>;
+		orientation-switch;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				usb_1_qmpphy_out: endpoint {
+					remote-endpoint = <&pm660_typec_ss_in>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				usb_1_qmpphy_usb_ss_in: endpoint {
+				};
+			};
+
+			port@2 {
+				reg = <2>;
+
+				usb_1_qmpphy_dp_in: endpoint {
+					remote-endpoint = <&mdss_dp_out>;
+				};
+			};
+		};
+	};
+};
+
 &usb_1 {
 	qcom,select-utmi-as-pipe-clk;
 	status = "okay";
 };
 
 &usb_1_dwc3 {
-	dr_mode = "peripheral";
+	dr_mode = "otg";
+	usb-role-switch;
 	phys = <&usb_1_hsphy>;
 	phy-names = "usb2-phy";
 	maximum-speed = "high-speed";
+
+	port {
+		usb_1_dwc3_hs: endpoint {
+			remote-endpoint = <&pm660_typec_hs_in>;
+		};
+	};
+};
+
+&dispcc {
+	clocks = <&rpmhcc RPMH_CXO_CLK>,
+		 <&gcc GCC_DISP_GPLL0_CLK_SRC>,
+		 <&gcc GCC_DISP_GPLL0_DIV_CLK_SRC>,
+		 <&mdss_dsi0_phy DSI_BYTE_PLL_CLK>,
+		 <&mdss_dsi0_phy DSI_PIXEL_PLL_CLK>,
+		 <&mdss_dsi1_phy DSI_BYTE_PLL_CLK>,
+		 <&mdss_dsi1_phy DSI_PIXEL_PLL_CLK>,
+		 <&usb_1_qmpphy QMP_USB43DP_DP_LINK_CLK>,
+		 <&usb_1_qmpphy QMP_USB43DP_DP_VCO_DIV_CLK>;
+};
+
+&mdss {
+	dp_opp_table: opp-table {
+		compatible = "operating-points-v2";
+
+		opp-162000000 {
+			opp-hz = /bits/ 64 <162000000>;
+			required-opps = <&rpmhpd_opp_low_svs>;
+		};
+
+		opp-270000000 {
+			opp-hz = /bits/ 64 <270000000>;
+			required-opps = <&rpmhpd_opp_low_svs>;
+		};
+
+		opp-540000000 {
+			opp-hz = /bits/ 64 <540000000>;
+			required-opps = <&rpmhpd_opp_svs>;
+		};
+
+		opp-810000000 {
+			opp-hz = /bits/ 64 <810000000>;
+			required-opps = <&rpmhpd_opp_nom>;
+		};
+	};
+
+	mdss_dp: displayport-controller@ae90000 {
+		compatible = "qcom,sdm845-dp";
+		status = "okay";
+		reg = <0 0x0ae90000 0 0x200>,
+		      <0 0x0ae90200 0 0x200>,
+		      <0 0x0ae90400 0 0x600>,
+		      <0 0x0ae90a00 0 0x600>,
+		      <0 0x0ae91000 0 0x600>;
+
+		interrupt-parent = <&mdss>;
+		interrupts = <12>;
+
+		clocks = <&dispcc DISP_CC_MDSS_AHB_CLK>,
+			 <&dispcc DISP_CC_MDSS_DP_AUX_CLK>,
+			 <&dispcc DISP_CC_MDSS_DP_LINK_CLK>,
+			 <&dispcc DISP_CC_MDSS_DP_LINK_INTF_CLK>,
+			 <&dispcc DISP_CC_MDSS_DP_PIXEL_CLK>,
+			 <&dispcc DISP_CC_MDSS_DP_PIXEL1_CLK>;
+		clock-names = "core_iface",
+			      "core_aux",
+			      "ctrl_link",
+			      "ctrl_link_iface",
+			      "stream_pixel",
+			      "stream_1_pixel";
+		assigned-clocks = <&dispcc DISP_CC_MDSS_DP_LINK_CLK_SRC>,
+				  <&dispcc DISP_CC_MDSS_DP_PIXEL_CLK_SRC>,
+				  <&dispcc DISP_CC_MDSS_DP_PIXEL1_CLK_SRC>;
+		assigned-clock-parents = <&usb_1_qmpphy QMP_USB43DP_DP_LINK_CLK>,
+					 <&usb_1_qmpphy QMP_USB43DP_DP_VCO_DIV_CLK>,
+					 <&usb_1_qmpphy QMP_USB43DP_DP_VCO_DIV_CLK>;
+		phys = <&usb_1_qmpphy QMP_USB43DP_DP_PHY>;
+		phy-names = "dp";
+
+		operating-points-v2 = <&dp_opp_table>;
+		power-domains = <&rpmhpd SDM845_CX>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				mdss_dp_in: endpoint {
+					remote-endpoint = <&dpu_intf2_out>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				mdss_dp_out: endpoint {
+					remote-endpoint = <&usb_1_qmpphy_dp_in>;
+				};
+			};
+		};
+	};
+};
+
+&mdss_mdp {
+	ports {
+		port@2 {
+			reg = <2>;
+
+			dpu_intf2_out: endpoint {
+				remote-endpoint = <&mdss_dp_in>;
+			};
+		};
+	};
 };
 
 &tlmm {
@@ -1431,6 +1696,16 @@
 			DCVDD-supply = <&vreg_l13a_1p8>;
 			MICVDD-supply = <&vreg_l13a_1p8>;
 			#sound-dai-cells = <1>;
+
+			pinctrl-names = "default";
+			pinctrl-0 = <&cs47l90_pinsettings>;
+
+			cs47l90_pinsettings: pin-settings {
+				aif1-pins {
+					groups = "aif1";
+					function = "aif1";
+				};
+			};
 		};
 	};
 };
@@ -1580,6 +1855,13 @@
 		reg = <0x0c>;
 		vdd-supply = <&camera_rear_vdig_ldo>;
 		vio-supply = <&camera_vio_ldo>;
+	};
+
+	flash@63 {
+		compatible = "awinic,aw3643";
+		reg = <0x63>;
+		vana-supply = <&camera_vana_ldo>;
+		enable-gpios = <&tlmm 25 GPIO_ACTIVE_HIGH>;
 	};
 
 	imx519: camera@1a {
