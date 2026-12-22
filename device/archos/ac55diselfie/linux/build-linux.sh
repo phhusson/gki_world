@@ -122,8 +122,16 @@ mkdir -p "$TMP/root/bin" "$TMP/root/lib"
 	"$ROOT/global/harness/linux/gkiw-arec.c" -lm
 "$CC" -static -O2 -s -o "$TMP/root/bin/gkiw-amixer" \
 	"$ROOT/global/harness/linux/gkiw-amixer.c"
-BUSYBOX=${BUSYBOX:-$ROOT/.bootloader/pro1-rootfs/bin/busybox}
-MUSL=${MUSL:-$ROOT/.bootloader/pro1-rootfs/lib/ld-musl-aarch64.so.1}
+if [ -z "${BUSYBOX:-}" ]; then
+	if [ -f "$ROOT/.bootloader/pro1-rootfs/bin/busybox" ]; then
+		BUSYBOX="$ROOT/.bootloader/pro1-rootfs/bin/busybox"
+	else
+		"$ROOT/global/harness/linux/scripts/fetch-alpine-root.sh" \
+			"$ROOT/.bootloader/alpine-root"
+		BUSYBOX="$ROOT/.bootloader/alpine-root/bin/busybox"
+	fi
+fi
+MUSL=${MUSL:-$(dirname "$(dirname "$BUSYBOX")")/lib/ld-musl-aarch64.so.1}
 cp "$BUSYBOX" "$TMP/root/bin/busybox"
 # busybox --install symlinks.  busybox's ash runs external commands
 # through PATH and never consults the applet table (only the direct
