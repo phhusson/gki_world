@@ -1,0 +1,82 @@
+--- a/drivers/fastboot/fb_mmc.c
++++ b/drivers/fastboot/fb_mmc.c
+@@ -361,6 +361,48 @@
+ 	return ret;
+ }
+ 
++static struct blk_desc *fastboot_mmc_get_sd_dev(char *response)
++{
++	struct blk_desc *found = NULL;
++	int found_num = -1;
++	int n = get_mmc_num();
++	int i;
++
++	for (i = 0; i < n; i++) {
++		struct mmc *mmc = find_mmc_device(i);
++		struct blk_desc *desc;
++
++		if (!mmc)
++			continue;
++		if (mmc_init(mmc))
++			continue;
++		/* Strictly require SD protocol — never touch internal eMMC. */
++		if (!IS_SD(mmc))
++			continue;
++
++		desc = mmc_get_blk_desc(mmc);
++		if (!desc || !desc->lba || !desc->blksz)
++			continue;
++
++		if (found) {
++			fastboot_fail("multiple SD cards found", response);
++			return NULL;
++		}
++		found = desc;
++		found_num = i;
++	}
++
++	if (!found) {
++		fastboot_fail("no SD card found (refusing internal storage)",
++			      response);
++		return NULL;
++	}
++
++	printf("gkiw: fastboot flash sdboot: targeting SD card mmc %d (%lu blocks of %lu bytes)\n",
++	       found_num, (unsigned long)found->lba, found->blksz);
++	return found;
++}
++
+ /**
+  * fastboot_mmc_flash_write() - Write image to eMMC for fastboot
+  *
+@@ -376,6 +418,30 @@
+ {
+ 	struct blk_desc *dev_desc;
+ 	struct disk_partition info = {0};
++
++	if (!strcmp(cmd, "sdboot")) {
++		dev_desc = fastboot_mmc_get_sd_dev(response);
++		if (!dev_desc)
++			return;
++
++		strlcpy((char *)&info.name, cmd, sizeof(info.name));
++		info.start	= 0;
++		info.size	= dev_desc->lba;
++		info.blksz	= dev_desc->blksz;
++
++		if (is_sparse_image(download_buffer)) {
++			fastboot_block_write_sparse_image(dev_desc, &info, cmd,
++							  download_buffer,
++							  response);
++		} else {
++			fastboot_block_write_raw_image(dev_desc, &info, cmd,
++						       download_buffer,
++						       download_bytes,
++						       response);
++		}
++		part_init(dev_desc);
++		return;
++	}
+ 
+ #if CONFIG_IS_ENABLED(FASTBOOT_MMC_BOOT_SUPPORT)
+ 	if (!strcmp(cmd, CONFIG_VAL(FASTBOOT_MMC_BOOT1_NAME))) {
