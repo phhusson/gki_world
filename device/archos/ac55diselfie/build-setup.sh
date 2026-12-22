@@ -44,5 +44,5 @@ exec "$ROOT/global/harness/linux/build-setup.sh" \
 	--dtb-name msm8937-ac55diselfie \
 	--kernel "$KERNEL" \
 	--dtb "$DTB" \
-	--cmdline "console=tty0 consoleblank=60 nokaslr loglevel=7" \
+	--cmdline "console=tty0 consoleblank=60 loglevel=7" \
 	--out "$OUT"

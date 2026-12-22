@@ -300,7 +300,7 @@ mkdir -p "$OUT"
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$OUT/initramfs.cpio.gz"
 
-GKIW_CMDLINE="console=tty0 consoleblank=60 ignore_loglevel loglevel=8 log_buf_len=8M nokaslr oops=panic panic=10 spidev.bufsiz=16384 androidboot.serialno=$SERIAL" \
+GKIW_CMDLINE="console=tty0 consoleblank=60 ignore_loglevel loglevel=8 log_buf_len=8M oops=panic panic=10 spidev.bufsiz=16384 androidboot.serialno=$SERIAL" \
 	"$ROOT/soc/qcom/msm8937/linux/mklinuximg.sh" \
 	"$KERNEL/arch/arm64/boot/Image" \
 	"$KERNEL/arch/arm64/boot/dts/qcom/msm8937-ac55diselfie.dtb" \

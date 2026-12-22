@@ -107,6 +107,19 @@ echo "=== [3/3] Packaging gkiw-boot-$BOARD.tar.gz ==="
 [ -d "$SETUP_OUT/2ndstage" ] || { echo "build.sh: missing $SETUP_OUT/2ndstage" >&2; exit 1; }
 [ -d "$SETUP_OUT/gki_world/$BOARD" ] || { echo "build.sh: missing $SETUP_OUT/gki_world/$BOARD" >&2; exit 1; }
 
+# Include the built kernel config alongside Image.gz when available.
+KCFG_SRC=""
+if [ -n "$KERNEL" ] && [ -f "$KERNEL/.config" ]; then
+	KCFG_SRC="$KERNEL/.config"
+elif [ "$TARGET" = "archos/ac55diselfie" ] && [ -f "$ROOT/.kernel/v7.3.6/.config" ]; then
+	KCFG_SRC="$ROOT/.kernel/v7.3.6/.config"
+elif [ -f "$ROOT/.kernel/linux-6.18.y/.config" ]; then
+	KCFG_SRC="$ROOT/.kernel/linux-6.18.y/.config"
+fi
+if [ -n "$KCFG_SRC" ]; then
+	cp -f "$KCFG_SRC" "$SETUP_OUT/2ndstage/Image.gz-config"
+fi
+
 tar -C "$SETUP_OUT" -czf "$OUT/gkiw-boot-$BOARD.tar.gz" 2ndstage "gki_world/$BOARD"
 
 echo "=== Bundle ready in $OUT ==="
