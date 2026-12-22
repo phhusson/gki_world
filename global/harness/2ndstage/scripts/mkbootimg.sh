@@ -269,7 +269,7 @@ dtb = open(dtb_path, "rb").read()
 dtb_offset = 0x100
 table = bytearray(max(roundup(dtb_offset + len(dtb), page_size), page_size))
 
-def env_u32(name, default=0):
+def env_u32(name, default="0"):
     return int(os.environ.get(name, default), 0)
 
 pmic = [env_u32("GKIW_QCDT_PMIC_REV_%d" % i) for i in range(4)]

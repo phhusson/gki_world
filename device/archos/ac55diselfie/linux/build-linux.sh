@@ -5,7 +5,7 @@
 # (AC55DISELFIE, MSM8937 / Snapdragon 430).
 #
 # Usage:
-#   device/archos/ac55diselfie/linux/build-linux.sh [--kernel <dir>]
+#   device/archos/ac55diselfie/linux/build-linux.sh [--kernel <dir>] [--kernel-only]
 #
 # Environment:
 #   KERNEL    kernel checkout (default: .kernel/v7.3.6)
@@ -28,10 +28,12 @@ JOBS=${JOBS:-$(nproc)}
 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
 CC=${CC:-${CROSS_COMPILE}gcc}
 SERIAL=${SERIAL:-341a366c}
+KERNEL_ONLY=0
 
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--kernel) KERNEL=$2; shift 2 ;;
+	--kernel-only) KERNEL_ONLY=1; shift ;;
 	*) echo "unknown argument: $1" >&2; exit 1 ;;
 	esac
 done
@@ -104,6 +106,8 @@ if ! grep -q msm8937-ac55diselfie \
 fi
 
 $KBUILD -j"$JOBS" Image qcom/msm8937-ac55diselfie.dtb
+
+[ "$KERNEL_ONLY" -eq 0 ] || exit 0
 
 # initramfs: static init + gkiw-adbd, plus the dynamic musl busybox from the
 # pro1 rootfs (same pattern as the berkeley/dandelion images).

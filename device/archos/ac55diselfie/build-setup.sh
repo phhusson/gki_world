@@ -27,7 +27,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ ! -f "$KERNEL/arch/arm64/boot/Image" ]; then
-	"$ROOT/device/archos/ac55diselfie/linux/build-linux.sh" --kernel "$KERNEL"
+	"$ROOT/device/archos/ac55diselfie/linux/build-linux.sh" --kernel "$KERNEL" --kernel-only
 fi
 
 if [ -z "$DTB" ]; then
