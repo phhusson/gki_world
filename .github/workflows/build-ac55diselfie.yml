@@ -6,119 +6,22 @@ on:
     # Build at most once per hour to avoid churning CI minutes during rapid commits.
     - cron: '23 * * * *'
 
-concurrency:
-  group: build-ac55diselfie-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
   actions: read
 
 jobs:
-  check-changed:
-    runs-on: ubuntu-latest
-    outputs:
-      should_build: ${{ steps.check.outputs.should_build }}
-      sha: ${{ github.sha }}
-    steps:
-      - name: Checkout repository history
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Check whether ac55diselfie-relevant paths changed since last build
-        id: check
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "Manual dispatch — building."
-            echo "should_build=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          LAST_SHA=$(gh run list \
-            --repo "${{ github.repository }}" \
-            --workflow "build-ac55diselfie.yml" \
-            --branch "${{ github.ref_name }}" \
-            --status success \
-            --limit 1 \
-            --json headSha \
-            --jq '.[0].headSha // ""')
-          echo "Last successful SHA: ${LAST_SHA:-<none>}"
-          echo "Current SHA: ${{ github.sha }}"
-          if [ -z "$LAST_SHA" ]; then
-            echo "No previous successful run — building."
-            echo "should_build=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ "$LAST_SHA" = "${{ github.sha }}" ]; then
-            echo "HEAD unchanged — skipping."
-            echo "should_build=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          CHANGED=$(git diff --name-only "$LAST_SHA" "${{ github.sha }}" -- \
-            build.sh \
-            .github/workflows/build-ac55diselfie.yml \
-            device/archos/ac55diselfie \
-            soc/qcom/msm8937 \
-            soc/qcom/linux \
-            global/harness || echo "DIFF_ERROR")
-          if [ -n "$CHANGED" ]; then
-            echo "Relevant changes detected:"
-            echo "$CHANGED"
-            echo "should_build=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No ac55diselfie-relevant changes since $LAST_SHA — skipping."
-            echo "should_build=false" >> "$GITHUB_OUTPUT"
-          fi
-
   build:
-    needs: check-changed
-    if: needs.check-changed.outputs.should_build == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ca-certificates cpio curl \
-            device-tree-compiler flex gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-            git kmod libgnutls28-dev libncurses-dev libssl-dev lz4 make \
-            python3 python3-pip python3-pyelftools python3-setuptools \
-            rsync swig uuid-dev xz-utils zstd
-
-      - name: Cache U-Boot and Linux sources
-        uses: actions/cache@v4
-        with:
-          path: |
-            .bootloader/u-boot
-            .kernel/v7.3.6
-          key: ac55diselfie-sources-v1-${{ hashFiles('device/archos/ac55diselfie/harness/2ndstage.conf', 'device/archos/ac55diselfie/linux/build-linux.sh') }}
-          restore-keys: |
-            ac55diselfie-sources-v1-
-
-      - name: Fetch Linux v7.3.6 if cache missed
-        run: |
-          if [ ! -f .kernel/v7.3.6/Makefile ]; then
-            mkdir -p .kernel
-            git clone --depth=1 --branch v7.3.6 \
-              https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git \
-              .kernel/v7.3.6
-          fi
-
-      - name: Build archos/ac55diselfie bundle
-        run: bash build.sh archos/ac55diselfie
-
-      - name: Upload bundle artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: archos-ac55diselfie-${{ github.sha }}
-          retention-days: 14
-          path: |
-            .bootloader/out/archos-ac55diselfie/2ndstage.img
-            .bootloader/out/archos-ac55diselfie/setup-archos-ac55diselfie.img
-            .bootloader/out/archos-ac55diselfie/gkiw-boot-archos-ac55diselfie.tar.gz
+    uses: ./.github/workflows/build-device.yml
+    with:
+      target: archos/ac55diselfie
+      kernel-ref: v7.3.6
+      workflow-file: build-ac55diselfie.yml
+      relevant-paths: |
+        build.sh
+        .github/workflows/build-ac55diselfie.yml
+        .github/workflows/build-device.yml
+        device/archos/ac55diselfie
+        soc/qcom/msm8937
+        soc/qcom/linux
+        global/harness

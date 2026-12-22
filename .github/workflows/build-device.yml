@@ -1,0 +1,145 @@
+name: Build device bundle
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: Device target passed to build.sh
+        required: true
+        type: string
+      kernel-ref:
+        description: Linux branch or tag used by the device
+        required: true
+        type: string
+      workflow-file:
+        description: Caller workflow file used to find the last successful run
+        required: true
+        type: string
+      relevant-paths:
+        description: Newline-separated repository paths that trigger a build
+        required: true
+        type: string
+
+concurrency:
+  group: build-${{ inputs.target }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  check-changed:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      - name: Checkout repository history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whether device-relevant paths changed since last build
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEVANT_PATHS: ${{ inputs.relevant-paths }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "Manual dispatch — building."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          LAST_SHA=$(gh run list \
+            --repo "${{ github.repository }}" \
+            --workflow "${{ inputs.workflow-file }}" \
+            --branch "${{ github.ref_name }}" \
+            --status success \
+            --limit 1 \
+            --json headSha \
+            --jq '.[0].headSha // ""')
+          echo "Last successful SHA: ${LAST_SHA:-<none>}"
+          echo "Current SHA: ${{ github.sha }}"
+          if [ -z "$LAST_SHA" ]; then
+            echo "No previous successful run — building."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$LAST_SHA" = "${{ github.sha }}" ]; then
+            echo "HEAD unchanged — skipping."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mapfile -t PATHS <<< "$RELEVANT_PATHS"
+          CHANGED=$(git diff --name-only "$LAST_SHA" "${{ github.sha }}" -- "${PATHS[@]}" || echo "DIFF_ERROR")
+          if [ -n "$CHANGED" ]; then
+            echo "Relevant changes detected:"
+            echo "$CHANGED"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No relevant changes since $LAST_SHA — skipping."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check-changed
+    if: needs.check-changed.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cpio curl \
+            device-tree-compiler flex gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            git kmod libgnutls28-dev libncurses-dev libssl-dev lz4 make \
+            python3 python3-pip python3-pyelftools python3-setuptools \
+            rsync swig uuid-dev xz-utils zstd
+
+      - name: Cache U-Boot and Linux sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            .bootloader/u-boot
+            .kernel/${{ inputs.kernel-ref }}
+          key: ${{ inputs.target }}-sources-v1-${{ inputs.kernel-ref }}-${{ hashFiles(format('device/{0}/harness/2ndstage.conf', inputs.target), format('device/{0}/build-linux.sh', inputs.target), format('device/{0}/linux/build-linux.sh', inputs.target)) }}
+          restore-keys: |
+            ${{ inputs.target }}-sources-v1-${{ inputs.kernel-ref }}-
+
+      - name: Fetch Linux kernel if cache missed
+        env:
+          KERNEL_REF: ${{ inputs.kernel-ref }}
+        run: |
+          if [ ! -f ".kernel/$KERNEL_REF/Makefile" ]; then
+            mkdir -p .kernel
+            git clone --depth=1 --branch "$KERNEL_REF" \
+              https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git \
+              ".kernel/$KERNEL_REF"
+          fi
+
+      - name: Build device bundle
+        env:
+          TARGET: ${{ inputs.target }}
+        run: bash build.sh "$TARGET"
+
+      - name: Set artifact board name
+        id: artifact
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          BOARD=$(printf '%s' "$TARGET" | tr '/' '-')
+          echo "board=$BOARD" >> "$GITHUB_OUTPUT"
+
+      - name: Upload bundle artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.artifact.outputs.board }}-${{ github.sha }}
+          retention-days: 14
+          path: |
+            .bootloader/out/${{ steps.artifact.outputs.board }}/2ndstage.img
+            .bootloader/out/${{ steps.artifact.outputs.board }}/setup-${{ steps.artifact.outputs.board }}.img
+            .bootloader/out/${{ steps.artifact.outputs.board }}/gkiw-boot-${{ steps.artifact.outputs.board }}.tar.gz

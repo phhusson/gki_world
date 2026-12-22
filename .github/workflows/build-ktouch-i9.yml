@@ -1,0 +1,27 @@
+name: Build ktouch/i9
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Build at most once per hour to avoid churning CI minutes during rapid commits.
+    - cron: '41 * * * *'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-device.yml
+    with:
+      target: ktouch/i9
+      kernel-ref: linux-6.18.y
+      workflow-file: build-ktouch-i9.yml
+      relevant-paths: |
+        build.sh
+        .github/workflows/build-ktouch-i9.yml
+        .github/workflows/build-device.yml
+        device/ktouch/i9
+        soc/mediatek/mt6739
+        global/harness
+        global/drivers
