@@ -1,5 +1,5 @@
 diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_encoder.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_encoder.c
-index eaba3b2d7..36841094b 100644
+index eaba3b2d7..a73978be2 100644
 --- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_encoder.c
 +++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_encoder.c
 @@ -9,6 +9,7 @@
@@ -10,7 +10,7 @@ index eaba3b2d7..36841094b 100644
  
  static struct mdp5_kms *get_kms(struct drm_encoder *encoder)
  {
-@@ -16,6 +17,50 @@ static struct mdp5_kms *get_kms(struct drm_encoder *encoder)
+@@ -16,6 +17,67 @@ static struct mdp5_kms *get_kms(struct drm_encoder *encoder)
  	return to_mdp5_kms(to_mdp_kms(priv->kms));
  }
  
@@ -20,6 +20,7 @@ index eaba3b2d7..36841094b 100644
 +	struct mdp5_encoder *mdp5_encoder = to_mdp5_encoder(encoder);
 +	struct mdp5_kms *mdp5_kms = get_kms(encoder);
 +	struct msm_drm_private *priv = encoder->dev->dev_private;
++	struct mipi_dsi_host *dsi_host = NULL;
 +	int intf = mdp5_encoder->intf->num;
 +	unsigned long flags;
 +	uint32_t vsync_period;
@@ -34,20 +35,36 @@ index eaba3b2d7..36841094b 100644
 +
 +		for (i = 0; i < ARRAY_SIZE(priv->kms->dsi); i++) {
 +			if (priv->kms->dsi[i] && priv->kms->dsi[i]->host) {
-+				ret = msm_dsi_host_update_vtotal(priv->kms->dsi[i]->host, mode);
-+				if (ret)
-+					return ret;
++				dsi_host = priv->kms->dsi[i]->host;
 +				break;
 +			}
 +		}
 +	}
++	if (!dsi_host)
++		return -EOPNOTSUPP;
++
++	ret = msm_dsi_host_set_display_mode(dsi_host, mode);
 +	if (ret)
 +		return ret;
 +
++	/*
++	 * Wait for the start of vblank before updating the non-double-buffered
++	 * REG_DSI_TOTAL so DSI and MDP5 latch the new vertical period together
++	 * without shifting or cutting off active scanout mid-frame.
++	 */
++	if (encoder->crtc && drm_crtc_vblank_get(encoder->crtc) == 0) {
++		drm_crtc_wait_one_vblank(encoder->crtc);
++		drm_crtc_vblank_put(encoder->crtc);
++	}
++
 +	vsync_period = mode->vtotal * mode->htotal;
 +	spin_lock_irqsave(&mdp5_encoder->intf_lock, flags);
-+	mdp5_write(mdp5_kms, REG_MDP5_INTF_VSYNC_PERIOD_F0(intf), vsync_period);
++	ret = msm_dsi_host_update_vtotal(dsi_host, mode);
++	if (!ret)
++		mdp5_write(mdp5_kms, REG_MDP5_INTF_VSYNC_PERIOD_F0(intf), vsync_period);
 +	spin_unlock_irqrestore(&mdp5_encoder->intf_lock, flags);
++	if (ret)
++		return ret;
 +
 +	if (encoder->crtc)
 +		mdp5_ctl_commit(mdp5_encoder->ctl,
@@ -75,10 +92,10 @@ index 93c028a12..e20892521 100644
  					    const struct drm_display_mode *mode);
  unsigned long msm_dsi_host_get_mode_flags(struct mipi_dsi_host *host);
 diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
-index d92659d80..e277eba32 100644
+index d92659d80..a2032e815 100644
 --- a/drivers/gpu/drm/msm/dsi/dsi_host.c
 +++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
-@@ -2601,6 +2601,25 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
+@@ -2601,6 +2601,20 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
  	return 0;
  }
  
@@ -86,14 +103,9 @@ index d92659d80..e277eba32 100644
 +			       const struct drm_display_mode *mode)
 +{
 +	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
-+	int ret;
 +
 +	if (!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO))
 +		return -EOPNOTSUPP;
-+
-+	ret = msm_dsi_host_set_display_mode(host, mode);
-+	if (ret)
-+		return ret;
 +
 +	dsi_write(msm_host, REG_DSI_TOTAL,
 +		  DSI_TOTAL_H_TOTAL(mode->htotal - 1) |
