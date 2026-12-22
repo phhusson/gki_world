@@ -1,25 +1,8 @@
 diff --git a/drivers/mfd/Kconfig b/drivers/mfd/Kconfig
-index ae39cbf31..d2efcbc0d 100644
+index 6a59613d9..d2efcbc0d 100644
 --- a/drivers/mfd/Kconfig
 +++ b/drivers/mfd/Kconfig
-@@ -1253,6 +1253,16 @@ config MFD_PM8XXX
- 	  Say M here if you want to include support for PM8xxx chips as a
- 	  module. This will build a module called "pm8xxx-core".
- 
-+config MFD_HTC_DEX
-+	tristate "HTC WinCE AMSS DEX IPC core (MSM7200A)"
-+	depends on ARCH_QCOM && OF
-+	help
-+	  Support for the HTC WinCE AMSS DEX shared-memory IPC mailbox
-+	  (historically called msm_proc_comm_wince) on Qualcomm MSM7200A
-+	  devices such as the HTC Touch Pro2 (Rhodium).  This MFD core
-+	  serializes DEX transactions and instantiates child drivers for
-+	  reboot, battery monitoring, regulators, and clocks.
-+
- config MFD_QCOM_RPM
- 	tristate "Qualcomm Resource Power Manager (RPM)"
- 	depends on ARCH_QCOM && OF
-@@ -2573,5 +2583,14 @@ config MFD_MAX7360
+@@ -2583,5 +2583,14 @@ config MFD_MAX7360
  	  additional drivers must be enabled in order to use the functionality
  	  of the device.
  
@@ -35,18 +18,10 @@ index ae39cbf31..d2efcbc0d 100644
  endmenu
  endif
 diff --git a/drivers/mfd/Makefile b/drivers/mfd/Makefile
-index 865e9f12f..f55f310b4 100644
+index 656b921a2..f55f310b4 100644
 --- a/drivers/mfd/Makefile
 +++ b/drivers/mfd/Makefile
-@@ -213,6 +213,7 @@ obj-$(CONFIG_MFD_SI476X_CORE)	+= si476x-core.o
- obj-$(CONFIG_MFD_CS5535)	+= cs5535-mfd.o
- obj-$(CONFIG_MFD_OMAP_USB_HOST)	+= omap-usb-host.o omap-usb-tll.o
- obj-$(CONFIG_MFD_PM8XXX) 	+= qcom-pm8xxx.o ssbi.o
-+obj-$(CONFIG_MFD_HTC_DEX)	+= htc-dex.o
- obj-$(CONFIG_MFD_QCOM_RPM)	+= qcom_rpm.o
- obj-$(CONFIG_MFD_SPMI_PMIC)	+= qcom-spmi-pmic.o
- obj-$(CONFIG_TPS65911_COMPARATOR)	+= tps65911-comparator.o
-@@ -303,3 +304,4 @@ obj-$(CONFIG_MFD_RSMU_SPI)	+= rsmu_spi.o rsmu_core.o
+@@ -304,3 +304,4 @@ obj-$(CONFIG_MFD_RSMU_SPI)	+= rsmu_spi.o rsmu_core.o
  obj-$(CONFIG_MFD_UPBOARD_FPGA)	+= upboard-fpga.o
  
  obj-$(CONFIG_MFD_LOONGSON_SE)	+= loongson-se.o
