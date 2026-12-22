@@ -22,6 +22,7 @@
 
 set -eu
 
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PAYLOAD=$1
 OUTPUT=$2
 DTB=${3:-}
@@ -30,11 +31,6 @@ DTB=${3:-}
 	echo "mkbootimg: missing payload: $PAYLOAD" >&2
 	exit 1
 }
-
-if ! command -v mkbootimg >/dev/null 2>&1; then
-	echo "mkbootimg: mkbootimg not found (AOSP host tools)" >&2
-	exit 1
-fi
 
 KERNEL=$(mktemp)
 KERNEL_IMAGE=$KERNEL
@@ -207,7 +203,7 @@ if [ -n "${GKIW_BOOTIMG_OS_PATCH_LEVEL:-}" ]; then
 	set -- "$@" --os_patch_level "$GKIW_BOOTIMG_OS_PATCH_LEVEL"
 fi
 
-mkbootimg "$@"
+python3 "$HERE/mkbootimg.py" "$@"
 
 # mkbootimg zeroes the address of an absent section even when the offset was
 # supplied.  Some bootloaders validate those addresses anyway, so restore the
