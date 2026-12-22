@@ -1,0 +1,150 @@
+--- a/cmd/gkiw.c
++++ b/cmd/gkiw.c
+@@ -517,6 +517,9 @@
+ #endif
+ #define GKIW_SDBOOT_SCRATCH_ADDR	((ulong)CONFIG_FASTBOOT_BUF_ADDR)
+ #define GKIW_SDBOOT_SCRATCH_MAX		((loff_t)CONFIG_FASTBOOT_BUF_SIZE)
++#ifndef GKIW_SDBOOT_FASTBOOT_WAIT_MS
++#define GKIW_SDBOOT_FASTBOOT_WAIT_MS	10000
++#endif
+ 
+ static bool gkiw_sd_exists(const char *devpart, const char *path)
+ {
+@@ -688,6 +691,24 @@
+ #endif
+ }
+ 
++static bool gkiw_sd_fastboot_wait(void)
++{
++#if CONFIG_IS_ENABLED(CMD_FASTBOOT) && CONFIG_IS_ENABLED(USB_FUNCTION_FASTBOOT)
++	int ret;
++
++	printf("gkiw: sdboot: waiting %u s in fastboot (any command aborts)\n",
++	       GKIW_SDBOOT_FASTBOOT_WAIT_MS / 1000);
++	gkiw_fastboot_countdown_start(GKIW_SDBOOT_FASTBOOT_WAIT_MS);
++	ret = run_command("fastboot usb 0", 0);
++	gkiw_fastboot_countdown_cancel();
++	if (!ret && !gkiw_fastboot_countdown_timed_out()) {
++		printf("gkiw: sdboot: aborted by fastboot session\n");
++		return false;
++	}
++#endif
++	return true;
++}
++
+ static int gkiw_do_sdboot(int argc, char *const argv[])
+ {
+ 	const char *devpart = (argc >= 2) ? argv[1] : "1:1";
+@@ -700,6 +721,9 @@
+ 		return CMD_RET_FAILURE;
+ 	}
+ 
++	if (!gkiw_sd_fastboot_wait())
++		return 0;
++
+ 	if (serial && *serial) {
+ 		snprintf(dir, sizeof(dir), "/2ndstage-%s", serial);
+ 		if (!gkiw_sd_try_bootimg(devpart, dir))
+--- a/drivers/fastboot/fb_command.c
++++ b/drivers/fastboot/fb_command.c
+@@ -17,6 +17,7 @@
+ #include <memalign.h>
+ #include <part.h>
+ #include <stdlib.h>
++#include <time.h>
+ #include <video_console.h>
+ #include <vsprintf.h>
+ #include <linux/printk.h>
+@@ -284,12 +285,48 @@
+ {
+ }
+ 
++static bool gkiw_fb_countdown_active;
++static bool gkiw_fb_countdown_timed_out_flag;
++static ulong gkiw_fb_countdown_start_ms;
++static unsigned int gkiw_fb_countdown_ms;
++
++void gkiw_fastboot_countdown_start(unsigned int timeout_ms)
++{
++	gkiw_fb_countdown_start_ms = get_timer(0);
++	gkiw_fb_countdown_ms = timeout_ms;
++	gkiw_fb_countdown_timed_out_flag = false;
++	gkiw_fb_countdown_active = true;
++}
++
++void gkiw_fastboot_countdown_cancel(void)
++{
++	gkiw_fb_countdown_active = false;
++}
++
++bool gkiw_fastboot_countdown_expired(void)
++{
++	if (!gkiw_fb_countdown_active)
++		return false;
++	if (get_timer(gkiw_fb_countdown_start_ms) < gkiw_fb_countdown_ms)
++		return false;
++
++	gkiw_fb_countdown_active = false;
++	gkiw_fb_countdown_timed_out_flag = true;
++	return true;
++}
++
++bool gkiw_fastboot_countdown_timed_out(void)
++{
++	return gkiw_fb_countdown_timed_out_flag;
++}
++
+ int fastboot_handle_command(char *cmd_string, char *response)
+ {
+ 	int i;
+ 	char *cmd_parameter;
+ 
+ 	gkiw_fastboot_activity();
++	gkiw_fastboot_countdown_cancel();
+ 	cmd_parameter = cmd_string;
+ 	strsep(&cmd_parameter, ":");
+ 
+--- a/drivers/fastboot/fb_usb.c
++++ b/drivers/fastboot/fb_usb.c
+@@ -10,6 +10,7 @@
+ #include <console.h>
+ #include <fastboot.h>
+ #include <g_dnl.h>
++#include <gkiw.h>
+ #include <stdio.h>
+ #include <linux/errno.h>
+ #include <linux/printk.h>
+@@ -72,6 +73,10 @@
+ 			break;
+ 		}
+ #endif
++		if (gkiw_fastboot_countdown_expired()) {
++			puts("\rFastboot countdown expired; continuing.\n");
++			break;
++		}
+ 		gkiw_fastboot_poll();
+ 		schedule();
+ 		dm_usb_gadget_handle_interrupts(udc);
+@@ -81,6 +86,7 @@
+ 	g_dnl_unregister();
+ 	g_dnl_clear_detach();
+ out_put:
++	gkiw_fastboot_countdown_cancel();
+ 	udc_device_put(udc);
+ 
+ 	return ret;
+--- a/include/gkiw.h
++++ b/include/gkiw.h
+@@ -18,6 +18,12 @@
+ /* Board hook: called for every fastboot command received from the host. */
+ void gkiw_fastboot_activity(void);
+ 
++/* Optional fastboot idle countdown (aborted by any fastboot command). */
++void gkiw_fastboot_countdown_start(unsigned int timeout_ms);
++void gkiw_fastboot_countdown_cancel(void);
++bool gkiw_fastboot_countdown_expired(void);
++bool gkiw_fastboot_countdown_timed_out(void);
++
+ /* Board hook: called before hang() stops the loader. */
+ void gkiw_board_hang(void);
+ 
