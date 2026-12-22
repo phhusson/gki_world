@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Wrapper around fastboot that beautifies `oem uboot-cmd:...` output.
+
+`oem uboot-cmd` in 2ndstage U-Boot joins console lines with `|` and streams
+them back in fixed-size INFO chunks (`(bootloader) ...`).  This helper
+reassembles the chunks and prints one clean line per U-Boot output line.
+
+Examples:
+  global/tools/gkiw-fastboot -s 341a366c uboot-cmd help
+  global/tools/gkiw-fastboot -s 341a366c uboot-cmd ls mmc 1:1
+  global/tools/gkiw-fastboot -s 341a366c oem "uboot-cmd:mmc info"
+  global/tools/gkiw-fastboot -s 341a366c getvar product
+"""
+
+import os
+import subprocess
+import sys
+
+PREFIX = "(bootloader) "
+
+
+def run_uboot_cmd(fb_args, cmd):
+    argv = ["fastboot", *fb_args, "oem", f"uboot-cmd:{cmd}"]
+    proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    # fastboot writes INFO lines to stderr on most versions, stdout on some.
+    combined = (proc.stdout or "") + (proc.stderr or "")
+    chunks = []
+    other_lines = []
+    for raw in combined.splitlines():
+        line = raw.rstrip("\r\n")
+        if line.startswith(PREFIX):
+            chunks.append(line[len(PREFIX):])
+        elif line.startswith(("OKAY", "Finished.")):
+            continue
+        elif line:
+            other_lines.append(line)
+
+    if chunks:
+        text = "".join(chunks)
+        for out_line in text.split("|"):
+            print(out_line)
+
+    for line in other_lines:
+        print(line, file=sys.stderr)
+
+    return proc.returncode
+
+
+def split_fastboot_flags(args):
+    """Split leading fastboot options (e.g. -s SERIAL) from the subcommand."""
+    flags_with_value = {"-s", "-t", "-S", "-c", "-p"}
+    fb_args = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in flags_with_value and i + 1 < len(args):
+            fb_args.extend([arg, args[i + 1]])
+            i += 2
+        elif arg.startswith("-") and arg != "--":
+            fb_args.append(arg)
+            i += 1
+        else:
+            break
+    return fb_args, args[i:]
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        print("usage: gkiw-fastboot [fastboot-opts...] uboot-cmd <cmd...>", file=sys.stderr)
+        print("       gkiw-fastboot [fastboot-opts...] <fastboot-args...>", file=sys.stderr)
+        return 2
+
+    fb_args, rest = split_fastboot_flags(args)
+
+    if rest and rest[0] == "uboot-cmd":
+        if len(rest) < 2:
+            print("gkiw-fastboot: missing command for uboot-cmd", file=sys.stderr)
+            return 2
+        return run_uboot_cmd(fb_args, " ".join(rest[1:]))
+
+    if len(rest) >= 2 and rest[0] == "oem" and rest[1].startswith("uboot-cmd:"):
+        cmd = " ".join([rest[1][len("uboot-cmd:"):], *rest[2:]])
+        if not cmd:
+            print("gkiw-fastboot: missing command for oem uboot-cmd:", file=sys.stderr)
+            return 2
+        return run_uboot_cmd(fb_args, cmd)
+
+    os.execvp("fastboot", ["fastboot", *args])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
