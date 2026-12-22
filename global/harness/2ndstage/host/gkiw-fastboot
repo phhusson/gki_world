@@ -272,6 +272,38 @@ def cmd_log(args):
     return 1
 
 
+def cmd_uboot_cmd(args):
+    """Run an arbitrary U-Boot command and print its output line by line."""
+    cmd = " ".join(args.cmd).strip()
+    if not cmd:
+        print("missing U-Boot command", file=sys.stderr)
+        return 2
+
+    proc = fastboot(["oem", f"uboot-cmd:{cmd}"], args.serial)
+    output = proc.stdout + proc.stderr
+
+    prefix = "(bootloader) "
+    chunks = []
+    other_lines = []
+    for raw in output.splitlines():
+        line = raw.rstrip("\r\n")
+        if line.startswith(prefix):
+            chunks.append(line[len(prefix):])
+        elif line.startswith(("OKAY", "Finished.")):
+            continue
+        elif line:
+            other_lines.append(line)
+
+    if chunks:
+        for out_line in "".join(chunks).split("|"):
+            print(out_line)
+
+    for line in other_lines:
+        print(line, file=sys.stderr)
+
+    return proc.returncode
+
+
 def main():
     global DEVICE
     parser = argparse.ArgumentParser(description=__doc__)
@@ -361,6 +393,17 @@ def main():
     )
     display.add_argument("-o", "--output")
     display.set_defaults(func=cmd_pstore_display)
+
+    uboot_cmd = sub.add_parser(
+        "uboot-cmd",
+        help="run a U-Boot command via oem uboot-cmd and beautify its output",
+    )
+    uboot_cmd.add_argument(
+        "cmd",
+        nargs=argparse.REMAINDER,
+        help="U-Boot command and arguments to run",
+    )
+    uboot_cmd.set_defaults(func=cmd_uboot_cmd)
 
     args = parser.parse_args()
     DEVICE = args.device
