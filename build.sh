@@ -75,10 +75,12 @@ if [ "$SKIP_2NDSTAGE" -eq 0 ]; then
 	fi
 fi
 
-# Locate built 2ndstage image from UBOOT_PLATFORM in 2ndstage.conf.
+# Locate built 2ndstage image from UBOOT_PLATFORM / GKIW_FLASH_IMAGE in 2ndstage.conf.
 if [ -f "$CONF" ]; then
 	PLAT=$(sed -n 's/^UBOOT_PLATFORM=//p' "$CONF" | head -n 1)
-	SECONDSTAGE_IMG="$ROOT/.bootloader/build-$PLAT/gkiw-2ndstage-flash.img"
+	FLASH_IMG=$(sed -n 's/^GKIW_FLASH_IMAGE=//p' "$CONF" | head -n 1)
+	FLASH_IMG=${FLASH_IMG:-gkiw-2ndstage-flash.img}
+	SECONDSTAGE_IMG="$ROOT/.bootloader/build-$PLAT/$FLASH_IMG"
 	if [ -f "$SECONDSTAGE_IMG" ]; then
 		cp -f "$SECONDSTAGE_IMG" "$OUT/2ndstage.img"
 	else
