@@ -1,0 +1,20 @@
+--- a/cmd/gkiw.c
++++ b/cmd/gkiw.c
+@@ -737,9 +737,17 @@
+ 		return 0;
+ 
+ 	if (board && *board) {
++		const char *base = strrchr(board, '/');
++
+ 		snprintf(dtb, sizeof(dtb), "/2ndstage/dtbs/%s.dtb", board);
+ 		if (!gkiw_sd_try_raw(devpart, "/2ndstage", dtb))
+ 			return 0;
++		if (base && base[1]) {
++			snprintf(dtb, sizeof(dtb), "/2ndstage/dtbs/%s.dtb",
++				 base + 1);
++			if (!gkiw_sd_try_raw(devpart, "/2ndstage", dtb))
++				return 0;
++		}
+ 	}
+ 
+ 	printf("gkiw: sdboot: no matching /2ndstage payload on mmc %s\n",
