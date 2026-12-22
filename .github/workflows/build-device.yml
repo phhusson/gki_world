@@ -35,7 +35,7 @@ jobs:
       should_build: ${{ steps.check.outputs.should_build }}
     steps:
       - name: Checkout repository history
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -88,7 +88,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install build dependencies
         run: |
@@ -101,7 +101,7 @@ jobs:
             rsync swig uuid-dev xz-utils zstd
 
       - name: Cache U-Boot and Linux sources
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             .bootloader/u-boot
@@ -135,7 +135,7 @@ jobs:
           echo "board=$BOARD" >> "$GITHUB_OUTPUT"
 
       - name: Upload bundle artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.artifact.outputs.board }}-${{ github.sha }}
           retention-days: 14
