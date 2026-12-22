@@ -25,7 +25,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write
   actions: read
 
 jobs:
@@ -143,3 +143,70 @@ jobs:
             .bootloader/out/${{ steps.artifact.outputs.board }}/2ndstage.img
             .bootloader/out/${{ steps.artifact.outputs.board }}/setup-${{ steps.artifact.outputs.board }}.img
             .bootloader/out/${{ steps.artifact.outputs.board }}/gkiw-boot-${{ steps.artifact.outputs.board }}.tar.gz
+
+      - name: Publish release tarball and update builds branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOARD: ${{ steps.artifact.outputs.board }}
+          KERNEL_REF: ${{ inputs.kernel-ref }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${SHA:0:12}"
+          TAG="build-${BOARD}-${SHORT_SHA}"
+          TARBALL=".bootloader/out/${BOARD}/gkiw-boot-${BOARD}.tar.gz"
+          KVER=$(cat ".kernel/${KERNEL_REF}/include/config/kernel.release" 2>/dev/null || \
+            tar -tzf "$TARBALL" | sed -n "s|^gki_world/${BOARD}/lib/modules/\([^/]*\)/.*|\1|p" | head -n1)
+          if [ -z "$KVER" ]; then
+            echo "failed to determine kver for $BOARD" >&2
+            exit 1
+          fi
+          HASH="sha256-$(openssl dgst -sha256 -binary "$TARBALL" | base64 -w0)"
+          URL="https://github.com/${REPO}/releases/download/${TAG}/gkiw-boot-${BOARD}.tar.gz"
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$TARBALL" --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" "$TARBALL" \
+              --repo "$REPO" \
+              --title "${BOARD} ${SHORT_SHA} (${KVER})" \
+              --notes "Automated build of ${BOARD} from ${SHA} (${KVER})." \
+              --target "$SHA"
+          fi
+
+          JSON_TMP=$(mktemp)
+          jq -n --arg url "$URL" --arg hash "$HASH" --arg kver "$KVER" \
+            '{url: $url, hash: $hash, kver: $kver}' > "$JSON_TMP"
+
+          WORK=$(mktemp -d)
+          trap 'rm -rf "$WORK" "$JSON_TMP"' EXIT
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          for attempt in 1 2 3; do
+            rm -rf "$WORK/repo"
+            git init "$WORK/repo"
+            git -C "$WORK/repo" remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+            if git -C "$WORK/repo" fetch --depth=1 origin builds; then
+              git -C "$WORK/repo" checkout -B builds FETCH_HEAD
+            else
+              git -C "$WORK/repo" checkout --orphan builds
+            fi
+            cp "$JSON_TMP" "$WORK/repo/${BOARD}.json"
+            git -C "$WORK/repo" add "${BOARD}.json"
+            if git -C "$WORK/repo" diff --cached --quiet; then
+              echo "${BOARD}.json unchanged on builds branch."
+              break
+            fi
+            git -C "$WORK/repo" commit -m "builds: update ${BOARD}.json for ${SHORT_SHA} (${KVER}) [skip ci]"
+            if git -C "$WORK/repo" push origin builds; then
+              echo "Updated ${BOARD}.json on builds branch."
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "Failed to push builds branch after 3 attempts" >&2
+              exit 1
+            fi
+            sleep 2
+          done
