@@ -39,11 +39,21 @@ fi
 	exit 1
 }
 
-exec "$ROOT/global/harness/linux/build-setup.sh" \
+CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
+CC=${CC:-${CROSS_COMPILE}gcc}
+BIN_TMP=$(mktemp -d)
+trap 'rm -rf "$BIN_TMP"' EXIT
+
+"$CC" -static -O2 -s -o "$BIN_TMP/rmtfs" "$ROOT/soc/qcom/rmtfs.c"
+"$CC" -static -O2 -s -o "$BIN_TMP/memshare" "$ROOT/soc/qcom/memshare.c"
+
+"$ROOT/global/harness/linux/build-setup.sh" \
 	--board archos-ac55diselfie \
 	--dtb-name msm8937-ac55diselfie \
 	--kernel "$KERNEL" \
 	--dtb "$DTB" \
 	--firmware-yaml "$ROOT/device/archos/ac55diselfie/firmware.yaml" \
+	--bin "$BIN_TMP/rmtfs" \
+	--bin "$BIN_TMP/memshare" \
 	--cmdline "console=tty0 consoleblank=60 loglevel=7" \
 	--out "$OUT"
