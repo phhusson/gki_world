@@ -121,7 +121,7 @@ new file mode 100644
 index 000000000..88df32a05
 --- /dev/null
 +++ b/drivers/power/supply/qcom-pmi8950-fg.c
-@@ -0,0 +1,1542 @@
+@@ -0,0 +1,1550 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal battery gauge and charger status for the PMI8950 PMIC
@@ -1622,7 +1622,15 @@ index 000000000..88df32a05
 +		dev_err(&pdev->dev, "FG profile programming failed: %d\n", ret);
 +	mutex_unlock(&fg->lock);
 +
-+	/* Log the charge-control state the bootloader left behind. */
++	/* Enable charging by default; userspace can still inhibit via sysfs. */
++	mutex_lock(&fg->lock);
++	ret = fg_set_charge_enabled(fg, true);
++	if (ret)
++		dev_err(&pdev->dev, "failed to enable charging by default: %d\n",
++			ret);
++	mutex_unlock(&fg->lock);
++
++	/* Log the resulting charge-control state. */
 +	mutex_lock(&fg->lock);
 +	if (!fg_read(fg, FG_ADDR(PMI8950_BATIF_PID, PMI8950_BATIF_CMD_CHG),
 +		     &cmd_chg) &&
