@@ -44,5 +44,6 @@ exec "$ROOT/global/harness/linux/build-setup.sh" \
 	--dtb-name msm8937-ac55diselfie \
 	--kernel "$KERNEL" \
 	--dtb "$DTB" \
+	--firmware-yaml "$ROOT/device/archos/ac55diselfie/firmware.yaml" \
 	--cmdline "console=tty0 consoleblank=60 loglevel=7" \
 	--out "$OUT"

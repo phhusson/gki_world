@@ -120,6 +120,16 @@ if [ -n "$KCFG_SRC" ]; then
 	cp -f "$KCFG_SRC" "$SETUP_OUT/2ndstage/Image.gz-config"
 fi
 
+# Include firmware.yaml and gkiw-install in the board tarball for downstream installers.
+if [ -f "$ROOT/device/$TARGET/firmware.yaml" ]; then
+	cp -f "$ROOT/device/$TARGET/firmware.yaml" "$SETUP_OUT/gki_world/$BOARD/firmware.yaml"
+fi
+if [ -f "$ROOT/global/harness/linux/gkiw-install" ]; then
+	mkdir -p "$SETUP_OUT/gki_world/$BOARD/usr/bin"
+	cp -f "$ROOT/global/harness/linux/gkiw-install" "$SETUP_OUT/gki_world/$BOARD/usr/bin/gkiw-install"
+	chmod +x "$SETUP_OUT/gki_world/$BOARD/usr/bin/gkiw-install"
+fi
+
 tar -C "$SETUP_OUT" -czf "$OUT/gkiw-boot-$BOARD.tar.gz" 2ndstage "gki_world/$BOARD"
 
 echo "=== Bundle ready in $OUT ==="
