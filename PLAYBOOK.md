@@ -8,9 +8,10 @@ Archos AC50FHE (MSM8909), F(x)tec Pro1 (MSM8998) and Redmi 9A (MT6762G).
 
 The short version:
 
-> Identify the device, decode its boot chain, get a second-stage bootloader
-> running, use it to boot a minimal Linux, then bring hardware up one block at
-> a time — all without writing flash until the loop is proven.
+> First capture as much evidence as possible from the running stock system,
+> then identify the device, decode its boot chain, get a second-stage
+> bootloader running, use it to boot a minimal Linux, and bring hardware up one
+> block at a time — all without writing flash until the loop is proven.
 
 ---
 
@@ -92,7 +93,11 @@ exists, this approach does not apply.
 
 ## 2. Collect the facts (before writing any code)
 
-Work on the live device where possible, and keep the raw output.
+Start with the running stock system, before unlocking, flashing, or otherwise
+changing it where possible: those steps can erase data or change the state
+you need to study. Capture as much as is accessible, keep the raw output, and
+record unavailable items and permission errors rather than assuming they do
+not exist.
 
 ### 2.1 Live device inventory
 
@@ -104,8 +109,15 @@ adb shell 'cat /proc/cpuinfo; cat /proc/meminfo; cat /proc/cmdline'
 adb shell 'cat /proc/device-tree/model; cat /proc/device-tree/compatible'
 adb shell 'ls -l /dev/block/by-name/'
 adb shell 'cat /proc/partitions'
-adb shell 'cat /sys/firmware/fdt' > fdt.dtb     # live DT, includes bootloader data
+adb exec-out cat /sys/firmware/fdt > live-fdt.dtb
+adb shell 'find /sys -print' > sys-paths.txt
+adb shell dmesg > dmesg.txt
 ```
+
+`live-fdt.dtb` is the flattened device tree supplied to the running kernel,
+potentially modified by the bootloader; preserve it **in addition to** the
+on-disk DTB and DTBO images. Check command errors and output before treating
+any capture as valid. Some files require root or may not be exposed.
 
 Also pull the things the kernel already discovered, because they describe the
 hardware better than any datasheet:
@@ -113,22 +125,42 @@ hardware better than any datasheet:
 - `dmesg`, `/proc/config.gz`, `/proc/iomem`, `/proc/interrupts`
 - `/sys/kernel/debug/clk/clk_summary`
 - `/sys/kernel/debug/regulator/regulator_summary`
+- available clock and register snapshots exposed by the device under
+  `/sys/kernel/debug` (including relevant regmap/debugfs entries)
 - `/sys/bus/i2c/devices/*/name`, `/sys/bus/spi/devices/*/name`
 - `/sys/class/input/*/device/name`, `power_supply`, `thermal`, `drm`
 - framebuffer/panel info from `/sys/class/graphics` and the vendor DT
 
+Debugfs availability varies and access may require root. Only read entries
+known to be safe: some debugfs files or register reads can have side effects
+or hang hardware. Do not write to debugfs merely to collect evidence.
+
 ### 2.2 Offline artifacts
 
-Dump or download, and record the provenance of each:
+Pull as many relevant stock images as possible from the live device while it
+is still available, or obtain them from a stock firmware package. Record the
+source, device/build, slot, partition name and hash of each. Partition names,
+slots and dynamic partitions vary; use the device's inventory rather than
+assuming every image is present.
 
 ```text
 boot.img          stock boot image (the boot-image contract)
 vendor_boot.img   GKI devices: ramdisk and DTB often live here
+dtb               on-disk DTB or its containing image/partition
 dtbo.img          board overlays; may target a downstream tree
 vbmeta.img        AVB state
 lk.img / lk2.img  first-stage / chainloader (for decompilation)
+vendor.img        vendor userspace and firmware
+vendor_dlkm.img   vendor kernel modules, where separate
+tee               trusted execution environment firmware
+modem             modem firmware
 proinfo/boot_para misc small partitions that carry board identity
 ```
+
+Include other relevant firmware and boot-chain partitions exposed by the
+device. Preserve byte-exact originals separately from extracted files, and
+account for mounted or changing partitions when assessing dump consistency.
+Avoid collecting user data or device-unique secrets.
 
 Useful decode commands:
 
@@ -163,11 +195,13 @@ Record the repository, branch and commit in the SoC `README.md` and in
 
 ### 2.4 Evidence directory
 
-Create `device/<oem>/<codename>/evidence/` early. Keep it small and
-deterministic: properties, DTS, clocks, regulators, partitions, input, i2c/spi
-inventories, dmesg, and the raw boot/DTB images used for the contract. Add a
-short `evidence/README.md` explaining where each file came from. This is what
-lets a later contributor (or agent) reproduce your conclusions.
+Create `device/<oem>/<codename>/evidence/` early. Keep repository evidence small
+and deterministic: properties, DTS, clocks, regulators, partitions, input,
+i2c/spi inventories, sysfs paths and dmesg, after checking for sensitive
+information. Add a short `evidence/README.md` explaining where each file came
+from and identifying externally stored artifacts by source and hash. Keep
+large or proprietary images and sensitive raw captures outside the repository.
+This is what lets a later contributor (or agent) reproduce your conclusions.
 
 Keep a stock `boot.img` (and `vbmeta`/`dtbo` where relevant) somewhere outside
 the repository as well. **Verify the backup by hash before the first write.**
