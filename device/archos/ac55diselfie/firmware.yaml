@@ -1,0 +1,363 @@
+# Fetch-only firmware blobs for Archos 55 Diamond Selfie (ac55diselfie, MSM8937).
+# Firmware is never committed to git.
+#
+# All blobs below can be extracted read-only from the phone's internal eMMC
+# storage by `gkiw-install firmware --board archos-ac55diselfie --root <target_root>`.
+# `gkiw-install` mounts each partition read-only using its GPT label
+# (`modem` = mmcblk0p1, `system` = mmcblk0p24, `persist` = mmcblk0p26) and
+# verifies `sha256` when present.
+
+firmware:
+  # --- Adreno 505 GPU (system:/etc/firmware/a530_*) ---
+  - purpose: Adreno 505 PFP microcode
+    device_path: qcom/a530_pfp.fw
+    extract_partition: system
+    extract_path: etc/firmware/a530_pfp.fw
+    sha256: ed2c860ae56c5061d630b40cbe0aae6b0c4c4d0422b91b838973fbee66a3b00e
+
+  - purpose: Adreno 505 PM4 microcode
+    device_path: qcom/a530_pm4.fw
+    extract_partition: system
+    extract_path: etc/firmware/a530_pm4.fw
+    sha256: 6419f35956ec7307af83723fedfba752520bacd8389eda0d0120e185e4cb1d3f
+
+  # --- Venus 3.0 video codec (modem:/image/venus.*) ---
+  - purpose: Venus video codec firmware header
+    device_path: qcom/venus-3.0/venus.mdt
+    extract_partition: modem
+    extract_path: image/venus.mdt
+    sha256: c4d1eb44244e75ba1161e068faed6136ce3f123e52cbcc45e74eeafb03472388
+
+  - purpose: Venus video codec firmware segment 0
+    device_path: qcom/venus-3.0/venus.b00
+    extract_partition: modem
+    extract_path: image/venus.b00
+    sha256: 9b6e11a9687d78ae6638820a66c4392eb98b7be8e16f553bd54d68e84ac1a456
+
+  - purpose: Venus video codec firmware segment 1
+    device_path: qcom/venus-3.0/venus.b01
+    extract_partition: modem
+    extract_path: image/venus.b01
+    sha256: bbdebc8eb2bcb2aa7edd35dd346c49e40aef2b3d2d907d3de000dd4eae8c2e30
+
+  - purpose: Venus video codec firmware segment 2
+    device_path: qcom/venus-3.0/venus.b02
+    extract_partition: modem
+    extract_path: image/venus.b02
+    sha256: 165817cf9d53ed8a9cdca3c22c8314d5f55852914f17811d8516d4759b3f85f0
+
+  - purpose: Venus video codec firmware segment 3
+    device_path: qcom/venus-3.0/venus.b03
+    extract_partition: modem
+    extract_path: image/venus.b03
+    sha256: d7814a42828198105dc9c2ade32ca6c23a8eb2711d09702f1c548b196908d94e
+
+  - purpose: Venus video codec firmware segment 4
+    device_path: qcom/venus-3.0/venus.b04
+    extract_partition: modem
+    extract_path: image/venus.b04
+    sha256: 43b09596e1496809aaa964b34c146580f0566c86bc9d7218a1288fd15fb93424
+
+  # --- WCNSS WiFi/BT/FM (modem:/image/wcnss.* and persist:/WCNSS_qcom_wlan_nv.bin) ---
+  - purpose: WCNSS WiFi/BT/FM firmware header
+    device_path: wcnss.mdt
+    extract_partition: modem
+    extract_path: image/wcnss.mdt
+    sha256: edac5a734f82a243bcae3b2611f6afb1c54faeb0e7292f11b53850f4b09488cf
+
+  - purpose: WCNSS WiFi/BT/FM firmware segment 0
+    device_path: wcnss.b00
+    extract_partition: modem
+    extract_path: image/wcnss.b00
+    sha256: 1bf262df649c6da6563f8f4ad2da9d4d7257b672540193a6ade288984011d327
+
+  - purpose: WCNSS WiFi/BT/FM firmware segment 1
+    device_path: wcnss.b01
+    extract_partition: modem
+    extract_path: image/wcnss.b01
+    sha256: aa8d287def65fb35e61a8c22feaca656a7d405e76589eb3605091bdee4a4524d
+
+  - purpose: WCNSS WiFi/BT/FM firmware segment 2
+    device_path: wcnss.b02
+    extract_partition: modem
+    extract_path: image/wcnss.b02
+    sha256: d7b1d85595fc87448f895a84f380df9707926f2c2040fc6d7273f138d7250bda
+
+  - purpose: WCNSS WiFi/BT/FM firmware segment 4
+    device_path: wcnss.b04
+    extract_partition: modem
+    extract_path: image/wcnss.b04
+    sha256: c58580dff97e0f91d4fd0eefaf22e9fb345617d72dcc364a817ff4e2a6ba3904
+
+  - purpose: WCNSS WiFi/BT/FM firmware segment 6
+    device_path: wcnss.b06
+    extract_partition: modem
+    extract_path: image/wcnss.b06
+    sha256: 679609331a1945afcfb45a2d047a9adf9b72c94e07ea643e421aba51c94862d7
+
+  - purpose: WCNSS WiFi/BT/FM firmware segment 9
+    device_path: wcnss.b09
+    extract_partition: modem
+    extract_path: image/wcnss.b09
+    sha256: d4817aa5497628e7c77e6b606107042bbba3130888c5f47a375e6179be789fbb
+
+  - purpose: WCNSS WiFi/BT/FM firmware segment 10
+    device_path: wcnss.b10
+    extract_partition: modem
+    extract_path: image/wcnss.b10
+    sha256: 228fc023f528dd56aeda31d3e88d908b0067ebea8fb93bc702e9830c28d2c54d
+
+  - purpose: WCNSS WiFi/BT/FM firmware segment 11
+    device_path: wcnss.b11
+    extract_partition: modem
+    extract_path: image/wcnss.b11
+    sha256: ff6335069b6e140eb47149d847aea80bf7e2b06bd80ae9708aa382efb3ae21ee
+
+  - purpose: WCNSS WiFi/BT/FM firmware segment 12
+    device_path: wcnss.b12
+    extract_partition: modem
+    extract_path: image/wcnss.b12
+    sha256: 16fa177c5ed864301257528399035e60481426d5a168166f4bee72d8e317dfa9
+
+  - purpose: WCNSS Prima WLAN NV calibration data
+    device_path: wlan/prima/WCNSS_qcom_wlan_nv.bin
+    extract_partition: persist
+    extract_path: WCNSS_qcom_wlan_nv.bin
+    sha256: 8d7e5b9334090da200787deac424c4216fa283cbcbd20e6641a41034eef3593a
+
+  # --- Sensors registry (persist:/sensors/sns.reg) ---
+  - purpose: Qualcomm sensors persistent registry (served by SNS_REG2_SVC)
+    device_path: sns.reg
+    extract_partition: persist
+    extract_path: sensors/sns.reg
+    sha256: 8f20c6eb2257b12776d19906361c95718e60ff5036ffcf8a0104498bc0c2cfce
+
+  # --- ADSP (modem:/image/adsp.*) ---
+  - purpose: ADSP firmware header
+    device_path: adsp.mdt
+    extract_partition: modem
+    extract_path: image/adsp.mdt
+    sha256: d45f59a592dfadc3cf653082ac4d8ef32a9369b4dd78c19f506957eeb6c324d5
+
+  - purpose: ADSP firmware segment 0
+    device_path: adsp.b00
+    extract_partition: modem
+    extract_path: image/adsp.b00
+    sha256: 31fa5c10369d0440ab9a4fb671600532f15f662e4dad04aaed3a6273b3a06886
+
+  - purpose: ADSP firmware segment 1
+    device_path: adsp.b01
+    extract_partition: modem
+    extract_path: image/adsp.b01
+    sha256: ba8ab6ab8eac3142f39a77bf4a170f93672750a59aeb0e08e0900aca12084901
+
+  - purpose: ADSP firmware segment 2
+    device_path: adsp.b02
+    extract_partition: modem
+    extract_path: image/adsp.b02
+    sha256: 24bc564981feed060a4884db2c9e6fba3b9b5d6d699d9c7e0365a080a2f91cf3
+
+  - purpose: ADSP firmware segment 3
+    device_path: adsp.b03
+    extract_partition: modem
+    extract_path: image/adsp.b03
+    sha256: 9e8b247ee59c85c77873c1f81a3705963e2cb7ea807abf9b59ba998175e6a2e6
+
+  - purpose: ADSP firmware segment 4
+    device_path: adsp.b04
+    extract_partition: modem
+    extract_path: image/adsp.b04
+    sha256: 48aed2aeab075066393e8ce420e3f8dafe2382c9faf0accf512acd748572a46b
+
+  - purpose: ADSP firmware segment 5
+    device_path: adsp.b05
+    extract_partition: modem
+    extract_path: image/adsp.b05
+    sha256: b5cead00c174407caa232b39521218383512a2ac969db5f0f28902a293c1c4e9
+
+  - purpose: ADSP firmware segment 6
+    device_path: adsp.b06
+    extract_partition: modem
+    extract_path: image/adsp.b06
+    sha256: a8231198c23c02819970c18f8eef3d89c4e337d863461b0c99261a2a44287ac6
+
+  - purpose: ADSP firmware segment 7
+    device_path: adsp.b07
+    extract_partition: modem
+    extract_path: image/adsp.b07
+    sha256: 099199234d55e596738b332a018045c902ed1581ab2da5a29d56709e84a56acd
+
+  - purpose: ADSP firmware segment 8
+    device_path: adsp.b08
+    extract_partition: modem
+    extract_path: image/adsp.b08
+    sha256: 61074ae0db26b1e6175c1a2855473a7842790ea2ae928f65e8f5ca6d3fc885f4
+
+  - purpose: ADSP firmware segment 9
+    device_path: adsp.b09
+    extract_partition: modem
+    extract_path: image/adsp.b09
+    sha256: 0c386bcc275f0513d1597757d8463a15a8cdde480faab2fca18eaa9bbb98562f
+
+  - purpose: ADSP firmware segment 10
+    device_path: adsp.b10
+    extract_partition: modem
+    extract_path: image/adsp.b10
+    sha256: 7083dbdabd8140462a9f5ae3a8a76d953f0e56ad7c62f9ad05fe3fdf6df576ff
+
+  - purpose: ADSP firmware segment 11
+    device_path: adsp.b11
+    extract_partition: modem
+    extract_path: image/adsp.b11
+    sha256: f70b3457dd8ac5ef6f67fb89b27497b79a252ead75aa8c8ff8d0b0f87e032254
+
+  - purpose: ADSP firmware segment 12
+    device_path: adsp.b12
+    extract_partition: modem
+    extract_path: image/adsp.b12
+    sha256: 4ed46ee1124d5c756a991cabc56f52244e650341dbe7913d6c7915e61baaba82
+
+  - purpose: ADSP firmware segment 13
+    device_path: adsp.b13
+    extract_partition: modem
+    extract_path: image/adsp.b13
+    sha256: 9a28a6f83015c0a0f77644ddbb1144dfa5e36916e2db747404a0a0afd41f5c91
+
+  - purpose: ADSP firmware segment 14
+    device_path: adsp.b14
+    extract_partition: modem
+    extract_path: image/adsp.b14
+    sha256: 77c7c66682be61c4b712f3df19fee3793d1f5f0f9e58fdf9c1c6646fa0dfc212
+
+  # --- Modem / MPSS (modem:/image/mba.mbn, modem.*) ---
+  - purpose: Modem Boot Authenticator (MBA)
+    device_path: mba.mbn
+    extract_partition: modem
+    extract_path: image/mba.mbn
+    sha256: 4b8a009a4b931032eb89b460e70455eb3806b6f10360384ec1477cf075168fd5
+
+  - purpose: Modem/MPSS firmware header
+    device_path: modem.mdt
+    extract_partition: modem
+    extract_path: image/modem.mdt
+    sha256: 4e359d0409ff771fcae9664bbc14f1bc164fb6eb86d589baf6901f5ebbce2875
+
+  - purpose: Modem/MPSS firmware segment 0
+    device_path: modem.b00
+    extract_partition: modem
+    extract_path: image/modem.b00
+    sha256: 5fcd3e6dd04eca1b1d470b44d654253ac0ea0519a94f846de7110859e479e9c1
+
+  - purpose: Modem/MPSS firmware segment 1
+    device_path: modem.b01
+    extract_partition: modem
+    extract_path: image/modem.b01
+    sha256: f00c4a256a409eac1876d838b5ffb8cb15d6940ad6b16b903aaaf8270963468f
+
+  - purpose: Modem/MPSS firmware segment 3
+    device_path: modem.b03
+    extract_partition: modem
+    extract_path: image/modem.b03
+    sha256: 4eded2cff5f06557dbe6f0a082240f05ecccfbd14fb9841be5a979c28ddf1f00
+
+  - purpose: Modem/MPSS firmware segment 5
+    device_path: modem.b05
+    extract_partition: modem
+    extract_path: image/modem.b05
+    sha256: 8308c38128e577a84e2189f5d62c03c2f9321327c97c058ac98aa6e1ccba5008
+
+  - purpose: Modem/MPSS firmware segment 6
+    device_path: modem.b06
+    extract_partition: modem
+    extract_path: image/modem.b06
+    sha256: afb4ae485b171a5c19d6b24c3c753ce1a5dc4b03c22527e2eade82b1195454b0
+
+  - purpose: Modem/MPSS firmware segment 7
+    device_path: modem.b07
+    extract_partition: modem
+    extract_path: image/modem.b07
+    sha256: 21e998927006973cdb86d1baca290ee25058d2f9c513270327a1b104d1b05a88
+
+  - purpose: Modem/MPSS firmware segment 8
+    device_path: modem.b08
+    extract_partition: modem
+    extract_path: image/modem.b08
+    sha256: 64602a187846b135deb6347518dd0d190a7bdb2eb71ba00716c573e147ad3bc3
+
+  - purpose: Modem/MPSS firmware segment 9
+    device_path: modem.b09
+    extract_partition: modem
+    extract_path: image/modem.b09
+    sha256: acdc53922fa2f264a924e98af575e4fb26fd3ecfe2765796484e23ca8cd31fa4
+
+  - purpose: Modem/MPSS firmware segment 10
+    device_path: modem.b10
+    extract_partition: modem
+    extract_path: image/modem.b10
+    sha256: e51a85792b9a7802cd7146d90bebb44ebd022f548374bc607148cd303b5d98b9
+
+  - purpose: Modem/MPSS firmware segment 11
+    device_path: modem.b11
+    extract_partition: modem
+    extract_path: image/modem.b11
+    sha256: 4470bdfa930233c24d7474455b3ebb6a918fee3846aafcfec769dc4c06653565
+
+  - purpose: Modem/MPSS firmware segment 12
+    device_path: modem.b12
+    extract_partition: modem
+    extract_path: image/modem.b12
+    sha256: c75f11ca53c82bcb5606b4c35867fbe45126787f07c9177dc8f4db9b6013dab1
+
+  - purpose: Modem/MPSS firmware segment 13
+    device_path: modem.b13
+    extract_partition: modem
+    extract_path: image/modem.b13
+    sha256: e303f0eccfb1f474c3214ae264b346a9c8451d65697a0a940ca7f597952b5df1
+
+  - purpose: Modem/MPSS firmware segment 14
+    device_path: modem.b14
+    extract_partition: modem
+    extract_path: image/modem.b14
+    sha256: 053b93bf71a22fb4fb2c5951e0b68348a52ffb932e059de5828907c8624f28c5
+
+  - purpose: Modem/MPSS firmware segment 15
+    device_path: modem.b15
+    extract_partition: modem
+    extract_path: image/modem.b15
+    sha256: 1ac1e2a45434cd6ff572928d64232a180843d4670ec75a391e59c831f71b5f85
+
+  - purpose: Modem/MPSS firmware segment 19
+    device_path: modem.b19
+    extract_partition: modem
+    extract_path: image/modem.b19
+    sha256: fe6bd450bd94676a97862fef22ba2622e539d0246d0a98d547ee20b750a9659e
+
+  - purpose: Modem/MPSS firmware segment 20
+    device_path: modem.b20
+    extract_partition: modem
+    extract_path: image/modem.b20
+    sha256: 99c0486225ec40e7de408c791930a722c6299d2f8098b1f59285aba0ce2e176f
+
+  - purpose: Modem/MPSS firmware segment 21
+    device_path: modem.b21
+    extract_partition: modem
+    extract_path: image/modem.b21
+    sha256: 97da42c7fbb9ffe13d9291cad0b20945ae61a06d2d2969a055d918662c779e1a
+
+  - purpose: Modem/MPSS firmware segment 22
+    device_path: modem.b22
+    extract_partition: modem
+    extract_path: image/modem.b22
+    sha256: 9dd7265e5f329b931428b59551535a8d0a3be10d7e62175865f7a5cd48f5ed1c
+
+  - purpose: Modem/MPSS firmware segment 23
+    device_path: modem.b23
+    extract_partition: modem
+    extract_path: image/modem.b23
+    sha256: f581916caf8bc6ada714947decc8b3b6d6df6a4556240d33cb38a7da6ee78559
+
+  - purpose: Modem/MPSS firmware segment 24
+    device_path: modem.b24
+    extract_partition: modem
+    extract_path: image/modem.b24
+    sha256: 6f9eac6ff946a9428c274babf05b804c452853139274d22d3fc06caa3e1e0291
