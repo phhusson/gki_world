@@ -1,0 +1,19 @@
+--- a/boot/fdt_support.c
++++ b/boot/fdt_support.c
+@@ -353,6 +353,16 @@
+ 	if (nodeoffset < 0)
+ 		return nodeoffset;
+ 
++	str = env_get("serial#");
++	if (str && *str) {
++		err = fdt_setprop_string(fdt, nodeoffset, "serial-number", str);
++		if (err < 0) {
++			printf("WARNING: could not set /chosen/serial-number %s.\n",
++			       fdt_strerror(err));
++			return err;
++		}
++	}
++
+ 	/* if DM_RNG enabled automatically inject kaslr-seed node unless:
+ 	 * CONFIG_MEASURED_BOOT enabled: as dt modifications break measured boot
+ 	 * CONFIG_ARMV8_SEC_FIRMWARE_SUPPORT enabled: as that implementation does not use dm yet
