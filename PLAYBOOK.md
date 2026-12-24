@@ -31,7 +31,7 @@ style preferences; each one came from a lost afternoon.
 
 1. **Two loops, in this order.** First make a *loader* loop (`fastboot boot`
    works, logs are retrievable). Then make a *Linux* loop (kernel boots, USB
-   ACM shell answers). Only then touch individual drivers.
+   adb shell answers). Only then touch individual drivers.
 2. **Do not flash the development loader until `fastboot boot` is proven.** If
    the first stage does not support `fastboot boot` (Samsung download mode,
    some ABL builds), the first flash is unavoidable — but keep a byte-exact
@@ -399,11 +399,12 @@ Use the watchdog in three stages:
 2. **Working loader loop** — once `fastboot devices` is reliable, let U-Boot
    service the watchdog (`CONFIG_WATCHDOG=y`). U-Boot may now wait in fastboot
    indefinitely; the watchdog protects the kernel handoff.
-3. **Linux loop** — only after the USB ACM shell is reliable may Linux own the
-   watchdog. Prefer a host heartbeat: the kernel pings only while the host
-   sends bytes on the second ACM port. Losing the host or cable resets the
-   phone back into the loader. Do not enable the Linux watchdog driver earlier
-   — a wedged boot then stops coming back.
+3. **Linux loop** — only after the USB adb shell is reliable may Linux own the
+   watchdog. The host repeatedly runs `adb exec-out /bin/pet-wdt`, updating
+   `/gkiw-heartbeat`; the watchdog owner feeds the hardware only while the
+   stamp advances. Losing the host or cable resets the phone back into the
+   loader. Do not enable the Linux watchdog driver earlier — a wedged boot then
+   stops coming back.
 
 Watchdog timeout is capped by hardware (Meson ~65 s, MT6739 ~16 s, etc.). Pick
 a value below the cap and keep the loader's value consistent with the Linux
@@ -424,10 +425,10 @@ project. Treat it as a hard invariant:
 - **Never disable the watchdog** — not to make debugging easier, not to work
   around a hang, not "temporarily".
 - **Keep watchdog petting on the host.** U-Boot services the timer itself while
-  it sits in the fastboot loop; in Linux, the second ACM port carries the
-  heartbeat, and the device only stays alive while the host keeps sending. A
-  local daemon that pets the watchdog unconditionally defeats the purpose: if
-  the host or harness dies, the device must reset back into the loader.
+  it sits in the fastboot loop; in Linux, the host updates the heartbeat over
+  adb, and the device only stays alive while the updates continue. A local
+  daemon that pets the watchdog unconditionally defeats the purpose: if the
+  host or harness dies, the device must reset back into the loader.
 - **Add new U-Boot features only after fastboot is up.** The order is
   watchdog → framebuffer → USB gadget/fastboot → internal storage → battery
   monitoring → everything else. Each step must leave the previous ones
@@ -453,7 +454,7 @@ project. Treat it as a hard invariant:
   wants the storage backend, so a failed SDHCI/clock probe cannot prevent
   fastboot from enumerating. Apply the same pattern to a battery probe.
 - **Verify the loop after every feature.** Re-run `fastboot devices`,
-  `gkiw-fastboot log`, `gkiw-fastboot battery`, and the Linux ACM shell. If a
+  `gkiw-fastboot log`, `gkiw-fastboot battery`, and the Linux adb shell. If a
   change requires a flash that could remove fastboot before it has been proven,
   it is not ready.
 - **If a feature hangs early, revert it** and re-add it behind a deferred
@@ -601,7 +602,7 @@ Test the recovery semantics explicitly:
 
 From this point on, the loop is the invariant. Before merging any U-Boot
 change, prove that the device still enumerates, the watchdog still resets a
-hung image back into the loader, and the Linux ACM shell still comes back. If
+hung image back into the loader, and the Linux adb shell still comes back. If
 that is not true, the change is not ready — no matter how useful the feature is.
 
 ---
@@ -657,7 +658,9 @@ defers forever.
 
 - Core kernel, may be `=y`: `PSTORE`, `PSTORE_RAM`, `PSTORE_CONSOLE`,
   `PSTORE_PMSG`, `PSTORE_FTRACE`, `MAGIC_SYSRQ`, `DEBUG_FS`, `USB_GADGET`,
-  `USB_CONFIGFS`, `USB_CONFIGFS_ACM`, `USB_LIBCOMPOSITE`, the SoC UDC driver.
+  `USB_CONFIGFS`, `USB_CONFIGFS_F_FS`, `USB_F_FS`, `USB_LIBCOMPOSITE`, the
+  SoC UDC driver. The shared init currently also uses `USB_CONFIGFS_ACM` for
+  its legacy fallback.
 - gki_world drivers: always `=m`.
 - Useful during bringup: `DYNAMIC_DEBUG`, `IKCONFIG_PROC`, `PANIC_ON_OOPS`,
   `PANIC_TIMEOUT`, `EARLY_PRINTK`, `SERIAL_EARLYCON`.
@@ -667,20 +670,46 @@ defers forever.
 
 ### 6.4 Initramfs
 
-Use the shared `global/harness/linux/build-initramfs.sh`: static init, mounts
-proc/sys/dev/configfs, loads `modules.load`, creates a two-port ACM gadget
-(root shell + watchdog heartbeat), dumps pstore/evidence, and execs a shell.
-`DEBUG=1` with busybox is for fighting the gadget; evidence images should be
-non-debug. Once the shell is stable, a small distro (Alpine) is a reasonable
-next step.
+Use the shared `global/harness/linux/build-initramfs.sh`: static init mounts
+proc/sys/dev/configfs, loads `modules.load`, starts `gkiw-adbd` on a FunctionFS
+gadget and captures pstore/evidence. It binds the UDC after adbd has supplied
+its descriptors. The daemon provides an **unauthenticated root shell** and is
+for development devices only; never ship or expose it to untrusted hosts.
+The current shared init retains an ACM fallback if adbd fails to start, but the
+normal bringup loop should use adb directly. `DEBUG=1` with busybox is for
+fighting the gadget; evidence images should be non-debug. Once the shell is
+stable, a small distro (Alpine) is a reasonable next step.
 
-Host side:
+Claim the physical port as in section 5.8. Start the heartbeat in a separate
+host terminal **before booting Linux**, replacing `my-phone` with the claim
+name. It retries across enumeration and resets; keep it running throughout the
+session:
 
 ```sh
-global/tools/gkiw-device wait --stage acm
-global/tools/gkiw-device console          # /dev/ttyACM0
-global/harness/2ndstage/host/gkiw-heartbeat
+while :; do
+    timeout 3 global/tools/gkiw-device -d my-phone adb exec-out /bin/pet-wdt \
+        >/dev/null || echo "adb heartbeat failed; retrying" >&2
+    sleep 1
+done
 ```
+
+In the working terminal, use the same claim:
+
+```sh
+global/tools/gkiw-device -d my-phone wait --stage adb
+global/tools/gkiw-device -d my-phone adb shell
+# Or capture a command without an interactive shell:
+global/tools/gkiw-device -d my-phone adb exec-out uname -a
+```
+
+`wait` detects the USB interface, not adbd readiness; the heartbeat loop
+retries until the host adb transport is usable. Check that `/gkiw-heartbeat`
+actually changes and that stopping the host loop causes a reset: `pet-wdt`
+can report success even if its `touch` fails. Set the retry interval and
+timeout below the board's watchdog heartbeat window. The claim can expire
+during a prolonged disconnect; reclaim the port if the tool reports it stale.
+If adb never appears, inspect the gadget, FunctionFS and adbd logs via the
+available recovery path instead of assuming the Linux loop is working.
 
 ### 6.5 Bring-up debugging ladder
 
@@ -699,7 +728,7 @@ Then work down this list:
 | Output stops early | console/earlycon, UART clock/pinmux, `stdout-path`, regulator for UART |
 | Bootloop | panic, watchdog (working as intended), read pstore / previous 2ndstage log |
 | Hangs later | deferred probe loop, missing firmware, clock/regulator order, `initcall_debug` |
-| Boots but no gadget | UDC driver missing, configfs not mounted, wrong UDC name, ACM port held by ModemManager |
+| Boots but no adb gadget | UDC driver missing, configfs or FunctionFS unavailable, adbd failed before binding, wrong UDC name |
 | Everything hangs at late init | `clk_disable_unused`, clock tree gaps, power-domain ordering |
 | SMP crashes before userspace | incomplete RAM map, firmware window not reserved |
 | Display garbage / kernel memory | missing plane setup, wrong stride/format, buffer not contiguous, IOMMU |
@@ -713,7 +742,7 @@ lands.
 ### 6.6 Definition of "Linux loop works"
 
 - kernel reaches userspace with the full RAM map and all CPUs online;
-- USB ACM root shell answers;
+- USB adb root shell answers;
 - host heartbeat controls the watchdog; losing it resets the board back to the
   loader automatically;
 - pstore and the loader log survive a reset;
@@ -854,7 +883,7 @@ variables. This is exactly how the Pro1 port survived the MTK/harness rework.
       hysteresis; it pauses development on a low pack and charges instead
 - [ ] `fastboot reboot-bootloader` semantics verified and documented
 - [ ] Linux image boots with full RAM map and all CPUs online
-- [ ] USB ACM shell + host heartbeat; watchdog resets on lost heartbeat
+- [ ] USB adb shell + host heartbeat; watchdog resets on lost heartbeat
 - [ ] pstore/2ndstage log readable after a crash
 - [ ] storage/flashing works (or the vendor fastboot path is documented)
 - [ ] at least one driver per boot-critical block has `PROVENANCE`
@@ -874,7 +903,7 @@ variables. This is exactly how the Pro1 port survived the MTK/harness rework.
 | U-Boot hangs before `board_late_init` | UART access, clock read polling, missing DRAM/secure-world setup |
 | resets every N seconds while sitting in fastboot | watchdog is armed but not serviced; expected during blind bringup |
 | Linux no output, loader fine | kernel load address/DTB collision, wrong console, missing earlycon |
-| Linux boots then no gadget | UDC driver, configfs, ACM port stolen by ModemManager, wrong `serialnumber` |
+| Linux boots then no adb gadget | UDC driver, configfs/FunctionFS support, adbd startup and descriptors, USB permissions or serial ambiguity |
 | gadget binds but the host never enumerates it (Qualcomm chipidea) | check OTGSC BSV — on some 28nm PHY boards it never asserts even with VBUS present; mainline gates session-valid control behind extcon/role-switch, so force `SESS_VLD_CTRL` (USBCMD BIT25) + `SESS_VLD_CTRL_EN` (GENCONFIG_2 BIT7) unconditionally the way LK/U-Boot do, before suspecting PHY init sequences or analog rails |
 | adb works but the board reboots ~12 s after boot | the watchdog daemon sees no heartbeat stamps: busybox ash resolves external commands through PATH only, so the initramfs needs the `busybox --install` symlinks — otherwise `pet-wdt`'s `touch` fails silently and its `|| true` makes adb report rc=0 |
 | reboot loop after userspace starts | incomplete RAM map, watchdog not petted, clock cleanup hang |
@@ -882,7 +911,7 @@ variables. This is exactly how the Pro1 port survived the MTK/harness rework.
 | `-EPROBE_DEFER` forever | missing regulator/clock/pinctrl/genpd provider; check deferred_probe |
 | touch/sensor NAKs | rails/reset lines/GPIOs not up; check PMIC regulators first |
 | modem/WiFi/BT fails | firmware missing, wrong blob, secure-world authentication, QRTR setup |
-| second identical phone breaks scripts | use `gkiw-device claim` by physical port; never hardcode a serial or ttyACM0 |
+| second identical phone breaks scripts | use `gkiw-device claim` by physical port; never hardcode an adb serial |
 | device disappears mid-run, then re-enumerates or stays dead | battery ran flat or USB port cannot supply the load; add the loader battery indicator and a low-battery charging state |
 | no console at all, but the panel shows the vendor logo | use the vendor bootloader framebuffer as the U-Boot console before bringing up UART/display |
 | a new U-Boot feature hangs before enumeration or kills fastboot | the loop is broken; revert it and re-add it behind `fastboot oem uboot-cmd:<name>` after fastboot is up |
