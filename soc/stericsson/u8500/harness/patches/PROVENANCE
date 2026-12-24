@@ -1,0 +1,17 @@
+schema: 1
+license: GPL-2.0-or-later
+sources:
+  - kind: other
+    path: soc/stericsson/u8500/harness/patches
+    derived:
+      - 0100-wdt-add-db8500-prcmu-a9-watchdog.patch
+      - 0101-video-mcde-simple-guard-gated-clock.patch
+    note: >-
+      Original gki_world U-Boot patches for ST-Ericsson NovaThor U8500
+      (DB8500).  Adds a DM watchdog driver talking to the DB8500 PRCMU A9
+      watchdog over mailbox 4 (matching the register layout and protocol of
+      Linux drivers/mfd/db8500-prcmu.c and drivers/watchdog/ux500_wdt.c), and
+      guards mcde_simple against a gated MCDECLK during headless fastboot boot.
+notes: >-
+  Applies after the global gkiw patches to the pinned U-Boot commit in
+  global/harness/2ndstage/uboot.conf.

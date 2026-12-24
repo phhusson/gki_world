@@ -1,0 +1,77 @@
+# Sony Xperia U / ST25i (kumquat, ST-Ericsson NovaThor U8500) boot image data.
+#
+# Two different contracts are involved:
+#
+#  - Sony S1Boot accepts standard Android v0 boot images over `fastboot boot`
+#    provided every section falls inside S1Boot's allowed low RAM range
+#    (0x00000000..0x05efffff).  Sony ELF32 packing (`GKIW_BOOTIMG_FORMAT=
+#    sony-elf`) is also supported for flashing if required.
+#  - The gki_world 2ndstage then boots Linux via `fastboot boot` using a
+#    standard Android v0 boot image (parsed by U-Boot).
+
+format: android-boot-v0
+pagesize: 4096
+cmdline: >-
+  console=ttyAMA2,115200n8 earlycon=pl011,0x80007000
+  keep_bootcon ignore_loglevel
+compression: none
+avb: none
+
+# Sony S1Boot boot image contract (verified from live S1Boot fastboot boot:
+# parses Android v0 headers and requires loads inside 0x00000000..0x05efffff).
+secondstage:
+  format: android-boot-v0
+  pagesize: 2048
+  header_size: 0
+  kernel_addr: 0x00008000
+  text_base: 0x00008000
+  ramdisk_addr: 0x01000000
+  tags_addr: 0x00000100
+  compress: none
+  ramdisk: dummy
+  cmdline: "console=ttyAMA2,115200n8 androidboot.hardware=st-ericsson"
+
+# Linux Android v0 image loaded by the 2ndstage U-Boot fastboot.  U-Boot
+# relocates near the top of Bank 0 (~0x05f00000), keeping low RAM
+# 0x00008000..0x05800000 free for Linux zImage, DTB, and initramfs while
+# avoiding the modem (0x06000000..0x08000000), ISSW (0x0a000000..0x0a100000),
+# and hwmem/MCDE framebuffer (0x0a100000..0x0e800000).
+layout:
+  base: 0x00000000
+  kernel_addr: 0x00008000
+  kernel_offset: 0x00008000
+  ramdisk_addr: 0x02200000
+  ramdisk_offset: 0x02200000
+  second_addr: 0x02000000     # Linux DTB
+  second_offset: 0x02000000
+  tags_addr: 0x00000100
+  tags_offset: 0x00000100
+  # fastboot buffer: 0x10000000..0x18000000 (128 MiB in Bank 1)
+
+memory:
+  base: 0x00000000
+  size: 0x20000000            # 512 MiB total DRAM
+
+reserved_memory:
+  modem: 0x06000000
+  modem_size: 0x02000000      # mtrace 15M + mshared 1M + modem 16M
+  issw: 0x0a000000
+  issw_size: 0x00100000       # 1 MiB secure world
+  hwmem: 0x0a100000
+  hwmem_size: 0x04700000      # 71 MiB hwmem / display pool
+  pstore: 0x1fe00000
+  pstore_size: 0x00100000     # 1 MiB ramoops
+  secondstage_log: 0x1ff00000
+  secondstage_log_size: 0x00020000  # 128 KiB at Sony CRASH_LOGS_START
+
+template:
+  dump: null
+  sha256: null
+
+first_stage:
+  required: true
+  note: >-
+    Sony S1Boot must be bootloader-unlocked to boot unsigned ELF images via
+    `fastboot boot` or `fastboot flash boot`.  Hardware fastboot recovery
+    mode is entered by powering off, holding Volume Up, and connecting USB
+    until the notification LED lights blue.

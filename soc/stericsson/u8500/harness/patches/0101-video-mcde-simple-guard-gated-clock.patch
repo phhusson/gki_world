@@ -1,0 +1,29 @@
+diff --git a/drivers/video/mcde_simple.c b/drivers/video/mcde_simple.c
+index 4b610134..c7b0e8a1 100644
+--- a/drivers/video/mcde_simple.c
++++ b/drivers/video/mcde_simple.c
+@@ -20,6 +20,9 @@
+ #define MCDE_CRA0			0x800
+ #define MCDE_CRA0_FLOEN			BIT(0)
+ 
++#define PRCM_MCDECLK_MGT		0x80157064
++#define PRCM_CLK_MGT_CLKEN		BIT(8)
++
+ #define MCDE_FLOW_COMPLETION_TIMEOUT	200000	/* us */
+ 
+ enum mcde_bpp {
+@@ -60,6 +63,14 @@ static int mcde_simple_probe(struct udevice *dev)
+ 	if (priv->base == FDT_ADDR_T_NONE)
+ 		return -EINVAL;
+ 
++	/*
++	 * If the first-stage bootloader left the display off (e.g. headless
++	 * fastboot boot), MCDECLK is gated and reading MCDE registers can hang
++	 * the bus.  Skip cleanly unless the clock is already enabled.
++	 */
++	if (!(readl(PRCM_MCDECLK_MGT) & PRCM_CLK_MGT_CLKEN))
++		return -ENODEV;
++
+ 	plat->base = readl(priv->base + MCDE_EXTSRC0A0);
+ 	if (!plat->base)
+ 		return -ENODEV;

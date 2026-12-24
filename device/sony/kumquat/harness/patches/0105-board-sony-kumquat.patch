@@ -1,0 +1,707 @@
+diff --git a/arch/arm/dts/Makefile b/arch/arm/dts/Makefile
+index 22f10c8e..088c8279 100644
+--- a/arch/arm/dts/Makefile
++++ b/arch/arm/dts/Makefile
+@@ -1154,6 +1154,8 @@ dtb-$(CONFIG_TARGET_CORSTONE1000) += corstone1000-mps3.dtb \
+ 
+ dtb-$(CONFIG_TARGET_COREPRIMEVELTE) += pxa1908-samsung-coreprimevelte.dtb
+ 
++dtb-$(CONFIG_TARGET_GKIW_KUMQUAT) += u8500-sony-kumquat.dtb
++
+ include $(srctree)/scripts/Makefile.dts
+ 
+ # Add any required device tree compiler flags here
+diff --git a/arch/arm/dts/u8500-sony-kumquat-u-boot.dtsi b/arch/arm/dts/u8500-sony-kumquat-u-boot.dtsi
+new file mode 100644
+index 00000000..d70a65ac
+--- /dev/null
++++ b/arch/arm/dts/u8500-sony-kumquat-u-boot.dtsi
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Override arch/arm/dts/u8500-u-boot.dtsi so mtu@a03c6000 keeps its real
++ * 2.4 MHz timclk rate (PRCM_TCR TENSEL=0xff) instead of 133 MHz.
++ */
++/ {
++	soc {
++		mtu@a03c6000 {
++			clock-frequency = <2400000>;
++		};
++	};
++};
+diff --git a/arch/arm/dts/u8500-sony-kumquat.dts b/arch/arm/dts/u8500-sony-kumquat.dts
+new file mode 100644
+index 00000000..87e7ea70
+--- /dev/null
++++ b/arch/arm/dts/u8500-sony-kumquat.dts
+@@ -0,0 +1,127 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * U-Boot dev second stage for the Sony Xperia U (kumquat, ST25i, DB8500).
++ *
++ * Chainloaded from Sony S1Boot as a Sony ELF32 boot image at 0x00008000.
++ * Minimal bringup tree: nulldev console (avoids hanging on an unclocked
++ * PL011), Nomadik MTU0 timer, PRCMU syscon + A9 watchdog + APE soft-reset,
++ * AB8500 PMIC + USB PHY, DB8500 MUSB peripheral, and reserved memory windows
++ * shared with the next kernel.
++ */
++
++/dts-v1/;
++
++/ {
++	model = "Sony Xperia U (kumquat)";
++	compatible = "sony,kumquat", "st-ericsson,u8500";
++
++	#address-cells = <1>;
++	#size-cells = <1>;
++
++	aliases {
++		serial0 = &nulldev;
++	};
++
++	chosen {
++		stdout-path = "serial0";
++	};
++
++	nulldev: serial {
++		compatible = "nulldev-serial";
++		bootph-all;
++		status = "okay";
++	};
++
++	memory@0 {
++		device_type = "memory";
++		/*
++		 * 512 MiB DRAM with Rio Grande carveouts excluded:
++		 *   0x00000000..0x05f00000 (95 MiB)  Bank 0 (S1Boot allowed low RAM)
++		 *   0x05f00000..0x06000000 (1 MiB)   reserved below modem (S1Boot ceiling)
++		 *   0x06000000..0x08000000 (32 MiB)  modem/mtrace/mshared
++		 *   0x08000000..0x0a000000 (32 MiB)  skipped (between modem & ISSW)
++		 *   0x0a000000..0x0a100000 (1 MiB)   ISSW secure world
++		 *   0x0a100000..0x0e800000 (71 MiB)  hwmem / MCDE framebuffer
++		 *   0x0e800000..0x1fe00000 (278 MiB) Bank 1 (fastboot buffer)
++		 *   0x1fe00000..0x20000000 (2 MiB)   ramoops + gkiw_log
++		 */
++		reg = <0x00000000 0x05f00000
++		       0x0e800000 0x11600000>;
++	};
++
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		ramoops@1fe00000 {
++			compatible = "ramoops";
++			reg = <0x1fe00000 0x00100000>;
++			record-size = <0x20000>;
++			console-size = <0x60000>;
++			ftrace-size = <0x20000>;
++			pmsg-size = <0x20000>;
++			no-map;
++		};
++
++		gkiw_log: gkiw-log@1ff00000 {
++			reg = <0x1ff00000 0x00020000>;
++			no-map;
++		};
++	};
++
++	soc {
++		compatible = "simple-bus";
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		mtu@a03c6000 {
++			compatible = "st,nomadik-mtu";
++			reg = <0xa03c6000 0x1000>;
++			clock-frequency = <2400000>;
++			bootph-all;
++		};
++
++		prcmu: prcmu@80157000 {
++			compatible = "stericsson,db8500-prcmu", "syscon";
++			reg = <0x80157000 0x2000>,
++			      <0x801b0000 0x8000>,
++			      <0x801b8000 0x1000>;
++			reg-names = "prcmu", "prcmu-tcpm", "prcmu-tcdm";
++			bootph-all;
++
++			wdt: watchdog {
++				compatible = "stericsson,db8500-prcmu-wdt";
++				bootph-all;
++			};
++
++			reboot {
++				compatible = "syscon-reboot";
++				offset = <0x228>;
++				value = <1>;
++			};
++
++			ab8500 {
++				compatible = "stericsson,ab8500";
++				bootph-all;
++
++				ab8500_usb: ab8500-usb {
++					compatible = "stericsson,ab8500-usb";
++					#phy-cells = <0>;
++					bootph-all;
++				};
++			};
++		};
++
++		usb_per5@a03e0000 {
++			compatible = "stericsson,db8500-musb";
++			reg = <0xa03e0000 0x10000>;
++			dr_mode = "peripheral";
++			phys = <&ab8500_usb>;
++			phy-names = "usb";
++			bootph-all;
++			status = "okay";
++		};
++	};
++};
+diff --git a/arch/arm/mach-u8500/Kconfig b/arch/arm/mach-u8500/Kconfig
+index b067a719..8805fd2e 100644
+--- a/arch/arm/mach-u8500/Kconfig
++++ b/arch/arm/mach-u8500/Kconfig
+@@ -23,8 +23,18 @@ config TARGET_STEMMY
+ 
+ 	  See doc/board/ste/stemmy.rst for details.
+ 
++config TARGET_GKIW_KUMQUAT
++	bool "Sony Xperia U (kumquat) gki_world 2ndstage"
++	select BOARD_EARLY_INIT_F
++	select BOARD_LATE_INIT
++	help
++	  Development second-stage bootloader for the Sony Xperia U (ST25i,
++	  codename kumquat), based on the ST-Ericsson NovaThor U8500 (DB8500)
++	  SoC and chainloaded from Sony S1Boot as an ELF32 boot image.
++
+ endchoice
+ 
+ source "board/ste/stemmy/Kconfig"
++source "board/sony/gkiw-kumquat/Kconfig"
+ 
+ endif
+diff --git a/board/sony/gkiw-kumquat/Kconfig b/board/sony/gkiw-kumquat/Kconfig
+new file mode 100644
+index 00000000..d2737ba9
+--- /dev/null
++++ b/board/sony/gkiw-kumquat/Kconfig
+@@ -0,0 +1,15 @@
++if TARGET_GKIW_KUMQUAT
++
++config SYS_BOARD
++	default "gkiw-kumquat"
++
++config SYS_VENDOR
++	default "sony"
++
++config SYS_CONFIG_NAME
++	default "gkiw-kumquat"
++
++config SYS_SOC
++	default "u8500"
++
++endif
+diff --git a/board/sony/gkiw-kumquat/Makefile b/board/sony/gkiw-kumquat/Makefile
+new file mode 100644
+index 00000000..cf1b5df6
+--- /dev/null
++++ b/board/sony/gkiw-kumquat/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++obj-y += gkiw-kumquat.o
+diff --git a/board/sony/gkiw-kumquat/gkiw-kumquat.c b/board/sony/gkiw-kumquat/gkiw-kumquat.c
+new file mode 100644
+index 00000000..3dd6924b
+--- /dev/null
++++ b/board/sony/gkiw-kumquat/gkiw-kumquat.c
+@@ -0,0 +1,417 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * gki_world development second stage for the Sony Xperia U (kumquat, ST25i).
++ *
++ * Chainloaded from Sony S1Boot at 0x00008000 (Sony ELF32 boot image).
++ */
++
++#include <config.h>
++#include <console.h>
++#include <dm.h>
++#include <env.h>
++#include <fastboot.h>
++#include <gkiw.h>
++#include <init.h>
++#include <log.h>
++#include <power/ab8500.h>
++#include <power/pmic.h>
++#include <wdt.h>
++#include <asm/global_data.h>
++#include <asm/io.h>
++#include <asm/setup.h>
++#include <asm/system.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/string.h>
++#include <vsprintf.h>
++
++DECLARE_GLOBAL_DATA_PTR;
++
++/* Sony Rio Grande 512 MiB memory banks (modem, ISSW, hwmem excluded). */
++#define GKIW_BANK0_BASE		0x00000000
++#define GKIW_BANK0_SIZE		0x05f00000	/* 95 MiB, S1Boot Ok:0x00000000-0x05efffff */
++#define GKIW_BANK1_BASE		0x0e800000
++#define GKIW_BANK1_SIZE		0x11600000	/* 278 MiB, stops below ramoops@0x1fe00000 */
++
++/* DB8500 PRCMU and TCDM registers */
++#define U8500_PRCMU_BASE	0x80157000
++#define PRCM_PER5CLK_MGT	(U8500_PRCMU_BASE + 0x038)
++#define PRCM_CLK_MGT_CLKEN	BIT(8)
++#define PRCM_PER5CLK_DEFAULT	0x00000126	/* PLLSOC0 / 6 (~133 MHz) */
++#define PRCM_MBOX_CPU_VAL	(U8500_PRCMU_BASE + 0x0fc)
++#define PRCM_MBOX_CPU_SET	(U8500_PRCMU_BASE + 0x100)
++#define PRCM_TCR		(U8500_PRCMU_BASE + 0x1c8)
++#define PRCM_TCR_TENSEL_MASK	0x000000ff
++#define PRCM_TCR_DOZE_MODE	BIT(17)
++#define PRCM_APE_SOFTRST	(U8500_PRCMU_BASE + 0x228)
++#define PRCM_ARM_IT1_CLR	(U8500_PRCMU_BASE + 0x48c)
++#define PRCM_ARM_IT1_VAL	(U8500_PRCMU_BASE + 0x494)
++
++#define U8500_PRCMU_TCDM_BASE	0x801b8000
++#define PRCM_REQ_MB3_SYSCLK_MGT	(U8500_PRCMU_TCDM_BASE + 0xfb8)
++#define PRCM_MBOX_HDR_REQ_MB3	(U8500_PRCMU_TCDM_BASE + 0xfeb)
++#define PRCMU_MB3_BIT		BIT(3)
++#define MB3H_SYSCLK		0x0e
++#define PRCM_REQ_MB4		(U8500_PRCMU_TCDM_BASE + 0xe48)
++#define PRCM_MBOX_HDR_REQ_MB4	(U8500_PRCMU_TCDM_BASE + 0xfec)
++#define PRCM_SW_RST_REASON	(U8500_PRCMU_TCDM_BASE + 0xff8)
++#define PRCMU_MB4_BIT		BIT(4)
++#define MB4H_A9WDOG_CONF	0x16
++#define MB4H_A9WDOG_EN		0x17
++#define MB4H_A9WDOG_DIS		0x18
++#define MB4H_A9WDOG_LOAD	0x19
++#define SW_RESET_BOOTLOADER	0x5500
++#define SW_RESET_NORMAL		0x5501
++
++/* DB8500 PER5 PRCC, GPIO8 (ULPI pins 256..267), and MUSB registers */
++#define U8500_CLKRST5_BASE	0xa03ff000
++#define PRCC_PCKEN		0x00
++#define CLKRST5_USBOTG_BIT	BIT(0)
++#define CLKRST5_GPIO8_BIT	BIT(1)
++#define U8500_GPIO8_BASE	0xa03fe000
++#define NMK_GPIO_PDIS		0x0c
++#define NMK_GPIO_AFSLA		0x20
++#define NMK_GPIO_AFSLB		0x24
++#define GPIO8_ULPI_MASK		0x00000fff
++#define U8500_USBOTG_BASE	0xa03e0000
++#define MUSB_POWER		0x01
++#define MUSB_POWER_SOFTCONN	BIT(6)
++
++/* AB8500 PMIC registers used for USB ULPI PHY rails and main WDOG */
++#define AB8500_MAIN_WDOG_CTRL	0x0201
++#define AB8500_REGU_VINTCORE	0x0380	/* bits 5:3 = voltage, bit 2 = ena, bit 6 = LP */
++#define AB8500_VINTCORE_MASK	0x7c
++#define AB8500_VINTCORE_1V3_EN	0x24	/* 1.30 V, normal mode enabled */
++#define AB8500_REGU_VUSB	0x0382	/* bits 1:0 = VusbEna */
++#define AB8500_VUSB_MASK	0x03
++#define AB8500_VUSB_EN		0x01
++#define AB8500_USB_PHY_CTRL	0x058a
++#define AB8500_USB_PHY_MASK	0x03
++#define AB8500_USB_PHY_DEV_EN	0x02
++
++/* DB8500 Public ID in BackupRAM1 (5 x u32 at 0x80151fc0) */
++#define U8500_BB_UID_BASE	0x80151fc0
++
++static ulong fw_mach __section(".data");
++static ulong fw_atags __section(".data");
++
++void save_boot_params(ulong r0, ulong r1, ulong r2, ulong r3)
++{
++	fw_mach = r1;
++	fw_atags = r2;
++	/*
++	 * Replace U-Boot's 0x0badc0de IRQ_STACK_START_IN sentinel so early
++	 * aborts before interrupt_init() have a valid stack, and pre-arm
++	 * PRCM_SW_RST_REASON (16-bit write) to S1Boot fastboot for recovery.
++	 */
++	writel(0x007ff000, 0x00008040);
++	writew(SW_RESET_BOOTLOADER, PRCM_SW_RST_REASON);
++	save_boot_params_ret();
++}
++
++#if CONFIG_IS_ENABLED(GKIW_BRINGUP_BEACONS)
++static void u8500_early_mb4(u8 cmd, u8 d0, u8 d1, u8 d2, u8 d3)
++{
++	int i;
++
++	if (readl(PRCM_ARM_IT1_VAL) & PRCMU_MB4_BIT)
++		writel(PRCMU_MB4_BIT, PRCM_ARM_IT1_CLR);
++
++	for (i = 0; i < 100000; i++) {
++		if (!(readl(PRCM_MBOX_CPU_VAL) & PRCMU_MB4_BIT))
++			break;
++	}
++
++	writeb(d0, PRCM_REQ_MB4 + 0);
++	writeb(d1, PRCM_REQ_MB4 + 1);
++	writeb(d2, PRCM_REQ_MB4 + 2);
++	writeb(d3, PRCM_REQ_MB4 + 3);
++	writeb(cmd, PRCM_MBOX_HDR_REQ_MB4);
++	writel(PRCMU_MB4_BIT, PRCM_MBOX_CPU_SET);
++
++	for (i = 0; i < 100000; i++) {
++		if (readl(PRCM_ARM_IT1_VAL) & PRCMU_MB4_BIT)
++			break;
++	}
++	writel(PRCMU_MB4_BIT, PRCM_ARM_IT1_CLR);
++}
++
++static void u8500_early_wdt_start(u32 ms)
++{
++	u8500_early_mb4(MB4H_A9WDOG_CONF, 1, 0, 0, 0);
++	u8500_early_mb4(MB4H_A9WDOG_DIS, 0, 0, 0, 0);
++	u8500_early_mb4(MB4H_A9WDOG_LOAD,
++			(ms << 4) & 0xf0,
++			(ms >> 4) & 0xff,
++			(ms >> 12) & 0xff,
++			(ms >> 20) & 0xff);
++	u8500_early_mb4(MB4H_A9WDOG_EN, 0, 0, 0, 0);
++}
++#endif
++
++int board_early_init_f(void)
++{
++	/*
++	 * S1Boot (plf_boot_elf @ 0x400272f8) writes PRCM_TCR = 0x20000
++	 * (TENSEL=0), stopping all MTU timer clocks right before jumping
++	 * to 0x00008000.  Enable TENSEL (2.4 MHz timclk) before timer_init().
++	 */
++	writel(PRCM_TCR_DOZE_MODE | PRCM_TCR_TENSEL_MASK, PRCM_TCR);
++#if CONFIG_IS_ENABLED(GKIW_BRINGUP_BEACONS)
++	u8500_early_wdt_start(6000);
++#endif
++	return 0;
++}
++
++int dram_init(void)
++{
++	gd->ram_base = GKIW_BANK0_BASE;
++	gd->ram_size = GKIW_BANK0_SIZE;
++	return 0;
++}
++
++int dram_init_banksize(void)
++{
++	gd->dram[0].start = GKIW_BANK0_BASE;
++	gd->dram[0].size = GKIW_BANK0_SIZE;
++	gd->dram[1].start = GKIW_BANK1_BASE;
++	gd->dram[1].size = GKIW_BANK1_SIZE;
++	return 0;
++}
++
++int board_init(void)
++{
++	gd->bd->bi_arch_number = fw_mach;
++	gd->bd->bi_boot_params = fw_atags ? fw_atags : 0x00000100;
++	return 0;
++}
++
++#if CONFIG_IS_ENABLED(GKIW_BRINGUP_BEACONS)
++static void gkiw_beacon(unsigned int ms)
++{
++	struct udevice *dev;
++
++	if (uclass_get_device(UCLASS_WDT, 0, &dev))
++		return;
++	wdt_start(dev, ms, 0);
++}
++
++void gkiw_usb_stage(int stage)
++{
++	if (stage > 0)
++		gkiw_beacon(5000 + stage * 2000);
++}
++#else
++static inline void gkiw_beacon(unsigned int ms) { }
++#endif
++
++static bool kumquat_serial_from_atags(char *buf, size_t len)
++{
++	const struct tag *tags = (const struct tag *)fw_atags;
++	const struct tag *t;
++
++	if (!fw_atags || fw_atags >= GKIW_BANK0_SIZE)
++		return false;
++	if (tags->hdr.tag != ATAG_CORE)
++		return false;
++
++	for_each_tag(t, tags) {
++		if (t->hdr.tag == ATAG_CMDLINE) {
++			const char *s = strstr(t->u.cmdline.cmdline,
++					       "androidboot.serialno=");
++			if (s) {
++				size_t i = 0;
++
++				s += strlen("androidboot.serialno=");
++				while (s[i] && s[i] != ' ' && i + 1 < len) {
++					buf[i] = s[i];
++					i++;
++				}
++				buf[i] = '\0';
++				if (i)
++					return true;
++			}
++		}
++		if (t->hdr.tag == ATAG_SERIAL &&
++		    (t->u.serialnr.high || t->u.serialnr.low)) {
++			snprintf(buf, len, "kumquat-%08x%08x",
++				 t->u.serialnr.high, t->u.serialnr.low);
++			return true;
++		}
++	}
++
++	return false;
++}
++
++static void gkiw_set_usb_serial(void)
++{
++	char serial[32];
++
++	if (!kumquat_serial_from_atags(serial, sizeof(serial))) {
++		u32 uid0 = readl(U8500_BB_UID_BASE + 0);
++		u32 uid1 = readl(U8500_BB_UID_BASE + 4);
++
++		snprintf(serial, sizeof(serial), "kumquat-%08x%08x",
++			 uid0, uid1);
++	}
++
++	env_set("serial#", serial);
++}
++
++static void u8500_prcmu_reboot(u16 reason)
++{
++	volatile int i;
++
++	writew(reason, PRCM_SW_RST_REASON);
++	writel(1, PRCM_APE_SOFTRST);
++	for (i = 0; i < 10000000; i++)
++		;
++}
++
++int gkiw_board_fastboot_reset(void)
++{
++	writew(SW_RESET_BOOTLOADER, PRCM_SW_RST_REASON);
++	return 0;
++}
++
++int fastboot_set_reboot_flag(enum fastboot_reboot_reason reason)
++{
++	switch (reason) {
++	case FASTBOOT_REBOOT_REASON_BOOTLOADER:
++	case FASTBOOT_REBOOT_REASON_FASTBOOTD:
++		writew(SW_RESET_BOOTLOADER, PRCM_SW_RST_REASON);
++		return 0;
++	default:
++		writew(SW_RESET_NORMAL, PRCM_SW_RST_REASON);
++		return 0;
++	}
++}
++
++void gkiw_fastboot_reboot(void)
++{
++	writew(SW_RESET_NORMAL, PRCM_SW_RST_REASON);
++}
++
++void gkiw_board_hang(void)
++{
++	u8500_prcmu_reboot(SW_RESET_BOOTLOADER);
++}
++
++static void kumquat_prcmu_sysclk_on(void)
++{
++	int i;
++
++	for (i = 0; i < 100000; i++) {
++		if (!(readl(PRCM_MBOX_CPU_VAL) & PRCMU_MB3_BIT))
++			break;
++	}
++	writeb(1, PRCM_REQ_MB3_SYSCLK_MGT);
++	writeb(MB3H_SYSCLK, PRCM_MBOX_HDR_REQ_MB3);
++	writel(PRCMU_MB3_BIT, PRCM_MBOX_CPU_SET);
++	for (i = 0; i < 100000; i++) {
++		if (!(readl(PRCM_MBOX_CPU_VAL) & PRCMU_MB3_BIT))
++			break;
++	}
++	mdelay(5);
++}
++
++static void kumquat_ab8500_usb_prepare(void)
++{
++	struct udevice *pmic;
++	int ret = uclass_get_device(UCLASS_PMIC, 0, &pmic);
++
++	if (ret) {
++		pr_err("gkiw: AB8500 PMIC probe failed (%d)\n", ret);
++		return;
++	}
++
++	/*
++	 * Disable the AB8500 PMIC main watchdog that S1Boot leaves armed at
++	 * 127 s (DB8500 A9WDOG handles U-Boot watchdog servicing instead).
++	 */
++	pmic_reg_write(pmic, AB8500_MAIN_WDOG_CTRL, 0x00);
++
++	/*
++	 * Ensure the AB8500 ULPI PHY rails (VINTCORE12 @ 1.30 V normal mode
++	 * and VUSB @ 3.3 V) are up and toggle the PHY cleanly into DEVICE_EN
++	 * mode so the 60 MHz ULPI clock locks before ux500-musb starts.
++	 */
++	pmic_clrsetbits(pmic, AB8500_REGU_VINTCORE,
++			AB8500_VINTCORE_MASK, AB8500_VINTCORE_1V3_EN);
++	pmic_clrsetbits(pmic, AB8500_REGU_VUSB,
++			AB8500_VUSB_MASK, AB8500_VUSB_EN);
++	pmic_clrsetbits(pmic, AB8500_USB_PHY_CTRL, AB8500_USB_PHY_MASK, 0x00);
++	mdelay(10);
++	pmic_clrsetbits(pmic, AB8500_USB_PHY_CTRL,
++			AB8500_USB_PHY_MASK, AB8500_USB_PHY_DEV_EN);
++	mdelay(20);
++}
++
++int board_late_init(void)
++{
++#if CONFIG_IS_ENABLED(CONSOLE_RECORD)
++	console_record_reset_enable();
++#endif
++
++	env_set("board", "sony-kumquat");
++	env_set("platform", "u8500");
++	gkiw_set_usb_serial();
++
++	printf("gkiw: Sony Xperia U (kumquat) mach=%lu atags=0x%08lx serial=%s\n",
++	       fw_mach, fw_atags, env_get("serial#"));
++
++	gkiw_beacon(4000);
++
++	/*
++	 * S1Boot (plf_boot_elf @ 0x4002731c) explicitly disables all PER5
++	 * clocks (CLKRST5_PCKDIS/KCKDIS = 0x7fff) right before jumping to
++	 * 0x00008000, and on normal boot leaves GPIO8 (ULPI pins 256..267)
++	 * in plain GPIO mode.  Re-enable PER5CLK_MGT, USBOTG + GPIO8 PCLKs,
++	 * mux GPIO 256..267 to ALT_A, and bring up PRCMU SYSCLK + AB8500 PHY.
++	 */
++	if (!(readl(PRCM_PER5CLK_MGT) & PRCM_CLK_MGT_CLKEN)) {
++		u32 mgt = readl(PRCM_PER5CLK_MGT);
++
++		writel((mgt & 0xff) ? (mgt | PRCM_CLK_MGT_CLKEN)
++				    : PRCM_PER5CLK_DEFAULT,
++		       PRCM_PER5CLK_MGT);
++	}
++	writel(CLKRST5_USBOTG_BIT | CLKRST5_GPIO8_BIT,
++	       U8500_CLKRST5_BASE + PRCC_PCKEN);
++	udelay(10);
++
++	setbits_le32(U8500_GPIO8_BASE + NMK_GPIO_AFSLA, GPIO8_ULPI_MASK);
++	clrbits_le32(U8500_GPIO8_BASE + NMK_GPIO_AFSLB, GPIO8_ULPI_MASK);
++	setbits_le32(U8500_GPIO8_BASE + NMK_GPIO_PDIS, GPIO8_ULPI_MASK);
++
++	kumquat_prcmu_sysclk_on();
++	kumquat_ab8500_usb_prepare();
++
++	/*
++	 * Drop any residual USB D+ pullup and wait 200 ms so the host cleanly
++	 * enumerates U-Boot's fastboot gadget (18d1:d00d).
++	 */
++	clrbits_8(U8500_USBOTG_BASE + MUSB_POWER, MUSB_POWER_SOFTCONN);
++	mdelay(200);
++
++	/*
++	 * Probe the MUSB gadget after initr_watchdog() so any hang in AB8500
++	 * PRCMU I2C or MUSB initialization is caught by the hardware watchdog.
++	 */
++	if (CONFIG_IS_ENABLED(USB_GADGET)) {
++		struct udevice *dev;
++		int ret;
++
++		printf("gkiw: probing DB8500 MUSB gadget\n");
++		gkiw_beacon(8000);
++		ret = uclass_get_device(UCLASS_USB_GADGET_GENERIC, 0, &dev);
++		if (ret) {
++			pr_err("gkiw: DB8500 MUSB probe failed (%d)\n", ret);
++		} else {
++			printf("gkiw: DB8500 MUSB gadget ready\n");
++			gkiw_beacon(12000);
++		}
++	}
++
++	return 0;
++}
+diff --git a/board/sony/gkiw-kumquat/gkiw-kumquat.env b/board/sony/gkiw-kumquat/gkiw-kumquat.env
+new file mode 100644
+index 00000000..261c9260
+--- /dev/null
++++ b/board/sony/gkiw-kumquat/gkiw-kumquat.env
+@@ -0,0 +1,9 @@
++stdin=serial
++stdout=serial
++stderr=serial
++kernel_addr_r=0x00800000
++fdt_addr_r=0x02000000
++ramdisk_addr_r=0x02200000
++fdt_high=0x05400000
++initrd_high=0x05400000
++fastbootcmd=fastboot usb 0
+diff --git a/configs/gkiw-kumquat_defconfig b/configs/gkiw-kumquat_defconfig
+new file mode 100644
+index 00000000..fd9868f0
+--- /dev/null
++++ b/configs/gkiw-kumquat_defconfig
+@@ -0,0 +1,29 @@
++CONFIG_ARM=y
++CONFIG_SKIP_LOWLEVEL_INIT=y
++CONFIG_SYS_DCACHE_OFF=y
++# CONFIG_SYS_L2_PL310 is not set
++CONFIG_ARCH_U8500=y
++CONFIG_TARGET_GKIW_KUMQUAT=y
++CONFIG_TEXT_BASE=0x00008000
++CONFIG_SYS_MALLOC_LEN=0x00200000
++CONFIG_SYS_MALLOC_F_LEN=0x4000
++CONFIG_NR_DRAM_BANKS=2
++CONFIG_HAS_CUSTOM_SYS_INIT_SP_ADDR=y
++CONFIG_CUSTOM_SYS_INIT_SP_ADDR=0x00800000
++CONFIG_DEFAULT_DEVICE_TREE="u8500-sony-kumquat"
++CONFIG_SYS_LOAD_ADDR=0x00800000
++CONFIG_ENV_DEFAULT_ENV_TEXT_FILE="board/sony/gkiw-kumquat/gkiw-kumquat.env"
++CONFIG_SYS_CBSIZE=256
++CONFIG_SYS_PBSIZE=276
++CONFIG_BAUDRATE=115200
++CONFIG_NULLDEV_SERIAL=y
++# CONFIG_PL01X_SERIAL is not set
++CONFIG_NOMADIK_MTU_TIMER=y
++CONFIG_SYSCON=y
++CONFIG_REGMAP=y
++CONFIG_SYSRESET=y
++CONFIG_SYSRESET_SYSCON=y
++CONFIG_CMD_GETTIME=y
++CONFIG_CMD_MEMORY=y
++CONFIG_NO_NET=y
++# CONFIG_OF_UPSTREAM is not set
+diff --git a/include/configs/gkiw-kumquat.h b/include/configs/gkiw-kumquat.h
+new file mode 100644
+index 00000000..5019fcf0
+--- /dev/null
++++ b/include/configs/gkiw-kumquat.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef __CONFIGS_GKIW_KUMQUAT_H
++#define __CONFIGS_GKIW_KUMQUAT_H
++
++/*
++ * Required by arch/arm/mach-u8500/cache.c to lock all PL310 L2 cache ways
++ * before handing off to Linux (DB8500 PL310 cannot be disabled from
++ * non-secure world).
++ */
++#define CFG_SYS_PL310_BASE		0xa0412000
++
++#endif

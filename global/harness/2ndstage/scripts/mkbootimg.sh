@@ -37,6 +37,7 @@ KERNEL_IMAGE=$KERNEL
 RAMDISK=$(mktemp)
 trap 'rm -f "$KERNEL" "$KERNEL".gz "$RAMDISK"' EXIT
 
+: "${GKIW_BOOTIMG_FORMAT:=android}"
 : "${GKIW_BOOTIMG_HEADER_SIZE:=0x1000}"
 : "${GKIW_BOOTIMG_IMAGE_TEXT_OFFSET:=0}"
 : "${GKIW_BOOTIMG_IMAGE_FLAGS:=0x8}"
@@ -159,6 +160,99 @@ PYGEN
 	fi
 else
 	: > "$RAMDISK"
+fi
+
+if [ "$GKIW_BOOTIMG_FORMAT" = "sony-elf" ]; then
+	# Sony S1Boot (2012-2013 Xperia, e.g. NovaThor U8500 Rio Grande)
+	# requires an ELF32 boot image rather than an ANDROID! boot image:
+	#   PH[0]: PT_LOAD  kernel  @ base + kernel_offset   (flags 0)
+	#   PH[1]: PT_LOAD  ramdisk @ base + ramdisk_offset  (flags 0x80000000)
+	#   PH[2]: PT_NOTE  cmdline @ 0                      (flags 0x20000000)
+	GKIW_BOOTIMG_BASE="$GKIW_BOOTIMG_BASE" \
+	GKIW_BOOTIMG_KERNEL_OFFSET="$GKIW_BOOTIMG_KERNEL_OFFSET" \
+	GKIW_BOOTIMG_RAMDISK_OFFSET="${GKIW_BOOTIMG_RAMDISK_OFFSET:-0x01000000}" \
+	GKIW_BOOTIMG_CMDLINE="${GKIW_BOOTIMG_CMDLINE:-}" \
+	python3 - "$KERNEL_IMAGE" "$RAMDISK" "$OUTPUT" <<'PYELF'
+import os
+import struct
+import sys
+
+kernel_path, ramdisk_path, output_path = sys.argv[1], sys.argv[2], sys.argv[3]
+base = int(os.environ.get("GKIW_BOOTIMG_BASE", "0"), 0)
+kernel_addr = base + int(os.environ.get("GKIW_BOOTIMG_KERNEL_OFFSET", "0x8000"), 0)
+ramdisk_addr = base + int(os.environ.get("GKIW_BOOTIMG_RAMDISK_OFFSET", "0x01000000"), 0)
+cmdline = os.environ.get("GKIW_BOOTIMG_CMDLINE", "").encode("ascii")
+
+kernel = open(kernel_path, "rb").read()
+ramdisk = open(ramdisk_path, "rb").read()
+
+# (p_type, addr, flags, data)
+segments = [(1, kernel_addr, 0x00000000, kernel)]
+if ramdisk:
+    segments.append((1, ramdisk_addr, 0x80000000, ramdisk))
+if cmdline:
+    segments.append((4, 0x00000000, 0x20000000, cmdline))
+
+header_size = 0x1000
+ehdr = struct.pack(
+    "<16sHHIIIIIHHHHHH",
+    b"\x7fELF\x01\x01\x01\x61" + b"\x00" * 8,  # ELF32, LE, v1, ARM OS/ABI
+    2,            # ET_EXEC
+    40,           # EM_ARM
+    1,            # EV_CURRENT
+    kernel_addr,  # e_entry
+    52,           # e_phoff
+    0,            # e_shoff
+    0,            # e_flags
+    52,           # e_ehsize
+    32,           # e_phentsize
+    len(segments),
+    0,            # e_shentsize
+    0,            # e_shnum
+    0,            # e_shstrndx
+)
+
+phdrs = bytearray()
+offset = header_size
+for p_type, addr, flags, data in segments:
+    size = len(data)
+    phdrs.extend(struct.pack(
+        "<IIIIIIII",
+        p_type,
+        offset,
+        addr,
+        addr,
+        size,
+        size,
+        flags,
+        0,
+    ))
+    offset += size
+
+hdr = ehdr + phdrs
+if len(hdr) > header_size:
+    sys.exit("mkbootimg: ELF headers exceed 4096 bytes")
+
+with open(output_path, "wb") as out:
+    out.write(hdr)
+    out.write(b"\x00" * (header_size - len(hdr)))
+    for _, _, _, data in segments:
+        out.write(data)
+PYELF
+	if [ "$GKIW_BOOTIMG_IMAGE_PAD_SIZE" != "0" ]; then
+		PAD=$((GKIW_BOOTIMG_IMAGE_PAD_SIZE))
+		CUR=$(wc -c < "$OUTPUT")
+		if [ "$CUR" -gt "$PAD" ]; then
+			echo "mkbootimg: image is $CUR bytes, larger than pad size $PAD" >&2
+			exit 1
+		fi
+		truncate -s "$PAD" "$OUTPUT"
+	fi
+	echo "built: $OUTPUT"
+	exit 0
+elif [ "$GKIW_BOOTIMG_FORMAT" != "android" ]; then
+	echo "mkbootimg: unknown format: $GKIW_BOOTIMG_FORMAT" >&2
+	exit 1
 fi
 
 set -- --kernel "$KERNEL_IMAGE" --ramdisk "$RAMDISK" \
