@@ -127,5 +127,15 @@ fastboot oem uboot-cmd:"gkiw fastboot"
   `gkiw_log` at `0x1ff00000` (read over USB via `gkiw log` / `oem pstore`).
   MCDE video is disabled during headless fastboot (`S1Boot` leaves
   `PRCM_MCDECLK_MGT` gated off).
-- **Storage & battery**: Intentionally omitted during initial bringup per
-  `PLAYBOOK.md` section 5.2 (note: Xperia U has no microSD slot).
+- **Battery & USB charger**: `0106-kumquat-ab8500-battery-charger.patch` adds
+  AB8500 GPADC OTP-calibrated battery voltage (`MAIN_BAT_V`, ch 8), signed
+  instantaneous battery current from the AB8500 coulomb counter (bank `0x0C`,
+  4 Hz, 10 mOhm sense resistor), battery temperature via `BAT_CTRL` (ch 1 with
+  7 uA current source and Sony SEMC Type 1/2 NTC curves), and 4.20 V / 500 mA
+  stepped USB charging with periodic 4-minute charger watchdog kicks from
+  `gkiw_fastboot_poll()` and `gkiw_board_pet()`. Exposed through `fastboot
+  getvar` (`battery-voltage`, `battery-current`, `battery-temp`,
+  `charger-online`, `battery-status`, `battery-current-sign`, `gkiw-pet`) and
+  `gkiw battery`.
+- **Storage**: Intentionally omitted during initial bringup per `PLAYBOOK.md`
+  section 5.2 (note: Xperia U has no microSD slot).

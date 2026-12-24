@@ -1,0 +1,606 @@
+diff --git a/board/sony/gkiw-kumquat/gkiw-kumquat.c b/board/sony/gkiw-kumquat/gkiw-kumquat.c
+--- a/board/sony/gkiw-kumquat/gkiw-kumquat.c	2026-12-24 23:18:04.502123363 +0100
++++ b/board/sony/gkiw-kumquat/gkiw-kumquat.c	2026-12-24 23:18:04.502123363 +0100
+@@ -15,6 +15,7 @@
+ #include <log.h>
+ #include <power/ab8500.h>
+ #include <power/pmic.h>
++#include <time.h>
+ #include <wdt.h>
+ #include <asm/global_data.h>
+ #include <asm/io.h>
+@@ -77,11 +78,15 @@
+ #define MUSB_POWER		0x01
+ #define MUSB_POWER_SOFTCONN	BIT(6)
+ 
+-/* AB8500 PMIC registers used for USB ULPI PHY rails and main WDOG */
++/* AB8500 PMIC registers used for USB ULPI PHY rails, battery, charger, WDOG */
+ #define AB8500_MAIN_WDOG_CTRL	0x0201
++#define AB8500_MAIN_WDOG_ENA	0x01
++#define AB8500_MAIN_WDOG_KICK	0x02
+ #define AB8500_REGU_VINTCORE	0x0380	/* bits 5:3 = voltage, bit 2 = ena, bit 6 = LP */
+ #define AB8500_VINTCORE_MASK	0x7c
+ #define AB8500_VINTCORE_1V3_EN	0x24	/* 1.30 V, normal mode enabled */
++#define AB8500_VTVOUT_MASK	0x82	/* bit 1 = VtvoutEna, bit 7 = LP */
++#define AB8500_VTVOUT_EN	0x02
+ #define AB8500_REGU_VUSB	0x0382	/* bits 1:0 = VusbEna */
+ #define AB8500_VUSB_MASK	0x03
+ #define AB8500_VUSB_EN		0x01
+@@ -89,6 +94,69 @@
+ #define AB8500_USB_PHY_MASK	0x03
+ #define AB8500_USB_PHY_DEV_EN	0x02
+ 
++/* AB8500 GPADC (bank 0x0A) & OTP calibration (bank 0x15) */
++#define AB8500_GPADC_CTRL1	0x0a00
++#define AB8500_GPADC_CTRL2	0x0a01
++#define AB8500_GPADC_STAT	0x0a04
++#define AB8500_GPADC_MANDATAL	0x0a05
++#define AB8500_GPADC_MANDATAH	0x0a06
++#define AB8500_GPADC_EN		0x01
++#define AB8500_GPADC_SW_CONV	0x04
++#define AB8500_GPADC_EN_BUF	0x40
++#define AB8500_GPADC_SW_AVG_16	0x60
++#define AB8500_GPADC_BUSY	0x01
++#define AB8500_GPADC_CH_BATCTRL	0x01
++#define AB8500_GPADC_CH_VBAT	0x08
++#define AB8500_GPADC_CAL_BASE	0x150f
++
++/* AB8500 Charger (bank 0x0B) */
++#define AB8500_CH_USBCH_STAT1	0x0b02
++#define AB8500_CH_STAT		0x0b05
++#define AB8500_CH_VOLT_LVL	0x0b40
++#define AB8500_CH_VOLT_LVL_MAX	0x0b41
++#define AB8500_CH_OPT_CRNTLVL	0x0b42
++#define AB8500_CH_OPT_CRNTLVL_M	0x0b43
++#define AB8500_CH_WD_TIMER	0x0b50
++#define AB8500_CHARG_WD_CTRL	0x0b51
++#define AB8500_BAT_CTRL_CSRC	0x0b60
++#define AB8500_USBCH_CTRL1	0x0bc0
++#define AB8500_USBCH_CTRL2	0x0bc1
++#define AB8500_USBCH_IPT_CUR	0x0bc2
++#define AB8500_VBUS_DET_MASK	0x03	/* VBUS_DET_DBNC1 | VBUS_DET_DBNC100 */
++#define AB8500_USB_CH_ENA	0x01
++#define AB8500_USB_CH_NO_OVRSHT	0x02
++#define AB8500_CH_VOL_4P2V	0x25
++#define AB8500_CH_VOL_4P6V	0x4d
++#define AB8500_CH_OP_CUR_0P5A	0x04
++#define AB8500_CH_OP_CUR_1P6A	0x0f
++#define AB8500_USB_IP_CUR_0P5A	0x60	/* index 6 (500 mA) << 4 */
++#define AB8500_VBUS_OVV_6P3_AC	0x3c	/* 6.3 V OVV + auto input curr limit */
++#define AB8500_CH_WD_4MIN	0x30
++#define AB8500_CHARG_WD_KICK	0x01
++#define AB8500_BATCTRL_7U_ENA	0x01
++#define AB8500_BATCTRL_20U_ENA	0x02
++#define AB8500_BATCTRL_CMP_ENA	0x04
++#define AB8500_BATCTRL_CMP_HI	0x08
++#define AB8500_BATCTRL_PU_ENA	0x10
++
++/* AB8500 Gas Gauge (bank 0x0C) & RTC CC enable (bank 0x0F) */
++#define AB8500_GASG_CC_CTRL	0x0c00
++#define AB8500_GASG_CC_SMPL_L	0x0c07
++#define AB8500_GASG_CC_SMPL_H	0x0c08
++#define AB8500_GASG_CC_NCOV	0x0c10
++#define AB8500_RTC_CC_CONF	0x0f01
++#define AB8500_CC_READ_REQ	0x01
++#define AB8500_CC_PWR_UP_ENA	0x01
++#define AB8500_CC_DEEP_SLP_ENA	0x02
++#define AB8500_CC_SAMPLES_40	0x28
++
++/* AB8500 GPADC calibration & Xperia U battery parameters */
++#define AB8500_CALIB_SCALE	1000
++#define AB8500_VBAT_CAL_ERR	(-2)
++#define KUMQUAT_FG_RES_TENTHS	100	/* 10.0 mOhm sense resistor */
++#define KUMQUAT_GND_LIFT_MOHM	34	/* board-mop500-bm.c */
++#define KUMQUAT_CHG_KICK_MS	30000	/* kick 4 min charger WDOG every 30 s */
++
+ /* DB8500 Public ID in BackupRAM1 (5 x u32 at 0x80151fc0) */
+ #define U8500_BB_UID_BASE	0x80151fc0
+ 
+@@ -332,12 +400,14 @@
+ 	pmic_reg_write(pmic, AB8500_MAIN_WDOG_CTRL, 0x00);
+ 
+ 	/*
+-	 * Ensure the AB8500 ULPI PHY rails (VINTCORE12 @ 1.30 V normal mode
+-	 * and VUSB @ 3.3 V) are up and toggle the PHY cleanly into DEVICE_EN
+-	 * mode so the 60 MHz ULPI clock locks before ux500-musb starts.
++	 * Ensure the AB8500 ULPI PHY rails (VINTCORE12 @ 1.30 V normal mode,
++	 * VUSB @ 3.3 V) and VTVOUT (GPADC VDD_ADC supply) are up, and toggle
++	 * the PHY cleanly into DEVICE_EN mode so the 60 MHz ULPI clock locks
++	 * before ux500-musb starts.
+ 	 */
+ 	pmic_clrsetbits(pmic, AB8500_REGU_VINTCORE,
+-			AB8500_VINTCORE_MASK, AB8500_VINTCORE_1V3_EN);
++			AB8500_VINTCORE_MASK | AB8500_VTVOUT_MASK,
++			AB8500_VINTCORE_1V3_EN | AB8500_VTVOUT_EN);
+ 	pmic_clrsetbits(pmic, AB8500_REGU_VUSB,
+ 			AB8500_VUSB_MASK, AB8500_VUSB_EN);
+ 	pmic_clrsetbits(pmic, AB8500_USB_PHY_CTRL, AB8500_USB_PHY_MASK, 0x00);
+@@ -347,6 +417,472 @@
+ 	mdelay(20);
+ }
+ 
++/*
++ * AB8500 battery telemetry (GPADC + Gas Gauge) and USB charger control.
++ *
++ * Voltage (MAIN_BAT_V, ch 8) and battery thermistor (BAT_CTRL, ch 1 with 7 uA
++ * current source, Sony SEMC Type 1/2 curves) come from the AB8500 GPADC with
++ * factory OTP calibration from bank 0x15.  Signed instantaneous current comes
++ * from the AB8500 coulomb counter (bank 0x0C, 4 Hz, 10 mOhm sense resistor).
++ * USB charging (4.20 V / 500 mA) is enabled on boot and its 4-minute hardware
++ * watchdog is kicked periodically from gkiw_fastboot_poll().
++ */
++struct ab8500_gpadc_cal {
++	bool ready;
++	int vbat_gain;
++	int vbat_offset;
++	int btemp_gain;
++	int btemp_offset;
++};
++
++struct kumquat_res_temp {
++	int deci_c;	/* temperature in 0.1 degC */
++	int ohms;
++};
++
++/* SEMC Type 1 battery (Xperia U BA600, charger-kumquat.c / board-mop500-bm.c) */
++static const struct kumquat_res_temp kumquat_temp_tbl_a[] = {
++	{ -200, 67400 }, {    0, 49200 }, {   50, 44200 }, {  100, 39400 },
++	{  150, 35000 }, {  200, 31000 }, {  250, 27400 }, {  300, 24300 },
++	{  350, 21700 }, {  400, 19400 }, {  450, 17500 }, {  500, 15900 },
++	{  550, 14600 }, {  600, 13500 }, {  650, 12500 }, {  700, 11800 },
++	{ 1000,  9200 },
++};
++
++/* SEMC Type 2 battery (board-mop500-bm.c) */
++static const struct kumquat_res_temp kumquat_temp_tbl_b[] = {
++	{ -200, 180700 }, {    0, 160000 }, {   50, 152700 }, {  100, 144900 },
++	{  150, 136800 }, {  200, 128700 }, {  250, 121000 }, {  300, 113800 },
++	{  350, 107300 }, {  400, 101500 }, {  450,  96500 }, {  500,  92200 },
++	{  550,  88600 }, {  600,  85600 }, {  650,  83000 }, {  700,  80900 },
++	{ 1000,  73900 },
++};
++
++static struct ab8500_gpadc_cal ab_cal;
++static ulong kumquat_chg_last_kick_ms;
++static bool kumquat_chg_enabled;
++
++static struct udevice *kumquat_pmic(void)
++{
++	struct udevice *pmic;
++
++	if (uclass_get_device(UCLASS_PMIC, 0, &pmic))
++		return NULL;
++	return pmic;
++}
++
++static void ab8500_gpadc_load_cal(struct udevice *pmic)
++{
++	u8 cal[7];
++	int i, ret;
++	int btemp_hi, btemp_lo, vbat_hi, vbat_lo;
++
++	if (ab_cal.ready)
++		return;
++
++	for (i = 0; i < 7; i++) {
++		ret = pmic_reg_read(pmic, AB8500_GPADC_CAL_BASE + i);
++		if (ret < 0)
++			return;
++		cal[i] = (u8)ret;
++	}
++
++	btemp_hi = ((cal[2] & 0x01) << 9) | (cal[3] << 1) | ((cal[4] & 0x80) >> 7);
++	btemp_lo = (cal[4] & 0x7c) >> 2;
++	if (btemp_hi > btemp_lo) {
++		ab_cal.btemp_gain = AB8500_CALIB_SCALE * (1300 - 21) /
++				    (btemp_hi - btemp_lo);
++		ab_cal.btemp_offset = AB8500_CALIB_SCALE * 1300 -
++				      ab_cal.btemp_gain * btemp_hi;
++	}
++
++	vbat_hi = (((cal[4] & 0x03) << 8) | cal[5]) + AB8500_VBAT_CAL_ERR;
++	vbat_lo = ((cal[6] & 0xfc) >> 2) + AB8500_VBAT_CAL_ERR;
++	if (vbat_hi > vbat_lo) {
++		ab_cal.vbat_gain = AB8500_CALIB_SCALE * (4700 - 2380) /
++				   (vbat_hi - vbat_lo);
++		ab_cal.vbat_offset = AB8500_CALIB_SCALE * 4700 -
++				     ab_cal.vbat_gain * vbat_hi;
++	}
++
++	ab_cal.ready = true;
++}
++
++static int ab8500_gpadc_read_raw(struct udevice *pmic, u8 channel)
++{
++	int i, lo, hi, stat;
++
++	for (i = 0; i < 50; i++) {
++		stat = pmic_reg_read(pmic, AB8500_GPADC_STAT);
++		if (stat < 0)
++			return stat;
++		if (!(stat & AB8500_GPADC_BUSY))
++			break;
++		mdelay(1);
++	}
++	if (stat & AB8500_GPADC_BUSY) {
++		pmic_reg_write(pmic, AB8500_GPADC_CTRL1, 0x00);
++		return -EBUSY;
++	}
++
++	pmic_reg_write(pmic, AB8500_GPADC_CTRL1, AB8500_GPADC_EN);
++	pmic_reg_write(pmic, AB8500_GPADC_CTRL2,
++		       channel | AB8500_GPADC_SW_AVG_16);
++	pmic_reg_write(pmic, AB8500_GPADC_CTRL1,
++		       AB8500_GPADC_EN | AB8500_GPADC_EN_BUF);
++	pmic_reg_write(pmic, AB8500_GPADC_CTRL1,
++		       AB8500_GPADC_EN | AB8500_GPADC_EN_BUF |
++		       AB8500_GPADC_SW_CONV);
++
++	mdelay(1);
++	for (i = 0; i < 50; i++) {
++		stat = pmic_reg_read(pmic, AB8500_GPADC_STAT);
++		if (stat < 0)
++			break;
++		if (!(stat & AB8500_GPADC_BUSY))
++			break;
++		mdelay(1);
++	}
++
++	lo = pmic_reg_read(pmic, AB8500_GPADC_MANDATAL);
++	hi = pmic_reg_read(pmic, AB8500_GPADC_MANDATAH);
++	pmic_reg_write(pmic, AB8500_GPADC_CTRL1, 0x00);
++
++	if (stat < 0 || (stat & AB8500_GPADC_BUSY) || lo < 0 || hi < 0)
++		return -EIO;
++
++	return ((hi & 0x03) << 8) | (lo & 0xff);
++}
++
++static void ab8500_fg_ensure_started(struct udevice *pmic)
++{
++	int conf = pmic_reg_read(pmic, AB8500_RTC_CC_CONF);
++
++	if (conf >= 0 && !(conf & AB8500_CC_PWR_UP_ENA)) {
++		pmic_reg_write(pmic, AB8500_GASG_CC_NCOV, AB8500_CC_SAMPLES_40);
++		pmic_reg_write(pmic, AB8500_RTC_CC_CONF,
++			       AB8500_CC_DEEP_SLP_ENA | AB8500_CC_PWR_UP_ENA);
++	}
++}
++
++int gkiw_board_battery_uv(int *uv)
++{
++	struct udevice *pmic = kumquat_pmic();
++	int raw;
++
++	if (!pmic)
++		return -ENODEV;
++
++	ab8500_gpadc_load_cal(pmic);
++	raw = ab8500_gpadc_read_raw(pmic, AB8500_GPADC_CH_VBAT);
++	if (raw < 0)
++		return raw;
++
++	if (ab_cal.vbat_gain > 0)
++		*uv = raw * ab_cal.vbat_gain + ab_cal.vbat_offset;
++	else
++		*uv = 2300000 + ((4800 - 2300) * 1000 * raw) / 1024;
++
++	return 0;
++}
++
++int gkiw_board_battery_current(int *ua)
++{
++	struct udevice *pmic = kumquat_pmic();
++	int lo, hi, raw;
++
++	if (!pmic)
++		return -ENODEV;
++
++	ab8500_fg_ensure_started(pmic);
++
++	if (pmic_clrsetbits(pmic, AB8500_GASG_CC_CTRL,
++			    AB8500_CC_READ_REQ, AB8500_CC_READ_REQ) < 0)
++		return -EIO;
++	udelay(200);
++
++	lo = pmic_reg_read(pmic, AB8500_GASG_CC_SMPL_L);
++	hi = pmic_reg_read(pmic, AB8500_GASG_CC_SMPL_H);
++	if (lo < 0 || hi < 0)
++		return -EIO;
++
++	raw = (lo & 0xff) | ((hi & 0x1f) << 8);
++	if (hi & 0x10)
++		raw |= (int)0xffffe000U;
++
++	/*
++	 * 112.9 nAh/LSB at 4 Hz (250 ms) over 10 mOhm (fg_res = 100 * 0.1 mOhm):
++	 *   mA = raw * 1129 * 36 * 4 / (1000 * fg_res)
++	 *   uA = raw * 1129 * 36 * 4 / fg_res = raw * 162576 / 100
++	 * Positive = charging, negative = discharging.
++	 */
++	*ua = (raw * 1129 * 36 * 4) / KUMQUAT_FG_RES_TENTHS;
++	return 0;
++}
++
++static int kumquat_res_to_deci_c(const struct kumquat_res_temp *tbl,
++				 int n, int ohms)
++{
++	int i;
++
++	if (ohms >= tbl[0].ohms) {
++		i = 0;
++	} else if (ohms <= tbl[n - 1].ohms) {
++		i = n - 2;
++	} else {
++		i = 0;
++		while (i < n - 2 && !(ohms <= tbl[i].ohms && ohms > tbl[i + 1].ohms))
++			i++;
++	}
++
++	return tbl[i].deci_c +
++	       ((tbl[i + 1].deci_c - tbl[i].deci_c) * (ohms - tbl[i].ohms)) /
++	       (tbl[i + 1].ohms - tbl[i].ohms);
++}
++
++static int kumquat_battery_temp_deci_c(int *deci_c)
++{
++	struct udevice *pmic = kumquat_pmic();
++	int raw, mv, ua = 0, ma, ohms;
++
++	if (!pmic)
++		return -ENODEV;
++
++	ab8500_gpadc_load_cal(pmic);
++
++	/* Enable 7 uA current source on BAT_CTRL (32 kHz sync gap required). */
++	pmic_clrsetbits(pmic, AB8500_BAT_CTRL_CSRC,
++			AB8500_BATCTRL_CMP_HI, AB8500_BATCTRL_CMP_HI);
++	udelay(40);
++	pmic_reg_write(pmic, AB8500_BAT_CTRL_CSRC,
++		       AB8500_BATCTRL_CMP_HI | AB8500_BATCTRL_7U_ENA);
++	mdelay(15);
++
++	raw = ab8500_gpadc_read_raw(pmic, AB8500_GPADC_CH_BATCTRL);
++
++	/* Restore BAT_CTRL pull-up & comparator for battery presence detect. */
++	pmic_clrsetbits(pmic, AB8500_BAT_CTRL_CSRC,
++			AB8500_BATCTRL_7U_ENA | AB8500_BATCTRL_20U_ENA, 0);
++	pmic_clrsetbits(pmic, AB8500_BAT_CTRL_CSRC,
++			AB8500_BATCTRL_PU_ENA | AB8500_BATCTRL_CMP_ENA,
++			AB8500_BATCTRL_PU_ENA | AB8500_BATCTRL_CMP_ENA);
++	udelay(40);
++	pmic_clrsetbits(pmic, AB8500_BAT_CTRL_CSRC, AB8500_BATCTRL_CMP_HI, 0);
++
++	if (raw < 0)
++		return raw;
++
++	if (ab_cal.btemp_gain > 0)
++		mv = (raw * ab_cal.btemp_gain + ab_cal.btemp_offset) /
++		     AB8500_CALIB_SCALE;
++	else
++		mv = (1350 * raw) / 1024;
++
++	if (!gkiw_board_battery_current(&ua))
++		ma = ua / 1000;
++	else
++		ma = 0;
++
++	ohms = (mv * 1000 - KUMQUAT_GND_LIFT_MOHM * ma) / 7;
++	if (ohms < 5000 || ohms > 250000)
++		return -EINVAL;
++
++	if (ohms > 70000)
++		*deci_c = kumquat_res_to_deci_c(kumquat_temp_tbl_b,
++						ARRAY_SIZE(kumquat_temp_tbl_b),
++						ohms);
++	else
++		*deci_c = kumquat_res_to_deci_c(kumquat_temp_tbl_a,
++						ARRAY_SIZE(kumquat_temp_tbl_a),
++						ohms);
++	return 0;
++}
++
++static int kumquat_charger_status(int *online, int *charging)
++{
++	struct udevice *pmic = kumquat_pmic();
++	int stat1, ctrl1;
++
++	if (!pmic)
++		return -ENODEV;
++
++	stat1 = pmic_reg_read(pmic, AB8500_CH_USBCH_STAT1);
++	ctrl1 = pmic_reg_read(pmic, AB8500_USBCH_CTRL1);
++	if (stat1 < 0 || ctrl1 < 0)
++		return -EIO;
++
++	*online = ((stat1 & AB8500_VBUS_DET_MASK) == AB8500_VBUS_DET_MASK) ? 1 : 0;
++	*charging = (*online && (ctrl1 & AB8500_USB_CH_ENA)) ? 1 : 0;
++	return 0;
++}
++
++static void kumquat_ab8500_charger_init(void)
++{
++	struct udevice *pmic = kumquat_pmic();
++	int online = 0, charging = 0, step;
++
++	if (!pmic)
++		return;
++
++	ab8500_gpadc_load_cal(pmic);
++	ab8500_fg_ensure_started(pmic);
++
++	if (kumquat_charger_status(&online, &charging) || !online)
++		return;
++
++	/*
++	 * Configure AB8500 USB charger (4.20 V / 500 mA output, 500 mA VBUS
++	 * input limit with automatic drop protection) and hand over control
++	 * from HW to SW so the phone charges while sitting in U-Boot fastboot.
++	 */
++	pmic_reg_write(pmic, AB8500_CH_VOLT_LVL_MAX, AB8500_CH_VOL_4P6V);
++	pmic_reg_write(pmic, AB8500_CH_OPT_CRNTLVL_M, AB8500_CH_OP_CUR_1P6A);
++	pmic_reg_write(pmic, AB8500_USBCH_CTRL2, AB8500_VBUS_OVV_6P3_AC);
++
++	/*
++	 * SW charger takeover pulse on AB8500 main WDOG (Enable and Kick must
++	 * be separated by at least 2 * 32 kHz cycles = 62.5 us), then leave
++	 * the AB8500 main WDOG disabled.
++	 */
++	pmic_reg_write(pmic, AB8500_MAIN_WDOG_CTRL, AB8500_MAIN_WDOG_ENA);
++	udelay(65);
++	pmic_reg_write(pmic, AB8500_MAIN_WDOG_CTRL,
++		       AB8500_MAIN_WDOG_ENA | AB8500_MAIN_WDOG_KICK);
++	pmic_reg_write(pmic, AB8500_MAIN_WDOG_CTRL, 0x00);
++
++	pmic_reg_write(pmic, AB8500_CH_WD_TIMER, AB8500_CH_WD_4MIN);
++	pmic_reg_write(pmic, AB8500_CHARG_WD_CTRL, AB8500_CHARG_WD_KICK);
++
++	/* Set target voltage and enable USB charger BEFORE stepping current. */
++	pmic_reg_write(pmic, AB8500_CH_VOLT_LVL, AB8500_CH_VOL_4P2V);
++	pmic_reg_write(pmic, AB8500_USBCH_CTRL1,
++		       AB8500_USB_CH_ENA | AB8500_USB_CH_NO_OVRSHT);
++
++	/* Step VBUS input current limit up to 500 mA (index 6) and output to 500 mA (index 4). */
++	for (step = 0; step <= 6; step++) {
++		pmic_reg_write(pmic, AB8500_USBCH_IPT_CUR, step << 4);
++		mdelay(10);
++	}
++	for (step = 0; step <= AB8500_CH_OP_CUR_0P5A; step++) {
++		pmic_reg_write(pmic, AB8500_CH_OPT_CRNTLVL, step);
++		mdelay(5);
++	}
++
++	kumquat_chg_enabled = true;
++	kumquat_chg_last_kick_ms = get_timer(0);
++}
++
++static void kumquat_battery_report(void)
++{
++	int uv, ua, deci_c, online, charging;
++
++	if (gkiw_board_battery_uv(&uv)) {
++		printf("gkiw: battery read failed\n");
++		return;
++	}
++
++	printf("gkiw: battery %d mV", (uv + 500) / 1000);
++	if (!gkiw_board_battery_current(&ua))
++		printf(", %+d mA",
++		       ua >= 0 ? (ua + 500) / 1000 : -((-ua + 500) / 1000));
++	if (!kumquat_battery_temp_deci_c(&deci_c))
++		printf(", %d.%d C", deci_c / 10,
++		       (deci_c < 0 ? -deci_c : deci_c) % 10);
++	if (!kumquat_charger_status(&online, &charging))
++		printf(", charger %s (online=%d)",
++		       charging ? "charging" : "discharging", online);
++	printf("\n");
++}
++
++int gkiw_fastboot_battery(const char *name, char *value, int len)
++{
++	int uv, ua, deci_c, online, charging, ret;
++
++	if (!strcmp(name, "battery-voltage")) {
++		ret = gkiw_board_battery_uv(&uv);
++		if (ret)
++			return ret;
++		snprintf(value, len, "%d", (uv + 500) / 1000);
++		return 0;
++	}
++
++	if (!strcmp(name, "battery-current")) {
++		ret = gkiw_board_battery_current(&ua);
++		if (ret)
++			return ret;
++		snprintf(value, len, "%d",
++			 ua >= 0 ? (ua + 500) / 1000 : -((-ua + 500) / 1000));
++		return 0;
++	}
++
++	if (!strcmp(name, "battery-temp")) {
++		ret = kumquat_battery_temp_deci_c(&deci_c);
++		if (ret)
++			return ret;
++		snprintf(value, len, "%d", deci_c);
++		return 0;
++	}
++
++	ret = kumquat_charger_status(&online, &charging);
++	if (ret)
++		return ret;
++
++	if (!strcmp(name, "charger-online")) {
++		snprintf(value, len, "%d", online);
++	} else if (!strcmp(name, "battery-status")) {
++		if (!gkiw_board_battery_current(&ua))
++			snprintf(value, len, "%s",
++				 ua > 0 ? "Charging" : "Discharging");
++		else
++			snprintf(value, len, "%s",
++				 charging ? "Charging" : "Discharging");
++	} else if (!strcmp(name, "battery-current-sign")) {
++		if (!gkiw_board_battery_current(&ua))
++			snprintf(value, len, "%d",
++				 ua > 0 ? 1 : (ua < 0 ? -1 : 0));
++		else
++			snprintf(value, len, "%d", charging ? 1 : -1);
++	} else {
++		return -ENOENT;
++	}
++
++	return 0;
++}
++
++int gkiw_board_pet(void)
++{
++	struct udevice *dev;
++
++	if (kumquat_chg_enabled) {
++		struct udevice *pmic = kumquat_pmic();
++
++		if (pmic)
++			pmic_reg_write(pmic, AB8500_CHARG_WD_CTRL,
++				       AB8500_CHARG_WD_KICK);
++	}
++
++	if (uclass_get_device(UCLASS_WDT, 0, &dev))
++		return -ENODEV;
++	return wdt_reset(dev);
++}
++
++void gkiw_fastboot_poll(void)
++{
++	if (!kumquat_chg_enabled)
++		return;
++	if (get_timer(kumquat_chg_last_kick_ms) < KUMQUAT_CHG_KICK_MS)
++		return;
++
++	kumquat_chg_last_kick_ms = get_timer(0);
++	{
++		struct udevice *pmic = kumquat_pmic();
++
++		if (pmic)
++			pmic_reg_write(pmic, AB8500_CHARG_WD_CTRL,
++				       AB8500_CHARG_WD_KICK);
++	}
++}
++
+ int board_late_init(void)
+ {
+ #if CONFIG_IS_ENABLED(CONSOLE_RECORD)
+@@ -386,6 +922,7 @@
+ 
+ 	kumquat_prcmu_sysclk_on();
+ 	kumquat_ab8500_usb_prepare();
++	kumquat_ab8500_charger_init();
+ 
+ 	/*
+ 	 * Drop any residual USB D+ pullup and wait 200 ms so the host cleanly
+@@ -393,6 +930,7 @@
+ 	 */
+ 	clrbits_8(U8500_USBOTG_BASE + MUSB_POWER, MUSB_POWER_SOFTCONN);
+ 	mdelay(200);
++	kumquat_battery_report();
+ 
+ 	/*
+ 	 * Probe the MUSB gadget after initr_watchdog() so any hang in AB8500
