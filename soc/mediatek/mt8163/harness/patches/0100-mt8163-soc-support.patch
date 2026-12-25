@@ -126,7 +126,7 @@ new file mode 100644
 index 00000000..6a1c8e21
 --- /dev/null
 +++ b/board/mediatek/mt8163/board.c
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,341 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MediaTek MT8163 development second stage.
@@ -152,6 +152,7 @@ index 00000000..6a1c8e21
 +#include <asm/io.h>
 +#include <linux/bitops.h>
 +#include <linux/string.h>
++#include <time.h>
 +
 +DECLARE_GLOBAL_DATA_PTR;
 +
@@ -255,6 +256,143 @@ index 00000000..6a1c8e21
 +	return serial;
 +}
 +
++/* MT8163 DISP_PWM0 base (verified in stock-boot.dts). */
++#define MTK_DISP_PWM0_BASE	0x14014000
++#define DISP_PWM_EN		0x00
++#define DISP_PWM_COMMIT		0x0c
++#define DISP_PWM_CON_1		0x1c
++
++int gkiw_board_backlight(int level_1024)
++{
++	void __iomem *pwm = (void __iomem *)MTK_DISP_PWM0_BASE;
++
++	if (level_1024 <= 0) {
++		writel(0, pwm + DISP_PWM_EN);
++		writel(0, pwm + DISP_PWM_CON_1);
++		writel(1, pwm + DISP_PWM_COMMIT);
++		writel(0, pwm + DISP_PWM_COMMIT);
++	} else {
++		if (level_1024 > 1023)
++			level_1024 = 1023;
++		writel(((u32)level_1024 << 16) | 0x3ff, pwm + DISP_PWM_CON_1);
++		writel(1, pwm + DISP_PWM_COMMIT);
++		writel(0, pwm + DISP_PWM_COMMIT);
++		writel(1, pwm + DISP_PWM_EN);
++	}
++	return 0;
++}
++
++/*
++ * TI BQ25896 charger keepalive over MT8163 I2C0 (0x11007000, addr 0x6b).
++ * LK leaves I2C0 clocked and its timing registers configured.  Kick the
++ * BQ25896 host watchdog (REG 0x03 bit 6, WD_RST) periodically from the
++ * fastboot poll loop while preserving CHG_CONFIG and SYS_MIN.
++ */
++#define MTK_I2C0_BASE		0x11007000
++#define I2C_PORT		0x00
++#define I2C_SLAVE_ADDR		0x04
++#define I2C_INTR_MASK		0x08
++#define I2C_INTR_STAT		0x0c
++#define I2C_CONTROL		0x10
++#define I2C_TRANSFER_LEN	0x14
++#define I2C_TRANSAC_LEN		0x18
++#define I2C_DELAY_LEN		0x1c
++#define I2C_START		0x24
++#define I2C_FIFO_ADDR_CLR	0x38
++#define I2C_TRANSFER_LEN_AUX	0x6c
++
++#define I2C_CTL_RS		BIT(1)
++#define I2C_CTL_CLK_EXT_EN	BIT(3)
++#define I2C_CTL_ACKERR_DET_EN	BIT(5)
++#define I2C_STAT_COMP		BIT(0)
++#define I2C_STAT_ACKERR		BIT(1)
++#define I2C_STAT_HS_NACKERR	BIT(2)
++#define I2C_STAT_MASK		(I2C_STAT_COMP | I2C_STAT_ACKERR | I2C_STAT_HS_NACKERR)
++
++#define BQ25896_ADDR		0x6b
++#define BQ25896_REG_CFG		0x03
++#define BQ25896_CFG_WD_RST	BIT(6)
++#define GKIW_CHARGER_PET_MS	5000
++
++static unsigned long gkiw_charger_last_pet;
++
++static int mt8163_i2c0_wait(void __iomem *i2c)
++{
++	unsigned int i;
++
++	for (i = 0; i < 20000; i++) {
++		u32 st = readl(i2c + I2C_INTR_STAT);
++
++		if (st & I2C_STAT_MASK) {
++			writel(I2C_STAT_MASK, i2c + I2C_INTR_STAT);
++			return (st & (I2C_STAT_ACKERR | I2C_STAT_HS_NACKERR)) ? -1 : 0;
++		}
++	}
++	writel(I2C_STAT_MASK, i2c + I2C_INTR_STAT);
++	return -1;
++}
++
++static int mt8163_i2c0_write_reg(u8 addr, u8 reg, u8 val)
++{
++	void __iomem *i2c = (void __iomem *)MTK_I2C0_BASE;
++
++	writel(1, i2c + I2C_FIFO_ADDR_CLR);
++	writel(0, i2c + I2C_INTR_MASK);
++	writel(I2C_STAT_MASK, i2c + I2C_INTR_STAT);
++	writel(I2C_CTL_ACKERR_DET_EN | I2C_CTL_CLK_EXT_EN, i2c + I2C_CONTROL);
++	writel((addr << 1), i2c + I2C_SLAVE_ADDR);
++	writel(2, i2c + I2C_TRANSFER_LEN);
++	writel(1, i2c + I2C_TRANSAC_LEN);
++	writel(0, i2c + I2C_DELAY_LEN);
++	writeb(reg, i2c + I2C_PORT);
++	writeb(val, i2c + I2C_PORT);
++	writel(1, i2c + I2C_START);
++	return mt8163_i2c0_wait(i2c);
++}
++
++static int mt8163_i2c0_read_reg(u8 addr, u8 reg, u8 *out)
++{
++	void __iomem *i2c = (void __iomem *)MTK_I2C0_BASE;
++	int ret;
++
++	writel(1, i2c + I2C_FIFO_ADDR_CLR);
++	writel(0, i2c + I2C_INTR_MASK);
++	writel(I2C_STAT_MASK, i2c + I2C_INTR_STAT);
++	writel(I2C_CTL_RS | I2C_CTL_ACKERR_DET_EN | I2C_CTL_CLK_EXT_EN,
++	       i2c + I2C_CONTROL);
++	writel((addr << 1), i2c + I2C_SLAVE_ADDR);
++	writel(1, i2c + I2C_TRANSFER_LEN);
++	writel(1, i2c + I2C_TRANSFER_LEN_AUX);
++	writel(2, i2c + I2C_TRANSAC_LEN);
++	writel(0, i2c + I2C_DELAY_LEN);
++	writeb(reg, i2c + I2C_PORT);
++	writel(1, i2c + I2C_START);
++	ret = mt8163_i2c0_wait(i2c);
++	if (!ret)
++		*out = readb(i2c + I2C_PORT);
++	return ret;
++}
++
++static void bq25896_pet(void)
++{
++	u8 cfg;
++
++	if (mt8163_i2c0_read_reg(BQ25896_ADDR, BQ25896_REG_CFG, &cfg))
++		return;
++	mt8163_i2c0_write_reg(BQ25896_ADDR, BQ25896_REG_CFG,
++			      cfg | BQ25896_CFG_WD_RST);
++}
++
++void gkiw_fastboot_poll(void)
++{
++	unsigned long now = get_timer(0);
++
++	if (now - gkiw_charger_last_pet < GKIW_CHARGER_PET_MS)
++		return;
++	gkiw_charger_last_pet = now;
++	bq25896_pet();
++}
++
 +int board_late_init(void)
 +{
 +#if CONFIG_IS_ENABLED(CONSOLE_RECORD)
@@ -270,6 +408,13 @@ index 00000000..6a1c8e21
 +		else if (!env_get("serial#"))
 +			env_set("serial#", "MT8163P028");
 +	}
++
++	/* Turn off LCD backlight to save power while sitting in fastboot. */
++	gkiw_board_backlight(0);
++
++	/* Kick BQ25896 charger watchdog immediately and start periodic pet. */
++	gkiw_charger_last_pet = get_timer(0);
++	bq25896_pet();
 +
 +	if (CONFIG_IS_ENABLED(USB_GADGET)) {
 +		struct udevice *dev;
