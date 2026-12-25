@@ -1,0 +1,83 @@
+Sony Xperia U (ST25i / kumquat) — Mainline Linux 6.18.67 Mali-400 GPU devfreq Evidence
+======================================================================================
+
+Kernel: Linux 6.18.67-g18432203ad73-dirty #66 SMP armv7l
+Device: Sony Xperia U (ST25i / kumquat, DB8500 v2.2 + AB8500 rev 3.3), serial BX9030V0CX
+Boot path: 2ndstage fastboot -> gkiw-linux-kumquat.img -> FunctionFS adbd -> reboot bootloader
+
+1. Kernel boot probe (lima + lima_devfreq + devfreq_cooling)
+------------------------------------------------------------
+[    1.270268] lima a0300000.gpu: gp - mali400 version major 1 minor 0
+[    1.270383] lima a0300000.gpu: pp0 - mali400 version major 1 minor 0
+[    1.270444] lima a0300000.gpu: l2_cache0 32K, 4-way, 64byte cache line, 64bit external bus
+[    1.270891] lima a0300000.gpu: bus rate = 0
+[    1.270915] lima a0300000.gpu: mod rate = 399360000
+[    1.272205] [drm] Initialized lima 1.1.0 for a0300000.gpu on minor 0
+
+/dev/dri/card0 (lima), /dev/dri/renderD128 (lima), /dev/dri/card1 (mcde)
+
+2. Initial devfreq & thermal cooling state (/sys/class/devfreq/a0300000.gpu)
+----------------------------------------------------------------------------
+governor: simple_ondemand
+available_governors: userspace powersave performance simple_ondemand
+available_frequencies: 49920000 99840000 133120000 199680000 266240000 319488000 399360000
+cur_freq: 49920000
+target_freq: 49920000
+min_freq: 49920000
+max_freq: 399360000
+polling_interval: 50
+
+Initial trans_stat (booted at 399.36 MHz, simple_ondemand dropped to 49.92 MHz after 60 ms idle):
+     From  :   To
+           :  49920000  99840000 133120000 199680000 266240000 319488000 399360000   time(ms)
+*  49920000:         0         0         0         0         0         0         0       190
+   399360000:        1         0         0         0         0         0         0        60
+Total transition : 1
+
+Thermal cooling devices:
+  cooling_device0: type=devfreq-a0300000.gpu max=6 cur=0
+  cooling_device1: type=cpufreq-cpu0 max=3 cur=0
+
+Runtime PM before sweep:
+  runtime_status=suspended sgclk=49920000 sgclk_en=0 sgclk_prep=0 prcm_sgaclk_mgt=0x00000010
+
+3. Live 7-OPP userspace sweep with GPU active (power/control=on)
+----------------------------------------------------------------
+Verified PRCM_SGACLK_MGT (0x80157014: bit 12 = SGACLKDIV_BY_2_5_EN, bit 8 = CLKEN,
+bits 7:5 = PLLSOC0 [0x80], bits 4:0 = integer divider) AND live Mali-400 hardware
+version registers GP_VERSION (0xa030006c = 0x0b070100) & PP0_VERSION (0xa0309000 = 0xcd070100)
+at every OPP:
+
+  req=49920000   cur=49920000   clk=49920000   mgt=0x00000190 (PLLSOC0 / 16)  gp_ver=0x0b070100 pp0_ver=0xcd070100
+  req=99840000   cur=99840000   clk=99840000   mgt=0x00000188 (PLLSOC0 / 8)   gp_ver=0x0b070100 pp0_ver=0xcd070100
+  req=133120000  cur=133120000  clk=133120000  mgt=0x00000186 (PLLSOC0 / 6)   gp_ver=0x0b070100 pp0_ver=0xcd070100
+  req=199680000  cur=199680000  clk=199680000  mgt=0x00000184 (PLLSOC0 / 4)   gp_ver=0x0b070100 pp0_ver=0xcd070100
+  req=266240000  cur=266240000  clk=266240000  mgt=0x00000183 (PLLSOC0 / 3)   gp_ver=0x0b070100 pp0_ver=0xcd070100
+  req=319488000  cur=319488000  clk=319488000  mgt=0x00001180 (PLLSOC0 / 2.5) gp_ver=0x0b070100 pp0_ver=0xcd070100
+  req=399360000  cur=399360000  clk=399360000  mgt=0x00000182 (PLLSOC0 / 2)   gp_ver=0x0b070100 pp0_ver=0xcd070100
+
+4. Governor transitions & thermal cooling cap sweep
+---------------------------------------------------
+  powersave:       cur=49920000  clk=49920000  mgt=0x00000190
+  performance:     cur=399360000 clk=399360000 mgt=0x00000182
+
+Thermal cooling_device0 (devfreq-a0300000.gpu) under performance governor:
+  state=0: max_freq=399360000  cur=399360000  clk=399360000  mgt=0x00000182
+  state=1: max_freq=319488000  cur=319488000  clk=319488000  mgt=0x00001180
+  state=2: max_freq=266240000  cur=266240000  clk=266240000  mgt=0x00000183
+  state=3: max_freq=199680000  cur=199680000  clk=199680000  mgt=0x00000184
+  state=4: max_freq=133120000  cur=133120000  clk=133120000  mgt=0x00000186
+  state=5: max_freq=99840000   cur=99840000   clk=99840000   mgt=0x00000188
+  state=6: max_freq=49920000   cur=49920000   clk=49920000   mgt=0x00000190
+  state=0: max_freq=399360000  cur=399360000  clk=399360000  mgt=0x00000182
+
+  simple_ondemand: cur=49920000  clk=49920000  mgt=0x00000190
+
+Final trans_stat: 17 total transitions across all 7 OPPs.
+
+5. Runtime PM autosuspend & recovery
+------------------------------------
+  echo auto > /sys/bus/platform/devices/a0300000.gpu/power/control
+  runtime_status=suspended sgclk_en=0 sgclk_prep=0 mgt=0x00000010 (clock gated off)
+
+Zero kernel warnings/errors; clean reboot back to 2ndstage fastboot (battery-voltage: 4205 mV).

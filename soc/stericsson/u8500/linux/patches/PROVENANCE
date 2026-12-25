@@ -19,6 +19,8 @@ sources:
       - 0013-mfd-db8500-prcmu-fix-mb0-prekernel-ack-and-ac-sleep-wake-req.patch
       - 0014-soc-ux500-add-u8500-shrm-and-issw-tee-drivers.patch
       - 0015-power-supply-ab8500-chargalg-add-charge-behaviour-inhibit.patch
+      - 0016-clk-ux500-make-sgaclk-scalable-and-fix-div25-overflow.patch
+      - 0017-drm-lima-devfreq-skip-opp-regulator-for-switch-supply.patch
     note: >-
       Out-of-tree mainline Linux 6.18 patches for ST-Ericsson NovaThor U8500
       (DB8500 + AB8500): calling rxstate() instead of flushing the RX FIFO in
@@ -57,4 +59,9 @@ sources:
       /dev/tee bridging TEEC clients to the DB8500 Boot ROM SMC bridge at
       0x90017300); and exposing standard POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR
       (auto / inhibit-charge) on ab8500_chargalg so USB/AC charging can be
-      inhibited for live battery power measurements.
+      inhibited for live battery power measurements; making PRCMU_SGACLK
+      ("sgclk") scalable in u8500_of_clk.c and fixing a 32-bit unsigned long
+      overflow in db8500-prcmu.c's /2.5 SGACLK divider math; and skipping
+      OPP regulator registration in lima_devfreq_init() when the optional
+      "mali" regulator is an on/off power switch with no voltage levels
+      (regulator_count_voltages() <= 0, such as DB8500's SGA EPOD).

@@ -1,0 +1,44 @@
+From: gki_world <gki_world@local>
+Subject: [PATCH] drm/lima: devfreq: skip OPP regulator binding for switch-only supplies
+
+On SoCs such as ST-Ericsson DB8500, the "mali" regulator (db8500_sga_reg)
+is an EPOD on/off power switch with no voltage control (n_voltages == 0).
+Passing it to devm_pm_opp_set_regulators() causes devm_pm_opp_of_add_table()
+to fail with -EINVAL ("opp-microvolt missing although OPP managing
+regulators"), and adding opp-microvolt would fail regulator_set_voltage().
+
+Only register the "mali" regulator with the OPP core when ldev->regulator
+supports voltages (regulator_count_voltages(ldev->regulator) > 0), allowing
+frequency-only GPU devfreq on switch-supplied Mali-400 blocks.
+
+diff --git a/drivers/gpu/drm/lima/lima_devfreq.c b/drivers/gpu/drm/lima/lima_devfreq.c
+index bc8fb4e38..f5f2ab11d 100644
+--- a/drivers/gpu/drm/lima/lima_devfreq.c
++++ b/drivers/gpu/drm/lima/lima_devfreq.c
+@@ -12,6 +12,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_opp.h>
+ #include <linux/property.h>
++#include <linux/regulator/consumer.h>
+ 
+ #include "lima_device.h"
+ #include "lima_devfreq.h"
+@@ -127,11 +128,13 @@ int lima_devfreq_init(struct lima_device *ldev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = devm_pm_opp_set_regulators(dev, regulator_names);
+-	if (ret) {
+-		/* Continue if the optional regulator is missing */
+-		if (ret != -ENODEV)
+-			return ret;
++	if (ldev->regulator && regulator_count_voltages(ldev->regulator) > 0) {
++		ret = devm_pm_opp_set_regulators(dev, regulator_names);
++		if (ret) {
++			/* Continue if the optional regulator is missing */
++			if (ret != -ENODEV)
++				return ret;
++		}
+ 	}
+ 
+ 	ret = devm_pm_opp_of_add_table(dev);

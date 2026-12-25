@@ -73,6 +73,39 @@
 	};
 
 	/*
+	 * Mali-400 GPU (SGA500) OPP table for devfreq (lima_devfreq).
+	 * Exact divisors of PLLSOC0 (798.72 MHz) via PRCM_SGACLK_MGT:
+	 * /16, /8, /6, /4, /3, /2.5 (SGACLKDIV_BY_2_5_EN), and /2.
+	 * mali-supply (db8500_sga_reg) is an EPOD on/off switch without
+	 * voltage scaling, so opp-microvolt is omitted.
+	 */
+	gpu_opp_table: opp-table-gpu {
+		compatible = "operating-points-v2";
+
+		opp-49920000 {
+			opp-hz = /bits/ 64 <49920000>;
+		};
+		opp-99840000 {
+			opp-hz = /bits/ 64 <99840000>;
+		};
+		opp-133120000 {
+			opp-hz = /bits/ 64 <133120000>;
+		};
+		opp-199680000 {
+			opp-hz = /bits/ 64 <199680000>;
+		};
+		opp-266240000 {
+			opp-hz = /bits/ 64 <266240000>;
+		};
+		opp-319488000 {
+			opp-hz = /bits/ 64 <319488000>;
+		};
+		opp-399360000 {
+			opp-hz = /bits/ 64 <399360000>;
+		};
+	};
+
+	/*
 	 * Sony Xperia U BA600 battery pack (charger-kumquat.c):
 	 * 1290 mAh Li-Po, 3.35 V..4.20 V, 0.7C (903 mA) max charge current,
 	 * C/20 (64 mA) termination current.
@@ -489,6 +522,12 @@
 				avago,threshold = <15>;
 				avago,rfilt = <0>;
 			};
+		};
+
+		/* Mali-400 GPU (SGA500) devfreq + thermal cooling device. */
+		gpu@a0300000 {
+			operating-points-v2 = <&gpu_opp_table>;
+			#cooling-cells = <2>;
 		};
 
 		/* MCDE + DSI0: Seiko RB443 (Renesas R61408) 480x854 cmd-mode panel. */

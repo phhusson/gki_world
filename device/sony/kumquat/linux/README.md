@@ -139,10 +139,21 @@ All three Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
 
 ## GPU (`Mali-400` / `lima`), CPUFreq, Hardware Crypto & RTC
 
-- **ARM Mali-400 GPU (`CONFIG_DRM_LIMA=y`)**: `gpu@a0300000` probes as
-  `lima 1.1.0` (`gp` + `pp0` r1p0, 32 KiB 4-way L2 cache, `mod rate = 399.36 MHz`),
-  exposing `/dev/dri/card0` and `/dev/dri/renderD128` alongside `mcde`
-  (`/dev/dri/card1`) with `gp`/`gpmmu`/`pp0`/`ppmmu0` interrupts registered.
+- **ARM Mali-400 GPU (`CONFIG_DRM_LIMA=y`) + `devfreq` (`lima_devfreq` + `devfreq_cooling`)**:
+  `gpu@a0300000` probes as `lima 1.1.0` (`gp` + `pp0` r1p0, 32 KiB 4-way L2
+  cache, boot `mod rate = 399.36 MHz`), exposing `/dev/dri/card0` and
+  `/dev/dri/renderD128` alongside `mcde` (`/dev/dri/card1`) with
+  `gp`/`gpmmu`/`pp0`/`ppmmu0` interrupts registered. With `PRCMU_SGACLK`
+  (`sgclk`) made scalable (`0016`), its `/2.5` divider 32-bit overflow fixed
+  (`0016`), and `lima_devfreq` skipping OPP voltage binding for DB8500's
+  switch-only SGA EPOD regulator (`0017`), `/sys/class/devfreq/a0300000.gpu`
+  scales live across all 7 exact `PLLSOC0` (`798.72 MHz`) dividers:
+  **`49.92`, `99.84`, `133.12`, `199.68`, `266.24`, `319.488` (`/2.5`), and
+  `399.36 MHz`** under `simple_ondemand`, `userspace`, `powersave`, and
+  `performance` governors, registers `cooling_device0` (`devfreq-a0300000.gpu`,
+  states `0..6`), and drops to `49.92 MHz` + runtime-PM `suspended` when idle
+  (verified live against `PRCM_SGACLK_MGT` and Mali-400 GP/PP0 registers in
+  `device/sony/kumquat/evidence/linux-6.18-gpu-devfreq.txt`).
 - **CPUFreq (`cpufreq-dt` + `CONFIG_CPU_FREQ_STAT=y`)**: All 4 DB8500 OPPs
   (`199.68`, `399.36`, `798.72`, `998.40 MHz`) scale live under hardware PLL
   control (fixed busybox `awk` loop benchmark scales linearly: `2.410 s` @
@@ -428,7 +439,18 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     Exposes standard writable `POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR`
     (`auto` / `inhibit-charge`) on `ab8500_chargalg` to cleanly inhibit USB/AC
     charging for fuel-gauge power measurements and resume charging on `auto`.
-16. **CoreSight disabled in `board.dts`**:
+16. **`0016-clk-ux500-make-sgaclk-scalable-and-fix-div25-overflow.patch`**:
+    Registers `PRCMU_SGACLK` (`sgclk`) via `clk_reg_prcmu_scalable()` (flags
+    `0`) instead of gate-only `clk_reg_prcmu_gate()`, and fixes a 32-bit
+    `unsigned long` overflow in `db8500-prcmu.c`'s `/2.5` divider arithmetic
+    (`(u64)rate * 10` / `(u64)src_rate * 10`) so `266.24 MHz` (`/3`) and
+    `319.488 MHz` (`/2.5`) compute and program `PRCM_SGACLK_MGT` accurately.
+17. **`0017-drm-lima-devfreq-skip-opp-regulator-for-switch-supply.patch`**:
+    Only binds the optional `mali` regulator to the OPP core in
+    `lima_devfreq_init()` when `regulator_count_voltages(ldev->regulator) > 0`,
+    allowing frequency-only GPU `devfreq` on switch-only power domains such as
+    DB8500's `db8500_sga_reg` EPOD.
+18. **CoreSight disabled in `board.dts`**:
    `ptm@801ae000`, `ptm@801af000`, `funnel@801a6000`, `replicator`,
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID
