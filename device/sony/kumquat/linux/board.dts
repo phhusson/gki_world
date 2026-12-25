@@ -157,18 +157,45 @@
 			status = "okay";
 		};
 
-		/* I2C2 (GPIO10/11): ams AS3676 backlight & LED controller. */
+		/* I2C2 (GPIO10/11): LSM303DLHC accel/magn, AS3676 backlight, APDS9702 prox. */
 		i2c@80128000 {
 			pinctrl-names = "default", "sleep";
 			pinctrl-0 = <&i2c2_b_2_default>;
 			pinctrl-1 = <&i2c2_b_2_sleep>;
 			status = "okay";
 
+			accelerometer@19 {
+				compatible = "st,lsm303dlhc-accel";
+				reg = <0x19>;
+				vdd-supply = <&ab8500_ldo_aux1_reg>;
+				vddio-supply = <&db8500_vsmps2_reg>;
+			};
+
+			magnetometer@1e {
+				compatible = "st,lsm303dlhc-magn";
+				reg = <0x1e>;
+				vdd-supply = <&ab8500_ldo_aux1_reg>;
+				vddio-supply = <&db8500_vsmps2_reg>;
+			};
+
 			as3676_bl: backlight@40 {
 				compatible = "ams,as3676-backlight";
 				reg = <0x40>;
 				led-max-microamp = <20000>;
 				ams,step-up-vtuning = <18>;
+			};
+
+			proximity@54 {
+				compatible = "avago,apds9702";
+				reg = <0x54>;
+				dout-gpios = <&gpio2 25 GPIO_ACTIVE_LOW>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&apds9702_default_mode>;
+				avago,nburst = <7>;
+				avago,freq = <3>;
+				avago,duration = <2>;
+				avago,threshold = <15>;
+				avago,rfilt = <0>;
 			};
 		};
 
@@ -258,6 +285,15 @@
 			kumquat_cfg1 {
 				pins = "GPIO16_AD3"; /* MIPI_DSI0_RESET_N */
 				ste,config = <&gpio_out_hi>;
+			};
+		};
+	};
+
+	proximity {
+		apds9702_default_mode: apds9702_default {
+			kumquat_cfg1 {
+				pins = "GPIO89_E6"; /* APDS9702 DOUT */
+				ste,config = <&gpio_in_pu>;
 			};
 		};
 	};

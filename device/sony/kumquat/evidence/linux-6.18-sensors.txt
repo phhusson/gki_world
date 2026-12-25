@@ -1,0 +1,168 @@
+=== KERNEL ===
+Linux (none) 6.18.67-g18432203ad73-dirty #16 SMP Fri Dec 25 13:58:14 CET 2026 armv7l Linux
+2.26 2.58
+=== I2C DEVICES ===
+2-0019: name=lsm303dlhc_accel driver=st-accel-i2c
+2-001e: name=lsm303dlhc_magn driver=st-magn-i2c
+2-0040: name=as3676-backlight driver=as3676-backlight
+2-0054: name=apds9702 driver=apds9702
+i2c-2: name=Nomadik I2C at [mem 0x80128000-0x80128fff] driver=
+=== DMESG SENSORS/I2C/IIO ===
+[    0.018034] thermal_sys: Registered thermal governor 'step_wise'
+[    0.822432] nmk-i2c 80128000.i2c: initialize Nomadik I2C at [mem 0x80128000-0x80128fff] on virtual base (ptrval)
+[    1.093430] as3676-backlight 2-0040: detected AS3676 (ID1=0xae ID2=0x52)
+[    1.446667] db8500-thermal db8500-thermal.0: thermal zone sensor registered
+[    1.462367] st-accel-i2c 2-0019: mounting matrix not found: using identity...
+[    1.464011] ab8500-gpadc ab8500-gpadc.0: found 20 ADC channels
+[    1.466777] st-magn-i2c 2-001e: mounting matrix not found: using identity...
+[    1.466816] st-magn-i2c 2-001e: DRDY on pin INT1 specified, but sensor does not support interrupts
+[    1.468673] apds9702 2-0054: APDS9702 proximity sensor ready (ctl=0xdfbc)
+=== IRQ BEFORE ===
+ 62:         44          0 GIC-0  87 Level     nmk-i2c
+=== IIO DEVICES ===
+--- iio:device0: lsm303dlhc_accel ---
+buffer
+buffer0
+current_timestamp_clock
+dev
+in_accel_scale_available
+in_accel_x_raw
+in_accel_x_scale
+in_accel_y_raw
+in_accel_y_scale
+in_accel_z_raw
+in_accel_z_scale
+mount_matrix
+name
+of_node
+power
+sampling_frequency
+sampling_frequency_available
+scan_elements
+subsystem
+trigger
+uevent
+waiting_for_supplier
+  in_accel_x_scale=0.009806
+  in_accel_y_scale=0.009806
+  in_accel_z_scale=0.009806
+  sampling_frequency=1
+  sampling_frequency_available=1 10 25 50 100 200 400 1600
+  sample1: in_accel_x_raw=-8 in_accel_y_raw=-64 in_accel_z_raw=1044
+  sample2: in_accel_x_raw=-16 in_accel_y_raw=-64 in_accel_z_raw=1056
+  sample3: in_accel_x_raw=-8 in_accel_y_raw=-60 in_accel_z_raw=1044
+--- iio:device1: ab8500-gpadc ---
+in_current10_input
+in_current10_raw
+in_current11_input
+in_current11_raw
+in_voltage12_input
+in_voltage12_raw
+in_voltage13_input
+in_voltage13_raw
+in_voltage14_input
+in_voltage14_raw
+in_voltage18_input
+in_voltage18_raw
+in_voltage19_input
+in_voltage19_raw
+in_voltage1_input
+in_voltage1_raw
+in_voltage28_input
+in_voltage28_raw
+in_voltage29_input
+in_voltage29_raw
+in_voltage2_input
+in_voltage2_raw
+in_voltage30_input
+in_voltage30_raw
+in_voltage31_input
+in_voltage31_raw
+in_voltage3_input
+in_voltage3_raw
+in_voltage4_input
+in_voltage4_raw
+in_voltage5_input
+in_voltage5_raw
+in_voltage6_input
+in_voltage6_raw
+in_voltage7_input
+in_voltage7_raw
+in_voltage8_input
+in_voltage8_raw
+in_voltage9_input
+in_voltage9_raw
+name
+of_node
+power
+subsystem
+uevent
+waiting_for_supplier
+  sample1:
+  sample2:
+  sample3:
+--- iio:device2: lsm303dlhc_magn ---
+buffer
+buffer0
+current_timestamp_clock
+dev
+in_magn_scale_available
+in_magn_x_raw
+in_magn_x_scale
+in_magn_y_raw
+in_magn_y_scale
+in_magn_z_raw
+in_magn_z_scale
+mount_matrix
+name
+of_node
+power
+sampling_frequency
+sampling_frequency_available
+scan_elements
+subsystem
+trigger
+uevent
+waiting_for_supplier
+  in_magn_x_scale=0.000909
+  in_magn_y_scale=0.000909
+  in_magn_z_scale=0.001020
+  sampling_frequency=1
+  sampling_frequency_available=1 2 3 8 15 30 75 220
+  sample1: in_magn_x_raw=-411 in_magn_y_raw=-98 in_magn_z_raw=546
+  sample2: in_magn_x_raw=-413 in_magn_y_raw=-80 in_magn_z_raw=543
+  sample3: in_magn_x_raw=-418 in_magn_y_raw=-111 in_magn_z_raw=544
+--- iio:device3: apds9702 ---
+in_proximity_raw
+name
+of_node
+power
+subsystem
+uevent
+waiting_for_supplier
+  sample1: in_proximity_raw=0
+  sample2: in_proximity_raw=0
+  sample3: in_proximity_raw=0
+--- iio:device4: thermistor ---
+in_temp_input
+name
+of_node
+power
+subsystem
+uevent
+waiting_for_supplier
+  sample1:
+  sample2:
+  sample3:
+=== IRQ AFTER ===
+ 62:        194          0 GIC-0  87 Level     nmk-i2c
+=== THERMAL ZONES ===
+thermal_zone0: type=cpu-thermal temp=7500
+thermal_zone1: type=battery-thermal temp=26625
+thermal_zone2: type=ab8500_btemp temp=26000
+=== BATTERY ===
+POWER_SUPPLY_VOLTAGE_NOW=4197000
+POWER_SUPPLY_CURRENT_NOW=140343
+POWER_SUPPLY_CAPACITY=95
+POWER_SUPPLY_CAPACITY_LEVEL=High
+=== DONE (stopping heartbeat for WDT recovery) ===

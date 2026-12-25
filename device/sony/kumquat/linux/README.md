@@ -98,6 +98,29 @@ bring up the full AB8500 battery management stack (`ab8500_charger`, `ab8500_fg`
   clocks (`19.2 MHz` / `420.16 MHz`), 595 MCDE TE/VSYNC interrupts, RGBW test
   bars drawn to `/dev/fb0`, and clean 11 s watchdog recovery to 2ndstage.
 
+## Sensors (`I2C2` / `i2c@80128000`)
+
+All three Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
+
+- **ST LSM303DLHC 3-axis Accelerometer** (`2-0019`, `"st,lsm303dlhc-accel"`,
+  mainline `CONFIG_IIO_ST_ACCEL_I2C_3AXIS=y`, `vdd` = `ab8500_ldo_aux1_reg`,
+  `vddio` = `db8500_vsmps2_reg`): exposes `iio:device0` (`lsm303dlhc_accel`,
+  scale `0.009806 m/s^2/LSB`, live resting readings `x=-8..-16, y=-60..-64,
+  z=1044..1056` ≈ `10.2 m/s^2`).
+- **ST LSM303DLHC 3-axis Magnetometer** (`2-001e`, `"st,lsm303dlhc-magn"`,
+  mainline `CONFIG_IIO_ST_MAGN_I2C_3AXIS=y`, `vdd` = `ab8500_ldo_aux1_reg`,
+  `vddio` = `db8500_vsmps2_reg`): exposes `iio:device2` (`lsm303dlhc_magn`,
+  scale `0.000909 / 0.001020 G/LSB`, live indoor Earth field `x=-411..-418,
+  y=-80..-111, z=543..546` ≈ `0.68 G`).
+- **Avago APDS-9702 IR Proximity Sensor** (`2-0054`, `"avago,apds9702"`,
+  `device/sony/kumquat/linux/patches/0003-iio-proximity-add-avago-apds9702.patch`,
+  active-low `DOUT` on `GPIO89_E6`, `ctl=0xdfbc`): exposes `iio:device3`
+  (`apds9702`, `in_proximity_raw=0`).
+- Verified live alongside `ab8500-gpadc` (20 ADC channels), `thermistor`,
+  `cpu-thermal`, `battery-thermal` (`26.6 C`), and `ab8500_btemp` (`26.0 C`)
+  in `device/sony/kumquat/evidence/linux-6.18-sensors.txt` (`nmk-i2c` IRQs
+  `44 -> 194`, zero errors, clean 12 s watchdog recovery to 2ndstage).
+
 ## Hardware-Specific Fixes (`soc/stericsson/u8500/linux/patches/`)
 
 1. **`0001-musb-gadget-deliver-pending-rx-packet-on-ep-restart.patch`**:
