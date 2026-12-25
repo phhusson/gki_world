@@ -190,6 +190,21 @@ All three Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
   (`AB8500 POn(PowerOn) Key`, `KEY_POWER`).
 - Verified live in `device/sony/kumquat/evidence/linux-6.18-input.txt`.
 
+## Audio & Vibrator (`MSP1`/`MSP3` + `ab8500-codec` via `audio-graph-card2`)
+
+- `device/sony/kumquat/linux/board.dts` enables `msp1` (`80124000.msp`,
+  `msp1txrx_a_1_default` on `GPIO33..36`, playback over DMA40) and `msp3`
+  (`80125000.msp`, capture over DMA40), connects both via `audio-graph-card2`
+  (`CONFIG_SND_AUDIO_GRAPH_CARD2=y`) to `ab8500-codec` (`audioclk` parented to
+  `AB8500_SYSCLK_ULP` 38.4 MHz), and routes all codec outputs/inputs including
+  `Headset`, `Earpiece Speaker`, `Loudspeaker`, `Mic 1`/`Mic 2`, `DMic 1..6`,
+  and Xperia U's AB8500-driven `Vibra 1 Motor` / `Vibra 2 Motor`.
+- Verified live in `device/sony/kumquat/evidence/linux-6.18-audio.txt`: ALSA
+  card `#0: XperiaU` registers `/dev/snd/controlC0`, `/dev/snd/pcmC0D0p`
+  (MSP1 playback), `/dev/snd/pcmC0D1c` (MSP3 capture), and `/dev/snd/timer`
+  with all `ab8500-codec.0` DAPM widgets and clocks cleanly wired and zero
+  errors.
+
 ## Hardware-Specific Fixes (`soc/stericsson/u8500/linux/patches/`)
 
 1. **`0001-musb-gadget-deliver-pending-rx-packet-on-ep-restart.patch`**:
