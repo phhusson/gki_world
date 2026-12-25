@@ -138,6 +138,10 @@ mkdir -p "$TMP/root/bin" "$TMP/root/sbin" "$TMP/root/lib" \
 	"$ROOT/global/harness/linux/adbd.c"
 "$CC" -static -O2 -s -o "$TMP/root/bin/gkiw-i2c" \
 	"$ROOT/global/harness/linux/gkiw-i2c.c"
+"$CC" -static -O2 -Wall -Wextra -s -o "$TMP/root/bin/sock-exec" \
+	"$ROOT/soc/stericsson/u8500/linux/modem/sock-exec.c"
+"$CC" -static -O2 -Wall -Wextra -s -o "$TMP/root/bin/u8500-modem-data" \
+	"$ROOT/soc/stericsson/u8500/linux/modem/u8500-modem-data.c"
 
 cp "$ALPINE_DIR/bin/busybox" "$TMP/root/bin/busybox"
 cp "$ALPINE_DIR/lib/ld-musl-armhf.so.1" "$TMP/root/lib/ld-musl-armhf.so.1"

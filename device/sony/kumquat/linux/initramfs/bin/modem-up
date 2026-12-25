@@ -1,0 +1,149 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Bring up the DB8500 cellular modem and mobile data interface (gprs0) on
+# Sony Xperia U (kumquat) running mainline Linux 6.18.
+#
+# Uses stock userspace modem services (tad, msa, copsdaemon) strictly against
+# read-only /system and RAM copies of /modemfs, Trim Area (mmcblk0p2),
+# mmcblk0boot0, and the first 4 MiB of mmcblk0 — zero writes to eMMC.
+#
+# Usage:
+#   modem-up [apn] [user] [pass]   Bring up modem daemons + gprs0 data
+#   modem-up --down                Deactivate PDP context and stop daemons
+
+set -eu
+
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+RUNDIR=/run/modem
+ENVFILE=$RUNDIR/gprs.env
+
+stop_modem() {
+	if [ -f "$RUNDIR/data.pid" ]; then
+		kill -TERM "$(cat "$RUNDIR/data.pid")" 2>/dev/null || true
+		sleep 2
+		rm -f "$RUNDIR/data.pid"
+	fi
+	for p in cops msa tad; do
+		if [ -f "$RUNDIR/$p.pid" ]; then
+			kill "$(cat "$RUNDIR/$p.pid")" 2>/dev/null || true
+			rm -f "$RUNDIR/$p.pid"
+		fi
+	done
+	rm -f "$ENVFILE"
+	echo "modem-up: stopped"
+}
+
+if [ "${1:-}" = "--down" ]; then
+	stop_modem
+	exit 0
+fi
+
+APN="${1:-}"
+USER="${2:-}"
+PASS="${3:-}"
+
+mkdir -p "$RUNDIR" /system /modemfs /tmp/000000000000000000 /data/misc \
+	/dev/socket /dev/block /etc
+
+# Mount stock /system read-only if not already mounted.
+if [ ! -x /system/bin/msa ]; then
+	mount -t ext4 -o ro /dev/mmcblk0p10 /system
+fi
+
+# Populate RAM copy of /modemfs (strictly read-only mount of mmcblk0p6).
+if [ ! -d /modemfs/PERM ]; then
+	mkdir -p /mnt/mfs
+	mount -t ext4 -o ro /dev/mmcblk0p6 /mnt/mfs
+	cp -a /mnt/mfs/. /modemfs/
+	umount /mnt/mfs
+fi
+
+# Populate strictly RAM copies of TA, boot0, and TOC/first 4 MiB of mmcblk0.
+if [ ! -f "$RUNDIR/ta.img" ]; then
+	dd if=/dev/mmcblk0p2 of="$RUNDIR/ta.img" bs=131072 count=4 2>/dev/null
+	dd if=/dev/mmcblk0boot0 of="$RUNDIR/boot0.img" bs=65536 2>/dev/null
+	dd if=/dev/mmcblk0 of="$RUNDIR/mmc0.img" bs=65536 count=64 2>/dev/null
+	ln -sf "$RUNDIR/mmc0.img" /dev/block/mmcblk0
+	ln -sf "$RUNDIR/boot0.img" /dev/block/mmcblk0boot0
+fi
+
+# Patch a RAM copy of copsdaemon so legacy ro_lock/force_ro sysfs checks pass.
+if [ ! -x "$RUNDIR/copsdaemon" ]; then
+	printf "pwr_ro\n" > /tmp/000000000000000000/ro_lock
+	printf "1\n" > /tmp/000000000000000000/force_ro
+	u8500-modem-data --patch-cops /system/bin/copsdaemon "$RUNDIR/copsdaemon"
+	chmod +x "$RUNDIR/copsdaemon"
+fi
+
+ip link set shrm0 up
+
+# Start tad, msa, and copsdaemon once (idempotent).
+export LD_LIBRARY_PATH=/system/lib
+if [ ! -f "$RUNDIR/tad.pid" ] || ! kill -0 "$(cat "$RUNDIR/tad.pid")" 2>/dev/null; then
+	sock-exec tad /system/bin/tad "$RUNDIR/ta.img" 0,4,256 >"$RUNDIR/tad.log" 2>&1 &
+	echo $! > "$RUNDIR/tad.pid"
+	sleep 1
+fi
+if [ ! -f "$RUNDIR/msa.pid" ] || ! kill -0 "$(cat "$RUNDIR/msa.pid")" 2>/dev/null; then
+	/system/bin/msa -l stdout >"$RUNDIR/msa.log" 2>&1 &
+	echo $! > "$RUNDIR/msa.pid"
+	sleep 3
+fi
+if [ ! -f "$RUNDIR/cops.pid" ] || ! kill -0 "$(cat "$RUNDIR/cops.pid")" 2>/dev/null; then
+	"$RUNDIR/copsdaemon" >"$RUNDIR/cops.log" 2>&1 &
+	echo $! > "$RUNDIR/cops.pid"
+	sleep 5
+fi
+
+# Stop any prior PDP session before opening a new one.
+if [ -f "$RUNDIR/data.pid" ]; then
+	kill -TERM "$(cat "$RUNDIR/data.pid")" 2>/dev/null || true
+	sleep 2
+	rm -f "$RUNDIR/data.pid"
+fi
+rm -f "$ENVFILE"
+
+# Launch u8500-modem-data to register, activate PDP, and keep gprs0 attached.
+set -- u8500-modem-data --env "$ENVFILE"
+[ -n "$APN" ] && set -- "$@" --apn "$APN"
+[ -n "$USER" ] && [ -n "$PASS" ] && set -- "$@" --user "$USER" --pass "$PASS"
+
+"$@" >"$RUNDIR/data.log" 2>&1 &
+DPID=$!
+echo "$DPID" > "$RUNDIR/data.pid"
+
+i=0
+while [ "$i" -lt 75 ]; do
+	[ -f "$ENVFILE" ] && break
+	if ! kill -0 "$DPID" 2>/dev/null; then
+		echo "modem-up: u8500-modem-data failed:" >&2
+		cat "$RUNDIR/data.log" >&2
+		exit 1
+	fi
+	sleep 1
+	i=$((i + 1))
+done
+
+if [ ! -f "$ENVFILE" ]; then
+	echo "modem-up: timed out waiting for PDP activation:" >&2
+	cat "$RUNDIR/data.log" >&2
+	kill -TERM "$DPID" 2>/dev/null || true
+	exit 1
+fi
+
+# shellcheck disable=SC1090
+. "$ENVFILE"
+if [ -n "${IP:-}" ]; then
+	ip addr replace "$IP/32" dev "$IFNAME"
+	ip link set "$IFNAME" up
+	ip route replace default dev "$IFNAME"
+fi
+if [ -n "${DNS1:-}" ]; then
+	printf "nameserver %s\n" "$DNS1" > /etc/resolv.conf
+	[ -n "${DNS2:-}" ] && printf "nameserver %s\n" "$DNS2" >> /etc/resolv.conf
+fi
+
+echo "modem-up: $IFNAME up (IP=${IP:-none} DNS1=${DNS1:-none} DNS2=${DNS2:-none})"

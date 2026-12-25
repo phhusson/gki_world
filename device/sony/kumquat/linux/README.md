@@ -240,6 +240,23 @@ The integrated ST-Ericsson/Renesas DB8500 cellular modem (loaded by S1Boot from
   - **ICMP**: `ping -c 4 -I gprs0 1.1.1.1` -> 4/4 received, **0% loss** (`289.9..771.7 ms`).
   - **DNS**: `nslookup connectivitycheck.gstatic.com 212.27.40.190` -> live `A`/`AAAA` resolution.
   - **TCP/HTTP**: `GET /generate_204 HTTP/1.1` -> **`HTTP/1.1 204 No Content`** (`gprs0`: 15 RX / 16 TX packets, 0 errors/drops), followed by clean PDP deactivation and return to 2ndstage fastboot.
+- **Built-in Userspace Helpers** (compiled into the initramfs by `build-linux.sh`):
+  - `soc/stericsson/u8500/linux/modem/sock-exec.c` (`/bin/sock-exec`): minimal
+    Android init-style UNIX socket activator (`ANDROID_SOCKET_<name>`) for
+    starting Sony's `tad` Trim Area daemon.
+  - `soc/stericsson/u8500/linux/modem/u8500-modem-data.c` (`/bin/u8500-modem-data`):
+    `AF_PHONET` ISI + `PN_GPDS` + `PN_PROTO_PIPE` (`pep-gprs`) bringup helper
+    (baseband query, RF power-on, registration + automatic PLMN re-selection,
+    `gprs0` attach/enable, IPv4/IPv6 + DNS extraction, clean PDP teardown, and
+    in-RAM `--patch-cops` path redirection).
+  - `device/sony/kumquat/linux/initramfs/bin/modem-up` (`/bin/modem-up`):
+    one-command bringup script that starts `tad`/`msa`/`copsdaemon` against
+    read-only `/system` and RAM copies (zero eMMC writes) and configures
+    `gprs0` + `/etc/resolv.conf`:
+    ```sh
+    modem-up <apn> [user] [pass]   # e.g. modem-up free
+    modem-up --down                # deactivate PDP context and stop daemons
+    ```
 
 ## Input (Touchscreen, Hardware Keypad & Power Key)
 
