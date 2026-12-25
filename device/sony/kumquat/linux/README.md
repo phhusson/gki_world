@@ -64,6 +64,17 @@ bring up the full AB8500 battery management stack (`ab8500_charger`, `ab8500_fg`
   continuous `POWER_SUPPLY_STATUS=Charging`, `CH_WD_EXP=0`, `+258..+275 mA`
   net battery charge (`4180 -> 4197 mV`, `91% -> 93%`, `32.0 C`), followed by
   clean 10 s watchdog recovery back to 2ndstage (`4183 -> 4202 mV`).
+- **USB charge inhibit & live power measurement**
+  (`0015-power-supply-ab8500-chargalg-add-charge-behaviour-inhibit.patch`,
+  verified in `device/sony/kumquat/evidence/linux-6.18-power.txt`):
+  writing `inhibit-charge` to
+  `/sys/class/power_supply/ab8500_chargalg/charge_behaviour` disables
+  `USB_CH_ENA` (`status=Not charging`, `ab8500_usb/online=0`) so 100% of
+  system current flows through `ab8500_fg` while USB ADB remains connected
+  (measured awake over USB ADB: `899 mW` display ON @ 180/255, `435 mW`
+  display OFF @ 200 MHz before modem init, `1131 mW` 2x1 GHz CPU load,
+  `590 mW` 3G active -> **`377 mW` (`-91 mA`)** 3G registered & idle);
+  writing `auto` resumes charging immediately.
 
 ## Internal eMMC (`SDI4` / `mmc@80114000`)
 
@@ -413,7 +424,11 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     netdev with `PN_PIPE` `SRC_OBJ` rewrite, `/dev/rpc`, `/dev/modemaudio`,
     `/dev/sec`, `NETLINK_SHRM`) and `ux500_tee.c` (`/dev/tee` bridging TEEC
     clients to the DB8500 Public Boot ROM ISSW SMC bridge at `0x90017300`).
-15. **CoreSight disabled in `board.dts`**:
+15. **`0015-power-supply-ab8500-chargalg-add-charge-behaviour-inhibit.patch`**:
+    Exposes standard writable `POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR`
+    (`auto` / `inhibit-charge`) on `ab8500_chargalg` to cleanly inhibit USB/AC
+    charging for fuel-gauge power measurements and resume charging on `auto`.
+16. **CoreSight disabled in `board.dts`**:
    `ptm@801ae000`, `ptm@801af000`, `funnel@801a6000`, `replicator`,
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID

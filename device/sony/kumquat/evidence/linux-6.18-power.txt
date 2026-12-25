@@ -1,0 +1,35 @@
+# Sony Xperia U (ST25i / kumquat) — Mainline Linux 6.18.67 Power Measurement Evidence
+# Target: BX9030V0CX (DB8500 v2.2 + AB8500 rev 3.3, BA600 1290 mAh Li-Po)
+# Patch:  0015-power-supply-ab8500-chargalg-add-charge-behaviour-inhibit.patch
+# Method: Inhibit USB charging via /sys/class/power_supply/ab8500_chargalg/charge_behaviour
+#         so 100% of system load flows through the AB8500 fuel gauge (ab8500_fg) sense
+#         resistor while USB ADB remains active.
+# Note:   ab8500_fg updates inst_curr_ua / avg_curr_ua on its periodic ~20-30 s coulomb-
+#         counter integration window. Subscriber CGNAT IPv4 octet suffixes are redacted.
+
+=== 0. BASELINE (charging enabled: auto) ===
+charging-auto      | beh=[[auto] inhibit-charge] st=Charging     usb_on=1 usb_uA=1498000 | V=4164957 uV I_now= -195864 uA ( -815.8 mW) I_avg=       0 uA (    0.0 mW) cap=99% cpu=798720 kHz
+
+=== 1. INHIBIT USB CHARGE (Display ON, brightness=180/255, CPU idle @ 800 MHz) ===
+disp-on-1          | beh=[auto [inhibit-charge]] st=Not charging usb_on=0 usb_uA=0       | V=4164957 uV I_now= -215913 uA ( -899.3 mW) I_avg=       0 uA (    0.0 mW) cap=99% cpu=798720 kHz
+disp-on-3          | beh=[auto [inhibit-charge]] st=Not charging usb_on=0 usb_uA=0       | V=4164957 uV I_now= -215913 uA ( -899.3 mW) I_avg=       0 uA (    0.0 mW) cap=99% cpu=798720 kHz
+
+=== 2. IDLE FLOOR (Display OFF + Backlight OFF, powersave 200 MHz, USB ADB active, modem uninit) ===
+idle-disp-off-1    | beh=[auto [inhibit-charge]] st=Not charging usb_on=0 usb_uA=0       | V=4150000 uV I_now= -104872 uA ( -435.2 mW) I_avg= -192535 uA ( -799.0 mW) cap=99% cpu=199680 kHz
+idle-disp-off-4    | beh=[auto [inhibit-charge]] st=Not charging usb_on=0 usb_uA=0       | V=4150000 uV I_now= -104872 uA ( -435.2 mW) I_avg= -192535 uA ( -799.0 mW) cap=99% cpu=199680 kHz
+
+=== 3. CPU FULL LOAD (Display OFF, performance 1 GHz, 2 busy loops) ===
+cpu-2x1GHz-1       | beh=[auto [inhibit-charge]] st=Not charging usb_on=0 usb_uA=0       | V=4096000 uV I_now= -276060 uA (-1130.7 mW) I_avg= -192535 uA ( -788.6 mW) cap=99% cpu=998400 kHz
+cpu-2x1GHz-2       | beh=[auto [inhibit-charge]] st=Not charging usb_on=0 usb_uA=0       | V=4096000 uV I_now= -276060 uA (-1130.7 mW) I_avg= -192535 uA ( -788.6 mW) cap=99% cpu=998400 kHz
+
+=== 4. MODEM REGISTERED & IDLE (Display OFF, powersave 200 MHz, 3G + gprs0 up) ===
+modem-up: gprs0 up (IP=10.x.x.x DNS1=212.27.40.190 DNS2=212.27.40.191)
+modem-3g-idle-1    | beh=[auto [inhibit-charge]] st=Not charging usb_on=0 usb_uA=0       | V=4116000 uV I_now= -143428 uA ( -590.3 mW) I_avg= -168515 uA ( -693.6 mW) cap=99% cpu=199680 kHz
+modem-3g-idle-3    | beh=[auto [inhibit-charge]] st=Not charging usb_on=0 usb_uA=0       | V=4145000 uV I_now=  -90992 uA ( -377.2 mW) I_avg= -111079 uA ( -460.4 mW) cap=99% cpu=199680 kHz
+modem-up: stopped
+
+=== 5. RE-ENABLE USB CHARGE (auto) ===
+charging-resumed-1 | beh=[[auto] inhibit-charge] st=Charging     usb_on=1 usb_uA=1498000 | V=4145000 uV I_now=  -90992 uA ( -377.2 mW) I_avg= -111079 uA ( -460.4 mW) cap=99% cpu=199680 kHz
+
+=== Return to 2ndstage fastboot ===
+BX9030V0CX fastboot (battery-voltage: 4205 mV)
