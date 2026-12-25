@@ -1,0 +1,623 @@
+diff --git a/arch/arm/mach-mediatek/Kconfig b/arch/arm/mach-mediatek/Kconfig
+index cd841098..b1f4c7a1 100644
+--- a/arch/arm/mach-mediatek/Kconfig
++++ b/arch/arm/mach-mediatek/Kconfig
+@@ -155,6 +155,14 @@ config TARGET_MT8518
+ 	  Ethernet, IR TX/RX, I2C, I2S, S/PDIF, and built-in Wi-Fi / Bluetooth combo
+ 	  chip and several DDR3 and DDR4 options.
+ 
++config TARGET_MT8163
++	bool "MediaTek MT8163 SoC"
++	select ARM64
++	select GICV2
++	help
++	  The MediaTek MT8163 is an ARM64-based SoC with a quad-core Cortex-A53.
++	  It includes UART, USB2.0 OTG (MUSB), SD and MMC cards, PWM and I2C.
++
+ endchoice
+ 
+ if ARM64
+@@ -198,6 +205,7 @@ config SYS_BOARD
+ 	default "mt8512" if TARGET_MT8512
+ 	default "mt8516" if TARGET_MT8516
+ 	default "mt8518" if TARGET_MT8518
++	default "mt8163" if TARGET_MT8163
+ 	default ""
+ 	help
+ 	  This option contains information about board name.
+@@ -213,6 +221,7 @@ config SYS_CONFIG_NAME
+ 	default "mt8512" if TARGET_MT8512
+ 	default "mt8516" if TARGET_MT8516
+ 	default "mt8518" if TARGET_MT8518
++	default "mt8163" if TARGET_MT8163
+ 
+ config MTK_BROM_HEADER_INFO
+ 	string
+diff --git a/arch/arm/mach-mediatek/Makefile b/arch/arm/mach-mediatek/Makefile
+index 661fc0b8..f302c940 100644
+--- a/arch/arm/mach-mediatek/Makefile
++++ b/arch/arm/mach-mediatek/Makefile
+@@ -22,3 +22,4 @@ obj-$(CONFIG_TARGET_MT8366) += mt8366/
+ obj-$(CONFIG_TARGET_MT8512) += mt8512/
+ obj-$(CONFIG_TARGET_MT8516) += mt8516/
+ obj-$(CONFIG_TARGET_MT8518) += mt8518/
++obj-$(CONFIG_TARGET_MT8163) += mt8163/
+diff --git a/arch/arm/mach-mediatek/mt8163/Makefile b/arch/arm/mach-mediatek/mt8163/Makefile
+new file mode 100644
+index 00000000..f8a2c310
+--- /dev/null
++++ b/arch/arm/mach-mediatek/mt8163/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0
++
++obj-y += init.o
+diff --git a/arch/arm/mach-mediatek/mt8163/init.c b/arch/arm/mach-mediatek/mt8163/init.c
+new file mode 100644
+index 00000000..8b62a914
+--- /dev/null
++++ b/arch/arm/mach-mediatek/mt8163/init.c
+@@ -0,0 +1,55 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * MediaTek MT8163 SoC support.
++ *
++ * Booted directly from the MT8163 preloader via mtkclient (`plstage`) through
++ * an ARM32->AArch64 trampoline at 0x40001000 that warm-resets CPU0 into
++ * AArch64 EL3 at 0x40002000 (without ATF or LK).  Preloader has already
++ * initialised DDR, UART0 pinmux, VUSB33 and the USB clocks.
++ */
++
++#include <dm.h>
++#include <fdtdec.h>
++#include <hang.h>
++#include <asm/io.h>
++#include <asm/global_data.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++
++DECLARE_GLOBAL_DATA_PTR;
++
++#define MTK_WDT_BASE		0x10007000
++#define MTK_WDT_MODE		0x00
++#define MTK_WDT_RESTART		0x08
++#define MTK_WDT_SWRST		0x14
++#define WDT_MODE_KEY		(0x22u << 24)
++#define WDT_MODE_EXTEN		BIT(2)
++#define WDT_RESTART_KEY		0x1971
++#define WDT_SWRST_KEY		0x1209
++
++int dram_init(void)
++{
++	return fdtdec_setup_mem_size_base();
++}
++
++void reset_cpu(void)
++{
++	void __iomem *wdt = (void __iomem *)MTK_WDT_BASE;
++
++	/*
++	 * Request an immediate software reset via TOPRGU, matching the
++	 * MT8163 preloader reset sequence (no PSCI monitor is present).
++	 */
++	writel(WDT_RESTART_KEY, wdt + MTK_WDT_RESTART);
++	setbits_le32(wdt + MTK_WDT_MODE, WDT_MODE_KEY | WDT_MODE_EXTEN);
++	writel(WDT_SWRST_KEY, wdt + MTK_WDT_SWRST);
++
++	mdelay(1000);
++	hang();
++}
++
++int print_cpuinfo(void)
++{
++	printf("CPU:   MediaTek MT8163\n");
++	return 0;
++}
+diff --git a/board/mediatek/mt8163/Makefile b/board/mediatek/mt8163/Makefile
+new file mode 100644
+index 00000000..db129c5a
+--- /dev/null
++++ b/board/mediatek/mt8163/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0
++
++obj-y += board.o
+diff --git a/board/mediatek/mt8163/board.c b/board/mediatek/mt8163/board.c
+new file mode 100644
+index 00000000..6a1c8e21
+--- /dev/null
++++ b/board/mediatek/mt8163/board.c
+@@ -0,0 +1,196 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * MediaTek MT8163 development second stage.
++ *
++ * Entered in AArch64 EL3 directly from the MT8163 preloader via an
++ * ARM32->AArch64 RMR trampoline at 0x40001000.  Preloader owns DDR,
++ * UART0 pinmux, VUSB33 and the USB clocks; U-Boot arms TOPRGU early,
++ * exposes UART0 + USB MUSB fastboot, and hands off to Linux at EL2.
++ */
++
++#include <config.h>
++#include <console.h>
++#include <cpu_func.h>
++#include <dm.h>
++#include <env.h>
++#include <fastboot.h>
++#include <fastboot-internal.h>
++#include <init.h>
++#include <log.h>
++#include <usb.h>
++#include <wdt.h>
++#include <asm/global_data.h>
++#include <asm/io.h>
++#include <linux/bitops.h>
++#include <linux/string.h>
++
++DECLARE_GLOBAL_DATA_PTR;
++
++#define MTK_WDT_BASE		0x10007000
++#define MTK_WDT_MODE		0x00
++#define MTK_WDT_LENGTH		0x04
++#define MTK_WDT_RESTART		0x08
++#define WDT_MODE_KEY		(0x22u << 24)
++#define WDT_MODE_EN		BIT(0)
++#define WDT_MODE_EXTEN		BIT(2)
++#define WDT_LENGTH_KEY		0x8
++#define WDT_RESTART_KEY		0x1971
++
++/*
++ * MCUCFG ARM Generic Timer control register (verified in stock MT8163
++ * preloader): bit 0 enables the counter, bit 9 selects the 13 MHz clock.
++ */
++#define MTK_MCUCFG_TIMER_CON	0x10200670
++#define MTK_MCUCFG_TIMER_EN	0x201
++
++/*
++ * INFRA_AO MODULE_SW_CG_0_CLR (verified in stock MT8163 preloader):
++ * UART0 (0x11002000) is bit 22.
++ */
++#define MTK_INFRA_AO_BASE	0x10001000
++#define MTK_INFRA0_CG_CLR	0x84
++#define MTK_INFRA_UART0_BIT	22
++
++/* MT8163 EFUSE HRID registers (verified in stock preloader and mtkclient). */
++#define MTK_EFUSE_HRID0		0x10206140
++#define MTK_EFUSE_HRID1		0x10206144
++
++static void mt8163_wdt_start_early(unsigned int ms)
++{
++	void __iomem *wdt = (void __iomem *)MTK_WDT_BASE;
++	unsigned int count = (ms * 1000 + 15624) / 15625;
++
++	if (count > 1023)
++		count = 1023;
++	if (count == 0)
++		count = 1;
++	writel((count << 5) | WDT_LENGTH_KEY, wdt + MTK_WDT_LENGTH);
++	writel(WDT_RESTART_KEY, wdt + MTK_WDT_RESTART);
++	setbits_le32(wdt + MTK_WDT_MODE,
++		     WDT_MODE_KEY | WDT_MODE_EN | WDT_MODE_EXTEN);
++}
++
++static void mt8163_early_recovery_init(void)
++{
++	static int done;
++
++	if (done)
++		return;
++	done = 1;
++
++	mt8163_wdt_start_early(CONFIG_GKIW_WDT_TIMEOUT_MS);
++}
++
++#if CONFIG_IS_ENABLED(DEBUG_UART_BOARD_INIT)
++void board_debug_uart_init(void)
++{
++	void __iomem *infra = (void __iomem *)MTK_INFRA_AO_BASE;
++
++	mt8163_early_recovery_init();
++
++	/* Active-low gate: writing 1 to CG_CLR enables UART0 clock. */
++	writel(BIT(MTK_INFRA_UART0_BIT), infra + MTK_INFRA0_CG_CLR);
++}
++#endif
++
++int mach_cpu_init(void)
++{
++	mt8163_early_recovery_init();
++	return 0;
++}
++
++int board_early_init_f(void)
++{
++	mt8163_early_recovery_init();
++	return 0;
++}
++
++int board_init(void)
++{
++	mt8163_early_recovery_init();
++
++	gd->bd->bi_boot_params = CFG_SYS_SDRAM_BASE + 0x100;
++	return 0;
++}
++
++static const char *mt8163_efuse_serial(void)
++{
++	static char serial[17];
++	u32 hrid0 = readl((void __iomem *)MTK_EFUSE_HRID0);
++	u32 hrid1 = readl((void __iomem *)MTK_EFUSE_HRID1);
++
++	if (!hrid0 && !hrid1)
++		return NULL;
++
++	snprintf(serial, sizeof(serial), "%08x%08x", hrid0, hrid1);
++	return serial;
++}
++
++int board_late_init(void)
++{
++#if CONFIG_IS_ENABLED(CONSOLE_RECORD)
++	console_record_reset_enable();
++#endif
++
++	env_set("board", "gkiw-p028");
++	{
++		const char *serial = mt8163_efuse_serial();
++
++		if (serial)
++			env_set("serial#", serial);
++		else if (!env_get("serial#"))
++			env_set("serial#", "MT8163P028");
++	}
++
++	if (CONFIG_IS_ENABLED(USB_GADGET)) {
++		struct udevice *dev;
++		int ret;
++
++		printf("gkiw: probing MT8163 MUSB gadget\n");
++		ret = uclass_get_device(UCLASS_USB_GADGET_GENERIC, 0, &dev);
++		if (ret)
++			pr_err("%s: cannot find USB device (%d)\n", __func__, ret);
++		else
++			printf("gkiw: MUSB gadget ready\n");
++	}
++
++	return 0;
++}
++
++void gkiw_board_preboot(void)
++{
++	ulong fb_addr = (ulong)fastboot_buf_addr;
++	ulong fb_size = env_get_ulong("filesize", 16, 0);
++
++	/*
++	 * Flush and invalidate the fastboot download buffer so bootm/booti
++	 * reads coherent bytes from DRAM before caches are disabled.
++	 */
++	if (fb_addr && fb_size) {
++		ulong fb_end = ALIGN(fb_addr + fb_size, ARCH_DMA_MINALIGN);
++
++		flush_dcache_range(fb_addr, fb_end);
++		invalidate_dcache_range(fb_addr, fb_end);
++	}
++}
++
++void gkiw_fastboot_reboot(void)
++{
++	reset_cpu();
++}
++
++int gkiw_board_pet(void)
++{
++	writel(WDT_RESTART_KEY, (void __iomem *)(MTK_WDT_BASE + MTK_WDT_RESTART));
++	return 0;
++}
++
++int fastboot_set_reboot_flag(enum fastboot_reboot_reason reason)
++{
++	return 0;
++}
++
++void gkiw_board_hang(void)
++{
++	/* TOPRGU watchdog resets the board if hang() is ever reached. */
++}
+diff --git a/drivers/usb/musb-new/Kconfig b/drivers/usb/musb-new/Kconfig
+index 208e47d8..9c3e5a12 100644
+--- a/drivers/usb/musb-new/Kconfig
++++ b/drivers/usb/musb-new/Kconfig
+@@ -68,6 +68,14 @@ config USB_MUSB_MT85XX
+ 	  DMA controllers are ignored. This driver follow musb-new
+ 	  driver and usb gadget framework.
+ 
++config USB_MUSB_MT8163
++	bool "Enable MediaTek MT8163 MUSB controller"
++	depends on ARCH_MEDIATEK
++	select USB_MUSB_PIO_ONLY
++	help
++	  Say y to enable the MediaTek MT8163 MUSB controller.  It uses the
++	  Mentor Graphics MUSB gadget core and the MediaTek USB 2.0 PHY.
++
+ config USB_MUSB_PIC32
+ 	bool "Enable Microchip PIC32 DRC USB controller"
+ 	depends on MACH_PIC32
+diff --git a/drivers/usb/musb-new/Makefile b/drivers/usb/musb-new/Makefile
+index 6638772d..6d91a5e1 100644
+--- a/drivers/usb/musb-new/Makefile
++++ b/drivers/usb/musb-new/Makefile
+@@ -9,6 +9,7 @@ obj-$(CONFIG_USB_MUSB_DSPS) += musb_dsps.o
+ obj-$(CONFIG_USB_MUSB_DA8XX)	+= da8xx.o
+ obj-$(CONFIG_USB_MUSB_AM35X) += am35x.o
+ obj-$(CONFIG_USB_MUSB_MT85XX) += mt85xx.o
++obj-$(CONFIG_USB_MUSB_MT8163) += mt8163.o
+ obj-$(CONFIG_USB_MUSB_OMAP2PLUS) += omap2430.o
+ obj-$(CONFIG_USB_MUSB_PIC32) += pic32.o
+ obj-$(CONFIG_USB_MUSB_SUNXI) += sunxi.o
+diff --git a/drivers/usb/musb-new/mt8163.c b/drivers/usb/musb-new/mt8163.c
+new file mode 100644
+index 00000000..4e7a2b19
+--- /dev/null
++++ b/drivers/usb/musb-new/mt8163.c
+@@ -0,0 +1,237 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * MediaTek MT8163 MUSB glue layer.
++ *
++ * The MT8163 integrates a Mentor Graphics MUSB controller at 0x11200000 with
++ * a MediaTek USB 2.0 PHY at 0x11210800 (SIFSLV 0x11210000 + 0x800).
++ *
++ * When booted from the MT8163 preloader via mtkclient (`plstage`), preloader
++ * has already enabled VUSB33, USB clocks and the PHY, and leaves MUSB active
++ * in USB-CDC mode.  This glue performs a clean soft-disconnect so the host
++ * drops the preloader VCOM device, runs the stock MT8163 PHY recovery
++ * sequence (verified against stock preloader), forces device mode, and hands
++ * the controller to the generic MUSB gadget core for Fastboot enumeration.
++ *
++ * Based on drivers/usb/musb-new/mt85xx.c (GPL-2.0).
++ */
++
++#include <dm.h>
++#include <dm/device_compat.h>
++#include <dm/read.h>
++#include <asm/io.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/printk.h>
++#include <linux/usb/musb.h>
++#include <usb.h>
++#include "linux-compat.h"
++#include "musb_core.h"
++#include "musb_uboot.h"
++
++extern void gkiw_usb_stage(int stage);
++
++struct mt8163_musb_glue {
++	struct musb_host_data mdata;
++	void __iomem *phy;
++	struct device dev;
++};
++
++#define to_mt8163_musb_glue(d)	container_of(d, struct mt8163_musb_glue, dev)
++
++/* U2PHY port0 lives at offset 0x800 inside the 0x11210000 USB PHY block. */
++#define MTK_USBPHY_OFFSET		0x800
++
++static inline void phy_clr8(void __iomem *phy, u32 off, u8 mask)
++{
++	writeb(readb(phy + off) & ~mask, phy + off);
++}
++
++static inline void phy_set8(void __iomem *phy, u32 off, u8 mask)
++{
++	writeb(readb(phy + off) | mask, phy + off);
++}
++
++/*
++ * Exact MT8163 USB 2.0 PHY recovery sequence verified from stock preloader
++ * (0x21bae0), plus explicit device-mode forcing (0x6c / 0x6d) as in mt85xx.c.
++ */
++static void mt8163_usb_phy_recover(void __iomem *phy)
++{
++	/* Clear PUPD_BIST_EN and leave UART/JTAG mode. */
++	phy_clr8(phy, 0x1d, 0x10);
++	phy_clr8(phy, 0x6b, 0x04);
++	phy_clr8(phy, 0x6e, 0x01);
++	phy_clr8(phy, 0x6a, 0x04);
++	phy_clr8(phy, 0x21, 0x03);
++
++	/* Release force suspendm, pulls and test overrides. */
++	phy_clr8(phy, 0x68, 0xf4);
++	phy_clr8(phy, 0x69, 0x3c);
++	phy_clr8(phy, 0x6a, 0xba);
++
++	/* Disable BC1.1 SW mode, enable OTG VBUS comparator. */
++	phy_clr8(phy, 0x1a, 0x80);
++	phy_set8(phy, 0x1a, 0x10);
++
++	udelay(800);
++
++	/* Force device mode: VBUSVALID / AVALID / BVALID / IDDIG / IDPULLUP. */
++	phy_clr8(phy, 0x6c, 0x10);
++	phy_set8(phy, 0x6c, 0x2f);
++	phy_set8(phy, 0x6d, 0x3f);
++}
++
++static irqreturn_t mt8163_musb_interrupt(int irq, void *__hci)
++{
++	struct musb *musb = __hci;
++	irqreturn_t retval = IRQ_NONE;
++
++	musb->int_usb = musb_readb(musb->mregs, MUSB_INTRUSB);
++	if (musb->int_usb) {
++		if (musb->int_usb & MUSB_INTR_RESET)
++			gkiw_usb_stage(6);
++		if (musb->int_usb & MUSB_INTR_CONNECT)
++			gkiw_usb_stage(7);
++		musb_writeb(musb->mregs, MUSB_INTRUSB, musb->int_usb);
++	}
++	musb->int_tx = musb_readw(musb->mregs, MUSB_INTRTX);
++	if (musb->int_tx)
++		musb_writew(musb->mregs, MUSB_INTRTX, musb->int_tx);
++	musb->int_rx = musb_readw(musb->mregs, MUSB_INTRRX);
++	if (musb->int_rx)
++		musb_writew(musb->mregs, MUSB_INTRRX, musb->int_rx);
++
++	if (musb->int_usb || musb->int_tx || musb->int_rx)
++		retval = musb_interrupt(musb);
++
++	return retval;
++}
++
++static int mt8163_musb_init(struct musb *musb)
++{
++	musb->isr = mt8163_musb_interrupt;
++
++	return 0;
++}
++
++static int mt8163_musb_enable(struct musb *musb)
++{
++	struct mt8163_musb_glue *glue = to_mt8163_musb_glue(musb->controller);
++
++	musb_ep_select(musb->mregs, 0);
++	musb_writeb(musb->mregs, MUSB_FADDR, 0);
++
++	mt8163_usb_phy_recover(glue->phy);
++
++	return 0;
++}
++
++static void mt8163_musb_disable(struct musb *musb)
++{
++}
++
++static const struct musb_platform_ops mt8163_musb_ops = {
++	.init		= mt8163_musb_init,
++	.enable		= mt8163_musb_enable,
++	.disable	= mt8163_musb_disable,
++};
++
++#define MT8163_MUSB_MAX_EP_NUM	8
++#define MT8163_MUSB_RAM_BITS	16
++
++static struct musb_fifo_cfg mt8163_musb_mode_cfg[] = {
++	MUSB_EP_FIFO_SINGLE(1, FIFO_TX, 512),
++	MUSB_EP_FIFO_SINGLE(1, FIFO_RX, 512),
++	MUSB_EP_FIFO_SINGLE(2, FIFO_TX, 512),
++	MUSB_EP_FIFO_SINGLE(2, FIFO_RX, 512),
++	MUSB_EP_FIFO_SINGLE(3, FIFO_TX, 512),
++	MUSB_EP_FIFO_SINGLE(3, FIFO_RX, 512),
++	MUSB_EP_FIFO_SINGLE(4, FIFO_TX, 512),
++	MUSB_EP_FIFO_SINGLE(4, FIFO_RX, 512),
++	MUSB_EP_FIFO_SINGLE(5, FIFO_TX, 512),
++	MUSB_EP_FIFO_SINGLE(5, FIFO_RX, 512),
++	MUSB_EP_FIFO_SINGLE(6, FIFO_TX, 512),
++	MUSB_EP_FIFO_SINGLE(6, FIFO_RX, 512),
++	MUSB_EP_FIFO_SINGLE(7, FIFO_TX, 512),
++	MUSB_EP_FIFO_SINGLE(7, FIFO_RX, 512),
++};
++
++static struct musb_hdrc_config mt8163_musb_config = {
++	.fifo_cfg	= mt8163_musb_mode_cfg,
++	.fifo_cfg_size	= ARRAY_SIZE(mt8163_musb_mode_cfg),
++	.multipoint	= true,
++	.dyn_fifo	= true,
++	.num_eps	= MT8163_MUSB_MAX_EP_NUM,
++	.ram_bits	= MT8163_MUSB_RAM_BITS,
++};
++
++static int mt8163_musb_probe(struct udevice *dev)
++{
++	struct mt8163_musb_glue *glue = dev_get_priv(dev);
++	struct musb_host_data *host = &glue->mdata;
++	struct musb_hdrc_platform_data pdata;
++	void *base = dev_read_addr_ptr(dev);
++
++	if (!base)
++		return -EINVAL;
++
++	glue->phy = dev_read_addr_index_ptr(dev, 1);
++	if (!glue->phy)
++		return -EINVAL;
++	glue->phy += MTK_USBPHY_OFFSET;
++
++	/*
++	 * Preloader leaves MUSB connected in USB-CDC VCOM mode after jump_da.
++	 * Drop SOFTCONN, mask/clear pending interrupts and wait 150 ms so the
++	 * host cleanly disconnects the preloader port before Fastboot connects.
++	 */
++	writeb(0, base + MUSB_POWER);
++	writew(0, base + MUSB_INTRTXE);
++	writew(0, base + MUSB_INTRRXE);
++	writeb(0, base + MUSB_INTRUSBE);
++	(void)readw(base + MUSB_INTRTX);
++	(void)readw(base + MUSB_INTRRX);
++	(void)readb(base + MUSB_INTRUSB);
++	mdelay(150);
++
++	memset(&pdata, 0, sizeof(pdata));
++	pdata.min_power = 250;	/* 500 mA, in mA/2 units */
++	pdata.platform_ops = &mt8163_musb_ops;
++	pdata.config = &mt8163_musb_config;
++	pdata.mode = MUSB_PERIPHERAL;
++
++	host->host = musb_register(&pdata, &glue->dev, base);
++	if (!host->host)
++		return -EIO;
++
++	printf("MT8163 MUSB OTG (Peripheral)\n");
++
++	return 0;
++}
++
++static int mt8163_musb_remove(struct udevice *dev)
++{
++	struct mt8163_musb_glue *glue = dev_get_priv(dev);
++	struct musb_host_data *host = &glue->mdata;
++
++	musb_stop(host->host);
++	free(host->host);
++	host->host = NULL;
++
++	return 0;
++}
++
++static const struct udevice_id mt8163_musb_ids[] = {
++	{ .compatible = "mediatek,mt8163-usb20" },
++	{ }
++};
++
++U_BOOT_DRIVER(mt8163_musb) = {
++	.name		= "mt8163_musb",
++	.id		= UCLASS_USB_GADGET_GENERIC,
++	.of_match	= mt8163_musb_ids,
++	.probe		= mt8163_musb_probe,
++	.remove		= mt8163_musb_remove,
++	.plat_auto	= sizeof(struct usb_plat),
++	.priv_auto	= sizeof(struct mt8163_musb_glue),
++};
+diff --git a/include/configs/mt8163.h b/include/configs/mt8163.h
+new file mode 100644
+index 00000000..c4d19f20
+--- /dev/null
++++ b/include/configs/mt8163.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Configuration for the MediaTek MT8163 development second stage.
++ */
++
++#ifndef __MT8163_H
++#define __MT8163_H
++
++#define CFG_SYS_SDRAM_BASE	0x40000000
++#define CFG_SYS_SDRAM_SIZE	0x20000000
++
++#define CFG_SYS_NS16550_COM1	0x11002000
++#define CFG_SYS_NS16550_CLK	26000000
++
++#define GICD_BASE		0x10221000
++#define GICC_BASE		0x10222000
++
++#endif
