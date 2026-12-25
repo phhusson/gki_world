@@ -37,8 +37,12 @@ CONFIG_DEVMEM=y
 # Hand the PRCMU A9 watchdog over to Linux / init.c's host-heartbeat daemon.
 CONFIG_DB500_WATCHDOG=y
 
-# Keep display/GPU/battery-manager off during minimal shell bringup so
-# S1Boot's gated MCDE clock and U-Boot's active AB8500 charger are untouched.
+# AB8500 battery management (GPADC, USB/AC charger, fuel gauge, btemp,
+# charging algorithm + 4-minute hardware charger watchdog kicker).
+CONFIG_AB8500_GPADC=y
+CONFIG_AB8500_BM=y
+CONFIG_GENERIC_ADC_THERMAL=y
+
+# Keep display/GPU off until brought up explicitly (S1Boot gates MCDE clock).
 # CONFIG_DRM_MCDE is not set
 # CONFIG_DRM_LIMA is not set
-# CONFIG_AB8500_BM is not set

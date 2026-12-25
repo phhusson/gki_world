@@ -8,11 +8,16 @@ sources:
       - 0002-usb-phy-ab8500-do-not-pulse-host-en-on-probe.patch
       - 0003-arm-hw-breakpoint-mask-rt-in-debug-oslsr-hook.patch
       - 0004-mfd-db8500-prcmu-handle-sysclk-already-enabled.patch
+      - 0005-power-supply-ab8500-charger-defer-probe-for-usb-phy-and-components.patch
+      - 0006-power-supply-ab8500-charger-cap-unrecognised-usb-to-500ma.patch
     note: >-
       Out-of-tree mainline Linux 6.18 patches for ST-Ericsson NovaThor U8500
       (DB8500 + AB8500): FunctionFS adb RX-FIFO delivery in musb_ep_restart()
       (same fix as global/harness/linux/patches/0002-mt6739-musb-watchdog-fixes.patch),
       disabling AB8500 HOST_EN probe pulse + enabling peripheral PHY when
       VBUSDET is present at boot, masking Rt in ARM_ERRATA_764319's
-      debug_oslsr_hook, and skipping redundant PRCMU SYSCLK wait when the
-      bootloader already enabled SYSCLK.
+      debug_oslsr_hook, skipping redundant PRCMU SYSCLK wait when the
+      bootloader already enabled SYSCLK, deferring ab8500_charger_probe()
+      until the AB8500 USB2 PHY and all BM subdrivers (fg, btemp, chargalg)
+      have bound, and capping unrecognised/warm-boot USB_STAT_NOT_CONFIGURED
+      VBUS input current to 500 mA so host PC USB ports are not overloaded.

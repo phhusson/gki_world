@@ -37,13 +37,33 @@ Keep the DB8500 PRCMU A9 watchdog (`/dev/watchdog`, owned by `/init`) alive
 from the host:
 
 ```sh
-while true; do adb -s BX9030V0CX exec-out pet-wdt >/dev/null 2>&1; sleep 2; done
+while true; do adb -s BX9030V0CX shell "touch /gkiw-heartbeat" >/dev/null 2>&1; sleep 3; done
 ```
 
 Stopping the heartbeat causes `/init` to log `host lost` to `ramoops` and
 reboot cleanly back into the U-Boot 2ndstage (`fastboot -s BX9030V0CX oem
 uboot-cmd:"pstore set 0x1fe00000 0x100000 0x20000 0x60000 0x20000 0x20000 0"`
 followed by `pstore display console` / `pstore display user`).
+
+## AB8500 Battery, USB Charger & 4-Minute Charger Watchdog
+
+`CONFIG_AB8500_BM=y`, `CONFIG_AB8500_GPADC=y`, and `CONFIG_GENERIC_ADC_THERMAL=y`
+bring up the full AB8500 battery management stack (`ab8500_charger`, `ab8500_fg`,
+`ab8500_btemp`, `ab8500_chargalg`):
+
+- `device/sony/kumquat/linux/board.dts` defines the Sony Xperia U BA600 Li-Po
+  pack (`1290 mAh`, `3.35..4.20 V`, `903 mA` max charge, `64 mA` termination)
+  and a `generic-adc-thermal` `battery-thermal` zone on `BAT_CTRL` (`<&gpadc 0x01>`)
+  mapped from Sony's SEMC Type 1 NTC curve under AB8500's internal 80 kOhm
+  pull-up to 1.8 V.
+- `ab8500_chargalg` automatically takes over USB charging (4.20 V, 450/500 mA
+  VBUS input limit on warm-booted USB hosts) and kicks AB8500's 4-minute
+  hardware charger watchdog (`AB8500_CHARG_WD_CTRL`) every 6 s.
+- Verified live for 277 s (4m 37s, past the 4-minute hardware charger watchdog
+  timeout) in `device/sony/kumquat/evidence/linux-6.18-ab8500-charger.txt`:
+  continuous `POWER_SUPPLY_STATUS=Charging`, `CH_WD_EXP=0`, `+258..+275 mA`
+  net battery charge (`4180 -> 4197 mV`, `91% -> 93%`, `32.0 C`), followed by
+  clean 10 s watchdog recovery back to 2ndstage (`4183 -> 4202 mV`).
 
 ## Hardware-Specific Fixes (`soc/stericsson/u8500/linux/patches/`)
 
@@ -66,7 +86,16 @@ followed by `pstore display console` / `pstore display user`).
    Returns immediately from `request_sysclk(true)` when the 2ndstage already
    left `PRCM_REQ_MB3_SYSCLK_MGT == ON`, avoiding a 20 s timeout waiting for a
    redundant `WAKEUP_BIT_SYSCLK_OK` interrupt on PRCMU firmware 3.63.5.
-5. **CoreSight disabled in `board.dts`**:
+5. **`0005-power-supply-ab8500-charger-defer-probe-for-usb-phy-and-components.patch`**:
+   Defers `ab8500_charger_probe()` with `-EPROBE_DEFER` when `usb_get_phy()`
+   has not registered yet (upstream returns fatal `-EINVAL`) or when any BM
+   subdriver (`ab8500-fg`, `ab8500-btemp`, `ab8500-chargalg`) has not bound yet.
+6. **`0006-power-supply-ab8500-charger-cap-unrecognised-usb-to-500ma.patch`**:
+   Caps `USB_STAT_NOT_CONFIGURED` VBUS input current to 500 mA
+   (`USB_CH_IP_CUR_LVL_0P5`) instead of 1.5 A so warm-booted host PC USB links
+   (where BC1.1 charger detection does not re-run) are not overloaded; true
+   BC1.1 DCPs (`USB_STAT_DEDICATED_CHG`) keep 1.5 A.
+7. **CoreSight disabled in `board.dts`**:
    `ptm@801ae000`, `ptm@801af000`, `funnel@801a6000`, `replicator`,
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID

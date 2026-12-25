@@ -1,0 +1,58 @@
+From: gki_world <gki_world@local>
+Subject: [PATCH] power: supply: ab8500_charger: defer probe until USB PHY and components bind
+
+On U8500 platforms where ab8500-usb defers waiting for ab8500-clk or
+ab8500-btemp defers waiting for its battery-thermal zone sensor,
+ab8500_charger_probe() currently fails permanently or binds a partial
+component list:
+
+1. usb_get_phy(USB_PHY_TYPE_USB2) returns ERR_PTR(-ENODEV) before
+   ab8500-usb finishes probing, which ab8500_charger_probe() turns into
+   a fatal -EINVAL instead of -EPROBE_DEFER.
+2. The ab8500_charger_component_drivers loop silently skips any
+   subdriver (such as ab8500-btemp) that has not bound yet, so
+   ab8500_charger binds without ab8500_btemp, leaving battery
+   temperature stuck at 0 C and blocking charging.
+
+Defer probe whenever any required component subdriver has no bound
+device yet or when the USB2 PHY is not yet registered.
+
+Signed-off-by: gki_world <gki_world@local>
+---
+diff --git a/drivers/power/supply/ab8500_charger.c b/drivers/power/supply/ab8500_charger.c
+index 30b819f6a..784789291 100644
+--- a/drivers/power/supply/ab8500_charger.c
++++ b/drivers/power/supply/ab8500_charger.c
+@@ -3934,13 +3934,21 @@ static int ab8500_charger_probe(struct platform_device *pdev)
+ 	for (i = 0; i < ARRAY_SIZE(ab8500_charger_component_drivers); i++) {
+ 		struct device_driver *drv = &ab8500_charger_component_drivers[i]->driver;
+ 		struct device *p = NULL, *d;
++		bool found = false;
+ 
+ 		while ((d = platform_find_device_by_driver(p, drv))) {
+ 			put_device(p);
+ 			component_match_add(dev, &match, component_compare_dev, d);
+ 			p = d;
++			found = true;
+ 		}
+ 		put_device(p);
++		if (!found) {
++			ret = dev_err_probe(dev, -EPROBE_DEFER,
++					    "waiting for %s component\n",
++					    drv->name);
++			goto remove_ab8500_bm;
++		}
+ 	}
+ 	if (!match) {
+ 		dev_err(dev, "no matching components\n");
+@@ -3955,8 +3963,8 @@ static int ab8500_charger_probe(struct platform_device *pdev)
+ 
+ 	di->usb_phy = usb_get_phy(USB_PHY_TYPE_USB2);
+ 	if (IS_ERR_OR_NULL(di->usb_phy)) {
+-		dev_err(dev, "failed to get usb transceiver\n");
+-		ret = -EINVAL;
++		ret = dev_err_probe(dev, -EPROBE_DEFER,
++				    "waiting for usb transceiver\n");
+ 		goto remove_ab8500_bm;
+ 	}
+ 	di->nb.notifier_call = ab8500_charger_usb_notifier_call;

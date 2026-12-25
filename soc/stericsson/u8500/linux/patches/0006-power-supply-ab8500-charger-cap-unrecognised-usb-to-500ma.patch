@@ -1,0 +1,30 @@
+From: gki_world <gki_world@local>
+Subject: [PATCH] power: supply: ab8500_charger: cap unrecognised USB_STAT_NOT_CONFIGURED to 500 mA
+
+When booting warm with a host PC USB cable already attached (e.g. from a
+bootloader), AB8500_USB_LINE_STAT_REG does not re-run BC1.1 charger
+detection and reports USB_STAT_NOT_CONFIGURED.  Treating that as a 1.5 A
+legacy wall charger attempts to draw 1.5 A from a standard 500 mA USB 2.0
+host port, which trips host port overcurrent / disconnects USB.
+
+Cap USB_STAT_NOT_CONFIGURED to 500 mA (USB_CH_IP_CUR_LVL_0P5); true BC1.1
+Dedicated Charging Ports still report USB_STAT_DEDICATED_CHG (1.5 A).
+
+Signed-off-by: gki_world <gki_world@local>
+---
+diff --git a/drivers/power/supply/ab8500_charger.c b/drivers/power/supply/ab8500_charger.c
+index 30b819f6a..fbfed22a8 100644
+--- a/drivers/power/supply/ab8500_charger.c
++++ b/drivers/power/supply/ab8500_charger.c
+@@ -915,9 +915,9 @@ static int ab8500_charger_max_usb_curr(struct ab8500_charger *di,
+ 	case USB_STAT_NOT_CONFIGURED:
+ 		if (di->vbus_detected) {
+ 			di->usb_device_is_unrecognised = true;
+-			dev_dbg(di->dev, "USB Type - Legacy charger.\n");
++			dev_dbg(di->dev, "USB Type - Unrecognised/warm-boot USB, capping to 500 mA.\n");
+ 			di->max_usb_in_curr.usb_type_max_ua =
+-						USB_CH_IP_CUR_LVL_1P5;
++						USB_CH_IP_CUR_LVL_0P5;
+ 			break;
+ 		}
+ 		fallthrough;
