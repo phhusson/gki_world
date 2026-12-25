@@ -239,9 +239,10 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
 ## Hardware-Specific Fixes (`soc/stericsson/u8500/linux/patches/`)
 
 1. **`0001-musb-gadget-deliver-pending-rx-packet-on-ep-restart.patch`**:
-   Delivers pending `MUSB_RXCSR_RXPKTRDY` packets in `musb_ep_restart()`
-   instead of flushing them, preventing dropped `CNXN` handshakes with
-   FunctionFS `adbd`.
+   Calls `rxstate(musb, req)` directly in `musb_ep_restart()` instead of
+   flushing the RX FIFO (`MUSB_RXCSR_FLUSHFIFO`), preventing both dropped
+   initial `CNXN` handshakes and dropped in-flight bulk-OUT ADB payloads /
+   interactive keystrokes on FunctionFS `adbd`.
 2. **`0002-usb-phy-ab8500-do-not-pulse-host-en-on-probe.patch`**:
    Removes the 100 us `AB8500_BIT_PHY_CTRL_HOST_EN` pulse from
    `ab8500_usb_restart_phy()` (which back-drives VBUS and trips USB-C PD host
