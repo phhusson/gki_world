@@ -230,6 +230,24 @@
 	};
 
 	soc {
+		/* UART0 (GPIO0..3): ST-Ericsson CG2900/CG2905 Bluetooth HCI H:4. */
+		serial@80120000 {
+			/delete-property/ dmas;
+			/delete-property/ dma-names;
+			pinctrl-names = "default";
+			pinctrl-0 = <&u0_a_1_default>;
+			status = "okay";
+
+			bluetooth {
+				compatible = "stericsson,cg2900-bt";
+				vbat-supply = <&wlan_vbat_reg>;
+				vdd-supply = <&db8500_vsmps2_reg>;
+				enable-gpios = <&gpio0 22 GPIO_ACTIVE_HIGH>; /* GPIO22_AA3: GBF_ENA_RESET */
+				pinctrl-names = "default";
+				pinctrl-0 = <&cg2900_default_mode>;
+			};
+		};
+
 		serial@80007000 {
 			pinctrl-names = "default", "sleep";
 			pinctrl-0 = <&u2rxtx_b_1_default>;
@@ -567,6 +585,15 @@
 			kumquat_cfg1 {
 				pins = "GPIO169_D22"; /* CW1200 WLAN_IRQ */
 				ste,config = <&gpio_in_nopull>;
+			};
+		};
+	};
+
+	bluetooth {
+		cg2900_default_mode: cg2900_default {
+			kumquat_cfg1 {
+				pins = "GPIO22_AA3"; /* GBF_ENA_RESET */
+				ste,config = <&gpio_out_lo>;
 			};
 		};
 	};

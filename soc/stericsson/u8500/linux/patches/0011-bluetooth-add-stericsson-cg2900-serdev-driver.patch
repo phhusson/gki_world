@@ -1,0 +1,757 @@
+diff --git a/drivers/bluetooth/Kconfig b/drivers/bluetooth/Kconfig
+index 7df69ccb6..b65bde769 100644
+--- a/drivers/bluetooth/Kconfig
++++ b/drivers/bluetooth/Kconfig
+@@ -452,6 +452,18 @@ config BT_MTKUART
+ 	  Say Y here to compile support for MediaTek Bluetooth UART devices
+ 	  into the kernel or say M to compile it as module (btmtkuart).
+ 
++config BT_CG2900
++	tristate "ST-Ericsson CG2900/CG2905/CG2910 HCI UART driver"
++	depends on BT_HCIUART
++	depends on SERIAL_DEV_BUS
++	select BT_HCIUART_H4
++	select FW_LOADER
++	help
++	  ST-Ericsson CG2900/CG2905/CG2910 Bluetooth HCI UART serdev driver.
++
++	  Say Y here to compile support for ST-Ericsson CG29xx Bluetooth
++	  controllers over UART into the kernel or M as a module (btcg2900).
++
+ config BT_QCOMSMD
+ 	tristate "Qualcomm SMD based HCI support"
+ 	depends on RPMSG || (COMPILE_TEST && RPMSG=n)
+diff --git a/drivers/bluetooth/Makefile b/drivers/bluetooth/Makefile
+index 81856512d..2d2d3d5d8 100644
+--- a/drivers/bluetooth/Makefile
++++ b/drivers/bluetooth/Makefile
+@@ -23,6 +23,7 @@ obj-$(CONFIG_BT_MRVL)		+= btmrvl.o
+ obj-$(CONFIG_BT_MRVL_SDIO)	+= btmrvl_sdio.o
+ obj-$(CONFIG_BT_MTKSDIO)	+= btmtksdio.o
+ obj-$(CONFIG_BT_MTKUART)	+= btmtkuart.o
++obj-$(CONFIG_BT_CG2900)		+= btcg2900.o
+ obj-$(CONFIG_BT_QCOMSMD)	+= btqcomsmd.o
+ obj-$(CONFIG_BT_BCM)		+= btbcm.o
+ obj-$(CONFIG_BT_RTL)		+= btrtl.o
+diff --git a/drivers/bluetooth/btcg2900.c b/drivers/bluetooth/btcg2900.c
+new file mode 100644
+index 000000000..2422ef83d
+--- /dev/null
++++ b/drivers/bluetooth/btcg2900.c
+@@ -0,0 +1,716 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Bluetooth HCI serdev driver for ST-Ericsson CG2900 / CG2905 / CG2910
++ * connectivity controllers (UART H:4 transport).
++ *
++ * Implements the power-on reset sequence (GBF_ENA_RESET + shared PMU_EN
++ * supply), HCI_OP_RESET autobaud handshake, chip revision identification,
++ * patch/settings firmware download, BD_ADDR store, system reset, and
++ * selftest polling per ST-Ericsson's CG2900 specification.
++ */
++
++#include <linux/delay.h>
++#include <linux/firmware.h>
++#include <linux/gpio/consumer.h>
++#include <linux/kernel.h>
++#include <linux/ktime.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regulator/consumer.h>
++#include <linux/serdev.h>
++#include <linux/skbuff.h>
++
++#include <net/bluetooth/bluetooth.h>
++#include <net/bluetooth/hci.h>
++#include <net/bluetooth/hci_core.h>
++
++#include "hci_uart.h"
++
++#define CG2900_MANUFACTURER			0x0030
++
++#define CG2900_PG1_REV				0x0101
++#define CG2900_PG2_REV				0x0200
++#define CG2900_PG1_SPECIAL_REV			0x0700
++#define CG2905_PG1_05_REV			0x1805
++#define CG2905_PG2_REV				0x1806
++#define CG2910_PG1_REV				0x1004
++#define CG2910_PG1_05_REV			0x1005
++#define CG2910_PG2_REV				0x1008
++
++/* Vendor-specific HCI opcodes */
++#define CG2900_OP_VS_READ_SELFTEST_RESULT	0xFC10
++#define CG2900_OP_VS_STORE_IN_FS		0xFC22
++#define CG2900_OP_VS_WRITE_FILE_BLOCK		0xFC2E
++#define CG2900_OP_VS_POWER_SWITCH_OFF		0xFD40
++#define CG2900_OP_VS_SYSTEM_RESET		0xFF12
++
++#define CG2900_FS_USER_ID_BD_ADDR		0xFE
++#define CG2900_EV_VS_WRITE_FILE_BLOCK_COMPLETE	0x60
++#define CG2900_ERR_WRONG_SEQ			0xF1
++
++#define CG2900_SELFTEST_SUCCESSFUL		0x00
++#define CG2900_SELFTEST_FAILED			0x01
++#define CG2900_SELFTEST_NOT_COMPLETED		0x02
++
++#define CG2900_FW_MAX_CHUNK_SIZE		254
++#define CG2900_DEFAULT_BAUDRATE			115200
++
++#define CG2900_TX_ACTIVE			1
++#define CG2900_TX_WAKEUP			2
++
++struct btcg2900_dev {
++	struct hci_dev		*hdev;
++	struct serdev_device	*serdev;
++	struct regulator	*vbat;
++	struct regulator	*vdd;
++	struct gpio_desc	*enable_gpio;
++
++	struct work_struct	tx_work;
++	unsigned long		tx_state;
++	struct sk_buff_head	txq;
++	struct sk_buff		*tx_skb;
++	struct sk_buff		*rx_skb;
++
++	struct hci_uart		hu;
++	u16			hci_rev;
++	u16			lmp_subver;
++	bool			serdev_open;
++	bool			powered;
++};
++
++static const struct h4_recv_pkt btcg2900_recv_pkts[] = {
++	{ H4_RECV_ACL,   .recv = hci_recv_frame },
++	{ H4_RECV_SCO,   .recv = hci_recv_frame },
++	{ H4_RECV_EVENT, .recv = hci_recv_frame },
++	{ H4_RECV_ISO,   .recv = hci_recv_frame },
++};
++
++static void btcg2900_tx_wakeup(struct btcg2900_dev *bdev)
++{
++	if (test_and_set_bit(CG2900_TX_ACTIVE, &bdev->tx_state)) {
++		set_bit(CG2900_TX_WAKEUP, &bdev->tx_state);
++		return;
++	}
++
++	schedule_work(&bdev->tx_work);
++}
++
++static void btcg2900_tx_work(struct work_struct *work)
++{
++	struct btcg2900_dev *bdev = container_of(work, struct btcg2900_dev,
++						 tx_work);
++	struct serdev_device *serdev = bdev->serdev;
++	struct hci_dev *hdev = bdev->hdev;
++	struct sk_buff *skb;
++
++	do {
++		clear_bit(CG2900_TX_WAKEUP, &bdev->tx_state);
++
++		while (true) {
++			int len;
++
++			skb = bdev->tx_skb;
++			if (skb)
++				bdev->tx_skb = NULL;
++			else
++				skb = skb_dequeue(&bdev->txq);
++
++			if (!skb)
++				break;
++
++			len = serdev_device_write_buf(serdev, skb->data,
++						      skb->len);
++			if (len < 0) {
++				bt_dev_err(hdev, "serdev write failed (%d)",
++					   len);
++				kfree_skb(skb);
++				continue;
++			}
++
++			hdev->stat.byte_tx += len;
++			skb_pull(skb, len);
++			if (skb->len) {
++				bdev->tx_skb = skb;
++				break;
++			}
++
++			switch (hci_skb_pkt_type(skb)) {
++			case HCI_COMMAND_PKT:
++				hdev->stat.cmd_tx++;
++				break;
++			case HCI_ACLDATA_PKT:
++				hdev->stat.acl_tx++;
++				break;
++			case HCI_SCODATA_PKT:
++				hdev->stat.sco_tx++;
++				break;
++			}
++			kfree_skb(skb);
++		}
++
++		clear_bit(CG2900_TX_ACTIVE, &bdev->tx_state);
++	} while (test_bit(CG2900_TX_WAKEUP, &bdev->tx_state));
++}
++
++static size_t btcg2900_receive_buf(struct serdev_device *serdev,
++				   const u8 *data, size_t count)
++{
++	struct btcg2900_dev *bdev = serdev_device_get_drvdata(serdev);
++
++	bdev->rx_skb = h4_recv_buf(&bdev->hu, bdev->rx_skb, data, count,
++				   btcg2900_recv_pkts,
++				   ARRAY_SIZE(btcg2900_recv_pkts));
++	if (IS_ERR(bdev->rx_skb)) {
++		int err = PTR_ERR(bdev->rx_skb);
++
++		bt_dev_err(bdev->hdev, "H4 frame reassembly failed (%d)", err);
++		bdev->rx_skb = NULL;
++	}
++
++	bdev->hdev->stat.byte_rx += count;
++	return count;
++}
++
++static void btcg2900_write_wakeup(struct serdev_device *serdev)
++{
++	struct btcg2900_dev *bdev = serdev_device_get_drvdata(serdev);
++
++	btcg2900_tx_wakeup(bdev);
++}
++
++static const struct serdev_device_ops btcg2900_client_ops = {
++	.receive_buf = btcg2900_receive_buf,
++	.write_wakeup = btcg2900_write_wakeup,
++};
++
++static int btcg2900_power_on(struct btcg2900_dev *bdev)
++{
++	int err;
++
++	if (bdev->powered)
++		return 0;
++
++	if (bdev->vdd) {
++		err = regulator_enable(bdev->vdd);
++		if (err)
++			return err;
++	}
++
++	/*
++	 * CG2900 hardware erratum: GBF_ENA_RESET must be held low for >100 ms,
++	 * then PMU_EN asserted for >=300 us before driving GBF_ENA_RESET high.
++	 */
++	if (bdev->enable_gpio) {
++		gpiod_set_value_cansleep(bdev->enable_gpio, 0);
++		msleep(110);
++	}
++
++	if (bdev->vbat) {
++		err = regulator_enable(bdev->vbat);
++		if (err) {
++			if (bdev->vdd)
++				regulator_disable(bdev->vdd);
++			return err;
++		}
++		usleep_range(500, 1000);
++	}
++
++	if (bdev->enable_gpio) {
++		gpiod_set_value_cansleep(bdev->enable_gpio, 1);
++		msleep(100);
++	}
++
++	bdev->powered = true;
++	return 0;
++}
++
++static void btcg2900_power_off(struct btcg2900_dev *bdev)
++{
++	if (!bdev->powered)
++		return;
++
++	if (bdev->enable_gpio)
++		gpiod_set_value_cansleep(bdev->enable_gpio, 0);
++
++	if (bdev->vbat)
++		regulator_disable(bdev->vbat);
++
++	if (bdev->vdd)
++		regulator_disable(bdev->vdd);
++
++	msleep(100);
++	bdev->powered = false;
++}
++
++static int btcg2900_open(struct hci_dev *hdev)
++{
++	struct btcg2900_dev *bdev = hci_get_drvdata(hdev);
++	int err;
++
++	bdev->tx_state = 0;
++
++	if (!bdev->serdev_open) {
++		err = serdev_device_open(bdev->serdev);
++		if (err) {
++			bt_dev_err(hdev, "Unable to open UART device (%d)", err);
++			return err;
++		}
++		serdev_device_set_baudrate(bdev->serdev, CG2900_DEFAULT_BAUDRATE);
++		serdev_device_set_rts(bdev->serdev, true);
++		serdev_device_set_flow_control(bdev->serdev, true);
++		bdev->serdev_open = true;
++	}
++
++	err = btcg2900_power_on(bdev);
++	if (err) {
++		bt_dev_err(hdev, "Unable to power on CG2900 (%d)", err);
++		return err;
++	}
++
++	return 0;
++}
++
++static int btcg2900_flush(struct hci_dev *hdev)
++{
++	struct btcg2900_dev *bdev = hci_get_drvdata(hdev);
++
++	cancel_work_sync(&bdev->tx_work);
++	bdev->tx_state = 0;
++	kfree_skb(bdev->tx_skb);
++	bdev->tx_skb = NULL;
++	skb_queue_purge(&bdev->txq);
++	if (bdev->serdev_open)
++		serdev_device_write_flush(bdev->serdev);
++
++	return 0;
++}
++
++static int btcg2900_close(struct hci_dev *hdev)
++{
++	struct btcg2900_dev *bdev = hci_get_drvdata(hdev);
++
++	btcg2900_flush(hdev);
++	kfree_skb(bdev->rx_skb);
++	bdev->rx_skb = NULL;
++	btcg2900_power_off(bdev);
++
++	return 0;
++}
++
++static int btcg2900_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
++{
++	struct btcg2900_dev *bdev = hci_get_drvdata(hdev);
++
++	memcpy(skb_push(skb, 1), &hci_skb_pkt_type(skb), 1);
++	skb_queue_tail(&bdev->txq, skb);
++	btcg2900_tx_wakeup(bdev);
++
++	return 0;
++}
++
++static bool btcg2900_uses_vs_block_evt(u16 hci_rev)
++{
++	return hci_rev != CG2900_PG1_REV &&
++	       hci_rev != CG2900_PG2_REV &&
++	       hci_rev != CG2900_PG1_SPECIAL_REV;
++}
++
++static bool btcg2900_has_first_chunk_erratum(u16 hci_rev)
++{
++	return hci_rev == CG2905_PG1_05_REV ||
++	       hci_rev == CG2910_PG1_REV ||
++	       hci_rev == CG2910_PG1_05_REV;
++}
++
++static bool btcg2900_needs_selftest(u16 hci_rev)
++{
++	return hci_rev == CG2900_PG2_REV ||
++	       hci_rev == CG2905_PG1_05_REV ||
++	       hci_rev == CG2905_PG2_REV ||
++	       hci_rev == CG2910_PG1_REV ||
++	       hci_rev == CG2910_PG1_05_REV ||
++	       hci_rev == CG2910_PG2_REV;
++}
++
++static int btcg2900_download_file(struct hci_dev *hdev, const char *name,
++				  const struct firmware *fw, u16 hci_rev)
++{
++	bool vs_evt = btcg2900_uses_vs_block_evt(hci_rev);
++	u8 buf[1 + CG2900_FW_MAX_CHUNK_SIZE];
++	size_t offset = 0;
++	u8 chunk_id = 0;
++	bool retried_first = false;
++
++	bt_dev_info(hdev, "Downloading %s (%zu bytes, mode=%s)",
++		    name, fw->size, vs_evt ? "vs-evt" : "cmd-complete");
++
++	while (offset < fw->size) {
++		size_t chunk = min_t(size_t, CG2900_FW_MAX_CHUNK_SIZE,
++				     fw->size - offset);
++		struct sk_buff *skb;
++		u8 status;
++
++		buf[0] = chunk_id;
++		memcpy(&buf[1], fw->data + offset, chunk);
++
++		if (vs_evt)
++			skb = __hci_cmd_sync_ev(hdev,
++						CG2900_OP_VS_WRITE_FILE_BLOCK,
++						chunk + 1, buf, HCI_EV_VENDOR,
++						HCI_INIT_TIMEOUT);
++		else
++			skb = __hci_cmd_sync_ev(hdev,
++						CG2900_OP_VS_WRITE_FILE_BLOCK,
++						chunk + 1, buf,
++						HCI_EV_CMD_COMPLETE,
++						HCI_INIT_TIMEOUT);
++
++		if (IS_ERR(skb)) {
++			bt_dev_err(hdev, "%s chunk %u (off %zu) failed (%ld)",
++				   name, chunk_id, offset, PTR_ERR(skb));
++			return PTR_ERR(skb);
++		}
++
++		if (vs_evt) {
++			if (skb->len < 2 ||
++			    skb->data[0] != CG2900_EV_VS_WRITE_FILE_BLOCK_COMPLETE) {
++				bt_dev_err(hdev, "Unexpected VS event 0x%02x (len %u)",
++					   skb->len ? skb->data[0] : 0, skb->len);
++				kfree_skb(skb);
++				return -EIO;
++			}
++			status = skb->data[1];
++		} else {
++			/*
++			 * CG2900 sends CmdStatus(0) followed by CmdComplete for
++			 * 0xFC2E; __hci_cmd_sync_ev(..., HCI_EV_CMD_COMPLETE)
++			 * leaves struct hci_ev_cmd_complete (3 bytes) at head.
++			 */
++			if (skb->len < sizeof(struct hci_ev_cmd_complete) + 1) {
++				bt_dev_err(hdev, "Short CmdComplete for 0xFC2E (len %u)",
++					   skb->len);
++				kfree_skb(skb);
++				return -EIO;
++			}
++			status = skb->data[sizeof(struct hci_ev_cmd_complete)];
++		}
++		kfree_skb(skb);
++
++		if (status == CG2900_ERR_WRONG_SEQ && chunk_id == 0 &&
++		    !retried_first && btcg2900_has_first_chunk_erratum(hci_rev)) {
++			retried_first = true;
++			continue;
++		}
++
++		if (status) {
++			bt_dev_err(hdev, "%s chunk %u rejected (status 0x%02x)",
++				   name, chunk_id, status);
++			return -EIO;
++		}
++
++		offset += chunk;
++		chunk_id++;
++	}
++
++	return 0;
++}
++
++static int btcg2900_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
++{
++	u8 cmd[8];
++	struct sk_buff *skb;
++	u8 status;
++
++	cmd[0] = CG2900_FS_USER_ID_BD_ADDR;
++	cmd[1] = sizeof(*bdaddr);
++	memcpy(&cmd[2], bdaddr->b, sizeof(*bdaddr));
++
++	skb = __hci_cmd_sync(hdev, CG2900_OP_VS_STORE_IN_FS, sizeof(cmd), cmd,
++			     HCI_INIT_TIMEOUT);
++	if (IS_ERR(skb))
++		return PTR_ERR(skb);
++
++	status = skb->len ? skb->data[0] : 0xff;
++	kfree_skb(skb);
++
++	if (status) {
++		bt_dev_err(hdev, "VS StoreInFS BD_ADDR failed (0x%02x)", status);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++static int btcg2900_setup(struct hci_dev *hdev)
++{
++	struct btcg2900_dev *bdev = hci_get_drvdata(hdev);
++	struct hci_rp_read_local_version *ver;
++	const struct firmware *fw_ptc = NULL;
++	const struct firmware *fw_ssf = NULL;
++	char patch_name[48];
++	char settings_name[48];
++	bdaddr_t bdaddr;
++	struct sk_buff *skb;
++	ktime_t t0;
++	int err, i;
++
++	t0 = ktime_get();
++
++	/* Initial HCI Reset lets CG2900 autobaud-lock on UART0 at 115200 bps. */
++	skb = __hci_cmd_sync(hdev, HCI_OP_RESET, 0, NULL, HCI_INIT_TIMEOUT);
++	if (IS_ERR(skb)) {
++		bt_dev_err(hdev, "Initial HCI Reset failed (%ld)", PTR_ERR(skb));
++		return PTR_ERR(skb);
++	}
++	kfree_skb(skb);
++
++	skb = __hci_cmd_sync(hdev, HCI_OP_READ_LOCAL_VERSION, 0, NULL,
++			     HCI_INIT_TIMEOUT);
++	if (IS_ERR(skb)) {
++		bt_dev_err(hdev, "Read Local Version failed (%ld)", PTR_ERR(skb));
++		return PTR_ERR(skb);
++	}
++
++	if (skb->len < sizeof(*ver)) {
++		kfree_skb(skb);
++		return -EIO;
++	}
++
++	ver = (struct hci_rp_read_local_version *)skb->data;
++	bdev->hci_rev = le16_to_cpu(ver->hci_rev);
++	bdev->lmp_subver = le16_to_cpu(ver->lmp_subver);
++
++	bt_dev_info(hdev,
++		    "CG29xx detected: mfr=0x%04x hci_ver=0x%02x hci_rev=0x%04x lmp_ver=0x%02x lmp_subver=0x%04x",
++		    le16_to_cpu(ver->manufacturer), ver->hci_ver,
++		    bdev->hci_rev, ver->lmp_ver, bdev->lmp_subver);
++	kfree_skb(skb);
++
++	snprintf(patch_name, sizeof(patch_name), "CG29XX_%04X_%04X_patch.fw",
++		 bdev->hci_rev, bdev->lmp_subver);
++	snprintf(settings_name, sizeof(settings_name),
++		 "CG29XX_%04X_%04X_settings.fw",
++		 bdev->hci_rev, bdev->lmp_subver);
++
++	err = request_firmware(&fw_ptc, patch_name, &bdev->serdev->dev);
++	if (err) {
++		bt_dev_err(hdev, "Failed to request patch %s (%d)",
++			   patch_name, err);
++		return err;
++	}
++
++	err = request_firmware(&fw_ssf, settings_name, &bdev->serdev->dev);
++	if (err) {
++		bt_dev_err(hdev, "Failed to request settings %s (%d)",
++			   settings_name, err);
++		goto out_release;
++	}
++
++	err = btcg2900_download_file(hdev, patch_name, fw_ptc, bdev->hci_rev);
++	if (err)
++		goto out_release;
++
++	err = btcg2900_download_file(hdev, settings_name, fw_ssf, bdev->hci_rev);
++	if (err)
++		goto out_release;
++
++	/* Store BD_ADDR in controller FS prior to system reset. */
++	if (bacmp(&hdev->public_addr, BDADDR_ANY)) {
++		bacpy(&bdaddr, &hdev->public_addr);
++	} else {
++		static const u8 default_bdaddr[6] = {
++			0x2e, 0x60, 0xae, 0xe1, 0x80, 0x02
++		};
++		memcpy(bdaddr.b, default_bdaddr, sizeof(bdaddr.b));
++	}
++
++	err = btcg2900_set_bdaddr(hdev, &bdaddr);
++	if (err)
++		goto out_release;
++
++	/* Activate downloaded patches and static settings. */
++	skb = __hci_cmd_sync(hdev, CG2900_OP_VS_SYSTEM_RESET, 0, NULL,
++			     HCI_INIT_TIMEOUT);
++	if (IS_ERR(skb)) {
++		err = PTR_ERR(skb);
++		bt_dev_err(hdev, "VS SystemReset failed (%d)", err);
++		goto out_release;
++	}
++	if (skb->len && skb->data[0]) {
++		bt_dev_err(hdev, "VS SystemReset status 0x%02x", skb->data[0]);
++		kfree_skb(skb);
++		err = -EIO;
++		goto out_release;
++	}
++	kfree_skb(skb);
++
++	if (btcg2900_needs_selftest(bdev->hci_rev)) {
++		msleep(500);
++		for (i = 0; i < 50; i++) {
++			u8 status, result;
++
++			skb = __hci_cmd_sync(hdev,
++					     CG2900_OP_VS_READ_SELFTEST_RESULT,
++					     0, NULL, HCI_INIT_TIMEOUT);
++			if (IS_ERR(skb)) {
++				err = PTR_ERR(skb);
++				bt_dev_err(hdev, "ReadSelftests failed (%d)",
++					   err);
++				goto out_release;
++			}
++			status = skb->len >= 1 ? skb->data[0] : 0xff;
++			result = skb->len >= 2 ? skb->data[1] : 0xff;
++			kfree_skb(skb);
++
++			if (status) {
++				bt_dev_err(hdev, "ReadSelftests status 0x%02x",
++					   status);
++				err = -EIO;
++				goto out_release;
++			}
++			if (result == CG2900_SELFTEST_SUCCESSFUL) {
++				bt_dev_info(hdev, "CG29xx selftest passed (poll %d)",
++					    i);
++				break;
++			}
++			if (result == CG2900_SELFTEST_FAILED) {
++				bt_dev_warn(hdev, "CG29xx selftest reported failure");
++				break;
++			}
++			msleep(20);
++		}
++	}
++
++	bt_dev_info(hdev, "CG29xx setup completed in %lld ms",
++		    ktime_ms_delta(ktime_get(), t0));
++	err = 0;
++
++out_release:
++	release_firmware(fw_ssf);
++	release_firmware(fw_ptc);
++	return err;
++}
++
++static int btcg2900_shutdown(struct hci_dev *hdev)
++{
++	/* Sleep pull-up/pull-down masks for UX500 CG2900 GPIO0..20. */
++	static const u8 pwr_off_cfg[6] = { 0x18, 0x00, 0x00, 0x42, 0x1c, 0x03 };
++	struct sk_buff *skb;
++
++	skb = __hci_cmd_sync(hdev, CG2900_OP_VS_POWER_SWITCH_OFF,
++			     sizeof(pwr_off_cfg), pwr_off_cfg,
++			     HCI_INIT_TIMEOUT);
++	if (!IS_ERR(skb))
++		kfree_skb(skb);
++
++	msleep(500);
++	return 0;
++}
++
++static int btcg2900_probe(struct serdev_device *serdev)
++{
++	struct btcg2900_dev *bdev;
++	struct hci_dev *hdev;
++	int err;
++
++	bdev = devm_kzalloc(&serdev->dev, sizeof(*bdev), GFP_KERNEL);
++	if (!bdev)
++		return -ENOMEM;
++
++	bdev->serdev = serdev;
++	serdev_device_set_drvdata(serdev, bdev);
++	serdev_device_set_client_ops(serdev, &btcg2900_client_ops);
++
++	bdev->vbat = devm_regulator_get_optional(&serdev->dev, "vbat");
++	if (IS_ERR(bdev->vbat)) {
++		if (PTR_ERR(bdev->vbat) == -ENODEV)
++			bdev->vbat = NULL;
++		else
++			return dev_err_probe(&serdev->dev, PTR_ERR(bdev->vbat),
++					     "failed to get vbat supply\n");
++	}
++
++	bdev->vdd = devm_regulator_get_optional(&serdev->dev, "vdd");
++	if (IS_ERR(bdev->vdd)) {
++		if (PTR_ERR(bdev->vdd) == -ENODEV)
++			bdev->vdd = NULL;
++		else
++			return dev_err_probe(&serdev->dev, PTR_ERR(bdev->vdd),
++					     "failed to get vdd supply\n");
++	}
++
++	bdev->enable_gpio = devm_gpiod_get_optional(&serdev->dev, "enable",
++						    GPIOD_OUT_LOW);
++	if (IS_ERR(bdev->enable_gpio))
++		return dev_err_probe(&serdev->dev, PTR_ERR(bdev->enable_gpio),
++				     "failed to get enable gpio\n");
++
++	INIT_WORK(&bdev->tx_work, btcg2900_tx_work);
++	skb_queue_head_init(&bdev->txq);
++
++	hdev = hci_alloc_dev();
++	if (!hdev)
++		return -ENOMEM;
++
++	bdev->hdev = hdev;
++	bdev->hu.hdev = hdev;
++
++	hdev->bus = HCI_UART;
++	hdev->manufacturer = CG2900_MANUFACTURER;
++	hci_set_drvdata(hdev, bdev);
++
++	hdev->open = btcg2900_open;
++	hdev->close = btcg2900_close;
++	hdev->flush = btcg2900_flush;
++	hdev->setup = btcg2900_setup;
++	hdev->shutdown = btcg2900_shutdown;
++	hdev->send = btcg2900_send_frame;
++	hdev->set_bdaddr = btcg2900_set_bdaddr;
++	SET_HCIDEV_DEV(hdev, &serdev->dev);
++
++	hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
++
++	err = hci_register_dev(hdev);
++	if (err) {
++		dev_err(&serdev->dev, "Failed to register HCI device (%d)\n",
++			err);
++		hci_free_dev(hdev);
++		return err;
++	}
++
++	dev_info(&serdev->dev, "ST-Ericsson CG2900 Bluetooth HCI registered\n");
++	return 0;
++}
++
++static void btcg2900_remove(struct serdev_device *serdev)
++{
++	struct btcg2900_dev *bdev = serdev_device_get_drvdata(serdev);
++
++	hci_unregister_dev(bdev->hdev);
++	hci_free_dev(bdev->hdev);
++	if (bdev->serdev_open) {
++		serdev_device_close(bdev->serdev);
++		bdev->serdev_open = false;
++	}
++	btcg2900_power_off(bdev);
++}
++
++static const struct of_device_id btcg2900_of_match[] = {
++	{ .compatible = "stericsson,cg2900-bt" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, btcg2900_of_match);
++
++static struct serdev_device_driver btcg2900_driver = {
++	.probe = btcg2900_probe,
++	.remove = btcg2900_remove,
++	.driver = {
++		.name = "btcg2900",
++		.of_match_table = btcg2900_of_match,
++	},
++};
++
++module_serdev_device_driver(btcg2900_driver);
++
++MODULE_DESCRIPTION("ST-Ericsson CG2900/CG2905/CG2910 Bluetooth serdev driver");
++MODULE_LICENSE("GPL");

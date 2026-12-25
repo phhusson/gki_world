@@ -1,0 +1,72 @@
+# Sony Xperia U (ST25i / kumquat) — Mainline Linux 6.18.67 Bluetooth + Wi-Fi RF Evidence
+# Target: BX9030V0CX (DB8500 v2.2 + AB8500 rev 3.3 + CG2900 PG2 + CW1200 Cut 2.2)
+# Patches:
+#   - 0011-bluetooth-add-stericsson-cg2900-serdev-driver.patch (btcg2900 UART0 serdev driver)
+#   - 0012-asoc-ab8500-codec-keep-clk32kout2-enabled.patch (preserve AB8500 CLK32KOUT2 32.768 kHz clock)
+# Stock firmware loaded read-only from /dev/mmcblk0p10 (/system/etc/firmware):
+#   - CG29XX_0200_0000_patch.fw (21560 bytes)
+#   - CG29XX_0200_0000_settings.fw (1352 bytes)
+#   - wsm_22.bin (97824 bytes), sdd_22.bin (632 bytes)
+# Note: nearby third-party MAC suffixes, BLE names, and Wi-Fi SSIDs are redacted.
+
+=== 1. BLUETOOTH (CG2900 PG2 over UART0 / serial@80120000) ===
+[    0.975272] Bluetooth: Core ver 2.22
+[    0.975343] Bluetooth: HCI device and connection manager initialized
+[    0.975365] Bluetooth: HCI socket layer initialized
+[    0.975382] Bluetooth: L2CAP socket layer initialized
+[    0.975407] Bluetooth: SCO socket layer initialized
+[    1.452558] Bluetooth: HCI UART driver ver 2.3
+[    1.452577] Bluetooth: HCI UART protocol H4 registered
+[    1.463084] btcg2900 serial0-0: ST-Ericsson CG2900 Bluetooth HCI registered
+[   13.054019] EXT4-fs (mmcblk0p10): mounted filesystem da594c53-9beb-f85c-85c5-cedf76546f7a ro with ordered data mode. Quota mode: disabled.
+[   13.359992] Bluetooth: hci0: CG29xx detected: mfr=0x0030 hci_ver=0x06 hci_rev=0x0200 lmp_ver=0x06 lmp_subver=0x0000
+[   13.370013] Bluetooth: hci0: Downloading CG29XX_0200_0000_patch.fw (21560 bytes, mode=cmd-complete)
+[   15.496434] Bluetooth: hci0: Downloading CG29XX_0200_0000_settings.fw (1352 bytes, mode=cmd-complete)
+[   16.210571] Bluetooth: hci0: CG29xx selftest passed (poll 0)
+[   16.210664] Bluetooth: hci0: CG29xx setup completed in 2912 ms
+
+HCI hci0 (id=0): flags=0x00000005 type=3 bdaddr=02:80:E1:AE:60:2E acl=1021x5 sco=0x0
+  features=bfee8dfedbff5b87 tx_bytes=23796 rx_bytes=2028 cmd_tx=127 evt_rx=218
+
+=== BR/EDR INQUIRY (~5s) ===
+BR/EDR inquiry found 3 device(s)
+  BT[1] 00:04:4B:xx:xx:xx class=280424
+  BT[2] 22:22:4B:xx:xx:xx class=380424
+  BT[3] B8:16:5F:xx:xx:xx class=08243c
+
+=== BLE PASSIVE SCAN (4s) ===
+  LE cmd 0x200b complete status=0x00
+  LE cmd 0x200c complete status=0x00
+  BLE[1]  B8:16:5F:xx:xx:xx type=0 ev=0 rssi=-81 dlen=20
+  BLE[2]  34:CD:7C:xx:xx:xx type=1 ev=3 rssi=-34 dlen=31
+  BLE[3]  B0:5E:CD:xx:xx:xx type=0 ev=0 rssi=-55 dlen=30
+  BLE[4]  D8:7A:3B:xx:xx:xx type=0 ev=0 rssi=-64 dlen=26
+  ... (17 total BLE advertising reports in 4s, rssi -34..-88 dBm)
+BLE scan total reports: 17
+
+HCI hci0 (id=0): flags=0x00000005 type=3 bdaddr=02:80:E1:AE:60:2E acl=1021x5 sco=0x0
+  features=bfee8dfedbff5b87 tx_bytes=23822 rx_bytes=3474 cmd_tx=130 evt_rx=243
+
+=== 2. WI-FI (CW1200 Cut 2.2 over SDI1 / mmc@80118000 with CG2900 active) ===
+[   24.344618] cw1200_wlan_sdio: Probe called
+[   24.369366] CW1x00 Cut 2.2 silicon detected.
+[   27.261510] Firmware download completed.
+[   27.272571] CW1200 WSM init done.
+[   27.272571]    Input buffers: 8 x 1632 bytes
+[   27.272571]    Hardware: 261.5
+[   27.272571]    WSM firmware [WSM_A30.02.0395_PTA4W Jun 18 2012 10:13:51], ver: 3002, build: 395,   api: 1044, cap: 0x000B
+[   27.292868] ieee80211 phy1: Selected rate control algorithm 'minstrel_ht'
+[   27.293967] Registered as 'phy1'
+
+=== WIFI ACTIVE SCAN (nl80211 TRIGGER_SCAN / GET_SCAN on wlan0) ===
+wlan0 UP (ifindex=3)
+Triggered Wi-Fi scan, waiting for results...
+Scan completed!
+  AP[ 1] F4:F9:1E:xx:xx:xx  2412 MHz  -76.0 dBm  SSID='<redacted-1>'
+  AP[ 2] 8E:4F:00:xx:xx:xx  2412 MHz  -85.0 dBm  SSID='<redacted-2>'
+  AP[ 3] 58:FC:20:xx:xx:xx  2437 MHz  -55.0 dBm  SSID='<redacted-3>'
+  AP[ 4] 7C:45:D0:xx:xx:xx  2437 MHz  -82.0 dBm  SSID='<redacted-4>'
+  AP[ 5] 3A:07:16:xx:xx:xx  2452 MHz  -66.0 dBm  SSID='<redacted-5>'
+  AP[ 6] DE:00:B0:xx:xx:xx  2452 MHz  -46.0 dBm  SSID='<redacted-6>'
+Total Wi-Fi APs found: 6
+(Zero WSM timeouts, zero kernel warnings, clean watchdog return to 2ndstage fastboot.)

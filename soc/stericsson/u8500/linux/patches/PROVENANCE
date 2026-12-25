@@ -14,6 +14,8 @@ sources:
       - 0008-pinctrl-nomadik-db8500-add-spi3_b_2-3-pin-group.patch
       - 0009-usb-musb-ux500-forbid-runtime-autosuspend.patch
       - 0010-asoc-ab8500-codec-wire-pwm-vibra-supply.patch
+      - 0011-bluetooth-add-stericsson-cg2900-serdev-driver.patch
+      - 0012-asoc-ab8500-codec-keep-clk32kout2-enabled.patch
     note: >-
       Out-of-tree mainline Linux 6.18 patches for ST-Ericsson NovaThor U8500
       (DB8500 + AB8500): calling rxstate() instead of flushing the RX FIFO in
@@ -21,7 +23,14 @@ sources:
       musb-hdrc (where ux500 keeps clocks on and runtime resume's context
       restore clobbers active FunctionFS endpoints after 500 ms idle),
       wiring Main Supply and AB8500_PWMGENCONF1 PWMxCTRL/P/N enable bits into
-      ab8500-codec's PWMGEN1/PWMGEN2 DAPM vibrator paths,
+      ab8500-codec's PWMGEN1/PWMGEN2 DAPM vibrator paths, adding a mainline
+      serdev Bluetooth HCI H:4 driver (btcg2900) for ST-Ericsson CG2900/CG2905/
+      CG2910 controllers over UART0 (power-on reset, autobaud HCI Reset, chip
+      identification, patch + static settings firmware upload, BD_ADDR FS
+      store, system reset, selftest polling, and power-off), preserving
+      AB8500's 32.768 kHz CLK32KOUT2 output (CLK32KOUT2DIS=0) during
+      ab8500_audio_init_audioblock() because it supplies the CG2900/CW1200
+      connectivity combo's 32 kHz clock on U8500 boards,
       disabling AB8500 HOST_EN probe pulse + enabling peripheral PHY when
       VBUSDET is present at boot, masking Rt in ARM_ERRATA_764319's
       debug_oslsr_hook, skipping redundant PRCMU SYSCLK wait when the

@@ -1,0 +1,26 @@
+diff --git a/sound/soc/codecs/ab8500-codec.c b/sound/soc/codecs/ab8500-codec.c
+index a3197d0a9..f4a05268c 100644
+--- a/sound/soc/codecs/ab8500-codec.c
++++ b/sound/soc/codecs/ab8500-codec.c
+@@ -1531,13 +1531,17 @@ static int ab8500_audio_init_audioblock(struct snd_soc_component *component)
+ 
+ 	dev_dbg(component->dev, "%s: Enter.\n", __func__);
+ 
+-	/* Reset the audio registers and disable the unused 32 kHz output. */
+-	status = ab8500_sysctrl_write(AB8500_STW4500CTRL3, mask,
+-				      AB8500_STW4500CTRL3_CLK32KOUT2DIS);
++	/*
++	 * Reset the audio registers while keeping CLK32KOUT2 enabled
++	 * (CLK32KOUT2DIS = 0), as it feeds the 32.768 kHz sleep/reference
++	 * clock to the CG2900/CW1200 connectivity combo on U8500 boards.
++	 */
++	status = ab8500_sysctrl_write(AB8500_STW4500CTRL3, mask, 0);
+ 	if (status < 0)
+ 		return status;
+ 
+-	return ab8500_sysctrl_write(AB8500_STW4500CTRL3, mask, mask);
++	return ab8500_sysctrl_write(AB8500_STW4500CTRL3, mask,
++				    AB8500_STW4500CTRL3_RESETAUDN);
+ }
+ 
+ static int ab8500_audio_setup_mics(struct snd_soc_component *component,
