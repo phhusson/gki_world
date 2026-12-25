@@ -218,6 +218,14 @@ All three Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
   `RMS = 4.074 m/s^2`** (`p2p = 688,364,1032` LSB, **60x** baseline) ->
   Vibra 2 ON `RMS = 0.074 m/s^2` (confirming motor is wired to `Vibra 1` only)
   -> clean return to quiet baseline on disable.
+- **Microphone capture verification** (`device/sony/kumquat/evidence/linux-6.18-mic.txt`):
+  captured live `48 kHz` `S16_LE` mono PCM over `MSP3` (`/dev/snd/pcmC0D1c`)
+  with `Mic 1a or 1b Select = Mic 1b`, `AD3 Source Select = Mic 1`,
+  `Digital Interface AD To Slot 0 Map = AD_OUT3`, `Mic 1 = 28` (+28 dB),
+  `Mic Master Volume = 48` (+16 dB), `Mic High Pass Switch = 1`. A 5-second
+  recording (`240000` frames, `rms = 146.8` / `-47.0 dBFS`, `peak = 3009`)
+  cleanly captured ambient room audio (steady broadband AC noise, 1 Hz clock
+  ticks, and a transient tap at `1.08 s`).
 
 ## LEDs (AS3676 12-Channel RGB Illumination Bar + TI LM3561 Flash/Torch)
 
