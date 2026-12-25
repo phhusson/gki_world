@@ -221,6 +221,37 @@
 	};
 
 	/*
+	 * Dedicated camera sensor I2C bus on GPIO8 (SDA) / GPIO9 (SCL) via
+	 * bit-banged i2c-gpio so I2C2 on GPIO10/11 stays active for sensors,
+	 * backlight, proximity, and flash.
+	 */
+	i2c-cam {
+		compatible = "i2c-gpio";
+		sda-gpios = <&gpio0 8 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&gpio0 9 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <5>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_i2c_default_mode>;
+
+		camera@3d {
+			compatible = "aptina,mt9v115";
+			reg = <0x3d>;
+			clocks = <&clkout_clk DB8500_CLKOUT_2 DB8500_CLKOUT_SRC_SYSCLK 2>;
+			clock-names = "xclk";
+			vddcsi-supply = <&ab8500_ldo_ana_reg>;
+			power-gpios = <&gpio2 0 GPIO_ACTIVE_HIGH>, /* GPIO64_F3 */
+				      <&gpio2 3 GPIO_ACTIVE_HIGH>, /* GPIO67_G2 */
+				      <&gpio2 1 GPIO_ACTIVE_HIGH>, /* GPIO65_F1 */
+				      <&gpio0 5 GPIO_ACTIVE_HIGH>; /* GPIO5_AG6 */
+			standby-gpios = <&gpio4 14 GPIO_ACTIVE_HIGH>; /* GPIO142_C11 */
+			pinctrl-names = "default";
+			pinctrl-0 = <&cam_front_default_mode>;
+		};
+	};
+
+	/*
 	 * Hardware keypad (Volume Down/Up, Camera half/full shutter).
 	 * On kumquat all 4 keys share SKE column 6 (GPIO158) with rows 1, 2,
 	 * 5, and 6 (GPIO163, GPIO162, GPIO155, GPIO154).
@@ -764,6 +795,31 @@
 			kumquat_cfg1 {
 				pins = "GPIO6_AF6"; /* LM3561 HW reset/enable */
 				ste,config = <&gpio_out_lo>;
+			};
+		};
+	};
+
+	camera {
+		cam_i2c_default_mode: cam_i2c_default {
+			kumquat_cfg1 {
+				pins = "GPIO8_AD5", "GPIO9_AE4"; /* Camera I2C SDA/SCL */
+				ste,config = <&gpio_in_pu>;
+			};
+		};
+
+		cam_front_default_mode: cam_front_default {
+			default_mux {
+				function = "clkout";
+				groups = "clkout2_a_1"; /* GPIO228_AJ6: 19.2 MHz MCLK */
+			};
+			kumquat_cfg1 {
+				pins = "GPIO5_AG6", "GPIO64_F3",
+				       "GPIO65_F1", "GPIO67_G2";
+				ste,config = <&gpio_out_lo>;
+			};
+			kumquat_cfg2 {
+				pins = "GPIO142_C11"; /* Secondary camera STANDBY */
+				ste,config = <&gpio_out_hi>;
 			};
 		};
 	};

@@ -374,6 +374,33 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
   zero faults) and 64 ms flash strobe (`73.6 mA`, hardware auto-terminated
   with `strobe=0`), followed by clean return to 2ndstage fastboot.
 
+## Front Camera (`Aptina MT9V115` VGA YUV422 MIPI CSI-2)
+
+- **Sensor (`5-003d`, `0005-media-i2c-add-aptina-mt9v115-sensor.patch`)**:
+  - `device/sony/kumquat/linux/board.dts` exposes the dedicated camera I2C bus
+    on `GPIO8_AD5` (SDA) / `GPIO9_AE4` (SCL) via `i2c-gpio` (`i2c-5`, keeping
+    Nomadik `I2C2` on `GPIO10/11` uninterrupted), wires `PRCMU CLKOUT2`
+    (`ab8500_sysclk / 2 = 19.2 MHz`) on `GPIO228_AJ6` (`clkout2_a_1`),
+    `vddcsi-supply = <&ab8500_ldo_ana_reg>`, the 4 active-high camera LDO
+    enable GPIOs (`GPIO64`, `GPIO67`, `GPIO65`, `GPIO5`), and standby GPIO
+    `GPIO142_C11`.
+  - `drivers/media/i2c/mt9v115.c` implements a mainline V4L2 subdev for the
+    Aptina MT9V115 (`VGA 640x480`, `QVGA 320x240`, `QCIF 176x144`,
+    `MEDIA_BUS_FMT_UYVY8_2X8`, 1-lane 178 Mbps MIPI CSI-2) with runtime PM
+    power sequencing and a standalone `stream` sysfs test attribute.
+- **Live verification (`device/sony/kumquat/evidence/linux-6.18-camera-front.txt`)**:
+  probed `mt9v115 5-003d: detected Aptina MT9V115 (id=0x2284, module=SEMCO,
+  xclk=19200000 Hz)` concurrently with all 5 `I2C2` devices, locked the
+  `19.2 MHz -> 178 Mbps` PLL, exited standby, configured `640x480` YUV422,
+  started and stopped MIPI CSI-2 streaming via the sensor MCU (`0x8400 =
+  0x02/0x01 -> 0x00`), and powered down cleanly via runtime PM.
+- **Capture bridge status**: DB8500's MIPI CSI-2 ports (`CSI0`/`CSI1`) feed
+  into the SIA block (`0xa0200000`), which has no mainline V4L2 receiver
+  driver or public register map (stock Android loads 64-bit ST MMDSP VLIW
+  firmware `ext_ispctl.elf4nmf` + `ext_grab.elf4nmf` via `nmf-cm` + `mmio` +
+  `hwmem`); capturing frames to `/dev/video0` requires either porting `nmf-cm`
+  or reverse-engineering SIA's IPP/CSI-2/STBUS DMA registers.
+
 ## Hardware-Specific Fixes (`soc/stericsson/u8500/linux/patches/`)
 
 1. **`0001-musb-gadget-deliver-pending-rx-packet-on-ep-restart.patch`**:

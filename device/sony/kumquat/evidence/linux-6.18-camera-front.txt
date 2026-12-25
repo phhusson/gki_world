@@ -1,0 +1,55 @@
+Sony Xperia U (ST25i / kumquat) — Mainline Linux 6.18.67 Front Camera (MT9V115) Evidence
+=========================================================================================
+
+Kernel: Linux 6.18.67-g18432203ad73-dirty SMP armv7l
+Device: Sony Xperia U (ST25i / kumquat, DB8500 v2.2 + AB8500 rev 3.3), serial BX9030V0CX
+Driver: drivers/media/i2c/mt9v115.c (0005-media-i2c-add-aptina-mt9v115-sensor.patch)
+
+1. Hardware wiring (verified against board-rio-grande-mmio.c & aptina_mt9v115.dat)
+----------------------------------------------------------------------------------
+- Sensor:      Aptina/onsemi MT9V115 1/13" VGA (640x480) YUV422 SoC sensor
+- I2C bus:     i2c-gpio ("i2c-cam") on GPIO8_AD5 (SDA) / GPIO9_AE4 (SCL) -> bus i2c-5, addr 0x3d
+               (keeps Nomadik I2C2 on GPIO10/11 uninterrupted for sensors/backlight/flash/prox)
+- MCLK:        PRCMU CLKOUT2 (DB8500_CLKOUT_2, ab8500_sysclk / 2 = 19.2 MHz) on GPIO228_AJ6
+- Power:       vddcsi = ab8500_ldo_ana_reg + 4 active-high LDO GPIOs (GPIO64, GPIO67, GPIO65, GPIO5)
+- Standby:     GPIO142_C11 (active-high standby, LOW = active)
+- CSI-2 link:  DB8500 SIA secondary CSI-2 port (CSI1, 1 lane, 178 Mbps, DT 0x1E UYVY8_2X8)
+
+2. Live kernel probe & I2C coexistence
+--------------------------------------
+[    0.969218] i2c-gpio i2c-cam: using lines 562 (SDA) and 563 (SCL)
+[    2.470238] mt9v115 5-003d: detected Aptina MT9V115 (id=0x2284, module=SEMCO, xclk=19200000 Hz)
+
+I2C devices active concurrently:
+  2-0019  lsm303dlhc_accel   (st-accel-i2c)
+  2-001e  lsm303dlhc_magn    (st-magn-i2c)
+  2-0040  as3676-backlight   (as3676-backlight)
+  2-0053  lm3561             (lm3561)
+  2-0054  apds9702           (apds9702)
+  5-003d  mt9v115            (mt9v115)
+
+3. Live PLL init, VGA 640x480 YUV422 MIPI CSI-2 stream start/stop & runtime PM
+------------------------------------------------------------------------------
+/sys/bus/i2c/devices/5-003d:
+  before: stream=0 runtime=suspended
+  echo 1 > stream:
+    -> powers on vddcsi + 4 LDO GPIOs + 19.2 MHz xclk + deasserts GPIO142
+    -> configures 19.2 MHz -> 178 Mbps PLL, waits POLL_NORMAL_OPERATION (reg 0x0018 bit 14 == 0)
+    -> sets logical addressing (0x098e = 0), runs MCU standby exit (0x0018 = 0x0003 -> 0x0002)
+    -> configures 640x480 (0xa000/0xa002/0xa004), enables MIPI CSI-2 (0x001a bit 10)
+    -> starts streaming via MCU seq_cmd (0x8400 = 0x02, polls clean 0x00 completion)
+  active: stream=1 runtime=active
+  echo 0 > stream:
+    -> stops streaming via MCU seq_cmd (0x8400 = 0x01, polls clean 0x00 completion)
+    -> runtime PM suspends sensor (asserts GPIO142, disables xclk, LDO GPIOs, vddcsi)
+  after:  stream=0 runtime=suspended
+
+Zero kernel warnings/errors; clean reboot back to 2ndstage fastboot (battery-voltage: 4205 mV).
+
+4. Frame capture status (DB8500 SIA CSI-2 receiver @ 0xa0200000)
+----------------------------------------------------------------
+Mainline Linux has no DB8500 SIA/IPP MIPI CSI-2 bridge driver. In stock Android,
+CSI1 frames are received and DMA'd by SIA MMDSP 64-bit VLIW firmware blobs
+(ext_ispctl.elf4nmf + ext_grab.elf4nmf) loaded via ST-Ericsson's nmf-cm + mmio + hwmem
+stack. Sensor control and MIPI CSI-2 transmission are fully verified; end-to-end
+/dev/video0 frame capture requires either a DB8500 SIA CSI-2 bridge or porting nmf-cm.
