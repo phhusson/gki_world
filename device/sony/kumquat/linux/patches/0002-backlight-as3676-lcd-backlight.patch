@@ -2,8 +2,9 @@ From: gki_world <gki_world@local>
 Subject: [PATCH] backlight: add ams AS3676 I2C LCD backlight and 12-channel RGB LED driver
 
 Add an I2C driver for the ams AS3676 step-up DCDC + CURR6 LCD backlight
-and all 12 RGB LED channels (notification RGB + 3-zone illumination bar)
-used on Sony Xperia U (ST25i / kumquat) at I2C2 0x40.
+(DCDC_CTRL1=0xc2, DCDC_CTRL2=0x8c) and all 12 RGB LED channels (notification
+RGB + 3-zone illumination bar) used on Sony Xperia U (ST25i / kumquat) at
+I2C2 0x40.
 
 Signed-off-by: gki_world <gki_world@local>
 ---
@@ -38,10 +39,10 @@ index dfbb169bf..438e884c2 100644
  obj-$(CONFIG_BACKLIGHT_LED)		+= led_bl.o
 diff --git a/drivers/video/backlight/as3676_bl.c b/drivers/video/backlight/as3676_bl.c
 new file mode 100644
-index 000000000..5a67a85f0
+index 000000000..32ddc1955
 --- /dev/null
 +++ b/drivers/video/backlight/as3676_bl.c
-@@ -0,0 +1,421 @@
+@@ -0,0 +1,426 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ams AS3676 I2C LCD backlight and 12-channel RGB LED driver.
@@ -76,8 +77,9 @@ index 000000000..5a67a85f0
 +#define AS3676_REG_CURR43_CURRENT	0x15
 +#define AS3676_REG_PATTERN_CTRL		0x18
 +#define AS3676_REG_DCDC_CTRL1		0x21
-+#define AS3676_DCDC_VTUNING_SHIFT	3
-+#define AS3676_DCDC_VTUNING_MASK	0x18
++#define AS3676_REG_DCDC_CTRL2		0x22
++#define AS3676_DCDC_CTRL1_DEFAULT	0xc2
++#define AS3676_DCDC_CTRL2_DEFAULT	0x8c
 +#define AS3676_REG_CP_CTRL		0x23
 +#define AS3676_CP_AUTO_ON		BIT(6)
 +#define AS3676_REG_CP_MODE_SW1		0x24
@@ -139,7 +141,6 @@ index 000000000..5a67a85f0
 +	struct mutex lock;
 +	struct backlight_device *bl;
 +	u32 bl_max_current_ua;
-+	u32 step_up_vtuning;
 +	u16 dcdc_mask;
 +	unsigned int num_leds;
 +	struct as3676_led leds[AS3676_NUM_CHANNELS];
@@ -386,20 +387,25 @@ index 000000000..5a67a85f0
 +	chip->client = client;
 +	mutex_init(&chip->lock);
 +	chip->bl_max_current_ua = AS3676_DEFAULT_MAX_CURRENT_UA;
-+	chip->step_up_vtuning = 18;
 +
 +	of_property_read_u32(dev->of_node, "led-max-microamp",
 +			     &chip->bl_max_current_ua);
-+	of_property_read_u32(dev->of_node, "ams,step-up-vtuning",
-+			     &chip->step_up_vtuning);
 +
 +	if (chip->bl_max_current_ua > AS3676_FULL_SCALE_UA)
 +		chip->bl_max_current_ua = AS3676_FULL_SCALE_UA;
 +	chip->bl_max_current_ua = (chip->bl_max_current_ua / 150) * 150;
 +
-+	ret = as3676_modify_reg(client, AS3676_REG_DCDC_CTRL1,
-+				AS3676_DCDC_VTUNING_MASK,
-+				chip->step_up_vtuning << AS3676_DCDC_VTUNING_SHIFT);
++	/*
++	 * Configure step-up DCDC boost + CURR6 feedback (matches Sony's
++	 * leds-as3676.c; default 0x10/0x04 leaves CURR6 in low-voltage
++	 * starvation with reg 0x2a = 0x80 on Sony Xperia U).
++	 */
++	ret = i2c_smbus_write_byte_data(client, AS3676_REG_DCDC_CTRL1,
++					AS3676_DCDC_CTRL1_DEFAULT);
++	if (ret)
++		return ret;
++	ret = i2c_smbus_write_byte_data(client, AS3676_REG_DCDC_CTRL2,
++					AS3676_DCDC_CTRL2_DEFAULT);
 +	if (ret)
 +		return ret;
 +

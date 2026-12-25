@@ -82,21 +82,26 @@ bring up the full AB8500 battery management stack (`ab8500_charger`, `ab8500_fg`
 
 - `device/sony/kumquat/linux/patches/0001-drm-panel-renesas-r61408-seiko-rb443.patch`
   adds a mainline DRM MIPI-DSI panel driver (`drivers/gpu/drm/panel/panel-renesas-r61408.c`)
-  for the 480x854 FWVGA command-mode Seiko RB443 panel (2 lanes, RGB888,
-  420.16 MHz HS / 19.2 MHz LP, `GPIO16` active-low reset, `V-DISPLAY` 2.8 V
-  on `ab8500_ldo_aux1_reg`, external TE on `GPIO68_LCD_VSI0`).
+  for the 480x854 FWVGA command-mode Renesas R61408 panels (Seiko RB443,
+  Sony L5F31178, Samsung LMS347TF01, auto-selected via MIPI DCS `0xA1` DDB
+  read; 2 lanes, RGB888, 420.16 MHz HS / 19.2 MHz LP, `GPIO16` active-low
+  reset, `V-DISPLAY` 2.8 V on `ab8500_ldo_aux1_reg`, external TE on
+  `GPIO68_LCD_VSI0`).
 - `device/sony/kumquat/linux/patches/0002-backlight-as3676-lcd-backlight.patch`
-  adds an I2C backlight driver (`drivers/video/backlight/as3676_bl.c`) for the
-  ams AS3676 on I2C2 (`0x80128000`) at `0x40` (`ID1=0xae ID2=0x52`, CURR6 +
-  step-up DCDC, `20 mA` max, `step_up_vtuning=18`).
+  adds an I2C backlight + 12-channel RGB LED driver (`drivers/video/backlight/as3676_bl.c`)
+  for the ams AS3676 on I2C2 (`0x80128000`) at `0x40` (`ID1=0xae ID2=0x52`,
+  `CURR6` + step-up DCDC configured with `DCDC_CTRL1=0xc2` / `DCDC_CTRL2=0x8c`
+  matching Sony's `leds-as3676.c`, `20 mA` max).
 - `device/sony/kumquat/linux/board.dts` sets `assigned-clocks` on `mcde@a0350000`
   (`PRCMU_TVCLK=38.4 MHz`, `PRCMU_HDMICLK=33.28 MHz`, `PRCMU_PLLDSI=840.32 MHz`)
   since S1Boot leaves `TVCLK` at 19.2 MHz in fastboot mode.
-- Verified live in `device/sony/kumquat/evidence/linux-6.18-display.txt`:
-  `as3676-backlight 2-0040`, `mcde` HW rev 3.0, `card0-DSI-1` (`480x854`
-  connected/enabled), `fb0: mcdedrmfb` (`480x854`, 32 bpp), exact DSI0 LP/HS
-  clocks (`19.2 MHz` / `420.16 MHz`), 595 MCDE TE/VSYNC interrupts, RGBW test
-  bars drawn to `/dev/fb0`, and clean 11 s watchdog recovery to 2ndstage.
+- Visually and hardware verified live in `device/sony/kumquat/evidence/linux-6.18-display.txt`:
+  panel DDB reads `93 87 01 01` (Seiko RB443), post-init DCS reads
+  `pwr=0x1c pix=0x77 sig=0x80 diag=0x40 err=0`, `fb0: mcdedrmfb` (`480x854`,
+  32 bpp) renders visibly to the screen at boot with `as3676-backlight`
+  automatically lit (`0x21=0xc2`, `0x22=0x8c`, `0x2a=0x00` zero low-voltage
+  starvation across `64 -> 180 -> 255 -> 0 -> 180` sweep), exact DSI0 LP/HS
+  clocks (`19.2 MHz` / `420.16 MHz`), and `413` MCDE TE/VSYNC interrupts.
 
 ## Sensors (`I2C2` / `i2c@80128000`)
 
