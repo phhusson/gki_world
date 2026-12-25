@@ -44,7 +44,18 @@
 		 * and hwmem (0x0a100000..0x0e800000, 71 MiB) in stock iomem.
 		 */
 		issw_hwmem@a000000 {
-			reg = <0x0a000000 0x04800000>;
+			reg = <0x0a000000 0x01000000>;
+			no-map;
+		};
+
+		sia_dma_pool: sia-dma@b000000 {
+			compatible = "shared-dma-pool";
+			reg = <0x0b000000 0x01000000>;
+			no-map;
+		};
+
+		hwmem_rest@c000000 {
+			reg = <0x0c000000 0x02800000>;
 			no-map;
 		};
 
@@ -248,6 +259,14 @@
 			standby-gpios = <&gpio4 14 GPIO_ACTIVE_HIGH>; /* GPIO142_C11 */
 			pinctrl-names = "default";
 			pinctrl-0 = <&cam_front_default_mode>;
+
+			port {
+				mt9v115_out: endpoint {
+					remote-endpoint = <&sia_csi1_in>;
+					data-lanes = <1>;
+					link-frequencies = /bits/ 64 <89000000>;
+				};
+			};
 		};
 	};
 
@@ -377,6 +396,30 @@
 		usb_per5@a03e0000 {
 			dr_mode = "peripheral";
 			status = "okay";
+		};
+
+		/* Blobless DB8500 SIA MIPI CSI-2 / IPP / DMA_OUT V4L2 capture. */
+		camera-rx@a0254000 {
+			compatible = "stericsson,db8500-sia-csi2";
+			reg = <0xa0254000 0x1000>,
+			      <0xa025f000 0x1000>;
+			reg-names = "sia", "itremap";
+			memory-region = <&sia_dma_pool>;
+			clocks = <&prcmu_clk PRCMU_BMLCLK>,
+				 <&prcmu_clk PRCMU_IPI2CCLK>;
+			clock-names = "bml", "ipi2c";
+			sia-mmdsp-supply = <&db8500_sia_mmdsp_reg>;
+			sia-pipe-supply = <&db8500_sia_pipe_reg>;
+			esram12-supply = <&db8500_esram12_reg>;
+			esram34-supply = <&db8500_esram34_reg>;
+			status = "okay";
+
+			port {
+				sia_csi1_in: endpoint {
+					remote-endpoint = <&mt9v115_out>;
+					data-lanes = <1>;
+				};
+			};
 		};
 
 		/* ST-Ericsson NMF Component Manager (SIA/SVA MMDSP). */

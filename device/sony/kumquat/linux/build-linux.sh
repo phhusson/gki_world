@@ -94,7 +94,7 @@ for sym in ARCH_U8500 SMP SERIAL_AMBA_PL011 SERIAL_AMBA_PL011_CONSOLE \
 	PHONET UX500_SHRM UX500_TEE \
 	LEDS_CLASS LEDS_CLASS_FLASH LEDS_LM3561 \
 	LEDS_TRIGGER_TIMER LEDS_TRIGGER_HEARTBEAT \
-	I2C_GPIO VIDEO_DEV VIDEO_MT9V115; do
+	I2C_GPIO VIDEO_DEV VIDEO_MT9V115 VIDEO_U8500_SIA_CSI2; do
 	grep -q "^CONFIG_$sym=y" "$KERNEL/.config" || {
 		echo "config check: CONFIG_$sym=y missing" >&2
 		exit 1
@@ -156,6 +156,9 @@ cp "$TMP/nmf-cm/u8500_cm.ko" "$TMP/root/lib/modules/u8500_cm.ko"
 	-I"$ROOT/soc/stericsson/u8500/linux/nmf-cm" \
 	-o "$TMP/root/bin/sia-grab" \
 	"$ROOT/soc/stericsson/u8500/linux/camera/sia-grab.c"
+"$CC" -static -O2 -Wall -Wextra -s \
+	-o "$TMP/root/bin/v4l2-grab" \
+	"$ROOT/soc/stericsson/u8500/linux/camera/v4l2-grab.c"
 
 cp "$ALPINE_DIR/bin/busybox" "$TMP/root/bin/busybox"
 cp "$ALPINE_DIR/lib/ld-musl-armhf.so.1" "$TMP/root/lib/ld-musl-armhf.so.1"

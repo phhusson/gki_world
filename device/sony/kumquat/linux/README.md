@@ -406,6 +406,23 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     DT `0x1e` YUV422) while MT9V115 holds LP-11, arms `ext_grab.execute(pipe=4)`,
     and triggers MT9V115 HS streaming to capture a verified 640x480 UYVY VGA
     frame (`614400` bytes) with zero kernel warnings.
+- **Blobless mainline V4L2 SIA CSI-2 capture (`0018-media-platform-add-u8500-sia-csi2-capture-driver.patch`, `camera/v4l2-grab.c`)**:
+  - `drivers/media/platform/st/u8500-sia/u8500-sia-csi2.c` (`stericsson,db8500-sia-csi2`,
+    `camera-rx@a0254000`, 16 MiB `shared-dma-pool` at `0x0b000000`) binds
+    `mt9v115 5-003d` via `v4l2-async` + OF graph endpoints, registers
+    `/dev/video0` and `/dev/media0`, and drives the DB8500 SIA peripheral
+    registers directly from ARM MMIO — **zero MMDSP firmware, zero `u8500_cm`**.
+  - Sequence: enables `db8500-sia-mmdsp` + `db8500-sia-pipe` EPODs, `bmlclk` +
+    `ipi2cclk`, clears `SIA_TIMER_ITC` (`0xa025bc00`), un-gates SIA internal
+    peripheral clocks (`0xA008` / ARM `0xa0254010 = 0xFFFF`), soft-inits SIA
+    top (`0xA000 = 2`), programs STBus plug clients (`0xA32B..0xA35C`), runs
+    D-PHY compensation (`0xA404/0xA405`) while MT9V115 holds LP-11 via
+    `s_power(1)`, configures 1-lane `CSI1` (`UI_X4 = 22`, D-PHY v0.81b,
+    `DT0`/`PIXW`), arms `DMA_OUT` ch 11 (`0x0800`) + IPP Sensor Direct
+    (`0xA469 = 1`), and streams frames to `vb2-dma-contig` buffers.
+  - Verified live with `/bin/v4l2-grab` capturing clean 640×480 VGA (`614400` B,
+    15 frames, AE converged) and 320×240 QVGA (`153600` B, 8 frames) UYVY
+    images back-to-back with zero kernel warnings.
 
 ## Hardware-Specific Fixes (`soc/stericsson/u8500/linux/patches/`)
 
@@ -491,7 +508,12 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     `lima_devfreq_init()` when `regulator_count_voltages(ldev->regulator) > 0`,
     allowing frequency-only GPU `devfreq` on switch-only power domains such as
     DB8500's `db8500_sga_reg` EPOD.
-18. **CoreSight disabled in `board.dts`**:
+18. **`0018-media-platform-add-u8500-sia-csi2-capture-driver.patch`**:
+    Adds the blobless mainline V4L2/videobuf2/media-controller capture driver
+    `drivers/media/platform/st/u8500-sia/u8500-sia-csi2.c` driving DB8500 SIA
+    IPP `CSI1` + Sensor Direct + STBus Plug + `DMA_OUT` directly from ARM MMIO
+    without MMDSP firmware or `u8500_cm`.
+19. **CoreSight disabled in `board.dts`**:
    `ptm@801ae000`, `ptm@801af000`, `funnel@801a6000`, `replicator`,
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID
