@@ -386,8 +386,17 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     `GPIO142_C11`.
   - `drivers/media/i2c/mt9v115.c` implements a mainline V4L2 subdev for the
     Aptina MT9V115 (`VGA 640x480`, `QVGA 320x240`, `QCIF 176x144`,
-    `MEDIA_BUS_FMT_UYVY8_2X8`, 1-lane 178 Mbps MIPI CSI-2) with runtime PM
+    `MEDIA_BUS_FMT_UYVY8_2X8`, `MEDIA_BUS_FMT_SGRBG10_1X10`,
+    `MEDIA_BUS_FMT_SGRBG8_1X8`, 1-lane 178 Mbps MIPI CSI-2) with runtime PM
     power sequencing and a standalone `stream` sysfs test attribute.
+    - `UYVY8_2X8`: normal IFP YUV422 (`0x332e=0x0000`, `0x3330=0x0000`, CSI-2 `DT=0x1e`).
+    - `SGRBG10_1X10`: unprocessed 10-bit sensor-core raw Bayer bypass
+      (`0x332e=0x0000`, `0x3330=0x0200`, 640×480, Aptina 8+2 `[D9..D2, D1..D0]`
+      over CSI-2 `DT=0x1e`; `u8500-sia-csi2` unpacks in-place in a `work_struct`
+      to standard little-endian 16-bit `V4L2_PIX_FMT_SGRBG10` / `BA10`, `0..1023`).
+    - `SGRBG8_1X8`: 8-bit Bayer (`0x332e=0x0040`, `0x3330=0x0000` before
+      `0x8400=0x02`; MT9V115 MCU automatically configures `0x3c40=0xa834`
+      `DT=0x2a` and `0x3c46=width`).
 - **Live verification (`device/sony/kumquat/evidence/linux-6.18-camera-front.txt`)**:
   probed `mt9v115 5-003d: detected Aptina MT9V115 (id=0x2284, module=SEMCO,
   xclk=19200000 Hz)` concurrently with all 5 `I2C2` devices, locked the
@@ -420,9 +429,14 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     `s_power(1)`, configures 1-lane `CSI1` (`UI_X4 = 22`, D-PHY v0.81b,
     `DT0`/`PIXW`), arms `DMA_OUT` ch 11 (`0x0800`) + IPP Sensor Direct
     (`0xA469 = 1`), and streams frames to `vb2-dma-contig` buffers.
-  - Verified live with `/bin/v4l2-grab` capturing clean 640×480 VGA (`614400` B,
-    15 frames, AE converged) and 320×240 QVGA (`153600` B, 8 frames) UYVY
-    images back-to-back with zero kernel warnings.
+  - Verified live with `/bin/v4l2-grab` capturing clean 640×480 `RAW10`
+    (`V4L2_PIX_FMT_SGRBG10` `BA10`, `614400` B, 15 frames, true `0..1023`
+    linear `GRBG` Bayer bypassing IFP LSC/AWB/DPC), 640×480 `RAW8`
+    (`V4L2_PIX_FMT_SGRBG8` `GRBG`, `DT=0x2a`, `307200` B, 15 frames),
+    640×480 `UYVY` (`614400` B, 15 frames, AE converged), and 320×240 QVGA
+    `UYVY` (`153600` B, 8 frames) back-to-back with zero kernel warnings.
+    A scratch VBLANK drop buffer (`drop_paddr`) keeps IPP SD frame-locked on
+    userspace buffer underruns so slow consumers never stall.
 
 ## Hardware-Specific Fixes (`soc/stericsson/u8500/linux/patches/`)
 

@@ -1,17 +1,3 @@
-From: gki_world <gki_world@local>
-Subject: [PATCH] media: platform: add blobless DB8500 SIA MIPI CSI-2 V4L2 capture driver
-
-Add a standalone mainline V4L2/videobuf2/media-controller capture driver
-for the ST-Ericsson NovaThor U8500 (DB8500) Smart Imaging Accelerator
-(SIA) Image Pre-Processor (IPP) secondary CSI-2 receiver (CSI1), Sensor
-Direct (SD) pipe, STBus plug, and DMA_OUT engine.
-
-Drives the SIA peripheral registers directly from ARM MMIO (enabling SIA
-internal peripheral clocks via DSP 0xA008 / ARM 0xa0254010 = 0xFFFF,
-initializing STBus plug clients 0xA32B..0xA35C, calibrating D-PHY while
-the sensor holds LP-11, and streaming via DMA_OUT channel 11/15) without
-loading MMDSP firmware or u8500_cm.
-
 diff --git a/drivers/media/platform/st/Kconfig b/drivers/media/platform/st/Kconfig
 index b29c258ea..039be69db 100644
 --- a/drivers/media/platform/st/Kconfig
@@ -57,10 +43,10 @@ index 000000000..817215449
 +obj-$(CONFIG_VIDEO_U8500_SIA_CSI2) += u8500-sia-csi2.o
 diff --git a/drivers/media/platform/st/u8500-sia/u8500-sia-csi2.c b/drivers/media/platform/st/u8500-sia/u8500-sia-csi2.c
 new file mode 100644
-index 000000000..e3f1c640f
+index 000000000..d21653ae0
 --- /dev/null
 +++ b/drivers/media/platform/st/u8500-sia/u8500-sia-csi2.c
-@@ -0,0 +1,1058 @@
+@@ -0,0 +1,1189 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ST-Ericsson NovaThor U8500 (DB8500) SIA MIPI CSI-2 / IPP / DMA_OUT
@@ -84,6 +70,7 @@ index 000000000..e3f1c640f
 +#include <linux/platform_device.h>
 +#include <linux/regulator/consumer.h>
 +#include <linux/spinlock.h>
++#include <linux/workqueue.h>
 +
 +#include <media/media-device.h>
 +#include <media/v4l2-async.h>
@@ -127,6 +114,7 @@ index 000000000..e3f1c640f
 +
 +/* STBus Plug */
 +#define SIA_REG_STBUS_PLUG_EN		0xa360
++#define SIA_REG_STBUS_PLUG_DIS		0xa361
 +
 +/* IPP (Image Pre-Processor) & MIPI CSI-2 receiver */
 +#define SIA_REG_IPP_CTRL		0xa400
@@ -174,6 +162,7 @@ index 000000000..e3f1c640f
 +	u16 sd_pipe_mode;
 +	u16 dma_fmt_ctrl;
 +	bool bstream_mode;
++	bool unpack_8plus2;
 +};
 +
 +static const struct u8500_sia_fmt u8500_sia_formats[] = {
@@ -187,28 +176,24 @@ index 000000000..e3f1c640f
 +		.sd_pipe_mode = 4,
 +		.dma_fmt_ctrl = 1,
 +		.bstream_mode = false,
++		.unpack_8plus2 = false,
 +	},
 +	{
-+		.fourcc = V4L2_PIX_FMT_SGRBG10P,
-+		.mbus_code = MEDIA_BUS_FMT_SGRBG10_1X10,
-+		.csi_dt = 0x2b,
-+		.csi_pixw = 10,
-+		.bpp_num = 5,
-+		.bpp_den = 4,
-+		.sd_pipe_mode = 4,
-+		.dma_fmt_ctrl = 1,
-+		.bstream_mode = true,
-+	},
-+	{
++		/*
++		 * Aptina MT9V115 uncompressed 10-bit raw Bayer bypass streams
++		 * 8+2 pairs [D9..D2, 000000_D1_D0] over CSI-2 DT 0x1E (2 B/px),
++		 * unpacked in-place to standard LE 16-bit V4L2_PIX_FMT_SGRBG10.
++		 */
 +		.fourcc = V4L2_PIX_FMT_SGRBG10,
 +		.mbus_code = MEDIA_BUS_FMT_SGRBG10_1X10,
-+		.csi_dt = 0x2b,
-+		.csi_pixw = 10,
++		.csi_dt = 0x1e,
++		.csi_pixw = 8,
 +		.bpp_num = 2,
 +		.bpp_den = 1,
 +		.sd_pipe_mode = 4,
 +		.dma_fmt_ctrl = 1,
 +		.bstream_mode = false,
++		.unpack_8plus2 = true,
 +	},
 +	{
 +		.fourcc = V4L2_PIX_FMT_SGRBG8,
@@ -220,6 +205,7 @@ index 000000000..e3f1c640f
 +		.sd_pipe_mode = 4,
 +		.dma_fmt_ctrl = 1,
 +		.bstream_mode = false,
++		.unpack_8plus2 = false,
 +	},
 +};
 +
@@ -252,7 +238,13 @@ index 000000000..e3f1c640f
 +	struct mutex lock;
 +	spinlock_t irqlock;
 +	struct list_head buf_list;
++	struct list_head done_list;
++	struct work_struct done_work;
 +	struct u8500_sia_buffer *active_buf;
++	void *drop_vaddr;
++	dma_addr_t drop_paddr;
++	size_t drop_size;
++	bool drop_active;
 +	struct hrtimer poll_timer;
 +
 +	struct v4l2_pix_format pix;
@@ -425,15 +417,12 @@ index 000000000..e3f1c640f
 +	return 0;
 +}
 +
-+static void u8500_sia_arm_buffer(struct u8500_sia *sia,
-+				 struct u8500_sia_buffer *buf)
++static void u8500_sia_arm_paddr(struct u8500_sia *sia, dma_addr_t dma_addr)
 +{
 +	const struct u8500_sia_fmt *fmt = sia->fmt;
-+	u32 paddr = (u32)buf->paddr;
++	u32 paddr = (u32)dma_addr;
 +	u32 sz = sia->pix.sizeimage;
 +	u16 ch_mask = fmt->bstream_mode ? SIA_DMA_CH15 : SIA_DMA_CH11;
-+
-+	sia->active_buf = buf;
 +
 +	/* Clear stale IPP error/EOF status */
 +	sia_write(sia, SIA_REG_IPP_SD_ERR_MASK, 0x07ff);
@@ -483,22 +472,97 @@ index 000000000..e3f1c640f
 +	sia_write(sia, SIA_REG_IPP_SD_START, 0x0001);
 +}
 +
++static void u8500_sia_arm_buffer(struct u8500_sia *sia,
++				 struct u8500_sia_buffer *buf)
++{
++	sia->active_buf = buf;
++	sia->drop_active = false;
++	u8500_sia_arm_paddr(sia, buf->paddr);
++}
++
++static void u8500_sia_arm_drop(struct u8500_sia *sia)
++{
++	sia->active_buf = NULL;
++	sia->drop_active = true;
++	u8500_sia_arm_paddr(sia, sia->drop_paddr);
++}
++
 +static void u8500_sia_stop_hw(struct u8500_sia *sia)
 +{
 +	u16 active = sia_read(sia, SIA_REG_DMA_EN);
++	int i;
 +
 +	sia_write(sia, SIA_REG_IPP_SD_ABORT, 0x0001);
 +	if (active) {
 +		sia_write(sia, SIA_REG_DMA_STAT, active);
 +		sia_write(sia, SIA_REG_DMA_ABORT_ACK, active);
++		for (i = 0; i < 40; i++) {
++			if (!(sia_read(sia, SIA_REG_DMA_EN) & active))
++				break;
++			udelay(500);
++		}
 +	}
-+	sia_write(sia, SIA_REG_DMA_EN, 0x0000);
++	sia_write(sia, SIA_REG_STBUS_PLUG_DIS, 0xffff);
 +	sia_write(sia, SIA_REG_DMA_EOT_MASK, 0x0000);
 +	sia_write(sia, SIA_REG_DMA_EOT_CLR, 0xffff);
 +	sia_write(sia, SIA_REG_IPP_SD_EOF_CLR, 0x0001);
 +	sia_write(sia, SIA_REG_IPP_CTRL, 0x0000);
 +	sia_write(sia, SIA_REG_IPP_SD_IF_EN, 0x0000);
 +	sia_write(sia, SIA_REG_IPP_SD_ABORT, 0x0001);
++}
++
++static void u8500_sia_done_work(struct work_struct *work)
++{
++	struct u8500_sia *sia = container_of(work, struct u8500_sia, done_work);
++	unsigned long flags;
++
++	for (;;) {
++		struct u8500_sia_buffer *buf;
++		u32 *p;
++		size_t i;
++
++		spin_lock_irqsave(&sia->irqlock, flags);
++		if (list_empty(&sia->done_list)) {
++			spin_unlock_irqrestore(&sia->irqlock, flags);
++			break;
++		}
++		buf = list_first_entry(&sia->done_list,
++				       struct u8500_sia_buffer, list);
++		list_del(&buf->list);
++		spin_unlock_irqrestore(&sia->irqlock, flags);
++
++		/*
++		 * Convert Aptina 8+2 Bayer pairs [D9..D2, 000000_D1_D0] in-place
++		 * to standard little-endian 16-bit V4L2_PIX_FMT_SGRBG10 (0..1023).
++		 * Copy through an L1-cached stack chunk so DMA coherent memory
++		 * uses burst reads/writes instead of single-beat uncached accesses.
++		 */
++		p = vb2_plane_vaddr(&buf->vb.vb2_buf, 0);
++		if (p) {
++			u32 tmp[64];
++			size_t total = sia->pix.sizeimage / 4;
++			size_t off = 0;
++
++			while (off < total) {
++				size_t chunk = min_t(size_t, ARRAY_SIZE(tmp),
++						     total - off);
++
++				memcpy(tmp, p + off, chunk * sizeof(u32));
++				for (i = 0; i < chunk; i++) {
++					u32 w = tmp[i];
++					u32 px0 = ((w & 0xffu) << 2) |
++						  ((w >> 8) & 3u);
++					u32 px1 = (((w >> 16) & 0xffu) << 2) |
++						  ((w >> 24) & 3u);
++					tmp[i] = px0 | (px1 << 16);
++				}
++				memcpy(p + off, tmp, chunk * sizeof(u32));
++				off += chunk;
++			}
++		}
++
++		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
++	}
 +}
 +
 +static enum hrtimer_restart u8500_sia_poll_timer(struct hrtimer *timer)
@@ -517,28 +581,49 @@ index 000000000..e3f1c640f
 +	eot = sia_read(sia, SIA_REG_DMA_EOT_STAT);
 +	dma_en = sia_read(sia, SIA_REG_DMA_EN);
 +
-+	if (sia->active_buf && ((eot & ch_mask) || !(dma_en & ch_mask))) {
++	if ((sia->active_buf || sia->drop_active) &&
++	    ((eot & ch_mask) || !(dma_en & ch_mask))) {
 +		struct u8500_sia_buffer *done = sia->active_buf;
 +		struct u8500_sia_buffer *next = NULL;
 +
 +		sia->active_buf = NULL;
++		sia->drop_active = false;
 +		sia_write(sia, SIA_REG_DMA_EOT_CLR, ch_mask);
 +		sia_write(sia, SIA_REG_DMA_EOT_MASK, 0x0000);
 +		sia_write(sia, SIA_REG_IPP_SD_EOF_CLR, 0x0001);
 +
-+		done->vb.vb2_buf.timestamp = ktime_get_ns();
-+		done->vb.sequence = sia->sequence++;
-+		done->vb.field = V4L2_FIELD_NONE;
-+		vb2_set_plane_payload(&done->vb.vb2_buf, 0, sia->pix.sizeimage);
-+		vb2_buffer_done(&done->vb.vb2_buf, VB2_BUF_STATE_DONE);
++		if (done) {
++			done->vb.vb2_buf.timestamp = ktime_get_ns();
++			done->vb.sequence = sia->sequence++;
++			done->vb.field = V4L2_FIELD_NONE;
++			vb2_set_plane_payload(&done->vb.vb2_buf, 0,
++					      sia->pix.sizeimage);
++			if (sia->fmt->unpack_8plus2) {
++				list_add_tail(&done->list, &sia->done_list);
++				schedule_work(&sia->done_work);
++			} else {
++				vb2_buffer_done(&done->vb.vb2_buf,
++						VB2_BUF_STATE_DONE);
++			}
++		} else {
++			sia->sequence++;
++		}
 +
++		/*
++		 * Always keep DMA armed right at VBLANK: if userspace has not
++		 * re-queued a buffer yet, capture into the scratch drop buffer
++		 * so IPP SD never re-arms mid-frame on underrun.
++		 */
 +		if (!list_empty(&sia->buf_list)) {
 +			next = list_first_entry(&sia->buf_list,
 +						struct u8500_sia_buffer, list);
 +			list_del(&next->list);
 +			u8500_sia_arm_buffer(sia, next);
++		} else if (sia->drop_vaddr) {
++			u8500_sia_arm_drop(sia);
 +		}
-+	} else if (!sia->active_buf && !list_empty(&sia->buf_list)) {
++	} else if (!sia->active_buf && !sia->drop_active &&
++		   !list_empty(&sia->buf_list)) {
 +		struct u8500_sia_buffer *next =
 +			list_first_entry(&sia->buf_list,
 +					 struct u8500_sia_buffer, list);
@@ -609,6 +694,10 @@ index 000000000..e3f1c640f
 +		list_del(&buf->list);
 +		vb2_buffer_done(&buf->vb.vb2_buf, state);
 +	}
++	list_for_each_entry_safe(buf, tmp, &sia->done_list, list) {
++		list_del(&buf->list);
++		vb2_buffer_done(&buf->vb.vb2_buf, state);
++	}
 +	spin_unlock_irqrestore(&sia->irqlock, flags);
 +}
 +
@@ -625,9 +714,17 @@ index 000000000..e3f1c640f
 +	}
 +
 +	dev_dbg(sia->dev, "streamon: power_on...\n");
++	sia->drop_size = sia->pix.sizeimage;
++	sia->drop_vaddr = dma_alloc_coherent(sia->dev, sia->drop_size,
++					     &sia->drop_paddr, GFP_KERNEL);
++	if (!sia->drop_vaddr) {
++		ret = -ENOMEM;
++		goto err_bufs;
++	}
++
 +	ret = u8500_sia_hw_power_on(sia);
 +	if (ret)
-+		goto err_bufs;
++		goto err_drop;
 +
 +	/* 1. Power sensor into LP-11 idle (VANA 1.2V ON, PLL locked, HS not active) */
 +	ret = v4l2_subdev_call(sia->sensor, core, s_power, 1);
@@ -642,12 +739,15 @@ index 000000000..e3f1c640f
 +	/* 3. Arm first buffer BEFORE sensor transitions LP-11 -> HS */
 +	spin_lock_irqsave(&sia->irqlock, flags);
 +	sia->sequence = 0;
++	sia->drop_active = false;
 +	sia->streaming = true;
 +	if (!list_empty(&sia->buf_list)) {
 +		first = list_first_entry(&sia->buf_list,
 +					 struct u8500_sia_buffer, list);
 +		list_del(&first->list);
 +		u8500_sia_arm_buffer(sia, first);
++	} else {
++		u8500_sia_arm_drop(sia);
 +	}
 +	spin_unlock_irqrestore(&sia->irqlock, flags);
 +
@@ -663,12 +763,19 @@ index 000000000..e3f1c640f
 +err_stop_hw:
 +	spin_lock_irqsave(&sia->irqlock, flags);
 +	sia->streaming = false;
++	sia->drop_active = false;
 +	u8500_sia_stop_hw(sia);
 +	spin_unlock_irqrestore(&sia->irqlock, flags);
 +err_sensor_power:
 +	v4l2_subdev_call(sia->sensor, core, s_power, 0);
 +err_hw:
 +	u8500_sia_hw_power_off(sia);
++err_drop:
++	if (sia->drop_vaddr) {
++		dma_free_coherent(sia->dev, sia->drop_size,
++				  sia->drop_vaddr, sia->drop_paddr);
++		sia->drop_vaddr = NULL;
++	}
 +err_bufs:
 +	u8500_sia_return_all_buffers(sia, VB2_BUF_STATE_QUEUED);
 +	return ret;
@@ -681,9 +788,11 @@ index 000000000..e3f1c640f
 +
 +	spin_lock_irqsave(&sia->irqlock, flags);
 +	sia->streaming = false;
++	sia->drop_active = false;
 +	spin_unlock_irqrestore(&sia->irqlock, flags);
 +
 +	hrtimer_cancel(&sia->poll_timer);
++	flush_work(&sia->done_work);
 +
 +	if (sia->sensor) {
 +		v4l2_subdev_call(sia->sensor, video, s_stream, 0);
@@ -692,6 +801,11 @@ index 000000000..e3f1c640f
 +
 +	u8500_sia_stop_hw(sia);
 +	u8500_sia_hw_power_off(sia);
++	if (sia->drop_vaddr) {
++		dma_free_coherent(sia->dev, sia->drop_size,
++				  sia->drop_vaddr, sia->drop_paddr);
++		sia->drop_vaddr = NULL;
++	}
 +	u8500_sia_return_all_buffers(sia, VB2_BUF_STATE_ERROR);
 +}
 +
@@ -952,6 +1066,8 @@ index 000000000..e3f1c640f
 +	mutex_init(&sia->lock);
 +	spin_lock_init(&sia->irqlock);
 +	INIT_LIST_HEAD(&sia->buf_list);
++	INIT_LIST_HEAD(&sia->done_list);
++	INIT_WORK(&sia->done_work, u8500_sia_done_work);
 +	hrtimer_setup(&sia->poll_timer, u8500_sia_poll_timer,
 +		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 +
@@ -1092,6 +1208,7 @@ index 000000000..e3f1c640f
 +	struct u8500_sia *sia = platform_get_drvdata(pdev);
 +
 +	hrtimer_cancel(&sia->poll_timer);
++	cancel_work_sync(&sia->done_work);
 +	v4l2_async_nf_unregister(&sia->notifier);
 +	v4l2_async_nf_cleanup(&sia->notifier);
 +	media_device_unregister(&sia->mdev);

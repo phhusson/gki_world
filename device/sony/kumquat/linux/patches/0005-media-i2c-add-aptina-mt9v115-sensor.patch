@@ -1,12 +1,3 @@
-From: gki_world <gki_world@local>
-Subject: [PATCH] media: i2c: add Aptina MT9V115 VGA MIPI CSI-2 sensor driver
-
-Add a V4L2 subdevice driver for the Aptina/onsemi MT9V115 1/13-inch VGA
-(640x480) CMOS sensor with 1-lane MIPI CSI-2 output (19.2 MHz MCLK,
-178 Mbps CSI-2, UYVY8_2X8), used as the front camera on Sony Xperia U
-(ST25i / kumquat). Exposes s_power for LP-11 idle sequencing before CSI-2
-receiver D-PHY calibration.
-
 diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
 index cdd7ba5da..7e56a738a 100644
 --- a/drivers/media/i2c/Kconfig
@@ -42,10 +33,10 @@ index 57cdd8dc9..e783666aa 100644
  obj-$(CONFIG_VIDEO_OV01A10) += ov01a10.o
 diff --git a/drivers/media/i2c/mt9v115.c b/drivers/media/i2c/mt9v115.c
 new file mode 100644
-index 000000000..6ad54f79f
+index 000000000..845c02192
 --- /dev/null
 +++ b/drivers/media/i2c/mt9v115.c
-@@ -0,0 +1,864 @@
+@@ -0,0 +1,927 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Aptina/onsemi MT9V115 1/13-inch VGA (640x480) YUV422 SoC CMOS sensor
@@ -81,6 +72,8 @@ index 000000000..6ad54f79f
 +#define MT9V115_REG_FRAME_LENGTH_LINES	0x300a
 +#define MT9V115_REG_LINE_LENGTH_PCK	0x300c
 +#define MT9V115_REG_FINE_CORRECTION	0x3010
++#define MT9V115_REG_OUTPUT_FMT_CFG	0x332e
++#define MT9V115_REG_OUTPUT_FMT_CTRL2	0x3330
 +#define MT9V115_REG_TX_CONTROL		0x3c00
 +#define MT9V115_REG_TXFIFO_TRIG_MARK	0x3c08
 +#define MT9V115_REG_MIPI_CONTROL	0x3c40
@@ -123,6 +116,12 @@ index 000000000..6ad54f79f
 +	{ .width = 176, .height = 144, .fov_width = 586 }, /* QCIF */
 +};
 +
++static const u32 mt9v115_mbus_codes[] = {
++	MEDIA_BUS_FMT_UYVY8_2X8,
++	MEDIA_BUS_FMT_SGRBG10_1X10,
++	MEDIA_BUS_FMT_SGRBG8_1X8,
++};
++
 +struct mt9v115 {
 +	struct i2c_client *client;
 +	struct v4l2_subdev sd;
@@ -135,6 +134,7 @@ index 000000000..6ad54f79f
 +	struct gpio_desc *standby_gpio;
 +
 +	const struct mt9v115_mode *cur_mode;
++	u32 mbus_code;
 +	bool powered;
 +	bool streaming;
 +	bool is_aac;
@@ -541,6 +541,37 @@ index 000000000..6ad54f79f
 +		return ret;
 +	msleep(20);
 +
++	/*
++	 * Configure pixel output format BEFORE starting the sequencer:
++	 * - UYVY8_2X8:   0x332e=0x0000, 0x3330=0x0000 (IFP YUV422, CSI-2 DT 0x1E)
++	 * - SGRBG10_1X10: 0x332e=0x0000, 0x3330=0x0200 (unprocessed 10-bit 8+2
++	 *                 raw Bayer bypass from sensor core, CSI-2 DT 0x1E)
++	 * - SGRBG8_1X8:  0x332e=0x0040, 0x3330=0x0000 (8-bit Bayer; MCU sets
++	 *                 CSI-2 DT 0x2A and word count = width automatically)
++	 */
++	if (sensor->mbus_code == MEDIA_BUS_FMT_SGRBG10_1X10) {
++		ret = mt9v115_write16(sensor, MT9V115_REG_OUTPUT_FMT_CFG, 0x0000);
++		if (ret)
++			return ret;
++		ret = mt9v115_write16(sensor, MT9V115_REG_OUTPUT_FMT_CTRL2, 0x0200);
++		if (ret)
++			return ret;
++	} else if (sensor->mbus_code == MEDIA_BUS_FMT_SGRBG8_1X8) {
++		ret = mt9v115_write16(sensor, MT9V115_REG_OUTPUT_FMT_CFG, 0x0040);
++		if (ret)
++			return ret;
++		ret = mt9v115_write16(sensor, MT9V115_REG_OUTPUT_FMT_CTRL2, 0x0000);
++		if (ret)
++			return ret;
++	} else {
++		ret = mt9v115_write16(sensor, MT9V115_REG_OUTPUT_FMT_CFG, 0x0000);
++		if (ret)
++			return ret;
++		ret = mt9v115_write16(sensor, MT9V115_REG_OUTPUT_FMT_CTRL2, 0x0000);
++		if (ret)
++			return ret;
++	}
++
 +	ret = mt9v115_write8(sensor, MT9V115_VAR_SEQ_CMD, 0x02);
 +	if (ret)
 +		return ret;
@@ -626,14 +657,25 @@ index 000000000..6ad54f79f
 +	return ret;
 +}
 +
++static u32 mt9v115_find_mbus_code(u32 code)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(mt9v115_mbus_codes); i++) {
++		if (mt9v115_mbus_codes[i] == code)
++			return code;
++	}
++	return mt9v115_mbus_codes[0];
++}
++
 +static int mt9v115_enum_mbus_code(struct v4l2_subdev *sd,
 +				  struct v4l2_subdev_state *sd_state,
 +				  struct v4l2_subdev_mbus_code_enum *code)
 +{
-+	if (code->index > 0)
++	if (code->index >= ARRAY_SIZE(mt9v115_mbus_codes))
 +		return -EINVAL;
 +
-+	code->code = MEDIA_BUS_FMT_UYVY8_2X8;
++	code->code = mt9v115_mbus_codes[code->index];
 +	return 0;
 +}
 +
@@ -641,9 +683,12 @@ index 000000000..6ad54f79f
 +				   struct v4l2_subdev_state *sd_state,
 +				   struct v4l2_subdev_frame_size_enum *fse)
 +{
-+	if (fse->index >= ARRAY_SIZE(mt9v115_modes))
++	unsigned int nmodes = (fse->code == MEDIA_BUS_FMT_SGRBG10_1X10) ?
++			      1 : ARRAY_SIZE(mt9v115_modes);
++
++	if (fse->index >= nmodes)
 +		return -EINVAL;
-+	if (fse->code != MEDIA_BUS_FMT_UYVY8_2X8)
++	if (mt9v115_find_mbus_code(fse->code) != fse->code)
 +		return -EINVAL;
 +
 +	fse->min_width = mt9v115_modes[fse->index].width;
@@ -653,14 +698,15 @@ index 000000000..6ad54f79f
 +	return 0;
 +}
 +
-+static void mt9v115_fill_format(const struct mt9v115_mode *mode,
++static void mt9v115_fill_format(const struct mt9v115_mode *mode, u32 code,
 +				struct v4l2_mbus_framefmt *fmt)
 +{
 +	fmt->width = mode->width;
 +	fmt->height = mode->height;
-+	fmt->code = MEDIA_BUS_FMT_UYVY8_2X8;
++	fmt->code = mt9v115_find_mbus_code(code);
 +	fmt->field = V4L2_FIELD_NONE;
-+	fmt->colorspace = V4L2_COLORSPACE_SRGB;
++	fmt->colorspace = (fmt->code == MEDIA_BUS_FMT_UYVY8_2X8) ?
++			  V4L2_COLORSPACE_SRGB : V4L2_COLORSPACE_RAW;
 +	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
 +	fmt->quantization = V4L2_QUANTIZATION_DEFAULT;
 +	fmt->xfer_func = V4L2_XFER_FUNC_DEFAULT;
@@ -672,7 +718,7 @@ index 000000000..6ad54f79f
 +	struct v4l2_mbus_framefmt *fmt =
 +		v4l2_subdev_state_get_format(sd_state, 0);
 +
-+	mt9v115_fill_format(&mt9v115_modes[0], fmt);
++	mt9v115_fill_format(&mt9v115_modes[0], MEDIA_BUS_FMT_UYVY8_2X8, fmt);
 +	return 0;
 +}
 +
@@ -683,18 +729,25 @@ index 000000000..6ad54f79f
 +	struct mt9v115 *sensor = to_mt9v115(sd);
 +	const struct mt9v115_mode *mode;
 +	struct v4l2_mbus_framefmt *fmt;
++	u32 code = mt9v115_find_mbus_code(format->format.code);
 +
-+	mode = v4l2_find_nearest_size(mt9v115_modes, ARRAY_SIZE(mt9v115_modes),
-+				      width, height,
-+				      format->format.width,
-+				      format->format.height);
-+	mt9v115_fill_format(mode, &format->format);
++	if (code == MEDIA_BUS_FMT_SGRBG10_1X10)
++		mode = &mt9v115_modes[0];
++	else
++		mode = v4l2_find_nearest_size(mt9v115_modes,
++					      ARRAY_SIZE(mt9v115_modes),
++					      width, height,
++					      format->format.width,
++					      format->format.height);
++	mt9v115_fill_format(mode, code, &format->format);
 +
 +	fmt = v4l2_subdev_state_get_format(sd_state, format->pad);
 +	*fmt = format->format;
 +
-+	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE)
++	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
 +		sensor->cur_mode = mode;
++		sensor->mbus_code = format->format.code;
++	}
 +
 +	return 0;
 +}
@@ -788,6 +841,7 @@ index 000000000..6ad54f79f
 +
 +	sensor->client = client;
 +	sensor->cur_mode = &mt9v115_modes[0];
++	sensor->mbus_code = MEDIA_BUS_FMT_UYVY8_2X8;
 +	mutex_init(&sensor->lock);
 +
 +	sensor->xclk = devm_clk_get_optional(dev, "xclk");

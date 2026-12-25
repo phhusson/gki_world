@@ -13,7 +13,13 @@
 
 static uint32_t parse_fourcc(const char *s)
 {
-	if (!s || strlen(s) != 4)
+	if (!s)
+		return V4L2_PIX_FMT_UYVY;
+	if (strcmp(s, "RAW10") == 0)
+		return V4L2_PIX_FMT_SGRBG10;
+	if (strcmp(s, "RAW8") == 0)
+		return V4L2_PIX_FMT_SGRBG8;
+	if (strlen(s) != 4)
 		return V4L2_PIX_FMT_UYVY;
 	return v4l2_fourcc(s[0], s[1], s[2], s[3]);
 }
