@@ -276,7 +276,11 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
    Adds the 3-pin `spi3_b_2` pinctrl group (`GPIO29_W2`, `GPIO30_W3`,
    `GPIO32_V2`, omitting `GPIO31_V3` FRM, mirroring `spi2_oc1_2`) so `SPI3`
    can use `GPIO31_V3` as a software GPIO chip-select for `cyttsp-spi`.
-9. **CoreSight disabled in `board.dts`**:
+9. **`0009-usb-musb-ux500-forbid-runtime-autosuspend.patch`**:
+   Calls `pm_runtime_forbid(&musb->dev)` in `ux500_probe()` so `musb-hdrc`
+   does not runtime-autosuspend 500 ms after every packet and run
+   `musb_restore_context()` across active FunctionFS ADB sessions.
+10. **CoreSight disabled in `board.dts`**:
    `ptm@801ae000`, `ptm@801af000`, `funnel@801a6000`, `replicator`,
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID

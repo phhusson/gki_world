@@ -12,10 +12,13 @@ sources:
       - 0006-power-supply-ab8500-charger-cap-unrecognised-usb-to-500ma.patch
       - 0007-wifi-cw1200-sdio-add-of-support-and-request-fw-before-reset.patch
       - 0008-pinctrl-nomadik-db8500-add-spi3_b_2-3-pin-group.patch
+      - 0009-usb-musb-ux500-forbid-runtime-autosuspend.patch
     note: >-
       Out-of-tree mainline Linux 6.18 patches for ST-Ericsson NovaThor U8500
-      (DB8500 + AB8500): FunctionFS adb RX-FIFO delivery in musb_ep_restart()
-      (same fix as global/harness/linux/patches/0002-mt6739-musb-watchdog-fixes.patch),
+      (DB8500 + AB8500): calling rxstate() instead of flushing the RX FIFO in
+      musb_ep_restart(), forbidding runtime autosuspend on ux500's child
+      musb-hdrc (where ux500 keeps clocks on and runtime resume's context
+      restore clobbers active FunctionFS endpoints after 500 ms idle),
       disabling AB8500 HOST_EN probe pulse + enabling peripheral PHY when
       VBUSDET is present at boot, masking Rt in ARM_ERRATA_764319's
       debug_oslsr_hook, skipping redundant PRCMU SYSCLK wait when the

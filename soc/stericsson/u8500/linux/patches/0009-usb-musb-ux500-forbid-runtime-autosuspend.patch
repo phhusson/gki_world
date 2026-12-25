@@ -1,0 +1,42 @@
+From: gki_world <gkiw@example.invalid>
+Subject: [PATCH] usb: musb: ux500: forbid runtime autosuspend on child musb-hdrc
+
+musb-ux500 keeps its USB clock enabled from probe to remove and does not
+implement runtime PM, yet musb-hdrc enables 500 ms runtime autosuspend.
+In peripheral mode on DB8500 (where MUSB_DEVCTL_SESSION is 0), musb-hdrc
+runtime-suspends 500 ms after every packet and invokes musb_restore_context()
+on wake, clobbering active FunctionFS bulk-OUT endpoint state and causing
+interactive ADB shells to hang after brief idle.
+
+Call pm_runtime_forbid(&musb->dev) after registering the child musb device
+so runtime PM defaults to "on" (still overrideable via sysfs).
+
+---
+diff --git a/drivers/usb/musb/ux500.c b/drivers/usb/musb/ux500.c
+index 8c2a43d99..1367c8570 100644
+--- a/drivers/usb/musb/ux500.c
++++ b/drivers/usb/musb/ux500.c
+@@ -13,6 +13,7 @@
+ #include <linux/io.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/usb/musb-ux500.h>
+ 
+ #include "musb_core.h"
+@@ -291,6 +292,15 @@ static int ux500_probe(struct platform_device *pdev)
+ 		goto err2;
+ 	}
+ 
++	/*
++	 * ux500 keeps the USB clock enabled for its lifetime and does not
++	 * implement runtime PM; allowing musb-hdrc to runtime-autosuspend
++	 * every 500 ms saves no power while musb_restore_context() clobbers
++	 * active peripheral endpoint state (dropping FunctionFS bulk-OUT
++	 * packets after brief idle).
++	 */
++	pm_runtime_forbid(&musb->dev);
++
+ 	return 0;
+ 
+ err2:
