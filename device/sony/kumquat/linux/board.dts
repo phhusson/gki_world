@@ -14,6 +14,7 @@
 #include "ste-dbx5x0-pinctrl.dtsi"
 #include <dt-bindings/clock/ste-ab8500.h>
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
 
 / {
 	model = "Sony Xperia U (ST25i)";
@@ -160,12 +161,67 @@
 		pinctrl-0 = <&wlan_pwrseq_default_mode>;
 	};
 
+	/*
+	 * Hardware keypad (Volume Down/Up, Camera half/full shutter).
+	 * On kumquat all 4 keys share SKE column 6 (GPIO158) with rows 1, 2,
+	 * 5, and 6 (GPIO163, GPIO162, GPIO155, GPIO154).
+	 */
+	matrix-keypad {
+		compatible = "gpio-matrix-keypad";
+		debounce-delay-ms = <20>;
+		col-scan-delay-us = <10>;
+		gpio-activelow;
+		linux,no-autorepeat;
+		pinctrl-names = "default";
+		pinctrl-0 = <&keypad_default_mode>;
+		row-gpios = <&gpio5 3 0>,  /* GPIO163: row 1 */
+			    <&gpio5 2 0>,  /* GPIO162: row 2 */
+			    <&gpio4 27 0>, /* GPIO155: row 5 */
+			    <&gpio4 26 0>; /* GPIO154: row 6 */
+		col-gpios = <&gpio4 30 0>; /* GPIO158: col 6 */
+		linux,keymap = <
+			MATRIX_KEY(0, 0, KEY_VOLUMEDOWN)
+			MATRIX_KEY(1, 0, KEY_VOLUMEUP)
+			MATRIX_KEY(2, 0, KEY_CAMERA)
+			MATRIX_KEY(3, 0, KEY_CAMERA_FOCUS)
+		>;
+	};
+
 	soc {
 		serial@80007000 {
 			pinctrl-names = "default", "sleep";
-			pinctrl-0 = <&u2rxtx_c_1_default>;
-			pinctrl-1 = <&u2rxtx_c_1_sleep>;
+			pinctrl-0 = <&u2rxtx_b_1_default>;
+			pinctrl-1 = <&u2rxtx_b_1_sleep>;
 			status = "okay";
+		};
+
+		/* SPI3 (GPIO29..32): Cypress TrueTouch Gen3 (CY8CTMA340) touchscreen. */
+		spi@80129000 {
+			num-cs = <1>;
+			cs-gpios = <&gpio0 31 GPIO_ACTIVE_LOW>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&spi3_default_mode>;
+			status = "okay";
+
+			touchscreen@0 {
+				compatible = "cypress,cy8ctma340";
+				spi-max-frequency = <1000000>;
+				reg = <0>;
+				interrupt-parent = <&gpio2>;
+				interrupts = <24 IRQ_TYPE_EDGE_FALLING>; /* GPIO88_C4 */
+				vcpin-supply = <&ab8500_ldo_aux1_reg>;
+				vdd-supply = <&db8500_vsmps2_reg>;
+				reset-gpios = <&gpio2 30 GPIO_ACTIVE_LOW>; /* GPIO94_D7 */
+				touchscreen-size-x = <480>;
+				touchscreen-size-y = <854>;
+				touchscreen-inverted-y;
+				active-interval-ms = <16>;
+				touch-timeout-ms = <2550>;
+				lowpower-interval-ms = <100>;
+				bootloader-key = /bits/ 8 <0x00 0x01 0x02 0x03 0x04 0x05 0x06 0x07>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&cyttsp_default_mode>;
+			};
 		};
 
 		usb_per5@a03e0000 {
@@ -373,6 +429,78 @@
 			kumquat_cfg1 {
 				pins = "GPIO169_D22"; /* CW1200 WLAN_IRQ */
 				ste,config = <&gpio_in_nopull>;
+			};
+		};
+	};
+
+	uart2 {
+		u2rxtx_b_1_default: u2rxtx_b_1_default {
+			default_mux {
+				function = "u2";
+				groups = "u2rxtx_b_1";
+			};
+			default_cfg1 {
+				pins = "GPIO18_AC2"; /* RXD */
+				ste,config = <&in_pu>;
+			};
+			default_cfg2 {
+				pins = "GPIO19_AC1"; /* TXD */
+				ste,config = <&out_hi>;
+			};
+		};
+
+		u2rxtx_b_1_sleep: u2rxtx_b_1_sleep {
+			sleep_cfg1 {
+				pins = "GPIO18_AC2"; /* RXD */
+				ste,config = <&in_wkup_pdis>;
+			};
+			sleep_cfg2 {
+				pins = "GPIO19_AC1"; /* TXD */
+				ste,config = <&out_wkup_pdis>;
+			};
+		};
+	};
+
+	spi3 {
+		spi3_default_mode: spi3_default {
+			default_mux {
+				function = "spi3";
+				groups = "spi3_b_2";
+			};
+			default_cfg1 {
+				pins = "GPIO30_W3"; /* RXD */
+				ste,config = <&in_pd>;
+			};
+			default_cfg2 {
+				pins = "GPIO31_V3"; /* Software CS GPIO */
+				ste,config = <&gpio_out_hi>;
+			};
+		};
+	};
+
+	cyttsp {
+		cyttsp_default_mode: cyttsp_default {
+			kumquat_cfg1 {
+				pins = "GPIO88_C4"; /* CYTTSP IRQ */
+				ste,config = <&gpio_in_pu>;
+			};
+			kumquat_cfg2 {
+				pins = "GPIO94_D7"; /* CYTTSP XRES */
+				ste,config = <&gpio_out_hi>;
+			};
+		};
+	};
+
+	keypad {
+		keypad_default_mode: keypad_default {
+			kumquat_cfg1 {
+				pins = "GPIO154_C16", "GPIO155_C19",
+				       "GPIO162_D20", "GPIO163_C20";
+				ste,config = <&gpio_in_pu>;
+			};
+			kumquat_cfg2 {
+				pins = "GPIO158_C18";
+				ste,config = <&gpio_out_hi>;
 			};
 		};
 	};

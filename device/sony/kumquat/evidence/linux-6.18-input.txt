@@ -1,0 +1,94 @@
+=== KERNEL ===
+Linux (none) 6.18.67-g18432203ad73-dirty #38 SMP Fri Dec 25 15:31:36 CET 2026 armv7l Linux
+3.19 2.94
+=== SPI3 / CYTTSP / KEYPAD / PONKEY DMESG ===
+[    0.821811] ssp-pl022 80129000.spi: ARM PL022 driver, device ID: 0x00080023
+[    0.821896] ssp-pl022 80129000.spi: mapped registers from 0x80129000 to (ptrval)
+[    1.135969] SPI driver s6d27a1-panel has no spi_device_id for samsung,s6d27a1
+[    1.136025] SPI driver panel-samsung-s6e63m0 has no spi_device_id for samsung,s6e63m0
+[    1.502534] input: matrix-keypad as /devices/platform/matrix-keypad/input/input0
+[    1.503314] SPI driver cyttsp-spi has no spi_device_id for cypress,cy8ctma340
+[    1.503339] SPI driver cyttsp-spi has no spi_device_id for cypress,cy8ctst341
+[    1.767751] input: Cypress TTSP TouchScreen as /devices/platform/soc/80129000.spi/spi_master/spi3/spi3.0/input/input1
+[    1.768848] input: AB8500 POn(PowerOn) Key as /devices/platform/soc/80157000.prcmu/ab8500-core.0/ab8500-poweron-key.0/input/input2
+=== /proc/bus/input/devices ===
+I: Bus=0019 Vendor=0000 Product=0000 Version=0000
+N: Name="matrix-keypad"
+P: Phys=
+S: Sysfs=/devices/platform/matrix-keypad/input/input0
+U: Uniq=
+H: Handlers=kbd event0 
+B: PROP=0
+B: EV=13
+B: KEY=10000 0 0 0 0 0 0 0 0 0 100000 0 0 c0000 0 0 0
+B: MSC=10
+
+I: Bus=001c Vendor=0000 Product=0000 Version=0000
+N: Name="Cypress TTSP TouchScreen"
+P: Phys=
+S: Sysfs=/devices/platform/soc/80129000.spi/spi_master/spi3/spi3.0/input/input1
+U: Uniq=
+H: Handlers=event1 
+B: PROP=2
+B: EV=b
+B: KEY=400 0 0 0 0 0 0 0 0 0 0
+B: ABS=2618000 3
+
+I: Bus=0000 Vendor=0000 Product=0000 Version=0000
+N: Name="AB8500 POn(PowerOn) Key"
+P: Phys=
+S: Sysfs=/devices/platform/soc/80157000.prcmu/ab8500-core.0/ab8500-poweron-key.0/input/input2
+U: Uniq=
+H: Handlers=kbd event2 
+B: PROP=0
+B: EV=3
+B: KEY=100000 0 0 0
+
+=== /dev/input ===
+total 0
+drwxr-xr-x    2 0        0              100 Jan  1  1970 .
+drwxr-xr-x    7 0        0             2920 Nov 25 11:06 ..
+crw-------    1 0        0          13,  64 Jan  1  1970 event0
+crw-------    1 0        0          13,  65 Jan  1  1970 event1
+crw-------    1 0        0          13,  66 Jan  1  1970 event2
+=== SPI DEVICES ===
+total 0
+drwxr-xr-x    2 0        0                0 Nov 25 11:06 .
+drwxr-xr-x    4 0        0                0 Nov 25 11:06 ..
+lrwxrwxrwx    1 0        0                0 Nov 25 11:06 spi3.0 -> ../../../devices/platform/soc/80129000.spi/spi_master/spi3/spi3.0
+spi3.0: modalias=spi:cy8ctma340 driver=cyttsp-spi
+=== INTERRUPTS (BEFORE OPEN) ===
+ 69:          0          0 nmk5-714-745   3 Edge      matrix-keypad
+ 70:          0          0 nmk5-714-745   2 Edge      matrix-keypad
+ 71:          0          0 nmk4-682-713  27 Edge      matrix-keypad
+ 72:          0          0 nmk4-682-713  26 Edge      matrix-keypad
+ 73:          1          0 nmk2-618-649  24 Edge      cyttsp
+ 74:          0          0   ab8500   6 Level     ab8500-ponkey-dbf
+ 75:          0          0   ab8500   7 Level     ab8500-ponkey-dbr
+=== OPEN EACH /dev/input/event* (TRIGGERS cyttsp_open -> SPI OPERATIONAL MODE) ===
+Opening /dev/input/event0 (matrix-keypad)...
+Opening /dev/input/event1 (Cypress TTSP TouchScreen)...
+Opening /dev/input/event2 (AB8500 POn(PowerOn) Key)...
+=== INTERRUPTS (AFTER OPEN) ===
+ 69:          0          0 nmk5-714-745   3 Edge      matrix-keypad
+ 70:          0          0 nmk5-714-745   2 Edge      matrix-keypad
+ 71:          0          0 nmk4-682-713  27 Edge      matrix-keypad
+ 72:          0          0 nmk4-682-713  26 Edge      matrix-keypad
+ 73:          1          1 nmk2-618-649  24 Edge      cyttsp
+ 74:          0          0   ab8500   6 Level     ab8500-ponkey-dbf
+ 75:          0          0   ab8500   7 Level     ab8500-ponkey-dbr
+=== POST-OPEN DMESG ===
+[    0.821811] ssp-pl022 80129000.spi: ARM PL022 driver, device ID: 0x00080023
+[    0.821896] ssp-pl022 80129000.spi: mapped registers from 0x80129000 to (ptrval)
+[    1.135969] SPI driver s6d27a1-panel has no spi_device_id for samsung,s6d27a1
+[    1.136025] SPI driver panel-samsung-s6e63m0 has no spi_device_id for samsung,s6e63m0
+[    1.502534] input: matrix-keypad as /devices/platform/matrix-keypad/input/input0
+[    1.503314] SPI driver cyttsp-spi has no spi_device_id for cypress,cy8ctma340
+[    1.503339] SPI driver cyttsp-spi has no spi_device_id for cypress,cy8ctst341
+[    1.767751] input: Cypress TTSP TouchScreen as /devices/platform/soc/80129000.spi/spi_master/spi3/spi3.0/input/input1
+=== BATTERY ===
+POWER_SUPPLY_VOLTAGE_NOW=4172086
+POWER_SUPPLY_CURRENT_NOW=-157308
+POWER_SUPPLY_CAPACITY=99
+POWER_SUPPLY_CAPACITY_LEVEL=Full
+=== DONE ===

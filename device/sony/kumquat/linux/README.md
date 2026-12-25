@@ -167,6 +167,29 @@ All three Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
   boots CG2900 over `UART0` (`serial@80120000`, `CG29XX_0200_0000_*.fw`) to
   supply/configure the shared combo RF clock & PTA state.
 
+## Input (Touchscreen, Hardware Keypad & Power Key)
+
+- **Cypress TrueTouch Gen3 Touchscreen (`cyttsp-spi` on `SPI3` / `spi@80129000`)**:
+  - `UART2` (`serial@80007000`) is moved to Xperia U's actual pinmux
+    `u2rxtx_b_1` (`GPIO18_AC2`/`GPIO19_AC1`), freeing `GPIO29..32` for `SPI3`.
+  - `soc/stericsson/u8500/linux/patches/0008-pinctrl-nomadik-db8500-add-spi3_b_2-3-pin-group.patch`
+    adds the 3-pin `spi3_b_2` pinctrl group (CLK/RXD/TXD without hardware
+    FRM, matching `spi2_oc1_2`) so `GPIO31_V3` acts as a software GPIO CS
+    for multi-byte Cypress TTSP SPI frames.
+  - `touchscreen@0` (`cypress,cy8ctma340`, 1 MHz SPI, `GPIO88_C4` edge-falling
+    IRQ, `GPIO94_D7` active-low reset, `vcpin` = `ab8500_ldo_aux1_reg` 2.8 V,
+    `vdd` = `db8500_vsmps2_reg` 1.8 V, 480x854, `touchscreen-inverted-y`)
+    exits bootloader mode cleanly over SPI, registers `/dev/input/event1`
+    (`Cypress TTSP TouchScreen`), and fires `cyttsp` IRQs on probe and open.
+- **Hardware Keypad (`gpio-matrix-keypad`, `CONFIG_KEYBOARD_MATRIX=y`)**:
+  All 4 side keys (`KEY_VOLUMEDOWN`, `KEY_VOLUMEUP`, `KEY_CAMERA`,
+  `KEY_CAMERA_FOCUS`) share SKE column 6 (`GPIO158_C18`) with rows
+  `GPIO163_C20`, `GPIO162_D20`, `GPIO155_C19`, `GPIO154_C16`, registering
+  `/dev/input/event0` (`matrix-keypad`) with 4 edge IRQs.
+- **Power Key (`ab8500-ponkey`)**: registers `/dev/input/event2`
+  (`AB8500 POn(PowerOn) Key`, `KEY_POWER`).
+- Verified live in `device/sony/kumquat/evidence/linux-6.18-input.txt`.
+
 ## Hardware-Specific Fixes (`soc/stericsson/u8500/linux/patches/`)
 
 1. **`0001-musb-gadget-deliver-pending-rx-packet-on-ep-restart.patch`**:
@@ -202,7 +225,11 @@ All three Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
    `st,no-nptb`, out-of-band rising-edge GPIO IRQ), `CONFIG_VMAP_STACK` bounce
    buffering, U8500 32-byte `align_size` rounding, 4-byte direct-mode APB
    firmware upload chunks, and pre-reset `request_firmware()` to `cw1200`.
-8. **CoreSight disabled in `board.dts`**:
+8. **`0008-pinctrl-nomadik-db8500-add-spi3_b_2-3-pin-group.patch`**:
+   Adds the 3-pin `spi3_b_2` pinctrl group (`GPIO29_W2`, `GPIO30_W3`,
+   `GPIO32_V2`, omitting `GPIO31_V3` FRM, mirroring `spi2_oc1_2`) so `SPI3`
+   can use `GPIO31_V3` as a software GPIO chip-select for `cyttsp-spi`.
+9. **CoreSight disabled in `board.dts`**:
    `ptm@801ae000`, `ptm@801af000`, `funnel@801a6000`, `replicator`,
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID
