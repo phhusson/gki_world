@@ -75,7 +75,19 @@ Thermal cooling_device0 (devfreq-a0300000.gpu) under performance governor:
 
 Final trans_stat: 17 total transitions across all 7 OPPs.
 
-5. Runtime PM autosuspend & recovery
+5. Thermal zone cooling-maps binding (/sys/class/thermal/thermal_zone0)
+-----------------------------------------------------------------------
+Fixed upstream ste-dbx5x0.dtsi cooling-maps (which lacked a child map node)
+in board.dts with map0 (&CPU0) and map1 (&gpu):
+  type                 = cpu-thermal
+  policy               = step_wise
+  temp                 = 22500
+  trip_point_0_type    = passive  (70000 mC, hyst 2000 mC)
+  trip_point_1_type    = critical (85000 mC)
+  cdev0                -> ../cooling_device0 (type=devfreq-a0300000.gpu max=6 cur=0, trip=0, weight=100)
+  cdev1                -> ../cooling_device1 (type=cpufreq-cpu0 max=3 cur=0, trip=0, weight=100)
+
+6. Runtime PM autosuspend & recovery
 ------------------------------------
   echo auto > /sys/bus/platform/devices/a0300000.gpu/power/control
   runtime_status=suspended sgclk_en=0 sgclk_prep=0 mgt=0x00000010 (clock gated off)

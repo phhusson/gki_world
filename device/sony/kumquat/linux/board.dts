@@ -122,6 +122,32 @@
 	};
 
 	thermal-zones {
+		cpu-thermal {
+			/*
+			 * ste-dbx5x0.dtsi places trip/cooling-device directly
+			 * under cooling-maps without a child map node, so
+			 * thermal_of_cm_lookup() binds nothing. Replace with
+			 * proper map0 (CPU0) and map1 (Mali-400 GPU) nodes.
+			 */
+			cooling-maps {
+				/delete-property/ trip;
+				/delete-property/ cooling-device;
+				/delete-property/ contribution;
+
+				map0 {
+					trip = <&cpu_alert>;
+					cooling-device = <&CPU0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <100>;
+				};
+
+				map1 {
+					trip = <&cpu_alert>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <100>;
+				};
+			};
+		};
+
 		battery-thermal {
 			/* Polled by ab8500_btemp. */
 			polling-delay = <0>;
@@ -525,7 +551,7 @@
 		};
 
 		/* Mali-400 GPU (SGA500) devfreq + thermal cooling device. */
-		gpu@a0300000 {
+		gpu: gpu@a0300000 {
 			operating-points-v2 = <&gpu_opp_table>;
 			#cooling-cells = <2>;
 		};

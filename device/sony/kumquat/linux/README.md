@@ -151,9 +151,12 @@ All three Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
   **`49.92`, `99.84`, `133.12`, `199.68`, `266.24`, `319.488` (`/2.5`), and
   `399.36 MHz`** under `simple_ondemand`, `userspace`, `powersave`, and
   `performance` governors, registers `cooling_device0` (`devfreq-a0300000.gpu`,
-  states `0..6`), and drops to `49.92 MHz` + runtime-PM `suspended` when idle
-  (verified live against `PRCM_SGACLK_MGT` and Mali-400 GP/PP0 registers in
-  `device/sony/kumquat/evidence/linux-6.18-gpu-devfreq.txt`).
+  states `0..6`), binds both `cpufreq-cpu0` and `devfreq-a0300000.gpu` to
+  `cpu-thermal`'s 70 C passive trip (`board.dts` fixes upstream
+  `ste-dbx5x0.dtsi`'s missing child node under `cooling-maps`), and drops to
+  `49.92 MHz` + runtime-PM `suspended` when idle (verified live against
+  `PRCM_SGACLK_MGT`, `thermal_zone0/cdev{0,1}`, and Mali-400 GP/PP0 registers
+  in `device/sony/kumquat/evidence/linux-6.18-gpu-devfreq.txt`).
 - **CPUFreq (`cpufreq-dt` + `CONFIG_CPU_FREQ_STAT=y`)**: All 4 DB8500 OPPs
   (`199.68`, `399.36`, `798.72`, `998.40 MHz`) scale live under hardware PLL
   control (fixed busybox `awk` loop benchmark scales linearly: `2.410 s` @
