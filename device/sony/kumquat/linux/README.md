@@ -121,6 +121,24 @@ All three Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
   in `device/sony/kumquat/evidence/linux-6.18-sensors.txt` (`nmk-i2c` IRQs
   `44 -> 194`, zero errors, clean 12 s watchdog recovery to 2ndstage).
 
+## GPU (`Mali-400` / `lima`), CPUFreq, Hardware Crypto & RTC
+
+- **ARM Mali-400 GPU (`CONFIG_DRM_LIMA=y`)**: `gpu@a0300000` probes as
+  `lima 1.1.0` (`gp` + `pp0` r1p0, 32 KiB 4-way L2 cache, `mod rate = 399.36 MHz`),
+  exposing `/dev/dri/card0` and `/dev/dri/renderD128` alongside `mcde`
+  (`/dev/dri/card1`) with `gp`/`gpmmu`/`pp0`/`ppmmu0` interrupts registered.
+- **CPUFreq (`cpufreq-dt` + `CONFIG_CPU_FREQ_STAT=y`)**: All 4 DB8500 OPPs
+  (`199.68`, `399.36`, `798.72`, `998.40 MHz`) scale live under hardware PLL
+  control (fixed busybox `awk` loop benchmark scales linearly: `2.410 s` @
+  200 MHz -> `1.200 s` @ 400 MHz -> `0.600 s` @ 800 MHz -> `0.480 s` @ 1 GHz,
+  exact 5.02x speedup; `186` state transitions recorded).
+- **Hardware Crypto & Hash**: `stm32-hash` (`a03c2000.hash`) and `stm32-cryp`
+  (`a03cb000.cryp`) probe cleanly with all 11 hardware selftests passing
+  (`sha1`, `hmac(sha1)`, `sha256`, `hmac(sha256)`, `ecb/cbc/ctr(aes)`,
+  `ecb/cbc(des)`, `ecb/cbc(des3_ede)`).
+- **RTCs**: `ab8500-rtc` (`rtc0`) and `rtc-pl031` (`rtc1`) both probe cleanly.
+- Verified live in `device/sony/kumquat/evidence/linux-6.18-gpu-cpufreq.txt`.
+
 ## Hardware-Specific Fixes (`soc/stericsson/u8500/linux/patches/`)
 
 1. **`0001-musb-gadget-deliver-pending-rx-packet-on-ep-restart.patch`**:
