@@ -335,8 +335,104 @@
 			as3676_bl: backlight@40 {
 				compatible = "ams,as3676-backlight";
 				reg = <0x40>;
+				#address-cells = <1>;
+				#size-cells = <0>;
 				led-max-microamp = <20000>;
 				ams,step-up-vtuning = <18>;
+
+				/* Top notification RGB LED (CURR1, CURR2, CURR33) */
+				led@0 {
+					reg = <0>;
+					label = "pwr:red";
+					led-max-microamp = <2000>;
+				};
+				led@1 {
+					reg = <1>;
+					label = "pwr:green";
+					led-max-microamp = <2000>;
+				};
+				led@12 {
+					reg = <12>;
+					label = "pwr:blue";
+					led-max-microamp = <1000>;
+					ams,on-charge-pump;
+				};
+
+				/* Illumination bar — left zone (RGB1..RGB3) */
+				led@3 {
+					reg = <3>;
+					label = "l-key:red";
+					led-max-microamp = <6410>;
+					ams,on-charge-pump;
+				};
+				led@4 {
+					reg = <4>;
+					label = "l-key:green";
+					led-max-microamp = <12000>;
+					ams,on-charge-pump;
+				};
+				led@5 {
+					reg = <5>;
+					label = "l-key:blue";
+					led-max-microamp = <7660>;
+					ams,on-charge-pump;
+				};
+
+				/* Illumination bar — middle zone (CURR41..CURR43) */
+				led@6 {
+					reg = <6>;
+					label = "m-key:red";
+					led-max-microamp = <6410>;
+					ams,on-charge-pump;
+				};
+				led@7 {
+					reg = <7>;
+					label = "m-key:green";
+					led-max-microamp = <12000>;
+					ams,on-charge-pump;
+				};
+				led@8 {
+					reg = <8>;
+					label = "m-key:blue";
+					led-max-microamp = <7660>;
+					ams,on-charge-pump;
+				};
+
+				/* Illumination bar — right zone (CURR30..CURR32) */
+				led@9 {
+					reg = <9>;
+					label = "r-key:red";
+					led-max-microamp = <6410>;
+					ams,on-charge-pump;
+				};
+				led@10 {
+					reg = <10>;
+					label = "r-key:green";
+					led-max-microamp = <12000>;
+					ams,on-charge-pump;
+				};
+				led@11 {
+					reg = <11>;
+					label = "r-key:blue";
+					led-max-microamp = <7660>;
+					ams,on-charge-pump;
+				};
+			};
+
+			flash@53 {
+				compatible = "ti,lm3561";
+				reg = <0x53>;
+				enable-gpios = <&gpio0 6 GPIO_ACTIVE_HIGH>;
+				ti,current-limit-microamp = <1000000>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&lm3561_default_mode>;
+
+				led {
+					label = "white:flash";
+					led-max-microamp = <149600>;
+					flash-max-microamp = <600000>;
+					flash-max-timeout-us = <1024000>;
+				};
 			};
 
 			proximity@54 {
@@ -543,6 +639,15 @@
 			kumquat_cfg2 {
 				pins = "GPIO158_C18";
 				ste,config = <&gpio_out_hi>;
+			};
+		};
+	};
+
+	flash {
+		lm3561_default_mode: lm3561_default {
+			kumquat_cfg1 {
+				pins = "GPIO6_AF6"; /* LM3561 HW reset/enable */
+				ste,config = <&gpio_out_lo>;
 			};
 		};
 	};

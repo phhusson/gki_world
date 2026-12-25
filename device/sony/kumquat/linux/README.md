@@ -205,6 +205,37 @@ All three Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
   with all `ab8500-codec.0` DAPM widgets and clocks cleanly wired and zero
   errors.
 
+## LEDs (AS3676 12-Channel RGB Illumination Bar + TI LM3561 Flash/Torch)
+
+All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds`:
+
+- **ams AS3676 12-Channel RGB LEDs (`2-0040`, `0002-backlight-as3676-lcd-backlight.patch`)**:
+  - Top notification RGB LED: `pwr:red` (`CURR1`, `2.0 mA`), `pwr:green`
+    (`CURR2`, `2.0 mA`), `pwr:blue` (`CURR33`, `1.0 mA`, extended mode + charge pump).
+  - Transparent 3-zone illumination bar (all 9 channels on auto charge pump,
+    `cp_sw=0x7f/0x1c`, `CP_control=0x40`):
+    - Left zone: `l-key:red` (`RGB1`, `6.41 mA`), `l-key:green` (`RGB2`,
+      `12.0 mA`), `l-key:blue` (`RGB3`, `7.66 mA`).
+    - Middle zone: `m-key:red` (`CURR41`, `6.41 mA`), `m-key:green` (`CURR42`,
+      `12.0 mA`), `m-key:blue` (`CURR43`, `7.66 mA`).
+    - Right zone: `r-key:red` (`CURR30`, `6.41 mA`), `r-key:green` (`CURR31`,
+      `12.0 mA`), `r-key:blue` (`CURR32`, `7.66 mA`), using AS3676 extended
+      mode (`0x3` in `CURR3_CTRL` with pattern bit cleared).
+  - Supports kernel LED triggers (`heartbeat`, `timer`, `default-on`,
+    `ab8500_fg-*`, `mmc0`/`mmc1`).
+- **TI/National LM3561 Camera Flash/Torch (`2-0053`, `0004-leds-add-ti-lm3561-flash-torch.patch`)**:
+  - Enabled via active-high `GPIO6_AF6`, `1000 mA` current limit, registering
+    `/sys/class/leds/lm3561:white:flash` via `LEDS_CLASS_FLASH`.
+  - Exposes 8 torch steps (`brightness=1..8`, `18.0..149.6 mA`) plus
+    hardware-timed flash strobe (`flash_brightness` `36..600 mA`,
+    `flash_timeout` `32..1024 ms`, `flash_strobe`, `flash_fault`).
+- Verified live in `device/sony/kumquat/evidence/linux-6.18-leds.txt`:
+  all 13 LEDs register cleanly (`ID1=0xae ID2=0x52`, `cp_sw=0x7f/0x1c`,
+  `lm3561 flags=0x00`), RGB sweeps across `pwr:*` and all 3 illumination bar
+  zones, `heartbeat` and `timer` triggers, LM3561 torch (`18 mA` / `56 mA`,
+  zero faults) and 64 ms flash strobe (`73.6 mA`, hardware auto-terminated
+  with `strobe=0`), followed by clean return to 2ndstage fastboot.
+
 ## Hardware-Specific Fixes (`soc/stericsson/u8500/linux/patches/`)
 
 1. **`0001-musb-gadget-deliver-pending-rx-packet-on-ep-restart.patch`**:

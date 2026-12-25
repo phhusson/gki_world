@@ -1,13 +1,14 @@
 From: gki_world <gki_world@local>
-Subject: [PATCH] backlight: add ams AS3676 I2C LCD backlight driver
+Subject: [PATCH] backlight: add ams AS3676 I2C LCD backlight and 12-channel RGB LED driver
 
-Add an I2C backlight driver for the ams AS3676 step-up DCDC + CURR6 LCD
-backlight channel used on Sony Xperia U (ST25i / kumquat) at I2C2 0x40.
+Add an I2C driver for the ams AS3676 step-up DCDC + CURR6 LCD backlight
+and all 12 RGB LED channels (notification RGB + 3-zone illumination bar)
+used on Sony Xperia U (ST25i / kumquat) at I2C2 0x40.
 
 Signed-off-by: gki_world <gki_world@local>
 ---
 diff --git a/drivers/video/backlight/Kconfig b/drivers/video/backlight/Kconfig
-index d9374d208..1d88a919c 100644
+index d9374d208..a1ce85ce9 100644
 --- a/drivers/video/backlight/Kconfig
 +++ b/drivers/video/backlight/Kconfig
 @@ -487,6 +487,13 @@ config BACKLIGHT_RAVE_SP
@@ -15,11 +16,11 @@ index d9374d208..1d88a919c 100644
  	  Support for backlight control on RAVE SP device.
  
 +config BACKLIGHT_AS3676
-+	tristate "ams AS3676 I2C LCD Backlight Driver"
-+	depends on I2C
++	tristate "ams AS3676 I2C LCD Backlight and LED Driver"
++	depends on I2C && LEDS_CLASS
 +	help
-+	  Say Y here to enable LCD backlight control (CURR6 + step-up DCDC)
-+	  on the ams AS3676 I2C LED/backlight controller.
++	  Say Y here to enable LCD backlight (CURR6 + step-up DCDC) and
++	  12-channel RGB LED control on the ams AS3676 I2C controller.
 +
  config BACKLIGHT_LED
  	tristate "Generic LED based Backlight Driver"
@@ -37,49 +38,111 @@ index dfbb169bf..438e884c2 100644
  obj-$(CONFIG_BACKLIGHT_LED)		+= led_bl.o
 diff --git a/drivers/video/backlight/as3676_bl.c b/drivers/video/backlight/as3676_bl.c
 new file mode 100644
-index 000000000..4a9d86027
+index 000000000..5a67a85f0
 --- /dev/null
 +++ b/drivers/video/backlight/as3676_bl.c
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,421 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
-+ * ams AS3676 I2C LCD backlight driver (CURR6 + step-up DCDC boost converter).
++ * ams AS3676 I2C LCD backlight and 12-channel RGB LED driver.
 + *
-+ * Register map and current scaling derived from Sony Mobile's
++ * Register map, extended-mode handling for CURR30..33, charge pump auto-on,
++ * DCDC step-up boost control, and current scaling derived from Sony Mobile's
 + * leds-as3676_vendor.c / leds-kumquat.c on Sony Xperia U (ST25i / kumquat).
 + */
 +
 +#include <linux/backlight.h>
 +#include <linux/i2c.h>
++#include <linux/leds.h>
 +#include <linux/module.h>
++#include <linux/mutex.h>
 +#include <linux/of.h>
 +
 +#define AS3676_REG_CONTROL		0x00
 +#define AS3676_CTRL_DCDC_ON		BIT(3)
 +
++#define AS3676_REG_CURR12_CTRL		0x01
 +#define AS3676_REG_CURR_RGB_CTRL	0x02
-+#define AS3676_CURR6_MODE_SHIFT		6
-+#define AS3676_CURR6_MODE_MASK		(0x3 << AS3676_CURR6_MODE_SHIFT)
-+#define AS3676_CURR6_MODE_ON		(0x1 << AS3676_CURR6_MODE_SHIFT)
++#define AS3676_REG_CURR3_CTRL		0x03
++#define AS3676_REG_CURR4_CTRL		0x04
 +
++#define AS3676_REG_CURR1_CURRENT	0x09
++#define AS3676_REG_CURR2_CURRENT	0x0a
++#define AS3676_REG_RGB1_CURRENT		0x0b
++#define AS3676_REG_RGB2_CURRENT		0x0c
++#define AS3676_REG_RGB3_CURRENT		0x0d
++#define AS3676_REG_CURR41_CURRENT	0x13
++#define AS3676_REG_CURR42_CURRENT	0x14
++#define AS3676_REG_CURR43_CURRENT	0x15
++#define AS3676_REG_PATTERN_CTRL		0x18
 +#define AS3676_REG_DCDC_CTRL1		0x21
 +#define AS3676_DCDC_VTUNING_SHIFT	3
 +#define AS3676_DCDC_VTUNING_MASK	0x18
-+
++#define AS3676_REG_CP_CTRL		0x23
++#define AS3676_CP_AUTO_ON		BIT(6)
++#define AS3676_REG_CP_MODE_SW1		0x24
++#define AS3676_REG_CP_MODE_SW2		0x25
 +#define AS3676_REG_CURR6_CURRENT	0x2f
 +#define AS3676_REG_ASIC_ID1		0x3e
 +#define AS3676_REG_ASIC_ID2		0x3f
++#define AS3676_REG_CURR30_CURRENT	0x40
++#define AS3676_REG_CURR31_CURRENT	0x41
++#define AS3676_REG_CURR32_CURRENT	0x42
++#define AS3676_REG_CURR33_CURRENT	0x43
 +
 +#define AS3676_ASIC_ID1_EXPECTED	0xae
 +#define AS3676_MAX_BRIGHTNESS		255
 +#define AS3676_DEFAULT_BRIGHTNESS	180
 +#define AS3676_DEFAULT_MAX_CURRENT_UA	20000
 +#define AS3676_FULL_SCALE_UA		38250
++#define AS3676_NUM_CHANNELS		13
++#define AS3676_CH_BACKLIGHT		2
 +
-+struct as3676_bl {
-+	struct i2c_client *client;
++struct as3676_chan_info {
++	u8 curr_reg;
++	u8 mode_reg;
++	u8 mode_shift;
++	u8 cp_reg;
++	u8 cp_shift;
++	bool ext_mode;
++	bool dcdc_capable;
++};
++
++static const struct as3676_chan_info as3676_chans[AS3676_NUM_CHANNELS] = {
++	[0]  = { AS3676_REG_CURR1_CURRENT,  AS3676_REG_CURR12_CTRL,   0, AS3676_REG_CP_MODE_SW2, 0, false, true  },
++	[1]  = { AS3676_REG_CURR2_CURRENT,  AS3676_REG_CURR12_CTRL,   2, AS3676_REG_CP_MODE_SW2, 1, false, true  },
++	[2]  = { AS3676_REG_CURR6_CURRENT,  AS3676_REG_CURR_RGB_CTRL, 6, AS3676_REG_CP_MODE_SW2, 7, false, true  },
++	[3]  = { AS3676_REG_RGB1_CURRENT,   AS3676_REG_CURR_RGB_CTRL, 0, AS3676_REG_CP_MODE_SW1, 4, false, false },
++	[4]  = { AS3676_REG_RGB2_CURRENT,   AS3676_REG_CURR_RGB_CTRL, 2, AS3676_REG_CP_MODE_SW1, 5, false, false },
++	[5]  = { AS3676_REG_RGB3_CURRENT,   AS3676_REG_CURR_RGB_CTRL, 4, AS3676_REG_CP_MODE_SW1, 6, false, false },
++	[6]  = { AS3676_REG_CURR41_CURRENT, AS3676_REG_CURR4_CTRL,    0, AS3676_REG_CP_MODE_SW2, 2, false, false },
++	[7]  = { AS3676_REG_CURR42_CURRENT, AS3676_REG_CURR4_CTRL,    2, AS3676_REG_CP_MODE_SW2, 3, false, false },
++	[8]  = { AS3676_REG_CURR43_CURRENT, AS3676_REG_CURR4_CTRL,    4, AS3676_REG_CP_MODE_SW2, 4, false, false },
++	[9]  = { AS3676_REG_CURR30_CURRENT, AS3676_REG_CURR3_CTRL,    0, AS3676_REG_CP_MODE_SW1, 0, true,  false },
++	[10] = { AS3676_REG_CURR31_CURRENT, AS3676_REG_CURR3_CTRL,    2, AS3676_REG_CP_MODE_SW1, 1, true,  false },
++	[11] = { AS3676_REG_CURR32_CURRENT, AS3676_REG_CURR3_CTRL,    4, AS3676_REG_CP_MODE_SW1, 2, true,  false },
++	[12] = { AS3676_REG_CURR33_CURRENT, AS3676_REG_CURR3_CTRL,    6, AS3676_REG_CP_MODE_SW1, 3, true,  false },
++};
++
++struct as3676_chip;
++
++struct as3676_led {
++	struct led_classdev cdev;
++	struct as3676_chip *chip;
++	u8 ch;
 +	u32 max_current_ua;
++	bool on_charge_pump;
++};
++
++struct as3676_chip {
++	struct i2c_client *client;
++	struct mutex lock;
++	struct backlight_device *bl;
++	u32 bl_max_current_ua;
 +	u32 step_up_vtuning;
++	u16 dcdc_mask;
++	unsigned int num_leds;
++	struct as3676_led leds[AS3676_NUM_CHANNELS];
 +};
 +
 +static int as3676_modify_reg(struct i2c_client *client, u8 reg, u8 mask, u8 val)
@@ -92,59 +155,215 @@ index 000000000..4a9d86027
 +	return i2c_smbus_write_byte_data(client, reg, (cur & ~mask) | (val & mask));
 +}
 +
-+static int as3676_bl_update_status(struct backlight_device *bl)
++static int as3676_set_channel_locked(struct as3676_chip *chip, u8 ch,
++				     u32 max_current_ua, bool on_charge_pump,
++				     unsigned int brightness)
 +{
-+	struct as3676_bl *as = bl_get_data(bl);
-+	int brightness = backlight_get_brightness(bl);
++	const struct as3676_chan_info *ci = &as3676_chans[ch];
++	u8 mode_mask = 0x3 << ci->mode_shift;
 +	u8 curr_reg = 0;
 +	int ret;
 +
 +	if (brightness > 0) {
-+		curr_reg = (brightness * as->max_current_ua +
++		u8 on_mode = ci->ext_mode ? 0x3 : 0x1;
++
++		curr_reg = (brightness * max_current_ua +
 +			    AS3676_FULL_SCALE_UA / 2) / AS3676_FULL_SCALE_UA;
 +		if (!curr_reg)
 +			curr_reg = 1;
 +
-+		ret = as3676_modify_reg(as->client, AS3676_REG_CURR_RGB_CTRL,
-+					AS3676_CURR6_MODE_MASK,
-+					AS3676_CURR6_MODE_ON);
++		if (ci->ext_mode) {
++			ret = as3676_modify_reg(chip->client,
++						AS3676_REG_PATTERN_CTRL,
++						BIT(ci->cp_shift + 4), 0);
++			if (ret)
++				return ret;
++		}
++
++		ret = as3676_modify_reg(chip->client, ci->mode_reg,
++					mode_mask, on_mode << ci->mode_shift);
 +		if (ret)
 +			return ret;
 +
-+		ret = i2c_smbus_write_byte_data(as->client,
-+						AS3676_REG_CURR6_CURRENT,
-+						curr_reg);
++		ret = i2c_smbus_write_byte_data(chip->client,
++						ci->curr_reg, curr_reg);
 +		if (ret)
 +			return ret;
 +
-+		return as3676_modify_reg(as->client, AS3676_REG_CONTROL,
-+					 AS3676_CTRL_DCDC_ON,
-+					 AS3676_CTRL_DCDC_ON);
++		if (ci->dcdc_capable && !on_charge_pump)
++			chip->dcdc_mask |= BIT(ch);
++	} else {
++		ret = as3676_modify_reg(chip->client, ci->mode_reg,
++					mode_mask, 0);
++		if (ret)
++			return ret;
++
++		if (ci->ext_mode) {
++			ret = as3676_modify_reg(chip->client,
++						AS3676_REG_PATTERN_CTRL,
++						BIT(ci->cp_shift + 4), 0);
++			if (ret)
++				return ret;
++		}
++
++		ret = i2c_smbus_write_byte_data(chip->client, ci->curr_reg, 0);
++		if (ret)
++			return ret;
++
++		if (ci->dcdc_capable && !on_charge_pump)
++			chip->dcdc_mask &= ~BIT(ch);
 +	}
 +
-+	ret = as3676_modify_reg(as->client, AS3676_REG_CURR_RGB_CTRL,
-+				AS3676_CURR6_MODE_MASK, 0);
-+	if (ret)
-+		return ret;
++	if (ci->dcdc_capable && !on_charge_pump) {
++		ret = as3676_modify_reg(chip->client, AS3676_REG_CONTROL,
++					AS3676_CTRL_DCDC_ON,
++					chip->dcdc_mask ? AS3676_CTRL_DCDC_ON : 0);
++		if (ret)
++			return ret;
++	}
 +
-+	ret = i2c_smbus_write_byte_data(as->client, AS3676_REG_CURR6_CURRENT, 0);
-+	if (ret)
-+		return ret;
++	return 0;
++}
 +
-+	return as3676_modify_reg(as->client, AS3676_REG_CONTROL,
-+				 AS3676_CTRL_DCDC_ON, 0);
++static int as3676_bl_update_status(struct backlight_device *bl)
++{
++	struct as3676_chip *chip = bl_get_data(bl);
++	int brightness = backlight_get_brightness(bl);
++	int ret;
++
++	mutex_lock(&chip->lock);
++	ret = as3676_set_channel_locked(chip, AS3676_CH_BACKLIGHT,
++					chip->bl_max_current_ua, false,
++					brightness);
++	mutex_unlock(&chip->lock);
++	return ret;
 +}
 +
 +static const struct backlight_ops as3676_bl_ops = {
 +	.update_status = as3676_bl_update_status,
 +};
 +
++static int as3676_led_brightness_set(struct led_classdev *cdev,
++				     enum led_brightness brightness)
++{
++	struct as3676_led *led = container_of(cdev, struct as3676_led, cdev);
++	struct as3676_chip *chip = led->chip;
++	int ret;
++
++	mutex_lock(&chip->lock);
++	ret = as3676_set_channel_locked(chip, led->ch, led->max_current_ua,
++					led->on_charge_pump, brightness);
++	mutex_unlock(&chip->lock);
++	return ret;
++}
++
++static int as3676_probe_leds(struct as3676_chip *chip)
++{
++	struct device *dev = &chip->client->dev;
++	struct device_node *child;
++	u8 cp_sw1 = 0, cp_sw2 = 0;
++	int ret;
++
++	for_each_available_child_of_node(dev->of_node, child) {
++		struct led_init_data init_data = { .fwnode = of_fwnode_handle(child) };
++		struct as3676_led *led;
++		const struct as3676_chan_info *ci;
++		u32 ch, max_ua = 5000;
++
++		if (of_property_read_u32(child, "reg", &ch) ||
++		    ch >= AS3676_NUM_CHANNELS || ch == AS3676_CH_BACKLIGHT) {
++			dev_warn(dev, "ignoring invalid LED child %pOFn\n", child);
++			continue;
++		}
++		if (chip->num_leds >= AS3676_NUM_CHANNELS) {
++			of_node_put(child);
++			break;
++		}
++
++		of_property_read_u32(child, "led-max-microamp", &max_ua);
++		if (max_ua > AS3676_FULL_SCALE_UA)
++			max_ua = AS3676_FULL_SCALE_UA;
++		max_ua = (max_ua / 150) * 150;
++		if (!max_ua)
++			max_ua = 150;
++
++		led = &chip->leds[chip->num_leds];
++		led->chip = chip;
++		led->ch = ch;
++		led->max_current_ua = max_ua;
++		led->on_charge_pump = of_property_read_bool(child,
++							    "ams,on-charge-pump");
++
++		ci = &as3676_chans[ch];
++		if (led->on_charge_pump) {
++			if (ci->cp_reg == AS3676_REG_CP_MODE_SW1)
++				cp_sw1 |= BIT(ci->cp_shift);
++			else
++				cp_sw2 |= BIT(ci->cp_shift);
++
++			ret = i2c_smbus_write_byte_data(chip->client,
++							AS3676_REG_CP_MODE_SW1,
++							cp_sw1);
++			if (ret) {
++				of_node_put(child);
++				return ret;
++			}
++			ret = i2c_smbus_write_byte_data(chip->client,
++							AS3676_REG_CP_MODE_SW2,
++							cp_sw2);
++			if (ret) {
++				of_node_put(child);
++				return ret;
++			}
++			ret = i2c_smbus_write_byte_data(chip->client,
++							AS3676_REG_CP_CTRL,
++							AS3676_CP_AUTO_ON);
++			if (ret) {
++				of_node_put(child);
++				return ret;
++			}
++		}
++
++		/* Ensure channel starts cleanly off before registering */
++		as3676_set_channel_locked(chip, ch, max_ua,
++					  led->on_charge_pump, 0);
++
++		led->cdev.max_brightness = AS3676_MAX_BRIGHTNESS;
++		led->cdev.brightness_set_blocking = as3676_led_brightness_set;
++
++		ret = devm_led_classdev_register_ext(dev, &led->cdev, &init_data);
++		if (ret) {
++			of_node_put(child);
++			return dev_err_probe(dev, ret,
++					     "failed to register LED ch %u\n", ch);
++		}
++
++		chip->num_leds++;
++	}
++
++	if (!cp_sw1 && !cp_sw2) {
++		ret = i2c_smbus_write_byte_data(chip->client,
++						AS3676_REG_CP_MODE_SW1, 0);
++		if (ret)
++			return ret;
++		ret = i2c_smbus_write_byte_data(chip->client,
++						AS3676_REG_CP_MODE_SW2, 0);
++		if (ret)
++			return ret;
++	}
++
++	if (chip->num_leds)
++		dev_info(dev, "registered %u AS3676 LEDs (cp_sw=0x%02x/0x%02x)\n",
++			 chip->num_leds, cp_sw1, cp_sw2);
++
++	return 0;
++}
++
 +static int as3676_bl_probe(struct i2c_client *client)
 +{
 +	struct device *dev = &client->dev;
 +	struct backlight_properties props = {};
-+	struct backlight_device *bl;
-+	struct as3676_bl *as;
++	struct as3676_chip *chip;
 +	int id1, id2, ret;
 +
 +	id1 = i2c_smbus_read_byte_data(client, AS3676_REG_ASIC_ID1);
@@ -160,26 +379,27 @@ index 000000000..4a9d86027
 +
 +	dev_info(dev, "detected AS3676 (ID1=0x%02x ID2=0x%02x)\n", id1, id2);
 +
-+	as = devm_kzalloc(dev, sizeof(*as), GFP_KERNEL);
-+	if (!as)
++	chip = devm_kzalloc(dev, sizeof(*chip), GFP_KERNEL);
++	if (!chip)
 +		return -ENOMEM;
 +
-+	as->client = client;
-+	as->max_current_ua = AS3676_DEFAULT_MAX_CURRENT_UA;
-+	as->step_up_vtuning = 18;
++	chip->client = client;
++	mutex_init(&chip->lock);
++	chip->bl_max_current_ua = AS3676_DEFAULT_MAX_CURRENT_UA;
++	chip->step_up_vtuning = 18;
 +
 +	of_property_read_u32(dev->of_node, "led-max-microamp",
-+			     &as->max_current_ua);
++			     &chip->bl_max_current_ua);
 +	of_property_read_u32(dev->of_node, "ams,step-up-vtuning",
-+			     &as->step_up_vtuning);
++			     &chip->step_up_vtuning);
 +
-+	if (as->max_current_ua > AS3676_FULL_SCALE_UA)
-+		as->max_current_ua = AS3676_FULL_SCALE_UA;
-+	as->max_current_ua = (as->max_current_ua / 150) * 150;
++	if (chip->bl_max_current_ua > AS3676_FULL_SCALE_UA)
++		chip->bl_max_current_ua = AS3676_FULL_SCALE_UA;
++	chip->bl_max_current_ua = (chip->bl_max_current_ua / 150) * 150;
 +
 +	ret = as3676_modify_reg(client, AS3676_REG_DCDC_CTRL1,
 +				AS3676_DCDC_VTUNING_MASK,
-+				as->step_up_vtuning << AS3676_DCDC_VTUNING_SHIFT);
++				chip->step_up_vtuning << AS3676_DCDC_VTUNING_SHIFT);
 +	if (ret)
 +		return ret;
 +
@@ -187,24 +407,35 @@ index 000000000..4a9d86027
 +	props.max_brightness = AS3676_MAX_BRIGHTNESS;
 +	props.brightness = AS3676_DEFAULT_BRIGHTNESS;
 +
-+	bl = devm_backlight_device_register(dev, "as3676-backlight", dev, as,
-+					    &as3676_bl_ops, &props);
-+	if (IS_ERR(bl))
-+		return dev_err_probe(dev, PTR_ERR(bl),
++	chip->bl = devm_backlight_device_register(dev, "as3676-backlight", dev,
++						  chip, &as3676_bl_ops, &props);
++	if (IS_ERR(chip->bl))
++		return dev_err_probe(dev, PTR_ERR(chip->bl),
 +				     "failed to register backlight\n");
 +
-+	i2c_set_clientdata(client, bl);
-+	backlight_update_status(bl);
++	i2c_set_clientdata(client, chip);
++	backlight_update_status(chip->bl);
++
++	ret = as3676_probe_leds(chip);
++	if (ret)
++		return ret;
 +
 +	return 0;
 +}
 +
 +static void as3676_bl_remove(struct i2c_client *client)
 +{
-+	struct backlight_device *bl = i2c_get_clientdata(client);
++	struct as3676_chip *chip = i2c_get_clientdata(client);
++	unsigned int i;
 +
-+	bl->props.brightness = 0;
-+	backlight_update_status(bl);
++	mutex_lock(&chip->lock);
++	for (i = 0; i < chip->num_leds; i++)
++		as3676_set_channel_locked(chip, chip->leds[i].ch,
++					  chip->leds[i].max_current_ua,
++					  chip->leds[i].on_charge_pump, 0);
++	as3676_set_channel_locked(chip, AS3676_CH_BACKLIGHT,
++				  chip->bl_max_current_ua, false, 0);
++	mutex_unlock(&chip->lock);
 +}
 +
 +static const struct of_device_id as3676_bl_of_match[] = {
@@ -230,5 +461,5 @@ index 000000000..4a9d86027
 +};
 +module_i2c_driver(as3676_bl_driver);
 +
-+MODULE_DESCRIPTION("ams AS3676 I2C LCD Backlight Driver");
++MODULE_DESCRIPTION("ams AS3676 I2C LCD Backlight and RGB LED Driver");
 +MODULE_LICENSE("GPL");
