@@ -1,0 +1,73 @@
+=== KERNEL ===
+Linux (none) 6.18.67-g18432203ad73-dirty #36 SMP Fri Dec 25 15:25:41 CET 2026 armv7l Linux
+2.60 3.25
+=== MMC / SDIO DEVICES ===
+[    1.258609] mmci-pl18x 80118000.mmc: allocated mmc-pwrseq
+[    1.272041] mmci-pl18x 80118000.mmc: mmc1: PL180 manf 80 rev4 at 0x80118000 irq 71,0 (pio)
+[    1.272229] mmci-pl18x 80118000.mmc: DMA channels RX dma0chan0, TX dma0chan1
+[    1.738224] mmc1: new SDIO card at address 0001
+[    1.825629] cw1200_wlan_sdio mmc1:0001:1: Direct firmware load for wsm_22.bin failed with error -2
+[    1.830707] cw1200_wlan_sdio mmc1:0001:1: probe with driver cw1200_wlan_sdio failed with error -2
+[    1.908076] mmci-pl18x 80114000.mmc: mmc0: PL180 manf 80 rev4 at 0x80114000 irq 82,0 (pio)
+[    1.908192] mmci-pl18x 80114000.mmc: DMA channels RX dma0chan4, TX dma0chan5
+[    2.074908] mmc0: new high speed MMC card at address 0001
+[    2.075890] mmcblk0: mmc0:0001 M8G2FB 7.28 GiB
+[    2.092363] mmcblk0boot0: mmc0:0001 M8G2FB 2.00 MiB
+[    2.095657] mmcblk0boot1: mmc0:0001 M8G2FB 2.00 MiB
+[    2.114583] mmcblk0rpmb: mmc0:0001 M8G2FB 128 KiB, chardev (245:0)
+total 0
+drwxr-xr-x    2 0        0                0 Nov 25 11:00 .
+drwxr-xr-x    4 0        0                0 Nov 25 11:00 ..
+lrwxrwxrwx    1 0        0                0 Nov 25 11:00 mmc1:0001:1 -> ../../../devices/platform/soc/80118000.mmc/mmc_host/mmc1/mmc1:0001/mmc1:0001:1
+mmc1:0001:1: vendor=0x0020 device=0x2280 class=0x00
+=== MOUNT /system RO & BIND CW1200 ===
+-rw-r--r--    1 0        0              632 Sep 14  2012 /lib/firmware/sdd_22.bin
+-rw-r--r--    1 0        0            97824 Sep 14  2012 /lib/firmware/wsm_22.bin
+=== CW1200 PROBE & WSM INIT DMESG ===
+[    1.738674] cw1200_wlan_sdio: Probe called
+[    1.825412] CW1x00 Cut 2.2 silicon detected.
+[    1.825629] cw1200_wlan_sdio mmc1:0001:1: Direct firmware load for wsm_22.bin failed with error -2
+[    1.830707] cw1200_wlan_sdio mmc1:0001:1: probe with driver cw1200_wlan_sdio failed with error -2
+[    3.414705] cw1200_wlan_sdio: Probe called
+[    3.459242] CW1x00 Cut 2.2 silicon detected.
+[    6.235238] Firmware download completed.
+[    6.247552] CW1200 WSM init done.
+[    6.247552]    Input buffers: 8 x 1632 bytes
+[    6.247552]    Hardware: 261.5
+[    6.247552]    WSM firmware [WSM_A30.02.0395_PTA4W Jun 18 2012 10:13:51], ver: 3002, build: 395,   api: 1044, cap: 0x000B
+[    6.303472] ieee80211 phy1: Selected rate control algorithm 'minstrel_ht'
+[    6.305282] Registered as 'phy1'
+=== NETDEV & DEBUGFS STATUS ===
+1: lo: <LOOPBACK> mtu 65536 qdisc noop state DOWN qlen 1000
+    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00
+2: sit0@NONE: <NOARP> mtu 1480 qdisc noop state DOWN qlen 1000
+    link/sit 0.0.0.0 brd 0.0.0.0
+3: wlan0: <BROADCAST,MULTICAST> mtu 1500 qdisc noop state DOWN qlen 1000
+    link/ether 02:80:e1:ae:60:2d brd ff:ff:ff:ff:ff:ff
+ 78:          3          0 nmk5-714-745   9 Edge      cw1200_wlan_irq
+CW1200 Wireless LAN driver status
+Hardware:   261.5
+Firmware:   WSM 3002.395
+FW API:     1044
+FW caps:    0x000B
+FW label:  'WSM_A30.02.0395_PTA4W Jun 18 2012 10:13:51'
+Mode:       unspecified
+Join state: passive
+Filter:     beacons
+EDCA(0):    0, 0, 0, 0, 0
+EDCA(1):    0, 0, 0, 0, 0
+EDCA(2):    0, 0, 0, 0, 0
+EDCA(3):    0, 0, 0, 0, 0
+HT:         off
+RSSI thold: 0
+RSSI hyst:  0
+Long retr:  0
+Short retr: 0
+RC in use:  0
+
+=== BATTERY ===
+POWER_SUPPLY_VOLTAGE_NOW=4169430
+POWER_SUPPLY_CURRENT_NOW=-160392
+POWER_SUPPLY_CAPACITY=99
+POWER_SUPPLY_CAPACITY_LEVEL=Full
+=== DONE ===

@@ -12,6 +12,7 @@
 #include "ste-db8500.dtsi"
 #include "ste-ab8500.dtsi"
 #include "ste-dbx5x0-pinctrl.dtsi"
+#include <dt-bindings/clock/ste-ab8500.h>
 #include <dt-bindings/gpio/gpio.h>
 
 / {
@@ -21,6 +22,11 @@
 
 	chosen {
 		stdout-path = "serial2:115200n8";
+	};
+
+	aliases {
+		mmc0 = &sdi4;
+		mmc1 = &sdi1;
 	};
 
 	memory@0 {
@@ -128,6 +134,32 @@
 					     100000  186>;
 	};
 
+	/*
+	 * CW1200/CG2900 combo module PMU enable (GPIO86_C6 = WLAN_PMU_EN);
+	 * provides 3.0 V nominal OCR mask for SDI1 and powers CW1200 PMU/XO.
+	 * GPIO20_AB4 (WRESETN) is sequenced via mmc-pwrseq-simple.
+	 */
+	wlan_vbat_reg: regulator-wlan-vbat {
+		compatible = "regulator-fixed";
+		regulator-name = "wlan-pmu-en";
+		regulator-min-microvolt = <3000000>;
+		regulator-max-microvolt = <3000000>;
+		gpio = <&gpio2 22 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <50000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&wlan_pmu_en_default_mode>;
+	};
+
+	wlan_pwrseq: wlan-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		reset-gpios = <&gpio0 20 GPIO_ACTIVE_LOW>;
+		post-power-on-delay-ms = <50>;
+		power-off-delay-us = <2000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&wlan_pwrseq_default_mode>;
+	};
+
 	soc {
 		serial@80007000 {
 			pinctrl-names = "default", "sleep";
@@ -142,7 +174,7 @@
 		};
 
 		/* SDI4: on-board 8-bit High-Speed eMMC (Samsung M8G2FB, 7.28 GiB). */
-		mmc@80114000 {
+		sdi4: mmc@80114000 {
 			arm,primecell-periphid = <0x10480180>;
 			max-frequency = <50000000>;
 			bus-width = <8>;
@@ -155,6 +187,30 @@
 			pinctrl-0 = <&mc4_a_1_default>;
 			pinctrl-1 = <&mc4_a_1_sleep>;
 			status = "okay";
+		};
+
+		/* SDI1: ST-Ericsson CW1200 802.11b/g/n SDIO WLAN. */
+		sdi1: mmc@80118000 {
+			arm,primecell-periphid = <0x10480180>;
+			max-frequency = <12500000>;
+			bus-width = <1>;
+			non-removable;
+			vmmc-supply = <&wlan_vbat_reg>;
+			mmc-pwrseq = <&wlan_pwrseq>;
+			pinctrl-names = "default", "sleep";
+			pinctrl-0 = <&mc1_a_2_default &wlan_irq_default_mode>;
+			pinctrl-1 = <&mc1_a_2_sleep>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			wifi@1 {
+				reg = <1>;
+				interrupt-parent = <&gpio5>;
+				interrupts = <9 IRQ_TYPE_EDGE_RISING>;
+				st,ref-clk = <26000>;
+				st,sdd-file = "sdd_22.bin";
+			};
 		};
 
 		/* I2C2 (GPIO10/11): LSM303DLHC accel/magn, AS3676 backlight, APDS9702 prox. */
@@ -294,6 +350,29 @@
 			kumquat_cfg1 {
 				pins = "GPIO89_E6"; /* APDS9702 DOUT */
 				ste,config = <&gpio_in_pu>;
+			};
+		};
+	};
+
+	wlan {
+		wlan_pmu_en_default_mode: wlan_pmu_en_default {
+			kumquat_cfg1 {
+				pins = "GPIO86_C6"; /* WLAN_PMU_EN */
+				ste,config = <&gpio_out_lo>;
+			};
+		};
+
+		wlan_pwrseq_default_mode: wlan_pwrseq_default {
+			kumquat_cfg1 {
+				pins = "GPIO20_AB4"; /* SDIO_WLAN_ENABLE / WRESETN */
+				ste,config = <&gpio_out_lo>;
+			};
+		};
+
+		wlan_irq_default_mode: wlan_irq_default {
+			kumquat_cfg1 {
+				pins = "GPIO169_D22"; /* CW1200 WLAN_IRQ */
+				ste,config = <&gpio_in_nopull>;
 			};
 		};
 	};

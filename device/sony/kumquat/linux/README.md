@@ -139,6 +139,34 @@ All three Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
 - **RTCs**: `ab8500-rtc` (`rtc0`) and `rtc-pl031` (`rtc1`) both probe cleanly.
 - Verified live in `device/sony/kumquat/evidence/linux-6.18-gpu-cpufreq.txt`.
 
+## Wi-Fi (`SDI1` / ST-Ericsson CW1200 SDIO WLAN)
+
+- `device/sony/kumquat/linux/board.dts` enables `sdi1: mmc@80118000` (PL180
+  rev4 `0x10480180`, DMA40, `mc1_a_2` pinctrl, `wlan_vbat_reg` on `GPIO86_C6`
+  `WLAN_PMU_EN`, `wlan_pwrseq` on `GPIO20_AB4` `WRESETN`, and `wifi@1` using
+  out-of-band rising-edge IRQ `GPIO169_D22`, `st,ref-clk = <26000>`,
+  `st,sdd-file = "sdd_22.bin"`). Explicit `aliases` pin `mmc0 = &sdi4` (eMMC)
+  and `mmc1 = &sdi1` (WLAN).
+- `soc/stericsson/u8500/linux/patches/0007-wifi-cw1200-sdio-add-of-support-and-request-fw-before-reset.patch`
+  adds DT parsing, `CONFIG_VMAP_STACK` bounce buffering for stack-allocated
+  register I/O, Nomadik edge-rising GPIO IRQ (`IRQF_TRIGGER_RISING`), U8500
+  32-byte `align_size` rounding, 4-byte direct-mode APB firmware upload
+  chunks, and `request_firmware()` before releasing CW1200 CPU reset so late
+  binding after a read-only `/system` mount works cleanly.
+- Verified live in `device/sony/kumquat/evidence/linux-6.18-wifi.txt` using
+  the device's own `/dev/mmcblk0p10` (`/system/etc/firmware/{wsm_22.bin,sdd_22.bin}`,
+  mounted read-only): `mmc1:0001:1` (`0x0020:0x2280`, Cut 2.2 silicon)
+  enumerates, `wsm_22.bin` downloads cleanly (`Firmware download completed`),
+  `WSM firmware [WSM_A30.02.0395_PTA4W Jun 18 2012 10:13:51]` (`ver: 3002`,
+  `build: 395`, `api: 1044`, `cap: 0x000B`) boots with `GPIO169` IRQs firing,
+  `phy1` and `wlan0` register, and `sdd_22.bin` (`0x0009 -> 0x0409`) plus
+  WSM MAC/EDCA configuration succeed.
+- **Known limitation (RF scan)**: initiating RF channel switch (`0x0016`) or
+  active scan (`0x0007`) stalls CW1200 RF because on Xperia U's CG2900+CW1200
+  combo module, vendor `clock-cg2900.c` (`sys_clk_out` for `cw1200_wlan`)
+  boots CG2900 over `UART0` (`serial@80120000`, `CG29XX_0200_0000_*.fw`) to
+  supply/configure the shared combo RF clock & PTA state.
+
 ## Hardware-Specific Fixes (`soc/stericsson/u8500/linux/patches/`)
 
 1. **`0001-musb-gadget-deliver-pending-rx-packet-on-ep-restart.patch`**:
@@ -169,7 +197,12 @@ All three Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
    (`USB_CH_IP_CUR_LVL_0P5`) instead of 1.5 A so warm-booted host PC USB links
    (where BC1.1 charger detection does not re-run) are not overloaded; true
    BC1.1 DCPs (`USB_STAT_DEDICATED_CHG`) keep 1.5 A.
-7. **CoreSight disabled in `board.dts`**:
+7. **`0007-wifi-cw1200-sdio-add-of-support-and-request-fw-before-reset.patch`**:
+   Adds Device Tree support (`st,ref-clk`, `st,sdd-file`, `st,have-5ghz`,
+   `st,no-nptb`, out-of-band rising-edge GPIO IRQ), `CONFIG_VMAP_STACK` bounce
+   buffering, U8500 32-byte `align_size` rounding, 4-byte direct-mode APB
+   firmware upload chunks, and pre-reset `request_firmware()` to `cw1200`.
+8. **CoreSight disabled in `board.dts`**:
    `ptm@801ae000`, `ptm@801af000`, `funnel@801a6000`, `replicator`,
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID
