@@ -1,0 +1,20 @@
+schema: 1
+sources:
+  - origin: stericsson-nmf-cm
+    license: GPL-2.0-only
+    path: soc/stericsson/u8500/linux/nmf-cm
+    note: >-
+      ST-Ericsson Nomadik Multiprocessing Framework Component Manager
+      (drivers/staging/nmf-cm from Sony Mobile Android 3.0.8 U8500 kernel),
+      ported to mainline Linux 6.18 as out-of-tree module u8500_cm.ko with
+      Device Tree binding (stericsson,db8500-cm), reserved hwmem ioremap_wc
+      allocations, PRCMU_BMLCLK/PRCMU_IPI2CCLK + SIA_TIMER_ITC init, and
+      minor-dispatched file_operations for warning-free close/rmmod.
+  - origin: gki_world
+    license: GPL-2.0-only
+    path: soc/stericsson/u8500/linux/camera/sia-grab.c
+    note: >-
+      Standalone static userspace SIA CSI-2 capture utility driving u8500_cm
+      (/dev/cm_control, /dev/cm_channel) and read-only stock NMF components
+      (hybrid_hsem, ext_ispctl, ext_grab) to grab 640x480 UYVY frames from
+      MT9V115 over DB8500 CSI1.

@@ -114,7 +114,7 @@ if ! grep -q ste-ux500-sony-kumquat \
 		>> "$KERNEL/arch/arm/boot/dts/st/Makefile"
 fi
 
-$KBUILD -j"$JOBS" Image st/ste-ux500-sony-kumquat.dtb
+$KBUILD -j"$JOBS" Image modules_prepare st/ste-ux500-sony-kumquat.dtb
 
 # Build minimal ARMv7 initramfs: static init + gkiw-adbd + Alpine armv7 busybox.
 ALPINE_DIR=${ALPINE_DIR:-$ROOT/.bootloader/alpine-armv7-root}
@@ -129,8 +129,14 @@ fi
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-mkdir -p "$TMP/root/bin" "$TMP/root/sbin" "$TMP/root/lib" \
+mkdir -p "$TMP/root/bin" "$TMP/root/sbin" "$TMP/root/lib/modules" \
 	 "$TMP/root/usr/bin" "$TMP/root/usr/sbin"
+
+# Build ST-Ericsson NMF Component Manager (u8500_cm.ko) out-of-tree into a
+# scratch copy so soc/stericsson/u8500/linux/nmf-cm stays clean in git.
+cp -a "$ROOT/soc/stericsson/u8500/linux/nmf-cm" "$TMP/nmf-cm"
+$KBUILD -j"$JOBS" M="$TMP/nmf-cm" modules
+cp "$TMP/nmf-cm/u8500_cm.ko" "$TMP/root/lib/modules/u8500_cm.ko"
 
 "$CC" -static -O2 -s \
 	-DGKIW_MARKER_ADDR=0 \
@@ -146,6 +152,10 @@ mkdir -p "$TMP/root/bin" "$TMP/root/sbin" "$TMP/root/lib" \
 	"$ROOT/soc/stericsson/u8500/linux/modem/sock-exec.c"
 "$CC" -static -O2 -Wall -Wextra -s -o "$TMP/root/bin/u8500-modem-data" \
 	"$ROOT/soc/stericsson/u8500/linux/modem/u8500-modem-data.c"
+"$CC" -static -O2 -Wall -Wextra -s -pthread \
+	-I"$ROOT/soc/stericsson/u8500/linux/nmf-cm" \
+	-o "$TMP/root/bin/sia-grab" \
+	"$ROOT/soc/stericsson/u8500/linux/camera/sia-grab.c"
 
 cp "$ALPINE_DIR/bin/busybox" "$TMP/root/bin/busybox"
 cp "$ALPINE_DIR/lib/ld-musl-armhf.so.1" "$TMP/root/lib/ld-musl-armhf.so.1"

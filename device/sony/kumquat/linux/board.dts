@@ -379,6 +379,26 @@
 			status = "okay";
 		};
 
+		/* ST-Ericsson NMF Component Manager (SIA/SVA MMDSP). */
+		db8500-cm {
+			compatible = "stericsson,db8500-cm";
+			interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 45 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "sva", "sva2", "sia", "sia2", "hsem";
+			clocks = <&prcmu_clk PRCMU_BMLCLK>,
+				 <&prcmu_clk PRCMU_IPI2CCLK>;
+			clock-names = "bml", "ipi2c";
+			sva-mmdsp-supply = <&db8500_sva_mmdsp_reg>;
+			sva-pipe-supply = <&db8500_sva_pipe_reg>;
+			sia-mmdsp-supply = <&db8500_sia_mmdsp_reg>;
+			sia-pipe-supply = <&db8500_sia_pipe_reg>;
+			esram12-supply = <&db8500_esram12_reg>;
+			esram34-supply = <&db8500_esram34_reg>;
+		};
+
 		/* DB8500 APE <-> CMT Shared Memory (SHRM) modem IPC. */
 		shrm@b7c00040 {
 			compatible = "stericsson,u8500-shrm";

@@ -394,12 +394,18 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
   `19.2 MHz -> 178 Mbps` PLL, exited standby, configured `640x480` YUV422,
   started and stopped MIPI CSI-2 streaming via the sensor MCU (`0x8400 =
   0x02/0x01 -> 0x00`), and powered down cleanly via runtime PM.
-- **Capture bridge status**: DB8500's MIPI CSI-2 ports (`CSI0`/`CSI1`) feed
-  into the SIA block (`0xa0200000`), which has no mainline V4L2 receiver
-  driver or public register map (stock Android loads 64-bit ST MMDSP VLIW
-  firmware `ext_ispctl.elf4nmf` + `ext_grab.elf4nmf` via `nmf-cm` + `mmio` +
-  `hwmem`); capturing frames to `/dev/video0` requires either porting `nmf-cm`
-  or reverse-engineering SIA's IPP/CSI-2/STBUS DMA registers.
+- **NMF SIA capture bringup (`soc/stericsson/u8500/linux/nmf-cm`, `camera/sia-grab.c`)**:
+  - Ported ST-Ericsson's NMF Component Manager (`u8500_cm.ko`, DT node
+    `stericsson,db8500-cm`) to Linux 6.18 with direct `ioremap_wc()` carveouts
+    from the reserved `hwmem` region (`0x0a100000`), `PRCMU_BMLCLK` +
+    `PRCMU_IPI2CCLK`, `SIA_TIMER_ITC` (`0xa025bc00`) init on SIA pipe enable,
+    and minor-dispatched `cmld_fops` for clean unload (`rmmod u8500_cm`).
+  - Added static `/bin/sia-grab` tool that loads read-only stock NMF firmware
+    (`hybrid_hsem`, `ext_ispctl`, `ext_grab`) from `/dev/mmcblk0p10`,
+    configures `CSI1` (`Secondary_Interface_Configuration`, 1 lane, 178 Mbps,
+    DT `0x1e` YUV422) while MT9V115 holds LP-11, arms `ext_grab.execute(pipe=4)`,
+    and triggers MT9V115 HS streaming to capture a verified 640x480 UYVY VGA
+    frame (`614400` bytes) with zero kernel warnings.
 
 ## Hardware-Specific Fixes (`soc/stericsson/u8500/linux/patches/`)
 
