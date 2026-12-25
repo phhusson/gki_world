@@ -12,6 +12,7 @@
 #include "ste-db8500.dtsi"
 #include "ste-ab8500.dtsi"
 #include "ste-dbx5x0-pinctrl.dtsi"
+#include <dt-bindings/gpio/gpio.h>
 
 / {
 	model = "Sony Xperia U (ST25i)";
@@ -156,9 +157,48 @@
 			status = "okay";
 		};
 
-		/* S1Boot leaves PRCM_MCDECLK_MGT gated off during fastboot. */
+		/* I2C2 (GPIO10/11): ams AS3676 backlight & LED controller. */
+		i2c@80128000 {
+			pinctrl-names = "default", "sleep";
+			pinctrl-0 = <&i2c2_b_2_default>;
+			pinctrl-1 = <&i2c2_b_2_sleep>;
+			status = "okay";
+
+			as3676_bl: backlight@40 {
+				compatible = "ams,as3676-backlight";
+				reg = <0x40>;
+				led-max-microamp = <20000>;
+				ams,step-up-vtuning = <18>;
+			};
+		};
+
+		/* MCDE + DSI0: Seiko RB443 (Renesas R61408) 480x854 cmd-mode panel. */
 		mcde@a0350000 {
-			status = "disabled";
+			/*
+			 * S1Boot leaves TVCLK at 19.2 MHz (CLK38DIV=1) in
+			 * fastboot mode; match board-rio-grande-mcde.c parent
+			 * rates so DSI0 LP = 19.2 MHz and HS = 420.16 MHz.
+			 */
+			assigned-clocks = <&prcmu_clk PRCMU_TVCLK>,
+					  <&prcmu_clk PRCMU_HDMICLK>,
+					  <&prcmu_clk PRCMU_PLLDSI>;
+			assigned-clock-rates = <38400000>, <33280000>, <840320000>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&dsi_default_mode>;
+			status = "okay";
+
+			dsi@a0351000 {
+				panel@0 {
+					compatible = "seiko,rb443", "renesas,r61408";
+					reg = <0>;
+					vdd-supply = <&ab8500_ldo_aux1_reg>;
+					vddi-supply = <&db8500_vsmps2_reg>;
+					reset-gpios = <&gpio0 16 GPIO_ACTIVE_LOW>;
+					pinctrl-names = "default";
+					pinctrl-0 = <&display_default_mode>;
+					backlight = <&as3676_bl>;
+				};
+			};
 		};
 
 		/*
@@ -183,11 +223,41 @@
 				};
 
 				regulator {
+					ab8500_ldo_aux1 {
+						regulator-name = "V-DISPLAY";
+						regulator-min-microvolt = <2800000>;
+						regulator-max-microvolt = <2800000>;
+					};
+
 					ab8500_ldo_aux2 {
 						regulator-name = "V-eMMC1";
 						regulator-boot-on;
 					};
 				};
+			};
+		};
+	};
+};
+
+&pinctrl {
+	mcde {
+		dsi_default_mode: dsi_default {
+			default_mux1 {
+				function = "lcd";
+				groups = "lcdvsi0_a_1";
+			};
+			default_cfg1 {
+				pins = "GPIO68_E1"; /* LCD_VSI0 (DSI TE) */
+				ste,config = <&in_nopull>;
+			};
+		};
+	};
+
+	display {
+		display_default_mode: display_default {
+			kumquat_cfg1 {
+				pins = "GPIO16_AD3"; /* MIPI_DSI0_RESET_N */
+				ste,config = <&gpio_out_hi>;
 			};
 		};
 	};

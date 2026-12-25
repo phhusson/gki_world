@@ -1,0 +1,234 @@
+From: gki_world <gki_world@local>
+Subject: [PATCH] backlight: add ams AS3676 I2C LCD backlight driver
+
+Add an I2C backlight driver for the ams AS3676 step-up DCDC + CURR6 LCD
+backlight channel used on Sony Xperia U (ST25i / kumquat) at I2C2 0x40.
+
+Signed-off-by: gki_world <gki_world@local>
+---
+diff --git a/drivers/video/backlight/Kconfig b/drivers/video/backlight/Kconfig
+index d9374d208..1d88a919c 100644
+--- a/drivers/video/backlight/Kconfig
++++ b/drivers/video/backlight/Kconfig
+@@ -487,6 +487,13 @@ config BACKLIGHT_RAVE_SP
+ 	help
+ 	  Support for backlight control on RAVE SP device.
+ 
++config BACKLIGHT_AS3676
++	tristate "ams AS3676 I2C LCD Backlight Driver"
++	depends on I2C
++	help
++	  Say Y here to enable LCD backlight control (CURR6 + step-up DCDC)
++	  on the ams AS3676 I2C LED/backlight controller.
++
+ config BACKLIGHT_LED
+ 	tristate "Generic LED based Backlight Driver"
+ 	depends on LEDS_CLASS && OF
+diff --git a/drivers/video/backlight/Makefile b/drivers/video/backlight/Makefile
+index dfbb169bf..438e884c2 100644
+--- a/drivers/video/backlight/Makefile
++++ b/drivers/video/backlight/Makefile
+@@ -58,5 +58,6 @@ obj-$(CONFIG_BACKLIGHT_SKY81452)	+= sky81452-backlight.o
+ obj-$(CONFIG_BACKLIGHT_TPS65217)	+= tps65217_bl.o
+ obj-$(CONFIG_BACKLIGHT_WM831X)		+= wm831x_bl.o
+ obj-$(CONFIG_BACKLIGHT_ARCXCNN) 	+= arcxcnn_bl.o
++obj-$(CONFIG_BACKLIGHT_AS3676)		+= as3676_bl.o
+ obj-$(CONFIG_BACKLIGHT_RAVE_SP)		+= rave-sp-backlight.o
+ obj-$(CONFIG_BACKLIGHT_LED)		+= led_bl.o
+diff --git a/drivers/video/backlight/as3676_bl.c b/drivers/video/backlight/as3676_bl.c
+new file mode 100644
+index 000000000..4a9d86027
+--- /dev/null
++++ b/drivers/video/backlight/as3676_bl.c
+@@ -0,0 +1,191 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ams AS3676 I2C LCD backlight driver (CURR6 + step-up DCDC boost converter).
++ *
++ * Register map and current scaling derived from Sony Mobile's
++ * leds-as3676_vendor.c / leds-kumquat.c on Sony Xperia U (ST25i / kumquat).
++ */
++
++#include <linux/backlight.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/of.h>
++
++#define AS3676_REG_CONTROL		0x00
++#define AS3676_CTRL_DCDC_ON		BIT(3)
++
++#define AS3676_REG_CURR_RGB_CTRL	0x02
++#define AS3676_CURR6_MODE_SHIFT		6
++#define AS3676_CURR6_MODE_MASK		(0x3 << AS3676_CURR6_MODE_SHIFT)
++#define AS3676_CURR6_MODE_ON		(0x1 << AS3676_CURR6_MODE_SHIFT)
++
++#define AS3676_REG_DCDC_CTRL1		0x21
++#define AS3676_DCDC_VTUNING_SHIFT	3
++#define AS3676_DCDC_VTUNING_MASK	0x18
++
++#define AS3676_REG_CURR6_CURRENT	0x2f
++#define AS3676_REG_ASIC_ID1		0x3e
++#define AS3676_REG_ASIC_ID2		0x3f
++
++#define AS3676_ASIC_ID1_EXPECTED	0xae
++#define AS3676_MAX_BRIGHTNESS		255
++#define AS3676_DEFAULT_BRIGHTNESS	180
++#define AS3676_DEFAULT_MAX_CURRENT_UA	20000
++#define AS3676_FULL_SCALE_UA		38250
++
++struct as3676_bl {
++	struct i2c_client *client;
++	u32 max_current_ua;
++	u32 step_up_vtuning;
++};
++
++static int as3676_modify_reg(struct i2c_client *client, u8 reg, u8 mask, u8 val)
++{
++	int cur = i2c_smbus_read_byte_data(client, reg);
++
++	if (cur < 0)
++		return cur;
++
++	return i2c_smbus_write_byte_data(client, reg, (cur & ~mask) | (val & mask));
++}
++
++static int as3676_bl_update_status(struct backlight_device *bl)
++{
++	struct as3676_bl *as = bl_get_data(bl);
++	int brightness = backlight_get_brightness(bl);
++	u8 curr_reg = 0;
++	int ret;
++
++	if (brightness > 0) {
++		curr_reg = (brightness * as->max_current_ua +
++			    AS3676_FULL_SCALE_UA / 2) / AS3676_FULL_SCALE_UA;
++		if (!curr_reg)
++			curr_reg = 1;
++
++		ret = as3676_modify_reg(as->client, AS3676_REG_CURR_RGB_CTRL,
++					AS3676_CURR6_MODE_MASK,
++					AS3676_CURR6_MODE_ON);
++		if (ret)
++			return ret;
++
++		ret = i2c_smbus_write_byte_data(as->client,
++						AS3676_REG_CURR6_CURRENT,
++						curr_reg);
++		if (ret)
++			return ret;
++
++		return as3676_modify_reg(as->client, AS3676_REG_CONTROL,
++					 AS3676_CTRL_DCDC_ON,
++					 AS3676_CTRL_DCDC_ON);
++	}
++
++	ret = as3676_modify_reg(as->client, AS3676_REG_CURR_RGB_CTRL,
++				AS3676_CURR6_MODE_MASK, 0);
++	if (ret)
++		return ret;
++
++	ret = i2c_smbus_write_byte_data(as->client, AS3676_REG_CURR6_CURRENT, 0);
++	if (ret)
++		return ret;
++
++	return as3676_modify_reg(as->client, AS3676_REG_CONTROL,
++				 AS3676_CTRL_DCDC_ON, 0);
++}
++
++static const struct backlight_ops as3676_bl_ops = {
++	.update_status = as3676_bl_update_status,
++};
++
++static int as3676_bl_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct backlight_properties props = {};
++	struct backlight_device *bl;
++	struct as3676_bl *as;
++	int id1, id2, ret;
++
++	id1 = i2c_smbus_read_byte_data(client, AS3676_REG_ASIC_ID1);
++	id2 = i2c_smbus_read_byte_data(client, AS3676_REG_ASIC_ID2);
++	if (id1 < 0 || id2 < 0)
++		return dev_err_probe(dev, id1 < 0 ? id1 : id2,
++				     "failed to read AS3676 ID\n");
++
++	if (id1 != AS3676_ASIC_ID1_EXPECTED)
++		return dev_err_probe(dev, -ENODEV,
++				     "unexpected AS3676 ID1=0x%02x ID2=0x%02x\n",
++				     id1, id2);
++
++	dev_info(dev, "detected AS3676 (ID1=0x%02x ID2=0x%02x)\n", id1, id2);
++
++	as = devm_kzalloc(dev, sizeof(*as), GFP_KERNEL);
++	if (!as)
++		return -ENOMEM;
++
++	as->client = client;
++	as->max_current_ua = AS3676_DEFAULT_MAX_CURRENT_UA;
++	as->step_up_vtuning = 18;
++
++	of_property_read_u32(dev->of_node, "led-max-microamp",
++			     &as->max_current_ua);
++	of_property_read_u32(dev->of_node, "ams,step-up-vtuning",
++			     &as->step_up_vtuning);
++
++	if (as->max_current_ua > AS3676_FULL_SCALE_UA)
++		as->max_current_ua = AS3676_FULL_SCALE_UA;
++	as->max_current_ua = (as->max_current_ua / 150) * 150;
++
++	ret = as3676_modify_reg(client, AS3676_REG_DCDC_CTRL1,
++				AS3676_DCDC_VTUNING_MASK,
++				as->step_up_vtuning << AS3676_DCDC_VTUNING_SHIFT);
++	if (ret)
++		return ret;
++
++	props.type = BACKLIGHT_RAW;
++	props.max_brightness = AS3676_MAX_BRIGHTNESS;
++	props.brightness = AS3676_DEFAULT_BRIGHTNESS;
++
++	bl = devm_backlight_device_register(dev, "as3676-backlight", dev, as,
++					    &as3676_bl_ops, &props);
++	if (IS_ERR(bl))
++		return dev_err_probe(dev, PTR_ERR(bl),
++				     "failed to register backlight\n");
++
++	i2c_set_clientdata(client, bl);
++	backlight_update_status(bl);
++
++	return 0;
++}
++
++static void as3676_bl_remove(struct i2c_client *client)
++{
++	struct backlight_device *bl = i2c_get_clientdata(client);
++
++	bl->props.brightness = 0;
++	backlight_update_status(bl);
++}
++
++static const struct of_device_id as3676_bl_of_match[] = {
++	{ .compatible = "ams,as3676-backlight" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, as3676_bl_of_match);
++
++static const struct i2c_device_id as3676_bl_id[] = {
++	{ "as3676-backlight" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(i2c, as3676_bl_id);
++
++static struct i2c_driver as3676_bl_driver = {
++	.driver = {
++		.name = "as3676-backlight",
++		.of_match_table = as3676_bl_of_match,
++	},
++	.probe = as3676_bl_probe,
++	.remove = as3676_bl_remove,
++	.id_table = as3676_bl_id,
++};
++module_i2c_driver(as3676_bl_driver);
++
++MODULE_DESCRIPTION("ams AS3676 I2C LCD Backlight Driver");
++MODULE_LICENSE("GPL");

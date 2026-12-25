@@ -78,6 +78,26 @@ bring up the full AB8500 battery management stack (`ab8500_charger`, `ab8500_fg`
   sequential read), bit-exact `mmcblk0boot0` SHA-256 match, clean read-only
   `ext4` mount of `/dev/mmcblk0p10` (`/system`), zero MMC errors.
 
+## Display (`MCDE` + `DSI0` + Renesas R61408 Seiko RB443 + AS3676 Backlight)
+
+- `device/sony/kumquat/linux/patches/0001-drm-panel-renesas-r61408-seiko-rb443.patch`
+  adds a mainline DRM MIPI-DSI panel driver (`drivers/gpu/drm/panel/panel-renesas-r61408.c`)
+  for the 480x854 FWVGA command-mode Seiko RB443 panel (2 lanes, RGB888,
+  420.16 MHz HS / 19.2 MHz LP, `GPIO16` active-low reset, `V-DISPLAY` 2.8 V
+  on `ab8500_ldo_aux1_reg`, external TE on `GPIO68_LCD_VSI0`).
+- `device/sony/kumquat/linux/patches/0002-backlight-as3676-lcd-backlight.patch`
+  adds an I2C backlight driver (`drivers/video/backlight/as3676_bl.c`) for the
+  ams AS3676 on I2C2 (`0x80128000`) at `0x40` (`ID1=0xae ID2=0x52`, CURR6 +
+  step-up DCDC, `20 mA` max, `step_up_vtuning=18`).
+- `device/sony/kumquat/linux/board.dts` sets `assigned-clocks` on `mcde@a0350000`
+  (`PRCMU_TVCLK=38.4 MHz`, `PRCMU_HDMICLK=33.28 MHz`, `PRCMU_PLLDSI=840.32 MHz`)
+  since S1Boot leaves `TVCLK` at 19.2 MHz in fastboot mode.
+- Verified live in `device/sony/kumquat/evidence/linux-6.18-display.txt`:
+  `as3676-backlight 2-0040`, `mcde` HW rev 3.0, `card0-DSI-1` (`480x854`
+  connected/enabled), `fb0: mcdedrmfb` (`480x854`, 32 bpp), exact DSI0 LP/HS
+  clocks (`19.2 MHz` / `420.16 MHz`), 595 MCDE TE/VSYNC interrupts, RGBW test
+  bars drawn to `/dev/fb0`, and clean 11 s watchdog recovery to 2ndstage.
+
 ## Hardware-Specific Fixes (`soc/stericsson/u8500/linux/patches/`)
 
 1. **`0001-musb-gadget-deliver-pending-rx-packet-on-ep-restart.patch`**:
