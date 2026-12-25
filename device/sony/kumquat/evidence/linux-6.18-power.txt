@@ -51,5 +51,16 @@ ape50-ddr25        | ape=3 ddr=2 aclk/dma=0x188 (100 MHz) | avg=-100 mA (-100..-
 ape50p25-ddr25     | ape=3 ddr=2 aclk/dma=0x190 ( 50 MHz) | avg=-104 mA (-104..-104) V=4150 mV P=431 mW (fg ripple)
 ape100-ddr100-back | ape=2 ddr=0 aclk/dma=0x184 (200 MHz) | avg=-106 mA (-104..-107) V=4145 mV P=439 mW
 
+=== 8. CPUIDLE (ux500_idle: WFI vs ApIdle / PRCMU_AP_IDLE, Display OFF, USB charge inhibited) ===
+# Mainline CONFIG_ARM_U8500_CPUIDLE=y (ux500_idle + menu governor) already probes and enters
+# PRCMU_AP_IDLE (0x05) with ~96% success rate returning PRCMU_IDLE_OK (0xf0):
+#   e.g. 349 master entries -> 320 sent, 307 PRCMU_IDLE_OK (0xf0), only 3 bail_wfi total.
+# Note: ApDeepIdle (ARM=OFF, APE=ON) is not supported on DB8500 silicon (per ST-Ericsson Kconfig);
+# deeper power savings require ApSleep (APE=OFF, ARM=RET) / ApDeepSleep (APE=OFF, ARM=OFF).
+1GHz-WFI-only      | state1 disabled              | avg=-115 mA (-115..-115) V=4165 mV P=478 mW
+1GHz-ApIdle-on     | PRCMU_AP_IDLE (0xf0 OK)      | avg=-104 mA (-104..-104) V=4148 mV P=431 mW (-47 mW)
+200MHz-ApIdle-on   | PRCMU_AP_IDLE (pll=1,ulp=1)  | avg=-103 mA (-103..-103) V=4145 mV P=426 mW (-52 mW)
+200MHz-ApIdle-pll0 | PRCMU_AP_IDLE (pll=0,ulp=1)  | avg=-103 mA (-103..-103) V=4145 mV P=426 mW
+
 === Return to 2ndstage fastboot ===
 BX9030V0CX fastboot (battery-voltage: 4205 mV)
