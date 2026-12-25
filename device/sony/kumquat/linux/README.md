@@ -73,7 +73,12 @@ bring up the full AB8500 battery management stack (`ab8500_charger`, `ab8500_fg`
   system current flows through `ab8500_fg` while USB ADB remains connected
   (measured awake over USB ADB: `899 mW` display ON @ 180/255, `435 mW`
   display OFF @ 200 MHz before modem init, `1131 mW` 2x1 GHz CPU load,
-  `590 mW` 3G active -> **`377 mW` (`-91 mA`)** 3G registered & idle);
+  `590 mW` 3G active -> **`377 mW` (`-91 mA`)** 3G registered & idle;
+  GPU devfreq idle `433 mW` [runtime-PM already gates `sgclk`/EPOD off],
+  GPU active idle `433 mW` @ 50 MHz vs `441 mW` @ 400 MHz;
+  experimental `APE_50_OPP` [`VAPE` `1125 -> 950 mV`, `ACLK`/`DMACLK`
+  `200 -> 100 MHz`] saves `~26 mW` [`441 -> 415 mW`] and `DDR_25_OPP` saves
+  `~10 mW` [`441 -> 431 mW`] with USB/ADB staying up);
   writing `auto` resumes charging immediately.
 
 ## Internal eMMC (`SDI4` / `mmc@80114000`)

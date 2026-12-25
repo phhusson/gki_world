@@ -31,5 +31,25 @@ modem-up: stopped
 === 5. RE-ENABLE USB CHARGE (auto) ===
 charging-resumed-1 | beh=[[auto] inhibit-charge] st=Charging     usb_on=1 usb_uA=1498000 | V=4145000 uV I_now=  -90992 uA ( -377.2 mW) I_avg= -111079 uA ( -460.4 mW) cap=99% cpu=199680 kHz
 
+=== 6. GPU DEVFREQ IDLE VS ACTIVE (Display OFF, powersave 200 MHz, USB charge inhibited) ===
+gpu-suspended      | avg=-104 mA  V=4167 mV  P= 433 mW  (gpu=suspended freq=49920000)
+gpu-active-49.92M  | avg=-104 mA  V=4167 mV  P= 433 mW  (gpu=active    freq=49920000, no shaders)
+gpu-active-199.68M | avg=-104 mA  V=4167 mV  P= 433 mW  (gpu=active    freq=199680000, no shaders)
+gpu-active-399.36M | avg=-106 mA  V=4163 mV  P= 441 mW  (gpu=active    freq=399360000, no shaders)
+# Note: lima runtime PM already autosuspends GPU after 200 ms (gating sgclk + SGA EPOD off),
+# so true idle power is unchanged; GPU devfreq saves power under active 3D/compositing load.
+
+=== 7. VAPE (APE OPP) & DDR OPP SCALING BENCHMARK (Display OFF, CPU 200 MHz, USB charge inhibited) ===
+# Tested via temporary prcmu_opp debugfs hook calling db8500_prcmu_set_ape_opp() (MB1)
+# and writing PRCM_DDR_SUBSYS_APE_MINBW (0x80157438); 8 s settle + 5x2 s samples/state.
+# AVS points: VAPE_100_OPP=0x22 (1125 mV), VAPE_50_OPP=0x14 (950 mV); USB/ADB stayed solid throughout.
+ape100-ddr100-base | ape=2 ddr=0 aclk/dma=0x184 (200 MHz) | avg=-106 mA (-106..-106) V=4168 mV P=441 mW
+ape100-ddr50       | ape=2 ddr=1 aclk/dma=0x184 (200 MHz) | avg=-105 mA (-106..-104) V=4161 mV P=436 mW (-5 mW)
+ape100-ddr25       | ape=2 ddr=2 aclk/dma=0x184 (200 MHz) | avg=-104 mA (-104..-104) V=4150 mV P=431 mW (-10 mW)
+ape50-ddr100       | ape=3 ddr=0 aclk/dma=0x188 (100 MHz) | avg=-100 mA (-100..-100) V=4150 mV P=415 mW (-26 mW)
+ape50-ddr25        | ape=3 ddr=2 aclk/dma=0x188 (100 MHz) | avg=-100 mA (-100..-100) V=4150 mV P=415 mW (-26 mW)
+ape50p25-ddr25     | ape=3 ddr=2 aclk/dma=0x190 ( 50 MHz) | avg=-104 mA (-104..-104) V=4150 mV P=431 mW (fg ripple)
+ape100-ddr100-back | ape=2 ddr=0 aclk/dma=0x184 (200 MHz) | avg=-106 mA (-104..-107) V=4145 mV P=439 mW
+
 === Return to 2ndstage fastboot ===
 BX9030V0CX fastboot (battery-voltage: 4205 mV)
