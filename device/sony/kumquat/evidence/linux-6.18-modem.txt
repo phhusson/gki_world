@@ -1,0 +1,97 @@
+# Sony Xperia U (ST25i / kumquat) — Mainline Linux 6.18.67 Cellular Modem + Mobile Data Evidence
+# Target: BX9030V0CX (DB8500 v2.2 + AB8500 rev 3.3, integrated ST-Ericsson/Renesas DB8500 modem)
+# Patches:
+#   - 0013-mfd-db8500-prcmu-fix-mb0-prekernel-ack-and-ac-sleep-wake-req.patch
+#   - 0014-soc-ux500-add-u8500-shrm-and-issw-tee-drivers.patch
+# Stock userspace modem services (tad, msa, copsdaemon) were executed strictly against
+# read-only /system and RAM copies of /modemfs, Trim Area, and mmcblk0boot0 (zero eMMC writes).
+# Note: subscriber CGNAT IPv4 octet suffixes and cell IDs/LACs are redacted.
+
+=== 1. KERNEL & SHRM / TEE / PHONET BOOT ===
+Linux (none) 6.18.67-g18432203ad73-dirty #63 SMP Fri Dec 25 19:34:21 CET 2026 armv7l Linux
+
+[    0.000000] PRCMU firmware: U8500(2), version 3.63.5
+[    0.034824] prcmu: acking pre-kernel MB0 wakeup (it1=0x1 hdr=2 ev0=0x0 ev1=0x200)
+[    0.042534] DB8500 PRCMU initialized
+[    0.962522] ux500-tee: registered /dev/tee (ISSW ROM bridge @ 0x90017300)
+[    1.273160] u8500-shrm b7c00040.shrm: U8500 SHRM ready (netdev=shrm0, shm=[mem 0x06f80000-0x06ffffff])
+[    1.278054] u8500-shrm b7c00040.shrm: L1_BOOT_INFO_REQ received (cfg=0 ver=1)
+[    1.278097] u8500-shrm b7c00040.shrm: IPC_ISA BOOT_INFO_SYNC
+[    1.279373] u8500-shrm b7c00040.shrm: IPC_ISA BOOT_DONE
+[    1.955482] NET: Registered PF_PHONET protocol family
+
+=== 2. BASEBAND, SIM & CELLULAR REGISTRATION (AF_PHONET ISI over shrm0) ===
+Baseband (PN_MODEM_INFO 0xC5 msg 0x00):
+  MB10A_12w22_2_240812_2 / 24-08-12 / ste8500 / (c) Renesas Mobile
+RF Power ON (PN_MODEM_MCE 0xC2 msg 0x03 action=1, query 0x06):
+  RF state: OFF (0x00) -> ON (0x01)
+Registration (PN_MODEM_NETWORK 0xC8 msg 0x00):
+  NET_REG_STATUS_POWER_OFF (0x08) -> SEARCHING (0x06) -> NET_REG_STATUS_HOME (0x00)
+  PLMN: 208-01 (Free Mobile SIM on Orange France 3G/HSPA national roaming, PS/GPRS supported=1)
+
+=== 3. PDP CONTEXT ACTIVATION & KERNEL pep-gprs (PN_GPDS 0x31 + PN_PROTO_PIPE) ===
+GPDS_CONTEXT_ID_CREATE_REQ -> CID=0 (status=0x01)
+PN_PROTO_PIPE connect (pipe_hdl=1, peer=0x60:0x30 res=0xD9) + PNPIPE_ENCAP_IP -> gprs0
+[   31.623647] gprs0: attached
+GPDS_LL_CONFIGURE_REQ (cid=0, pipe_hdl=1, ll_type=2) -> status=0x01
+GPDS_CONTEXT_CONFIGURE_REQ (APN="free", pdp_type=IPv4, DNS request) -> status=0x01
+GPDS_CONTEXT_ACTIVATE_REQ -> GPDS_CONTEXT_ACTIVATE_RESP (status=0x01) + GPDS_CONTEXT_ACTIVATE_IND:
+  PDP IPv4:      10.x.x.x/32 (carrier CGNAT)
+  Primary DNS:   212.27.40.190
+  Secondary DNS: 212.27.40.191
+SIOCPNENABLEPIPE -> pipe enabled (TCP_ESTABLISHED)
+
+4: gprs0: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1400 qdisc pfifo_fast state UNKNOWN qlen 10
+    link/[821]
+    inet 10.x.x.x/32 scope global gprs0
+       valid_lft forever preferred_lft forever
+default dev gprs0 scope link
+
+=== 4. LIVE CELLULAR INTERNET VERIFICATION OVER gprs0 ===
+--- ICMP ping 1.1.1.1 ---
+PING 1.1.1.1 (1.1.1.1): 56 data bytes
+64 bytes from 1.1.1.1: seq=0 ttl=55 time=771.715 ms
+64 bytes from 1.1.1.1: seq=1 ttl=55 time=290.525 ms
+64 bytes from 1.1.1.1: seq=2 ttl=55 time=289.902 ms
+64 bytes from 1.1.1.1: seq=3 ttl=55 time=309.214 ms
+
+--- 1.1.1.1 ping statistics ---
+4 packets transmitted, 4 packets received, 0% packet loss
+round-trip min/avg/max = 289.902/415.339/771.715 ms
+
+--- Live DNS lookup via carrier resolver 212.27.40.190 ---
+Server:		212.27.40.190
+Address:	212.27.40.190:53
+
+Non-authoritative answer:
+Name:	connectivitycheck.gstatic.com
+Address: 142.251.150.120
+
+Non-authoritative answer:
+Name:	connectivitycheck.gstatic.com
+Address: 2001:4860:4826:7800::
+
+--- Live HTTP/1.1 GET over TCP/80 ---
+HTTP/1.1 204 No Content
+Content-Length: 0
+Cross-Origin-Resource-Policy: cross-origin
+Date: Fri, 25 Dec 2026 18:36:17 GMT
+Connection: close
+
+--- /proc/net/dev ---
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
+ shrm0:    2263      43    0    0    0     0          0         0     1867      50    0    0    0     0       0          0
+  sit0:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
+ gprs0:    1332      15    0    0    0     0          0         0     1192      16    0    0    0     0       0          0
+
+--- SHRM IPC status after clean PDP deactivation ---
+boot_state=2 awake=0x6 resetn=0x3 hostacc=0x0 gop=0x00000000
+ac0: w=8984/8984 r=8984/8984 avail=32768
+ca0: w=6619/6619 r=6619/6619
+irqs: ca_wake=32 ca_msg0=544 ac_read0=550
+cdev_rx: rpc=0 audio=0 sec=0
+
+--- Return to 2ndstage fastboot ---
+BX9030V0CX fastboot (battery-voltage: 4202 mV)

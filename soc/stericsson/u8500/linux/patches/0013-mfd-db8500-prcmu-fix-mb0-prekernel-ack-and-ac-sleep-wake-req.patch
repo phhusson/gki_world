@@ -1,0 +1,86 @@
+Subject: mfd: db8500-prcmu: ack pre-kernel MB0 wakeup and clear WAKE_REQ on AC sleep
+
+Two issues prevent DB8500 SHRM modem IPC from waking/sleeping cleanly when
+booting mainline Linux after S1Boot + 2ndstage U-Boot:
+
+1. db8500_prcmu_probe() cleared PRCM_ARM_IT1_CLR without acknowledging a
+   latched pre-kernel MB0 wakeup (e.g. modem CA_WAKE posted during 2ndstage)
+   via ack_dbb_wakeup(), leaving the PRCMU firmware stalled waiting for
+   MB0H_READ_WAKEUP_ACK and stopping all subsequent MB0 event delivery
+   (CA_WAKE, CA_SLEEP, AC_WAKE_ACK, AC_SLEEP_ACK). Also program wakeup
+   masks immediately after db8500_irq_init().
+
+2. prcmu_ac_sleep_req() cleared only PRCM_HOSTACCESS_REQ_HOSTACCESS_REQ,
+   leaving PRCM_HOSTACCESS_REQ_WAKE_REQ (bit 16) stuck high so subsequent
+   prcmu_ac_wake_req() calls could not re-trigger a rising edge to wake
+   the modem. Clear both bits and reinit mb0_transfer.ac_wake_work before
+   waiting for the AC wake/sleep completion.
+
+--- a/drivers/mfd/db8500-prcmu.c	2026-12-25 19:32:42.742837083 +0100
++++ b/drivers/mfd/db8500-prcmu.c	2026-12-25 19:32:42.750699841 +0100
+@@ -2219,6 +2219,7 @@
+ 		goto unlock_and_return;
+ 
+ 	atomic_set(&ac_wake_req_state, 1);
++	reinit_completion(&mb0_transfer.ac_wake_work);
+ 
+ 	/*
+ 	 * Force Modem Wake-up before hostaccess_req ping-pong.
+@@ -2258,8 +2259,11 @@
+ 	if (!(val & PRCM_HOSTACCESS_REQ_HOSTACCESS_REQ))
+ 		goto unlock_and_return;
+ 
+-	writel((val & ~PRCM_HOSTACCESS_REQ_HOSTACCESS_REQ),
+-		PRCM_HOSTACCESS_REQ);
++	reinit_completion(&mb0_transfer.ac_wake_work);
++
++	val &= ~(PRCM_HOSTACCESS_REQ_HOSTACCESS_REQ |
++		 PRCM_HOSTACCESS_REQ_WAKE_REQ);
++	writel(val, PRCM_HOSTACCESS_REQ);
+ 
+ 	if (!wait_for_completion_timeout(&mb0_transfer.ac_wake_work,
+ 			msecs_to_jiffies(5000))) {
+@@ -3035,8 +3039,27 @@
+ 		return -ENOMEM;
+ 	}
+ 
+-	/* Clean up the mailbox interrupts after pre-kernel code. */
+-	writel(ALL_MBOX_BITS, PRCM_ARM_IT1_CLR);
++	/*
++	 * Acknowledge any stale pre-kernel MB0 wakeup (e.g. modem CA_WAKE
++	 * posted while sitting in 2ndstage) before clearing IT1, otherwise
++	 * PRCMU stays stalled waiting for MB0H_READ_WAKEUP_ACK and stops
++	 * delivering MB0 events (CA_WAKE, AC_WAKE_ACK, AC_SLEEP_ACK).
++	 */
++	{
++		u32 it1 = readl(PRCM_ARM_IT1_VAL);
++		u8 mb0_hdr = readb(tcdm_base + PRCM_MBOX_HEADER_ACK_MB0);
++
++		writel(ALL_MBOX_BITS, PRCM_ARM_IT1_CLR);
++		if ((it1 & MBOX_BIT(0)) ||
++		    mb0_hdr == MB0H_WAKEUP_EXE ||
++		    mb0_hdr == MB0H_WAKEUP_SLEEP) {
++			pr_info("prcmu: acking pre-kernel MB0 wakeup (it1=0x%x hdr=%u ev0=0x%x ev1=0x%x)\n",
++				it1, mb0_hdr,
++				readl(tcdm_base + PRCM_ACK_MB0_WAKEUP_0_8500),
++				readl(tcdm_base + PRCM_ACK_MB0_WAKEUP_1_8500));
++			ack_dbb_wakeup();
++		}
++	}
+ 
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq <= 0)
+@@ -3050,6 +3073,13 @@
+ 	}
+ 
+ 	db8500_irq_init(np);
++	{
++		unsigned long flags;
++
++		spin_lock_irqsave(&mb0_transfer.lock, flags);
++		config_wakeups();
++		spin_unlock_irqrestore(&mb0_transfer.lock, flags);
++	}
+ 
+ 	db8500_prcmu_config_esram0_deep_sleep(ESRAM0_DEEP_SLEEP_STATE_RET);
+ 

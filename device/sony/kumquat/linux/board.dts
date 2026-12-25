@@ -289,6 +289,30 @@
 			status = "okay";
 		};
 
+		/* DB8500 APE <-> CMT Shared Memory (SHRM) modem IPC. */
+		shrm@b7c00040 {
+			compatible = "stericsson,u8500-shrm";
+			reg = <0xb7c00040 0x10>,
+			      <0x06f80000 0x80000>;
+			reg-names = "gop", "shm";
+			stericsson,prcmu = <&prcmu>;
+			interrupts-extended =
+				<&intc GIC_SPI 83 IRQ_TYPE_EDGE_RISING>,
+				<&intc GIC_SPI 78 IRQ_TYPE_LEVEL_HIGH>,
+				<&intc GIC_SPI 76 IRQ_TYPE_LEVEL_HIGH>,
+				<&intc GIC_SPI 79 IRQ_TYPE_LEVEL_HIGH>,
+				<&intc GIC_SPI 77 IRQ_TYPE_LEVEL_HIGH>,
+				<&prcmu 5 IRQ_TYPE_LEVEL_HIGH>,
+				<&prcmu 20 IRQ_TYPE_LEVEL_HIGH>,
+				<&prcmu 10 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "ca_wake_req",
+					  "ac_read_0", "ac_read_1",
+					  "ca_msg_0", "ca_msg_1",
+					  "prcmu_ca_wake", "prcmu_ca_sleep",
+					  "prcmu_modem_reset";
+			status = "okay";
+		};
+
 		/* SDI4: on-board 8-bit High-Speed eMMC (Samsung M8G2FB, 7.28 GiB). */
 		sdi4: mmc@80114000 {
 			arm,primecell-periphid = <0x10480180>;

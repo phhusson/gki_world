@@ -198,6 +198,49 @@ Cut 2.2 over `SDI1`) share a combo module:
     `2412`, `2437`, and `2452 MHz` (`-46.0..-85.0 dBm`) with zero WSM timeouts
     or kernel warnings.
 
+## Cellular Modem (`DB8500` SHRM + Phonet + `pep-gprs` + ISSW TEE)
+
+The integrated ST-Ericsson/Renesas DB8500 cellular modem (loaded by S1Boot from
+`mmcblk0p5` into reserved RAM at `0x06000000`) is brought up on mainline Linux
+6.18 via three pieces:
+
+- **PRCMU MB0 / Hostaccess fixes (`0013-mfd-db8500-prcmu-fix-mb0-prekernel-ack-and-ac-sleep-wake-req.patch`)**:
+  - `db8500_prcmu_probe()` acknowledges any stale pre-kernel MB0 wakeup
+    (such as modem `CA_WAKE` posted while sitting in 2ndstage) via
+    `ack_dbb_wakeup()` before clearing `PRCM_ARM_IT1_CLR`, and programs wakeup
+    masks immediately after `db8500_irq_init()`, preventing PRCMU MB0 stalls.
+  - `prcmu_ac_sleep_req()` clears both `PRCM_HOSTACCESS_REQ_HOSTACCESS_REQ`
+    and `PRCM_HOSTACCESS_REQ_WAKE_REQ` (bit 16) and reinitializes
+    `mb0_transfer.ac_wake_work` so subsequent `prcmu_ac_wake_req()` calls wake
+    the modem reliably with zero timeouts.
+- **SHRM Modem IPC (`0014-soc-ux500-add-u8500-shrm-and-issw-tee-drivers.patch`, `CONFIG_UX500_SHRM=y`)**:
+  - `device/sony/kumquat/linux/board.dts` defines `shrm@b7c00040`
+    (`compatible = "stericsson,u8500-shrm"`, GOP regs `0xb7c00040`, 512 KiB SHM
+    FIFO window `0x06f80000`, 5 GIC SPIs `83/78/76/79/77`, 3 PRCMU IRQs
+    `5/20/10`, `stericsson,prcmu = <&prcmu>`).
+  - Completes the `L1_BOOT_INFO_REQ`/`RESP` `IPC_ISA BOOT_DONE` handshake in
+    ~1.3 ms at boot, exposes `shrm0` (`ARPHRD_PHONET`, `SIOCPNGAUTOCONF` ->
+    `0x00`, including the U8500 `PN_PIPE` `SRC_OBJ_IDX = PIPE_HDL_IDX` rewrite
+    for mainline `pep-gprs`), packet-oriented `/dev/rpc`, `/dev/modemaudio`,
+    and `/dev/sec` char devices, and `NETLINK_SHRM` (protocol 20).
+- **ISSW TrustZone TEE (`0014-soc-ux500-add-u8500-shrm-and-issw-tee-drivers.patch`, `CONFIG_UX500_TEE=y`)**:
+  - Exposes `/dev/tee` bridging ST-Ericsson TEEC clients (`copsdaemon` /
+    `cops_ta.ssw`) to the DB8500 Public Boot ROM ISSW SMC bridge at
+    `0x90017300` (`ISSWAPI_EXECUTE_TA` / `ISSWAPI_CLOSE_TA`) with PAN-safe
+    `copy_from_user()`/`copy_to_user()` and `alloc_pages_exact()` lowmem
+    buffers.
+- **Live mobile data verification (`device/sony/kumquat/evidence/linux-6.18-modem.txt`)**:
+  running stock `tad`, `msa`, and `copsdaemon` strictly against read-only
+  `/system` and RAM copies of `/modemfs`, Trim Area, and `mmcblk0boot0` (zero
+  eMMC writes), the modem authenticated over `/dev/sec` + `/dev/tee`, reported
+  baseband `MB10A_12w22_2_240812_2 (ste8500)`, powered RF on, registered on
+  3G/HSPA (`PLMN 208-01`, `NET_REG_STATUS_HOME`), activated a live IPv4 PDP
+  context over `PN_GPDS` (`0x31`) + `AF_PHONET` `PN_PROTO_PIPE` / mainline
+  `pep-gprs` (`gprs0`), and passed end-to-end live cellular internet tests:
+  - **ICMP**: `ping -c 4 -I gprs0 1.1.1.1` -> 4/4 received, **0% loss** (`289.9..771.7 ms`).
+  - **DNS**: `nslookup connectivitycheck.gstatic.com 212.27.40.190` -> live `A`/`AAAA` resolution.
+  - **TCP/HTTP**: `GET /generate_204 HTTP/1.1` -> **`HTTP/1.1 204 No Content`** (`gprs0`: 15 RX / 16 TX packets, 0 errors/drops), followed by clean PDP deactivation and return to 2ndstage fastboot.
+
 ## Input (Touchscreen, Hardware Keypad & Power Key)
 
 - **Cypress TrueTouch Gen3 Touchscreen (`cyttsp-spi` on `SPI3` / `spi@80129000`)**:
@@ -342,7 +385,18 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     Preserves `AB8500_STW4500CTRL3_CLK32KOUT2DIS = 0` during
     `ab8500_audio_init_audioblock()` so AB8500 does not gate off the 32.768 kHz
     `CLK32KOUT2` clock feeding the CG2900/CW1200 connectivity combo.
-13. **CoreSight disabled in `board.dts`**:
+13. **`0013-mfd-db8500-prcmu-fix-mb0-prekernel-ack-and-ac-sleep-wake-req.patch`**:
+    Acknowledges any latched pre-kernel PRCMU MB0 wakeup in
+    `db8500_prcmu_probe()` (preventing stalled MB0 delivery after 2ndstage),
+    programs wakeup masks after `db8500_irq_init()`, and clears both
+    `PRCM_HOSTACCESS_REQ_HOSTACCESS_REQ` and `PRCM_HOSTACCESS_REQ_WAKE_REQ`
+    (with `reinit_completion()`) in `prcmu_ac_sleep_req()`/`prcmu_ac_wake_req()`.
+14. **`0014-soc-ux500-add-u8500-shrm-and-issw-tee-drivers.patch`**:
+    Adds mainline `u8500_shrm.c` (`stericsson,u8500-shrm`: `shrm0` Phonet
+    netdev with `PN_PIPE` `SRC_OBJ` rewrite, `/dev/rpc`, `/dev/modemaudio`,
+    `/dev/sec`, `NETLINK_SHRM`) and `ux500_tee.c` (`/dev/tee` bridging TEEC
+    clients to the DB8500 Public Boot ROM ISSW SMC bridge at `0x90017300`).
+15. **CoreSight disabled in `board.dts`**:
    `ptm@801ae000`, `ptm@801af000`, `funnel@801a6000`, `replicator`,
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID

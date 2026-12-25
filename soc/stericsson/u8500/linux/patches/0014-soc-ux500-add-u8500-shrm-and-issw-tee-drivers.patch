@@ -1,0 +1,2070 @@
+Subject: soc: ux500: add U8500 SHRM modem IPC and ISSW TEE drivers
+
+Add two mainline drivers under drivers/soc/ux500/ for the integrated
+ST-Ericsson DB8500 cellular modem:
+
+1. u8500_shrm.c (CONFIG_UX500_SHRM, compatible = "stericsson,u8500-shrm"):
+   Maps the GOP interrupt registers and 512 KiB SHM IPC FIFO window, completes
+   the L1_BOOT_INFO_REQ/RESP IPC_ISA handshake with the modem, coordinates
+   hostaccess wake/sleep via db8500-prcmu, exposes shrm0 (ARPHRD_PHONET with
+   the U8500 PN_PIPE SRC_OBJ_IDX = PIPE_HDL_IDX rewrite for pep-gprs data
+   pipes), packet-oriented /dev/rpc, /dev/modemaudio, and /dev/sec character
+   devices, and NETLINK_SHRM (protocol 20) modem state queries.
+
+2. ux500_tee.c (CONFIG_UX500_TEE):
+   Exposes /dev/tee bridging ST-Ericsson TEEC user-space clients (such as
+   copsdaemon loading cops_ta.ssw for DB8500 modem authentication) to the
+   DB8500 Public Boot ROM ISSW SMC bridge at 0x90017300 (ISSWAPI_EXECUTE_TA
+   and ISSWAPI_CLOSE_TA), using alloc_pages_exact() lowmem buffers and
+   copy_from_user()/copy_to_user() for safe PAN-compliant marshaling without
+   invalidating shared L2 cache lines populated by ISSW.
+
+--- a/drivers/soc/ux500/Kconfig	2026-12-25 19:33:51.296487414 +0100
++++ b/drivers/soc/ux500/Kconfig	2026-12-25 19:33:51.300418764 +0100
+@@ -6,3 +6,19 @@
+ 	help
+ 	  Include support for the SoC bus on the ARM RealView platforms
+ 	  providing some sysfs information about the ASIC variant.
++
++config UX500_SHRM
++	bool "ST-Ericsson U8500 SHRM modem IPC driver"
++	depends on ARCH_U8500 && MFD_DB8500_PRCMU && PHONET
++	select MFD_SYSCON
++	help
++	  Support for the ST-Ericsson DB8500 APE-to-CMT Shared Memory (SHRM)
++	  modem IPC transport exposing the shrm0 Phonet network interface and
++	  /dev/rpc, /dev/sec, and /dev/modemaudio packet character devices.
++
++config UX500_TEE
++	bool "ST-Ericsson U8500 ISSW TEE driver (/dev/tee)"
++	depends on ARCH_U8500
++	help
++	  Exposes /dev/tee bridging ST-Ericsson TEEC user-space clients
++	  (such as copsdaemon) to the DB8500 Public Boot ROM ISSW SMC bridge.
+--- a/drivers/soc/ux500/Makefile	2026-12-25 19:33:51.300418764 +0100
++++ b/drivers/soc/ux500/Makefile	2026-12-25 19:33:51.304350113 +0100
+@@ -1,2 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_UX500_SOC_ID) += ux500-soc-id.o
++obj-$(CONFIG_UX500_SHRM) += u8500_shrm.o
++obj-$(CONFIG_UX500_TEE) += ux500_tee.o
+--- /dev/null	2026-12-25 00:19:38.332389800 +0100
++++ b/drivers/soc/ux500/u8500_shrm.c	2026-12-25 19:33:51.304350113 +0100
+@@ -0,0 +1,1569 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ST-Ericsson U8500 Shared Memory (SHRM) Modem IPC driver.
++ *
++ * Implements the DB8500 APE <-> CMT shared-memory ring protocol carrying:
++ *  - ISI/Phonet packets over the `shrm0` ARPHRD_PHONET network interface
++ *  - RPC (`/dev/rpc`), Security (`/dev/sec`), and Modem Audio (`/dev/modemaudio`)
++ *    packet-oriented character devices.
++ *
++ * Based on the ST-Ericsson U8500 SHRM driver (Biju Das, Kumar Sanghvi,
++ * Arun Murthy).
++ */
++
++#include <linux/atomic.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/if_arp.h>
++#include <linux/if_ether.h>
++#include <linux/if_phonet.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/list.h>
++#include <linux/mfd/db8500-prcmu.h>
++#include <linux/mfd/syscon.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/netdevice.h>
++#include <linux/netlink.h>
++#include <linux/of.h>
++#include <linux/phonet.h>
++#include <linux/platform_device.h>
++#include <linux/poll.h>
++#include <linux/regmap.h>
++#include <linux/skbuff.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++#include <linux/workqueue.h>
++#include <net/net_namespace.h>
++#include <net/netlink.h>
++#include <net/phonet/pep.h>
++#include <net/phonet/phonet.h>
++#include <net/sock.h>
++
++/* PRCMU register offsets (via syscon regmap) */
++#define PRCM_MOD_RESETN_VAL		0x204
++#define PRCM_HOSTACCESS_REQ		0x334
++#define PRCM_MOD_AWAKE_STATUS		0x4A0
++
++#define PRCM_MOD_PURESET		BIT(0)
++#define PRCM_MOD_SW_RESET		BIT(1)
++#define PRCM_MOD_COREPD_AWAKE		BIT(0)
++#define PRCM_MOD_AAPD_AWAKE		BIT(1)
++
++/* GOP interrupt register offsets (at 0xB7C00040) */
++#define GOP_OUTPUT_REG			0x00
++#define GOP_SET_REG			0x04
++#define GOP_CLEAR_REG			0x08
++#define GOP_TOGGLE_REG			0x0C
++
++#define GOP_AUDIO_AC_READ_NOTIF_BIT	0
++#define GOP_AUDIO_CA_MSG_PEND_BIT	1
++#define GOP_COMMON_AC_READ_NOTIF_BIT	2
++#define GOP_COMMON_CA_MSG_PEND_BIT	3
++#define GOP_CA_WAKE_REQ_BIT		7
++#define GOP_AUDIO_CA_READ_NOTIF_BIT	23
++#define GOP_AUDIO_AC_MSG_PEND_BIT	24
++#define GOP_COMMON_CA_READ_NOTIF_BIT	25
++#define GOP_COMMON_AC_MSG_PEND_BIT	26
++#define GOP_CA_WAKE_ACK_BIT		27
++
++/* SHRM V1 updates shared-memory layout (base 0x06F80000, size 0x80000) */
++#define SHM_FIFO_0_BYTES		(128 * 1024)
++#define SHM_FIFO_1_BYTES		(4 * 1024)
++#define SHM_FIFO_0_WORDS		(SHM_FIFO_0_BYTES / 4)
++#define SHM_FIFO_1_WORDS		(SHM_FIFO_1_BYTES / 4)
++
++#define SHM_ACFIFO_0_WPTR_OFF		0x00000
++#define SHM_ACFIFO_0_RPTR_OFF		0x00004
++#define SHM_CAFIFO_0_WPTR_OFF		0x00020
++#define SHM_CAFIFO_0_RPTR_OFF		0x00024
++#define SHM_ACFIFO_0_BASE_OFF		0x00040
++#define SHM_CAFIFO_0_BASE_OFF		(SHM_ACFIFO_0_BASE_OFF + SHM_FIFO_0_BYTES)
++
++#define SHM_ACFIFO_1_WPTR_OFF		(SHM_CAFIFO_0_BASE_OFF + SHM_FIFO_0_BYTES)
++#define SHM_ACFIFO_1_RPTR_OFF		(SHM_ACFIFO_1_WPTR_OFF + 0x04)
++#define SHM_CAFIFO_1_WPTR_OFF		(SHM_ACFIFO_1_WPTR_OFF + 0x20)
++#define SHM_CAFIFO_1_RPTR_OFF		(SHM_CAFIFO_1_WPTR_OFF + 0x04)
++#define SHM_ACFIFO_1_BASE_OFF		(SHM_CAFIFO_1_WPTR_OFF + 0x20)
++#define SHM_CAFIFO_1_BASE_OFF		(SHM_ACFIFO_1_BASE_OFF + SHM_FIFO_1_BYTES)
++
++/* L1 / L2 protocol constants */
++#define L1_BOOT_INFO_REQ		1
++#define L1_BOOT_INFO_RESP		2
++#define L1_NORMAL_MSG			3
++#define L1_MAPID_SHIFT			28
++#define L1_COUNTER_SHIFT		20
++#define L1_MSGLEN_SHIFT			16
++#define L1_CONFIG_SHIFT			8
++#define L2_HEADER_SHIFT			24
++#define L2_HEADER_BYTES			4
++#define SHRM_VER			2
++#define CA_IST_INACTIVITY_TIMER		25
++#define CA_CSC_INACTIVITY_TIMER		25
++
++#define L2_HEADER_ISI			0x00
++#define L2_HEADER_RPC			0x01
++#define L2_HEADER_AUDIO			0x02
++#define L2_HEADER_SECURITY		0x03
++#define L2_HEADER_AUDIO_LOOPBACK	0x80
++#define L2_HEADER_COMMON_LOOPBACK	0xC0
++#define L2_HEADER_CIQ			0xC3
++#define L2_HEADER_RTC_CAL		0xC8
++
++/* Phonet netdev constants */
++#define SHRM_HLEN			1
++#define SHRM_PN_DEV_HOST		0x00
++#define SHRM_PN_LINK_ADDR		0x26
++#define SHRM_PN_PIPE			0xD9
++#define SHRM_RESOURCE_ID_IDX		3
++#define SHRM_SRC_OBJ_IDX		7
++#define SHRM_MSG_ID_IDX			9
++#define SHRM_PIPE_HDL_IDX		10
++
++#define SHRM_MAX_MSG_SIZE		(16 * 1024)
++#define SHRM_MAX_QUEUED_MSGS		256
++
++#define NETLINK_SHRM			20
++
++enum shrm_nl_msg {
++	SHRM_NL_MOD_RESET = 1,
++	SHRM_NL_MOD_QUERY_STATE = 2,
++	SHRM_NL_USER_MOD_RESET = 3,
++	SHRM_NL_STATUS_MOD_ONLINE = 4,
++	SHRM_NL_STATUS_MOD_OFFLINE = 5,
++};
++
++enum shrm_boot_state {
++	BOOT_INIT = 0,
++	BOOT_INFO_SYNC = 1,
++	BOOT_DONE = 2,
++	BOOT_UNKNOWN = 3,
++};
++
++enum shrm_cdev_idx {
++	CDEV_RPC = 0,
++	CDEV_AUDIO,
++	CDEV_SEC,
++	CDEV_COUNT,
++};
++
++struct shrm_msg {
++	struct list_head list;
++	u32 len;
++	u8 data[];
++};
++
++struct shrm_cdev {
++	struct miscdevice mdev;
++	struct shrm_dev *shrm;
++	u8 l2_header;
++	u8 channel; /* 0 = common, 1 = audio */
++	spinlock_t lock;
++	struct list_head rx_list;
++	unsigned int rx_count;
++	wait_queue_head_t wq;
++	atomic_t open_count;
++};
++
++struct shrm_tx_fifo {
++	void __iomem *base;
++	void __iomem *shared_wptr;
++	void __iomem *shared_rptr;
++	u32 size;		/* in 32-bit words */
++	u32 wptr;		/* local write ptr (words) */
++	u32 rptr;		/* local read ptr (words) */
++	u32 avail;		/* free words */
++	u8 counter;
++	bool notify_pending;
++	spinlock_t lock;
++};
++
++struct shrm_rx_fifo {
++	void __iomem *base;
++	void __iomem *shared_wptr;
++	void __iomem *shared_rptr;
++	u32 size;		/* in 32-bit words */
++	u32 rptr;		/* local read ptr (words) */
++	u32 wptr;		/* last observed wptr (words) */
++	spinlock_t lock;
++};
++
++struct shrm_dev {
++	struct device *dev;
++	void __iomem *gop_base;
++	void __iomem *shm_base;
++	struct regmap *prcmu;
++
++	int ca_wake_irq;
++	int ac_read_0_irq;
++	int ac_read_1_irq;
++	int ca_msg_0_irq;
++	int ca_msg_1_irq;
++	int prcmu_ca_wake_irq;
++	int prcmu_ca_sleep_irq;
++	int prcmu_mod_reset_irq;
++
++	spinlock_t boot_lock;
++	enum shrm_boot_state boot_state;
++
++	struct mutex ac_wake_lock;
++	atomic_t ac_sleep_disable;
++
++	struct shrm_tx_fifo tx_common;
++	struct shrm_tx_fifo tx_audio;
++	struct shrm_rx_fifo rx_common;
++	struct shrm_rx_fifo rx_audio;
++
++	struct workqueue_struct *wq;
++	struct work_struct ca_wake_work;
++	struct work_struct ca_sleep_work;
++	struct work_struct tx_common_work;
++	struct work_struct tx_audio_work;
++	struct work_struct rx_common_work;
++	struct work_struct rx_audio_work;
++	struct work_struct ac_read_0_work;
++	struct work_struct ac_read_1_work;
++	struct work_struct mod_reset_work;
++	struct delayed_work ac_sleep_work;
++	struct delayed_work boot_kick_work;
++
++	struct net_device *ndev;
++	struct sock *nl_sk;
++	struct shrm_cdev cdevs[CDEV_COUNT];
++	int boot_kick_tries;
++
++	u8 rx_common_buf[SHRM_MAX_MSG_SIZE];
++	u8 rx_audio_buf[SHRM_MAX_MSG_SIZE];
++
++	atomic_t irq_ca_wake_cnt;
++	atomic_t irq_ca_msg0_cnt;
++	atomic_t irq_ac_read0_cnt;
++};
++
++struct shrm_net_priv {
++	struct shrm_dev *shrm;
++};
++
++static struct shrm_dev *g_shrm;
++static enum shrm_boot_state shrm_get_boot_state(struct shrm_dev *shrm);
++static void shrm_set_boot_state(struct shrm_dev *shrm, enum shrm_boot_state st);
++
++static void shrm_nl_send_multicast(struct shrm_dev *shrm, int msg)
++{
++	struct sk_buff *skb;
++	struct nlmsghdr *nlh;
++
++	if (!shrm->nl_sk)
++		return;
++
++	skb = nlmsg_new(sizeof(int), GFP_KERNEL);
++	if (!skb)
++		return;
++	nlh = nlmsg_put(skb, 0, 0, 0, sizeof(int), 0);
++	if (!nlh) {
++		kfree_skb(skb);
++		return;
++	}
++	*(int *)nlmsg_data(nlh) = msg;
++	NETLINK_CB(skb).portid = 0;
++	NETLINK_CB(skb).dst_group = 1;
++	netlink_broadcast(shrm->nl_sk, skb, 0, 1, GFP_KERNEL);
++}
++
++static void shrm_nl_send_unicast(struct shrm_dev *shrm, u32 portid)
++{
++	struct sk_buff *skb;
++	struct nlmsghdr *nlh;
++	int status;
++
++	if (!shrm->nl_sk)
++		return;
++
++	skb = nlmsg_new(sizeof(int), GFP_KERNEL);
++	if (!skb)
++		return;
++	nlh = nlmsg_put(skb, 0, 0, 0, sizeof(int), 0);
++	if (!nlh) {
++		kfree_skb(skb);
++		return;
++	}
++	status = (shrm_get_boot_state(shrm) == BOOT_DONE) ?
++		 SHRM_NL_STATUS_MOD_ONLINE : SHRM_NL_STATUS_MOD_OFFLINE;
++	*(int *)nlmsg_data(nlh) = status;
++	NETLINK_CB(skb).portid = 0;
++	NETLINK_CB(skb).dst_group = 0;
++	netlink_unicast(shrm->nl_sk, skb, portid, MSG_DONTWAIT);
++}
++
++static void shrm_nl_receive(struct sk_buff *skb)
++{
++	struct shrm_dev *shrm = g_shrm;
++	struct nlmsghdr *nlh;
++	int msg;
++
++	if (!shrm || skb->len < NLMSG_HDRLEN + sizeof(int))
++		return;
++
++	nlh = nlmsg_hdr(skb);
++	msg = *(int *)nlmsg_data(nlh);
++	switch (msg) {
++	case SHRM_NL_MOD_QUERY_STATE:
++		shrm_nl_send_unicast(shrm, nlh->nlmsg_pid);
++		break;
++	case SHRM_NL_USER_MOD_RESET:
++		dev_info(shrm->dev, "user-space requested modem reset\n");
++		shrm_set_boot_state(shrm, BOOT_INIT);
++		db8500_prcmu_modem_reset();
++		break;
++	default:
++		break;
++	}
++}
++
++static bool shrm_host_access_ok(struct shrm_dev *shrm)
++{
++	unsigned int status = 0, resetn = 0, hostacc = 0;
++
++	regmap_read(shrm->prcmu, PRCM_MOD_AWAKE_STATUS, &status);
++	regmap_read(shrm->prcmu, PRCM_MOD_RESETN_VAL, &resetn);
++	regmap_read(shrm->prcmu, PRCM_HOSTACCESS_REQ, &hostacc);
++
++	return (hostacc & BIT(0)) &&
++	       ((status & 0x3) == (PRCM_MOD_COREPD_AWAKE | PRCM_MOD_AAPD_AWAKE)) &&
++	       ((resetn & 0x3) == (PRCM_MOD_PURESET | PRCM_MOD_SW_RESET));
++}
++
++static enum shrm_boot_state shrm_get_boot_state(struct shrm_dev *shrm)
++{
++	unsigned long flags;
++	enum shrm_boot_state st;
++
++	spin_lock_irqsave(&shrm->boot_lock, flags);
++	st = shrm->boot_state;
++	spin_unlock_irqrestore(&shrm->boot_lock, flags);
++	return st;
++}
++
++static void shrm_set_boot_state(struct shrm_dev *shrm, enum shrm_boot_state st)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shrm->boot_lock, flags);
++	shrm->boot_state = st;
++	spin_unlock_irqrestore(&shrm->boot_lock, flags);
++}
++
++static void shrm_fifo_init(struct shrm_dev *shrm)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shrm->tx_common.lock, flags);
++	shrm->tx_common.wptr = 0;
++	shrm->tx_common.rptr = 0;
++	shrm->tx_common.avail = shrm->tx_common.size;
++	shrm->tx_common.counter = 0;
++	shrm->tx_common.notify_pending = false;
++	writel(0, shrm->tx_common.shared_wptr);
++	writel(0, shrm->tx_common.shared_rptr);
++	spin_unlock_irqrestore(&shrm->tx_common.lock, flags);
++
++	spin_lock_irqsave(&shrm->rx_common.lock, flags);
++	shrm->rx_common.rptr = 0;
++	shrm->rx_common.wptr = 0;
++	spin_unlock_irqrestore(&shrm->rx_common.lock, flags);
++
++	spin_lock_irqsave(&shrm->tx_audio.lock, flags);
++	shrm->tx_audio.wptr = 0;
++	shrm->tx_audio.rptr = 0;
++	shrm->tx_audio.avail = shrm->tx_audio.size;
++	shrm->tx_audio.counter = 0;
++	shrm->tx_audio.notify_pending = false;
++	writel(0, shrm->tx_audio.shared_wptr);
++	writel(0, shrm->tx_audio.shared_rptr);
++	spin_unlock_irqrestore(&shrm->tx_audio.lock, flags);
++
++	spin_lock_irqsave(&shrm->rx_audio.lock, flags);
++	shrm->rx_audio.rptr = 0;
++	shrm->rx_audio.wptr = 0;
++	spin_unlock_irqrestore(&shrm->rx_audio.lock, flags);
++
++	wmb();
++}
++
++static inline void fifo_put_word(struct shrm_tx_fifo *f, u32 val)
++{
++	writel(val, f->base + f->wptr * 4);
++	f->wptr++;
++	if (f->wptr >= f->size)
++		f->wptr = 0;
++}
++
++static inline u32 fifo_get_word(struct shrm_rx_fifo *f)
++{
++	u32 val = readl(f->base + f->rptr * 4);
++
++	f->rptr++;
++	if (f->rptr >= f->size)
++		f->rptr = 0;
++	return val;
++}
++
++static void fifo_put_bytes(struct shrm_tx_fifo *f, const u8 *src, u32 len)
++{
++	u32 pos = 0;
++
++	while (pos < len) {
++		u32 w = 0;
++		u32 chunk = min_t(u32, 4, len - pos);
++
++		memcpy(&w, src + pos, chunk);
++		fifo_put_word(f, w);
++		pos += chunk;
++	}
++}
++
++static void fifo_get_bytes(struct shrm_rx_fifo *f, u8 *dst, u32 len)
++{
++	u32 pos = 0;
++
++	while (pos < len) {
++		u32 w = fifo_get_word(f);
++		u32 chunk = min_t(u32, 4, len - pos);
++
++		memcpy(dst + pos, &w, chunk);
++		pos += chunk;
++	}
++}
++
++static void shrm_schedule_sleep(struct shrm_dev *shrm, unsigned long ms)
++{
++	mod_delayed_work(shrm->wq, &shrm->ac_sleep_work, msecs_to_jiffies(ms));
++}
++
++static void shrm_ac_sleep_work(struct work_struct *work)
++{
++	struct shrm_dev *shrm = container_of(to_delayed_work(work),
++					     struct shrm_dev, ac_sleep_work);
++
++	mutex_lock(&shrm->ac_wake_lock);
++	if (atomic_read(&shrm->ac_sleep_disable) <= 0) {
++		atomic_set(&shrm->ac_sleep_disable, 0);
++		prcmu_ac_sleep_req();
++	}
++	mutex_unlock(&shrm->ac_wake_lock);
++}
++
++static int shrm_wake_modem(struct shrm_dev *shrm)
++{
++	int ret;
++
++	mutex_lock(&shrm->ac_wake_lock);
++	ret = prcmu_ac_wake_req();
++	mutex_unlock(&shrm->ac_wake_lock);
++	return ret;
++}
++
++static void shrm_send_ca_read_notif(struct shrm_dev *shrm, int channel)
++{
++	u32 bit = (channel == 0) ? GOP_COMMON_CA_READ_NOTIF_BIT :
++				   GOP_AUDIO_CA_READ_NOTIF_BIT;
++	struct shrm_rx_fifo *f = (channel == 0) ? &shrm->rx_common :
++						  &shrm->rx_audio;
++
++	writel(f->rptr, f->shared_rptr);
++	wmb();
++
++	if (!shrm_host_access_ok(shrm)) {
++		if (shrm_wake_modem(shrm) || !shrm_host_access_ok(shrm)) {
++			dev_err(shrm->dev, "host_access low on ca_read_notif ch%d\n",
++				channel);
++			return;
++		}
++	}
++	writel(BIT(bit), shrm->gop_base + GOP_SET_REG);
++}
++
++static void shrm_tx_notify_work(struct shrm_dev *shrm, int channel)
++{
++	struct shrm_tx_fifo *f = (channel == 0) ? &shrm->tx_common :
++						  &shrm->tx_audio;
++	u32 bit = (channel == 0) ? GOP_COMMON_AC_MSG_PEND_BIT :
++				   GOP_AUDIO_AC_MSG_PEND_BIT;
++	unsigned long flags;
++	u32 wptr;
++
++	spin_lock_irqsave(&f->lock, flags);
++	wptr = f->wptr;
++	writel(wptr, f->shared_wptr);
++	wmb();
++	spin_unlock_irqrestore(&f->lock, flags);
++
++	atomic_inc(&shrm->ac_sleep_disable);
++	if (shrm_wake_modem(shrm)) {
++		dev_err(shrm->dev, "prcmu_ac_wake_req failed on tx ch%d\n",
++			channel);
++		atomic_dec(&shrm->ac_sleep_disable);
++		return;
++	}
++
++	if (!shrm_host_access_ok(shrm)) {
++		dev_err(shrm->dev, "host_access low on tx ch%d\n", channel);
++		atomic_dec(&shrm->ac_sleep_disable);
++		return;
++	}
++
++	if (shrm_get_boot_state(shrm) == BOOT_UNKNOWN) {
++		atomic_dec(&shrm->ac_sleep_disable);
++		return;
++	}
++
++	writel(BIT(bit), shrm->gop_base + GOP_SET_REG);
++}
++
++static void shrm_tx_common_work_fn(struct work_struct *work)
++{
++	struct shrm_dev *shrm = container_of(work, struct shrm_dev,
++					     tx_common_work);
++	shrm_tx_notify_work(shrm, 0);
++}
++
++static void shrm_tx_audio_work_fn(struct work_struct *work)
++{
++	struct shrm_dev *shrm = container_of(work, struct shrm_dev,
++					     tx_audio_work);
++	shrm_tx_notify_work(shrm, 1);
++}
++
++static int shrm_write_msg(struct shrm_dev *shrm, u8 l2_header,
++			  const void *data, u32 len)
++{
++	struct shrm_tx_fifo *f;
++	struct work_struct *tx_work;
++	unsigned long flags;
++	u32 req_words, l1_hdr, l2_hdr;
++	bool need_notify = false;
++
++	if (shrm_get_boot_state(shrm) != BOOT_DONE)
++		return -ENODEV;
++
++	if (len > SHRM_MAX_MSG_SIZE)
++		return -EMSGSIZE;
++
++	if (l2_header == L2_HEADER_AUDIO ||
++	    l2_header == L2_HEADER_AUDIO_LOOPBACK) {
++		f = &shrm->tx_audio;
++		tx_work = &shrm->tx_audio_work;
++	} else {
++		f = &shrm->tx_common;
++		tx_work = &shrm->tx_common_work;
++	}
++
++	req_words = 2 + ((len + 3) / 4);
++
++	spin_lock_irqsave(&f->lock, flags);
++	if (f->avail <= req_words) {
++		spin_unlock_irqrestore(&f->lock, flags);
++		if (f == &shrm->tx_common && shrm->ndev)
++			netif_stop_queue(shrm->ndev);
++		return -EAGAIN;
++	}
++
++	l1_hdr = ((u32)L1_NORMAL_MSG << L1_MAPID_SHIFT) |
++		 (((u32)(f->counter++) & 0xff) << L1_COUNTER_SHIFT) |
++		 ((len + L2_HEADER_BYTES) & 0xfffff);
++	l2_hdr = ((u32)l2_header << L2_HEADER_SHIFT) | (len & 0xfffff);
++
++	fifo_put_word(f, l1_hdr);
++	fifo_put_word(f, l2_hdr);
++	fifo_put_bytes(f, data, len);
++	wmb();
++
++	f->avail -= req_words;
++	if (!f->notify_pending) {
++		f->notify_pending = true;
++		need_notify = true;
++	}
++	spin_unlock_irqrestore(&f->lock, flags);
++
++	if (need_notify)
++		queue_work(shrm->wq, tx_work);
++
++	return 0;
++}
++
++static void shrm_cdev_deliver(struct shrm_cdev *cdev, const u8 *buf, u32 len)
++{
++	struct shrm_msg *msg;
++	unsigned long flags;
++
++	msg = kmalloc(struct_size(msg, data, len), GFP_KERNEL);
++	if (!msg)
++		return;
++	msg->len = len;
++	memcpy(msg->data, buf, len);
++
++	spin_lock_irqsave(&cdev->lock, flags);
++	if (cdev->rx_count >= SHRM_MAX_QUEUED_MSGS) {
++		struct shrm_msg *old = list_first_entry(&cdev->rx_list,
++							struct shrm_msg, list);
++		list_del(&old->list);
++		cdev->rx_count--;
++		kfree(old);
++	}
++	list_add_tail(&msg->list, &cdev->rx_list);
++	cdev->rx_count++;
++	spin_unlock_irqrestore(&cdev->lock, flags);
++
++	wake_up_interruptible(&cdev->wq);
++}
++
++static void shrm_net_deliver(struct shrm_dev *shrm, const u8 *buf, u32 len)
++{
++	struct net_device *dev = shrm->ndev;
++	struct sk_buff *skb;
++
++	if (!dev || !(dev->flags & IFF_UP) || len <= SHRM_HLEN)
++		return;
++
++	skb = netdev_alloc_skb(dev, len);
++	if (!skb) {
++		dev->stats.rx_dropped++;
++		return;
++	}
++
++	skb_put_data(skb, buf, len);
++	skb_reset_mac_header(skb);
++	__skb_pull(skb, dev->hard_header_len);
++	skb->dev = dev;
++	skb->protocol = htons(ETH_P_PHONET);
++	skb->ip_summed = CHECKSUM_UNNECESSARY;
++
++	if (netif_rx(skb) == NET_RX_SUCCESS) {
++		dev->stats.rx_packets++;
++		dev->stats.rx_bytes += len;
++	} else {
++		dev->stats.rx_dropped++;
++	}
++}
++
++static void shrm_dispatch_l2(struct shrm_dev *shrm, u8 l2_hdr,
++			     const u8 *buf, u32 len)
++{
++	switch (l2_hdr) {
++	case L2_HEADER_ISI:
++		shrm_net_deliver(shrm, buf, len);
++		break;
++	case L2_HEADER_RPC:
++		shrm_cdev_deliver(&shrm->cdevs[CDEV_RPC], buf, len);
++		break;
++	case L2_HEADER_AUDIO:
++		shrm_cdev_deliver(&shrm->cdevs[CDEV_AUDIO], buf, len);
++		break;
++	case L2_HEADER_SECURITY:
++		shrm_cdev_deliver(&shrm->cdevs[CDEV_SEC], buf, len);
++		break;
++	default:
++		dev_dbg(shrm->dev, "unhandled L2 header 0x%02x (%u B)\n",
++			l2_hdr, len);
++		break;
++	}
++}
++
++static void shrm_rx_common_work_fn(struct work_struct *work)
++{
++	struct shrm_dev *shrm = container_of(work, struct shrm_dev,
++					     rx_common_work);
++	struct shrm_rx_fifo *f = &shrm->rx_common;
++	enum shrm_boot_state st = shrm_get_boot_state(shrm);
++
++	f->wptr = readl(f->shared_wptr);
++	rmb();
++
++	if (f->wptr >= f->size) {
++		dev_err(shrm->dev, "invalid ca_common wptr %u\n", f->wptr);
++		return;
++	}
++
++	if (st == BOOT_INIT) {
++		u32 hdr, msgtype, config, version;
++		unsigned long flags;
++		struct shrm_tx_fifo *tx = &shrm->tx_common;
++
++		if (f->rptr == f->wptr)
++			return;
++
++		hdr = fifo_get_word(f);
++		msgtype = (hdr >> L1_MAPID_SHIFT) & 0xf;
++		if (msgtype != L1_BOOT_INFO_REQ) {
++			dev_err(shrm->dev,
++				"expected L1_BOOT_INFO_REQ, got hdr=0x%08x\n",
++				hdr);
++			return;
++		}
++		config = (hdr >> L1_CONFIG_SHIFT) & 0xff;
++		version = hdr & 0xff;
++		dev_info(shrm->dev,
++			 "L1_BOOT_INFO_REQ received (cfg=%u ver=%u)\n",
++			 config, version);
++
++		shrm_send_ca_read_notif(shrm, 0);
++
++		/* Write L1_BOOT_INFO_RESP (SHRM_VER = 2, 3 words) */
++		spin_lock_irqsave(&tx->lock, flags);
++		fifo_put_word(tx, ((u32)L1_BOOT_INFO_RESP << L1_MAPID_SHIFT) |
++				  (8U << L1_MSGLEN_SHIFT) |
++				  ((config & 0xff) << L1_CONFIG_SHIFT) |
++				  SHRM_VER);
++		fifo_put_word(tx, CA_IST_INACTIVITY_TIMER);
++		fifo_put_word(tx, CA_CSC_INACTIVITY_TIMER);
++		wmb();
++		tx->avail -= 3;
++		tx->notify_pending = true;
++		spin_unlock_irqrestore(&tx->lock, flags);
++
++		shrm_set_boot_state(shrm, BOOT_INFO_SYNC);
++		dev_info(shrm->dev, "IPC_ISA BOOT_INFO_SYNC\n");
++		queue_work(shrm->wq, &shrm->tx_common_work);
++		return;
++	}
++
++	if (st == BOOT_INFO_SYNC) {
++		shrm_send_ca_read_notif(shrm, 0);
++		return;
++	}
++
++	if (st != BOOT_DONE)
++		return;
++
++	while (f->rptr != f->wptr) {
++		u32 l1_hdr, l2_hdr, msgtype, len;
++		u8 l2_id;
++
++		l1_hdr = fifo_get_word(f);
++		msgtype = (l1_hdr >> L1_MAPID_SHIFT) & 0xf;
++		if (msgtype != L1_NORMAL_MSG) {
++			dev_err(shrm->dev,
++				"unexpected common L1 hdr=0x%08x (r=%u w=%u)\n",
++				l1_hdr, f->rptr, f->wptr);
++			f->rptr = f->wptr;
++			break;
++		}
++		l2_hdr = fifo_get_word(f);
++		l2_id = (l2_hdr >> L2_HEADER_SHIFT) & 0xff;
++		len = l2_hdr & 0xfffff;
++
++		if (len > SHRM_MAX_MSG_SIZE) {
++			dev_err(shrm->dev, "oversized common msg %u B\n", len);
++			f->rptr = f->wptr;
++			break;
++		}
++
++		fifo_get_bytes(f, shrm->rx_common_buf, len);
++		shrm_dispatch_l2(shrm, l2_id, shrm->rx_common_buf, len);
++	}
++
++	shrm_send_ca_read_notif(shrm, 0);
++}
++
++static void shrm_rx_audio_work_fn(struct work_struct *work)
++{
++	struct shrm_dev *shrm = container_of(work, struct shrm_dev,
++					     rx_audio_work);
++	struct shrm_rx_fifo *f = &shrm->rx_audio;
++
++	if (shrm_get_boot_state(shrm) != BOOT_DONE)
++		return;
++
++	f->wptr = readl(f->shared_wptr);
++	rmb();
++	if (f->wptr >= f->size)
++		return;
++
++	while (f->rptr != f->wptr) {
++		u32 l1_hdr, l2_hdr, msgtype, len;
++		u8 l2_id;
++
++		l1_hdr = fifo_get_word(f);
++		msgtype = (l1_hdr >> L1_MAPID_SHIFT) & 0xf;
++		if (msgtype != L1_NORMAL_MSG) {
++			f->rptr = f->wptr;
++			break;
++		}
++		l2_hdr = fifo_get_word(f);
++		l2_id = (l2_hdr >> L2_HEADER_SHIFT) & 0xff;
++		len = l2_hdr & 0xfffff;
++		if (len > SHRM_MAX_MSG_SIZE) {
++			f->rptr = f->wptr;
++			break;
++		}
++		fifo_get_bytes(f, shrm->rx_audio_buf, len);
++		shrm_dispatch_l2(shrm, l2_id, shrm->rx_audio_buf, len);
++	}
++
++	shrm_send_ca_read_notif(shrm, 1);
++}
++
++static void shrm_ac_read_done(struct shrm_dev *shrm, int channel)
++{
++	struct shrm_tx_fifo *f = (channel == 0) ? &shrm->tx_common :
++						  &shrm->tx_audio;
++	struct work_struct *tx_work = (channel == 0) ? &shrm->tx_common_work :
++						       &shrm->tx_audio_work;
++	unsigned long flags;
++	u32 shared_rptr, freed;
++	bool more = false;
++	enum shrm_boot_state st;
++
++	spin_lock_irqsave(&f->lock, flags);
++	shared_rptr = readl(f->shared_rptr);
++	rmb();
++	if (shared_rptr < f->size) {
++		if (shared_rptr >= f->rptr)
++			freed = shared_rptr - f->rptr;
++		else
++			freed = (f->size - f->rptr) + shared_rptr;
++		f->avail += freed;
++		f->rptr = shared_rptr;
++	}
++	if (f->rptr != f->wptr) {
++		more = true;
++		f->notify_pending = true;
++	} else {
++		f->notify_pending = false;
++	}
++	spin_unlock_irqrestore(&f->lock, flags);
++
++	st = shrm_get_boot_state(shrm);
++	if (channel == 0 && st == BOOT_INFO_SYNC) {
++		shrm_set_boot_state(shrm, BOOT_DONE);
++		dev_info(shrm->dev, "IPC_ISA BOOT_DONE\n");
++		if (shrm->ndev) {
++			netif_carrier_on(shrm->ndev);
++			netif_wake_queue(shrm->ndev);
++		}
++		shrm_nl_send_multicast(shrm, SHRM_NL_STATUS_MOD_ONLINE);
++	} else if (st == BOOT_DONE) {
++		if (more) {
++			queue_work(shrm->wq, tx_work);
++		} else if (channel == 0 && shrm->ndev &&
++			   netif_queue_stopped(shrm->ndev)) {
++			netif_wake_queue(shrm->ndev);
++		}
++	}
++
++	if (atomic_dec_return(&shrm->ac_sleep_disable) <= 0) {
++		atomic_set(&shrm->ac_sleep_disable, 0);
++		shrm_schedule_sleep(shrm, 50);
++	}
++}
++
++static void shrm_ac_read_0_work_fn(struct work_struct *work)
++{
++	struct shrm_dev *shrm = container_of(work, struct shrm_dev,
++					     ac_read_0_work);
++	shrm_ac_read_done(shrm, 0);
++}
++
++static void shrm_ac_read_1_work_fn(struct work_struct *work)
++{
++	struct shrm_dev *shrm = container_of(work, struct shrm_dev,
++					     ac_read_1_work);
++	shrm_ac_read_done(shrm, 1);
++}
++
++static void shrm_ca_wake_work_fn(struct work_struct *work)
++{
++	struct shrm_dev *shrm = container_of(work, struct shrm_dev,
++					     ca_wake_work);
++
++	if (shrm_get_boot_state(shrm) == BOOT_INIT)
++		shrm_fifo_init(shrm);
++
++	if (shrm_wake_modem(shrm)) {
++		dev_err(shrm->dev, "ca_wake: prcmu_ac_wake_req failed\n");
++		return;
++	}
++
++	if (!shrm_host_access_ok(shrm)) {
++		dev_err(shrm->dev, "ca_wake: host_access low\n");
++		return;
++	}
++
++	writel(BIT(GOP_CA_WAKE_REQ_BIT), shrm->gop_base + GOP_CLEAR_REG);
++	writel(BIT(GOP_CA_WAKE_ACK_BIT), shrm->gop_base + GOP_SET_REG);
++}
++
++static void shrm_ca_sleep_work_fn(struct work_struct *work)
++{
++	struct shrm_dev *shrm = container_of(work, struct shrm_dev,
++					     ca_sleep_work);
++
++	if (shrm_get_boot_state(shrm) != BOOT_DONE)
++		return;
++
++	if (shrm_host_access_ok(shrm))
++		writel(BIT(GOP_CA_WAKE_ACK_BIT), shrm->gop_base + GOP_SET_REG);
++
++	if (atomic_dec_return(&shrm->ac_sleep_disable) <= 0) {
++		atomic_set(&shrm->ac_sleep_disable, 0);
++		shrm_schedule_sleep(shrm, 10);
++	}
++}
++
++static void shrm_mod_reset_work_fn(struct work_struct *work)
++{
++	struct shrm_dev *shrm = container_of(work, struct shrm_dev,
++					     mod_reset_work);
++
++	dev_warn(shrm->dev, "modem SW reset indication received\n");
++	shrm_set_boot_state(shrm, BOOT_INIT);
++	atomic_set(&shrm->ac_sleep_disable, 0);
++	if (shrm->ndev)
++		netif_stop_queue(shrm->ndev);
++}
++
++static void shrm_boot_kick_work_fn(struct work_struct *work)
++{
++	struct shrm_dev *shrm = container_of(to_delayed_work(work),
++					     struct shrm_dev, boot_kick_work);
++	unsigned int awake = 0, resetn = 0;
++
++	if (shrm_get_boot_state(shrm) != BOOT_INIT)
++		return;
++
++	regmap_read(shrm->prcmu, PRCM_MOD_AWAKE_STATUS, &awake);
++	regmap_read(shrm->prcmu, PRCM_MOD_RESETN_VAL, &resetn);
++	if ((awake & 0x3) != 0x3 || (resetn & 0x3) != 0x3)
++		return;
++
++	/*
++	 * If S1Boot started the modem before Linux booted, CA_WAKE may have
++	 * fired before IRQs were unmasked. Wake hostaccess, initialize the
++	 * APE FIFO pointers, and pulse CA_WAKE_ACK to start L1_BOOT_INFO_REQ.
++	 */
++	shrm_fifo_init(shrm);
++	if (shrm_wake_modem(shrm))
++		goto retry;
++	msleep(100);
++	if (shrm_get_boot_state(shrm) == BOOT_INIT && shrm_host_access_ok(shrm)) {
++		writel(BIT(GOP_CA_WAKE_REQ_BIT),
++		       shrm->gop_base + GOP_CLEAR_REG);
++		writel(BIT(GOP_CA_WAKE_ACK_BIT),
++		       shrm->gop_base + GOP_SET_REG);
++	}
++
++retry:
++	if (shrm_get_boot_state(shrm) == BOOT_INIT &&
++	    ++shrm->boot_kick_tries < 20)
++		queue_delayed_work(shrm->wq, &shrm->boot_kick_work,
++				   msecs_to_jiffies(1000));
++}
++
++/* IRQ handlers */
++static irqreturn_t shrm_prcmu_ca_wake_irq(int irq, void *data)
++{
++	struct shrm_dev *shrm = data;
++
++	atomic_inc(&shrm->irq_ca_wake_cnt);
++	atomic_inc(&shrm->ac_sleep_disable);
++	queue_work(shrm->wq, &shrm->ca_wake_work);
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t shrm_prcmu_ca_sleep_irq(int irq, void *data)
++{
++	struct shrm_dev *shrm = data;
++
++	queue_work(shrm->wq, &shrm->ca_sleep_work);
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t shrm_prcmu_mod_reset_irq(int irq, void *data)
++{
++	struct shrm_dev *shrm = data;
++
++	shrm_set_boot_state(shrm, BOOT_UNKNOWN);
++	queue_work(shrm->wq, &shrm->mod_reset_work);
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t shrm_ca_wake_gic_irq(int irq, void *data)
++{
++	struct shrm_dev *shrm = data;
++
++	atomic_inc(&shrm->irq_ca_wake_cnt);
++	if (shrm_host_access_ok(shrm)) {
++		if (shrm_get_boot_state(shrm) == BOOT_INIT)
++			shrm_fifo_init(shrm);
++		writel(BIT(GOP_CA_WAKE_REQ_BIT),
++		       shrm->gop_base + GOP_CLEAR_REG);
++		writel(BIT(GOP_CA_WAKE_ACK_BIT),
++		       shrm->gop_base + GOP_SET_REG);
++	} else {
++		queue_work(shrm->wq, &shrm->ca_wake_work);
++	}
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t shrm_ca_msg_0_irq(int irq, void *data)
++{
++	struct shrm_dev *shrm = data;
++
++	atomic_inc(&shrm->irq_ca_msg0_cnt);
++	if (shrm_host_access_ok(shrm))
++		writel(BIT(GOP_COMMON_CA_MSG_PEND_BIT),
++		       shrm->gop_base + GOP_CLEAR_REG);
++	queue_work(shrm->wq, &shrm->rx_common_work);
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t shrm_ca_msg_1_irq(int irq, void *data)
++{
++	struct shrm_dev *shrm = data;
++
++	if (shrm_host_access_ok(shrm))
++		writel(BIT(GOP_AUDIO_CA_MSG_PEND_BIT),
++		       shrm->gop_base + GOP_CLEAR_REG);
++	queue_work(shrm->wq, &shrm->rx_audio_work);
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t shrm_ac_read_0_irq(int irq, void *data)
++{
++	struct shrm_dev *shrm = data;
++
++	atomic_inc(&shrm->irq_ac_read0_cnt);
++	if (shrm_host_access_ok(shrm))
++		writel(BIT(GOP_COMMON_AC_READ_NOTIF_BIT),
++		       shrm->gop_base + GOP_CLEAR_REG);
++	queue_work(shrm->wq, &shrm->ac_read_0_work);
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t shrm_ac_read_1_irq(int irq, void *data)
++{
++	struct shrm_dev *shrm = data;
++
++	if (shrm_host_access_ok(shrm))
++		writel(BIT(GOP_AUDIO_AC_READ_NOTIF_BIT),
++		       shrm->gop_base + GOP_CLEAR_REG);
++	queue_work(shrm->wq, &shrm->ac_read_1_work);
++	return IRQ_HANDLED;
++}
++
++/* Phonet network device (`shrm0`) */
++static int shrm_net_open(struct net_device *dev)
++{
++	struct shrm_net_priv *priv = netdev_priv(dev);
++
++	if (shrm_get_boot_state(priv->shrm) == BOOT_DONE)
++		netif_carrier_on(dev);
++	netif_start_queue(dev);
++	return 0;
++}
++
++static int shrm_net_stop(struct net_device *dev)
++{
++	netif_stop_queue(dev);
++	netif_carrier_off(dev);
++	return 0;
++}
++
++static int shrm_net_siocdevprivate(struct net_device *dev, struct ifreq *ifr,
++				   void __user *data, int cmd)
++{
++	struct if_phonet_req *req = (struct if_phonet_req *)ifr;
++
++	if (cmd == SIOCPNGAUTOCONF) {
++		req->ifr_phonet_autoconf.device = SHRM_PN_DEV_HOST;
++		return 0;
++	}
++	return -EOPNOTSUPP;
++}
++
++static netdev_tx_t shrm_net_xmit(struct sk_buff *skb, struct net_device *dev)
++{
++	struct shrm_net_priv *priv = netdev_priv(dev);
++	int err;
++
++	/*
++	 * U8500 modem lacks an internal Pipe Controller and expects pipe
++	 * indication messages to originate from the port matching the pipe
++	 * handle. Rewrite SRC_OBJ_INDEX on the outgoing Phonet frame.
++	 */
++	if (skb->len > SHRM_PIPE_HDL_IDX &&
++	    skb->data[SHRM_RESOURCE_ID_IDX] == SHRM_PN_PIPE) {
++		u8 msg_id = skb->data[SHRM_MSG_ID_IDX];
++
++		if (msg_id == PNS_PIPE_CREATED_IND ||
++		    msg_id == PNS_PIPE_ENABLED_IND ||
++		    msg_id == PNS_PIPE_DISABLED_IND) {
++			if (skb_ensure_writable(skb, SHRM_PIPE_HDL_IDX + 1)) {
++				dev->stats.tx_dropped++;
++				dev_kfree_skb(skb);
++				return NETDEV_TX_OK;
++			}
++			skb->data[SHRM_SRC_OBJ_IDX] =
++				skb->data[SHRM_PIPE_HDL_IDX];
++		}
++	}
++
++	err = shrm_write_msg(priv->shrm, L2_HEADER_ISI, skb->data, skb->len);
++	if (err == -EAGAIN)
++		return NETDEV_TX_BUSY;
++	if (err) {
++		dev->stats.tx_dropped++;
++		dev_kfree_skb(skb);
++		return NETDEV_TX_OK;
++	}
++
++	dev->stats.tx_packets++;
++	dev->stats.tx_bytes += skb->len;
++	dev_kfree_skb(skb);
++	return NETDEV_TX_OK;
++}
++
++static const struct net_device_ops shrm_netdev_ops = {
++	.ndo_open = shrm_net_open,
++	.ndo_stop = shrm_net_stop,
++	.ndo_start_xmit = shrm_net_xmit,
++	.ndo_siocdevprivate = shrm_net_siocdevprivate,
++};
++
++static void shrm_net_setup(struct net_device *dev)
++{
++	static const u8 addr = SHRM_PN_LINK_ADDR;
++
++	dev->netdev_ops = &shrm_netdev_ops;
++	dev->header_ops = &phonet_header_ops;
++	dev->type = ARPHRD_PHONET;
++	dev->flags = IFF_POINTOPOINT | IFF_NOARP;
++	dev->mtu = PHONET_MAX_MTU;
++	dev->hard_header_len = SHRM_HLEN;
++	dev->addr_len = 1;
++	dev_addr_set(dev, &addr);
++	dev->tx_queue_len = 16;
++	dev->needs_free_netdev = true;
++}
++
++/* Packet-oriented character devices (/dev/rpc, /dev/modemaudio, /dev/sec) */
++static int shrm_cdev_open(struct inode *inode, struct file *filp)
++{
++	struct miscdevice *mdev = filp->private_data;
++	struct shrm_cdev *cdev = container_of(mdev, struct shrm_cdev, mdev);
++
++	if (atomic_inc_return(&cdev->open_count) > 1) {
++		atomic_dec(&cdev->open_count);
++		return -EBUSY;
++	}
++	filp->private_data = cdev;
++	return 0;
++}
++
++static int shrm_cdev_release(struct inode *inode, struct file *filp)
++{
++	struct shrm_cdev *cdev = filp->private_data;
++
++	atomic_dec(&cdev->open_count);
++	return 0;
++}
++
++static __poll_t shrm_cdev_poll(struct file *filp, poll_table *wait)
++{
++	struct shrm_cdev *cdev = filp->private_data;
++	unsigned long flags;
++	__poll_t mask = 0;
++
++	poll_wait(filp, &cdev->wq, wait);
++	spin_lock_irqsave(&cdev->lock, flags);
++	if (!list_empty(&cdev->rx_list))
++		mask |= EPOLLIN | EPOLLRDNORM;
++	spin_unlock_irqrestore(&cdev->lock, flags);
++	return mask;
++}
++
++static ssize_t shrm_cdev_read(struct file *filp, char __user *buf,
++			      size_t count, loff_t *ppos)
++{
++	struct shrm_cdev *cdev = filp->private_data;
++	struct shrm_msg *msg = NULL;
++	unsigned long flags;
++	ssize_t ret;
++
++	for (;;) {
++		spin_lock_irqsave(&cdev->lock, flags);
++		if (!list_empty(&cdev->rx_list)) {
++			msg = list_first_entry(&cdev->rx_list,
++					       struct shrm_msg, list);
++			if (count < msg->len) {
++				spin_unlock_irqrestore(&cdev->lock, flags);
++				return -EINVAL;
++			}
++			list_del(&msg->list);
++			cdev->rx_count--;
++			spin_unlock_irqrestore(&cdev->lock, flags);
++			break;
++		}
++		spin_unlock_irqrestore(&cdev->lock, flags);
++
++		if (filp->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++
++		ret = wait_event_interruptible(cdev->wq,
++					       !list_empty(&cdev->rx_list));
++		if (ret)
++			return ret;
++	}
++
++	if (copy_to_user(buf, msg->data, msg->len))
++		ret = -EFAULT;
++	else
++		ret = msg->len;
++
++	kfree(msg);
++	return ret;
++}
++
++static ssize_t shrm_cdev_write(struct file *filp, const char __user *buf,
++			       size_t count, loff_t *ppos)
++{
++	struct shrm_cdev *cdev = filp->private_data;
++	u8 *kbuf;
++	int err;
++
++	if (!count || count > SHRM_MAX_MSG_SIZE)
++		return -EINVAL;
++
++	kbuf = memdup_user(buf, count);
++	if (IS_ERR(kbuf))
++		return PTR_ERR(kbuf);
++
++	err = shrm_write_msg(cdev->shrm, cdev->l2_header, kbuf, count);
++	kfree(kbuf);
++	return err ? err : count;
++}
++
++static const struct file_operations shrm_cdev_fops = {
++	.owner = THIS_MODULE,
++	.open = shrm_cdev_open,
++	.release = shrm_cdev_release,
++	.poll = shrm_cdev_poll,
++	.read = shrm_cdev_read,
++	.write = shrm_cdev_write,
++};
++
++/* Sysfs diagnostics & bringup control */
++static ssize_t status_show(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	struct shrm_dev *shrm = dev_get_drvdata(dev);
++	unsigned int awake = 0, resetn = 0, hostacc = 0;
++	u32 gop_out = 0;
++
++	regmap_read(shrm->prcmu, PRCM_MOD_AWAKE_STATUS, &awake);
++	regmap_read(shrm->prcmu, PRCM_MOD_RESETN_VAL, &resetn);
++	regmap_read(shrm->prcmu, PRCM_HOSTACCESS_REQ, &hostacc);
++	if (shrm_host_access_ok(shrm))
++		gop_out = readl(shrm->gop_base + GOP_OUTPUT_REG);
++
++	return sysfs_emit(buf,
++		"boot_state=%d awake=0x%x resetn=0x%x hostacc=0x%x gop=0x%08x\n"
++		"ac0: w=%u/%u r=%u/%u avail=%u\n"
++		"ca0: w=%u/%u r=%u/%u\n"
++		"irqs: ca_wake=%d ca_msg0=%d ac_read0=%d\n"
++		"cdev_rx: rpc=%u audio=%u sec=%u\n",
++		shrm_get_boot_state(shrm), awake, resetn, hostacc, gop_out,
++		shrm->tx_common.wptr, readl(shrm->tx_common.shared_wptr),
++		shrm->tx_common.rptr, readl(shrm->tx_common.shared_rptr),
++		shrm->tx_common.avail,
++		shrm->rx_common.wptr, readl(shrm->rx_common.shared_wptr),
++		shrm->rx_common.rptr, readl(shrm->rx_common.shared_rptr),
++		atomic_read(&shrm->irq_ca_wake_cnt),
++		atomic_read(&shrm->irq_ca_msg0_cnt),
++		atomic_read(&shrm->irq_ac_read0_cnt),
++		shrm->cdevs[CDEV_RPC].rx_count,
++		shrm->cdevs[CDEV_AUDIO].rx_count,
++		shrm->cdevs[CDEV_SEC].rx_count);
++}
++static DEVICE_ATTR_RO(status);
++
++static ssize_t control_store(struct device *dev, struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	struct shrm_dev *shrm = dev_get_drvdata(dev);
++
++	if (sysfs_streq(buf, "wake")) {
++		queue_work(shrm->wq, &shrm->ca_wake_work);
++	} else if (sysfs_streq(buf, "ac_wake")) {
++		shrm_wake_modem(shrm);
++	} else if (sysfs_streq(buf, "rx0")) {
++		queue_work(shrm->wq, &shrm->rx_common_work);
++	} else if (sysfs_streq(buf, "reset")) {
++		shrm_set_boot_state(shrm, BOOT_INIT);
++		db8500_prcmu_modem_reset();
++	} else {
++		return -EINVAL;
++	}
++	return count;
++}
++static DEVICE_ATTR_WO(control);
++
++static struct attribute *shrm_attrs[] = {
++	&dev_attr_status.attr,
++	&dev_attr_control.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(shrm);
++
++static int shrm_probe(struct platform_device *pdev)
++{
++	static const struct {
++		const char *name;
++		u8 l2;
++		u8 ch;
++	} cdev_cfg[CDEV_COUNT] = {
++		[CDEV_RPC]   = { "rpc",        L2_HEADER_RPC,      0 },
++		[CDEV_AUDIO] = { "modemaudio", L2_HEADER_AUDIO,    1 },
++		[CDEV_SEC]   = { "sec",        L2_HEADER_SECURITY, 0 },
++	};
++	struct shrm_dev *shrm;
++	struct resource *res;
++	struct shrm_net_priv *priv;
++	int i, err;
++
++	shrm = devm_kzalloc(&pdev->dev, sizeof(*shrm), GFP_KERNEL);
++	if (!shrm)
++		return -ENOMEM;
++
++	shrm->dev = &pdev->dev;
++	platform_set_drvdata(pdev, shrm);
++
++	spin_lock_init(&shrm->boot_lock);
++	mutex_init(&shrm->ac_wake_lock);
++	spin_lock_init(&shrm->tx_common.lock);
++	spin_lock_init(&shrm->tx_audio.lock);
++	spin_lock_init(&shrm->rx_common.lock);
++	spin_lock_init(&shrm->rx_audio.lock);
++	shrm->boot_state = BOOT_INIT;
++
++	shrm->prcmu = syscon_regmap_lookup_by_phandle(pdev->dev.of_node,
++						      "stericsson,prcmu");
++	if (IS_ERR(shrm->prcmu))
++		return dev_err_probe(&pdev->dev, PTR_ERR(shrm->prcmu),
++				     "failed to lookup prcmu syscon\n");
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "gop");
++	shrm->gop_base = devm_ioremap_resource(&pdev->dev, res);
++	if (IS_ERR(shrm->gop_base))
++		return PTR_ERR(shrm->gop_base);
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "shm");
++	if (!res)
++		return -EINVAL;
++	shrm->shm_base = devm_ioremap(&pdev->dev, res->start,
++				      resource_size(res));
++	if (!shrm->shm_base)
++		return -ENOMEM;
++
++	shrm->tx_common.shared_wptr = shrm->shm_base + SHM_ACFIFO_0_WPTR_OFF;
++	shrm->tx_common.shared_rptr = shrm->shm_base + SHM_ACFIFO_0_RPTR_OFF;
++	shrm->tx_common.base        = shrm->shm_base + SHM_ACFIFO_0_BASE_OFF;
++	shrm->tx_common.size        = SHM_FIFO_0_WORDS;
++
++	shrm->rx_common.shared_wptr = shrm->shm_base + SHM_CAFIFO_0_WPTR_OFF;
++	shrm->rx_common.shared_rptr = shrm->shm_base + SHM_CAFIFO_0_RPTR_OFF;
++	shrm->rx_common.base        = shrm->shm_base + SHM_CAFIFO_0_BASE_OFF;
++	shrm->rx_common.size        = SHM_FIFO_0_WORDS;
++
++	shrm->tx_audio.shared_wptr  = shrm->shm_base + SHM_ACFIFO_1_WPTR_OFF;
++	shrm->tx_audio.shared_rptr  = shrm->shm_base + SHM_ACFIFO_1_RPTR_OFF;
++	shrm->tx_audio.base         = shrm->shm_base + SHM_ACFIFO_1_BASE_OFF;
++	shrm->tx_audio.size         = SHM_FIFO_1_WORDS;
++
++	shrm->rx_audio.shared_wptr  = shrm->shm_base + SHM_CAFIFO_1_WPTR_OFF;
++	shrm->rx_audio.shared_rptr  = shrm->shm_base + SHM_CAFIFO_1_RPTR_OFF;
++	shrm->rx_audio.base         = shrm->shm_base + SHM_CAFIFO_1_BASE_OFF;
++	shrm->rx_audio.size         = SHM_FIFO_1_WORDS;
++
++	shrm->ca_wake_irq = platform_get_irq_byname(pdev, "ca_wake_req");
++	shrm->ac_read_0_irq = platform_get_irq_byname(pdev, "ac_read_0");
++	shrm->ac_read_1_irq = platform_get_irq_byname(pdev, "ac_read_1");
++	shrm->ca_msg_0_irq = platform_get_irq_byname(pdev, "ca_msg_0");
++	shrm->ca_msg_1_irq = platform_get_irq_byname(pdev, "ca_msg_1");
++	shrm->prcmu_ca_wake_irq = platform_get_irq_byname(pdev, "prcmu_ca_wake");
++	shrm->prcmu_ca_sleep_irq = platform_get_irq_byname(pdev, "prcmu_ca_sleep");
++	shrm->prcmu_mod_reset_irq = platform_get_irq_byname(pdev, "prcmu_modem_reset");
++
++	if (shrm->ca_wake_irq < 0 || shrm->ac_read_0_irq < 0 ||
++	    shrm->ac_read_1_irq < 0 || shrm->ca_msg_0_irq < 0 ||
++	    shrm->ca_msg_1_irq < 0 || shrm->prcmu_ca_wake_irq < 0 ||
++	    shrm->prcmu_ca_sleep_irq < 0 || shrm->prcmu_mod_reset_irq < 0)
++		return -EINVAL;
++
++	shrm->wq = alloc_ordered_workqueue("u8500_shrm", WQ_HIGHPRI);
++	if (!shrm->wq)
++		return -ENOMEM;
++
++	INIT_WORK(&shrm->ca_wake_work, shrm_ca_wake_work_fn);
++	INIT_WORK(&shrm->ca_sleep_work, shrm_ca_sleep_work_fn);
++	INIT_WORK(&shrm->tx_common_work, shrm_tx_common_work_fn);
++	INIT_WORK(&shrm->tx_audio_work, shrm_tx_audio_work_fn);
++	INIT_WORK(&shrm->rx_common_work, shrm_rx_common_work_fn);
++	INIT_WORK(&shrm->rx_audio_work, shrm_rx_audio_work_fn);
++	INIT_WORK(&shrm->ac_read_0_work, shrm_ac_read_0_work_fn);
++	INIT_WORK(&shrm->ac_read_1_work, shrm_ac_read_1_work_fn);
++	INIT_WORK(&shrm->mod_reset_work, shrm_mod_reset_work_fn);
++	INIT_DELAYED_WORK(&shrm->ac_sleep_work, shrm_ac_sleep_work);
++	INIT_DELAYED_WORK(&shrm->boot_kick_work, shrm_boot_kick_work_fn);
++
++	for (i = 0; i < CDEV_COUNT; i++) {
++		struct shrm_cdev *c = &shrm->cdevs[i];
++
++		c->shrm = shrm;
++		c->l2_header = cdev_cfg[i].l2;
++		c->channel = cdev_cfg[i].ch;
++		spin_lock_init(&c->lock);
++		INIT_LIST_HEAD(&c->rx_list);
++		init_waitqueue_head(&c->wq);
++		c->mdev.minor = MISC_DYNAMIC_MINOR;
++		c->mdev.name = cdev_cfg[i].name;
++		c->mdev.fops = &shrm_cdev_fops;
++		err = misc_register(&c->mdev);
++		if (err) {
++			while (--i >= 0)
++				misc_deregister(&shrm->cdevs[i].mdev);
++			goto err_wq;
++		}
++	}
++
++	shrm->ndev = alloc_netdev(sizeof(*priv), "shrm%d", NET_NAME_UNKNOWN,
++				  shrm_net_setup);
++	if (!shrm->ndev) {
++		err = -ENOMEM;
++		goto err_cdev;
++	}
++	priv = netdev_priv(shrm->ndev);
++	priv->shrm = shrm;
++	SET_NETDEV_DEV(shrm->ndev, &pdev->dev);
++
++	err = register_netdev(shrm->ndev);
++	if (err) {
++		free_netdev(shrm->ndev);
++		goto err_cdev;
++	}
++
++	err = devm_request_irq(&pdev->dev, shrm->prcmu_ca_sleep_irq,
++			       shrm_prcmu_ca_sleep_irq, IRQF_NO_SUSPEND,
++			       "shrm-ca-sleep", shrm);
++	if (err)
++		goto err_net;
++
++	err = devm_request_irq(&pdev->dev, shrm->prcmu_ca_wake_irq,
++			       shrm_prcmu_ca_wake_irq, IRQF_NO_SUSPEND,
++			       "shrm-ca-wake", shrm);
++	if (err)
++		goto err_net;
++
++	err = devm_request_irq(&pdev->dev, shrm->prcmu_mod_reset_irq,
++			       shrm_prcmu_mod_reset_irq, IRQF_NO_SUSPEND,
++			       "shrm-mod-reset", shrm);
++	if (err)
++		goto err_net;
++
++	err = devm_request_irq(&pdev->dev, shrm->ca_wake_irq,
++			       shrm_ca_wake_gic_irq, IRQF_TRIGGER_RISING,
++			       "shrm-ca-wake-gic", shrm);
++	if (err)
++		goto err_net;
++
++	err = devm_request_irq(&pdev->dev, shrm->ac_read_0_irq,
++			       shrm_ac_read_0_irq, 0,
++			       "shrm-ac-read-0", shrm);
++	if (err)
++		goto err_net;
++
++	err = devm_request_irq(&pdev->dev, shrm->ac_read_1_irq,
++			       shrm_ac_read_1_irq, 0,
++			       "shrm-ac-read-1", shrm);
++	if (err)
++		goto err_net;
++
++	err = devm_request_irq(&pdev->dev, shrm->ca_msg_0_irq,
++			       shrm_ca_msg_0_irq, 0,
++			       "shrm-ca-msg-0", shrm);
++	if (err)
++		goto err_net;
++
++	err = devm_request_irq(&pdev->dev, shrm->ca_msg_1_irq,
++			       shrm_ca_msg_1_irq, 0,
++			       "shrm-ca-msg-1", shrm);
++	if (err)
++		goto err_net;
++
++	dev_info(&pdev->dev,
++		 "U8500 SHRM ready (netdev=%s, shm=%pR)\n",
++		 netdev_name(shrm->ndev), res);
++	g_shrm = shrm;
++	{
++		struct netlink_kernel_cfg nl_cfg = {
++			.groups = 1,
++			.input = shrm_nl_receive,
++		};
++		shrm->nl_sk = netlink_kernel_create(&init_net, NETLINK_SHRM,
++						    &nl_cfg);
++		if (!shrm->nl_sk)
++			dev_warn(&pdev->dev, "failed to create NETLINK_SHRM\n");
++	}
++	queue_delayed_work(shrm->wq, &shrm->boot_kick_work,
++			   msecs_to_jiffies(1000));
++	return 0;
++
++err_net:
++	unregister_netdev(shrm->ndev);
++err_cdev:
++	for (i = CDEV_COUNT - 1; i >= 0; i--)
++		misc_deregister(&shrm->cdevs[i].mdev);
++err_wq:
++	destroy_workqueue(shrm->wq);
++	return err;
++}
++
++static void shrm_remove(struct platform_device *pdev)
++{
++	struct shrm_dev *shrm = platform_get_drvdata(pdev);
++	int i;
++
++	if (shrm->nl_sk)
++		netlink_kernel_release(shrm->nl_sk);
++	g_shrm = NULL;
++	unregister_netdev(shrm->ndev);
++	cancel_delayed_work_sync(&shrm->boot_kick_work);
++	cancel_delayed_work_sync(&shrm->ac_sleep_work);
++	destroy_workqueue(shrm->wq);
++	for (i = CDEV_COUNT - 1; i >= 0; i--)
++		misc_deregister(&shrm->cdevs[i].mdev);
++}
++
++static const struct of_device_id u8500_shrm_of_match[] = {
++	{ .compatible = "stericsson,u8500-shrm" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, u8500_shrm_of_match);
++
++static struct platform_driver u8500_shrm_driver = {
++	.probe = shrm_probe,
++	.remove = shrm_remove,
++	.driver = {
++		.name = "u8500-shrm",
++		.of_match_table = u8500_shrm_of_match,
++		.dev_groups = shrm_groups,
++	},
++};
++module_platform_driver(u8500_shrm_driver);
++
++MODULE_DESCRIPTION("ST-Ericsson U8500 SHRM Modem IPC Driver");
++MODULE_LICENSE("GPL");
+--- /dev/null	2026-12-25 00:19:38.332389800 +0100
++++ b/drivers/soc/ux500/ux500_tee.c	2026-12-25 19:33:51.308281463 +0100
+@@ -0,0 +1,445 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ST-Ericsson U8500 TrustZone / ISSW TEE character device driver (/dev/tee).
++ *
++ * Bridges user-space TEEC clients (such as copsdaemon loading cops_ta.ssw for
++ * DB8500 modem authentication) to the DB8500 Public Boot ROM SMC bridge at
++ * 0x90017300 (ISSWAPI_EXECUTE_TA / ISSWAPI_CLOSE_TA).
++ *
++ * Based on the ST-Ericsson U8500 TEE driver (Martin Hovang, Joakim Bech).
++ */
++
++#include <linux/fs.h>
++#include <linux/gfp.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/stdarg.h>
++#include <linux/uaccess.h>
++
++#define U8500_BOOT_ROM_BASE		0x90000000
++#define U8500_BOOT_ROM_SIZE		0x00020000
++#define U8500_SEC_ROM_BRIDGE_OFF	0x00017300
++
++#define ISSWAPI_EXECUTE_TA		0x11000001U
++#define ISSWAPI_CLOSE_TA		0x11000002U
++#define SEC_ROM_NO_FLAG_MASK		0x0000U
++
++#define TEED_OPEN_SESSION		0x00000000U
++#define TEED_CLOSE_SESSION		0x00000001U
++#define TEED_INVOKE			0x00000002U
++
++#define TEED_SUCCESS			0x00000000U
++#define TEED_ERROR_BAD_PARAMETERS	0xFFFF0006U
++#define TEED_ERROR_BAD_STATE		0xFFFF0007U
++#define TEED_ERROR_OUT_OF_MEMORY	0xFFFF000CU
++#define TEED_ERROR_COMMUNICATION	0xFFFF000EU
++
++#define TEED_ORIGIN_DRIVER		0x00000002U
++
++#define TEEC_CONFIG_PAYLOAD_REF_COUNT	4
++#define TEEC_MEM_INPUT			0x00000001U
++#define TEEC_MEM_OUTPUT			0x00000002U
++
++#define TEED_STATE_OPEN_DEV		0
++#define TEED_STATE_OPEN_SESSION		1
++
++#define TEE_MAX_BUF_SIZE		(4 * 1024 * 1024)
++
++/* User-space ABI structures matching libtee.so on 32-bit ARM */
++struct tee_uuid {
++	u32 time_low;
++	u16 time_mid;
++	u16 time_hi_and_version;
++	u8 clock_seq_and_node[8];
++};
++
++struct tee_sharedmemory {
++	u32 buffer;	/* user ptr in userspace; phys addr when passed to ISSW */
++	u32 size;
++	u32 flags;
++};
++
++struct tee_operation {
++	struct tee_sharedmemory shm[TEEC_CONFIG_PAYLOAD_REF_COUNT];
++	u32 flags;
++};
++
++struct tee_user_session {
++	u32 state;
++	u32 err;
++	u32 origin;
++	u32 id;
++	u32 vaddr[TEEC_CONFIG_PAYLOAD_REF_COUNT];
++	u32 ta;		/* user ptr to TA binary */
++	u32 uuid;	/* user ptr to struct tee_uuid */
++	u32 cmd;
++	u32 driver_cmd;
++	u32 ta_size;
++	u32 op;		/* user ptr to struct tee_operation */
++	u32 sync;
++};
++
++struct tee_read {
++	u32 err;
++	u32 origin;
++};
++
++/* Kernel session state (lowmem-allocated so phys addresses are valid) */
++struct ux500_tee_ctx {
++	u32 state;
++	u32 id;
++	u32 err;
++	u32 origin;
++	void *ta_buf;
++	size_t ta_alloc_size;
++	struct tee_uuid *uuid;
++};
++
++static DEFINE_MUTEX(tee_sync);
++static void __iomem *boot_rom_base;
++
++static noinline u32 call_sec_rom_bridge(u32 service_id, u32 cfg, ...)
++{
++	typedef u32 (*bridge_func)(u32, u32, va_list);
++	bridge_func fn = (bridge_func)((uintptr_t)boot_rom_base +
++				       U8500_SEC_ROM_BRIDGE_OFF);
++	va_list ap;
++	u32 ret;
++
++	va_start(ap, cfg);
++	ret = fn(service_id, cfg, ap);
++	va_end(ap);
++
++	return ret;
++}
++
++static void tee_free_session_resources(struct ux500_tee_ctx *ctx)
++{
++	if (ctx->ta_buf) {
++		free_pages_exact(ctx->ta_buf, ctx->ta_alloc_size);
++		ctx->ta_buf = NULL;
++		ctx->ta_alloc_size = 0;
++	}
++	kfree(ctx->uuid);
++	ctx->uuid = NULL;
++	ctx->id = 0;
++	ctx->state = TEED_STATE_OPEN_DEV;
++}
++
++static int tee_do_open_session(struct ux500_tee_ctx *ctx,
++			       const struct tee_user_session *us)
++{
++	if (us->driver_cmd != TEED_OPEN_SESSION) {
++		ctx->err = TEED_ERROR_BAD_STATE;
++		ctx->origin = TEED_ORIGIN_DRIVER;
++		return -EINVAL;
++	}
++
++	if (us->ta && us->ta_size > 0) {
++		if (us->ta_size > TEE_MAX_BUF_SIZE) {
++			ctx->err = TEED_ERROR_OUT_OF_MEMORY;
++			ctx->origin = TEED_ORIGIN_DRIVER;
++			return -ENOMEM;
++		}
++		ctx->ta_alloc_size = PAGE_ALIGN(us->ta_size);
++		ctx->ta_buf = alloc_pages_exact(ctx->ta_alloc_size, GFP_KERNEL);
++		if (!ctx->ta_buf) {
++			ctx->err = TEED_ERROR_OUT_OF_MEMORY;
++			ctx->origin = TEED_ORIGIN_DRIVER;
++			return -ENOMEM;
++		}
++		if (copy_from_user(ctx->ta_buf, (const void __user *)(uintptr_t)us->ta,
++				   us->ta_size)) {
++			tee_free_session_resources(ctx);
++			ctx->err = TEED_ERROR_COMMUNICATION;
++			ctx->origin = TEED_ORIGIN_DRIVER;
++			return -EFAULT;
++		}
++	} else if (us->uuid) {
++		ctx->uuid = kmalloc(sizeof(*ctx->uuid), GFP_KERNEL);
++		if (!ctx->uuid) {
++			ctx->err = TEED_ERROR_OUT_OF_MEMORY;
++			ctx->origin = TEED_ORIGIN_DRIVER;
++			return -ENOMEM;
++		}
++		if (copy_from_user(ctx->uuid, (const void __user *)(uintptr_t)us->uuid,
++				   sizeof(*ctx->uuid))) {
++			tee_free_session_resources(ctx);
++			ctx->err = TEED_ERROR_COMMUNICATION;
++			ctx->origin = TEED_ORIGIN_DRIVER;
++			return -EFAULT;
++		}
++	} else {
++		ctx->err = TEED_ERROR_COMMUNICATION;
++		ctx->origin = TEED_ORIGIN_DRIVER;
++		return -EINVAL;
++	}
++
++	ctx->id = 0;
++	ctx->err = TEED_SUCCESS;
++	ctx->origin = TEED_ORIGIN_DRIVER;
++	ctx->state = TEED_STATE_OPEN_SESSION;
++	return 0;
++}
++
++static int tee_do_invoke(struct ux500_tee_ctx *ctx,
++			 const struct tee_user_session *us)
++{
++	struct tee_operation __user *u_op_ptr =
++		(struct tee_operation __user *)(uintptr_t)us->op;
++	struct tee_operation u_op;
++	struct tee_operation *k_op;
++	void *shm_vaddr[TEEC_CONFIG_PAYLOAD_REF_COUNT] = { NULL };
++	size_t shm_alloc[TEEC_CONFIG_PAYLOAD_REF_COUNT] = { 0 };
++	int i, ret = 0;
++
++	if (!u_op_ptr || copy_from_user(&u_op, u_op_ptr, sizeof(u_op))) {
++		ctx->err = TEED_ERROR_COMMUNICATION;
++		ctx->origin = TEED_ORIGIN_DRIVER;
++		return -EFAULT;
++	}
++
++	k_op = kzalloc(sizeof(*k_op), GFP_KERNEL);
++	if (!k_op) {
++		ctx->err = TEED_ERROR_OUT_OF_MEMORY;
++		ctx->origin = TEED_ORIGIN_DRIVER;
++		return -ENOMEM;
++	}
++
++	k_op->flags = u_op.flags;
++	for (i = 0; i < TEEC_CONFIG_PAYLOAD_REF_COUNT; i++) {
++		if (!(u_op.flags & BIT(i)))
++			continue;
++
++		k_op->shm[i].size = u_op.shm[i].size;
++		k_op->shm[i].flags = u_op.shm[i].flags;
++
++		if (u_op.shm[i].size == 0) {
++			k_op->shm[i].buffer = 0;
++			continue;
++		}
++		if (u_op.shm[i].size > TEE_MAX_BUF_SIZE) {
++			ret = -ENOMEM;
++			goto out_free;
++		}
++
++		shm_alloc[i] = PAGE_ALIGN(u_op.shm[i].size);
++		shm_vaddr[i] = alloc_pages_exact(shm_alloc[i], GFP_KERNEL);
++		if (!shm_vaddr[i]) {
++			ctx->err = TEED_ERROR_OUT_OF_MEMORY;
++			ctx->origin = TEED_ORIGIN_DRIVER;
++			ret = -ENOMEM;
++			goto out_free;
++		}
++		if (u_op.shm[i].flags & TEEC_MEM_INPUT) {
++			if (copy_from_user(shm_vaddr[i],
++					   (const void __user *)(uintptr_t)u_op.shm[i].buffer,
++					   u_op.shm[i].size)) {
++				ctx->err = TEED_ERROR_COMMUNICATION;
++				ctx->origin = TEED_ORIGIN_DRIVER;
++				ret = -EFAULT;
++				goto out_free;
++			}
++		} else {
++			memset(shm_vaddr[i], 0, u_op.shm[i].size);
++		}
++		k_op->shm[i].buffer = (u32)virt_to_phys(shm_vaddr[i]);
++	}
++
++	mb();
++
++	if (ctx->ta_buf) {
++		call_sec_rom_bridge(ISSWAPI_EXECUTE_TA,
++				    SEC_ROM_NO_FLAG_MASK,
++				    (u32)virt_to_phys(&ctx->id),
++				    0U,
++				    (u32)virt_to_phys(ctx->ta_buf),
++				    us->cmd,
++				    (u32)virt_to_phys(k_op),
++				    (u32)virt_to_phys(&ctx->err),
++				    (u32)virt_to_phys(&ctx->origin));
++	} else {
++		call_sec_rom_bridge(ISSWAPI_EXECUTE_TA,
++				    SEC_ROM_NO_FLAG_MASK,
++				    (u32)virt_to_phys(&ctx->id),
++				    (u32)virt_to_phys(ctx->uuid),
++				    0U,
++				    us->cmd,
++				    (u32)virt_to_phys(k_op),
++				    (u32)virt_to_phys(&ctx->err),
++				    (u32)virt_to_phys(&ctx->origin));
++	}
++
++	mb();
++
++	for (i = 0; i < TEEC_CONFIG_PAYLOAD_REF_COUNT; i++) {
++		if ((u_op.flags & BIT(i)) &&
++		    (u_op.shm[i].flags & TEEC_MEM_OUTPUT) &&
++		    shm_vaddr[i]) {
++			u32 out_sz = min_t(u32, k_op->shm[i].size,
++					   (u32)shm_alloc[i]);
++			if (copy_to_user((void __user *)(uintptr_t)u_op.shm[i].buffer,
++					 shm_vaddr[i], out_sz) ||
++			    put_user(k_op->shm[i].size, &u_op_ptr->shm[i].size) ||
++			    put_user(k_op->shm[i].flags, &u_op_ptr->shm[i].flags)) {
++				ret = -EFAULT;
++				goto out_free;
++			}
++		}
++	}
++
++out_free:
++	for (i = 0; i < TEEC_CONFIG_PAYLOAD_REF_COUNT; i++) {
++		if (shm_vaddr[i])
++			free_pages_exact(shm_vaddr[i], shm_alloc[i]);
++	}
++	kfree(k_op);
++	return ret;
++}
++
++static int tee_open(struct inode *inode, struct file *filp)
++{
++	struct ux500_tee_ctx *ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++
++	if (!ctx)
++		return -ENOMEM;
++
++	ctx->state = TEED_STATE_OPEN_DEV;
++	ctx->err = TEED_SUCCESS;
++	ctx->origin = TEED_ORIGIN_DRIVER;
++	filp->private_data = ctx;
++	return 0;
++}
++
++static int tee_release(struct inode *inode, struct file *filp)
++{
++	struct ux500_tee_ctx *ctx = filp->private_data;
++
++	if (ctx) {
++		mutex_lock(&tee_sync);
++		if (ctx->state == TEED_STATE_OPEN_SESSION && ctx->id) {
++			call_sec_rom_bridge(ISSWAPI_CLOSE_TA,
++					    SEC_ROM_NO_FLAG_MASK,
++					    ctx->id, 0U, 0U,
++					    (u32)virt_to_phys(&ctx->err));
++		}
++		tee_free_session_resources(ctx);
++		mutex_unlock(&tee_sync);
++		kfree(ctx);
++		filp->private_data = NULL;
++	}
++	return 0;
++}
++
++static ssize_t tee_read(struct file *filp, char __user *buf,
++			size_t len, loff_t *off)
++{
++	struct ux500_tee_ctx *ctx = filp->private_data;
++	struct tee_read r;
++
++	if (!ctx || len != sizeof(r))
++		return -EINVAL;
++
++	mutex_lock(&tee_sync);
++	r.err = ctx->err;
++	r.origin = ctx->origin;
++	mutex_unlock(&tee_sync);
++
++	if (copy_to_user(buf, &r, sizeof(r)))
++		return -EFAULT;
++	return sizeof(r);
++}
++
++static ssize_t tee_write(struct file *filp, const char __user *buf,
++			 size_t len, loff_t *off)
++{
++	struct ux500_tee_ctx *ctx = filp->private_data;
++	struct tee_user_session us;
++	int ret = 0;
++
++	if (!ctx || len != sizeof(us))
++		return -EINVAL;
++
++	if (copy_from_user(&us, buf, sizeof(us)))
++		return -EFAULT;
++
++	mutex_lock(&tee_sync);
++	switch (ctx->state) {
++	case TEED_STATE_OPEN_DEV:
++		ret = tee_do_open_session(ctx, &us);
++		break;
++	case TEED_STATE_OPEN_SESSION:
++		switch (us.driver_cmd) {
++		case TEED_INVOKE:
++			ret = tee_do_invoke(ctx, &us);
++			break;
++		case TEED_CLOSE_SESSION:
++			call_sec_rom_bridge(ISSWAPI_CLOSE_TA,
++					    SEC_ROM_NO_FLAG_MASK,
++					    ctx->id, 0U, 0U,
++					    (u32)virt_to_phys(&ctx->err));
++			tee_free_session_resources(ctx);
++			break;
++		default:
++			ctx->err = TEED_ERROR_BAD_PARAMETERS;
++			ctx->origin = TEED_ORIGIN_DRIVER;
++			ret = -EINVAL;
++			break;
++		}
++		break;
++	default:
++		ctx->err = TEED_ERROR_BAD_STATE;
++		ctx->origin = TEED_ORIGIN_DRIVER;
++		ret = -EINVAL;
++		break;
++	}
++	mutex_unlock(&tee_sync);
++
++	return ret ? -EINVAL : (ssize_t)len;
++}
++
++static const struct file_operations ux500_tee_fops = {
++	.owner = THIS_MODULE,
++	.open = tee_open,
++	.release = tee_release,
++	.read = tee_read,
++	.write = tee_write,
++};
++
++static struct miscdevice ux500_tee_dev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "tee",
++	.fops = &ux500_tee_fops,
++};
++
++static int __init ux500_tee_init(void)
++{
++	int err;
++
++	boot_rom_base = __arm_ioremap_exec(U8500_BOOT_ROM_BASE,
++					   U8500_BOOT_ROM_SIZE, false);
++	if (!boot_rom_base) {
++		pr_err("ux500-tee: failed to map boot ROM\n");
++		return -ENOMEM;
++	}
++
++	err = misc_register(&ux500_tee_dev);
++	if (err) {
++		iounmap(boot_rom_base);
++		return err;
++	}
++
++	pr_info("ux500-tee: registered /dev/tee (ISSW ROM bridge @ 0x%08x)\n",
++		U8500_BOOT_ROM_BASE + U8500_SEC_ROM_BRIDGE_OFF);
++	return 0;
++}
++subsys_initcall(ux500_tee_init);
++
++MODULE_DESCRIPTION("ST-Ericsson U8500 ISSW TEE Driver");
++MODULE_LICENSE("GPL");

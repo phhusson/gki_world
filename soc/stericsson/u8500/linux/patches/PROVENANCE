@@ -16,6 +16,8 @@ sources:
       - 0010-asoc-ab8500-codec-wire-pwm-vibra-supply.patch
       - 0011-bluetooth-add-stericsson-cg2900-serdev-driver.patch
       - 0012-asoc-ab8500-codec-keep-clk32kout2-enabled.patch
+      - 0013-mfd-db8500-prcmu-fix-mb0-prekernel-ack-and-ac-sleep-wake-req.patch
+      - 0014-soc-ux500-add-u8500-shrm-and-issw-tee-drivers.patch
     note: >-
       Out-of-tree mainline Linux 6.18 patches for ST-Ericsson NovaThor U8500
       (DB8500 + AB8500): calling rxstate() instead of flushing the RX FIFO in
@@ -42,6 +44,14 @@ sources:
       st,no-nptb, out-of-band rising-edge GPIO IRQ), CONFIG_VMAP_STACK DMA/PIO
       bounce buffering, U8500 32-byte transfer alignment, 4-byte direct-mode
       APB firmware download chunks, and requesting firmware before releasing
-      CW1200 CPU reset in cw1200_wlan_sdio; and adding the 3-pin spi3_b_2
+      CW1200 CPU reset in cw1200_wlan_sdio; adding the 3-pin spi3_b_2
       pinctrl group (CLK/RXD/TXD without FRM, matching spi2_oc1_2) to
-      pinctrl-nomadik-db8500 for SPI3 software GPIO chip-select.
+      pinctrl-nomadik-db8500 for SPI3 software GPIO chip-select; and for the
+      integrated DB8500 cellular modem: acknowledging any stale pre-kernel MB0
+      wakeup in db8500_prcmu_probe(), clearing both HOSTACCESS_REQ and WAKE_REQ
+      in prcmu_ac_sleep_req() with completion reinit, adding a mainline DT
+      SHRM modem IPC driver (u8500_shrm.c: shrm0 Phonet netdev with PN_PIPE
+      SRC_OBJ rewrite for pep-gprs, /dev/rpc, /dev/modemaudio, /dev/sec, and
+      NETLINK_SHRM), and adding a mainline ISSW TEE driver (ux500_tee.c:
+      /dev/tee bridging TEEC clients to the DB8500 Boot ROM SMC bridge at
+      0x90017300).
