@@ -1,0 +1,72 @@
+From: gki_world <gkiw@example.invalid>
+Subject: [PATCH] ASoC: ab8500-codec: power Main Supply and enable PWMGEN bits for PWM vibra
+
+Mainline ab8500-codec exposes "Vibra 1 Controller" / "Vibra 2 Controller"
+("PWM Generator") and "Vibra PWM Duty Cycle P/N" kcontrols, but never links
+PWMGEN1/PWMGEN2 to "Main Supply" (V-AUD + audioclk + Audio Power + Audio
+Analog Power) and never enables the PWMxCTRL / PWMxNCTRL / PWMxPCTRL bits in
+AB8500_PWMGENCONF1, leaving the PWM vibrator driver unpowered.
+
+Add PWMGEN1/PWMGEN2 PGA enable widgets connected to "Main Supply" that toggle
+the corresponding PWMxCTRL/N/P bits on DAPM PMU/PMD.
+
+---
+diff --git a/sound/soc/codecs/ab8500-codec.c b/sound/soc/codecs/ab8500-codec.c
+index a3197d0a9..3e66c72b1 100644
+--- a/sound/soc/codecs/ab8500-codec.c
++++ b/sound/soc/codecs/ab8500-codec.c
+@@ -286,6 +286,23 @@ static const struct snd_kcontrol_new dapm_pwm2vib2[] = {
+ 	SOC_DAPM_ENUM("Vibra 2 Controller", dapm_enum_pwm2vib2),
+ };
+ 
++static int ab8500_pwmgen_event(struct snd_soc_dapm_widget *w,
++			       struct snd_kcontrol *kcontrol, int event)
++{
++	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
++	unsigned int mask = w->shift ?
++		(BIT(AB8500_PWMGENCONF1_PWM2CTRL) |
++		 BIT(AB8500_PWMGENCONF1_PWM2NCTRL) |
++		 BIT(AB8500_PWMGENCONF1_PWM2PCTRL)) :
++		(BIT(AB8500_PWMGENCONF1_PWM1CTRL) |
++		 BIT(AB8500_PWMGENCONF1_PWM1NCTRL) |
++		 BIT(AB8500_PWMGENCONF1_PWM1PCTRL));
++
++	snd_soc_component_update_bits(comp, AB8500_PWMGENCONF1, mask,
++				      SND_SOC_DAPM_EVENT_ON(event) ? mask : 0);
++	return 0;
++}
++
+ /*
+  * DAPM-widgets
+  */
+@@ -454,6 +471,12 @@ static const struct snd_soc_dapm_widget ab8500_dapm_widgets[] = {
+ 
+ 	SND_SOC_DAPM_INPUT("PWMGEN1"),
+ 	SND_SOC_DAPM_INPUT("PWMGEN2"),
++	SND_SOC_DAPM_PGA_E("PWMGEN1 Enable", SND_SOC_NOPM, 0, 0, NULL, 0,
++			ab8500_pwmgen_event,
++			SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
++	SND_SOC_DAPM_PGA_E("PWMGEN2 Enable", SND_SOC_NOPM, 1, 0, NULL, 0,
++			ab8500_pwmgen_event,
++			SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+ 
+ 	SND_SOC_DAPM_MIXER("DA5 Channel Volume",
+ 			AB8500_DAPATHENA, AB8500_DAPATHENA_ENDA5, 0,
+@@ -771,10 +794,15 @@ static const struct snd_soc_dapm_route ab8500_dapm_routes[] = {
+ 	{"VIB1 DAC", NULL, "DA5 Channel Volume"},
+ 	{"VIB2 DAC", NULL, "DA6 Channel Volume"},
+ 
++	{"PWMGEN1 Enable", NULL, "PWMGEN1"},
++	{"PWMGEN1 Enable", NULL, "Main Supply"},
++	{"PWMGEN2 Enable", NULL, "PWMGEN2"},
++	{"PWMGEN2 Enable", NULL, "Main Supply"},
++
+ 	{"Vibra 1 Controller", "Audio Path", "VIB1 DAC"},
+ 	{"Vibra 2 Controller", "Audio Path", "VIB2 DAC"},
+-	{"Vibra 1 Controller", "PWM Generator", "PWMGEN1"},
+-	{"Vibra 2 Controller", "PWM Generator", "PWMGEN2"},
++	{"Vibra 1 Controller", "PWM Generator", "PWMGEN1 Enable"},
++	{"Vibra 2 Controller", "PWM Generator", "PWMGEN2 Enable"},
+ 
+ 	{"VIB1 Enable", NULL, "Vibra 1 Controller"},
+ 	{"VIB2 Enable", NULL, "Vibra 2 Controller"},

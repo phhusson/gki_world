@@ -209,6 +209,15 @@ All three Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
   (MSP1 playback), `/dev/snd/pcmC0D1c` (MSP3 capture), and `/dev/snd/timer`
   with all `ab8500-codec.0` DAPM widgets and clocks cleanly wired and zero
   errors.
+- **Vibrator closed-loop verification** (`device/sony/kumquat/evidence/linux-6.18-vibra.txt`):
+  with `0010-asoc-ab8500-codec-wire-pwm-vibra-supply.patch` powering `Main Supply`
+  and `AB8500_PWMGENCONF1` `PWMxCTRL/N/P` on `PWMGEN1`/`PWMGEN2` DAPM PMU,
+  driving `Vibra 1 Controller = PWM Generator` (`Vibra PWM Duty Cycle P = 80`)
+  was measured live on the `lsm303dlhc_accel` 3-axis accelerometer (`100 Hz` ODR):
+  quiet baseline `RMS = 0.068 m/s^2` (`p2p = 16,16,16` LSB) -> **Vibra 1 ON
+  `RMS = 4.074 m/s^2`** (`p2p = 688,364,1032` LSB, **60x** baseline) ->
+  Vibra 2 ON `RMS = 0.074 m/s^2` (confirming motor is wired to `Vibra 1` only)
+  -> clean return to quiet baseline on disable.
 
 ## LEDs (AS3676 12-Channel RGB Illumination Bar + TI LM3561 Flash/Torch)
 
@@ -285,7 +294,12 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
    Calls `pm_runtime_forbid(&musb->dev)` in `ux500_probe()` so `musb-hdrc`
    does not runtime-autosuspend 500 ms after every packet and run
    `musb_restore_context()` across active FunctionFS ADB sessions.
-10. **CoreSight disabled in `board.dts`**:
+10. **`0010-asoc-ab8500-codec-wire-pwm-vibra-supply.patch`**:
+    Adds `PWMGEN1 Enable`/`PWMGEN2 Enable` DAPM widgets routed to `Main Supply`
+    that enable `AB8500_PWMGENCONF1` `PWMxCTRL`/`PWMxNCTRL`/`PWMxPCTRL` on PMU,
+    making mainline `ab8500-codec`'s PWM vibrator mixer controls drive the
+    motor cleanly.
+11. **CoreSight disabled in `board.dts`**:
    `ptm@801ae000`, `ptm@801af000`, `funnel@801a6000`, `replicator`,
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID
