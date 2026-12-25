@@ -133,11 +133,15 @@ static int mmio_wdt_init(void)
  * in the Linux DT; /dev/mem writes it uncached so it survives a watchdog
  * reset and can be read with `fastboot oem pstore:...` from U-Boot.
  */
+#ifndef GKIW_MARKER_ADDR
 #define GKIW_MARKER_ADDR 0x9c000000
+#endif
 static volatile unsigned int *gkiw_marker;
 
 static void gkiw_mark(unsigned int value)
 {
+	if (!GKIW_MARKER_ADDR)
+		return;
 	if (!gkiw_marker) {
 		void *p;
 		int fd = open("/dev/mem", O_RDWR | O_SYNC);
@@ -531,15 +535,57 @@ static int start_adbd(const char *serial, pid_t *sup_out)
 	return n == 1 ? 0 : -1;
 }
 
+#ifndef GKIW_USB_VID
+#define GKIW_USB_VID "0x18d1"
+#endif
+#ifndef GKIW_USB_PID
+#define GKIW_USB_PID "0x4ee7"
+#endif
+
+static void gkiw_cmdline_param(const char *key, char *out, size_t size,
+			       const char *def)
+{
+	char buf[1024];
+	int fd, n;
+
+	snprintf(out, size, "%s", def);
+	fd = open("/proc/cmdline", O_RDONLY);
+	if (fd < 0)
+		return;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return;
+	buf[n] = '\0';
+
+	char *p = strstr(buf, key);
+	if (!p)
+		return;
+	p += strlen(key);
+	size_t j = 0;
+	while (p[j] && !isspace((unsigned char)p[j]) && j < size - 1) {
+		out[j] = p[j];
+		j++;
+	}
+	if (j)
+		out[j] = '\0';
+}
+
 static void setup_gadget(void)
 {
 	char udc[64];
 	char serial[64];
+	char usb_vid[16];
+	char usb_pid[16];
 	int i;
 	int ffs_ok = 0;
 	pid_t adbd_sup = -1;
 
 	gkiw_serial(serial, sizeof(serial));
+	gkiw_cmdline_param("gkiw.usb_vid=", usb_vid, sizeof(usb_vid),
+			   GKIW_USB_VID);
+	gkiw_cmdline_param("gkiw.usb_pid=", usb_pid, sizeof(usb_pid),
+			   GKIW_USB_PID);
 
 	make_dir("/sys/kernel/config");
 	mount("configfs", "/sys/kernel/config", "configfs", 0, NULL);
@@ -549,11 +595,12 @@ static void setup_gadget(void)
 	make_dir(GADGET "/configs");
 	make_dir(GADGET "/strings");
 	/*
-	 * Google VID/PID for adb (18d1:4ee7): stock 51-android.rules
-	 * already grants plugdev access, so hosts need no local rule.
+	 * Default to Google VID/PID for adb (18d1:4ee7), overridable via
+	 * GKIW_USB_VID/PID or gkiw.usb_vid=/gkiw.usb_pid= (e.g. to reuse an
+	 * existing Windows WinUSB binding like 18d1:d00d).
 	 */
-	write_file(GADGET "/idVendor", "0x18d1");
-	write_file(GADGET "/idProduct", "0x4ee7");
+	write_file(GADGET "/idVendor", "%s", usb_vid);
+	write_file(GADGET "/idProduct", "%s", usb_pid);
 	write_file(GADGET "/bcdUSB", "0x0200");
 	write_file(GADGET "/bcdDevice", "0x0100");
 
