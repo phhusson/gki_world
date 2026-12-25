@@ -6,21 +6,39 @@
 CONFIG_ARCH_U8500=y
 CONFIG_UX500_SOC_DB8500=y
 CONFIG_SMP=y
+CONFIG_NR_CPUS=2
+CONFIG_ARM_ERRATA_764319=y
 
 CONFIG_SERIAL_AMBA_PL011=y
 CONFIG_SERIAL_AMBA_PL011_CONSOLE=y
+CONFIG_SERIAL_EARLYCON=y
 
 CONFIG_MFD_DB8500_PRCMU=y
 CONFIG_AB8500_CORE=y
+CONFIG_REGULATOR_AB8500=y
 CONFIG_AB8500_USB=y
+
 CONFIG_USB_MUSB_HDRC=y
 CONFIG_USB_MUSB_GADGET=y
 CONFIG_USB_MUSB_UX500=y
+CONFIG_MUSB_PIO_ONLY=y
 
 CONFIG_USB_GADGET=y
+CONFIG_USB_LIBCOMPOSITE=y
 CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_F_FS=y
+CONFIG_USB_F_FS=y
 CONFIG_USB_CONFIGFS_ACM=y
+CONFIG_UNIX98_PTYS=y
 
-# Keep the Linux watchdog driver off until the USB ACM shell is reliable so
-# the 2ndstage PRCMU A9 watchdog remains the automatic recovery path.
-# CONFIG_UX500_WATCHDOG is not set
+CONFIG_DEVMEM=y
+# CONFIG_STRICT_DEVMEM is not set
+
+# Hand the PRCMU A9 watchdog over to Linux / init.c's host-heartbeat daemon.
+CONFIG_DB500_WATCHDOG=y
+
+# Keep display/GPU/battery-manager off during minimal shell bringup so
+# S1Boot's gated MCDE clock and U-Boot's active AB8500 charger are untouched.
+# CONFIG_DRM_MCDE is not set
+# CONFIG_DRM_LIMA is not set
+# CONFIG_AB8500_BM is not set

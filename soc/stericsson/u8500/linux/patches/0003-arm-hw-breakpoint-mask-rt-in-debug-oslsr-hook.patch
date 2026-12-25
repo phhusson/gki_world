@@ -1,0 +1,28 @@
+From: gki_world <gkiw@example.invalid>
+Subject: [PATCH] ARM: hw_breakpoint: mask Rt register field in debug_oslsr_hook
+
+CONFIG_ARM_ERRATA_764319 installs debug_oslsr_hook to catch undefined
+instruction traps from reading DBGOSLSR via CP14 when DBGSWENABLE=0:
+
+    ARM_DBG_READ(c1, c1, 4, oslsr);  /* mrc p14, 0, <Rt>, c1, c1, 4 */
+
+The hook previously matched .instr_mask = 0xffffffff / .instr_val = 0xee115e91,
+hardcoding Rt=r5.  Modern GCC (e.g. GCC 13) allocates a different register
+(such as r7 -> 0xee117e91), bypassing the hook and panicking at boot in
+arch_hw_breakpoint_init() on production fused Cortex-A9 SoCs (e.g. DB8500).
+
+Mask out the Rt field (bits 15:12) so any register allocation is matched.
+
+--- a/arch/arm/kernel/hw_breakpoint.c
++++ b/arch/arm/kernel/hw_breakpoint.c
+@@ -988,8 +988,8 @@ static int debug_oslsr_trap(struct pt_regs *regs, unsigned int instr)
+ }
+ 
+ static struct undef_hook debug_oslsr_hook = {
+-	.instr_mask  = 0xffffffff,
+-	.instr_val = 0xee115e91,
++	.instr_mask  = 0xffff0fff,
++	.instr_val = 0xee110e91,
+ 	.fn = debug_oslsr_trap,
+ };
+ #endif

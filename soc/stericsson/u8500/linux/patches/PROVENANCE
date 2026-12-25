@@ -1,0 +1,18 @@
+schema: 1
+sources:
+  - origin: gki_world
+    license: GPL-2.0-only
+    path: soc/stericsson/u8500/linux/patches
+    derived:
+      - 0001-musb-gadget-deliver-pending-rx-packet-on-ep-restart.patch
+      - 0002-usb-phy-ab8500-do-not-pulse-host-en-on-probe.patch
+      - 0003-arm-hw-breakpoint-mask-rt-in-debug-oslsr-hook.patch
+      - 0004-mfd-db8500-prcmu-handle-sysclk-already-enabled.patch
+    note: >-
+      Out-of-tree mainline Linux 6.18 patches for ST-Ericsson NovaThor U8500
+      (DB8500 + AB8500): FunctionFS adb RX-FIFO delivery in musb_ep_restart()
+      (same fix as global/harness/linux/patches/0002-mt6739-musb-watchdog-fixes.patch),
+      disabling AB8500 HOST_EN probe pulse + enabling peripheral PHY when
+      VBUSDET is present at boot, masking Rt in ARM_ERRATA_764319's
+      debug_oslsr_hook, and skipping redundant PRCMU SYSCLK wait when the
+      bootloader already enabled SYSCLK.

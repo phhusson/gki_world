@@ -1,0 +1,74 @@
+From: gki_world <gkiw@example.invalid>
+Subject: [PATCH] usb: phy: ab8500: never assert HOST_EN and enable peripheral PHY on VBUS at boot
+
+ab8500_usb_restart_phy() unconditionally pulsed AB8500_BIT_PHY_CTRL_HOST_EN
+for 100 us during probe even when connected to a host PC as a USB peripheral.
+On AB8500 this briefly drives host mode / 5 V VBUS back onto the USB cable,
+which trips VBUS reverse-current / overcurrent latches on USB-C PD hosts.
+
+1. Remove the HOST_EN pulse from ab8500_usb_restart_phy().
+2. Refuse to enable HOST_EN in ab8500_usb_phy_enable() when neither MUSB host
+   nor dual-role support is compiled in.
+3. After abx500_usb_link_status_update() in probe, if the PHY is still idle
+   while AB8500_IT_SOURCE2_REG reports VBUSDET, enable peripheral mode
+   directly so a host cable connected across warm boot enumerates reliably.
+
+diff --git a/drivers/usb/phy/phy-ab8500-usb.c b/drivers/usb/phy/phy-ab8500-usb.c
+index 6a98aeeea..e9b367c55 100644
+--- a/drivers/usb/phy/phy-ab8500-usb.c
++++ b/drivers/usb/phy/phy-ab8500-usb.c
+@@ -251,6 +251,10 @@ static void ab8500_usb_wd_linkstatus(struct ab8500_usb *ab, u8 bit)
+ static void ab8500_usb_phy_enable(struct ab8500_usb *ab, bool sel_host)
+ {
+ 	u8 bit;
++
++	if (sel_host && !IS_ENABLED(CONFIG_USB_MUSB_HOST) &&
++	    !IS_ENABLED(CONFIG_USB_MUSB_DUAL_ROLE))
++		return;
+ 	bit = sel_host ? AB8500_BIT_PHY_CTRL_HOST_EN :
+ 		AB8500_BIT_PHY_CTRL_DEVICE_EN;
+ 
+@@ -692,18 +696,6 @@ static void ab8500_usb_restart_phy(struct ab8500_usb *ab)
+ 			AB8500_USB, AB8500_USB_PHY_CTRL_REG,
+ 			AB8500_BIT_PHY_CTRL_DEVICE_EN,
+ 			0);
+-
+-	abx500_mask_and_set_register_interruptible(ab->dev,
+-			AB8500_USB, AB8500_USB_PHY_CTRL_REG,
+-			AB8500_BIT_PHY_CTRL_HOST_EN,
+-			AB8500_BIT_PHY_CTRL_HOST_EN);
+-
+-	udelay(100);
+-
+-	abx500_mask_and_set_register_interruptible(ab->dev,
+-			AB8500_USB, AB8500_USB_PHY_CTRL_REG,
+-			AB8500_BIT_PHY_CTRL_HOST_EN,
+-			0);
+ }
+ 
+ static int ab8500_usb_regulator_get(struct ab8500_usb *ab)
+@@ -960,6 +952,24 @@ static int ab8500_usb_probe(struct platform_device *pdev)
+ 
+ 	abx500_usb_link_status_update(ab);
+ 
++	if (ab->mode == USB_IDLE) {
++		u8 src2 = 0;
++
++		if (!abx500_get_register_interruptible(ab->dev,
++				AB8500_INTERRUPT, AB8500_IT_SOURCE2_REG,
++				&src2) &&
++		    (src2 & AB8500_BIT_SOURCE2_VBUSDET)) {
++			dev_info(ab->dev,
++				 "VBUS present at boot (src2=0x%02x), enabling peripheral PHY\n",
++				 src2);
++			ab->mode = USB_PERIPHERAL;
++			ab8500_usb_peri_phy_en(ab);
++			atomic_notifier_call_chain(&ab->phy.notifier,
++					UX500_MUSB_PREPARE, &ab->vbus_draw);
++			usb_phy_set_event(&ab->phy, USB_EVENT_ENUMERATED);
++		}
++	}
++
+ 	dev_info(&pdev->dev, "revision 0x%2x driver initialized\n", rev);
+ 
+ 	return 0;

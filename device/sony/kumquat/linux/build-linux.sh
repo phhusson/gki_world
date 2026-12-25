@@ -1,0 +1,161 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Build the gki_world mainline Linux boot image for Sony Xperia U (ST25i /
+# kumquat, ST-Ericsson NovaThor U8500) with FunctionFS adbd initramfs.
+#
+# Usage:
+#   device/sony/kumquat/linux/build-linux.sh [--kernel <dir>]
+#
+# Environment:
+#   KERNEL         kernel checkout (default: .kernel/linux-6.18.y)
+#   JOBS           parallel build jobs
+#   CROSS_COMPILE  default: arm-linux-gnueabihf-
+#   SERIAL         USB serial for androidboot.serialno (default: BX9030V0CX)
+#   USB_VID        USB gadget idVendor (default: 0x18d1)
+#   USB_PID        USB gadget idProduct (default: 0xd00d, reuses WinUSB binding)
+
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
+KERNEL=${KERNEL:-$ROOT/.kernel/linux-6.18.y}
+OUT=$ROOT/.bootloader/build-u8500-kumquat-linux
+JOBS=${JOBS:-$(nproc)}
+CROSS_COMPILE=${CROSS_COMPILE:-arm-linux-gnueabihf-}
+CC=${CC:-${CROSS_COMPILE}gcc}
+SERIAL=${SERIAL:-BX9030V0CX}
+USB_VID=${USB_VID:-0x18d1}
+USB_PID=${USB_PID:-0xd00d}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--kernel) KERNEL=$2; shift 2 ;;
+	*) echo "unknown argument: $1" >&2; exit 1 ;;
+	esac
+done
+
+[ -f "$KERNEL/Makefile" ] || {
+	echo "missing kernel tree: $KERNEL (run global/harness/linux/scripts/fetch-kernel.sh)" >&2
+	exit 1
+}
+
+KBUILD="make -C $KERNEL ARCH=arm CROSS_COMPILE=$CROSS_COMPILE"
+
+# Apply SoC- and device-level kernel patches idempotently.
+for patch in "$ROOT"/soc/stericsson/u8500/linux/patches/*.patch \
+	     "$ROOT"/device/sony/kumquat/linux/patches/*.patch; do
+	[ -e "$patch" ] || continue
+	if git -C "$KERNEL" apply --check "$patch" 2>/dev/null; then
+		echo "applying $(basename "$patch")"
+		git -C "$KERNEL" apply "$patch"
+	elif git -C "$KERNEL" apply --reverse --check "$patch" 2>/dev/null; then
+		echo "already applied $(basename "$patch")"
+	else
+		echo "cannot apply $patch" >&2
+		exit 1
+	fi
+done
+
+CONF_TMP=$(mktemp -d)
+KCONFIG_CONFIG="$CONF_TMP/.config" $KBUILD u8500_defconfig >/dev/null
+"$KERNEL/scripts/kconfig/merge_config.sh" -m -O "$CONF_TMP" \
+	"$CONF_TMP/.config" \
+	"$ROOT/soc/stericsson/u8500/config.fragment" \
+	"$ROOT/device/sony/kumquat/config.fragment" >/dev/null
+KCONFIG_CONFIG="$CONF_TMP/.config" $KBUILD olddefconfig >/dev/null
+if [ ! -f "$KERNEL/.config" ] || ! cmp -s "$CONF_TMP/.config" "$KERNEL/.config"; then
+	cp "$CONF_TMP/.config" "$KERNEL/.config"
+	$KBUILD olddefconfig
+fi
+rm -rf "$CONF_TMP"
+
+# Verify critical loop options survived kconfig dependency resolution.
+for sym in ARCH_U8500 SMP SERIAL_AMBA_PL011 SERIAL_AMBA_PL011_CONSOLE \
+	MFD_DB8500_PRCMU AB8500_CORE REGULATOR_AB8500 AB8500_USB \
+	USB_MUSB_HDRC USB_MUSB_GADGET USB_MUSB_UX500 MUSB_PIO_ONLY \
+	USB_GADGET USB_CONFIGFS USB_CONFIGFS_F_FS USB_F_FS UNIX98_PTYS \
+	PSTORE PSTORE_RAM PSTORE_CONSOLE PSTORE_PMSG DEVTMPFS RD_GZIP \
+	DB500_WATCHDOG ARM_ERRATA_764319; do
+	grep -q "^CONFIG_$sym=y" "$KERNEL/.config" || {
+		echo "config check: CONFIG_$sym=y missing" >&2
+		exit 1
+	}
+done
+
+# Install board DTS into kernel tree.
+cp "$ROOT/device/sony/kumquat/linux/board.dts" \
+   "$KERNEL/arch/arm/boot/dts/st/ste-ux500-sony-kumquat.dts"
+if ! grep -q ste-ux500-sony-kumquat \
+	"$KERNEL/arch/arm/boot/dts/st/Makefile"; then
+	echo 'dtb-$(CONFIG_ARCH_U8500) += ste-ux500-sony-kumquat.dtb' \
+		>> "$KERNEL/arch/arm/boot/dts/st/Makefile"
+fi
+
+$KBUILD -j"$JOBS" Image st/ste-ux500-sony-kumquat.dtb
+
+# Build minimal ARMv7 initramfs: static init + gkiw-adbd + Alpine armv7 busybox.
+ALPINE_DIR=${ALPINE_DIR:-$ROOT/.bootloader/alpine-armv7-root}
+if [ ! -f "$ALPINE_DIR/bin/busybox" ]; then
+	mkdir -p "$ALPINE_DIR"
+	ALPINE_VER=${ALPINE_VER:-3.21.10}
+	ALPINE_MAJOR=${ALPINE_VER%.*}
+	URL="https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_MAJOR}/releases/armv7/alpine-minirootfs-${ALPINE_VER}-armv7.tar.gz"
+	echo "fetching Alpine armv7 minirootfs from $URL"
+	curl -fsSL "$URL" | tar -xz -C "$ALPINE_DIR"
+fi
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$TMP/root/bin" "$TMP/root/sbin" "$TMP/root/lib" \
+	 "$TMP/root/usr/bin" "$TMP/root/usr/sbin"
+
+"$CC" -static -O2 -s \
+	-DGKIW_MARKER_ADDR=0 \
+	-DGKIW_USB_VID="\"$USB_VID\"" \
+	-DGKIW_USB_PID="\"$USB_PID\"" \
+	-o "$TMP/root/init" \
+	"$ROOT/global/harness/linux/init.c"
+"$CC" -static -O2 -s -o "$TMP/root/bin/gkiw-adbd" \
+	"$ROOT/global/harness/linux/adbd.c"
+"$CC" -static -O2 -s -o "$TMP/root/bin/gkiw-i2c" \
+	"$ROOT/global/harness/linux/gkiw-i2c.c"
+
+cp "$ALPINE_DIR/bin/busybox" "$TMP/root/bin/busybox"
+cp "$ALPINE_DIR/lib/ld-musl-armhf.so.1" "$TMP/root/lib/ld-musl-armhf.so.1"
+for link in "$ALPINE_DIR"/bin/*; do
+	[ -L "$link" ] || continue
+	ln -sf /bin/busybox "$TMP/root/bin/${link##*/}"
+done
+for link in "$ALPINE_DIR"/sbin/*; do
+	[ -L "$link" ] || continue
+	ln -sf /bin/busybox "$TMP/root/sbin/${link##*/}"
+done
+for link in "$ALPINE_DIR"/usr/bin/*; do
+	[ -L "$link" ] || continue
+	ln -sf /bin/busybox "$TMP/root/usr/bin/${link##*/}"
+done
+cp "$ROOT/global/harness/linux/pet-wdt.sh" "$TMP/root/bin/pet-wdt"
+cp "$ROOT/global/harness/linux/logcat.sh" "$TMP/root/bin/logcat"
+chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-adbd" "$TMP/root/bin/gkiw-i2c" \
+	 "$TMP/root/bin/busybox" "$TMP/root/bin/pet-wdt" "$TMP/root/bin/logcat"
+
+if [ -d "$ROOT/device/sony/kumquat/linux/initramfs" ]; then
+	cp -a "$ROOT/device/sony/kumquat/linux/initramfs/." "$TMP/root/"
+fi
+
+mkdir -p "$OUT"
+(cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
+	> "$OUT/initramfs.cpio.gz"
+
+CMDLINE="console=ttyAMA2,115200n8 ignore_loglevel panic=10 oops=panic androidboot.serialno=$SERIAL gkiw.usb_vid=$USB_VID gkiw.usb_pid=$USB_PID"
+GKIW_CMDLINE="$CMDLINE" \
+	"$ROOT/soc/stericsson/u8500/linux/mklinuximg.sh" \
+	"$KERNEL/arch/arm/boot/Image" \
+	"$KERNEL/arch/arm/boot/dts/st/ste-ux500-sony-kumquat.dtb" \
+	"$OUT/initramfs.cpio.gz" \
+	"$OUT/gkiw-linux-kumquat.img"
+
+ls -lh "$KERNEL/arch/arm/boot/Image" \
+       "$KERNEL/arch/arm/boot/dts/st/ste-ux500-sony-kumquat.dtb" \
+       "$OUT/initramfs.cpio.gz" \
+       "$OUT/gkiw-linux-kumquat.img"

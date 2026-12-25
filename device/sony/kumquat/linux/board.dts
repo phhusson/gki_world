@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Minimal mainline Linux devicetree for the Sony Xperia U (ST25i / kumquat,
+ * ST-Ericsson NovaThor U8500 / DB8500 v2.2 + AB8500 rev 3.3).
+ *
+ * Scope: dual-core Cortex-A9 SMP, full 512 MiB RAM map with reserved modem,
+ * ISSW/hwmem, ramoops/pstore, and 2ndstage gkiw_log windows, UART2 console,
+ * PRCMU + AB8500 USB PHY, and DB8500 MUSB peripheral for FunctionFS adbd.
+ */
+
+/dts-v1/;
+#include "ste-db8500.dtsi"
+#include "ste-ab8500.dtsi"
+#include "ste-dbx5x0-pinctrl.dtsi"
+
+/ {
+	model = "Sony Xperia U (ST25i)";
+	compatible = "sony,kumquat", "st-ericsson,u8500";
+	chassis-type = "handset";
+
+	chosen {
+		stdout-path = "serial2:115200n8";
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x00000000 0x20000000>;
+	};
+
+	reserved-memory {
+		/*
+		 * ste-db8500.dtsi already reserves the modem windows at
+		 * 0x06000000..0x08000000 (32 MiB).
+		 *
+		 * Sony Xperia U additionally reserves ISSW (0x0a000000, 1 MiB)
+		 * and hwmem (0x0a100000..0x0e800000, 71 MiB) in stock iomem.
+		 */
+		issw_hwmem@a000000 {
+			reg = <0x0a000000 0x04800000>;
+			no-map;
+		};
+
+		/*
+		 * Linux pstore/ramoops matching U-Boot's CONFIG_CMD_PSTORE_*
+		 * so kernel logs survive watchdog resets and are readable over
+		 * `fastboot oem pstore`.  mem-type = <0> maps Normal-NC.
+		 */
+		ramoops@1fe00000 {
+			compatible = "ramoops";
+			reg = <0x1fe00000 0x00100000>;
+			mem-type = <0>;
+			record-size = <0x20000>;
+			console-size = <0x60000>;
+			ftrace-size = <0x20000>;
+			pmsg-size = <0x20000>;
+			ecc-size = <0>;
+			no-map;
+		};
+
+		/* 2ndstage persistent console log (two 64 KiB slots). */
+		gkiw_log@1ff00000 {
+			reg = <0x1ff00000 0x00020000>;
+			no-map;
+		};
+	};
+
+	/* Minimal placeholder referenced by ste-ab8500.dtsi. */
+	battery: battery {
+		compatible = "simple-battery";
+		battery-type = "lithium-ion-polymer";
+	};
+
+	soc {
+		serial@80007000 {
+			pinctrl-names = "default", "sleep";
+			pinctrl-0 = <&u2rxtx_c_1_default>;
+			pinctrl-1 = <&u2rxtx_c_1_sleep>;
+			status = "okay";
+		};
+
+		usb_per5@a03e0000 {
+			dr_mode = "peripheral";
+			status = "okay";
+		};
+
+		/* S1Boot leaves PRCM_MCDECLK_MGT gated off during fastboot. */
+		mcde@a0350000 {
+			status = "disabled";
+		};
+
+		/*
+		 * CoreSight trace/debug blocks are fused/TrustZone-locked on
+		 * retail Sony Xperia U units; probing their AMBA PrimeCell ID
+		 * registers during of_platform_default_populate() triggers a
+		 * bus abort/hang before ramoops or USB can probe.
+		 */
+		ptm@801ae000 { status = "disabled"; };
+		ptm@801af000 { status = "disabled"; };
+		funnel@801a6000 { status = "disabled"; };
+		replicator { status = "disabled"; };
+		tpiu@80190000 { status = "disabled"; };
+		etb@801a4000 { status = "disabled"; };
+
+		prcmu@80157000 {
+			ab8500 {
+				phy {
+					pinctrl-names = "default", "sleep";
+					pinctrl-0 = <&usb_a_1_default>;
+					pinctrl-1 = <&usb_a_1_sleep>;
+				};
+			};
+		};
+	};
+};

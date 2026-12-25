@@ -1,0 +1,35 @@
+From: gki_world <gkiw@example.invalid>
+Subject: [PATCH] usb: musb: gadget: deliver pending RX packet instead of flushing in musb_ep_restart
+
+When FunctionFS adbd binds on MUSB, the host can send its initial CNXN
+packet right after SET_INTERFACE before userspace queues the first EP OUT
+read.  musb_ep_restart() unconditionally flushed the RX FIFO, discarding
+the packet and hanging adb handshake.  Deliver it via musb_g_rx() when
+MUSB_RXCSR_RXPKTRDY is already set (same fix as MT6739 MUSB).
+
+--- a/drivers/usb/musb/musb_gadget.c
++++ b/drivers/usb/musb/musb_gadget.c
+@@ -1171,9 +1171,20 @@ void musb_ep_restart(struct musb *musb, struct musb_request *req)
+ 		txstate(musb, req);
+ 	} else {
+ 		csr = musb_readw(epio, MUSB_RXCSR);
+-		csr |= MUSB_RXCSR_FLUSHFIFO | MUSB_RXCSR_P_WZC_BITS;
+-		musb_writew(epio, MUSB_RXCSR, csr);
+-		musb_writew(epio, MUSB_RXCSR, csr);
++		if (csr & MUSB_RXCSR_RXPKTRDY) {
++			/*
++			 * A packet already landed in the FIFO before this
++			 * read was queued (typical for FunctionFS adb: the
++			 * host sends CNXN right after SET_INTERFACE, the
++			 * flush below would discard it and the host never
++			 * retransmits).  Deliver it instead of flushing.
++			 */
++			musb_g_rx(musb, req->epnum);
++		} else {
++			csr |= MUSB_RXCSR_FLUSHFIFO | MUSB_RXCSR_P_WZC_BITS;
++			musb_writew(epio, MUSB_RXCSR, csr);
++			musb_writew(epio, MUSB_RXCSR, csr);
++		}
+ 	}
+ }
+ 

@@ -17,10 +17,11 @@ cmdline: >-
 compression: none
 avb: none
 
-# Sony S1Boot boot image contract (verified from live S1Boot fastboot boot:
-# parses Android v0 headers and requires loads inside 0x00000000..0x05efffff).
+# Sony S1Boot boot image contract (verified on hardware: S1Boot's `fastboot
+# boot` faults on `dlfree(0x0a100000)` inside ISSW, so 2ndstage is flashed to
+# `boot` as a native Sony ELF32).
 secondstage:
-  format: android-boot-v0
+  format: sony-elf
   pagesize: 2048
   header_size: 0
   kernel_addr: 0x00008000
@@ -29,7 +30,7 @@ secondstage:
   tags_addr: 0x00000100
   compress: none
   ramdisk: dummy
-  cmdline: "console=ttyAMA2,115200n8 androidboot.hardware=st-ericsson"
+  cmdline: "console=ttyAMA2,115200n8 androidboot.hardware=st-ericsson end"
 
 # Linux Android v0 image loaded by the 2ndstage U-Boot fastboot.  U-Boot
 # relocates near the top of Bank 0 (~0x05f00000), keeping low RAM

@@ -1,0 +1,32 @@
+From: gki_world <gkiw@example.invalid>
+Subject: [PATCH] mfd: db8500-prcmu: skip redundant SYSCLK wait when already ON
+
+When a second-stage bootloader has already requested SYSCLK via MB3H_SYSCLK
+(leaving PRCM_REQ_MB3_SYSCLK_MGT == ON), PRCMU firmware 3.63.5 does not emit
+a second WAKEUP_BIT_SYSCLK_OK notification when Linux calls request_sysclk(true),
+causing a 20-second timeout during ab8500-usb probe.
+
+Return immediately when enable is requested and PRCM_REQ_MB3_SYSCLK_MGT is
+already ON.
+
+diff --git a/drivers/mfd/db8500-prcmu.c b/drivers/mfd/db8500-prcmu.c
+index 6672c55f2..f8f718b61 100644
+--- a/drivers/mfd/db8500-prcmu.c
++++ b/drivers/mfd/db8500-prcmu.c
+@@ -1190,6 +1190,16 @@ static int request_sysclk(bool enable)
+ 
+ 	mutex_lock(&mb3_transfer.sysclk_lock);
+ 
++	/*
++	 * If a previous boot stage already enabled SYSCLK, the PRCMU firmware
++	 * does not emit a redundant WAKEUP_BIT_SYSCLK_OK interrupt and waiting
++	 * for sysclk_work stalls for 20 s.
++	 */
++	if (enable && readb(tcdm_base + PRCM_REQ_MB3_SYSCLK_MGT) == ON) {
++		mutex_unlock(&mb3_transfer.sysclk_lock);
++		return 0;
++	}
++
+ 	spin_lock_irqsave(&mb3_transfer.lock, flags);
+ 
+ 	while (readl(PRCM_MBOX_CPU_VAL) & MBOX_BIT(3))
