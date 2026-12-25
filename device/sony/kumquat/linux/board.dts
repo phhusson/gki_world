@@ -140,6 +140,22 @@
 			status = "okay";
 		};
 
+		/* SDI4: on-board 8-bit High-Speed eMMC (Samsung M8G2FB, 7.28 GiB). */
+		mmc@80114000 {
+			arm,primecell-periphid = <0x10480180>;
+			max-frequency = <50000000>;
+			bus-width = <8>;
+			cap-mmc-highspeed;
+			non-removable;
+			no-sdio;
+			no-sd;
+			vmmc-supply = <&ab8500_ldo_aux2_reg>;
+			pinctrl-names = "default", "sleep";
+			pinctrl-0 = <&mc4_a_1_default>;
+			pinctrl-1 = <&mc4_a_1_sleep>;
+			status = "okay";
+		};
+
 		/* S1Boot leaves PRCM_MCDECLK_MGT gated off during fastboot. */
 		mcde@a0350000 {
 			status = "disabled";
@@ -164,6 +180,13 @@
 					pinctrl-names = "default", "sleep";
 					pinctrl-0 = <&usb_a_1_default>;
 					pinctrl-1 = <&usb_a_1_sleep>;
+				};
+
+				regulator {
+					ab8500_ldo_aux2 {
+						regulator-name = "V-eMMC1";
+						regulator-boot-on;
+					};
 				};
 			};
 		};

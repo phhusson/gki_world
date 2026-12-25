@@ -65,6 +65,19 @@ bring up the full AB8500 battery management stack (`ab8500_charger`, `ab8500_fg`
   net battery charge (`4180 -> 4197 mV`, `91% -> 93%`, `32.0 C`), followed by
   clean 10 s watchdog recovery back to 2ndstage (`4183 -> 4202 mV`).
 
+## Internal eMMC (`SDI4` / `mmc@80114000`)
+
+- `device/sony/kumquat/linux/board.dts` enables `mmc@80114000` (`SDI4`, PL180
+  rev4 `arm,primecell-periphid = <0x10480180>`, 8-bit High-Speed up to 50 MHz,
+  STE DMA40, `mc4_a_1` pinctrl, `vmmc-supply = <&ab8500_ldo_aux2_reg>`).
+- `soc/stericsson/u8500/config.fragment` sets `CONFIG_MMC_BLOCK_MINORS=32` so
+  all 14 partitions (`mmcblk0p1..p14`) plus `mmcblk0boot0`/`mmcblk0boot1` and
+  `mmcblk0rpmb` enumerate.
+- Verified live in `device/sony/kumquat/evidence/linux-6.18-emmc.txt`: Samsung
+  `M8G2FB` (`7.28 GiB`) at 49.92 MHz 8-bit High-Speed over DMA40 (`32.4 MB/s`
+  sequential read), bit-exact `mmcblk0boot0` SHA-256 match, clean read-only
+  `ext4` mount of `/dev/mmcblk0p10` (`/system`), zero MMC errors.
+
 ## Hardware-Specific Fixes (`soc/stericsson/u8500/linux/patches/`)
 
 1. **`0001-musb-gadget-deliver-pending-rx-packet-on-ep-restart.patch`**:

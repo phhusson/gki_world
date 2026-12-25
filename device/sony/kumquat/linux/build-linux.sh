@@ -76,12 +76,17 @@ for sym in ARCH_U8500 SMP SERIAL_AMBA_PL011 SERIAL_AMBA_PL011_CONSOLE \
 	USB_GADGET USB_CONFIGFS USB_CONFIGFS_F_FS USB_F_FS UNIX98_PTYS \
 	PSTORE PSTORE_RAM PSTORE_CONSOLE PSTORE_PMSG DEVTMPFS RD_GZIP \
 	DB500_WATCHDOG ARM_ERRATA_764319 \
-	AB8500_GPADC AB8500_BM GENERIC_ADC_THERMAL; do
+	AB8500_GPADC AB8500_BM GENERIC_ADC_THERMAL \
+	STE_DMA40 MMC MMC_BLOCK MMC_ARMMMCI EXT4_FS; do
 	grep -q "^CONFIG_$sym=y" "$KERNEL/.config" || {
 		echo "config check: CONFIG_$sym=y missing" >&2
 		exit 1
 	}
 done
+grep -q "^CONFIG_MMC_BLOCK_MINORS=32$" "$KERNEL/.config" || {
+	echo "config check: CONFIG_MMC_BLOCK_MINORS=32 missing" >&2
+	exit 1
+}
 
 # Install board DTS into kernel tree.
 cp "$ROOT/device/sony/kumquat/linux/board.dts" \
