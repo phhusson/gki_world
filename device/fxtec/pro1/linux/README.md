@@ -222,18 +222,23 @@ Working:
   - Blanked idle floor with both CPU clusters capped at `300 MHz`
     (`scaling_max_freq=300000`): **`151.9–168.5 mA` @ `4.225–4.227 V`
     (`0.64–0.71 W`)** (post-boot kworker bursts up to `189–293 mA` before
-    settling).
-  - Remaining blanked idle blockers: `mmcc` (`c8c0000.clock-controller`)
-    stays at `state_synced: 0` (blocked by `cc00000.video-codec` missing
-    `venus.mdt` in the diag initramfs), though with `venus` disabled all
-    4 MMCC GDSCs (`mdss`, `camss_top`, `video_top`, `bimc_smmu`) reach
-    `off-0` when blanked (only `lpass_core_gdsc` and `usb_30_gdsc` remain
-    `on`).
-  - `1e40000.ipa` holds `ipa_clk` at `clk_enable_count=1, rate=2147483647`
+    settling); uncapped on `/tmp/pro1-venus-icc.img` (with `venus.mdt`,
+    all **7/7** NoC fabrics and **3/3** clock controllers natively
+    `state_synced: 1`, `INT_MAX` count `0`): **`186.0 mA` @ `4.225 V`
+    (`0.79 W`)**.
+  - `1e40000.ipa` stays `runtime_status=active` 10 s after boot despite
+    `IPA_AUTOSUSPEND_DELAY=500ms`, holding `ipa_clk` at
+    `clk_enable_count=1, rate=2147483647` (from `clk_smd_rpm_handoff()`)
     and `80/640 MB/s` across `a2noc`/`snoc`/`imem`/`bimc`/`slv_ebi` while
     waiting for `ipa-setup-ready`.  Unbinding `1e40000.ipa` drops
     `mas_a2noc_snoc`, `slv_imem`, `slv_ipa`, and `mas_mnoc_bimc` to `0`
     and `slv_ebi` (DDR) from `1013/2288 MB/s` to `240/1144 MB/s`.
+  - System suspend (`/sys/power/state`: `freeze mem disk`,
+    `mem_sleep`: `[s2idle]`): `echo freeze > /sys/power/state` with
+    `rtc0/wakealarm=+3` enters and exits (`PM: suspend exit` after
+    `0.8 s`), but `4080000.remoteproc` reports `fatal error received:
+    SFR Init: wdog or kernel error suspected` right after resume followed
+    by `qcom_icc_rpm_smd_send slv 0 error -110`.
   - Note: `/sys/kernel/debug/clk/clk_summary` reads cleanly (`588` lines)
     while blanked; the earlier SError in `clk_is_enabled_regmap` occurred
     during `gkiw-wdt` shutdown (`arm-smmu` disabling / `q6v5-mss` fatal
