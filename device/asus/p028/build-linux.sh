@@ -40,6 +40,14 @@ cp "$CONF_TMP/.config" "$KERNEL/.config"
 rm -rf "$CONF_TMP"
 $KBUILD olddefconfig
 
+for patch in "$ROOT"/soc/mediatek/mt8163/patches/*.patch; do
+	[ -e "$patch" ] || continue
+	if git -C "$KERNEL" apply --check "$patch" 2>/dev/null; then
+		echo "applying $(basename "$patch")"
+		git -C "$KERNEL" apply "$patch"
+	fi
+done
+
 cp "$ROOT/soc/mediatek/mt8163/mt8163.dtsi" \
    "$ROOT/device/asus/p028/linux/mt8163-asus-p028.dts" \
    "$KERNEL/arch/arm64/boot/dts/mediatek/"
@@ -68,7 +76,7 @@ python3 "$ROOT/device/asus/p028/linux/mkbootimg-android.py" \
 	--dtb-offset 0x07880000 \
 	--tags-offset 0x0f000000 \
 	--pagesize 2048 \
-	--cmdline "console=ttyS0,921600n8 ignore_loglevel loglevel=8 nokaslr clk_ignore_unused regulator_ignore_unused maxcpus=1" \
+	--cmdline "console=ttyS0,921600n8 ignore_loglevel loglevel=8 nokaslr clk_ignore_unused regulator_ignore_unused cpuidle.off=1" \
 	--output "$OUT/boot-linux.img"
 
 echo "built: $OUT/boot-linux.img"
