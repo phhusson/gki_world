@@ -166,6 +166,33 @@
 			clocks = <&clk13m>;
 		};
 
+		pwrap: pwrap@1000d000 {
+			compatible = "mediatek,mt8516-pwrap";
+			reg = <0x0 0x1000d000 0x0 0x1000>;
+			reg-names = "pwrap";
+			interrupt-parent = <&sysirq>;
+			interrupts = <GIC_SPI 161 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clk26m>, <&clk26m>;
+			clock-names = "spi", "wrap";
+			status = "disabled";
+
+			pmic: mt6323 {
+				compatible = "mediatek,mt6323";
+
+				mt6323_rtc: rtc {
+					compatible = "mediatek,mt6323-rtc";
+				};
+
+				mt6323_keys: keys {
+					compatible = "mediatek,mt6323-keys";
+					power {
+						linux,keycodes = <116>;
+						wakeup-source;
+					};
+				};
+			};
+		};
+
 		uart0: serial@11002000 {
 			compatible = "mediatek,mt6577-uart";
 			reg = <0x0 0x11002000 0x0 0x1000>;
