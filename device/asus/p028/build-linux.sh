@@ -48,6 +48,14 @@ for patch in "$ROOT"/soc/mediatek/mt8163/patches/*.patch; do
 	fi
 done
 
+cp "$ROOT/soc/mediatek/mt8163/pinctrl/pinctrl-mt8163.c" \
+   "$ROOT/soc/mediatek/mt8163/pinctrl/pinctrl-mtk-mt8163.h" \
+   "$KERNEL/drivers/pinctrl/mediatek/"
+if ! grep -q pinctrl-mt8163 "$KERNEL/drivers/pinctrl/mediatek/Makefile"; then
+	echo 'obj-$(CONFIG_ARCH_MEDIATEK) += pinctrl-mt8163.o' \
+		>> "$KERNEL/drivers/pinctrl/mediatek/Makefile"
+fi
+
 cp "$ROOT/soc/mediatek/mt8163/mt8163.dtsi" \
    "$ROOT/device/asus/p028/linux/mt8163-asus-p028.dts" \
    "$KERNEL/arch/arm64/boot/dts/mediatek/"
