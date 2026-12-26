@@ -209,6 +209,20 @@ Working:
     `video_maxi_clk` `200 MHz`, `video_ahb_clk` `40 MHz`,
     `video_core_clk` `19.2 MHz`); `axi_clk_src` and `gcc_mmss_gpll0_clk`
     dropped `en=3 → en=2`, `ahb_clk_src` dropped `en=4 → en=3`.
+  - Wired `.sync_state = icc_sync_state` on `qnoc-msm8998`
+    (`0016-interconnect-qcom-msm8998-sync-state.patch`): drops all 29
+    `INT_MAX` (`2147483647`) boot-floor nodes to `0` once all 7 fabrics
+    reach `state_synced: 1` (verified with `venus` disabled in a test
+    DTB; `bimc`/`gnoc`/`mnoc` wait on `cc00000.video-codec` when
+    `venus.mdt` is absent).
+  - Verified via `clk_enable_count` that blanking gates `mdss_axi_clk`,
+    `mdss_mdp_clk`, `mdss_ahb_clk`, `bimc_smmu_axi_clk`,
+    `bimc_smmu_ahb_clk`, and `mnoc_ahb_clk` all to **`en=0`** (reading
+    `clk_summary` itself briefly resumes them via `clk_pm_runtime_get()`).
+  - Blanked idle floor with both CPU clusters capped at `300 MHz`
+    (`scaling_max_freq=300000`): **`151.9–168.5 mA` @ `4.225–4.227 V`
+    (`0.64–0.71 W`)** (post-boot kworker bursts up to `189–293 mA` before
+    settling).
   - Remaining blanked idle blockers: `mmcc` (`c8c0000.clock-controller`)
     stays at `state_synced: 0` (blocked by `cc00000.video-codec` missing
     `venus.mdt` in the diag initramfs), and `mdss`, `camss_top`,
@@ -217,11 +231,7 @@ Working:
   - Note: `/sys/kernel/debug/clk/clk_summary` reads cleanly (`588` lines)
     while blanked; the earlier SError in `clk_is_enabled_regmap` occurred
     during `gkiw-wdt` shutdown (`arm-smmu` disabling / `q6v5-mss` fatal
-    error).  Blanking gates off `dsi0vco_clk` (`1.98 GHz`), `dsi0_pll_*`,
-    `mdss_pclk0_clk`, `mdss_byte0*`, `mdss_vsync_clk`, and `mdss_esc0_clk`,
-    leaving `mmpll1` (`812 MHz`) / `mdss_axi_clk` (`406 MHz`),
-    `mdss_mdp_clk` (`300 MHz`), `bimc_smmu_axi_clk` (`406 MHz`), and
-    `mdss_ahb_clk` (`40 MHz`) enabled.
+    error).
 - `cpuidle` & devfreq: verified all 3 idle states active (`WFI`,
   `cpu-sleep-0-0`, `cpu-sleep-0-1`), `1da4000.ufshc` devfreq (`50–200 MHz`),
   and `5000000.gpu` devfreq (`257–710 MHz`).

@@ -1,0 +1,24 @@
+From: Antigravity <antigravity@local>
+Subject: [PATCH] interconnect: qcom: msm8998: wire up icc_sync_state
+
+Set .sync_state = icc_sync_state on msm8998_noc_driver (matching
+msm8996/sdm845) so all 29 INT_MAX boot-floor nodes drop to aggregated
+consumer bandwidths once all consumers have probed.
+
+Signed-off-by: Antigravity <antigravity@local>
+---
+ drivers/interconnect/qcom/msm8998.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/interconnect/qcom/msm8998.c b/drivers/interconnect/qcom/msm8998.c
+index 111111111111..222222222222 100644
+--- a/drivers/interconnect/qcom/msm8998.c
++++ b/drivers/interconnect/qcom/msm8998.c
+@@ -1852,6 +1852,7 @@ static struct platform_driver msm8998_noc_driver = {
+ 	.driver = {
+ 		.name = "qnoc-msm8998",
+ 		.of_match_table = msm8998_noc_of_match,
++		.sync_state = icc_sync_state,
+ 	},
+ };
+ module_platform_driver(msm8998_noc_driver);
