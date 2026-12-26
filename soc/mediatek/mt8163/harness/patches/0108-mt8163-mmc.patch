@@ -1,0 +1,28 @@
+diff --git a/drivers/mmc/mtk-sd.c b/drivers/mmc/mtk-sd.c
+index 51c9c0a3..6b1a2f80 100644
+--- a/drivers/mmc/mtk-sd.c
++++ b/drivers/mmc/mtk-sd.c
+@@ -1991,6 +1991,15 @@ static const struct msdc_compatible mt8189_compat = {
+ 	.use_dma_mode = true,
+ };
+ 
++static const struct msdc_compatible mt8163_compat = {
++	.clk_div_bits = 12,
++	.pad_tune0 = true,
++	.async_fifo = true,
++	.data_tune = true,
++	.busy_check = true,
++	.stop_clk_fix = true,
++};
++
+ static const struct udevice_id msdc_ids[] = {
+ 	{ .compatible = "mediatek,mt7620-mmc", .data = (ulong)&mt7620_compat },
+ 	{ .compatible = "mediatek,mt7621-mmc", .data = (ulong)&mt7621_compat },
+@@ -2001,6 +2010,7 @@ static const struct udevice_id msdc_ids[] = {
+ 	{ .compatible = "mediatek,mt7981-mmc", .data = (ulong)&mt7981_compat },
+ 	{ .compatible = "mediatek,mt8512-mmc", .data = (ulong)&mt8512_compat },
+ 	{ .compatible = "mediatek,mt8516-mmc", .data = (ulong)&mt8516_compat },
++	{ .compatible = "mediatek,mt8163-mmc", .data = (ulong)&mt8163_compat },
+ 	{ .compatible = "mediatek,mt8183-mmc", .data = (ulong)&mt8183_compat },
+ 	{ .compatible = "mediatek,mt8189-mmc", .data = (ulong)&mt8189_compat },
+ 	{}

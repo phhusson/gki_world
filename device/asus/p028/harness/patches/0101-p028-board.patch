@@ -15,7 +15,7 @@ new file mode 100644
 index 00000000..f1d2e340
 --- /dev/null
 +++ b/arch/arm/dts/mt8163-asus-p028.dts
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,100 @@
 +// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 +/*
 + * gki_world development bootloader device tree for the Asus ZenPad 10
@@ -95,6 +95,24 @@ index 00000000..f1d2e340
 +		reg = <0x0 0x11200000 0x0 0x10000>,	/* MUSB */
 +		      <0x0 0x11210000 0x0 0x10000>;	/* USB 2.0 PHY (U2PHY at +0x800) */
 +		dr_mode = "peripheral";
++		status = "okay";
++	};
++
++	clk_msdc0: msdc0_clk {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <200000000>;
++	};
++
++	mmc0: mmc@11230000 {
++		compatible = "mediatek,mt8163-mmc";
++		reg = <0x0 0x11230000 0x0 0x1000>;
++		clocks = <&clk_msdc0>, <&clk_msdc0>;
++		clock-names = "source", "hclk";
++		bus-width = <8>;
++		max-frequency = <52000000>;
++		cap-mmc-highspeed;
++		non-removable;
 +		status = "okay";
 +	};
 +};
