@@ -1,0 +1,553 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * MediaTek MT8163 CONSYS / BTIF / STP / WMT driver.
+ *
+ * Adapted from gki_world's mt6739-consys.c for MT8163:
+ * - Legacy MT8173/MT6735 SPM layout (CONN_PWR_CON=0x280, PWR_STATUS=0x60c/0x610)
+ * - MT6323 PMIC vcn18/vcn28/vcn33_bt/vcn33_wifi via DT regulators
+ * - Standalone 26 MHz crystal (WMT_SOC.cfg: co_clock_flag=0)
+ * - Exposes sysfs boot/wifi knobs and mt8163_consys_wifi_power()
+ */
+
+#include <linux/delay.h>
+#include <linux/device.h>
+#include <linux/firmware.h>
+#include <linux/io.h>
+#include <linux/kthread.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/of_reserved_mem.h>
+#include <linux/platform_device.h>
+#include <linux/regulator/consumer.h>
+#include <linux/slab.h>
+
+#define CONSYS_MCU_BASE		0x18070000
+#define CONSYS_WIFI_BASE	0x180f0000
+#define TOPRGU_BASE		0x10007000
+#define TOP_INFRA_BASE		0x10000000
+#define SPM_BASE		0x10006000
+#define BTIF_BASE		0x1100c000
+
+/* SPM legacy layout (MT8163 / MT8167 / MT6735 / MT2701) */
+#define SPM_CONN_PWR_CON	0x0280
+#define SPM_PWR_STATUS		0x060c
+#define SPM_PWR_STATUS_2ND	0x0610
+#define PWR_STATUS_CONN		BIT(1)
+
+/* INFRACFG_AO offsets from 0x10000000 */
+#define INFRA_CG0_CLR		0x1084
+#define INFRA_CG1_CLR		0x108c
+#define INFRA_TOPAXI_PROT_EN	0x1220
+#define INFRA_CONN_EMI_MAP	0x1380
+#define INFRA_CONN_OSC_EN	0x1f00
+
+/* TOPRGU */
+#define WDT_SWSYSRST		0x018
+#define WDT_SWSYSRST_KEY	0x88000000u
+#define WDT_SWSYSRST_CONNSYS	BIT(12)
+
+/* CONSYS MCU registers (0x18070000) */
+#define CONSYS_CHIP_ID		0x008
+#define CONSYS_MCU_CFG		0x110
+#define CONSYS_CPUPCR		0x160
+
+/* BTIF PIO registers (0x1100c000) */
+#define BTIF_RBR		0x00
+#define BTIF_THR		0x00
+#define BTIF_IER		0x04
+#define BTIF_IIR		0x08
+#define BTIF_FIFOCTRL		0x08
+#define BTIF_FAKELCR		0x0c
+#define BTIF_LSR		0x14
+#define BTIF_SLEEP_EN		0x48
+#define BTIF_DMA_EN		0x4c
+#define BTIF_WAK		0x64
+
+#define BTIF_LSR_DR		BIT(0)
+#define BTIF_LSR_THRE		BIT(5)
+
+/* STP task indices */
+#define STP_TYPE_BT		0
+#define STP_TYPE_FM		1
+#define STP_TYPE_GPS		2
+#define STP_TYPE_WIFI		3
+#define STP_TYPE_WMT		4
+
+/* WMT opcodes */
+#define WMT_OP_PATCH		0x01
+#define WMT_OP_FUNC_CTRL	0x06
+#define WMT_OP_RESET		0x07
+#define WMT_OP_COEX		0x10
+
+struct mt8163_consys {
+	struct device *dev;
+	void __iomem *mcu;
+	void __iomem *wifi;
+	void __iomem *rgu;
+	void __iomem *top_infra;
+	void __iomem *spm;
+	void __iomem *btif;
+	phys_addr_t emi_phys;
+	size_t emi_size;
+	void __iomem *emi_virt;
+
+	struct mutex stp_lock;
+	struct task_struct *rx_thread;
+	bool powered;
+
+	struct completion wmt_done;
+	u8 wmt_rx[256];
+	int wmt_rx_len;
+	u8 wmt_expected_op;
+	bool wmt_waiting;
+};
+
+static struct mt8163_consys *g_consys;
+
+int mt8163_consys_wifi_power(bool on);
+EXPORT_SYMBOL_GPL(mt8163_consys_wifi_power);
+
+static void consys_pmic_on(struct mt8163_consys *c)
+{
+	static const struct {
+		const char *name;
+		int min_uv;
+		int max_uv;
+	} rails[] = {
+		{ "vcn18", 1800000, 1800000 },
+		{ "vcn28", 2800000, 2800000 },
+		{ "vcn33_bt", 3300000, 3300000 },
+		{ "vcn33_wifi", 3300000, 3300000 },
+	};
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(rails); i++) {
+		struct regulator *reg = regulator_get_optional(c->dev, rails[i].name);
+
+		if (IS_ERR(reg)) {
+			dev_warn(c->dev, "regulator %s err=%ld\n",
+				 rails[i].name, PTR_ERR(reg));
+			continue;
+		}
+		regulator_set_voltage(reg, rails[i].min_uv, rails[i].max_uv);
+		ret = regulator_enable(reg);
+		dev_info(c->dev, "regulator %s enabled ret=%d\n", rails[i].name, ret);
+	}
+}
+
+static void consys_btif_init(struct mt8163_consys *c)
+{
+	/* Ensure BTIF clock gate is ungated (infra0 bit 31 / infra1 bit 26) */
+	writel(BIT(31), c->top_infra + INFRA_CG0_CLR);
+	writel(BIT(26), c->top_infra + INFRA_CG1_CLR);
+
+	writel(0, c->btif + BTIF_IER);
+	writel(0, c->btif + BTIF_DMA_EN);
+	writel(0, c->btif + BTIF_SLEEP_EN);
+	writel(0, c->btif + BTIF_FAKELCR);
+	writel(0x06, c->btif + BTIF_FIFOCTRL);
+	writel(0x01, c->btif + BTIF_WAK);
+	msleep(2);
+	while (readl(c->btif + BTIF_LSR) & BTIF_LSR_DR)
+		(void)readl(c->btif + BTIF_RBR);
+}
+
+static int btif_tx_bytes(struct mt8163_consys *c, const u8 *buf, int len)
+{
+	int i, tries;
+
+	writel(0x01, c->btif + BTIF_WAK);
+	for (i = 0; i < len; i++) {
+		for (tries = 0; tries < 50000; tries++) {
+			if (readl(c->btif + BTIF_LSR) & BTIF_LSR_THRE)
+				break;
+			udelay(1);
+		}
+		if (tries == 50000)
+			return -ETIMEDOUT;
+		writel(buf[i], c->btif + BTIF_THR);
+	}
+	return len;
+}
+
+static int btif_rx_byte(struct mt8163_consys *c, u8 *out, int timeout_ms)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+
+	while (time_before(jiffies, deadline)) {
+		if (readl(c->btif + BTIF_LSR) & BTIF_LSR_DR) {
+			*out = (u8)(readl(c->btif + BTIF_RBR) & 0xff);
+			return 0;
+		}
+		usleep_range(50, 150);
+	}
+	return -ETIMEDOUT;
+}
+
+static int stp_send_pkt(struct mt8163_consys *c, u8 type,
+			const u8 *data, u16 len)
+{
+	u8 hdr[4], ftr[2] = { 0, 0 };
+	int ret;
+
+	hdr[0] = 0x80;
+	hdr[1] = (u8)((type << 4) | ((len >> 8) & 0x0f));
+	hdr[2] = (u8)(len & 0xff);
+	hdr[3] = 0x00;
+
+	mutex_lock(&c->stp_lock);
+	ret = btif_tx_bytes(c, hdr, 4);
+	if (ret >= 0 && len)
+		ret = btif_tx_bytes(c, data, len);
+	if (ret >= 0)
+		ret = btif_tx_bytes(c, ftr, 2);
+	mutex_unlock(&c->stp_lock);
+	return ret < 0 ? ret : 0;
+}
+
+static int consys_rx_thread_fn(void *arg)
+{
+	struct mt8163_consys *c = arg;
+	u8 b, hdr[4], ftr[2];
+	u8 *buf;
+
+	buf = kmalloc(2048, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	while (!kthread_should_stop()) {
+		u8 type;
+		u16 len;
+		int i;
+
+		if (btif_rx_byte(c, &b, 50) < 0)
+			continue;
+		if ((b & 0x80) == 0)
+			continue;
+		hdr[0] = b;
+		if (btif_rx_byte(c, &hdr[1], 100) < 0 ||
+		    btif_rx_byte(c, &hdr[2], 100) < 0 ||
+		    btif_rx_byte(c, &hdr[3], 100) < 0)
+			continue;
+
+		type = (hdr[1] >> 4) & 0x0f;
+		len = ((u16)(hdr[1] & 0x0f) << 8) | hdr[2];
+		if (len > 2048)
+			continue;
+		for (i = 0; i < len; i++) {
+			if (btif_rx_byte(c, &buf[i], 100) < 0)
+				break;
+		}
+		if (i < len)
+			continue;
+		btif_rx_byte(c, &ftr[0], 100);
+		btif_rx_byte(c, &ftr[1], 100);
+
+		if (type == STP_TYPE_WMT) {
+			if (c->wmt_waiting && len >= 2 &&
+			    buf[0] == 0x02 && buf[1] == c->wmt_expected_op) {
+				int copy = min_t(int, len, sizeof(c->wmt_rx));
+
+				memcpy(c->wmt_rx, buf, copy);
+				c->wmt_rx_len = copy;
+				c->wmt_waiting = false;
+				complete(&c->wmt_done);
+			} else {
+				dev_info(c->dev, "WMT async evt len=%u: %*ph\n",
+					 len, min_t(int, len, 16), buf);
+			}
+		} else {
+			dev_info(c->dev, "STP rx type=%u len=%u: %*ph\n",
+				 type, len, min_t(int, len, 24), buf);
+		}
+	}
+
+	kfree(buf);
+	return 0;
+}
+
+static int wmt_cmd(struct mt8163_consys *c, u8 op, const u8 *param, u16 plen,
+		   u8 *evt, int evt_max, int timeout_ms)
+{
+	u8 *pkt;
+	int ret;
+
+	pkt = kmalloc(4 + plen, GFP_KERNEL);
+	if (!pkt)
+		return -ENOMEM;
+	pkt[0] = 0x01;
+	pkt[1] = op;
+	pkt[2] = plen & 0xff;
+	pkt[3] = (plen >> 8) & 0xff;
+	if (plen)
+		memcpy(pkt + 4, param, plen);
+
+	reinit_completion(&c->wmt_done);
+	c->wmt_rx_len = 0;
+	c->wmt_expected_op = op;
+	c->wmt_waiting = true;
+
+	ret = stp_send_pkt(c, STP_TYPE_WMT, pkt, 4 + plen);
+	kfree(pkt);
+	if (ret) {
+		c->wmt_waiting = false;
+		return ret;
+	}
+
+	if (!wait_for_completion_timeout(&c->wmt_done,
+					 msecs_to_jiffies(timeout_ms))) {
+		u32 pc1 = readl(c->mcu + CONSYS_CPUPCR);
+		u32 pc2;
+
+		udelay(500);
+		pc2 = readl(c->mcu + CONSYS_CPUPCR);
+		c->wmt_waiting = false;
+		dev_err(c->dev, "WMT cmd op=%#x timeout (cpupcr=%#x->%#x lsr=%#x)\n",
+			op, pc1, pc2, readl(c->btif + BTIF_LSR));
+		return -ETIMEDOUT;
+	}
+	if (evt && evt_max > 0)
+		memcpy(evt, c->wmt_rx, min(evt_max, c->wmt_rx_len));
+	return c->wmt_rx_len;
+}
+
+static int consys_power_on(struct mt8163_consys *c)
+{
+	u32 v, id = 0, pc1, pc2;
+	u8 evt[32];
+	int i, ret;
+
+	if (c->powered)
+		return 0;
+
+	dev_info(c->dev, "pre-pwr: pwr_con=%#x pwr_sta=%#x/%#x prot_en=%#x emi_map=%#x osc_en=%#x\n",
+		 readl(c->spm + SPM_CONN_PWR_CON),
+		 readl(c->spm + SPM_PWR_STATUS),
+		 readl(c->spm + SPM_PWR_STATUS_2ND),
+		 readl(c->top_infra + INFRA_TOPAXI_PROT_EN),
+		 readl(c->top_infra + INFRA_CONN_EMI_MAP),
+		 readl(c->top_infra + INFRA_CONN_OSC_EN));
+
+	/* 1. Enable MT6323 VCN18/VCN28/VCN33_BT/VCN33_WIFI rails */
+	consys_pmic_on(c);
+	msleep(5);
+
+	/* 2. Assert CONSYS SW reset (TOPRGU WDT_SWSYSRST bit 12) */
+	v = readl(c->rgu + WDT_SWSYSRST);
+	writel((v | WDT_SWSYSRST_CONNSYS) | WDT_SWSYSRST_KEY,
+	       c->rgu + WDT_SWSYSRST);
+
+	/* 3. Power on CONSYS MTCMOS (legacy SPM_CONN_PWR_CON=0x280) */
+	writel(readl(c->spm + SPM_CONN_PWR_CON) | 0x4u,
+	       c->spm + SPM_CONN_PWR_CON);
+	writel(readl(c->spm + SPM_CONN_PWR_CON) | 0x8u,
+	       c->spm + SPM_CONN_PWR_CON);
+	for (i = 0; i < 1000; i++) {
+		if ((readl(c->spm + SPM_PWR_STATUS) & PWR_STATUS_CONN) &&
+		    (readl(c->spm + SPM_PWR_STATUS_2ND) & PWR_STATUS_CONN))
+			break;
+		udelay(10);
+	}
+	if (i == 1000) {
+		dev_err(c->dev, "CONSYS MTCMOS timeout (sta=%#x/%#x con=%#x)\n",
+			readl(c->spm + SPM_PWR_STATUS),
+			readl(c->spm + SPM_PWR_STATUS_2ND),
+			readl(c->spm + SPM_CONN_PWR_CON));
+		return -ETIMEDOUT;
+	}
+	writel(readl(c->spm + SPM_CONN_PWR_CON) & ~0x10u,
+	       c->spm + SPM_CONN_PWR_CON);
+	writel(readl(c->spm + SPM_CONN_PWR_CON) & ~0x2u,
+	       c->spm + SPM_CONN_PWR_CON);
+	writel(readl(c->spm + SPM_CONN_PWR_CON) | 0x1u,
+	       c->spm + SPM_CONN_PWR_CON);
+
+	/* Release legacy CONN AXI bus protect bits (MT2701: BIT(2) | BIT(8)) */
+	v = readl(c->top_infra + INFRA_TOPAXI_PROT_EN);
+	writel(v & ~(BIT(2) | BIT(8)), c->top_infra + INFRA_TOPAXI_PROT_EN);
+
+	/* 4. Program CONSYS EMI mapping (ubfx(phys, 21, 13) | 0x2000) */
+	if (c->emi_phys) {
+		v = readl(c->top_infra + INFRA_CONN_EMI_MAP);
+		v |= ((u32)((c->emi_phys >> 21) & 0x1fff)) | 0x2000u;
+		writel(v, c->top_infra + INFRA_CONN_EMI_MAP);
+		dev_info(c->dev, "CONSYS EMI phys=%#llx map_reg=%#x\n",
+			 (unsigned long long)c->emi_phys,
+			 readl(c->top_infra + INFRA_CONN_EMI_MAP));
+	}
+
+	/* 5. Deassert CONSYS SW reset */
+	v = readl(c->rgu + WDT_SWSYSRST);
+	writel((v & ~(WDT_SWSYSRST_CONNSYS | 0xff000000u)) | WDT_SWSYSRST_KEY,
+	       c->rgu + WDT_SWSYSRST);
+	msleep(10);
+
+	/* 6. Poll CONSYS Chip ID (0x18070008), set MCU_CFG bit 18, check CPUPCR */
+	for (i = 0; i < 20; i++) {
+		id = readl(c->mcu + CONSYS_CHIP_ID);
+		if (id && id != 0xffffffff)
+			break;
+		msleep(20);
+	}
+	writel(readl(c->mcu + CONSYS_MCU_CFG) | BIT(18),
+	       c->mcu + CONSYS_MCU_CFG);
+	msleep(10);
+	pc1 = readl(c->mcu + CONSYS_CPUPCR);
+	msleep(5);
+	pc2 = readl(c->mcu + CONSYS_CPUPCR);
+	dev_info(c->dev, "CONSYS alive: chip_id=%#x cpupcr=%#x -> %#x pwr_con=%#x btif_lsr=%#x\n",
+		 id, pc1, pc2, readl(c->spm + SPM_CONN_PWR_CON),
+		 readl(c->btif + BTIF_LSR));
+	if (!id || id == 0xffffffff)
+		return -ENODEV;
+
+	/* 7. Init BTIF PIO + start STP RX thread */
+	consys_btif_init(c);
+	if (!c->rx_thread) {
+		c->rx_thread = kthread_run(consys_rx_thread_fn, c, "mt8163-stp-rx");
+		if (IS_ERR(c->rx_thread)) {
+			ret = PTR_ERR(c->rx_thread);
+			c->rx_thread = NULL;
+			return ret;
+		}
+	}
+
+	/* 8. WMT RESET handshake */
+	{
+		u8 rst_param = 0x04;
+
+		ret = wmt_cmd(c, WMT_OP_RESET, &rst_param, 1, evt, sizeof(evt), 2000);
+		dev_info(c->dev, "WMT RESET ret=%d evt=%*ph (btif_lsr=%#x cpupcr=%#x)\n",
+			 ret, max(0, min(ret, 12)), evt,
+			 readl(c->btif + BTIF_LSR), readl(c->mcu + CONSYS_CPUPCR));
+		if (ret < 0)
+			return ret;
+	}
+
+	c->powered = true;
+	dev_info(c->dev, "MT8163 CONSYS powered and WMT RESET OK!\n");
+	return 0;
+}
+
+static int consys_func_ctrl(struct mt8163_consys *c, u8 subsys, bool on)
+{
+	u8 param[2] = { subsys, on ? 1 : 0 };
+	u8 evt[16];
+	int ret;
+
+	ret = consys_power_on(c);
+	if (ret)
+		return ret;
+
+	ret = wmt_cmd(c, WMT_OP_FUNC_CTRL, param, 2, evt, sizeof(evt), 3000);
+	dev_info(c->dev, "WMT FUNC_CTRL subsys=%u on=%u ret=%d evt=%*ph\n",
+		 subsys, on, ret, max(0, min(ret, 8)), evt);
+	if (ret < 5 || evt[4] != 0x00)
+		return -EIO;
+	return 0;
+}
+
+int mt8163_consys_wifi_power(bool on)
+{
+	if (!g_consys)
+		return -ENODEV;
+	return consys_func_ctrl(g_consys, 3, on);
+}
+
+static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct mt8163_consys *c = dev_get_drvdata(dev);
+	int ret = consys_power_on(c);
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(boot);
+
+static ssize_t wifi_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct mt8163_consys *c = dev_get_drvdata(dev);
+	int ret = consys_func_ctrl(c, 3, buf[0] != '0');
+
+	if (!ret && buf[0] != '0') {
+		dev_info(c->dev, "WIFI HIF 0x180f0000: chip_id=%#x whlpcr=%#x whcr=%#x whisr=%#x\n",
+			 readl(c->wifi + 0x00), readl(c->wifi + 0x04),
+			 readl(c->wifi + 0x0c), readl(c->wifi + 0x10));
+	}
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(wifi);
+
+static struct attribute *consys_attrs[] = {
+	&dev_attr_boot.attr,
+	&dev_attr_wifi.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(consys);
+
+static int mt8163_consys_probe(struct platform_device *pdev)
+{
+	struct mt8163_consys *c;
+	struct device_node *rmem_np;
+	struct reserved_mem *rmem;
+	int ret;
+
+	c = devm_kzalloc(&pdev->dev, sizeof(*c), GFP_KERNEL);
+	if (!c)
+		return -ENOMEM;
+	c->dev = &pdev->dev;
+	mutex_init(&c->stp_lock);
+	init_completion(&c->wmt_done);
+
+	c->mcu = devm_ioremap(&pdev->dev, CONSYS_MCU_BASE, 0x1000);
+	c->wifi = devm_ioremap(&pdev->dev, CONSYS_WIFI_BASE, 0x100);
+	c->rgu = devm_ioremap(&pdev->dev, TOPRGU_BASE, 0x100);
+	c->top_infra = devm_ioremap(&pdev->dev, TOP_INFRA_BASE, 0x2000);
+	c->spm = devm_ioremap(&pdev->dev, SPM_BASE, 0x1000);
+	c->btif = devm_ioremap(&pdev->dev, BTIF_BASE, 0x1000);
+	if (!c->mcu || !c->wifi || !c->rgu || !c->top_infra || !c->spm || !c->btif)
+		return -ENOMEM;
+
+	rmem_np = of_find_compatible_node(NULL, NULL, "mediatek,consys-reserve-memory");
+	if (rmem_np) {
+		rmem = of_reserved_mem_lookup(rmem_np);
+		of_node_put(rmem_np);
+		if (rmem) {
+			c->emi_phys = rmem->base;
+			c->emi_size = rmem->size;
+			c->emi_virt = devm_ioremap(&pdev->dev, c->emi_phys, c->emi_size);
+			dev_info(&pdev->dev, "reserved EMI %#llx+%#zx\n",
+				 (unsigned long long)c->emi_phys, c->emi_size);
+		}
+	}
+
+	platform_set_drvdata(pdev, c);
+	g_consys = c;
+
+	ret = sysfs_create_groups(&pdev->dev.kobj, consys_groups);
+	if (ret)
+		return ret;
+
+	dev_info(&pdev->dev, "MT8163 CONSYS driver ready\n");
+	return 0;
+}
+
+static const struct of_device_id mt8163_consys_of_match[] = {
+	{ .compatible = "mediatek,mt8163-consys" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, mt8163_consys_of_match);
+
+static struct platform_driver mt8163_consys_driver = {
+	.probe = mt8163_consys_probe,
+	.driver = {
+		.name = "mt8163-consys",
+		.of_match_table = mt8163_consys_of_match,
+	},
+};
+builtin_platform_driver(mt8163_consys_driver);
+
+MODULE_DESCRIPTION("MediaTek MT8163 CONSYS/BTIF/STP/WMT driver");
+MODULE_LICENSE("GPL");

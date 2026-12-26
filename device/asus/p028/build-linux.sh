@@ -76,6 +76,13 @@ if ! grep -q panel-asus-p028 "$KERNEL/drivers/gpu/drm/panel/Makefile"; then
 		>> "$KERNEL/drivers/gpu/drm/panel/Makefile"
 fi
 
+cp "$ROOT/soc/mediatek/mt8163/consys/mt8163-consys.c" \
+   "$KERNEL/drivers/soc/mediatek/"
+if ! grep -q mt8163-consys "$KERNEL/drivers/soc/mediatek/Makefile"; then
+	echo 'obj-$(CONFIG_ARCH_MEDIATEK) += mt8163-consys.o' \
+		>> "$KERNEL/drivers/soc/mediatek/Makefile"
+fi
+
 cp "$ROOT/soc/mediatek/mt8163/mt8163.dtsi" \
    "$ROOT/device/asus/p028/linux/mt8163-asus-p028.dts" \
    "$KERNEL/arch/arm64/boot/dts/mediatek/"
