@@ -198,7 +198,7 @@ diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/tiny/mt6739
  	spin_lock_irq(&crtc->dev->event_lock);
  	if (drm_crtc_vblank_get(crtc) == 0)
  		drm_crtc_arm_vblank_event(crtc, event);
-@@ -495,10 +502,28 @@
+@@ -495,11 +502,28 @@
  	spin_unlock_irq(&crtc->dev->event_lock);
  }
  
@@ -222,7 +222,7 @@ diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/tiny/mt6739
  					  struct drm_atomic_state *state)
  {
  	struct mt6739_ovl_drm *ovl = to_ovl_drm(crtc->dev);
-+
+ 
 +	mt6739_ovl_apply_mode_vfp(ovl, &crtc->state->adjusted_mode);
  	mt6739_dsi_panel_enable(ovl->dsi_panel);
  	drm_crtc_vblank_on(crtc);

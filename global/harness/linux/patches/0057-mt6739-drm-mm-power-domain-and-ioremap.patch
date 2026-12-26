@@ -9,7 +9,7 @@ diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/tiny/mt6739
  #include <linux/pm_runtime.h>
  #include <linux/soc/mediatek/mt6739-mdp.h>
  #include "mt6739_dsi_panel.h"
-@@ -84,6 +85,37 @@
+@@ -84,6 +85,36 @@
  #define OVL_CON_RGB_SWAP	BIT(25)
  #define OVL_CONST_BLEND		BIT(28)
  
@@ -54,12 +54,12 @@ diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/tiny/mt6739
  	struct clk_bulk_data *clks;
  	int num_clks;
  	int irq;
-@@ -539,7 +572,15 @@
+@@ -539,8 +572,15 @@
  					   struct drm_atomic_state *state)
  {
  	struct mt6739_ovl_drm *ovl = to_ovl_drm(crtc->dev);
 +	struct drm_pending_vblank_event *event = crtc->state->event;
-+
+ 
  	drm_crtc_vblank_off(crtc);
 +	if (event) {
 +		crtc->state->event = NULL;
@@ -103,8 +103,8 @@ diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/tiny/mt6739
  	platform_set_drvdata(pdev, ovl);
  	ovl->hw_powered = true;
  	device_create_file(dev, &dev_attr_panel_reinit);
-@@ -942,107 +995,97 @@
- };
+@@ -942,81 +995,90 @@
+ MODULE_DEVICE_TABLE(of, mt6739_ovl_of_match);
  
  struct mt6739_disp_reg_save {
 -	u32 phys;
@@ -227,7 +227,7 @@ diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/tiny/mt6739
  	int ret;
  
  	if (ovl->hw_powered)
-@@ -1052,18 +1095,15 @@
+@@ -1052,19 +1095,16 @@
  	if (ret)
  		dev_warn(ovl->drm.dev, "OVL0 clk_bulk_prepare_enable failed: %d\n", ret);
  
@@ -250,7 +250,7 @@ diff --git a/drivers/gpu/drm/tiny/mt6739_ovl_kms.c b/drivers/gpu/drm/tiny/mt6739
  	ovl->hw_powered = true;
  }
  
-@@ -1072,7 +1112,7 @@
+@@ -1072,6 +1112,6 @@
  	struct mt6739_ovl_drm *ovl = dev_get_drvdata(dev);
  
  	if (ovl->hw_powered)

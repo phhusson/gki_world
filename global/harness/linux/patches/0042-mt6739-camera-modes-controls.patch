@@ -291,14 +291,6 @@
  		goto err_ctrl;
 --- a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c
 +++ b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera.c
-@@ -27,6 +27,7 @@
- #include <linux/of.h>
- #include <linux/of_address.h>
- #include <linux/platform_device.h>
-+#include <linux/iommu.h>
- #include <linux/pm_runtime.h>
- #include <linux/regulator/consumer.h>
- #include <linux/kthread.h>
 @@ -158,6 +159,58 @@
  	{0x2a, 0x08}, {0x2b, 0x06}, {0xfe, 0x00},
  };
@@ -395,65 +387,6 @@
  	ret |= cam_i2c_write(c, GC2385_REG_CTRL_MODE, GC2385_MODE_STREAM);
  	ret |= cam_i2c_write(c, GC2385_REG_PAGE, 0x00);
  	if (ret)
-@@ -374,12 +448,14 @@
- 		}
- 	}
- 
--	/* Keep CAMSV DMA on physical addresses (LARB2 MMU bypass). */
--	for (i = 0; i < 32; i++)
--		writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
--		       c->larb2 + LARB2_NON_SEC_CON(i));
--	writel(0, c->larb2 + LARB2_MMU_EN);
--	writel(0, c->larb2 + LARB2_MMU_EN_ALT);
-+	/* Keep CAMSV DMA on physical addresses only when not attached to M4U. */
-+	if (!iommu_get_domain_for_dev(c->dev)) {
-+		for (i = 0; i < 32; i++)
-+			writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
-+			       c->larb2 + LARB2_NON_SEC_CON(i));
-+		writel(0, c->larb2 + LARB2_MMU_EN);
-+		writel(0, c->larb2 + LARB2_MMU_EN_ALT);
-+	}
- 	writel(1, c->larb2 + LARB2_SW_FLAG);
- 
- 	/* Sensor held in reset/power-down while the rails come up. */
-@@ -634,11 +710,13 @@
- 			cam_read_id(c);
- 	}
- 
--	for (u32 i = 0; i < 32; i++)
--		writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
--		       c->larb2 + LARB2_NON_SEC_CON(i));
--	writel(0, c->larb2 + LARB2_MMU_EN);
--	writel(0, c->larb2 + LARB2_MMU_EN_ALT);
-+	if (!iommu_get_domain_for_dev(c->dev)) {
-+		for (u32 i = 0; i < 32; i++)
-+			writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
-+			       c->larb2 + LARB2_NON_SEC_CON(i));
-+		writel(0, c->larb2 + LARB2_MMU_EN);
-+		writel(0, c->larb2 + LARB2_MMU_EN_ALT);
-+	}
- 	writel(1, c->larb2 + LARB2_SW_FLAG);
- 
- 	ret = cam_camsv_reset(c);
-@@ -743,11 +821,13 @@
- 			cam_read_id(c);
- 	}
- 
--	for (u32 i = 0; i < 32; i++)
--		writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
--		       c->larb2 + LARB2_NON_SEC_CON(i));
--	writel(0, c->larb2 + LARB2_MMU_EN);
--	writel(0, c->larb2 + LARB2_MMU_EN_ALT);
-+	if (!iommu_get_domain_for_dev(c->dev)) {
-+		for (u32 i = 0; i < 32; i++)
-+			writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
-+			       c->larb2 + LARB2_NON_SEC_CON(i));
-+		writel(0, c->larb2 + LARB2_MMU_EN);
-+		writel(0, c->larb2 + LARB2_MMU_EN_ALT);
-+	}
- 	writel(1, c->larb2 + LARB2_SW_FLAG);
- 
- 	ret = cam_camsv_reset(c);
 @@ -761,12 +841,18 @@
  	writel(CAMSV_TG_PATH_CFG_VAL, b + CAMSV_TG_PATH_CFG);
  	writel(CAMSV_TG_SEN_MODE_VAL & ~0x1, b + CAMSV_TG_SEN_MODE);
@@ -593,14 +526,6 @@
  		};
 --- a/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c
 +++ b/drivers/media/platform/mediatek/mt6739-camera/mt6739-camera-gc5025.c
-@@ -26,6 +26,7 @@
- #include <linux/of.h>
- #include <linux/of_address.h>
- #include <linux/platform_device.h>
-+#include <linux/iommu.h>
- #include <linux/pm_runtime.h>
- #include <linux/regulator/consumer.h>
- #include <linux/kthread.h>
 @@ -175,7 +176,67 @@
  	{0x15, 0x00}, {0x16, 0x09}, {0x18, 0x0a}, {0x21, 0x10},
  	{0x22, 0x05}, {0x23, 0x20}, {0x24, 0x02}, {0x25, 0x20},
@@ -706,65 +631,6 @@
  	if (ret)
  		dev_err(c->dev, "sensor stream on failed: %d\n", ret);
  	return ret;
-@@ -398,12 +481,14 @@
- 		}
- 	}
- 
--	/* Keep CAMSV DMA on physical addresses (LARB2 MMU bypass). */
--	for (i = 0; i < 32; i++)
--		writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
--		       c->larb2 + LARB2_NON_SEC_CON(i));
--	writel(0, c->larb2 + LARB2_MMU_EN);
--	writel(0, c->larb2 + LARB2_MMU_EN_ALT);
-+	/* Keep CAMSV DMA on physical addresses only when not attached to M4U. */
-+	if (!iommu_get_domain_for_dev(c->dev)) {
-+		for (i = 0; i < 32; i++)
-+			writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
-+			       c->larb2 + LARB2_NON_SEC_CON(i));
-+		writel(0, c->larb2 + LARB2_MMU_EN);
-+		writel(0, c->larb2 + LARB2_MMU_EN_ALT);
-+	}
- 	writel(1, c->larb2 + LARB2_SW_FLAG);
- 
- 	/* Sensor held in reset/power-down while the rails come up. */
-@@ -658,11 +743,13 @@
- 			cam_read_id(c);
- 	}
- 
--	for (u32 i = 0; i < 32; i++)
--		writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
--		       c->larb2 + LARB2_NON_SEC_CON(i));
--	writel(0, c->larb2 + LARB2_MMU_EN);
--	writel(0, c->larb2 + LARB2_MMU_EN_ALT);
-+	if (!iommu_get_domain_for_dev(c->dev)) {
-+		for (u32 i = 0; i < 32; i++)
-+			writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
-+			       c->larb2 + LARB2_NON_SEC_CON(i));
-+		writel(0, c->larb2 + LARB2_MMU_EN);
-+		writel(0, c->larb2 + LARB2_MMU_EN_ALT);
-+	}
- 	writel(1, c->larb2 + LARB2_SW_FLAG);
- 
- 	ret = cam_camsv_reset(c);
-@@ -766,11 +853,13 @@
- 			cam_read_id(c);
- 	}
- 
--	for (u32 i = 0; i < 32; i++)
--		writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
--		       c->larb2 + LARB2_NON_SEC_CON(i));
--	writel(0, c->larb2 + LARB2_MMU_EN);
--	writel(0, c->larb2 + LARB2_MMU_EN_ALT);
-+	if (!iommu_get_domain_for_dev(c->dev)) {
-+		for (u32 i = 0; i < 32; i++)
-+			writel(readl(c->larb2 + LARB2_NON_SEC_CON(i)) & ~BIT(0),
-+			       c->larb2 + LARB2_NON_SEC_CON(i));
-+		writel(0, c->larb2 + LARB2_MMU_EN);
-+		writel(0, c->larb2 + LARB2_MMU_EN_ALT);
-+	}
- 	writel(1, c->larb2 + LARB2_SW_FLAG);
- 
- 	ret = cam_camsv_reset(c);
 @@ -784,12 +873,18 @@
  	writel(CAMSV_TG_PATH_CFG_VAL, b + CAMSV_TG_PATH_CFG);
  	writel(CAMSV_TG_SEN_MODE_VAL & ~0x1, b + CAMSV_TG_SEN_MODE);
