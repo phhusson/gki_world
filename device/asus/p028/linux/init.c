@@ -20,6 +20,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +31,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -88,15 +91,97 @@ static void find_udc(char *buf, size_t len)
 	closedir(d);
 }
 
-static void setup_acm_gadget(const char *udc)
+static volatile sig_atomic_t g_adbd_stop;
+
+static void on_sigterm(int sig)
+{
+	(void)sig;
+	g_adbd_stop = 1;
+}
+
+static void adbd_supervisor(const char *serial, int pfd[2])
+{
+	signal(SIGTERM, on_sigterm);
+	signal(SIGPIPE, SIG_DFL);
+	setenv("GKIW_ADBD_SERIAL", serial, 1);
+	setenv("GKIW_ADBD_SHELL", "/bin/sh", 1);
+	setenv("PATH", "/bin:/sbin:/usr/bin:/usr/sbin", 1);
+	close(pfd[0]);
+
+	while (!g_adbd_stop) {
+		char fdstr[16];
+		pid_t pid;
+		int status = 0;
+
+		snprintf(fdstr, sizeof(fdstr), "%d", pfd[1]);
+		pid = fork();
+		if (pid == 0) {
+			execl("/bin/gkiw-adbd", "gkiw-adbd", fdstr,
+			      (char *)NULL);
+			_exit(127);
+		}
+		if (pid < 0) {
+			sleep(1);
+			continue;
+		}
+		while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+			if (g_adbd_stop) {
+				kill(pid, SIGTERM);
+				waitpid(pid, &status, 0);
+				break;
+			}
+		}
+		if (g_adbd_stop)
+			break;
+		log_msg("gkiw-p028: gkiw-adbd exited, restarting\n");
+		sleep(1);
+	}
+	_exit(0);
+}
+
+static int start_adbd(const char *serial, pid_t *sup_out)
+{
+	int pfd[2], r;
+	struct pollfd p;
+	char byte;
+	ssize_t n;
+	pid_t sup;
+
+	*sup_out = -1;
+	if (pipe(pfd))
+		return -1;
+	sup = fork();
+	if (sup == 0) {
+		adbd_supervisor(serial, pfd);
+		_exit(127);
+	}
+	close(pfd[1]);
+	if (sup < 0) {
+		close(pfd[0]);
+		return -1;
+	}
+	*sup_out = sup;
+
+	p.fd = pfd[0];
+	p.events = POLLIN;
+	r = poll(&p, 1, 3000);
+	n = r > 0 ? read(pfd[0], &byte, 1) : 0;
+	close(pfd[0]);
+	return n == 1 ? 0 : -1;
+}
+
+static int setup_usb_gadget(const char *udc)
 {
 	const char *g = "/sys/kernel/config/usb_gadget/g1";
+	const char *serial = "p028-linux";
+	int ffs_ok = 0;
+	pid_t sup = -1;
 	char path[256];
 	int rc;
 
 	mkdir(g, 0755);
 	write_file("/sys/kernel/config/usb_gadget/g1/idVendor", "0x18d1\n");
-	write_file("/sys/kernel/config/usb_gadget/g1/idProduct", "0xd001\n");
+	write_file("/sys/kernel/config/usb_gadget/g1/idProduct", "0x4ee7\n");
 	write_file("/sys/kernel/config/usb_gadget/g1/bcdDevice", "0x0100\n");
 	write_file("/sys/kernel/config/usb_gadget/g1/bcdUSB", "0x0200\n");
 
@@ -111,16 +196,43 @@ static void setup_acm_gadget(const char *udc)
 	mkdir("/sys/kernel/config/usb_gadget/g1/configs/c.1", 0755);
 	mkdir("/sys/kernel/config/usb_gadget/g1/configs/c.1/strings/0x409", 0755);
 	write_file("/sys/kernel/config/usb_gadget/g1/configs/c.1/strings/0x409/configuration",
-		   "acm\n");
+		   "adb\n");
 	write_file("/sys/kernel/config/usb_gadget/g1/configs/c.1/MaxPower", "500\n");
 
-	mkdir("/sys/kernel/config/usb_gadget/g1/functions/acm.usb0", 0755);
-	rc = symlink("/sys/kernel/config/usb_gadget/g1/functions/acm.usb0",
-		     "/sys/kernel/config/usb_gadget/g1/configs/c.1/acm.usb0");
-	(void)rc;
+	mkdir("/dev/usb-ffs", 0755);
+	mkdir("/dev/usb-ffs/adb", 0755);
+	mkdir("/sys/kernel/config/usb_gadget/g1/functions/ffs.adb", 0755);
+	if (mount("adb", "/dev/usb-ffs/adb", "functionfs", 0, NULL) == 0 &&
+	    access("/bin/gkiw-adbd", X_OK) == 0) {
+		rc = symlink("/sys/kernel/config/usb_gadget/g1/functions/ffs.adb",
+			     "/sys/kernel/config/usb_gadget/g1/configs/c.1/ffs.adb");
+		(void)rc;
+		if (start_adbd(serial, &sup) == 0) {
+			ffs_ok = 1;
+			log_msg("gkiw-p028: adbd ready (18d1:4ee7)\n");
+		} else {
+			unlink("/sys/kernel/config/usb_gadget/g1/configs/c.1/ffs.adb");
+			if (sup > 0) {
+				kill(sup, SIGTERM);
+				waitpid(sup, NULL, 0);
+			}
+			log_msg("gkiw-p028: adbd failed, falling back to ACM\n");
+		}
+	}
+
+	if (!ffs_ok) {
+		write_file("/sys/kernel/config/usb_gadget/g1/idProduct", "0xd001\n");
+		write_file("/sys/kernel/config/usb_gadget/g1/configs/c.1/strings/0x409/configuration",
+			   "acm\n");
+		mkdir("/sys/kernel/config/usb_gadget/g1/functions/acm.usb0", 0755);
+		rc = symlink("/sys/kernel/config/usb_gadget/g1/functions/acm.usb0",
+			     "/sys/kernel/config/usb_gadget/g1/configs/c.1/acm.usb0");
+		(void)rc;
+	}
 
 	snprintf(path, sizeof(path), "%s/UDC", g);
 	write_file(path, udc);
+	return ffs_ok;
 }
 
 static void wdt_init(void)
@@ -391,12 +503,30 @@ int main(void)
 	mkdir("/proc", 0755);
 	mkdir("/sys", 0755);
 	mkdir("/dev", 0755);
+	mkdir("/tmp", 1777);
+	mkdir("/run", 0755);
 	mount("proc", "/proc", "proc", 0, NULL);
 	mount("sysfs", "/sys", "sysfs", 0, NULL);
 	mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+	mkdir("/dev/pts", 0755);
+	mount("devpts", "/dev/pts", "devpts", 0, NULL);
+	mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
+	mount("tmpfs", "/run", "tmpfs", 0, NULL);
 	mount("configfs", "/sys/kernel/config", "configfs", 0, NULL);
 	mount("pstore", "/sys/fs/pstore", "pstore", 0, NULL);
 	mount("debugfs", "/sys/kernel/debug", "debugfs", 0, NULL);
+
+	if (access("/bin/busybox", X_OK) == 0) {
+		pid_t p = fork();
+
+		if (p == 0) {
+			execl("/bin/busybox", "busybox", "--install", "-s",
+			      "/bin", (char *)NULL);
+			_exit(127);
+		}
+		if (p > 0)
+			waitpid(p, NULL, 0);
+	}
 
 	wdt_init();
 	log_msg("gkiw-p028: PID 1 started!\n");
@@ -413,8 +543,12 @@ int main(void)
 	log_msg(line);
 
 	if (udc[0]) {
-		setup_acm_gadget(udc);
-		log_msg("gkiw-p028: ACM gadget bound\n");
+		if (setup_usb_gadget(udc)) {
+			log_msg("gkiw-p028: USB gadget bound (adb)\n");
+			for (;;)
+				waitpid(-1, NULL, 0), sleep(1);
+		}
+		log_msg("gkiw-p028: USB gadget bound (acm fallback)\n");
 	}
 
 	serve_acm();

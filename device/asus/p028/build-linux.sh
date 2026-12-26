@@ -75,8 +75,28 @@ $KBUILD -j"$JOBS" Image mediatek/mt8163-asus-p028.dtb
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-mkdir -p "$TMP/root/dev" "$TMP/root/proc" "$TMP/root/sys"
+mkdir -p "$TMP/root/dev" "$TMP/root/proc" "$TMP/root/sys" \
+	"$TMP/root/bin" "$TMP/root/lib" "$TMP/root/tmp" "$TMP/root/run" \
+	"$TMP/root/etc"
 "$CC" -static -O2 -s -o "$TMP/root/init" "$ROOT/device/asus/p028/linux/init.c"
+"$CC" -static -O2 -s -o "$TMP/root/bin/gkiw-adbd" \
+	"$ROOT/global/harness/linux/adbd.c"
+if [ -x "$ROOT/.bootloader/alpine-root/bin/busybox" ]; then
+	cp "$ROOT/.bootloader/alpine-root/bin/busybox" "$TMP/root/bin/busybox"
+	cp -a "$ROOT/.bootloader/alpine-root/lib/ld-musl-aarch64.so.1" \
+	      "$ROOT/.bootloader/alpine-root/lib/libc.musl-aarch64.so.1" \
+	      "$TMP/root/lib/"
+	for cmd in sh ash ls cat echo sleep uname dmesg devmem mount umount mkdir \
+		   rm cp mv ln chmod chown grep sed awk head tail cut tr wc \
+		   find xargs ps kill top free df du id whoami hostname pwd \
+		   env export test printf true false which readlink realpath \
+		   xxd hexdump od dd tee sort uniq diff stat touch date; do
+		ln -sf busybox "$TMP/root/bin/$cmd"
+	done
+fi
+"$CC" -static -O2 -s -o "$TMP/root/bin/pet" "$ROOT/device/asus/p028/linux/wdt.c"
+ln -sf pet "$TMP/root/bin/wdt-reboot"
+chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-adbd" "$TMP/root/bin/pet"
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$TMP/initramfs.cpio.gz"
 
