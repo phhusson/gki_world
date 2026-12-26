@@ -233,6 +233,12 @@ Working:
     all **7/7** NoC fabrics and **3/3** clock controllers natively
     `state_synced: 1`, `INT_MAX` count `0`): **`186.0 mA` @ `4.225 V`
     (`0.79 W`)**.
+  - **Settled blanked USB-inhibited idle over WiFi ADB**
+    (`/tmp/pro1-nosync-wifi.img`, `venus.mdt` + `0017`, `0016` removed,
+    `wlan0` connected, all 3 remoteprocs running, `pet-wdt` every 1 s):
+    after the post-boot burst subsided (`s=10–30 s`), uncapped idle settled
+    at **`117.2–118.2 mA` @ `4.229–4.230 V` (`0.496–0.500 W`)**; capped at
+    `300 MHz`, **`115.7 mA` @ `4.228 V` (`0.489 W`)**.
   - Fixed `1e40000.ipa` idle hold (`0017-net-ipa-release-uc-power-on-modem-running.patch`):
     `ipa_uc_power()` took a proxy `pm_runtime_get_sync()` on
     `QCOM_SSR_BEFORE_POWERUP` and only dropped it on
