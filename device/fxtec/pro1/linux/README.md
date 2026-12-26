@@ -63,7 +63,8 @@ The SoC layer also carries MSM8998 display and audio fixes:
 The CPRh/OSM cpufreq nodes are enabled (`qcom-cpufreq-hw` + `qcom-cpr3` +
 `qcom_spm` for L2 SAW4 AVS).
 
-The SMB138X charger has no mainline driver.
+The SMB1381 parallel charger (`0x08` on `blsp2_i2c1`) is monitored read-only
+via `0008-power-supply-add-qcom-smb138x.patch`.
 
 ## Build
 
@@ -132,7 +133,7 @@ Working:
   verified `low` closed → `high` open), and `keyboard-leds`
   (`white:kbd_backlight`, `yellow:capslock`);
 - I2C inventory: `c179000` empty, `c17a000` NFC + AW9523B, `c1b5000`
-  SMB138X (`0x08`/`0x09`, no mainline driver) + Goodix;
+  SMB1381 (`0x08`, `qcom-smb138x`) + Goodix (`0x14`);
 - QMI over QRTR (`CONFIG_QRTR` + `CONFIG_QRTR_SMD`) — the Q6V5 and ath10k
   QMI handle errors are gone;
 - MSS, ADSP and SLPI boot from the monolithic
@@ -145,10 +146,62 @@ Working:
   enabling `CONFIG_ARM_SMMU` (plus `CONFIG_MSM_GPUCC_8998`/`CONFIG_MSM_MMCC_8998`
   so all three SMMUs `16c0000`/`5040000`/`cd00000` probe cleanly),
   `CONFIG_QCOM_PD_MAPPER` (`msm/modem/wlan_pd`), `tqftpserv` (QRTR service
-  `4096` serving `/readonly/firmware/image/wlanmdsp.mbn`), and keeping
-  `msm8998.dtsi`'s `qcom,no-msa-ready-indicator` on `&wifi` brings up
-  `WLAN.HL.1.0-01521-QCAHLSWMTPLZ-1` and `wlan0`; verified live 2.4 GHz and
-  5 GHz SSID scan via `iw dev wlan0 scan`.
+  `4096` serving `/readonly/firmware/image/wlanmdsp.mbn`), `diag-router`
+  (from `device/freebox/fbx7hd/linux/diag-router.c`, preventing the ~3–8 s
+  `DOG_HB` starvation crash on `wlan0` up), signed `regulatory.db(.p7s)`,
+  and keeping `msm8998.dtsi`'s `qcom,no-msa-ready-indicator` on `&wifi`
+  brings up `WLAN.HL.1.0-01521-QCAHLSWMTPLZ-1` and `wlan0`; verified live
+  5 GHz WPA2 association (`SFR_E908`, `5180 MHz`, `alpha2=FR`,
+  `PTK=CCMP GTK=CCMP`), DHCP lease (`192.168.1.149/24`), `ping` to gateway
+  (0% loss, `13.6–19.8 ms`), and WiFi ADB (`gkiw-adbd --tcp 5555`) past
+  `249 s` uptime with zero `DOG_HB`, `err_qdi`, or SMMU faults.
+- Modem QMI & GNSS (`4080000.remoteproc`, QRTR node `0`): verified live
+  responses from `DMS` (`0x02`, `"QUALCOMM INCORPORATED"`,
+  `8998.AT.2.0.c4-01010-1911281020`, `LPM` mode), `UIM` (`0x0b`, 2 absent
+  SIM slots), `NAS` (`0x03`, not registered), `WDS` (`0x01`, disconnected),
+  and `QMI_LOC` (`0x10`, port `77`): `REG_EVENTS` + `START` brings the
+  GNSS engine to `ENGINE_STATE: 1` and streams live `$GPGGA`/`$GPVTG`/
+  `$GPRMC`/`$GPGSA` NMEA sentences at 1 Hz (`eng=1 nmea=37 pos=9` over 10 s
+  indoors, clean `STOP`).
+- IPA v3.1 (`ipa@1e40000`, `qcom,msm8998-ipa`, `CONFIG_QCOM_IPA=y`,
+  `soc/qcom/msm8998/linux/patches/0014-arm64-dts-qcom-msm8998-ipa.patch`):
+  binds to `anoc2_smmu` (IOMMU group 0), `RPM_SMD_IPA_CLK`, SMD-RPM
+  interconnects (`memory`/`imem`/`config`), and `smp2p-mpss` entries;
+  verified live: `IPA driver initialized`, `received modem starting/running
+  event`, IRQs `147` (`ipa`), `149` (`ipa-clock-query`), `150`
+  (`ipa-setup-ready`), and active `interconnect_summary` votes (`avg=80000
+  peak=640000` on `memory`/`imem`, `peak=80000` on `config`).  No
+  `ipa-setup-ready` IRQ or `rmnet_ipa0` netdev yet (modem remains in LPM
+  with no SIM and no `ipa_fws.*` blob present on `/mnt/modem/image/`).
+- Unused `1c00000.pcie` / `pcie_phy` disabled in `msm8998-fxtec-pro1.dts`
+  (clears `vdda`/`vddpe-3v3` dummy regulator warnings).
+- Modem RF/online mode (`QMI_DMS` `SET_OP_MODE`): transitions cleanly from
+  `0x05` (LPM) to `0x00` (Online), then hard-resets back to 2ndstage
+  fastboot ~1–2 s later with no `console-ramoops-0` (no SIM).
+- HW RNG (`qrng@793000`): upstream `drivers/char/hw_random/qcom-rng.c` sets
+  `.hwrng_support = false` for `qcom,prng` and `qcom,prng-ee` in v7.3.6
+  (only `qcom,trng` registers an `hwrng`).
+- `cpuidle` & devfreq: verified all 3 idle states active (`WFI`,
+  `cpu-sleep-0-0`, `cpu-sleep-0-1`), `1da4000.ufshc` devfreq (`50–200 MHz`),
+  and `5000000.gpu` devfreq (`257–710 MHz`).
+- Interconnect (`qnoc-msm8998`, SMD-RPM, `CONFIG_INTERCONNECT_QCOM_MSM8998=y`):
+  extracted all 107 nodes across 7 fabrics (`a1noc`, `a2noc`, `bimc`, `cnoc`,
+  `gnoc`, `mnoc`, `snoc`) from stock `ad-hoc-bus` DTS into
+  `drivers/interconnect/qcom/msm8998.c` and
+  `include/dt-bindings/interconnect/qcom,msm8998.h` (globally unique node
+  IDs, `.keep_alive = true`, `NOC_QOS_MODE_INVALID` with no QoS MMIO yet).
+  Wired consumers `ufshc`, `adreno_gpu`, `usb3`, `mdss_mdp`, and `venus` in
+  `msm8998.dtsi`; verified live in
+  `/sys/kernel/debug/interconnect/interconnect_summary` with zero errors
+  (`c901000.display-controller`: `avg=346581 peak=800000` on `mdp0`/`mdp1` →
+  `slv_ebi`; `a8f8800.usb`: `avg=240000 peak=700000` on `usb-ddr` and
+  `peak=40000` on `apps-usb`).
+- CPU bandwidth monitor (`cpu_bwmon`, `qcom,msm8998-bwmon`,
+  `CONFIG_QCOM_ICC_BWMON=y`, `soc/qcom/msm8998/linux/patches/0013-*`):
+  monitors `1008000.pmu` (`GIC_SPI 183`, 12-level OPP table
+  `762000..13763000 kB/s`) and votes dynamically on `apps_proc` → `slv_ebi`
+  (verified live: IRQ `137` firing, `2288000 KB/s` vote in
+  `interconnect_summary`).
 - WCN3990 Bluetooth (`blsp1_uart3` / `qcom,wcn3990-bt` / `hci_qca`, `hci0`):
   downloads `qca/crbtfw21.tlv` + `qca/crnv21.bin` (`.zst` supported via
   `CONFIG_FW_LOADER_COMPRESS_ZSTD`), `QCA SOC Version 0x40010214`,
@@ -229,6 +282,11 @@ Working:
   - `pmi8998-rradc` (`iio:device1`): `usbin_i`, `usbin_v`, `batt_id`,
     `batt`, `pmi8998_skin` (`33.8 °C`), `pmi8998_die` (`39.9 °C`), `chg`
     (`44.1 °C`).
+  - `smb1381-charger` (`qcom-smb138x`, `3-0008` on `blsp2_i2c1`, read-only
+    status driver `0008-power-supply-add-qcom-smb138x.patch`): detected
+    `subtype=0x17 rev=2.1` (`chgr_stat=0x47`, `en=0x01`, `misc=0x03`);
+    exposes `MODEL_NAME=SMB1381`, `STATUS=Not charging`, `HEALTH=Good`,
+    `ONLINE=0`.
 - Hardware crypto: ARMv8 Crypto Extensions (`cbc`/`ccm`/`ctr`/`cts`/`ecb`/
   `essiv`/`gcm`/`rfc4106`/`xctr`/`xts-aes-ce`), `crc32`/`crc32c`, and
   `AF_ALG` userspace crypto APIs (`QCE` remains `BROKEN` upstream in v7.3).
