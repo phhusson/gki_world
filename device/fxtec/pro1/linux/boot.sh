@@ -34,13 +34,24 @@ if [ -x /bin/sns_reg2d ] && [ -f "$FW_DIR/sns.reg" ]; then
 	/bin/sns_reg2d "$FW_DIR/sns.reg" &
 fi
 
-# Start the MSM8998 MSS (hosting WCN3990 WiFi firmware) once rmtfs and
-# tqftpserv have published their QRTR services.
+# Start the MSM8998 MSS (hosting WCN3990 WiFi firmware) once diag-router,
+# rmtfs, and tqftpserv have published their QRTR services.
 for r in /sys/class/remoteproc/remoteproc*; do
 	[ -e "$r/name" ] || continue
 	if [ "$(cat "$r/name" 2>/dev/null)" = "4080000.remoteproc" ]; then
-		(sleep 1; [ "$(cat "$r/state" 2>/dev/null)" = "offline" ] &&
-			echo start > "$r/state" 2>/dev/null) &
+		(
+			i=0
+			while [ "$i" -lt 20 ]; do
+				if grep -q "diag-router: ready" /tmp/diag-router.log 2>/dev/null; then
+					break
+				fi
+				sleep 0.2
+				i=$((i + 1))
+			done
+			sleep 1
+			[ "$(cat "$r/state" 2>/dev/null)" = "offline" ] &&
+				echo start > "$r/state" 2>/dev/null
+		) &
 		break
 	fi
 done
