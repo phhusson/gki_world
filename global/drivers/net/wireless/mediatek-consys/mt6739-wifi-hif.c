@@ -916,6 +916,7 @@ static int wifi_load_firmware(struct mt6739_wifi *w)
 			release_firmware(fw);
 			return -EINVAL;
 		}
+		dev_info(w->dev, "FW sec %u/%u: dest=%#x len=%#x\n", i, nsec, dest, slen);
 		ret = wifi_download_section(w, dest, buf + foff, slen);
 		if (ret) {
 			release_firmware(fw);
@@ -1446,7 +1447,9 @@ int wifi_boot(struct mt6739_wifi *w)
 	 * consys power off/on leaves RX dead. Reuse the running firmware when
 	 * WLAN_READY is already set.
 	 */
-	if ((readl(w->base + HIF_WCIR) &
+	dev_info(w->dev, "wifi_hif_init: enter (dma=%d)\n", mt6739_wifi_use_dma && w->dma_base);
+	if (w->soc->chip_id == WCIR_CHIP_ID_MT8163 ||
+	    (readl(w->base + HIF_WCIR) &
 	     (WCIR_CHIP_ID_MASK | WCIR_WLAN_READY)) !=
 	    (w->soc->chip_id | WCIR_WLAN_READY)) {
 		ret = w->soc->consys_power ? w->soc->consys_power(true) : -ENODEV;

@@ -39,7 +39,7 @@
 #define INFRA_CG0_CLR		0x1084
 #define INFRA_CG1_CLR		0x108c
 #define INFRA_TOPAXI_PROT_EN	0x1220
-#define INFRA_CONN_EMI_MAP	0x1380
+#define INFRA_CONN_EMI_MAP	0x1320	/* MT8163 stock: INFRACFG_AO + 0x320 */
 #define INFRA_CONN_OSC_EN	0x1f00
 
 /* TOPRGU */
@@ -108,7 +108,7 @@ static struct mt8163_consys *g_consys;
 int mt8163_consys_wifi_power(bool on);
 EXPORT_SYMBOL_GPL(mt8163_consys_wifi_power);
 
-static void consys_pmic_on(struct mt8163_consys *c)
+static void __maybe_unused consys_pmic_on(struct mt8163_consys *c)
 {
 	static const struct {
 		const char *name;
@@ -329,8 +329,9 @@ static int consys_power_on(struct mt8163_consys *c)
 		 readl(c->top_infra + INFRA_CONN_EMI_MAP),
 		 readl(c->top_infra + INFRA_CONN_OSC_EN));
 
-	/* 1. Enable MT6323 VCN18/VCN28/VCN33_BT/VCN33_WIFI rails */
-	consys_pmic_on(c);
+	/* 1. Enable MT6323 VCN18/VCN28/VCN33_BT/VCN33_WIFI rails (optional: LK leaves them on) */
+	if (0)
+		consys_pmic_on(c);
 	msleep(5);
 
 	/* 2. Assert CONSYS SW reset (TOPRGU WDT_SWSYSRST bit 12) */
@@ -367,14 +368,17 @@ static int consys_power_on(struct mt8163_consys *c)
 	v = readl(c->top_infra + INFRA_TOPAXI_PROT_EN);
 	writel(v & ~(BIT(2) | BIT(8)), c->top_infra + INFRA_TOPAXI_PROT_EN);
 
-	/* 4. Program CONSYS EMI mapping (ubfx(phys, 21, 13) | 0x2000) */
+	/* 4. Program CONSYS EMI mapping (exact MT8163 stock: 0x10001320) */
 	if (c->emi_phys) {
+		u32 emi = (u32)(((c->emi_phys >> 20) & 0xfff) - 0x400);
+
 		v = readl(c->top_infra + INFRA_CONN_EMI_MAP);
-		v |= ((u32)((c->emi_phys >> 21) & 0x1fff)) | 0x2000u;
+		v |= emi | 0x1000u;
 		writel(v, c->top_infra + INFRA_CONN_EMI_MAP);
-		dev_info(c->dev, "CONSYS EMI phys=%#llx map_reg=%#x\n",
+		dsb(sy);
+		dev_info(c->dev, "CONSYS EMI phys=%#llx map_reg=%#x (wrote %#x)\n",
 			 (unsigned long long)c->emi_phys,
-			 readl(c->top_infra + INFRA_CONN_EMI_MAP));
+			 readl(c->top_infra + INFRA_CONN_EMI_MAP), v);
 	}
 
 	/* 5. Deassert CONSYS SW reset */
@@ -423,6 +427,18 @@ static int consys_power_on(struct mt8163_consys *c)
 			 readl(c->btif + BTIF_LSR), readl(c->mcu + CONSYS_CPUPCR));
 		if (ret < 0)
 			return ret;
+	}
+
+	/* 9. Power on CONSYS DLM/ILM SRAM banks (exact MT8163 stock kernel) */
+	{
+		static const u8 dlm1[] = { 0x01, 0x01, 0x00, 0x01, 0x60, 0x00, 0x10, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00 };
+		static const u8 dlm2[] = { 0x01, 0x01, 0x00, 0x01, 0x60, 0x00, 0x10, 0x80, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x00 };
+		static const u8 dlm3[] = { 0x01, 0x01, 0x00, 0x01, 0x60, 0x00, 0x10, 0x80, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00 };
+
+		wmt_cmd(c, 0x08, dlm1, sizeof(dlm1), evt, sizeof(evt), 2000);
+		wmt_cmd(c, 0x08, dlm2, sizeof(dlm2), evt, sizeof(evt), 2000);
+		wmt_cmd(c, 0x08, dlm3, sizeof(dlm3), evt, sizeof(evt), 2000);
+		dev_info(c->dev, "CONSYS DLM powered on\n");
 	}
 
 	c->powered = true;
