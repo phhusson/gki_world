@@ -226,19 +226,21 @@ Working:
     all **7/7** NoC fabrics and **3/3** clock controllers natively
     `state_synced: 1`, `INT_MAX` count `0`): **`186.0 mA` @ `4.225 V`
     (`0.79 W`)**.
-  - `1e40000.ipa` stays `runtime_status=active` 10 s after boot despite
-    `IPA_AUTOSUSPEND_DELAY=500ms`, holding `ipa_clk` at
-    `clk_enable_count=1, rate=2147483647` (from `clk_smd_rpm_handoff()`)
-    and `80/640 MB/s` across `a2noc`/`snoc`/`imem`/`bimc`/`slv_ebi` while
-    waiting for `ipa-setup-ready`.  Unbinding `1e40000.ipa` drops
-    `mas_a2noc_snoc`, `slv_imem`, `slv_ipa`, and `mas_mnoc_bimc` to `0`
-    and `slv_ebi` (DDR) from `1013/2288 MB/s` to `240/1144 MB/s`.
+  - Fixed `1e40000.ipa` idle hold (`0017-net-ipa-release-uc-power-on-modem-running.patch`):
+    `ipa_uc_power()` took a proxy `pm_runtime_get_sync()` on
+    `QCOM_SSR_BEFORE_POWERUP` and only dropped it on
+    `IPA_UC_RESPONSE_INIT_COMPLETED`; releasing it via
+    `ipa_uc_power_release()` on `QCOM_SSR_AFTER_POWERUP` /
+    `QCOM_SSR_BEFORE_SHUTDOWN` when `!ipa->setup_complete` lets
+    `1e40000.ipa` suspend cleanly (**`runtime_status=suspended`**,
+    **`ipa_clk clk_enable_count=0`**).
   - System suspend (`/sys/power/state`: `freeze mem disk`,
     `mem_sleep`: `[s2idle]`): `echo freeze > /sys/power/state` with
-    `rtc0/wakealarm=+3` enters and exits (`PM: suspend exit` after
-    `0.8 s`), but `4080000.remoteproc` reports `fatal error received:
-    SFR Init: wdog or kernel error suspected` right after resume followed
-    by `qcom_icc_rpm_smd_send slv 0 error -110`.
+    `rtc0/wakealarm=+2` on `/tmp/pro1-ipa-fix.img` enters and exits
+    cleanly (`PM: suspend exit` at `10.026 s`).  With `0017` applied, the
+    post-resume `4080000.remoteproc` crash and `qcom_icc_rpm_smd_send`
+    `-110` timeout are both gone (the modem only reports `fatal error`
+    during `gkiw-wdt`'s later `15.093 s` shutdown).
   - Note: `/sys/kernel/debug/clk/clk_summary` reads cleanly (`588` lines)
     while blanked; the earlier SError in `clk_is_enabled_regmap` occurred
     during `gkiw-wdt` shutdown (`arm-smmu` disabling / `q6v5-mss` fatal
