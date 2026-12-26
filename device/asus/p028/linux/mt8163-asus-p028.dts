@@ -82,6 +82,17 @@
 &i2c0 {
 	status = "okay";
 
+	touchscreen@38 {
+		compatible = "edt,edt-ft5406";
+		reg = <0x38>;
+		interrupt-parent = <&pio>;
+		interrupts = <46 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&pio 45 1>; /* GPIO_ACTIVE_LOW */
+		touchscreen-size-x = <800>;
+		touchscreen-size-y = <1280>;
+		iovcc-supply = <&ldo_vio18>;
+	};
+
 	charger: charger@6b {
 		compatible = "ti,bq25896";
 		reg = <0x6b>;
