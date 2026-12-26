@@ -191,17 +191,32 @@ Working:
   only).
 - Idle power & USB inhibit:
   - Baseline USB-inhibited discharge (`echo 0 > pmi8998-charger/status`,
-    setting `USBIN_SUSPEND_BIT` in `USBIN_CMD_IL`): **`268.6 mA` @
-    `4.216 V` (`1.13 W`)** (floating on USB: `-5.4 mA` @ `4.245 V`).
+    setting `USBIN_SUSPEND_BIT` in `USBIN_CMD_IL`):
+    - **Screen ON**: **`268.6–286.1 mA` @ `4.216 V` (`1.13–1.21 W`)**
+      (floating on USB: `-5.4 mA` @ `4.245 V`).
+    - **Screen BLANKED** (`echo 0 > backlight/brightness` + `echo 4 >
+      fb0/blank`; `display-subsystem`, `display-controller`, `dsi` all
+      `suspended`, `mx` and `cx` drop to `off-0`): **`154.3–159.2 mA` @
+      `4.228–4.229 V` (`0.65–0.67 W`)** before `c4` spikes to
+      `1.50–1.57 GHz` (`249–267 mA`), settling back down (`206.5 mA` at
+      `t=5` as `c0`/`c4` return to `300 MHz`).
   - `cpuidle` spends >88% in deepest states (`cpu0` `cpu-sleep-0-1`:
     `10.37 s`, `cpu4` `cpu-sleep-1-1`: `10.04 s`).
-  - Removed `clk_ignore_unused pd_ignore_unused` from `build-linux.sh`
+  - Dropped `clk_ignore_unused pd_ignore_unused` from `build-linux.sh`
     (verified clean boot on `/tmp/pro1-pm.img`).
-  - Remaining idle hogs: `video_{axi,maxi,ahb,core}_clk`
-    (`406`/`200`/`40`/`19.2 MHz`), `ca00020.camss` clocks, and
-    `gcc_mmss_gpll0_clk` (`600 MHz`).  Note: `USBIN_SUSPEND_BIT` drops
-    USB ADB after ~1–2 s, so multi-sample USB-inhibited sweeps need WiFi
-    ADB.
+  - Fixed Venus probe-failure clock/PM leak (`0015-media-venus-fix-probe-pm-runtime-leak.patch`):
+    gated off all `video_*` clocks (`video_axi_clk` `406 MHz`,
+    `video_maxi_clk` `200 MHz`, `video_ahb_clk` `40 MHz`,
+    `video_core_clk` `19.2 MHz`); `axi_clk_src` and `gcc_mmss_gpll0_clk`
+    dropped `en=3 → en=2`, `ahb_clk_src` dropped `en=4 → en=3`.
+  - Remaining blanked idle blockers: `mmcc` (`c8c0000.clock-controller`)
+    stays at `state_synced: 0` (blocked by `cc00000.video-codec` missing
+    `venus.mdt` in the diag initramfs), and `mdss`, `camss_top`,
+    `video_top`, `bimc_smmu`, and `lpass_core_gdsc` remain `on` in
+    `pm_genpd_summary` even with all child devices `suspended`.
+  - Note: reading `/sys/kernel/debug/clk/clk_summary` after blanking
+    triggers an SError in `clk_is_enabled_regmap` on a powered-off
+    MDSS/DSI clock register.
 - `cpuidle` & devfreq: verified all 3 idle states active (`WFI`,
   `cpu-sleep-0-0`, `cpu-sleep-0-1`), `1da4000.ufshc` devfreq (`50–200 MHz`),
   and `5000000.gpu` devfreq (`257–710 MHz`).
