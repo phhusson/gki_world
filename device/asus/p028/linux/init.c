@@ -1,42 +1,68 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Minimal static PID 1 for initial Asus P028 (MT8163) mainline Linux bringup.
+ * Minimal static PID 1 for Asus P028 (MT8163) mainline Linux bringup.
  *
- * Mounts /proc, /sys, /dev, /sys/kernel/config, records a marker and the UDC
- * list to /dev/kmsg and /dev/pmsg0 (so ramoops captures it even if USB fails),
- * configures a minimal USB configfs ACM gadget if a UDC is present, and waits.
+ * Mounts /proc, /sys, /dev, /sys/kernel/config, binds a USB configfs ACM
+ * gadget (18d1:d001 -> /dev/ttyGS0), and serves a lightweight command loop
+ * with a strictly host-petted TOPRGU watchdog via /dev/mem.
+ *
+ * Supported commands on /dev/ttyGS0 (newline-terminated):
+ *   pet                  kick TOPRGU (0x10007008 <- 0x1971)
+ *   reboot               immediate TOPRGU SWRST (0x10007014 <- 0x1209)
+ *   uname                print kernel release/machine
+ *   dmesg                dump kernel ring buffer (klogctl)
+ *   cat <path>           print file contents
+ *   ls <path>            list directory entries
+ *   peek <addr> [count]  read 32-bit physical words via /dev/mem
+ *   write <path> <val>   write string to a file (sysfs/proc)
  */
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/klog.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
+#include <termios.h>
 #include <unistd.h>
+
+#define MTK_WDT_BASE		0x10007000UL
+#define MTK_WDT_RESTART		0x08
+#define MTK_WDT_SWRST		0x14
+#define WDT_RESTART_KEY		0x1971U
+#define WDT_SWRST_KEY		0x1209U
+
+static volatile uint32_t *g_wdt;
+static int g_mem_fd = -1;
 
 static void log_msg(const char *msg)
 {
 	int fd;
+	ssize_t ignored;
 
 	fd = open("/dev/kmsg", O_WRONLY);
 	if (fd >= 0) {
-		write(fd, msg, strlen(msg));
+		ignored = write(fd, msg, strlen(msg));
 		close(fd);
 	}
 	fd = open("/dev/pmsg0", O_WRONLY);
 	if (fd >= 0) {
-		write(fd, msg, strlen(msg));
+		ignored = write(fd, msg, strlen(msg));
 		close(fd);
 	}
+	(void)ignored;
 }
 
 static int write_file(const char *path, const char *val)
 {
 	int fd = open(path, O_WRONLY | O_TRUNC);
-	int rc;
+	ssize_t rc;
 
 	if (fd < 0)
 		return -errno;
@@ -56,7 +82,7 @@ static void find_udc(char *buf, size_t len)
 	while ((de = readdir(d)) != NULL) {
 		if (de->d_name[0] == '.')
 			continue;
-		snprintf(buf, len, "%s", de->d_name);
+		snprintf(buf, len, "%.127s", de->d_name);
 		break;
 	}
 	closedir(d);
@@ -66,6 +92,7 @@ static void setup_acm_gadget(const char *udc)
 {
 	const char *g = "/sys/kernel/config/usb_gadget/g1";
 	char path[256];
+	int rc;
 
 	mkdir(g, 0755);
 	write_file("/sys/kernel/config/usb_gadget/g1/idVendor", "0x18d1\n");
@@ -88,11 +115,245 @@ static void setup_acm_gadget(const char *udc)
 	write_file("/sys/kernel/config/usb_gadget/g1/configs/c.1/MaxPower", "500\n");
 
 	mkdir("/sys/kernel/config/usb_gadget/g1/functions/acm.usb0", 0755);
-	symlink("/sys/kernel/config/usb_gadget/g1/functions/acm.usb0",
-		"/sys/kernel/config/usb_gadget/g1/configs/c.1/acm.usb0");
+	rc = symlink("/sys/kernel/config/usb_gadget/g1/functions/acm.usb0",
+		     "/sys/kernel/config/usb_gadget/g1/configs/c.1/acm.usb0");
+	(void)rc;
 
 	snprintf(path, sizeof(path), "%s/UDC", g);
 	write_file(path, udc);
+}
+
+static void wdt_init(void)
+{
+	void *p;
+
+	g_mem_fd = open("/dev/mem", O_RDWR | O_SYNC);
+	if (g_mem_fd < 0)
+		return;
+	p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED,
+		 g_mem_fd, MTK_WDT_BASE);
+	if (p != MAP_FAILED)
+		g_wdt = (volatile uint32_t *)p;
+}
+
+static void write_all(int fd, const char *buf, size_t len)
+{
+	size_t off = 0;
+
+	while (off < len) {
+		ssize_t n = write(fd, buf + off, len - off);
+
+		if (n <= 0) {
+			if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
+				usleep(1000);
+				continue;
+			}
+			break;
+		}
+		off += (size_t)n;
+	}
+}
+
+static void reply(int fd, const char *s)
+{
+	write_all(fd, s, strlen(s));
+}
+
+static void cmd_cat(int out, const char *path)
+{
+	int fd = open(path, O_RDONLY);
+	char buf[1024];
+	ssize_t n;
+
+	if (fd < 0) {
+		snprintf(buf, sizeof(buf), "ERR open %s: %d\n", path, errno);
+		reply(out, buf);
+		return;
+	}
+	while ((n = read(fd, buf, sizeof(buf))) > 0)
+		write_all(out, buf, (size_t)n);
+	close(fd);
+	reply(out, "\n");
+}
+
+static void cmd_ls(int out, const char *path)
+{
+	DIR *d = opendir(path);
+	struct dirent *de;
+	char line[300];
+
+	if (!d) {
+		snprintf(line, sizeof(line), "ERR opendir %s: %d\n", path, errno);
+		reply(out, line);
+		return;
+	}
+	while ((de = readdir(d)) != NULL) {
+		if (de->d_name[0] == '.' &&
+		    (de->d_name[1] == '\0' ||
+		     (de->d_name[1] == '.' && de->d_name[2] == '\0')))
+			continue;
+		snprintf(line, sizeof(line), "%s\n", de->d_name);
+		reply(out, line);
+	}
+	closedir(d);
+}
+
+static void cmd_dmesg(int out)
+{
+	int sz = klogctl(10, NULL, 0); /* SYSLOG_ACTION_SIZE_BUFFER */
+	char *buf;
+	int n;
+
+	if (sz <= 0)
+		sz = 65536;
+	buf = malloc((size_t)sz + 1);
+	if (!buf) {
+		reply(out, "ERR oom\n");
+		return;
+	}
+	n = klogctl(3, buf, sz); /* SYSLOG_ACTION_READ_ALL */
+	if (n > 0)
+		write_all(out, buf, (size_t)n);
+	free(buf);
+	reply(out, "\n");
+}
+
+static void cmd_peek(int out, const char *args)
+{
+	unsigned long addr = 0;
+	unsigned int count = 1, i;
+	unsigned long page, off;
+	void *map;
+	char line[128];
+
+	if (g_mem_fd < 0) {
+		reply(out, "ERR no /dev/mem\n");
+		return;
+	}
+	if (sscanf(args, "%lx %u", &addr, &count) < 1) {
+		reply(out, "ERR usage: peek <addr> [count]\n");
+		return;
+	}
+	if (count == 0 || count > 64)
+		count = 1;
+	page = addr & ~0xfffUL;
+	off = addr & 0xfffUL;
+	map = mmap(NULL, 4096, PROT_READ, MAP_SHARED, g_mem_fd, (off_t)page);
+	if (map == MAP_FAILED) {
+		snprintf(line, sizeof(line), "ERR mmap %lx: %d\n", page, errno);
+		reply(out, line);
+		return;
+	}
+	for (i = 0; i < count && (off + i * 4) < 4096; i++) {
+		uint32_t v = *(volatile uint32_t *)((char *)map + off + i * 4);
+
+		snprintf(line, sizeof(line), "%08lx: %08x\n", addr + i * 4, v);
+		reply(out, line);
+	}
+	munmap(map, 4096);
+}
+
+static void handle_cmd(int out, char *cmd)
+{
+	char line[512];
+
+	while (*cmd == ' ' || *cmd == '\t')
+		cmd++;
+	if (!*cmd)
+		return;
+
+	if (!strcmp(cmd, "pet")) {
+		if (g_wdt) {
+			g_wdt[MTK_WDT_RESTART / 4] = WDT_RESTART_KEY;
+			reply(out, "OK pet\n");
+		} else {
+			reply(out, "ERR no wdt\n");
+		}
+	} else if (!strcmp(cmd, "reboot")) {
+		reply(out, "OK reboot\n");
+		if (g_wdt)
+			g_wdt[MTK_WDT_SWRST / 4] = WDT_SWRST_KEY;
+	} else if (!strcmp(cmd, "uname")) {
+		struct utsname u;
+
+		if (uname(&u) == 0) {
+			snprintf(line, sizeof(line), "%s %s %s %s %s\n",
+				 u.sysname, u.nodename, u.release, u.version,
+				 u.machine);
+			reply(out, line);
+		}
+	} else if (!strcmp(cmd, "dmesg")) {
+		cmd_dmesg(out);
+	} else if (!strncmp(cmd, "cat ", 4)) {
+		cmd_cat(out, cmd + 4);
+	} else if (!strncmp(cmd, "ls ", 3)) {
+		cmd_ls(out, cmd + 3);
+	} else if (!strncmp(cmd, "peek ", 5)) {
+		cmd_peek(out, cmd + 5);
+	} else if (!strncmp(cmd, "write ", 6)) {
+		char *sp = strchr(cmd + 6, ' ');
+
+		if (!sp) {
+			reply(out, "ERR usage: write <path> <val>\n");
+		} else {
+			int rc;
+
+			*sp++ = '\0';
+			rc = write_file(cmd + 6, sp);
+			snprintf(line, sizeof(line), "%s %d\n",
+				 rc ? "ERR" : "OK", rc);
+			reply(out, line);
+		}
+	} else {
+		snprintf(line, sizeof(line), "ERR unknown: %s\n", cmd);
+		reply(out, line);
+	}
+	reply(out, "__END__\n");
+}
+
+static void serve_acm(void)
+{
+	struct termios tio;
+	char buf[512];
+	size_t pos = 0;
+	int fd = -1, i;
+
+	for (i = 0; i < 20; i++) {
+		fd = open("/dev/ttyGS0", O_RDWR | O_NOCTTY);
+		if (fd >= 0)
+			break;
+		usleep(200000);
+	}
+	if (fd < 0) {
+		log_msg("gkiw-p028: cannot open /dev/ttyGS0\n");
+		for (;;)
+			sleep(1);
+	}
+
+	if (tcgetattr(fd, &tio) == 0) {
+		cfmakeraw(&tio);
+		tcsetattr(fd, TCSANOW, &tio);
+	}
+
+	log_msg("gkiw-p028: ACM shell ready\n");
+
+	for (;;) {
+		char ch;
+		ssize_t n = read(fd, &ch, 1);
+
+		if (n <= 0) {
+			usleep(5000);
+			continue;
+		}
+		if (ch == '\r' || ch == '\n') {
+			buf[pos] = '\0';
+			if (pos > 0)
+				handle_cmd(fd, buf);
+			pos = 0;
+		} else if (pos + 1 < sizeof(buf)) {
+			buf[pos++] = ch;
+		}
+	}
 }
 
 int main(void)
@@ -109,6 +370,7 @@ int main(void)
 	mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
 	mount("configfs", "/sys/kernel/config", "configfs", 0, NULL);
 
+	wdt_init();
 	log_msg("gkiw-p028: PID 1 started!\n");
 
 	for (i = 0; i < 10; i++) {
@@ -118,7 +380,8 @@ int main(void)
 		sleep(1);
 	}
 
-	snprintf(line, sizeof(line), "gkiw-p028: UDC='%s'\n", udc);
+	snprintf(line, sizeof(line), "gkiw-p028: UDC='%s' wdt=%d\n",
+		 udc, g_wdt ? 1 : 0);
 	log_msg(line);
 
 	if (udc[0]) {
@@ -126,8 +389,6 @@ int main(void)
 		log_msg("gkiw-p028: ACM gadget bound\n");
 	}
 
-	for (;;) {
-		sleep(1);
-		log_msg("gkiw-p028: alive\n");
-	}
+	serve_acm();
+	return 0;
 }
