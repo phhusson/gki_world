@@ -178,9 +178,30 @@ Working:
 - Modem RF/online mode (`QMI_DMS` `SET_OP_MODE`): transitions cleanly from
   `0x05` (LPM) to `0x00` (Online), then hard-resets back to 2ndstage
   fastboot ~1–2 s later with no `console-ramoops-0` (no SIM).
-- HW RNG (`qrng@793000`): upstream `drivers/char/hw_random/qcom-rng.c` sets
-  `.hwrng_support = false` for `qcom,prng` and `qcom,prng-ee` in v7.3.6
-  (only `qcom,trng` registers an `hwrng`).
+- HW RNG (`qrng@793000`): `gcc_prng_ahb_clk` is gated off at boot
+  (`0x00152004 = 0x808a1980`, `BIT(13)=0`; `0x00134004 = 0x00000000`), and
+  upstream `drivers/char/hw_random/qcom-rng.c` sets `.hwrng_support = false`
+  for `qcom,prng` and `qcom,prng-ee` in v7.3.6 (only `qcom,trng` registers
+  an `hwrng`).
+- NoC QoS MMIO (`qnoc-msm8998`): live `rdmem` probe confirmed reading
+  `snoc` QoS at `0x01625000` crashes the SoC (unclocked or TZ-protected).
+  Stock `pro1-stock-0.dts` (`ad-hoc-bus`) shows `a1noc`/`a2noc`/`mnoc`
+  require per-fabric `qcom,node-qos-clks` (and `camss`/`video` GDSCs on
+  `mnoc`), so `msm8998.c` keeps `NOC_QOS_MODE_INVALID` (SMD-RPM voting
+  only).
+- Idle power & USB inhibit:
+  - Baseline USB-inhibited discharge (`echo 0 > pmi8998-charger/status`,
+    setting `USBIN_SUSPEND_BIT` in `USBIN_CMD_IL`): **`268.6 mA` @
+    `4.216 V` (`1.13 W`)** (floating on USB: `-5.4 mA` @ `4.245 V`).
+  - `cpuidle` spends >88% in deepest states (`cpu0` `cpu-sleep-0-1`:
+    `10.37 s`, `cpu4` `cpu-sleep-1-1`: `10.04 s`).
+  - Removed `clk_ignore_unused pd_ignore_unused` from `build-linux.sh`
+    (verified clean boot on `/tmp/pro1-pm.img`).
+  - Remaining idle hogs: `video_{axi,maxi,ahb,core}_clk`
+    (`406`/`200`/`40`/`19.2 MHz`), `ca00020.camss` clocks, and
+    `gcc_mmss_gpll0_clk` (`600 MHz`).  Note: `USBIN_SUSPEND_BIT` drops
+    USB ADB after ~1–2 s, so multi-sample USB-inhibited sweeps need WiFi
+    ADB.
 - `cpuidle` & devfreq: verified all 3 idle states active (`WFI`,
   `cpu-sleep-0-0`, `cpu-sleep-0-1`), `1da4000.ufshc` devfreq (`50–200 MHz`),
   and `5000000.gpu` devfreq (`257–710 MHz`).

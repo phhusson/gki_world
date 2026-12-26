@@ -91,10 +91,13 @@ mkdir -p "$R/bin" "$R/sbin" "$R/usr/bin" "$R/usr/sbin" "$R/lib" "$R/usr/lib" \
 
 "$CC" -static -O2 -s -o "$R/init" "$ROOT/global/harness/linux/init.c"
 "$CC" -static -O2 -s -o "$R/bin/gkiw-adbd" "$ROOT/global/harness/linux/adbd.c"
+"$CC" -static -O2 -s -o "$R/bin/diag-router" "$ROOT/device/freebox/fbx7hd/linux/diag-router.c"
 "$CC" -static -O2 -s -o "$R/bin/rmtfs" "$ROOT/soc/qcom/rmtfs.c"
 "$CC" -static -O2 -s -o "$R/bin/tqftpserv" "$ROOT/device/freebox/fbx7hd/linux/tqftpserv.c"
 "$CC" -static -O2 -s -o "$R/bin/gkiw-bt" "$ROOT/global/harness/linux/gkiw-bt.c"
 "$CC" -static -O2 -s -o "$R/bin/sns_reg2d" "$DEV/linux/sns_reg2d.c"
+cp "$ROOT/device/freebox/fbx7hd/linux/firmware/regulatory.db" "$R/lib/firmware/regulatory.db"
+cp "$ROOT/device/freebox/fbx7hd/linux/firmware/regulatory.db.p7s" "$R/lib/firmware/regulatory.db.p7s"
 cp "$ROOT/global/harness/linux/pet-wdt.sh" "$R/bin/pet-wdt"
 cp "$ROOT/global/harness/linux/logcat.sh" "$R/bin/logcat"
 cp "$ROOT/global/harness/linux/gkiw-wifi-up.sh" "$R/bin/gkiw-wifi-up"
@@ -206,7 +209,7 @@ chmod +x "$R/init" "$R/bin/busybox" "$R/bin/gkiw-adbd" "$R/bin/pet-wdt" \
 (cd "$R" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$OUT/initramfs.cpio.gz"
 
-CMDLINE="ignore_loglevel loglevel=8 nokaslr clk_ignore_unused pd_ignore_unused oops=panic panic=10 watchdog.open_timeout=60 androidboot.serialno=$SERIAL ${EXTRA_CMDLINE:-}"
+CMDLINE="ignore_loglevel loglevel=8 nokaslr oops=panic panic=10 watchdog.open_timeout=60 androidboot.serialno=$SERIAL ${EXTRA_CMDLINE:-}"
 
 GKIW_BOOTIMG_HEADER_SIZE=0 \
 GKIW_BOOTIMG_COMPRESS=gzip \
