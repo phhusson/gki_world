@@ -1,0 +1,184 @@
+diff --git a/drivers/media/i2c/ccs/ccs-core.c b/drivers/media/i2c/ccs/ccs-core.c
+index 3f7162f3d..1564c938f 100644
+--- a/drivers/media/i2c/ccs/ccs-core.c
++++ b/drivers/media/i2c/ccs/ccs-core.c
+@@ -49,6 +49,7 @@ static const struct ccs_module_ident ccs_module_idents[] = {
+ 	CCS_IDENT_L(0x01, 0x022b, -1, "vs6555"),
+ 	CCS_IDENT_L(0x01, 0x022e, -1, "vw6558"),
+ 	CCS_IDENT_L(0x07, 0x7698, -1, "ovm7698"),
++	CCS_IDENT_LQ(0x0b, 0x0045, -1, "imx072", &smiapp_imx072_quirk),
+ 	CCS_IDENT_L(0x0b, 0x4242, -1, "smiapp-003"),
+ 	CCS_IDENT_L(0x0c, 0x208a, -1, "tcm8330md"),
+ 	CCS_IDENT_LQ(0x0c, 0x2134, -1, "tcm8500md", &smiapp_tcm8500md_quirk),
+@@ -1526,6 +1527,13 @@ static int ccs_update_phy_ctrl(struct ccs_sensor *sensor)
+ 	if (!sensor->ccs_limits)
+ 		return 0;
+ 
++	/*
++	 * Legacy SMIA / SMIA++ sensors do not implement the MIPI CCS
++	 * PHY_CTRL_CAPABILITY (0x1600) or PHY_CTRL (0x0808) registers.
++	 */
++	if (!sensor->minfo.ccs_version && !CCS_LIM(sensor, PHY_CTRL_CAPABILITY))
++		return 0;
++
+ 	if (CCS_LIM(sensor, PHY_CTRL_CAPABILITY) &
+ 	    CCS_PHY_CTRL_CAPABILITY_AUTO_PHY_CTL) {
+ 		val = CCS_PHY_CTRL_AUTO;
+diff --git a/drivers/media/i2c/ccs/ccs-quirk.c b/drivers/media/i2c/ccs/ccs-quirk.c
+index e48a4fa1f..96f348cdc 100644
+--- a/drivers/media/i2c/ccs/ccs-quirk.c
++++ b/drivers/media/i2c/ccs/ccs-quirk.c
+@@ -21,7 +21,7 @@ static int ccs_write_addr_8s(struct ccs_sensor *sensor,
+ 	int rval;
+ 
+ 	for (; len > 0; len--, regs++) {
+-		rval = ccs_write_addr(sensor, regs->reg, regs->val);
++		rval = ccs_write_addr(sensor, CCI_REG8(regs->reg), regs->val);
+ 		if (rval < 0) {
+ 			dev_err(&client->dev,
+ 				"error %d writing reg 0x%4.4x, val 0x%2.2x",
+@@ -89,6 +89,132 @@ const struct ccs_quirk smiapp_jt8ew9_quirk = {
+ 	.post_poweron = jt8ew9_post_poweron,
+ };
+ 
++static int imx072_limits(struct ccs_sensor *sensor)
++{
++	/*
++	 * Sony IMX072 (SMIA 1.0, model 0x0045) leaves the VT sys/pix clock
++	 * frequency limit registers at 0 because vt_sys_clk_div (1..1) and
++	 * vt_pix_clk_div (10..10) are fixed. Populate IEEE-754 MHz limits
++	 * matching its PLL_OP range (432..650 MHz -> 43.2..65.0 MHz pix).
++	 */
++	if (!CCS_LIM(sensor, MAX_VT_SYS_CLK_FREQ_MHZ)) {
++		ccs_replace_limit(sensor, CCS_L_MIN_VT_SYS_CLK_FREQ_MHZ, 0,
++				  0x43d80000); /* 432.0 MHz */
++		ccs_replace_limit(sensor, CCS_L_MAX_VT_SYS_CLK_FREQ_MHZ, 0,
++				  0x44228000); /* 650.0 MHz */
++	}
++	if (!CCS_LIM(sensor, MAX_VT_PIX_CLK_FREQ_MHZ)) {
++		ccs_replace_limit(sensor, CCS_L_MIN_VT_PIX_CLK_FREQ_MHZ, 0,
++				  0x42200000); /* 40.0 MHz */
++		ccs_replace_limit(sensor, CCS_L_MAX_VT_PIX_CLK_FREQ_MHZ, 0,
++				  0x42820000); /* 65.0 MHz */
++	}
++
++	/*
++	 * Stock Isp8500_primary_fw_data (0x0d5028) enforces LINE_LENGTH_PCK >=
++	 * 3092 (HBLANK >= 484 pck) and CSensorPrimary sets min VBLANK = 33
++	 * lines (FLL >= 1993). Raw SMIA defaults (HBLANK=20, VBLANK=4) starve
++	 * the analog row-transfer/CDS/ADC timing and freeze pat=0 at 64.
++	 */
++	ccs_replace_limit(sensor, CCS_L_MIN_LINE_BLANKING_PCK, 0, 484);
++	ccs_replace_limit(sensor, CCS_L_MIN_LINE_LENGTH_PCK, 0, 3092);
++	ccs_replace_limit(sensor, CCS_L_MIN_FRAME_BLANKING_LINES, 0, 33);
++	ccs_replace_limit(sensor, CCS_L_MIN_FRAME_LENGTH_LINES, 0, 1993);
++
++	return 0;
++}
++
++static int imx072_post_poweron(struct ccs_sensor *sensor)
++{
++	/*
++	 * Vendor-specific initialization sequence for Sony IMX072 (SMIA 1.0,
++	 * model 0x0045) extracted from ST-Ericsson's Isp8500_primary_fw_data.
++	 * Split into register groups so CSI-2 timing overrides can be skipped.
++	 */
++	static const struct ccs_reg_8 regs_analog[] = {
++		{ 0x300a, 0x80 },
++		{ 0x3014, 0x08 },
++		{ 0x3015, 0x37 },
++		{ 0x301c, 0x01 },
++		{ 0x3031, 0x28 },
++		{ 0x3040, 0x00 },
++		{ 0x3041, 0x60 },
++		{ 0x3051, 0x24 },
++		{ 0x3053, 0x34 },
++		{ 0x3055, 0x3b },
++		{ 0x3057, 0xc0 },
++		{ 0x3060, 0x30 },
++		{ 0x3065, 0x00 },
++		{ 0x30aa, 0x88 },
++		{ 0x30ab, 0x1c },
++		{ 0x30b0, 0x32 },
++		{ 0x30b2, 0x83 },
++		{ 0x30d3, 0x04 },
++	};
++	static const struct ccs_reg_8 regs_adc[] = {
++		{ 0x310e, 0xdd },
++		{ 0x31a4, 0xd8 },
++		{ 0x31a6, 0x17 },
++		{ 0x31ac, 0xcf },
++		{ 0x31ae, 0xf1 },
++		{ 0x31b4, 0xd8 },
++		{ 0x31b6, 0x17 },
++	};
++	static const struct ccs_reg_8 regs_csi[] = {
++		{ 0x3304, 0x05 },
++		{ 0x3305, 0x04 },
++		{ 0x3306, 0x15 },
++		{ 0x3307, 0x02 },
++		{ 0x3308, 0x11 },
++		{ 0x3309, 0x04 },
++		{ 0x330a, 0x05 },
++		{ 0x330b, 0x02 },
++		{ 0x330c, 0x05 },
++		{ 0x330d, 0x04 },
++		{ 0x330e, 0x01 },
++	};
++	static const struct ccs_reg_8 regs_tail[] = {
++		{ 0x3090, 0x02 },
++		{ 0x302b, 0x1e },
++	};
++	int rval;
++
++	rval = ccs_write_addr_8s(sensor, regs_analog, ARRAY_SIZE(regs_analog));
++	if (!rval)
++		rval = ccs_write_addr_8s(sensor, regs_adc, ARRAY_SIZE(regs_adc));
++	if (!rval)
++		rval = ccs_write_addr_8s(sensor, regs_csi, ARRAY_SIZE(regs_csi));
++	if (!rval)
++		rval = ccs_write_addr_8s(sensor, regs_tail, ARRAY_SIZE(regs_tail));
++
++	return rval;
++}
++
++static int imx072_pre_streamon(struct ccs_sensor *sensor)
++{
++	/* Stock Profile 0 (128.6 MHz, 643.2 Mbps/lane): 0x3017=0x40 before PLL + 0x3301=0x04 */
++	static const struct ccs_reg_8 regs_prof0[] = {
++		{ 0x3017, 0x40 },
++		{ 0x0304, 0x00 },
++		{ 0x0305, 0x01 },
++		{ 0x0306, 0x00 },
++		{ 0x0307, 0x43 },
++		{ 0x3016, 0x06 },
++		{ 0x30e8, 0x06 },
++		{ 0x3301, 0x04 },
++		{ 0x3022, 0xc2 },
++		{ 0x3025, 0x09 },
++	};
++
++	return ccs_write_addr_8s(sensor, regs_prof0, ARRAY_SIZE(regs_prof0));
++}
++
++const struct ccs_quirk smiapp_imx072_quirk = {
++	.limits = imx072_limits,
++	.post_poweron = imx072_post_poweron,
++	.pre_streamon = imx072_pre_streamon,
++};
++
+ static int imx125es_post_poweron(struct ccs_sensor *sensor)
+ {
+ 	/* Taken from v02. No idea what the other two are. */
+diff --git a/drivers/media/i2c/ccs/ccs-quirk.h b/drivers/media/i2c/ccs/ccs-quirk.h
+index 392c97109..40200baba 100644
+--- a/drivers/media/i2c/ccs/ccs-quirk.h
++++ b/drivers/media/i2c/ccs/ccs-quirk.h
+@@ -72,6 +72,7 @@ struct ccs_reg_8 {
+ 	 (sensor)->minfo.quirk->flags & _quirk : 0)
+ 
+ extern const struct ccs_quirk smiapp_jt8ev1_quirk;
++extern const struct ccs_quirk smiapp_imx072_quirk;
+ extern const struct ccs_quirk smiapp_imx125es_quirk;
+ extern const struct ccs_quirk smiapp_jt8ew9_quirk;
+ extern const struct ccs_quirk smiapp_tcm8500md_quirk;

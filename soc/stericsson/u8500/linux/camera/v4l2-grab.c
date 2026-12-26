@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/v4l2-subdev.h>
 #include <linux/videodev2.h>
 #include <poll.h>
 #include <stdint.h>
@@ -24,29 +25,60 @@ static uint32_t parse_fourcc(const char *s)
 	return v4l2_fourcc(s[0], s[1], s[2], s[3]);
 }
 
+static void set_subdev_ctrl(const char *subdev, uint32_t id, int val)
+{
+	int sfd = open(subdev, O_RDWR);
+	if (sfd < 0) {
+		perror(subdev);
+		return;
+	}
+	struct v4l2_control c = { .id = id, .value = val };
+	if (ioctl(sfd, VIDIOC_S_CTRL, &c) < 0)
+		fprintf(stderr, "S_CTRL 0x%x=%d on %s failed: %s\n",
+			id, val, subdev, strerror(errno));
+	else
+		printf("CTRL %s 0x%x=%d\n", subdev, id, c.value);
+	close(sfd);
+}
+
 int main(int argc, char **argv)
 {
 	const char *dev = "/dev/video0";
+	const char *subdev = NULL;
 	const char *out_path = "/frame.raw";
 	uint32_t width = 640, height = 480;
 	uint32_t pixfmt = V4L2_PIX_FMT_UYVY;
 	int nframes = 6;
+	int exposure = -1, gain = -1, testpat = -1;
 	int opt;
 
 	setvbuf(stdout, NULL, _IONBF, 0);
 
-	while ((opt = getopt(argc, argv, "d:o:w:h:f:n:")) != -1) {
+	while ((opt = getopt(argc, argv, "d:s:o:w:h:f:n:e:g:t:")) != -1) {
 		switch (opt) {
 		case 'd': dev = optarg; break;
+		case 's': subdev = optarg; break;
 		case 'o': out_path = optarg; break;
 		case 'w': width = (uint32_t)atoi(optarg); break;
 		case 'h': height = (uint32_t)atoi(optarg); break;
 		case 'f': pixfmt = parse_fourcc(optarg); break;
 		case 'n': nframes = atoi(optarg); break;
+		case 'e': exposure = atoi(optarg); break;
+		case 'g': gain = atoi(optarg); break;
+		case 't': testpat = atoi(optarg); break;
 		default:
-			fprintf(stderr, "usage: %s [-d /dev/video0] [-o out] [-w 640] [-h 480] [-f UYVY] [-n 6]\n", argv[0]);
+			fprintf(stderr, "usage: %s [-d /dev/video0] [-s /dev/v4l-subdev0] [-o out] [-w W] [-h H] [-f FOURCC] [-n N] [-e exp] [-g gain] [-t pat]\n", argv[0]);
 			return 1;
 		}
+	}
+
+	if (subdev) {
+		if (exposure >= 0)
+			set_subdev_ctrl(subdev, V4L2_CID_EXPOSURE, exposure);
+		if (gain >= 0)
+			set_subdev_ctrl(subdev, V4L2_CID_ANALOGUE_GAIN, gain);
+		if (testpat >= 0)
+			set_subdev_ctrl(subdev, V4L2_CID_TEST_PATTERN, testpat);
 	}
 
 	int fd = open(dev, O_RDWR);

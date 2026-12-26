@@ -33,10 +33,10 @@ index 57cdd8dc9..e783666aa 100644
  obj-$(CONFIG_VIDEO_OV01A10) += ov01a10.o
 diff --git a/drivers/media/i2c/mt9v115.c b/drivers/media/i2c/mt9v115.c
 new file mode 100644
-index 000000000..845c02192
+index 000000000..4b4e05e0b
 --- /dev/null
 +++ b/drivers/media/i2c/mt9v115.c
-@@ -0,0 +1,927 @@
+@@ -0,0 +1,952 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Aptina/onsemi MT9V115 1/13-inch VGA (640x480) YUV422 SoC CMOS sensor
@@ -130,6 +130,7 @@ index 000000000..845c02192
 +
 +	struct clk *xclk;
 +	struct regulator *vddcsi;
++	struct regulator *vcam;
 +	struct gpio_descs *power_gpios;
 +	struct gpio_desc *standby_gpio;
 +
@@ -301,6 +302,15 @@ index 000000000..845c02192
 +		}
 +	}
 +
++	if (sensor->vcam) {
++		ret = regulator_enable(sensor->vcam);
++		if (ret) {
++			dev_err(dev, "failed to enable vcam: %d\n", ret);
++			goto err_vddcsi;
++		}
++		msleep(2);
++	}
++
 +	if (sensor->power_gpios) {
 +		for (i = 0; i < sensor->power_gpios->ndescs; i++) {
 +			gpiod_set_value_cansleep(sensor->power_gpios->desc[i], 1);
@@ -329,6 +339,9 @@ index 000000000..845c02192
 +		for (i = sensor->power_gpios->ndescs - 1; i >= 0; i--)
 +			gpiod_set_value_cansleep(sensor->power_gpios->desc[i], 0);
 +	}
++	if (sensor->vcam)
++		regulator_disable(sensor->vcam);
++err_vddcsi:
 +	if (sensor->vddcsi)
 +		regulator_disable(sensor->vddcsi);
 +	return ret;
@@ -348,6 +361,9 @@ index 000000000..845c02192
 +		for (i = sensor->power_gpios->ndescs - 1; i >= 0; i--)
 +			gpiod_set_value_cansleep(sensor->power_gpios->desc[i], 0);
 +	}
++
++	if (sensor->vcam)
++		regulator_disable(sensor->vcam);
 +
 +	if (sensor->vddcsi)
 +		regulator_disable(sensor->vddcsi);
@@ -856,6 +872,15 @@ index 000000000..845c02192
 +		else
 +			return dev_err_probe(dev, PTR_ERR(sensor->vddcsi),
 +					     "failed to get vddcsi\n");
++	}
++
++	sensor->vcam = devm_regulator_get_optional(dev, "vcam");
++	if (IS_ERR(sensor->vcam)) {
++		if (PTR_ERR(sensor->vcam) == -ENODEV)
++			sensor->vcam = NULL;
++		else
++			return dev_err_probe(dev, PTR_ERR(sensor->vcam),
++					     "failed to get vcam\n");
 +	}
 +
 +	sensor->power_gpios = devm_gpiod_get_array_optional(dev, "power",

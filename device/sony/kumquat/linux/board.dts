@@ -44,18 +44,13 @@
 		 * and hwmem (0x0a100000..0x0e800000, 71 MiB) in stock iomem.
 		 */
 		issw_hwmem@a000000 {
-			reg = <0x0a000000 0x01000000>;
+			reg = <0x0a000000 0x00800000>;
 			no-map;
 		};
 
-		sia_dma_pool: sia-dma@b000000 {
+		sia_dma_pool: sia-dma@a800000 {
 			compatible = "shared-dma-pool";
-			reg = <0x0b000000 0x01000000>;
-			no-map;
-		};
-
-		hwmem_rest@c000000 {
-			reg = <0x0c000000 0x02800000>;
+			reg = <0x0a800000 0x04000000>;
 			no-map;
 		};
 
@@ -232,6 +227,56 @@
 	};
 
 	/*
+	 * Shared camera module LDO enable chain (board-rio-grande-mmio.c):
+	 * GPIO64 -> 150 us -> GPIO67 -> 110 us -> GPIO65 -> GPIO5 -> 110 us.
+	 * Chained as fixed regulators so front (MT9V115) and rear (IMX072)
+	 * share the rails cleanly via regulator refcounting.
+	 */
+	cam_ldo0_reg: regulator-cam-ldo0 {
+		compatible = "regulator-fixed";
+		regulator-name = "cam-ldo-gpio64";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&gpio2 0 GPIO_ACTIVE_HIGH>; /* GPIO64_F3 */
+		enable-active-high;
+		startup-delay-us = <150>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_ldo_default_mode>;
+	};
+
+	cam_ldo1_reg: regulator-cam-ldo1 {
+		compatible = "regulator-fixed";
+		regulator-name = "cam-ldo-gpio67";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		vin-supply = <&cam_ldo0_reg>;
+		gpio = <&gpio2 3 GPIO_ACTIVE_HIGH>; /* GPIO67_G2 */
+		enable-active-high;
+		startup-delay-us = <110>;
+	};
+
+	cam_ldo2_reg: regulator-cam-ldo2 {
+		compatible = "regulator-fixed";
+		regulator-name = "cam-ldo-gpio65";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		vin-supply = <&cam_ldo1_reg>;
+		gpio = <&gpio2 1 GPIO_ACTIVE_HIGH>; /* GPIO65_F1 */
+		enable-active-high;
+	};
+
+	cam_ldo_reg: regulator-cam-ldo3 {
+		compatible = "regulator-fixed";
+		regulator-name = "cam-ldo-gpio5";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		vin-supply = <&cam_ldo2_reg>;
+		gpio = <&gpio0 5 GPIO_ACTIVE_HIGH>; /* GPIO5_AG6 */
+		enable-active-high;
+		startup-delay-us = <110>;
+	};
+
+	/*
 	 * Dedicated camera sensor I2C bus on GPIO8 (SDA) / GPIO9 (SCL) via
 	 * bit-banged i2c-gpio so I2C2 on GPIO10/11 stays active for sensors,
 	 * backlight, proximity, and flash.
@@ -246,16 +291,34 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&cam_i2c_default_mode>;
 
+		camera@10 {
+			compatible = "nokia,smia";
+			reg = <0x10>;
+			clocks = <&clkout_clk DB8500_CLKOUT_1 DB8500_CLKOUT_SRC_SYSCLK 4>;
+			vcore-supply = <&cam_ldo_reg>;
+			vio-supply = <&ab8500_ldo_ana_reg>;
+			vana-supply = <&cam_ldo_reg>;
+			reset-gpios = <&gpio4 13 GPIO_ACTIVE_LOW>; /* GPIO141_C12 */
+			pinctrl-names = "default";
+			pinctrl-0 = <&cam_back_default_mode>;
+
+			port {
+				imx072_out: endpoint {
+					remote-endpoint = <&sia_csi0_in>;
+					clock-lanes = <0>;
+					data-lanes = <1 2>;
+					link-frequencies = /bits/ 64 <156000000>;
+				};
+			};
+		};
+
 		camera@3d {
 			compatible = "aptina,mt9v115";
 			reg = <0x3d>;
 			clocks = <&clkout_clk DB8500_CLKOUT_2 DB8500_CLKOUT_SRC_SYSCLK 2>;
 			clock-names = "xclk";
 			vddcsi-supply = <&ab8500_ldo_ana_reg>;
-			power-gpios = <&gpio2 0 GPIO_ACTIVE_HIGH>, /* GPIO64_F3 */
-				      <&gpio2 3 GPIO_ACTIVE_HIGH>, /* GPIO67_G2 */
-				      <&gpio2 1 GPIO_ACTIVE_HIGH>, /* GPIO65_F1 */
-				      <&gpio0 5 GPIO_ACTIVE_HIGH>; /* GPIO5_AG6 */
+			vcam-supply = <&cam_ldo_reg>;
 			standby-gpios = <&gpio4 14 GPIO_ACTIVE_HIGH>; /* GPIO142_C11 */
 			pinctrl-names = "default";
 			pinctrl-0 = <&cam_front_default_mode>;
@@ -414,10 +477,26 @@
 			esram34-supply = <&db8500_esram34_reg>;
 			status = "okay";
 
-			port {
-				sia_csi1_in: endpoint {
-					remote-endpoint = <&mt9v115_out>;
-					data-lanes = <1>;
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					sia_csi0_in: endpoint {
+						remote-endpoint = <&imx072_out>;
+						data-lanes = <1 2>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+
+					sia_csi1_in: endpoint {
+						remote-endpoint = <&mt9v115_out>;
+						data-lanes = <1>;
+					};
 				};
 			};
 		};
@@ -870,17 +949,31 @@
 			};
 		};
 
+		cam_ldo_default_mode: cam_ldo_default {
+			kumquat_cfg1 {
+				pins = "GPIO5_AG6", "GPIO64_F3",
+				       "GPIO65_F1", "GPIO67_G2";
+				ste,config = <&gpio_out_lo>;
+			};
+		};
+
+		cam_back_default_mode: cam_back_default {
+			default_mux {
+				function = "clkout";
+				groups = "clkout1_a_1"; /* GPIO227_AH7: 9.6 MHz MCLK */
+			};
+			kumquat_cfg1 {
+				pins = "GPIO141_C12"; /* Primary camera XSHUTDOWN */
+				ste,config = <&gpio_out_lo>;
+			};
+		};
+
 		cam_front_default_mode: cam_front_default {
 			default_mux {
 				function = "clkout";
 				groups = "clkout2_a_1"; /* GPIO228_AJ6: 19.2 MHz MCLK */
 			};
 			kumquat_cfg1 {
-				pins = "GPIO5_AG6", "GPIO64_F3",
-				       "GPIO65_F1", "GPIO67_G2";
-				ste,config = <&gpio_out_lo>;
-			};
-			kumquat_cfg2 {
 				pins = "GPIO142_C11"; /* Secondary camera STANDBY */
 				ste,config = <&gpio_out_hi>;
 			};
