@@ -126,7 +126,7 @@ new file mode 100644
 index 00000000..6a1c8e21
 --- /dev/null
 +++ b/board/mediatek/mt8163/board.c
-@@ -0,0 +1,533 @@
+@@ -0,0 +1,543 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MediaTek MT8163 development second stage.
@@ -297,12 +297,16 @@ index 00000000..6a1c8e21
 +#define I2C_TRANSFER_LEN	0x14
 +#define I2C_TRANSAC_LEN		0x18
 +#define I2C_DELAY_LEN		0x1c
++#define I2C_TIMING		0x20
 +#define I2C_START		0x24
++#define I2C_EXT_CONF		0x28
 +#define I2C_FIFO_ADDR_CLR	0x38
++#define I2C_SOFTRESET		0x50
 +#define I2C_TRANSFER_LEN_AUX	0x6c
 +
 +#define I2C_CTL_RS		BIT(1)
 +#define I2C_CTL_CLK_EXT_EN	BIT(3)
++#define I2C_CTL_DIR_CHANGE	BIT(4)
 +#define I2C_CTL_ACKERR_DET_EN	BIT(5)
 +#define I2C_STAT_COMP		BIT(0)
 +#define I2C_STAT_ACKERR		BIT(1)
@@ -332,9 +336,9 @@ index 00000000..6a1c8e21
 +#define MT6323_PWRAP_WACS2_RDATA	0x1000d0a4
 +#define MT6323_PWRAP_WACS2_VLDCLR	0x1000d0a8
 +
-+#define MT6323_RTC_PDN1		0xe02c
-+#define MT6323_RTC_PROT		0xe036
-+#define MT6323_RTC_WRTGR	0xe03c
++#define MT6323_RTC_PDN1		0x802c
++#define MT6323_RTC_PROT		0x8036
++#define MT6323_RTC_WRTGR	0x803c
 +#define MT6323_RTC_PDN1_FB	BIT(13)
 +
 +static unsigned long gkiw_charger_last_pet;
@@ -352,6 +356,9 @@ index 00000000..6a1c8e21
 +		}
 +	}
 +	writel(I2C_STAT_MASK, i2c + I2C_INTR_STAT);
++	writel(1, i2c + I2C_SOFTRESET);
++	writel(0x1120, i2c + I2C_TIMING);
++	writel(0x8001, i2c + I2C_EXT_CONF);
 +	return -1;
 +}
 +
@@ -359,8 +366,9 @@ index 00000000..6a1c8e21
 +{
 +	void __iomem *i2c = (void __iomem *)MTK_I2C0_BASE;
 +
++	writel(0x8001, i2c + I2C_EXT_CONF);
 +	writel(1, i2c + I2C_FIFO_ADDR_CLR);
-+	writel(0, i2c + I2C_INTR_MASK);
++	writel(I2C_STAT_MASK, i2c + I2C_INTR_MASK);
 +	writel(I2C_STAT_MASK, i2c + I2C_INTR_STAT);
 +	writel(I2C_CTL_ACKERR_DET_EN | I2C_CTL_CLK_EXT_EN, i2c + I2C_CONTROL);
 +	writel((addr << 1), i2c + I2C_SLAVE_ADDR);
@@ -378,10 +386,12 @@ index 00000000..6a1c8e21
 +	void __iomem *i2c = (void __iomem *)MTK_I2C0_BASE;
 +	int ret;
 +
++	writel(0x8001, i2c + I2C_EXT_CONF);
 +	writel(1, i2c + I2C_FIFO_ADDR_CLR);
-+	writel(0, i2c + I2C_INTR_MASK);
++	writel(I2C_STAT_MASK, i2c + I2C_INTR_MASK);
 +	writel(I2C_STAT_MASK, i2c + I2C_INTR_STAT);
-+	writel(I2C_CTL_RS | I2C_CTL_ACKERR_DET_EN | I2C_CTL_CLK_EXT_EN,
++	writel(I2C_CTL_DIR_CHANGE | I2C_CTL_RS |
++	       I2C_CTL_ACKERR_DET_EN | I2C_CTL_CLK_EXT_EN,
 +	       i2c + I2C_CONTROL);
 +	writel((addr << 1), i2c + I2C_SLAVE_ADDR);
 +	writel(1, i2c + I2C_TRANSFER_LEN);
