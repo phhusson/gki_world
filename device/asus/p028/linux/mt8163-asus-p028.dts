@@ -9,6 +9,7 @@
 
 /dts-v1/;
 
+#include <dt-bindings/usb/pd.h>
 #include "mt8163.dtsi"
 
 / {
@@ -91,6 +92,16 @@
 	status = "okay";
 };
 
+&pio {
+	usbc_int_default: usbc-int-default {
+		pins-irq {
+			pinmux = <0x3000>; /* GPIO48 / EINT16 */
+			input-enable;
+			bias-pull-up;
+		};
+	};
+};
+
 &i2c0 {
 	status = "okay";
 
@@ -103,6 +114,25 @@
 		touchscreen-size-x = <800>;
 		touchscreen-size-y = <1280>;
 		iovcc-supply = <&ldo_vio18>;
+	};
+
+	rt1715@4e {
+		compatible = "richtek,rt1715";
+		reg = <0x4e>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&usbc_int_default>;
+		interrupt-parent = <&pio>;
+		interrupts = <16 IRQ_TYPE_LEVEL_LOW>; /* EINT16 = GPIO48 */
+
+		connector {
+			compatible = "usb-c-connector";
+			label = "USB-C";
+			data-role = "device";
+			power-role = "sink";
+			sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM)
+				     PDO_FIXED(9000, 2000, PDO_FIXED_USB_COMM)>;
+			op-sink-microwatt = <2500000>;
+		};
 	};
 
 	charger: charger@6b {
