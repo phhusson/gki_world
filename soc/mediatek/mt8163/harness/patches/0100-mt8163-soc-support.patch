@@ -126,7 +126,7 @@ new file mode 100644
 index 00000000..6a1c8e21
 --- /dev/null
 +++ b/board/mediatek/mt8163/board.c
-@@ -0,0 +1,543 @@
+@@ -0,0 +1,565 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MediaTek MT8163 development second stage.
@@ -342,6 +342,14 @@ index 00000000..6a1c8e21
 +#define MT6323_RTC_PDN1_FB	BIT(13)
 +
 +static unsigned long gkiw_charger_last_pet;
++/* Incremented by the MT8163 MUSB interrupt handler on any USB activity. */
++extern unsigned long gkiw_usb_activity;
++static unsigned long gkiw_activity_seen;
++
++static void mt8163_wdt_pet(void)
++{
++	writel(WDT_RESTART_KEY, (void __iomem *)(MTK_WDT_BASE + MTK_WDT_RESTART));
++}
 +
 +static int mt8163_i2c0_wait(void __iomem *i2c)
 +{
@@ -429,7 +437,13 @@ index 00000000..6a1c8e21
 +
 +void gkiw_fastboot_poll(void)
 +{
++	unsigned long activity = gkiw_usb_activity;
 +	unsigned long now = get_timer(0);
++
++	if (activity != gkiw_activity_seen) {
++		gkiw_activity_seen = activity;
++		mt8163_wdt_pet();
++	}
 +
 +	if (now - gkiw_charger_last_pet < GKIW_CHARGER_PET_MS)
 +		return;
@@ -473,6 +487,10 @@ index 00000000..6a1c8e21
 +			printf("gkiw: MUSB gadget ready\n");
 +	}
 +
++	/* Fresh 15.984 s window for host enumeration after gadget init. */
++	mt8163_wdt_start_early(CONFIG_GKIW_WDT_TIMEOUT_MS);
++	gkiw_activity_seen = gkiw_usb_activity;
++
 +	return 0;
 +}
 +
@@ -491,6 +509,9 @@ index 00000000..6a1c8e21
 +		flush_dcache_range(fb_addr, fb_end);
 +		invalidate_dcache_range(fb_addr, fb_end);
 +	}
++
++	/* Re-arm TOPRGU so a kernel that fails to boot resets back here. */
++	mt8163_wdt_start_early(CONFIG_GKIW_WDT_TIMEOUT_MS);
 +}
 +
 +static int mt6323_pwrap_wait_idle(void)
@@ -657,7 +678,8 @@ index 00000000..6a1c8e21
 +
 +int gkiw_board_pet(void)
 +{
-+	writel(WDT_RESTART_KEY, (void __iomem *)(MTK_WDT_BASE + MTK_WDT_RESTART));
++	mt8163_wdt_pet();
++	gkiw_activity_seen = gkiw_usb_activity;
 +	return 0;
 +}
 +
@@ -706,7 +728,7 @@ new file mode 100644
 index 00000000..4e7a2b19
 --- /dev/null
 +++ b/drivers/usb/musb-new/mt8163.c
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,243 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MediaTek MT8163 MUSB glue layer.
@@ -738,6 +760,10 @@ index 00000000..4e7a2b19
 +#include "musb_uboot.h"
 +
 +extern void gkiw_usb_stage(int stage);
++
++/* Bumped by mt8163_musb_interrupt() on any USB interrupt activity.
++ * The board fastboot poll pets the watchdog only when this moves. */
++unsigned long gkiw_usb_activity;
 +
 +struct mt8163_musb_glue {
 +	struct musb_host_data mdata;
@@ -810,6 +836,8 @@ index 00000000..4e7a2b19
 +	if (musb->int_rx)
 +		musb_writew(musb->mregs, MUSB_INTRRX, musb->int_rx);
 +
++	if (musb->int_usb || musb->int_tx || musb->int_rx)
++		gkiw_usb_activity++;
 +	if (musb->int_usb || musb->int_tx || musb->int_rx)
 +		retval = musb_interrupt(musb);
 +

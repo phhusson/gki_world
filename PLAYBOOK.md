@@ -396,9 +396,31 @@ Use the watchdog in three stages:
    timeout can be changed at milestones, the reset delay becomes a progress
    beacon: "4 s" means it died before `board_late_init`, "8 s" means it reached
    USB init, and so on.
-2. **Working loader loop** — once `fastboot devices` is reliable, let U-Boot
-   service the watchdog (`CONFIG_WATCHDOG=y`). U-Boot may now wait in fastboot
-   indefinitely; the watchdog protects the kernel handoff.
+2. **Working loader loop (host/USB-activity-petted)** — do *not* leave
+   `CONFIG_WATCHDOG=y` auto-petting in U-Boot's schedule loop once the 2ndstage
+   is reliable; a wedged USB gadget would then sit hung forever with the
+   watchdog dutifully fed. Instead, keep `CONFIG_WATCHDOG` off (with
+   `CONFIG_WATCHDOG_AUTOSTART=y`) and use the host/USB-activity-petted pattern
+   (see `soc/mediatek/mt6765/harness/patches/0115-mt6765-wdt-usb-activity.patch`
+   and `soc/mediatek/mt8163/harness/patches/0100-mt8163-soc-support.patch`):
+   - Increment an `unsigned long gkiw_usb_activity` counter in the UDC
+     interrupt handler on real USB activity (USB/TX/RX interrupts).
+   - In `gkiw_fastboot_poll()`, pet the hardware watchdog **only** when
+     `gkiw_usb_activity != gkiw_activity_seen` (and update `gkiw_activity_seen`).
+     Active transfers keep the board alive indefinitely; a vanished host or a
+     wedged gadget lets the watchdog expire and reset back into the loader.
+   - In `gkiw_board_pet()` (invoked by `fastboot getvar gkiw-pet`), pet the
+     hardware watchdog explicitly and sync `gkiw_activity_seen = gkiw_usb_activity`.
+   - Re-arm the watchdog at the end of `board_late_init()` (giving a fresh
+     enumeration window after gadget init) and in `gkiw_board_preboot()` before
+     jumping to Linux.
+   - Keep any charger keepalive (e.g. BQ25896 `WD_RST`) on its own timer in
+     `gkiw_fastboot_poll()` so it continues independently of USB activity.
+   - While developing against a 2ndstage flashed to `boot`, a watchdog reset
+     recovers cleanly back into our own fastboot without touching LK.
+   *(If the 2ndstage is only RAM-loaded for blind bringup and cannot recover
+   itself automatically on reset, `CONFIG_WATCHDOG=y` is acceptable as a
+   temporary bringup step.)*
 3. **Linux loop** — only after the USB adb shell is reliable may Linux own the
    watchdog. The host repeatedly runs `adb exec-out /bin/pet-wdt`, updating
    `/gkiw-heartbeat`; the watchdog owner feeds the hardware only while the
@@ -424,11 +446,14 @@ project. Treat it as a hard invariant:
 
 - **Never disable the watchdog** — not to make debugging easier, not to work
   around a hang, not "temporarily".
-- **Keep watchdog petting on the host.** U-Boot services the timer itself while
-  it sits in the fastboot loop; in Linux, the host updates the heartbeat over
-  adb, and the device only stays alive while the updates continue. A local
-  daemon that pets the watchdog unconditionally defeats the purpose: if the
-  host or harness dies, the device must reset back into the loader.
+- **Keep watchdog petting on the host.** Even in U-Boot's fastboot loop,
+  prefer host/USB-activity petting (`CONFIG_WATCHDOG` off, pet in
+  `gkiw_fastboot_poll()` only on new `gkiw_usb_activity` or explicit
+  `fastboot getvar gkiw-pet`) so a wedged gadget resets automatically. In
+  Linux, the host updates the heartbeat over adb, and the device only stays
+  alive while the updates continue. A local daemon or auto-pet loop that feeds
+  the watchdog unconditionally defeats the purpose: if the host or harness
+  dies, the device must reset back into the loader.
 - **Add new U-Boot features only after fastboot is up.** The order is
   watchdog → framebuffer → USB gadget/fastboot → internal storage → battery
   monitoring → everything else. Each step must leave the previous ones
