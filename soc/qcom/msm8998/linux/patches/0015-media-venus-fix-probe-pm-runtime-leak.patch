@@ -1,0 +1,37 @@
+From: Antigravity <antigravity@local>
+Subject: [PATCH] media: venus: fix runtime PM and clock leak on probe failure
+
+When venus_firmware_init() or venus_boot() fails during venus_probe(),
+the error path called pm_runtime_put_noidle() followed by
+pm_runtime_set_suspended(), leaving video_top_gdsc and all video_*
+clocks (core/axi/maxi/ahb) permanently enabled. Call
+pm_runtime_put_sync() before pm_runtime_disable() instead.
+
+Signed-off-by: Antigravity <antigravity@local>
+---
+diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
+index 2a0ab553c..79784cd6c 100644
+--- a/drivers/media/platform/qcom/venus/core.c
++++ b/drivers/media/platform/qcom/venus/core.c
+@@ -514,7 +514,7 @@ static int venus_probe(struct platform_device *pdev)
+ 
+ 	ret = venus_firmware_init(core);
+ 	if (ret)
+-		goto err_runtime_disable;
++		goto err_runtime_put;
+ 
+ 	ret = venus_boot(core);
+ 	if (ret)
+@@ -574,8 +574,12 @@ static int venus_probe(struct platform_device *pdev)
+ 	venus_shutdown(core);
+ err_firmware_deinit:
+ 	venus_firmware_deinit(core);
++err_runtime_put:
++	pm_runtime_put_sync(dev);
++	goto err_disable_pm;
+ err_runtime_disable:
+ 	pm_runtime_put_noidle(dev);
++err_disable_pm:
+ 	pm_runtime_disable(dev);
+ 	pm_runtime_set_suspended(dev);
+ 	v4l2_device_unregister(&core->v4l2_dev);
