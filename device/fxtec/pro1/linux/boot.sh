@@ -15,6 +15,13 @@ if [ -b /dev/sde5 ]; then
 	fi
 fi
 
+# The MSS firmware needs a DIAG router on QRTR; without it its DIAG task
+# starves and the modem watchdog reports a DOG_HB fatal error shortly after
+# wlan0 comes up.  Start it before rmtfs/tqftpserv and the MSS.
+if [ -x /bin/diag-router ]; then
+	/bin/diag-router >/tmp/diag-router.log 2>&1 &
+fi
+
 if [ -x /bin/rmtfs ] && [ -c /dev/qcom_rmtfs_mem1 ]; then
 	/bin/rmtfs &
 fi

@@ -1,0 +1,54 @@
+From: Antigravity <antigravity@local>
+Subject: [PATCH] arm64: dts: qcom: msm8998-fxtec-pro1: enable IPA, SMB1381, disable PCIe
+
+- Add smb1381@8 (qcom,smb1381) under &blsp2_i2c1 for read-only parallel
+  charger status monitoring.
+- Disable unused &pcie0 and &pcie_phy to clear dummy regulator warnings.
+- Enable &ipa (IPA v3.1, qcom,msm8998-ipa).
+
+Signed-off-by: Antigravity <antigravity@local>
+---
+ arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts b/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
+index 111111111111..222222222222 100644
+--- a/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
++++ b/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
+@@ -255,6 +255,11 @@ &blsp2_uart1 {
+ &blsp2_i2c1 {
+ 	status = "okay";
+ 
++	smb1381@8 {
++		compatible = "qcom,smb1381";
++		reg = <0x08>;
++	};
++
+ 	touchscreen@14 {
+ 		compatible = "goodix,gt9286";
+ 		reg = <0x14>;
+@@ -333,11 +338,11 @@ &funnel5 {
+ };
+ 
+ &pcie0 {
+-	status = "okay";
++	status = "disabled";
+ };
+ 
+ &pcie_phy {
+-	status = "okay";
++	status = "disabled";
+ };
+ 
+ &pm8005_regulators {
+@@ -2036,6 +2041,10 @@ led@5 {
+ 	};
+ };
+ 
++&ipa {
++	status = "okay";
++};
++
+ &venus {
+ 	firmware-name = "qcom/msm8998/fxtec/venus.mdt";
+ 	status = "okay";
