@@ -109,6 +109,13 @@
 		clock-output-names = "clk48m";
 	};
 
+	clk200m: oscillator-200m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <200000000>;
+		clock-output-names = "clk200m";
+	};
+
 	soc {
 		#address-cells = <2>;
 		#size-cells = <2>;
@@ -180,6 +187,30 @@
 				clock-names = "ref";
 				#phy-cells = <1>;
 			};
+		};
+
+		i2c0: i2c@11007000 {
+			compatible = "mediatek,mt8173-i2c";
+			reg = <0x0 0x11007000 0x0 0x70>,
+			      <0x0 0x11000180 0x0 0x80>;
+			interrupt-parent = <&sysirq>;
+			interrupts = <GIC_SPI 84 IRQ_TYPE_LEVEL_LOW>;
+			clock-div = <10>;
+			clocks = <&clk26m>, <&clk26m>;
+			clock-names = "main", "dma";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		mmc0: mmc@11230000 {
+			compatible = "mediatek,mt8173-mmc";
+			reg = <0x0 0x11230000 0x0 0x1000>;
+			interrupt-parent = <&sysirq>;
+			interrupts = <GIC_SPI 79 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&clk200m>, <&clk200m>;
+			clock-names = "source", "hclk";
+			status = "disabled";
 		};
 	};
 };

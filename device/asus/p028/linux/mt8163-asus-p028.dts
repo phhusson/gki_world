@@ -24,10 +24,13 @@
 		bootargs = "console=ttyS0,921600n8 ignore_loglevel loglevel=8 nokaslr clk_ignore_unused regulator_ignore_unused cpuidle.off=1";
 	};
 
-	/* Test 4-CPU SMP with proven 1 GiB RAM first. */
+	/*
+	 * 2 GiB LPDDR3 (EMI_CONA=0x0002a052: dual-rank x 1 GiB).
+	 * Reserve the top 64 MiB (0xbc000000..0xbfffffff) for TEE / LK fb.
+	 */
 	memory@40000000 {
 		device_type = "memory";
-		reg = <0x0 0x40000000 0x0 0x40000000>;
+		reg = <0x0 0x40000000 0x0 0x7c000000>;
 	};
 
 	reserved-memory {
@@ -55,6 +58,21 @@
 			reg = <0x0 0x5c100000 0x0 0x20000>;
 		};
 	};
+	vmmc_3v3: regulator-vmmc {
+		compatible = "regulator-fixed";
+		regulator-name = "vmmc";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+	};
+
+	vqmmc_1v8: regulator-vqmmc {
+		compatible = "regulator-fixed";
+		regulator-name = "vqmmc";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+	};
 };
 
 &uart0 {
@@ -67,4 +85,30 @@
 
 &usb0 {
 	status = "okay";
+};
+
+&i2c0 {
+	status = "okay";
+
+	charger: charger@6b {
+		compatible = "ti,bq25896";
+		reg = <0x6b>;
+		ti,charge-current = <1500000>;
+		ti,battery-regulation-voltage = <4350000>;
+		ti,termination-current = <128000>;
+		ti,precharge-current = <128000>;
+		ti,minimum-sys-voltage = <3500000>;
+		ti,boost-voltage = <5000000>;
+		ti,boost-max-current = <1200000>;
+	};
+};
+
+&mmc0 {
+	status = "okay";
+	bus-width = <8>;
+	max-frequency = <52000000>;
+	cap-mmc-highspeed;
+	non-removable;
+	vmmc-supply = <&vmmc_3v3>;
+	vqmmc-supply = <&vqmmc_1v8>;
 };
