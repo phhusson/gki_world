@@ -7,6 +7,7 @@
  * UART0, MUSB and the U2PHY powered and clocked.
  */
 
+#include <dt-bindings/clock/mt8163-clk.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/phy/phy.h>
@@ -436,6 +437,13 @@
 			};
 		};
 
+		topckgen: clock-controller@10000000 {
+			compatible = "mediatek,mt8163-topckgen", "syscon";
+			reg = <0x0 0x10000000 0x0 0x1000>;
+			#clock-cells = <1>;
+			status = "disabled";
+		};
+
 		infracfg: clock-controller@10001000 {
 			compatible = "mediatek,mt8163-infracfg", "syscon";
 			reg = <0x0 0x10001000 0x0 0x1000>;
@@ -497,7 +505,7 @@
 			interrupt-parent = <&sysirq>;
 			interrupts = <GIC_SPI 84 IRQ_TYPE_LEVEL_LOW>;
 			clock-div = <10>;
-			clocks = <&clk26m>, <&clk26m>;
+			clocks = <&infracfg CLK_INFRA_I2C0>, <&infracfg CLK_INFRA_AP_DMA>;
 			clock-names = "main", "dma";
 			#address-cells = <1>;
 			#size-cells = <0>;
@@ -511,7 +519,7 @@
 			interrupt-parent = <&sysirq>;
 			interrupts = <GIC_SPI 85 IRQ_TYPE_LEVEL_LOW>;
 			clock-div = <10>;
-			clocks = <&clk26m>, <&clk26m>;
+			clocks = <&infracfg CLK_INFRA_I2C1>, <&infracfg CLK_INFRA_AP_DMA>;
 			clock-names = "main", "dma";
 			#address-cells = <1>;
 			#size-cells = <0>;
@@ -525,7 +533,7 @@
 			interrupt-parent = <&sysirq>;
 			interrupts = <GIC_SPI 86 IRQ_TYPE_LEVEL_LOW>;
 			clock-div = <10>;
-			clocks = <&clk26m>, <&clk26m>;
+			clocks = <&infracfg CLK_INFRA_I2C2>, <&infracfg CLK_INFRA_AP_DMA>;
 			clock-names = "main", "dma";
 			#address-cells = <1>;
 			#size-cells = <0>;
@@ -537,7 +545,7 @@
 			reg = <0x0 0x11230000 0x0 0x1000>;
 			interrupt-parent = <&sysirq>;
 			interrupts = <GIC_SPI 79 IRQ_TYPE_LEVEL_LOW>;
-			clocks = <&clk200m>, <&clk200m>;
+			clocks = <&topckgen CLK_TOP_MSDC30_0_SEL>, <&infracfg CLK_INFRA_MSDC0>;
 			clock-names = "source", "hclk";
 			status = "disabled";
 		};

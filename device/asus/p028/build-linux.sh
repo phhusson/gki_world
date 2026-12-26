@@ -60,9 +60,10 @@ cp "$ROOT/soc/mediatek/mt8163/clk/mt8163-clk.h" \
    "$KERNEL/include/dt-bindings/clock/"
 cp "$ROOT/soc/mediatek/mt8163/clk"/clk-mt8163-*.c \
    "$KERNEL/drivers/clk/mediatek/"
-if ! grep -q clk-mt8163-apmixedsys "$KERNEL/drivers/clk/mediatek/Makefile"; then
+if ! grep -q clk-mt8163-topckgen "$KERNEL/drivers/clk/mediatek/Makefile"; then
 	cat >> "$KERNEL/drivers/clk/mediatek/Makefile" <<'EOF'
 obj-$(CONFIG_COMMON_CLK_MEDIATEK) += clk-mt8163-apmixedsys.o
+obj-$(CONFIG_COMMON_CLK_MEDIATEK) += clk-mt8163-topckgen.o
 obj-$(CONFIG_COMMON_CLK_MEDIATEK) += clk-mt8163-infracfg.o
 obj-$(CONFIG_COMMON_CLK_MEDIATEK) += clk-mt8163-mm.o
 EOF
