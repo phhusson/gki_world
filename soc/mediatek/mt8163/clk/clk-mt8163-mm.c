@@ -26,13 +26,16 @@ static const struct mtk_gate_regs mm1_cg_regs = {
 #define GATE_MM0(_id, _name, _parent, _shift) \
 	GATE_MTK(_id, _name, _parent, &mm0_cg_regs, _shift, &mtk_clk_gate_ops_setclr)
 
+#define GATE_MM0_FLAGS(_id, _name, _parent, _shift, _flags) \
+	GATE_MTK_FLAGS(_id, _name, _parent, &mm0_cg_regs, _shift, &mtk_clk_gate_ops_setclr, _flags)
+
 #define GATE_MM1(_id, _name, _parent, _shift) \
 	GATE_MTK(_id, _name, _parent, &mm1_cg_regs, _shift, &mtk_clk_gate_ops_setclr)
 
 static const struct mtk_gate mm_clks[] = {
 	/* MM0 */
-	GATE_MM0(CLK_MM_SMI_COMMON, "mm_smi_common", "clk200m", 0),
-	GATE_MM0(CLK_MM_SMI_LARB0, "mm_smi_larb0", "clk200m", 1),
+	GATE_MM0_FLAGS(CLK_MM_SMI_COMMON, "mm_smi_common", "clk200m", 0, CLK_IS_CRITICAL),
+	GATE_MM0_FLAGS(CLK_MM_SMI_LARB0, "mm_smi_larb0", "clk200m", 1, CLK_IS_CRITICAL),
 	GATE_MM0(CLK_MM_CAM_MDP, "mm_cam_mdp", "clk200m", 2),
 	GATE_MM0(CLK_MM_MDP_RDMA, "mm_mdp_rdma", "clk200m", 3),
 	GATE_MM0(CLK_MM_MDP_RSZ0, "mm_mdp_rsz0", "clk200m", 4),
@@ -66,20 +69,51 @@ static const struct mtk_gate mm_clks[] = {
 	GATE_MM1(CLK_MM_DPI1_ENGINE, "mm_dpi1_engine", "clk200m", 9),
 };
 
-static const struct mtk_clk_desc mm_desc = {
-	.clks = mm_clks,
-	.num_clks = ARRAY_SIZE(mm_clks),
-};
+static int clk_mt8163_mm_probe(struct platform_device *pdev)
+{
+	struct clk_hw_onecell_data *clk_data;
+	struct device *dev = &pdev->dev;
+	struct device_node *node = dev->parent ? dev->parent->of_node : dev->of_node;
+	int ret;
+
+	clk_data = mtk_devm_alloc_clk_data(dev, CLK_MM_NR_CLK);
+	if (!clk_data)
+		return -ENOMEM;
+
+	ret = mtk_clk_register_gates(dev, node, mm_clks, ARRAY_SIZE(mm_clks),
+				     clk_data);
+	if (ret)
+		return ret;
+
+	ret = of_clk_add_hw_provider(node, of_clk_hw_onecell_get, clk_data);
+	if (ret) {
+		mtk_clk_unregister_gates(mm_clks, ARRAY_SIZE(mm_clks), clk_data);
+		return ret;
+	}
+
+	platform_set_drvdata(pdev, clk_data);
+	return 0;
+}
+
+static void clk_mt8163_mm_remove(struct platform_device *pdev)
+{
+	struct clk_hw_onecell_data *clk_data = platform_get_drvdata(pdev);
+	struct device_node *node = pdev->dev.parent ?
+				   pdev->dev.parent->of_node : pdev->dev.of_node;
+
+	of_clk_del_provider(node);
+	mtk_clk_unregister_gates(mm_clks, ARRAY_SIZE(mm_clks), clk_data);
+}
 
 static const struct platform_device_id clk_mt8163_mm_id_table[] = {
-	{ .name = "clk-mt8163-mm", .driver_data = (kernel_ulong_t)&mm_desc },
+	{ .name = "clk-mt8163-mm" },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(platform, clk_mt8163_mm_id_table);
 
 static struct platform_driver clk_mt8163_mm_drv = {
-	.probe = mtk_clk_pdev_probe,
-	.remove = mtk_clk_pdev_remove,
+	.probe = clk_mt8163_mm_probe,
+	.remove = clk_mt8163_mm_remove,
 	.driver = {
 		.name = "clk-mt8163-mm",
 	},

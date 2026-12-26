@@ -50,7 +50,7 @@ static const struct mtk_pll_div_table mmpll_div_table[] = {
 };
 
 static const struct mtk_pll_data plls[] = {
-	PLL(CLK_APMIXED_ARMPLL, "armpll", 0x210, 0x21c, 0x1, 0,
+	PLL(CLK_APMIXED_ARMPLL, "armpll", 0x210, 0x21c, 0x1, PLL_AO,
 	    21, 0x214, 24, 0x0, 0x214, 0),
 	PLL(CLK_APMIXED_MAINPLL, "mainpll", 0x220, 0x22c, 0x1, HAVE_RST_BAR,
 	    21, 0x220, 4, 0x0, 0x224, 0),
