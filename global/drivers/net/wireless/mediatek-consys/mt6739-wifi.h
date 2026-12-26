@@ -46,15 +46,25 @@
 #include <linux/workqueue.h>
 #include <net/cfg80211.h>
 
-extern int mt6739_consys_wifi_power(bool on);
+extern int __weak mt6739_consys_wifi_power(bool on);
+extern int __weak mt8163_consys_wifi_power(bool on);
 
 #ifndef _MT6739_WIFI_H_
 #define _MT6739_WIFI_H_
 
-/* MT6739 Gen2 AHB HIF registers (0x180f0000) */
+struct mt6739_wifi_soc {
+	const char *name;
+	u32 chip_id;
+	const char *fw_name;
+	const char *nvram_name;
+	int (*consys_power)(bool on);
+};
+
+/* MT6739/MT8163 Gen2 AHB HIF registers (0x180f0000) */
 #define HIF_WCIR		0x00
 #define   WCIR_CHIP_ID_MASK	0x0000ffff
 #define   WCIR_CHIP_ID_MT6739	0x0699
+#define   WCIR_CHIP_ID_MT8163	0x8163
 #define   WCIR_POR_INDICATOR	BIT(20)
 #define   WCIR_WLAN_READY	BIT(21)
 #define HIF_WHLPCR		0x04
@@ -375,6 +385,7 @@ struct mt6739_pmksa_entry {
 
 struct mt6739_wifi {
 	struct device *dev;
+	const struct mt6739_wifi_soc *soc;
 	void __iomem *base;
 	resource_size_t hif_phys;
 	void __iomem *dma_base;

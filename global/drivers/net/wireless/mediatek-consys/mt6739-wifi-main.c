@@ -331,6 +331,22 @@ static struct attribute *mt6739_wifi_attrs[] = {
 };
 ATTRIBUTE_GROUPS(mt6739_wifi);
 
+static const struct mt6739_wifi_soc mt6739_wifi_soc_data = {
+	.name = "MT6739",
+	.chip_id = WCIR_CHIP_ID_MT6739,
+	.fw_name = "WIFI_RAM_CODE_6755",
+	.nvram_name = "mt6739_wifi_nvram",
+	.consys_power = mt6739_consys_wifi_power,
+};
+
+static const struct mt6739_wifi_soc mt8163_wifi_soc_data = {
+	.name = "MT8163",
+	.chip_id = WCIR_CHIP_ID_MT8163,
+	.fw_name = "WIFI_RAM_CODE_8163",
+	.nvram_name = "mt8163_wifi_nvram",
+	.consys_power = mt8163_consys_wifi_power,
+};
+
 static int mt6739_wifi_probe(struct platform_device *pdev)
 {
 	struct mt6739_wifi *w;
@@ -360,6 +376,7 @@ static int mt6739_wifi_probe(struct platform_device *pdev)
 	INIT_WORK(&w->bcn_timeout_work, wifi_bcn_timeout_fn);
 	INIT_WORK(&w->ap_sta_work, wifi_ap_sta_work_fn);
 	platform_set_drvdata(pdev, w);
+	w->soc = of_device_get_match_data(&pdev->dev) ?: &mt6739_wifi_soc_data;
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	w->base = devm_ioremap_resource(&pdev->dev, res);
@@ -400,8 +417,8 @@ static int mt6739_wifi_probe(struct platform_device *pdev)
 	}
 
 	w->irq = platform_get_irq_optional(pdev, 0);
-	dev_info(&pdev->dev, "MT6739 Gen2 AHB Wi-Fi driver ready (irq=%d, dma=%d)\n",
-		 w->irq, !!w->dma_base);
+	dev_info(&pdev->dev, "%s Gen2 AHB Wi-Fi driver ready (irq=%d, dma=%d, fw=%s)\n",
+		 w->soc->name, w->irq, !!w->dma_base, w->soc->fw_name);
 	return 0;
 }
 
@@ -476,8 +493,9 @@ static void mt6739_wifi_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id mt6739_wifi_of_match[] = {
-	{ .compatible = "mediatek,wifi" },
-	{ .compatible = "mediatek,mt6739-wifi" },
+	{ .compatible = "mediatek,wifi", .data = &mt6739_wifi_soc_data },
+	{ .compatible = "mediatek,mt6739-wifi", .data = &mt6739_wifi_soc_data },
+	{ .compatible = "mediatek,mt8163-wifi", .data = &mt8163_wifi_soc_data },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, mt6739_wifi_of_match);

@@ -83,6 +83,16 @@ if ! grep -q mt8163-consys "$KERNEL/drivers/soc/mediatek/Makefile"; then
 		>> "$KERNEL/drivers/soc/mediatek/Makefile"
 fi
 
+cp "$ROOT/global/drivers/net/wireless/mediatek-consys"/mt6739-wifi*.c \
+   "$ROOT/global/drivers/net/wireless/mediatek-consys/mt6739-wifi.h" \
+   "$KERNEL/drivers/net/wireless/mediatek/"
+if ! grep -q mt6739-wifi "$KERNEL/drivers/net/wireless/mediatek/Makefile"; then
+	cat >> "$KERNEL/drivers/net/wireless/mediatek/Makefile" <<'EOF'
+mt6739-wifi-y := mt6739-wifi-main.o mt6739-wifi-hif.o mt6739-wifi-cfg80211.o
+obj-$(CONFIG_CFG80211) += mt6739-wifi.o
+EOF
+fi
+
 cp "$ROOT/soc/mediatek/mt8163/mt8163.dtsi" \
    "$ROOT/device/asus/p028/linux/mt8163-asus-p028.dts" \
    "$KERNEL/arch/arm64/boot/dts/mediatek/"

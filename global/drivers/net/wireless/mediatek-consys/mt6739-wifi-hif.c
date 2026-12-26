@@ -872,7 +872,7 @@ static int wifi_download_section(struct mt6739_wifi *w, u32 dest,
 
 static int wifi_load_firmware(struct mt6739_wifi *w)
 {
-	const char *fw_name = "WIFI_RAM_CODE_6755";
+	const char *fw_name = w->soc->fw_name;
 	const struct firmware *fw;
 	const u8 *buf;
 	size_t size;
@@ -1448,8 +1448,8 @@ int wifi_boot(struct mt6739_wifi *w)
 	 */
 	if ((readl(w->base + HIF_WCIR) &
 	     (WCIR_CHIP_ID_MASK | WCIR_WLAN_READY)) !=
-	    (WCIR_CHIP_ID_MT6739 | WCIR_WLAN_READY)) {
-		ret = mt6739_consys_wifi_power(true);
+	    (w->soc->chip_id | WCIR_WLAN_READY)) {
+		ret = w->soc->consys_power ? w->soc->consys_power(true) : -ENODEV;
 		if (ret) {
 			dev_err(w->dev, "consys wifi power on failed: %d\n", ret);
 			return ret;
@@ -1464,7 +1464,7 @@ int wifi_boot(struct mt6739_wifi *w)
 	wcir = readl(w->base + HIF_WCIR);
 	dev_info(w->dev, "Wi-Fi HIF alive: WCIR=%#x WHLPCR=%#x\n",
 		 wcir, readl(w->base + HIF_WHLPCR));
-	if ((wcir & WCIR_CHIP_ID_MASK) != WCIR_CHIP_ID_MT6739)
+	if ((wcir & WCIR_CHIP_ID_MASK) != w->soc->chip_id)
 		return -ENODEV;
 
 	/* Match wlan_drv_gen2.ko: WHIER = 0xffffff0f, nicSDIOInit WHCR &= 0xfffeff0f */
@@ -1526,9 +1526,10 @@ int wifi_boot(struct mt6739_wifi *w)
 			dev_warn(w->dev,
 				 "warm FW unresponsive (%d), resetting Wi-Fi subsystem\n",
 				 ret);
-			mt6739_consys_wifi_power(false);
+			if (w->soc->consys_power)
+				w->soc->consys_power(false);
 			msleep(50);
-			ret = mt6739_consys_wifi_power(true);
+			ret = w->soc->consys_power ? w->soc->consys_power(true) : -ENODEV;
 			if (ret) {
 				dev_err(w->dev, "consys wifi power on failed: %d\n", ret);
 				return ret;
@@ -1563,11 +1564,12 @@ int wifi_boot(struct mt6739_wifi *w)
 	/* 5 GHz override via module param / cmdline (mt6739_wifi.mt6739_wifi_force_5ghz=1) */
 	w->enable_5ghz = mt6739_wifi_force_5ghz;
 
-	/* Load factory WIFI NVRAM from /lib/firmware/mt6739_wifi_nvram if present */
+	/* Load factory WIFI NVRAM from /lib/firmware/<nvram_name> if present */
 	{
 		const struct firmware *nvfw;
 
-		if (!firmware_request_nowarn(&nvfw, "mt6739_wifi_nvram", w->dev)) {
+		if (w->soc->nvram_name &&
+		    !firmware_request_nowarn(&nvfw, w->soc->nvram_name, w->dev)) {
 			u8 *nv = kzalloc(1024, GFP_KERNEL);
 
 			if (nv && nvfw->size > 0) {
