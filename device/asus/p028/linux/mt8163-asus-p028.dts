@@ -58,6 +58,13 @@
 			reg = <0x0 0x5c100000 0x0 0x20000>;
 		};
 	};
+
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&pwm0 0 39385>;
+		brightness-levels = <0 4 8 16 32 64 96 128 160 192 224 255>;
+		default-brightness-level = <0>;
+	};
 };
 
 &uart0 {
@@ -142,6 +149,10 @@
 	status = "okay";
 };
 
+&pwm0 {
+	status = "okay";
+};
+
 &dsi0 {
 	status = "okay";
 	#address-cells = <1>;
@@ -150,6 +161,7 @@
 	panel@0 {
 		compatible = "asus,p028-panel";
 		reg = <0>;
+		backlight = <&backlight>;
 
 		port {
 			panel_in: endpoint {

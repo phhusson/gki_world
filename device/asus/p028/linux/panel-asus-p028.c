@@ -85,6 +85,9 @@ static int p028_panel_probe(struct mipi_dsi_device *dsi)
 
 	drm_panel_init(&ctx->base, &dsi->dev, &p028_panel_funcs,
 		       DRM_MODE_CONNECTOR_DSI);
+	ret = drm_panel_of_backlight(&ctx->base);
+	if (ret)
+		return ret;
 	drm_panel_add(&ctx->base);
 
 	ret = mipi_dsi_attach(dsi);
