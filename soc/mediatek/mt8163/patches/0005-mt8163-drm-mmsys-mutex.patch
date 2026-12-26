@@ -1,0 +1,253 @@
+diff --git a/drivers/gpu/drm/mediatek/mtk_drm_drv.c b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
+--- a/drivers/gpu/drm/mediatek/mtk_drm_drv.c
++++ b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
+@@ -110,6 +110,17 @@ static const unsigned int mt2712_mtk_ddp_third[] = {
+ 	DDP_COMPONENT_PWM2,
+ };
+ 
++static const unsigned int mt8163_mtk_ddp_main[] = {
++	DDP_COMPONENT_OVL0,
++	DDP_COMPONENT_COLOR0,
++	DDP_COMPONENT_CCORR,
++	DDP_COMPONENT_AAL0,
++	DDP_COMPONENT_GAMMA,
++	DDP_COMPONENT_DITHER0,
++	DDP_COMPONENT_RDMA0,
++	DDP_COMPONENT_DSI0,
++};
++
+ static unsigned int mt8167_mtk_ddp_main[] = {
+ 	DDP_COMPONENT_OVL0,
+ 	DDP_COMPONENT_COLOR0,
+@@ -258,6 +269,12 @@ static const struct mtk_mmsys_driver_data mt2712_mmsys_driver_data = {
+ 	.mmsys_dev_num = 1,
+ };
+ 
++static const struct mtk_mmsys_driver_data mt8163_mmsys_driver_data = {
++	.main_path = mt8163_mtk_ddp_main,
++	.main_len = ARRAY_SIZE(mt8163_mtk_ddp_main),
++	.mmsys_dev_num = 1,
++};
++
+ static const struct mtk_mmsys_driver_data mt8167_mmsys_driver_data = {
+ 	.main_path = mt8167_mtk_ddp_main,
+ 	.main_len = ARRAY_SIZE(mt8167_mtk_ddp_main),
+@@ -337,6 +354,8 @@ static const struct of_device_id mtk_drm_of_ids[] = {
+ 	  .data = &mt7623_mmsys_driver_data},
+ 	{ .compatible = "mediatek,mt2712-mmsys",
+ 	  .data = &mt2712_mmsys_driver_data},
++	{ .compatible = "mediatek,mt8163-mmsys",
++	  .data = &mt8163_mmsys_driver_data},
+ 	{ .compatible = "mediatek,mt8167-mmsys",
+ 	  .data = &mt8167_mmsys_driver_data},
+ 	{ .compatible = "mediatek,mt8173-mmsys",
+@@ -753,6 +772,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
+ 	  .data = (void *)MTK_DISP_MUTEX },
+ 	{ .compatible = "mediatek,mt2712-disp-mutex",
+ 	  .data = (void *)MTK_DISP_MUTEX },
++	{ .compatible = "mediatek,mt8163-disp-mutex",
++	  .data = (void *)MTK_DISP_MUTEX },
+ 	{ .compatible = "mediatek,mt8167-disp-mutex",
+ 	  .data = (void *)MTK_DISP_MUTEX },
+ 	{ .compatible = "mediatek,mt8173-disp-mutex",
+diff --git a/drivers/soc/mediatek/mt8163-mmsys.h b/drivers/soc/mediatek/mt8163-mmsys.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/soc/mediatek/mt8163-mmsys.h
+@@ -0,0 +1,65 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef __SOC_MEDIATEK_MT8163_MMSYS_H
++#define __SOC_MEDIATEK_MT8163_MMSYS_H
++
++#define MT8163_DISP_REG_CONFIG_DISP_OVL0_MOUT_EN	0x030
++#define MT8163_DISP_REG_CONFIG_DISP_DITHER_MOUT_EN	0x038
++#define MT8163_DISP_REG_CONFIG_DISP_UFOE_MOUT_EN	0x03c
++#define MT8163_DISP_REG_CONFIG_DISP_COLOR0_SEL_IN	0x058
++#define MT8163_DISP_REG_CONFIG_DISP_UFOE_SEL_IN		0x060
++#define MT8163_DISP_REG_CONFIG_DSI0_SEL_IN		0x064
++#define MT8163_DISP_REG_CONFIG_DISP_RDMA0_SOUT_SEL_IN	0x06c
++
++#define MT8163_OVL0_MOUT_EN_COLOR0			BIT(0)
++#define MT8163_DITHER_MOUT_EN_RDMA0			BIT(0)
++#define MT8163_UFOE_MOUT_EN_DSI0			BIT(0)
++#define MT8163_COLOR0_SEL_IN_OVL0			BIT(0)
++#define MT8163_UFOE_SEL_IN_RDMA0			0
++#define MT8163_DSI0_SEL_IN_MASK				GENMASK(1, 0)
++#define MT8163_DSI0_SEL_IN_RDMA0			1
++#define MT8163_DSI0_SEL_IN_UFOE				0
++#define MT8163_RDMA0_SOUT_SEL_IN_MASK			GENMASK(2, 0)
++#define MT8163_RDMA0_SOUT_SEL_IN_UFOE			0
++#define MT8163_RDMA0_SOUT_SEL_IN_DSI0			2
++
++static const struct mtk_mmsys_routes mt8163_mmsys_routing_table[] = {
++	MMSYS_ROUTE(OVL0, COLOR0,
++		    MT8163_DISP_REG_CONFIG_DISP_OVL0_MOUT_EN,
++		    MT8163_OVL0_MOUT_EN_COLOR0,
++		    MT8163_OVL0_MOUT_EN_COLOR0),
++	MMSYS_ROUTE(OVL0, COLOR0,
++		    MT8163_DISP_REG_CONFIG_DISP_COLOR0_SEL_IN,
++		    MT8163_COLOR0_SEL_IN_OVL0,
++		    MT8163_COLOR0_SEL_IN_OVL0),
++	MMSYS_ROUTE(DITHER0, RDMA0,
++		    MT8163_DISP_REG_CONFIG_DISP_DITHER_MOUT_EN,
++		    MT8163_DITHER_MOUT_EN_RDMA0,
++		    MT8163_DITHER_MOUT_EN_RDMA0),
++	MMSYS_ROUTE(RDMA0, UFOE,
++		    MT8163_DISP_REG_CONFIG_DISP_RDMA0_SOUT_SEL_IN,
++		    MT8163_RDMA0_SOUT_SEL_IN_MASK,
++		    MT8163_RDMA0_SOUT_SEL_IN_UFOE),
++	MMSYS_ROUTE(RDMA0, UFOE,
++		    MT8163_DISP_REG_CONFIG_DISP_UFOE_SEL_IN,
++		    BIT(0),
++		    MT8163_UFOE_SEL_IN_RDMA0),
++	MMSYS_ROUTE(UFOE, DSI0,
++		    MT8163_DISP_REG_CONFIG_DISP_UFOE_MOUT_EN,
++		    MT8163_UFOE_MOUT_EN_DSI0,
++		    MT8163_UFOE_MOUT_EN_DSI0),
++	MMSYS_ROUTE(UFOE, DSI0,
++		    MT8163_DISP_REG_CONFIG_DSI0_SEL_IN,
++		    MT8163_DSI0_SEL_IN_MASK,
++		    MT8163_DSI0_SEL_IN_UFOE),
++	MMSYS_ROUTE(RDMA0, DSI0,
++		    MT8163_DISP_REG_CONFIG_DISP_RDMA0_SOUT_SEL_IN,
++		    MT8163_RDMA0_SOUT_SEL_IN_MASK,
++		    MT8163_RDMA0_SOUT_SEL_IN_DSI0),
++	MMSYS_ROUTE(RDMA0, DSI0,
++		    MT8163_DISP_REG_CONFIG_DSI0_SEL_IN,
++		    MT8163_DSI0_SEL_IN_MASK,
++		    MT8163_DSI0_SEL_IN_RDMA0),
++};
++
++#endif /* __SOC_MEDIATEK_MT8163_MMSYS_H */
+diff --git a/drivers/soc/mediatek/mtk-mmsys.c b/drivers/soc/mediatek/mtk-mmsys.c
+--- a/drivers/soc/mediatek/mtk-mmsys.c
++++ b/drivers/soc/mediatek/mtk-mmsys.c
+@@ -14,6 +14,7 @@
+ #include <linux/soc/mediatek/mtk-mmsys.h>
+ 
+ #include "mtk-mmsys.h"
++#include "mt8163-mmsys.h"
+ #include "mt8167-mmsys.h"
+ #include "mt8173-mmsys.h"
+ #include "mt8183-mmsys.h"
+@@ -53,6 +54,11 @@ static const struct mtk_mmsys_driver_data mt6797_mmsys_driver_data = {
+ 	.clk_driver = "clk-mt6797-mm",
+ };
+ 
++static const struct mtk_mmsys_driver_data mt8163_mmsys_driver_data = {
++	.routes = mt8163_mmsys_routing_table,
++	.num_routes = ARRAY_SIZE(mt8163_mmsys_routing_table),
++};
++
+ static const struct mtk_mmsys_driver_data mt8167_mmsys_driver_data = {
+ 	.clk_driver = "clk-mt8167-mm",
+ 	.routes = mt8167_mmsys_routing_table,
+@@ -426,19 +432,22 @@ static int mtk_mmsys_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, mmsys);
+ 
+-	clks = platform_device_register_data(&pdev->dev, mmsys->data->clk_driver,
+-					     PLATFORM_DEVID_AUTO, NULL, 0);
+-	if (IS_ERR(clks))
+-		return PTR_ERR(clks);
+-	mmsys->clks_pdev = clks;
++	if (mmsys->data->clk_driver) {
++		clks = platform_device_register_data(&pdev->dev, mmsys->data->clk_driver,
++						     PLATFORM_DEVID_AUTO, NULL, 0);
++		if (IS_ERR(clks))
++			return PTR_ERR(clks);
++		mmsys->clks_pdev = clks;
++	}
+ 
+ 	if (mmsys->data->is_vppsys)
+ 		goto out_probe_done;
+ 
+ 	drm = platform_device_register_data(&pdev->dev, "mediatek-drm",
+ 					    PLATFORM_DEVID_AUTO, NULL, 0);
+ 	if (IS_ERR(drm)) {
+-		platform_device_unregister(clks);
++		if (mmsys->clks_pdev)
++			platform_device_unregister(mmsys->clks_pdev);
+ 		return PTR_ERR(drm);
+ 	}
+ 	mmsys->drm_pdev = drm;
+@@ -461,6 +470,7 @@ static const struct of_device_id of_match_mtk_mmsys[] = {
+ 	{ .compatible = "mediatek,mt6779-mmsys", .data = &mt6779_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt6795-mmsys", .data = &mt6795_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt6797-mmsys", .data = &mt6797_mmsys_driver_data },
++	{ .compatible = "mediatek,mt8163-mmsys", .data = &mt8163_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt8167-mmsys", .data = &mt8167_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt8173-mmsys", .data = &mt8173_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt8183-mmsys", .data = &mt8183_mmsys_driver_data },
+diff --git a/drivers/soc/mediatek/mtk-mutex.c b/drivers/soc/mediatek/mtk-mutex.c
+--- a/drivers/soc/mediatek/mtk-mutex.c
++++ b/drivers/soc/mediatek/mtk-mutex.c
+@@ -65,6 +65,20 @@
+ #define MT8186_MUTEX_EOF_DSI0			(MT8186_MUTEX_SOF_DSI0 << 6)
+ #define MT8186_MUTEX_EOF_DPI0			(MT8186_MUTEX_SOF_DPI0 << 6)
+ 
++#define MT8163_MUTEX_MOD_DISP_OVL0		6
++#define MT8163_MUTEX_MOD_DISP_OVL1		7
++#define MT8163_MUTEX_MOD_DISP_RDMA0		8
++#define MT8163_MUTEX_MOD_DISP_RDMA1		9
++#define MT8163_MUTEX_MOD_DISP_WDMA0		10
++#define MT8163_MUTEX_MOD_DISP_COLOR		11
++#define MT8163_MUTEX_MOD_DISP_CCORR		12
++#define MT8163_MUTEX_MOD_DISP_AAL		13
++#define MT8163_MUTEX_MOD_DISP_GAMMA		14
++#define MT8163_MUTEX_MOD_DISP_DITHER		15
++#define MT8163_MUTEX_MOD_DISP_UFOE		16
++#define MT8163_MUTEX_MOD_DISP_PWM		17
++#define MT8163_MUTEX_MOD_DISP_WDMA1		18
++
+ #define MT8167_MUTEX_MOD_DISP_PWM		1
+ #define MT8167_MUTEX_MOD_DISP_OVL0		6
+ #define MT8167_MUTEX_MOD_DISP_OVL1		7
+@@ -397,6 +411,22 @@ static const u8 mt2712_mutex_mod[DDP_COMPONENT_ID_MAX] = {
+ 	[DDP_COMPONENT_WDMA1] = MT2712_MUTEX_MOD_DISP_WDMA1,
+ };
+ 
++static const u8 mt8163_mutex_mod[DDP_COMPONENT_ID_MAX] = {
++	[DDP_COMPONENT_AAL0] = MT8163_MUTEX_MOD_DISP_AAL,
++	[DDP_COMPONENT_CCORR] = MT8163_MUTEX_MOD_DISP_CCORR,
++	[DDP_COMPONENT_COLOR0] = MT8163_MUTEX_MOD_DISP_COLOR,
++	[DDP_COMPONENT_DITHER0] = MT8163_MUTEX_MOD_DISP_DITHER,
++	[DDP_COMPONENT_GAMMA] = MT8163_MUTEX_MOD_DISP_GAMMA,
++	[DDP_COMPONENT_OVL0] = MT8163_MUTEX_MOD_DISP_OVL0,
++	[DDP_COMPONENT_OVL1] = MT8163_MUTEX_MOD_DISP_OVL1,
++	[DDP_COMPONENT_PWM0] = MT8163_MUTEX_MOD_DISP_PWM,
++	[DDP_COMPONENT_RDMA0] = MT8163_MUTEX_MOD_DISP_RDMA0,
++	[DDP_COMPONENT_RDMA1] = MT8163_MUTEX_MOD_DISP_RDMA1,
++	[DDP_COMPONENT_UFOE] = MT8163_MUTEX_MOD_DISP_UFOE,
++	[DDP_COMPONENT_WDMA0] = MT8163_MUTEX_MOD_DISP_WDMA0,
++	[DDP_COMPONENT_WDMA1] = MT8163_MUTEX_MOD_DISP_WDMA1,
++};
++
+ static const u8 mt8167_mutex_mod[DDP_COMPONENT_ID_MAX] = {
+ 	[DDP_COMPONENT_AAL0] = MT8167_MUTEX_MOD_DISP_AAL,
+ 	[DDP_COMPONENT_CCORR] = MT8167_MUTEX_MOD_DISP_CCORR,
+@@ -754,6 +784,15 @@ static const struct mtk_mutex_data mt6795_mutex_driver_data = {
+ 	.mutex_sof_reg = MT2701_MUTEX0_SOF0,
+ };
+ 
++static const struct mtk_mutex_data mt8163_mutex_driver_data = {
++	.mutex_mod = mt8163_mutex_mod,
++	.mutex_sof = mt8167_mutex_sof,
++	.mutex_mod_reg = MT2701_MUTEX0_MOD0,
++	.mutex_mod1_reg = MT2701_MUTEX0_MOD1,
++	.mutex_sof_reg = MT2701_MUTEX0_SOF0,
++	.no_clk = true,
++};
++
+ static const struct mtk_mutex_data mt8167_mutex_driver_data = {
+ 	.mutex_mod = mt8167_mutex_mod,
+ 	.mutex_sof = mt8167_mutex_sof,
+@@ -1133,6 +1172,7 @@ static const struct of_device_id mutex_driver_dt_match[] = {
+ 	{ .compatible = "mediatek,mt2701-disp-mutex", .data = &mt2701_mutex_driver_data },
+ 	{ .compatible = "mediatek,mt2712-disp-mutex", .data = &mt2712_mutex_driver_data },
+ 	{ .compatible = "mediatek,mt6795-disp-mutex", .data = &mt6795_mutex_driver_data },
++	{ .compatible = "mediatek,mt8163-disp-mutex", .data = &mt8163_mutex_driver_data },
+ 	{ .compatible = "mediatek,mt8167-disp-mutex", .data = &mt8167_mutex_driver_data },
+ 	{ .compatible = "mediatek,mt8173-disp-mutex", .data = &mt8173_mutex_driver_data },
+ 	{ .compatible = "mediatek,mt8183-disp-mutex", .data = &mt8183_mutex_driver_data },

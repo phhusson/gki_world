@@ -22,18 +22,6 @@
 	chosen {
 		stdout-path = "serial0:921600n8";
 		bootargs = "console=ttyS0,921600n8 console=tty0 ignore_loglevel loglevel=8 nokaslr clk_ignore_unused regulator_ignore_unused";
-		#address-cells = <2>;
-		#size-cells = <2>;
-		ranges;
-
-		framebuffer@bd600000 {
-			compatible = "simple-framebuffer";
-			reg = <0x0 0xbd600000 0x0 0x400000>;
-			width = <800>;
-			height = <1280>;
-			stride = <3200>;
-			format = "a8r8g8b8";
-		};
 	};
 
 	/*
@@ -112,4 +100,74 @@
 	non-removable;
 	vmmc-supply = <&ldo_vemc3v3>;
 	vqmmc-supply = <&ldo_vio18>;
+};
+
+&mmsys {
+	status = "okay";
+};
+
+&ovl0 {
+	status = "okay";
+};
+
+&rdma0 {
+	status = "okay";
+};
+
+&color0 {
+	status = "okay";
+};
+
+&ccorr {
+	status = "okay";
+};
+
+&aal0 {
+	status = "okay";
+};
+
+&gamma {
+	status = "okay";
+};
+
+&dither0 {
+	status = "okay";
+};
+
+&mutex {
+	status = "okay";
+};
+
+&mipi_tx0 {
+	status = "okay";
+};
+
+&dsi0 {
+	status = "okay";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	panel@0 {
+		compatible = "asus,p028-panel";
+		reg = <0>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dsi_out>;
+			};
+		};
+	};
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+
+			dsi_out: endpoint {
+				remote-endpoint = <&panel_in>;
+			};
+		};
+	};
 };

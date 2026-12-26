@@ -56,6 +56,13 @@ if ! grep -q pinctrl-mt8163 "$KERNEL/drivers/pinctrl/mediatek/Makefile"; then
 		>> "$KERNEL/drivers/pinctrl/mediatek/Makefile"
 fi
 
+cp "$ROOT/device/asus/p028/linux/panel-asus-p028.c" \
+   "$KERNEL/drivers/gpu/drm/panel/"
+if ! grep -q panel-asus-p028 "$KERNEL/drivers/gpu/drm/panel/Makefile"; then
+	echo 'obj-$(CONFIG_DRM_PANEL) += panel-asus-p028.o' \
+		>> "$KERNEL/drivers/gpu/drm/panel/Makefile"
+fi
+
 cp "$ROOT/soc/mediatek/mt8163/mt8163.dtsi" \
    "$ROOT/device/asus/p028/linux/mt8163-asus-p028.dts" \
    "$KERNEL/arch/arm64/boot/dts/mediatek/"

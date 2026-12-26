@@ -499,5 +499,104 @@
 			clock-names = "source", "hclk";
 			status = "disabled";
 		};
+
+		mmsys: clock-controller@14000000 {
+			compatible = "mediatek,mt8163-mmsys", "syscon";
+			reg = <0x0 0x14000000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		ovl0: ovl@14007000 {
+			compatible = "mediatek,mt8163-disp-ovl", "mediatek,mt8173-disp-ovl";
+			reg = <0x0 0x14007000 0x0 0x1000>;
+			interrupt-parent = <&sysirq>;
+			interrupts = <GIC_SPI 184 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&clk200m>;
+			status = "disabled";
+		};
+
+		rdma0: rdma@14009000 {
+			compatible = "mediatek,mt8163-disp-rdma", "mediatek,mt8173-disp-rdma";
+			reg = <0x0 0x14009000 0x0 0x1000>;
+			interrupt-parent = <&sysirq>;
+			interrupts = <GIC_SPI 186 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&clk200m>;
+			status = "disabled";
+		};
+
+		color0: color@1400c000 {
+			compatible = "mediatek,mt8163-disp-color", "mediatek,mt8173-disp-color";
+			reg = <0x0 0x1400c000 0x0 0x1000>;
+			interrupt-parent = <&sysirq>;
+			interrupts = <GIC_SPI 189 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&clk200m>;
+			status = "disabled";
+		};
+
+		ccorr: ccorr@1400d000 {
+			compatible = "mediatek,mt8163-disp-ccorr", "mediatek,mt8183-disp-ccorr";
+			reg = <0x0 0x1400d000 0x0 0x1000>;
+			interrupt-parent = <&sysirq>;
+			interrupts = <GIC_SPI 190 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&clk200m>;
+			status = "disabled";
+		};
+
+		aal0: aal@1400e000 {
+			compatible = "mediatek,mt8163-disp-aal", "mediatek,mt8173-disp-aal";
+			reg = <0x0 0x1400e000 0x0 0x1000>;
+			interrupt-parent = <&sysirq>;
+			interrupts = <GIC_SPI 191 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&clk200m>;
+			status = "disabled";
+		};
+
+		gamma: gamma@1400f000 {
+			compatible = "mediatek,mt8163-disp-gamma", "mediatek,mt8173-disp-gamma";
+			reg = <0x0 0x1400f000 0x0 0x1000>;
+			interrupt-parent = <&sysirq>;
+			interrupts = <GIC_SPI 192 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&clk200m>;
+			status = "disabled";
+		};
+
+		dither0: dither@14010000 {
+			compatible = "mediatek,mt8163-disp-dither", "mediatek,mt8167-disp-dither";
+			reg = <0x0 0x14010000 0x0 0x1000>;
+			interrupt-parent = <&sysirq>;
+			interrupts = <GIC_SPI 193 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&clk200m>;
+			status = "disabled";
+		};
+
+		dsi0: dsi@14012000 {
+			compatible = "mediatek,mt8163-dsi", "mediatek,mt8173-dsi";
+			reg = <0x0 0x14012000 0x0 0x1000>;
+			interrupt-parent = <&sysirq>;
+			interrupts = <GIC_SPI 195 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&clk200m>, <&clk200m>, <&mipi_tx0>;
+			clock-names = "engine", "digital", "hs";
+			phys = <&mipi_tx0>;
+			phy-names = "dphy";
+			status = "disabled";
+		};
+
+		mutex: mutex@14015000 {
+			compatible = "mediatek,mt8163-disp-mutex";
+			reg = <0x0 0x14015000 0x0 0x1000>;
+			interrupt-parent = <&sysirq>;
+			interrupts = <GIC_SPI 177 IRQ_TYPE_LEVEL_LOW>;
+			status = "disabled";
+		};
+
+		mipi_tx0: dsi-phy@10215000 {
+			compatible = "mediatek,mt8163-mipi-tx", "mediatek,mt8173-mipi-tx";
+			reg = <0x0 0x10215000 0x0 0x1000>;
+			clocks = <&clk26m>;
+			clock-output-names = "mipi_tx0_pll";
+			#clock-cells = <0>;
+			#phy-cells = <0>;
+			status = "disabled";
+		};
 	};
 };

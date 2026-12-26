@@ -331,7 +331,7 @@ static void handle_cmd(int out, char *cmd)
 			reply(out, line);
 		}
 	} else {
-		snprintf(line, sizeof(line), "ERR unknown: %s\n", cmd);
+		snprintf(line, sizeof(line), "ERR unknown: %.400s\n", cmd);
 		reply(out, line);
 	}
 	reply(out, "__END__\n");
@@ -395,6 +395,8 @@ int main(void)
 	mount("sysfs", "/sys", "sysfs", 0, NULL);
 	mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
 	mount("configfs", "/sys/kernel/config", "configfs", 0, NULL);
+	mount("pstore", "/sys/fs/pstore", "pstore", 0, NULL);
+	mount("debugfs", "/sys/kernel/debug", "debugfs", 0, NULL);
 
 	wdt_init();
 	log_msg("gkiw-p028: PID 1 started!\n");
