@@ -1,0 +1,65 @@
+From: Antigravity <antigravity@local>
+Subject: [PATCH] net: ipa: release uC proxy power ref if setup does not complete
+
+ipa_uc_power() takes a proxy pm_runtime_get_sync() reference on
+QCOM_SSR_BEFORE_POWERUP and only drops it on IPA_UC_RESPONSE_INIT_COMPLETED.
+On modems that do not initialize the IPA microcontroller, the reference is
+never released, permanently keeping IPA active with ipa_clk and its
+interconnect paths enabled. Add ipa_uc_power_release() and call it on
+QCOM_SSR_AFTER_POWERUP / QCOM_SSR_BEFORE_SHUTDOWN when !ipa->setup_complete.
+
+Signed-off-by: Antigravity <antigravity@local>
+---
+diff --git a/drivers/net/ipa/ipa_modem.c b/drivers/net/ipa/ipa_modem.c
+index d84c1dbd3..e5e3cbfa7 100644
+--- a/drivers/net/ipa/ipa_modem.c
++++ b/drivers/net/ipa/ipa_modem.c
+@@ -464,6 +464,8 @@ static int ipa_modem_notify(struct notifier_block *nb, unsigned long action,
+ 
+ 	case QCOM_SSR_AFTER_POWERUP:
+ 		dev_info(dev, "received modem running event\n");
++		if (!ipa->setup_complete)
++			ipa_uc_power_release(ipa);
+ 		break;
+ 
+ 	case QCOM_SSR_BEFORE_SHUTDOWN:
+@@ -471,6 +473,8 @@ static int ipa_modem_notify(struct notifier_block *nb, unsigned long action,
+ 			 notify_data->crashed ? "crashed" : "stopping");
+ 		if (ipa->setup_complete)
+ 			ipa_modem_crashed(ipa);
++		else
++			ipa_uc_power_release(ipa);
+ 		break;
+ 
+ 	case QCOM_SSR_AFTER_SHUTDOWN:
+diff --git a/drivers/net/ipa/ipa_uc.c b/drivers/net/ipa/ipa_uc.c
+index dc7e92f2a..8708d5c09 100644
+--- a/drivers/net/ipa/ipa_uc.c
++++ b/drivers/net/ipa/ipa_uc.c
+@@ -205,6 +205,14 @@ void ipa_uc_deconfig(struct ipa *ipa)
+ 	(void)pm_runtime_put_autosuspend(dev);
+ }
+ 
++void ipa_uc_power_release(struct ipa *ipa)
++{
++	if (ipa->uc_powered) {
++		(void)pm_runtime_put_autosuspend(ipa->dev);
++		ipa->uc_powered = false;
++	}
++}
++
+ /* Take a proxy power reference for the microcontroller */
+ void ipa_uc_power(struct ipa *ipa)
+ {
+diff --git a/drivers/net/ipa/ipa_uc.h b/drivers/net/ipa/ipa_uc.h
+index 12997ecf5..5570951dd 100644
+--- a/drivers/net/ipa/ipa_uc.h
++++ b/drivers/net/ipa/ipa_uc.h
+@@ -40,6 +40,7 @@ void ipa_uc_deconfig(struct ipa *ipa);
+  * message (in ipa_uc_response_hdlr()) we drop this power reference.
+  */
+ void ipa_uc_power(struct ipa *ipa);
++void ipa_uc_power_release(struct ipa *ipa);
+ 
+ /**
+  * ipa_uc_panic_notifier()
