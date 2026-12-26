@@ -126,7 +126,7 @@ new file mode 100644
 index 00000000..6a1c8e21
 --- /dev/null
 +++ b/board/mediatek/mt8163/board.c
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,533 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MediaTek MT8163 development second stage.
@@ -310,9 +310,32 @@ index 00000000..6a1c8e21
 +#define I2C_STAT_MASK		(I2C_STAT_COMP | I2C_STAT_ACKERR | I2C_STAT_HS_NACKERR)
 +
 +#define BQ25896_ADDR		0x6b
++#define BQ25896_REG_ADC_CTRL	0x02
++#define BQ25896_ADC_CONV_RATE	BIT(6)
 +#define BQ25896_REG_CFG		0x03
 +#define BQ25896_CFG_WD_RST	BIT(6)
++#define BQ25896_REG_STATUS	0x0b
++#define BQ25896_STATUS_PG	BIT(2)
++#define BQ25896_REG_BATV	0x0e
++#define BQ25896_REG_ICHGR	0x12
 +#define GKIW_CHARGER_PET_MS	5000
++
++/*
++ * MT6323 PMIC wrapper & RTC registers (verified in stock preloader and LK).
++ * WACS2_CMD format: (write << 31) | ((adr >> 1) << 16) | (data & 0xffff).
++ * Setting RTC_PDN1 bit 13 (or WDT_NONRST2 bit 2) tells LK to enter fastboot.
++ */
++#define MTK_WDT_NONRST2		0x10007024
++#define MTK_WDT_NONRST2_FB	BIT(2)
++
++#define MT6323_PWRAP_WACS2_CMD		0x1000d0a0
++#define MT6323_PWRAP_WACS2_RDATA	0x1000d0a4
++#define MT6323_PWRAP_WACS2_VLDCLR	0x1000d0a8
++
++#define MT6323_RTC_PDN1		0xe02c
++#define MT6323_RTC_PROT		0xe036
++#define MT6323_RTC_WRTGR	0xe03c
++#define MT6323_RTC_PDN1_FB	BIT(13)
 +
 +static unsigned long gkiw_charger_last_pet;
 +
@@ -373,6 +396,17 @@ index 00000000..6a1c8e21
 +	return ret;
 +}
 +
++static void bq25896_enable_adc(void)
++{
++	u8 v;
++
++	if (mt8163_i2c0_read_reg(BQ25896_ADDR, BQ25896_REG_ADC_CTRL, &v))
++		return;
++	if (!(v & BQ25896_ADC_CONV_RATE))
++		mt8163_i2c0_write_reg(BQ25896_ADDR, BQ25896_REG_ADC_CTRL,
++				      v | BQ25896_ADC_CONV_RATE);
++}
++
 +static void bq25896_pet(void)
 +{
 +	u8 cfg;
@@ -412,8 +446,9 @@ index 00000000..6a1c8e21
 +	/* Turn off LCD backlight to save power while sitting in fastboot. */
 +	gkiw_board_backlight(0);
 +
-+	/* Kick BQ25896 charger watchdog immediately and start periodic pet. */
++	/* Enable BQ25896 continuous 1 Hz ADC and kick watchdog immediately. */
 +	gkiw_charger_last_pet = get_timer(0);
++	bq25896_enable_adc();
 +	bq25896_pet();
 +
 +	if (CONFIG_IS_ENABLED(USB_GADGET)) {
@@ -448,8 +483,165 @@ index 00000000..6a1c8e21
 +	}
 +}
 +
++static int mt6323_pwrap_wait_idle(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < 100000; i++) {
++		u32 r = readl((void __iomem *)MT6323_PWRAP_WACS2_RDATA);
++
++		if (((r >> 16) & 7) == 0 && ((r >> 22) & 1))
++			return 0;
++	}
++	return -1;
++}
++
++static int mt6323_pwrap_write(u32 adr, u32 data)
++{
++	if (mt6323_pwrap_wait_idle())
++		return -1;
++	writel((1u << 31) | ((adr >> 1) << 16) | (data & 0xffff),
++	       (void __iomem *)MT6323_PWRAP_WACS2_CMD);
++	return 0;
++}
++
++static int mt6323_pwrap_read(u32 adr, u32 *out)
++{
++	unsigned int i;
++
++	if (mt6323_pwrap_wait_idle())
++		return -1;
++	writel((adr >> 1) << 16, (void __iomem *)MT6323_PWRAP_WACS2_CMD);
++	for (i = 0; i < 100000; i++) {
++		u32 r = readl((void __iomem *)MT6323_PWRAP_WACS2_RDATA);
++
++		if (((r >> 16) & 7) == 6) {
++			writel(1, (void __iomem *)MT6323_PWRAP_WACS2_VLDCLR);
++			*out = r & 0xffff;
++			return 0;
++		}
++	}
++	return -1;
++}
++
++static void mt6323_rtc_trigger(void)
++{
++	mt6323_pwrap_write(MT6323_RTC_WRTGR, 1);
++	mt6323_pwrap_wait_idle();
++}
++
++static int mt6323_rtc_fastboot_set(int enable)
++{
++	u32 pdn1, nonrst;
++
++	/* Best-effort TOPRGU NONRST2 flag. */
++	nonrst = readl((void __iomem *)MTK_WDT_NONRST2);
++	if (enable)
++		nonrst |= MTK_WDT_NONRST2_FB;
++	else
++		nonrst &= ~MTK_WDT_NONRST2_FB;
++	writel(nonrst, (void __iomem *)MTK_WDT_NONRST2);
++
++	/* Unlock MT6323 RTC write protection. */
++	if (mt6323_pwrap_write(MT6323_RTC_PROT, 0x586a))
++		return -1;
++	mt6323_rtc_trigger();
++	if (mt6323_pwrap_write(MT6323_RTC_PROT, 0x9136))
++		return -1;
++	mt6323_rtc_trigger();
++
++	if (mt6323_pwrap_read(MT6323_RTC_PDN1, &pdn1))
++		return -1;
++	if (enable)
++		pdn1 |= MT6323_RTC_PDN1_FB;
++	else
++		pdn1 &= ~MT6323_RTC_PDN1_FB;
++	if (mt6323_pwrap_write(MT6323_RTC_PDN1, pdn1))
++		return -1;
++	mt6323_rtc_trigger();
++	return 0;
++}
++
++int gkiw_board_battery_uv(int *uv)
++{
++	u8 v;
++
++	if (mt8163_i2c0_read_reg(BQ25896_ADDR, BQ25896_REG_BATV, &v))
++		return -1;
++	*uv = (2304 + ((int)(v & 0x7f) * 20)) * 1000;
++	return 0;
++}
++
++int gkiw_board_battery_current(int *ua)
++{
++	u8 v;
++
++	if (mt8163_i2c0_read_reg(BQ25896_ADDR, BQ25896_REG_ICHGR, &v))
++		return -1;
++	*ua = (int)(v & 0x7f) * 50 * 1000;
++	return 0;
++}
++
++int gkiw_fastboot_battery(const char *name, char *value, int len)
++{
++	if (!strcmp(name, "battery-voltage")) {
++		int uv;
++
++		if (gkiw_board_battery_uv(&uv))
++			return -1;
++		snprintf(value, len, "%d", uv / 1000);
++		return 0;
++	}
++	if (!strcmp(name, "battery-current")) {
++		int ua;
++
++		if (gkiw_board_battery_current(&ua))
++			return -1;
++		snprintf(value, len, "%d", ua / 1000);
++		return 0;
++	}
++	if (!strcmp(name, "charger-online")) {
++		u8 st;
++
++		if (mt8163_i2c0_read_reg(BQ25896_ADDR, BQ25896_REG_STATUS, &st))
++			return -1;
++		snprintf(value, len, "%d", (st & BQ25896_STATUS_PG) ? 1 : 0);
++		return 0;
++	}
++	if (!strcmp(name, "battery-status")) {
++		u8 st;
++		int chrg;
++
++		if (mt8163_i2c0_read_reg(BQ25896_ADDR, BQ25896_REG_STATUS, &st))
++			return -1;
++		chrg = (st >> 3) & 3;
++		snprintf(value, len, "%s",
++			 chrg == 3 ? "full" :
++			 (chrg == 1 || chrg == 2) ? "charging" :
++			 "discharging");
++		return 0;
++	}
++	if (!strcmp(name, "battery-current-sign")) {
++		u8 st;
++		int chrg;
++
++		if (mt8163_i2c0_read_reg(BQ25896_ADDR, BQ25896_REG_STATUS, &st))
++			return -1;
++		chrg = (st >> 3) & 3;
++		snprintf(value, len, "%s", (chrg == 1 || chrg == 2) ? "+" : "0");
++		return 0;
++	}
++	return -1;
++}
++
++int gkiw_board_fastboot_reset(void)
++{
++	return mt6323_rtc_fastboot_set(1);
++}
++
 +void gkiw_fastboot_reboot(void)
 +{
++	mt6323_rtc_fastboot_set(0);
 +	reset_cpu();
 +}
 +
@@ -461,7 +653,7 @@ index 00000000..6a1c8e21
 +
 +int fastboot_set_reboot_flag(enum fastboot_reboot_reason reason)
 +{
-+	return 0;
++	return mt6323_rtc_fastboot_set(reason == FASTBOOT_REBOOT_REASON_BOOTLOADER);
 +}
 +
 +void gkiw_board_hang(void)
