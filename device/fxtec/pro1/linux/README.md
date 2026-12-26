@@ -214,9 +214,14 @@ Working:
     `venus.mdt` in the diag initramfs), and `mdss`, `camss_top`,
     `video_top`, `bimc_smmu`, and `lpass_core_gdsc` remain `on` in
     `pm_genpd_summary` even with all child devices `suspended`.
-  - Note: reading `/sys/kernel/debug/clk/clk_summary` after blanking
-    triggers an SError in `clk_is_enabled_regmap` on a powered-off
-    MDSS/DSI clock register.
+  - Note: `/sys/kernel/debug/clk/clk_summary` reads cleanly (`588` lines)
+    while blanked; the earlier SError in `clk_is_enabled_regmap` occurred
+    during `gkiw-wdt` shutdown (`arm-smmu` disabling / `q6v5-mss` fatal
+    error).  Blanking gates off `dsi0vco_clk` (`1.98 GHz`), `dsi0_pll_*`,
+    `mdss_pclk0_clk`, `mdss_byte0*`, `mdss_vsync_clk`, and `mdss_esc0_clk`,
+    leaving `mmpll1` (`812 MHz`) / `mdss_axi_clk` (`406 MHz`),
+    `mdss_mdp_clk` (`300 MHz`), `bimc_smmu_axi_clk` (`406 MHz`), and
+    `mdss_ahb_clk` (`40 MHz`) enabled.
 - `cpuidle` & devfreq: verified all 3 idle states active (`WFI`,
   `cpu-sleep-0-0`, `cpu-sleep-0-1`), `1da4000.ufshc` devfreq (`50–200 MHz`),
   and `5000000.gpu` devfreq (`257–710 MHz`).
