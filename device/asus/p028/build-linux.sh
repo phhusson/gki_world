@@ -84,7 +84,7 @@ python3 "$ROOT/device/asus/p028/linux/mkbootimg-android.py" \
 	--dtb-offset 0x07880000 \
 	--tags-offset 0x0f000000 \
 	--pagesize 2048 \
-	--cmdline "console=ttyS0,921600n8 ignore_loglevel loglevel=8 nokaslr clk_ignore_unused regulator_ignore_unused" \
+	--cmdline "console=ttyS0,921600n8 console=tty0 ignore_loglevel loglevel=8 nokaslr clk_ignore_unused regulator_ignore_unused" \
 	--output "$OUT/boot-linux.img"
 
 echo "built: $OUT/boot-linux.img"

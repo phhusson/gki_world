@@ -269,6 +269,32 @@ static void handle_cmd(int out, char *cmd)
 		} else {
 			reply(out, "ERR no wdt\n");
 		}
+	} else if (!strncmp(cmd, "bl ", 3)) {
+		unsigned int lvl = (unsigned int)strtoul(cmd + 3, NULL, 0);
+		void *map = g_mem_fd >= 0 ?
+			mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED,
+			     g_mem_fd, 0x14014000UL) : MAP_FAILED;
+
+		if (map != MAP_FAILED) {
+			volatile uint32_t *pwm = (volatile uint32_t *)map;
+
+			if (lvl == 0) {
+				pwm[0x00 / 4] = 0;
+				pwm[0x1c / 4] = 0;
+			} else {
+				if (lvl > 1023)
+					lvl = 1023;
+				pwm[0x1c / 4] = (lvl << 16) | 0x3ffU;
+				pwm[0x0c / 4] = 1;
+				pwm[0x0c / 4] = 0;
+				pwm[0x00 / 4] = 1;
+			}
+			munmap(map, 4096);
+			snprintf(line, sizeof(line), "OK bl %u\n", lvl);
+			reply(out, line);
+		} else {
+			reply(out, "ERR bl mmap\n");
+		}
 	} else if (!strcmp(cmd, "reboot")) {
 		reply(out, "OK reboot\n");
 		if (g_wdt)
