@@ -409,6 +409,17 @@
 	};
 
 	soc {
+		/* DB8500 B2R2 2D blitter/CSC engine (V4L2 mem2mem). */
+		b2r2@80130000 {
+			compatible = "stericsson,db8500-b2r2";
+			reg = <0x80130000 0x1000>;
+			interrupts = <GIC_SPI 56 IRQ_TYPE_LEVEL_HIGH>;
+			vsupply-supply = <&db8500_b2r2_mcde_reg>;
+			clocks = <&prcmu_clk PRCMU_B2R2CLK>;
+			clock-names = "b2r2clk";
+			status = "okay";
+		};
+
 		/* UART0 (GPIO0..3): ST-Ericsson CG2900/CG2905 Bluetooth HCI H:4. */
 		serial@80120000 {
 			/delete-property/ dmas;
