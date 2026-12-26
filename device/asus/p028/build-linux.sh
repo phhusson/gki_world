@@ -81,6 +81,8 @@ mkdir -p "$TMP/root/dev" "$TMP/root/proc" "$TMP/root/sys" \
 "$CC" -static -O2 -s -o "$TMP/root/init" "$ROOT/device/asus/p028/linux/init.c"
 "$CC" -static -O2 -s -o "$TMP/root/bin/gkiw-adbd" \
 	"$ROOT/global/harness/linux/adbd.c"
+"$CC" -static -O2 -s -o "$TMP/root/bin/gkiw-i2c" \
+	"$ROOT/global/harness/linux/gkiw-i2c.c"
 if [ -x "$ROOT/.bootloader/alpine-root/bin/busybox" ]; then
 	cp "$ROOT/.bootloader/alpine-root/bin/busybox" "$TMP/root/bin/busybox"
 	cp -a "$ROOT/.bootloader/alpine-root/lib/ld-musl-aarch64.so.1" \
@@ -96,7 +98,7 @@ if [ -x "$ROOT/.bootloader/alpine-root/bin/busybox" ]; then
 fi
 "$CC" -static -O2 -s -o "$TMP/root/bin/pet" "$ROOT/device/asus/p028/linux/wdt.c"
 ln -sf pet "$TMP/root/bin/wdt-reboot"
-chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-adbd" "$TMP/root/bin/pet"
+chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-adbd" "$TMP/root/bin/gkiw-i2c" "$TMP/root/bin/pet"
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$TMP/initramfs.cpio.gz"
 
