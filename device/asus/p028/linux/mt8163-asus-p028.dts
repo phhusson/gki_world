@@ -123,6 +123,8 @@
 		pinctrl-0 = <&usbc_int_default>;
 		interrupt-parent = <&pio>;
 		interrupts = <16 IRQ_TYPE_LEVEL_LOW>; /* EINT16 = GPIO48 */
+		/* Untested: host-mode VBUS boost may also need GPIO 5/73 from stock DTB */
+		vbus-supply = <&usb_otg_vbus>;
 
 		connector {
 			compatible = "usb-c-connector";
@@ -145,6 +147,11 @@
 		ti,minimum-sys-voltage = <3500000>;
 		ti,boost-voltage = <5000000>;
 		ti,boost-max-current = <1200000>;
+
+		/* Untested */
+		usb_otg_vbus: usb-otg-vbus {
+			regulator-name = "usb_otg_vbus";
+		};
 	};
 };
 
