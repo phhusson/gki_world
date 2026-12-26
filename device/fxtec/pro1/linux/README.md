@@ -225,9 +225,15 @@ Working:
     settling).
   - Remaining blanked idle blockers: `mmcc` (`c8c0000.clock-controller`)
     stays at `state_synced: 0` (blocked by `cc00000.video-codec` missing
-    `venus.mdt` in the diag initramfs), and `mdss`, `camss_top`,
-    `video_top`, `bimc_smmu`, and `lpass_core_gdsc` remain `on` in
-    `pm_genpd_summary` even with all child devices `suspended`.
+    `venus.mdt` in the diag initramfs), though with `venus` disabled all
+    4 MMCC GDSCs (`mdss`, `camss_top`, `video_top`, `bimc_smmu`) reach
+    `off-0` when blanked (only `lpass_core_gdsc` and `usb_30_gdsc` remain
+    `on`).
+  - `1e40000.ipa` holds `ipa_clk` at `clk_enable_count=1, rate=2147483647`
+    and `80/640 MB/s` across `a2noc`/`snoc`/`imem`/`bimc`/`slv_ebi` while
+    waiting for `ipa-setup-ready`.  Unbinding `1e40000.ipa` drops
+    `mas_a2noc_snoc`, `slv_imem`, `slv_ipa`, and `mas_mnoc_bimc` to `0`
+    and `slv_ebi` (DDR) from `1013/2288 MB/s` to `240/1144 MB/s`.
   - Note: `/sys/kernel/debug/clk/clk_summary` reads cleanly (`588` lines)
     while blanked; the earlier SError in `clk_is_enabled_regmap` occurred
     during `gkiw-wdt` shutdown (`arm-smmu` disabling / `q6v5-mss` fatal
