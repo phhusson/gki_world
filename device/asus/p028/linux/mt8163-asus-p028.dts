@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Asus ZenPad 10 (P028 / Z301M), MediaTek MT8163.
+ *
+ * Minimal mainline Linux bringup board tree: CPUs, memory, reserved windows
+ * matching U-Boot 2ndstage (ATF, ramoops/pstore, 2ndstage console log),
+ * UART0 console and MUSB peripheral gadget.
+ */
+
+/dts-v1/;
+
+#include "mt8163.dtsi"
+
+/ {
+	model = "Asus ZenPad 10 (P028)";
+	compatible = "asus,p028", "mediatek,mt8163";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		stdout-path = "serial0:921600n8";
+		bootargs = "console=ttyS0,921600n8 ignore_loglevel loglevel=8 nokaslr clk_ignore_unused regulator_ignore_unused maxcpus=1";
+	};
+
+	/* Conservative 1 GiB floor for initial bringup; expand after probing. */
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0x0 0x40000000 0x0 0x40000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		atf_reserved: atf-reserved@43000000 {
+			no-map;
+			reg = <0x0 0x43000000 0x0 0x30000>;
+		};
+
+		ramoops: ramoops@5c000000 {
+			compatible = "ramoops";
+			reg = <0x0 0x5c000000 0x0 0x100000>;
+			record-size = <0x20000>;
+			console-size = <0x80000>;
+			ftrace-size = <0x10000>;
+			pmsg-size = <0x10000>;
+			ecc-size = <0>;
+		};
+
+		gkiw_log: gkiw-log@5c100000 {
+			no-map;
+			reg = <0x0 0x5c100000 0x0 0x20000>;
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&usb_phy {
+	status = "okay";
+};
+
+&usb0 {
+	status = "okay";
+};

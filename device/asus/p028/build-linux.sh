@@ -1,0 +1,74 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Build the gki_world mainline Linux image for the Asus ZenPad 10 (P028 / MT8163).
+#
+# Usage:
+#   device/asus/p028/build-linux.sh [--kernel <dir>]
+
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+KERNEL=$ROOT/.kernel/linux-6.18.y
+OUT=$ROOT/.bootloader/build-p028-linux
+JOBS=${JOBS:-$(nproc)}
+CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
+CC=${CC:-${CROSS_COMPILE}gcc}
+export CROSS_COMPILE
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--kernel) KERNEL=$2; shift 2 ;;
+	*) echo "unknown argument: $1" >&2; exit 1 ;;
+	esac
+done
+
+[ -x "$KERNEL/scripts/kconfig/merge_config.sh" ] || {
+	echo "missing mainline tree: $KERNEL" >&2
+	exit 1
+}
+
+KBUILD="make -C $KERNEL ARCH=arm64 CROSS_COMPILE=$CROSS_COMPILE"
+
+$KBUILD allnoconfig
+CONF_TMP=$(mktemp -d)
+"$KERNEL/scripts/kconfig/merge_config.sh" -m -O "$CONF_TMP" \
+	"$KERNEL/.config" \
+	"$ROOT/device/asus/p028/linux/config.fragment" \
+	"$ROOT/soc/mediatek/mt8163/config.fragment" >/dev/null
+cp "$CONF_TMP/.config" "$KERNEL/.config"
+rm -rf "$CONF_TMP"
+$KBUILD olddefconfig
+
+cp "$ROOT/soc/mediatek/mt8163/mt8163.dtsi" \
+   "$ROOT/device/asus/p028/linux/mt8163-asus-p028.dts" \
+   "$KERNEL/arch/arm64/boot/dts/mediatek/"
+if ! grep -q mt8163-asus-p028 "$KERNEL/arch/arm64/boot/dts/mediatek/Makefile"; then
+	echo 'dtb-$(CONFIG_ARCH_MEDIATEK) += mt8163-asus-p028.dtb' \
+		>> "$KERNEL/arch/arm64/boot/dts/mediatek/Makefile"
+fi
+
+$KBUILD -j"$JOBS" Image mediatek/mt8163-asus-p028.dtb
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$TMP/root/dev" "$TMP/root/proc" "$TMP/root/sys"
+"$CC" -static -O2 -s -o "$TMP/root/init" "$ROOT/device/asus/p028/linux/init.c"
+(cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
+	> "$TMP/initramfs.cpio.gz"
+
+mkdir -p "$OUT"
+python3 "$ROOT/device/asus/p028/linux/mkbootimg-android.py" \
+	--kernel "$KERNEL/arch/arm64/boot/Image" \
+	--ramdisk "$TMP/initramfs.cpio.gz" \
+	--dtb "$KERNEL/arch/arm64/boot/dts/mediatek/mt8163-asus-p028.dtb" \
+	--base 0x40000000 \
+	--kernel-offset 0x08000000 \
+	--ramdisk-offset 0x05000000 \
+	--dtb-offset 0x07880000 \
+	--tags-offset 0x0f000000 \
+	--pagesize 2048 \
+	--cmdline "console=ttyS0,921600n8 ignore_loglevel loglevel=8 nokaslr clk_ignore_unused regulator_ignore_unused maxcpus=1" \
+	--output "$OUT/boot-linux.img"
+
+echo "built: $OUT/boot-linux.img"
