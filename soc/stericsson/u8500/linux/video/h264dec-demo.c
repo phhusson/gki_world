@@ -5,6 +5,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -501,19 +502,66 @@ static void start_comp(int fd, t_cm_instance_handle h)
 	ioctl(fd, CM_STARTCOMPONENT, &st);
 }
 
-/* ---- DRM/KMS helpers ---- */
+/* ---- DRM/KMS helpers (double-buffered + PRIME DMABUF export) ---- */
 struct drm_disp {
 	int fd;
 	uint32_t crtc_id;
 	uint32_t conn_id;
-	uint32_t fb_id;
-	uint32_t handle;
+	uint32_t fb_id[2];
+	uint32_t handle[2];
+	int dmabuf_fd[2];
 	uint32_t pitch;
 	uint32_t w, h;
 	uint64_t size;
-	uint32_t *map;
+	uint32_t *map[2];
+	int front, back;
+	int flip_pending;
+	int use_page_flip;
 	struct drm_mode_modeinfo mode;
 };
+
+static void kms_wait_flip(struct drm_disp *disp)
+{
+	if (!disp->flip_pending) return;
+	struct pollfd pfd = { .fd = disp->fd, .events = POLLIN };
+	if (poll(&pfd, 1, 100) > 0 && (pfd.revents & POLLIN)) {
+		uint8_t ev[64];
+		(void)read(disp->fd, ev, sizeof(ev));
+	}
+	disp->flip_pending = 0;
+}
+
+static void kms_present(struct drm_disp *disp)
+{
+	int next = disp->back;
+	if (disp->use_page_flip) {
+		kms_wait_flip(disp);
+		struct drm_mode_crtc_page_flip pf = {
+			.crtc_id = disp->crtc_id,
+			.fb_id = disp->fb_id[next],
+			.flags = DRM_MODE_PAGE_FLIP_EVENT,
+			.user_data = (uint64_t)next,
+		};
+		if (ioctl(disp->fd, DRM_IOCTL_MODE_PAGE_FLIP, &pf) == 0) {
+			disp->flip_pending = 1;
+			disp->front = next;
+			disp->back = next ^ 1;
+			return;
+		}
+		disp->use_page_flip = 0;
+	}
+	struct drm_mode_crtc crtc = {
+		.crtc_id = disp->crtc_id,
+		.fb_id = disp->fb_id[next],
+		.set_connectors_ptr = (uint64_t)(uintptr_t)&disp->conn_id,
+		.count_connectors = 1,
+		.mode = disp->mode,
+		.mode_valid = 1,
+	};
+	ioctl(disp->fd, DRM_IOCTL_MODE_SETCRTC, &crtc);
+	disp->front = next;
+	disp->back = next ^ 1;
+}
 
 static int open_kms_display(struct drm_disp *disp)
 {
@@ -577,41 +625,59 @@ static int open_kms_display(struct drm_disp *disp)
 		return -1;
 	}
 
-	struct drm_mode_create_dumb cd = { .width = disp->w, .height = disp->h, .bpp = 32 };
-	if (ioctl(disp->fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd) < 0) {
-		perror("CREATE_DUMB");
-		return -1;
-	}
-	disp->handle = cd.handle;
-	disp->pitch = cd.pitch;
-	disp->size = cd.size;
+	disp->dmabuf_fd[0] = -1;
+	disp->dmabuf_fd[1] = -1;
+	disp->use_page_flip = 1;
+	for (int b = 0; b < 2; b++) {
+		struct drm_mode_create_dumb cd = { .width = disp->w, .height = disp->h, .bpp = 32 };
+		if (ioctl(disp->fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd) < 0) {
+			perror("CREATE_DUMB");
+			return -1;
+		}
+		disp->handle[b] = cd.handle;
+		disp->pitch = cd.pitch;
+		disp->size = cd.size;
 
-	struct drm_mode_fb_cmd fb = {
-		.width = disp->w, .height = disp->h,
-		.pitch = disp->pitch, .bpp = 32, .depth = 24,
-		.handle = disp->handle,
-	};
-	if (ioctl(disp->fd, DRM_IOCTL_MODE_ADDFB, &fb) < 0) {
-		perror("ADDFB");
-		return -1;
-	}
-	disp->fb_id = fb.fb_id;
+		struct drm_mode_fb_cmd fb = {
+			.width = disp->w, .height = disp->h,
+			.pitch = disp->pitch, .bpp = 32, .depth = 24,
+			.handle = disp->handle[b],
+		};
+		if (ioctl(disp->fd, DRM_IOCTL_MODE_ADDFB, &fb) < 0) {
+			perror("ADDFB");
+			return -1;
+		}
+		disp->fb_id[b] = fb.fb_id;
 
-	struct drm_mode_map_dumb md = { .handle = disp->handle };
-	if (ioctl(disp->fd, DRM_IOCTL_MODE_MAP_DUMB, &md) < 0) {
-		perror("MAP_DUMB");
-		return -1;
+		struct drm_mode_map_dumb md = { .handle = disp->handle[b] };
+		if (ioctl(disp->fd, DRM_IOCTL_MODE_MAP_DUMB, &md) < 0) {
+			perror("MAP_DUMB");
+			return -1;
+		}
+		disp->map[b] = mmap(NULL, disp->size, PROT_READ | PROT_WRITE, MAP_SHARED, disp->fd, md.offset);
+		if (disp->map[b] == MAP_FAILED) {
+			perror("mmap dumb");
+			return -1;
+		}
+		memset(disp->map[b], 0x08, disp->size);
+
+		struct drm_prime_handle ph = {
+			.handle = disp->handle[b],
+			.flags = DRM_CLOEXEC | DRM_RDWR,
+			.fd = -1,
+		};
+		if (ioctl(disp->fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph) == 0 && ph.fd >= 0)
+			disp->dmabuf_fd[b] = ph.fd;
 	}
-	disp->map = mmap(NULL, disp->size, PROT_READ | PROT_WRITE, MAP_SHARED, disp->fd, md.offset);
-	if (disp->map == MAP_FAILED) {
-		perror("mmap dumb");
-		return -1;
-	}
-	memset(disp->map, 0x08, disp->size);
+	disp->front = 0;
+	disp->back = 1;
+	printf("KMS: double-buffered fb=%u,%u pitch=%u prime_fd=%d,%d\n",
+	       disp->fb_id[0], disp->fb_id[1], disp->pitch,
+	       disp->dmabuf_fd[0], disp->dmabuf_fd[1]);
 
 	struct drm_mode_crtc crtc = {
 		.crtc_id = disp->crtc_id,
-		.fb_id = disp->fb_id,
+		.fb_id = disp->fb_id[0],
 		.set_connectors_ptr = (uint64_t)(uintptr_t)&disp->conn_id,
 		.count_connectors = 1,
 		.mode = disp->mode,
@@ -700,12 +766,13 @@ static void blit_yuv420mb_to_kms(const uint8_t *src, int vid_w, int vid_h, struc
 
 	for (uint32_t dy = 0; dy < out_h; dy++) {
 		uint32_t sy = (dy * (uint32_t)vid_h) / out_h;
-		uint32_t *dst = disp->map + (y_off + dy) * stride_px;
+		uint32_t *dst = disp->map[disp->back] + (y_off + dy) * stride_px;
 		const uint32_t *srow = rgb_buf + sy * (uint32_t)vid_w;
 		for (uint32_t dx = 0; dx < out_w; dx++) {
 			dst[dx] = srow[(dx * (uint32_t)vid_w) / out_w];
 		}
 	}
+	kms_present(disp);
 }
 
 static uint64_t now_ms(void)
@@ -722,6 +789,7 @@ struct b2r2_ctx {
 	int out_w, out_h;
 	uint32_t in_sz, out_sz;
 	uint32_t out_bpl;
+	int dmabuf_cap;
 	uint8_t *in_map;
 	uint8_t *out_map;
 };
@@ -741,8 +809,9 @@ static void b2r2_close(struct b2r2_ctx *b)
 	b->fd = -1;
 }
 
-static int b2r2_init(struct b2r2_ctx *b, int in_w, int in_h, int disp_w, int disp_h)
+static int b2r2_init(struct b2r2_ctx *b, int in_w, int in_h, struct drm_disp *disp)
 {
+	int disp_w = (int)disp->w, disp_h = (int)disp->h;
 	memset(b, 0, sizeof(*b));
 	b->fd = -1;
 
@@ -825,28 +894,39 @@ static int b2r2_init(struct b2r2_ctx *b, int in_w, int in_h, int disp_w, int dis
 	}
 
 	memset(&req, 0, sizeof(req));
-	req.count = 1;
-	req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	req.memory = V4L2_MEMORY_MMAP;
-	if (ioctl(b->fd, VIDIOC_REQBUFS, &req) < 0) {
-		perror("B2R2 REQBUFS CAPTURE");
-		b2r2_close(b);
-		return -1;
+	if (disp->dmabuf_fd[0] >= 0 && disp->dmabuf_fd[1] >= 0 && b->out_bpl == disp->pitch) {
+		req.count = 2;
+		req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		req.memory = V4L2_MEMORY_DMABUF;
+		if (ioctl(b->fd, VIDIOC_REQBUFS, &req) == 0 && req.count >= 2) {
+			b->dmabuf_cap = 1;
+		}
 	}
-	memset(&buf, 0, sizeof(buf));
-	buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	buf.memory = V4L2_MEMORY_MMAP;
-	buf.index = 0;
-	if (ioctl(b->fd, VIDIOC_QUERYBUF, &buf) < 0) {
-		perror("B2R2 QUERYBUF CAPTURE");
-		b2r2_close(b);
-		return -1;
-	}
-	b->out_map = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, b->fd, buf.m.offset);
-	if (b->out_map == MAP_FAILED) {
-		perror("B2R2 mmap CAPTURE");
-		b2r2_close(b);
-		return -1;
+	if (!b->dmabuf_cap) {
+		memset(&req, 0, sizeof(req));
+		req.count = 1;
+		req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		req.memory = V4L2_MEMORY_MMAP;
+		if (ioctl(b->fd, VIDIOC_REQBUFS, &req) < 0) {
+			perror("B2R2 REQBUFS CAPTURE");
+			b2r2_close(b);
+			return -1;
+		}
+		memset(&buf, 0, sizeof(buf));
+		buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		buf.memory = V4L2_MEMORY_MMAP;
+		buf.index = 0;
+		if (ioctl(b->fd, VIDIOC_QUERYBUF, &buf) < 0) {
+			perror("B2R2 QUERYBUF CAPTURE");
+			b2r2_close(b);
+			return -1;
+		}
+		b->out_map = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, b->fd, buf.m.offset);
+		if (b->out_map == MAP_FAILED) {
+			perror("B2R2 mmap CAPTURE");
+			b2r2_close(b);
+			return -1;
+		}
 	}
 
 	enum v4l2_buf_type t;
@@ -862,8 +942,9 @@ static int b2r2_init(struct b2r2_ctx *b, int in_w, int in_h, int disp_w, int dis
 		b2r2_close(b);
 		return -1;
 	}
-	printf("B2R2: %dx%d ST12 -> %dx%d XRGB32 (bpl=%u)\n",
-	       b->in_w, b->in_h, b->out_w, b->out_h, b->out_bpl);
+	printf("B2R2: %dx%d ST12 -> %dx%d XRGB32 (bpl=%u, cap=%s)\n",
+	       b->in_w, b->in_h, b->out_w, b->out_h, b->out_bpl,
+	       b->dmabuf_cap ? "DMABUF zero-copy" : "MMAP");
 	return 0;
 }
 
@@ -878,31 +959,42 @@ static int b2r2_blit_to_kms(struct b2r2_ctx *b, const uint8_t *src, size_t src_b
 	for (size_t i = 0; i < nw; i++)
 		d32[i] = s32[i];
 
+	int back = disp->back;
 	struct v4l2_buffer qin = {0}, qout = {0};
 	qin.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
 	qin.memory = V4L2_MEMORY_MMAP;
 	qin.index = 0;
 	qin.bytesused = (uint32_t)n;
 	qout.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	qout.memory = V4L2_MEMORY_MMAP;
-	qout.index = 0;
+	if (b->dmabuf_cap) {
+		qout.memory = V4L2_MEMORY_DMABUF;
+		qout.index = (uint32_t)back;
+		qout.m.fd = disp->dmabuf_fd[back];
+		qout.length = (uint32_t)disp->size;
+	} else {
+		qout.memory = V4L2_MEMORY_MMAP;
+		qout.index = 0;
+	}
 	if (ioctl(b->fd, VIDIOC_QBUF, &qout) < 0) return -1;
 	if (ioctl(b->fd, VIDIOC_QBUF, &qin) < 0) return -1;
 	if (ioctl(b->fd, VIDIOC_DQBUF, &qin) < 0) return -1;
 	if (ioctl(b->fd, VIDIOC_DQBUF, &qout) < 0) return -1;
 
-	uint32_t copy_w = (uint32_t)b->out_w < disp->w ? (uint32_t)b->out_w : disp->w;
-	uint32_t copy_h = (uint32_t)b->out_h < disp->h ? (uint32_t)b->out_h : disp->h;
-	uint32_t y_off = (disp->h - copy_h) / 2;
-	uint32_t stride_px = disp->pitch / 4;
-	uint32_t s_stride_px = b->out_bpl / 4;
-	const uint32_t *rgb = (const uint32_t *)b->out_map;
-	for (uint32_t y = 0; y < copy_h; y++) {
-		uint32_t *dst = disp->map + (y_off + y) * stride_px;
-		const uint32_t *sr = rgb + y * s_stride_px;
-		for (uint32_t x = 0; x < copy_w; x++)
-			dst[x] = sr[x];
+	if (!b->dmabuf_cap) {
+		uint32_t copy_w = (uint32_t)b->out_w < disp->w ? (uint32_t)b->out_w : disp->w;
+		uint32_t copy_h = (uint32_t)b->out_h < disp->h ? (uint32_t)b->out_h : disp->h;
+		uint32_t y_off = (disp->h - copy_h) / 2;
+		uint32_t stride_px = disp->pitch / 4;
+		uint32_t s_stride_px = b->out_bpl / 4;
+		const uint32_t *rgb = (const uint32_t *)b->out_map;
+		for (uint32_t y = 0; y < copy_h; y++) {
+			uint32_t *dst = disp->map[back] + (y_off + y) * stride_px;
+			const uint32_t *sr = rgb + y * s_stride_px;
+			for (uint32_t x = 0; x < copy_w; x++)
+				dst[x] = sr[x];
+		}
 	}
+	kms_present(disp);
 	return 0;
 }
 
@@ -985,7 +1077,7 @@ int main(int argc, char **argv)
 	/* Open B2R2 HW blitter (falls back to CPU untile/CSC/scale if unavailable) */
 	struct b2r2_ctx b2r2 = { .fd = -1 };
 	int use_b2r2 = (getenv("NO_B2R2") == NULL) &&
-		       (b2r2_init(&b2r2, vid_w, vid_h, (int)disp.w, (int)disp.h) == 0);
+		       (b2r2_init(&b2r2, vid_w, vid_h, &disp) == 0);
 	if (!use_b2r2)
 		printf("Blit: CPU fallback (YUV420MB untile/CSC/scale)\n");
 
@@ -1456,6 +1548,7 @@ int main(int argc, char **argv)
 		ioctl(ctrl_fd, CM_STOPCOMPONENT, &stp);
 	}
 	stop_reader = 1;
+	kms_wait_flip(&disp);
 	b2r2_close(&b2r2);
 	close(ch_fd);
 	close(ctrl_fd);
