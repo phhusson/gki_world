@@ -102,6 +102,7 @@ struct h264_sps {
 	int poc_type;
 	int log2_max_poc_lsb;
 	int delta_pic_order_always_zero;
+	int max_num_ref_frames;
 	int pic_width_in_mbs;
 	int pic_height_in_map_units;
 	int frame_mbs_only;
@@ -181,7 +182,7 @@ static int parse_sps(const uint8_t *nal, size_t len, struct h264_sps *s)
 		uint32_t n = br_ue(&b);
 		for (uint32_t i = 0; i < n; i++) (void)br_se(&b);
 	}
-	(void)br_ue(&b); /* max_num_ref_frames */
+	s->max_num_ref_frames = (int)br_ue(&b); /* max_num_ref_frames */
 	(void)br_u(&b, 1); /* gaps_in_frame_num_value_allowed */
 	s->pic_width_in_mbs = (int)br_ue(&b) + 1;
 	s->pic_height_in_map_units = (int)br_ue(&b) + 1;
@@ -226,7 +227,8 @@ static int parse_pps(const uint8_t *nal, size_t len, struct h264_pps *p)
 
 static int parse_slice_hdr(const uint8_t *nal, size_t len, int nal_type,
 			   const struct h264_sps *sps, const struct h264_pps *pps,
-			   int *out_type, int *out_fnum, int *out_qp, int *out_hdr_bits)
+			   int *out_type, int *out_fnum, int *out_poc_lsb,
+			   int *out_direct_spatial, int *out_qp, int *out_hdr_bits)
 {
 	uint8_t clean[48];
 	size_t cl = remove_epb(nal, len, clean, sizeof(clean));
@@ -236,8 +238,12 @@ static int parse_slice_hdr(const uint8_t *nal, size_t len, int nal_type,
 	int st5 = (int)(st % 5);
 	(void)br_ue(&b); /* pps_id */
 	uint32_t fn = br_u(&b, sps->log2_max_frame_num);
+	if (nal_type == 5)
+		(void)br_ue(&b); /* idr_pic_id (MUST precede pic_order_cnt_lsb!) */
+	uint32_t poc_lsb = 0;
+	uint32_t direct_sp = 0;
 	if (sps->poc_type == 0) {
-		(void)br_u(&b, sps->log2_max_poc_lsb);
+		poc_lsb = br_u(&b, sps->log2_max_poc_lsb);
 		if (pps->bottom_field_pic_order_present)
 			(void)br_se(&b);
 	} else if (sps->poc_type == 1 && !sps->delta_pic_order_always_zero) {
@@ -248,7 +254,7 @@ static int parse_slice_hdr(const uint8_t *nal, size_t len, int nal_type,
 	if (pps->redundant_pic_cnt_present)
 		(void)br_ue(&b);
 	if (st5 == 1) /* B-slice direct_spatial_mv_pred_flag */
-		(void)br_u(&b, 1);
+		direct_sp = br_u(&b, 1);
 	if (st5 == 0 || st5 == 1 || st5 == 3) { /* P / B / SP */
 		if (br_u(&b, 1)) { /* num_ref_idx_active_override_flag */
 			(void)br_ue(&b); /* num_ref_idx_l0_active_minus1 */
@@ -256,7 +262,6 @@ static int parse_slice_hdr(const uint8_t *nal, size_t len, int nal_type,
 		}
 	}
 	if (nal_type == 5) {
-		(void)br_ue(&b); /* idr_pic_id */
 		(void)br_u(&b, 2); /* no_output_of_prior_pics, long_term_reference_flag */
 	} else {
 		if (st5 != 2 && st5 != 4) {
@@ -298,6 +303,8 @@ static int parse_slice_hdr(const uint8_t *nal, size_t len, int nal_type,
 	}
 	*out_type = (int)st;
 	*out_fnum = (int)fn;
+	*out_poc_lsb = (int)poc_lsb;
+	*out_direct_spatial = (int)direct_sp;
 	*out_qp = pps->pic_init_qp + qpd;
 	*out_hdr_bits = (int)b.p;
 	return 0;
@@ -834,8 +841,29 @@ int main(int argc, char **argv)
 		0x00000000, 0x00000000, 0x00000000, 0x00000000,
 	};
 
-	uint32_t fb_phys[2] = { DMA_BASE + off_fb0, DMA_BASE + off_fb1 };
-	uint8_t *fb_virt[2] = { dma + off_fb0, dma + off_fb1 };
+	/* 4-slot DPB inside DMA pool (supports I/P/B with POC reordering) */
+#define MAX_DPB 4
+	uint32_t fb_phys[MAX_DPB];
+	uint8_t *fb_virt[MAX_DPB];
+	uint32_t mv_phys[MAX_DPB];
+	int dpb_poc[MAX_DPB];
+	int dpb_used[MAX_DPB];
+	int dpb_is_ref[MAX_DPB];
+	for (int s = 0; s < MAX_DPB; s++) {
+		fb_phys[s] = DMA_BASE + off_fb0 + (uint32_t)s * fb_stride;
+		fb_virt[s] = dma + off_fb0 + (uint32_t)s * fb_stride;
+		mv_phys[s] = DMA_BASE + OFF_MV_BUF + (uint32_t)s * 0x10000u;
+		dpb_poc[s] = 0;
+		dpb_used[s] = 0;
+		dpb_is_ref[s] = 0;
+	}
+	int max_ref = (sps.max_num_ref_frames >= 1 && sps.max_num_ref_frames <= 3) ? sps.max_num_ref_frames : 1;
+	int ref_l0_slot = 0, ref_l1_slot = 0;
+	int prev_poc_msb = 0, prev_poc_lsb = 0;
+	int poc_max = 1 << (sps.log2_max_poc_lsb ? sps.log2_max_poc_lsb : 4);
+
+	/* Simple POC reorder queue (display lowest POC first) */
+	struct { int valid, poc, slot; } dispq[4] = {{0}};
 
 	/* Send preventSleep (method 4) once */
 	CM_PushEventWithSize_t ev4 = { .in = { b_start.out.host2mpcId, 0, 0, 4 } };
@@ -844,38 +872,93 @@ int main(int argc, char **argv)
 
 	uint64_t t0 = now_ms();
 	int decoded = 0;
-	int cur = 0, ref = 1;
 	int fidx = 0;
-	int idr_only = 0; /* Set to 1 if P-frames need extra ref tuning */
+	int disp_cnt = 0;
 
 	for (;;) {
 		struct nal_frame *fr = &frames[fidx];
 		fidx = (fidx + 1) % nframes;
-		if (idr_only && fr->nal_type != 5) continue;
 
-		int sl_type = 7, fnum = 0, qp = pps.pic_init_qp, hdr_bits = 24;
+		int sl_type = 7, fnum = 0, poc_lsb = 0, direct_sp = 0, qp = pps.pic_init_qp, hdr_bits = 24;
 		parse_slice_hdr(bs + fr->off, fr->len, fr->nal_type, &sps, &pps,
-				&sl_type, &fnum, &qp, &hdr_bits);
+				&sl_type, &fnum, &poc_lsb, &direct_sp, &qp, &hdr_bits);
+		int st5 = sl_type % 5;
 		int is_idr = (fr->nal_type == 5);
+		int is_b = (st5 == 1);
+		int is_ref = ((bs[fr->off] >> 5) & 3) != 0;
 
-		if (is_idr) {
-			cur = 0;
-			ref = 1;
+		/* Compute POC */
+		int poc = 0;
+		if (sps.poc_type == 0) {
+			if (is_idr) {
+				prev_poc_msb = 0; prev_poc_lsb = 0; poc = 0;
+			} else {
+				int poc_msb = prev_poc_msb;
+				if (poc_lsb < prev_poc_lsb && (prev_poc_lsb - poc_lsb) >= poc_max / 2)
+					poc_msb += poc_max;
+				else if (poc_lsb > prev_poc_lsb && (poc_lsb - prev_poc_lsb) > poc_max / 2)
+					poc_msb -= poc_max;
+				poc = poc_msb + poc_lsb;
+				if (is_ref) { prev_poc_msb = poc_msb; prev_poc_lsb = poc_lsb; }
+			}
 		} else {
-			int tmp = cur; cur = ref; ref = tmp;
+			poc = is_idr ? 0 : (fnum * 2);
 		}
+
+		/* Pick DPB slot */
+		int cur = 0;
+		int l0 = ref_l0_slot, l1 = ref_l1_slot;
+		if (is_idr) {
+			/* Flush reorder queue on IDR */
+			for (int k = 0; k < 4; k++) {
+				int best = -1;
+				for (int q = 0; q < 4; q++)
+					if (dispq[q].valid && (best < 0 || dispq[q].poc < dispq[best].poc))
+						best = q;
+				if (best < 0) break;
+				blit_yuv420mb_to_kms(fb_virt[dispq[best].slot], vid_w, vid_h, &disp);
+				dispq[best].valid = 0;
+			}
+			for (int s = 0; s < MAX_DPB; s++) { dpb_used[s] = 0; dpb_is_ref[s] = 0; dpb_poc[s] = 0; }
+			cur = 0; l0 = 0; l1 = 0;
+		} else if (is_b) {
+			cur = 2; /* Non-ref scratch slot for B-frames */
+			/* Find nearest past (L0) and future (L1) ref slots by POC */
+			int best_l0 = -1, best_l1 = -1;
+			for (int s = 0; s < 2; s++) {
+				if (!dpb_used[s]) continue;
+				if (dpb_poc[s] <= poc) {
+					if (best_l0 < 0 || dpb_poc[s] > dpb_poc[best_l0]) best_l0 = s;
+				} else {
+					if (best_l1 < 0 || dpb_poc[s] < dpb_poc[best_l1]) best_l1 = s;
+				}
+			}
+			l0 = (best_l0 >= 0) ? best_l0 : 0;
+			l1 = (best_l1 >= 0) ? best_l1 : l0;
+		} else {
+			/* P-frame: ping-pong between ref slots 0 and 1 */
+			cur = (ref_l1_slot == 0) ? 1 : 0;
+			l0 = ref_l1_slot;
+			l1 = cur;
+		}
+		dpb_used[cur] = 1;
+		dpb_is_ref[cur] = is_ref;
+		dpb_poc[cur] = poc;
+
+		int dpb_cnt = 0;
+		for (int s = 0; s < MAX_DPB; s++) if (dpb_used[s]) dpb_cnt++;
 
 		uint32_t bs_start_phys = DMA_BASE + OFF_BS_IN + (uint32_t)fr->off;
 		uint32_t bs_aligned = bs_start_phys & ~15u;
 		uint32_t bs_bit_off = (bs_start_phys - bs_aligned) * 8u + 8u + (uint32_t)hdr_bits;
 		uint32_t bs_in_start = (bs_start_phys > DMA_BASE + OFF_BS_IN + 3) ? (bs_start_phys - 3) : bs_start_phys;
-		uint32_t bs_in_end = DMA_BASE + OFF_BS_IN + (uint32_t)bs_sz + 0x1000;
+		uint32_t bs_in_end = bs_start_phys + (uint32_t)fr->len;
 		uint32_t sl_bs_end = bs_start_phys + (uint32_t)fr->len + 0x800;
 
-		fb_in[0]  = swap16(fb_phys[ref]);
+		fb_in[0]  = swap16(fb_phys[l0]);
 		fb_out[0] = swap16(fb_phys[cur]);
 		fb_out[1] = swap16(DMA_BASE + OFF_DEBLOCK);
-		fb_out[5] = swap16(mv_esram_phys ? mv_esram_phys : (DMA_BASE + OFF_MV_BUF));
+		fb_out[5] = swap16(mv_esram_phys ? mv_esram_phys : mv_phys[0]);
 
 		int_b[0] = swap16(int0_esram_phys ? int0_esram_phys : (DMA_BASE + OFF_SLICE_IN));
 		int_b[2] = swap16(int2_phys);
@@ -910,26 +993,29 @@ int main(int argc, char **argv)
 		p16[0x0a / 2] = (uint16_t)mb_h;
 		p16[0x0c / 2] = (uint16_t)sps.frame_mbs_only;
 		p16[0x10 / 2] = (uint16_t)sps.direct_8x8_inference;
-		p16[0x14 / 2] = 1;
-		p16[0x16 / 2] = is_idr ? 0 : 1;
-		p32[0x18 / 4] = swap16(fb_phys[is_idr ? cur : ref]);
-		p32[0x1c / 4] = swap16(fb_phys[is_idr ? ref : cur]);
-		p32[0x5c / 4] = swap16(DMA_BASE + OFF_MV_BUF);
-		p32[0x60 / 4] = swap16(DMA_BASE + OFF_MV_BUF);
+		p16[0x14 / 2] = (uint16_t)max_ref;
+		p16[0x16 / 2] = (uint16_t)cur;
+		for (int s = 0; s < MAX_DPB; s++) {
+			p32[(0x18 + s * 4) / 4] = dpb_used[s] ? swap16(fb_phys[s]) : 0;
+			p32[(0x5c + s * 4) / 4] = dpb_used[s] ? swap16(mv_phys[s]) : 0;
+			p32[(0xa0 + s * 4) / 4] = dpb_used[s] ? swap16((uint32_t)(uint16_t)dpb_poc[s]) : 0;
+		}
 		p16[0xe4 / 2] = (uint16_t)pps.entropy_coding_mode;
 		p16[0xf0 / 2] = (uint16_t)pps.pic_init_qp;
 		p16[0xf2 / 2] = (uint16_t)(int16_t)pps.chroma_qp_index_offset;
 		p16[0xf4 / 2] = (uint16_t)pps.deblk_filter_ctrl_present;
 		p16[0xfc / 2] = 3;
-		p16[0xfe / 2] = is_idr ? 1 : 2;
+		p16[0xfe / 2] = (uint16_t)dpb_cnt;
 		p16[0x100 / 2] = (mv_esram_phys && int0_esram_phys) ? 3 : 0; /* ESRAM HED/CABAC mode */
 		p32[0x108 / 4] = swap16(p_slice | 1);
 
 		memset(sl32, 0, 0x60);
-		sl16[0x04 / 2] = is_idr ? 7 : 5; /* 7=I, 5=P */
+		sl16[0x04 / 2] = is_idr ? 7 : (is_b ? 6 : 5); /* 7=I, 5=P, 6=B */
 		sl16[0x06 / 2] = 0;
+		sl16[0x08 / 2] = (uint16_t)direct_sp;
 		sl16[0x0e / 2] = (uint16_t)qp;
 		sl16[0x16 / 2] = (uint16_t)hdr_bits;
+		sl16[0x18 / 2] = is_b ? (uint16_t)((l1 << 8) | l0) : (is_idr ? 0 : (uint16_t)l0);
 		sl32[0x1c / 4] = 0x00000008;
 		sl32[0x20 / 4] = 0x00000100;
 		sl32[0x28 / 4] = 0x02000000;
@@ -940,7 +1026,7 @@ int main(int argc, char **argv)
 		if (pps.entropy_coding_mode) {
 			sbs[0] = swap16(bs_start_phys + 4u);
 			sbs[2] = sbs[0];
-			sl32[0x4c / 4] = swap16((uint32_t)fr->len - 3u);
+			sl32[0x4c / 4] = swap16((uint32_t)fr->len - 4u);
 		} else {
 			sbs[0] = swap16(bs_start_phys + 3u);
 			sbs[2] = sbs[0];
@@ -952,13 +1038,18 @@ int main(int argc, char **argv)
 		got_end = 0;
 
 		uint32_t mb_dim = (((uint32_t)(mb_w * mb_h - 1)) << 16) | (uint32_t)mb_w;
-		uint32_t hed_cfg = 0x42e00414u | (pps.entropy_coding_mode ? 2u : 0u);
+		uint32_t hed_cfg = 0x42e00004u |
+				   (pps.entropy_coding_mode ? 2u : 0u) |
+				   ((uint32_t)sps.poc_type << 3) |
+				   (pps.deblk_filter_ctrl_present ? 0x400u : 0u) |
+				   (sps.poc_type == 0 ? 0x800u : 0u);
+		uint32_t hed_arg15 = (((uint32_t)(sps.poc_type == 0 ? sps.log2_max_poc_lsb : 0)) << 5) | 4u;
 		uint32_t args[16] = {
 			p_fb_in | 1, p_fb_out | 1, p_int | 1, p_bs_in | 1, p_bs_out | 1,
 			p_pin | 1, p_pout | 1, 0,
 			0, 0x00000003u,
 			bs_in_start, bs_in_end,
-			DMA_BASE + OFF_BS_OUT, hed_cfg, mb_dim, 0x00000004u
+			DMA_BASE + OFF_BS_OUT, hed_cfg, mb_dim, hed_arg15
 		};
 		CM_PushEventWithSize_t ev = {
 			.in = { b_start.out.host2mpcId, (t_event_params_handle)args, sizeof(args), 0 }
@@ -969,15 +1060,33 @@ int main(int argc, char **argv)
 			usleep(500);
 
 		if (got_end) {
-			blit_yuv420mb_to_kms(fb_virt[cur], vid_w, vid_h, &disp);
+			if (!is_b) { ref_l0_slot = ref_l1_slot; ref_l1_slot = cur; }
+			/* Queue into POC reorder buffer */
+			int qslot = -1;
+			for (int q = 0; q < 4; q++) if (!dispq[q].valid) { qslot = q; break; }
+			if (qslot < 0) qslot = 0;
+			dispq[qslot].valid = 1; dispq[qslot].poc = poc; dispq[qslot].slot = cur;
+			int qcnt = 0;
+			for (int q = 0; q < 4; q++) if (dispq[q].valid) qcnt++;
+			if (qcnt >= 3 || sps.poc_type != 0 || max_ref == 1) {
+				int best = -1;
+				for (int q = 0; q < 4; q++)
+					if (dispq[q].valid && (best < 0 || dispq[q].poc < dispq[best].poc))
+						best = q;
+				if (best >= 0) {
+					blit_yuv420mb_to_kms(fb_virt[dispq[best].slot], vid_w, vid_h, &disp);
+					dispq[best].valid = 0;
+					disp_cnt++;
+				}
+			}
 			decoded++;
-			if (max_frames > 0 && (decoded == 1 || decoded == 2 || decoded == 35)) {
+			if (max_frames > 0 && (decoded == 1 || decoded == 2 || decoded == 3 || decoded == 4 || decoded == 35)) {
 				char sp[32];
 				snprintf(sp, sizeof(sp), "/tmp/demo_f%d.raw", decoded);
 				int sfd = open(sp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 				if (sfd >= 0) { (void)write(sfd, fb_virt[cur], fb_bytes); close(sfd); }
 			}
-			if (decoded <= 5 || decoded % 30 == 0) {
+			if (decoded <= 6 || decoded % 30 == 0) {
 				uint64_t dt = now_ms() - t0;
 				uint8_t mn = 255, mx = 0;
 				for (int k = 0; k < vid_w * vid_h; k++) {
@@ -985,17 +1094,16 @@ int main(int argc, char **argv)
 					if (v < mn) mn = v;
 					if (v > mx) mx = v;
 				}
-				printf("frame=%d %s fnum=%d qp=%d hb=%d err=%u p1=%d p2=%d Y=[%u..%u] %.1f fps\n",
-				       decoded, is_idr ? "I" : "P", fnum, qp, hdr_bits,
+				printf("frame=%d %s poc=%d fnum=%d qp=%d hb=%d err=%u p1=%d p2=%d Y=[%u..%u] %.1f fps\n",
+				       decoded, is_idr ? "I" : (is_b ? "B" : "P"), poc, fnum, qp, hdr_bits,
 				       pout16[0], (int16_t)pout16[1], (int16_t)pout16[2],
 				       mn, mx,
 				       dt ? (decoded * 1000.0 / (double)dt) : 0.0);
 				fflush(stdout);
 			}
 		} else {
-			fprintf(stderr, "timeout on frame %d (%s fnum=%d)\n",
-				decoded, is_idr ? "I" : "P", fnum);
-			if (!is_idr) idr_only = 1;
+			fprintf(stderr, "timeout on frame %d (%s poc=%d fnum=%d)\n",
+				decoded, is_idr ? "I" : (is_b ? "B" : "P"), poc, fnum);
 		}
 		if (max_frames > 0 && decoded >= max_frames)
 			break;
