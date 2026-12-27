@@ -52,6 +52,20 @@ for r in /sys/class/remoteproc/remoteproc*; do
 	fi
 done
 
+if [ -b /dev/sda2 ]; then
+	mkdir -p /mnt/persist
+	if mount -o ro /dev/sda2 /mnt/persist 2>/dev/null; then
+		if [ -r /mnt/persist/wlan_mac.bin ]; then
+			RAW_MAC=$(sed -n 's/^Intf0MacAddress=\([0-9A-Fa-f]\{12\}\).*/\1/p' /mnt/persist/wlan_mac.bin | head -n 1)
+			if [ -n "$RAW_MAC" ]; then
+				GKIW_WIFI_MAC=$(echo "$RAW_MAC" | sed 's/\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)/\1:\2:\3:\4:\5:\6/')
+				export GKIW_WIFI_MAC
+			fi
+		fi
+		umount /mnt/persist 2>/dev/null || true
+	fi
+fi
+
 if [ -x /bin/gkiw-wifi-up ] && [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]; then
 	/bin/gkiw-wifi-up &
 fi

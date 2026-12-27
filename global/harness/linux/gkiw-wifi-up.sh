@@ -34,6 +34,15 @@ for r in /sys/class/rfkill/rfkill*; do
 	echo 0 > "$r/soft" 2>/dev/null
 done
 
+if [ -n "$GKIW_WIFI_MAC" ]; then
+	if ip link set "$IFACE" address "$GKIW_WIFI_MAC" 2>/dev/null ||
+	   busybox ifconfig "$IFACE" hw ether "$GKIW_WIFI_MAC" 2>/dev/null; then
+		log "set $IFACE MAC to $GKIW_WIFI_MAC"
+	else
+		log "failed to set $IFACE MAC to $GKIW_WIFI_MAC"
+	fi
+fi
+
 ip link set "$IFACE" up 2>/dev/null || busybox ifconfig "$IFACE" up
 
 WPA=
