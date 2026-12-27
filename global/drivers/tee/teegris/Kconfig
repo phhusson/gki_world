@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config TEEGRIS
+	tristate "Samsung TEEgris Trusted Execution Environment"
+	depends on ARM64
+	help
+	  This implements a generic Linux TEE subsystem driver (/dev/tee*)
+	  for Samsung TEEgris, including the inter-world socket (tz_iwsock)
+	  and shared memory transport.
+
+if TEEGRIS
+
+config TZDEV_USE_ARM_CALLING_CONVENTION
+	bool "Use ARM calling convention for SMC"
+	default y
+
+config TZDEV_SK_PFNS_64BIT
+	bool "Use 64-bit PFNs for secure world shmem registration"
+	default n
+
+config TZDEV_SK_MULTICORE
+	bool "Enable multicore secure world execution"
+	default y
+
+config TZDEV_KTHREADS_SMPBOOT
+	bool "Use smpboot kthread pool for SWd workers"
+	default y
+
+config TZDEV_IWI_EVENT
+	int "IWI event IRQ number"
+	default 500
+
+config TZDEV_IWI_PANIC
+	int "IWI panic IRQ number"
+	default 501
+
+config TZDEV_DEPLOY_TZAR
+	bool "Deploy startup.tzar container on boot"
+	default y
+
+config TZLOG
+	bool "Enable secure world log forwarding"
+	default y
+
+config TZLOG_PG_CNT
+	int "Secure world log buffer page count"
+	depends on TZLOG
+	default 8
+
+config TZ_BOOT_LOG
+	bool "Enable secure world boot log"
+	default y
+
+config TZ_BOOT_LOG_PG_CNT
+	int "Secure world boot log buffer page count"
+	depends on TZ_BOOT_LOG
+	default 4
+
+config TZIRS
+	bool "Enable TEEgris IRS service"
+	default y
+
+endif
