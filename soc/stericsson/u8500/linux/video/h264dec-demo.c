@@ -31,13 +31,7 @@
 #define OFF_DEBLOCK  0x700000u
 #define OFF_MV_BUF   0x780000u
 #define OFF_PARAM    0x800000u
-#define OFF_FB0      0x900000u
-#define OFF_FB1      0xa00000u
-
-#define VID_W 320
-#define VID_H 240
-#define MB_W  (VID_W / 16)
-#define MB_H  (VID_H / 16)
+#define OFF_FB0      0x880000u
 
 static inline uint32_t swap16(uint32_t v)
 {
@@ -100,53 +94,209 @@ struct nal_frame {
 	int nal_type;
 };
 
-static int parse_slice_hdr(const uint8_t *nal, size_t len, int nal_type,
-			   int *out_type, int *out_fnum, int *out_qp, int *out_hdr_bits)
+struct h264_sps {
+	int valid;
+	int profile_idc;
+	int level_idc;
+	int log2_max_frame_num;
+	int poc_type;
+	int log2_max_poc_lsb;
+	int delta_pic_order_always_zero;
+	int pic_width_in_mbs;
+	int pic_height_in_map_units;
+	int frame_mbs_only;
+	int direct_8x8_inference;
+	int crop_left, crop_right, crop_top, crop_bottom;
+};
+
+struct h264_pps {
+	int valid;
+	int entropy_coding_mode;
+	int bottom_field_pic_order_present;
+	int num_ref_idx_l0_default_m1;
+	int num_ref_idx_l1_default_m1;
+	int weighted_pred_flag;
+	int weighted_bipred_idc;
+	int pic_init_qp;
+	int chroma_qp_index_offset;
+	int deblk_filter_ctrl_present;
+	int constrained_intra_pred;
+	int redundant_pic_cnt_present;
+	int transform_8x8_mode;
+};
+
+static size_t remove_epb(const uint8_t *nal, size_t len, uint8_t *out, size_t max_out)
 {
-	/* Remove emulation prevention bytes for header parsing (first 32 bytes suffice) */
-	uint8_t clean[48];
 	size_t cl = 0;
-	for (size_t i = 1; i < len && cl < sizeof(clean); i++) {
+	for (size_t i = 1; i < len && cl < max_out; i++) {
 		if (i >= 3 && nal[i] == 3 && nal[i - 1] == 0 && nal[i - 2] == 0)
 			continue;
-		clean[cl++] = nal[i];
+		out[cl++] = nal[i];
 	}
+	return cl;
+}
+
+static int parse_sps(const uint8_t *nal, size_t len, struct h264_sps *s)
+{
+	uint8_t clean[128];
+	size_t cl = remove_epb(nal, len, clean, sizeof(clean));
+	struct br b = { clean, cl, 0 };
+	memset(s, 0, sizeof(*s));
+	s->profile_idc = (int)br_u(&b, 8);
+	(void)br_u(&b, 8); /* constraint flags */
+	s->level_idc = (int)br_u(&b, 8);
+	(void)br_ue(&b); /* sps_id */
+	if (s->profile_idc == 100 || s->profile_idc == 110 ||
+	    s->profile_idc == 122 || s->profile_idc == 244 ||
+	    s->profile_idc == 44  || s->profile_idc == 83  ||
+	    s->profile_idc == 86  || s->profile_idc == 118) {
+		uint32_t chroma_fmt = br_ue(&b);
+		if (chroma_fmt == 3) (void)br_u(&b, 1);
+		(void)br_ue(&b); /* bit_depth_luma_minus8 */
+		(void)br_ue(&b); /* bit_depth_chroma_minus8 */
+		(void)br_u(&b, 1); /* qpprime_y_zero_transform_bypass */
+		if (br_u(&b, 1)) { /* seq_scaling_matrix_present_flag */
+			int n = (chroma_fmt != 3) ? 8 : 12;
+			for (int i = 0; i < n; i++) {
+				if (br_u(&b, 1)) {
+					int sz = (i < 6) ? 16 : 64;
+					int last = 8, next = 8;
+					for (int j = 0; j < sz; j++) {
+						if (next != 0)
+							next = (last + br_se(&b) + 256) % 256;
+						last = (next == 0) ? last : next;
+					}
+				}
+			}
+		}
+	}
+	s->log2_max_frame_num = (int)br_ue(&b) + 4;
+	s->poc_type = (int)br_ue(&b);
+	if (s->poc_type == 0) {
+		s->log2_max_poc_lsb = (int)br_ue(&b) + 4;
+	} else if (s->poc_type == 1) {
+		s->delta_pic_order_always_zero = (int)br_u(&b, 1);
+		(void)br_se(&b);
+		(void)br_se(&b);
+		uint32_t n = br_ue(&b);
+		for (uint32_t i = 0; i < n; i++) (void)br_se(&b);
+	}
+	(void)br_ue(&b); /* max_num_ref_frames */
+	(void)br_u(&b, 1); /* gaps_in_frame_num_value_allowed */
+	s->pic_width_in_mbs = (int)br_ue(&b) + 1;
+	s->pic_height_in_map_units = (int)br_ue(&b) + 1;
+	s->frame_mbs_only = (int)br_u(&b, 1);
+	if (!s->frame_mbs_only) (void)br_u(&b, 1);
+	s->direct_8x8_inference = (int)br_u(&b, 1);
+	if (br_u(&b, 1)) {
+		s->crop_left = (int)br_ue(&b);
+		s->crop_right = (int)br_ue(&b);
+		s->crop_top = (int)br_ue(&b);
+		s->crop_bottom = (int)br_ue(&b);
+	}
+	s->valid = 1;
+	return 0;
+}
+
+static int parse_pps(const uint8_t *nal, size_t len, struct h264_pps *p)
+{
+	uint8_t clean[64];
+	size_t cl = remove_epb(nal, len, clean, sizeof(clean));
+	struct br b = { clean, cl, 0 };
+	memset(p, 0, sizeof(*p));
+	(void)br_ue(&b); /* pps_id */
+	(void)br_ue(&b); /* sps_id */
+	p->entropy_coding_mode = (int)br_u(&b, 1);
+	p->bottom_field_pic_order_present = (int)br_u(&b, 1);
+	uint32_t nsg = br_ue(&b); /* num_slice_groups_minus1 */
+	(void)nsg;
+	p->num_ref_idx_l0_default_m1 = (int)br_ue(&b);
+	p->num_ref_idx_l1_default_m1 = (int)br_ue(&b);
+	p->weighted_pred_flag = (int)br_u(&b, 1);
+	p->weighted_bipred_idc = (int)br_u(&b, 2);
+	p->pic_init_qp = 26 + br_se(&b);
+	(void)br_se(&b); /* pic_init_qs_minus26 */
+	p->chroma_qp_index_offset = br_se(&b);
+	p->deblk_filter_ctrl_present = (int)br_u(&b, 1);
+	p->constrained_intra_pred = (int)br_u(&b, 1);
+	p->redundant_pic_cnt_present = (int)br_u(&b, 1);
+	p->valid = 1;
+	return 0;
+}
+
+static int parse_slice_hdr(const uint8_t *nal, size_t len, int nal_type,
+			   const struct h264_sps *sps, const struct h264_pps *pps,
+			   int *out_type, int *out_fnum, int *out_qp, int *out_hdr_bits)
+{
+	uint8_t clean[48];
+	size_t cl = remove_epb(nal, len, clean, sizeof(clean));
 	struct br b = { clean, cl, 0 };
 	(void)br_ue(&b); /* first_mb_in_slice */
 	uint32_t st = br_ue(&b); /* slice_type */
+	int st5 = (int)(st % 5);
 	(void)br_ue(&b); /* pps_id */
-	uint32_t fn = br_u(&b, 4); /* frame_num (log2_max_frame_num=4) */
+	uint32_t fn = br_u(&b, sps->log2_max_frame_num);
+	if (sps->poc_type == 0) {
+		(void)br_u(&b, sps->log2_max_poc_lsb);
+		if (pps->bottom_field_pic_order_present)
+			(void)br_se(&b);
+	} else if (sps->poc_type == 1 && !sps->delta_pic_order_always_zero) {
+		(void)br_se(&b);
+		if (pps->bottom_field_pic_order_present)
+			(void)br_se(&b);
+	}
+	if (pps->redundant_pic_cnt_present)
+		(void)br_ue(&b);
+	if (st5 == 1) /* B-slice direct_spatial_mv_pred_flag */
+		(void)br_u(&b, 1);
+	if (st5 == 0 || st5 == 1 || st5 == 3) { /* P / B / SP */
+		if (br_u(&b, 1)) { /* num_ref_idx_active_override_flag */
+			(void)br_ue(&b); /* num_ref_idx_l0_active_minus1 */
+			if (st5 == 1) (void)br_ue(&b); /* l1 */
+		}
+	}
 	if (nal_type == 5) {
 		(void)br_ue(&b); /* idr_pic_id */
 		(void)br_u(&b, 2); /* no_output_of_prior_pics, long_term_reference_flag */
 	} else {
-		if (br_u(&b, 1)) /* num_ref_idx_active_override_flag */
-			(void)br_ue(&b); /* num_ref_idx_l0_active_minus1 */
-		uint32_t mod = br_u(&b, 1); /* ref_pic_list_modification_flag_l0 */
-		if (mod) {
+		if (st5 != 2 && st5 != 4) {
+			if (br_u(&b, 1)) { /* ref_pic_list_modification_flag_l0 */
+				for (int k = 0; k < 4; k++) {
+					uint32_t idc = br_ue(&b);
+					if (idc == 3) break;
+					(void)br_ue(&b);
+				}
+			}
+		}
+		if (st5 == 1 && br_u(&b, 1)) { /* l1 */
 			for (int k = 0; k < 4; k++) {
 				uint32_t idc = br_ue(&b);
 				if (idc == 3) break;
 				(void)br_ue(&b);
 			}
 		}
-		if (br_u(&b, 1)) { /* adaptive_ref_pic_marking_mode_flag */
-			for (int k = 0; k < 4; k++) {
-				uint32_t op = br_ue(&b);
-				if (op == 0) break;
-				(void)br_ue(&b);
+		if ((nal[0] >> 5) & 3) { /* nal_ref_idc != 0 */
+			if (br_u(&b, 1)) { /* adaptive_ref_pic_marking_mode_flag */
+				for (int k = 0; k < 8; k++) {
+					uint32_t op = br_ue(&b);
+					if (op == 0) break;
+					(void)br_ue(&b);
+					if (op == 3) (void)br_ue(&b);
+				}
 			}
 		}
 	}
 	int32_t qpd = br_se(&b);
-	uint32_t dblk_idc = br_ue(&b);
-	if (dblk_idc != 1) {
-		(void)br_se(&b);
-		(void)br_se(&b);
+	if (pps->deblk_filter_ctrl_present) {
+		uint32_t dblk_idc = br_ue(&b);
+		if (dblk_idc != 1) {
+			(void)br_se(&b);
+			(void)br_se(&b);
+		}
 	}
 	*out_type = (int)st;
 	*out_fnum = (int)fn;
-	*out_qp = 23 + qpd;
+	*out_qp = pps->pic_init_qp + qpd;
 	*out_hdr_bits = (int)b.p;
 	return 0;
 }
@@ -365,32 +515,41 @@ static inline uint8_t clamp_u8(int v)
 	return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
 
-/* Untile STE interlaced 8x16 YUV420MB (320x240) and blit 1.5x scaled (480x360) centered */
-static void blit_yuv420mb_to_kms(const uint8_t *src, struct drm_disp *disp)
+/* Untile STE interlaced 8x16 YUV420MB (w x h) and blit aspect-fitted centered to KMS */
+static void blit_yuv420mb_to_kms(const uint8_t *src, int vid_w, int vid_h, struct drm_disp *disp)
 {
-	static uint32_t rgb_320x240[VID_W * VID_H];
-	static uint8_t y_lin[VID_W * VID_H];
-	static uint8_t u_lin[(VID_W / 2) * (VID_H / 2)];
-	static uint8_t v_lin[(VID_W / 2) * (VID_H / 2)];
+	static uint32_t *rgb_buf = NULL;
+	static uint8_t *y_lin = NULL, *u_lin = NULL, *v_lin = NULL;
+	static int buf_w = 0, buf_h = 0;
+	int mb_w = vid_w / 16, mb_h = vid_h / 16;
 
-	for (int my = 0; my < MB_H; my++) {
-		for (int mx = 0; mx < MB_W; mx++) {
-			int mb = my * MB_W + mx;
+	if (vid_w != buf_w || vid_h != buf_h) {
+		free(rgb_buf); free(y_lin); free(u_lin); free(v_lin);
+		rgb_buf = malloc((size_t)vid_w * vid_h * sizeof(uint32_t));
+		y_lin = malloc((size_t)vid_w * vid_h);
+		u_lin = malloc((size_t)(vid_w / 2) * (vid_h / 2));
+		v_lin = malloc((size_t)(vid_w / 2) * (vid_h / 2));
+		buf_w = vid_w; buf_h = vid_h;
+	}
+
+	for (int my = 0; my < mb_h; my++) {
+		for (int mx = 0; mx < mb_w; mx++) {
+			int mb = my * mb_w + mx;
 			const uint8_t *yb = src + mb * 256;
 			for (int ry = 0; ry < 8; ry++) {
-				memcpy(&y_lin[(my * 16 + ry * 2) * VID_W + mx * 16],
-				       yb + ry * 16, 8);
-				memcpy(&y_lin[(my * 16 + ry * 2 + 1) * VID_W + mx * 16],
-				       yb + ry * 16 + 8, 8);
-				memcpy(&y_lin[(my * 16 + ry * 2) * VID_W + mx * 16 + 8],
-				       yb + (ry + 8) * 16, 8);
-				memcpy(&y_lin[(my * 16 + ry * 2 + 1) * VID_W + mx * 16 + 8],
-				       yb + (ry + 8) * 16 + 8, 8);
+				int r0 = (my * 16 + ry * 2) * vid_w + mx * 16;
+				int r1 = (my * 16 + ry * 2 + 1) * vid_w + mx * 16;
+				for (int rx = 0; rx < 8; rx++) {
+					y_lin[r0 + rx] = yb[ry * 16 + rx];
+					y_lin[r1 + rx] = yb[ry * 16 + 8 + rx];
+					y_lin[r0 + 8 + rx] = yb[(ry + 8) * 16 + rx];
+					y_lin[r1 + 8 + rx] = yb[(ry + 8) * 16 + 8 + rx];
+				}
 			}
-			const uint8_t *cb = src + VID_W * VID_H + mb * 128;
+			const uint8_t *cb = src + vid_w * vid_h + mb * 128;
 			for (int ry = 0; ry < 4; ry++) {
-				int r0 = (my * 8 + ry * 2) * (VID_W / 2) + mx * 8;
-				int r1 = (my * 8 + ry * 2 + 1) * (VID_W / 2) + mx * 8;
+				int r0 = (my * 8 + ry * 2) * (vid_w / 2) + mx * 8;
+				int r1 = (my * 8 + ry * 2 + 1) * (vid_w / 2) + mx * 8;
 				for (int rx = 0; rx < 4; rx++) {
 					u_lin[r0 + rx] = cb[ry * 16 + rx * 2];
 					v_lin[r0 + rx] = cb[ry * 16 + rx * 2 + 1];
@@ -405,32 +564,32 @@ static void blit_yuv420mb_to_kms(const uint8_t *src, struct drm_disp *disp)
 		}
 	}
 
-	for (int y = 0; y < VID_H; y++) {
-		int cy = (y >> 1) * (VID_W / 2);
-		for (int x = 0; x < VID_W; x++) {
-			int Y = (int)y_lin[y * VID_W + x] - 16;
+	for (int y = 0; y < vid_h; y++) {
+		int cy = (y >> 1) * (vid_w / 2);
+		for (int x = 0; x < vid_w; x++) {
+			int Y = (int)y_lin[y * vid_w + x] - 16;
 			int U = (int)u_lin[cy + (x >> 1)] - 128;
 			int V = (int)v_lin[cy + (x >> 1)] - 128;
 			int c = (298 * Y + 128) >> 8;
 			uint8_t R = clamp_u8(c + ((409 * V) >> 8));
 			uint8_t G = clamp_u8(c - ((100 * U + 208 * V) >> 8));
 			uint8_t B = clamp_u8(c + ((516 * U) >> 8));
-			rgb_320x240[y * VID_W + x] = ((uint32_t)R << 16) | ((uint32_t)G << 8) | B;
+			rgb_buf[y * vid_w + x] = ((uint32_t)R << 16) | ((uint32_t)G << 8) | B;
 		}
 	}
 
 	uint32_t stride_px = disp->pitch / 4;
 	uint32_t out_w = disp->w;
-	uint32_t out_h = (out_w * VID_H) / VID_W;
+	uint32_t out_h = (out_w * (uint32_t)vid_h) / (uint32_t)vid_w;
 	if (out_h > disp->h) out_h = disp->h;
 	uint32_t y_off = (disp->h - out_h) / 2;
 
 	for (uint32_t dy = 0; dy < out_h; dy++) {
-		uint32_t sy = (dy * VID_H) / out_h;
+		uint32_t sy = (dy * (uint32_t)vid_h) / out_h;
 		uint32_t *dst = disp->map + (y_off + dy) * stride_px;
-		const uint32_t *srow = rgb_320x240 + sy * VID_W;
+		const uint32_t *srow = rgb_buf + sy * (uint32_t)vid_w;
 		for (uint32_t dx = 0; dx < out_w; dx++) {
-			dst[dx] = srow[(dx * VID_W) / out_w];
+			dst[dx] = srow[(dx * (uint32_t)vid_w) / out_w];
 		}
 	}
 }
@@ -446,37 +605,71 @@ int main(int argc, char **argv)
 {
 	const char *h264_path = (argc > 1) ? argv[1] : "/tmp/test.h264";
 	int max_frames = (argc > 2) ? atoi(argv[2]) : 0; /* 0 = infinite loop */
+	setvbuf(stdout, NULL, _IONBF, 0);
 
 	size_t bs_sz = 0;
 	uint8_t *bs = load_file(h264_path, &bs_sz);
 	if (!bs) { perror(h264_path); return 1; }
 
-	/* Parse all VCL NALs (IDR type=5 and P type=1) */
-	struct nal_frame frames[512];
-	int nframes = 0;
-	for (size_t i = 0; i + 4 < bs_sz && nframes < 512; i++) {
+	/* Parse SPS (type=7), PPS (type=8), and all VCL NALs (IDR=5, P/B=1) */
+	struct h264_sps sps = {0};
+	struct h264_pps pps = {0};
+	struct nal_frame nals[1024];
+	int nnals = 0;
+	for (size_t i = 0; i + 4 < bs_sz && nnals < 1024; i++) {
 		if (bs[i] == 0 && bs[i + 1] == 0 && bs[i + 2] == 1) {
-			uint8_t nt = bs[i + 3] & 0x1f;
-			if (nt == 1 || nt == 5) {
-				frames[nframes].off = i + 3;
-				frames[nframes].nal_type = nt;
-				frames[nframes].len = 0;
-				nframes++;
-			}
+			nals[nnals].off = i + 3;
+			nals[nnals].nal_type = bs[i + 3] & 0x1f;
+			nals[nnals].len = 0;
+			nnals++;
 			i += 2;
 		}
 	}
-	for (int f = 0; f < nframes; f++) {
+	for (int f = 0; f < nnals; f++) {
 		size_t end = bs_sz;
-		if (f + 1 < nframes) {
-			size_t nx = frames[f + 1].off - 3;
+		if (f + 1 < nnals) {
+			size_t nx = nals[f + 1].off - 3;
 			if (nx > 0 && bs[nx - 1] == 0) nx--;
 			end = nx;
 		}
-		frames[f].len = end - frames[f].off;
+		nals[f].len = end - nals[f].off;
+	}
+
+	struct nal_frame frames[512];
+	int nframes = 0;
+	for (int f = 0; f < nnals; f++) {
+		if (nals[f].nal_type == 7 && !sps.valid)
+			parse_sps(bs + nals[f].off, nals[f].len, &sps);
+		else if (nals[f].nal_type == 8 && !pps.valid)
+			parse_pps(bs + nals[f].off, nals[f].len, &pps);
+		else if ((nals[f].nal_type == 1 || nals[f].nal_type == 5) && nframes < 512)
+			frames[nframes++] = nals[f];
+	}
+	if (!sps.valid || !pps.valid || nframes == 0) {
+		fprintf(stderr, "Missing SPS/PPS/frames (sps=%d pps=%d frames=%d)\n",
+			sps.valid, pps.valid, nframes);
+		return 1;
+	}
+	int mb_w = sps.pic_width_in_mbs;
+	int mb_h = sps.pic_height_in_map_units * (sps.frame_mbs_only ? 1 : 2);
+	int vid_w = mb_w * 16;
+	int vid_h = mb_h * 16;
+	uint32_t fb_bytes = (uint32_t)vid_w * (uint32_t)vid_h * 3u / 2u;
+	uint32_t fb_stride = (fb_bytes + 0xffffu) & ~0xffffu;
+	uint32_t off_fb0 = OFF_FB0;
+	uint32_t off_fb1 = off_fb0 + fb_stride;
+	if (off_fb1 + fb_stride > DMA_SIZE) {
+		fprintf(stderr, "Resolution %dx%d exceeds DMA pool (%u bytes)\n",
+			vid_w, vid_h, DMA_SIZE - off_fb0);
+		return 1;
 	}
 	printf("Loaded %s (%zu bytes, %d frames)\n", h264_path, bs_sz, nframes);
-	if (nframes == 0) return 1;
+	printf("SPS: profile=%d level=%d %dx%d (%dx%d MBs) log2fn=%d poc_type=%d fmo=%d d8x8=%d\n",
+	       sps.profile_idc, sps.level_idc, vid_w, vid_h, mb_w, mb_h,
+	       sps.log2_max_frame_num, sps.poc_type, sps.frame_mbs_only, sps.direct_8x8_inference);
+	printf("PPS: cabac=%d init_qp=%d chroma_qp=%d deblk_ctrl=%d\n",
+	       pps.entropy_coding_mode, pps.pic_init_qp,
+	       pps.chroma_qp_index_offset, pps.deblk_filter_ctrl_present);
 
 	/* Open KMS display */
 	struct drm_disp disp;
@@ -489,8 +682,8 @@ int main(int argc, char **argv)
 	memset(dma + OFF_BS_OUT, 0, 0x300000);
 	memset(dma + OFF_INT_BUF, 0, 0x300000);
 	memset(dma + OFF_PARAM, 0, 0x10000);
-	memset(dma + OFF_FB0, 0x10, 0x100000);
-	memset(dma + OFF_FB1, 0x10, 0x100000);
+	memset(dma + off_fb0, 0x10, fb_stride);
+	memset(dma + off_fb1, 0x10, fb_stride);
 	memcpy(dma + OFF_BS_IN, bs, bs_sz);
 
 	int ctrl_fd = open("/dev/cm_control", O_RDWR);
@@ -598,9 +791,9 @@ int main(int argc, char **argv)
 	uint32_t *bs_out = (uint32_t *)(dma + OFF_PARAM + 0x0140);
 	uint32_t *bs_ol  = (uint32_t *)(dma + OFF_PARAM + 0x0180);
 	uint32_t *p32    = (uint32_t *)(dma + OFF_PARAM + 0x0200);
-	uint16_t *p16    = (uint16_t *)(dma + OFF_PARAM + 0x0200);
+	volatile uint16_t *p16 = (volatile uint16_t *)(dma + OFF_PARAM + 0x0200);
 	uint32_t *sl32   = (uint32_t *)(dma + OFF_PARAM + 0x0400);
-	uint16_t *sl16   = (uint16_t *)(dma + OFF_PARAM + 0x0400);
+	volatile uint16_t *sl16 = (volatile uint16_t *)(dma + OFF_PARAM + 0x0400);
 	uint32_t *sbs    = (uint32_t *)(dma + OFF_PARAM + 0x0600);
 	uint16_t *pout16 = (uint16_t *)(dma + OFF_PARAM + 0x0a00);
 
@@ -624,8 +817,8 @@ int main(int argc, char **argv)
 		0x00000000, 0x00000000, 0x00000000, 0x00000000,
 	};
 
-	uint32_t fb_phys[2] = { DMA_BASE + OFF_FB0, DMA_BASE + OFF_FB1 };
-	uint8_t *fb_virt[2] = { dma + OFF_FB0, dma + OFF_FB1 };
+	uint32_t fb_phys[2] = { DMA_BASE + off_fb0, DMA_BASE + off_fb1 };
+	uint8_t *fb_virt[2] = { dma + off_fb0, dma + off_fb1 };
 
 	/* Send preventSleep (method 4) once */
 	CM_PushEventWithSize_t ev4 = { .in = { b_start.out.host2mpcId, 0, 0, 4 } };
@@ -643,8 +836,8 @@ int main(int argc, char **argv)
 		fidx = (fidx + 1) % nframes;
 		if (idr_only && fr->nal_type != 5) continue;
 
-		int sl_type = 7, fnum = 0, qp = 25, hdr_bits = 24;
-		parse_slice_hdr(bs + fr->off, fr->len, fr->nal_type,
+		int sl_type = 7, fnum = 0, qp = pps.pic_init_qp, hdr_bits = 24;
+		parse_slice_hdr(bs + fr->off, fr->len, fr->nal_type, &sps, &pps,
 				&sl_type, &fnum, &qp, &hdr_bits);
 		int is_idr = (fr->nal_type == 5);
 
@@ -692,12 +885,24 @@ int main(int argc, char **argv)
 		sbs[3] = sbs[1];
 
 		memcpy(p32, omx_pin, sizeof(omx_pin));
+		p16[0x00 / 2] = (uint16_t)sps.log2_max_frame_num;
+		p16[0x02 / 2] = (uint16_t)sps.poc_type;
+		p16[0x04 / 2] = (sps.poc_type == 0) ? (uint16_t)sps.log2_max_poc_lsb : 0;
+		p16[0x06 / 2] = (uint16_t)sps.delta_pic_order_always_zero;
+		p16[0x08 / 2] = (uint16_t)mb_w;
+		p16[0x0a / 2] = (uint16_t)mb_h;
+		p16[0x0c / 2] = (uint16_t)sps.frame_mbs_only;
+		p16[0x10 / 2] = (uint16_t)sps.direct_8x8_inference;
 		p16[0x14 / 2] = 1;
 		p16[0x16 / 2] = is_idr ? 0 : 1;
 		p32[0x18 / 4] = swap16(fb_phys[is_idr ? cur : ref]);
 		p32[0x1c / 4] = swap16(fb_phys[is_idr ? ref : cur]);
 		p32[0x5c / 4] = swap16(DMA_BASE + OFF_MV_BUF);
 		p32[0x60 / 4] = swap16(DMA_BASE + OFF_MV_BUF);
+		p16[0xe4 / 2] = (uint16_t)pps.entropy_coding_mode;
+		p16[0xf0 / 2] = (uint16_t)pps.pic_init_qp;
+		p16[0xf2 / 2] = (uint16_t)(int16_t)pps.chroma_qp_index_offset;
+		p16[0xf4 / 2] = (uint16_t)pps.deblk_filter_ctrl_present;
 		p16[0xfc / 2] = 3;
 		p16[0xfe / 2] = is_idr ? 1 : 2;
 		p16[0x100 / 2] = 0; /* CAVLC */
@@ -721,12 +926,13 @@ int main(int argc, char **argv)
 		memset(pout16, 0, 0x40);
 		got_end = 0;
 
+		uint32_t mb_dim = (((uint32_t)(mb_w * mb_h - 1)) << 16) | (uint32_t)mb_w;
 		uint32_t args[16] = {
 			p_fb_in | 1, p_fb_out | 1, p_int | 1, p_bs_in | 1, p_bs_out | 1,
 			p_pin | 1, p_pout | 1, 0,
 			0, 0x00000003u,
 			bs_in_start, bs_in_end,
-			DMA_BASE + OFF_BS_OUT, 0x42e00414u, 0x012b0014u, 0x00000004u
+			DMA_BASE + OFF_BS_OUT, 0x42e00414u, mb_dim, 0x00000004u
 		};
 		CM_PushEventWithSize_t ev = {
 			.in = { b_start.out.host2mpcId, (t_event_params_handle)args, sizeof(args), 0 }
@@ -737,18 +943,18 @@ int main(int argc, char **argv)
 			usleep(500);
 
 		if (got_end) {
-			blit_yuv420mb_to_kms(fb_virt[cur], &disp);
+			blit_yuv420mb_to_kms(fb_virt[cur], vid_w, vid_h, &disp);
 			decoded++;
 			if (max_frames > 0 && (decoded == 1 || decoded == 2 || decoded == 35)) {
 				char sp[32];
 				snprintf(sp, sizeof(sp), "/tmp/demo_f%d.raw", decoded);
 				int sfd = open(sp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-				if (sfd >= 0) { (void)write(sfd, fb_virt[cur], VID_W * VID_H * 3 / 2); close(sfd); }
+				if (sfd >= 0) { (void)write(sfd, fb_virt[cur], fb_bytes); close(sfd); }
 			}
 			if (decoded <= 5 || decoded % 30 == 0) {
 				uint64_t dt = now_ms() - t0;
 				uint8_t mn = 255, mx = 0;
-				for (int k = 0; k < VID_W * VID_H; k++) {
+				for (int k = 0; k < vid_w * vid_h; k++) {
 					uint8_t v = fb_virt[cur][k];
 					if (v < mn) mn = v;
 					if (v > mx) mx = v;
