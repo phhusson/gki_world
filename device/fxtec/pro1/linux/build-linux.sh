@@ -60,6 +60,19 @@ for patch in "$ROOT"/soc/qcom/msm8998/linux/patches/*.patch \
 	fi
 done
 
+# Shared in-tree driver from global/drivers/iio/common/qcom_smgr.
+mkdir -p "$KERNEL/drivers/iio/common/qcom_smgr"
+cp "$ROOT"/global/drivers/iio/common/qcom_smgr/* \
+   "$KERNEL/drivers/iio/common/qcom_smgr/"
+if ! grep -q 'qcom_smgr/Kconfig' "$KERNEL/drivers/iio/common/Kconfig"; then
+	sed -i '/ms_sensors\/Kconfig/a source "drivers/iio/common/qcom_smgr/Kconfig"' \
+		"$KERNEL/drivers/iio/common/Kconfig"
+fi
+if ! grep -q 'qcom_smgr/' "$KERNEL/drivers/iio/common/Makefile"; then
+	sed -i '/ms_sensors\//a obj-y += qcom_smgr/' \
+		"$KERNEL/drivers/iio/common/Makefile"
+fi
+
 $KBUILD defconfig
 CONF_TMP=$(mktemp -d)
 "$KERNEL/scripts/kconfig/merge_config.sh" -m -O "$CONF_TMP" \
@@ -95,7 +108,6 @@ mkdir -p "$R/bin" "$R/sbin" "$R/usr/bin" "$R/usr/sbin" "$R/lib" "$R/usr/lib" \
 "$CC" -static -O2 -s -o "$R/bin/rmtfs" "$ROOT/soc/qcom/rmtfs.c"
 "$CC" -static -O2 -s -o "$R/bin/tqftpserv" "$ROOT/device/freebox/fbx7hd/linux/tqftpserv.c"
 "$CC" -static -O2 -s -o "$R/bin/gkiw-bt" "$ROOT/global/harness/linux/gkiw-bt.c"
-"$CC" -static -O2 -s -o "$R/bin/sns_reg2d" "$DEV/linux/sns_reg2d.c"
 cp "$ROOT/device/freebox/fbx7hd/linux/firmware/regulatory.db" "$R/lib/firmware/regulatory.db"
 cp "$ROOT/device/freebox/fbx7hd/linux/firmware/regulatory.db.p7s" "$R/lib/firmware/regulatory.db.p7s"
 cp "$ROOT/global/harness/linux/pet-wdt.sh" "$R/bin/pet-wdt"
@@ -203,7 +215,6 @@ fi
 
 chmod +x "$R/init" "$R/bin/busybox" "$R/bin/gkiw-adbd" "$R/bin/pet-wdt" \
 	"$R/bin/logcat" "$R/bin/rmtfs" "$R/bin/tqftpserv" "$R/bin/gkiw-bt" \
-	"$R/bin/sns_reg2d" \
 	"$R/bin/gkiw-wifi-up" "$R/bin/gkiw-wifi-dhcpc" "$R/etc/gkiw/boot.sh"
 
 (cd "$R" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
