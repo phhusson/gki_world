@@ -1,0 +1,28 @@
+diff --git a/drivers/net/wireless/st/cw1200/txrx.c b/drivers/net/wireless/st/cw1200/txrx.c
+index e13695667..4726eaeeb 100644
+--- a/drivers/net/wireless/st/cw1200/txrx.c
++++ b/drivers/net/wireless/st/cw1200/txrx.c
+@@ -537,6 +537,23 @@ cw1200_tx_h_align(struct cw1200_common *priv,
+ 			  skb_headroom(t->skb));
+ 		return -ENOMEM;
+ 	}
++	/*
++	 * Older CW1200 firmware (e.g. Sony stock WSM_A30.02.0395_PTA4W,
++	 * API 1044) treats WSM_TX_2BYTES_SHIFT (BIT(7)) as reserved and
++	 * transmits the 2 pad bytes as the start of the 802.11 header.
++	 * Shift the frame in place to achieve 4-byte alignment instead,
++	 * matching the vendor ST-Ericsson cw1200 driver.
++	 */
++	if (priv->wsm_caps.fw_api <= 1044) {
++		u8 *p = skb_push(t->skb, offset);
++
++		memmove(p, &p[offset], t->skb->len - offset);
++		skb_trim(t->skb, t->skb->len - offset);
++		t->hdr = (struct ieee80211_hdr *)p;
++		t->da = ieee80211_get_DA(t->hdr);
++		cw1200_debug_tx_align(priv);
++		return 0;
++	}
+ 	skb_push(t->skb, offset);
+ 	t->hdrlen += offset;
+ 	t->txpriv.offset += offset;

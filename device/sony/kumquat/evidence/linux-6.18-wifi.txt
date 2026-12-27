@@ -1,73 +1,32 @@
-=== KERNEL ===
-Linux (none) 6.18.67-g18432203ad73-dirty #36 SMP Fri Dec 25 15:25:41 CET 2026 armv7l Linux
-2.60 3.25
-=== MMC / SDIO DEVICES ===
-[    1.258609] mmci-pl18x 80118000.mmc: allocated mmc-pwrseq
-[    1.272041] mmci-pl18x 80118000.mmc: mmc1: PL180 manf 80 rev4 at 0x80118000 irq 71,0 (pio)
-[    1.272229] mmci-pl18x 80118000.mmc: DMA channels RX dma0chan0, TX dma0chan1
-[    1.738224] mmc1: new SDIO card at address 0001
-[    1.825629] cw1200_wlan_sdio mmc1:0001:1: Direct firmware load for wsm_22.bin failed with error -2
-[    1.830707] cw1200_wlan_sdio mmc1:0001:1: probe with driver cw1200_wlan_sdio failed with error -2
-[    1.908076] mmci-pl18x 80114000.mmc: mmc0: PL180 manf 80 rev4 at 0x80114000 irq 82,0 (pio)
-[    1.908192] mmci-pl18x 80114000.mmc: DMA channels RX dma0chan4, TX dma0chan5
-[    2.074908] mmc0: new high speed MMC card at address 0001
-[    2.075890] mmcblk0: mmc0:0001 M8G2FB 7.28 GiB
-[    2.092363] mmcblk0boot0: mmc0:0001 M8G2FB 2.00 MiB
-[    2.095657] mmcblk0boot1: mmc0:0001 M8G2FB 2.00 MiB
-[    2.114583] mmcblk0rpmb: mmc0:0001 M8G2FB 128 KiB, chardev (245:0)
-total 0
-drwxr-xr-x    2 0        0                0 Nov 25 11:00 .
-drwxr-xr-x    4 0        0                0 Nov 25 11:00 ..
-lrwxrwxrwx    1 0        0                0 Nov 25 11:00 mmc1:0001:1 -> ../../../devices/platform/soc/80118000.mmc/mmc_host/mmc1/mmc1:0001/mmc1:0001:1
-mmc1:0001:1: vendor=0x0020 device=0x2280 class=0x00
-=== MOUNT /system RO & BIND CW1200 ===
--rw-r--r--    1 0        0              632 Sep 14  2012 /lib/firmware/sdd_22.bin
--rw-r--r--    1 0        0            97824 Sep 14  2012 /lib/firmware/wsm_22.bin
-=== CW1200 PROBE & WSM INIT DMESG ===
-[    1.738674] cw1200_wlan_sdio: Probe called
-[    1.825412] CW1x00 Cut 2.2 silicon detected.
-[    1.825629] cw1200_wlan_sdio mmc1:0001:1: Direct firmware load for wsm_22.bin failed with error -2
-[    1.830707] cw1200_wlan_sdio mmc1:0001:1: probe with driver cw1200_wlan_sdio failed with error -2
-[    3.414705] cw1200_wlan_sdio: Probe called
-[    3.459242] CW1x00 Cut 2.2 silicon detected.
-[    6.235238] Firmware download completed.
-[    6.247552] CW1200 WSM init done.
-[    6.247552]    Input buffers: 8 x 1632 bytes
-[    6.247552]    Hardware: 261.5
-[    6.247552]    WSM firmware [WSM_A30.02.0395_PTA4W Jun 18 2012 10:13:51], ver: 3002, build: 395,   api: 1044, cap: 0x000B
-[    6.303472] ieee80211 phy1: Selected rate control algorithm 'minstrel_ht'
-[    6.305282] Registered as 'phy1'
-=== NETDEV & DEBUGFS STATUS ===
-1: lo: <LOOPBACK> mtu 65536 qdisc noop state DOWN qlen 1000
-    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00
-2: sit0@NONE: <NOARP> mtu 1480 qdisc noop state DOWN qlen 1000
-    link/sit 0.0.0.0 brd 0.0.0.0
-3: wlan0: <BROADCAST,MULTICAST> mtu 1500 qdisc noop state DOWN qlen 1000
-    link/ether 02:80:e1:ae:60:2d brd ff:ff:ff:ff:ff:ff
- 78:          3          0 nmk5-714-745   9 Edge      cw1200_wlan_irq
-CW1200 Wireless LAN driver status
-Hardware:   261.5
-Firmware:   WSM 3002.395
-FW API:     1044
-FW caps:    0x000B
-FW label:  'WSM_A30.02.0395_PTA4W Jun 18 2012 10:13:51'
-Mode:       unspecified
-Join state: passive
-Filter:     beacons
-EDCA(0):    0, 0, 0, 0, 0
-EDCA(1):    0, 0, 0, 0, 0
-EDCA(2):    0, 0, 0, 0, 0
-EDCA(3):    0, 0, 0, 0, 0
-HT:         off
-RSSI thold: 0
-RSSI hyst:  0
-Long retr:  0
-Short retr: 0
-RC in use:  0
+Sony Xperia U (ST25i / kumquat) - Linux 6.18.67 CW1200 Wi-Fi Verification
+Date: 2026-12-27
+Device: BX9030V0CX (DB8500 v2.2 + AB8500 rev 3.3, CW1200 Hardware 261.5)
+Firmware: /system/etc/firmware/wsm_22.bin (WSM_A30.02.0395_PTA4W Jun 18 2012 10:13:51, ver 3002, build 395, api 1044, cap 0x000B)
+SDD: /system/etc/firmware/sdd_22.bin (ref-clk 26000 kHz)
 
-=== BATTERY ===
-POWER_SUPPLY_VOLTAGE_NOW=4169430
-POWER_SUPPLY_CURRENT_NOW=-160392
-POWER_SUPPLY_CAPACITY=99
-POWER_SUPPLY_CAPACITY_LEVEL=Full
-=== DONE ===
+Root cause fixed:
+  soc/stericsson/u8500/linux/patches/0019-wifi-cw1200-tx-align-memmove-for-legacy-fw.patch
+  In drivers/net/wireless/st/cw1200/txrx.c cw1200_tx_h_align(), mainline pushes
+  2 pad bytes and sets WSM_TX_2BYTES_SHIFT (BIT(7)). Stock Sony/ST-Ericsson
+  firmware WSM_A30.02.0395_PTA4W (API 1044) treats BIT(7) as reserved and
+  transmits the 2 pad bytes as the start of the 802.11 header, causing ~98%
+  unicast TX ACK failure (tx packets 73, tx failed 72, tx retries 446, stuck
+  at 6.5 MBit/s MCS 0).
+  Matching the vendor ST-Ericsson cw1200 driver, when fw_api <= 1044 we shift
+  the frame in place with memmove() and trim the tail instead of setting
+  WSM_TX_2BYTES_SHIFT.
+
+Verification (cw1200_power_mode=0, SSID SFR_E908, PSK redacted):
+  - Association: cc:2d:1b:23:e9:0c, freq 2412.0 MHz, signal -46 dBm, AID 21
+  - DHCP: udhcpc obtained lease 192.168.1.31 from 192.168.1.1 (lease time 86400s)
+  - ping 192.168.1.1: 9/10 received (3.911 ms steady-state RTT)
+  - ping 1.1.1.1: 5/5 received, 0% packet loss, min/avg/max 12.240/19.186/40.896 ms
+  - ping google.com (172.217.22.46): 3/3 received, 0% packet loss, min/avg/max 11.878/17.643/24.395 ms
+  - wget http://connectivitycheck.gstatic.com/generate_204: HTTP/1.1 204 No Content
+  - iw dev wlan0 station dump:
+      rx packets: 87
+      tx packets: 37
+      tx retries: 5
+      tx failed:  0
+      tx bitrate: 65.0 MBit/s MCS 7
+      rx bitrate: 65.0 MBit/s MCS 7
