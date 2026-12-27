@@ -1,0 +1,25 @@
+diff --git a/drivers/gpu/drm/mediatek/mtk_crtc.c b/drivers/gpu/drm/mediatek/mtk_crtc.c
+--- a/drivers/gpu/drm/mediatek/mtk_crtc.c
++++ b/drivers/gpu/drm/mediatek/mtk_crtc.c
+@@ -1080,9 +1080,6 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
+ 			if (comp->funcs->ctm_set)
+ 				has_ctm = true;
+ 		}
+-
+-		mtk_ddp_comp_register_vblank_cb(comp, mtk_crtc_ddp_irq,
+-						&mtk_crtc->base);
+ 	}
+ 
+ 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
+@@ -1115,6 +1112,11 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
+ 	mutex_init(&mtk_crtc->hw_lock);
+ 	spin_lock_init(&mtk_crtc->config_lock);
+ 
++	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
++		mtk_ddp_comp_register_vblank_cb(mtk_crtc->ddp_comp[i],
++						mtk_crtc_ddp_irq,
++						&mtk_crtc->base);
++
+ #if IS_REACHABLE(CONFIG_MTK_CMDQ)
+ 	i = priv->mbox_index++;
+ 	mtk_crtc->cmdq_client.client.dev = mtk_crtc->mmsys_dev;
