@@ -286,6 +286,8 @@ static int parse_slice_hdr(const uint8_t *nal, size_t len, int nal_type,
 			}
 		}
 	}
+	if (pps->entropy_coding_mode && st5 != 2 && st5 != 4)
+		(void)br_ue(&b); /* cabac_init_idc */
 	int32_t qpd = br_se(&b);
 	if (pps->deblk_filter_ctrl_present) {
 		uint32_t dblk_idc = br_ue(&b);
@@ -769,7 +771,22 @@ int main(int argc, char **argv)
 		if (ioctl(ctrl_fd, CM_PRIVGETMPCMEMORYDESC, &d2) == 0)
 			int2_phys = (uint32_t)d2.out.physAddr;
 	}
-	printf("CM_ALLOC INT_B[2] phys=0x%08x\n", int2_phys);
+	uint32_t mv_esram_phys = 0;
+	CM_AllocMpcMemory_t amv = { .in = { dom, 2 /* CM_MM_MPC_ESRAM24 */, 0x4b00, 0x1ff } };
+	if (ioctl(ctrl_fd, CM_ALLOCMPCMEMORY, &amv) == 0 && amv.out.error == 0) {
+		CM_PrivGetMPCMemoryDesc_t dm = { .in = { amv.out.pHandle } };
+		if (ioctl(ctrl_fd, CM_PRIVGETMPCMEMORYDESC, &dm) == 0)
+			mv_esram_phys = (uint32_t)dm.out.physAddr;
+	}
+	uint32_t int0_esram_phys = 0;
+	CM_AllocMpcMemory_t ai0 = { .in = { dom, 2 /* CM_MM_MPC_ESRAM24 */, 0x0400, 0x1ff } };
+	if (ioctl(ctrl_fd, CM_ALLOCMPCMEMORY, &ai0) == 0 && ai0.out.error == 0) {
+		CM_PrivGetMPCMemoryDesc_t d0 = { .in = { ai0.out.pHandle } };
+		if (ioctl(ctrl_fd, CM_PRIVGETMPCMEMORYDESC, &d0) == 0)
+			int0_esram_phys = (uint32_t)d0.out.physAddr;
+	}
+	printf("CM_ALLOC INT_B[2]=0x%08x MV_ESRAM=0x%08x INT0_ESRAM=0x%08x\n",
+	       int2_phys, mv_esram_phys, int0_esram_phys);
 
 	uint32_t p_fb_in  = DMA_BASE + OFF_PARAM + 0x0000;
 	uint32_t p_fb_out = DMA_BASE + OFF_PARAM + 0x0040;
@@ -858,9 +875,9 @@ int main(int argc, char **argv)
 		fb_in[0]  = swap16(fb_phys[ref]);
 		fb_out[0] = swap16(fb_phys[cur]);
 		fb_out[1] = swap16(DMA_BASE + OFF_DEBLOCK);
-		fb_out[5] = swap16(DMA_BASE + OFF_MV_BUF);
+		fb_out[5] = swap16(mv_esram_phys ? mv_esram_phys : (DMA_BASE + OFF_MV_BUF));
 
-		int_b[0] = swap16(DMA_BASE + OFF_SLICE_IN);
+		int_b[0] = swap16(int0_esram_phys ? int0_esram_phys : (DMA_BASE + OFF_SLICE_IN));
 		int_b[2] = swap16(int2_phys);
 		int_b[3] = 0x00097e78;
 		int_b[7] = 0x00100800;
@@ -905,7 +922,7 @@ int main(int argc, char **argv)
 		p16[0xf4 / 2] = (uint16_t)pps.deblk_filter_ctrl_present;
 		p16[0xfc / 2] = 3;
 		p16[0xfe / 2] = is_idr ? 1 : 2;
-		p16[0x100 / 2] = 0; /* CAVLC */
+		p16[0x100 / 2] = (mv_esram_phys && int0_esram_phys) ? 3 : 0; /* ESRAM HED/CABAC mode */
 		p32[0x108 / 4] = swap16(p_slice | 1);
 
 		memset(sl32, 0, 0x60);
@@ -920,19 +937,28 @@ int main(int argc, char **argv)
 		sl32[0x40 / 4] = swap16(p_sbs | 1);
 		sl32[0x44 / 4] = swap16(bs_aligned);
 		sl32[0x48 / 4] = swap16(bs_bit_off);
-		sl32[0x4c / 4] = swap16((uint32_t)fr->len + 1u);
+		if (pps.entropy_coding_mode) {
+			sbs[0] = swap16(bs_start_phys + 4u);
+			sbs[2] = sbs[0];
+			sl32[0x4c / 4] = swap16((uint32_t)fr->len - 3u);
+		} else {
+			sbs[0] = swap16(bs_start_phys + 3u);
+			sbs[2] = sbs[0];
+			sl32[0x4c / 4] = swap16((uint32_t)fr->len + 1u);
+		}
 		sl32[0x50 / 4] = 0;
 
 		memset(pout16, 0, 0x40);
 		got_end = 0;
 
 		uint32_t mb_dim = (((uint32_t)(mb_w * mb_h - 1)) << 16) | (uint32_t)mb_w;
+		uint32_t hed_cfg = 0x42e00414u | (pps.entropy_coding_mode ? 2u : 0u);
 		uint32_t args[16] = {
 			p_fb_in | 1, p_fb_out | 1, p_int | 1, p_bs_in | 1, p_bs_out | 1,
 			p_pin | 1, p_pout | 1, 0,
 			0, 0x00000003u,
 			bs_in_start, bs_in_end,
-			DMA_BASE + OFF_BS_OUT, 0x42e00414u, mb_dim, 0x00000004u
+			DMA_BASE + OFF_BS_OUT, hed_cfg, mb_dim, 0x00000004u
 		};
 		CM_PushEventWithSize_t ev = {
 			.in = { b_start.out.host2mpcId, (t_event_params_handle)args, sizeof(args), 0 }
