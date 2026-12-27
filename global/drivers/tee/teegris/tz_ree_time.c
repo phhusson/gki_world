@@ -13,8 +13,13 @@
 
 #include <linux/kthread.h>
 #include <linux/module.h>
+#include <linux/tee_core.h>
+#include <linux/tee_drv.h>
 #include "tz_iwsock.h"
 #include "tz_ree_time.h"
+
+#define TEEGRIS_SUPP_CMD_REE_TIME	4
+extern int teegris_supp_call(u32 func, u32 num_params, struct tee_param *params);
 
 MODULE_AUTHOR("Konstantin Karasev");
 MODULE_DESCRIPTION("REE Time service");
@@ -64,9 +69,20 @@ static int tz_ree_time_kthread(void *data)
 				break;
 			}
 
-			ktime_get_real_ts64(&ts);
-			ree_time.sec = ts.tv_sec;
-			ree_time.nsec = (unsigned int)ts.tv_nsec;
+			{
+				struct tee_param p = {
+					.attr = TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_OUTPUT,
+				};
+
+				if (!teegris_supp_call(TEEGRIS_SUPP_CMD_REE_TIME, 1, &p)) {
+					ree_time.sec = (unsigned int)p.u.value.a;
+					ree_time.nsec = (unsigned int)p.u.value.b;
+				} else {
+					ktime_get_real_ts64(&ts);
+					ree_time.sec = ts.tv_sec;
+					ree_time.nsec = (unsigned int)ts.tv_nsec;
+				}
+			}
 			if ((len = tz_iwsock_write(ree_time_conn, &ree_time,
 							sizeof(ree_time), 0))
 					!= sizeof(ree_time)) {

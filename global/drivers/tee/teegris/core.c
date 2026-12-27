@@ -185,6 +185,54 @@ static int teegris_supp_send(struct tee_context *ctx __always_unused,
 	return 0;
 }
 
+/*
+ * Submit a synchronous RPC request to userspace teegris-supplicant on
+ * /dev/teepriv0. Returns 0 on success, -ENOTCONN if no supplicant is
+ * connected, or the negative errno / supplicant return code.
+ */
+int teegris_supp_call(u32 func, u32 num_params, struct tee_param *params);
+int teegris_supp_call(u32 func, u32 num_params, struct tee_param *params)
+{
+	struct teegris_supp_req req;
+	int ret;
+
+	if (num_params > TEEGRIS_NUM_PARAMS)
+		return -EINVAL;
+
+	init_completion(&req.c);
+	INIT_LIST_HEAD(&req.link);
+	req.func = func;
+	req.ret = 0;
+	req.num_params = num_params;
+	req.params = params;
+
+	mutex_lock(&teegris_supp.mutex);
+	if (teegris_supp.ctx_count <= 0) {
+		mutex_unlock(&teegris_supp.mutex);
+		return -ENOTCONN;
+	}
+	list_add_tail(&req.link, &teegris_supp.reqs);
+	req.in_queue = true;
+	complete(&teegris_supp.req_added);
+	mutex_unlock(&teegris_supp.mutex);
+
+	ret = wait_for_completion_interruptible(&req.c);
+	if (ret) {
+		mutex_lock(&teegris_supp.mutex);
+		if (req.in_queue) {
+			list_del_init(&req.link);
+			req.in_queue = false;
+		} else if (teegris_supp.cur == &req) {
+			teegris_supp.cur = NULL;
+		}
+		mutex_unlock(&teegris_supp.mutex);
+		return ret;
+	}
+
+	return (int)req.ret;
+}
+EXPORT_SYMBOL_GPL(teegris_supp_call);
+
 static void teegris_shm_release_cb(void *data)
 {
 	struct teegris_shm_wait *wait = data;
