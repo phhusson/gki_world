@@ -1,0 +1,787 @@
+/* Standalone DB8500 SVA MMDSP H.264 HW decode -> STE YUV420MB untile -> MCDE KMS display demo.
+ *
+ * Uses u8500_cm.ko directly (no Android userspace, no libste_dec_h264.so, no hwmem).
+ * Auto-detects the connected DRM/KMS panel (/dev/dri/card*).
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <drm/drm.h>
+#include <drm/drm_mode.h>
+
+#include "cmioctl.h"
+
+#define REPO "/system/usr/share/nmf/repository/mmdsp_8500_v2"
+
+#define DMA_BASE     0x0c000000u
+#define DMA_SIZE     0x00c00000u
+#define OFF_BS_IN    0x000000u
+#define OFF_BS_OUT   0x200000u
+#define OFF_INT_BUF  0x500000u
+#define OFF_SLICE_IN 0x600000u
+#define OFF_DEBLOCK  0x700000u
+#define OFF_MV_BUF   0x780000u
+#define OFF_PARAM    0x800000u
+#define OFF_FB0      0x900000u
+#define OFF_FB1      0xa00000u
+
+#define VID_W 320
+#define VID_H 240
+#define MB_W  (VID_W / 16)
+#define MB_H  (VID_H / 16)
+
+static inline uint32_t swap16(uint32_t v)
+{
+	return (v << 16) | (v >> 16);
+}
+
+static void *load_file(const char *path, size_t *out_sz)
+{
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) return NULL;
+	off_t sz = lseek(fd, 0, SEEK_END);
+	lseek(fd, 0, SEEK_SET);
+	void *buf = malloc((size_t)sz + 64);
+	if (!buf) { close(fd); return NULL; }
+	ssize_t n = read(fd, buf, (size_t)sz);
+	close(fd);
+	if (n < 0) { free(buf); return NULL; }
+	*out_sz = (size_t)n;
+	return buf;
+}
+
+/* ---- Minimal H.264 bitstream reader for slice headers ---- */
+struct br {
+	const uint8_t *d;
+	size_t len;
+	size_t p;
+};
+
+static uint32_t br_u(struct br *b, int n)
+{
+	uint32_t v = 0;
+	for (int i = 0; i < n; i++) {
+		size_t bi = b->p >> 3;
+		int sh = 7 - (int)(b->p & 7);
+		uint32_t bit = (bi < b->len) ? ((b->d[bi] >> sh) & 1u) : 0u;
+		v = (v << 1) | bit;
+		b->p++;
+	}
+	return v;
+}
+
+static uint32_t br_ue(struct br *b)
+{
+	int z = 0;
+	while (b->p < b->len * 8 && br_u(b, 1) == 0)
+		z++;
+	if (z == 0) return 0;
+	return ((1u << z) - 1u) + br_u(b, z);
+}
+
+static int32_t br_se(struct br *b)
+{
+	uint32_t v = br_ue(b);
+	return (v & 1u) ? (int32_t)((v + 1u) >> 1) : -(int32_t)(v >> 1);
+}
+
+struct nal_frame {
+	size_t off;
+	size_t len;
+	int nal_type;
+};
+
+static int parse_slice_hdr(const uint8_t *nal, size_t len, int nal_type,
+			   int *out_type, int *out_fnum, int *out_qp, int *out_hdr_bits)
+{
+	/* Remove emulation prevention bytes for header parsing (first 32 bytes suffice) */
+	uint8_t clean[48];
+	size_t cl = 0;
+	for (size_t i = 1; i < len && cl < sizeof(clean); i++) {
+		if (i >= 3 && nal[i] == 3 && nal[i - 1] == 0 && nal[i - 2] == 0)
+			continue;
+		clean[cl++] = nal[i];
+	}
+	struct br b = { clean, cl, 0 };
+	(void)br_ue(&b); /* first_mb_in_slice */
+	uint32_t st = br_ue(&b); /* slice_type */
+	(void)br_ue(&b); /* pps_id */
+	uint32_t fn = br_u(&b, 4); /* frame_num (log2_max_frame_num=4) */
+	if (nal_type == 5) {
+		(void)br_ue(&b); /* idr_pic_id */
+		(void)br_u(&b, 2); /* no_output_of_prior_pics, long_term_reference_flag */
+	} else {
+		uint32_t mod = br_u(&b, 1); /* ref_pic_list_modification_flag_l0 */
+		if (mod) {
+			for (int k = 0; k < 4; k++) {
+				uint32_t idc = br_ue(&b);
+				if (idc == 3) break;
+				(void)br_ue(&b);
+			}
+		}
+		if (br_u(&b, 1)) { /* adaptive_ref_pic_marking_mode_flag */
+			for (int k = 0; k < 4; k++) {
+				uint32_t op = br_ue(&b);
+				if (op == 0) break;
+				(void)br_ue(&b);
+			}
+		}
+	}
+	int32_t qpd = br_se(&b);
+	uint32_t dblk_idc = br_ue(&b);
+	if (dblk_idc != 1) {
+		(void)br_se(&b);
+		(void)br_se(&b);
+	}
+	*out_type = (int)st;
+	*out_fnum = (int)fn;
+	*out_qp = 23 + qpd;
+	*out_hdr_bits = (int)b.p;
+	return 0;
+}
+
+/* ---- NMF / CM helpers ---- */
+static volatile int got_end = 0;
+static volatile uint32_t end_status = 0;
+static volatile int stop_reader = 0;
+static int ch_fd = -1;
+
+static void *channel_reader(void *arg)
+{
+	(void)arg;
+	uint32_t buf[64];
+	while (!stop_reader) {
+		ssize_t n = read(ch_fd, buf, sizeof(buf));
+		if (n >= 16) {
+			end_status = buf[4];
+			got_end = 1;
+		} else {
+			usleep(500);
+		}
+	}
+	return NULL;
+}
+
+static int push_comp(int fd, const char *name, const char *path)
+{
+	size_t sz = 0;
+	void *data = load_file(path, &sz);
+	if (!data) return -1;
+	CM_PushComponent_t p = { .in = { (char *)name, data, sz } };
+	int rc = ioctl(fd, CM_PUSHCOMPONENT, &p);
+	free(data);
+	return rc;
+}
+
+static t_cm_instance_handle inst_comp(int fd, t_cm_domain_id dom,
+				      const char *tmpl, const char *name,
+				      const char *path, int prio)
+{
+	size_t sz = 0;
+	void *data = load_file(path, &sz);
+	if (!data) { fprintf(stderr, "missing %s\n", path); exit(1); }
+	CM_InstantiateComponent_t ic = {
+		.in = { (char *)tmpl, dom, prio, (char *)name, data, sz }
+	};
+	int rc = ioctl(fd, CM_INSTANTIATECOMPONENT, &ic);
+	free(data);
+	if (rc < 0 || ic.out.error != 0) {
+		fprintf(stderr, "inst %s failed rc=%d err=%d\n", name, rc, ic.out.error);
+		exit(1);
+	}
+	return ic.out.component;
+}
+
+static void bind_sync(int fd, t_cm_instance_handle c, const char *ci,
+		      t_cm_instance_handle s, const char *si)
+{
+	CM_BindComponent_t b = { .in = { c, (char *)ci, s, (char *)si } };
+	if (ioctl(fd, CM_BINDCOMPONENT, &b) < 0 || b.out.error != 0) {
+		fprintf(stderr, "bind_sync %s->%s failed\n", ci, si);
+		exit(1);
+	}
+}
+
+static void bind_async(int fd, t_cm_instance_handle c, const char *ci,
+		       t_cm_instance_handle s, const char *si,
+		       uint32_t depth, const char *ev_path)
+{
+	size_t sz = 0;
+	void *data = load_file(ev_path, &sz);
+	if (!data) { fprintf(stderr, "missing %s\n", ev_path); exit(1); }
+	CM_BindComponentAsynchronous_t b = {
+		.in = { c, (char *)ci, s, (char *)si, depth, CM_MM_MPC_SDRAM24, data, sz, NULL, 0 }
+	};
+	int rc = ioctl(fd, CM_BINDCOMPONENTASYNCHRONOUS, &b);
+	free(data);
+	if (rc < 0 || b.out.error != 0) {
+		fprintf(stderr, "bind_async %s->%s failed\n", ci, si);
+		exit(1);
+	}
+}
+
+static void start_comp(int fd, t_cm_instance_handle h)
+{
+	CM_StartComponent_t st = { .in = { h } };
+	ioctl(fd, CM_STARTCOMPONENT, &st);
+}
+
+/* ---- DRM/KMS helpers ---- */
+struct drm_disp {
+	int fd;
+	uint32_t crtc_id;
+	uint32_t conn_id;
+	uint32_t fb_id;
+	uint32_t handle;
+	uint32_t pitch;
+	uint32_t w, h;
+	uint64_t size;
+	uint32_t *map;
+	struct drm_mode_modeinfo mode;
+};
+
+static int open_kms_display(struct drm_disp *disp)
+{
+	memset(disp, 0, sizeof(*disp));
+	disp->fd = -1;
+	for (int idx = 0; idx < 4; idx++) {
+		char path[32];
+		snprintf(path, sizeof(path), "/dev/dri/card%d", idx);
+		int fd = open(path, O_RDWR);
+		if (fd < 0) continue;
+
+		struct drm_mode_card_res res = {0};
+		if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0 ||
+		    res.count_connectors == 0 || res.count_crtcs == 0) {
+			close(fd);
+			continue;
+		}
+		uint32_t conns[8] = {0}, crtcs[8] = {0}, encs[8] = {0};
+		res.connector_id_ptr = (uint64_t)(uintptr_t)conns;
+		res.crtc_id_ptr = (uint64_t)(uintptr_t)crtcs;
+		res.encoder_id_ptr = (uint64_t)(uintptr_t)encs;
+		if (res.count_connectors > 8) res.count_connectors = 8;
+		if (res.count_crtcs > 8) res.count_crtcs = 8;
+		if (res.count_encoders > 8) res.count_encoders = 8;
+		if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
+			close(fd);
+			continue;
+		}
+
+		for (uint32_t i = 0; i < res.count_connectors; i++) {
+			struct drm_mode_get_connector gc = {0};
+			struct drm_mode_modeinfo modes[8];
+			uint32_t cencs[4];
+			gc.connector_id = conns[i];
+			if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &gc) < 0) continue;
+			if (gc.connection != 1 || gc.count_modes == 0) continue;
+			if (gc.count_modes > 8) gc.count_modes = 8;
+			if (gc.count_encoders > 4) gc.count_encoders = 4;
+			gc.modes_ptr = (uint64_t)(uintptr_t)modes;
+			gc.encoders_ptr = (uint64_t)(uintptr_t)cencs;
+			gc.props_ptr = 0;
+			gc.prop_values_ptr = 0;
+			gc.count_props = 0;
+			if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &gc) < 0) continue;
+
+			disp->fd = fd;
+			disp->conn_id = conns[i];
+			disp->crtc_id = crtcs[0];
+			disp->mode = modes[0];
+			disp->w = modes[0].hdisplay;
+			disp->h = modes[0].vdisplay;
+			printf("KMS: %s conn=%u crtc=%u mode=%ux%u\n",
+			       path, disp->conn_id, disp->crtc_id, disp->w, disp->h);
+			break;
+		}
+		if (disp->fd >= 0) break;
+		close(fd);
+	}
+	if (disp->fd < 0) {
+		fprintf(stderr, "No connected KMS display found\n");
+		return -1;
+	}
+
+	struct drm_mode_create_dumb cd = { .width = disp->w, .height = disp->h, .bpp = 32 };
+	if (ioctl(disp->fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd) < 0) {
+		perror("CREATE_DUMB");
+		return -1;
+	}
+	disp->handle = cd.handle;
+	disp->pitch = cd.pitch;
+	disp->size = cd.size;
+
+	struct drm_mode_fb_cmd fb = {
+		.width = disp->w, .height = disp->h,
+		.pitch = disp->pitch, .bpp = 32, .depth = 24,
+		.handle = disp->handle,
+	};
+	if (ioctl(disp->fd, DRM_IOCTL_MODE_ADDFB, &fb) < 0) {
+		perror("ADDFB");
+		return -1;
+	}
+	disp->fb_id = fb.fb_id;
+
+	struct drm_mode_map_dumb md = { .handle = disp->handle };
+	if (ioctl(disp->fd, DRM_IOCTL_MODE_MAP_DUMB, &md) < 0) {
+		perror("MAP_DUMB");
+		return -1;
+	}
+	disp->map = mmap(NULL, disp->size, PROT_READ | PROT_WRITE, MAP_SHARED, disp->fd, md.offset);
+	if (disp->map == MAP_FAILED) {
+		perror("mmap dumb");
+		return -1;
+	}
+	memset(disp->map, 0x08, disp->size);
+
+	struct drm_mode_crtc crtc = {
+		.crtc_id = disp->crtc_id,
+		.fb_id = disp->fb_id,
+		.set_connectors_ptr = (uint64_t)(uintptr_t)&disp->conn_id,
+		.count_connectors = 1,
+		.mode = disp->mode,
+		.mode_valid = 1,
+	};
+	if (ioctl(disp->fd, DRM_IOCTL_MODE_SETCRTC, &crtc) < 0) {
+		perror("SETCRTC");
+		return -1;
+	}
+	return 0;
+}
+
+static inline uint8_t clamp_u8(int v)
+{
+	return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+/* Untile STE interlaced 8x16 YUV420MB (320x240) and blit 1.5x scaled (480x360) centered */
+static void blit_yuv420mb_to_kms(const uint8_t *src, struct drm_disp *disp)
+{
+	static uint32_t rgb_320x240[VID_W * VID_H];
+	static uint8_t y_lin[VID_W * VID_H];
+	static uint8_t u_lin[(VID_W / 2) * (VID_H / 2)];
+	static uint8_t v_lin[(VID_W / 2) * (VID_H / 2)];
+
+	for (int my = 0; my < MB_H; my++) {
+		for (int mx = 0; mx < MB_W; mx++) {
+			int mb = my * MB_W + mx;
+			const uint8_t *yb = src + mb * 256;
+			for (int ry = 0; ry < 8; ry++) {
+				memcpy(&y_lin[(my * 16 + ry * 2) * VID_W + mx * 16],
+				       yb + ry * 16, 8);
+				memcpy(&y_lin[(my * 16 + ry * 2 + 1) * VID_W + mx * 16],
+				       yb + ry * 16 + 8, 8);
+				memcpy(&y_lin[(my * 16 + ry * 2) * VID_W + mx * 16 + 8],
+				       yb + (ry + 8) * 16, 8);
+				memcpy(&y_lin[(my * 16 + ry * 2 + 1) * VID_W + mx * 16 + 8],
+				       yb + (ry + 8) * 16 + 8, 8);
+			}
+			const uint8_t *cb = src + VID_W * VID_H + mb * 128;
+			for (int ry = 0; ry < 4; ry++) {
+				int r0 = (my * 8 + ry * 2) * (VID_W / 2) + mx * 8;
+				int r1 = (my * 8 + ry * 2 + 1) * (VID_W / 2) + mx * 8;
+				for (int rx = 0; rx < 4; rx++) {
+					u_lin[r0 + rx] = cb[ry * 16 + rx * 2];
+					v_lin[r0 + rx] = cb[ry * 16 + rx * 2 + 1];
+					u_lin[r1 + rx] = cb[ry * 16 + 8 + rx * 2];
+					v_lin[r1 + rx] = cb[ry * 16 + 8 + rx * 2 + 1];
+					u_lin[r0 + 4 + rx] = cb[(ry + 4) * 16 + rx * 2];
+					v_lin[r0 + 4 + rx] = cb[(ry + 4) * 16 + rx * 2 + 1];
+					u_lin[r1 + 4 + rx] = cb[(ry + 4) * 16 + 8 + rx * 2];
+					v_lin[r1 + 4 + rx] = cb[(ry + 4) * 16 + 8 + rx * 2 + 1];
+				}
+			}
+		}
+	}
+
+	for (int y = 0; y < VID_H; y++) {
+		int cy = (y >> 1) * (VID_W / 2);
+		for (int x = 0; x < VID_W; x++) {
+			int Y = (int)y_lin[y * VID_W + x] - 16;
+			int U = (int)u_lin[cy + (x >> 1)] - 128;
+			int V = (int)v_lin[cy + (x >> 1)] - 128;
+			int c = (298 * Y + 128) >> 8;
+			uint8_t R = clamp_u8(c + ((409 * V) >> 8));
+			uint8_t G = clamp_u8(c - ((100 * U + 208 * V) >> 8));
+			uint8_t B = clamp_u8(c + ((516 * U) >> 8));
+			rgb_320x240[y * VID_W + x] = ((uint32_t)R << 16) | ((uint32_t)G << 8) | B;
+		}
+	}
+
+	uint32_t stride_px = disp->pitch / 4;
+	uint32_t out_w = disp->w;
+	uint32_t out_h = (out_w * VID_H) / VID_W;
+	if (out_h > disp->h) out_h = disp->h;
+	uint32_t y_off = (disp->h - out_h) / 2;
+
+	for (uint32_t dy = 0; dy < out_h; dy++) {
+		uint32_t sy = (dy * VID_H) / out_h;
+		uint32_t *dst = disp->map + (y_off + dy) * stride_px;
+		const uint32_t *srow = rgb_320x240 + sy * VID_W;
+		for (uint32_t dx = 0; dx < out_w; dx++) {
+			dst[dx] = srow[(dx * VID_W) / out_w];
+		}
+	}
+}
+
+static uint64_t now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+int main(int argc, char **argv)
+{
+	const char *h264_path = (argc > 1) ? argv[1] : "/tmp/test.h264";
+	int max_frames = (argc > 2) ? atoi(argv[2]) : 0; /* 0 = infinite loop */
+
+	size_t bs_sz = 0;
+	uint8_t *bs = load_file(h264_path, &bs_sz);
+	if (!bs) { perror(h264_path); return 1; }
+
+	/* Parse all VCL NALs (IDR type=5 and P type=1) */
+	struct nal_frame frames[512];
+	int nframes = 0;
+	for (size_t i = 0; i + 4 < bs_sz && nframes < 512; i++) {
+		if (bs[i] == 0 && bs[i + 1] == 0 && bs[i + 2] == 1) {
+			uint8_t nt = bs[i + 3] & 0x1f;
+			if (nt == 1 || nt == 5) {
+				frames[nframes].off = i + 3;
+				frames[nframes].nal_type = nt;
+				frames[nframes].len = 0;
+				nframes++;
+			}
+			i += 2;
+		}
+	}
+	for (int f = 0; f < nframes; f++) {
+		size_t end = bs_sz;
+		if (f + 1 < nframes) {
+			size_t nx = frames[f + 1].off - 3;
+			if (nx > 0 && bs[nx - 1] == 0) nx--;
+			end = nx;
+		}
+		frames[f].len = end - frames[f].off;
+	}
+	printf("Loaded %s (%zu bytes, %d frames)\n", h264_path, bs_sz, nframes);
+	if (nframes == 0) return 1;
+
+	/* Open KMS display */
+	struct drm_disp disp;
+	if (open_kms_display(&disp) < 0) return 1;
+
+	/* Map DMA pool and open CM */
+	int mem_fd = open("/dev/mem", O_RDWR | O_SYNC);
+	uint8_t *dma = mmap(NULL, DMA_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, mem_fd, DMA_BASE);
+	if (dma == MAP_FAILED) { perror("mmap DMA"); return 1; }
+	memset(dma + OFF_BS_OUT, 0, 0x300000);
+	memset(dma + OFF_INT_BUF, 0, 0x300000);
+	memset(dma + OFF_PARAM, 0, 0x10000);
+	memset(dma + OFF_FB0, 0x10, 0x100000);
+	memset(dma + OFF_FB1, 0x10, 0x100000);
+	memcpy(dma + OFF_BS_IN, bs, bs_sz);
+
+	int ctrl_fd = open("/dev/cm_control", O_RDWR);
+	ch_fd = open("/dev/cm_channel", O_RDWR);
+	if (ctrl_fd < 0 || ch_fd < 0) { perror("open cm"); return 1; }
+	pthread_t tid;
+	pthread_create(&tid, NULL, channel_reader, NULL);
+
+	push_comp(ctrl_fd, "hybrid_hsem", REPO "/hybrid_hsem.elf4nmf");
+	t_cm_domain_memory dom_mem = {
+		.coreId = SVA_CORE_ID,
+		.esramCode = { 0, 0x20000 },
+		.esramData = { 0, 0x44c00 },
+		.sdramCode = { 0, 0x200000 },
+		.sdramData = { 0, 0x200000 },
+	};
+	CM_CreateMemoryDomain_t cdom = { .in = { .domain = &dom_mem, .client = NMF_CURRENT_CLIENT } };
+	if (ioctl(ctrl_fd, CM_CREATEMEMORYDOMAIN, &cdom) < 0 || cdom.out.error != 0) return 1;
+	t_cm_domain_id dom = cdom.out.handle;
+
+	t_cm_instance_handle cH264 = inst_comp(ctrl_fd, dom, "h264dec.mpc.h264dec", "cH264dec",
+					       REPO "/h264dec/mpc/h264dec.elf4nmf", NMF_SCHED_NORMAL);
+	t_cm_instance_handle cDdep = inst_comp(ctrl_fd, dom, "h264dec.mpc.ddep", "cDdep",
+					       REPO "/h264dec/mpc/ddep.elf4nmf", NMF_SCHED_URGENT);
+	t_cm_instance_handle cAdap = inst_comp(ctrl_fd, dom, "h264dec.mpc.adapter", "cAdapter",
+					       REPO "/h264dec/mpc/adapter.elf4nmf", NMF_SCHED_URGENT);
+	t_cm_instance_handle cCab  = inst_comp(ctrl_fd, dom, "h264dec.mpc.cabac", "cCabac",
+					       REPO "/h264dec/mpc/cabac.elf4nmf", NMF_SCHED_URGENT);
+	t_cm_instance_handle cRM   = inst_comp(ctrl_fd, dom, "resource_manager", "cResource_manager",
+					       REPO "/resource_manager.elf4nmf", NMF_SCHED_URGENT);
+	t_cm_instance_handle cOst  = inst_comp(ctrl_fd, dom, "osttrace.mmdsp", "osttracedsp",
+					       REPO "/osttrace/mmdsp.elf4nmf", NMF_SCHED_NORMAL);
+	t_cm_instance_handle cPrf  = inst_comp(ctrl_fd, dom, "debug.mpc.dsp_printf", "dsp_printf",
+					       REPO "/debug/mpc/dsp_printf.elf4nmf", NMF_SCHED_NORMAL);
+
+	bind_sync(ctrl_fd, cCab,  "osttrace",          cOst,  "osttrace");
+	bind_sync(ctrl_fd, cDdep, "osttrace",          cOst,  "osttrace");
+	bind_sync(ctrl_fd, cAdap, "iStartCodec16bits", cDdep, "iStartCodec");
+	bind_sync(ctrl_fd, cDdep, "iEndCodec",         cAdap, "iEndCodec16bits");
+	bind_async(ctrl_fd, cDdep, "iSendLogEvent",    cDdep, "iGetLogEvent", 8,
+		   REPO "/_ev/h264dec/mpc/ddep/api/log_event.elf4nmf");
+	bind_async(ctrl_fd, cDdep, "iAlgo",            cH264, "iAlgo",        8,
+		   REPO "/_ev/h264dec/mpc/api/algo.elf4nmf");
+	bind_async(ctrl_fd, cDdep, "iResource",        cRM,   "iResource",    8,
+		   REPO "/_ev/resource_manager/api/resource.elf4nmf");
+	bind_async(ctrl_fd, cDdep, "iSleep",           cRM,   "iSleep",       8,
+		   REPO "/_ev/resource_manager/api/sleep.elf4nmf");
+	bind_async(ctrl_fd, cDdep, "iCabac",           cCab,  "iCabac",       8,
+		   REPO "/_ev/h264dec/mpc/api/cabac.elf4nmf");
+	bind_sync(ctrl_fd, cCab,  "iMtf",              cRM,   "iMtf");
+	bind_sync(ctrl_fd, cCab,  "iInterrupt",        cRM,   "iInterrupt");
+	bind_sync(ctrl_fd, cH264, "iBuffer",           cRM,   "iBuffer");
+	bind_sync(ctrl_fd, cH264, "iMtf",              cRM,   "iMtf");
+	bind_sync(ctrl_fd, cDdep, "oPrintf",           cPrf,  "iPrintf");
+	bind_sync(ctrl_fd, cCab,  "oPrintf",           cPrf,  "iPrintf");
+	bind_sync(ctrl_fd, cH264, "oPrintf",           cPrf,  "iPrintf");
+
+	size_t sz_sk = 0, sz_st = 0;
+	void *sk = load_file(REPO "/_sk/h264dec/mpc/ddep/api/start_codec.elf4nmf", &sz_sk);
+	void *st = load_file(REPO "/_st/h264dec/mpc/ddep/api/end_codec.elf4nmf", &sz_st);
+	CM_BindComponentFromCMCore_t b_start = {
+		.in = { cAdap, "iStartCodec24bits", 8, CM_MM_MPC_SDRAM24, sk, sz_sk }
+	};
+	ioctl(ctrl_fd, CM_BINDCOMPONENTFROMCMCORE, &b_start);
+	CM_BindComponentToCMCore_t b_end = {
+		.in = { cAdap, "iEndCodec24bits", 8, 0x3001, st, sz_st }
+	};
+	ioctl(ch_fd, CM_BINDCOMPONENTTOCMCORE, &b_end);
+
+	start_comp(ctrl_fd, cH264);
+	start_comp(ctrl_fd, cDdep);
+	start_comp(ctrl_fd, cAdap);
+	start_comp(ctrl_fd, cCab);
+	start_comp(ctrl_fd, cRM);
+	start_comp(ctrl_fd, cOst);
+	start_comp(ctrl_fd, cPrf);
+
+	/* Allocate INT_B[2] properly via CM_ALLOCMPCMEMORY (SDRAM24) */
+	uint32_t int2_phys = DMA_BASE + OFF_INT_BUF;
+	CM_AllocMpcMemory_t ai2 = { .in = { dom, 4 /* CM_MM_MPC_SDRAM24 */, 0x012c, 0x3f } };
+	if (ioctl(ctrl_fd, CM_ALLOCMPCMEMORY, &ai2) == 0 && ai2.out.error == 0) {
+		CM_PrivGetMPCMemoryDesc_t d2 = { .in = { ai2.out.pHandle } };
+		if (ioctl(ctrl_fd, CM_PRIVGETMPCMEMORYDESC, &d2) == 0)
+			int2_phys = (uint32_t)d2.out.physAddr;
+	}
+	printf("CM_ALLOC INT_B[2] phys=0x%08x\n", int2_phys);
+
+	uint32_t p_fb_in  = DMA_BASE + OFF_PARAM + 0x0000;
+	uint32_t p_fb_out = DMA_BASE + OFF_PARAM + 0x0040;
+	uint32_t p_int    = DMA_BASE + OFF_PARAM + 0x0080;
+	uint32_t p_bs_in  = DMA_BASE + OFF_PARAM + 0x00c0;
+	uint32_t p_bs_il  = DMA_BASE + OFF_PARAM + 0x0100;
+	uint32_t p_bs_out = DMA_BASE + OFF_PARAM + 0x0140;
+	uint32_t p_bs_ol  = DMA_BASE + OFF_PARAM + 0x0180;
+	uint32_t p_pin    = DMA_BASE + OFF_PARAM + 0x0200;
+	uint32_t p_slice  = DMA_BASE + OFF_PARAM + 0x0400;
+	uint32_t p_sbs    = DMA_BASE + OFF_PARAM + 0x0600;
+	uint32_t p_pout   = DMA_BASE + OFF_PARAM + 0x0a00;
+
+	uint32_t *fb_in  = (uint32_t *)(dma + OFF_PARAM + 0x0000);
+	uint32_t *fb_out = (uint32_t *)(dma + OFF_PARAM + 0x0040);
+	uint32_t *int_b  = (uint32_t *)(dma + OFF_PARAM + 0x0080);
+	uint32_t *bs_in  = (uint32_t *)(dma + OFF_PARAM + 0x00c0);
+	uint32_t *bs_il  = (uint32_t *)(dma + OFF_PARAM + 0x0100);
+	uint32_t *bs_out = (uint32_t *)(dma + OFF_PARAM + 0x0140);
+	uint32_t *bs_ol  = (uint32_t *)(dma + OFF_PARAM + 0x0180);
+	uint32_t *p32    = (uint32_t *)(dma + OFF_PARAM + 0x0200);
+	uint16_t *p16    = (uint16_t *)(dma + OFF_PARAM + 0x0200);
+	uint32_t *sl32   = (uint32_t *)(dma + OFF_PARAM + 0x0400);
+	uint16_t *sl16   = (uint16_t *)(dma + OFF_PARAM + 0x0400);
+	uint32_t *sbs    = (uint32_t *)(dma + OFF_PARAM + 0x0600);
+	uint16_t *pout16 = (uint16_t *)(dma + OFF_PARAM + 0x0a00);
+
+	static const uint32_t omx_pin[68] = {
+		0x00020004, 0x00000000, 0x000f0014, 0x00000001,
+		0x00000001, 0x00000001, 0x00000000, 0x00000000,
+		0x00000004, 0x00005000, 0x00000200, 0x00000000,
+		0x00080000, 0x00000010, 0x00000000, 0x00000000,
+		0x00000000, 0x00000000, 0x00090000, 0x00000004,
+		0x08000000, 0x00000000, 0x00000000, 0x00000000,
+		0x00000000, 0x00000004, 0x00000001, 0x00000000,
+		0x00020000, 0x00010000, 0x00000000, 0x00000000,
+		0x00080080, 0x00001000, 0x00000000, 0x00080000,
+		0x00000000, 0x00000000, 0x01008000, 0x00400000,
+		0x00000000, 0x00000000, 0x00000200, 0x00000008,
+		0x00000200, 0x00000000, 0x00000000, 0x00000000,
+		0x00000000, 0x00000000, 0x80000000, 0x00000008,
+		0x00001000, 0x00008000, 0x00000000, 0x00000001,
+		0x00000040, 0x00000000, 0x00000000, 0x00000000,
+		0xfffe0017, 0x00000001, 0xfffe0000, 0x00010003,
+		0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	};
+
+	uint32_t fb_phys[2] = { DMA_BASE + OFF_FB0, DMA_BASE + OFF_FB1 };
+	uint8_t *fb_virt[2] = { dma + OFF_FB0, dma + OFF_FB1 };
+
+	/* Send preventSleep (method 4) once */
+	CM_PushEventWithSize_t ev4 = { .in = { b_start.out.host2mpcId, 0, 0, 4 } };
+	ioctl(ctrl_fd, CM_PUSHEVENTWITHSIZE, &ev4);
+	usleep(10000);
+
+	uint64_t t0 = now_ms();
+	int decoded = 0;
+	int cur = 0, ref = 1;
+	int fidx = 0;
+	int idr_only = 0; /* Set to 1 if P-frames need extra ref tuning */
+
+	for (;;) {
+		struct nal_frame *fr = &frames[fidx];
+		fidx = (fidx + 1) % nframes;
+		if (idr_only && fr->nal_type != 5) continue;
+
+		int sl_type = 7, fnum = 0, qp = 25, hdr_bits = 24;
+		parse_slice_hdr(bs + fr->off, fr->len, fr->nal_type,
+				&sl_type, &fnum, &qp, &hdr_bits);
+		int is_idr = (fr->nal_type == 5);
+
+		if (is_idr) {
+			cur = 0;
+			ref = 1;
+		} else {
+			int tmp = cur; cur = ref; ref = tmp;
+		}
+
+		uint32_t bs_start_phys = DMA_BASE + OFF_BS_IN + (uint32_t)fr->off;
+		uint32_t bs_aligned = bs_start_phys & ~15u;
+		uint32_t bs_bit_off = (bs_start_phys - bs_aligned) * 8u + 8u + (uint32_t)hdr_bits;
+		uint32_t bs_in_start = (bs_start_phys > DMA_BASE + OFF_BS_IN + 3) ? (bs_start_phys - 3) : bs_start_phys;
+		uint32_t bs_in_end = DMA_BASE + OFF_BS_IN + (uint32_t)bs_sz + 0x1000;
+		uint32_t sl_bs_end = bs_start_phys + (uint32_t)fr->len + 0x800;
+
+		fb_in[0]  = swap16(fb_phys[ref]);
+		fb_out[0] = swap16(fb_phys[cur]);
+		fb_out[1] = swap16(DMA_BASE + OFF_DEBLOCK);
+		fb_out[5] = swap16(DMA_BASE + OFF_MV_BUF);
+
+		int_b[0] = swap16(DMA_BASE + OFF_SLICE_IN);
+		int_b[2] = swap16(int2_phys);
+		int_b[3] = 0x00097e78;
+		int_b[7] = 0x00100800;
+
+		bs_il[0] = swap16(bs_in_start);
+		bs_il[1] = swap16(bs_in_end);
+		bs_il[2] = bs_il[0];
+		bs_il[3] = bs_il[1];
+		bs_in[0] = swap16(p_bs_il | 1);
+
+		bs_ol[0] = swap16(DMA_BASE + OFF_BS_OUT);
+		bs_ol[1] = swap16(DMA_BASE + OFF_BS_OUT + 0x235c80);
+		bs_ol[2] = bs_ol[0];
+		bs_ol[3] = bs_ol[1];
+		bs_out[0] = swap16(p_bs_ol | 1);
+		bs_out[1] = swap16(DMA_BASE + OFF_BS_OUT + 0xff00);
+		bs_out[3] = swap16(0x1000);
+
+		sbs[0] = swap16(bs_start_phys + 3);
+		sbs[1] = swap16(sl_bs_end);
+		sbs[2] = sbs[0];
+		sbs[3] = sbs[1];
+
+		memcpy(p32, omx_pin, sizeof(omx_pin));
+		p16[0x14 / 2] = is_idr ? 1 : 2;
+		p16[0x16 / 2] = is_idr ? 0 : 1;
+		p32[0x18 / 4] = swap16(fb_phys[ref]);
+		p32[0x1c / 4] = swap16(fb_phys[cur]);
+		if (is_idr) {
+			p32[0x18 / 4] = swap16(fb_phys[cur]);
+			p32[0x1c / 4] = swap16(fb_phys[ref]);
+		}
+		p32[0x5c / 4] = swap16(DMA_BASE + OFF_MV_BUF);
+		p32[0x60 / 4] = swap16(DMA_BASE + OFF_MV_BUF);
+		p16[0xfc / 2] = is_idr ? 3 : 1;
+		p16[0x100 / 2] = 0; /* CAVLC */
+		p32[0x108 / 4] = swap16(p_slice | 1);
+
+		memset(sl32, 0, 0x60);
+		sl16[0x04 / 2] = is_idr ? 7 : 0; /* 7=I, 0=P */
+		sl16[0x06 / 2] = (uint16_t)fnum;
+		sl16[0x0e / 2] = (uint16_t)qp;
+		sl16[0x16 / 2] = (uint16_t)hdr_bits;
+		sl32[0x1c / 4] = 0x00000008;
+		sl32[0x20 / 4] = 0x00000100;
+		sl32[0x28 / 4] = 0x02000000;
+		sl32[0x2c / 4] = 0x00000040;
+		sl32[0x40 / 4] = swap16(p_sbs | 1);
+		sl32[0x44 / 4] = swap16(bs_aligned);
+		sl32[0x48 / 4] = swap16(bs_bit_off);
+		sl32[0x4c / 4] = swap16((uint32_t)fr->len + 1u);
+		sl32[0x50 / 4] = 0;
+
+		memset(pout16, 0, 0x40);
+		got_end = 0;
+
+		uint32_t args[16] = {
+			p_fb_in | 1, p_fb_out | 1, p_int | 1, p_bs_in | 1, p_bs_out | 1,
+			p_pin | 1, p_pout | 1, 0,
+			0, 0x00000003u,
+			bs_in_start, bs_in_end,
+			DMA_BASE + OFF_BS_OUT, 0x42e00414u, 0x012b0014u, 0x00000004u
+		};
+		CM_PushEventWithSize_t ev = {
+			.in = { b_start.out.host2mpcId, (t_event_params_handle)args, sizeof(args), 0 }
+		};
+		ioctl(ctrl_fd, CM_PUSHEVENTWITHSIZE, &ev);
+
+		for (int i = 0; i < 200 && !got_end; i++)
+			usleep(500);
+
+		if (got_end) {
+			blit_yuv420mb_to_kms(fb_virt[cur], &disp);
+			decoded++;
+			if (max_frames > 0 && (decoded == 1 || decoded == 2 || decoded == 35)) {
+				char sp[32];
+				snprintf(sp, sizeof(sp), "/tmp/demo_f%d.raw", decoded);
+				int sfd = open(sp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+				if (sfd >= 0) { (void)write(sfd, fb_virt[cur], VID_W * VID_H * 3 / 2); close(sfd); }
+			}
+			if (decoded <= 5 || decoded % 30 == 0) {
+				uint64_t dt = now_ms() - t0;
+				uint8_t mn = 255, mx = 0;
+				for (int k = 0; k < VID_W * VID_H; k++) {
+					uint8_t v = fb_virt[cur][k];
+					if (v < mn) mn = v;
+					if (v > mx) mx = v;
+				}
+				printf("frame=%d %s fnum=%d qp=%d hb=%d err=%u p1=%d p2=%d Y=[%u..%u] %.1f fps\n",
+				       decoded, is_idr ? "I" : "P", fnum, qp, hdr_bits,
+				       pout16[0], (int16_t)pout16[1], (int16_t)pout16[2],
+				       mn, mx,
+				       dt ? (decoded * 1000.0 / (double)dt) : 0.0);
+				fflush(stdout);
+			}
+		} else {
+			fprintf(stderr, "timeout on frame %d (%s fnum=%d)\n",
+				decoded, is_idr ? "I" : "P", fnum);
+			if (!is_idr) idr_only = 1;
+		}
+		if (max_frames > 0 && decoded >= max_frames)
+			break;
+		usleep(20000);
+	}
+
+	CM_PushEventWithSize_t ev2 = { .in = { b_start.out.host2mpcId, 0, 0, 2 } };
+	ioctl(ctrl_fd, CM_PUSHEVENTWITHSIZE, &ev2);
+
+	t_cm_instance_handle comps[] = { cAdap, cDdep, cCab, cH264, cRM, cOst, cPrf };
+	for (size_t i = 0; i < 7; i++) {
+		CM_StopComponent_t stp = { .in = { comps[i] } };
+		ioctl(ctrl_fd, CM_STOPCOMPONENT, &stp);
+	}
+	stop_reader = 1;
+	close(ch_fd);
+	close(ctrl_fd);
+	free(bs);
+	return 0;
+}
