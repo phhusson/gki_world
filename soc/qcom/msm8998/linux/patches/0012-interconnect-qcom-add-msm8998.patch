@@ -1885,7 +1885,11 @@ index 000000000..47c5df9c7
 +	.type = QCOM_ICC_BIMC,
 +	.nodes = msm8998_bimc_nodes,
 +	.num_nodes = ARRAY_SIZE(msm8998_bimc_nodes),
-+	.bus_clk_desc = &bimc_clk,
++	/*
++	 * Do not scale bimc_clk directly via RPM yet: dropping BIMC/DDR from
++	 * boot rate to 312.5 MHz during icc_sync_state() resets the SoC when
++	 * wlanmdsp.mbn starts on MSS.
++	 */
 +	.ab_coeff = 153,
 +	.keep_alive = true,
 +};
@@ -2036,6 +2040,7 @@ index 000000000..47c5df9c7
 +	.driver = {
 +		.name = "qnoc-msm8998",
 +		.of_match_table = msm8998_noc_of_match,
++		.sync_state = icc_sync_state,
 +	},
 +};
 +module_platform_driver(msm8998_noc_driver);

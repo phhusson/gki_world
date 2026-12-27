@@ -211,18 +211,21 @@ Working:
     `video_core_clk` `19.2 MHz`); `axi_clk_src` and `gcc_mmss_gpll0_clk`
     dropped `en=3 → en=2`, `ahb_clk_src` dropped `en=4 → en=3`.
   - Wired `.sync_state = icc_sync_state` on `qnoc-msm8998`
-    (`0016-interconnect-qcom-msm8998-sync-state.patch`, **later reverted**):
-    drops all 29 `INT_MAX` (`2147483647`) boot-floor nodes to `0` once all 7
-    fabrics reach `state_synced: 1` (verified with `venus.mdt` present).
-    However, releasing those boot floors (including `slv_ebi`,
-    `slv_bimc_snoc_0`/`mas_bimc_snoc_0`, `mas_snoc_cnoc`/`slv_snoc_cnoc`,
-    `slv_ufs_cfg`, `mas_ufs`, and `slv_imem`) throttled `4080000.remoteproc`
-    (`mpss`) boot from `1.27 s` to `2.22 s` and prevented the modem from
-    requesting `wlanmdsp.mbn` (`wlan0` missing). Removing `icc_sync_state`
-    restored `1.27 s` MSS boot and reliable `wlan0` (verified 2/2 with
-    `venus.mdt` + `0017` + `diag-router` boot hook, while `qrtr`
-    `-EAGAIN` retry was not required). Re-enabling `icc_sync_state` requires
-    explicit minimum bandwidth votes on the affected fabrics/consumers.
+    (`0012-interconnect-qcom-add-msm8998.patch`): drops all 29 `INT_MAX`
+    (`2147483647`) boot-floor nodes to `0` once all 7 fabrics reach
+    `state_synced: 1`.  Two pieces were required so `4080000.remoteproc`
+    (`mpss`) and `wlanmdsp.mbn` stay healthy:
+    1. `0019-remoteproc-qcom-q6v5-mss-add-icc.patch` +
+       `device/fxtec/pro1/linux/patches/0012-...-mss-icc.patch`: vote
+       `40000 / 160000` kBps on `cfg` (`apps_proc → slv_mss_cfg`) and `imem`
+       (`apps_proc → slv_imem`) across `q6v5_start()`/`q6v5_stop()`.
+    2. Leave `msm8998_bimc.bus_clk_desc` unset: scaling `bimc_clk`
+       (`QCOM_SMD_RPM_MEM_CLK`) down from boot rate to `312.5 MHz` during
+       `icc_sync_state()` hard-resets the SoC the instant `wlanmdsp.mbn`
+       starts on MSS.  `a1noc`, `a2noc`, `mnoc`, `snoc`, and `cnoc` all
+       scale normally.
+    Verified live on Pro1: `INT_MAX` count `0`, `4080000.remoteproc` boots
+    in `1.26 s`, `wlanmdsp.mbn` loads cleanly, and `wlan0` connects.
   - Verified via `clk_enable_count` that blanking gates `mdss_axi_clk`,
     `mdss_mdp_clk`, `mdss_ahb_clk`, `bimc_smmu_axi_clk`,
     `bimc_smmu_ahb_clk`, and `mnoc_ahb_clk` all to **`en=0`** (reading

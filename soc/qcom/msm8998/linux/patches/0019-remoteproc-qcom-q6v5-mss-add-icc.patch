@@ -1,0 +1,81 @@
+diff --git a/drivers/remoteproc/qcom_q6v5_mss.c b/drivers/remoteproc/qcom_q6v5_mss.c
+index 2f71ed2fe..cf72ce231 100644
+--- a/drivers/remoteproc/qcom_q6v5_mss.c
++++ b/drivers/remoteproc/qcom_q6v5_mss.c
+@@ -12,6 +12,7 @@
+ #include <linux/devcoredump.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/interrupt.h>
++#include <linux/interconnect.h>
+ #include <linux/kernel.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+@@ -210,6 +211,8 @@ struct q6v5 {
+ 	struct clk *reset_clks[4];
+ 	struct clk *proxy_clks[4];
+ 	struct device *proxy_pds[3];
++	struct icc_path *icc_path;
++	struct icc_path *imem_path;
+ 	int active_clk_count;
+ 	int reset_clk_count;
+ 	int proxy_clk_count;
+@@ -1680,6 +1683,17 @@ static int q6v5_start(struct rproc *rproc)
+ 	if (ret)
+ 		return ret;
+ 
++	if (qproc->icc_path) {
++		ret = icc_set_bw(qproc->icc_path, 40000, 160000);
++		if (ret)
++			dev_warn(qproc->dev, "failed to set icc bw: %d\n", ret);
++	}
++	if (qproc->imem_path) {
++		ret = icc_set_bw(qproc->imem_path, 40000, 160000);
++		if (ret)
++			dev_warn(qproc->dev, "failed to set imem icc bw: %d\n", ret);
++	}
++
+ 	dev_info(qproc->dev, "MBA booted with%s debug policy, loading mpss\n",
+ 		 qproc->dp_size ? "" : "out");
+ 
+@@ -1706,6 +1720,10 @@ static int q6v5_start(struct rproc *rproc)
+ 	return 0;
+ 
+ reclaim_mpss:
++	if (qproc->imem_path)
++		icc_set_bw(qproc->imem_path, 0, 0);
++	if (qproc->icc_path)
++		icc_set_bw(qproc->icc_path, 0, 0);
+ 	q6v5_mba_reclaim(qproc);
+ 	q6v5_dump_mba_logs(qproc);
+ 
+@@ -1722,6 +1740,10 @@ static int q6v5_stop(struct rproc *rproc)
+ 		dev_err(qproc->dev, "timed out on wait\n");
+ 
+ 	q6v5_mba_reclaim(qproc);
++	if (qproc->imem_path)
++		icc_set_bw(qproc->imem_path, 0, 0);
++	if (qproc->icc_path)
++		icc_set_bw(qproc->icc_path, 0, 0);
+ 
+ 	return 0;
+ }
+@@ -2153,6 +2175,19 @@ static int q6v5_probe(struct platform_device *pdev)
+ 		return ret;
+ 	qproc->active_clk_count = ret;
+ 
++	qproc->icc_path = devm_of_icc_get(&pdev->dev, "cfg");
++	if (IS_ERR(qproc->icc_path)) {
++		if (PTR_ERR(qproc->icc_path) == -EPROBE_DEFER)
++			return -EPROBE_DEFER;
++		qproc->icc_path = NULL;
++	}
++	qproc->imem_path = devm_of_icc_get(&pdev->dev, "imem");
++	if (IS_ERR(qproc->imem_path)) {
++		if (PTR_ERR(qproc->imem_path) == -EPROBE_DEFER)
++			return -EPROBE_DEFER;
++		qproc->imem_path = NULL;
++	}
++
+ 	ret = q6v5_regulator_init(&pdev->dev, qproc->proxy_regs,
+ 				  desc->proxy_supply);
+ 	if (ret < 0)
