@@ -21,6 +21,10 @@
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#if IS_ENABLED(CONFIG_BT)
+#include <net/bluetooth/bluetooth.h>
+#include <net/bluetooth/hci_core.h>
+#endif
 
 #define CONSYS_MCU_BASE		0x18070000
 #define CONSYS_WIFI_BASE	0x180f0000
@@ -95,6 +99,10 @@ struct mt8163_consys {
 	struct mutex stp_lock;
 	struct task_struct *rx_thread;
 	bool powered;
+#if IS_ENABLED(CONFIG_BT)
+	struct hci_dev *hdev;
+	bool bt_on;
+#endif
 
 	struct completion wmt_done;
 	u8 wmt_rx[256];
@@ -257,6 +265,16 @@ static int consys_rx_thread_fn(void *arg)
 				dev_info(c->dev, "WMT async evt len=%u: %*ph\n",
 					 len, min_t(int, len, 16), buf);
 			}
+#if IS_ENABLED(CONFIG_BT)
+		} else if (type == STP_TYPE_BT && c->hdev && len > 1) {
+			struct sk_buff *skb = bt_skb_alloc(len - 1, GFP_KERNEL);
+
+			if (skb) {
+				hci_skb_pkt_type(skb) = buf[0];
+				skb_put_data(skb, buf + 1, len - 1);
+				hci_recv_frame(c->hdev, skb);
+			}
+#endif
 		} else {
 			dev_info(c->dev, "STP rx type=%u len=%u: %*ph\n",
 				 type, len, min_t(int, len, 24), buf);
@@ -638,6 +656,54 @@ int mt8163_consys_wifi_power(bool on)
 	return consys_func_ctrl(g_consys, 3, on);
 }
 
+#if IS_ENABLED(CONFIG_BT)
+static int consys_hci_open(struct hci_dev *hdev)
+{
+	struct mt8163_consys *c = hci_get_drvdata(hdev);
+	int ret;
+
+	ret = consys_func_ctrl(c, 0, true);
+	if (!ret)
+		c->bt_on = true;
+	return ret;
+}
+
+static int consys_hci_close(struct hci_dev *hdev)
+{
+	struct mt8163_consys *c = hci_get_drvdata(hdev);
+
+	if (c->bt_on) {
+		consys_func_ctrl(c, 0, false);
+		c->bt_on = false;
+	}
+	return 0;
+}
+
+static int consys_hci_flush(struct hci_dev *hdev)
+{
+	return 0;
+}
+
+static int consys_hci_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
+{
+	struct mt8163_consys *c = hci_get_drvdata(hdev);
+	u8 *buf;
+	int ret;
+
+	buf = kmalloc(1 + skb->len, GFP_KERNEL);
+	if (!buf) {
+		kfree_skb(skb);
+		return -ENOMEM;
+	}
+	buf[0] = hci_skb_pkt_type(skb);
+	memcpy(buf + 1, skb->data, skb->len);
+	ret = stp_send_pkt(c, STP_TYPE_BT, buf, 1 + skb->len);
+	kfree(buf);
+	kfree_skb(skb);
+	return ret;
+}
+#endif
+
 static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
 			  const char *buf, size_t count)
 {
@@ -647,6 +713,16 @@ static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
 	return ret ? ret : count;
 }
 static DEVICE_ATTR_WO(boot);
+
+static ssize_t bt_store(struct device *dev, struct device_attribute *attr,
+			const char *buf, size_t count)
+{
+	struct mt8163_consys *c = dev_get_drvdata(dev);
+	int ret = consys_func_ctrl(c, 0, buf[0] != '0');
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(bt);
 
 static ssize_t wifi_store(struct device *dev, struct device_attribute *attr,
 			  const char *buf, size_t count)
@@ -665,6 +741,7 @@ static DEVICE_ATTR_WO(wifi);
 
 static struct attribute *consys_attrs[] = {
 	&dev_attr_boot.attr,
+	&dev_attr_bt.attr,
 	&dev_attr_wifi.attr,
 	NULL,
 };
@@ -712,6 +789,30 @@ static int mt8163_consys_probe(struct platform_device *pdev)
 	ret = sysfs_create_groups(&pdev->dev.kobj, consys_groups);
 	if (ret)
 		return ret;
+
+#if IS_ENABLED(CONFIG_BT)
+	{
+		struct hci_dev *hdev = hci_alloc_dev();
+
+		if (hdev) {
+			hdev->bus = HCI_VIRTUAL;
+			hci_set_drvdata(hdev, c);
+			hdev->open = consys_hci_open;
+			hdev->close = consys_hci_close;
+			hdev->flush = consys_hci_flush;
+			hdev->send = consys_hci_send_frame;
+			hci_set_quirk(hdev,
+				      HCI_QUIRK_BROKEN_LOCAL_EXT_FEATURES_PAGE_2);
+			SET_HCIDEV_DEV(hdev, &pdev->dev);
+			if (hci_register_dev(hdev) < 0) {
+				hci_free_dev(hdev);
+			} else {
+				c->hdev = hdev;
+				dev_info(&pdev->dev, "registered Bluetooth %s\n", hdev->name);
+			}
+		}
+	}
+#endif
 
 	dev_info(&pdev->dev, "MT8163 CONSYS driver ready\n");
 	return 0;

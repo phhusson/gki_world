@@ -113,6 +113,8 @@ mkdir -p "$TMP/root/dev" "$TMP/root/proc" "$TMP/root/sys" \
 	"$ROOT/global/harness/linux/adbd.c"
 "$CC" -static -O2 -s -o "$TMP/root/bin/gkiw-i2c" \
 	"$ROOT/global/harness/linux/gkiw-i2c.c"
+"$CC" -static -O2 -s -o "$TMP/root/bin/gkiw-bt" \
+	"$ROOT/global/harness/linux/gkiw-bt.c"
 if [ -x "$ROOT/.bootloader/alpine-root/bin/busybox" ]; then
 	cp "$ROOT/.bootloader/alpine-root/bin/busybox" "$TMP/root/bin/busybox"
 	cp -a "$ROOT/.bootloader/alpine-root/lib/ld-musl-aarch64.so.1" \
