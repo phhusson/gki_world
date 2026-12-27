@@ -123,9 +123,41 @@ if [ -x "$ROOT/.bootloader/alpine-root/bin/busybox" ]; then
 		   find xargs ps kill top free df du id whoami hostname pwd \
 		   env export test printf true false which readlink realpath \
 		   xxd hexdump od dd tee sort uniq diff stat touch date \
-		   ip ifconfig route ping; do
+		   ip ifconfig route ping udhcpc; do
 		ln -sf busybox "$TMP/root/bin/$cmd"
 	done
+fi
+if [ "${GKIW_WIFI:-0}" = "1" ] && [ -d "$ROOT/.bootloader/alpine-wifi-aarch64" ]; then
+	WIFI_SYS="$ROOT/.bootloader/alpine-wifi-aarch64"
+	mkdir -p "$TMP/root/sbin" "$TMP/root/usr/sbin" "$TMP/root/usr/lib" \
+		 "$TMP/root/etc/wpa_supplicant" "$TMP/root/run/wpa_supplicant"
+	cp -a "$WIFI_SYS/usr/sbin/iw" "$TMP/root/usr/sbin/"
+	cp -a "$WIFI_SYS/sbin/wpa_supplicant" "$WIFI_SYS/sbin/wpa_cli" \
+	      "$TMP/root/sbin/"
+	cp -a "$WIFI_SYS/usr/lib/libnl-3.so"* \
+	      "$WIFI_SYS/usr/lib/libnl-genl-3.so"* \
+	      "$WIFI_SYS/usr/lib/libpcsclite"* \
+	      "$WIFI_SYS/usr/lib/libssl.so"* \
+	      "$WIFI_SYS/usr/lib/libcrypto.so"* \
+	      "$WIFI_SYS/usr/lib/libdbus-1.so"* \
+	      "$WIFI_SYS/usr/lib/libgcc_s.so"* \
+	      "$TMP/root/usr/lib/"
+	cp "$ROOT/global/harness/linux/gkiw-wifi-dhcpc.sh" "$TMP/root/bin/gkiw-wifi-dhcpc"
+	cp "$ROOT/global/harness/linux/gkiw-wifi-up.sh" "$TMP/root/bin/gkiw-wifi-up"
+	chmod +x "$TMP/root/bin/gkiw-wifi-dhcpc" "$TMP/root/bin/gkiw-wifi-up"
+	if [ -f "$HOME/.config/gkiw/wifi.env" ]; then
+		(
+			. "$HOME/.config/gkiw/wifi.env"
+			cat > "$TMP/root/etc/wpa_supplicant/wpa_supplicant.conf" <<EOF
+ctrl_interface=/run/wpa_supplicant
+network={
+	ssid="$WIFI_SSID"
+	psk="$WIFI_PSK"
+}
+EOF
+		)
+		chmod 600 "$TMP/root/etc/wpa_supplicant/wpa_supplicant.conf"
+	fi
 fi
 "$CC" -static -O2 -s -o "$TMP/root/bin/pet" "$ROOT/device/asus/p028/linux/wdt.c"
 ln -sf pet "$TMP/root/bin/wdt-reboot"
