@@ -185,6 +185,15 @@
 						 PDO_FIXED_DUAL_ROLE |
 						 PDO_FIXED_DATA_SWAP |
 						 PDO_FIXED_USB_COMM)>;
+			/* Although stock DTS advertises 5V/3A and 9V/2A
+			 * (pd,sink-pdo-data = <0x1912c 0x2d0c8>), 9V fails on
+			 * mainline: TCPM receives Accept then VBUS drops off
+			 * ~45-55 ms later across two different PD PSUs (both
+			 * via the VL101 dock and plugged directly), even with
+			 * BQ25896 at IINLIM=500mA, CHG_CONFIG=0, and EN_HIZ=1.
+			 * Keep 5V-only until the >5V drop (likely on-board OVP
+			 * or missing rt1715 setup) is understood.
+			 */
 			sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM)>;
 			op-sink-microwatt = <2500000>;
 
@@ -205,7 +214,7 @@
 		ti,precharge-current = <128000>;
 		ti,minimum-sys-voltage = <3500000>;
 		ti,boost-voltage = <5000000>;
-		ti,boost-max-current = <2150000>;
+		ti,boost-max-current = <1100000>;
 
 		/* Untested */
 		usb_otg_vbus: usb-otg-vbus {
