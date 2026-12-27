@@ -26,6 +26,12 @@
 #define V4L2_PIX_FMT_YUV420MB v4l2_fourcc('S', 'T', '1', '2')
 #endif
 
+struct b2r2_buf_phys {
+	uint32_t index;
+	uint32_t phys_addr;
+};
+#define VIDIOC_B2R2_GET_OUT_PHYS _IOWR('B', 1, struct b2r2_buf_phys)
+
 #define REPO "/system/usr/share/nmf/repository/mmdsp_8500_v2"
 
 #define DMA_BASE     0x0c000000u
@@ -783,14 +789,19 @@ static uint64_t now_ms(void)
 }
 
 /* ---- B2R2 V4L2 M2M HW untile/CSC/scale ---- */
+#define B2R2_MAX_IN_BUFS 4
 struct b2r2_ctx {
 	int fd;
 	int in_w, in_h;
 	int out_w, out_h;
 	uint32_t in_sz, out_sz;
 	uint32_t out_bpl;
+	int in_count;
+	int in_zc;
 	int dmabuf_cap;
-	uint8_t *in_map;
+	uint8_t *in_maps[B2R2_MAX_IN_BUFS];
+	uint32_t in_phys[B2R2_MAX_IN_BUFS];
+	uint32_t in_len;
 	uint8_t *out_map;
 };
 
@@ -802,7 +813,10 @@ static void b2r2_close(struct b2r2_ctx *b)
 	ioctl(b->fd, VIDIOC_STREAMOFF, &t);
 	t = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	ioctl(b->fd, VIDIOC_STREAMOFF, &t);
-	if (b->in_map && b->in_map != MAP_FAILED) munmap(b->in_map, b->in_sz);
+	for (int i = 0; i < b->in_count; i++) {
+		if (b->in_maps[i] && b->in_maps[i] != MAP_FAILED)
+			munmap(b->in_maps[i], b->in_len ? b->in_len : b->in_sz);
+	}
 	if (b->out_map && b->out_map != MAP_FAILED) munmap(b->out_map, b->out_sz);
 	close(b->fd);
 	memset(b, 0, sizeof(*b));
@@ -869,29 +883,42 @@ static int b2r2_init(struct b2r2_ctx *b, int in_w, int in_h, struct drm_disp *di
 	b->out_sz = fmt.fmt.pix.sizeimage;
 
 	struct v4l2_requestbuffers req = {0};
-	req.count = 1;
+	req.count = B2R2_MAX_IN_BUFS;
 	req.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
 	req.memory = V4L2_MEMORY_MMAP;
-	if (ioctl(b->fd, VIDIOC_REQBUFS, &req) < 0) {
+	if (ioctl(b->fd, VIDIOC_REQBUFS, &req) < 0 || req.count < 1) {
 		perror("B2R2 REQBUFS OUTPUT");
 		b2r2_close(b);
 		return -1;
 	}
+	b->in_count = (int)(req.count < B2R2_MAX_IN_BUFS ? req.count : B2R2_MAX_IN_BUFS);
 	struct v4l2_buffer buf = {0};
-	buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-	buf.memory = V4L2_MEMORY_MMAP;
-	buf.index = 0;
-	if (ioctl(b->fd, VIDIOC_QUERYBUF, &buf) < 0) {
-		perror("B2R2 QUERYBUF OUTPUT");
-		b2r2_close(b);
-		return -1;
+	int all_zc = (b->in_count >= B2R2_MAX_IN_BUFS);
+	for (int i = 0; i < b->in_count; i++) {
+		memset(&buf, 0, sizeof(buf));
+		buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+		buf.memory = V4L2_MEMORY_MMAP;
+		buf.index = (uint32_t)i;
+		if (ioctl(b->fd, VIDIOC_QUERYBUF, &buf) < 0) {
+			perror("B2R2 QUERYBUF OUTPUT");
+			b2r2_close(b);
+			return -1;
+		}
+		b->in_len = buf.length;
+		b->in_maps[i] = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, b->fd, buf.m.offset);
+		if (b->in_maps[i] == MAP_FAILED) {
+			perror("B2R2 mmap OUTPUT");
+			b2r2_close(b);
+			return -1;
+		}
+		b->in_phys[i] = 0;
+		struct b2r2_buf_phys bp = { .index = (uint32_t)i, .phys_addr = 0 };
+		if (ioctl(b->fd, VIDIOC_B2R2_GET_OUT_PHYS, &bp) == 0 && bp.phys_addr != 0)
+			b->in_phys[i] = bp.phys_addr;
+		if (b->in_phys[i] == 0)
+			all_zc = 0;
 	}
-	b->in_map = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, b->fd, buf.m.offset);
-	if (b->in_map == MAP_FAILED) {
-		perror("B2R2 mmap OUTPUT");
-		b2r2_close(b);
-		return -1;
-	}
+	b->in_zc = all_zc;
 
 	memset(&req, 0, sizeof(req));
 	if (disp->dmabuf_fd[0] >= 0 && disp->dmabuf_fd[1] >= 0 && b->out_bpl == disp->pitch) {
@@ -942,28 +969,35 @@ static int b2r2_init(struct b2r2_ctx *b, int in_w, int in_h, struct drm_disp *di
 		b2r2_close(b);
 		return -1;
 	}
-	printf("B2R2: %dx%d ST12 -> %dx%d XRGB32 (bpl=%u, cap=%s)\n",
-	       b->in_w, b->in_h, b->out_w, b->out_h, b->out_bpl,
+	printf("B2R2: %dx%d ST12 (%s) -> %dx%d XRGB32 (bpl=%u, cap=%s)\n",
+	       b->in_w, b->in_h,
+	       b->in_zc ? "SVA zero-copy" : "MMAP copy",
+	       b->out_w, b->out_h, b->out_bpl,
 	       b->dmabuf_cap ? "DMABUF zero-copy" : "MMAP");
 	return 0;
 }
 
-static int b2r2_blit_to_kms(struct b2r2_ctx *b, const uint8_t *src, size_t src_bytes,
+static int b2r2_blit_to_kms(struct b2r2_ctx *b, int slot, const uint8_t *src, size_t src_bytes,
 			    struct drm_disp *disp)
 {
-	/* Word-safe copy from O_SYNC device memory into B2R2 coherent buffer */
-	const volatile uint32_t *s32 = (const volatile uint32_t *)src;
-	volatile uint32_t *d32 = (volatile uint32_t *)b->in_map;
 	size_t n = (src_bytes < b->in_sz ? src_bytes : b->in_sz);
-	size_t nw = n / 4;
-	for (size_t i = 0; i < nw; i++)
-		d32[i] = s32[i];
+	int in_idx = 0;
+	if (b->in_zc && slot >= 0 && slot < b->in_count) {
+		in_idx = slot;
+	} else {
+		/* Word-safe copy from O_SYNC device memory into B2R2 coherent buffer */
+		const volatile uint32_t *s32 = (const volatile uint32_t *)src;
+		volatile uint32_t *d32 = (volatile uint32_t *)b->in_maps[0];
+		size_t nw = n / 4;
+		for (size_t i = 0; i < nw; i++)
+			d32[i] = s32[i];
+	}
 
 	int back = disp->back;
 	struct v4l2_buffer qin = {0}, qout = {0};
 	qin.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
 	qin.memory = V4L2_MEMORY_MMAP;
-	qin.index = 0;
+	qin.index = (uint32_t)in_idx;
 	qin.bytesused = (uint32_t)n;
 	qout.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	if (b->dmabuf_cap) {
@@ -1259,13 +1293,21 @@ int main(int argc, char **argv)
 	int dpb_used[MAX_DPB];
 	int dpb_is_ref[MAX_DPB];
 	for (int s = 0; s < MAX_DPB; s++) {
-		fb_phys[s] = DMA_BASE + off_fb0 + (uint32_t)s * fb_stride;
-		fb_virt[s] = dma + off_fb0 + (uint32_t)s * fb_stride;
+		if (use_b2r2 && b2r2.in_zc) {
+			fb_phys[s] = b2r2.in_phys[s];
+			fb_virt[s] = b2r2.in_maps[s];
+		} else {
+			fb_phys[s] = DMA_BASE + off_fb0 + (uint32_t)s * fb_stride;
+			fb_virt[s] = dma + off_fb0 + (uint32_t)s * fb_stride;
+		}
 		mv_phys[s] = DMA_BASE + OFF_MV_BUF + (uint32_t)s * 0x10000u;
 		dpb_poc[s] = 0;
 		dpb_used[s] = 0;
 		dpb_is_ref[s] = 0;
 	}
+	if (use_b2r2 && b2r2.in_zc)
+		printf("DPB: zero-copy B2R2 OUTPUT phys=0x%08x,0x%08x,0x%08x,0x%08x\n",
+		       fb_phys[0], fb_phys[1], fb_phys[2], fb_phys[3]);
 	int max_ref = (sps.max_num_ref_frames >= 1 && sps.max_num_ref_frames <= 3) ? sps.max_num_ref_frames : 1;
 	int ref_l0_slot = 0, ref_l1_slot = 0;
 	int prev_poc_msb = 0, prev_poc_lsb = 0;
@@ -1325,7 +1367,7 @@ int main(int argc, char **argv)
 					if (dispq[q].valid && (best < 0 || dispq[q].poc < dispq[best].poc))
 						best = q;
 				if (best < 0) break;
-				if (!use_b2r2 || b2r2_blit_to_kms(&b2r2, fb_virt[dispq[best].slot], fb_bytes, &disp) < 0)
+				if (!use_b2r2 || b2r2_blit_to_kms(&b2r2, dispq[best].slot, fb_virt[dispq[best].slot], fb_bytes, &disp) < 0)
 					blit_yuv420mb_to_kms(fb_virt[dispq[best].slot], vid_w, vid_h, &disp);
 				dispq[best].valid = 0;
 			}
@@ -1502,7 +1544,7 @@ int main(int argc, char **argv)
 					if (dispq[q].valid && (best < 0 || dispq[q].poc < dispq[best].poc))
 						best = q;
 				if (best >= 0) {
-					if (!use_b2r2 || b2r2_blit_to_kms(&b2r2, fb_virt[dispq[best].slot], fb_bytes, &disp) < 0)
+					if (!use_b2r2 || b2r2_blit_to_kms(&b2r2, dispq[best].slot, fb_virt[dispq[best].slot], fb_bytes, &disp) < 0)
 						blit_yuv420mb_to_kms(fb_virt[dispq[best].slot], vid_w, vid_h, &disp);
 					dispq[best].valid = 0;
 					disp_cnt++;

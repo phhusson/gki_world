@@ -31,6 +31,12 @@
 #define V4L2_PIX_FMT_YUV420MB	v4l2_fourcc('S', 'T', '1', '2')
 #endif
 
+struct b2r2_buf_phys {
+	u32 index;
+	u32 phys_addr;
+};
+#define VIDIOC_B2R2_GET_OUT_PHYS	_IOWR('B', 1, struct b2r2_buf_phys)
+
 #define B2R2_MIN_WIDTH		16
 #define B2R2_MIN_HEIGHT		16
 #define B2R2_MAX_WIDTH		1920
@@ -906,6 +912,29 @@ static int b2r2_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	return 0;
 }
 
+static long b2r2_default_ioctl(struct file *file, void *fh, bool valid_prio,
+			       unsigned int cmd, void *arg)
+{
+	struct b2r2_ctx *ctx = fh_to_ctx(file_to_v4l2_fh(file));
+	struct b2r2_buf_phys *bp = arg;
+	struct vb2_queue *vq;
+	struct vb2_buffer *vb;
+
+	if (cmd != VIDIOC_B2R2_GET_OUT_PHYS)
+		return -ENOTTY;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT);
+	if (!vq || bp->index >= vb2_get_num_buffers(vq))
+		return -EINVAL;
+	vb = vb2_get_buffer(vq, bp->index);
+	if (!vb)
+		return -EINVAL;
+	bp->phys_addr = (u32)vb2_dma_contig_plane_dma_addr(vb, 0);
+	return 0;
+}
+
 static const struct v4l2_ioctl_ops b2r2_ioctl_ops = {
 	.vidioc_querycap		= b2r2_querycap,
 	.vidioc_enum_fmt_vid_cap	= b2r2_enum_fmt,
@@ -926,6 +955,7 @@ static const struct v4l2_ioctl_ops b2r2_ioctl_ops = {
 	.vidioc_expbuf			= v4l2_m2m_ioctl_expbuf,
 	.vidioc_streamon		= v4l2_m2m_ioctl_streamon,
 	.vidioc_streamoff		= v4l2_m2m_ioctl_streamoff,
+	.vidioc_default			= b2r2_default_ioctl,
 };
 
 /* --- vb2 --- */
