@@ -43,6 +43,7 @@ struct qcom_smgr_dev {
 	u8 sensor_id;
 	u8 data_type;
 	u8 report_id;
+	u16 max_rate;
 	struct iio_mount_matrix orientation;
 	int val[3];
 	unsigned long last_jiffies;
@@ -187,14 +188,6 @@ static const struct iio_chan_spec qcom_smgr_prox_chans[] = {
 	},
 };
 
-static const struct iio_chan_spec qcom_smgr_hall_chans[] = {
-	{
-		.type = IIO_PROXIMITY,
-		.scan_index = 0,
-		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
-	},
-};
-
 static const struct iio_chan_spec qcom_smgr_light_chans[] = {
 	{
 		.type = IIO_LIGHT,
@@ -274,6 +267,7 @@ static int smgr_send_buf_cancel(struct qcom_smgr *smgr, u8 rid)
 static int smgr_sample_once(struct qcom_smgr_dev *sdev)
 {
 	struct qcom_smgr *smgr = sdev->smgr;
+	u16 rate = (sdev->max_rate && sdev->max_rate < 10) ? sdev->max_rate : 10;
 	u8 rreq[64];
 	u16 rp = 0;
 	int ret;
@@ -302,7 +296,7 @@ static int smgr_sample_once(struct qcom_smgr_dev *sdev)
 	rreq[rp++] = 0x03;
 	put_unaligned_le16(4, rreq + rp);
 	rp += 2;
-	put_unaligned_le32(10u << 16, rreq + rp); /* 10 Hz Q16 */
+	put_unaligned_le32((u32)rate << 16, rreq + rp); /* Q16 */
 	rp += 4;
 
 	rreq[rp++] = 0x04;
@@ -313,7 +307,7 @@ static int smgr_sample_once(struct qcom_smgr_dev *sdev)
 	rreq[rp++] = sdev->data_type;
 	rreq[rp++] = 0; /* Decimation = SAMPLE */
 	rreq[rp++] = 0; /* Calibration = RAW */
-	put_unaligned_le16(10, rreq + rp); /* SamplingRate = 10 Hz */
+	put_unaligned_le16(rate, rreq + rp); /* SamplingRate */
 	rp += 2;
 	put_unaligned_le16(0, rreq + rp); /* SampleQuality */
 	rp += 2;
@@ -405,7 +399,7 @@ static void smgr_unregister_devs(struct qcom_smgr *smgr)
 }
 
 static int smgr_register_one(struct qcom_smgr *smgr, const char *name,
-			     u8 sensor_id, u8 data_type,
+			     u8 sensor_id, u8 data_type, u16 max_rate,
 			     const struct iio_chan_spec *chans, int nchans)
 {
 	struct qcom_smgr_dev *sdev;
@@ -424,6 +418,7 @@ static int smgr_register_one(struct qcom_smgr *smgr, const char *name,
 	sdev->indio_dev = indio_dev;
 	sdev->sensor_id = sensor_id;
 	sdev->data_type = data_type;
+	sdev->max_rate = max_rate;
 	sdev->report_id = 20 + smgr->num_devs;
 	sdev->orientation = (struct iio_mount_matrix){
 		.rotation = {
@@ -477,46 +472,47 @@ static int smgr_register_one(struct qcom_smgr *smgr, const char *name,
 	return 0;
 }
 
-static void smgr_register_by_sid_dt(struct qcom_smgr *smgr, u8 sid, u8 dt)
+static void smgr_register_by_sid_dt(struct qcom_smgr *smgr, u8 sid, u8 dt,
+				    u16 max_rate)
 {
 	switch (sid) {
 	case 0:
 		if (dt == 0)
 			smgr_register_one(smgr, "qcom-smgr-accel", 0, 0,
+					  max_rate,
 					  qcom_smgr_accel_chans,
 					  ARRAY_SIZE(qcom_smgr_accel_chans));
 		else if (dt == 1)
 			smgr_register_one(smgr, "qcom-smgr-temp", 0, 1,
+					  max_rate,
 					  qcom_smgr_temp_chans,
 					  ARRAY_SIZE(qcom_smgr_temp_chans));
 		break;
 	case 10:
 		if (dt == 0)
 			smgr_register_one(smgr, "qcom-smgr-gyro", 10, 0,
+					  max_rate,
 					  qcom_smgr_gyro_chans,
 					  ARRAY_SIZE(qcom_smgr_gyro_chans));
 		break;
 	case 20:
 		if (dt == 0)
 			smgr_register_one(smgr, "qcom-smgr-mag", 20, 0,
+					  max_rate,
 					  qcom_smgr_mag_chans,
 					  ARRAY_SIZE(qcom_smgr_mag_chans));
 		break;
 	case 40:
 		if (dt == 0)
 			smgr_register_one(smgr, "qcom-smgr-prox", 40, 0,
+					  max_rate,
 					  qcom_smgr_prox_chans,
 					  ARRAY_SIZE(qcom_smgr_prox_chans));
 		else if (dt == 1)
 			smgr_register_one(smgr, "qcom-smgr-light", 40, 1,
+					  max_rate,
 					  qcom_smgr_light_chans,
 					  ARRAY_SIZE(qcom_smgr_light_chans));
-		break;
-	case 80:
-		if (dt == 0)
-			smgr_register_one(smgr, "qcom-smgr-hall", 80, 0,
-					  qcom_smgr_hall_chans,
-					  ARRAY_SIZE(qcom_smgr_hall_chans));
 		break;
 	default:
 		break;
@@ -780,8 +776,13 @@ static int smgr_thread(void *data)
 							vlen = buf[p++];
 							if (p + vlen + 18 > pos + l)
 								break;
-							p += vlen + 18;
-							smgr_register_by_sid_dt(smgr, esid, edt);
+							{
+								u16 max_rate = get_unaligned_le16(buf + p + vlen + 4);
+
+								p += vlen + 18;
+								smgr_register_by_sid_dt(smgr, esid, edt,
+											max_rate);
+							}
 						}
 					}
 					pos += l;
