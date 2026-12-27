@@ -1,0 +1,43 @@
+diff --git a/drivers/usb/musb/mediatek.c b/drivers/usb/musb/mediatek.c
+--- a/drivers/usb/musb/mediatek.c
++++ b/drivers/usb/musb/mediatek.c
+@@ -79,10 +79,17 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
+ 		new_role = USB_ROLE_HOST;
+ 		if (glue->role == USB_ROLE_NONE)
+ 			phy_power_on(glue->phy);
++		phy_set_mode(glue->phy, glue->phy_mode);
++		udelay(100);
+ 
++		MUSB_HST_MODE(musb);
++		musb_start(musb);
+ 		devctl |= MUSB_DEVCTL_SESSION;
+ 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
+-		MUSB_HST_MODE(musb);
++		dev_info(glue->dev, "otg HOST: devctl=%#x power=%#x intrusbe=%#x\n",
++			 readb(musb->mregs + MUSB_DEVCTL),
++			 readb(musb->mregs + MUSB_POWER),
++			 readb(musb->mregs + MUSB_INTRUSBE));
+ 		break;
+ 	case USB_ROLE_DEVICE:
+ 		musb->xceiv->otg->state = OTG_STATE_B_IDLE;
+diff --git a/drivers/phy/mediatek/phy-mtk-tphy.c b/drivers/phy/mediatek/phy-mtk-tphy.c
+--- a/drivers/phy/mediatek/phy-mtk-tphy.c
++++ b/drivers/phy/mediatek/phy-mtk-tphy.c
+@@ -930,7 +930,8 @@ static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
+ 	struct u2phy_banks *u2_banks = &instance->u2_banks;
+ 	u32 tmp;
+ 
+ 	tmp = readl(u2_banks->com + U3P_U2PHYDTM1);
++	dev_info(tphy->dev, "u2 set_mode=%d dtm1_before=%#x\n", mode, tmp);
+ 	switch (mode) {
+ 	case PHY_MODE_USB_DEVICE:
+ 		tmp |= P2C_FORCE_IDDIG | P2C_RG_IDDIG;
+@@ -946,6 +947,8 @@ static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
+ 		return;
+ 	}
+ 	writel(tmp, u2_banks->com + U3P_U2PHYDTM1);
++	dev_info(tphy->dev, "u2 set_mode=%d dtm1_after=%#x\n",
++		 mode, readl(u2_banks->com + U3P_U2PHYDTM1));
+ }
+ 
+ static void pcie_phy_instance_init(struct mtk_tphy *tphy,

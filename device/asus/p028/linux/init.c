@@ -248,6 +248,12 @@ static void wdt_init(void)
 		g_wdt = (volatile uint32_t *)p;
 }
 
+static void wdt_pet(void)
+{
+	if (g_wdt)
+		g_wdt[MTK_WDT_RESTART / 4] = WDT_RESTART_KEY;
+}
+
 static void write_all(int fd, const char *buf, size_t len)
 {
 	size_t off = 0;
@@ -530,6 +536,62 @@ int main(void)
 
 	wdt_init();
 	log_msg("gkiw-p028: PID 1 started!\n");
+
+	if (access("/etc/wpa_supplicant/wpa_supplicant.conf", R_OK) == 0 &&
+	    access("/bin/gkiw-adbd", X_OK) == 0) {
+		pid_t wp = fork();
+
+		if (wp == 0) {
+			/* Pet briefly while Wi-Fi associates and DHCP runs. */
+			pid_t petter = fork();
+
+			if (petter == 0) {
+				int k;
+
+				for (k = 0; k < 20; k++) {
+					wdt_pet();
+					sleep(2);
+				}
+				_exit(0);
+			}
+			mkdir("/mnt", 0755);
+			mkdir("/mnt/system", 0755);
+			mount("/dev/mmcblk0p26", "/mnt/system", "ext4",
+			      MS_RDONLY, NULL);
+			write_file("/sys/module/firmware_class/parameters/path",
+				   "/mnt/system/vendor/firmware");
+			write_file("/sys/devices/platform/soc/180f0000.wifi/boot",
+				   "1\n");
+			wdt_pet();
+			{
+				pid_t sh = fork();
+
+				if (sh == 0) {
+					execl("/bin/sh", "sh", "/bin/gkiw-wifi-up",
+					      (char *)NULL);
+					_exit(127);
+				}
+				if (sh > 0)
+					waitpid(sh, NULL, 0);
+			}
+			wdt_pet();
+			setenv("GKIW_ADBD_SERIAL", "p028-wifi", 1);
+			setenv("GKIW_ADBD_SHELL", "/bin/sh", 1);
+			setenv("PATH", "/bin:/sbin:/usr/bin:/usr/sbin", 1);
+			for (;;) {
+				pid_t ap = fork();
+
+				if (ap == 0) {
+					execl("/bin/gkiw-adbd", "gkiw-adbd",
+					      "--tcp", "5555", (char *)NULL);
+					_exit(127);
+				}
+				if (ap > 0)
+					waitpid(ap, NULL, 0);
+				sleep(1);
+			}
+		}
+	}
 
 	for (i = 0; i < 10; i++) {
 		find_udc(udc, sizeof(udc));
