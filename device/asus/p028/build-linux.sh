@@ -122,7 +122,8 @@ if [ -x "$ROOT/.bootloader/alpine-root/bin/busybox" ]; then
 		   rm cp mv ln chmod chown grep sed awk head tail cut tr wc \
 		   find xargs ps kill top free df du id whoami hostname pwd \
 		   env export test printf true false which readlink realpath \
-		   xxd hexdump od dd tee sort uniq diff stat touch date; do
+		   xxd hexdump od dd tee sort uniq diff stat touch date \
+		   ip ifconfig route ping; do
 		ln -sf busybox "$TMP/root/bin/$cmd"
 	done
 fi
