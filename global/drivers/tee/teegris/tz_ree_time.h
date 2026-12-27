@@ -21,4 +21,7 @@ struct tz_ree_time {
 	uint32_t nsec;
 } __attribute__((__packed__));
 
+int tz_ree_time_init(void);
+void tz_ree_time_fini(void);
+
 #endif /* __TZ_REE_TIME_H__ */

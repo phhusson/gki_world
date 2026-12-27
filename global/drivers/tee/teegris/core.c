@@ -47,6 +47,7 @@
 struct teegris_shm_wait {
 	struct completion released;
 	struct xarray *xa;
+	void *vmap_addr;
 	u32 id;
 };
 
@@ -632,30 +633,54 @@ static int teegris_invoke_func(struct tee_context *ctx,
 
 static int teegris_shm_register_dyn(struct tee_context *ctx,
 				    struct tee_shm *shm,
-				    struct page **pages __always_unused,
-				    size_t num_pages __always_unused,
+				    struct page **pages,
+				    size_t num_pages,
 				    unsigned long start __always_unused)
 {
 	struct teegris_ctx *tctx = ctx ? ctx->data : NULL;
 	struct teegris_shm_wait *wait;
+	void *kaddr;
+	void *vmap_addr = NULL;
+	size_t reg_size;
 	int id, ret;
 
-	if (!tctx || !shm->kaddr || !shm->size)
+	if (!tctx || !shm->size)
 		return -EINVAL;
 
+	kaddr = shm->kaddr;
+	reg_size = PAGE_ALIGN(shm->size);
+	if (!kaddr) {
+		if (!pages || !num_pages)
+			return -EINVAL;
+		vmap_addr = vmap(pages, num_pages, VM_MAP, PAGE_KERNEL);
+		if (!vmap_addr)
+			return -ENOMEM;
+		kaddr = vmap_addr;
+		reg_size = num_pages << PAGE_SHIFT;
+	}
+
 	ret = teegris_ensure_ctx(tctx);
-	if (ret)
+	if (ret) {
+		if (vmap_addr)
+			vunmap(vmap_addr);
 		return ret;
+	}
 
 	wait = kzalloc_obj(*wait);
-	if (!wait)
+	if (!wait) {
+		if (vmap_addr)
+			vunmap(vmap_addr);
 		return -ENOMEM;
+	}
 
 	init_completion(&wait->released);
+	wait->vmap_addr = vmap_addr;
 
-	id = tzdev_mem_register(shm->kaddr, shm->size, 1,
+	id = tzdev_mem_register(kaddr, reg_size, 1,
 				teegris_shm_release_cb, wait);
 	if (id < 0) {
+		if (vmap_addr)
+			vunmap(vmap_addr);
 		kfree(wait);
 		return id;
 	}
@@ -664,6 +689,8 @@ static int teegris_shm_register_dyn(struct tee_context *ctx,
 	ret = xa_insert(&teegris_shm_waits, wait->id, wait, GFP_KERNEL);
 	if (ret) {
 		(void)teegris_release_mem(wait->id, wait);
+		if (wait->vmap_addr)
+			vunmap(wait->vmap_addr);
 		kfree(wait);
 		return ret;
 	}
@@ -672,6 +699,8 @@ static int teegris_shm_register_dyn(struct tee_context *ctx,
 	if (ret) {
 		xa_erase(&teegris_shm_waits, wait->id);
 		(void)teegris_release_mem(wait->id, wait);
+		if (wait->vmap_addr)
+			vunmap(wait->vmap_addr);
 		kfree(wait);
 		return ret;
 	}
@@ -692,6 +721,8 @@ static int teegris_shm_unregister_dyn(struct tee_context *ctx __always_unused,
 
 	wait = xa_erase(&teegris_shm_waits, id);
 	ret = teegris_release_mem(id, wait);
+	if (wait && wait->vmap_addr)
+		vunmap(wait->vmap_addr);
 	kfree(wait);
 	shm->sec_world_id = 0;
 	return ret;
@@ -729,6 +760,8 @@ static const struct tee_driver_ops teegris_ops = {
 	.open_session = teegris_open_session,
 	.close_session = teegris_close_session,
 	.invoke_func = teegris_invoke_func,
+	.shm_register = teegris_shm_register_dyn,
+	.shm_unregister = teegris_shm_unregister_dyn,
 };
 
 static const struct tee_desc teegris_desc = {
