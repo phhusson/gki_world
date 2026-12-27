@@ -159,7 +159,7 @@ static int hci_cmd(int fd, uint16_t op, const unsigned char *param,
 		return -1;
 	}
 
-	for (i = 0; i < 10; i++) {
+	for (i = 0; i < 40; i++) {
 		n = hci_read_event(fd, ev, sizeof(ev), 1000);
 		if (n < 0)
 			return -1;
@@ -228,7 +228,15 @@ static int le_scan(int fd, int seconds)
 {
 	unsigned char p[16], ev[256];
 	time_t end = time(NULL) + seconds;
-	int rc, n;
+	const char *dbg = getenv("GKIW_BT_DEBUG");
+	int rc, n, k, reports = 0;
+
+	/* Ensure LE Advertising Report Event (bit 1) is unmasked (BT 4.0 mask). */
+	memset(p, 0, 8);
+	p[0] = 0x1f;
+	rc = hci_cmd(fd, 0x2001, p, 8, NULL, 0);
+	if (dbg)
+		fprintf(stderr, "LE_SET_EVENT_MASK: status=%d\n", rc);
 
 	p[0] = 0x01;		/* active scan */
 	p[1] = 0x60; p[2] = 0x00;	/* interval 60 ms */
@@ -240,7 +248,7 @@ static int le_scan(int fd, int seconds)
 	if (rc)
 		return -1;
 
-	p[0] = 0x01; p[1] = 0x01;
+	p[0] = 0x01; p[1] = 0x00;	/* enable, no duplicate filter */
 	rc = hci_cmd(fd, HCI_OP_LE_SET_SCAN_ENABLE, p, 2, NULL, 0);
 	printf("LE_SET_SCAN_ENABLE: status=%d\n", rc);
 	if (rc)
@@ -250,6 +258,12 @@ static int le_scan(int fd, int seconds)
 		n = hci_read_event(fd, ev, sizeof(ev), 1000);
 		if (n < 0)
 			continue;
+		if (dbg) {
+			fprintf(stderr, "scan ev[%d]:", n);
+			for (k = 0; k < n; k++)
+				fprintf(stderr, " %02x", ev[k]);
+			fprintf(stderr, "\n");
+		}
 		if (n < 5 || ev[0] != HCI_EVENT_PKT ||
 		    ev[1] != HCI_EV_LE_META || ev[3] != HCI_EV_LE_ADV_REPORT)
 			continue;
@@ -259,6 +273,7 @@ static int le_scan(int fd, int seconds)
 		 */
 		if (ev[4] < 1 || n < 15)
 			continue;
+		reports++;
 		printf("adv type=0x%02x addr_type=%u addr=",
 		       ev[5], ev[6]);
 		print_bdaddr(ev + 7);
@@ -271,6 +286,7 @@ static int le_scan(int fd, int seconds)
 		}
 		printf("\n");
 	}
+	printf("LE_SCAN total_reports=%d\n", reports);
 
 	p[0] = 0x00; p[1] = 0x00;
 	hci_cmd(fd, HCI_OP_LE_SET_SCAN_ENABLE, p, 2, NULL, 0);
