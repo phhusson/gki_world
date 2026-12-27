@@ -447,8 +447,10 @@ The required patches live in this directory:
   and `fimc-is2` into `drivers/media/platform/exynos/`, exports
   `dma_heap_alloc_buf_by_name()`, and adds PMU RMW + EL3 D-TZPC unlock
   (`SMC_CMD_PREPARE_PD_ONOFF = 0x82000410`) in `exynos-pm-domains.c`.
-- `fimc-is-mainline-port.patch` + `fimc-is-isp-bringup.patch`: ports vendor
-  `fimc-is2` to Linux 7.2 and fixes runtime bring-up:
+- `global/drivers/media/platform/fimc-is2/`: vendor Exynos9820 4.14 `fimc-is2`
+  driver ported to Linux 7.2 (formerly `fimc-is-mainline-port.patch`,
+  `fimc-is-isp-bringup.patch`, `fimc-is-ak737x-af.patch`, and
+  `fimc-is-ois-mcu.patch`), with the following runtime bring-up fixes:
   - **CMU clocks:** after `fimc_is_pd_tz_restore()` unlocks `ISPPRE`/`ISPLP`/`ISPHQ`,
     clear `CMU_CMU` dividers (`0x1a240000 + 0x1884/0x187c/0x1878`) to `0x0`
     (400 MHz) and switch the `ISPPRE`/`ISPLP`/`ISPHQ` user muxes (`+0x100 |= BIT(4)`).
@@ -1461,7 +1463,8 @@ Both rear wide (`S5K2L4`, `id=0`) and front (`S5K3J1`, `id=1`) cameras use
 - Front: `usi8_sub_i2c` (`0x108f00c0`, `sysreg_peric1 0x102c`) /
   `hsi2c21` (`0x108f0000`, GIC SPI 419, `gpp5-2/3` `FUNC_3`).
 
-`fimc-is-ak737x-af.patch` ports `fimc-is-actuator-ak737x.c` to Linux 7.2
+`global/drivers/media/platform/fimc-is2/` (formerly `fimc-is-ak737x-af.patch`)
+ports `fimc-is-actuator-ak737x.c` to Linux 7.2
 (`CONFIG_CAMERA_ACT_AK737X_OBJ=y`), restores `s_ctrl`/`g_ctrl` dispatch through
 `fimc_is_actuator_ops`, and wires standard `V4L2_CID_FOCUS_ABSOLUTE` (`0..511`)
 on `/dev/video101` (rear wide) and `/dev/video102` (front).  Both actuators
@@ -1477,7 +1480,8 @@ I2C `0x51` on `usi17_usi_i2c` (`0x109900c0`, `sysreg_peric1 0x104c`) /
 `s2mpb02_ldo10` (`VDDD_1.8V_OIS`) and `s2mpb03_ldo7` (`VDD_VM_2.8V_OIS`), with
 `gpio_mcu_reset = <&gpg0 6>` and `gpio_mcu_boot0 = <&gpm29 0>`.
 
-`fimc-is-ois-mcu.patch` ports `fimc-is-device-ois_mcu.c` to Linux 7.2
+`global/drivers/media/platform/fimc-is2/` (formerly `fimc-is-ois-mcu.patch`)
+ports `fimc-is-device-ois_mcu.c` to Linux 7.2
 (`CONFIG_OIS_USE=y`, `CONFIG_CAMERA_USE_MCU=y`, `use_ois;` + `use_ois_hsi2c;`
 in `fimc_is/vender`).  Verified live on SM-G970F with zero I2C errors:
 - Factory flash firmware version read from MCU: `CSA1MA1M` (`/sys/class/camera/ois/oisfw`)
