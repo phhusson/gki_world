@@ -312,6 +312,118 @@ static int wmt_cmd(struct mt8163_consys *c, u8 op, const u8 *param, u16 plen,
 	return c->wmt_rx_len;
 }
 
+static int consys_set_patch_addr(struct mt8163_consys *c, u32 addr)
+{
+	/* Exact MT8163 stock kernel (patched for chip_id 0x8163 at 0x552770):
+	 * WMT_PATCH_ADDRESS_CMD:   0x02090240 = 0x00000000
+	 * WMT_PATCH_P_ADDRESS_CMD: 0x020904c8 = addr
+	 */
+	u8 cmd1[16] = {
+		0x01, 0x01, 0x00, 0x01,
+		0x40, 0x02, 0x09, 0x02,
+		0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0xff,
+	};
+	u8 cmd2[16] = {
+		0x01, 0x01, 0x00, 0x01,
+		0xc8, 0x04, 0x09, 0x02,
+		addr & 0xff, (addr >> 8) & 0xff, (addr >> 16) & 0xff, (addr >> 24) & 0xff,
+		0xff, 0xff, 0xff, 0xff,
+	};
+	u8 evt[16];
+	int ret;
+
+	ret = wmt_cmd(c, 0x08, cmd1, sizeof(cmd1), evt, sizeof(evt), 2000);
+	dev_info(c->dev, "WMT_PATCH_ADDRESS_CMD(0x02090240=0) ret=%d evt=%*ph\n",
+		 ret, max(0, min(ret, 8)), evt);
+	if (ret < 8)
+		return -EIO;
+
+	ret = wmt_cmd(c, 0x08, cmd2, sizeof(cmd2), evt, sizeof(evt), 2000);
+	dev_info(c->dev, "WMT_PATCH_P_ADDRESS_CMD(0x020904c8=%#x) ret=%d evt=%*ph\n",
+		 addr, ret, max(0, min(ret, 8)), evt);
+	if (ret < 8)
+		return -EIO;
+
+	return 0;
+}
+
+static int consys_download_patch_file(struct mt8163_consys *c, const char *name,
+				      bool is_first, bool is_final)
+{
+	const struct firmware *fw;
+	size_t size, pos = 28;
+	const u8 *buf;
+	u8 *chunk;
+	const int max_frag = 1000;
+	u32 addr;
+	int ret = 0, frag = 0;
+
+	ret = request_firmware(&fw, name, c->dev);
+	if (ret) {
+		dev_err(c->dev, "request_firmware %s failed: %d\n", name, ret);
+		return ret;
+	}
+	buf = fw->data;
+	size = fw->size;
+	if (size <= 28) {
+		release_firmware(fw);
+		return -EINVAL;
+	}
+	chunk = kmalloc(1 + max_frag, GFP_KERNEL);
+	if (!chunk) {
+		release_firmware(fw);
+		return -ENOMEM;
+	}
+
+	addr = ((u32)buf[0x19] << 8) | ((u32)buf[0x1a] << 16) | ((u32)buf[0x1b] << 24);
+	dev_info(c->dev, "downloading patch %s (seq=%u/%u addr=%#x payload=%zu)\n",
+		 name, buf[0x18] & 0xf, buf[0x18] >> 4, addr, size - 28);
+	ret = consys_set_patch_addr(c, addr);
+	if (ret) {
+		kfree(chunk);
+		release_firmware(fw);
+		return ret;
+	}
+
+	while (pos < size) {
+		int n = min_t(size_t, max_frag, size - pos);
+		u8 flag, evt[16];
+		int elen;
+
+		if (pos == 28 && pos + n >= size)
+			flag = (is_first && is_final) ? 0x00 :
+			       is_first ? 0x01 :
+			       is_final ? 0x03 : 0x02;
+		else if (pos == 28)
+			flag = is_first ? 0x01 : 0x02;
+		else if (pos + n >= size)
+			flag = is_final ? 0x03 : 0x02;
+		else
+			flag = 0x02;
+
+		chunk[0] = flag;
+		memcpy(chunk + 1, buf + pos, n);
+		elen = wmt_cmd(c, WMT_OP_PATCH, chunk, 1 + n, evt, sizeof(evt),
+			       flag == 0x03 ? 3000 : 2000);
+		if (elen < 5 || evt[4] != 0x00) {
+			dev_err(c->dev, "patch %s frag %d (flag=%u) failed: elen=%d evt=%*ph\n",
+				name, frag, flag, elen, max(0, min(elen, 8)), evt);
+			ret = (flag == 0x03 && elen == -ETIMEDOUT) ?
+			      -ETIMEDOUT : -EIO;
+			break;
+		}
+		pos += n;
+		frag++;
+	}
+
+	if (!ret)
+		dev_info(c->dev, "patch %s OK (%d frags)\n", name, frag);
+	kfree(chunk);
+	release_firmware(fw);
+	return ret;
+}
+
 static int consys_power_on(struct mt8163_consys *c)
 {
 	u32 v, id = 0, pc1, pc2;
@@ -329,9 +441,8 @@ static int consys_power_on(struct mt8163_consys *c)
 		 readl(c->top_infra + INFRA_CONN_EMI_MAP),
 		 readl(c->top_infra + INFRA_CONN_OSC_EN));
 
-	/* 1. Enable MT6323 VCN18/VCN28/VCN33_BT/VCN33_WIFI rails (optional: LK leaves them on) */
-	if (0)
-		consys_pmic_on(c);
+	/* 1. Enable MT6323 VCN18/VCN28/VCN33_BT/VCN33_WIFI rails */
+	consys_pmic_on(c);
 	msleep(5);
 
 	/* 2. Assert CONSYS SW reset (TOPRGU WDT_SWSYSRST bit 12) */
@@ -429,20 +540,76 @@ static int consys_power_on(struct mt8163_consys *c)
 			return ret;
 	}
 
-	/* 9. Power on CONSYS DLM/ILM SRAM banks (exact MT8163 stock kernel) */
+	/* 9. Power on CONSYS DLM/ILM SRAM banks & boost MCU clk to 138.67MHz */
 	{
 		static const u8 dlm1[] = { 0x01, 0x01, 0x00, 0x01, 0x60, 0x00, 0x10, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00 };
 		static const u8 dlm2[] = { 0x01, 0x01, 0x00, 0x01, 0x60, 0x00, 0x10, 0x80, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x00 };
 		static const u8 dlm3[] = { 0x01, 0x01, 0x00, 0x01, 0x60, 0x00, 0x10, 0x80, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00 };
+		static const u8 clk_en[] = { 0x01, 0x01, 0x00, 0x01, 0x34, 0x03, 0x00, 0x80, 0x00, 0x00, 0x01, 0x00, 0xff, 0xff, 0xff, 0xff };
+		static const u8 clk_138[] = { 0x01, 0x01, 0x00, 0x01, 0x0c, 0x01, 0x00, 0x80, 0x59, 0x4d, 0x84, 0x00, 0xff, 0xff, 0xff, 0xff };
+		int r1, r2, r3, r4, r5;
 
-		wmt_cmd(c, 0x08, dlm1, sizeof(dlm1), evt, sizeof(evt), 2000);
-		wmt_cmd(c, 0x08, dlm2, sizeof(dlm2), evt, sizeof(evt), 2000);
-		wmt_cmd(c, 0x08, dlm3, sizeof(dlm3), evt, sizeof(evt), 2000);
-		dev_info(c->dev, "CONSYS DLM powered on\n");
+		r1 = wmt_cmd(c, 0x08, dlm1, sizeof(dlm1), evt, sizeof(evt), 2000);
+		r2 = wmt_cmd(c, 0x08, dlm2, sizeof(dlm2), evt, sizeof(evt), 2000);
+		r3 = wmt_cmd(c, 0x08, dlm3, sizeof(dlm3), evt, sizeof(evt), 2000);
+		r4 = wmt_cmd(c, 0x08, clk_en, sizeof(clk_en), evt, sizeof(evt), 2000);
+		r5 = wmt_cmd(c, 0x08, clk_138, sizeof(clk_138), evt, sizeof(evt), 2000);
+		dev_info(c->dev, "CONSYS DLM/clk rets=%d/%d/%d/%d/%d\n",
+			 r1, r2, r3, r4, r5);
 	}
 
+	/* 10. Download BOTH ROMv2 patch sections in order */
+	ret = consys_download_patch_file(c, "ROMv2_lm_patch_1_1_hdr.bin", true, true);
+	if (ret)
+		return ret;
+	{
+		u8 rst_param = 0x04;
+
+		ret = wmt_cmd(c, WMT_OP_RESET, &rst_param, 1, evt, sizeof(evt), 2000);
+		dev_info(c->dev, "WMT RESET(after 1_1) ret=%d evt=%*ph\n",
+			 ret, max(0, min(ret, 8)), evt);
+		if (ret < 0)
+			return ret;
+	}
+	ret = consys_download_patch_file(c, "ROMv2_lm_patch_1_0_hdr.bin", true, true);
+	if (ret == -ETIMEDOUT)
+		dev_warn(c->dev, "ROMv2_lm_patch_1_0_hdr.bin final ACK deferred, issuing WMT RESET\n");
+	else if (ret)
+		return ret;
+	{
+		u8 rst_param = 0x04;
+		static const u8 clk_26[] = { 0x01, 0x01, 0x00, 0x01, 0x0c, 0x01, 0x00, 0x80, 0x00, 0x4d, 0x84, 0x00, 0xff, 0xff, 0xff, 0xff };
+		static const u8 clk_dis[] = { 0x01, 0x01, 0x00, 0x01, 0x34, 0x03, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff };
+
+		ret = wmt_cmd(c, WMT_OP_RESET, &rst_param, 1, evt, sizeof(evt), 2000);
+		dev_info(c->dev, "WMT RESET(after 1_0) ret=%d evt=%*ph\n",
+			 ret, max(0, min(ret, 8)), evt);
+		if (ret < 0)
+			return ret;
+		wmt_cmd(c, 0x08, clk_26, sizeof(clk_26), evt, sizeof(evt), 2000);
+		wmt_cmd(c, 0x08, clk_dis, sizeof(clk_dis), evt, sizeof(evt), 2000);
+	}
+
+	/* 11. WMT_SOC.cfg: coex_wmt_ant_mode=1, co_clock_flag=0 (standalone 26 MHz xtal) */
+	{
+		static const u8 ant_mode[] = { 0x01, 0x01 };
+		static const u8 co_clk[] = { 0x14, 0x00 };
+		static const u8 cal_param = 0x01;
+
+		ret = wmt_cmd(c, WMT_OP_COEX, ant_mode, sizeof(ant_mode), evt, sizeof(evt), 2000);
+		dev_info(c->dev, "WMT COEX ant_mode=1 ret=%d evt=%*ph\n",
+			 ret, max(0, min(ret, 8)), evt);
+		ret = wmt_cmd(c, WMT_OP_COEX, co_clk, sizeof(co_clk), evt, sizeof(evt), 2000);
+		dev_info(c->dev, "WMT COEX co_clk=0 ret=%d evt=%*ph\n",
+			 ret, max(0, min(ret, 8)), evt);
+		ret = wmt_cmd(c, 0x14, &cal_param, 1, evt, sizeof(evt), 5000);
+		dev_info(c->dev, "WMT RF_CAL ret=%d evt=%*ph\n",
+			 ret, max(0, min(ret, 8)), evt);
+	}
+	msleep(20);
+
 	c->powered = true;
-	dev_info(c->dev, "MT8163 CONSYS powered and WMT RESET OK!\n");
+	dev_info(c->dev, "MT8163 CONSYS powered and patched!\n");
 	return 0;
 }
 

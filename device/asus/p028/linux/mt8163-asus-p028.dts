@@ -142,8 +142,9 @@
 		pinctrl-0 = <&usbc_int_default>;
 		interrupt-parent = <&pio>;
 		interrupts = <16 IRQ_TYPE_LEVEL_LOW>; /* EINT16 = GPIO48 */
-		/* Untested: host-mode VBUS boost may also need GPIO 5/73 from stock DTB */
-		vbus-supply = <&usb_otg_vbus>;
+		/* Do not reference charger@6b's child usb_otg_vbus here: it causes a
+		 * fw_devlink cycle that defers 11007000.i2c itself.
+		 */
 
 		connector {
 			compatible = "usb-c-connector";
