@@ -71,7 +71,119 @@ struct teegris_ctx {
 };
 
 static struct tee_device *teegris_teedev;
+static struct tee_device *teegris_supp_teedev;
 static DEFINE_XARRAY(teegris_shm_waits);
+
+struct teegris_supp_req {
+	struct list_head link;
+	struct completion c;
+	u32 func;
+	u32 ret;
+	u32 num_params;
+	struct tee_param *params;
+	bool in_queue;
+};
+
+static struct {
+	struct mutex mutex;
+	struct completion req_added;
+	struct list_head reqs;
+	struct teegris_supp_req *cur;
+	int ctx_count;
+} teegris_supp;
+
+static int teegris_supp_open(struct tee_context *ctx)
+{
+	mutex_lock(&teegris_supp.mutex);
+	teegris_supp.ctx_count++;
+	mutex_unlock(&teegris_supp.mutex);
+	ctx->data = NULL;
+	return 0;
+}
+
+static void teegris_supp_release(struct tee_context *ctx __always_unused)
+{
+	struct teegris_supp_req *req, *tmp;
+
+	mutex_lock(&teegris_supp.mutex);
+	teegris_supp.ctx_count--;
+	if (teegris_supp.ctx_count <= 0) {
+		if (teegris_supp.cur) {
+			teegris_supp.cur->ret = -EPIPE;
+			complete(&teegris_supp.cur->c);
+			teegris_supp.cur = NULL;
+		}
+		list_for_each_entry_safe(req, tmp, &teegris_supp.reqs, link) {
+			list_del_init(&req->link);
+			req->in_queue = false;
+			req->ret = -EPIPE;
+			complete(&req->c);
+		}
+	}
+	mutex_unlock(&teegris_supp.mutex);
+}
+
+static int teegris_supp_recv(struct tee_context *ctx __always_unused,
+			     u32 *func, u32 *num_params,
+			     struct tee_param *param)
+{
+	struct teegris_supp_req *req;
+	u32 i;
+	int ret;
+
+	for (;;) {
+		mutex_lock(&teegris_supp.mutex);
+		if (!list_empty(&teegris_supp.reqs)) {
+			req = list_first_entry(&teegris_supp.reqs,
+					       struct teegris_supp_req, link);
+			list_del_init(&req->link);
+			req->in_queue = false;
+			teegris_supp.cur = req;
+			if (*num_params < req->num_params) {
+				*num_params = req->num_params;
+				teegris_supp.cur = NULL;
+				list_add(&req->link, &teegris_supp.reqs);
+				req->in_queue = true;
+				mutex_unlock(&teegris_supp.mutex);
+				return -EINVAL;
+			}
+			*func = req->func;
+			*num_params = req->num_params;
+			for (i = 0; i < req->num_params; i++)
+				param[i] = req->params[i];
+			mutex_unlock(&teegris_supp.mutex);
+			return 0;
+		}
+		reinit_completion(&teegris_supp.req_added);
+		mutex_unlock(&teegris_supp.mutex);
+
+		ret = wait_for_completion_interruptible(&teegris_supp.req_added);
+		if (ret)
+			return ret;
+	}
+}
+
+static int teegris_supp_send(struct tee_context *ctx __always_unused,
+			     u32 ret, u32 num_params,
+			     struct tee_param *param)
+{
+	struct teegris_supp_req *req;
+	u32 i;
+
+	mutex_lock(&teegris_supp.mutex);
+	req = teegris_supp.cur;
+	if (!req) {
+		mutex_unlock(&teegris_supp.mutex);
+		return -EINVAL;
+	}
+	teegris_supp.cur = NULL;
+	req->ret = ret;
+	for (i = 0; i < req->num_params && i < num_params; i++)
+		req->params[i] = param[i];
+	complete(&req->c);
+	mutex_unlock(&teegris_supp.mutex);
+	return 0;
+}
 
 static void teegris_shm_release_cb(void *data)
 {
@@ -801,10 +913,30 @@ static const struct tee_desc teegris_desc = {
 	.owner = THIS_MODULE,
 };
 
+static const struct tee_driver_ops teegris_supp_ops = {
+	.get_version = teegris_get_version,
+	.open = teegris_supp_open,
+	.release = teegris_supp_release,
+	.supp_recv = teegris_supp_recv,
+	.supp_send = teegris_supp_send,
+};
+
+static const struct tee_desc teegris_supp_desc = {
+	.name = "teegris-supp",
+	.ops = &teegris_supp_ops,
+	.owner = THIS_MODULE,
+	.flags = TEE_DESC_PRIVILEGED,
+};
+
 static int __init teegris_init(void)
 {
 	struct tee_shm_pool *pool;
+	struct tee_shm_pool *supp_pool;
 	int ret;
+
+	mutex_init(&teegris_supp.mutex);
+	init_completion(&teegris_supp.req_added);
+	INIT_LIST_HEAD(&teegris_supp.reqs);
 
 	ret = teegris_transport_init();
 	if (ret)
@@ -830,13 +962,46 @@ static int __init teegris_init(void)
 		return ret;
 	}
 
-	pr_info("registered TEEgris TEE device (%s)\n",
-		dev_name(&teegris_teedev->dev));
+	supp_pool = kzalloc_obj(*supp_pool);
+	if (!supp_pool) {
+		tee_device_unregister(teegris_teedev);
+		teegris_teedev = NULL;
+		return -ENOMEM;
+	}
+	supp_pool->ops = &teegris_pool_ops;
+
+	teegris_supp_teedev = tee_device_alloc(&teegris_supp_desc, NULL,
+					       supp_pool, NULL);
+	if (IS_ERR(teegris_supp_teedev)) {
+		ret = PTR_ERR(teegris_supp_teedev);
+		teegris_supp_teedev = NULL;
+		kfree(supp_pool);
+		tee_device_unregister(teegris_teedev);
+		teegris_teedev = NULL;
+		return ret;
+	}
+
+	ret = tee_device_register(teegris_supp_teedev);
+	if (ret) {
+		tee_device_unregister(teegris_supp_teedev);
+		teegris_supp_teedev = NULL;
+		tee_device_unregister(teegris_teedev);
+		teegris_teedev = NULL;
+		return ret;
+	}
+
+	pr_info("registered TEEgris TEE devices (%s, %s)\n",
+		dev_name(&teegris_teedev->dev),
+		dev_name(&teegris_supp_teedev->dev));
 	return 0;
 }
 
 static void __exit teegris_exit(void)
 {
+	if (teegris_supp_teedev) {
+		tee_device_unregister(teegris_supp_teedev);
+		teegris_supp_teedev = NULL;
+	}
 	if (teegris_teedev) {
 		tee_device_unregister(teegris_teedev);
 		teegris_teedev = NULL;
