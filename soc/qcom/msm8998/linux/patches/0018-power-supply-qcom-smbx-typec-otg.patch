@@ -1,0 +1,195 @@
+diff --git a/drivers/power/supply/qcom_smbx.c b/drivers/power/supply/qcom_smbx.c
+index 8c6b7c46b..87276db9e 100644
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -12,6 +12,7 @@
+ #include <linux/devm-helpers.h>
+ #include <linux/iio/consumer.h>
+ #include <linux/interrupt.h>
++#include <linux/delay.h>
+ #include <linux/kernel.h>
+ #include <linux/minmax.h>
+ #include <linux/module.h>
+@@ -21,6 +22,7 @@
+ #include <linux/power_supply.h>
+ #include <linux/regmap.h>
+ #include <linux/types.h>
++#include <linux/usb/role.h>
+ #include <linux/workqueue.h>
+ 
+ /* clang-format off */
+@@ -101,6 +103,14 @@
+ #define USBIN_LT_3P6V_RT_STS_BIT			BIT(1)
+ #define USBIN_COLLAPSE_RT_STS_BIT			BIT(0)
+ 
++#define CMD_OTG						0x140
++#define OTG_EN_BIT					BIT(0)
++#define OTG_CURRENT_LIMIT_CFG				0x152
++#define OTG_CURRENT_LIMIT_MASK				GENMASK(2, 0)
++#define OTG_STAT_1					0x106
++#define OTG_STAT_2					0x108
++#define OTG_INT_RT_STS					0x110
++
+ #define OTG_CFG						0x153
+ #define OTG_RESERVED_MASK				GENMASK(7, 6)
+ #define DIS_OTG_ON_TLIM_BIT				BIT(5)
+@@ -399,8 +409,13 @@ struct smb_chip {
+ 
+ 	struct delayed_work status_change_work;
+ 	int cable_irq;
++	int typec_irq;
+ 	bool wakeup_enabled;
+ 
++	struct usb_role_switch *role_sw;
++	enum usb_role cur_role;
++	bool vbus_on;
++
+ 	struct iio_channel *usb_in_i_chan;
+ 	struct iio_channel *usb_in_v_chan;
+ 
+@@ -552,6 +567,109 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
+ 			    val_raw);
+ }
+ 
++static void smb_set_otg_vbus(struct smb_chip *chip, bool enable)
++{
++	int rc;
++
++	if (chip->vbus_on == enable)
++		return;
++
++	if (enable) {
++		regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
++				   CHARGING_ENABLE_CMD_BIT, 0);
++		regmap_update_bits(chip->regmap, chip->base + OTG_CURRENT_LIMIT_CFG,
++				   OTG_CURRENT_LIMIT_MASK, 0x02);
++		regmap_update_bits(chip->regmap, chip->base + CMD_OTG,
++				   OTG_EN_BIT, 0);
++		rc = regmap_update_bits(chip->regmap, chip->base + CMD_OTG,
++					OTG_EN_BIT, OTG_EN_BIT);
++	} else {
++		rc = regmap_update_bits(chip->regmap, chip->base + CMD_OTG,
++					OTG_EN_BIT, 0);
++		regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
++				   CHARGING_ENABLE_CMD_BIT,
++				   CHARGING_ENABLE_CMD_BIT);
++	}
++	if (rc < 0) {
++		dev_err(chip->dev, "failed to set OTG VBUS %d: %d\n", enable, rc);
++		return;
++	}
++	chip->vbus_on = enable;
++}
++
++static void smb_update_typec_role(struct smb_chip *chip)
++{
++	unsigned int s1 = 0, s2 = 0, s4 = 0;
++	enum usb_role role = USB_ROLE_NONE;
++	bool vbus = false;
++	int rc;
++
++	if (!chip->role_sw)
++		return;
++
++	rc = regmap_read(chip->regmap, chip->base + TYPE_C_STATUS_1, &s1);
++	if (rc < 0)
++		return;
++	rc = regmap_read(chip->regmap, chip->base + TYPE_C_STATUS_2, &s2);
++	if (rc < 0)
++		return;
++	rc = regmap_read(chip->regmap, chip->base + TYPE_C_STATUS_4, &s4);
++	if (rc < 0)
++		return;
++
++	if ((s4 & CC_ATTACHED_BIT) &&
++	    (s2 & (DFP_RD_OPEN_BIT | DFP_RD_RA_VCONN_BIT))) {
++		role = USB_ROLE_HOST;
++		vbus = true;
++	} else if ((s4 & CC_ATTACHED_BIT) && (s1 & UFP_TYPEC_MASK)) {
++		role = USB_ROLE_DEVICE;
++	}
++
++	if (role == chip->cur_role && vbus == chip->vbus_on)
++		return;
++
++	dev_info(chip->dev, "typec: s1=0x%02x s2=0x%02x s4=0x%02x orient=%s role=%s vbus=%d\n",
++		 s1, s2, s4,
++		 (s4 & CC_ORIENTATION_BIT) ? "cc2" : "cc1",
++		 usb_role_string(role), vbus);
++
++	if (!vbus)
++		smb_set_otg_vbus(chip, false);
++	usb_role_switch_set_role(chip->role_sw, role);
++	if (vbus) {
++		unsigned int os1 = 0, os2 = 0, ort = 0, ocl = 0;
++
++		smb_set_otg_vbus(chip, true);
++		msleep(50);
++		regmap_read(chip->regmap, chip->base + OTG_STAT_1, &os1);
++		regmap_read(chip->regmap, chip->base + OTG_STAT_2, &os2);
++		regmap_read(chip->regmap, chip->base + OTG_INT_RT_STS, &ort);
++		regmap_read(chip->regmap, chip->base + OTG_CURRENT_LIMIT_CFG, &ocl);
++		regmap_read(chip->regmap, chip->base + TYPE_C_STATUS_4, &s4);
++		dev_info(chip->dev,
++			 "typec: otg st1=0x%02x st2=0x%02x rt=0x%02x ilim=0x%02x s4=0x%02x\n",
++			 os1, os2, ort, ocl, s4);
++	}
++	chip->cur_role = role;
++}
++
++static irqreturn_t smb_handle_typec_change(int irq, void *data)
++{
++	struct smb_chip *chip = data;
++
++	schedule_delayed_work(&chip->status_change_work, msecs_to_jiffies(20));
++	return IRQ_HANDLED;
++}
++
++static void smb_put_role_sw(void *data)
++{
++	struct smb_chip *chip = data;
++
++	smb_set_otg_vbus(chip, false);
++	usb_role_switch_put(chip->role_sw);
++	chip->role_sw = NULL;
++}
++
+ static void smb_status_change_work(struct work_struct *work)
+ {
+ 	unsigned int charger_type, current_ua;
+@@ -561,6 +679,8 @@ static void smb_status_change_work(struct work_struct *work)
+ 
+ 	chip = container_of(work, struct smb_chip, status_change_work.work);
+ 
++	smb_update_typec_role(chip);
++
+ 	smb_get_prop_usb_online(chip, &usb_online);
+ 	if (!usb_online)
+ 		return;
+@@ -1081,6 +1201,26 @@ static int smb_probe(struct platform_device *pdev)
+ 	if (rc < 0)
+ 		return rc;
+ 
++	{
++		struct device_node *sw_np;
++
++		sw_np = of_parse_phandle(chip->dev->of_node, "usb-role-switch", 0);
++		if (sw_np) {
++			chip->role_sw = usb_role_switch_find_by_fwnode(&sw_np->fwnode);
++			of_node_put(sw_np);
++			if (!chip->role_sw)
++				return -EPROBE_DEFER;
++			chip->cur_role = USB_ROLE_NONE;
++			rc = devm_add_action_or_reset(chip->dev, smb_put_role_sw, chip);
++			if (rc)
++				return rc;
++			rc = smb_init_irq(chip, &chip->typec_irq, "type-c-change",
++					  smb_handle_typec_change);
++			if (rc < 0)
++				return rc;
++		}
++	}
++
+ 	devm_device_init_wakeup(chip->dev);
+ 
+ 	rc = devm_pm_set_wake_irq(chip->dev, chip->cable_irq);
