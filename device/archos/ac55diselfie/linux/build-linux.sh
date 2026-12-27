@@ -63,6 +63,19 @@ for patch in "$ROOT"/soc/qcom/linux/patches/*.patch \
 	fi
 done
 
+# Shared in-tree driver from global/drivers/iio/common/qcom_smgr.
+mkdir -p "$KERNEL/drivers/iio/common/qcom_smgr"
+cp "$ROOT"/global/drivers/iio/common/qcom_smgr/* \
+   "$KERNEL/drivers/iio/common/qcom_smgr/"
+if ! grep -q 'qcom_smgr/Kconfig' "$KERNEL/drivers/iio/common/Kconfig"; then
+	sed -i '/ms_sensors\/Kconfig/a source "drivers/iio/common/qcom_smgr/Kconfig"' \
+		"$KERNEL/drivers/iio/common/Kconfig"
+fi
+if ! grep -q 'qcom_smgr/' "$KERNEL/drivers/iio/common/Makefile"; then
+	sed -i '/ms_sensors\//a obj-y += qcom_smgr/' \
+		"$KERNEL/drivers/iio/common/Makefile"
+fi
+
 $KBUILD defconfig
 CONF_TMP=$(mktemp -d)
 "$KERNEL/scripts/kconfig/merge_config.sh" -m -O "$CONF_TMP" \

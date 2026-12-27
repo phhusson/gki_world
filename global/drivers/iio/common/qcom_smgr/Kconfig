@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Qualcomm Sensor Registry (SNS_REG2) and Sensor Manager (SNS_SMGR) drivers
+#
+
+menu "Qualcomm Sensor Core (SSC) drivers"
+
+config QCOM_SNS_REG
+	tristate "Qualcomm Sensor Registry (SNS_REG2) QRTR server"
+	depends on QRTR
+	select FW_LOADER
+	help
+	  Serves the Qualcomm sensor registry file (sns.reg) over QRTR
+	  (QMI service ID 271, SNS_REG2) to the ADSP/SLPI Sensor Island
+	  so it can initialize physical sensors and bring up SNS_SMGR.
+
+config QCOM_SMGR
+	tristate "Qualcomm Sensor Manager (SNS_SMGR) IIO driver"
+	depends on QRTR && IIO
+	help
+	  Connects to the Qualcomm Sensor Manager (QMI service ID 256,
+	  SNS_SMGR) over QRTR and exposes discovered accelerometer,
+	  gyroscope, magnetometer, proximity, ambient light, hall effect,
+	  and temperature sensors as standard Linux IIO devices.
+
+endmenu
