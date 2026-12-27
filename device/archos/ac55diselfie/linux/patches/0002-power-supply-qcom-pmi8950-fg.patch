@@ -121,7 +121,7 @@ new file mode 100644
 index 000000000..000000000
 --- /dev/null
 +++ b/drivers/power/supply/qcom-pmi8950-fg.c
-@@ -0,0 +1,1364 @@
+@@ -0,0 +1,1489 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal battery gauge and charger status for the PMI8950 PMIC
@@ -279,7 +279,17 @@ index 000000000..000000000
 +#define PMI8950_USB_USBIN_UV		BIT(0)
 +#define PMI8950_USB_USBIN_SRC_DET	BIT(2)
 +#define PMI8950_USB_CMD_IL		0x40
++#define PMI8950_USB_USBIN_HC_MODE	BIT(0)	/* 1 = HC (IL_CFG), 0 = USB51 */
++#define PMI8950_USB_USB51_500MA		BIT(1)	/* 1 = 500 mA, 0 = 100 mA */
++#define PMI8950_USB_ICL_OVERRIDE	BIT(2)	/* 1 = SW controls ICL */
 +#define PMI8950_USB_USBIN_SUSPEND	BIT(4)
++#define PMI8950_USB_IL_CFG		0xf2	/* SEC_ACCESS-protected; mask 0x1f */
++#define PMI8950_USB_IL_MASK		0x1f
++
++#define PMI8950_MISC_PID		0x16
++#define PMI8950_MISC_RT_STS		0x10
++#define PMI8950_MISC_POWER_OK		BIT(0)
++#define PMI8950_MISC_WDOG_TIMEOUT	BIT(2)
 +
 +#define FG_ADDR(pid, reg)		(((pid) << 8) | (reg))
 +
@@ -1024,6 +1034,76 @@ index 000000000..000000000
 +	return ret;
 +}
 +
++static int fg_get_usb_icl_ma(struct pmi8950_fg *fg, int *ma)
++{
++	u8 cmd_il, il_cfg;
++	int ret;
++
++	ret = fg_read(fg, FG_ADDR(PMI8950_USB_PID, PMI8950_USB_CMD_IL),
++		      &cmd_il);
++	if (ret)
++		return ret;
++
++	if (cmd_il & PMI8950_USB_USBIN_HC_MODE) {
++		ret = fg_read(fg, FG_ADDR(PMI8950_USB_PID, PMI8950_USB_IL_CFG),
++			      &il_cfg);
++		if (ret)
++			return ret;
++		il_cfg &= PMI8950_USB_IL_MASK;
++		if (il_cfg >= ARRAY_SIZE(pmi8950_fcc_ma))
++			return -ENODATA;
++		*ma = pmi8950_fcc_ma[il_cfg];
++	} else if (cmd_il & PMI8950_USB_USB51_500MA) {
++		*ma = 500;
++	} else {
++		*ma = 100;
++	}
++	return 0;
++}
++
++static int fg_set_usb_icl_ma(struct pmi8950_fg *fg, int ma)
++{
++	u8 cmd_il, reg;
++	int i, ret;
++
++	if (ma < 100)
++		return -EINVAL;
++
++	ret = fg_read(fg, FG_ADDR(PMI8950_USB_PID, PMI8950_USB_CMD_IL),
++		      &cmd_il);
++	if (ret)
++		return ret;
++
++	if (ma <= 100) {
++		cmd_il &= ~(PMI8950_USB_USBIN_HC_MODE | PMI8950_USB_USB51_500MA);
++		cmd_il |= PMI8950_USB_ICL_OVERRIDE;
++	} else if (ma <= 500) {
++		cmd_il &= ~PMI8950_USB_USBIN_HC_MODE;
++		cmd_il |= PMI8950_USB_USB51_500MA | PMI8950_USB_ICL_OVERRIDE;
++	} else {
++		if (ma > pmi8950_fcc_ma[ARRAY_SIZE(pmi8950_fcc_ma) - 1])
++			return -EINVAL;
++		i = 0;
++		for (int j = 1; j < ARRAY_SIZE(pmi8950_fcc_ma); j++) {
++			if (pmi8950_fcc_ma[j] <= ma)
++				i = j;
++		}
++		ret = fg_read(fg, FG_ADDR(PMI8950_USB_PID, PMI8950_USB_IL_CFG),
++			      &reg);
++		if (ret)
++			return ret;
++		ret = fg_sec_write(fg, PMI8950_USB_PID, PMI8950_USB_IL_CFG,
++				   (reg & ~PMI8950_USB_IL_MASK) | i);
++		if (ret)
++			return ret;
++		cmd_il &= ~PMI8950_USB_USB51_500MA;
++		cmd_il |= PMI8950_USB_USBIN_HC_MODE | PMI8950_USB_ICL_OVERRIDE;
++	}
++
++	return fg_write(fg, FG_ADDR(PMI8950_USB_PID, PMI8950_USB_CMD_IL),
++			cmd_il);
++}
++
 +static int fg_get_vfloat_mv(struct pmi8950_fg *fg, int *mv)
 +{
 +	u8 reg;
@@ -1295,7 +1375,7 @@ index 000000000..000000000
 +{
 +	struct pmi8950_fg *fg = power_supply_get_drvdata(psy);
 +	bool online;
-+	int ret;
++	int ma, ret;
 +
 +	mutex_lock(&fg->lock);
 +	switch (psp) {
@@ -1305,11 +1385,43 @@ index 000000000..000000000
 +		if (!ret)
 +			val->intval = online ? 1 : 0;
 +		break;
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		ret = fg_get_usb_icl_ma(fg, &ma);
++		if (!ret)
++			val->intval = ma * 1000;
++		break;
 +	default:
 +		ret = -EINVAL;
 +	}
 +	mutex_unlock(&fg->lock);
 +	return ret;
++}
++
++static int fg_usb_set_property(struct power_supply *psy,
++			       enum power_supply_property psp,
++			       const union power_supply_propval *val)
++{
++	struct pmi8950_fg *fg = power_supply_get_drvdata(psy);
++	int ret;
++
++	mutex_lock(&fg->lock);
++	switch (psp) {
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		ret = fg_set_usb_icl_ma(fg, val->intval / 1000);
++		break;
++	default:
++		ret = -EINVAL;
++	}
++	mutex_unlock(&fg->lock);
++	if (!ret)
++		power_supply_changed(psy);
++	return ret;
++}
++
++static int fg_usb_property_is_writeable(struct power_supply *psy,
++					enum power_supply_property psp)
++{
++	return psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT;
 +}
 +
 +static const enum power_supply_property pmi8950_battery_props[] = {
@@ -1331,6 +1443,7 @@ index 000000000..000000000
 +static const enum power_supply_property pmi8950_usb_props[] = {
 +	POWER_SUPPLY_PROP_ONLINE,
 +	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 +};
 +
 +static const struct power_supply_desc pmi8950_battery_desc = {
@@ -1352,6 +1465,8 @@ index 000000000..000000000
 +	.properties = pmi8950_usb_props,
 +	.num_properties = ARRAY_SIZE(pmi8950_usb_props),
 +	.get_property = fg_usb_get_property,
++	.set_property = fg_usb_set_property,
++	.property_is_writeable = fg_usb_property_is_writeable,
 +};
 +
 +/*
@@ -1436,8 +1551,11 @@ index 000000000..000000000
 +		dev_err(&pdev->dev, "FG profile programming failed: %d\n", ret);
 +	mutex_unlock(&fg->lock);
 +
-+	/* Enable charging by default; userspace can still inhibit via sysfs. */
++	/* Enable charging and default USB ICL to 500 mA; userspace can override. */
 +	mutex_lock(&fg->lock);
++	ret = fg_set_usb_icl_ma(fg, 500);
++	if (ret)
++		dev_err(&pdev->dev, "failed to set default USB ICL: %d\n", ret);
 +	ret = fg_set_charge_enabled(fg, true);
 +	if (ret)
 +		dev_err(&pdev->dev, "failed to enable charging by default: %d\n",
@@ -1455,15 +1573,22 @@ index 000000000..000000000
 +	    !fg_read(fg, FG_ADDR(PMI8950_CHGR_PID, PMI8950_CHGR_TCC_CFG),
 +		     &tcc)) {
 +		int mv = vfloat_reg_to_mv(vfloat & PMI8950_CHGR_VFLOAT_MASK);
++		int icl_ma = -1;
++		u8 misc_rt = 0;
 +
++		fg_get_usb_icl_ma(fg, &icl_ma);
++		fg_read(fg, FG_ADDR(PMI8950_MISC_PID, PMI8950_MISC_RT_STS),
++			&misc_rt);
 +		dev_info(&pdev->dev,
-+			 "charger state: enabled=%d fcc=%dmA vfloat=%dmV iterm=%dmA\n",
-+			 !(cmd_chg & PMI8950_BATIF_EN_BAT_CHG),
++			 "charger state: enabled=%d icl=%dmA fcc=%dmA vfloat=%dmV iterm=%dmA power_ok=%d wd_timeout=%d\n",
++			 !(cmd_chg & PMI8950_BATIF_EN_BAT_CHG), icl_ma,
 +			 (fcc & PMI8950_CHGR_FCC_MASK) < ARRAY_SIZE(pmi8950_fcc_ma) ?
 +				pmi8950_fcc_ma[fcc & PMI8950_CHGR_FCC_MASK] : -1,
-+				mv < 0 ? -1 : mv,
-+				(tcc & PMI8950_CHGR_TCC_MASK) < ARRAY_SIZE(pmi8950_iterm_ma) ?
-+				pmi8950_iterm_ma[tcc & PMI8950_CHGR_TCC_MASK] : -1);
++			 mv < 0 ? -1 : mv,
++			 (tcc & PMI8950_CHGR_TCC_MASK) < ARRAY_SIZE(pmi8950_iterm_ma) ?
++				pmi8950_iterm_ma[tcc & PMI8950_CHGR_TCC_MASK] : -1,
++			 !!(misc_rt & PMI8950_MISC_POWER_OK),
++			 !!(misc_rt & PMI8950_MISC_WDOG_TIMEOUT));
 +	}
 +	mutex_unlock(&fg->lock);
 +	return 0;
