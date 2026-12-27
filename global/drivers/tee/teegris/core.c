@@ -55,6 +55,7 @@ struct teegris_session {
 	struct sock_desc *sock;
 	struct mutex lock;
 	u32 serial;
+	u32 last_op_serial;
 	void *ta_buf;
 	u32 ta_shm_id;
 	struct teegris_shm_wait ta_wait;
@@ -615,6 +616,7 @@ static int teegris_invoke_func(struct tee_context *ctx,
 
 	mutex_lock(&sess->lock);
 	req.base.cmd = CMD_INVOKE_COMMAND;
+	sess->last_op_serial = sess->serial;
 	req.base.serial = sess->serial++;
 	ret = teegris_transact(sess->sock, &req, sizeof(req),
 			       &rep, sizeof(rep));
@@ -628,6 +630,34 @@ static int teegris_invoke_func(struct tee_context *ctx,
 	arg->ret = rep.base.result;
 	arg->ret_origin = rep.base.origin;
 	teegris_decode_params(&rep.op, param, arg->num_params);
+	return 0;
+}
+
+static int teegris_cancel_req(struct tee_context *ctx,
+			      u32 cancel_id __always_unused, u32 session)
+{
+	struct teegris_ctx *tctx = ctx->data;
+	struct teegris_session *sess;
+	struct cmd_cancellation req = {};
+	struct cmd_reply rep;
+	int ret;
+
+	sess = xa_load(&tctx->sessions, session);
+	if (!sess)
+		return -EINVAL;
+
+	mutex_lock(&sess->lock);
+	req.base.cmd = CMD_CANCELLATION;
+	req.base.serial = sess->serial++;
+	req.op_serial = sess->last_op_serial;
+	ret = teegris_transact(sess->sock, &req, sizeof(req),
+			       &rep, sizeof(rep));
+	mutex_unlock(&sess->lock);
+
+	if (ret)
+		return ret;
+	if (rep.result)
+		return -EIO;
 	return 0;
 }
 
@@ -760,6 +790,7 @@ static const struct tee_driver_ops teegris_ops = {
 	.open_session = teegris_open_session,
 	.close_session = teegris_close_session,
 	.invoke_func = teegris_invoke_func,
+	.cancel_req = teegris_cancel_req,
 	.shm_register = teegris_shm_register_dyn,
 	.shm_unregister = teegris_shm_unregister_dyn,
 };

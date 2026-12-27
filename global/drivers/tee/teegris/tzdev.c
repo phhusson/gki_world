@@ -53,7 +53,6 @@
 #include "tz_uiwsock.h"
 #include "tzdev.h"
 #include "tzlog.h"
-#include "umem.h"
 
 MODULE_AUTHOR("Jaemin Ryu <jm77.ryu@samsung.com>");
 MODULE_AUTHOR("Vasily Leonenko <v.leonenko@samsung.com>");
@@ -321,12 +320,6 @@ int tzdev_run_init_sequence(void)
 			ret = -ESHUTDOWN;
 			goto out;
 		}
-
-		if (tzdev_umem_register()) {
-			tzdev_print(0, "tzdev_umem_register() failed\n");
-			ret = -ESHUTDOWN;
-			goto out;
-		}
 	}
 out:
 	if (ret == -ESHUTDOWN) {
@@ -342,65 +335,6 @@ struct tzdev_shmem {
 	struct list_head link;
 	unsigned int id;
 };
-
-static int tzdev_register_shared_memory(struct file *filp, unsigned long arg)
-{
-	int ret;
-	struct tzdev_shmem *shmem;
-	struct tzdev_fd_data *data = filp->private_data;
-	struct tzio_mem_register_tzdev __user *argp =
-			(struct tzio_mem_register_tzdev __user *)arg;
-	struct tzio_mem_register_tzdev s;
-
-	if (copy_from_user(&s, argp, sizeof(struct tzio_mem_register_tzdev)))
-		return -EFAULT;
-
-	shmem = kzalloc(sizeof(struct tzdev_shmem), GFP_KERNEL);
-	if (!shmem) {
-		tzdev_print(0, "Failed to allocate shmem structure\n");
-		return -ENOMEM;
-	}
-
-	ret = tzdev_mem_register_user_pages((void *)(uintptr_t)s.ptr,
-					    s.size, s.write);
-	if (ret < 0) {
-		kfree(shmem);
-		return ret;
-	}
-
-	INIT_LIST_HEAD(&shmem->link);
-	shmem->id = ret;
-
-	spin_lock(&data->shmem_list_lock);
-	list_add(&shmem->link, &data->shmem_list);
-	spin_unlock(&data->shmem_list_lock);
-
-	return shmem->id;
-}
-
-static int tzdev_release_shared_memory(struct file *filp, unsigned int id)
-{
-	struct tzdev_shmem *shmem;
-	struct tzdev_fd_data *data = filp->private_data;
-	unsigned int found = 0;
-
-	spin_lock(&data->shmem_list_lock);
-	list_for_each_entry(shmem, &data->shmem_list, link) {
-		if (shmem->id == id) {
-			list_del(&shmem->link);
-			found = 1;
-			break;
-		}
-	}
-	spin_unlock(&data->shmem_list_lock);
-
-	if (!found)
-		return -EINVAL;
-
-	kfree(shmem);
-
-	return tzdev_mem_release_user(id);
-}
 
 static int tzdev_get_sysconf(struct file *filp, unsigned long arg)
 {
@@ -497,10 +431,6 @@ static long tzdev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	switch (cmd) {
 	case TZIO_GET_SYSCONF:
 		return tzdev_get_sysconf(filp, arg);
-	case TZIO_MEM_REGISTER_TZDEV:
-		return tzdev_register_shared_memory(filp, arg);
-	case TZIO_MEM_RELEASE_TZDEV:
-		return tzdev_release_shared_memory(filp, arg);
 	case TZIO_BOOST_CONTROL:
 		return tzdev_boost_control(filp, arg);
 	default:

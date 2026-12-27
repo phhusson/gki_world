@@ -35,131 +35,60 @@
 #define IOBUF_SIZE	0x20000c
 #define POWER_CTRL_PATH	"/proc/fpdevctrl"
 
-/* TEEgris /dev/tziwsock & /dev/tziwshmem ioctls */
-#define TZ_IOC_MAGIC		'c'
-#define TZIO_MEM_REGISTER	_IOW(TZ_IOC_MAGIC, 120, struct tzio_mem_register)
-#define TZIO_UIWSOCK_CONNECT	_IOW(TZ_IOC_MAGIC, 130, int)
-#define TZIO_UIWSOCK_SEND	_IOW(TZ_IOC_MAGIC, 132, int)
-#define TZIO_UIWSOCK_RECV	_IOWR(TZ_IOC_MAGIC, 133, int)
+/* Standard Linux TEE subsystem (/dev/tee0) ioctls */
+#define TEE_IOC_MAGIC			0xa4
+#define TEE_IOCTL_UUID_LEN		16
+#define TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT	7
 
-struct tzio_mem_register {
-	uint64_t size;
-	uint32_t write;
-} __attribute__((packed));
-
-struct tz_uiwsock_connection {
-	char name[256];
+struct tee_ioctl_param {
+	uint64_t attr;
+	uint64_t a;
+	uint64_t b;
+	uint64_t c;
 };
 
-struct tz_uiwsock_data {
-	uint64_t buffer;
-	uint64_t size;
+struct tee_ioctl_open_session_arg {
+	uint8_t uuid[TEE_IOCTL_UUID_LEN];
+	uint8_t clnt_uuid[TEE_IOCTL_UUID_LEN];
+	uint32_t clnt_login;
+	uint32_t cancel_id;
+	uint32_t session;
+	uint32_t ret;
+	uint32_t ret_origin;
+	uint32_t num_params;
+	struct tee_ioctl_param params[];
+};
+
+struct tee_ioctl_invoke_arg {
+	uint32_t func;
+	uint32_t session;
+	uint32_t cancel_id;
+	uint32_t ret;
+	uint32_t ret_origin;
+	uint32_t num_params;
+	struct tee_ioctl_param params[];
+};
+
+struct tee_ioctl_close_session_arg {
+	uint32_t session;
+};
+
+struct tee_ioctl_shm_register_data {
+	uint64_t addr;
+	uint64_t length;
 	uint32_t flags;
-} __attribute__((packed));
-
-struct tz_uuid {
-	uint32_t time_low;
-	uint16_t time_mid;
-	uint16_t time_hi_and_version;
-	uint8_t clock_seq_and_node[8];
-} __attribute__((packed));
-
-struct shared_buffer_description {
-	uint32_t offset;
-	uint32_t size;
-	uint32_t id;
-} __attribute__((packed));
-
-struct entry_point_params {
-	union {
-		struct shared_buffer_description shmem;
-		struct { uint32_t a, b; } val;
-	};
-} __attribute__((packed));
-
-struct tee_operation {
-	uint32_t tee_param_types;
-	struct entry_point_params tee_params[4];
-} __attribute__((packed));
-
-struct cmd_request {
-	uint32_t cmd;
-	uint32_t serial;
-} __attribute__((packed));
-
-struct cmd_reply {
-	struct cmd_request base;
-	uint32_t result;
-	uint32_t origin;
-} __attribute__((packed));
-
-struct cmd_reply_initialize_context {
-	struct cmd_reply base;
-	uint32_t ctx_id;
-	uint32_t group_id;
-} __attribute__((packed));
-
-struct cmd_set_shmem_rights {
-	struct cmd_request base;
-	struct shared_buffer_description buf_desc;
-} __attribute__((packed));
-
-struct cmd_prepare_session {
-	struct cmd_request base;
-	struct tz_uuid ta_uuid;
-	uint32_t ctx_id;
-	struct shared_buffer_description buf_desc;
-} __attribute__((packed));
-
-struct cmd_open_session {
-	struct cmd_request base;
-	uint32_t conn_meth;
-	char conn_data[17];
-	uint32_t fips_enabled;
-	struct tee_operation op;
-	uint64_t cancel_time;
-} __attribute__((packed));
-
-struct cmd_reply_open_session {
-	struct cmd_reply base;
-	struct tz_uuid session_id;
-	struct tee_operation op;
-} __attribute__((packed));
-
-struct cmd_invoke_command {
-	struct cmd_request base;
-	uint32_t tee_cmd_id;
-	struct tee_operation op;
-	uint64_t cancel_time;
-} __attribute__((packed));
-
-struct cmd_reply_invoke_command {
-	struct cmd_reply base;
-	struct tee_operation op;
-} __attribute__((packed));
-
-struct cmd_set_cluster {
-	struct cmd_request base;
-	uint32_t cluster;
-} __attribute__((packed));
-
-enum {
-	CMD_INITIALIZE_CONTEXT = 1,
-	CMD_FINALIZE_CONTEXT = 2,
-	CMD_SET_SHMEM_RIGHTS = 3,
-	CMD_PREPARE_SESSION = 4,
-	CMD_OPEN_SESSION = 5,
-	CMD_CLOSE_SESSION = 6,
-	CMD_INVOKE_COMMAND = 7,
-	CMD_SET_CLUSTER = 8,
-	CMD_REPLY_INITIALIZE_CONTEXT = 12,
-	CMD_REPLY_FINALIZE_CONTEXT = 13,
-	CMD_REPLY_PREPARE_SESSION = 14,
-	CMD_REPLY_SET_SHMEM_RIGHTS = 15,
-	CMD_REPLY_OPEN_SESSION = 16,
-	CMD_REPLY_CLOSE_SESSION = 17,
-	CMD_REPLY_INVOKE_COMMAND = 18,
+	int32_t id;
 };
+
+struct tee_ioctl_buf_data {
+	uint64_t buf_ptr;
+	uint64_t buf_len;
+};
+
+#define TEE_IOC_OPEN_SESSION	_IOR(TEE_IOC_MAGIC, 2, struct tee_ioctl_buf_data)
+#define TEE_IOC_INVOKE		_IOR(TEE_IOC_MAGIC, 3, struct tee_ioctl_buf_data)
+#define TEE_IOC_CLOSE_SESSION	_IOR(TEE_IOC_MAGIC, 5, struct tee_ioctl_close_session_arg)
+#define TEE_IOC_SHM_REGISTER	_IOWR(TEE_IOC_MAGIC, 9, struct tee_ioctl_shm_register_data)
 
 enum {
 	TA_CMD_PREPARE = 1,
@@ -173,8 +102,8 @@ enum {
 	TA_CMD_TYPE_CHECK = 16,
 };
 
-static int g_ctxfd = -1, g_sesfd = -1, g_iobuf_id = -1;
-static uint32_t g_ctx_serial, g_ses_serial, g_ctx_id;
+static int g_teefd = -1, g_shmfd = -1, g_iobuf_id = -1;
+static uint32_t g_session;
 static uint8_t *g_iobuf;
 
 static uint8_t *calib_buf;
@@ -242,280 +171,128 @@ static int save_file(const char *path, const uint8_t *buf, size_t len)
 	return 0;
 }
 
-static int transact(int fd, const char *tag, const void *req, size_t req_len,
-		    void *rep, size_t rep_len)
-{
-	struct tz_uiwsock_data d = {
-		.buffer = (uint64_t)(uintptr_t)req,
-		.size = req_len,
-		.flags = 0,
-	};
-
-	if (ioctl(fd, TZIO_UIWSOCK_SEND, &d) < 0) {
-		fprintf(stderr, "%s: send: %s\n", tag, strerror(errno));
-		return -1;
-	}
-	memset(rep, 0, rep_len);
-	d.buffer = (uint64_t)(uintptr_t)rep;
-	d.size = rep_len;
-	if (ioctl(fd, TZIO_UIWSOCK_RECV, &d) < 0) {
-		fprintf(stderr, "%s: recv: %s\n", tag, strerror(errno));
-		return -1;
-	}
-	return 0;
-}
-
-static int connect_iwd(const char *tag)
-{
-	struct tz_uiwsock_connection conn = {0};
-	int fd = open("/dev/tziwsock", O_RDWR);
-
-	if (fd < 0) {
-		perror("/dev/tziwsock");
-		return -1;
-	}
-	snprintf(conn.name, sizeof(conn.name), "socket://root_task_iwd_sock");
-	if (ioctl(fd, TZIO_UIWSOCK_CONNECT, &conn) < 0) {
-		fprintf(stderr, "%s connect: %s\n", tag, strerror(errno));
-		close(fd);
-		return -1;
-	}
-	return fd;
-}
+static void common_close(void);
 
 static int common_open(void)
 {
-	const struct tz_uuid uuid = {
-		0, 0, 0, { 0, 0, 0x46, 0x49, 0x4e, 0x47, 0x45, 0x52 }
+	/* 00000000-0000-0000-0000-46494e474552 ("FINGER") */
+	static const uint8_t uuid[TEE_IOCTL_UUID_LEN] = {
+		0, 0, 0, 0, 0, 0, 0, 0,
+		0, 0, 0x46, 0x49, 0x4e, 0x47, 0x45, 0x52
 	};
 	cpu_set_t cpuset;
-	uint8_t *ta_buf = NULL;
-	uint32_t ta_len = 0;
-	int mfd = -1, ifd = -1, ta_id = -1;
-	size_t ta_map_sz;
+	size_t map_sz = (IOBUF_SIZE + 4095) & ~4095ULL;
+	struct tee_ioctl_shm_register_data reg = {0};
+	uint8_t open_buf[sizeof(struct tee_ioctl_open_session_arg)] = {0};
+	struct tee_ioctl_open_session_arg *open_arg =
+		(struct tee_ioctl_open_session_arg *)open_buf;
+	struct tee_ioctl_buf_data bd;
 
 	CPU_ZERO(&cpuset);
 	CPU_SET(0, &cpuset);
 	(void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
 
-	if (!ta_path) {
-		ta_path = access(TA_DEFAULT_1, R_OK) == 0 ?
-			  TA_DEFAULT_1 : TA_DEFAULT_2;
-	}
-	ta_buf = malloc(0x200000);
-	if (!ta_buf)
-		return -1;
-	if (load_file(ta_path, ta_buf, 0x200000, &ta_len)) {
-		free(ta_buf);
+	g_teefd = open("/dev/tee0", O_RDWR);
+	if (g_teefd < 0) {
+		perror("/dev/tee0");
 		return -1;
 	}
-	ta_map_sz = (ta_len + 4095) & ~4095ULL;
-	printf("trustlet: %s (%u bytes)\n", ta_path, ta_len);
 
-	g_ctx_serial = 0;
-	g_ses_serial = 0;
-	g_ctxfd = connect_iwd("ctx");
-	if (g_ctxfd < 0)
-		goto err;
-
-	{
-		struct cmd_request req = { CMD_INITIALIZE_CONTEXT, g_ctx_serial++ };
-		struct cmd_reply_initialize_context rep;
-
-		if (transact(g_ctxfd, "init_ctx", &req, sizeof(req),
-			     &rep, sizeof(rep)) || rep.base.result) {
-			fprintf(stderr, "init_ctx failed: 0x%x\n",
-				rep.base.result);
-			goto err;
-		}
-		g_ctx_id = rep.ctx_id;
-	}
-
-	mfd = open("/dev/tziwshmem", O_RDWR);
-	if (mfd < 0) {
-		perror("/dev/tziwshmem");
+	g_iobuf = mmap(NULL, map_sz, PROT_READ | PROT_WRITE,
+		       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (g_iobuf == MAP_FAILED) {
+		perror("mmap(iobuf)");
+		g_iobuf = NULL;
 		goto err;
 	}
-	{
-		struct tzio_mem_register mr = { .size = ta_len, .write = 0 };
-		void *p;
 
-		ta_id = ioctl(mfd, TZIO_MEM_REGISTER, &mr);
-		if (ta_id < 0) {
-			perror("TZIO_MEM_REGISTER(ta)");
-			goto err;
-		}
-		p = mmap(NULL, ta_map_sz, PROT_READ | PROT_WRITE,
-			 MAP_SHARED, mfd, 0);
-		if (p == MAP_FAILED) {
-			perror("mmap(ta)");
-			goto err;
-		}
-		memcpy(p, ta_buf, ta_len);
-		munmap(p, ta_map_sz);
-	}
-	free(ta_buf);
-	ta_buf = NULL;
-
-	{
-		struct cmd_set_shmem_rights req = {
-			{ CMD_SET_SHMEM_RIGHTS, g_ctx_serial++ },
-			{ 0, ta_len, (uint32_t)ta_id }
-		};
-		struct cmd_reply rep;
-
-		if (transact(g_ctxfd, "setrights(ta)", &req, sizeof(req),
-			     &rep, sizeof(rep)) || rep.result) {
-			fprintf(stderr, "setrights(ta) failed: 0x%x\n",
-				rep.result);
-			goto err;
-		}
-	}
-
-	g_sesfd = connect_iwd("ses");
-	if (g_sesfd < 0)
-		goto err;
-
-	{
-		struct cmd_prepare_session req = {
-			{ CMD_PREPARE_SESSION, g_ses_serial++ },
-			uuid, g_ctx_id, { 0, ta_len, (uint32_t)ta_id }
-		};
-		struct cmd_reply rep;
-
-		if (transact(g_sesfd, "prepare_ses", &req, sizeof(req),
-			     &rep, sizeof(rep)) || rep.result) {
-			fprintf(stderr, "prepare_ses failed: 0x%x\n",
-				rep.result);
-			goto err;
-		}
-	}
-	close(mfd);
-	mfd = -1;
-
-	ifd = open("/dev/tziwshmem", O_RDWR);
-	if (ifd < 0) {
-		perror("/dev/tziwshmem(iobuf)");
+	reg.addr = (uintptr_t)g_iobuf;
+	reg.length = map_sz;
+	g_shmfd = ioctl(g_teefd, TEE_IOC_SHM_REGISTER, &reg);
+	if (g_shmfd < 0) {
+		perror("TEE_IOC_SHM_REGISTER(iobuf)");
 		goto err;
 	}
-	{
-		struct tzio_mem_register mr = { .size = IOBUF_SIZE, .write = 1 };
+	g_iobuf_id = reg.id;
 
-		g_iobuf_id = ioctl(ifd, TZIO_MEM_REGISTER, &mr);
-		if (g_iobuf_id < 0) {
-			perror("TZIO_MEM_REGISTER(iobuf)");
-			goto err;
-		}
-		g_iobuf = mmap(NULL, IOBUF_SIZE, PROT_READ | PROT_WRITE,
-			       MAP_SHARED, ifd, 0);
-		if (g_iobuf == MAP_FAILED) {
-			perror("mmap(iobuf)");
-			g_iobuf = NULL;
-			goto err;
-		}
-		close(ifd);
-		ifd = -1;
+	memcpy(open_arg->uuid, uuid, sizeof(uuid));
+	open_arg->clnt_login = 0; /* TEE_IOCTL_LOGIN_PUBLIC */
+	open_arg->num_params = 0;
+	bd.buf_ptr = (uintptr_t)open_arg;
+	bd.buf_len = sizeof(*open_arg);
+	if (ioctl(g_teefd, TEE_IOC_OPEN_SESSION, &bd) < 0) {
+		perror("TEE_IOC_OPEN_SESSION");
+		goto err;
 	}
-
-	{
-		struct cmd_set_shmem_rights req = {
-			{ CMD_SET_SHMEM_RIGHTS, g_ctx_serial++ },
-			{ 0, IOBUF_SIZE, (uint32_t)g_iobuf_id }
-		};
-		struct cmd_reply rep;
-
-		if (transact(g_ctxfd, "setrights(iobuf)", &req, sizeof(req),
-			     &rep, sizeof(rep)) || rep.result) {
-			fprintf(stderr, "setrights(iobuf) failed: 0x%x\n",
-				rep.result);
-			goto err;
-		}
+	if (open_arg->ret) {
+		fprintf(stderr, "open_session failed: res=0x%x origin=%u\n",
+			open_arg->ret, open_arg->ret_origin);
+		goto err;
 	}
+	g_session = open_arg->session;
 
-	{
-		struct cmd_open_session req = { .cancel_time = (uint64_t)-1 };
-		struct cmd_reply_open_session rep;
-
-		req.base.cmd = CMD_OPEN_SESSION;
-		req.base.serial = g_ses_serial++;
-		if (transact(g_sesfd, "open_ses", &req, sizeof(req),
-			     &rep, sizeof(rep)) || rep.base.result) {
-			fprintf(stderr, "open_ses failed: 0x%x\n",
-				rep.base.result);
-			goto err;
-		}
-	}
-
-	{
-		struct cmd_set_cluster req = {
-			{ CMD_SET_CLUSTER, g_ses_serial++ }, 0
-		};
-		struct cmd_reply rep;
-
-		(void)transact(g_sesfd, "setcluster", &req, sizeof(req),
-			       &rep, sizeof(rep));
-	}
-
-	printf("TEEgris session open (ctx=%u iobuf_id=%d)\n",
-	       g_ctx_id, g_iobuf_id);
+	printf("TEE /dev/tee0 session open (session=%u iobuf_id=%d)\n",
+	       g_session, g_iobuf_id);
 	return 0;
 err:
-	free(ta_buf);
-	if (mfd >= 0) close(mfd);
-	if (ifd >= 0) close(ifd);
+	common_close();
 	return -1;
 }
 
 static void common_close(void)
 {
-	if (g_sesfd >= 0) {
-		struct cmd_request req = { CMD_CLOSE_SESSION, g_ses_serial++ };
-		struct cmd_reply rep;
+	if (g_teefd >= 0 && g_session) {
+		struct tee_ioctl_close_session_arg ca = { .session = g_session };
 
-		(void)transact(g_sesfd, "close_ses", &req, sizeof(req),
-			       &rep, sizeof(rep));
-		close(g_sesfd);
-		g_sesfd = -1;
+		(void)ioctl(g_teefd, TEE_IOC_CLOSE_SESSION, &ca);
+		g_session = 0;
+	}
+	if (g_shmfd >= 0) {
+		close(g_shmfd);
+		g_shmfd = -1;
+		g_iobuf_id = -1;
 	}
 	if (g_iobuf) {
-		munmap(g_iobuf, IOBUF_SIZE);
+		munmap(g_iobuf, (IOBUF_SIZE + 4095) & ~4095ULL);
 		g_iobuf = NULL;
 	}
-	if (g_ctxfd >= 0) {
-		struct cmd_request req = { CMD_FINALIZE_CONTEXT, g_ctx_serial++ };
-		struct cmd_reply rep;
-
-		(void)transact(g_ctxfd, "fini_ctx", &req, sizeof(req),
-			       &rep, sizeof(rep));
-		close(g_ctxfd);
-		g_ctxfd = -1;
+	if (g_teefd >= 0) {
+		close(g_teefd);
+		g_teefd = -1;
 	}
 }
 
 static int ta_invoke(uint32_t cmd_id)
 {
-	struct cmd_invoke_command req = {
-		.base = { CMD_INVOKE_COMMAND, g_ses_serial++ },
-		.tee_cmd_id = cmd_id,
-		.cancel_time = (uint64_t)-1,
+	uint8_t buf[sizeof(struct tee_ioctl_invoke_arg) +
+		    sizeof(struct tee_ioctl_param)] = {0};
+	struct tee_ioctl_invoke_arg *arg = (struct tee_ioctl_invoke_arg *)buf;
+	struct tee_ioctl_buf_data bd = {
+		.buf_ptr = (uintptr_t)buf,
+		.buf_len = sizeof(buf),
 	};
-	struct cmd_reply_invoke_command rep;
 	uint32_t *inw = (uint32_t *)g_iobuf;
 	uint32_t echo_cmd;
 
 	inw[0] = cmd_id;
 	inw[1] = cmd_id;
-	req.op.tee_param_types = 7; /* p0 = MEMREF_TEMP_INOUT */
-	req.op.tee_params[0].shmem.offset = 0;
-	req.op.tee_params[0].shmem.size = IOBUF_SIZE;
-	req.op.tee_params[0].shmem.id = (uint32_t)g_iobuf_id;
+	arg->func = cmd_id;
+	arg->session = g_session;
+	arg->num_params = 1;
+	arg->params[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT;
+	arg->params[0].a = 0;
+	arg->params[0].b = IOBUF_SIZE;
+	arg->params[0].c = (uint64_t)(uint32_t)g_iobuf_id;
 
-	if (transact(g_sesfd, "invoke", &req, sizeof(req), &rep, sizeof(rep)))
+	if (ioctl(g_teefd, TEE_IOC_INVOKE, &bd) < 0) {
+		fprintf(stderr, "TA invoke(%u) ioctl: %s\n",
+			cmd_id, strerror(errno));
 		return -1;
-	if (rep.base.result) {
+	}
+	if (arg->ret) {
 		fprintf(stderr, "TA invoke(%u) tee_err=0x%x origin=%u\n",
-			cmd_id, rep.base.result, rep.base.origin);
-		return (int)rep.base.result;
+			cmd_id, arg->ret, arg->ret_origin);
+		return (int)arg->ret;
 	}
 	echo_cmd = *(uint32_t *)(g_iobuf + 0x100004);
 	if (echo_cmd != cmd_id) {
