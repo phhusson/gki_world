@@ -111,22 +111,23 @@ for sym in ARCH_U8500 SMP SERIAL_AMBA_PL011 SERIAL_AMBA_PL011_CONSOLE \
 	STE_DMA40 MMC MMC_BLOCK MMC_ARMMMCI EXT4_FS \
 	I2C_NOMADIK I2C_CHARDEV DRM_MCDE DRM_FBDEV_EMULATION \
 	DRM_PANEL_RENESAS_R61408 BACKLIGHT_AS3676 \
-	IIO_ST_ACCEL_I2C_3AXIS IIO_ST_MAGN_I2C_3AXIS APDS9702 \
+	IIO_ST_ACCEL_I2C_3AXIS IIO_ST_MAGN_I2C_3AXIS \
 	DRM_LIMA PM_DEVFREQ DEVFREQ_GOV_SIMPLE_ONDEMAND \
 	DEVFREQ_GOV_PERFORMANCE DEVFREQ_GOV_POWERSAVE \
 	DEVFREQ_GOV_USERSPACE DEVFREQ_THERMAL \
 	CPUFREQ_DT CPU_FREQ_STAT \
 	PWRSEQ_SIMPLE CW1200 CW1200_WLAN_SDIO \
 	SERIAL_DEV_BUS SERIAL_DEV_CTRL_TTYPORT \
-	BT BT_HCIUART BT_HCIUART_H4 BT_CG2900 \
+	BT BT_HCIUART BT_HCIUART_H4 \
 	INPUT_EVDEV INPUT_AB8500_PONKEY KEYBOARD_MATRIX \
 	SPI_PL022 TOUCHSCREEN_CYTTSP_SPI \
 	SND_SOC_UX500 SND_SOC_AB8500_CODEC SND_AUDIO_GRAPH_CARD2 \
 	PHONET UX500_SHRM UX500_TEE \
-	LEDS_CLASS LEDS_CLASS_FLASH LEDS_LM3561 \
+	LEDS_CLASS LEDS_CLASS_FLASH \
 	LEDS_TRIGGER_TIMER LEDS_TRIGGER_HEARTBEAT \
-	I2C_GPIO VIDEO_DEV VIDEO_MT9V115 VIDEO_CCS VIDEO_DW9714 \
-	VIDEO_U8500_SIA_CSI2 V4L_MEM2MEM_DRIVERS VIDEO_U8500_B2R2; do
+	I2C_GPIO VIDEO_DEV VIDEO_CCS VIDEO_DW9714 \
+	V4L_MEM2MEM_DRIVERS VIDEO_MEM2MEM_DEINTERLACE \
+	VIDEOBUF2_DMA_CONTIG V4L2_MEM2MEM_DEV; do
 	grep -q "^CONFIG_$sym=y" "$KERNEL/.config" || {
 		echo "config check: CONFIG_$sym=y missing" >&2
 		exit 1
@@ -169,6 +170,20 @@ mkdir -p "$TMP/root/bin" "$TMP/root/sbin" "$TMP/root/lib/modules" \
 cp -a "$ROOT/soc/stericsson/u8500/linux/nmf-cm" "$TMP/nmf-cm"
 $KBUILD -j"$JOBS" M="$TMP/nmf-cm" modules
 cp "$TMP/nmf-cm/u8500_cm.ko" "$TMP/root/lib/modules/u8500_cm.ko"
+
+# Build standalone global/drivers modules out-of-tree into scratch copies.
+for moddir in \
+	global/drivers/iio/proximity/apds9702 \
+	global/drivers/leds/flash/lm3561 \
+	global/drivers/media/i2c/mt9v115 \
+	global/drivers/bluetooth/btcg2900 \
+	global/drivers/media/platform/u8500-sia \
+	global/drivers/media/platform/u8500-b2r2; do
+	modname=$(basename "$moddir")
+	cp -a "$ROOT/$moddir" "$TMP/$modname"
+	$KBUILD -j"$JOBS" M="$TMP/$modname" modules
+	cp "$TMP/$modname"/*.ko "$TMP/root/lib/modules/"
+done
 
 "$CC" -static -O2 -s \
 	-DGKIW_MARKER_ADDR=0 \
