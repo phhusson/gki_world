@@ -1,0 +1,70 @@
+diff --git a/drivers/usb/typec/tcpm/tcpci_rt1711h.c b/drivers/usb/typec/tcpm/tcpci_rt1711h.c
+--- a/drivers/usb/typec/tcpm/tcpci_rt1711h.c
++++ b/drivers/usb/typec/tcpm/tcpci_rt1711h.c
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/bits.h>
++#include <linux/delay.h>
+ #include <linux/kernel.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+@@ -64,6 +65,8 @@ struct rt1711h_chip {
+ 	struct tcpci *tcpci;
+ 	struct device *dev;
+ 	struct regulator *vbus;
++	struct regulator *boost;
++	struct regulator *otg_en;
+ 	const struct rt1711h_chip_info *info;
+ 	bool src_en;
+ };
+@@ -160,10 +163,47 @@ static int rt1711h_set_vbus(struct tcpci *tcpci, struct tcpci_data *tdata,
+ 	if (chip->src_en == src)
+ 		return 0;
+ 
+-	if (src)
++	/* Lazily look up sibling charger boost and OTG pin regulators to
++	 * avoid fw_devlink cycles on shared i2c0.
++	 */
++	if (!chip->boost)
++		chip->boost = regulator_get_optional(NULL, "usb_otg_vbus");
++	if (IS_ERR(chip->boost))
++		chip->boost = NULL;
++	if (!chip->otg_en)
++		chip->otg_en = regulator_get_optional(NULL, "pg_otg_en");
++	if (IS_ERR(chip->otg_en))
++		chip->otg_en = NULL;
++
++	if (src) {
++		if (chip->boost) {
++			ret = regulator_enable(chip->boost);
++			if (ret)
++				return ret;
++		}
++		if (chip->otg_en) {
++			ret = regulator_enable(chip->otg_en);
++			if (ret) {
++				if (chip->boost)
++					regulator_disable(chip->boost);
++				return ret;
++			}
++			msleep(20);
++		}
+ 		ret = regulator_enable(chip->vbus);
+-	else
++		if (ret) {
++			if (chip->otg_en)
++				regulator_disable(chip->otg_en);
++			if (chip->boost)
++				regulator_disable(chip->boost);
++		}
++	} else {
+ 		ret = regulator_disable(chip->vbus);
++		if (!ret && chip->otg_en)
++			regulator_disable(chip->otg_en);
++		if (!ret && chip->boost)
++			regulator_disable(chip->boost);
++	}
+ 
+ 	if (!ret)
+ 		chip->src_en = src;
