@@ -65,10 +65,10 @@ index 000000000..875a11a7a
 +obj-$(CONFIG_QCOM_SMGR) += qcom_smgr.o
 diff --git a/drivers/iio/common/qcom_smgr/qcom_smgr.c b/drivers/iio/common/qcom_smgr/qcom_smgr.c
 new file mode 100644
-index 000000000..80d3bed6b
+index 000000000..000000000
 --- /dev/null
 +++ b/drivers/iio/common/qcom_smgr/qcom_smgr.c
-@@ -0,0 +1,696 @@
+@@ -0,0 +1,746 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm Sensor Manager (SNS_SMGR) IIO driver.
@@ -88,6 +88,7 @@ index 000000000..80d3bed6b
 +#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/net.h>
++#include <linux/of.h>
 +#include <linux/platform_device.h>
 +#include <linux/qrtr.h>
 +#include <linux/slab.h>
@@ -111,6 +112,7 @@ index 000000000..80d3bed6b
 +	u8 sensor_id;
 +	u8 data_type;
 +	u8 report_id;
++	struct iio_mount_matrix orientation;
 +	int val[3];
 +	unsigned long last_jiffies;
 +	bool registered;
@@ -144,6 +146,20 @@ index 000000000..80d3bed6b
 +
 +static struct qcom_smgr *g_smgr;
 +
++static const struct iio_mount_matrix *
++qcom_smgr_get_mount_matrix(const struct iio_dev *indio_dev,
++			   const struct iio_chan_spec *chan)
++{
++	const struct qcom_smgr_dev *sdev = iio_priv(indio_dev);
++
++	return &sdev->orientation;
++}
++
++static const struct iio_chan_spec_ext_info qcom_smgr_accel_ext_info[] = {
++	IIO_MOUNT_MATRIX(IIO_SHARED_BY_TYPE, qcom_smgr_get_mount_matrix),
++	{ }
++};
++
 +static const struct iio_chan_spec qcom_smgr_accel_chans[] = {
 +	{
 +		.type = IIO_ACCEL,
@@ -152,6 +168,7 @@ index 000000000..80d3bed6b
 +		.scan_index = 0,
 +		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
 +		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
++		.ext_info = qcom_smgr_accel_ext_info,
 +	},
 +	{
 +		.type = IIO_ACCEL,
@@ -160,6 +177,7 @@ index 000000000..80d3bed6b
 +		.scan_index = 1,
 +		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
 +		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
++		.ext_info = qcom_smgr_accel_ext_info,
 +	},
 +	{
 +		.type = IIO_ACCEL,
@@ -168,6 +186,7 @@ index 000000000..80d3bed6b
 +		.scan_index = 2,
 +		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
 +		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
++		.ext_info = qcom_smgr_accel_ext_info,
 +	},
 +};
 +
@@ -463,6 +482,37 @@ index 000000000..80d3bed6b
 +	sdev->sensor_id = sensor_id;
 +	sdev->data_type = data_type;
 +	sdev->report_id = 20 + smgr->num_devs;
++	sdev->orientation = (struct iio_mount_matrix){
++		.rotation = {
++			"1", "0", "0",
++			"0", "1", "0",
++			"0", "0", "1",
++		},
++	};
++	if (sensor_id == 0 && data_type == 0) {
++		struct device_node *smgr_np, *child;
++
++		smgr_np = of_find_compatible_node(NULL, NULL, "qcom,smgr");
++		if (smgr_np) {
++			child = of_get_child_by_name(smgr_np, "accelerometer");
++			if (child) {
++				if (of_property_read_string_array(
++					    child, "mount-matrix",
++					    sdev->orientation.rotation,
++					    9) != 9) {
++					sdev->orientation = (struct iio_mount_matrix){
++						.rotation = {
++							"1", "0", "0",
++							"0", "1", "0",
++							"0", "0", "1",
++						},
++					};
++				}
++				of_node_put(child);
++			}
++			of_node_put(smgr_np);
++		}
++	}
 +
 +	indio_dev->name = name;
 +	indio_dev->modes = INDIO_DIRECT_MODE;
