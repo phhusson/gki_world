@@ -56,26 +56,24 @@ diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-ms
 diff --git a/drivers/fastboot/fb_command.c b/drivers/fastboot/fb_command.c
 --- a/drivers/fastboot/fb_command.c
 +++ b/drivers/fastboot/fb_command.c
-@@ -276,16 +276,22 @@
+@@ -286,6 +286,11 @@
+ void __weak gkiw_board_fastboot_pet(void)
  {
  }
- 
++
 +/* Board hook: re-arm a slow backstop for the lifetime of a command. */
 +void __weak gkiw_board_fastboot_command(void)
 +{
 +}
-+
- __weak void gkiw_fastboot_activity(void)
- {
- }
  
- int fastboot_handle_command(char *cmd_string, char *response)
- {
- 	int i;
+ static bool gkiw_fb_countdown_active;
+ static bool gkiw_fb_countdown_timed_out_flag;
+@@ -331,6 +336,7 @@
  	char *cmd_parameter;
  
  	gkiw_fastboot_activity();
  	gkiw_board_fastboot_pet();
 +	gkiw_board_fastboot_command();
+ 	gkiw_fastboot_countdown_cancel();
  	cmd_parameter = cmd_string;
  	strsep(&cmd_parameter, ":");

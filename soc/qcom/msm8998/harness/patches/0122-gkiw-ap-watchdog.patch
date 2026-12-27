@@ -132,26 +132,24 @@ diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
 diff --git a/drivers/fastboot/fb_command.c b/drivers/fastboot/fb_command.c
 --- a/drivers/fastboot/fb_command.c
 +++ b/drivers/fastboot/fb_command.c
-@@ -271,15 +271,21 @@
-  *
-  * Return: Executed command, or -1 if not recognized
-  */
+@@ -282,6 +282,11 @@
+ {
+ }
+ 
 +/* Board hook: pet a recovery watchdog while the host is talking to us. */
 +void __weak gkiw_board_fastboot_pet(void)
 +{
 +}
 +
- __weak void gkiw_fastboot_activity(void)
- {
- }
- 
- int fastboot_handle_command(char *cmd_string, char *response)
- {
- 	int i;
+ static bool gkiw_fb_countdown_active;
+ static bool gkiw_fb_countdown_timed_out_flag;
+ static ulong gkiw_fb_countdown_start_ms;
+@@ -326,6 +331,7 @@
  	char *cmd_parameter;
  
  	gkiw_fastboot_activity();
 +	gkiw_board_fastboot_pet();
+ 	gkiw_fastboot_countdown_cancel();
  	cmd_parameter = cmd_string;
  	strsep(&cmd_parameter, ":");
  
