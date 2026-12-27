@@ -12,8 +12,9 @@ The upstream `msm8998-fxtec-pro1.dts` is the base.  The device patch
 - disables the full CoreSight topology (`etf`, `etm1..8`, `etr`,
   `funnel1..5`, `replicator1`, `stm`); the upstream topology hangs this
   board at `late_initcall`;
-- uses the proven USB2-only DWC3 path (`qusb2phy`, high speed), which is
-  what makes the USB ACM gadget enumerate reliably;
+- enables USB3 SuperSpeed + USB2 dual-role Type-C OTG (`0010-...-typec-otg.patch`,
+  `0011-...-usb3-superspeed.patch`) with `pmi8998_charger` driving the role
+  switch and 5 V VBUS boost (`soc/qcom/msm8998/linux/patches/0018-...`);
 - adds the AP watchdog at `17817000.watchdog`;
 - moves ramoops to `0xfc000000` and reserves the harness marker page and
   the second-stage console log;
@@ -367,22 +368,42 @@ Working:
 - Hardware crypto: ARMv8 Crypto Extensions (`cbc`/`ccm`/`ctr`/`cts`/`ecb`/
   `essiv`/`gcm`/`rfc4106`/`xctr`/`xts-aes-ce`), `crc32`/`crc32c`, and
   `AF_ALG` userspace crypto APIs (`QCE` remains `BROKEN` upstream in v7.3).
+- Type-C OTG host mode & USB3 SuperSpeed (`qcom_smbx` + `dwc3` +
+  `qcom-qmp-usbc-phy`, `CONFIG_TYPEC=y`, `CONFIG_PHY_QCOM_QMP_COMBO=y`,
+  `soc/qcom/msm8998/linux/patches/0018-power-supply-qcom-smbx-typec-otg.patch`,
+  `device/fxtec/pro1/linux/patches/0010-...-typec-otg.patch`,
+  `device/fxtec/pro1/linux/patches/0011-...-usb3-superspeed.patch`):
+  - `pmi8998_charger` handles `type-c-change` IRQ, sets
+    `OTG_CURRENT_LIMIT_CFG (0x152) = 0x02` (preventing `0x1110 = 0x02`
+    overcurrent trips), pulses `CMD_OTG` `0 → 1` (`USBIN_V = 5.02 V`,
+    `OTG_EN = 0x11`, zero faults), and switches `a800000.usb-role-switch`
+    between `device` and `host` on both `cc1` and `cc2` orientations.
+  - Verified live over WiFi ADB: Kingston DataTraveler Duo (`0951:173c`,
+    USB 3.2 Gen 1) enumerates at **`5000M` SuperSpeed** (`usb 2-1`,
+    `/dev/sdg` `sdg1`/`sdg2`, `63.8 MB/s` sustained read).
+  - Note: wired DisplayPort / HDMI out is not present in Pro1 hardware.
 - Sensors (`remoteproc_slpi` + `slpi_v2.mbn` + `slpir.jsn`/`slpius.jsn` +
-  `qcom_pd_mapper` `slpi_root_pd`/`slpi_sensor_pd` instance `90` +
-  `sns_reg2d` serving `persist:/sensors/sns.reg` on `SNS_REG2_SVC 271:0 v2`):
-  `SNS_SMGR` (service `256` on QRTR node `9`) enumerates and streams live
-  data simultaneously with `slot_mask=0x1f` (and `gid=10` returning
-  `NOT FOUND` to avoid an `err_qdi.c:435` user-PD crash) and zero SLPI
-  crashes:
-  - `ACCEL` (`sid=0`): `Invensense ICM ACC` (I2C `0x68`, `gpio=118`)
-  - `GYRO` (`sid=10`): `Invensense ICM GYRO` (I2C `0x68`, `gpio=118`)
-  - `MAG` (`sid=20`): `MMC3630KJ Magnetometer` (MEMSIC, I2C `0x30`)
-  - `HALL_EFFECT` (`sid=80`): `BU52053NVX ROHM_Hall_Effect` (ROHM, I2C
-    `0x20`, `gpio=124`)
-  - `PROX_LIGHT` (`sid=40`): `PA22A Proximity` + `PA22A Light` (TXC, I2C
-    `0x1e`)
-  `CM3526 UVS` (`sid=100`, Capella) also enumerates when `0x2600` is served
-  at `gid=2690`.
+  `qcom_pd_mapper` `slpi_root_pd`/`slpi_sensor_pd` instance `90` + shared
+  in-kernel `global/drivers/iio/common/qcom_smgr/` with
+  `CONFIG_QCOM_SNS_REG=y` + `CONFIG_QCOM_SMGR=y`, replacing userspace
+  `sns_reg2d`):
+  - `qcom-sns-reg` auto-selects the `msm8998` profile, loads
+    `qcom/msm8998/fxtec/sns.reg` (25,468 bytes), and applies the SLPI
+    quirks (`gid=10` NOT FOUND, `gid=2690` from `0x1700` masked by
+    `slot_mask=0x1f`, `gid=2800` padded to 12 bytes with `reset_pin=0xffff`,
+    `gid=3329` masked to `0xff`).
+  - `qcom-smgr` queries `SINGLE_SENSOR_INFO (0x0006)` per sensor ID so only
+    firmware-advertised `(sid, data_type)` pairs register (skipping
+    unsupported `qcom-smgr-temp` `sid=0 dt=1`), clamps `BUFFERING_REQ` to
+    `min(10, max_sample_rate)`, and fails fast on `BUFFERING_RESP` NAKs.
+  - Live IIO devices verified on Pro1:
+    - `qcom-smgr-accel` (`sid=0 dt=0`): `Invensense ICM ACC` (`625, 262248, 8519680`)
+    - `qcom-smgr-gyro` (`sid=10 dt=0`): `Invensense ICM GYRO` (`0, 0, 0`)
+    - `qcom-smgr-mag` (`sid=20 dt=0`): `MMC3630KJ` (`-106048, -123733, -33464`)
+    - `qcom-smgr-prox` (`sid=40 dt=0`): `PA22A Proximity` (`0`)
+    - `qcom-smgr-light` (`sid=40 dt=1`): `PA22A Light` (`5308416`)
+  - The Hall sensor is exposed cleanly via `gpio-keys` (`SW_KEYPAD_SLIDE`
+    on `tlmm 124`) rather than duplicating `sid=80` in IIO.
 - Front camera (`qcom,camera@2`, `s5k4h7` at `1-0010` chip id `0x487b` +
   `cci@ca0c000` + `camss@ca00020` `csiphy2` → `csid2` → `ispif0` →
   `vfe0_rdi0` → `/dev/video0`): verified live RAW10 Bayer capture using
@@ -463,11 +484,9 @@ Working:
 Blocked / next:
 
 - **Firmware extraction**: [device/fxtec/pro1/firmware.yaml](../firmware.yaml)
-  documents every verified blob (`modem_a`, `bluetooth_a`, `vendor_a`) with
-  SHA256 checksums for `gkiw-install firmware --board fxtec-pro1`.
-- **Sensors (userspace)**: SLPI and its QMI sensor services (`263`/`264`/
-  `280`/`288`/`306`) are live on QRTR node `9`; no userspace sensor daemon
-  (`libssc` / `iio-sensor-proxy`) is bundled in the minimal initramfs yet.
+  documents every verified blob (`modem_a`, `bluetooth_a`, `vendor_a`,
+  `persist:/sensors/sns.reg`) with SHA256 checksums for
+  `gkiw-install firmware --board fxtec-pro1`.
 
 ## Verified Venus video codec result
 
