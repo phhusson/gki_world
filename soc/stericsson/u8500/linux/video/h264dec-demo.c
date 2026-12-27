@@ -120,6 +120,8 @@ static int parse_slice_hdr(const uint8_t *nal, size_t len, int nal_type,
 		(void)br_ue(&b); /* idr_pic_id */
 		(void)br_u(&b, 2); /* no_output_of_prior_pics, long_term_reference_flag */
 	} else {
+		if (br_u(&b, 1)) /* num_ref_idx_active_override_flag */
+			(void)br_ue(&b); /* num_ref_idx_l0_active_minus1 */
 		uint32_t mod = br_u(&b, 1); /* ref_pic_list_modification_flag_l0 */
 		if (mod) {
 			for (int k = 0; k < 4; k++) {
@@ -690,23 +692,20 @@ int main(int argc, char **argv)
 		sbs[3] = sbs[1];
 
 		memcpy(p32, omx_pin, sizeof(omx_pin));
-		p16[0x14 / 2] = is_idr ? 1 : 2;
+		p16[0x14 / 2] = 1;
 		p16[0x16 / 2] = is_idr ? 0 : 1;
-		p32[0x18 / 4] = swap16(fb_phys[ref]);
-		p32[0x1c / 4] = swap16(fb_phys[cur]);
-		if (is_idr) {
-			p32[0x18 / 4] = swap16(fb_phys[cur]);
-			p32[0x1c / 4] = swap16(fb_phys[ref]);
-		}
+		p32[0x18 / 4] = swap16(fb_phys[is_idr ? cur : ref]);
+		p32[0x1c / 4] = swap16(fb_phys[is_idr ? ref : cur]);
 		p32[0x5c / 4] = swap16(DMA_BASE + OFF_MV_BUF);
 		p32[0x60 / 4] = swap16(DMA_BASE + OFF_MV_BUF);
-		p16[0xfc / 2] = is_idr ? 3 : 1;
+		p16[0xfc / 2] = 3;
+		p16[0xfe / 2] = is_idr ? 1 : 2;
 		p16[0x100 / 2] = 0; /* CAVLC */
 		p32[0x108 / 4] = swap16(p_slice | 1);
 
 		memset(sl32, 0, 0x60);
-		sl16[0x04 / 2] = is_idr ? 7 : 0; /* 7=I, 0=P */
-		sl16[0x06 / 2] = (uint16_t)fnum;
+		sl16[0x04 / 2] = is_idr ? 7 : 5; /* 7=I, 5=P */
+		sl16[0x06 / 2] = 0;
 		sl16[0x0e / 2] = (uint16_t)qp;
 		sl16[0x16 / 2] = (uint16_t)hdr_bits;
 		sl32[0x1c / 4] = 0x00000008;
