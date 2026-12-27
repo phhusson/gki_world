@@ -108,6 +108,9 @@ struct h264_sps {
 	int frame_mbs_only;
 	int direct_8x8_inference;
 	int crop_left, crop_right, crop_top, crop_bottom;
+	int seq_scaling_matrix_present;
+	uint8_t scaling_4x4[6][16];
+	uint8_t scaling_8x8[2][64];
 };
 
 struct h264_pps {
@@ -120,11 +123,51 @@ struct h264_pps {
 	int weighted_bipred_idc;
 	int pic_init_qp;
 	int chroma_qp_index_offset;
+	int second_chroma_qp_index_offset;
 	int deblk_filter_ctrl_present;
 	int constrained_intra_pred;
 	int redundant_pic_cnt_present;
 	int transform_8x8_mode;
+	int pic_scaling_matrix_present;
+	uint8_t scaling_4x4[6][16];
+	uint8_t scaling_8x8[2][64];
 };
+
+/* H.264 default scaling lists (ISO/IEC 14496-10 Table 7-3 / 7-4) */
+static const uint8_t default_4x4_intra[16] = {
+	 6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42
+};
+static const uint8_t default_4x4_inter[16] = {
+	10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34
+};
+static const uint8_t default_8x8_intra[64] = {
+	 6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23,
+	23, 23, 23, 23, 23, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27,
+	27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31, 31, 31,
+	31, 33, 33, 33, 33, 33, 36, 36, 36, 36, 38, 38, 38, 40, 40, 42
+};
+static const uint8_t default_8x8_inter[64] = {
+	 9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21,
+	21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 24, 24, 24, 24,
+	24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, 27,
+	27, 28, 28, 28, 28, 28, 30, 30, 30, 30, 32, 32, 32, 33, 33, 35
+};
+
+static void read_scaling_list(struct br *b, uint8_t *out, int sz,
+			      const uint8_t *def_list)
+{
+	int last = 8, next = 8;
+	for (int j = 0; j < sz; j++) {
+		if (next != 0)
+			next = (last + br_se(b) + 256) % 256;
+		if (j == 0 && next == 0) {
+			memcpy(out, def_list, (size_t)sz);
+			return;
+		}
+		out[j] = (uint8_t)(next == 0 ? last : next);
+		last = out[j];
+	}
+}
 
 static size_t remove_epb(const uint8_t *nal, size_t len, uint8_t *out, size_t max_out)
 {
@@ -139,10 +182,12 @@ static size_t remove_epb(const uint8_t *nal, size_t len, uint8_t *out, size_t ma
 
 static int parse_sps(const uint8_t *nal, size_t len, struct h264_sps *s)
 {
-	uint8_t clean[128];
+	uint8_t clean[256];
 	size_t cl = remove_epb(nal, len, clean, sizeof(clean));
 	struct br b = { clean, cl, 0 };
 	memset(s, 0, sizeof(*s));
+	memset(s->scaling_4x4, 16, sizeof(s->scaling_4x4));
+	memset(s->scaling_8x8, 16, sizeof(s->scaling_8x8));
 	s->profile_idc = (int)br_u(&b, 8);
 	(void)br_u(&b, 8); /* constraint flags */
 	s->level_idc = (int)br_u(&b, 8);
@@ -158,15 +203,25 @@ static int parse_sps(const uint8_t *nal, size_t len, struct h264_sps *s)
 		(void)br_u(&b, 1); /* qpprime_y_zero_transform_bypass */
 		if (br_u(&b, 1)) { /* seq_scaling_matrix_present_flag */
 			int n = (chroma_fmt != 3) ? 8 : 12;
+			s->seq_scaling_matrix_present = 1;
 			for (int i = 0; i < n; i++) {
 				if (br_u(&b, 1)) {
-					int sz = (i < 6) ? 16 : 64;
-					int last = 8, next = 8;
-					for (int j = 0; j < sz; j++) {
-						if (next != 0)
-							next = (last + br_se(&b) + 256) % 256;
-						last = (next == 0) ? last : next;
+					if (i < 6) {
+						read_scaling_list(&b, s->scaling_4x4[i], 16,
+								  i < 3 ? default_4x4_intra : default_4x4_inter);
+					} else if (i < 8) {
+						read_scaling_list(&b, s->scaling_8x8[i - 6], 64,
+								  i == 6 ? default_8x8_intra : default_8x8_inter);
+					} else {
+						uint8_t dummy[64];
+						read_scaling_list(&b, dummy, 64, default_8x8_intra);
 					}
+				} else {
+					if (i == 0) memcpy(s->scaling_4x4[0], default_4x4_intra, 16);
+					else if (i == 3) memcpy(s->scaling_4x4[3], default_4x4_inter, 16);
+					else if (i < 6) memcpy(s->scaling_4x4[i], s->scaling_4x4[i - 1], 16);
+					else if (i == 6) memcpy(s->scaling_8x8[0], default_8x8_intra, 64);
+					else if (i == 7) memcpy(s->scaling_8x8[1], default_8x8_inter, 64);
 				}
 			}
 		}
@@ -199,9 +254,27 @@ static int parse_sps(const uint8_t *nal, size_t len, struct h264_sps *s)
 	return 0;
 }
 
-static int parse_pps(const uint8_t *nal, size_t len, struct h264_pps *p)
+static int more_rbsp_data(const struct br *b)
 {
-	uint8_t clean[64];
+	if (b->p >= b->len * 8) return 0;
+	/* Find the last set bit in the RBSP (the rbsp_stop_one_bit). */
+	for (size_t i = b->len; i > 0; i--) {
+		uint8_t byte = b->d[i - 1];
+		if (byte == 0) continue;
+		for (int bit = 0; bit < 8; bit++) {
+			if (byte & (1u << bit)) {
+				size_t stop_pos = (i - 1) * 8 + (size_t)(7 - bit);
+				return b->p < stop_pos;
+			}
+		}
+	}
+	return 0;
+}
+
+static int parse_pps(const uint8_t *nal, size_t len, const struct h264_sps *sps,
+		     struct h264_pps *p)
+{
+	uint8_t clean[256];
 	size_t cl = remove_epb(nal, len, clean, sizeof(clean));
 	struct br b = { clean, cl, 0 };
 	memset(p, 0, sizeof(*p));
@@ -218,9 +291,36 @@ static int parse_pps(const uint8_t *nal, size_t len, struct h264_pps *p)
 	p->pic_init_qp = 26 + br_se(&b);
 	(void)br_se(&b); /* pic_init_qs_minus26 */
 	p->chroma_qp_index_offset = br_se(&b);
+	p->second_chroma_qp_index_offset = p->chroma_qp_index_offset;
 	p->deblk_filter_ctrl_present = (int)br_u(&b, 1);
 	p->constrained_intra_pred = (int)br_u(&b, 1);
 	p->redundant_pic_cnt_present = (int)br_u(&b, 1);
+	memcpy(p->scaling_4x4, sps->scaling_4x4, sizeof(p->scaling_4x4));
+	memcpy(p->scaling_8x8, sps->scaling_8x8, sizeof(p->scaling_8x8));
+	if (more_rbsp_data(&b)) { /* High Profile extensions */
+		p->transform_8x8_mode = (int)br_u(&b, 1);
+		if (br_u(&b, 1)) { /* pic_scaling_matrix_present_flag */
+			int n = 6 + (p->transform_8x8_mode ? 2 : 0);
+			p->pic_scaling_matrix_present = 1;
+			for (int i = 0; i < n; i++) {
+				if (br_u(&b, 1)) {
+					if (i < 6)
+						read_scaling_list(&b, p->scaling_4x4[i], 16,
+								  i < 3 ? default_4x4_intra : default_4x4_inter);
+					else
+						read_scaling_list(&b, p->scaling_8x8[i - 6], 64,
+								  i == 6 ? default_8x8_intra : default_8x8_inter);
+				} else if (!sps->seq_scaling_matrix_present) {
+					if (i == 0) memcpy(p->scaling_4x4[0], default_4x4_intra, 16);
+					else if (i == 3) memcpy(p->scaling_4x4[3], default_4x4_inter, 16);
+					else if (i < 6) memcpy(p->scaling_4x4[i], p->scaling_4x4[i - 1], 16);
+					else if (i == 6) memcpy(p->scaling_8x8[0], default_8x8_intra, 64);
+					else if (i == 7) memcpy(p->scaling_8x8[1], default_8x8_inter, 64);
+				}
+			}
+		}
+		p->second_chroma_qp_index_offset = br_se(&b);
+	}
 	p->valid = 1;
 	return 0;
 }
@@ -649,8 +749,8 @@ int main(int argc, char **argv)
 	for (int f = 0; f < nnals; f++) {
 		if (nals[f].nal_type == 7 && !sps.valid)
 			parse_sps(bs + nals[f].off, nals[f].len, &sps);
-		else if (nals[f].nal_type == 8 && !pps.valid)
-			parse_pps(bs + nals[f].off, nals[f].len, &pps);
+		else if (nals[f].nal_type == 8 && !pps.valid && sps.valid)
+			parse_pps(bs + nals[f].off, nals[f].len, &sps, &pps);
 		else if ((nals[f].nal_type == 1 || nals[f].nal_type == 5) && nframes < 512)
 			frames[nframes++] = nals[f];
 	}
@@ -676,9 +776,11 @@ int main(int argc, char **argv)
 	printf("SPS: profile=%d level=%d %dx%d (%dx%d MBs) log2fn=%d poc_type=%d fmo=%d d8x8=%d\n",
 	       sps.profile_idc, sps.level_idc, vid_w, vid_h, mb_w, mb_h,
 	       sps.log2_max_frame_num, sps.poc_type, sps.frame_mbs_only, sps.direct_8x8_inference);
-	printf("PPS: cabac=%d init_qp=%d chroma_qp=%d deblk_ctrl=%d\n",
-	       pps.entropy_coding_mode, pps.pic_init_qp,
-	       pps.chroma_qp_index_offset, pps.deblk_filter_ctrl_present);
+	printf("PPS: cabac=%d t8x8=%d smat=%d/%d init_qp=%d chroma_qp=%d/%d deblk_ctrl=%d\n",
+	       pps.entropy_coding_mode, pps.transform_8x8_mode,
+	       sps.seq_scaling_matrix_present, pps.pic_scaling_matrix_present,
+	       pps.pic_init_qp, pps.chroma_qp_index_offset,
+	       pps.second_chroma_qp_index_offset, pps.deblk_filter_ctrl_present);
 
 	/* Open KMS display */
 	struct drm_disp disp;
@@ -805,6 +907,7 @@ int main(int argc, char **argv)
 	uint32_t p_pin    = DMA_BASE + OFF_PARAM + 0x0200;
 	uint32_t p_slice  = DMA_BASE + OFF_PARAM + 0x0400;
 	uint32_t p_sbs    = DMA_BASE + OFF_PARAM + 0x0600;
+	uint32_t p_smat   = DMA_BASE + OFF_PARAM + 0x0700;
 	uint32_t p_pout   = DMA_BASE + OFF_PARAM + 0x0a00;
 
 	uint32_t *fb_in  = (uint32_t *)(dma + OFF_PARAM + 0x0000);
@@ -819,7 +922,18 @@ int main(int argc, char **argv)
 	uint32_t *sl32   = (uint32_t *)(dma + OFF_PARAM + 0x0400);
 	volatile uint16_t *sl16 = (volatile uint16_t *)(dma + OFF_PARAM + 0x0400);
 	uint32_t *sbs    = (uint32_t *)(dma + OFF_PARAM + 0x0600);
+	volatile uint16_t *smat16 = (volatile uint16_t *)(dma + OFF_PARAM + 0x0700);
 	uint16_t *pout16 = (uint16_t *)(dma + OFF_PARAM + 0x0a00);
+
+	int use_scaling = sps.seq_scaling_matrix_present || pps.pic_scaling_matrix_present;
+	if (use_scaling) {
+		for (int i = 0; i < 6; i++)
+			for (int j = 0; j < 16; j++)
+				smat16[i * 16 + j] = pps.scaling_4x4[i][j];
+		for (int i = 0; i < 2; i++)
+			for (int j = 0; j < 64; j++)
+				smat16[96 + i * 64 + j] = pps.scaling_8x8[i][j];
+	}
 
 	static const uint32_t omx_pin[68] = {
 		0x00020004, 0x00000000, 0x000f0014, 0x00000001,
@@ -1001,12 +1115,21 @@ int main(int argc, char **argv)
 			p32[(0xa0 + s * 4) / 4] = dpb_used[s] ? swap16((uint32_t)(uint16_t)dpb_poc[s]) : 0;
 		}
 		p16[0xe4 / 2] = (uint16_t)pps.entropy_coding_mode;
+		p16[0xe6 / 2] = (uint16_t)pps.bottom_field_pic_order_present;
+		p16[0xe8 / 2] = (uint16_t)pps.num_ref_idx_l0_default_m1;
+		p16[0xea / 2] = (uint16_t)pps.num_ref_idx_l1_default_m1;
+		p16[0xec / 2] = (uint16_t)pps.weighted_pred_flag;
+		p16[0xee / 2] = (uint16_t)pps.weighted_bipred_idc;
 		p16[0xf0 / 2] = (uint16_t)pps.pic_init_qp;
 		p16[0xf2 / 2] = (uint16_t)(int16_t)pps.chroma_qp_index_offset;
 		p16[0xf4 / 2] = (uint16_t)pps.deblk_filter_ctrl_present;
+		p16[0xf6 / 2] = (uint16_t)pps.constrained_intra_pred;
+		p16[0xf8 / 2] = (uint16_t)pps.transform_8x8_mode;
+		p16[0xfa / 2] = (uint16_t)(int16_t)pps.second_chroma_qp_index_offset;
 		p16[0xfc / 2] = 3;
 		p16[0xfe / 2] = (uint16_t)dpb_cnt;
 		p16[0x100 / 2] = (mv_esram_phys && int0_esram_phys) ? 3 : 0; /* ESRAM HED/CABAC mode */
+		p32[0x104 / 4] = use_scaling ? swap16(p_smat) : 0;
 		p32[0x108 / 4] = swap16(p_slice | 1);
 
 		memset(sl32, 0, 0x60);
@@ -1038,11 +1161,20 @@ int main(int argc, char **argv)
 		got_end = 0;
 
 		uint32_t mb_dim = (((uint32_t)(mb_w * mb_h - 1)) << 16) | (uint32_t)mb_w;
-		uint32_t hed_cfg = 0x42e00004u |
-				   (pps.entropy_coding_mode ? 2u : 0u) |
-				   ((uint32_t)sps.poc_type << 3) |
-				   (pps.deblk_filter_ctrl_present ? 0x400u : 0u) |
-				   (sps.poc_type == 0 ? 0x800u : 0u);
+		uint32_t hed_cfg =
+			((uint32_t)(sps.direct_8x8_inference & 1) << 30) |
+			((uint32_t)(pps.transform_8x8_mode & 1) << 27) |
+			((uint32_t)(pps.pic_init_qp & 0x3f) << 21) |
+			((uint32_t)(pps.num_ref_idx_l1_default_m1 & 0x1f) << 16) |
+			((uint32_t)(pps.num_ref_idx_l0_default_m1 & 0x1f) << 11) |
+			((uint32_t)(pps.deblk_filter_ctrl_present & 1) << 10) |
+			((uint32_t)(pps.weighted_bipred_idc & 1) << 9) |
+			((uint32_t)(pps.weighted_pred_flag & 1) << 8) |
+			((uint32_t)(sps.delta_pic_order_always_zero & 1) << 6) |
+			((uint32_t)(pps.bottom_field_pic_order_present & 1) << 5) |
+			((uint32_t)(sps.poc_type & 3) << 3) |
+			((uint32_t)(sps.frame_mbs_only & 1) << 2) |
+			((uint32_t)(pps.entropy_coding_mode & 1) << 1);
 		uint32_t hed_arg15 = (((uint32_t)(sps.poc_type == 0 ? sps.log2_max_poc_lsb : 0)) << 5) | 4u;
 		uint32_t args[16] = {
 			p_fb_in | 1, p_fb_out | 1, p_int | 1, p_bs_in | 1, p_bs_out | 1,
