@@ -1,0 +1,31 @@
+From: Pierre-Hugues Husson <phh@phh.me>
+Subject: [PATCH] arm64: dts: qcom: msm8998-fxtec-pro1: enable USB3 SuperSpeed
+
+Remove the USB2-only overrides on &usb3, &usb3_dwc3, and &usb3phy now
+that CONFIG_TYPEC=y and CONFIG_PHY_QCOM_QMP_COMBO=y build
+qcom-qmp-usbc-phy into the kernel.
+
+Verified live on Pro1: Kingston DataTraveler Duo (0951:173c) enumerates
+at 5000M SuperSpeed (usb 2-1, ver 3.20) with 63.8 MB/s sustained read.
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts b/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
+--- a/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
++++ b/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
+@@ -872,15 +872,8 @@
+-/* Use the proven OnePlus-style USB2-only gadget path. */
+-&usb3 {
+-	qcom,select-utmi-as-pipe-clk;
+-};
++/* Enable USB3 SuperSpeed + USB2 dual-role OTG. */
+ &usb3_dwc3 {
+ 	/delete-property/ extcon;
+-	phys = <&qusb2phy>;
+-	phy-names = "usb2-phy";
+-	maximum-speed = "high-speed";
+ 	dr_mode = "otg";
+ 	usb-role-switch;
+ 	role-switch-default-mode = "peripheral";
+ };
+-&usb3phy { status = "disabled"; };
+ 
+ /* Real Pro1 base: the AP watchdog. */
