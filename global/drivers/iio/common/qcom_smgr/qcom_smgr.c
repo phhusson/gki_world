@@ -27,6 +27,7 @@
 
 #define SNS_SMGR_SVC_ID		256
 #define SNS_SMGR_MSG_ALL_INFO	0x0005
+#define SNS_SMGR_MSG_SINGLE_INFO 0x0006
 #define SNS_SMGR_MSG_BUF_REQ	0x0021
 #define SNS_SMGR_MSG_BUF_IND	0x0022
 
@@ -69,6 +70,10 @@ struct qcom_smgr {
 
 	u8 resp_buf[SNS_SMGR_RX_BUF_SIZE];
 	int resp_len;
+
+	u8 probe_sids[SNS_SMGR_MAX_DEVS];
+	int probe_count;
+	int probe_idx;
 
 	struct qcom_smgr_dev *devs[SNS_SMGR_MAX_DEVS];
 	int num_devs;
@@ -472,6 +477,94 @@ static int smgr_register_one(struct qcom_smgr *smgr, const char *name,
 	return 0;
 }
 
+static void smgr_register_by_sid_dt(struct qcom_smgr *smgr, u8 sid, u8 dt)
+{
+	switch (sid) {
+	case 0:
+		if (dt == 0)
+			smgr_register_one(smgr, "qcom-smgr-accel", 0, 0,
+					  qcom_smgr_accel_chans,
+					  ARRAY_SIZE(qcom_smgr_accel_chans));
+		else if (dt == 1)
+			smgr_register_one(smgr, "qcom-smgr-temp", 0, 1,
+					  qcom_smgr_temp_chans,
+					  ARRAY_SIZE(qcom_smgr_temp_chans));
+		break;
+	case 10:
+		if (dt == 0)
+			smgr_register_one(smgr, "qcom-smgr-gyro", 10, 0,
+					  qcom_smgr_gyro_chans,
+					  ARRAY_SIZE(qcom_smgr_gyro_chans));
+		break;
+	case 20:
+		if (dt == 0)
+			smgr_register_one(smgr, "qcom-smgr-mag", 20, 0,
+					  qcom_smgr_mag_chans,
+					  ARRAY_SIZE(qcom_smgr_mag_chans));
+		break;
+	case 40:
+		if (dt == 0)
+			smgr_register_one(smgr, "qcom-smgr-prox", 40, 0,
+					  qcom_smgr_prox_chans,
+					  ARRAY_SIZE(qcom_smgr_prox_chans));
+		else if (dt == 1)
+			smgr_register_one(smgr, "qcom-smgr-light", 40, 1,
+					  qcom_smgr_light_chans,
+					  ARRAY_SIZE(qcom_smgr_light_chans));
+		break;
+	case 80:
+		if (dt == 0)
+			smgr_register_one(smgr, "qcom-smgr-hall", 80, 0,
+					  qcom_smgr_hall_chans,
+					  ARRAY_SIZE(qcom_smgr_hall_chans));
+		break;
+	default:
+		break;
+	}
+}
+
+static void smgr_send_single_info(struct qcom_smgr *smgr, u8 sid)
+{
+	u8 req[11];
+
+	req[0] = 0x00;
+	put_unaligned_le16(++smgr->txn, req + 1);
+	put_unaligned_le16(SNS_SMGR_MSG_SINGLE_INFO, req + 3);
+	put_unaligned_le16(4, req + 5);
+	req[7] = 0x01;
+	put_unaligned_le16(1, req + 8);
+	req[10] = sid;
+
+	smgr->pending_resp = true;
+	smgr->expect_resp_mid = SNS_SMGR_MSG_SINGLE_INFO;
+	smgr_send(smgr, &smgr->smgr_addr, req, sizeof(req));
+}
+
+static void smgr_handle_buf_resp(struct qcom_smgr *smgr, const u8 *buf, int len)
+{
+	u16 p = 7, mlen, end;
+
+	if (len < 7 || !smgr->expect_ind_rid)
+		return;
+	mlen = get_unaligned_le16(buf + 5);
+	end = min_t(int, 7 + mlen, len);
+
+	while (p + 3 <= end) {
+		u8 t = buf[p];
+		u16 l = get_unaligned_le16(buf + p + 1);
+
+		p += 3;
+		if (p + l > end)
+			break;
+		if (t == 0x02 && l >= 2 && (buf[p] != 0 || buf[p + 1] != 0)) {
+			smgr->ind_ok = false;
+			complete(&smgr->ind_done);
+			return;
+		}
+		p += l;
+	}
+}
+
 static void smgr_handle_ind(struct qcom_smgr *smgr, const u8 *buf, int len)
 {
 	u16 p = 7, mlen, end;
@@ -630,6 +723,8 @@ static int smgr_thread(void *data)
 				u16 pos = 7, mlen = get_unaligned_le16(buf + 5);
 				u16 end = min_t(int, 7 + mlen, smgr->resp_len);
 
+				smgr->probe_count = 0;
+				smgr->probe_idx = 0;
 				while (pos + 3 <= end) {
 					u8 t = buf[pos];
 					u16 l = get_unaligned_le16(buf + pos + 1);
@@ -649,48 +744,57 @@ static int smgr_thread(void *data)
 							if (p + slen > pos + l)
 								break;
 							p += slen;
-							switch (sid) {
-							case 0:
-								smgr_register_one(smgr, "qcom-smgr-accel", 0, 0,
-										  qcom_smgr_accel_chans,
-										  ARRAY_SIZE(qcom_smgr_accel_chans));
-								smgr_register_one(smgr, "qcom-smgr-temp", 0, 1,
-										  qcom_smgr_temp_chans,
-										  ARRAY_SIZE(qcom_smgr_temp_chans));
-								break;
-							case 10:
-								smgr_register_one(smgr, "qcom-smgr-gyro", 10, 0,
-										  qcom_smgr_gyro_chans,
-										  ARRAY_SIZE(qcom_smgr_gyro_chans));
-								break;
-							case 20:
-								smgr_register_one(smgr, "qcom-smgr-mag", 20, 0,
-										  qcom_smgr_mag_chans,
-										  ARRAY_SIZE(qcom_smgr_mag_chans));
-								break;
-							case 40:
-								smgr_register_one(smgr, "qcom-smgr-prox", 40, 0,
-										  qcom_smgr_prox_chans,
-										  ARRAY_SIZE(qcom_smgr_prox_chans));
-								smgr_register_one(smgr, "qcom-smgr-light", 40, 1,
-										  qcom_smgr_light_chans,
-										  ARRAY_SIZE(qcom_smgr_light_chans));
-								break;
-							case 80:
-								smgr_register_one(smgr, "qcom-smgr-hall", 80, 0,
-										  qcom_smgr_hall_chans,
-										  ARRAY_SIZE(qcom_smgr_hall_chans));
-								break;
-							default:
-								break;
-							}
+							if (smgr->probe_count < SNS_SMGR_MAX_DEVS)
+								smgr->probe_sids[smgr->probe_count++] = sid;
 						}
 					}
 					pos += l;
 				}
+				if (smgr->probe_count > 0)
+					smgr_send_single_info(smgr, smgr->probe_sids[0]);
+			} else if (mid == SNS_SMGR_MSG_SINGLE_INFO) {
+				u16 pos = 7, mlen = get_unaligned_le16(buf + 5);
+				u16 end = min_t(int, 7 + mlen, smgr->resp_len);
+
+				while (pos + 3 <= end) {
+					u8 t = buf[pos];
+					u16 l = get_unaligned_le16(buf + pos + 1);
+
+					pos += 3;
+					if (pos + l > end)
+						break;
+					if (t == 0x03 && l >= 1) {
+						u8 cnt = buf[pos];
+						u16 p = pos + 1;
+						int i;
+
+						for (i = 0; i < cnt && p + 3 <= pos + l; i++) {
+							u8 esid = buf[p++];
+							u8 edt = buf[p++];
+							u8 nlen = buf[p++];
+							u8 vlen;
+
+							if (p + nlen + 1 > pos + l)
+								break;
+							p += nlen;
+							vlen = buf[p++];
+							if (p + vlen + 18 > pos + l)
+								break;
+							p += vlen + 18;
+							smgr_register_by_sid_dt(smgr, esid, edt);
+						}
+					}
+					pos += l;
+				}
+				if (++smgr->probe_idx < smgr->probe_count)
+					smgr_send_single_info(smgr,
+							      smgr->probe_sids[smgr->probe_idx]);
 			} else {
 				complete(&smgr->resp_done);
 			}
+		} else if (buf[0] == 0x02 &&
+			   get_unaligned_le16(buf + 3) == SNS_SMGR_MSG_BUF_REQ) {
+			smgr_handle_buf_resp(smgr, buf, ret);
 		} else if (buf[0] == 0x04 &&
 			   get_unaligned_le16(buf + 3) == SNS_SMGR_MSG_BUF_IND) {
 			smgr_handle_ind(smgr, buf, ret);
