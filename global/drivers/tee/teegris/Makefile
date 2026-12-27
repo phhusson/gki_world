@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0
-ccflags-y += -I$(srctree)/drivers/tee/teegris
-ccflags-y += -I$(srctree)/drivers/tee/teegris/include
+ccflags-y += -I$(src)
+ccflags-y += -I$(src)/include
 ccflags-$(CONFIG_TZDEV_DEPLOY_TZAR) += -D"_STR(s)=\#s" -D"KBUILD_SRC=_STR($(KBUILD_SRC))"
 ccflags-$(CONFIG_SOC_EXYNOS9820) += -DTZDEV_BOOST_CLUSTER_2
 

@@ -278,24 +278,24 @@ static void teegris_get_version(struct tee_device *teedev __always_unused,
 	vers->gen_caps = TEE_GEN_CAP_GP | TEE_GEN_CAP_MEMREF_NULL;
 }
 
-static int teegris_open(struct tee_context *ctx)
+static int teegris_ensure_ctx(struct teegris_ctx *tctx)
 {
-	struct teegris_ctx *tctx;
 	struct cmd_initialize_context req = { .base = { CMD_INITIALIZE_CONTEXT, 0 } };
 	struct cmd_reply_initialize_context rep;
 	int ret;
 
-	tctx = kzalloc_obj(*tctx);
-	if (!tctx)
-		return -ENOMEM;
-
-	mutex_init(&tctx->lock);
-	xa_init_flags(&tctx->sessions, XA_FLAGS_ALLOC);
+	mutex_lock(&tctx->lock);
+	if (tctx->ctx_sock) {
+		mutex_unlock(&tctx->lock);
+		return 0;
+	}
 
 	tctx->ctx_sock = teegris_connect_root();
 	if (IS_ERR(tctx->ctx_sock)) {
 		ret = PTR_ERR(tctx->ctx_sock);
-		goto err_free;
+		tctx->ctx_sock = NULL;
+		mutex_unlock(&tctx->lock);
+		return ret;
 	}
 
 	req.base.serial = tctx->serial++;
@@ -317,16 +317,29 @@ static int teegris_open(struct tee_context *ctx)
 
 	tctx->ctx_id = rep.ctx_id;
 	tctx->group_id = rep.group_id;
-	ctx->data = tctx;
+	mutex_unlock(&tctx->lock);
 	return 0;
 
 err_sock:
 	tz_iwsock_release(tctx->ctx_sock);
-err_free:
-	xa_destroy(&tctx->sessions);
-	mutex_destroy(&tctx->lock);
-	kfree(tctx);
+	tctx->ctx_sock = NULL;
+	mutex_unlock(&tctx->lock);
 	return ret;
+}
+
+static int teegris_open(struct tee_context *ctx)
+{
+	struct teegris_ctx *tctx;
+
+	tctx = kzalloc_obj(*tctx);
+	if (!tctx)
+		return -ENOMEM;
+
+	mutex_init(&tctx->lock);
+	xa_init_flags(&tctx->sessions, XA_FLAGS_ALLOC);
+
+	ctx->data = tctx;
+	return 0;
 }
 
 static void teegris_destroy_session(struct teegris_session *sess)
@@ -480,6 +493,10 @@ static int teegris_open_session(struct tee_context *ctx,
 	u32 sess_id;
 	int ret;
 
+	ret = teegris_ensure_ctx(tctx);
+	if (ret)
+		return ret;
+
 	sess = kzalloc_obj(*sess);
 	if (!sess)
 		return -ENOMEM;
@@ -625,6 +642,10 @@ static int teegris_shm_register_dyn(struct tee_context *ctx,
 
 	if (!tctx || !shm->kaddr || !shm->size)
 		return -EINVAL;
+
+	ret = teegris_ensure_ctx(tctx);
+	if (ret)
+		return ret;
 
 	wait = kzalloc_obj(*wait);
 	if (!wait)
