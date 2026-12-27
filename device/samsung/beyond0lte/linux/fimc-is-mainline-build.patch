@@ -1,34 +1,3 @@
-diff --git a/drivers/dma-buf/dma-heap.c b/drivers/dma-buf/dma-heap.c
-index a76bf3f8b..7114a2490 100644
---- a/drivers/dma-buf/dma-heap.c
-+++ b/drivers/dma-buf/dma-heap.c
-@@ -228,6 +228,26 @@ EXPORT_SYMBOL_NS_GPL(dma_heap_get_name, "DMA_BUF_HEAP");
-  * dma_heap_add - adds a heap to dmabuf heaps
-  * @exp_info: information needed to register this heap
-  */
-+struct dma_buf *dma_heap_alloc_buf_by_name(const char *name, size_t len,
-+					   u64 heap_flags)
-+{
-+	struct dma_heap *heap;
-+
-+	mutex_lock(&heap_list_lock);
-+	list_for_each_entry(heap, &heap_list, list) {
-+		if (!strcmp(heap->name, name)) {
-+			mutex_unlock(&heap_list_lock);
-+			return heap->ops->allocate(heap, PAGE_ALIGN(len),
-+						   O_RDWR | O_CLOEXEC,
-+						   heap_flags);
-+		}
-+	}
-+	mutex_unlock(&heap_list_lock);
-+
-+	return ERR_PTR(-ENODEV);
-+}
-+EXPORT_SYMBOL_NS_GPL(dma_heap_alloc_buf_by_name, "DMA_BUF_HEAP");
-+
- struct dma_heap *dma_heap_add(const struct dma_heap_export_info *exp_info)
- {
- 	struct dma_heap *heap, *h, *err_ret;
 diff --git a/drivers/media/platform/Kconfig b/drivers/media/platform/Kconfig
 index 0b33e927b..f39e762c4 100644
 --- a/drivers/media/platform/Kconfig
@@ -207,17 +176,3 @@ index 5d6da607d..7243ff03c 100644
  	pm_genpd_init(&pd->pd, NULL, !on);
  	ret = of_genpd_add_provider_simple(np, &pd->pd);
  
-diff --git a/include/linux/dma-heap.h b/include/linux/dma-heap.h
-index 648328a64..17e154eb8 100644
---- a/include/linux/dma-heap.h
-+++ b/include/linux/dma-heap.h
-@@ -46,6 +46,9 @@ const char *dma_heap_get_name(struct dma_heap *heap);
- 
- struct dma_heap *dma_heap_add(const struct dma_heap_export_info *exp_info);
- 
-+struct dma_buf *dma_heap_alloc_buf_by_name(const char *name, size_t len,
-+					   u64 heap_flags);
-+
- extern bool mem_accounting;
- 
- #endif /* _DMA_HEAPS_H */

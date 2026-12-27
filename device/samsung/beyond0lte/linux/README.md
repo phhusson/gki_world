@@ -444,9 +444,11 @@ Linux 7.2 for the S5K3J1 front camera, capturing **full-color 10 MP
 The required patches live in this directory:
 
 - `fimc-is-mainline-build.patch`: wires `VIDEO_EXYNOS_CSIS` (`exynos-csis.o`)
-  and `fimc-is2` into `drivers/media/platform/exynos/`, exports
-  `dma_heap_alloc_buf_by_name()`, and adds PMU RMW + EL3 D-TZPC unlock
-  (`SMC_CMD_PREPARE_PD_ONOFF = 0x82000410`) in `exynos-pm-domains.c`.
+  and `fimc-is2` into `drivers/media/platform/exynos/`, and adds PMU RMW + EL3
+  D-TZPC unlock (`SMC_CMD_PREPARE_PD_ONOFF = 0x82000410`) in
+  `exynos-pm-domains.c`.  (`dma_heap_alloc_buf_by_name()` was removed once
+  `global/drivers/media/platform/fimc-is2/fimc-is-mem.c` switched to standard
+  `dma_alloc_coherent()` + `of_reserved_mem_device_init()`.)
 - `global/drivers/media/platform/fimc-is2/`: vendor Exynos9820 4.14 `fimc-is2`
   driver ported to Linux 7.2 (formerly `fimc-is-mainline-port.patch`,
   `fimc-is-isp-bringup.patch`, `fimc-is-ak737x-af.patch`, and
@@ -660,7 +662,7 @@ mainline `drivers/accel` DRM compute accelerator on Linux 7.2:
   IDP SRAM `0x19300000`, `SFR_NPU0`/`1` `0x17900000`/`0x17a00000`,
   `PMU_NPU_CPU` `0x15862f00`, `MBOX_SFR` `0x178b0000`, IRQs `GIC_SPI 432/433`,
   clock `EXYNOS9820_CLK_ACPM_DVFS_NPU`).
-- `drivers/accel/exynos-npu/` + `include/uapi/drm/exynos_npu_accel.h`:
+- `global/drivers/accel/exynos-npu/` + `exynos9820-npu.patch` (DTSI only):
   exposes `/dev/accel/accel0` (`exynos_npu` v1.0) with:
   - **GEM DMA + PRIME dma-buf** (`drm_gem_dma_helper`, 32-bit DMA mask check on
     import, `BO_CREATE` / `BO_INFO` / `BO_WAIT` + `mmap` + standard DRM
@@ -864,6 +866,22 @@ and the fbdev console with emulation on) with the DSIM/D-PHY fully
 reinitialized by our drivers and only the DDIC left in S-Boot state;
 making the DDIC survive its own reset+init (frames landing cleanly
 afterwards) is the remaining display item.
+
+### 2026-12-20 panel reset / full takeover follow-ups
+
+Four follow-up patches land on top of the takeover work above so the kernel
+boots with `keep_panel=0`, `keep_dsim=0`, `keep_decon=0` and live TE/frame
+counters (~61 Hz) on `card2`:
+
+- `exynos9820-decon-full-takeover.patch`: clean `decon_stop()` idle wait +
+  `SRESET` on takeover, leave overlay `chmap=0` until plane enable.
+- `exynos9820-dsim-phy-golden.patch`: match S-Boot golden D-PHY config, fix
+  `samsung_dsim_transfer_finish()` race, defer `TEON`.
+- `exynos9820-dsim-funcrst.patch`: `FUNCRST`-only DSIM reset (`SWRST` breaks
+  command-mode TE after takeover), golden `INTMSK=0x8e7b4447`, send `TEON` in
+  `s6e3fa7_enable()`.
+- `exynos9820-panel-wrctrld.patch`: enable DCS brightness control (`WRCTRLD
+  0x53 0x20`) and drop the max-brightness gamma/AOR (`0x000c`) override.
 
 ## USB ACM shell and watchdog leash
 
