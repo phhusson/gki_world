@@ -1,0 +1,41 @@
+# Sony Xperia U (ST25i / kumquat) Rear Camera (IMX072) & DW9714 VCM Verification
+
+Kernel: Linux 6.18.67-dirty (SMP armv7l, U-Boot 2ndstage fastboot boot on BX9030V0CX)
+
+## V4L2 Devices
+
+/sys/class/video4linux/video0: u8500-b2r2
+/sys/class/video4linux/video1: u8500-sia-csi0
+/sys/class/video4linux/video2: u8500-sia-csi1
+/sys/class/video4linux/v4l-subdev0: imx072 pixel_array 5-0010
+/sys/class/video4linux/v4l-subdev1: imx072 binner 5-0010
+/sys/class/video4linux/v4l-subdev2: dw9714 5-000c
+/sys/class/video4linux/v4l-subdev3: mt9v115 5-003d
+
+## Rear Camera IMX072 Capture (/dev/video1)
+
+$ v4l2-grab -d /dev/video1 -w 2608 -h 1960 -n 3
+V4L2: driver=u8500-sia-csi2 card=DB8500 SIA CSI0 caps=0x05200001
+FMT: 2608x1960 fourcc=BG10 bpl=5216 sizeimage=10223360
+frame 0: seq=0 bytes=10223360 mean=30.5 first8=29 00 a9 02 01 00 95 02
+frame 1: seq=1 bytes=10223360 mean=32.5 first8=29 00 a9 02 01 00 95 02
+frame 2: seq=2 bytes=10223360 mean=32.5 first8=29 00 a9 02 01 00 95 02
+SAVED 10223360 bytes to /frame.raw
+
+## Dmesg
+
+[    0.000000] OF: reserved mem: initialized node sia-dma@a800000, compatible id shared-dma-pool
+[    0.000000] OF: reserved mem: 0x0a800000..0x0e7fffff (65536 KiB) nomap non-reusable sia-dma@a800000
+[    1.571234] u8500-sia-csi2 a0254000.camera-rx: assigned reserved memory node sia-dma@a800000
+[    2.748700] u8500-sia-csi2 a0254000.camera-rx: CSI0 bound sensor imx072 binner 5-0010 (pad 1, 2608x1960 mbus=0x3007)
+[    2.749511] u8500-sia-csi2 a0254000.camera-rx: CSI0 registered video1 (imx072 binner 5-0010)
+[   10.272696] u8500-sia-csi2 a0254000.camera-rx: CSI0 (2 lanes, 312 Mbps) configured: dt=0x2b pixw=10 ui_x4=12 comp_stat=0x0009
+[   14.125006] u8500-sia-csi2 a0254000.camera-rx: CSI0 stop: seq=6 err0=0x0600 err1=0x0004 dma_en=0x0000 eot=0x0000
+
+## DW9714 VCM Autofocus Actuator (/dev/v4l-subdev2)
+
+ctrl=Focus, Absolute min=0 max=1023 step=1 def=0
+focus set=0 readback=0
+focus set=256 readback=256
+focus set=512 readback=512
+focus set=0 readback=0

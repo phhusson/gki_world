@@ -438,6 +438,43 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     A scratch VBLANK drop buffer (`drop_paddr`) keeps IPP SD frame-locked on
     userspace buffer underruns so slow consumers never stall.
 
+## Rear Camera (`Sony IMX072` 5MP + `DW9714` VCM Autofocus)
+
+- **Sensor (`5-0010`, `0006-media-i2c-ccs-add-sony-imx072-smia-support.patch`)**:
+  mainline `ccs` SMIA/CCS driver extended for Sony IMX072 on `u8500-sia` `CSI0`
+  (2 data lanes, `312 Mbps`, `dt=0x2b`, `10 bpp`, `CLKOUT1` MCLK, `GPIO141_C12`
+  active-low reset), exposing `/dev/video1` (`u8500-sia-csi0`) plus
+  `imx072 pixel_array 5-0010` and `imx072 binner 5-0010` subdevs.
+- **VCM Autofocus (`5-000c`, `CONFIG_VIDEO_DW9714=y`)**:
+  mainline `dongwoon,dw9714` actuator linked via `lens-focus = <&imx072_vcm>`,
+  exposing `/dev/v4l-subdev2` (`Focus, Absolute`, `0..1023`).
+- Verified live in `device/sony/kumquat/evidence/linux-6.18-camera-rear.txt`:
+  captured 3 consecutive full-resolution `2608x1960` `BG10` frames
+  (`10,223,360` B each, `mean=30.5..32.5`) and verified DW9714
+  `V4L2_CID_FOCUS_ABSOLUTE` set/readback across `0 -> 256 -> 512 -> 0`.
+
+## B2R2 2D Blitter / CSC (`u8500-b2r2` V4L2 M2M)
+
+- **Driver (`80130000.b2r2`, `0019-media-platform-add-u8500-b2r2-m2m-driver.patch`)**:
+  mainline V4L2 memory-to-memory driver (`drivers/media/platform/st/u8500-b2r2/u8500-b2r2.c`,
+  `stericsson,db8500-b2r2`, IRQ 82 / `GIC_SPI 56`, `db8500_b2r2_mcde_reg` supply,
+  `PRCMU_B2R2CLK` lazy power on open/release) registered as `/dev/video0`.
+- **Supported formats**:
+  - Output (src): `ST12` (`YUV420MB`), `NV12`, `NV21`, `UYVY`, `VYUY`, `RGBP`,
+    `BX24`, `BA24`, `XR24`, `AR24`, `BGR3`
+  - Capture (dst): `UYVY`, `VYUY`, `RGBP`, `BX24`, `BA24`, `XR24`, `AR24`, `BGR3`
+- **Silicon format fixes verified on DB8500**:
+  - `B2R2_NATIVE_YCBCR42X_R2B` reads `[Cr, Cb]` (`V, U`) natively (while
+    `ST12` reads `[Cb, Cr]` natively), so `NV12` sets `.is_vuy = true` and
+    `NV21` sets `.is_vuy = false`.
+  - `B2R2_NATIVE_YCBCR422R | B2R2_TY_BIG_ENDIAN` is `VYUY` (32-bit byte swap),
+    not `YUYV`.
+  - `B2R2_NATIVE_RGB888` is `BGR24` in little-endian memory, not `RGB24`.
+- Verified live in `device/sony/kumquat/evidence/linux-6.18-b2r2.txt`:
+  **16/16 pass** (direct copy, RGB565/XBGR32/BGR24/UYVY/VYUY/NV12/NV21/ST12
+  conversions, 2x up/down scaling, and `NV12 -> RGB565` scaled conversion)
+  with 16/16 IRQ 82 completions and zero timeouts/warnings.
+
 ## Hardware-Specific Fixes (`soc/stericsson/u8500/linux/patches/`)
 
 1. **`0001-musb-gadget-deliver-pending-rx-packet-on-ep-restart.patch`**:

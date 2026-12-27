@@ -1,0 +1,117 @@
+name: Build sony/kumquat
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Build at most once per hour to avoid churning CI minutes during rapid commits.
+    - cron: '53 * * * *'
+
+concurrency:
+  group: build-sony-kumquat-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  check-changed:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      - name: Checkout repository history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check whether kumquat-relevant paths changed since last build
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "Manual dispatch — building."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          LAST_SHA=$(gh run list \
+            --repo "${{ github.repository }}" \
+            --workflow "build-sony-kumquat.yml" \
+            --branch "${{ github.ref_name }}" \
+            --status success \
+            --limit 1 \
+            --json headSha \
+            --jq '.[0].headSha // ""')
+          echo "Last successful SHA: ${LAST_SHA:-<none>}"
+          echo "Current SHA: ${{ github.sha }}"
+          if [ -z "$LAST_SHA" ]; then
+            echo "No previous successful run — building."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$LAST_SHA" = "${{ github.sha }}" ]; then
+            echo "HEAD unchanged — skipping."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED=$(git diff --name-only "$LAST_SHA" "${{ github.sha }}" -- \
+            .github/workflows/build-sony-kumquat.yml \
+            device/sony/kumquat \
+            soc/stericsson/u8500 \
+            global/harness/linux || echo "DIFF_ERROR")
+          if [ -n "$CHANGED" ]; then
+            echo "Relevant changes detected:"
+            echo "$CHANGED"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No relevant changes since $LAST_SHA — skipping."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check-changed
+    if: needs.check-changed.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install ARM32 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cpio curl \
+            device-tree-compiler flex gcc-arm-linux-gnueabihf \
+            libc6-dev-armhf-cross git kmod libncurses-dev libssl-dev \
+            lz4 make python3 rsync xz-utils zstd
+
+      - name: Cache Linux 6.18 source and Alpine armv7 rootfs
+        uses: actions/cache@v6
+        with:
+          path: |
+            .kernel/linux-6.18.y
+            .bootloader/alpine-armv7-root
+          key: sony-kumquat-linux-6.18-${{ hashFiles('device/sony/kumquat/linux/build-linux.sh', 'device/sony/kumquat/config.fragment', 'soc/stericsson/u8500/config.fragment') }}
+          restore-keys: |
+            sony-kumquat-linux-6.18-
+
+      - name: Fetch Linux 6.18 kernel if cache missed
+        run: |
+          if [ ! -f ".kernel/linux-6.18.y/Makefile" ]; then
+            mkdir -p .kernel
+            git clone --depth=1 --branch linux-6.18.y \
+              https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git \
+              .kernel/linux-6.18.y
+          fi
+
+      - name: Build kumquat Linux boot image
+        run: ./device/sony/kumquat/linux/build-linux.sh
+
+      - name: Upload kumquat boot image artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: sony-kumquat-${{ github.sha }}
+          retention-days: 14
+          path: .bootloader/build-u8500-kumquat-linux/gkiw-linux-kumquat.img

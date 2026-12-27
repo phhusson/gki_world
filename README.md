@@ -86,7 +86,7 @@ mainline driver.
 | Qualcomm MSM8998 | v7.3.6 | Userspace | Yes | Yes | Yes (UFS) | No | Touch, NFC, QMI; WiFi/audio/camera/DVFS blocked |
 | Samsung Exynos 9820 | v7.2.0 | Userspace | Yes | Yes* | Yes (UFS) | WIP | simpledrm only; panel/DSI blocked; touch, sensors, audio, BT |
 | Samsung Exynos 2400 | — | Config only | No | No | No | No | No Linux bring-up yet |
-| ST-Ericsson U8500 | — | Config only | No | No | No | No | No Linux bring-up yet |
+| ST-Ericsson U8500 | 6.18.y | Userspace | Yes | Yes | Yes (eMMC) | Yes | MCDE/DSI0, Mali-400 (Lima) + devfreq/thermal, CPUFreq, CW1200 Wi-Fi, CG2900 BT, SHRM modem/Phonet/GPRS + ISSW TEE, audio/mic/vibra, dual cameras (MT9V115 + IMX072/DW9714) via blobless SIA CSI-2, B2R2 V4L2 M2M |
 
 \* Exynos 9820 has no mainline watchdog driver; `init` reloads `WTCNT` through
 `/dev/mem` while the host heartbeat is alive.
@@ -104,7 +104,7 @@ mainline driver.
 | K-Touch i9 (`i9`) | MT6739 | 6.18.y | Userspace | Yes | Yes | Yes (eMMC) | Yes | OVL0/DSI0 KMS (48/50/60 Hz, `mm` off-0), GE8100 (48/49 Vulkan), deep suspend + RTC wake, audio (spk/hp/ep/mic), GC2385/GC5025, thermal/DVFS |
 | Samsung Galaxy S10e (`beyond0lte`) | Exynos 9820 | v7.2.0 | Userspace | Yes | Yes* | Yes (UFS) | WIP | Touch/sensors/audio/BT; simpledrm only, panel and modem missing |
 | Samsung Galaxy S24 (`e1s`) | Exynos 2400 | — | None | — | — | — | — | Scaffolded second stage only |
-| Sony Xperia U (`kumquat`) | U8500 | — | None | — | — | — | — | Second stage verified (Sony ELF32 via S1Boot, MUSB fastboot, `db8500_wdt`, `gkiw_log`, `fastboot boot`); no mainline kumquat kernel yet |
+| Sony Xperia U (`kumquat`) | U8500 | 6.18.y | Userspace | Yes | Yes | Yes (eMMC) | Yes | MCDE/DSI0 (R61408 + AS3676), AB8500 BM/charger/fuel gauge, Mali-400 devfreq/thermal, CPUFreq, CW1200 Wi-Fi, CG2900 BT, SHRM modem/pep-gprs + ISSW TEE, cyttsp/keypad, audio/mic/vibra, LEDs/flash, dual cameras (MT9V115 + IMX072/DW9714) via blobless SIA CSI-2, B2R2 V4L2 M2M |
 | Xiaomi Redmi 9A (`dandelion`) | MT6765 | 6.18.y | Userspace | Yes | No | Yes (eMMC HS400) | Yes | DSI panel, PowerVR GE8320 (49/49 Vulkan, 57.8k+ dEQP-VK pass), charger/PMIC, audio, I2C, cameras, thermal/DVFS, M4U IOMMU, 2 GiB RAM |
 
 ## Kernel targets

@@ -42,19 +42,50 @@ done
 KBUILD="make -C $KERNEL ARCH=arm CROSS_COMPILE=$CROSS_COMPILE"
 
 # Apply SoC- and device-level kernel patches idempotently.
+# Check forward first; if an earlier patch fails --reverse --check only because
+# a later patch modifies adjacent lines (e.g. 0018 + 0019 in media/platform/st),
+# verify the full stack in reverse order inside a scratch copy of touched files.
+PATCH_LIST=""
 for patch in "$ROOT"/soc/stericsson/u8500/linux/patches/*.patch \
 	     "$ROOT"/device/sony/kumquat/linux/patches/*.patch; do
 	[ -e "$patch" ] || continue
-	if git -C "$KERNEL" apply --check "$patch" 2>/dev/null; then
-		echo "applying $(basename "$patch")"
-		git -C "$KERNEL" apply "$patch"
-	elif git -C "$KERNEL" apply --reverse --check "$patch" 2>/dev/null; then
-		echo "already applied $(basename "$patch")"
-	else
-		echo "cannot apply $patch" >&2
-		exit 1
+	PATCH_LIST="$PATCH_LIST
+$patch"
+done
+
+# First pass: check if the full stack is already applied cleanly in reverse.
+REV_TMP=$(mktemp -d)
+ALL_APPLIED=1
+for patch in $(printf '%s\n' "$PATCH_LIST" | sed '/^$/d' | tac); do
+	git -C "$KERNEL" apply --numstat "$patch" | awk '{print $3}' | while read -r f; do
+		[ -n "$f" ] || continue
+		if [ ! -e "$REV_TMP/$f" ] && [ -e "$KERNEL/$f" ]; then
+			mkdir -p "$REV_TMP/$(dirname "$f")"
+			cp -a "$KERNEL/$f" "$REV_TMP/$f"
+		fi
+	done
+	if ! git -C "$REV_TMP" apply --reverse --unsafe-paths "$patch" 2>/dev/null; then
+		ALL_APPLIED=0
+		break
 	fi
 done
+rm -rf "$REV_TMP"
+
+if [ "$ALL_APPLIED" -eq 1 ]; then
+	echo "all patches already applied"
+else
+	for patch in $(printf '%s\n' "$PATCH_LIST" | sed '/^$/d'); do
+		if git -C "$KERNEL" apply --check "$patch" 2>/dev/null; then
+			echo "applying $(basename "$patch")"
+			git -C "$KERNEL" apply "$patch"
+		elif git -C "$KERNEL" apply --reverse --check "$patch" 2>/dev/null; then
+			echo "already applied $(basename "$patch")"
+		else
+			echo "cannot apply $patch" >&2
+			exit 1
+		fi
+	done
+fi
 
 CONF_TMP=$(mktemp -d)
 KCONFIG_CONFIG="$CONF_TMP/.config" $KBUILD u8500_defconfig >/dev/null
@@ -94,7 +125,8 @@ for sym in ARCH_U8500 SMP SERIAL_AMBA_PL011 SERIAL_AMBA_PL011_CONSOLE \
 	PHONET UX500_SHRM UX500_TEE \
 	LEDS_CLASS LEDS_CLASS_FLASH LEDS_LM3561 \
 	LEDS_TRIGGER_TIMER LEDS_TRIGGER_HEARTBEAT \
-	I2C_GPIO VIDEO_DEV VIDEO_MT9V115 VIDEO_U8500_SIA_CSI2; do
+	I2C_GPIO VIDEO_DEV VIDEO_MT9V115 VIDEO_CCS VIDEO_DW9714 \
+	VIDEO_U8500_SIA_CSI2 V4L_MEM2MEM_DRIVERS VIDEO_U8500_B2R2; do
 	grep -q "^CONFIG_$sym=y" "$KERNEL/.config" || {
 		echo "config check: CONFIG_$sym=y missing" >&2
 		exit 1
@@ -114,7 +146,7 @@ if ! grep -q ste-ux500-sony-kumquat \
 		>> "$KERNEL/arch/arm/boot/dts/st/Makefile"
 fi
 
-$KBUILD -j"$JOBS" Image modules_prepare st/ste-ux500-sony-kumquat.dtb
+$KBUILD -j"$JOBS" Image modules st/ste-ux500-sony-kumquat.dtb
 
 # Build minimal ARMv7 initramfs: static init + gkiw-adbd + Alpine armv7 busybox.
 ALPINE_DIR=${ALPINE_DIR:-$ROOT/.bootloader/alpine-armv7-root}

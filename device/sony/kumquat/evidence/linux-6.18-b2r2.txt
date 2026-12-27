@@ -1,0 +1,48 @@
+# Sony Xperia U (ST25i / kumquat) DB8500 B2R2 V4L2 M2M Verification
+
+Kernel: Linux 6.18.67-dirty (SMP armv7l, U-Boot 2ndstage fastboot boot on BX9030V0CX)
+Device: /dev/video0 (u8500-b2r2, 80130000.b2r2, IRQ 82 / GIC-0 88 Level, lazy power)
+Patch:  soc/stericsson/u8500/linux/patches/0019-media-platform-add-u8500-b2r2-m2m-driver.patch
+
+## Probe
+
+[    1.573259] u8500-b2r2 80130000.b2r2: DB8500 B2R2 V4L2 M2M registered as /dev/video0 (IRQ 82, lazy power)
+
+## Initial Silicon Findings (before format-table fix)
+
+- NV12 red (Cb=90, Cr=240) -> 0xff1040ff (R=16 G=64 B=255) — exact swapped Cb/Cr
+- NV21 red (Cr=240, Cb=90) -> 0xff1040ff (R=16 G=64 B=255) — exact swapped Cb/Cr
+- ST12 red (Cb=90, Cr=240) -> 0xffff0000 (R=255 G=0 B=0)   — correct (U,V native)
+- ST12 red (Cr=240, Cb=90) -> 0xff1040ff (R=16 G=64 B=255)
+  => B2R2_NATIVE_YCBCR42X_R2B reads Cr,Cb (V,U) natively; set .is_vuy=true on NV12
+     and .is_vuy=false on NV21.
+- XRGB32 red -> YUYV (B2R2_NATIVE_YCBCR422R | B2R2_TY_BIG_ENDIAN):
+  bytes 240 82 90 82 ([V, Y1, U, Y0]) => V4L2_PIX_FMT_VYUY, not YUYV.
+- XRGB32 red -> RGB24 (B2R2_NATIVE_RGB888):
+  bytes 00 00 ff ([B, G, R]) => V4L2_PIX_FMT_BGR24, not RGB24.
+
+## Post-Fix Full Live Verification (16/16 pass)
+
+driver=u8500-b2r2 card=DB8500 B2R2 2D blitter bus=platform:u8500-b2r2 caps=0x04208000
+OUT formats: ST12 NV12 NV21 UYVY VYUY RGBP BX24 BA24 XR24 AR24 BGR3
+CAP formats: UYVY VYUY RGBP BX24 BA24 XR24 AR24 BGR3
+[PASS] direct_copy_xrgb32     128x128 BX24 -> 128x128 BX24
+[PASS] xrgb32_to_rgb565       128x128 BX24 -> 128x128 RGBP
+[PASS] xrgb32_to_xbgr32       128x128 BX24 -> 128x128 XR24
+[PASS] xbgr32_to_xrgb32       128x128 XR24 -> 128x128 BX24
+[PASS] xrgb32_to_bgr24        128x128 BX24 -> 128x128 BGR3
+[PASS] bgr24_to_xrgb32        128x128 BGR3 -> 128x128 BX24
+[PASS] xrgb32_to_uyvy         128x128 BX24 -> 128x128 UYVY
+[PASS] uyvy_to_xrgb32         128x128 UYVY -> 128x128 BX24
+[PASS] xrgb32_to_vyuy         128x128 BX24 -> 128x128 VYUY
+[PASS] vyuy_to_xrgb32         128x128 VYUY -> 128x128 BX24
+[PASS] nv12_to_xrgb32         128x128 NV12 -> 128x128 BX24
+[PASS] nv21_to_xrgb32         128x128 NV21 -> 128x128 BX24
+[PASS] st12_to_xrgb32         128x128 ST12 -> 128x128 BX24
+[PASS] scale_up_xrgb32        128x128 BX24 -> 256x256 BX24
+[PASS] scale_down_xrgb32      256x256 BX24 -> 128x128 BX24
+[PASS] nv12_scale_to_rgb565   128x128 NV12 -> 256x256 RGBP
+RESULT: 16/16 passed (fails=0)
+
+--- IRQS ---
+ 82:         16          0 GIC-0  88 Level     u8500-b2r2
