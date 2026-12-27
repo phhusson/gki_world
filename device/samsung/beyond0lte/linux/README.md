@@ -527,7 +527,7 @@ Verified live with Alpine v3.25 aarch64 Mesa 26.3.1 (`mesa-dri-gallium`,
 Multi-channel `exynos-csis` (`samsung,csi-ch` 0/1/2, per-channel resolution/VC1/speed
 configuration, no unused VCDMA CMA allocation in OTF mode, preserving shared PMU
 D-PHY isolation on `0x70c`/`0x730`) plus the `S2MPB03` rear camera sub-PMIC
-regulator driver (`s2mpb03-regulator.patch`, `@56` on CMGP `hsi2c42` `0x15d30000`)
+regulator driver (`global/drivers/regulator/s2mpb03/s2mpb03.c`, `@56` on CMGP `hsi2c42` `0x15d30000`)
 and `CONFIG_CAMERA_CIS_2L4_OBJ=y` / `CONFIG_CAMERA_CIS_3P9_OBJ=y` bring up all
 three cameras on SM-G970F with clean back-to-back switching without rebooting:
 
@@ -539,8 +539,8 @@ three cameras on SM-G970F with clean back-to-back switching without rebooting:
 
 ### Back flash / torch LED (S2MPB02 FLED)
 
-`global/drivers/mfd/s2mpb02/s2mpb02.c` (in-tree patch `s2mpb02-mfd-flash.patch`,
-`CONFIG_MFD_S2MPB02=y` + `CONFIG_LEDS_CLASS_FLASH=y`) drives the S2MPB02 FLED1
+`global/drivers/mfd/s2mpb02/s2mpb02.c` (out-of-tree module,
+`CONFIG_LEDS_CLASS_FLASH=y`) drives the S2MPB02 FLED1
 channel (`0x12..0x15`) and exposes `/sys/class/leds/white:flash` via the
 standard Linux LED flash class, while `fimc-is-flash-s2mpb02`
 (`CONFIG_CAMERA_FLASH_S2MPB02_OBJ=y`, `torch-gpio = gpg2-4`,
@@ -559,7 +559,7 @@ standard Linux LED flash class, while `fimc-is-flash-s2mpb02`
 
 Next to the rear flash sits an **AMS TCS3407** (`als_rear@29` on `usi8_i2c` /
 `hsi2c20` `0x108e0000`, pins `gpp5-0`/`gpp5-1`, powered by `S2MPB02_LDO9` and
-`S2MPS19 LDO22M` `VDD_NFC_1P8`).  `tcs3407-iio.patch` (`CONFIG_TCS3407=y`)
+`S2MPS19 LDO22M` `VDD_NFC_1P8`).  `global/drivers/iio/light/tcs3407/tcs3407.c`
 adds a mainline IIO driver (`/sys/bus/iio/devices/iio:device0`, `name=tcs3407`)
 exposing:
 
@@ -1494,7 +1494,7 @@ communicating with the AP over shared DRAM (`modem_if@f0000000`, 185 MiB
 `+0x0b700000` 2 MiB) and the CP-AP mailbox (`0x15920000`, GIC SPI 41), with
 PMU power control at `0x15860000` and `ap2cp_cfg` at `0x15020000`.
 
-`exynos9820-s5000ap-modem.patch` adds a clean mainline Linux 7.2 WWAN driver
+`global/drivers/net/wwan/exynos-s5000ap/exynos_s5000ap.c` adds a clean mainline Linux 7.2 WWAN driver
 (`drivers/net/wwan/exynos_s5000ap.c`, `CONFIG_GNSS=y`, `CONFIG_WWAN=y`,
 `CONFIG_EXYNOS_S5000AP=y`) exposing:
 - `/dev/umts_boot0` (firmware/NV loading, EL3 SMC `0x82000700` signature
