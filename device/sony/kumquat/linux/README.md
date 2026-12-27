@@ -120,13 +120,16 @@ bring up the full AB8500 battery management stack (`ab8500_charger`, `ab8500_fg`
   clocks (`19.2 MHz` / `420.16 MHz`), and `413` MCDE TE/VSYNC interrupts.
 - **Multi-plane atomic KMS (`0018-drm-mcde-multi-plane-atomic-kms.patch`)**:
   replaces upstream `drm_simple_display_pipe` with a full atomic CRTC/encoder
-  and all **6 hardware overlay planes** (`OVERLAY 0..5` / `EXTSRC 0..5`:
-  1 primary + 5 overlay) exposing `zpos` (`0..5`, `normalize_zpos`), `alpha`,
-  and `pixel_blend_mode` (`PIXEL_NONE` / `PREMULTI`), per-plane positioning,
-  source cropping, arbitrary pitch/stride (`MCDE_OVLxLJINC`), all 15 MCDE
-  formats including `YUV422`, and zero-modeset atomic plane updates. Verified
-  live in `device/sony/kumquat/evidence/linux-6.18-mcde-kms.txt` (`fails=0`,
-  `629` MCDE IRQs, zero stray overlay/channel IRQs).
+  and **2 hardware planes** on channel 0 (`OVERLAY 0` primary + `OVERLAY 1`
+  overlay, matching vendor `mcde_hw.c`'s `ovly0`/`ovly1` per-channel limit;
+  using ST-Ericsson default watermarks `48/64/96` px inside DB8500's
+  `128 x 256`-bit input FIFO) exposing `zpos` (`0..1`, `normalize_zpos`),
+  `alpha`, and `pixel_blend_mode` (`PIXEL_NONE` / `PREMULTI`), per-plane
+  positioning, source cropping, arbitrary pitch/stride (`MCDE_OVLxLJINC`), all
+  15 MCDE formats including `YUV422`, and zero-modeset atomic plane updates.
+  Verified live in `device/sony/kumquat/evidence/linux-6.18-mcde-kms.txt`
+  (`2x 480x854` 32bpp overlapping + `10x` move/blend, `RISERR=0x00000000`,
+  `fails=0`, `323` MCDE IRQs, zero timeouts/stray IRQs).
 
 ## Sensors (`I2C2` / `i2c@80128000`)
 

@@ -1,5 +1,5 @@
 diff --git a/drivers/gpu/drm/mcde/mcde_display.c b/drivers/gpu/drm/mcde/mcde_display.c
-index 52043a12a..f7e2129d3 100644
+index 52043a12a..3f7e297d6 100644
 --- a/drivers/gpu/drm/mcde/mcde_display.c
 +++ b/drivers/gpu/drm/mcde/mcde_display.c
 @@ -10,15 +10,19 @@
@@ -355,7 +355,7 @@ index 52043a12a..f7e2129d3 100644
  	switch (format) {
  	case DRM_FORMAT_ARGB8888:
  	case DRM_FORMAT_ABGR8888:
-@@ -417,73 +424,63 @@ static void mcde_configure_overlay(struct mcde *mcde, enum mcde_overlay ovl,
+@@ -417,73 +424,64 @@ static void mcde_configure_overlay(struct mcde *mcde, enum mcde_overlay ovl,
  	case DRM_FORMAT_ABGR4444:
  	case DRM_FORMAT_XRGB1555:
  	case DRM_FORMAT_XBGR1555:
@@ -401,8 +401,9 @@ index 52043a12a..f7e2129d3 100644
 -	 *    multiplied with bits per pixel, should be lower than the
 -	 *    size of input_fifo_size in bits.
 -	 * 3. The value should be a multiple of a line (256 bits).
-+	 * Pixel fetch watermark level: at least 256 bits, multiple of 256 bits,
-+	 * and small enough that up to 6 active overlays fit in the input FIFO.
++	 * Pixel fetch watermark level per ST-Ericsson's mcde.h rules:
++	 * >= 256 bits, multiple of 256 bits, sum well inside DB8500's
++	 * 128 x 256-bit (32,768-bit) input FIFO.
  	 */
  	switch (cpp) {
  	case 2:
@@ -410,15 +411,13 @@ index 52043a12a..f7e2129d3 100644
 +		pixel_fetcher_watermark = 64;
  		break;
  	case 3:
--		pixel_fetcher_watermark = 96;
-+		pixel_fetcher_watermark = 32;
+ 		pixel_fetcher_watermark = 96;
  		break;
  	case 4:
 -		pixel_fetcher_watermark = 48;
 -		break;
  	default:
--		pixel_fetcher_watermark = 48;
-+		pixel_fetcher_watermark = 32;
+ 		pixel_fetcher_watermark = 48;
  		break;
  	}
 -	dev_dbg(mcde->dev, "pixel fetcher watermark level %d pixels\n",
@@ -460,7 +459,7 @@ index 52043a12a..f7e2129d3 100644
  	writel(val, mcde->regs + comp);
  }
  
-@@ -1148,23 +1145,20 @@ static void mcde_setup_dsi(struct mcde *mcde, const struct drm_display_mode *mod
+@@ -1148,23 +1146,20 @@ static void mcde_setup_dsi(struct mcde *mcde, const struct drm_display_mode *mod
  	*dsi_formatter_frame = formatter_frame;
  }
  
@@ -490,7 +489,7 @@ index 52043a12a..f7e2129d3 100644
  
  	/* This powers up the entire MCDE block and the DSI hardware */
  	ret = regulator_enable(mcde->epod);
-@@ -1173,9 +1167,8 @@ static void mcde_display_enable(struct drm_simple_display_pipe *pipe,
+@@ -1173,9 +1168,8 @@ static void mcde_display_enable(struct drm_simple_display_pipe *pipe,
  		return;
  	}
  
@@ -502,7 +501,7 @@ index 52043a12a..f7e2129d3 100644
  
  	/* Clear any pending interrupts */
  	mcde_display_disable_irqs(mcde);
-@@ -1189,43 +1182,32 @@ static void mcde_display_enable(struct drm_simple_display_pipe *pipe,
+@@ -1189,43 +1183,32 @@ static void mcde_display_enable(struct drm_simple_display_pipe *pipe,
  			       &dsi_formatter_frame, &dsi_pkt_size);
  
  	mcde->stride = mode->hdisplay * cpp;
@@ -558,7 +557,7 @@ index 52043a12a..f7e2129d3 100644
  		lcd_freq = clk_round_rate(mcde->fifoa_clk, mode->clock * 1000);
  		ret = clk_set_rate(mcde->fifoa_clk, lcd_freq);
  		if (ret)
-@@ -1239,17 +1221,9 @@ static void mcde_display_enable(struct drm_simple_display_pipe *pipe,
+@@ -1239,17 +1222,9 @@ static void mcde_display_enable(struct drm_simple_display_pipe *pipe,
  		dev_info(mcde->dev, "LCD FIFO A clk rate %lu Hz\n",
  			 clk_get_rate(mcde->fifoa_clk));
  	} else {
@@ -576,7 +575,7 @@ index 52043a12a..f7e2129d3 100644
  		mcde_configure_dsi_formatter(mcde, MCDE_DSI_FORMATTER_0,
  					     dsi_formatter_frame, dsi_pkt_size);
  	}
-@@ -1258,32 +1232,21 @@ static void mcde_display_enable(struct drm_simple_display_pipe *pipe,
+@@ -1258,32 +1233,21 @@ static void mcde_display_enable(struct drm_simple_display_pipe *pipe,
  	case MCDE_COMMAND_TE_FLOW:
  	case MCDE_COMMAND_BTA_TE_FLOW:
  	case MCDE_VIDEO_TE_FLOW:
@@ -609,7 +608,7 @@ index 52043a12a..f7e2129d3 100644
  	if (mcde->flow_mode != MCDE_COMMAND_ONESHOT_FLOW) {
  		mcde_enable_fifo(mcde, MCDE_FIFO_A);
  		dev_dbg(mcde->dev, "started MCDE video FIFO flow\n");
-@@ -1297,25 +1260,25 @@ static void mcde_display_enable(struct drm_simple_display_pipe *pipe,
+@@ -1297,25 +1261,25 @@ static void mcde_display_enable(struct drm_simple_display_pipe *pipe,
  	dev_info(drm->dev, "MCDE display is enabled\n");
  }
  
@@ -643,7 +642,7 @@ index 52043a12a..f7e2129d3 100644
  
  	event = crtc->state->event;
  	if (event) {
-@@ -1329,7 +1292,6 @@ static void mcde_display_disable(struct drm_simple_display_pipe *pipe)
+@@ -1329,7 +1293,6 @@ static void mcde_display_disable(struct drm_simple_display_pipe *pipe)
  	ret = regulator_disable(mcde->epod);
  	if (ret)
  		dev_err(drm->dev, "can't disable EPOD regulator\n");
@@ -651,7 +650,7 @@ index 52043a12a..f7e2129d3 100644
  	usleep_range(50000, 70000);
  
  	dev_info(drm->dev, "MCDE display is disabled\n");
-@@ -1369,44 +1331,104 @@ static void mcde_start_flow(struct mcde *mcde)
+@@ -1369,44 +1332,104 @@ static void mcde_start_flow(struct mcde *mcde)
  	dev_dbg(mcde->dev, "started MCDE FIFO flow\n");
  }
  
@@ -782,7 +781,7 @@ index 52043a12a..f7e2129d3 100644
  		if (crtc->state->active && drm_crtc_vblank_get(crtc) == 0) {
  			dev_dbg(mcde->dev, "arm vblank event\n");
  			drm_crtc_arm_vblank_event(crtc, event);
-@@ -1414,42 +1436,18 @@ static void mcde_display_update(struct drm_simple_display_pipe *pipe,
+@@ -1414,42 +1437,18 @@ static void mcde_display_update(struct drm_simple_display_pipe *pipe,
  			dev_dbg(mcde->dev, "insert fake vblank event\n");
  			drm_crtc_send_vblank_event(crtc, event);
  		}
@@ -829,7 +828,7 @@ index 52043a12a..f7e2129d3 100644
  	val = MCDE_PP_VCMPA |
  		MCDE_PP_VCMPB |
  		MCDE_PP_VSCC0 |
-@@ -1461,31 +1459,41 @@ static int mcde_display_enable_vblank(struct drm_simple_display_pipe *pipe)
+@@ -1461,31 +1460,41 @@ static int mcde_display_enable_vblank(struct drm_simple_display_pipe *pipe)
  	return 0;
  }
  
@@ -885,7 +884,7 @@ index 52043a12a..f7e2129d3 100644
  	static const u32 formats[] = {
  		DRM_FORMAT_ARGB8888,
  		DRM_FORMAT_ABGR8888,
-@@ -1509,11 +1517,38 @@ int mcde_display_init(struct drm_device *drm)
+@@ -1509,11 +1518,38 @@ int mcde_display_init(struct drm_device *drm)
  	if (ret)
  		return ret;
  
@@ -930,10 +929,10 @@ index 52043a12a..f7e2129d3 100644
  		return ret;
  
 diff --git a/drivers/gpu/drm/mcde/mcde_drm.h b/drivers/gpu/drm/mcde/mcde_drm.h
-index ecb70b4b7..e33aa8ddb 100644
+index ecb70b4b7..d8c1b25e1 100644
 --- a/drivers/gpu/drm/mcde/mcde_drm.h
 +++ b/drivers/gpu/drm/mcde/mcde_drm.h
-@@ -4,11 +4,17 @@
+@@ -4,11 +4,21 @@
   * Parts of this file were based on the MCDE driver by Marcus Lorentzon
   * (C) ST-Ericsson SA 2013
   */
@@ -947,12 +946,16 @@ index ecb70b4b7..e33aa8ddb 100644
  #ifndef _MCDE_DRM_H_
  #define _MCDE_DRM_H_
  
-+#define MCDE_NUM_PLANES 6
++/*
++ * DB8500 MCDE exposes 6 hardware overlays total, but vendor mcde_hw.c only
++ * binds 2 overlays (ovly0 + ovly1) per channel for reliable TE/FIFO flow.
++ */
++#define MCDE_NUM_PLANES 2
 +
  /* Shared basic registers */
  #define MCDE_CR 0x00000000
  #define MCDE_CR_IFIFOEMPTYLINECOUNT_V422_SHIFT 0
-@@ -72,7 +78,9 @@ struct mcde {
+@@ -72,7 +82,9 @@ struct mcde {
  	struct drm_panel *panel;
  	struct drm_bridge *bridge;
  	struct drm_connector *connector;
