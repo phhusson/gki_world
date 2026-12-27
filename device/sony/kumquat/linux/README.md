@@ -118,6 +118,15 @@ bring up the full AB8500 battery management stack (`ab8500_charger`, `ab8500_fg`
   automatically lit (`0x21=0xc2`, `0x22=0x8c`, `0x2a=0x00` zero low-voltage
   starvation across `64 -> 180 -> 255 -> 0 -> 180` sweep), exact DSI0 LP/HS
   clocks (`19.2 MHz` / `420.16 MHz`), and `413` MCDE TE/VSYNC interrupts.
+- **Multi-plane atomic KMS (`0018-drm-mcde-multi-plane-atomic-kms.patch`)**:
+  replaces upstream `drm_simple_display_pipe` with a full atomic CRTC/encoder
+  and all **6 hardware overlay planes** (`OVERLAY 0..5` / `EXTSRC 0..5`:
+  1 primary + 5 overlay) exposing `zpos` (`0..5`, `normalize_zpos`), `alpha`,
+  and `pixel_blend_mode` (`PIXEL_NONE` / `PREMULTI`), per-plane positioning,
+  source cropping, arbitrary pitch/stride (`MCDE_OVLxLJINC`), all 15 MCDE
+  formats including `YUV422`, and zero-modeset atomic plane updates. Verified
+  live in `device/sony/kumquat/evidence/linux-6.18-mcde-kms.txt` (`fails=0`,
+  `629` MCDE IRQs, zero stray overlay/channel IRQs).
 
 ## Sensors (`I2C2` / `i2c@80128000`)
 

@@ -1,0 +1,987 @@
+diff --git a/drivers/gpu/drm/mcde/mcde_display.c b/drivers/gpu/drm/mcde/mcde_display.c
+index 52043a12a..f7e2129d3 100644
+--- a/drivers/gpu/drm/mcde/mcde_display.c
++++ b/drivers/gpu/drm/mcde/mcde_display.c
+@@ -10,15 +10,19 @@
+ #include <linux/regulator/consumer.h>
+ #include <linux/media-bus-format.h>
+ 
++#include <drm/drm_atomic.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_blend.h>
++#include <drm/drm_bridge.h>
+ #include <drm/drm_device.h>
++#include <drm/drm_encoder.h>
+ #include <drm/drm_fb_dma_helper.h>
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_framebuffer.h>
+ #include <drm/drm_gem_atomic_helper.h>
+ #include <drm/drm_gem_dma_helper.h>
+ #include <drm/drm_mipi_dsi.h>
+-#include <drm/drm_simple_kms_helper.h>
+-#include <drm/drm_bridge.h>
++#include <drm/drm_plane_helper.h>
+ #include <drm/drm_vblank.h>
+ #include <video/mipi_display.h>
+ 
+@@ -131,7 +135,7 @@ void mcde_display_irq(struct mcde *mcde)
+ 	writel(mispp, mcde->regs + MCDE_RISPP);
+ 
+ 	if (vblank)
+-		drm_crtc_handle_vblank(&mcde->pipe.crtc);
++		drm_crtc_handle_vblank(&mcde->crtc);
+ 
+ 	if (misovl)
+ 		dev_info(mcde->dev, "some stray overlay IRQ %08x\n", misovl);
+@@ -156,101 +160,123 @@ void mcde_display_disable_irqs(struct mcde *mcde)
+ 	writel(0xFFFFFFFF, mcde->regs + MCDE_RISCHNL);
+ }
+ 
+-static int mcde_display_check(struct drm_simple_display_pipe *pipe,
+-			      struct drm_plane_state *pstate,
+-			      struct drm_crtc_state *cstate)
+-{
+-	const struct drm_display_mode *mode = &cstate->mode;
+-	struct drm_framebuffer *old_fb = pipe->plane.state->fb;
+-	struct drm_framebuffer *fb = pstate->fb;
+-
+-	if (fb) {
+-		u32 offset = drm_fb_dma_get_gem_addr(fb, pstate, 0);
+-
+-		/* FB base address must be dword aligned. */
+-		if (offset & 3) {
+-			DRM_DEBUG_KMS("FB not 32-bit aligned\n");
+-			return -EINVAL;
+-		}
+-
+-		/*
+-		 * There's no pitch register, the mode's hdisplay
+-		 * controls this.
+-		 */
+-		if (fb->pitches[0] != mode->hdisplay * fb->format->cpp[0]) {
+-			DRM_DEBUG_KMS("can't handle pitches\n");
+-			return -EINVAL;
+-		}
+-
+-		/*
+-		 * We can't change the FB format in a flicker-free
+-		 * manner (and only update it during CRTC enable).
+-		 */
+-		if (old_fb && old_fb->format != fb->format)
+-			cstate->mode_changed = true;
+-	}
+-
+-	return 0;
+-}
+-
+-static int mcde_configure_extsrc(struct mcde *mcde, enum mcde_extsrc src,
+-				 u32 format)
++static void mcde_extsrc_regs(enum mcde_extsrc src, u32 *conf, u32 *cr)
+ {
+-	u32 val;
+-	u32 conf;
+-	u32 cr;
+-
+ 	switch (src) {
+ 	case MCDE_EXTSRC_0:
+-		conf = MCDE_EXTSRC0CONF;
+-		cr = MCDE_EXTSRC0CR;
++		*conf = MCDE_EXTSRC0CONF;
++		*cr = MCDE_EXTSRC0CR;
+ 		break;
+ 	case MCDE_EXTSRC_1:
+-		conf = MCDE_EXTSRC1CONF;
+-		cr = MCDE_EXTSRC1CR;
++		*conf = MCDE_EXTSRC1CONF;
++		*cr = MCDE_EXTSRC1CR;
+ 		break;
+ 	case MCDE_EXTSRC_2:
+-		conf = MCDE_EXTSRC2CONF;
+-		cr = MCDE_EXTSRC2CR;
++		*conf = MCDE_EXTSRC2CONF;
++		*cr = MCDE_EXTSRC2CR;
+ 		break;
+ 	case MCDE_EXTSRC_3:
+-		conf = MCDE_EXTSRC3CONF;
+-		cr = MCDE_EXTSRC3CR;
++		*conf = MCDE_EXTSRC3CONF;
++		*cr = MCDE_EXTSRC3CR;
+ 		break;
+ 	case MCDE_EXTSRC_4:
+-		conf = MCDE_EXTSRC4CONF;
+-		cr = MCDE_EXTSRC4CR;
++		*conf = MCDE_EXTSRC4CONF;
++		*cr = MCDE_EXTSRC4CR;
+ 		break;
+ 	case MCDE_EXTSRC_5:
+-		conf = MCDE_EXTSRC5CONF;
+-		cr = MCDE_EXTSRC5CR;
++		*conf = MCDE_EXTSRC5CONF;
++		*cr = MCDE_EXTSRC5CR;
+ 		break;
+ 	case MCDE_EXTSRC_6:
+-		conf = MCDE_EXTSRC6CONF;
+-		cr = MCDE_EXTSRC6CR;
++		*conf = MCDE_EXTSRC6CONF;
++		*cr = MCDE_EXTSRC6CR;
+ 		break;
+ 	case MCDE_EXTSRC_7:
+-		conf = MCDE_EXTSRC7CONF;
+-		cr = MCDE_EXTSRC7CR;
++		*conf = MCDE_EXTSRC7CONF;
++		*cr = MCDE_EXTSRC7CR;
+ 		break;
+ 	case MCDE_EXTSRC_8:
+-		conf = MCDE_EXTSRC8CONF;
+-		cr = MCDE_EXTSRC8CR;
++		*conf = MCDE_EXTSRC8CONF;
++		*cr = MCDE_EXTSRC8CR;
+ 		break;
+ 	case MCDE_EXTSRC_9:
+-		conf = MCDE_EXTSRC9CONF;
+-		cr = MCDE_EXTSRC9CR;
++		*conf = MCDE_EXTSRC9CONF;
++		*cr = MCDE_EXTSRC9CR;
++		break;
++	}
++}
++
++static void mcde_overlay_regs(enum mcde_overlay ovl, u32 *conf1, u32 *conf2,
++			      u32 *crop, u32 *ljinc, u32 *cr, u32 *comp)
++{
++	switch (ovl) {
++	case MCDE_OVERLAY_0:
++		*conf1 = MCDE_OVL0CONF;
++		*conf2 = MCDE_OVL0CONF2;
++		*crop = MCDE_OVL0CROP;
++		*ljinc = MCDE_OVL0LJINC;
++		*cr = MCDE_OVL0CR;
++		*comp = MCDE_OVL0COMP;
++		break;
++	case MCDE_OVERLAY_1:
++		*conf1 = MCDE_OVL1CONF;
++		*conf2 = MCDE_OVL1CONF2;
++		*crop = MCDE_OVL1CROP;
++		*ljinc = MCDE_OVL1LJINC;
++		*cr = MCDE_OVL1CR;
++		*comp = MCDE_OVL1COMP;
++		break;
++	case MCDE_OVERLAY_2:
++		*conf1 = MCDE_OVL2CONF;
++		*conf2 = MCDE_OVL2CONF2;
++		*crop = MCDE_OVL2CROP;
++		*ljinc = MCDE_OVL2LJINC;
++		*cr = MCDE_OVL2CR;
++		*comp = MCDE_OVL2COMP;
++		break;
++	case MCDE_OVERLAY_3:
++		*conf1 = MCDE_OVL3CONF;
++		*conf2 = MCDE_OVL3CONF2;
++		*crop = MCDE_OVL3CROP;
++		*ljinc = MCDE_OVL3LJINC;
++		*cr = MCDE_OVL3CR;
++		*comp = MCDE_OVL3COMP;
++		break;
++	case MCDE_OVERLAY_4:
++		*conf1 = MCDE_OVL4CONF;
++		*conf2 = MCDE_OVL4CONF2;
++		*crop = MCDE_OVL4CROP;
++		*ljinc = MCDE_OVL4LJINC;
++		*cr = MCDE_OVL4CR;
++		*comp = MCDE_OVL4COMP;
++		break;
++	case MCDE_OVERLAY_5:
++		*conf1 = MCDE_OVL5CONF;
++		*conf2 = MCDE_OVL5CONF2;
++		*crop = MCDE_OVL5CROP;
++		*ljinc = MCDE_OVL5LJINC;
++		*cr = MCDE_OVL5CR;
++		*comp = MCDE_OVL5COMP;
+ 		break;
+ 	}
++}
++
++static int mcde_configure_extsrc(struct mcde *mcde, enum mcde_extsrc src,
++				 enum mcde_overlay ovl, u32 format)
++{
++	u32 val;
++	u32 conf;
++	u32 cr;
++
++	mcde_extsrc_regs(src, &conf, &cr);
+ 
+ 	/*
+-	 * Configure external source 0 one buffer (buffer 0)
+-	 * primary overlay ID 0.
+-	 * From mcde_hw.c ovly_update_registers() in the vendor tree
++	 * Configure external source with one buffer (buffer 0) routed to its
++	 * matching primary overlay ID.
+ 	 */
+ 	val = 0 << MCDE_EXTSRCXCONF_BUF_ID_SHIFT;
+ 	val |= 1 << MCDE_EXTSRCXCONF_BUF_NB_SHIFT;
+-	val |= 0 << MCDE_EXTSRCXCONF_PRI_OVLID_SHIFT;
++	val |= ovl << MCDE_EXTSRCXCONF_PRI_OVLID_SHIFT;
+ 
+ 	switch (format) {
+ 	case DRM_FORMAT_ARGB8888:
+@@ -335,81 +361,62 @@ static int mcde_configure_extsrc(struct mcde *mcde, enum mcde_extsrc src,
+ 	return 0;
+ }
+ 
+-static void mcde_configure_overlay(struct mcde *mcde, enum mcde_overlay ovl,
+-				   enum mcde_extsrc src,
+-				   enum mcde_channel ch,
+-				   const struct drm_display_mode *mode,
+-				   u32 format, int cpp)
++static void mcde_set_extsrc_addr(struct mcde *mcde, enum mcde_extsrc src,
++				 u32 buffer_address, u32 stride)
+ {
+-	u32 val;
+-	u32 conf1;
+-	u32 conf2;
+-	u32 crop;
+-	u32 ljinc;
+-	u32 cr;
+-	u32 comp;
++	u32 off = src * MCDE_EXTSRCXA0_GROUPOFFSET;
++
++	writel(buffer_address, mcde->regs + MCDE_EXTSRCXA0 + off);
++	writel(buffer_address + stride, mcde->regs + MCDE_EXTSRCXA1 + off);
++}
++
++static void mcde_disable_overlay(struct mcde *mcde, enum mcde_overlay ovl,
++				 enum mcde_extsrc src)
++{
++	u32 conf1, conf2, crop, ljinc, ovl_cr, comp;
++	u32 extsrc_conf, extsrc_cr;
++
++	mcde_overlay_regs(ovl, &conf1, &conf2, &crop, &ljinc, &ovl_cr, &comp);
++	mcde_extsrc_regs(src, &extsrc_conf, &extsrc_cr);
++
++	writel(0, mcde->regs + ovl_cr);
++	writel(0, mcde->regs + extsrc_cr);
++}
++
++static void mcde_configure_overlay_plane(struct mcde *mcde,
++					 enum mcde_overlay ovl,
++					 enum mcde_extsrc src,
++					 enum mcde_channel ch,
++					 struct drm_plane_state *state)
++{
++	struct drm_framebuffer *fb = state->fb;
++	u32 format = fb->format->format;
++	int cpp = fb->format->cpp[0];
++	u32 stride = fb->pitches[0];
++	u32 src_x = state->src.x1 >> 16;
++	u32 src_y = state->src.y1 >> 16;
++	u32 dst_x = state->dst.x1;
++	u32 dst_y = state->dst.y1;
++	u32 width = drm_rect_width(&state->dst);
++	u32 height = drm_rect_height(&state->dst);
++	u32 addr = drm_fb_dma_get_gem_addr(fb, state, 0) +
++		   src_y * stride + src_x * cpp;
++	u32 alpha = state->alpha >> 8;
++	u32 conf1, conf2, crop, ljinc, cr, comp;
+ 	u32 pixel_fetcher_watermark;
++	bool has_alpha = false;
++	u32 val;
+ 
+-	switch (ovl) {
+-	case MCDE_OVERLAY_0:
+-		conf1 = MCDE_OVL0CONF;
+-		conf2 = MCDE_OVL0CONF2;
+-		crop = MCDE_OVL0CROP;
+-		ljinc = MCDE_OVL0LJINC;
+-		cr = MCDE_OVL0CR;
+-		comp = MCDE_OVL0COMP;
+-		break;
+-	case MCDE_OVERLAY_1:
+-		conf1 = MCDE_OVL1CONF;
+-		conf2 = MCDE_OVL1CONF2;
+-		crop = MCDE_OVL1CROP;
+-		ljinc = MCDE_OVL1LJINC;
+-		cr = MCDE_OVL1CR;
+-		comp = MCDE_OVL1COMP;
+-		break;
+-	case MCDE_OVERLAY_2:
+-		conf1 = MCDE_OVL2CONF;
+-		conf2 = MCDE_OVL2CONF2;
+-		crop = MCDE_OVL2CROP;
+-		ljinc = MCDE_OVL2LJINC;
+-		cr = MCDE_OVL2CR;
+-		comp = MCDE_OVL2COMP;
+-		break;
+-	case MCDE_OVERLAY_3:
+-		conf1 = MCDE_OVL3CONF;
+-		conf2 = MCDE_OVL3CONF2;
+-		crop = MCDE_OVL3CROP;
+-		ljinc = MCDE_OVL3LJINC;
+-		cr = MCDE_OVL3CR;
+-		comp = MCDE_OVL3COMP;
+-		break;
+-	case MCDE_OVERLAY_4:
+-		conf1 = MCDE_OVL4CONF;
+-		conf2 = MCDE_OVL4CONF2;
+-		crop = MCDE_OVL4CROP;
+-		ljinc = MCDE_OVL4LJINC;
+-		cr = MCDE_OVL4CR;
+-		comp = MCDE_OVL4COMP;
+-		break;
+-	case MCDE_OVERLAY_5:
+-		conf1 = MCDE_OVL5CONF;
+-		conf2 = MCDE_OVL5CONF2;
+-		crop = MCDE_OVL5CROP;
+-		ljinc = MCDE_OVL5LJINC;
+-		cr = MCDE_OVL5CR;
+-		comp = MCDE_OVL5COMP;
+-		break;
+-	}
++	mcde_configure_extsrc(mcde, src, ovl, format);
++	mcde_set_extsrc_addr(mcde, src, addr, stride);
+ 
+-	val = mode->hdisplay << MCDE_OVLXCONF_PPL_SHIFT;
+-	val |= mode->vdisplay << MCDE_OVLXCONF_LPF_SHIFT;
+-	/* Use external source 0 that we just configured */
++	mcde_overlay_regs(ovl, &conf1, &conf2, &crop, &ljinc, &cr, &comp);
++
++	val = width << MCDE_OVLXCONF_PPL_SHIFT;
++	val |= height << MCDE_OVLXCONF_LPF_SHIFT;
+ 	val |= src << MCDE_OVLXCONF_EXTSRC_ID_SHIFT;
+ 	writel(val, mcde->regs + conf1);
+ 
+-	val = MCDE_OVLXCONF2_BP_PER_PIXEL_ALPHA;
+-	val |= 0xff << MCDE_OVLXCONF2_ALPHAVALUE_SHIFT;
+-	/* OPQ: overlay is opaque */
+ 	switch (format) {
+ 	case DRM_FORMAT_ARGB8888:
+ 	case DRM_FORMAT_ABGR8888:
+@@ -417,73 +424,63 @@ static void mcde_configure_overlay(struct mcde *mcde, enum mcde_overlay ovl,
+ 	case DRM_FORMAT_ABGR4444:
+ 	case DRM_FORMAT_XRGB1555:
+ 	case DRM_FORMAT_XBGR1555:
+-		/* No OPQ */
+-		break;
+-	case DRM_FORMAT_XRGB8888:
+-	case DRM_FORMAT_XBGR8888:
+-	case DRM_FORMAT_RGB888:
+-	case DRM_FORMAT_BGR888:
+-	case DRM_FORMAT_RGB565:
+-	case DRM_FORMAT_BGR565:
+-	case DRM_FORMAT_YUV422:
+-		val |= MCDE_OVLXCONF2_OPQ;
++		has_alpha = true;
+ 		break;
+ 	default:
+-		dev_err(mcde->dev, "Unknown pixel format 0x%08x\n",
+-			format);
++		has_alpha = false;
+ 		break;
+ 	}
+ 
++	if (state->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE) {
++		val = MCDE_OVLXCONF2_BP_CONSTANT_ALPHA;
++		val |= alpha << MCDE_OVLXCONF2_ALPHAVALUE_SHIFT;
++		if (alpha == 0xff)
++			val |= MCDE_OVLXCONF2_OPQ;
++	} else if (has_alpha) {
++		val = MCDE_OVLXCONF2_BP_PER_PIXEL_ALPHA;
++		val |= alpha << MCDE_OVLXCONF2_ALPHAVALUE_SHIFT;
++	} else {
++		val = MCDE_OVLXCONF2_BP_CONSTANT_ALPHA;
++		val |= alpha << MCDE_OVLXCONF2_ALPHAVALUE_SHIFT;
++		if (alpha == 0xff)
++			val |= MCDE_OVLXCONF2_OPQ;
++	}
++
+ 	/*
+-	 * Pixel fetch watermark level is max 0x1FFF pixels.
+-	 * Two basic rules should be followed:
+-	 * 1. The value should be at least 256 bits.
+-	 * 2. The sum of all active overlays pixelfetch watermark level
+-	 *    multiplied with bits per pixel, should be lower than the
+-	 *    size of input_fifo_size in bits.
+-	 * 3. The value should be a multiple of a line (256 bits).
++	 * Pixel fetch watermark level: at least 256 bits, multiple of 256 bits,
++	 * and small enough that up to 6 active overlays fit in the input FIFO.
+ 	 */
+ 	switch (cpp) {
+ 	case 2:
+-		pixel_fetcher_watermark = 128;
++		pixel_fetcher_watermark = 64;
+ 		break;
+ 	case 3:
+-		pixel_fetcher_watermark = 96;
++		pixel_fetcher_watermark = 32;
+ 		break;
+ 	case 4:
+-		pixel_fetcher_watermark = 48;
+-		break;
+ 	default:
+-		pixel_fetcher_watermark = 48;
++		pixel_fetcher_watermark = 32;
+ 		break;
+ 	}
+-	dev_dbg(mcde->dev, "pixel fetcher watermark level %d pixels\n",
+-		pixel_fetcher_watermark);
+-	val |= pixel_fetcher_watermark << MCDE_OVLXCONF2_PIXELFETCHERWATERMARKLEVEL_SHIFT;
++	val |= pixel_fetcher_watermark <<
++		MCDE_OVLXCONF2_PIXELFETCHERWATERMARKLEVEL_SHIFT;
+ 	writel(val, mcde->regs + conf2);
+ 
+-	/* Number of bytes to fetch per line */
+-	writel(mcde->stride, mcde->regs + ljinc);
+-	/* No cropping */
++	writel(stride, mcde->regs + ljinc);
+ 	writel(0, mcde->regs + crop);
+ 
+-	/* Set up overlay control register */
+ 	val = MCDE_OVLXCR_OVLEN;
+ 	val |= MCDE_OVLXCR_COLCCTRL_DISABLED;
+-	val |= MCDE_OVLXCR_BURSTSIZE_8W <<
+-		MCDE_OVLXCR_BURSTSIZE_SHIFT;
++	val |= MCDE_OVLXCR_BURSTSIZE_8W << MCDE_OVLXCR_BURSTSIZE_SHIFT;
+ 	val |= MCDE_OVLXCR_MAXOUTSTANDING_8_REQ <<
+ 		MCDE_OVLXCR_MAXOUTSTANDING_SHIFT;
+-	/* Not using rotation but set it up anyways */
+-	val |= MCDE_OVLXCR_ROTBURSTSIZE_8W <<
+-		MCDE_OVLXCR_ROTBURSTSIZE_SHIFT;
++	val |= MCDE_OVLXCR_ROTBURSTSIZE_8W << MCDE_OVLXCR_ROTBURSTSIZE_SHIFT;
+ 	writel(val, mcde->regs + cr);
+ 
+-	/*
+-	 * Set up the overlay compositor to route the overlay out to
+-	 * the desired channel
+-	 */
+-	val = ch << MCDE_OVLXCOMP_CH_ID_SHIFT;
++	val = dst_x << MCDE_OVLXCOMP_XPOS_SHIFT;
++	val |= ch << MCDE_OVLXCOMP_CH_ID_SHIFT;
++	val |= dst_y << MCDE_OVLXCOMP_YPOS_SHIFT;
++	val |= (state->normalized_zpos & 0x0f) << MCDE_OVLXCOMP_Z_SHIFT;
+ 	writel(val, mcde->regs + comp);
+ }
+ 
+@@ -1148,23 +1145,20 @@ static void mcde_setup_dsi(struct mcde *mcde, const struct drm_display_mode *mod
+ 	*dsi_formatter_frame = formatter_frame;
+ }
+ 
+-static void mcde_display_enable(struct drm_simple_display_pipe *pipe,
+-				struct drm_crtc_state *cstate,
+-				struct drm_plane_state *plane_state)
++static void mcde_crtc_atomic_enable(struct drm_crtc *crtc,
++				    struct drm_atomic_state *state)
+ {
+-	struct drm_crtc *crtc = &pipe->crtc;
+-	struct drm_plane *plane = &pipe->plane;
+ 	struct drm_device *drm = crtc->dev;
+ 	struct mcde *mcde = to_mcde(drm);
++	struct drm_crtc_state *cstate = crtc->state;
+ 	const struct drm_display_mode *mode = &cstate->mode;
+-	struct drm_framebuffer *fb = plane->state->fb;
+-	u32 format = fb->format->format;
++	struct drm_framebuffer *fb = mcde->planes[0].state->fb;
++	int cpp = fb ? fb->format->cpp[0] : 4;
+ 	int dsi_pkt_size;
+ 	int fifo_wtrmrk;
+-	int cpp = fb->format->cpp[0];
+ 	u32 dsi_formatter_frame;
+ 	u32 val;
+-	int ret;
++	int i, ret;
+ 
+ 	/* This powers up the entire MCDE block and the DSI hardware */
+ 	ret = regulator_enable(mcde->epod);
+@@ -1173,9 +1167,8 @@ static void mcde_display_enable(struct drm_simple_display_pipe *pipe,
+ 		return;
+ 	}
+ 
+-	dev_info(drm->dev, "enable MCDE, %d x %d format %p4cc\n",
+-		 mode->hdisplay, mode->vdisplay, &format);
+-
++	dev_info(drm->dev, "enable MCDE, %d x %d (multi-plane KMS)\n",
++		 mode->hdisplay, mode->vdisplay);
+ 
+ 	/* Clear any pending interrupts */
+ 	mcde_display_disable_irqs(mcde);
+@@ -1189,43 +1182,32 @@ static void mcde_display_enable(struct drm_simple_display_pipe *pipe,
+ 			       &dsi_formatter_frame, &dsi_pkt_size);
+ 
+ 	mcde->stride = mode->hdisplay * cpp;
+-	dev_dbg(drm->dev, "Overlay line stride: %u bytes\n",
+-		 mcde->stride);
+ 
+ 	/* Drain the FIFO A + channel 0 pipe so we have a clean slate */
+ 	mcde_drain_pipe(mcde, MCDE_FIFO_A, MCDE_CHANNEL_0);
+ 
+-	/*
+-	 * We set up our display pipeline:
+-	 * EXTSRC 0 -> OVERLAY 0 -> CHANNEL 0 -> FIFO A -> DSI FORMATTER 0
+-	 *
+-	 * First configure the external source (memory) on external source 0
+-	 * using the desired bitstream/bitmap format
+-	 */
+-	mcde_configure_extsrc(mcde, MCDE_EXTSRC_0, format);
++	/* Reset all 6 overlay/extsrc pairs before programming active planes */
++	for (i = 0; i < MCDE_NUM_PLANES; i++)
++		mcde_disable_overlay(mcde, i, i);
+ 
+-	/*
+-	 * Configure overlay 0 according to format and mode and take input
+-	 * from external source 0 and route the output of this overlay to
+-	 * channel 0
+-	 */
+-	mcde_configure_overlay(mcde, MCDE_OVERLAY_0, MCDE_EXTSRC_0,
+-			       MCDE_CHANNEL_0, mode, format, cpp);
++	/* Program all currently visible planes routed to channel 0 */
++	for (i = 0; i < MCDE_NUM_PLANES; i++) {
++		struct drm_plane_state *pstate = mcde->planes[i].state;
+ 
+-	/*
+-	 * Configure pixel-per-line and line-per-frame for channel 0 and then
+-	 * route channel 0 to FIFO A
+-	 */
++		if (pstate->crtc == crtc && pstate->visible && pstate->fb)
++			mcde_configure_overlay_plane(mcde, i, i,
++						     MCDE_CHANNEL_0, pstate);
++	}
++
++	/* Route channel 0 to FIFO A */
+ 	mcde_configure_channel(mcde, MCDE_CHANNEL_0, MCDE_FIFO_A, mode);
+ 
+ 	if (mcde->dpi_output) {
+ 		unsigned long lcd_freq;
+ 
+-		/* Configure FIFO A to use DPI formatter 0 */
+ 		mcde_configure_fifo(mcde, MCDE_FIFO_A, MCDE_DPI_FORMATTER_0,
+ 				    fifo_wtrmrk);
+ 
+-		/* Set up and enable the LCD clock */
+ 		lcd_freq = clk_round_rate(mcde->fifoa_clk, mode->clock * 1000);
+ 		ret = clk_set_rate(mcde->fifoa_clk, lcd_freq);
+ 		if (ret)
+@@ -1239,17 +1221,9 @@ static void mcde_display_enable(struct drm_simple_display_pipe *pipe,
+ 		dev_info(mcde->dev, "LCD FIFO A clk rate %lu Hz\n",
+ 			 clk_get_rate(mcde->fifoa_clk));
+ 	} else {
+-		/* Configure FIFO A to use DSI formatter 0 */
+ 		mcde_configure_fifo(mcde, MCDE_FIFO_A, MCDE_DSI_FORMATTER_0,
+ 				    fifo_wtrmrk);
+-
+-		/*
+-		 * This brings up the DSI bridge which is tightly connected
+-		 * to the MCDE DSI formatter.
+-		 */
+ 		mcde_dsi_enable(mcde->bridge);
+-
+-		/* Configure the DSI formatter 0 for the DSI panel output */
+ 		mcde_configure_dsi_formatter(mcde, MCDE_DSI_FORMATTER_0,
+ 					     dsi_formatter_frame, dsi_pkt_size);
+ 	}
+@@ -1258,32 +1232,21 @@ static void mcde_display_enable(struct drm_simple_display_pipe *pipe,
+ 	case MCDE_COMMAND_TE_FLOW:
+ 	case MCDE_COMMAND_BTA_TE_FLOW:
+ 	case MCDE_VIDEO_TE_FLOW:
+-		/* We are using TE in some combination */
+ 		if (mode->flags & DRM_MODE_FLAG_NVSYNC)
+ 			val = MCDE_VSCRC_VSPOL;
+ 		else
+ 			val = 0;
+ 		writel(val, mcde->regs + MCDE_VSCRC0);
+-		/* Enable VSYNC capture on TE0 */
+ 		val = readl(mcde->regs + MCDE_CRC);
+ 		val |= MCDE_CRC_SYCEN0;
+ 		writel(val, mcde->regs + MCDE_CRC);
+ 		break;
+ 	default:
+-		/* No TE capture */
+ 		break;
+ 	}
+ 
+ 	drm_crtc_vblank_on(crtc);
+ 
+-	/*
+-	 * If we're using oneshot mode we don't start the flow
+-	 * until each time the display is given an update, and
+-	 * then we disable it immediately after. For all other
+-	 * modes (command or video) we start the FIFO flow
+-	 * right here. This is necessary for the hardware to
+-	 * behave right.
+-	 */
+ 	if (mcde->flow_mode != MCDE_COMMAND_ONESHOT_FLOW) {
+ 		mcde_enable_fifo(mcde, MCDE_FIFO_A);
+ 		dev_dbg(mcde->dev, "started MCDE video FIFO flow\n");
+@@ -1297,25 +1260,25 @@ static void mcde_display_enable(struct drm_simple_display_pipe *pipe,
+ 	dev_info(drm->dev, "MCDE display is enabled\n");
+ }
+ 
+-static void mcde_display_disable(struct drm_simple_display_pipe *pipe)
++static void mcde_crtc_atomic_disable(struct drm_crtc *crtc,
++				     struct drm_atomic_state *state)
+ {
+-	struct drm_crtc *crtc = &pipe->crtc;
+ 	struct drm_device *drm = crtc->dev;
+ 	struct mcde *mcde = to_mcde(drm);
+ 	struct drm_pending_vblank_event *event;
+-	int ret;
++	int i, ret;
+ 
+ 	drm_crtc_vblank_off(crtc);
+ 
+-	/* Disable FIFO A flow */
+ 	mcde_disable_fifo(mcde, MCDE_FIFO_A, true);
+ 
+-	if (mcde->dpi_output) {
++	for (i = 0; i < MCDE_NUM_PLANES; i++)
++		mcde_disable_overlay(mcde, i, i);
++
++	if (mcde->dpi_output)
+ 		clk_disable_unprepare(mcde->fifoa_clk);
+-	} else {
+-		/* This disables the DSI bridge */
++	else
+ 		mcde_dsi_disable(mcde->bridge);
+-	}
+ 
+ 	event = crtc->state->event;
+ 	if (event) {
+@@ -1329,7 +1292,6 @@ static void mcde_display_disable(struct drm_simple_display_pipe *pipe)
+ 	ret = regulator_disable(mcde->epod);
+ 	if (ret)
+ 		dev_err(drm->dev, "can't disable EPOD regulator\n");
+-	/* Make sure we are powered down (before we may power up again) */
+ 	usleep_range(50000, 70000);
+ 
+ 	dev_info(drm->dev, "MCDE display is disabled\n");
+@@ -1369,44 +1331,104 @@ static void mcde_start_flow(struct mcde *mcde)
+ 	dev_dbg(mcde->dev, "started MCDE FIFO flow\n");
+ }
+ 
+-static void mcde_set_extsrc(struct mcde *mcde, u32 buffer_address)
++static int mcde_plane_atomic_check(struct drm_plane *plane,
++				   struct drm_atomic_state *state)
+ {
+-	/* Write bitmap base address to register */
+-	writel(buffer_address, mcde->regs + MCDE_EXTSRCXA0);
+-	/*
+-	 * Base address for next line this is probably only used
+-	 * in interlace modes.
+-	 */
+-	writel(buffer_address + mcde->stride, mcde->regs + MCDE_EXTSRCXA1);
++	struct drm_plane_state *new_pstate =
++		drm_atomic_get_new_plane_state(state, plane);
++	struct drm_crtc_state *crtc_state;
++	struct drm_framebuffer *fb = new_pstate->fb;
++	int ret;
++
++	if (!new_pstate->crtc)
++		return 0;
++
++	crtc_state = drm_atomic_get_crtc_state(state, new_pstate->crtc);
++	if (IS_ERR(crtc_state))
++		return PTR_ERR(crtc_state);
++
++	ret = drm_atomic_helper_check_plane_state(new_pstate, crtc_state,
++						  DRM_PLANE_NO_SCALING,
++						  DRM_PLANE_NO_SCALING,
++						  plane->type != DRM_PLANE_TYPE_PRIMARY,
++						  true);
++	if (ret)
++		return ret;
++
++	if (new_pstate->visible && fb) {
++		u32 src_x = new_pstate->src.x1 >> 16;
++		u32 src_y = new_pstate->src.y1 >> 16;
++		u32 offset = drm_fb_dma_get_gem_addr(fb, new_pstate, 0) +
++			     src_y * fb->pitches[0] +
++			     src_x * fb->format->cpp[0];
++
++		if (offset & 3) {
++			DRM_DEBUG_KMS("FB not 32-bit aligned\n");
++			return -EINVAL;
++		}
++	}
++
++	return 0;
+ }
+ 
+-static void mcde_display_update(struct drm_simple_display_pipe *pipe,
+-				struct drm_plane_state *old_pstate)
++static void mcde_plane_atomic_update(struct drm_plane *plane,
++				     struct drm_atomic_state *state)
++{
++	struct drm_plane_state *pstate = plane->state;
++	struct drm_crtc *crtc = pstate->crtc;
++	struct mcde *mcde = to_mcde(plane->dev);
++	unsigned int idx = plane - mcde->planes;
++
++	if (!crtc || !crtc->state->active)
++		return;
++
++	if (!pstate->visible || !pstate->fb) {
++		mcde_disable_overlay(mcde, idx, idx);
++		return;
++	}
++
++	mcde_configure_overlay_plane(mcde, idx, idx, MCDE_CHANNEL_0, pstate);
++	dev_info_once(mcde->dev, "first update of display contents\n");
++}
++
++static void mcde_plane_atomic_disable(struct drm_plane *plane,
++				      struct drm_atomic_state *state)
++{
++	struct mcde *mcde = to_mcde(plane->dev);
++	unsigned int idx = plane - mcde->planes;
++	struct drm_plane_state *old_state =
++		drm_atomic_get_old_plane_state(state, plane);
++
++	if (old_state && old_state->crtc && old_state->crtc->state->active)
++		mcde_disable_overlay(mcde, idx, idx);
++}
++
++static const struct drm_plane_helper_funcs mcde_plane_helper_funcs = {
++	.atomic_check = mcde_plane_atomic_check,
++	.atomic_update = mcde_plane_atomic_update,
++	.atomic_disable = mcde_plane_atomic_disable,
++};
++
++static const struct drm_plane_funcs mcde_plane_funcs = {
++	.update_plane = drm_atomic_helper_update_plane,
++	.disable_plane = drm_atomic_helper_disable_plane,
++	.destroy = drm_plane_cleanup,
++	.reset = drm_atomic_helper_plane_reset,
++	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
++};
++
++static void mcde_crtc_atomic_flush(struct drm_crtc *crtc,
++				   struct drm_atomic_state *state)
+ {
+-	struct drm_crtc *crtc = &pipe->crtc;
+ 	struct drm_device *drm = crtc->dev;
+ 	struct mcde *mcde = to_mcde(drm);
+ 	struct drm_pending_vblank_event *event = crtc->state->event;
+-	struct drm_plane *plane = &pipe->plane;
+-	struct drm_plane_state *pstate = plane->state;
+-	struct drm_framebuffer *fb = pstate->fb;
+ 
+-	/*
+-	 * Handle any pending event first, we need to arm the vblank
+-	 * interrupt before sending any update to the display so we don't
+-	 * miss the interrupt.
+-	 */
+ 	if (event) {
+ 		crtc->state->event = NULL;
+ 
+ 		spin_lock_irq(&crtc->dev->event_lock);
+-		/*
+-		 * Hardware must be on before we can arm any vblank event,
+-		 * this is not a scanout controller where there is always
+-		 * some periodic update going on, it is completely frozen
+-		 * until we get an update. If MCDE output isn't yet enabled,
+-		 * we just send a vblank dummy event back.
+-		 */
+ 		if (crtc->state->active && drm_crtc_vblank_get(crtc) == 0) {
+ 			dev_dbg(mcde->dev, "arm vblank event\n");
+ 			drm_crtc_arm_vblank_event(crtc, event);
+@@ -1414,42 +1436,18 @@ static void mcde_display_update(struct drm_simple_display_pipe *pipe,
+ 			dev_dbg(mcde->dev, "insert fake vblank event\n");
+ 			drm_crtc_send_vblank_event(crtc, event);
+ 		}
+-
+ 		spin_unlock_irq(&crtc->dev->event_lock);
+ 	}
+ 
+-	/*
+-	 * We do not start sending framebuffer updates before the
+-	 * display is enabled. Update events will however be dispatched
+-	 * from the DRM core before the display is enabled.
+-	 */
+-	if (fb) {
+-		mcde_set_extsrc(mcde, drm_fb_dma_get_gem_addr(fb, pstate, 0));
+-		dev_info_once(mcde->dev, "first update of display contents\n");
+-		/*
+-		 * Usually the flow is already active, unless we are in
+-		 * oneshot mode, then we need to kick the flow right here.
+-		 */
+-		if (mcde->flow_active == 0)
+-			mcde_start_flow(mcde);
+-	} else {
+-		/*
+-		 * If an update is receieved before the MCDE is enabled
+-		 * (before mcde_display_enable() is called) we can't really
+-		 * do much with that buffer.
+-		 */
+-		dev_info(mcde->dev, "ignored a display update\n");
+-	}
++	if (crtc->state->active && mcde->flow_active == 0)
++		mcde_start_flow(mcde);
+ }
+ 
+-static int mcde_display_enable_vblank(struct drm_simple_display_pipe *pipe)
++static int mcde_crtc_enable_vblank(struct drm_crtc *crtc)
+ {
+-	struct drm_crtc *crtc = &pipe->crtc;
+-	struct drm_device *drm = crtc->dev;
+-	struct mcde *mcde = to_mcde(drm);
++	struct mcde *mcde = to_mcde(crtc->dev);
+ 	u32 val;
+ 
+-	/* Enable all VBLANK IRQs */
+ 	val = MCDE_PP_VCMPA |
+ 		MCDE_PP_VCMPB |
+ 		MCDE_PP_VSCC0 |
+@@ -1461,31 +1459,41 @@ static int mcde_display_enable_vblank(struct drm_simple_display_pipe *pipe)
+ 	return 0;
+ }
+ 
+-static void mcde_display_disable_vblank(struct drm_simple_display_pipe *pipe)
++static void mcde_crtc_disable_vblank(struct drm_crtc *crtc)
+ {
+-	struct drm_crtc *crtc = &pipe->crtc;
+-	struct drm_device *drm = crtc->dev;
+-	struct mcde *mcde = to_mcde(drm);
++	struct mcde *mcde = to_mcde(crtc->dev);
+ 
+-	/* Disable all VBLANK IRQs */
+ 	writel(0, mcde->regs + MCDE_IMSCPP);
+-	/* Clear any pending IRQs */
+ 	writel(0xFFFFFFFF, mcde->regs + MCDE_RISPP);
+ }
+ 
+-static struct drm_simple_display_pipe_funcs mcde_display_funcs = {
+-	.check = mcde_display_check,
+-	.enable = mcde_display_enable,
+-	.disable = mcde_display_disable,
+-	.update = mcde_display_update,
+-	.enable_vblank = mcde_display_enable_vblank,
+-	.disable_vblank = mcde_display_disable_vblank,
++static const struct drm_crtc_helper_funcs mcde_crtc_helper_funcs = {
++	.atomic_flush = mcde_crtc_atomic_flush,
++	.atomic_enable = mcde_crtc_atomic_enable,
++	.atomic_disable = mcde_crtc_atomic_disable,
++};
++
++static const struct drm_crtc_funcs mcde_crtc_funcs = {
++	.reset = drm_atomic_helper_crtc_reset,
++	.destroy = drm_crtc_cleanup,
++	.set_config = drm_atomic_helper_set_config,
++	.page_flip = drm_atomic_helper_page_flip,
++	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
++	.enable_vblank = mcde_crtc_enable_vblank,
++	.disable_vblank = mcde_crtc_disable_vblank,
++};
++
++static const struct drm_encoder_funcs mcde_encoder_funcs = {
++	.destroy = drm_encoder_cleanup,
+ };
+ 
+ int mcde_display_init(struct drm_device *drm)
+ {
+ 	struct mcde *mcde = to_mcde(drm);
+-	int ret;
++	unsigned int blend_caps = BIT(DRM_MODE_BLEND_PIXEL_NONE) |
++				  BIT(DRM_MODE_BLEND_PREMULTI);
++	int i, ret;
+ 	static const u32 formats[] = {
+ 		DRM_FORMAT_ARGB8888,
+ 		DRM_FORMAT_ABGR8888,
+@@ -1509,11 +1517,38 @@ int mcde_display_init(struct drm_device *drm)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = drm_simple_display_pipe_init(drm, &mcde->pipe,
+-					   &mcde_display_funcs,
+-					   formats, ARRAY_SIZE(formats),
+-					   NULL,
+-					   mcde->connector);
++	for (i = 0; i < MCDE_NUM_PLANES; i++) {
++		enum drm_plane_type type = (i == 0) ?
++			DRM_PLANE_TYPE_PRIMARY : DRM_PLANE_TYPE_OVERLAY;
++
++		ret = drm_universal_plane_init(drm, &mcde->planes[i],
++					       (i == 0) ? 0 : BIT(0),
++					       &mcde_plane_funcs,
++					       formats, ARRAY_SIZE(formats),
++					       NULL, type, "ovl-%d", i);
++		if (ret)
++			return ret;
++		drm_plane_helper_add(&mcde->planes[i],
++				     &mcde_plane_helper_funcs);
++		drm_plane_create_alpha_property(&mcde->planes[i]);
++		drm_plane_create_blend_mode_property(&mcde->planes[i],
++						     blend_caps);
++		drm_plane_create_zpos_property(&mcde->planes[i], i,
++					       0, MCDE_NUM_PLANES - 1);
++	}
++
++	ret = drm_crtc_init_with_planes(drm, &mcde->crtc,
++					&mcde->planes[0], NULL,
++					&mcde_crtc_funcs, "mcde-crtc0");
++	if (ret)
++		return ret;
++	drm_crtc_helper_add(&mcde->crtc, &mcde_crtc_helper_funcs);
++
++	mcde->encoder.possible_crtcs = drm_crtc_mask(&mcde->crtc);
++	ret = drm_encoder_init(drm, &mcde->encoder, &mcde_encoder_funcs,
++			       mcde->dpi_output ? DRM_MODE_ENCODER_DPI :
++						  DRM_MODE_ENCODER_DSI,
++			       "mcde-enc0");
+ 	if (ret)
+ 		return ret;
+ 
+diff --git a/drivers/gpu/drm/mcde/mcde_drm.h b/drivers/gpu/drm/mcde/mcde_drm.h
+index ecb70b4b7..e33aa8ddb 100644
+--- a/drivers/gpu/drm/mcde/mcde_drm.h
++++ b/drivers/gpu/drm/mcde/mcde_drm.h
+@@ -4,11 +4,17 @@
+  * Parts of this file were based on the MCDE driver by Marcus Lorentzon
+  * (C) ST-Ericsson SA 2013
+  */
+-#include <drm/drm_simple_kms_helper.h>
++#include <drm/drm_bridge.h>
++#include <drm/drm_crtc.h>
++#include <drm/drm_device.h>
++#include <drm/drm_encoder.h>
++#include <drm/drm_plane.h>
+ 
+ #ifndef _MCDE_DRM_H_
+ #define _MCDE_DRM_H_
+ 
++#define MCDE_NUM_PLANES 6
++
+ /* Shared basic registers */
+ #define MCDE_CR 0x00000000
+ #define MCDE_CR_IFIFOEMPTYLINECOUNT_V422_SHIFT 0
+@@ -72,7 +78,9 @@ struct mcde {
+ 	struct drm_panel *panel;
+ 	struct drm_bridge *bridge;
+ 	struct drm_connector *connector;
+-	struct drm_simple_display_pipe pipe;
++	struct drm_crtc crtc;
++	struct drm_encoder encoder;
++	struct drm_plane planes[MCDE_NUM_PLANES];
+ 	struct mipi_dsi_device *mdsi;
+ 	bool dpi_output;
+ 	s16 stride;
+diff --git a/drivers/gpu/drm/mcde/mcde_drv.c b/drivers/gpu/drm/mcde/mcde_drv.c
+index 5f2c462ba..688892085 100644
+--- a/drivers/gpu/drm/mcde/mcde_drv.c
++++ b/drivers/gpu/drm/mcde/mcde_drv.c
+@@ -172,6 +172,7 @@ static int mcde_modeset_init(struct drm_device *drm)
+ 	mode_config->max_width = 1920;
+ 	mode_config->min_height = 1;
+ 	mode_config->max_height = 1080;
++	mode_config->normalize_zpos = true;
+ 
+ 	ret = drm_vblank_init(drm, 1);
+ 	if (ret) {
+@@ -186,8 +187,7 @@ static int mcde_modeset_init(struct drm_device *drm)
+ 	}
+ 
+ 	/* Attach the bridge. */
+-	ret = drm_simple_display_pipe_attach_bridge(&mcde->pipe,
+-						    mcde->bridge);
++	ret = drm_bridge_attach(&mcde->encoder, mcde->bridge, NULL, 0);
+ 	if (ret) {
+ 		dev_err(drm->dev, "failed to attach display output bridge\n");
+ 		return ret;

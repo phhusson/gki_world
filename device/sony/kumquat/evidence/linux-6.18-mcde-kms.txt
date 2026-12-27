@@ -1,0 +1,30 @@
+# Sony Xperia U (ST25i / kumquat) MCDE Multi-Plane Atomic KMS Verification
+
+Kernel: Linux 6.18.67-dirty (SMP armv7l, U-Boot 2ndstage fastboot boot on BX9030V0CX)
+Patch:  soc/stericsson/u8500/linux/patches/0018-drm-mcde-multi-plane-atomic-kms.patch
+
+## DRM / KMS Enumeration
+
+/sys/class/drm/card0 -> lima
+/sys/class/drm/card1 -> mcde
+/sys/class/drm/card1-DSI-1: status=connected enabled=enabled modes=480x854
+
+CRTC count=1 id=63
+PLANE count=6
+  plane[0] id=33 type=1 possible_crtcs=0x1 formats=15 zpos=0 alpha=0xffff
+  plane[1] id=38 type=0 possible_crtcs=0x1 formats=15 zpos=1 alpha=0xffff
+  plane[2] id=43 type=0 possible_crtcs=0x1 formats=15 zpos=2 alpha=0xffff
+  plane[3] id=48 type=0 possible_crtcs=0x1 formats=15 zpos=3 alpha=0xffff
+  plane[4] id=53 type=0 possible_crtcs=0x1 formats=15 zpos=4 alpha=0xffff
+  plane[5] id=58 type=0 possible_crtcs=0x1 formats=15 zpos=5 alpha=0xffff
+
+## Live Atomic Multi-Plane Test
+
+- Atomic commit: ovl-0 (480x854 XRGB8888) + ovl-1 (200x200 ARGB8888 @ 40,80) +
+  ovl-2 (160x160 ARGB8888 @ 180,180) + ovl-3 (120x120 XRGB8888 @ 140,380)
+- Zero-modeset reposition & constant-alpha update (alpha=0x8000): 5 consecutive commits
+- Clean disable of ovl-1..ovl-3
+MULTI-PLANE KMS TEST: fails=0
+
+--- IRQS ---
+ 88:        629          0 GIC-0  80 Level     mcde
