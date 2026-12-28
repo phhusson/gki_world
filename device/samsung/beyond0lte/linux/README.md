@@ -1391,49 +1391,59 @@ that the root cause is fixed; the register isolation is summarized here.
 ## Fingerprint demo
 
 `fp-demo/fp_demo.c` is a standalone FLOSS userspace demo for the deployed
-stock EGIS ET523 FINGER trustlet.  It talks directly to TEEgris over
-`/dev/tziwsock` and `/dev/tziwshmem` as a static aarch64 Linux binary
+stock EGIS ET523 FINGER trustlet.  It talks directly to TEEgris over the
+standard Linux TEE device (`/dev/tee0`) as a static aarch64 Linux binary
 with no proprietary userspace libraries (no `libbauthtzcommon.so`, no
-`libteecl.so`, no Android bionic linker).
+`libteecl.so`, no Android bionic linker, no `propshim2.so`, no stock
+`tzdaemon`/`tzts_daemon`).
 
 Prerequisites on the phone:
 
-- boot `/tmp/opencode/b0lte-fpfix.img` (the SYSREG_PERIC0 PCLK fix);
-- load the TEEgris stack (`tzdev_core.ko`, `scsi_srpmb-teegris.ko`,
-  `gkiw-fpclkhold.ko`, `gkiw-fppwr.ko`, `gkiw-fpdevctrl.ko`,
-  `propshim2.so`, `tzdaemon`, `tzts_daemon`) with `/vendor` bound to the
-  stock vendor partition and ACSD reporting Ready;
-- `gkiw-fpclkhold.ko` must set `usi@104500c0` `ipclk` (`dout_peric0_usi00_usi`)
-  to **50 MHz** (`12.5 MHz * 4`, matching `etspi_sec_spi_prepare`); leaving
-  it at the 200 MHz default overclocks the sensor SPI 4x and causes
-  capture noise / `026102 0xab` ESD recovery loops;
-- `/tmp/calib.dat`, the 22084-byte blob from the stock GSI userdata
-  `/data/vendor/biometrics/meta/calib.dat` (sha256
-  `19b217e9c7fb530b2e2a98d64685cb9b01d63ceaacc5b72812cdeaea544a677f`).
+- kernel with the SYSREG_PERIC0 PCLK fix and `teegris.ko` +
+  `scsi_srpmb-teegris.ko` loaded, with `startup.tzar` extracted to
+  `/lib/firmware/teegris/startup.tzar` and the vendor TAs
+  (`/vendor/tee/*`, `/vendor/tee/driver/*`) symlinked into
+  `/lib/firmware/teegris/`;
+- `teegris-supplicant` running on `/dev/teepriv0`, and the FLOSS
+  `global/drivers/tee/teegris/teegris-tzdaemon.c` binary bind-mounted over
+  both `/vendor/bin/tzdaemon` (opens `CMD_OPEN_TZDAEMON_CONNECTION` and
+  the built-in Trusted Storage TA `00000005-0005-0005-0505-050505050505`)
+  and `/vendor/bin/tzts_daemon` (connects to `socket://acsd` and loads the
+  4 driver TAs in `/vendor/tee/driver/`);
+- `gkiw-fpctrl.ko` (or separate `fpclkhold`/`fppwr`/`fpdevctrl` helpers)
+  holding `usi@104500c0` `ipclk` (`dout_peric0_usi00_usi`) at **50 MHz**
+  (`12.5 MHz * 4`, matching `etspi_sec_spi_prepare`), driving sensor power
+  GPIOs (`gph1-0` LDO, `gpg0-6` SLEEP, `gpg0-7` RST), and exposing
+  `/proc/fpdevctrl`;
+- calibration blob: **optional** — if `/tmp/calib.dat` is unavailable,
+  pass `--calib /dev/null` to `fp_demo selftest` and `TA_CMD_PREPARE`
+  generates a valid 22084-byte calibration blob (saved by `fp_demo` to
+  `/tmp/calib_gen.dat`, read from `g_iobuf + 0x100014` where
+  `be32(out + 4) + 0x74 == outlen`).
 
-Build and push on the host:
+Build on the host (`build.sh` passes `-march=armv8-a` for Exynos9820):
 
 ```sh
 device/samsung/beyond0lte/linux/fp-demo/build.sh
-adb -s RF8M40550Q push device/samsung/beyond0lte/linux/fp-demo/fp_demo /tmp/fp_demo
 ```
 
 Run on the phone (no `LD_LIBRARY_PATH` needed):
 
 ```sh
-adb -s RF8M40550Q shell 'chmod +x /tmp/fp_demo && /tmp/fp_demo selftest'
+/bin/fp_demo selftest --calib /dev/null
 ```
 
-`selftest` is non-touch: it opens the FINGER session over `/dev/tziwsock`,
+`selftest` is non-touch: it opens the FINGER session over `/dev/tee0`,
 runs `TA_CMD_TYPE_CHECK(4)` (sensor type `3`), runs the `TA_CMD_PREPARE`
 loop (`62` -> `Control_OP 83` + `/proc/fpdevctrl` power cycle +
-`Control_OP 84`, then `41`, `42`, `0`), and verifies initial enroll
-state (`op=4`, DRDY wait).
+`Control_OP 84`, then `41`, `42`, `0`, saving the 22084-byte blob to
+`/tmp/calib_gen.dat`), and verifies initial enroll state (`op=4`, DRDY
+wait).
 
 Enroll (touch required):
 
 ```sh
-adb -s RF8M40550Q shell '/tmp/fp_demo enroll --timeout 90 --template /tmp/fp.tpl --meta /tmp/fp.meta'
+/bin/fp_demo enroll --calib /tmp/calib_gen.dat --timeout 90 --template /tmp/fp.tpl --meta /tmp/fp.meta
 ```
 
 This mirrors `FPBAuthService::enroll` (`*op = 1` on every call,
@@ -1443,13 +1453,16 @@ the enrolled template and `Control_OP(45)` metadata.  Identify uses
 those two files:
 
 ```sh
-adb -s RF8M40550Q shell '/tmp/fp_demo identify -t /tmp/fp.tpl -m /tmp/fp.meta --timeout 60'
+/bin/fp_demo identify --calib /tmp/calib_gen.dat -t /tmp/fp.tpl -m /tmp/fp.meta --timeout 60
 ```
 
-End-to-end hardware enroll (`100%`, template + metadata saved) and
-identify (matching enrolled finger returns `ret=0`, `out1=0,1` with
-`userinfo[0]=0xff` skipping Keymaster HAT signing; non-matching finger
-returns `ret=32`) are verified live on SM-G970F.
+Verified live on SM-G970F (`RF8M40550Q`) over the pure FLOSS stack
+(`teegris.ko` + `teegris-supplicant` + `teegris-tzdaemon` + runtime
+`/tmp/calib_gen.dat`): `selftest` passes (`RC_FP=0`) and hardware
+`enroll` completes to `100%` (template saved: `112180` bytes; note
+`Control_OP(45)` metadata fetch currently returns `ret=51`).  Earlier
+runs with stock `calib.dat` also verified `identify` (match `ret=0`,
+`out1=0,1` with `userinfo[0]=0xff`; mismatch `ret=32`).
 
 
 ## SoC & board thermal (TMU + CMGP ADC thermistors)
