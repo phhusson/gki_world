@@ -1095,6 +1095,11 @@ static void watchdog_daemon(void)
 		 * timeout and unwedges the device.
 		 */
 		if (now_beating) {
+#ifdef GKIW_WDT_MMIO_BASE
+			if (mmio)
+				mmio_wdt_ping();
+			else
+#endif
 			if (ioctl(wdt, WDIOC_KEEPALIVE, 0))
 				klog("gkiw-wdt: keepalive failed: %s\n",
 				     strerror(errno));

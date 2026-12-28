@@ -338,7 +338,7 @@ static int ta_prepare(uint32_t *op, const uint8_t *calib, uint32_t clen,
 
 		*outlen = l;
 		if (out && l <= 0xa000)
-			memcpy(out, g_iobuf + 0x100020, l);
+			memcpy(out, g_iobuf + 0x100014, l);
 	}
 	return r;
 }
@@ -666,8 +666,18 @@ static int prepare_trustlet(uint32_t type_arg)
 			free(out);
 			return r;
 		}
-		if (op == 0)
+		if (op == 0) {
+			if (outlen > 0) {
+				FILE *cf = fopen("/tmp/calib_gen.dat", "wb");
+				if (cf) {
+					fwrite(out, 1, outlen, cf);
+					fclose(cf);
+					printf("Prepare: saved %u bytes to /tmp/calib_gen.dat\n",
+					       outlen);
+				}
+			}
 			break;
+		}
 		if (op == 62)
 			fp_power_cycle(word ? word : 15);
 		else if (op == 7)
