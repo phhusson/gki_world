@@ -1,0 +1,397 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Mon, 28 Dec 2026 22:57:00 +0100
+Subject: [PATCH] gkiw: msm8998: enable UFS and mark active A/B slot bootable
+
+ABL tracks A/B boot attempts on boot_a / boot_b via Qualcomm's GPT
+partition entry attribute bits (bits 48..55):
+
+  - bits 48..49: priority (0..3)
+  - bit  50:     active
+  - bits 51..53: retry count (0..7)
+  - bit  54:     successful
+  - bit  55:     unbootable
+
+Because the 2ndstage previously had UFS disabled, it never marked its
+current slot successful.  After enough resets ABL marked boot_a
+unbootable (slot-retry-count:a:0, slot-unbootable:a:yes) and dropped
+into ABL fastboot.
+
+Enable UFS using the existing SDM845 QMP UFS PHY table (matching Linux
+drivers/phy/qualcomm/phy-qcom-qmp-ufs.c), make the GCC reset optional in
+ufs-qcom.c (the MSM8998 GCC is a stub driver), and update the active
+slot's boot_<x> GPT attributes in qcom_late_init() when needed.  Both
+primary and backup GPT entries and headers are updated with fresh CRCs;
+the protective MBR and unrelated partitions are not touched.
+
+diff --git a/drivers/phy/qcom/phy-qcom-qmp-ufs.c b/drivers/phy/qcom/phy-qcom-qmp-ufs.c
+--- a/drivers/phy/qcom/phy-qcom-qmp-ufs.c
++++ b/drivers/phy/qcom/phy-qcom-qmp-ufs.c
+@@ -1740,5 +1740,6 @@ static const struct udevice_id qmp_ufs_ids[] = {
+ 	{ .compatible = "qcom,milos-qmp-ufs-phy", .data = (ulong)&milos_ufsphy_cfg, },
+ 	{ .compatible = "qcom,sa8775p-qmp-ufs-phy", .data = (ulong)&sa8775p_ufsphy_cfg, },
++	{ .compatible = "qcom,msm8998-qmp-ufs-phy", .data = (ulong)&sdm845_ufsphy_cfg },
+ 	{ .compatible = "qcom,sdm845-qmp-ufs-phy", .data = (ulong)&sdm845_ufsphy_cfg },
+ 	{ .compatible = "qcom,sm6115-qmp-ufs-phy", .data = (ulong)&sm6115_ufsphy_cfg, },
+ 	{ .compatible = "qcom,sm6125-qmp-ufs-phy", .data = (ulong)&sm6115_ufsphy_cfg, },
+diff --git a/drivers/ufs/ufs-qcom.c b/drivers/ufs/ufs-qcom.c
+--- a/drivers/ufs/ufs-qcom.c
++++ b/drivers/ufs/ufs-qcom.c
+@@ -102,6 +102,9 @@ static int ufs_qcom_reset(struct ufs_hba *hba)
+ 	struct ufs_qcom_priv *priv = dev_get_priv(hba->dev);
+ 	int ret;
+ 
++	if (!reset_valid(&priv->core_reset))
++		return 0;
++
+ 	ret = reset_assert(&priv->core_reset);
+ 	if (ret) {
+ 		dev_err(hba->dev, "%s: core_reset assert failed, err = %d\n",
+@@ -674,8 +677,10 @@ static int ufs_qcom_probe(struct udevice *dev)
+ 	/* get resets */
+ 	ret = reset_get_by_name(dev, "rst", &priv->core_reset);
+ 	if (ret) {
+-		dev_err(dev, "failed to get reset, ret:%d\n", ret);
+-		return ret;
++		/* Some SoCs use a stub GCC without reset-cells. */
++		dev_warn(dev, "no rst reset, skipping host reset (ret:%d)\n",
++			 ret);
++		priv->core_reset.dev = NULL;
+ 	}
+ 
+ 	ret = gpio_request_by_name(dev, "reset-gpios", 0, &priv->reset, GPIOD_IS_OUT);
+diff --git a/arch/arm/dts/msm8998-fxtec-pro1-u-boot.dtsi b/arch/arm/dts/msm8998-fxtec-pro1-u-boot.dtsi
+--- a/arch/arm/dts/msm8998-fxtec-pro1-u-boot.dtsi
++++ b/arch/arm/dts/msm8998-fxtec-pro1-u-boot.dtsi
+@@ -92,13 +92,19 @@
+ 	status = "okay";
+ };
+ 
+-/* No storage or PCIe in the dev second stage. */
++/*
++ * Enable UFS so the second stage can mark the current A/B slot bootable in
++ * the GPT.  GCC is a stub without reset or power-domain providers.
++ */
+ &ufshc {
+-	status = "disabled";
++	/delete-property/ power-domains;
++	/delete-property/ resets;
++	status = "okay";
+ };
+ 
+ &ufsphy {
+-	status = "disabled";
++	/delete-property/ resets;
++	status = "okay";
+ };
+ 
+ &sdhc2 {
+diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
+--- a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
++++ b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
+@@ -10,19 +10,27 @@
+  */
+ 
+ #include <asm/io.h>
++#include <blk.h>
+ #include <command.h>
++#include <dm/device.h>
++#include <dm/uclass.h>
+ #include <env.h>
+ #include <fastboot.h>
+ #include <fdtdec.h>
+ #include <init.h>
+ #include <linux/delay.h>
+ #include <linux/errno.h>
+ #include <linux/libfdt.h>
+ #include <linux/sizes.h>
+ #include <lmb.h>
+ #include <log.h>
++#include <malloc.h>
++#include <part_efi.h>
+ #include <power/pmi8998_battery.h>
++#include <scsi.h>
+ #include <time.h>
++#include <u-boot/crc.h>
++#include <ufs.h>
+ #include <vsprintf.h>
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+@@ -327,11 +334,277 @@ static void gkiw_power_check(void)
+ 
+ #endif /* CONFIG_PMI8998_BATTERY */
+ 
++#if CONFIG_IS_ENABLED(UFS) && CONFIG_IS_ENABLED(SCSI)
++/*
++ * Qualcomm ABL A/B GPT partition entry attribute bits (in byte 6 of
++ * gpt_entry.attributes, i.e. bits 48..55).
++ */
++#define QCOM_AB_PRIO_MASK	(0x3ULL << 48)
++#define QCOM_AB_PRIO_MAX	(0x3ULL << 48)
++#define QCOM_AB_ACTIVE		(0x1ULL << 50)
++#define QCOM_AB_RETRY_MASK	(0x7ULL << 51)
++#define QCOM_AB_RETRY_MAX	(0x7ULL << 51)
++#define QCOM_AB_SUCCESSFUL	(0x1ULL << 54)
++#define QCOM_AB_UNBOOTABLE	(0x1ULL << 55)
++
++static int gkiw_gpt_name_eq(const gpt_entry *e, const char *ascii)
++{
++	int i;
++
++	for (i = 0; i < PARTNAME_SZ; i++) {
++		u16 ch = le16_to_cpu(e->partition_name[i]);
++		if (ch != (u16)(unsigned char)ascii[i])
++			return 0;
++		if (!ch)
++			return 1;
++	}
++
++	return !ascii[PARTNAME_SZ];
++}
++
++static char gkiw_current_slot_char(void)
++{
++	const void *fdt = gd->fdt_blob;
++	const char *bootargs, *p;
++	int chosen;
++
++	if (!fdt)
++		return 0;
++
++	chosen = fdt_path_offset(fdt, "/chosen");
++	if (chosen < 0)
++		return 0;
++
++	bootargs = fdt_getprop(fdt, chosen, "bootargs", NULL);
++	if (!bootargs)
++		return 0;
++
++	p = strstr(bootargs, "androidboot.slot_suffix=_");
++	if (!p)
++		return 0;
++
++	p += strlen("androidboot.slot_suffix=_");
++	if (*p == 'a' || *p == 'b')
++		return *p;
++
++	return 0;
++}
++
++static int gkiw_gpt_hdr_valid(const gpt_header *h, unsigned long blksz)
++{
++	u32 hdr_sz, saved_crc, calc_crc;
++	gpt_header tmp;
++
++	if (le64_to_cpu(h->signature) != GPT_HEADER_SIGNATURE_UBOOT)
++		return 0;
++
++	hdr_sz = le32_to_cpu(h->header_size);
++	if (hdr_sz < sizeof(*h) || hdr_sz > blksz)
++		return 0;
++
++	saved_crc = le32_to_cpu(h->header_crc32);
++	memcpy(&tmp, h, sizeof(tmp));
++	tmp.header_crc32 = 0;
++	calc_crc = crc32(0, (const unsigned char *)&tmp, sizeof(tmp));
++	if (hdr_sz != sizeof(tmp))
++		return 0;
++
++	return saved_crc == calc_crc;
++}
++
++static int gkiw_ab_try_lun(struct blk_desc *desc, char slot_ch)
++{
++	unsigned long blksz = desc->blksz;
++	u8 *pri_buf = NULL, *bak_buf = NULL, *entries = NULL;
++	gpt_header *pri_h, *bak_h;
++	u32 num_ent, ent_sz, ent_bytes, ent_blks, calc_crc, mod_idx = 0;
++	u64 pri_ent_lba, bak_lba, bak_ent_lba, old_attr, new_attr;
++	int i, idx_a = -1, idx_b = -1, target = -1, ret = -ENOENT;
++	char target_name[8];
++
++	if (blksz < sizeof(gpt_header) || desc->lba < 34)
++		return -EINVAL;
++
++	pri_buf = memalign(ARCH_DMA_MINALIGN, blksz);
++	bak_buf = memalign(ARCH_DMA_MINALIGN, blksz);
++	if (!pri_buf || !bak_buf) {
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	if (blk_dread(desc, GPT_PRIMARY_PARTITION_TABLE_LBA, 1, pri_buf) != 1) {
++		ret = -EIO;
++		goto out;
++	}
++
++	pri_h = (gpt_header *)pri_buf;
++	if (!gkiw_gpt_hdr_valid(pri_h, blksz))
++		goto out;
++
++	num_ent = le32_to_cpu(pri_h->num_partition_entries);
++	ent_sz = le32_to_cpu(pri_h->sizeof_partition_entry);
++	if (!num_ent || ent_sz != sizeof(gpt_entry) || num_ent > 256)
++		goto out;
++
++	ent_bytes = num_ent * ent_sz;
++	ent_blks = DIV_ROUND_UP(ent_bytes, blksz);
++	pri_ent_lba = le64_to_cpu(pri_h->partition_entry_lba);
++	bak_lba = le64_to_cpu(pri_h->alternate_lba);
++
++	entries = memalign(ARCH_DMA_MINALIGN, ent_blks * blksz);
++	if (!entries) {
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	if (blk_dread(desc, pri_ent_lba, ent_blks, entries) != ent_blks) {
++		ret = -EIO;
++		goto out;
++	}
++
++	calc_crc = crc32(0, entries, ent_bytes);
++	if (calc_crc != le32_to_cpu(pri_h->partition_entry_array_crc32)) {
++		printf("gkiw: ab: lun %d GPT entries CRC mismatch\n", desc->lun);
++		ret = -EINVAL;
++		goto out;
++	}
++
++	for (i = 0; i < num_ent; i++) {
++		gpt_entry *e = (gpt_entry *)(entries + i * ent_sz);
++		if (gkiw_gpt_name_eq(e, "boot_a"))
++			idx_a = i;
++		else if (gkiw_gpt_name_eq(e, "boot_b"))
++			idx_b = i;
++	}
++
++	if (idx_a < 0 && idx_b < 0)
++		goto out;
++
++	if (slot_ch == 'a' && idx_a >= 0) {
++		target = idx_a;
++	} else if (slot_ch == 'b' && idx_b >= 0) {
++		target = idx_b;
++	} else if (idx_a >= 0 &&
++		   (((gpt_entry *)(entries + idx_a * ent_sz))->attributes.raw & QCOM_AB_ACTIVE)) {
++		target = idx_a;
++		slot_ch = 'a';
++	} else if (idx_b >= 0 &&
++		   (((gpt_entry *)(entries + idx_b * ent_sz))->attributes.raw & QCOM_AB_ACTIVE)) {
++		target = idx_b;
++		slot_ch = 'b';
++	} else {
++		printf("gkiw: ab: could not determine active slot on lun %d\n",
++		       desc->lun);
++		ret = -EINVAL;
++		goto out;
++	}
++
++	snprintf(target_name, sizeof(target_name), "boot_%c", slot_ch);
++
++	{
++		gpt_entry *e = (gpt_entry *)(entries + target * ent_sz);
++		old_attr = e->attributes.raw;
++		new_attr = old_attr;
++		new_attr &= ~QCOM_AB_UNBOOTABLE;
++		new_attr |= QCOM_AB_SUCCESSFUL;
++		new_attr |= QCOM_AB_ACTIVE;
++		new_attr = (new_attr & ~QCOM_AB_RETRY_MASK) | QCOM_AB_RETRY_MAX;
++		if (!(new_attr & QCOM_AB_PRIO_MASK))
++			new_attr |= QCOM_AB_PRIO_MAX;
++
++		if (new_attr == old_attr) {
++			printf("gkiw: ab: %s already bootable (attr=0x%016llx)\n",
++			       target_name, old_attr);
++			ret = 0;
++			goto out;
++		}
++		e->attributes.raw = new_attr;
++	}
++
++	if (blk_dread(desc, bak_lba, 1, bak_buf) != 1) {
++		ret = -EIO;
++		goto out;
++	}
++	bak_h = (gpt_header *)bak_buf;
++	if (!gkiw_gpt_hdr_valid(bak_h, blksz)) {
++		printf("gkiw: ab: lun %d backup GPT header invalid\n", desc->lun);
++		ret = -EINVAL;
++		goto out;
++	}
++	bak_ent_lba = le64_to_cpu(bak_h->partition_entry_lba);
++
++	calc_crc = crc32(0, entries, ent_bytes);
++	pri_h->partition_entry_array_crc32 = cpu_to_le32(calc_crc);
++	pri_h->header_crc32 = 0;
++	pri_h->header_crc32 = cpu_to_le32(crc32(0, (const unsigned char *)pri_h,
++						le32_to_cpu(pri_h->header_size)));
++
++	bak_h->partition_entry_array_crc32 = cpu_to_le32(calc_crc);
++	bak_h->header_crc32 = 0;
++	bak_h->header_crc32 = cpu_to_le32(crc32(0, (const unsigned char *)bak_h,
++						le32_to_cpu(bak_h->header_size)));
++
++	mod_idx = (target * ent_sz) / blksz;
++
++	if (blk_dwrite(desc, pri_ent_lba + mod_idx, 1, entries + mod_idx * blksz) != 1 ||
++	    blk_dwrite(desc, GPT_PRIMARY_PARTITION_TABLE_LBA, 1, pri_buf) != 1 ||
++	    blk_dwrite(desc, bak_ent_lba + mod_idx, 1, entries + mod_idx * blksz) != 1 ||
++	    blk_dwrite(desc, bak_lba, 1, bak_buf) != 1) {
++		printf("gkiw: ab: failed to write GPT on lun %d\n", desc->lun);
++		ret = -EIO;
++		goto out;
++	}
++
++	printf("gkiw: ab: marked %s bootable (lun %d, attr 0x%016llx -> 0x%016llx)\n",
++	       target_name, desc->lun, old_attr, new_attr);
++	ret = 0;
++
++out:
++	free(entries);
++	free(bak_buf);
++	free(pri_buf);
++	return ret;
++}
++
++static void gkiw_ab_mark_bootable(void)
++{
++	struct udevice *dev;
++	char slot_ch;
++	int ret;
++
++	slot_ch = gkiw_current_slot_char();
++	ret = ufs_probe();
++	if (ret) {
++		printf("gkiw: ab: ufs_probe failed (%d)\n", ret);
++		return;
++	}
++
++	scsi_scan(false);
++
++	uclass_foreach_dev_probe(UCLASS_BLK, dev) {
++		struct blk_desc *desc = dev_get_uclass_plat(dev);
++
++		if (!desc || desc->uclass_id != UCLASS_SCSI)
++			continue;
++
++		ret = gkiw_ab_try_lun(desc, slot_ch);
++		if (ret == 0)
++			return;
++	}
++
++	printf("gkiw: ab: boot_a/boot_b GPT entry not found\n");
++}
++#endif /* CONFIG_UFS && CONFIG_SCSI */
++
+ void qcom_late_init(void)
+ {
+ #if CONFIG_IS_ENABLED(PMI8998_BATTERY)
+ 	gkiw_power_check();
+ #endif
++
++#if CONFIG_IS_ENABLED(UFS) && CONFIG_IS_ENABLED(SCSI)
++	gkiw_ab_mark_bootable();
++#endif
+ 
+ #if CONFIG_IS_ENABLED(FASTBOOT)
+ 	phys_addr_t addr = CONFIG_FASTBOOT_BUF_ADDR;

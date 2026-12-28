@@ -1,0 +1,140 @@
+name: Build fxtec/pro1
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Build at most once per hour to avoid churning CI minutes during rapid commits.
+    - cron: '37 * * * *'
+
+concurrency:
+  group: build-fxtec-pro1-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  check-changed:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      sha: ${{ github.sha }}
+    steps:
+      - name: Checkout repository history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whether fxtec/pro1-relevant paths changed since last build
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "Manual dispatch — building."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          LAST_SHA=$(gh run list \
+            --repo "${{ github.repository }}" \
+            --workflow "build-fxtec-pro1.yml" \
+            --branch "${{ github.ref_name }}" \
+            --status success \
+            --limit 1 \
+            --json headSha \
+            --jq '.[0].headSha // ""')
+          echo "Last successful SHA: ${LAST_SHA:-<none>}"
+          echo "Current SHA: ${{ github.sha }}"
+          if [ -z "$LAST_SHA" ]; then
+            echo "No previous successful run — building."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$LAST_SHA" = "${{ github.sha }}" ]; then
+            echo "HEAD unchanged — skipping."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED=$(git diff --name-only "$LAST_SHA" "${{ github.sha }}" -- \
+            .github/workflows/build-fxtec-pro1.yml \
+            device/fxtec/pro1 \
+            soc/qcom/msm8998 \
+            soc/qcom/linux \
+            global/drivers/iio/common/qcom_smgr \
+            global/harness/2ndstage || echo "DIFF_ERROR")
+          if [ -n "$CHANGED" ]; then
+            echo "Relevant changes detected:"
+            echo "$CHANGED"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No fxtec/pro1-relevant changes since $LAST_SHA — skipping."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check-changed
+    if: needs.check-changed.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cpio curl \
+            device-tree-compiler flex gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            git kmod libgnutls28-dev libncurses-dev libssl-dev lz4 make \
+            python3 python3-pip python3-pyelftools python3-setuptools \
+            rsync swig uuid-dev xz-utils zstd
+
+      - name: Cache U-Boot and Linux sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            .bootloader/u-boot
+            .kernel/v7.3.6
+          key: fxtec-pro1-sources-v1-${{ hashFiles('soc/qcom/msm8998/harness/2ndstage.conf', 'device/fxtec/pro1/linux/build-linux.sh') }}
+          restore-keys: |
+            fxtec-pro1-sources-v1-
+
+      - name: Fetch Linux v7.3.6 if cache missed
+        run: |
+          if [ ! -f .kernel/v7.3.6/Makefile ]; then
+            mkdir -p .kernel
+            git clone --depth=1 --branch v7.3.6 \
+              https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git \
+              .kernel/v7.3.6
+          fi
+
+      - name: Build fxtec/pro1 2ndstage
+        run: |
+          GKIW_BOOTIMG_DTB=.bootloader/build-msm8998/u-boot.dtb \
+            global/harness/2ndstage/scripts/build.sh \
+              --soc soc/qcom/msm8998/harness/2ndstage.conf || {
+            # On a clean build u-boot.dtb does not exist until after make finishes.
+            set -a
+            . global/harness/2ndstage/uboot.conf
+            . soc/qcom/msm8998/harness/2ndstage.conf
+            set +a
+            global/harness/2ndstage/scripts/mkbootimg.sh \
+              .bootloader/build-msm8998/u-boot-nodtb.bin \
+              .bootloader/build-msm8998/gkiw-2ndstage-pro1.img \
+              .bootloader/build-msm8998/u-boot.dtb
+          }
+
+      - name: Build fxtec/pro1 Linux kernel and DTB
+        run: device/fxtec/pro1/linux/build-linux.sh
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fxtec-pro1-${{ github.sha }}
+          retention-days: 14
+          path: |
+            .bootloader/build-msm8998/gkiw-2ndstage-pro1.img
+            .bootloader/build-msm8998-linux/Image
+            .bootloader/build-msm8998-linux/msm8998-fxtec-pro1.dtb
