@@ -1,0 +1,31 @@
+--- a/drivers/fastboot/fb_usb.c
++++ b/drivers/fastboot/fb_usb.c
+@@ -27,6 +27,11 @@
+ void __weak gkiw_fastboot_poll(void)
+ {
+ }
++
++int __weak gkiw_board_mark_slot_successful(void)
++{
++	return 0;
++}
+ 
+ int fastboot_usb_run(int controller_index, void *buf_addr, u32 buf_size)
+ {
+@@ -49,6 +54,16 @@
+ 	}
+ 	gkiw_usb_stage(3);
+ 
++	{
++		static bool slot_marked;
++
++		if (!slot_marked) {
++			slot_marked = true;
++			if (gkiw_board_mark_slot_successful())
++				pr_err("gkiw: failed to mark active slot successful\n");
++		}
++	}
++
+ 	if (!g_dnl_board_usb_cable_connected()) {
+ 		puts("\rUSB cable not detected.\n");
+ 		gkiw_usb_stage(4);
