@@ -53,8 +53,7 @@ struct cmd_startup_loader_reply_upload_container {
 static int tz_load_tzar_firmware(const struct firmware **out_fw,
 				 const char **out_name)
 {
-	struct tz_cdev *cdev = tzdev_get_cdev();
-	struct device *dev = cdev ? cdev->device : NULL;
+	struct device *dev = teegris_get_dev();
 	unsigned int i;
 	int ret = -ENOENT;
 

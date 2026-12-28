@@ -447,17 +447,6 @@ static const struct file_operations tzdev_fops = {
 #endif /* CONFIG_COMPAT */
 };
 
-static struct tz_cdev tzdev_cdev = {
-	.name = "tzdev",
-	.fops = &tzdev_fops,
-	.owner = THIS_MODULE,
-};
-
-struct tz_cdev *tzdev_get_cdev(void)
-{
-	return &tzdev_cdev;
-}
-
 static int exit_tzdev(struct notifier_block *cb, unsigned long code, void *unused)
 {
 	(void)cb;
@@ -483,12 +472,6 @@ static struct notifier_block tzdev_reboot_nb = {
 int __init teegris_transport_init(void)
 {
 	int rc;
-
-	rc = tz_cdev_register(&tzdev_cdev);
-	if (rc) {
-		tzdev_print(0, "tz_cdev_register() for device failed with error=%d\n", rc);
-		return rc;
-	}
 
 	rc = tzdev_platform_register();
 	if (rc) {
@@ -520,7 +503,6 @@ reboot_notifier_registration_failed:
 platform_initialization_failed:
 	tzdev_platform_unregister();
 platform_driver_registration_failed:
-	tz_cdev_unregister(&tzdev_cdev);
 	pr_err("tzdev: failed to initialize device, rc=%d (continuing)\n", rc);
 
 	return rc;

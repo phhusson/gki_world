@@ -86,6 +86,11 @@ struct teegris_supp_req {
 	bool in_queue;
 };
 
+struct device *teegris_get_dev(void)
+{
+	return teegris_teedev ? &teegris_teedev->dev : NULL;
+}
+
 static struct {
 	struct mutex mutex;
 	struct completion req_added;

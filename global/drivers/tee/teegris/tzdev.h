@@ -144,6 +144,6 @@ int __tzdev_smc_cmd(struct tzdev_smc_data *data);
 #define tzdev_smc_profiler_control(cmd, arg)			tzdev_smc_cmd(TZDEV_SMC_PROFILER_CONTROL, (cmd), (arg), 0, 0, 0, 0)
 
 int tzdev_run_init_sequence(void);
-struct tz_cdev *tzdev_get_cdev(void);
+struct device *teegris_get_dev(void);
 
 #endif /* __TZDEV_H__ */
