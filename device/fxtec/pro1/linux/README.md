@@ -184,12 +184,26 @@ Working:
   upstream `drivers/char/hw_random/qcom-rng.c` sets `.hwrng_support = false`
   for `qcom,prng` and `qcom,prng-ee` in v7.3.6 (only `qcom,trng` registers
   an `hwrng`).
-- NoC QoS MMIO (`qnoc-msm8998`): live `rdmem` probe confirmed reading
-  `snoc` QoS at `0x01625000` crashes the SoC (unclocked or TZ-protected).
-  Stock `pro1-stock-0.dts` (`ad-hoc-bus`) shows `a1noc`/`a2noc`/`mnoc`
-  require per-fabric `qcom,node-qos-clks` (and `camss`/`video` GDSCs on
-  `mnoc`), so `msm8998.c` keeps `NOC_QOS_MODE_INVALID` (SMD-RPM voting
-  only).
+- NoC QoS MMIO (`qnoc-msm8998`, `0020-interconnect-qcom-msm8998-qos-mmio.patch`):
+  - **Enabled & verified live** on `bimc` and `snoc` (both always clocked):
+    - `bimc` (`reg = <0x01008300 0xfd00>`, `qos_offset = -0x300` to avoid
+      overlapping `cpu_bwmon` at `0x01008000–0x010082ff`): `mas_gnoc_bimc`
+      (port 0, `fixed`, `prio_level=0`, `0x01008300 = 0x010f0001`),
+      `mas_oxili` (port 1, `bypass`, `0x0100c300 = 0x030f0000`),
+      `mas_mnoc_bimc` (port 2, `bypass`, `0x01010300 = 0xff0f0000`).
+      (`mas_snoc_bimc` port 3 at `0x01014300` is RPM-owned and crashes on
+      AP read.)
+    - `snoc` (`reg = <0x01620000 0x40000>`, `qos_offset = 0x5000`; port 0
+      at `0x01625000` does not exist, explaining the earlier crash):
+      `mas_qdss_bam` (port 1), `mas_qdss_etr` (port 2), and `mas_hmss`
+      (port 3) all programmed `fixed` (`prio=0x5`, `mode=0x0`).
+    - `qcom-bwmon 1008000.pmu` probes with zero `-EBUSY`, `INT_MAX = 0`,
+      and `wlan0` connects cleanly.
+  - **Deferred**: `a1noc` ports 0 (`mas_ufs`) and 2 (`mas_usb3`) read
+    `0x00000000` when clocked, while `a2noc` port 1 (`mas_ipa`,
+    `0x01706008`) crashes when `ipa_clk` is gated off; `a1noc`/`a2noc`/
+    `mnoc` need per-fabric `qcom,node-qos-clks` (and `camss`/`video`
+    GDSCs on `mnoc`).
 - Idle power & USB inhibit:
   - Baseline USB-inhibited discharge (`echo 0 > pmi8998-charger/status`,
     setting `USBIN_SUSPEND_BIT` in `USBIN_CMD_IL`):
