@@ -105,6 +105,7 @@ struct mt8163_consys {
 #endif
 
 	struct completion wmt_done;
+	wait_queue_head_t rx_wq;
 	u8 wmt_rx[256];
 	int wmt_rx_len;
 	u8 wmt_expected_op;
@@ -179,6 +180,15 @@ static int btif_tx_bytes(struct mt8163_consys *c, const u8 *buf, int len)
 	return len;
 }
 
+static bool consys_bt_running(struct mt8163_consys *c)
+{
+#if IS_ENABLED(CONFIG_BT)
+	return c->bt_on || (c->hdev && test_bit(HCI_RUNNING, &c->hdev->flags));
+#else
+	return false;
+#endif
+}
+
 static int btif_rx_byte(struct mt8163_consys *c, u8 *out, int timeout_ms,
 			bool fast)
 {
@@ -191,12 +201,10 @@ static int btif_rx_byte(struct mt8163_consys *c, u8 *out, int timeout_ms,
 		}
 		if (fast)
 			usleep_range(50, 150);
-#if IS_ENABLED(CONFIG_BT)
-		else if (c->hdev && test_bit(HCI_RUNNING, &c->hdev->flags))
+		else if (consys_bt_running(c))
 			usleep_range(1000, 2000);
-#endif
 		else
-			usleep_range(15000, 25000);
+			return -ETIMEDOUT;
 	}
 	return -ETIMEDOUT;
 }
@@ -236,6 +244,18 @@ static int consys_rx_thread_fn(void *arg)
 		u8 type;
 		u16 len;
 		int i;
+
+		if (!c->wmt_waiting && !consys_bt_running(c) &&
+		    !(readl(c->btif + BTIF_LSR) & BTIF_LSR_DR)) {
+			wait_event_timeout(c->rx_wq,
+					   kthread_should_stop() ||
+					   c->wmt_waiting ||
+					   consys_bt_running(c) ||
+					   (readl(c->btif + BTIF_LSR) &
+					    BTIF_LSR_DR),
+					   msecs_to_jiffies(1000));
+			continue;
+		}
 
 		if (btif_rx_byte(c, &b, 50, c->wmt_waiting) < 0)
 			continue;
@@ -313,6 +333,7 @@ static int wmt_cmd(struct mt8163_consys *c, u8 op, const u8 *param, u16 plen,
 	c->wmt_rx_len = 0;
 	c->wmt_expected_op = op;
 	c->wmt_waiting = true;
+	wake_up(&c->rx_wq);
 
 	ret = stp_send_pkt(c, STP_TYPE_WMT, pkt, 4 + plen);
 	kfree(pkt);
@@ -671,8 +692,10 @@ static int consys_hci_open(struct hci_dev *hdev)
 	int ret;
 
 	ret = consys_func_ctrl(c, 0, true);
-	if (!ret)
+	if (!ret) {
 		c->bt_on = true;
+		wake_up(&c->rx_wq);
+	}
 	return ret;
 }
 
@@ -768,6 +791,7 @@ static int mt8163_consys_probe(struct platform_device *pdev)
 	c->dev = &pdev->dev;
 	mutex_init(&c->stp_lock);
 	init_completion(&c->wmt_done);
+	init_waitqueue_head(&c->rx_wq);
 
 	c->mcu = devm_ioremap(&pdev->dev, CONSYS_MCU_BASE, 0x1000);
 	c->wifi = devm_ioremap(&pdev->dev, CONSYS_WIFI_BASE, 0x100);
