@@ -280,6 +280,7 @@ static time_t ep_enabled_at;
 static time_t ep_last_rx;
 
 static pthread_mutex_t ep_fd_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ep_enable_cond = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t ep_pipe_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void ensure_eps_open(void)
@@ -358,6 +359,8 @@ static void *ep_reader_main(void *arg)
 		size_t total;
 
 		pthread_mutex_lock(&ep_fd_lock);
+		while (!enabled && !ext_fds)
+			pthread_cond_wait(&ep_enable_cond, &ep_fd_lock);
 		fd = ep_out_fd;
 		pthread_mutex_unlock(&ep_fd_lock);
 		if (fd < 0) {
@@ -2114,7 +2117,10 @@ static void handle_ep0_events(const unsigned char *buf, ssize_t len)
 		switch (type) {
 		case FFS_ENABLE:
 			logmsg("enabled\n");
+			pthread_mutex_lock(&ep_fd_lock);
 			enabled = true;
+			pthread_cond_broadcast(&ep_enable_cond);
+			pthread_mutex_unlock(&ep_fd_lock);
 			ep_enabled_at = time(NULL);
 			ep_last_rx = ep_enabled_at;
 			ensure_eps_open();
