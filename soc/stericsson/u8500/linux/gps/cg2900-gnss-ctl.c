@@ -110,6 +110,52 @@ static uint8_t sum8(const char *s, size_t len)
 	return sum;
 }
 
+static int send_dbaa_a(int fd, uint32_t ttick, uint8_t num_svs)
+{
+	/* {A...} (GPS_ME_enc_DBAA_U header): 30 bytes (multiple of 3) */
+	uint8_t raw[30];
+	memset(raw, 0, sizeof(raw));
+	raw[0] = (uint8_t)(ttick >> 24);
+	raw[1] = (uint8_t)(ttick >> 16);
+	raw[2] = (uint8_t)(ttick >> 8);
+	raw[3] = (uint8_t)ttick;
+	raw[22] = num_svs;
+	char b6[64], body[72], msg[80];
+	enc6(raw, sizeof(raw), b6);
+	int blen = snprintf(body, sizeof(body), "A%s", b6);
+	int mlen = snprintf(msg, sizeof(msg), "{%s}%02X\r\n", body, sum8(body, (size_t)blen));
+	printf("TX DBAA {A} ttick=%u nsv=%u\n", ttick, num_svs);
+	send_gnss(fd, 0x01, (const uint8_t *)msg, (size_t)mlen);
+	return wait_ack(fd, 500);
+}
+
+static int send_aasv_v(int fd, uint8_t prn, int32_t doppler, uint16_t code_chips,
+		       uint16_t dopp_unc, uint16_t code_win)
+{
+	/* {V...} (GPS_ME_enc_DBAA_U per-SV): 24 bytes (multiple of 3) */
+	uint8_t raw[24];
+	memset(raw, 0, sizeof(raw));
+	raw[0] = prn;
+	raw[1] = 0x10; /* assisted/valid */
+	raw[4] = (uint8_t)((doppler >> 16) & 0xff);
+	raw[5] = (uint8_t)((doppler >> 8) & 0xff);
+	raw[6] = (uint8_t)(doppler & 0xff);
+	raw[9] = (uint8_t)(code_chips >> 8);
+	raw[10] = (uint8_t)(code_chips & 0xff);
+	raw[12] = (uint8_t)(dopp_unc >> 8);
+	raw[13] = (uint8_t)(dopp_unc & 0xff);
+	raw[14] = (uint8_t)(code_win >> 8);
+	raw[15] = (uint8_t)(code_win & 0xff);
+	char b6[64], body[72], msg[80];
+	enc6(raw, sizeof(raw), b6);
+	int blen = snprintf(body, sizeof(body), "V%s", b6);
+	int mlen = snprintf(msg, sizeof(msg), "{%s}%02X\r\n", body, sum8(body, (size_t)blen));
+	printf("TX AASV {V} prn=%u dopp=%d chips=%u dunc=%u cwin=%u\n",
+	       prn, doppler, code_chips, dopp_unc, code_win);
+	send_gnss(fd, 0x01, (const uint8_t *)msg, (size_t)mlen);
+	return wait_ack(fd, 500);
+}
+
 static int send_next(int fd, uint32_t ttick, uint32_t next_ttick)
 {
 	/* {N...} (GPS_ME_enc_NEXT): u32 BE ttick, u32 BE next_ttick, padded to 9 B */
@@ -267,6 +313,7 @@ int main(int argc, char **argv)
 	uint32_t mask = argc > 3 ? (uint32_t)strtoul(argv[3], NULL, 0) : 0;
 	int show_idle = argc > 4 ? atoi(argv[4]) : 0;
 	int auto_next = argc > 5 ? atoi(argv[5]) : 0;
+	const char *assist_arg = argc > 6 ? argv[6] : NULL;
 	setvbuf(stdout, NULL, _IONBF, 0);
 
 	if (hci_up() < 0) { perror("hci_up"); return 1; }
@@ -292,6 +339,17 @@ int main(int argc, char **argv)
 
 	if (mask != 0)
 		send_sind_mask(fd, mask);
+
+	if (assist_arg) {
+		unsigned prn = 0, chips = 0, dunc = 500, cwin = 16;
+		int dopp = 0;
+		if (sscanf(assist_arg, "%u:%d:%u:%u:%u", &prn, &dopp, &chips, &dunc, &cwin) >= 1 &&
+		    prn >= 1 && prn <= 32) {
+			send_dbaa_a(fd, 0, 1);
+			send_aasv_v(fd, (uint8_t)prn, dopp, (uint16_t)chips,
+				    (uint16_t)dunc, (uint16_t)cwin);
+		}
+	}
 
 	(void)send_comd;
 	printf("Listening %d ms (show_idle=%d, auto_next=%d)...\n",
