@@ -315,7 +315,7 @@ int main(int argc, char **argv)
 	int show_idle = argc > 4 ? atoi(argv[4]) : 0;
 	int auto_next = argc > 5 ? atoi(argv[5]) : 0;
 	const char *assist_arg = argc > 6 ? argv[6] : NULL;
-	const char *lna_cmd = argc > 7 ? argv[7] : "COMD 41 1 19";
+	const char *lna_cmd = argc > 7 ? argv[7] : "COMD 41 1 13";
 	setvbuf(stdout, NULL, _IONBF, 0);
 
 	if (hci_up() < 0) { perror("hci_up"); return 1; }
@@ -342,12 +342,21 @@ int main(int argc, char **argv)
 	if (mask != 0)
 		send_sind_mask(fd, mask);
 
-	/* Enable CG2900 External LNA & Antenna Select (from lbsd 0x04a712..0x04a77a):
-	 * #COMD 41 <ant_sel=1> <mode=19> (ext_lna_mode=2 -> 19, enabled/high).
+	/* Send CG2900 #COMD init commands (from lbsd 0x04a6b6..0x04a796).
+	 * Note: COMD 30 and COMD 41 use lbsd 0x04a844 (0x55f10 = hex args!),
+	 * so ext_lna_mode=2 (19) is sent as "13" and mode=1 (17) as "11".
+	 * Multiple commands may be separated by ';'.
 	 */
 	if (lna_cmd && lna_cmd[0]) {
-		int lna_ack = send_comd(fd, lna_cmd);
-		printf("  %s ACK=%d\n", lna_cmd, lna_ack);
+		char cmds[512];
+		strncpy(cmds, lna_cmd, sizeof(cmds) - 1);
+		cmds[sizeof(cmds) - 1] = '\0';
+		for (char *tok = strtok(cmds, ";"); tok; tok = strtok(NULL, ";")) {
+			while (*tok == ' ') tok++;
+			if (!*tok) continue;
+			int ack = send_comd(fd, tok);
+			printf("  %s ACK=%d\n", tok, ack);
+		}
 	}
 
 	if (assist_arg) {

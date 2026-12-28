@@ -269,10 +269,27 @@ Cut 2.2 over `SDI1`) share a combo module:
       errors, `19` live `{H}` correlator peaks across 14 PRNs (`info=5012` /
       `7012` / `8012`).
     - 90 s `{A}/{V}` assisted capture (`28:0:138:1000:100`, `auto_next=1`):
-      `90/90` epochs, `0` checksum errors, **`1,884` live `{H}` hits**
-      (`~21/s`), `24` with non-zero `cn0` (`11..14`, earlier peak `16` on
-      PRN 28). Note: CG2900 is L1-only (`1575.42 MHz`) supporting GPS C/A and
-      SBAS (`120..138`); GLONASS and Galileo E1 are not supported in hardware.
+      `90/90` epochs, `0` checksum errors, `1,884` live `{H}` hits (`~21/s`),
+      `24` with non-zero `cn0` (`11..14`, earlier peak `16` on PRN 28).
+    - **Hex `#COMD` fix & live lock / subframe decode (`SFCH` 1–5)**:
+      - Double-checking board-level RF rails confirmed no missing AB8500/DB8500
+        GPS LNA rail (`LDO-AUX3` is the unused `V-MMC-SD` rail in stock
+        `dmesg.txt`; `ab8500-ext-supply1/2/3`, `V-DISPLAY`, `V-eMMC1`, and
+        `LDO-ANA` already match stock).
+      - Disassembling `/system/bin/lbsd` (`0x04a6b6..0x04a894`) revealed that
+        `COMD 30` and `COMD 41` use `0x04a844` (`0x55f10` = **hex** args), so
+        `ext_lna_mode=2` (`19`) is sent as `"13"` (not decimal `"19"`), and
+        removing the bogus `{A}/{V}` assist (`dopp=0`) lets CG2900 acquire
+        normally.
+      - Sending `"COMD 4 0;COMD 5 0;COMD 8 60;COMD 11 0;COMD 30 0 0;COMD 41 1 13;COMD 43 0 0 0"`
+        with no dummy `{A}/{V}` (60 s clear-sky capture) produced **`39` live
+        `RMCH` tracking measurements** on **PRN 28** (Doppler smoothly
+        tracking `179703 -> 174118`, `PRN 1` and `PRN 12` also acquiring) and
+        **`5` consecutive valid `SFCH` subframes (SFIDs 3, 4, 5, 1, 2)** with
+        preamble `0x8b`, `health=0`, GPS week `2451` (`week10=403`), and exact
+        live UTC (`2026-12-28T22:47:18Z`).
+      - Note: CG2900 is L1-only (`1575.42 MHz`) supporting GPS C/A and SBAS
+        (`120..138`); GLONASS and Galileo E1 are not supported in hardware.
 
 ## Cellular Modem (`DB8500` SHRM + Phonet + `pep-gprs` + ISSW TEE)
 
