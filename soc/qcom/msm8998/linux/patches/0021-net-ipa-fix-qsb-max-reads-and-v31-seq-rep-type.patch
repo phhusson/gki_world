@@ -1,0 +1,78 @@
+diff --git a/drivers/net/ipa/data/ipa_data-v3.1.c b/drivers/net/ipa/data/ipa_data-v3.1.c
+index 65dba4729..dc9b60986 100644
+--- a/drivers/net/ipa/data/ipa_data-v3.1.c
++++ b/drivers/net/ipa/data/ipa_data-v3.1.c
+@@ -128,6 +128,7 @@ static const struct ipa_gsi_endpoint_data ipa_gsi_endpoint_data[] = {
+ 				.status_enable	= true,
+ 				.tx = {
+ 					.seq_type = IPA_SEQ_2_PASS_SKIP_LAST_UC,
++					.seq_rep_type = IPA_SEQ_REP_DMA_PARSER,
+ 					.status_endpoint =
+ 						IPA_ENDPOINT_MODEM_AP_RX,
+ 				},
+diff --git a/drivers/net/ipa/ipa_main.c b/drivers/net/ipa/ipa_main.c
+index 14ac2d2fa..bf51f17ba 100644
+--- a/drivers/net/ipa/ipa_main.c
++++ b/drivers/net/ipa/ipa_main.c
+@@ -317,7 +317,7 @@ ipa_hardware_config_qsb(struct ipa *ipa, const struct ipa_data *data)
+ 		val |= reg_encode(reg, GEN_QMB_0_MAX_READS_BEATS,
+ 				  data0->max_reads_beats);
+ 	if (data->qsb_count > 1) {
+-		val = reg_encode(reg, GEN_QMB_1_MAX_READS, data1->max_reads);
++		val |= reg_encode(reg, GEN_QMB_1_MAX_READS, data1->max_reads);
+ 		if (ipa->version >= IPA_VERSION_4_0)
+ 			val |= reg_encode(reg, GEN_QMB_1_MAX_READS_BEATS,
+ 					  data1->max_reads_beats);
+diff --git a/drivers/net/ipa/ipa_modem.c b/drivers/net/ipa/ipa_modem.c
+index d84c1dbd3..e5e3cbfa7 100644
+--- a/drivers/net/ipa/ipa_modem.c
++++ b/drivers/net/ipa/ipa_modem.c
+@@ -464,6 +464,8 @@ static int ipa_modem_notify(struct notifier_block *nb, unsigned long action,
+ 
+ 	case QCOM_SSR_AFTER_POWERUP:
+ 		dev_info(dev, "received modem running event\n");
++		if (!ipa->setup_complete)
++			ipa_uc_power_release(ipa);
+ 		break;
+ 
+ 	case QCOM_SSR_BEFORE_SHUTDOWN:
+@@ -471,6 +473,8 @@ static int ipa_modem_notify(struct notifier_block *nb, unsigned long action,
+ 			 notify_data->crashed ? "crashed" : "stopping");
+ 		if (ipa->setup_complete)
+ 			ipa_modem_crashed(ipa);
++		else
++			ipa_uc_power_release(ipa);
+ 		break;
+ 
+ 	case QCOM_SSR_AFTER_SHUTDOWN:
+diff --git a/drivers/net/ipa/ipa_uc.c b/drivers/net/ipa/ipa_uc.c
+index dc7e92f2a..8708d5c09 100644
+--- a/drivers/net/ipa/ipa_uc.c
++++ b/drivers/net/ipa/ipa_uc.c
+@@ -205,6 +205,14 @@ void ipa_uc_deconfig(struct ipa *ipa)
+ 	(void)pm_runtime_put_autosuspend(dev);
+ }
+ 
++void ipa_uc_power_release(struct ipa *ipa)
++{
++	if (ipa->uc_powered) {
++		(void)pm_runtime_put_autosuspend(ipa->dev);
++		ipa->uc_powered = false;
++	}
++}
++
+ /* Take a proxy power reference for the microcontroller */
+ void ipa_uc_power(struct ipa *ipa)
+ {
+diff --git a/drivers/net/ipa/ipa_uc.h b/drivers/net/ipa/ipa_uc.h
+index 12997ecf5..5570951dd 100644
+--- a/drivers/net/ipa/ipa_uc.h
++++ b/drivers/net/ipa/ipa_uc.h
+@@ -40,6 +40,7 @@ void ipa_uc_deconfig(struct ipa *ipa);
+  * message (in ipa_uc_response_hdlr()) we drop this power reference.
+  */
+ void ipa_uc_power(struct ipa *ipa);
++void ipa_uc_power_release(struct ipa *ipa);
+ 
+ /**
+  * ipa_uc_panic_notifier()
