@@ -238,7 +238,41 @@ Cut 2.2 over `SDI1`) share a combo module:
     `cw1200_wlan_sdio` (`WSM_A30.02.0395_PTA4W`) probed `phy1`/`wlan0` cleanly
     and an active `nl80211` scan discovered **6 live 2.4 GHz Wi-Fi APs** across
     `2412`, `2437`, and `2452 MHz` (`-46.0..-85.0 dBm`) with zero WSM timeouts
-    or kernel warnings.
+    or kernel warnings. For full WPA2 association + DHCP/TCP data path (e.g.
+    wireless `gkiw-adbd --tcp 5555`), set `cw1200_power_mode=1`,
+    `cw1200_ba_rx_tids=0`, and `cw1200_ba_tx_tids=0` under
+    `/sys/module/cw1200_core/parameters/` **before** binding `mmc1:0001:1`
+    (do not `unbind` `cw1200_wlan_sdio` after `wlan0` is up — that resets the
+    board). Verified with `udhcpc` lease + `0%` ping loss (`4.5–11.7 ms` RTT)
+    and live Wi-Fi ADB.
+
+## GNSS / GPS (`CG2900` H:4 channel `0x09` -> `/dev/cg2900_gnss`)
+
+- **Kernel driver (`global/drivers/bluetooth/btcg2900/btcg2900.c`)**:
+  - Multiplexes CG2900 H:4 packet type `0x09` (`[0x09][opcode][len_le16][payload]`,
+    matching `HALGPS9_11HciSendPacket` / `HALGPS9_08HciReadAndProcess` in stock
+    `/system/bin/lbsd`) as misc device `/dev/cg2900_gnss` (`read`/`write`/`poll`,
+    optional `debug_gnss=1` module parameter for TX/RX hex dumps).
+- **Standalone tool (`soc/stericsson/u8500/linux/gps/cg2900-gnss-ctl.c`)**:
+  - Sends `ENABLE_REQ` (`fe 01 00 00` -> `fd 02 00 00 00` + `ACK=1` +
+    `#STAT 0009 748 &08`), uploads the `ROM 748` (`G6_20_C1`) patch extracted
+    from `/system/bin/lbsd` (`155/155` lines ACKed with `status=1`), and decodes
+    live GloNav `STE-U` 6-bit frames (`ch - 0x30`, MSB-first, 8-bit additive
+    checksum): `{R}` (`DBTT` epoch), `{T}` (trailer + ROM `0x02ec`), `{H}`
+    (`RHHC` raw correlator bank, 47 channels), `{M}` (`RMCH`), `{F}` (`SFCH`),
+    and `#INFO` telemetry.
+  - Supports `{E...}` (`SIND`) PRN enable masks, `{N...}` (`NEXT`) relative
+    epoch delta control, and `{A...}`/`{V...}` (`DBAA`/`AASV`) acquisition
+    assistance.
+  - Clear-sky verification over Wi-Fi ADB (`192.168.1.224:5555`):
+    - 120 s unrestricted capture: `120/120` `{R}`/`{T}` epochs, `0` checksum
+      errors, `19` live `{H}` correlator peaks across 14 PRNs (`info=5012` /
+      `7012` / `8012`).
+    - 90 s `{A}/{V}` assisted capture (`28:0:138:1000:100`, `auto_next=1`):
+      `90/90` epochs, `0` checksum errors, **`1,884` live `{H}` hits**
+      (`~21/s`), `24` with non-zero `cn0` (`11..14`, earlier peak `16` on
+      PRN 28). Note: CG2900 is L1-only (`1575.42 MHz`) supporting GPS C/A and
+      SBAS (`120..138`); GLONASS and Galileo E1 are not supported in hardware.
 
 ## Cellular Modem (`DB8500` SHRM + Phonet + `pep-gprs` + ISSW TEE)
 
