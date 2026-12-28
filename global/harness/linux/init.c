@@ -1103,6 +1103,8 @@ static void watchdog_daemon(void)
 			if (ioctl(wdt, WDIOC_KEEPALIVE, 0))
 				klog("gkiw-wdt: keepalive failed: %s\n",
 				     strerror(errno));
+			if (wdt2 >= 0)
+				ioctl(wdt2, WDIOC_KEEPALIVE, 0);
 			heartbeats++;
 		} else if (mono_now() - last > GKIW_WDT_REBOOT) {
 			/*
