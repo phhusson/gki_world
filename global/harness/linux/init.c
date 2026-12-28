@@ -1153,10 +1153,14 @@ static int apcs_wdt_is_qcom(void)
 	if (n < 4)
 		return 0;
 	/*
-	 * MSM8998/APQ8098 has its APSS watchdog at 0x17817000 (owned by the
-	 * qcom-wdt driver); 0xb017000 is not a watchdog there, and the
-	 * Freebox fbx7hd stalls the bus on that access.
+	 * MSM8998/APQ8098 (0x17817000) and SDM670/SDM710 (0x17980000) have
+	 * their APSS watchdog elsewhere (owned by the qcom-wdt driver);
+	 * 0xb017000 is not a watchdog there, and accessing it stalls the bus.
 	 */
+	for (i = 0; i + 11 <= n; i++)
+		if (!memcmp(buf + i, "qcom,sdm670", 11) ||
+		    !memcmp(buf + i, "qcom,sdm710", 11))
+			return 0;
 	for (i = 0; i + 12 <= n; i++)
 		if (!memcmp(buf + i, "qcom,msm8998", 12) ||
 		    !memcmp(buf + i, "qcom,apq8098", 12))
