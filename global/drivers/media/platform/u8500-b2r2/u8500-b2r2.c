@@ -16,6 +16,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -1134,21 +1135,19 @@ static int b2r2_open(struct file *file)
 		return -ERESTARTSYS;
 	}
 
-	if (b2r2->open_count == 0) {
-		ret = b2r2_power_on(b2r2);
-		if (ret) {
-			mutex_unlock(&b2r2->dev_mutex);
-			kfree(ctx);
-			return ret;
-		}
+	ret = pm_runtime_resume_and_get(b2r2->dev);
+	if (ret < 0) {
+		mutex_unlock(&b2r2->dev_mutex);
+		kfree(ctx);
+		return ret;
 	}
 	b2r2->open_count++;
 
 	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(b2r2->m2m_dev, ctx, b2r2_queue_init);
 	if (IS_ERR(ctx->fh.m2m_ctx)) {
 		ret = PTR_ERR(ctx->fh.m2m_ctx);
-		if (--b2r2->open_count == 0)
-			b2r2_power_off(b2r2);
+		b2r2->open_count--;
+		pm_runtime_put_sync(b2r2->dev);
 		mutex_unlock(&b2r2->dev_mutex);
 		kfree(ctx);
 		return ret;
@@ -1168,8 +1167,8 @@ static int b2r2_release(struct file *file)
 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
-	if (--b2r2->open_count == 0)
-		b2r2_power_off(b2r2);
+	b2r2->open_count--;
+	pm_runtime_put_sync(b2r2->dev);
 	mutex_unlock(&b2r2->dev_mutex);
 	kfree(ctx);
 	return 0;
@@ -1284,7 +1283,9 @@ static int b2r2_probe(struct platform_device *pdev)
 		goto err_m2m;
 
 	platform_set_drvdata(pdev, b2r2);
-	dev_info(dev, "DB8500 B2R2 V4L2 M2M registered as /dev/video%d (IRQ %d, lazy power)\n",
+	pm_runtime_set_suspended(dev);
+	pm_runtime_enable(dev);
+	dev_info(dev, "DB8500 B2R2 V4L2 M2M registered as /dev/video%d (IRQ %d, runtime PM)\n",
 		 b2r2->vdev.num, b2r2->irq);
 	return 0;
 
@@ -1303,8 +1304,29 @@ static void b2r2_remove(struct platform_device *pdev)
 	video_unregister_device(&b2r2->vdev);
 	v4l2_m2m_release(b2r2->m2m_dev);
 	v4l2_device_unregister(&b2r2->v4l2_dev);
-	b2r2_power_off(b2r2);
+	pm_runtime_disable(&pdev->dev);
+	if (!pm_runtime_status_suspended(&pdev->dev))
+		b2r2_power_off(b2r2);
 }
+
+static int b2r2_runtime_suspend(struct device *dev)
+{
+	struct b2r2_dev *b2r2 = dev_get_drvdata(dev);
+
+	b2r2_power_off(b2r2);
+	return 0;
+}
+
+static int b2r2_runtime_resume(struct device *dev)
+{
+	struct b2r2_dev *b2r2 = dev_get_drvdata(dev);
+
+	return b2r2_power_on(b2r2);
+}
+
+static const struct dev_pm_ops b2r2_pm_ops = {
+	RUNTIME_PM_OPS(b2r2_runtime_suspend, b2r2_runtime_resume, NULL)
+};
 
 static const struct of_device_id b2r2_of_match[] = {
 	{ .compatible = "stericsson,db8500-b2r2" },
@@ -1318,6 +1340,7 @@ static struct platform_driver b2r2_driver = {
 	.driver	= {
 		.name		= B2R2_NAME,
 		.of_match_table	= b2r2_of_match,
+		.pm		= pm_ptr(&b2r2_pm_ops),
 	},
 };
 module_platform_driver(b2r2_driver);

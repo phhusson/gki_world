@@ -1,0 +1,169 @@
+From: gki_world
+Subject: [PATCH] drm/mcde: add runtime PM support for EPOD, VANA and mcde_clk
+
+Previously mcde_drv.c kept mcde->vana and mcde->mcde_clk enabled for the
+entire lifetime of the driver while mcde_display.c only toggled mcde->epod.
+Wire pm_runtime_enable/resume_and_get/put_sync so EPOD, VANA and mcde_clk
+are all gated together when the CRTC is disabled.
+---
+diff -ruN a/drivers/gpu/drm/mcde/mcde_display.c b/drivers/gpu/drm/mcde/mcde_display.c
+--- a/drivers/gpu/drm/mcde/mcde_display.c	2026-12-29 00:08:27.311317035 +0100
++++ b/drivers/gpu/drm/mcde/mcde_display.c	2026-12-29 00:08:02.828793565 +0100
+@@ -7,6 +7,7 @@
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/dma-buf.h>
++#include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/media-bus-format.h>
+ 
+@@ -1161,10 +1162,10 @@
+ 	u32 val;
+ 	int i, ret;
+ 
+-	/* This powers up the entire MCDE block and the DSI hardware */
+-	ret = regulator_enable(mcde->epod);
++	/* This powers up the entire MCDE block, VANA, main clock and DSI */
++	ret = pm_runtime_resume_and_get(mcde->dev);
+ 	if (ret) {
+-		dev_err(drm->dev, "can't re-enable EPOD regulator\n");
++		dev_err(drm->dev, "can't runtime resume MCDE: %d\n", ret);
+ 		return;
+ 	}
+ 
+@@ -1217,6 +1218,7 @@
+ 		ret = clk_prepare_enable(mcde->fifoa_clk);
+ 		if (ret) {
+ 			dev_err(mcde->dev, "failed to enable FIFO A DPI clock\n");
++			pm_runtime_put_sync(mcde->dev);
+ 			return;
+ 		}
+ 		dev_info(mcde->dev, "LCD FIFO A clk rate %lu Hz\n",
+@@ -1267,7 +1269,7 @@
+ 	struct drm_device *drm = crtc->dev;
+ 	struct mcde *mcde = to_mcde(drm);
+ 	struct drm_pending_vblank_event *event;
+-	int i, ret;
++	int i;
+ 
+ 	drm_crtc_vblank_off(crtc);
+ 
+@@ -1290,10 +1292,7 @@
+ 		spin_unlock_irq(&crtc->dev->event_lock);
+ 	}
+ 
+-	ret = regulator_disable(mcde->epod);
+-	if (ret)
+-		dev_err(drm->dev, "can't disable EPOD regulator\n");
+-	usleep_range(50000, 70000);
++	pm_runtime_put_sync(mcde->dev);
+ 
+ 	dev_info(drm->dev, "MCDE display is disabled\n");
+ }
+diff -ruN a/drivers/gpu/drm/mcde/mcde_drv.c b/drivers/gpu/drm/mcde/mcde_drv.c
+--- a/drivers/gpu/drm/mcde/mcde_drv.c	2026-12-29 00:08:27.311572760 +0100
++++ b/drivers/gpu/drm/mcde/mcde_drv.c	2026-12-29 00:07:54.612954686 +0100
+@@ -61,6 +61,7 @@
+ #include <linux/module.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/slab.h>
+ #include <linux/delay.h>
+@@ -424,16 +425,17 @@
+ 	/* Wait 50 ms so we are sure we cut the power */
+ 	usleep_range(50000, 70000);
+ 
++	/* Drop boot-time clock/analog rail refs; runtime PM re-enables on demand */
++	clk_disable_unprepare(mcde->mcde_clk);
++	regulator_disable(mcde->vana);
++	pm_runtime_set_suspended(dev);
++	pm_runtime_enable(dev);
++
+ 	ret = component_master_add_with_match(&pdev->dev, &mcde_drm_comp_ops,
+ 					      match);
+ 	if (ret) {
+ 		dev_err(dev, "failed to add component master\n");
+-		/*
+-		 * The EPOD regulator is already disabled at this point so some
+-		 * special errorpath code is needed
+-		 */
+-		clk_disable_unprepare(mcde->mcde_clk);
+-		regulator_disable(mcde->vana);
++		pm_runtime_disable(dev);
+ 		return ret;
+ 	}
+ 
+@@ -455,11 +457,63 @@
+ 	struct mcde *mcde = to_mcde(drm);
+ 
+ 	component_master_del(&pdev->dev, &mcde_drm_comp_ops);
++	pm_runtime_disable(&pdev->dev);
++	if (!pm_runtime_status_suspended(&pdev->dev)) {
++		clk_disable_unprepare(mcde->mcde_clk);
++		regulator_disable(mcde->vana);
++		regulator_disable(mcde->epod);
++	}
++}
++
++static int mcde_runtime_suspend(struct device *dev)
++{
++	struct drm_device *drm = dev_get_drvdata(dev);
++	struct mcde *mcde = to_mcde(drm);
++	int ret;
++
+ 	clk_disable_unprepare(mcde->mcde_clk);
+ 	regulator_disable(mcde->vana);
++	ret = regulator_disable(mcde->epod);
++	if (ret)
++		dev_err(dev, "can't disable EPOD regulator\n");
++	usleep_range(50000, 70000);
++	return 0;
++}
++
++static int mcde_runtime_resume(struct device *dev)
++{
++	struct drm_device *drm = dev_get_drvdata(dev);
++	struct mcde *mcde = to_mcde(drm);
++	int ret;
++
++	ret = regulator_enable(mcde->epod);
++	if (ret) {
++		dev_err(dev, "can't enable EPOD regulator\n");
++		return ret;
++	}
++	ret = regulator_enable(mcde->vana);
++	if (ret) {
++		dev_err(dev, "can't enable VANA regulator\n");
++		goto err_epod;
++	}
++	ret = clk_prepare_enable(mcde->mcde_clk);
++	if (ret) {
++		dev_err(dev, "can't enable MCDE clock\n");
++		goto err_vana;
++	}
++	return 0;
++
++err_vana:
++	regulator_disable(mcde->vana);
++err_epod:
+ 	regulator_disable(mcde->epod);
++	return ret;
+ }
+ 
++static const struct dev_pm_ops mcde_pm_ops = {
++	RUNTIME_PM_OPS(mcde_runtime_suspend, mcde_runtime_resume, NULL)
++};
++
+ static void mcde_shutdown(struct platform_device *pdev)
+ {
+ 	struct drm_device *drm = platform_get_drvdata(pdev);
+@@ -480,6 +534,7 @@
+ 	.driver = {
+ 		.name           = "mcde",
+ 		.of_match_table = mcde_of_match,
++		.pm             = pm_ptr(&mcde_pm_ops),
+ 	},
+ 	.probe = mcde_probe,
+ 	.remove = mcde_remove,
