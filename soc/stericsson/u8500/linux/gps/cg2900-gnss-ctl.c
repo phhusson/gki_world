@@ -110,7 +110,7 @@ static uint8_t sum8(const char *s, size_t len)
 	return sum;
 }
 
-static int send_dbaa_a(int fd, uint32_t ttick, uint8_t num_svs)
+static int send_dbaa_a(int fd, uint32_t ttick, uint8_t num_gps)
 {
 	/* {A...} (GPS_ME_enc_DBAA_U header): 30 bytes (multiple of 3) */
 	uint8_t raw[30];
@@ -119,12 +119,13 @@ static int send_dbaa_a(int fd, uint32_t ttick, uint8_t num_svs)
 	raw[1] = (uint8_t)(ttick >> 16);
 	raw[2] = (uint8_t)(ttick >> 8);
 	raw[3] = (uint8_t)ttick;
-	raw[22] = num_svs;
+	raw[20] = num_gps; /* num GPS AA entries */
+	raw[22] = num_gps; /* total num visible entries (GPS + SBAS) */
 	char b6[64], body[72], msg[80];
 	enc6(raw, sizeof(raw), b6);
 	int blen = snprintf(body, sizeof(body), "A%s", b6);
 	int mlen = snprintf(msg, sizeof(msg), "{%s}%02X\r\n", body, sum8(body, (size_t)blen));
-	printf("TX DBAA {A} ttick=%u nsv=%u\n", ttick, num_svs);
+	printf("TX DBAA {A} ttick=%u ngps=%u\n", ttick, num_gps);
 	send_gnss(fd, 0x01, (const uint8_t *)msg, (size_t)mlen);
 	return wait_ack(fd, 500);
 }
