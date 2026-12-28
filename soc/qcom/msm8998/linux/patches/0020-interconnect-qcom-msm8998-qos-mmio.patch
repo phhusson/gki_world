@@ -31,7 +31,46 @@ diff --git a/drivers/interconnect/qcom/msm8998.c b/drivers/interconnect/qcom/msm
  
  #include <dt-bindings/interconnect/qcom,msm8998.h>
  
-@@ -372,8 +373,10 @@
+@@ -152,8 +153,11 @@
+ 	.buswidth = 16,
+ 	.mas_rpm_id = 65,
+ 	.slv_rpm_id = -1,
+-	.qos.qos_mode = NOC_QOS_MODE_INVALID,
+ 	.qos.ap_owned = true,
++	.qos.qos_mode = NOC_QOS_MODE_FIXED,
++	.qos.areq_prio = 1,
++	.qos.prio_level = 1,
++	.qos.qos_port = 1,
+ 	.num_links = ARRAY_SIZE(mas_pcie_0_links),
+ 	.links = mas_pcie_0_links,
+ };
+@@ -168,8 +172,11 @@
+ 	.buswidth = 16,
+ 	.mas_rpm_id = 68,
+ 	.slv_rpm_id = -1,
+-	.qos.qos_mode = NOC_QOS_MODE_INVALID,
+ 	.qos.ap_owned = true,
++	.qos.qos_mode = NOC_QOS_MODE_FIXED,
++	.qos.areq_prio = 1,
++	.qos.prio_level = 1,
++	.qos.qos_port = 0,
+ 	.num_links = ARRAY_SIZE(mas_ufs_links),
+ 	.links = mas_ufs_links,
+ };
+@@ -184,8 +191,11 @@
+ 	.buswidth = 16,
+ 	.mas_rpm_id = 32,
+ 	.slv_rpm_id = -1,
+-	.qos.qos_mode = NOC_QOS_MODE_INVALID,
+ 	.qos.ap_owned = true,
++	.qos.qos_mode = NOC_QOS_MODE_FIXED,
++	.qos.areq_prio = 1,
++	.qos.prio_level = 1,
++	.qos.qos_port = 2,
+ 	.num_links = ARRAY_SIZE(mas_usb3_links),
+ 	.links = mas_usb3_links,
+ };
+@@ -372,8 +382,10 @@
  	.buswidth = 8,
  	.mas_rpm_id = 144,
  	.slv_rpm_id = -1,
@@ -43,7 +82,7 @@ diff --git a/drivers/interconnect/qcom/msm8998.c b/drivers/interconnect/qcom/msm
  	.num_links = ARRAY_SIZE(mas_gnoc_bimc_links),
  	.links = mas_gnoc_bimc_links,
  };
-@@ -391,8 +394,9 @@
+@@ -391,8 +403,9 @@
  	.buswidth = 8,
  	.mas_rpm_id = 2,
  	.slv_rpm_id = -1,
@@ -54,7 +93,7 @@ diff --git a/drivers/interconnect/qcom/msm8998.c b/drivers/interconnect/qcom/msm
  	.num_links = ARRAY_SIZE(mas_mnoc_bimc_links),
  	.links = mas_mnoc_bimc_links,
  };
-@@ -410,8 +414,9 @@
+@@ -410,8 +423,9 @@
  	.buswidth = 8,
  	.mas_rpm_id = 6,
  	.slv_rpm_id = -1,
@@ -65,7 +104,85 @@ diff --git a/drivers/interconnect/qcom/msm8998.c b/drivers/interconnect/qcom/msm
  	.num_links = ARRAY_SIZE(mas_oxili_links),
  	.links = mas_oxili_links,
  };
-@@ -1480,8 +1485,11 @@
+@@ -1108,8 +1122,9 @@
+ 	.buswidth = 32,
+ 	.mas_rpm_id = 115,
+ 	.slv_rpm_id = -1,
+-	.qos.qos_mode = NOC_QOS_MODE_INVALID,
+ 	.qos.ap_owned = true,
++	.qos.qos_mode = NOC_QOS_MODE_BYPASS,
++	.qos.qos_port = 5,
+ 	.num_links = ARRAY_SIZE(mas_cpp_links),
+ 	.links = mas_cpp_links,
+ };
+@@ -1124,8 +1139,9 @@
+ 	.buswidth = 32,
+ 	.mas_rpm_id = 7,
+ 	.slv_rpm_id = -1,
+-	.qos.qos_mode = NOC_QOS_MODE_INVALID,
+ 	.qos.ap_owned = true,
++	.qos.qos_mode = NOC_QOS_MODE_BYPASS,
++	.qos.qos_port = 7,
+ 	.num_links = ARRAY_SIZE(mas_jpeg_links),
+ 	.links = mas_jpeg_links,
+ };
+@@ -1140,8 +1156,9 @@
+ 	.buswidth = 32,
+ 	.mas_rpm_id = 8,
+ 	.slv_rpm_id = -1,
+-	.qos.qos_mode = NOC_QOS_MODE_INVALID,
+ 	.qos.ap_owned = true,
++	.qos.qos_mode = NOC_QOS_MODE_BYPASS,
++	.qos.qos_port = 1,
+ 	.num_links = ARRAY_SIZE(mas_mdp_p0_links),
+ 	.links = mas_mdp_p0_links,
+ };
+@@ -1156,8 +1173,9 @@
+ 	.buswidth = 32,
+ 	.mas_rpm_id = 61,
+ 	.slv_rpm_id = -1,
+-	.qos.qos_mode = NOC_QOS_MODE_INVALID,
+ 	.qos.ap_owned = true,
++	.qos.qos_mode = NOC_QOS_MODE_BYPASS,
++	.qos.qos_port = 2,
+ 	.num_links = ARRAY_SIZE(mas_mdp_p1_links),
+ 	.links = mas_mdp_p1_links,
+ };
+@@ -1172,8 +1190,9 @@
+ 	.buswidth = 32,
+ 	.mas_rpm_id = 120,
+ 	.slv_rpm_id = -1,
+-	.qos.qos_mode = NOC_QOS_MODE_INVALID,
+ 	.qos.ap_owned = true,
++	.qos.qos_mode = NOC_QOS_MODE_BYPASS,
++	.qos.qos_port = 0,
+ 	.num_links = ARRAY_SIZE(mas_rotator_links),
+ 	.links = mas_rotator_links,
+ };
+@@ -1188,8 +1207,10 @@
+ 	.buswidth = 32,
+ 	.mas_rpm_id = 9,
+ 	.slv_rpm_id = -1,
+-	.qos.qos_mode = NOC_QOS_MODE_INVALID,
+ 	.qos.ap_owned = true,
++	.qos.qos_mode = NOC_QOS_MODE_BYPASS,
++	.qos.qos_port = 3,
++	.qos.aux_qos_port = 4,
+ 	.num_links = ARRAY_SIZE(mas_venus_links),
+ 	.links = mas_venus_links,
+ };
+@@ -1220,8 +1241,9 @@
+ 	.buswidth = 32,
+ 	.mas_rpm_id = 11,
+ 	.slv_rpm_id = -1,
+-	.qos.qos_mode = NOC_QOS_MODE_INVALID,
+ 	.qos.ap_owned = true,
++	.qos.qos_mode = NOC_QOS_MODE_BYPASS,
++	.qos.qos_port = 6,
+ 	.num_links = ARRAY_SIZE(mas_vfe_links),
+ 	.links = mas_vfe_links,
+ };
+@@ -1480,8 +1502,11 @@
  	.buswidth = 16,
  	.mas_rpm_id = 118,
  	.slv_rpm_id = -1,
@@ -78,7 +195,7 @@ diff --git a/drivers/interconnect/qcom/msm8998.c b/drivers/interconnect/qcom/msm
  	.num_links = ARRAY_SIZE(mas_hmss_links),
  	.links = mas_hmss_links,
  };
-@@ -1499,8 +1507,11 @@
+@@ -1499,8 +1524,11 @@
  	.buswidth = 16,
  	.mas_rpm_id = 19,
  	.slv_rpm_id = -1,
@@ -91,7 +208,7 @@ diff --git a/drivers/interconnect/qcom/msm8998.c b/drivers/interconnect/qcom/msm
  	.num_links = ARRAY_SIZE(mas_qdss_bam_links),
  	.links = mas_qdss_bam_links,
  };
-@@ -1518,8 +1529,11 @@
+@@ -1518,8 +1546,11 @@
  	.buswidth = 16,
  	.mas_rpm_id = 31,
  	.slv_rpm_id = -1,
@@ -104,7 +221,36 @@ diff --git a/drivers/interconnect/qcom/msm8998.c b/drivers/interconnect/qcom/msm
  	.num_links = ARRAY_SIZE(mas_qdss_etr_links),
  	.links = mas_qdss_etr_links,
  };
-@@ -1700,6 +1714,14 @@
+@@ -1660,11 +1691,28 @@
+ 	[MSM8998_SLAVE_A1NOC_SNOC] = &slv_a1noc_snoc,
+ };
+ 
++static const char * const a1noc_intf_clocks[] = {
++	"ufs_axi",
++	"aggre1_ufs_axi",
++	"aggre1_usb3_axi",
++};
++
++static const struct regmap_config msm8998_a1noc_regmap_config = {
++	.reg_bits	= 32,
++	.reg_stride	= 4,
++	.val_bits	= 32,
++	.max_register	= 0x3000,
++	.fast_io	= true,
++};
++
+ static const struct qcom_icc_desc msm8998_a1noc = {
+ 	.type = QCOM_ICC_NOC,
+ 	.nodes = msm8998_a1noc_nodes,
+ 	.num_nodes = ARRAY_SIZE(msm8998_a1noc_nodes),
+ 	.bus_clk_desc = &aggre1_clk,
++	.intf_clocks = a1noc_intf_clocks,
++	.num_intf_clocks = ARRAY_SIZE(a1noc_intf_clocks),
++	.regmap_cfg = &msm8998_a1noc_regmap_config,
+ 	.keep_alive = true,
+ };
+ 
+@@ -1700,6 +1748,14 @@
  	[MSM8998_SLAVE_HMSS_L3] = &slv_hmss_l3,
  };
  
@@ -119,7 +265,7 @@ diff --git a/drivers/interconnect/qcom/msm8998.c b/drivers/interconnect/qcom/msm
  static const struct qcom_icc_desc msm8998_bimc = {
  	.type = QCOM_ICC_BIMC,
  	.nodes = msm8998_bimc_nodes,
-@@ -1709,6 +1731,12 @@
+@@ -1709,6 +1765,12 @@
  	 * boot rate to 312.5 MHz during icc_sync_state() resets the SoC when
  	 * wlanmdsp.mbn starts on MSS.
  	 */
@@ -132,7 +278,34 @@ diff --git a/drivers/interconnect/qcom/msm8998.c b/drivers/interconnect/qcom/msm
  	.ab_coeff = 153,
  	.keep_alive = true,
  };
-@@ -1833,11 +1861,21 @@
+@@ -1803,11 +1865,26 @@
+ 	[MSM8998_SLAVE_VMEM_CFG] = &slv_vmem_cfg,
+ };
+ 
++static const char * const mnoc_intf_clocks[] = {
++	"mnoc_ahb",
++};
++
++static const struct regmap_config msm8998_mnoc_regmap_config = {
++	.reg_bits	= 32,
++	.reg_stride	= 4,
++	.val_bits	= 32,
++	.max_register	= 0x8000,
++	.fast_io	= true,
++};
++
+ static const struct qcom_icc_desc msm8998_mnoc = {
+ 	.type = QCOM_ICC_NOC,
+ 	.nodes = msm8998_mnoc_nodes,
+ 	.num_nodes = ARRAY_SIZE(msm8998_mnoc_nodes),
+ 	.bus_clk_desc = &mmaxi_0_clk,
++	.intf_clocks = mnoc_intf_clocks,
++	.num_intf_clocks = ARRAY_SIZE(mnoc_intf_clocks),
++	.regmap_cfg = &msm8998_mnoc_regmap_config,
+ 	.ab_coeff = 153,
+ 	.keep_alive = true,
+ };
+@@ -1833,11 +1910,21 @@
  	[MSM8998_SLAVE_WLAN] = &slv_wlan,
  };
  
@@ -168,7 +341,7 @@ diff --git a/arch/arm64/boot/dts/qcom/msm8998.dtsi b/arch/arm64/boot/dts/qcom/ms
  			#interconnect-cells = <1>;
  		};
  
-@@ -4226,8 +4227,9 @@
+@@ -4226,13 +4227,19 @@
  			#interconnect-cells = <1>;
  		};
  
@@ -176,6 +349,30 @@ diff --git a/arch/arm64/boot/dts/qcom/msm8998.dtsi b/arch/arm64/boot/dts/qcom/ms
 +		snoc: interconnect@1620000 {
  			compatible = "qcom,msm8998-snoc";
 +			reg = <0x01620000 0x40000>;
+ 			#interconnect-cells = <1>;
+ 		};
+ 
+-		a1noc: interconnect-a1noc {
++		a1noc: interconnect@1669000 {
+ 			compatible = "qcom,msm8998-a1noc";
++			reg = <0x01669000 0x3000>;
++			clocks = <&gcc GCC_UFS_AXI_CLK>,
++				 <&gcc GCC_AGGRE1_UFS_AXI_CLK>,
++				 <&gcc GCC_AGGRE1_USB3_AXI_CLK>;
++			clock-names = "ufs_axi", "aggre1_ufs_axi", "aggre1_usb3_axi";
+ 			#interconnect-cells = <1>;
+ 		};
+ 
+@@ -4241,8 +4248,11 @@
+ 			#interconnect-cells = <1>;
+ 		};
+ 
+-		mnoc: interconnect-mnoc {
++		mnoc: interconnect@1744000 {
+ 			compatible = "qcom,msm8998-mnoc";
++			reg = <0x01744000 0x8000>;
++			clocks = <&mmcc MNOC_AHB_CLK>;
++			clock-names = "mnoc_ahb";
  			#interconnect-cells = <1>;
  		};
  

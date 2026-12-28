@@ -185,7 +185,7 @@ Working:
   for `qcom,prng` and `qcom,prng-ee` in v7.3.6 (only `qcom,trng` registers
   an `hwrng`).
 - NoC QoS MMIO (`qnoc-msm8998`, `0020-interconnect-qcom-msm8998-qos-mmio.patch`):
-  - **Enabled & verified live** on `bimc` and `snoc` (both always clocked):
+  - **Enabled & verified live** across **4/5** QoS fabrics (17 ports):
     - `bimc` (`reg = <0x01008300 0xfd00>`, `qos_offset = -0x300` to avoid
       overlapping `cpu_bwmon` at `0x01008000–0x010082ff`): `mas_gnoc_bimc`
       (port 0, `fixed`, `prio_level=0`, `0x01008300 = 0x010f0001`),
@@ -194,16 +194,22 @@ Working:
       (`mas_snoc_bimc` port 3 at `0x01014300` is RPM-owned and crashes on
       AP read.)
     - `snoc` (`reg = <0x01620000 0x40000>`, `qos_offset = 0x5000`; port 0
-      at `0x01625000` does not exist, explaining the earlier crash):
-      `mas_qdss_bam` (port 1), `mas_qdss_etr` (port 2), and `mas_hmss`
-      (port 3) all programmed `fixed` (`prio=0x5`, `mode=0x0`).
-    - `qcom-bwmon 1008000.pmu` probes with zero `-EBUSY`, `INT_MAX = 0`,
-      and `wlan0` connects cleanly.
-  - **Deferred**: `a1noc` ports 0 (`mas_ufs`) and 2 (`mas_usb3`) read
-    `0x00000000` when clocked, while `a2noc` port 1 (`mas_ipa`,
-    `0x01706008`) crashes when `ipa_clk` is gated off; `a1noc`/`a2noc`/
-    `mnoc` need per-fabric `qcom,node-qos-clks` (and `camss`/`video`
-    GDSCs on `mnoc`).
+      at `0x01625000` does not exist): `mas_qdss_bam` (port 1),
+      `mas_qdss_etr` (port 2), and `mas_hmss` (port 3) programmed `fixed`
+      (`prio=0x5`, `mode=0x0`).
+    - `a1noc` (`reg = <0x01669000 0x3000>`, narrowed to avoid
+      `1680000.iommu`, with `ufs_axi`/`aggre1_ufs_axi`/`aggre1_usb3_axi`
+      `intf_clocks`): `mas_ufs` (port 0), `mas_pcie_0` (port 1), and
+      `mas_usb3` (port 2) programmed `fixed` (`prio=0x5`, `mode=0x0`).
+    - `mnoc` (`reg = <0x01744000 0x8000>`, with `mnoc_ahb` `intf_clock`):
+      `mas_rotator` (port 0), `mas_mdp_p0` (port 1), `mas_mdp_p1` (port 2),
+      `mas_venus` (ports 3+4), `mas_cpp` (port 5), `mas_vfe` (port 6),
+      and `mas_jpeg` (port 7) programmed `bypass` (`mode=0x2`).
+    - Zero `qnoc` / `qcom-bwmon` errors, `INT_MAX = 0`, and `wlan0`
+      connects cleanly.
+  - **Deferred**: `a2noc` port 1 (`mas_ipa`, `0x01706008`) crashes on
+    probe even with `RPM_SMD_IPA_CLK` enabled (needs IPA power domain /
+    clock dependency).
 - Idle power & USB inhibit:
   - Baseline USB-inhibited discharge (`echo 0 > pmi8998-charger/status`,
     setting `USBIN_SUSPEND_BIT` in `USBIN_CMD_IL`):
