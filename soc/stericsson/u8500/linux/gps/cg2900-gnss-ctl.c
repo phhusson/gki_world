@@ -110,6 +110,23 @@ static uint8_t sum8(const char *s, size_t len)
 	return sum;
 }
 
+static int send_next(int fd, uint32_t ttick, uint32_t next_ttick)
+{
+	/* {N...} (GPS_ME_enc_NEXT): u32 BE ttick, u32 BE next_ttick, padded to 9 B */
+	uint8_t raw[9] = {
+		(uint8_t)(ttick >> 24), (uint8_t)(ttick >> 16),
+		(uint8_t)(ttick >> 8),  (uint8_t)ttick,
+		(uint8_t)(next_ttick >> 24), (uint8_t)(next_ttick >> 16),
+		(uint8_t)(next_ttick >> 8),  (uint8_t)next_ttick,
+		0
+	};
+	char b6[32], body[40], msg[48];
+	enc6(raw, sizeof(raw), b6);
+	int blen = snprintf(body, sizeof(body), "N%s", b6);
+	int mlen = snprintf(msg, sizeof(msg), "{%s}%02X\r\n", body, sum8(body, (size_t)blen));
+	return send_gnss(fd, 0x01, (const uint8_t *)msg, (size_t)mlen);
+}
+
 static int send_sind_mask(int fd, uint32_t prn_mask)
 {
 	/* {E...} (GPS_ME_enc_SIND_U): 3 bytes per enabled PRN: [0xff, prn, 0x80] */
@@ -145,23 +162,24 @@ static int send_comd(int fd, const char *body)
 	return wait_ack(fd, 500);
 }
 
-static void decode_line(const char *line, int len, int show_idle)
+static int decode_line(const char *line, int len, int show_idle, uint32_t *out_ttick)
 {
+	if (out_ttick) *out_ttick = 0;
 	if (len >= 5 && strncmp(line, "#INFO", 5) == 0) {
 		printf("INFO: %.*s\n", len, line);
-		return;
+		return 0;
 	}
 	if (len >= 5 && strncmp(line, "#TRES", 5) == 0) {
 		printf("TRES: %.*s\n", len, line);
-		return;
+		return 0;
 	}
 	const char *start = memchr(line, '{', (size_t)len);
-	if (!start) return;
+	if (!start) return 0;
 	len -= (int)(start - line);
 	line = start;
-	if (len < 5) return;
+	if (len < 5) return 0;
 	const char *end = memchr(line, '}', (size_t)len);
-	if (!end || (end - line) + 3 > len) return;
+	if (!end || (end - line) + 3 > len) return 0;
 	char tag = line[1];
 	const char *pay = line + 2;
 	size_t plen = (size_t)(end - pay);
@@ -169,7 +187,7 @@ static void decode_line(const char *line, int len, int show_idle)
 	uint8_t got = sum8(line + 1, (size_t)(end - (line + 1)));
 	if (got != want) {
 		printf("CSERR %c got=%02X want=%02X\n", tag, got, want);
-		return;
+		return 0;
 	}
 	uint8_t raw[64];
 	int rlen = dec6(pay, plen, raw, sizeof(raw));
@@ -184,6 +202,8 @@ static void decode_line(const char *line, int len, int show_idle)
 			      ((uint32_t)raw[2] << 8) | raw[3];
 		uint16_t rom = (uint16_t)(((uint16_t)raw[14] << 8) | raw[15]);
 		printf("TRAIL {T} ttick=%u rom=%u (0x%04x)\n", tt, rom, rom);
+		if (out_ttick) *out_ttick = tt;
+		return 1;
 	} else if (tag == 'H' && rlen >= 12) {
 		uint8_t chan = raw[0], sv = raw[1], st = raw[2], cn0 = raw[3];
 		uint8_t bsync = raw[4], fl2 = raw[5];
@@ -207,9 +227,10 @@ static void decode_line(const char *line, int len, int show_idle)
 		for (int i = 4; i < rlen; i++) printf("%02x", raw[i]);
 		putchar('\n');
 	}
+	return 0;
 }
 
-static void stream_read(int fd, int duration_ms, int show_idle)
+static void stream_read(int fd, int duration_ms, int show_idle, int send_next_en)
 {
 	uint64_t end = now_ms() + (uint64_t)duration_ms;
 	struct pollfd pfd = { .fd = fd, .events = POLLIN };
@@ -226,8 +247,10 @@ static void stream_read(int fd, int duration_ms, int show_idle)
 			char c = (char)buf[i];
 			if (c == '\r' || c == '\n') {
 				if (llen > 0) {
+					uint32_t tt = 0;
 					line[llen] = '\0';
-					decode_line(line, llen, show_idle);
+					if (decode_line(line, llen, show_idle, &tt) && send_next_en && tt > 0)
+						send_next(fd, tt, 1000u);
 					llen = 0;
 				}
 			} else if (llen < (int)sizeof(line) - 1) {
@@ -243,6 +266,7 @@ int main(int argc, char **argv)
 	int listen_ms = argc > 2 ? atoi(argv[2]) : 6000;
 	uint32_t mask = argc > 3 ? (uint32_t)strtoul(argv[3], NULL, 0) : 0;
 	int show_idle = argc > 4 ? atoi(argv[4]) : 0;
+	int auto_next = argc > 5 ? atoi(argv[5]) : 0;
 	setvbuf(stdout, NULL, _IONBF, 0);
 
 	if (hci_up() < 0) { perror("hci_up"); return 1; }
@@ -251,7 +275,7 @@ int main(int argc, char **argv)
 
 	uint8_t en = 0x00;
 	send_gnss(fd, 0xfe, &en, 1);
-	stream_read(fd, 1000, 0);
+	stream_read(fd, 1000, 0, 0);
 
 	FILE *pf = fopen(patch, "rb");
 	if (!pf) { perror(patch); close(fd); return 1; }
@@ -270,8 +294,9 @@ int main(int argc, char **argv)
 		send_sind_mask(fd, mask);
 
 	(void)send_comd;
-	printf("Listening %d ms (show_idle=%d)...\n", listen_ms, show_idle);
-	stream_read(fd, listen_ms, show_idle);
+	printf("Listening %d ms (show_idle=%d, auto_next=%d)...\n",
+	       listen_ms, show_idle, auto_next);
+	stream_read(fd, listen_ms, show_idle, auto_next);
 
 	uint8_t dis = 0x01;
 	send_gnss(fd, 0xfe, &dis, 1);
