@@ -1,0 +1,27 @@
+From: Antigravity <antigravity@local>
+Subject: [PATCH] arm64: dts: qcom: msm8998-fxtec-pro1: self-load ipa_fws firmware
+
+msm8998.dtsi defaults to qcom,gsi-loader = "modem", but the Pro1 stock
+firmware expects the AP to load ipa_fws.mdt (qcom,ipa_fws@1e08000 in the
+stock DTS, stored in vendor_a:/firmware/ipa_fws.{mdt,b00..b04,elf}).
+
+Without self-loading ipa_fws.mdt, ipa-setup-ready never fires, rmnet_ipa0
+is never created, and the SoC hard-resets within seconds of registering on
+LTE (208-15 Free). With self-load enabled, IPA completes setup cleanly,
+rmnet_ipa0 appears, and LTE registration stays stable.
+
+Signed-off-by: Antigravity <antigravity@local>
+---
+ arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts b/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
+--- a/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
++++ b/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
+@@ -2035,6 +2035,8 @@
+ &ipa {
++	qcom,gsi-loader = "self";
++	firmware-name = "qcom/msm8998/fxtec/ipa_fws.mdt";
+ 	status = "okay";
+ };
+ 
