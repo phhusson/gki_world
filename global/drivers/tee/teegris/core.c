@@ -11,9 +11,11 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/firmware.h>
 #include <linux/kernel.h>
+#include <linux/kthread.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -89,13 +91,175 @@ static struct {
 	struct completion req_added;
 	struct list_head reqs;
 	struct teegris_supp_req *cur;
+	struct task_struct *daemon_task;
 	int ctx_count;
 } teegris_supp;
+
+/* SHA1("/vendor/bin/tzdaemon") formatted as UUIDv5 */
+static const struct tz_uuid teegris_tzdaemon_uuid = {
+	0x47116238, 0x5069, 0x5723,
+	{ 0x9e, 0xa6, 0x08, 0x67, 0x60, 0xe6, 0x9f, 0x6f },
+};
+
+/* SHA1("/vendor/bin/tzts_daemon") formatted as UUIDv5 */
+static const struct tz_uuid teegris_tzts_uuid = {
+	0xe4ca7707, 0x9fd0, 0x5334,
+	{ 0x98, 0xc1, 0x9b, 0xca, 0xce, 0xa8, 0x3a, 0xed },
+};
+
+/* Built-in Trusted Storage TA UUID: 00000005-0005-0005-0505-050505050505 */
+static const struct tz_uuid teegris_ts_ta_uuid = {
+	0x00000005, 0x0005, 0x0005,
+	{ 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05 },
+};
+
+static struct sock_desc *teegris_connect_cred(const char *name,
+					      const struct tz_uuid *uuid,
+					      int tries)
+{
+	struct sock_desc *sd;
+	int i, ret = -ECONNREFUSED;
+
+	for (i = 0; i < tries && !kthread_should_stop(); i++) {
+		sd = tz_iwsock_socket(1);
+		if (IS_ERR(sd))
+			return sd;
+		tz_iwsock_set_cred_uuid(sd, uuid);
+		ret = tz_iwsock_connect(sd, name, 0);
+		if (!ret)
+			return sd;
+		tz_iwsock_release(sd);
+		msleep(200);
+	}
+	return ERR_PTR(ret);
+}
+
+static int teegris_daemon_kthread(void *data __always_unused)
+{
+	struct sock_desc *root_sd = NULL, *ts_ctx = NULL, *ts_sess = NULL;
+	struct sock_desc *acsd_sd = NULL;
+	struct cmd_open_tzdaemon_connection tzd_req = {
+		.base = { .cmd = CMD_OPEN_TZDAEMON_CONNECTION, .serial = 1 },
+	};
+	struct cmd_reply_open_tzdaemon_connection tzd_rep = {};
+	struct cmd_initialize_context init_req = {
+		.base = { .cmd = CMD_INITIALIZE_CONTEXT, .serial = 0 },
+	};
+	struct cmd_reply_initialize_context init_rep = {};
+	struct cmd_prepare_session prep_req = {};
+	struct cmd_prepare_session_reply prep_rep = {};
+	struct cmd_open_session open_req = {};
+	struct cmd_reply_open_session open_rep = {};
+	ssize_t n;
+	int i;
+
+	root_sd = teegris_connect_cred(ROOT_TASK_SOCK, &teegris_tzdaemon_uuid, 50);
+	if (IS_ERR(root_sd)) {
+		pr_err("daemon: connect %s failed: %ld\n",
+		       ROOT_TASK_SOCK, PTR_ERR(root_sd));
+		root_sd = NULL;
+		goto out;
+	}
+
+	n = tz_iwsock_write(root_sd, &tzd_req, sizeof(tzd_req), 0);
+	if (n == sizeof(tzd_req))
+		n = tz_iwsock_read(root_sd, &tzd_rep, sizeof(tzd_rep), 0);
+	if (n != sizeof(tzd_rep) || tzd_rep.base.result) {
+		pr_err("daemon: CMD_OPEN_TZDAEMON_CONNECTION failed n=%zd res=0x%x\n",
+		       n, tzd_rep.base.result);
+		goto out;
+	}
+	pr_info("daemon: root_task connection established\n");
+
+	ts_ctx = teegris_connect_cred(ROOT_TASK_SOCK, &teegris_tzdaemon_uuid, 10);
+	if (IS_ERR(ts_ctx)) {
+		pr_err("daemon: TS ctx connect failed: %ld\n", PTR_ERR(ts_ctx));
+		ts_ctx = NULL;
+		goto out;
+	}
+
+	n = tz_iwsock_write(ts_ctx, &init_req, sizeof(init_req), 0);
+	if (n == sizeof(init_req))
+		n = tz_iwsock_read(ts_ctx, &init_rep, sizeof(init_rep), 0);
+	if (n != sizeof(init_rep) || init_rep.base.result) {
+		pr_err("daemon: TS INIT_CONTEXT failed n=%zd res=0x%x\n",
+		       n, init_rep.base.result);
+		goto out;
+	}
+
+	for (i = 0; i < 20 && !kthread_should_stop(); i++) {
+		ts_sess = teegris_connect_cred(ROOT_TASK_SOCK,
+					       &teegris_tzdaemon_uuid, 5);
+		if (IS_ERR(ts_sess)) {
+			ts_sess = NULL;
+			msleep(200);
+			continue;
+		}
+		memset(&prep_req, 0, sizeof(prep_req));
+		prep_req.base.cmd = CMD_PREPARE_SESSION;
+		prep_req.base.serial = 0;
+		prep_req.ta_uuid = teegris_ts_ta_uuid;
+		prep_req.ctx_id = init_rep.ctx_id;
+
+		n = tz_iwsock_write(ts_sess, &prep_req, sizeof(prep_req), 0);
+		if (n == sizeof(prep_req))
+			n = tz_iwsock_read(ts_sess, &prep_rep, sizeof(prep_rep), 0);
+		if (n == sizeof(prep_rep) && !prep_rep.base.result) {
+			memset(&open_req, 0, sizeof(open_req));
+			open_req.base.cmd = CMD_OPEN_SESSION;
+			open_req.base.serial = 1;
+			open_req.cancel_time = IWD_TIMEOUT_INFINITY;
+
+			n = tz_iwsock_write(ts_sess, &open_req, sizeof(open_req), 0);
+			if (n == sizeof(open_req))
+				n = tz_iwsock_read(ts_sess, &open_rep, sizeof(open_rep), 0);
+			if (n == sizeof(open_rep) && !open_rep.base.result) {
+				pr_info("daemon: Trusted Storage TA session established\n");
+				break;
+			}
+		}
+		tz_iwsock_release(ts_sess);
+		ts_sess = NULL;
+		msleep(250);
+	}
+
+	acsd_sd = teegris_connect_cred("socket://acsd", &teegris_tzts_uuid, 50);
+	if (IS_ERR(acsd_sd)) {
+		pr_err("daemon: connect socket://acsd failed: %ld\n",
+		       PTR_ERR(acsd_sd));
+		acsd_sd = NULL;
+	} else {
+		pr_info("daemon: connected to socket://acsd\n");
+	}
+
+	while (!kthread_should_stop())
+		msleep(500);
+
+out:
+	if (acsd_sd)
+		tz_iwsock_release(acsd_sd);
+	if (ts_sess)
+		tz_iwsock_release(ts_sess);
+	if (ts_ctx)
+		tz_iwsock_release(ts_ctx);
+	if (root_sd)
+		tz_iwsock_release(root_sd);
+	return 0;
+}
 
 static int teegris_supp_open(struct tee_context *ctx)
 {
 	mutex_lock(&teegris_supp.mutex);
 	teegris_supp.ctx_count++;
+	if (!teegris_supp.daemon_task) {
+		struct task_struct *t = kthread_run(teegris_daemon_kthread,
+						    NULL, "teegris-daemon");
+		if (!IS_ERR(t))
+			teegris_supp.daemon_task = t;
+		else
+			pr_warn("failed to start teegris-daemon kthread: %ld\n",
+				PTR_ERR(t));
+	}
 	mutex_unlock(&teegris_supp.mutex);
 	ctx->data = NULL;
 	return 0;
@@ -108,6 +272,9 @@ static void teegris_supp_release(struct tee_context *ctx __always_unused)
 	mutex_lock(&teegris_supp.mutex);
 	teegris_supp.ctx_count--;
 	if (teegris_supp.ctx_count <= 0) {
+		struct task_struct *t = teegris_supp.daemon_task;
+
+		teegris_supp.daemon_task = NULL;
 		if (teegris_supp.cur) {
 			teegris_supp.cur->ret = -EPIPE;
 			complete(&teegris_supp.cur->c);
@@ -119,6 +286,10 @@ static void teegris_supp_release(struct tee_context *ctx __always_unused)
 			req->ret = -EPIPE;
 			complete(&req->c);
 		}
+		mutex_unlock(&teegris_supp.mutex);
+		if (t)
+			kthread_stop(t);
+		return;
 	}
 	mutex_unlock(&teegris_supp.mutex);
 }

@@ -1072,9 +1072,22 @@ ssize_t tz_iwsock_read(struct sock_desc *sd, void *buf, size_t count, int flags)
 	return ret;
 }
 
+void tz_iwsock_set_cred_uuid(struct sock_desc *sd, const struct tz_uuid *uuid)
+{
+	sd->cred.cred.uuid = *uuid;
+	sd->cred_override = true;
+}
+
 static int tz_iwsock_format_cred_scm(struct sock_desc *sd)
 {
 	int ret;
+
+	if (sd->cred_override) {
+		sd->cred.cred.pid = current->tgid;
+		sd->cred.cred.uid = __kuid_val(current_uid());
+		sd->cred.cred.gid = __kgid_val(current_gid());
+		return 0;
+	}
 
 	if (sd->mm == current->mm)
 		return 0;

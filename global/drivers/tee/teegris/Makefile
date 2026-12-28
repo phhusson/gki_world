@@ -16,7 +16,6 @@ teegris-y += tz_iwsock.o
 teegris-y += tz_mem.o
 teegris-y += tz_platform.o
 teegris-y += tz_ree_time.o
-teegris-y += tz_uiwsock.o
 teegris-y += tzdev.o
 
 teegris-y += lib/circ_buf.o

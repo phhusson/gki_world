@@ -6,6 +6,7 @@
  *   TEE_IOC_VERSION, TEE_IOC_SUPPL_RECV, TEE_IOC_SUPPL_SEND.
  */
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -18,6 +19,7 @@
 #include <unistd.h>
 
 #define TEE_IOC_MAGIC			0xa4
+#define TEE_IOCTL_UUID_LEN		16
 #define TEE_IMPL_ID_TEEGRIS		5
 
 #define TEE_IOCTL_PARAM_ATTR_TYPE_NONE		0
@@ -61,9 +63,75 @@ struct tee_ioctl_supp_send_arg {
 	struct tee_ioctl_param params[];
 };
 
+struct tee_ioctl_open_session_arg {
+	uint8_t uuid[TEE_IOCTL_UUID_LEN];
+	uint8_t clnt_uuid[TEE_IOCTL_UUID_LEN];
+	uint32_t clnt_login;
+	uint32_t cancel_id;
+	uint32_t session;
+	uint32_t ret;
+	uint32_t ret_origin;
+	uint32_t num_params;
+	struct tee_ioctl_param params[];
+};
+
 #define TEE_IOC_VERSION		_IOR(TEE_IOC_MAGIC, 0, struct tee_ioctl_version_data)
+#define TEE_IOC_OPEN_SESSION	_IOR(TEE_IOC_MAGIC, 2, struct tee_ioctl_buf_data)
 #define TEE_IOC_SUPPL_RECV	_IOR(TEE_IOC_MAGIC, 6, struct tee_ioctl_buf_data)
 #define TEE_IOC_SUPPL_SEND	_IOR(TEE_IOC_MAGIC, 7, struct tee_ioctl_buf_data)
+
+static int parse_uuid(const char *s, uint8_t out[16])
+{
+	unsigned int b[16];
+
+	if (sscanf(s,
+		   "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+		   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7],
+		   &b[8], &b[9], &b[10], &b[11], &b[12], &b[13], &b[14],
+		   &b[15]) != 16)
+		return -1;
+	for (int i = 0; i < 16; i++)
+		out[i] = (uint8_t)b[i];
+	return 0;
+}
+
+static int load_driver_tas(const char *dir_path, int tee_fd)
+{
+	DIR *d = opendir(dir_path);
+	struct dirent *de;
+	int loaded = 0, busy = 0;
+
+	if (!d)
+		return -1;
+	while ((de = readdir(d)) != NULL) {
+		uint8_t uuid[16];
+		struct tee_ioctl_open_session_arg open_arg = {};
+		struct tee_ioctl_buf_data bd = {
+			.buf_ptr = (uintptr_t)&open_arg,
+			.buf_len = sizeof(open_arg),
+		};
+
+		if (strlen(de->d_name) < 36 || parse_uuid(de->d_name, uuid))
+			continue;
+
+		memcpy(open_arg.uuid, uuid, 16);
+		if (ioctl(tee_fd, TEE_IOC_OPEN_SESSION, &bd) < 0) {
+			fprintf(stderr, "teegris-supplicant: drv %s ioctl err: %s\n",
+				de->d_name, strerror(errno));
+		} else if (open_arg.ret == 0xffff000d) {
+			busy++;
+		} else if (open_arg.ret) {
+			fprintf(stderr, "teegris-supplicant: drv %s res=0x%x origin=%u\n",
+				de->d_name, open_arg.ret, open_arg.ret_origin);
+		} else {
+			printf("teegris-supplicant: drv %s loaded (session=%u)\n",
+			       de->d_name, open_arg.session);
+			loaded++;
+		}
+	}
+	closedir(d);
+	return busy ? -EBUSY : loaded;
+}
 
 static volatile sig_atomic_t g_stop;
 
@@ -132,6 +200,25 @@ int main(int argc, char **argv)
 	       dev, vers.impl_id, vers.gen_caps);
 	fflush(stdout);
 
+	int tee_fd = open("/dev/tee0", O_RDWR);
+	if (tee_fd >= 0) {
+		const char *drv_dir = (argc > 2) ? argv[2] : "/vendor/tee/driver";
+
+		for (int i = 0; i < 40 && !g_stop; i++) {
+			int r = load_driver_tas(drv_dir, tee_fd);
+
+			if (r >= 0) {
+				printf("teegris-supplicant: %d driver TAs loaded\n", r);
+				fflush(stdout);
+				break;
+			}
+			if (r == -EBUSY)
+				usleep(250000);
+			else
+				break;
+		}
+	}
+
 	while (!g_stop) {
 		struct tee_ioctl_supp_recv_arg *rarg =
 			(struct tee_ioctl_supp_recv_arg *)rbuf;
@@ -171,6 +258,8 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (tee_fd >= 0)
+		close(tee_fd);
 	close(fd);
 	return 0;
 }

@@ -77,6 +77,7 @@ struct sock_desc {
 	struct mutex lock;
 	char listen_name[TZ_FILE_NAME_LEN];
 	unsigned int is_kern;
+	bool cred_override;
 	struct mm_struct *mm;
 	struct tz_cmsghdr_cred cred;
 	unsigned int snd_buf_size;
@@ -88,6 +89,7 @@ struct sock_desc {
 int tz_iwsock_init(void);
 void tz_iwsock_fini(void);
 void tz_iwsock_check_notifications(void);
+void tz_iwsock_set_cred_uuid(struct sock_desc *sd, const struct tz_uuid *uuid);
 int tz_iwsock_need_swd_entry(void);
 void tz_iwsock_kernel_panic_handler(void);
 

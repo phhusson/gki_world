@@ -50,7 +50,6 @@
 #include "tz_kthread_pool.h"
 #include "tz_mem.h"
 #include "tz_platform.h"
-#include "tz_uiwsock.h"
 #include "tzdev.h"
 #include "tzlog.h"
 
@@ -491,12 +490,6 @@ int __init teegris_transport_init(void)
 		return rc;
 	}
 
-	rc = tz_uiwsock_init();
-	if (rc) {
-		tzdev_print(0, "tz_uiwsock_init() failed with error=%d\n", rc);
-		goto uiwsock_initialization_failed;
-	}
-
 	rc = tzdev_platform_register();
 	if (rc) {
 		tzdev_print(0, "tzdev_platform_register() failed with error=%d\n", rc);
@@ -527,8 +520,6 @@ reboot_notifier_registration_failed:
 platform_initialization_failed:
 	tzdev_platform_unregister();
 platform_driver_registration_failed:
-	tz_uiwsock_fini();
-uiwsock_initialization_failed:
 	tz_cdev_unregister(&tzdev_cdev);
 	pr_err("tzdev: failed to initialize device, rc=%d (continuing)\n", rc);
 
