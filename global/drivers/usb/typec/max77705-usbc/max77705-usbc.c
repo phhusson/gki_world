@@ -145,6 +145,10 @@
 #define MAX77705_SWAP_DR_REQ			BIT(0)
 #define MAX77705_SWAP_PR_REQ			BIT(1)
 
+static unsigned int max_pd_mv = 9000;
+module_param(max_pd_mv, uint, 0644);
+MODULE_PARM_DESC(max_pd_mv, "Maximum fixed USB-PD voltage in mV to request (default 9000, 0 to disable)");
+
 struct max77705_usbc {
 	struct device *dev;
 	struct regmap *regmap;
@@ -304,14 +308,21 @@ static void max77705_usbc_log_pdo(struct max77705_usbc *usbc, int idx,
 			 pdo_max_current(pdo), sel);
 		break;
 	case PDO_TYPE_APDO:
-		if (pdo_apdo_type(pdo) == APDO_TYPE_PPS)
-			dev_info(usbc->dev, "PDO%d: PPS %u-%u mV / %u mA%s\n",
-				 idx + 1, pdo_pps_apdo_min_voltage(pdo),
-				 pdo_pps_apdo_max_voltage(pdo),
-				 pdo_pps_apdo_max_current(pdo), sel);
-		else
+		if (pdo_apdo_type(pdo) == APDO_TYPE_PPS) {
+			unsigned int min_mv = pdo_pps_apdo_min_voltage(pdo);
+			unsigned int max_mv = pdo_pps_apdo_max_voltage(pdo);
+
+			if (max_mv >= min_mv)
+				dev_info(usbc->dev, "PDO%d: PPS %u-%u mV / %u mA%s\n",
+					 idx + 1, min_mv, max_mv,
+					 pdo_pps_apdo_max_current(pdo), sel);
+			else
+				dev_info(usbc->dev, "PDO%d: PPS (invalid range %u-%u mV) raw=0x%08x%s\n",
+					 idx + 1, min_mv, max_mv, pdo, sel);
+		} else {
 			dev_info(usbc->dev, "PDO%d: APDO raw=0x%08x%s\n",
 				 idx + 1, pdo, sel);
+		}
 		break;
 	default:
 		dev_info(usbc->dev, "PDO%d: type=%u raw=0x%08x%s\n",
@@ -395,6 +406,42 @@ static int max77705_usbc_read_pd_caps(struct max77705_usbc *usbc)
 						   usbc->partner_pd);
 	if (ret)
 		dev_warn(usbc->dev, "failed to link partner PD: %d\n", ret);
+
+	/* Request highest fixed PDO up to max_pd_mv when acting as sink */
+	if (max_pd_mv && usbc->last_cc_stat == MAX77705_CC_STAT_SINK) {
+		u8 best_pos = 0;
+		unsigned int best_mv = 0, best_ma = 0;
+
+		for (i = 0; i < num_pdo; i++) {
+			u32 pdo = usbc->src_pdos[i];
+			unsigned int mv, ma;
+
+			if (pdo_type(pdo) != PDO_TYPE_FIXED)
+				continue;
+			mv = pdo_fixed_voltage(pdo);
+			ma = pdo_max_current(pdo);
+			if (mv > max_pd_mv)
+				continue;
+			if (mv > best_mv || (mv == best_mv && ma > best_ma)) {
+				best_mv = mv;
+				best_ma = ma;
+				best_pos = i + 1;
+			}
+		}
+
+		if (best_pos && best_pos != sel_pdo) {
+			int req_ret;
+
+			dev_info(usbc->dev, "requesting PDO%u (%u mV / %u mA)\n",
+				 best_pos, best_mv, best_ma);
+			req_ret = max77705_usbc_opcode_cmd(usbc,
+							   MAX77705_OPCODE_SRCCAP_REQUEST,
+							   &best_pos, 1, NULL, 0);
+			if (req_ret)
+				dev_warn(usbc->dev, "SRCCAP_REQUEST PDO%u failed: %d\n",
+					 best_pos, req_ret);
+		}
+	}
 
 	return ret;
 }

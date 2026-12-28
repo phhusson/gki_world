@@ -1601,9 +1601,20 @@ Verified live on SM-G970F (`RF8M40550Q`, kernel `#266`) over Wi-Fi ADB
   - All 7 PDOs populated under `/sys/class/usb_power_delivery/pd0/source-capabilities/`:
     4 fixed (`5V/3A [selected]`, `9V/3A`, `15V/3A`, `20V/5A`) and 3 PPS
     (`5-11V/5A`, `5-16V/5A`, `4.5-20V/5A`).
-  - Dock passthrough negotiated `PDO1: 5V/500mA [selected]` (dock subtracts its
-    own budget; driver does not yet issue `OPCODE_SRCCAP_REQUEST` `0x32` to
-    request a higher PDO) and surfaced a pre-existing `guard(mutex)` bug
-    inside unbraced `case:` labels in `max77705_usbc_handle_pd()` (double
-    `mutex_unlock` Oops on `PDMSG_GET_VBUS_OFF`/`PRSWAP_SWAPTOSNK`), fixed by
-    switching to explicit `mutex_lock()`/`mutex_unlock()`.
+  - Dock passthrough initially selected `PDO1: 5V/500mA` (dock subtracts its
+    own budget) and surfaced a pre-existing `guard(mutex)` bug inside unbraced
+    `case:` labels in `max77705_usbc_handle_pd()` (double `mutex_unlock` Oops
+    on `PDMSG_GET_VBUS_OFF`/`PRSWAP_SWAPTOSNK`), fixed by switching to explicit
+    `mutex_lock()`/`mutex_unlock()`.
+  - With `OPCODE_SRCCAP_REQUEST` (`0x32`, `max_pd_mv=9000` module param) and
+    the Oops fix live-verified on kernel `#267`, the phone requests and
+    negotiates **`PDO2: 9000 mV / 1780 mA [selected]`** simultaneously with
+    **USB Host mode** (`data_role: [host] device`, `power_role: source [sink]`,
+    `power_operation_mode: usb_power_delivery`, `usb_role: host`,
+    `2109:2813` hub + `05e3:0749` card reader enumerated, `0` Oops).
+  - Inverted/truncated dock PPS APDOs (`PDO5..7`: `raw=0xc00c30f5`,
+    `0xc000312c`, `0xc0002d2c`) are flagged cleanly in dmesg.
+  - Note on USB 3.x SuperSpeed: reusing GS101's `gs101_pipe3_init()` on
+    Exynos9820 aborts reading `reg_pma + 0x700` even with all `CMU_FSYS0A`
+    clocks enabled (`ctrl_aclk`, `ctrl_pclk`, `scl_pclk`, `ref_pll`); needs
+    the vendor Exynos9820 USBDP Gen2 v4 PMA init sequence.
