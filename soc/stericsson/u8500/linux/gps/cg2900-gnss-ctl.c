@@ -315,6 +315,7 @@ int main(int argc, char **argv)
 	int show_idle = argc > 4 ? atoi(argv[4]) : 0;
 	int auto_next = argc > 5 ? atoi(argv[5]) : 0;
 	const char *assist_arg = argc > 6 ? argv[6] : NULL;
+	const char *lna_cmd = argc > 7 ? argv[7] : "COMD 41 1 19";
 	setvbuf(stdout, NULL, _IONBF, 0);
 
 	if (hci_up() < 0) { perror("hci_up"); return 1; }
@@ -344,8 +345,10 @@ int main(int argc, char **argv)
 	/* Enable CG2900 External LNA & Antenna Select (from lbsd 0x04a712..0x04a77a):
 	 * #COMD 41 <ant_sel=1> <mode=19> (ext_lna_mode=2 -> 19, enabled/high).
 	 */
-	int lna_ack = send_comd(fd, "COMD 41 1 19");
-	printf("  COMD 41 1 19 (EXT_LNA) ACK=%d\n", lna_ack);
+	if (lna_cmd && lna_cmd[0]) {
+		int lna_ack = send_comd(fd, lna_cmd);
+		printf("  %s ACK=%d\n", lna_cmd, lna_ack);
+	}
 
 	if (assist_arg) {
 		unsigned prn = 0, chips = 0, dunc = 500, cwin = 16;
