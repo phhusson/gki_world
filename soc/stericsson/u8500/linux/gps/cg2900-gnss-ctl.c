@@ -155,7 +155,11 @@ static void decode_line(const char *line, int len, int show_idle)
 		printf("TRES: %.*s\n", len, line);
 		return;
 	}
-	if (len < 5 || line[0] != '{') return;
+	const char *start = memchr(line, '{', (size_t)len);
+	if (!start) return;
+	len -= (int)(start - line);
+	line = start;
+	if (len < 5) return;
 	const char *end = memchr(line, '}', (size_t)len);
 	if (!end || (end - line) + 3 > len) return;
 	char tag = line[1];
@@ -199,7 +203,9 @@ static void decode_line(const char *line, int len, int show_idle)
 		printf("  RMCH ch=%2u sv=%2u st=%02x cn0=%2u dopp=%d ms=%u chips=%u frac=%u\n",
 		       chan, sv, st, cn0, dopp, cms, chips, cfrac);
 	} else if (tag == 'F' && rlen >= 4) {
-		printf("  SFCH ch=%2u valid=%u b2=%02x b3=%02x\n", raw[0], raw[1], raw[2], raw[3]);
+		printf("  SFCH ch=%2u valid=%u b2=%02x b3=%02x raw=", raw[0], raw[1], raw[2], raw[3]);
+		for (int i = 4; i < rlen; i++) printf("%02x", raw[i]);
+		putchar('\n');
 	}
 }
 
