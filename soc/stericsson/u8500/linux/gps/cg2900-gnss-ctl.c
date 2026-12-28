@@ -341,6 +341,12 @@ int main(int argc, char **argv)
 	if (mask != 0)
 		send_sind_mask(fd, mask);
 
+	/* Enable CG2900 External LNA & Antenna Select (from lbsd 0x04a712..0x04a77a):
+	 * #COMD 41 <ant_sel=1> <mode=19> (ext_lna_mode=2 -> 19, enabled/high).
+	 */
+	int lna_ack = send_comd(fd, "COMD 41 1 19");
+	printf("  COMD 41 1 19 (EXT_LNA) ACK=%d\n", lna_ack);
+
 	if (assist_arg) {
 		unsigned prn = 0, chips = 0, dunc = 500, cwin = 16;
 		int dopp = 0;
@@ -352,7 +358,6 @@ int main(int argc, char **argv)
 		}
 	}
 
-	(void)send_comd;
 	printf("Listening %d ms (show_idle=%d, auto_next=%d)...\n",
 	       listen_ms, show_idle, auto_next);
 	stream_read(fd, listen_ms, show_idle, auto_next);
