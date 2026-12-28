@@ -458,6 +458,38 @@
 			status = "disabled";
 		};
 
+		efuse: efuse@10206000 {
+			compatible = "mediatek,mt8173-efuse";
+			reg = <0x0 0x10206000 0x0 0x1000>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+		};
+
+		auxadc: adc@11001000 {
+			compatible = "mediatek,mt2701-auxadc";
+			reg = <0x0 0x11001000 0x0 0x1000>;
+			interrupt-parent = <&sysirq>;
+			interrupts = <GIC_SPI 76 IRQ_TYPE_EDGE_RISING>;
+			clocks = <&infracfg CLK_INFRA_AUXADC>;
+			clock-names = "main";
+			#io-channel-cells = <1>;
+			status = "disabled";
+		};
+
+		thermal: thermal@1100b000 {
+			compatible = "mediatek,mt2701-thermal";
+			reg = <0x0 0x1100b000 0x0 0x1000>;
+			interrupt-parent = <&sysirq>;
+			interrupts = <GIC_SPI 78 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&infracfg CLK_INFRA_THERM>,
+				 <&infracfg CLK_INFRA_AUXADC>;
+			clock-names = "therm", "auxadc";
+			mediatek,auxadc = <&auxadc>;
+			mediatek,apmixedsys = <&apmixedsys>;
+			#thermal-sensor-cells = <1>;
+			status = "disabled";
+		};
+
 		uart0: serial@11002000 {
 			compatible = "mediatek,mt6577-uart";
 			reg = <0x0 0x11002000 0x0 0x1000>;
