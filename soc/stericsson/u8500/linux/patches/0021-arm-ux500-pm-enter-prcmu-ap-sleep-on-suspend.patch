@@ -1,0 +1,75 @@
+From: gki_world
+Subject: [PATCH] arm/ux500: pm: enter PRCMU_AP_IDLE retention on suspend
+
+Mainline ux500_suspend_enter() only executes cpu_do_idle() (plain WFI).
+Perform the PRCMU GIC decouple/copy/power-state handshake and enter
+PRCMU_AP_IDLE (retention, keep_ulp_clk=true, keep_ap_pll=true), logging
+the PRCMU status byte on resume. (Tested on kumquat: prcmu_status=0xf0;
+PRCMU_AP_SLEEP with clocks/PLLs gated hangs without ARM/L2/GIC resume
+context save/restore.)
+---
+diff --git a/arch/arm/mach-ux500/pm.c b/arch/arm/mach-ux500/pm.c
+index dc962d006..4aaba35a1 100644
+--- a/arch/arm/mach-ux500/pm.c
++++ b/arch/arm/mach-ux500/pm.c
+@@ -11,6 +11,7 @@
+ #include <linux/irqchip/arm-gic.h>
+ #include <linux/delay.h>
+ #include <linux/io.h>
++#include <linux/mfd/db8500-prcmu.h>
+ #include <linux/suspend.h>
+ #include <linux/platform_data/arm-ux500-pm.h>
+ #include <linux/of.h>
+@@ -155,7 +156,52 @@ int prcmu_copy_gic_settings(void)
+ #ifdef CONFIG_SUSPEND
+ static int ux500_suspend_enter(suspend_state_t state)
+ {
++	/*
++	 * PRCMU_AP_SLEEP with keep_ulp_clk=false/keep_ap_pll=false requires a
++	 * full ARM/L2/GIC context save/restore trampoline to resume.  Until
++	 * that is wired, use PRCMU_AP_IDLE (retention, keeps clocks/PLLs) for
++	 * standby/mem so suspend-to-RAM enters PRCMU retention and wakes cleanly.
++	 */
++	u8 target = PRCMU_AP_IDLE;
++	bool keep_clk = true;
++
++	if (prcmu_gic_decouple()) {
++		pr_warn("ux500: suspend aborted: gic_decouple failed\n");
++		return -EBUSY;
++	}
++
++	if (prcmu_copy_gic_settings()) {
++		pr_warn("ux500: suspend aborted: copy_gic_settings failed\n");
++		prcmu_gic_recouple();
++		return -EBUSY;
++	}
++
++	if (prcmu_gic_pending_irq()) {
++		pr_info("ux500: suspend aborted: gic_pending_irq\n");
++		prcmu_gic_recouple();
++		cpu_do_idle();
++		return 0;
++	}
++
++	if (prcmu_pending_irq()) {
++		pr_info("ux500: suspend aborted: prcmu_pending_irq\n");
++		prcmu_gic_recouple();
++		cpu_do_idle();
++		return 0;
++	}
++
++	if (db8500_prcmu_set_power_state(target, keep_clk, keep_clk)) {
++		pr_warn("ux500: suspend aborted: prcmu_set_power_state failed\n");
++		prcmu_gic_recouple();
++		return -EIO;
++	}
++
+ 	cpu_do_idle();
++
++	/* Ensure GIC is recoupled if PRCMU returned without doing so */
++	prcmu_gic_recouple();
++	pr_info("ux500: suspend exit target=0x%02x prcmu_status=0x%02x\n",
++		target, db8500_prcmu_get_power_state_result());
+ 	return 0;
+ }
+ 
