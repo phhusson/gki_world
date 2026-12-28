@@ -1554,3 +1554,56 @@ Verified live on SM-G970F with a Plus Poland data-only roaming SIM (IMSI
 - Live IPv4 traffic over `rmnet0`: `ping 1.1.1.1` 4/4 (0% loss, 42–64 ms RTT),
   `ping 8.8.8.8` (56 B & 1028 B) 0% loss (35–61 ms RTT), and UDP TTL=2 packets
   reaching carrier core router `10.168.241.34` (`ICMP Time Exceeded`)
+
+## USB-C / Host / PD (MAX77705 USBC)
+
+`global/drivers/usb/typec/max77705-usbc/max77705-usbc.c`
+(`CONFIG_TYPEC_MAX77705=y`) drives the MAX77705 USBC/PD/MUIC controller on
+`i2c-3` (`3-0025`, `hw=0x1a fw=0x1a.0`), wired to the DWC3 role switch
+(`10c00000.usb-role-switch`, `CONFIG_USB_DWC3_DUAL_ROLE=y`,
+`CONFIG_PHY_EXYNOS5_USBDRD=y`) and the `max77705-otg-vbus` 5 V boost
+regulator.
+
+Verified live on SM-G970F (`RF8M40550Q`):
+
+- `max77705-usbc 3-0025: MAX77705 USBC ready (hw=0x1a fw=0x1a.0 vbus=yes)`
+- `max77705-usbc 3-0025: attached as SINK/DEVICE (CC1, bc=0x81)`
+- `/sys/class/typec/port0/`: `data_role: host [device]`,
+  `power_role: source [sink]`, `usb_power_delivery_revision: 3.0`,
+  `usb_typec_revision: 1.2`, `orientation: normal`
+- `/sys/class/usb_role/10c00000.usb-role-switch/role`: `device`
+
+USB-PD capability/PDO reading has been added to `max77705-usbc.c` using the
+`CURRENT_SRCCAP` (`0x30`) MCU opcode: on `PDMSG_SNK_PSRDY` / `PDMSG_SRC_PSRDY`,
+the driver parses `num_pdo` (`buf[1] & 0x7`), `sel_pdo` (`(buf[1] >> 3) & 0x7`),
+and up to 7 little-endian 32-bit PDOs (`buf[2..]`), logs fixed/PPS PDOs to
+dmesg, and registers them with the Linux `usb_power_delivery` class on the
+partner (`typec_partner_usb_power_delivery_register()` +
+`usb_power_delivery_register_capabilities()`).
+
+Verified live on SM-G970F (`RF8M40550Q`, kernel `#266`) over Wi-Fi ADB
+(`gkiw-adbd --tcp 5555`, `wlan0` at `192.168.1.147`) with USB-C unplugged:
+
+- **USB-C Host mode (`CC1`/`normal` & `CC2`/`reverse`):**
+  - Automatically enables `OTG 5V VBUS` boost, switches `10c00000.usb-role-switch`
+    to `host`, and brings up `xhci-hcd` (`usb1` 480 Mbps, `usb2` 10 Gbps).
+  - Enumerated a **VIA Labs `2109:2813` USB2.0 Hub** (4 ports) and downstream
+    **Generic `05e3:0749` USB3.0 Card Reader** (`/dev/sdf`).
+  - Enumerated a **Kingston DataTraveler Duo** (`0951:173c`, `248 GB / 231 GiB`,
+    `/dev/sdf1`, `/dev/sdf2`) on both `CC1` (`normal`) and `CC2` (`reverse`)
+    at **`20.0–21.3 MB/s`** read speed (`16.0 MB` in `0.751–0.798 s`, 0 errors).
+  - Both orientations currently enumerate on USB 2.0 (`usb1`, 480 Mbps); the
+    USB 3.x SuperSpeed combo PHY lane mux is not brought up yet.
+- **USB-PD 3.0 negotiation & PDO reading:**
+  - Charger attached as `SINK/DEVICE` (`power_operation_mode: usb_power_delivery`,
+    `supports_usb_power_delivery: yes`, `usb_power_delivery_revision: 3.0`,
+    `Charging`, `online=1`).
+  - All 7 PDOs populated under `/sys/class/usb_power_delivery/pd0/source-capabilities/`:
+    4 fixed (`5V/3A [selected]`, `9V/3A`, `15V/3A`, `20V/5A`) and 3 PPS
+    (`5-11V/5A`, `5-16V/5A`, `4.5-20V/5A`).
+  - Dock passthrough negotiated `PDO1: 5V/500mA [selected]` (dock subtracts its
+    own budget; driver does not yet issue `OPCODE_SRCCAP_REQUEST` `0x32` to
+    request a higher PDO) and surfaced a pre-existing `guard(mutex)` bug
+    inside unbraced `case:` labels in `max77705_usbc_handle_pd()` (double
+    `mutex_unlock` Oops on `PDMSG_GET_VBUS_OFF`/`PRSWAP_SWAPTOSNK`), fixed by
+    switching to explicit `mutex_lock()`/`mutex_unlock()`.

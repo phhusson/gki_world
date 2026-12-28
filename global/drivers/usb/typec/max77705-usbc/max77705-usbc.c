@@ -18,6 +18,7 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/unaligned.h>
 #include <linux/usb/pd.h>
 #include <linux/usb/role.h>
 #include <linux/usb/typec.h>
@@ -127,6 +128,9 @@
 #define MAX77705_OPCODE_CTRL1_W			0x06
 #define MAX77705_OPCODE_CCCTRL1_R		0x0b
 #define MAX77705_OPCODE_CCCTRL1_W		0x0c
+#define MAX77705_OPCODE_CURRENT_SRCCAP		0x30
+#define MAX77705_OPCODE_GET_SRCCAP		0x31
+#define MAX77705_OPCODE_SRCCAP_REQUEST		0x32
 #define MAX77705_OPCODE_SWAP_REQUEST		0x37
 #define MAX77705_OPCODE_SET_ALTMODE		0x55
 
@@ -148,6 +152,11 @@ struct max77705_usbc {
 	struct usb_role_switch *role_sw;
 	struct typec_port *port;
 	struct typec_partner *partner;
+	struct usb_power_delivery *partner_pd;
+	struct usb_power_delivery_capabilities *partner_src_caps;
+	u32 src_pdos[PDO_MAX_OBJECTS];
+	u8 num_src_pdo;
+	u8 selected_src_pdo;
 
 	struct mutex lock;
 	struct mutex op_lock;
@@ -266,6 +275,130 @@ static void max77705_usbc_set_role(struct max77705_usbc *usbc, enum usb_role rol
 	usbc->current_role = role;
 }
 
+static void max77705_usbc_clear_partner_pd(struct max77705_usbc *usbc)
+{
+	if (usbc->partner_src_caps) {
+		usb_power_delivery_unregister_capabilities(usbc->partner_src_caps);
+		usbc->partner_src_caps = NULL;
+	}
+	if (usbc->partner_pd) {
+		if (usbc->partner)
+			typec_partner_set_usb_power_delivery(usbc->partner, NULL);
+		usb_power_delivery_unregister(usbc->partner_pd);
+		usbc->partner_pd = NULL;
+	}
+	memset(usbc->src_pdos, 0, sizeof(usbc->src_pdos));
+	usbc->num_src_pdo = 0;
+	usbc->selected_src_pdo = 0;
+}
+
+static void max77705_usbc_log_pdo(struct max77705_usbc *usbc, int idx,
+				  u32 pdo, bool selected)
+{
+	const char *sel = selected ? " [selected]" : "";
+
+	switch (pdo_type(pdo)) {
+	case PDO_TYPE_FIXED:
+		dev_info(usbc->dev, "PDO%d: fixed %u mV / %u mA%s\n",
+			 idx + 1, pdo_fixed_voltage(pdo),
+			 pdo_max_current(pdo), sel);
+		break;
+	case PDO_TYPE_APDO:
+		if (pdo_apdo_type(pdo) == APDO_TYPE_PPS)
+			dev_info(usbc->dev, "PDO%d: PPS %u-%u mV / %u mA%s\n",
+				 idx + 1, pdo_pps_apdo_min_voltage(pdo),
+				 pdo_pps_apdo_max_voltage(pdo),
+				 pdo_pps_apdo_max_current(pdo), sel);
+		else
+			dev_info(usbc->dev, "PDO%d: APDO raw=0x%08x%s\n",
+				 idx + 1, pdo, sel);
+		break;
+	default:
+		dev_info(usbc->dev, "PDO%d: type=%u raw=0x%08x%s\n",
+			 idx + 1, pdo_type(pdo), pdo, sel);
+		break;
+	}
+}
+
+static int max77705_usbc_read_pd_caps(struct max77705_usbc *usbc)
+{
+	struct usb_power_delivery_capabilities_desc cap_desc = {
+		.role = TYPEC_SOURCE,
+	};
+	struct usb_power_delivery_desc pd_desc = {
+		.revision = 0x0300,
+	};
+	u8 buf[32] = {};
+	u8 num_pdo, sel_pdo;
+	int i, ret;
+
+	ret = max77705_usbc_opcode_cmd(usbc, MAX77705_OPCODE_CURRENT_SRCCAP,
+				       NULL, 0, buf, sizeof(buf));
+	if (ret) {
+		dev_warn(usbc->dev, "CURRENT_SRCCAP opcode failed: %d\n", ret);
+		return ret;
+	}
+
+	if (buf[0] != MAX77705_OPCODE_CURRENT_SRCCAP) {
+		dev_dbg(usbc->dev, "CURRENT_SRCCAP unexpected reply: 0x%02x 0x%02x\n",
+			buf[0], buf[1]);
+		return -EIO;
+	}
+
+	num_pdo = min_t(u8, buf[1] & 0x7, PDO_MAX_OBJECTS);
+	sel_pdo = (buf[1] >> 3) & 0x7;
+	if (!num_pdo) {
+		dev_dbg(usbc->dev, "CURRENT_SRCCAP returned 0 PDOs (hdr=0x%02x)\n",
+			buf[1]);
+		return 0;
+	}
+
+	guard(mutex)(&usbc->lock);
+	if (!usbc->partner)
+		return 0;
+
+	max77705_usbc_clear_partner_pd(usbc);
+	usbc->num_src_pdo = num_pdo;
+	usbc->selected_src_pdo = sel_pdo;
+
+	for (i = 0; i < num_pdo; i++) {
+		u32 pdo = get_unaligned_le32(&buf[2 + i * 4]);
+
+		usbc->src_pdos[i] = pdo;
+		cap_desc.pdo[i] = pdo;
+		max77705_usbc_log_pdo(usbc, i, pdo, sel_pdo == i + 1);
+	}
+
+	usbc->partner_pd = typec_partner_usb_power_delivery_register(usbc->partner,
+								     &pd_desc);
+	if (IS_ERR(usbc->partner_pd)) {
+		ret = PTR_ERR(usbc->partner_pd);
+		dev_warn(usbc->dev, "failed to register partner PD: %d\n", ret);
+		usbc->partner_pd = NULL;
+		return ret;
+	}
+
+	usbc->partner_src_caps =
+		usb_power_delivery_register_capabilities(usbc->partner_pd,
+							 &cap_desc);
+	if (IS_ERR(usbc->partner_src_caps)) {
+		ret = PTR_ERR(usbc->partner_src_caps);
+		dev_warn(usbc->dev, "failed to register partner source caps: %d\n",
+			 ret);
+		usbc->partner_src_caps = NULL;
+		usb_power_delivery_unregister(usbc->partner_pd);
+		usbc->partner_pd = NULL;
+		return ret;
+	}
+
+	ret = typec_partner_set_usb_power_delivery(usbc->partner,
+						   usbc->partner_pd);
+	if (ret)
+		dev_warn(usbc->dev, "failed to link partner PD: %d\n", ret);
+
+	return ret;
+}
+
 static void max77705_usbc_update_partner(struct max77705_usbc *usbc, bool present,
 					 enum typec_accessory acc)
 {
@@ -282,6 +415,7 @@ static void max77705_usbc_update_partner(struct max77705_usbc *usbc, bool presen
 			usbc->partner = NULL;
 		}
 	} else if (!present && usbc->partner) {
+		max77705_usbc_clear_partner_pd(usbc);
 		typec_unregister_partner(usbc->partner);
 		usbc->partner = NULL;
 	}
@@ -473,7 +607,7 @@ static void max77705_usbc_sync_state(struct max77705_usbc *usbc, bool from_probe
 	usbc->last_cc_stat = cc_stat;
 }
 
-static void max77705_usbc_handle_pd(struct max77705_usbc *usbc, u8 pd_msg)
+static bool max77705_usbc_handle_pd(struct max77705_usbc *usbc, u8 pd_msg)
 {
 	switch (pd_msg) {
 	case MAX77705_PDMSG_SNK_PSRDY:
@@ -483,18 +617,20 @@ static void max77705_usbc_handle_pd(struct max77705_usbc *usbc, u8 pd_msg)
 		if (usbc->partner)
 			typec_partner_set_pd_revision(usbc->partner, 0x0300);
 		dev_info(usbc->dev, "PD contract ready (msg=0x%02x)\n", pd_msg);
-		break;
+		return true;
 
 	case MAX77705_PDMSG_GET_VBUS_ON:
 	case MAX77705_PDMSG_PRSWAP_SWAPTOSRC:
-		guard(mutex)(&usbc->lock);
+		mutex_lock(&usbc->lock);
 		max77705_usbc_set_vbus(usbc, true);
+		mutex_unlock(&usbc->lock);
 		break;
 
 	case MAX77705_PDMSG_GET_VBUS_OFF:
 	case MAX77705_PDMSG_PRSWAP_SWAPTOSNK:
-		guard(mutex)(&usbc->lock);
+		mutex_lock(&usbc->lock);
 		max77705_usbc_set_vbus(usbc, false);
+		mutex_unlock(&usbc->lock);
 		break;
 
 	case MAX77705_PDMSG_DP_ENTER_MODE:
@@ -514,17 +650,24 @@ static void max77705_usbc_handle_pd(struct max77705_usbc *usbc, u8 pd_msg)
 		dev_dbg(usbc->dev, "PD msg 0x%02x\n", pd_msg);
 		break;
 	}
+
+	return false;
 }
 
 static void max77705_usbc_state_work(struct work_struct *work)
 {
 	struct max77705_usbc *usbc = container_of(work, struct max77705_usbc, state_work);
 	int pd_msg = atomic_xchg(&usbc->pending_pd_msg, 0);
+	bool refresh_pd_caps = false;
 
 	if (pd_msg)
-		max77705_usbc_handle_pd(usbc, pd_msg);
+		refresh_pd_caps = max77705_usbc_handle_pd(usbc, pd_msg);
 
 	max77705_usbc_sync_state(usbc, false);
+
+	if ((refresh_pd_caps || (usbc->pd_active && !usbc->partner_src_caps)) &&
+	    usbc->partner)
+		max77705_usbc_read_pd_caps(usbc);
 }
 
 static irqreturn_t max77705_usbc_irq(int irq, void *data)
