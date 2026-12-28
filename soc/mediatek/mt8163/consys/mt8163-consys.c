@@ -179,7 +179,8 @@ static int btif_tx_bytes(struct mt8163_consys *c, const u8 *buf, int len)
 	return len;
 }
 
-static int btif_rx_byte(struct mt8163_consys *c, u8 *out, int timeout_ms)
+static int btif_rx_byte(struct mt8163_consys *c, u8 *out, int timeout_ms,
+			bool fast)
 {
 	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
 
@@ -188,7 +189,14 @@ static int btif_rx_byte(struct mt8163_consys *c, u8 *out, int timeout_ms)
 			*out = (u8)(readl(c->btif + BTIF_RBR) & 0xff);
 			return 0;
 		}
-		usleep_range(50, 150);
+		if (fast)
+			usleep_range(50, 150);
+#if IS_ENABLED(CONFIG_BT)
+		else if (c->hdev && test_bit(HCI_RUNNING, &c->hdev->flags))
+			usleep_range(1000, 2000);
+#endif
+		else
+			usleep_range(15000, 25000);
 	}
 	return -ETIMEDOUT;
 }
@@ -229,14 +237,14 @@ static int consys_rx_thread_fn(void *arg)
 		u16 len;
 		int i;
 
-		if (btif_rx_byte(c, &b, 50) < 0)
+		if (btif_rx_byte(c, &b, 50, c->wmt_waiting) < 0)
 			continue;
 		if ((b & 0x80) == 0)
 			continue;
 		hdr[0] = b;
-		if (btif_rx_byte(c, &hdr[1], 100) < 0 ||
-		    btif_rx_byte(c, &hdr[2], 100) < 0 ||
-		    btif_rx_byte(c, &hdr[3], 100) < 0)
+		if (btif_rx_byte(c, &hdr[1], 100, true) < 0 ||
+		    btif_rx_byte(c, &hdr[2], 100, true) < 0 ||
+		    btif_rx_byte(c, &hdr[3], 100, true) < 0)
 			continue;
 
 		type = (hdr[1] >> 4) & 0x0f;
@@ -244,13 +252,13 @@ static int consys_rx_thread_fn(void *arg)
 		if (len > 2048)
 			continue;
 		for (i = 0; i < len; i++) {
-			if (btif_rx_byte(c, &buf[i], 100) < 0)
+			if (btif_rx_byte(c, &buf[i], 100, true) < 0)
 				break;
 		}
 		if (i < len)
 			continue;
-		btif_rx_byte(c, &ftr[0], 100);
-		btif_rx_byte(c, &ftr[1], 100);
+		btif_rx_byte(c, &ftr[0], 100, true);
+		btif_rx_byte(c, &ftr[1], 100, true);
 
 		if (type == STP_TYPE_WMT) {
 			if (c->wmt_waiting && len >= 2 &&
