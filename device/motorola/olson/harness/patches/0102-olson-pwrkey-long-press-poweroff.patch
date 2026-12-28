@@ -1,0 +1,85 @@
+diff --git a/board/qualcomm/gkiw-olson/gkiw-olson.c b/board/qualcomm/gkiw-olson/gkiw-olson.c
+--- a/board/qualcomm/gkiw-olson/gkiw-olson.c
++++ b/board/qualcomm/gkiw-olson/gkiw-olson.c
+@@ -11,6 +11,7 @@
+ #include <fdtdec.h>
+ #include <init.h>
+ #include <linux/bitops.h>
++#include <linux/delay.h>
+ #include <linux/errno.h>
+ #include <linux/libfdt.h>
+ #include <linux/math64.h>
+@@ -20,6 +21,7 @@
+ #include <memalign.h>
+ #include <part_efi.h>
+ #include <spmi/spmi.h>
++#include <sysreset.h>
+ #include <u-boot/crc.h>
+ #include <vsprintf.h>
+ 
+@@ -63,6 +65,15 @@
+ #define PM660_FG_CURRENT_LSB_UA		488281
+ #define PM660_FG_VOLTAGE_LSB_UV		122070
+ 
++#define PM660_PON_PID			0x08
++#define PM660_PON_RT_STS		0x10
++#define PM660_PON_KPDPWR_N_SET		BIT(0)
++#define PM660_PON_PS_HOLD_RST_CTL	0x5a
++#define PM660_PON_PS_HOLD_RST_CTL2	0x5b
++#define PM660_PON_PS_HOLD_ENABLE	BIT(7)
++#define PM660_PON_PS_HOLD_TYPE_MASK	0x0f
++#define PM660_PON_PS_HOLD_TYPE_SHUTDOWN	4
++
+ #define PM660_CHGR_PID			0x10
+ #define PM660_CHGR_STATUS1		0x06
+ #define PM660_CHGR_STATUS1_MASK		GENMASK(2, 0)
+@@ -645,6 +656,49 @@
+ 
+ 	return 0;
+ }
++
++int gkiw_board_pwrkey_pressed(void)
++{
++	struct udevice *bus;
++	u8 sts;
++	int ret;
++
++	ret = uclass_get_device(UCLASS_SPMI, 0, &bus);
++	if (ret)
++		return ret;
++	ret = pm660_read(bus, PM660_PON_PID, PM660_PON_RT_STS, &sts);
++	if (ret)
++		return ret;
++	return (sts & PM660_PON_KPDPWR_N_SET) ? 1 : 0;
++}
++
++void gkiw_board_poweroff(void)
++{
++	struct udevice *bus;
++	u8 val;
++
++	writel(0, (void __iomem *)QCOM_IMEM_RESTART_REASON);
++	readl((void __iomem *)QCOM_IMEM_RESTART_REASON);
++
++	if (!uclass_get_device(UCLASS_SPMI, 0, &bus)) {
++		if (!pm660_read(bus, PM660_PON_PID, PM660_PON_PS_HOLD_RST_CTL2, &val)) {
++			pm660_write(bus, PM660_PON_PID, PM660_PON_PS_HOLD_RST_CTL2,
++				    val & ~PM660_PON_PS_HOLD_ENABLE);
++			udelay(200);
++		}
++		if (!pm660_read(bus, PM660_PON_PID, PM660_PON_PS_HOLD_RST_CTL, &val)) {
++			val = (val & ~PM660_PON_PS_HOLD_TYPE_MASK) |
++			      PM660_PON_PS_HOLD_TYPE_SHUTDOWN;
++			pm660_write(bus, PM660_PON_PID, PM660_PON_PS_HOLD_RST_CTL, val);
++		}
++		if (!pm660_read(bus, PM660_PON_PID, PM660_PON_PS_HOLD_RST_CTL2, &val)) {
++			pm660_write(bus, PM660_PON_PID, PM660_PON_PS_HOLD_RST_CTL2,
++				    val | PM660_PON_PS_HOLD_ENABLE);
++		}
++	}
++
++	sysreset_walk(SYSRESET_POWER_OFF);
++}
+ #endif /* CONFIG_IS_ENABLED(SPMI_MSM) */
+ 
+ void gkiw_board_hang(void)

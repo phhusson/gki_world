@@ -1,0 +1,103 @@
+diff --git a/common/cyclic.c b/common/cyclic.c
+index 1cf5b25d1d8..14805c39716 100644
+--- a/common/cyclic.c
++++ b/common/cyclic.c
+@@ -15,11 +15,17 @@
+ #include <linux/errno.h>
+ #include <linux/list.h>
+ #include <asm/global_data.h>
++#include <sysreset.h>
+ #include <u-boot/schedule.h>
+ #include <uthread.h>
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
++#define GKIW_PWRKEY_POLL_MS		50
++#ifndef GKIW_PWRKEY_POWEROFF_MS
++#define GKIW_PWRKEY_POWEROFF_MS		3000
++#endif
++
+ void hw_watchdog_reset(void);
+ 
+ static bool cyclic_is_registered(const struct cyclic_info *cyclic)
+@@ -115,6 +121,71 @@ static void cyclic_run(void)
+ 	gd->flags &= ~GD_FLG_CYCLIC_RUNNING;
+ }
+ 
++/*
++ * Optional board hook returning 1 while the power button is held, 0 when
++ * released, or negative (-EOPNOTSUPP) if unsupported on this device.
++ */
++int __weak gkiw_board_pwrkey_pressed(void)
++{
++	return -EOPNOTSUPP;
++}
++
++void __weak gkiw_board_poweroff(void)
++{
++#if CONFIG_IS_ENABLED(SYSRESET)
++	sysreset_walk(SYSRESET_POWER_OFF);
++#endif
++}
++
++static void gkiw_pwrkey_poll(void)
++{
++#ifndef CONFIG_XPL_BUILD
++	static unsigned long last_poll;
++	static unsigned long press_start;
++	static bool disabled;
++	static bool in_poll;
++	static bool armed;
++	static bool pressing;
++	int state;
++
++	if (disabled || in_poll || !gd || !(gd->flags & GD_FLG_RELOC))
++		return;
++	if (get_timer(last_poll) < GKIW_PWRKEY_POLL_MS)
++		return;
++	last_poll = get_timer(0);
++
++	in_poll = true;
++	state = gkiw_board_pwrkey_pressed();
++	in_poll = false;
++
++	if (state == -EOPNOTSUPP) {
++		disabled = true;
++		return;
++	}
++	if (state <= 0) {
++		/* Wait for a release once before arming long-press poweroff. */
++		armed = true;
++		pressing = false;
++		return;
++	}
++
++	if (!armed)
++		return;
++
++	if (!pressing) {
++		pressing = true;
++		press_start = get_timer(0);
++		return;
++	}
++
++	if (get_timer(press_start) >= GKIW_PWRKEY_POWEROFF_MS) {
++		printf("gkiw: power button held %d ms, powering off\n",
++		       GKIW_PWRKEY_POWEROFF_MS);
++		gkiw_board_poweroff();
++	}
++#endif
++}
++
+ void schedule(void)
+ {
+ 	/* The HW watchdog is not integrated into the cyclic IF (yet) */
+@@ -128,6 +199,8 @@ void schedule(void)
+ 	if (gd)
+ 		cyclic_run();
+ 
++	gkiw_pwrkey_poll();
++
+ 	uthread_schedule();
+ }
+ 
