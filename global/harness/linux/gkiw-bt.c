@@ -28,6 +28,9 @@
 #define BTPROTO_HCI	1
 #define HCI_CHANNEL_RAW	0
 #define HCI_CHANNEL_USER	1
+#define HCI_CHANNEL_CONTROL	3
+#define HCI_DEV_NONE		0xffff
+#define MGMT_OP_SET_PUBLIC_ADDRESS	0x0039
 
 static int use_user_channel;
 static int use_down;
@@ -294,11 +297,95 @@ static int le_scan(int fd, int seconds)
 	return 0;
 }
 
+static int set_public_addr(int dev, const char *addr)
+{
+	unsigned int b[6];
+	uint8_t msg[12], ev[64];
+	struct sockaddr_hci sa;
+	struct pollfd pfd;
+	int fd, i;
+
+	if (sscanf(addr, "%x:%x:%x:%x:%x:%x",
+		   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) {
+		fprintf(stderr, "invalid bdaddr: %s\n", addr);
+		return -1;
+	}
+
+	fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
+	if (fd < 0) {
+		perror("socket");
+		return -1;
+	}
+
+	memset(&sa, 0, sizeof(sa));
+	sa.hci_family = AF_BLUETOOTH;
+	sa.hci_dev = HCI_DEV_NONE;
+	sa.hci_channel = HCI_CHANNEL_CONTROL;
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		perror("bind");
+		close(fd);
+		return -1;
+	}
+
+	msg[0] = MGMT_OP_SET_PUBLIC_ADDRESS & 0xff;
+	msg[1] = MGMT_OP_SET_PUBLIC_ADDRESS >> 8;
+	msg[2] = dev & 0xff;
+	msg[3] = (dev >> 8) & 0xff;
+	msg[4] = 6;
+	msg[5] = 0;
+	for (i = 0; i < 6; i++)
+		msg[6 + i] = (uint8_t)b[5 - i];
+
+	if (write(fd, msg, sizeof(msg)) != (ssize_t)sizeof(msg)) {
+		perror("write");
+		close(fd);
+		return -1;
+	}
+
+	pfd.fd = fd;
+	pfd.events = POLLIN;
+	for (i = 0; i < 8; i++) {
+		ssize_t n;
+		uint16_t evop, cop;
+
+		if (poll(&pfd, 1, 2000) <= 0)
+			break;
+		n = read(fd, ev, sizeof(ev));
+		if (n < 9)
+			continue;
+		evop = (uint16_t)ev[0] | ((uint16_t)ev[1] << 8);
+		cop = (uint16_t)ev[6] | ((uint16_t)ev[7] << 8);
+		if ((evop == 0x0001 || evop == 0x0002) &&
+		    cop == MGMT_OP_SET_PUBLIC_ADDRESS) {
+			uint8_t status = ev[8];
+			close(fd);
+			if (status) {
+				fprintf(stderr, "SET_PUBLIC_ADDRESS failed: status=%u\n", status);
+				return -1;
+			}
+			printf("set hci%d bd_addr to %s\n", dev, addr);
+			return 0;
+		}
+	}
+
+	fprintf(stderr, "SET_PUBLIC_ADDRESS timed out\n");
+	close(fd);
+	return -1;
+}
+
 int main(int argc, char **argv)
 {
 	const char *mode = argc > 1 ? argv[1] : "info";
 	int seconds = argc > 2 ? atoi(argv[2]) : 8;
 	int fd;
+
+	if (!strcmp(mode, "set-addr")) {
+		if (argc < 3) {
+			fprintf(stderr, "usage: %s set-addr <XX:XX:XX:XX:XX:XX> [dev]\n", argv[0]);
+			return 1;
+		}
+		return set_public_addr(argc > 3 ? atoi(argv[3]) : 0, argv[2]) ? 1 : 0;
+	}
 
 	if (!strcmp(mode, "user"))
 		use_user_channel = 1;
@@ -327,6 +414,6 @@ int main(int argc, char **argv)
 		return le_scan(fd, seconds) ? 1 : 0;
 	}
 
-	fprintf(stderr, "usage: %s [info|scan [seconds]]\n", argv[0]);
+	fprintf(stderr, "usage: %s [info|scan [seconds]|set-addr <mac> [dev]]\n", argv[0]);
 	return 1;
 }

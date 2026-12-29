@@ -60,6 +60,12 @@ if [ -b /dev/sda2 ]; then
 			if [ -n "$RAW_MAC" ]; then
 				GKIW_WIFI_MAC=$(echo "$RAW_MAC" | sed 's/\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)/\1:\2:\3:\4:\5:\6/')
 				export GKIW_WIFI_MAC
+				# Derive persistent BT BD_ADDR as WLAN MAC + 1 (persist/bluetooth is empty
+				# and QMI DMS_GET_MAC_ADDRESS returns err=58 on Pro1).
+				BT_MAC=$(printf '%012x' $((0x$RAW_MAC + 1)) | sed 's/\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)/\1:\2:\3:\4:\5:\6/')
+				if [ -x /bin/gkiw-bt ] && [ -d /sys/class/bluetooth/hci0 ]; then
+					/bin/gkiw-bt set-addr "$BT_MAC" >/dev/kmsg 2>&1 || true
+				fi
 			fi
 		fi
 		umount /mnt/persist 2>/dev/null || true
