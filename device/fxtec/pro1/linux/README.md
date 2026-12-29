@@ -508,8 +508,38 @@ Blocked / next:
 
 - **Firmware extraction**: [device/fxtec/pro1/firmware.yaml](../firmware.yaml)
   documents every verified blob (`modem_a`, `bluetooth_a`, `vendor_a`,
-  `persist:/sensors/sns.reg`) with SHA256 checksums for
-  `gkiw-install firmware --board fxtec-pro1`.
+  `persist:/sensors/sns.reg`, `btlap64.{mdt,b00..b07}`) with SHA256
+  checksums for `gkiw-install firmware --board fxtec-pro1`.
+
+## Mobile data, persistent MACs, and fingerprint (QSEECom)
+
+- **Mobile data (LTE + IPA v3.1 + RmNet + QMI)**: verified live on
+  `rmnet_data0` with `0%` ICMP loss, DNS A+AAAA, HTTP `example.com`,
+  back-to-back calls with zero `ds_rmnet_meta_sm` assertions, and IPA
+  runtime PM `auto` (`0021`–`0024` + `global/tools/qmi/qmi_ipa_exp.c`
+  `WDA_SET` TLVs `0x19=0`, `0x1a=flow_ctrl`, `0x1b=32`, `0x1c=8192`).
+- **Persistent WiFi & Bluetooth MACs**: `wlan0` = `02:aa:eb:3e:a3:3a`
+  (from `/dev/sda2` `persist/wlan_mac.bin`), `hci0` = `02:aa:eb:3e:a3:3b`
+  (`wlan_mac + 1` via `gkiw-bt set-addr` / `MGMT_OP_SET_PUBLIC_ADDRESS`).
+- **Betterlife fingerprint sensor via QSEECom (`btlap64`)**:
+  `soc/qcom/msm8998/linux/patches/0025-firmware-qcom-scm-qseecom-app-load.patch`
+  exposes `/dev/qseecom` (`dma_alloc_coherent(..., GFP_DMA32)`).
+  [btl_ops_test.c](../tools/btl_ops_test.c) powers `tlmm 25`, resets
+  `tlmm 7`, monitors `tlmm 126` via GPIO v2 ioctl, loads
+  `vendor_a:/firmware/btlap64.{mdt,b00..b07}` (`app_id=131074`), and
+  verifies live QSEECom commands against `spi_5` (`spi_id=5, speed=8`):
+  - `SPI_PARAMS` (`0xe0`), `GET_CHIPID` (`0xd9` → **`0x5783`**),
+    `CHIP_PARAMS` (`0xdc`, 300-byte `btl_chip_parmas_t` from
+    `libBtlFpHal.so @ 0x381b8`), `INIT_DEV` (`0xd4`) — all `status=0`.
+  - `READ_REG` (`0xcf`): `r36=0x83`, `r37=0x57` (`0x5783`), `r31=0x6d`,
+    `r32=0x33`.
+  - `SET_CAPTURE_MODE` (`0xca`, `0`/`1`/`2`): `r28=0x02`, `r1c=0x00/01/02`,
+    `r10=0x10`; `ADJUST_DACP` (`0xd0`) → **`0x27`**.
+  - `CAPTURE_IMG` (`0xd1`) + `IMG_PREPROCESS` (`0xd2`): `status=0`,
+    `qua=100`, `area=0` (still constant on touch; next step is checking
+    `vendor_a` config XML and decoding `enrol`/`identify` opcodes).
+  - `SET_INT_MODE` (`0xcb`, `1`): `r28=0x01`, `r10=0x00`, `r21=0xc0`,
+    `r22=0x3f`; transitions `irq(126)` `0 → 1` (stays latched high).
 
 ## Verified Venus video codec result
 
