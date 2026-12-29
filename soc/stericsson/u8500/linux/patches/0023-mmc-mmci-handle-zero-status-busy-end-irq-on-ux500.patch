@@ -1,0 +1,33 @@
+From: gki_world
+Subject: [PATCH] mmc: mmci: do not skip ux500 busy-end IRQ when MMCISTATUS is 0
+
+On ST-Ericsson ux500 PL18x variants, MCI_ST_CARDBUSY (bit 24 of MMCISTATUS)
+reflects the live DAT0 busy level, whereas the BUSYEND IRQ is latched on
+both edges of DAT0. When DAT0 returns high at the end of an R1B command
+(e.g. CMD6 during eMMC resume), the falling-edge BUSYEND IRQ fires with
+MMCISTATUS == 0. The early "if (!status) break;" in mmci_irq() returned
+without invoking mmci_cmd_irq() / ux500_busy_complete(), leaving BUSYEND
+unacknowledged and causing an infinite IRQ storm that hung eMMC resume.
+
+Allow mmci_irq() to dispatch when host->busy_state != MMCI_BUSY_DONE even
+if MMCISTATUS reads 0.
+---
+diff --git a/drivers/mmc/host/mmci.c b/drivers/mmc/host/mmci.c
+index 4db5c55b2..261dc3425 100644
+--- a/drivers/mmc/host/mmci.c
++++ b/drivers/mmc/host/mmci.c
+@@ -1798,7 +1798,13 @@ static irqreturn_t mmci_irq(int irq, void *dev_id)
+ 
+ 	do {
+ 		status = readl(host->base + MMCISTATUS);
+-		if (!status)
++		/*
++		 * On ux500, the falling-edge BUSYEND IRQ asserts with
++		 * MMCISTATUS == 0 once DAT0 releases busy (MCI_ST_CARDBUSY
++		 * drops to 0). Do not bail before ux500_busy_complete() can
++		 * clear the latched BUSYEND IRQ, or it storms infinitely.
++		 */
++		if (!status && host->busy_state == MMCI_BUSY_DONE)
+ 			break;
+ 
+ 		if (host->singleirq) {

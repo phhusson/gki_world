@@ -1,75 +1,893 @@
-From: gki_world
-Subject: [PATCH] arm/ux500: pm: enter PRCMU_AP_IDLE retention on suspend
+From: gki_world bringup <gki_world@localhost>
+Subject: [PATCH] ARM: ux500: pm: enter PRCMU ApDeepSleep/ApSleep on suspend
 
-Mainline ux500_suspend_enter() only executes cpu_do_idle() (plain WFI).
-Perform the PRCMU GIC decouple/copy/power-state handshake and enter
-PRCMU_AP_IDLE (retention, keep_ulp_clk=true, keep_ap_pll=true), logging
-the PRCMU status byte on resume. (Tested on kumquat: prcmu_status=0xf0;
-PRCMU_AP_SLEEP with clocks/PLLs gated hangs without ARM/L2/GIC resume
-context save/restore.)
+Wire ux500_suspend_ops into the DB8500 PRCMU sleep handshake:
+- `standby` enters PRCMU_AP_IDLE (ARM retention, APE on).
+- `mem` enters PRCMU_AP_DEEP_SLEEP (VARM + VAPE both off, resuming via the
+  DB8500 Public Boot ROM at 0x90017000 and BackupRAM1 context slots at
+  0x80151f80/0x1fa0) by default, with a runtime `pm.deepsleep=0` knob to
+  fall back to PRCMU_AP_SLEEP (VARM retention, VAPE off).
+
+Across VAPE-off states, save/restore the 5 CLKRST PRCC clock-enable banks
+and ST-Interconnect (ICN) registers, toggle PRCM_IOCR IOFORCE, and wait
+for offlined CPU1 to reach WFI (entering Boot ROM deep-sleep WFI when
+VARM turns off). Across VARM-off deep sleep, save/restore SCU, GIC/VFP
+(via cpu_pm/cpu_cluster_pm), CP15 (with TLBIALL after PRRR/NMRR), and
+banked ARM registers.
+
 ---
+diff --git a/arch/arm/mach-ux500/Makefile b/arch/arm/mach-ux500/Makefile
+index 270e5676f..0cfe7e36f 100644
+--- a/arch/arm/mach-ux500/Makefile
++++ b/arch/arm/mach-ux500/Makefile
+@@ -3,6 +3,6 @@
+ # Makefile for the linux kernel, U8500 machine.
+ #
+ 
+-obj-y				:= pm.o
++obj-y				:= pm.o pm-sleep.o
+ obj-$(CONFIG_UX500_SOC_DB8500)	+= cpu-db8500.o
+ obj-$(CONFIG_SMP)		+= platsmp.o
+diff --git a/arch/arm/mach-ux500/platsmp.c b/arch/arm/mach-ux500/platsmp.c
+index 656b58bd2..2b64033b4 100644
+--- a/arch/arm/mach-ux500/platsmp.c
++++ b/arch/arm/mach-ux500/platsmp.c
+@@ -15,8 +15,10 @@
+ #include <linux/io.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
++#include <linux/platform_data/arm-ux500-pm.h>
+ 
+ #include <asm/cacheflush.h>
++#include <asm/outercache.h>
+ #include <asm/smp_plat.h>
+ #include <asm/smp_scu.h>
+ 
+@@ -25,6 +27,14 @@
+ #define UX500_CPU1_WAKEMAGIC_OFFSET 0x1FF0
+ 
+ static void __iomem *backupram;
++static volatile int ux500_pen_release = -1;
++
++static void ux500_write_pen_release(int val)
++{
++	WRITE_ONCE(ux500_pen_release, val);
++	smp_wmb();
++	sync_cache_w(&ux500_pen_release);
++}
+ 
+ static void __init ux500_smp_prepare_cpus(unsigned int max_cpus)
+ {
+@@ -67,11 +77,11 @@ static void __init ux500_smp_prepare_cpus(unsigned int max_cpus)
+ static int ux500_boot_secondary(unsigned int cpu, struct task_struct *idle)
+ {
+ 	/*
+-	 * write the address of secondary startup into the backup ram register
+-	 * at offset 0x1FF4, then write the magic number 0xA1FEED01 to the
+-	 * backup ram register at offset 0x1FF0, which is what boot rom code
+-	 * is waiting for. This will wake up the secondary core from WFE.
++	 * Release a hot-unplugged CPU waiting in ux500_cpu_die(), and also
++	 * program backup RAM for initial cold boot or deep-sleep ROM resume.
+ 	 */
++	ux500_write_pen_release(cpu);
++
+ 	writel(__pa_symbol(secondary_startup),
+ 	       backupram + UX500_CPU1_JUMPADDR_OFFSET);
+ 	writel(0xA1FEED01,
+@@ -86,7 +96,14 @@ static int ux500_boot_secondary(unsigned int cpu, struct task_struct *idle)
+ #ifdef CONFIG_HOTPLUG_CPU
+ static void ux500_cpu_die(unsigned int cpu)
+ {
+-	wfi();
++	ux500_write_pen_release(-1);
++	flush_cache_all();
++
++	for (;;) {
++		ux500_cpu_deep_sleep_wfi(cpu);
++		if (READ_ONCE(ux500_pen_release) == (int)cpu)
++			break;
++	}
+ }
+ #endif
+ 
+diff --git a/arch/arm/mach-ux500/pm-sleep.S b/arch/arm/mach-ux500/pm-sleep.S
+new file mode 100644
+index 000000000..5a299b05d
+--- /dev/null
++++ b/arch/arm/mach-ux500/pm-sleep.S
+@@ -0,0 +1,273 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Low-level ARM/CP15 context save/restore and Public Boot ROM resume entry
++ * for ST-Ericsson DB8500 ApDeepSleep (VARM off).
++ *
++ * Based on ST-Ericsson ux500 context_arm.S:
++ * Copyright (C) ST-Ericsson SA 2010
++ */
++
++#include <linux/linkage.h>
++#include <asm/assembler.h>
++
++	.text
++	.arm
++
++/*
++ * void ux500_save_arm_registers(u32 **sp_ptr)
++ *
++ * Saves USR {sp, lr}, CPSR, and banked FIQ/IRQ/ABT/UND registers into the
++ * buffer pointed to by *sp_ptr, advancing *sp_ptr. Must run in SVC mode.
++ */
++SYM_FUNC_START(ux500_save_arm_registers)
++	stmfd	sp!, {r1, r2, r3, lr}
++	ldr	r1, [r0]
++
++	stmia	r1, {sp, lr}^
++	add	r1, r1, #8
++
++	mrs	r2, cpsr
++	str	r2, [r1], #4
++	orr	r2, r2, #0xc0			@ Mask IRQ and FIQ
++	bic	r2, r2, #0x1f
++
++	orr	r3, r2, #0x11			@ FIQ mode
++	msr	cpsr_cxsf, r3
++	mrs	r3, spsr
++	stmia	r1!, {r3, r8-r14}
++
++	orr	r3, r2, #0x12			@ IRQ mode
++	msr	cpsr_cxsf, r3
++	mrs	r3, spsr
++	stmia	r1!, {r3, r13, r14}
++
++	orr	r3, r2, #0x17			@ ABT mode
++	msr	cpsr_cxsf, r3
++	mrs	r3, spsr
++	stmia	r1!, {r3, r13, r14}
++
++	orr	r3, r2, #0x1b			@ UND mode
++	msr	cpsr_cxsf, r3
++	mrs	r3, spsr
++	stmia	r1!, {r3, r13, r14}
++
++	orr	r3, r2, #0x13			@ Back to SVC mode
++	msr	cpsr_cxsf, r3
++
++	str	r1, [r0]
++	ldmfd	sp!, {r1, r2, r3, pc}
++SYM_FUNC_END(ux500_save_arm_registers)
++
++/*
++ * void ux500_restore_arm_registers(u32 **sp_ptr)
++ */
++SYM_FUNC_START(ux500_restore_arm_registers)
++	stmfd	sp!, {r1, r2, r3, lr}
++	ldr	r1, [r0]
++
++	mrs	r2, cpsr
++	orr	r2, r2, #0xc0
++	bic	r2, r2, #0x1f
++
++	orr	r3, r2, #0x1b			@ UND mode
++	msr	cpsr_cxsf, r3
++	ldmdb	r1!, {r3, r13, r14}
++	msr	spsr_cxsf, r3
++
++	orr	r3, r2, #0x17			@ ABT mode
++	msr	cpsr_cxsf, r3
++	ldmdb	r1!, {r3, r13, r14}
++	msr	spsr_cxsf, r3
++
++	orr	r3, r2, #0x12			@ IRQ mode
++	msr	cpsr_cxsf, r3
++	ldmdb	r1!, {r3, r13, r14}
++	msr	spsr_cxsf, r3
++
++	orr	r3, r2, #0x11			@ FIQ mode
++	msr	cpsr_cxsf, r3
++	ldmdb	r1!, {r3, r8-r14}
++	msr	spsr_cxsf, r3
++
++	ldr	r3, [r1, #-4]!			@ Restore SVC CPSR
++	msr	cpsr_cxsf, r3
++
++	ldmdb	r1, {sp, lr}^			@ Restore USR sp, lr
++	sub	r1, r1, #8
++
++	str	r1, [r0]
++	ldmfd	sp!, {r1, r2, r3, pc}
++SYM_FUNC_END(ux500_restore_arm_registers)
++
++/*
++ * void ux500_save_cp15_registers(u32 **sp_ptr)
++ *
++ * Saves non-secure CP15 state not restored by DB8500 Public Boot ROM.
++ * (SCTLR, TTBR0, TTBR1, TTBCR and DACR are restored by the ROM from backupram.)
++ */
++SYM_FUNC_START(ux500_save_cp15_registers)
++	stmfd	sp!, {r1, r2, r3, lr}
++	ldr	r1, [r0]
++
++	mrc	p15, 0, r2, c12, c0, 0		@ VBAR
++	str	r2, [r1], #4
++	mrc	p15, 0, r2, c10, c2, 0		@ PRRR
++	str	r2, [r1], #4
++	mrc	p15, 0, r2, c10, c2, 1		@ NMRR
++	str	r2, [r1], #4
++	mrc	p15, 0, r2, c13, c0, 1		@ CONTEXTIDR
++	str	r2, [r1], #4
++	mrc	p15, 0, r2, c13, c0, 2		@ TPIDRURW
++	str	r2, [r1], #4
++	mrc	p15, 0, r2, c13, c0, 3		@ TPIDRURO
++	str	r2, [r1], #4
++	mrc	p15, 0, r2, c13, c0, 4		@ TPIDRPRW
++	str	r2, [r1], #4
++	mrc	p15, 2, r2, c0, c0, 0		@ CSSELR
++	str	r2, [r1], #4
++
++	mrc	p15, 0, r2, c9, c12, 0		@ PMCR
++	str	r2, [r1], #4
++	mrc	p15, 0, r2, c9, c12, 1		@ PMCNTENSET
++	str	r2, [r1], #4
++	mrc	p15, 0, r2, c9, c12, 5		@ PMSELR
++	str	r2, [r1], #4
++	mrc	p15, 0, r2, c9, c13, 0		@ PMCCNTR
++	str	r2, [r1], #4
++	mrc	p15, 0, r2, c9, c13, 1		@ PMXEVTYPER
++	str	r2, [r1], #4
++	mrc	p15, 0, r2, c9, c14, 0		@ PMUSERENR
++	str	r2, [r1], #4
++	mrc	p15, 0, r2, c9, c14, 1		@ PMINTENSET
++	str	r2, [r1], #4
++	mrc	p15, 0, r2, c9, c14, 2		@ PMINTENCLR
++	str	r2, [r1], #4
++
++	mrc	p15, 0, r2, c1, c0, 2		@ CPACR
++	str	r2, [r1], #4
++
++	str	r1, [r0]
++	ldmfd	sp!, {r1, r2, r3, pc}
++SYM_FUNC_END(ux500_save_cp15_registers)
++
++/*
++ * void ux500_restore_cp15_registers(u32 **sp_ptr)
++ */
++SYM_FUNC_START(ux500_restore_cp15_registers)
++	stmfd	sp!, {r1, r2, r3, lr}
++	ldr	r1, [r0]
++
++	ldr	r2, [r1, #-4]!
++	mcr	p15, 0, r2, c1, c0, 2		@ CPACR
++
++	ldr	r2, [r1, #-4]!
++	mcr	p15, 0, r2, c9, c14, 2		@ PMINTENCLR
++	ldr	r2, [r1, #-4]!
++	mcr	p15, 0, r2, c9, c14, 1		@ PMINTENSET
++	ldr	r2, [r1, #-4]!
++	mcr	p15, 0, r2, c9, c14, 0		@ PMUSERENR
++	ldr	r2, [r1, #-4]!
++	mcr	p15, 0, r2, c9, c13, 1		@ PMXEVTYPER
++	ldr	r2, [r1, #-4]!
++	mcr	p15, 0, r2, c9, c13, 0		@ PMCCNTR
++	ldr	r2, [r1, #-4]!
++	mcr	p15, 0, r2, c9, c12, 5		@ PMSELR
++	ldr	r2, [r1, #-4]!
++	mcr	p15, 0, r2, c9, c12, 1		@ PMCNTENSET
++	ldr	r2, [r1, #-4]!
++	mcr	p15, 0, r2, c9, c12, 0		@ PMCR
++
++	ldr	r2, [r1, #-4]!
++	mcr	p15, 2, r2, c0, c0, 0		@ CSSELR
++	ldr	r2, [r1, #-4]!
++	mcr	p15, 0, r2, c13, c0, 4		@ TPIDRPRW
++	ldr	r2, [r1, #-4]!
++	mcr	p15, 0, r2, c13, c0, 3		@ TPIDRURO
++	ldr	r2, [r1, #-4]!
++	mcr	p15, 0, r2, c13, c0, 2		@ TPIDRURW
++	ldr	r2, [r1, #-4]!
++	mcr	p15, 0, r2, c13, c0, 1		@ CONTEXTIDR
++	ldr	r2, [r1, #-4]!
++	mcr	p15, 0, r2, c10, c2, 1		@ NMRR
++	ldr	r2, [r1, #-4]!
++	mcr	p15, 0, r2, c10, c2, 0		@ PRRR
++	ldr	r2, [r1, #-4]!
++	mcr	p15, 0, r2, c12, c0, 0		@ VBAR
++
++	mov	r2, #0
++	mcr	p15, 0, r2, c8, c7, 0		@ TLBIALL (apply PRRR/NMRR)
++	dsb
++	isb
++
++	str	r1, [r0]
++	ldmfd	sp!, {r1, r2, r3, pc}
++SYM_FUNC_END(ux500_restore_cp15_registers)
++
++/*
++ * void ux500_clean_l1_cache_all(void)
++ *
++ * Cleans Cortex-A9 32 KiB 4-way 32-byte-line L1 D-cache to L2 without
++ * invalidating (fast path inside the 100 us PRCMU WFI window).
++ */
++SYM_FUNC_START(ux500_clean_l1_cache_all)
++	mov	r0, #0
++	mcr	p15, 2, r0, c0, c0, 0		@ Select L1 data cache
++	isb
++	dmb
++
++	mov	r1, #0				@ Way index (0..3)
++1:
++	mov	r0, #0				@ Set index (0..255)
++2:
++	mov	r2, r1, lsl #30
++	orr	r2, r2, r0, lsl #5
++	mcr	p15, 0, r2, c7, c10, 2		@ DCCSW
++	add	r0, r0, #1
++	cmp	r0, #256
++	bne	2b
++	add	r1, r1, #1
++	cmp	r1, #4
++	bne	1b
++
++	dsb
++	isb
++	bx	lr
++SYM_FUNC_END(ux500_clean_l1_cache_all)
++
++/*
++ * void ux500_save_to_sram_and_wfi(void __iomem *sram_slot)
++ *
++ * Writes [SCTLR, TTBR0, TTBR1, TTBCR, DACR, return_here, CPSR, SP] into the
++ * CPU's backup RAM slot (0x80151F80 for CPU0, 0x80151FA0 for CPU1), cleans L1
++ * to L2, and enters WFI. If VARM powers off, DB8500 Public Boot ROM restores
++ * MMU/CPSR/SP from this slot and jumps directly to 1f.
++ */
++SYM_FUNC_START(ux500_save_to_sram_and_wfi)
++	stmfd	sp!, {r2-r12, lr}
++
++	mrc	p15, 0, r2, c1, c0, 0		@ SCTLR
++	str	r2, [r0, #0x00]
++	mrc	p15, 0, r2, c2, c0, 0		@ TTBR0
++	str	r2, [r0, #0x04]
++	mrc	p15, 0, r2, c2, c0, 1		@ TTBR1
++	str	r2, [r0, #0x08]
++	mrc	p15, 0, r2, c2, c0, 2		@ TTBCR
++	str	r2, [r0, #0x0c]
++	mrc	p15, 0, r2, c3, c0, 0		@ DACR
++	str	r2, [r0, #0x10]
++
++	ldr	r2, =1f
++	str	r2, [r0, #0x14]			@ Resume PC
++	mrs	r2, cpsr
++	str	r2, [r0, #0x18]			@ Resume CPSR
++	str	sp, [r0, #0x1c]			@ Resume SP
++
++	bl	ux500_clean_l1_cache_all
++
++	dsb
++	isb
++	wfi
++
++1:
++	ldmfd	sp!, {r2-r12, pc}
++SYM_FUNC_END(ux500_save_to_sram_and_wfi)
 diff --git a/arch/arm/mach-ux500/pm.c b/arch/arm/mach-ux500/pm.c
-index dc962d006..4aaba35a1 100644
+index dc962d006..80f3d434d 100644
 --- a/arch/arm/mach-ux500/pm.c
 +++ b/arch/arm/mach-ux500/pm.c
-@@ -11,6 +11,7 @@
+@@ -8,13 +8,18 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/cpu_pm.h>
  #include <linux/irqchip/arm-gic.h>
  #include <linux/delay.h>
  #include <linux/io.h>
 +#include <linux/mfd/db8500-prcmu.h>
++#include <linux/moduleparam.h>
  #include <linux/suspend.h>
  #include <linux/platform_data/arm-ux500-pm.h>
  #include <linux/of.h>
-@@ -155,7 +156,52 @@ int prcmu_copy_gic_settings(void)
+ #include <linux/of_address.h>
++#include <asm/cacheflush.h>
++#include <dt-bindings/mfd/dbx500-prcmu.h>
+ 
+ /* ARM WFI Standby signal register */
+ #define PRCM_ARM_WFI_STANDBY    (prcmu_base + 0x130)
+@@ -22,6 +27,62 @@
+ #define PRCM_ARM_WFI_STANDBY_WFI1		0x10
+ #define PRCM_IOCR		(prcmu_base + 0x310)
+ #define PRCM_IOCR_IOFORCE			0x1
++#define PRCM_CLK_MGT_CLKEN			BIT(8)
++
++/* PRCC clock-enable registers (lost when VAPE turns off in ApSleep) */
++#define PRCC_PCKEN		0x000
++#define PRCC_PCKDIS		0x004
++#define PRCC_KCKEN		0x008
++#define PRCC_KCKDIS		0x00c
++#define PRCC_PCKSR		0x010
++#define PRCC_KCKSR		0x014
++
++#define UX500_NR_PRCC_BANKS	5
++#define U8500_ICN_BASE		0x81000000
++
++static const phys_addr_t ux500_prcc_phys[UX500_NR_PRCC_BANKS] = {
++	0x8012f000, /* CLKRST1 (PER1) */
++	0x8011f000, /* CLKRST2 (PER2) */
++	0x8000f000, /* CLKRST3 (PER3) */
++	0xa03ff000, /* CLKRST5 (PER5) */
++	0xa03cf000, /* CLKRST6 (PER6) */
++};
++
++static const u32 ux500_prcc_mgt_off[UX500_NR_PRCC_BANKS] = {
++	0x02c, /* PRCM_PER1CLK_MGT */
++	0x030, /* PRCM_PER2CLK_MGT */
++	0x034, /* PRCM_PER3CLK_MGT */
++	0x038, /* PRCM_PER5CLK_MGT */
++	0x03c, /* PRCM_PER6CLK_MGT */
++};
++
++static const u8 ux500_prcc_clk_id[UX500_NR_PRCC_BANKS] = {
++	PRCMU_PER1CLK,
++	PRCMU_PER2CLK,
++	PRCMU_PER3CLK,
++	PRCMU_PER5CLK,
++	PRCMU_PER6CLK,
++};
++
++/* DB8500 ST-Interconnect (ICN) register offsets saved across VAPE off */
++static const u16 ux500_icn_regs[] = {
++	0x0000, 0x0004, 0x0008,
++	0x0024, 0x0028, 0x002c, 0x0030, 0x0034, 0x0038, 0x003c, 0x0040, 0x0044,
++	0x0400, 0x0404, 0x0408, 0x0424, 0x0428, 0x042c, 0x0430,
++	0x0800, 0x0804, 0x0818, 0x081c, 0x0820, 0x0824, 0x0828, 0x082c,
++	0x0c00, 0x0c04, 0x0c08, 0x0c24, 0x0c28, 0x0c2c, 0x0c30,
++	0x1000, 0x1004, 0x1008, 0x100c, 0x1030, 0x1034, 0x1038, 0x103c,
++	0x1400, 0x1404, 0x1408, 0x140c,
++	0x1430, 0x1434, 0x1438, 0x143c, 0x1440, 0x1444, 0x1448, 0x144c,
++	0x1800, 0x1804, 0x1808, 0x180c,
++	0x1830, 0x1834, 0x1838, 0x183c, 0x1840, 0x1844, 0x1848, 0x184c,
++};
++
++static void __iomem *prcc_base[UX500_NR_PRCC_BANKS];
++static u32 prcc_bus_clk[UX500_NR_PRCC_BANKS];
++static u32 prcc_kern_clk[UX500_NR_PRCC_BANKS];
++static void __iomem *icn_base;
++static u32 icn_save[ARRAY_SIZE(ux500_icn_regs)];
+ 
+ /* Dual A9 core interrupt management unit registers */
+ #define PRCM_A9_MASK_REQ	(prcmu_base + 0x328)
+@@ -40,6 +101,142 @@
+ 
+ static void __iomem *prcmu_base;
+ static void __iomem *dist_base;
++static void __iomem *gic_cpu_base;
++static void __iomem *scu_base;
++static void __iomem *backupram_base;
++static void __iomem *boot_rom_base;
++static void *deepsleep_backup_mem;
++
++/* DB8500 Public Boot ROM & backup RAM layout for ApDeepSleep (VARM off) */
++#define U8500_BOOT_ROM_BASE		0x90000000
++#define U8500_PUBLIC_BOOT_ROM_OFFSET	0x17000
++#define U8500_BACKUPRAM_SPILL_SIZE	SZ_64K
++
++#define UX500_CPU0_CP15_OFFSET		0x1f80
++#define UX500_CPU1_CP15_OFFSET		0x1fa0
++#define UX500_CPU0_ROM_VA_OFFSET	0x1fd8
++#define UX500_BACKUP_PA_OFFSET		0x1fdc
++#define UX500_CPU1_ROM_VA_OFFSET	0x1fe0
++
++/* Cortex-A9 SCU registers saved across VARM off */
++#define UX500_SCU_CTRL			0x00
++#define UX500_SCU_CPU_STATUS		0x08
++#define UX500_SCU_INVALIDATE		0x0c
++#define UX500_SCU_FILTER_START		0x40
++#define UX500_SCU_FILTER_END		0x44
++#define UX500_SCU_SAC			0x50
++
++static bool deepsleep = true;
++module_param(deepsleep, bool, 0644);
++MODULE_PARM_DESC(deepsleep, "Enter PRCMU_AP_DEEP_SLEEP (VARM+VAPE off) on mem suspend");
++
++extern void ux500_save_arm_registers(u32 **sp_ptr);
++extern void ux500_restore_arm_registers(u32 **sp_ptr);
++extern void ux500_save_cp15_registers(u32 **sp_ptr);
++extern void ux500_restore_cp15_registers(u32 **sp_ptr);
++extern void ux500_clean_l1_cache_all(void);
++extern void ux500_save_to_sram_and_wfi(void __iomem *sram_slot);
++
++static u32 ux500_arm_ctx[NR_CPUS][64];
++static u32 ux500_cp15_ctx[NR_CPUS][64];
++
++static struct {
++	u32 ctrl;
++	u32 cpu_status;
++	u32 invalidate;
++	u32 filter_start;
++	u32 filter_end;
++	u32 sac;
++} ux500_scu_ctx;
++
++static bool ux500_deepsleep_ready(void)
++{
++	return backupram_base && boot_rom_base && scu_base &&
++	       gic_cpu_base && deepsleep_backup_mem;
++}
++
++static void ux500_scu_save(void)
++{
++	ux500_scu_ctx.ctrl = readl_relaxed(scu_base + UX500_SCU_CTRL);
++	ux500_scu_ctx.cpu_status = readl_relaxed(scu_base + UX500_SCU_CPU_STATUS);
++	ux500_scu_ctx.invalidate = readl_relaxed(scu_base + UX500_SCU_INVALIDATE);
++	ux500_scu_ctx.filter_start = readl_relaxed(scu_base + UX500_SCU_FILTER_START);
++	ux500_scu_ctx.filter_end = readl_relaxed(scu_base + UX500_SCU_FILTER_END);
++	ux500_scu_ctx.sac = readl_relaxed(scu_base + UX500_SCU_SAC);
++}
++
++static void ux500_scu_restore(void)
++{
++	writel_relaxed(ux500_scu_ctx.ctrl, scu_base + UX500_SCU_CTRL);
++	writel_relaxed(ux500_scu_ctx.cpu_status, scu_base + UX500_SCU_CPU_STATUS);
++	writel_relaxed(ux500_scu_ctx.invalidate, scu_base + UX500_SCU_INVALIDATE);
++	writel_relaxed(ux500_scu_ctx.filter_start, scu_base + UX500_SCU_FILTER_START);
++	writel_relaxed(ux500_scu_ctx.filter_end, scu_base + UX500_SCU_FILTER_END);
++	writel_relaxed(ux500_scu_ctx.sac, scu_base + UX500_SCU_SAC);
++}
++
++static void ux500_gic_dist_disable_unneeded_irqs(void)
++{
++	/* Mask all IRQs in GIC except PRCMU IRQ 0 & 1 (SPI 46 & 47 -> IDs 78 & 79) */
++	writel(0xffffffff, dist_base + GIC_DIST_ENABLE_CLEAR + 0);
++	writel(0xffffffff, dist_base + GIC_DIST_ENABLE_CLEAR + 4);
++	writel(0xffff3fff, dist_base + GIC_DIST_ENABLE_CLEAR + 8);
++	writel(0xffffffff, dist_base + GIC_DIST_ENABLE_CLEAR + 12);
++	writel(0xffffffff, dist_base + GIC_DIST_ENABLE_CLEAR + 16);
++}
++
++/*
++ * Called from ux500_cpu_die() on an offlined secondary CPU so that if CPU0
++ * enters PRCMU_AP_DEEP_SLEEP (VARM off), CPU1 also has a valid Boot ROM
++ * resume context at 0x80151FA0 and restores its own GIC CPU interface + PPIs
++ * on wake before re-entering WFI for CPU0's wakeup IPI.
++ */
++void ux500_cpu_deep_sleep_wfi(unsigned int cpu)
++{
++	u32 *cp15_ptr;
++	u32 *arm_ptr;
++	u32 gic_ctrl, gic_primask, gic_binpoint;
++	u32 ppi_enable, ppi_conf[2], ppi_pri[8];
++	int i;
++
++	if (!ux500_deepsleep_ready() || cpu == 0 || cpu >= NR_CPUS) {
++		dsb();
++		wfi();
++		return;
++	}
++
++	/* Ensure current TTBR0 has synced the L1 entry for Public Boot ROM */
++	(void)readl_relaxed(boot_rom_base + U8500_PUBLIC_BOOT_ROM_OFFSET);
++
++	gic_ctrl = readl_relaxed(gic_cpu_base + GIC_CPU_CTRL);
++	gic_primask = readl_relaxed(gic_cpu_base + GIC_CPU_PRIMASK);
++	gic_binpoint = readl_relaxed(gic_cpu_base + GIC_CPU_BINPOINT);
++	ppi_enable = readl_relaxed(dist_base + GIC_DIST_ENABLE_SET);
++	ppi_conf[0] = readl_relaxed(dist_base + GIC_DIST_CONFIG);
++	ppi_conf[1] = readl_relaxed(dist_base + GIC_DIST_CONFIG + 4);
++	for (i = 0; i < 8; i++)
++		ppi_pri[i] = readl_relaxed(dist_base + GIC_DIST_PRI + i * 4);
++
++	cp15_ptr = ux500_cp15_ctx[cpu];
++	arm_ptr = ux500_arm_ctx[cpu];
++	ux500_save_cp15_registers(&cp15_ptr);
++	ux500_save_arm_registers(&arm_ptr);
++
++	ux500_save_to_sram_and_wfi(backupram_base + UX500_CPU1_CP15_OFFSET);
++
++	/* Restore CP15 first (PRRR/NMRR/TPIDR/VBAR) before anything else */
++	ux500_restore_cp15_registers(&cp15_ptr);
++	ux500_restore_arm_registers(&arm_ptr);
++
++	writel_relaxed(ppi_conf[0], dist_base + GIC_DIST_CONFIG);
++	writel_relaxed(ppi_conf[1], dist_base + GIC_DIST_CONFIG + 4);
++	for (i = 0; i < 8; i++)
++		writel_relaxed(ppi_pri[i], dist_base + GIC_DIST_PRI + i * 4);
++	writel_relaxed(ppi_enable, dist_base + GIC_DIST_ENABLE_SET);
++	writel_relaxed(gic_primask, gic_cpu_base + GIC_CPU_PRIMASK);
++	writel_relaxed(gic_binpoint, gic_cpu_base + GIC_CPU_BINPOINT);
++	writel_relaxed(gic_ctrl, gic_cpu_base + GIC_CPU_CTRL);
++}
+ 
+ /* This function decouple the gic from the prcmu */
+ int prcmu_gic_decouple(void)
+@@ -153,9 +350,204 @@ int prcmu_copy_gic_settings(void)
+ }
+ 
  #ifdef CONFIG_SUSPEND
++static void ux500_set_ioforce(bool enable)
++{
++	u32 val = readl(PRCM_IOCR);
++
++	if (enable)
++		val |= PRCM_IOCR_IOFORCE;
++	else
++		val &= ~PRCM_IOCR_IOFORCE;
++	writel(val, PRCM_IOCR);
++}
++
++static void ux500_vape_save(void)
++{
++	unsigned int i;
++
++	if (icn_base) {
++		for (i = 0; i < ARRAY_SIZE(ux500_icn_regs); i++)
++			icn_save[i] = readl_relaxed(icn_base + ux500_icn_regs[i]);
++	}
++
++	for (i = 0; i < UX500_NR_PRCC_BANKS; i++) {
++		bool was_on;
++
++		if (!prcc_base[i])
++			continue;
++		was_on = !!(readl(prcmu_base + ux500_prcc_mgt_off[i]) &
++			    PRCM_CLK_MGT_CLKEN);
++		if (!was_on)
++			db8500_prcmu_request_clock(ux500_prcc_clk_id[i], true);
++
++		prcc_bus_clk[i] = readl(prcc_base[i] + PRCC_PCKSR);
++		prcc_kern_clk[i] = readl(prcc_base[i] + PRCC_KCKSR);
++
++		if (!was_on)
++			db8500_prcmu_request_clock(ux500_prcc_clk_id[i], false);
++	}
++}
++
++static void ux500_vape_restore(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < UX500_NR_PRCC_BANKS; i++) {
++		bool was_on;
++
++		if (!prcc_base[i])
++			continue;
++		was_on = !!(readl(prcmu_base + ux500_prcc_mgt_off[i]) &
++			    PRCM_CLK_MGT_CLKEN);
++		if (!was_on)
++			db8500_prcmu_request_clock(ux500_prcc_clk_id[i], true);
++
++		writel(~prcc_bus_clk[i], prcc_base[i] + PRCC_PCKDIS);
++		writel(~prcc_kern_clk[i], prcc_base[i] + PRCC_KCKDIS);
++		writel(prcc_bus_clk[i], prcc_base[i] + PRCC_PCKEN);
++		writel(prcc_kern_clk[i], prcc_base[i] + PRCC_KCKEN);
++
++		if (!was_on)
++			db8500_prcmu_request_clock(ux500_prcc_clk_id[i], false);
++	}
++
++	if (icn_base) {
++		for (i = 0; i < ARRAY_SIZE(ux500_icn_regs); i++)
++			writel_relaxed(icn_save[i], icn_base + ux500_icn_regs[i]);
++	}
++}
++
  static int ux500_suspend_enter(suspend_state_t state)
  {
-+	/*
-+	 * PRCMU_AP_SLEEP with keep_ulp_clk=false/keep_ap_pll=false requires a
-+	 * full ARM/L2/GIC context save/restore trampoline to resume.  Until
-+	 * that is wired, use PRCMU_AP_IDLE (retention, keeps clocks/PLLs) for
-+	 * standby/mem so suspend-to-RAM enters PRCMU retention and wakes cleanly.
-+	 */
-+	u8 target = PRCMU_AP_IDLE;
-+	bool keep_clk = true;
+-	cpu_do_idle();
++	bool do_apsleep = (state == PM_SUSPEND_MEM);
++	bool do_deepsleep = do_apsleep && deepsleep && ux500_deepsleep_ready();
++	u8 target = do_deepsleep ? PRCMU_AP_DEEP_SLEEP :
++		    (do_apsleep ? PRCMU_AP_SLEEP : PRCMU_AP_IDLE);
++	bool keep_clk = !do_apsleep;
++	u8 status;
++	u32 *cp15_ptr = NULL;
++	u32 *arm_ptr = NULL;
++
++	if (do_apsleep) {
++		db8500_prcmu_enable_wakeups(PRCMU_WAKEUP(ABB) |
++					    PRCMU_WAKEUP(RTC));
++		ux500_vape_save();
++	}
 +
 +	if (prcmu_gic_decouple()) {
 +		pr_warn("ux500: suspend aborted: gic_decouple failed\n");
++		if (do_apsleep)
++			db8500_prcmu_enable_wakeups(PRCMU_WAKEUP(ARM) |
++						    PRCMU_WAKEUP(RTC) |
++						    PRCMU_WAKEUP(ABB));
 +		return -EBUSY;
 +	}
 +
 +	if (prcmu_copy_gic_settings()) {
 +		pr_warn("ux500: suspend aborted: copy_gic_settings failed\n");
 +		prcmu_gic_recouple();
++		if (do_apsleep)
++			db8500_prcmu_enable_wakeups(PRCMU_WAKEUP(ARM) |
++						    PRCMU_WAKEUP(RTC) |
++						    PRCMU_WAKEUP(ABB));
 +		return -EBUSY;
 +	}
 +
 +	if (prcmu_gic_pending_irq()) {
 +		pr_info("ux500: suspend aborted: gic_pending_irq\n");
 +		prcmu_gic_recouple();
-+		cpu_do_idle();
-+		return 0;
++		if (do_apsleep)
++			db8500_prcmu_enable_wakeups(PRCMU_WAKEUP(ARM) |
++						    PRCMU_WAKEUP(RTC) |
++						    PRCMU_WAKEUP(ABB));
++		return -EBUSY;
 +	}
 +
 +	if (prcmu_pending_irq()) {
 +		pr_info("ux500: suspend aborted: prcmu_pending_irq\n");
 +		prcmu_gic_recouple();
-+		cpu_do_idle();
-+		return 0;
++		if (do_apsleep)
++			db8500_prcmu_enable_wakeups(PRCMU_WAKEUP(ARM) |
++						    PRCMU_WAKEUP(RTC) |
++						    PRCMU_WAKEUP(ABB));
++		return -EBUSY;
++	}
++
++	if (do_apsleep) {
++		int wait_us = 10000;
++
++		while (wait_us-- > 0 && !prcmu_is_cpu_in_wfi(1))
++			udelay(1);
++		ux500_set_ioforce(true);
++
++		if (do_deepsleep) {
++			/* Ensure current TTBR0 has synced Public Boot ROM L1 entry */
++			(void)readl_relaxed(boot_rom_base + U8500_PUBLIC_BOOT_ROM_OFFSET);
++
++			cpu_pm_enter();
++			cpu_cluster_pm_enter();
++			ux500_scu_save();
++			ux500_gic_dist_disable_unneeded_irqs();
++
++			cp15_ptr = ux500_cp15_ctx[0];
++			arm_ptr = ux500_arm_ctx[0];
++			ux500_save_cp15_registers(&cp15_ptr);
++			ux500_save_arm_registers(&arm_ptr);
++
++			/* Pre-clean L1 before the 100 us set_power_state -> WFI window */
++			ux500_clean_l1_cache_all();
++		} else {
++			flush_cache_all();
++		}
 +	}
 +
 +	if (db8500_prcmu_set_power_state(target, keep_clk, keep_clk)) {
-+		pr_warn("ux500: suspend aborted: prcmu_set_power_state failed\n");
++		if (do_deepsleep) {
++			ux500_restore_cp15_registers(&cp15_ptr);
++			ux500_restore_arm_registers(&arm_ptr);
++			ux500_scu_restore();
++			cpu_cluster_pm_exit();
++			cpu_pm_exit();
++		}
++		if (do_apsleep)
++			ux500_set_ioforce(false);
 +		prcmu_gic_recouple();
++		if (do_apsleep)
++			db8500_prcmu_enable_wakeups(PRCMU_WAKEUP(ARM) |
++						    PRCMU_WAKEUP(RTC) |
++						    PRCMU_WAKEUP(ABB));
++		pr_warn("ux500: suspend aborted: prcmu_set_power_state failed\n");
 +		return -EIO;
 +	}
 +
- 	cpu_do_idle();
++	if (do_deepsleep) {
++		ux500_save_to_sram_and_wfi(backupram_base + UX500_CPU0_CP15_OFFSET);
 +
-+	/* Ensure GIC is recoupled if PRCMU returned without doing so */
++		/* Restore CP15 first (PRRR/NMRR/TPIDR/VBAR) before C helpers */
++		ux500_restore_cp15_registers(&cp15_ptr);
++		ux500_restore_arm_registers(&arm_ptr);
++		ux500_scu_restore();
++		cpu_cluster_pm_exit();
++		cpu_pm_exit();
++	} else {
++		cpu_do_idle();
++	}
++
 +	prcmu_gic_recouple();
-+	pr_info("ux500: suspend exit target=0x%02x prcmu_status=0x%02x\n",
-+		target, db8500_prcmu_get_power_state_result());
++
++	status = db8500_prcmu_get_power_state_result();
++
++	if (do_apsleep) {
++		if (status == PRCMU_SLEEP_OK || status == PRCMU_DEEP_SLEEP_OK)
++			ux500_vape_restore();
++		ux500_set_ioforce(false);
++		db8500_prcmu_enable_wakeups(PRCMU_WAKEUP(ARM) |
++					    PRCMU_WAKEUP(RTC) |
++					    PRCMU_WAKEUP(ABB));
++	}
++
++	pr_info("ux500: suspend exit target=0x%02x status=0x%02x\n",
++		target, status);
  	return 0;
  }
  
+@@ -176,6 +568,7 @@ static const struct platform_suspend_ops ux500_suspend_ops = {
+ void __init ux500_pm_init(u32 phy_base, u32 size)
+ {
+ 	struct device_node *np;
++	unsigned int i;
+ 
+ 	prcmu_base = ioremap(phy_base, size);
+ 	if (!prcmu_base) {
+@@ -184,12 +577,29 @@ void __init ux500_pm_init(u32 phy_base, u32 size)
+ 	}
+ 	np = of_find_compatible_node(NULL, NULL, "arm,cortex-a9-gic");
+ 	dist_base = of_iomap(np, 0);
++	gic_cpu_base = of_iomap(np, 1);
+ 	of_node_put(np);
+ 	if (!dist_base) {
+ 		pr_err("could not remap GIC dist base for PM functions\n");
+ 		return;
+ 	}
+ 
++	np = of_find_compatible_node(NULL, NULL, "arm,cortex-a9-scu");
++	if (np) {
++		scu_base = of_iomap(np, 0);
++		of_node_put(np);
++	}
++
++	np = of_find_compatible_node(NULL, NULL, "ste,dbx500-backupram");
++	if (np) {
++		backupram_base = of_iomap(np, 0);
++		of_node_put(np);
++	}
++
++	for (i = 0; i < UX500_NR_PRCC_BANKS; i++)
++		prcc_base[i] = ioremap(ux500_prcc_phys[i], SZ_4K);
++	icn_base = ioremap(U8500_ICN_BASE, SZ_8K);
++
+ 	/*
+ 	 * On watchdog reboot the GIC is in some cases decoupled.
+ 	 * This will make sure that the GIC is correctly configured.
+@@ -199,3 +609,37 @@ void __init ux500_pm_init(u32 phy_base, u32 size)
+ 	/* Set up ux500 suspend callbacks. */
+ 	suspend_set_ops(UX500_SUSPEND_OPS);
+ }
++
++static int __init ux500_pm_deepsleep_init(void)
++{
++	phys_addr_t backup_pa;
++	u32 rom_va;
++
++	if (!backupram_base || !scu_base || !gic_cpu_base)
++		return 0;
++
++	boot_rom_base = __arm_ioremap_exec(U8500_BOOT_ROM_BASE, SZ_1M, true);
++	if (!boot_rom_base) {
++		pr_warn("ux500: failed to map Public Boot ROM for ApDeepSleep\n");
++		return -ENOMEM;
++	}
++
++	deepsleep_backup_mem = (void *)__get_free_pages(GFP_KERNEL,
++					get_order(U8500_BACKUPRAM_SPILL_SIZE));
++	if (!deepsleep_backup_mem) {
++		pr_warn("ux500: failed to allocate ApDeepSleep backup RAM spill\n");
++		return -ENOMEM;
++	}
++
++	backup_pa = virt_to_phys(deepsleep_backup_mem);
++	rom_va = (u32)(uintptr_t)(boot_rom_base + U8500_PUBLIC_BOOT_ROM_OFFSET);
++
++	writel(backup_pa, backupram_base + UX500_BACKUP_PA_OFFSET);
++	writel(rom_va, backupram_base + UX500_CPU0_ROM_VA_OFFSET);
++	writel(rom_va, backupram_base + UX500_CPU1_ROM_VA_OFFSET);
++
++	pr_info("ux500: ApDeepSleep ROM resume ready (rom_va=0x%08x backup_pa=%pa)\n",
++		rom_va, &backup_pa);
++	return 0;
++}
++subsys_initcall(ux500_pm_deepsleep_init);
+diff --git a/include/linux/platform_data/arm-ux500-pm.h b/include/linux/platform_data/arm-ux500-pm.h
+index 9f6f01cfd..4484aaa84 100644
+--- a/include/linux/platform_data/arm-ux500-pm.h
++++ b/include/linux/platform_data/arm-ux500-pm.h
+@@ -16,5 +16,6 @@ bool prcmu_pending_irq(void);
+ bool prcmu_is_cpu_in_wfi(int cpu);
+ int prcmu_copy_gic_settings(void);
+ void ux500_pm_init(u32 phy_base, u32 size);
++void ux500_cpu_deep_sleep_wfi(unsigned int cpu);
+ 
+ #endif /* ARM_UX500_PM_H */

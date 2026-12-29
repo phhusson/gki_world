@@ -1,6 +1,6 @@
 diff --git a/board/sony/gkiw-kumquat/gkiw-kumquat.c b/board/sony/gkiw-kumquat/gkiw-kumquat.c
---- a/board/sony/gkiw-kumquat/gkiw-kumquat.c	2026-12-24 23:18:04.502123363 +0100
-+++ b/board/sony/gkiw-kumquat/gkiw-kumquat.c	2026-12-24 23:18:04.502123363 +0100
+--- a/board/sony/gkiw-kumquat/gkiw-kumquat.c	2026-12-29 10:50:36.279681343 +0100
++++ b/board/sony/gkiw-kumquat/gkiw-kumquat.c	2026-12-29 10:50:57.810652853 +0100
 @@ -15,6 +15,7 @@
  #include <log.h>
  #include <power/ab8500.h>
@@ -115,7 +115,7 @@ diff --git a/board/sony/gkiw-kumquat/gkiw-kumquat.c b/board/sony/gkiw-kumquat/gk
  	pmic_clrsetbits(pmic, AB8500_REGU_VUSB,
  			AB8500_VUSB_MASK, AB8500_VUSB_EN);
  	pmic_clrsetbits(pmic, AB8500_USB_PHY_CTRL, AB8500_USB_PHY_MASK, 0x00);
-@@ -347,6 +417,472 @@
+@@ -347,6 +417,553 @@
  	mdelay(20);
  }
  
@@ -126,6 +126,9 @@ diff --git a/board/sony/gkiw-kumquat/gkiw-kumquat.c b/board/sony/gkiw-kumquat/gk
 + * current source, Sony SEMC Type 1/2 curves) come from the AB8500 GPADC with
 + * factory OTP calibration from bank 0x15.  Signed instantaneous current comes
 + * from the AB8500 coulomb counter (bank 0x0C, 4 Hz, 10 mOhm sense resistor).
++ * Reported battery voltage is impedance-compensated (V_ocv = V_term - I * R(T))
++ * using the Sony BA600 temperature-to-internal-resistance table plus PCB line
++ * and sense-shunt resistance, matching Linux ab8500_fg.
 + * USB charging (4.20 V / 500 mA) is enabled on boot and its 4-minute hardware
 + * watchdog is kicked periodically from gkiw_fastboot_poll().
 + */
@@ -140,6 +143,11 @@ diff --git a/board/sony/gkiw-kumquat/gkiw-kumquat.c b/board/sony/gkiw-kumquat/gk
 +struct kumquat_res_temp {
 +	int deci_c;	/* temperature in 0.1 degC */
 +	int ohms;
++};
++
++struct kumquat_temp_res {
++	int deci_c;	/* temperature in 0.1 degC */
++	int mohm;	/* cell internal resistance in mOhm */
 +};
 +
 +/* SEMC Type 1 battery (Xperia U BA600, charger-kumquat.c / board-mop500-bm.c) */
@@ -158,6 +166,17 @@ diff --git a/board/sony/gkiw-kumquat/gkiw-kumquat.c b/board/sony/gkiw-kumquat/gk
 +	{  350, 107300 }, {  400, 101500 }, {  450,  96500 }, {  500,  92200 },
 +	{  550,  88600 }, {  600,  85600 }, {  650,  83000 }, {  700,  80900 },
 +	{ 1000,  73900 },
++};
++
++/* Sony BA600 temperature-to-internal-resistance table (board-mop500-bm.c) */
++static const struct kumquat_temp_res kumquat_batres_tbl[] = {
++	{ -200, 595 },
++	{ -100, 445 },
++	{    0, 325 },
++	{  100, 230 },
++	{  200, 165 },
++	{  300, 135 },
++	{  400, 120 },
 +};
 +
 +static struct ab8500_gpadc_cal ab_cal;
@@ -267,7 +286,7 @@ diff --git a/board/sony/gkiw-kumquat/gkiw-kumquat.c b/board/sony/gkiw-kumquat/gk
 +	}
 +}
 +
-+int gkiw_board_battery_uv(int *uv)
++static int kumquat_battery_raw_uv(int *uv)
 +{
 +	struct udevice *pmic = kumquat_pmic();
 +	int raw;
@@ -400,6 +419,61 @@ diff --git a/board/sony/gkiw-kumquat/gkiw-kumquat.c b/board/sony/gkiw-kumquat/gk
 +	return 0;
 +}
 +
++static int kumquat_battery_resistance_mohm(int deci_c)
++{
++	int i, n = ARRAY_SIZE(kumquat_batres_tbl);
++	int cell_mohm;
++
++	if (deci_c <= kumquat_batres_tbl[0].deci_c) {
++		cell_mohm = kumquat_batres_tbl[0].mohm;
++	} else if (deci_c >= kumquat_batres_tbl[n - 1].deci_c) {
++		cell_mohm = kumquat_batres_tbl[n - 1].mohm;
++	} else {
++		i = 0;
++		while (i < n - 2 && deci_c > kumquat_batres_tbl[i + 1].deci_c)
++			i++;
++		cell_mohm = kumquat_batres_tbl[i].mohm +
++			    ((kumquat_batres_tbl[i + 1].mohm -
++			      kumquat_batres_tbl[i].mohm) *
++			     (deci_c - kumquat_batres_tbl[i].deci_c)) /
++			    (kumquat_batres_tbl[i + 1].deci_c -
++			     kumquat_batres_tbl[i].deci_c);
++	}
++
++	/* Total link impedance: cell + PCB/connector ground lift + 10 mOhm FG shunt */
++	return cell_mohm + KUMQUAT_GND_LIFT_MOHM + (KUMQUAT_FG_RES_TENTHS / 10);
++}
++
++static int kumquat_comp_uv(int raw_uv, int ua, int r_mohm)
++{
++	/*
++	 * Compensate terminal voltage for I * R_total(T) without 64-bit div:
++	 *   V_ocv = V_term - (I_uA * R_mOhm) / 1000
++	 * Positive I (charging) subtracts IR rise; negative I (discharging)
++	 * adds back IR sag.
++	 */
++	return raw_uv - (ua / 1000) * r_mohm - ((ua % 1000) * r_mohm) / 1000;
++}
++
++int gkiw_board_battery_uv(int *uv)
++{
++	int raw_uv, ua, deci_c = 200, r_mohm, ret;
++
++	ret = kumquat_battery_raw_uv(&raw_uv);
++	if (ret)
++		return ret;
++
++	if (!gkiw_board_battery_current(&ua)) {
++		kumquat_battery_temp_deci_c(&deci_c);
++		r_mohm = kumquat_battery_resistance_mohm(deci_c);
++		*uv = kumquat_comp_uv(raw_uv, ua, r_mohm);
++	} else {
++		*uv = raw_uv;
++	}
++
++	return 0;
++}
++
 +static int kumquat_charger_status(int *online, int *charging)
 +{
 +	struct udevice *pmic = kumquat_pmic();
@@ -476,18 +550,25 @@ diff --git a/board/sony/gkiw-kumquat/gkiw-kumquat.c b/board/sony/gkiw-kumquat/gk
 +
 +static void kumquat_battery_report(void)
 +{
-+	int uv, ua, deci_c, online, charging;
++	int raw_uv, uv, ua, deci_c = 200, r_mohm, online, charging;
++	bool have_curr, have_temp;
 +
-+	if (gkiw_board_battery_uv(&uv)) {
++	if (kumquat_battery_raw_uv(&raw_uv)) {
 +		printf("gkiw: battery read failed\n");
 +		return;
 +	}
 +
++	have_curr = !gkiw_board_battery_current(&ua);
++	have_temp = !kumquat_battery_temp_deci_c(&deci_c);
++	r_mohm = kumquat_battery_resistance_mohm(deci_c);
++	uv = have_curr ? kumquat_comp_uv(raw_uv, ua, r_mohm) : raw_uv;
++
 +	printf("gkiw: battery %d mV", (uv + 500) / 1000);
-+	if (!gkiw_board_battery_current(&ua))
-+		printf(", %+d mA",
++	if (have_curr)
++		printf(" (raw %d mV, R=%d mOhm), %+d mA",
++		       (raw_uv + 500) / 1000, r_mohm,
 +		       ua >= 0 ? (ua + 500) / 1000 : -((-ua + 500) / 1000));
-+	if (!kumquat_battery_temp_deci_c(&deci_c))
++	if (have_temp)
 +		printf(", %d.%d C", deci_c / 10,
 +		       (deci_c < 0 ? -deci_c : deci_c) % 10);
 +	if (!kumquat_charger_status(&online, &charging))
@@ -588,7 +669,7 @@ diff --git a/board/sony/gkiw-kumquat/gkiw-kumquat.c b/board/sony/gkiw-kumquat/gk
  int board_late_init(void)
  {
  #if CONFIG_IS_ENABLED(CONSOLE_RECORD)
-@@ -386,6 +922,7 @@
+@@ -386,6 +1003,7 @@
  
  	kumquat_prcmu_sysclk_on();
  	kumquat_ab8500_usb_prepare();
@@ -596,7 +677,7 @@ diff --git a/board/sony/gkiw-kumquat/gkiw-kumquat.c b/board/sony/gkiw-kumquat/gk
  
  	/*
  	 * Drop any residual USB D+ pullup and wait 200 ms so the host cleanly
-@@ -393,6 +930,7 @@
+@@ -393,6 +1011,7 @@
  	 */
  	clrbits_8(U8500_USBOTG_BASE + MUSB_POWER, MUSB_POWER_SOFTCONN);
  	mdelay(200);

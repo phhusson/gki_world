@@ -21,6 +21,12 @@ sources:
       - 0015-power-supply-ab8500-chargalg-add-charge-behaviour-inhibit.patch
       - 0016-clk-ux500-make-sgaclk-scalable-and-fix-div25-overflow.patch
       - 0017-drm-lima-devfreq-skip-opp-regulator-for-switch-supply.patch
+      - 0018-drm-mcde-multi-plane-atomic-kms.patch
+      - 0019-wifi-cw1200-tx-align-memmove-for-legacy-fw.patch
+      - 0020-drm-mcde-add-runtime-pm-support.patch
+      - 0021-arm-ux500-pm-enter-prcmu-ap-sleep-on-suspend.patch
+      - 0022-watchdog-db8500-preserve-active-timeout-across-suspend.patch
+      - 0023-mmc-mmci-handle-zero-status-busy-end-irq-on-ux500.patch
     note: >-
       Out-of-tree mainline Linux 6.18 patches for ST-Ericsson NovaThor U8500
       (DB8500 + AB8500): calling rxstate() instead of flushing the RX FIFO in
@@ -64,4 +70,11 @@ sources:
       overflow in db8500-prcmu.c's /2.5 SGACLK divider math; and skipping
       OPP regulator registration in lima_devfreq_init() when the optional
       "mali" regulator is an on/off power switch with no voltage levels
-      (regulator_count_voltages() <= 0, such as DB8500's SGA EPOD).
+      (regulator_count_voltages() <= 0, such as DB8500's SGA EPOD); adding
+      multi-plane atomic KMS and runtime/system-sleep PM (DSS EPOD power-down)
+      to drm/mcde; aligning cw1200 TX buffers via memmove for legacy firmware;
+      wiring full DB8500 PRCMU ApDeepSleep (VARM+VAPE off with Public Boot ROM
+      resume), ApSleep (VAPE off), and ApIdle suspend into arch/arm/mach-ux500;
+      preserving the active db8500_wdt timeout across suspend/resume; and
+      handling zero-status falling-edge BUSYEND IRQs in mmci-pl18x on ux500
+      after VAPE-off resume.

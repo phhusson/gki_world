@@ -1,14 +1,17 @@
 From: gki_world
-Subject: [PATCH] drm/mcde: add runtime PM support for EPOD, VANA and mcde_clk
+Subject: [PATCH] drm/mcde: add runtime and system sleep PM support
 
 Previously mcde_drv.c kept mcde->vana and mcde->mcde_clk enabled for the
 entire lifetime of the driver while mcde_display.c only toggled mcde->epod.
 Wire pm_runtime_enable/resume_and_get/put_sync so EPOD, VANA and mcde_clk
-are all gated together when the CRTC is disabled.
+are all gated together when the CRTC is disabled, and wire system sleep
+suspend/resume via drm_mode_config_helper_suspend/resume +
+pm_runtime_force_suspend/resume so mem suspend turns off DSS EPOD even if
+the display was not blanked beforehand.
 ---
 diff -ruN a/drivers/gpu/drm/mcde/mcde_display.c b/drivers/gpu/drm/mcde/mcde_display.c
---- a/drivers/gpu/drm/mcde/mcde_display.c	2026-12-29 00:08:27.311317035 +0100
-+++ b/drivers/gpu/drm/mcde/mcde_display.c	2026-12-29 00:08:02.828793565 +0100
+--- a/drivers/gpu/drm/mcde/mcde_display.c	2026-12-29 10:02:50.194323389 +0100
++++ b/drivers/gpu/drm/mcde/mcde_display.c	2026-12-29 10:02:50.197089413 +0100
 @@ -7,6 +7,7 @@
  #include <linux/clk.h>
  #include <linux/delay.h>
@@ -61,8 +64,8 @@ diff -ruN a/drivers/gpu/drm/mcde/mcde_display.c b/drivers/gpu/drm/mcde/mcde_disp
  	dev_info(drm->dev, "MCDE display is disabled\n");
  }
 diff -ruN a/drivers/gpu/drm/mcde/mcde_drv.c b/drivers/gpu/drm/mcde/mcde_drv.c
---- a/drivers/gpu/drm/mcde/mcde_drv.c	2026-12-29 00:08:27.311572760 +0100
-+++ b/drivers/gpu/drm/mcde/mcde_drv.c	2026-12-29 00:07:54.612954686 +0100
+--- a/drivers/gpu/drm/mcde/mcde_drv.c	2026-12-29 10:02:50.194375686 +0100
++++ b/drivers/gpu/drm/mcde/mcde_drv.c	2026-12-29 10:02:50.196204313 +0100
 @@ -61,6 +61,7 @@
  #include <linux/module.h>
  #include <linux/of_platform.h>
@@ -71,7 +74,15 @@ diff -ruN a/drivers/gpu/drm/mcde/mcde_drv.c b/drivers/gpu/drm/mcde/mcde_drv.c
  #include <linux/regulator/consumer.h>
  #include <linux/slab.h>
  #include <linux/delay.h>
-@@ -424,16 +425,17 @@
+@@ -75,6 +76,7 @@
+ #include <drm/drm_gem_dma_helper.h>
+ #include <drm/drm_gem_framebuffer_helper.h>
+ #include <drm/drm_managed.h>
++#include <drm/drm_modeset_helper.h>
+ #include <drm/drm_of.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_panel.h>
+@@ -424,16 +426,17 @@
  	/* Wait 50 ms so we are sure we cut the power */
  	usleep_range(50000, 70000);
  
@@ -95,7 +106,7 @@ diff -ruN a/drivers/gpu/drm/mcde/mcde_drv.c b/drivers/gpu/drm/mcde/mcde_drv.c
  		return ret;
  	}
  
-@@ -455,11 +457,63 @@
+@@ -455,11 +458,94 @@
  	struct mcde *mcde = to_mcde(drm);
  
  	component_master_del(&pdev->dev, &mcde_drm_comp_ops);
@@ -150,16 +161,47 @@ diff -ruN a/drivers/gpu/drm/mcde/mcde_drv.c b/drivers/gpu/drm/mcde/mcde_drv.c
 +err_epod:
  	regulator_disable(mcde->epod);
 +	return ret;
++}
++
++static int mcde_suspend(struct device *dev)
++{
++	struct drm_device *drm = dev_get_drvdata(dev);
++	int ret;
++
++	if (!drm || !drm->registered)
++		return 0;
++
++	ret = drm_mode_config_helper_suspend(drm);
++	if (ret)
++		return ret;
++
++	return pm_runtime_force_suspend(dev);
++}
++
++static int mcde_resume(struct device *dev)
++{
++	struct drm_device *drm = dev_get_drvdata(dev);
++	int ret;
++
++	if (!drm || !drm->registered)
++		return 0;
++
++	ret = pm_runtime_force_resume(dev);
++	if (ret)
++		return ret;
++
++	return drm_mode_config_helper_resume(drm);
  }
  
 +static const struct dev_pm_ops mcde_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(mcde_suspend, mcde_resume)
 +	RUNTIME_PM_OPS(mcde_runtime_suspend, mcde_runtime_resume, NULL)
 +};
 +
  static void mcde_shutdown(struct platform_device *pdev)
  {
  	struct drm_device *drm = platform_get_drvdata(pdev);
-@@ -480,6 +534,7 @@
+@@ -480,6 +566,7 @@
  	.driver = {
  		.name           = "mcde",
  		.of_match_table = mcde_of_match,

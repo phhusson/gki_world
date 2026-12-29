@@ -1,0 +1,54 @@
+From: gki_world
+Subject: [PATCH] watchdog: db8500: preserve active timeout across suspend/resume
+
+db8500_wdt_set_timeout() did not update wdd->timeout and suspend/resume
+reloaded the module-default 600s timeout instead of the configured value.
+Update wdd->timeout on set_timeout and reload db8500_wdt.timeout on
+suspend/resume.
+---
+diff --git a/drivers/watchdog/db8500_wdt.c b/drivers/watchdog/db8500_wdt.c
+index 70ccea132..55dabde41 100644
+--- a/drivers/watchdog/db8500_wdt.c
++++ b/drivers/watchdog/db8500_wdt.c
+@@ -51,10 +51,11 @@ static int db8500_wdt_keepalive(struct watchdog_device *wdd)
+ }
+ 
+ static int db8500_wdt_set_timeout(struct watchdog_device *wdd,
+-				 unsigned int timeout)
++				 unsigned int new_timeout)
+ {
++	wdd->timeout = new_timeout;
+ 	db8500_wdt_stop(wdd);
+-	db8500_prcmu_load_a9wdog(PRCMU_WDOG_ALL, timeout * 1000);
++	db8500_prcmu_load_a9wdog(PRCMU_WDOG_ALL, new_timeout * 1000);
+ 	db8500_wdt_start(wdd);
+ 
+ 	return 0;
+@@ -87,6 +88,7 @@ static int db8500_wdt_probe(struct platform_device *pdev)
+ 	int ret;
+ 
+ 	timeout = 600; /* Default to 10 minutes */
++	db8500_wdt.timeout = timeout;
+ 	db8500_wdt.parent = dev;
+ 	watchdog_set_nowayout(&db8500_wdt, nowayout);
+ 
+@@ -112,7 +114,8 @@ static int db8500_wdt_suspend(struct platform_device *pdev,
+ 		db8500_wdt_stop(&db8500_wdt);
+ 		db8500_prcmu_config_a9wdog(PRCMU_WDOG_CPU1, true);
+ 
+-		db8500_prcmu_load_a9wdog(PRCMU_WDOG_ALL, timeout * 1000);
++		db8500_prcmu_load_a9wdog(PRCMU_WDOG_ALL,
++					 db8500_wdt.timeout * 1000);
+ 		db8500_wdt_start(&db8500_wdt);
+ 	}
+ 	return 0;
+@@ -124,7 +127,8 @@ static int db8500_wdt_resume(struct platform_device *pdev)
+ 		db8500_wdt_stop(&db8500_wdt);
+ 		db8500_prcmu_config_a9wdog(PRCMU_WDOG_CPU1, false);
+ 
+-		db8500_prcmu_load_a9wdog(PRCMU_WDOG_ALL, timeout * 1000);
++		db8500_prcmu_load_a9wdog(PRCMU_WDOG_ALL,
++					 db8500_wdt.timeout * 1000);
+ 		db8500_wdt_start(&db8500_wdt);
+ 	}
+ 	return 0;

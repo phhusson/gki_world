@@ -52,10 +52,12 @@ bring up the full AB8500 battery management stack (`ab8500_charger`, `ab8500_fg`
 `ab8500_btemp`, `ab8500_chargalg`):
 
 - `device/sony/kumquat/linux/board.dts` defines the Sony Xperia U BA600 Li-Po
-  pack (`1290 mAh`, `3.35..4.20 V`, `903 mA` max charge, `64 mA` termination)
-  and a `generic-adc-thermal` `battery-thermal` zone on `BAT_CTRL` (`<&gpadc 0x01>`)
-  mapped from Sony's SEMC Type 1 NTC curve under AB8500's internal 80 kOhm
-  pull-up to 1.8 V.
+  pack (`1290 mAh`, `3.35..4.20 V`, `903 mA` max charge, `64 mA` termination,
+  Sony SEMC Type 1 Laurel 25-point OCV curve, `165 mOhm` @ 20 C cell impedance
+  with temperature table `120..595 mOhm`, and `line-impedance-micro-ohms =
+  <34000>` on `ab8500_fg`, matching 2ndstage U-Boot) and a `generic-adc-thermal`
+  `battery-thermal` zone on `BAT_CTRL` (`<&gpadc 0x01>`) mapped from Sony's
+  SEMC Type 1 NTC curve under AB8500's internal 80 kOhm pull-up to 1.8 V.
 - `ab8500_chargalg` automatically takes over USB charging (4.20 V, 450/500 mA
   VBUS input limit on warm-booted USB hosts) and kicks AB8500's 4-minute
   hardware charger watchdog (`AB8500_CHARG_WD_CTRL`) every 6 s.
@@ -627,7 +629,34 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     `drivers/media/platform/st/u8500-sia/u8500-sia-csi2.c` driving DB8500 SIA
     IPP `CSI1` + Sensor Direct + STBus Plug + `DMA_OUT` directly from ARM MMIO
     without MMDSP firmware or `u8500_cm`.
-19. **CoreSight disabled in `board.dts`**:
+19. **`0020-drm-mcde-add-runtime-pm-support.patch`**:
+    Adds runtime PM and `SYSTEM_SLEEP_PM_OPS` (`drm_mode_config_helper_suspend`
+    + `pm_runtime_force_suspend`) to `drm/mcde` so blanking or system suspend
+    powers down MCDE clocks and the `DSS` EPOD (`0x700005 -> 0x400005`) and
+    cleanly restores display on wake.
+20. **`0021-arm-ux500-pm-enter-prcmu-ap-sleep-on-suspend.patch`**:
+    Wires DB8500 PRCMU suspend into `arch/arm/mach-ux500`: `standby` enters
+    `PRCMU_AP_IDLE` (`status=0xf0`), and `mem` enters `PRCMU_AP_DEEP_SLEEP`
+    (`status=0xf6`, `VARM` + `VAPE` both off with DB8500 Public Boot ROM resume
+    at `0x90017000` and BackupRAM1 context slots, saving/restoring SCU, GIC,
+    VFP, CP15, banked ARM regs, PRCC clock enables, and ICN interconnect; set
+    `pm.deepsleep=0` for `PRCMU_AP_SLEEP` `status=0xf3` with `VARM` retention).
+    Hardware verified with unblanked display + `rtc1` (`PL031`) wakealarm:
+    clean `target=0x04 status=0xf6`, `CPU1 is up`, display restored, and eMMC
+    reading at `26.0 MB/s`; hardware AB8500 CC current drops from `-80.2 mA`
+    awake-blank (USB attached, charger inhibited) to `-70.9 mA` (`ApIdle`) and
+    `-57.1 mA` (`ApSleep`/`ApDeepSleep`, residual dominated by USB ULPI PHY
+    while VBUS is connected).
+21. **`0022-watchdog-db8500-preserve-active-timeout-across-suspend.patch`**:
+    Updates `wdd->timeout` in `db8500_wdt_set_timeout()` and restores the
+    active watchdog timeout instead of the 600 s module default across
+    suspend/resume.
+22. **`0023-mmc-mmci-handle-zero-status-busy-end-irq-on-ux500.patch`**:
+    Lets `ux500_busy_complete()` run in `mmci_irq()` when ux500's latched
+    falling-edge `BUSYEND` IRQ fires with `MMCISTATUS == 0`, preventing an
+    11.4M IRQ/s storm and `mmc0` hang on eMMC `CMD6` resume after `VAPE`-off
+    deep sleep.
+23. **CoreSight disabled in `board.dts`**:
    `ptm@801ae000`, `ptm@801af000`, `funnel@801a6000`, `replicator`,
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID
