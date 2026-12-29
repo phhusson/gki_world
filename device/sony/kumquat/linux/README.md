@@ -407,6 +407,29 @@ The integrated ST-Ericsson/Renesas DB8500 cellular modem (loaded by S1Boot from
   recording (`240000` frames, `rms = 146.8` / `-47.0 dBFS`, `peak = 3009`)
   cleanly captured ambient room audio (steady broadband AC noise, 1 Hz clock
   ticks, and a transient tap at `1.08 s`).
+- **3.5 mm headset playback, microphone & jack/button detection**
+  (`0024-asoc-ab8500-codec-add-headset-jack-and-button-detection.patch`):
+  - `board.dts` sets `stericsson,amic1a-bias-vamic2` on `&codec` (routing the
+    3.5 mm headset mic on `Mic 1a` to `V-AMIC2` `2.05 V`, while `Mic 1b` keeps
+    `V-AMIC1` for the built-in handset mic), wires `GPIO95_E8` (`plug-enable`)
+    + `GPIO96_D8` (`plug`, active-low), `io-channels = <&gpadc 0x05>`
+    (`acc_det2`), and AB8500's dual `ACC_DETECT_2` comparators
+    (`ACC_DETECT_21` @ `1700 mV` on IRQs `37`/`38` for plug/unplug and
+    `ACC_DETECT_22` @ `900 mV` on IRQs `35`/`36` for inline remote buttons),
+    exposing `/dev/input/event3` (`XperiaU Headset`: `SW_HEADPHONE_INSERT`,
+    `SW_MICROPHONE_INSERT`, `KEY_MEDIA`, `KEY_VOLUMEUP`, `KEY_VOLUMEDOWN`,
+    `KEY_VOICECOMMAND`) and ALSA `Headset Jack` kcontrol.
+  - Verified live with a 4-pole headset with mic:
+    - Stereo playback (`440 Hz` L / `660 Hz` R via `DA1/DA2` on `SLOT9`/`SLOT11`,
+      `Headset Source = Audio Path`) heard cleanly in both ears.
+    - Headset mic (`Mic 1a`, `V-AMIC2`, `ACC_DET_2 = 1398 mV`): `rms = 736.3`
+      (`-33.0 dBFS`, `peak = 6402`).
+    - Live unplug (`ACC_DET_2 = 1953 mV` -> `SW_HEADPHONE_INSERT=0`,
+      `SW_MICROPHONE_INSERT=0`), replug (`ACC_DET_2 = 1257 mV` ->
+      `SW_HEADPHONE_INSERT=1`, `SW_MICROPHONE_INSERT=1`), inline button press
+      (`ACC_DET_2 = 0 mV` -> `KEY_MEDIA` down) & release (`1281 mV` ->
+      `KEY_MEDIA` up), and clean 5 s `ApDeepSleep` (`status=0xf6`) with zero
+      spurious jack/button wakeups.
 
 ## LEDs (AS3676 12-Channel RGB Illumination Bar + TI LM3561 Flash/Torch)
 
@@ -656,7 +679,12 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     falling-edge `BUSYEND` IRQ fires with `MMCISTATUS == 0`, preventing an
     11.4M IRQ/s storm and `mmc0` hang on eMMC `CMD6` resume after `VAPE`-off
     deep sleep.
-23. **CoreSight disabled in `board.dts`**:
+23. **`0024-asoc-ab8500-codec-add-headset-jack-and-button-detection.patch`**:
+    Adds 3.5 mm headset jack detection (`ACC_DETECT_21` @ `1700 mV` + optional
+    `plug-gpios`/`plug-enable-gpios`), 3/4-pole classification via `V-AMIC2` +
+    `GPADC ACC_DET2`, and inline button detection (`ACC_DETECT_22` @ `900 mV`)
+    to `ab8500-codec`, reporting both `evdev` and ALSA jack kcontrols.
+24. **CoreSight disabled in `board.dts`**:
    `ptm@801ae000`, `ptm@801af000`, `funnel@801a6000`, `replicator`,
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID

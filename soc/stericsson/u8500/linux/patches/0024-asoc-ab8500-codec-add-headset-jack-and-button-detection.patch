@@ -1,0 +1,573 @@
+From: gki_world bringup <gki_world@localhost>
+Subject: [PATCH] ASoC: ab8500-codec: add 3.5mm headset jack and button detection
+
+Support optional 3.5mm headset plug detection via AB8500's dual
+ACC_DETECT_2 comparators (ACC_DETECT_21 @ 1700 mV on ACC_DETECT_21DB_F/R
+for plug/unplug and ACC_DETECT_22 @ 900 mV on ACC_DETECT_22DB_F/R for
+inline remote buttons) alongside optional GPIO plug-gpios /
+plug-enable-gpios, with 3-pole headphone vs 4-pole headset classification
+via V-AMIC2 and AB8500 GPADC ACC_DET2 (acc_det2 IIO channel).
+
+Reports jack and button state (KEY_MEDIA, KEY_VOLUMEUP, KEY_VOLUMEDOWN,
+KEY_VOICECOMMAND) through snd_soc_card_jack_new(), exposing both Linux
+evdev input events and ALSA jack kcontrols.
+
+---
+--- a/sound/soc/codecs/ab8500-codec.c
++++ b/sound/soc/codecs/ab8500-codec.c
+@@ -22,6 +22,12 @@
+ #include <linux/init.h>
+ #include <linux/pm.h>
+ #include <linux/platform_device.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/iio/consumer.h>
++#include <linux/input.h>
++#include <linux/interrupt.h>
++#include <linux/workqueue.h>
+ #include <linux/mfd/abx500/ab8500.h>
+ #include <linux/mfd/abx500.h>
+ #include <linux/mfd/abx500/ab8500-sysctrl.h>
+@@ -33,6 +39,7 @@
+ #include <sound/pcm.h>
+ #include <sound/pcm_params.h>
+ #include <sound/initval.h>
++#include <sound/jack.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+ #include <sound/tlv.h>
+@@ -51,9 +58,47 @@
+ /* Macrocell register definitions */
+ #define AB8500_GPIO_DIR4_REG			0x13 /* Bank AB8500_MISC */
+ 
++/* AB8500 Accessory Detection (bank AB8500_ECI_AV_ACC = 0x08) */
++#define AB8500_ACC_DET_DB1_REG			0x80
++#define AB8500_ACC_DET_DB2_REG			0x81
++#define AB8500_ACC_DET_CTRL_REG			0x82
++#define AB8500_ACC_DET22_DB_20MS		0x02
++#define AB8500_ACC_DET21_TH_1700MV		0x0e /* 1700 mV on bits [3:0] */
++#define AB8500_ACC_DET22_TH_900MV		0x60 /* 900 mV on bits [7:4] */
++#define AB8500_ACC_DET21_CTRL_ENA		0x12 /* AccDetect21 comparator */
++#define AB8500_ACC_DET22_CTRL_ENA		0x20 /* AccDetect22 comparator */
++
++/* AB8500 VAMIC2 pull-down enable (bank AB8500_REGU_CTRL1 = 0x03) */
++#define AB8500_REGU_VMC_SPARE_REG		0x84
++#define AB8500_REGU_VAMIC2_PD_BIT		0x02
++
++#define AB8500_JACK_MASK	(SND_JACK_HEADSET | SND_JACK_BTN_0 | \
++				 SND_JACK_BTN_1 | SND_JACK_BTN_2 | \
++				 SND_JACK_BTN_3)
++
+ /* Private data for AB8500 device-driver */
+ struct ab8500_codec_drvdata {
+ 	struct regmap *regmap;
++	struct device *dev;
++	struct snd_soc_jack jack;
++	struct gpio_desc *plug_gpio;
++	struct gpio_desc *plug_ena_gpio;
++	struct iio_channel *acc_det2;
++	struct regulator *vamic2;
++	struct mutex jack_lock;
++	struct delayed_work plug_work;
++	struct delayed_work btn_work;
++	int plug_irq;
++	int det21_irq_f;
++	int det21_irq_r;
++	int btn_irq_f;
++	int btn_irq_r;
++	int jack_type;
++	int btn_pressed;
++	int detect_retries;
++	bool vamic2_enabled;
++	bool accdet21_enabled;
++	bool accdet22_enabled;
+ };
+ 
+ static inline const char *amic_micbias_str(enum amic_micbias micbias)
+@@ -2071,6 +2116,399 @@
+ 	}
+ }
+ 
++static void ab8500_jack_set_vamic2(struct ab8500_codec_drvdata *drvdata,
++				   bool enable)
++{
++	int ret;
++
++	if (drvdata->vamic2_enabled == enable)
++		return;
++
++	if (enable) {
++		/* Ensure VAMIC2 pull-down is enabled when off */
++		abx500_mask_and_set_register_interruptible(drvdata->dev,
++			AB8500_REGU_CTRL1, AB8500_REGU_VMC_SPARE_REG,
++			AB8500_REGU_VAMIC2_PD_BIT, AB8500_REGU_VAMIC2_PD_BIT);
++		ret = regulator_enable(drvdata->vamic2);
++		if (ret) {
++			dev_err(drvdata->dev, "failed to enable V-AMIC2: %d\n",
++				ret);
++			return;
++		}
++		drvdata->vamic2_enabled = true;
++	} else {
++		regulator_disable(drvdata->vamic2);
++		drvdata->vamic2_enabled = false;
++	}
++}
++
++static void ab8500_jack_update_accdet_ctrl(struct ab8500_codec_drvdata *drvdata)
++{
++	u8 ctrl = 0;
++
++	if (drvdata->accdet21_enabled)
++		ctrl |= AB8500_ACC_DET21_CTRL_ENA;
++	if (drvdata->accdet22_enabled)
++		ctrl |= AB8500_ACC_DET22_CTRL_ENA | 0x02;
++
++	abx500_set_register_interruptible(drvdata->dev, AB8500_ECI_AV_ACC,
++					  AB8500_ACC_DET_CTRL_REG, ctrl);
++}
++
++static void ab8500_jack_set_accdet21(struct ab8500_codec_drvdata *drvdata,
++				     bool enable)
++{
++	if (drvdata->det21_irq_f <= 0 || drvdata->det21_irq_r <= 0)
++		return;
++	if (drvdata->accdet21_enabled == enable)
++		return;
++
++	if (enable) {
++		abx500_set_register_interruptible(drvdata->dev,
++			AB8500_ECI_AV_ACC, AB8500_ACC_DET_DB1_REG,
++			AB8500_ACC_DET22_DB_20MS);
++		abx500_set_register_interruptible(drvdata->dev,
++			AB8500_ECI_AV_ACC, AB8500_ACC_DET_DB2_REG,
++			AB8500_ACC_DET22_TH_900MV | AB8500_ACC_DET21_TH_1700MV);
++		drvdata->accdet21_enabled = true;
++		ab8500_jack_update_accdet_ctrl(drvdata);
++		enable_irq(drvdata->det21_irq_f);
++		enable_irq(drvdata->det21_irq_r);
++	} else {
++		disable_irq(drvdata->det21_irq_f);
++		disable_irq(drvdata->det21_irq_r);
++		drvdata->accdet21_enabled = false;
++		ab8500_jack_update_accdet_ctrl(drvdata);
++	}
++}
++
++static void ab8500_jack_set_accdet22(struct ab8500_codec_drvdata *drvdata,
++				     bool enable)
++{
++	if (drvdata->btn_irq_f <= 0 || drvdata->btn_irq_r <= 0)
++		return;
++	if (drvdata->accdet22_enabled == enable)
++		return;
++
++	if (enable) {
++		abx500_set_register_interruptible(drvdata->dev,
++			AB8500_ECI_AV_ACC, AB8500_ACC_DET_DB1_REG,
++			AB8500_ACC_DET22_DB_20MS);
++		abx500_set_register_interruptible(drvdata->dev,
++			AB8500_ECI_AV_ACC, AB8500_ACC_DET_DB2_REG,
++			AB8500_ACC_DET22_TH_900MV | AB8500_ACC_DET21_TH_1700MV);
++		drvdata->accdet22_enabled = true;
++		ab8500_jack_update_accdet_ctrl(drvdata);
++		enable_irq(drvdata->btn_irq_f);
++		enable_irq(drvdata->btn_irq_r);
++	} else {
++		disable_irq(drvdata->btn_irq_f);
++		disable_irq(drvdata->btn_irq_r);
++		drvdata->accdet22_enabled = false;
++		ab8500_jack_update_accdet_ctrl(drvdata);
++	}
++}
++
++static int ab8500_jack_read_acc_det2_mv(struct ab8500_codec_drvdata *drvdata,
++					int *mv)
++{
++	int v1, v2, i, ret;
++
++	ret = iio_read_channel_processed(drvdata->acc_det2, &v1);
++	if (ret < 0)
++		return ret;
++
++	for (i = 0; i < 2; i++) {
++		usleep_range(1000, 2000);
++		ret = iio_read_channel_processed(drvdata->acc_det2, &v2);
++		if (ret < 0)
++			return ret;
++		if (abs(v2 - v1) <= 30) {
++			v1 = v2;
++			break;
++		}
++		v1 = v2;
++	}
++
++	*mv = v1;
++	return 0;
++}
++
++static void ab8500_jack_plug_work(struct work_struct *work)
++{
++	struct ab8500_codec_drvdata *drvdata =
++		container_of(work, struct ab8500_codec_drvdata, plug_work.work);
++	bool use_det21 = (drvdata->det21_irq_f > 0 && drvdata->det21_irq_r > 0);
++	int gpio_plugged = 0, mv, ret;
++
++	mutex_lock(&drvdata->jack_lock);
++
++	if (drvdata->plug_gpio)
++		gpio_plugged = gpiod_get_value_cansleep(drvdata->plug_gpio);
++
++	if (!use_det21 && !gpio_plugged) {
++		ab8500_jack_set_accdet22(drvdata, false);
++		ab8500_jack_set_vamic2(drvdata, false);
++		drvdata->detect_retries = 0;
++		drvdata->btn_pressed = 0;
++		if (drvdata->jack_type) {
++			drvdata->jack_type = 0;
++			snd_soc_jack_report(&drvdata->jack, 0,
++					    AB8500_JACK_MASK);
++			dev_info(drvdata->dev, "3.5mm jack unplugged\n");
++		}
++		mutex_unlock(&drvdata->jack_lock);
++		return;
++	}
++
++	ab8500_jack_set_accdet22(drvdata, false);
++	if (!drvdata->vamic2_enabled) {
++		ab8500_jack_set_vamic2(drvdata, true);
++		msleep(80);
++	}
++
++	ret = ab8500_jack_read_acc_det2_mv(drvdata, &mv);
++	if (ret < 0) {
++		dev_warn(drvdata->dev, "ACC_DET2 read failed (%d)\n", ret);
++		if (!use_det21)
++			ab8500_jack_set_vamic2(drvdata, false);
++		mutex_unlock(&drvdata->jack_lock);
++		return;
++	}
++
++	if (use_det21)
++		ab8500_jack_set_accdet21(drvdata, true);
++
++	if (mv > 1700 && !gpio_plugged) {
++		/* Open-circuit ACC_DET2 with plug switch open -> unplugged */
++		drvdata->detect_retries = 0;
++		drvdata->btn_pressed = 0;
++		if (drvdata->jack_type) {
++			drvdata->jack_type = 0;
++			snd_soc_jack_report(&drvdata->jack, 0,
++					    AB8500_JACK_MASK);
++			dev_info(drvdata->dev,
++				 "3.5mm jack unplugged (ACC_DET2=%d mV)\n", mv);
++		}
++		mutex_unlock(&drvdata->jack_lock);
++		return;
++	}
++
++	if (mv <= 226) {
++		drvdata->detect_retries = 0;
++		drvdata->btn_pressed = 0;
++		if (!use_det21)
++			ab8500_jack_set_vamic2(drvdata, false);
++		if (drvdata->jack_type != SND_JACK_HEADPHONE) {
++			drvdata->jack_type = SND_JACK_HEADPHONE;
++			snd_soc_jack_report(&drvdata->jack, SND_JACK_HEADPHONE,
++					    AB8500_JACK_MASK);
++			dev_info(drvdata->dev,
++				 "3.5mm 3-pole headphone detected (ACC_DET2=%d mV)\n",
++				 mv);
++		}
++	} else if (mv <= 1700) {
++		drvdata->detect_retries = 0;
++		drvdata->btn_pressed = 0;
++		if (drvdata->jack_type != SND_JACK_HEADSET) {
++			drvdata->jack_type = SND_JACK_HEADSET;
++			snd_soc_jack_report(&drvdata->jack, SND_JACK_HEADSET,
++					    AB8500_JACK_MASK);
++			dev_info(drvdata->dev,
++				 "3.5mm 4-pole headset with mic detected (ACC_DET2=%d mV)\n",
++				 mv);
++		}
++		ab8500_jack_set_accdet22(drvdata, true);
++	} else if (drvdata->detect_retries < 3) {
++		drvdata->detect_retries++;
++		schedule_delayed_work(&drvdata->plug_work,
++				      msecs_to_jiffies(150));
++	} else {
++		drvdata->detect_retries = 0;
++		drvdata->btn_pressed = 0;
++		if (!use_det21)
++			ab8500_jack_set_vamic2(drvdata, false);
++		if (drvdata->jack_type != SND_JACK_HEADPHONE) {
++			drvdata->jack_type = SND_JACK_HEADPHONE;
++			snd_soc_jack_report(&drvdata->jack, SND_JACK_HEADPHONE,
++					    AB8500_JACK_MASK);
++			dev_info(drvdata->dev,
++				 "3.5mm headphone detected (open mic, ACC_DET2=%d mV)\n",
++				 mv);
++		}
++	}
++
++	mutex_unlock(&drvdata->jack_lock);
++}
++
++static void ab8500_jack_btn_work(struct work_struct *work)
++{
++	struct ab8500_codec_drvdata *drvdata =
++		container_of(work, struct ab8500_codec_drvdata, btn_work.work);
++	int mv, btn = 0;
++
++	mutex_lock(&drvdata->jack_lock);
++
++	if (drvdata->jack_type != SND_JACK_HEADSET) {
++		mutex_unlock(&drvdata->jack_lock);
++		return;
++	}
++
++	if (ab8500_jack_read_acc_det2_mv(drvdata, &mv) < 0) {
++		mutex_unlock(&drvdata->jack_lock);
++		return;
++	}
++
++	if (mv > 1700) {
++		/* Plug removed: hand off to plug_work */
++		mutex_unlock(&drvdata->jack_lock);
++		mod_delayed_work(system_wq, &drvdata->plug_work,
++				 msecs_to_jiffies(50));
++		return;
++	}
++
++	if (mv >= 850) {
++		btn = 0;
++	} else if (mv <= 112) {
++		btn = SND_JACK_BTN_0; /* KEY_MEDIA / HEADSETHOOK */
++	} else if (mv <= 270) {
++		btn = SND_JACK_BTN_1; /* KEY_VOLUMEUP */
++	} else if (mv <= 500) {
++		btn = SND_JACK_BTN_2; /* KEY_VOLUMEDOWN */
++	} else if (mv <= 820) {
++		btn = SND_JACK_BTN_3; /* KEY_VOICECOMMAND */
++	}
++
++	if (btn != drvdata->btn_pressed) {
++		drvdata->btn_pressed = btn;
++		snd_soc_jack_report(&drvdata->jack,
++				    SND_JACK_HEADSET | btn, AB8500_JACK_MASK);
++		dev_info(drvdata->dev, "headset button %s (mask=0x%x, ACC_DET2=%d mV)\n",
++			 btn ? "pressed" : "released", btn, mv);
++	}
++
++	mutex_unlock(&drvdata->jack_lock);
++}
++
++static irqreturn_t ab8500_jack_plug_irq(int irq, void *data)
++{
++	struct ab8500_codec_drvdata *drvdata = data;
++
++	drvdata->detect_retries = 0;
++	mod_delayed_work(system_wq, &drvdata->plug_work, msecs_to_jiffies(150));
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t ab8500_jack_det21_irq(int irq, void *data)
++{
++	struct ab8500_codec_drvdata *drvdata = data;
++
++	drvdata->detect_retries = 0;
++	mod_delayed_work(system_wq, &drvdata->plug_work, msecs_to_jiffies(150));
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t ab8500_jack_btn_irq_f(int irq, void *data)
++{
++	struct ab8500_codec_drvdata *drvdata = data;
++
++	mod_delayed_work(system_wq, &drvdata->btn_work, msecs_to_jiffies(25));
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t ab8500_jack_btn_irq_r(int irq, void *data)
++{
++	struct ab8500_codec_drvdata *drvdata = data;
++
++	mod_delayed_work(system_wq, &drvdata->btn_work, msecs_to_jiffies(10));
++	return IRQ_HANDLED;
++}
++
++static int ab8500_jack_init(struct snd_soc_component *component)
++{
++	struct ab8500_codec_drvdata *drvdata = dev_get_drvdata(component->dev);
++	int ret;
++
++	if (!drvdata->acc_det2)
++		return 0;
++
++	ret = snd_soc_card_jack_new(component->card, "Headset",
++				    AB8500_JACK_MASK, &drvdata->jack);
++	if (ret < 0) {
++		dev_err(component->dev, "failed to create Headset jack: %d\n",
++			ret);
++		return ret;
++	}
++
++	snd_jack_set_key(drvdata->jack.jack, SND_JACK_BTN_0, KEY_MEDIA);
++	snd_jack_set_key(drvdata->jack.jack, SND_JACK_BTN_1, KEY_VOLUMEUP);
++	snd_jack_set_key(drvdata->jack.jack, SND_JACK_BTN_2, KEY_VOLUMEDOWN);
++	snd_jack_set_key(drvdata->jack.jack, SND_JACK_BTN_3, KEY_VOICECOMMAND);
++
++	if (drvdata->plug_irq > 0) {
++		ret = devm_request_threaded_irq(component->dev,
++						drvdata->plug_irq, NULL,
++						ab8500_jack_plug_irq,
++						IRQF_TRIGGER_RISING |
++						IRQF_TRIGGER_FALLING |
++						IRQF_ONESHOT,
++						"ab8500-headset-plug", drvdata);
++		if (ret < 0) {
++			dev_err(component->dev,
++				"failed to request plug IRQ %d: %d\n",
++				drvdata->plug_irq, ret);
++			return ret;
++		}
++	}
++
++	if (drvdata->det21_irq_f > 0 && drvdata->det21_irq_r > 0) {
++		ret = devm_request_threaded_irq(component->dev,
++						drvdata->det21_irq_f, NULL,
++						ab8500_jack_det21_irq,
++						IRQF_NO_AUTOEN | IRQF_ONESHOT,
++						"ab8500-headset-det21-f",
++						drvdata);
++		if (ret < 0)
++			dev_warn(component->dev,
++				 "failed to request det21_f IRQ: %d\n", ret);
++
++		ret = devm_request_threaded_irq(component->dev,
++						drvdata->det21_irq_r, NULL,
++						ab8500_jack_det21_irq,
++						IRQF_NO_AUTOEN | IRQF_ONESHOT,
++						"ab8500-headset-det21-r",
++						drvdata);
++		if (ret < 0)
++			dev_warn(component->dev,
++				 "failed to request det21_r IRQ: %d\n", ret);
++	}
++
++	if (drvdata->btn_irq_f > 0 && drvdata->btn_irq_r > 0) {
++		ret = devm_request_threaded_irq(component->dev,
++						drvdata->btn_irq_f, NULL,
++						ab8500_jack_btn_irq_f,
++						IRQF_NO_AUTOEN | IRQF_ONESHOT,
++						"ab8500-headset-btn-f",
++						drvdata);
++		if (ret < 0)
++			dev_warn(component->dev,
++				 "failed to request btn_f IRQ: %d\n", ret);
++
++		ret = devm_request_threaded_irq(component->dev,
++						drvdata->btn_irq_r, NULL,
++						ab8500_jack_btn_irq_r,
++						IRQF_NO_AUTOEN | IRQF_ONESHOT,
++						"ab8500-headset-btn-r",
++						drvdata);
++		if (ret < 0)
++			dev_warn(component->dev,
++				 "failed to request btn_r IRQ: %d\n", ret);
++	}
++
++	schedule_delayed_work(&drvdata->plug_work, msecs_to_jiffies(200));
++	return 0;
++}
++
+ static int ab8500_codec_probe(struct snd_soc_component *component)
+ {
+ 	struct device *dev = component->dev;
+@@ -2124,11 +2562,29 @@
+ 	snd_soc_component_write(component, AB8500_SHORTCIRCONF,
+ 		      BIT(AB8500_SHORTCIRCONF_HSZCDDIS));
+ 
++	status = ab8500_jack_init(component);
+ 	return status;
+ }
+ 
++static void ab8500_codec_remove(struct snd_soc_component *component)
++{
++	struct ab8500_codec_drvdata *drvdata = dev_get_drvdata(component->dev);
++
++	if (!drvdata || !drvdata->acc_det2)
++		return;
++
++	cancel_delayed_work_sync(&drvdata->plug_work);
++	cancel_delayed_work_sync(&drvdata->btn_work);
++	mutex_lock(&drvdata->jack_lock);
++	ab8500_jack_set_accdet22(drvdata, false);
++	ab8500_jack_set_accdet21(drvdata, false);
++	ab8500_jack_set_vamic2(drvdata, false);
++	mutex_unlock(&drvdata->jack_lock);
++}
++
+ static const struct snd_soc_component_driver ab8500_component_driver = {
+ 	.probe			= ab8500_codec_probe,
++	.remove			= ab8500_codec_remove,
+ 	.controls		= ab8500_ctrls,
+ 	.num_controls		= ARRAY_SIZE(ab8500_ctrls),
+ 	.dapm_widgets		= ab8500_dapm_widgets,
+@@ -2152,8 +2608,56 @@
+ 			GFP_KERNEL);
+ 	if (!drvdata)
+ 		return -ENOMEM;
++	drvdata->dev = &pdev->dev;
++	mutex_init(&drvdata->jack_lock);
++	INIT_DELAYED_WORK(&drvdata->plug_work, ab8500_jack_plug_work);
++	INIT_DELAYED_WORK(&drvdata->btn_work, ab8500_jack_btn_work);
+ 	dev_set_drvdata(&pdev->dev, drvdata);
+ 
++	drvdata->plug_gpio = devm_gpiod_get_optional(&pdev->dev, "plug",
++						     GPIOD_IN);
++	if (IS_ERR(drvdata->plug_gpio))
++		return dev_err_probe(&pdev->dev, PTR_ERR(drvdata->plug_gpio),
++				     "failed to get plug GPIO\n");
++
++	drvdata->det21_irq_f = platform_get_irq_byname_optional(pdev,
++							"ACC_DETECT_21DB_F");
++	drvdata->det21_irq_r = platform_get_irq_byname_optional(pdev,
++							"ACC_DETECT_21DB_R");
++	drvdata->btn_irq_f = platform_get_irq_byname_optional(pdev,
++							"ACC_DETECT_22DB_F");
++	drvdata->btn_irq_r = platform_get_irq_byname_optional(pdev,
++							"ACC_DETECT_22DB_R");
++
++	if (drvdata->plug_gpio ||
++	    (drvdata->det21_irq_f > 0 && drvdata->det21_irq_r > 0)) {
++		drvdata->plug_ena_gpio = devm_gpiod_get_optional(&pdev->dev,
++								 "plug-enable",
++								 GPIOD_OUT_HIGH);
++		if (IS_ERR(drvdata->plug_ena_gpio))
++			return dev_err_probe(&pdev->dev,
++					     PTR_ERR(drvdata->plug_ena_gpio),
++					     "failed to get plug-enable GPIO\n");
++
++		drvdata->acc_det2 = devm_iio_channel_get(&pdev->dev, "acc_det2");
++		if (IS_ERR(drvdata->acc_det2))
++			return dev_err_probe(&pdev->dev,
++					     PTR_ERR(drvdata->acc_det2),
++					     "failed to get acc_det2 IIO channel\n");
++
++		drvdata->vamic2 = devm_regulator_get(&pdev->dev, "V-AMIC2");
++		if (IS_ERR(drvdata->vamic2))
++			return dev_err_probe(&pdev->dev,
++					     PTR_ERR(drvdata->vamic2),
++					     "failed to get V-AMIC2 regulator\n");
++
++		if (drvdata->plug_gpio) {
++			drvdata->plug_irq = gpiod_to_irq(drvdata->plug_gpio);
++			if (drvdata->plug_irq < 0)
++				return drvdata->plug_irq;
++		}
++	}
++
+ 	drvdata->regmap = devm_regmap_init(&pdev->dev, NULL, &pdev->dev,
+ 					   &ab8500_codec_regmap);
+ 	if (IS_ERR(drvdata->regmap)) {

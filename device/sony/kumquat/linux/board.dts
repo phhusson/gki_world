@@ -1029,11 +1029,37 @@
 			};
 		};
 	};
+
+	headset {
+		headset_default_mode: headset_default {
+			kumquat_cfg1 {
+				pins = "GPIO95_E8"; /* PLUG_DET_ENA */
+				ste,config = <&gpio_out_hi>;
+			};
+			kumquat_cfg2 {
+				pins = "GPIO96_D8"; /* PLUG_DET_READ */
+				ste,config = <&gpio_in_nopull>;
+			};
+		};
+	};
 };
 
 &codec {
 	assigned-clocks = <&ab8500_clock AB8500_SYSCLK_INT>;
 	assigned-clock-parents = <&ab8500_clock AB8500_SYSCLK_ULP>;
+	stericsson,amic1a-bias-vamic2;
+	pinctrl-names = "default";
+	pinctrl-0 = <&headset_default_mode>;
+	plug-enable-gpios = <&gpio2 31 GPIO_ACTIVE_HIGH>; /* GPIO95_E8 */
+	plug-gpios = <&gpio3 0 GPIO_ACTIVE_LOW>;          /* GPIO96_D8 */
+	io-channels = <&gpadc 0x05>;
+	io-channel-names = "acc_det2";
+	interrupts = <35 IRQ_TYPE_LEVEL_HIGH>,
+		     <36 IRQ_TYPE_LEVEL_HIGH>,
+		     <37 IRQ_TYPE_LEVEL_HIGH>,
+		     <38 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-names = "ACC_DETECT_22DB_F", "ACC_DETECT_22DB_R",
+			  "ACC_DETECT_21DB_F", "ACC_DETECT_21DB_R";
 
 	ports {
 		#address-cells = <1>;
