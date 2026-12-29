@@ -61,6 +61,10 @@
 #define CG2900_TX_ACTIVE			1
 #define CG2900_TX_WAKEUP			2
 
+#define CG2900_H4_FM_PKT			0x08
+#define CG2900_FM_MAX_LEN			260
+#define CG2900_FM_RXQ_MAX			64
+
 #define CG2900_H4_GNSS_PKT			0x09
 #define CG2900_GNSS_MAX_LEN			2048
 #define CG2900_GNSS_RXQ_MAX			64
@@ -68,6 +72,10 @@
 static bool debug_gnss;
 module_param(debug_gnss, bool, 0644);
 MODULE_PARM_DESC(debug_gnss, "Log CG2900 GNSS H:4 channel 0x09 traffic");
+
+static bool debug_fm;
+module_param(debug_fm, bool, 0644);
+MODULE_PARM_DESC(debug_fm, "Log CG2900 FM H:4 channel 0x08 traffic");
 
 struct btcg2900_dev {
 	struct hci_dev		*hdev;
@@ -87,12 +95,35 @@ struct btcg2900_dev {
 	wait_queue_head_t	gnss_wq;
 	bool			gnss_registered;
 
+	struct miscdevice	fm_misc;
+	struct sk_buff_head	fm_rxq;
+	wait_queue_head_t	fm_wq;
+	bool			fm_registered;
+
 	struct hci_uart		hu;
 	u16			hci_rev;
 	u16			lmp_subver;
 	bool			serdev_open;
 	bool			powered;
 };
+
+static int btcg2900_recv_fm(struct hci_dev *hdev, struct sk_buff *skb)
+{
+	struct btcg2900_dev *bdev = hci_get_drvdata(hdev);
+
+	if (debug_fm)
+		bt_dev_info(hdev, "FM RX (%u): %*ph", skb->len,
+			    min_t(unsigned int, skb->len, 48), skb->data);
+
+	if (skb_queue_len(&bdev->fm_rxq) >= CG2900_FM_RXQ_MAX) {
+		kfree_skb(skb);
+		return -ENOBUFS;
+	}
+
+	skb_queue_tail(&bdev->fm_rxq, skb);
+	wake_up_interruptible(&bdev->fm_wq);
+	return 0;
+}
 
 static int btcg2900_recv_gnss(struct hci_dev *hdev, struct sk_buff *skb)
 {
@@ -117,6 +148,14 @@ static const struct h4_recv_pkt btcg2900_recv_pkts[] = {
 	{ H4_RECV_SCO,   .recv = hci_recv_frame },
 	{ H4_RECV_EVENT, .recv = hci_recv_frame },
 	{ H4_RECV_ISO,   .recv = hci_recv_frame },
+	{
+		.type = CG2900_H4_FM_PKT,
+		.hlen = 1,	/* param_len(1) */
+		.loff = 0,
+		.lsize = 1,
+		.maxlen = CG2900_FM_MAX_LEN,
+		.recv = btcg2900_recv_fm,
+	},
 	{
 		.type = CG2900_H4_GNSS_PKT,
 		.hlen = 3,	/* opcode(1) + len_le16(2) */
@@ -753,6 +792,105 @@ static const struct file_operations btcg2900_gnss_fops = {
 	.poll		= btcg2900_gnss_poll,
 };
 
+static int btcg2900_fm_open(struct inode *inode, struct file *file)
+{
+	struct btcg2900_dev *bdev = container_of(file->private_data,
+						 struct btcg2900_dev,
+						 fm_misc);
+
+	if (!bdev->powered)
+		return -ENODEV;
+
+	file->private_data = bdev;
+	skb_queue_purge(&bdev->fm_rxq);
+	return 0;
+}
+
+static ssize_t btcg2900_fm_read(struct file *file, char __user *buf,
+				size_t count, loff_t *ppos)
+{
+	struct btcg2900_dev *bdev = file->private_data;
+	struct sk_buff *skb;
+	size_t n;
+
+	if (skb_queue_empty(&bdev->fm_rxq)) {
+		if (file->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+		if (wait_event_interruptible(bdev->fm_wq,
+					     !skb_queue_empty(&bdev->fm_rxq) ||
+					     !bdev->powered))
+			return -ERESTARTSYS;
+		if (!bdev->powered)
+			return -ENODEV;
+	}
+
+	skb = skb_dequeue(&bdev->fm_rxq);
+	if (!skb)
+		return -EAGAIN;
+
+	n = min_t(size_t, count, skb->len);
+	if (copy_to_user(buf, skb->data, n)) {
+		kfree_skb(skb);
+		return -EFAULT;
+	}
+	kfree_skb(skb);
+	return n;
+}
+
+static ssize_t btcg2900_fm_write(struct file *file, const char __user *buf,
+				 size_t count, loff_t *ppos)
+{
+	struct btcg2900_dev *bdev = file->private_data;
+	struct sk_buff *skb;
+	u8 *p;
+
+	if (!bdev->powered)
+		return -ENODEV;
+	if (count == 0 || count > CG2900_FM_MAX_LEN)
+		return -EINVAL;
+
+	skb = bt_skb_alloc(count + 1, GFP_KERNEL);
+	if (!skb)
+		return -ENOMEM;
+
+	p = skb_put(skb, 1 + count);
+	p[0] = CG2900_H4_FM_PKT;
+	if (copy_from_user(p + 1, buf, count)) {
+		kfree_skb(skb);
+		return -EFAULT;
+	}
+
+	if (debug_fm)
+		bt_dev_info(bdev->hdev, "FM TX (%zu): %*ph", count,
+			    (int)min_t(size_t, count, 48), p + 1);
+
+	hci_skb_pkt_type(skb) = CG2900_H4_FM_PKT;
+	skb_queue_tail(&bdev->txq, skb);
+	btcg2900_tx_wakeup(bdev);
+	return count;
+}
+
+static __poll_t btcg2900_fm_poll(struct file *file, poll_table *wait)
+{
+	struct btcg2900_dev *bdev = file->private_data;
+	__poll_t mask = EPOLLOUT | EPOLLWRNORM;
+
+	poll_wait(file, &bdev->fm_wq, wait);
+	if (!skb_queue_empty(&bdev->fm_rxq))
+		mask |= EPOLLIN | EPOLLRDNORM;
+	if (!bdev->powered)
+		mask |= EPOLLHUP;
+	return mask;
+}
+
+static const struct file_operations btcg2900_fm_fops = {
+	.owner		= THIS_MODULE,
+	.open		= btcg2900_fm_open,
+	.read		= btcg2900_fm_read,
+	.write		= btcg2900_fm_write,
+	.poll		= btcg2900_fm_poll,
+};
+
 static int btcg2900_probe(struct serdev_device *serdev)
 {
 	struct btcg2900_dev *bdev;
@@ -795,6 +933,8 @@ static int btcg2900_probe(struct serdev_device *serdev)
 	skb_queue_head_init(&bdev->txq);
 	skb_queue_head_init(&bdev->gnss_rxq);
 	init_waitqueue_head(&bdev->gnss_wq);
+	skb_queue_head_init(&bdev->fm_rxq);
+	init_waitqueue_head(&bdev->fm_wq);
 
 	hdev = hci_alloc_dev();
 	if (!hdev)
@@ -835,6 +975,15 @@ static int btcg2900_probe(struct serdev_device *serdev)
 	else
 		dev_warn(&serdev->dev, "Failed to register /dev/cg2900_gnss\n");
 
+	bdev->fm_misc.minor = MISC_DYNAMIC_MINOR;
+	bdev->fm_misc.name = "cg2900_fm";
+	bdev->fm_misc.fops = &btcg2900_fm_fops;
+	bdev->fm_misc.parent = &serdev->dev;
+	if (misc_register(&bdev->fm_misc) == 0)
+		bdev->fm_registered = true;
+	else
+		dev_warn(&serdev->dev, "Failed to register /dev/cg2900_fm\n");
+
 	dev_info(&serdev->dev, "ST-Ericsson CG2900 Bluetooth HCI registered\n");
 	return 0;
 }
@@ -843,6 +992,11 @@ static void btcg2900_remove(struct serdev_device *serdev)
 {
 	struct btcg2900_dev *bdev = serdev_device_get_drvdata(serdev);
 
+	if (bdev->fm_registered) {
+		misc_deregister(&bdev->fm_misc);
+		bdev->fm_registered = false;
+	}
+	skb_queue_purge(&bdev->fm_rxq);
 	if (bdev->gnss_registered) {
 		misc_deregister(&bdev->gnss_misc);
 		bdev->gnss_registered = false;

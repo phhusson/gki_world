@@ -1,0 +1,117 @@
+From: gki_world bringup <gki_world@localhost>
+Subject: [PATCH] ASoC: ab8500-codec: add IF1 I2S master playback routing for CG2900 FM radio
+
+On ST-Ericsson U8500 platforms (including Sony Xperia U / kumquat), the
+CG2900 connectivity combo's PORT_0_I2S digital FM audio output is wired
+directly to AB8500 Digital Audio Interface 1 (IF1 / DA_DATA1, SLOT24..25).
+
+Add DAPM input/clock supply and playback switches ("IF1 Headset Playback
+Switch" -> DA_IN1/2, "IF1 Speaker Playback Switch" -> DA_IN3/4) that
+configure AB8500 IF1 as a 16-bit I2S master (1-bit delay, 32 BCLK/frame,
+ENMASTGEN + ENFSBITCLK1) on PMU and gate ENFSBITCLK1 off on PMD, allowing
+zero-CPU hardware FM playback through AB8500's headset and loudspeaker
+paths. Also expose "Digital Interface IF1 To IF0 Loopback Switch"
+(AB8500_DIGIFCONF3_IF1DATOIF0AD).
+
+---
+--- a/sound/soc/codecs/ab8500-codec.c
++++ b/sound/soc/codecs/ab8500-codec.c
+@@ -313,6 +313,54 @@
+ 	SOC_DAPM_ENUM("Sidetone Right Source", dapm_enum_stfir2_in_sel),
+ };
+ 
++/* Digital Audio Interface 1 (IF1) — CG2900 FM Radio I2S input */
++static const struct snd_kcontrol_new dapm_if1_hs_switch =
++	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 0);
++static const struct snd_kcontrol_new dapm_if1_spk_switch =
++	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 0);
++
++static int ab8500_if1_event(struct snd_soc_dapm_widget *w,
++			    struct snd_kcontrol *kcontrol, int event)
++{
++	struct snd_soc_component *component =
++		snd_soc_dapm_to_component(w->dapm);
++	unsigned int conf4_mask = BIT(AB8500_DIGIFCONF4_FSYNC1P) |
++				  BIT(AB8500_DIGIFCONF4_BITCLK1P) |
++				  BIT(AB8500_DIGIFCONF4_IF1DEL) |
++				  BIT(AB8500_DIGIFCONF4_IF1FORMAT1) |
++				  BIT(AB8500_DIGIFCONF4_IF1FORMAT0) |
++				  BIT(AB8500_DIGIFCONF4_IF1WL1) |
++				  BIT(AB8500_DIGIFCONF4_IF1WL0);
++	unsigned int conf1_mask = BIT(AB8500_DIGIFCONF1_ENMASTGEN) |
++				  BIT(AB8500_DIGIFCONF1_IF1BITCLKOS1) |
++				  BIT(AB8500_DIGIFCONF1_IF1BITCLKOS0) |
++				  BIT(AB8500_DIGIFCONF1_ENFSBITCLK1);
++
++	switch (event) {
++	case SND_SOC_DAPM_PRE_PMU:
++		/* AB8500 IF1 master, 16-bit I2S, 1-bit delay, 32 BCLK/frame */
++		snd_soc_component_update_bits(component, AB8500_DIGIFCONF3,
++					      BIT(AB8500_DIGIFCONF3_IF1MASTER),
++					      BIT(AB8500_DIGIFCONF3_IF1MASTER));
++		snd_soc_component_update_bits(component, AB8500_DIGIFCONF4,
++					      conf4_mask,
++					      BIT(AB8500_DIGIFCONF4_IF1FORMAT1) |
++					      BIT(AB8500_DIGIFCONF4_IF1DEL));
++		snd_soc_component_update_bits(component, AB8500_DIGIFCONF1,
++					      conf1_mask,
++					      BIT(AB8500_DIGIFCONF1_ENMASTGEN) |
++					      BIT(AB8500_DIGIFCONF1_ENFSBITCLK1));
++		break;
++	case SND_SOC_DAPM_POST_PMD:
++		snd_soc_component_update_bits(component, AB8500_DIGIFCONF1,
++					      BIT(AB8500_DIGIFCONF1_ENFSBITCLK1),
++					      0);
++		break;
++	}
++
++	return 0;
++}
++
+ /* Vibra */
+ 
+ static const char * const enum_pwm2vibx[] = {"Audio Path", "PWM Generator"};
+@@ -682,6 +730,16 @@
+ 	SND_SOC_DAPM_MIXER("STFIR2 Volume",
+ 			SND_SOC_NOPM, 0, 0,
+ 			NULL, 0),
++
++	/* Digital Audio Interface 1 (IF1) — FM Radio I2S input */
++	SND_SOC_DAPM_INPUT("IF1 Input"),
++	SND_SOC_DAPM_SUPPLY("IF1 Clock", SND_SOC_NOPM, 0, 0,
++			    ab8500_if1_event,
++			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
++	SND_SOC_DAPM_SWITCH("IF1 Headset Playback", SND_SOC_NOPM, 0, 0,
++			    &dapm_if1_hs_switch),
++	SND_SOC_DAPM_SWITCH("IF1 Speaker Playback", SND_SOC_NOPM, 0, 0,
++			    &dapm_if1_spk_switch),
+ };
+ 
+ static const struct snd_soc_dapm_widget ab8500_dmic_dapm_widgets[] = {
+@@ -967,6 +1025,16 @@
+ 
+ 	{"DA1 Enable", NULL, "STFIR1 Volume"},
+ 	{"DA2 Enable", NULL, "STFIR2 Volume"},
++
++	/* Digital Audio Interface 1 (IF1) — FM Radio I2S input */
++	{"IF1 Input", NULL, "Main Supply"},
++	{"IF1 Input", NULL, "IF1 Clock"},
++	{"IF1 Headset Playback", "Switch", "IF1 Input"},
++	{"IF1 Speaker Playback", "Switch", "IF1 Input"},
++	{"DA_IN1", NULL, "IF1 Headset Playback"},
++	{"DA_IN2", NULL, "IF1 Headset Playback"},
++	{"DA_IN3", NULL, "IF1 Speaker Playback"},
++	{"DA_IN4", NULL, "IF1 Speaker Playback"},
+ };
+ 
+ static const struct snd_soc_dapm_route ab8500_dmic_dapm_routes[] = {
+@@ -1541,6 +1609,9 @@
+ 		1, 0),
+ 
+ 	/* Digital interface - Burst FIFO */
++	SOC_SINGLE("Digital Interface IF1 To IF0 Loopback Switch",
++		AB8500_DIGIFCONF3, AB8500_DIGIFCONF3_IF1DATOIF0AD,
++		1, 0),
+ 	SOC_SINGLE("Digital Interface 0 FIFO Enable Switch",
+ 		AB8500_DIGIFCONF3, AB8500_DIGIFCONF3_IF0BFIFOEN,
+ 		1, 0),

@@ -303,6 +303,34 @@ Cut 2.2 over `SDI1`) share a combo module:
       - Note: CG2900 is L1-only (`1575.42 MHz`) supporting GPS C/A and SBAS
         (`120..138`); GLONASS and Galileo E1 are not supported in hardware.
 
+## FM Radio (`CG2900` H:4 channel `0x08` -> `/dev/cg2900_fm` + `AB8500 IF1`)
+
+- **Kernel transport (`global/drivers/bluetooth/btcg2900/btcg2900.c`)**:
+  - Multiplexes CG2900 H:4 packet type `0x08` (`[0x08][param_len][payload]`) as
+    misc device `/dev/cg2900_fm` (`read`/`write`/`poll`, optional `debug_fm=1`).
+- **Hardware I2S audio routing (`0025-asoc-ab8500-codec-add-if1-i2s-fm-radio-support.patch`)**:
+  - On Xperia U, CG2900's `PORT_0_I2S` FM audio output is wired directly to
+    **`AB8500 IF1`** (`DA_DATA1`, `SLOT24`/`SLOT25`). `ab8500-codec` exposes
+    `IF1 Headset Playback Switch` (`DA_IN1`/`DA_IN2`) and
+    `IF1 Speaker Playback Switch` (`DA_IN3`/`DA_IN4`), configuring AB8500 `IF1`
+    as a 16-bit I2S master (`IF1MASTER=1`, `DIGIFCONF4=0x18`,
+    `ENMASTGEN | ENFSBITCLK1`, 32 BCLK/frame = 1.536 MHz @ 48 kHz) on PMU and
+    gating `ENFSBITCLK1` off on PMD for zero-CPU hardware FM playback.
+- **Standalone tool (`soc/stericsson/u8500/linux/fm/cg2900-fm-ctl.c`)**:
+  - Brings up `hci0`, enables CG2900 FM IP, uploads the 4 PG2 firmware/coeff
+    files (`R2c.2_SoC2v06_{BT_src_coeff_1.1,EXT_src_coeff_1.1,Cobra_FM_SOC2_coef,Cobra_FM_SOC2_prog}.fw`),
+    powers up RX on wired 3.5 mm headset antenna (`87.5..108.0 MHz`, 50 us
+    de-emphasis, stereo blending), scans the band, decodes live RDS (PI, PTY,
+    PS station name, RadioText), configures CG2900 PG2 `PORT_0_I2S` slave ->
+    `FM_RX_1` stream via HCI VS (`0xFD64`/`0xFD66`/`0xFD68`), and routes audio
+    through AB8500 `IF1` (`SLOT24`/`SLOT25`) to the 3.5 mm headset (or
+    loudspeaker with `--speaker`).
+  - Verified live on `BX9030V0CX`: full FM band scan detected **21 live
+    stations** across `89.90..106.70 MHz`; tuned `104.70 MHz` (`RSSI=1675`),
+    decoded live RDS (`PI=0xF213`, `PS="EUROPE 1"`, `RT="Libre Antenne"` /
+    `"Euro 1 Nuit"`), and played live FM audio audibly through the 3.5 mm
+    headset.
+
 ## Cellular Modem (`DB8500` SHRM + Phonet + `pep-gprs` + ISSW TEE)
 
 The integrated ST-Ericsson/Renesas DB8500 cellular modem (loaded by S1Boot from
@@ -694,7 +722,12 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     `plug-gpios`/`plug-enable-gpios`), 3/4-pole classification via `V-AMIC2` +
     `GPADC ACC_DET2`, and inline button detection (`ACC_DETECT_22` @ `900 mV`)
     to `ab8500-codec`, reporting both `evdev` and ALSA jack kcontrols.
-24. **CoreSight disabled in `board.dts`**:
+24. **`0025-asoc-ab8500-codec-add-if1-i2s-fm-radio-support.patch`**:
+    Adds `IF1 Headset Playback Switch` / `IF1 Speaker Playback Switch` DAPM
+    routing and 16-bit I2S master clock setup on AB8500 `IF1` (`DA_DATA1`,
+    `SLOT24`/`SLOT25`) for zero-CPU hardware CG2900 FM radio playback, plus
+    `Digital Interface IF1 To IF0 Loopback Switch`.
+25. **CoreSight disabled in `board.dts`**:
    `ptm@801ae000`, `ptm@801af000`, `funnel@801a6000`, `replicator`,
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID
