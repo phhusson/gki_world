@@ -54,7 +54,7 @@
 #define MAX77705_UIC_INT_M_INIT			0x04
 #define MAX77705_CC_INT_M_INIT			0x20
 #define MAX77705_PD_INT_M_INIT			0x00
-#define MAX77705_VDM_INT_M_INIT			0xf0
+#define MAX77705_VDM_INT_M_INIT			0x00
 
 /* REG_UIC_INT */
 #define MAX77705_UIC_INT_APCMDRES		BIT(7)
@@ -132,7 +132,20 @@
 #define MAX77705_OPCODE_GET_SRCCAP		0x31
 #define MAX77705_OPCODE_SRCCAP_REQUEST		0x32
 #define MAX77705_OPCODE_SWAP_REQUEST		0x37
+#define MAX77705_OPCODE_VDM_SET_REQ		0x48
+#define MAX77705_OPCODE_VDM_GET_RESP		0x4b
 #define MAX77705_OPCODE_SET_ALTMODE		0x55
+
+#define MAX77705_ALTMODE_ENABLE_SRC_VDM		0x03
+
+#define MAX77705_VDM_ID_DISCOVER_IDENTITY	0x01
+#define MAX77705_VDM_ID_DISCOVER_SVIDS		0x02
+#define MAX77705_VDM_ID_DISCOVER_MODES		0x03
+#define MAX77705_VDM_ID_ENTER_MODE		0x04
+#define MAX77705_VDM_ID_EXIT_MODE		0x05
+#define MAX77705_VDM_ID_ATTENTION		0x06
+#define MAX77705_VDM_ID_DP_STATUS		0x10
+#define MAX77705_VDM_ID_DP_CONFIGURE		0x11
 
 #define MAX77705_MUIC_CTRL1_AP_USB		0x09
 
@@ -170,9 +183,14 @@ struct max77705_usbc {
 	bool vbus_enabled;
 	bool pd_active;
 	bool dp_active;
+	bool dp_vdm_sent;
+	bool dp_configured;
+	u8 dp_pin_assignment;
+	u8 dp_selected_pin;
 	bool attached;
 	u8 last_cc_stat;
 	atomic_t pending_pd_msg;
+	atomic_t pending_vdm_int;
 	enum usb_role current_role;
 	enum typec_orientation current_orient;
 };
@@ -701,20 +719,214 @@ static bool max77705_usbc_handle_pd(struct max77705_usbc *usbc, u8 pd_msg)
 	return false;
 }
 
+static void max77705_usbc_send_dp_enter_mode(struct max77705_usbc *usbc)
+{
+	/* byte_data: Num_Of_VDO=1, Cmd_Type=ACK(1); vdm_header: 0xFF018104 */
+	static const u8 req[] = { 0x09, 0x04, 0x81, 0x01, 0xff };
+	int ret;
+
+	ret = max77705_usbc_opcode_cmd(usbc, MAX77705_OPCODE_VDM_SET_REQ,
+				       req, sizeof(req), NULL, 0);
+	if (ret)
+		dev_warn(usbc->dev, "failed to send DP ENTER_MODE: %d\n", ret);
+	else
+		dev_info(usbc->dev, "sent DP ENTER_MODE (0xFF01 obj1)\n");
+}
+
+static void max77705_usbc_send_dp_status(struct max77705_usbc *usbc)
+{
+	/* byte_data: Num_Of_VDO=2, Cmd_Type=ACK(1); vdm_header: 0xFF018110;
+	 * status VDO: DFP_D connected (0x1).
+	 */
+	static const u8 req[] = { 0x0a, 0x10, 0x81, 0x01, 0xff, 0x01, 0x00, 0x00, 0x00 };
+	int ret;
+
+	ret = max77705_usbc_opcode_cmd(usbc, MAX77705_OPCODE_VDM_SET_REQ,
+				       req, sizeof(req), NULL, 0);
+	if (ret)
+		dev_warn(usbc->dev, "failed to send DP STATUS_UPDATE: %d\n", ret);
+	else
+		dev_info(usbc->dev, "sent DP STATUS_UPDATE (DFP_D connected)\n");
+}
+
+static void max77705_usbc_send_dp_configure(struct max77705_usbc *usbc, u8 pin_mask)
+{
+	/* byte_data: Num_Of_VDO=2, Cmd_Type=ACK(1); vdm_header: 0xFF018111;
+	 * config VDO: UFP_D(0x2) | DP_v1.3(0x4) = 0x06, DFP_D pin assignment in byte 1.
+	 */
+	u8 req[] = { 0x0a, 0x11, 0x81, 0x01, 0xff, 0x06, pin_mask, 0x00, 0x00 };
+	int ret;
+
+	ret = max77705_usbc_opcode_cmd(usbc, MAX77705_OPCODE_VDM_SET_REQ,
+				       req, sizeof(req), NULL, 0);
+	if (ret)
+		dev_warn(usbc->dev, "failed to send DP CONFIGURE (pin=0x%02x): %d\n",
+			 pin_mask, ret);
+	else
+		dev_info(usbc->dev, "sent DP CONFIGURE (pin=0x%02x %s)\n",
+			 pin_mask, pin_mask == 0x08 ? "D (2-lane+USB3)" :
+			 pin_mask == 0x04 ? "C (4-lane)" : "other");
+}
+
+static void max77705_usbc_parse_dp_status(struct max77705_usbc *usbc,
+					  const u8 *buf, const char *name)
+{
+	u32 status = get_unaligned_le32(&buf[8]);
+	bool connected = (status & 0x03) != 0;
+	bool multi_func = !!(status & BIT(4));
+	bool hpd = !!(status & BIT(7));
+	bool hpd_irq = !!(status & BIT(8));
+
+	dev_info(usbc->dev,
+		 "%s: status=0x%08x conn=%d multi=%d hpd=%d irq=%d\n",
+		 name, status, connected, multi_func, hpd, hpd_irq);
+
+	if (connected && !usbc->dp_configured && usbc->dp_pin_assignment) {
+		u8 pin = 0;
+
+		if (multi_func && (usbc->dp_pin_assignment & 0x08))
+			pin = 0x08; /* Pin D: 2-lane DP + USB3 */
+		else if (usbc->dp_pin_assignment & 0x04)
+			pin = 0x04; /* Pin C: 4-lane DP */
+		else if (usbc->dp_pin_assignment & 0x08)
+			pin = 0x08;
+
+		if (pin) {
+			usbc->dp_selected_pin = pin;
+			usbc->dp_configured = true;
+			max77705_usbc_send_dp_configure(usbc, pin);
+		}
+	}
+}
+
+static void max77705_usbc_read_vdm_resp(struct max77705_usbc *usbc, u8 id,
+					const char *name)
+{
+	u8 buf[31] = {};
+	u32 vdm_hdr;
+	u16 svid;
+	int ret;
+
+	ret = max77705_usbc_opcode_cmd(usbc, MAX77705_OPCODE_VDM_GET_RESP,
+				       &id, 1, buf, sizeof(buf));
+	if (ret) {
+		dev_warn(usbc->dev, "VDM %s (0x%02x) read failed: %d\n",
+			 name, id, ret);
+		return;
+	}
+
+	dev_info(usbc->dev, "VDM %s (0x%02x): %*ph\n", name, id, 24, buf);
+
+	vdm_hdr = get_unaligned_le32(&buf[4]);
+	svid = vdm_hdr >> 16;
+
+	switch (id) {
+	case MAX77705_VDM_ID_DISCOVER_MODES:
+		if (svid == 0xff01) {
+			u32 caps = get_unaligned_le32(&buf[8]);
+
+			usbc->dp_pin_assignment = (caps >> 8) & 0xff;
+			dev_info(usbc->dev,
+				 "DP caps=0x%08x pins=0x%02x (C=%d D=%d)\n",
+				 caps, usbc->dp_pin_assignment,
+				 !!(usbc->dp_pin_assignment & 0x04),
+				 !!(usbc->dp_pin_assignment & 0x08));
+			if (usbc->dp_pin_assignment)
+				max77705_usbc_send_dp_enter_mode(usbc);
+		}
+		break;
+	case MAX77705_VDM_ID_ENTER_MODE:
+		if (svid == 0xff01 && ((vdm_hdr >> 6) & 0x3) == 1) {
+			dev_info(usbc->dev, "DisplayPort ENTER_MODE ACK\n");
+			max77705_usbc_send_dp_status(usbc);
+		}
+		break;
+	case MAX77705_VDM_ID_DP_STATUS:
+		if (svid == 0xff01)
+			max77705_usbc_parse_dp_status(usbc, buf, "DP_STATUS");
+		break;
+	case MAX77705_VDM_ID_ATTENTION:
+		if (svid == 0xff01)
+			max77705_usbc_parse_dp_status(usbc, buf, "DP_ATTENTION");
+		break;
+	case MAX77705_VDM_ID_DP_CONFIGURE:
+		if (svid == 0xff01 && ((vdm_hdr >> 6) & 0x3) == 1) {
+			usbc->dp_active = true;
+			dev_info(usbc->dev,
+				 "DisplayPort Alt Mode CONFIGURED (pin=0x%02x)\n",
+				 usbc->dp_selected_pin);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+static void max77705_usbc_handle_vdm(struct max77705_usbc *usbc, unsigned int vdm_int)
+{
+	if (vdm_int & BIT(0))
+		max77705_usbc_read_vdm_resp(usbc, MAX77705_VDM_ID_DISCOVER_IDENTITY, "DISCOVER_ID");
+	if (vdm_int & BIT(1))
+		max77705_usbc_read_vdm_resp(usbc, MAX77705_VDM_ID_DISCOVER_SVIDS, "DISCOVER_SVIDS");
+	if (vdm_int & BIT(2))
+		max77705_usbc_read_vdm_resp(usbc, MAX77705_VDM_ID_DISCOVER_MODES, "DISCOVER_MODES");
+	if (vdm_int & BIT(3))
+		max77705_usbc_read_vdm_resp(usbc, MAX77705_VDM_ID_ENTER_MODE, "ENTER_MODE");
+	if (vdm_int & BIT(4))
+		max77705_usbc_read_vdm_resp(usbc, MAX77705_VDM_ID_EXIT_MODE, "EXIT_MODE");
+	if (vdm_int & BIT(5))
+		max77705_usbc_read_vdm_resp(usbc, MAX77705_VDM_ID_ATTENTION, "ATTENTION");
+	if (vdm_int & BIT(6))
+		max77705_usbc_read_vdm_resp(usbc, MAX77705_VDM_ID_DP_STATUS, "DP_STATUS");
+	if (vdm_int & BIT(7))
+		max77705_usbc_read_vdm_resp(usbc, MAX77705_VDM_ID_DP_CONFIGURE, "DP_CONFIGURE");
+}
+
+static void max77705_usbc_send_discover_id(struct max77705_usbc *usbc)
+{
+	/* byte_data: Num_Of_VDO=1, Cmd_Type=ACK(1); vdm_header: 0xFF008001 */
+	static const u8 req[] = { 0x09, 0x01, 0x80, 0x00, 0xff };
+	int ret;
+
+	ret = max77705_usbc_opcode_cmd(usbc, MAX77705_OPCODE_VDM_SET_REQ,
+				       req, sizeof(req), NULL, 0);
+	if (ret)
+		dev_warn(usbc->dev, "failed to send VDM DISCOVER_IDENTITY: %d\n", ret);
+	else
+		dev_info(usbc->dev, "sent VDM DISCOVER_IDENTITY\n");
+}
+
 static void max77705_usbc_state_work(struct work_struct *work)
 {
 	struct max77705_usbc *usbc = container_of(work, struct max77705_usbc, state_work);
 	int pd_msg = atomic_xchg(&usbc->pending_pd_msg, 0);
+	int vdm_int = atomic_xchg(&usbc->pending_vdm_int, 0);
 	bool refresh_pd_caps = false;
 
 	if (pd_msg)
 		refresh_pd_caps = max77705_usbc_handle_pd(usbc, pd_msg);
 
+	if (vdm_int)
+		max77705_usbc_handle_vdm(usbc, vdm_int);
+
 	max77705_usbc_sync_state(usbc, false);
+
+	if (!usbc->attached) {
+		usbc->dp_vdm_sent = false;
+		usbc->dp_configured = false;
+		usbc->dp_pin_assignment = 0;
+		usbc->dp_selected_pin = 0;
+		usbc->dp_active = false;
+	}
 
 	if ((refresh_pd_caps || (usbc->pd_active && !usbc->partner_src_caps)) &&
 	    usbc->partner)
 		max77705_usbc_read_pd_caps(usbc);
+
+	if (usbc->pd_active && usbc->current_role == USB_ROLE_HOST && !usbc->dp_vdm_sent) {
+		usbc->dp_vdm_sent = true;
+		max77705_usbc_send_discover_id(usbc);
+	}
 }
 
 static irqreturn_t max77705_usbc_irq(int irq, void *data)
@@ -744,7 +956,10 @@ static irqreturn_t max77705_usbc_irq(int irq, void *data)
 			atomic_set(&usbc->pending_pd_msg, pd_msg);
 	}
 
-	if (cc_int || (pd_int & (MAX77705_PD_INT_PDMSG | MAX77705_PD_INT_DATAROLE)) ||
+	if (vdm_int)
+		atomic_or(vdm_int, &usbc->pending_vdm_int);
+
+	if (cc_int || vdm_int || (pd_int & (MAX77705_PD_INT_PDMSG | MAX77705_PD_INT_DATAROLE)) ||
 	    (uic_int & (MAX77705_UIC_INT_VBUSDET | MAX77705_UIC_INT_CHGTYP)))
 		schedule_work(&usbc->state_work);
 
@@ -887,6 +1102,18 @@ static int max77705_usbc_probe(struct i2c_client *i2c)
 	regmap_write(usbc->regmap, MAX77705_USBC_REG_CC_INT_M, MAX77705_CC_INT_M_INIT);
 	regmap_write(usbc->regmap, MAX77705_USBC_REG_PD_INT_M, MAX77705_PD_INT_M_INIT);
 	regmap_write(usbc->regmap, MAX77705_USBC_REG_VDM_INT_M, MAX77705_VDM_INT_M_INIT);
+
+	/* Enable SRCCAP + VDM / DisplayPort Alt Mode in USBC MCU */
+	{
+		u8 mode = MAX77705_ALTMODE_ENABLE_SRC_VDM;
+		int alt_ret = max77705_usbc_opcode_cmd(usbc, MAX77705_OPCODE_SET_ALTMODE,
+						       &mode, 1, NULL, 0);
+		if (alt_ret)
+			dev_warn(dev, "failed to enable altmode (0x55=0x%02x): %d\n",
+				 mode, alt_ret);
+		else
+			dev_info(dev, "enabled altmode (0x55=0x%02x)\n", mode);
+	}
 
 	/* Sync initial attachment state (e.g. USB cable already plugged at boot) */
 	max77705_usbc_sync_state(usbc, true);

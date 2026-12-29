@@ -225,6 +225,12 @@
 	dr_mode = "otg";
 	usb-role-switch;
 	role-switch-default-mode = "peripheral";
+	phys = <&usbdrd_phy 0>, <&usbdrd_phy 1>;
+	phy-names = "usb2-phy", "usb3-phy";
+	maximum-speed = "super-speed";
+	snps,u1u2_exitfail_quirk;
+	snps,ux_exit_in_px_quirk;
+	snps,elastic_buf_mode_quirk;
 
 	port {
 		usbdrd_dwc3_role_switch: endpoint {
@@ -234,7 +240,25 @@
 };
 
 &usbdrd_phy {
+	reg = <0x10b00000 0x200>,
+	      <0x10ae0000 0x2800>,
+	      <0x10af0000 0x800>;
+	reg-names = "phy", "pma", "pcs";
+	clocks = <&cmu_fsys0a CLK_GOUT_FSYS0A_USB31DRD_ACLK_PHYCTRL>,
+		 <&oscclk>,
+		 <&cmu_fsys0a CLK_GOUT_FSYS0A_USB31DRD_ACLK_BUS_PHYCTRL>,
+		 <&cmu_fsys0a CLK_GOUT_FSYS0A_USB31DRD_I_USBPCS_APB_CLK>,
+		 <&cmu_fsys0a CLK_GOUT_FSYS0A_USB31DRD_I_USBDPPHY_SCL_APB_PCLK>,
+		 <&cmu_fsys0a CLK_GOUT_FSYS0A_USB31DRD_I_USBDPPHY_REF_SOC_PLL>;
+	clock-names = "phy", "ref", "ctrl_aclk", "ctrl_pclk", "scl_pclk", "ref_pll";
+	orientation-switch;
 	status = "okay";
+
+	port {
+		usbdrd_phy_orien_sw: endpoint {
+			remote-endpoint = <&usbc0_orien_sw>;
+		};
+	};
 };
 
 /*
@@ -1596,9 +1620,22 @@
 			data-role = "dual";
 			try-power-role = "sink";
 
-			port {
-				usbc0_role_sw: endpoint {
-					remote-endpoint = <&usbdrd_dwc3_role_switch>;
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					usbc0_role_sw: endpoint {
+						remote-endpoint = <&usbdrd_dwc3_role_switch>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					usbc0_orien_sw: endpoint {
+						remote-endpoint = <&usbdrd_phy_orien_sw>;
+					};
 				};
 			};
 		};
@@ -2421,4 +2458,14 @@
 
 &gdc {
 	status = "okay";
+};
+
+/*
+ * The 2ndstage bootloader arms watchdog_cl0 (0x10050000) for 60 s before
+ * bootm.  Keep s3c2410_wdt unbound so it does not call s3c2410wdt_stop()
+ * on probe (when tmr_atboot=0) and disarm the boot watchdog during hangs.
+ * Userspace init maps 0x10050000 via /dev/mem and only pets on host beats.
+ */
+&watchdog_cl0 {
+	status = "disabled";
 };
