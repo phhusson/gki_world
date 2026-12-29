@@ -1,9 +1,10 @@
 From: gki_world <gki_world@local>
-Subject: [PATCH] backlight: add ams AS3676 I2C LCD backlight and 12-channel RGB LED driver
+Subject: [PATCH] backlight: add ams AS3676 I2C LCD backlight, 12-channel RGB LED, and IIO ALS driver
 
 Add an I2C driver for the ams AS3676 step-up DCDC + CURR6 LCD backlight
-(DCDC_CTRL1=0xc2, DCDC_CTRL2=0x8c) and all 12 RGB LED channels (notification
-RGB + 3-zone illumination bar) used on Sony Xperia U (ST25i / kumquat) at
+(DCDC_CTRL1=0xc2, DCDC_CTRL2=0x8c), all 12 RGB LED channels (notification
+RGB + 3-zone illumination bar), and the GPIO2/LIGHT 10-bit ADC ambient
+light sensor (IIO_LIGHT) used on Sony Xperia U (ST25i / kumquat) at
 I2C2 0x40.
 
 Signed-off-by: gki_world <gki_world@local>
@@ -39,10 +40,10 @@ index dfbb169bf..438e884c2 100644
  obj-$(CONFIG_BACKLIGHT_LED)		+= led_bl.o
 diff --git a/drivers/video/backlight/as3676_bl.c b/drivers/video/backlight/as3676_bl.c
 new file mode 100644
-index 000000000..32ddc1955
+index 000000000..7a0f6d3f1
 --- /dev/null
 +++ b/drivers/video/backlight/as3676_bl.c
-@@ -0,0 +1,426 @@
+@@ -0,0 +1,604 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ams AS3676 I2C LCD backlight and 12-channel RGB LED driver.
@@ -53,19 +54,23 @@ index 000000000..32ddc1955
 + */
 +
 +#include <linux/backlight.h>
++#include <linux/delay.h>
 +#include <linux/i2c.h>
++#include <linux/iio/iio.h>
 +#include <linux/leds.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/of.h>
 +
 +#define AS3676_REG_CONTROL		0x00
++#define AS3676_CTRL_LDO_ON		BIT(0)
 +#define AS3676_CTRL_DCDC_ON		BIT(3)
 +
 +#define AS3676_REG_CURR12_CTRL		0x01
 +#define AS3676_REG_CURR_RGB_CTRL	0x02
 +#define AS3676_REG_CURR3_CTRL		0x03
 +#define AS3676_REG_CURR4_CTRL		0x04
++#define AS3676_REG_LDO_VOLTAGE		0x07
 +
 +#define AS3676_REG_CURR1_CURRENT	0x09
 +#define AS3676_REG_CURR2_CURRENT	0x0a
@@ -76,6 +81,8 @@ index 000000000..32ddc1955
 +#define AS3676_REG_CURR42_CURRENT	0x14
 +#define AS3676_REG_CURR43_CURRENT	0x15
 +#define AS3676_REG_PATTERN_CTRL		0x18
++#define AS3676_REG_GPIO_CTRL		0x1e
++#define AS3676_GPIO_CTRL_ALS		0xc0 /* GPIO1 dig-in, GPIO2 analog-in */
 +#define AS3676_REG_DCDC_CTRL1		0x21
 +#define AS3676_REG_DCDC_CTRL2		0x22
 +#define AS3676_DCDC_CTRL1_DEFAULT	0xc2
@@ -84,6 +91,11 @@ index 000000000..32ddc1955
 +#define AS3676_CP_AUTO_ON		BIT(6)
 +#define AS3676_REG_CP_MODE_SW1		0x24
 +#define AS3676_REG_CP_MODE_SW2		0x25
++#define AS3676_REG_ADC_CTRL		0x26
++#define AS3676_ADC_START_GPIO2		0x80 /* Start conversion on GPIO2/LIGHT */
++#define AS3676_REG_ADC_MSB		0x27
++#define AS3676_ADC_MSB_BUSY		BIT(7)
++#define AS3676_REG_ADC_LSB		0x28
 +#define AS3676_REG_CURR6_CURRENT	0x2f
 +#define AS3676_REG_ASIC_ID1		0x3e
 +#define AS3676_REG_ASIC_ID2		0x3f
@@ -91,6 +103,15 @@ index 000000000..32ddc1955
 +#define AS3676_REG_CURR31_CURRENT	0x41
 +#define AS3676_REG_CURR32_CURRENT	0x42
 +#define AS3676_REG_CURR33_CURRENT	0x43
++#define AS3676_REG_ALS_CTRL		0x90
++
++#define AS3676_LDO_MIN_UV		1800000
++#define AS3676_LDO_STEP_UV		50000
++#define AS3676_LDO_DEFAULT_UV		2800000
++#define AS3676_LDO_MAX_STEP		31
++/* 5.75 lux per 8-bit filtered count (gain=1/4) => 1.4375 lux per 10-bit ADC LSB */
++#define AS3676_ALS_SCALE_INT		1
++#define AS3676_ALS_SCALE_MICRO		437500
 +
 +#define AS3676_ASIC_ID1_EXPECTED	0xae
 +#define AS3676_MAX_BRIGHTNESS		255
@@ -360,6 +381,159 @@ index 000000000..32ddc1955
 +	return 0;
 +}
 +
++#if IS_ENABLED(CONFIG_IIO)
++struct as3676_als {
++	struct as3676_chip *chip;
++};
++
++static int as3676_adc_read_gpio2_locked(struct as3676_chip *chip)
++{
++	int ret, msb, lsb, i;
++
++	ret = i2c_smbus_write_byte_data(chip->client, AS3676_REG_ADC_CTRL,
++					AS3676_ADC_START_GPIO2);
++	if (ret < 0)
++		return ret;
++
++	for (i = 0; i < 50; i++) {
++		msb = i2c_smbus_read_byte_data(chip->client, AS3676_REG_ADC_MSB);
++		if (msb < 0)
++			return msb;
++		if (!(msb & AS3676_ADC_MSB_BUSY))
++			break;
++		usleep_range(50, 100);
++	}
++	if (msb & AS3676_ADC_MSB_BUSY)
++		return -ETIMEDOUT;
++
++	lsb = i2c_smbus_read_byte_data(chip->client, AS3676_REG_ADC_LSB);
++	if (lsb < 0)
++		return lsb;
++
++	return ((msb & 0x7f) << 3) | (lsb & 0x07);
++}
++
++static int as3676_als_read_raw(struct iio_dev *indio_dev,
++			       struct iio_chan_spec const *chan,
++			       int *val, int *val2, long mask)
++{
++	struct as3676_als *als = iio_priv(indio_dev);
++	struct as3676_chip *chip = als->chip;
++	int ret;
++
++	if (chan->type != IIO_LIGHT)
++		return -EINVAL;
++
++	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++		mutex_lock(&chip->lock);
++		ret = as3676_modify_reg(chip->client, AS3676_REG_CONTROL,
++					AS3676_CTRL_LDO_ON, AS3676_CTRL_LDO_ON);
++		if (!ret) {
++			/* Photodiode + LDO settles completely within 20 ms */
++			msleep(25);
++			ret = as3676_adc_read_gpio2_locked(chip);
++		}
++		as3676_modify_reg(chip->client, AS3676_REG_CONTROL,
++				  AS3676_CTRL_LDO_ON, 0);
++		/*
++		 * Trigger a dummy ADC conversion after disabling the ALS LDO
++		 * to avoid residual quiescent current (per Sony leds-as3676).
++		 */
++		as3676_adc_read_gpio2_locked(chip);
++		mutex_unlock(&chip->lock);
++		if (ret < 0)
++			return ret;
++		*val = ret;
++		return IIO_VAL_INT;
++
++	case IIO_CHAN_INFO_SCALE:
++		*val = AS3676_ALS_SCALE_INT;
++		*val2 = AS3676_ALS_SCALE_MICRO;
++		return IIO_VAL_INT_PLUS_MICRO;
++
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct iio_chan_spec as3676_als_channels[] = {
++	{
++		.type = IIO_LIGHT,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
++				      BIT(IIO_CHAN_INFO_SCALE),
++	},
++};
++
++static const struct iio_info as3676_als_info = {
++	.read_raw = as3676_als_read_raw,
++};
++
++static int as3676_probe_als(struct as3676_chip *chip)
++{
++	struct device *dev = &chip->client->dev;
++	struct iio_dev *indio_dev;
++	struct as3676_als *als;
++	u32 ldo_uv = AS3676_LDO_DEFAULT_UV;
++	u8 ldo_reg;
++	int ret;
++
++	if (!of_property_read_bool(dev->of_node, "ams,als-enabled"))
++		return 0;
++
++	of_property_read_u32(dev->of_node, "ams,als-ldo-microvolt", &ldo_uv);
++	if (ldo_uv < AS3676_LDO_MIN_UV)
++		ldo_uv = AS3676_LDO_MIN_UV;
++	ldo_reg = min_t(u32, (ldo_uv - AS3676_LDO_MIN_UV) / AS3676_LDO_STEP_UV,
++			AS3676_LDO_MAX_STEP);
++
++	mutex_lock(&chip->lock);
++	ret = i2c_smbus_write_byte_data(chip->client, AS3676_REG_LDO_VOLTAGE,
++					ldo_reg);
++	if (!ret)
++		ret = i2c_smbus_write_byte_data(chip->client,
++						AS3676_REG_GPIO_CTRL,
++						AS3676_GPIO_CTRL_ALS);
++	if (!ret)
++		ret = i2c_smbus_write_byte_data(chip->client,
++						AS3676_REG_ALS_CTRL, 0x00);
++	if (!ret)
++		ret = as3676_modify_reg(chip->client, AS3676_REG_CONTROL,
++					AS3676_CTRL_LDO_ON, 0);
++	if (!ret)
++		as3676_adc_read_gpio2_locked(chip);
++	mutex_unlock(&chip->lock);
++	if (ret < 0)
++		return ret;
++
++	indio_dev = devm_iio_device_alloc(dev, sizeof(*als));
++	if (!indio_dev)
++		return -ENOMEM;
++
++	als = iio_priv(indio_dev);
++	als->chip = chip;
++
++	indio_dev->name = "as3676-als";
++	indio_dev->modes = INDIO_DIRECT_MODE;
++	indio_dev->info = &as3676_als_info;
++	indio_dev->channels = as3676_als_channels;
++	indio_dev->num_channels = ARRAY_SIZE(as3676_als_channels);
++
++	ret = devm_iio_device_register(dev, indio_dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to register ALS IIO device\n");
++
++	dev_info(dev, "registered AS3676 ALS (GPIO2/LIGHT, LDO=%u mV)\n",
++		 (AS3676_LDO_MIN_UV + ldo_reg * AS3676_LDO_STEP_UV) / 1000);
++	return 0;
++}
++#else
++static int as3676_probe_als(struct as3676_chip *chip)
++{
++	return 0;
++}
++#endif
++
 +static int as3676_bl_probe(struct i2c_client *client)
 +{
 +	struct device *dev = &client->dev;
@@ -426,6 +600,10 @@ index 000000000..32ddc1955
 +	if (ret)
 +		return ret;
 +
++	ret = as3676_probe_als(chip);
++	if (ret)
++		return ret;
++
 +	return 0;
 +}
 +
@@ -441,6 +619,7 @@ index 000000000..32ddc1955
 +					  chip->leds[i].on_charge_pump, 0);
 +	as3676_set_channel_locked(chip, AS3676_CH_BACKLIGHT,
 +				  chip->bl_max_current_ua, false, 0);
++	as3676_modify_reg(client, AS3676_REG_CONTROL, AS3676_CTRL_LDO_ON, 0);
 +	mutex_unlock(&chip->lock);
 +}
 +

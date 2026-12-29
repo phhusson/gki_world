@@ -135,8 +135,18 @@ bring up the full AB8500 battery management stack (`ab8500_charger`, `ab8500_fg`
 
 ## Sensors (`I2C2` / `i2c@80128000`)
 
-All three Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
+All four Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
 
+- **ams AS3676 Ambient Light Sensor (ALS)** (`2-0040`,
+  `device/sony/kumquat/linux/patches/0002-backlight-as3676-lcd-backlight.patch`,
+  `ams,als-enabled`, `ams,als-ldo-microvolt = <2800000>`): exposes `as3676-als`
+  (`IIO_LIGHT`: `in_illuminance_raw` 10-bit `0..1023` on `GPIO2/LIGHT` ADC
+  channel 0, `in_illuminance_scale = 1.437500` lux/LSB matching Sony's stock
+  `libals.so`). Powers the internal 2.8 V LDO on demand (`25 ms` settling) and
+  powers it down with a dummy ADC conversion after each read for zero idle
+  current. Verified live: ambient `raw = 40..42` (~`58 lux`) -> covered dark
+  `raw = 0` (`0 lux`) -> bright light `raw = 329` (~`473 lux`) -> clean return
+  to `raw = 40`.
 - **ST LSM303DLHC 3-axis Accelerometer** (`2-0019`, `"st,lsm303dlhc-accel"`,
   mainline `CONFIG_IIO_ST_ACCEL_I2C_3AXIS=y`, `vdd` = `ab8500_ldo_aux1_reg`,
   `vddio` = `db8500_vsmps2_reg`): exposes `iio:device0` (`lsm303dlhc_accel`,
