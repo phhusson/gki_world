@@ -154,6 +154,6 @@ int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	qmi_call(0x0b, 0x002f, NULL, 0, 2000, "UIM_CARD_STATUS");
-	qmi_call(0x03, 0x0021, NULL, 0, 30000, "NAS_NETWORK_SCAN");
+	qmi_call(0x03, 0x0021, NULL, 0, 120000, "NAS_NETWORK_SCAN");
 	return 0;
 }
