@@ -1578,7 +1578,6 @@ int main(int argc, char **argv)
 		}
 		if (max_frames > 0 && decoded >= max_frames)
 			break;
-		usleep(20000);
 	}
 
 	CM_PushEventWithSize_t ev2 = { .in = { b_start.out.host2mpcId, 0, 0, 2 } };
