@@ -132,6 +132,9 @@
 #define MAX77705_OPCODE_GET_SRCCAP		0x31
 #define MAX77705_OPCODE_SRCCAP_REQUEST		0x32
 #define MAX77705_OPCODE_SWAP_REQUEST		0x37
+#define MAX77705_OPCODE_APDO_SRCCAP_REQUEST	0x3a
+#define MAX77705_OPCODE_GET_PPS_STATUS		0x3b
+#define MAX77705_OPCODE_SET_PPS			0x3c
 #define MAX77705_OPCODE_VDM_SET_REQ		0x48
 #define MAX77705_OPCODE_VDM_GET_RESP		0x4b
 #define MAX77705_OPCODE_SET_ALTMODE		0x55
@@ -733,22 +736,6 @@ static void max77705_usbc_send_dp_enter_mode(struct max77705_usbc *usbc)
 		dev_info(usbc->dev, "sent DP ENTER_MODE (0xFF01 obj1)\n");
 }
 
-static void max77705_usbc_send_dp_status(struct max77705_usbc *usbc)
-{
-	/* byte_data: Num_Of_VDO=2, Cmd_Type=ACK(1); vdm_header: 0xFF018110;
-	 * status VDO: DFP_D connected (0x1).
-	 */
-	static const u8 req[] = { 0x0a, 0x10, 0x81, 0x01, 0xff, 0x01, 0x00, 0x00, 0x00 };
-	int ret;
-
-	ret = max77705_usbc_opcode_cmd(usbc, MAX77705_OPCODE_VDM_SET_REQ,
-				       req, sizeof(req), NULL, 0);
-	if (ret)
-		dev_warn(usbc->dev, "failed to send DP STATUS_UPDATE: %d\n", ret);
-	else
-		dev_info(usbc->dev, "sent DP STATUS_UPDATE (DFP_D connected)\n");
-}
-
 static void max77705_usbc_send_dp_configure(struct max77705_usbc *usbc, u8 pin_mask)
 {
 	/* byte_data: Num_Of_VDO=2, Cmd_Type=ACK(1); vdm_header: 0xFF018111;
@@ -838,7 +825,16 @@ static void max77705_usbc_read_vdm_resp(struct max77705_usbc *usbc, u8 id,
 	case MAX77705_VDM_ID_ENTER_MODE:
 		if (svid == 0xff01 && ((vdm_hdr >> 6) & 0x3) == 1) {
 			dev_info(usbc->dev, "DisplayPort ENTER_MODE ACK\n");
-			max77705_usbc_send_dp_status(usbc);
+			if (!usbc->dp_configured && usbc->dp_pin_assignment) {
+				u8 pin = (usbc->dp_pin_assignment & 0x08) ? 0x08 :
+					 (usbc->dp_pin_assignment & 0x04) ? 0x04 : 0;
+
+				if (pin) {
+					usbc->dp_selected_pin = pin;
+					usbc->dp_configured = true;
+					max77705_usbc_send_dp_configure(usbc, pin);
+				}
+			}
 		}
 		break;
 	case MAX77705_VDM_ID_DP_STATUS:
@@ -1012,6 +1008,63 @@ static const struct typec_operations max77705_usbc_ops = {
 	.try_role = max77705_usbc_try_role,
 };
 
+static ssize_t pps_request_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct max77705_usbc *usbc = dev_get_drvdata(dev);
+	unsigned int pdo = 0, mv = 0, ma = 0;
+	u8 wdata[4], rdata[2] = {};
+	int n, ret;
+
+	n = sscanf(buf, "%u %u %u", &pdo, &mv, &ma);
+	if (n == 1 && pdo == 0) {
+		wdata[0] = 0;
+		ret = max77705_usbc_opcode_cmd(usbc, MAX77705_OPCODE_SET_PPS,
+					       wdata, 1, rdata, sizeof(rdata));
+		dev_info(dev, "PPS disable: ret=%d resp=%*ph\n", ret, 2, rdata);
+		return ret ? ret : count;
+	}
+	if (n != 3 || mv < 3300 || mv > 21000 || ma < 50 || ma > 5000)
+		return -EINVAL;
+
+	/* Enable PPS in USBC MCU first (OPCODE_SET_PPS 0x3c) */
+	wdata[0] = 0x01;
+	wdata[1] = (mv / 20) & 0xff;
+	wdata[2] = ((mv / 20) >> 8) & 0xff;
+	wdata[3] = (ma / 50) & 0x7f;
+	ret = max77705_usbc_opcode_cmd(usbc, MAX77705_OPCODE_SET_PPS,
+				       wdata, sizeof(wdata), rdata, sizeof(rdata));
+	dev_info(dev, "PPS enable %umV/%umA: ret=%d resp=%*ph\n",
+		 mv, ma, ret, 2, rdata);
+	if (ret)
+		return ret;
+
+	wdata[0] = pdo & 0xff;
+	ret = max77705_usbc_opcode_cmd(usbc, MAX77705_OPCODE_APDO_SRCCAP_REQUEST,
+				       wdata, sizeof(wdata), rdata, sizeof(rdata));
+	dev_info(dev, "PPS request PDO%u %umV/%umA: ret=%d resp=%*ph\n",
+		 pdo, mv, ma, ret, 2, rdata);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(pps_request);
+
+static ssize_t pps_status_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct max77705_usbc *usbc = dev_get_drvdata(dev);
+	u8 rdata[8] = {};
+	int ret;
+
+	ret = max77705_usbc_opcode_cmd(usbc, MAX77705_OPCODE_GET_PPS_STATUS,
+				       NULL, 0, rdata, sizeof(rdata));
+	if (ret)
+		return ret;
+
+	return sysfs_emit(buf, "raw: %*ph\n", (int)sizeof(rdata), rdata);
+}
+static DEVICE_ATTR_RO(pps_status);
+
 static int max77705_usbc_probe(struct i2c_client *i2c)
 {
 	struct device *dev = &i2c->dev;
@@ -1117,6 +1170,10 @@ static int max77705_usbc_probe(struct i2c_client *i2c)
 
 	/* Sync initial attachment state (e.g. USB cable already plugged at boot) */
 	max77705_usbc_sync_state(usbc, true);
+
+	dev_set_drvdata(dev, usbc);
+	device_create_file(dev, &dev_attr_pps_request);
+	device_create_file(dev, &dev_attr_pps_status);
 
 	dev_info(dev, "MAX77705 USBC ready (hw=0x%02x fw=0x%02x.%u vbus=%s)\n",
 		 hw_rev, fw_rev, fw_minor & 0x7, usbc->vbus ? "yes" : "no");
