@@ -1,8 +1,147 @@
 diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
-index 236934a00..39fd51cd6 100644
+index 236934a00..165131958 100644
 --- a/drivers/media/platform/qcom/venus/core.c
 +++ b/drivers/media/platform/qcom/venus/core.c
-@@ -428,6 +428,7 @@ static int venus_reserve_iova_region(struct device *dev, struct dma_iova_state *
+@@ -425,9 +425,146 @@ static int venus_reserve_iova_region(struct device *dev, struct dma_iova_state *
+ 	return ret;
+ }
+ 
++static int venus_secure_cb_probe(struct platform_device *pdev)
++{
++	dev_dbg(&pdev->dev, "\n");
++	return 0;
++}
++
++static const struct of_device_id venus_secure_cb_of_match[] = {
++	{ .compatible = "qcom,venus-secure-cb" },
++	{ }
++};
++
++static struct platform_driver venus_secure_cb_driver = {
++	.probe = venus_secure_cb_probe,
++	.driver = {
++		.name = "qcom-venus-secure-cb",
++		.of_match_table = venus_secure_cb_of_match,
++	},
++};
++
++static void venus_deinit_secure_cbs(struct venus_core *core)
++{
++	unsigned int i;
++
++	for (i = 0; i < VENUS_SEC_CB_MAX; i++) {
++		struct venus_sec_cb *cb = &core->sec_cb[i];
++
++		if (!cb->dev)
++			continue;
++		if (cb->iova_state)
++			venus_unreserve_iova_region(cb->dev, cb->iova_state);
++		put_device(cb->dev);
++		memset(cb, 0, sizeof(*cb));
++	}
++}
++
++static int venus_init_secure_cbs(struct venus_core *core)
++{
++	struct device_node *child;
++	int ret = 0;
++
++	for_each_child_of_node(core->dev->of_node, child) {
++		const char *label;
++		struct platform_device *pdev;
++		struct venus_sec_cb *cb;
++		struct device *dev;
++		u32 pool[2], buffer_types, vmid = 0;
++		int idx;
++
++		if (!of_device_is_compatible(child, "qcom,venus-secure-cb"))
++			continue;
++
++		if (of_property_read_string(child, "label", &label)) {
++			dev_err(core->dev, "secure cb without label\n");
++			ret = -EINVAL;
++			goto err;
++		}
++		if (!strcmp(label, "venus_sec_bitstream"))
++			idx = VENUS_SEC_CB_BITSTREAM;
++		else if (!strcmp(label, "venus_sec_pixel"))
++			idx = VENUS_SEC_CB_PIXEL;
++		else if (!strcmp(label, "venus_sec_non_pixel"))
++			idx = VENUS_SEC_CB_NON_PIXEL;
++		else {
++			dev_warn(core->dev, "unknown secure cb label %s\n", label);
++			continue;
++		}
++
++		if (of_property_read_u32_array(child, "qcom,virtual-addr-pool",
++					       pool, 2)) {
++			dev_err(core->dev, "%s: missing virtual-addr-pool\n",
++				label);
++			ret = -EINVAL;
++			goto err;
++		}
++		if (of_property_read_u32(child, "qcom,buffer-types", &buffer_types))
++			buffer_types = 0;
++		of_property_read_u32(child, "qcom,iommu-vmid", &vmid);
++
++		pdev = of_find_device_by_node(child);
++		if (!pdev) {
++			dev_err(core->dev, "%s: platform device not found\n", label);
++			ret = -ENODEV;
++			goto err;
++		}
++		dev = &pdev->dev;
++		cb = &core->sec_cb[idx];
++		if (cb->dev) {
++			dev_warn(core->dev, "%s: duplicate secure cb\n", label);
++			put_device(dev);
++			continue;
++		}
++
++		if (pool[0] > PAGE_SIZE) {
++			ret = venus_reserve_iova_region(dev, &cb->iova_state,
++							VENUS_NP_RESERVE_IOVA_START,
++							pool[0]);
++			if (ret) {
++				dev_err(core->dev, "%s: reserve iova failed (%d)\n",
++					label, ret);
++				put_device(dev);
++				goto err;
++			}
++		}
++
++		ret = dma_set_mask_and_coherent(dev,
++						(dma_addr_t)pool[0] + pool[1] - 1);
++		if (ret) {
++			dev_err(core->dev, "%s: set dma mask failed (%d)\n",
++				label, ret);
++			if (cb->iova_state)
++				venus_unreserve_iova_region(dev, cb->iova_state);
++			put_device(dev);
++			goto err;
++		}
++		dma_set_max_seg_size(dev, UINT_MAX);
++
++		cb->dev = dev;
++		cb->vmid = vmid;
++		cb->pool_start = pool[0];
++		cb->pool_size = pool[1];
++		cb->buffer_types = buffer_types;
++
++		dev_info(core->dev,
++			 "secure cb %s dev=%s vmid=%u pool=%#x+%#x types=%#x\n",
++			 label, dev_name(dev), vmid, pool[0], pool[1],
++			 buffer_types);
++	}
++
++	return 0;
++
++err:
++	of_node_put(child);
++	venus_deinit_secure_cbs(core);
++	return ret;
++}
++
  static int venus_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
@@ -10,7 +149,7 @@ index 236934a00..39fd51cd6 100644
  	struct venus_core *core;
  	int ret;
  
-@@ -469,8 +470,12 @@ static int venus_probe(struct platform_device *pdev)
+@@ -469,8 +606,12 @@ static int venus_probe(struct platform_device *pdev)
  			return ret;
  	}
  
@@ -24,7 +163,34 @@ index 236934a00..39fd51cd6 100644
  	if (ret)
  		goto err_core_put;
  
-@@ -927,6 +932,39 @@ static const struct venus_resources sdm845_res = {
+@@ -543,6 +684,10 @@ static int venus_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto err_remove_dynamic_nodes;
+ 
++	ret = venus_init_secure_cbs(core);
++	if (ret)
++		goto err_of_depopulate;
++
+ 	ret = venus_enumerate_codecs(core, VIDC_SESSION_TYPE_DEC);
+ 	if (ret)
+ 		goto err_of_depopulate;
+@@ -562,6 +707,7 @@ static int venus_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ err_of_depopulate:
++	venus_deinit_secure_cbs(core);
+ 	of_platform_depopulate(dev);
+ err_remove_dynamic_nodes:
+ 	venus_remove_dynamic_nodes(core);
+@@ -601,6 +747,7 @@ static void venus_remove(struct platform_device *pdev)
+ 	WARN_ON(ret);
+ 
+ 	venus_shutdown(core);
++	venus_deinit_secure_cbs(core);
+ 	of_platform_depopulate(dev);
+ 
+ 	venus_firmware_deinit(core);
+@@ -927,6 +1074,39 @@ static const struct venus_resources sdm845_res = {
  	.fwname = "qcom/venus-5.2/venus.mbn",
  };
  
@@ -64,7 +230,7 @@ index 236934a00..39fd51cd6 100644
  static const struct venus_resources sdm845_res_v2 = {
  	.freq_tbl = sdm845_freq_table,
  	.freq_tbl_size = ARRAY_SIZE(sdm845_freq_table),
-@@ -1192,6 +1230,7 @@ static const struct of_device_id venus_dt_match[] = {
+@@ -1192,6 +1372,7 @@ static const struct of_device_id venus_dt_match[] = {
  	{ .compatible = "qcom,sc7180-venus", .data = &sc7180_res, },
  	{ .compatible = "qcom,sc7280-venus", .data = &sc7280_res, },
  	{ .compatible = "qcom,sdm660-venus", .data = &sdm660_res, },
@@ -72,11 +238,74 @@ index 236934a00..39fd51cd6 100644
  	{ .compatible = "qcom,sdm845-venus", .data = &sdm845_res, },
  	{ .compatible = "qcom,sdm845-venus-v2", .data = &sdm845_res_v2, },
  	{ .compatible = "qcom,sm8250-venus", .data = &sm8250_res, },
+@@ -1209,7 +1390,30 @@ static struct platform_driver qcom_venus_driver = {
+ 	},
+ 	.shutdown = venus_core_shutdown,
+ };
+-module_platform_driver(qcom_venus_driver);
++
++static int __init venus_driver_init(void)
++{
++	int ret;
++
++	ret = platform_driver_register(&venus_secure_cb_driver);
++	if (ret)
++		return ret;
++
++	ret = platform_driver_register(&qcom_venus_driver);
++	if (ret)
++		platform_driver_unregister(&venus_secure_cb_driver);
++
++	return ret;
++}
++
++static void __exit venus_driver_exit(void)
++{
++	platform_driver_unregister(&qcom_venus_driver);
++	platform_driver_unregister(&venus_secure_cb_driver);
++}
++
++module_init(venus_driver_init);
++module_exit(venus_driver_exit);
+ 
+ MODULE_ALIAS("platform:qcom-venus");
+ MODULE_DESCRIPTION("Qualcomm Venus video encoder and decoder driver");
 diff --git a/drivers/media/platform/qcom/venus/core.h b/drivers/media/platform/qcom/venus/core.h
-index 497e8f502..00df2231a 100644
+index 497e8f502..fe263c7b6 100644
 --- a/drivers/media/platform/qcom/venus/core.h
 +++ b/drivers/media/platform/qcom/venus/core.h
-@@ -258,6 +258,7 @@ struct vdec_controls {
+@@ -34,6 +34,22 @@
+ #define VENUS_NP_RESERVE_IOVA_START	0x0
+ #define VENUS_NP_RESERVE_IOVA_SIZE	0x25800000
+ 
++enum venus_sec_cb_idx {
++	VENUS_SEC_CB_BITSTREAM = 0,
++	VENUS_SEC_CB_PIXEL,
++	VENUS_SEC_CB_NON_PIXEL,
++	VENUS_SEC_CB_MAX,
++};
++
++struct venus_sec_cb {
++	struct device *dev;
++	u32 vmid;
++	u32 pool_start;
++	u32 pool_size;
++	u32 buffer_types;
++	struct dma_iova_state *iova_state;
++};
++
+ extern int venus_fw_debug;
+ 
+ struct freq_tbl {
+@@ -249,6 +265,7 @@ struct venus_core {
+ 	struct of_changeset *ocs;
+ 	bool hwmode_dev;
+ 	struct dma_iova_state *iova_state;
++	struct venus_sec_cb sec_cb[VENUS_SEC_CB_MAX];
+ };
+ 
+ struct vdec_controls {
+@@ -258,6 +275,7 @@ struct vdec_controls {
  	u32 display_delay;
  	u32 display_delay_enable;
  	u64 conceal_color;
@@ -84,6 +313,178 @@ index 497e8f502..00df2231a 100644
  };
  
  struct venc_controls {
+@@ -525,6 +543,7 @@ struct venus_inst {
+ 	unsigned int pic_struct;
+ 	bool next_buf_last;
+ 	bool drain_active;
++	bool secure;
+ 	enum venus_inst_modes flags;
+ 	struct ida dpb_ids;
+ };
+diff --git a/drivers/media/platform/qcom/venus/helpers.c b/drivers/media/platform/qcom/venus/helpers.c
+index 7f370caac..836154857 100644
+--- a/drivers/media/platform/qcom/venus/helpers.c
++++ b/drivers/media/platform/qcom/venus/helpers.c
+@@ -29,6 +29,7 @@ enum dpb_buf_owner {
+ 
+ struct intbuf {
+ 	struct list_head list;
++	struct device *dev;
+ 	u32 type;
+ 	size_t size;
+ 	void *va;
+@@ -38,6 +39,44 @@ struct intbuf {
+ 	u32 dpb_out_tag;
+ };
+ 
++static int venus_sec_cb_idx(u32 type)
++{
++	switch (type) {
++	case HFI_BUFFER_INPUT:
++	case HFI_BUFFER_INTERNAL_SCRATCH(HFI_VERSION_4XX):
++	case HFI_BUFFER_INTERNAL_SCRATCH(HFI_VERSION_1XX):
++	case HFI_BUFFER_INTERNAL_PERSIST:
++		return VENUS_SEC_CB_BITSTREAM;
++	case HFI_BUFFER_OUTPUT:
++	case HFI_BUFFER_OUTPUT2:
++	case HFI_BUFFER_INTERNAL_SCRATCH_2(HFI_VERSION_4XX):
++	case HFI_BUFFER_INTERNAL_SCRATCH_2(HFI_VERSION_1XX):
++		return VENUS_SEC_CB_PIXEL;
++	case HFI_BUFFER_INTERNAL_SCRATCH_1(HFI_VERSION_4XX):
++	case HFI_BUFFER_INTERNAL_SCRATCH_1(HFI_VERSION_1XX):
++	case HFI_BUFFER_INTERNAL_PERSIST_1:
++		return VENUS_SEC_CB_NON_PIXEL;
++	default:
++		return -1;
++	}
++}
++
++struct device *venus_helper_get_buf_dev(struct venus_inst *inst, u32 type)
++{
++	struct venus_core *core = inst->core;
++	int idx;
++
++	if (!inst->secure)
++		return core->dev;
++
++	idx = venus_sec_cb_idx(type);
++	if (idx < 0 || !core->sec_cb[idx].dev)
++		return NULL;
++
++	return core->sec_cb[idx].dev;
++}
++EXPORT_SYMBOL_GPL(venus_helper_get_buf_dev);
++
+ bool venus_helper_check_codec(struct venus_inst *inst, u32 v4l2_pixfmt)
+ {
+ 	struct venus_core *core = inst->core;
+@@ -95,8 +134,7 @@ static void free_dpb_buf(struct venus_inst *inst, struct intbuf *buf)
+ 	ida_free(&inst->dpb_ids, buf->dpb_out_tag);
+ 
+ 	list_del_init(&buf->list);
+-	dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
+-		       buf->attrs);
++	dma_free_attrs(buf->dev, buf->size, buf->va, buf->da, buf->attrs);
+ 	kfree(buf);
+ }
+ 
+@@ -162,12 +200,12 @@ EXPORT_SYMBOL_GPL(venus_helper_free_dpb_bufs);
+ int venus_helper_alloc_dpb_bufs(struct venus_inst *inst)
+ {
+ 	struct venus_core *core = inst->core;
+-	struct device *dev = core->dev;
+ 	enum hfi_version ver = core->res->hfi_version;
+ 	struct hfi_buffer_requirements bufreq;
+ 	u32 buftype = inst->dpb_buftype;
+ 	unsigned int dpb_size = 0;
+ 	struct intbuf *buf;
++	struct device *dev;
+ 	unsigned int i;
+ 	u32 count;
+ 	int ret;
+@@ -189,6 +227,10 @@ int venus_helper_alloc_dpb_bufs(struct venus_inst *inst)
+ 	if (ret)
+ 		return ret;
+ 
++	dev = venus_helper_get_buf_dev(inst, buftype);
++	if (!dev)
++		return -ENODEV;
++
+ 	count = hfi_bufreq_get_count_min(&bufreq, ver);
+ 
+ 	for (i = 0; i < count; i++) {
+@@ -198,6 +240,7 @@ int venus_helper_alloc_dpb_bufs(struct venus_inst *inst)
+ 			goto fail;
+ 		}
+ 
++		buf->dev = dev;
+ 		buf->type = buftype;
+ 		buf->size = dpb_size;
+ 		buf->attrs = DMA_ATTR_WRITE_COMBINE |
+@@ -232,10 +275,9 @@ EXPORT_SYMBOL_GPL(venus_helper_alloc_dpb_bufs);
+ 
+ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
+ {
+-	struct venus_core *core = inst->core;
+-	struct device *dev = core->dev;
+ 	struct hfi_buffer_requirements bufreq;
+ 	struct hfi_buffer_desc bd;
++	struct device *dev;
+ 	struct intbuf *buf;
+ 	unsigned int i;
+ 	int ret;
+@@ -247,6 +289,10 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
+ 	if (!bufreq.size)
+ 		return 0;
+ 
++	dev = venus_helper_get_buf_dev(inst, bufreq.type);
++	if (!dev)
++		return -ENODEV;
++
+ 	for (i = 0; i < bufreq.count_actual; i++) {
+ 		buf = kzalloc(sizeof(*buf), GFP_KERNEL);
+ 		if (!buf) {
+@@ -254,6 +300,7 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
+ 			goto fail;
+ 		}
+ 
++		buf->dev = dev;
+ 		buf->type = bufreq.type;
+ 		buf->size = bufreq.size;
+ 		buf->attrs = DMA_ATTR_WRITE_COMBINE |
+@@ -305,7 +352,7 @@ static int intbufs_unset_buffers(struct venus_inst *inst)
+ 		ret = hfi_session_unset_buffers(inst, &bd);
+ 
+ 		list_del_init(&buf->list);
+-		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
++		dma_free_attrs(buf->dev, buf->size, buf->va, buf->da,
+ 			       buf->attrs);
+ 		kfree(buf);
+ 	}
+@@ -395,7 +442,7 @@ int venus_helper_intbufs_realloc(struct venus_inst *inst)
+ 
+ 		ret = hfi_session_unset_buffers(inst, &bd);
+ 
+-		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
++		dma_free_attrs(buf->dev, buf->size, buf->va, buf->da,
+ 			       buf->attrs);
+ 
+ 		list_del_init(&buf->list);
+diff --git a/drivers/media/platform/qcom/venus/helpers.h b/drivers/media/platform/qcom/venus/helpers.h
+index 358e4f39c..23cdb1f7a 100644
+--- a/drivers/media/platform/qcom/venus/helpers.h
++++ b/drivers/media/platform/qcom/venus/helpers.h
+@@ -10,8 +10,10 @@
+ 
+ struct venus_inst;
+ struct venus_core;
++struct device;
+ 
+ bool venus_helper_check_codec(struct venus_inst *inst, u32 v4l2_pixfmt);
++struct device *venus_helper_get_buf_dev(struct venus_inst *inst, u32 type);
+ struct vb2_v4l2_buffer *venus_helper_find_buf(struct venus_inst *inst,
+ 					      unsigned int type, u32 idx);
+ void venus_helper_change_dpb_owner(struct venus_inst *inst,
 diff --git a/drivers/media/platform/qcom/venus/hfi_cmds.c b/drivers/media/platform/qcom/venus/hfi_cmds.c
 index 3ae063094..57392b26a 100644
 --- a/drivers/media/platform/qcom/venus/hfi_cmds.c
@@ -115,10 +516,10 @@ index f44059f19..a515c0a5b 100644
  #define HFI_PROPERTY_PARAM_WORK_ROUTE				0x1017
  
 diff --git a/drivers/media/platform/qcom/venus/vdec.c b/drivers/media/platform/qcom/venus/vdec.c
-index 27cb02442..bf6476a26 100644
+index 27cb02442..900abeb24 100644
 --- a/drivers/media/platform/qcom/venus/vdec.c
 +++ b/drivers/media/platform/qcom/venus/vdec.c
-@@ -689,8 +689,27 @@ static int vdec_set_properties(struct venus_inst *inst)
+@@ -689,8 +689,31 @@ static int vdec_set_properties(struct venus_inst *inst)
  	struct vdec_controls *ctr = &inst->controls.dec;
  	struct hfi_enable en = { .enable = 1 };
  	u32 ptype, decode_order, conceal;
@@ -135,6 +536,10 @@ index 27cb02442..bf6476a26 100644
 +		default:
 +			return -EINVAL;
 +		}
++		if (!inst->core->sec_cb[VENUS_SEC_CB_BITSTREAM].dev ||
++		    !inst->core->sec_cb[VENUS_SEC_CB_PIXEL].dev ||
++		    !inst->core->sec_cb[VENUS_SEC_CB_NON_PIXEL].dev)
++			return -ENODEV;
 +	}
 +
 +	secure = ctr->secure;
@@ -146,8 +551,25 @@ index 27cb02442..bf6476a26 100644
  	if (ctr->post_loop_deb_mode) {
  		ptype = HFI_PROPERTY_CONFIG_VDEC_POST_LOOP_DEBLOCKER;
  		ret = hfi_session_set_property(inst, ptype, &en);
+@@ -923,6 +946,16 @@ static int vdec_queue_setup(struct vb2_queue *q,
+ 	unsigned int in_num, out_num;
+ 	int ret = 0;
+ 
++	if (inst->secure) {
++		u32 type = q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE ?
++			   HFI_BUFFER_INPUT : HFI_BUFFER_OUTPUT;
++		struct device *dev = venus_helper_get_buf_dev(inst, type);
++
++		if (!dev)
++			return -ENODEV;
++		alloc_devs[0] = dev;
++	}
++
+ 	if (*num_planes) {
+ 		unsigned int output_buf_size = venus_helper_get_opb_size(inst);
+ 
 diff --git a/drivers/media/platform/qcom/venus/vdec_ctrls.c b/drivers/media/platform/qcom/venus/vdec_ctrls.c
-index 36ed955b0..50fb155d4 100644
+index 36ed955b0..ad7f44812 100644
 --- a/drivers/media/platform/qcom/venus/vdec_ctrls.c
 +++ b/drivers/media/platform/qcom/venus/vdec_ctrls.c
 @@ -10,6 +10,12 @@
@@ -163,17 +585,31 @@ index 36ed955b0..50fb155d4 100644
  static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
  {
  	struct venus_inst *inst = ctrl_to_inst(ctrl);
-@@ -39,6 +45,9 @@ static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
+@@ -39,6 +45,10 @@ static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
  	case V4L2_CID_MPEG_VIDEO_DEC_CONCEAL_COLOR:
  		ctr->conceal_color = *ctrl->p_new.p_s64;
  		break;
 +	case V4L2_CID_MPEG_VIDC_VIDEO_SECURE:
 +		ctr->secure = ctrl->val;
++		inst->secure = ctrl->val;
 +		break;
  	default:
  		return -EINVAL;
  	}
-@@ -98,7 +107,7 @@ int vdec_ctrl_init(struct venus_inst *inst)
+@@ -95,10 +105,20 @@ static const struct v4l2_ctrl_ops vdec_ctrl_ops = {
+ 
+ int vdec_ctrl_init(struct venus_inst *inst)
+ {
++	struct v4l2_ctrl_config secure_cfg = {
++		.ops = &vdec_ctrl_ops,
++		.id = V4L2_CID_MPEG_VIDC_VIDEO_SECURE,
++		.name = "Secure mode",
++		.type = V4L2_CTRL_TYPE_BOOLEAN,
++		.min = 0,
++		.max = 1,
++		.step = 1,
++		.def = 0,
++	};
  	struct v4l2_ctrl *ctrl;
  	int ret;
  
@@ -182,12 +618,11 @@ index 36ed955b0..50fb155d4 100644
  	if (ret)
  		return ret;
  
-@@ -179,6 +188,9 @@ int vdec_ctrl_init(struct venus_inst *inst)
+@@ -179,6 +199,8 @@ int vdec_ctrl_init(struct venus_inst *inst)
  			  V4L2_CID_MPEG_VIDEO_DEC_CONCEAL_COLOR, 0,
  			  0xffffffffffffLL, 1, 0x8000800010LL);
  
-+	v4l2_ctrl_new_std(&inst->ctrl_handler, &vdec_ctrl_ops,
-+			  V4L2_CID_MPEG_VIDC_VIDEO_SECURE, 0, 1, 1, 0);
++	v4l2_ctrl_new_custom(&inst->ctrl_handler, &secure_cfg, NULL);
 +
  	ret = inst->ctrl_handler.error;
  	if (ret) {

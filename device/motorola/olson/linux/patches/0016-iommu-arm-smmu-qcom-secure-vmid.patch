@@ -1,0 +1,330 @@
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+index b6493e923..95ff57dcd 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+@@ -10,6 +10,7 @@
+ #include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
++#include <dt-bindings/firmware/qcom,scm.h>
+ 
+ #include "arm-smmu.h"
+ #include "arm-smmu-qcom.h"
+@@ -399,6 +400,172 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
+ 	{ }
+ };
+ 
++static int qcom_smmu_secure_map(struct arm_smmu_domain *smmu_domain,
++				phys_addr_t paddr, size_t size, int perm)
++{
++	struct qcom_scm_vmperm dst[2] = {
++		{
++			.vmid = QCOM_SCM_VMID_HLOS,
++			.perm = QCOM_SCM_PERM_RW,
++		}, {
++			.vmid = smmu_domain->secure_vmid,
++			.perm = perm,
++		},
++	};
++	struct qcom_scm_vmperm cp_only = {
++		.vmid = smmu_domain->secure_vmid,
++		.perm = QCOM_SCM_PERM_RW,
++	};
++	u64 src = BIT(QCOM_SCM_VMID_HLOS);
++
++	if (smmu_domain->secure_vmid < 0)
++		return 0;
++	if (in_atomic() || irqs_disabled())
++		return -EWOULDBLOCK;
++	if (!IS_ALIGNED(paddr, PAGE_SIZE) || !IS_ALIGNED(size, PAGE_SIZE))
++		return -EINVAL;
++
++	/*
++	 * TZ allows the CP VMIDs to share read-only mappings with HLOS (used
++	 * for page tables and bitstream buffers), but rejects shared write
++	 * mappings. Secure pixel/non-pixel buffers are therefore owned
++	 * exclusively by the CP VMID.
++	 */
++	if (perm == QCOM_SCM_PERM_READ)
++		return qcom_scm_assign_mem(paddr, size, &src, dst, 2);
++
++	src = BIT(QCOM_SCM_VMID_HLOS);
++	return qcom_scm_assign_mem(paddr, size, &src, &cp_only, 1);
++}
++
++static void qcom_smmu_secure_unassign(struct arm_smmu_domain *smmu_domain,
++				      phys_addr_t paddr, size_t size,
++				      bool shared_with_hlos)
++{
++	u64 src;
++	struct qcom_scm_vmperm dst = {
++		.vmid = QCOM_SCM_VMID_HLOS,
++		.perm = QCOM_SCM_PERM_RWX,
++	};
++	int ret;
++
++	if (smmu_domain->secure_vmid < 0)
++		return;
++	if (in_atomic() || irqs_disabled() ||
++	    !IS_ALIGNED(paddr, PAGE_SIZE) || !IS_ALIGNED(size, PAGE_SIZE))
++		return;
++
++	if (shared_with_hlos)
++		src = BIT(QCOM_SCM_VMID_HLOS) | BIT(smmu_domain->secure_vmid);
++	else
++		src = BIT(smmu_domain->secure_vmid);
++
++	ret = qcom_scm_assign_mem(paddr, size, &src, &dst, 1);
++	if (ret)
++		dev_warn_ratelimited(smmu_domain->smmu->dev,
++			"failed to release secure memory %pa size %#zx (%d)\n",
++			&paddr, size, ret);
++}
++
++static void *qcom_smmu_secure_pt_alloc(void *cookie, size_t size, gfp_t gfp)
++{
++	struct arm_smmu_domain *smmu_domain = cookie;
++	size_t alloc_size = PAGE_ALIGN(max_t(size_t, size, 64));
++	unsigned int order = get_order(alloc_size);
++	phys_addr_t paddr;
++	void *addr;
++	int ret;
++
++	addr = (void *)__get_free_pages(gfp | __GFP_ZERO, order);
++	if (!addr)
++		return NULL;
++
++	paddr = virt_to_phys(addr);
++	ret = qcom_smmu_secure_map(smmu_domain, paddr, alloc_size,
++				   QCOM_SCM_PERM_READ);
++	if (ret) {
++		dev_err_ratelimited(smmu_domain->smmu->dev,
++			"failed to assign secure page table %pa (%d)\n",
++			&paddr, ret);
++		free_pages((unsigned long)addr, order);
++		return NULL;
++	}
++
++	return addr;
++}
++
++static void qcom_smmu_secure_pt_free(void *cookie, void *pages, size_t size)
++{
++	struct arm_smmu_domain *smmu_domain = cookie;
++	size_t alloc_size = PAGE_ALIGN(max_t(size_t, size, 64));
++
++	qcom_smmu_secure_unassign(smmu_domain, virt_to_phys(pages),
++				  alloc_size, true);
++	free_pages((unsigned long)pages, get_order(alloc_size));
++}
++
++static int qcom_smmu_secure_dma_map(struct arm_smmu_domain *smmu_domain,
++				    phys_addr_t paddr, size_t size)
++{
++	int perm = QCOM_SCM_PERM_RW;
++
++	if (smmu_domain->secure_vmid == QCOM_SCM_VMID_CP_BITSTREAM)
++		perm = QCOM_SCM_PERM_READ;
++
++	return qcom_smmu_secure_map(smmu_domain, paddr, size, perm);
++}
++
++static bool qcom_smmu_secure_dma_shared(struct arm_smmu_domain *smmu_domain)
++{
++	return smmu_domain->secure_vmid == QCOM_SCM_VMID_CP_BITSTREAM;
++}
++
++static void qcom_smmu_secure_dma_unmap_phys(struct arm_smmu_domain *smmu_domain,
++					    phys_addr_t paddr, size_t size)
++{
++	qcom_smmu_secure_unassign(smmu_domain, paddr, size,
++				  qcom_smmu_secure_dma_shared(smmu_domain));
++}
++
++static void qcom_smmu_secure_dma_unmap(struct arm_smmu_domain *smmu_domain,
++				       unsigned long iova, size_t pgsize,
++				       size_t pgcount)
++{
++	struct io_pgtable_ops *ops = smmu_domain->pgtbl_ops;
++	bool shared;
++	unsigned int i;
++
++	if (smmu_domain->secure_vmid < 0 || !ops ||
++	    in_atomic() || irqs_disabled())
++		return;
++
++	shared = qcom_smmu_secure_dma_shared(smmu_domain);
++	for (i = 0; i < pgcount; ) {
++		size_t run = 1;
++		phys_addr_t paddr;
++
++		paddr = ops->iova_to_phys(ops, iova + i * pgsize);
++		if (!paddr) {
++			i++;
++			continue;
++		}
++
++		while (i + run < pgcount) {
++			phys_addr_t next;
++
++			next = ops->iova_to_phys(ops,
++						 iova + (i + run) * pgsize);
++			if (!next || next != paddr + run * pgsize)
++				break;
++			run++;
++		}
++
++		qcom_smmu_secure_unassign(smmu_domain, paddr, run * pgsize,
++					  shared);
++		i += run;
++	}
++}
++
+ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
+ 		struct io_pgtable_cfg *pgtbl_cfg, struct device *dev)
+ {
+@@ -406,6 +573,7 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
+ 	struct qcom_smmu *qsmmu = to_qcom_smmu(smmu);
+ 	const struct of_device_id *client_match;
+ 	int cbndx = smmu_domain->cfg.cbndx;
++	u32 vmid;
+ 
+ 	smmu_domain->cfg.flush_walk_prefer_tlbiasid = true;
+ 
+@@ -414,6 +582,16 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
+ 	if (client_match)
+ 		qcom_smmu_set_actlr_dev(dev, smmu, cbndx, client_match);
+ 
++	if (!of_property_read_u32(dev->of_node, "qcom,iommu-vmid", &vmid)) {
++		if (vmid > 0xff)
++			return -EINVAL;
++		smmu_domain->secure_vmid = vmid;
++		pgtbl_cfg->alloc = qcom_smmu_secure_pt_alloc;
++		pgtbl_cfg->free = qcom_smmu_secure_pt_free;
++		dev_info(smmu->dev, "secure context for %s with vmid %u\n",
++			 dev_name(dev), vmid);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -583,6 +761,9 @@ static const struct arm_smmu_impl qcom_smmu_v2_impl = {
+ 	.def_domain_type = qcom_smmu_def_domain_type,
+ 	.write_s2cr = qcom_smmu_write_s2cr,
+ 	.tlb_sync = qcom_smmu_tlb_sync,
++	.secure_map = qcom_smmu_secure_dma_map,
++	.secure_unmap_phys = qcom_smmu_secure_dma_unmap_phys,
++	.secure_unmap = qcom_smmu_secure_dma_unmap,
+ };
+ 
+ static const struct arm_smmu_impl qcom_smmu_500_impl = {
+@@ -592,6 +773,9 @@ static const struct arm_smmu_impl qcom_smmu_500_impl = {
+ 	.reset = arm_mmu500_reset,
+ 	.write_s2cr = qcom_smmu_write_s2cr,
+ 	.tlb_sync = qcom_smmu_tlb_sync,
++	.secure_map = qcom_smmu_secure_dma_map,
++	.secure_unmap_phys = qcom_smmu_secure_dma_unmap_phys,
++	.secure_unmap = qcom_smmu_secure_dma_unmap,
+ #ifdef CONFIG_ARM_SMMU_QCOM_DEBUG
+ 	.context_fault = qcom_smmu_context_fault,
+ 	.context_fault_needs_threaded_irq = true,
+@@ -605,6 +789,9 @@ static const struct arm_smmu_impl sdm845_smmu_500_impl = {
+ 	.reset = qcom_sdm845_smmu500_reset,
+ 	.write_s2cr = qcom_smmu_write_s2cr,
+ 	.tlb_sync = qcom_smmu_tlb_sync,
++	.secure_map = qcom_smmu_secure_dma_map,
++	.secure_unmap_phys = qcom_smmu_secure_dma_unmap_phys,
++	.secure_unmap = qcom_smmu_secure_dma_unmap,
+ #ifdef CONFIG_ARM_SMMU_QCOM_DEBUG
+ 	.context_fault = qcom_smmu_context_fault,
+ 	.context_fault_needs_threaded_irq = true,
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.c b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+index 1e218fbea..3611bdfc6 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+@@ -933,6 +933,7 @@ static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
+ 
+ 	mutex_init(&smmu_domain->init_mutex);
+ 	spin_lock_init(&smmu_domain->cb_lock);
++	smmu_domain->secure_vmid = -1;
+ 	smmu_domain->domain.pgsize_bitmap = smmu->pgsize_bitmap;
+ 
+ 	return &smmu_domain->domain;
+@@ -1270,17 +1271,30 @@ static int arm_smmu_map_pages(struct iommu_domain *domain, unsigned long iova,
+ 			      phys_addr_t paddr, size_t pgsize, size_t pgcount,
+ 			      int prot, gfp_t gfp, size_t *mapped)
+ {
+-	struct io_pgtable_ops *ops = to_smmu_domain(domain)->pgtbl_ops;
+-	struct arm_smmu_device *smmu = to_smmu_domain(domain)->smmu;
++	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
++	struct io_pgtable_ops *ops = smmu_domain->pgtbl_ops;
++	struct arm_smmu_device *smmu = smmu_domain->smmu;
++	size_t size = pgsize * pgcount;
++	bool secured = false;
+ 	int ret;
+ 
+ 	if (!ops)
+ 		return -ENODEV;
+ 
++	if (smmu->impl && smmu->impl->secure_map) {
++		ret = smmu->impl->secure_map(smmu_domain, paddr, size);
++		if (ret)
++			return ret;
++		secured = true;
++	}
++
+ 	arm_smmu_rpm_get(smmu);
+ 	ret = ops->map_pages(ops, iova, paddr, pgsize, pgcount, prot, gfp, mapped);
+ 	arm_smmu_rpm_put(smmu);
+ 
++	if (ret && secured && smmu->impl->secure_unmap_phys)
++		smmu->impl->secure_unmap_phys(smmu_domain, paddr, size);
++
+ 	return ret;
+ }
+ 
+@@ -1288,13 +1302,17 @@ static size_t arm_smmu_unmap_pages(struct iommu_domain *domain, unsigned long io
+ 				   size_t pgsize, size_t pgcount,
+ 				   struct iommu_iotlb_gather *iotlb_gather)
+ {
+-	struct io_pgtable_ops *ops = to_smmu_domain(domain)->pgtbl_ops;
+-	struct arm_smmu_device *smmu = to_smmu_domain(domain)->smmu;
++	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
++	struct io_pgtable_ops *ops = smmu_domain->pgtbl_ops;
++	struct arm_smmu_device *smmu = smmu_domain->smmu;
+ 	size_t ret;
+ 
+ 	if (!ops)
+ 		return 0;
+ 
++	if (smmu->impl && smmu->impl->secure_unmap)
++		smmu->impl->secure_unmap(smmu_domain, iova, pgsize, pgcount);
++
+ 	arm_smmu_rpm_get(smmu);
+ 	ret = ops->unmap_pages(ops, iova, pgsize, pgcount, iotlb_gather);
+ 	arm_smmu_rpm_put(smmu);
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.h b/drivers/iommu/arm/arm-smmu/arm-smmu.h
+index 26d2e33cd..1ccaa0a1d 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.h
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.h
+@@ -382,6 +382,7 @@ struct arm_smmu_domain {
+ 	const struct iommu_flush_ops	*flush_ops;
+ 	struct arm_smmu_cfg		cfg;
+ 	enum arm_smmu_domain_stage	stage;
++	int				secure_vmid;
+ 	struct mutex			init_mutex; /* Protects smmu pointer */
+ 	spinlock_t			cb_lock; /* Serialises ATS1* ops and TLB syncs */
+ 	struct iommu_domain		domain;
+@@ -455,6 +456,12 @@ struct arm_smmu_impl {
+ 	void (*write_s2cr)(struct arm_smmu_device *smmu, int idx);
+ 	void (*write_sctlr)(struct arm_smmu_device *smmu, int idx, u32 reg);
+ 	void (*probe_finalize)(struct arm_smmu_device *smmu, struct device *dev);
++	int (*secure_map)(struct arm_smmu_domain *smmu_domain,
++			  phys_addr_t paddr, size_t size);
++	void (*secure_unmap_phys)(struct arm_smmu_domain *smmu_domain,
++				  phys_addr_t paddr, size_t size);
++	void (*secure_unmap)(struct arm_smmu_domain *smmu_domain,
++			     unsigned long iova, size_t pgsize, size_t pgcount);
+ };
+ 
+ #define INVALID_SMENDX			-1

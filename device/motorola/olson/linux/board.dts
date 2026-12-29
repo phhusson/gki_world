@@ -946,6 +946,35 @@
 			interconnect-names = "video-mem", "cpu-cfg";
 			status = "okay";
 
+			secure_bitstream_cb: secure-bitstream-cb {
+				compatible = "qcom,venus-secure-cb";
+				label = "venus_sec_bitstream";
+				iommus = <&apps_smmu 0x10a1 0x8>,
+					 <&apps_smmu 0x10a5 0x8>;
+				qcom,iommu-vmid = <0x9>;
+				qcom,virtual-addr-pool = <0x51000000 0x28000000>;
+				qcom,buffer-types = <0x241>;
+			};
+
+			secure_pixel_cb: secure-pixel-cb {
+				compatible = "qcom,venus-secure-cb";
+				label = "venus_sec_pixel";
+				iommus = <&apps_smmu 0x10a3 0x8>;
+				qcom,iommu-vmid = <0xa>;
+				qcom,virtual-addr-pool = <0x29000000 0x28000000>;
+				qcom,buffer-types = <0x106>;
+			};
+
+			secure_non_pixel_cb: secure-non-pixel-cb {
+				compatible = "qcom,venus-secure-cb";
+				label = "venus_sec_non_pixel";
+				iommus = <&apps_smmu 0x10a4 0x8>,
+					 <&apps_smmu 0x10b4 0x0>;
+				qcom,iommu-vmid = <0xb>;
+				qcom,virtual-addr-pool = <0x1000000 0x28000000>;
+				qcom,buffer-types = <0x480>;
+			};
+
 			venus_opp_table: opp-table {
 				compatible = "operating-points-v2";
 
