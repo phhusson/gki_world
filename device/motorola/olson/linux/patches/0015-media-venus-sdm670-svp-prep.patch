@@ -1,0 +1,194 @@
+diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
+index 236934a00..39fd51cd6 100644
+--- a/drivers/media/platform/qcom/venus/core.c
++++ b/drivers/media/platform/qcom/venus/core.c
+@@ -428,6 +428,7 @@ static int venus_reserve_iova_region(struct device *dev, struct dma_iova_state *
+ static int venus_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
++	unsigned long np_reserve_size = VENUS_NP_RESERVE_IOVA_SIZE;
+ 	struct venus_core *core;
+ 	int ret;
+ 
+@@ -469,8 +470,12 @@ static int venus_probe(struct platform_device *pdev)
+ 			return ret;
+ 	}
+ 
++	if (core->res->cp_nonpixel_size)
++		np_reserve_size = core->res->cp_nonpixel_start +
++				  core->res->cp_nonpixel_size;
++
+ 	ret = venus_reserve_iova_region(dev, &core->iova_state, VENUS_NP_RESERVE_IOVA_START,
+-					VENUS_NP_RESERVE_IOVA_SIZE);
++					np_reserve_size);
+ 	if (ret)
+ 		goto err_core_put;
+ 
+@@ -927,6 +932,39 @@ static const struct venus_resources sdm845_res = {
+ 	.fwname = "qcom/venus-5.2/venus.mbn",
+ };
+ 
++static const struct venus_resources sdm670_res_v2 = {
++	.freq_tbl = sdm845_freq_table,
++	.freq_tbl_size = ARRAY_SIZE(sdm845_freq_table),
++	.bw_tbl_enc = sdm845_bw_table_enc,
++	.bw_tbl_enc_size = ARRAY_SIZE(sdm845_bw_table_enc),
++	.bw_tbl_dec = sdm845_bw_table_dec,
++	.bw_tbl_dec_size = ARRAY_SIZE(sdm845_bw_table_dec),
++	.clks = {"core", "iface", "bus" },
++	.clks_num = 3,
++	.vcodec0_clks = { "vcodec0_core", "vcodec0_bus" },
++	.vcodec1_clks = { "vcodec1_core", "vcodec1_bus" },
++	.vcodec_clks_num = 2,
++	.vcodec_pmdomains = (const char *[]) { "venus", "vcodec0", "vcodec1" },
++	.vcodec_pmdomains_num = 3,
++	.opp_pmdomain = (const char *[]) { "cx" },
++	.opp_pmdomain_num = 1,
++	.vcodec_num = 2,
++	.max_load = 3110400,	/* 4096x2160@90 */
++	.hfi_version = HFI_VERSION_4XX,
++	.vpu_version = VPU_VERSION_AR50,
++	.vmem_id = VIDC_RESOURCE_NONE,
++	.vmem_size = 0,
++	.vmem_addr = 0,
++	.dma_mask = 0xe0000000 - 1,
++	.cp_start = 0,
++	.cp_size = 0x79000000,
++	.cp_nonpixel_start = 0x1000000,
++	.cp_nonpixel_size = 0x28000000,
++	.fwname = "qcom/venus-5.2/venus.mbn",
++	.dec_nodename = "video-core0",
++	.enc_nodename = "video-core1",
++};
++
+ static const struct venus_resources sdm845_res_v2 = {
+ 	.freq_tbl = sdm845_freq_table,
+ 	.freq_tbl_size = ARRAY_SIZE(sdm845_freq_table),
+@@ -1192,6 +1230,7 @@ static const struct of_device_id venus_dt_match[] = {
+ 	{ .compatible = "qcom,sc7180-venus", .data = &sc7180_res, },
+ 	{ .compatible = "qcom,sc7280-venus", .data = &sc7280_res, },
+ 	{ .compatible = "qcom,sdm660-venus", .data = &sdm660_res, },
++	{ .compatible = "qcom,sdm670-venus-v2", .data = &sdm670_res_v2, },
+ 	{ .compatible = "qcom,sdm845-venus", .data = &sdm845_res, },
+ 	{ .compatible = "qcom,sdm845-venus-v2", .data = &sdm845_res_v2, },
+ 	{ .compatible = "qcom,sm8250-venus", .data = &sm8250_res, },
+diff --git a/drivers/media/platform/qcom/venus/core.h b/drivers/media/platform/qcom/venus/core.h
+index 497e8f502..00df2231a 100644
+--- a/drivers/media/platform/qcom/venus/core.h
++++ b/drivers/media/platform/qcom/venus/core.h
+@@ -258,6 +258,7 @@ struct vdec_controls {
+ 	u32 display_delay;
+ 	u32 display_delay_enable;
+ 	u64 conceal_color;
++	u32 secure;
+ };
+ 
+ struct venc_controls {
+diff --git a/drivers/media/platform/qcom/venus/hfi_cmds.c b/drivers/media/platform/qcom/venus/hfi_cmds.c
+index 3ae063094..57392b26a 100644
+--- a/drivers/media/platform/qcom/venus/hfi_cmds.c
++++ b/drivers/media/platform/qcom/venus/hfi_cmds.c
+@@ -507,6 +507,13 @@ static int pkt_session_set_property_1x(struct hfi_session_set_property_pkt *pkt,
+ 		pkt->shdr.hdr.size += sizeof(u32) * 2;
+ 		break;
+ 	}
++	case HFI_PROPERTY_PARAM_SECURE_SESSION: {
++		u32 *in = pdata;
++
++		pkt->data[1] = *in;
++		pkt->shdr.hdr.size += sizeof(u32) * 2;
++		break;
++	}
+ 	case HFI_PROPERTY_PARAM_VDEC_PICTURE_TYPE_DECODE: {
+ 		struct hfi_enable_picture *in = pdata, *en = prop_data;
+ 
+diff --git a/drivers/media/platform/qcom/venus/hfi_helper.h b/drivers/media/platform/qcom/venus/hfi_helper.h
+index f44059f19..a515c0a5b 100644
+--- a/drivers/media/platform/qcom/venus/hfi_helper.h
++++ b/drivers/media/platform/qcom/venus/hfi_helper.h
+@@ -449,6 +449,7 @@
+ #define HFI_PROPERTY_PARAM_CODEC_MASK_SUPPORTED			0x100e
+ #define HFI_PROPERTY_PARAM_MVC_BUFFER_LAYOUT			0x100f
+ #define HFI_PROPERTY_PARAM_MAX_SESSIONS_SUPPORTED		0x1010
++#define HFI_PROPERTY_PARAM_SECURE_SESSION			0x1011
+ #define HFI_PROPERTY_PARAM_WORK_MODE				0x1015
+ #define HFI_PROPERTY_PARAM_WORK_ROUTE				0x1017
+ 
+diff --git a/drivers/media/platform/qcom/venus/vdec.c b/drivers/media/platform/qcom/venus/vdec.c
+index 27cb02442..bf6476a26 100644
+--- a/drivers/media/platform/qcom/venus/vdec.c
++++ b/drivers/media/platform/qcom/venus/vdec.c
+@@ -689,8 +689,27 @@ static int vdec_set_properties(struct venus_inst *inst)
+ 	struct vdec_controls *ctr = &inst->controls.dec;
+ 	struct hfi_enable en = { .enable = 1 };
+ 	u32 ptype, decode_order, conceal;
++	u32 secure;
+ 	int ret;
+ 
++	if (ctr->secure) {
++		switch (inst->fmt_out->pixfmt) {
++		case V4L2_PIX_FMT_H264:
++		case V4L2_PIX_FMT_HEVC:
++		case V4L2_PIX_FMT_VP9:
++		case V4L2_PIX_FMT_MPEG2:
++			break;
++		default:
++			return -EINVAL;
++		}
++	}
++
++	secure = ctr->secure;
++	ptype = HFI_PROPERTY_PARAM_SECURE_SESSION;
++	ret = hfi_session_set_property(inst, ptype, &secure);
++	if (ret)
++		return ret;
++
+ 	if (ctr->post_loop_deb_mode) {
+ 		ptype = HFI_PROPERTY_CONFIG_VDEC_POST_LOOP_DEBLOCKER;
+ 		ret = hfi_session_set_property(inst, ptype, &en);
+diff --git a/drivers/media/platform/qcom/venus/vdec_ctrls.c b/drivers/media/platform/qcom/venus/vdec_ctrls.c
+index 36ed955b0..50fb155d4 100644
+--- a/drivers/media/platform/qcom/venus/vdec_ctrls.c
++++ b/drivers/media/platform/qcom/venus/vdec_ctrls.c
+@@ -10,6 +10,12 @@
+ #include "helpers.h"
+ #include "vdec.h"
+ 
++/* Downstream Qualcomm VIDC control ID (V4L2_CID_MPEG_VIDC_BASE + 0x1). */
++#ifndef V4L2_CID_MPEG_VIDC_VIDEO_SECURE
++#define V4L2_CID_MPEG_VIDC_VIDEO_SECURE \
++	((V4L2_CTRL_CLASS_CODEC | 0x2000) + 0x1)
++#endif
++
+ static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct venus_inst *inst = ctrl_to_inst(ctrl);
+@@ -39,6 +45,9 @@ static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
+ 	case V4L2_CID_MPEG_VIDEO_DEC_CONCEAL_COLOR:
+ 		ctr->conceal_color = *ctrl->p_new.p_s64;
+ 		break;
++	case V4L2_CID_MPEG_VIDC_VIDEO_SECURE:
++		ctr->secure = ctrl->val;
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -98,7 +107,7 @@ int vdec_ctrl_init(struct venus_inst *inst)
+ 	struct v4l2_ctrl *ctrl;
+ 	int ret;
+ 
+-	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 12);
++	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 13);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -179,6 +188,9 @@ int vdec_ctrl_init(struct venus_inst *inst)
+ 			  V4L2_CID_MPEG_VIDEO_DEC_CONCEAL_COLOR, 0,
+ 			  0xffffffffffffLL, 1, 0x8000800010LL);
+ 
++	v4l2_ctrl_new_std(&inst->ctrl_handler, &vdec_ctrl_ops,
++			  V4L2_CID_MPEG_VIDC_VIDEO_SECURE, 0, 1, 1, 0);
++
+ 	ret = inst->ctrl_handler.error;
+ 	if (ret) {
+ 		v4l2_ctrl_handler_free(&inst->ctrl_handler);
