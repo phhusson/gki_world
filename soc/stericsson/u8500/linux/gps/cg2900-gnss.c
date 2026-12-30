@@ -402,23 +402,20 @@ static int send_comd(int fd, const char *body)
 	return wait_ack(fd, 500);
 }
 
-/* Refresh stock lbsd #COMD block per epoch after {N} NEXT without blocking
- * incoming 0x02 stream frames.  Switches COMD 4 dynamically:
- *   - 4 1 4 (High Sensitivity, ColdTTFF=4) when <= 5 channels are tracked
- *   - 4 0 4 (Normal Sensitivity, ColdTTFF=4) when >= 6 channels are tracked
+/* Send dynamic COMD 4 <sens> 4 only when sensitivity mode actually changes.
+ * Spamming all 7 #COMD packets back-to-back without ACKs triggers CG2900
+ * "hardware error 0x20" resets (verified on BX9030V0CX).
  */
-static void send_epoch_comds(int fd, int tracked_svs)
+static void update_epoch_sens(int fd, int tracked_svs, int *last_sens)
 {
-	char cmd4[24];
+	int sens = (tracked_svs >= 6) ? 0 : 1;
 
-	snprintf(cmd4, sizeof(cmd4), "COMD 4 %d 4", (tracked_svs >= 6) ? 0 : 1);
+	if (sens == *last_sens)
+		return;
+	*last_sens = sens;
+	char cmd4[24];
+	snprintf(cmd4, sizeof(cmd4), "COMD 4 %d 4", sens);
 	send_comd_nowait(fd, cmd4);
-	send_comd_nowait(fd, "COMD 5 0");
-	send_comd_nowait(fd, "COMD 8 60");
-	send_comd_nowait(fd, "COMD 11 0");
-	send_comd_nowait(fd, "COMD 30 0 0");
-	send_comd_nowait(fd, "COMD 41 1 13");
-	send_comd_nowait(fd, "COMD 43 0 0 0");
 }
 
 static void drain_startup(int fd, int duration_ms)
@@ -1161,6 +1158,7 @@ int main(int argc, char **argv)
 	}
 
 	int gnss_fd = -1;
+	int last_sens = 1; /* matches DEFAULT_COMD "COMD 4 1 4" */
 	bool want_on = always_on;
 	char line[1024];
 	int llen = 0;
@@ -1168,6 +1166,7 @@ int main(int argc, char **argv)
 	while (!g_stop) {
 		if (want_on && gnss_fd < 0) {
 			gnss_fd = cg2900_power_on(dev, patch_path, comd_list);
+			last_sens = 1;
 			llen = 0;
 			if (gnss_fd < 0) {
 				if (always_on && !use_ugnss)
@@ -1239,7 +1238,7 @@ int main(int argc, char **argv)
 						if (process_steu_line(&ctx, line, llen, &tt) && tt > 0) {
 							send_next(gnss_fd, tt, 1000u);
 							if (ctx.dynamic_comd)
-								send_epoch_comds(gnss_fd, ctx.last_tracked_svs);
+								update_epoch_sens(gnss_fd, ctx.last_tracked_svs, &last_sens);
 						}
 						llen = 0;
 					}
