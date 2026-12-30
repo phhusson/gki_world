@@ -11,10 +11,10 @@ the ones you would actually send upstream.
 latest-release builds and the test module work. The first device (Archos 50b
 Helium, MSM8916) is scaffolded but does not boot yet. The development second
 stage runs on Amlogic G12A, HiSilicon Kirin 970, MediaTek MT6739/MT6765,
-Qualcomm MSM7200A/MSM8909/MSM8998 and Samsung Exynos 9820, with Exynos 2400
+Qualcomm MSM7200A/MSM8909/MSM8998/SDM710 and Samsung Exynos 9820, with Exynos 2400
 scaffolded. Mainline Linux reaches userspace on the Archos 50f Helium,
 Archos 55 Diamond Selfie, F(x)tec Pro1, Galaxy S10e, HTC Touch Pro2 (rhodium),
-K-Touch i9 and Redmi 9A (dandelion). The feature
+K-Touch i9, Motorola Razr 2019 (olson) and Redmi 9A (dandelion). The feature
 matrices in [Support](#support) are the authoritative summary. The normative
 design is [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and the hands-on
 workflow is [docs/bringup.md](docs/bringup.md).
@@ -57,13 +57,15 @@ these SoCs. "Internal storage" means U-Boot can reach the phone's eMMC or UFS;
 | Qualcomm MSM7200A | HTC Touch Pro2 | Yes | Yes | No (microSD) | No | Verified |
 | Qualcomm MSM8909 | Archos 50f Helium | Yes | Yes | Yes (eMMC) | No | Verified |
 | Qualcomm MSM8998 | F(x)tec Pro1 | Yes | Yes (PMIC/AP) | No | Yes (simplefb) | Verified |
+| Qualcomm SDM710 | Motorola Razr 2019 | Yes | Yes | Yes (UFS) | Yes (simplefb) | Verified |
 | Samsung Exynos 9820 | Galaxy S10e | Yes | Yes | Yes (UFS) | Yes (simplefb) | Verified |
 | Samsung Exynos 2400 | Galaxy S24 | Untested | Untested | No | No | Scaffolded |
 | ST-Ericsson U8500 | Sony Xperia U | Yes | Yes | No | No | Verified |
 
 `Yes (eMMC)` on MSM8909 means U-Boot can read and write the eMMC with `mmc`
-commands, but its fastboot flash backend is not enabled. The other storage
-entries also support `fastboot flash` from the second stage.
+commands, and `Yes (UFS)` on SDM710 means U-Boot enables UFS (`CONFIG_UFS_QCOM`),
+but neither has a fastboot flash backend enabled. The other storage entries
+also support `fastboot flash` from the second stage.
 
 ### Linux
 
@@ -84,6 +86,7 @@ mainline driver.
 | Qualcomm MSM8916 | — | Config only | No | No | No | No | Device still scaffolded |
 | Qualcomm MSM8937 | v7.3.6 | Userspace | Yes | Yes | Yes (eMMC) | Yes | MDP5/DSI 50–75 Hz, WiFi/BT/FM+RDS, modem, Venus 1080p, audio, Adreno 505 |
 | Qualcomm MSM8998 | v7.3.6 | Userspace | Yes | Yes | Yes (UFS) | No | Touch, NFC, QMI; WiFi/audio/camera/DVFS blocked |
+| Qualcomm SDM710 | 6.18.y | Userspace | Yes | Yes | Yes (UFS) | Yes | Dual BOE DPU/DSI, Adreno 616, WCN3990 WiFi/BT, NFC, USB-C/PD/OTG, Venus H.264/H.265 enc/dec + SVP, QSEECom via `/dev/tee0`+`/dev/teepriv0` (FPC1020/Keymaster/Widevine), audio/mic, dual cameras, ADSP SEE sensors, BWMON/DVFS/thermal |
 | Samsung Exynos 9820 | v7.2.0 | Userspace | Yes | Yes* | Yes (UFS) | WIP | simpledrm only; panel/DSI blocked; touch, sensors, audio, BT |
 | Samsung Exynos 2400 | — | Config only | No | No | No | No | No Linux bring-up yet |
 | ST-Ericsson U8500 | 6.18.y | Userspace | Yes | Yes | Yes (eMMC) | Yes | MCDE/DSI0, Mali-400 (Lima) + devfreq/thermal, CPUFreq, CW1200 Wi-Fi, CG2900 BT, SHRM modem/Phonet/GPRS + ISSW TEE, audio/mic/vibra, dual cameras (MT9V115 + IMX072/DW9714) via blobless SIA CSI-2, B2R2 V4L2 M2M |
@@ -102,6 +105,7 @@ mainline driver.
 | Honor View 10 (`berkeley`) | Kirin 970 | — | None | — | — | — | — | Second stage verified; no mainline BKL board tree yet |
 | HTC Touch Pro2 (`rhodium`) | MSM7200A | 6.18.y | Userspace | Yes | Yes | Yes (NAND RO) | Yes | Debian 13 `armel`, MDP3/MDDI KMS (48–64/81 Hz), Imageon 3D, BCM4325 WiFi/BT/FM, QWERTY/slide/zoom/touch, MicroP backlight/ALS/prox/LEDs, 900 mA AC charge, cpuidle + deep PC + instant pwrkey/slide wake, QDSP5 audio/MP3+AAC/VDEC/VENC, dual cameras, 3G/PPP/GNSS |
 | K-Touch i9 (`i9`) | MT6739 | 6.18.y | Userspace | Yes | Yes | Yes (eMMC) | Yes | OVL0/DSI0 KMS (48/50/60 Hz, `mm` off-0), GE8100 (48/49 Vulkan), deep suspend + RTC wake, audio (spk/hp/ep/mic), GC2385/GC5025, thermal/DVFS |
+| Motorola Razr 2019 (`olson`) | SDM710 | 6.18.y | Userspace | Yes | Yes | Yes (UFS) | Yes | Dual BOE DPU/DSI + touch/lid, Adreno 616, WCN3990 WiFi/BT, NFC, USB-C/PD/OTG, Venus H.264/H.265 enc/dec + SVP (CopyBuffer/DecryptCENC), QSEECom via `/dev/tee0`+`/dev/teepriv0` (`fpc1020_tee`/Keymaster/Widevine), CS47L90/CS35L41 audio, S5K5E9 + IMX519/AK7371 + AW3643 flash, AW869x haptic, ADSP SEE sensors, SAR/ToF, BWMON/DVFS/thermal |
 | Samsung Galaxy S10e (`beyond0lte`) | Exynos 9820 | v7.2.0 | Userspace | Yes | Yes* | Yes (UFS) | WIP | Touch/sensors/audio/BT; simpledrm only, panel and modem missing |
 | Samsung Galaxy S24 (`e1s`) | Exynos 2400 | — | None | — | — | — | — | Scaffolded second stage only |
 | Sony Xperia U (`kumquat`) | U8500 | 6.18.y | Userspace | Yes | Yes | Yes (eMMC) | Yes | MCDE/DSI0 (R61408 + AS3676), AB8500 BM/charger/fuel gauge, Mali-400 devfreq/thermal, CPUFreq, CW1200 Wi-Fi, CG2900 BT, SHRM modem/pep-gprs + ISSW TEE, cyttsp/keypad, audio/mic/vibra, LEDs/flash, dual cameras (MT9V115 + IMX072/DW9714) via blobless SIA CSI-2, B2R2 V4L2 M2M |
