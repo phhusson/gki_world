@@ -88,22 +88,26 @@ jobs:
             lz4 make python3 rsync xz-utils zstd
 
       - name: Cache Linux 6.18 source and Alpine armv7 rootfs
+        id: kernel-cache
         uses: actions/cache@v6
         with:
           path: |
             .kernel/linux-6.18.y
             .bootloader/alpine-armv7-root
-          key: sony-kumquat-linux-6.18-${{ hashFiles('device/sony/kumquat/linux/build-linux.sh', 'device/sony/kumquat/config.fragment', 'soc/stericsson/u8500/config.fragment') }}
+          key: sony-kumquat-linux-6.18-${{ hashFiles('device/sony/kumquat/linux/build-linux.sh', 'device/sony/kumquat/config.fragment', 'soc/stericsson/u8500/config.fragment', 'device/sony/kumquat/linux/patches/*.patch', 'soc/stericsson/u8500/linux/patches/*.patch') }}
           restore-keys: |
             sony-kumquat-linux-6.18-
 
-      - name: Fetch Linux 6.18 kernel if cache missed
+      - name: Fetch or reset Linux 6.18 kernel on cache miss
         run: |
           if [ ! -f ".kernel/linux-6.18.y/Makefile" ]; then
             mkdir -p .kernel
             git clone --depth=1 --branch linux-6.18.y \
               https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git \
               .kernel/linux-6.18.y
+          elif [ "${{ steps.kernel-cache.outputs.cache-hit }}" != "true" ]; then
+            git -C .kernel/linux-6.18.y checkout -- .
+            git -C .kernel/linux-6.18.y clean -fd
           fi
 
       - name: Build kumquat Linux boot image
