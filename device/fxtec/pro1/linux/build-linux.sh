@@ -7,8 +7,8 @@
 #   device/fxtec/pro1/linux/build-linux.sh [--kernel <dir>]
 #
 # Environment:
-#   KERNEL         kernel checkout (default: .kernel/pro1-v7.3.6, a git
-#                  worktree of .kernel/v7.3.6 so other ports' local changes
+#   KERNEL         kernel checkout (default: .kernel/pro1-6.18, a git
+#                  worktree of .kernel/linux-6.18.y so other ports' local changes
 #                  never leak into this build)
 #   JOBS           parallel build jobs
 #   CROSS_COMPILE  default: aarch64-linux-gnu-
@@ -23,7 +23,7 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
 DEV=$ROOT/device/fxtec/pro1
-KERNEL=${KERNEL:-$ROOT/.kernel/pro1-v7.3.6}
+KERNEL=${KERNEL:-$ROOT/.kernel/pro1-6.18}
 OUT=$ROOT/.bootloader/build-msm8998-linux
 JOBS=${JOBS:-$(nproc)}
 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
@@ -40,13 +40,14 @@ while [ $# -gt 0 ]; do
 done
 
 if [ ! -f "$KERNEL/Makefile" ]; then
-	echo "creating kernel worktree $KERNEL from .kernel/v7.3.6"
-	git -C "$ROOT/.kernel/v7.3.6" worktree add --detach "$KERNEL" v7.3.6
+	echo "creating kernel worktree $KERNEL from .kernel/linux-6.18.y"
+	git -C "$ROOT/.kernel/linux-6.18.y" worktree add --detach "$KERNEL" HEAD
 fi
 
 KBUILD="make -C $KERNEL ARCH=arm64 CROSS_COMPILE=$CROSS_COMPILE"
 
-for patch in "$ROOT"/soc/qcom/msm8998/linux/patches/*.patch \
+for patch in "$ROOT"/soc/qcom/linux/patches/0008-firmware-qcom-scm-qseecom-transport.patch \
+	     "$ROOT"/soc/qcom/msm8998/linux/patches/*.patch \
 	     "$DEV"/linux/patches/*.patch; do
 	[ -e "$patch" ] || continue
 	if git -C "$KERNEL" apply --check "$patch" 2>/dev/null; then

@@ -1,39 +1,16 @@
-From: Pierre-Hugues Husson <phh@phh.me>
-Subject: [PATCH] arm64: dts: qcom: msm8998-fxtec-pro1: enable Type-C OTG role switch
-
-Switch &usb3_dwc3 to dr_mode = "otg" with usb-role-switch defaulting to
-peripheral, and wire &pmi8998_charger's type-c-change IRQ and
-usb-role-switch = <&usb3_dwc3> so qcom_smbx drives role switching and
-5 V OTG VBUS boost.
-
 diff --git a/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts b/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
 --- a/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
 +++ b/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dts
-@@ -876,7 +876,9 @@
+@@ -768,8 +768,10 @@
+ };
+ 
  &usb3_dwc3 {
- 	/delete-property/ extcon;
- 	phys = <&qusb2phy>;
- 	phy-names = "usb2-phy";
- 	maximum-speed = "high-speed";
 -	dr_mode = "peripheral";
+-	extcon = <&extcon_usb>;
++	/delete-property/ extcon;
 +	dr_mode = "otg";
 +	usb-role-switch;
 +	role-switch-default-mode = "peripheral";
  };
- &usb3phy { status = "disabled"; };
-@@ -1895,4 +1897,15 @@
- &pmi8998_charger {
- 	monitored-battery = <&battery>;
-+	interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
-+		     <0x2 0x12 0x2 IRQ_TYPE_EDGE_BOTH>,
-+		     <0x2 0x16 0x1 IRQ_TYPE_EDGE_RISING>,
-+		     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>,
-+		     <0x2 0x13 0x7 IRQ_TYPE_EDGE_BOTH>;
-+	interrupt-names = "usb-plugin",
-+			  "bat-ov",
-+			  "wdog-bark",
-+			  "usbin-icl-change",
-+			  "type-c-change";
-+	usb-role-switch = <&usb3_dwc3>;
- 	status = "okay";
- };
+ 
+ &usb3phy {

@@ -1,8 +1,7 @@
 diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
-index 5c52007f9..d40cfcc0e 100644
 --- a/drivers/media/i2c/Kconfig
 +++ b/drivers/media/i2c/Kconfig
-@@ -267,6 +267,12 @@ config VIDEO_IMX355
+@@ -262,6 +262,12 @@
  	  To compile this driver as a module, choose M here: the
  	  module will be called imx355.
  
@@ -14,22 +13,20 @@ index 5c52007f9..d40cfcc0e 100644
 +
  config VIDEO_IMX412
  	tristate "Sony IMX412 sensor support"
- 	depends on OF
+ 	depends on OF_GPIO
 diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
-index d04bd5724..0a98766cc 100644
 --- a/drivers/media/i2c/Makefile
 +++ b/drivers/media/i2c/Makefile
-@@ -59,6 +59,7 @@ obj-$(CONFIG_VIDEO_IMX319) += imx319.o
+@@ -59,6 +59,7 @@
  obj-$(CONFIG_VIDEO_IMX334) += imx334.o
  obj-$(CONFIG_VIDEO_IMX335) += imx335.o
  obj-$(CONFIG_VIDEO_IMX355) += imx355.o
 +obj-$(CONFIG_VIDEO_IMX363) += imx363.o
  obj-$(CONFIG_VIDEO_IMX412) += imx412.o
  obj-$(CONFIG_VIDEO_IMX415) += imx415.o
- obj-$(CONFIG_VIDEO_IMX678) += imx678.o
+ obj-$(CONFIG_VIDEO_IR_I2C) += ir-kbd-i2c.o
 diff --git a/drivers/media/i2c/imx363.c b/drivers/media/i2c/imx363.c
 new file mode 100644
-index 000000000..58d9bfd3c
 --- /dev/null
 +++ b/drivers/media/i2c/imx363.c
 @@ -0,0 +1,785 @@

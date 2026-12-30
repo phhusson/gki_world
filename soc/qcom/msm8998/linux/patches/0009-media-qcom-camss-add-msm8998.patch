@@ -1,5 +1,4 @@
 diff --git a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
-index dac8d2ecf..ad9a25d8a 100644
 --- a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
 +++ b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
 @@ -14,6 +14,7 @@
@@ -10,7 +9,7 @@ index dac8d2ecf..ad9a25d8a 100644
  
  #define CSIPHY_3PH_LNn_CFG1(n)			(0x000 + 0x100 * (n))
  #define CSIPHY_3PH_LNn_CFG1_SWI_REC_DLY_PRG	(BIT(7) | BIT(6))
-@@ -1148,6 +1149,42 @@ static bool csiphy_is_gen2(u32 version)
+@@ -923,6 +924,42 @@
  	return ret;
  }
  
@@ -53,7 +52,7 @@ index dac8d2ecf..ad9a25d8a 100644
  static void csiphy_lanes_enable(struct csiphy_device *csiphy,
  				struct csiphy_config *cfg,
  				s64 link_freq, u8 lane_mask)
-@@ -1181,6 +1218,9 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
+@@ -956,6 +993,9 @@
  
  	if (csiphy_is_gen2(csiphy->camss->res->version))
  		csiphy_gen2_config_lanes(csiphy, settle_cnt);
@@ -64,10 +63,9 @@ index dac8d2ecf..ad9a25d8a 100644
  		csiphy_gen1_config_lanes(csiphy, cfg, settle_cnt);
  
 diff --git a/drivers/media/platform/qcom/camss/camss-csiphy.c b/drivers/media/platform/qcom/camss/camss-csiphy.c
-index 539ac4888..3f6a17aba 100644
 --- a/drivers/media/platform/qcom/camss/camss-csiphy.c
 +++ b/drivers/media/platform/qcom/camss/camss-csiphy.c
-@@ -180,9 +180,10 @@ static int csiphy_set_clock_rates(struct csiphy_device *csiphy)
+@@ -180,9 +180,10 @@
  				return -EINVAL;
  			}
  
@@ -81,10 +79,9 @@ index 539ac4888..3f6a17aba 100644
  				dev_err(dev, "clk set rate failed: %d\n", ret);
  				return ret;
 diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
-index 55c0a0ee3..96d14e66b 100644
 --- a/drivers/media/platform/qcom/camss/camss-vfe.c
 +++ b/drivers/media/platform/qcom/camss/camss-vfe.c
-@@ -874,7 +874,7 @@ void vfe_isr_reset_ack(struct vfe_device *vfe)
+@@ -870,7 +870,7 @@
   */
  void vfe_pm_domain_off(struct vfe_device *vfe)
  {
@@ -93,7 +90,7 @@ index 55c0a0ee3..96d14e66b 100644
  		return;
  
  	device_link_del(vfe->genpd_link);
-@@ -889,7 +889,7 @@ int vfe_pm_domain_on(struct vfe_device *vfe)
+@@ -885,7 +885,7 @@
  {
  	struct camss *camss = vfe->camss;
  
@@ -103,10 +100,9 @@ index 55c0a0ee3..96d14e66b 100644
  
  	vfe->genpd_link = device_link_add(camss->dev, vfe->genpd,
 diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
-index 68491b16d..c3473c070 100644
 --- a/drivers/media/platform/qcom/camss/camss.c
 +++ b/drivers/media/platform/qcom/camss/camss.c
-@@ -4697,20 +4697,15 @@ void camss_pm_domain_off(struct camss *camss, int id)
+@@ -3530,20 +3530,15 @@
  
  static int vfe_parent_dev_ops_get(struct camss *camss, int id)
  {
@@ -131,9 +127,9 @@ index 68491b16d..c3473c070 100644
  		struct vfe_device *vfe = &camss->vfe[id];
  
  		vfe_put(vfe);
-@@ -5393,7 +5388,8 @@ static int camss_probe(struct platform_device *pdev)
+@@ -4175,7 +4170,8 @@
+ 
  	if (camss->res->version == CAMSS_8x16 ||
- 	    camss->res->version == CAMSS_8x39 ||
  	    camss->res->version == CAMSS_8x53 ||
 -	    camss->res->version == CAMSS_8x96) {
 +	    camss->res->version == CAMSS_8x96 ||
@@ -141,7 +137,7 @@ index 68491b16d..c3473c070 100644
  		camss->ispif = devm_kcalloc(dev, 1, sizeof(*camss->ispif), GFP_KERNEL);
  		if (!camss->ispif)
  			return -ENOMEM;
-@@ -5602,6 +5598,238 @@ static const struct camss_resources sa8775p_resources = {
+@@ -4369,6 +4365,238 @@
  	.icc_path_num = ARRAY_SIZE(icc_res_sa8775p),
  };
  
@@ -380,8 +376,8 @@ index 68491b16d..c3473c070 100644
  static const struct camss_resources sdm660_resources = {
  	.version = CAMSS_660,
  	.csiphy_res = csiphy_res_660,
-@@ -5749,6 +5977,7 @@ static const struct of_device_id camss_dt_match[] = {
- 	{ .compatible = "qcom,msm8939-camss", .data = &msm8939_resources },
+@@ -4473,6 +4701,7 @@
+ 	{ .compatible = "qcom,msm8916-camss", .data = &msm8916_resources },
  	{ .compatible = "qcom,msm8953-camss", .data = &msm8953_resources },
  	{ .compatible = "qcom,msm8996-camss", .data = &msm8996_resources },
 +	{ .compatible = "qcom,msm8998-camss", .data = &msm8998_resources },

@@ -1,0 +1,69 @@
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -2107,22 +2107,44 @@
+ 		return -EINVAL;
+ 
+ 	alloc_len = PAGE_ALIGN(img_len);
+-	buf = memremap(0x9e400000, alloc_len, MEMREMAP_WC);
+-	if (!buf)
+-		return -ENOMEM;
++	if (of_machine_is_compatible("fxtec,pro1")) {
++		dma_addr_t phys = 0;
+ 
+-	memcpy(buf, img_data, img_len);
++		buf = dma_alloc_coherent(__scm->dev, alloc_len, &phys,
++					 GFP_KERNEL | GFP_DMA32);
++		if (!buf)
++			return -ENOMEM;
+ 
+-	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+-	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
+-	desc.cmd = QSEECOM_TZ_CMD_APP_START;
+-	desc.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_VAL, QCOM_SCM_VAL);
+-	desc.args[0] = mdt_len;
+-	desc.args[1] = img_len;
+-	desc.args[2] = 0x9e400000;
++		memcpy(buf, img_data, img_len);
+ 
+-	status = qcom_scm_qseecom_call(&desc, &res);
+-	memunmap(buf);
++		desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
++		desc.svc = QSEECOM_TZ_SVC_APP_MGR;
++		desc.cmd = QSEECOM_TZ_CMD_APP_START;
++		desc.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_VAL, QCOM_SCM_VAL);
++		desc.args[0] = mdt_len;
++		desc.args[1] = img_len;
++		desc.args[2] = phys;
++
++		status = qcom_scm_qseecom_call(&desc, &res);
++		dma_free_coherent(__scm->dev, alloc_len, buf, phys);
++	} else {
++		buf = memremap(0x9e400000, alloc_len, MEMREMAP_WC);
++		if (!buf)
++			return -ENOMEM;
++
++		memcpy(buf, img_data, img_len);
++
++		desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
++		desc.svc = QSEECOM_TZ_SVC_APP_MGR;
++		desc.cmd = QSEECOM_TZ_CMD_APP_START;
++		desc.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_VAL, QCOM_SCM_VAL);
++		desc.args[0] = mdt_len;
++		desc.args[1] = img_len;
++		desc.args[2] = 0x9e400000;
++
++		status = qcom_scm_qseecom_call(&desc, &res);
++		memunmap(buf);
++	}
+ 
+ 	if (result)
+ 		*result = res.result;
+@@ -2831,6 +2853,7 @@
+ 	{ .compatible = "dell,inspiron-14-plus-7441" },
+ 	{ .compatible = "dell,latitude-7455" },
+ 	{ .compatible = "dell,xps13-9345" },
++	{ .compatible = "fxtec,pro1" },
+ 	{ .compatible = "hp,elitebook-ultra-g1q" },
+ 	{ .compatible = "hp,omnibook-x14" },
+ 	{ .compatible = "huawei,gaokun3" },

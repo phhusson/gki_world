@@ -1,10 +1,9 @@
 diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
-index 5c52007f9..402851a01 100644
 --- a/drivers/media/i2c/Kconfig
 +++ b/drivers/media/i2c/Kconfig
-@@ -804,6 +804,13 @@ config VIDEO_S5K3M5
- 	  To compile this driver as a module, choose M here: the
- 	  module will be called s5k3m5.
+@@ -739,6 +739,13 @@
+ 	  This is a V4L2 sensor driver for Samsung S5C73M3
+ 	  8 Mpixel camera.
  
 +config VIDEO_S5K4H7
 +	tristate "Samsung S5K4H7 sensor support"
@@ -17,20 +16,18 @@ index 5c52007f9..402851a01 100644
  	tristate "Samsung S5K5BAF sensor support"
  	help
 diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
-index d04bd5724..324f71592 100644
 --- a/drivers/media/i2c/Makefile
 +++ b/drivers/media/i2c/Makefile
-@@ -130,6 +130,7 @@ obj-$(CONFIG_VIDEO_RDACM21) += rdacm21.o
- obj-$(CONFIG_VIDEO_RJ54N1) += rj54n1cb0c.o
- obj-$(CONFIG_VIDEO_S5C73M3) += s5c73m3/
- obj-$(CONFIG_VIDEO_S5K3M5) += s5k3m5.o
-+obj-$(CONFIG_VIDEO_S5K4H7) += s5k4h7.o
- obj-$(CONFIG_VIDEO_S5K5BAF) += s5k5baf.o
+@@ -130,6 +130,7 @@
  obj-$(CONFIG_VIDEO_S5K6A3) += s5k6a3.o
- obj-$(CONFIG_VIDEO_S5KJN1) += s5kjn1.o
+ obj-$(CONFIG_VIDEO_SAA6588) += saa6588.o
+ obj-$(CONFIG_VIDEO_SAA6752HS) += saa6752hs.o
++obj-$(CONFIG_VIDEO_S5K4H7) += s5k4h7.o
+ obj-$(CONFIG_VIDEO_SAA7110) += saa7110.o
+ obj-$(CONFIG_VIDEO_SAA711X) += saa7115.o
+ obj-$(CONFIG_VIDEO_SAA7127) += saa7127.o
 diff --git a/drivers/media/i2c/s5k4h7.c b/drivers/media/i2c/s5k4h7.c
 new file mode 100644
-index 000000000..e016c026a
 --- /dev/null
 +++ b/drivers/media/i2c/s5k4h7.c
 @@ -0,0 +1,751 @@
