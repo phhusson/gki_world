@@ -675,6 +675,9 @@ static void max77705_usbc_sync_state(struct max77705_usbc *usbc, bool from_probe
 	usbc->last_cc_stat = cc_stat;
 }
 
+static void max77705_usbc_read_vdm_resp(struct max77705_usbc *usbc, u8 id,
+					const char *name);
+
 static bool max77705_usbc_handle_pd(struct max77705_usbc *usbc, u8 pd_msg)
 {
 	switch (pd_msg) {
@@ -701,11 +704,19 @@ static bool max77705_usbc_handle_pd(struct max77705_usbc *usbc, u8 pd_msg)
 		mutex_unlock(&usbc->lock);
 		break;
 
+	case 0x42: /* VDM_ACK_Received */
+	case MAX77705_PDMSG_DP_STATUS:
 	case MAX77705_PDMSG_DP_ENTER_MODE:
 	case MAX77705_PDMSG_DP_CONFIGURE:
 	case MAX77705_PDMSG_DP_ATTENTION:
 		usbc->dp_active = true;
 		dev_info(usbc->dev, "DisplayPort Alt Mode event 0x%02x\n", pd_msg);
+		if (pd_msg == MAX77705_PDMSG_DP_STATUS || pd_msg == 0x42)
+			max77705_usbc_read_vdm_resp(usbc, MAX77705_VDM_ID_DP_STATUS, "DP_STATUS");
+		else if (pd_msg == MAX77705_PDMSG_DP_CONFIGURE)
+			max77705_usbc_read_vdm_resp(usbc, MAX77705_VDM_ID_DP_CONFIGURE, "DP_CONFIGURE");
+		else if (pd_msg == MAX77705_PDMSG_DP_ATTENTION)
+			max77705_usbc_read_vdm_resp(usbc, MAX77705_VDM_ID_ATTENTION, "DP_ATTENTION");
 		break;
 
 	case MAX77705_PDMSG_DP_EXIT_MODE:
@@ -715,7 +726,7 @@ static bool max77705_usbc_handle_pd(struct max77705_usbc *usbc, u8 pd_msg)
 		break;
 
 	default:
-		dev_dbg(usbc->dev, "PD msg 0x%02x\n", pd_msg);
+		dev_info(usbc->dev, "PD msg 0x%02x\n", pd_msg);
 		break;
 	}
 
@@ -826,8 +837,8 @@ static void max77705_usbc_read_vdm_resp(struct max77705_usbc *usbc, u8 id,
 		if (svid == 0xff01 && ((vdm_hdr >> 6) & 0x3) == 1) {
 			dev_info(usbc->dev, "DisplayPort ENTER_MODE ACK\n");
 			if (!usbc->dp_configured && usbc->dp_pin_assignment) {
-				u8 pin = (usbc->dp_pin_assignment & 0x08) ? 0x08 :
-					 (usbc->dp_pin_assignment & 0x04) ? 0x04 : 0;
+				u8 pin = (usbc->dp_pin_assignment & 0x04) ? 0x04 :
+					 (usbc->dp_pin_assignment & 0x08) ? 0x08 : 0;
 
 				if (pin) {
 					usbc->dp_selected_pin = pin;

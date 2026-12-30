@@ -1618,3 +1618,55 @@ Verified live on SM-G970F (`RF8M40550Q`, kernel `#266`) over Wi-Fi ADB
     Exynos9820 aborts reading `reg_pma + 0x700` even with all `CMU_FSYS0A`
     clocks enabled (`ctrl_aclk`, `ctrl_pclk`, `scl_pclk`, `ref_pll`); needs
     the vendor Exynos9820 USBDP Gen2 v4 PMA init sequence.
+
+### USB 3.1 SuperSpeed, PPS, DisplayPort Alt Mode & DECON2 (Linux 6.18.67)
+
+Verified live on SM-G970F (`RF8M40550Q`, `beyond0lte-6.18`):
+
+- **USB 3.1 SuperSpeed (`5000M`) on both orientations:**
+  - Wired `CMU_FSYS0A` USBDP gates in `exynos9820_core_clk_names`, cleared
+    `LINKCTRL_FORCE_RXELECIDLE`, and added vendor Exynos9820 `GUSB3PIPECTL` /
+    `DWC3_LLUCTL` / `DWC3_LSKIPFREQ` setup after `dwc3_core_soft_reset()`.
+  - Kingston DataTraveler Duo (`0951:173c`) enumerated at `5000M` on both
+    `CC1` (**78.1 MB/s**) and `CC2` (**77.0 MB/s**), 0 errors.
+- **Boot watchdog fix:**
+  - Disabled `&watchdog_cl0` in `board.dts` so `s3c2410_wdt` does not stop
+    2ndstage's 60s boot watchdog on probe.
+- **USB PD PPS (`max77705-usbc`):**
+  - Added `pps_request` (WO) and `pps_status` (RO) sysfs attrs using
+    `OPCODE_SET_PPS (0x3c)`, `OPCODE_APDO_SRCCAP_REQUEST (0x3a)`, and
+    `OPCODE_GET_PPS_STATUS (0x3b)`. Live-verified `5 8400 3000` and
+    `5 9600 3000` on a PPS charger.
+- **DisplayPort Alt Mode (`max77705-usbc`) + `displayport@130b0000` + `DECON2` (`0x19050000`):**
+  - Unmasked all 8 VDM IRQs (`MAX77705_VDM_INT_M_INIT = 0x00`), added
+    `OPCODE_SET_ALTMODE (0x55=0x03)` and VDM `DISCOVER_IDENTITY` → `SVIDS` →
+    `MODES` → `ENTER_MODE` → `DP_CONFIGURE` negotiation, plus `PD msg`
+    `0x42/0x66/0x67/0x68` `DP_STATUS`/`DP_CONFIGURE`/`ATTENTION` response
+    decoding.
+  - Added `exynos9820_dp_aux.c` (AUX/DPCD/EDID, 4-lane HBR link training,
+    internal `SA_CRC`, 1080p60 BIST, and `DECON2` `0x19050000` → `OUTFIFO0` →
+    `DP_IF` → `DP0` bring-up).
+  - **Root cause found for black screen after link training**: `PCS_LANE_CONTROL`
+    (`0x3004`) and `phy_tune` lane map must use `dp_sw_sel = !sbu_sel`
+    (`sbu_sel=0` → `0x1023`/`map_rev`, `sbu_sel=1` → `0x2310`/`map_norm`),
+    matching vendor `displayport_drv.c:2655-2656`. Fixed `CMN_REG0009` (`0x0024`)
+    `ANA_AUX_TX_LVL_CTRL` shift to bits `[6:3]` (`0x0d << 3`).
+  - **Live-verified on Xreal/Nreal Air glasses (`VID 0x3318`, `3318:0424`):**
+    - `OTG 5V VBUS` enabled, USB2 `3318:0424 Air` enumerated (4 HID interfaces).
+    - Full `DPCD` (`12 0a 84 00...`, DP 1.2 HBR 4-lane) and 128-byte EDID
+      (`MRG`, `Air`, `1920x1080@60Hz`).
+    - 4-lane HBR (10.8 Gbps) link training locked (`77 77 01 00`), `pwr=0x01`
+      (D0), 1080p60 AVI InfoFrame sent.
+    - **1080p60 BIST color bars** displayed live in the glasses.
+    - **Real `DECON2` (`0x19050000`) → `DP0` (`0x130b0000`)** video mode
+      running at **60 Hz** (`fcnt 15 -> 75 in 1s`, `lh=0`, `dpconn=0x32`,
+      `int=0x3000`, `eint=0`, `STRM_VALID_MON=1`, `DPCD 0x205 = 0x01 IN_SYNC`)
+      displayed live **solid red** and **solid blue** in the glasses.
+      (Note: switching `color` without waiting for `RUN_STATUS=0` caused a
+      transient `mapi=1` underflow on `color=3`.)
+  - **VIA `2109` USB-C HDMI dock (`DP caps=0x00000c05`, C+D):**
+    - `PDO2: 9000 mV / 1780 mA [selected]` with external PD power.
+    - Preferring Pin C (`0x04`) stopped the repeating `pd=0x90` IRQ loop.
+    - Decoded `DP_STATUS`: `status=0x0000001a conn=1 multi=1 hpd=0 irq=0`
+      (dock prefers Pin D multi-function and has not asserted HDMI HPD yet;
+      AUX currently times out with `mon1=0x00000200`).

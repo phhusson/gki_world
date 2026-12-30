@@ -521,33 +521,25 @@ Blocked / next:
 - **Persistent WiFi & Bluetooth MACs**: `wlan0` = `02:aa:eb:3e:a3:3a`
   (from `/dev/sda2` `persist/wlan_mac.bin`), `hci0` = `02:aa:eb:3e:a3:3b`
   (`wlan_mac + 1` via `gkiw-bt set-addr` / `MGMT_OP_SET_PUBLIC_ADDRESS`).
-- **Betterlife fingerprint sensor via QSEECom (`btlap64`, `BF3582P`)**:
+- **Betterlife fingerprint sensor via QSEECom (`btlap64`)**:
   `soc/qcom/msm8998/linux/patches/0025-firmware-qcom-scm-qseecom-app-load.patch`
   exposes `/dev/qseecom` (`dma_alloc_coherent(..., GFP_DMA32)`).
-  [btl_3582p_test.c](../tools/btl_3582p_test.c) powers `tlmm 25`, resets
+  [btl_ops_test.c](../tools/btl_ops_test.c) powers `tlmm 25`, resets
   `tlmm 7`, monitors `tlmm 126` via GPIO v2 ioctl, loads
-  `vendor_a:/firmware/btlap64.{mdt,b00..b07}` (`app_id=131074`), sends the
-  packed 300-byte `fingerprint_chip_parmas_t` for **`BF3582P`**
-  (`r3d=0x79 != 0`, 21 `(reg,val)` pairs, `intdacp=capdacp=0x7b`,
-  `60×80`, `chip_id=0x5783`), and verifies full live finger detection and
-  grayscale capture over `spi_5` (`spi_id=5, speed=8`):
-  - `GET_CHIPID` (`0xd9`): **`0x5783`**; all 18 post-reset registers match
-    `reg_values_3582P` (`r10=58 r11=00 r12=06 r17=01 r1b=7b r1c=7b r1d=90
-    r1e=90 r23=00 r24=45 r25=00 r26=05 r2b=38 r2d=e1 r31=2e r32=33 r39=b3
-    r3d=71`).
-  - `SET_INT_MODE` (`0xcb`, `dacp=0x7b, 1`): `r34=0x02 r1c=0x7b`;
-    `irq(126)` is **`0`** with no finger and **`1`** when touching.
-  - 2-pass capture (`SET_CAPTURE_MODE` `0xca` → `irq=1` in `5 ms` →
-    `CAPTURE_IMG` `0xd1`) auto-calibrates `dacp` from `0x7b` to **`0x98`**.
-  - `DEBUG_CMD` (`0xd3`) raw **`60×80`** image:
-    - No finger: `min=205 max=240 mean=234.06 std=4.21`
-    - Touching: **`min=0 max=255 mean=127.04 std=77.23 nz=4567/4800`**
-      (`5b 91 b5 cc d7 d4 c9 af 90 57 2d 26 3b 3f 3c 47`).
-  - `IMG_PREPROCESS` (`0xd2`, `ib[16]=min_area, ib[18]=min_qua`;
-    `ob[16]=area, ob[18]=qua`):
-    - No finger: `st=5 area=0 qua=0`
-    - Touching: **`st=0 area=100 qua=93`**
-  - `ADJUST_DACP` (`0xd0`, `0x98`): `st=0 → 0xa0`.
+  `vendor_a:/firmware/btlap64.{mdt,b00..b07}` (`app_id=131074`), and
+  verifies live QSEECom commands against `spi_5` (`spi_id=5, speed=8`):
+  - `SPI_PARAMS` (`0xe0`), `GET_CHIPID` (`0xd9` → **`0x5783`**),
+    `CHIP_PARAMS` (`0xdc`, 300-byte `btl_chip_parmas_t` from
+    `libBtlFpHal.so @ 0x381b8`), `INIT_DEV` (`0xd4`) — all `status=0`.
+  - `READ_REG` (`0xcf`): `r36=0x83`, `r37=0x57` (`0x5783`), `r31=0x6d`,
+    `r32=0x33`.
+  - `SET_CAPTURE_MODE` (`0xca`, `0`/`1`/`2`): `r28=0x02`, `r1c=0x00/01/02`,
+    `r10=0x10`; `ADJUST_DACP` (`0xd0`) → **`0x27`**.
+  - `CAPTURE_IMG` (`0xd1`) + `IMG_PREPROCESS` (`0xd2`): `status=0`,
+    `qua=100`, `area=0` (still constant on touch; next step is checking
+    `vendor_a` config XML and decoding `enrol`/`identify` opcodes).
+  - `SET_INT_MODE` (`0xcb`, `1`): `r28=0x01`, `r10=0x00`, `r21=0xc0`,
+    `r22=0x3f`; transitions `irq(126)` `0 → 1` (stays latched high).
 
 ## Verified Venus video codec result
 
