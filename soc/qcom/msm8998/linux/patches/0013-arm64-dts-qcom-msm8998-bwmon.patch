@@ -1,11 +1,68 @@
 diff --git a/arch/arm64/boot/dts/qcom/msm8998.dtsi b/arch/arm64/boot/dts/qcom/msm8998.dtsi
-index 5038d0009..2c0bd5029 100644
 --- a/arch/arm64/boot/dts/qcom/msm8998.dtsi
 +++ b/arch/arm64/boot/dts/qcom/msm8998.dtsi
-@@ -3373,3 +4198,56 @@
-+			#interconnect-cells = <1>;
-+		};
-+
+@@ -8,6 +8,7 @@
+ #include <dt-bindings/clock/qcom,mmcc-msm8998.h>
+ #include <dt-bindings/clock/qcom,rpmcc.h>
+ #include <dt-bindings/firmware/qcom,scm.h>
++#include <dt-bindings/interconnect/qcom,msm8998.h>
+ #include <dt-bindings/power/qcom-rpmpd.h>
+ #include <dt-bindings/gpio/gpio.h>
+ 
+@@ -1674,6 +1675,9 @@
+ 			reg = <0x01da4000 0x2500>;
+ 			interrupts = <GIC_SPI 265 IRQ_TYPE_LEVEL_HIGH>;
+ 			phys = <&ufsphy>;
++			interconnects = <&a1noc MSM8998_MASTER_UFS &bimc MSM8998_SLAVE_EBI>,
++					<&gnoc MSM8998_MASTER_APPS_PROC &cnoc MSM8998_SLAVE_UFS_CFG>;
++			interconnect-names = "ufs-ddr", "cpu-ufs";
+ 			phy-names = "ufsphy";
+ 			lanes-per-direction = <2>;
+ 			power-domains = <&gcc UFS_GDSC>;
+@@ -2188,6 +2192,8 @@
+ 			compatible = "qcom,adreno-540.1", "qcom,adreno";
+ 			reg = <0x05000000 0x40000>;
+ 			reg-names = "kgsl_3d0_reg_memory";
++			interconnects = <&bimc MSM8998_MASTER_OXILI &bimc MSM8998_SLAVE_EBI>;
++			interconnect-names = "gfx-mem";
+ 
+ 			clocks = <&gcc GCC_GPU_CFG_AHB_CLK>,
+ 				<&gpucc RBBMTIMER_CLK>,
+@@ -2844,6 +2850,9 @@
+ 			#address-cells = <1>;
+ 			#size-cells = <1>;
+ 			ranges;
++			interconnects = <&a1noc MSM8998_MASTER_USB3 &bimc MSM8998_SLAVE_EBI>,
++					<&gnoc MSM8998_MASTER_APPS_PROC &cnoc MSM8998_SLAVE_USB3_0>;
++			interconnect-names = "usb-ddr", "apps-usb";
+ 
+ 			clocks = <&gcc GCC_CFG_NOC_USB3_AXI_CLK>,
+ 				 <&gcc GCC_USB30_MASTER_CLK>,
+@@ -3505,6 +3514,10 @@
+ 
+ 			mdss_mdp: display-controller@c901000 {
+ 				compatible = "qcom,msm8998-dpu";
++				interconnects = <&mnoc MSM8998_MASTER_MDP_P0 &bimc MSM8998_SLAVE_EBI>,
++						<&mnoc MSM8998_MASTER_MDP_P1 &bimc MSM8998_SLAVE_EBI>,
++						<&mnoc MSM8998_MASTER_ROTATOR &bimc MSM8998_SLAVE_EBI>;
++				interconnect-names = "mdp0-mem", "mdp1-mem", "rotator-mem";
+ 				reg = <0x0c901000 0x8f000>,
+ 				      <0x0c9a8e00 0xf0>,
+ 				      <0x0c9b0000 0x3000>,
+@@ -3835,6 +3848,9 @@
+ 		venus: video-codec@cc00000 {
+ 			compatible = "qcom,msm8998-venus";
+ 			reg = <0x0cc00000 0xff000>;
++			interconnects = <&mnoc MSM8998_MASTER_VENUS &bimc MSM8998_SLAVE_EBI>,
++					<&gnoc MSM8998_MASTER_APPS_PROC &mnoc MSM8998_SLAVE_VENUS_CFG>;
++			interconnect-names = "video-mem", "cpu-cfg";
+ 			interrupts = <GIC_SPI 287 IRQ_TYPE_LEVEL_HIGH>;
+ 			power-domains = <&mmcc VIDEO_TOP_GDSC>;
+ 			clocks = <&mmcc VIDEO_CORE_CLK>,
+@@ -4147,6 +4163,101 @@
+ 			interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL_HIGH>;
+ 		};
+ 
 +		cpu_bwmon: pmu@1008000 {
 +			compatible = "qcom,msm8998-bwmon";
 +			reg = <0x01008000 0x300>, <0x01001000 0x200>;
@@ -54,6 +111,51 @@ index 5038d0009..2c0bd5029 100644
 +					opp-peak-kBps = <13763000>;
 +				};
 +			};
++		};
++
++		bimc: interconnect@1008300 {
++			compatible = "qcom,msm8998-bimc";
++			reg = <0x01008300 0xfd00>;
++			#interconnect-cells = <1>;
++		};
++
++		cnoc: interconnect-cnoc {
++			compatible = "qcom,msm8998-cnoc";
++			#interconnect-cells = <1>;
++		};
++
++		snoc: interconnect@1620000 {
++			compatible = "qcom,msm8998-snoc";
++			reg = <0x01620000 0x40000>;
++			#interconnect-cells = <1>;
++		};
++
++		a1noc: interconnect@1669000 {
++			compatible = "qcom,msm8998-a1noc";
++			reg = <0x01669000 0x3000>;
++			clocks = <&gcc GCC_UFS_AXI_CLK>,
++				 <&gcc GCC_AGGRE1_UFS_AXI_CLK>,
++				 <&gcc GCC_AGGRE1_USB3_AXI_CLK>;
++			clock-names = "ufs_axi", "aggre1_ufs_axi", "aggre1_usb3_axi";
++			#interconnect-cells = <1>;
++		};
++
++		a2noc: interconnect-a2noc {
++			compatible = "qcom,msm8998-a2noc";
++			#interconnect-cells = <1>;
++		};
++
++		mnoc: interconnect@1744000 {
++			compatible = "qcom,msm8998-mnoc";
++			reg = <0x01744000 0x8000>;
++			clocks = <&mmcc MNOC_AHB_CLK>;
++			clock-names = "mnoc_ahb";
++			#interconnect-cells = <1>;
++		};
++
++		gnoc: interconnect-gnoc {
++			compatible = "qcom,msm8998-gnoc";
++			#interconnect-cells = <1>;
 +		};
 +
  		wifi: wifi@18800000 {
