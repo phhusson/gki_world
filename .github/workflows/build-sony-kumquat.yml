@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write
   actions: read
 
 jobs:
@@ -59,7 +59,14 @@ jobs:
             .github/workflows/build-sony-kumquat.yml \
             device/sony/kumquat \
             soc/stericsson/u8500 \
-            global/harness/linux || echo "DIFF_ERROR")
+            global/harness/linux \
+            global/drivers/media/platform/u8500-b2r2 \
+            global/drivers/media/platform/u8500-vdec \
+            global/drivers/media/platform/u8500-sia \
+            global/drivers/media/i2c/mt9v115 \
+            global/drivers/bluetooth/btcg2900 \
+            global/drivers/iio/proximity/apds9702 \
+            global/drivers/leds/flash/lm3561 || echo "DIFF_ERROR")
           if [ -n "$CHANGED" ]; then
             echo "Relevant changes detected:"
             echo "$CHANGED"
@@ -84,7 +91,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ca-certificates cpio curl \
             device-tree-compiler flex gcc-arm-linux-gnueabihf \
-            libc6-dev-armhf-cross git kmod libncurses-dev libssl-dev \
+            jq libc6-dev-armhf-cross git kmod libncurses-dev libssl-dev \
             lz4 make python3 rsync xz-utils zstd
 
       - name: Cache Linux 6.18 source and Alpine armv7 rootfs
@@ -113,9 +120,119 @@ jobs:
       - name: Build kumquat Linux boot image
         run: ./device/sony/kumquat/linux/build-linux.sh
 
-      - name: Upload kumquat boot image artifact
+      - name: Package gkiw-boot-sony-kumquat.tar.gz
+        run: |
+          set -euo pipefail
+          BOARD="sony-kumquat"
+          KDIR=".kernel/linux-6.18.y"
+          LINUX_OUT=".bootloader/build-u8500-kumquat-linux"
+          BUNDLE_OUT=".bootloader/out/${BOARD}"
+          STAGE=$(mktemp -d)
+          trap 'rm -rf "$STAGE"' EXIT
+
+          KVER=$(cat "${KDIR}/include/config/kernel.release")
+          mkdir -p "$BUNDLE_OUT" \
+            "$STAGE/2ndstage/dtbs" \
+            "$STAGE/gki_world/${BOARD}/lib/modules/${KVER}/extra"
+
+          gzip -9c "${KDIR}/arch/arm/boot/Image" > "$STAGE/2ndstage/Image.gz"
+          cp -f "${KDIR}/.config" "$STAGE/2ndstage/Image.gz-config"
+          cp -f "${KDIR}/arch/arm/boot/dts/st/ste-ux500-sony-kumquat.dtb" \
+            "$STAGE/2ndstage/dtbs/ste-ux500-sony-kumquat.dtb"
+          cp -f "${LINUX_OUT}/gkiw-linux-kumquat.img" "$STAGE/2ndstage/boot.img"
+          printf '%s\n' "console=ttyAMA2,115200n8 ignore_loglevel panic=10 oops=panic" \
+            > "$STAGE/2ndstage/cmdline"
+
+          # Extract built out-of-tree modules from initramfs.cpio.gz.
+          RD_TMP=$(mktemp -d)
+          gzip -dc "${LINUX_OUT}/initramfs.cpio.gz" | (cd "$RD_TMP" && cpio -idmu --quiet 'lib/modules/*.ko')
+          cp -f "$RD_TMP"/lib/modules/*.ko "$STAGE/gki_world/${BOARD}/lib/modules/${KVER}/extra/"
+          rm -rf "$RD_TMP"
+
+          if [ -f "device/sony/kumquat/firmware.yaml" ]; then
+            cp -f "device/sony/kumquat/firmware.yaml" "$STAGE/gki_world/${BOARD}/firmware.yaml"
+          fi
+          if [ -f "global/harness/linux/gkiw-install" ]; then
+            mkdir -p "$STAGE/gki_world/${BOARD}/usr/bin"
+            cp -f "global/harness/linux/gkiw-install" "$STAGE/gki_world/${BOARD}/usr/bin/gkiw-install"
+            chmod +x "$STAGE/gki_world/${BOARD}/usr/bin/gkiw-install"
+          fi
+
+          tar -C "$STAGE" -czf "${BUNDLE_OUT}/gkiw-boot-${BOARD}.tar.gz" \
+            2ndstage "gki_world/${BOARD}"
+          ls -lh "${BUNDLE_OUT}/gkiw-boot-${BOARD}.tar.gz"
+          tar -tzf "${BUNDLE_OUT}/gkiw-boot-${BOARD}.tar.gz"
+
+      - name: Upload kumquat boot image artifacts
         uses: actions/upload-artifact@v7
         with:
           name: sony-kumquat-${{ github.sha }}
           retention-days: 14
-          path: .bootloader/build-u8500-kumquat-linux/gkiw-linux-kumquat.img
+          path: |
+            .bootloader/build-u8500-kumquat-linux/gkiw-linux-kumquat.img
+            .bootloader/out/sony-kumquat/gkiw-boot-sony-kumquat.tar.gz
+
+      - name: Publish release tarball and update builds branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOARD: sony-kumquat
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${SHA:0:12}"
+          TAG="build-${BOARD}-${SHORT_SHA}"
+          TARBALL=".bootloader/out/${BOARD}/gkiw-boot-${BOARD}.tar.gz"
+          KVER=$(cat ".kernel/linux-6.18.y/include/config/kernel.release")
+          if [ -z "$KVER" ]; then
+            echo "failed to determine kver for $BOARD" >&2
+            exit 1
+          fi
+          HASH="sha256-$(openssl dgst -sha256 -binary "$TARBALL" | base64 -w0)"
+          URL="https://github.com/${REPO}/releases/download/${TAG}/gkiw-boot-${BOARD}.tar.gz"
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$TARBALL" --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" "$TARBALL" \
+              --repo "$REPO" \
+              --title "${BOARD} ${SHORT_SHA} (${KVER})" \
+              --notes "Automated build of ${BOARD} from ${SHA} (${KVER})." \
+              --target "$SHA"
+          fi
+
+          JSON_TMP=$(mktemp)
+          jq -n --arg url "$URL" --arg hash "$HASH" --arg kver "$KVER" \
+            '{url: $url, hash: $hash, kver: $kver}' > "$JSON_TMP"
+
+          WORK=$(mktemp -d)
+          trap 'rm -rf "$WORK" "$JSON_TMP"' EXIT
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          for attempt in 1 2 3; do
+            rm -rf "$WORK/repo"
+            git init "$WORK/repo"
+            git -C "$WORK/repo" remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+            if git -C "$WORK/repo" fetch --depth=1 origin builds; then
+              git -C "$WORK/repo" checkout -B builds FETCH_HEAD
+            else
+              git -C "$WORK/repo" checkout --orphan builds
+            fi
+            cp "$JSON_TMP" "$WORK/repo/${BOARD}.json"
+            git -C "$WORK/repo" add "${BOARD}.json"
+            if git -C "$WORK/repo" diff --cached --quiet; then
+              echo "${BOARD}.json unchanged on builds branch."
+              break
+            fi
+            git -C "$WORK/repo" commit -m "builds: update ${BOARD}.json for ${SHORT_SHA} (${KVER}) [skip ci]"
+            if git -C "$WORK/repo" push origin builds; then
+              echo "Updated ${BOARD}.json on builds branch."
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "Failed to push builds branch after 3 attempts" >&2
+              exit 1
+            fi
+            sleep 2
+          done
