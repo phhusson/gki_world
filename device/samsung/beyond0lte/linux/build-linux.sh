@@ -46,6 +46,10 @@ cp "$ROOT/device/samsung/beyond0lte/linux/board.dts" \
 	"$KERNEL/arch/arm64/boot/dts/exynos/exynos9820-beyond0lte.dts"
 cp "$ROOT/global/drivers/usb/typec/max77705-usbc/max77705-usbc.c" \
 	"$KERNEL/drivers/usb/typec/max77705-usbc.c"
+cp "$ROOT/global/drivers/gpu/drm/exynos9820-dp/exynos9820_dp_aux.c" \
+	"$KERNEL/drivers/phy/samsung/exynos9820_dp_aux.c"
+cp "$ROOT/global/drivers/phy/samsung/exynos9820-usbdp-gen2/"* \
+	"$KERNEL/drivers/phy/samsung/"
 
 make -C "$KERNEL" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" -j"$JOBS" \
 	Image exynos/exynos9820-beyond0lte.dtb

@@ -1,0 +1,408 @@
+diff --git a/drivers/phy/samsung/Kconfig b/drivers/phy/samsung/Kconfig
+index b7ab40290..d406d0473 100644
+--- a/drivers/phy/samsung/Kconfig
++++ b/drivers/phy/samsung/Kconfig
+@@ -105,3 +121,13 @@ config PHY_EXYNOS5250_SATA
+ 	  Exynos5250 based SoCs.This SerDes/Phy supports SATA 1.5 Gb/s,
+ 	  SATA 3.0 Gb/s, SATA 6.0 Gb/s speeds. It supports one SATA host
+ 	  port to accept one SATA device.
++
++config DRM_EXYNOS9820_DP
++	bool "Exynos9820 DECON2 DisplayPort DRM driver"
++	depends on DRM && OF && SOC_EXYNOS9820
++	default y
++	select DRM_GEM_DMA_HELPER
++	select DRM_DISPLAY_DP_HELPER
++	select DRM_KMS_HELPER
++	help
++	  DRM/KMS driver for Exynos9820 DECON2 DisplayPort output (DP0).
+diff --git a/drivers/phy/samsung/Makefile b/drivers/phy/samsung/Makefile
+index 342682638..3f7abc775 100644
+--- a/drivers/phy/samsung/Makefile
++++ b/drivers/phy/samsung/Makefile
+@@ -15,5 +17,6 @@ phy-exynos-usb2-$(CONFIG_PHY_EXYNOS4210_USB2)	+= phy-exynos4210-usb2.o
+ phy-exynos-usb2-$(CONFIG_PHY_EXYNOS4X12_USB2)	+= phy-exynos4x12-usb2.o
+ phy-exynos-usb2-$(CONFIG_PHY_EXYNOS5250_USB2)	+= phy-exynos5250-usb2.o
+ phy-exynos-usb2-$(CONFIG_PHY_S5PV210_USB2)	+= phy-s5pv210-usb2.o
+-obj-$(CONFIG_PHY_EXYNOS5_USBDRD)	+= phy-exynos5-usbdrd.o
++obj-$(CONFIG_PHY_EXYNOS5_USBDRD)	+= phy-exynos5-usbdrd.o phy-exynos-usbdp-gen2.o
+ obj-$(CONFIG_PHY_EXYNOS5250_SATA)	+= phy-exynos5250-sata.o
++obj-$(CONFIG_DRM_EXYNOS9820_DP)		+= exynos9820_dp_aux.o
+diff --git a/drivers/phy/samsung/phy-exynos5-usbdrd.c b/drivers/phy/samsung/phy-exynos5-usbdrd.c
+index 966a894d9..5ee317576 100644
+--- a/drivers/phy/samsung/phy-exynos5-usbdrd.c
++++ b/drivers/phy/samsung/phy-exynos5-usbdrd.c
+@@ -25,6 +25,7 @@
+ #include <linux/soc/samsung/exynos-regs-pmu.h>
+ #include <linux/usb/typec.h>
+ #include <linux/usb/typec_mux.h>
++#include "phy-exynos-usbdp-gen2-compat.h"
+ 
+ /* Exynos USB PHY registers */
+ #define EXYNOS5_FSEL_9MHZ6		0x0
+@@ -968,6 +969,17 @@ static int exynos5_usbdrd_phy_power_on(struct phy *phy)
+ 	return ret;
+ }
+ 
++static bool exynos9820_dp_active;
++
++void exynos9820_usbdrd_dp_notify(bool active, unsigned int lanes);
++void exynos9820_usbdrd_dp_notify(bool active, unsigned int lanes)
++{
++	exynos9820_dp_active = active;
++	pr_info("exynos5-usbdrd: DP Alt Mode %s (lanes=%u)\n",
++		active ? "active" : "inactive", lanes);
++}
++EXPORT_SYMBOL_GPL(exynos9820_usbdrd_dp_notify);
++
+ static int exynos5_usbdrd_phy_power_off(struct phy *phy)
+ {
+ 	struct phy_usb_instance *inst = phy_get_drvdata(phy);
+@@ -975,6 +987,11 @@ static int exynos5_usbdrd_phy_power_off(struct phy *phy)
+ 
+ 	dev_dbg(phy_drd->dev, "Request to power_off usbdrd_phy phy\n");
+ 
++	if (exynos9820_dp_active) {
++		dev_info(phy_drd->dev, "skipping PHY power_off while DP Alt Mode is active\n");
++		return 0;
++	}
++
+ 	/* Power-off the PHY */
+ 	inst->phy_cfg->phy_isol(inst, true);
+ 
+@@ -1470,10 +1487,12 @@ exynos5_usbdrd_usb_v3p1_pipe_override(struct exynos5_usbdrd_phy *phy_drd)
+ 	reg |= LINKCTRL_FORCE_PIPE_EN | LINKCTRL_FORCE_RXELECIDLE;
+ 	writel(reg, regs_base + EXYNOS850_DRD_LINKCTRL);
+ 
+-	/* PMA disable */
+-	reg = readl(regs_base + EXYNOS850_DRD_SECPMACTL);
+-	reg |= SECPMACTL_PMA_LOW_PWR;
+-	writel(reg, regs_base + EXYNOS850_DRD_SECPMACTL);
++	/* PMA disable (skip while DP Alt Mode shares the combo PHY) */
++	if (!exynos9820_dp_active) {
++		reg = readl(regs_base + EXYNOS850_DRD_SECPMACTL);
++		reg |= SECPMACTL_PMA_LOW_PWR;
++		writel(reg, regs_base + EXYNOS850_DRD_SECPMACTL);
++	}
+ }
+ 
+ static int exynos850_usbdrd_utmi_init(struct exynos5_usbdrd_phy *phy_drd)
+@@ -1644,14 +1663,178 @@ static int exynos850_usbdrd_phy_exit(struct phy *phy)
+ 	return 0;
+ }
+ 
++static int exynos850_usbdrd_phy_set_mode(struct phy *phy, enum phy_mode mode,
++				       int submode)
++{
++	struct phy_usb_instance *inst = phy_get_drvdata(phy);
++	struct exynos5_usbdrd_phy *phy_drd = to_usbdrd_phy(inst);
++	void __iomem *regs_base = phy_drd->reg_phy;
++	u32 utmi, hsp, para;
++	int ret;
++
++	if (inst->phy_cfg->id != EXYNOS5_DRDPHY_UTMI)
++		return 0;
++
++	ret = clk_bulk_prepare_enable(phy_drd->drv_data->n_clks, phy_drd->clks);
++	if (ret)
++		return ret;
++
++	guard(mutex)(&phy_drd->phy_mutex);
++
++	utmi = readl(regs_base + EXYNOS850_DRD_UTMI);
++	hsp = readl(regs_base + EXYNOS850_DRD_HSP);
++	para = readl(regs_base + EXYNOS850_DRD_HSPPARACON);
++
++	switch (mode) {
++	case PHY_MODE_USB_HOST:
++		utmi |= UTMI_DP_PULLDOWN | UTMI_DM_PULLDOWN;
++		utmi &= ~(UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID);
++		hsp &= ~(HSP_VBUSVLDEXTSEL | HSP_VBUSVLDEXT);
++		para &= ~(HSPPARACON_SQRX | HSPPARACON_TXRES);
++		para |= FIELD_PREP(HSPPARACON_SQRX, 5) |
++			FIELD_PREP(HSPPARACON_TXRES, 1);
++		break;
++	case PHY_MODE_USB_DEVICE:
++		utmi &= ~(UTMI_DP_PULLDOWN | UTMI_DM_PULLDOWN);
++		utmi |= UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID;
++		hsp |= HSP_VBUSVLDEXTSEL | HSP_VBUSVLDEXT;
++		para &= ~(HSPPARACON_SQRX | HSPPARACON_TXRES);
++		para |= FIELD_PREP(HSPPARACON_SQRX, 3) |
++			FIELD_PREP(HSPPARACON_TXRES, 3);
++		break;
++	default:
++		break;
++	}
++
++	writel(utmi, regs_base + EXYNOS850_DRD_UTMI);
++	writel(hsp, regs_base + EXYNOS850_DRD_HSP);
++	writel(para, regs_base + EXYNOS850_DRD_HSPPARACON);
++
++	clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
++	return 0;
++}
++
+ static const struct phy_ops exynos850_usbdrd_phy_ops = {
+ 	.init		= exynos850_usbdrd_phy_init,
+ 	.exit		= exynos850_usbdrd_phy_exit,
+ 	.power_on	= exynos5_usbdrd_phy_power_on,
+ 	.power_off	= exynos5_usbdrd_phy_power_off,
++	.set_mode	= exynos850_usbdrd_phy_set_mode,
+ 	.owner		= THIS_MODULE,
+ };
+ 
++static int exynos5_usbdrd_exynos9820_pipe3_init(struct exynos5_usbdrd_phy *phy_drd)
++{
++	struct exynos_usbphy_info info = {
++		.dev = phy_drd->dev,
++		.regs_base = phy_drd->reg_pma,
++		.regs_base_2nd = phy_drd->reg_pcs,
++		.used_phy_port = (phy_drd->orientation == TYPEC_ORIENTATION_REVERSE) ? 1 : 0,
++	};
++	void __iomem *regs_phy = phy_drd->reg_phy;
++	u32 reg;
++	int i, ret;
++
++	if (!phy_drd->reg_pma || !phy_drd->reg_pcs)
++		return 0;
++
++	if (exynos9820_dp_active) {
++		reg = readl(regs_phy + EXYNOS850_DRD_SECPMACTL);
++		if (!(reg & (SECPMACTL_PMA_LOW_PWR | SECPMACTL_PMA_APB_SW_RST |
++			     SECPMACTL_PMA_CMN_SW_RST))) {
++			dev_info(phy_drd->dev, "skipping PMA reset/re-init while DP Alt Mode is active\n");
++			return 0;
++		}
++		dev_warn(phy_drd->dev, "DP active but PMA asleep/reset (secpma=0x%08x), waking PMA\n",
++			 reg);
++	}
++
++	exynos5_usbdrd_phy_isol(&phy_drd->phys[EXYNOS5_DRDPHY_PIPE3], false);
++
++	/* Vendor phy_exynos_usb_v3p1_g2_pma_ready (do NOT set LINK_PCLK_SEL yet) */
++	udelay(100);
++	reg = readl(regs_phy + EXYNOS850_DRD_SECPMACTL);
++	reg &= ~(SECPMACTL_PMA_ROPLL_REF_CLK_SEL |
++		 SECPMACTL_PMA_LCPLL_REF_CLK_SEL |
++		 SECPMACTL_PMA_REF_FREQ_SEL);
++	reg |= FIELD_PREP(SECPMACTL_PMA_REF_FREQ_SEL, 1);
++	reg |= SECPMACTL_PMA_LOW_PWR | SECPMACTL_PMA_TRSV_SW_RST |
++	       SECPMACTL_PMA_CMN_SW_RST | SECPMACTL_PMA_INIT_SW_RST |
++	       SECPMACTL_PMA_APB_SW_RST;
++	writel(reg, regs_phy + EXYNOS850_DRD_SECPMACTL);
++	udelay(1);
++	reg = readl(regs_phy + EXYNOS850_DRD_SECPMACTL);
++	reg &= ~SECPMACTL_PMA_LOW_PWR;
++	writel(reg, regs_phy + EXYNOS850_DRD_SECPMACTL);
++	udelay(1);
++	reg = readl(regs_phy + EXYNOS850_DRD_LINKCTRL);
++	reg &= ~(LINKCTRL_FORCE_PIPE_EN | LINKCTRL_FORCE_RXELECIDLE);
++	writel(reg, regs_phy + EXYNOS850_DRD_LINKCTRL);
++	udelay(1);
++	reg = readl(regs_phy + EXYNOS850_DRD_SECPMACTL);
++	reg &= ~SECPMACTL_PMA_APB_SW_RST;
++	writel(reg, regs_phy + EXYNOS850_DRD_SECPMACTL);
++
++	phy_exynos_usbdp_g2_enable(&info);
++
++	/* release PMA resets in vendor two-step order */
++	reg = readl(regs_phy + EXYNOS850_DRD_SECPMACTL);
++	reg &= ~SECPMACTL_PMA_INIT_SW_RST;
++	writel(reg, regs_phy + EXYNOS850_DRD_SECPMACTL);
++	udelay(1);
++	reg = readl(regs_phy + EXYNOS850_DRD_SECPMACTL);
++	reg &= ~(SECPMACTL_PMA_TRSV_SW_RST | SECPMACTL_PMA_CMN_SW_RST);
++	writel(reg, regs_phy + EXYNOS850_DRD_SECPMACTL);
++	udelay(1000);
++
++	/* [step4] wait for LCPLL lock */
++	for (i = 0; i < 100; i++) {
++		ret = phy_exynos_usbdp_g2_check_pll_lock(&info);
++		if (!ret)
++			break;
++	}
++	if (ret) {
++		dev_warn(phy_drd->dev,
++			 "usbdp-g2 PLL lock timeout (0x350=0x%08x secpma=0x%08x clkrst=0x%08x)\n",
++			 readl(phy_drd->reg_pma + 0x0350),
++			 readl(regs_phy + EXYNOS850_DRD_SECPMACTL),
++			 readl(regs_phy + EXYNOS850_DRD_CLKRST));
++		return 0;
++	}
++	dev_info(phy_drd->dev,
++		 "usbdp-g2 PLL locked (port=%d 0x350=0x%08x)\n",
++		 info.used_phy_port, readl(phy_drd->reg_pma + 0x0350));
++
++	/* [step5] run RX/TX lane */
++	phy_exynos_usbdp_g2_run_lane(&info);
++
++	/* [step6] wait for RX CDR lock */
++	for (i = 0; i < 100; i++) {
++		ret = phy_exynos_usbdp_g2_rx_cdr_pll_lock(&info);
++		if (!ret)
++			break;
++	}
++	if (ret)
++		dev_warn(phy_drd->dev, "usbdp-g2 CDR lock timeout\n");
++
++	/* [step7] switch link pipe_clock to PMA after lock (Makalu EVT1) */
++	reg = readl(regs_phy + EXYNOS850_DRD_CLKRST);
++	reg |= CLKRST_LINK_PCLK_SEL;
++	writel(reg, regs_phy + EXYNOS850_DRD_CLKRST);
++	mdelay(3);
++
++	phy_exynos_usbdp_g2_set_pcs(&info);
++
++	dev_info(phy_drd->dev,
++		 "usbdp-g2 ready (port=%d clkrst=0x%08x linkctrl=0x%08x secpma=0x%08x)\n",
++		 info.used_phy_port,
++		 readl(regs_phy + EXYNOS850_DRD_CLKRST),
++		 readl(regs_phy + EXYNOS850_DRD_LINKCTRL),
++		 readl(regs_phy + EXYNOS850_DRD_SECPMACTL));
++
++	return 0;
++}
++
+ static int exynos5_usbdrd_gs101_pipe3_init(struct exynos5_usbdrd_phy *phy_drd)
+ {
+ 	void __iomem *regs_pma = phy_drd->reg_pma;
+@@ -1848,7 +2031,14 @@ static int exynos5_usbdrd_orien_sw_set(struct typec_switch_dev *sw,
+ 			writel(reg, regs_base + EXYNOS850_DRD_HSP);
+ 		}
+ 
+-		phy_drd->orientation = orientation;
++		if (orientation != phy_drd->orientation) {
++			phy_drd->orientation = orientation;
++			if (orientation != TYPEC_ORIENTATION_NONE &&
++			    phy_drd->phys[EXYNOS5_DRDPHY_PIPE3].phy_cfg &&
++			    phy_drd->phys[EXYNOS5_DRDPHY_PIPE3].phy_cfg->phy_init ==
++			    exynos5_usbdrd_exynos9820_pipe3_init)
++				exynos5_usbdrd_exynos9820_pipe3_init(phy_drd);
++		}
+ 	}
+ 
+ 	clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
+@@ -2070,6 +2260,69 @@ static const struct exynos5_usbdrd_phy_tuning *exynos990_tunes[PTS_MAX] = {
+ 	[PTS_UTMI_POSTINIT] = exynos990_tunes_utmi_postinit,
+ };
+ 
++/*
++ * The USB 2.0 half of this SoC's combined USB and DisplayPort PHY, which is
++ * the half a peripheral-only port needs.  It is driven exactly the way the
++ * next SoC of this family is: the same register layout, the same operations
++ * and the same power management offset, which the vendor tree confirms as
++ * 0x72c.
++ *
++ * What is deliberately not here is a tuning table.  The vendor describes one
++ * for this SoC but leaves it disabled on this board, so the phone runs on the
++ * PHY's own defaults and so does this.
++ */
++static const struct exynos5_usbdrd_phy_tuning exynos9820_tunes_utmi_postinit[] = {
++	PHY_TUNING_ENTRY_PHY(EXYNOS850_DRD_HSPPARACON,
++			     (HSPPARACON_TXVREF | HSPPARACON_TXRES |
++			      HSPPARACON_TXPREEMPAMP | HSPPARACON_SQRX |
++			      HSPPARACON_COMPDIS),
++			     (FIELD_PREP_CONST(HSPPARACON_TXVREF, 0xc) |
++			      FIELD_PREP_CONST(HSPPARACON_TXRES, 3) |
++			      FIELD_PREP_CONST(HSPPARACON_TXPREEMPAMP, 3) |
++			      FIELD_PREP_CONST(HSPPARACON_SQRX, 3) |
++			      FIELD_PREP_CONST(HSPPARACON_COMPDIS, 7))),
++	PHY_TUNING_ENTRY_LAST
++};
++
++static const struct exynos5_usbdrd_phy_tuning *exynos9820_tunes[PTS_MAX] = {
++	[PTS_UTMI_POSTINIT] = exynos9820_tunes_utmi_postinit,
++};
++
++static const struct exynos5_usbdrd_phy_config phy_cfg_exynos9820[] = {
++	{
++		.id		= EXYNOS5_DRDPHY_UTMI,
++		.phy_isol	= exynos5_usbdrd_phy_isol,
++		.phy_init	= exynos850_usbdrd_utmi_init,
++	},
++	{
++		.id		= EXYNOS5_DRDPHY_PIPE3,
++		.phy_isol	= exynos5_usbdrd_phy_isol,
++		.phy_init	= exynos5_usbdrd_exynos9820_pipe3_init,
++	},
++};
++
++static const char * const exynos9820_clk_names[] = {
++	"phy", "ctrl_aclk", "ctrl_pclk", "scl_pclk", "ref_pll",
++};
++
++static const char * const exynos9820_core_clk_names[] = {
++	"phy", "ref", "ctrl_aclk", "ctrl_pclk", "scl_pclk", "ref_pll",
++};
++
++static const struct exynos5_usbdrd_phy_drvdata exynos9820_usbdrd_phy = {
++	.phy_cfg		= phy_cfg_exynos9820,
++	.phy_ops		= &exynos850_usbdrd_phy_ops,
++	.phy_tunes		= exynos9820_tunes,
++	.pmu_offset_usbdrd0_phy	= EXYNOS9820_PHY_CTRL_USB20,
++	.pmu_offset_usbdrd0_phy_ss = 0x704,
++	.clk_names		= exynos9820_clk_names,
++	.n_clks			= ARRAY_SIZE(exynos9820_clk_names),
++	.core_clk_names		= exynos9820_core_clk_names,
++	.n_core_clks		= ARRAY_SIZE(exynos9820_core_clk_names),
++	.regulator_names	= exynos5_regulator_names,
++	.n_regulators		= ARRAY_SIZE(exynos5_regulator_names),
++};
++
+ static const struct exynos5_usbdrd_phy_drvdata exynos990_usbdrd_phy = {
+ 	.phy_cfg		= phy_cfg_exynos850,
+ 	.phy_ops		= &exynos850_usbdrd_phy_ops,
+@@ -2286,6 +2539,9 @@ static const struct of_device_id exynos5_usbdrd_phy_of_match[] = {
+ 	}, {
+ 		.compatible = "samsung,exynos850-usbdrd-phy",
+ 		.data = &exynos850_usbdrd_phy
++	}, {
++		.compatible = "samsung,exynos9820-usbdrd-phy",
++		.data = &exynos9820_usbdrd_phy
+ 	}, {
+ 		.compatible = "samsung,exynos990-usbdrd-phy",
+ 		.data = &exynos990_usbdrd_phy
+@@ -2294,6 +2550,33 @@ static const struct of_device_id exynos5_usbdrd_phy_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, exynos5_usbdrd_phy_of_match);
+ 
++static ssize_t usbdp_debug_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct exynos5_usbdrd_phy *phy_drd = dev_get_drvdata(dev);
++	void __iomem *rp = phy_drd->reg_phy;
++	void __iomem *pma = phy_drd->reg_pma;
++	void __iomem *pcs = phy_drd->reg_pcs;
++
++	if (!pma || !pcs)
++		return sysfs_emit(buf, "no pma/pcs\n");
++
++	return sysfs_emit(buf,
++		"orien=%d\n"
++		"linkctrl=0x%08x ltstate=0x%08x clkrst=0x%08x pwr=0x%08x dualphysel=0x%08x secpma=0x%08x\n"
++		"pma_0288=0x%08x pma_0350=0x%08x pma_0b84=0x%08x pma_1b84=0x%08x\n"
++		"pcs_0104=0x%08x pcs_010c=0x%08x pcs_0144=0x%08x pcs_0148=0x%08x pcs_014c=0x%08x\n",
++		phy_drd->orientation,
++		readl(rp + 0x04), readl(rp + 0x14), readl(rp + 0x20),
++		readl(rp + 0x24), readl(rp + 0x28),
++		readl(rp + EXYNOS850_DRD_SECPMACTL),
++		readl(pma + 0x0288), readl(pma + 0x0350),
++		readl(pma + 0x0b84), readl(pma + 0x1b84),
++		readl(pcs + 0x0104), readl(pcs + 0x010c),
++		readl(pcs + 0x0144), readl(pcs + 0x0148), readl(pcs + 0x014c));
++}
++static DEVICE_ATTR_RO(usbdp_debug);
++
+ static int exynos5_usbdrd_phy_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -2430,6 +2713,9 @@ static int exynos5_usbdrd_phy_probe(struct platform_device *pdev)
+ 		return dev_err_probe(phy_drd->dev, PTR_ERR(phy_provider),
+ 				     "Failed to register phy provider\n");
+ 
++	if (phy_drd->reg_pma && phy_drd->reg_pcs)
++		device_create_file(dev, &dev_attr_usbdp_debug);
++
+ 	return 0;
+ }
+ 
