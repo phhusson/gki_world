@@ -6,7 +6,7 @@
  *
  * Usage: svp_copy_demo <video-dev> <clear.h264> [test-keybox]
  *
- * Requires /dev/qseecom + the packed Widevine TA (loaded by libqcom_wv.so
+ * Requires /dev/tee0 (mainline TEE API) + the packed Widevine TA (loaded by libqcom_wv.so
  * from /tmp/olson-widevine.qsee).  A public staging test keybox is installed
  * into RAM-only GPFS (/tmp/wv_qcom_gpfs by default); no license/key is needed
  * for the copy itself and production keybox files are not touched.

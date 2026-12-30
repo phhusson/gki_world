@@ -8,9 +8,10 @@ OLSON using the Widevine TA's `OEMCrypto_CopyBuffer` secure-output command
    bitstream OUTPUT buffer (`GFP_DMA` + `DMA_ATTR_FORCE_CONTIGUOUS`).
 2. Exports it as a dma-buf with `VIDIOC_EXPBUF`.
 3. Calls `oemcrypto_copytosecure()` -> `wv_driver_copy_to_secure()` ->
-   `/dev/qseecom` `QSEECOM_IOC_APP_SEND_COPY_BUF_TZ`, which builds the
-   `0x6102a` request with the clear input physical address and the CP-owned
-   output SG entry at request offset `0x24`.
+   mainline TEE driver `/dev/tee0` (`TEE_IOC_INVOKE` of the QSEECom TEE
+   session with private function `0xffff0002`), which builds the `0x6102a`
+   request with the clear input physical address and the CP-owned output SG
+   entry at request offset `0x24`.
 4. Queues the same dmabuf to Venus and decodes it in a secure session,
    printing the secure capture frame size.
 
@@ -40,8 +41,10 @@ LIBQCOM_DIR=/path/to/libqcom_wv \
 
 Required runtime files:
 
-- `/dev/qseecom` from kernel patches `0010` + `0014` (the ioctl is
-  `QSEECOM_IOC_APP_SEND_COPY_BUF_TZ`, `_IOWR('Q', 11, ...)`).
+- `/dev/tee0` from the out-of-tree `qseecom.ko` TEE driver built against
+  kernel patches `0010` + `0014`; userspace talks to it through the mainline
+  TEE ioctls (`TEE_IOC_OPEN_SESSION`, `TEE_IOC_INVOKE`,
+  `TEE_IOC_SUPPL_RECV/SEND`).
 - `/tmp/olson-widevine.qsee` (packed OLSON Widevine TA, extracted from modem
   firmware; not stored in this repository).
 - `/tmp/libqcom_wv.so` (built from `oss_wv`).

@@ -40,8 +40,8 @@ $KBUILD olddefconfig
 
 $KBUILD -j"$JOBS" Image qcom/sdm670-motorola-olson.dtb
 
-# Build the out-of-tree QSEECom chardev module against the patched kernel.
-QSEECOM_DIR=$ROOT/global/drivers/misc/qseecom
+# Build the out-of-tree QSEECom TEE module against the patched kernel.
+QSEECOM_DIR=$ROOT/global/drivers/tee/qseecom
 cp -f "$KERNEL/vmlinux.symvers" "$KERNEL/Module.symvers"
 $KBUILD M="$QSEECOM_DIR" modules
 
