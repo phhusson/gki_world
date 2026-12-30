@@ -1,0 +1,192 @@
+--- a/cmd/gkiw.c
++++ b/cmd/gkiw.c
+@@ -488,7 +488,7 @@
+ 	return 0;
+ }
+ 
+-#if CONFIG_IS_ENABLED(FS_FAT) && \
++#if (CONFIG_IS_ENABLED(FS_FAT) || CONFIG_IS_ENABLED(FS_EXT4)) && \
+ 	(CONFIG_IS_ENABLED(CMD_BOOTI) || CONFIG_IS_ENABLED(CMD_BOOTZ) || \
+ 	 CONFIG_IS_ENABLED(CMD_BOOTM))
+ #ifndef GKIW_SDBOOT_FDT_ADDR
+@@ -517,7 +517,7 @@
+ 
+ static bool gkiw_sd_exists(const char *devpart, const char *path)
+ {
+-	if (fs_set_blk_dev("mmc", devpart, FS_TYPE_FAT))
++	if (fs_set_blk_dev("mmc", devpart, FS_TYPE_ANY))
+ 		return false;
+ 	return fs_exists(path);
+ }
+@@ -525,7 +525,7 @@
+ static int gkiw_sd_read(const char *devpart, const char *path, ulong addr,
+ 			loff_t maxsize, loff_t *actread)
+ {
+-	if (fs_set_blk_dev("mmc", devpart, FS_TYPE_FAT))
++	if (fs_set_blk_dev("mmc", devpart, FS_TYPE_ANY))
+ 		return -ENODEV;
+ 	return fs_read(path, addr, 0, maxsize, actread);
+ }
+@@ -703,16 +703,85 @@
+ 	return true;
+ }
+ 
+-static int gkiw_do_sdboot(int argc, char *const argv[])
++static bool gkiw_sd_has_raw(const char *devpart, const char *dir,
++			    const char *dtb_path)
++{
++#if CONFIG_IS_ENABLED(CMD_BOOTI) || CONFIG_IS_ENABLED(CMD_BOOTZ)
++	char kpath[160];
++
++	if (!gkiw_sd_exists(devpart, dtb_path))
++		return false;
++#if CONFIG_IS_ENABLED(CMD_BOOTZ)
++	snprintf(kpath, sizeof(kpath), "%s/zImage", dir);
++	if (gkiw_sd_exists(devpart, kpath))
++		return true;
++#endif
++#if CONFIG_IS_ENABLED(CMD_BOOTI)
++	snprintf(kpath, sizeof(kpath), "%s/Image", dir);
++	if (gkiw_sd_exists(devpart, kpath))
++		return true;
++	snprintf(kpath, sizeof(kpath), "%s/Image.gz", dir);
++	if (gkiw_sd_exists(devpart, kpath))
++		return true;
++#endif
++#endif
++	return false;
++}
++
++static bool gkiw_sd_has_payload(const char *devpart, const char *serial,
++				const char *board)
++{
++	char dir[128], path[160];
++
++	if (serial && *serial) {
++		snprintf(dir, sizeof(dir), "/2ndstage-%s", serial);
++#if CONFIG_IS_ENABLED(CMD_BOOTM)
++		snprintf(path, sizeof(path), "%s/boot.img", dir);
++		if (gkiw_sd_exists(devpart, path))
++			return true;
++#endif
++		snprintf(path, sizeof(path), "%s/dtb", dir);
++		if (gkiw_sd_has_raw(devpart, dir, path))
++			return true;
++	}
++
++#if CONFIG_IS_ENABLED(CMD_BOOTM)
++	if (gkiw_sd_exists(devpart, "/2ndstage/boot.img"))
++		return true;
++#endif
++
++	if (board && *board) {
++		const char *base = strrchr(board, '/');
++
++		snprintf(path, sizeof(path), "/2ndstage/dtbs/%s.dtb", board);
++		if (gkiw_sd_has_raw(devpart, "/2ndstage", path))
++			return true;
++		if (base && base[1]) {
++			snprintf(path, sizeof(path), "/2ndstage/dtbs/%s.dtb",
++				 base + 1);
++			if (gkiw_sd_has_raw(devpart, "/2ndstage", path))
++				return true;
++		}
++	}
++
++	return false;
++}
++
++static int gkiw_sd_try_devpart(const char *devpart, const char *serial,
++			       const char *board)
+ {
+-	const char *devpart = (argc >= 2) ? argv[1] : "1:1";
+-	const char *serial = env_get("serial#");
+-	const char *board = CONFIG_DEFAULT_DEVICE_TREE;
+ 	char dir[128], dtb[160];
+ 
+-	if (fs_set_blk_dev("mmc", devpart, FS_TYPE_FAT)) {
+-		printf("gkiw: sdboot: no FAT filesystem on mmc %s\n", devpart);
+-		return CMD_RET_FAILURE;
++	if (fs_set_blk_dev("mmc", devpart, FS_TYPE_ANY)) {
++		printf("gkiw: sdboot: no supported filesystem on mmc %s\n",
++		       devpart);
++		return -ENOENT;
++	}
++
++	if (!gkiw_sd_has_payload(devpart, serial, board)) {
++		printf("gkiw: sdboot: no matching /2ndstage payload on mmc %s\n",
++		       devpart);
++		return -ENOENT;
+ 	}
+ 
+ 	if (!gkiw_sd_fastboot_wait())
+@@ -744,8 +813,26 @@
+ 		}
+ 	}
+ 
+-	printf("gkiw: sdboot: no matching /2ndstage payload on mmc %s\n",
++	printf("gkiw: sdboot: failed to boot /2ndstage payload on mmc %s\n",
+ 	       devpart);
++	return -EIO;
++}
++
++static int gkiw_do_sdboot(int argc, char *const argv[])
++{
++	const char *serial = env_get("serial#");
++	const char *board = CONFIG_DEFAULT_DEVICE_TREE;
++	int i;
++
++	if (argc < 2)
++		return gkiw_sd_try_devpart("1:1", serial, board) ?
++		       CMD_RET_FAILURE : 0;
++
++	for (i = 1; i < argc; i++) {
++		if (!gkiw_sd_try_devpart(argv[i], serial, board))
++			return 0;
++	}
++
+ 	return CMD_RET_FAILURE;
+ }
+ #else
+@@ -1007,5 +1094,5 @@
+ 	   "gkiw log [previous|current|clear] - show or clear the 2ndstage console log\n"
+ 	   "gkiw fastboot - set the persistent flag and reset into LK fastboot\n"
+ 	   "gkiw pet - kick the running watchdog\n"
+-	   "gkiw sdboot [dev:part] - boot /2ndstage payload from FAT32 microSD\n"
++	   "gkiw sdboot [dev:part ...] - boot /2ndstage payload from FAT/ext4 MMC\n"
+ 	   "gkiw memtest [step|<addr> <size> [step]] - fault/SError-safe non-destructive RAM probe");
+--- a/drivers/fastboot/fb_command.c
++++ b/drivers/fastboot/fb_command.c
+@@ -320,13 +320,31 @@
+ 	return gkiw_fb_countdown_timed_out_flag;
+ }
+ 
++/*
++ * Host daemons such as fwupd automatically probe every 18d1:d00d USB device
++ * on hotplug with these read-only getvar queries; do not let passive probes
++ * abort the gkiw sdboot 10 s fastboot countdown.
++ */
++static bool gkiw_fb_is_passive_probe(const char *cmd_string)
++{
++	return !strcmp(cmd_string, "getvar:product") ||
++	       !strcmp(cmd_string, "getvar:version-device") ||
++	       !strcmp(cmd_string, "getvar:version-bootloader") ||
++	       !strcmp(cmd_string, "getvar:secure") ||
++	       !strcmp(cmd_string, "getvar:serialno");
++}
++
+ int fastboot_handle_command(char *cmd_string, char *response)
+ {
+ 	int i;
+ 	char *cmd_parameter;
+ 
+ 	gkiw_fastboot_activity();
+-	gkiw_fastboot_countdown_cancel();
++	if (gkiw_fb_countdown_active && !gkiw_fb_is_passive_probe(cmd_string)) {
++		printf("gkiw: sdboot: cancelled by fastboot cmd '%s'\n",
++		       cmd_string);
++		gkiw_fastboot_countdown_cancel();
++	}
+ 	cmd_parameter = cmd_string;
+ 	strsep(&cmd_parameter, ":");
+ 

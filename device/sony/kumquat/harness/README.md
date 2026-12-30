@@ -139,5 +139,23 @@ fastboot oem uboot-cmd:"gkiw fastboot"
   `gkiw_board_pet()`. Exposed through `fastboot getvar` (`battery-voltage`,
   `battery-current`, `battery-temp`, `charger-online`, `battery-status`,
   `battery-current-sign`, `gkiw-pet`) and `gkiw battery`.
-- **Storage**: Intentionally omitted during initial bringup per `PLAYBOOK.md`
-  section 5.2 (note: Xperia U has no microSD slot).
+- **Internal eMMC & ext4 `gkiw sdboot` (`0107-kumquat-emmc-sdboot.patch` + global `0119-gkiw-sdboot-ext4.patch`)**:
+  - `board_init()` enables `PRCM_PER2CLK_MGT`, programs `PRCM_SDMMCCLK_MGT` to
+    `99.84 MHz` (`PLLDDR / 8`), un-gates `CLKRST2` `SDI4` + `GPIO6` clocks, and
+    muxes `GPIO 197..207` (`mc4_a_1`) to `ALT_A` before `initr_mmc()`, bringing
+    up `sdi4: mmc@80114000` (`arm_pl180_mmci`, `UX500V2_MMCI_ID = 0x10480180`)
+    at full 8-bit `49.92 MHz` High-Speed (`7.1 MiB/s` PIO ext4 reads).
+  - `CONFIG_BOOTCOMMAND="gkiw sdboot 0:b; fastboot usb 0"` probes `userdata`
+    (`mmcblk0p11`, DOS partition `0:b`, `ext4` or `FAT`) via `FS_TYPE_ANY`:
+    - When no `/2ndstage-<serial>` or `/2ndstage` payload is present, falls
+      through immediately to permanent `fastboot usb 0`.
+    - When a payload is present, opens a **10 s fastboot window**
+      (`GKIW_SDBOOT_FASTBOOT_WAIT_MS = 10000`, ignoring passive `fwupd` hotplug
+      `getvar` probes; any active fastboot command aborts sdboot and keeps
+      fastboot open), then loads and boots `/2ndstage/boot.img` (`bootm` at
+      `0x10000000`) or raw `zImage` + DTB (`bootz` in Bank 0 `0x00800000`).
+  - Verified live on `BX9030V0CX`: `M8G2FB` 7.3 GiB eMMC at 8-bit `49.92 MHz`,
+    `ext4load` `20,168,704 B` in `2.7 s` (`7.1 MiB/s`), untouched 10 s fastboot
+    expiry auto-booting `/2ndstage/boot.img` into mainline Linux 6.18 ADB in
+    23 s, active fastboot command cleanly cancelling the countdown, and clean
+    no-payload fallback straight to fastboot.

@@ -1,0 +1,143 @@
+--- a/arch/arm/dts/u8500-sony-kumquat.dts
++++ b/arch/arm/dts/u8500-sony-kumquat.dts
+@@ -17,6 +17,7 @@
+ 
+ 	aliases {
+ 		serial0 = &nulldev;
++		mmc0 = &sdi4;
+ 	};
+ 
+ 	chosen {
+@@ -29,6 +30,12 @@
+ 		status = "okay";
+ 	};
+ 
++	sdi4_clk: sdi4-clock {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <99840000>;
++	};
++
+ 	memory@0 {
+ 		device_type = "memory";
+ 		/*
+@@ -123,5 +130,19 @@
+ 			bootph-all;
+ 			status = "okay";
+ 		};
++
++		sdi4: mmc@80114000 {
++			compatible = "arm,pl18x", "arm,primecell";
++			reg = <0x80114000 0x1000>;
++			arm,primecell-periphid = <0x10480180>;
++			clocks = <&sdi4_clk>;
++			max-frequency = <50000000>;
++			bus-width = <8>;
++			cap-mmc-highspeed;
++			non-removable;
++			no-sdio;
++			no-sd;
++			status = "okay";
++		};
+ 	};
+ };
+--- a/board/sony/gkiw-kumquat/gkiw-kumquat.c
++++ b/board/sony/gkiw-kumquat/gkiw-kumquat.c
+@@ -36,8 +36,12 @@
+ 
+ /* DB8500 PRCMU and TCDM registers */
+ #define U8500_PRCMU_BASE	0x80157000
++#define PRCM_SDMMCCLK_MGT	(U8500_PRCMU_BASE + 0x024)
++#define PRCM_PER2CLK_MGT	(U8500_PRCMU_BASE + 0x030)
+ #define PRCM_PER5CLK_MGT	(U8500_PRCMU_BASE + 0x038)
+ #define PRCM_CLK_MGT_CLKEN	BIT(8)
++#define PRCM_SDMMCCLK_99M84	0x00000188	/* PLLDDR / 8 (99.84 MHz) */
++#define PRCM_PER2CLK_DEFAULT	0x00000186	/* PLLDDR / 6 (133.12 MHz) */
+ #define PRCM_PER5CLK_DEFAULT	0x00000126	/* PLLSOC0 / 6 (~133 MHz) */
+ #define PRCM_MBOX_CPU_VAL	(U8500_PRCMU_BASE + 0x0fc)
+ #define PRCM_MBOX_CPU_SET	(U8500_PRCMU_BASE + 0x100)
+@@ -64,6 +68,14 @@
+ #define SW_RESET_BOOTLOADER	0x5500
+ #define SW_RESET_NORMAL		0x5501
+ 
++/* DB8500 PER2 PRCC and GPIO6 (SDI4 eMMC pins 197..207, mc4_a_1) */
++#define U8500_CLKRST2_BASE	0x8011f000
++#define PRCC_KCKEN		0x08
++#define CLKRST2_SDI4_PCLK	BIT(4)
++#define CLKRST2_GPIO6_PCLK	BIT(11)
++#define CLKRST2_SDI4_KCLK	BIT(2)
++#define U8500_GPIO6_BASE	0x8011e000
++#define GPIO6_MC4_MASK		0x0000ffe0	/* GPIO 197..207 */
+ /* DB8500 PER5 PRCC, GPIO8 (ULPI pins 256..267), and MUSB registers */
+ #define U8500_CLKRST5_BASE	0xa03ff000
+ #define PRCC_PCKEN		0x00
+@@ -247,9 +259,35 @@
+ 	return 0;
+ }
+ 
++static void kumquat_sdi4_prepare(void)
++{
++	/*
++	 * S1Boot gates PER2/SDI4 clocks before jumping to 0x00008000.
++	 * Enable PER2CLK, set SDMMCCLK to 99.84 MHz (PLLDDR / 8, matching
++	 * sdi4_clk in DT), un-gate SDI4 + GPIO6 PRCC clocks, and ensure
++	 * GPIO 197..207 (mc4_a_1) are muxed to ALT_A before initr_mmc().
++	 */
++	if (!(readl(PRCM_PER2CLK_MGT) & PRCM_CLK_MGT_CLKEN)) {
++		u32 mgt = readl(PRCM_PER2CLK_MGT);
++
++		writel((mgt & 0xff) ? (mgt | PRCM_CLK_MGT_CLKEN)
++				    : PRCM_PER2CLK_DEFAULT,
++		       PRCM_PER2CLK_MGT);
++	}
++	writel(PRCM_SDMMCCLK_99M84, PRCM_SDMMCCLK_MGT);
++	writel(CLKRST2_SDI4_PCLK | CLKRST2_GPIO6_PCLK,
++	       U8500_CLKRST2_BASE + PRCC_PCKEN);
++	writel(CLKRST2_SDI4_KCLK, U8500_CLKRST2_BASE + PRCC_KCKEN);
++	udelay(10);
++
++	setbits_le32(U8500_GPIO6_BASE + NMK_GPIO_AFSLA, GPIO6_MC4_MASK);
++	clrbits_le32(U8500_GPIO6_BASE + NMK_GPIO_AFSLB, GPIO6_MC4_MASK);
++}
++
+ int board_init(void)
+ {
+ 	gd->bd->bi_arch_number = fw_mach;
+ 	gd->bd->bi_boot_params = fw_atags ? fw_atags : 0x00000100;
++	kumquat_sdi4_prepare();
+ 	return 0;
+ }
+ 
+--- a/board/sony/gkiw-kumquat/gkiw-kumquat.env
++++ b/board/sony/gkiw-kumquat/gkiw-kumquat.env
+@@ -7,3 +7,4 @@
+ fdt_high=0x05400000
+ initrd_high=0x05400000
+ fastbootcmd=fastboot usb 0
++bootcmd=gkiw sdboot 0:b; fastboot usb 0
+--- a/configs/gkiw-kumquat_defconfig
++++ b/configs/gkiw-kumquat_defconfig
+@@ -27,3 +27,5 @@
+ CONFIG_CMD_MEMORY=y
+ CONFIG_NO_NET=y
+ # CONFIG_OF_UPSTREAM is not set
++CONFIG_USE_BOOTCOMMAND=y
++CONFIG_BOOTCOMMAND="gkiw sdboot 0:b; fastboot usb 0"
+--- a/include/configs/gkiw-kumquat.h
++++ b/include/configs/gkiw-kumquat.h
+@@ -9,4 +9,15 @@
+  */
+ #define CFG_SYS_PL310_BASE		0xa0412000
+ 
++/*
++ * Bank 0 (0x00000000..0x05f00000) load addresses for raw `gkiw sdboot`
++ * payloads (matching gkiw-kumquat.env).  boot.img payloads use Bank 1
++ * CONFIG_FASTBOOT_BUF_ADDR (0x10000000, 128 MiB).
++ */
++#define GKIW_SDBOOT_KERNEL_ADDR		0x00800000UL
++#define GKIW_SDBOOT_KERNEL_MAX		0x01800000UL
++#define GKIW_SDBOOT_FDT_ADDR		0x02000000UL
++#define GKIW_SDBOOT_FDT_MAX		0x00200000UL
++#define GKIW_SDBOOT_RAMDISK_ADDR	0x02200000UL
++#define GKIW_SDBOOT_RAMDISK_MAX		0x03000000UL
+ #endif
