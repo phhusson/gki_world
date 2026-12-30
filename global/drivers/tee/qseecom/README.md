@@ -30,7 +30,8 @@ All communication uses standard `/dev/tee0` ioctls:
   - Private function `0xffff0005` returns the QSEECom version in
     `param[0].u.value.a` (`VALUE_OUTPUT`).
 - `TEE_IOC_SUPPL_RECV` / `TEE_IOC_SUPPL_SEND` on `/dev/teepriv0` bridge QSEECom
-  listener callbacks (SFS, RPMB and GPFS) to a userspace supplicant:
+  listener callbacks (SFS, RPMB and GPFS) to a userspace supplicant (for OLSON
+  playback this is the standalone `qcom-supplicant` from `oss_wv`):
   - `func` in the recv argument is the listener ID (`0x000a`, `0x2000` or
     `0x7000`).
   - A single `UBUF_OUTPUT` parameter carries the listener shared buffer.
