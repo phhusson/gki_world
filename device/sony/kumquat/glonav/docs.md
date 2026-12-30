@@ -227,12 +227,12 @@ D-space patch-table accesses across both `rom748.dis` and `patch748.dis`.
 
 | `D:` Range | Classification | Evidence / Notes |
 | --- | --- | --- |
-| `0x0000..0x00ff` | Low scratch RAM (Page 0) | `0x0040..0x0081` stores the 66-word (11 ch × 3 taps × 32-bit) correlator sum output in `rom748` `0xec8c` |
-| `0x2f00..0x5fff` | Main internal Data RAM | Globals, structs, stack (`0x34bc` patch stage, `0x4f8e`/`0x5820` struct bases, `0x5eb6` Doppler seed, `0x5f4a` GNS7560 status flags) |
+| `0x0000..0x2bff` | **44-Channel Tracking Table** (`44 × 0x100` words; Page `0..43`) | Each channel occupies one 256-word Teak data page (`r7 = ch * 0x100`, `page = ch`), iterated with `bkrep 0x2b` (`rom748` `0xf16c`, `0xf28d`). Note `0x0040..0x0081` is also reused as a 66-word scratch sum buffer during `0xec8c` init sweep |
+| `0x2f00..0x5fff` | Main internal Data RAM | Globals, structs, stack (`0x34bc` patch stage, `0x34d2..0x34d5` PLL/DLL loop gains, `0x4f8e`/`0x5820` struct bases, `0x5eb6` Doppler seed, `0x5f4a` GNS7560 status flags) |
 | `0x6000..0x6fff` | **Core Hardware MMIO** | Shared peripheral space across both `GNS7560` and `CG2900 G6_20_C1` (detailed below) |
 | `0x7800..0x7fff` | **Correlator / Baseband Output SRAM** | 2,048-word (`32 × 64`) hardware output matrix read in `rom748` `0xec99..0xecab` |
-| `0xe384..0xea47` | Scratch / DMA / Buffer RAM (`rom748`) | `0xe384..0xe3c3` = 64-word RF/VCO calibration histogram (`0xeb4d`); `0xea00`/`0xea18`/`0xea30` = 3×24-word (`0x18` stride) bin buffers averaged & peak-searched (`0xf3bf`, `0xf551`) |
-| `0xe6c0..0xefc8` | Extended Buffer RAM (`patch748`) | Includes two 256-word zeroed buffers at `0xedc6` and `0xeec6` (`rep 0xff`, `0xf038..0xf03f`) |
+| `0xe384..0xea47` | Scratch / I-Q Ring / Bin RAM (`rom748`) | `0xe384..0xe3c3` = 64-word RF/VCO calibration histogram (`0xeb4d`); `0xe444..0xe543` & `0xe544..0xe643` = **dual 256-word circular I/Q ring buffers** (`0xf376..0xf394`); `0xea00`/`0xea18`/`0xea30` = 3×24-word (`0x18` stride) bin buffers averaged & peak-searched (`0xf3bf`, `0xf551`) |
+| `0xe6c0..0xefc8` | Extended Buffer / I-Q Ring RAM (`patch748`) | `0xedc6..0xeec5` & `0xeec6..0xefc5` = **dual 256-word circular I/Q ring buffers** (zeroed via `rep 0xff` at `0xf038..0xf03f`, integrated at `0xf102..0xf121`) |
 | `0xf600..0xfa5f` | **High Data RAM** (`rom748` globals, *not* MMIO) | Proven by `0xf5fc..0xf600` copying the 6-word patch build date (`3, 1, 2012, 10, 17, 58`) from `P:0xec02` into `D:0xfa3c..0xfa41`; also holds flag word `0xfa29` and period/rate values (`60000`/`32000`/`16000`) at `0xfa58` |
 
 ### 4.2 Hardware MMIO Blocks (`D:0x6000..0x7fff`)
@@ -299,6 +299,36 @@ In `rom748` `0xeb49..0xeb9a`, `P:0xeb9b..0xebee` (84 words = 14 × 6 words of
 `0x20xx, 0x22xx, 0x24xx, 0x26xx, 0x28xx, 0x2a00`) is swept via ROM routine
 `0xac76(ptr, 6)` (RF register write), while `0xe961()` is sampled 20× into a
 64-bin histogram at `D:0xe384..0xe3c3` to find the mode (`max_gt` + `mixp`).
+
+### 4.4 Hardware vs. Software Correlation Split
+
+Static inspection of all DSP loops (`bkrep`, `rep`, `mpy`, `mac`, `maa`, `msu`,
+`sqr`, `bitrev`) across both patches shows a clear two-stage baseband split:
+
+- **Chip-rate (1.023 MHz C/A PRN) correlation is hardware-only:** there are
+  `0` `mac`/`maa`/`msu`/`sqr`/`bitrev` instructions in `rom748` code (and no
+  chip-rate FFT/PRN loop in `patch748`). Raw carrier/PRN despreading runs in
+  the `D:0x6c00..0x6d7f` hardware correlator engine and lands in the `32 × 64`
+  SRAM at `D:0x7800..0x7fff`.
+- **Post-correlation (ms-rate) coherent I/Q integration & tracking run in Teak
+  DSP software:**
+  - **Software coherent I/Q bit-wiping integrator** (`rom748` `0xf362..0xf39a`,
+    `patch748` `0xf102..0xf121`): walks backwards (`[r1--]`, `[r2--]`) through
+    **two 256-word circular I/Q ring buffers** (`D:0xe444`/`0xe544` in `rom748`;
+    `D:0xedc6`/`0xeec6` in `patch748`), tests navigation-bit hypotheses in `r0`
+    (`tstb r0, 0` -> `neg a0; neg a1` when 0), accumulates 32-bit `(I, Q)` in
+    `(b0, b1)` over nested `bkrep` loops (`4 × 5 = 20` epochs in `rom748`,
+    `8 × 5 = 40` epochs in `patch748`), and calls ROM magnitude `0xbc9f`
+    (`patch748`: `0xb526`).
+  - **44-channel tracking pages (`D:0x0000..0x2bff`):** `ch = 0..43`, `256`
+    words/channel (`+0x03` PRN `<= 32`, `+0x04` state `3` = tracking, `+0x15`
+    lock/quality `>= 0x40`, `+0x16` metric/SNR, `+0x4a/+0x4b` substate/10-bit
+    mask, `+0x0b..0x0c` 32-bit NCO/phase accumulator, `+0x87..0x8f` loop filter
+    & lock-detector state).
+  - **Software PLL/DLL loop filter** (`rom748` `0xef40..0xef90`): multiplies by
+    4 loop gains at `D:0x34d2..0x34d5` (`mpy y0, [r0], a0; shfi -12; lim`),
+    updates `[page:0x0b..0x0c]`, and filters a lock metric at `[page:0x8e]`
+    against threshold `0x1777` (`6007`).
 
 ## 5. `COMD 14 0 4` Read-Only Diagnostic Dump
 
