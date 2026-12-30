@@ -1,0 +1,18 @@
+diff --git a/drivers/gpu/drm/msm/msm_drv.c b/drivers/gpu/drm/msm/msm_drv.c
+index f3d2eaa04..57d87a01f 100644
+--- a/drivers/gpu/drm/msm/msm_drv.c
++++ b/drivers/gpu/drm/msm/msm_drv.c
+@@ -266,9 +266,11 @@ static int context_init(struct drm_device *dev, struct drm_file *file)
+ static int msm_open(struct drm_device *dev, struct drm_file *file)
+ {
+ 	/* For now, load gpu on open.. to avoid the requirement of having
+-	 * firmware in the initrd.
++	 * firmware in the initrd.  Skip for in-kernel clients (fbdev) so
++	 * fb0 modeset does not block on GPU firmware loading.
+ 	 */
+-	load_gpu(dev);
++	if (current->mm)
++		load_gpu(dev);
+ 
+ 	return context_init(dev, file);
+ }

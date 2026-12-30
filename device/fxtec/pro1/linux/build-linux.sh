@@ -220,7 +220,7 @@ chmod +x "$R/init" "$R/bin/busybox" "$R/bin/gkiw-adbd" "$R/bin/pet-wdt" \
 (cd "$R" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$OUT/initramfs.cpio.gz"
 
-CMDLINE="ignore_loglevel loglevel=8 nokaslr oops=panic panic=10 watchdog.open_timeout=60 androidboot.serialno=$SERIAL ${EXTRA_CMDLINE:-}"
+CMDLINE="loglevel=4 nokaslr oops=panic panic=10 watchdog.open_timeout=60 androidboot.serialno=$SERIAL ${EXTRA_CMDLINE:-}"
 
 GKIW_BOOTIMG_HEADER_SIZE=0 \
 GKIW_BOOTIMG_COMPRESS=gzip \
