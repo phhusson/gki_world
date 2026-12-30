@@ -145,8 +145,10 @@ GNSS_SRC=$ROOT/soc/mediatek/mt6739/gnss
 	-o "$TMP/root/bin/mt6765-extract-dsp-fw" \
 	"$ROOT/soc/mediatek/mt6765/gnss/extract-dsp-fw.c"
 "$CC" -static -O2 -s \
+	-I"$ROOT/global/tools/gnss" \
 	-o "$TMP/root/bin/mtk-gnss" \
-	"$GNSS_SRC/mtk-gnss.c" -lm
+	"$GNSS_SRC/mtk-gnss.c" \
+	"$ROOT/global/tools/gnss/gkiw_gnss_pvt.c" -lm
 if [ -f /usr/include/libdrm/drm.h ]; then
 	"$CC" -static -O2 -s -I/usr/include/libdrm \
 		-o "$TMP/root/bin/mtk-gnss-screen" \

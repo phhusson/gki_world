@@ -177,6 +177,7 @@ for moddir in \
 	global/drivers/leds/flash/lm3561 \
 	global/drivers/media/i2c/mt9v115 \
 	global/drivers/bluetooth/btcg2900 \
+	global/drivers/gnss/ugnss \
 	global/drivers/media/platform/u8500-sia \
 	global/drivers/media/platform/u8500-b2r2; do
 	modname=$(basename "$moddir")
@@ -214,6 +215,12 @@ cp "$TMP/u8500-vdec/u8500-vdec.ko" "$TMP/root/lib/modules/u8500-vdec.ko"
 "$CC" -static -O2 -Wall -Wextra -s \
 	-o "$TMP/root/bin/v4l2-grab" \
 	"$ROOT/soc/stericsson/u8500/linux/camera/v4l2-grab.c"
+"$CC" -static -O2 -Wall -Wextra -std=gnu11 -s \
+	-I"$ROOT/global/tools/gnss" \
+	-I"$ROOT/global/drivers/gnss/ugnss" \
+	-o "$TMP/root/bin/cg2900-gnss" \
+	"$ROOT/soc/stericsson/u8500/linux/gps/cg2900-gnss.c" \
+	"$ROOT/global/tools/gnss/gkiw_gnss_pvt.c" -lm
 
 cp "$ALPINE_DIR/bin/busybox" "$TMP/root/bin/busybox"
 cp "$ALPINE_DIR/lib/ld-musl-armhf.so.1" "$TMP/root/lib/ld-musl-armhf.so.1"
