@@ -1,0 +1,196 @@
+From: gki_world <gki_world@local>
+Subject: [PATCH] mfd: db8500-prcmu: defer PRCMU_SGACLK rate changes while at APE_50_OPP
+
+PRCMU firmware shifts PRCM_SGACLK_MGT's 5-bit CLKPLLDIV field left by 1
+on APE_100 -> APE_50 and right by 1 on APE_50 -> APE_100. Two hazards
+remain when Lima devfreq updates sgclk around APE OPP transitions:
+
+1. If set_clock_rate(PRCMU_SGACLK, 399.36 MHz) (div=2) executes while
+   APE_OPP == APE_50, PRCMU firmware right-shifts div=2 into div=1
+   (798.72 MHz, 2x overclock) on the next APE_50 -> APE_100 transition,
+   locking up Mali-400.
+2. SGACLKDIV_BY_2_5_EN (319.488 MHz) uses CLKPLLDIV=0, which was not
+   saved/clamped by the div > 15 check in sga_div_save_and_clamp().
+
+Always save the full (CLKPLLDIV | SGACLKDIV_BY_2_5_EN) mask and clamp
+PRCM_SGACLK_MGT to a safe div=8 before leaving APE_100_OPP, serialize
+PRCMU_SGACLK rate changes under mb1_transfer.lock, defer APE_50 rate
+updates into sga_saved_mgt until APE_100_OPP returns, and report the
+saved APE_100 rate from clock_rate(PRCMU_SGACLK) while at APE_50.
+
+Signed-off-by: gki_world <gki_world@local>
+---
+--- a/drivers/mfd/db8500-prcmu.c	2026-12-30 16:35:58.288366452 +0100
++++ b/drivers/mfd/db8500-prcmu.c	2026-12-30 16:35:58.290066002 +0100
+@@ -380,7 +380,8 @@
+ 	struct mutex lock;
+ 	struct completion work;
+ 	u8 ape_opp;
+-	u8 sga_saved_div;
++	u32 sga_saved_mgt;
++	bool sga_mgt_saved;
+ 	struct {
+ 		u8 header;
+ 		u8 arm_opp;
+@@ -918,30 +919,40 @@
+ 	spin_unlock_irqrestore(&clk_mgt_lock, flags);
+ }
+ 
++#define PRCM_SGACLK_MGT_DIV_MASK \
++	(PRCM_CLK_MGT_CLKPLLDIV_MASK | PRCM_SGACLK_MGT_SGACLKDIV_BY_2_5_EN)
++
+ /*
+  * PRCMU firmware halves APE clocks on APE_100 -> APE_50 by shifting each
+- * 5-bit CLKPLLDIV field left by 1.  When PRCM_SGACLK_MGT holds div > 15
+- * (e.g. div=16 for the 49.92 MHz Mali-400 OPP), shifting overflows bit 4
+- * into bit 5 (CLKPLLSW), leaving CLKPLLDIV == 0 (stopped clock) even after
+- * returning to APE_100_OPP.  Clamp PRCM_SGACLK_MGT's divider before leaving
+- * APE_100_OPP and restore it on return to APE_100_OPP.
++ * 5-bit CLKPLLDIV field left by 1, and restores them on APE_50 -> APE_100
++ * by shifting right by 1.  Two hazards occur for PRCM_SGACLK_MGT:
++ *  1. div > 15 (49.92 MHz, div=16) overflows bit 4 into CLKPLLSW on shift-left,
++ *     and SGACLKDIV_BY_2_5_EN (319.488 MHz) uses CLKPLLDIV=0.
++ *  2. If Lima devfreq calls set_clock_rate(PRCMU_SGACLK, 399.36 MHz) (div=2)
++ *     while APE_OPP == APE_50, PRCMU shifts div=2 right to div=1 (798.72 MHz,
++ *     2x overclock) on the next APE_50 -> APE_100 transition, locking up Mali.
++ *
++ * Always save the APE_100 divider/div2.5 bits and clamp PRCM_SGACLK_MGT to
++ * a safe div=8 before leaving APE_100_OPP (PRCMU shifts 8->16->8 cleanly),
++ * defer any SGACLK rate updates while at APE_50 into sga_saved_mgt, and
++ * restore sga_saved_mgt immediately upon returning to APE_100_OPP.
+  */
+ static void sga_div_save_and_clamp(void)
+ {
+ 	unsigned long flags;
+-	u32 val, div;
++	u32 val;
+ 
+ 	spin_lock_irqsave(&clk_mgt_lock, flags);
+ 	while ((readl(PRCM_SEM) & PRCM_SEM_PRCM_SEM) != 0)
+ 		cpu_relax();
+ 
+ 	val = readl(prcmu_base + PRCM_SGACLK_MGT);
+-	div = val & PRCM_CLK_MGT_CLKPLLDIV_MASK;
+-	if (div > 15) {
+-		mb1_transfer.sga_saved_div = div;
+-		val = (val & ~PRCM_CLK_MGT_CLKPLLDIV_MASK) | 8;
+-		writel(val, prcmu_base + PRCM_SGACLK_MGT);
++	if (!mb1_transfer.sga_mgt_saved) {
++		mb1_transfer.sga_saved_mgt = val & PRCM_SGACLK_MGT_DIV_MASK;
++		mb1_transfer.sga_mgt_saved = true;
+ 	}
++	val = (val & ~PRCM_SGACLK_MGT_DIV_MASK) | 8;
++	writel(val, prcmu_base + PRCM_SGACLK_MGT);
+ 
+ 	writel(0, PRCM_SEM);
+ 	spin_unlock_irqrestore(&clk_mgt_lock, flags);
+@@ -952,17 +963,18 @@
+ 	unsigned long flags;
+ 	u32 val;
+ 
+-	if (!mb1_transfer.sga_saved_div)
+-		return;
+-
+ 	spin_lock_irqsave(&clk_mgt_lock, flags);
++	if (!mb1_transfer.sga_mgt_saved) {
++		spin_unlock_irqrestore(&clk_mgt_lock, flags);
++		return;
++	}
+ 	while ((readl(PRCM_SEM) & PRCM_SEM_PRCM_SEM) != 0)
+ 		cpu_relax();
+ 
+ 	val = readl(prcmu_base + PRCM_SGACLK_MGT);
+-	val = (val & ~PRCM_CLK_MGT_CLKPLLDIV_MASK) | mb1_transfer.sga_saved_div;
++	val = (val & ~PRCM_SGACLK_MGT_DIV_MASK) | mb1_transfer.sga_saved_mgt;
+ 	writel(val, prcmu_base + PRCM_SGACLK_MGT);
+-	mb1_transfer.sga_saved_div = 0;
++	mb1_transfer.sga_mgt_saved = false;
+ 
+ 	writel(0, PRCM_SEM);
+ 	spin_unlock_irqrestore(&clk_mgt_lock, flags);
+@@ -1874,7 +1886,18 @@
+ 	u32 pllsw;
+ 	unsigned long rate = ROOT_CLOCK_RATE;
+ 
+-	val = readl(prcmu_base + clk_mgt[clock].offset);
++	if (clock == PRCMU_SGACLK) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&clk_mgt_lock, flags);
++		val = readl(prcmu_base + clk_mgt[clock].offset);
++		if (mb1_transfer.sga_mgt_saved)
++			val = (val & ~PRCM_SGACLK_MGT_DIV_MASK) |
++			      mb1_transfer.sga_saved_mgt;
++		spin_unlock_irqrestore(&clk_mgt_lock, flags);
++	} else {
++		val = readl(prcmu_base + clk_mgt[clock].offset);
++	}
+ 
+ 	if (val & PRCM_CLK_MGT_CLK38) {
+ 		if (clk_mgt[clock].clk38div && (val & PRCM_CLK_MGT_CLK38DIV))
+@@ -2188,6 +2211,10 @@
+ 	u32 div;
+ 	unsigned long src_rate;
+ 	unsigned long flags;
++	bool sga_lock = (clock == PRCMU_SGACLK);
++
++	if (sga_lock)
++		mutex_lock(&mb1_transfer.lock);
+ 
+ 	spin_lock_irqsave(&clk_mgt_lock, flags);
+ 
+@@ -2206,30 +2233,48 @@
+ 			else
+ 				val &= ~PRCM_CLK_MGT_CLK38DIV;
+ 		}
++		writel(val, prcmu_base + clk_mgt[clock].offset);
+ 	} else if (clock == PRCMU_SGACLK) {
+-		mb1_transfer.sga_saved_div = 0;
+-		val &= ~(PRCM_CLK_MGT_CLKPLLDIV_MASK |
+-			PRCM_SGACLK_MGT_SGACLKDIV_BY_2_5_EN);
++		u32 sga_mgt = 0;
++
+ 		if (div == 3) {
+ 			u64 r = (u64)src_rate * 10;
+ 
+ 			(void)do_div(r, 25);
+ 			if (r <= rate) {
+-				val |= PRCM_SGACLK_MGT_SGACLKDIV_BY_2_5_EN;
++				sga_mgt = PRCM_SGACLK_MGT_SGACLKDIV_BY_2_5_EN;
+ 				div = 0;
+ 			}
+ 		}
+-		val |= min(div, (u32)31);
++		sga_mgt |= min(div, (u32)31);
++
++		if (mb1_transfer.ape_opp == APE_50_OPP ||
++		    mb1_transfer.ape_opp == APE_50_PARTLY_25_OPP) {
++			/*
++			 * Defer programming PRCM_SGACLK_MGT until APE_100_OPP
++			 * returns so PRCMU's APE_50->APE_100 right-shift
++			 * cannot halve div=2 into div=1 (798.72 MHz).
++			 */
++			mb1_transfer.sga_saved_mgt = sga_mgt;
++			mb1_transfer.sga_mgt_saved = true;
++		} else {
++			mb1_transfer.sga_mgt_saved = false;
++			val = (val & ~PRCM_SGACLK_MGT_DIV_MASK) | sga_mgt;
++			writel(val, prcmu_base + clk_mgt[clock].offset);
++		}
+ 	} else {
+ 		val &= ~PRCM_CLK_MGT_CLKPLLDIV_MASK;
+ 		val |= min(div, (u32)31);
++		writel(val, prcmu_base + clk_mgt[clock].offset);
+ 	}
+-	writel(val, prcmu_base + clk_mgt[clock].offset);
+ 
+ 	/* Release the HW semaphore. */
+ 	writel(0, PRCM_SEM);
+ 
+ 	spin_unlock_irqrestore(&clk_mgt_lock, flags);
++
++	if (sga_lock)
++		mutex_unlock(&mb1_transfer.lock);
+ }
+ 
+ static void armss_rate_to_qos(unsigned long rate, s32 *ape, s32 *ddr)

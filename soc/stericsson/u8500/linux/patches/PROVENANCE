@@ -93,3 +93,8 @@ sources:
       prcmu_qos voters (CPUFreq armss, Mali-400 sgclk, B2R2, SIA/SVA),
       PRCMU_ACLK clk_mgt[] fix, PRCM_SGACLK_MGT 5-bit divider overflow
       save/clamp/restore across APE_50, and ape_opp/ddr_opp sysfs controls.
+0028-mfd-db8500-prcmu-defer-sgaclk-rate-changes-at-ape50.patch
+    - Original gki_world fix: always save/clamp full (CLKPLLDIV |
+      SGACLKDIV_BY_2_5_EN) on APE_100 -> APE_50, serialize PRCMU_SGACLK rate
+      updates under mb1_transfer.lock, and defer APE_50 SGACLK writes so
+      APE_50 -> APE_100 right-shift cannot overclock Mali-400 to 798.72 MHz.

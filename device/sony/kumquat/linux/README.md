@@ -186,6 +186,35 @@ All four Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
   `49.92 MHz` + runtime-PM `suspended` when idle (verified live against
   `PRCM_SGACLK_MGT`, `thermal_zone0/cdev{0,1}`, and Mali-400 GP/PP0 registers
   in `device/sony/kumquat/evidence/linux-6.18-gpu-devfreq.txt`).
+- **Standalone Debian 13 (`trixie` `armhf`) + Weston 14.0.2 Wayland + Lima**:
+  Booted standalone directly off `userdata` (`/dev/mmcblk0p11`, ext4) via
+  `gkiw sdboot` (`/2ndstage/boot.img` with `root=/dev/mmcblk0p11 rw`, systemd
+  PID 1 with `RuntimeWatchdogSec=60s`, `seatd` 0.9.1, 256 MiB LZ4 `zram0`
+  swap, and `kumquat-usb-gadget.service` exposing USB FunctionFS `gkiw-adbd`;
+  ~70 MiB RAM used / 0 swap at desktop idle). Weston 14.0.2 runs natively on
+  split KMS (`/dev/dri/card1` `mcde` atomic modesetting + GBM modifiers,
+  `480x854@60.7 Hz`) with GL compositing on `/dev/dri/renderD128` (`lima`,
+  `OpenGL ES 2.0 Mesa 25.0.7`, `GL_RENDERER=Mali400`, `EGL 1.5`,
+  `zwp_linux_dmabuf_v1`, Cypress TrueTouch Gen3 `libinput` touchscreen).
+  Live Wayland benchmarks on `BX9030V0CX` (Mali at `399.36 MHz` `performance`
+  governor + dynamic `auto` APE/DDR OPP — note `PRCM_SGACLK_MGT` is a
+  non-glitchless divider so mid-job `simple_ondemand` divider writes can trip
+  `ppmmu0` faults, while `performance` + `lima` runtime PM keeps 399.36 MHz
+  under load and power-gates SGA + drops APE/DDR to 50%/25% 50 ms after idle;
+  `0028` also defers `APE_50` `PRCMU_SGACLK` rate writes so `APE_50 -> APE_100`
+  cannot right-shift `div=2` into `div=1` = `798.72 MHz`):
+  - `weston-simple-egl -f`: **56.8 fps** (vsync'd, zero errors).
+  - `es2gears_wayland -fullscreen`: clean 3D hardware-accelerated gears in
+    Weston (`weston-screenshooter` verified).
+  - `glmark2-es2-wayland --size 480x800` (6-scene suite, **Score 113**):
+    `build` **217 fps**, `texture` **148 fps**, `shading=gouraud` **166 fps**,
+    `shading=phong` **59 fps**, `bump (high-poly)` **65 fps**, `jellyfish`
+    **30 fps** (zero GPU faults/timeouts).
+  - `soc/stericsson/u8500/linux/gpu/lima-wayland-demo.c`: custom touch-reactive
+    two-pass GLES2 Wayland `xdg_toplevel` demo (3,840-tri Phong + Fresnel
+    rim-lit 3D trefoil torus knot drawn first for early-Z + procedural plasma
+    grid with `wl_touch` concentric ripples & touch-drag spin), **12.8 fps**
+    at full `480x854` fullscreen on Mali-400 MP1.
 - **CPUFreq (`cpufreq-dt` + `CONFIG_CPU_FREQ_STAT=y`)**: All 4 DB8500 OPPs
   (`199.68`, `399.36`, `798.72`, `998.40 MHz`) scale live under hardware PLL
   control (fixed busybox `awk` loop benchmark scales linearly: `2.410 s` @
@@ -848,7 +877,15 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     `APE_100 / DDR_100` even with CPU pinned at 200 MHz (`33.5 fps` vs `18.1 fps`
     without voter; `36.1–39.8 fps` under `schedutil`, 60/60 `err=0`) and drops
     back to `50 / 25` on exit.
-27. **CoreSight disabled in `board.dts`**:
+27. **`0028-mfd-db8500-prcmu-defer-sgaclk-rate-changes-at-ape50.patch`**:
+    Extends `0027`'s `PRCM_SGACLK_MGT` protection to always save/clamp the full
+    `(CLKPLLDIV | SGACLKDIV_BY_2_5_EN)` mask to `div=8` across `APE_100 <->
+    APE_50`, serializes `PRCMU_SGACLK` rate updates under `mb1_transfer.lock`,
+    defers `APE_50` `PRCMU_SGACLK` divider writes into `sga_saved_mgt` until
+    `APE_100_OPP` returns (preventing PRCMU's `APE_50 -> APE_100` right-shift
+    from halving `div=2` into `div=1` = `798.72 MHz`), and reports the saved
+    `APE_100` rate from `clock_rate(PRCMU_SGACLK)` while at `APE_50`.
+28. **CoreSight disabled in `board.dts`**:
    `ptm@801ae000`, `ptm@801af000`, `funnel@801a6000`, `replicator`,
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID
