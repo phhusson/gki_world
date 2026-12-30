@@ -159,3 +159,13 @@ fastboot oem uboot-cmd:"gkiw fastboot"
     expiry auto-booting `/2ndstage/boot.img` into mainline Linux 6.18 ADB in
     23 s, active fastboot command cleanly cancelling the countdown, and clean
     no-payload fallback straight to fastboot.
+- **Fastboot flashing with sparse support (`0108-kumquat-fastboot-internal-rootfs.patch`)**:
+  - Enables `CONFIG_FASTBOOT_FLASH=y`, `CONFIG_FASTBOOT_FLASH_MMC=y`,
+    `CONFIG_FASTBOOT_FLASH_MMC_DEV=0`, and `CONFIG_IMAGE_SPARSE=y` in
+    `soc/stericsson/u8500/harness/gkiw-u8500.config` (128 MiB download buffer,
+    so host `fastboot` splits sparse images automatically).
+  - Sets `fastboot_partition_alias_internal_rootfs=0:b` and
+    `fastboot_partition_alias_userdata=0:b` in `gkiw-kumquat.env` (using
+    U-Boot's built-in `part_get_info_by_name_or_alias()`), so
+    `fastboot flash internal_rootfs <img.simg>` (or `userdata`, `erase`, and
+    `getvar partition-{size,type}:internal_rootfs`) target `mmcblk0p11` on MBR.
