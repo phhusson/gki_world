@@ -40,6 +40,11 @@ $KBUILD olddefconfig
 
 $KBUILD -j"$JOBS" Image qcom/sdm670-motorola-olson.dtb
 
+# Build the out-of-tree QSEECom chardev module against the patched kernel.
+QSEECOM_DIR=$ROOT/global/drivers/misc/qseecom
+cp -f "$KERNEL/vmlinux.symvers" "$KERNEL/Module.symvers"
+$KBUILD M="$QSEECOM_DIR" modules
+
 mkdir -p "$OUT"
 cp "$KERNEL/arch/arm64/boot/Image" "$OUT/Image"
 cp "$KERNEL/arch/arm64/boot/dts/qcom/sdm670-motorola-olson.dtb" \
@@ -54,7 +59,8 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 R=$TMP/root
 mkdir -p "$R/bin" "$R/sbin" "$R/usr/bin" "$R/usr/sbin" "$R/lib" "$R/usr/lib" \
-	"$R/etc/gkiw" "$R/lib/firmware" "$R/tmp" "$R/run" "$R/var/run" "$R/mnt"
+	"$R/etc/gkiw" "$R/lib/firmware" "$R/lib/modules" "$R/tmp" "$R/run" "$R/var/run" "$R/mnt"
+cp "$QSEECOM_DIR/qseecom.ko" "$R/lib/modules/qseecom.ko"
 
 "$CC" -static -O2 -s -o "$R/init" "$ROOT/global/harness/linux/init.c"
 "$CC" -static -O2 -s -o "$R/bin/gkiw-adbd" "$ROOT/global/harness/linux/adbd.c"

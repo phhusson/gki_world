@@ -3,6 +3,10 @@
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export PATH
 
+if [ -f /lib/modules/qseecom.ko ]; then
+	insmod /lib/modules/qseecom.ko && echo "gkiw-olson: loaded qseecom.ko" > /dev/kmsg
+fi
+
 echo "gkiw-olson: boot hook start" > /dev/kmsg
 mkdir -p /sys/kernel/debug
 mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
