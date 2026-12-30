@@ -96,18 +96,18 @@ jobs:
         with:
           path: |
             .bootloader/u-boot
-            .kernel/v7.3.6
-          key: fxtec-pro1-sources-v1-${{ hashFiles('soc/qcom/msm8998/harness/2ndstage.conf', 'device/fxtec/pro1/linux/build-linux.sh') }}
+            .kernel/linux-6.18.y
+          key: fxtec-pro1-sources-v2-${{ hashFiles('soc/qcom/msm8998/harness/2ndstage.conf', 'device/fxtec/pro1/linux/build-linux.sh') }}
           restore-keys: |
-            fxtec-pro1-sources-v1-
+            fxtec-pro1-sources-v2-
 
-      - name: Fetch Linux v7.3.6 if cache missed
+      - name: Fetch Linux 6.18 if cache missed
         run: |
-          if [ ! -f .kernel/v7.3.6/Makefile ]; then
+          if [ ! -f .kernel/linux-6.18.y/Makefile ]; then
             mkdir -p .kernel
-            git clone --depth=1 --branch v7.3.6 \
+            git clone --depth=1 --branch linux-6.18.y \
               https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git \
-              .kernel/v7.3.6
+              .kernel/linux-6.18.y
           fi
 
       - name: Build fxtec/pro1 2ndstage
