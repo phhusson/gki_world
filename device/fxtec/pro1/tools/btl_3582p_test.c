@@ -102,7 +102,7 @@ static void dump_img_stats(const uint8_t *img, int n)
 
 int main(int argc, char **argv)
 {
-	const char *app_name = argc > 1 ? argv[1] : "btlap64";
+	const char *app_name = argc > 1 ? argv[1] : "fingerprint";
 	int poll_irq = (argc > 2 && strcmp(argv[2], "--irq") == 0);
 	int gfd = open("/dev/gpiochip0", O_RDWR);
 	int pwr = req_line(gfd, 25, GPIO_V2_LINE_FLAG_OUTPUT, 1, "btl_pwr");

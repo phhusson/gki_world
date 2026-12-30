@@ -48,7 +48,7 @@ static int send_cmd(struct qsee_tee_session *s, uint32_t *req, size_t rlen,
 
 int main(int argc, char **argv)
 {
-	const char *app_name = argc > 1 ? argv[1] : "btlap64";
+	const char *app_name = argc > 1 ? argv[1] : "fingerprint";
 	int gfd = open("/dev/gpiochip0", O_RDWR);
 	if (gfd < 0) { perror("open gpiochip0"); return 1; }
 

@@ -133,7 +133,7 @@ static int capture_and_preprocess(struct qsee_tee_session *s, int irq,
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	const char *app_name = argc > 1 ? argv[1] : "btlap64";
+	const char *app_name = argc > 1 ? argv[1] : "fingerprint";
 	const char *cmd = argc > 2 ? argv[2] : "list";
 	int max_steps = argc > 3 ? atoi(argv[3]) : 40;
 
