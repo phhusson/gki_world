@@ -1,0 +1,282 @@
+From: Antigravity <antigravity@gki-world>
+Date: Wed, 30 Dec 2026 09:10:00 +0100
+Subject: [PATCH 26/26] cpuidle: ux500: use coupled ApIdle with Dekker peer wakeup and PRCMU status counters
+
+Mainline cpuidle-ux500.c has two issues on dual-core DB8500 (SMP):
+1. When the master core polls prcmu_is_cpu_in_wfi(other_cpu) once
+   immediately and the peer has not yet executed WFI, it jumps to
+   `goto out;` past cpu_do_idle(), skipping WFI completely and busy-
+   spinning back into the idle loop.
+2. It never reads db8500_prcmu_get_power_state_result(), making hardware
+   PRCMU_IDLE_OK (0xf0) vs abort rates invisible.
+
+Enable ARCH_NEEDS_CPU_IDLE_COUPLED for ARM_U8500_CPUIDLE and convert
+ApIdle (PRCMU_AP_IDLE = 0x05, ARM retention, VAPE on) into a proper
+coupled state:
+- Synchronize both online CPUs via cpuidle_coupled_parallel_barrier() so
+  CPU1 enters WFI while CPU0 decouples GIC, copies SPI wakeup masks, and
+  requests PRCMU_AP_IDLE.
+- Use a Dekker completion/wakeup handshake with ux500_pm_wake_cpu() so
+  neither CPU can stall at the exit barrier regardless of whether CPU0
+  aborts early or either core wakes first.
+- Expose read-only apidle_ok, apidle_abort, and apidle_last_status
+  module parameters reporting actual hardware PRCMU_IDLE_OK (0xf0)
+  transitions.
+
+(Note: PRCMU_AP_DEEP_IDLE / VARM-off with VAPE-on is not supported on
+DB8500 silicon per ST-Ericsson Kconfig and hardware verification; VARM
+power-off is handled via PRCMU_AP_DEEP_SLEEP on mem suspend.)
+
+---
+--- a/arch/arm/mach-ux500/pm.c
++++ b/arch/arm/mach-ux500/pm.c
+@@ -18,7 +18,9 @@
+ #include <linux/platform_data/arm-ux500-pm.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
++#include <linux/smp.h>
+ #include <asm/cacheflush.h>
++#include <asm/smp.h>
+ #include <dt-bindings/mfd/dbx500-prcmu.h>
+ 
+ /* ARM WFI Standby signal register */
+@@ -238,6 +240,14 @@
+ 	writel_relaxed(gic_ctrl, gic_cpu_base + GIC_CPU_CTRL);
+ }
+ 
++void ux500_pm_wake_cpu(unsigned int cpu)
++{
++#ifdef CONFIG_SMP
++	if (cpu < NR_CPUS)
++		arch_send_wakeup_ipi_mask(cpumask_of(cpu));
++#endif
++}
++
+ /* This function decouple the gic from the prcmu */
+ int prcmu_gic_decouple(void)
+ {
+--- a/drivers/cpuidle/Kconfig.arm
++++ b/drivers/cpuidle/Kconfig.arm
+@@ -84,6 +84,7 @@
+ config ARM_U8500_CPUIDLE
+ 	bool "Cpu Idle Driver for the ST-E u8500 processors"
+ 	depends on ARCH_U8500 && !ARM64
++	select ARCH_NEEDS_CPU_IDLE_COUPLED if SMP
+ 	help
+ 	  Select this to enable cpuidle for ST-E u8500 processors.
+ 
+--- a/drivers/cpuidle/cpuidle-ux500.c
++++ b/drivers/cpuidle/cpuidle-ux500.c
+@@ -8,7 +8,8 @@
+ 
+ #include <linux/init.h>
+ #include <linux/cpuidle.h>
+-#include <linux/spinlock.h>
++#include <linux/delay.h>
++#include <linux/moduleparam.h>
+ #include <linux/atomic.h>
+ #include <linux/smp.h>
+ #include <linux/mfd/db8500-prcmu.h>
+@@ -17,75 +18,114 @@
+ 
+ #include <asm/cpuidle.h>
+ 
+-static atomic_t master = ATOMIC_INIT(0);
+-static DEFINE_SPINLOCK(master_lock);
++static atomic_t idle_barrier = ATOMIC_INIT(0);
++static atomic_t apidle_cpu0_done = ATOMIC_INIT(0);
++static atomic_t apidle_cpu1_done = ATOMIC_INIT(0);
++
++static unsigned long apidle_ok;
++module_param(apidle_ok, ulong, 0444);
++static unsigned long apidle_abort;
++module_param(apidle_abort, ulong, 0444);
++static unsigned int apidle_last_status;
++module_param(apidle_last_status, uint, 0444);
+ 
+-static inline int ux500_enter_idle(struct cpuidle_device *dev,
+-				   struct cpuidle_driver *drv, int index)
++static int ux500_enter_idle(struct cpuidle_device *dev,
++			    struct cpuidle_driver *drv, int index)
+ {
+-	int this_cpu = smp_processor_id();
++	unsigned int online = num_online_cpus();
+ 	bool recouple = false;
++	int ret = 0;
+ 
+-	if (atomic_inc_return(&master) == num_online_cpus()) {
++	if (dev->cpu == 0) {
++		atomic_set(&apidle_cpu0_done, 0);
++		atomic_set(&apidle_cpu1_done, 0);
++	}
+ 
+-		/* With this lock, we prevent the other cpu to exit and enter
+-		 * this function again and become the master */
+-		if (!spin_trylock(&master_lock))
+-			goto wfi;
+-
+-		/* decouple the gic from the A9 cores */
+-		if (prcmu_gic_decouple()) {
+-			spin_unlock(&master_lock);
+-			goto out;
+-		}
++	cpuidle_coupled_parallel_barrier(dev, &idle_barrier);
+ 
+-		/* If an error occur, we will have to recouple the gic
+-		 * manually */
+-		recouple = true;
+-
+-		/* At this state, as the gic is decoupled, if the other
+-		 * cpu is in WFI, we have the guarantee it won't be wake
+-		 * up, so we can safely go to retention */
+-		if (!prcmu_is_cpu_in_wfi(this_cpu ? 0 : 1))
+-			goto out;
+-
+-		/* The prcmu will be in charge of watching the interrupts
+-		 * and wake up the cpus */
+-		if (prcmu_copy_gic_settings())
+-			goto out;
+-
+-		/* Check in the meantime an interrupt did
+-		 * not occur on the gic ... */
+-		if (prcmu_gic_pending_irq())
+-			goto out;
+-
+-		/* ... and the prcmu */
+-		if (prcmu_pending_irq())
+-			goto out;
+-
+-		/* Go to the retention state, the prcmu will wait for the
+-		 * cpu to go WFI and this is what happens after exiting this
+-		 * 'master' critical section */
+-		if (db8500_prcmu_set_power_state(PRCMU_AP_IDLE, true, true))
+-			goto out;
+-
+-		/* When we switch to retention, the prcmu is in charge
+-		 * of recoupling the gic automatically */
+-		recouple = false;
++	if (dev->cpu != 0) {
++		if (!atomic_read(&apidle_cpu0_done))
++			cpu_do_idle();
++
++		atomic_set(&apidle_cpu1_done, 1);
++		smp_mb();
++		if (!atomic_read(&apidle_cpu0_done))
++			ux500_pm_wake_cpu(0);
++
++		cpuidle_coupled_parallel_barrier(dev, &idle_barrier);
++		return index;
++	}
+ 
+-		spin_unlock(&master_lock);
++	/* CPU0 (master): briefly wait for CPU1 to enter WFI */
++	if (online > 1) {
++		int wait_us = 100;
++
++		while (wait_us-- > 0 && !prcmu_is_cpu_in_wfi(1)) {
++			if (prcmu_gic_pending_irq())
++				goto abort_master;
++			udelay(1);
++		}
++		if (!prcmu_is_cpu_in_wfi(1))
++			goto abort_master;
+ 	}
+-wfi:
++
++	/* Decouple the GIC from the A9 cores */
++	if (prcmu_gic_decouple())
++		goto abort_master;
++	recouple = true;
++
++	/* Verify CPU1 remained in WFI once GIC is decoupled */
++	if (online > 1 && !prcmu_is_cpu_in_wfi(1))
++		goto abort_master;
++
++	/* Copy enabled SPI masks to PRCMU for wakeup monitoring */
++	if (prcmu_copy_gic_settings())
++		goto abort_master;
++
++	/* Abort if an interrupt became pending on GIC or PRCMU */
++	if (prcmu_gic_pending_irq() || prcmu_pending_irq())
++		goto abort_master;
++
++	/*
++	 * Request ARM retention (PRCMU_AP_IDLE). PRCMU waits for both A9 cores
++	 * to be in WFI and recouples the GIC automatically on wake.
++	 */
++	if (db8500_prcmu_set_power_state(PRCMU_AP_IDLE, true, true))
++		goto abort_master;
++
++	recouple = false;
++
+ 	cpu_do_idle();
+-out:
+-	atomic_dec(&master);
+ 
+-	if (recouple) {
+-		prcmu_gic_recouple();
+-		spin_unlock(&master_lock);
++	{
++		u8 status = db8500_prcmu_get_power_state_result();
++
++		apidle_last_status = status;
++		if (status == PRCMU_IDLE_OK) {
++			apidle_ok++;
++			ret = index;
++		} else {
++			apidle_abort++;
++			ret = 0;
++		}
+ 	}
+ 
+-	return index;
++	goto done_master;
++
++abort_master:
++	if (recouple)
++		prcmu_gic_recouple();
++	apidle_abort++;
++	ret = 0;
++
++done_master:
++	atomic_set(&apidle_cpu0_done, 1);
++	smp_mb();
++	if (online > 1 && !atomic_read(&apidle_cpu1_done))
++		ux500_pm_wake_cpu(1);
++
++	cpuidle_coupled_parallel_barrier(dev, &idle_barrier);
++	return ret;
+ }
+ 
+ static struct cpuidle_driver ux500_idle_driver = {
+@@ -97,7 +137,8 @@
+ 			.enter		  = ux500_enter_idle,
+ 			.exit_latency	  = 70,
+ 			.target_residency = 260,
+-			.flags		  = CPUIDLE_FLAG_TIMER_STOP,
++			.flags		  = CPUIDLE_FLAG_COUPLED |
++					    CPUIDLE_FLAG_TIMER_STOP,
+ 			.name		  = "ApIdle",
+ 			.desc		  = "ARM Retention",
+ 		},
+@@ -110,9 +151,9 @@
+ {
+ 	/* Configure wake up reasons */
+ 	db8500_prcmu_enable_wakeups(PRCMU_WAKEUP(ARM) | PRCMU_WAKEUP(RTC) |
+-			     PRCMU_WAKEUP(ABB));
++				    PRCMU_WAKEUP(ABB));
+ 
+-	return cpuidle_register(&ux500_idle_driver, NULL);
++	return cpuidle_register(&ux500_idle_driver, cpu_possible_mask);
+ }
+ 
+ static struct platform_driver dbx500_cpuidle_plat_driver = {
+--- a/include/linux/platform_data/arm-ux500-pm.h
++++ b/include/linux/platform_data/arm-ux500-pm.h
+@@ -17,5 +17,6 @@
+ int prcmu_copy_gic_settings(void);
+ void ux500_pm_init(u32 phy_base, u32 size);
+ void ux500_cpu_deep_sleep_wfi(unsigned int cpu);
++void ux500_pm_wake_cpu(unsigned int cpu);
+ 
+ #endif /* ARM_UX500_PM_H */

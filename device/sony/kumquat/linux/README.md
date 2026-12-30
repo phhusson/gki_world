@@ -727,7 +727,21 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     routing and 16-bit I2S master clock setup on AB8500 `IF1` (`DA_DATA1`,
     `SLOT24`/`SLOT25`) for zero-CPU hardware CG2900 FM radio playback, plus
     `Digital Interface IF1 To IF0 Loopback Switch`.
-25. **CoreSight disabled in `board.dts`**:
+25. **`0026-cpuidle-ux500-coupled-apidle-and-status-counters.patch`**:
+    Enables `ARCH_NEEDS_CPU_IDLE_COUPLED` for `ARM_U8500_CPUIDLE` and converts
+    `ApIdle` (`PRCMU_AP_IDLE = 0x05`, ARM retention, `VAPE` on) into a proper
+    coupled idle state with a Dekker peer-wakeup handshake (`ux500_pm_wake_cpu`),
+    fixing the mainline `cpuidle-ux500.c` bug where an immediate failed
+    `prcmu_is_cpu_in_wfi()` poll jumped past `cpu_do_idle()`, and exposing
+    hardware `apidle_ok` / `apidle_abort` / `apidle_last_status` (`0xf0` =
+    `PRCMU_IDLE_OK`) module parameters. (Confirmed via ST-Ericsson `Kconfig`
+    and DB8500 v2.2 testing that `PRCMU_AP_DEEP_IDLE` / VARM-off with VAPE-on
+    is not supported on DB8500; VARM power-off is used in `ApDeepSleep` on
+    `mem` suspend.) Verified live on `BX9030V0CX`: SMP + eMMC + CPU1 hotplug
+    clean, `99.1%` idle `ApIdle` residency (`428` `PRCMU_IDLE_OK` entries /
+    `57` aborts over `40 s`), dropping blank-screen USB-connected battery draw
+    from `-106.4 mA` (`WFI`-only) to `-101.8 mA` (`-4.6 mA` / ~`19 mW`).
+26. **CoreSight disabled in `board.dts`**:
    `ptm@801ae000`, `ptm@801af000`, `funnel@801a6000`, `replicator`,
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID
