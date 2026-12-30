@@ -370,21 +370,60 @@ static uint8_t sum8(const char *s, size_t len)
 	return sum;
 }
 
-static int send_next(int fd, uint32_t ttick, uint32_t next_ttick)
+/* Per-epoch STE-U builder (matching lbsd 0x4a5f2..0x4b666):
+ * Concatenates {N}, optional {A}/{V}/{Z 'G'}/{Z 'S'} acquisition assistance,
+ * and optional COMD 4 transition into <= 1024-byte H:4 opcode 0x01 write(s).
+ */
+typedef struct {
+	char buf[2048];
+	size_t len;
+} steu_batch_t;
+
+static void batch_append(steu_batch_t *b, const char *s, size_t n)
 {
+	if (b->len + n < sizeof(b->buf)) {
+		memcpy(b->buf + b->len, s, n);
+		b->len += n;
+	}
+}
+
+static void batch_append_steu(steu_batch_t *b, char tag, const uint8_t *raw, size_t rlen)
+{
+	char b6[128], body[136], msg[144];
+
+	if (enc6(raw, rlen, b6) < 0)
+		return;
+	int blen = snprintf(body, sizeof(body), "%c%s", tag, b6);
+	int mlen = snprintf(msg, sizeof(msg), "{%s}%02X\n", body, sum8(body, (size_t)blen));
+	if (mlen > 0)
+		batch_append(b, msg, (size_t)mlen);
+}
+
+static void batch_append_next(steu_batch_t *b, uint32_t next_ttick, uint32_t period_ms)
+{
+	/* lbsd 0x4b05c: raw[0..3]=next_ttick (cur+period), raw[4..7]=period_ms, raw[8]=0 */
 	uint8_t raw[9] = {
-		(uint8_t)(ttick >> 24), (uint8_t)(ttick >> 16),
-		(uint8_t)(ttick >> 8),  (uint8_t)ttick,
 		(uint8_t)(next_ttick >> 24), (uint8_t)(next_ttick >> 16),
 		(uint8_t)(next_ttick >> 8),  (uint8_t)next_ttick,
+		(uint8_t)(period_ms >> 24),  (uint8_t)(period_ms >> 16),
+		(uint8_t)(period_ms >> 8),   (uint8_t)period_ms,
 		0
 	};
-	char b6[32], body[40], msg[48];
+	batch_append_steu(b, 'N', raw, sizeof(raw));
+}
 
-	enc6(raw, sizeof(raw), b6);
-	int blen = snprintf(body, sizeof(body), "N%s", b6);
-	int mlen = snprintf(msg, sizeof(msg), "{%s}%02X\r\n", body, sum8(body, (size_t)blen));
-	return send_gnss(fd, 0x01, (const uint8_t *)msg, (size_t)mlen);
+static void batch_flush(steu_batch_t *b, int fd)
+{
+	size_t off = 0;
+
+	while (off < b->len) {
+		size_t chunk = b->len - off;
+		if (chunk > 1024)
+			chunk = 1024;
+		send_gnss(fd, 0x01, (const uint8_t *)(b->buf + off), chunk);
+		off += chunk;
+	}
+	b->len = 0;
 }
 
 static int send_comd_nowait(int fd, const char *body)
@@ -400,22 +439,6 @@ static int send_comd(int fd, const char *body)
 {
 	send_comd_nowait(fd, body);
 	return wait_ack(fd, 500);
-}
-
-/* Send dynamic COMD 4 <sens> 4 only when sensitivity mode actually changes.
- * Spamming all 7 #COMD packets back-to-back without ACKs triggers CG2900
- * "hardware error 0x20" resets (verified on BX9030V0CX).
- */
-static void update_epoch_sens(int fd, int tracked_svs, int *last_sens)
-{
-	int sens = (tracked_svs >= 6) ? 0 : 1;
-
-	if (sens == *last_sens)
-		return;
-	*last_sens = sens;
-	char cmd4[24];
-	snprintf(cmd4, sizeof(cmd4), "COMD 4 %d 4", sens);
-	send_comd_nowait(fd, cmd4);
 }
 
 static void drain_startup(int fd, int duration_ms)
@@ -552,6 +575,229 @@ typedef struct {
 	gsv_entry_t gsv[MAX_EPOCH_SV];
 	int n_gsv;
 } solver_ctx_t;
+
+/* Build lbsd-exact {N} + {A}/{V}/{Z 'G'}/{Z 'S'} acquisition assistance burst
+ * (0x4b05c, 0x4b0d0, 0x4b1d2, 0x4b51a) from preloaded RINEX / decoded ephemeris
+ * and coarse position (--init-lat/--init-lon or previous fix).
+ */
+typedef struct {
+	uint8_t prn;
+	double el_deg;
+	double az_deg;
+	double dop_hz;
+	double range_s;
+} aa_sv_t;
+
+static int cmp_aa_sv_elev_desc(const void *a, const void *b)
+{
+	double ea = ((const aa_sv_t *)a)->el_deg;
+	double eb = ((const aa_sv_t *)b)->el_deg;
+
+	return (eb > ea) - (eb < ea);
+}
+
+static void send_epoch_burst(solver_ctx_t *ctx, int fd, uint32_t cur_ttick,
+			     int *last_sens, bool allow_sens_cmd)
+{
+	steu_batch_t b = { .len = 0 };
+	uint32_t period_ms = 1000u;
+	uint32_t next_ttick = cur_ttick + period_ms;
+
+	batch_append(&b, "\r\n", 2);
+	batch_append_next(&b, next_ttick, period_ms);
+
+	/* Determine coarse position for Doppler + visible-SV assistance. */
+	bool have_pos = ctx->sol.valid || ctx->have_seed;
+	if (have_pos) {
+		double rx_ecef[3], lat = 0.0, lon = 0.0;
+		uint8_t pos_state = 1;
+		if (ctx->sol.valid) {
+			memcpy(rx_ecef, ctx->sol.ecef, sizeof(rx_ecef));
+			lat = ctx->sol.lat;
+			lon = ctx->sol.lon;
+			pos_state = 3;
+		} else {
+			gkiw_lla_to_ecef(ctx->seed_lat, ctx->seed_lon,
+					 ctx->seed_alt, rx_ecef);
+			lat = ctx->seed_lat;
+			lon = ctx->seed_lon;
+		}
+
+		/* Target GPS TOW at next_ttick (prefer live decoded HOW_TOW when available). */
+		double rx_tow = 0.0;
+		time_t now = time(NULL);
+		int64_t gps_sec = (int64_t)now - GPS_EPOCH_UNIX + ctx->iono.leap_sec;
+		rx_tow = fmod((double)gps_sec, SECS_PER_WEEK);
+		if (rx_tow < 0.0)
+			rx_tow += SECS_PER_WEEK;
+
+		int16_t tcxo_err_hz = 0;
+		uint16_t tcxo_unc_hz = 3500u;
+		if (ctx->vel.valid) {
+			double te = ctx->vel.tcxo_hz;
+			if (te > -30000.0 && te < 30000.0) {
+				tcxo_err_hz = (int16_t)llround(te);
+				tcxo_unc_hz = 3500u;
+			}
+		}
+
+		aa_sv_t vis[MAX_GPS_SV];
+		int n_vis = 0;
+		bool in_vis[MAX_GPS_SV + 1] = {0};
+
+		for (int prn = 1; prn <= MAX_GPS_SV; prn++) {
+			if (!ctx->ephs[prn].valid)
+				continue;
+			sv_pos_t sp;
+			gkiw_gps_propagate_sv(&ctx->ephs[prn], rx_tow, &sp);
+			if (!sp.valid)
+				continue;
+			gkiw_compute_el_az_doppler(rx_ecef, lat, lon, &sp);
+			if (sp.el_deg < 0.0)
+				continue;
+			double dx = sp.x - rx_ecef[0];
+			double dy = sp.y - rx_ecef[1];
+			double dz = sp.z - rx_ecef[2];
+			double rng_m = sqrt(dx * dx + dy * dy + dz * dz);
+
+			vis[n_vis].prn = (uint8_t)prn;
+			vis[n_vis].el_deg = sp.el_deg;
+			vis[n_vis].az_deg = sp.az_deg;
+			/* lbsd 0x64e24: apparent Doppler includes -tcxo_err_hz */
+			vis[n_vis].dop_hz = sp.doppler_hz - (double)tcxo_err_hz;
+			vis[n_vis].range_s = rng_m / GPS_C;
+			n_vis++;
+		}
+
+		if (n_vis > 0) {
+			qsort(vis, (size_t)n_vis, sizeof(vis[0]), cmp_aa_sv_elev_desc);
+			if (n_vis > 16)
+				n_vis = 16; /* lbsd max GPS AA entries */
+
+			for (int i = 0; i < n_vis; i++)
+				in_vis[vis[i].prn] = true;
+
+			/* {A...} DBAA header (30 B, lbsd 0x4b0d0) */
+			uint32_t tow_ms = (uint32_t)llround(fmod(rx_tow, SECS_PER_WEEK) * 1000.0);
+			uint8_t a_raw[30];
+			memset(a_raw, 0, sizeof(a_raw));
+			a_raw[0]  = (uint8_t)(next_ttick >> 24);
+			a_raw[1]  = (uint8_t)(next_ttick >> 16);
+			a_raw[2]  = (uint8_t)(next_ttick >> 8);
+			a_raw[3]  = (uint8_t)next_ttick;
+			a_raw[4]  = (uint8_t)(tcxo_unc_hz >> 8);
+			a_raw[5]  = (uint8_t)tcxo_unc_hz;
+			a_raw[6]  = 0xff; a_raw[7]  = 0xff;
+			a_raw[8]  = 0xff; a_raw[9]  = 0xff;
+			a_raw[10] = 0xff; a_raw[11] = 0xff;
+			a_raw[12] = (uint8_t)((tcxo_err_hz >> 8) & 0xff);
+			a_raw[13] = (uint8_t)(tcxo_err_hz & 0xff);
+			a_raw[14] = 0xff; a_raw[15] = 0xff;
+			a_raw[16] = 0x00; a_raw[17] = 0x00;
+			a_raw[18] = 16;   /* max GPS AA entries */
+			a_raw[19] = 0xff;
+			a_raw[20] = pos_state;
+			a_raw[21] = 1;    /* pos_valid / aa_valid */
+			a_raw[22] = (uint8_t)n_vis;
+			a_raw[23] = (uint8_t)(tow_ms >> 24);
+			a_raw[24] = (uint8_t)(tow_ms >> 16);
+			a_raw[25] = (uint8_t)(tow_ms >> 8);
+			a_raw[26] = (uint8_t)tow_ms;
+			a_raw[27] = 1;    /* time_acc_level */
+			batch_append_steu(&b, 'A', a_raw, sizeof(a_raw));
+
+			/* N x {V...} AASV entries (24 B each, lbsd 0x4b1d2) */
+			for (int i = 0; i < n_vis; i++) {
+				int32_t dop_i = (int32_t)llround(vis[i].dop_hz);
+				if (dop_i > 32767) dop_i = 32767;
+				if (dop_i < -32768) dop_i = -32768;
+
+				double t_tx = rx_tow - vis[i].range_s;
+				if (t_tx < 0.0) t_tx += SECS_PER_WEEK;
+				int32_t ep15 = (int32_t)floor(t_tx / CG2900_CMS_MOD_S);
+				double rem = t_tx - (double)ep15 * CG2900_CMS_MOD_S;
+				uint32_t chips_tot = (uint32_t)llround(rem * CG2900_CA_CHIP_RATE);
+				uint16_t cms = (uint16_t)((chips_tot / 1023u) % 1500u);
+				uint16_t chips = (uint16_t)(chips_tot % 1023u);
+				int8_t el_i = (int8_t)lrint(vis[i].el_deg);
+				uint8_t az_i = (uint8_t)lrint(fmod(vis[i].az_deg + 360.0, 360.0) / 2.0);
+				if (az_i > 180) az_i = 180;
+
+				uint8_t v_raw[24];
+				memset(v_raw, 0, sizeof(v_raw));
+				v_raw[0]  = vis[i].prn;
+				v_raw[1]  = 0x10; /* inview=1, code_unc_class=0 (full 1023-chip search) */
+				v_raw[2]  = (uint8_t)((dop_i >> 8) & 0xff);
+				v_raw[3]  = (uint8_t)(dop_i & 0xff);
+				v_raw[4]  = (uint8_t)((ep15 >> 16) & 0xff);
+				v_raw[5]  = (uint8_t)((ep15 >> 8) & 0xff);
+				v_raw[6]  = (uint8_t)(ep15 & 0xff);
+				v_raw[7]  = (uint8_t)(cms >> 8);
+				v_raw[8]  = (uint8_t)cms;
+				v_raw[9]  = (uint8_t)(chips >> 8);
+				v_raw[10] = (uint8_t)chips;
+				v_raw[11] = 0x00;
+				v_raw[12] = (uint8_t)(tcxo_unc_hz >> 8);
+				v_raw[13] = (uint8_t)tcxo_unc_hz;
+				v_raw[14] = (uint8_t)(512u >> 8);
+				v_raw[15] = (uint8_t)(512u & 0xff);
+				v_raw[16] = 0x00; v_raw[17] = 0x00;
+				v_raw[18] = 0xff;
+				v_raw[19] = (uint8_t)el_i;
+				v_raw[20] = az_i;
+				/* v_raw[21..23] = tow_assist = 0 */
+				batch_append_steu(&b, 'V', v_raw, sizeof(v_raw));
+			}
+
+			/* {Z 'G'...} GPS visible/other PRN list (lbsd 0x4b51a) */
+			uint8_t zg[36];
+			memset(zg, 0, sizeof(zg));
+			size_t zo = 0;
+			zg[zo++] = 'G';
+			zg[zo++] = (uint8_t)n_vis;
+			for (int i = 0; i < n_vis && zo < sizeof(zg) - 1; i++)
+				zg[zo++] = vis[i].prn;
+			size_t n_other_pos = zo++;
+			uint8_t n_other = 0;
+			for (int prn = 1; prn <= MAX_GPS_SV && zo < sizeof(zg); prn++) {
+				if (!in_vis[prn]) {
+					zg[zo++] = (uint8_t)prn;
+					n_other++;
+				}
+			}
+			zg[n_other_pos] = n_other;
+			size_t zg_len = ((zo + 2) / 3) * 3;
+			if (zg_len > sizeof(zg)) zg_len = sizeof(zg);
+			batch_append_steu(&b, 'Z', zg, zg_len);
+
+			/* {Z 'S'...} empty SBAS list */
+			const uint8_t zs[3] = { 'S', 0x00, 0x00 };
+			batch_append_steu(&b, 'Z', zs, sizeof(zs));
+
+			if (ctx->debug && (cur_ttick / 1000u) % 10u == 0u) {
+				fprintf(stderr, "[AA] sent %d GPS SVs (top: PRN%02u el=%.0f dopp=%+.0fHz, tcxo_unc=%uHz)\n",
+					n_vis, vis[0].prn, vis[0].el_deg, vis[0].dop_hz, tcxo_unc_hz);
+			}
+		}
+	}
+
+	if (allow_sens_cmd) {
+		int sens = (ctx->last_tracked_svs >= 6) ? 0 : 1;
+		if (sens != *last_sens) {
+			*last_sens = sens;
+			char tmp[40], line[56];
+			int tlen = snprintf(tmp, sizeof(tmp), "COMD 4 %d 4 ", sens);
+			int n = snprintf(line, sizeof(line), "#%s&%02X\r\n",
+					 tmp, sum8(tmp, (size_t)tlen));
+			if (n > 0)
+				batch_append(&b, line, (size_t)n);
+		}
+	}
+
+	batch_append(&b, "\r\n", 2);
+	batch_flush(&b, fd);
+}
+
 
 static void emit_nmea(const solver_ctx_t *ctx, const char *fmt, ...)
 {
@@ -1236,9 +1482,8 @@ int main(int argc, char **argv)
 						uint32_t tt = 0;
 						line[llen] = '\0';
 						if (process_steu_line(&ctx, line, llen, &tt) && tt > 0) {
-							send_next(gnss_fd, tt, 1000u);
-							if (ctx.dynamic_comd)
-								update_epoch_sens(gnss_fd, ctx.last_tracked_svs, &last_sens);
+							send_epoch_burst(&ctx, gnss_fd, tt, &last_sens,
+									 ctx.dynamic_comd);
 						}
 						llen = 0;
 					}
