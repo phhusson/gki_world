@@ -30,8 +30,19 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
+#if IS_ENABLED(CONFIG_INPUT_FPC1020_TEE)
 int fpc1020_tee_clk_enable(void);
 void fpc1020_tee_clk_disable(void);
+#else
+static inline int fpc1020_tee_clk_enable(void)
+{
+	return 0;
+}
+
+static inline void fpc1020_tee_clk_disable(void)
+{
+}
+#endif
 
 #define QSEECOM_MAX_IMG_SIZE	(8 * 1024 * 1024)
 #define QSEECOM_MAX_MSG_SIZE	(256 * 1024)

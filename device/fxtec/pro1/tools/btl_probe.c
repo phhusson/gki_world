@@ -10,15 +10,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-struct qseecom_ioc_app_send {
-	__u32 app_id;
-	__u32 req_len;
-	__u32 rsp_len;
-	__u32 _pad;
-	__u64 req_ptr;
-	__u64 rsp_ptr;
-};
-#define QSEECOM_IOC_APP_SEND	_IOWR('Q', 4, struct qseecom_ioc_app_send)
+#include "../../../motorola/olson/tools/qseecom_tee.h"
 
 static int req_line(int gfd, __u32 offset, __u64 flags, int val, const char *lbl)
 {
@@ -40,16 +32,10 @@ static int req_line(int gfd, __u32 offset, __u64 flags, int val, const char *lbl
 	return r.fd;
 }
 
-static int send_cmd(int qfd, __u32 app_id, uint32_t *req, size_t rlen, uint32_t *rsp, const char *lbl)
+static int send_cmd(struct qsee_tee_session *s, uint32_t *req, size_t rlen,
+		    uint32_t *rsp, const char *lbl)
 {
-	struct qseecom_ioc_app_send s = {
-		.app_id = app_id,
-		.req_len = rlen,
-		.rsp_len = rlen,
-		.req_ptr = (uintptr_t)req,
-		.rsp_ptr = (uintptr_t)rsp,
-	};
-	int ret = ioctl(qfd, QSEECOM_IOC_APP_SEND, &s);
+	int ret = qsee_tee_invoke(s, req, rlen, rsp, rlen);
 	printf("[%s] ret=%d errno=%d", lbl, ret, ret ? errno : 0);
 	if (ret == 0) {
 		printf(" rsp:");
@@ -62,7 +48,7 @@ static int send_cmd(int qfd, __u32 app_id, uint32_t *req, size_t rlen, uint32_t 
 
 int main(int argc, char **argv)
 {
-	__u32 app_id = argc > 1 ? (__u32)strtoul(argv[1], NULL, 0) : 131074;
+	const char *app_name = argc > 1 ? argv[1] : "btlap64";
 	int gfd = open("/dev/gpiochip0", O_RDWR);
 	if (gfd < 0) { perror("open gpiochip0"); return 1; }
 
@@ -80,26 +66,31 @@ int main(int argc, char **argv)
 	ioctl(irq, GPIO_V2_LINE_GET_VALUES_IOCTL, &iv);
 	printf("GPIO pwr(25)=1 rst(7)=1 irq(126)=%llu\n", (unsigned long long)iv.bits);
 
-	int qfd = open("/dev/qseecom", O_RDWR);
-	if (qfd < 0) { perror("open /dev/qseecom"); return 1; }
+	struct qsee_tee_session sess;
+	if (qsee_tee_open_by_name(NULL, app_name, &sess) < 0) {
+		fprintf(stderr, "open /dev/tee0 (%s): %s\n", app_name, strerror(errno));
+		return 1;
+	}
+	printf("opened %s via /dev/tee0: session=%u app_id=%u\n",
+	       app_name, sess.session, sess.app_id);
 
 	uint32_t req[16] = {0}, rsp[16] = {0};
 	req[0] = 1; req[1] = 0xd9;
-	send_cmd(qfd, app_id, req, sizeof(req), rsp, "GET_CHIPID_1");
+	send_cmd(&sess, req, sizeof(req), rsp, "GET_CHIPID_1");
 	printf("chip_id=0x%x\n", rsp[3]);
 
 	if (argc > 2 && strcmp(argv[2], "spi") == 0) {
 		memset(req, 0, sizeof(req)); memset(rsp, 0, sizeof(rsp));
 		req[0] = 1; req[1] = 0xe0;
-		req[3] = 5; req[4] = 8; req[7] = 1; req[8] = 2;
-		send_cmd(qfd, app_id, req, sizeof(req), rsp, "SPI_PARAMS");
+		req[3] = 5; req[4] = 8;
+		send_cmd(&sess, req, sizeof(req), rsp, "SPI_PARAMS");
 		memset(req, 0, sizeof(req)); memset(rsp, 0, sizeof(rsp));
 		req[0] = 1; req[1] = 0xd9;
-		send_cmd(qfd, app_id, req, sizeof(req), rsp, "GET_CHIPID_2");
+		send_cmd(&sess, req, sizeof(req), rsp, "GET_CHIPID_2");
 		printf("chip_id_2=0x%x\n", rsp[3]);
 	}
 
-	close(qfd);
+	qsee_tee_close(&sess);
 	close(irq); close(rst); close(pwr); close(gfd);
 	return 0;
 }
