@@ -1,7 +1,66 @@
 diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
 --- a/drivers/firmware/qcom/qcom_scm.c
 +++ b/drivers/firmware/qcom/qcom_scm.c
-@@ -2107,22 +2107,44 @@
+@@ -2016,23 +2016,52 @@
+  * looping until the call completes or fails. Shared by the regular and whitelist
+  * app-send paths. Returns 0 on success or a negative SCM error.
+  */
++static struct {
++	u32 id;
++	void *buf;
++	dma_addr_t phys;
++	size_t len;
++} qseecom_pro1_lst[4];
++
++static void *qseecom_pro1_find_lst(u32 id, size_t *out_len)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(qseecom_pro1_lst); i++) {
++		if (qseecom_pro1_lst[i].buf && qseecom_pro1_lst[i].id == id) {
++			if (out_len)
++				*out_len = qseecom_pro1_lst[i].len;
++			return qseecom_pro1_lst[i].buf;
++		}
++	}
++	return NULL;
++}
++
+ static int qcom_scm_qseecom_process_blocked(struct qcom_scm_qseecom_resp *res)
+ {
+-	void *lbuf = memremap(0x9f600000, 0x7000, MEMREMAP_WC);
++	bool is_pro1 = of_machine_is_compatible("fxtec,pro1");
++	void *lbuf = is_pro1 ? NULL : memremap(0x9f600000, 0x7000, MEMREMAP_WC);
+ 	struct qcom_scm_desc rdesc;
+ 	struct qcom_scm_qseecom_resp rres;
+ 	int i, cb_ret, status = 0;
+ 
+ 	for (i = 0; i < 64 && (res->result == QSEECOM_RESULT_INCOMPLETE ||
+ 			       res->result == QSEECOM_RESULT_BLOCKED_ON_LISTENER); i++) {
++		size_t llen = 0x7000;
++		void *cur_buf = lbuf;
++
++		if (is_pro1)
++			cur_buf = qseecom_pro1_find_lst((u32)res->data, &llen);
++
+ 		rmb();
+ 		cb_ret = -1;
+-		if (lbuf && qseecom_lst_cb)
+-			cb_ret = qseecom_lst_cb((u32)res->data, lbuf,
+-						0x7000, qseecom_lst_ctx);
++		if (cur_buf && qseecom_lst_cb)
++			cb_ret = qseecom_lst_cb((u32)res->data, cur_buf,
++						min_t(size_t, llen, 0x7000),
++						qseecom_lst_ctx);
+ 		else
+-			pr_info("qseecom: lst[%d] no cb id=0x%llx\n",
+-				i, (unsigned long long)res->data);
++			pr_info("qseecom: lst[%d] no cb id=0x%llx buf=%px\n",
++				i, (unsigned long long)res->data, cur_buf);
+ 		wmb();
+ 
+ 		memset(&rdesc, 0, sizeof(rdesc));
+@@ -2107,22 +2136,44 @@
  		return -EINVAL;
  
  	alloc_len = PAGE_ALIGN(img_len);
@@ -59,7 +118,86 @@ diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
  
  	if (result)
  		*result = res.result;
-@@ -2831,6 +2853,7 @@
+@@ -2777,18 +2828,50 @@
+ 				       u64 *result, u64 *resp_type,
+ 				       u64 *resp_data)
+ {
+-	const phys_addr_t lst_base = 0x9f600000;
++	phys_addr_t lst_base = 0x9f600000;
++	size_t alloc_len = PAGE_ALIGN(sb_len);
+ 	struct qcom_scm_qseecom_resp res = {};
+ 	struct qcom_scm_desc desc = {};
+-	void *buf;
++	void *buf = NULL;
++	bool is_pro1 = of_machine_is_compatible("fxtec,pro1");
+ 	int status;
+ 
+ 	if (!__scm || !sb_len || sb_len > 0x100000)
+ 		return -EINVAL;
+ 
+-	buf = memremap(lst_base, PAGE_ALIGN(sb_len), MEMREMAP_WC);
+-	if (!buf)
+-		return -ENOMEM;
++	if (is_pro1) {
++		dma_addr_t phys = 0;
++		int slot = -1, i;
++
++		for (i = 0; i < ARRAY_SIZE(qseecom_pro1_lst); i++) {
++			if (qseecom_pro1_lst[i].buf && qseecom_pro1_lst[i].id == id) {
++				slot = i;
++				break;
++			}
++			if (!qseecom_pro1_lst[i].buf && slot < 0)
++				slot = i;
++		}
++		if (slot < 0)
++			return -ENOSPC;
++		if (!qseecom_pro1_lst[slot].buf) {
++			buf = dma_alloc_coherent(__scm->dev, alloc_len, &phys,
++						 GFP_KERNEL | GFP_DMA32);
++			if (!buf)
++				return -ENOMEM;
++			qseecom_pro1_lst[slot].id = id;
++			qseecom_pro1_lst[slot].buf = buf;
++			qseecom_pro1_lst[slot].phys = phys;
++			qseecom_pro1_lst[slot].len = alloc_len;
++		} else {
++			buf = qseecom_pro1_lst[slot].buf;
++			phys = qseecom_pro1_lst[slot].phys;
++		}
++		lst_base = phys;
++	} else {
++		buf = memremap(lst_base, alloc_len, MEMREMAP_WC);
++		if (!buf)
++			return -ENOMEM;
++	}
+ 	memset(buf, 0, sb_len);
+ 	wmb();
+ 
+@@ -2798,10 +2881,11 @@
+ 	desc.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_RW, QCOM_SCM_VAL);
+ 	desc.args[0] = id;
+ 	desc.args[1] = lst_base;
+-	desc.args[2] = PAGE_ALIGN(sb_len);
++	desc.args[2] = alloc_len;
+ 
+ 	status = qcom_scm_qseecom_call(&desc, &res);
+-	memunmap(buf);
++	if (!is_pro1)
++		memunmap(buf);
+ 
+ 	if (result)
+ 		*result = res.result;
+@@ -2811,7 +2895,7 @@
+ 		*resp_data = res.data;
+ 
+ 	pr_info("qseecom: register_listener id=0x%x sb=0x%lx status=%d res=0x%llx type=0x%llx data=0x%llx\n",
+-		id, PAGE_ALIGN(sb_len), status,
++		id, alloc_len, status,
+ 		(unsigned long long)res.result,
+ 		(unsigned long long)res.resp_type,
+ 		(unsigned long long)res.data);
+@@ -2831,6 +2915,7 @@
  	{ .compatible = "dell,inspiron-14-plus-7441" },
  	{ .compatible = "dell,latitude-7455" },
  	{ .compatible = "dell,xps13-9345" },

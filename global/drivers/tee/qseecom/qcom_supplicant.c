@@ -268,6 +268,8 @@ static void wv_handle_gpfs(const uint8_t *req, uint8_t *rsp)
 	char path[256], to[256];
 
 	wv_copy_path(req + 4, path, sizeof(path));
+	if (strncmp(path, "/persist/data/", 14) == 0)
+		memmove(path, path + 14, strlen(path + 14) + 1);
 	WV_DBG("gpfs cmd=%u path=\"%s\"\n", cmd, path);
 
 	if (cmd == 12) { /* QS_GPFS_VERSION */
@@ -277,7 +279,7 @@ static void wv_handle_gpfs(const uint8_t *req, uint8_t *rsp)
 		return;
 	}
 
-	if (cmd == 4 || cmd == 8) { /* DATA_READ / PERSIST_READ */
+	if (cmd == 0 || cmd == 4 || cmd == 8) { /* READ / DATA_READ / PERSIST_READ */
 		int32_t off = (int32_t)get32le(req + 0x104);
 		uint32_t cnt = get32le(req + 0x108);
 		struct wv_gpfs_obj *o;
@@ -318,7 +320,7 @@ static void wv_handle_gpfs(const uint8_t *req, uint8_t *rsp)
 		return;
 	}
 
-	if (cmd == 5 || cmd == 9) { /* DATA_WRITE / PERSIST_WRITE */
+	if (cmd == 1 || cmd == 5 || cmd == 9) { /* WRITE / DATA_WRITE / PERSIST_WRITE */
 		int32_t off = (int32_t)get32le(req + 0x104);
 		uint32_t cnt = get32le(req + 0x108);
 		uint32_t backup = get32le(req + 0x10c);
@@ -387,7 +389,7 @@ static void wv_handle_gpfs(const uint8_t *req, uint8_t *rsp)
 		return;
 	}
 
-	if (cmd == 6 || cmd == 10) { /* REMOVE */
+	if (cmd == 2 || cmd == 6 || cmd == 10) { /* REMOVE */
 		struct wv_gpfs_obj *o;
 		int32_t err = 0;
 
@@ -407,11 +409,13 @@ static void wv_handle_gpfs(const uint8_t *req, uint8_t *rsp)
 		return;
 	}
 
-	if (cmd == 7 || cmd == 11) { /* RENAME */
+	if (cmd == 3 || cmd == 7 || cmd == 11) { /* RENAME */
 		struct wv_gpfs_obj *o;
 		int32_t err = 0;
 
 		wv_copy_path(req + 4 + 256, to, sizeof(to));
+		if (strncmp(to, "/persist/data/", 14) == 0)
+			memmove(to, to + 14, strlen(to + 14) + 1);
 		pthread_mutex_lock(&g_wv_obj_lock);
 		o = wv_gpfs_find(path);
 		if (!o) {
