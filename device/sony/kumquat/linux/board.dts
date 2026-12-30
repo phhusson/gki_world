@@ -112,9 +112,13 @@
 		opp-266240000 {
 			opp-hz = /bits/ 64 <266240000>;
 		};
-		opp-319488000 {
-			opp-hz = /bits/ 64 <319488000>;
-		};
+		/*
+		 * Omit 319.488 MHz (SGACLKDIV_BY_2_5_EN with CLKPLLDIV=0):
+		 * toggling BIT(12) live under active GPU load glitches the
+		 * DB8500 SGA clock tree and hangs gp/pp0/l2_cache0. All 6
+		 * integer PLLSOC0 dividers (/2,/3,/4,/6,/8,/16) switch
+		 * cleanly under load (240/240 transitions, zero faults).
+		 */
 		opp-399360000 {
 			opp-hz = /bits/ 64 <399360000>;
 		};

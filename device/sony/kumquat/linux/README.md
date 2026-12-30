@@ -175,15 +175,18 @@ All four Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
   `gp`/`gpmmu`/`pp0`/`ppmmu0` interrupts registered. With `PRCMU_SGACLK`
   (`sgclk`) made scalable (`0016`), its `/2.5` divider 32-bit overflow fixed
   (`0016`), and `lima_devfreq` skipping OPP voltage binding for DB8500's
-  switch-only SGA EPOD regulator (`0017`), `/sys/class/devfreq/a0300000.gpu`
-  scales live across all 7 exact `PLLSOC0` (`798.72 MHz`) dividers:
-  **`49.92`, `99.84`, `133.12`, `199.68`, `266.24`, `319.488` (`/2.5`), and
-  `399.36 MHz`** under `simple_ondemand`, `userspace`, `powersave`, and
-  `performance` governors, registers `cooling_device0` (`devfreq-a0300000.gpu`,
-  states `0..6`), binds both `cpufreq-cpu0` and `devfreq-a0300000.gpu` to
-  `cpu-thermal`'s 70 C passive trip (`board.dts` fixes upstream
-  `ste-dbx5x0.dtsi`'s missing child node under `cooling-maps`), and drops to
-  `49.92 MHz` + runtime-PM `suspended` when idle (verified live against
+  `switch-only SGA EPOD regulator (`0017`), `/sys/class/devfreq/a0300000.gpu`
+  scales live and glitch-free under `simple_ondemand` across all 6 integer
+  `PLLSOC0` (`798.72 MHz`) dividers: **`49.92`, `99.84`, `133.12`, `199.68`,
+  `266.24`, and `399.36 MHz`** (note `319.488 MHz` / `SGACLKDIV_BY_2_5_EN` with
+  `CLKPLLDIV=0` is omitted from `board.dts` because toggling `BIT(12)` live
+  under active GPU load glitches the SGA clock tree and hangs `gp`/`pp0`/
+  `l2_cache0`; all 6 integer dividers pass 240/240 live transitions at 20 Hz
+  under continuous 3D load with zero faults). Registers `cooling_device0`
+  (`devfreq-a0300000.gpu`, states `0..5`), binds both `cpufreq-cpu0` and
+  `devfreq-a0300000.gpu` to `cpu-thermal`'s 70 C passive trip (`board.dts` fixes
+  upstream `ste-dbx5x0.dtsi`'s missing child node under `cooling-maps`), and
+  drops to `49.92 MHz` + runtime-PM `suspended` when idle (verified live against
   `PRCM_SGACLK_MGT`, `thermal_zone0/cdev{0,1}`, and Mali-400 GP/PP0 registers
   in `device/sony/kumquat/evidence/linux-6.18-gpu-devfreq.txt`).
 - **Standalone Debian 13 (`trixie` `armhf`) + Weston 14.0.2 Wayland + Lima**:
@@ -196,24 +199,21 @@ All four Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
   `480x854@60.7 Hz`) with GL compositing on `/dev/dri/renderD128` (`lima`,
   `OpenGL ES 2.0 Mesa 25.0.7`, `GL_RENDERER=Mali400`, `EGL 1.5`,
   `zwp_linux_dmabuf_v1`, Cypress TrueTouch Gen3 `libinput` touchscreen).
-  Live Wayland benchmarks on `BX9030V0CX` (Mali at `399.36 MHz` `performance`
-  governor + dynamic `auto` APE/DDR OPP — note `PRCM_SGACLK_MGT` is a
-  non-glitchless divider so mid-job `simple_ondemand` divider writes can trip
-  `ppmmu0` faults, while `performance` + `lima` runtime PM keeps 399.36 MHz
-  under load and power-gates SGA + drops APE/DDR to 50%/25% 50 ms after idle;
-  `0028` also defers `APE_50` `PRCMU_SGACLK` rate writes so `APE_50 -> APE_100`
-  cannot right-shift `div=2` into `div=1` = `798.72 MHz`):
-  - `weston-simple-egl -f`: **56.8 fps** (vsync'd, zero errors).
+  Live Wayland benchmarks on `BX9030V0CX` (default `simple_ondemand` across
+  the 6 integer OPPs `49.92..399.36 MHz` + dynamic `auto` APE/DDR OPP + `0028`
+  deferring `APE_50` `PRCMU_SGACLK` writes; `89` dynamic devfreq transitions,
+  `49.92 MHz` + `suspended` at idle, **zero** GPU faults/timeouts):
+  - `weston-simple-egl -f`: **54.8 fps** (vsync'd; 56.8 fps pinned at 399 MHz).
   - `es2gears_wayland -fullscreen`: clean 3D hardware-accelerated gears in
     Weston (`weston-screenshooter` verified).
-  - `glmark2-es2-wayland --size 480x800` (6-scene suite, **Score 113**):
-    `build` **217 fps**, `texture` **148 fps**, `shading=gouraud` **166 fps**,
-    `shading=phong` **59 fps**, `bump (high-poly)` **65 fps**, `jellyfish`
-    **30 fps** (zero GPU faults/timeouts).
+  - `glmark2-es2-wayland --size 480x800` (6-scene suite, **Score 112**; 113
+    pinned): `build` **211 fps**, `texture` **148 fps**, `shading=gouraud`
+    **167 fps**, `shading=phong` **59 fps**, `bump (high-poly)` **65 fps**,
+    `jellyfish` **30 fps**.
   - `soc/stericsson/u8500/linux/gpu/lima-wayland-demo.c`: custom touch-reactive
     two-pass GLES2 Wayland `xdg_toplevel` demo (3,840-tri Phong + Fresnel
     rim-lit 3D trefoil torus knot drawn first for early-Z + procedural plasma
-    grid with `wl_touch` concentric ripples & touch-drag spin), **12.8 fps**
+    grid with `wl_touch` concentric ripples & touch-drag spin), **12.1–12.4 fps**
     at full `480x854` fullscreen on Mali-400 MP1.
 - **CPUFreq (`cpufreq-dt` + `CONFIG_CPU_FREQ_STAT=y`)**: All 4 DB8500 OPPs
   (`199.68`, `399.36`, `798.72`, `998.40 MHz`) scale live under hardware PLL
