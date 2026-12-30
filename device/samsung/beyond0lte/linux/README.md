@@ -1724,18 +1724,21 @@ Verified live on SM-G970F (`RF8M40550Q`, `beyond0lte-6.18`):
           auto-detected, read `DPCD` cleanly (`pwr=0x01 cnt=0x01`), locked CR
           at `sw=2, pe=0` and passed EQ on try 0 (`st=77 77 01 00`,
           `bw=0x06`, `tu=22.0`).
-  - **VIA `2109` USB-C HDMI dock (`DP caps=0x00000c05`, C+D):**
-    - `PDO2: 9000 mV / 1780 mA [selected]` with external PD power; **USB 3.0
-      Card Reader** + USB 2.0 hub enumerate alongside DP Alt Mode.
+  - **VIA `2109` USB-C HDMI dock (`DP caps=0x00000c05`, C+D; Parade `PS176` / `176GB0`, FW `7.55`):**
+    - `PDO2: 9000 mV / 1780 mA [selected]` with external PD power (and works
+      bus-powered as `SOURCE/HOST`); **USB 3.0 Card Reader** + USB 2.0 hub
+      enumerate alongside DP Alt Mode.
     - Full **23-mode HDMI monitor EDID** read over `drm_dp_aux.ddc` onto
       `card1-DP-1`; `DECON2` runs at `61–62 FPS` (`mapi=0`, `err=0`).
     - `DPCD = 12 14 c2 01 01 15 01 81 00 01 04 01 0f 00 01 00` (`rev=1.2`,
       `HBR2`, `max_ln=2`, `TPS3=1`, `rd_int=0x01` → `4000 us`),
-      `DP sink: pwr=0x01 cnt=0x01 irq=0x00`.
-    - **100% HBR2 (`0x14`) CR lock** (33/33 consecutive runs on `dpdrm17`).
-      EQ remains open: `st=11 00 00 00` (and `st=15 00 00 00` Lane 0
-      `SYMBOL_LOCKED` on `dpdrm16`) before CR drops on try 4. Full 5-register
-      TX analog sweep (`post 0..24`, `amp 0x20..0x3f`, `pre 0x40..0x47`,
-      `idrv 0xe0..0xff`, `accdrv 0x00..0x7f`) across `TPS2`/`TPS3` did not
-      change EQ outcome, pointing to a dock/bridge-specific quirk rather than
-      TX analog drive tuning.
+      `DP sink: pwr=0x01 cnt=0x01 irq=0x00`, `ds=0b 78 02 11`.
+    - **100% HBR2 (`0x14`) CR lock** (36/36 consecutive runs), then saturated
+      symbol errors (`DP sym_err_cnt: ln0=0xffff ln1=0xffff`) across full
+      5-register TX analog sweep (`amp/post/pre/idrv/accdrv`), all 16
+      `PCS_LANE_CONTROL` P/N inversions, all 15 `PCS_CONTROL` bit/byte/lane
+      swaps, SSC, burst-EQ, USB3-unbind, and bus-powered modes.
+    - **Confirmed hardware fault on the dock itself**: the same dock fails to
+      output HDMI on other hosts, HDMI cables, and monitors too (meaning our
+      Exynos9820 DP + Pin D + combo PHY stack is clean; all 7 bugs fixed
+      during this investigation remain verified on Xreal Air `CC1` & `CC2`).
