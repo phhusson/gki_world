@@ -180,7 +180,7 @@ int main(int argc, char **argv)
 				ret = qsend(&sess, req, 64, rsp, 64);
 				printf(" -> ENROL ret=%d st=%u rem=%u r4=%u r5=%u",
 				       ret, rsp[2], rsp[3], rsp[4], rsp[5]);
-				if (ret == 0 && rsp[2] == 0) {
+				if (ret == 0 && (rsp[2] == 0 || (rsp[2] == 1 && rsp[3] < remaining))) {
 					remaining = rsp[3];
 					enrolled_ok++;
 				}
