@@ -192,7 +192,11 @@ struct max77705_usbc {
 	u8 dp_selected_pin;
 	bool attached;
 	u8 last_cc_stat;
-	atomic_t pending_pd_msg;
+	bool last_hpd;
+	spinlock_t pd_fifo_lock;
+	u8 pd_fifo[8];
+	u8 pd_fifo_head;
+	u8 pd_fifo_tail;
 	atomic_t pending_vdm_int;
 	enum usb_role current_role;
 	enum typec_orientation current_orient;
@@ -501,6 +505,15 @@ static enum typec_pwr_opmode max77705_cci_to_opmode(u8 cci)
 	}
 }
 
+#if IS_ENABLED(CONFIG_DRM_EXYNOS9820_DP)
+extern void exynos9820_dp_hpd_notify(bool connected, unsigned int sbu_sel,
+				     unsigned int lanes);
+#else
+static inline void exynos9820_dp_hpd_notify(bool connected,
+					    unsigned int sbu_sel,
+					    unsigned int lanes) {}
+#endif
+
 static void max77705_usbc_sync_state(struct max77705_usbc *usbc, bool from_probe)
 {
 	unsigned int cc_stat0 = 0, cc_stat1 = 0, pd_stat1 = 0, bc_stat = 0;
@@ -521,10 +534,26 @@ static void max77705_usbc_sync_state(struct max77705_usbc *usbc, bool from_probe
 	cc_stat = FIELD_GET(MAX77705_CC_STAT_MASK, cc_stat0);
 
 	if (cc_stat1 & MAX77705_CC1_CONNSTAT_WATER) {
-		dev_warn(usbc->dev, "moisture detected on USB-C port, disabling VBUS\n");
-		max77705_usbc_set_vbus(usbc, false);
-		max77705_usbc_set_role(usbc, USB_ROLE_NONE);
-		return;
+		unsigned int recheck = 0;
+
+		msleep(80);
+		if (!regmap_read(usbc->regmap, MAX77705_USBC_REG_CC_STATUS1, &recheck) &&
+		    (recheck & MAX77705_CC1_CONNSTAT_WATER)) {
+			dev_warn(usbc->dev, "moisture detected on USB-C port, disabling VBUS\n");
+			max77705_usbc_set_vbus(usbc, false);
+			max77705_usbc_set_role(usbc, USB_ROLE_NONE);
+			if (usbc->dp_active || usbc->dp_configured)
+				exynos9820_dp_hpd_notify(false, 0, 4);
+			usbc->attached = false;
+			usbc->dp_vdm_sent = false;
+			usbc->dp_configured = false;
+			usbc->dp_pin_assignment = 0;
+			usbc->dp_selected_pin = 0;
+			usbc->dp_active = false;
+			usbc->last_hpd = false;
+			return;
+		}
+		dev_info(usbc->dev, "transient CC1 WATER flag cleared on debounce\n");
 	}
 
 	switch (cc_pin) {
@@ -711,7 +740,7 @@ static bool max77705_usbc_handle_pd(struct max77705_usbc *usbc, u8 pd_msg)
 	case MAX77705_PDMSG_DP_ATTENTION:
 		usbc->dp_active = true;
 		dev_info(usbc->dev, "DisplayPort Alt Mode event 0x%02x\n", pd_msg);
-		if (pd_msg == MAX77705_PDMSG_DP_STATUS || pd_msg == 0x42)
+		if (pd_msg == MAX77705_PDMSG_DP_STATUS)
 			max77705_usbc_read_vdm_resp(usbc, MAX77705_VDM_ID_DP_STATUS, "DP_STATUS");
 		else if (pd_msg == MAX77705_PDMSG_DP_CONFIGURE)
 			max77705_usbc_read_vdm_resp(usbc, MAX77705_VDM_ID_DP_CONFIGURE, "DP_CONFIGURE");
@@ -746,15 +775,6 @@ static void max77705_usbc_send_dp_enter_mode(struct max77705_usbc *usbc)
 	else
 		dev_info(usbc->dev, "sent DP ENTER_MODE (0xFF01 obj1)\n");
 }
-
-#if IS_ENABLED(CONFIG_DRM_EXYNOS9820_DP)
-extern void exynos9820_dp_hpd_notify(bool connected, unsigned int sbu_sel,
-				     unsigned int lanes);
-#else
-static inline void exynos9820_dp_hpd_notify(bool connected,
-					    unsigned int sbu_sel,
-					    unsigned int lanes) {}
-#endif
 
 static void max77705_usbc_send_dp_configure(struct max77705_usbc *usbc, u8 pin_mask)
 {
@@ -810,6 +830,11 @@ static void max77705_usbc_parse_dp_status(struct max77705_usbc *usbc,
 			usbc->dp_configured = true;
 			max77705_usbc_send_dp_configure(usbc, pin);
 		}
+	} else if (usbc->dp_configured && (hpd != usbc->last_hpd || hpd_irq)) {
+		usbc->last_hpd = hpd;
+		exynos9820_dp_hpd_notify(hpd,
+					 usbc->current_orient == TYPEC_ORIENTATION_REVERSE,
+					 usbc->dp_selected_pin == 0x08 ? 2 : 4);
 	}
 }
 
@@ -853,8 +878,8 @@ static void max77705_usbc_read_vdm_resp(struct max77705_usbc *usbc, u8 id,
 		if (svid == 0xff01 && ((vdm_hdr >> 6) & 0x3) == 1) {
 			dev_info(usbc->dev, "DisplayPort ENTER_MODE ACK\n");
 			if (!usbc->dp_configured && usbc->dp_pin_assignment) {
-				u8 pin = (usbc->dp_pin_assignment & 0x04) ? 0x04 :
-					 (usbc->dp_pin_assignment & 0x08) ? 0x08 : 0;
+				u8 pin = (usbc->dp_pin_assignment & 0x08) ? 0x08 :
+					 (usbc->dp_pin_assignment & 0x04) ? 0x04 : 0;
 
 				if (pin) {
 					usbc->dp_selected_pin = pin;
@@ -922,12 +947,24 @@ static void max77705_usbc_send_discover_id(struct max77705_usbc *usbc)
 static void max77705_usbc_state_work(struct work_struct *work)
 {
 	struct max77705_usbc *usbc = container_of(work, struct max77705_usbc, state_work);
-	int pd_msg = atomic_xchg(&usbc->pending_pd_msg, 0);
 	int vdm_int = atomic_xchg(&usbc->pending_vdm_int, 0);
 	bool refresh_pd_caps = false;
+	unsigned long flags;
+	u8 pd_msg;
 
-	if (pd_msg)
-		refresh_pd_caps = max77705_usbc_handle_pd(usbc, pd_msg);
+	for (;;) {
+		spin_lock_irqsave(&usbc->pd_fifo_lock, flags);
+		if (usbc->pd_fifo_head == usbc->pd_fifo_tail) {
+			spin_unlock_irqrestore(&usbc->pd_fifo_lock, flags);
+			break;
+		}
+		pd_msg = usbc->pd_fifo[usbc->pd_fifo_tail];
+		usbc->pd_fifo_tail = (usbc->pd_fifo_tail + 1) & 7;
+		spin_unlock_irqrestore(&usbc->pd_fifo_lock, flags);
+
+		if (max77705_usbc_handle_pd(usbc, pd_msg))
+			refresh_pd_caps = true;
+	}
 
 	if (vdm_int)
 		max77705_usbc_handle_vdm(usbc, vdm_int);
@@ -942,6 +979,7 @@ static void max77705_usbc_state_work(struct work_struct *work)
 		usbc->dp_pin_assignment = 0;
 		usbc->dp_selected_pin = 0;
 		usbc->dp_active = false;
+		usbc->last_hpd = false;
 	}
 
 	if ((refresh_pd_caps || (usbc->pd_active && !usbc->partner_src_caps)) &&
@@ -977,8 +1015,18 @@ static irqreturn_t max77705_usbc_irq(int irq, void *data)
 		unsigned int pd_msg = 0;
 
 		if (!regmap_read(usbc->regmap, MAX77705_USBC_REG_PD_STATUS0, &pd_msg) &&
-		    pd_msg)
-			atomic_set(&usbc->pending_pd_msg, pd_msg);
+		    pd_msg) {
+			unsigned long flags;
+			u8 next;
+
+			spin_lock_irqsave(&usbc->pd_fifo_lock, flags);
+			next = (usbc->pd_fifo_head + 1) & 7;
+			if (next != usbc->pd_fifo_tail) {
+				usbc->pd_fifo[usbc->pd_fifo_head] = (u8)pd_msg;
+				usbc->pd_fifo_head = next;
+			}
+			spin_unlock_irqrestore(&usbc->pd_fifo_lock, flags);
+		}
 	}
 
 	if (vdm_int)
@@ -1094,6 +1142,30 @@ static ssize_t pps_status_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(pps_status);
 
+static ssize_t re_dp_store(struct device *dev,
+			   struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	struct max77705_usbc *usbc = dev_get_drvdata(dev);
+	unsigned int val = 0;
+
+	if (kstrtouint(buf, 0, &val))
+		return -EINVAL;
+
+	if (val == 4 || val == 8) {
+		usbc->dp_selected_pin = val;
+		usbc->dp_configured = true;
+		max77705_usbc_send_dp_configure(usbc, val);
+	} else {
+		usbc->dp_vdm_sent = false;
+		usbc->dp_configured = false;
+		usbc->dp_selected_pin = 0;
+		max77705_usbc_send_discover_id(usbc);
+	}
+	return count;
+}
+static DEVICE_ATTR_WO(re_dp);
+
 static int max77705_usbc_probe(struct i2c_client *i2c)
 {
 	struct device *dev = &i2c->dev;
@@ -1113,6 +1185,7 @@ static int max77705_usbc_probe(struct i2c_client *i2c)
 	usbc->last_cc_stat = 0xff;
 	mutex_init(&usbc->lock);
 	mutex_init(&usbc->op_lock);
+	spin_lock_init(&usbc->pd_fifo_lock);
 	init_completion(&usbc->op_done);
 	INIT_WORK(&usbc->state_work, max77705_usbc_state_work);
 	i2c_set_clientdata(i2c, usbc);
@@ -1203,6 +1276,7 @@ static int max77705_usbc_probe(struct i2c_client *i2c)
 	dev_set_drvdata(dev, usbc);
 	device_create_file(dev, &dev_attr_pps_request);
 	device_create_file(dev, &dev_attr_pps_status);
+	device_create_file(dev, &dev_attr_re_dp);
 
 	dev_info(dev, "MAX77705 USBC ready (hw=0x%02x fw=0x%02x.%u vbus=%s)\n",
 		 hw_rev, fw_rev, fw_minor & 0x7, usbc->vbus ? "yes" : "no");

@@ -1700,9 +1700,42 @@ Verified live on SM-G970F (`RF8M40550Q`, `beyond0lte-6.18`):
         246 ms after `DP CONFIGURE`) and unplug/replug (`dp_drm_stop_hw()` on
         detach and before `dp_train_link()`, re-locking in 34 µs and returning
         at `decon2_fps=62`, `mapi=0`, `err=0`).
+      - **CC2 / combo-PHY / link-training hardening (`dpdrm12`–`dpdrm17`)**:
+        - `phy-exynos5-usbdrd.c`: added `exynos9820_usbdrd_dp_notify()` to skip
+          `phy_power_off`, `SECPMACTL_PMA_LOW_PWR`, and unnecessary PMA resets
+          while DP Alt Mode is active (checking `SECPMACTL` before skipping
+          `pipe3_init()`).
+        - `exynos9820_dp_aux.c`: cleared `DP_AUX_PN_INV` to `0` on both
+          orientations (external SBU switch already swaps P/N; vendor never
+          calls `displayport_reg_set_aux_pn_inv()`), added `aux_lock` + 3×
+          retry in `dp_aux_xfer()`, called `dp_drm_stop_hw()` under `dp->lock`
+          in `train_link_store()`, added vendor `udelay(60)` reset-hold and
+          init ordering (`0x028c`, `TXCLK_INV`, `0x0288`, lane count,
+          `ENHANCED_MODE` before releasing `0x038c`), respected `DPCD[0x0e]`
+          in CR (`cr_us = rd_int * 4000`, clamped `rd_int <= 4`), wrote
+          `DPCD[0x107..0x108]` (`SSC off`, `ANSI 8B/10B`), tried
+          lowest-sufficient rate `{0x06, 0x0a, 0x14}` first, and logged
+          `DPCD[0x200..0x201]` / `0x600` / `0x400..0x40b`.
+        - `max77705-usbc.c`: prefers Pin D (`0x08`) on C+D docks, 8-slot
+          `pd_msg` FIFO, removed spurious `0x42 → DP_STATUS` read, added
+          `hpd`/`hpd_irq` edge handling in `parse_dp_status()`, and 80 ms
+          `CC1_CONNSTAT_WATER` debounce with DP state teardown.
+        - Re-verified **Xreal Air on `CC2` (`sbu_sel=1`, Pin C, 4-lane)**:
+          auto-detected, read `DPCD` cleanly (`pwr=0x01 cnt=0x01`), locked CR
+          at `sw=2, pe=0` and passed EQ on try 0 (`st=77 77 01 00`,
+          `bw=0x06`, `tu=22.0`).
   - **VIA `2109` USB-C HDMI dock (`DP caps=0x00000c05`, C+D):**
-    - `PDO2: 9000 mV / 1780 mA [selected]` with external PD power.
-    - Preferring Pin C (`0x04`) stopped the repeating `pd=0x90` IRQ loop.
-    - Decoded `DP_STATUS`: `status=0x0000001a conn=1 multi=1 hpd=0 irq=0`
-      (dock prefers Pin D multi-function and has not asserted HDMI HPD yet;
-      AUX currently times out with `mon1=0x00000200`).
+    - `PDO2: 9000 mV / 1780 mA [selected]` with external PD power; **USB 3.0
+      Card Reader** + USB 2.0 hub enumerate alongside DP Alt Mode.
+    - Full **23-mode HDMI monitor EDID** read over `drm_dp_aux.ddc` onto
+      `card1-DP-1`; `DECON2` runs at `61–62 FPS` (`mapi=0`, `err=0`).
+    - `DPCD = 12 14 c2 01 01 15 01 81 00 01 04 01 0f 00 01 00` (`rev=1.2`,
+      `HBR2`, `max_ln=2`, `TPS3=1`, `rd_int=0x01` → `4000 us`),
+      `DP sink: pwr=0x01 cnt=0x01 irq=0x00`.
+    - **100% HBR2 (`0x14`) CR lock** (33/33 consecutive runs on `dpdrm17`).
+      EQ remains open: `st=11 00 00 00` (and `st=15 00 00 00` Lane 0
+      `SYMBOL_LOCKED` on `dpdrm16`) before CR drops on try 4. Full 5-register
+      TX analog sweep (`post 0..24`, `amp 0x20..0x3f`, `pre 0x40..0x47`,
+      `idrv 0xe0..0xff`, `accdrv 0x00..0x7f`) across `TPS2`/`TPS3` did not
+      change EQ outcome, pointing to a dock/bridge-specific quirk rather than
+      TX analog drive tuning.
