@@ -94,6 +94,27 @@ cp "$KERNEL/arch/arm64/boot/dts/qcom/msm8998-fxtec-pro1.dtb" \
 echo "built: $OUT/Image"
 echo "built: $OUT/msm8998-fxtec-pro1.dtb"
 
+# Build out-of-tree Pro1 drivers from global/drivers/.
+OOT_OUT=$OUT/modules
+mkdir -p "$OOT_OUT"
+OOT_SRC=/tmp/pro1-oot-src
+for mod in \
+	media/i2c/s5k4h7 \
+	media/i2c/imx363 \
+	media/i2c/gc5025 \
+	media/i2c/lc898217xc \
+	input/misc/qcom-spmi-haptics \
+	power/supply/qcom_fg \
+	power/supply/qcom_smb138x; do
+	name=$(basename "$mod")
+	rm -rf "$OOT_SRC/$name"
+	mkdir -p "$OOT_SRC/$name"
+	cp "$ROOT/global/drivers/$mod/"* "$OOT_SRC/$name/"
+	$KBUILD M="$OOT_SRC/$name" modules
+	cp "$OOT_SRC/$name/"*.ko "$OOT_OUT/"
+	echo "built: $OOT_OUT/$(basename "$OOT_SRC/$name/"*.ko)"
+done
+
 # Build a self-contained ADB + WiFi boot image when ROOTFS is available.
 [ -x "$ROOTFS/bin/busybox" ] || exit 0
 
