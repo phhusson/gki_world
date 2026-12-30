@@ -8,6 +8,7 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/gpio/consumer.h>
+#include <linux/hrtimer.h>
 #include <linux/io.h>
 #include <linux/math64.h>
 #include <linux/module.h>
@@ -15,6 +16,11 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/spinlock.h>
+
+#include <sound/core.h>
+#include <sound/pcm.h>
+#include <sound/pcm_params.h>
 
 #include <drm/display/drm_dp_helper.h>
 #include <drm/drm_atomic.h>
@@ -47,7 +53,39 @@
 #define DP_AUX_FUNC_EN				BIT(0)
 
 #define DP_SYSTEM_SST1_FUNCTION_ENABLE		0x001c
+#define DP_SST1_AUDIO_FIFO_FUNC_EN		BIT(2)
+#define DP_SST1_AUDIO_FUNC_EN			BIT(1)
 #define DP_SST1_VIDEO_FUNC_EN			BIT(0)
+
+#define DP_SST1_MAIN_CONTROL			0x5000
+#define DP_SST1_MAUD_MODE			BIT(10)
+#define DP_SST1_MAIN_FIFO_CONTROL		0x5004
+#define DP_SST1_CLEAR_AUDIO_FIFO		BIT(3)
+#define DP_SST1_MAUD_MASTER_MODE		0x505c
+#define DP_SST1_NAUD_MASTER_MODE		0x5060
+#define DP_SST1_MAUD_SFR_CONFIGURE		0x5064
+#define DP_SST1_NAUD_SFR_CONFIGURE		0x5068
+
+#define DP_SST1_AUDIO_CONTROL			0x5800
+#define DP_SST1_AUDIO_ENABLE			0x5804
+#define DP_SST1_AUDIO_MASTER_TIMING_GEN		0x5808
+#define DP_SST1_AUDIO_DMA_REQ_CFG		0x580c
+#define DP_SST1_AUDIO_DATA_WRITE_FIFO		0x5818
+#define DP_SST1_AUDIO_BIST_CONTROL		0x5830
+#define DP_SST1_AUDIO_BIST_CH_STATUS0		0x5834
+#define DP_SST1_AUDIO_BIST_CH_STATUS1		0x5838
+#define DP_SST1_AUDIO_BUFFER_CONTROL		0x583c
+#define DP_SST1_AUDIO_CH_1_4_REMAP		0x5840
+#define DP_SST1_AUDIO_CH_5_8_REMAP		0x5844
+#define DP_SST1_AUDIO_CH_1_2_STATUS0		0x5860
+#define DP_SST1_AUDIO_CH_1_2_STATUS1		0x5864
+
+#define DP_SST1_INFOFRAME_UPDATE		0x5c04
+#define DP_SST1_INFOFRAME_SEND			0x5c08
+#define DP_SST1_AUDIO_INFO_BIT			BIT(3)
+#define DP_SST1_INFOFRAME_AUDIO_DATA0		0x5c50
+#define DP_SST1_INFOFRAME_AUDIO_DATA1		0x5c54
+#define DP_SST1_INFOFRAME_AUDIO_DATA2		0x5c58
 
 #define DP_SYSTEM_PLL_LOCK_CONTROL		0x002c
 #define DP_PLL_LOCK_STATUS			BIT(4)
@@ -154,6 +192,27 @@ struct exynos9820_dp_aux {
 	void __iomem *decon2;
 	void __iomem *dma_base;
 	void __iomem *dpp_gf1;
+
+	/* DP SST1 ALSA audio state (fed via SST1_AUDIO_DATA_WRITE_FIFO 0x5818) */
+	struct snd_card *snd_card;
+	struct snd_pcm *snd_pcm;
+	struct snd_pcm_substream *aud_substream;
+	struct hrtimer aud_timer;
+	spinlock_t aud_lock;
+	ktime_t aud_tick_ns;
+	u32 aud_buf_bytes;
+	u32 aud_period_bytes;
+	u32 aud_pos;
+	u32 aud_period_acc;
+	u64 aud_words_written;
+	u32 aud_underruns;
+	u32 aud_rate;
+	u32 aud_channels;
+	u32 aud_bit_code;
+	u32 aud_packed_mode;
+	u32 aud_burst_len;
+	bool aud_running;
+	bool aud_bist_on;
 };
 
 static int dp_aux_xfer(struct exynos9820_dp_aux *dp, u8 cmd, u32 addr,
@@ -1557,11 +1616,14 @@ static ssize_t exynos9820_dp_aux_transfer(struct drm_dp_aux *aux,
 	return msg->size;
 }
 
+static void dp_audio_stop_all(struct exynos9820_dp_aux *dp);
+
 static void dp_drm_stop_hw(struct exynos9820_dp_aux *dp)
 {
 	u32 val;
 	int i;
 
+	dp_audio_stop_all(dp);
 	writel(0, dp->link + 0x5404); /* SST1_VIDEO_ENABLE */
 	if (dp->decon2) {
 		writel(0, dp->decon2 + 0x0000);
@@ -1997,6 +2059,552 @@ static const struct drm_driver exynos9820_dp_drm_driver = {
 	.minor = 0,
 };
 
+static const u32 dp_audio_async_m[3][7] = {
+	/* 32k,   44.1k, 48k,   88.2k, 96k,   176.4k, 192k */
+	{ 3314,  4567,  4971,  9134,  9942,  18269,  19884 }, /* RBR  1.62G */
+	{ 1988,  2740,  2983,  5481,  5965,  10961,  11930 }, /* HBR  2.70G */
+	{  994,  1370,  1491,  2740,  2983,   5481,   5965 }, /* HBR2 5.40G */
+};
+
+static const u32 dp_audio_m_master[7] = {
+	32000, 44100, 48000, 88200, 96000, 176400, 192000
+};
+
+static const u32 dp_audio_n_master[3] = {
+	81000000, 135000000, 270000000
+};
+
+static const u32 dp_audio_iec_fs[7] = {
+	0x03, 0x00, 0x02, 0x08, 0x0a, 0x0c, 0x0e
+};
+
+static int dp_audio_rate_to_idx(u32 rate)
+{
+	switch (rate) {
+	case 32000:  return 0;
+	case 44100:  return 1;
+	case 48000:  return 2;
+	case 88200:  return 3;
+	case 96000:  return 4;
+	case 176400: return 5;
+	case 192000: return 6;
+	default:     return -EINVAL;
+	}
+}
+
+static unsigned int dp_audio_bw_to_idx(u32 bw_code)
+{
+	if (bw_code == 0x06)
+		return 0;
+	if (bw_code == 0x0a)
+		return 1;
+	return 2;
+}
+
+static void dp_audio_set_infoframe(struct exynos9820_dp_aux *dp,
+				   u32 channels, bool enable)
+{
+	u32 ca = (channels == 8) ? 0x13 : (channels == 6) ? 0x0b : 0x00;
+	u32 val;
+
+	writel((ca << 24) | ((channels - 1) & 0x7),
+	       dp->link + DP_SST1_INFOFRAME_AUDIO_DATA0);
+	writel(0, dp->link + DP_SST1_INFOFRAME_AUDIO_DATA1);
+	writel(0, dp->link + DP_SST1_INFOFRAME_AUDIO_DATA2);
+
+	val = readl(dp->link + DP_SST1_INFOFRAME_UPDATE);
+	if (enable)
+		val |= DP_SST1_AUDIO_INFO_BIT;
+	else
+		val &= ~DP_SST1_AUDIO_INFO_BIT;
+	writel(val, dp->link + DP_SST1_INFOFRAME_UPDATE);
+
+	val = readl(dp->link + DP_SST1_INFOFRAME_SEND);
+	if (enable)
+		val |= DP_SST1_AUDIO_INFO_BIT;
+	else
+		val &= ~DP_SST1_AUDIO_INFO_BIT;
+	writel(val, dp->link + DP_SST1_INFOFRAME_SEND);
+}
+
+static void dp_audio_set_ch_status(struct exynos9820_dp_aux *dp,
+				   u32 channels, int fs_idx, u32 bit_code)
+{
+	u32 set0, set1;
+
+	/* CLK_ACCUR=3 (NOT_MATCH), FS_FREQ, CH_NUM, SOURCE_NUM */
+	set0 = (3u << 28) | (dp_audio_iec_fs[fs_idx] << 24) |
+	       ((channels & 0xf) << 20) | ((channels & 0xf) << 16);
+	if (bit_code == 2)      /* 24-bit */
+		set1 = (0x5u << 1) | 1u;
+	else if (bit_code == 1) /* 20-bit */
+		set1 = (0x5u << 1) | 0u;
+	else                    /* 16-bit */
+		set1 = (0x1u << 1) | 0u;
+
+	writel(set0, dp->link + DP_SST1_AUDIO_BIST_CH_STATUS0);
+	writel(set0, dp->link + DP_SST1_AUDIO_CH_1_2_STATUS0);
+	writel(set1, dp->link + DP_SST1_AUDIO_BIST_CH_STATUS1);
+	writel(set1, dp->link + DP_SST1_AUDIO_CH_1_2_STATUS1);
+}
+
+static void dp_audio_hw_stop(struct exynos9820_dp_aux *dp)
+{
+	u32 val;
+
+	writel(0, dp->link + DP_SST1_AUDIO_BIST_CONTROL);
+	writel(0, dp->link + DP_SST1_AUDIO_MASTER_TIMING_GEN);
+
+	val = readl(dp->link + DP_SST1_AUDIO_CONTROL);
+	val &= ~BIT(30); /* DMA_REQ_GEN_EN = 0 */
+	writel(val, dp->link + DP_SST1_AUDIO_CONTROL);
+
+	udelay(200);
+	writel(0, dp->link + DP_SST1_AUDIO_ENABLE);
+
+	val = readl(dp->link + DP_SYSTEM_SST1_FUNCTION_ENABLE);
+	val &= ~DP_SST1_AUDIO_FIFO_FUNC_EN;
+	writel(val, dp->link + DP_SYSTEM_SST1_FUNCTION_ENABLE);
+
+	val = readl(dp->link + DP_SST1_MAIN_FIFO_CONTROL);
+	writel(val | DP_SST1_CLEAR_AUDIO_FIFO,
+	       dp->link + DP_SST1_MAIN_FIFO_CONTROL);
+
+	dp_audio_set_infoframe(dp, 2, false);
+	dp->aud_bist_on = false;
+}
+
+static int dp_audio_hw_config(struct exynos9820_dp_aux *dp, u32 rate,
+			      u32 channels, u32 bit_code, u32 packed_mode,
+			      u32 burst_len, u32 bist_ampl)
+{
+	int fs_idx = dp_audio_rate_to_idx(rate);
+	unsigned int bw_idx = dp_audio_bw_to_idx(dp->bw_code);
+	u32 val;
+
+	if (fs_idx < 0 || channels < 2 || channels > 8)
+		return -EINVAL;
+
+	dp_audio_hw_stop(dp);
+
+	/* 1. ASYNC MAUD/NAUD for current DP link rate and sample rate */
+	val = readl(dp->link + DP_SST1_MAIN_CONTROL);
+	val &= ~DP_SST1_MAUD_MODE;
+	writel(val, dp->link + DP_SST1_MAIN_CONTROL);
+	writel(dp_audio_async_m[bw_idx][fs_idx],
+	       dp->link + DP_SST1_MAUD_SFR_CONFIGURE);
+	writel(32768, dp->link + DP_SST1_NAUD_SFR_CONFIGURE);
+
+	/* 2. Enable SST1 audio block */
+	val = readl(dp->link + DP_SYSTEM_SST1_FUNCTION_ENABLE);
+	val |= DP_SST1_AUDIO_FUNC_EN;
+	writel(val, dp->link + DP_SYSTEM_SST1_FUNCTION_ENABLE);
+
+	/* 3. Audio format & packing (DMA_REQ_GEN_EN=0 for CPU FIFO feed) */
+	val = readl(dp->link + DP_SST1_AUDIO_CONTROL);
+	val &= ~(BIT(30) | GENMASK(20, 18) | GENMASK(17, 16) | GENMASK(14, 13));
+	val |= (((burst_len ? burst_len - 1 : 0) & 0x7u) << 18) |
+	       ((packed_mode & 0x3u) << 16) |
+	       ((bit_code & 0x3u) << 13) |
+	       BIT(5); /* AUDIO_CH_STATUS_SAME */
+	writel(val, dp->link + DP_SST1_AUDIO_CONTROL);
+
+	/* 4. Channel count & FIFO enable */
+	val = readl(dp->link + DP_SST1_AUDIO_BUFFER_CONTROL);
+	val = (val & ~GENMASK(16, 12)) | (((channels - 1) & 0x1fu) << 12);
+	writel(val, dp->link + DP_SST1_AUDIO_BUFFER_CONTROL);
+
+	val = readl(dp->link + DP_SYSTEM_SST1_FUNCTION_ENABLE);
+	val |= DP_SST1_AUDIO_FIFO_FUNC_EN;
+	writel(val, dp->link + DP_SYSTEM_SST1_FUNCTION_ENABLE);
+
+	/* 5. Master timing clocks & FL/FR/C/SW/RL/RR remap */
+	writel(dp_audio_m_master[fs_idx], dp->link + DP_SST1_MAUD_MASTER_MODE);
+	writel(dp_audio_n_master[bw_idx], dp->link + DP_SST1_NAUD_MASTER_MODE);
+	writel(0x03040201, dp->link + DP_SST1_AUDIO_CH_1_4_REMAP);
+	writel(0x08070605, dp->link + DP_SST1_AUDIO_CH_5_8_REMAP);
+
+	/* 6. Enable audio + IEC958 channel status */
+	writel(1, dp->link + DP_SST1_AUDIO_ENABLE);
+	dp_audio_set_ch_status(dp, channels, fs_idx, bit_code);
+
+	if (bist_ampl) {
+		writel(((bist_ampl & 0xfu) << 4) | BIT(0),
+		       dp->link + DP_SST1_AUDIO_BIST_CONTROL);
+		writel(1, dp->link + DP_SST1_AUDIO_MASTER_TIMING_GEN);
+		dp->aud_bist_on = true;
+	}
+
+	dp_audio_set_infoframe(dp, channels, true);
+	return 0;
+}
+
+static bool dp_audio_feed_fifo_locked(struct exynos9820_dp_aux *dp)
+{
+	struct snd_pcm_substream *substream = dp->aud_substream;
+	struct snd_pcm_runtime *runtime;
+	u32 lvl, target = 44, to_write, i;
+	bool elapsed = false;
+
+	if (!substream || !substream->runtime || !substream->runtime->dma_area)
+		return false;
+
+	runtime = substream->runtime;
+	lvl = (readl(dp->link + DP_SST1_AUDIO_BUFFER_CONTROL) >> 5) & 0x7fu;
+	if (lvl == 0 && dp->aud_words_written > 0)
+		dp->aud_underruns++;
+
+	if (lvl >= target)
+		return false;
+
+	to_write = min_t(u32, target - lvl, 48u);
+	for (i = 0; i < to_write; i++) {
+		u32 word = *(const u32 *)(runtime->dma_area + dp->aud_pos);
+
+		writel(word, dp->link + DP_SST1_AUDIO_DATA_WRITE_FIFO);
+		dp->aud_pos += 4;
+		if (dp->aud_pos >= dp->aud_buf_bytes)
+			dp->aud_pos = 0;
+		dp->aud_period_acc += 4;
+		dp->aud_words_written++;
+		if (dp->aud_period_acc >= dp->aud_period_bytes) {
+			dp->aud_period_acc -= dp->aud_period_bytes;
+			elapsed = true;
+		}
+	}
+	return elapsed;
+}
+
+static enum hrtimer_restart dp_audio_hrtimer_cb(struct hrtimer *t)
+{
+	struct exynos9820_dp_aux *dp =
+		container_of(t, struct exynos9820_dp_aux, aud_timer);
+	struct snd_pcm_substream *substream = NULL;
+	unsigned long flags;
+	bool elapsed = false;
+	bool running;
+
+	spin_lock_irqsave(&dp->aud_lock, flags);
+	running = dp->aud_running;
+	if (running) {
+		substream = dp->aud_substream;
+		elapsed = dp_audio_feed_fifo_locked(dp);
+	}
+	spin_unlock_irqrestore(&dp->aud_lock, flags);
+
+	if (elapsed && substream)
+		snd_pcm_period_elapsed(substream);
+
+	spin_lock_irqsave(&dp->aud_lock, flags);
+	running = dp->aud_running;
+	spin_unlock_irqrestore(&dp->aud_lock, flags);
+
+	if (!running)
+		return HRTIMER_NORESTART;
+
+	hrtimer_forward_now(t, dp->aud_tick_ns);
+	return HRTIMER_RESTART;
+}
+
+static void dp_audio_stop_all(struct exynos9820_dp_aux *dp)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dp->aud_lock, flags);
+	dp->aud_running = false;
+	spin_unlock_irqrestore(&dp->aud_lock, flags);
+	hrtimer_cancel(&dp->aud_timer);
+	dp_audio_hw_stop(dp);
+}
+
+static const struct snd_pcm_hardware exynos9820_dp_pcm_hw = {
+	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_MMAP |
+		SNDRV_PCM_INFO_MMAP_VALID | SNDRV_PCM_INFO_BLOCK_TRANSFER,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE,
+	.rates = SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 |
+		 SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_88200 |
+		 SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_176400 |
+		 SNDRV_PCM_RATE_192000,
+	.rate_min = 32000,
+	.rate_max = 192000,
+	.channels_min = 2,
+	.channels_max = 8,
+	.buffer_bytes_max = 256 * 1024,
+	.period_bytes_min = 256,
+	.period_bytes_max = 64 * 1024,
+	.periods_min = 2,
+	.periods_max = 64,
+};
+
+static int dp_pcm_open(struct snd_pcm_substream *substream)
+{
+	struct exynos9820_dp_aux *dp = snd_pcm_substream_chip(substream);
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	int ret;
+
+	runtime->hw = exynos9820_dp_pcm_hw;
+	ret = snd_pcm_hw_constraint_step(runtime, 0,
+					 SNDRV_PCM_HW_PARAM_PERIOD_BYTES, 4);
+	if (ret < 0)
+		return ret;
+	ret = snd_pcm_hw_constraint_step(runtime, 0,
+					 SNDRV_PCM_HW_PARAM_BUFFER_BYTES, 4);
+	if (ret < 0)
+		return ret;
+	ret = snd_pcm_hw_constraint_step(runtime, 0,
+					 SNDRV_PCM_HW_PARAM_CHANNELS, 2);
+	if (ret < 0)
+		return ret;
+	ret = snd_pcm_hw_constraint_integer(runtime, SNDRV_PCM_HW_PARAM_PERIODS);
+	if (ret < 0)
+		return ret;
+
+	dp->aud_substream = substream;
+	return 0;
+}
+
+static int dp_pcm_close(struct snd_pcm_substream *substream)
+{
+	struct exynos9820_dp_aux *dp = snd_pcm_substream_chip(substream);
+
+	dp_audio_stop_all(dp);
+	dp->aud_substream = NULL;
+	return 0;
+}
+
+static int dp_pcm_hw_params(struct snd_pcm_substream *substream,
+			    struct snd_pcm_hw_params *params)
+{
+	struct exynos9820_dp_aux *dp = snd_pcm_substream_chip(substream);
+	unsigned int phys_bits = snd_pcm_format_physical_width(params_format(params));
+	unsigned int width = snd_pcm_format_width(params_format(params));
+	unsigned int channels = params_channels(params);
+	unsigned int rate = params_rate(params);
+	u64 words_per_sec, tick_ns;
+
+	if (dp_audio_rate_to_idx(rate) < 0)
+		return -EINVAL;
+
+	dp->aud_rate = rate;
+	dp->aud_channels = channels;
+	dp->aud_bit_code = (width == 24) ? 2 : (width == 20) ? 1 : 0;
+	dp->aud_packed_mode = (phys_bits == 32) ? 0 : 2; /* NORMAL vs PACKED_MODE2 */
+	dp->aud_burst_len = max_t(u32, (phys_bits * channels) / 32, 1);
+
+	words_per_sec = ((u64)rate * channels * phys_bits) / 32ULL;
+	tick_ns = clamp_t(u64, div64_u64(16ULL * NSEC_PER_SEC, words_per_sec),
+			  80000ULL, 400000ULL);
+	dp->aud_tick_ns = ns_to_ktime(tick_ns);
+	return 0;
+}
+
+static int dp_pcm_hw_free(struct snd_pcm_substream *substream)
+{
+	struct exynos9820_dp_aux *dp = snd_pcm_substream_chip(substream);
+
+	dp_audio_stop_all(dp);
+	return 0;
+}
+
+static int dp_pcm_prepare(struct snd_pcm_substream *substream)
+{
+	struct exynos9820_dp_aux *dp = snd_pcm_substream_chip(substream);
+	unsigned long flags;
+	int ret;
+
+	if (!dp->drm_active) {
+		dev_warn(dp->dev, "DP audio prepare while DP video is inactive\n");
+		return -ENODEV;
+	}
+
+	dp_audio_stop_all(dp);
+
+	spin_lock_irqsave(&dp->aud_lock, flags);
+	dp->aud_buf_bytes = snd_pcm_lib_buffer_bytes(substream);
+	dp->aud_period_bytes = snd_pcm_lib_period_bytes(substream);
+	dp->aud_pos = 0;
+	dp->aud_period_acc = 0;
+	dp->aud_words_written = 0;
+	dp->aud_underruns = 0;
+	spin_unlock_irqrestore(&dp->aud_lock, flags);
+
+	ret = dp_audio_hw_config(dp, dp->aud_rate, dp->aud_channels,
+				 dp->aud_bit_code, dp->aud_packed_mode,
+				 dp->aud_burst_len, 0);
+	if (ret)
+		return ret;
+
+	dev_info(dp->dev, "DP audio prepared: %uHz %uch bit=%u pack=%u burst=%u tick=%lldus bw=0x%02x buf_ctrl=0x%08x\n",
+		 dp->aud_rate, dp->aud_channels, dp->aud_bit_code,
+		 dp->aud_packed_mode, dp->aud_burst_len,
+		 ktime_to_us(dp->aud_tick_ns), dp->bw_code,
+		 readl(dp->link + DP_SST1_AUDIO_BUFFER_CONTROL));
+	return 0;
+}
+
+static int dp_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
+{
+	struct exynos9820_dp_aux *dp = snd_pcm_substream_chip(substream);
+	unsigned long flags;
+
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+	case SNDRV_PCM_TRIGGER_RESUME:
+	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		spin_lock_irqsave(&dp->aud_lock, flags);
+		dp_audio_feed_fifo_locked(dp);
+		writel(1, dp->link + DP_SST1_AUDIO_MASTER_TIMING_GEN);
+		dp->aud_running = true;
+		spin_unlock_irqrestore(&dp->aud_lock, flags);
+		hrtimer_start(&dp->aud_timer, dp->aud_tick_ns,
+			      HRTIMER_MODE_REL_SOFT);
+		return 0;
+
+	case SNDRV_PCM_TRIGGER_STOP:
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+		spin_lock_irqsave(&dp->aud_lock, flags);
+		dp->aud_running = false;
+		writel(0, dp->link + DP_SST1_AUDIO_MASTER_TIMING_GEN);
+		spin_unlock_irqrestore(&dp->aud_lock, flags);
+		hrtimer_try_to_cancel(&dp->aud_timer);
+		return 0;
+
+	default:
+		return -EINVAL;
+	}
+}
+
+static snd_pcm_uframes_t dp_pcm_pointer(struct snd_pcm_substream *substream)
+{
+	struct exynos9820_dp_aux *dp = snd_pcm_substream_chip(substream);
+	unsigned long flags;
+	u32 pos;
+
+	spin_lock_irqsave(&dp->aud_lock, flags);
+	pos = dp->aud_pos;
+	spin_unlock_irqrestore(&dp->aud_lock, flags);
+
+	return bytes_to_frames(substream->runtime, pos);
+}
+
+static const struct snd_pcm_ops exynos9820_dp_pcm_ops = {
+	.open = dp_pcm_open,
+	.close = dp_pcm_close,
+	.hw_params = dp_pcm_hw_params,
+	.hw_free = dp_pcm_hw_free,
+	.prepare = dp_pcm_prepare,
+	.trigger = dp_pcm_trigger,
+	.pointer = dp_pcm_pointer,
+};
+
+static ssize_t audio_bist_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct exynos9820_dp_aux *dp = dev_get_drvdata(dev);
+	unsigned int ampl = 0;
+	int ret;
+
+	if (kstrtouint(buf, 0, &ampl))
+		return -EINVAL;
+
+	if (!ampl) {
+		dp_audio_stop_all(dp);
+		dev_info(dev, "DP audio BIST stopped\n");
+		return count;
+	}
+
+	if (ampl > 15)
+		ampl = 15;
+
+	dp_audio_stop_all(dp);
+	ret = dp_audio_hw_config(dp, 48000, 2, 0, 2, 1, ampl);
+	if (ret)
+		return ret;
+
+	dev_info(dev, "DP audio BIST started (48kHz 2ch ampl=%u bw=0x%02x): func=0x%08x ctl=0x%08x en=0x%08x mtg=0x%08x bist=0x%08x buf=0x%08x maud=%u/%u\n",
+		 ampl, dp->bw_code,
+		 readl(dp->link + DP_SYSTEM_SST1_FUNCTION_ENABLE),
+		 readl(dp->link + DP_SST1_AUDIO_CONTROL),
+		 readl(dp->link + DP_SST1_AUDIO_ENABLE),
+		 readl(dp->link + DP_SST1_AUDIO_MASTER_TIMING_GEN),
+		 readl(dp->link + DP_SST1_AUDIO_BIST_CONTROL),
+		 readl(dp->link + DP_SST1_AUDIO_BUFFER_CONTROL),
+		 readl(dp->link + DP_SST1_MAUD_SFR_CONFIGURE),
+		 readl(dp->link + DP_SST1_NAUD_SFR_CONFIGURE));
+	return count;
+}
+
+static ssize_t audio_bist_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct exynos9820_dp_aux *dp = dev_get_drvdata(dev);
+	u32 buf_ctrl = readl(dp->link + DP_SST1_AUDIO_BUFFER_CONTROL);
+
+	return sysfs_emit(buf,
+		"bist=%d running=%d words=%llu underruns=%u fifo_lvl=%u\n"
+		"func=0x%08x ctl=0x%08x en=0x%08x mtg=0x%08x bist_reg=0x%08x buf=0x%08x\n"
+		"maud_sfr=%u/%u maud_mst=%u/%u if_upd=0x%08x if_snd=0x%08x if0=0x%08x\n",
+		dp->aud_bist_on, dp->aud_running, dp->aud_words_written,
+		dp->aud_underruns, (buf_ctrl >> 5) & 0x7fu,
+		readl(dp->link + DP_SYSTEM_SST1_FUNCTION_ENABLE),
+		readl(dp->link + DP_SST1_AUDIO_CONTROL),
+		readl(dp->link + DP_SST1_AUDIO_ENABLE),
+		readl(dp->link + DP_SST1_AUDIO_MASTER_TIMING_GEN),
+		readl(dp->link + DP_SST1_AUDIO_BIST_CONTROL),
+		buf_ctrl,
+		readl(dp->link + DP_SST1_MAUD_SFR_CONFIGURE),
+		readl(dp->link + DP_SST1_NAUD_SFR_CONFIGURE),
+		readl(dp->link + DP_SST1_MAUD_MASTER_MODE),
+		readl(dp->link + DP_SST1_NAUD_MASTER_MODE),
+		readl(dp->link + DP_SST1_INFOFRAME_UPDATE),
+		readl(dp->link + DP_SST1_INFOFRAME_SEND),
+		readl(dp->link + DP_SST1_INFOFRAME_AUDIO_DATA0));
+}
+static DEVICE_ATTR_RW(audio_bist);
+
+static int exynos9820_dp_audio_register(struct exynos9820_dp_aux *dp)
+{
+	struct snd_card *card;
+	struct snd_pcm *pcm;
+	int ret;
+
+	spin_lock_init(&dp->aud_lock);
+	hrtimer_setup(&dp->aud_timer, dp_audio_hrtimer_cb,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
+
+	/* Use card index 1 so beyond-audio remains card 0 (/dev/snd/pcmC0D*p). */
+	ret = snd_devm_card_new(dp->dev, 1, "ExynosDP", THIS_MODULE, 0, &card);
+	if (ret)
+		return ret;
+
+	strscpy(card->driver, "exynos9820-dp", sizeof(card->driver));
+	strscpy(card->shortname, "Exynos9820 DP Audio", sizeof(card->shortname));
+	strscpy(card->longname, "Samsung Exynos9820 DisplayPort SST1 Audio",
+		sizeof(card->longname));
+
+	ret = snd_pcm_new(card, "DP PCM", 0, 1, 0, &pcm);
+	if (ret)
+		return ret;
+
+	pcm->private_data = dp;
+	strscpy(pcm->name, "DisplayPort", sizeof(pcm->name));
+	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &exynos9820_dp_pcm_ops);
+	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_CONTINUOUS, NULL,
+				       64 * 1024, 256 * 1024);
+
+	ret = snd_card_register(card);
+	if (ret)
+		return ret;
+
+	dp->snd_card = card;
+	dp->snd_pcm = pcm;
+	dev_info(dp->dev, "Exynos9820 DP Audio registered (card%d, /dev/snd/pcmC%dD0p)\n",
+		 card->number, card->number);
+	return 0;
+}
+
 static int exynos9820_dp_aux_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2112,6 +2720,11 @@ static int exynos9820_dp_aux_probe(struct platform_device *pdev)
 	device_create_file(dev, &dev_attr_decon_fb);
 	device_create_file(dev, &dev_attr_dp_diag);
 	device_create_file(dev, &dev_attr_drm_hpd);
+	device_create_file(dev, &dev_attr_audio_bist);
+
+	ret = exynos9820_dp_audio_register(dp);
+	if (ret)
+		dev_warn(dev, "DP audio card registration failed: %d\n", ret);
 
 	dev_info(dev, "Exynos9820 DECON2 DisplayPort DRM ready (card%d, oe=%d sel=%d)\n",
 		 dp->drm.primary->index, !!dp->aux_sw_oe, !!dp->sbu_sw_sel);

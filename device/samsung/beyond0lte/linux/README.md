@@ -1742,3 +1742,11 @@ Verified live on SM-G970F (`RF8M40550Q`, `beyond0lte-6.18`):
       output HDMI on other hosts, HDMI cables, and monitors too (meaning our
       Exynos9820 DP + Pin D + combo PHY stack is clean; all 7 bugs fixed
       during this investigation remain verified on Xreal Air `CC1` & `CC2`).
+  - **DisplayPort SST1 Audio (`Exynos9820 DP Audio`, ALSA card 1 `/dev/snd/pcmC1D0p`):**
+    - Implemented DP SST1 audio directly in `exynos9820_dp_aux.c`:
+      - Hardware sine-wave generator (`audio_bist` sysfs, `SST1_AUDIO_BIST_CONTROL` `0x5830`) + Audio InfoFrame (`0x5c50..0x5c58`) + IEC958 channel status (`0x5834`/`0x5860`).
+      - Standard ALSA PCM playback card (`ExynosDP`, pinned to card 1 so `beyond-audio` remains card 0): `S16_LE` (`PACKED_MODE2`) and `S24_LE` (`NORMAL_MODE`), `32–192 kHz`, `2–8 ch`, feeding `SST1_AUDIO_DATA_WRITE_FIFO` (`0x130b5818`) via a paced `hrtimer` targeting `MASTER_AUDIO_BUFFER_LEVEL` (`0x583c[11:5]`).
+    - Verified live on **Xreal Air glasses** switched to **DP Audio mode** (hold Brightness `+` ~6 s past the 1st 3D-SBS beep until the 2nd beep):
+      - USB audio (`cls=01`) drops out and EDID switches from 128 B (`ext_cnt=0`) to 256 B with a CEA-861 Audio Data Block (`basic_audio=True`, `SAD: 09 04 01` → LPCM 2ch 48 kHz 16-bit).
+      - Both the hardware `audio_bist` sine wave and ALSA PCM stereo playback (`Left 440 Hz → Right 660 Hz → Both` at 48 kHz S16_LE) were heard audibly on the glasses with L→R→Both stereo separation alongside `/dev/fb1` video output.
+      - Note: on RBR (`bw=0x06`), FIFO telemetry drained at `~1.63×` nominal (`~78.3k words/s` at 48 kHz with vendor `n_aud_master[0]=81000000`), worth tuning `SST1_NAUD_MASTER_MODE` if exact pitch/pacing is needed later.
