@@ -68,12 +68,12 @@ diff --git a/drivers/fastboot/fb_command.c b/drivers/fastboot/fb_command.c
  
  static bool gkiw_fb_countdown_active;
  static bool gkiw_fb_countdown_timed_out_flag;
-@@ -331,6 +336,7 @@
+@@ -345,6 +350,7 @@
  	char *cmd_parameter;
  
  	gkiw_fastboot_activity();
  	gkiw_board_fastboot_pet();
 +	gkiw_board_fastboot_command();
- 	gkiw_fastboot_countdown_cancel();
- 	cmd_parameter = cmd_string;
- 	strsep(&cmd_parameter, ":");
+ 	if (gkiw_fb_countdown_active && !gkiw_fb_is_passive_probe(cmd_string)) {
+ 		printf("gkiw: sdboot: cancelled by fastboot cmd '%s'\n",
+ 		       cmd_string);
