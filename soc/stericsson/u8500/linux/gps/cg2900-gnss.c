@@ -42,7 +42,7 @@
 #define HCIDEVUP    _IOW('H', 201, int)
 
 #define DEFAULT_COMD \
-	"COMD 4 0;COMD 5 0;COMD 8 60;COMD 11 0;COMD 30 0 0;COMD 41 1 13;COMD 43 0 0 0"
+	"COMD 4 1 4;COMD 5 0;COMD 8 60;COMD 11 0;COMD 30 0 0;COMD 41 1 13;COMD 43 0 0 0"
 #define DEFAULT_PATCH_1 "/lib/firmware/cg2900_rom748.patch"
 #define DEFAULT_PATCH_2 "/tmp/rom748_cg2900.patch"
 
@@ -387,14 +387,38 @@ static int send_next(int fd, uint32_t ttick, uint32_t next_ttick)
 	return send_gnss(fd, 0x01, (const uint8_t *)msg, (size_t)mlen);
 }
 
-static int send_comd(int fd, const char *body)
+static int send_comd_nowait(int fd, const char *body)
 {
 	char tmp[240], line[256];
 	int tlen = snprintf(tmp, sizeof(tmp), "%s ", body);
 	int n = snprintf(line, sizeof(line), "#%s&%02X\r\n", tmp, sum8(tmp, (size_t)tlen));
 
-	send_gnss(fd, 0x01, (const uint8_t *)line, (size_t)n);
+	return send_gnss(fd, 0x01, (const uint8_t *)line, (size_t)n);
+}
+
+static int send_comd(int fd, const char *body)
+{
+	send_comd_nowait(fd, body);
 	return wait_ack(fd, 500);
+}
+
+/* Refresh stock lbsd #COMD block per epoch after {N} NEXT without blocking
+ * incoming 0x02 stream frames.  Switches COMD 4 dynamically:
+ *   - 4 1 4 (High Sensitivity, ColdTTFF=4) when <= 5 channels are tracked
+ *   - 4 0 4 (Normal Sensitivity, ColdTTFF=4) when >= 6 channels are tracked
+ */
+static void send_epoch_comds(int fd, int tracked_svs)
+{
+	char cmd4[24];
+
+	snprintf(cmd4, sizeof(cmd4), "COMD 4 %d 4", (tracked_svs >= 6) ? 0 : 1);
+	send_comd_nowait(fd, cmd4);
+	send_comd_nowait(fd, "COMD 5 0");
+	send_comd_nowait(fd, "COMD 8 60");
+	send_comd_nowait(fd, "COMD 11 0");
+	send_comd_nowait(fd, "COMD 30 0 0");
+	send_comd_nowait(fd, "COMD 41 1 13");
+	send_comd_nowait(fd, "COMD 43 0 0 0");
 }
 
 static void drain_startup(int fd, int duration_ms)
@@ -491,8 +515,8 @@ static void cg2900_power_off(int fd)
 typedef struct {
 	uint8_t chan;
 	uint8_t sv;
-	uint8_t st;
-	uint8_t cn0;
+	uint8_t snr;       /* raw[2]: true C/N0 in dB-Hz */
+	uint8_t jnr;       /* raw[3]: Jammer-to-Noise Ratio (0..99) */
 	int32_t dopp_raw;
 	uint16_t cms;
 	uint16_t chips;
@@ -502,13 +526,14 @@ typedef struct {
 
 typedef struct {
 	uint8_t sv;
-	uint8_t cn0;
+	uint8_t snr;
 } gsv_entry_t;
 
 typedef struct {
 	int ugnss_fd;
 	bool emit_stdout;
 	bool debug;
+	bool dynamic_comd;
 
 	gkiw_iono_t iono;
 	gps_ephem_t ephs[MAX_GPS_SV + 1];
@@ -523,6 +548,7 @@ typedef struct {
 	uint32_t cur_ttick;
 	uint32_t gps_week;
 	bool have_week;
+	int last_tracked_svs;
 
 	rmch_meas_t rmch[MAX_EPOCH_SV];
 	int n_rmch;
@@ -545,20 +571,20 @@ static void emit_nmea(const solver_ctx_t *ctx, const char *fmt, ...)
 		gkiw_nmea_emit_stream(stdout, "%s", body);
 }
 
-static void gsv_record(solver_ctx_t *ctx, uint8_t sv, uint8_t cn0)
+static void gsv_record(solver_ctx_t *ctx, uint8_t sv, uint8_t snr)
 {
-	if (sv < 1 || sv > MAX_GPS_SV || cn0 == 0)
+	if (sv < 1 || sv > MAX_GPS_SV || snr == 0)
 		return;
 	for (int i = 0; i < ctx->n_gsv; i++) {
 		if (ctx->gsv[i].sv == sv) {
-			if (cn0 > ctx->gsv[i].cn0)
-				ctx->gsv[i].cn0 = cn0;
+			if (snr > ctx->gsv[i].snr)
+				ctx->gsv[i].snr = snr;
 			return;
 		}
 	}
 	if (ctx->n_gsv < MAX_EPOCH_SV) {
 		ctx->gsv[ctx->n_gsv].sv = sv;
-		ctx->gsv[ctx->n_gsv].cn0 = cn0;
+		ctx->gsv[ctx->n_gsv].snr = snr;
 		ctx->n_gsv++;
 	}
 }
@@ -668,17 +694,17 @@ static void solve_and_emit_epoch(solver_ctx_t *ctx)
 			if (!sp.valid)
 				continue;
 
-			double cn0_w = (m->cn0 >= 10) ? (double)m->cn0 / 20.0 : 0.25;
+			double snr_w = (m->snr >= 15) ? (double)m->snr / 30.0 : 0.25;
 			obs[n_obs].pr_m = pr_m;
 			obs[n_obs].sv = sp;
-			obs[n_obs].weight = cn0_w * cn0_w;
+			obs[n_obs].weight = snr_w * snr_w;
 			obs[n_obs].sys = PVT_SYS_GPS;
 			n_obs++;
 
 			d_obs[n_dop].sv = sp;
 			d_obs[n_dop].dop_hz = dop_hz;
 			d_obs[n_dop].freq_hz = GPS_L1_FREQ;
-			d_obs[n_dop].weight = cn0_w;
+			d_obs[n_dop].weight = snr_w;
 			n_dop++;
 
 			sum_sv[0] += sp.x;
@@ -886,12 +912,13 @@ static void solve_and_emit_epoch(solver_ctx_t *ctx)
 				}
 				off += snprintf(line + off, sizeof(line) - (size_t)off,
 						",%02d,%02d,%03d,%02d",
-						sv, el, az, ctx->gsv[idx].cn0);
+						sv, el, az, ctx->gsv[idx].snr);
 			}
 			emit_nmea(ctx, "%s", line);
 		}
 	}
 
+	ctx->last_tracked_svs = ctx->n_rmch;
 	ctx->n_rmch = 0;
 	ctx->n_gsv = 0;
 }
@@ -934,12 +961,17 @@ static int process_steu_line(solver_ctx_t *ctx, const char *line, int len,
 		ctx->n_rmch = 0;
 		ctx->n_gsv = 0;
 	} else if (tag == 'H' && rlen >= 12) {
-		uint8_t chan = raw[0], sv = raw[1], cn0 = raw[3];
+		uint8_t chan = raw[0], sv = raw[1], snr = raw[2], jnr = raw[3];
 		if (chan < 64 && sv >= 1 && sv <= MAX_GPS_SV)
 			ctx->chan_sv[chan] = sv;
-		gsv_record(ctx, sv, cn0);
+		if (snr > 0 && jnr < snr)
+			gsv_record(ctx, sv, snr);
 	} else if (tag == 'M' && rlen >= 28) {
-		uint8_t chan = raw[0], sv = raw[1], st = raw[2], cn0 = raw[3];
+		/* Per lbsd GPS_ME_dec_RMCH_U (0x480f0) & NKSVRT_JNR (0x73442):
+		 *   raw[2] = SNR (C/N0 in dB-Hz)
+		 *   raw[3] = JNR (Jammer-to-Noise Ratio, 0..99)
+		 */
+		uint8_t chan = raw[0], sv = raw[1], snr = raw[2], jnr = raw[3];
 		int32_t dopp = ((int32_t)raw[8] << 16) | ((int32_t)raw[9] << 8) | raw[10];
 		if (dopp & 0x800000)
 			dopp |= ~0xffffff;
@@ -949,22 +981,23 @@ static int process_steu_line(solver_ctx_t *ctx, const char *line, int len,
 
 		if (chan < 64 && sv >= 1 && sv <= MAX_GPS_SV)
 			ctx->chan_sv[chan] = sv;
-		gsv_record(ctx, sv, cn0);
+		if (snr > 0 && jnr < snr)
+			gsv_record(ctx, sv, snr);
 
 		if (ctx->debug) {
 			fprintf(stderr,
-				"[RMCH] ch=%2u sv=%2u st=%02x cn0=%2u dopp=%d ms=%u chips=%u frac=%u\n",
-				chan, sv, st, cn0, dopp, cms, chips, cfrac);
+				"[RMCH] ch=%2u sv=%2u snr=%2u jnr=%2u dopp=%d ms=%u chips=%u frac=%u\n",
+				chan, sv, snr, jnr, dopp, cms, chips, cfrac);
 		}
 
-		if (sv >= 1 && sv <= MAX_GPS_SV && cn0 > 0 &&
+		if (sv >= 1 && sv <= MAX_GPS_SV && snr >= 15 && jnr < snr &&
 		    (double)cms < CG2900_CMS_MOD_MS && chips < 1023 && cfrac < 10000 &&
 		    ctx->n_rmch < MAX_EPOCH_SV) {
 			rmch_meas_t *m = &ctx->rmch[ctx->n_rmch++];
 			m->chan = chan;
 			m->sv = sv;
-			m->st = st;
-			m->cn0 = cn0;
+			m->snr = snr;
+			m->jnr = jnr;
 			m->dopp_raw = dopp;
 			m->cms = cms;
 			m->chips = chips;
@@ -1055,6 +1088,7 @@ int main(int argc, char **argv)
 	for (int i = 0; i <= MAX_GPS_SV; i++)
 		ctx.sf[i].last_eph_iode = -1;
 	ctx.ugnss_fd = -1;
+	ctx.dynamic_comd = true;
 	gkiw_iono_init_default(&ctx.iono);
 
 	static const struct option opts[] = {
@@ -1084,7 +1118,7 @@ int main(int argc, char **argv)
 		case 's': ctx.emit_stdout = true; break;
 		case 'a': always_on = true; break;
 		case 'p': patch_path = optarg; break;
-		case 'c': comd_list = optarg; break;
+		case 'c': comd_list = optarg; ctx.dynamic_comd = false; break;
 		case 'r': rinex_path = optarg; break;
 		case 'L': ctx.seed_lat = strtod(optarg, NULL); got_lat = true; break;
 		case 'O': ctx.seed_lon = strtod(optarg, NULL); got_lon = true; break;
@@ -1202,8 +1236,11 @@ int main(int argc, char **argv)
 					if (llen > 0) {
 						uint32_t tt = 0;
 						line[llen] = '\0';
-						if (process_steu_line(&ctx, line, llen, &tt) && tt > 0)
+						if (process_steu_line(&ctx, line, llen, &tt) && tt > 0) {
 							send_next(gnss_fd, tt, 1000u);
+							if (ctx.dynamic_comd)
+								send_epoch_comds(gnss_fd, ctx.last_tracked_svs);
+						}
 						llen = 0;
 					}
 				} else if (llen < (int)sizeof(line) - 1) {

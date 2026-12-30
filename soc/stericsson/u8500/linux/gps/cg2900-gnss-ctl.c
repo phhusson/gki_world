@@ -252,23 +252,23 @@ static int decode_line(const char *line, int len, int show_idle, uint32_t *out_t
 		if (out_ttick) *out_ttick = tt;
 		return 1;
 	} else if (tag == 'H' && rlen >= 12) {
-		uint8_t chan = raw[0], sv = raw[1], st = raw[2], cn0 = raw[3];
+		uint8_t chan = raw[0], sv = raw[1], snr = raw[2], jnr = raw[3];
 		uint8_t bsync = raw[4], fl2 = raw[5];
 		uint16_t info = (uint16_t)((raw[6] << 8) | raw[7]);
 		uint16_t chi = (uint16_t)((raw[8] << 8) | raw[9]);
 		uint16_t chips = (uint16_t)((raw[10] << 8) | raw[11]);
 		if (sv != 0 || show_idle)
-			printf("  RHHC ch=%2u sv=%2u st=%02x cn0=%2u bs=%02x f2=%02x info=%04x chi=%04x chips=%4u\n",
-			       chan, sv, st, cn0, bsync, fl2, info, chi, chips);
+			printf("  RHHC ch=%2u sv=%2u snr=%2u jnr=%2u bs=%02x f2=%02x info=%04x chi=%04x chips=%4u\n",
+			       chan, sv, snr, jnr, bsync, fl2, info, chi, chips);
 	} else if (tag == 'M' && rlen >= 28) {
-		uint8_t chan = raw[0], sv = raw[1], st = raw[2], cn0 = raw[3];
+		uint8_t chan = raw[0], sv = raw[1], snr = raw[2], jnr = raw[3];
 		int32_t dopp = ((int32_t)raw[8] << 16) | ((int32_t)raw[9] << 8) | raw[10];
 		if (dopp & 0x800000) dopp |= ~0xffffff;
 		uint16_t cms = (uint16_t)((raw[22] << 8) | raw[23]);
 		uint16_t chips = (uint16_t)((raw[24] << 8) | raw[25]);
 		uint16_t cfrac = (uint16_t)((raw[26] << 8) | raw[27]);
-		printf("  RMCH ch=%2u sv=%2u st=%02x cn0=%2u dopp=%d ms=%u chips=%u frac=%u\n",
-		       chan, sv, st, cn0, dopp, cms, chips, cfrac);
+		printf("  RMCH ch=%2u sv=%2u snr=%2u jnr=%2u dopp=%d ms=%u chips=%u frac=%u\n",
+		       chan, sv, snr, jnr, dopp, cms, chips, cfrac);
 	} else if (tag == 'F' && rlen >= 4) {
 		printf("  SFCH ch=%2u valid=%u b2=%02x b3=%02x raw=", raw[0], raw[1], raw[2], raw[3]);
 		for (int i = 4; i < rlen; i++) printf("%02x", raw[i]);
