@@ -40,17 +40,26 @@
 		 * ste-db8500.dtsi already reserves the modem windows at
 		 * 0x06000000..0x08000000 (32 MiB).
 		 *
-		 * Sony Xperia U additionally reserves ISSW (0x0a000000, 1 MiB)
-		 * and hwmem (0x0a100000..0x0e800000, 71 MiB) in stock iomem.
+		 * Reserve ISSW (1 MiB) + u8500_cm NMF SDRAM (12 MiB) at
+		 * 0x0a000000..0x0ad00000, SIA camera DMA pool (31 MiB) at
+		 * 0x0ad00000..0x0cc00000, and SVA V4L2 decoder DMA pool
+		 * (60 MiB) at 0x0cc00000..0x10800000 (holds up to 1080p L4.0
+		 * CAPTURE buffers + per-slot CupContext MV + HED CABAC).
 		 */
 		issw_hwmem@a000000 {
-			reg = <0x0a000000 0x00800000>;
+			reg = <0x0a000000 0x00d00000>;
 			no-map;
 		};
 
-		sia_dma_pool: sia-dma@a800000 {
+		sia_dma_pool: sia-dma@ad00000 {
 			compatible = "shared-dma-pool";
-			reg = <0x0a800000 0x04000000>;
+			reg = <0x0ad00000 0x01f00000>;
+			no-map;
+		};
+
+		vdec_dma_pool: vdec-dma@cc00000 {
+			compatible = "shared-dma-pool";
+			reg = <0x0cc00000 0x03c00000>;
 			no-map;
 		};
 
@@ -556,6 +565,12 @@
 			sia-pipe-supply = <&db8500_sia_pipe_reg>;
 			esram12-supply = <&db8500_esram12_reg>;
 			esram34-supply = <&db8500_esram34_reg>;
+		};
+
+		/* Mainline stateful V4L2 M2M H.264 decoder (SVA MMDSP via u8500_cm). */
+		vdec: video-decoder {
+			compatible = "stericsson,db8500-vdec";
+			memory-region = <&vdec_dma_pool>;
 		};
 
 		/* DB8500 APE <-> CMT Shared Memory (SHRM) modem IPC. */

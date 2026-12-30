@@ -63,6 +63,8 @@ typedef struct {
 	t_cm_bf_mpc2host_handle mpc2hostId;
 	t_nmf_mpc2host_handle upperLayerThis;
 	struct cm_channel_priv *channelPriv;
+	void (*kcb)(void *priv, u32 method_idx, const void *params, size_t size);
+	void *kcb_priv;
 } t_skelwrapper;
 
 struct osal_msg {

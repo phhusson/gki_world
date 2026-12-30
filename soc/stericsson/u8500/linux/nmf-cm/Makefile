@@ -9,7 +9,7 @@ GENERIC_CM_FILES := $(shell cd $(SRCDIR); find cm -name "*.c")
 GENERIC_CM_FILES := $(filter-out $(CMENGINESRC_COPY_NO_BUILD), $(GENERIC_CM_FILES))
 
 CM_OBJS := $(GENERIC_CM_FILES:.c=.o)
-CM_OBJS += cmld.o cm_syscall.o osal-kernel.o cm_service.o configuration.o cm_dma.o
+CM_OBJS += cmld.o cm_syscall.o osal-kernel.o cm_service.o configuration.o cm_dma.o cm_kapi.o
 
 obj-m := u8500_cm.o
 u8500_cm-y := $(CM_OBJS)

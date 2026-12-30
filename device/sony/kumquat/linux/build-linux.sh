@@ -185,6 +185,13 @@ for moddir in \
 	cp "$TMP/$modname"/*.ko "$TMP/root/lib/modules/"
 done
 
+# Build u8500-vdec V4L2 M2M H.264 decoder against u8500_cm.ko symbols.
+cp -a "$ROOT/global/drivers/media/platform/u8500-vdec" "$TMP/u8500-vdec"
+$KBUILD -j"$JOBS" M="$TMP/u8500-vdec" \
+	U8500_CM_INC="$ROOT/soc/stericsson/u8500/linux/nmf-cm" \
+	KBUILD_EXTRA_SYMBOLS="$TMP/nmf-cm/Module.symvers" modules
+cp "$TMP/u8500-vdec/u8500-vdec.ko" "$TMP/root/lib/modules/u8500-vdec.ko"
+
 "$CC" -static -O2 -s \
 	-DGKIW_MARKER_ADDR=0 \
 	-DGKIW_USB_VID="\"$USB_VID\"" \

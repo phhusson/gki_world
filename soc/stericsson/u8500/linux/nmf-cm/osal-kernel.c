@@ -15,6 +15,7 @@
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 
+#include <cm/engine/api/communication_engine.h>
 #include <cm/engine/configuration/inc/configuration_status.h>
 
 #include "u8500_cm_regs.h"
@@ -151,6 +152,12 @@ void OSAL_PostDfc(t_nmf_mpc2host_handle upLayerTHIS, t_uint32 methodIndex, t_eve
 	t_skelwrapper *skelwrapper = (t_skelwrapper *)upLayerTHIS;
 	struct osal_msg *message;
 
+	if (skelwrapper->kcb) {
+		skelwrapper->kcb(skelwrapper->kcb_priv, methodIndex, ptr, size);
+		CM_ENGINE_AcknowledgeEvent(skelwrapper->mpc2hostId);
+		return;
+	}
+
 	if (skelwrapper->channelPriv->state == CHANNEL_CLOSED) {
 		pr_warn("%s: message discarded (channel closed)\n", __func__);
 		return;
@@ -276,6 +283,10 @@ void OSAL_Free(void *mem)
 
 t_cm_error OSAL_Copy(void *dst, const void *src, t_cm_size size)
 {
+	if ((unsigned long)src >= TASK_SIZE) {
+		memcpy(dst, src, size);
+		return CM_OK;
+	}
 	if (copy_from_user(dst, src, size))
 		return CM_UNKNOWN_MEMORY_HANDLE;
 	return CM_OK;

@@ -649,6 +649,34 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     trailing alignment bits before the next start code), the DB8500 HED hardware
     can error-conceal the final macroblock of that slice (`first_mb(next) - 1`);
     multi-slice CAVLC and all single-slice CABAC streams are unaffected.
+- **Mainline Stateful V4L2 M2M Driver (`u8500-vdec.ko`, `global/drivers/media/platform/u8500-vdec/`)**:
+  - Wraps the SVA MMDSP H.264 High Profile L4.0 decoder into a standard
+    `/dev/video*` V4L2 stateful memory-to-memory decoder (`compatible =
+    "stericsson,db8500-vdec"`, dedicated 60 MiB `vdec_dma_pool` at
+    `0x0cc00000..0x10800000`, `request_firmware()` under `u8500-sva/`), driven
+    in-kernel via new `EXPORT_SYMBOL_GPL` NMF Component Manager helpers in
+    `u8500_cm.ko` (`soc/stericsson/u8500/linux/nmf-cm/{u8500_cm_kapi.h,cm_kapi.c}`).
+  - Exposes `V4L2_PIX_FMT_H264` OUTPUT -> `V4L2_PIX_FMT_YUV420MB` (`'S','T','1','2'`)
+    CAPTURE with `vb2-dma-contig`, `VIDIOC_EXPBUF` DMABUF export,
+    `V4L2_EVENT_SOURCE_CHANGE`, `V4L2_EVENT_EOS`, `VIDIOC_G_SELECTION`
+    (exact H.264 crop), volatile `V4L2_CID_MIN_BUFFERS_FOR_CAPTURE`, and
+    `VIDIOC_DECODER_CMD` (`STOP`/`START` + `V4L2_BUF_FLAG_LAST`). Decodes
+    directly into CAPTURE `vb2_dma_contig` buffers (zero-copy DPB).
+  - Pure standard V4L2 test client (`soc/stericsson/u8500/linux/video/v4l2-h264-test.c`,
+    zero `cmioctl.h`, zero `/dev/mem`) verified live on `BX9030V0CX`:
+    - **4/4 bit-exact SHA-256 vs `ffmpeg`**: `hp_320x240` (30/30),
+      `cavlc4_480x270` (15/15, 4-slice CAVLC, `crop=480x270`), `hp_720p`
+      (24/24), and `hp_1080p` (18/18, `crop=1920x1080`).
+    - **Raw V4L2 M2M throughput**: **458.7 fps** (320×240), **61.2 fps** (720p),
+      and **30.3 fps** (1080p High Profile L4.0).
+    - **3-hop zero-copy DMABUF pipeline (`u8500-vdec` `EXPBUF` -> `u8500-b2r2`
+      `DMABUF` -> `mcde` PRIME `DMABUF` page-flip)**: **49.6 fps** at 720p
+      (120/120 blits & flips) and **27.9 fps** at 1080p (54/54 blits & flips)
+      with zero CPU pixel copies.
+    - **Dynamic OPP & lifecycle**: boosts `sva=100` (`APE_100` / `DDR_100`)
+      during decode, releases cleanly on `close()` (`APE_50` / `DDR_25..50`),
+      and passes `rmmod u8500-vdec && insmod u8500-vdec.ko` with re-decode and
+      zero kernel warnings.
 
 ## Hardware-Specific Fixes (`soc/stericsson/u8500/linux/patches/`)
 
