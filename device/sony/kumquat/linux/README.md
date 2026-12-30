@@ -601,6 +601,55 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
   conversions, 2x up/down scaling, and `NV12 -> RGB565` scaled conversion)
   with 16/16 IRQ 82 completions and zero timeouts/warnings.
 
+## H.264 High Profile Hardware Video Decode (SVA MMDSP + B2R2 + KMS)
+
+- **Standalone demo (`soc/stericsson/u8500/linux/video/h264dec-demo.c`)**:
+  drives the DB8500 SVA MMDSP H.264 hardware decoder directly through
+  `u8500_cm.ko` (`/dev/cm_control`, `/dev/cm_channel`) and the stock SVA NMF
+  components (`/system/usr/share/nmf/repository/mmdsp_8500_v2/h264dec/mpc/`),
+  with zero Android/OMX/libste_dec_h264/hwmem userspace dependencies. Supports
+  `--no-kms` and `--dump <out.yuv>` (cropped untiled YUV420P in display order)
+  alongside live B2R2 `ST12 -> XRGB32` + MCDE KMS display output.
+- **Full H.264 High Profile (Level 4.0, up to 1080p) feature set**:
+  - Multi-SPS (`[32]`) and multi-PPS (`[256]`) parsing with High Profile
+    extensions (`transform_8x8_mode`, `second_chroma_qp_index_offset`, frame
+    cropping, POC types 0/1/2).
+  - Custom 4×4 and 8×8 scaling matrices un-zigzagged into raster order
+    (matching SVA `ScalingList()`).
+  - Both CABAC (via DB8500 HED hardware block `h264dec.mpc.cabac`) and CAVLC,
+    `pred_weight_table` (L0/L1 explicit/implicit weighted prediction),
+    deblocking filter parameters (`disable_deblocking_filter_idc`, `alpha`/`beta`),
+    and linked-list multi-slice access units (`sl16[0x06/2] = slice_num`,
+    `sl16[0x00/2] = 0` valid / nonzero conceal).
+  - Full 17-slot H.264 DPB with 32-bit signed POC, Clause 8.2.4 `RefPicList0` /
+    `RefPicList1` ordering, `ref_pic_list_modification`, sliding-window and
+    MMCO (ops 1..6) reference marking, B-pyramid (reference B-frames), and
+    POC display reordering.
+  - Dynamically sized SVA buffers matching `AllocateESRAM` / `AllocCupContextArray`:
+    `mb_w * 1920` B ESRAM line buffer (`CM_MM_MPC_ESRAM16`), zeroed
+    `mb_w * mb_h * 2` B `MbSliceMap` (`CM_MM_MPC_SDRAM16`), and
+    `mb_w * mb_h * 192` B per-slot CupContext MV buffers packed inside the
+    40 MiB reserved DMA window (`0x0c000000..0x0e800000`, up to 17 slots at
+    ≤576p, 15 slots at 720p, 7 slots at 1080p).
+- **Verified live against `ffmpeg` software reference on `kumquat` (`BX9030V0CX`)**:
+  - `320×240` High Profile L3.1 (CABAC, 8×8dct, custom JVT scaling lists,
+    `weightp=2`, `weightb=1`, `ref=4`, `b-pyramid=normal`, `deblock=-1,-1`):
+    **30/30 bit-exact** (`min_psnr=inf`, 0/3,456,000 byte diffs), **500.0 fps** raw HW decode.
+  - `480×270` cropped (from `480×272`) High Profile L3.1 (CAVLC, 8×8dct, JVT
+    scaling lists, `weightp=2`, `b-pyramid=normal`), both 1-slice and 4-slice:
+    **15/15 bit-exact** each (`min_psnr=inf`, 0/2,916,000 byte diffs), **363.6 fps** raw HW decode.
+  - `1280×720` High Profile L3.1 (CABAC, 8×8dct, `weightp=2`, `ref=4`,
+    `b-pyramid=normal`): **24/24 bit-exact** (`min_psnr=inf`, 0/33,177,600 byte diffs),
+    **76.0 fps** raw HW decode.
+  - `1920×1080` cropped (from `1920×1088`) High Profile L4.0 (CABAC, 8×8dct,
+    `weightp=2`, `ref=4`, `b-pyramid=normal`): **18/18 bit-exact**
+    (`min_psnr=inf`, 0/55,987,200 byte diffs), **37.4 fps** raw HW decode.
+  - *DB8500 HED multi-slice CABAC silicon note*: when an intermediate (non-final)
+    CABAC slice ends with an odd last byte (`rbsp_stop_one_bit` at bit 0, zero
+    trailing alignment bits before the next start code), the DB8500 HED hardware
+    can error-conceal the final macroblock of that slice (`first_mb(next) - 1`);
+    multi-slice CAVLC and all single-slice CABAC streams are unaffected.
+
 ## Hardware-Specific Fixes (`soc/stericsson/u8500/linux/patches/`)
 
 1. **`0001-musb-gadget-deliver-pending-rx-packet-on-ep-restart.patch`**:

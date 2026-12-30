@@ -1,7 +1,12 @@
-/* Standalone DB8500 SVA MMDSP H.264 HW decode -> STE YUV420MB untile -> MCDE KMS display demo.
+/* Standalone DB8500 SVA MMDSP H.264 High Profile HW decode -> B2R2 -> MCDE KMS demo.
  *
  * Uses u8500_cm.ko directly (no Android userspace, no libste_dec_h264.so, no hwmem).
- * Auto-detects the connected DRM/KMS panel (/dev/dri/card*).
+ * Supports Baseline, Main, and High Profile (CABAC/CAVLC, 8x8 transform, custom
+ * scaling lists, weighted prediction, B-frames & B-pyramid, 17-slot multi-ref DPB,
+ * ref_pic_list_modification, MMCO, multi-slice per frame, cropping, up to 1080p).
+ *
+ * Usage:
+ *   h264dec-demo <file.h264> [max_frames] [--no-kms] [--dump <out.yuv>]
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -34,16 +39,23 @@ struct b2r2_buf_phys {
 
 #define REPO "/system/usr/share/nmf/repository/mmdsp_8500_v2"
 
-#define DMA_BASE     0x0c000000u
-#define DMA_SIZE     0x00c00000u
-#define OFF_BS_IN    0x000000u
-#define OFF_BS_OUT   0x200000u
-#define OFF_INT_BUF  0x500000u
-#define OFF_SLICE_IN 0x600000u
-#define OFF_DEBLOCK  0x700000u
-#define OFF_MV_BUF   0x780000u
-#define OFF_PARAM    0x800000u
-#define OFF_FB0      0x880000u
+/* 40 MiB DMA pool inside reserved hwmem window (0x0c000000..0x0e800000) */
+#define DMA_BASE      0x0c000000u
+#define DMA_SIZE      0x02800000u
+#define OFF_BS_IN     0x00000000u /*  4.0 MiB: Annex-B bitstream input */
+#define BS_IN_MAX     0x00400000u
+#define OFF_BS_OUT    0x00400000u /*  2.5 MiB: HED intermediate CABAC buffer (> 0x235c80) */
+#define BS_OUT_SZ     0x00280000u
+#define OFF_INT_BUF   0x00680000u /* 512 KiB: internal scratch */
+#define OFF_SLICE_IN  0x00700000u /* 512 KiB: slice scratch */
+#define OFF_DEBLOCK   0x00780000u /* 512 KiB: deblocking line buffer (mb_w*mb_h*16 <= 131 KiB) */
+#define OFF_PARAM     0x00800000u /* 512 KiB: HAMAC params, slice list, wt tables */
+#define OFF_DPB       0x00880000u /* 31.5 MiB: per-slot DPB frame + CupContext MV buffers */
+
+#define MAX_DPB       17
+#define MAX_SLICES    64
+#define MAX_RPLM      32
+#define MAX_MMCO      32
 
 static inline uint32_t swap16(uint32_t v)
 {
@@ -65,7 +77,7 @@ static void *load_file(const char *path, size_t *out_sz)
 	return buf;
 }
 
-/* ---- Minimal H.264 bitstream reader for slice headers ---- */
+/* ---- H.264 bitstream reader ---- */
 struct br {
 	const uint8_t *d;
 	size_t len;
@@ -90,7 +102,7 @@ static uint32_t br_ue(struct br *b)
 	int z = 0;
 	while (b->p < b->len * 8 && br_u(b, 1) == 0)
 		z++;
-	if (z == 0) return 0;
+	if (z == 0 || z >= 31) return 0;
 	return ((1u << z) - 1u) + br_u(b, z);
 }
 
@@ -100,24 +112,67 @@ static int32_t br_se(struct br *b)
 	return (v & 1u) ? (int32_t)((v + 1u) >> 1) : -(int32_t)(v >> 1);
 }
 
-struct nal_frame {
+static int more_rbsp_data(const struct br *b)
+{
+	if (b->p >= b->len * 8) return 0;
+	for (size_t i = b->len; i > 0; i--) {
+		uint8_t byte = b->d[i - 1];
+		if (byte == 0) continue;
+		for (int bit = 0; bit < 8; bit++) {
+			if (byte & (1u << bit)) {
+				size_t stop_pos = (i - 1) * 8 + (size_t)(7 - bit);
+				return b->p < stop_pos;
+			}
+		}
+	}
+	return 0;
+}
+
+/* Strip EPB (0x00 0x00 0x03) starting from nal[1], optionally recording raw NAL offset per byte */
+static size_t remove_epb(const uint8_t *nal, size_t len, uint8_t *out,
+			 size_t *raw_off, size_t max_out)
+{
+	size_t cl = 0;
+	int zeros = 0;
+	for (size_t i = 1; i < len && cl < max_out; i++) {
+		uint8_t v = nal[i];
+		if (zeros >= 2 && v == 3) {
+			zeros = 0;
+			continue;
+		}
+		if (raw_off) raw_off[cl] = i;
+		out[cl++] = v;
+		zeros = (v == 0) ? (zeros + 1) : 0;
+	}
+	return cl;
+}
+
+struct nal_unit {
 	size_t off;
 	size_t len;
 	int nal_type;
+	int nal_ref_idc;
 };
 
 struct h264_sps {
 	int valid;
+	int sps_id;
 	int profile_idc;
 	int level_idc;
+	int chroma_format_idc;
 	int log2_max_frame_num;
 	int poc_type;
 	int log2_max_poc_lsb;
 	int delta_pic_order_always_zero;
+	int32_t offset_for_non_ref_pic;
+	int32_t offset_for_top_to_bottom_field;
+	int num_ref_frames_in_poc_cycle;
+	int32_t offset_for_ref_frame[256];
 	int max_num_ref_frames;
 	int pic_width_in_mbs;
 	int pic_height_in_map_units;
 	int frame_mbs_only;
+	int mb_adaptive_frame_field;
 	int direct_8x8_inference;
 	int crop_left, crop_right, crop_top, crop_bottom;
 	int seq_scaling_matrix_present;
@@ -127,6 +182,8 @@ struct h264_sps {
 
 struct h264_pps {
 	int valid;
+	int pps_id;
+	int sps_id;
 	int entropy_coding_mode;
 	int bottom_field_pic_order_present;
 	int num_ref_idx_l0_default_m1;
@@ -145,95 +202,170 @@ struct h264_pps {
 	uint8_t scaling_8x8[2][64];
 };
 
-/* H.264 default scaling lists (ISO/IEC 14496-10 Table 7-3 / 7-4) */
-static const uint8_t default_4x4_intra[16] = {
+struct rplm_cmd {
+	uint8_t idc;
+	uint32_t val;
+};
+
+struct mmco_cmd {
+	uint8_t op;
+	uint32_t arg1;
+	uint32_t arg2;
+};
+
+struct pred_wt {
+	uint16_t luma_log2_denom;
+	uint16_t chroma_log2_denom;
+	int16_t luma_w[2][16];
+	int16_t luma_o[2][16];
+	int16_t chroma_w[2][16][2];
+	int16_t chroma_o[2][16][2];
+};
+
+struct h264_slice {
+	size_t nal_off;
+	size_t nal_len;
+	int nal_type;
+	int nal_ref_idc;
+
+	int first_mb_in_slice;
+	int slice_type; /* raw 0..9 */
+	int st5;        /* 0=P, 1=B, 2=I, 3=SP, 4=SI */
+	int pps_id;
+	int frame_num;
+	int idr_pic_id;
+	int poc_lsb;
+	int32_t delta_poc[2];
+	int direct_spatial;
+	int num_ref_l0_m1;
+	int num_ref_l1_m1;
+
+	int nrplm_l0;
+	struct rplm_cmd rplm_l0[MAX_RPLM];
+	int nrplm_l1;
+	struct rplm_cmd rplm_l1[MAX_RPLM];
+
+	int has_wt;
+	struct pred_wt wt;
+
+	int no_output_of_prior_pics;
+	int long_term_ref_flag;
+	int adaptive_marking;
+	int nmmco;
+	struct mmco_cmd mmco[MAX_MMCO];
+
+	int cabac_init_idc;
+	int qp;
+	int deblk_idc;
+	int alpha_c0_div2;
+	int beta_div2;
+
+	/* Exact raw NAL byte/bit boundary right after slice_header */
+	size_t raw_data_byte;
+	int raw_data_bit;
+	int raw_hdr_bits;
+};
+
+/* H.264 zigzag scan tables (zigzag index -> raster index) matching SVA ScalingList() */
+static const uint8_t scan_4x4[16] = {
+	0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15
+};
+static const uint8_t scan_8x8[64] = {
+	 0,  1,  8, 16,  9,  2,  3, 10, 17, 24, 32, 25, 18, 11,  4,  5,
+	12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13,  6,  7, 14, 21, 28,
+	35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+	58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+};
+
+/* H.264 default scaling lists in zigzag order (ISO/IEC 14496-10 Table 7-3 / 7-4) */
+static const uint8_t default_4x4_intra_zz[16] = {
 	 6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42
 };
-static const uint8_t default_4x4_inter[16] = {
+static const uint8_t default_4x4_inter_zz[16] = {
 	10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34
 };
-static const uint8_t default_8x8_intra[64] = {
+static const uint8_t default_8x8_intra_zz[64] = {
 	 6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23,
 	23, 23, 23, 23, 23, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27,
 	27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31, 31, 31,
 	31, 33, 33, 33, 33, 33, 36, 36, 36, 36, 38, 38, 38, 40, 40, 42
 };
-static const uint8_t default_8x8_inter[64] = {
+static const uint8_t default_8x8_inter_zz[64] = {
 	 9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21,
 	21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 24, 24, 24, 24,
 	24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, 27,
 	27, 28, 28, 28, 28, 28, 30, 30, 30, 30, 32, 32, 32, 33, 33, 35
 };
 
-static void read_scaling_list(struct br *b, uint8_t *out, int sz,
-			      const uint8_t *def_list)
+static void copy_zz_to_raster(uint8_t *out, const uint8_t *zz, int sz)
 {
+	const uint8_t *scan = (sz == 16) ? scan_4x4 : scan_8x8;
+	for (int j = 0; j < sz; j++)
+		out[scan[j]] = zz[j];
+}
+
+static void read_scaling_list(struct br *b, uint8_t *out, int sz,
+			      const uint8_t *def_zz)
+{
+	const uint8_t *scan = (sz == 16) ? scan_4x4 : scan_8x8;
 	int last = 8, next = 8;
 	for (int j = 0; j < sz; j++) {
 		if (next != 0)
 			next = (last + br_se(b) + 256) % 256;
 		if (j == 0 && next == 0) {
-			memcpy(out, def_list, (size_t)sz);
+			copy_zz_to_raster(out, def_zz, sz);
 			return;
 		}
-		out[j] = (uint8_t)(next == 0 ? last : next);
-		last = out[j];
+		uint8_t val = (uint8_t)(next == 0 ? last : next);
+		out[scan[j]] = val;
+		last = val;
 	}
-}
-
-static size_t remove_epb(const uint8_t *nal, size_t len, uint8_t *out, size_t max_out)
-{
-	size_t cl = 0;
-	for (size_t i = 1; i < len && cl < max_out; i++) {
-		if (i >= 3 && nal[i] == 3 && nal[i - 1] == 0 && nal[i - 2] == 0)
-			continue;
-		out[cl++] = nal[i];
-	}
-	return cl;
 }
 
 static int parse_sps(const uint8_t *nal, size_t len, struct h264_sps *s)
 {
-	uint8_t clean[256];
-	size_t cl = remove_epb(nal, len, clean, sizeof(clean));
+	uint8_t clean[512];
+	size_t cl = remove_epb(nal, len, clean, NULL, sizeof(clean));
 	struct br b = { clean, cl, 0 };
 	memset(s, 0, sizeof(*s));
+	s->chroma_format_idc = 1;
 	memset(s->scaling_4x4, 16, sizeof(s->scaling_4x4));
 	memset(s->scaling_8x8, 16, sizeof(s->scaling_8x8));
 	s->profile_idc = (int)br_u(&b, 8);
 	(void)br_u(&b, 8); /* constraint flags */
 	s->level_idc = (int)br_u(&b, 8);
-	(void)br_ue(&b); /* sps_id */
+	s->sps_id = (int)br_ue(&b) & 31;
 	if (s->profile_idc == 100 || s->profile_idc == 110 ||
 	    s->profile_idc == 122 || s->profile_idc == 244 ||
 	    s->profile_idc == 44  || s->profile_idc == 83  ||
-	    s->profile_idc == 86  || s->profile_idc == 118) {
-		uint32_t chroma_fmt = br_ue(&b);
-		if (chroma_fmt == 3) (void)br_u(&b, 1);
+	    s->profile_idc == 86  || s->profile_idc == 118 ||
+	    s->profile_idc == 128) {
+		s->chroma_format_idc = (int)br_ue(&b);
+		if (s->chroma_format_idc == 3) (void)br_u(&b, 1);
 		(void)br_ue(&b); /* bit_depth_luma_minus8 */
 		(void)br_ue(&b); /* bit_depth_chroma_minus8 */
 		(void)br_u(&b, 1); /* qpprime_y_zero_transform_bypass */
 		if (br_u(&b, 1)) { /* seq_scaling_matrix_present_flag */
-			int n = (chroma_fmt != 3) ? 8 : 12;
+			int n = (s->chroma_format_idc != 3) ? 8 : 12;
 			s->seq_scaling_matrix_present = 1;
 			for (int i = 0; i < n; i++) {
 				if (br_u(&b, 1)) {
 					if (i < 6) {
 						read_scaling_list(&b, s->scaling_4x4[i], 16,
-								  i < 3 ? default_4x4_intra : default_4x4_inter);
+								  i < 3 ? default_4x4_intra_zz : default_4x4_inter_zz);
 					} else if (i < 8) {
 						read_scaling_list(&b, s->scaling_8x8[i - 6], 64,
-								  i == 6 ? default_8x8_intra : default_8x8_inter);
+								  i == 6 ? default_8x8_intra_zz : default_8x8_inter_zz);
 					} else {
 						uint8_t dummy[64];
-						read_scaling_list(&b, dummy, 64, default_8x8_intra);
+						read_scaling_list(&b, dummy, 64, default_8x8_intra_zz);
 					}
 				} else {
-					if (i == 0) memcpy(s->scaling_4x4[0], default_4x4_intra, 16);
-					else if (i == 3) memcpy(s->scaling_4x4[3], default_4x4_inter, 16);
+					if (i == 0) copy_zz_to_raster(s->scaling_4x4[0], default_4x4_intra_zz, 16);
+					else if (i == 3) copy_zz_to_raster(s->scaling_4x4[3], default_4x4_inter_zz, 16);
 					else if (i < 6) memcpy(s->scaling_4x4[i], s->scaling_4x4[i - 1], 16);
-					else if (i == 6) memcpy(s->scaling_8x8[0], default_8x8_intra, 64);
-					else if (i == 7) memcpy(s->scaling_8x8[1], default_8x8_inter, 64);
+					else if (i == 6) copy_zz_to_raster(s->scaling_8x8[0], default_8x8_intra_zz, 64);
+					else if (i == 7) copy_zz_to_raster(s->scaling_8x8[1], default_8x8_inter_zz, 64);
 				}
 			}
 		}
@@ -244,17 +376,22 @@ static int parse_sps(const uint8_t *nal, size_t len, struct h264_sps *s)
 		s->log2_max_poc_lsb = (int)br_ue(&b) + 4;
 	} else if (s->poc_type == 1) {
 		s->delta_pic_order_always_zero = (int)br_u(&b, 1);
-		(void)br_se(&b);
-		(void)br_se(&b);
+		s->offset_for_non_ref_pic = br_se(&b);
+		s->offset_for_top_to_bottom_field = br_se(&b);
 		uint32_t n = br_ue(&b);
-		for (uint32_t i = 0; i < n; i++) (void)br_se(&b);
+		s->num_ref_frames_in_poc_cycle = (n < 256) ? (int)n : 255;
+		for (uint32_t i = 0; i < n; i++) {
+			int32_t off = br_se(&b);
+			if (i < 256) s->offset_for_ref_frame[i] = off;
+		}
 	}
-	s->max_num_ref_frames = (int)br_ue(&b); /* max_num_ref_frames */
+	s->max_num_ref_frames = (int)br_ue(&b);
 	(void)br_u(&b, 1); /* gaps_in_frame_num_value_allowed */
 	s->pic_width_in_mbs = (int)br_ue(&b) + 1;
 	s->pic_height_in_map_units = (int)br_ue(&b) + 1;
 	s->frame_mbs_only = (int)br_u(&b, 1);
-	if (!s->frame_mbs_only) (void)br_u(&b, 1);
+	if (!s->frame_mbs_only)
+		s->mb_adaptive_frame_field = (int)br_u(&b, 1);
 	s->direct_8x8_inference = (int)br_u(&b, 1);
 	if (br_u(&b, 1)) {
 		s->crop_left = (int)br_ue(&b);
@@ -266,36 +403,35 @@ static int parse_sps(const uint8_t *nal, size_t len, struct h264_sps *s)
 	return 0;
 }
 
-static int more_rbsp_data(const struct br *b)
-{
-	if (b->p >= b->len * 8) return 0;
-	/* Find the last set bit in the RBSP (the rbsp_stop_one_bit). */
-	for (size_t i = b->len; i > 0; i--) {
-		uint8_t byte = b->d[i - 1];
-		if (byte == 0) continue;
-		for (int bit = 0; bit < 8; bit++) {
-			if (byte & (1u << bit)) {
-				size_t stop_pos = (i - 1) * 8 + (size_t)(7 - bit);
-				return b->p < stop_pos;
-			}
-		}
-	}
-	return 0;
-}
-
-static int parse_pps(const uint8_t *nal, size_t len, const struct h264_sps *sps,
+static int parse_pps(const uint8_t *nal, size_t len, const struct h264_sps sps_tbl[32],
 		     struct h264_pps *p)
 {
-	uint8_t clean[256];
-	size_t cl = remove_epb(nal, len, clean, sizeof(clean));
+	uint8_t clean[512];
+	size_t cl = remove_epb(nal, len, clean, NULL, sizeof(clean));
 	struct br b = { clean, cl, 0 };
 	memset(p, 0, sizeof(*p));
-	(void)br_ue(&b); /* pps_id */
-	(void)br_ue(&b); /* sps_id */
+	p->pps_id = (int)br_ue(&b) & 255;
+	p->sps_id = (int)br_ue(&b) & 31;
+	const struct h264_sps *sps = &sps_tbl[p->sps_id];
+	if (!sps->valid) return -1;
 	p->entropy_coding_mode = (int)br_u(&b, 1);
 	p->bottom_field_pic_order_present = (int)br_u(&b, 1);
 	uint32_t nsg = br_ue(&b); /* num_slice_groups_minus1 */
-	(void)nsg;
+	if (nsg > 0) {
+		uint32_t sg_type = br_ue(&b);
+		if (sg_type == 0) {
+			for (uint32_t i = 0; i <= nsg; i++) (void)br_ue(&b);
+		} else if (sg_type == 2) {
+			for (uint32_t i = 0; i < nsg; i++) { (void)br_ue(&b); (void)br_ue(&b); }
+		} else if (sg_type >= 3 && sg_type <= 5) {
+			(void)br_u(&b, 1); (void)br_ue(&b);
+		} else if (sg_type == 6) {
+			uint32_t psz = br_ue(&b) + 1;
+			int bits = 1;
+			while ((1u << bits) <= nsg) bits++;
+			for (uint32_t i = 0; i < psz; i++) (void)br_u(&b, bits);
+		}
+	}
 	p->num_ref_idx_l0_default_m1 = (int)br_ue(&b);
 	p->num_ref_idx_l1_default_m1 = (int)br_ue(&b);
 	p->weighted_pred_flag = (int)br_u(&b, 1);
@@ -309,25 +445,36 @@ static int parse_pps(const uint8_t *nal, size_t len, const struct h264_sps *sps,
 	p->redundant_pic_cnt_present = (int)br_u(&b, 1);
 	memcpy(p->scaling_4x4, sps->scaling_4x4, sizeof(p->scaling_4x4));
 	memcpy(p->scaling_8x8, sps->scaling_8x8, sizeof(p->scaling_8x8));
-	if (more_rbsp_data(&b)) { /* High Profile extensions */
+	if (more_rbsp_data(&b)) {
 		p->transform_8x8_mode = (int)br_u(&b, 1);
-		if (br_u(&b, 1)) { /* pic_scaling_matrix_present_flag */
-			int n = 6 + (p->transform_8x8_mode ? 2 : 0);
+		if (br_u(&b, 1)) {
+			int n = 6 + (p->transform_8x8_mode ? (sps->chroma_format_idc != 3 ? 2 : 6) : 0);
 			p->pic_scaling_matrix_present = 1;
 			for (int i = 0; i < n; i++) {
 				if (br_u(&b, 1)) {
-					if (i < 6)
+					if (i < 6) {
 						read_scaling_list(&b, p->scaling_4x4[i], 16,
-								  i < 3 ? default_4x4_intra : default_4x4_inter);
-					else
+								  i < 3 ? default_4x4_intra_zz : default_4x4_inter_zz);
+					} else if (i < 8) {
 						read_scaling_list(&b, p->scaling_8x8[i - 6], 64,
-								  i == 6 ? default_8x8_intra : default_8x8_inter);
+								  i == 6 ? default_8x8_intra_zz : default_8x8_inter_zz);
+					} else {
+						uint8_t dummy[64];
+						read_scaling_list(&b, dummy, 64, default_8x8_intra_zz);
+					}
 				} else if (!sps->seq_scaling_matrix_present) {
-					if (i == 0) memcpy(p->scaling_4x4[0], default_4x4_intra, 16);
-					else if (i == 3) memcpy(p->scaling_4x4[3], default_4x4_inter, 16);
+					if (i == 0) copy_zz_to_raster(p->scaling_4x4[0], default_4x4_intra_zz, 16);
+					else if (i == 3) copy_zz_to_raster(p->scaling_4x4[3], default_4x4_inter_zz, 16);
 					else if (i < 6) memcpy(p->scaling_4x4[i], p->scaling_4x4[i - 1], 16);
-					else if (i == 6) memcpy(p->scaling_8x8[0], default_8x8_intra, 64);
-					else if (i == 7) memcpy(p->scaling_8x8[1], default_8x8_inter, 64);
+					else if (i == 6) copy_zz_to_raster(p->scaling_8x8[0], default_8x8_intra_zz, 64);
+					else if (i == 7) copy_zz_to_raster(p->scaling_8x8[1], default_8x8_inter_zz, 64);
+				} else {
+					/* Fallback rule B: inherit i=0,3,6,7 from SPS, others from i-1 */
+					if (i == 0) memcpy(p->scaling_4x4[0], sps->scaling_4x4[0], 16);
+					else if (i == 3) memcpy(p->scaling_4x4[3], sps->scaling_4x4[3], 16);
+					else if (i < 6) memcpy(p->scaling_4x4[i], p->scaling_4x4[i - 1], 16);
+					else if (i == 6) memcpy(p->scaling_8x8[0], sps->scaling_8x8[0], 64);
+					else if (i == 7) memcpy(p->scaling_8x8[1], sps->scaling_8x8[1], 64);
 				}
 			}
 		}
@@ -337,89 +484,524 @@ static int parse_pps(const uint8_t *nal, size_t len, const struct h264_sps *sps,
 	return 0;
 }
 
-static int parse_slice_hdr(const uint8_t *nal, size_t len, int nal_type,
-			   const struct h264_sps *sps, const struct h264_pps *pps,
-			   int *out_type, int *out_fnum, int *out_poc_lsb,
-			   int *out_direct_spatial, int *out_qp, int *out_hdr_bits)
+static void parse_pred_weight_table(struct br *b, int chroma_fmt, int st5,
+				    int l0_m1, int l1_m1, struct pred_wt *wt)
 {
-	uint8_t clean[48];
-	size_t cl = remove_epb(nal, len, clean, sizeof(clean));
+	memset(wt, 0, sizeof(*wt));
+	wt->luma_log2_denom = (uint16_t)br_ue(b);
+	if (chroma_fmt != 0)
+		wt->chroma_log2_denom = (uint16_t)br_ue(b);
+	int16_t def_luma = (int16_t)(1 << wt->luma_log2_denom);
+	int16_t def_chroma = (int16_t)(1 << wt->chroma_log2_denom);
+
+	for (int list = 0; list < 2; list++) {
+		for (int i = 0; i < 16; i++) {
+			wt->luma_w[list][i] = def_luma;
+			wt->luma_o[list][i] = 0;
+			wt->chroma_w[list][i][0] = def_chroma;
+			wt->chroma_w[list][i][1] = def_chroma;
+			wt->chroma_o[list][i][0] = 0;
+			wt->chroma_o[list][i][1] = 0;
+		}
+	}
+
+	int nlists = (st5 == 1) ? 2 : 1;
+	for (int list = 0; list < nlists; list++) {
+		int cnt = (list == 0 ? l0_m1 : l1_m1) + 1;
+		for (int i = 0; i < cnt; i++) {
+			if (br_u(b, 1)) {
+				int16_t w = (int16_t)br_se(b);
+				int16_t o = (int16_t)br_se(b);
+				if (i < 16) { wt->luma_w[list][i] = w; wt->luma_o[list][i] = o; }
+			}
+			if (chroma_fmt != 0 && br_u(b, 1)) {
+				for (int c = 0; c < 2; c++) {
+					int16_t w = (int16_t)br_se(b);
+					int16_t o = (int16_t)br_se(b);
+					if (i < 16) { wt->chroma_w[list][i][c] = w; wt->chroma_o[list][i][c] = o; }
+				}
+			}
+		}
+	}
+}
+
+static int parse_slice_hdr(const uint8_t *bs, const struct nal_unit *nu,
+			   const struct h264_sps sps_tbl[32],
+			   const struct h264_pps pps_tbl[256],
+			   struct h264_slice *sl)
+{
+	const uint8_t *nal = bs + nu->off;
+	uint8_t clean[512];
+	size_t raw_off[512];
+	size_t cl = remove_epb(nal, nu->len, clean, raw_off, sizeof(clean));
 	struct br b = { clean, cl, 0 };
-	(void)br_ue(&b); /* first_mb_in_slice */
-	uint32_t st = br_ue(&b); /* slice_type */
-	int st5 = (int)(st % 5);
-	(void)br_ue(&b); /* pps_id */
-	uint32_t fn = br_u(&b, sps->log2_max_frame_num);
-	if (nal_type == 5)
-		(void)br_ue(&b); /* idr_pic_id (MUST precede pic_order_cnt_lsb!) */
-	uint32_t poc_lsb = 0;
-	uint32_t direct_sp = 0;
+
+	memset(sl, 0, sizeof(*sl));
+	sl->nal_off = nu->off;
+	sl->nal_len = nu->len;
+	sl->nal_type = nu->nal_type;
+	sl->nal_ref_idc = nu->nal_ref_idc;
+
+	sl->first_mb_in_slice = (int)br_ue(&b);
+	sl->slice_type = (int)br_ue(&b);
+	sl->st5 = sl->slice_type % 5;
+	sl->pps_id = (int)br_ue(&b) & 255;
+
+	const struct h264_pps *pps = &pps_tbl[sl->pps_id];
+	if (!pps->valid) return -1;
+	const struct h264_sps *sps = &sps_tbl[pps->sps_id];
+	if (!sps->valid) return -1;
+
+	sl->frame_num = (int)br_u(&b, sps->log2_max_frame_num);
+	if (!sps->frame_mbs_only) {
+		if (br_u(&b, 1)) /* field_pic_flag */
+			(void)br_u(&b, 1); /* bottom_field_flag */
+	}
+	if (nu->nal_type == 5)
+		sl->idr_pic_id = (int)br_ue(&b);
+
 	if (sps->poc_type == 0) {
-		poc_lsb = br_u(&b, sps->log2_max_poc_lsb);
+		sl->poc_lsb = (int)br_u(&b, sps->log2_max_poc_lsb);
 		if (pps->bottom_field_pic_order_present)
-			(void)br_se(&b);
+			sl->delta_poc[0] = br_se(&b);
 	} else if (sps->poc_type == 1 && !sps->delta_pic_order_always_zero) {
-		(void)br_se(&b);
+		sl->delta_poc[0] = br_se(&b);
 		if (pps->bottom_field_pic_order_present)
-			(void)br_se(&b);
+			sl->delta_poc[1] = br_se(&b);
 	}
 	if (pps->redundant_pic_cnt_present)
 		(void)br_ue(&b);
-	if (st5 == 1) /* B-slice direct_spatial_mv_pred_flag */
-		direct_sp = br_u(&b, 1);
-	if (st5 == 0 || st5 == 1 || st5 == 3) { /* P / B / SP */
+
+	if (sl->st5 == 1)
+		sl->direct_spatial = (int)br_u(&b, 1);
+
+	sl->num_ref_l0_m1 = (sl->st5 == 0 || sl->st5 == 1 || sl->st5 == 3)
+			    ? pps->num_ref_idx_l0_default_m1 : 0;
+	sl->num_ref_l1_m1 = (sl->st5 == 1) ? pps->num_ref_idx_l1_default_m1 : 0;
+
+	if (sl->st5 == 0 || sl->st5 == 1 || sl->st5 == 3) {
 		if (br_u(&b, 1)) { /* num_ref_idx_active_override_flag */
-			(void)br_ue(&b); /* num_ref_idx_l0_active_minus1 */
-			if (st5 == 1) (void)br_ue(&b); /* l1 */
+			sl->num_ref_l0_m1 = (int)br_ue(&b);
+			if (sl->st5 == 1)
+				sl->num_ref_l1_m1 = (int)br_ue(&b);
 		}
 	}
-	if (nal_type == 5) {
-		(void)br_u(&b, 2); /* no_output_of_prior_pics, long_term_reference_flag */
-	} else {
-		if (st5 != 2 && st5 != 4) {
-			if (br_u(&b, 1)) { /* ref_pic_list_modification_flag_l0 */
-				for (int k = 0; k < 4; k++) {
-					uint32_t idc = br_ue(&b);
-					if (idc == 3) break;
-					(void)br_ue(&b);
-				}
-			}
-		}
-		if (st5 == 1 && br_u(&b, 1)) { /* l1 */
-			for (int k = 0; k < 4; k++) {
+
+	/* ref_pic_list_modification */
+	if (sl->st5 != 2 && sl->st5 != 4) {
+		if (br_u(&b, 1)) {
+			while (b.p < b.len * 8) {
 				uint32_t idc = br_ue(&b);
 				if (idc == 3) break;
-				(void)br_ue(&b);
-			}
-		}
-		if ((nal[0] >> 5) & 3) { /* nal_ref_idc != 0 */
-			if (br_u(&b, 1)) { /* adaptive_ref_pic_marking_mode_flag */
-				for (int k = 0; k < 8; k++) {
-					uint32_t op = br_ue(&b);
-					if (op == 0) break;
-					(void)br_ue(&b);
-					if (op == 3) (void)br_ue(&b);
+				uint32_t val = br_ue(&b);
+				if (sl->nrplm_l0 < MAX_RPLM) {
+					sl->rplm_l0[sl->nrplm_l0].idc = (uint8_t)idc;
+					sl->rplm_l0[sl->nrplm_l0].val = val;
+					sl->nrplm_l0++;
 				}
 			}
 		}
 	}
-	if (pps->entropy_coding_mode && st5 != 2 && st5 != 4)
-		(void)br_ue(&b); /* cabac_init_idc */
-	int32_t qpd = br_se(&b);
-	if (pps->deblk_filter_ctrl_present) {
-		uint32_t dblk_idc = br_ue(&b);
-		if (dblk_idc != 1) {
-			(void)br_se(&b);
-			(void)br_se(&b);
+	if (sl->st5 == 1) {
+		if (br_u(&b, 1)) {
+			while (b.p < b.len * 8) {
+				uint32_t idc = br_ue(&b);
+				if (idc == 3) break;
+				uint32_t val = br_ue(&b);
+				if (sl->nrplm_l1 < MAX_RPLM) {
+					sl->rplm_l1[sl->nrplm_l1].idc = (uint8_t)idc;
+					sl->rplm_l1[sl->nrplm_l1].val = val;
+					sl->nrplm_l1++;
+				}
+			}
 		}
 	}
-	*out_type = (int)st;
-	*out_fnum = (int)fn;
-	*out_poc_lsb = (int)poc_lsb;
-	*out_direct_spatial = (int)direct_sp;
-	*out_qp = pps->pic_init_qp + qpd;
-	*out_hdr_bits = (int)b.p;
+
+	/* pred_weight_table */
+	if ((pps->weighted_pred_flag && (sl->st5 == 0 || sl->st5 == 3)) ||
+	    (pps->weighted_bipred_idc == 1 && sl->st5 == 1)) {
+		sl->has_wt = 1;
+		parse_pred_weight_table(&b, sps->chroma_format_idc, sl->st5,
+					sl->num_ref_l0_m1, sl->num_ref_l1_m1, &sl->wt);
+	}
+
+	/* dec_ref_pic_marking */
+	if (nu->nal_ref_idc != 0) {
+		if (nu->nal_type == 5) {
+			sl->no_output_of_prior_pics = (int)br_u(&b, 1);
+			sl->long_term_ref_flag = (int)br_u(&b, 1);
+		} else {
+			sl->adaptive_marking = (int)br_u(&b, 1);
+			if (sl->adaptive_marking) {
+				while (b.p < b.len * 8) {
+					uint32_t op = br_ue(&b);
+					if (op == 0) break;
+					uint32_t a1 = 0, a2 = 0;
+					if (op == 1 || op == 3) a1 = br_ue(&b);
+					if (op == 2) a1 = br_ue(&b);
+					if (op == 3) a2 = br_ue(&b);
+					if (op == 4 || op == 6) a1 = br_ue(&b);
+					if (sl->nmmco < MAX_MMCO) {
+						sl->mmco[sl->nmmco].op = (uint8_t)op;
+						sl->mmco[sl->nmmco].arg1 = a1;
+						sl->mmco[sl->nmmco].arg2 = a2;
+						sl->nmmco++;
+					}
+				}
+			}
+		}
+	}
+
+	if (pps->entropy_coding_mode && sl->st5 != 2 && sl->st5 != 4)
+		sl->cabac_init_idc = (int)br_ue(&b);
+
+	sl->qp = pps->pic_init_qp + br_se(&b);
+	if (sl->st5 == 3 || sl->st5 == 4) {
+		if (sl->st5 == 3) (void)br_u(&b, 1);
+		(void)br_se(&b);
+	}
+
+	if (pps->deblk_filter_ctrl_present) {
+		sl->deblk_idc = (int)br_ue(&b);
+		if (sl->deblk_idc != 1) {
+			sl->alpha_c0_div2 = br_se(&b);
+			sl->beta_div2 = br_se(&b);
+		}
+	}
+
+	size_t clean_byte = b.p >> 3;
+	int bit_in_byte = (int)(b.p & 7);
+	size_t raw_byte = (clean_byte < cl) ? raw_off[clean_byte] : nu->len;
+	sl->raw_data_byte = raw_byte;
+	sl->raw_data_bit = bit_in_byte;
+	sl->raw_hdr_bits = (int)b.p;
 	return 0;
+}
+
+/* ---- 17-slot H.264 DPB engine ---- */
+struct dpb_slot {
+	int in_use;
+	int is_ref;           /* 0=unused, 1=short-term, 2=long-term */
+	int needs_output;
+	int frame_num;
+	int frame_num_wrap;
+	int pic_num;
+	int long_term_frame_idx;
+	int32_t poc;
+	uint32_t fb_phys;
+	uint8_t *fb_virt;
+	uint32_t mv_phys;
+};
+
+struct dpb_state {
+	struct dpb_slot slot[MAX_DPB];
+	int cap;              /* usable slots (<= MAX_DPB) */
+	int max_lt_idx;       /* -1 = no long-term frames allowed */
+	int32_t prev_poc_msb;
+	int32_t prev_poc_lsb;
+	int prev_frame_num;
+	int32_t prev_frame_num_offset;
+};
+
+static int32_t compute_poc(struct dpb_state *d, const struct h264_sps *sps,
+			   const struct h264_slice *sl)
+{
+	int is_idr = (sl->nal_type == 5);
+	int max_fn = 1 << sps->log2_max_frame_num;
+	if (sps->poc_type == 0) {
+		int32_t max_poc_lsb = 1 << sps->log2_max_poc_lsb;
+		int32_t poc_msb;
+		if (is_idr) {
+			d->prev_poc_msb = 0;
+			d->prev_poc_lsb = 0;
+			poc_msb = 0;
+		} else {
+			if (sl->poc_lsb < d->prev_poc_lsb &&
+			    (d->prev_poc_lsb - sl->poc_lsb) >= (max_poc_lsb / 2))
+				poc_msb = d->prev_poc_msb + max_poc_lsb;
+			else if (sl->poc_lsb > d->prev_poc_lsb &&
+				 (sl->poc_lsb - d->prev_poc_lsb) > (max_poc_lsb / 2))
+				poc_msb = d->prev_poc_msb - max_poc_lsb;
+			else
+				poc_msb = d->prev_poc_msb;
+		}
+		int32_t poc = poc_msb + sl->poc_lsb;
+		if (sl->nal_ref_idc != 0) {
+			d->prev_poc_msb = poc_msb;
+			d->prev_poc_lsb = sl->poc_lsb;
+		}
+		return poc;
+	} else if (sps->poc_type == 1) {
+		int32_t fn_off = is_idr ? 0 :
+			((d->prev_frame_num > sl->frame_num) ? d->prev_frame_num_offset + max_fn : d->prev_frame_num_offset);
+		int32_t abs_fn = (sps->num_ref_frames_in_poc_cycle != 0) ? (fn_off + sl->frame_num) : 0;
+		if (sl->nal_ref_idc == 0 && abs_fn > 0) abs_fn--;
+		int32_t expected = 0;
+		if (abs_fn > 0 && sps->num_ref_frames_in_poc_cycle > 0) {
+			int32_t exp_cycle = 0;
+			for (int i = 0; i < sps->num_ref_frames_in_poc_cycle; i++)
+				exp_cycle += sps->offset_for_ref_frame[i];
+			int32_t cycles = (abs_fn - 1) / sps->num_ref_frames_in_poc_cycle;
+			int32_t rem = (abs_fn - 1) % sps->num_ref_frames_in_poc_cycle;
+			expected = cycles * exp_cycle;
+			for (int i = 0; i <= rem; i++)
+				expected += sps->offset_for_ref_frame[i];
+		}
+		if (sl->nal_ref_idc == 0)
+			expected += sps->offset_for_non_ref_pic;
+		d->prev_frame_num = sl->frame_num;
+		d->prev_frame_num_offset = fn_off;
+		return expected + sl->delta_poc[0];
+	} else {
+		int32_t fn_off = is_idr ? 0 :
+			((d->prev_frame_num > sl->frame_num) ? d->prev_frame_num_offset + max_fn : d->prev_frame_num_offset);
+		int32_t poc = is_idr ? 0 :
+			((sl->nal_ref_idc == 0) ? (2 * (fn_off + sl->frame_num) - 1) : (2 * (fn_off + sl->frame_num)));
+		d->prev_frame_num = sl->frame_num;
+		d->prev_frame_num_offset = fn_off;
+		return poc;
+	}
+}
+
+static void dpb_update_pic_nums(struct dpb_state *d, const struct h264_sps *sps, int cur_fn)
+{
+	int max_fn = 1 << sps->log2_max_frame_num;
+	for (int s = 0; s < d->cap; s++) {
+		if (!d->slot[s].in_use || d->slot[s].is_ref != 1) continue;
+		int fnw = (d->slot[s].frame_num > cur_fn) ? (d->slot[s].frame_num - max_fn) : d->slot[s].frame_num;
+		d->slot[s].frame_num_wrap = fnw;
+		d->slot[s].pic_num = fnw;
+	}
+}
+
+static void build_ref_lists(const struct dpb_state *d, const struct h264_sps *sps,
+			    const struct h264_slice *sl, int cur_slot, int32_t cur_poc,
+			    int ref_l0[16], int ref_l1[16])
+{
+	int n0 = 0, n1 = 0;
+	for (int i = 0; i < 16; i++) { ref_l0[i] = 0; ref_l1[i] = 0; }
+	if (sl->st5 == 2 || sl->st5 == 4) return;
+
+	if (sl->st5 == 0 || sl->st5 == 3) {
+		/* P-slice: short-term descending pic_num, then long-term ascending lt_idx */
+		int st[MAX_DPB], nst = 0, lt[MAX_DPB], nlt = 0;
+		for (int s = 0; s < d->cap; s++) {
+			if (s == cur_slot || !d->slot[s].in_use) continue;
+			if (d->slot[s].is_ref == 1) st[nst++] = s;
+			else if (d->slot[s].is_ref == 2) lt[nlt++] = s;
+		}
+		for (int i = 0; i < nst; i++)
+			for (int j = i + 1; j < nst; j++)
+				if (d->slot[st[j]].pic_num > d->slot[st[i]].pic_num) {
+					int t = st[i]; st[i] = st[j]; st[j] = t;
+				}
+		for (int i = 0; i < nlt; i++)
+			for (int j = i + 1; j < nlt; j++)
+				if (d->slot[lt[j]].long_term_frame_idx < d->slot[lt[i]].long_term_frame_idx) {
+					int t = lt[i]; lt[i] = lt[j]; lt[j] = t;
+				}
+		for (int i = 0; i < nst && n0 < 16; i++) ref_l0[n0++] = st[i];
+		for (int i = 0; i < nlt && n0 < 16; i++) ref_l0[n0++] = lt[i];
+	} else {
+		/* B-slice: L0 = past desc + future asc + LT; L1 = future asc + past desc + LT */
+		int past[MAX_DPB], np = 0, fut[MAX_DPB], nf = 0, lt[MAX_DPB], nlt = 0;
+		for (int s = 0; s < d->cap; s++) {
+			if (s == cur_slot || !d->slot[s].in_use) continue;
+			if (d->slot[s].is_ref == 1) {
+				if (d->slot[s].poc <= cur_poc) past[np++] = s;
+				else fut[nf++] = s;
+			} else if (d->slot[s].is_ref == 2) {
+				lt[nlt++] = s;
+			}
+		}
+		for (int i = 0; i < np; i++)
+			for (int j = i + 1; j < np; j++)
+				if (d->slot[past[j]].poc > d->slot[past[i]].poc) {
+					int t = past[i]; past[i] = past[j]; past[j] = t;
+				}
+		for (int i = 0; i < nf; i++)
+			for (int j = i + 1; j < nf; j++)
+				if (d->slot[fut[j]].poc < d->slot[fut[i]].poc) {
+					int t = fut[i]; fut[i] = fut[j]; fut[j] = t;
+				}
+		for (int i = 0; i < nlt; i++)
+			for (int j = i + 1; j < nlt; j++)
+				if (d->slot[lt[j]].long_term_frame_idx < d->slot[lt[i]].long_term_frame_idx) {
+					int t = lt[i]; lt[i] = lt[j]; lt[j] = t;
+				}
+		for (int i = 0; i < np && n0 < 16; i++) ref_l0[n0++] = past[i];
+		for (int i = 0; i < nf && n0 < 16; i++) ref_l0[n0++] = fut[i];
+		for (int i = 0; i < nlt && n0 < 16; i++) ref_l0[n0++] = lt[i];
+
+		for (int i = 0; i < nf && n1 < 16; i++) ref_l1[n1++] = fut[i];
+		for (int i = 0; i < np && n1 < 16; i++) ref_l1[n1++] = past[i];
+		for (int i = 0; i < nlt && n1 < 16; i++) ref_l1[n1++] = lt[i];
+
+		/* Clause 8.2.4.2.3: if L1 == L0 and >1 entries, swap L1[0] and L1[1] */
+		if (n1 > 1 && n1 == n0) {
+			int same = 1;
+			for (int i = 0; i < n1; i++)
+				if (ref_l1[i] != ref_l0[i]) { same = 0; break; }
+			if (same) {
+				int t = ref_l1[0]; ref_l1[0] = ref_l1[1]; ref_l1[1] = t;
+			}
+		}
+	}
+
+	/* Apply ref_pic_list_modification (Clause 8.2.4.3.1) */
+	int max_fn = 1 << sps->log2_max_frame_num;
+	for (int list = 0; list < (sl->st5 == 1 ? 2 : 1); list++) {
+		int ncmd = (list == 0) ? sl->nrplm_l0 : sl->nrplm_l1;
+		const struct rplm_cmd *cmds = (list == 0) ? sl->rplm_l0 : sl->rplm_l1;
+		int *rlist = (list == 0) ? ref_l0 : ref_l1;
+		int active = ((list == 0) ? sl->num_ref_l0_m1 : sl->num_ref_l1_m1) + 1;
+		if (active > 16) active = 16;
+		int pic_num_pred = sl->frame_num;
+		for (int c = 0; c < ncmd && c < active; c++) {
+			int target = -1;
+			if (cmds[c].idc == 0 || cmds[c].idc == 1) {
+				int diff = (int)cmds[c].val + 1;
+				int pn_no_wrap = (cmds[c].idc == 0) ? (pic_num_pred - diff) : (pic_num_pred + diff);
+				if (pn_no_wrap < 0) pn_no_wrap += max_fn;
+				else if (pn_no_wrap >= max_fn) pn_no_wrap -= max_fn;
+				pic_num_pred = pn_no_wrap;
+				int target_pn = (pn_no_wrap > sl->frame_num) ? (pn_no_wrap - max_fn) : pn_no_wrap;
+				for (int s = 0; s < d->cap; s++) {
+					if (s != cur_slot && d->slot[s].in_use &&
+					    d->slot[s].is_ref == 1 && d->slot[s].pic_num == target_pn) {
+						target = s;
+						break;
+					}
+				}
+			} else if (cmds[c].idc == 2) {
+				int lt_pn = (int)cmds[c].val;
+				for (int s = 0; s < d->cap; s++) {
+					if (s != cur_slot && d->slot[s].in_use &&
+					    d->slot[s].is_ref == 2 && d->slot[s].long_term_frame_idx == lt_pn) {
+						target = s;
+						break;
+					}
+				}
+			}
+			if (target >= 0) {
+				int tmp[17];
+				for (int i = 0; i < 16; i++) tmp[i] = rlist[i];
+				rlist[c] = target;
+				int dst = c + 1;
+				for (int i = c; i < active && dst < 16; i++) {
+					if (tmp[i] != target)
+						rlist[dst++] = tmp[i];
+				}
+			}
+		}
+	}
+}
+
+static void dpb_mark_picture(struct dpb_state *d, const struct h264_sps *sps,
+			     const struct h264_slice *sl, int cur_slot)
+{
+	if (sl->nal_ref_idc == 0) {
+		d->slot[cur_slot].is_ref = 0;
+		return;
+	}
+	if (sl->nal_type == 5) {
+		for (int s = 0; s < d->cap; s++) {
+			if (s != cur_slot) d->slot[s].is_ref = 0;
+		}
+		if (sl->long_term_ref_flag) {
+			d->slot[cur_slot].is_ref = 2;
+			d->slot[cur_slot].long_term_frame_idx = 0;
+			d->max_lt_idx = 0;
+		} else {
+			d->slot[cur_slot].is_ref = 1;
+			d->max_lt_idx = -1;
+		}
+		return;
+	}
+
+	int cur_marked_lt = 0;
+	if (sl->adaptive_marking) {
+		for (int i = 0; i < sl->nmmco; i++) {
+			uint8_t op = sl->mmco[i].op;
+			if (op == 1) {
+				int pn = sl->frame_num - ((int)sl->mmco[i].arg1 + 1);
+				for (int s = 0; s < d->cap; s++)
+					if (s != cur_slot && d->slot[s].in_use &&
+					    d->slot[s].is_ref == 1 && d->slot[s].pic_num == pn)
+						d->slot[s].is_ref = 0;
+			} else if (op == 2) {
+				int ltpn = (int)sl->mmco[i].arg1;
+				for (int s = 0; s < d->cap; s++)
+					if (s != cur_slot && d->slot[s].in_use &&
+					    d->slot[s].is_ref == 2 && d->slot[s].long_term_frame_idx == ltpn)
+						d->slot[s].is_ref = 0;
+			} else if (op == 3) {
+				int pn = sl->frame_num - ((int)sl->mmco[i].arg1 + 1);
+				int lt_idx = (int)sl->mmco[i].arg2;
+				for (int s = 0; s < d->cap; s++)
+					if (d->slot[s].in_use && d->slot[s].is_ref == 2 &&
+					    d->slot[s].long_term_frame_idx == lt_idx)
+						d->slot[s].is_ref = 0;
+				for (int s = 0; s < d->cap; s++)
+					if (s != cur_slot && d->slot[s].in_use &&
+					    d->slot[s].is_ref == 1 && d->slot[s].pic_num == pn) {
+						d->slot[s].is_ref = 2;
+						d->slot[s].long_term_frame_idx = lt_idx;
+					}
+			} else if (op == 4) {
+				d->max_lt_idx = (int)sl->mmco[i].arg1 - 1;
+				for (int s = 0; s < d->cap; s++)
+					if (d->slot[s].in_use && d->slot[s].is_ref == 2 &&
+					    d->slot[s].long_term_frame_idx > d->max_lt_idx)
+						d->slot[s].is_ref = 0;
+			} else if (op == 5) {
+				for (int s = 0; s < d->cap; s++)
+					if (s != cur_slot) d->slot[s].is_ref = 0;
+				d->max_lt_idx = -1;
+				d->prev_poc_msb = 0;
+				d->prev_poc_lsb = 0;
+				d->slot[cur_slot].frame_num = 0;
+				d->slot[cur_slot].poc = 0;
+			} else if (op == 6) {
+				int lt_idx = (int)sl->mmco[i].arg1;
+				for (int s = 0; s < d->cap; s++)
+					if (s != cur_slot && d->slot[s].in_use &&
+					    d->slot[s].is_ref == 2 && d->slot[s].long_term_frame_idx == lt_idx)
+						d->slot[s].is_ref = 0;
+				d->slot[cur_slot].is_ref = 2;
+				d->slot[cur_slot].long_term_frame_idx = lt_idx;
+				cur_marked_lt = 1;
+			}
+		}
+	} else {
+		/* Sliding window: if refs >= max_num_ref_frames, unmark oldest short-term ref */
+		int max_ref = sps->max_num_ref_frames > 0 ? sps->max_num_ref_frames : 1;
+		int nref = 0;
+		for (int s = 0; s < d->cap; s++)
+			if (s != cur_slot && d->slot[s].in_use && d->slot[s].is_ref)
+				nref++;
+		while (nref >= max_ref) {
+			int oldest = -1;
+			for (int s = 0; s < d->cap; s++) {
+				if (s != cur_slot && d->slot[s].in_use && d->slot[s].is_ref == 1) {
+					if (oldest < 0 || d->slot[s].frame_num_wrap < d->slot[oldest].frame_num_wrap)
+						oldest = s;
+				}
+			}
+			if (oldest < 0) break;
+			d->slot[oldest].is_ref = 0;
+			nref--;
+		}
+	}
+
+	if (!cur_marked_lt)
+		d->slot[cur_slot].is_ref = 1;
+
+	/* Free any slots that are neither referenced nor pending output */
+	for (int s = 0; s < d->cap; s++) {
+		if (d->slot[s].in_use && !d->slot[s].is_ref && !d->slot[s].needs_output)
+			d->slot[s].in_use = 0;
+	}
 }
 
 /* ---- NMF / CM helpers ---- */
@@ -528,17 +1110,18 @@ struct drm_disp {
 
 static void kms_wait_flip(struct drm_disp *disp)
 {
-	if (!disp->flip_pending) return;
+	if (disp->fd < 0 || !disp->flip_pending) return;
 	struct pollfd pfd = { .fd = disp->fd, .events = POLLIN };
 	if (poll(&pfd, 1, 100) > 0 && (pfd.revents & POLLIN)) {
 		uint8_t ev[64];
-		(void)read(disp->fd, ev, sizeof(ev));
+		if (read(disp->fd, ev, sizeof(ev)) < 0) {}
 	}
 	disp->flip_pending = 0;
 }
 
 static void kms_present(struct drm_disp *disp)
 {
+	if (disp->fd < 0) return;
 	int next = disp->back;
 	if (disp->use_page_flip) {
 		kms_wait_flip(disp);
@@ -608,9 +1191,6 @@ static int open_kms_display(struct drm_disp *disp)
 			if (gc.count_encoders > 4) gc.count_encoders = 4;
 			gc.modes_ptr = (uint64_t)(uintptr_t)modes;
 			gc.encoders_ptr = (uint64_t)(uintptr_t)cencs;
-			gc.props_ptr = 0;
-			gc.prop_values_ptr = 0;
-			gc.count_props = 0;
 			if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &gc) < 0) continue;
 
 			disp->fd = fd;
@@ -701,23 +1281,11 @@ static inline uint8_t clamp_u8(int v)
 	return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
 
-/* Untile STE interlaced 8x16 YUV420MB (w x h) and blit aspect-fitted centered to KMS */
-static void blit_yuv420mb_to_kms(const uint8_t *src, int vid_w, int vid_h, struct drm_disp *disp)
+/* Untile STE interlaced 8x16 YUV420MB (vid_w x vid_h) into linear Y, U, V */
+static void untile_yuv420mb(const uint8_t *src, int vid_w, int vid_h,
+			    uint8_t *y_lin, uint8_t *u_lin, uint8_t *v_lin)
 {
-	static uint32_t *rgb_buf = NULL;
-	static uint8_t *y_lin = NULL, *u_lin = NULL, *v_lin = NULL;
-	static int buf_w = 0, buf_h = 0;
 	int mb_w = vid_w / 16, mb_h = vid_h / 16;
-
-	if (vid_w != buf_w || vid_h != buf_h) {
-		free(rgb_buf); free(y_lin); free(u_lin); free(v_lin);
-		rgb_buf = malloc((size_t)vid_w * vid_h * sizeof(uint32_t));
-		y_lin = malloc((size_t)vid_w * vid_h);
-		u_lin = malloc((size_t)(vid_w / 2) * (vid_h / 2));
-		v_lin = malloc((size_t)(vid_w / 2) * (vid_h / 2));
-		buf_w = vid_w; buf_h = vid_h;
-	}
-
 	for (int my = 0; my < mb_h; my++) {
 		for (int mx = 0; mx < mb_w; mx++) {
 			int mb = my * mb_w + mx;
@@ -749,10 +1317,50 @@ static void blit_yuv420mb_to_kms(const uint8_t *src, int vid_w, int vid_h, struc
 			}
 		}
 	}
+}
 
-	for (int y = 0; y < vid_h; y++) {
+static void dump_cropped_yuv420p(int fd, const uint8_t *src, int vid_w, int vid_h,
+				 int cl, int ct, int cw, int ch)
+{
+	static uint8_t *y_lin = NULL, *u_lin = NULL, *v_lin = NULL;
+	static int bw = 0, bh = 0;
+	if (vid_w != bw || vid_h != bh) {
+		free(y_lin); free(u_lin); free(v_lin);
+		y_lin = malloc((size_t)vid_w * vid_h);
+		u_lin = malloc((size_t)(vid_w / 2) * (vid_h / 2));
+		v_lin = malloc((size_t)(vid_w / 2) * (vid_h / 2));
+		bw = vid_w; bh = vid_h;
+	}
+	untile_yuv420mb(src, vid_w, vid_h, y_lin, u_lin, v_lin);
+	for (int y = 0; y < ch; y++)
+		if (write(fd, y_lin + (ct + y) * vid_w + cl, (size_t)cw) < 0) break;
+	for (int y = 0; y < ch / 2; y++)
+		if (write(fd, u_lin + (ct / 2 + y) * (vid_w / 2) + cl / 2, (size_t)(cw / 2)) < 0) break;
+	for (int y = 0; y < ch / 2; y++)
+		if (write(fd, v_lin + (ct / 2 + y) * (vid_w / 2) + cl / 2, (size_t)(cw / 2)) < 0) break;
+}
+
+static void blit_yuv420mb_to_kms(const uint8_t *src, int vid_w, int vid_h,
+				 int cl, int ct, int cw, int ch, struct drm_disp *disp)
+{
+	static uint32_t *rgb_buf = NULL;
+	static uint8_t *y_lin = NULL, *u_lin = NULL, *v_lin = NULL;
+	static int buf_w = 0, buf_h = 0;
+
+	if (vid_w != buf_w || vid_h != buf_h) {
+		free(rgb_buf); free(y_lin); free(u_lin); free(v_lin);
+		rgb_buf = malloc((size_t)vid_w * vid_h * sizeof(uint32_t));
+		y_lin = malloc((size_t)vid_w * vid_h);
+		u_lin = malloc((size_t)(vid_w / 2) * (vid_h / 2));
+		v_lin = malloc((size_t)(vid_w / 2) * (vid_h / 2));
+		buf_w = vid_w; buf_h = vid_h;
+	}
+
+	untile_yuv420mb(src, vid_w, vid_h, y_lin, u_lin, v_lin);
+
+	for (int y = ct; y < ct + ch; y++) {
 		int cy = (y >> 1) * (vid_w / 2);
-		for (int x = 0; x < vid_w; x++) {
+		for (int x = cl; x < cl + cw; x++) {
 			int Y = (int)y_lin[y * vid_w + x] - 16;
 			int U = (int)u_lin[cy + (x >> 1)] - 128;
 			int V = (int)v_lin[cy + (x >> 1)] - 128;
@@ -760,23 +1368,22 @@ static void blit_yuv420mb_to_kms(const uint8_t *src, int vid_w, int vid_h, struc
 			uint8_t R = clamp_u8(c + ((409 * V) >> 8));
 			uint8_t G = clamp_u8(c - ((100 * U + 208 * V) >> 8));
 			uint8_t B = clamp_u8(c + ((516 * U) >> 8));
-			rgb_buf[y * vid_w + x] = ((uint32_t)R << 16) | ((uint32_t)G << 8) | B;
+			rgb_buf[(y - ct) * cw + (x - cl)] = ((uint32_t)R << 16) | ((uint32_t)G << 8) | B;
 		}
 	}
 
 	uint32_t stride_px = disp->pitch / 4;
 	uint32_t out_w = disp->w;
-	uint32_t out_h = (out_w * (uint32_t)vid_h) / (uint32_t)vid_w;
+	uint32_t out_h = (out_w * (uint32_t)ch) / (uint32_t)cw;
 	if (out_h > disp->h) out_h = disp->h;
 	uint32_t y_off = (disp->h - out_h) / 2;
 
 	for (uint32_t dy = 0; dy < out_h; dy++) {
-		uint32_t sy = (dy * (uint32_t)vid_h) / out_h;
+		uint32_t sy = (dy * (uint32_t)ch) / out_h;
 		uint32_t *dst = disp->map[disp->back] + (y_off + dy) * stride_px;
-		const uint32_t *srow = rgb_buf + sy * (uint32_t)vid_w;
-		for (uint32_t dx = 0; dx < out_w; dx++) {
-			dst[dx] = srow[(dx * (uint32_t)vid_w) / out_w];
-		}
+		const uint32_t *srow = rgb_buf + sy * (uint32_t)cw;
+		for (uint32_t dx = 0; dx < out_w; dx++)
+			dst[dx] = srow[(dx * (uint32_t)cw) / out_w];
 	}
 	kms_present(disp);
 }
@@ -823,7 +1430,8 @@ static void b2r2_close(struct b2r2_ctx *b)
 	b->fd = -1;
 }
 
-static int b2r2_init(struct b2r2_ctx *b, int in_w, int in_h, struct drm_disp *disp)
+static int b2r2_init(struct b2r2_ctx *b, int in_w, int in_h, int disp_ar_w, int disp_ar_h,
+		     struct drm_disp *disp, int want_zc)
 {
 	int disp_w = (int)disp->w, disp_h = (int)disp->h;
 	memset(b, 0, sizeof(*b));
@@ -845,9 +1453,8 @@ static int b2r2_init(struct b2r2_ctx *b, int in_w, int in_h, struct drm_disp *di
 	}
 	if (b->fd < 0) return -1;
 
-	int out_w = (disp_w + 15) & ~15;
-	if (out_w > disp_w) out_w = disp_w & ~15;
-	int out_h = (out_w * in_h) / in_w;
+	int out_w = disp_w & ~15;
+	int out_h = (out_w * disp_ar_h) / disp_ar_w;
 	out_h = (out_h + 1) & ~1;
 	if (out_h > disp_h) out_h = disp_h & ~1;
 
@@ -883,7 +1490,7 @@ static int b2r2_init(struct b2r2_ctx *b, int in_w, int in_h, struct drm_disp *di
 	b->out_sz = fmt.fmt.pix.sizeimage;
 
 	struct v4l2_requestbuffers req = {0};
-	req.count = B2R2_MAX_IN_BUFS;
+	req.count = want_zc ? B2R2_MAX_IN_BUFS : 1;
 	req.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
 	req.memory = V4L2_MEMORY_MMAP;
 	if (ioctl(b->fd, VIDIOC_REQBUFS, &req) < 0 || req.count < 1) {
@@ -893,7 +1500,7 @@ static int b2r2_init(struct b2r2_ctx *b, int in_w, int in_h, struct drm_disp *di
 	}
 	b->in_count = (int)(req.count < B2R2_MAX_IN_BUFS ? req.count : B2R2_MAX_IN_BUFS);
 	struct v4l2_buffer buf = {0};
-	int all_zc = (b->in_count >= B2R2_MAX_IN_BUFS);
+	int all_zc = want_zc && (b->in_count >= B2R2_MAX_IN_BUFS);
 	for (int i = 0; i < b->in_count; i++) {
 		memset(&buf, 0, sizeof(buf));
 		buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
@@ -925,9 +1532,8 @@ static int b2r2_init(struct b2r2_ctx *b, int in_w, int in_h, struct drm_disp *di
 		req.count = 2;
 		req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 		req.memory = V4L2_MEMORY_DMABUF;
-		if (ioctl(b->fd, VIDIOC_REQBUFS, &req) == 0 && req.count >= 2) {
+		if (ioctl(b->fd, VIDIOC_REQBUFS, &req) == 0 && req.count >= 2)
 			b->dmabuf_cap = 1;
-		}
 	}
 	if (!b->dmabuf_cap) {
 		memset(&req, 0, sizeof(req));
@@ -985,7 +1591,6 @@ static int b2r2_blit_to_kms(struct b2r2_ctx *b, int slot, const uint8_t *src, si
 	if (b->in_zc && slot >= 0 && slot < b->in_count) {
 		in_idx = slot;
 	} else {
-		/* Word-safe copy from O_SYNC device memory into B2R2 coherent buffer */
 		const volatile uint32_t *s32 = (const volatile uint32_t *)src;
 		volatile uint32_t *d32 = (volatile uint32_t *)b->in_maps[0];
 		size_t nw = n / 4;
@@ -1032,98 +1637,301 @@ static int b2r2_blit_to_kms(struct b2r2_ctx *b, int slot, const uint8_t *src, si
 	return 0;
 }
 
+struct access_unit {
+	int first_nal;
+	int nslices;
+	int pps_id;
+	struct h264_slice slices[MAX_SLICES];
+};
+
+static int is_new_pic(const struct h264_slice *a, const struct h264_slice *b,
+		      const struct h264_sps *sps)
+{
+	if (b->first_mb_in_slice == 0) return 1;
+	if (a->frame_num != b->frame_num) return 1;
+	if (a->pps_id != b->pps_id) return 1;
+	if ((a->nal_ref_idc == 0) != (b->nal_ref_idc == 0)) return 1;
+	if ((a->nal_type == 5) != (b->nal_type == 5)) return 1;
+	if (a->nal_type == 5 && a->idr_pic_id != b->idr_pic_id) return 1;
+	if (sps->poc_type == 0 && (a->poc_lsb != b->poc_lsb || a->delta_poc[0] != b->delta_poc[0]))
+		return 1;
+	if (sps->poc_type == 1 && (a->delta_poc[0] != b->delta_poc[0] || a->delta_poc[1] != b->delta_poc[1]))
+		return 1;
+	return 0;
+}
+
+struct out_ctx {
+	int use_kms;
+	int use_b2r2;
+	struct drm_disp *disp;
+	struct b2r2_ctx *b2r2;
+	int dump_fd;
+	int vid_w, vid_h;
+	int crop_l, crop_t, crop_w, crop_h;
+	uint32_t fb_bytes;
+	int disp_cnt;
+};
+
+static void present_slot(struct out_ctx *o, struct dpb_state *dpb, int s)
+{
+	if (o->dump_fd >= 0) {
+		dump_cropped_yuv420p(o->dump_fd, dpb->slot[s].fb_virt,
+				     o->vid_w, o->vid_h,
+				     o->crop_l, o->crop_t, o->crop_w, o->crop_h);
+	}
+	if (o->use_kms) {
+		if (!o->use_b2r2 ||
+		    b2r2_blit_to_kms(o->b2r2, s, dpb->slot[s].fb_virt, o->fb_bytes, o->disp) < 0)
+			blit_yuv420mb_to_kms(dpb->slot[s].fb_virt, o->vid_w, o->vid_h,
+					     o->crop_l, o->crop_t, o->crop_w, o->crop_h, o->disp);
+	}
+	dpb->slot[s].needs_output = 0;
+	if (!dpb->slot[s].is_ref)
+		dpb->slot[s].in_use = 0;
+	o->disp_cnt++;
+}
+
+static int flush_one_lowest_poc(struct out_ctx *o, struct dpb_state *dpb)
+{
+	int best = -1;
+	for (int s = 0; s < dpb->cap; s++) {
+		if (dpb->slot[s].in_use && dpb->slot[s].needs_output) {
+			if (best < 0 || dpb->slot[s].poc < dpb->slot[best].poc)
+				best = s;
+		}
+	}
+	if (best < 0) return 0;
+	present_slot(o, dpb, best);
+	return 1;
+}
+
+static void flush_all_output(struct out_ctx *o, struct dpb_state *dpb)
+{
+	while (flush_one_lowest_poc(o, dpb))
+		;
+}
+
+static int count_pending_output(const struct dpb_state *dpb)
+{
+	int n = 0;
+	for (int s = 0; s < dpb->cap; s++)
+		if (dpb->slot[s].in_use && dpb->slot[s].needs_output)
+			n++;
+	return n;
+}
+
+static int alloc_dpb_slot(struct out_ctx *o, struct dpb_state *dpb)
+{
+	for (int s = 0; s < dpb->cap; s++)
+		if (!dpb->slot[s].in_use)
+			return s;
+	/* Flush oldest pending output to reclaim a non-ref slot */
+	while (flush_one_lowest_poc(o, dpb)) {
+		for (int s = 0; s < dpb->cap; s++)
+			if (!dpb->slot[s].in_use)
+				return s;
+	}
+	/* Last resort: evict oldest short-term ref */
+	int victim = 0;
+	for (int s = 1; s < dpb->cap; s++)
+		if (dpb->slot[s].poc < dpb->slot[victim].poc)
+			victim = s;
+	if (dpb->slot[victim].needs_output)
+		present_slot(o, dpb, victim);
+	dpb->slot[victim].in_use = 0;
+	dpb->slot[victim].is_ref = 0;
+	return victim;
+}
+
 int main(int argc, char **argv)
 {
-	const char *h264_path = (argc > 1) ? argv[1] : "/tmp/test.h264";
-	int max_frames = (argc > 2) ? atoi(argv[2]) : 0; /* 0 = infinite loop */
+	const char *h264_path = NULL;
+	int max_frames = 0; /* 0 = infinite loop (unless --dump given, then 1 pass) */
+	int no_kms = 0;
+	const char *dump_path = NULL;
+
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--no-kms") == 0) {
+			no_kms = 1;
+		} else if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
+			dump_path = argv[++i];
+		} else if (!h264_path) {
+			h264_path = argv[i];
+		} else if (max_frames == 0) {
+			max_frames = atoi(argv[i]);
+		}
+	}
+	if (!h264_path) h264_path = "/tmp/test.h264";
 	setvbuf(stdout, NULL, _IONBF, 0);
 
 	size_t bs_sz = 0;
 	uint8_t *bs = load_file(h264_path, &bs_sz);
 	if (!bs) { perror(h264_path); return 1; }
+	if (bs_sz + 0x1000 > BS_IN_MAX) {
+		fprintf(stderr, "Bitstream %zu bytes exceeds BS_IN_MAX (%u)\n", bs_sz, BS_IN_MAX);
+		return 1;
+	}
 
-	/* Parse SPS (type=7), PPS (type=8), and all VCL NALs (IDR=5, P/B=1) */
-	struct h264_sps sps = {0};
-	struct h264_pps pps = {0};
-	struct nal_frame nals[1024];
-	int nnals = 0;
-	for (size_t i = 0; i + 4 < bs_sz && nnals < 1024; i++) {
+	/* Scan Annex-B start codes dynamically */
+	size_t nal_cap = 2048, nnals = 0;
+	struct nal_unit *nals = malloc(nal_cap * sizeof(*nals));
+	if (!nals) return 1;
+	for (size_t i = 0; i + 4 < bs_sz; i++) {
 		if (bs[i] == 0 && bs[i + 1] == 0 && bs[i + 2] == 1) {
+			if (nnals == nal_cap) {
+				nal_cap *= 2;
+				nals = realloc(nals, nal_cap * sizeof(*nals));
+				if (!nals) return 1;
+			}
 			nals[nnals].off = i + 3;
 			nals[nnals].nal_type = bs[i + 3] & 0x1f;
+			nals[nnals].nal_ref_idc = (bs[i + 3] >> 5) & 3;
 			nals[nnals].len = 0;
 			nnals++;
 			i += 2;
 		}
 	}
-	for (int f = 0; f < nnals; f++) {
+	for (size_t f = 0; f < nnals; f++) {
 		size_t end = bs_sz;
 		if (f + 1 < nnals) {
 			size_t nx = nals[f + 1].off - 3;
-			if (nx > 0 && bs[nx - 1] == 0) nx--;
+			while (nx > nals[f].off && bs[nx - 1] == 0) nx--;
 			end = nx;
 		}
 		nals[f].len = end - nals[f].off;
 	}
 
-	struct nal_frame frames[512];
-	int nframes = 0;
-	for (int f = 0; f < nnals; f++) {
-		if (nals[f].nal_type == 7 && !sps.valid)
-			parse_sps(bs + nals[f].off, nals[f].len, &sps);
-		else if (nals[f].nal_type == 8 && !pps.valid && sps.valid)
-			parse_pps(bs + nals[f].off, nals[f].len, &sps, &pps);
-		else if ((nals[f].nal_type == 1 || nals[f].nal_type == 5) && nframes < 512)
-			frames[nframes++] = nals[f];
+	/* Parse SPS/PPS tables and group VCL slices into Access Units (pictures) */
+	struct h264_sps sps_tbl[32];
+	struct h264_pps pps_tbl[256];
+	memset(sps_tbl, 0, sizeof(sps_tbl));
+	memset(pps_tbl, 0, sizeof(pps_tbl));
+	int first_sps_id = -1, first_pps_id = -1;
+
+	size_t au_cap = 1024, naus = 0;
+	struct access_unit *aus = calloc(au_cap, sizeof(*aus));
+	if (!aus) return 1;
+
+	for (size_t f = 0; f < nnals; f++) {
+		if (nals[f].nal_type == 7) {
+			struct h264_sps tmp;
+			if (parse_sps(bs + nals[f].off, nals[f].len, &tmp) == 0) {
+				sps_tbl[tmp.sps_id] = tmp;
+				if (first_sps_id < 0) first_sps_id = tmp.sps_id;
+			}
+		} else if (nals[f].nal_type == 8) {
+			struct h264_pps tmp;
+			if (parse_pps(bs + nals[f].off, nals[f].len, sps_tbl, &tmp) == 0) {
+				pps_tbl[tmp.pps_id] = tmp;
+				if (first_pps_id < 0) first_pps_id = tmp.pps_id;
+			}
+		} else if (nals[f].nal_type == 1 || nals[f].nal_type == 5) {
+			struct h264_slice sl;
+			if (parse_slice_hdr(bs, &nals[f], sps_tbl, pps_tbl, &sl) < 0)
+				continue;
+			const struct h264_sps *s = &sps_tbl[pps_tbl[sl.pps_id].sps_id];
+			if (naus == 0 || is_new_pic(&aus[naus - 1].slices[0], &sl, s)) {
+				if (naus == au_cap) {
+					au_cap *= 2;
+					aus = realloc(aus, au_cap * sizeof(*aus));
+					if (!aus) return 1;
+				}
+				memset(&aus[naus], 0, sizeof(aus[naus]));
+				aus[naus].first_nal = (int)f;
+				aus[naus].pps_id = sl.pps_id;
+				aus[naus].slices[0] = sl;
+				aus[naus].nslices = 1;
+				naus++;
+			} else if (aus[naus - 1].nslices < MAX_SLICES) {
+				aus[naus - 1].slices[aus[naus - 1].nslices++] = sl;
+			}
+		}
 	}
-	if (!sps.valid || !pps.valid || nframes == 0) {
-		fprintf(stderr, "Missing SPS/PPS/frames (sps=%d pps=%d frames=%d)\n",
-			sps.valid, pps.valid, nframes);
+
+	if (first_sps_id < 0 || first_pps_id < 0 || naus == 0) {
+		fprintf(stderr, "Missing SPS/PPS/frames (sps=%d pps=%d aus=%zu)\n",
+			first_sps_id, first_pps_id, naus);
 		return 1;
 	}
-	int mb_w = sps.pic_width_in_mbs;
-	int mb_h = sps.pic_height_in_map_units * (sps.frame_mbs_only ? 1 : 2);
+	if (dump_path && max_frames == 0)
+		max_frames = (int)naus;
+
+	const struct h264_sps *sps0 = &sps_tbl[first_sps_id];
+	const struct h264_pps *pps0 = &pps_tbl[first_pps_id];
+	int mb_w = sps0->pic_width_in_mbs;
+	int mb_h = sps0->pic_height_in_map_units * (sps0->frame_mbs_only ? 1 : 2);
 	int vid_w = mb_w * 16;
 	int vid_h = mb_h * 16;
+	int crop_unit_x = (sps0->chroma_format_idc == 1 || sps0->chroma_format_idc == 2) ? 2 : 1;
+	int crop_unit_y = ((sps0->chroma_format_idc == 1) ? 2 : 1) * (2 - sps0->frame_mbs_only);
+	int crop_l = sps0->crop_left * crop_unit_x;
+	int crop_r = sps0->crop_right * crop_unit_x;
+	int crop_t = sps0->crop_top * crop_unit_y;
+	int crop_b = sps0->crop_bottom * crop_unit_y;
+	int crop_w = vid_w - crop_l - crop_r;
+	int crop_h = vid_h - crop_t - crop_b;
+	if (crop_w <= 0 || crop_h <= 0) { crop_l = crop_t = 0; crop_w = vid_w; crop_h = vid_h; }
+
 	uint32_t fb_bytes = (uint32_t)vid_w * (uint32_t)vid_h * 3u / 2u;
 	uint32_t fb_stride = (fb_bytes + 0xffffu) & ~0xffffu;
-	uint32_t off_fb0 = OFF_FB0;
-	uint32_t off_fb1 = off_fb0 + fb_stride;
-	if (off_fb1 + fb_stride > DMA_SIZE) {
+	/* CupContext MV buffer: mb_w * mb_h * 192 bytes (AllocCupContextArray) */
+	uint32_t mv_stride = (((uint32_t)mb_w * (uint32_t)mb_h * 192u) + 0xfffu) & ~0xfffu;
+	if (mv_stride < 0x10000u) mv_stride = 0x10000u;
+	uint32_t slot_stride = (fb_stride + mv_stride + 0xffffu) & ~0xffffu;
+
+	int dpb_cap = (int)((DMA_SIZE - OFF_DPB) / slot_stride);
+	if (dpb_cap > MAX_DPB) dpb_cap = MAX_DPB;
+	if (dpb_cap < 2) {
 		fprintf(stderr, "Resolution %dx%d exceeds DMA pool (%u bytes)\n",
-			vid_w, vid_h, DMA_SIZE - off_fb0);
+			vid_w, vid_h, DMA_SIZE - OFF_DPB);
 		return 1;
 	}
-	printf("Loaded %s (%zu bytes, %d frames)\n", h264_path, bs_sz, nframes);
-	printf("SPS: profile=%d level=%d %dx%d (%dx%d MBs) log2fn=%d poc_type=%d fmo=%d d8x8=%d\n",
-	       sps.profile_idc, sps.level_idc, vid_w, vid_h, mb_w, mb_h,
-	       sps.log2_max_frame_num, sps.poc_type, sps.frame_mbs_only, sps.direct_8x8_inference);
-	printf("PPS: cabac=%d t8x8=%d smat=%d/%d init_qp=%d chroma_qp=%d/%d deblk_ctrl=%d\n",
-	       pps.entropy_coding_mode, pps.transform_8x8_mode,
-	       sps.seq_scaling_matrix_present, pps.pic_scaling_matrix_present,
-	       pps.pic_init_qp, pps.chroma_qp_index_offset,
-	       pps.second_chroma_qp_index_offset, pps.deblk_filter_ctrl_present);
+	int max_slices_seen = 1;
+	int has_b = 0, has_wt = 0;
+	for (size_t i = 0; i < naus; i++) {
+		if (aus[i].nslices > max_slices_seen) max_slices_seen = aus[i].nslices;
+		if (aus[i].slices[0].st5 == 1) has_b = 1;
+		if (aus[i].slices[0].has_wt) has_wt = 1;
+	}
+	printf("Loaded %s (%zu bytes, %zu frames, max_slices=%d, B=%d, wt=%d)\n",
+	       h264_path, bs_sz, naus, max_slices_seen, has_b, has_wt);
+	printf("SPS: profile=%d level=%d %dx%d (crop %dx%d) (%dx%d MBs) refs=%d dpb_cap=%d log2fn=%d poc_type=%d fmo=%d d8x8=%d\n",
+	       sps0->profile_idc, sps0->level_idc, vid_w, vid_h, crop_w, crop_h, mb_w, mb_h,
+	       sps0->max_num_ref_frames, dpb_cap, sps0->log2_max_frame_num,
+	       sps0->poc_type, sps0->frame_mbs_only, sps0->direct_8x8_inference);
+	printf("PPS: cabac=%d t8x8=%d smat=%d/%d wp=%d wb=%d init_qp=%d chroma_qp=%d/%d deblk_ctrl=%d l0/l1_def=%d/%d\n",
+	       pps0->entropy_coding_mode, pps0->transform_8x8_mode,
+	       sps0->seq_scaling_matrix_present, pps0->pic_scaling_matrix_present,
+	       pps0->weighted_pred_flag, pps0->weighted_bipred_idc,
+	       pps0->pic_init_qp, pps0->chroma_qp_index_offset,
+	       pps0->second_chroma_qp_index_offset, pps0->deblk_filter_ctrl_present,
+	       pps0->num_ref_idx_l0_default_m1 + 1, pps0->num_ref_idx_l1_default_m1 + 1);
 
-	/* Open KMS display */
-	struct drm_disp disp;
-	if (open_kms_display(&disp) < 0) return 1;
+	/* Open KMS display (unless --no-kms) */
+	struct drm_disp disp = { .fd = -1 };
+	if (!no_kms && open_kms_display(&disp) < 0) return 1;
 
-	/* Open B2R2 HW blitter (falls back to CPU untile/CSC/scale if unavailable) */
+	/* Use B2R2 zero-copy OUTPUT buffers only if entire DPB fits in B2R2_MAX_IN_BUFS */
+	int want_b2r2_zc = (!no_kms) && (sps0->max_num_ref_frames + 2 <= B2R2_MAX_IN_BUFS) && !has_b;
 	struct b2r2_ctx b2r2 = { .fd = -1 };
-	int use_b2r2 = (getenv("NO_B2R2") == NULL) &&
-		       (b2r2_init(&b2r2, vid_w, vid_h, &disp) == 0);
-	if (!use_b2r2)
+	int use_b2r2 = (!no_kms) && (getenv("NO_B2R2") == NULL) &&
+		       (b2r2_init(&b2r2, vid_w, vid_h, crop_w, crop_h, &disp, want_b2r2_zc) == 0);
+	if (!no_kms && !use_b2r2)
 		printf("Blit: CPU fallback (YUV420MB untile/CSC/scale)\n");
 
-	/* Map DMA pool and open CM */
+	int dump_fd = -1;
+	if (dump_path) {
+		dump_fd = open(dump_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (dump_fd < 0) { perror(dump_path); return 1; }
+		printf("Dump: writing cropped %dx%d YUV420P to %s\n", crop_w, crop_h, dump_path);
+	}
+
+	/* Map 40 MiB DMA pool and open CM */
 	int mem_fd = open("/dev/mem", O_RDWR | O_SYNC);
 	uint8_t *dma = mmap(NULL, DMA_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, mem_fd, DMA_BASE);
 	if (dma == MAP_FAILED) { perror("mmap DMA"); return 1; }
-	memset(dma + OFF_BS_OUT, 0, 0x300000);
-	memset(dma + OFF_INT_BUF, 0, 0x300000);
+	memset(dma + OFF_INT_BUF, 0, 0x200000);
 	memset(dma + OFF_PARAM, 0, 0x10000);
-	memset(dma + off_fb0, 0x10, fb_stride);
-	memset(dma + off_fb1, 0x10, fb_stride);
 	memcpy(dma + OFF_BS_IN, bs, bs_sz);
 
 	int ctrl_fd = open("/dev/cm_control", O_RDWR);
@@ -1201,31 +2009,45 @@ int main(int argc, char **argv)
 	start_comp(ctrl_fd, cOst);
 	start_comp(ctrl_fd, cPrf);
 
-	/* Allocate INT_B[2] properly via CM_ALLOCMPCMEMORY (SDRAM24) */
+	/* MbSliceMap: mb_w * mb_h 16-bit entries in CM SDRAM16, zeroed for single slice group */
+	uint32_t int2_words = (uint32_t)mb_w * (uint32_t)mb_h;
+	if (int2_words < 0x012cu) int2_words = 0x012cu;
 	uint32_t int2_phys = DMA_BASE + OFF_INT_BUF;
-	CM_AllocMpcMemory_t ai2 = { .in = { dom, 4 /* CM_MM_MPC_SDRAM24 */, 0x012c, 0x3f } };
+	CM_AllocMpcMemory_t ai2 = { .in = { dom, 4 /* CM_MM_MPC_SDRAM16 */, int2_words, 0x3f } };
 	if (ioctl(ctrl_fd, CM_ALLOCMPCMEMORY, &ai2) == 0 && ai2.out.error == 0) {
 		CM_PrivGetMPCMemoryDesc_t d2 = { .in = { ai2.out.pHandle } };
-		if (ioctl(ctrl_fd, CM_PRIVGETMPCMEMORYDESC, &d2) == 0)
+		if (ioctl(ctrl_fd, CM_PRIVGETMPCMEMORYDESC, &d2) == 0) {
 			int2_phys = (uint32_t)d2.out.physAddr;
+			uint32_t pg_base = int2_phys & ~0xfffu;
+			uint32_t pg_off = int2_phys & 0xfffu;
+			size_t map_len = (pg_off + int2_words * 2u + 0xfffu) & ~0xfffu;
+			uint8_t *m = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, mem_fd, pg_base);
+			if (m != MAP_FAILED) {
+				memset(m + pg_off, 0, int2_words * 2u);
+				munmap(m, map_len);
+			}
+		}
 	}
+	/* ESRAM line buffer: mb_w * 1920 bytes = mb_w * 960 16-bit ESRAM16 words (AllocateESRAM) */
+	uint32_t mv_esram_words = (uint32_t)mb_w * 960u;
 	uint32_t mv_esram_phys = 0;
-	CM_AllocMpcMemory_t amv = { .in = { dom, 2 /* CM_MM_MPC_ESRAM24 */, 0x4b00, 0x1ff } };
+	CM_AllocMpcMemory_t amv = { .in = { dom, 2 /* CM_MM_MPC_ESRAM16 */, mv_esram_words, 0x1ff } };
 	if (ioctl(ctrl_fd, CM_ALLOCMPCMEMORY, &amv) == 0 && amv.out.error == 0) {
 		CM_PrivGetMPCMemoryDesc_t dm = { .in = { amv.out.pHandle } };
 		if (ioctl(ctrl_fd, CM_PRIVGETMPCMEMORYDESC, &dm) == 0)
 			mv_esram_phys = (uint32_t)dm.out.physAddr;
 	}
 	uint32_t int0_esram_phys = 0;
-	CM_AllocMpcMemory_t ai0 = { .in = { dom, 2 /* CM_MM_MPC_ESRAM24 */, 0x0400, 0x1ff } };
+	CM_AllocMpcMemory_t ai0 = { .in = { dom, 2 /* CM_MM_MPC_ESRAM16 */, 0x0400, 0x1ff } };
 	if (ioctl(ctrl_fd, CM_ALLOCMPCMEMORY, &ai0) == 0 && ai0.out.error == 0) {
 		CM_PrivGetMPCMemoryDesc_t d0 = { .in = { ai0.out.pHandle } };
 		if (ioctl(ctrl_fd, CM_PRIVGETMPCMEMORYDESC, &d0) == 0)
 			int0_esram_phys = (uint32_t)d0.out.physAddr;
 	}
-	printf("CM_ALLOC INT_B[2]=0x%08x MV_ESRAM=0x%08x INT0_ESRAM=0x%08x\n",
-	       int2_phys, mv_esram_phys, int0_esram_phys);
+	printf("CM_ALLOC INT_B[2]=0x%08x (%u w) MV_ESRAM=0x%08x (%u w) INT0_ESRAM=0x%08x\n",
+	       int2_phys, int2_words, mv_esram_phys, mv_esram_words, int0_esram_phys);
 
+	/* Parameter block layout inside OFF_PARAM (512 KiB) */
 	uint32_t p_fb_in  = DMA_BASE + OFF_PARAM + 0x0000;
 	uint32_t p_fb_out = DMA_BASE + OFF_PARAM + 0x0040;
 	uint32_t p_int    = DMA_BASE + OFF_PARAM + 0x0080;
@@ -1234,10 +2056,11 @@ int main(int argc, char **argv)
 	uint32_t p_bs_out = DMA_BASE + OFF_PARAM + 0x0140;
 	uint32_t p_bs_ol  = DMA_BASE + OFF_PARAM + 0x0180;
 	uint32_t p_pin    = DMA_BASE + OFF_PARAM + 0x0200;
-	uint32_t p_slice  = DMA_BASE + OFF_PARAM + 0x0400;
-	uint32_t p_sbs    = DMA_BASE + OFF_PARAM + 0x0600;
 	uint32_t p_smat   = DMA_BASE + OFF_PARAM + 0x0700;
 	uint32_t p_pout   = DMA_BASE + OFF_PARAM + 0x0a00;
+	uint32_t p_sl_base  = DMA_BASE + OFF_PARAM + 0x1000; /* 64 * 0x60 = 0x1800 */
+	uint32_t p_sbs_base = DMA_BASE + OFF_PARAM + 0x3000; /* 64 * 0x10 = 0x0400 */
+	uint32_t p_wt_base  = DMA_BASE + OFF_PARAM + 0x4000; /* 64 * 0x190 = 0x6400 */
 
 	uint32_t *fb_in  = (uint32_t *)(dma + OFF_PARAM + 0x0000);
 	uint32_t *fb_out = (uint32_t *)(dma + OFF_PARAM + 0x0040);
@@ -1248,73 +2071,40 @@ int main(int argc, char **argv)
 	uint32_t *bs_ol  = (uint32_t *)(dma + OFF_PARAM + 0x0180);
 	uint32_t *p32    = (uint32_t *)(dma + OFF_PARAM + 0x0200);
 	volatile uint16_t *p16 = (volatile uint16_t *)(dma + OFF_PARAM + 0x0200);
-	uint32_t *sl32   = (uint32_t *)(dma + OFF_PARAM + 0x0400);
-	volatile uint16_t *sl16 = (volatile uint16_t *)(dma + OFF_PARAM + 0x0400);
-	uint32_t *sbs    = (uint32_t *)(dma + OFF_PARAM + 0x0600);
 	volatile uint16_t *smat16 = (volatile uint16_t *)(dma + OFF_PARAM + 0x0700);
-	uint16_t *pout16 = (uint16_t *)(dma + OFF_PARAM + 0x0a00);
+	volatile uint16_t *pout16 = (volatile uint16_t *)(dma + OFF_PARAM + 0x0a00);
 
-	int use_scaling = sps.seq_scaling_matrix_present || pps.pic_scaling_matrix_present;
-	if (use_scaling) {
-		for (int i = 0; i < 6; i++)
-			for (int j = 0; j < 16; j++)
-				smat16[i * 16 + j] = pps.scaling_4x4[i][j];
-		for (int i = 0; i < 2; i++)
-			for (int j = 0; j < 64; j++)
-				smat16[96 + i * 64 + j] = pps.scaling_8x8[i][j];
-	}
-
-	static const uint32_t omx_pin[68] = {
-		0x00020004, 0x00000000, 0x000f0014, 0x00000001,
-		0x00000001, 0x00000001, 0x00000000, 0x00000000,
-		0x00000004, 0x00005000, 0x00000200, 0x00000000,
-		0x00080000, 0x00000010, 0x00000000, 0x00000000,
-		0x00000000, 0x00000000, 0x00090000, 0x00000004,
-		0x08000000, 0x00000000, 0x00000000, 0x00000000,
-		0x00000000, 0x00000004, 0x00000001, 0x00000000,
-		0x00020000, 0x00010000, 0x00000000, 0x00000000,
-		0x00080080, 0x00001000, 0x00000000, 0x00080000,
-		0x00000000, 0x00000000, 0x01008000, 0x00400000,
-		0x00000000, 0x00000000, 0x00000200, 0x00000008,
-		0x00000200, 0x00000000, 0x00000000, 0x00000000,
-		0x00000000, 0x00000000, 0x80000000, 0x00000008,
-		0x00001000, 0x00008000, 0x00000000, 0x00000001,
-		0x00000040, 0x00000000, 0x00000000, 0x00000000,
-		0xfffe0017, 0x00000001, 0xfffe0000, 0x00010003,
-		0x00000000, 0x00000000, 0x00000000, 0x00000000,
-	};
-
-	/* 4-slot DPB inside DMA pool (supports I/P/B with POC reordering) */
-#define MAX_DPB 4
-	uint32_t fb_phys[MAX_DPB];
-	uint8_t *fb_virt[MAX_DPB];
-	uint32_t mv_phys[MAX_DPB];
-	int dpb_poc[MAX_DPB];
-	int dpb_used[MAX_DPB];
-	int dpb_is_ref[MAX_DPB];
-	for (int s = 0; s < MAX_DPB; s++) {
+	/* Initialize DPB slots */
+	struct dpb_state dpb;
+	memset(&dpb, 0, sizeof(dpb));
+	dpb.cap = (use_b2r2 && b2r2.in_zc) ? B2R2_MAX_IN_BUFS : dpb_cap;
+	dpb.max_lt_idx = -1;
+	for (int s = 0; s < dpb.cap; s++) {
+		uint32_t s_off = OFF_DPB + (uint32_t)s * slot_stride;
 		if (use_b2r2 && b2r2.in_zc) {
-			fb_phys[s] = b2r2.in_phys[s];
-			fb_virt[s] = b2r2.in_maps[s];
+			dpb.slot[s].fb_phys = b2r2.in_phys[s];
+			dpb.slot[s].fb_virt = b2r2.in_maps[s];
 		} else {
-			fb_phys[s] = DMA_BASE + off_fb0 + (uint32_t)s * fb_stride;
-			fb_virt[s] = dma + off_fb0 + (uint32_t)s * fb_stride;
+			dpb.slot[s].fb_phys = DMA_BASE + s_off;
+			dpb.slot[s].fb_virt = dma + s_off;
 		}
-		mv_phys[s] = DMA_BASE + OFF_MV_BUF + (uint32_t)s * 0x10000u;
-		dpb_poc[s] = 0;
-		dpb_used[s] = 0;
-		dpb_is_ref[s] = 0;
+		dpb.slot[s].mv_phys = DMA_BASE + s_off + fb_stride;
 	}
-	if (use_b2r2 && b2r2.in_zc)
-		printf("DPB: zero-copy B2R2 OUTPUT phys=0x%08x,0x%08x,0x%08x,0x%08x\n",
-		       fb_phys[0], fb_phys[1], fb_phys[2], fb_phys[3]);
-	int max_ref = (sps.max_num_ref_frames >= 1 && sps.max_num_ref_frames <= 3) ? sps.max_num_ref_frames : 1;
-	int ref_l0_slot = 0, ref_l1_slot = 0;
-	int prev_poc_msb = 0, prev_poc_lsb = 0;
-	int poc_max = 1 << (sps.log2_max_poc_lsb ? sps.log2_max_poc_lsb : 4);
 
-	/* Simple POC reorder queue (display lowest POC first) */
-	struct { int valid, poc, slot; } dispq[4] = {{0}};
+	struct out_ctx out = {
+		.use_kms = !no_kms,
+		.use_b2r2 = use_b2r2,
+		.disp = &disp,
+		.b2r2 = &b2r2,
+		.dump_fd = dump_fd,
+		.vid_w = vid_w,
+		.vid_h = vid_h,
+		.crop_l = crop_l,
+		.crop_t = crop_t,
+		.crop_w = crop_w,
+		.crop_h = crop_h,
+		.fb_bytes = fb_bytes,
+	};
 
 	/* Send preventSleep (method 4) once */
 	CM_PushEventWithSize_t ev4 = { .in = { b_start.out.host2mpcId, 0, 0, 4 } };
@@ -1323,94 +2113,176 @@ int main(int argc, char **argv)
 
 	uint64_t t0 = now_ms();
 	int decoded = 0;
-	int fidx = 0;
-	int disp_cnt = 0;
+	size_t fidx = 0;
+	int reorder_depth = has_b ? (sps0->max_num_ref_frames + 1) : 1;
+	if (reorder_depth > dpb.cap - 1) reorder_depth = dpb.cap - 1;
+	if (reorder_depth < 1) reorder_depth = 1;
 
 	for (;;) {
-		struct nal_frame *fr = &frames[fidx];
-		fidx = (fidx + 1) % nframes;
+		const struct access_unit *au = &aus[fidx];
+		fidx = (fidx + 1) % naus;
 
-		int sl_type = 7, fnum = 0, poc_lsb = 0, direct_sp = 0, qp = pps.pic_init_qp, hdr_bits = 24;
-		parse_slice_hdr(bs + fr->off, fr->len, fr->nal_type, &sps, &pps,
-				&sl_type, &fnum, &poc_lsb, &direct_sp, &qp, &hdr_bits);
-		int st5 = sl_type % 5;
-		int is_idr = (fr->nal_type == 5);
-		int is_b = (st5 == 1);
-		int is_ref = ((bs[fr->off] >> 5) & 3) != 0;
+		const struct h264_slice *sl0 = &au->slices[0];
+		const struct h264_pps *pps = &pps_tbl[au->pps_id];
+		const struct h264_sps *sps = &sps_tbl[pps->sps_id];
+		int is_idr = (sl0->nal_type == 5);
+		int is_b = (sl0->st5 == 1);
 
-		/* Compute POC */
-		int poc = 0;
-		if (sps.poc_type == 0) {
-			if (is_idr) {
-				prev_poc_msb = 0; prev_poc_lsb = 0; poc = 0;
-			} else {
-				int poc_msb = prev_poc_msb;
-				if (poc_lsb < prev_poc_lsb && (prev_poc_lsb - poc_lsb) >= poc_max / 2)
-					poc_msb += poc_max;
-				else if (poc_lsb > prev_poc_lsb && (poc_lsb - prev_poc_lsb) > poc_max / 2)
-					poc_msb -= poc_max;
-				poc = poc_msb + poc_lsb;
-				if (is_ref) { prev_poc_msb = poc_msb; prev_poc_lsb = poc_lsb; }
-			}
-		} else {
-			poc = is_idr ? 0 : (fnum * 2);
-		}
-
-		/* Pick DPB slot */
-		int cur = 0;
-		int l0 = ref_l0_slot, l1 = ref_l1_slot;
+		/* IDR resets DPB and flushes prior output frames in POC order */
 		if (is_idr) {
-			/* Flush reorder queue on IDR */
-			for (int k = 0; k < 4; k++) {
-				int best = -1;
-				for (int q = 0; q < 4; q++)
-					if (dispq[q].valid && (best < 0 || dispq[q].poc < dispq[best].poc))
-						best = q;
-				if (best < 0) break;
-				if (!use_b2r2 || b2r2_blit_to_kms(&b2r2, dispq[best].slot, fb_virt[dispq[best].slot], fb_bytes, &disp) < 0)
-					blit_yuv420mb_to_kms(fb_virt[dispq[best].slot], vid_w, vid_h, &disp);
-				dispq[best].valid = 0;
+			if (!sl0->no_output_of_prior_pics)
+				flush_all_output(&out, &dpb);
+			for (int s = 0; s < dpb.cap; s++) {
+				dpb.slot[s].in_use = 0;
+				dpb.slot[s].is_ref = 0;
+				dpb.slot[s].needs_output = 0;
 			}
-			for (int s = 0; s < MAX_DPB; s++) { dpb_used[s] = 0; dpb_is_ref[s] = 0; dpb_poc[s] = 0; }
-			cur = 0; l0 = 0; l1 = 0;
-		} else if (is_b) {
-			cur = 2; /* Non-ref scratch slot for B-frames */
-			/* Find nearest past (L0) and future (L1) ref slots by POC */
-			int best_l0 = -1, best_l1 = -1;
-			for (int s = 0; s < 2; s++) {
-				if (!dpb_used[s]) continue;
-				if (dpb_poc[s] <= poc) {
-					if (best_l0 < 0 || dpb_poc[s] > dpb_poc[best_l0]) best_l0 = s;
-				} else {
-					if (best_l1 < 0 || dpb_poc[s] < dpb_poc[best_l1]) best_l1 = s;
-				}
-			}
-			l0 = (best_l0 >= 0) ? best_l0 : 0;
-			l1 = (best_l1 >= 0) ? best_l1 : l0;
-		} else {
-			/* P-frame: ping-pong between ref slots 0 and 1 */
-			cur = (ref_l1_slot == 0) ? 1 : 0;
-			l0 = ref_l1_slot;
-			l1 = cur;
+			dpb.max_lt_idx = -1;
 		}
-		dpb_used[cur] = 1;
-		dpb_is_ref[cur] = is_ref;
-		dpb_poc[cur] = poc;
 
-		int dpb_cnt = 0;
-		for (int s = 0; s < MAX_DPB; s++) if (dpb_used[s]) dpb_cnt++;
+		int32_t poc = compute_poc(&dpb, sps, sl0);
+		dpb_update_pic_nums(&dpb, sps, sl0->frame_num);
 
-		uint32_t bs_start_phys = DMA_BASE + OFF_BS_IN + (uint32_t)fr->off;
-		uint32_t bs_aligned = bs_start_phys & ~15u;
-		uint32_t bs_bit_off = (bs_start_phys - bs_aligned) * 8u + 8u + (uint32_t)hdr_bits;
-		uint32_t bs_in_start = (bs_start_phys > DMA_BASE + OFF_BS_IN + 3) ? (bs_start_phys - 3) : bs_start_phys;
-		uint32_t bs_in_end = bs_start_phys + (uint32_t)fr->len;
-		uint32_t sl_bs_end = bs_start_phys + (uint32_t)fr->len + 0x800;
+		int cur = alloc_dpb_slot(&out, &dpb);
+		dpb.slot[cur].in_use = 1;
+		dpb.slot[cur].is_ref = (sl0->nal_ref_idc != 0) ? 1 : 0;
+		dpb.slot[cur].needs_output = 1;
+		dpb.slot[cur].frame_num = sl0->frame_num;
+		dpb.slot[cur].frame_num_wrap = sl0->frame_num;
+		dpb.slot[cur].pic_num = sl0->frame_num;
+		dpb.slot[cur].poc = poc;
 
-		fb_in[0]  = swap16(fb_phys[l0]);
-		fb_out[0] = swap16(fb_phys[cur]);
+		/* Compute highest active DPB index and long-term ref bitmask */
+		int dpb_max_idx = cur;
+		uint32_t lt_mask = 0;
+		for (int s = 0; s < dpb.cap; s++) {
+			if (dpb.slot[s].in_use) {
+				if (s > dpb_max_idx) dpb_max_idx = s;
+				if (s != cur && dpb.slot[s].is_ref == 2)
+					lt_mask |= (1u << s);
+			}
+		}
+
+		/* Bitstream input window spans start code of first slice through end of last slice */
+		const struct h264_slice *sll = &au->slices[au->nslices - 1];
+		uint32_t bs_in_start = DMA_BASE + OFF_BS_IN + (uint32_t)(sl0->nal_off >= 3 ? sl0->nal_off - 3 : sl0->nal_off);
+		uint32_t bs_in_end = DMA_BASE + OFF_BS_IN + (uint32_t)(sll->nal_off + sll->nal_len);
+
+		/* Scaling matrices (16-bit entries, 6*16 4x4 then 2*64 8x8) */
+		int use_scaling = sps->seq_scaling_matrix_present || pps->pic_scaling_matrix_present;
+		if (use_scaling) {
+			for (int i = 0; i < 6; i++)
+				for (int j = 0; j < 16; j++)
+					smat16[i * 16 + j] = pps->scaling_4x4[i][j];
+			for (int i = 0; i < 2; i++)
+				for (int j = 0; j < 64; j++)
+					smat16[96 + i * 64 + j] = pps->scaling_8x8[i][j];
+		}
+
+		/* Fill per-slice structs + bitstream descriptors + weighted pred tables */
+		int first_l0_slot = cur;
+		for (int k = 0; k < au->nslices; k++) {
+			const struct h264_slice *sl = &au->slices[k];
+			uint32_t sl_off = OFF_PARAM + 0x1000u + (uint32_t)k * 0x60u;
+			uint32_t sbs_off = OFF_PARAM + 0x3000u + (uint32_t)k * 0x10u;
+			uint32_t wt_off = OFF_PARAM + 0x4000u + (uint32_t)k * 0x190u;
+
+			uint32_t *sl32 = (uint32_t *)(dma + sl_off);
+			volatile uint16_t *sl16 = (volatile uint16_t *)(dma + sl_off);
+			uint32_t *sbs = (uint32_t *)(dma + sbs_off);
+			volatile int16_t *wt16 = (volatile int16_t *)(dma + wt_off);
+
+			int ref_l0[16], ref_l1[16];
+			build_ref_lists(&dpb, sps, sl, cur, poc, ref_l0, ref_l1);
+			if (k == 0 && sl->st5 != 2 && sl->st5 != 4)
+				first_l0_slot = ref_l0[0];
+
+			memset(sl32, 0, 0x60);
+			sl16[0x00 / 2] = 0; /* 0 = valid slice (nonzero = conceal!) */
+			sl16[0x02 / 2] = (uint16_t)sl->first_mb_in_slice;
+			sl16[0x04 / 2] = (uint16_t)sl->slice_type;
+			sl16[0x06 / 2] = (uint16_t)k; /* 0-indexed slice_num (slice_hdr+0x140) */
+			sl16[0x08 / 2] = (sl->st5 == 1) ? (uint16_t)sl->direct_spatial : 0;
+			sl16[0x0a / 2] = (sl->st5 == 0 || sl->st5 == 1 || sl->st5 == 3)
+					 ? (uint16_t)sl->num_ref_l0_m1 : 0;
+			sl16[0x0c / 2] = (sl->st5 == 1) ? (uint16_t)sl->num_ref_l1_m1 : 0;
+			sl16[0x0e / 2] = (uint16_t)sl->qp;
+			sl16[0x10 / 2] = (uint16_t)sl->deblk_idc;
+			sl16[0x12 / 2] = (uint16_t)(int16_t)sl->alpha_c0_div2;
+			sl16[0x14 / 2] = (uint16_t)(int16_t)sl->beta_div2;
+			sl16[0x16 / 2] = (uint16_t)sl->raw_hdr_bits;
+
+			if (sl->st5 == 0 || sl->st5 == 3) {
+				for (int i = 0; i < 16; i++)
+					sl16[0x18 / 2 + i] = (uint16_t)ref_l0[i];
+			} else if (sl->st5 == 1) {
+				for (int i = 0; i < 16; i++)
+					sl16[0x18 / 2 + i] = (uint16_t)(((ref_l1[i] & 0xff) << 8) | (ref_l0[i] & 0xff));
+			}
+
+			sl32[0x38 / 4] = swap16(lt_mask);
+
+			if (sl->has_wt) {
+				memset((void *)wt16, 0, 0x190);
+				wt16[0x00 / 2] = (int16_t)sl->wt.luma_log2_denom;
+				wt16[0x02 / 2] = (int16_t)sl->wt.chroma_log2_denom;
+				for (int i = 0; i < 16; i++) {
+					wt16[(0x010 + i * 6) / 2 + 0] = sl->wt.luma_w[0][i];
+					wt16[(0x010 + i * 6) / 2 + 1] = sl->wt.chroma_w[0][i][0];
+					wt16[(0x010 + i * 6) / 2 + 2] = sl->wt.chroma_w[0][i][1];
+
+					wt16[(0x070 + i * 6) / 2 + 0] = sl->wt.luma_o[0][i];
+					wt16[(0x070 + i * 6) / 2 + 1] = sl->wt.chroma_o[0][i][0];
+					wt16[(0x070 + i * 6) / 2 + 2] = sl->wt.chroma_o[0][i][1];
+
+					wt16[(0x0d0 + i * 6) / 2 + 0] = sl->wt.luma_w[1][i];
+					wt16[(0x0d0 + i * 6) / 2 + 1] = sl->wt.chroma_w[1][i][0];
+					wt16[(0x0d0 + i * 6) / 2 + 2] = sl->wt.chroma_w[1][i][1];
+
+					wt16[(0x130 + i * 6) / 2 + 0] = sl->wt.luma_o[1][i];
+					wt16[(0x130 + i * 6) / 2 + 1] = sl->wt.chroma_o[1][i][0];
+					wt16[(0x130 + i * 6) / 2 + 2] = sl->wt.chroma_o[1][i][1];
+				}
+				sl32[0x3c / 4] = swap16(p_wt_base + (uint32_t)k * 0x190u);
+			} else {
+				sl32[0x3c / 4] = 0;
+			}
+
+			/* Bitstream position right after slice_header (HamacFillBitstreamParameter) */
+			uint32_t nal_phys = DMA_BASE + OFF_BS_IN + (uint32_t)sl->nal_off;
+			uint32_t cur_phys = nal_phys + (uint32_t)sl->raw_data_byte;
+			uint32_t end_phys = nal_phys + (uint32_t)sl->nal_len;
+			if (pps->entropy_coding_mode && sl->raw_data_bit > 0) {
+				/* Ensure cabac_alignment_one_bit bits are 1 (matches HamacFillSliceParameterIn) */
+				uint8_t mask = (uint8_t)(0xffu >> sl->raw_data_bit);
+				dma[OFF_BS_IN + sl->nal_off + sl->raw_data_byte] |= mask;
+			}
+			uint32_t bs_aligned = cur_phys & ~15u;
+			uint32_t bs_bit_off = (cur_phys - bs_aligned) * 8u + (uint32_t)sl->raw_data_bit;
+			uint32_t rem_bytes = (end_phys > cur_phys) ? (end_phys - cur_phys) : 0;
+
+			sbs[0] = swap16(cur_phys);
+			sbs[1] = swap16(end_phys + 0x800u);
+			sbs[2] = sbs[0];
+			sbs[3] = sbs[1];
+
+			sl32[0x40 / 4] = swap16((p_sbs_base + (uint32_t)k * 0x10u) | 1u);
+			sl32[0x44 / 4] = swap16(bs_aligned);
+			sl32[0x48 / 4] = swap16(bs_bit_off);
+			sl32[0x4c / 4] = swap16(rem_bytes);
+			sl32[0x50 / 4] = (k + 1 < au->nslices)
+					 ? swap16((p_sl_base + (uint32_t)(k + 1) * 0x60u) | 1u)
+					 : 0;
+		}
+
+		/* Frame & internal buffer descriptors */
+		memset(fb_in, 0, 0x40);
+		memset(fb_out, 0, 0x40);
+		memset(int_b, 0, 0x40);
+		fb_in[0]  = swap16(dpb.slot[first_l0_slot].fb_phys);
+		fb_out[0] = swap16(dpb.slot[cur].fb_phys);
 		fb_out[1] = swap16(DMA_BASE + OFF_DEBLOCK);
-		fb_out[5] = swap16(mv_esram_phys ? mv_esram_phys : mv_phys[0]);
+		fb_out[5] = swap16(mv_esram_phys ? mv_esram_phys : (DMA_BASE + OFF_INT_BUF + 0x40000u));
 
 		int_b[0] = swap16(int0_esram_phys ? int0_esram_phys : (DMA_BASE + OFF_SLICE_IN));
 		int_b[2] = swap16(int2_phys);
@@ -1421,99 +2293,76 @@ int main(int argc, char **argv)
 		bs_il[1] = swap16(bs_in_end);
 		bs_il[2] = bs_il[0];
 		bs_il[3] = bs_il[1];
-		bs_in[0] = swap16(p_bs_il | 1);
+		bs_in[0] = swap16(p_bs_il | 1u);
+		bs_in[1] = 0; bs_in[2] = 0; bs_in[3] = 0;
 
 		bs_ol[0] = swap16(DMA_BASE + OFF_BS_OUT);
-		bs_ol[1] = swap16(DMA_BASE + OFF_BS_OUT + 0x235c80);
+		bs_ol[1] = swap16(DMA_BASE + OFF_BS_OUT + BS_OUT_SZ - 0x1000u);
 		bs_ol[2] = bs_ol[0];
 		bs_ol[3] = bs_ol[1];
-		bs_out[0] = swap16(p_bs_ol | 1);
-		bs_out[1] = swap16(DMA_BASE + OFF_BS_OUT + 0xff00);
-		bs_out[3] = swap16(0x1000);
+		bs_out[0] = swap16(p_bs_ol | 1u);
+		bs_out[1] = swap16(DMA_BASE + OFF_BS_OUT + 0xff00u);
+		bs_out[2] = 0;
+		bs_out[3] = swap16(0x1000u);
 
-		sbs[0] = swap16(bs_start_phys + 3);
-		sbs[1] = swap16(sl_bs_end);
-		sbs[2] = sbs[0];
-		sbs[3] = sbs[1];
-
-		memcpy(p32, omx_pin, sizeof(omx_pin));
-		p16[0x00 / 2] = (uint16_t)sps.log2_max_frame_num;
-		p16[0x02 / 2] = (uint16_t)sps.poc_type;
-		p16[0x04 / 2] = (sps.poc_type == 0) ? (uint16_t)sps.log2_max_poc_lsb : 0;
-		p16[0x06 / 2] = (uint16_t)sps.delta_pic_order_always_zero;
+		/* ts_t1xhv_vdc_h264_param_in (272 bytes) */
+		memset(p32, 0, 272);
+		p16[0x00 / 2] = (uint16_t)sps->log2_max_frame_num;
+		p16[0x02 / 2] = (uint16_t)sps->poc_type;
+		p16[0x04 / 2] = (sps->poc_type == 0) ? (uint16_t)sps->log2_max_poc_lsb : 0;
+		p16[0x06 / 2] = (uint16_t)sps->delta_pic_order_always_zero;
 		p16[0x08 / 2] = (uint16_t)mb_w;
 		p16[0x0a / 2] = (uint16_t)mb_h;
-		p16[0x0c / 2] = (uint16_t)sps.frame_mbs_only;
-		p16[0x10 / 2] = (uint16_t)sps.direct_8x8_inference;
-		p16[0x14 / 2] = (uint16_t)max_ref;
+		p16[0x0c / 2] = (uint16_t)sps->frame_mbs_only;
+		p16[0x10 / 2] = (uint16_t)sps->direct_8x8_inference;
+		p16[0x14 / 2] = (uint16_t)dpb_max_idx;
 		p16[0x16 / 2] = (uint16_t)cur;
 		for (int s = 0; s < MAX_DPB; s++) {
-			p32[(0x18 + s * 4) / 4] = dpb_used[s] ? swap16(fb_phys[s]) : 0;
-			p32[(0x5c + s * 4) / 4] = dpb_used[s] ? swap16(mv_phys[s]) : 0;
-			p32[(0xa0 + s * 4) / 4] = dpb_used[s] ? swap16((uint32_t)(uint16_t)dpb_poc[s]) : 0;
+			int act = (s < dpb.cap && dpb.slot[s].in_use);
+			p32[(0x18 + s * 4) / 4] = act ? swap16(dpb.slot[s].fb_phys) : 0;
+			p32[(0x5c + s * 4) / 4] = act ? swap16(dpb.slot[s].mv_phys) : 0;
+			p32[(0xa0 + s * 4) / 4] = act ? swap16((uint32_t)dpb.slot[s].poc) : 0;
 		}
-		p16[0xe4 / 2] = (uint16_t)pps.entropy_coding_mode;
-		p16[0xe6 / 2] = (uint16_t)pps.bottom_field_pic_order_present;
-		p16[0xe8 / 2] = (uint16_t)pps.num_ref_idx_l0_default_m1;
-		p16[0xea / 2] = (uint16_t)pps.num_ref_idx_l1_default_m1;
-		p16[0xec / 2] = (uint16_t)pps.weighted_pred_flag;
-		p16[0xee / 2] = (uint16_t)pps.weighted_bipred_idc;
-		p16[0xf0 / 2] = (uint16_t)pps.pic_init_qp;
-		p16[0xf2 / 2] = (uint16_t)(int16_t)pps.chroma_qp_index_offset;
-		p16[0xf4 / 2] = (uint16_t)pps.deblk_filter_ctrl_present;
-		p16[0xf6 / 2] = (uint16_t)pps.constrained_intra_pred;
-		p16[0xf8 / 2] = (uint16_t)pps.transform_8x8_mode;
-		p16[0xfa / 2] = (uint16_t)(int16_t)pps.second_chroma_qp_index_offset;
+		p16[0xe4 / 2] = (uint16_t)pps->entropy_coding_mode;
+		p16[0xe6 / 2] = (uint16_t)pps->bottom_field_pic_order_present;
+		p16[0xe8 / 2] = (uint16_t)pps->num_ref_idx_l0_default_m1;
+		p16[0xea / 2] = (uint16_t)pps->num_ref_idx_l1_default_m1;
+		p16[0xec / 2] = (uint16_t)pps->weighted_pred_flag;
+		p16[0xee / 2] = (uint16_t)pps->weighted_bipred_idc;
+		p16[0xf0 / 2] = (uint16_t)pps->pic_init_qp;
+		p16[0xf2 / 2] = (uint16_t)(int16_t)pps->chroma_qp_index_offset;
+		p16[0xf4 / 2] = (uint16_t)pps->deblk_filter_ctrl_present;
+		p16[0xf6 / 2] = (uint16_t)pps->constrained_intra_pred;
+		p16[0xf8 / 2] = (uint16_t)pps->transform_8x8_mode;
+		p16[0xfa / 2] = (uint16_t)(int16_t)pps->second_chroma_qp_index_offset;
 		p16[0xfc / 2] = 3;
-		p16[0xfe / 2] = (uint16_t)dpb_cnt;
-		p16[0x100 / 2] = (mv_esram_phys && int0_esram_phys) ? 3 : 0; /* ESRAM HED/CABAC mode */
+		p16[0xfe / 2] = is_idr ? 1 : (is_b ? 3 : 2); /* conceal mode */
+		p16[0x100 / 2] = (mv_esram_phys && int0_esram_phys) ? 3 : 0;
 		p32[0x104 / 4] = use_scaling ? swap16(p_smat) : 0;
-		p32[0x108 / 4] = swap16(p_slice | 1);
+		p32[0x108 / 4] = swap16(p_sl_base | 1u);
 
-		memset(sl32, 0, 0x60);
-		sl16[0x04 / 2] = is_idr ? 7 : (is_b ? 6 : 5); /* 7=I, 5=P, 6=B */
-		sl16[0x06 / 2] = 0;
-		sl16[0x08 / 2] = (uint16_t)direct_sp;
-		sl16[0x0e / 2] = (uint16_t)qp;
-		sl16[0x16 / 2] = (uint16_t)hdr_bits;
-		sl16[0x18 / 2] = is_b ? (uint16_t)((l1 << 8) | l0) : (is_idr ? 0 : (uint16_t)l0);
-		sl32[0x1c / 4] = 0x00000008;
-		sl32[0x20 / 4] = 0x00000100;
-		sl32[0x28 / 4] = 0x02000000;
-		sl32[0x2c / 4] = 0x00000040;
-		sl32[0x40 / 4] = swap16(p_sbs | 1);
-		sl32[0x44 / 4] = swap16(bs_aligned);
-		sl32[0x48 / 4] = swap16(bs_bit_off);
-		if (pps.entropy_coding_mode) {
-			sbs[0] = swap16(bs_start_phys + 4u);
-			sbs[2] = sbs[0];
-			sl32[0x4c / 4] = swap16((uint32_t)fr->len - 4u);
-		} else {
-			sbs[0] = swap16(bs_start_phys + 3u);
-			sbs[2] = sbs[0];
-			sl32[0x4c / 4] = swap16((uint32_t)fr->len + 1u);
-		}
-		sl32[0x50 / 4] = 0;
-
-		memset(pout16, 0, 0x40);
+		memset((void *)pout16, 0, 0x40);
 		got_end = 0;
 
 		uint32_t mb_dim = (((uint32_t)(mb_w * mb_h - 1)) << 16) | (uint32_t)mb_w;
 		uint32_t hed_cfg =
-			((uint32_t)(sps.direct_8x8_inference & 1) << 30) |
-			((uint32_t)(pps.transform_8x8_mode & 1) << 27) |
-			((uint32_t)(pps.pic_init_qp & 0x3f) << 21) |
-			((uint32_t)(pps.num_ref_idx_l1_default_m1 & 0x1f) << 16) |
-			((uint32_t)(pps.num_ref_idx_l0_default_m1 & 0x1f) << 11) |
-			((uint32_t)(pps.deblk_filter_ctrl_present & 1) << 10) |
-			((uint32_t)(pps.weighted_bipred_idc & 1) << 9) |
-			((uint32_t)(pps.weighted_pred_flag & 1) << 8) |
-			((uint32_t)(sps.delta_pic_order_always_zero & 1) << 6) |
-			((uint32_t)(pps.bottom_field_pic_order_present & 1) << 5) |
-			((uint32_t)(sps.poc_type & 3) << 3) |
-			((uint32_t)(sps.frame_mbs_only & 1) << 2) |
-			((uint32_t)(pps.entropy_coding_mode & 1) << 1);
-		uint32_t hed_arg15 = (((uint32_t)(sps.poc_type == 0 ? sps.log2_max_poc_lsb : 0)) << 5) | 4u;
+			((uint32_t)(sps->direct_8x8_inference & 1) << 30) |
+			((uint32_t)(pps->transform_8x8_mode & 1) << 27) |
+			((uint32_t)(pps->pic_init_qp & 0x3f) << 21) |
+			((uint32_t)(pps->num_ref_idx_l1_default_m1 & 0x1f) << 16) |
+			((uint32_t)(pps->num_ref_idx_l0_default_m1 & 0x1f) << 11) |
+			((uint32_t)(pps->deblk_filter_ctrl_present & 1) << 10) |
+			((uint32_t)(pps->weighted_bipred_idc & 1) << 9) |
+			((uint32_t)(pps->weighted_pred_flag & 1) << 8) |
+			((uint32_t)(sps->delta_pic_order_always_zero & 1) << 6) |
+			((uint32_t)(pps->bottom_field_pic_order_present & 1) << 5) |
+			((uint32_t)(sps->poc_type & 3) << 3) |
+			((uint32_t)(sps->frame_mbs_only & 1) << 2) |
+			((uint32_t)(pps->entropy_coding_mode & 1) << 1);
+		uint32_t hed_arg15 =
+			(((uint32_t)(sps->poc_type == 0 ? sps->log2_max_poc_lsb : 0)) << 5) |
+			((uint32_t)sps->log2_max_frame_num & 0x1fu);
+
 		uint32_t args[16] = {
 			p_fb_in | 1, p_fb_out | 1, p_int | 1, p_bs_in | 1, p_bs_out | 1,
 			p_pin | 1, p_pout | 1, 0,
@@ -1526,59 +2375,43 @@ int main(int argc, char **argv)
 		};
 		ioctl(ctrl_fd, CM_PUSHEVENTWITHSIZE, &ev);
 
-		for (int i = 0; i < 200 && !got_end; i++)
+		for (int i = 0; i < 1000 && !got_end; i++)
 			usleep(500);
 
 		if (got_end) {
-			if (!is_b) { ref_l0_slot = ref_l1_slot; ref_l1_slot = cur; }
-			/* Queue into POC reorder buffer */
-			int qslot = -1;
-			for (int q = 0; q < 4; q++) if (!dispq[q].valid) { qslot = q; break; }
-			if (qslot < 0) qslot = 0;
-			dispq[qslot].valid = 1; dispq[qslot].poc = poc; dispq[qslot].slot = cur;
-			int qcnt = 0;
-			for (int q = 0; q < 4; q++) if (dispq[q].valid) qcnt++;
-			if (qcnt >= 3 || sps.poc_type != 0 || max_ref == 1) {
-				int best = -1;
-				for (int q = 0; q < 4; q++)
-					if (dispq[q].valid && (best < 0 || dispq[q].poc < dispq[best].poc))
-						best = q;
-				if (best >= 0) {
-					if (!use_b2r2 || b2r2_blit_to_kms(&b2r2, dispq[best].slot, fb_virt[dispq[best].slot], fb_bytes, &disp) < 0)
-						blit_yuv420mb_to_kms(fb_virt[dispq[best].slot], vid_w, vid_h, &disp);
-					dispq[best].valid = 0;
-					disp_cnt++;
-				}
-			}
+			/* Apply dec_ref_pic_marking after decode completes */
+			dpb_mark_picture(&dpb, sps, sl0, cur);
+
+			/* Flush lowest-POC frame once reorder buffer exceeds reorder_depth */
+			while (count_pending_output(&dpb) > reorder_depth)
+				flush_one_lowest_poc(&out, &dpb);
+			if (!has_b)
+				flush_one_lowest_poc(&out, &dpb);
+
 			decoded++;
-			if (max_frames > 0 && (decoded == 1 || decoded == 2 || decoded == 3 || decoded == 4 || decoded == 35)) {
-				char sp[32];
-				snprintf(sp, sizeof(sp), "/tmp/demo_f%d.raw", decoded);
-				int sfd = open(sp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-				if (sfd >= 0) { (void)write(sfd, fb_virt[cur], fb_bytes); close(sfd); }
-			}
-			if (decoded <= 6 || decoded % 30 == 0) {
+			if (decoded <= 8 || decoded % 30 == 0 || (max_frames > 0 && decoded == max_frames)) {
 				uint64_t dt = now_ms() - t0;
-				uint8_t mn = 255, mx = 0;
-				for (int k = 0; k < vid_w * vid_h; k++) {
-					uint8_t v = fb_virt[cur][k];
-					if (v < mn) mn = v;
-					if (v > mx) mx = v;
-				}
-				printf("frame=%d %s poc=%d fnum=%d qp=%d hb=%d err=%u p1=%d p2=%d Y=[%u..%u] %.1f fps\n",
-				       decoded, is_idr ? "I" : (is_b ? "B" : "P"), poc, fnum, qp, hdr_bits,
-				       pout16[0], (int16_t)pout16[1], (int16_t)pout16[2],
-				       mn, mx,
-				       dt ? (decoded * 1000.0 / (double)dt) : 0.0);
-				fflush(stdout);
+				printf("frame=%d %s%s sl=%d slot=%d poc=%d fn=%d qp=%d wt=%d err=%u %.1f fps\n",
+				       decoded, is_idr ? "I" : (is_b ? "B" : "P"),
+				       (is_b && sl0->nal_ref_idc) ? "r" : "",
+				       au->nslices, cur, poc, sl0->frame_num, sl0->qp, sl0->has_wt,
+				       pout16[0], dt ? (decoded * 1000.0 / (double)dt) : 0.0);
 			}
 		} else {
-			fprintf(stderr, "timeout on frame %d (%s poc=%d fnum=%d)\n",
-				decoded, is_idr ? "I" : (is_b ? "B" : "P"), poc, fnum);
+			fprintf(stderr, "timeout on frame %d (%s sl=%d poc=%d fn=%d)\n",
+				decoded + 1, is_idr ? "I" : (is_b ? "B" : "P"),
+				au->nslices, poc, sl0->frame_num);
+			break;
 		}
 		if (max_frames > 0 && decoded >= max_frames)
 			break;
 	}
+
+	/* Flush remaining reordered frames at end of stream */
+	flush_all_output(&out, &dpb);
+	printf("Done: decoded=%d displayed=%d\n", decoded, out.disp_cnt);
+
+	if (dump_fd >= 0) close(dump_fd);
 
 	CM_PushEventWithSize_t ev2 = { .in = { b_start.out.host2mpcId, 0, 0, 2 } };
 	ioctl(ctrl_fd, CM_PUSHEVENTWITHSIZE, &ev2);
@@ -1593,6 +2426,8 @@ int main(int argc, char **argv)
 	b2r2_close(&b2r2);
 	close(ch_fd);
 	close(ctrl_fd);
+	free(aus);
+	free(nals);
 	free(bs);
 	return 0;
 }
