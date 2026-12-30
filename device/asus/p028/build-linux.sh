@@ -90,6 +90,13 @@ if ! grep -q mt8163-kpd "$KERNEL/drivers/input/keyboard/Makefile"; then
 		>> "$KERNEL/drivers/input/keyboard/Makefile"
 fi
 
+cp "$ROOT/soc/mediatek/mt8163/audio/mt8163-mic.c" \
+   "$KERNEL/drivers/soc/mediatek/"
+if ! grep -q mt8163-mic "$KERNEL/drivers/soc/mediatek/Makefile"; then
+	echo 'obj-$(CONFIG_ARCH_MEDIATEK) += mt8163-mic.o' \
+		>> "$KERNEL/drivers/soc/mediatek/Makefile"
+fi
+
 cp "$ROOT/global/drivers/net/wireless/mediatek-consys"/mt6739-wifi*.c \
    "$ROOT/global/drivers/net/wireless/mediatek-consys/mt6739-wifi.h" \
    "$KERNEL/drivers/net/wireless/mediatek/"

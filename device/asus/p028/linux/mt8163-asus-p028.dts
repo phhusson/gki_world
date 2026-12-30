@@ -114,6 +114,22 @@
 	linux,keymap = <0x00000073>; /* row 0, col 0 -> KEY_VOLUMEUP (115) */
 };
 
+&pio {
+	aud_pins_default: aud-pins-default {
+		pins-aud {
+			pinmux = <0x0701>, /* GPIO7 AUD_CLK_MOSI */
+				 <0x0801>, /* GPIO8 AUD_DAT_MISO */
+				 <0x0901>; /* GPIO9 AUD_DAT_MOSI */
+		};
+	};
+};
+
+&audiosys {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&aud_pins_default>;
+};
+
 &thermal {
 	status = "okay";
 };
