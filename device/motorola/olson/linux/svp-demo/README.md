@@ -41,10 +41,11 @@ LIBQCOM_DIR=/path/to/libqcom_wv \
 
 Required runtime files:
 
-- `/dev/tee0` from the out-of-tree `qseecom.ko` TEE driver built against
-  kernel patches `0010` + `0014`; userspace talks to it through the mainline
-  TEE ioctls (`TEE_IOC_OPEN_SESSION`, `TEE_IOC_INVOKE`,
-  `TEE_IOC_SUPPL_RECV/SEND`).
+- `/dev/tee0` (client) and `/dev/teepriv0` (supplicant) from the out-of-tree
+  `qseecom.ko` TEE driver built against kernel patches `0010` + `0014`;
+  userspace talks to it through the mainline TEE ioctls
+  (`TEE_IOC_OPEN_SESSION`, `TEE_IOC_INVOKE` on `/dev/tee0`;
+  `TEE_IOC_SUPPL_RECV/SEND` on `/dev/teepriv0`).
 - `/tmp/olson-widevine.qsee` (packed OLSON Widevine TA, extracted from modem
   firmware; not stored in this repository).
 - `/tmp/libqcom_wv.so` (built from `oss_wv`).

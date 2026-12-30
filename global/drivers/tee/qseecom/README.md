@@ -1,6 +1,7 @@
 # qseecom out-of-tree TEE driver
 
-`qseecom.c` is a standalone Linux TEE driver exposing `/dev/tee0` through the
+`qseecom.c` is a standalone Linux TEE driver exposing `/dev/tee0` as the client
+device and `/dev/teepriv0` as the privileged supplicant device through the
 mainline TEE subsystem (`tee_device_alloc()` / `tee_driver_ops`).  It wraps the
 in-kernel `qcom_scm` QSEECom transport helpers and uses the exported
 `fpc1020_tee_clk_enable()/fpc1020_tee_clk_disable()` hooks from the in-tree
@@ -28,8 +29,8 @@ All communication uses standard `/dev/tee0` ioctls:
     session's app ID is used, overriding the struct's `app_id` field.
   - Private function `0xffff0005` returns the QSEECom version in
     `param[0].u.value.a` (`VALUE_OUTPUT`).
-- `TEE_IOC_SUPPL_RECV` / `TEE_IOC_SUPPL_SEND` bridge QSEECom listener callbacks
-  (SFS, RPMB and GPFS) to a userspace supplicant:
+- `TEE_IOC_SUPPL_RECV` / `TEE_IOC_SUPPL_SEND` on `/dev/teepriv0` bridge QSEECom
+  listener callbacks (SFS, RPMB and GPFS) to a userspace supplicant:
   - `func` in the recv argument is the listener ID (`0x000a`, `0x2000` or
     `0x7000`).
   - A single `UBUF_OUTPUT` parameter carries the listener shared buffer.

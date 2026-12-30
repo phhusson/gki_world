@@ -83,6 +83,7 @@ struct qseecom_ctx {
 struct qseecom_dev {
 	struct device *dev;
 	struct tee_device *teedev;
+	struct tee_device *supp_teedev;
 	struct mutex listener_lock;
 	struct mutex supp_lock;
 	struct completion supp_ready;
@@ -783,6 +784,12 @@ static const struct tee_driver_ops qseecom_tee_ops = {
 	.open_session = qseecom_tee_open_session,
 	.close_session = qseecom_tee_close_session,
 	.invoke_func = qseecom_tee_invoke,
+};
+
+static const struct tee_driver_ops qseecom_supp_ops = {
+	.get_version = qseecom_tee_get_version,
+	.open = qseecom_tee_open,
+	.release = qseecom_tee_release,
 	.supp_recv = qseecom_tee_supp_recv,
 	.supp_send = qseecom_tee_supp_send,
 };
@@ -791,6 +798,13 @@ static const struct tee_desc qseecom_tee_desc = {
 	.name = "qseecom",
 	.ops = &qseecom_tee_ops,
 	.owner = THIS_MODULE,
+};
+
+static const struct tee_desc qseecom_supp_desc = {
+	.name = "qseecom-supp",
+	.ops = &qseecom_supp_ops,
+	.owner = THIS_MODULE,
+	.flags = TEE_DESC_PRIVILEGED,
 };
 
 static struct qseecom_dev *g_qseecom;
@@ -822,9 +836,19 @@ static int __init qseecom_init(void)
 		qsee->teedev = NULL;
 		goto err_put_pdev;
 	}
+	qsee->supp_teedev = tee_device_alloc(&qseecom_supp_desc, qsee->dev,
+					     NULL, qsee);
+	if (IS_ERR(qsee->supp_teedev)) {
+		ret = PTR_ERR(qsee->supp_teedev);
+		qsee->supp_teedev = NULL;
+		goto err_unreg_teedev;
+	}
 	ret = tee_device_register(qsee->teedev);
 	if (ret)
-		goto err_put_teedev;
+		goto err_unreg_supp_teedev;
+	ret = tee_device_register(qsee->supp_teedev);
+	if (ret)
+		goto err_unreg_teedev;
 
 	g_qseecom = qsee;
 	qcom_scm_qseecom_set_listener_cb(qseecom_lst_cb, qsee);
@@ -834,12 +858,14 @@ static int __init qseecom_init(void)
 					   QSEECOM_LST_RPMB_SB, NULL, NULL, NULL);
 	qcom_scm_qseecom_listener_register(QSEECOM_LST_GPFS,
 					   QSEECOM_LST_GPFS_SB, NULL, NULL, NULL);
-	pr_info("qseecom: TEE device %s ready\n", qsee->teedev->name);
+	pr_info("qseecom: TEE devices %s/%s ready\n",
+		qsee->teedev->name, qsee->supp_teedev->name);
 	return 0;
 
-err_put_teedev:
-	tee_device_put(qsee->teedev);
-	qsee->teedev = NULL;
+err_unreg_supp_teedev:
+	tee_device_unregister(qsee->supp_teedev);
+err_unreg_teedev:
+	tee_device_unregister(qsee->teedev);
 err_put_pdev:
 	platform_device_unregister(g_pdev);
 	g_pdev = NULL;
@@ -854,6 +880,7 @@ static void __exit qseecom_exit(void)
 
 	if (qsee) {
 		qcom_scm_qseecom_set_listener_cb(NULL, NULL);
+		tee_device_unregister(qsee->supp_teedev);
 		tee_device_unregister(qsee->teedev);
 		kfree(qsee);
 		g_qseecom = NULL;
