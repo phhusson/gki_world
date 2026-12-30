@@ -1,8 +1,8 @@
 diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
-index 236934a00..165131958 100644
+index 236934a..1651319 100644
 --- a/drivers/media/platform/qcom/venus/core.c
 +++ b/drivers/media/platform/qcom/venus/core.c
-@@ -425,9 +425,146 @@ static int venus_reserve_iova_region(struct device *dev, struct dma_iova_state *
+@@ -425,9 +425,146 @@ err_free_iova:
  	return ret;
  }
  
@@ -271,7 +271,7 @@ index 236934a00..165131958 100644
  MODULE_ALIAS("platform:qcom-venus");
  MODULE_DESCRIPTION("Qualcomm Venus video encoder and decoder driver");
 diff --git a/drivers/media/platform/qcom/venus/core.h b/drivers/media/platform/qcom/venus/core.h
-index 497e8f502..fe263c7b6 100644
+index 497e8f5..fe263c7 100644
 --- a/drivers/media/platform/qcom/venus/core.h
 +++ b/drivers/media/platform/qcom/venus/core.h
 @@ -34,6 +34,22 @@
@@ -322,7 +322,7 @@ index 497e8f502..fe263c7b6 100644
  	struct ida dpb_ids;
  };
 diff --git a/drivers/media/platform/qcom/venus/helpers.c b/drivers/media/platform/qcom/venus/helpers.c
-index 7f370caac..836154857 100644
+index 7f370ca..8361548 100644
 --- a/drivers/media/platform/qcom/venus/helpers.c
 +++ b/drivers/media/platform/qcom/venus/helpers.c
 @@ -29,6 +29,7 @@ enum dpb_buf_owner {
@@ -471,7 +471,7 @@ index 7f370caac..836154857 100644
  
  		list_del_init(&buf->list);
 diff --git a/drivers/media/platform/qcom/venus/helpers.h b/drivers/media/platform/qcom/venus/helpers.h
-index 358e4f39c..23cdb1f7a 100644
+index 358e4f3..23cdb1f 100644
 --- a/drivers/media/platform/qcom/venus/helpers.h
 +++ b/drivers/media/platform/qcom/venus/helpers.h
 @@ -10,8 +10,10 @@
@@ -486,7 +486,7 @@ index 358e4f39c..23cdb1f7a 100644
  					      unsigned int type, u32 idx);
  void venus_helper_change_dpb_owner(struct venus_inst *inst,
 diff --git a/drivers/media/platform/qcom/venus/hfi_cmds.c b/drivers/media/platform/qcom/venus/hfi_cmds.c
-index 3ae063094..57392b26a 100644
+index 3ae0630..57392b2 100644
 --- a/drivers/media/platform/qcom/venus/hfi_cmds.c
 +++ b/drivers/media/platform/qcom/venus/hfi_cmds.c
 @@ -507,6 +507,13 @@ static int pkt_session_set_property_1x(struct hfi_session_set_property_pkt *pkt,
@@ -504,7 +504,7 @@ index 3ae063094..57392b26a 100644
  		struct hfi_enable_picture *in = pdata, *en = prop_data;
  
 diff --git a/drivers/media/platform/qcom/venus/hfi_helper.h b/drivers/media/platform/qcom/venus/hfi_helper.h
-index f44059f19..a515c0a5b 100644
+index f44059f..a515c0a 100644
 --- a/drivers/media/platform/qcom/venus/hfi_helper.h
 +++ b/drivers/media/platform/qcom/venus/hfi_helper.h
 @@ -449,6 +449,7 @@
@@ -516,7 +516,7 @@ index f44059f19..a515c0a5b 100644
  #define HFI_PROPERTY_PARAM_WORK_ROUTE				0x1017
  
 diff --git a/drivers/media/platform/qcom/venus/vdec.c b/drivers/media/platform/qcom/venus/vdec.c
-index 27cb02442..900abeb24 100644
+index 27cb024..7222704 100644
 --- a/drivers/media/platform/qcom/venus/vdec.c
 +++ b/drivers/media/platform/qcom/venus/vdec.c
 @@ -689,8 +689,31 @@ static int vdec_set_properties(struct venus_inst *inst)
@@ -551,7 +551,7 @@ index 27cb02442..900abeb24 100644
  	if (ctr->post_loop_deb_mode) {
  		ptype = HFI_PROPERTY_CONFIG_VDEC_POST_LOOP_DEBLOCKER;
  		ret = hfi_session_set_property(inst, ptype, &en);
-@@ -923,6 +946,16 @@ static int vdec_queue_setup(struct vb2_queue *q,
+@@ -923,6 +946,26 @@ static int vdec_queue_setup(struct vb2_queue *q,
  	unsigned int in_num, out_num;
  	int ret = 0;
  
@@ -563,13 +563,23 @@ index 27cb02442..900abeb24 100644
 +		if (!dev)
 +			return -ENODEV;
 +		alloc_devs[0] = dev;
++		/*
++		 * Widevine DecryptCENC's secure output SG path checks the buffer
++		 * with a 32-bit STag range check, so keep bitstream buffers in
++		 * ZONE_DMA (<4GB).  They are CP-owned anyway (see arm-smmu-qcom),
++		 * so userspace must fill them through the TA rather than mmap.
++		 */
++		if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
++			q->gfp_flags |= GFP_DMA;
++			q->dma_attrs |= DMA_ATTR_FORCE_CONTIGUOUS;
++		}
 +	}
 +
  	if (*num_planes) {
  		unsigned int output_buf_size = venus_helper_get_opb_size(inst);
  
 diff --git a/drivers/media/platform/qcom/venus/vdec_ctrls.c b/drivers/media/platform/qcom/venus/vdec_ctrls.c
-index 36ed955b0..ad7f44812 100644
+index 36ed955..ad7f448 100644
 --- a/drivers/media/platform/qcom/venus/vdec_ctrls.c
 +++ b/drivers/media/platform/qcom/venus/vdec_ctrls.c
 @@ -10,6 +10,12 @@

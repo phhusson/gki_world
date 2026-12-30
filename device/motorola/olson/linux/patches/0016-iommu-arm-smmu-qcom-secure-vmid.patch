@@ -1,5 +1,5 @@
 diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
-index b6493e923..95ff57dcd 100644
+index b6493e9..81b1fe4 100644
 --- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
 +++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
 @@ -10,6 +10,7 @@
@@ -10,7 +10,7 @@ index b6493e923..95ff57dcd 100644
  
  #include "arm-smmu.h"
  #include "arm-smmu-qcom.h"
-@@ -399,6 +400,172 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
+@@ -399,6 +400,174 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
  	{ }
  };
  
@@ -121,17 +121,19 @@ index b6493e923..95ff57dcd 100644
 +static int qcom_smmu_secure_dma_map(struct arm_smmu_domain *smmu_domain,
 +				    phys_addr_t paddr, size_t size)
 +{
-+	int perm = QCOM_SCM_PERM_RW;
-+
-+	if (smmu_domain->secure_vmid == QCOM_SCM_VMID_CP_BITSTREAM)
-+		perm = QCOM_SCM_PERM_READ;
-+
-+	return qcom_smmu_secure_map(smmu_domain, paddr, size, perm);
++	/*
++	 * Secure DMA buffers are owned exclusively by the CP VMID.  This
++	 * includes the bitstream CB now that Widevine decrypts CENC directly
++	 * into a CP-owned lowmem buffer; only the SMMU page tables remain
++	 * shared HLOS RW + CP read.
++	 */
++	return qcom_smmu_secure_map(smmu_domain, paddr, size,
++				    QCOM_SCM_PERM_RW);
 +}
 +
 +static bool qcom_smmu_secure_dma_shared(struct arm_smmu_domain *smmu_domain)
 +{
-+	return smmu_domain->secure_vmid == QCOM_SCM_VMID_CP_BITSTREAM;
++	return false;
 +}
 +
 +static void qcom_smmu_secure_dma_unmap_phys(struct arm_smmu_domain *smmu_domain,
@@ -183,7 +185,7 @@ index b6493e923..95ff57dcd 100644
  static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
  		struct io_pgtable_cfg *pgtbl_cfg, struct device *dev)
  {
-@@ -406,6 +573,7 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
+@@ -406,6 +575,7 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
  	struct qcom_smmu *qsmmu = to_qcom_smmu(smmu);
  	const struct of_device_id *client_match;
  	int cbndx = smmu_domain->cfg.cbndx;
@@ -191,7 +193,7 @@ index b6493e923..95ff57dcd 100644
  
  	smmu_domain->cfg.flush_walk_prefer_tlbiasid = true;
  
-@@ -414,6 +582,16 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
+@@ -414,6 +584,16 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
  	if (client_match)
  		qcom_smmu_set_actlr_dev(dev, smmu, cbndx, client_match);
  
@@ -208,7 +210,7 @@ index b6493e923..95ff57dcd 100644
  	return 0;
  }
  
-@@ -583,6 +761,9 @@ static const struct arm_smmu_impl qcom_smmu_v2_impl = {
+@@ -583,6 +763,9 @@ static const struct arm_smmu_impl qcom_smmu_v2_impl = {
  	.def_domain_type = qcom_smmu_def_domain_type,
  	.write_s2cr = qcom_smmu_write_s2cr,
  	.tlb_sync = qcom_smmu_tlb_sync,
@@ -218,7 +220,7 @@ index b6493e923..95ff57dcd 100644
  };
  
  static const struct arm_smmu_impl qcom_smmu_500_impl = {
-@@ -592,6 +773,9 @@ static const struct arm_smmu_impl qcom_smmu_500_impl = {
+@@ -592,6 +775,9 @@ static const struct arm_smmu_impl qcom_smmu_500_impl = {
  	.reset = arm_mmu500_reset,
  	.write_s2cr = qcom_smmu_write_s2cr,
  	.tlb_sync = qcom_smmu_tlb_sync,
@@ -228,7 +230,7 @@ index b6493e923..95ff57dcd 100644
  #ifdef CONFIG_ARM_SMMU_QCOM_DEBUG
  	.context_fault = qcom_smmu_context_fault,
  	.context_fault_needs_threaded_irq = true,
-@@ -605,6 +789,9 @@ static const struct arm_smmu_impl sdm845_smmu_500_impl = {
+@@ -605,6 +791,9 @@ static const struct arm_smmu_impl sdm845_smmu_500_impl = {
  	.reset = qcom_sdm845_smmu500_reset,
  	.write_s2cr = qcom_smmu_write_s2cr,
  	.tlb_sync = qcom_smmu_tlb_sync,
@@ -239,7 +241,7 @@ index b6493e923..95ff57dcd 100644
  	.context_fault = qcom_smmu_context_fault,
  	.context_fault_needs_threaded_irq = true,
 diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.c b/drivers/iommu/arm/arm-smmu/arm-smmu.c
-index 1e218fbea..3611bdfc6 100644
+index 1e218fb..3611bdf 100644
 --- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
 +++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
 @@ -933,6 +933,7 @@ static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
@@ -304,7 +306,7 @@ index 1e218fbea..3611bdfc6 100644
  	ret = ops->unmap_pages(ops, iova, pgsize, pgcount, iotlb_gather);
  	arm_smmu_rpm_put(smmu);
 diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.h b/drivers/iommu/arm/arm-smmu/arm-smmu.h
-index 26d2e33cd..1ccaa0a1d 100644
+index 26d2e33..1ccaa0a 100644
 --- a/drivers/iommu/arm/arm-smmu/arm-smmu.h
 +++ b/drivers/iommu/arm/arm-smmu/arm-smmu.h
 @@ -382,6 +382,7 @@ struct arm_smmu_domain {
