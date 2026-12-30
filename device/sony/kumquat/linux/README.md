@@ -331,6 +331,28 @@ Cut 2.2 over `SDI1`) share a combo module:
         live UTC (`2026-12-28T22:47:18Z`).
       - Note: CG2900 is L1-only (`1575.42 MHz`) supporting GPS C/A and SBAS
         (`120..138`); GLONASS and Galileo E1 are not supported in hardware.
+- **Userspace virtual GNSS + PVT daemon (`global/drivers/gnss/ugnss` + `global/tools/gnss/gkiw_gnss_pvt.{c,h}` + `soc/stericsson/u8500/linux/gps/cg2900-gnss.c`)**:
+  - `ugnss.ko` (`/dev/ugnss` -> `/dev/gnssN`, `type=NMEA`) exposes a standard
+    Linux GNSS device node with non-blocking `UGNSS_EV_OPEN`/`UGNSS_EV_CLOSE`
+    power-gating notifications back to userspace.
+  - `cg2900-gnss` shares the zero-dependency Gauss-Newton WLS PVT + Doppler
+    velocity solver and NMEA-0183 formatter factored out of `mtk-gnss.c`.
+  - Per `lbsd` disassembly (`GPS_ME_dec_RMCH_U` `0x480f0`, `RHHC` `0x487da`,
+    `NKSVRT_JNR` `0x73442`, `0x4a5f2..0x4b666`), it decodes true `raw[2]=SNR`
+    / `raw[3]=JNR`, filters `snr >= 15 && jnr < snr`, verifies `|dopp| <= 6 kHz`
+    and `|dt_mod| <= 40 ms` plus `HOW_TOW` continuity, sends `COMD 4 1 4`
+    (High Sensitivity, ColdTTFF=4; transitioning to `COMD 4 0 4` at `>= 6` SVs),
+    and sends single batched `<= 1024 B` `{N}` + `{A}`/`{V}`/`{Z 'G'}`/`{Z 'S'}`
+    Doppler & coarse-position assistance bursts from preloaded RINEX 3.05
+    (`BRDC00WRD_S`) or live `SFCH` ephemeris.
+  - Live outdoor verification on `BX9030V0CX` (unplugged, `ugnss` -> `/dev/gnss0`):
+    - **Cold-start 3D GPS fix in ~85 s** (`5` clean SVs `PRN 3/14/17/19/22`,
+      SNR `30..35 dB-Hz`, `0` `hardware error 0x20` resets).
+    - Streamed valid 1 Hz NMEA-0183 straight out of `/dev/gnss0`, settling
+      rock-steady to `~4 m` horizontal and `37.0..47.0 m` MSL:
+      `$GNGGA,220710.000,4845.6724,N,00218.4365,E,1,04,6.49,39.0,M,56.6,M,,*41`
+      ..
+      `$GNGGA,220714.000,4845.6722,N,00218.4458,E,1,04,6.50,37.0,M,56.6,M,,*4C`.
 
 ## FM Radio (`CG2900` H:4 channel `0x08` -> `/dev/cg2900_fm` + `AB8500 IF1`)
 

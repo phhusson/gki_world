@@ -154,35 +154,48 @@ static int gps_decode_sf_words(const uint8_t data30[30], uint8_t prn,
 	if (out_sfid) *out_sfid = sfid;
 
 	if (sfid == 1) {
-		acc->week10 = (uint16_t)((w[2] >> 14) & 0x3ffu);
-		acc->health = (uint8_t)((w[2] >> 2) & 0x3fu);
-		acc->iodc   = (uint16_t)(((w[2] & 0x3u) << 8) | ((w[7] >> 16) & 0xffu));
-		acc->tgd    = (double)sign_ext(w[6] & 0xffu, 8) * pow2d(-31);
-		acc->toc    = (double)(w[7] & 0xffffu) * 16.0;
-		acc->af2    = (double)sign_ext((w[8] >> 16) & 0xffu, 8) * pow2d(-55);
-		acc->af1    = (double)sign_ext(w[8] & 0xffffu, 16) * pow2d(-43);
-		acc->af0    = (double)sign_ext((w[9] >> 2) & 0x3fffffu, 22) * pow2d(-31);
-		acc->have_sf1 = true;
+		uint16_t week10 = (uint16_t)((w[2] >> 14) & 0x3ffu);
+		uint8_t health  = (uint8_t)((w[2] >> 2) & 0x3fu);
+		uint16_t iodc   = (uint16_t)(((w[2] & 0x3u) << 8) | ((w[7] >> 16) & 0xffu));
+		double toc      = (double)(w[7] & 0xffffu) * 16.0;
+		if (toc >= SECS_PER_WEEK)
+			return -1;
+
+		acc->week10   = week10;
+		acc->health   = health;
+		acc->iodc     = iodc;
+		acc->tgd      = (double)sign_ext(w[6] & 0xffu, 8) * pow2d(-31);
+		acc->toc      = toc;
+		acc->af2      = (double)sign_ext((w[8] >> 16) & 0xffu, 8) * pow2d(-55);
+		acc->af1      = (double)sign_ext(w[8] & 0xffffu, 16) * pow2d(-43);
+		acc->af0      = (double)sign_ext((w[9] >> 2) & 0x3fffffu, 22) * pow2d(-31);
+		acc->have_sf1 = (health == 0);
 
 		uint32_t full_week = gps_unwrap_week(acc->week10, iono ? iono->leap_sec : GPS_LEAP_SECS);
-		if (out_week) *out_week = full_week;
+		if (out_week && health == 0) *out_week = full_week;
 		if (debug) {
 			fprintf(stderr, "[SF1] PRN%02u wk=%u hlth=%u iodc=%u toc=%.0f af0=%.3e af1=%.3e\n",
 				prn, full_week, acc->health, acc->iodc, acc->toc, acc->af0, acc->af1);
 		}
+		if (health != 0)
+			return -1;
 	} else if (sfid == 2) {
-		acc->iode2   = (uint8_t)((w[2] >> 16) & 0xffu);
-		acc->crs     = (double)sign_ext(w[2] & 0xffffu, 16) * pow2d(-5);
-		acc->delta_n = (double)sign_ext((w[3] >> 8) & 0xffffu, 16) * pow2d(-43) * GPS_PI;
-		uint32_t m0u = ((w[3] & 0xffu) << 24) | w[4];
-		acc->m0      = (double)(int32_t)m0u * pow2d(-31) * GPS_PI;
-		acc->cuc     = (double)sign_ext((w[5] >> 8) & 0xffffu, 16) * pow2d(-29);
-		uint32_t eu  = ((w[5] & 0xffu) << 24) | w[6];
-		acc->e       = (double)eu * pow2d(-33);
-		acc->cus     = (double)sign_ext((w[7] >> 8) & 0xffffu, 16) * pow2d(-29);
-		uint32_t sau = ((w[7] & 0xffu) << 24) | w[8];
-		acc->sqrt_a  = (double)sau * pow2d(-19);
-		acc->toe     = (double)((w[9] >> 8) & 0xffffu) * 16.0;
+		double toe = (double)((w[9] >> 8) & 0xffffu) * 16.0;
+		if (toe >= SECS_PER_WEEK)
+			return -1;
+
+		acc->iode2    = (uint8_t)((w[2] >> 16) & 0xffu);
+		acc->crs      = (double)sign_ext(w[2] & 0xffffu, 16) * pow2d(-5);
+		acc->delta_n  = (double)sign_ext((w[3] >> 8) & 0xffffu, 16) * pow2d(-43) * GPS_PI;
+		uint32_t m0u  = ((w[3] & 0xffu) << 24) | w[4];
+		acc->m0       = (double)(int32_t)m0u * pow2d(-31) * GPS_PI;
+		acc->cuc      = (double)sign_ext((w[5] >> 8) & 0xffffu, 16) * pow2d(-29);
+		uint32_t eu   = ((w[5] & 0xffu) << 24) | w[6];
+		acc->e        = (double)eu * pow2d(-33);
+		acc->cus      = (double)sign_ext((w[7] >> 8) & 0xffffu, 16) * pow2d(-29);
+		uint32_t sau  = ((w[7] & 0xffu) << 24) | w[8];
+		acc->sqrt_a   = (double)sau * pow2d(-19);
+		acc->toe      = toe;
 		acc->have_sf2 = true;
 
 		if (debug) {
@@ -1135,6 +1148,14 @@ static void solve_and_emit_epoch(solver_ctx_t *ctx)
 			p_lon = ctx->seed_lon;
 		}
 
+		double gsv_tow = ref_tow;
+		if (ref_idx < 0) {
+			int64_t gsec = (int64_t)utc_sec - GPS_EPOCH_UNIX + ctx->iono.leap_sec;
+			gsv_tow = fmod((double)gsec, SECS_PER_WEEK);
+			if (gsv_tow < 0.0)
+				gsv_tow += SECS_PER_WEEK;
+		}
+
 		int nmsg = (ctx->n_gsv + 3) / 4;
 		for (int m = 0; m < nmsg; m++) {
 			char line[160];
@@ -1146,7 +1167,7 @@ static void solve_and_emit_epoch(solver_ctx_t *ctx)
 				int el = 0, az = 0;
 				if (have_pos && ctx->ephs[sv].valid) {
 					sv_pos_t sp;
-					gkiw_gps_propagate_sv(&ctx->ephs[sv], ref_tow, &sp);
+					gkiw_gps_propagate_sv(&ctx->ephs[sv], gsv_tow, &sp);
 					if (sp.valid) {
 						gkiw_compute_el_az_doppler(rx_ecef, p_lat, p_lon, &sp);
 						el = (int)(sp.el_deg > 0 ? sp.el_deg : 0);
