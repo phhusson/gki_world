@@ -51,8 +51,9 @@ Required runtime files:
 - `/tmp/olson-widevine.qsee` (packed OLSON Widevine TA, extracted from modem
   firmware; not stored in this repository).
 - `/tmp/libqcom_wv.so` (built from `oss_wv`).
-- `/tmp/qcom-supplicant` (built from `oss_wv`), started as a standalone
-  daemon on `/dev/teepriv0` so it can serve the TA's GPFS/RPMB listener
+- `/tmp/qcom-supplicant` (built from `gki_world/global/drivers/tee/qseecom/`),
+  started as a standalone daemon on `/dev/teepriv0` so it can serve the TA's
+  GPFS/RPMB listener
   requests while the playback process only uses `/dev/tee0`.
 - A public staging test keybox, e.g. `/tmp/WidevineTestOnlyKeybox000.bin`.
   The demo installs it into RAM-only GPFS (`/tmp/wv_qcom_gpfs`) and never

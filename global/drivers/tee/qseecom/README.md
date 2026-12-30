@@ -33,7 +33,8 @@ All communication uses standard `/dev/tee0` ioctls:
     `param[0].u.value.a` (`VALUE_OUTPUT`).
 - `TEE_IOC_SUPPL_RECV` / `TEE_IOC_SUPPL_SEND` on `/dev/teepriv0` bridge QSEECom
   listener callbacks (SFS, RPMB and GPFS) to a userspace supplicant (for OLSON
-  playback this is the standalone `qcom-supplicant` from `oss_wv`):
+  playback this is the standalone `qcom_supplicant.c` and `qcom_supplicant.mk`
+  in this directory):
   - `func` in the recv argument is the listener ID (`0x000a`, `0x2000` or
     `0x7000`).
   - A single `UBUF_OUTPUT` parameter carries the listener shared buffer.
@@ -53,3 +54,9 @@ make -C /path/to/kernel ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
 
 Load with `insmod qseecom.ko`.  The OLSON `linux/build-linux.sh` builds it and
 includes it in the initramfs; `linux/boot.sh` loads it at boot.
+
+The standalone userspace supplicant is built separately from the kernel module:
+
+```sh
+make -f qcom_supplicant.mk CROSS_COMPILE=aarch64-linux-musl-
+```
