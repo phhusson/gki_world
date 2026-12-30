@@ -1693,6 +1693,13 @@ Verified live on SM-G970F (`RF8M40550Q`, `beyond0lte-6.18`):
         **`decon2_fps=61`** (`err=0`, `int=0x3000`, `eint=0`, `mapi=0`).
       - Live-verified visually by writing `/dev/urandom` to `/dev/fb1`
         (static on top half of the glasses, black below).
+      - **Auto-HPD (`max77705-usbc` → `exynos9820_dp_hpd_notify`)**: wired
+        `DP_CONFIGURE` (150ms settle, passing CC orientation and Pin C/D lane
+        count) and detach to `drm_kms_helper_hotplug_event()`. Verified live
+        on initial plug-in (`card1-DP-1` → `connected`, `/dev/fb1` created
+        246 ms after `DP CONFIGURE`) and unplug/replug (`dp_drm_stop_hw()` on
+        detach and before `dp_train_link()`, re-locking in 34 µs and returning
+        at `decon2_fps=62`, `mapi=0`, `err=0`).
   - **VIA `2109` USB-C HDMI dock (`DP caps=0x00000c05`, C+D):**
     - `PDO2: 9000 mV / 1780 mA [selected]` with external PD power.
     - Preferring Pin C (`0x04`) stopped the repeating `pd=0x90` IRQ loop.

@@ -747,6 +747,15 @@ static void max77705_usbc_send_dp_enter_mode(struct max77705_usbc *usbc)
 		dev_info(usbc->dev, "sent DP ENTER_MODE (0xFF01 obj1)\n");
 }
 
+#if IS_ENABLED(CONFIG_DRM_EXYNOS9820_DP)
+extern void exynos9820_dp_hpd_notify(bool connected, unsigned int sbu_sel,
+				     unsigned int lanes);
+#else
+static inline void exynos9820_dp_hpd_notify(bool connected,
+					    unsigned int sbu_sel,
+					    unsigned int lanes) {}
+#endif
+
 static void max77705_usbc_send_dp_configure(struct max77705_usbc *usbc, u8 pin_mask)
 {
 	/* byte_data: Num_Of_VDO=2, Cmd_Type=ACK(1); vdm_header: 0xFF018111;
@@ -757,13 +766,20 @@ static void max77705_usbc_send_dp_configure(struct max77705_usbc *usbc, u8 pin_m
 
 	ret = max77705_usbc_opcode_cmd(usbc, MAX77705_OPCODE_VDM_SET_REQ,
 				       req, sizeof(req), NULL, 0);
-	if (ret)
+	if (ret) {
 		dev_warn(usbc->dev, "failed to send DP CONFIGURE (pin=0x%02x): %d\n",
 			 pin_mask, ret);
-	else
-		dev_info(usbc->dev, "sent DP CONFIGURE (pin=0x%02x %s)\n",
-			 pin_mask, pin_mask == 0x08 ? "D (2-lane+USB3)" :
-			 pin_mask == 0x04 ? "C (4-lane)" : "other");
+		return;
+	}
+
+	dev_info(usbc->dev, "sent DP CONFIGURE (pin=0x%02x %s)\n",
+		 pin_mask, pin_mask == 0x08 ? "D (2-lane+USB3)" :
+		 pin_mask == 0x04 ? "C (4-lane)" : "other");
+
+	msleep(150);
+	exynos9820_dp_hpd_notify(true,
+				 usbc->current_orient == TYPEC_ORIENTATION_REVERSE,
+				 pin_mask == 0x08 ? 2 : 4);
 }
 
 static void max77705_usbc_parse_dp_status(struct max77705_usbc *usbc,
@@ -919,6 +935,8 @@ static void max77705_usbc_state_work(struct work_struct *work)
 	max77705_usbc_sync_state(usbc, false);
 
 	if (!usbc->attached) {
+		if (usbc->dp_active || usbc->dp_configured)
+			exynos9820_dp_hpd_notify(false, 0, 4);
 		usbc->dp_vdm_sent = false;
 		usbc->dp_configured = false;
 		usbc->dp_pin_assignment = 0;
