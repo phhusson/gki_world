@@ -1,0 +1,167 @@
+# CG2900 / Catena Cobra FM DSP Firmware Analysis
+
+Factual static analysis of the ST-Ericsson CG2900 (and CG2910) FM radio DSP
+firmware files pulled from Sony Xperia U (`kumquat`, CG2900 PG2 `0x0200 0x0000`).
+
+> [!NOTE]
+> Unlike the CG2900 GPS core (masked CEVA-Teak ROM + `{D1}`/`{D6}` RAM patch),
+> the CG2900 PG2 FM subsystem runs a **100% RAM-loaded 48-bit VLIW DSP image**
+> (`R2c.2_SoC2v06_Cobra_FM_SOC2_prog.fw`, 8,147 instructions) plus a separate
+> Q15 filter/LUT coefficient image (`R2c.2_SoC2v06_Cobra_FM_SOC2_coef.fw`, 1,558
+> words) designed by **Catena** (Catena Radio Design / Catena DSP, "Cobra"
+> configurable 48-bit VLIW DSP core).
+
+## 1. Firmware Files & Container Format
+
+### 1.1 Files Observed on `kumquat` (`/system/etc/firmware/`)
+
+| File | Size | `type` | `crc16` | Payload | Role |
+| --- | ---: | ---: | --- | --- | --- |
+| `R2c.2_SoC2v06_Cobra_FM_SOC2_prog.fw` | 48,890 B | `0x0004` | `0x6c26` | 48,882 B (`8,147 × 6 B`) | **Complete** CG2900 PG2 FM 48-bit VLIW program RAM (`P:0x0000..0x1fd2`) |
+| `R2c.2_SoC2v06_Cobra_FM_SOC2_coef.fw` | 3,124 B | `0x0005` | `0x32a1` | 3,116 B (`1,558 × 2 B`) | CG2900 PG2 Q15 FIR filter taps & sine/LUT tables (`D:0x1000..0x1615`) |
+| `FM_FW_CG2910_1_0_P1_4_prog.fw` | 7,502 B | `0x0009` | `0x3fa2` | 7,494 B (`1,249 × 6 B`) | CG2910 FM ROM patch (same 48-bit VLIW ISA; calls/jumps into CG2910 ROM `0x3080..0x33c5`) |
+| `FM_FW_CG2910_1_0_P1_4_lut.fw` | 264 B | `0x000a` | `0x8444` | 256 B (`128 × 2 B`) | CG2910 sorted 128-entry ROM breakpoint/patch address LUT (`0x4044..0x6xxx`) |
+
+### 1.2 Verified 8-Byte Binary Header
+
+All four `.fw` files share the same little-endian header:
+
+```c
+struct cobra_fm_fw_hdr {
+    uint16_t type;    /* 4=CG2900 prog, 5=CG2900 coef, 9=CG2910 prog, 10=CG2910 LUT */
+    uint16_t crc16;   /* CRC-16/CCITT-FALSE (poly=0x1021, init=0xFFFF) over file[4..] */
+    uint32_t length;  /* file_size - 4 (byte length of file[4..], including this field) */
+};
+```
+
+Verified exact CRC-16/CCITT-FALSE match over `file[4..]` on both `coef.fw`
+(`0x32a1`) and `lut.fw` (`0x8444`).
+
+Uploaded over HCI H:4 channel `0x08` via `FM_CATENA_OPCODE` (`0xFE`),
+`FM_WRITE` (`0x00`), `FM_FN_FW_DOWNLOAD` (`0x30`) in 250-byte blocks (see
+`soc/stericsson/u8500/linux/fm/cg2900-fm-ctl.c`).
+
+## 2. Catena Cobra 48-Bit VLIW ISA
+
+Each instruction is **48 bits = three little-endian 16-bit slots `(w0, w1, w2)`**
+(word-indexed: `P:0x0000..0x1fd2` in `Cobra_FM_SOC2_prog.fw`).
+
+### 2.1 Slot Organization & VLIW Parallelism
+
+- **All-NOP word:** `f000 7000 f000` (`w0=0xf000`, `w1=0x7000`, `w2=0xf000`).
+- **Register file:** 16 registers (`r0..r15`):
+  - `r0..r7`: general-purpose / data / argument / return registers (`r0` holds
+    command response header on return).
+  - `r8..r15`: pointer / address registers (base pointers for load/store).
+- **16-bit immediate borrowing:**
+  - `w2 = 0x6000..0x600f` loads `r(w2 & 0xf) = w1`, freeing `w0` for a parallel
+    ALU/load/store op.
+  - `w1 = 0x6000..0x600f` loads `r(w1 & 0xf) = w0`, freeing `w2` for a parallel
+    branch/call/return op.
+- **Dual load/store pipeline:** `0x2000..0x2fff` (load) and `0x3000..0x3fff`
+  (store) execute in **either `w0` or `w1` (and occasionally `w2`)** in parallel.
+
+### 2.2 Decoded Instruction Encodings
+
+| Slot | Encoding | Semantics | Confidence |
+| --- | --- | --- | --- |
+| `w0` / `w2` | `f000` | Slot NOP | Verified |
+| `w1` | `7000` | Slot NOP | Verified |
+| `w1` or `w2` | `600<r4>` | `mov #<prev_slot>, r<r4>` (16-bit immediate load into `r0..r15`) | Verified |
+| `w0` / `w1` | `0010 <off5><base3><reg4>` (`2xxx`) | `ld r<reg4>, [r(8+base3) + off5]` (`off5 = 0..31`) | Verified |
+| `w0` / `w1` | `0011 <off5><base3><reg4>` (`3xxx`) | `st [r(8+base3) + off5], r<reg4>` (`off5 = 0..31`) | Verified |
+| `w2` | `8<s12>` (`8000..8fff`) | `br PC + 1 + sign_ext_12(s12)` (unconditional relative branch) | Verified |
+| `w2` | `9<c2><s10>` (`9000..9fff`) | `br.<cond> PC + 1 + sign_ext_10(s10)` (2-bit cond in `[11:10]`) | Verified |
+| `w2` | `a<s12>` (`a000..afff`) | `call PC + 1 + sign_ext_12(s12)` (relative call; also used to call per-module 1-word `d008` stub hooks) | Verified |
+| `w2` | `c<...>` (`c006`, `c012`, `c016`, `c883`, `c887`) | Zero-overhead hardware loop / repeat (e.g., `c012` = 18-cycle wait, `c016` = 22-tap FIR loop at `0x0ef9`, `c887` = 8-sample FIFO loop) | High |
+| `w2` | `d080` (target in `w1`) | `jmp <w1>` (116/116 targets `< 0x1fd3`) | Verified |
+| `w2` | `d280` (target in `w1`) | `call <w1>` (659/659 targets `< 0x1fd3`) | Verified |
+| `w2` | `d180`/`d380`/`d580`/`d780` (`w1`) | Conditional absolute `jmp`/`call <w1>` (100% targets `< 0x1fd3`) | High |
+| `w2` | `d008` | `ret` (557×) | Verified |
+| `w2` | `d009`/`d409`/`d809`/`dc09` | Conditional `ret` (2-bit cond in `[11:10]`) | High |
+| `w2` | `d070` | `reti` (follows full `r0..r9, r15` restore at `0x09fc..0x0a0a`) | High |
+
+### 2.3 Verified Idioms
+
+- **Boot RAM BIST/clear (`0x0a1b..0x0a26`):** loads `0xDEAD` into `r0` and
+  `0xBABE` into `r1`, calling `0x0a23` twice via `a005`/`a003` over
+  `D:0x0000..0x07ff` (`len = 0x0800`) and `D:0x1680..0x17ff` (`len = 0x0180`).
+- **1-cycle hardware FIR MAC loop (`0x0ef8..0x0eff`):** called from
+  `0x0eee`/`0x0ef2`/`0x0ef6` with Q15 scaling `0x7000`, executes `c016` (22
+  taps) with dual data/coefficient post-increment fetches (`0811 0800`) and MAC
+  (`a009`).
+- **Top-level scheduler (`0x0000..0x0029`):** branches on boot vs. run state
+  (`0001: 9014 -> 0016`) to execute 14 module init calls (`0007..0014`) or 14
+  per-tick module run calls (`0018..0025`).
+
+## 3. Data-Space (`D:`) & Hardware MMIO Map
+
+| `D:` Range | Size | Classification | Notes |
+| --- | --- | --- | --- |
+| `0x0000..0x07ff` | 2,048 words | **Main Data RAM** | Tested/initialized at boot (`0x0a1c`, `0xDEAD`/`0xBABE`). Holds module state structs (`0x01e8`, `0x0245`, `0x0271`, `0x02e3`, `0x06ed`, `0x0749`, `0x07a9`, `0x07ba..0x07c3`). |
+| `0x0800..0x09ff` | 512 words | **Hardware MMIO & Host Mailbox** | Detailed below (`71` distinct base addresses referenced). |
+| `0x1000..0x1615` | 1,558 words | **Coefficient RAM (`coef.fw`)** | Confirmed by direct pointer matches: e.g., `D:0x1018` = 8-tap FIR at word `0x018` of `coef.fw`, `D:0x147d` = 30-tap half-band FIR at word `0x47d` of `coef.fw`. |
+| `0x1680..0x17ff` | 384 words | **Secondary Data RAM** | Tested/initialized at boot (`0x0a1e`, `len = 0x0180`). |
+
+### 3.1 Hardware MMIO Blocks (`D:0x0800..0x09ff`)
+
+| `D:` Block | Observed Role | Evidence |
+| --- | --- | --- |
+| `0x0840..0x0843` | **Hardware CORDIC / Divider Coprocessor** | Written `+0`, `+1`, `+3` (mode `0x0902` + 18-cycle loop `c012` for PLL division at `0x0452..0x0472`, result read at `+2`; mode `0x0501` in FM RX I/Q demod loop `0x0e2a..0x0e44`, results read at `+0`/`+1`). |
+| `0x0844..0x0847` | Status / Auxiliary HW Block | Polled at `+3` (`0x1c9d`). |
+| `0x0850..0x085f` | **RDS / Data Hardware Block** | Used by both FM RX RDS (`Mod 8`, `0x0b80..0x0c47`) and FM TX RDS (`Mod 12`, `0x14c1`). |
+| `0x0864`, `0x0878..0x087b` | **Interrupt / Sleep / Core Control** | Set/cleared at `0x0a27..0x0a45` right above the ISR table (`0x0a47..0x0a55`). |
+| `0x0891..0x089d`, `0x08c0..0x08c7` | **RF / Analog Frontend / Synth Control** | Driven by `Mod 1` (`0x04ba..0x04e5`) and FM RX baseband (`0x0fb9..0x10ff`). |
+| `0x08a0..0x08a9` | **FM TX / Chip ID Registers** | `0x08a6..0x08a7` used by `Mod 10` (`FMT_RP`); `0x08a8..0x08a9` read by `CMD_GEN_GET_VERSION` (`0x085b`). |
+| `0x08e0..0x08eb` | **Baseband IF / I-Q Sample FIFOs** | `0x08e5` popped 8× in `c887` loop (`0x0e1f..0x0e26`), `0x08e2` popped 4× (`0x0e34..0x0e39`) and pushed 8× in both FM RX (`0x0e5b..0x0e60`) and FM TX (`0x145e..0x1464`, with `0x08e0` trigger). |
+| `0x0908..0x0927` | **Host HCI Command / Response Mailbox** | `[0x0908+0]` = rsp header `(cmd_id<<3)\|nparams`, `[0x0908+1..7]` = rsp params, `0x0910` = IRQ/event reg, `[0x0908+0x18]` (`0x0920`) = cmd header, `0x0921..` = cmd params. |
+| `0x0940..0x097f` | **RF / PLL / Clock / Chip-Rev Registers** | `0x0941..0x095d` & `0x0970` used heavily by `Mod 1` RF/PLL & `Mod 11`; `0x097f` read by `CMD_GEN_GET_VERSION` (`0x085c`). |
+| `0x098c`, `0x09cc` | **Audio Port / I2S / SRC DMA Banks** | `0x098c` (`+0..+0x14`) & `0x09cc` (`+0..+0x17`) driven by `Mod 7` (`AUP`) and `Mod 11` (Group 6). |
+
+## 4. Coefficient RAM Contents (`R2c.2_SoC2v06_Cobra_FM_SOC2_coef.fw`)
+
+1,558 signed 16-bit Q15 words loaded at `D:0x1000..0x1615`:
+
+- **Symmetric Linear-Phase FIR Filters (Q15, `sum ≈ 32768`):**
+  - `0x000` (`D:0x1000`, 24 taps, `sum = 32772`): low-pass / channel filter
+  - `0x018` (`D:0x1018`, 8 taps, `sum = 32728`): decimation/interpolation LPF
+  - `0x020` (`D:0x1020`, 16 taps), `0x030` (`D:0x1030`, 16 taps), `0x050` (`D:0x1050`, 16 taps)
+  - `0x471` (`D:0x1471`, 12 taps, `sum = 32766`): half-band / stereo filter (alternating signs)
+  - `0x47d` (`D:0x147d`, 30 taps, `sum = 32768`): sharp half-band / IF channel filter
+- **64-Point Sine / Cosine LUT (`0x4df..0x55f`):** Q15 `sin(2πk/64) * 32767`
+  (`0, 3222, 6412, 9540, 12574, 15487, 18248, 20833, 23215, ...`) for 19 kHz
+  pilot / 38 kHz stereo / 57 kHz RDS NCO synthesis and demodulation.
+
+## 5. Host Command Dispatcher (`P:0x0840..0x09ee`, 138 Commands)
+
+The firmware implements **138 commands** across 6 groups (compared to ~55
+defined in the stock Linux header `cg2900_fm_driver.h`). Command word encoding
+is `(cmd_id << 3) | nparams`, with `cmd_id & 7` selecting the group:
+
+| Group | `cmd_id & 7` | Count | Subsystem | Highlights |
+| --- | ---: | ---: | --- | --- |
+| `GEN` | `1` | 20 | General / System | `0x00c1` `GET_VERSION` (`0x085b..0x0868`, returns 7 words incl. HW regs `0x08a8`/`0x097f` and constants `0x0104, 0x8002, 0xc206, 0x0008, 0x0012`); **`0x00e1` `GET_REGISTER_VALUE`** (`0x0869..0x086c`, reads any 16-bit `D:` address `[param0]`); **`0x0101` `SET_REGISTER_VALUE`** (`0x086d..0x086f`, writes `[param0] = param1`); plus 9 undocumented `0x0181..0x0341` commands. |
+| `AUP` | `2` | 16 | Audio Processing | Volume, balance, mute, BT/Ext audio routing (`0x071b..0x07aa`). |
+| `FMR` | `3` | 53 | FM Receiver | Band/grid, tune/search/scan/block-scan (`0x0683`/`0x06a3`), RSSI/state, stereo blending, deemphasis, RDS buffer (`0x0b14..0x0b79`), antenna (`0x0663`), plus ~25 extra commands. |
+| `FMT` | `4` | 25 | FM Transmitter | Full FM TX support (band/grid, tune, PA control/mode, pilot & RDS deviation, preemphasis, limiter, TX RDS buffer). |
+| *(Group 6)* | `6` | 13 | Audio / SRC / Limiter *(undocumented in driver)* | `0x0046..0x01e6`, handlers at `0x0039..0x0162` touching `0x01e8`/`0x0216` structs, `D:0x0942`, and `D:0x098c`. |
+| `TST` | `7` | 11 | Test / Diagnostics | `0x0027`/`0x0047`/`0x0067` test tone (`0x1f04..0x1f19`), plus 8 undocumented `0x0087..0x0167` test commands (`0x1ac0..0x1ad8`, `0x1b87`, `0x1a62`). |
+
+## 6. 14 Main-Loop DSP Modules (`0x0007..0x0014` Init / `0x0018..0x0025` Run)
+
+| Mod | Init PC | Run PC | Identified Role |
+| ---: | --- | --- | --- |
+| 0 | `0x1b10` | `0x1b0d` | Tuner / Channel & Band (`FMR_TN`/`FMT_TN`/`SP_TUNE`) |
+| 1 | `0x022a` | `0x024b` | Analog RF / PLL / Synth Control (`0x0840`, `0x0892..0x089d`, `0x0941..0x0970`) |
+| 2 | `0x152b` | `0x152f` | Search / Scan state (`0x06e3`) |
+| 3 | `0x15e6` | `0x1604` | Seek / AF / Block Scan engine (`0x06ed..0x0738`) |
+| 4 | `0x07ed` | `0x07f1` | Auxiliary control (`0x0068`, `0x006b`) |
+| 5 | `0x133e` | `0x1340` | Auxiliary state (`0x007f`) |
+| 6 | `0x0d27` | `0x0d2e` | **FM RX Baseband / IF Demod / Stereo / RSSI** (`0x0840` CORDIC, `0x08e2`/`0x08e5` I-Q FIFOs, `0x0ef8` FIR) |
+| 7 | `0x070c` | `0x070f` | Audio Processing (`AUP`, `0x098c`/`0x09cc`) |
+| 8 | `0x0b02` | `0x0b10` | FM RX RDS Data Processor (`FMR_DP`, `0x0850`/`0x085c`) |
+| 9 | `0x147e` | `0x147e` | FM TX Audio/Baseband (`0x0667`, `0x14b9`) |
+| 10 | `0x1369` | `0x1371` | FM TX Stereo / Pilot / RDS Modulator (`FMT_RP`, `0x08a6`) |
+| 11 | `0x002a` | `0x002d` | Group 6 Audio / SRC / Limiter (`0x01e8`, `0x0942`, `0x098c`) |
+| 12 | `0x14c1` | `0x14ca` | FM TX RDS Buffer (`FMT_DP`, `0x085c`) |
+| 13 | `0x0aa9` | `0x0aab` | System / Power / Mode helper |
