@@ -1,5 +1,5 @@
 diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
-index 01b9ed4..322c3dc 100644
+index 226265b31..0ffef9460 100644
 --- a/drivers/firmware/qcom/qcom_scm.c
 +++ b/drivers/firmware/qcom/qcom_scm.c
 @@ -29,9 +29,13 @@
@@ -16,8 +16,16 @@ index 01b9ed4..322c3dc 100644
  #include "qcom_scm.h"
  #include "qcom_tzmem.h"
  
-@@ -115,6 +119,10 @@ enum qcom_scm_qseecom_tz_cmd_app {
- 	QSEECOM_TZ_CMD_APP_START		= 1,
+@@ -107,12 +111,18 @@ enum qcom_scm_qseecom_tz_owner {
+ enum qcom_scm_qseecom_tz_svc {
+ 	QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER	= 0,
+ 	QSEECOM_TZ_SVC_APP_MGR			= 1,
++	QSEECOM_TZ_SVC_LISTENER			= 2,
+ 	QSEECOM_TZ_SVC_INFO			= 6,
+ };
+ 
+ enum qcom_scm_qseecom_tz_cmd_app {
++	QSEECOM_TZ_CMD_APP_START		= 1,
  	QSEECOM_TZ_CMD_APP_SEND			= 1,
  	QSEECOM_TZ_CMD_APP_LOOKUP		= 3,
 +	/* OLSON vendor: TZ_APP_QSAPP_SEND_DATA_WITH_WHITELIST_ID (func 6, 7 args).
@@ -27,10 +35,55 @@ index 01b9ed4..322c3dc 100644
  };
  
  enum qcom_scm_qseecom_tz_cmd_info {
-@@ -2007,6 +2015,50 @@ void qcom_scm_qseecom_set_listener_cb(qcom_scm_listener_cb cb, void *ctx)
- }
- EXPORT_SYMBOL_GPL(qcom_scm_qseecom_set_listener_cb);
+@@ -1878,15 +1888,9 @@ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
+ 	}
  
+ 	/*
+-	 * TODO: Handle incomplete and blocked calls:
+-	 *
+-	 * Incomplete and blocked calls are not supported yet. Some devices
+-	 * and/or commands require those, some don't. Let's warn about them
+-	 * prominently in case someone attempts to try these commands with a
+-	 * device/command combination that isn't supported yet.
++	 * INCOMPLETE and BLOCKED_ON_LISTENER results are handled by the
++	 * listener callback loop in qcom_scm_qseecom_process_blocked().
+ 	 */
+-	WARN_ON(res->result == QSEECOM_RESULT_INCOMPLETE);
+-	WARN_ON(res->result == QSEECOM_RESULT_BLOCKED_ON_LISTENER);
+ 
+ 	return 0;
+ }
+@@ -1900,7 +1904,7 @@ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
+  *
+  * Return: Zero on success, nonzero on failure.
+  */
+-static int qcom_scm_qseecom_get_version(u32 *version)
++int qcom_scm_qseecom_get_version(u32 *version)
+ {
+ 	struct qcom_scm_desc desc = {};
+ 	struct qcom_scm_qseecom_resp res = {};
+@@ -1920,6 +1924,7 @@ static int qcom_scm_qseecom_get_version(u32 *version)
+ 	*version = res.result;
+ 	return 0;
+ }
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_get_version);
+ 
+ /**
+  * qcom_scm_qseecom_app_get_id() - Query the app ID for a given QSEE app name.
+@@ -1994,6 +1999,60 @@ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
+  *
+  * Return: Zero on success, nonzero on failure.
+  */
++static qcom_scm_listener_cb qseecom_lst_cb;
++static void *qseecom_lst_ctx;
++
++void qcom_scm_qseecom_set_listener_cb(qcom_scm_listener_cb cb, void *ctx)
++{
++	qseecom_lst_cb = cb;
++	qseecom_lst_ctx = ctx;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_set_listener_cb);
++
 +/*
 + * Handle QSEOS_RESULT_INCOMPLETE / QSEECOM_RESULT_BLOCKED_ON_LISTENER: drive the
 + * registered listener callback (if any) against the shared listener buffer at
@@ -78,105 +131,163 @@ index 01b9ed4..322c3dc 100644
  int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
  			      void *rsp, size_t rsp_size)
  {
-@@ -2034,40 +2086,8 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+@@ -2020,6 +2079,10 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+ 
  	status = qcom_scm_qseecom_call(&desc, &res);
  
- 	if (!status && (res.result == QSEECOM_RESULT_INCOMPLETE ||
--			res.result == QSEECOM_RESULT_BLOCKED_ON_LISTENER)) {
--		void *lbuf = memremap(0x9f600000, 0x7000, MEMREMAP_WC);
--		struct qcom_scm_desc rdesc;
--		struct qcom_scm_qseecom_resp rres;
--		int i, cb_ret;
--
--		for (i = 0; i < 64 && (res.result == QSEECOM_RESULT_INCOMPLETE ||
--				       res.result == QSEECOM_RESULT_BLOCKED_ON_LISTENER); i++) {
--			rmb();
--			cb_ret = -1;
--			if (lbuf && qseecom_lst_cb)
--				cb_ret = qseecom_lst_cb((u32)res.data, lbuf,
--							0x7000, qseecom_lst_ctx);
--			else
--				pr_info("qseecom: lst[%d] no cb id=0x%llx\n",
--					i, (unsigned long long)res.data);
--			wmb();
--
--			memset(&rdesc, 0, sizeof(rdesc));
--			memset(&rres, 0, sizeof(rres));
--			rdesc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
--			rdesc.svc = QSEECOM_TZ_SVC_LISTENER;
--			rdesc.cmd = 3; /* TZ_OS_LISTENER_RESPONSE_HANDLER_ID */
--			rdesc.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_VAL, QCOM_SCM_VAL);
--			rdesc.args[0] = res.data;
--			rdesc.args[1] = (u32)cb_ret;
--			status = qcom_scm_qseecom_call(&rdesc, &rres);
--			if (status)
--				break;
--			res = rres;
--		}
--		if (lbuf)
--			memunmap(lbuf);
--	}
++	if (!status && (res.result == QSEECOM_RESULT_INCOMPLETE ||
 +			res.result == QSEECOM_RESULT_BLOCKED_ON_LISTENER))
 +		status = qcom_scm_qseecom_process_blocked(&res);
- 
++
  	if (status)
  		return status;
-@@ -2164,7 +2184,6 @@ int qcom_scm_qseecom_app_send_shm_buf(u32 app_id, void *shm, size_t shm_size,
- 	const phys_addr_t shm_base = 0x9f400000;
- 	int status;
- 	void *shm_buf;
--	u32 shm_phys;
  
- 	if (!__scm || !shm || !shm_size || shm_size > 0x400000 ||
- 	    !req_size || !rsp || !rsp_size || req_size < sizeof(u64))
-@@ -2174,8 +2193,12 @@ int qcom_scm_qseecom_app_send_shm_buf(u32 app_id, void *shm, size_t shm_size,
- 	if (!shm_buf)
- 		return -ENOMEM;
- 
-+	/* Send the full shm content as the request buffer so the TA receives
-+	 * a normal command buffer (not just an 8-byte SHM header).  The shared
-+	 * memory region at 0x9f400000 remains accessible to the TA for
-+	 * input/output data referenced by physical address. */
- 	void *req_buf __free(qcom_tzmem) = qcom_tzmem_alloc(__scm->mempool,
--							    req_size, GFP_KERNEL);
-+							    shm_size, GFP_KERNEL);
- 	if (!req_buf) {
- 		memunmap(shm_buf);
- 		return -ENOMEM;
-@@ -2189,18 +2212,12 @@ int qcom_scm_qseecom_app_send_shm_buf(u32 app_id, void *shm, size_t shm_size,
- 	}
- 
- 	memcpy(shm_buf, shm, shm_size);
--	memset(req_buf, 0, req_size);
-+	memcpy(req_buf, shm, shm_size);
- 	memset(rsp_buf, 0, rsp_size);
- 
--	shm_phys = (u32)shm_base;
--	{
--		u32 hdr[2] = { (u32)shm_size, shm_phys };
--
--		memcpy(req_buf, hdr, sizeof(hdr));
--	}
- 	wmb();
- 
--	status = qcom_scm_qseecom_app_send(app_id, req_buf, req_size,
-+	status = qcom_scm_qseecom_app_send(app_id, req_buf, shm_size,
- 					   rsp_buf, rsp_size);
- 	rmb();
- 	if (!status) {
-@@ -2208,7 +2225,7 @@ int qcom_scm_qseecom_app_send_shm_buf(u32 app_id, void *shm, size_t shm_size,
- 		memcpy(rsp, rsp_buf, rsp_size);
- 	}
- 	pr_debug("qseecom: send_shm app=%u shm=0x%x(0x%zx) status=%d rsp0=%d\n",
--		 app_id, shm_phys, shm_size, status,
-+		 app_id, (u32)shm_base, shm_size, status,
- 		 (!status && rsp_size >= 4) ? *(s32 *)rsp : 0);
- 
- 	memunmap(shm_buf);
-@@ -2216,6 +2233,544 @@ int qcom_scm_qseecom_app_send_shm_buf(u32 app_id, void *shm, size_t shm_size,
+@@ -2030,6 +2093,733 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
  }
- EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send_shm_buf);
+ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send);
  
++int qcom_scm_qseecom_app_start_buf(const void *img_data, size_t mdt_len,
++				   size_t img_len, u32 *app_id,
++				   u64 *result, u64 *resp_type, u64 *resp_data)
++{
++	struct qcom_scm_qseecom_resp res = {};
++	struct qcom_scm_desc desc = {};
++	size_t alloc_len;
++	void *buf;
++	int status;
++
++	if (!__scm || !img_data || !mdt_len || !img_len || mdt_len > img_len)
++		return -EINVAL;
++
++	alloc_len = PAGE_ALIGN(img_len);
++	buf = memremap(0x9e400000, alloc_len, MEMREMAP_WC);
++	if (!buf)
++		return -ENOMEM;
++
++	memcpy(buf, img_data, img_len);
++
++	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
++	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
++	desc.cmd = QSEECOM_TZ_CMD_APP_START;
++	desc.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_VAL, QCOM_SCM_VAL);
++	desc.args[0] = mdt_len;
++	desc.args[1] = img_len;
++	desc.args[2] = 0x9e400000;
++
++	status = qcom_scm_qseecom_call(&desc, &res);
++	memunmap(buf);
++
++	if (result)
++		*result = res.result;
++	if (resp_type)
++		*resp_type = res.resp_type;
++	if (resp_data)
++		*resp_data = res.data;
++
++	if (status)
++		return status;
++
++	if (res.result == QSEECOM_RESULT_SUCCESS &&
++	    res.resp_type == QSEECOM_SCM_RES_APP_ID && app_id)
++		*app_id = res.data;
++
++	return res.result == QSEECOM_RESULT_SUCCESS ? 0 : -EIO;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_start_buf);
++
++int qcom_scm_qseecom_app_send_buf(u32 app_id, const void *req, size_t req_size,
++				  void *rsp, size_t rsp_size)
++{
++	int status;
++
++	if (!__scm || !req || !req_size || !rsp || !rsp_size)
++		return -EINVAL;
++
++	void *req_buf __free(qcom_tzmem) = qcom_tzmem_alloc(__scm->mempool,
++							    req_size, GFP_KERNEL);
++	if (!req_buf)
++		return -ENOMEM;
++
++	void *rsp_buf __free(qcom_tzmem) = qcom_tzmem_alloc(__scm->mempool,
++							    rsp_size, GFP_KERNEL);
++	if (!rsp_buf)
++		return -ENOMEM;
++
++	memcpy(req_buf, req, req_size);
++	memset(rsp_buf, 0, rsp_size);
++
++	status = qcom_scm_qseecom_app_send(app_id, req_buf, req_size,
++					   rsp_buf, rsp_size);
++	if (!status)
++		memcpy(rsp, rsp_buf, rsp_size);
++
++	return status;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send_buf);
++
++int qcom_scm_qseecom_app_send_shm_buf(u32 app_id, void *shm, size_t shm_size,
++				      size_t req_size, void *rsp, size_t rsp_size)
++{
++	const phys_addr_t shm_base = 0x9f400000;
++	int status;
++	void *shm_buf;
++	u32 shm_phys;
++
++	if (!__scm || !shm || !shm_size || shm_size > 0x400000 ||
++	    !req_size || !rsp || !rsp_size || req_size < sizeof(u64))
++		return -EINVAL;
++
++	shm_buf = memremap(shm_base, PAGE_ALIGN(shm_size), MEMREMAP_WC);
++	if (!shm_buf)
++		return -ENOMEM;
++
++	/*
++	 * Fingerprint/keymaster QSEECom SHM ABI: the request buffer carries an
++	 * 8-byte header {shm_size, shm_phys} and the actual TAC command/data
++	 * lives in the shared region at 0x9f400000.
++	 */
++	void *req_buf __free(qcom_tzmem) = qcom_tzmem_alloc(__scm->mempool,
++							    req_size, GFP_KERNEL);
++	if (!req_buf) {
++		memunmap(shm_buf);
++		return -ENOMEM;
++	}
++
++	void *rsp_buf __free(qcom_tzmem) = qcom_tzmem_alloc(__scm->mempool,
++							    rsp_size, GFP_KERNEL);
++	if (!rsp_buf) {
++		memunmap(shm_buf);
++		return -ENOMEM;
++	}
++
++	memcpy(shm_buf, shm, shm_size);
++	memset(req_buf, 0, req_size);
++	memset(rsp_buf, 0, rsp_size);
++
++	shm_phys = (u32)shm_base;
++	{
++		u32 hdr[2] = { (u32)shm_size, shm_phys };
++
++		memcpy(req_buf, hdr, sizeof(hdr));
++	}
++	wmb();
++
++	status = qcom_scm_qseecom_app_send(app_id, req_buf, req_size,
++					   rsp_buf, rsp_size);
++	rmb();
++	if (!status) {
++		memcpy(shm, shm_buf, shm_size);
++		memcpy(rsp, rsp_buf, rsp_size);
++	}
++	pr_debug("qseecom: send_shm app=%u shm=0x%x(0x%zx) status=%d rsp0=%d\n",
++		 app_id, shm_phys, shm_size, status,
++		 (!status && rsp_size >= 4) ? *(s32 *)rsp : 0);
++
++	memunmap(shm_buf);
++	return status;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send_shm_buf);
++
 +/*
 + * OLSON vendor whitelist send: QSEOS_CLIENT_SEND_DATA_COMMAND_WHITELIST (0x1C) ->
 + * SMC TZ_APP_QSAPP_SEND_DATA_WITH_WHITELIST_ID (owner=48, svc=0, func=6) with 7 args.
@@ -715,17 +826,75 @@ index 01b9ed4..322c3dc 100644
 +}
 +EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send_copy_buf_tzmem);
 +
- int qcom_scm_qseecom_listener_register(u32 id, size_t sb_len,
- 				       u64 *result, u64 *resp_type,
- 				       u64 *resp_data)
++int qcom_scm_qseecom_listener_register(u32 id, size_t sb_len,
++				       u64 *result, u64 *resp_type,
++				       u64 *resp_data)
++{
++	const phys_addr_t lst_base = 0x9f600000;
++	struct qcom_scm_qseecom_resp res = {};
++	struct qcom_scm_desc desc = {};
++	void *buf;
++	int status;
++
++	if (!__scm || !sb_len || sb_len > 0x100000)
++		return -EINVAL;
++
++	buf = memremap(lst_base, PAGE_ALIGN(sb_len), MEMREMAP_WC);
++	if (!buf)
++		return -ENOMEM;
++	memset(buf, 0, sb_len);
++	wmb();
++
++	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
++	desc.svc = QSEECOM_TZ_SVC_LISTENER;
++	desc.cmd = 1;
++	desc.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_RW, QCOM_SCM_VAL);
++	desc.args[0] = id;
++	desc.args[1] = lst_base;
++	desc.args[2] = PAGE_ALIGN(sb_len);
++
++	status = qcom_scm_qseecom_call(&desc, &res);
++	memunmap(buf);
++
++	if (result)
++		*result = res.result;
++	if (resp_type)
++		*resp_type = res.resp_type;
++	if (resp_data)
++		*resp_data = res.data;
++
++	pr_info("qseecom: register_listener id=0x%x sb=0x%lx status=%d res=0x%llx type=0x%llx data=0x%llx\n",
++		id, PAGE_ALIGN(sb_len), status,
++		(unsigned long long)res.result,
++		(unsigned long long)res.resp_type,
++		(unsigned long long)res.data);
++
++	return status;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_listener_register);
++
+ /*
+  * We do not yet support re-entrant calls via the qseecom interface. To prevent
+  + any potential issues with this, only allow validated machines for now.
 diff --git a/include/linux/firmware/qcom/qcom_scm.h b/include/linux/firmware/qcom/qcom_scm.h
-index 016689a..4eb0df0 100644
+index 5045f8fe8..4eb0df038 100644
 --- a/include/linux/firmware/qcom/qcom_scm.h
 +++ b/include/linux/firmware/qcom/qcom_scm.h
-@@ -180,6 +180,88 @@ int qcom_scm_qseecom_app_send_buf(u32 app_id, const void *req, size_t req_size,
- 				  void *rsp, size_t rsp_size);
- int qcom_scm_qseecom_app_send_shm_buf(u32 app_id, void *shm, size_t shm_size,
- 				      size_t req_size, void *rsp, size_t rsp_size);
+@@ -169,17 +169,125 @@ int qcom_scm_shm_bridge_delete(u64 handle);
+ 
+ #ifdef CONFIG_QCOM_QSEECOM
+ 
++int qcom_scm_qseecom_get_version(u32 *version);
+ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id);
++int qcom_scm_qseecom_app_start_buf(const void *img_data, size_t mdt_len,
++				   size_t img_len, u32 *app_id,
++				   u64 *result, u64 *resp_type, u64 *resp_data);
+ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+ 			      void *rsp, size_t rsp_size);
++int qcom_scm_qseecom_app_send_buf(u32 app_id, const void *req, size_t req_size,
++				  void *rsp, size_t rsp_size);
++int qcom_scm_qseecom_app_send_shm_buf(u32 app_id, void *shm, size_t shm_size,
++				      size_t req_size, void *rsp, size_t rsp_size);
 +int qcom_scm_qseecom_app_send_whitelist(u32 app_id, void *req, size_t req_size,
 +					void *rsp, size_t rsp_size,
 +					phys_addr_t sglist_phys, size_t sglist_len);
@@ -808,13 +977,54 @@ index 016689a..4eb0df0 100644
 +int qcom_scm_qseecom_app_send_dec_cenc_tzmem(
 +	struct qcom_scm_dec_cenc_tzmem *req);
 +
- typedef int (*qcom_scm_listener_cb)(u32 id, void *buf, size_t len, void *ctx);
- void qcom_scm_qseecom_set_listener_cb(qcom_scm_listener_cb cb, void *ctx);
- int qcom_scm_qseecom_listener_register(u32 id, size_t sb_len,
-@@ -228,6 +310,39 @@ static inline int qcom_scm_qseecom_app_send_shm_buf(u32 app_id, void *shm,
++typedef int (*qcom_scm_listener_cb)(u32 id, void *buf, size_t len, void *ctx);
++void qcom_scm_qseecom_set_listener_cb(qcom_scm_listener_cb cb, void *ctx);
++int qcom_scm_qseecom_listener_register(u32 id, size_t sb_len,
++				       u64 *result, u64 *resp_type,
++				       u64 *resp_data);
+ 
+ #else /* CONFIG_QCOM_QSEECOM */
+ 
++static inline int qcom_scm_qseecom_get_version(u32 *version)
++{
++	return -EINVAL;
++}
++
+ static inline int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+ {
  	return -EINVAL;
  }
  
++static inline int qcom_scm_qseecom_app_start_buf(const void *img_data,
++						 size_t mdt_len, size_t img_len,
++						 u32 *app_id, u64 *result,
++						 u64 *resp_type, u64 *resp_data)
++{
++	return -EINVAL;
++}
++
+ static inline int qcom_scm_qseecom_app_send(u32 app_id,
+ 					    void *req, size_t req_size,
+ 					    void *rsp, size_t rsp_size)
+@@ -187,6 +295,68 @@ static inline int qcom_scm_qseecom_app_send(u32 app_id,
+ 	return -EINVAL;
+ }
+ 
++static inline int qcom_scm_qseecom_app_send_buf(u32 app_id, const void *req,
++						size_t req_size, void *rsp,
++						size_t rsp_size)
++{
++	return -EINVAL;
++}
++
++static inline int qcom_scm_qseecom_app_send_shm_buf(u32 app_id, void *shm,
++						    size_t shm_size,
++						    size_t req_size, void *rsp,
++						    size_t rsp_size)
++{
++	return -EINVAL;
++}
++
 +static inline int qcom_scm_qseecom_app_send_whitelist(u32 app_id, void *req,
 +						      size_t req_size, void *rsp,
 +						      size_t rsp_size,
@@ -848,6 +1058,20 @@ index 016689a..4eb0df0 100644
 +	return -EINVAL;
 +}
 +
- typedef int (*qcom_scm_listener_cb)(u32 id, void *buf, size_t len, void *ctx);
- static inline void qcom_scm_qseecom_set_listener_cb(qcom_scm_listener_cb cb,
- 						     void *ctx)
++typedef int (*qcom_scm_listener_cb)(u32 id, void *buf, size_t len, void *ctx);
++static inline void qcom_scm_qseecom_set_listener_cb(qcom_scm_listener_cb cb,
++						     void *ctx)
++{
++}
++
++static inline int qcom_scm_qseecom_listener_register(u32 id, size_t sb_len,
++						     u64 *result,
++						     u64 *resp_type,
++						     u64 *resp_data)
++{
++	return -EINVAL;
++}
++
+ #endif /* CONFIG_QCOM_QSEECOM */
+ 
+ int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,

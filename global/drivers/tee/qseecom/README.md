@@ -42,7 +42,9 @@ All communication uses standard `/dev/tee0` ioctls:
 
 ## Build and load
 
-Build against a kernel tree with the OLSON patches applied:
+Build against a kernel tree with
+`soc/qcom/linux/patches/0008-firmware-qcom-scm-qseecom-transport.patch` and
+the device's allowlist/clock-hook patch applied (e.g. OLSON `0010`):
 
 ```sh
 make -C /path/to/kernel ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
