@@ -6,6 +6,19 @@ export PATH
 mkdir -p /sys/kernel/debug
 mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
 
+# Load out-of-tree Pro1 drivers packed into /lib/modules/.
+for ko in \
+	qseecom.ko \
+	qcom_fg.ko \
+	qcom_smb138x.ko \
+	qcom-spmi-haptics.ko \
+	s5k4h7.ko \
+	imx363.ko \
+	gc5025.ko \
+	lc898217xc.ko; do
+	[ -f "/lib/modules/$ko" ] && insmod "/lib/modules/$ko" >/dev/kmsg 2>&1 || true
+done
+
 FW_DIR=/lib/firmware/qcom/msm8998/fxtec
 if [ -b /dev/sde5 ]; then
 	mkdir -p /mnt/modem

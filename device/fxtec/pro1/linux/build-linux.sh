@@ -74,6 +74,11 @@ if ! grep -q 'qcom_smgr/' "$KERNEL/drivers/iio/common/Makefile"; then
 		"$KERNEL/drivers/iio/common/Makefile"
 fi
 
+# MSM8998 NoC interconnect driver from global/drivers/interconnect/qcom/msm8998
+# (copied in-tree so usb3/ufshc/mdss_mdp/adreno do not defer waiting for a module).
+cp "$ROOT/global/drivers/interconnect/qcom/msm8998/msm8998.c" \
+   "$KERNEL/drivers/interconnect/qcom/msm8998.c"
+
 $KBUILD defconfig
 CONF_TMP=$(mktemp -d)
 "$KERNEL/scripts/kconfig/merge_config.sh" -m -O "$CONF_TMP" \
@@ -95,10 +100,13 @@ echo "built: $OUT/Image"
 echo "built: $OUT/msm8998-fxtec-pro1.dtb"
 
 # Build out-of-tree Pro1 drivers from global/drivers/.
+[ -f "$KERNEL/vmlinux.symvers" ] && [ ! -f "$KERNEL/Module.symvers" ] && \
+	cp "$KERNEL/vmlinux.symvers" "$KERNEL/Module.symvers"
 OOT_OUT=$OUT/modules
 mkdir -p "$OOT_OUT"
 OOT_SRC=/tmp/pro1-oot-src
 for mod in \
+	tee/qseecom \
 	media/i2c/s5k4h7 \
 	media/i2c/imx363 \
 	media/i2c/gc5025 \
@@ -109,7 +117,12 @@ for mod in \
 	name=$(basename "$mod")
 	rm -rf "$OOT_SRC/$name"
 	mkdir -p "$OOT_SRC/$name"
-	cp "$ROOT/global/drivers/$mod/"* "$OOT_SRC/$name/"
+	cp "$ROOT/global/drivers/$mod/"*.c "$OOT_SRC/$name/"
+	if [ -f "$ROOT/global/drivers/$mod/Kbuild" ]; then
+		cp "$ROOT/global/drivers/$mod/Kbuild" "$OOT_SRC/$name/"
+	else
+		printf 'obj-m += %s.o\n' "$name" > "$OOT_SRC/$name/Kbuild"
+	fi
 	$KBUILD M="$OOT_SRC/$name" modules
 	cp "$OOT_SRC/$name/"*.ko "$OOT_OUT/"
 	echo "built: $OOT_OUT/$(basename "$OOT_SRC/$name/"*.ko)"
@@ -122,7 +135,9 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 R=$TMP/root
 mkdir -p "$R/bin" "$R/sbin" "$R/usr/bin" "$R/usr/sbin" "$R/lib" "$R/usr/lib" \
-	"$R/etc/gkiw" "$R/lib/firmware" "$R/tmp" "$R/run" "$R/var/run" "$R/mnt"
+	"$R/lib/modules" "$R/etc/gkiw" "$R/lib/firmware" "$R/tmp" "$R/run" "$R/var/run" "$R/mnt"
+
+cp "$OOT_OUT/"*.ko "$R/lib/modules/"
 
 "$CC" -static -O2 -s -o "$R/init" "$ROOT/global/harness/linux/init.c"
 "$CC" -static -O2 -s -o "$R/bin/gkiw-adbd" "$ROOT/global/harness/linux/adbd.c"
@@ -186,7 +201,8 @@ if [ -f "$FW_INITRAMFS" ]; then
 		'lib/firmware/qcom/msm8998/fxtec/modem.mbn' \
 		'lib/firmware/qcom/msm8998/fxtec/wlanmdsp.mbn' \
 		'lib/firmware/qcom/msm8998/fxtec/modemuw.jsn' \
-		'lib/firmware/qcom/msm8998/fxtec/modemr.jsn' 2>/dev/null)
+		'lib/firmware/qcom/msm8998/fxtec/modemr.jsn' \
+		'lib/firmware/qcom/msm8998/fxtec/ipa_fws.*' 2>/dev/null)
 fi
 if [ -f "$HOME/tmp/firmware-pro1/sns.reg" ]; then
 	mkdir -p "$R/lib/firmware/qcom/msm8998/fxtec"
