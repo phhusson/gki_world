@@ -71,8 +71,8 @@ Each instruction is **48 bits = three little-endian 16-bit slots `(w0, w1, w2)`*
 | `w0` / `w2` | `f000` | Slot NOP | Verified |
 | `w1` | `7000` | Slot NOP | Verified |
 | `w1` or `w2` | `600<r4>` | `mov #<prev_slot>, r<r4>` (16-bit immediate load into `r0..r15`) | Verified |
-| `w0` / `w1` | `0010 <off5><base3><reg4>` (`2xxx`) | `ld r<reg4>, [r(8+base3) + off5]` (`off5 = 0..31`) | Verified |
-| `w0` / `w1` | `0011 <off5><base3><reg4>` (`3xxx`) | `st [r(8+base3) + off5], r<reg4>` (`off5 = 0..31`) | Verified |
+| `w0` / `w1` | `0010 <off5><base3><reg4>` (`2xxx`) | `ld r<reg4>, [r(8+base3) + sext5(off5)]` (`-16..+15`) | Verified |
+| `w0` / `w1` | `0011 <off5><base3><reg4>` (`3xxx`) | `st [r(8+base3) + sext5(off5)], r<reg4>` (`-16..+15`, e.g., `3b81` = `st [r8-9], r1`) | Verified |
 | `w0` / `w1` | `0100 <imm8><reg4>` (`4xxx`) | `mov #<imm8>, r<reg4>` (e.g., `4010` = `mov #1, r0`, `4040` = `mov #4, r0`, `4203` = `mov #0x20, r3`) | Verified |
 | `w0` | `<op7><dst3><src1_3><src2_3>` (`8xxx..dxxx`) | 3-operand ALU/MAC on `r0..r7`: `8200`/`8249`/`8292`/`83b6`/`83ff` = `sub rX, rX, rX` (`rX = 0`), `9000`/`9041`/`9082` = test/cmp, `c2xx` = AND, `c4xx` = OR, `axxx`/`bxxx` = MAC/multiply | High |
 | `w2` | `8<s12>` (`8000..8fff`) | `br PC + 1 + sign_ext_12(s12)` (unconditional relative branch) | Verified |
@@ -113,7 +113,7 @@ Each instruction is **48 bits = three little-endian 16-bit slots `(w0, w1, w2)`*
 | `D:` Block | Observed Role | Evidence |
 | --- | --- | --- |
 | `0x0840..0x0843` | **Hardware CORDIC / Divider Coprocessor** | Written `+0`, `+1`, `+3` (mode `0x0902` + 18-cycle loop `c012` for PLL division at `0x0452..0x0472`, result read at `+2`; mode `0x0501` in FM RX I/Q demod loop `0x0e2a..0x0e44`, results read at `+0`/`+1`). |
-| `0x0844..0x0847` | Status / Auxiliary HW Block | Polled at `+3` (`0x1c9d`). |
+| `0x0844..0x0847` | **Hardware VCO Frequency Counter** | `0x0844..0x0845` = 32-bit count (`0x1c8b`), `0x0846` = strobe (`0x20`/`0x08`, `0x1e34`), `0x0847` = ready flag (`0x1c9d`). |
 | `0x0850..0x085f` | **RDS / Data Hardware Block** | Used by both FM RX RDS (`Mod 8`, `0x0b80..0x0c47`) and FM TX RDS (`Mod 12`, `0x14c1`). |
 | `0x0864`, `0x0878..0x087b` | **Interrupt / Sleep / Core Control** | Set/cleared at `0x0a27..0x0a45` right above the ISR table (`0x0a47..0x0a55`). |
 | `0x0891..0x089d`, `0x08c0..0x08c7` | **RF / Analog Frontend / Synth Control** | Driven by `Mod 1` (`0x04ba..0x04e5`) and FM RX baseband (`0x0fb9..0x10ff`). |
@@ -185,15 +185,34 @@ firmware files, running `CMD_GEN_POWERUP`, entering RX mode (`GOTO_MODE(0)` ->
     `20.5 MHz` in 50 kHz units; `coef.fw` also holds `1520/280` = Japan
     76–90 MHz, `1400/760` = China 70–108 MHz, and hardware MMIO init tables at
     `D:0x1590..0x15ad` and `D:0x15f0..0x1615`).
-- **RF Synthesizer / Low-IF PLL formula verified live:**
-  - Tuned to **100.0 MHz**: `D:0x094c = 0x07d4 (2004)`, `D:0x094b = 0x0082`,
-    `D:0x094e = 0x0007`, `D:0x0944 = 0x0001` (locked).
-  - Tuned to **88.0 MHz**: `D:0x094c = 0x06e4 (1764)`, `D:0x094b = 0x0082`,
-    `D:0x094e = 0x0008`.
-  - Exact LO relation: **`D:0x094c = (f_RF + 200 kHz) / 50 kHz`** (`2004 × 50 kHz
-    = 100.200 MHz`, `1764 × 50 kHz = 88.200 MHz` — **+200 kHz Low-IF**), with
-    `D:0x094e` as the VCO coarse cap-bank tuning code (`7` at 100.2 MHz, `8` at
-    88.2 MHz).
+- **RF Synthesizer / Low-IF PLL register map verified live (`0x1cd1..0x1ec0`):**
+  - `D:0x0944`: PLL lock & window comparator (`0x0001` = locked, `0x0005` bit 2 = VCO too low, `0x0009` bit 3 = VCO too high).
+  - `D:0x0945`: **10-bit VCO capacitor bank** (`0x0000..0x03ff`; `0` = highest VCO ~822 MHz, `1023` = lowest VCO ~630 MHz; firmware shadow at `D:0x0796`).
+  - `D:0x0946`: VCO fine trim (`0x000f`; firmware shadow at `D:0x0797`).
+  - `D:0x0947`: VCO bias/amplitude DAC (`0x0e00 | bias7`, normally `0x0e1c..0x0e30`; shadow at `D:0x0798`; dropping below ~`0x0e10` stalls VCO oscillation and triggers `hci0` hardware error `0x20`).
+  - `D:0x094b`: Fractional-N PLL word (`0x0082`).
+  - `D:0x094c`: **12-bit LO frequency** in 50 kHz units (`0..4095` = `0..204.75 MHz`); stock firmware sets `f_LO = f_RF ± 200 kHz` (dynamic low/high-side Low-IF injection).
+  - `D:0x094e`: **4-bit shared VCO-to-LO quadrature divider `N_div`** (`f_VCO = N_div × f_LO`). Stock `coef.fw` tables (`D:0x15d2..0x15ef`) only select `N_div ∈ {7, 8, 9, 10, 11}`, while silicon supports **`N_div ∈ {4, 5, 6, 7, 8, 9, 10, 11}`**.
+  - `D:0x094f`: Secondary divider (`7..11`, selected via `D:0x15d7..0x15db`).
+- **Measured VCO & PLL tuning width (`BX9030V0CX`, receive-only):**
+  - **Stock firmware (`N_div = 7..11`, China band widened via `D:0x15c4=800, D:0x15c5=3200`):** clean auto-cal lock across **`58.00 .. 116.00 MHz`** (1 full octave).
+  - **Direct hardware VCO range (`D:0x0945 = 0..1023`):** **`630.0 .. 822.9 MHz`** (`192.9 MHz` span, `±13.3%` fractional bandwidth).
+  - **Verified hardware LO lock spans across `N_div = 4..11` (`57.45 .. 204.75 MHz` continuous, zero gaps, 147.3 MHz / 3.56:1 ratio):**
+
+| `D:0x094e` (`N_div`) | Verified LO Lock Span | Corresponding VCO Span | Notes |
+| ---: | --- | --- | --- |
+| `11` | `57.45 .. 74.65 MHz` | `631.95 .. 821.15 MHz` | Stock FW (`N = 12..15` do not lock) |
+| `10` | `63.00 .. 82.00 MHz` | `630.00 .. 820.00 MHz` | Stock FW (OIRT / Japan FM) |
+| `9` | `70.25 .. 91.00 MHz` | `632.25 .. 819.00 MHz` | Stock FW (Japan / EU-US FM) |
+| `8` | `79.00 .. 102.85 MHz` | `632.00 .. 822.80 MHz` | Stock FW (FM broadcast) |
+| `7` | `90.10 .. 117.25 MHz` | `630.70 .. 820.75 MHz` | Stock FW (FM broadcast / lower Airband) |
+| `6` | `105.15 .. 137.15 MHz` | `630.90 .. 822.90 MHz` | **Unexposed in FW** (VHF Airband `108–137 MHz`) |
+| `5` | `126.25 .. 164.50 MHz` | `631.25 .. 822.50 MHz` | **Unexposed in FW** (NOAA `137 MHz`, 2m `144–148 MHz`, Marine/AIS `156–162 MHz`) |
+| `4` | `157.75 .. 204.75 MHz` | `631.00 .. 819.00 MHz` | **Unexposed in FW** (VHF Band III / DAB; top hits 12-bit `0x094c = 4095` ceiling; `N = 1..3` do not lock) |
+
+  - **Real-RF mixer verification (`N_div = 7` vs `N_div = 6` overlap at `107.10 MHz`, `LO = 107.30 MHz`):**
+    - Stock `N = 7` (`VCO = 751.1 MHz`): `RSSI = 488`
+    - Custom `N = 6` (`VCO = 643.8 MHz`, `D:0x0945 = 927`): `RSSI = 446` (with adjacent broadcast peaks matching at `106.70 MHz` `RSSI = 246` vs `241` and `107.50 MHz` `RSSI = 125` vs `126`; `7/6·LO = 125.15 MHz` alias flat at `RSSI = 81`), confirming `D:0x094e` physically drives the RF quadrature mixer LO divider.
 - **Audio Output Pointer Table (`D:0x02b5..0x02ba`) & I2S Output verified live:**
   - `D:0x02b5..0x02b6` = `0x02aa`, `0x02ab` -> copied by `Mod 7` (`0x077e`) to
     BT-SRC port `D:0x09a2..0x09a3` (`0x098c + 0x16/0x17`).
