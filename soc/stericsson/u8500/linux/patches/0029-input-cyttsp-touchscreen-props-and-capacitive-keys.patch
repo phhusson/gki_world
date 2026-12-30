@@ -1,0 +1,115 @@
+From: gki_world <gki_world@local>
+Subject: [PATCH] input: cyttsp: honor touchscreen properties and support capacitive keys
+
+Mainline cyttsp_core passes NULL for struct touchscreen_properties in
+touchscreen_parse_properties() and reports raw ABS_MT_POSITION_{X,Y},
+so DT properties such as touchscreen-inverted-y are silently ignored.
+Store struct touchscreen_properties in struct cyttsp and report MT
+coordinates through touchscreen_report_pos().
+
+Also parse an optional linux,keycodes property (up to 8 entries) mapped
+to bits 0..7 of xy_data register 0x1B (tt_undef[0]) so Gen3 panels with
+integrated capacitive navigation buttons (e.g. Sony Xperia U CY8CTMA340:
+BIT(0)=KEY_BACK, BIT(1)=KEY_MENU, BIT(2)=KEY_HOME) emit EV_KEY events.
+
+Signed-off-by: gki_world <gki_world@local>
+---
+diff --git a/drivers/input/touchscreen/cyttsp_core.c b/drivers/input/touchscreen/cyttsp_core.c
+index 9e729910f..4f476ae74 100644
+--- a/drivers/input/touchscreen/cyttsp_core.c
++++ b/drivers/input/touchscreen/cyttsp_core.c
+@@ -345,8 +345,9 @@ static void cyttsp_report_tchdata(struct cyttsp *ts)
+ 
+ 		input_mt_slot(input, ids[i]);
+ 		input_mt_report_slot_state(input, MT_TOOL_FINGER, true);
+-		input_report_abs(input, ABS_MT_POSITION_X, be16_to_cpu(tch->x));
+-		input_report_abs(input, ABS_MT_POSITION_Y, be16_to_cpu(tch->y));
++		touchscreen_report_pos(input, &ts->prop,
++				       be16_to_cpu(tch->x),
++				       be16_to_cpu(tch->y), true);
+ 		input_report_abs(input, ABS_MT_TOUCH_MAJOR, tch->z);
+ 
+ 		__set_bit(ids[i], used);
+@@ -360,6 +361,19 @@ static void cyttsp_report_tchdata(struct cyttsp *ts)
+ 		input_mt_report_slot_inactive(input);
+ 	}
+ 
++	if (ts->num_keycodes && !IS_BAD_PKT(xy_data->tt_mode) &&
++	    GET_NUM_TOUCHES(xy_data->tt_stat) <= CY_MAX_FINGER) {
++		u8 keys = xy_data->tt_undef[0];
++		u8 diff = keys ^ ts->last_keys;
++
++		for (i = 0; diff && i < ts->num_keycodes; i++) {
++			if ((diff & BIT(i)) && ts->keycodes[i])
++				input_report_key(input, ts->keycodes[i],
++						 !!(keys & BIT(i)));
++		}
++		ts->last_keys = keys;
++	}
++
+ 	input_sync(input);
+ }
+ 
+@@ -612,6 +626,24 @@ static int cyttsp_parse_properties(struct cyttsp *ts)
+ 		ts->tch_tmout = dt_value / 10;
+ 	}
+ 
++	ret = device_property_count_u32(dev, "linux,keycodes");
++	if (ret > 0) {
++		if (ret > ARRAY_SIZE(ts->keycodes)) {
++			dev_err(dev, "too many linux,keycodes (%d > %zu)\n",
++				ret, ARRAY_SIZE(ts->keycodes));
++			return -EINVAL;
++		}
++		ts->num_keycodes = ret;
++		ret = device_property_read_u32_array(dev, "linux,keycodes",
++						     ts->keycodes,
++						     ts->num_keycodes);
++		if (ret) {
++			dev_err(dev, "failed to read linux,keycodes: %d\n",
++				ret);
++			return ret;
++		}
++	}
++
+ 	return 0;
+ }
+ 
+@@ -674,7 +706,13 @@ struct cyttsp *cyttsp_probe(const struct cyttsp_bus_ops *bus_ops,
+ 	/* One byte for width 0..255 so this is the limit */
+ 	input_set_abs_params(input_dev, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
+ 
+-	touchscreen_parse_properties(input_dev, true, NULL);
++	touchscreen_parse_properties(input_dev, true, &ts->prop);
++
++	for (error = 0; error < ts->num_keycodes; error++) {
++		if (ts->keycodes[error])
++			input_set_capability(input_dev, EV_KEY,
++					     ts->keycodes[error]);
++	}
+ 
+ 	error = input_mt_init_slots(input_dev, CY_MAX_ID, INPUT_MT_DIRECT);
+ 	if (error) {
+diff --git a/drivers/input/touchscreen/cyttsp_core.h b/drivers/input/touchscreen/cyttsp_core.h
+index 40a605d20..dd588ee3b 100644
+--- a/drivers/input/touchscreen/cyttsp_core.h
++++ b/drivers/input/touchscreen/cyttsp_core.h
+@@ -23,6 +23,7 @@
+ #include <linux/types.h>
+ #include <linux/device.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/input/touchscreen.h>
+ 
+ #define CY_NUM_RETRY		16 /* max number of retries for read ops */
+ 
+@@ -114,6 +115,10 @@ struct cyttsp {
+ 	struct device *dev;
+ 	int irq;
+ 	struct input_dev *input;
++	struct touchscreen_properties prop;
++	u32 keycodes[8];
++	unsigned int num_keycodes;
++	u8 last_keys;
+ 	const struct cyttsp_bus_ops *bus_ops;
+ 	struct cyttsp_bootloader_data bl_data;
+ 	struct cyttsp_sysinfo_data sysinfo_data;

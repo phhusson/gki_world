@@ -431,7 +431,9 @@ The integrated ST-Ericsson/Renesas DB8500 cellular modem (loaded by S1Boot from
     for multi-byte Cypress TTSP SPI frames.
   - `touchscreen@0` (`cypress,cy8ctma340`, 1 MHz SPI, `GPIO88_C4` edge-falling
     IRQ, `GPIO94_D7` active-low reset, `vcpin` = `ab8500_ldo_aux1_reg` 2.8 V,
-    `vdd` = `db8500_vsmps2_reg` 1.8 V, 480x854, `touchscreen-inverted-y`)
+    `vdd` = `db8500_vsmps2_reg` 1.8 V, 480x854, `touchscreen-inverted-y`,
+    `linux,keycodes = <KEY_BACK KEY_MENU KEY_HOME>` mapped to `xy_data`
+    register `0x1B` bits `0..2` via patch `0029`)
     exits bootloader mode cleanly over SPI, registers `/dev/input/event1`
     (`Cypress TTSP TouchScreen`), and fires `cyttsp` IRQs on probe and open.
 - **Hardware Keypad (`gpio-matrix-keypad`, `CONFIG_KEYBOARD_MATRIX=y`)**:
@@ -885,7 +887,15 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     `APE_100_OPP` returns (preventing PRCMU's `APE_50 -> APE_100` right-shift
     from halving `div=2` into `div=1` = `798.72 MHz`), and reports the saved
     `APE_100` rate from `clock_rate(PRCMU_SGACLK)` while at `APE_50`.
-28. **CoreSight disabled in `board.dts`**:
+28. **`0029-input-cyttsp-touchscreen-props-and-capacitive-keys.patch`**:
+    Stores `struct touchscreen_properties` in `cyttsp_core` and reports MT
+    coordinates via `touchscreen_report_pos()` so DT properties such as
+    `touchscreen-inverted-y` are honored (mainline passes `NULL` and ignores
+    them), and adds optional `linux,keycodes` support mapped to bits `0..7`
+    of `xy_data` register `0x1B` (`tt_undef[0]`) for the Xperia U's 3
+    capacitive navigation dots (`BIT(0)=KEY_BACK`, `BIT(1)=KEY_MENU`,
+    `BIT(2)=KEY_HOME`).
+29. **CoreSight disabled in `board.dts`**:
    `ptm@801ae000`, `ptm@801af000`, `funnel@801a6000`, `replicator`,
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID
