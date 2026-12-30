@@ -706,7 +706,11 @@ static void solve_and_emit_epoch(solver_ctx_t *ctx)
 			}
 		}
 		bool ok2d = false;
-		for (int it = 0; it < 12; it++) {
+		for (int it = 0; it < 16; it++) {
+			double la = 0.0, lo = 0.0, al = 0.0;
+			gkiw_ecef_to_lla(x, &la, &lo, &al);
+			double lat_r = la * GPS_PI / 180.0, lon_r = lo * GPS_PI / 180.0;
+			double sl = sin(lat_r), cl = cos(lat_r), so = sin(lon_r), co = cos(lon_r);
 			double M[4][5] = {{0}};
 			for (int i = 0; i < 3; i++) {
 				double dx = obs[i].sv.x - x[0], dy = obs[i].sv.y - x[1], dz = obs[i].sv.z - x[2];
@@ -717,15 +721,17 @@ static void solve_and_emit_epoch(solver_ctx_t *ctx)
 				dz = obs[i].sv.z - x[2];
 				double r = sqrt(dx * dx + dy * dy + dz * dz);
 				if (r < 1e3) { ok2d = false; break; }
-				double pred = r + x[3] - GPS_C * obs[i].sv.clk_bias;
+				double el = asin((cl * co * dx + cl * so * dy + sl * dz) / r);
+				double az = atan2(-so * dx + co * dy, -sl * co * dx - sl * so * dy + cl * dz);
+				double atmo = gkiw_tropo_saastamoinen(el, al)
+					    + gkiw_iono_klobuchar(&ctx->iono, la, lo, el, az, ref_tow);
+				double pred = r + x[3] - GPS_C * obs[i].sv.clk_bias + atmo;
 				M[i][0] = -dx / r; M[i][1] = -dy / r; M[i][2] = -dz / r; M[i][3] = 1.0;
 				M[i][4] = obs[i].pr_m - pred;
 			}
-			double rn = sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
-			if (rn < 1e3) break;
-			/* 4th constraint: |x| = WGS84_A + alt_fix (approximate spherical surface). */
-			M[3][0] = x[0] / rn; M[3][1] = x[1] / rn; M[3][2] = x[2] / rn; M[3][3] = 0.0;
-			M[3][4] = (WGS84_A + alt_fix) - rn;
+			/* 4th constraint: true WGS-84 ellipsoidal normal (alt == alt_fix). */
+			M[3][0] = cl * co; M[3][1] = cl * so; M[3][2] = sl; M[3][3] = 0.0;
+			M[3][4] = alt_fix - al;
 			/* Gaussian elimination (4x4). */
 			ok2d = true;
 			for (int c = 0; c < 4; c++) {
@@ -978,12 +984,28 @@ static int process_steu_line(solver_ctx_t *ctx, const char *line, int len,
 						     &ctx->ephs[sv], &ctx->iono,
 						     &how_tow, &sfid, &week, ctx->debug);
 			if (rc >= 0) {
-				ctx->sf[sv].have_tow = true;
-				ctx->sf[sv].last_how_tow = how_tow;
-				ctx->sf[sv].last_sf_ttick = ctx->cur_ttick;
-				if (sfid == 1 && week >= 2048) {
-					ctx->gps_week = week;
-					ctx->have_week = true;
+				double dt_s = (double)(int32_t)(ctx->cur_ttick - ctx->sf[sv].last_sf_ttick) * 1e-3;
+				bool tow_ok = true;
+				if (ctx->sf[sv].have_tow && dt_s >= 0.0 && dt_s < 600.0) {
+					double exp_tow = (double)ctx->sf[sv].last_how_tow + dt_s;
+					double err = fmod((double)how_tow - exp_tow, SECS_PER_WEEK);
+					if (err > 302400.0) err -= SECS_PER_WEEK;
+					if (err < -302400.0) err += SECS_PER_WEEK;
+					if (fabs(err) > 12.0) {
+						tow_ok = false;
+						if (ctx->debug)
+							fprintf(stderr, "[TOW-REJECT] PRN%02u got=%u exp=%.0f err=%.0fs\n",
+								sv, how_tow, exp_tow, err);
+					}
+				}
+				if (tow_ok) {
+					ctx->sf[sv].have_tow = true;
+					ctx->sf[sv].last_how_tow = how_tow;
+					ctx->sf[sv].last_sf_ttick = ctx->cur_ttick;
+					if (sfid == 1 && week >= 2048) {
+						ctx->gps_week = week;
+						ctx->have_week = true;
+					}
 				}
 			}
 		}
