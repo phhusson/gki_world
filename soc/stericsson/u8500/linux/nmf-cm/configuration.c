@@ -11,8 +11,14 @@
 #include "u8500_cm_regs.h"
 #include "osal-kernel.h"
 
-#define U8500_ESRAM_CM_BASE (U8500_ESRAM_BASE + U8500_ESRAM_DMA_LCPA_OFFSET)
-#define U8500_ESRAM_CM_SIZE 448
+/*
+ * Keep CM's ESRAM pool strictly within 0x40020000..0x4007FFFF (384 KiB):
+ * DMA40-LCPA sits at 0x40010000..0x400107FF (ESRAM0) and DMA40-LCLA sits
+ * at 0x40080000..0x40081FFF (ESRAM3+4).  Overlapping 0x40010000 let SVA
+ * overwrite live DMA40 descriptors and deadlock eMMC (mmc_blk_rw_wait).
+ */
+#define U8500_ESRAM_CM_BASE U8500_ESRAM_BANK1
+#define U8500_ESRAM_CM_SIZE 384
 
 struct OsalEnvironment osalEnv = {
 	.mpc = {

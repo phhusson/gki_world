@@ -9,6 +9,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
@@ -24,6 +25,8 @@
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
+
+#include "u8500_b2r2_kapi.h"
 
 #define B2R2_NAME		"u8500-b2r2"
 
@@ -398,10 +401,16 @@ struct b2r2_dev {
 	dma_addr_t		v_down_coeffs_dma;
 
 	struct b2r2_ctx		*curr_ctx;
+	struct completion	sync_done;
+	bool			sync_active;
+	int			sync_err;
 	struct delayed_work	timeout_work;
 	bool			hw_ready;
 	int			open_count;
 };
+
+static DEFINE_MUTEX(g_b2r2_lock);
+static struct b2r2_dev *g_b2r2;
 
 struct b2r2_ctx {
 	struct v4l2_fh		fh;
@@ -532,8 +541,21 @@ static irqreturn_t b2r2_irq_handler(int irq, void *dev_id)
 	       b2r2->base + BLT_ITM0);
 
 	if (status & BLT_ITS_AQ1_LNA_REACHED) {
+		unsigned long flags;
+		bool is_sync;
+
 		cancel_delayed_work(&b2r2->timeout_work);
-		b2r2_finish_job(b2r2, VB2_BUF_STATE_DONE);
+		spin_lock_irqsave(&b2r2->irqlock, flags);
+		is_sync = b2r2->sync_active;
+		if (is_sync) {
+			b2r2->sync_active = false;
+			b2r2->sync_err = 0;
+		}
+		spin_unlock_irqrestore(&b2r2->irqlock, flags);
+		if (is_sync)
+			complete(&b2r2->sync_done);
+		else
+			b2r2_finish_job(b2r2, VB2_BUF_STATE_DONE);
 	}
 
 	return IRQ_HANDLED;
@@ -543,9 +565,20 @@ static void b2r2_timeout_work(struct work_struct *work)
 {
 	struct b2r2_dev *b2r2 = container_of(to_delayed_work(work),
 					     struct b2r2_dev, timeout_work);
+	unsigned long flags;
+	bool is_sync;
 
-	if (!b2r2->curr_ctx)
+	spin_lock_irqsave(&b2r2->irqlock, flags);
+	is_sync = b2r2->sync_active;
+	if (!is_sync && !b2r2->curr_ctx) {
+		spin_unlock_irqrestore(&b2r2->irqlock, flags);
 		return;
+	}
+	if (is_sync) {
+		b2r2->sync_active = false;
+		b2r2->sync_err = -ETIMEDOUT;
+	}
+	spin_unlock_irqrestore(&b2r2->irqlock, flags);
 
 	dev_err(b2r2->dev,
 		"job timeout: STA1=0x%08x ITS=0x%08x AQ1_STA=0x%08x AQ1_IP=0x%08x AQ1_LNA=0x%08x\n",
@@ -555,7 +588,10 @@ static void b2r2_timeout_work(struct work_struct *work)
 		readl(b2r2->base + BLT_AQ1_IP),
 		readl(b2r2->base + BLT_AQ1_LNA));
 	b2r2_hw_reset(b2r2);
-	b2r2_finish_job(b2r2, VB2_BUF_STATE_ERROR);
+	if (is_sync)
+		complete(&b2r2->sync_done);
+	else
+		b2r2_finish_job(b2r2, VB2_BUF_STATE_ERROR);
 }
 
 static const u32 *select_ivmx(const struct b2r2_fmt *src,
@@ -574,15 +610,16 @@ static const u32 *select_ivmx(const struct b2r2_fmt *src,
 	return NULL;
 }
 
-static int b2r2_build_nodes(struct b2r2_dev *b2r2, struct b2r2_ctx *ctx,
-			    dma_addr_t src_dma, dma_addr_t dst_dma)
+static int b2r2_build_nodes_ext(struct b2r2_dev *b2r2,
+				const struct b2r2_q_data *sq,
+				const struct b2r2_q_data *dq,
+				u32 crop_w, u32 crop_h,
+				dma_addr_t src_dma, dma_addr_t dst_dma)
 {
-	const struct b2r2_q_data *sq = &ctx->q_data[0];
-	const struct b2r2_q_data *dq = &ctx->q_data[1];
 	const struct b2r2_fmt *sf = sq->fmt;
 	const struct b2r2_fmt *df = dq->fmt;
 	const u32 *vmx = select_ivmx(sf, df);
-	u32 src_w = sq->width, src_h = sq->height;
+	u32 src_w = crop_w, src_h = crop_h;
 	u32 dst_w = dq->width, dst_h = dq->height;
 	u32 h_scf = (src_w << 10) / dst_w;
 	u32 v_scf = (src_h << 10) / dst_h;
@@ -594,7 +631,7 @@ static int b2r2_build_nodes(struct b2r2_dev *b2r2, struct b2r2_ctx *ctx,
 	u32 num_nodes = DIV_ROUND_UP(dst_w, strip_w);
 	u32 src_pitch = sq->bytesperline;
 	u32 dst_pitch = dq->bytesperline;
-	dma_addr_t chroma_dma = src_dma + src_pitch * src_h;
+	dma_addr_t chroma_dma = src_dma + src_pitch * sq->height;
 	u32 i;
 
 	/* Also enable S1/S2/S3/T byte count / clean ACK */
@@ -775,6 +812,139 @@ static int b2r2_build_nodes(struct b2r2_dev *b2r2, struct b2r2_ctx *ctx,
 	return num_nodes;
 }
 
+static int b2r2_build_nodes(struct b2r2_dev *b2r2, struct b2r2_ctx *ctx,
+			    dma_addr_t src_dma, dma_addr_t dst_dma)
+{
+	return b2r2_build_nodes_ext(b2r2, &ctx->q_data[0], &ctx->q_data[1],
+				    ctx->q_data[0].width, ctx->q_data[0].height,
+				    src_dma, dst_dma);
+}
+
+static void b2r2_kick_aq1(struct b2r2_dev *b2r2, int num_nodes)
+{
+	dma_addr_t last_dma = b2r2->nodes_dma +
+			      (num_nodes - 1) * sizeof(struct b2r2_hw_node);
+
+	b2r2_set_plugs(b2r2);
+	writel(BLT_ITS_AQ1_LNA_REACHED, b2r2->base + BLT_ITS);
+	writel(readl(b2r2->base + BLT_ITM0) | BLT_ITS_AQ1_LNA_REACHED,
+	       b2r2->base + BLT_ITM0);
+	writel(BLT_AQ_EN | BLT_AQ_PRIOR_3, b2r2->base + BLT_AQ1_CTL);
+	writel((u32)b2r2->nodes_dma, b2r2->base + BLT_AQ1_IP);
+	wmb();
+	writel((u32)last_dma, b2r2->base + BLT_AQ1_LNA);
+}
+
+bool u8500_b2r2_available(void)
+{
+	bool avail;
+
+	mutex_lock(&g_b2r2_lock);
+	avail = (g_b2r2 != NULL);
+	mutex_unlock(&g_b2r2_lock);
+	return avail;
+}
+EXPORT_SYMBOL_GPL(u8500_b2r2_available);
+
+int u8500_b2r2_convert_st12(dma_addr_t src_dma, u32 src_w, u32 src_h,
+			    u32 crop_w, u32 crop_h,
+			    dma_addr_t dst_dma, u32 dst_w, u32 dst_h,
+			    u32 dst_fourcc)
+{
+	struct b2r2_dev *b2r2;
+	struct b2r2_q_data sq, dq;
+	const struct b2r2_fmt *sf, *df;
+	unsigned long flags;
+	int num_nodes, ret, wait;
+
+	sf = find_fmt(V4L2_PIX_FMT_YUV420MB, true);
+	df = find_fmt(dst_fourcc, false);
+	if (!sf || !df)
+		return -EINVAL;
+	if (!crop_w || !crop_h || crop_w > src_w || crop_h > src_h ||
+	    !dst_w || !dst_h)
+		return -EINVAL;
+
+	mutex_lock(&g_b2r2_lock);
+	b2r2 = g_b2r2;
+	if (!b2r2) {
+		mutex_unlock(&g_b2r2_lock);
+		return -ENODEV;
+	}
+
+	mutex_lock(&b2r2->dev_mutex);
+	mutex_unlock(&g_b2r2_lock);
+
+	/* Wait briefly if an M2M userspace blit is currently in flight */
+	for (wait = 0; wait < 200; wait++) {
+		spin_lock_irqsave(&b2r2->irqlock, flags);
+		if (!b2r2->curr_ctx && !b2r2->sync_active) {
+			spin_unlock_irqrestore(&b2r2->irqlock, flags);
+			break;
+		}
+		spin_unlock_irqrestore(&b2r2->irqlock, flags);
+		usleep_range(500, 1000);
+	}
+	if (wait == 200) {
+		mutex_unlock(&b2r2->dev_mutex);
+		return -EBUSY;
+	}
+
+	ret = pm_runtime_resume_and_get(b2r2->dev);
+	if (ret < 0) {
+		mutex_unlock(&b2r2->dev_mutex);
+		return ret;
+	}
+
+	sq.fmt = sf;
+	sq.width = src_w;
+	sq.height = src_h;
+	sq.bytesperline = src_w;
+	sq.sizeimage = (src_w * src_h * sf->bpp) / 8;
+
+	dq.fmt = df;
+	dq.width = dst_w;
+	dq.height = dst_h;
+	dq.bytesperline = (dst_w * df->pitch_bpp) / 8;
+	dq.sizeimage = (dst_w * dst_h * df->bpp) / 8;
+
+	num_nodes = b2r2_build_nodes_ext(b2r2, &sq, &dq, crop_w, crop_h,
+					 src_dma, dst_dma);
+	if (num_nodes < 0) {
+		ret = num_nodes;
+		goto out_pm;
+	}
+
+	reinit_completion(&b2r2->sync_done);
+	schedule_delayed_work(&b2r2->timeout_work,
+			      msecs_to_jiffies(B2R2_JOB_TIMEOUT_MS));
+	spin_lock_irqsave(&b2r2->irqlock, flags);
+	b2r2->sync_active = true;
+	b2r2->sync_err = 0;
+	b2r2_kick_aq1(b2r2, num_nodes);
+	spin_unlock_irqrestore(&b2r2->irqlock, flags);
+
+	if (!wait_for_completion_timeout(&b2r2->sync_done,
+					 msecs_to_jiffies(B2R2_JOB_TIMEOUT_MS + 100))) {
+		cancel_delayed_work_sync(&b2r2->timeout_work);
+		spin_lock_irqsave(&b2r2->irqlock, flags);
+		b2r2->sync_active = false;
+		spin_unlock_irqrestore(&b2r2->irqlock, flags);
+		b2r2_hw_reset(b2r2);
+		ret = -ETIMEDOUT;
+	} else {
+		cancel_delayed_work_sync(&b2r2->timeout_work);
+		ret = b2r2->sync_err;
+	}
+
+out_pm:
+	pm_runtime_mark_last_busy(b2r2->dev);
+	pm_runtime_put_autosuspend(b2r2->dev);
+	mutex_unlock(&b2r2->dev_mutex);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(u8500_b2r2_convert_st12);
+
 static void b2r2_device_run(void *priv)
 {
 	struct b2r2_ctx *ctx = priv;
@@ -783,7 +953,6 @@ static void b2r2_device_run(void *priv)
 	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
 	dma_addr_t src_dma = vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0);
 	dma_addr_t dst_dma = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
-	dma_addr_t last_dma;
 	unsigned long flags;
 	int num_nodes;
 
@@ -794,22 +963,12 @@ static void b2r2_device_run(void *priv)
 		return;
 	}
 
-	last_dma = b2r2->nodes_dma + (num_nodes - 1) * sizeof(struct b2r2_hw_node);
-
-	spin_lock_irqsave(&b2r2->irqlock, flags);
-	b2r2->curr_ctx = ctx;
-	b2r2_set_plugs(b2r2);
-	writel(BLT_ITS_AQ1_LNA_REACHED, b2r2->base + BLT_ITS);
-	writel(readl(b2r2->base + BLT_ITM0) | BLT_ITS_AQ1_LNA_REACHED,
-	       b2r2->base + BLT_ITM0);
-	writel(BLT_AQ_EN | BLT_AQ_PRIOR_3, b2r2->base + BLT_AQ1_CTL);
-	writel((u32)b2r2->nodes_dma, b2r2->base + BLT_AQ1_IP);
-	wmb();
-	writel((u32)last_dma, b2r2->base + BLT_AQ1_LNA);
-	spin_unlock_irqrestore(&b2r2->irqlock, flags);
-
 	schedule_delayed_work(&b2r2->timeout_work,
 			      msecs_to_jiffies(B2R2_JOB_TIMEOUT_MS));
+	spin_lock_irqsave(&b2r2->irqlock, flags);
+	b2r2->curr_ctx = ctx;
+	b2r2_kick_aq1(b2r2, num_nodes);
+	spin_unlock_irqrestore(&b2r2->irqlock, flags);
 }
 
 static const struct v4l2_m2m_ops b2r2_m2m_ops = {
@@ -1198,6 +1357,7 @@ static int b2r2_probe(struct platform_device *pdev)
 	b2r2->dev = dev;
 	mutex_init(&b2r2->dev_mutex);
 	spin_lock_init(&b2r2->irqlock);
+	init_completion(&b2r2->sync_done);
 	INIT_DELAYED_WORK(&b2r2->timeout_work, b2r2_timeout_work);
 
 	b2r2->base = devm_platform_ioremap_resource(pdev, 0);
@@ -1283,8 +1443,13 @@ static int b2r2_probe(struct platform_device *pdev)
 		goto err_m2m;
 
 	platform_set_drvdata(pdev, b2r2);
+	pm_runtime_set_autosuspend_delay(dev, 200);
+	pm_runtime_use_autosuspend(dev);
 	pm_runtime_set_suspended(dev);
 	pm_runtime_enable(dev);
+	mutex_lock(&g_b2r2_lock);
+	g_b2r2 = b2r2;
+	mutex_unlock(&g_b2r2_lock);
 	dev_info(dev, "DB8500 B2R2 V4L2 M2M registered as /dev/video%d (IRQ %d, runtime PM)\n",
 		 b2r2->vdev.num, b2r2->irq);
 	return 0;
@@ -1299,6 +1464,11 @@ err_v4l2:
 static void b2r2_remove(struct platform_device *pdev)
 {
 	struct b2r2_dev *b2r2 = platform_get_drvdata(pdev);
+
+	mutex_lock(&g_b2r2_lock);
+	if (g_b2r2 == b2r2)
+		g_b2r2 = NULL;
+	mutex_unlock(&g_b2r2_lock);
 
 	cancel_delayed_work_sync(&b2r2->timeout_work);
 	video_unregister_device(&b2r2->vdev);

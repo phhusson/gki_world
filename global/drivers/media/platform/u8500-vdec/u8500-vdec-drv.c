@@ -34,6 +34,7 @@
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 
+#include "u8500_b2r2_kapi.h"
 #include "u8500_cm_kapi.h"
 #include "u8500_vdec_h264.h"
 
@@ -97,6 +98,7 @@ struct u8500_vdec_ctx {
 
 	u32 out_w, out_h, out_sizeimage;
 	u32 cap_w, cap_h, cap_sizeimage;
+	u32 cap_fmt, cap_bpl, cap_disp_w, cap_disp_h;
 	struct v4l2_rect crop;
 	u32 out_seq, cap_seq;
 
@@ -143,7 +145,48 @@ struct u8500_vdec_ctx {
 	dma_addr_t mv_d[U8500_H264_MAX_DPB];
 	u32 mv_slots;
 	u32 mv_stride;
+
+	/* Internal ST12 DPB buffers (used when CAPTURE != ST12 via B2R2) */
+	void *dpb_v[U8500_H264_MAX_DPB];
+	dma_addr_t dpb_d[U8500_H264_MAX_DPB];
+	u32 dpb_slots;
+	u32 dpb_stride;
 };
+
+static inline bool vdec_uses_b2r2(const struct u8500_vdec_ctx *ctx)
+{
+	return ctx->cap_fmt != V4L2_PIX_FMT_YUV420MB;
+}
+
+static u32 vdec_fmt_bpp(u32 fourcc)
+{
+	switch (fourcc) {
+	case V4L2_PIX_FMT_XBGR32:
+		return 32;
+	case V4L2_PIX_FMT_UYVY:
+	case V4L2_PIX_FMT_RGB565:
+		return 16;
+	default:
+		return 12;
+	}
+}
+
+static void vdec_recalc_cap_geom(struct u8500_vdec_ctx *ctx)
+{
+	u32 bpp = vdec_fmt_bpp(ctx->cap_fmt);
+
+	if (vdec_uses_b2r2(ctx)) {
+		ctx->cap_disp_w = ctx->crop.width ? (ctx->crop.width & ~1U) : ctx->cap_w;
+		ctx->cap_disp_h = ctx->crop.height ? (ctx->crop.height & ~1U) : ctx->cap_h;
+		ctx->cap_bpl = (ctx->cap_disp_w * bpp) / 8U;
+		ctx->cap_sizeimage = ctx->cap_bpl * ctx->cap_disp_h;
+	} else {
+		ctx->cap_disp_w = ctx->cap_w;
+		ctx->cap_disp_h = ctx->cap_h;
+		ctx->cap_bpl = ctx->cap_w;
+		ctx->cap_sizeimage = ctx->cap_w * ctx->cap_h * 3U / 2U;
+	}
+}
 
 static inline struct u8500_vdec_ctx *fh_to_ctx(struct v4l2_fh *fh)
 {
@@ -252,6 +295,14 @@ static void vdec_sva_teardown(struct u8500_vdec_ctx *ctx)
 	ctx->int2_phys = ctx->mv_esram_phys = ctx->int0_esram_phys = 0;
 	ctx->sva_ready = false;
 
+	for (i = 0; i < (int)ctx->dpb_slots; i++) {
+		if (ctx->dpb_v[i]) {
+			dma_free_coherent(dev, ctx->dpb_stride, ctx->dpb_v[i], ctx->dpb_d[i]);
+			ctx->dpb_v[i] = NULL;
+			ctx->dpb_d[i] = 0;
+		}
+	}
+	ctx->dpb_slots = 0;
 	for (i = 0; i < (int)ctx->mv_slots; i++) {
 		if (ctx->mv_v[i]) {
 			dma_free_coherent(dev, ctx->mv_stride, ctx->mv_v[i], ctx->mv_d[i]);
@@ -318,7 +369,12 @@ static int vdec_sva_init(struct u8500_vdec_ctx *ctx, u32 mb_w, u32 mb_h)
 	ctx->mv_stride = ALIGN(mb_w * mb_h * 192U, 4096U);
 	if (ctx->mv_stride < 0x10000U)
 		ctx->mv_stride = 0x10000U;
-	dpb_slots = clamp_t(u32, ctx->num_cap_bufs ? ctx->num_cap_bufs : 8, 2, U8500_H264_MAX_DPB);
+	dpb_slots = clamp_t(u32, ctx->min_cap_bufs, 2,
+			    vdec_uses_b2r2(ctx) ?
+			    ((mb_w * mb_h >= 120U * 68U) ? 6U : 8U) :
+			    U8500_H264_MAX_DPB);
+	if (!vdec_uses_b2r2(ctx) && ctx->num_cap_bufs)
+		dpb_slots = clamp_t(u32, ctx->num_cap_bufs, 2, U8500_H264_MAX_DPB);
 	ctx->mv_slots = dpb_slots;
 	ctx->dpb.cap = (int)dpb_slots;
 	for (i = 0; i < (int)dpb_slots; i++) {
@@ -330,6 +386,21 @@ static int vdec_sva_init(struct u8500_vdec_ctx *ctx, u32 mb_w, u32 mb_h)
 			goto err;
 		}
 		ctx->dpb.slot[i].mv_phys = (u32)ctx->mv_d[i];
+	}
+
+	if (vdec_uses_b2r2(ctx)) {
+		ctx->dpb_stride = ALIGN(mb_w * 16U * mb_h * 16U * 3U / 2U, 4096U);
+		ctx->dpb_slots = dpb_slots;
+		for (i = 0; i < (int)dpb_slots; i++) {
+			ctx->dpb_v[i] = dma_alloc_coherent(dev, ctx->dpb_stride,
+							   &ctx->dpb_d[i], GFP_KERNEL);
+			if (!ctx->dpb_v[i]) {
+				dev_err(dev, "failed to alloc ST12 DPB slot %d/%u (%u B)\n",
+					i, dpb_slots, ctx->dpb_stride);
+				ret = -ENOMEM;
+				goto err;
+			}
+		}
 	}
 
 	if (!vdec->hsem_pushed) {
@@ -523,29 +594,63 @@ static bool vdec_emit_slot(struct u8500_vdec_ctx *ctx, int s, bool is_last)
 	struct u8500_h264_dpb_slot *slot = &ctx->dpb.slot[s];
 	struct vb2_v4l2_buffer *vbuf = NULL;
 	unsigned long flags;
+	int dst_idx;
+	bool ok = true;
 
-	if (slot->cap_idx < 0 || slot->cap_idx >= VIDEO_MAX_FRAME) {
+	if (vdec_uses_b2r2(ctx)) {
+		dst_idx = vdec_find_free_cap_buf(ctx);
+		if (dst_idx < 0)
+			return false;
+
+		spin_lock_irqsave(&ctx->q_lock, flags);
+		vbuf = ctx->queued_cap[dst_idx];
+		if (vbuf)
+			ctx->queued_cap[dst_idx] = NULL;
+		spin_unlock_irqrestore(&ctx->q_lock, flags);
+		if (!vbuf)
+			return false;
+
+		if (u8500_b2r2_convert_st12(slot->fb_phys,
+					    ctx->cap_w, ctx->cap_h,
+					    ctx->cap_disp_w, ctx->cap_disp_h,
+					    ctx->cap_dma[dst_idx],
+					    ctx->cap_disp_w, ctx->cap_disp_h,
+					    ctx->cap_fmt) != 0) {
+			dev_err_ratelimited(ctx->vdec->dev,
+					    "B2R2 ST12->%p4cc conversion failed\n",
+					    &ctx->cap_fmt);
+			ok = false;
+		}
+
 		slot->needs_output = false;
 		if (!slot->is_ref) {
 			slot->in_use = false;
 			slot->cap_idx = -1;
 		}
-		return false;
-	}
+	} else {
+		if (slot->cap_idx < 0 || slot->cap_idx >= VIDEO_MAX_FRAME) {
+			slot->needs_output = false;
+			if (!slot->is_ref) {
+				slot->in_use = false;
+				slot->cap_idx = -1;
+			}
+			return false;
+		}
 
-	spin_lock_irqsave(&ctx->q_lock, flags);
-	vbuf = ctx->queued_cap[slot->cap_idx];
-	if (vbuf)
-		ctx->queued_cap[slot->cap_idx] = NULL;
-	spin_unlock_irqrestore(&ctx->q_lock, flags);
+		spin_lock_irqsave(&ctx->q_lock, flags);
+		vbuf = ctx->queued_cap[slot->cap_idx];
+		if (vbuf)
+			ctx->queued_cap[slot->cap_idx] = NULL;
+		spin_unlock_irqrestore(&ctx->q_lock, flags);
 
-	if (!vbuf)
-		return false;
+		if (!vbuf)
+			return false;
 
-	slot->needs_output = false;
-	if (!slot->is_ref) {
-		slot->in_use = false;
-		slot->cap_idx = -1;
+		slot->needs_output = false;
+		if (!slot->is_ref) {
+			slot->in_use = false;
+			slot->cap_idx = -1;
+		}
 	}
 
 	vb2_set_plane_payload(&vbuf->vb2_buf, 0, ctx->cap_sizeimage);
@@ -556,7 +661,8 @@ static bool vdec_emit_slot(struct u8500_vdec_ctx *ctx, int s, bool is_last)
 	if (is_last)
 		vbuf->flags |= V4L2_BUF_FLAG_LAST;
 
-	vb2_buffer_done(&vbuf->vb2_buf, VB2_BUF_STATE_DONE);
+	vb2_buffer_done(&vbuf->vb2_buf,
+			ok ? VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
 	return true;
 }
 
@@ -677,11 +783,11 @@ static void vdec_update_format_from_sps(struct u8500_vdec_ctx *ctx,
 
 	ctx->cap_w = vid_w;
 	ctx->cap_h = vid_h;
-	ctx->cap_sizeimage = vid_w * vid_h * 3U / 2U;
 	ctx->crop.left = (s32)cl;
 	ctx->crop.top = (s32)ct;
 	ctx->crop.width = cw;
 	ctx->crop.height = ch;
+	vdec_recalc_cap_geom(ctx);
 	ctx->last_sps_id = sps->sps_id;
 	ctx->header_parsed = true;
 
@@ -759,8 +865,10 @@ static int vdec_decode_au(struct u8500_vdec_ctx *ctx,
 	ctx->dpb.slot[cur_slot].in_use = true;
 	ctx->dpb.slot[cur_slot].is_ref = (sl0->nal_ref_idc != 0) ? 1 : 0;
 	ctx->dpb.slot[cur_slot].needs_output = true;
-	ctx->dpb.slot[cur_slot].cap_idx = cap_idx;
-	ctx->dpb.slot[cur_slot].fb_phys = ctx->cap_dma[cap_idx];
+	ctx->dpb.slot[cur_slot].cap_idx = vdec_uses_b2r2(ctx) ? -1 : cap_idx;
+	ctx->dpb.slot[cur_slot].fb_phys = vdec_uses_b2r2(ctx) ?
+					  (u32)ctx->dpb_d[cur_slot] :
+					  ctx->cap_dma[cap_idx];
 	ctx->dpb.slot[cur_slot].frame_num = sl0->frame_num;
 	ctx->dpb.slot[cur_slot].frame_num_wrap = sl0->frame_num;
 	ctx->dpb.slot[cur_slot].pic_num = sl0->frame_num;
@@ -1165,14 +1273,23 @@ static void vdec_work_fn(struct work_struct *work)
 				ctx->dpb.max_lt_idx = -1;
 			}
 
-			/* Need a free CAPTURE buffer (queued & not referenced in DPB) */
-			cap_idx = vdec_find_free_cap_buf(ctx);
-			if (cap_idx < 0) {
-				/* Emit oldest reordered picture so client can recycle it */
-				vdec_flush_one_lowest_poc(ctx, false);
-				cap_idx = vdec_find_free_cap_buf(ctx);
-				if (cap_idx < 0)
+			/* Need a free CAPTURE buffer (in ST12 mode, pinned in DPB) */
+			if (vdec_uses_b2r2(ctx)) {
+				cap_idx = 0;
+				eff_reorder = min_t(int, ctx->reorder_depth,
+						    max_t(int, (int)ctx->dpb.cap - 2, 0));
+				if (vdec_count_pending_output(ctx) >= eff_reorder &&
+				    vdec_find_free_cap_buf(ctx) < 0)
 					break;
+			} else {
+				cap_idx = vdec_find_free_cap_buf(ctx);
+				if (cap_idx < 0) {
+					/* Emit oldest reordered picture so client can recycle it */
+					vdec_flush_one_lowest_poc(ctx, false);
+					cap_idx = vdec_find_free_cap_buf(ctx);
+					if (cap_idx < 0)
+						break;
+				}
 			}
 
 			/* Pop OUTPUT buffer and copy compressed AU into contiguous bs_in */
@@ -1211,7 +1328,9 @@ static void vdec_work_fn(struct work_struct *work)
 			u8500_h264_dpb_mark_picture(&ctx->dpb, sps, &ctx->slices[0], cur_slot);
 
 			eff_reorder = min_t(int, ctx->reorder_depth,
-					    max_t(int, (int)ctx->num_cap_bufs - 2, 0));
+					    max_t(int, (int)(vdec_uses_b2r2(ctx) ?
+							     ctx->dpb.cap :
+							     ctx->num_cap_bufs) - 2, 0));
 			while (vdec_count_pending_output(ctx) > eff_reorder)
 				if (!vdec_flush_one_lowest_poc(ctx, false))
 					break;
@@ -1240,8 +1359,22 @@ static int vdec_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 		u32 mb_w = DIV_ROUND_UP(ctx->cap_w, 16);
 		u32 mb_h = DIV_ROUND_UP(ctx->cap_h, 16);
 		u32 mv_s = max_t(u32, ALIGN(mb_w * mb_h * 192U, 4096U), 0x10000U);
-		u32 max_pool_bufs = (35U * 1024U * 1024U) / max_t(u32, ctx->cap_sizeimage + mv_s, 1U);
-		u32 max_bufs = clamp_t(u32, max_pool_bufs, 2U, U8500_H264_MAX_DPB);
+		u32 st12_s = vdec_uses_b2r2(ctx) ?
+			     ALIGN(ctx->cap_w * ctx->cap_h * 3U / 2U, 4096U) : 0;
+		u32 avail = 40U * 1024U * 1024U;
+		u32 max_pool_bufs, max_bufs;
+
+		if (vdec_uses_b2r2(ctx)) {
+			u32 dpb_n = (mb_w * mb_h >= 120U * 68U) ? 6U : 8U;
+			u32 dpb_cost = dpb_n * (st12_s + mv_s);
+
+			avail = avail > dpb_cost ? (avail - dpb_cost) : ctx->cap_sizeimage * 2U;
+			max_pool_bufs = avail / max_t(u32, ctx->cap_sizeimage, 1U);
+		} else {
+			max_pool_bufs = (35U * 1024U * 1024U) /
+					max_t(u32, ctx->cap_sizeimage + mv_s, 1U);
+		}
+		max_bufs = clamp_t(u32, max_pool_bufs, 2U, U8500_H264_MAX_DPB);
 
 		sz = ctx->cap_sizeimage;
 		if (*nbuffers < 2)
@@ -1420,13 +1553,54 @@ static int vdec_enum_fmt_out(struct file *file, void *priv,
 	return 0;
 }
 
+static const u32 vdec_cap_fmts[] = {
+	V4L2_PIX_FMT_UYVY,
+	V4L2_PIX_FMT_XBGR32,
+	V4L2_PIX_FMT_RGB565,
+	V4L2_PIX_FMT_YUV420MB,
+};
+
+static bool vdec_is_valid_cap_fmt(u32 fourcc)
+{
+	if (fourcc == V4L2_PIX_FMT_YUV420MB)
+		return true;
+	if (!u8500_b2r2_available())
+		return false;
+	return fourcc == V4L2_PIX_FMT_UYVY ||
+	       fourcc == V4L2_PIX_FMT_XBGR32 ||
+	       fourcc == V4L2_PIX_FMT_RGB565;
+}
+
 static int vdec_enum_fmt_cap(struct file *file, void *priv,
 			     struct v4l2_fmtdesc *f)
 {
-	if (f->index != 0)
-		return -EINVAL;
-	f->pixelformat = V4L2_PIX_FMT_YUV420MB;
-	strscpy(f->description, "ST-Ericsson YUV420MB (ST12)", sizeof(f->description));
+	u32 fmt;
+
+	if (!u8500_b2r2_available()) {
+		if (f->index != 0)
+			return -EINVAL;
+		fmt = V4L2_PIX_FMT_YUV420MB;
+	} else {
+		if (f->index >= ARRAY_SIZE(vdec_cap_fmts))
+			return -EINVAL;
+		fmt = vdec_cap_fmts[f->index];
+	}
+
+	f->pixelformat = fmt;
+	switch (fmt) {
+	case V4L2_PIX_FMT_UYVY:
+		strscpy(f->description, "UYVY 4:2:2 (via B2R2)", sizeof(f->description));
+		break;
+	case V4L2_PIX_FMT_XBGR32:
+		strscpy(f->description, "32-bit XBGR 8-8-8-8 (XR24 via B2R2)", sizeof(f->description));
+		break;
+	case V4L2_PIX_FMT_RGB565:
+		strscpy(f->description, "16-bit RGB 5-6-5 (via B2R2)", sizeof(f->description));
+		break;
+	default:
+		strscpy(f->description, "ST-Ericsson YUV420MB (ST12)", sizeof(f->description));
+		break;
+	}
 	return 0;
 }
 
@@ -1448,13 +1622,15 @@ static int vdec_g_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct u8500_vdec_ctx *ctx = fh_to_ctx(file_to_v4l2_fh(file));
 
-	f->fmt.pix.width = ctx->cap_w;
-	f->fmt.pix.height = ctx->cap_h;
-	f->fmt.pix.pixelformat = V4L2_PIX_FMT_YUV420MB;
+	f->fmt.pix.width = ctx->cap_disp_w;
+	f->fmt.pix.height = ctx->cap_disp_h;
+	f->fmt.pix.pixelformat = ctx->cap_fmt;
 	f->fmt.pix.field = V4L2_FIELD_NONE;
-	f->fmt.pix.bytesperline = ctx->cap_w;
+	f->fmt.pix.bytesperline = ctx->cap_bpl;
 	f->fmt.pix.sizeimage = ctx->cap_sizeimage;
-	f->fmt.pix.colorspace = V4L2_COLORSPACE_REC709;
+	f->fmt.pix.colorspace = (ctx->cap_fmt == V4L2_PIX_FMT_XBGR32 ||
+				 ctx->cap_fmt == V4L2_PIX_FMT_RGB565) ?
+				V4L2_COLORSPACE_SRGB : V4L2_COLORSPACE_REC709;
 	return 0;
 }
 
@@ -1480,20 +1656,38 @@ static int vdec_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f
 static int vdec_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct u8500_vdec_ctx *ctx = fh_to_ctx(file_to_v4l2_fh(file));
-	u32 w = ctx->header_parsed ? ctx->cap_w :
-		clamp_t(u32, ALIGN(f->fmt.pix.width ? f->fmt.pix.width : ctx->cap_w, 16),
-			VDEC_MIN_WIDTH, VDEC_MAX_WIDTH);
-	u32 h = ctx->header_parsed ? ctx->cap_h :
-		clamp_t(u32, ALIGN(f->fmt.pix.height ? f->fmt.pix.height : ctx->cap_h, 16),
-			VDEC_MIN_HEIGHT, VDEC_MAX_HEIGHT);
+	u32 fmt = vdec_is_valid_cap_fmt(f->fmt.pix.pixelformat) ?
+		  f->fmt.pix.pixelformat : ctx->cap_fmt;
+	u32 bpp = vdec_fmt_bpp(fmt);
+	u32 w, h;
+
+	if (fmt != V4L2_PIX_FMT_YUV420MB) {
+		w = ctx->header_parsed ? (ctx->crop.width & ~1U) :
+			clamp_t(u32, ALIGN(f->fmt.pix.width ? f->fmt.pix.width : ctx->cap_w, 2),
+				VDEC_MIN_WIDTH, VDEC_MAX_WIDTH);
+		h = ctx->header_parsed ? (ctx->crop.height & ~1U) :
+			clamp_t(u32, ALIGN(f->fmt.pix.height ? f->fmt.pix.height : ctx->cap_h, 2),
+				VDEC_MIN_HEIGHT, VDEC_MAX_HEIGHT);
+		f->fmt.pix.bytesperline = (w * bpp) / 8U;
+		f->fmt.pix.sizeimage = f->fmt.pix.bytesperline * h;
+	} else {
+		w = ctx->header_parsed ? ctx->cap_w :
+			clamp_t(u32, ALIGN(f->fmt.pix.width ? f->fmt.pix.width : ctx->cap_w, 16),
+				VDEC_MIN_WIDTH, VDEC_MAX_WIDTH);
+		h = ctx->header_parsed ? ctx->cap_h :
+			clamp_t(u32, ALIGN(f->fmt.pix.height ? f->fmt.pix.height : ctx->cap_h, 16),
+				VDEC_MIN_HEIGHT, VDEC_MAX_HEIGHT);
+		f->fmt.pix.bytesperline = w;
+		f->fmt.pix.sizeimage = w * h * 3U / 2U;
+	}
 
 	f->fmt.pix.width = w;
 	f->fmt.pix.height = h;
-	f->fmt.pix.pixelformat = V4L2_PIX_FMT_YUV420MB;
+	f->fmt.pix.pixelformat = fmt;
 	f->fmt.pix.field = V4L2_FIELD_NONE;
-	f->fmt.pix.bytesperline = w;
-	f->fmt.pix.sizeimage = w * h * 3U / 2U;
-	f->fmt.pix.colorspace = V4L2_COLORSPACE_REC709;
+	f->fmt.pix.colorspace = (fmt == V4L2_PIX_FMT_XBGR32 ||
+				 fmt == V4L2_PIX_FMT_RGB565) ?
+				V4L2_COLORSPACE_SRGB : V4L2_COLORSPACE_REC709;
 	return 0;
 }
 
@@ -1516,11 +1710,11 @@ static int vdec_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	if (!ctx->header_parsed) {
 		ctx->cap_w = ctx->out_w;
 		ctx->cap_h = ctx->out_h;
-		ctx->cap_sizeimage = ctx->cap_w * ctx->cap_h * 3U / 2U;
 		ctx->crop.left = 0;
 		ctx->crop.top = 0;
 		ctx->crop.width = ctx->cap_w;
 		ctx->crop.height = ctx->cap_h;
+		vdec_recalc_cap_geom(ctx);
 	}
 	return 0;
 }
@@ -1538,9 +1732,20 @@ static int vdec_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 	if (ret)
 		return ret;
 
-	ctx->cap_w = f->fmt.pix.width;
-	ctx->cap_h = f->fmt.pix.height;
-	ctx->cap_sizeimage = f->fmt.pix.sizeimage;
+	ctx->cap_fmt = f->fmt.pix.pixelformat;
+	if (!ctx->header_parsed) {
+		ctx->cap_w = ALIGN(f->fmt.pix.width, 16);
+		ctx->cap_h = ALIGN(f->fmt.pix.height, 16);
+		ctx->crop.left = 0;
+		ctx->crop.top = 0;
+		ctx->crop.width = f->fmt.pix.width;
+		ctx->crop.height = f->fmt.pix.height;
+	}
+	vdec_recalc_cap_geom(ctx);
+	f->fmt.pix.width = ctx->cap_disp_w;
+	f->fmt.pix.height = ctx->cap_disp_h;
+	f->fmt.pix.bytesperline = ctx->cap_bpl;
+	f->fmt.pix.sizeimage = ctx->cap_sizeimage;
 	return 0;
 }
 
@@ -1551,6 +1756,17 @@ static int vdec_g_selection(struct file *file, void *priv,
 
 	if (s->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
 		return -EINVAL;
+
+	if (vdec_uses_b2r2(ctx)) {
+		s->r.left = 0;
+		s->r.top = 0;
+		s->r.width = ctx->cap_disp_w;
+		s->r.height = ctx->cap_disp_h;
+		return (s->target == V4L2_SEL_TGT_COMPOSE ||
+			s->target == V4L2_SEL_TGT_COMPOSE_DEFAULT ||
+			s->target == V4L2_SEL_TGT_COMPOSE_BOUNDS ||
+			s->target == V4L2_SEL_TGT_COMPOSE_PADDED) ? 0 : -EINVAL;
+	}
 
 	switch (s->target) {
 	case V4L2_SEL_TGT_COMPOSE:
@@ -1623,19 +1839,22 @@ static int vdec_subscribe_event(struct v4l2_fh *fh,
 static int vdec_enum_framesizes(struct file *file, void *priv,
 				struct v4l2_frmsizeenum *fsize)
 {
+	u32 step;
+
 	if (fsize->index != 0)
 		return -EINVAL;
 	if (fsize->pixel_format != V4L2_PIX_FMT_H264 &&
-	    fsize->pixel_format != V4L2_PIX_FMT_YUV420MB)
+	    !vdec_is_valid_cap_fmt(fsize->pixel_format))
 		return -EINVAL;
 
+	step = (fsize->pixel_format == V4L2_PIX_FMT_YUV420MB) ? 16 : 2;
 	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fsize->stepwise.min_width = VDEC_MIN_WIDTH;
 	fsize->stepwise.max_width = VDEC_MAX_WIDTH;
-	fsize->stepwise.step_width = 16;
+	fsize->stepwise.step_width = step;
 	fsize->stepwise.min_height = VDEC_MIN_HEIGHT;
 	fsize->stepwise.max_height = VDEC_MAX_HEIGHT;
-	fsize->stepwise.step_height = 16;
+	fsize->stepwise.step_height = step;
 	return 0;
 }
 
@@ -1723,9 +1942,11 @@ static int vdec_open(struct file *file)
 	ctx->out_sizeimage = 0x80000U;
 	ctx->cap_w = VDEC_DEF_WIDTH;
 	ctx->cap_h = VDEC_DEF_HEIGHT;
-	ctx->cap_sizeimage = ctx->cap_w * ctx->cap_h * 3U / 2U;
+	ctx->cap_fmt = u8500_b2r2_available() ? V4L2_PIX_FMT_UYVY :
+						V4L2_PIX_FMT_YUV420MB;
 	ctx->crop.width = ctx->cap_w;
 	ctx->crop.height = ctx->cap_h;
+	vdec_recalc_cap_geom(ctx);
 	ctx->min_cap_bufs = 4;
 	ctx->dpb.max_lt_idx = -1;
 	for (i = 0; i < U8500_H264_MAX_DPB; i++)

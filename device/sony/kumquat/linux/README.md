@@ -900,3 +900,48 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID
    probing if left enabled.
+30. **Zero-copy H.264 decode in Weston (`u8500-vdec` + in-kernel `u8500-b2r2` + `u8500_cm` ESRAM fix)**:
+    - `global/drivers/media/platform/u8500-b2r2/u8500_b2r2_kapi.h` and
+      `u8500-b2r2.c` export `u8500_b2r2_available()` and
+      `u8500_b2r2_convert_st12()` (with `schedule_delayed_work()` armed prior
+      to `b2r2_kick_aq1()`, `cancel_delayed_work_sync()` on completion, and
+      200 ms runtime PM autosuspend).
+    - `global/drivers/media/platform/u8500-vdec/u8500-vdec-drv.c` keeps SVA
+      DPB reference frames internally in `ST12` and hardware-converts output
+      frames directly into queued V4L2 `CAPTURE` DMABUF buffers via B2R2,
+      advertising `UYVY` (default when `u8500-b2r2` is bound), `XBGR32`
+      (`XR24`), `RGB565` (`RGBP`), and native `ST12`, with `step=2` frame
+      sizes for `H264`/linear formats (keeping `16` for `ST12`) so non-16-aligned
+      heights such as `1920x1080` negotiate cleanly in GStreamer.
+      `vdec_queue_setup()` reserves `40 MiB` (leaving room for the `OUTPUT`
+      queue and SVA scratch inside the `60 MiB` `vdec_dma_pool`).
+    - **Critical `u8500_cm` ESRAM / `DMA40-LCPA` overlap fix**
+      (`soc/stericsson/u8500/linux/nmf-cm/configuration.c`): moved
+      `U8500_ESRAM_CM_BASE` from `0x40010000` (`448 KiB`) to `0x40020000`
+      (`U8500_ESRAM_BANK1`, `384 KiB`, `0x40020000..0x4007FFFF`). Previously
+      `SVA` overwrote live `DMA40-LCPA` descriptors at `0x40010000..0x400107FF`,
+      freezing `IRQ 62` (`dma40`) and `IRQ 87` (`mmci-pl18x`) and deadlocking
+      `jbd2/mmcblk0p11-8` in `mmc_blk_rw_wait` (caught via `dmesg-ramoops-0`
+      from the `mlockall()` `kumquat-wdt` helper on standalone Debian).
+    - Verified live on `BX9030V0CX` (Debian 13 `trixie`, Weston 14.0.2,
+      Mesa 25.0.7 Lima, coupled `ApIdle` ON, dynamic `APE`/`DDR` OPP `auto`,
+      Mali `simple_ondemand`, stock GStreamer 1.26):
+      - Plain auto-negotiated
+        `gst-launch-1.0 filesrc ! h264parse ! v4l2h264dec ! waylandsink`
+        imports `video/x-raw(memory:DMABuf), format=DMA_DRM, drm-format=UYVY`
+        with zero capsfilter and zero errors:
+        - `480x848` High Profile L3.0 (90 frames): **`0.957 s` (~94.0 fps)**
+        - `848x480` High Profile L3.0 (90 frames): **`0.963 s` (~93.4 fps)**
+        - `1280x720` High Profile L3.1 (90 frames): **`2.097 s` (~42.9 fps)**;
+          5x back-to-back: `2.047 s, 2.106 s, 2.438 s, 2.104 s, 2.106 s`
+        - Live `weston-screenshooter` capture of `480x848` (`sync=true`)
+          confirmed crisp frame `32` (`00:00:01.067`) with exact colors and
+          zero artifacts; `720p` `UYVY` frame 0 luma vs ref:
+          `mean_abs_diff=0.000 max_diff=0`.
+      - `1920x1080` High Profile L4.0 (60 frames) -> `UYVY` -> `fakesink`:
+        **`2.990 s` (~20.1 fps)**, zero errors (`waylandsink` rejects
+        `1920x1080` `UYVY` `4147200 B` with `cannot have a wl_buffer` cleanly
+        without hanging). `u8500-b2r2` cleanly returns to `pm=suspended`.
+      - `TRY_FMT` on `/dev/video1` accepts `UYVY`, `XR24`, `RGBP`, and `ST12`;
+        stock `v4l2h264dec` auto-negotiates `UYVY` (`BGRx`/`RGB16` capsfilters
+        currently fail `h264parse` negotiation).
