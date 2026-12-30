@@ -1661,9 +1661,38 @@ Verified live on SM-G970F (`RF8M40550Q`, `beyond0lte-6.18`):
     - **Real `DECON2` (`0x19050000`) → `DP0` (`0x130b0000`)** video mode
       running at **60 Hz** (`fcnt 15 -> 75 in 1s`, `lh=0`, `dpconn=0x32`,
       `int=0x3000`, `eint=0`, `STRM_VALID_MON=1`, `DPCD 0x205 = 0x01 IN_SYNC`)
-      displayed live **solid red** and **solid blue** in the glasses.
-      (Note: switching `color` without waiting for `RUN_STATUS=0` caused a
-      transient `mapi=1` underflow on `color=3`.)
+      displayed live **solid green**, **solid blue** (and half-height pure
+      red, likely 5V OTG / micro-OLED peak-red current limit), plus clean
+      stop-wait (`RUN_STATUS=0` poll + drop `LH_PWR_ON`).
+    - **Pin D 2-lane PHY mux** (`CMN_REG00A2` `0x0288` = `0xcc` / `0x33`)
+      verified for `lanes == 2`.
+    - **Real `DECON2` `WIN0` DMA (`GF1`)** live-verified (`decon2_fps=60`,
+      `crc=cfa8/7b5c/412d/7727`, `idma_irq=0x00010001`, `dpp_irq=0x00010001`,
+      `err=0`) displaying a full 1920×1080 test pattern alongside `DECON0`'s
+      phone screen (`WIN5` / `GF0` at `0xca000000`). Three root causes fixed:
+      1. Shared blender window regs (`0x1000..0x1018`) live in **`DECON0`
+         (`0x19031000`)**, not `DECON2` (`0x19051000`), per vendor
+         `decon_reg.c:1912-1916`.
+      2. Preserved `IDMA_IN_CON` `BIT(25)` (`0x02000000`) when selecting
+         `XRGB8888` (`4 << 11`).
+      3. Used real contiguous physical DRAM (not `decon0`'s translated IOVA
+         `0xff800000`, since `SysMMU` is bypassed while `simpledrm` runs).
+    - **Proper DRM/KMS/DP/fbdev driver (`exynos9820-dp 1.0.0`,
+      `CONFIG_DRM_EXYNOS9820_DP=y`):**
+      - `late_initcall()` probe registers `/dev/dri/card1` + `card1-DP-1`
+        (`DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC`) alongside `card0`
+        (`simpledrm`).
+      - Standard `drm_dp_aux` + `drm_edid_read_ddc()` reads the real Xreal Air
+        EDID over `drm_dp_aux.ddc` (**3× `1920x1080` modes**).
+      - `drm_gem_dma_helper` allocates contiguous `linux_cma` DRAM
+        (`0x98e00000`, 32-bit DMA mask, no SysMMU) and `drm_client_setup()`
+        creates **`/dev/fb1`** (`1920,1080`, 32 bpp, stride `7680`).
+      - `atomic_enable()` trains the link (4-lane HBR, `LOCKED` → `PASSED`),
+        computes dynamic timings / MVID / NVID / AVI InfoFrame / `TU`
+        (`13.200000000` for 4-lane HBR, `26.4` for 2-lane HBR), and runs at
+        **`decon2_fps=61`** (`err=0`, `int=0x3000`, `eint=0`, `mapi=0`).
+      - Live-verified visually by writing `/dev/urandom` to `/dev/fb1`
+        (static on top half of the glasses, black below).
   - **VIA `2109` USB-C HDMI dock (`DP caps=0x00000c05`, C+D):**
     - `PDO2: 9000 mV / 1780 mA [selected]` with external PD power.
     - Preferring Pin C (`0x04`) stopped the repeating `pd=0x90` IRQ loop.
