@@ -7,6 +7,7 @@
 #include <linux/clk.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/mfd/db8500-prcmu.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/semaphore.h>
@@ -324,6 +325,10 @@ void OSAL_DisablePwrRessource(t_nmf_power_resource resource, t_uint32 firstParam
 		if (regulator_disable(osalEnv.mpc[idx].pipe_regulator) < 0)
 			pr_err("CM Driver(%s): can't disable regulator %s-pipe\n",
 			       __func__, osalEnv.mpc[idx].name);
+		if (firstParam == SVA_CORE_ID) {
+			prcmu_qos_remove_requirement(PRCMU_QOS_DDR_OPP, "sva");
+			prcmu_qos_remove_requirement(PRCMU_QOS_APE_OPP, "sva");
+		}
 		break;
 	}
 	case CM_OSAL_POWER_HSEM:
@@ -369,6 +374,10 @@ t_cm_error OSAL_EnablePwrRessource(t_nmf_power_resource resource, t_uint32 first
 		unsigned idx = COREIDX(firstParam);
 		if (idx >= NB_MPC)
 			return CM_INVALID_PARAMETER;
+		if (firstParam == SVA_CORE_ID) {
+			prcmu_qos_add_requirement(PRCMU_QOS_APE_OPP, "sva", 100);
+			prcmu_qos_add_requirement(PRCMU_QOS_DDR_OPP, "sva", 100);
+		}
 		if (regulator_enable(osalEnv.mpc[idx].pipe_regulator) < 0)
 			pr_err("CM Driver(%s): can't enable regulator %s-pipe\n",
 			       __func__, osalEnv.mpc[idx].name);

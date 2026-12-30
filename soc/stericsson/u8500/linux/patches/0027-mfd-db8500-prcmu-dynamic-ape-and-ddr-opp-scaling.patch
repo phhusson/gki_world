@@ -1,0 +1,962 @@
+From: Antigravity <antigravity@gki-world>
+Subject: [PATCH 27/27] mfd: db8500-prcmu: implement dynamic APE and DDR OPP scaling
+
+Mainline db8500-prcmu leaves APE at APE_100_OPP (VAPE=1125 mV, ACLK/DMACLK=
+200 MHz) and DDR at DDR_100_OPP (400 MHz) permanently because prcmu_qos_*()
+are inline no-ops, db8500_prcmu_set_ddr_opp() is unimplemented, and
+db8500_prcmu_early_init() leaves mb1_transfer.ape_opp == APE_NO_CHANGE so
+the first APE_100 -> APE_50 transition is silently skipped.
+
+Implement real dynamic APE and DDR OPP scaling:
+- Fix mb1_transfer.ape_opp sync from hardware in db8500_prcmu_probe(), fix
+  the APE_50_PARTLY_25_OPP ack check, move the same-OPP check under
+  mb1_transfer.lock, and add a 5 s timeout on MB1 completion.
+- Save/clamp PRCM_SGACLK_MGT's 5-bit CLKPLLDIV when leaving APE_100_OPP
+  and restore it on return to APE_100_OPP: PRCMU firmware halves APE
+  clocks by shifting CLKPLLDIV left by 1, which overflows div=16 (49.92 MHz
+  Mali-400 OPP) out of bits [4:0] into bit 5 (CLKPLLSW) and leaves SGA
+  clocked at div=0 (stopped), hanging the AXI bus on next GPU resume.
+- Populate missing PRCMU_ACLK entry in clk_mgt[] (previously zeroed,
+  reading PRCM_ARMCLKFIX_MGT at 0x000 instead of PRCM_ACLK_MGT at 0x004)
+  and mark aclk, dmaclk, and mcdeclk CLK_GET_RATE_NOCACHE.
+- Add db8500_prcmu_set_ddr_opp() writing PRCM_DDR_SUBSYS_APE_MINBW.
+- Implement mutex-protected prcmu_qos_add/update/remove_requirement() with
+  residency time-in-state, transition counters, a temporary "boot" 100%
+  floor released at late_initcall_sync(), system-sleep resume resync, and
+  read/write ape_opp and ddr_opp sysfs attributes on 80157000.prcmu.
+- Vote dynamically from CPUFreq (set_armss_rate: 200 MHz -> APE 50/DDR 25,
+  400 MHz -> APE 50/DDR 50, >=800 MHz -> APE 100/DDR 100), ordering QoS
+  changes before ARM OPP ramp-up and after ARM OPP ramp-down.
+- Wire clk_prcmu_opp_prepare/unprepare() to vote both APE=100 and DDR=100
+  and apply it to sgclk (Mali-400 GPU, via new clk_reg_prcmu_opp_scalable),
+  b2r2clk (B2R2 2D blitter), bmlclk (SVA MMDSP), and ipi2cclk (SIA MMDSP).
+
+---
+--- a/drivers/clk/ux500/clk-prcmu.c
++++ b/drivers/clk/ux500/clk-prcmu.c
+@@ -73,14 +73,20 @@
+ {
+ 	int err;
+ 	struct clk_prcmu *clk = to_clk_prcmu(hw);
++	const char *name = clk_hw_get_name(hw);
+ 
+ 	if (!clk->opp_requested) {
+-		err = prcmu_qos_add_requirement(PRCMU_QOS_APE_OPP,
+-						(char *)clk_hw_get_name(hw),
+-						100);
++		err = prcmu_qos_add_requirement(PRCMU_QOS_APE_OPP, name, 100);
+ 		if (err) {
+ 			pr_err("clk_prcmu: %s fail req APE OPP for %s.\n",
+-				__func__, clk_hw_get_name(hw));
++				__func__, name);
++			return err;
++		}
++		err = prcmu_qos_add_requirement(PRCMU_QOS_DDR_OPP, name, 100);
++		if (err) {
++			prcmu_qos_remove_requirement(PRCMU_QOS_APE_OPP, name);
++			pr_err("clk_prcmu: %s fail req DDR OPP for %s.\n",
++				__func__, name);
+ 			return err;
+ 		}
+ 		clk->opp_requested = 1;
+@@ -88,8 +94,8 @@
+ 
+ 	err = db8500_prcmu_request_clock(clk->cg_sel, true);
+ 	if (err) {
+-		prcmu_qos_remove_requirement(PRCMU_QOS_APE_OPP,
+-					(char *)clk_hw_get_name(hw));
++		prcmu_qos_remove_requirement(PRCMU_QOS_DDR_OPP, name);
++		prcmu_qos_remove_requirement(PRCMU_QOS_APE_OPP, name);
+ 		clk->opp_requested = 0;
+ 		return err;
+ 	}
+@@ -100,16 +106,16 @@
+ static void clk_prcmu_opp_unprepare(struct clk_hw *hw)
+ {
+ 	struct clk_prcmu *clk = to_clk_prcmu(hw);
++	const char *name = clk_hw_get_name(hw);
+ 
+ 	if (db8500_prcmu_request_clock(clk->cg_sel, false)) {
+-		pr_err("clk_prcmu: %s failed to disable %s.\n", __func__,
+-			clk_hw_get_name(hw));
++		pr_err("clk_prcmu: %s failed to disable %s.\n", __func__, name);
+ 		return;
+ 	}
+ 
+ 	if (clk->opp_requested) {
+-		prcmu_qos_remove_requirement(PRCMU_QOS_APE_OPP,
+-					(char *)clk_hw_get_name(hw));
++		prcmu_qos_remove_requirement(PRCMU_QOS_DDR_OPP, name);
++		prcmu_qos_remove_requirement(PRCMU_QOS_APE_OPP, name);
+ 		clk->opp_requested = 0;
+ 	}
+ }
+@@ -185,6 +191,14 @@
+ 	.recalc_rate = clk_prcmu_recalc_rate,
+ };
+ 
++static const struct clk_ops clk_prcmu_opp_scalable_ops = {
++	.prepare = clk_prcmu_opp_prepare,
++	.unprepare = clk_prcmu_opp_unprepare,
++	.recalc_rate = clk_prcmu_recalc_rate,
++	.determine_rate = clk_prcmu_determine_rate,
++	.set_rate = clk_prcmu_set_rate,
++};
++
+ static const struct clk_ops clk_prcmu_opp_volt_scalable_ops = {
+ 	.prepare = clk_prcmu_opp_volt_prepare,
+ 	.unprepare = clk_prcmu_opp_volt_unprepare,
+@@ -285,6 +299,16 @@
+ 			&clk_prcmu_opp_gate_ops);
+ }
+ 
++struct clk_hw *clk_reg_prcmu_opp_scalable(const char *name,
++					  const char *parent_name,
++					  u8 cg_sel,
++					  unsigned long rate,
++					  unsigned long flags)
++{
++	return clk_reg_prcmu(name, parent_name, cg_sel, rate, flags,
++			&clk_prcmu_opp_scalable_ops);
++}
++
+ struct clk_hw *clk_reg_prcmu_opp_volt_scalable(const char *name,
+ 					       const char *parent_name,
+ 					       u8 cg_sel,
+--- a/drivers/clk/ux500/clk.h
++++ b/drivers/clk/ux500/clk.h
+@@ -54,6 +54,12 @@
+ 				      u8 cg_sel,
+ 				      unsigned long flags);
+ 
++struct clk_hw *clk_reg_prcmu_opp_scalable(const char *name,
++					  const char *parent_name,
++					  u8 cg_sel,
++					  unsigned long rate,
++					  unsigned long flags);
++
+ struct clk_hw *clk_reg_prcmu_opp_volt_scalable(const char *name,
+ 					       const char *parent_name,
+ 					       u8 cg_sel,
+--- a/drivers/clk/ux500/u8500_of_clk.c
++++ b/drivers/clk/ux500/u8500_of_clk.c
+@@ -173,7 +173,7 @@
+ 	clk_reg_prcmu_rate("clk38m_to_clkgen", NULL, PRCMU_SYSCLK,
+ 			   CLK_IGNORE_UNUSED);
+ 	clk_reg_prcmu_rate("aclk", NULL, PRCMU_ACLK,
+-			   CLK_IGNORE_UNUSED);
++			   CLK_IGNORE_UNUSED | CLK_GET_RATE_NOCACHE);
+ 
+ 	/* TODO: add CLK009 if needed */
+ 
+@@ -200,12 +200,12 @@
+ 
+ 	if (sgaclk_parent)
+ 		u8500_prcmu_hw_clks.hws[PRCMU_SGACLK] =
+-			clk_reg_prcmu_scalable("sgclk", sgaclk_parent,
+-					       PRCMU_SGACLK, 0, 0);
++			clk_reg_prcmu_opp_scalable("sgclk", sgaclk_parent,
++						   PRCMU_SGACLK, 0, 0);
+ 	else
+ 		u8500_prcmu_hw_clks.hws[PRCMU_SGACLK] =
+-			clk_reg_prcmu_scalable("sgclk", NULL,
+-					       PRCMU_SGACLK, 0, 0);
++			clk_reg_prcmu_opp_scalable("sgclk", NULL,
++						   PRCMU_SGACLK, 0, 0);
+ 
+ 	u8500_prcmu_hw_clks.hws[PRCMU_UARTCLK] =
+ 		clk_reg_prcmu_gate("uartclk", NULL, PRCMU_UARTCLK, 0);
+@@ -249,15 +249,17 @@
+ 		clk_reg_prcmu_scalable("apetraceclk", NULL, PRCMU_APETRACECLK, 0,
+ 				       CLK_SET_RATE_GATE);
+ 	u8500_prcmu_hw_clks.hws[PRCMU_MCDECLK] =
+-		clk_reg_prcmu_gate("mcdeclk", NULL, PRCMU_MCDECLK, 0);
++		clk_reg_prcmu_gate("mcdeclk", NULL, PRCMU_MCDECLK,
++				   CLK_GET_RATE_NOCACHE);
+ 	u8500_prcmu_hw_clks.hws[PRCMU_IPI2CCLK] =
+ 		clk_reg_prcmu_opp_gate("ipi2cclk", NULL, PRCMU_IPI2CCLK, 0);
+ 	u8500_prcmu_hw_clks.hws[PRCMU_DSIALTCLK] =
+ 		clk_reg_prcmu_gate("dsialtclk", NULL, PRCMU_DSIALTCLK, 0);
+ 	u8500_prcmu_hw_clks.hws[PRCMU_DMACLK] =
+-		clk_reg_prcmu_gate("dmaclk", NULL, PRCMU_DMACLK, 0);
++		clk_reg_prcmu_gate("dmaclk", NULL, PRCMU_DMACLK,
++				   CLK_GET_RATE_NOCACHE);
+ 	u8500_prcmu_hw_clks.hws[PRCMU_B2R2CLK] =
+-		clk_reg_prcmu_gate("b2r2clk", NULL, PRCMU_B2R2CLK, 0);
++		clk_reg_prcmu_opp_gate("b2r2clk", NULL, PRCMU_B2R2CLK, 0);
+ 	u8500_prcmu_hw_clks.hws[PRCMU_TVCLK] =
+ 		clk_reg_prcmu_scalable("tvclk", NULL, PRCMU_TVCLK, 0,
+ 				       CLK_SET_RATE_GATE);
+--- a/drivers/mfd/db8500-prcmu.c
++++ b/drivers/mfd/db8500-prcmu.c
+@@ -24,12 +24,17 @@
+ #include <linux/completion.h>
+ #include <linux/irq.h>
+ #include <linux/jiffies.h>
++#include <linux/ktime.h>
++#include <linux/list.h>
++#include <linux/math64.h>
+ #include <linux/bitops.h>
+ #include <linux/fs.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/of_irq.h>
+ #include <linux/platform_device.h>
++#include <linux/pm.h>
++#include <linux/sysfs.h>
+ #include <linux/uaccess.h>
+ #include <linux/mfd/core.h>
+ #include <linux/mfd/db8500-prcmu.h>
+@@ -375,6 +380,7 @@
+ 	struct mutex lock;
+ 	struct completion work;
+ 	u8 ape_opp;
++	u8 sga_saved_div;
+ 	struct {
+ 		u8 header;
+ 		u8 arm_opp;
+@@ -467,6 +473,7 @@
+ #define CLK_MGT_ENTRY(_name, _branch, _clk38div)[PRCMU_##_name] = \
+ 	{ (PRCM_##_name##_MGT), 0 , _branch, _clk38div}
+ static struct clk_mgt clk_mgt[PRCMU_NUM_REG_CLOCKS] = {
++	CLK_MGT_ENTRY(ACLK, PLL_DIV, true),
+ 	CLK_MGT_ENTRY(SGACLK, PLL_DIV, false),
+ 	CLK_MGT_ENTRY(UARTCLK, PLL_FIX, true),
+ 	CLK_MGT_ENTRY(MSP02CLK, PLL_FIX, true),
+@@ -841,6 +848,21 @@
+ }
+ 
+ /**
++ * db8500_prcmu_set_ddr_opp - set the minimum DDR OPP for APE
++ * @opp: The new DDR operating point (DDR_100_OPP, DDR_50_OPP, DDR_25_OPP)
++ * Returns: 0 on success, -EINVAL on invalid OPP
++ */
++int db8500_prcmu_set_ddr_opp(u8 opp)
++{
++	if (opp != DDR_100_OPP && opp != DDR_50_OPP && opp != DDR_25_OPP)
++		return -EINVAL;
++
++	writeb(opp, PRCM_DDR_SUBSYS_APE_MINBW);
++	return 0;
++}
++EXPORT_SYMBOL(db8500_prcmu_set_ddr_opp);
++
++/**
+  * db8500_prcmu_get_ddr_opp - get the current DDR OPP
+  *
+  * Returns: the current DDR OPP
+@@ -896,6 +918,56 @@
+ 	spin_unlock_irqrestore(&clk_mgt_lock, flags);
+ }
+ 
++/*
++ * PRCMU firmware halves APE clocks on APE_100 -> APE_50 by shifting each
++ * 5-bit CLKPLLDIV field left by 1.  When PRCM_SGACLK_MGT holds div > 15
++ * (e.g. div=16 for the 49.92 MHz Mali-400 OPP), shifting overflows bit 4
++ * into bit 5 (CLKPLLSW), leaving CLKPLLDIV == 0 (stopped clock) even after
++ * returning to APE_100_OPP.  Clamp PRCM_SGACLK_MGT's divider before leaving
++ * APE_100_OPP and restore it on return to APE_100_OPP.
++ */
++static void sga_div_save_and_clamp(void)
++{
++	unsigned long flags;
++	u32 val, div;
++
++	spin_lock_irqsave(&clk_mgt_lock, flags);
++	while ((readl(PRCM_SEM) & PRCM_SEM_PRCM_SEM) != 0)
++		cpu_relax();
++
++	val = readl(prcmu_base + PRCM_SGACLK_MGT);
++	div = val & PRCM_CLK_MGT_CLKPLLDIV_MASK;
++	if (div > 15) {
++		mb1_transfer.sga_saved_div = div;
++		val = (val & ~PRCM_CLK_MGT_CLKPLLDIV_MASK) | 8;
++		writel(val, prcmu_base + PRCM_SGACLK_MGT);
++	}
++
++	writel(0, PRCM_SEM);
++	spin_unlock_irqrestore(&clk_mgt_lock, flags);
++}
++
++static void sga_div_restore(void)
++{
++	unsigned long flags;
++	u32 val;
++
++	if (!mb1_transfer.sga_saved_div)
++		return;
++
++	spin_lock_irqsave(&clk_mgt_lock, flags);
++	while ((readl(PRCM_SEM) & PRCM_SEM_PRCM_SEM) != 0)
++		cpu_relax();
++
++	val = readl(prcmu_base + PRCM_SGACLK_MGT);
++	val = (val & ~PRCM_CLK_MGT_CLKPLLDIV_MASK) | mb1_transfer.sga_saved_div;
++	writel(val, prcmu_base + PRCM_SGACLK_MGT);
++	mb1_transfer.sga_saved_div = 0;
++
++	writel(0, PRCM_SEM);
++	spin_unlock_irqrestore(&clk_mgt_lock, flags);
++}
++
+ /**
+  * db8500_prcmu_set_ape_opp - set the appropriate APE OPP
+  * @opp: The new APE operating point to which transition is to be made
+@@ -906,32 +978,55 @@
+ int db8500_prcmu_set_ape_opp(u8 opp)
+ {
+ 	int r = 0;
++	u8 req_opp;
++	bool leaving_100;
+ 
+-	if (opp == mb1_transfer.ape_opp)
+-		return 0;
++	if (opp != APE_100_OPP && opp != APE_50_OPP &&
++	    opp != APE_50_PARTLY_25_OPP)
++		return -EINVAL;
+ 
+ 	mutex_lock(&mb1_transfer.lock);
+ 
++	if (opp == mb1_transfer.ape_opp)
++		goto unlock_and_return;
++
+ 	if (mb1_transfer.ape_opp == APE_50_PARTLY_25_OPP)
+ 		request_even_slower_clocks(false);
+ 
+ 	if ((opp != APE_100_OPP) && (mb1_transfer.ape_opp != APE_100_OPP))
+ 		goto skip_message;
+ 
++	leaving_100 = (mb1_transfer.ape_opp == APE_100_OPP &&
++		       opp != APE_100_OPP);
++	if (leaving_100)
++		sga_div_save_and_clamp();
++
+ 	while (readl(PRCM_MBOX_CPU_VAL) & MBOX_BIT(1))
+ 		cpu_relax();
+ 
++	req_opp = (opp == APE_50_PARTLY_25_OPP) ? APE_50_OPP : opp;
+ 	writeb(MB1H_ARM_APE_OPP, (tcdm_base + PRCM_MBOX_HEADER_REQ_MB1));
+ 	writeb(ARM_NO_CHANGE, (tcdm_base + PRCM_REQ_MB1_ARM_OPP));
+-	writeb(((opp == APE_50_PARTLY_25_OPP) ? APE_50_OPP : opp),
+-		(tcdm_base + PRCM_REQ_MB1_APE_OPP));
++	writeb(req_opp, (tcdm_base + PRCM_REQ_MB1_APE_OPP));
+ 
+ 	writel(MBOX_BIT(1), PRCM_MBOX_CPU_SET);
+-	wait_for_completion(&mb1_transfer.work);
++	if (!wait_for_completion_timeout(&mb1_transfer.work,
++			msecs_to_jiffies(5000))) {
++		pr_err("prcmu: %s timed out waiting for MB1 ack\n", __func__);
++		r = -ETIMEDOUT;
++		if (leaving_100)
++			sga_div_restore();
++		goto skip_message;
++	}
+ 
+ 	if ((mb1_transfer.ack.header != MB1H_ARM_APE_OPP) ||
+-		(mb1_transfer.ack.ape_opp != opp))
++		(mb1_transfer.ack.ape_opp != req_opp)) {
+ 		r = -EIO;
++		if (leaving_100)
++			sga_div_restore();
++	} else if (opp == APE_100_OPP) {
++		sga_div_restore();
++	}
+ 
+ skip_message:
+ 	if ((!r && (opp == APE_50_PARTLY_25_OPP)) ||
+@@ -940,10 +1035,12 @@
+ 	if (!r)
+ 		mb1_transfer.ape_opp = opp;
+ 
++unlock_and_return:
+ 	mutex_unlock(&mb1_transfer.lock);
+ 
+ 	return r;
+ }
++EXPORT_SYMBOL(db8500_prcmu_set_ape_opp);
+ 
+ /**
+  * db8500_prcmu_get_ape_opp - get the current APE OPP
+@@ -955,6 +1052,337 @@
+ 	return readb(tcdm_base + PRCM_ACK_MB1_CURRENT_APE_OPP);
+ }
+ 
++/*
++ * Dynamic APE/DDR OPP QoS arbiter.
++ * Lock order: clk_prepare_lock -> prcmu_qos_lock -> mb1_transfer.lock.
++ */
++struct prcmu_qos_req {
++	struct list_head node;
++	char name[32];
++	s32 value;
++};
++
++struct prcmu_qos_class {
++	struct list_head reqs;
++	s32 default_val;
++	s32 cur_val;
++	u64 transitions;
++	u64 time_ns[3]; /* [0]=25%, [1]=50%, [2]=100% */
++	ktime_t last_change;
++	bool override_active;
++	s32 override_val;
++};
++
++static DEFINE_MUTEX(prcmu_qos_lock);
++static bool prcmu_qos_ready;
++
++static struct prcmu_qos_class prcmu_qos_ape = {
++	.reqs = LIST_HEAD_INIT(prcmu_qos_ape.reqs),
++	.default_val = 50,
++	.cur_val = 100,
++};
++
++static struct prcmu_qos_class prcmu_qos_ddr = {
++	.reqs = LIST_HEAD_INIT(prcmu_qos_ddr.reqs),
++	.default_val = 25,
++	.cur_val = 100,
++};
++
++static int prcmu_qos_bucket(s32 val)
++{
++	if (val <= 25)
++		return 0;
++	if (val <= 50)
++		return 1;
++	return 2;
++}
++
++static struct prcmu_qos_class *prcmu_qos_get_class(int class_id)
++{
++	switch (class_id) {
++	case PRCMU_QOS_APE_OPP:
++		return &prcmu_qos_ape;
++	case PRCMU_QOS_DDR_OPP:
++		return &prcmu_qos_ddr;
++	default:
++		return NULL;
++	}
++}
++
++static void prcmu_qos_account_locked(struct prcmu_qos_class *cls, ktime_t now)
++{
++	if (ktime_to_ns(cls->last_change) != 0 && ktime_after(now, cls->last_change))
++		cls->time_ns[prcmu_qos_bucket(cls->cur_val)] +=
++			ktime_to_ns(ktime_sub(now, cls->last_change));
++	cls->last_change = now;
++}
++
++static int prcmu_qos_apply_locked(int class_id)
++{
++	struct prcmu_qos_class *cls = prcmu_qos_get_class(class_id);
++	struct prcmu_qos_req *req;
++	s32 target;
++	int ret = 0;
++
++	if (!cls || !prcmu_qos_ready)
++		return 0;
++
++	if (cls->override_active) {
++		target = cls->override_val;
++	} else {
++		target = cls->default_val;
++		list_for_each_entry(req, &cls->reqs, node) {
++			s32 v = (req->value == PRCMU_QOS_DEFAULT_VALUE) ?
++				cls->default_val : req->value;
++			if (v > target)
++				target = v;
++		}
++	}
++
++	if (class_id == PRCMU_QOS_APE_OPP) {
++		u8 hw_opp = (target > 50) ? APE_100_OPP : APE_50_OPP;
++		s32 eff = (hw_opp == APE_100_OPP) ? 100 : 50;
++
++		if (eff == cls->cur_val && hw_opp == mb1_transfer.ape_opp)
++			return 0;
++
++		ret = db8500_prcmu_set_ape_opp(hw_opp);
++		if (!ret) {
++			prcmu_qos_account_locked(cls, ktime_get());
++			if (eff != cls->cur_val) {
++				cls->cur_val = eff;
++				cls->transitions++;
++			}
++		} else {
++			pr_warn("prcmu: failed to set APE OPP %d%% (err=%d)\n",
++				eff, ret);
++		}
++	} else if (class_id == PRCMU_QOS_DDR_OPP) {
++		u8 hw_opp = (target > 50) ? DDR_100_OPP :
++			    (target > 25) ? DDR_50_OPP : DDR_25_OPP;
++		s32 eff = (hw_opp == DDR_100_OPP) ? 100 :
++			  (hw_opp == DDR_50_OPP) ? 50 : 25;
++
++		if (eff == cls->cur_val && hw_opp == db8500_prcmu_get_ddr_opp())
++			return 0;
++
++		ret = db8500_prcmu_set_ddr_opp(hw_opp);
++		if (!ret) {
++			prcmu_qos_account_locked(cls, ktime_get());
++			if (eff != cls->cur_val) {
++				cls->cur_val = eff;
++				cls->transitions++;
++			}
++		}
++	}
++
++	return ret;
++}
++
++static struct prcmu_qos_req *prcmu_qos_find_locked(struct prcmu_qos_class *cls,
++						   const char *name)
++{
++	struct prcmu_qos_req *req;
++
++	list_for_each_entry(req, &cls->reqs, node) {
++		if (!strcmp(req->name, name))
++			return req;
++	}
++	return NULL;
++}
++
++int prcmu_qos_add_requirement(int prcmu_qos_class, const char *name, s32 value)
++{
++	struct prcmu_qos_class *cls = prcmu_qos_get_class(prcmu_qos_class);
++	struct prcmu_qos_req *req;
++	int ret;
++
++	if (!name)
++		return -EINVAL;
++	if (!cls)
++		return 0;
++
++	mutex_lock(&prcmu_qos_lock);
++	req = prcmu_qos_find_locked(cls, name);
++	if (req) {
++		req->value = value;
++	} else {
++		req = kzalloc(sizeof(*req), GFP_KERNEL);
++		if (!req) {
++			mutex_unlock(&prcmu_qos_lock);
++			return -ENOMEM;
++		}
++		strscpy(req->name, name, sizeof(req->name));
++		req->value = value;
++		list_add_tail(&req->node, &cls->reqs);
++	}
++	ret = prcmu_qos_apply_locked(prcmu_qos_class);
++	mutex_unlock(&prcmu_qos_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL(prcmu_qos_add_requirement);
++
++int prcmu_qos_update_requirement(int prcmu_qos_class, const char *name,
++				 s32 new_value)
++{
++	return prcmu_qos_add_requirement(prcmu_qos_class, name, new_value);
++}
++EXPORT_SYMBOL(prcmu_qos_update_requirement);
++
++void prcmu_qos_remove_requirement(int prcmu_qos_class, const char *name)
++{
++	struct prcmu_qos_class *cls = prcmu_qos_get_class(prcmu_qos_class);
++	struct prcmu_qos_req *req;
++
++	if (!name || !cls)
++		return;
++
++	mutex_lock(&prcmu_qos_lock);
++	req = prcmu_qos_find_locked(cls, name);
++	if (req) {
++		list_del(&req->node);
++		kfree(req);
++		prcmu_qos_apply_locked(prcmu_qos_class);
++	}
++	mutex_unlock(&prcmu_qos_lock);
++}
++EXPORT_SYMBOL(prcmu_qos_remove_requirement);
++
++static ssize_t ape_opp_show(struct device *dev,
++			    struct device_attribute *attr, char *buf)
++{
++	struct prcmu_qos_req *req;
++	int len = 0;
++
++	mutex_lock(&prcmu_qos_lock);
++	prcmu_qos_account_locked(&prcmu_qos_ape, ktime_get());
++	len += sysfs_emit_at(buf, len, "mode: %s\n",
++			     prcmu_qos_ape.override_active ? "manual" : "auto");
++	len += sysfs_emit_at(buf, len,
++			     "current: %d (hw=0x%02x aclk=%lu dmaclk=%lu)\n",
++			     prcmu_qos_ape.cur_val,
++			     db8500_prcmu_get_ape_opp(),
++			     prcmu_clock_rate(PRCMU_ACLK),
++			     prcmu_clock_rate(PRCMU_DMACLK));
++	len += sysfs_emit_at(buf, len, "transitions: %llu\n",
++			     prcmu_qos_ape.transitions);
++	len += sysfs_emit_at(buf, len, "time_in_state_ms: 50=%llu 100=%llu\n",
++			     div_u64(prcmu_qos_ape.time_ns[1], NSEC_PER_MSEC),
++			     div_u64(prcmu_qos_ape.time_ns[2], NSEC_PER_MSEC));
++	len += sysfs_emit_at(buf, len, "voters:");
++	if (list_empty(&prcmu_qos_ape.reqs)) {
++		len += sysfs_emit_at(buf, len, " none");
++	} else {
++		list_for_each_entry(req, &prcmu_qos_ape.reqs, node)
++			len += sysfs_emit_at(buf, len, " %s=%d",
++					     req->name, req->value);
++	}
++	len += sysfs_emit_at(buf, len, "\n");
++	mutex_unlock(&prcmu_qos_lock);
++
++	return len;
++}
++
++static ssize_t ape_opp_store(struct device *dev,
++			     struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	int ret;
++
++	mutex_lock(&prcmu_qos_lock);
++	if (sysfs_streq(buf, "auto")) {
++		prcmu_qos_ape.override_active = false;
++	} else if (sysfs_streq(buf, "50")) {
++		prcmu_qos_ape.override_active = true;
++		prcmu_qos_ape.override_val = 50;
++	} else if (sysfs_streq(buf, "100")) {
++		prcmu_qos_ape.override_active = true;
++		prcmu_qos_ape.override_val = 100;
++	} else {
++		mutex_unlock(&prcmu_qos_lock);
++		return -EINVAL;
++	}
++	ret = prcmu_qos_apply_locked(PRCMU_QOS_APE_OPP);
++	mutex_unlock(&prcmu_qos_lock);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(ape_opp);
++
++static ssize_t ddr_opp_show(struct device *dev,
++			    struct device_attribute *attr, char *buf)
++{
++	struct prcmu_qos_req *req;
++	int len = 0;
++
++	mutex_lock(&prcmu_qos_lock);
++	prcmu_qos_account_locked(&prcmu_qos_ddr, ktime_get());
++	len += sysfs_emit_at(buf, len, "mode: %s\n",
++			     prcmu_qos_ddr.override_active ? "manual" : "auto");
++	len += sysfs_emit_at(buf, len, "current: %d (hw=0x%02x)\n",
++			     prcmu_qos_ddr.cur_val,
++			     db8500_prcmu_get_ddr_opp());
++	len += sysfs_emit_at(buf, len, "transitions: %llu\n",
++			     prcmu_qos_ddr.transitions);
++	len += sysfs_emit_at(buf, len,
++			     "time_in_state_ms: 25=%llu 50=%llu 100=%llu\n",
++			     div_u64(prcmu_qos_ddr.time_ns[0], NSEC_PER_MSEC),
++			     div_u64(prcmu_qos_ddr.time_ns[1], NSEC_PER_MSEC),
++			     div_u64(prcmu_qos_ddr.time_ns[2], NSEC_PER_MSEC));
++	len += sysfs_emit_at(buf, len, "voters:");
++	if (list_empty(&prcmu_qos_ddr.reqs)) {
++		len += sysfs_emit_at(buf, len, " none");
++	} else {
++		list_for_each_entry(req, &prcmu_qos_ddr.reqs, node)
++			len += sysfs_emit_at(buf, len, " %s=%d",
++					     req->name, req->value);
++	}
++	len += sysfs_emit_at(buf, len, "\n");
++	mutex_unlock(&prcmu_qos_lock);
++
++	return len;
++}
++
++static ssize_t ddr_opp_store(struct device *dev,
++			     struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	int ret;
++
++	mutex_lock(&prcmu_qos_lock);
++	if (sysfs_streq(buf, "auto")) {
++		prcmu_qos_ddr.override_active = false;
++	} else if (sysfs_streq(buf, "25")) {
++		prcmu_qos_ddr.override_active = true;
++		prcmu_qos_ddr.override_val = 25;
++	} else if (sysfs_streq(buf, "50")) {
++		prcmu_qos_ddr.override_active = true;
++		prcmu_qos_ddr.override_val = 50;
++	} else if (sysfs_streq(buf, "100")) {
++		prcmu_qos_ddr.override_active = true;
++		prcmu_qos_ddr.override_val = 100;
++	} else {
++		mutex_unlock(&prcmu_qos_lock);
++		return -EINVAL;
++	}
++	ret = prcmu_qos_apply_locked(PRCMU_QOS_DDR_OPP);
++	mutex_unlock(&prcmu_qos_lock);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(ddr_opp);
++
++static struct attribute *db8500_prcmu_opp_attrs[] = {
++	&dev_attr_ape_opp.attr,
++	&dev_attr_ddr_opp.attr,
++	NULL,
++};
++
++static const struct attribute_group db8500_prcmu_opp_attr_group = {
++	.attrs = db8500_prcmu_opp_attrs,
++};
++
+ /**
+  * db8500_prcmu_request_ape_opp_100_voltage - Request APE OPP 100% voltage
+  * @enable: true to request the higher voltage, false to drop a request.
+@@ -1779,6 +2207,7 @@
+ 				val &= ~PRCM_CLK_MGT_CLK38DIV;
+ 		}
+ 	} else if (clock == PRCMU_SGACLK) {
++		mb1_transfer.sga_saved_div = 0;
+ 		val &= ~(PRCM_CLK_MGT_CLKPLLDIV_MASK |
+ 			PRCM_SGACLK_MGT_SGACLKDIV_BY_2_5_EN);
+ 		if (div == 3) {
+@@ -1803,13 +2232,29 @@
+ 	spin_unlock_irqrestore(&clk_mgt_lock, flags);
+ }
+ 
++static void armss_rate_to_qos(unsigned long rate, s32 *ape, s32 *ddr)
++{
++	if (rate <= 199680000) {
++		*ape = 50;
++		*ddr = 25;
++	} else if (rate <= 399360000) {
++		*ape = 50;
++		*ddr = 50;
++	} else {
++		*ape = 100;
++		*ddr = 100;
++	}
++}
++
+ static int set_armss_rate(unsigned long rate)
+ {
+ 	unsigned long freq;
+ 	u8 opps[] = { ARM_EXTCLK, ARM_50_OPP, ARM_100_OPP, ARM_MAX_OPP };
+ 	const unsigned long *freqs;
+ 	int nfreqs;
+-	int i;
++	int i, ret;
++	s32 cur_ape, cur_ddr, new_ape, new_ddr;
++	bool ramp_up;
+ 
+ 	if (fw_info.version.project == PRCMU_FW_PROJECT_U8520) {
+ 		freqs = db8520_armss_freqs;
+@@ -1829,9 +2274,38 @@
+ 	if (rate != freq)
+ 		return -EINVAL;
+ 
++	armss_rate_to_qos(armss_rate(), &cur_ape, &cur_ddr);
++	armss_rate_to_qos(rate, &new_ape, &new_ddr);
++	ramp_up = (new_ape > cur_ape) || (new_ddr > cur_ddr);
++
++	if (ramp_up) {
++		prcmu_qos_update_requirement(PRCMU_QOS_APE_OPP, "armss",
++					     new_ape);
++		prcmu_qos_update_requirement(PRCMU_QOS_DDR_OPP, "armss",
++					     new_ddr);
++	}
++
+ 	/* Set the new arm opp. */
+ 	pr_debug("SET ARM OPP 0x%02x\n", opps[i]);
+-	return db8500_prcmu_set_arm_opp(opps[i]);
++	ret = db8500_prcmu_set_arm_opp(opps[i]);
++	if (ret) {
++		if (ramp_up) {
++			prcmu_qos_update_requirement(PRCMU_QOS_DDR_OPP,
++						     "armss", cur_ddr);
++			prcmu_qos_update_requirement(PRCMU_QOS_APE_OPP,
++						     "armss", cur_ape);
++		}
++		return ret;
++	}
++
++	if (!ramp_up) {
++		prcmu_qos_update_requirement(PRCMU_QOS_DDR_OPP, "armss",
++					     new_ddr);
++		prcmu_qos_update_requirement(PRCMU_QOS_APE_OPP, "armss",
++					     new_ape);
++	}
++
++	return 0;
+ }
+ 
+ static int set_plldsi_rate(unsigned long rate)
+@@ -3083,6 +3557,47 @@
+ 
+ 	db8500_prcmu_config_esram0_deep_sleep(ESRAM0_DEEP_SLEEP_STATE_RET);
+ 
++	/*
++	 * Sync cached APE OPP with hardware (db8500_prcmu_early_init left
++	 * mb1_transfer.ape_opp == APE_NO_CHANGE, which prevented the first
++	 * APE_100 -> APE_50 transition) and bring up dynamic OPP QoS with a
++	 * temporary boot floor released at late_initcall_sync.
++	 */
++	{
++		u8 hw_ape = db8500_prcmu_get_ape_opp();
++		u8 hw_ddr = db8500_prcmu_get_ddr_opp();
++		s32 arm_ape, arm_ddr;
++		ktime_t now = ktime_get();
++
++		if (hw_ape != APE_100_OPP && hw_ape != APE_50_OPP)
++			hw_ape = APE_100_OPP;
++
++		mutex_lock(&mb1_transfer.lock);
++		mb1_transfer.ape_opp = hw_ape;
++		mutex_unlock(&mb1_transfer.lock);
++
++		armss_rate_to_qos(armss_rate(), &arm_ape, &arm_ddr);
++
++		mutex_lock(&prcmu_qos_lock);
++		prcmu_qos_ape.cur_val = (hw_ape == APE_50_OPP) ? 50 : 100;
++		prcmu_qos_ape.last_change = now;
++		prcmu_qos_ddr.cur_val = (hw_ddr == DDR_25_OPP) ? 25 :
++					(hw_ddr == DDR_50_OPP) ? 50 : 100;
++		prcmu_qos_ddr.last_change = now;
++		prcmu_qos_ready = true;
++		mutex_unlock(&prcmu_qos_lock);
++
++		prcmu_qos_add_requirement(PRCMU_QOS_APE_OPP, "boot", 100);
++		prcmu_qos_add_requirement(PRCMU_QOS_DDR_OPP, "boot", 100);
++		prcmu_qos_add_requirement(PRCMU_QOS_APE_OPP, "armss", arm_ape);
++		prcmu_qos_add_requirement(PRCMU_QOS_DDR_OPP, "armss", arm_ddr);
++
++		if (devm_device_add_group(&pdev->dev,
++					  &db8500_prcmu_opp_attr_group))
++			dev_warn(&pdev->dev,
++				 "failed to register APE/DDR OPP sysfs\n");
++	}
++
+ 	err = mfd_add_devices(&pdev->dev, 0, common_prcmu_devs,
+ 			      ARRAY_SIZE(common_prcmu_devs), NULL, 0, db8500_irq_domain);
+ 	if (err) {
+@@ -3112,6 +3627,31 @@
+ 	pr_info("DB8500 PRCMU initialized\n");
+ 	return err;
+ }
++static int db8500_prcmu_resume(struct device *dev)
++{
++	u8 hw_ape;
++
++	if (!prcmu_qos_ready)
++		return 0;
++
++	hw_ape = db8500_prcmu_get_ape_opp();
++	if (hw_ape != APE_100_OPP && hw_ape != APE_50_OPP)
++		hw_ape = APE_100_OPP;
++
++	mutex_lock(&prcmu_qos_lock);
++	mutex_lock(&mb1_transfer.lock);
++	mb1_transfer.ape_opp = hw_ape;
++	mutex_unlock(&mb1_transfer.lock);
++	prcmu_qos_apply_locked(PRCMU_QOS_APE_OPP);
++	prcmu_qos_apply_locked(PRCMU_QOS_DDR_OPP);
++	mutex_unlock(&prcmu_qos_lock);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(db8500_prcmu_pm_ops, NULL,
++				db8500_prcmu_resume);
++
+ static const struct of_device_id db8500_prcmu_match[] = {
+ 	{ .compatible = "stericsson,db8500-prcmu"},
+ 	{ },
+@@ -3121,6 +3661,7 @@
+ 	.driver = {
+ 		.name = "db8500-prcmu",
+ 		.of_match_table = db8500_prcmu_match,
++		.pm = pm_sleep_ptr(&db8500_prcmu_pm_ops),
+ 	},
+ 	.probe = db8500_prcmu_probe,
+ };
+@@ -3130,3 +3671,17 @@
+ 	return platform_driver_register(&db8500_prcmu_driver);
+ }
+ core_initcall(db8500_prcmu_init);
++
++static int __init db8500_prcmu_qos_boot_done(void)
++{
++	if (!prcmu_qos_ready)
++		return 0;
++
++	prcmu_qos_remove_requirement(PRCMU_QOS_APE_OPP, "boot");
++	prcmu_qos_remove_requirement(PRCMU_QOS_DDR_OPP, "boot");
++	pr_info("prcmu: dynamic APE/DDR OPP active (ape=%d%% ddr=%d%% aclk=%lu Hz)\n",
++		prcmu_qos_ape.cur_val, prcmu_qos_ddr.cur_val,
++		prcmu_clock_rate(PRCMU_ACLK));
++	return 0;
++}
++late_initcall_sync(db8500_prcmu_qos_boot_done);
+--- a/include/linux/mfd/db8500-prcmu.h
++++ b/include/linux/mfd/db8500-prcmu.h
+@@ -746,8 +746,16 @@
+ int db8500_prcmu_set_ape_opp(u8 opp);
+ int db8500_prcmu_get_ape_opp(void);
+ int db8500_prcmu_request_ape_opp_100_voltage(bool enable);
++int db8500_prcmu_set_ddr_opp(u8 opp);
+ int db8500_prcmu_get_ddr_opp(void);
+ 
++int prcmu_qos_add_requirement(int prcmu_qos_class,
++			      const char *name, s32 value);
++int prcmu_qos_update_requirement(int prcmu_qos_class,
++				 const char *name, s32 new_value);
++void prcmu_qos_remove_requirement(int prcmu_qos_class,
++				  const char *name);
++
+ u32 db8500_prcmu_read(unsigned int reg);
+ void db8500_prcmu_write(unsigned int reg, u32 value);
+ void db8500_prcmu_write_masked(unsigned int reg, u32 mask, u32 value);
+@@ -801,6 +809,11 @@
+ 	return 0;
+ }
+ 
++static inline int db8500_prcmu_set_ddr_opp(u8 opp)
++{
++	return 0;
++}
++
+ static inline int db8500_prcmu_get_ddr_opp(void)
+ {
+ 	return DDR_100_OPP;
+@@ -975,22 +988,23 @@
+ static inline void db8500_prcmu_write_masked(unsigned int reg, u32 mask,
+ 	u32 value) {}
+ 
+-#endif /* !CONFIG_MFD_DB8500_PRCMU */
+-
+ static inline int prcmu_qos_add_requirement(int prcmu_qos_class,
+-					    char *name, s32 value)
++					    const char *name, s32 value)
+ {
+ 	return 0;
+ }
+ 
+ static inline int prcmu_qos_update_requirement(int prcmu_qos_class,
+-					       char *name, s32 new_value)
++					       const char *name, s32 new_value)
+ {
+ 	return 0;
+ }
+ 
+-static inline void prcmu_qos_remove_requirement(int prcmu_qos_class, char *name)
++static inline void prcmu_qos_remove_requirement(int prcmu_qos_class,
++						const char *name)
+ {
+ }
+ 
++#endif /* !CONFIG_MFD_DB8500_PRCMU */
++
+ #endif /* __MFD_DB8500_PRCMU_H */

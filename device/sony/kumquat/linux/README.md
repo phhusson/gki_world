@@ -790,7 +790,37 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     clean, `99.1%` idle `ApIdle` residency (`428` `PRCMU_IDLE_OK` entries /
     `57` aborts over `40 s`), dropping blank-screen USB-connected battery draw
     from `-106.4 mA` (`WFI`-only) to `-101.8 mA` (`-4.6 mA` / ~`19 mW`).
-26. **CoreSight disabled in `board.dts`**:
+26. **`0027-mfd-db8500-prcmu-dynamic-ape-and-ddr-opp-scaling.patch`** (+ SVA
+    voter in `soc/stericsson/u8500/linux/nmf-cm/osal-kernel.c`):
+    Implements real dynamic APE (`APE_50_OPP`: `VAPE=950 mV`, `ACLK/DMACLK=
+    99.84 MHz` <-> `APE_100_OPP`: `VAPE=1125 mV`, `199.68 MHz`) and DDR
+    (`DDR_25_OPP` / `DDR_50_OPP` / `DDR_100_OPP` via `PRCM_DDR_SUBSYS_APE_MINBW`)
+    OPP scaling via a mutex-protected `prcmu_qos_*` voter arbiter with
+    `late_initcall_sync` boot-floor release, system-sleep resume resync, and
+    read/write `/sys/devices/platform/soc/80157000.prcmu/{ape_opp,ddr_opp}`
+    sysfs controls (`auto` or manual override) with residency & transition
+    counters. Fixes three upstream `db8500-prcmu` bugs: syncing
+    `mb1_transfer.ape_opp` from hardware on probe (previously `APE_NO_CHANGE`,
+    silently blocking the first `APE_100 -> APE_50` drop), populating the
+    missing `PRCMU_ACLK` entry in `clk_mgt[]` (previously reading offset `0x000`
+    instead of `PRCM_ACLK_MGT`), and saving/clamping/restoring
+    `PRCM_SGACLK_MGT`'s 5-bit `CLKPLLDIV` across `APE_100 <-> APE_50` so
+    PRCMU firmware's `div <<= 1` does not overflow `div=16` (`49.92 MHz`
+    Mali-400 OPP) into `CLKPLLDIV=0` and freeze the AXI bus on GPU resume.
+    Dynamic voters: CPUFreq `armss` (`200 MHz -> 50/25`, `400 MHz -> 50/50`,
+    `>=800 MHz -> 100/100`), Mali-400 `sgclk` (via new
+    `clk_reg_prcmu_opp_scalable()`), B2R2 `b2r2clk`, SIA `bmlclk`/`ipi2cclk`,
+    and SVA MMDSP (`sva` voter in `u8500_cm.ko`). Verified live on `BX9030V0CX`
+    (with `schedutil` + coupled `ApIdle`, AB8500 fuel gauge `inhibit-charge` in
+    `device/sony/kumquat/evidence/linux-6.18-power.txt`): saves **28–31 mW**
+    automatically at idle with display OFF (`438–441 mW -> 410 mW`, 98.9%
+    `APE_50` / 97.9% `DDR_25`) and **30.5 mW** with display ON (`884 mW ->
+    853 mW`, zero MCDE/DSI underruns); GPU wakes cleanly from `APE_50 / DDR_25`
+    and drops back on autosuspend; SVA 1080p High Profile decode boosts to
+    `APE_100 / DDR_100` even with CPU pinned at 200 MHz (`33.5 fps` vs `18.1 fps`
+    without voter; `36.1–39.8 fps` under `schedutil`, 60/60 `err=0`) and drops
+    back to `50 / 25` on exit.
+27. **CoreSight disabled in `board.dts`**:
    `ptm@801ae000`, `ptm@801af000`, `funnel@801a6000`, `replicator`,
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID

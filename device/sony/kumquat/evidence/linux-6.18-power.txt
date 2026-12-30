@@ -62,5 +62,24 @@ ape100-ddr100-back | ape=2 ddr=0 aclk/dma=0x184 (200 MHz) | avg=-106 mA (-104..-
 200MHz-ApIdle-on   | PRCMU_AP_IDLE (pll=1,ulp=1)  | avg=-103 mA (-103..-103) V=4145 mV P=426 mW (-52 mW)
 200MHz-ApIdle-pll0 | PRCMU_AP_IDLE (pll=0,ulp=1)  | avg=-103 mA (-103..-103) V=4145 mV P=426 mW
 
+=== 9. DYNAMIC APE/DDR OPP SCALING (0027 + nmf-cm SVA voter, schedutil + coupled ApIdle, USB charge inhibited) ===
+# Dynamic PRCMU QoS arbiter (APE_50=950 mV / ACLK=DMACLK=99.84 MHz <-> APE_100=1125 mV / 199.68 MHz;
+# DDR_25 / DDR_50 / DDR_100 via PRCM_DDR_SUBSYS_APE_MINBW) driven by:
+#   - CPUFreq armss (200 MHz -> 50/25, 400 MHz -> 50/50, >=800 MHz -> 100/100)
+#   - Mali-400 GPU sgclk (100/100 while runtime-PM active; SGACLK_MGT div=16 save/clamp/restore across APE_50)
+#   - B2R2 b2r2clk, SIA bmlclk/ipi2cclk, and SVA u8500_cm.ko (100/100 while active)
+#   - eMMC sdmmcclk (VAPE_100 while active; 13.2 MB/s 32 MB read, zero errors)
+# 28 s settled AB8500 fuel-gauge windows; zero PRCMU/MCDE/DSI/MMC errors across 180 APE + 266 DDR transitions
+# and 4545 coupled ApIdle PRCMU_IDLE_OK (0xf0) entries (88.2% HW hit rate).
+dispOFF-pin100-100 | ape=100% ddr=100% (100% res) | V=4145..4173 mV I_now=-104.9..-106.4 mA I_avg=-105.6 mA (-437.6..-440.6 mW)
+dispOFF-auto-50-25 | ape= 50% (98.9%) ddr=25% (97.9%) | V=4140 mV I_avg=-99.0 mA (-409.8 mW) [-28..-31 mW vs pinned 100/100]
+dispON-pin100-100  | brightness=180, ape=100% ddr=100% | V=4094 mV I_now=-215.9 mA (-883.9 mW) I_avg=-216.3 mA (-886.8 mW)
+dispON-auto-50-25  | brightness=180, ape=50% (98.3%) ddr=25% (97.0%) | V=4099 mV I_now=-208.2 mA (-853.4 mW) [-30.5 mW, zero DSI underruns]
+# SVA 1080p HP L4.0 (60 frames, --no-kms):
+#   - CPU pinned 200 MHz (isolated sva=100 voter): APE 50->100, DDR 25->100 -> 33.5 fps (vs 18.1 fps without voter), clean drop to 50/25 on exit
+#   - schedutil: 36.1 fps avg (39.8 fps peak), 60/60 err=0
+# Mali-400 GPU wake from APE=50/DDR=25 (powersave 200 MHz):
+#   - echo on -> sgclk=100 boosts APE 50->100, DDR 25->100 (SGACLK_MGT=0x190 restored cleanly); echo auto -> suspended, drops back to 50/25
+
 === Return to 2ndstage fastboot ===
 BX9030V0CX fastboot (battery-voltage: 4205 mV)

@@ -29,6 +29,8 @@ sources:
       - 0023-mmc-mmci-handle-zero-status-busy-end-irq-on-ux500.patch
       - 0024-asoc-ab8500-codec-add-headset-jack-and-button-detection.patch
       - 0025-asoc-ab8500-codec-add-if1-i2s-fm-radio-support.patch
+      - 0026-cpuidle-ux500-coupled-apidle-and-status-counters.patch
+      - 0027-mfd-db8500-prcmu-dynamic-ape-and-ddr-opp-scaling.patch
     note: >-
       Out-of-tree mainline Linux 6.18 patches for ST-Ericsson NovaThor U8500
       (DB8500 + AB8500): calling rxstate() instead of flushing the RX FIFO in
@@ -86,4 +88,8 @@ sources:
       for CG2900 FM radio audio; and enabling ARCH_NEEDS_CPU_IDLE_COUPLED on
       ARM_U8500_CPUIDLE so cpuidle-ux500 enters PRCMU_AP_IDLE as a properly
       coupled state with Dekker peer wakeup and hardware PRCMU_IDLE_OK (0xf0)
-      status counters.
+      status counters; and implementing dynamic APE (50%/100%) and DDR
+      (25%/50%/100%) OPP scaling in db8500-prcmu and clk-ux500 with real
+      prcmu_qos voters (CPUFreq armss, Mali-400 sgclk, B2R2, SIA/SVA),
+      PRCMU_ACLK clk_mgt[] fix, PRCM_SGACLK_MGT 5-bit divider overflow
+      save/clamp/restore across APE_50, and ape_opp/ddr_opp sysfs controls.
