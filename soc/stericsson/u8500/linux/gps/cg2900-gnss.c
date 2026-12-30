@@ -94,6 +94,7 @@ typedef struct {
 	uint32_t last_how_tow; /* seconds of week at END of last decoded subframe */
 	uint32_t last_sf_ttick;
 	uint16_t last_sf_cms;
+	int last_eph_iode;     /* -1 until logged */
 } sf_accum_t;
 
 static int32_t sign_ext(uint32_t v, int bits)
@@ -236,6 +237,7 @@ static int gps_decode_sf_words(const uint8_t data30[30], uint8_t prn,
 		if (acc->health == 0 && acc->sqrt_a > 4900.0 && acc->sqrt_a < 5300.0 && acc->e < 0.1) {
 			uint32_t full_week = gps_unwrap_week(acc->week10,
 							     iono ? iono->leap_sec : GPS_LEAP_SECS);
+			bool changed = (!eph->valid || acc->last_eph_iode != (int)acc->iode2);
 			eph->valid    = true;
 			eph->svid     = prn;
 			eph->gps_hour = (uint32_t)(((double)full_week * SECS_PER_WEEK + acc->toe) / 3600.0);
@@ -259,7 +261,8 @@ static int gps_decode_sf_words(const uint8_t data30[30], uint8_t prn,
 			eph->cus      = acc->cus;
 			eph->cic      = acc->cic;
 			eph->cis      = acc->cis;
-			if (debug)
+			acc->last_eph_iode = (int)acc->iode2;
+			if (debug && changed)
 				fprintf(stderr, "[EPH] PRN%02u complete (iode=%u, toe=%.0f, wk=%u)\n",
 					prn, acc->iode2, acc->toe, full_week);
 			return 1;
@@ -604,10 +607,14 @@ static void solve_and_emit_epoch(solver_ctx_t *ctx)
 	double ref_mod = 0.0;
 	int ref_idx = -1;
 
-	/* Pick an anchor SV with valid ephemeris (prefer one with decoded HOW_TOW). */
+	/* Pick an anchor SV with valid ephemeris (prefer one with decoded HOW_TOW
+	 * and sane GPS L1 Doppler so RINEX preload never anchors on a CW spur). */
 	for (int i = 0; i < ctx->n_rmch; i++) {
 		uint8_t sv = ctx->rmch[i].sv;
 		if (sv < 1 || sv > MAX_GPS_SV || !ctx->ephs[sv].valid)
+			continue;
+		double dop_hz = (double)ctx->rmch[i].dopp_raw / CG2900_DOPP_SCALE;
+		if (fabs(dop_hz) > 6000.0)
 			continue;
 		bool exact = false;
 		double tow = estimate_sv_tow(ctx, &ctx->rmch[i], &exact);
@@ -632,12 +639,20 @@ static void solve_and_emit_epoch(solver_ctx_t *ctx)
 			if (m->sv < 1 || m->sv > MAX_GPS_SV || !ctx->ephs[m->sv].valid)
 				continue;
 
-			/* Modulo-1.5 s relative transmit time difference vs anchor SV. */
+			double dop_hz = (double)m->dopp_raw / CG2900_DOPP_SCALE;
+			if (fabs(dop_hz) > 6000.0)
+				continue;
+
+			/* Modulo-1.5 s relative transmit time difference vs anchor SV.
+			 * All real GPS SVs visible from Earth lie within ~25 ms of each other;
+			 * reject >40 ms outliers (un-synced false locks / spurs). */
 			double dt_mod = m->t_tx_mod - ref_mod;
 			if (dt_mod > 0.5 * CG2900_CMS_MOD_S)
 				dt_mod -= CG2900_CMS_MOD_S;
 			if (dt_mod < -0.5 * CG2900_CMS_MOD_S)
 				dt_mod += CG2900_CMS_MOD_S;
+			if (fabs(dt_mod) > 0.040)
+				continue;
 
 			double pr_m = (t_rx_rel - (ref_mod + dt_mod)) * GPS_C;
 			bool exact_sv = false;
@@ -661,7 +676,7 @@ static void solve_and_emit_epoch(solver_ctx_t *ctx)
 			n_obs++;
 
 			d_obs[n_dop].sv = sp;
-			d_obs[n_dop].dop_hz = (double)m->dopp_raw / CG2900_DOPP_SCALE;
+			d_obs[n_dop].dop_hz = dop_hz;
 			d_obs[n_dop].freq_hz = GPS_L1_FREQ;
 			d_obs[n_dop].weight = cn0_w;
 			n_dop++;
@@ -669,6 +684,75 @@ static void solve_and_emit_epoch(solver_ctx_t *ctx)
 			sum_sv[0] += sp.x;
 			sum_sv[1] += sp.y;
 			sum_sv[2] += sp.z;
+		}
+	}
+
+	if (n_obs == 3 && ctx->debug && have_tow_any) {
+		/* Debug-only 2D altitude-constrained estimate (never emitted as NMEA fix). */
+		double alt_fix = ctx->have_seed ? ctx->seed_alt : 50.0;
+		double x[4] = { ctx->sol.ecef[0], ctx->sol.ecef[1], ctx->sol.ecef[2], 0.0 };
+		double r_prev = sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+		if (r_prev < 6.0e6 || r_prev > 7.0e6) {
+			if (ctx->have_seed) {
+				gkiw_lla_to_ecef(ctx->seed_lat, ctx->seed_lon, alt_fix, x);
+			} else {
+				double sr = sqrt(sum_sv[0] * sum_sv[0] + sum_sv[1] * sum_sv[1] + sum_sv[2] * sum_sv[2]);
+				if (sr > 1.0) {
+					double sc = (WGS84_A + alt_fix) / sr;
+					x[0] = sum_sv[0] * sc;
+					x[1] = sum_sv[1] * sc;
+					x[2] = sum_sv[2] * sc;
+				}
+			}
+		}
+		bool ok2d = false;
+		for (int it = 0; it < 12; it++) {
+			double M[4][5] = {{0}};
+			for (int i = 0; i < 3; i++) {
+				double dx = obs[i].sv.x - x[0], dy = obs[i].sv.y - x[1], dz = obs[i].sv.z - x[2];
+				double r0 = sqrt(dx * dx + dy * dy + dz * dz);
+				double rot = GPS_OMEGA_E * (r0 / GPS_C);
+				dx = (obs[i].sv.x + rot * obs[i].sv.y) - x[0];
+				dy = (obs[i].sv.y - rot * obs[i].sv.x) - x[1];
+				dz = obs[i].sv.z - x[2];
+				double r = sqrt(dx * dx + dy * dy + dz * dz);
+				if (r < 1e3) { ok2d = false; break; }
+				double pred = r + x[3] - GPS_C * obs[i].sv.clk_bias;
+				M[i][0] = -dx / r; M[i][1] = -dy / r; M[i][2] = -dz / r; M[i][3] = 1.0;
+				M[i][4] = obs[i].pr_m - pred;
+			}
+			double rn = sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+			if (rn < 1e3) break;
+			/* 4th constraint: |x| = WGS84_A + alt_fix (approximate spherical surface). */
+			M[3][0] = x[0] / rn; M[3][1] = x[1] / rn; M[3][2] = x[2] / rn; M[3][3] = 0.0;
+			M[3][4] = (WGS84_A + alt_fix) - rn;
+			/* Gaussian elimination (4x4). */
+			ok2d = true;
+			for (int c = 0; c < 4; c++) {
+				int piv = c;
+				for (int r = c + 1; r < 4; r++)
+					if (fabs(M[r][c]) > fabs(M[piv][c])) piv = r;
+				if (fabs(M[piv][c]) < 1e-12) { ok2d = false; break; }
+				if (piv != c)
+					for (int j = c; j < 5; j++) { double t = M[c][j]; M[c][j] = M[piv][j]; M[piv][j] = t; }
+				double inv = 1.0 / M[c][c];
+				for (int j = c; j < 5; j++) M[c][j] *= inv;
+				for (int r = 0; r < 4; r++) {
+					if (r == c) continue;
+					double f = M[r][c];
+					for (int j = c; j < 5; j++) M[r][j] -= f * M[c][j];
+				}
+			}
+			if (!ok2d) break;
+			for (int j = 0; j < 4; j++) x[j] += M[j][4];
+			if (sqrt(M[0][4]*M[0][4] + M[1][4]*M[1][4] + M[2][4]*M[2][4]) < 1.0)
+				break;
+		}
+		if (ok2d) {
+			double la = 0.0, lo = 0.0, al = 0.0;
+			gkiw_ecef_to_lla(x, &la, &lo, &al);
+			if (isfinite(la) && isfinite(lo) && fabs(al) < 20000.0)
+				fprintf(stderr, "[PVT-2D] lat=%.6f lon=%.6f alt=%.1f (3-SV debug est)\n", la, lo, al);
 		}
 	}
 
@@ -946,6 +1030,8 @@ int main(int argc, char **argv)
 
 	solver_ctx_t ctx;
 	memset(&ctx, 0, sizeof(ctx));
+	for (int i = 0; i <= MAX_GPS_SV; i++)
+		ctx.sf[i].last_eph_iode = -1;
 	ctx.ugnss_fd = -1;
 	gkiw_iono_init_default(&ctx.iono);
 
