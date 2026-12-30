@@ -26,7 +26,9 @@ All communication uses standard `/dev/tee0` ioctls:
   - Private function `0xffff0003` invokes the legacy SHM send helper (struct
     with `shm_len/shm_ptr/req_len/rsp_len/rsp_ptr`), and `0xffff0004` invokes
     the whitelist SHM send helper (same plus `sglist_ptr/sglist_len`).  The
-    session's app ID is used, overriding the struct's `app_id` field.
+    session's app ID is used, overriding the struct's `app_id` field.  The
+    non-whitelist SHM helper sends the FPC/keymaster request header
+    `{shm_size, shm_phys}` with the shared data staged at `0x9f400000`.
   - Private function `0xffff0005` returns the QSEECom version in
     `param[0].u.value.a` (`VALUE_OUTPUT`).
 - `TEE_IOC_SUPPL_RECV` / `TEE_IOC_SUPPL_SEND` on `/dev/teepriv0` bridge QSEECom

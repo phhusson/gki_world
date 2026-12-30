@@ -6,7 +6,7 @@
  *
  * Usage:
  *   qsee-pack <prefix> -o <output.qsee>
- *   qsee-pack <prefix> --load [/dev/qseecom]
+ *   qsee-pack <prefix> --load [/dev/tee0]
  */
 
 #include <errno.h>
@@ -20,21 +20,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "../../device/motorola/olson/tools/qseecom_tee.h"
+
 #define QSEECOM_MAX_SEGMENTS	64
 #define QSEECOM_MAX_IMG_SIZE	(8 * 1024 * 1024)
-
-struct qseecom_ioc_app_load {
-	__u32 mdt_len;
-	__u32 img_len;
-	__u64 img_ptr;
-	__u32 app_id;
-	__u32 _pad;
-	__u64 result;
-	__u64 resp_type;
-	__u64 resp_data;
-};
-
-#define QSEECOM_IOC_APP_LOAD	_IOWR('Q', 3, struct qseecom_ioc_app_load)
 
 static uint8_t *read_file(const char *path, size_t *out_len)
 {
@@ -169,7 +158,7 @@ static void usage(const char *prog)
 	fprintf(stderr,
 		"Usage:\n"
 		"  %s <prefix> -o <output>\n"
-		"  %s <prefix> --load [/dev/qseecom]\n",
+		"  %s <prefix> --load [/dev/tee0]\n",
 		prog, prog);
 }
 
@@ -197,34 +186,19 @@ int main(int argc, char **argv)
 		if (write_all(argv[3], img, total_len) == 0)
 			ret = 0;
 	} else if (strcmp(argv[2], "--load") == 0) {
-		const char *dev = argc >= 4 ? argv[3] : "/dev/qseecom";
-		struct qseecom_ioc_app_load req = {
-			.mdt_len = (__u32)mdt_len,
-			.img_len = (__u32)total_len,
-			.img_ptr = (__u64)(uintptr_t)img,
-		};
-		int fd = open(dev, O_RDWR);
+		const char *dev = argc >= 4 ? argv[3] : QSEECOM_TEE_DEV_DEFAULT;
+		struct qsee_tee_session sess;
 
-		if (fd < 0) {
-			fprintf(stderr, "qsee-pack: open %s: %s\n",
+		if (qsee_tee_open_image(dev, img, total_len,
+					(uint32_t)mdt_len, &sess) < 0) {
+			fprintf(stderr,
+				"qsee-pack: TEE_IOC_OPEN_SESSION on %s failed: %s\n",
 				dev, strerror(errno));
 			goto out;
 		}
-		if (ioctl(fd, QSEECOM_IOC_APP_LOAD, &req) < 0) {
-			fprintf(stderr,
-				"qsee-pack: APP_LOAD failed: %s (res=0x%llx type=0x%llx data=0x%llx)\n",
-				strerror(errno),
-				(unsigned long long)req.result,
-				(unsigned long long)req.resp_type,
-				(unsigned long long)req.resp_data);
-			close(fd);
-			goto out;
-		}
-		printf("loaded %s: app_id=%u (res=0x%llx type=0x%llx)\n",
-		       prefix, req.app_id,
-		       (unsigned long long)req.result,
-		       (unsigned long long)req.resp_type);
-		close(fd);
+		printf("loaded %s: app_id=%u (session=%u)\n",
+		       prefix, sess.app_id, sess.session);
+		qsee_tee_close(&sess);
 		ret = 0;
 	} else {
 		usage(argv[0]);

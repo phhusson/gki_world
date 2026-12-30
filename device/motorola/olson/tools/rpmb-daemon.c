@@ -2,6 +2,7 @@
 #include <fcntl.h>
 #include <linux/bsg.h>
 #include <linux/types.h>
+#include "qseecom_tee.h"
 #include <scsi/sg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -10,19 +11,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-struct qseecom_ioc_listener_reg {
-	__u32 id; __u32 sb_len;
-	__u64 result; __u64 resp_type; __u64 resp_data;
-};
-struct qseecom_ioc_listener_msg {
-	__u32 id; __u32 len; __s32 status; __u32 _pad;
-	__u64 buf_ptr;
-};
-
 #define QSEECOM_LST_BUF_SIZE     0x7000
-#define QSEECOM_IOC_LISTENER_REG  _IOWR('Q', 6, struct qseecom_ioc_listener_reg)
-#define QSEECOM_IOC_LISTENER_RECV _IOWR('Q', 7, struct qseecom_ioc_listener_msg)
-#define QSEECOM_IOC_LISTENER_RESP _IOW('Q', 8, struct qseecom_ioc_listener_msg)
 
 #define RPMB_LISTENER_ID 0x2000
 #define RPMB_SB_LEN      0x6400
@@ -130,44 +119,57 @@ static int handle_rpmb_write(int rfd, uint8_t *buf, uint32_t num_pkts,
 	return 0;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-	int qfd = open("/dev/qseecom", O_RDWR);
-	if (qfd < 0) { perror("open /dev/qseecom"); return 1; }
+	const char *dev = argc > 1 ? argv[1] :
+		(getenv("WV_TEE_PRIV_PATH") && *getenv("WV_TEE_PRIV_PATH") ?
+		 getenv("WV_TEE_PRIV_PATH") : "/dev/teepriv0");
+	int qfd = open(dev, O_RDWR | O_CLOEXEC);
+	if (qfd < 0) { perror(dev); return 1; }
 
-	int rfd = open("/dev/bsg/0:0:0:49476", O_RDWR);
-	if (rfd < 0) { perror("open /dev/bsg/0:0:0:49476"); return 1; }
-
-	struct qseecom_ioc_listener_reg reg = {
-		.id = RPMB_LISTENER_ID,
-		.sb_len = RPMB_SB_LEN,
-	};
-	if (ioctl(qfd, QSEECOM_IOC_LISTENER_REG, &reg) < 0)
-		printf("LISTENER_REG(0x2000): %s (continuing)\n", strerror(errno));
-	printf("rpmb-daemon: registered listener 0x%x (sb=0x%x res=0x%llx)\n",
-	       reg.id, reg.sb_len, (unsigned long long)reg.result);
-	fflush(stdout);
+	int rfd = open("/dev/bsg/0:0:0:49476", O_RDWR | O_CLOEXEC);
+	if (rfd < 0)
+		rfd = open("/dev/bsg/ufs-bsg0", O_RDWR | O_CLOEXEC);
+	if (rfd < 0) { perror("open UFS BSG"); close(qfd); return 1; }
 
 	uint8_t *buf = calloc(1, QSEECOM_LST_BUF_SIZE);
+	if (!buf) { close(rfd); close(qfd); return 1; }
+
+	fprintf(stderr, "rpmb-daemon: serving %s (RPMB listener 0x%x)\n",
+		dev, RPMB_LISTENER_ID);
 	for (;;) {
-		struct qseecom_ioc_listener_msg msg = {
-			.len = QSEECOM_LST_BUF_SIZE,
-			.buf_ptr = (uint64_t)(uintptr_t)buf,
-		};
-		if (ioctl(qfd, QSEECOM_IOC_LISTENER_RECV, &msg) < 0) {
-			if (errno == EINTR) continue;
-			perror("LISTENER_RECV");
+		uint8_t rbuf[256];
+		struct tee_iocl_supp_recv_arg *ra = (void *)rbuf;
+		struct tee_ioctl_buf_data bd;
+		uint32_t sid;
+		int ret = -1;
+		int r;
+
+		memset(rbuf, 0, sizeof(rbuf));
+		memset(buf, 0, QSEECOM_LST_BUF_SIZE);
+		ra->num_params = 1;
+		ra->params[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_UBUF_OUTPUT;
+		ra->params[0].a = (uint64_t)(uintptr_t)buf;
+		ra->params[0].b = QSEECOM_LST_BUF_SIZE;
+		bd.buf_ptr = (uint64_t)(uintptr_t)rbuf;
+		bd.buf_len = sizeof(*ra) + sizeof(struct tee_ioctl_param);
+		r = ioctl(qfd, TEE_IOC_SUPPL_RECV, &bd);
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			perror("TEE_IOC_SUPPL_RECV");
 			break;
 		}
+
+		sid = ra->func;
 		uint32_t *w = (uint32_t *)buf;
 		uint32_t cmd = w[0];
-		int ret = -1;
-
-		printf("rpmb-daemon: req id=0x%x cmd=0x%x w1=0x%x w2=0x%x w3=0x%x\n",
-		       msg.id, cmd, w[1], w[2], w[3]);
-		fflush(stdout);
-
-		if (cmd == 0x101) {
+		if (sid != RPMB_LISTENER_ID) {
+			fprintf(stderr, "rpmb-daemon: ignoring listener id=0x%x cmd=0x%x\n",
+				sid, cmd);
+			w[1] = (uint32_t)-1;
+			w[3] = 0x14;
+		} else if (cmd == 0x101) {
 			/* RPMB_INIT: return basic UFS RPMB geometry (16 MiB, rel_wr=1) */
 			w[0] = 0x101;
 			w[1] = 1;     /* version */
@@ -197,11 +199,25 @@ int main(void)
 			w[3] = 0x14;
 		}
 
-		msg.status = ret;
-		msg.len = QSEECOM_LST_BUF_SIZE;
-		if (ioctl(qfd, QSEECOM_IOC_LISTENER_RESP, &msg) < 0) {
-			perror("LISTENER_RESP");
-			break;
+		{
+			uint8_t sbuf[256];
+			struct tee_iocl_supp_send_arg *sa = (void *)sbuf;
+			struct tee_ioctl_buf_data sbd;
+
+			memset(sbuf, 0, sizeof(sbuf));
+			sa->ret = ret < 0 ? (uint32_t)-1 : 0;
+			sa->num_params = 1;
+			sa->params[0].attr =
+				TEE_IOCTL_PARAM_ATTR_TYPE_UBUF_OUTPUT;
+			sa->params[0].a = (uint64_t)(uintptr_t)buf;
+			sa->params[0].b = QSEECOM_LST_BUF_SIZE;
+			sbd.buf_ptr = (uint64_t)(uintptr_t)sbuf;
+			sbd.buf_len = sizeof(*sa) +
+				      sizeof(struct tee_ioctl_param);
+			if (ioctl(qfd, TEE_IOC_SUPPL_SEND, &sbd) < 0) {
+				perror("TEE_IOC_SUPPL_SEND");
+				break;
+			}
 		}
 	}
 

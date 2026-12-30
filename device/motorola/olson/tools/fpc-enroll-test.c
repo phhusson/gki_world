@@ -10,18 +10,7 @@
 #include <time.h>
 #include <unistd.h>
 
-struct qseecom_ioc_app_id { char name[64]; __u32 app_id; };
-struct qseecom_ioc_app_send {
-	__u32 app_id; __u32 req_len; __u32 rsp_len; __u32 _pad;
-	__u64 req_ptr; __u64 rsp_ptr;
-};
-struct qseecom_ioc_app_send_shm {
-	__u32 app_id; __u32 shm_len; __u64 shm_ptr;
-	__u32 req_len; __u32 rsp_len; __u64 rsp_ptr;
-};
-#define QSEECOM_IOC_APP_GET_ID   _IOWR('Q', 2, struct qseecom_ioc_app_id)
-#define QSEECOM_IOC_APP_SEND     _IOWR('Q', 4, struct qseecom_ioc_app_send)
-#define QSEECOM_IOC_APP_SEND_SHM _IOWR('Q', 5, struct qseecom_ioc_app_send_shm)
+#include "qseecom_tee.h"
 
 static int64_t now_ms(void)
 {
@@ -30,7 +19,7 @@ static int64_t now_ms(void)
 	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static int ta_cmd(int fd, uint32_t app_id, uint32_t grp, uint32_t cmd,
+static int ta_cmd(struct qsee_tee_session *sess, uint32_t grp, uint32_t cmd,
 		  uint8_t *shm, uint32_t shm_len, int32_t *out_st)
 {
 	uint8_t rsp[64] = {};
@@ -38,14 +27,9 @@ static int ta_cmd(int fd, uint32_t app_id, uint32_t grp, uint32_t cmd,
 	for (int r = 0; r < 10; r++) {
 		h[0] = grp;
 		h[1] = cmd;
-		struct qseecom_ioc_app_send_shm s = {
-			.app_id = app_id, .shm_len = shm_len,
-			.shm_ptr = (uint64_t)(uintptr_t)shm,
-			.req_len = 64, .rsp_len = sizeof(rsp),
-			.rsp_ptr = (uint64_t)(uintptr_t)rsp,
-		};
-		if (ioctl(fd, QSEECOM_IOC_APP_SEND_SHM, &s) < 0) {
-			perror("QSEECOM_IOC_APP_SEND_SHM");
+		if (qsee_tee_invoke_shm(sess, shm, shm_len, 64, rsp,
+					sizeof(rsp)) < 0) {
+			perror("TEE_IOC_INVOKE SHM");
 			return -1;
 		}
 		int32_t rsp0 = *(int32_t *)rsp;
@@ -101,35 +85,37 @@ static int wait_irq(int timeout_ms)
 	return hit;
 }
 
-static int capture_once(int qfd, uint32_t app_id, int timeout_s)
+static int capture_once(struct qsee_tee_session *sess, int timeout_s)
 {
 	uint8_t shm[0x58];
 	int32_t st = 0;
 	memset(shm, 0, sizeof(shm));
-	if (ta_cmd(qfd, app_id, 10, 3, shm, sizeof(shm), &st) < 0) return -1;
+	if (ta_cmd(sess, 10, 3, shm, sizeof(shm), &st) < 0) return -1;
 	if (!wait_irq(timeout_s * 1000)) return -2;
 	memset(shm, 0, sizeof(shm));
 	shm[0x0c] = 1;
-	if (ta_cmd(qfd, app_id, 10, 4, shm, sizeof(shm), &st) < 0) return -1;
+	if (ta_cmd(sess, 10, 4, shm, sizeof(shm), &st) < 0) return -1;
 	return st;
 }
 
-static void wait_lift(int qfd, uint32_t app_id)
+static void wait_lift(struct qsee_tee_session *sess)
 {
 	uint8_t shm[0x58];
 	int32_t st = 0;
 	memset(shm, 0, sizeof(shm));
-	ta_cmd(qfd, app_id, 10, 2, shm, sizeof(shm), &st);
+	ta_cmd(sess, 10, 2, shm, sizeof(shm), &st);
 	wait_irq(5000);
 	usleep(150000);
 }
 
 
-static int authorize_enroll(int fd, uint32_t fpc_id)
+static int authorize_enroll(struct qsee_tee_session *fpc)
 {
-	struct qseecom_ioc_app_id km = {};
-	strncpy(km.name, "keymaster64", sizeof(km.name) - 1);
-	if (ioctl(fd, QSEECOM_IOC_APP_GET_ID, &km) < 0) return -1;
+	struct qsee_tee_session km;
+	if (qsee_tee_open_by_name(NULL, "keymaster64", &km) < 0) {
+		perror("TEE_IOC_OPEN_SESSION(keymaster64)");
+		return -1;
+	}
 
 	const char pw[] = "1234";
 	uint8_t enr_req[36] = {};
@@ -138,16 +124,17 @@ static int authorize_enroll(int fd, uint32_t fpc_id)
 	((uint32_t *)enr_req)[7] = 4;
 	memcpy(enr_req + 32, pw, 4);
 	uint8_t enr_rsp[1024] = {};
-	struct qseecom_ioc_app_send s1 = { km.app_id, sizeof(enr_req), sizeof(enr_rsp), 0, (uint64_t)(uintptr_t)enr_req, (uint64_t)(uintptr_t)enr_rsp };
-	if (ioctl(fd, QSEECOM_IOC_APP_SEND, &s1) < 0 || *(int32_t *)enr_rsp != 0) {
+	if (qsee_tee_invoke(&km, enr_req, sizeof(enr_req), enr_rsp,
+			    sizeof(enr_rsp)) < 0 || *(int32_t *)enr_rsp != 0) {
 		printf("gk.enroll failed: st=%d\n", *(int32_t *)enr_rsp);
+		qsee_tee_close(&km);
 		return -1;
 	}
 	uint32_t h_off = ((uint32_t *)enr_rsp)[1], h_len = ((uint32_t *)enr_rsp)[2];
 
 	uint8_t fshm[0x60] = {};
 	int32_t fst = 0;
-	ta_cmd(fd, fpc_id, 3, 2, fshm, sizeof(fshm), &fst);
+	ta_cmd(fpc, 3, 2, fshm, sizeof(fshm), &fst);
 	uint64_t challenge;
 	memcpy(&challenge, fshm + 8, 8);
 
@@ -162,19 +149,21 @@ static int authorize_enroll(int fd, uint32_t fpc_id)
 	memcpy(vreq + 32, enr_rsp + h_off, h_len);
 	memcpy(vreq + 32 + h_len, pw, 4);
 	uint8_t vrsp[1024] = {};
-	struct qseecom_ioc_app_send s2 = { km.app_id, vlen, sizeof(vrsp), 0, (uint64_t)(uintptr_t)vreq, (uint64_t)(uintptr_t)vrsp };
-	if (ioctl(fd, QSEECOM_IOC_APP_SEND, &s2) < 0 || *(int32_t *)vrsp != 0) {
+	if (qsee_tee_invoke(&km, vreq, vlen, vrsp, sizeof(vrsp)) < 0 ||
+	    *(int32_t *)vrsp != 0) {
 		printf("gk.verify failed: st=%d\n", *(int32_t *)vrsp);
 		free(vreq);
+		qsee_tee_close(&km);
 		return -1;
 	}
 	free(vreq);
+	qsee_tee_close(&km);
 	uint32_t hat_off = ((uint32_t *)vrsp)[1], hat_len = ((uint32_t *)vrsp)[2];
 
 	memset(fshm, 0, sizeof(fshm));
 	((uint32_t *)fshm)[3] = hat_len;
 	memcpy(fshm + 16, vrsp + hat_off, hat_len);
-	ta_cmd(fd, fpc_id, 3, 3, fshm, sizeof(fshm), &fst);
+	ta_cmd(fpc, 3, 3, fshm, sizeof(fshm), &fst);
 	printf("authorize_enroll: hat_len=%u verify_hat st=%d\n", hat_len, fst);
 	return fst;
 }
@@ -184,11 +173,11 @@ int main(int argc, char **argv)
 	int timeout_s = 25;
 	if (argc >= 2) timeout_s = atoi(argv[1]);
 
-	int qfd = open("/dev/qseecom", O_RDWR);
-	if (qfd < 0) { perror("open /dev/qseecom"); return 1; }
-	struct qseecom_ioc_app_id id = {};
-	strncpy(id.name, "fpctzappfingerprint", sizeof(id.name) - 1);
-	if (ioctl(qfd, QSEECOM_IOC_APP_GET_ID, &id) < 0) { perror("GET_ID"); return 1; }
+	struct qsee_tee_session fpc;
+	if (qsee_tee_open_by_name(NULL, "fpctzappfingerprint", &fpc) < 0) {
+		perror("TEE_IOC_OPEN_SESSION(fpctzappfingerprint)");
+		return 1;
+	}
 
 	int rfd = open("/sys/devices/platform/fpc1020/hw_reset", O_WRONLY);
 	if (rfd >= 0) { if (write(rfd, "1\n", 2) < 0) {} close(rfd); }
@@ -196,20 +185,20 @@ int main(int argc, char **argv)
 	uint8_t shm[0x58];
 	int32_t st = 0;
 	memset(shm, 0, sizeof(shm));
-	if (ta_cmd(qfd, id.app_id, 10, 0, shm, sizeof(shm), &st) < 0) return 1;
+	if (ta_cmd(&fpc, 10, 0, shm, sizeof(shm), &st) < 0) return 1;
 
 	memset(shm, 0, sizeof(shm));
 	((uint32_t *)shm)[3] = 0;
-	ta_cmd(qfd, id.app_id, 11, 9, shm, sizeof(shm), &st);
+	ta_cmd(&fpc, 11, 9, shm, sizeof(shm), &st);
 	printf("set_active_group(0): st=%d\n", st);
 
 	memset(shm, 0, sizeof(shm));
-	ta_cmd(qfd, id.app_id, 11, 6, shm, sizeof(shm), &st);
+	ta_cmd(&fpc, 11, 6, shm, sizeof(shm), &st);
 	printf("load_empty_db (11,6): st=%d\n", st);
-	authorize_enroll(qfd, id.app_id);
+	authorize_enroll(&fpc);
 
 	memset(shm, 0, sizeof(shm));
-	ta_cmd(qfd, id.app_id, 11, 0, shm, sizeof(shm), &st);
+	ta_cmd(&fpc, 11, 0, shm, sizeof(shm), &st);
 	printf("begin_enroll: st=%d\n", st);
 	if (st != 0) goto out;
 
@@ -217,7 +206,7 @@ int main(int argc, char **argv)
 	for (int step = 1; step <= 25 && rem > 0; step++) {
 		printf("[%d] tap finger on sensor...\n", step);
 		fflush(stdout);
-		int cst = capture_once(qfd, id.app_id, timeout_s);
+		int cst = capture_once(&fpc, timeout_s);
 		if (cst == -2) { printf("  timeout waiting for finger\n"); goto out; }
 		if (cst != 0) {
 			printf("  capture st=%d (retry)\n", cst);
@@ -225,26 +214,26 @@ int main(int argc, char **argv)
 			continue;
 		}
 		memset(shm, 0, sizeof(shm));
-		ta_cmd(qfd, id.app_id, 11, 1, shm, sizeof(shm), &st);
+		ta_cmd(&fpc, 11, 1, shm, sizeof(shm), &st);
 		rem = ((uint32_t *)shm)[3];
 		printf("  enroll: st=%d remaining=%u\n", st, rem);
 		fflush(stdout);
 		if (rem > 0) {
 			printf("  lift finger...\n");
 			fflush(stdout);
-			wait_lift(qfd, id.app_id);
+			wait_lift(&fpc);
 		}
 	}
 
 	if (rem == 0) {
 		memset(shm, 0, sizeof(shm));
-		ta_cmd(qfd, id.app_id, 11, 2, shm, sizeof(shm), &st);
+		ta_cmd(&fpc, 11, 2, shm, sizeof(shm), &st);
 		uint32_t fid = ((uint32_t *)shm)[3];
 		printf("ENROLLED! end_enroll: st=%d fid=%u\n", st, fid);
 
 		memset(shm, 0, sizeof(shm));
 		((uint32_t *)shm)[3] = 5;
-		ta_cmd(qfd, id.app_id, 11, 7, shm, sizeof(shm), &st);
+		ta_cmd(&fpc, 11, 7, shm, sizeof(shm), &st);
 		uint32_t cnt = ((uint32_t *)shm)[3];
 		printf("get_ids: st=%d count=%u", st, cnt);
 		for (uint32_t i = 0; i < cnt && i < 5; i++)
@@ -253,13 +242,13 @@ int main(int argc, char **argv)
 
 		printf("lift finger for identify test...\n");
 		fflush(stdout);
-		wait_lift(qfd, id.app_id);
+		wait_lift(&fpc);
 		printf("tap finger to IDENTIFY...\n");
 		fflush(stdout);
-		int cst = capture_once(qfd, id.app_id, timeout_s);
+		int cst = capture_once(&fpc, timeout_s);
 		if (cst == 0) {
 			memset(shm, 0, sizeof(shm));
-			ta_cmd(qfd, id.app_id, 11, 3, shm, sizeof(shm), &st);
+			ta_cmd(&fpc, 11, 3, shm, sizeof(shm), &st);
 			uint32_t *w = (uint32_t *)shm;
 			printf("IDENTIFY: st=%d fid=%u info=[%u, %u, %u, %u, %u]\n",
 			       st, w[3], w[4], w[5], w[6], w[7], w[8]);
@@ -270,7 +259,7 @@ int main(int argc, char **argv)
 
 out:
 	memset(shm, 0, sizeof(shm));
-	ta_cmd(qfd, id.app_id, 10, 5, shm, sizeof(shm), &st);
-	close(qfd);
+	ta_cmd(&fpc, 10, 5, shm, sizeof(shm), &st);
+	qsee_tee_close(&fpc);
 	return 0;
 }
