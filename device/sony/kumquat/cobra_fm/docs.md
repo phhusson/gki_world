@@ -21,21 +21,24 @@ firmware files pulled from Sony Xperia U (`kumquat`, CG2900 PG2 `0x0200 0x0000`)
 | `R2c.2_SoC2v06_Cobra_FM_SOC2_coef.fw` | 3,124 B | `0x0005` | `0x32a1` | 3,116 B (`1,558 × 2 B`) | CG2900 PG2 Q15 FIR filter taps & sine/LUT tables (`D:0x1000..0x1615`) |
 | `FM_FW_CG2910_1_0_P1_4_prog.fw` | 7,502 B | `0x0009` | `0x3fa2` | 7,494 B (`1,249 × 6 B`) | CG2910 FM ROM patch (same 48-bit VLIW ISA; calls/jumps into CG2910 ROM `0x3080..0x33c5`) |
 | `FM_FW_CG2910_1_0_P1_4_lut.fw` | 264 B | `0x000a` | `0x8444` | 256 B (`128 × 2 B`) | CG2910 sorted 128-entry ROM breakpoint/patch address LUT (`0x4044..0x6xxx`) |
+| `R2c.2_SoC2v06_EXT_src_coeff_1.1.fw` | 2,056 B | `0x0007` | `0xb346` | 2,048 B (`1,024 × 2 B`) | External I2S SRC filter coefficients (identical payload to BT SRC) |
+| `R2c.2_SoC2v06_BT_src_coeff_1.1.fw` | 2,056 B | `0x0008` | `0xb346` | 2,048 B (`1,024 × 2 B`) | Bluetooth SRC filter coefficients |
 
 ### 1.2 Verified 8-Byte Binary Header
 
-All four `.fw` files share the same little-endian header:
+All six `.fw` files share the same little-endian header:
 
 ```c
 struct cobra_fm_fw_hdr {
-    uint16_t type;    /* 4=CG2900 prog, 5=CG2900 coef, 9=CG2910 prog, 10=CG2910 LUT */
+    uint16_t type;    /* 4=CG2900 prog, 5=CG2900 coef, 7=EXT SRC, 8=BT SRC, 9=CG2910 prog, 10=CG2910 LUT */
     uint16_t crc16;   /* CRC-16/CCITT-FALSE (poly=0x1021, init=0xFFFF) over file[4..] */
     uint32_t length;  /* file_size - 4 (byte length of file[4..], including this field) */
 };
 ```
 
-Verified exact CRC-16/CCITT-FALSE match over `file[4..]` on both `coef.fw`
-(`0x32a1`) and `lut.fw` (`0x8444`).
+Verified exact CRC-16/CCITT-FALSE match over `file[4..]` on all four CG2900 PG2
+files (`prog.fw` `0x6c26`, `coef.fw` `0x32a1`, `EXT_src` `0xb346`, `BT_src`
+`0xb346`) plus CG2910 `lut.fw` (`0x8444`).
 
 Uploaded over HCI H:4 channel `0x08` via `FM_CATENA_OPCODE` (`0xFE`),
 `FM_WRITE` (`0x00`), `FM_FN_FW_DOWNLOAD` (`0x30`) in 250-byte blocks (see
@@ -70,6 +73,8 @@ Each instruction is **48 bits = three little-endian 16-bit slots `(w0, w1, w2)`*
 | `w1` or `w2` | `600<r4>` | `mov #<prev_slot>, r<r4>` (16-bit immediate load into `r0..r15`) | Verified |
 | `w0` / `w1` | `0010 <off5><base3><reg4>` (`2xxx`) | `ld r<reg4>, [r(8+base3) + off5]` (`off5 = 0..31`) | Verified |
 | `w0` / `w1` | `0011 <off5><base3><reg4>` (`3xxx`) | `st [r(8+base3) + off5], r<reg4>` (`off5 = 0..31`) | Verified |
+| `w0` / `w1` | `0100 <imm8><reg4>` (`4xxx`) | `mov #<imm8>, r<reg4>` (e.g., `4010` = `mov #1, r0`, `4040` = `mov #4, r0`, `4203` = `mov #0x20, r3`) | Verified |
+| `w0` | `<op7><dst3><src1_3><src2_3>` (`8xxx..dxxx`) | 3-operand ALU/MAC on `r0..r7`: `8200`/`8249`/`8292`/`83b6`/`83ff` = `sub rX, rX, rX` (`rX = 0`), `9000`/`9041`/`9082` = test/cmp, `c2xx` = AND, `c4xx` = OR, `axxx`/`bxxx` = MAC/multiply | High |
 | `w2` | `8<s12>` (`8000..8fff`) | `br PC + 1 + sign_ext_12(s12)` (unconditional relative branch) | Verified |
 | `w2` | `9<c2><s10>` (`9000..9fff`) | `br.<cond> PC + 1 + sign_ext_10(s10)` (2-bit cond in `[11:10]`) | Verified |
 | `w2` | `a<s12>` (`a000..afff`) | `call PC + 1 + sign_ext_12(s12)` (relative call; also used to call per-module 1-word `d008` stub hooks) | Verified |
@@ -165,3 +170,33 @@ is `(cmd_id << 3) | nparams`, with `cmd_id & 7` selecting the group:
 | 11 | `0x002a` | `0x002d` | Group 6 Audio / SRC / Limiter (`0x01e8`, `0x0942`, `0x098c`) |
 | 12 | `0x14c1` | `0x14ca` | FM TX RDS Buffer (`FMT_DP`, `0x085c`) |
 | 13 | `0x0aa9` | `0x0aab` | System / Power / Mode helper |
+
+## 7. Live Hardware Verification (`BX9030V0CX`, `CMD_GEN_GET_REGISTER_VALUE`)
+
+Verified live on CG2900 PG2 via `/dev/cg2900_fm` after uploading all 4 PG2
+firmware files, running `CMD_GEN_POWERUP`, entering RX mode (`GOTO_MODE(0)` ->
+`GOTO_MODE(1)`), and querying `CMD_GEN_GET_REGISTER_VALUE (0x00e1)`:
+
+- **`CMD_GEN_GET_VERSION (0x00c1)`:** `0104 245e 0c01 8002 c206 0008 0012`
+  (matches `D:0x08a9 = 0x245e`, `D:0x097f = 0x000c`, `D:0x08a8 = 0x0001`).
+- **Coefficient RAM (`D:0x1000..0x1615`) confirmed live:**
+  - `D:0x1000..0x1003` = `ffe8 ffa6 ff2f fe91` (first 4 taps of `coef.fw`).
+  - `D:0x15c0..0x15c1` = `06d6 (1750), 019a (410)` (EU/US band: `87.500 MHz` +
+    `20.5 MHz` in 50 kHz units; `coef.fw` also holds `1520/280` = Japan
+    76–90 MHz, `1400/760` = China 70–108 MHz, and hardware MMIO init tables at
+    `D:0x1590..0x15ad` and `D:0x15f0..0x1615`).
+- **RF Synthesizer / Low-IF PLL formula verified live:**
+  - Tuned to **100.0 MHz**: `D:0x094c = 0x07d4 (2004)`, `D:0x094b = 0x0082`,
+    `D:0x094e = 0x0007`, `D:0x0944 = 0x0001` (locked).
+  - Tuned to **88.0 MHz**: `D:0x094c = 0x06e4 (1764)`, `D:0x094b = 0x0082`,
+    `D:0x094e = 0x0008`.
+  - Exact LO relation: **`D:0x094c = (f_RF + 200 kHz) / 50 kHz`** (`2004 × 50 kHz
+    = 100.200 MHz`, `1764 × 50 kHz = 88.200 MHz` — **+200 kHz Low-IF**), with
+    `D:0x094e` as the VCO coarse cap-bank tuning code (`7` at 100.2 MHz, `8` at
+    88.2 MHz).
+- **Audio Output Pointer Table (`D:0x02b5..0x02ba`) & I2S Output verified live:**
+  - `D:0x02b5..0x02b6` = `0x02aa`, `0x02ab` -> copied by `Mod 7` (`0x077e`) to
+    BT-SRC port `D:0x09a2..0x09a3` (`0x098c + 0x16/0x17`).
+  - `D:0x02b7..0x02b8` = `0x02b3`, `0x02b4` -> copied to Ext I2S port
+    `D:0x09e2..0x09e3` (`0x09cc + 0x16/0x17`; read live PCM `0x938b`, `0xa39b`).
+  - `D:0x02b9..0x02ba` = `0x02a1`, `0x02a2` -> copied to `D:0x08a6..0x08a7`.
