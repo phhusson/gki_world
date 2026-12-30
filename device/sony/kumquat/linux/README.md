@@ -175,7 +175,7 @@ All four Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
   `gp`/`gpmmu`/`pp0`/`ppmmu0` interrupts registered. With `PRCMU_SGACLK`
   (`sgclk`) made scalable (`0016`), its `/2.5` divider 32-bit overflow fixed
   (`0016`), and `lima_devfreq` skipping OPP voltage binding for DB8500's
-  `switch-only SGA EPOD regulator (`0017`), `/sys/class/devfreq/a0300000.gpu`
+  switch-only SGA EPOD regulator (`0017`), `/sys/class/devfreq/a0300000.gpu`
   scales live and glitch-free under `simple_ondemand` across all 6 integer
   `PLLSOC0` (`798.72 MHz`) dividers: **`49.92`, `99.84`, `133.12`, `199.68`,
   `266.24`, and `399.36 MHz`** (note `319.488 MHz` / `SGACLKDIV_BY_2_5_EN` with
