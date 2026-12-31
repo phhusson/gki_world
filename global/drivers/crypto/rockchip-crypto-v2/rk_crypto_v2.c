@@ -7,6 +7,7 @@
  *   - Block ciphers (skcipher): AES (ECB/CBC/CTR/XTS), DES (ECB/CBC),
  *     3DES-EDE (ECB/CBC)
  *   - Hashes (ahash): MD5, SHA-1, SHA-224, SHA-256, SHA-384, SHA-512
+ *   - HMACs (ahash): HMAC-MD5, HMAC-SHA1, HMAC-SHA256, HMAC-SHA512
  */
 
 #include <crypto/aes.h>
@@ -95,6 +96,7 @@
 #define RK2_HASH_SHA512			(0x8 << 4)
 #define RK2_HASH_SHA384			(0x9 << 4)
 #define RK2_HASH_HW_PAD			BIT(2)
+#define RK2_HASH_HMAC_ENABLE		BIT(3)
 #define RK2_HASH_ENABLE			BIT(0)
 
 #define RK2_CH0_IV_0			0x0100
@@ -186,12 +188,17 @@ struct rk2_cipher_rctx {
 struct rk2_hash_alg {
 	struct ahash_engine_alg alg;
 	u32 hash_mode;
+	bool is_hmac;
 	const char *fallback_name;
+	const char *base_hash_name;
 };
 
 struct rk2_hash_ctx {
 	struct rk2_crypto_dev *dev;
 	struct crypto_shash *fallback;
+	struct crypto_shash *key_hash;
+	u8 key[SHA512_BLOCK_SIZE];
+	unsigned int keylen;
 };
 
 struct rk2_hash_rctx {
@@ -684,6 +691,17 @@ static int rk2_hash_init_tfm(struct crypto_ahash *tfm)
 	if (IS_ERR(ctx->fallback))
 		return PTR_ERR(ctx->fallback);
 
+	if (halg->is_hmac) {
+		ctx->key_hash = crypto_alloc_shash(halg->base_hash_name, 0, 0);
+		if (IS_ERR(ctx->key_hash)) {
+			int err = PTR_ERR(ctx->key_hash);
+
+			ctx->key_hash = NULL;
+			crypto_free_shash(ctx->fallback);
+			return err;
+		}
+	}
+
 	crypto_ahash_set_statesize(tfm, crypto_shash_statesize(ctx->fallback));
 	crypto_ahash_set_reqsize(tfm, sizeof(struct rk2_hash_rctx) +
 				 crypto_shash_descsize(ctx->fallback));
@@ -694,7 +712,33 @@ static void rk2_hash_exit_tfm(struct crypto_ahash *tfm)
 {
 	struct rk2_hash_ctx *ctx = crypto_ahash_ctx(tfm);
 
+	if (ctx->key_hash)
+		crypto_free_shash(ctx->key_hash);
 	crypto_free_shash(ctx->fallback);
+}
+
+static int rk2_hmac_setkey(struct crypto_ahash *tfm, const u8 *key,
+			   unsigned int keylen)
+{
+	struct rk2_hash_ctx *ctx = crypto_ahash_ctx(tfm);
+	unsigned int blocksize = crypto_ahash_blocksize(tfm);
+	int ret;
+
+	ret = crypto_shash_setkey(ctx->fallback, key, keylen);
+	if (ret)
+		return ret;
+
+	memset(ctx->key, 0, sizeof(ctx->key));
+	if (keylen > blocksize) {
+		ret = crypto_shash_tfm_digest(ctx->key_hash, key, keylen,
+					      ctx->key);
+		if (ret)
+			return ret;
+	} else if (keylen > 0) {
+		memcpy(ctx->key, key, keylen);
+	}
+	ctx->keylen = blocksize;
+	return 0;
 }
 
 static int rk2_hash_init(struct ahash_request *req)
@@ -784,8 +828,15 @@ static int rk2_hash_do_one(struct crypto_engine *engine, void *areq)
 	for (i = 0; i < 16; i++)
 		writel_relaxed(0, rdev->base + RK2_HASH_DOUT_0 + i * 4);
 
-	writel(RK2_WMASK_ALL | halg->hash_mode | RK2_HASH_HW_PAD,
-	       rdev->base + RK2_HASH_CTL);
+	if (halg->is_hmac) {
+		rk2_write_be_regs(rdev, RK2_CH0_KEY_0, ctx->key, ctx->keylen);
+		writel(RK2_WMASK_ALL | halg->hash_mode |
+		       RK2_HASH_HMAC_ENABLE | RK2_HASH_HW_PAD,
+		       rdev->base + RK2_HASH_CTL);
+	} else {
+		writel(RK2_WMASK_ALL | halg->hash_mode | RK2_HASH_HW_PAD,
+		       rdev->base + RK2_HASH_CTL);
+	}
 	writel(RK2_FIFO_BYTESWAP, rdev->base + RK2_FIFO_CTL);
 
 	while (rem > 0) {
@@ -914,7 +965,46 @@ static int rk2_hash_finup(struct ahash_request *req)
 		}, \
 	}, \
 	.hash_mode = _mode, \
+	.is_hmac = false, \
 	.fallback_name = _name, \
+}
+
+#define RK2_HMAC_ALG(_name, _base, _drv, _dsize, _bsize, _ssize, _mode) \
+{ \
+	.alg = { \
+		.base = { \
+			.init = rk2_hash_init, \
+			.update = rk2_hash_update, \
+			.final = rk2_hash_final, \
+			.finup = rk2_hash_finup, \
+			.digest = rk2_hash_digest, \
+			.export = rk2_hash_export, \
+			.import = rk2_hash_import, \
+			.setkey = rk2_hmac_setkey, \
+			.init_tfm = rk2_hash_init_tfm, \
+			.exit_tfm = rk2_hash_exit_tfm, \
+			.halg = { \
+				.digestsize = _dsize, \
+				.statesize = _ssize, \
+				.base = { \
+					.cra_name = _name, \
+					.cra_driver_name = _drv, \
+					.cra_priority = 250, \
+					.cra_flags = CRYPTO_ALG_ASYNC | CRYPTO_ALG_NEED_FALLBACK, \
+					.cra_blocksize = _bsize, \
+					.cra_ctxsize = sizeof(struct rk2_hash_ctx), \
+					.cra_module = THIS_MODULE, \
+				}, \
+			}, \
+		}, \
+		.op = { \
+			.do_one_request = rk2_hash_do_one, \
+		}, \
+	}, \
+	.hash_mode = _mode, \
+	.is_hmac = true, \
+	.fallback_name = _name, \
+	.base_hash_name = _base, \
 }
 
 static struct rk2_hash_alg rk2_hash_algs[] = {
@@ -929,6 +1019,14 @@ static struct rk2_hash_alg rk2_hash_algs[] = {
 	RK2_HASH_ALG("sha384", "sha384-px30", SHA384_DIGEST_SIZE,
 		     SHA384_BLOCK_SIZE, sizeof(struct sha512_state), RK2_HASH_SHA384),
 	RK2_HASH_ALG("sha512", "sha512-px30", SHA512_DIGEST_SIZE,
+		     SHA512_BLOCK_SIZE, sizeof(struct sha512_state), RK2_HASH_SHA512),
+	RK2_HMAC_ALG("hmac(md5)", "md5", "hmac-md5-px30", MD5_DIGEST_SIZE,
+		     MD5_HMAC_BLOCK_SIZE, sizeof(struct md5_state), RK2_HASH_MD5),
+	RK2_HMAC_ALG("hmac(sha1)", "sha1", "hmac-sha1-px30", SHA1_DIGEST_SIZE,
+		     SHA1_BLOCK_SIZE, sizeof(struct sha1_state), RK2_HASH_SHA1),
+	RK2_HMAC_ALG("hmac(sha256)", "sha256", "hmac-sha256-px30", SHA256_DIGEST_SIZE,
+		     SHA256_BLOCK_SIZE, sizeof(struct sha256_state), RK2_HASH_SHA256),
+	RK2_HMAC_ALG("hmac(sha512)", "sha512", "hmac-sha512-px30", SHA512_DIGEST_SIZE,
 		     SHA512_BLOCK_SIZE, sizeof(struct sha512_state), RK2_HASH_SHA512),
 };
 
