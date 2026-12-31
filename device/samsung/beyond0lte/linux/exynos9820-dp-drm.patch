@@ -2,6 +2,29 @@ diff --git a/drivers/phy/samsung/Kconfig b/drivers/phy/samsung/Kconfig
 index b7ab40290..d406d0473 100644
 --- a/drivers/phy/samsung/Kconfig
 +++ b/drivers/phy/samsung/Kconfig
+@@ -21,6 +21,22 @@ config PHY_EXYNOS_MIPI_VIDEO
+ 	  Support for MIPI CSI-2 and MIPI DSI DPHY found on Samsung S5P
+ 	  and Exynos SoCs.
+ 
++config PHY_EXYNOS9820_DSIM
++	tristate "Exynos9820 MIPI DSI D-PHY driver"
++	depends on OF && HAS_IOMEM
++	depends on ARCH_EXYNOS || COMPILE_TEST
++	depends on PM
++	select GENERIC_PHY
++	select MFD_SYSCON
++	select GENERIC_PHY_MIPI_DPHY
++	help
++	  Support for the MIPI DSI D-PHY of the Exynos9820 SoC.  The PHY is
++	  driven by the DSI host through the generic PHY interface and holds
++	  the link PLL and the lane timings, so the display will not come up
++	  without it.  Its register range is the per link block with the PLL
++	  and the lanes; the bias generator is reached through the top block
++	  the device tree points at.
++
+ config PHY_EXYNOS_PCIE
+ 	bool "Exynos PCIe PHY driver"
+ 	depends on OF && (ARCH_EXYNOS || COMPILE_TEST)
 @@ -105,3 +121,13 @@ config PHY_EXYNOS5250_SATA
  	  Exynos5250 based SoCs.This SerDes/Phy supports SATA 1.5 Gb/s,
  	  SATA 3.0 Gb/s, SATA 6.0 Gb/s speeds. It supports one SATA host
@@ -20,6 +43,20 @@ diff --git a/drivers/phy/samsung/Makefile b/drivers/phy/samsung/Makefile
 index 342682638..3f7abc775 100644
 --- a/drivers/phy/samsung/Makefile
 +++ b/drivers/phy/samsung/Makefile
+@@ -1,11 +1,13 @@
+ # SPDX-License-Identifier: GPL-2.0
+ obj-$(CONFIG_PHY_EXYNOS_DP_VIDEO)	+= phy-exynos-dp-video.o
+ obj-$(CONFIG_PHY_EXYNOS_MIPI_VIDEO)	+= phy-exynos-mipi-video.o
++obj-$(CONFIG_PHY_EXYNOS9820_DSIM)	+= phy-exynos9820-dsim.o
+ obj-$(CONFIG_PHY_EXYNOS_PCIE)		+= phy-exynos-pcie.o
+ obj-$(CONFIG_PHY_SAMSUNG_UFS)		+= phy-exynos-ufs.o
+ phy-exynos-ufs-y			+= phy-gs101-ufs.o
+ phy-exynos-ufs-y			+= phy-samsung-ufs.o
+ phy-exynos-ufs-y			+= phy-exynos7-ufs.o
++phy-exynos-ufs-y			+= phy-exynos9820-ufs.o
+ phy-exynos-ufs-y			+= phy-exynosautov9-ufs.o
+ phy-exynos-ufs-y			+= phy-exynosautov920-ufs.o
+ phy-exynos-ufs-y			+= phy-fsd-ufs.o
 @@ -15,5 +17,6 @@ phy-exynos-usb2-$(CONFIG_PHY_EXYNOS4210_USB2)	+= phy-exynos4210-usb2.o
  phy-exynos-usb2-$(CONFIG_PHY_EXYNOS4X12_USB2)	+= phy-exynos4x12-usb2.o
  phy-exynos-usb2-$(CONFIG_PHY_EXYNOS5250_USB2)	+= phy-exynos5250-usb2.o
@@ -29,7 +66,7 @@ index 342682638..3f7abc775 100644
  obj-$(CONFIG_PHY_EXYNOS5250_SATA)	+= phy-exynos5250-sata.o
 +obj-$(CONFIG_DRM_EXYNOS9820_DP)		+= exynos9820_dp_aux.o
 diff --git a/drivers/phy/samsung/phy-exynos5-usbdrd.c b/drivers/phy/samsung/phy-exynos5-usbdrd.c
-index 966a894d9..5ee317576 100644
+index 966a894d9..089e5a4b5 100644
 --- a/drivers/phy/samsung/phy-exynos5-usbdrd.c
 +++ b/drivers/phy/samsung/phy-exynos5-usbdrd.c
 @@ -25,6 +25,7 @@
@@ -87,10 +124,26 @@ index 966a894d9..5ee317576 100644
  }
  
  static int exynos850_usbdrd_utmi_init(struct exynos5_usbdrd_phy *phy_drd)
-@@ -1644,14 +1663,178 @@ static int exynos850_usbdrd_phy_exit(struct phy *phy)
+@@ -1620,6 +1639,13 @@ static int exynos850_usbdrd_phy_exit(struct phy *phy)
+ 
+ 	guard(mutex)(&phy_drd->phy_mutex);
+ 
++	if (inst->phy_cfg->id == EXYNOS5_DRDPHY_PIPE3) {
++		exynos5_usbdrd_usb_v3p1_pipe_override(phy_drd);
++		clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks,
++					   phy_drd->clks);
++		return 0;
++	}
++
+ 	/* Set PHY clock and control HS PHY */
+ 	reg = readl(regs_base + EXYNOS850_DRD_UTMI);
+ 	reg &= ~(UTMI_DP_PULLDOWN | UTMI_DM_PULLDOWN);
+@@ -1644,14 +1670,217 @@ static int exynos850_usbdrd_phy_exit(struct phy *phy)
  	return 0;
  }
  
++static int exynos5_usbdrd_exynos9820_pipe3_init(struct exynos5_usbdrd_phy *phy_drd);
++
 +static int exynos850_usbdrd_phy_set_mode(struct phy *phy, enum phy_mode mode,
 +				       int submode)
 +{
@@ -99,6 +152,26 @@ index 966a894d9..5ee317576 100644
 +	void __iomem *regs_base = phy_drd->reg_phy;
 +	u32 utmi, hsp, para;
 +	int ret;
++
++	if (inst->phy_cfg->id == EXYNOS5_DRDPHY_PIPE3) {
++		if (mode != PHY_MODE_USB_DEVICE ||
++		    inst->phy_cfg->phy_init != exynos5_usbdrd_exynos9820_pipe3_init)
++			return 0;
++
++		ret = clk_bulk_prepare_enable(phy_drd->drv_data->n_clks,
++					      phy_drd->clks);
++		if (ret)
++			return ret;
++
++		scoped_guard(mutex, &phy_drd->phy_mutex) {
++			if (phy_drd->orientation != TYPEC_ORIENTATION_NONE)
++				exynos5_usbdrd_exynos9820_pipe3_init(phy_drd);
++		}
++
++		clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks,
++					   phy_drd->clks);
++		return 0;
++	}
 +
 +	if (inst->phy_cfg->id != EXYNOS5_DRDPHY_UTMI)
 +		return 0;
@@ -166,6 +239,11 @@ index 966a894d9..5ee317576 100644
 +	if (!phy_drd->reg_pma || !phy_drd->reg_pcs)
 +		return 0;
 +
++	if (phy_drd->orientation == TYPEC_ORIENTATION_NONE) {
++		exynos5_usbdrd_usb_v3p1_pipe_override(phy_drd);
++		return 0;
++	}
++
 +	if (exynos9820_dp_active) {
 +		reg = readl(regs_phy + EXYNOS850_DRD_SECPMACTL);
 +		if (!(reg & (SECPMACTL_PMA_LOW_PWR | SECPMACTL_PMA_APB_SW_RST |
@@ -179,6 +257,18 @@ index 966a894d9..5ee317576 100644
 +
 +	exynos5_usbdrd_phy_isol(&phy_drd->phys[EXYNOS5_DRDPHY_PIPE3], false);
 +
++	/* Switch link pipe_clock away from PMA and hold PMA_LOW_PWR long enough
++	 * (>12 ms tRxDetectQuiet) so a host xHCI port in SS.Inactive/Compliance
++	 * detects far-end termination drop and returns cleanly to Rx.Detect.
++	 */
++	reg = readl(regs_phy + EXYNOS850_DRD_CLKRST);
++	reg &= ~CLKRST_LINK_PCLK_SEL;
++	writel(reg, regs_phy + EXYNOS850_DRD_CLKRST);
++
++	reg = readl(regs_phy + EXYNOS850_DRD_LINKCTRL);
++	reg |= LINKCTRL_FORCE_PIPE_EN | LINKCTRL_FORCE_RXELECIDLE;
++	writel(reg, regs_phy + EXYNOS850_DRD_LINKCTRL);
++
 +	/* Vendor phy_exynos_usb_v3p1_g2_pma_ready (do NOT set LINK_PCLK_SEL yet) */
 +	udelay(100);
 +	reg = readl(regs_phy + EXYNOS850_DRD_SECPMACTL);
@@ -190,7 +280,7 @@ index 966a894d9..5ee317576 100644
 +	       SECPMACTL_PMA_CMN_SW_RST | SECPMACTL_PMA_INIT_SW_RST |
 +	       SECPMACTL_PMA_APB_SW_RST;
 +	writel(reg, regs_phy + EXYNOS850_DRD_SECPMACTL);
-+	udelay(1);
++	msleep(60);
 +	reg = readl(regs_phy + EXYNOS850_DRD_SECPMACTL);
 +	reg &= ~SECPMACTL_PMA_LOW_PWR;
 +	writel(reg, regs_phy + EXYNOS850_DRD_SECPMACTL);
@@ -266,15 +356,14 @@ index 966a894d9..5ee317576 100644
  static int exynos5_usbdrd_gs101_pipe3_init(struct exynos5_usbdrd_phy *phy_drd)
  {
  	void __iomem *regs_pma = phy_drd->reg_pma;
-@@ -1848,7 +2031,14 @@ static int exynos5_usbdrd_orien_sw_set(struct typec_switch_dev *sw,
+@@ -1848,7 +2077,13 @@ static int exynos5_usbdrd_orien_sw_set(struct typec_switch_dev *sw,
  			writel(reg, regs_base + EXYNOS850_DRD_HSP);
  		}
  
 -		phy_drd->orientation = orientation;
 +		if (orientation != phy_drd->orientation) {
 +			phy_drd->orientation = orientation;
-+			if (orientation != TYPEC_ORIENTATION_NONE &&
-+			    phy_drd->phys[EXYNOS5_DRDPHY_PIPE3].phy_cfg &&
++			if (phy_drd->phys[EXYNOS5_DRDPHY_PIPE3].phy_cfg &&
 +			    phy_drd->phys[EXYNOS5_DRDPHY_PIPE3].phy_cfg->phy_init ==
 +			    exynos5_usbdrd_exynos9820_pipe3_init)
 +				exynos5_usbdrd_exynos9820_pipe3_init(phy_drd);
@@ -282,7 +371,7 @@ index 966a894d9..5ee317576 100644
  	}
  
  	clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
-@@ -2070,6 +2260,69 @@ static const struct exynos5_usbdrd_phy_tuning *exynos990_tunes[PTS_MAX] = {
+@@ -2070,6 +2305,69 @@ static const struct exynos5_usbdrd_phy_tuning *exynos990_tunes[PTS_MAX] = {
  	[PTS_UTMI_POSTINIT] = exynos990_tunes_utmi_postinit,
  };
  
@@ -352,7 +441,7 @@ index 966a894d9..5ee317576 100644
  static const struct exynos5_usbdrd_phy_drvdata exynos990_usbdrd_phy = {
  	.phy_cfg		= phy_cfg_exynos850,
  	.phy_ops		= &exynos850_usbdrd_phy_ops,
-@@ -2286,6 +2539,9 @@ static const struct of_device_id exynos5_usbdrd_phy_of_match[] = {
+@@ -2286,6 +2584,9 @@ static const struct of_device_id exynos5_usbdrd_phy_of_match[] = {
  	}, {
  		.compatible = "samsung,exynos850-usbdrd-phy",
  		.data = &exynos850_usbdrd_phy
@@ -362,7 +451,7 @@ index 966a894d9..5ee317576 100644
  	}, {
  		.compatible = "samsung,exynos990-usbdrd-phy",
  		.data = &exynos990_usbdrd_phy
-@@ -2294,6 +2550,33 @@ static const struct of_device_id exynos5_usbdrd_phy_of_match[] = {
+@@ -2294,6 +2595,33 @@ static const struct of_device_id exynos5_usbdrd_phy_of_match[] = {
  };
  MODULE_DEVICE_TABLE(of, exynos5_usbdrd_phy_of_match);
  
@@ -396,7 +485,7 @@ index 966a894d9..5ee317576 100644
  static int exynos5_usbdrd_phy_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -2430,6 +2713,9 @@ static int exynos5_usbdrd_phy_probe(struct platform_device *pdev)
+@@ -2430,6 +2758,9 @@ static int exynos5_usbdrd_phy_probe(struct platform_device *pdev)
  		return dev_err_probe(phy_drd->dev, PTR_ERR(phy_provider),
  				     "Failed to register phy provider\n");
  
@@ -406,3 +495,17 @@ index 966a894d9..5ee317576 100644
  	return 0;
  }
  
+diff --git a/drivers/usb/dwc3/gadget.c b/drivers/usb/dwc3/gadget.c
+index 96a9930a2..b06dae7e6 100644
+--- a/drivers/usb/dwc3/gadget.c
++++ b/drivers/usb/dwc3/gadget.c
+@@ -2832,6 +2832,9 @@ static int dwc3_gadget_soft_connect(struct dwc3 *dwc)
+ {
+ 	int ret;
+ 
++	if (dwc->num_usb3_ports > 0 && dwc->usb3_generic_phy[0])
++		phy_set_mode(dwc->usb3_generic_phy[0], PHY_MODE_USB_DEVICE);
++
+ 	/*
+ 	 * In the Synopsys DWC_usb31 1.90a programming guide section
+ 	 * 4.1.9, it specifies that for a reconnect after a

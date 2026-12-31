@@ -1637,6 +1637,19 @@ Verified live on SM-G970F (`RF8M40550Q`, `beyond0lte-6.18`):
     with bit-exact 16 MiB random roundtrips over `5000M` USB 3.0 ADB (`bcdUSB 3.20`,
     `state=configured`): **`CC1` (`port=0`) 57.0 MB/s pull** and **`CC2` (`port=1`)
     58.6 MB/s pull**.
+  - **Cold-boot-from-2ndstage SuperSpeed fix (`exynos9820-dp-drm.patch`):**
+    Without unplugging after `fastboot boot`, early `dwc3` probe previously
+    powered up USB3 PMA RX termination while `DCTL.RUN_STOP=0`, causing the
+    host xHCI port to time out `Polling.LFPS` into `SS.Inactive` / device
+    `Compliance` (`DSTS USBLNKST=0xa`). Fixed by keeping `usbdp-g2` PMA in
+    `LOW_PWR` while `orientation == NONE` (and on `PIPE3` `phy_exit()`),
+    clearing `CLKRST_LINK_PCLK_SEL` + holding `SECPMACTL_PMA_LOW_PWR` for
+    60 ms (`>12 ms` `tRxDetectQuiet`) before PMA re-init, and invoking
+    `phy_set_mode(usb3_phy, PHY_MODE_USB_DEVICE)` inside
+    `dwc3_gadget_soft_connect()` right before `dwc3_core_soft_reset()` +
+    `RUN_STOP=1`. Verified live: cold-boot straight from 2ndstage without
+    unplugging enumerates directly at `5000M` (`state=configured`, USB 3.0
+    ADB shell verified) on both **`CC1`** and **`CC2`**, plus clean hot-flip.
 - **Boot watchdog fix:**
   - Disabled `&watchdog_cl0` in `board.dts` so `s3c2410_wdt` does not stop
     2ndstage's 60s boot watchdog on probe.
