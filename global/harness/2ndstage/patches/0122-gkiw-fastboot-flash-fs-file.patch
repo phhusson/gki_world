@@ -1,0 +1,168 @@
+--- a/drivers/fastboot/fb_command.c
++++ b/drivers/fastboot/fb_command.c
+@@ -14,12 +14,15 @@
+ #include <fb_mmc.h>
+ #include <fb_nand.h>
+ #include <fb_spi_flash.h>
++#include <fs.h>
++#include <mapmem.h>
+ #include <memalign.h>
+ #include <part.h>
+ #include <stdlib.h>
+ #include <time.h>
+ #include <video_console.h>
+ #include <vsprintf.h>
++#include <linux/ctype.h>
+ #include <linux/printk.h>
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+@@ -652,6 +655,138 @@
+ }
+ 
+ /**
++ * fastboot_fs_flash_write() - Write downloaded buffer to a file on a mounted
++ * filesystem when the partition argument uses U-Boot-style dev:part:path
++ * syntax:
++ *   mmc<dev>:<part>:<path>   (e.g. mmc0:1:2ndstage/Image.gz)
++ *   mmc<dev>#<part>:<path>   (e.g. mmc0#1:2ndstage/Image.gz or mmc0#boot:...)
++ *   scsi<dev>:<part>:<path> / scsi<dev>#<part>:<path>
++ *
++ * Partitions are 1-indexed (standard U-Boot numbering; 0 means whole-disk FS).
++ * Missing parent directories are created automatically.
++ *
++ * Returns true if @cmd matched the filesystem syntax (response populated),
++ * false if @cmd is a regular partition name.
++ */
++static bool fastboot_fs_flash_write(const char *cmd, void *download_buffer,
++				    u32 download_bytes, char *response)
++{
++#if CONFIG_IS_ENABLED(FAT_WRITE) || CONFIG_IS_ENABLED(EXT4_WRITE)
++	const char *ifname, *p, *dev_start, *part_start, *colon;
++	char devpart[64], path[128], subdir[128];
++	char sep;
++	bool part_is_num = true;
++	size_t dev_len, part_len, path_len;
++	loff_t actwrite = 0;
++	int ret;
++
++	if (!cmd)
++		return false;
++
++	if (!strncmp(cmd, "mmc", 3)) {
++		ifname = "mmc";
++		p = cmd + 3;
++	} else if (!strncmp(cmd, "scsi", 4)) {
++		ifname = "scsi";
++		p = cmd + 4;
++	} else {
++		return false;
++	}
++
++	dev_start = p;
++	while (isdigit((unsigned char)*p))
++		p++;
++	dev_len = p - dev_start;
++	if (!dev_len || (*p != ':' && *p != '#'))
++		return false;
++
++	sep = *p++;
++	part_start = p;
++	colon = strchr(part_start, ':');
++	if (!colon || colon == part_start)
++		return false;
++
++	part_len = colon - part_start;
++	for (p = part_start; p < colon; p++) {
++		if (!isdigit((unsigned char)*p)) {
++			part_is_num = false;
++			break;
++		}
++	}
++
++	p = colon + 1;
++	while (*p == '/')
++		p++;
++	if (!*p) {
++		fastboot_fail("empty filesystem path", response);
++		return true;
++	}
++
++	if (dev_len + 1 + part_len >= sizeof(devpart)) {
++		fastboot_fail("device:part too long", response);
++		return true;
++	}
++	snprintf(devpart, sizeof(devpart), "%.*s%c%.*s",
++		 (int)dev_len, dev_start,
++		 (sep == '#' && part_is_num) ? ':' : sep,
++		 (int)part_len, part_start);
++
++	path_len = strlen(p);
++	if (path_len + 2 > sizeof(path) || p[path_len - 1] == '/') {
++		fastboot_fail("invalid filesystem path", response);
++		return true;
++	}
++	snprintf(path, sizeof(path), "/%s", p);
++
++	/* Ensure parent directories exist. */
++	for (p = path + 1; *p; p++) {
++		if (*p != '/')
++			continue;
++		snprintf(subdir, sizeof(subdir), "%.*s", (int)(p - path), path);
++		if (fs_set_blk_dev(ifname, devpart, FS_TYPE_ANY)) {
++			fastboot_fail("cannot mount filesystem", response);
++			return true;
++		}
++		if (!fs_exists(subdir)) {
++			if (fs_set_blk_dev(ifname, devpart, FS_TYPE_ANY)) {
++				fastboot_fail("cannot mount filesystem", response);
++				return true;
++			}
++			ret = fs_mkdir(subdir);
++			if (ret && ret != -EEXIST) {
++				printf("gkiw: fastboot flash mkdir %s failed (%d)\n",
++				       subdir, ret);
++				fastboot_fail("mkdir failed", response);
++				return true;
++			}
++		}
++	}
++
++	if (fs_set_blk_dev(ifname, devpart, FS_TYPE_ANY)) {
++		fastboot_fail("cannot mount filesystem", response);
++		return true;
++	}
++
++	ret = fs_write(path, map_to_sysmem(download_buffer), 0,
++		       download_bytes, &actwrite);
++	if (ret < 0 || actwrite != download_bytes) {
++		printf("gkiw: fastboot flash %s %s:%s failed (ret=%d written=%llu/%u)\n",
++		       ifname, devpart, path, ret,
++		       (unsigned long long)actwrite, download_bytes);
++		fastboot_fail("filesystem write failed", response);
++		return true;
++	}
++
++	printf("gkiw: fastboot flash %s %s:%s (%u bytes)\n",
++	       ifname, devpart, path, download_bytes);
++	fastboot_okay(NULL, response);
++	return true;
++#else
++	return false;
++#endif
++}
++
++/**
+  * flash() - write the downloaded image to the indicated partition.
+  *
+  * @cmd_parameter: Pointer to partition name
+@@ -665,6 +800,10 @@
+ 	if (flashing_refuse_if_locked(response))
+ 		return;
+ 
++	if (fastboot_fs_flash_write(cmd_parameter, fastboot_buf_addr,
++				    image_size, response))
++		return;
++
+ 	if (CONFIG_IS_ENABLED(FASTBOOT_FLASH_BLOCK))
+ 		fastboot_block_flash_write(cmd_parameter, fastboot_buf_addr,
+ 					   image_size, response);
