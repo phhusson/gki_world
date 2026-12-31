@@ -116,3 +116,10 @@ sources:
       tee/cops_ta.ssw firmware fallback in drivers/tee/ux500/core.c, and
       exposes TrustZone hardware entropy via COPS_SERVICE_GET_CHALLENGE
       (SIPC 0x66 -> 0x67, 32 B/call) as /dev/hwrng.
+0032-keys-trusted-add-ux500-tee-hardware-key-sealing.patch
+    - Original gki_world driver: adds security/keys/trusted-keys/trusted_ux500_tee.c
+      (CONFIG_TRUSTED_KEYS_UX500_TEE, "ux500-tee" source), deriving per-blob
+      256-bit KEKs inside DB8500 TrustZone via COPS_SERVICE_BIND_DATA
+      (HMAC-SHA256 with persistent silicon OTP HUK slot 2, ISSW 0x10000004),
+      wrapping keys with synchronous CPU AES-256-GCM + authenticated "UXT1"
+      header AAD, and generating symmetric keys via COPS_SERVICE_GET_CHALLENGE.

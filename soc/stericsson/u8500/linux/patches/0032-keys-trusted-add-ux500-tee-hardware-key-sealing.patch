@@ -1,0 +1,760 @@
+From: gki_world <gki_world@localhost>
+Subject: [PATCH] keys: trusted: add ST-Ericsson U8500 ISSW TEE key sealing backend
+
+Add CONFIG_TRUSTED_KEYS_UX500_TEE implementing hardware-backed Linux
+Trusted Keys ("ux500-tee" source) on top of drivers/tee/ux500 and the
+DB8500 COPS Trusted Application (tee/cops_ta.ssw):
+
+- Derive per-blob 256-bit KEKs inside TrustZone via
+  COPS_SERVICE_BIND_DATA (SIPC 0x18 -> 0x19), computing
+  HMAC-SHA256(ISSW_OTP_HUK_KEY_2, "\0linux-ux500-trusted-key-v1" || salt)
+  using the silicon OTP Hardware Unique Key (which never leaves Secure
+  World and persists across reboots) over normal cacheable TEE shared
+  memory matching Secure World's MMU cacheability.
+- Wrap and authenticate symmetric keys (32..128 bytes) with synchronous
+  CPU AES-256-GCM (CRYPTO_ALG_ASYNC masked to avoid hardware CRYP
+  contention with ISSW; 96-bit IV, 128-bit auth tag, full 56-byte blob
+  header authenticated as AAD) in self-describing "UXT1" blobs, and
+  generate new keys from TrustZone RNG via COPS_SERVICE_GET_CHALLENGE
+  (SIPC 0x66 -> 0x67).
+- Perform an automatic self-test on session init verifying both input
+  sensitivity and a non-zero hardware OTP HUK.
+
+Signed-off-by: gki_world <gki_world@localhost>
+---
+diff --git a/include/keys/trusted_ux500_tee.h b/include/keys/trusted_ux500_tee.h
+new file mode 100644
+index 0000000..9618748
+--- /dev/null
++++ b/include/keys/trusted_ux500_tee.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __UX500_TEE_TRUSTED_KEY_H
++#define __UX500_TEE_TRUSTED_KEY_H
++
++#include <keys/trusted-type.h>
++
++extern struct trusted_key_ops trusted_key_ux500_tee_ops;
++
++#endif /* __UX500_TEE_TRUSTED_KEY_H */
+diff --git a/security/keys/trusted-keys/Kconfig b/security/keys/trusted-keys/Kconfig
+index 204a68c..a19c1a5 100644
+--- a/security/keys/trusted-keys/Kconfig
++++ b/security/keys/trusted-keys/Kconfig
+@@ -28,6 +28,19 @@ config TRUSTED_KEYS_TEE
+ 	  Enable use of the Trusted Execution Environment (TEE) as trusted
+ 	  key backend.
+ 
++config TRUSTED_KEYS_UX500_TEE
++	bool "ST-Ericsson U8500 ISSW TEE-based trusted keys"
++	depends on UX500_TEE >= TRUSTED_KEYS
++	select CRYPTO
++	select CRYPTO_AES
++	select CRYPTO_CTR
++	select CRYPTO_GCM
++	select CRYPTO_LIB_SHA256
++	select HAVE_TRUSTED_KEYS
++	help
++	  Enable use of the ST-Ericsson NovaThor U8500 ISSW TEE (COPS TA
++	  hardware OTP HUK HMAC-SHA256 + AES-256-GCM) as trusted key backend.
++
+ config TRUSTED_KEYS_CAAM
+ 	bool "CAAM-based trusted keys"
+ 	depends on CRYPTO_DEV_FSL_CAAM_JR >= TRUSTED_KEYS
+diff --git a/security/keys/trusted-keys/Makefile b/security/keys/trusted-keys/Makefile
+index f0f3b27..4914cf2 100644
+--- a/security/keys/trusted-keys/Makefile
++++ b/security/keys/trusted-keys/Makefile
+@@ -12,6 +12,7 @@ trusted-$(CONFIG_TRUSTED_KEYS_TPM) += trusted_tpm2.o
+ trusted-$(CONFIG_TRUSTED_KEYS_TPM) += tpm2key.asn1.o
+ 
+ trusted-$(CONFIG_TRUSTED_KEYS_TEE) += trusted_tee.o
++trusted-$(CONFIG_TRUSTED_KEYS_UX500_TEE) += trusted_ux500_tee.o
+ 
+ trusted-$(CONFIG_TRUSTED_KEYS_CAAM) += trusted_caam.o
+ 
+diff --git a/security/keys/trusted-keys/trusted_core.c b/security/keys/trusted-keys/trusted_core.c
+index 70041e9..63c0c89 100644
+--- a/security/keys/trusted-keys/trusted_core.c
++++ b/security/keys/trusted-keys/trusted_core.c
+@@ -9,6 +9,7 @@
+ #include <keys/user-type.h>
+ #include <keys/trusted-type.h>
+ #include <keys/trusted_tee.h>
++#include <keys/trusted_ux500_tee.h>
+ #include <keys/trusted_caam.h>
+ #include <keys/trusted_dcp.h>
+ #include <keys/trusted_tpm.h>
+@@ -31,7 +32,7 @@ MODULE_PARM_DESC(rng, "Select trusted key RNG");
+ 
+ static char *trusted_key_source;
+ module_param_named(source, trusted_key_source, charp, 0);
+-MODULE_PARM_DESC(source, "Select trusted keys source (tpm, tee, caam or dcp)");
++MODULE_PARM_DESC(source, "Select trusted keys source (tpm, tee, ux500-tee, caam or dcp)");
+ 
+ static const struct trusted_key_source trusted_key_sources[] = {
+ #if defined(CONFIG_TRUSTED_KEYS_TPM)
+@@ -40,6 +41,9 @@ static const struct trusted_key_source trusted_key_sources[] = {
+ #if defined(CONFIG_TRUSTED_KEYS_TEE)
+ 	{ "tee", &trusted_key_tee_ops },
+ #endif
++#if defined(CONFIG_TRUSTED_KEYS_UX500_TEE)
++	{ "ux500-tee", &trusted_key_ux500_tee_ops },
++#endif
+ #if defined(CONFIG_TRUSTED_KEYS_CAAM)
+ 	{ "caam", &trusted_key_caam_ops },
+ #endif
+diff --git a/security/keys/trusted-keys/trusted_ux500_tee.c b/security/keys/trusted-keys/trusted_ux500_tee.c
+new file mode 100644
+index 0000000..cf1cfb8
+--- /dev/null
++++ b/security/keys/trusted-keys/trusted_ux500_tee.c
+@@ -0,0 +1,648 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Hardware-backed Trusted Keys backend for ST-Ericsson NovaThor U8500
++ * ISSW Trusted Execution Environment (via the COPS Trusted Application).
++ *
++ * Derives per-blob 256-bit key encryption keys inside TrustZone via
++ * COPS_SERVICE_BIND_DATA (SIPC 0x18 -> 0x19), which computes
++ * HMAC-SHA256(ISSW_OTP_HUK_KEY_2, domain || salt) using the DB8500 hardware
++ * OTP Hardware Unique Key (which never leaves Secure World), and wraps the
++ * trusted key payload with AES-256-GCM authenticating the full blob header.
++ * Random symmetric keys are generated via COPS_SERVICE_GET_CHALLENGE
++ * (SIPC 0x66 -> 0x67).
++ */
++
++#include <crypto/aead.h>
++#include <crypto/aes.h>
++#include <crypto/gcm.h>
++#include <crypto/sha2.h>
++#include <keys/trusted-type.h>
++#include <keys/trusted_ux500_tee.h>
++#include <linux/err.h>
++#include <linux/errno.h>
++#include <linux/key-type.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/random.h>
++#include <linux/scatterlist.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/tee_drv.h>
++#include <linux/unaligned.h>
++#include <linux/uuid.h>
++
++/* Dynamic loadable ST-Ericsson COPS TA UUID (tee/cops_ta.ssw) */
++static const uuid_t ux500_cops_ta_uuid =
++	UUID_INIT(0x42beedc0, 0x06ae, 0x11e0,
++		  0x85, 0x31, 0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b);
++
++/* COPS TA wire protocol constants */
++#define COPS_SERVICE_BIND_DATA		6U
++#define COPS_SERVICE_GET_CHALLENGE	12U
++#define COPS_DATA_VERSION		2U
++#define COPS_DATA_TLV_SIPC_MSG		0xF002U
++
++#define COPS_SIPC_FLAGS_DEFAULT		0x80U
++#define COPS_SIPC_BIND_DATA_REQ		0x18U
++#define COPS_SIPC_BIND_DATA_RESP	0x19U
++#define COPS_SIPC_BIND_DATA_REQ_LEN	48U
++#define COPS_SIPC_BIND_DATA_RESP_MIN	44U
++
++#define COPS_SIPC_GET_CHALLENGE_REQ	0x66U
++#define COPS_SIPC_GET_CHALLENGE_RESP	0x67U
++#define COPS_SIPC_CHALLENGE_REQ_LEN	44U
++#define COPS_SIPC_CHALLENGE_RESP_MIN	92U
++#define COPS_SIPC_CHALLENGE_RAND_OFF	28U
++#define COPS_SIPC_CHALLENGE_RAND_LEN	32U
++
++#define UX500_TEE_SHM_SIZE		4096U
++
++/* Sealed blob format ("UXT1", version 1) */
++#define UX500_BLOB_MAGIC		0x31545855U /* "UXT1" */
++#define UX500_BLOB_VERSION		1U
++#define UX500_BLOB_SALT_LEN		32U
++#define UX500_BLOB_IV_LEN		GCM_AES_IV_SIZE /* 12 bytes */
++#define UX500_BLOB_TAG_LEN		16U
++
++#define UX500_KDF_DOMAIN_LEN		32U
++#define UX500_KDF_INPUT_LEN		(UX500_KDF_DOMAIN_LEN + UX500_BLOB_SALT_LEN)
++
++/*
++ * Leading 0x00 byte is intentional: cops_ta.ssw's BIND_DATA address validator
++ * performs `*(u8 *)&paddr = *(u8 *)va` after checking the physical range.
++ * With a page-aligned kdf_dma ((kdf_dma & 0xff) == 0) and kdf_buf[0] == 0x00,
++ * the low address byte stays 0x00 and ISSW hashes kdf_buf[0..len-1] verbatim.
++ */
++static const u8 ux500_kdf_domain[UX500_KDF_DOMAIN_LEN] =
++	"\0linux-ux500-trusted-key-v1";
++
++struct ux500_blob_fmt {
++	__le32 magic;
++	u8 fmt_version;
++	u8 reserved[3];
++	u8 salt[UX500_BLOB_SALT_LEN];
++	u8 iv[UX500_BLOB_IV_LEN];
++	__le32 payload_len;
++	u8 payload[];
++} __packed;
++
++struct ux500_trusted_priv {
++	struct mutex lock;
++	struct tee_context *ctx;
++	u32 session_id;
++	bool session_open;
++	struct tee_shm *shm_in;
++	struct tee_shm *shm_cdata;
++	struct tee_shm *shm_out;
++	struct tee_shm *shm_kdf;
++};
++
++static struct ux500_trusted_priv ux500_priv;
++
++static size_t ux500_calc_blob_len(size_t key_len)
++{
++	return sizeof(struct ux500_blob_fmt) + key_len + UX500_BLOB_TAG_LEN;
++}
++
++static int ux500_tee_ctx_match(struct tee_ioctl_version_data *ver,
++			       const void *data)
++{
++	return ver->impl_id == TEE_IMPL_ID_UX500;
++}
++
++static int ux500_cops_invoke(struct ux500_trusted_priv *priv, u32 taf_id,
++			     const u8 *sipc_msg, size_t sipc_len,
++			     u8 expected_resp_type, size_t min_resp_len,
++			     const u8 **rep_out, size_t *rep_len_out)
++{
++	struct tee_ioctl_invoke_arg inv = {
++		.func = taf_id,
++		.session = priv->session_id,
++		.num_params = 3,
++	};
++	struct tee_param params[3] = { };
++	u8 *in, *cdata, *out;
++	size_t in_len = 8 + sipc_len;
++	size_t out_len, off;
++	int rc;
++
++	if (in_len > UX500_TEE_SHM_SIZE)
++		return -EINVAL;
++
++	in = tee_shm_get_va(priv->shm_in, 0);
++	if (IS_ERR(in))
++		return PTR_ERR(in);
++
++	cdata = tee_shm_get_va(priv->shm_cdata, 0);
++	if (IS_ERR(cdata))
++		return PTR_ERR(cdata);
++
++	out = tee_shm_get_va(priv->shm_out, 0);
++	if (IS_ERR(out))
++		return PTR_ERR(out);
++
++	put_unaligned_le32(COPS_DATA_VERSION, in);
++	put_unaligned_le16(COPS_DATA_TLV_SIPC_MSG, in + 4);
++	put_unaligned_le16(4 + sipc_len, in + 6);
++	memcpy(in + 8, sipc_msg, sipc_len);
++
++	put_unaligned_le32(COPS_DATA_VERSION, cdata);
++	put_unaligned_le32(COPS_DATA_VERSION, out);
++
++	params[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT;
++	params[0].u.memref.shm = priv->shm_in;
++	params[0].u.memref.size = in_len;
++
++	params[1].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT;
++	params[1].u.memref.shm = priv->shm_cdata;
++	params[1].u.memref.size = sizeof(u32);
++
++	params[2].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT;
++	params[2].u.memref.shm = priv->shm_out;
++	params[2].u.memref.size = sizeof(u32);
++
++	rc = tee_client_invoke_func(priv->ctx, &inv, params);
++	if (rc < 0)
++		return rc;
++	if (inv.ret != 0)
++		return -EIO;
++
++	out_len = params[2].u.memref.size;
++	if (out_len < 8 || out_len > UX500_TEE_SHM_SIZE)
++		return -EPROTO;
++
++	for (off = sizeof(u32); off + 4 <= out_len; ) {
++		u16 tlv_id = get_unaligned_le16(out + off);
++		u16 tlv_len = get_unaligned_le16(out + off + 2);
++
++		if (tlv_len < 4 || off + tlv_len > out_len)
++			return -EPROTO;
++
++		if (tlv_id == COPS_DATA_TLV_SIPC_MSG) {
++			const u8 *rep = out + off + 4;
++			size_t rep_len = tlv_len - 4;
++
++			if (rep_len < min_resp_len)
++				return -EPROTO;
++			if (rep[0] != expected_resp_type)
++				return -EPROTO;
++			if (get_unaligned_le32(rep + 8) != 0)
++				return -EIO;
++
++			*rep_out = rep;
++			*rep_len_out = rep_len;
++			return 0;
++		}
++
++		off += tlv_len;
++	}
++
++	return -EPROTO;
++}
++
++/*
++ * Derive a 256-bit key via DB8500 hardware OTP HUK inside TrustZone:
++ *   out_mac = HMAC-SHA256(ISSW_OTP_HUK_KEY_2, data[0..len-1])
++ * Caller must hold priv->lock and have an active COPS TA session.
++ */
++static int ux500_huk_hmac_locked(struct ux500_trusted_priv *priv,
++				 const u8 *data, size_t len,
++				 u8 out_mac[SHA256_DIGEST_SIZE])
++{
++	u8 sipc[COPS_SIPC_BIND_DATA_REQ_LEN] = { };
++	phys_addr_t kdf_pa;
++	const u8 *rep;
++	size_t rep_len;
++	u8 *kdf_buf;
++	int rc;
++
++	if (!len || len > PAGE_SIZE / 4 || data[0] != 0)
++		return -EINVAL;
++
++	kdf_buf = tee_shm_get_va(priv->shm_kdf, 0);
++	if (IS_ERR(kdf_buf))
++		return PTR_ERR(kdf_buf);
++
++	rc = tee_shm_get_pa(priv->shm_kdf, 0, &kdf_pa);
++	if (rc)
++		return rc;
++	if (kdf_pa & 0xff)
++		return -EINVAL;
++
++	memcpy(kdf_buf, data, len);
++	wmb();
++
++	sipc[0] = COPS_SIPC_BIND_DATA_REQ;
++	sipc[1] = COPS_SIPC_FLAGS_DEFAULT;
++	put_unaligned_le16(COPS_SIPC_BIND_DATA_REQ_LEN, sipc + 2);
++	put_unaligned_le32((u32)kdf_pa, sipc + 8);
++	put_unaligned_le32((u32)len, sipc + 12);
++
++	rc = ux500_cops_invoke(priv, COPS_SERVICE_BIND_DATA,
++			       sipc, sizeof(sipc),
++			       COPS_SIPC_BIND_DATA_RESP,
++			       COPS_SIPC_BIND_DATA_RESP_MIN,
++			       &rep, &rep_len);
++	if (!rc)
++		memcpy(out_mac, rep + 12, SHA256_DIGEST_SIZE);
++
++	memzero_explicit(kdf_buf, len);
++	return rc;
++}
++
++static int ux500_self_test_locked(struct ux500_trusted_priv *priv)
++{
++	static const u8 vec_a[UX500_KDF_INPUT_LEN] = "\0ux500-trusted-selftest-A";
++	static const u8 vec_b[UX500_KDF_INPUT_LEN] = "\0ux500-trusted-selftest-B";
++	static const u8 zero_key[SHA256_BLOCK_SIZE] = { };
++	u8 mac_a[SHA256_DIGEST_SIZE];
++	u8 mac_b[SHA256_DIGEST_SIZE];
++	u8 mac_zero[SHA256_DIGEST_SIZE];
++	int rc;
++
++	rc = ux500_huk_hmac_locked(priv, vec_a, sizeof(vec_a), mac_a);
++	if (rc)
++		return rc;
++
++	rc = ux500_huk_hmac_locked(priv, vec_b, sizeof(vec_b), mac_b);
++	if (rc)
++		goto out;
++
++	if (memcmp(mac_a, mac_b, SHA256_DIGEST_SIZE) == 0) {
++		pr_err("ux500-tee HUK HMAC output invariant across inputs\n");
++		rc = -EIO;
++		goto out;
++	}
++
++	hmac_sha256_usingrawkey(zero_key, sizeof(zero_key),
++				vec_a, sizeof(vec_a), mac_zero);
++	if (memcmp(mac_a, mac_zero, SHA256_DIGEST_SIZE) == 0 ||
++	    !memchr_inv(mac_a, 0, SHA256_DIGEST_SIZE)) {
++		pr_err("ux500-tee hardware OTP HUK appears zeroed\n");
++		rc = -EINVAL;
++		goto out;
++	}
++
++out:
++	memzero_explicit(mac_a, sizeof(mac_a));
++	memzero_explicit(mac_b, sizeof(mac_b));
++	memzero_explicit(mac_zero, sizeof(mac_zero));
++	return rc;
++}
++
++static void ux500_close_session_locked(struct ux500_trusted_priv *priv)
++{
++	if (priv->shm_kdf) {
++		tee_shm_free(priv->shm_kdf);
++		priv->shm_kdf = NULL;
++	}
++	if (priv->shm_out) {
++		tee_shm_free(priv->shm_out);
++		priv->shm_out = NULL;
++	}
++	if (priv->shm_cdata) {
++		tee_shm_free(priv->shm_cdata);
++		priv->shm_cdata = NULL;
++	}
++	if (priv->shm_in) {
++		tee_shm_free(priv->shm_in);
++		priv->shm_in = NULL;
++	}
++	if (priv->session_open) {
++		tee_client_close_session(priv->ctx, priv->session_id);
++		priv->session_open = false;
++	}
++}
++
++static int ux500_ensure_session_locked(struct ux500_trusted_priv *priv)
++{
++	struct tee_ioctl_open_session_arg sess_arg = { };
++	struct tee_param sess_param = { };
++	int rc;
++
++	if (priv->session_open)
++		return 0;
++
++	export_uuid(sess_arg.uuid, &ux500_cops_ta_uuid);
++	sess_arg.clnt_login = TEE_IOCTL_LOGIN_REE_KERNEL;
++	sess_arg.num_params = 1;
++
++	sess_param.attr = TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INPUT;
++	sess_param.u.value.a = TEE_UX500_SESS_FLAG_PACKED_LEN;
++
++	rc = tee_client_open_session(priv->ctx, &sess_arg, &sess_param);
++	if (rc < 0)
++		return rc;
++	if (sess_arg.ret != 0)
++		return -EIO;
++
++	priv->session_id = sess_arg.session;
++	priv->session_open = true;
++
++	priv->shm_in = tee_shm_alloc_kernel_buf(priv->ctx, UX500_TEE_SHM_SIZE);
++	if (IS_ERR(priv->shm_in)) {
++		rc = PTR_ERR(priv->shm_in);
++		priv->shm_in = NULL;
++		goto err;
++	}
++
++	priv->shm_cdata = tee_shm_alloc_kernel_buf(priv->ctx, UX500_TEE_SHM_SIZE);
++	if (IS_ERR(priv->shm_cdata)) {
++		rc = PTR_ERR(priv->shm_cdata);
++		priv->shm_cdata = NULL;
++		goto err;
++	}
++
++	priv->shm_out = tee_shm_alloc_kernel_buf(priv->ctx, UX500_TEE_SHM_SIZE);
++	if (IS_ERR(priv->shm_out)) {
++		rc = PTR_ERR(priv->shm_out);
++		priv->shm_out = NULL;
++		goto err;
++	}
++
++	priv->shm_kdf = tee_shm_alloc_kernel_buf(priv->ctx, PAGE_SIZE);
++	if (IS_ERR(priv->shm_kdf)) {
++		rc = PTR_ERR(priv->shm_kdf);
++		priv->shm_kdf = NULL;
++		goto err;
++	}
++
++	rc = ux500_self_test_locked(priv);
++	if (rc)
++		goto err;
++
++	pr_info("ux500-tee COPS TA hardware OTP HUK key sealing ready\n");
++	return 0;
++
++err:
++	ux500_close_session_locked(priv);
++	return rc;
++}
++
++static int ux500_derive_kek(struct ux500_trusted_priv *priv,
++			    const u8 salt[UX500_BLOB_SALT_LEN],
++			    u8 kek[AES_KEYSIZE_256])
++{
++	u8 kdf_in[UX500_KDF_INPUT_LEN];
++	int rc;
++
++	memcpy(kdf_in, ux500_kdf_domain, UX500_KDF_DOMAIN_LEN);
++	memcpy(kdf_in + UX500_KDF_DOMAIN_LEN, salt, UX500_BLOB_SALT_LEN);
++
++	mutex_lock(&priv->lock);
++	rc = ux500_ensure_session_locked(priv);
++	if (!rc)
++		rc = ux500_huk_hmac_locked(priv, kdf_in, sizeof(kdf_in), kek);
++	mutex_unlock(&priv->lock);
++
++	memzero_explicit(kdf_in, sizeof(kdf_in));
++	return rc;
++}
++
++static int ux500_aead_crypt(u8 *buf, size_t aad_len, size_t crypt_len,
++			    const u8 kek[AES_KEYSIZE_256],
++			    const u8 iv[UX500_BLOB_IV_LEN],
++			    bool encrypt)
++{
++	struct crypto_aead *aead;
++	struct aead_request *req;
++	struct scatterlist sg;
++	DECLARE_CRYPTO_WAIT(wait);
++	size_t sg_len = aad_len + crypt_len + (encrypt ? UX500_BLOB_TAG_LEN : 0);
++	int rc;
++
++	/*
++	 * Request synchronous CPU gcm(aes) so AEAD does not contend with the
++	 * async hardware CRYP block shared with DB8500 ISSW TrustZone.
++	 */
++	aead = crypto_alloc_aead("gcm(aes)", 0, CRYPTO_ALG_ASYNC);
++	if (IS_ERR(aead))
++		return PTR_ERR(aead);
++
++	rc = crypto_aead_setauthsize(aead, UX500_BLOB_TAG_LEN);
++	if (rc)
++		goto out_free_aead;
++
++	rc = crypto_aead_setkey(aead, kek, AES_KEYSIZE_256);
++	if (rc)
++		goto out_free_aead;
++
++	req = aead_request_alloc(aead, GFP_KERNEL);
++	if (!req) {
++		rc = -ENOMEM;
++		goto out_free_aead;
++	}
++
++	sg_init_one(&sg, buf, sg_len);
++	aead_request_set_callback(req, CRYPTO_TFM_REQ_MAY_SLEEP,
++				  crypto_req_done, &wait);
++	aead_request_set_ad(req, aad_len);
++	aead_request_set_crypt(req, &sg, &sg, crypt_len, (u8 *)iv);
++
++	if (encrypt)
++		rc = crypto_wait_req(crypto_aead_encrypt(req), &wait);
++	else
++		rc = crypto_wait_req(crypto_aead_decrypt(req), &wait);
++
++	aead_request_free(req);
++out_free_aead:
++	crypto_free_aead(aead);
++	return rc;
++}
++
++static int trusted_ux500_tee_get_random(unsigned char *key, size_t key_len)
++{
++	struct ux500_trusted_priv *priv = &ux500_priv;
++	u8 sipc[COPS_SIPC_CHALLENGE_REQ_LEN] = { };
++	size_t total = 0;
++	int rc;
++
++	sipc[0] = COPS_SIPC_GET_CHALLENGE_REQ;
++	sipc[1] = COPS_SIPC_FLAGS_DEFAULT;
++	put_unaligned_le16(COPS_SIPC_CHALLENGE_REQ_LEN, sipc + 2);
++
++	mutex_lock(&priv->lock);
++	rc = ux500_ensure_session_locked(priv);
++	while (!rc && total < key_len) {
++		const u8 *rep;
++		size_t rep_len, take;
++
++		rc = ux500_cops_invoke(priv, COPS_SERVICE_GET_CHALLENGE,
++				       sipc, sizeof(sipc),
++				       COPS_SIPC_GET_CHALLENGE_RESP,
++				       COPS_SIPC_CHALLENGE_RESP_MIN,
++				       &rep, &rep_len);
++		if (rc)
++			break;
++
++		take = min_t(size_t, key_len - total, COPS_SIPC_CHALLENGE_RAND_LEN);
++		memcpy(key + total, rep + COPS_SIPC_CHALLENGE_RAND_OFF, take);
++		total += take;
++	}
++	mutex_unlock(&priv->lock);
++
++	return rc ? rc : (int)total;
++}
++
++static int trusted_ux500_tee_seal(struct trusted_key_payload *p, char *datablob)
++{
++	struct ux500_trusted_priv *priv = &ux500_priv;
++	struct ux500_blob_fmt *hdr;
++	u8 kek[AES_KEYSIZE_256];
++	size_t blen;
++	u8 *work;
++	int rc;
++
++	if (p->key_len < MIN_KEY_SIZE || p->key_len > MAX_KEY_SIZE)
++		return -EINVAL;
++
++	blen = ux500_calc_blob_len(p->key_len);
++	if (blen > MAX_BLOB_SIZE)
++		return -E2BIG;
++
++	work = kzalloc(blen, GFP_KERNEL);
++	if (!work)
++		return -ENOMEM;
++
++	hdr = (struct ux500_blob_fmt *)work;
++	hdr->magic = cpu_to_le32(UX500_BLOB_MAGIC);
++	hdr->fmt_version = UX500_BLOB_VERSION;
++	put_unaligned_le32(p->key_len, &hdr->payload_len);
++
++	rc = trusted_ux500_tee_get_random(hdr->salt, sizeof(hdr->salt));
++	if (rc < 0)
++		goto out;
++	if (rc != sizeof(hdr->salt)) {
++		rc = -EIO;
++		goto out;
++	}
++
++	rc = trusted_ux500_tee_get_random(hdr->iv, sizeof(hdr->iv));
++	if (rc < 0)
++		goto out;
++	if (rc != sizeof(hdr->iv)) {
++		rc = -EIO;
++		goto out;
++	}
++
++	rc = ux500_derive_kek(priv, hdr->salt, kek);
++	if (rc)
++		goto out;
++
++	memcpy(work + sizeof(*hdr), p->key, p->key_len);
++
++	rc = ux500_aead_crypt(work, sizeof(*hdr), p->key_len, kek, hdr->iv, true);
++	if (rc)
++		goto out;
++
++	memcpy(p->blob, work, blen);
++	p->blob_len = blen;
++	rc = 0;
++
++out:
++	memzero_explicit(kek, sizeof(kek));
++	kfree_sensitive(work);
++	return rc;
++}
++
++static int trusted_ux500_tee_unseal(struct trusted_key_payload *p, char *datablob)
++{
++	struct ux500_trusted_priv *priv = &ux500_priv;
++	const struct ux500_blob_fmt *hdr;
++	u8 kek[AES_KEYSIZE_256];
++	size_t key_len, blen;
++	u8 *work = NULL;
++	int rc;
++
++	if (p->blob_len < ux500_calc_blob_len(MIN_KEY_SIZE) ||
++	    p->blob_len > MAX_BLOB_SIZE)
++		return -EINVAL;
++
++	hdr = (const struct ux500_blob_fmt *)p->blob;
++	if (le32_to_cpu(hdr->magic) != UX500_BLOB_MAGIC ||
++	    hdr->fmt_version != UX500_BLOB_VERSION ||
++	    hdr->reserved[0] || hdr->reserved[1] || hdr->reserved[2])
++		return -EINVAL;
++
++	key_len = get_unaligned_le32(&hdr->payload_len);
++	if (key_len < MIN_KEY_SIZE || key_len > MAX_KEY_SIZE)
++		return -EINVAL;
++
++	blen = ux500_calc_blob_len(key_len);
++	if (blen != p->blob_len)
++		return -EINVAL;
++
++	rc = ux500_derive_kek(priv, hdr->salt, kek);
++	if (rc)
++		goto out;
++
++	work = kmalloc(blen, GFP_KERNEL);
++	if (!work) {
++		rc = -ENOMEM;
++		goto out;
++	}
++	memcpy(work, p->blob, blen);
++
++	rc = ux500_aead_crypt(work, sizeof(*hdr), key_len + UX500_BLOB_TAG_LEN,
++			      kek, hdr->iv, false);
++	if (rc)
++		goto out;
++
++	memcpy(p->key, work + sizeof(*hdr), key_len);
++	p->key_len = key_len;
++	rc = 0;
++
++out:
++	memzero_explicit(kek, sizeof(kek));
++	kfree_sensitive(work);
++	return rc;
++}
++
++static int trusted_ux500_tee_init(void)
++{
++	struct ux500_trusted_priv *priv = &ux500_priv;
++	int rc;
++
++	mutex_init(&priv->lock);
++
++	priv->ctx = tee_client_open_context(NULL, ux500_tee_ctx_match,
++					    NULL, NULL);
++	if (IS_ERR(priv->ctx)) {
++		priv->ctx = NULL;
++		return -ENODEV;
++	}
++
++	rc = register_key_type(&key_type_trusted);
++	if (rc < 0) {
++		tee_client_close_context(priv->ctx);
++		priv->ctx = NULL;
++		return rc;
++	}
++
++	return 0;
++}
++
++static void trusted_ux500_tee_exit(void)
++{
++	struct ux500_trusted_priv *priv = &ux500_priv;
++
++	unregister_key_type(&key_type_trusted);
++
++	mutex_lock(&priv->lock);
++	ux500_close_session_locked(priv);
++	mutex_unlock(&priv->lock);
++
++	if (priv->ctx) {
++		tee_client_close_context(priv->ctx);
++		priv->ctx = NULL;
++	}
++}
++
++struct trusted_key_ops trusted_key_ux500_tee_ops = {
++	.migratable = 0, /* hardware OTP HUK bound, non-migratable */
++	.init = trusted_ux500_tee_init,
++	.seal = trusted_ux500_tee_seal,
++	.unseal = trusted_ux500_tee_unseal,
++	.get_random = trusted_ux500_tee_get_random,
++	.exit = trusted_ux500_tee_exit,
++};
