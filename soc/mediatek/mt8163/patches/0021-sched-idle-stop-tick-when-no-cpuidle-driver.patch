@@ -1,0 +1,30 @@
+From: gki_world <gki_world@local>
+Subject: [PATCH] sched/idle: stop tick immediately when no cpuidle driver is registered
+
+On platforms without a cpuidle driver (such as MT8163 where stock ATF
+hangs on PSCI CPU_SUSPEND without SPM MCDI glue), Linux 6.12+ retains
+the periodic tick on every first entry to do_idle() because got_tick
+starts false.  Every brief wakeup (Wi-Fi RX, kworker, timer) then incurs
+an extra arch_timer tick 0-4 ms later before NOHZ stops the tick.
+
+Call tick_nohz_idle_stop_tick() directly in the cpuidle_not_available()
+fallback so NOHZ stops the tick on idle entry instead of burning an
+extra tick after every wakeup.
+---
+ kernel/sched/idle.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/kernel/sched/idle.c b/kernel/sched/idle.c
+index 5dd4d1de1..b874ff74f 100644
+--- a/kernel/sched/idle.c
++++ b/kernel/sched/idle.c
+@@ -193,7 +193,7 @@ static void cpuidle_idle_call(bool stop_tick)
+ 	}
+ 
+ 	if (cpuidle_not_available(drv, dev)) {
+-		idle_call_stop_or_retain_tick(stop_tick);
++		tick_nohz_idle_stop_tick();
+ 
+ 		default_idle_call();
+ 		goto exit_idle;
+--
