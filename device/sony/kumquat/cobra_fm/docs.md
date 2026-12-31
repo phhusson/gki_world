@@ -190,7 +190,7 @@ firmware files, running `CMD_GEN_POWERUP`, entering RX mode (`GOTO_MODE(0)` ->
   - `D:0x0945`: **10-bit VCO capacitor bank** (`0x0000..0x03ff`; `0` = highest VCO ~822 MHz, `1023` = lowest VCO ~630 MHz; firmware shadow at `D:0x0796`).
   - `D:0x0946`: VCO fine trim (`0x000f`; firmware shadow at `D:0x0797`).
   - `D:0x0947`: VCO bias/amplitude DAC (`0x0e00 | bias7`, normally `0x0e1c..0x0e30`; shadow at `D:0x0798`; dropping below ~`0x0e10` stalls VCO oscillation and triggers `hci0` hardware error `0x20`).
-  - `D:0x094b`: Fractional-N PLL word (`0x0082`).
+  - `D:0x094b`: PLL reference divider `R` (`0x0082` = 130 -> `26 MHz / (4 × 130) = 50 kHz` channel step).
   - `D:0x094c`: **12-bit LO frequency** in 50 kHz units (`0..4095` = `0..204.75 MHz`); stock firmware sets `f_LO = f_RF ± 200 kHz` (dynamic low/high-side Low-IF injection).
   - `D:0x094e`: **4-bit shared VCO-to-LO quadrature divider `N_div`** (`f_VCO = N_div × f_LO`). Stock `coef.fw` tables (`D:0x15d2..0x15ef`) only select `N_div ∈ {7, 8, 9, 10, 11}`, while silicon supports **`N_div ∈ {4, 5, 6, 7, 8, 9, 10, 11}`**.
   - `D:0x094f`: Secondary divider (`7..11`, selected via `D:0x15d7..0x15db`).
@@ -215,7 +215,68 @@ firmware files, running `CMD_GEN_POWERUP`, entering RX mode (`GOTO_MODE(0)` ->
     - Custom `N = 6` (`VCO = 643.8 MHz`, `D:0x0945 = 927`): `RSSI = 446` (with adjacent broadcast peaks matching at `106.70 MHz` `RSSI = 246` vs `241` and `107.50 MHz` `RSSI = 125` vs `126`; `7/6·LO = 125.15 MHz` alias flat at `RSSI = 81`), confirming `D:0x094e` physically drives the RF quadrature mixer LO divider.
 - **Audio Output Pointer Table (`D:0x02b5..0x02ba`) & I2S Output verified live:**
   - `D:0x02b5..0x02b6` = `0x02aa`, `0x02ab` -> copied by `Mod 7` (`0x077e`) to
-    BT-SRC port `D:0x09a2..0x09a3` (`0x098c + 0x16/0x17`).
+    BT-SRC port `D:0x0982..0x0983` (`0x098c - 10 / -9`; `2xxx`/`3xxx` 5-bit offsets are signed `-16..+15`).
   - `D:0x02b7..0x02b8` = `0x02b3`, `0x02b4` -> copied to Ext I2S port
-    `D:0x09e2..0x09e3` (`0x09cc + 0x16/0x17`; read live PCM `0x938b`, `0xa39b`).
+    `D:0x09c2..0x09c3` (`0x09cc - 10 / -9`, write-only FIFO registers; `D:0x02b7` maps to `AB8500 IF1 SLOT25`, `D:0x02b8` maps to `AB8500 IF1 SLOT24`).
   - `D:0x02b9..0x02ba` = `0x02a1`, `0x02a2` -> copied to `D:0x08a6..0x08a7`.
+
+## 8. Raw Complex Baseband `(I, Q)` DDC, Digital ALSA Capture & Custom VLIW Firmware Patching
+
+Verified live on `BX9030V0CX` (receive-only):
+
+### 8.1 Hardware Raw Baseband `(I, Q)` DDC Mode (`D:0x08e0[1:0]`)
+
+`D:0x08e0` is a **write-only** hardware baseband/DDC control register (reads back `0x0000`; firmware maintains a shadow copy at **`D:0x048a`**, normally `0xac63` in FM RX). Always update both `D:0x048a` and `D:0x08e0`:
+
+- **Bit 15 (`0x8000`):** Hardware baseband/DDC enable (clearing it zeroes all three FIFOs `0x08e1`/`0x08e2`/`0x08e5`).
+- **Bits `[1:0]` (`0..3`):** Hardware demodulator/DDC output mode feeding the three `384 kS/s` FIFOs (`0x08e1`, `0x08e2`, `0x08e5`):
+  - **Mode `0` (`0xac60`):** **Raw Complex Baseband `(I, Q)` + Instantaneous Envelope `|I + jQ|`**
+    - `D:0x08e1` (`384 kS/s` ring `0x0000..0x001f`, anti-aliased 22-tap FIR decimated output at **`D:0x0447`**): **Raw Complex `I` (`cos`)**.
+    - `D:0x08e2` (`384 kS/s` ring `0x0020..0x003f`, anti-aliased 22-tap FIR decimated output at **`D:0x0449`**): **Raw Complex `Q` (`sin`, verified exact 90° quadrature sample-by-sample)**.
+    - `D:0x08e5`: **Instantaneous Envelope `|I + jQ|`** (hardware AM demodulator).
+    - Verified live on `104.00 MHz` (`RSSI = 185`): `0x08e1[0..7] = -54,-47,-26,+4,+35,+53,+59,+47`, `0x08e2[0..7] = -9,-38,-53,-56,-41,-14,+17,+43` (constant envelope `hypot ≈ 57`, `+30°/sample` phase progression, `0x08e5 = +47`) vs `104.50 MHz` noise `rms = 1..2` (`+29.5 dB` SNR).
+  - **Mode `1` (`0xac61`):** `0x08e1` = wrapping phase `atan2(Q, I)` (`-32768..+32767`), `0x08e5` = `|I + jQ|`.
+  - **Mode `2` (`0xac62`):** `0x08e1` = FM discriminator MPX, `0x08e5` = `|I + jQ|`.
+  - **Mode `3` (`0xac63`, default):** Stock FM RX (MPX + stereo/RDS demod).
+
+### 8.2 Bit-Exact Zero-Analog Digital Capture Path into Linux ALSA
+
+Rather than routing FM audio through analog DAC/ADC paths, CG2900 Ext I2S (`PORT_0_I2S`) can be captured **100% digitally** into Linux `/dev/snd/pcmC0D1c` (`48 kS/s S16_LE`) via AB8500's internal digital slot-matrix loopback:
+
+```
+CG2900 Cobra DSP (Mod 7: D:0x02b8 -> 0x09c3 [SLOT24], D:0x02b7 -> 0x09c2 [SLOT25])
+  -> Hardware EXT_SRC (R2c.2_SoC2v06_EXT_src_coeff_1.1.fw)
+  -> CG2900 PORT_0_I2S (HCI VS 0xFD64/0xFD66/0xFD68: FM_RX_1 -> PORT_I2S)
+  -> AB8500 IF1 (32-BCLK I2S) -> DA7 (SLOT24) & DA8 (SLOT25)
+  -> AB8500 DAI7TOADO1 / DAI8TOADO2 ("Digital Interface AD 1/2 Loopback Switch")
+  -> AD_OUT1 (IF0 Slot 0) & AD_OUT2 (IF0 Slot 1)
+  -> AB8500 IF0 (256-BCLK TDM) -> DB8500 MSP3 -> /dev/snd/pcmC0D1c
+```
+
+- **Required CG2900 commands:** `CMD_AUP_EXT_SET_MODE (0x0162) = 2`, `CMD_AUP_EXT_SET_CTRL (0x0182) = 0`, plus HCI Audio Manager VS stream `FM_RX_1 (0x08) -> PORT_I2S (0x01)`.
+- **Required AB8500 ALSA controls (`controlC0`):**
+  - `"Digital Interface DA 7 From Slot Map" = "SLOT24"`, `"Digital Interface DA 8 From Slot Map" = "SLOT25"`
+  - `"Digital Interface AD 1 Loopback Switch" = 1`, `"Digital Interface AD 2 Loopback Switch" = 1`
+  - `"Digital Interface AD To Slot 0 Map" = "AD_OUT1"`, `"Digital Interface AD To Slot 1 Map" = "AD_OUT2"`
+  - Silent DAPM clock-enablers: `"Headset Source" = "Audio Path"`, `"IF1 Headset Playback Switch" = 1`, `"Headset Left/Right" = 1` with `"Headset Master Volume" = 0` / `"Headset Volume" = 0`, and `"LineIn Left" = 1` / `"AD1 Source Select" = "LineIn Left"`.
+- **Stock linearity & `EXT_src_coeff_1.1.fw` response (verified live on `D:0x02b8 -> D:0x07f1`):**
+  - `0 -> 0`, `+1000 -> +884`, `+4096 -> +3621`, `+16384 -> +14484`, `-8192 -> -7243` -> exact **`0.88405×`** (`-1.07 dB`), zero DC offset, `< 1 LSB` noise.
+  - Matches `R2c.2_SoC2v06_EXT_src_coeff_1.1.fw` (type `7`, CRC-16/CCITT-FALSE `0xb346`): an 84-tap symmetric 2×-oversampled FIR (`vals[0..83]`, DC sum `1.7805`) cascaded with a 64-phase × 8-tap polyphase interpolator (`vals[512..1023]`, phase sum `0.9931`), giving theoretical DC gain `1.7805 / 2 × 0.9931 = 0.88411` (`0.006%` match), a **flat passband across `0..19.2 kHz` (`±19.2 kHz` = `~38 kHz` complex bandwidth)**, and **`-87.3 dB` alias rejection at `24 kHz`**.
+- **Note on 2-channel simultaneous `(I, Q)` stereo capture:** `device/sony/kumquat/linux/board.dts` currently configures `codec_capture` and `msp3_endpoint` with `dai-tdm-slot-rx-mask = <1>` (Slot 0 only, mono). Changing both endpoints to `dai-tdm-slot-rx-mask = <1 1>` enables simultaneous 2-channel `48 kS/s S16_LE` stereo `(I, Q)` capture on `/dev/snd/pcmC0D1c` (Slots 0 & 1 = `AD_OUT1` + `AD_OUT2`).
+
+### 8.3 Custom 48-bit VLIW Firmware Patching (`prog_iq32_v2.fw`)
+
+Because Mode-0 baseband `I`/`Q` (`D:0x0447`/`D:0x0449`) sits ~30 dB below 16-bit full scale (`rms ≈ 1..60`), we built and ran custom 48-bit VLIW machine code on the CG2900 Cobra DSP to amplify both I2S channels by `32×` (`+30.1 dB`) in hardware before `EXT_SRC`:
+
+- **Firmware container & CRC:** `R2c.2_SoC2v06_Cobra_FM_SOC2_prog.fw` has an 8-byte header `<u16 type=4, u16 crc16, u16 len, u16 start_addr=0>` followed by `len - 4` bytes of 6-byte (`3 × u16`) VLIW words (`pc = (offset - 8) / 6`). `crc16` is standard **CRC-16/CCITT-FALSE** (`poly = 0x1021`, `init = 0xffff`, no reflection/xorout) over bytes `[4..end]` (stock `0x6c26`). Stock program ends at `pc = 0x1fd2` (`8147` words), leaving **45 free instructions (`0x1fd3..0x1fff`)** inside the 8K-word PROG SRAM.
+- **Verified Cobra VLIW ISA & pipeline rules:**
+  - `2xxx` (`ld`) has a **2-cycle latency (1 delay slot)** before the loaded register is visible to `w0` ALU or `w1` store (`3xxx`).
+  - `w0` shift encodings: `0xd000..0xd3ff` = **Arithmetic Shift (`ash dst, src, #sh4`)**, `0xd400..0xd7ff` = **Logical Shift (`lsh dst, src, #sh4`)**, with signed 4-bit shift count `-8..+7` in `bits[9:6]`, `dst` in `bits[5:3]`, `src` in `bits[2:0]` (1-cycle ALU latency).
+  - `w2 = 0xd280` (`jmp imm16` in `w1`) and `w2 = 0xd008` (`ret`) have **0 delay slots**.
+- **Verified `+30.1 dB` (`32×`) Ext-I2S gain trampoline (`0x078e -> 0x1fd3..0x1fd5`, `len = 0xbf08`, CRC `0x5a69`):**
+  - Replace `0x078e` (`f000 3b50 f000`) with `f000 1fd3 d280` (`jmp 0x1fd3`).
+  - Append 3 instructions at `0x1fd3..0x1fd5`:
+    - `0x1fd3`: `d140 7000 f000` (`ash r0, r0, #5`)
+    - `0x1fd4`: `d149 3b50 f000` (`ash r1, r1, #5` ; `st [a5 - 10], r0`)
+    - `0x1fd5`: `f000 3bd1 d008` (`st [a5 - 9], r1` ; `ret`)
+  - **Live verification on `BX9030V0CX`:** `CMD_GEN_POWERUP -> 0`; both `SLOT24` (`D:0x02b8 -> 0x07f1`) and `SLOT25` (`D:0x02b7 -> 0x07f2`) measured `0 -> 0`, `+50 -> +1414`, `+100 -> +2829`, `+500 -> +14145`, `-250 -> -7073` (**exact `28.290×` = `32 × 0.8841`**). Live Mode-0 capture on `104.00 MHz` (`RSSI = 186`): `I = -1556`, `Q = -1481` (`+35.7 dB` SNR above the flat `0..18 kHz` white noise floor `rms = 35.2` at `104.50 MHz`).
