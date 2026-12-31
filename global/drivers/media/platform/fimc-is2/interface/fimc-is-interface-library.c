@@ -9,6 +9,7 @@
  */
 
 #include <linux/random.h>
+#include <linux/version.h>
 #include <linux/exynos-fimc-compat.h>
 #include <linux/firmware.h>
 #include <linux/mm.h>
@@ -42,6 +43,14 @@ static DEFINE_RAW_SPINLOCK(fimc_is_fpsimd_lock);
 static struct fimc_is_fpsimd_slot fimc_is_fpsimd_slots[FIMC_IS_FPSIMD_SLOTS];
 static DEFINE_PER_CPU(struct user_fpsimd_state, fimc_is_fpsimd_irq_state);
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+#define fimc_is_neon_begin(st)	kernel_neon_begin(st)
+#define fimc_is_neon_end(st)	kernel_neon_end(st)
+#else
+#define fimc_is_neon_begin(st)	kernel_neon_begin()
+#define fimc_is_neon_end(st)	kernel_neon_end()
+#endif
+
 void fimc_is_fpsimd_get(void)
 {
 	unsigned long flags;
@@ -49,7 +58,7 @@ void fimc_is_fpsimd_get(void)
 	int i;
 
 	if (in_interrupt()) {
-		kernel_neon_begin(this_cpu_ptr(&fimc_is_fpsimd_irq_state));
+		fimc_is_neon_begin(this_cpu_ptr(&fimc_is_fpsimd_irq_state));
 		return;
 	}
 
@@ -76,7 +85,7 @@ void fimc_is_fpsimd_get(void)
 	free_slot->depth = 1;
 	raw_spin_unlock_irqrestore(&fimc_is_fpsimd_lock, flags);
 
-	kernel_neon_begin(&free_slot->state);
+	fimc_is_neon_begin(&free_slot->state);
 }
 EXPORT_SYMBOL_GPL(fimc_is_fpsimd_get);
 
@@ -88,7 +97,7 @@ void fimc_is_fpsimd_put(void)
 	int i;
 
 	if (in_interrupt()) {
-		kernel_neon_end(this_cpu_ptr(&fimc_is_fpsimd_irq_state));
+		fimc_is_neon_end(this_cpu_ptr(&fimc_is_fpsimd_irq_state));
 		return;
 	}
 
@@ -109,7 +118,7 @@ void fimc_is_fpsimd_put(void)
 	raw_spin_unlock_irqrestore(&fimc_is_fpsimd_lock, flags);
 
 	if (release) {
-		kernel_neon_end(&slot->state);
+		fimc_is_neon_end(&slot->state);
 		raw_spin_lock_irqsave(&fimc_is_fpsimd_lock, flags);
 		slot->task = NULL;
 		raw_spin_unlock_irqrestore(&fimc_is_fpsimd_lock, flags);

@@ -1,4 +1,5 @@
 #include <linux/kernel.h>
+#include <linux/version.h>
 #include <linux/exynos-fimc-compat.h>
 #include <linux/module.h>
 #include <linux/init.h>
@@ -105,8 +106,13 @@ static int is_sock_create(struct socket **sockp, int type, unsigned int ip, int 
 	addr.sin_port = htons(port);
 	addr.sin_addr.s_addr = (ip) ? htonl(ip) : htonl(INADDR_ANY);
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
 	ret = kernel_bind(sock, (struct sockaddr_unsized *)&addr,
 			sizeof(addr));
+#else
+	ret = kernel_bind(sock, (struct sockaddr *)&addr,
+			sizeof(addr));
+#endif
 
 	if (ret == -EADDRINUSE) {
 		err("port %d already in use", port);
