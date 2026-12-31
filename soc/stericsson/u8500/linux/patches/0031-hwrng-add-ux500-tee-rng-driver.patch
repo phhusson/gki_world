@@ -1,0 +1,563 @@
+From: gki_world <gki_world@localhost>
+Subject: [PATCH] hwrng: add ST-Ericsson U8500 ISSW TEE RNG driver
+
+Add a hardware random number generator driver (ux500-tee-rng) using the
+generic Linux TEE client bus (tee_bus_type) and in-kernel tee_client_*
+API on top of drivers/tee/ux500.
+
+Register the dynamic loadable COPS TA (42beedc0-06ae-11e0-8531-0002a5d5c51b)
+on tee_bus_type in drivers/tee/ux500/core.c and allow ux500_tee_open_session()
+to fall back from tee/<uuid>.ssw to tee/cops_ta.ssw (returning -ENOENT when
+neither firmware file is available yet).
+
+ux500-tee-rng binds to the COPS TA tee_client_device, retries firmware
+loading asynchronously when built-in before rootfs mounts, and serves
+32-byte hardware-backed TrustZone entropy chunks via
+COPS_SERVICE_GET_CHALLENGE (SIPC 0x66 -> 0x67, bytes 16..47) to /dev/hwrng.
+
+Signed-off-by: gki_world <gki_world@localhost>
+---
+diff --git a/drivers/char/hw_random/Kconfig b/drivers/char/hw_random/Kconfig
+index 492a2a6..d850e37 100644
+--- a/drivers/char/hw_random/Kconfig
++++ b/drivers/char/hw_random/Kconfig
+@@ -520,6 +520,20 @@ config HW_RANDOM_OPTEE
+ 
+ 	  If unsure, say Y.
+ 
++config HW_RANDOM_UX500_TEE
++	tristate "ST-Ericsson U8500 ISSW TEE Random Number Generator support"
++	depends on UX500_TEE
++	default HW_RANDOM
++	help
++	  This driver provides support for the hardware Random Number
++	  Generator exposed by the ST-Ericsson NovaThor U8500 ISSW TEE
++	  (via the COPS Trusted Application).
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called ux500-tee-rng.
++
++	  If unsure, say Y.
++
+ config HW_RANDOM_NPCM
+ 	tristate "NPCM Random Number Generator support"
+ 	depends on ARCH_NPCM || COMPILE_TEST
+diff --git a/drivers/char/hw_random/Makefile b/drivers/char/hw_random/Makefile
+index b9132b3..21a987e 100644
+--- a/drivers/char/hw_random/Makefile
++++ b/drivers/char/hw_random/Makefile
+@@ -44,6 +44,7 @@ obj-$(CONFIG_HW_RANDOM_MTK)	+= mtk-rng.o
+ obj-$(CONFIG_HW_RANDOM_S390) += s390-trng.o
+ obj-$(CONFIG_HW_RANDOM_KEYSTONE) += ks-sa-rng.o
+ obj-$(CONFIG_HW_RANDOM_OPTEE) += optee-rng.o
++obj-$(CONFIG_HW_RANDOM_UX500_TEE) += ux500-tee-rng.o
+ obj-$(CONFIG_HW_RANDOM_NPCM) += npcm-rng.o
+ obj-$(CONFIG_HW_RANDOM_CCTRNG) += cctrng.o
+ obj-$(CONFIG_HW_RANDOM_XIPHERA) += xiphera-trng.o
+diff --git a/drivers/char/hw_random/ux500-tee-rng.c b/drivers/char/hw_random/ux500-tee-rng.c
+new file mode 100644
+index 0000000..116f57f
+--- /dev/null
++++ b/drivers/char/hw_random/ux500-tee-rng.c
+@@ -0,0 +1,405 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Hardware Random Number Generator driver for ST-Ericsson NovaThor U8500
++ * ISSW Trusted Execution Environment (via the COPS Trusted Application).
++ *
++ * Exposes hardware-backed TrustZone entropy as /dev/hwrng using the generic
++ * Linux TEE client bus (tee_bus_type) and in-kernel tee_client_* API.
++ */
++
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/errno.h>
++#include <linux/hw_random.h>
++#include <linux/jiffies.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/tee_drv.h>
++#include <linux/unaligned.h>
++#include <linux/uuid.h>
++#include <linux/workqueue.h>
++
++#define DRIVER_NAME			"ux500-tee-rng"
++
++/* COPS TA wire protocol constants for COPS_SERVICE_GET_CHALLENGE */
++#define COPS_SERVICE_GET_CHALLENGE	12U
++#define COPS_DATA_VERSION		2U
++#define COPS_DATA_TLV_SIPC_MSG		0xF002U
++
++#define COPS_SIPC_GET_CHALLENGE_REQ	0x66U
++#define COPS_SIPC_GET_CHALLENGE_RESP	0x67U
++#define COPS_SIPC_FLAGS_DEFAULT		0x80U
++#define COPS_SIPC_REQ_LEN		44U
++#define COPS_SIPC_RESP_MIN_LEN		92U
++#define COPS_SIPC_RESP_RC_OFF		8U
++#define COPS_SIPC_RESP_RAND_OFF		28U
++
++#define UX500_TEE_RNG_REQ_LEN		(8U + COPS_SIPC_REQ_LEN)
++#define UX500_TEE_RNG_SHM_SIZE		4096U
++#define UX500_TEE_RNG_CHUNK_SIZE	32U
++#define UX500_TEE_RNG_MAX_READ		256U
++
++#define UX500_TEE_RNG_RETRY_DELAY	HZ
++#define UX500_TEE_RNG_MAX_RETRIES	60U
++
++struct ux500_tee_rng {
++	struct device *dev;
++	struct tee_context *ctx;
++	u32 session_id;
++	bool session_open;
++	bool hwrng_registered;
++	struct tee_shm *shm_in;
++	struct tee_shm *shm_cdata;
++	struct tee_shm *shm_out;
++	struct mutex lock;
++	struct delayed_work init_work;
++	unsigned int retries;
++	struct hwrng rng;
++};
++
++#define to_ux500_tee_rng(r) container_of(r, struct ux500_tee_rng, rng)
++
++static int ux500_tee_rng_ctx_match(struct tee_ioctl_version_data *ver,
++				   const void *data)
++{
++	return ver->impl_id == TEE_IMPL_ID_UX500;
++}
++
++static int ux500_tee_rng_fetch_chunk(struct ux500_tee_rng *priv,
++				     u8 out_chunk[UX500_TEE_RNG_CHUNK_SIZE])
++{
++	struct tee_ioctl_invoke_arg inv = {
++		.func = COPS_SERVICE_GET_CHALLENGE,
++		.session = priv->session_id,
++		.num_params = 3,
++	};
++	struct tee_param params[3] = { };
++	u8 *cdata, *out;
++	size_t out_len, off;
++	int rc;
++
++	cdata = tee_shm_get_va(priv->shm_cdata, 0);
++	if (IS_ERR(cdata))
++		return PTR_ERR(cdata);
++
++	out = tee_shm_get_va(priv->shm_out, 0);
++	if (IS_ERR(out))
++		return PTR_ERR(out);
++
++	/* Minimal empty COPS_DATA v2 containers */
++	put_unaligned_le32(COPS_DATA_VERSION, cdata);
++	put_unaligned_le32(COPS_DATA_VERSION, out);
++
++	params[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT;
++	params[0].u.memref.shm = priv->shm_in;
++	params[0].u.memref.size = UX500_TEE_RNG_REQ_LEN;
++
++	params[1].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT;
++	params[1].u.memref.shm = priv->shm_cdata;
++	params[1].u.memref.size = sizeof(u32);
++
++	params[2].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT;
++	params[2].u.memref.shm = priv->shm_out;
++	params[2].u.memref.size = sizeof(u32);
++
++	rc = tee_client_invoke_func(priv->ctx, &inv, params);
++	if (rc < 0)
++		return rc;
++	if (inv.ret != 0) {
++		dev_err_ratelimited(priv->dev,
++				    "COPS GET_CHALLENGE failed: 0x%08x\n",
++				    inv.ret);
++		return -EIO;
++	}
++
++	out_len = params[2].u.memref.size;
++	if (out_len < 8 || out_len > UX500_TEE_RNG_SHM_SIZE)
++		return -EPROTO;
++
++	/* Parse COPS_DATA TLV 0xF002 carrying the SIPC 0x67 response */
++	for (off = sizeof(u32); off + 4 <= out_len; ) {
++		u16 tlv_id = get_unaligned_le16(out + off);
++		u16 tlv_len = get_unaligned_le16(out + off + 2);
++
++		if (tlv_len < 4 || off + tlv_len > out_len)
++			return -EPROTO;
++
++		if (tlv_id == COPS_DATA_TLV_SIPC_MSG) {
++			const u8 *rep = out + off + 4;
++			size_t rep_len = tlv_len - 4;
++
++			if (rep_len < COPS_SIPC_RESP_MIN_LEN)
++				return -EPROTO;
++			if (rep[0] != COPS_SIPC_GET_CHALLENGE_RESP)
++				return -EPROTO;
++			if (get_unaligned_le32(rep + COPS_SIPC_RESP_RC_OFF) != 0)
++				return -EIO;
++
++			/*
++			 * Challenge payload bytes 0..15 carry a fixed header;
++			 * bytes 16..47 (rep[28..59]) are 32 bytes of hardware
++			 * TrustZone random data.
++			 */
++			memcpy(out_chunk, rep + COPS_SIPC_RESP_RAND_OFF,
++			       UX500_TEE_RNG_CHUNK_SIZE);
++			return 0;
++		}
++
++		off += tlv_len;
++	}
++
++	return -EPROTO;
++}
++
++static int ux500_tee_rng_read(struct hwrng *rng, void *buf, size_t max,
++			      bool wait)
++{
++	struct ux500_tee_rng *priv = to_ux500_tee_rng(rng);
++	u8 chunk[UX500_TEE_RNG_CHUNK_SIZE];
++	size_t target, total = 0;
++	int rc = 0;
++
++	target = wait ? min_t(size_t, max, UX500_TEE_RNG_MAX_READ) :
++			min_t(size_t, max, UX500_TEE_RNG_CHUNK_SIZE);
++
++	mutex_lock(&priv->lock);
++	while (total < target) {
++		size_t take;
++
++		rc = ux500_tee_rng_fetch_chunk(priv, chunk);
++		if (rc)
++			break;
++
++		take = min_t(size_t, target - total, UX500_TEE_RNG_CHUNK_SIZE);
++		memcpy((u8 *)buf + total, chunk, take);
++		total += take;
++	}
++	mutex_unlock(&priv->lock);
++
++	memzero_explicit(chunk, sizeof(chunk));
++
++	return total ? (int)total : rc;
++}
++
++static void ux500_tee_rng_release_session(struct ux500_tee_rng *priv)
++{
++	if (priv->shm_out) {
++		tee_shm_free(priv->shm_out);
++		priv->shm_out = NULL;
++	}
++	if (priv->shm_cdata) {
++		tee_shm_free(priv->shm_cdata);
++		priv->shm_cdata = NULL;
++	}
++	if (priv->shm_in) {
++		tee_shm_free(priv->shm_in);
++		priv->shm_in = NULL;
++	}
++	if (priv->session_open) {
++		tee_client_close_session(priv->ctx, priv->session_id);
++		priv->session_open = false;
++	}
++}
++
++static int ux500_tee_rng_try_init(struct ux500_tee_rng *priv)
++{
++	struct tee_client_device *tdev = to_tee_client_device(priv->dev);
++	struct tee_ioctl_open_session_arg sess_arg = { };
++	struct tee_param sess_param = { };
++	u8 probe_chunk[UX500_TEE_RNG_CHUNK_SIZE];
++	u8 *in;
++	int rc;
++
++	export_uuid(sess_arg.uuid, &tdev->id.uuid);
++	sess_arg.clnt_login = TEE_IOCTL_LOGIN_REE_KERNEL;
++	sess_arg.num_params = 1;
++
++	sess_param.attr = TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INPUT;
++	sess_param.u.value.a = TEE_UX500_SESS_FLAG_PACKED_LEN;
++
++	rc = tee_client_open_session(priv->ctx, &sess_arg, &sess_param);
++	if (rc < 0)
++		return rc;
++	if (sess_arg.ret != 0) {
++		dev_err(priv->dev, "failed to open COPS TA session: 0x%08x\n",
++			sess_arg.ret);
++		return -EIO;
++	}
++
++	priv->session_id = sess_arg.session;
++	priv->session_open = true;
++
++	priv->shm_in = tee_shm_alloc_kernel_buf(priv->ctx, UX500_TEE_RNG_SHM_SIZE);
++	if (IS_ERR(priv->shm_in)) {
++		rc = PTR_ERR(priv->shm_in);
++		priv->shm_in = NULL;
++		goto err_release;
++	}
++
++	priv->shm_cdata = tee_shm_alloc_kernel_buf(priv->ctx, UX500_TEE_RNG_SHM_SIZE);
++	if (IS_ERR(priv->shm_cdata)) {
++		rc = PTR_ERR(priv->shm_cdata);
++		priv->shm_cdata = NULL;
++		goto err_release;
++	}
++
++	priv->shm_out = tee_shm_alloc_kernel_buf(priv->ctx, UX500_TEE_RNG_SHM_SIZE);
++	if (IS_ERR(priv->shm_out)) {
++		rc = PTR_ERR(priv->shm_out);
++		priv->shm_out = NULL;
++		goto err_release;
++	}
++
++	in = tee_shm_get_va(priv->shm_in, 0);
++	if (IS_ERR(in)) {
++		rc = PTR_ERR(in);
++		goto err_release;
++	}
++
++	/* Static COPS_SERVICE_GET_CHALLENGE request (SIPC 0x66, auth_type=0) */
++	memset(in, 0, UX500_TEE_RNG_REQ_LEN);
++	put_unaligned_le32(COPS_DATA_VERSION, in);
++	put_unaligned_le16(COPS_DATA_TLV_SIPC_MSG, in + 4);
++	put_unaligned_le16(4 + COPS_SIPC_REQ_LEN, in + 6);
++	in[8] = COPS_SIPC_GET_CHALLENGE_REQ;
++	in[9] = COPS_SIPC_FLAGS_DEFAULT;
++	put_unaligned_le16(COPS_SIPC_REQ_LEN, in + 10);
++
++	/* Verify the TA responds cleanly before registering with hwrng core */
++	rc = ux500_tee_rng_fetch_chunk(priv, probe_chunk);
++	memzero_explicit(probe_chunk, sizeof(probe_chunk));
++	if (rc) {
++		dev_err(priv->dev, "COPS TA RNG self-test failed: %d\n", rc);
++		goto err_release;
++	}
++
++	priv->rng.name = DRIVER_NAME;
++	priv->rng.read = ux500_tee_rng_read;
++	priv->rng.quality = 512;
++
++	rc = hwrng_register(&priv->rng);
++	if (rc) {
++		dev_err(priv->dev, "hwrng registration failed: %d\n", rc);
++		goto err_release;
++	}
++
++	priv->hwrng_registered = true;
++	dev_info(priv->dev, "registered hardware RNG via COPS TA\n");
++	return 0;
++
++err_release:
++	ux500_tee_rng_release_session(priv);
++	return rc;
++}
++
++static void ux500_tee_rng_init_work(struct work_struct *work)
++{
++	struct ux500_tee_rng *priv =
++		container_of(work, struct ux500_tee_rng, init_work.work);
++	int rc;
++
++	rc = ux500_tee_rng_try_init(priv);
++	if (rc == -ENOENT && priv->retries < UX500_TEE_RNG_MAX_RETRIES) {
++		priv->retries++;
++		schedule_delayed_work(&priv->init_work,
++				      UX500_TEE_RNG_RETRY_DELAY);
++		return;
++	}
++
++	if (rc == -ENOENT)
++		dev_info(priv->dev,
++			 "tee/cops_ta.ssw not found; rebind driver once firmware is installed\n");
++}
++
++static int ux500_tee_rng_probe(struct device *dev)
++{
++	struct ux500_tee_rng *priv;
++	int rc;
++
++	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	priv->dev = dev;
++	mutex_init(&priv->lock);
++	INIT_DELAYED_WORK(&priv->init_work, ux500_tee_rng_init_work);
++
++	priv->ctx = tee_client_open_context(NULL, ux500_tee_rng_ctx_match,
++					    NULL, NULL);
++	if (IS_ERR(priv->ctx)) {
++		rc = PTR_ERR(priv->ctx);
++		kfree(priv);
++		return rc;
++	}
++
++	dev_set_drvdata(dev, priv);
++
++	rc = ux500_tee_rng_try_init(priv);
++	if (rc == -ENOENT) {
++		/*
++		 * Built-in probe runs before rootfs mounts /lib/firmware;
++		 * retry asynchronously until tee/cops_ta.ssw becomes available.
++		 */
++		dev_info(dev, "waiting for tee/cops_ta.ssw firmware\n");
++		schedule_delayed_work(&priv->init_work,
++				      UX500_TEE_RNG_RETRY_DELAY);
++		return 0;
++	}
++	if (rc) {
++		tee_client_close_context(priv->ctx);
++		kfree(priv);
++		return rc;
++	}
++
++	return 0;
++}
++
++static int ux500_tee_rng_remove(struct device *dev)
++{
++	struct ux500_tee_rng *priv = dev_get_drvdata(dev);
++
++	cancel_delayed_work_sync(&priv->init_work);
++	if (priv->hwrng_registered)
++		hwrng_unregister(&priv->rng);
++	ux500_tee_rng_release_session(priv);
++	tee_client_close_context(priv->ctx);
++	kfree(priv);
++
++	return 0;
++}
++
++static const struct tee_client_device_id ux500_tee_rng_id_table[] = {
++	{ UUID_INIT(0x42beedc0, 0x06ae, 0x11e0,
++		    0x85, 0x31, 0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b) },
++	{ }
++};
++MODULE_DEVICE_TABLE(tee, ux500_tee_rng_id_table);
++
++static struct tee_client_driver ux500_tee_rng_driver = {
++	.id_table	= ux500_tee_rng_id_table,
++	.driver		= {
++		.name		= DRIVER_NAME,
++		.bus		= &tee_bus_type,
++		.probe		= ux500_tee_rng_probe,
++		.remove		= ux500_tee_rng_remove,
++	},
++};
++
++static int __init ux500_tee_rng_mod_init(void)
++{
++	return driver_register(&ux500_tee_rng_driver.driver);
++}
++
++static void __exit ux500_tee_rng_mod_exit(void)
++{
++	driver_unregister(&ux500_tee_rng_driver.driver);
++}
++
++module_init(ux500_tee_rng_mod_init);
++module_exit(ux500_tee_rng_mod_exit);
++
++MODULE_DESCRIPTION("ST-Ericsson U8500 ISSW TEE Random Number Generator driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/tee/ux500/core.c b/drivers/tee/ux500/core.c
+index 654edd0..e4bf1c3 100644
+--- a/drivers/tee/ux500/core.c
++++ b/drivers/tee/ux500/core.c
+@@ -59,6 +59,11 @@ static const uuid_t ux500_bass_app_uuid =
+ 	UUID_INIT(0xbc765ede, 0x6724, 0x11df,
+ 		  0x8e, 0x12, 0xec, 0xdb, 0xdf, 0xd7, 0x20, 0x85);
+ 
++/* Dynamic loadable ST-Ericsson COPS TA UUID (cops_ta.ssw) */
++static const uuid_t ux500_cops_ta_uuid =
++	UUID_INIT(0x42beedc0, 0x06ae, 0x11e0,
++		  0x85, 0x31, 0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b);
++
+ #define BASS_APP_CMD_GET_PRODUCT_ID	0x09U
+ #define BASS_APP_CMD_GET_PRODUCT_CFG	0x0AU
+ #define BASS_APP_CMD_GET_AVS_FUSES	0x0DU
+@@ -89,6 +94,7 @@ struct ux500_tee {
+ 	struct tee_shm_pool *pool;
+ 	struct tee_device *teedev;
+ 	struct tee_client_device *bass_dev;
++	struct tee_client_device *cops_dev;
+ 
+ 	/* Cached BASS_APP hardware metadata for sysfs */
+ 	bool has_product_id;
+@@ -316,8 +322,10 @@ static int ux500_tee_open_session(struct tee_context *ctx,
+ 
+ 	/*
+ 	 * If no TA image was passed in params and the UUID is not the built-in
+-	 * static BASS_APP, check /lib/firmware/tee/<uuid>.ssw. If absent, fall
+-	 * back to invoking ISSW directly by static TA UUID.
++	 * static BASS_APP, check /lib/firmware/tee/<uuid>.ssw (and for COPS TA,
++	 * also /lib/firmware/tee/cops_ta.ssw). If absent for COPS TA, fail with
++	 * -ENOENT since it is a dynamic loadable TA; otherwise fall back to
++	 * invoking ISSW directly by static TA UUID.
+ 	 */
+ 	if (!sess->ta_buf && !uuid_is_null(&req_uuid) &&
+ 	    !uuid_equal(&req_uuid, &ux500_bass_app_uuid)) {
+@@ -325,11 +333,17 @@ static int ux500_tee_open_session(struct tee_context *ctx,
+ 		char fw_name[64];
+ 
+ 		snprintf(fw_name, sizeof(fw_name), "tee/%pUb.ssw", &req_uuid);
+-		if (firmware_request_nowarn(&fw, fw_name, priv->dev) == 0) {
++		if (firmware_request_nowarn(&fw, fw_name, priv->dev) == 0 ||
++		    (uuid_equal(&req_uuid, &ux500_cops_ta_uuid) &&
++		     firmware_request_nowarn(&fw, "tee/cops_ta.ssw",
++					     priv->dev) == 0)) {
+ 			rc = ux500_tee_load_ta_buf(sess, fw->data, fw->size);
+ 			release_firmware(fw);
+ 			if (rc)
+ 				goto err_free;
++		} else if (uuid_equal(&req_uuid, &ux500_cops_ta_uuid)) {
++			rc = -ENOENT;
++			goto err_free;
+ 		}
+ 	}
+ 
+@@ -698,7 +712,7 @@ static void ux500_tee_client_dev_release(struct device *dev)
+ }
+ 
+ static struct tee_client_device *
+-ux500_tee_register_static_ta(struct ux500_tee *priv, const uuid_t *uuid)
++ux500_tee_register_ta_dev(struct ux500_tee *priv, const uuid_t *uuid)
+ {
+ 	struct tee_client_device *tdev;
+ 	int rc;
+@@ -768,13 +782,20 @@ static int ux500_tee_probe(struct platform_device *pdev)
+ 	/* Self-test in-kernel tee_client_* path & cache BASS_APP HW metadata */
+ 	ux500_tee_query_bass_info(priv);
+ 
+-	priv->bass_dev = ux500_tee_register_static_ta(priv, &ux500_bass_app_uuid);
++	priv->bass_dev = ux500_tee_register_ta_dev(priv, &ux500_bass_app_uuid);
+ 	if (IS_ERR(priv->bass_dev)) {
+ 		dev_warn(&pdev->dev, "failed to register BASS_APP tee bus device: %ld\n",
+ 			 PTR_ERR(priv->bass_dev));
+ 		priv->bass_dev = NULL;
+ 	}
+ 
++	priv->cops_dev = ux500_tee_register_ta_dev(priv, &ux500_cops_ta_uuid);
++	if (IS_ERR(priv->cops_dev)) {
++		dev_warn(&pdev->dev, "failed to register COPS_TA tee bus device: %ld\n",
++			 PTR_ERR(priv->cops_dev));
++		priv->cops_dev = NULL;
++	}
++
+ 	dev_info(&pdev->dev,
+ 		 "registered /dev/tee%d (ISSW ROM bridge @ 0x%08x, product_id=%u, avs=0x%08x/0x%08x)\n",
+ 		 priv->teedev->id,
+@@ -798,6 +819,8 @@ static void ux500_tee_remove(struct platform_device *pdev)
+ {
+ 	struct ux500_tee *priv = platform_get_drvdata(pdev);
+ 
++	if (priv->cops_dev)
++		device_unregister(&priv->cops_dev->dev);
+ 	if (priv->bass_dev)
+ 		device_unregister(&priv->bass_dev->dev);
+ 	tee_device_unregister(priv->teedev);

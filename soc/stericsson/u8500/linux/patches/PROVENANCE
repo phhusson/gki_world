@@ -109,3 +109,10 @@ sources:
       lowmem tee_shm_pool, standard TEE_IOC_* UAPI, in-kernel tee_client_*
       API, BASS_APP tee_bus_type device and sysfs hardware metadata, and
       both /lib/firmware/tee/<uuid>.ssw and MEMREF_INPUT TA loading).
+0031-hwrng-add-ux500-tee-rng-driver.patch
+    - Original gki_world driver: adds drivers/char/hw_random/ux500-tee-rng.c
+      (CONFIG_HW_RANDOM_UX500_TEE) modeled on optee-rng, registers the dynamic
+      COPS TA (42beedc0-06ae-11e0-8531-0002a5d5c51b) on tee_bus_type with
+      tee/cops_ta.ssw firmware fallback in drivers/tee/ux500/core.c, and
+      exposes TrustZone hardware entropy via COPS_SERVICE_GET_CHALLENGE
+      (SIPC 0x66 -> 0x67, 32 B/call) as /dev/hwrng.
