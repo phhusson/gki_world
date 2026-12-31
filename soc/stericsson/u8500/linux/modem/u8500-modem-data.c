@@ -17,11 +17,6 @@
  *   5. Writes interface/IP/DNS settings to `--env <path>` (default
  *      `/run/gprs.env`) and holds the pipe open until SIGTERM/SIGINT (or
  *      `--hold <sec>`), cleanly deactivating the PDP context on exit.
- *
- * Also provides `--patch-cops <src> <dst>` to redirect legacy
- * `/sys/block/mmcblk0boot0/{ro_lock,force_ro}` paths in a RAM copy of
- * `copsdaemon` to `/tmp/000000000000000000/{ro_lock,force_ro}` without
- * touching eMMC.
  */
 
 #define _GNU_SOURCE
@@ -102,77 +97,6 @@ static void hexdump(const char *tag, const uint8_t *b, int n)
 		printf(" %02x", b[i]);
 	printf("\n");
 	fflush(stdout);
-}
-
-static int patch_copsdaemon(const char *src, const char *dst)
-{
-	static const char *const pairs[][2] = {
-		{ "/sys/block/mmcblk0boot0/ro_lock",
-		  "/tmp/000000000000000000/ro_lock" },
-		{ "/sys/block/mmcblk0boot0/force_ro",
-		  "/tmp/000000000000000000/force_ro" },
-	};
-	FILE *fi, *fo;
-	long sz;
-	uint8_t *buf;
-	int i;
-
-	fi = fopen(src, "rb");
-	if (!fi) {
-		perror("open copsdaemon");
-		return -1;
-	}
-	fseek(fi, 0, SEEK_END);
-	sz = ftell(fi);
-	fseek(fi, 0, SEEK_SET);
-	if (sz <= 0) {
-		fclose(fi);
-		return -1;
-	}
-	buf = malloc((size_t)sz);
-	if (!buf) {
-		fclose(fi);
-		return -1;
-	}
-	if ((long)fread(buf, 1, (size_t)sz, fi) != sz) {
-		free(buf);
-		fclose(fi);
-		return -1;
-	}
-	fclose(fi);
-
-	for (i = 0; i < 2; i++) {
-		size_t len = strlen(pairs[i][0]);
-		uint8_t *p = buf;
-		int count = 0;
-
-		while ((p = memmem(p, (size_t)((buf + sz) - p),
-				   pairs[i][0], len)) != NULL) {
-			memcpy(p, pairs[i][1], len);
-			p += len;
-			count++;
-		}
-		if (g_verbose)
-			printf("Patched %s -> %s (%d hit%s)\n",
-			       pairs[i][0], pairs[i][1], count,
-			       count == 1 ? "" : "s");
-	}
-
-	fo = fopen(dst, "wb");
-	if (!fo) {
-		perror("write copsdaemon");
-		free(buf);
-		return -1;
-	}
-	if ((long)fwrite(buf, 1, (size_t)sz, fo) != sz) {
-		perror("fwrite copsdaemon");
-		fclose(fo);
-		free(buf);
-		return -1;
-	}
-	fclose(fo);
-	free(buf);
-	return 0;
 }
 
 static int setup_shrm0_phonet(void)
@@ -402,7 +326,6 @@ static void usage(const char *prog)
 	fprintf(stderr,
 		"usage:\n"
 		"  %s [options]\n"
-		"  %s --patch-cops <src> <dst>\n"
 		"\n"
 		"options:\n"
 		"  --apn <name>     APN name (plain ASCII, default: empty/network default)\n"
@@ -413,7 +336,7 @@ static void usage(const char *prog)
 		"  --env <file>     write IFNAME/IP/IP6/DNS1/DNS2 env file (default: /run/gprs.env)\n"
 		"  --hold <sec>     exit after <sec> seconds (0 = stay up until SIGTERM/SIGINT)\n"
 		"  -v, --verbose    log raw ISI frames\n",
-		prog, prog);
+		prog);
 }
 
 int main(int argc, char **argv)
@@ -437,9 +360,7 @@ int main(int argc, char **argv)
 	int registered = 0;
 
 	for (i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--patch-cops") == 0 && i + 2 < argc)
-			return patch_copsdaemon(argv[i + 1], argv[i + 2]) < 0 ? 1 : 0;
-		else if (strcmp(argv[i], "--apn") == 0 && i + 1 < argc)
+		if (strcmp(argv[i], "--apn") == 0 && i + 1 < argc)
 			apn = argv[++i];
 		else if (strcmp(argv[i], "--user") == 0 && i + 1 < argc)
 			user = argv[++i];

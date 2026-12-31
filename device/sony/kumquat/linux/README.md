@@ -308,7 +308,7 @@ Cut 2.2 over `SDI1`) share a combo module:
 
 ## GNSS / GPS (`CG2900` H:4 channel `0x09` -> `/dev/cg2900_gnss`)
 
-- **Kernel driver (`global/drivers/bluetooth/btcg2900/btcg2900.c`)**:
+- **Kernel driver (`global/drivers/bluetooth/btcg2900/btcg2900_core.c`)**:
   - Multiplexes CG2900 H:4 packet type `0x09` (`[0x09][opcode][len_le16][payload]`,
     matching `HALGPS9_11HciSendPacket` / `HALGPS9_08HciReadAndProcess` in stock
     `/system/bin/lbsd`) as misc device `/dev/cg2900_gnss` (`read`/`write`/`poll`,
@@ -459,35 +459,30 @@ The integrated ST-Ericsson/Renesas DB8500 cellular modem (loaded by S1Boot from
     cross-reboot persistence.
 - **Open-Source Modem Daemons & Firmware Manifest**:
   - `device/sony/kumquat/modem_daemons/` provides clean-room open-source
-    replacements for `tad`/`msa`/`copsdaemon` (`u8500-copsd`, `u8500-cspsad`,
-    `u8500-mld`) bundled into the initramfs by `build-linux.sh`.
+    replacements for `tad`/`msa`/`copsdaemon` (`u8500-msa`, `u8500-copsd`,
+    `u8500-modem-boot`) bundled into the initramfs by `build-linux.sh`.
   - `device/sony/kumquat/firmware.yaml` lists all 36 SHA-256 verified firmware
     and TA blobs extractable directly from stock `/system` and `/modemfs` via
     `gkiw-install`.
 - **Live mobile data verification (`device/sony/kumquat/evidence/linux-6.18-modem.txt`)**:
-  running stock `tad`, `msa`, and `copsdaemon` strictly against read-only
-  `/system` and RAM copies of `/modemfs`, Trim Area, and `mmcblk0boot0` (zero
-  eMMC writes), the modem authenticated over `/dev/sec` + `/dev/tee`, reported
-  baseband `MB10A_12w22_2_240812_2 (ste8500)`, powered RF on, registered on
-  3G/HSPA (`PLMN 208-01`, `NET_REG_STATUS_HOME`), activated a live IPv4 PDP
-  context over `PN_GPDS` (`0x31`) + `AF_PHONET` `PN_PROTO_PIPE` / mainline
-  `pep-gprs` (`gprs0`), and passed end-to-end live cellular internet tests:
+  authenticating over `/dev/sec` + `/dev/tee0` with RAM-copied `/modemfs` and
+  read-only Trim Area (zero eMMC writes), the modem reported baseband
+  `MB10A_12w22_2_240812_2 (ste8500)`, powered RF on, registered on 3G/HSPA
+  (`PLMN 208-01`, `NET_REG_STATUS_HOME`), activated a live IPv4 PDP context
+  over `PN_GPDS` (`0x31`) + `AF_PHONET` `PN_PROTO_PIPE` / mainline `pep-gprs`
+  (`gprs0`), and passed end-to-end live cellular internet tests:
   - **ICMP**: `ping -c 4 -I gprs0 1.1.1.1` -> 4/4 received, **0% loss** (`289.9..771.7 ms`).
   - **DNS**: `nslookup connectivitycheck.gstatic.com 212.27.40.190` -> live `A`/`AAAA` resolution.
   - **TCP/HTTP**: `GET /generate_204 HTTP/1.1` -> **`HTTP/1.1 204 No Content`** (`gprs0`: 15 RX / 16 TX packets, 0 errors/drops), followed by clean PDP deactivation and return to 2ndstage fastboot.
 - **Built-in Userspace Helpers** (compiled into the initramfs by `build-linux.sh`):
-  - `soc/stericsson/u8500/linux/modem/sock-exec.c` (`/bin/sock-exec`): minimal
-    Android init-style UNIX socket activator (`ANDROID_SOCKET_<name>`) for
-    starting Sony's `tad` Trim Area daemon.
   - `soc/stericsson/u8500/linux/modem/u8500-modem-data.c` (`/bin/u8500-modem-data`):
     `AF_PHONET` ISI + `PN_GPDS` + `PN_PROTO_PIPE` (`pep-gprs`) bringup helper
     (baseband query, RF power-on, registration + automatic PLMN re-selection,
-    `gprs0` attach/enable, IPv4/IPv6 + DNS extraction, clean PDP teardown, and
-    in-RAM `--patch-cops` path redirection).
+    `gprs0` attach/enable, IPv4/IPv6 + DNS extraction, and clean PDP teardown).
   - `device/sony/kumquat/linux/initramfs/bin/modem-up` (`/bin/modem-up`):
-    one-command bringup script that starts `tad`/`msa`/`copsdaemon` against
-    read-only `/system` and RAM copies (zero eMMC writes) and configures
-    `gprs0` + `/etc/resolv.conf`:
+    one-command bringup script that starts the open-source `u8500-msa` +
+    `u8500-copsd` daemons (zero proprietary Android binaries, zero eMMC writes)
+    and configures `gprs0` + `/etc/resolv.conf`:
     ```sh
     modem-up <apn> [user] [pass]   # e.g. modem-up free
     modem-up --down                # deactivate PDP context and stop daemons
@@ -532,15 +527,23 @@ The integrated ST-Ericsson/Renesas DB8500 cellular modem (loaded by S1Boot from
   (MSP1 playback), `/dev/snd/pcmC0D1c` (MSP3 capture), and `/dev/snd/timer`
   with all `ab8500-codec.0` DAPM widgets and clocks cleanly wired and zero
   errors.
-- **Vibrator closed-loop verification** (`device/sony/kumquat/evidence/linux-6.18-vibra.txt`):
-  with `0010-asoc-ab8500-codec-wire-pwm-vibra-supply.patch` powering `Main Supply`
-  and `AB8500_PWMGENCONF1` `PWMxCTRL/N/P` on `PWMGEN1`/`PWMGEN2` DAPM PMU,
-  driving `Vibra 1 Controller = PWM Generator` (`Vibra PWM Duty Cycle P = 80`)
-  was measured live on the `lsm303dlhc_accel` 3-axis accelerometer (`100 Hz` ODR):
-  quiet baseline `RMS = 0.068 m/s^2` (`p2p = 16,16,16` LSB) -> **Vibra 1 ON
-  `RMS = 4.074 m/s^2`** (`p2p = 688,364,1032` LSB, **60x** baseline) ->
-  Vibra 2 ON `RMS = 0.074 m/s^2` (confirming motor is wired to `Vibra 1` only)
-  -> clean return to quiet baseline on disable.
+- **Vibrator (`EV_FF` / `FF_RUMBLE` + ALSA PWM, `0010` + `0035`)**:
+  - `0010-asoc-ab8500-codec-wire-pwm-vibra-supply.patch` powers `Main Supply`
+    and `AB8500_PWMGENCONF1` `PWMxCTRL/N/P` on `PWMGEN1`/`PWMGEN2` DAPM PMU
+    (closed-loop accelerometer verification in
+    `device/sony/kumquat/evidence/linux-6.18-vibra.txt`: `0.068 m/s^2` baseline
+    -> `4.074 m/s^2` on `Vibra 1`, **60x** baseline).
+  - `0035-asoc-ab8500-codec-add-input-ff-vibrator-support.patch` +
+    `stericsson,vibra-ff-channel = <1>` in `board.dts` exposes `Vibra 1` as a
+    standard Linux force-feedback input device (`"ab8500-vibra"`, `EV_FF` /
+    `FF_RUMBLE` via `input_ff_create_memless()`), reference-counting
+    `Main Supply` through a dedicated DAPM `"Vibra FF Supply"` node so haptics
+    coexist cleanly with concurrent audio playback and power down when idle.
+- **ALSA UCM2 Profile (`device/sony/kumquat/linux/initramfs/usr/share/alsa/ucm2/XperiaU/`)**:
+  - Provides standard UCM2 (`Syntax 4`) routing for card `XperiaU` with
+    `HiFi.conf` (`Speaker`, `Earpiece`, `Headphones`, `Mic`, `Headset` mic,
+    wired to `Headset Jack`) and `FM.conf` (zero-CPU AB8500 `IF1` `SLOT24`/
+    `SLOT25` FM routing to `Headphones` or `Speaker`).
 - **Microphone capture verification** (`device/sony/kumquat/evidence/linux-6.18-mic.txt`):
   captured live `48 kHz` `S16_LE` mono PCM over `MSP3` (`/dev/snd/pcmC0D1c`)
   with `Mic 1a or 1b Select = Mic 1b`, `AD3 Source Select = Mic 1`,
@@ -987,7 +990,12 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     with `-EPROBE_DEFER` support for NVMEM providers (paired with kumquat
     `0007-nvmem-add-sony-trim-area-ro-provider.patch` and `btcg2900` NVMEM
     `"bd-address"` support).
-34. **CoreSight disabled in `board.dts`**:
+34. **`0035-asoc-ab8500-codec-add-input-ff-vibrator-support.patch`**:
+    Registers `"ab8500-vibra"` (`EV_FF` / `FF_RUMBLE` via
+    `input_ff_create_memless()`) when DT sets `stericsson,vibra-ff-channel`
+    (1 or 2), routing power through a dedicated DAPM `"Vibra FF Supply"` ->
+    `"Main Supply"` path so haptics work alongside audio and power down cleanly.
+35. **CoreSight disabled in `board.dts`**:
    `ptm@801ae000`, `ptm@801af000`, `funnel@801a6000`, `replicator`,
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID

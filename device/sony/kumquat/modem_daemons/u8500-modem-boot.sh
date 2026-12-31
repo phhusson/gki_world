@@ -58,9 +58,10 @@ else
 	printf '\000' > "$MODEMFS/CONF/MCE/MCE.CFG"
 fi
 
-# 2. Bring up shrm0 with PhoNet local address 0x00 (PN_DEV_HOST)
+# 2. Bring up shrm0 and assign PhoNet local address 0x00 (PN_DEV_HOST) if python3 is present
 ip link set shrm0 up
-python3 -c '
+if command -v python3 >/dev/null 2>&1; then
+	python3 -c '
 import socket, struct
 s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
 s.bind((0, 0))
@@ -70,6 +71,7 @@ ifa = struct.pack("<BBBBI", 35, 0, 0, 0, idx)
 nlh = struct.pack("<IHHII", 16 + len(ifa) + len(rta), 20, 0x405, 1, 0)
 s.send(nlh + ifa + rta)
 '
+fi
 
 # 3. Start open-source u8500-msa (/dev/rpc) and u8500-copsd (/dev/sec + /dev/tee)
 "$BINDIR/u8500-msa" -r "$MODEMFS" -v >"$RUNDIR/msa.log" 2>&1 &

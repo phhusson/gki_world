@@ -120,7 +120,7 @@ for sym in ARCH_U8500 SMP SERIAL_AMBA_PL011 SERIAL_AMBA_PL011_CONSOLE \
 	PWRSEQ_SIMPLE CW1200 CW1200_WLAN_SDIO \
 	SERIAL_DEV_BUS SERIAL_DEV_CTRL_TTYPORT \
 	BT BT_HCIUART BT_HCIUART_H4 \
-	INPUT_EVDEV INPUT_AB8500_PONKEY KEYBOARD_MATRIX \
+	INPUT_EVDEV INPUT_FF_MEMLESS INPUT_AB8500_PONKEY KEYBOARD_MATRIX \
 	SPI_PL022 TOUCHSCREEN_CYTTSP_SPI \
 	SND_SOC_UX500 SND_SOC_AB8500_CODEC SND_AUDIO_GRAPH_CARD2 \
 	PHONET UX500_SHRM TEE UX500_TEE HW_RANDOM HW_RANDOM_UX500_TEE \
@@ -208,8 +208,6 @@ cp "$TMP/u8500-vdec/u8500-vdec.ko" "$TMP/root/lib/modules/u8500-vdec.ko"
 	"$ROOT/global/harness/linux/adbd.c"
 "$CC" -static -O2 -s -o "$TMP/root/bin/gkiw-i2c" \
 	"$ROOT/global/harness/linux/gkiw-i2c.c"
-"$CC" -static -O2 -Wall -Wextra -s -o "$TMP/root/bin/sock-exec" \
-	"$ROOT/soc/stericsson/u8500/linux/modem/sock-exec.c"
 "$CC" -static -O2 -Wall -Wextra -s -o "$TMP/root/bin/u8500-modem-data" \
 	"$ROOT/soc/stericsson/u8500/linux/modem/u8500-modem-data.c"
 "$CC" -static -O2 -Wall -Wextra -s -pthread \

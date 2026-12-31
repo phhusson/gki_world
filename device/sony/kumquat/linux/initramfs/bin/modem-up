@@ -4,12 +4,13 @@
 # Bring up the DB8500 cellular modem and mobile data interface (gprs0) on
 # Sony Xperia U (kumquat) running mainline Linux 6.18.
 #
-# Uses stock userspace modem services (tad, msa, copsdaemon) strictly against
-# read-only /system and RAM copies of /modemfs, Trim Area (mmcblk0p2),
-# mmcblk0boot0, and the first 4 MiB of mmcblk0 — zero writes to eMMC.
+# Uses purely open-source userspace modem daemons (u8500-msa, u8500-copsd)
+# and u8500-modem-data over mainline SHRM + Phonet + ISSW TEE (/dev/tee0).
+# Zero writes to eMMC (/modemfs is copied read-only into RAM tmpfs; Sony Trim
+# Area /dev/mmcblk0p2 is read strictly O_RDONLY).
 #
 # Usage:
-#   modem-up [apn] [user] [pass]   Bring up modem daemons + gprs0 data
+#   modem-up [apn] [user] [pass]   Bring up open-source daemons + gprs0 data
 #   modem-up --down                Deactivate PDP context and stop daemons
 
 set -eu
@@ -17,7 +18,8 @@ set -eu
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export PATH
 
-RUNDIR=/run/modem
+RUNDIR=/run/u8500-modem
+MODEMFS=$RUNDIR/modemfs
 ENVFILE=$RUNDIR/gprs.env
 
 stop_modem() {
@@ -26,7 +28,7 @@ stop_modem() {
 		sleep 2
 		rm -f "$RUNDIR/data.pid"
 	fi
-	for p in cops msa tad; do
+	for p in copsd msa; do
 		if [ -f "$RUNDIR/$p.pid" ]; then
 			kill "$(cat "$RUNDIR/$p.pid")" 2>/dev/null || true
 			rm -f "$RUNDIR/$p.pid"
@@ -45,57 +47,57 @@ APN="${1:-}"
 USER="${2:-}"
 PASS="${3:-}"
 
-mkdir -p "$RUNDIR" /system /modemfs /tmp/000000000000000000 /data/misc \
-	/dev/socket /dev/block /etc
+mkdir -p "$RUNDIR" "$MODEMFS" /etc
 
-# Mount stock /system read-only if not already mounted.
-if [ ! -x /system/bin/msa ]; then
-	mount -t ext4 -o ro /dev/mmcblk0p10 /system
+# Locate signed cops_ta.ssw TrustZone TA (prefer installed /lib/firmware/tee,
+# fall back to /tmp or read-only stock /system if not yet extracted).
+TA_PATH="${TA_PATH:-/lib/firmware/tee/cops_ta.ssw}"
+if [ ! -f "$TA_PATH" ]; then
+	if [ -f /tmp/cops_ta.ssw ]; then
+		TA_PATH=/tmp/cops_ta.ssw
+	else
+		mkdir -p /system
+		if [ ! -f /system/lib/tee/cops_ta.ssw ]; then
+			mount -t ext4 -o ro /dev/mmcblk0p10 /system
+		fi
+		TA_PATH=/system/lib/tee/cops_ta.ssw
+	fi
 fi
 
 # Populate RAM copy of /modemfs (strictly read-only mount of mmcblk0p6).
-if [ ! -d /modemfs/PERM ]; then
+if [ ! -d "$MODEMFS/PERM" ]; then
 	mkdir -p /mnt/mfs
 	mount -t ext4 -o ro /dev/mmcblk0p6 /mnt/mfs
-	cp -a /mnt/mfs/. /modemfs/
+	cp -a /mnt/mfs/. "$MODEMFS/"
 	umount /mnt/mfs
 fi
 
-# Populate strictly RAM copies of TA, boot0, and TOC/first 4 MiB of mmcblk0.
-if [ ! -f "$RUNDIR/ta.img" ]; then
-	dd if=/dev/mmcblk0p2 of="$RUNDIR/ta.img" bs=131072 count=4 2>/dev/null
-	dd if=/dev/mmcblk0boot0 of="$RUNDIR/boot0.img" bs=65536 2>/dev/null
-	dd if=/dev/mmcblk0 of="$RUNDIR/mmc0.img" bs=65536 count=64 2>/dev/null
-	ln -sf "$RUNDIR/mmc0.img" /dev/block/mmcblk0
-	ln -sf "$RUNDIR/boot0.img" /dev/block/mmcblk0boot0
-fi
-
-# Patch a RAM copy of copsdaemon so legacy ro_lock/force_ro sysfs checks pass.
-if [ ! -x "$RUNDIR/copsdaemon" ]; then
-	printf "pwr_ro\n" > /tmp/000000000000000000/ro_lock
-	printf "1\n" > /tmp/000000000000000000/force_ro
-	u8500-modem-data --patch-cops /system/bin/copsdaemon "$RUNDIR/copsdaemon"
-	chmod +x "$RUNDIR/copsdaemon"
+# Ensure normal modem boot mode (MCE_NORMAL = 0x00) in the RAM copy.
+if [ -d "$MODEMFS/CONF/MCE" ]; then
+	printf '\000' > "$MODEMFS/CONF/MCE/MCE.CFG"
 fi
 
 ip link set shrm0 up
 
-# Start tad, msa, and copsdaemon once (idempotent).
-export LD_LIBRARY_PATH=/system/lib
-if [ ! -f "$RUNDIR/tad.pid" ] || ! kill -0 "$(cat "$RUNDIR/tad.pid")" 2>/dev/null; then
-	sock-exec tad /system/bin/tad "$RUNDIR/ta.img" 0,4,256 >"$RUNDIR/tad.log" 2>&1 &
-	echo $! > "$RUNDIR/tad.pid"
+# Start open-source u8500-msa (/dev/rpc) and u8500-copsd (/dev/sec + /dev/tee0).
+if [ ! -f "$RUNDIR/msa.pid" ] || ! kill -0 "$(cat "$RUNDIR/msa.pid")" 2>/dev/null; then
+	u8500-msa -r "$MODEMFS" -v >"$RUNDIR/msa.log" 2>&1 &
+	echo $! > "$RUNDIR/msa.pid"
 	sleep 1
 fi
-if [ ! -f "$RUNDIR/msa.pid" ] || ! kill -0 "$(cat "$RUNDIR/msa.pid")" 2>/dev/null; then
-	/system/bin/msa -l stdout >"$RUNDIR/msa.log" 2>&1 &
-	echo $! > "$RUNDIR/msa.pid"
-	sleep 3
-fi
-if [ ! -f "$RUNDIR/cops.pid" ] || ! kill -0 "$(cat "$RUNDIR/cops.pid")" 2>/dev/null; then
-	"$RUNDIR/copsdaemon" >"$RUNDIR/cops.log" 2>&1 &
-	echo $! > "$RUNDIR/cops.pid"
-	sleep 5
+if [ ! -f "$RUNDIR/copsd.pid" ] || ! kill -0 "$(cat "$RUNDIR/copsd.pid")" 2>/dev/null; then
+	u8500-copsd -t "$TA_PATH" -T /dev/mmcblk0p2 -v >"$RUNDIR/copsd.log" 2>&1 &
+	echo $! > "$RUNDIR/copsd.pid"
+	i=0
+	while [ "$i" -lt 30 ]; do
+		if grep -q "boot_state=2" /sys/devices/platform/soc/b7c00040.shrm/status 2>/dev/null &&
+		   grep -q "TX SIPC reply" "$RUNDIR/copsd.log" 2>/dev/null; then
+			sleep 2
+			break
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
 fi
 
 # Stop any prior PDP session before opening a new one.

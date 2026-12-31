@@ -1,0 +1,274 @@
+From: gki_world bringup <gki_world@localhost>
+Subject: [PATCH] ASoC: ab8500-codec: expose PWM vibrator as EV_FF/FF_RUMBLE input device
+
+When the DT node specifies `stericsson,vibra-ff-channel` (1 or 2) and
+CONFIG_INPUT_FF_MEMLESS is enabled, register a standard Linux input
+force-feedback device ("ab8500-vibra") supporting FF_RUMBLE.
+
+Power management routes through a dedicated "Vibra FF Supply" DAPM supply
+connected to "Main Supply" (V-AUD + audioclk + Audio Power + Audio Analog
+Power), keeping hardware power reference-counted cleanly alongside
+concurrent audio playback and allowing full power-down when idle.
+
+---
+--- a/sound/soc/codecs/ab8500-codec.c
++++ b/sound/soc/codecs/ab8500-codec.c
+@@ -80,6 +80,7 @@
+ struct ab8500_codec_drvdata {
+ 	struct regmap *regmap;
+ 	struct device *dev;
++	struct snd_soc_component *component;
+ 	struct snd_soc_jack jack;
+ 	struct gpio_desc *plug_gpio;
+ 	struct gpio_desc *plug_ena_gpio;
+@@ -99,6 +100,14 @@
+ 	bool vamic2_enabled;
+ 	bool accdet21_enabled;
+ 	bool accdet22_enabled;
++
++	/* Optional EV_FF / FF_RUMBLE PWM vibrator interface */
++	struct input_dev *vibra_input;
++	struct work_struct vibra_work;
++	struct mutex vibra_lock;
++	u32 vibra_ff_channel;
++	u8 vibra_duty;
++	bool vibra_active;
+ };
+ 
+ static inline const char *amic_micbias_str(enum amic_micbias micbias)
+@@ -740,6 +749,9 @@
+ 			    &dapm_if1_hs_switch),
+ 	SND_SOC_DAPM_SWITCH("IF1 Speaker Playback", SND_SOC_NOPM, 0, 0,
+ 			    &dapm_if1_spk_switch),
++
++	/* Force-feedback PWM vibrator supply node */
++	SND_SOC_DAPM_SUPPLY("Vibra FF Supply", SND_SOC_NOPM, 0, 0, NULL, 0),
+ };
+ 
+ static const struct snd_soc_dapm_widget ab8500_dmic_dapm_widgets[] = {
+@@ -1035,6 +1047,9 @@
+ 	{"DA_IN2", NULL, "IF1 Headset Playback"},
+ 	{"DA_IN3", NULL, "IF1 Speaker Playback"},
+ 	{"DA_IN4", NULL, "IF1 Speaker Playback"},
++
++	/* Force-feedback PWM vibrator supply route */
++	{"Vibra FF Supply", NULL, "Main Supply"},
+ };
+ 
+ static const struct snd_soc_dapm_route ab8500_dmic_dapm_routes[] = {
+@@ -2580,17 +2595,172 @@
+ 	return 0;
+ }
+ 
++static void ab8500_vibra_apply(struct ab8500_codec_drvdata *drvdata, u8 duty)
++{
++	struct snd_soc_component *component = drvdata->component;
++	struct snd_soc_dapm_context *dapm;
++	unsigned int pwm_mask, envib_bit, duty_p_reg, duty_n_reg;
++
++	if (!component || (drvdata->vibra_ff_channel != 1 &&
++			   drvdata->vibra_ff_channel != 2))
++		return;
++
++	dapm = snd_soc_component_to_dapm(component);
++	if (drvdata->vibra_ff_channel == 1) {
++		pwm_mask = BIT(AB8500_PWMGENCONF1_PWMTOVIB1) |
++			   BIT(AB8500_PWMGENCONF1_PWM1CTRL) |
++			   BIT(AB8500_PWMGENCONF1_PWM1NCTRL) |
++			   BIT(AB8500_PWMGENCONF1_PWM1PCTRL);
++		envib_bit = BIT(AB8500_ANACONF4_ENVIB1);
++		duty_p_reg = AB8500_PWMGENCONF2;
++		duty_n_reg = AB8500_PWMGENCONF3;
++	} else {
++		pwm_mask = BIT(AB8500_PWMGENCONF1_PWMTOVIB2) |
++			   BIT(AB8500_PWMGENCONF1_PWM2CTRL) |
++			   BIT(AB8500_PWMGENCONF1_PWM2NCTRL) |
++			   BIT(AB8500_PWMGENCONF1_PWM2PCTRL);
++		envib_bit = BIT(AB8500_ANACONF4_ENVIB2);
++		duty_p_reg = AB8500_PWMGENCONF4;
++		duty_n_reg = AB8500_PWMGENCONF5;
++	}
++
++	mutex_lock(&drvdata->vibra_lock);
++
++	if (duty > 0) {
++		duty = min_t(u8, duty, AB8500_PWMGENCONFX_PWMVIBXDUTCYC_MAX);
++		if (!drvdata->vibra_active) {
++			snd_soc_dapm_force_enable_pin(dapm, "Vibra FF Supply");
++			snd_soc_dapm_sync(dapm);
++		}
++		snd_soc_component_write(component, duty_p_reg, duty);
++		snd_soc_component_write(component, duty_n_reg, 0);
++		if (!drvdata->vibra_active) {
++			snd_soc_component_update_bits(component,
++						      AB8500_PWMGENCONF1,
++						      pwm_mask, pwm_mask);
++			snd_soc_component_update_bits(component,
++						      AB8500_ANACONF4,
++						      envib_bit, envib_bit);
++			drvdata->vibra_active = true;
++		}
++	} else if (drvdata->vibra_active) {
++		snd_soc_component_update_bits(component, AB8500_ANACONF4,
++					      envib_bit, 0);
++		snd_soc_component_update_bits(component, AB8500_PWMGENCONF1,
++					      pwm_mask, 0);
++		snd_soc_component_write(component, duty_p_reg, 0);
++		snd_soc_component_write(component, duty_n_reg, 0);
++		drvdata->vibra_active = false;
++		snd_soc_dapm_disable_pin(dapm, "Vibra FF Supply");
++		snd_soc_dapm_sync(dapm);
++	}
++
++	mutex_unlock(&drvdata->vibra_lock);
++}
++
++static void ab8500_vibra_work_fn(struct work_struct *work)
++{
++	struct ab8500_codec_drvdata *drvdata =
++		container_of(work, struct ab8500_codec_drvdata, vibra_work);
++
++	ab8500_vibra_apply(drvdata, READ_ONCE(drvdata->vibra_duty));
++}
++
++#if IS_ENABLED(CONFIG_INPUT_FF_MEMLESS)
++static int ab8500_vibra_play(struct input_dev *dev, void *data,
++			     struct ff_effect *effect)
++{
++	struct ab8500_codec_drvdata *drvdata = data;
++	u32 level;
++	u8 duty;
++
++	level = max(effect->u.rumble.strong_magnitude,
++		    effect->u.rumble.weak_magnitude);
++	if (level == 0) {
++		duty = 0;
++	} else {
++		duty = (u8)DIV_ROUND_CLOSEST(level *
++					     AB8500_PWMGENCONFX_PWMVIBXDUTCYC_MAX,
++					     0xFFFFU);
++		if (duty == 0)
++			duty = 1;
++	}
++
++	WRITE_ONCE(drvdata->vibra_duty, duty);
++	schedule_work(&drvdata->vibra_work);
++	return 0;
++}
++
++static void ab8500_vibra_close(struct input_dev *input)
++{
++	struct ab8500_codec_drvdata *drvdata = input_get_drvdata(input);
++
++	WRITE_ONCE(drvdata->vibra_duty, 0);
++	cancel_work_sync(&drvdata->vibra_work);
++	ab8500_vibra_apply(drvdata, 0);
++}
++
++static int ab8500_vibra_init(struct snd_soc_component *component)
++{
++	struct ab8500_codec_drvdata *drvdata = dev_get_drvdata(component->dev);
++	struct input_dev *input;
++	int ret;
++
++	if (drvdata->vibra_ff_channel != 1 && drvdata->vibra_ff_channel != 2)
++		return 0;
++
++	input = devm_input_allocate_device(component->dev);
++	if (!input)
++		return -ENOMEM;
++
++	input->name = "ab8500-vibra";
++	input->id.bustype = BUS_HOST;
++	input->dev.parent = component->dev;
++	input->close = ab8500_vibra_close;
++	input_set_drvdata(input, drvdata);
++	input_set_capability(input, EV_FF, FF_RUMBLE);
++
++	ret = input_ff_create_memless(input, drvdata, ab8500_vibra_play);
++	if (ret) {
++		dev_err(component->dev,
++			"failed to create memless FF vibrator: %d\n", ret);
++		return ret;
++	}
++
++	ret = input_register_device(input);
++	if (ret) {
++		dev_err(component->dev,
++			"failed to register vibrator input device: %d\n", ret);
++		return ret;
++	}
++
++	drvdata->vibra_input = input;
++	dev_info(component->dev,
++		 "AB8500 PWM Vibra %u registered as EV_FF/FF_RUMBLE input device\n",
++		 drvdata->vibra_ff_channel);
++	return 0;
++}
++#else
++static int ab8500_vibra_init(struct snd_soc_component *component)
++{
++	return 0;
++}
++#endif
++
+ static int ab8500_codec_probe(struct snd_soc_component *component)
+ {
+ 	struct device *dev = component->dev;
+ 	struct device_node *np = dev->of_node;
+ 	struct ab8500 *ab8500 = dev_get_drvdata(dev->parent);
++	struct ab8500_codec_drvdata *drvdata = dev_get_drvdata(dev);
+ 	struct ab8500_codec_platform_data codec_pdata;
+ 	struct snd_soc_dapm_context *dapm;
+ 	int status;
+ 
+ 	dev_dbg(dev, "%s: Enter.\n", __func__);
+ 
++	drvdata->component = component;
++
+ 	ab8500_codec_of_probe(dev, np, &codec_pdata);
+ 
+ 	if (is_ab8500(ab8500)) {
+@@ -2634,6 +2804,10 @@
+ 		      BIT(AB8500_SHORTCIRCONF_HSZCDDIS));
+ 
+ 	status = ab8500_jack_init(component);
++	if (status)
++		return status;
++
++	status = ab8500_vibra_init(component);
+ 	return status;
+ }
+ 
+@@ -2641,7 +2815,17 @@
+ {
+ 	struct ab8500_codec_drvdata *drvdata = dev_get_drvdata(component->dev);
+ 
+-	if (!drvdata || !drvdata->acc_det2)
++	if (!drvdata)
++		return;
++
++	if (drvdata->vibra_input) {
++		WRITE_ONCE(drvdata->vibra_duty, 0);
++		cancel_work_sync(&drvdata->vibra_work);
++		ab8500_vibra_apply(drvdata, 0);
++	}
++	drvdata->component = NULL;
++
++	if (!drvdata->acc_det2)
+ 		return;
+ 
+ 	cancel_delayed_work_sync(&drvdata->plug_work);
+@@ -2681,8 +2865,12 @@
+ 		return -ENOMEM;
+ 	drvdata->dev = &pdev->dev;
+ 	mutex_init(&drvdata->jack_lock);
++	mutex_init(&drvdata->vibra_lock);
+ 	INIT_DELAYED_WORK(&drvdata->plug_work, ab8500_jack_plug_work);
+ 	INIT_DELAYED_WORK(&drvdata->btn_work, ab8500_jack_btn_work);
++	INIT_WORK(&drvdata->vibra_work, ab8500_vibra_work_fn);
++	of_property_read_u32(pdev->dev.of_node, "stericsson,vibra-ff-channel",
++			     &drvdata->vibra_ff_channel);
+ 	dev_set_drvdata(&pdev->dev, drvdata);
+ 
+ 	drvdata->plug_gpio = devm_gpiod_get_optional(&pdev->dev, "plug",
