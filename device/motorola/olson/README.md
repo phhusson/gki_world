@@ -68,6 +68,7 @@ Mainline Linux `6.18.67` bringup on `olson` (XT2000-2, `reteu`, SDM710 / `qcom,s
   - Audio data over LPASS SLIMbus (`slim@62dc0000` / `slimbam@62d84000`, `1fa:6364:0:0` enumerated at `laddr=0x87`, CS47L90 TX ports `BIT(8) | BIT(9)` = `SLIMTX1/2`).
   - QDSP6 APR (`apr_audio_svc`: `q6core`, `q6afe`, `q6asm` with SMMU stream ID `0x1801` from stock DTB, `q6adm`/`q6routing`) + minimal machine driver ([0007-asoc-olson-madera.patch](linux/patches/0007-asoc-olson-madera.patch)).
   - Registers ALSA card `0` (`olson-madera`, `/dev/snd/pcmC0D0c`, 1,874 controls). Verified end-to-end with `Tone Generator 1` (`rms=23172.41`, full-scale sine) and live HPF analog mic capture at 48 kHz / 2 ch / S16_LE (`IN1L` `ac_rms=16.09`, `IN1R` `ac_rms=7.13`, `IN2L` `ac_rms=6.90`, `IN2R` `ac_rms=17.09`).
+- **Earpiece (`cs47l90` `HPOUT2L`)**: Verified live with unmodified upstream `cs47l90` (matches stock `mixer_paths.xml` `handset` path): `SLIMBUS_0_RX Audio Mixer MultiMedia1=1`, `HPOUT2L Input 1=SLIMRX1`, `HPOUT2 Digital Volume=128,128`, `HPOUT2 Digital Switch=1,1`. Both `SLIMRX1` and `HPOUT2L` DAPM widgets power up cleanly and output an audible 660 Hz tone over `/dev/snd/pcmC0D0p`.
 
 ## Sensors (ADSP / Qualcomm SEE)
 
