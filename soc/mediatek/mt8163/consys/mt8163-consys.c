@@ -12,6 +12,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/firmware.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
@@ -21,6 +22,7 @@
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 #if IS_ENABLED(CONFIG_BT)
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
@@ -70,6 +72,7 @@
 
 #define BTIF_LSR_DR		BIT(0)
 #define BTIF_LSR_THRE		BIT(5)
+#define BTIF_IER_RXIEN		BIT(0)
 
 /* STP task indices */
 #define STP_TYPE_BT		0
@@ -96,11 +99,15 @@ struct mt8163_consys {
 	size_t emi_size;
 	void __iomem *emi_virt;
 
+	struct mutex pwr_lock;
 	struct mutex stp_lock;
 	struct task_struct *rx_thread;
+	int btif_irq;
 	bool powered;
 #if IS_ENABLED(CONFIG_BT)
 	struct hci_dev *hdev;
+	struct delayed_work hci_reg_work;
+	int hci_reg_tries;
 	bool bt_on;
 #endif
 
@@ -189,15 +196,39 @@ static bool consys_bt_running(struct mt8163_consys *c)
 #endif
 }
 
+static irqreturn_t consys_btif_irq(int irq, void *dev_id)
+{
+	struct mt8163_consys *c = dev_id;
+
+	/* Mask RX IRQ until rx_thread drains BTIF FIFO (level-triggered). */
+	writel(0, c->btif + BTIF_IER);
+	wake_up(&c->rx_wq);
+	return IRQ_HANDLED;
+}
+
 static int btif_rx_byte(struct mt8163_consys *c, u8 *out, int timeout_ms,
 			bool fast)
 {
 	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
 
-	while (time_before(jiffies, deadline)) {
+	while (!kthread_should_stop() && time_before(jiffies, deadline)) {
 		if (readl(c->btif + BTIF_LSR) & BTIF_LSR_DR) {
 			*out = (u8)(readl(c->btif + BTIF_RBR) & 0xff);
 			return 0;
+		}
+		if (c->btif_irq > 0) {
+			long rem = deadline - jiffies;
+
+			if (rem <= 0)
+				break;
+			writel(BTIF_IER_RXIEN, c->btif + BTIF_IER);
+			wait_event_interruptible_timeout(c->rx_wq,
+							 kthread_should_stop() ||
+							 (readl(c->btif + BTIF_LSR) &
+							  BTIF_LSR_DR),
+							 rem);
+			writel(0, c->btif + BTIF_IER);
+			continue;
 		}
 		if (fast)
 			usleep_range(50, 150);
@@ -245,16 +276,26 @@ static int consys_rx_thread_fn(void *arg)
 		u16 len;
 		int i;
 
-		if (!c->wmt_waiting && !consys_bt_running(c) &&
-		    !(readl(c->btif + BTIF_LSR) & BTIF_LSR_DR)) {
-			wait_event_timeout(c->rx_wq,
-					   kthread_should_stop() ||
-					   c->wmt_waiting ||
-					   consys_bt_running(c) ||
-					   (readl(c->btif + BTIF_LSR) &
-					    BTIF_LSR_DR),
-					   msecs_to_jiffies(1000));
-			continue;
+		if (!(readl(c->btif + BTIF_LSR) & BTIF_LSR_DR)) {
+			if (c->btif_irq > 0) {
+				writel(BTIF_IER_RXIEN, c->btif + BTIF_IER);
+				wait_event_interruptible(c->rx_wq,
+							 kthread_should_stop() ||
+							 (readl(c->btif + BTIF_LSR) &
+							  BTIF_LSR_DR));
+				writel(0, c->btif + BTIF_IER);
+				if (kthread_should_stop())
+					break;
+			} else if (!c->wmt_waiting && !consys_bt_running(c)) {
+				wait_event_timeout(c->rx_wq,
+						   kthread_should_stop() ||
+						   c->wmt_waiting ||
+						   consys_bt_running(c) ||
+						   (readl(c->btif + BTIF_LSR) &
+						    BTIF_LSR_DR),
+						   msecs_to_jiffies(1000));
+				continue;
+			}
 		}
 
 		if (btif_rx_byte(c, &b, 50, c->wmt_waiting) < 0)
@@ -295,8 +336,31 @@ static int consys_rx_thread_fn(void *arg)
 			}
 #if IS_ENABLED(CONFIG_BT)
 		} else if (type == STP_TYPE_BT && c->hdev && len > 1) {
-			struct sk_buff *skb = bt_skb_alloc(len - 1, GFP_KERNEL);
+			struct sk_buff *skb;
 
+			/*
+			 * MT8163 CONSYS firmware supports BT 4.0 LE commands
+			 * (and reports LE Supported + all 29 LE states) but
+			 * leaves octets 25..28 zero in Read Local Supported
+			 * Commands (0x1002), causing Linux to omit LE
+			 * Advertising Report and LE Connection Complete from
+			 * LE Set Event Mask. Fill in the BT 4.0 LE command
+			 * mask when missing.
+			 */
+			if (len == 71 && buf[0] == HCI_EVENT_PKT &&
+			    buf[1] == HCI_EV_CMD_COMPLETE && buf[2] == 68 &&
+			    buf[4] == (HCI_OP_READ_LOCAL_COMMANDS & 0xff) &&
+			    buf[5] == (HCI_OP_READ_LOCAL_COMMANDS >> 8) &&
+			    buf[6] == 0 &&
+			    !(buf[7 + 25] | buf[7 + 26] |
+			      buf[7 + 27] | buf[7 + 28])) {
+				buf[7 + 25] = 0xf7;
+				buf[7 + 26] = 0xff;
+				buf[7 + 27] = 0xff;
+				buf[7 + 28] = 0x7f;
+			}
+
+			skb = bt_skb_alloc(len - 1, GFP_KERNEL);
 			if (skb) {
 				hci_skb_pkt_type(skb) = buf[0];
 				skb_put_data(skb, buf + 1, len - 1);
@@ -565,14 +629,16 @@ static int consys_power_on(struct mt8163_consys *c)
 		return -ENODEV;
 
 	/* 7. Init BTIF PIO + start STP RX thread */
+	if (c->rx_thread) {
+		kthread_stop(c->rx_thread);
+		c->rx_thread = NULL;
+	}
 	consys_btif_init(c);
-	if (!c->rx_thread) {
-		c->rx_thread = kthread_run(consys_rx_thread_fn, c, "mt8163-stp-rx");
-		if (IS_ERR(c->rx_thread)) {
-			ret = PTR_ERR(c->rx_thread);
-			c->rx_thread = NULL;
-			return ret;
-		}
+	c->rx_thread = kthread_run(consys_rx_thread_fn, c, "mt8163-stp-rx");
+	if (IS_ERR(c->rx_thread)) {
+		ret = PTR_ERR(c->rx_thread);
+		c->rx_thread = NULL;
+		return ret;
 	}
 
 	/* 8. WMT RESET handshake */
@@ -657,6 +723,10 @@ static int consys_power_on(struct mt8163_consys *c)
 
 	c->powered = true;
 	dev_info(c->dev, "MT8163 CONSYS powered and patched!\n");
+#if IS_ENABLED(CONFIG_BT)
+	if (!c->hdev)
+		mod_delayed_work(system_wq, &c->hci_reg_work, 0);
+#endif
 	return 0;
 }
 
@@ -666,11 +736,15 @@ static int consys_func_ctrl(struct mt8163_consys *c, u8 subsys, bool on)
 	u8 evt[16];
 	int ret;
 
+	mutex_lock(&c->pwr_lock);
 	ret = consys_power_on(c);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&c->pwr_lock);
 		return ret;
+	}
 
 	ret = wmt_cmd(c, WMT_OP_FUNC_CTRL, param, 2, evt, sizeof(evt), 3000);
+	mutex_unlock(&c->pwr_lock);
 	dev_info(c->dev, "WMT FUNC_CTRL subsys=%u on=%u ret=%d evt=%*ph\n",
 		 subsys, on, ret, max(0, min(ret, 8)), evt);
 	if (ret < 5 || evt[4] != 0x00)
@@ -715,6 +789,22 @@ static int consys_hci_flush(struct hci_dev *hdev)
 	return 0;
 }
 
+static int consys_hci_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
+{
+	struct sk_buff *skb;
+	int err;
+
+	/* MediaTek vendor HCI_SET_BDADDR (OGF 0x3f, OCF 0x001a) */
+	skb = __hci_cmd_sync(hdev, 0xfc1a, 6, bdaddr, HCI_INIT_TIMEOUT);
+	if (IS_ERR(skb)) {
+		err = PTR_ERR(skb);
+		bt_dev_err(hdev, "changing MediaTek BD_ADDR failed (%d)", err);
+		return err;
+	}
+	kfree_skb(skb);
+	return 0;
+}
+
 static int consys_hci_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	struct mt8163_consys *c = hci_get_drvdata(hdev);
@@ -733,14 +823,64 @@ static int consys_hci_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
 	kfree_skb(skb);
 	return ret;
 }
+
+static void consys_hci_reg_work_fn(struct work_struct *work)
+{
+	struct mt8163_consys *c =
+		container_of(work, struct mt8163_consys, hci_reg_work.work);
+	struct hci_dev *hdev;
+
+	if (c->hdev)
+		return;
+
+	/*
+	 * Defer hci_register_dev() until CONSYS firmware is accessible so the
+	 * initial HCI_SETUP power-on succeeds and BlueZ mgmt registers hci0.
+	 */
+	if (!c->powered) {
+		const struct firmware *fw;
+
+		if (firmware_request_nowarn(&fw, "ROMv2_lm_patch_1_1_hdr.bin",
+					    c->dev)) {
+			if (++c->hci_reg_tries < 30)
+				schedule_delayed_work(&c->hci_reg_work,
+						      msecs_to_jiffies(2000));
+			return;
+		}
+		release_firmware(fw);
+	}
+
+	hdev = hci_alloc_dev();
+	if (!hdev)
+		return;
+
+	hdev->bus = HCI_SMD;
+	hci_set_drvdata(hdev, c);
+	hdev->open = consys_hci_open;
+	hdev->close = consys_hci_close;
+	hdev->flush = consys_hci_flush;
+	hdev->send = consys_hci_send_frame;
+	hdev->set_bdaddr = consys_hci_set_bdaddr;
+	hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LOCAL_EXT_FEATURES_PAGE_2);
+	SET_HCIDEV_DEV(hdev, c->dev);
+	if (hci_register_dev(hdev) < 0) {
+		hci_free_dev(hdev);
+		return;
+	}
+	c->hdev = hdev;
+	dev_info(c->dev, "registered Bluetooth %s\n", hdev->name);
+}
 #endif
 
 static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
 			  const char *buf, size_t count)
 {
 	struct mt8163_consys *c = dev_get_drvdata(dev);
-	int ret = consys_power_on(c);
+	int ret;
 
+	mutex_lock(&c->pwr_lock);
+	ret = consys_power_on(c);
+	mutex_unlock(&c->pwr_lock);
 	return ret ? ret : count;
 }
 static DEVICE_ATTR_WO(boot);
@@ -789,6 +929,7 @@ static int mt8163_consys_probe(struct platform_device *pdev)
 	if (!c)
 		return -ENOMEM;
 	c->dev = &pdev->dev;
+	mutex_init(&c->pwr_lock);
 	mutex_init(&c->stp_lock);
 	init_completion(&c->wmt_done);
 	init_waitqueue_head(&c->rx_wq);
@@ -818,32 +959,27 @@ static int mt8163_consys_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, c);
 	g_consys = c;
 
+	c->btif_irq = platform_get_irq_byname_optional(pdev, "btif");
+	if (c->btif_irq > 0) {
+		writel(BIT(31), c->top_infra + INFRA_CG0_CLR);
+		writel(BIT(26), c->top_infra + INFRA_CG1_CLR);
+		writel(0, c->btif + BTIF_IER);
+		ret = devm_request_irq(&pdev->dev, c->btif_irq, consys_btif_irq,
+				       0, "mt8163-btif", c);
+		if (ret) {
+			dev_warn(&pdev->dev, "btif irq %d failed: %d (using polling)\n",
+				 c->btif_irq, ret);
+			c->btif_irq = 0;
+		}
+	}
+
 	ret = sysfs_create_groups(&pdev->dev.kobj, consys_groups);
 	if (ret)
 		return ret;
 
 #if IS_ENABLED(CONFIG_BT)
-	{
-		struct hci_dev *hdev = hci_alloc_dev();
-
-		if (hdev) {
-			hdev->bus = HCI_VIRTUAL;
-			hci_set_drvdata(hdev, c);
-			hdev->open = consys_hci_open;
-			hdev->close = consys_hci_close;
-			hdev->flush = consys_hci_flush;
-			hdev->send = consys_hci_send_frame;
-			hci_set_quirk(hdev,
-				      HCI_QUIRK_BROKEN_LOCAL_EXT_FEATURES_PAGE_2);
-			SET_HCIDEV_DEV(hdev, &pdev->dev);
-			if (hci_register_dev(hdev) < 0) {
-				hci_free_dev(hdev);
-			} else {
-				c->hdev = hdev;
-				dev_info(&pdev->dev, "registered Bluetooth %s\n", hdev->name);
-			}
-		}
-	}
+	INIT_DELAYED_WORK(&c->hci_reg_work, consys_hci_reg_work_fn);
+	schedule_delayed_work(&c->hci_reg_work, msecs_to_jiffies(2000));
 #endif
 
 	dev_info(&pdev->dev, "MT8163 CONSYS driver ready\n");
