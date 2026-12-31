@@ -342,7 +342,12 @@ each one must stand on its own before the next is added:
    for the very first debug output. This is a pure RAM write: the vendor
    bootloader already set up the clocks, panel, DSI/DPU and scanout. U-Boot
    must not initialize the panel, touch the display clocks or re-apply any
-   mode. If the first stage left no framebuffer, fall back to UART or the
+   mode. If there is a known way to dynamically read the vendor
+   bootloader-provided framebuffer/console geometry (address, size, stride,
+   dimensions, or format — e.g. live scanout/SSPP registers such as
+   `qcom,mdp-base` in `simplefb.c`, `/chosen` properties, or `atag,videolfb-*`),
+   use that instead of hardcoding it, and keep static DT values only as a
+   fallback. If the first stage left no framebuffer, fall back to UART or the
    watchdog beacons/RAM markers.
 3. **USB gadget / fastboot** — the control and recovery channel. Never let a
    later feature delay or destabilize this.
