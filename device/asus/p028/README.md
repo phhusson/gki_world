@@ -6,19 +6,21 @@ Mainline Linux `6.18.67` bringup on the Asus ZenPad 10 (`p028` / Z301M, MediaTek
 
 - **Core / Boot / Storage**: 2ndstage U-Boot in `boot` partition (TOPRGU watchdog recovery), 4/4 CPUs online via PSCI + SPM MTCMOS (`0001`, `0018`), eMMC (`11230000.mmc`), SD card (`11240000.mmc`), MT6323 PMIC via PWRAP (regulators + RTC), USB & TCP ADB (`gkiw-adbd`).
 - **Display & GPU**: `1280×800` MIPI-DSI panel ([panel-asus-p028.c](linux/panel-asus-p028.c)) via `mediatek-drm` (`mmsys`, `ovl0`, `rdma0`, `dsi0`, `mipi-tx`, `disp-pwm` backlight), Panfrost Mali-T720 MP2 (`13040000.gpu`, KMS `vkcube` verified on Debian on `userdata`).
-- **Input**: `edt-ft5x06` capacitive touchscreen (`i2c1 @ 0x38`), MT6323 power key (`mt6397-keys`), MT8163 matrix keypad Volume Up / Volume Down ([mt8163-kpd.c](../../soc/mediatek/mt8163/input/mt8163-kpd.c)).
+- **Input**: `edt-ft5x06` capacitive touchscreen (`i2c0 @ 0x38`, sleeps via `drm_panel_follower` on display blank, `0023`), MT6323 power key (`mt6397-keys`), MT8163 matrix keypad Volume Up / Volume Down ([mt8163-kpd.c](../../soc/mediatek/mt8163/input/mt8163-kpd.c)).
 - **Wi-Fi & Bluetooth (MT8163 CONSYS)**:
   - CONSYS WMT/BTIF/EMI bringup ([mt8163-consys.c](../../soc/mediatek/mt8163/consys/mt8163-consys.c)) with IRQ-driven BTIF RX, BlueZ MGMT, and BT 4.0 LE Read Local Supported Commands quirk (`hci0` classic + BLE scan/connect verified).
   - Gen2 AHB Wi-Fi (`mt6739-wifi`, `wlan0`) with 2.4/5 GHz STA + SoftAP, hardirq + CFS `rx_work`, default `PS_PROFILE_FAST_PS`, and **WoWLAN across `deep` suspend** (`FW_OWN`/`DRV_OWN`, `BTIF_SLEEP_EN`, wakes on directed ICMP ping in ~20 ms with 0% loss and 0 spurious wakeups over 60 s).
 - **Audio**: Custom MT8163 ALSA driver ([mt8163-audio.c](../../soc/mediatek/mt8163/audio/mt8163-audio.c)) supporting internal speaker (external amp GPIO), internal microphone, and 3.5 mm headset jack detection + playback/capture.
 - **Cameras**: MT8163 SENINF/CAMSV V4L2 driver ([mt8163-cam.c](../../soc/mediatek/mt8163/camera/mt8163-cam.c)) with clean standard V4L2 capture for both front (`ov2680`) and rear (`ov5670` with 24 MHz XVCLK, `0016`) sensors.
 - **Sensors**: `inv-mpu6050` accel/gyro (`i2c1 @ 0x68`), `af8133j` magnetometer (`i2c1 @ 0x1e`), `al3320a` ambient light (`i2c1 @ 0x1c`).
-- **USB Type-C & Charging**: `rt1711h` TCPCI/TCPM dual-role USB-C with `musb-mtk` + `phy-mtk-tphy` (device & OTG host verified in both orientations), `bq25896` charger (`i2c0 @ 0x6b`) with OTG VBUS boost chaining (`0013`, `0014`).
+- **USB Type-C & Charging**: `rt1711h` TCPCI/TCPM dual-role USB-C with `musb-mtk` + `phy-mtk-tphy` (device & OTG host verified in both orientations; runtime PM gates `univpll`, `clk48m`, `infra_usb`, and `ldo_vusb` when unplugged, `0024`), `bq25896` charger (`i2c0 @ 0x6b`) with OTG VBUS boost chaining (`0013`, `0014`).
 - **DVFS, Power Domains & Suspend-to-RAM**:
   - CPUFreq (`mediatek-cpufreq` `0015`, `600–1300 MHz`, `FAN53555`/`SYM827` `ext_vproc` `1.15–1.30 V`, `schedutil` with zero same-voltage I2C writes) + thermal (`mtk-thermal` + `auxadc`).
-  - `scpsys` MTCMOS power domains (`0019`, `0020`, `mtk-pm-domains`): `DISP/MM`, `MFG`, `VDEC`, `VENC`, `ISP`, and `AUDIO` dynamically power off when idle (`SPM_PWR_STATUS` `0x03effffa` → `0x024fff4a`).
-  - Full S3 `deep` suspend-to-RAM ([mt8163-spm.c](../../soc/mediatek/mt8163/spm/mt8163-spm.c)) via SPM PCM microcode + ATF `PSCI CPU_SUSPEND(0x02010000)` + CPU1–3 MTCMOS hotplug kill (`0018`), waking cleanly on RTC, power key, and Wi-Fi `CONN2AP`.
-  - Blanked-idle wakeup tuning (`CONFIG_RCU_LAZY`, immediate NOHZ tick stop when no cpuidle driver is registered in `0021`, CFS Wi-Fi RX workqueue, event-driven `gkiw-adbd` & `init`): total blanked-idle IRQs reduced from **~200/s** to **10.9/s** across all 4 cores (`arch_timer` **5.4/s**, `11008000.i2c` **0/s**, `gkiw-adbd`/`init` **0 wakeups**).
+  - `scpsys` MTCMOS power domains (`0019`, `0020`, `mtk-pm-domains`): `DISP/MM`, `MFG`, `VDEC`, `VENC`, `ISP`, and `AUDIO` dynamically power off when idle (`SPM_PWR_STATUS` `0x03effffa` → `0x024fff42` blanked), with Panfrost runtime `mmpll` gating (`0022`) and hardware DCM + DRAMC/DDRPHY dynamic clock gating (`PHYCLKDYNGEN`).
+  - Full S3 `deep` suspend-to-RAM and automatic `cpuidle` `SPM-DPIDLE` ([mt8163-spm.c](../../soc/mediatek/mt8163/spm/mt8163-spm.c)) using `mt8163_spm_suspend.bin`:
+    - `deep` suspend via ATF `PSCI CPU_SUSPEND(0x02010000)` + CPU1–3 MTCMOS hotplug kill (`0018`), waking cleanly on RTC, power key, and Wi-Fi `CONN2AP`.
+    - `cpuidle` `SPM-DPIDLE` enters WFI-mode LPDDR3 Self-Refresh + PLL gating automatically on CPU0 when CPU1–3 are offlined and display/GPU/USB/bus masters are idle (`<100 mA @ 4.9 V`, `<0.45 W` blanked with Wi-Fi associated, ~9 ms ICMP ping RTT and 0% loss).
+  - Blanked-idle wakeup tuning (`CONFIG_RCU_LAZY`, `CONFIG_CPU_IDLE`, CFS Wi-Fi RX workqueue, event-driven `gkiw-adbd` & `init`): total blanked-idle IRQs reduced from **~200/s** to **10.9/s** across all 4 cores (`arch_timer` **5.4/s**, `11008000.i2c` **0/s**, `gkiw-adbd`/`init` **0 wakeups**).
 
 ## Building & Firmware
 

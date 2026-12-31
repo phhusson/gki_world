@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * MediaTek MT8163 System Power Manager (SPM) suspend-to-RAM ("deep") driver.
+ * MediaTek MT8163 System Power Manager (SPM) suspend-to-RAM ("deep") and
+ * Deep Idle ("dpidle" cpuidle) driver.
  *
  * Drives the MT8163 SPM PCM sequencer (0x10006000) with the stock suspend
- * microcode ("mt8163_spm_suspend.bin") and coordinates with ATF PSCI
- * CPU_SUSPEND(0x02010000) for full CPU0 + cluster + INFRA + DDRPHY + DRAM
- * S3 sleep.
+ * microcode ("mt8163_spm_suspend.bin") for:
+ *  - Full S3 deep suspend via ATF PSCI CPU_SUSPEND(0x02010000)
+ *  - Active unfrozen Deep Idle (LPDDR3 Self-Refresh + PLL gating in WFI mode)
+ *    via cpuidle when CPU1-3 are offline and display/GPU/USB/bus masters are idle
+ *  - Hardware DCM and DRAMC/DDRPHY dynamic clock gating (mt_dcm_init)
  */
 
 #define pr_fmt(fmt) "mt8163-spm: " fmt
 
 #include <linux/clk.h>
+#include <linux/cpuhotplug.h>
+#include <linux/cpuidle.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -19,14 +24,18 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/psci.h>
 #include <linux/seq_file.h>
+#include <linux/smp.h>
 #include <linux/suspend.h>
+#include <linux/workqueue.h>
 
 #include <asm/barrier.h>
+#include <asm/cpuidle.h>
 #include <asm/sysreg.h>
 
 #define MT8163_TOPCKGEN_BASE		0x10000000UL
@@ -41,16 +50,38 @@
 #define MT8163_PWRAP_SIZE		0x1000UL
 #define MT8163_MCUCFG_BASE		0x10200000UL
 #define MT8163_MCUCFG_SIZE		0x1000UL
+#define MT8163_GICD_BASE		0x10221000UL
+#define MT8163_GICD_SIZE		0x1000UL
+#define MT8163_UART0_BASE		0x11002000UL
+#define MT8163_UART0_SIZE		0x1000UL
 
-/* Hardware DCM register offsets (matching stock MT8163 mt_dcm_init) */
+/* Hardware DCM & clock-gate status register offsets */
 #define TOPCKGEN_CLK_CFG_0		0x040
 #define INFRA_TOP_DCMCTL		0x010
 #define INFRA_BUS_DCM_CTRL		0x070
 #define PERI_BUS_DCM_CTRL		0x074
 #define MEM_DCM_CTRL			0x078
 #define DFS_MEM_DCM_CTRL		0x07c
+#define INFRA_CG0_STA			0x090
+#define INFRA_CG1_STA			0x094
 #define DRAMC_PD_CTRL			0x1dc
 #define DRAMC_CLKCTRL			0x828
+
+/* Active-low INFRA CG masks that must be gated (bit == 1) before dpidle */
+#define INFRA_CG0_DPIDLE_MASK		(BIT(7) | BIT(11) | BIT(12) | BIT(13) | BIT(26))
+#define INFRA_CG1_DPIDLE_MASK		(BIT(1) | BIT(2) | BIT(4) | BIT(6) | BIT(25))
+
+/* GIC Distributor offsets */
+#define GICD_ISENABLER			0x100
+#define GICD_ICENABLER			0x180
+#define GICD_ISPENDR			0x200
+#define GICD_NUM_WORDS			9
+#define SPM_IRQ0_GICD_WORD		6 /* INTID 32 + 163 = 195 -> word 6, bit 3 */
+#define SPM_IRQ0_GICD_BIT		BIT(3)
+
+/* UART0 sleep handshake registers */
+#define UART_SLEEP_REQ			0x0b4
+#define UART_SLEEP_ACK			0x0b8
 
 /* SPM register offsets */
 #define SPM_POWERON_CONFIG_EN		0x000
@@ -100,15 +131,22 @@
 
 #define SPM_PROJECT_CODE		0x0b160000U
 #define SPM_PCM_FSM_IDLE		0x00048490U
-#define SPM_CPU123_PWR_MASK		0x00001c00U /* bits 10..12 */
+#define SPM_CPU123_PWR_MASK		0x00001c00U /* bits 10..12: CA7_CPU1..3 */
+/* DISP(3), MFG(4), ISP(5), VDEC(7), VENC(21), MFG_ASYNC(23), AUDIO(24) */
+#define SPM_DPIDLE_SUBSYS_PWR_MASK	0x01a000b8U
 
 /* PCM_FLAGS bits */
 #define SPM_FLAG_CPU_PDN_DIS		BIT(0)
 #define SPM_FLAG_INFRA_PDN_DIS		BIT(1)
 #define SPM_FLAG_DDRPHY_PDN_DIS		BIT(2)
 #define SPM_FLAG_DEFAULT		0x01000038U /* full S3 deep sleep */
+#define SPM_DPIDLE_FLAGS_DEFAULT	(SPM_FLAG_DEFAULT | SPM_FLAG_CPU_PDN_DIS)
 
-/* Default wakeup sources: PCM timer (SPM_MERGE), KP, CONN2AP, EINT, CONN_WDT, MD32_SPM, USB, ALL_MD32 */
+/*
+ * Default wakeup sources: PCM_TIMER(0), SPM_MERGE(1), KP(2), CONN2AP(5),
+ * EINT/PMIC/RTC(6), CONN_WDT(7), MD32_SPM(10), USB_CD(14), USB_PDN(15),
+ * ALL_MD32(28).
+ */
 #define SPM_WAKE_SRC_DEFAULT		0x1000c4e7U
 
 /* TOPRGU watchdog registers */
@@ -133,6 +171,12 @@
 #define MT8163_SPM_FW_NAME		"mt8163_spm_suspend.bin"
 #define MT8163_SPM_FW_MAX_BYTES		8192
 
+/* Arch timer runs at 13 MHz on MT8163 */
+#define MT8163_ARCH_TIMER_HZ		13000000ULL
+#define MT8163_DPIDLE_MIN_US		3000U
+#define MT8163_DPIDLE_MARGIN_US		500U
+#define MT8163_DPIDLE_MAX_MS		10000U
+
 struct mt8163_spm_wake_status {
 	u32 assert_pc;
 	u32 r12;
@@ -155,8 +199,14 @@ struct mt8163_spm {
 	void __iomem *wdt_base;
 	void __iomem *pwrap_base;
 	void __iomem *mcucfg_base;
+	void __iomem *gicd_base;
+	void __iomem *uart0_base;
+
+	struct mutex scp_lock;
 	struct clk *scp_clk;
-	bool scp_clk_enabled;
+	bool suspend_scp_held;
+	bool dpidle_scp_held;
+	bool dpidle_ready;
 	int irq;
 
 	void *pcm_buf;
@@ -168,6 +218,14 @@ struct mt8163_spm {
 	u32 wake_src;
 	u32 timer_sec;
 	u32 pause_wdt;
+
+	u32 dpidle_enable;
+	u32 dpidle_flags;
+	u32 dpidle_wake_src;
+	u64 dpidle_count;
+	u64 dpidle_total_ticks;
+	struct mt8163_spm_wake_status last_dpidle;
+	struct delayed_work dpidle_prep_work;
 
 	u64 suspend_count;
 	struct mt8163_spm_wake_status last_wake;
@@ -236,7 +294,7 @@ static int mt8163_spm_hw_init(struct mt8163_spm *spm)
 
 static void mt8163_spm_load_pwrap_phase1(struct mt8163_spm *spm)
 {
-	/* Stock MT8163 PMIC_WRAP_PHASE_SUSPEND command table (MT6323) */
+	/* Stock MT8163 PMIC_WRAP_PHASE_SUSPEND/DEEPIDLE command table (MT6323) */
 	static const u32 phase1[8][2] = {
 		{ 0x04b4, 0x0001 },
 		{ 0x04b4, 0x0000 },
@@ -257,117 +315,6 @@ static void mt8163_spm_load_pwrap_phase1(struct mt8163_spm *spm)
 		writel(phase1[i][1], spm->pwrap_base + PWRAP_DVFS_WDATA0 + i * 8);
 	}
 	wmb();
-}
-
-static int mt8163_spm_load_firmware(struct mt8163_spm *spm)
-{
-	const struct firmware *fw;
-	int ret;
-
-	if (spm->fw_loaded)
-		return 0;
-
-	ret = request_firmware(&fw, MT8163_SPM_FW_NAME, &spm->pdev->dev);
-	if (ret) {
-		pr_err("failed to load %s (%d)\n", MT8163_SPM_FW_NAME, ret);
-		return ret;
-	}
-
-	if (fw->size == 0 || (fw->size % 4) != 0 ||
-	    fw->size > MT8163_SPM_FW_MAX_BYTES) {
-		pr_err("invalid firmware size %zu\n", fw->size);
-		release_firmware(fw);
-		return -EINVAL;
-	}
-
-	if (!spm->pcm_buf) {
-		spm->pcm_buf = dma_alloc_coherent(&spm->pdev->dev,
-						  MT8163_SPM_FW_MAX_BYTES,
-						  &spm->pcm_dma, GFP_KERNEL);
-		if (!spm->pcm_buf) {
-			release_firmware(fw);
-			return -ENOMEM;
-		}
-		if (spm->pcm_dma > U32_MAX) {
-			pr_err("PCM DMA addr %pad exceeds 32-bit\n",
-			       &spm->pcm_dma);
-			dma_free_coherent(&spm->pdev->dev,
-					  MT8163_SPM_FW_MAX_BYTES,
-					  spm->pcm_buf, spm->pcm_dma);
-			spm->pcm_buf = NULL;
-			release_firmware(fw);
-			return -EOVERFLOW;
-		}
-	}
-
-	memcpy(spm->pcm_buf, fw->data, fw->size);
-	wmb();
-	spm->pcm_words = fw->size / 4;
-	spm->fw_loaded = true;
-	release_firmware(fw);
-
-	pr_info("loaded %s (%u words @ dma %pad)\n",
-		MT8163_SPM_FW_NAME, spm->pcm_words, &spm->pcm_dma);
-	return 0;
-}
-
-static int mt8163_spm_enter_dormant(struct mt8163_spm *spm)
-{
-	u32 intpol[MCUCFG_INTPOL_REGS];
-	u64 cntp_ctl, cntp_tval, cntv_ctl, cntv_tval;
-	int i, ret;
-
-	/*
-	 * syscore_suspend() already invoked cpu_pm_enter() and
-	 * cpu_cluster_pm_enter() (saving GIC CPU/dist & cntkctl_el1).
-	 * Save MT8163 sysirq polarity registers and stop generic timers.
-	 */
-	for (i = 0; i < MCUCFG_INTPOL_REGS; i++)
-		intpol[i] = readl(spm->mcucfg_base + MCUCFG_INTPOL_BASE + i * 4);
-
-	cntp_ctl = read_sysreg(cntp_ctl_el0);
-	cntp_tval = read_sysreg(cntp_tval_el0);
-	cntv_ctl = read_sysreg(cntv_ctl_el0);
-	cntv_tval = read_sysreg(cntv_tval_el0);
-
-	write_sysreg(0, cntp_ctl_el0);
-	write_sysreg(0, cntv_ctl_el0);
-	isb();
-
-	ret = psci_cpu_suspend_enter(MT8163_PSCI_CLUSTER_PDN);
-
-	for (i = 0; i < MCUCFG_INTPOL_REGS; i++)
-		writel(intpol[i], spm->mcucfg_base + MCUCFG_INTPOL_BASE + i * 4);
-
-	write_sysreg(cntp_tval, cntp_tval_el0);
-	write_sysreg(cntp_ctl, cntp_ctl_el0);
-	write_sysreg(cntv_tval, cntv_tval_el0);
-	write_sysreg(cntv_ctl, cntv_ctl_el0);
-	isb();
-
-	return ret;
-}
-
-static int mt8163_spm_begin(suspend_state_t state)
-{
-	struct mt8163_spm *spm = g_spm;
-	int ret;
-
-	if (state != PM_SUSPEND_MEM)
-		return 0;
-
-	ret = mt8163_spm_load_firmware(spm);
-	if (ret)
-		return ret;
-
-	if (spm->scp_clk && !spm->scp_clk_enabled) {
-		ret = clk_prepare_enable(spm->scp_clk);
-		if (ret)
-			return ret;
-		spm->scp_clk_enabled = true;
-	}
-
-	return 0;
 }
 
 static void mt8163_dcm_enable(struct mt8163_spm *spm)
@@ -418,29 +365,250 @@ static void mt8163_dcm_enable(struct mt8163_spm *spm)
 		writel(val | BIT(31), spm->infracfg_base + DFS_MEM_DCM_CTRL);
 }
 
+static int mt8163_spm_load_firmware_locked(struct mt8163_spm *spm)
+{
+	const struct firmware *fw;
+	int ret;
+
+	if (spm->fw_loaded)
+		return 0;
+
+	ret = request_firmware(&fw, MT8163_SPM_FW_NAME, &spm->pdev->dev);
+	if (ret) {
+		pr_err("failed to load %s (%d)\n", MT8163_SPM_FW_NAME, ret);
+		return ret;
+	}
+
+	if (fw->size == 0 || (fw->size % 4) != 0 ||
+	    fw->size > MT8163_SPM_FW_MAX_BYTES) {
+		pr_err("invalid firmware size %zu\n", fw->size);
+		release_firmware(fw);
+		return -EINVAL;
+	}
+
+	if (!spm->pcm_buf) {
+		spm->pcm_buf = dma_alloc_coherent(&spm->pdev->dev,
+						  MT8163_SPM_FW_MAX_BYTES,
+						  &spm->pcm_dma, GFP_KERNEL);
+		if (!spm->pcm_buf) {
+			release_firmware(fw);
+			return -ENOMEM;
+		}
+		if (spm->pcm_dma > U32_MAX) {
+			pr_err("PCM DMA addr %pad exceeds 32-bit\n",
+			       &spm->pcm_dma);
+			dma_free_coherent(&spm->pdev->dev,
+					  MT8163_SPM_FW_MAX_BYTES,
+					  spm->pcm_buf, spm->pcm_dma);
+			spm->pcm_buf = NULL;
+			release_firmware(fw);
+			return -EOVERFLOW;
+		}
+	}
+
+	memcpy(spm->pcm_buf, fw->data, fw->size);
+	wmb();
+	spm->pcm_words = fw->size / 4;
+	WRITE_ONCE(spm->fw_loaded, true);
+	release_firmware(fw);
+
+	pr_info("loaded %s (%u words @ dma %pad)\n",
+		MT8163_SPM_FW_NAME, spm->pcm_words, &spm->pcm_dma);
+	return 0;
+}
+
+static void mt8163_spm_program_pcm(struct mt8163_spm *spm, u32 flags,
+				   u32 wake_src, u32 timer_val,
+				   u32 wdt_margin_ticks, u32 wdt_mode_bits)
+{
+	u32 con0, con1;
+	int i;
+
+	spm_write(spm, SPM_PCM_CON0, SPM_PROJECT_CODE | 0x0008);
+	con1 = spm_read(spm, SPM_PCM_CON1) & 0x300;
+	spm_write(spm, SPM_PCM_CON1, con1 | SPM_PROJECT_CODE | 0x5c48);
+
+	/* __spm_kick_im_to_fetch */
+	spm_write(spm, SPM_PCM_IM_PTR, lower_32_bits(spm->pcm_dma));
+	spm_write(spm, SPM_PCM_IM_LEN, spm->pcm_words - 1);
+	con0 = spm_read(spm, SPM_PCM_CON0) & ~0x3U;
+	spm_write(spm, SPM_PCM_CON0, con0 | SPM_PROJECT_CODE | 0x2);
+	spm_write(spm, SPM_PCM_CON0, con0 | SPM_PROJECT_CODE | 0x0);
+
+	/* __spm_init_pcm_register */
+	spm_write(spm, SPM_PCM_REG_DATA_INI, spm_read(spm, SPM_POWER_ON_VAL0));
+	spm_write(spm, SPM_PCM_PWR_IO_EN, 0x10000);
+	spm_write(spm, SPM_PCM_PWR_IO_EN, 0x0);
+	spm_write(spm, SPM_PCM_REG_DATA_INI, spm_read(spm, SPM_POWER_ON_VAL1));
+	spm_write(spm, SPM_PCM_PWR_IO_EN, 0x800000);
+	spm_write(spm, SPM_PCM_PWR_IO_EN, 0x0);
+
+	/* __spm_init_event_vector (pcm_suspend_v00.04_mt8163_20151222_v8) */
+	spm_write(spm, SPM_PCM_EVENT_VECTOR0, 0x0000002b);
+	spm_write(spm, SPM_PCM_EVENT_VECTOR1, 0x003b002c);
+	spm_write(spm, SPM_PCM_EVENT_VECTOR2, 0x007f003e);
+	spm_write(spm, SPM_PCM_EVENT_VECTOR3, 0x00c7003f);
+	spm_write(spm, SPM_PCM_EVENT_VECTOR4, 0x0);
+	spm_write(spm, SPM_PCM_EVENT_VECTOR5, 0x0);
+	spm_write(spm, SPM_PCM_EVENT_VECTOR6, 0x0);
+	spm_write(spm, SPM_PCM_EVENT_VECTOR7, 0x0);
+
+	/* __spm_set_power_control */
+	spm_write(spm, SPM_AP_STANBY_CON,
+		  (spm_read(spm, SPM_AP_STANBY_CON) & BIT(25)) | 0x00a30010);
+	spm_write(spm, SPM_PCM_SRC_REQ, 0x0);
+	spm_write(spm, SPM_SLEEP_TWAM_CON, 0x1f);
+	for (i = 0; i < 8; i++)
+		spm_write(spm, SPM_SLEEP_WAKEUP_EVENT_EXT0 + i * 4, 0x1);
+
+	/* __spm_set_wakeup_event */
+	spm_write(spm, SPM_PCM_TIMER_VAL, timer_val);
+	spm_write(spm, SPM_PCM_CON1,
+		  spm_read(spm, SPM_PCM_CON1) | SPM_PROJECT_CODE | 0x0020);
+	spm_write(spm, SPM_SLEEP_WAKEUP_EVENT_MASK, ~wake_src);
+	spm_write(spm, SPM_SLEEP_ISR_MASK,
+		  (spm_read(spm, SPM_SLEEP_ISR_MASK) & 0x4) | 0xfe00);
+
+	/* Arm PCM WDT */
+	con1 = spm_read(spm, SPM_PCM_CON1) & ~0x300U;
+	spm_write(spm, SPM_PCM_CON1, con1 | SPM_PROJECT_CODE);
+	spm_write(spm, SPM_PCM_WDT_TIMER_VAL, timer_val + wdt_margin_ticks);
+	spm_write(spm, SPM_PCM_CON1, con1 | SPM_PROJECT_CODE | wdt_mode_bits);
+	spm_write(spm, SPM_PCM_WDT_LATCH, 0x0);
+
+	/* Clear any stale ISR before kicking PCM */
+	spm_write(spm, SPM_SLEEP_ISR_STATUS, 0xff);
+	spm_write(spm, SPM_PCM_SW_INT_CLEAR, 0xff);
+
+	/* __spm_kick_pcm_to_run */
+	spm_write(spm, SPM_PCM_MAS_PAUSE_MASK, 0xffffffffU);
+	spm_write(spm, SPM_PCM_REG_DATA_INI, 0x0);
+	spm_write(spm, SPM_CLK_CON, spm_read(spm, SPM_CLK_CON) & ~BIT(14));
+	spm_write(spm, SPM_PCM_FLAGS, flags);
+	spm_write(spm, SPM_PCM_RSV_CON, 0x0);
+	spm_write(spm, SPM_CLK_CON, spm_read(spm, SPM_CLK_CON) | BIT(5));
+	spm_write(spm, SPM_PCM_PWR_IO_EN, 0x81);
+	con0 = spm_read(spm, SPM_PCM_CON0) & ~0x3U;
+	spm_write(spm, SPM_PCM_CON0, con0 | SPM_PROJECT_CODE | 0x1);
+	spm_write(spm, SPM_PCM_CON0, con0 | SPM_PROJECT_CODE | 0x0);
+}
+
+static void mt8163_spm_finish_pcm(struct mt8163_spm *spm,
+				  struct mt8163_spm_wake_status *wake,
+				  int dormant_ret)
+{
+	wake->assert_pc = spm_read(spm, SPM_PCM_REG_DATA_INI);
+	wake->r12 = spm_read(spm, SPM_PCM_REG12_DATA);
+	wake->raw_sta = spm_read(spm, SPM_SLEEP_ISR_RAW_STA);
+	wake->r13 = spm_read(spm, SPM_PCM_REG13_DATA);
+	wake->timer_out = spm_read(spm, SPM_PCM_TIMER_OUT);
+	wake->debug_flag = spm_read(spm, SPM_PCM_WDT_LATCH_0);
+	wake->event_reg = spm_read(spm, SPM_PCM_EVENT_REG_STA);
+	wake->isr = spm_read(spm, SPM_SLEEP_ISR_STATUS);
+	wake->fsm_sta = spm_read(spm, SPM_PCM_FSM_STA);
+	wake->dormant_ret = dormant_ret;
+
+	/* Disable PCM WDT */
+	spm_write(spm, SPM_PCM_CON1,
+		  (spm_read(spm, SPM_PCM_CON1) & 0xf4e9feffU) | SPM_PROJECT_CODE);
+
+	/* __spm_clean_after_wakeup */
+	spm_write(spm, SPM_PCM_PWR_IO_EN, 0x0);
+	spm_write(spm, SPM_SLEEP_CPU_WAKEUP_EVENT, 0x0);
+	spm_write(spm, SPM_PCM_CON1,
+		  (spm_read(spm, SPM_PCM_CON1) & 0xf4e9ffdfU) | SPM_PROJECT_CODE);
+	spm_write(spm, SPM_SLEEP_WAKEUP_EVENT_MASK, 0xffffffffU);
+	spm_write(spm, SPM_SLEEP_ISR_MASK,
+		  spm_read(spm, SPM_SLEEP_ISR_MASK) | 0xff08);
+	spm_write(spm, SPM_SLEEP_ISR_STATUS, 0x8);
+	spm_write(spm, SPM_PCM_SW_INT_CLEAR, 0xff);
+}
+
+static int mt8163_spm_enter_dormant(struct mt8163_spm *spm)
+{
+	u32 intpol[MCUCFG_INTPOL_REGS];
+	u64 cntp_ctl, cntp_tval, cntv_ctl, cntv_tval;
+	int i, ret;
+
+	for (i = 0; i < MCUCFG_INTPOL_REGS; i++)
+		intpol[i] = readl(spm->mcucfg_base + MCUCFG_INTPOL_BASE + i * 4);
+
+	cntp_ctl = read_sysreg(cntp_ctl_el0);
+	cntp_tval = read_sysreg(cntp_tval_el0);
+	cntv_ctl = read_sysreg(cntv_ctl_el0);
+	cntv_tval = read_sysreg(cntv_tval_el0);
+
+	write_sysreg(0, cntp_ctl_el0);
+	write_sysreg(0, cntv_ctl_el0);
+	isb();
+
+	ret = psci_cpu_suspend_enter(MT8163_PSCI_CLUSTER_PDN);
+
+	for (i = 0; i < MCUCFG_INTPOL_REGS; i++)
+		writel(intpol[i], spm->mcucfg_base + MCUCFG_INTPOL_BASE + i * 4);
+
+	write_sysreg(cntp_tval, cntp_tval_el0);
+	write_sysreg(cntp_ctl, cntp_ctl_el0);
+	write_sysreg(cntv_tval, cntv_tval_el0);
+	write_sysreg(cntv_ctl, cntv_ctl_el0);
+	isb();
+
+	return ret;
+}
+
+static int mt8163_spm_begin(suspend_state_t state)
+{
+	struct mt8163_spm *spm = g_spm;
+	int ret;
+
+	if (state != PM_SUSPEND_MEM)
+		return 0;
+
+	mutex_lock(&spm->scp_lock);
+	ret = mt8163_spm_load_firmware_locked(spm);
+	if (ret)
+		goto out_unlock;
+
+	if (spm->scp_clk && !spm->suspend_scp_held) {
+		ret = clk_prepare_enable(spm->scp_clk);
+		if (ret)
+			goto out_unlock;
+		spm->suspend_scp_held = true;
+	}
+
+out_unlock:
+	mutex_unlock(&spm->scp_lock);
+	return ret;
+}
+
 static void mt8163_spm_end(void)
 {
 	struct mt8163_spm *spm = g_spm;
 
-	if (spm)
-		mt8163_dcm_enable(spm);
-	if (spm && spm->scp_clk_enabled) {
+	if (!spm)
+		return;
+
+	mt8163_dcm_enable(spm);
+
+	mutex_lock(&spm->scp_lock);
+	if (spm->suspend_scp_held) {
 		clk_disable_unprepare(spm->scp_clk);
-		spm->scp_clk_enabled = false;
+		spm->suspend_scp_held = false;
 	}
+	mutex_unlock(&spm->scp_lock);
 }
 
 static int mt8163_spm_enter(suspend_state_t state)
 {
 	struct mt8163_spm *spm = g_spm;
-	u32 pwr, pwr2, con0, con1, timer_val, wdt_mode = 0;
+	u32 pwr, pwr2, timer_val, wdt_mode = 0;
 	u32 flags = spm->pcm_flags;
-	int i, ret = 0;
+	int ret = 0;
 
 	if (state != PM_SUSPEND_MEM)
 		return -EINVAL;
 
-	if (!spm->fw_loaded)
+	if (!READ_ONCE(spm->fw_loaded))
 		return -ENOENT;
 
 	pwr = spm_read(spm, SPM_PWR_STATUS);
@@ -462,79 +630,16 @@ static int mt8163_spm_enter(suspend_state_t state)
 	}
 
 	mt8163_spm_load_pwrap_phase1(spm);
-
 	spm_write(spm, SPM_POWERON_CONFIG_EN, SPM_PROJECT_CODE | 0x1);
 	spm_write(spm, SPM_CLK_SETTLE, 0x80);
 
-	/* __spm_reset_and_init_pcm */
 	ret = mt8163_spm_reset_pcm(spm);
 	if (ret)
 		goto restore_wdt;
 
-	spm_write(spm, SPM_PCM_CON0, SPM_PROJECT_CODE | 0x0008);
-	con1 = spm_read(spm, SPM_PCM_CON1) & 0x300;
-	spm_write(spm, SPM_PCM_CON1, con1 | SPM_PROJECT_CODE | 0x5c48);
-
-	/* __spm_kick_im_to_fetch */
-	spm_write(spm, SPM_PCM_IM_PTR, lower_32_bits(spm->pcm_dma));
-	spm_write(spm, SPM_PCM_IM_LEN, spm->pcm_words - 1);
-	con0 = spm_read(spm, SPM_PCM_CON0) & ~0x3U;
-	spm_write(spm, SPM_PCM_CON0, con0 | SPM_PROJECT_CODE | 0x2);
-	spm_write(spm, SPM_PCM_CON0, con0 | SPM_PROJECT_CODE | 0x0);
-
-	/* __spm_init_pcm_register */
-	spm_write(spm, SPM_PCM_REG_DATA_INI, spm_read(spm, SPM_POWER_ON_VAL0));
-	spm_write(spm, SPM_PCM_PWR_IO_EN, 0x10000);
-	spm_write(spm, SPM_PCM_PWR_IO_EN, 0x0);
-	spm_write(spm, SPM_PCM_REG_DATA_INI, spm_read(spm, SPM_POWER_ON_VAL1));
-	spm_write(spm, SPM_PCM_PWR_IO_EN, 0x800000);
-	spm_write(spm, SPM_PCM_PWR_IO_EN, 0x0);
-
-	/* __spm_init_event_vector (MT8163 pcm_suspend_v00.04_mt8163_20151222_v8) */
-	spm_write(spm, SPM_PCM_EVENT_VECTOR0, 0x0000002b);
-	spm_write(spm, SPM_PCM_EVENT_VECTOR1, 0x003b002c);
-	spm_write(spm, SPM_PCM_EVENT_VECTOR2, 0x007f003e);
-	spm_write(spm, SPM_PCM_EVENT_VECTOR3, 0x00c7003f);
-	spm_write(spm, SPM_PCM_EVENT_VECTOR4, 0x0);
-	spm_write(spm, SPM_PCM_EVENT_VECTOR5, 0x0);
-	spm_write(spm, SPM_PCM_EVENT_VECTOR6, 0x0);
-	spm_write(spm, SPM_PCM_EVENT_VECTOR7, 0x0);
-
-	/* __spm_set_power_control */
-	spm_write(spm, SPM_AP_STANBY_CON,
-		  (spm_read(spm, SPM_AP_STANBY_CON) & BIT(25)) | 0x00a30010);
-	spm_write(spm, SPM_PCM_SRC_REQ, 0x0);
-	spm_write(spm, SPM_SLEEP_TWAM_CON, 0x1f);
-	for (i = 0; i < 8; i++)
-		spm_write(spm, SPM_SLEEP_WAKEUP_EVENT_EXT0 + i * 4, 0x1);
-
-	/* __spm_set_wakeup_event */
 	timer_val = spm->timer_sec ? spm->timer_sec * 32768U : 0x0a8c0000U;
-	spm_write(spm, SPM_PCM_TIMER_VAL, timer_val);
-	spm_write(spm, SPM_PCM_CON1,
-		  spm_read(spm, SPM_PCM_CON1) | SPM_PROJECT_CODE | 0x0020);
-	spm_write(spm, SPM_SLEEP_WAKEUP_EVENT_MASK, ~spm->wake_src);
-	spm_write(spm, SPM_SLEEP_ISR_MASK,
-		  (spm_read(spm, SPM_SLEEP_ISR_MASK) & 0x4) | 0xfe00);
-
-	/* Arm PCM WDT (30s past PCM timer) */
-	con1 = spm_read(spm, SPM_PCM_CON1) & ~0x300U;
-	spm_write(spm, SPM_PCM_CON1, con1 | SPM_PROJECT_CODE);
-	spm_write(spm, SPM_PCM_WDT_TIMER_VAL, timer_val + 0xf0000U);
-	spm_write(spm, SPM_PCM_CON1, con1 | SPM_PROJECT_CODE | 0x100);
-	spm_write(spm, SPM_PCM_WDT_LATCH, 0x0);
-
-	/* __spm_kick_pcm_to_run */
-	spm_write(spm, SPM_PCM_MAS_PAUSE_MASK, 0xffffffffU);
-	spm_write(spm, SPM_PCM_REG_DATA_INI, 0x0);
-	spm_write(spm, SPM_CLK_CON, spm_read(spm, SPM_CLK_CON) & ~BIT(14));
-	spm_write(spm, SPM_PCM_FLAGS, flags);
-	spm_write(spm, SPM_PCM_RSV_CON, 0x0);
-	spm_write(spm, SPM_CLK_CON, spm_read(spm, SPM_CLK_CON) | BIT(5));
-	spm_write(spm, SPM_PCM_PWR_IO_EN, 0x81);
-	con0 = spm_read(spm, SPM_PCM_CON0) & ~0x3U;
-	spm_write(spm, SPM_PCM_CON0, con0 | SPM_PROJECT_CODE | 0x1);
-	spm_write(spm, SPM_PCM_CON0, con0 | SPM_PROJECT_CODE | 0x0);
+	mt8163_spm_program_pcm(spm, flags, spm->wake_src, timer_val,
+			       0xf0000U, 0x100U);
 
 	/* Enter WFI (Mode 1) or PSCI cluster power-down (Mode 2) */
 	if (flags & SPM_FLAG_CPU_PDN_DIS) {
@@ -551,33 +656,8 @@ static int mt8163_spm_enter(suspend_state_t state)
 		ret = mt8163_spm_enter_dormant(spm);
 	}
 
-	/* Capture wakeup status (__spm_get_wakeup_status) */
-	spm->last_wake.assert_pc = spm_read(spm, SPM_PCM_REG_DATA_INI);
-	spm->last_wake.r12 = spm_read(spm, SPM_PCM_REG12_DATA);
-	spm->last_wake.raw_sta = spm_read(spm, SPM_SLEEP_ISR_RAW_STA);
-	spm->last_wake.r13 = spm_read(spm, SPM_PCM_REG13_DATA);
-	spm->last_wake.timer_out = spm_read(spm, SPM_PCM_TIMER_OUT);
-	spm->last_wake.debug_flag = spm_read(spm, SPM_PCM_WDT_LATCH_0);
-	spm->last_wake.event_reg = spm_read(spm, SPM_PCM_EVENT_REG_STA);
-	spm->last_wake.isr = spm_read(spm, SPM_SLEEP_ISR_STATUS);
-	spm->last_wake.fsm_sta = spm_read(spm, SPM_PCM_FSM_STA);
-	spm->last_wake.dormant_ret = ret;
+	mt8163_spm_finish_pcm(spm, &spm->last_wake, ret);
 	spm->suspend_count++;
-
-	/* Disable PCM WDT */
-	spm_write(spm, SPM_PCM_CON1,
-		  (spm_read(spm, SPM_PCM_CON1) & 0xf4e9feffU) | SPM_PROJECT_CODE);
-
-	/* __spm_clean_after_wakeup */
-	spm_write(spm, SPM_PCM_PWR_IO_EN, 0x0);
-	spm_write(spm, SPM_SLEEP_CPU_WAKEUP_EVENT, 0x0);
-	spm_write(spm, SPM_PCM_CON1,
-		  (spm_read(spm, SPM_PCM_CON1) & 0xf4e9ffdfU) | SPM_PROJECT_CODE);
-	spm_write(spm, SPM_SLEEP_WAKEUP_EVENT_MASK, 0xffffffffU);
-	spm_write(spm, SPM_SLEEP_ISR_MASK,
-		  spm_read(spm, SPM_SLEEP_ISR_MASK) | 0xff08);
-	spm_write(spm, SPM_SLEEP_ISR_STATUS, 0x8);
-	spm_write(spm, SPM_PCM_SW_INT_CLEAR, 0xff);
 
 	pr_info("woke up: r12=0x%08x raw=0x%08x r13=0x%08x timer=%u dbg=0x%08x isr=0x%08x pc=0x%08x fsm=0x%08x dormant=%d\n",
 		spm->last_wake.r12, spm->last_wake.raw_sta,
@@ -605,12 +685,298 @@ static const struct platform_suspend_ops mt8163_spm_suspend_ops = {
 	.end = mt8163_spm_end,
 };
 
+#ifdef CONFIG_CPU_IDLE
+static void mt8163_spm_noop(void *info)
+{
+}
+
+static void mt8163_spm_dpidle_prep_work(struct work_struct *work)
+{
+	struct mt8163_spm *spm =
+		container_of(work, struct mt8163_spm, dpidle_prep_work.work);
+	bool want = READ_ONCE(spm->dpidle_enable) && num_online_cpus() == 1;
+	int ret;
+
+	mutex_lock(&spm->scp_lock);
+	if (want && !spm->dpidle_scp_held) {
+		ret = mt8163_spm_load_firmware_locked(spm);
+		if (ret)
+			goto out_unlock;
+		if (spm->scp_clk) {
+			ret = clk_prepare_enable(spm->scp_clk);
+			if (ret)
+				goto out_unlock;
+		}
+		spm->dpidle_scp_held = true;
+		WRITE_ONCE(spm->dpidle_ready, true);
+	} else if (!want && spm->dpidle_scp_held) {
+		WRITE_ONCE(spm->dpidle_ready, false);
+		/* Ensure CPU0 has exited any in-flight dpidle before gating scp_clk */
+		smp_call_function_single(0, mt8163_spm_noop, NULL, 1);
+		if (spm->scp_clk)
+			clk_disable_unprepare(spm->scp_clk);
+		spm->dpidle_scp_held = false;
+	}
+out_unlock:
+	mutex_unlock(&spm->scp_lock);
+}
+
+static int mt8163_spm_cpu_online(unsigned int cpu)
+{
+	struct mt8163_spm *spm = g_spm;
+
+	if (spm) {
+		WRITE_ONCE(spm->dpidle_ready, false);
+		mod_delayed_work(system_wq, &spm->dpidle_prep_work, 0);
+	}
+	return 0;
+}
+
+static int mt8163_spm_cpu_offline(unsigned int cpu)
+{
+	struct mt8163_spm *spm = g_spm;
+
+	if (spm && READ_ONCE(spm->dpidle_enable))
+		mod_delayed_work(system_wq, &spm->dpidle_prep_work,
+				 msecs_to_jiffies(50));
+	return 0;
+}
+
+static bool mt8163_spm_dpidle_hw_idle(struct mt8163_spm *spm)
+{
+	u32 pwr, pwr2, cg0, cg1;
+
+	pwr = spm_read(spm, SPM_PWR_STATUS);
+	pwr2 = spm_read(spm, SPM_PWR_STATUS_2ND);
+	if ((pwr & (SPM_CPU123_PWR_MASK | SPM_DPIDLE_SUBSYS_PWR_MASK)) ||
+	    (pwr2 & (SPM_CPU123_PWR_MASK | SPM_DPIDLE_SUBSYS_PWR_MASK)))
+		return false;
+
+	if (spm->infracfg_base) {
+		cg0 = readl(spm->infracfg_base + INFRA_CG0_STA);
+		cg1 = readl(spm->infracfg_base + INFRA_CG1_STA);
+		if ((cg0 & INFRA_CG0_DPIDLE_MASK) != INFRA_CG0_DPIDLE_MASK ||
+		    (cg1 & INFRA_CG1_DPIDLE_MASK) != INFRA_CG1_DPIDLE_MASK)
+			return false;
+	}
+
+	return true;
+}
+
+static u64 mt8163_spm_next_arch_timer_us(void)
+{
+	u64 ctl, min_ticks = U64_MAX;
+	s32 tval;
+
+	ctl = read_sysreg(cntv_ctl_el0);
+	if ((ctl & 0x3) == 0x1) { /* enabled and unmasked */
+		tval = (s32)read_sysreg(cntv_tval_el0);
+		if (tval <= 0)
+			return 0;
+		min_ticks = min_t(u64, min_ticks, (u64)tval);
+	}
+
+	ctl = read_sysreg(cntp_ctl_el0);
+	if ((ctl & 0x3) == 0x1) {
+		tval = (s32)read_sysreg(cntp_tval_el0);
+		if (tval <= 0)
+			return 0;
+		min_ticks = min_t(u64, min_ticks, (u64)tval);
+	}
+
+	if (min_ticks == U64_MAX)
+		return MT8163_DPIDLE_MAX_MS * 1000ULL;
+
+	return div_u64(min_ticks * 1000000ULL, MT8163_ARCH_TIMER_HZ);
+}
+
+static int mt8163_spm_enter_wfi(struct cpuidle_device *dev,
+				struct cpuidle_driver *drv, int index)
+{
+	cpu_do_idle();
+	return index;
+}
+
+static int mt8163_spm_enter_dpidle(struct cpuidle_device *dev,
+				   struct cpuidle_driver *drv, int index)
+{
+	struct mt8163_spm *spm = g_spm;
+	u64 sleep_us, cntp_ctl, cntp_tval, cntv_ctl, cntv_tval;
+	u32 gic_en[GICD_NUM_WORDS];
+	u32 timer_val, axi;
+	bool uart_asleep = false;
+	int i;
+
+	if (!spm || dev->cpu != 0 || !READ_ONCE(spm->dpidle_ready) ||
+	    !READ_ONCE(spm->fw_loaded) || num_online_cpus() != 1) {
+		cpu_do_idle();
+		return 0;
+	}
+
+	if (!mt8163_spm_dpidle_hw_idle(spm)) {
+		cpu_do_idle();
+		return 0;
+	}
+
+	sleep_us = mt8163_spm_next_arch_timer_us();
+	if (sleep_us < MT8163_DPIDLE_MIN_US) {
+		cpu_do_idle();
+		return 0;
+	}
+	sleep_us = min_t(u64, sleep_us - MT8163_DPIDLE_MARGIN_US,
+			 MT8163_DPIDLE_MAX_MS * 1000ULL);
+	timer_val = max_t(u32, (u32)div_u64(sleep_us * 32768ULL, 1000000U), 32U);
+
+	/* Abort early if any enabled GIC IRQ is already pending */
+	for (i = 0; i < GICD_NUM_WORDS; i++) {
+		u32 en = readl(spm->gicd_base + GICD_ISENABLER + i * 4);
+		u32 pend = readl(spm->gicd_base + GICD_ISPENDR + i * 4);
+
+		if (en & pend) {
+			cpu_do_idle();
+			return 0;
+		}
+		gic_en[i] = en;
+	}
+
+	/* Request UART0 idle handshake; fall back to WFI if TX is busy */
+	if (spm->uart0_base) {
+		writel(readl(spm->uart0_base + UART_SLEEP_REQ) | BIT(0),
+		       spm->uart0_base + UART_SLEEP_REQ);
+		dsb(sy);
+		for (i = 0; i < 50; i++) {
+			if (readl(spm->uart0_base + UART_SLEEP_ACK) & BIT(0)) {
+				uart_asleep = true;
+				break;
+			}
+			udelay(1);
+		}
+		if (!uart_asleep) {
+			writel(readl(spm->uart0_base + UART_SLEEP_REQ) & ~BIT(0),
+			       spm->uart0_base + UART_SLEEP_REQ);
+			cpu_do_idle();
+			return 0;
+		}
+	}
+
+	mt8163_spm_load_pwrap_phase1(spm);
+	spm_write(spm, SPM_POWERON_CONFIG_EN, SPM_PROJECT_CODE | 0x1);
+	spm_write(spm, SPM_CLK_SETTLE, 0x80);
+
+	if (mt8163_spm_reset_pcm(spm)) {
+		if (uart_asleep)
+			writel(readl(spm->uart0_base + UART_SLEEP_REQ) & ~BIT(0),
+			       spm->uart0_base + UART_SLEEP_REQ);
+		cpu_do_idle();
+		return 0;
+	}
+
+	/*
+	 * Mask all GIC interrupts except SPM_IRQ0 (SPI 163 / INTID 195) so no
+	 * non-SPM IRQ can prematurely break WFI while DRAM is in Self-Refresh.
+	 */
+	for (i = 0; i < GICD_NUM_WORDS; i++)
+		writel(0xffffffffU, spm->gicd_base + GICD_ICENABLER + i * 4);
+	writel(SPM_IRQ0_GICD_BIT,
+	       spm->gicd_base + GICD_ISENABLER + SPM_IRQ0_GICD_WORD * 4);
+	dsb(sy);
+	isb();
+
+	mt8163_spm_program_pcm(spm, spm->dpidle_flags, spm->dpidle_wake_src,
+			       timer_val, 2U * 32768U, 0x300U);
+
+	/* Pause arch timer compare across WFI; CNTPCT continues ticking at 13 MHz */
+	cntp_ctl = read_sysreg(cntp_ctl_el0);
+	cntp_tval = read_sysreg(cntp_tval_el0);
+	cntv_ctl = read_sysreg(cntv_ctl_el0);
+	cntv_tval = read_sysreg(cntv_tval_el0);
+	write_sysreg(0, cntp_ctl_el0);
+	write_sysreg(0, cntv_ctl_el0);
+	isb();
+
+	axi = readl(spm->mcucfg_base + MCUCFG_MP0_AXI_CONFIG);
+	writel(axi | 0x10, spm->mcucfg_base + MCUCFG_MP0_AXI_CONFIG);
+	dsb(sy);
+	isb();
+	dsb(sy);
+	wfi();
+	writel(axi & ~0x10, spm->mcucfg_base + MCUCFG_MP0_AXI_CONFIG);
+	dsb(sy);
+
+	write_sysreg(cntp_tval, cntp_tval_el0);
+	write_sysreg(cntp_ctl, cntp_ctl_el0);
+	write_sysreg(cntv_tval, cntv_tval_el0);
+	write_sysreg(cntv_ctl, cntv_ctl_el0);
+	isb();
+
+	for (i = 0; i < GICD_NUM_WORDS; i++)
+		writel(gic_en[i], spm->gicd_base + GICD_ISENABLER + i * 4);
+	dsb(sy);
+
+	mt8163_spm_finish_pcm(spm, &spm->last_dpidle, 0);
+	spm->dpidle_count++;
+	spm->dpidle_total_ticks += spm->last_dpidle.timer_out;
+
+	if (uart_asleep) {
+		writel(readl(spm->uart0_base + UART_SLEEP_REQ) & ~BIT(0),
+		       spm->uart0_base + UART_SLEEP_REQ);
+		dsb(sy);
+	}
+
+	mt8163_dcm_enable(spm);
+	return index;
+}
+
+static struct cpuidle_driver mt8163_spm_idle_driver = {
+	.name = "mt8163_spm_idle",
+	.owner = THIS_MODULE,
+	.states = {
+		{
+			.name = "WFI",
+			.desc = "ARM WFI",
+			.exit_latency = 1,
+			.target_residency = 1,
+			.enter = mt8163_spm_enter_wfi,
+		},
+		{
+			.name = "SPM-DPIDLE",
+			.desc = "MT8163 SPM Deep Idle (SREF)",
+			.exit_latency = 1000,
+			.target_residency = 5000,
+			.enter = mt8163_spm_enter_dpidle,
+		},
+	},
+	.state_count = 2,
+};
+
+static int mt8163_spm_dpidle_enable_set(void *data, u64 val)
+{
+	struct mt8163_spm *spm = data;
+
+	WRITE_ONCE(spm->dpidle_enable, val ? 1 : 0);
+	mod_delayed_work(system_wq, &spm->dpidle_prep_work, 0);
+	flush_delayed_work(&spm->dpidle_prep_work);
+	return 0;
+}
+
+static int mt8163_spm_dpidle_enable_get(void *data, u64 *val)
+{
+	struct mt8163_spm *spm = data;
+
+	*val = READ_ONCE(spm->dpidle_enable);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(mt8163_spm_dpidle_enable_fops,
+			 mt8163_spm_dpidle_enable_get,
+			 mt8163_spm_dpidle_enable_set, "%llu\n");
+#endif /* CONFIG_CPU_IDLE */
+
 static int mt8163_spm_status_show(struct seq_file *s, void *unused)
 {
 	struct mt8163_spm *spm = s->private;
 
 	seq_printf(s, "fw_loaded: %d (%u words @ %pad)\n",
-		   spm->fw_loaded, spm->pcm_words, &spm->pcm_dma);
+		   READ_ONCE(spm->fw_loaded), spm->pcm_words, &spm->pcm_dma);
 	seq_printf(s, "suspend_count: %llu\n", spm->suspend_count);
 	seq_printf(s, "pcm_flags: 0x%08x\n", spm->pcm_flags);
 	seq_printf(s, "wake_src: 0x%08x\n", spm->wake_src);
@@ -629,6 +995,17 @@ static int mt8163_spm_status_show(struct seq_file *s, void *unused)
 	seq_printf(s, "last_isr: 0x%08x\n", spm->last_wake.isr);
 	seq_printf(s, "last_fsm_sta: 0x%08x\n", spm->last_wake.fsm_sta);
 	seq_printf(s, "last_dormant_ret: %d\n", spm->last_wake.dormant_ret);
+	seq_printf(s, "dpidle_enable: %u (ready=%d scp_held=%d)\n",
+		   READ_ONCE(spm->dpidle_enable),
+		   READ_ONCE(spm->dpidle_ready),
+		   spm->dpidle_scp_held);
+	seq_printf(s, "dpidle_count: %llu (total_ms=%llu)\n",
+		   spm->dpidle_count,
+		   div_u64(spm->dpidle_total_ticks * 1000ULL, 32768U));
+	seq_printf(s, "dpidle_last_r12: 0x%08x (dbg=0x%08x timer=%u)\n",
+		   spm->last_dpidle.r12,
+		   spm->last_dpidle.debug_flag,
+		   spm->last_dpidle.timer_out);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(mt8163_spm_status);
@@ -655,6 +1032,7 @@ static int mt8163_spm_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	spm->pdev = pdev;
+	mutex_init(&spm->scp_lock);
 	ret = dma_coerce_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
 	if (ret)
 		dev_warn(&pdev->dev, "dma_coerce_mask failed (%d)\n", ret);
@@ -689,10 +1067,16 @@ static int mt8163_spm_probe(struct platform_device *pdev)
 					MT8163_MCUCFG_SIZE);
 	if (!spm->mcucfg_base)
 		return -ENOMEM;
+	spm->gicd_base = devm_ioremap(&pdev->dev, MT8163_GICD_BASE,
+				      MT8163_GICD_SIZE);
+	if (!spm->gicd_base)
+		return -ENOMEM;
+	spm->uart0_base = devm_ioremap(&pdev->dev, MT8163_UART0_BASE,
+				       MT8163_UART0_SIZE);
 
 	/*
-	 * PCM suspend microcode accesses SCP/MD32 (0x10059034 / 0x100598xx).
-	 * Gate scp_sel (mpll) on only around deep suspend via begin/end.
+	 * PCM microcode accesses SCP/MD32 (0x10059034 / 0x100598xx).
+	 * Gate scp_sel (mpll) on only around deep suspend or single-CPU dpidle.
 	 */
 	spm->scp_clk = devm_clk_get_optional(&pdev->dev, "scp");
 	if (IS_ERR(spm->scp_clk))
@@ -703,6 +1087,9 @@ static int mt8163_spm_probe(struct platform_device *pdev)
 	spm->wake_src = SPM_WAKE_SRC_DEFAULT;
 	spm->timer_sec = 5400;
 	spm->pause_wdt = 1;
+	spm->dpidle_enable = 1;
+	spm->dpidle_flags = SPM_DPIDLE_FLAGS_DEFAULT;
+	spm->dpidle_wake_src = SPM_WAKE_SRC_DEFAULT;
 
 	ret = mt8163_spm_hw_init(spm);
 	if (ret)
@@ -724,6 +1111,22 @@ static int mt8163_spm_probe(struct platform_device *pdev)
 	g_spm = spm;
 	suspend_set_ops(&mt8163_spm_suspend_ops);
 
+#ifdef CONFIG_CPU_IDLE
+	INIT_DELAYED_WORK(&spm->dpidle_prep_work, mt8163_spm_dpidle_prep_work);
+	ret = cpuidle_register(&mt8163_spm_idle_driver, NULL);
+	if (ret) {
+		dev_warn(&pdev->dev, "failed to register cpuidle driver (%d)\n",
+			 ret);
+	} else {
+		ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
+						"soc/mt8163-spm:dpidle",
+						mt8163_spm_cpu_online,
+						mt8163_spm_cpu_offline);
+		if (ret < 0)
+			dev_warn(&pdev->dev, "cpuhp setup failed (%d)\n", ret);
+	}
+#endif
+
 	spm->dbg_dir = debugfs_create_dir("mt8163_spm", NULL);
 	if (!IS_ERR_OR_NULL(spm->dbg_dir)) {
 		debugfs_create_x32("pcm_flags", 0644, spm->dbg_dir,
@@ -734,11 +1137,19 @@ static int mt8163_spm_probe(struct platform_device *pdev)
 				   &spm->timer_sec);
 		debugfs_create_u32("pause_wdt", 0644, spm->dbg_dir,
 				   &spm->pause_wdt);
+#ifdef CONFIG_CPU_IDLE
+		debugfs_create_file("dpidle_enable", 0644, spm->dbg_dir, spm,
+				    &mt8163_spm_dpidle_enable_fops);
+		debugfs_create_x32("dpidle_flags", 0644, spm->dbg_dir,
+				   &spm->dpidle_flags);
+		debugfs_create_x32("dpidle_wake_src", 0644, spm->dbg_dir,
+				   &spm->dpidle_wake_src);
+#endif
 		debugfs_create_file("status", 0444, spm->dbg_dir, spm,
 				    &mt8163_spm_status_fops);
 	}
 
-	dev_info(&pdev->dev, "registered MT8163 SPM deep suspend ops (irq=%d)\n",
+	dev_info(&pdev->dev, "registered MT8163 SPM deep suspend and cpuidle dpidle ops (irq=%d)\n",
 		 spm->irq);
 	return 0;
 }
