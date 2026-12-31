@@ -1,0 +1,290 @@
+diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_charger.c
+index 9436c6bbf..c5536ab60 100644
+--- a/drivers/power/supply/rk817_charger.c
++++ b/drivers/power/supply/rk817_charger.c
+@@ -103,6 +103,9 @@ struct rk817_charger {
+ 	int max_chg_volt_uv;
+ 	int charge_status;
+ 	int charger_input_volt_avg_uv;
++	int usb_ilim_ua;
++	int charge_behaviour;
++	u8 usb_ilim_reg;
+ 
+ 	/* Work queue to periodically update values. */
+ 	struct delayed_work work;
+@@ -528,6 +531,9 @@ static int rk817_bat_get_prop(struct power_supply *ps,
+ 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
+ 		val->intval = charger->bat_voltage_max_design_uv;
+ 		break;
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		val->intval = charger->charge_behaviour;
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -563,6 +569,9 @@ static int rk817_chg_get_prop(struct power_supply *ps,
+ 	case POWER_SUPPLY_PROP_USB_TYPE:
+ 		val->intval = POWER_SUPPLY_USB_TYPE_DCP;
+ 		break;
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		val->intval = charger->usb_ilim_ua;
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -588,6 +597,8 @@ static irqreturn_t rk817_plug_in_isr(int irq, void *cg)
+ 	return IRQ_HANDLED;
+ }
+ 
++static int rk817_apply_usb_ilim(struct rk817_charger *charger, u8 reg_sel);
++
+ static irqreturn_t rk817_plug_out_isr(int irq, void *cg)
+ {
+ 	struct rk817_charger *charger;
+@@ -611,13 +622,13 @@ static irqreturn_t rk817_plug_out_isr(int irq, void *cg)
+ 			  (0x01 << 7));
+ 
+ 	/*
+-	 * Set average USB input current limit to 1.5A and enable USB current
+-	 * input limit.
++	 * Re-apply configured USB input current limit and charge behaviour
++	 * (RK817_PMIC_CHRG_IN resets on unplug).
+ 	 */
+-	regmap_write_bits(rk808->regmap, RK817_PMIC_CHRG_IN,
+-			  RK817_USB_ILIM_SEL, 0x03);
+-	regmap_write_bits(rk808->regmap, RK817_PMIC_CHRG_IN, RK817_USB_ILIM_EN,
+-			  (0x01 << 3));
++	rk817_apply_usb_ilim(charger,
++			     charger->charge_behaviour ==
++			     POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE ?
++			     0x01 : charger->usb_ilim_reg);
+ 
+ 	rk817_read_props(charger);
+ 
+@@ -626,11 +637,94 @@ static irqreturn_t rk817_plug_out_isr(int irq, void *cg)
+ 	return IRQ_HANDLED;
+ }
+ 
++static const int rk817_usb_ilim_table_ua[8] = {
++	[0] = 450000,
++	[1] = 80000,
++	[2] = 850000,
++	[3] = 1500000,
++	[4] = 1750000,
++	[5] = 2000000,
++	[6] = 2500000,
++	[7] = 3000000,
++};
++
++static int rk817_usb_ilim_to_reg(int ilim_ua)
++{
++	int best = 1; /* 80 mA minimum */
++	int i;
++
++	if (ilim_ua < 80000)
++		return -EINVAL;
++
++	for (i = 0; i < ARRAY_SIZE(rk817_usb_ilim_table_ua); i++) {
++		if (rk817_usb_ilim_table_ua[i] <= ilim_ua &&
++		    rk817_usb_ilim_table_ua[i] >= rk817_usb_ilim_table_ua[best])
++			best = i;
++	}
++	return best;
++}
++
++static int rk817_apply_usb_ilim(struct rk817_charger *charger, u8 reg_sel)
++{
++	int ret;
++
++	ret = regmap_write_bits(charger->rk808->regmap, RK817_PMIC_CHRG_IN,
++				RK817_USB_ILIM_SEL, reg_sel);
++	if (ret)
++		return ret;
++	return regmap_write_bits(charger->rk808->regmap, RK817_PMIC_CHRG_IN,
++				 RK817_USB_ILIM_EN, RK817_USB_ILIM_EN);
++}
++
++static int rk817_apply_charge_behaviour(struct rk817_charger *charger,
++					int behaviour)
++{
++	int ret;
++
++	switch (behaviour) {
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
++		ret = regmap_write_bits(charger->rk808->regmap,
++					RK817_PMIC_CHRG_TERM,
++					RK817_CHRG_EN, RK817_CHRG_EN);
++		if (ret)
++			return ret;
++		ret = rk817_apply_usb_ilim(charger, charger->usb_ilim_reg);
++		break;
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
++		ret = regmap_write_bits(charger->rk808->regmap,
++					RK817_PMIC_CHRG_TERM,
++					RK817_CHRG_EN, 0);
++		if (ret)
++			return ret;
++		ret = rk817_apply_usb_ilim(charger, charger->usb_ilim_reg);
++		break;
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE:
++		ret = regmap_write_bits(charger->rk808->regmap,
++					RK817_PMIC_CHRG_TERM,
++					RK817_CHRG_EN, 0);
++		if (ret)
++			return ret;
++		/* Clamp USB input to minimum (80 mA) so board draws from cell */
++		ret = rk817_apply_usb_ilim(charger, 0x01);
++		break;
++	default:
++		return -EINVAL;
++	}
++	if (ret)
++		return ret;
++
++	charger->charge_behaviour = behaviour;
++	power_supply_changed(charger->bat_ps);
++	power_supply_changed(charger->chg_ps);
++	return 0;
++}
++
+ static int rk817_bat_set_prop(struct power_supply *ps,
+ 			      enum power_supply_property prop,
+ 			      const union power_supply_propval *val)
+ {
+ 	struct rk817_charger *charger = power_supply_get_drvdata(ps);
++	int cur_reg, vol_mv, vol_reg, ret;
+ 
+ 	switch (prop) {
+ 	case POWER_SUPPLY_PROP_CHARGE_FULL:
+@@ -639,6 +733,63 @@ static int rk817_bat_set_prop(struct power_supply *ps,
+ 			return -EINVAL;
+ 		charger->fcc_mah = val->intval / 1000;
+ 		return rk817_bat_calib_cap(charger);
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
++		if (val->intval < 500000 || val->intval > 3500000)
++			return -EINVAL;
++		cur_reg = rk817_chg_cur_to_reg(val->intval / 1000);
++		if (cur_reg < 0)
++			return cur_reg;
++		ret = regmap_write_bits(charger->rk808->regmap,
++					RK817_PMIC_CHRG_OUT,
++					RK817_CHRG_CUR_SEL, cur_reg);
++		if (ret)
++			return ret;
++		charger->max_chg_cur_ua = rk817_chg_cur_from_reg(cur_reg);
++		power_supply_changed(charger->bat_ps);
++		return 0;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
++		vol_mv = val->intval / 1000;
++		if (vol_mv < 4100 || vol_mv > charger->bat_voltage_max_design_uv / 1000 ||
++		    vol_mv > 4450)
++			return -EINVAL;
++		vol_reg = (vol_mv - 4100) / 50;
++		ret = regmap_write_bits(charger->rk808->regmap,
++					RK817_PMIC_CHRG_OUT,
++					RK817_CHRG_VOL_SEL, vol_reg << 4);
++		if (ret)
++			return ret;
++		charger->max_chg_volt_uv = (4100 + vol_reg * 50) * 1000;
++		power_supply_changed(charger->bat_ps);
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		return rk817_apply_charge_behaviour(charger, val->intval);
++	default:
++		return -EINVAL;
++	}
++}
++
++static int rk817_chg_set_prop(struct power_supply *ps,
++			      enum power_supply_property prop,
++			      const union power_supply_propval *val)
++{
++	struct rk817_charger *charger = power_supply_get_drvdata(ps);
++	int reg, ret;
++
++	switch (prop) {
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		reg = rk817_usb_ilim_to_reg(val->intval);
++		if (reg < 0)
++			return reg;
++		charger->usb_ilim_reg = reg;
++		charger->usb_ilim_ua = rk817_usb_ilim_table_ua[reg];
++		if (charger->charge_behaviour !=
++		    POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE) {
++			ret = rk817_apply_usb_ilim(charger, reg);
++			if (ret)
++				return ret;
++		}
++		power_supply_changed(charger->chg_ps);
++		return 0;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -659,6 +810,7 @@ static enum power_supply_property rk817_bat_props[] = {
+ 	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
+ 	POWER_SUPPLY_PROP_CAPACITY,
+ 	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+ };
+ 
+ static enum power_supply_property rk817_chg_props[] = {
+@@ -667,6 +819,7 @@ static enum power_supply_property rk817_chg_props[] = {
+ 	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
+ 	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
+ 	POWER_SUPPLY_PROP_VOLTAGE_AVG,
++	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+ };
+ 
+ static int rk817_bat_prop_writeable(struct power_supply *psy,
+@@ -674,6 +827,20 @@ static int rk817_bat_prop_writeable(struct power_supply *psy,
+ {
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CHARGE_FULL:
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		return 1;
++	default:
++		return 0;
++	}
++}
++
++static int rk817_chg_prop_writeable(struct power_supply *psy,
++				    enum power_supply_property psp)
++{
++	switch (psp) {
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+ 		return 1;
+ 	default:
+ 		return 0;
+@@ -683,6 +850,9 @@ static int rk817_bat_prop_writeable(struct power_supply *psy,
+ static const struct power_supply_desc rk817_bat_desc = {
+ 	.name = "rk817-battery",
+ 	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE),
+ 	.properties = rk817_bat_props,
+ 	.property_is_writeable	= rk817_bat_prop_writeable,
+ 	.num_properties = ARRAY_SIZE(rk817_bat_props),
+@@ -696,8 +866,10 @@ static const struct power_supply_desc rk817_chg_desc = {
+ 	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_DCP) |
+ 		     BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
+ 	.properties = rk817_chg_props,
++	.property_is_writeable	= rk817_chg_prop_writeable,
+ 	.num_properties = ARRAY_SIZE(rk817_chg_props),
+ 	.get_property = rk817_chg_get_prop,
++	.set_property = rk817_chg_set_prop,
+ };
+ 
+ static int rk817_read_battery_nvram_values(struct rk817_charger *charger)
+@@ -1029,6 +1201,9 @@ static int rk817_battery_init(struct rk817_charger *charger,
+ 	 * Set average USB input current limit to 1.5A and enable USB current
+ 	 * input limit.
+ 	 */
++	charger->usb_ilim_reg = 0x03;
++	charger->usb_ilim_ua = rk817_usb_ilim_table_ua[0x03];
++	charger->charge_behaviour = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+ 	regmap_write_bits(rk808->regmap, RK817_PMIC_CHRG_IN,
+ 			  RK817_USB_ILIM_SEL, 0x03);
+ 	regmap_write_bits(rk808->regmap, RK817_PMIC_CHRG_IN, RK817_USB_ILIM_EN,
