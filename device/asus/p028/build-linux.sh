@@ -16,9 +16,11 @@ CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
 CC=${CC:-${CROSS_COMPILE}gcc}
 export CROSS_COMPILE
 
+KERNEL_ONLY=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--kernel) KERNEL=$2; shift 2 ;;
+	--kernel-only) KERNEL_ONLY=1; shift ;;
 	*) echo "unknown argument: $1" >&2; exit 1 ;;
 	esac
 done
@@ -153,6 +155,10 @@ if ! grep -q mt8163-asus-p028 "$KERNEL/arch/arm64/boot/dts/mediatek/Makefile"; t
 fi
 
 $KBUILD -j"$JOBS" Image mediatek/mt8163-asus-p028.dtb
+
+if [ "$KERNEL_ONLY" -eq 1 ]; then
+	exit 0
+fi
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT

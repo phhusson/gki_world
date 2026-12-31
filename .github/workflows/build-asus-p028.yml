@@ -1,0 +1,27 @@
+name: Build asus/p028
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Build at most once per hour to avoid churning CI minutes during rapid commits.
+    - cron: '17 * * * *'
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-device.yml
+    with:
+      target: asus/p028
+      kernel-ref: linux-6.18.y
+      workflow-file: build-asus-p028.yml
+      relevant-paths: |
+        build.sh
+        .github/workflows/build-asus-p028.yml
+        .github/workflows/build-device.yml
+        device/asus/p028
+        soc/mediatek/mt8163
+        global/drivers/net/wireless/mediatek-consys
+        global/harness
