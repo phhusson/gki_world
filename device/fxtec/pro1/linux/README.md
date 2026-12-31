@@ -579,9 +579,12 @@ Blocked / next:
     `4080000.remoteproc`, `wmi command 36865 timeout` / `failed to set PS Mode
     1 for vdev 0: -11`, and unhandled `16c0000.iommu` faults (`SID=0x1900`,
     `iova=0x0`), and can hang off USB or drop into EDL.
-  - **Minor panel warning**: `panel-sw43404-boe-fhd-amoled` logs
-    `sending DCS SET_DISPLAY_OFF failed: -110` (`wait for video done timed
-    out`) on `fb0` blank / suspend (non-fatal).
+  - **Panel `SET_DISPLAY_OFF` fixed**: moved `boe_bf060y8m_aj0_off()` from
+    `.unprepare()` to `.disable()`
+    (`0015-drm-panel-boe-bf060y8m-aj0-disable.patch`) so HS `OFF` DCS
+    commands transmit while the DSI video engine is still active; zero
+    `wait for video done timed out` / `-110` errors on `fb0` blank or
+    `s2idle`.
 
 ## Verified Venus video codec result
 

@@ -1,0 +1,33 @@
+diff --git a/drivers/gpu/drm/panel/panel-boe-bf060y8m-aj0.c b/drivers/gpu/drm/panel/panel-boe-bf060y8m-aj0.c
+index 84c21c62a..cbb5983f6 100644
+--- a/drivers/gpu/drm/panel/panel-boe-bf060y8m-aj0.c
++++ b/drivers/gpu/drm/panel/panel-boe-bf060y8m-aj0.c
+@@ -155,12 +155,19 @@ static int boe_bf060y8m_aj0_prepare(struct drm_panel *panel)
+ 	return ret;
+ }
+ 
+-static int boe_bf060y8m_aj0_unprepare(struct drm_panel *panel)
++static int boe_bf060y8m_aj0_disable(struct drm_panel *panel)
+ {
+ 	struct boe_bf060y8m_aj0 *boe = to_boe_bf060y8m_aj0(panel);
+ 
+ 	boe_bf060y8m_aj0_off(boe);
+ 
++	return 0;
++}
++
++static int boe_bf060y8m_aj0_unprepare(struct drm_panel *panel)
++{
++	struct boe_bf060y8m_aj0 *boe = to_boe_bf060y8m_aj0(panel);
++
+ 	gpiod_set_value_cansleep(boe->reset_gpio, 1);
+ 	regulator_bulk_disable(ARRAY_SIZE(boe->vregs), boe->vregs);
+ 
+@@ -202,6 +209,7 @@ static int boe_bf060y8m_aj0_get_modes(struct drm_panel *panel,
+ 
+ static const struct drm_panel_funcs boe_bf060y8m_aj0_panel_funcs = {
+ 	.prepare = boe_bf060y8m_aj0_prepare,
++	.disable = boe_bf060y8m_aj0_disable,
+ 	.unprepare = boe_bf060y8m_aj0_unprepare,
+ 	.get_modes = boe_bf060y8m_aj0_get_modes,
+ };
