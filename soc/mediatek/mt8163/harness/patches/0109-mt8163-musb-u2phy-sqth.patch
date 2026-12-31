@@ -1,0 +1,32 @@
+From: gki_world <gkiw@local>
+Subject: [PATCH] musb: mt8163: tune U2PHY HS squelch threshold (SQTH=2) and INTR_EN
+
+Preloader/LK leaves U3P_USBPHYACR6 (phy + 0x18) PA6_RG_U2_SQTH at 0x8
+(high-speed squelch threshold too high) and U3P_USBPHYACR0 (phy + 0x00)
+PA0_RG_USB20_INTR_EN cleared.  With SQTH=8, incoming High-Speed bulk-OUT
+packets during fastboot downloads are intermittently squelched on P028,
+causing host xHCI SendBuffer() to fail with -EPROTO (Protocol error).
+
+Match Linux phy-mtk-tphy.c u2_phy_instance_init():
+  - set PA0_RG_USB20_INTR_EN (phy + 0x00 bit 5)
+  - clear PA5_RG_U2_HS_100U_U3_EN (phy + 0x15 bit 3)
+  - set PA6_RG_U2_SQTH = 2 (phy + 0x18 bits [3:0])
+
+--- a/drivers/usb/musb-new/mt8163.c
++++ b/drivers/usb/musb-new/mt8163.c
+@@ -77,6 +77,15 @@
+ 	phy_clr8(phy, 0x1a, 0x80);
+ 	phy_set8(phy, 0x1a, 0x10);
+ 
++	/*
++	 * Match Linux phy-mtk-tphy.c u2_phy_instance_init(): enable internal
++	 * reference current, disable SSUSB 100uA switch, and lower HS squelch
++	 * threshold (SQTH 8 -> 2) so HS bulk-OUT packets are not dropped.
++	 */
++	phy_set8(phy, 0x00, 0x20);
++	phy_clr8(phy, 0x15, 0x08);
++	writeb((readb(phy + 0x18) & ~0x0f) | 0x02, phy + 0x18);
++
+ 	udelay(800);
+ 
+ 	/* Force device mode: VBUSVALID / AVALID / BVALID / IDDIG / IDPULLUP. */
