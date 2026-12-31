@@ -1,0 +1,22 @@
+diff --git a/drivers/net/ipa/ipa_main.c b/drivers/net/ipa/ipa_main.c
+index eadd38913..16c66ca0a 100644
+--- a/drivers/net/ipa/ipa_main.c
++++ b/drivers/net/ipa/ipa_main.c
+@@ -317,7 +317,7 @@ ipa_hardware_config_qsb(struct ipa *ipa, const struct ipa_data *data)
+ 		val |= reg_encode(reg, GEN_QMB_0_MAX_READS_BEATS,
+ 				  data0->max_reads_beats);
+ 	if (data->qsb_count > 1) {
+-		val = reg_encode(reg, GEN_QMB_1_MAX_READS, data1->max_reads);
++		val |= reg_encode(reg, GEN_QMB_1_MAX_READS, data1->max_reads);
+ 		if (ipa->version >= IPA_VERSION_4_0)
+ 			val |= reg_encode(reg, GEN_QMB_1_MAX_READS_BEATS,
+ 					  data1->max_reads_beats);
+@@ -911,7 +911,7 @@ static int ipa_probe(struct platform_device *pdev)
+ err_deconfig:
+ 	ipa_deconfig(ipa);
+ err_power_put:
+-	pm_runtime_put_noidle(dev);
++	pm_runtime_put_sync_suspend(dev);
+ 	ipa_smp2p_exit(ipa);
+ err_table_exit:
+ 	ipa_table_exit(ipa);

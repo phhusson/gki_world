@@ -1,0 +1,34 @@
+diff --git a/drivers/clk/qcom/clk-smd-rpm.c b/drivers/clk/qcom/clk-smd-rpm.c
+index 103db984a..465c8842e 100644
+--- a/drivers/clk/qcom/clk-smd-rpm.c
++++ b/drivers/clk/qcom/clk-smd-rpm.c
+@@ -1388,6 +1388,29 @@ static int rpm_smd_clk_probe(struct platform_device *pdev)
+ 			goto err;
+ 	}
+ 
++	/*
++	 * CE1 and IPA are non-suppressible in RPM; drop their handoff votes
++	 * so ClockRPM releases /xo/cxo when no consumer keeps them enabled.
++	 */
++	for (i = 0; i < num_clks; i++) {
++		const struct clk_smd_rpm *r = rpm_smd_clks[i];
++		struct clk_smd_rpm_req zero = {
++			.nbytes = cpu_to_le32(sizeof(u32)),
++			.value = 0,
++		};
++
++		if (!r || r->active_only)
++			continue;
++		if (r->rpm_res_type != QCOM_SMD_RPM_CE_CLK &&
++		    r->rpm_res_type != QCOM_SMD_RPM_IPA_CLK)
++			continue;
++		zero.key = cpu_to_le32(r->rpm_key);
++		qcom_rpm_smd_write(rpmcc_smd_rpm, QCOM_SMD_RPM_ACTIVE_STATE,
++				   r->rpm_res_type, r->rpm_clk_id, &zero, sizeof(zero));
++		qcom_rpm_smd_write(rpmcc_smd_rpm, QCOM_SMD_RPM_SLEEP_STATE,
++				   r->rpm_res_type, r->rpm_clk_id, &zero, sizeof(zero));
++	}
++
+ 	for (i = 0; i < num_clks; i++) {
+ 		if (!rpm_smd_clks[i])
+ 			continue;
