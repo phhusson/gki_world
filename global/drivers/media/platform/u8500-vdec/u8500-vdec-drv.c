@@ -99,6 +99,8 @@ struct u8500_vdec_ctx {
 	u32 out_w, out_h, out_sizeimage;
 	u32 cap_w, cap_h, cap_sizeimage;
 	u32 cap_fmt, cap_bpl, cap_disp_w, cap_disp_h;
+	enum v4l2_colorspace colorspace;
+	u8 xfer_func, ycbcr_enc, quantization;
 	struct v4l2_rect crop;
 	u32 out_seq, cap_seq;
 
@@ -1351,6 +1353,11 @@ static int vdec_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 
 	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
 		sz = ctx->out_sizeimage;
+		if (*nplanes) {
+			if (*nplanes != 1 || sizes[0] < sz)
+				return -EINVAL;
+			return 0;
+		}
 		if (*nbuffers < 2)
 			*nbuffers = 2;
 		if (*nbuffers > 8)
@@ -1377,15 +1384,17 @@ static int vdec_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 		max_bufs = clamp_t(u32, max_pool_bufs, 2U, U8500_H264_MAX_DPB);
 
 		sz = ctx->cap_sizeimage;
+		if (*nplanes) {
+			if (*nplanes != 1 || sizes[0] < sz)
+				return -EINVAL;
+			return 0;
+		}
 		if (*nbuffers < 2)
 			*nbuffers = 2;
 		if (*nbuffers > max_bufs)
 			*nbuffers = max_bufs;
 		ctx->num_cap_bufs = *nbuffers;
 	}
-
-	if (*nplanes)
-		return sizes[0] < sz ? -EINVAL : 0;
 
 	*nplanes = 1;
 	sizes[0] = sz;
@@ -1614,7 +1623,10 @@ static int vdec_g_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	f->fmt.pix.field = V4L2_FIELD_NONE;
 	f->fmt.pix.bytesperline = 0;
 	f->fmt.pix.sizeimage = ctx->out_sizeimage;
-	f->fmt.pix.colorspace = V4L2_COLORSPACE_REC709;
+	f->fmt.pix.colorspace = ctx->colorspace;
+	f->fmt.pix.xfer_func = ctx->xfer_func;
+	f->fmt.pix.ycbcr_enc = ctx->ycbcr_enc;
+	f->fmt.pix.quantization = ctx->quantization;
 	return 0;
 }
 
@@ -1628,9 +1640,10 @@ static int vdec_g_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 	f->fmt.pix.field = V4L2_FIELD_NONE;
 	f->fmt.pix.bytesperline = ctx->cap_bpl;
 	f->fmt.pix.sizeimage = ctx->cap_sizeimage;
-	f->fmt.pix.colorspace = (ctx->cap_fmt == V4L2_PIX_FMT_XBGR32 ||
-				 ctx->cap_fmt == V4L2_PIX_FMT_RGB565) ?
-				V4L2_COLORSPACE_SRGB : V4L2_COLORSPACE_REC709;
+	f->fmt.pix.colorspace = ctx->colorspace;
+	f->fmt.pix.xfer_func = ctx->xfer_func;
+	f->fmt.pix.ycbcr_enc = ctx->ycbcr_enc;
+	f->fmt.pix.quantization = ctx->quantization;
 	return 0;
 }
 
@@ -1649,7 +1662,9 @@ static int vdec_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f
 	f->fmt.pix.field = V4L2_FIELD_NONE;
 	f->fmt.pix.bytesperline = 0;
 	f->fmt.pix.sizeimage = sz;
-	f->fmt.pix.colorspace = V4L2_COLORSPACE_REC709;
+	if (f->fmt.pix.colorspace == V4L2_COLORSPACE_DEFAULT ||
+	    f->fmt.pix.colorspace > V4L2_COLORSPACE_DCI_P3)
+		f->fmt.pix.colorspace = V4L2_COLORSPACE_REC709;
 	return 0;
 }
 
@@ -1685,9 +1700,10 @@ static int vdec_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f
 	f->fmt.pix.height = h;
 	f->fmt.pix.pixelformat = fmt;
 	f->fmt.pix.field = V4L2_FIELD_NONE;
-	f->fmt.pix.colorspace = (fmt == V4L2_PIX_FMT_XBGR32 ||
-				 fmt == V4L2_PIX_FMT_RGB565) ?
-				V4L2_COLORSPACE_SRGB : V4L2_COLORSPACE_REC709;
+	f->fmt.pix.colorspace = ctx->colorspace;
+	f->fmt.pix.xfer_func = ctx->xfer_func;
+	f->fmt.pix.ycbcr_enc = ctx->ycbcr_enc;
+	f->fmt.pix.quantization = ctx->quantization;
 	return 0;
 }
 
@@ -1707,6 +1723,10 @@ static int vdec_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	ctx->out_w = f->fmt.pix.width;
 	ctx->out_h = f->fmt.pix.height;
 	ctx->out_sizeimage = f->fmt.pix.sizeimage;
+	ctx->colorspace = f->fmt.pix.colorspace;
+	ctx->xfer_func = f->fmt.pix.xfer_func;
+	ctx->ycbcr_enc = f->fmt.pix.ycbcr_enc;
+	ctx->quantization = f->fmt.pix.quantization;
 	if (!ctx->header_parsed) {
 		ctx->cap_w = ctx->out_w;
 		ctx->cap_h = ctx->out_h;
@@ -1878,6 +1898,7 @@ static const struct v4l2_ioctl_ops vdec_ioctl_ops = {
 	.vidioc_querybuf		= v4l2_m2m_ioctl_querybuf,
 	.vidioc_qbuf			= v4l2_m2m_ioctl_qbuf,
 	.vidioc_dqbuf			= v4l2_m2m_ioctl_dqbuf,
+	.vidioc_create_bufs		= v4l2_m2m_ioctl_create_bufs,
 	.vidioc_expbuf			= v4l2_m2m_ioctl_expbuf,
 	.vidioc_prepare_buf		= v4l2_m2m_ioctl_prepare_buf,
 	.vidioc_streamon		= v4l2_m2m_ioctl_streamon,
@@ -1944,6 +1965,10 @@ static int vdec_open(struct file *file)
 	ctx->cap_h = VDEC_DEF_HEIGHT;
 	ctx->cap_fmt = u8500_b2r2_available() ? V4L2_PIX_FMT_UYVY :
 						V4L2_PIX_FMT_YUV420MB;
+	ctx->colorspace = V4L2_COLORSPACE_REC709;
+	ctx->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+	ctx->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	ctx->quantization = V4L2_QUANTIZATION_DEFAULT;
 	ctx->crop.width = ctx->cap_w;
 	ctx->crop.height = ctx->cap_h;
 	vdec_recalc_cap_geom(ctx);

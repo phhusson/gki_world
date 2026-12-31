@@ -1,0 +1,12 @@
+[Unit]
+Description=ST-Ericsson DB8500 open-source cellular modem daemons (u8500-msa + u8500-copsd)
+After=local-fs.target systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/u8500-modem-boot
+ExecStop=/usr/bin/modem-up --down
+
+[Install]
+WantedBy=multi-user.target

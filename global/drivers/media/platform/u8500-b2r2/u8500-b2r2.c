@@ -416,6 +416,10 @@ struct b2r2_ctx {
 	struct v4l2_fh		fh;
 	struct b2r2_dev		*b2r2;
 	struct b2r2_q_data	q_data[2]; /* 0 = OUTPUT (src), 1 = CAPTURE (dst) */
+	enum v4l2_colorspace	colorspace;
+	u8			xfer_func;
+	u8			ycbcr_enc;
+	u8			quantization;
 	u32			sequence;
 };
 
@@ -1005,7 +1009,8 @@ static int b2r2_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 }
 
 static void b2r2_calc_pix(struct v4l2_pix_format *pix,
-			  const struct b2r2_fmt *fmt)
+			  const struct b2r2_fmt *fmt,
+			  const struct b2r2_ctx *ctx, bool is_out)
 {
 	pix->width = clamp_t(u32, ALIGN(pix->width, 16),
 			     B2R2_MIN_WIDTH, B2R2_MAX_WIDTH);
@@ -1015,8 +1020,21 @@ static void b2r2_calc_pix(struct v4l2_pix_format *pix,
 	pix->field = V4L2_FIELD_NONE;
 	pix->bytesperline = (pix->width * fmt->pitch_bpp) / 8;
 	pix->sizeimage = (pix->width * pix->height * fmt->bpp) / 8;
-	pix->colorspace = fmt->is_yuv ? V4L2_COLORSPACE_SMPTE170M :
-					V4L2_COLORSPACE_SRGB;
+	if (is_out) {
+		if (pix->colorspace == V4L2_COLORSPACE_DEFAULT ||
+		    pix->colorspace > V4L2_COLORSPACE_DCI_P3)
+			pix->colorspace = fmt->is_yuv ?
+					  V4L2_COLORSPACE_SMPTE170M :
+					  V4L2_COLORSPACE_SRGB;
+	} else if (ctx) {
+		pix->colorspace = ctx->colorspace;
+		pix->xfer_func = ctx->xfer_func;
+		pix->ycbcr_enc = ctx->ycbcr_enc;
+		pix->quantization = ctx->quantization;
+	} else {
+		pix->colorspace = fmt->is_yuv ? V4L2_COLORSPACE_SMPTE170M :
+						V4L2_COLORSPACE_SRGB;
+	}
 }
 
 static int b2r2_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
@@ -1031,19 +1049,22 @@ static int b2r2_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	pix->field = V4L2_FIELD_NONE;
 	pix->bytesperline = q->bytesperline;
 	pix->sizeimage = q->sizeimage;
-	pix->colorspace = q->fmt->is_yuv ? V4L2_COLORSPACE_SMPTE170M :
-					   V4L2_COLORSPACE_SRGB;
+	pix->colorspace = ctx->colorspace;
+	pix->xfer_func = ctx->xfer_func;
+	pix->ycbcr_enc = ctx->ycbcr_enc;
+	pix->quantization = ctx->quantization;
 	return 0;
 }
 
 static int b2r2_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
+	struct b2r2_ctx *ctx = fh_to_ctx(file_to_v4l2_fh(file));
 	bool is_out = V4L2_TYPE_IS_OUTPUT(f->type);
 	const struct b2r2_fmt *fmt = find_fmt(f->fmt.pix.pixelformat, is_out);
 
 	if (!fmt)
 		fmt = default_fmt(is_out);
-	b2r2_calc_pix(&f->fmt.pix, fmt);
+	b2r2_calc_pix(&f->fmt.pix, fmt, ctx, is_out);
 	return 0;
 }
 
@@ -1061,7 +1082,7 @@ static int b2r2_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	fmt = find_fmt(f->fmt.pix.pixelformat, is_out);
 	if (!fmt)
 		fmt = default_fmt(is_out);
-	b2r2_calc_pix(&f->fmt.pix, fmt);
+	b2r2_calc_pix(&f->fmt.pix, fmt, ctx, is_out);
 
 	q = get_q_data(ctx, f->type);
 	q->width = f->fmt.pix.width;
@@ -1069,6 +1090,12 @@ static int b2r2_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	q->bytesperline = f->fmt.pix.bytesperline;
 	q->sizeimage = f->fmt.pix.sizeimage;
 	q->fmt = fmt;
+	if (is_out) {
+		ctx->colorspace = f->fmt.pix.colorspace;
+		ctx->xfer_func = f->fmt.pix.xfer_func;
+		ctx->ycbcr_enc = f->fmt.pix.ycbcr_enc;
+		ctx->quantization = f->fmt.pix.quantization;
+	}
 	return 0;
 }
 
@@ -1271,10 +1298,17 @@ static int b2r2_open(struct file *file)
 	v4l2_fh_init(&ctx->fh, video_devdata(file));
 	file->private_data = &ctx->fh;
 
+	ctx->colorspace = V4L2_COLORSPACE_SMPTE170M;
+	ctx->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+	ctx->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	ctx->quantization = V4L2_QUANTIZATION_DEFAULT;
+
+	memset(&pix, 0, sizeof(pix));
 	ctx->q_data[0].fmt = default_fmt(true);
 	pix.width = 128;
 	pix.height = 128;
-	b2r2_calc_pix(&pix, ctx->q_data[0].fmt);
+	b2r2_calc_pix(&pix, ctx->q_data[0].fmt, ctx, true);
+	ctx->colorspace = pix.colorspace;
 	ctx->q_data[0].width = pix.width;
 	ctx->q_data[0].height = pix.height;
 	ctx->q_data[0].bytesperline = pix.bytesperline;
@@ -1283,7 +1317,7 @@ static int b2r2_open(struct file *file)
 	ctx->q_data[1].fmt = default_fmt(false);
 	pix.width = 128;
 	pix.height = 128;
-	b2r2_calc_pix(&pix, ctx->q_data[1].fmt);
+	b2r2_calc_pix(&pix, ctx->q_data[1].fmt, ctx, false);
 	ctx->q_data[1].width = pix.width;
 	ctx->q_data[1].height = pix.height;
 	ctx->q_data[1].bytesperline = pix.bytesperline;

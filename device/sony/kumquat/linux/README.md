@@ -685,13 +685,16 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
   captured 3 consecutive full-resolution `2608x1960` `BG10` frames
   (`10,223,360` B each, `mean=30.5..32.5`) and verified DW9714
   `V4L2_CID_FOCUS_ABSOLUTE` set/readback across `0 -> 256 -> 512 -> 0`.
+  With `sia_dma_pool` sized to 32 MiB (`0x0ad00000..0x0cd00000`, holding two
+  order-12 5MP buffers) and `cap->bus_info` aligned with `media_device`,
+  **`v4l2-compliance` passes 50/50 (0 fail, 0 warn) on both CSI0 and CSI1**.
 
 ## B2R2 2D Blitter / CSC (`u8500-b2r2` V4L2 M2M)
 
-- **Driver (`80130000.b2r2`, `0019-media-platform-add-u8500-b2r2-m2m-driver.patch`)**:
-  mainline V4L2 memory-to-memory driver (`drivers/media/platform/st/u8500-b2r2/u8500-b2r2.c`,
-  `stericsson,db8500-b2r2`, IRQ 82 / `GIC_SPI 56`, `db8500_b2r2_mcde_reg` supply,
-  `PRCMU_B2R2CLK` lazy power on open/release) registered as `/dev/video0`.
+- **Driver (`80130000.b2r2`, `global/drivers/media/platform/u8500-b2r2/u8500-b2r2.c`)**:
+  out-of-tree V4L2 memory-to-memory driver (`stericsson,db8500-b2r2`, IRQ 82 /
+  `GIC_SPI 56`, `db8500_b2r2_mcde_reg` supply, `PRCMU_B2R2CLK` runtime PM)
+  registered as `/dev/video0`. Passes **`v4l2-compliance` 49/49 (0 fail, 0 warn)**.
 - **Supported formats**:
   - Output (src): `ST12` (`YUV420MB`), `NV12`, `NV21`, `UYVY`, `VYUY`, `RGBP`,
     `BX24`, `BA24`, `XR24`, `AR24`, `BGR3`
@@ -1043,5 +1046,6 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
         `1920x1080` `UYVY` `4147200 B` with `cannot have a wl_buffer` cleanly
         without hanging). `u8500-b2r2` cleanly returns to `pm=suspended`.
       - `TRY_FMT` on `/dev/video1` accepts `UYVY`, `XR24`, `RGBP`, and `ST12`;
+        **`v4l2-compliance -d /dev/video1` passes 49/49 (0 fail, 0 warn)**;
         stock `v4l2h264dec` auto-negotiates `UYVY` (`BGRx`/`RGB16` capsfilters
         currently fail `h264parse` negotiation).

@@ -1048,8 +1048,7 @@ static int u8500_sia_querycap(struct file *file, void *priv,
 	strscpy(cap->driver, "u8500-sia-csi2", sizeof(cap->driver));
 	snprintf(cap->card, sizeof(cap->card), "DB8500 SIA CSI%u",
 		 port->csi_port);
-	snprintf(cap->bus_info, sizeof(cap->bus_info),
-		 "platform:u8500-sia-csi%u", port->csi_port);
+	strscpy(cap->bus_info, port->sia->mdev.bus_info, sizeof(cap->bus_info));
 	return 0;
 }
 
