@@ -32,6 +32,16 @@ if [ ! -d "$KERNEL" ]; then
 	git -C "$BASE_KERNEL" worktree add --detach "$KERNEL" HEAD
 fi
 
+# Apply device kernel patches idempotently.
+if [ -d "$DEV/linux/patches" ]; then
+	for p in "$DEV/linux/patches"/*.patch; do
+		[ -f "$p" ] || continue
+		if ! patch -d "$KERNEL" -p1 -R --dry-run --silent < "$p" >/dev/null 2>&1; then
+			patch -d "$KERNEL" -p1 < "$p"
+		fi
+	done
+fi
+
 KBUILD="make -C $KERNEL ARCH=arm64 CROSS_COMPILE=$CROSS_COMPILE"
 
 # Install board DTS into kernel tree.

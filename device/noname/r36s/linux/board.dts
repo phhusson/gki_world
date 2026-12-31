@@ -25,19 +25,6 @@
 	};
 
 	chosen {
-		#address-cells = <2>;
-		#size-cells = <2>;
-		ranges;
-
-		framebuffer@1d000000 {
-			compatible = "simple-framebuffer";
-			reg = <0x0 0x1d000000 0x0 0x00200000>;
-			memory-region = <&fb_reserved>;
-			width = <640>;
-			height = <480>;
-			stride = <2560>;
-			format = "x8r8g8b8";
-		};
 	};
 
 	memory@0 {
@@ -69,11 +56,6 @@
 
 		gkiw-log@1c100000 {
 			reg = <0x0 0x1c100000 0x0 0x00020000>;
-			no-map;
-		};
-
-		fb_reserved: framebuffer@1d000000 {
-			reg = <0x0 0x1d000000 0x0 0x00200000>;
 			no-map;
 		};
 	};
@@ -117,7 +99,6 @@
 		regulator-name = "vcc18_lcd_n";
 		gpio = <&gpio0 RK_PB5 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
-		regulator-always-on;
 		regulator-boot-on;
 	};
 };
@@ -147,6 +128,52 @@
 		<200000000>, <200000000>,
 		<150000000>, <150000000>,
 		<100000000>;
+};
+
+&display_subsystem {
+	status = "okay";
+};
+
+&dsi {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	ports {
+		dsi_out: port@1 {
+			reg = <1>;
+
+			mipi_out_panel: endpoint {
+				remote-endpoint = <&mipi_in_panel>;
+			};
+		};
+	};
+
+	internal_display: panel@0 {
+		compatible = "noname,r36s-panel";
+		reg = <0>;
+		backlight = <&backlight>;
+		reset-gpios = <&gpio3 RK_PB7 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&vcc18_lcd>;
+
+		port {
+			mipi_in_panel: endpoint {
+				remote-endpoint = <&mipi_out_panel>;
+			};
+		};
+	};
+};
+
+&dsi_dphy {
+	status = "okay";
+};
+
+&vopb {
+	status = "okay";
+};
+
+&vopb_mmu {
+	status = "okay";
 };
 
 &i2c0 {

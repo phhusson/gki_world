@@ -1,0 +1,137 @@
+diff --git a/drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi.c b/drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi.c
+index 8fc2e282f..2ef3f1247 100644
+--- a/drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi.c
+@@ -842,7 +842,7 @@ static void dw_mipi_dsi_vertical_timing_config(struct dw_mipi_dsi *dsi,
+ 
+ 	dsi_write(dsi, DSI_VID_VACTIVE_LINES, vactive);
+ 	dsi_write(dsi, DSI_VID_VSA_LINES, vsa);
+-	dsi_write(dsi, DSI_VID_VFP_LINES, vfp);
++	dsi_write(dsi, DSI_VID_VFP_LINES, min_t(u32, vfp, 1023));
+ 	dsi_write(dsi, DSI_VID_VBP_LINES, vbp);
+ }
+ 
+diff --git a/drivers/gpu/drm/rockchip/rockchip_drm_drv.h b/drivers/gpu/drm/rockchip/rockchip_drm_drv.h
+index 2e86ad009..31eaf6788 100644
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_drv.h
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_drv.h
+@@ -50,6 +50,7 @@ struct rockchip_crtc_state {
+ 	int output_flags;
+ 	bool enable_afbc;
+ 	bool yuv_overlay;
++	bool seamless_vfp;
+ 	u32 bus_format;
+ 	u32 bus_flags;
+ 	int color_space;
+diff --git a/drivers/gpu/drm/rockchip/rockchip_drm_vop.c b/drivers/gpu/drm/rockchip/rockchip_drm_vop.c
+index ba6b0528d..6239f8310 100644
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_vop.c
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop.c
+@@ -1513,17 +1513,75 @@ static void vop_wait_for_irq_handler(struct vop *vop)
+ 	synchronize_irq(vop->irq);
+ }
+ 
++static bool vop_mode_is_seamless_vfp(struct vop *vop,
++				     const struct drm_display_mode *old_mode,
++				     const struct drm_display_mode *new_mode)
++{
++	u32 max_vtotal;
++
++	if (!VOP_HAS_REG(vop, modeset, vtotal_pw))
++		return false;
++
++	if (old_mode->clock != new_mode->clock ||
++	    old_mode->hdisplay != new_mode->hdisplay ||
++	    old_mode->hsync_start != new_mode->hsync_start ||
++	    old_mode->hsync_end != new_mode->hsync_end ||
++	    old_mode->htotal != new_mode->htotal ||
++	    old_mode->vdisplay != new_mode->vdisplay ||
++	    old_mode->flags != new_mode->flags)
++		return false;
++
++	/*
++	 * Keeping vsync width and vertical back porch constant leaves
++	 * vact_st/vact_end and plane dsp_sty unchanged; only vtotal_pw moves.
++	 */
++	if ((old_mode->vsync_end - old_mode->vsync_start) !=
++	    (new_mode->vsync_end - new_mode->vsync_start))
++		return false;
++
++	if ((old_mode->vtotal - old_mode->vsync_end) !=
++	    (new_mode->vtotal - new_mode->vsync_end))
++		return false;
++
++	if (old_mode->vtotal == new_mode->vtotal)
++		return false;
++
++	max_vtotal = vop->data->modeset->vtotal_pw.mask >> 16;
++	if (!new_mode->vtotal || new_mode->vtotal > max_vtotal)
++		return false;
++
++	return true;
++}
++
+ static int vop_crtc_atomic_check(struct drm_crtc *crtc,
+ 				 struct drm_atomic_state *state)
+ {
++	struct drm_crtc_state *old_crtc_state = drm_atomic_get_old_crtc_state(state,
++									      crtc);
+ 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state,
+ 									  crtc);
+ 	struct vop *vop = to_vop(crtc);
+ 	struct drm_plane *plane;
+ 	struct drm_plane_state *plane_state;
+-	struct rockchip_crtc_state *s;
++	struct rockchip_crtc_state *old_s = to_rockchip_crtc_state(old_crtc_state);
++	struct rockchip_crtc_state *s = to_rockchip_crtc_state(crtc_state);
+ 	int afbc_planes = 0;
+ 
++	s->seamless_vfp = false;
++
++	if (old_crtc_state->active && crtc_state->active &&
++	    crtc_state->mode_changed && !crtc_state->active_changed &&
++	    !crtc_state->connectors_changed &&
++	    old_s->output_type == s->output_type &&
++	    old_s->output_mode == s->output_mode &&
++	    old_s->output_bpc == s->output_bpc &&
++	    old_s->bus_format == s->bus_format &&
++	    vop_mode_is_seamless_vfp(vop, &old_crtc_state->adjusted_mode,
++				     &crtc_state->adjusted_mode)) {
++		s->seamless_vfp = true;
++		crtc_state->mode_changed = false;
++	}
++
+ 	if (vop->lut_regs && crtc_state->color_mgmt_changed &&
+ 	    crtc_state->gamma_lut) {
+ 		unsigned int len;
+@@ -1554,7 +1612,6 @@ static int vop_crtc_atomic_check(struct drm_crtc *crtc,
+ 		return -EINVAL;
+ 	}
+ 
+-	s = to_rockchip_crtc_state(crtc_state);
+ 	s->enable_afbc = afbc_planes > 0;
+ 
+ 	return 0;
+@@ -1579,6 +1636,13 @@ static void vop_crtc_atomic_flush(struct drm_crtc *crtc,
+ 
+ 	/* Enable AFBC if there is some AFBC window, disable otherwise. */
+ 	s = to_rockchip_crtc_state(crtc->state);
++	if (s->seamless_vfp) {
++		const struct drm_display_mode *mode = &crtc->state->adjusted_mode;
++		u16 vtotal = mode->vtotal;
++		u16 vsync_len = mode->vsync_end - mode->vsync_start;
++
++		VOP_REG_SET(vop, modeset, vtotal_pw, (vtotal << 16) | vsync_len);
++	}
+ 	VOP_AFBC_SET(vop, enable, s->enable_afbc);
+ 	vop_cfg_done(vop);
+ 
+@@ -1642,6 +1706,8 @@ static struct drm_crtc_state *vop_crtc_duplicate_state(struct drm_crtc *crtc)
+ 	if (!rockchip_state)
+ 		return NULL;
+ 
++	rockchip_state->seamless_vfp = false;
++
+ 	__drm_atomic_helper_crtc_duplicate_state(crtc, &rockchip_state->base);
+ 	return &rockchip_state->base;
+ }
