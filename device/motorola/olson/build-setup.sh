@@ -85,5 +85,5 @@ exec "$ROOT/global/harness/linux/build-setup.sh" \
 	--dtb "$DTB" \
 	--modules "global/drivers/tee/qseecom" \
 	--firmware-yaml "$DEV/firmware.yaml" \
-	--cmdline "ignore_loglevel loglevel=8 nokaslr clk_ignore_unused pd_ignore_unused cpuidle.off=1 mitigations=off oops=panic panic=10 watchdog.open_timeout=60" \
+	--cmdline "ignore_loglevel loglevel=8 nokaslr cpuidle.off=1 mitigations=off oops=panic panic=10 watchdog.open_timeout=60" \
 	--out "$OUT"
