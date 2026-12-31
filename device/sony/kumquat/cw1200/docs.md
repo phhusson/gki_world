@@ -241,3 +241,35 @@ Compared with the CG2900 Cobra FM DSP (which streams continuous stereo I/Q over 
   3. **On-chip unsigned ARMv5TE DSP:** Because `STE0` is unsigned and the CW1200 ARM9 has 32 KB ITCM + 28 KB DTCM + 32 KB High SRAM + 64 KB PAC Shared SRAM, a custom receive-only firmware can sweep `0x0ABC00B4`, trigger 64-sample captures, run 64-point FFTs on-chip, and push wideband 2.4 GHz waterfall / spectrum-analyzer frames over SDIO at hundreds of sweeps/second.
 - **What CW1200 *cannot* easily do:**
   - There is **no continuous raw-ADC streaming DMA** to host RAM: `0x0ABB81C4..0x0ABB82C0` is a **64-sample snapshot buffer**, not a double-buffered continuous I/Q ring. Thus CW1200 is well-suited for **2.4 GHz wideband spectrum analysis, burst/energy hunting, and short baseband snapshots**, rather than continuous wideband I/Q recording.
+  - **5 GHz passive scan check (Xperia U hardware):** A strictly passive (`IEEE80211_CHAN_NO_IR`) 5–6 GHz scan across 37 channels (`5170–6080 MHz`) with the stock `cw1200` driver completed cleanly (`err=0`, firmware capability `0x000B`), returning **0 APs** while a 2.4 GHz control scan returned 8 APs (up to `-48.0 dBm`), confirming the Xperia U board has no populated 5 GHz RF front-end/antenna path despite the silicon 5 GHz VCO locking across `4477–6359 MHz`.
+
+---
+
+## 8. Custom Unsigned `STE0` Wideband Spectrum Sweeper (`sweep/`)
+
+Implemented and verified live on `BX9030V0CX` under `device/sony/kumquat/cw1200/sweep/`:
+
+- **[sweep/sweep_fw.c](sweep/sweep_fw.c) + [sweep/sweep_fw.ld](sweep/sweep_fw.ld):** Freestanding ARMv5TE receive-only firmware (`~1.9 KiB`) linked at PAC Shared SRAM `0x0900C000`.
+- **[sweep/mk_ste0.py](sweep/mk_ste0.py):** Patches stock `wsm_22.bin` at `0xFFF23C34` (called at the end of `0xFFF23A88` hardware/HIF init, just before entering the ROM scheduler loop `0xFFF0DFC4`) with an 8-byte Thumb-1→ARM32 trampoline (`ldr r0, [pc, #0]; bx r0; .word 0x0900C000`), appends `LOAD 0x0900C000` (`sweep_fw.bin`) and `LOAD 0x0900C800` (board `sdd_22.bin`), and recomputes the exact `-sum32` `STE0` checksum.
+- **[sweep/kmod/cw1200_dump.c](sweep/kmod/cw1200_dump.c):** Standalone SDIO AHB/APB probe and ROM-bootloader `STE0` downloader (`/sys/kernel/debug/cw1200_dump/load_ste0`), cleanly resetting the ARM9 on `rmmod`.
+- **[sweep/cw1200_sweep_view.py](sweep/cw1200_sweep_view.py):** Live host/on-device CLI configurator and ASCII spectrum viewer.
+
+### Boot, Calibration & Retuning Notes
+1. **HIF Mode Handoff:** `wsm_22.bin`'s early init (`0xFFF23A88`) waits for the host to clear `ST90TDS_CONFIG_ACCESS_MODE_BIT` (`BIT(10)`) before reaching `0xFFF23C34`. Pulsing `ACCESS_MODE = 0` for ~200 ms after `DOWNLOAD_SUCCESS` lets `sweep_entry()` start, after which `ACCESS_MODE = 1` can be restored permanently so the host reads/writes `0x09004000..0x09004FFF` via APB while the ARM9 sweeps at full speed.
+2. **Full Multi-Section SDD & Stock PHY Init:** Calling `0xFFF19AF5(0x0900C800)` dispatches all SDD sections via DTCM handler table `0x0400140C` (Section 0 `0xFFF1DA31` TCXO/FEM, Section 1 `0xFFF1D951` MAC, Section 3 `0xFFF24223` Cut 2.2 PHY RX/RSSI calibration). Following it with `phy_init(2)` (`0xFFF23D89`) → `phy_wake()` (`0xFFF23D5D`) → `phy_resume()` (`0xFFF23E03`) initializes the 26 MHz refclk, 80-entry RX AGC table, IQ/DC calibration, and Cut 2.2 RF/PHY register lists.
+3. **Clean AGC Retuning:** De-asserting `PAC RX_EN` (`0x09C00600 &= ~1`) around each `0x0ABC00B4` + `0xFFF20729()` PLL retune prevents the Digital PHY AGC from locking onto VCO unlock transients.
+4. **Shared SRAM Layout (free after `STE0` `EXEC`):**
+   - `0x09004000`: live `struct sweep_cfg` (`magic="CFG1"`, `start_mhz`, `step_mhz`, `n_bins`, `dwell_loops`, `flags`) — reconfigurable on the fly without reloading firmware.
+   - `0x09004100`: `struct sweep_hdr` (`magic="SWP1"`, `stage=1..5`, `seq`, range, last `0x0ABC00C8`/`0x0ABC00E8`) followed by up to 140 × 24-byte `struct sweep_bin` entries (11-bin hardware RPI histogram `0x0ABC8074..0x0ABC809C` with thresholds `-92..-55 dBm`, instantaneous/averaged RSSI, 64-sample 12-bit RX ADC RMS, and VCO cap code).
+
+### Live Hardware Results (`BX9030V0CX`)
+- **2.4 GHz ISM (`2400–2486 MHz`, `2 MHz` step):**
+  - Wi-Fi Ch 1 (`2402–2422 MHz`): avg up to `-71.6 dBm` (`2418 MHz`, `32.2% > -65 dBm`), peaks `> -55 dBm`, raw RX ADC bursts up to `480` LSB RMS (`2402 MHz`).
+  - Quiet mid-band (`2428–2448 MHz`): drops to `-86.4 dBm` (`0.0% > -65 dBm` at `2442 MHz`).
+  - Wi-Fi Ch 11 (`2452–2474 MHz`, centered at `2462 MHz`): avg up to `-59.7 dBm` / `83.5% > -65 dBm` (`2454–2456 MHz`), `-68.9` to `-71.5 dBm` across `2462–2468 MHz`, dropping back to `-85..-88 dBm` above `2476 MHz`.
+- **Wideband `2170–2740 MHz` (`10 MHz` step, `580 MHz` span):**
+  - `2170–2340 MHz`: flat `-94.0 dBm` noise floor (`bb = 5/6` LSB RMS).
+  - `2400–2480 MHz`: live 2.4 GHz Wi-Fi/BLE (`-84.1` to `-72.9 dBm`).
+  - `2580–2610 MHz`: flat `-93.9 dBm` guard band (`bb = 5/6`).
+  - **`2620–2690 MHz` (3GPP LTE Band 7 Downlink):** rises cleanly from `-92.9 dBm` at `2620 MHz` to **`-74.9 dBm`** (`bb` up to `38/42` LSB RMS) across the entire 70 MHz downlink allocation, then drops sharply back to **`-94.0 dBm`** at `2700–2740 MHz`.
+
