@@ -5,7 +5,7 @@
  * libtee.so, libcops.so, libta.so, libmiscta.so, and libS1SL.so stack with a
  * single small static C binary talking directly to mainline Linux drivers:
  *   - /dev/sec        (u8500-shrm security channel: SIPC framing)
- *   - /dev/tee        (ux500-tee ISSW secure-world bridge: loads cops_ta.ssw)
+ *   - /dev/tee0       (drivers/tee/ux500 generic Linux TEE subsystem: cops_ta.ssw)
  *   - /dev/mmcblk0p2  (Sony Trim Area, read-only: unit 0x09f7 radio bands)
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <linux/tee.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -23,49 +24,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* ---------------- ux500_tee.c userspace ABI (32-bit ARM) ---------------- */
-
-#define TEED_OPEN_SESSION       0x00000000U
-#define TEED_CLOSE_SESSION      0x00000001U
-#define TEED_INVOKE             0x00000002U
-
-#define TEEC_MEM_INPUT          0x00000001U
-#define TEEC_MEM_OUTPUT         0x00000002U
-#define TEEC_MEM_INOUT          (TEEC_MEM_INPUT | TEEC_MEM_OUTPUT)
-
-struct tee_sharedmemory {
-    uint32_t buffer;
-    uint32_t size;
-    uint32_t flags;
-};
-
-struct tee_operation {
-    struct tee_sharedmemory shm[4];
-    uint32_t flags;
-};
-
-struct tee_user_session {
-    uint32_t state;
-    uint32_t err;
-    uint32_t origin;
-    uint32_t id;
-    uint32_t vaddr[4];
-    uint32_t ta;
-    uint32_t uuid;
-    uint32_t cmd;
-    uint32_t driver_cmd;
-    uint32_t ta_size;
-    uint32_t op;
-    uint32_t sync;
-};
-
-struct tee_read {
-    uint32_t err;
-    uint32_t origin;
-};
+#ifndef TEE_IMPL_ID_UX500
+#define TEE_IMPL_ID_UX500               5
+#endif
+#ifndef TEE_UX500_SESS_FLAG_PACKED_LEN
+#define TEE_UX500_SESS_FLAG_PACKED_LEN  (1U << 0)
+#endif
 
 /* ---------------- COPS_DATA TLV v2 container format ---------------- */
 
@@ -73,9 +42,9 @@ struct tee_read {
 #define COPS_PARAM_MODEM_DATA   0x1000U
 #define COPS_PARAM_SIPC_MSG     0xF002U
 
-#define COPS_IN_CAP             1024U
+#define COPS_IN_CAP             4096U
 #define COPS_CDATA_CAP          4096U
-#define COPS_OUT_CAP            1024U
+#define COPS_OUT_CAP            4096U
 #define SIPC_MIN_LEN            40U
 #define SIPC_MAX_LEN            4096U
 
@@ -182,7 +151,6 @@ static bool cops_buf_set_param(struct cops_buf *b, uint16_t id,
     if (tlen > 0xffffU)
         return false;
 
-    /* Replace existing parameter if present */
     uint32_t off = 4;
     while (off + 4 <= b->len) {
         uint16_t pid = get_le16(b->data + off);
@@ -205,7 +173,6 @@ static bool cops_buf_set_param(struct cops_buf *b, uint16_t id,
         off += cur_tlen;
     }
 
-    /* Otherwise append */
     if (b->len + tlen > b->cap)
         return false;
     put_le16(b->data + b->len + 0, id);
@@ -216,12 +183,10 @@ static bool cops_buf_set_param(struct cops_buf *b, uint16_t id,
     return true;
 }
 
-/* Populate a clean-room default COPS_DATA container when no .csd file is given */
 static void cops_data_build_default(struct cops_buf *b)
 {
     cops_buf_init(b);
 
-    /* Minimal unlocked modem defaults */
     static const uint8_t def_imei[6] = { 0x62, 0x57, 0x25, 0x93, 0x3c, 0x00 };
     static const uint8_t def_pin[8]  = { '0', '0', '0', '0', 0, 0, 0, 0 };
     static const uint8_t unlocked = 0x02;
@@ -244,7 +209,6 @@ static void cops_data_build_default(struct cops_buf *b)
         cops_buf_set_param(b, (uint16_t)(0x0030 + i), u32buf, 4);
     }
 
-    /* Default quad-band GSM + WCDMA band masks (overridden by Trim Area 0x09f7) */
     put_le32(modem_data + 8,  0x0000000fU);
     put_le32(modem_data + 12, 0x00000081U);
     cops_buf_set_param(b, COPS_PARAM_MODEM_DATA, modem_data, sizeof(modem_data));
@@ -275,7 +239,6 @@ static bool ta_read_unit(const char *ta_dev, uint32_t target_id,
         if (get_le32(blk) != TA_MAGIC)
             continue;
 
-        /* Walk 16-byte unit headers: [u32 id, u32 size, u32 magic, u32 flags] */
         size_t pos = 0x0c;
         while (pos + 16 <= (size_t)n) {
             uint32_t uid   = get_le32(blk + pos + 0);
@@ -284,7 +247,6 @@ static bool ta_read_unit(const char *ta_dev, uint32_t target_id,
             uint32_t flags = get_le32(blk + pos + 12);
 
             if (magic != TA_MAGIC) {
-                /* Skip forward word-by-word if block header or deleted gap differs */
                 pos += 4;
                 continue;
             }
@@ -342,90 +304,181 @@ static int sipc_type_to_taf_id(uint8_t msg_type)
     }
 }
 
-/* ---------------- /dev/tee ISSW session wrapper ---------------- */
+/* ---------------- Mainline Linux /dev/tee0 client wrapper ---------------- */
+
+struct tee_shm_buf {
+    int fd;
+    int id;
+    size_t size;
+    uint8_t *map;
+};
 
 struct tee_ctx {
     int fd;
-    uint8_t *ta_buf;
-    size_t ta_size;
+    uint32_t session;
+    struct tee_shm_buf shm_in;
+    struct tee_shm_buf shm_cdata;
+    struct tee_shm_buf shm_out;
 };
+
+static bool tee_shm_alloc_map(int tee_fd, size_t size, struct tee_shm_buf *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->fd = -1;
+
+    struct tee_ioctl_shm_alloc_data data;
+    memset(&data, 0, sizeof(data));
+    data.size = size;
+
+    int sfd = ioctl(tee_fd, TEE_IOC_SHM_ALLOC, &data);
+    if (sfd < 0) {
+        fprintf(stderr, "u8500-copsd: TEE_IOC_SHM_ALLOC(%zu) failed: %s\n",
+                size, strerror(errno));
+        return false;
+    }
+
+    void *ptr = mmap(NULL, data.size, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+    if (ptr == MAP_FAILED) {
+        fprintf(stderr, "u8500-copsd: mmap(tee_shm %llu) failed: %s\n",
+                (unsigned long long)data.size, strerror(errno));
+        close(sfd);
+        return false;
+    }
+
+    out->fd = sfd;
+    out->id = data.id;
+    out->size = (size_t)data.size;
+    out->map = ptr;
+    return true;
+}
+
+static void tee_shm_release(struct tee_shm_buf *b)
+{
+    if (b->map && b->map != MAP_FAILED) {
+        munmap(b->map, b->size);
+        b->map = NULL;
+    }
+    if (b->fd >= 0) {
+        close(b->fd);
+        b->fd = -1;
+    }
+}
 
 static bool tee_open_ta(struct tee_ctx *ctx, const char *tee_dev, const char *ta_path)
 {
     memset(ctx, 0, sizeof(*ctx));
     ctx->fd = -1;
-
-    int tfd = open(ta_path, O_RDONLY);
-    if (tfd < 0) {
-        fprintf(stderr, "u8500-copsd: open TA '%s' failed: %s\n",
-                ta_path, strerror(errno));
-        return false;
-    }
-    struct stat st;
-    if (fstat(tfd, &st) < 0 || st.st_size <= 0 || st.st_size > 2 * 1024 * 1024) {
-        fprintf(stderr, "u8500-copsd: invalid TA size for '%s'\n", ta_path);
-        close(tfd);
-        return false;
-    }
-    ctx->ta_size = (size_t)st.st_size;
-    ctx->ta_buf = malloc(ctx->ta_size);
-    if (!ctx->ta_buf) {
-        close(tfd);
-        return false;
-    }
-    size_t off = 0;
-    while (off < ctx->ta_size) {
-        ssize_t r = read(tfd, ctx->ta_buf + off, ctx->ta_size - off);
-        if (r <= 0) {
-            if (r < 0 && errno == EINTR) continue;
-            fprintf(stderr, "u8500-copsd: short read on TA '%s'\n", ta_path);
-            close(tfd);
-            free(ctx->ta_buf);
-            ctx->ta_buf = NULL;
-            return false;
-        }
-        off += (size_t)r;
-    }
-    close(tfd);
+    ctx->shm_in.fd = -1;
+    ctx->shm_cdata.fd = -1;
+    ctx->shm_out.fd = -1;
 
     ctx->fd = open(tee_dev, O_RDWR);
     if (ctx->fd < 0) {
         fprintf(stderr, "u8500-copsd: open '%s' failed: %s\n",
                 tee_dev, strerror(errno));
-        free(ctx->ta_buf);
-        ctx->ta_buf = NULL;
         return false;
     }
 
-    struct tee_user_session us;
-    memset(&us, 0, sizeof(us));
-    us.driver_cmd = TEED_OPEN_SESSION;
-    us.ta = (uint32_t)(uintptr_t)ctx->ta_buf;
-    us.ta_size = (uint32_t)ctx->ta_size;
-
-    if (write(ctx->fd, &us, sizeof(us)) != (ssize_t)sizeof(us)) {
-        fprintf(stderr, "u8500-copsd: TEED_OPEN_SESSION write failed: %s\n",
+    struct tee_ioctl_version_data vers;
+    memset(&vers, 0, sizeof(vers));
+    if (ioctl(ctx->fd, TEE_IOC_VERSION, &vers) < 0) {
+        fprintf(stderr, "u8500-copsd: TEE_IOC_VERSION failed: %s\n",
                 strerror(errno));
-        close(ctx->fd);
-        ctx->fd = -1;
-        free(ctx->ta_buf);
-        ctx->ta_buf = NULL;
-        return false;
+        goto err_close;
+    }
+    if (vers.impl_id != TEE_IMPL_ID_UX500) {
+        fprintf(stderr, "u8500-copsd: unexpected TEE impl_id=%u (expected %u)\n",
+                vers.impl_id, TEE_IMPL_ID_UX500);
+        goto err_close;
     }
 
-    struct tee_read tr;
-    if (read(ctx->fd, &tr, sizeof(tr)) != (ssize_t)sizeof(tr) || tr.err != 0) {
-        fprintf(stderr, "u8500-copsd: TEED_OPEN_SESSION err=0x%x origin=0x%x\n",
-                tr.err, tr.origin);
-        close(ctx->fd);
-        ctx->fd = -1;
-        free(ctx->ta_buf);
-        ctx->ta_buf = NULL;
-        return false;
+    int tfd = open(ta_path, O_RDONLY);
+    if (tfd < 0) {
+        fprintf(stderr, "u8500-copsd: open TA '%s' failed: %s\n",
+                ta_path, strerror(errno));
+        goto err_close;
+    }
+    struct stat st;
+    if (fstat(tfd, &st) < 0 || st.st_size <= 0 || st.st_size > 2 * 1024 * 1024) {
+        fprintf(stderr, "u8500-copsd: invalid TA size for '%s'\n", ta_path);
+        close(tfd);
+        goto err_close;
+    }
+    size_t ta_size = (size_t)st.st_size;
+
+    struct tee_shm_buf ta_shm;
+    if (!tee_shm_alloc_map(ctx->fd, ta_size, &ta_shm)) {
+        close(tfd);
+        goto err_close;
     }
 
-    log_msg(0, "loaded TA '%s' (%zu bytes) on %s", ta_path, ctx->ta_size, tee_dev);
+    size_t off = 0;
+    while (off < ta_size) {
+        ssize_t r = read(tfd, ta_shm.map + off, ta_size - off);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            fprintf(stderr, "u8500-copsd: short read on TA '%s'\n", ta_path);
+            close(tfd);
+            tee_shm_release(&ta_shm);
+            goto err_close;
+        }
+        off += (size_t)r;
+    }
+    close(tfd);
+
+    /* Open session with signed .ssw TA in params[0] and packed-len flag in params[1] */
+    struct {
+        struct tee_ioctl_open_session_arg arg;
+        struct tee_ioctl_param params[2];
+    } req;
+    memset(&req, 0, sizeof(req));
+    req.arg.clnt_login = TEE_IOCTL_LOGIN_PUBLIC;
+    req.arg.num_params = 2;
+
+    req.params[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT;
+    req.params[0].a = 0;
+    req.params[0].b = ta_size;
+    req.params[0].c = (uint64_t)(uint32_t)ta_shm.id;
+
+    req.params[1].attr = TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INPUT;
+    req.params[1].a = TEE_UX500_SESS_FLAG_PACKED_LEN;
+
+    struct tee_ioctl_buf_data buf = {
+        .buf_ptr = (uintptr_t)&req,
+        .buf_len = sizeof(req),
+    };
+
+    int rc = ioctl(ctx->fd, TEE_IOC_OPEN_SESSION, &buf);
+    tee_shm_release(&ta_shm);
+    if (rc < 0 || req.arg.ret != 0) {
+        fprintf(stderr, "u8500-copsd: TEE_IOC_OPEN_SESSION failed (rc=%d errno=%d ret=0x%x orig=0x%x)\n",
+                rc, errno, req.arg.ret, req.arg.ret_origin);
+        goto err_close;
+    }
+
+    ctx->session = req.arg.session;
+
+    if (!tee_shm_alloc_map(ctx->fd, COPS_IN_CAP, &ctx->shm_in) ||
+        !tee_shm_alloc_map(ctx->fd, COPS_CDATA_CAP, &ctx->shm_cdata) ||
+        !tee_shm_alloc_map(ctx->fd, COPS_OUT_CAP, &ctx->shm_out))
+        goto err_sess;
+
+    log_msg(0, "loaded TA '%s' (%zu bytes) on %s (session=%u, impl_caps=0x%x)",
+            ta_path, ta_size, tee_dev, ctx->session, vers.impl_caps);
     return true;
+
+err_sess:
+    tee_shm_release(&ctx->shm_out);
+    tee_shm_release(&ctx->shm_cdata);
+    tee_shm_release(&ctx->shm_in);
+    {
+        struct tee_ioctl_close_session_arg carg = { .session = ctx->session };
+        ioctl(ctx->fd, TEE_IOC_CLOSE_SESSION, &carg);
+    }
+err_close:
+    close(ctx->fd);
+    ctx->fd = -1;
+    return false;
 }
 
 static bool tee_invoke_cops(struct tee_ctx *ctx, uint32_t taf_id,
@@ -433,70 +486,71 @@ static bool tee_invoke_cops(struct tee_ctx *ctx, uint32_t taf_id,
                             struct cops_buf *cdata_b,
                             struct cops_buf *out_b)
 {
-    struct tee_operation op;
-    memset(&op, 0, sizeof(op));
+    struct {
+        struct tee_ioctl_invoke_arg arg;
+        struct tee_ioctl_param params[3];
+    } req;
+    memset(&req, 0, sizeof(req));
 
-    op.flags = 0x7U; /* shm[0], shm[1], shm[2] */
-    op.shm[0].buffer = (uint32_t)(uintptr_t)in_b->data;
-    op.shm[0].size   = in_b->len;
-    op.shm[0].flags  = TEEC_MEM_INPUT;
+    req.arg.func = taf_id;
+    req.arg.session = ctx->session;
+    req.arg.num_params = 3;
 
-    op.shm[1].buffer = (uint32_t)(uintptr_t)cdata_b->data;
-    op.shm[1].size   = cdata_b->cap;
-    op.shm[1].flags  = (cdata_b->len << 16) | TEEC_MEM_INOUT;
+    req.params[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT;
+    req.params[0].a = 0;
+    req.params[0].b = in_b->len;
+    req.params[0].c = (uint64_t)(uint32_t)ctx->shm_in.id;
 
-    op.shm[2].buffer = (uint32_t)(uintptr_t)out_b->data;
-    op.shm[2].size   = out_b->cap;
-    op.shm[2].flags  = (out_b->len << 16) | TEEC_MEM_INOUT;
+    req.params[1].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT;
+    req.params[1].a = 0;
+    req.params[1].b = cdata_b->len;
+    req.params[1].c = (uint64_t)(uint32_t)ctx->shm_cdata.id;
 
-    struct tee_user_session us;
-    memset(&us, 0, sizeof(us));
-    us.driver_cmd = TEED_INVOKE;
-    us.cmd = taf_id;
-    us.op = (uint32_t)(uintptr_t)&op;
+    req.params[2].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT;
+    req.params[2].a = 0;
+    req.params[2].b = out_b->len;
+    req.params[2].c = (uint64_t)(uint32_t)ctx->shm_out.id;
 
-    if (write(ctx->fd, &us, sizeof(us)) != (ssize_t)sizeof(us)) {
-        log_msg(0, "TEED_INVOKE(taf=%u) write failed: %s", taf_id, strerror(errno));
+    struct tee_ioctl_buf_data buf = {
+        .buf_ptr = (uintptr_t)&req,
+        .buf_len = sizeof(req),
+    };
+
+    if (ioctl(ctx->fd, TEE_IOC_INVOKE, &buf) < 0) {
+        log_msg(0, "TEE_IOC_INVOKE(taf=%u) ioctl failed: %s", taf_id, strerror(errno));
         return false;
     }
 
-    struct tee_read tr;
-    if (read(ctx->fd, &tr, sizeof(tr)) != (ssize_t)sizeof(tr)) {
-        log_msg(0, "TEED_INVOKE(taf=%u) read failed: %s", taf_id, strerror(errno));
+    if (req.arg.ret != 0) {
+        log_msg(0, "TEE_IOC_INVOKE(taf=%u) returned err=0x%x origin=0x%x",
+                taf_id, req.arg.ret, req.arg.ret_origin);
         return false;
     }
 
-    if (tr.err != 0) {
-        log_msg(0, "TEED_INVOKE(taf=%u) returned err=0x%x origin=0x%x",
-                taf_id, tr.err, tr.origin);
-        return false;
-    }
+    if (req.params[1].b >= 4 && req.params[1].b <= cdata_b->cap)
+        cdata_b->len = (uint32_t)req.params[1].b;
+    if (req.params[2].b <= out_b->cap)
+        out_b->len = (uint32_t)req.params[2].b;
 
-    uint32_t new_cdata_len = op.shm[1].flags >> 16;
-    uint32_t new_out_len   = op.shm[2].flags >> 16;
-    if (new_cdata_len >= 4 && new_cdata_len <= cdata_b->cap)
-        cdata_b->len = new_cdata_len;
-    if (new_out_len <= out_b->cap)
-        out_b->len = new_out_len;
-
-    log_msg(1, "TEED_INVOKE(taf=%u) OK: cdata=%uB out=%uB",
+    log_msg(1, "TEE_IOC_INVOKE(taf=%u) OK: cdata=%uB out=%uB",
             taf_id, cdata_b->len, out_b->len);
     return true;
 }
 
 static void tee_close_ta(struct tee_ctx *ctx)
 {
+    tee_shm_release(&ctx->shm_out);
+    tee_shm_release(&ctx->shm_cdata);
+    tee_shm_release(&ctx->shm_in);
     if (ctx->fd >= 0) {
-        struct tee_user_session us;
-        memset(&us, 0, sizeof(us));
-        us.driver_cmd = TEED_CLOSE_SESSION;
-        ssize_t ignored = write(ctx->fd, &us, sizeof(us));
-        (void)ignored;
+        if (ctx->session) {
+            struct tee_ioctl_close_session_arg carg = { .session = ctx->session };
+            ioctl(ctx->fd, TEE_IOC_CLOSE_SESSION, &carg);
+            ctx->session = 0;
+        }
         close(ctx->fd);
         ctx->fd = -1;
     }
-    free(ctx->ta_buf);
-    ctx->ta_buf = NULL;
 }
 
 static bool load_file_into_cops_buf(const char *path, struct cops_buf *b)
@@ -516,12 +570,12 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
         "Usage: %s [-t cops_ta.ssw] [-T /dev/mmcblk0p2] [-c COPS_DATA_0.csd]\n"
-        "          [-s /dev/sec] [-e /dev/tee] [-v] [-b]\n"
+        "          [-s /dev/sec] [-e /dev/tee0] [-v] [-b]\n"
         "  -t path   Signed cops_ta.ssw TrustZone TA (default: /lib/firmware/tee/cops_ta.ssw)\n"
         "  -T dev    Sony Trim Area block device, read-only (default: /dev/mmcblk0p2)\n"
         "  -c path   Optional COPS_DATA_0.csd file (default: built-in defaults in RAM)\n"
         "  -s dev    SHRM security device (default: /dev/sec)\n"
-        "  -e dev    ux500 TEE device (default: /dev/tee)\n"
+        "  -e dev    Linux TEE subsystem device (default: /dev/tee0)\n"
         "  -v        Increase verbosity\n"
         "  -b        Daemonize (run in background)\n",
         prog);
@@ -533,7 +587,7 @@ int main(int argc, char **argv)
     const char *ta_dev     = "/dev/mmcblk0p2";
     const char *csd_path   = NULL;
     const char *sec_dev    = "/dev/sec";
-    const char *tee_dev    = "/dev/tee";
+    const char *tee_dev    = "/dev/tee0";
     bool background        = false;
     int opt;
 
@@ -563,14 +617,14 @@ int main(int argc, char **argv)
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    uint8_t in_mem[COPS_IN_CAP];
-    uint8_t cdata_mem[COPS_CDATA_CAP];
-    uint8_t out_mem[COPS_OUT_CAP];
-    uint8_t sipc_rx[SIPC_MAX_LEN];
+    struct tee_ctx tee;
+    if (!tee_open_ta(&tee, tee_dev, ta_path))
+        return 1;
 
-    struct cops_buf in_b    = { .data = in_mem,    .len = 0, .cap = sizeof(in_mem) };
-    struct cops_buf cdata_b = { .data = cdata_mem, .len = 0, .cap = sizeof(cdata_mem) };
-    struct cops_buf out_b   = { .data = out_mem,   .len = 0, .cap = sizeof(out_mem) };
+    struct cops_buf in_b    = { .data = tee.shm_in.map,    .len = 0, .cap = (uint32_t)tee.shm_in.size };
+    struct cops_buf cdata_b = { .data = tee.shm_cdata.map, .len = 0, .cap = (uint32_t)tee.shm_cdata.size };
+    struct cops_buf out_b   = { .data = tee.shm_out.map,   .len = 0, .cap = (uint32_t)tee.shm_out.size };
+    uint8_t sipc_rx[SIPC_MAX_LEN];
 
     if (csd_path && load_file_into_cops_buf(csd_path, &cdata_b)) {
         log_msg(0, "loaded COPS_DATA from '%s' (%u bytes)", csd_path, cdata_b.len);
@@ -579,7 +633,6 @@ int main(int argc, char **argv)
         log_msg(0, "initialized default COPS_DATA in RAM (%u bytes)", cdata_b.len);
     }
 
-    /* Inject Sony Trim Area unit 0x09f7 (GSM/WCDMA radio band masks) */
     if (ta_dev && ta_dev[0] != '\0') {
         uint8_t ta_bands[16];
         size_t ta_bands_len = 0;
@@ -606,10 +659,6 @@ int main(int argc, char **argv)
                     TA_UNIT_RADIO_BANDS, ta_dev);
         }
     }
-
-    struct tee_ctx tee;
-    if (!tee_open_ta(&tee, tee_dev, ta_path))
-        return 1;
 
     while (!g_stop) {
         int sfd = open(sec_dev, O_RDWR);

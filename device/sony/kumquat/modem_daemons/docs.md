@@ -78,12 +78,12 @@ Access) RPC protocol.
 
 ---
 
-## 2. `u8500-copsd` — COPS + Trim Area + ISSW TEE Daemon (`/dev/sec`, `/dev/tee`, `/dev/mmcblk0p2`)
+## 2. `u8500-copsd` — COPS + Trim Area + ISSW TEE Daemon (`/dev/sec`, `/dev/tee0`, `/dev/mmcblk0p2`)
 
 `u8500-copsd` bridges modem security IPC requests on `/dev/sec`
 (`L2_HEADER_SECURITY`) to the signed `cops_ta.ssw` TrustZone TA via the mainline
-`ux500-tee` driver (`/dev/tee`), injecting Sony Trim Area radio band masks
-directly from `/dev/mmcblk0p2` without `tad`.
+Linux TEE subsystem driver (`drivers/tee/ux500`, `/dev/tee0`), injecting Sony
+Trim Area radio band masks directly from `/dev/mmcblk0p2` without `tad`.
 
 ### Sony Trim Area Parser (Read-Only)
 
@@ -102,19 +102,22 @@ directly from `/dev/mmcblk0p2` without `tad`.
   TLVs `[uint16_t param_id, uint16_t total_len, uint8_t value[total_len - 4]]`.
 - `u8500-copsd` builds a clean 285-byte default `COPS_DATA` container in RAM
   (or optionally loads an existing `.csd` file via `-c`).
-- `/dev/tee` (`ux500_tee.c` ABI):
-  - Open session: `write()` 60-byte `struct tee_user_session` with
-    `driver_cmd = 0` (`TEED_OPEN_SESSION`), `ta = (u32)ta_buf`, `ta_size = 50264`,
-    followed by `read()` of 8-byte `struct tee_read`.
-  - Invoke TA: `write()` `struct tee_user_session` with `driver_cmd = 2`
-    (`TEED_INVOKE`), `cmd = taf_id`, `op = (u32)&op` (`op.flags = 0x7`):
-    - `shm[0]` (`TEEC_MEM_INPUT`): input TLV container holding `0xF002` = raw
+- `/dev/tee0` (`drivers/tee/ux500`, `TEE_IMPL_ID_UX500 = 5`):
+  - Shared memory: allocated directly with `TEE_IOC_SHM_ALLOC` and `mmap()`
+    (physically contiguous lowmem pages via `tee_dyn_shm_alloc_helper()`,
+    zero-copy on invoke).
+  - Open session: `TEE_IOC_OPEN_SESSION` with signed `cops_ta.ssw` in
+    `params[0]` (`TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT`) and
+    `TEE_UX500_SESS_FLAG_PACKED_LEN` in `params[1]`
+    (`TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INPUT`).
+  - Invoke TA: `TEE_IOC_INVOKE` (`func = taf_id`) with 3 `MEMREF` parameters:
+    - `params[0]` (`MEMREF_INPUT`): input TLV container holding `0xF002` = raw
       incoming SIPC request (`>= 40` bytes, LE `u16` length at bytes `[2..3]`).
-    - `shm[1]` (`TEEC_MEM_INOUT`): `COPS_DATA` container (cap 4096 B, current
-      length in `flags >> 16`, updated length returned in `flags >> 16`).
-    - `shm[2]` (`TEEC_MEM_INOUT`): output TLV container (cap 1024 B, initialized
-      to 4-byte header, returned length in `flags >> 16`); TLV `0xF002` payload
-      is written directly back to `/dev/sec`.
+    - `params[1]` (`MEMREF_INOUT`): `COPS_DATA` container (`b = cdata_len`,
+      updated length returned in `params[1].b`).
+    - `params[2]` (`MEMREF_INOUT`): output TLV container (`b = 4`, returned
+      length in `params[2].b`); TLV `0xF002` payload is written directly back
+      to `/dev/sec`.
 
 ### SIPC Message Type Dispatch Table
 

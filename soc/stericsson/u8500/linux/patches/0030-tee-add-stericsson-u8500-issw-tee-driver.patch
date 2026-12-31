@@ -1,0 +1,1418 @@
+diff --git a/drivers/soc/ux500/Kconfig b/drivers/soc/ux500/Kconfig
+index 2d0e429..78f9176 100644
+--- a/drivers/soc/ux500/Kconfig
++++ b/drivers/soc/ux500/Kconfig
+@@ -15,10 +15,3 @@ config UX500_SHRM
+ 	  Support for the ST-Ericsson DB8500 APE-to-CMT Shared Memory (SHRM)
+ 	  modem IPC transport exposing the shrm0 Phonet network interface and
+ 	  /dev/rpc, /dev/sec, and /dev/modemaudio packet character devices.
+-
+-config UX500_TEE
+-	bool "ST-Ericsson U8500 ISSW TEE driver (/dev/tee)"
+-	depends on ARCH_U8500
+-	help
+-	  Exposes /dev/tee bridging ST-Ericsson TEEC user-space clients
+-	  (such as copsdaemon) to the DB8500 Public Boot ROM ISSW SMC bridge.
+diff --git a/drivers/soc/ux500/Makefile b/drivers/soc/ux500/Makefile
+index e2acf3f..5d5881c 100644
+--- a/drivers/soc/ux500/Makefile
++++ b/drivers/soc/ux500/Makefile
+@@ -1,4 +1,3 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_UX500_SOC_ID) += ux500-soc-id.o
+ obj-$(CONFIG_UX500_SHRM) += u8500_shrm.o
+-obj-$(CONFIG_UX500_TEE) += ux500_tee.o
+diff --git a/drivers/soc/ux500/ux500_tee.c b/drivers/soc/ux500/ux500_tee.c
+deleted file mode 100644
+index ff9da07..0000000
+--- a/drivers/soc/ux500/ux500_tee.c
++++ /dev/null
+@@ -1,445 +0,0 @@
+-// SPDX-License-Identifier: GPL-2.0-only
+-/*
+- * ST-Ericsson U8500 TrustZone / ISSW TEE character device driver (/dev/tee).
+- *
+- * Bridges user-space TEEC clients (such as copsdaemon loading cops_ta.ssw for
+- * DB8500 modem authentication) to the DB8500 Public Boot ROM SMC bridge at
+- * 0x90017300 (ISSWAPI_EXECUTE_TA / ISSWAPI_CLOSE_TA).
+- *
+- * Based on the ST-Ericsson U8500 TEE driver (Martin Hovang, Joakim Bech).
+- */
+-
+-#include <linux/fs.h>
+-#include <linux/gfp.h>
+-#include <linux/init.h>
+-#include <linux/io.h>
+-#include <linux/kernel.h>
+-#include <linux/miscdevice.h>
+-#include <linux/mm.h>
+-#include <linux/module.h>
+-#include <linux/mutex.h>
+-#include <linux/slab.h>
+-#include <linux/stdarg.h>
+-#include <linux/uaccess.h>
+-
+-#define U8500_BOOT_ROM_BASE		0x90000000
+-#define U8500_BOOT_ROM_SIZE		0x00020000
+-#define U8500_SEC_ROM_BRIDGE_OFF	0x00017300
+-
+-#define ISSWAPI_EXECUTE_TA		0x11000001U
+-#define ISSWAPI_CLOSE_TA		0x11000002U
+-#define SEC_ROM_NO_FLAG_MASK		0x0000U
+-
+-#define TEED_OPEN_SESSION		0x00000000U
+-#define TEED_CLOSE_SESSION		0x00000001U
+-#define TEED_INVOKE			0x00000002U
+-
+-#define TEED_SUCCESS			0x00000000U
+-#define TEED_ERROR_BAD_PARAMETERS	0xFFFF0006U
+-#define TEED_ERROR_BAD_STATE		0xFFFF0007U
+-#define TEED_ERROR_OUT_OF_MEMORY	0xFFFF000CU
+-#define TEED_ERROR_COMMUNICATION	0xFFFF000EU
+-
+-#define TEED_ORIGIN_DRIVER		0x00000002U
+-
+-#define TEEC_CONFIG_PAYLOAD_REF_COUNT	4
+-#define TEEC_MEM_INPUT			0x00000001U
+-#define TEEC_MEM_OUTPUT			0x00000002U
+-
+-#define TEED_STATE_OPEN_DEV		0
+-#define TEED_STATE_OPEN_SESSION		1
+-
+-#define TEE_MAX_BUF_SIZE		(4 * 1024 * 1024)
+-
+-/* User-space ABI structures matching libtee.so on 32-bit ARM */
+-struct tee_uuid {
+-	u32 time_low;
+-	u16 time_mid;
+-	u16 time_hi_and_version;
+-	u8 clock_seq_and_node[8];
+-};
+-
+-struct tee_sharedmemory {
+-	u32 buffer;	/* user ptr in userspace; phys addr when passed to ISSW */
+-	u32 size;
+-	u32 flags;
+-};
+-
+-struct tee_operation {
+-	struct tee_sharedmemory shm[TEEC_CONFIG_PAYLOAD_REF_COUNT];
+-	u32 flags;
+-};
+-
+-struct tee_user_session {
+-	u32 state;
+-	u32 err;
+-	u32 origin;
+-	u32 id;
+-	u32 vaddr[TEEC_CONFIG_PAYLOAD_REF_COUNT];
+-	u32 ta;		/* user ptr to TA binary */
+-	u32 uuid;	/* user ptr to struct tee_uuid */
+-	u32 cmd;
+-	u32 driver_cmd;
+-	u32 ta_size;
+-	u32 op;		/* user ptr to struct tee_operation */
+-	u32 sync;
+-};
+-
+-struct tee_read {
+-	u32 err;
+-	u32 origin;
+-};
+-
+-/* Kernel session state (lowmem-allocated so phys addresses are valid) */
+-struct ux500_tee_ctx {
+-	u32 state;
+-	u32 id;
+-	u32 err;
+-	u32 origin;
+-	void *ta_buf;
+-	size_t ta_alloc_size;
+-	struct tee_uuid *uuid;
+-};
+-
+-static DEFINE_MUTEX(tee_sync);
+-static void __iomem *boot_rom_base;
+-
+-static noinline u32 call_sec_rom_bridge(u32 service_id, u32 cfg, ...)
+-{
+-	typedef u32 (*bridge_func)(u32, u32, va_list);
+-	bridge_func fn = (bridge_func)((uintptr_t)boot_rom_base +
+-				       U8500_SEC_ROM_BRIDGE_OFF);
+-	va_list ap;
+-	u32 ret;
+-
+-	va_start(ap, cfg);
+-	ret = fn(service_id, cfg, ap);
+-	va_end(ap);
+-
+-	return ret;
+-}
+-
+-static void tee_free_session_resources(struct ux500_tee_ctx *ctx)
+-{
+-	if (ctx->ta_buf) {
+-		free_pages_exact(ctx->ta_buf, ctx->ta_alloc_size);
+-		ctx->ta_buf = NULL;
+-		ctx->ta_alloc_size = 0;
+-	}
+-	kfree(ctx->uuid);
+-	ctx->uuid = NULL;
+-	ctx->id = 0;
+-	ctx->state = TEED_STATE_OPEN_DEV;
+-}
+-
+-static int tee_do_open_session(struct ux500_tee_ctx *ctx,
+-			       const struct tee_user_session *us)
+-{
+-	if (us->driver_cmd != TEED_OPEN_SESSION) {
+-		ctx->err = TEED_ERROR_BAD_STATE;
+-		ctx->origin = TEED_ORIGIN_DRIVER;
+-		return -EINVAL;
+-	}
+-
+-	if (us->ta && us->ta_size > 0) {
+-		if (us->ta_size > TEE_MAX_BUF_SIZE) {
+-			ctx->err = TEED_ERROR_OUT_OF_MEMORY;
+-			ctx->origin = TEED_ORIGIN_DRIVER;
+-			return -ENOMEM;
+-		}
+-		ctx->ta_alloc_size = PAGE_ALIGN(us->ta_size);
+-		ctx->ta_buf = alloc_pages_exact(ctx->ta_alloc_size, GFP_KERNEL);
+-		if (!ctx->ta_buf) {
+-			ctx->err = TEED_ERROR_OUT_OF_MEMORY;
+-			ctx->origin = TEED_ORIGIN_DRIVER;
+-			return -ENOMEM;
+-		}
+-		if (copy_from_user(ctx->ta_buf, (const void __user *)(uintptr_t)us->ta,
+-				   us->ta_size)) {
+-			tee_free_session_resources(ctx);
+-			ctx->err = TEED_ERROR_COMMUNICATION;
+-			ctx->origin = TEED_ORIGIN_DRIVER;
+-			return -EFAULT;
+-		}
+-	} else if (us->uuid) {
+-		ctx->uuid = kmalloc(sizeof(*ctx->uuid), GFP_KERNEL);
+-		if (!ctx->uuid) {
+-			ctx->err = TEED_ERROR_OUT_OF_MEMORY;
+-			ctx->origin = TEED_ORIGIN_DRIVER;
+-			return -ENOMEM;
+-		}
+-		if (copy_from_user(ctx->uuid, (const void __user *)(uintptr_t)us->uuid,
+-				   sizeof(*ctx->uuid))) {
+-			tee_free_session_resources(ctx);
+-			ctx->err = TEED_ERROR_COMMUNICATION;
+-			ctx->origin = TEED_ORIGIN_DRIVER;
+-			return -EFAULT;
+-		}
+-	} else {
+-		ctx->err = TEED_ERROR_COMMUNICATION;
+-		ctx->origin = TEED_ORIGIN_DRIVER;
+-		return -EINVAL;
+-	}
+-
+-	ctx->id = 0;
+-	ctx->err = TEED_SUCCESS;
+-	ctx->origin = TEED_ORIGIN_DRIVER;
+-	ctx->state = TEED_STATE_OPEN_SESSION;
+-	return 0;
+-}
+-
+-static int tee_do_invoke(struct ux500_tee_ctx *ctx,
+-			 const struct tee_user_session *us)
+-{
+-	struct tee_operation __user *u_op_ptr =
+-		(struct tee_operation __user *)(uintptr_t)us->op;
+-	struct tee_operation u_op;
+-	struct tee_operation *k_op;
+-	void *shm_vaddr[TEEC_CONFIG_PAYLOAD_REF_COUNT] = { NULL };
+-	size_t shm_alloc[TEEC_CONFIG_PAYLOAD_REF_COUNT] = { 0 };
+-	int i, ret = 0;
+-
+-	if (!u_op_ptr || copy_from_user(&u_op, u_op_ptr, sizeof(u_op))) {
+-		ctx->err = TEED_ERROR_COMMUNICATION;
+-		ctx->origin = TEED_ORIGIN_DRIVER;
+-		return -EFAULT;
+-	}
+-
+-	k_op = kzalloc(sizeof(*k_op), GFP_KERNEL);
+-	if (!k_op) {
+-		ctx->err = TEED_ERROR_OUT_OF_MEMORY;
+-		ctx->origin = TEED_ORIGIN_DRIVER;
+-		return -ENOMEM;
+-	}
+-
+-	k_op->flags = u_op.flags;
+-	for (i = 0; i < TEEC_CONFIG_PAYLOAD_REF_COUNT; i++) {
+-		if (!(u_op.flags & BIT(i)))
+-			continue;
+-
+-		k_op->shm[i].size = u_op.shm[i].size;
+-		k_op->shm[i].flags = u_op.shm[i].flags;
+-
+-		if (u_op.shm[i].size == 0) {
+-			k_op->shm[i].buffer = 0;
+-			continue;
+-		}
+-		if (u_op.shm[i].size > TEE_MAX_BUF_SIZE) {
+-			ret = -ENOMEM;
+-			goto out_free;
+-		}
+-
+-		shm_alloc[i] = PAGE_ALIGN(u_op.shm[i].size);
+-		shm_vaddr[i] = alloc_pages_exact(shm_alloc[i], GFP_KERNEL);
+-		if (!shm_vaddr[i]) {
+-			ctx->err = TEED_ERROR_OUT_OF_MEMORY;
+-			ctx->origin = TEED_ORIGIN_DRIVER;
+-			ret = -ENOMEM;
+-			goto out_free;
+-		}
+-		if (u_op.shm[i].flags & TEEC_MEM_INPUT) {
+-			if (copy_from_user(shm_vaddr[i],
+-					   (const void __user *)(uintptr_t)u_op.shm[i].buffer,
+-					   u_op.shm[i].size)) {
+-				ctx->err = TEED_ERROR_COMMUNICATION;
+-				ctx->origin = TEED_ORIGIN_DRIVER;
+-				ret = -EFAULT;
+-				goto out_free;
+-			}
+-		} else {
+-			memset(shm_vaddr[i], 0, u_op.shm[i].size);
+-		}
+-		k_op->shm[i].buffer = (u32)virt_to_phys(shm_vaddr[i]);
+-	}
+-
+-	mb();
+-
+-	if (ctx->ta_buf) {
+-		call_sec_rom_bridge(ISSWAPI_EXECUTE_TA,
+-				    SEC_ROM_NO_FLAG_MASK,
+-				    (u32)virt_to_phys(&ctx->id),
+-				    0U,
+-				    (u32)virt_to_phys(ctx->ta_buf),
+-				    us->cmd,
+-				    (u32)virt_to_phys(k_op),
+-				    (u32)virt_to_phys(&ctx->err),
+-				    (u32)virt_to_phys(&ctx->origin));
+-	} else {
+-		call_sec_rom_bridge(ISSWAPI_EXECUTE_TA,
+-				    SEC_ROM_NO_FLAG_MASK,
+-				    (u32)virt_to_phys(&ctx->id),
+-				    (u32)virt_to_phys(ctx->uuid),
+-				    0U,
+-				    us->cmd,
+-				    (u32)virt_to_phys(k_op),
+-				    (u32)virt_to_phys(&ctx->err),
+-				    (u32)virt_to_phys(&ctx->origin));
+-	}
+-
+-	mb();
+-
+-	for (i = 0; i < TEEC_CONFIG_PAYLOAD_REF_COUNT; i++) {
+-		if ((u_op.flags & BIT(i)) &&
+-		    (u_op.shm[i].flags & TEEC_MEM_OUTPUT) &&
+-		    shm_vaddr[i]) {
+-			u32 out_sz = min_t(u32, k_op->shm[i].size,
+-					   (u32)shm_alloc[i]);
+-			if (copy_to_user((void __user *)(uintptr_t)u_op.shm[i].buffer,
+-					 shm_vaddr[i], out_sz) ||
+-			    put_user(k_op->shm[i].size, &u_op_ptr->shm[i].size) ||
+-			    put_user(k_op->shm[i].flags, &u_op_ptr->shm[i].flags)) {
+-				ret = -EFAULT;
+-				goto out_free;
+-			}
+-		}
+-	}
+-
+-out_free:
+-	for (i = 0; i < TEEC_CONFIG_PAYLOAD_REF_COUNT; i++) {
+-		if (shm_vaddr[i])
+-			free_pages_exact(shm_vaddr[i], shm_alloc[i]);
+-	}
+-	kfree(k_op);
+-	return ret;
+-}
+-
+-static int tee_open(struct inode *inode, struct file *filp)
+-{
+-	struct ux500_tee_ctx *ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+-
+-	if (!ctx)
+-		return -ENOMEM;
+-
+-	ctx->state = TEED_STATE_OPEN_DEV;
+-	ctx->err = TEED_SUCCESS;
+-	ctx->origin = TEED_ORIGIN_DRIVER;
+-	filp->private_data = ctx;
+-	return 0;
+-}
+-
+-static int tee_release(struct inode *inode, struct file *filp)
+-{
+-	struct ux500_tee_ctx *ctx = filp->private_data;
+-
+-	if (ctx) {
+-		mutex_lock(&tee_sync);
+-		if (ctx->state == TEED_STATE_OPEN_SESSION && ctx->id) {
+-			call_sec_rom_bridge(ISSWAPI_CLOSE_TA,
+-					    SEC_ROM_NO_FLAG_MASK,
+-					    ctx->id, 0U, 0U,
+-					    (u32)virt_to_phys(&ctx->err));
+-		}
+-		tee_free_session_resources(ctx);
+-		mutex_unlock(&tee_sync);
+-		kfree(ctx);
+-		filp->private_data = NULL;
+-	}
+-	return 0;
+-}
+-
+-static ssize_t tee_read(struct file *filp, char __user *buf,
+-			size_t len, loff_t *off)
+-{
+-	struct ux500_tee_ctx *ctx = filp->private_data;
+-	struct tee_read r;
+-
+-	if (!ctx || len != sizeof(r))
+-		return -EINVAL;
+-
+-	mutex_lock(&tee_sync);
+-	r.err = ctx->err;
+-	r.origin = ctx->origin;
+-	mutex_unlock(&tee_sync);
+-
+-	if (copy_to_user(buf, &r, sizeof(r)))
+-		return -EFAULT;
+-	return sizeof(r);
+-}
+-
+-static ssize_t tee_write(struct file *filp, const char __user *buf,
+-			 size_t len, loff_t *off)
+-{
+-	struct ux500_tee_ctx *ctx = filp->private_data;
+-	struct tee_user_session us;
+-	int ret = 0;
+-
+-	if (!ctx || len != sizeof(us))
+-		return -EINVAL;
+-
+-	if (copy_from_user(&us, buf, sizeof(us)))
+-		return -EFAULT;
+-
+-	mutex_lock(&tee_sync);
+-	switch (ctx->state) {
+-	case TEED_STATE_OPEN_DEV:
+-		ret = tee_do_open_session(ctx, &us);
+-		break;
+-	case TEED_STATE_OPEN_SESSION:
+-		switch (us.driver_cmd) {
+-		case TEED_INVOKE:
+-			ret = tee_do_invoke(ctx, &us);
+-			break;
+-		case TEED_CLOSE_SESSION:
+-			call_sec_rom_bridge(ISSWAPI_CLOSE_TA,
+-					    SEC_ROM_NO_FLAG_MASK,
+-					    ctx->id, 0U, 0U,
+-					    (u32)virt_to_phys(&ctx->err));
+-			tee_free_session_resources(ctx);
+-			break;
+-		default:
+-			ctx->err = TEED_ERROR_BAD_PARAMETERS;
+-			ctx->origin = TEED_ORIGIN_DRIVER;
+-			ret = -EINVAL;
+-			break;
+-		}
+-		break;
+-	default:
+-		ctx->err = TEED_ERROR_BAD_STATE;
+-		ctx->origin = TEED_ORIGIN_DRIVER;
+-		ret = -EINVAL;
+-		break;
+-	}
+-	mutex_unlock(&tee_sync);
+-
+-	return ret ? -EINVAL : (ssize_t)len;
+-}
+-
+-static const struct file_operations ux500_tee_fops = {
+-	.owner = THIS_MODULE,
+-	.open = tee_open,
+-	.release = tee_release,
+-	.read = tee_read,
+-	.write = tee_write,
+-};
+-
+-static struct miscdevice ux500_tee_dev = {
+-	.minor = MISC_DYNAMIC_MINOR,
+-	.name = "tee",
+-	.fops = &ux500_tee_fops,
+-};
+-
+-static int __init ux500_tee_init(void)
+-{
+-	int err;
+-
+-	boot_rom_base = __arm_ioremap_exec(U8500_BOOT_ROM_BASE,
+-					   U8500_BOOT_ROM_SIZE, false);
+-	if (!boot_rom_base) {
+-		pr_err("ux500-tee: failed to map boot ROM\n");
+-		return -ENOMEM;
+-	}
+-
+-	err = misc_register(&ux500_tee_dev);
+-	if (err) {
+-		iounmap(boot_rom_base);
+-		return err;
+-	}
+-
+-	pr_info("ux500-tee: registered /dev/tee (ISSW ROM bridge @ 0x%08x)\n",
+-		U8500_BOOT_ROM_BASE + U8500_SEC_ROM_BRIDGE_OFF);
+-	return 0;
+-}
+-subsys_initcall(ux500_tee_init);
+-
+-MODULE_DESCRIPTION("ST-Ericsson U8500 ISSW TEE Driver");
+-MODULE_LICENSE("GPL");
+diff --git a/drivers/tee/Kconfig b/drivers/tee/Kconfig
+index 98c3ad0..7189edc 100644
+--- a/drivers/tee/Kconfig
++++ b/drivers/tee/Kconfig
+@@ -21,5 +21,6 @@ source "drivers/tee/optee/Kconfig"
+ source "drivers/tee/amdtee/Kconfig"
+ source "drivers/tee/tstee/Kconfig"
+ source "drivers/tee/qcomtee/Kconfig"
++source "drivers/tee/ux500/Kconfig"
+ 
+ endif
+diff --git a/drivers/tee/Makefile b/drivers/tee/Makefile
+index 3239b91..3491c56 100644
+--- a/drivers/tee/Makefile
++++ b/drivers/tee/Makefile
+@@ -8,3 +8,4 @@ obj-$(CONFIG_OPTEE) += optee/
+ obj-$(CONFIG_AMDTEE) += amdtee/
+ obj-$(CONFIG_ARM_TSTEE) += tstee/
+ obj-$(CONFIG_QCOMTEE) += qcomtee/
++obj-$(CONFIG_UX500_TEE) += ux500/
+diff --git a/drivers/tee/ux500/Kconfig b/drivers/tee/ux500/Kconfig
+new file mode 100644
+index 0000000..8aa45d7
+--- /dev/null
++++ b/drivers/tee/ux500/Kconfig
+@@ -0,0 +1,9 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config UX500_TEE
++	tristate "ST-Ericsson U8500 ISSW TEE driver"
++	depends on ARM && (ARCH_U8500 || COMPILE_TEST)
++	select FW_LOADER
++	help
++	  This implements the ST-Ericsson NovaThor U8500 (DB8500) ISSW
++	  TrustZone Trusted Execution Environment driver using the generic
++	  Linux TEE subsystem (/dev/teeX and in-kernel tee_client_* API).
+diff --git a/drivers/tee/ux500/Makefile b/drivers/tee/ux500/Makefile
+new file mode 100644
+index 0000000..6aa2cca
+--- /dev/null
++++ b/drivers/tee/ux500/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_UX500_TEE) += ux500_tee.o
++ux500_tee-objs := core.o
+diff --git a/drivers/tee/ux500/core.c b/drivers/tee/ux500/core.c
+new file mode 100644
+index 0000000..654edd0
+--- /dev/null
++++ b/drivers/tee/ux500/core.c
+@@ -0,0 +1,863 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ST-Ericsson NovaThor U8500 (DB8500) ISSW Trusted Execution Environment driver.
++ *
++ * Implements the generic Linux TEE subsystem (/dev/teeX, tee_bus_type, and
++ * in-kernel tee_client_* API) on top of the DB8500 Public Boot ROM Secure
++ * World SMC bridge at 0x90017300 (ISSWAPI_EXECUTE_TA / ISSWAPI_CLOSE_TA).
++ */
++
++#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/errno.h>
++#include <linux/firmware.h>
++#include <linux/gfp.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/kref.h>
++#include <linux/limits.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/stdarg.h>
++#include <linux/tee_core.h>
++#include <linux/tee_drv.h>
++#include <linux/types.h>
++#include <linux/unaligned.h>
++#include <linux/uuid.h>
++#include <linux/xarray.h>
++
++#define U8500_BOOT_ROM_BASE		0x90000000
++#define U8500_BOOT_ROM_SIZE		0x00020000
++#define U8500_SEC_ROM_BRIDGE_OFF	0x00017300
++
++#define ISSWAPI_EXECUTE_TA		0x11000001U
++#define ISSWAPI_CLOSE_TA		0x11000002U
++#define SEC_ROM_NO_FLAG_MASK		0x0000U
++
++#define UX500_TEE_NUM_PARAMS		4
++#define UX500_TEE_MAX_TA_SIZE		(2 * 1024 * 1024)
++
++#define TEED_SUCCESS			0x00000000U
++#define TEED_ERROR_BAD_PARAMETERS	0xFFFF0006U
++#define TEED_ERROR_OUT_OF_MEMORY	0xFFFF000CU
++#define TEED_ERROR_COMMUNICATION	0xFFFF000EU
++
++#define TEED_ORIGIN_DRIVER		0x00000002U
++
++#define TEEC_MEM_INPUT			0x00000001U
++#define TEEC_MEM_OUTPUT			0x00000002U
++#define TEEC_MEM_INOUT			(TEEC_MEM_INPUT | TEEC_MEM_OUTPUT)
++
++/* Built-in ISSW static BASS_APP TA UUID */
++static const uuid_t ux500_bass_app_uuid =
++	UUID_INIT(0xbc765ede, 0x6724, 0x11df,
++		  0x8e, 0x12, 0xec, 0xdb, 0xdf, 0xd7, 0x20, 0x85);
++
++#define BASS_APP_CMD_GET_PRODUCT_ID	0x09U
++#define BASS_APP_CMD_GET_PRODUCT_CFG	0x0AU
++#define BASS_APP_CMD_GET_AVS_FUSES	0x0DU
++
++/* ST-Ericsson ISSW wire structures (32-bit ARM physical addresses) */
++struct ux500_issw_uuid {
++	u32 time_low;
++	u16 time_mid;
++	u16 time_hi_and_version;
++	u8 clock_seq_and_node[8];
++};
++
++struct ux500_issw_shm {
++	u32 buffer;
++	u32 size;
++	u32 flags;
++};
++
++struct ux500_issw_op {
++	struct ux500_issw_shm shm[UX500_TEE_NUM_PARAMS];
++	u32 flags;
++};
++
++struct ux500_tee {
++	struct device *dev;
++	void __iomem *boot_rom_base;
++	struct mutex call_lock;	/* serializes SMC calls into ISSW */
++	struct tee_shm_pool *pool;
++	struct tee_device *teedev;
++	struct tee_client_device *bass_dev;
++
++	/* Cached BASS_APP hardware metadata for sysfs */
++	bool has_product_id;
++	u32 product_id;
++	bool has_product_cfg;
++	u32 product_cfg[3];
++	bool has_avs_fuses;
++	u32 avs_fuses[2];
++};
++
++struct ux500_tee_ctx {
++	struct xarray sessions;
++};
++
++/*
++ * Allocated in lowmem (kzalloc) so &issw_id, &issw_uuid, &err, and &origin
++ * always have valid 32-bit physical addresses for ISSW.
++ */
++struct ux500_tee_session {
++	struct kref refcount;
++	struct ux500_tee *priv;
++	struct mutex lock;
++	u32 flags;
++	u32 issw_id;
++	u32 err;
++	u32 origin;
++	struct ux500_issw_uuid issw_uuid;
++	void *ta_buf;
++	size_t ta_alloc_size;
++};
++
++static struct platform_device *ux500_tee_fallback_pdev;
++
++static noinline u32 call_sec_rom_bridge(struct ux500_tee *priv,
++					u32 service_id, u32 cfg, ...)
++{
++	typedef u32 (*bridge_func)(u32, u32, va_list);
++	bridge_func fn = (bridge_func)((uintptr_t)priv->boot_rom_base +
++				       U8500_SEC_ROM_BRIDGE_OFF);
++	va_list ap;
++	u32 ret;
++
++	va_start(ap, cfg);
++	ret = fn(service_id, cfg, ap);
++	va_end(ap);
++
++	return ret;
++}
++
++static void uuid_to_issw(struct ux500_issw_uuid *dst,
++			 const u8 src[TEE_IOCTL_UUID_LEN])
++{
++	dst->time_low = get_unaligned_be32(src);
++	dst->time_mid = get_unaligned_be16(src + 4);
++	dst->time_hi_and_version = get_unaligned_be16(src + 6);
++	memcpy(dst->clock_seq_and_node, src + 8, 8);
++}
++
++static void ux500_tee_session_release(struct kref *kref)
++{
++	struct ux500_tee_session *sess =
++		container_of(kref, struct ux500_tee_session, refcount);
++	struct ux500_tee *priv = sess->priv;
++
++	if (sess->issw_id) {
++		mutex_lock(&priv->call_lock);
++		mb();
++		call_sec_rom_bridge(priv, ISSWAPI_CLOSE_TA,
++				    SEC_ROM_NO_FLAG_MASK,
++				    sess->issw_id, 0U, 0U,
++				    (u32)virt_to_phys(&sess->err));
++		mb();
++		mutex_unlock(&priv->call_lock);
++		sess->issw_id = 0;
++	}
++
++	if (sess->ta_buf)
++		free_pages_exact(sess->ta_buf, sess->ta_alloc_size);
++
++	kfree(sess);
++}
++
++static struct ux500_tee_session *
++ux500_tee_session_get(struct ux500_tee_ctx *ctxdata, u32 sess_id)
++{
++	struct ux500_tee_session *sess;
++
++	xa_lock(&ctxdata->sessions);
++	sess = xa_load(&ctxdata->sessions, sess_id);
++	if (sess && !kref_get_unless_zero(&sess->refcount))
++		sess = NULL;
++	xa_unlock(&ctxdata->sessions);
++
++	return sess;
++}
++
++static void ux500_tee_get_version(struct tee_device *teedev,
++				  struct tee_ioctl_version_data *vers)
++{
++	struct tee_ioctl_version_data v = {
++		.impl_id = TEE_IMPL_ID_UX500,
++		.impl_caps = TEE_UX500_CAP_LOAD_TA | TEE_UX500_CAP_PACKED_LEN,
++		.gen_caps = TEE_GEN_CAP_GP | TEE_GEN_CAP_MEMREF_NULL,
++	};
++
++	*vers = v;
++}
++
++static int ux500_tee_open(struct tee_context *ctx)
++{
++	struct ux500_tee_ctx *ctxdata;
++
++	ctxdata = kzalloc(sizeof(*ctxdata), GFP_KERNEL);
++	if (!ctxdata)
++		return -ENOMEM;
++
++	xa_init_flags(&ctxdata->sessions, XA_FLAGS_ALLOC1);
++	ctx->cap_memref_null = true;
++	ctx->data = ctxdata;
++
++	return 0;
++}
++
++static void ux500_tee_release(struct tee_context *ctx)
++{
++	struct ux500_tee_ctx *ctxdata = ctx->data;
++	struct ux500_tee_session *sess;
++	unsigned long idx;
++
++	if (!ctxdata)
++		return;
++
++	xa_for_each(&ctxdata->sessions, idx, sess) {
++		xa_erase(&ctxdata->sessions, idx);
++		kref_put(&sess->refcount, ux500_tee_session_release);
++	}
++
++	xa_destroy(&ctxdata->sessions);
++	kfree(ctxdata);
++	ctx->data = NULL;
++}
++
++static int ux500_tee_load_ta_buf(struct ux500_tee_session *sess,
++				 const void *src, size_t len)
++{
++	if (!len || len > UX500_TEE_MAX_TA_SIZE)
++		return -EINVAL;
++
++	sess->ta_alloc_size = PAGE_ALIGN(len);
++	sess->ta_buf = alloc_pages_exact(sess->ta_alloc_size, GFP_KERNEL);
++	if (!sess->ta_buf)
++		return -ENOMEM;
++
++	memcpy(sess->ta_buf, src, len);
++	return 0;
++}
++
++static int ux500_tee_open_session(struct tee_context *ctx,
++				  struct tee_ioctl_open_session_arg *arg,
++				  struct tee_param *params)
++{
++	struct ux500_tee *priv = tee_get_drvdata(ctx->teedev);
++	struct ux500_tee_ctx *ctxdata = ctx->data;
++	struct ux500_tee_session *sess;
++	uuid_t req_uuid;
++	u32 sess_id;
++	size_t n;
++	int rc;
++
++	if (arg->num_params > UX500_TEE_NUM_PARAMS)
++		return -EINVAL;
++
++	sess = kzalloc(sizeof(*sess), GFP_KERNEL);
++	if (!sess)
++		return -ENOMEM;
++
++	kref_init(&sess->refcount);
++	sess->priv = priv;
++	mutex_init(&sess->lock);
++
++	import_uuid(&req_uuid, arg->uuid);
++	uuid_to_issw(&sess->issw_uuid, arg->uuid);
++
++	/*
++	 * Optional open_session parameters:
++	 *   - MEMREF_INPUT: signed .ssw TA binary supplied by caller
++	 *   - VALUE_INPUT:  per-session flags (e.g. TEE_UX500_SESS_FLAG_PACKED_LEN)
++	 */
++	for (n = 0; n < arg->num_params; n++) {
++		u32 type = params[n].attr & TEE_IOCTL_PARAM_ATTR_TYPE_MASK;
++
++		switch (type) {
++		case TEE_IOCTL_PARAM_ATTR_TYPE_NONE:
++			break;
++		case TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT: {
++			struct tee_param_memref *mr = &params[n].u.memref;
++			void *va;
++
++			if (sess->ta_buf || !mr->shm || !mr->size) {
++				rc = -EINVAL;
++				goto err_free;
++			}
++			va = tee_shm_get_va(mr->shm, mr->shm_offs);
++			if (IS_ERR(va)) {
++				rc = PTR_ERR(va);
++				goto err_free;
++			}
++			rc = ux500_tee_load_ta_buf(sess, va, mr->size);
++			if (rc)
++				goto err_free;
++			break;
++		}
++		case TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INPUT:
++			if (params[n].u.value.a & ~TEE_UX500_SESS_FLAG_PACKED_LEN) {
++				rc = -EINVAL;
++				goto err_free;
++			}
++			sess->flags = lower_32_bits(params[n].u.value.a);
++			break;
++		default:
++			rc = -EINVAL;
++			goto err_free;
++		}
++	}
++
++	/*
++	 * If no TA image was passed in params and the UUID is not the built-in
++	 * static BASS_APP, check /lib/firmware/tee/<uuid>.ssw. If absent, fall
++	 * back to invoking ISSW directly by static TA UUID.
++	 */
++	if (!sess->ta_buf && !uuid_is_null(&req_uuid) &&
++	    !uuid_equal(&req_uuid, &ux500_bass_app_uuid)) {
++		const struct firmware *fw;
++		char fw_name[64];
++
++		snprintf(fw_name, sizeof(fw_name), "tee/%pUb.ssw", &req_uuid);
++		if (firmware_request_nowarn(&fw, fw_name, priv->dev) == 0) {
++			rc = ux500_tee_load_ta_buf(sess, fw->data, fw->size);
++			release_firmware(fw);
++			if (rc)
++				goto err_free;
++		}
++	}
++
++	if (!sess->ta_buf && uuid_is_null(&req_uuid)) {
++		rc = -EINVAL;
++		goto err_free;
++	}
++
++	rc = xa_alloc(&ctxdata->sessions, &sess_id, sess, xa_limit_32b,
++		      GFP_KERNEL);
++	if (rc)
++		goto err_free;
++
++	arg->session = sess_id;
++	arg->ret = TEED_SUCCESS;
++	arg->ret_origin = TEED_ORIGIN_DRIVER;
++	return 0;
++
++err_free:
++	kref_put(&sess->refcount, ux500_tee_session_release);
++	return rc;
++}
++
++static int ux500_tee_close_session(struct tee_context *ctx, u32 session)
++{
++	struct ux500_tee_ctx *ctxdata = ctx->data;
++	struct ux500_tee_session *sess;
++
++	sess = xa_erase(&ctxdata->sessions, session);
++	if (!sess)
++		return -EINVAL;
++
++	kref_put(&sess->refcount, ux500_tee_session_release);
++	return 0;
++}
++
++static int ux500_tee_invoke_func(struct tee_context *ctx,
++				 struct tee_ioctl_invoke_arg *arg,
++				 struct tee_param *params)
++{
++	struct ux500_tee *priv = tee_get_drvdata(ctx->teedev);
++	struct ux500_tee_ctx *ctxdata = ctx->data;
++	struct ux500_tee_session *sess;
++	struct ux500_issw_op *k_op;
++	size_t n;
++	int rc = 0;
++
++	if (arg->num_params > UX500_TEE_NUM_PARAMS)
++		return -EINVAL;
++
++	sess = ux500_tee_session_get(ctxdata, arg->session);
++	if (!sess)
++		return -EINVAL;
++
++	k_op = kzalloc(sizeof(*k_op), GFP_KERNEL);
++	if (!k_op) {
++		rc = -ENOMEM;
++		goto out_put;
++	}
++
++	for (n = 0; n < arg->num_params; n++) {
++		u32 type = params[n].attr & TEE_IOCTL_PARAM_ATTR_TYPE_MASK;
++		struct tee_param_memref *mr = &params[n].u.memref;
++		phys_addr_t pa;
++		u32 dir;
++
++		switch (type) {
++		case TEE_IOCTL_PARAM_ATTR_TYPE_NONE:
++			continue;
++		case TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT:
++			dir = TEEC_MEM_INPUT;
++			break;
++		case TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_OUTPUT:
++			dir = TEEC_MEM_OUTPUT;
++			break;
++		case TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT:
++			dir = TEEC_MEM_INOUT;
++			break;
++		default:
++			rc = -EINVAL;
++			goto out_free;
++		}
++
++		k_op->flags |= BIT(n);
++
++		if (!mr->shm) {
++			k_op->shm[n].buffer = 0;
++			k_op->shm[n].size = 0;
++			k_op->shm[n].flags = dir;
++			continue;
++		}
++
++		rc = tee_shm_get_pa(mr->shm, mr->shm_offs, &pa);
++		if (rc)
++			goto out_free;
++
++		k_op->shm[n].buffer = (u32)pa;
++
++		if (dir == TEEC_MEM_INOUT &&
++		    (sess->flags & TEE_UX500_SESS_FLAG_PACKED_LEN)) {
++			size_t avail = mr->shm->size - mr->shm_offs;
++
++			if (mr->size > U16_MAX) {
++				rc = -EINVAL;
++				goto out_free;
++			}
++			k_op->shm[n].size = (u32)min_t(size_t, avail, U16_MAX);
++			k_op->shm[n].flags = ((u32)mr->size << 16) | dir;
++		} else {
++			k_op->shm[n].size = (u32)mr->size;
++			k_op->shm[n].flags = dir;
++		}
++	}
++
++	mutex_lock(&sess->lock);
++	mutex_lock(&priv->call_lock);
++
++	sess->err = TEED_ERROR_COMMUNICATION;
++	sess->origin = TEED_ORIGIN_DRIVER;
++
++	mb();
++	if (sess->ta_buf) {
++		call_sec_rom_bridge(priv, ISSWAPI_EXECUTE_TA,
++				    SEC_ROM_NO_FLAG_MASK,
++				    (u32)virt_to_phys(&sess->issw_id),
++				    0U,
++				    (u32)virt_to_phys(sess->ta_buf),
++				    arg->func,
++				    (u32)virt_to_phys(k_op),
++				    (u32)virt_to_phys(&sess->err),
++				    (u32)virt_to_phys(&sess->origin));
++	} else {
++		call_sec_rom_bridge(priv, ISSWAPI_EXECUTE_TA,
++				    SEC_ROM_NO_FLAG_MASK,
++				    (u32)virt_to_phys(&sess->issw_id),
++				    (u32)virt_to_phys(&sess->issw_uuid),
++				    0U,
++				    arg->func,
++				    (u32)virt_to_phys(k_op),
++				    (u32)virt_to_phys(&sess->err),
++				    (u32)virt_to_phys(&sess->origin));
++	}
++	mb();
++
++	arg->ret = sess->err;
++	arg->ret_origin = sess->origin;
++
++	mutex_unlock(&priv->call_lock);
++	mutex_unlock(&sess->lock);
++
++	for (n = 0; n < arg->num_params; n++) {
++		u32 type = params[n].attr & TEE_IOCTL_PARAM_ATTR_TYPE_MASK;
++
++		if (type == TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_OUTPUT ||
++		    type == TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT) {
++			u32 packed = k_op->shm[n].flags >> 16;
++
++			if ((type == TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT &&
++			     (sess->flags & TEE_UX500_SESS_FLAG_PACKED_LEN)) ||
++			    packed)
++				params[n].u.memref.size = packed;
++			else
++				params[n].u.memref.size = k_op->shm[n].size;
++		}
++	}
++
++out_free:
++	kfree(k_op);
++out_put:
++	kref_put(&sess->refcount, ux500_tee_session_release);
++	return rc;
++}
++
++static const struct tee_driver_ops ux500_tee_ops = {
++	.get_version = ux500_tee_get_version,
++	.open = ux500_tee_open,
++	.release = ux500_tee_release,
++	.open_session = ux500_tee_open_session,
++	.close_session = ux500_tee_close_session,
++	.invoke_func = ux500_tee_invoke_func,
++};
++
++static const struct tee_desc ux500_tee_desc = {
++	.name = "ux500-issw",
++	.ops = &ux500_tee_ops,
++	.owner = THIS_MODULE,
++};
++
++/* Physically contiguous lowmem shared memory pool for ISSW */
++static int ux500_tee_pool_alloc(struct tee_shm_pool *pool, struct tee_shm *shm,
++				size_t size, size_t align)
++{
++	return tee_dyn_shm_alloc_helper(shm, size, align, NULL);
++}
++
++static void ux500_tee_pool_free(struct tee_shm_pool *pool, struct tee_shm *shm)
++{
++	tee_dyn_shm_free_helper(shm, NULL);
++}
++
++static void ux500_tee_pool_destroy(struct tee_shm_pool *pool)
++{
++	kfree(pool);
++}
++
++static const struct tee_shm_pool_ops ux500_tee_pool_ops = {
++	.alloc = ux500_tee_pool_alloc,
++	.free = ux500_tee_pool_free,
++	.destroy_pool = ux500_tee_pool_destroy,
++};
++
++static struct tee_shm_pool *ux500_tee_create_shm_pool(void)
++{
++	struct tee_shm_pool *pool;
++
++	pool = kzalloc(sizeof(*pool), GFP_KERNEL);
++	if (!pool)
++		return ERR_PTR(-ENOMEM);
++
++	pool->ops = &ux500_tee_pool_ops;
++	return pool;
++}
++
++/* Sysfs hardware info exposed via BASS_APP */
++static ssize_t product_id_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct tee_device *teedev = container_of(dev, struct tee_device, dev);
++	struct ux500_tee *priv = tee_get_drvdata(teedev);
++
++	if (!priv->has_product_id)
++		return -ENODATA;
++	return sysfs_emit(buf, "%u\n", priv->product_id);
++}
++static DEVICE_ATTR_RO(product_id);
++
++static ssize_t product_config_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct tee_device *teedev = container_of(dev, struct tee_device, dev);
++	struct ux500_tee *priv = tee_get_drvdata(teedev);
++
++	if (!priv->has_product_cfg)
++		return -ENODATA;
++	return sysfs_emit(buf, "0x%08x 0x%08x 0x%08x\n",
++			  priv->product_cfg[0], priv->product_cfg[1],
++			  priv->product_cfg[2]);
++}
++static DEVICE_ATTR_RO(product_config);
++
++static ssize_t avs_fuses_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct tee_device *teedev = container_of(dev, struct tee_device, dev);
++	struct ux500_tee *priv = tee_get_drvdata(teedev);
++
++	if (!priv->has_avs_fuses)
++		return -ENODATA;
++	return sysfs_emit(buf, "0x%08x 0x%08x\n",
++			  priv->avs_fuses[0], priv->avs_fuses[1]);
++}
++static DEVICE_ATTR_RO(avs_fuses);
++
++static struct attribute *ux500_tee_dev_attrs[] = {
++	&dev_attr_product_id.attr,
++	&dev_attr_product_config.attr,
++	&dev_attr_avs_fuses.attr,
++	NULL,
++};
++
++static const struct attribute_group ux500_tee_dev_group = {
++	.attrs = ux500_tee_dev_attrs,
++};
++
++static const struct attribute_group *ux500_tee_dev_groups[] = {
++	&ux500_tee_dev_group,
++	NULL,
++};
++
++/* Query BASS_APP hardware metadata using the standard in-kernel TEE client API */
++static int ux500_tee_ctx_match(struct tee_ioctl_version_data *ver,
++			       const void *data)
++{
++	return ver->impl_id == TEE_IMPL_ID_UX500;
++}
++
++static int ux500_bass_read_out(struct tee_context *ctx, u32 session,
++			       u32 cmd, void *dst, size_t len)
++{
++	struct tee_ioctl_invoke_arg inv = {
++		.func = cmd,
++		.session = session,
++		.num_params = 1,
++	};
++	struct tee_param param = { 0 };
++	struct tee_shm *shm;
++	void *va;
++	int rc;
++
++	shm = tee_shm_alloc_kernel_buf(ctx, len);
++	if (IS_ERR(shm))
++		return PTR_ERR(shm);
++
++	param.attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_OUTPUT;
++	param.u.memref.shm = shm;
++	param.u.memref.size = len;
++
++	rc = tee_client_invoke_func(ctx, &inv, &param);
++	if (!rc && inv.ret != TEED_SUCCESS)
++		rc = -EIO;
++	if (!rc) {
++		va = tee_shm_get_va(shm, 0);
++		if (IS_ERR(va))
++			rc = PTR_ERR(va);
++		else
++			memcpy(dst, va, len);
++	}
++
++	tee_shm_free(shm);
++	return rc;
++}
++
++static void ux500_tee_query_bass_info(struct ux500_tee *priv)
++{
++	struct tee_ioctl_open_session_arg sess_arg = { 0 };
++	struct tee_context *ctx;
++	int rc;
++
++	ctx = tee_client_open_context(NULL, ux500_tee_ctx_match, NULL, NULL);
++	if (IS_ERR(ctx))
++		return;
++
++	export_uuid(sess_arg.uuid, &ux500_bass_app_uuid);
++	sess_arg.clnt_login = TEE_IOCTL_LOGIN_REE_KERNEL;
++
++	rc = tee_client_open_session(ctx, &sess_arg, NULL);
++	if (rc || sess_arg.ret != TEED_SUCCESS) {
++		tee_client_close_context(ctx);
++		return;
++	}
++
++	if (ux500_bass_read_out(ctx, sess_arg.session,
++				BASS_APP_CMD_GET_PRODUCT_ID,
++				&priv->product_id, sizeof(priv->product_id)) == 0)
++		priv->has_product_id = true;
++
++	if (ux500_bass_read_out(ctx, sess_arg.session,
++				BASS_APP_CMD_GET_PRODUCT_CFG,
++				priv->product_cfg, sizeof(priv->product_cfg)) == 0)
++		priv->has_product_cfg = true;
++
++	if (ux500_bass_read_out(ctx, sess_arg.session,
++				BASS_APP_CMD_GET_AVS_FUSES,
++				priv->avs_fuses, sizeof(priv->avs_fuses)) == 0)
++		priv->has_avs_fuses = true;
++
++	tee_client_close_session(ctx, sess_arg.session);
++	tee_client_close_context(ctx);
++}
++
++static void ux500_tee_client_dev_release(struct device *dev)
++{
++	struct tee_client_device *tdev = to_tee_client_device(dev);
++
++	kfree(tdev);
++}
++
++static struct tee_client_device *
++ux500_tee_register_static_ta(struct ux500_tee *priv, const uuid_t *uuid)
++{
++	struct tee_client_device *tdev;
++	int rc;
++
++	tdev = kzalloc(sizeof(*tdev), GFP_KERNEL);
++	if (!tdev)
++		return ERR_PTR(-ENOMEM);
++
++	tdev->dev.bus = &tee_bus_type;
++	tdev->dev.parent = &priv->teedev->dev;
++	tdev->dev.release = ux500_tee_client_dev_release;
++	if (dev_set_name(&tdev->dev, "ux500-ta-%pUb", uuid)) {
++		kfree(tdev);
++		return ERR_PTR(-ENOMEM);
++	}
++	uuid_copy(&tdev->id.uuid, uuid);
++
++	rc = device_register(&tdev->dev);
++	if (rc) {
++		put_device(&tdev->dev);
++		return ERR_PTR(rc);
++	}
++
++	return tdev;
++}
++
++static int ux500_tee_probe(struct platform_device *pdev)
++{
++	struct ux500_tee *priv;
++	int rc;
++
++	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	priv->dev = &pdev->dev;
++	mutex_init(&priv->call_lock);
++
++	priv->boot_rom_base = __arm_ioremap_exec(U8500_BOOT_ROM_BASE,
++						 U8500_BOOT_ROM_SIZE, false);
++	if (!priv->boot_rom_base) {
++		dev_err(&pdev->dev, "failed to map DB8500 boot ROM\n");
++		return -ENOMEM;
++	}
++
++	priv->pool = ux500_tee_create_shm_pool();
++	if (IS_ERR(priv->pool)) {
++		rc = PTR_ERR(priv->pool);
++		goto err_unmap;
++	}
++
++	priv->teedev = tee_device_alloc(&ux500_tee_desc, &pdev->dev,
++					priv->pool, priv);
++	if (IS_ERR(priv->teedev)) {
++		rc = PTR_ERR(priv->teedev);
++		goto err_free_pool;
++	}
++
++	tee_device_set_dev_groups(priv->teedev, ux500_tee_dev_groups);
++
++	rc = tee_device_register(priv->teedev);
++	if (rc)
++		goto err_unreg_teedev;
++
++	platform_set_drvdata(pdev, priv);
++
++	/* Self-test in-kernel tee_client_* path & cache BASS_APP HW metadata */
++	ux500_tee_query_bass_info(priv);
++
++	priv->bass_dev = ux500_tee_register_static_ta(priv, &ux500_bass_app_uuid);
++	if (IS_ERR(priv->bass_dev)) {
++		dev_warn(&pdev->dev, "failed to register BASS_APP tee bus device: %ld\n",
++			 PTR_ERR(priv->bass_dev));
++		priv->bass_dev = NULL;
++	}
++
++	dev_info(&pdev->dev,
++		 "registered /dev/tee%d (ISSW ROM bridge @ 0x%08x, product_id=%u, avs=0x%08x/0x%08x)\n",
++		 priv->teedev->id,
++		 U8500_BOOT_ROM_BASE + U8500_SEC_ROM_BRIDGE_OFF,
++		 priv->has_product_id ? priv->product_id : 0,
++		 priv->has_avs_fuses ? priv->avs_fuses[0] : 0,
++		 priv->has_avs_fuses ? priv->avs_fuses[1] : 0);
++
++	return 0;
++
++err_unreg_teedev:
++	tee_device_unregister(priv->teedev);
++err_free_pool:
++	tee_shm_pool_free(priv->pool);
++err_unmap:
++	iounmap(priv->boot_rom_base);
++	return rc;
++}
++
++static void ux500_tee_remove(struct platform_device *pdev)
++{
++	struct ux500_tee *priv = platform_get_drvdata(pdev);
++
++	if (priv->bass_dev)
++		device_unregister(&priv->bass_dev->dev);
++	tee_device_unregister(priv->teedev);
++	tee_shm_pool_free(priv->pool);
++	iounmap(priv->boot_rom_base);
++}
++
++static const struct of_device_id ux500_tee_of_match[] = {
++	{ .compatible = "stericsson,db8500-issw-tee" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ux500_tee_of_match);
++
++static struct platform_driver ux500_tee_driver = {
++	.probe = ux500_tee_probe,
++	.remove = ux500_tee_remove,
++	.driver = {
++		.name = "ux500-tee",
++		.of_match_table = ux500_tee_of_match,
++	},
++};
++
++static int __init ux500_tee_init(void)
++{
++	struct device_node *np;
++	int rc;
++
++	rc = platform_driver_register(&ux500_tee_driver);
++	if (rc)
++		return rc;
++
++	if (of_machine_is_compatible("st-ericsson,u8500")) {
++		np = of_find_matching_node(NULL, ux500_tee_of_match);
++		if (np) {
++			of_node_put(np);
++		} else {
++			ux500_tee_fallback_pdev =
++				platform_device_register_simple("ux500-tee",
++								PLATFORM_DEVID_NONE,
++								NULL, 0);
++			if (IS_ERR(ux500_tee_fallback_pdev)) {
++				rc = PTR_ERR(ux500_tee_fallback_pdev);
++				ux500_tee_fallback_pdev = NULL;
++				platform_driver_unregister(&ux500_tee_driver);
++				return rc;
++			}
++		}
++	}
++
++	return 0;
++}
++
++static void __exit ux500_tee_exit(void)
++{
++	platform_device_unregister(ux500_tee_fallback_pdev);
++	platform_driver_unregister(&ux500_tee_driver);
++}
++
++module_init(ux500_tee_init);
++module_exit(ux500_tee_exit);
++
++MODULE_DESCRIPTION("ST-Ericsson U8500 ISSW TEE Driver");
++MODULE_LICENSE("GPL");
+diff --git a/include/uapi/linux/tee.h b/include/uapi/linux/tee.h
+index 5203977..656d423 100644
+--- a/include/uapi/linux/tee.h
++++ b/include/uapi/linux/tee.h
+@@ -60,12 +60,25 @@
+ #define TEE_IMPL_ID_AMDTEE	2
+ #define TEE_IMPL_ID_TSTEE	3
+ #define TEE_IMPL_ID_QTEE	4
++#define TEE_IMPL_ID_UX500	5
+ 
+ /*
+  * OP-TEE specific capabilities
+  */
+ #define TEE_OPTEE_CAP_TZ	(1 << 0)
+ 
++/*
++ * ST-Ericsson U8500 ISSW TEE specific capabilities (impl_caps)
++ */
++#define TEE_UX500_CAP_LOAD_TA		(1 << 0)
++#define TEE_UX500_CAP_PACKED_LEN	(1 << 1)
++
++/*
++ * ST-Ericsson U8500 ISSW TEE per-session flags passed in VALUE_INPUT.a
++ * during TEE_IOC_OPEN_SESSION.
++ */
++#define TEE_UX500_SESS_FLAG_PACKED_LEN	(1 << 0)
++
+ /**
+  * struct tee_ioctl_version_data - TEE version
+  * @impl_id:	[out] TEE implementation id
