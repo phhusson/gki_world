@@ -29,12 +29,28 @@
 #include <asm/barrier.h>
 #include <asm/sysreg.h>
 
+#define MT8163_TOPCKGEN_BASE		0x10000000UL
+#define MT8163_TOPCKGEN_SIZE		0x1000UL
+#define MT8163_INFRACFG_BASE		0x10001000UL
+#define MT8163_INFRACFG_SIZE		0x1000UL
+#define MT8163_DRAMC_AO_BASE		0x10004000UL
+#define MT8163_DRAMC_AO_SIZE		0x1000UL
 #define MT8163_TOPRGU_BASE		0x10007000UL
 #define MT8163_TOPRGU_SIZE		0x1000UL
 #define MT8163_PWRAP_BASE		0x1000d000UL
 #define MT8163_PWRAP_SIZE		0x1000UL
 #define MT8163_MCUCFG_BASE		0x10200000UL
 #define MT8163_MCUCFG_SIZE		0x1000UL
+
+/* Hardware DCM register offsets (matching stock MT8163 mt_dcm_init) */
+#define TOPCKGEN_CLK_CFG_0		0x040
+#define INFRA_TOP_DCMCTL		0x010
+#define INFRA_BUS_DCM_CTRL		0x070
+#define PERI_BUS_DCM_CTRL		0x074
+#define MEM_DCM_CTRL			0x078
+#define DFS_MEM_DCM_CTRL		0x07c
+#define DRAMC_PD_CTRL			0x1dc
+#define DRAMC_CLKCTRL			0x828
 
 /* SPM register offsets */
 #define SPM_POWERON_CONFIG_EN		0x000
@@ -133,6 +149,9 @@ struct mt8163_spm_wake_status {
 struct mt8163_spm {
 	struct platform_device *pdev;
 	void __iomem *base;
+	void __iomem *topckgen_base;
+	void __iomem *infracfg_base;
+	void __iomem *dramc_base;
 	void __iomem *wdt_base;
 	void __iomem *pwrap_base;
 	void __iomem *mcucfg_base;
@@ -351,10 +370,60 @@ static int mt8163_spm_begin(suspend_state_t state)
 	return 0;
 }
 
+static void mt8163_dcm_enable(struct mt8163_spm *spm)
+{
+	u32 val, mem_sel;
+
+	/* DRAMC/DDRPHY dynamic clock gating (PHYCLKDYNGEN) */
+	if (spm->dramc_base) {
+		val = readl(spm->dramc_base + DRAMC_PD_CTRL);
+		writel(val | BIT(25), spm->dramc_base + DRAMC_PD_CTRL);
+		val = readl(spm->dramc_base + DRAMC_CLKCTRL);
+		writel(val | BIT(25), spm->dramc_base + DRAMC_CLKCTRL);
+	}
+
+	if (!spm->infracfg_base)
+		return;
+
+	/* ARMCORE WFI clock-divider DCM */
+	val = readl(spm->infracfg_base + INFRA_TOP_DCMCTL);
+	writel(val | 0x70u, spm->infracfg_base + INFRA_TOP_DCMCTL);
+
+	/* INFRA & PERI bus DCM + PMIC/USB/ICUSB/AUDIO DCM */
+	val = readl(spm->infracfg_base + INFRA_BUS_DCM_CTRL);
+	writel((val & ~0x3u) | 0x3u, spm->infracfg_base + INFRA_BUS_DCM_CTRL);
+
+	val = readl(spm->infracfg_base + PERI_BUS_DCM_CTRL);
+	writel((val & ~0x3u) | 0x3u | 0x30600000u,
+	       spm->infracfg_base + PERI_BUS_DCM_CTRL);
+
+	/* EMI / MEM / DFS_MEM DCM (1-PLL vs 3-PLL mode per CLK_CFG_0[9:8]) */
+	mem_sel = spm->topckgen_base ?
+		  ((readl(spm->topckgen_base + TOPCKGEN_CLK_CFG_0) >> 8) & 0x3u) :
+		  0;
+
+	val = readl(spm->infracfg_base + MEM_DCM_CTRL);
+	val = (val & 0xfc008001u) | (mem_sel == 2 ? 0x03e003beu : 0x03e0033eu);
+	writel(val, spm->infracfg_base + MEM_DCM_CTRL);
+	writel(val | BIT(0), spm->infracfg_base + MEM_DCM_CTRL);
+	writel(val & ~BIT(0), spm->infracfg_base + MEM_DCM_CTRL);
+
+	val = readl(spm->infracfg_base + DFS_MEM_DCM_CTRL);
+	val = (val & 0xef008001u) | 0x10e0033eu;
+	writel(val, spm->infracfg_base + DFS_MEM_DCM_CTRL);
+	writel(val | BIT(0), spm->infracfg_base + DFS_MEM_DCM_CTRL);
+	val &= ~BIT(0);
+	writel(val, spm->infracfg_base + DFS_MEM_DCM_CTRL);
+	if (mem_sel != 2)
+		writel(val | BIT(31), spm->infracfg_base + DFS_MEM_DCM_CTRL);
+}
+
 static void mt8163_spm_end(void)
 {
 	struct mt8163_spm *spm = g_spm;
 
+	if (spm)
+		mt8163_dcm_enable(spm);
 	if (spm && spm->scp_clk_enabled) {
 		clk_disable_unprepare(spm->scp_clk);
 		spm->scp_clk_enabled = false;
@@ -606,6 +675,12 @@ static int mt8163_spm_probe(struct platform_device *pdev)
 			return -ENOMEM;
 	}
 
+	spm->topckgen_base = devm_ioremap(&pdev->dev, MT8163_TOPCKGEN_BASE,
+					  MT8163_TOPCKGEN_SIZE);
+	spm->infracfg_base = devm_ioremap(&pdev->dev, MT8163_INFRACFG_BASE,
+					  MT8163_INFRACFG_SIZE);
+	spm->dramc_base = devm_ioremap(&pdev->dev, MT8163_DRAMC_AO_BASE,
+				       MT8163_DRAMC_AO_SIZE);
 	spm->wdt_base = devm_ioremap(&pdev->dev, MT8163_TOPRGU_BASE,
 				     MT8163_TOPRGU_SIZE);
 	spm->pwrap_base = devm_ioremap(&pdev->dev, MT8163_PWRAP_BASE,
@@ -632,6 +707,8 @@ static int mt8163_spm_probe(struct platform_device *pdev)
 	ret = mt8163_spm_hw_init(spm);
 	if (ret)
 		return ret;
+
+	mt8163_dcm_enable(spm);
 
 	spm->irq = platform_get_irq(pdev, 0);
 	if (spm->irq > 0) {
