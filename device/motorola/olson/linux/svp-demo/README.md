@@ -33,13 +33,13 @@ buffer.
 
 ## Build
 
-Requires the OSS Widevine userspace library with
-`wv_driver_copy_to_secure()` (the `oss_wv` tree) and a musl cross compiler:
+The build embeds `oss_wv/src/qcom_wv.c` directly and produces a static
+AArch64 executable, so it does not require a separate `libqcom_wv.so` or a
+musl cross compiler:
 
 ```sh
-CC=aarch64-linux-musl-gcc \
+CC=aarch64-none-linux-gnu-gcc \
 OSS_WV=/home/phh/Git/oss_wv \
-LIBQCOM_DIR=/path/to/libqcom_wv \
 ./build.sh
 ```
 
