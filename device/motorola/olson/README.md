@@ -74,7 +74,7 @@ Mainline Linux `6.18.67` bringup on `olson` (XT2000-2, `reteu`, SDM710 / `qcom,s
 
 All motion/environment sensors on `olson` live on the ADSP (`remoteproc1`) and use Qualcomm SEE (`SNS_CLIENT_SVC` `400:1` over QRTR), not legacy `SNS_SMGR`/`SNS_REG2`.
 
-This setup uses a pure in-kernel IIO driver (`qcom_ssc`, exported as [0003-iio-qcom-ssc.patch](linux/patches/0003-iio-qcom-ssc.patch)) plus a static `hexagonrpcd` binary (no `udev`, `glib`, or `libssc` dependency).
+This setup uses a pure in-kernel IIO driver (`qcom_ssc`, in `global/drivers/iio/common/qcom_ssc/`) plus a static `hexagonrpcd` binary (no `udev`, `glib`, or `libssc` dependency).
 
 ### Standard Qualcomm SEE Wire Protocol Notes
 These details are standard across Qualcomm SEE (`sns_std.proto` / `sns_client.proto` on SDM845/SDM670/SDM710/SM8x50+):

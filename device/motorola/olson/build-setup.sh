@@ -49,6 +49,19 @@ if [ -d "$KERNEL/.git" ]; then
 	done
 fi
 
+# Shared in-tree driver from global/drivers/iio/common/qcom_ssc.
+mkdir -p "$KERNEL/drivers/iio/common/qcom_ssc"
+cp "$ROOT"/global/drivers/iio/common/qcom_ssc/* \
+   "$KERNEL/drivers/iio/common/qcom_ssc/"
+if ! grep -q 'qcom_ssc/Kconfig' "$KERNEL/drivers/iio/common/Kconfig"; then
+	sed -i '/ms_sensors\/Kconfig/a source "drivers/iio/common/qcom_ssc/Kconfig"' \
+		"$KERNEL/drivers/iio/common/Kconfig"
+fi
+if ! grep -q 'qcom_ssc/' "$KERNEL/drivers/iio/common/Makefile"; then
+	sed -i '/ms_sensors\//a obj-y += qcom_ssc/' \
+		"$KERNEL/drivers/iio/common/Makefile"
+fi
+
 DTS_DIR=$KERNEL/arch/arm64/boot/dts/qcom
 cp "$DEV/linux/board.dts" "$DTS_DIR/sdm670-motorola-olson.dts"
 if ! grep -q "sdm670-motorola-olson.dtb" "$DTS_DIR/Makefile"; then
