@@ -113,6 +113,34 @@ if [ -e /etc/gkiw/adb-tcp ] && [ -x /bin/gkiw-adbd ]; then
 	echo "gkiw-olson: started gkiw-adbd --tcp 5555" > /dev/kmsg
 fi
 
+# Apply factory Wi-Fi MAC from Motorola utags (sdb6) once wlan0 appears.
+if [ -b /dev/sdb6 ]; then
+	WIFI_MAC=$(dd if=/dev/sdb6 bs=1 count=4096 2>/dev/null |
+		strings | grep -A1 '^wifi_mac:str$' | tail -n1 | cut -d, -f1)
+	case "$WIFI_MAC" in
+	??:??:??:??:??:??)
+		(
+			for _ in $(seq 1 150); do
+				[ -e /sys/class/net/wlan0 ] && break
+				sleep 0.2
+			done
+			if [ -e /sys/class/net/wlan0 ]; then
+				cur=$(cat /sys/class/net/wlan0/address 2>/dev/null | tr 'A-F' 'a-f')
+				want=$(echo "$WIFI_MAC" | tr 'A-F' 'a-f')
+				if [ "$cur" != "$want" ]; then
+					if ! ip link set dev wlan0 address "$want" 2>/dev/null; then
+						ip link set dev wlan0 down 2>/dev/null || true
+						ip link set dev wlan0 address "$want" 2>/dev/null || true
+						ip link set dev wlan0 up 2>/dev/null || true
+					fi
+					echo "gkiw-olson: set wlan0 MAC to $want (was $cur)" > /dev/kmsg
+				fi
+			fi
+		) &
+		;;
+	esac
+fi
+
 # Start SDM710 MSS (hosting WCN3990 WiFi firmware) and ADSP/SSC once rmtfs
 # and tqftpserv have published their QRTR services.
 for r in /sys/class/remoteproc/remoteproc*; do
