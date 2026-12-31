@@ -67,6 +67,11 @@
 #define TG1_SEN_GRAB_LIN	0x41c
 #define TG1_INTER_ST		0x44c
 
+/* CAM_CTL_SW_CTL bits */
+#define ISP_SW_RST_TRIG		BIT(0)
+#define ISP_SW_RST_STATUS	BIT(1)
+#define ISP_HW_RST		BIT(2)
+
 /* CAM_CTL_INT_STATUS bits */
 #define ISP_INT_PASS1_TG1_DON	BIT(10)
 #define ISP_INT_FBC_IMGO_DONE	BIT(28)
@@ -103,6 +108,8 @@ struct mt8163_cam {
 	u32 fmt;
 	u32 mux_ctrl;
 	u32 top_mux;
+	u32 csi0_lanes;
+	u32 csi1_lanes;
 	u32 timeout_ms;
 	u32 reg_bank;
 	u32 reg_off;
@@ -136,9 +143,15 @@ static void __iomem *cam_bank_base(struct mt8163_cam *cam, u32 bank, u32 *max_sz
 }
 
 static void mt8163_cam_init_csi(struct mt8163_cam *cam,
-				void __iomem *ana, u32 sen_off)
+				void __iomem *ana, u32 sen_off, u32 lanes)
 {
-	u32 v, r;
+	u32 v, r, lane_mask;
+
+	if (lanes < 1)
+		lanes = 1;
+	if (lanes > 4)
+		lanes = 4;
+	lane_mask = (1u << lanes) - 1u;
 
 	/* Exact sequence from stock libcam.halsensor.so setSeninf{1,2}NCSI2 */
 	v = readl(ana + 0x4c);
@@ -171,9 +184,9 @@ static void mt8163_cam_init_csi(struct mt8163_cam *cam,
 	writel(readl(cam->seninf + sen_off + 0x3d8) & ~0x1f,
 	       cam->seninf + sen_off + 0x3d8);
 
-	/* Select CSI2 source (SRC_SEL = 0) and enable 1-lane CSI2, settle=10 */
+	/* Select CSI2 source (SRC_SEL = 0) and enable N-lane CSI2, settle=10 */
 	writel(0x00000001, cam->seninf + sen_off + 0x100);
-	writel(0x00002d31, cam->seninf + sen_off + 0x360);
+	writel(0x00002d30 | lane_mask, cam->seninf + sen_off + 0x360);
 	writel(0x000a0000, cam->seninf + sen_off + 0x364);
 	writel(0x0000000f, cam->seninf + sen_off + 0x368);
 	writel(0x018861e1, cam->seninf + sen_off + 0x3a0);
@@ -240,6 +253,17 @@ static int mt8163_cam_capture_show(struct seq_file *m, void *v)
 
 	/* Ungate IMGSYS and ISP internal clocks */
 	writel(0xffffffff, cam->imgsys + IMG_CG_CLR);
+
+	/* Soft-reset ISP so back-to-back IMGO captures always arm cleanly */
+	writel(ISP_SW_RST_TRIG, cam->isp + CAM_CTL_SW_CTL);
+	for (i = 0; i < 100; i++) {
+		if (readl(cam->isp + CAM_CTL_SW_CTL) & ISP_SW_RST_STATUS)
+			break;
+		udelay(10);
+	}
+	writel(ISP_HW_RST, cam->isp + CAM_CTL_SW_CTL);
+	writel(0, cam->isp + CAM_CTL_SW_CTL);
+
 	writel(0x00000080, cam->isp + CAM_CTL_TCM_EN);
 	writel(0x0001ffff, cam->isp + CAM_CTL_CLK_EN);
 
@@ -247,7 +271,8 @@ static int mt8163_cam_capture_show(struct seq_file *m, void *v)
 	memset(buf, SENTINEL_BYTE, bytes);
 	wmb();
 
-	/* Configure SENINF2 (CSI2 SRC_SEL=0) -> SENINF1_MUX -> TG1 */
+	/* Configure SENINF1/2 (CSI2 SRC_SEL=0) -> SENINF1_MUX -> TG1 */
+	writel(0x00000001, cam->seninf + SENINF1_CTRL);
 	writel(0x00000001, cam->seninf + SENINF2_CTRL);
 	writel(cam->mux_ctrl, cam->seninf + SENINF1_MUX_CTRL);
 	writel(cam->top_mux, cam->seninf + SENINF_TOP_MUX_CTRL);
@@ -307,8 +332,8 @@ static int mt8163_cam_capture_show(struct seq_file *m, void *v)
 	seq_printf(m, "INT_STATUS=0x%08x DMA_INT=0x%08x IMGO_ERR=0x%08x TG_ST=0x%08x\n",
 		   int_st, dma_int, readl(cam->isp + IMGO_ERR_STAT),
 		   readl(cam->isp + TG1_INTER_ST));
-	seq_printf(m, "S2_768=0x%08x S2_778=0x%08x S1_120=0x%08x S1_SIZE=0x%08x TOP_MUX=0x%08x\n",
-		   readl(cam->seninf + 0x768), readl(cam->seninf + 0x778),
+	seq_printf(m, "S1_368=0x%08x S2_768=0x%08x S1_120=0x%08x S1_SIZE=0x%08x TOP_MUX=0x%08x\n",
+		   readl(cam->seninf + 0x368), readl(cam->seninf + 0x768),
 		   readl(cam->seninf + SENINF1_MUX_CTRL),
 		   readl(cam->seninf + SENINF1_MUX_SIZE),
 		   readl(cam->seninf + SENINF_TOP_MUX_CTRL));
@@ -342,8 +367,8 @@ static int seninf_init_set(void *data, u64 val)
 
 	if (val) {
 		writel(0xffffffff, cam->imgsys + IMG_CG_CLR);
-		mt8163_cam_init_csi(cam, cam->csi0, 0x000);
-		mt8163_cam_init_csi(cam, cam->csi1, 0x400);
+		mt8163_cam_init_csi(cam, cam->csi0, 0x000, cam->csi0_lanes);
+		mt8163_cam_init_csi(cam, cam->csi1, 0x400, cam->csi1_lanes);
 	}
 	return 0;
 }
@@ -390,6 +415,8 @@ static int mt8163_cam_probe(struct platform_device *pdev)
 	cam->fmt = 0x00000001;
 	cam->mux_ctrl = 0x9eff0080;
 	cam->top_mux = 0x00003201;
+	cam->csi0_lanes = 2;
+	cam->csi1_lanes = 1;
 	cam->timeout_ms = 1000;
 
 	cam->imgsys = devm_ioremap(&pdev->dev, IMGSYS_BASE, IMGSYS_SIZE);
@@ -440,6 +467,8 @@ static int mt8163_cam_probe(struct platform_device *pdev)
 	debugfs_create_x32("fmt", 0644, cam->dbg, &cam->fmt);
 	debugfs_create_x32("mux_ctrl", 0644, cam->dbg, &cam->mux_ctrl);
 	debugfs_create_x32("top_mux", 0644, cam->dbg, &cam->top_mux);
+	debugfs_create_u32("csi0_lanes", 0644, cam->dbg, &cam->csi0_lanes);
+	debugfs_create_u32("csi1_lanes", 0644, cam->dbg, &cam->csi1_lanes);
 	debugfs_create_u32("timeout_ms", 0644, cam->dbg, &cam->timeout_ms);
 
 	platform_set_drvdata(pdev, cam);
