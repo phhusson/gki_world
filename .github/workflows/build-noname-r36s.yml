@@ -1,0 +1,27 @@
+name: Build noname/r36s
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Build at most once per hour to avoid churning CI minutes during rapid commits.
+    - cron: '29 * * * *'
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-device.yml
+    with:
+      target: noname/r36s
+      kernel-ref: linux-6.18.y
+      workflow-file: build-noname-r36s.yml
+      relevant-paths: |
+        build.sh
+        .github/workflows/build-noname-r36s.yml
+        .github/workflows/build-device.yml
+        device/noname/r36s
+        soc/rockchip/rk3326
+        global/drivers/crypto/rockchip-crypto-v2
+        global/harness
