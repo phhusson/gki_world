@@ -1,0 +1,48 @@
+# R36S Handheld Game Console (`noname/r36s`)
+
+Mainline Linux `6.18.67` bringup on the R36S handheld game console (Rockchip RK3326 / PX30, K36 `rf3536k3ka` variant, 768 MiB LPDDR3, RK817 PMIC, Mali-G31 MP2 GPU), booting untethered from microSD at AArch64 EL2 under upstream open-source TF-A v2.12.0 BL31 (`PLAT=px30`, PSCI 1.1, **zero proprietary TEE/BL31**) and `gki_world` 2ndstage U-Boot.
+
+## Verified Subsystems
+
+- **Core / Boot & Storage**:
+  - Untethered boot from OS microSD (`mmc0`, `ff370000.mmc`, UHS-I SDR104 @ 100 MHz): BootROM → stock DDR V2.08 + miniloader → `gki_world` 2ndstage U-Boot → OSS TF-A BL31 → `gkiw sdboot 0:1` → Linux `6.18.67` → Debian 13 (`trixie`) arm64.
+  - Secondary GAME microSD slot (`mmc1`, `ff380000.mmc`, UHS-I SDR104 @ 100 MHz, card-detect `GPIO0_PA2`).
+  - 4/4 Cortex-A35 CPUs online, 768 MiB LPDDR3 (`0x30000000`), DesignWare hardware watchdog (`ff1e0000.watchdog`), `ramoops@1c000000`, `nvmem` OTP, and clean boot **without** `clk_ignore_unused` or `pd_ignore_unused` (unused power domains `gmac`, `gpu`, `sdcard`, `mmc_nand`, `vi`, `vpu` all gate `off-0` when idle).
+  - Direct MaskROM USB boot ([harness/usbboot.py](harness/usbboot.py)) and 2ndstage filesystem flashing (`fastboot flash mmc0:1:2ndstage/Image.gz ...`); see [harness/README.md](harness/README.md).
+- **Display & Seamless 48–240 Hz KMS**:
+  - Native Rockchip VOP-big (`ff460000.vop`) + DW-MIPI-DSI (`ff450000.dsi`) + INNO D-PHY (`ff2e0000.phy`) + NewVision NV3051D 3.5" 640×480 panel (`noname,r36s-panel` in [0001-drm-panel-nv3051d-add-r36s-panel.patch](linux/patches/0001-drm-panel-nv3051d-add-r36s-panel.patch), 4-lane non-continuous clock).
+  - **Seamless VFP refresh-rate switching** ([0002-drm-rockchip-vop-seamless-vfp-modeset.patch](linux/patches/0002-drm-rockchip-vop-seamless-vfp-modeset.patch)): single `90 MHz` pixel-clock link across 7 modes—**120 Hz (`PREFERRED`)**, 240, 144, 100, 80, 60, and 48 Hz—switching tear-free via pure atomic commits (no `DRM_MODE_ATOMIC_ALLOW_MODESET`, no link re-init).
+  - **PWM Backlight** (`pwm1`, 40 kHz): smooth 101-step perceptual ramp (`0..100`, `num-interpolated-steps = <10>`, default `80`).
+- **GPU (Mali-G31 MP2 — Panfrost & PanVK)**:
+  - `panfrost 1.4.0` (`ff400000.gpu`, `/dev/dri/card1` + `/dev/dri/renderD128`) with devfreq DVFS (`200 / 300 / 400 / 480 MHz`, `vdd_logic` `950..1125 mV`).
+  - Verified live on Debian 13 (Mesa `25.0.7`):
+    - **OpenGL ES 3.1 (`Panfrost`)**: `kmscube` locked **119.96 FPS** @ 120 Hz.
+    - **Vulkan 1.0 (`PanVK`, `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`)**: direct zero-copy `DRM_FORMAT_MOD_LINEAR` dma-buf export → Rockchip VOP KMS scanout (`vkcube-kms`) at locked **119.95 FPS** (`640x480@120Hz`) and **240.13 FPS** (`640x480@240Hz`).
+- **Thermal, DVFS & Cooling Zones**:
+  - `&tsadc` (`thermal_zone0` `soc-thermal`, `thermal_zone1` `gpu-thermal`), CPUfreq `policy0` (`schedutil`, 7 OPPs `408..1296 MHz` on `vdd_arm` `950..1350 mV`), and passive cooling bindings (`cpufreq-cpu0` + `devfreq-ff400000.gpu`) live-verified via thermal emulation.
+- **Power Management (CPUidle, Suspend-to-RAM, Battery/Charger, Poweroff)**:
+  - **CPUidle**: PSCI 1.1 `psci_idle` (`WFI`, `cpu-sleep`, `cluster-sleep`) with `rk_timer` (GIC SPI 62) broadcast wakeup across all 4 cores; hardware core power-gating verified in `PMU_PWRDN_ST` (`0xff000020`).
+  - **Deep Suspend-to-RAM (`mem`)**: all 13 RK817 `regulator-state-mem` rails configured in [board.dts](linux/board.dts) (`vcc_ddr` + `vdd_logic @ 0.95 V` + PMU/SD rails on; `vdd_arm`, `vcc_3v0`, `vdd_1v5_dvp` off on `pmic_sleep` `GPIO0_PA4`). Verified `s2idle` and deep `mem` suspend across 6 s and 25 s (>21 s `dw_wdt` HW max) RTC wakes as well as **Power-button wake** (`rk805-pwrkey` via `GPIO0_PB2`), with clean resume of all 4 CPUs, DSI display/backlight, PanVK 120 FPS, audio, both SD cards, and USB gadget.
+  - **Battery & Charger**: RK817 PMIC (`i2c0 @ 0x20`), 10 mΩ sense resistor, stock 2808 mAh OCV table, DC5V charging input, RTC (`rtc0`), and clean `poweroff`.
+- **Audio (`rk817_int`)**:
+  - RK3326 `&i2s1_2ch` + RK817 codec via mainline `simple-audio-card`: internal Class-D speaker (`SPKO`), stereo 3.5 mm headphones (`HPOL`/`HPOR`, verified L/R channels), and headphone jack detect (`GPIO2_PC6` active-high).
+- **Controls & LEDs** (100% mainline, zero kernel patches):
+  - **17 GPIO gamepad buttons** (`gpio-keys`: D-pad, A/B/X/Y, L1/L2/R1/R2, Select, Start, FN→`BTN_MODE`, L3/R3) + **Power button** (`rk805-pwrkey`).
+  - **Volume +/-** (`adc-keys` on `saradc 2`, 15 mV / 295 mV).
+  - **Dual analog sticks** (`adc-joystick` + `io-channel-mux` + `gpio-mux` on `GPIO2_PB7`/`PC0`, enable hog `GPIO2_PB4` low → `saradc 1`, calibrated `85..900` across `ABS_X/Y/RX/RY`).
+  - **LEDs**: `blue:status` (`GPIO0_PA0`, active-high, default on) and `red:charging` (`GPIO0_PC1`, active-high, `rk817-battery-charging` trigger). (No vibration motor is populated on this board.)
+- **USB OTG Dual-Role (`ff300000.usb`)**:
+  - `dr_mode = "otg"` + `usb-role-switch` (`role-switch-default-mode = "peripheral"` for ADB/ACM/NCM gadget), chained 5 V VBUS (`usb_midu` RK817 `BOOST` 5.0 V → `otg_switch` → `vcc5v0_otg` `GPIO3_PA4` from stock `otg-gpio`), built-in host class drivers (HID, mass storage, ACM, USB Ethernet/serial), and [0003-phy-rockchip-inno-usb2-skip-otg-sm-with-role-switch.patch](linux/patches/0003-phy-rockchip-inno-usb2-skip-otg-sm-with-role-switch.patch) so the USB2 PHY stays powered and skips BC1.2 charger detection when `dwc2` switches to host mode via `/sys/class/usb_role/ff300000.usb-role-switch/role`. *(Note: the R36S USB-C OTG port has no CC controller IC, so USB host peripherals require a passive USB-C-to-A OTG adapter rather than native CC-negotiated USB-C hubs.)*
+
+## Building & Deploying
+
+```sh
+# 1. Build Linux 6.18.67 Image, DTB, and harness boot-linux.img
+device/noname/r36s/linux/build-linux.sh
+
+# 2. Deploy kernel & DTB to a booted OS SD card (over ADB or 2ndstage fastboot)
+gzip -9 -c .bootloader/build-r36s-linux/Image > /tmp/Image.gz
+fastboot -s 1e9d326c010be78f flash mmc0:1:2ndstage/Image.gz /tmp/Image.gz
+fastboot -s 1e9d326c010be78f flash mmc0:1:2ndstage/dtbs/rockchip/rk3326-gkiw-r36s.dtb \
+    .bootloader/build-r36s-linux/rk3326-noname-r36s.dtb
+```
