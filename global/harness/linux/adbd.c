@@ -482,31 +482,33 @@ static void *ep_reader_main(void *arg)
 }
 
 /*
- * Descriptors: FUNCTIONFS_DESCRIPTORS_MAGIC_V2 header with FS and HS
- * sets (interface + bulk OUT ep1 + bulk IN ep2), then the strings.
- * All devices targeted here are USB2, so no SS set.
+ * Descriptors: FUNCTIONFS_DESCRIPTORS_MAGIC_V2 header with FS, HS and SS
+ * sets (interface + bulk OUT ep1 + bulk IN ep2, plus SS endpoint companion
+ * descriptors for USB 3.x UDCs), then the strings.
  */
 static int write_descriptors(void)
 {
-	static unsigned char descs[12 + 8 + 2 * (9 + 7 + 7)];
+	static unsigned char descs[12 + 12 + 2 * (9 + 7 + 7) + (9 + 7 + 6 + 7 + 6)];
 	static const char iface_name[] = "ADB Interface";
 	static unsigned char strs[16 + 2 + sizeof(iface_name)];
 	size_t off = 0;
-	int rates[2] = { 64, 512 }; /* FS, HS wMaxPacketSize */
+	int rates[3] = { 64, 512, 1024 }; /* FS, HS, SS wMaxPacketSize */
 	int i;
 
 	put_le32(descs + off, 3);			/* magic V2 */
 	off += 4;
 	put_le32(descs + off, sizeof(descs));		/* length */
 	off += 4;
-	put_le32(descs + off, 1 | 2);			/* HAS_FS | HAS_HS */
+	put_le32(descs + off, 1 | 2 | 4);		/* HAS_FS | HAS_HS | HAS_SS */
 	off += 4;
 	put_le32(descs + off, 3);			/* fs_count */
 	off += 4;
 	put_le32(descs + off, 3);			/* hs_count */
 	off += 4;
+	put_le32(descs + off, 5);			/* ss_count */
+	off += 4;
 
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < 3; i++) {
 		/* interface descriptor */
 		descs[off++] = 9;
 		descs[off++] = 4;	/* USB_DT_INTERFACE */
@@ -525,6 +527,15 @@ static int write_descriptors(void)
 		put_le16(descs + off, rates[i]);
 		off += 2;
 		descs[off++] = 0;
+		if (i == 2) {
+			/* SS endpoint companion (ep1) */
+			descs[off++] = 6;
+			descs[off++] = 0x30;	/* USB_DT_SS_ENDPOINT_COMP */
+			descs[off++] = 0;	/* bMaxBurst */
+			descs[off++] = 0;	/* bmAttributes */
+			put_le16(descs + off, 0);
+			off += 2;
+		}
 		/* IN endpoint (ep2) */
 		descs[off++] = 7;
 		descs[off++] = 5;
@@ -533,6 +544,15 @@ static int write_descriptors(void)
 		put_le16(descs + off, rates[i]);
 		off += 2;
 		descs[off++] = 0;
+		if (i == 2) {
+			/* SS endpoint companion (ep2) */
+			descs[off++] = 6;
+			descs[off++] = 0x30;	/* USB_DT_SS_ENDPOINT_COMP */
+			descs[off++] = 0;	/* bMaxBurst */
+			descs[off++] = 0;	/* bmAttributes */
+			put_le16(descs + off, 0);
+			off += 2;
+		}
 	}
 
 	put_le32(strs, 2);				/* strings magic */
