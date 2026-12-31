@@ -225,6 +225,18 @@ cp "$TMP/u8500-vdec/u8500-vdec.ko" "$TMP/root/lib/modules/u8500-vdec.ko"
 "$CC" -static -O2 -Wall -Wextra -std=gnu11 -s \
 	-o "$TMP/root/bin/cg2900-sdr" \
 	"$ROOT/soc/stericsson/u8500/linux/fm/cg2900-sdr.c" -lm
+"$CC" -static -O2 -Wall -Wextra -s \
+	-o "$TMP/root/bin/u8500-msa" \
+	"$ROOT/device/sony/kumquat/modem_daemons/u8500-msa.c"
+"$CC" -static -O2 -Wall -Wextra -s \
+	-o "$TMP/root/bin/u8500-copsd" \
+	"$ROOT/device/sony/kumquat/modem_daemons/u8500-copsd.c"
+"$CC" -static -O2 -Wall -Wextra -s \
+	-o "$TMP/root/bin/extract-cg2900-gnss-patch" \
+	"$ROOT/device/sony/kumquat/linux/extract-cg2900-gnss-patch.c"
+cp "$ROOT/device/sony/kumquat/modem_daemons/u8500-modem-boot.sh" \
+	"$TMP/root/bin/u8500-modem-boot"
+chmod +x "$TMP/root/bin/u8500-modem-boot"
 
 cp "$ALPINE_DIR/bin/busybox" "$TMP/root/bin/busybox"
 cp "$ALPINE_DIR/lib/ld-musl-armhf.so.1" "$TMP/root/lib/ld-musl-armhf.so.1"

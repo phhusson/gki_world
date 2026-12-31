@@ -16,7 +16,8 @@
 #include "cmioctl.h"
 #include <cm/engine/api/channel_engine.h>
 
-#define REPO "/system/usr/share/nmf/repository/mmdsp_8500_v2"
+#define REPO "/lib/firmware/u8500-sva"
+#define REPO_FALLBACK "/system/usr/share/nmf/repository/mmdsp_8500_v2"
 #define FRAME_PHYS 0x0b000000u
 #define FRAME_W 640
 #define FRAME_H 480
@@ -25,6 +26,11 @@
 static void *load_file(const char *path, size_t *out_sz)
 {
 	int fd = open(path, O_RDONLY);
+	if (fd < 0 && strncmp(path, REPO "/", sizeof(REPO)) == 0) {
+		char alt[512];
+		snprintf(alt, sizeof(alt), "%s/%s", REPO_FALLBACK, path + sizeof(REPO));
+		fd = open(alt, O_RDONLY);
+	}
 	if (fd < 0) {
 		fprintf(stderr, "open %s failed: %s\n", path, strerror(errno));
 		return NULL;

@@ -25,7 +25,16 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
-BINDIR="${BINDIR:-/tmp}"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -z "${BINDIR:-}" ]; then
+	if [ -x "$SCRIPT_DIR/u8500-msa" ]; then
+		BINDIR=$SCRIPT_DIR
+	elif [ -x /usr/bin/u8500-msa ]; then
+		BINDIR=/usr/bin
+	else
+		BINDIR=/tmp
+	fi
+fi
 TA_DEV="${TA_DEV:-/dev/mmcblk0p2}"
 TA_PATH="${TA_PATH:-/lib/firmware/tee/cops_ta.ssw}"
 [ -f "$TA_PATH" ] || TA_PATH=/tmp/cops_ta.ssw

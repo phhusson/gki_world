@@ -1334,7 +1334,7 @@ int main(int argc, char **argv)
 {
 	const char *mode = "iq";
 	const char *fmt = "cs16";
-	const char *fw_dir = "/system/etc/firmware";
+	const char *fw_dir = NULL;
 	const char *pcm_dev = "/dev/snd/pcmC0D1c";
 	const char *bind_ip = "0.0.0.0";
 	const char *out_path = NULL;
@@ -1416,6 +1416,12 @@ int main(int argc, char **argv)
 		fprintf(stderr, "cg2900-sdr: FM_FN_ENABLE failed\n");
 		close(fm_fd);
 		return 1;
+	}
+
+	if (!fw_dir) {
+		fw_dir = access("/lib/firmware/R2c.2_SoC2v06_Cobra_FM_SOC2_prog.fw", R_OK) == 0
+			? "/lib/firmware"
+			: "/system/etc/firmware";
 	}
 
 	char fw_path[512];

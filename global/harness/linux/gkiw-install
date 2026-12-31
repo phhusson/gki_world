@@ -146,6 +146,14 @@ cmd_overlay() {
 
 find_partition_dev() {
 	label=$1
+	if [ -b "$label" ]; then
+		echo "$label"
+		return 0
+	fi
+	if [ -b "/dev/$label" ]; then
+		echo "/dev/$label"
+		return 0
+	fi
 	if [ -e "/dev/disk/by-partlabel/$label" ]; then
 		echo "/dev/disk/by-partlabel/$label"
 		return 0

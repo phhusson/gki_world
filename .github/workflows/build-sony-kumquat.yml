@@ -150,10 +150,19 @@ jobs:
           printf '%s\n' "console=ttyAMA2,115200n8 ignore_loglevel panic=10 oops=panic" \
             > "$STAGE/2ndstage/cmdline"
 
-          # Extract built out-of-tree modules from initramfs.cpio.gz.
+          # Extract built out-of-tree modules and userspace tools from initramfs.cpio.gz.
           RD_TMP=$(mktemp -d)
-          gzip -dc "${LINUX_OUT}/initramfs.cpio.gz" | (cd "$RD_TMP" && cpio -idmu --quiet 'lib/modules/*.ko')
+          gzip -dc "${LINUX_OUT}/initramfs.cpio.gz" | (cd "$RD_TMP" && cpio -idmu --quiet 'lib/modules/*.ko' 'bin/*')
           cp -f "$RD_TMP"/lib/modules/*.ko "$STAGE/gki_world/${BOARD}/lib/modules/${KVER}/extra/"
+          mkdir -p "$STAGE/gki_world/${BOARD}/usr/bin"
+          for tool in u8500-msa u8500-copsd u8500-modem-boot u8500-modem-data \
+                      extract-cg2900-gnss-patch cg2900-gnss cg2900-sdr \
+                      sia-grab v4l2-grab; do
+            if [ -f "$RD_TMP/bin/$tool" ]; then
+              cp -f "$RD_TMP/bin/$tool" "$STAGE/gki_world/${BOARD}/usr/bin/$tool"
+              chmod +x "$STAGE/gki_world/${BOARD}/usr/bin/$tool"
+            fi
+          done
           rm -rf "$RD_TMP"
 
           if [ -f "device/sony/kumquat/firmware.yaml" ]; then

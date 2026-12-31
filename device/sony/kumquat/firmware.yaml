@@ -1,0 +1,240 @@
+# Fetch-only firmware blobs for Sony Xperia U (ST25i / kumquat, ST-Ericsson U8500).
+# Firmware is never committed to git.
+#
+# All blobs below are extracted read-only from the phone's stock Android
+# /system partition (MBR partition mmcblk0p10) by:
+#   gkiw-install firmware --board sony-kumquat --root <target_root>
+#
+# Note on the integrated DB8500 cellular modem:
+#   - Modem firmware itself resides in the eMMC boot/TOC area and is loaded by
+#     the PRCMU + ISSW directly at boot; no static modem binary needs to be
+#     copied from /system.
+#   - Runtime modem security & authentication uses `tee/cops_ta.ssw` below
+#     (shared with the in-kernel `ux500-tee-rng` /dev/hwrng driver) plus
+#     read-only access to `/dev/mmcblk0p2` (Sony Trim Area, RF band mask) and
+#     `/dev/mmcblk0p6` (`modemfs`, copied to RAM tmpfs by `u8500-modem-boot`).
+
+firmware:
+  # --- ISSW TrustZone Trusted Applications (mmcblk0p10:/lib/tee/) ---
+  - purpose: COPS Trusted Application (modem security via u8500-copsd and /dev/hwrng via ux500-tee-rng)
+    device_path: tee/cops_ta.ssw
+    extract_partition: mmcblk0p10
+    extract_path: lib/tee/cops_ta.ssw
+    sha256: 910265465e3a0c1ba07e29e0f08d4abe5b9fc6d349730bef943bb2f5f23976d9
+
+  - purpose: DB8500Bx SMCL Trusted Application
+    device_path: tee/smcl_ta_8500bx_secure.ssw
+    extract_partition: mmcblk0p10
+    extract_path: lib/tee/smcl_ta_8500bx_secure.ssw
+    sha256: 1cd418e678de8538b9f569eb27e58dd9755d4174a00d44bbf27e21765878bebf
+
+  - purpose: ST-Ericsson ASB Trusted Application
+    device_path: tee/libasb_ta.ssw
+    extract_partition: mmcblk0p10
+    extract_path: lib/tee/libasb_ta.ssw
+    sha256: fb32d5b65f52a40e8fbeabdc910e5253fb6c0389216cc23d9dbbe8faf3881080
+
+  - purpose: Sony Suntory core Trusted Application
+    device_path: tee/suntory_core_ta.ssw
+    extract_partition: mmcblk0p10
+    extract_path: lib/tee/suntory_core_ta.ssw
+    sha256: 5b8f5b711a95e670a55a33c6908590563b8265a852d23e05193d0989f701ae63
+
+  - purpose: Sony Suntory convert Trusted Application
+    device_path: tee/suntory_convert_ta.ssw
+    extract_partition: mmcblk0p10
+    extract_path: lib/tee/suntory_convert_ta.ssw
+    sha256: f5e02949eda7161c26c70cbec839c6232ac71d17d763a0540f14c8687774e582
+
+  # --- ST-Ericsson CW1200 SDIO Wi-Fi (mmcblk0p10:/etc/firmware/) ---
+  - purpose: CW1200 cut 2.2 Wi-Fi firmware
+    device_path: wsm_22.bin
+    extract_partition: mmcblk0p10
+    extract_path: etc/firmware/wsm_22.bin
+    sha256: 74bb03f89aaa63e673989d4565c771172ca10171c791f9902d6d95ac542e28db
+
+  - purpose: CW1200 cut 2.2 RF/board static dynamic data (SDD)
+    device_path: sdd_22.bin
+    extract_partition: mmcblk0p10
+    extract_path: etc/firmware/sdd_22.bin
+    sha256: 40afb7d2c3360cf5b69b9c674b38d11a1dddfc64d656d26aa901fc8566b96d34
+
+  # --- ST-Ericsson CG2900 Bluetooth (mmcblk0p10:/etc/firmware/) ---
+  - purpose: CG2900 PG2 Bluetooth/connectivity patch firmware (btcg2900.ko)
+    device_path: CG29XX_0200_0000_patch.fw
+    extract_partition: mmcblk0p10
+    extract_path: etc/firmware/CG29XX_0200_0000_patch.fw
+    sha256: 232c08236dd911ca434a94e8990bd6de139a5cdafd1622d5651f62160428d2d5
+
+  - purpose: CG2900 PG2 Bluetooth/connectivity static settings (btcg2900.ko)
+    device_path: CG29XX_0200_0000_settings.fw
+    extract_partition: mmcblk0p10
+    extract_path: etc/firmware/CG29XX_0200_0000_settings.fw
+    sha256: 2b6649a8a76dfc53b06b4a9738df8605485408fb24eee1baa56d86018152cac1
+
+  # --- ST-Ericsson CG2900 Cobra FM Radio & SDR DSP (mmcblk0p10:/etc/firmware/) ---
+  - purpose: CG2900 SoC2 Cobra FM VLIW program firmware (cg2900-sdr)
+    device_path: R2c.2_SoC2v06_Cobra_FM_SOC2_prog.fw
+    extract_partition: mmcblk0p10
+    extract_path: etc/firmware/R2c.2_SoC2v06_Cobra_FM_SOC2_prog.fw
+    sha256: 10f4f570df8cd1741e204d102db00ddfa3603bc86e20d25d8b2c59c913b12cb2
+
+  - purpose: CG2900 SoC2 Cobra FM DSP coefficient tables
+    device_path: R2c.2_SoC2v06_Cobra_FM_SOC2_coef.fw
+    extract_partition: mmcblk0p10
+    extract_path: etc/firmware/R2c.2_SoC2v06_Cobra_FM_SOC2_coef.fw
+    sha256: 25304a0012bcb948bf3f3dc63674d41545e206a0ad37607ccd987a3f21412881
+
+  - purpose: CG2900 SoC2 FM BT SRC coefficients
+    device_path: R2c.2_SoC2v06_BT_src_coeff_1.1.fw
+    extract_partition: mmcblk0p10
+    extract_path: etc/firmware/R2c.2_SoC2v06_BT_src_coeff_1.1.fw
+    sha256: 9ffe823c78d1b4775dc987b85cf93732c4adea92044bd4c283c40ff1c4ad7617
+
+  - purpose: CG2900 SoC2 FM external I2S SRC coefficients
+    device_path: R2c.2_SoC2v06_EXT_src_coeff_1.1.fw
+    extract_partition: mmcblk0p10
+    extract_path: etc/firmware/R2c.2_SoC2v06_EXT_src_coeff_1.1.fw
+    sha256: bf473f7184153140f73741c237da0016ffd82ac63259ebce8593df5bf2caa0e2
+
+  # --- ST-Ericsson CG2900 G6_20_C1 ROM 748 GNSS Patch (carved from bin/lbsd) ---
+  - purpose: CG2900 G6_20_C1 ROM 748 GNSS DSP patch (cg2900-gnss, extracted from lbsd)
+    device_path: cg2900_rom748.patch
+    extract_partition: mmcblk0p10
+    extract_path: bin/lbsd
+    extract_script: extract-cg2900-gnss-patch
+    sha256: fae238433dfb307ddec6097b3cfea9cc1621973bf99bfa38504fe30893721e6f
+
+  # --- DB8500 SVA MMDSP H.264 V4L2 M2M Decoder (u8500-vdec.ko) ---
+  - purpose: NMF hybrid hardware semaphore component (shared by SVA/SIA)
+    device_path: u8500-sva/hybrid_hsem.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/hybrid_hsem.elf4nmf
+    sha256: a5f6d6dfb25f20e768dce967e8e52697e23dff78bd8342777943c2d7c4818358
+
+  - purpose: SVA H.264 decoder core component
+    device_path: u8500-sva/h264dec/mpc/h264dec.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/h264dec/mpc/h264dec.elf4nmf
+    sha256: 99c3dded94d28bd8f7dc1a9154d3da06d47732d10524944e14b37ccdd41cdf89
+
+  - purpose: SVA H.264 decoder data dependency component
+    device_path: u8500-sva/h264dec/mpc/ddep.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/h264dec/mpc/ddep.elf4nmf
+    sha256: 64383f6824ff5533501da978faa73540bbe9c6f9fd861b51029e05d9b4d40a95
+
+  - purpose: SVA H.264 decoder adapter component
+    device_path: u8500-sva/h264dec/mpc/adapter.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/h264dec/mpc/adapter.elf4nmf
+    sha256: c2d00051c4aec3a0e2e8d440bf84d9adf9990183d85549f00262f48af5ce6fb9
+
+  - purpose: SVA H.264 decoder CABAC component
+    device_path: u8500-sva/h264dec/mpc/cabac.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/h264dec/mpc/cabac.elf4nmf
+    sha256: b29357308f1b73f4231b256dc853199928bdf3fd189fa03efa6bc72b7645fe9e
+
+  - purpose: SVA MMDSP resource manager component
+    device_path: u8500-sva/resource_manager.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/resource_manager.elf4nmf
+    sha256: 82ffd4c66cd46bff2cd6f95db7c1e06cec6774ce98f862cf37d81005fb4f35b4
+
+  - purpose: SVA MMDSP OST trace component
+    device_path: u8500-sva/osttrace/mmdsp.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/osttrace/mmdsp.elf4nmf
+    sha256: bed59555ecc5e9a697553d5fd2e49e73bdcaa9f6e7e5b5e03ba5bf95b4f9ec53
+
+  - purpose: SVA MMDSP debug printf component
+    device_path: u8500-sva/debug/mpc/dsp_printf.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/debug/mpc/dsp_printf.elf4nmf
+    sha256: 9337750110dc06b44531811d8e4dfcd313d7ad816b83a4e13ca26804437dc978
+
+  - purpose: SVA H.264 ddep log_event binder
+    device_path: u8500-sva/_ev/h264dec/mpc/ddep/api/log_event.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/_ev/h264dec/mpc/ddep/api/log_event.elf4nmf
+    sha256: 8a6996d58e448a579f4bb54b10fd557aaeb91c5c38e94cc1db22306a436f0d49
+
+  - purpose: SVA H.264 algo event binder
+    device_path: u8500-sva/_ev/h264dec/mpc/api/algo.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/_ev/h264dec/mpc/api/algo.elf4nmf
+    sha256: 436073aecd6b1eae609dc1fb1b4858631221b19145ba6d1d79fd74df1bf81a16
+
+  - purpose: SVA resource_manager resource event binder
+    device_path: u8500-sva/_ev/resource_manager/api/resource.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/_ev/resource_manager/api/resource.elf4nmf
+    sha256: 7ff084497a1e9995faae4ff4836e4498789236280b4dee65c04bb3cb3a2167da
+
+  - purpose: SVA resource_manager sleep event binder
+    device_path: u8500-sva/_ev/resource_manager/api/sleep.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/_ev/resource_manager/api/sleep.elf4nmf
+    sha256: 1b04355e7369ecddf85e41cd9740ca68df3fa06018f25e969fb4b670da05723b
+
+  - purpose: SVA H.264 CABAC event binder
+    device_path: u8500-sva/_ev/h264dec/mpc/api/cabac.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/_ev/h264dec/mpc/api/cabac.elf4nmf
+    sha256: 873989cf29d061f45f889efb1a4e7322bb19a47e7edbd23c970e714d7e9a7715
+
+  - purpose: SVA H.264 start_codec ARM-to-DSP skeleton
+    device_path: u8500-sva/_sk/h264dec/mpc/ddep/api/start_codec.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/_sk/h264dec/mpc/ddep/api/start_codec.elf4nmf
+    sha256: c063b2d3309604efb8ba732780da7c2e225a4208ca4dc3e92e5b92bdc4abddd2
+
+  - purpose: SVA H.264 end_codec DSP-to-ARM stub
+    device_path: u8500-sva/_st/h264dec/mpc/ddep/api/end_codec.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/_st/h264dec/mpc/ddep/api/end_codec.elf4nmf
+    sha256: bfb8c6ecb2fad9260c61d4fc6cd3b01ea26d8364ec32d95bf7613572641574bf
+
+  # --- DB8500 SIA MMDSP Camera Capture (sia-grab) ---
+  - purpose: SIA external ISP control component
+    device_path: u8500-sva/ext_ispctl.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/ext_ispctl.elf4nmf
+    sha256: cfc3abf70c4daa500ce6ec73837d702bf9e9f1968770a02d635376ac7126c749
+
+  - purpose: SIA external frame grab component
+    device_path: u8500-sva/ext_grab.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/ext_grab.elf4nmf
+    sha256: 14c357ce81488bcde36f97d9fa43fc25ff0501b3a297230ed5c6830dd52a910d
+
+  - purpose: SIA ext_ispctl cfg skeleton
+    device_path: u8500-sva/_sk/ext_ispctl/api/cfg.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/_sk/ext_ispctl/api/cfg.elf4nmf
+    sha256: c9e69a9f120f9c4ab9a95b6c2e2f8ab21279602b306903a143c5168422ebc3a2
+
+  - purpose: SIA ext_ispctl cmd skeleton
+    device_path: u8500-sva/_sk/ext_ispctl/api/cmd.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/_sk/ext_ispctl/api/cmd.elf4nmf
+    sha256: 148588ad1160ebd32938fe6011680ad88d71e4354cb5311fe5d739ef1cdaf57f
+
+  - purpose: SIA ext_grab cmd skeleton
+    device_path: u8500-sva/_sk/ext_grab/api/cmd.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/_sk/ext_grab/api/cmd.elf4nmf
+    sha256: fd156f025ff2267a9a30eb57046ed6e8bf4487269f4634a33e14ae4f4ad979b0
+
+  - purpose: SIA ext_ispctl alert stub
+    device_path: u8500-sva/_st/ext_ispctl/api/alert.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/_st/ext_ispctl/api/alert.elf4nmf
+    sha256: 6299dbff26a8f1d8c4b80fb04b0ba33070c24d4eecc5fc9bdaa7748ca0fb00d0
+
+  - purpose: SIA ext_grab alert stub
+    device_path: u8500-sva/_st/ext_grab/api/alert.elf4nmf
+    extract_partition: mmcblk0p10
+    extract_path: usr/share/nmf/repository/mmdsp_8500_v2/_st/ext_grab/api/alert.elf4nmf
+    sha256: 10d6d399c6c086bc04397df43ba7ce0b5a109ac053e2251f63212fe9ec64607a
