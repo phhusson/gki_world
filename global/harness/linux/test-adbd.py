@@ -288,12 +288,10 @@ def main():
         assert sid == 0x54415453 and size == 18 and mode != 0, reply
         print(f"ok sync STAT mode={mode:o} size={size}")
 
-        # sync: SEND (push)
+        # sync: SEND (push): SEND -> DATA -> DONE -> OKAY
         dest = os.path.join(tmp, "pushed.bin")
         spec = f"{dest},33188".encode()
         sync_req(struct.pack("<2I", 0x444E4553, len(spec)) + spec)  # SEND
-        reply = collect_until(lambda b: reply_done(b))
-        assert reply[:4] == b"OKAY", reply
         body = b"push-payload-" * 100
         sync_req(struct.pack("<2I", 0x41544144, len(body)) + body)
         sync_req(struct.pack("<2I", 0x454E4F44, 1700000000))  # DONE ts
@@ -329,14 +327,14 @@ def main():
         assert b"pullme.txt" in reply, reply
         print("ok sync LIST")
 
-        # QUIT + close
+        # QUIT + close: drain flow-control OKAY then CLSE
         sync_req(struct.pack("<2I", 0x54495551, 0))
-        # daemon destroys service; we get CLSE (OKAY already sent)
-        # drain until CLSE
-        try:
-            pkt, _ = reader.read_until(PC_CLSE, timeout=5)
-        except Exception:
-            pass  # CLSE may race with our destruction; accept
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            cmd, _, _, _ = reader.read_packet(max(0.1, deadline - time.time()))
+            if cmd == PC_CLSE:
+                break
+            assert cmd == PC_OKAY, f"unexpected {cmd:08x} after sync QUIT"
         print("ok sync QUIT")
 
         # bad-checksum packet (valid framing) -> transport reset ->
@@ -398,27 +396,47 @@ def main():
             assert out == b"hello-tcp\n", out
             print("ok TCP CNXN + exec")
 
-            # tcpip: service writes the control file and prints status
-            local = open_stream(treader, tsock, f"tcpip:{tcp_port}", 41)
+            # Verify zero idle wakeups over 2 s once bound
+            def read_vcs(pid):
+                with open(f"/proc/{pid}/status") as sf:
+                    for line in sf:
+                        if line.startswith("voluntary_ctxt_switches:"):
+                            return int(line.split()[1])
+                return -1
+
+            time.sleep(0.2)
+            v1 = read_vcs(tcp_proc.pid)
+            time.sleep(2.1)
+            v2 = read_vcs(tcp_proc.pid)
+            assert v1 >= 0 and v2 - v1 == 0, f"TCP idle wakeups: {v2 - v1}"
+            print("ok TCP idle 0 wakeups in 2.1s")
+
+            # tcpip: service switches the listener dynamically via SIGUSR2/inotify
+            probe2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe2.bind(("127.0.0.1", 0))
+            tcp_port2 = probe2.getsockname()[1]
+            probe2.close()
+
+            local = open_stream(treader, tsock, f"tcpip:{tcp_port2}", 41)
             out = recv_stream(treader, tsock, local, 41)
             assert b"restarting in TCP mode port" in out, out
             ctl = os.path.join(tmp, "tcp.port")
             with open(ctl) as f:
-                assert f.read().strip() == str(tcp_port)
+                assert f.read().strip() == str(tcp_port2)
             print("ok TCP tcpip service:", out.strip().decode())
 
-            # client disconnect + reconnect
+            # client disconnect + reconnect on new port
             tsock.close()
             time.sleep(0.3)
             deadline = time.time() + 5
             while time.time() < deadline:
                 try:
                     tsock = socket.create_connection(
-                        ("127.0.0.1", tcp_port), timeout=1)
+                        ("127.0.0.1", tcp_port2), timeout=1)
                     break
                 except OSError:
                     time.sleep(0.05)
-            assert tsock is not None, "TCP reconnect failed"
+            assert tsock is not None, "TCP reconnect on new port failed"
             treader = PacketReader(tsock, send_sock=tsock)
             send_packet(tsock, PC_CNXN, 0x01000000, 1048576,
                         b"host::features=shell_v2,cmd\x00")

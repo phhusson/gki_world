@@ -1666,7 +1666,9 @@ static bool sync_machine(struct service *svc)
 							continue;
 						if (path[0] && strcmp(path, "."))
 							snprintf(full, sizeof(full),
-								 "%s/%s", path, de->d_name);
+								 "%.*s/%s",
+								 SYNC_MAXPATH - 1,
+								 path, de->d_name);
 						else
 							snprintf(full, sizeof(full), "%s", de->d_name);
 						if (lstat(full, &st))
@@ -1704,7 +1706,7 @@ static bool sync_machine(struct service *svc)
 					char msg[256];
 
 					snprintf(msg, sizeof(msg),
-						 "cannot create %s: %s",
+						 "cannot create %.180s: %.48s",
 						 path, strerror(errno));
 					sync_fail_close(svc, msg);
 					return false;
@@ -1721,7 +1723,7 @@ static bool sync_machine(struct service *svc)
 					char msg[256];
 
 					snprintf(msg, sizeof(msg),
-						 "cannot open %s: %s", path,
+						 "cannot open %.180s: %.48s", path,
 						 fd < 0 ? strerror(errno) :
 						 "is a directory");
 					if (fd >= 0)

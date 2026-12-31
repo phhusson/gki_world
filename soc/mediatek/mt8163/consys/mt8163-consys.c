@@ -148,7 +148,7 @@ static void __maybe_unused consys_pmic_on(struct mt8163_consys *c)
 		}
 		regulator_set_voltage(reg, rails[i].min_uv, rails[i].max_uv);
 		ret = regulator_enable(reg);
-		dev_info(c->dev, "regulator %s enabled ret=%d\n", rails[i].name, ret);
+		dev_dbg(c->dev, "regulator %s enabled ret=%d\n", rails[i].name, ret);
 	}
 }
 
@@ -331,8 +331,8 @@ static int consys_rx_thread_fn(void *arg)
 				c->wmt_waiting = false;
 				complete(&c->wmt_done);
 			} else {
-				dev_info(c->dev, "WMT async evt len=%u: %*ph\n",
-					 len, min_t(int, len, 16), buf);
+				dev_dbg(c->dev, "WMT async evt len=%u: %*ph\n",
+					len, min_t(int, len, 16), buf);
 			}
 #if IS_ENABLED(CONFIG_BT)
 		} else if (type == STP_TYPE_BT && c->hdev && len > 1) {
@@ -368,8 +368,8 @@ static int consys_rx_thread_fn(void *arg)
 			}
 #endif
 		} else {
-			dev_info(c->dev, "STP rx type=%u len=%u: %*ph\n",
-				 type, len, min_t(int, len, 24), buf);
+			dev_dbg(c->dev, "STP rx type=%u len=%u: %*ph\n",
+				type, len, min_t(int, len, 24), buf);
 		}
 	}
 
@@ -445,14 +445,14 @@ static int consys_set_patch_addr(struct mt8163_consys *c, u32 addr)
 	int ret;
 
 	ret = wmt_cmd(c, 0x08, cmd1, sizeof(cmd1), evt, sizeof(evt), 2000);
-	dev_info(c->dev, "WMT_PATCH_ADDRESS_CMD(0x02090240=0) ret=%d evt=%*ph\n",
-		 ret, max(0, min(ret, 8)), evt);
+	dev_dbg(c->dev, "WMT_PATCH_ADDRESS_CMD(0x02090240=0) ret=%d evt=%*ph\n",
+		ret, max(0, min(ret, 8)), evt);
 	if (ret < 8)
 		return -EIO;
 
 	ret = wmt_cmd(c, 0x08, cmd2, sizeof(cmd2), evt, sizeof(evt), 2000);
-	dev_info(c->dev, "WMT_PATCH_P_ADDRESS_CMD(0x020904c8=%#x) ret=%d evt=%*ph\n",
-		 addr, ret, max(0, min(ret, 8)), evt);
+	dev_dbg(c->dev, "WMT_PATCH_P_ADDRESS_CMD(0x020904c8=%#x) ret=%d evt=%*ph\n",
+		addr, ret, max(0, min(ret, 8)), evt);
 	if (ret < 8)
 		return -EIO;
 
@@ -488,8 +488,8 @@ static int consys_download_patch_file(struct mt8163_consys *c, const char *name,
 	}
 
 	addr = ((u32)buf[0x19] << 8) | ((u32)buf[0x1a] << 16) | ((u32)buf[0x1b] << 24);
-	dev_info(c->dev, "downloading patch %s (seq=%u/%u addr=%#x payload=%zu)\n",
-		 name, buf[0x18] & 0xf, buf[0x18] >> 4, addr, size - 28);
+	dev_dbg(c->dev, "downloading patch %s (seq=%u/%u addr=%#x payload=%zu)\n",
+		name, buf[0x18] & 0xf, buf[0x18] >> 4, addr, size - 28);
 	ret = consys_set_patch_addr(c, addr);
 	if (ret) {
 		kfree(chunk);
@@ -529,7 +529,7 @@ static int consys_download_patch_file(struct mt8163_consys *c, const char *name,
 	}
 
 	if (!ret)
-		dev_info(c->dev, "patch %s OK (%d frags)\n", name, frag);
+		dev_dbg(c->dev, "patch %s OK (%d frags)\n", name, frag);
 	kfree(chunk);
 	release_firmware(fw);
 	return ret;
@@ -544,8 +544,8 @@ static int consys_power_on(struct mt8163_consys *c)
 	if (c->powered)
 		return 0;
 
-	dev_info(c->dev, "pre-pwr: pwr_con=%#x pwr_sta=%#x/%#x prot_en=%#x emi_map=%#x osc_en=%#x\n",
-		 readl(c->spm + SPM_CONN_PWR_CON),
+	dev_dbg(c->dev, "pre-pwr: pwr_con=%#x pwr_sta=%#x/%#x prot_en=%#x emi_map=%#x osc_en=%#x\n",
+		readl(c->spm + SPM_CONN_PWR_CON),
 		 readl(c->spm + SPM_PWR_STATUS),
 		 readl(c->spm + SPM_PWR_STATUS_2ND),
 		 readl(c->top_infra + INFRA_TOPAXI_PROT_EN),
@@ -598,9 +598,9 @@ static int consys_power_on(struct mt8163_consys *c)
 		v |= emi | 0x1000u;
 		writel(v, c->top_infra + INFRA_CONN_EMI_MAP);
 		dsb(sy);
-		dev_info(c->dev, "CONSYS EMI phys=%#llx map_reg=%#x (wrote %#x)\n",
-			 (unsigned long long)c->emi_phys,
-			 readl(c->top_infra + INFRA_CONN_EMI_MAP), v);
+		dev_dbg(c->dev, "CONSYS EMI phys=%#llx map_reg=%#x (wrote %#x)\n",
+			(unsigned long long)c->emi_phys,
+			readl(c->top_infra + INFRA_CONN_EMI_MAP), v);
 	}
 
 	/* 5. Deassert CONSYS SW reset */
@@ -622,9 +622,9 @@ static int consys_power_on(struct mt8163_consys *c)
 	pc1 = readl(c->mcu + CONSYS_CPUPCR);
 	msleep(5);
 	pc2 = readl(c->mcu + CONSYS_CPUPCR);
-	dev_info(c->dev, "CONSYS alive: chip_id=%#x cpupcr=%#x -> %#x pwr_con=%#x btif_lsr=%#x\n",
-		 id, pc1, pc2, readl(c->spm + SPM_CONN_PWR_CON),
-		 readl(c->btif + BTIF_LSR));
+	dev_dbg(c->dev, "CONSYS alive: chip_id=%#x cpupcr=%#x -> %#x pwr_con=%#x btif_lsr=%#x\n",
+		id, pc1, pc2, readl(c->spm + SPM_CONN_PWR_CON),
+		readl(c->btif + BTIF_LSR));
 	if (!id || id == 0xffffffff)
 		return -ENODEV;
 
@@ -646,9 +646,9 @@ static int consys_power_on(struct mt8163_consys *c)
 		u8 rst_param = 0x04;
 
 		ret = wmt_cmd(c, WMT_OP_RESET, &rst_param, 1, evt, sizeof(evt), 2000);
-		dev_info(c->dev, "WMT RESET ret=%d evt=%*ph (btif_lsr=%#x cpupcr=%#x)\n",
-			 ret, max(0, min(ret, 12)), evt,
-			 readl(c->btif + BTIF_LSR), readl(c->mcu + CONSYS_CPUPCR));
+		dev_dbg(c->dev, "WMT RESET ret=%d evt=%*ph (btif_lsr=%#x cpupcr=%#x)\n",
+			ret, max(0, min(ret, 12)), evt,
+			readl(c->btif + BTIF_LSR), readl(c->mcu + CONSYS_CPUPCR));
 		if (ret < 0)
 			return ret;
 	}
@@ -667,8 +667,8 @@ static int consys_power_on(struct mt8163_consys *c)
 		r3 = wmt_cmd(c, 0x08, dlm3, sizeof(dlm3), evt, sizeof(evt), 2000);
 		r4 = wmt_cmd(c, 0x08, clk_en, sizeof(clk_en), evt, sizeof(evt), 2000);
 		r5 = wmt_cmd(c, 0x08, clk_138, sizeof(clk_138), evt, sizeof(evt), 2000);
-		dev_info(c->dev, "CONSYS DLM/clk rets=%d/%d/%d/%d/%d\n",
-			 r1, r2, r3, r4, r5);
+		dev_dbg(c->dev, "CONSYS DLM/clk rets=%d/%d/%d/%d/%d\n",
+			r1, r2, r3, r4, r5);
 	}
 
 	/* 10. Download BOTH ROMv2 patch sections in order */
@@ -679,8 +679,8 @@ static int consys_power_on(struct mt8163_consys *c)
 		u8 rst_param = 0x04;
 
 		ret = wmt_cmd(c, WMT_OP_RESET, &rst_param, 1, evt, sizeof(evt), 2000);
-		dev_info(c->dev, "WMT RESET(after 1_1) ret=%d evt=%*ph\n",
-			 ret, max(0, min(ret, 8)), evt);
+		dev_dbg(c->dev, "WMT RESET(after 1_1) ret=%d evt=%*ph\n",
+			ret, max(0, min(ret, 8)), evt);
 		if (ret < 0)
 			return ret;
 	}
@@ -695,8 +695,8 @@ static int consys_power_on(struct mt8163_consys *c)
 		static const u8 clk_dis[] = { 0x01, 0x01, 0x00, 0x01, 0x34, 0x03, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff };
 
 		ret = wmt_cmd(c, WMT_OP_RESET, &rst_param, 1, evt, sizeof(evt), 2000);
-		dev_info(c->dev, "WMT RESET(after 1_0) ret=%d evt=%*ph\n",
-			 ret, max(0, min(ret, 8)), evt);
+		dev_dbg(c->dev, "WMT RESET(after 1_0) ret=%d evt=%*ph\n",
+			ret, max(0, min(ret, 8)), evt);
 		if (ret < 0)
 			return ret;
 		wmt_cmd(c, 0x08, clk_26, sizeof(clk_26), evt, sizeof(evt), 2000);
@@ -710,14 +710,14 @@ static int consys_power_on(struct mt8163_consys *c)
 		static const u8 cal_param = 0x01;
 
 		ret = wmt_cmd(c, WMT_OP_COEX, ant_mode, sizeof(ant_mode), evt, sizeof(evt), 2000);
-		dev_info(c->dev, "WMT COEX ant_mode=1 ret=%d evt=%*ph\n",
-			 ret, max(0, min(ret, 8)), evt);
+		dev_dbg(c->dev, "WMT COEX ant_mode=1 ret=%d evt=%*ph\n",
+			ret, max(0, min(ret, 8)), evt);
 		ret = wmt_cmd(c, WMT_OP_COEX, co_clk, sizeof(co_clk), evt, sizeof(evt), 2000);
-		dev_info(c->dev, "WMT COEX co_clk=0 ret=%d evt=%*ph\n",
-			 ret, max(0, min(ret, 8)), evt);
+		dev_dbg(c->dev, "WMT COEX co_clk=0 ret=%d evt=%*ph\n",
+			ret, max(0, min(ret, 8)), evt);
 		ret = wmt_cmd(c, 0x14, &cal_param, 1, evt, sizeof(evt), 5000);
-		dev_info(c->dev, "WMT RF_CAL ret=%d evt=%*ph\n",
-			 ret, max(0, min(ret, 8)), evt);
+		dev_dbg(c->dev, "WMT RF_CAL ret=%d evt=%*ph\n",
+			ret, max(0, min(ret, 8)), evt);
 	}
 	msleep(20);
 
@@ -745,8 +745,8 @@ static int consys_func_ctrl(struct mt8163_consys *c, u8 subsys, bool on)
 
 	ret = wmt_cmd(c, WMT_OP_FUNC_CTRL, param, 2, evt, sizeof(evt), 3000);
 	mutex_unlock(&c->pwr_lock);
-	dev_info(c->dev, "WMT FUNC_CTRL subsys=%u on=%u ret=%d evt=%*ph\n",
-		 subsys, on, ret, max(0, min(ret, 8)), evt);
+	dev_dbg(c->dev, "WMT FUNC_CTRL subsys=%u on=%u ret=%d evt=%*ph\n",
+		subsys, on, ret, max(0, min(ret, 8)), evt);
 	if (ret < 5 || evt[4] != 0x00)
 		return -EIO;
 	return 0;
@@ -902,9 +902,9 @@ static ssize_t wifi_store(struct device *dev, struct device_attribute *attr,
 	int ret = consys_func_ctrl(c, 3, buf[0] != '0');
 
 	if (!ret && buf[0] != '0') {
-		dev_info(c->dev, "WIFI HIF 0x180f0000: chip_id=%#x whlpcr=%#x whcr=%#x whisr=%#x\n",
-			 readl(c->wifi + 0x00), readl(c->wifi + 0x04),
-			 readl(c->wifi + 0x0c), readl(c->wifi + 0x10));
+		dev_dbg(c->dev, "WIFI HIF 0x180f0000: chip_id=%#x whlpcr=%#x whcr=%#x whisr=%#x\n",
+			readl(c->wifi + 0x00), readl(c->wifi + 0x04),
+			readl(c->wifi + 0x0c), readl(c->wifi + 0x10));
 	}
 	return ret ? ret : count;
 }
@@ -951,8 +951,8 @@ static int mt8163_consys_probe(struct platform_device *pdev)
 			c->emi_phys = rmem->base;
 			c->emi_size = rmem->size;
 			c->emi_virt = devm_ioremap(&pdev->dev, c->emi_phys, c->emi_size);
-			dev_info(&pdev->dev, "reserved EMI %#llx+%#zx\n",
-				 (unsigned long long)c->emi_phys, c->emi_size);
+			dev_dbg(&pdev->dev, "reserved EMI %#llx+%#zx\n",
+				(unsigned long long)c->emi_phys, c->emi_size);
 		}
 	}
 
