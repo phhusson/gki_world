@@ -1,0 +1,52 @@
+diff --git a/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt8173.c b/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt8173.c
+--- a/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt8173.c
++++ b/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt8173.c
+@@ -179,9 +179,9 @@ static int mtk_mipi_tx_pll_prepare(struct clk_hw *hw)
+ 	mtk_phy_set_bits(base + MIPITX_DSI_CON,
+ 			 RG_DSI_CKG_LDOOUT_EN | RG_DSI_LDOCORE_EN);
+ 
+-	mtk_phy_update_bits(base + MIPITX_DSI_PLL_PWR,
+-			    RG_DSI_MPPLL_SDM_PWR_ON | RG_DSI_MPPLL_SDM_ISO_EN,
+-			    RG_DSI_MPPLL_SDM_PWR_ON);
++	mtk_phy_set_bits(base + MIPITX_DSI_PLL_PWR, RG_DSI_MPPLL_SDM_PWR_ON);
++	usleep_range(30, 100);
++	mtk_phy_clear_bits(base + MIPITX_DSI_PLL_PWR, RG_DSI_MPPLL_SDM_ISO_EN);
+ 
+ 	mtk_phy_clear_bits(base + MIPITX_DSI_PLL_CON0, RG_DSI_MPPLL_PLL_EN);
+ 
+@@ -289,6 +289,13 @@ const struct mtk_mipitx_data mt2701_mipitx_data = {
+ 	.mipi_tx_disable_signal = mtk_mipi_tx_power_off_signal,
+ };
+ 
++const struct mtk_mipitx_data mt8163_mipitx_data = {
++	.mppll_preserve = 1,
++	.mipi_tx_clk_ops = &mtk_mipi_tx_pll_ops,
++	.mipi_tx_enable_signal = mtk_mipi_tx_power_on_signal,
++	.mipi_tx_disable_signal = mtk_mipi_tx_power_off_signal,
++};
++
+ const struct mtk_mipitx_data mt8173_mipitx_data = {
+ 	.mppll_preserve = 0,
+ 	.mipi_tx_clk_ops = &mtk_mipi_tx_pll_ops,
+diff --git a/drivers/phy/mediatek/phy-mtk-mipi-dsi.c b/drivers/phy/mediatek/phy-mtk-mipi-dsi.c
+--- a/drivers/phy/mediatek/phy-mtk-mipi-dsi.c
++++ b/drivers/phy/mediatek/phy-mtk-mipi-dsi.c
+@@ -181,6 +181,7 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
+ 
+ static const struct of_device_id mtk_mipi_tx_match[] = {
+ 	{ .compatible = "mediatek,mt2701-mipi-tx", .data = &mt2701_mipitx_data },
++	{ .compatible = "mediatek,mt8163-mipi-tx", .data = &mt8163_mipitx_data },
+ 	{ .compatible = "mediatek,mt8173-mipi-tx", .data = &mt8173_mipitx_data },
+ 	{ .compatible = "mediatek,mt8183-mipi-tx", .data = &mt8183_mipitx_data },
+ 	{ /* sentinel */ }
+diff --git a/drivers/phy/mediatek/phy-mtk-mipi-dsi.h b/drivers/phy/mediatek/phy-mtk-mipi-dsi.h
+--- a/drivers/phy/mediatek/phy-mtk-mipi-dsi.h
++++ b/drivers/phy/mediatek/phy-mtk-mipi-dsi.h
+@@ -40,6 +40,7 @@ unsigned long mtk_mipi_tx_pll_recalc_rate(struct clk_hw *hw,
+ 					  unsigned long parent_rate);
+ 
+ extern const struct mtk_mipitx_data mt2701_mipitx_data;
++extern const struct mtk_mipitx_data mt8163_mipitx_data;
+ extern const struct mtk_mipitx_data mt8173_mipitx_data;
+ extern const struct mtk_mipitx_data mt8183_mipitx_data;
+ 
