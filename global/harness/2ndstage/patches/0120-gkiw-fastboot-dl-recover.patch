@@ -1,0 +1,214 @@
+From: gki_world <gkiw@local>
+Subject: [PATCH] fastboot: recover from aborted USB downloads and repeat SET_INTERFACE
+
+1. If a host fastboot transfer aborts mid-download (e.g. USB bulk-OUT
+   EPROTO), out_req->complete stayed armed as rx_handler_dl_image forever:
+   subsequent short commands such as `getvar` were silently swallowed as
+   image bytes (producing Status read failed on the host) while still
+   counting as USB activity for host-petted watchdogs.
+
+   Recover in two ways:
+   - In rx_handler_dl_image(), a short packet arriving while more bytes
+     remain (buffer_size < req->length && buffer_size < transfer_size)
+     aborts the partial download, restores rx_handler_command, and
+     immediately dispatches the packet as a command.
+   - In fastboot_usb_poll_timeout() (polled from fb_usb.c), if no bytes
+     arrive for 3 s while in rx_handler_dl_image, abort the download and
+     re-arm rx_handler_command.
+
+2. In fastboot_set_alt(), call fastboot_disable() first if endpoints/requests
+   are already active so a repeat SET_INTERFACE does not make MUSB return
+   -EBUSY from usb_ep_enable() and tear down the gadget.
+
+diff --git a/drivers/fastboot/fb_command.c b/drivers/fastboot/fb_command.c
+index 295c438d..7150886c 100644
+--- a/drivers/fastboot/fb_command.c
++++ b/drivers/fastboot/fb_command.c
+@@ -636,6 +636,21 @@ void fastboot_data_complete(char *response)
+ 	fastboot_bytes_received = 0;
+ }
+ 
++/**
++ * fastboot_data_abort() - Abort an in-progress download
++ *
++ * Clears expected/received download counters so the transport can return to
++ * command mode after a stalled or aborted transfer.
++ */
++void fastboot_data_abort(void)
++{
++	if (fastboot_bytes_expected)
++		printf("\ndownload aborted (%u/%u bytes)\n",
++		       fastboot_bytes_received, fastboot_bytes_expected);
++	fastboot_bytes_expected = 0;
++	fastboot_bytes_received = 0;
++}
++
+ /**
+  * flash() - write the downloaded image to the indicated partition.
+  *
+diff --git a/drivers/fastboot/fb_usb.c b/drivers/fastboot/fb_usb.c
+index 00c5f6eb..a339fb9f 100644
+--- a/drivers/fastboot/fb_usb.c
++++ b/drivers/fastboot/fb_usb.c
+@@ -93,6 +93,7 @@ int fastboot_usb_run(int controller_index, void *buf_addr, u32 buf_size)
+ 			break;
+ 		}
+ 		gkiw_fastboot_poll();
++		fastboot_usb_poll_timeout();
+ 		schedule();
+ 		dm_usb_gadget_handle_interrupts(udc);
+ 	}
+diff --git a/drivers/usb/gadget/f_fastboot.c b/drivers/usb/gadget/f_fastboot.c
+index 13cd233b..d4d80486 100644
+--- a/drivers/usb/gadget/f_fastboot.c
++++ b/drivers/usb/gadget/f_fastboot.c
+@@ -15,6 +15,7 @@
+ #include <fastboot.h>
+ #include <log.h>
+ #include <malloc.h>
++#include <time.h>
+ #include <linux/printk.h>
+ #include <linux/usb/ch9.h>
+ #include <linux/usb/gadget.h>
+@@ -31,6 +32,7 @@
+ #define TX_ENDPOINT_MAXIMUM_PACKET_SIZE      (0x0040)
+ 
+ #define EP_BUFFER_SIZE			4096
++#define FASTBOOT_DL_IDLE_TIMEOUT_MS	3000
+ /*
+  * EP_BUFFER_SIZE must always be an integral multiple of maxpacket size
+  * (64 or 512 or 1024), else we break on certain controllers like DWC3
+@@ -70,6 +72,8 @@ static inline struct f_fastboot *func_to_fastboot(struct usb_function *f)
+ }
+ 
+ static struct f_fastboot *fastboot_func;
++static int multiresponse_cmd = -1;
++static ulong dl_last_activity_ms;
+ 
+ static struct usb_endpoint_descriptor fs_ep_in = {
+ 	.bLength            = USB_DT_ENDPOINT_SIZE,
+@@ -278,6 +282,9 @@ static void fastboot_disable(struct usb_function *f)
+ {
+ 	struct f_fastboot *f_fb = func_to_fastboot(f);
+ 
++	multiresponse_cmd = -1;
++	fastboot_data_abort();
++
+ 	usb_ep_disable(f_fb->out_ep);
+ 	usb_ep_disable(f_fb->in_ep);
+ 
+@@ -324,6 +331,9 @@ static int fastboot_set_alt(struct usb_function *f,
+ 	debug("%s: func: %s intf: %d alt: %d\n",
+ 	      __func__, f->name, interface, alt);
+ 
++	if (f_fb->out_req || f_fb->in_req)
++		fastboot_disable(f);
++
+ 	d = fb_ep_desc(gadget, &fs_ep_out, &hs_ep_out, &ss_ep_out);
+ 	ret = usb_ep_enable(f_fb->out_ep, d);
+ 	if (ret) {
+@@ -460,6 +470,24 @@ static void rx_handler_dl_image(struct usb_ep *ep, struct usb_request *req)
+ 		return;
+ 	}
+ 
++	/*
++	 * A short packet arriving while more bytes are still expected means
++	 * the host aborted the previous download and started a new command
++	 * (fastboot transfers send full maxpacket chunks until the end).
++	 * Reset back to command mode and dispatch this packet as a command.
++	 */
++	if (buffer_size < req->length && buffer_size < transfer_size) {
++		fastboot_data_abort();
++		multiresponse_cmd = -1;
++		fastboot_func->in_req->complete = fastboot_complete;
++		req->complete = rx_handler_command;
++		req->length = EP_BUFFER_SIZE;
++		rx_handler_command(ep, req);
++		return;
++	}
++
++	dl_last_activity_ms = get_timer(0);
++
+ 	if (buffer_size < transfer_size)
+ 		transfer_size = buffer_size;
+ 
+@@ -484,6 +512,32 @@ static void rx_handler_dl_image(struct usb_ep *ep, struct usb_request *req)
+ 	usb_ep_queue(ep, req, 0);
+ }
+ 
++void fastboot_usb_poll_timeout(void)
++{
++	struct f_fastboot *f_fb = fastboot_func;
++
++	if (!f_fb || !f_fb->out_req ||
++	    f_fb->out_req->complete != rx_handler_dl_image)
++		return;
++
++	if (get_timer(dl_last_activity_ms) < FASTBOOT_DL_IDLE_TIMEOUT_MS)
++		return;
++
++	printf("\nfastboot: download stalled (%u ms), returning to command mode\n",
++	       FASTBOOT_DL_IDLE_TIMEOUT_MS);
++	fastboot_data_abort();
++	multiresponse_cmd = -1;
++	if (f_fb->in_req) {
++		f_fb->in_req->complete = fastboot_complete;
++		usb_ep_dequeue(f_fb->in_ep, f_fb->in_req);
++	}
++	usb_ep_dequeue(f_fb->out_ep, f_fb->out_req);
++	f_fb->out_req->complete = rx_handler_command;
++	f_fb->out_req->length = EP_BUFFER_SIZE;
++	f_fb->out_req->actual = 0;
++	usb_ep_queue(f_fb->out_ep, f_fb->out_req, 0);
++}
++
+ static void do_exit_on_complete(struct usb_ep *ep, struct usb_request *req)
+ {
+ 	g_dnl_trigger_detach();
+@@ -497,7 +551,6 @@ static void do_bootm_on_complete(struct usb_ep *ep, struct usb_request *req)
+ }
+ #endif
+ 
+-static int multiresponse_cmd = -1;
+ static void multiresponse_on_complete(struct usb_ep *ep, struct usb_request *req)
+ {
+ 	char response[FASTBOOT_RESPONSE_LEN] = {0};
+@@ -566,6 +619,7 @@ static void rx_handler_command(struct usb_ep *ep, struct usb_request *req)
+ 			if (cmd == FASTBOOT_COMMAND_DOWNLOAD) {
+ 				req->complete = rx_handler_dl_image;
+ 				req->length = rx_bytes_expected(ep);
++				dl_last_activity_ms = get_timer(0);
+ 			}
+ 		} else {
+ 			multiresponse_cmd = -1;
+@@ -575,6 +629,7 @@ static void rx_handler_command(struct usb_ep *ep, struct usb_request *req)
+ 	if (!strncmp("DATA", response, 4)) {
+ 		req->complete = rx_handler_dl_image;
+ 		req->length = rx_bytes_expected(ep);
++		dl_last_activity_ms = get_timer(0);
+ 	}
+ 
+ 	if (!strncmp("OKAY", response, 4)) {
+diff --git a/include/fastboot.h b/include/fastboot.h
+index 90c1d584..113fe8c9 100644
+--- a/include/fastboot.h
++++ b/include/fastboot.h
+@@ -225,6 +225,18 @@ void fastboot_data_download(const void *fastboot_data,
+  */
+ void fastboot_data_complete(char *response);
+ 
++/**
++ * fastboot_data_abort() - Abort an in-progress download
++ */
++void fastboot_data_abort(void);
++
++/**
++ * fastboot_usb_poll_timeout() - Recover USB fastboot from a stalled download
++ *
++ * Called from the USB fastboot poll loop in fb_usb.c.
++ */
++void fastboot_usb_poll_timeout(void);
++
+ /**
+  * fastboot_handle_multiresponse() - Called for each response to send
+  *
