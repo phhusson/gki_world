@@ -1,0 +1,17 @@
+diff --git a/drivers/cpuidle/cpuidle-psci.c b/drivers/cpuidle/cpuidle-psci.c
+index 49156e67d..3ee84e649 100644
+--- a/drivers/cpuidle/cpuidle-psci.c
++++ b/drivers/cpuidle/cpuidle-psci.c
+@@ -83,8 +83,11 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
+ 		pm_runtime_put_sync_suspend(pd_dev);
+ 
+ 	ds = this_cpu_ptr(&psci_domain_state);
+-	if (ds->state)
++	if (ds->state) {
+ 		state = ds->state;
++		if (!s2idle && state == 0x42000343)
++			state = 0x42000443;
++	}
+ 
+ 	trace_psci_domain_idle_enter(dev->cpu, state, s2idle);
+ 	ret = psci_cpu_suspend_enter(state) ? -1 : idx;
