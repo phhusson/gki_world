@@ -44,6 +44,15 @@ and INNO DSI D-PHY (`0xff2e0000`):
 - **Console:** `stdout=serial,vidconsole` / `stderr=serial,vidconsole` with 8×16 font (80×30 text) mirrored alongside `gkiw_log`.
 - **Backlight:** `PWM1` (`0xff200010`, `GPIO0_C0` func 1, 40 kHz / 25000 ns period, default 800/1023), controllable via `fastboot oem uboot-cmd:"gkiw backlight <on|off|0-1023>"`.
 
+## Battery, charger & poweroff
+
+2ndstage probes the RK817 PMIC on `i2c0` (`0xff180000`, addr `0x20`, 10 mΩ sense resistor):
+
+- Enables the RK817 gas-gauge ADCs (`ADC_CONFIG0 = 0xfc`, average mode `GG_CON = 0x04`) with factory `VCALIB0`/`VCALIB1` voltage calibration and `IOFFSET` current calibration.
+- Configures safe charging limits on boot (`4.20 V` max charge voltage, `1.0 A` charge current, `4.5 V` / `1.5 A` USB input limits, `300 mA` analog termination, charger enabled). Note that the R36S `OTG` USB-C port is data-only; charging power enters via the dedicated `DC` USB-C port (`RK817_SYS_STS` bit 6 `PLUG_IN_STS`).
+- Exposes `gkiw battery`, `gkiw-fastboot battery`, and fastboot `getvar` (`battery-voltage`, `battery-current`, `battery-current-sign`, `charger-online`, `battery-status`; `battery-temp` is `unavailable` because no battery thermistor is populated on the R36S).
+- Wires `gkiw_board_poweroff()` to `RK817_SYS_CFG3` `DEV_OFF` (`0xf4` bit 0).
+
 ## Building
 
 1. Build the 2ndstage U-Boot and Rockchip `LOADER  ` image:

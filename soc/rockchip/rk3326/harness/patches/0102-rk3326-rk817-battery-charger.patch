@@ -1,0 +1,402 @@
+--- a/arch/arm/mach-rockchip/px30/Makefile
++++ b/arch/arm/mach-rockchip/px30/Makefile
+@@ -11,3 +11,4 @@
+ endif
+ 
+ obj-y += px30.o
++obj-$(CONFIG_DM_I2C) += rk817_battery.o
+--- /dev/null
++++ b/arch/arm/mach-rockchip/px30/rk817_battery.c
+@@ -0,0 +1,392 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * RK817 PMIC gas-gauge, battery charger, fastboot getvar, and poweroff hooks
++ * for RK3326 / PX30 gki_world second-stage U-Boot.
++ *
++ * Register definitions and ADC calibration formulas verified against Linux 6.18:
++ *   - drivers/power/supply/rk817_charger.c
++ *   - drivers/mfd/rk8xx-core.c
++ *   - include/linux/mfd/rk808.h
++ */
++
++#include <dm.h>
++#include <dm/ofnode.h>
++#include <errno.h>
++#include <gkiw.h>
++#include <i2c.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <vsprintf.h>
++
++#define RK817_I2C_BUS			0
++#define RK817_I2C_ADDR			0x20
++
++/* Gas gauge & ADC registers */
++#define RK817_GAS_GAUGE_ADC_CONFIG0	0x50
++#define RK817_GAS_GAUGE_ADC_CONFIG1	0x55
++#define RK817_VOL_CUR_CALIB_UPD		BIT(7)
++#define RK817_GAS_GAUGE_GG_CON		0x56
++#define RK817_GAS_GAUGE_BAT_VOL_H	0x78
++#define RK817_GAS_GAUGE_BAT_CUR_H	0x7a
++#define RK817_GAS_GAUGE_USB_VOL_H	0x7e
++#define RK817_GAS_GAUGE_SYS_VOL_H	0x80
++#define RK817_GAS_GAUGE_CAL_OFFSET_H	0x91
++#define RK817_GAS_GAUGE_VCALIB0_H	0x93
++#define RK817_GAS_GAUGE_VCALIB1_H	0x95
++#define RK817_GAS_GAUGE_IOFFSET_H	0x97
++
++/* Charger & PMIC status/control registers */
++#define RK817_PMIC_CHRG_OUT		0xe4
++#define RK817_CHRG_VOL_SEL_MASK		(0x07 << 4)
++#define RK817_CHRG_VOL_4200MV		(0x02 << 4)
++#define RK817_CHRG_CUR_SEL_MASK		0x07
++#define RK817_CHRG_CUR_1000MA		0x00
++#define RK817_CHRG_CUR_500MA		0x07
++
++#define RK817_PMIC_CHRG_IN		0xe5
++#define RK817_USB_VLIM_EN		BIT(7)
++#define RK817_USB_VLIM_4500MV		(0x05 << 4)
++#define RK817_USB_ILIM_EN		BIT(3)
++#define RK817_USB_ILIM_1500MA		0x03
++
++#define RK817_PMIC_CHRG_TERM		0xe6
++#define RK817_CHRG_EN			BIT(6)
++#define RK817_CHRG_TERM_ANA_DIG		BIT(2)
++#define RK817_CHRG_TERM_300MA		0x02
++
++#define RK817_PMIC_CHRG_STS		0xeb
++#define RK817_BAT_EXS			BIT(7)
++#define RK817_CHG_STS_SHIFT		4
++#define RK817_CHG_STS_MASK		0x07
++
++#define RK817_ID_MSB			0xed
++#define RK817_ID_LSB			0xee
++
++#define RK817_SYS_STS			0xf0
++#define RK817_PLUG_IN_STS		BIT(6)
++
++#define RK817_SYS_CFG3			0xf4
++#define RK817_DEV_OFF			BIT(0)
++
++enum rk817_charge_status {
++	CHRG_OFF = 0,
++	DEAD_CHRG = 1,
++	TRICKLE_CHRG = 2,
++	CC_OR_CV_CHRG = 3,
++	CHARGE_FINISH = 4,
++	USB_OVER_VOL = 5,
++	BAT_TMP_ERR = 6,
++	BAT_TIM_ERR = 7,
++};
++
++static struct udevice *rk817_dev;
++static bool rk817_ready;
++static int rk817_res_div = 1; /* 1 for 10 mOhm, 2 for 20 mOhm */
++static int rk817_voltage_k;
++static int rk817_voltage_b;
++
++static int rk817_read(u8 reg, u8 *buf, int len)
++{
++	if (!rk817_dev)
++		return -ENODEV;
++	return dm_i2c_read(rk817_dev, reg, buf, len);
++}
++
++static int rk817_read_u8(u8 reg, u8 *val)
++{
++	return rk817_read(reg, val, 1);
++}
++
++static int rk817_write_u8(u8 reg, u8 val)
++{
++	if (!rk817_dev)
++		return -ENODEV;
++	return dm_i2c_write(rk817_dev, reg, &val, 1);
++}
++
++static int rk817_update_bits(u8 reg, u8 mask, u8 val)
++{
++	u8 cur;
++	int ret;
++
++	ret = rk817_read_u8(reg, &cur);
++	if (ret)
++		return ret;
++	cur = (cur & ~mask) | (val & mask);
++	return rk817_write_u8(reg, cur);
++}
++
++static int rk817_read_be16(u8 reg, u16 *out)
++{
++	u8 b[2];
++	int ret = rk817_read(reg, b, 2);
++
++	if (ret)
++		return ret;
++	*out = ((u16)b[0] << 8) | b[1];
++	return 0;
++}
++
++static int rk817_calib_vol(void)
++{
++	u16 vcalib0 = 0, vcalib1 = 0;
++	int diff;
++
++	if (rk817_read_be16(RK817_GAS_GAUGE_VCALIB0_H, &vcalib0) ||
++	    rk817_read_be16(RK817_GAS_GAUGE_VCALIB1_H, &vcalib1))
++		return -EIO;
++
++	diff = (int)vcalib1 - (int)vcalib0;
++	if (!diff)
++		diff = 1;
++
++	/* Exact formula from Linux drivers/power/supply/rk817_charger.c */
++	rk817_voltage_k = (4025 - 2300) * 1000 / diff;
++	rk817_voltage_b = 4025 - (rk817_voltage_k * (int)vcalib1) / 1000;
++
++	return 0;
++}
++
++static void rk817_calib_cur(void)
++{
++	u8 ioff[2];
++
++	if (!rk817_read(RK817_GAS_GAUGE_IOFFSET_H, ioff, 2))
++		dm_i2c_write(rk817_dev, RK817_GAS_GAUGE_CAL_OFFSET_H, ioff, 2);
++}
++
++static void rk817_check_recalib(void)
++{
++	u8 cfg1 = 0;
++
++	if (!rk817_read_u8(RK817_GAS_GAUGE_ADC_CONFIG1, &cfg1) &&
++	    (cfg1 & RK817_VOL_CUR_CALIB_UPD)) {
++		rk817_calib_cur();
++		rk817_calib_vol();
++		rk817_update_bits(RK817_GAS_GAUGE_ADC_CONFIG1,
++				  RK817_VOL_CUR_CALIB_UPD,
++				  RK817_VOL_CUR_CALIB_UPD);
++	}
++}
++
++void rk817_battery_init(void)
++{
++	struct udevice *bus;
++	ofnode pmic_node;
++	u8 id_msb = 0, id_lsb = 0;
++	u8 pre_out = 0, pre_in = 0, pre_term = 0, pre_sts = 0, pre_sys = 0;
++	u32 rsense = 10000;
++	int uv = 0, ua = 0, ret;
++
++	ret = uclass_get_device_by_seq(UCLASS_I2C, RK817_I2C_BUS, &bus);
++	if (ret) {
++		printf("rk817: i2c%d unavailable: %d\n", RK817_I2C_BUS, ret);
++		return;
++	}
++
++	ret = dm_i2c_probe(bus, RK817_I2C_ADDR, 0, &rk817_dev);
++	if (ret) {
++		printf("rk817: PMIC @0x%02x not responding: %d\n",
++		       RK817_I2C_ADDR, ret);
++		rk817_dev = NULL;
++		return;
++	}
++
++	if (rk817_read_u8(RK817_ID_MSB, &id_msb) ||
++	    rk817_read_u8(RK817_ID_LSB, &id_lsb) ||
++	    id_msb != 0x81 || (id_lsb & 0xf0) != 0x70) {
++		printf("rk817: unexpected chip ID 0x%02x%02x\n", id_msb, id_lsb);
++		rk817_dev = NULL;
++		return;
++	}
++
++	pmic_node = ofnode_path("/i2c@ff180000/pmic@20");
++	if (ofnode_valid(pmic_node))
++		ofnode_read_u32(pmic_node, "rockchip,resistor-sense-micro-ohms",
++				&rsense);
++	rk817_res_div = (rsense == 20000) ? 2 : 1;
++
++	rk817_read_u8(RK817_PMIC_CHRG_OUT, &pre_out);
++	rk817_read_u8(RK817_PMIC_CHRG_IN, &pre_in);
++	rk817_read_u8(RK817_PMIC_CHRG_TERM, &pre_term);
++	rk817_read_u8(RK817_PMIC_CHRG_STS, &pre_sts);
++	rk817_read_u8(RK817_SYS_STS, &pre_sys);
++
++	/* Enable gas gauge + battery/USB/SYS/TS ADCs in average mode. */
++	rk817_write_u8(RK817_GAS_GAUGE_ADC_CONFIG0, 0xfc);
++	rk817_write_u8(RK817_GAS_GAUGE_GG_CON, 0x04);
++
++	if (rk817_calib_vol()) {
++		printf("rk817: voltage ADC calibration read failed\n");
++		rk817_dev = NULL;
++		return;
++	}
++	rk817_calib_cur();
++
++	/*
++	 * Ensure safe charging while sitting in 2ndstage fastboot:
++	 *   - max charge voltage: 4.20 V (stock R36S max_chrg_voltage = 4200 mV)
++	 *   - max charge current: 1.0 A (safe for single-cell LiPo)
++	 *   - USB input voltage limit: 4.5 V enabled (stock min_input_voltage)
++	 *   - USB input current limit: 1.5 A enabled
++	 *   - analog termination at 300 mA (stock chrg_finish_cur = 300 mA),
++	 *     charger enabled
++	 */
++	rk817_update_bits(RK817_PMIC_CHRG_OUT,
++			  RK817_CHRG_VOL_SEL_MASK | RK817_CHRG_CUR_SEL_MASK,
++			  RK817_CHRG_VOL_4200MV | RK817_CHRG_CUR_1000MA);
++	rk817_update_bits(RK817_PMIC_CHRG_IN,
++			  RK817_USB_VLIM_EN | (0x07 << 4) |
++			  RK817_USB_ILIM_EN | 0x07,
++			  RK817_USB_VLIM_EN | RK817_USB_VLIM_4500MV |
++			  RK817_USB_ILIM_EN | RK817_USB_ILIM_1500MA);
++	rk817_update_bits(RK817_PMIC_CHRG_TERM,
++			  RK817_CHRG_EN | RK817_CHRG_TERM_ANA_DIG | 0x03,
++			  RK817_CHRG_EN | RK817_CHRG_TERM_300MA);
++
++	/* Give the gas-gauge ADC one conversion cycle if it was just enabled. */
++	mdelay(20);
++	rk817_ready = true;
++
++	gkiw_board_battery_uv(&uv);
++	gkiw_board_battery_current(&ua);
++	printf("rk817: id=0x%02x%02x pre(out=%02x in=%02x term=%02x sts=%02x sys=%02x) "
++	       "bat=%dmV %s%dmA %s\n",
++	       id_msb, id_lsb, pre_out, pre_in, pre_term, pre_sts, pre_sys,
++	       (uv + 500) / 1000, ua < 0 ? "-" : "+",
++	       (ua < 0 ? -ua : ua) / 1000,
++	       (pre_sys & RK817_PLUG_IN_STS) ? "charger-online" : "battery-only");
++}
++
++int gkiw_board_battery_uv(int *uv)
++{
++	u16 raw = 0;
++
++	if (!rk817_ready)
++		return -ENODEV;
++
++	rk817_check_recalib();
++	if (rk817_read_be16(RK817_GAS_GAUGE_BAT_VOL_H, &raw))
++		return -EIO;
++
++	*uv = rk817_voltage_k * (int)raw + 1000 * rk817_voltage_b;
++	return 0;
++}
++
++int gkiw_board_battery_current(int *ua)
++{
++	u16 raw = 0;
++	s16 sraw;
++
++	if (!rk817_ready)
++		return -ENODEV;
++
++	rk817_check_recalib();
++	if (rk817_read_be16(RK817_GAS_GAUGE_BAT_CUR_H, &raw))
++		return -EIO;
++
++	sraw = (s16)raw;
++	*ua = ((int)sraw * 172) / rk817_res_div;
++	return 0;
++}
++
++static int rk817_charger_online(void)
++{
++	u8 sys = 0;
++
++	if (!rk817_ready || rk817_read_u8(RK817_SYS_STS, &sys))
++		return -EIO;
++	return !!(sys & RK817_PLUG_IN_STS);
++}
++
++static int rk817_charge_status(void)
++{
++	u8 sts = 0;
++
++	if (!rk817_ready || rk817_read_u8(RK817_PMIC_CHRG_STS, &sts))
++		return -EIO;
++	return (sts >> RK817_CHG_STS_SHIFT) & RK817_CHG_STS_MASK;
++}
++
++int gkiw_fastboot_battery(const char *name, char *value, int len)
++{
++	int uv, ua, online, chg_sts;
++
++	if (!rk817_ready)
++		return -ENODEV;
++
++	if (!strcmp(name, "battery-voltage")) {
++		if (gkiw_board_battery_uv(&uv))
++			return -EIO;
++		snprintf(value, len, "%d", (uv + 500) / 1000);
++		return 0;
++	}
++
++	if (!strcmp(name, "battery-current")) {
++		if (gkiw_board_battery_current(&ua))
++			return -EIO;
++		snprintf(value, len, "%d", ua / 1000);
++		return 0;
++	}
++
++	if (!strcmp(name, "battery-current-sign")) {
++		if (!gkiw_board_battery_current(&ua)) {
++			int ma = ua / 1000;
++
++			snprintf(value, len, "%d",
++				 ma > 0 ? 1 : ma < 0 ? -1 : 0);
++			return 0;
++		}
++		chg_sts = rk817_charge_status();
++		if (chg_sts < 0)
++			return chg_sts;
++		snprintf(value, len, "%d",
++			 (chg_sts >= DEAD_CHRG && chg_sts <= CC_OR_CV_CHRG) ? 1 : 0);
++		return 0;
++	}
++
++	if (!strcmp(name, "charger-online")) {
++		online = rk817_charger_online();
++		if (online < 0)
++			return online;
++		snprintf(value, len, "%d", online);
++		return 0;
++	}
++
++	if (!strcmp(name, "battery-status")) {
++		chg_sts = rk817_charge_status();
++		online = rk817_charger_online();
++		if (chg_sts < 0 || online < 0)
++			return -EIO;
++
++		if (online && chg_sts == CHARGE_FINISH) {
++			snprintf(value, len, "full");
++			return 0;
++		}
++		if (online && chg_sts >= DEAD_CHRG && chg_sts <= CC_OR_CV_CHRG) {
++			snprintf(value, len, "charging");
++			return 0;
++		}
++		if (!gkiw_board_battery_current(&ua)) {
++			int ma = ua / 1000;
++
++			snprintf(value, len, "%s",
++				 ma > 0 ? "charging" :
++				 ma < 0 ? "discharging" : "idle");
++			return 0;
++		}
++		snprintf(value, len, "%s", online ? "idle" : "discharging");
++		return 0;
++	}
++
++	return -ENOENT;
++}
++
++void gkiw_board_poweroff(void)
++{
++	if (!rk817_ready)
++		return;
++
++	rk817_update_bits(RK817_SYS_CFG3, RK817_DEV_OFF, RK817_DEV_OFF);
++	mdelay(500);
++}

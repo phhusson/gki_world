@@ -88,10 +88,15 @@
  	/* Enable PD_VO (default disable at reset) */
  	rk_clrreg(PMU_PWRDN_CON, 1 << 13);
  
-@@ -503,3 +524,73 @@
+@@ -503,3 +524,80 @@
  
  	return 0;
  }
++
++/* Optional RK817 battery/charger init hook (arch/arm/mach-rockchip/px30/rk817_battery.c). */
++void __weak rk817_battery_init(void)
++{
++}
 +
 +/*
 + * Keep U-Boot LMB and relocation cleanly separated from Rockchip BL31
@@ -132,6 +137,8 @@
 +	env_set("board", "gkiw-r36s");
 +	if (!env_get("serial#"))
 +		env_set("serial#", "rk3326-r36s");
++
++	rk817_battery_init();
 +
 +	printf("gki_world 2ndstage ready (board=%s serial=%s)\n",
 +	       env_get("board"), env_get("serial#"));

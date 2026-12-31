@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/dts/upstream/src/arm64/rockchip/rk3326-gkiw-r36s.dts
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,207 @@
 +// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 +/*
 + * gki_world development second-stage bootloader device tree for R36S
@@ -23,6 +23,7 @@
 +	compatible = "gameconsole,r36s", "rockchip,rk3326";
 +
 +	aliases {
++		i2c0 = &i2c0;
 +		mmc0 = &sdmmc;
 +		serial0 = &null_serial;
 +	};
@@ -191,6 +192,17 @@
 +	disable-wp;
 +	max-frequency = <50000000>;
 +	status = "okay";
++};
++
++&i2c0 {
++	clock-frequency = <400000>;
++	status = "okay";
++
++	rk817: pmic@20 {
++		compatible = "rockchip,rk817";
++		reg = <0x20>;
++		rockchip,resistor-sense-micro-ohms = <10000>;
++	};
 +};
 +
 +&otp {
