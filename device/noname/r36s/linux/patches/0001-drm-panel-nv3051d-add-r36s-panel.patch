@@ -1,5 +1,5 @@
 diff --git a/drivers/gpu/drm/panel/panel-newvision-nv3051d.c b/drivers/gpu/drm/panel/panel-newvision-nv3051d.c
-index 22560384e..01764b0fb 100644
+index 22560384e..ee1818371 100644
 --- a/drivers/gpu/drm/panel/panel-newvision-nv3051d.c
 +++ b/drivers/gpu/drm/panel/panel-newvision-nv3051d.c
 @@ -23,12 +23,15 @@
@@ -190,7 +190,12 @@ index 22560384e..01764b0fb 100644
  static int panel_nv3051d_unprepare(struct drm_panel *panel)
  {
  	struct panel_nv3051d *ctx = panel_to_panelnv3051d(panel);
-@@ -289,7 +457,10 @@ static int panel_nv3051d_prepare(struct drm_panel *panel)
+@@ -285,11 +453,14 @@ static int panel_nv3051d_prepare(struct drm_panel *panel)
+ 
+ 	usleep_range(2000, 3000);
+ 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+-	msleep(150);
++	msleep(15);
  	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
  	msleep(20);
  
@@ -202,15 +207,15 @@ index 22560384e..01764b0fb 100644
  	if (ret < 0) {
  		dev_err(ctx->dev, "Panel init sequence failed: %d\n", ret);
  		goto disable_vdd;
-@@ -309,7 +480,7 @@ static int panel_nv3051d_prepare(struct drm_panel *panel)
+@@ -301,7 +472,7 @@ static int panel_nv3051d_prepare(struct drm_panel *panel)
  		goto disable_vdd;
  	}
  
--	usleep_range(10000, 15000);
-+	msleep(100);
+-	msleep(200);
++	msleep(120);
  
- 	return 0;
- 
+ 	ret = mipi_dsi_dcs_set_display_on(dsi);
+ 	if (ret < 0) {
 @@ -334,7 +505,7 @@ static int panel_nv3051d_get_modes(struct drm_panel *panel,
  
  		drm_mode_set_name(mode);
