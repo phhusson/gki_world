@@ -122,13 +122,23 @@
 				 <0x0901>; /* GPIO9 AUD_DAT_MOSI */
 		};
 	};
+
+	aud_jack_default: aud-jack-default {
+		pins-jack {
+			pinmux = <0x1a00>; /* GPIO26 / EINT4 */
+			input-enable;
+			bias-disable;
+		};
+	};
 };
 
 &audiosys {
 	status = "okay";
 	pinctrl-names = "default";
-	pinctrl-0 = <&aud_pins_default>;
-	ext-amp-gpios = <&pio 28 0>; /* GPIO28 external speaker amp enable, active high */
+	pinctrl-0 = <&aud_pins_default &aud_jack_default>;
+	ext-amp-gpios = <&pio 28 0>;       /* GPIO28 external speaker amp enable, active high */
+	hp-spk-switch-gpios = <&pio 88 0>; /* GPIO88 analog switch: 1=speaker, 0=3.5mm jack */
+	jack-detect-gpios = <&pio 26 1>;   /* GPIO26 / EINT4: active low (0=plugged) */
 };
 
 &thermal {

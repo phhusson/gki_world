@@ -62,7 +62,12 @@ config SND_MT8163_AUDIO
 	bool "MediaTek MT8163 AFE + MT6323 ALSA audio"
 	depends on ARCH_MEDIATEK && SND
 	select SND_PCM
+	select SND_JACK
+	select SND_JACK_INPUT_DEV
 EOF
+elif ! grep -q SND_JACK "$KERNEL/drivers/soc/mediatek/Kconfig"; then
+	sed -i '/select SND_PCM/a\\tselect SND_JACK\n\tselect SND_JACK_INPUT_DEV' \
+		"$KERNEL/drivers/soc/mediatek/Kconfig"
 fi
 if ! grep -q mt8163-audio "$KERNEL/drivers/soc/mediatek/Makefile"; then
 	echo 'obj-$(CONFIG_SND_MT8163_AUDIO) += mt8163-audio.o' \
