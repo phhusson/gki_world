@@ -47,27 +47,22 @@
 		 * 0x06000000..0x08000000 (32 MiB).
 		 *
 		 * Reserve ISSW (1 MiB) + u8500_cm NMF SDRAM (12 MiB) at
-		 * 0x0a000000..0x0ad00000, SIA camera DMA pool (32 MiB) at
-		 * 0x0ad00000..0x0cd00000 (holds two order-12 5MP buffers),
-		 * and SVA V4L2 decoder DMA pool (60 MiB) at
-		 * 0x0cd00000..0x10900000 (holds up to 1080p L4.0 CAPTURE
-		 * buffers + per-slot CupContext MV + HED CABAC).
+		 * 0x0a000000..0x0ad00000, plus a shared 96 MiB reusable
+		 * default CMA pool for SIA camera capture, SVA H.264 decode,
+		 * B2R2, and DRM/MCDE so RAM returns to Linux when media
+		 * pipelines are idle.
 		 */
 		issw_hwmem@a000000 {
 			reg = <0x0a000000 0x00d00000>;
 			no-map;
 		};
 
-		sia_dma_pool: sia-dma@ad00000 {
+		linux,cma {
 			compatible = "shared-dma-pool";
-			reg = <0x0ad00000 0x02000000>;
-			no-map;
-		};
-
-		vdec_dma_pool: vdec-dma@cd00000 {
-			compatible = "shared-dma-pool";
-			reg = <0x0cd00000 0x03c00000>;
-			no-map;
+			reusable;
+			size = <0x06000000>;
+			alignment = <0x00400000>;
+			linux,cma-default;
 		};
 
 		/*
@@ -547,7 +542,6 @@
 			reg = <0xa0254000 0x1000>,
 			      <0xa025f000 0x1000>;
 			reg-names = "sia", "itremap";
-			memory-region = <&sia_dma_pool>;
 			clocks = <&prcmu_clk PRCMU_BMLCLK>,
 				 <&prcmu_clk PRCMU_IPI2CCLK>;
 			clock-names = "bml", "ipi2c";
@@ -604,7 +598,6 @@
 		/* Mainline stateful V4L2 M2M H.264 decoder (SVA MMDSP via u8500_cm). */
 		vdec: video-decoder {
 			compatible = "stericsson,db8500-vdec";
-			memory-region = <&vdec_dma_pool>;
 		};
 
 		/* DB8500 APE <-> CMT Shared Memory (SHRM) modem IPC. */

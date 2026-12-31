@@ -685,8 +685,8 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
   captured 3 consecutive full-resolution `2608x1960` `BG10` frames
   (`10,223,360` B each, `mean=30.5..32.5`) and verified DW9714
   `V4L2_CID_FOCUS_ABSOLUTE` set/readback across `0 -> 256 -> 512 -> 0`.
-  With `sia_dma_pool` sized to 32 MiB (`0x0ad00000..0x0cd00000`, holding two
-  order-12 5MP buffers) and `cap->bus_info` aligned with `media_device`,
+  Using the shared 96 MiB reusable default CMA pool (`CONFIG_DMA_CMA=y`,
+  `linux,cma-default`) and `cap->bus_info` aligned with `media_device`,
   **`v4l2-compliance` passes 50/50 (0 fail, 0 warn) on both CSI0 and CSI1**.
 
 ## B2R2 2D Blitter / CSC (`u8500-b2r2` V4L2 M2M)
@@ -762,8 +762,8 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
 - **Mainline Stateful V4L2 M2M Driver (`u8500-vdec.ko`, `global/drivers/media/platform/u8500-vdec/`)**:
   - Wraps the SVA MMDSP H.264 High Profile L4.0 decoder into a standard
     `/dev/video*` V4L2 stateful memory-to-memory decoder (`compatible =
-    "stericsson,db8500-vdec"`, dedicated 60 MiB `vdec_dma_pool` at
-    `0x0cc00000..0x10800000`, `request_firmware()` under `u8500-sva/`), driven
+    "stericsson,db8500-vdec"`, backed by the shared 96 MiB reusable default CMA
+    pool, `request_firmware()` under `u8500-sva/`), driven
     in-kernel via new `EXPORT_SYMBOL_GPL` NMF Component Manager helpers in
     `u8500_cm.ko` (`soc/stericsson/u8500/linux/nmf-cm/{u8500_cm_kapi.h,cm_kapi.c}`).
   - Exposes `V4L2_PIX_FMT_H264` OUTPUT -> `V4L2_PIX_FMT_YUV420MB` (`'S','T','1','2'`)
