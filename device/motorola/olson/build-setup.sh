@@ -1,0 +1,89 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Build the Motorola Razr 2019 (olson / SDM710) setupper boot.img and
+# ready-to-copy boot partition tree:
+#   .bootloader/setup-motorola-olson/2ndstage/...
+#   .bootloader/setup-motorola-olson/gki_world/motorola-olson/...
+#   .bootloader/setup-motorola-olson/setup-motorola-olson.img
+#
+# Usage:
+#   device/motorola/olson/build-setup.sh [--kernel <dir>] [--dtb <board.dtb>] [--out <dir>]
+
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+DEV=$ROOT/device/motorola/olson
+KERNEL=${KERNEL:-$ROOT/.kernel/linux-6.18.y}
+DTB=${DTB:-}
+OUT=${OUT:-$ROOT/.bootloader/setup-motorola-olson}
+JOBS=${JOBS:-$(nproc)}
+CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--kernel) KERNEL=$2; shift 2 ;;
+	--dtb) DTB=$2; shift 2 ;;
+	--out) OUT=$2; shift 2 ;;
+	*) echo "unknown argument: $1" >&2; exit 1 ;;
+	esac
+done
+
+[ -f "$KERNEL/Makefile" ] || {
+	echo "build-setup.sh: missing kernel tree: $KERNEL" >&2
+	exit 1
+}
+
+# Apply SoC + device patches idempotently onto the kernel tree.
+if [ -d "$KERNEL/.git" ]; then
+	for p in \
+		"$ROOT/soc/qcom/linux/patches/0008-firmware-qcom-scm-qseecom-transport.patch" \
+		"$DEV/linux/patches"/*.patch; do
+		[ -f "$p" ] || continue
+		if git -C "$KERNEL" apply --reverse --check "$p" >/dev/null 2>&1; then
+			continue
+		fi
+		echo "applying $(basename "$p")"
+		git -C "$KERNEL" apply "$p"
+	done
+fi
+
+DTS_DIR=$KERNEL/arch/arm64/boot/dts/qcom
+cp "$DEV/linux/board.dts" "$DTS_DIR/sdm670-motorola-olson.dts"
+if ! grep -q "sdm670-motorola-olson.dtb" "$DTS_DIR/Makefile"; then
+	sed -i '/sdm670-google-sargo.dtb/a dtb-$(CONFIG_ARCH_QCOM)\t+= sdm670-motorola-olson.dtb' \
+		"$DTS_DIR/Makefile"
+fi
+
+KBUILD="make -C $KERNEL ARCH=arm64 CROSS_COMPILE=$CROSS_COMPILE"
+if [ ! -f "$KERNEL/.config" ]; then
+	$KBUILD defconfig
+fi
+CONF_TMP=$(mktemp -d)
+"$KERNEL/scripts/kconfig/merge_config.sh" -m -O "$CONF_TMP" \
+	"$KERNEL/.config" \
+	"$DEV/linux/config.fragment" >/dev/null
+cp "$CONF_TMP/.config" "$KERNEL/.config"
+rm -rf "$CONF_TMP"
+$KBUILD olddefconfig
+
+$KBUILD -j"$JOBS" Image qcom/sdm670-motorola-olson.dtb
+
+if [ -z "$DTB" ]; then
+	DTB="$KERNEL/arch/arm64/boot/dts/qcom/sdm670-motorola-olson.dtb"
+fi
+
+[ -f "$DTB" ] || {
+	echo "build-setup.sh: missing DTB: $DTB" >&2
+	exit 1
+}
+
+exec "$ROOT/global/harness/linux/build-setup.sh" \
+	--board motorola-olson \
+	--dtb-name sdm670-motorola-olson \
+	--kernel "$KERNEL" \
+	--dtb "$DTB" \
+	--modules "global/drivers/tee/qseecom" \
+	--firmware-yaml "$DEV/firmware.yaml" \
+	--cmdline "ignore_loglevel loglevel=8 nokaslr clk_ignore_unused pd_ignore_unused cpuidle.off=1 mitigations=off oops=panic panic=10 watchdog.open_timeout=60" \
+	--out "$OUT"

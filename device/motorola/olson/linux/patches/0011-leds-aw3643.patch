@@ -1,0 +1,264 @@
+diff --git a/drivers/leds/flash/Kconfig b/drivers/leds/flash/Kconfig
+index 5e08102a6..eac9120b2 100644
+--- a/drivers/leds/flash/Kconfig
++++ b/drivers/leds/flash/Kconfig
+@@ -20,6 +20,13 @@ config LEDS_AS3645A
+ 	  controller. V4L2 flash API is provided as well if
+ 	  CONFIG_V4L2_FLASH_API is enabled.
+ 
++config LEDS_AW3643
++	tristate "Awinic AW3643 dual-channel flash/torch LED driver"
++	depends on LEDS_CLASS && I2C && OF
++	help
++	  Minimal torch driver for the Awinic AW3643 dual-channel I2C
++	  flash LED controller (device ID 0x12).
++
+ config LEDS_KTD2692
+ 	tristate "LED support for Kinetic KTD2692 flash LED controller"
+ 	depends on OF
+diff --git a/drivers/leds/flash/Makefile b/drivers/leds/flash/Makefile
+index 712fb737a..127c50b0d 100644
+--- a/drivers/leds/flash/Makefile
++++ b/drivers/leds/flash/Makefile
+@@ -4,6 +4,7 @@ obj-$(CONFIG_LEDS_MT6360)	+= leds-mt6360.o
+ obj-$(CONFIG_LEDS_MT6370_FLASH)	+= leds-mt6370-flash.o
+ obj-$(CONFIG_LEDS_AAT1290)	+= leds-aat1290.o
+ obj-$(CONFIG_LEDS_AS3645A)	+= leds-as3645a.o
++obj-$(CONFIG_LEDS_AW3643)	+= leds-aw3643.o
+ obj-$(CONFIG_LEDS_KTD2692)	+= leds-ktd2692.o
+ obj-$(CONFIG_LEDS_LM3601X)	+= leds-lm3601x.o
+ obj-$(CONFIG_LEDS_MAX77693)	+= leds-max77693.o
+diff --git a/drivers/leds/flash/leds-aw3643.c b/drivers/leds/flash/leds-aw3643.c
+new file mode 100644
+index 000000000..000000000
+--- /dev/null
++++ b/drivers/leds/flash/leds-aw3643.c
+@@ -0,0 +1,228 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Minimal dual-channel LED torch driver for Awinic AW3643 (I2C 0x63, ID 0x12).
++ */
++
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/leds.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/regulator/consumer.h>
++
++#define AW3643_REG_ENABLE		0x01
++#define AW3643_REG_LED1_FLASH_BR	0x03
++#define AW3643_REG_LED2_FLASH_BR	0x04
++#define AW3643_REG_LED1_TORCH_BR	0x05
++#define AW3643_REG_LED2_TORCH_BR	0x06
++#define AW3643_REG_TIMING		0x08
++#define AW3643_REG_FLAGS1		0x0a
++#define AW3643_REG_FLAGS2		0x0b
++#define AW3643_REG_DEVICE_ID		0x0c
++
++#define AW3643_DEVICE_ID		0x12
++
++#define AW3643_LED1_EN			BIT(0)
++#define AW3643_LED2_EN			BIT(1)
++#define AW3643_MODE_TORCH		(0x2 << 2)
++
++#define AW3643_NUM_LEDS			2
++#define AW3643_MAX_BRIGHTNESS		127
++
++struct aw3643_led {
++	struct aw3643 *chip;
++	struct led_classdev cdev;
++	unsigned int idx;
++	unsigned int brightness;
++};
++
++struct aw3643 {
++	struct i2c_client *client;
++	struct regulator *vana;
++	struct gpio_desc *enable_gpio;
++	struct mutex lock;
++	bool powered;
++	struct aw3643_led leds[AW3643_NUM_LEDS];
++};
++
++static int aw3643_power_on(struct aw3643 *chip)
++{
++	int ret;
++
++	if (chip->powered)
++		return 0;
++
++	if (chip->vana) {
++		ret = regulator_enable(chip->vana);
++		if (ret)
++			return ret;
++	}
++
++	if (chip->enable_gpio)
++		gpiod_set_value_cansleep(chip->enable_gpio, 1);
++
++	usleep_range(2000, 3000);
++	chip->powered = true;
++	return 0;
++}
++
++static void aw3643_power_off(struct aw3643 *chip)
++{
++	if (!chip->powered)
++		return;
++
++	i2c_smbus_write_byte_data(chip->client, AW3643_REG_ENABLE, 0x00);
++
++	if (chip->enable_gpio)
++		gpiod_set_value_cansleep(chip->enable_gpio, 0);
++
++	if (chip->vana)
++		regulator_disable(chip->vana);
++
++	chip->powered = false;
++}
++
++static int aw3643_update(struct aw3643 *chip)
++{
++	u8 en = 0;
++	int ret = 0;
++
++	if (chip->leds[0].brightness)
++		en |= AW3643_LED1_EN;
++	if (chip->leds[1].brightness)
++		en |= AW3643_LED2_EN;
++
++	if (!en) {
++		aw3643_power_off(chip);
++		return 0;
++	}
++
++	ret = aw3643_power_on(chip);
++	if (ret)
++		return ret;
++
++	if (chip->leds[0].brightness) {
++		ret = i2c_smbus_write_byte_data(chip->client,
++						AW3643_REG_LED1_TORCH_BR,
++						chip->leds[0].brightness);
++		if (ret)
++			return ret;
++	}
++
++	if (chip->leds[1].brightness) {
++		ret = i2c_smbus_write_byte_data(chip->client,
++						AW3643_REG_LED2_TORCH_BR,
++						chip->leds[1].brightness);
++		if (ret)
++			return ret;
++	}
++
++	return i2c_smbus_write_byte_data(chip->client, AW3643_REG_ENABLE,
++					 AW3643_MODE_TORCH | en);
++}
++
++static int aw3643_brightness_set(struct led_classdev *cdev,
++				 enum led_brightness brightness)
++{
++	struct aw3643_led *led = container_of(cdev, struct aw3643_led, cdev);
++	struct aw3643 *chip = led->chip;
++	int ret;
++
++	mutex_lock(&chip->lock);
++	led->brightness = min_t(unsigned int, brightness, AW3643_MAX_BRIGHTNESS);
++	ret = aw3643_update(chip);
++	mutex_unlock(&chip->lock);
++
++	return ret;
++}
++
++static int aw3643_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct aw3643 *chip;
++	int id, ret, i;
++	static const char *const default_names[AW3643_NUM_LEDS] = {
++		"aw3643:torch1",
++		"aw3643:torch2",
++	};
++
++	chip = devm_kzalloc(dev, sizeof(*chip), GFP_KERNEL);
++	if (!chip)
++		return -ENOMEM;
++
++	chip->client = client;
++	mutex_init(&chip->lock);
++
++	chip->vana = devm_regulator_get_optional(dev, "vana");
++	if (IS_ERR(chip->vana)) {
++		ret = PTR_ERR(chip->vana);
++		if (ret != -ENODEV)
++			return dev_err_probe(dev, ret, "failed to get vana supply\n");
++		chip->vana = NULL;
++	}
++
++	chip->enable_gpio = devm_gpiod_get_optional(dev, "enable", GPIOD_OUT_LOW);
++	if (IS_ERR(chip->enable_gpio))
++		return dev_err_probe(dev, PTR_ERR(chip->enable_gpio),
++				     "failed to get enable gpio\n");
++
++	ret = aw3643_power_on(chip);
++	if (ret)
++		return ret;
++
++	id = i2c_smbus_read_byte_data(client, AW3643_REG_DEVICE_ID);
++	aw3643_power_off(chip);
++	if (id < 0)
++		return dev_err_probe(dev, id, "failed to read AW3643 device ID\n");
++
++	dev_info(dev, "AW3643 flash LED controller probed (id=0x%02x)\n", id);
++
++	for (i = 0; i < AW3643_NUM_LEDS; i++) {
++		struct aw3643_led *led = &chip->leds[i];
++
++		led->chip = chip;
++		led->idx = i;
++		led->cdev.name = default_names[i];
++		led->cdev.max_brightness = AW3643_MAX_BRIGHTNESS;
++		led->cdev.brightness_set_blocking = aw3643_brightness_set;
++
++		ret = devm_led_classdev_register(dev, &led->cdev);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to register %s\n",
++					     led->cdev.name);
++	}
++
++	i2c_set_clientdata(client, chip);
++	return 0;
++}
++
++static void aw3643_remove(struct i2c_client *client)
++{
++	struct aw3643 *chip = i2c_get_clientdata(client);
++
++	mutex_lock(&chip->lock);
++	aw3643_power_off(chip);
++	mutex_unlock(&chip->lock);
++}
++
++static const struct of_device_id aw3643_of_match[] = {
++	{ .compatible = "awinic,aw3643" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, aw3643_of_match);
++
++static struct i2c_driver aw3643_driver = {
++	.driver = {
++		.name = "leds-aw3643",
++		.of_match_table = aw3643_of_match,
++	},
++	.probe = aw3643_probe,
++	.remove = aw3643_remove,
++};
++module_i2c_driver(aw3643_driver);
++
++MODULE_DESCRIPTION("Awinic AW3643 dual-channel flash/torch LED driver");
++MODULE_LICENSE("GPL");

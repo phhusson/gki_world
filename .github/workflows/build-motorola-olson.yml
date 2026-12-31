@@ -1,0 +1,27 @@
+name: Build motorola/olson
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Build at most once per hour to avoid churning CI minutes during rapid commits.
+    - cron: '47 * * * *'
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-device.yml
+    with:
+      target: motorola/olson
+      kernel-ref: linux-6.18.y
+      workflow-file: build-motorola-olson.yml
+      relevant-paths: |
+        build.sh
+        .github/workflows/build-motorola-olson.yml
+        .github/workflows/build-device.yml
+        device/motorola/olson
+        soc/qcom/linux/patches/0008-firmware-qcom-scm-qseecom-transport.patch
+        global/drivers/tee/qseecom
+        global/harness

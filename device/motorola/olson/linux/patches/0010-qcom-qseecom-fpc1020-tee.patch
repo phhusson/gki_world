@@ -2,18 +2,10 @@ diff --git a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
 index cc25586..12553e1 100644
 --- a/drivers/input/misc/Kconfig
 +++ b/drivers/input/misc/Kconfig
-@@ -137,6 +137,21 @@ config INPUT_AW86927
- 	  To compile this driver as a module, choose M here: the
- 	  module will be called aw86927.
+@@ -145,6 +145,13 @@ config INPUT_AW869X_HAPTIC
+ 	  Minimal FF_RUMBLE driver for Awinic AW869x (chip ID 0x91)
+ 	  haptic driver as used on Motorola Razr 2019 (olson).
  
-+config INPUT_AW869X_HAPTIC
-+	tristate "Awinic AW869x (0x91) Haptic FF_RUMBLE Driver"
-+	depends on I2C && INPUT
-+	select INPUT_FF_MEMLESS
-+	help
-+	  Minimal FF_RUMBLE driver for Awinic AW869x (chip ID 0x91)
-+	  haptic driver as used on Motorola Razr 2019 (olson).
-+
 +config INPUT_FPC1020_TEE
 +	tristate "FPC1020 TEE GPIO/IRQ and QSEECom helper"
 +	depends on QCOM_QSEECOM && GPIOLIB
@@ -28,11 +20,11 @@ diff --git a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
 index f5ebfa9..73868e2 100644
 --- a/drivers/input/misc/Makefile
 +++ b/drivers/input/misc/Makefile
-@@ -23,6 +23,8 @@ obj-$(CONFIG_INPUT_ATI_REMOTE2)		+= ati_remote2.o
+@@ -23,6 +23,7 @@ obj-$(CONFIG_INPUT_ATI_REMOTE2)		+= ati_remote2.o
  obj-$(CONFIG_INPUT_ATLAS_BTNS)		+= atlas_btns.o
  obj-$(CONFIG_INPUT_ATMEL_CAPTOUCH)	+= atmel_captouch.o
  obj-$(CONFIG_INPUT_AW86927)		+= aw86927.o
-+obj-$(CONFIG_INPUT_AW869X_HAPTIC)	+= aw869x-haptic.o
+ obj-$(CONFIG_INPUT_AW869X_HAPTIC)	+= aw869x-haptic.o
 +obj-$(CONFIG_INPUT_FPC1020_TEE)		+= fpc1020_tee.o
  obj-$(CONFIG_INPUT_BBNSM_PWRKEY)	+= nxp-bbnsm-pwrkey.o
  obj-$(CONFIG_INPUT_BMA150)		+= bma150.o
