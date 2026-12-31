@@ -116,7 +116,7 @@ chmod +x "$R/init" "$R/bin/busybox" "$R/bin/gkiw-adbd" "$R/bin/i2cscan" \
 (cd "$R" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$OUT/initramfs.cpio.gz"
 
-CMDLINE="console=tty0 ignore_loglevel loglevel=8 nokaslr clk_ignore_unused pd_ignore_unused oops=panic panic=10 watchdog.open_timeout=60 androidboot.serialno=$SERIAL ${EXTRA_CMDLINE:-}"
+CMDLINE="console=tty0 ignore_loglevel loglevel=8 nokaslr oops=panic panic=10 watchdog.open_timeout=60 androidboot.serialno=$SERIAL ${EXTRA_CMDLINE:-}"
 
 PATH="$ROOT/.bootloader/host/bin:$PATH" \
 GKIW_BOOTIMG_HEADER_SIZE=0 \
