@@ -492,9 +492,10 @@ struct mt6739_wifi {
 	u8 ap_client_state;
 	struct work_struct ap_sta_work;
 
-	/* TX workqueue (ndo_start_xmit runs in atomic context; HIF uses mutex) */
+	/* TX/RX workqueues (ndo_start_xmit & IRQ run in atomic context; HIF uses mutex) */
 	struct sk_buff_head tx_q;
 	struct work_struct tx_work;
+	struct work_struct rx_work;
 
 	bool fw_ready;
 	bool wowlan_enabled;
@@ -528,6 +529,7 @@ int wifi_tx_mgmt(struct mt6739_wifi *w, const void *frame, u16 flen);
 int wifi_tx_mgmt_net(struct mt6739_wifi *w, const void *frame, u16 flen,
 		     u8 net_type, u8 sta_rec_idx);
 void wifi_ap_sta_work_fn(struct work_struct *work);
+void wifi_rx_work_fn(struct work_struct *work);
 void wifi_finish_scan(struct mt6739_wifi *w, bool aborted);
 void wifi_update_bss_info(struct mt6739_wifi *w, bool connected,
 			  bool ht_en, bool wmm_en);

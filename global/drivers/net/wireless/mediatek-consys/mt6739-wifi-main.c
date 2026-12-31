@@ -372,6 +372,7 @@ static int mt6739_wifi_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&w->roc_work, wifi_roc_timeout_fn);
 	skb_queue_head_init(&w->tx_q);
 	INIT_WORK(&w->tx_work, wifi_tx_work_fn);
+	INIT_WORK(&w->rx_work, wifi_rx_work_fn);
 	INIT_WORK(&w->rx_mode_work, wifi_rx_mode_work_fn);
 	INIT_WORK(&w->bcn_timeout_work, wifi_bcn_timeout_fn);
 	INIT_WORK(&w->ap_sta_work, wifi_ap_sta_work_fn);
@@ -455,6 +456,7 @@ static void mt6739_wifi_remove(struct platform_device *pdev)
 	cancel_delayed_work_sync(&w->scan_timeout_work);
 	cancel_delayed_work_sync(&w->roc_work);
 	cancel_work_sync(&w->tx_work);
+	cancel_work_sync(&w->rx_work);
 	cancel_work_sync(&w->rx_mode_work);
 	cancel_work_sync(&w->bcn_timeout_work);
 	cancel_work_sync(&w->ap_sta_work);

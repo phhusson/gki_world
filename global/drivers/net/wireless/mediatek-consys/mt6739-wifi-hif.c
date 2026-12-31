@@ -808,11 +808,22 @@ static int wifi_drain_hif(struct mt6739_wifi *w)
 	return work;
 }
 
-static irqreturn_t wifi_irq_thread_fn(int irq, void *dev_id)
+void wifi_rx_work_fn(struct work_struct *work)
+{
+	struct mt6739_wifi *w = container_of(work, struct mt6739_wifi, rx_work);
+
+	wifi_drain_hif(w);
+	if (READ_ONCE(w->irq_enabled) && !READ_ONCE(w->fw_owned))
+		writel(WHLPCR_INT_EN_SET, w->base + HIF_WHLPCR);
+}
+
+static irqreturn_t wifi_irq_handler(int irq, void *dev_id)
 {
 	struct mt6739_wifi *w = dev_id;
 
-	wifi_drain_hif(w);
+	/* Mask level-triggered HIF IRQ until rx_work drains the FIFO. */
+	writel(WHLPCR_INT_EN_CLR, w->base + HIF_WHLPCR);
+	schedule_work(&w->rx_work);
 	return IRQ_HANDLED;
 }
 
@@ -1496,21 +1507,20 @@ int wifi_boot(struct mt6739_wifi *w)
 	w->tc1_credits = MT6739_TC1_INIT_CREDITS;
 	w->tc4_credits = MT6739_TC4_INIT_CREDITS;
 	w->last_rssi_dbm = -60;
-	w->ps_profile = PS_PROFILE_CAM;
+	w->ps_profile = IS_ENABLED(CONFIG_CFG80211_DEFAULT_PS) ?
+			PS_PROFILE_FAST_PS : PS_PROFILE_CAM;
 	w->rx_filter = RX_FILTER_DIRECTED | RX_FILTER_MULTICAST | RX_FILTER_BROADCAST;
 
 	/* Enable interrupt-driven RX/TX-done (fallback to kthread if no DT IRQ) */
 	if (w->irq > 0 && !w->irq_enabled) {
-		ret = devm_request_threaded_irq(w->dev, w->irq, NULL,
-						wifi_irq_thread_fn,
-						IRQF_ONESHOT,
-						"mt6739-wifi", w);
+		ret = devm_request_irq(w->dev, w->irq, wifi_irq_handler, 0,
+				       "mt6739-wifi", w);
 		if (ret) {
-			dev_err(w->dev, "request_threaded_irq(%d) failed: %d\n",
+			dev_err(w->dev, "request_irq(%d) failed: %d\n",
 				w->irq, ret);
 			return ret;
 		}
-		w->irq_enabled = true;
+		WRITE_ONCE(w->irq_enabled, true);
 		writel(WHLPCR_INT_EN_SET, w->base + HIF_WHLPCR);
 		dev_info(w->dev, "Wi-Fi HIF IRQ %d enabled\n", w->irq);
 	} else if (w->irq <= 0 && !w->rx_thread) {

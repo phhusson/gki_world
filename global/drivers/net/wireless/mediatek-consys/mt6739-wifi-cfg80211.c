@@ -1053,8 +1053,9 @@ static int mt6739_wifi_cfg_suspend(struct wiphy *wiphy,
 			netif_device_detach(w->ndev);
 		flush_work(&w->tx_work);
 		disable_irq(w->irq);
+		flush_work(&w->rx_work);
+		WRITE_ONCE(w->fw_owned, true);
 		wifi_fw_own(w);
-		w->fw_owned = true;
 	}
 
 	w->wowlan_enabled = true;
