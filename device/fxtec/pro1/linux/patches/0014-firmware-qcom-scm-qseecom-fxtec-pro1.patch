@@ -1,7 +1,7 @@
 diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
 --- a/drivers/firmware/qcom/qcom_scm.c
 +++ b/drivers/firmware/qcom/qcom_scm.c
-@@ -2016,23 +2016,52 @@
+@@ -2016,23 +2016,51 @@
   * looping until the call completes or fails. Shared by the regular and whitelist
   * app-send paths. Returns 0 on success or a negative SCM error.
   */
@@ -50,8 +50,7 @@ diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
 -						0x7000, qseecom_lst_ctx);
 +		if (cur_buf && qseecom_lst_cb)
 +			cb_ret = qseecom_lst_cb((u32)res->data, cur_buf,
-+						min_t(size_t, llen, 0x7000),
-+						qseecom_lst_ctx);
++						llen, qseecom_lst_ctx);
  		else
 -			pr_info("qseecom: lst[%d] no cb id=0x%llx\n",
 -				i, (unsigned long long)res->data);

@@ -40,7 +40,7 @@
 
 #define WV_LST_GPFS      0x7000
 #define WV_LST_RPMB      0x2000
-#define WV_LST_BUF       0x7000
+#define WV_LST_BUF       0x7e000
 
 static int g_bsg_fd = -1;
 
@@ -89,8 +89,8 @@ static void wv_copy_path(const uint8_t *p, char *out, size_t outsz)
 }
 
 /* ---- In-RAM GPFS object store (read-only seed from /mnt/persist) ---- */
-#define WV_GPFS_MAX_OBJ 32
-#define WV_GPFS_OBJ_SZ  16384
+#define WV_GPFS_MAX_OBJ 16
+#define WV_GPFS_OBJ_SZ  0x80000
 
 struct wv_gpfs_obj {
 	int used;
@@ -289,7 +289,7 @@ static void wv_handle_gpfs(const uint8_t *req, uint8_t *rsp)
 		pthread_mutex_lock(&g_wv_obj_lock);
 		o = wv_gpfs_find(path);
 		if (!o) {
-			uint8_t tmp[WV_GPFS_OBJ_SZ];
+			static uint8_t tmp[WV_GPFS_OBJ_SZ];
 			uint32_t tl = 0;
 			if (wv_gpfs_load_persist(path, tmp, sizeof(tmp), &tl) == 0) {
 				o = wv_gpfs_get_or_create(path);
@@ -329,6 +329,8 @@ static void wv_handle_gpfs(const uint8_t *req, uint8_t *rsp)
 		int32_t err = 0;
 
 		if (cnt > WV_LST_BUF - 0x110) {
+			WV_DBG("  write too large cnt=%u max=%u\n",
+			       cnt, (uint32_t)(WV_LST_BUF - 0x110));
 			err = 22;
 			cnt = 0;
 		}
@@ -336,7 +338,7 @@ static void wv_handle_gpfs(const uint8_t *req, uint8_t *rsp)
 		if (!err) {
 			o = wv_gpfs_find(path);
 			if (!o) {
-				uint8_t tmp[WV_GPFS_OBJ_SZ];
+				static uint8_t tmp[WV_GPFS_OBJ_SZ];
 				uint32_t tl = 0;
 				if (wv_gpfs_load_persist(path, tmp, sizeof(tmp),
 							 &tl) == 0) {
@@ -664,11 +666,13 @@ static void wv_handle_rpmb(const uint8_t *req, uint8_t *rsp)
 				const uint8_t *fr = req + off + i * 512;
 				uint16_t addr = ((uint16_t)fr[504] << 8) |
 						fr[505];
-				if (addr != 0xb8) {
+				int allow_fp = getenv("WV_ALLOW_FP_RPMB") &&
+					strcmp(getenv("WV_ALLOW_FP_RPMB"), "0") != 0;
+				if (addr != 0xb8 && !(allow_fp && addr == 0x98)) {
 					ok = 0;
 					fprintf(stderr,
-						"qcom-supplicant: refusing RPMB write to addr %#x (only _Alt @0xb8 allowed)\n",
-						addr);
+						"qcom-supplicant: refusing RPMB write to addr %#x (only _Alt @0xb8 allowed%s)\n",
+						addr, allow_fp ? " + FP @0x98" : "");
 					break;
 				}
 			}

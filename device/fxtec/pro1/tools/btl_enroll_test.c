@@ -211,7 +211,9 @@ int main(int argc, char **argv)
 					memset(req, 0, sizeof(req)); memset(rsp, 0, sizeof(rsp));
 					req[0] = 1; req[1] = 0xc9;
 					ret = qsend(&sess, req, 64, rsp, 64);
-					printf(" -> IDENTIFY ret=%d st=%u r4=%u matched_fid=%u", ret, rsp[2], rsp[4], rsp[5]);
+					printf(" -> IDENTIFY ret=%d st=%u rsp=[%u %u %u %u %u %u %u %u]",
+					       ret, rsp[2], rsp[3], rsp[4], rsp[5], rsp[6],
+					       rsp[7], rsp[8], rsp[9], rsp[10]);
 				}
 				printf("\n");
 				usleep(350000);

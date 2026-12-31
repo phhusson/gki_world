@@ -46,7 +46,7 @@ static inline void fpc1020_tee_clk_disable(void)
 
 #define QSEECOM_MAX_IMG_SIZE	(8 * 1024 * 1024)
 #define QSEECOM_MAX_MSG_SIZE	(256 * 1024)
-#define QSEECOM_LST_BUF_SIZE	0x7000
+#define QSEECOM_LST_BUF_SIZE	0x7e000
 #define QSEECOM_LST_FS		0x000a
 #define QSEECOM_LST_FS_SB	0x5000
 #define QSEECOM_LST_RPMB	0x2000
