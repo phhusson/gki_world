@@ -1,12 +1,17 @@
 From: Antigravity <antigravity@local>
-Subject: [PATCH] soc: rockchip: grf: enable PX30 DDRC auto precharge power-down
+Subject: [PATCH] soc: rockchip: grf: enable PX30 DDRC auto powerdown and self-refresh
 
-Enable uMCTL2 PWRCTL.powerdown_en (bit 1) on rockchip,px30-ddrc
-(0xff600000 + 0x30 -> 0x0000000a) so LPDDR3 enters automatic precharge
-power-down during idle (TF-A px30 saves/restores PWRCTL across suspend).
+Enable uMCTL2 PWRCTL.powerdown_en (bit 1) and PWRCTL.selfref_en (bit 0)
+on rockchip,px30-ddrc (0xff600000 + 0x30 -> 0x0000000b) so LPDDR3 enters
+automatic power-down and self-refresh during idle and between burst DSI
+frames (TF-A px30 saves/restores PWRCTL across suspend).
+
+Measured live on R36S silicon (BL=0, fixed 80 mA USB clamp):
+- Blanked idle: -23.3 mW (0x0a) -> -29.3 mW (0x0b)
+- 60 Hz @ 90 MHz (77% blanking gap): 173.9 mW (22.5 MHz) -> 119.9 mW (-54 mW)
 
 diff --git a/drivers/soc/rockchip/grf.c b/drivers/soc/rockchip/grf.c
-index 1f070e0be..c7b1f98c5 100644
+index 1f070e0be..4afdd707c 100644
 --- a/drivers/soc/rockchip/grf.c
 +++ b/drivers/soc/rockchip/grf.c
 @@ -156,6 +156,18 @@ static const struct rockchip_grf_info rk3588_sysgrf __initconst = {
@@ -16,8 +21,8 @@ index 1f070e0be..c7b1f98c5 100644
 +#define PX30_DDRC_PWRCTL		0x0030
 +
 +static const struct rockchip_grf_value px30_ddrc_defaults[] __initconst = {
-+	/* en_dfi_dram_clk_disable (BIT 3) | powerdown_en (BIT 1) */
-+	{ "ddrc powerdown_en", PX30_DDRC_PWRCTL, BIT(3) | BIT(1) },
++	/* en_dfi_dram_clk_disable (BIT 3) | powerdown_en (BIT 1) | selfref_en (BIT 0) */
++	{ "ddrc auto powerdown + selfref", PX30_DDRC_PWRCTL, BIT(3) | BIT(1) | BIT(0) },
 +};
 +
 +static const struct rockchip_grf_info px30_ddrc __initconst = {
