@@ -1,0 +1,40 @@
+From: Antigravity <antigravity@local>
+Subject: [PATCH] soc: rockchip: grf: enable PX30 DDRC auto precharge power-down
+
+Enable uMCTL2 PWRCTL.powerdown_en (bit 1) on rockchip,px30-ddrc
+(0xff600000 + 0x30 -> 0x0000000a) so LPDDR3 enters automatic precharge
+power-down during idle (TF-A px30 saves/restores PWRCTL across suspend).
+
+diff --git a/drivers/soc/rockchip/grf.c b/drivers/soc/rockchip/grf.c
+index 1f070e0be..c7b1f98c5 100644
+--- a/drivers/soc/rockchip/grf.c
++++ b/drivers/soc/rockchip/grf.c
+@@ -156,6 +156,18 @@ static const struct rockchip_grf_info rk3588_sysgrf __initconst = {
+ 	.num_values = ARRAY_SIZE(rk3588_defaults),
+ };
+ 
++#define PX30_DDRC_PWRCTL		0x0030
++
++static const struct rockchip_grf_value px30_ddrc_defaults[] __initconst = {
++	/* en_dfi_dram_clk_disable (BIT 3) | powerdown_en (BIT 1) */
++	{ "ddrc powerdown_en", PX30_DDRC_PWRCTL, BIT(3) | BIT(1) },
++};
++
++static const struct rockchip_grf_info px30_ddrc __initconst = {
++	.values = px30_ddrc_defaults,
++	.num_values = ARRAY_SIZE(px30_ddrc_defaults),
++};
++
+ static const struct of_device_id rockchip_grf_dt_match[] __initconst = {
+ 	{
+ 		.compatible = "rockchip,rk3036-grf",
+@@ -190,6 +202,9 @@ static const struct of_device_id rockchip_grf_dt_match[] __initconst = {
+ 	}, {
+ 		.compatible = "rockchip,rk3588-sys-grf",
+ 		.data = (void *)&rk3588_sysgrf,
++	}, {
++		.compatible = "rockchip,px30-ddrc",
++		.data = (void *)&px30_ddrc,
+ 	},
+ 	{ /* sentinel */ },
+ };

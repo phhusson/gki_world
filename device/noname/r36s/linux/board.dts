@@ -148,6 +148,11 @@
 		rockchip,pmu = <&pmugrf>;
 	};
 
+	ddrc: memory-controller@ff600000 {
+		compatible = "rockchip,px30-ddrc", "syscon";
+		reg = <0x0 0xff600000 0x0 0x1000>;
+	};
+
 	gpio_leds: gpio-leds {
 		compatible = "gpio-leds";
 		pinctrl-names = "default";
@@ -281,7 +286,7 @@
 		io-channels = <&saradc 2>;
 		io-channel-names = "buttons";
 		keyup-threshold-microvolt = <1800000>;
-		poll-interval = <50>;
+		poll-interval = <100>;
 		autorepeat;
 
 		button-vol-up {
@@ -417,12 +422,10 @@
 };
 
 &cru {
-	assigned-clocks = <&cru PLL_NPLL>,
-		<&cru ACLK_BUS_PRE>, <&cru ACLK_PERI_PRE>,
+	assigned-clocks = <&cru ACLK_BUS_PRE>, <&cru ACLK_PERI_PRE>,
 		<&cru HCLK_BUS_PRE>, <&cru HCLK_PERI_PRE>,
 		<&cru PCLK_BUS_PRE>, <&cru SCLK_GPU>;
-	assigned-clock-rates = <1188000000>,
-		<200000000>, <200000000>,
+	assigned-clock-rates = <200000000>, <200000000>,
 		<150000000>, <150000000>,
 		<100000000>, <200000000>;
 };
@@ -668,8 +671,6 @@
 				regulator-name = "vdd_1v5_dvp";
 				regulator-min-microvolt = <1500000>;
 				regulator-max-microvolt = <1500000>;
-				regulator-always-on;
-				regulator-boot-on;
 
 				regulator-state-mem {
 					regulator-off-in-suspend;

@@ -1,0 +1,123 @@
+From: Antigravity <antigravity@local>
+Subject: [PATCH] ASoC: rk817: gate codec MCLK and drop idle bias when audio is idle
+
+Gate rk817->mclk in set_bias_level() with idle_bias_on = 0 so clk_i2s1_out
+(100 MHz), clk_i2s1, and hclk_i2s1 power down cleanly when no audio stream
+is active.
+
+diff --git a/sound/soc/codecs/rk817_codec.c b/sound/soc/codecs/rk817_codec.c
+index 3c9957b00..394f929b0 100644
+--- a/sound/soc/codecs/rk817_codec.c
++++ b/sound/soc/codecs/rk817_codec.c
+@@ -23,6 +23,7 @@ struct rk817_codec_priv {
+ 	struct clk *mclk;
+ 	unsigned int stereo_sysclk;
+ 	bool mic_in_differential;
++	bool mclk_enabled;
+ };
+ 
+ /*
+@@ -411,14 +412,47 @@ static struct snd_soc_dai_driver rk817_dai[] = {
+ 	},
+ };
+ 
++static int rk817_set_bias_level(struct snd_soc_component *component,
++				enum snd_soc_bias_level level)
++{
++	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
++	int ret;
++
++	switch (level) {
++	case SND_SOC_BIAS_ON:
++	case SND_SOC_BIAS_PREPARE:
++	case SND_SOC_BIAS_STANDBY:
++		if (!rk817->mclk_enabled) {
++			ret = clk_prepare_enable(rk817->mclk);
++			if (ret < 0)
++				return ret;
++			rk817->mclk_enabled = true;
++		}
++		break;
++	case SND_SOC_BIAS_OFF:
++		if (rk817->mclk_enabled) {
++			clk_disable_unprepare(rk817->mclk);
++			rk817->mclk_enabled = false;
++		}
++		break;
++	}
++
++	return 0;
++}
++
+ static int rk817_probe(struct snd_soc_component *component)
+ {
+ 	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
+ 	struct rk808 *rk808 = dev_get_drvdata(component->dev->parent);
++	int ret;
+ 
+ 	snd_soc_component_init_regmap(component, rk808->regmap);
+ 	rk817->component = component;
+ 
++	ret = clk_prepare_enable(rk817->mclk);
++	if (ret < 0)
++		return ret;
++
+ 	snd_soc_component_write(component, RK817_CODEC_DTOP_LPT_SRST, 0x40);
+ 
+ 	rk817_init(component);
+@@ -429,6 +463,8 @@ static int rk817_probe(struct snd_soc_component *component)
+ 
+ 	snd_soc_component_set_pll(component, 0, 0, 0, 0);
+ 
++	clk_disable_unprepare(rk817->mclk);
++
+ 	return 0;
+ }
+ 
+@@ -440,7 +476,8 @@ static void rk817_remove(struct snd_soc_component *component)
+ static const struct snd_soc_component_driver soc_codec_dev_rk817 = {
+ 	.probe = rk817_probe,
+ 	.remove = rk817_remove,
+-	.idle_bias_on = 1,
++	.set_bias_level = rk817_set_bias_level,
++	.idle_bias_on = 0,
+ 	.use_pmdown_time = 1,
+ 	.endianness = 1,
+ 	.controls = rk817_volume_controls,
+@@ -494,25 +531,16 @@ static int rk817_platform_probe(struct platform_device *pdev)
+ 		goto err_;
+ 	}
+ 
+-	ret = clk_prepare_enable(rk817_codec_data->mclk);
+-	if (ret < 0) {
+-		dev_err(&pdev->dev, "%s() clock prepare error %d\n",
+-			__func__, ret);
+-		goto err_;
+-	}
+-
+ 	ret = devm_snd_soc_register_component(&pdev->dev, &soc_codec_dev_rk817,
+ 					      rk817_dai, ARRAY_SIZE(rk817_dai));
+ 	if (ret < 0) {
+ 		dev_err(&pdev->dev, "%s() register codec error %d\n",
+ 			__func__, ret);
+-		goto err_clk;
++		goto err_;
+ 	}
+ 
+ 	return 0;
+ 
+-err_clk:
+-	clk_disable_unprepare(rk817_codec_data->mclk);
+ err_:
+ 	return ret;
+ }
+@@ -521,7 +549,8 @@ static void rk817_platform_remove(struct platform_device *pdev)
+ {
+ 	struct rk817_codec_priv *rk817 = platform_get_drvdata(pdev);
+ 
+-	clk_disable_unprepare(rk817->mclk);
++	if (rk817->mclk_enabled)
++		clk_disable_unprepare(rk817->mclk);
+ }
+ 
+ static struct platform_driver rk817_codec_driver = {
