@@ -826,14 +826,15 @@ static void analyze_window(const int16_t *raw_iq, int nsnaps,
 						}
 					}
 				}
-				if (verbose) {
-					printf("    [LTE] snap=%3d rho=%.3f CP=%.2f fc=%.4f MHz (EARFCN %d, cfo=%+.1f kHz) N2=%d pos=%d",
-					       s, best_r, cp, fc_meas, earfcn, cfo_khz, best_lte_n2, best_pos);
-					if (sr.valid)
-						printf(" | SSS(%ds): PCI=%d sf=%d z=%.1fσ",
-						       sr.n_samples, sr.pci, sr.sf, sr.zscore);
-					printf("\n");
-				}
+					if (verbose) {
+						printf("    [LTE] snap=%3d rho=%.3f CP=%.2f fc=%.4f MHz (EARFCN %d, cfo=%+.1f kHz) N2=%d pos=%d",
+						       s, best_r, cp, fc_meas, earfcn, cfo_khz, best_lte_n2, best_pos);
+						if (sr.valid)
+							printf(" | SSS(%ds): PCI=%d sf=%d z=%.1fσ",
+							       sr.n_samples, sr.pci, sr.sf, sr.zscore);
+						printf("\n");
+						fflush(stdout);
+					}
 			}
 		}
 
@@ -900,6 +901,7 @@ static void analyze_window(const int16_t *raw_iq, int nsnaps,
 					printf("    [5G NR PSS] snap=%3d rho=%.3f CP=%.2f GSCN=%d (%.2f MHz, cfo=%+.1f kHz) N2=%d pos=%d\n",
 					       s, best_r, cp, gscn_id[best_nr_g], gscn_mhz[best_nr_g],
 					       cfo, best_nr_n2, best_pos);
+					fflush(stdout);
 				}
 			}
 		}
@@ -1301,6 +1303,8 @@ static int cmd_scan(int fd, int do_b1, int do_b8, int nsnaps, int verbose)
 					fflush(stdout);
 					continue;
 				}
+				printf("TUNE B1 %.1f %.1f\n", flo, rssi);
+				fflush(stdout);
 				int got = capture_window(fd, 0x00000001, u, (int)llround(rssi),
 							 nsnaps, 2500, buf, &rssi);
 				if (got <= 0) {
@@ -1333,6 +1337,8 @@ static int cmd_scan(int fd, int do_b1, int do_b8, int nsnaps, int verbose)
 					fflush(stdout);
 					continue;
 				}
+				printf("TUNE B8 %.1f %.1f\n", flo, rssi);
+				fflush(stdout);
 				int got = capture_window(fd, 0x00000080, u, (int)llround(rssi),
 							 nsnaps, 2500, buf, &rssi);
 				if (got <= 0) {
