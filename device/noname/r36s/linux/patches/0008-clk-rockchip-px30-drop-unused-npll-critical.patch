@@ -1,18 +1,31 @@
 From: Antigravity <antigravity@local>
-Subject: [PATCH] clk: rockchip: px30: drop pll_npll from critical clocks
+Subject: [PATCH] clk: rockchip: px30: drop unused critical clocks
 
-Remove pll_npll (1.188 GHz) from px30_cru_critical_clocks so CCF can power
-down NPLL when VOP-little is unused.
+Remove pll_npll, aclk_gpu_niu, aclk_vi_niu, hclk_vi_niu, clk_uart2, and
+pclk_uart2 from px30_cru_critical_clocks so CCF can gate them off when
+their domains/peripherals are idle or unused.
 
 diff --git a/drivers/clk/rockchip/clk-px30.c b/drivers/clk/rockchip/clk-px30.c
-index caf7c0e6e..e7b7fa395 100644
+index caf7c0e6e..5847dc068 100644
 --- a/drivers/clk/rockchip/clk-px30.c
 +++ b/drivers/clk/rockchip/clk-px30.c
-@@ -992,7 +992,6 @@ static const char *const px30_cru_critical_clocks[] __initconst = {
+@@ -983,19 +983,13 @@ static const char *const px30_cru_critical_clocks[] __initconst = {
+ 	"hclk_bus_pre",
+ 	"aclk_peri_pre",
+ 	"hclk_peri_pre",
+-	"aclk_gpu_niu",
+ 	"pclk_top_pre",
+ 	"pclk_pmu_pre",
+ 	"hclk_usb_niu",
+ 	"pclk_vo_niu",
+ 	"aclk_vo_niu",
  	"hclk_vo_niu",
- 	"aclk_vi_niu",
- 	"hclk_vi_niu",
+-	"aclk_vi_niu",
+-	"hclk_vi_niu",
 -	"pll_npll",
  	"usb480m",
- 	"clk_uart2",
- 	"pclk_uart2",
+-	"clk_uart2",
+-	"pclk_uart2",
+ 	"pclk_usb_grf",
+ };
+ 

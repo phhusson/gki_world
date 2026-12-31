@@ -1,0 +1,71 @@
+From: Antigravity <antigravity@local>
+Subject: [PATCH] ASoC: rockchip: i2s: gate hclk in runtime PM
+
+Move i2s->hclk enable/disable into i2s_runtime_resume()/i2s_runtime_suspend()
+(and release the probe-time ref once registration completes) so hclk_i2s1
+(150 MHz) gates off when audio is idle.
+
+diff --git a/sound/soc/rockchip/rockchip_i2s.c b/sound/soc/rockchip/rockchip_i2s.c
+index 6b0d8eb5f..74d862af5 100644
+--- a/sound/soc/rockchip/rockchip_i2s.c
++++ b/sound/soc/rockchip/rockchip_i2s.c
+@@ -92,6 +92,7 @@ static int i2s_runtime_suspend(struct device *dev)
+ 
+ 	regcache_cache_only(i2s->regmap, true);
+ 	clk_disable_unprepare(i2s->mclk);
++	clk_disable_unprepare(i2s->hclk);
+ 
+ 	return 0;
+ }
+@@ -101,9 +102,16 @@ static int i2s_runtime_resume(struct device *dev)
+ 	struct rk_i2s_dev *i2s = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	ret = clk_prepare_enable(i2s->hclk);
++	if (ret) {
++		dev_err(i2s->dev, "hclock enable failed %d\n", ret);
++		return ret;
++	}
++
+ 	ret = clk_prepare_enable(i2s->mclk);
+ 	if (ret) {
+ 		dev_err(i2s->dev, "clock enable failed %d\n", ret);
++		clk_disable_unprepare(i2s->hclk);
+ 		return ret;
+ 	}
+ 
+@@ -111,8 +119,10 @@ static int i2s_runtime_resume(struct device *dev)
+ 	regcache_mark_dirty(i2s->regmap);
+ 
+ 	ret = regcache_sync(i2s->regmap);
+-	if (ret)
++	if (ret) {
+ 		clk_disable_unprepare(i2s->mclk);
++		clk_disable_unprepare(i2s->hclk);
++	}
+ 
+ 	return ret;
+ }
+@@ -838,6 +848,8 @@ static int rockchip_i2s_probe(struct platform_device *pdev)
+ 		goto err_suspend;
+ 	}
+ 
++	clk_disable_unprepare(i2s->hclk);
++
+ 	return 0;
+ 
+ err_suspend:
+@@ -852,13 +864,9 @@ static int rockchip_i2s_probe(struct platform_device *pdev)
+ 
+ static void rockchip_i2s_remove(struct platform_device *pdev)
+ {
+-	struct rk_i2s_dev *i2s = dev_get_drvdata(&pdev->dev);
+-
+ 	pm_runtime_disable(&pdev->dev);
+ 	if (!pm_runtime_status_suspended(&pdev->dev))
+ 		i2s_runtime_suspend(&pdev->dev);
+-
+-	clk_disable_unprepare(i2s->hclk);
+ }
+ 
+ static const struct dev_pm_ops rockchip_i2s_pm_ops = {
