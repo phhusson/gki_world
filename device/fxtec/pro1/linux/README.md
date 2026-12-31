@@ -591,6 +591,17 @@ Blocked / next:
     commands transmit while the DSI video engine is still active; zero
     `wait for video done timed out` / `-110` errors on `fb0` blank or
     `s2idle`.
+  - **PSCI OSI cluster power domains enabled**
+    (`0017-arm64-dts-qcom-msm8998-psci-osi-domains.patch` +
+    `CONFIG_QCOM_STATS=y`): `cpu_pd0..7` → `cluster_pd0`/`cluster_pd1`
+    with `cluster_sleep_0` (`arm,psci-suspend-param = <0x41000003>`)
+    alongside `cprh`. Verified live on `6.18.65`:
+    `CPUidle PSCI: Initialized CPU PM domain topology using OSI mode`,
+    `cluster0` `S0` `11010 ms` (`899` usages, `13` rejected), `cluster1`
+    `S0` `11521 ms` (`358` usages, `27` rejected). `qcom_stats` `vlow` /
+    `vmin` remain `Count: 0` (`vlow Client Votes: 0x87838b83`) pending a
+    SoC-level `system_pd` state and active clock/GDSC vote audit
+    (`usb_30_gdsc`, `lpass_core_gdsc`, `mdss`, `bimc_smmu`).
 
 ## Verified Venus video codec result
 
