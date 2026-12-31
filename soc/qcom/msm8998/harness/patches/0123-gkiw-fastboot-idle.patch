@@ -94,12 +94,13 @@ diff --git a/drivers/fastboot/fb_usb.c b/drivers/fastboot/fb_usb.c
  int fastboot_usb_run(int controller_index, void *buf_addr, u32 buf_size)
  {
  	struct udevice *udc;
-@@ -91,7 +95,8 @@
+@@ -91,8 +95,9 @@
  		if (gkiw_fastboot_countdown_expired()) {
  			puts("\rFastboot countdown expired; continuing.\n");
  			break;
  		}
  		gkiw_fastboot_poll();
 +		gkiw_board_fastboot_tick();
++		fastboot_usb_poll_timeout();
  		schedule();
  		dm_usb_gadget_handle_interrupts(udc);
