@@ -603,11 +603,6 @@ Blocked / next:
     `Count: 0` (`vlow Client Votes: 0x8b838b83`); active clocks with `fb0`
     blanked include `xo_board (7)`, `ln_bb_clk1 (2)`, `ln_bb_clk2 (1)`,
     `gcc_mss_*`, `gcc_usb30_sleep_clk`, and `gcc_blsp{1,2}_ahb_clk`.
-  - **`lpass_core_gdsc` set `VOTABLE`**
-    (`0018-clk-qcom-gcc-msm8998-lpass-core-gdsc-votable.patch`, matching
-    `gcc-msm8996.c`): drops immediately to `off-0` on boot instead of
-    being pinned `ALWAYS_ON`. (`usb_30_gdsc` must stay `PWRSTS_RET_ON`
-    because `PWRSTS_OFF_ON` breaks `dwc3-qcom-legacy` rebind.)
 
 ## Verified Venus video codec result
 
