@@ -59,8 +59,11 @@
 
 	battery: battery {
 		compatible = "simple-battery";
-		voltage-min-design-microvolt = <3300000>;
+		voltage-min-design-microvolt = <3120000>;
 		voltage-max-design-microvolt = <4400000>;
+		constant-charge-voltage-max-microvolt = <4400000>;
+		constant-charge-current-max-microamp = <2500000>;
+		charge-full-design-microamp-hours = <2530000>;
 	};
 
 	sound {
@@ -1341,6 +1344,7 @@
 				reg = <1>;
 
 				usb_1_qmpphy_usb_ss_in: endpoint {
+					remote-endpoint = <&usb_1_dwc3_ss>;
 				};
 			};
 
@@ -1356,20 +1360,34 @@
 };
 
 &usb_1 {
-	qcom,select-utmi-as-pipe-clk;
 	status = "okay";
 };
 
 &usb_1_dwc3 {
 	dr_mode = "otg";
 	usb-role-switch;
-	phys = <&usb_1_hsphy>;
-	phy-names = "usb2-phy";
-	maximum-speed = "high-speed";
+	phys = <&usb_1_hsphy>, <&usb_1_qmpphy QMP_USB43DP_USB3_PHY>;
+	phy-names = "usb2-phy", "usb3-phy";
+	maximum-speed = "super-speed";
 
-	port {
-		usb_1_dwc3_hs: endpoint {
-			remote-endpoint = <&pm660_typec_hs_in>;
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+
+			usb_1_dwc3_hs: endpoint {
+				remote-endpoint = <&pm660_typec_hs_in>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+
+			usb_1_dwc3_ss: endpoint {
+				remote-endpoint = <&usb_1_qmpphy_usb_ss_in>;
+			};
 		};
 	};
 };
@@ -1765,6 +1783,7 @@
 		interrupt-parent = <&tlmm>;
 		interrupts = <123 IRQ_TYPE_EDGE_FALLING>;
 		maxim,rsns-microohm = <5000>;
+		power-supplies = <&pm660_charger>;
 	};
 
 	haptic@5a {
@@ -1820,6 +1839,7 @@
 		interrupt-parent = <&tlmm>;
 		interrupts = <49 IRQ_TYPE_EDGE_FALLING>;
 		maxim,rsns-microohm = <5000>;
+		power-supplies = <&pm660_charger>;
 	};
 
 	speaker_amp: audio-codec@40 {

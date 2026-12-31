@@ -1,0 +1,102 @@
+diff --git a/board/qualcomm/gkiw-olson/gkiw-olson.c b/board/qualcomm/gkiw-olson/gkiw-olson.c
+--- a/board/qualcomm/gkiw-olson/gkiw-olson.c	2026-12-31 18:47:52.941087610 +0100
++++ b/board/qualcomm/gkiw-olson/gkiw-olson.c	2026-12-31 18:47:47.071243876 +0100
+@@ -82,11 +82,27 @@
+ #define PM660_CHGR_PID			0x10
+ #define PM660_CHGR_STATUS1		0x06
+ #define PM660_CHGR_STATUS1_MASK		GENMASK(2, 0)
++#define PM660_CHGR_ENABLE_CMD		0x42
++#define PM660_CHGR_ENABLE_BIT		BIT(0)
++#define PM660_CHGR_CFG2			0x51
++#define PM660_CHGR_INHIBIT_BIT		BIT(0)
++#define PM660_CHGR_FLOAT_VOLTAGE_CFG	0x70
++#define PM660_CHGR_FLOAT_VOLTAGE_4P395V	0x79
++#define PM660_CHGR_INHIBIT_CFG		0x74
++#define PM660_CHGR_INHIBIT_THRESH_MASK	GENMASK(1, 0)
+ #define PM660_CHGR_TRICKLE		0
+ #define PM660_CHGR_PRE			1
+ #define PM660_CHGR_FAST			2
+ #define PM660_CHGR_FULLON		3
+ #define PM660_CHGR_TAPER		4
++#define PM660_USBIN_PID			0x13
++#define PM660_USBIN_CMD_IL		0x40
++#define PM660_USBIN_SUSPEND_BIT		BIT(0)
++#define PM660_USBIN_ICL_OPTIONS		0x66
++#define PM660_USBIN_USB51_MODE_BIT	BIT(1)
++#define PM660_USBIN_MODE_CHG_BIT	BIT(0)
++#define PM660_USBIN_ICL_CFG		0x70
++#define PM660_USBIN_ICL_500MA		0x14
+ #define PM660_CHGR_MISC_PID		0x16
+ #define PM660_CHGR_POWER_PATH_STATUS	0x0b
+ #define PM660_CHGR_USE_USBIN		BIT(4)
+@@ -396,8 +412,70 @@
+ 					   CONFIG_SYS_MALLOC_LEN + SZ_32M);
+ }
+ 
++static void olson_charger_init(void)
++{
++#if CONFIG_IS_ENABLED(SPMI_MSM)
++	struct udevice *bus;
++	int v;
++
++	if (uclass_get_device(UCLASS_SPMI, 0, &bus))
++		return;
++
++	/* Clear USBIN suspend and honor USBIN_CURRENT_LIMIT_CFG. */
++	v = spmi_reg_read(bus, PM660_SPMI_USID, PM660_USBIN_PID,
++			  PM660_USBIN_CMD_IL);
++	if (v >= 0 && (v & PM660_USBIN_SUSPEND_BIT))
++		spmi_reg_write(bus, PM660_SPMI_USID, PM660_USBIN_PID,
++			       PM660_USBIN_CMD_IL,
++			       v & ~PM660_USBIN_SUSPEND_BIT);
++
++	v = spmi_reg_read(bus, PM660_SPMI_USID, PM660_USBIN_PID,
++			  PM660_USBIN_ICL_OPTIONS);
++	if (v >= 0)
++		spmi_reg_write(bus, PM660_SPMI_USID, PM660_USBIN_PID,
++			       PM660_USBIN_ICL_OPTIONS,
++			       v | PM660_USBIN_USB51_MODE_BIT |
++			       PM660_USBIN_MODE_CHG_BIT);
++
++	v = spmi_reg_read(bus, PM660_SPMI_USID, PM660_USBIN_PID,
++			  PM660_USBIN_ICL_CFG);
++	if (v >= 0 && v < PM660_USBIN_ICL_500MA)
++		spmi_reg_write(bus, PM660_SPMI_USID, PM660_USBIN_PID,
++			       PM660_USBIN_ICL_CFG, PM660_USBIN_ICL_500MA);
++
++	/*
++	 * Disable charger inhibit so both parallel batteries top up above
++	 * 4.095 V (stock threshold is 300 mV below 4.395 V float voltage).
++	 */
++	v = spmi_reg_read(bus, PM660_SPMI_USID, PM660_CHGR_PID,
++			  PM660_CHGR_CFG2);
++	if (v >= 0 && (v & PM660_CHGR_INHIBIT_BIT))
++		spmi_reg_write(bus, PM660_SPMI_USID, PM660_CHGR_PID,
++			       PM660_CHGR_CFG2, v & ~PM660_CHGR_INHIBIT_BIT);
++
++	v = spmi_reg_read(bus, PM660_SPMI_USID, PM660_CHGR_PID,
++			  PM660_CHGR_INHIBIT_CFG);
++	if (v >= 0 && (v & PM660_CHGR_INHIBIT_THRESH_MASK))
++		spmi_reg_write(bus, PM660_SPMI_USID, PM660_CHGR_PID,
++			       PM660_CHGR_INHIBIT_CFG,
++			       v & ~PM660_CHGR_INHIBIT_THRESH_MASK);
++
++	spmi_reg_write(bus, PM660_SPMI_USID, PM660_CHGR_PID,
++		       PM660_CHGR_FLOAT_VOLTAGE_CFG,
++		       PM660_CHGR_FLOAT_VOLTAGE_4P395V);
++
++	v = spmi_reg_read(bus, PM660_SPMI_USID, PM660_CHGR_PID,
++			  PM660_CHGR_ENABLE_CMD);
++	if (v >= 0)
++		spmi_reg_write(bus, PM660_SPMI_USID, PM660_CHGR_PID,
++			       PM660_CHGR_ENABLE_CMD,
++			       v | PM660_CHGR_ENABLE_BIT);
++#endif
++}
++
+ void qcom_late_init(void)
+ {
++	olson_charger_init();
+ #if CONFIG_IS_ENABLED(FASTBOOT)
+ 	phys_addr_t addr = CONFIG_FASTBOOT_BUF_ADDR;
+ 
