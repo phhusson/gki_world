@@ -57,8 +57,8 @@ static const struct mtk_gate mm_clks[] = {
 	GATE_MM0(CLK_MM_DISP_UFOE, "mm_disp_ufoe", "clk200m", 20),
 	GATE_MM0(CLK_MM_DISP_WDMA1, "mm_disp_wdma1", "clk200m", 23),
 	/* MM1 */
-	GATE_MM1(CLK_MM_DISP_PWM_MM, "mm_disp_pwm0mm", "clk200m", 0),
-	GATE_MM1(CLK_MM_DISP_PWM_26M, "mm_disp_pwm026m", "clk26m", 1),
+	GATE_MM1(CLK_MM_DISP_PWM_MM, "mm_disp_pwm0mm", "mm_sel", 0),
+	GATE_MM1(CLK_MM_DISP_PWM_26M, "mm_disp_pwm026m", "pwm_sel", 1),
 	GATE_MM1(CLK_MM_DSI_ENGINE, "mm_dsi0_engine", "clk200m", 2),
 	GATE_MM1(CLK_MM_DSI_DIGITAL, "mm_dsi0_digital", "clk200m", 3),
 	GATE_MM1(CLK_MM_DPI0_PIXEL, "mm_dpi_pixel", "clk200m", 4),
