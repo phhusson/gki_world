@@ -220,10 +220,16 @@ All four Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
   control (fixed busybox `awk` loop benchmark scales linearly: `2.410 s` @
   200 MHz -> `1.200 s` @ 400 MHz -> `0.600 s` @ 800 MHz -> `0.480 s` @ 1 GHz,
   exact 5.02x speedup; `186` state transitions recorded).
-- **Hardware Crypto & Hash**: `stm32-hash` (`a03c2000.hash`) and `stm32-cryp`
-  (`a03cb000.cryp`) probe cleanly with all 11 hardware selftests passing
-  (`sha1`, `hmac(sha1)`, `sha256`, `hmac(sha256)`, `ecb/cbc/ctr(aes)`,
-  `ecb/cbc(des)`, `ecb/cbc(des3_ede)`).
+- **Hardware Crypto & Hash (`HASH1` + `CRYP1` + `AF_ALG`)**: `stm32-hash`
+  (`a03c2000.hash`, fixed in `0033` from wrong `prcc_pclk 6 2` Secure `HASH0`
+  to `prcc_pclk 6 4` Non-Secure `HASH1`) and `stm32-cryp` (`a03cb000.cryp`,
+  synchronized in `0033` against ISSW SMC `PRCC6 BIT(1)` clock gating and
+  guarded against zero-length `memcpy_to_scatterwalk`) pass full NIST KAT
+  self-tests (`sha1`, `hmac(sha1)`, `sha256`, `hmac(sha256)`, `ecb/cbc/ctr(aes)`,
+  `gcm(aes)`, `ecb/cbc(des)`, `ecb/cbc(des3_ede)`) and 1,000-op concurrent
+  stress alongside `/dev/hwrng` and `trusted_ux500_tee` (84,901 `a03cb000.cryp`
+  IRQs, 0 errors). `AF_ALG` userspace throughput (1 MiB, 4 KiB chunks):
+  **4.44 MiB/s** `stm32-cbc-aes`, **3.42 MiB/s** `stm32-sha256`.
 - **RTCs**: `ab8500-rtc` (`rtc0`) and `rtc-pl031` (`rtc1`) both probe cleanly.
 - Verified live in `device/sony/kumquat/evidence/linux-6.18-gpu-cpufreq.txt`.
 
@@ -242,6 +248,19 @@ Cut 2.2 over `SDI1`) share a combo module:
   `sys_clk_out` for `cw1200_wlan` by booting CG2900 over `UART0`). Bringing
   `hci0` up powers on and boots CG2900, unblocking CW1200 RF channel switching
   and active scanning.
+- **Factory MAC & BD_ADDR Provisioning (Sony Trim Area NVMEM)**:
+  - `device/sony/kumquat/linux/patches/0007-nvmem-add-sony-trim-area-ro-provider.patch`
+    (`drivers/nvmem/sony-trim-area.c`, `CONFIG_NVMEM_SONY_TRIM_AREA=y`) reads
+    `/dev/mmcblk0p2` strictly read-only (`BLK_OPEN_READ`), parses valid Sony
+    Trim Area units (`magic 0x3bf8e9c1`, `flags 0xffffffff`), and exposes
+    factory WLAN MAC (unit `50000` / `0xc350`, byte-reversed to IEEE 802
+    MSB-first) and Bluetooth BD_ADDR (unit `50006` / `0xc356`, LSB-first
+    `bdaddr_t`) as root-only (`0400`) fixed NVMEM cells (`sony_ta`).
+  - `0034` wires `of_get_mac_address()` into `cw1200_sdio_probe()` and
+    `global/drivers/bluetooth/btcg2900/btcg2900.c` reads `nvmem-cells`
+    `"bd-address"` (both with `-EPROBE_DEFER` and fallback if TA is absent),
+    so `wlan0`/`phy*` and `hci0` boot directly with the device's factory Sony
+    addresses without userspace scripts.
 - **Bluetooth (`UART0` / `serial@80120000`, `btcg2900`)**:
   - `soc/stericsson/u8500/linux/patches/0011-bluetooth-add-stericsson-cg2900-serdev-driver.patch`
     adds a mainline `serdev` Bluetooth HCI H:4 driver (`drivers/bluetooth/btcg2900.c`)
@@ -407,12 +426,31 @@ The integrated ST-Ericsson/Renesas DB8500 cellular modem (loaded by S1Boot from
     `0x00`, including the U8500 `PN_PIPE` `SRC_OBJ_IDX = PIPE_HDL_IDX` rewrite
     for mainline `pep-gprs`), packet-oriented `/dev/rpc`, `/dev/modemaudio`,
     and `/dev/sec` char devices, and `NETLINK_SHRM` (protocol 20).
-- **ISSW TrustZone TEE (`0014-soc-ux500-add-u8500-shrm-and-issw-tee-drivers.patch`, `CONFIG_UX500_TEE=y`)**:
-  - Exposes `/dev/tee` bridging ST-Ericsson TEEC clients (`copsdaemon` /
-    `cops_ta.ssw`) to the DB8500 Public Boot ROM ISSW SMC bridge at
-    `0x90017300` (`ISSWAPI_EXECUTE_TA` / `ISSWAPI_CLOSE_TA`) with PAN-safe
-    `copy_from_user()`/`copy_to_user()` and `alloc_pages_exact()` lowmem
-    buffers.
+- **ISSW TrustZone TEE Subsystem, Hardware RNG & OTP-HUK Trusted Keys (`0030`–`0032`)**:
+  - `drivers/tee/ux500/` (`CONFIG_UX500_TEE=y`, `TEE_IMPL_ID_UX500=5`, `/dev/tee0`):
+    standard Linux TEE subsystem driver bridging userspace `TEE_IOC_*` clients
+    and in-kernel `tee_client_*` consumers to the DB8500 Public Boot ROM ISSW
+    SMC bridge at `0x90017300`, exposing `BASS_APP` hardware fuse metadata under
+    `/sys/class/tee/tee0/{product_id,product_config,avs_fuses}` and loading
+    signed TAs from `/lib/firmware/tee/<uuid>.ssw` or `MEMREF_INPUT`.
+  - `drivers/char/hw_random/ux500-tee-rng.c` (`CONFIG_HW_RANDOM_UX500_TEE=y`):
+    exposes DB8500 TrustZone hardware RNG via `COPS_TA` (`COPS_SERVICE_GET_CHALLENGE`)
+    as `/dev/hwrng` (~10.3 KiB/s, verified concurrently with modem boot and
+    hardware crypto).
+  - `security/keys/trusted-keys/trusted_ux500_tee.c` (`CONFIG_TRUSTED_KEYS_UX500_TEE=y`,
+    `CONFIG_ENCRYPTED_KEYS=y`): implements hardware-backed Linux `trusted` keys
+    (`"ux500-tee"`, `migratable=0`) deriving per-blob 256-bit KEKs inside
+    TrustZone via `COPS_SERVICE_BIND_DATA` (persistent silicon OTP HUK slot 2)
+    and wrapping keys with authenticated AES-256-GCM (`"UXT1"` format); verified
+    across 32/64/128 B keys, `encrypted` key chaining, tamper rejection, and
+    cross-reboot persistence.
+- **Open-Source Modem Daemons & Firmware Manifest**:
+  - `device/sony/kumquat/modem_daemons/` provides clean-room open-source
+    replacements for `tad`/`msa`/`copsdaemon` (`u8500-copsd`, `u8500-cspsad`,
+    `u8500-mld`) bundled into the initramfs by `build-linux.sh`.
+  - `device/sony/kumquat/firmware.yaml` lists all 36 SHA-256 verified firmware
+    and TA blobs extractable directly from stock `/system` and `/modemfs` via
+    `gkiw-install`.
 - **Live mobile data verification (`device/sony/kumquat/evidence/linux-6.18-modem.txt`)**:
   running stock `tad`, `msa`, and `copsdaemon` strictly against read-only
   `/system` and RAM copies of `/modemfs`, Trim Area, and `mmcblk0boot0` (zero
@@ -798,8 +836,7 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
 14. **`0014-soc-ux500-add-u8500-shrm-and-issw-tee-drivers.patch`**:
     Adds mainline `u8500_shrm.c` (`stericsson,u8500-shrm`: `shrm0` Phonet
     netdev with `PN_PIPE` `SRC_OBJ` rewrite, `/dev/rpc`, `/dev/modemaudio`,
-    `/dev/sec`, `NETLINK_SHRM`) and `ux500_tee.c` (`/dev/tee` bridging TEEC
-    clients to the DB8500 Public Boot ROM ISSW SMC bridge at `0x90017300`).
+    `/dev/sec`, `NETLINK_SHRM`).
 15. **`0015-power-supply-ab8500-chargalg-add-charge-behaviour-inhibit.patch`**:
     Exposes standard writable `POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR`
     (`auto` / `inhibit-charge`) on `ab8500_chargalg` to cleanly inhibit USB/AC
@@ -917,53 +954,28 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     of `xy_data` register `0x1B` (`tt_undef[0]`) for the Xperia U's 3
     capacitive navigation dots (`BIT(0)=KEY_BACK`, `BIT(1)=KEY_MENU`,
     `BIT(2)=KEY_HOME`).
-29. **CoreSight disabled in `board.dts`**:
+29. **`0030-tee-add-stericsson-u8500-issw-tee-driver.patch`**:
+    Adds the mainline Linux TEE subsystem driver `drivers/tee/ux500/`
+    (`TEE_IMPL_ID_UX500=5`, `/dev/tee0`, contiguous lowmem `tee_shm_pool`,
+    `BASS_APP` sysfs metadata, and in-kernel `tee_client_*` TA bus).
+30. **`0031-hwrng-add-ux500-tee-rng-driver.patch`**:
+    Adds `drivers/char/hw_random/ux500-tee-rng.c` exposing TrustZone hardware
+    entropy via `COPS_TA` `COPS_SERVICE_GET_CHALLENGE` as `/dev/hwrng`.
+31. **`0032-keys-trusted-add-ux500-tee-hardware-key-sealing.patch`**:
+    Adds `security/keys/trusted-keys/trusted_ux500_tee.c` implementing OTP-HUK
+    hardware-sealed Linux Trusted Keys (`"ux500-tee"`) over `COPS_SERVICE_BIND_DATA`.
+32. **`0033-crypto-ux500-fix-hash1-clock-and-cryp1-issw-sync.patch`**:
+    Fixes DB8500 `hash@a03c2000` (`HASH1`) clock from `prcc_pclk 6 2` (`HASH0`)
+    to `prcc_pclk 6 4` (`HASH1`), synchronizes `stm32-cryp` (`CRYP1`) against
+    ISSW SMC `PRCC6 BIT(1)` clock gating with clock restore, and guards
+    `stm32_cryp_irq_read_data()` against `!cryp->payload_out`.
+33. **`0034-wifi-cw1200-sdio-read-mac-address-from-of-nvmem.patch`**:
+    Reads permanent WLAN MAC via `of_get_mac_address()` in `cw1200_sdio_probe()`
+    with `-EPROBE_DEFER` support for NVMEM providers (paired with kumquat
+    `0007-nvmem-add-sony-trim-area-ro-provider.patch` and `btcg2900` NVMEM
+    `"bd-address"` support).
+34. **CoreSight disabled in `board.dts`**:
    `ptm@801ae000`, `ptm@801af000`, `funnel@801a6000`, `replicator`,
    `tpiu@80190000`, and `etb@801a4000` are TrustZone/JTAG-locked on retail
    Xperia U units and hang during `of_platform_default_populate()` AMBA ID
    probing if left enabled.
-30. **Zero-copy H.264 decode in Weston (`u8500-vdec` + in-kernel `u8500-b2r2` + `u8500_cm` ESRAM fix)**:
-    - `global/drivers/media/platform/u8500-b2r2/u8500_b2r2_kapi.h` and
-      `u8500-b2r2.c` export `u8500_b2r2_available()` and
-      `u8500_b2r2_convert_st12()` (with `schedule_delayed_work()` armed prior
-      to `b2r2_kick_aq1()`, `cancel_delayed_work_sync()` on completion, and
-      200 ms runtime PM autosuspend).
-    - `global/drivers/media/platform/u8500-vdec/u8500-vdec-drv.c` keeps SVA
-      DPB reference frames internally in `ST12` and hardware-converts output
-      frames directly into queued V4L2 `CAPTURE` DMABUF buffers via B2R2,
-      advertising `UYVY` (default when `u8500-b2r2` is bound), `XBGR32`
-      (`XR24`), `RGB565` (`RGBP`), and native `ST12`, with `step=2` frame
-      sizes for `H264`/linear formats (keeping `16` for `ST12`) so non-16-aligned
-      heights such as `1920x1080` negotiate cleanly in GStreamer.
-      `vdec_queue_setup()` reserves `40 MiB` (leaving room for the `OUTPUT`
-      queue and SVA scratch inside the `60 MiB` `vdec_dma_pool`).
-    - **Critical `u8500_cm` ESRAM / `DMA40-LCPA` overlap fix**
-      (`soc/stericsson/u8500/linux/nmf-cm/configuration.c`): moved
-      `U8500_ESRAM_CM_BASE` from `0x40010000` (`448 KiB`) to `0x40020000`
-      (`U8500_ESRAM_BANK1`, `384 KiB`, `0x40020000..0x4007FFFF`). Previously
-      `SVA` overwrote live `DMA40-LCPA` descriptors at `0x40010000..0x400107FF`,
-      freezing `IRQ 62` (`dma40`) and `IRQ 87` (`mmci-pl18x`) and deadlocking
-      `jbd2/mmcblk0p11-8` in `mmc_blk_rw_wait` (caught via `dmesg-ramoops-0`
-      from the `mlockall()` `kumquat-wdt` helper on standalone Debian).
-    - Verified live on `BX9030V0CX` (Debian 13 `trixie`, Weston 14.0.2,
-      Mesa 25.0.7 Lima, coupled `ApIdle` ON, dynamic `APE`/`DDR` OPP `auto`,
-      Mali `simple_ondemand`, stock GStreamer 1.26):
-      - Plain auto-negotiated
-        `gst-launch-1.0 filesrc ! h264parse ! v4l2h264dec ! waylandsink`
-        imports `video/x-raw(memory:DMABuf), format=DMA_DRM, drm-format=UYVY`
-        with zero capsfilter and zero errors:
-        - `480x848` High Profile L3.0 (90 frames): **`0.957 s` (~94.0 fps)**
-        - `848x480` High Profile L3.0 (90 frames): **`0.963 s` (~93.4 fps)**
-        - `1280x720` High Profile L3.1 (90 frames): **`2.097 s` (~42.9 fps)**;
-          5x back-to-back: `2.047 s, 2.106 s, 2.438 s, 2.104 s, 2.106 s`
-        - Live `weston-screenshooter` capture of `480x848` (`sync=true`)
-          confirmed crisp frame `32` (`00:00:01.067`) with exact colors and
-          zero artifacts; `720p` `UYVY` frame 0 luma vs ref:
-          `mean_abs_diff=0.000 max_diff=0`.
-      - `1920x1080` High Profile L4.0 (60 frames) -> `UYVY` -> `fakesink`:
-        **`2.990 s` (~20.1 fps)**, zero errors (`waylandsink` rejects
-        `1920x1080` `UYVY` `4147200 B` with `cannot have a wl_buffer` cleanly
-        without hanging). `u8500-b2r2` cleanly returns to `pm=suspended`.
-      - `TRY_FMT` on `/dev/video1` accepts `UYVY`, `XR24`, `RGBP`, and `ST12`;
-        stock `v4l2h264dec` auto-negotiates `UYVY` (`BGRx`/`RGB16` capsfilters
-        currently fail `h264parse` negotiation).

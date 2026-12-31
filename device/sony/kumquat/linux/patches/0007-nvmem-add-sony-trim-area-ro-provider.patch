@@ -7,7 +7,10 @@ the configured Sony Trim Area partition (e.g. mmcblk0p2), validates TA
 blocks (magic 0x3bf8e9c1, valid flag 0xffffffff), and exposes factory
 WLAN MAC (unit 50000 / 0xc350, byte-reversed to IEEE 802 MSB-first) and
 Bluetooth BD_ADDR (unit 50006 / 0xc356, LSB-first bdaddr_t order) as
-root-only fixed NVMEM cells without logging raw addresses.
+root-only fixed NVMEM cells without logging raw addresses. If the
+partition is unreadable or absent after 10 s, registers an empty NVMEM
+device returning -ENOENT so deferred WLAN/BT consumers gracefully fall
+back to default/random addresses.
 
 diff --git a/drivers/nvmem/Kconfig b/drivers/nvmem/Kconfig
 index 11b0987..c6599de 100644
@@ -42,10 +45,10 @@ index 70a4464..5fe433e 100644
  nvmem-qoriq-efuse-y			:= qoriq-efuse.o
 diff --git a/drivers/nvmem/sony-trim-area.c b/drivers/nvmem/sony-trim-area.c
 new file mode 100644
-index 0000000..cb88664
+index 0000000..bba3920
 --- /dev/null
 +++ b/drivers/nvmem/sony-trim-area.c
-@@ -0,0 +1,329 @@
+@@ -0,0 +1,361 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Read-only NVMEM provider for Sony Xperia Trim Area (TA) partitions.
@@ -86,12 +89,14 @@ index 0000000..cb88664
 +#define SONY_TA_OFF_WLAN_MAC	0U
 +#define SONY_TA_OFF_BT_BDADDR	6U
 +#define SONY_TA_NVMEM_SIZE	12U
++#define SONY_TA_FALLBACK_DELAY	(10 * HZ)
 +
 +struct sony_ta_nvmem {
 +	struct list_head node;
 +	struct device *dev;
 +	const char *bdev_name;
 +	struct work_struct load_work;
++	struct delayed_work fallback_work;
 +	dev_t devt;
 +	atomic_t scheduled;
 +	struct nvmem_device *nvmem;
@@ -177,68 +182,10 @@ index 0000000..cb88664
 +	}
 +}
 +
-+static void sony_ta_load_work(struct work_struct *work)
++static void sony_ta_register_nvmem(struct sony_ta_nvmem *priv)
 +{
-+	struct sony_ta_nvmem *priv =
-+		container_of(work, struct sony_ta_nvmem, load_work);
 +	struct nvmem_config cfg = { };
-+	struct file *bdev_file;
-+	struct address_space *mapping;
 +	struct nvmem_device *nvmem;
-+	loff_t bdev_size;
-+	size_t read_len, copied = 0;
-+	pgoff_t index = 0;
-+	u8 *buf;
-+
-+	bdev_file = bdev_file_open_by_dev(priv->devt, BLK_OPEN_READ, NULL, NULL);
-+	if (IS_ERR(bdev_file)) {
-+		dev_err(priv->dev, "failed to open %s read-only: %ld\n",
-+			priv->bdev_name, PTR_ERR(bdev_file));
-+		return;
-+	}
-+
-+	bdev_size = bdev_nr_bytes(file_bdev(bdev_file));
-+	read_len = min_t(loff_t, bdev_size, SONY_TA_MAX_SIZE);
-+	if (read_len < SONY_TA_BLOCK_SIZE) {
-+		dev_warn(priv->dev, "%s too small (%zu bytes)\n",
-+			 priv->bdev_name, read_len);
-+		bdev_fput(bdev_file);
-+		return;
-+	}
-+
-+	buf = vmalloc(read_len);
-+	if (!buf) {
-+		bdev_fput(bdev_file);
-+		return;
-+	}
-+
-+	mapping = bdev_file->f_mapping;
-+	while (copied < read_len) {
-+		struct page *page = read_mapping_page(mapping, index, NULL);
-+		size_t chunk = min_t(size_t, PAGE_SIZE, read_len - copied);
-+		void *kaddr;
-+
-+		if (IS_ERR(page)) {
-+			dev_err(priv->dev, "read error on %s at page %lu: %ld\n",
-+				priv->bdev_name, index, PTR_ERR(page));
-+			vfree(buf);
-+			bdev_fput(bdev_file);
-+			return;
-+		}
-+
-+		kaddr = kmap_local_page(page);
-+		memcpy(buf + copied, kaddr, chunk);
-+		kunmap_local(kaddr);
-+		put_page(page);
-+
-+		copied += chunk;
-+		index++;
-+	}
-+
-+	bdev_fput(bdev_file);
-+
-+	sony_ta_parse(priv, buf, read_len);
-+	vfree(buf);
 +
 +	cfg.dev = priv->dev;
 +	cfg.name = "sony-ta";
@@ -262,12 +209,94 @@ index 0000000..cb88664
 +		return;
 +	}
 +	priv->nvmem = nvmem;
++}
 +
-+	dev_info(priv->dev,
-+		 "loaded factory Trim Area from %s (wlan=%s bt=%s)\n",
-+		 priv->bdev_name,
-+		 priv->have_wlan ? "ok" : "missing",
-+		 priv->have_bt ? "ok" : "missing");
++static void sony_ta_fallback_work(struct work_struct *work)
++{
++	struct sony_ta_nvmem *priv =
++		container_of(to_delayed_work(work), struct sony_ta_nvmem,
++			     fallback_work);
++
++	if (atomic_xchg(&priv->scheduled, 1))
++		return;
++
++	dev_warn(priv->dev,
++		 "%s not found; registering empty Trim Area nvmem for fallback\n",
++		 priv->bdev_name);
++	sony_ta_register_nvmem(priv);
++}
++
++static void sony_ta_load_work(struct work_struct *work)
++{
++	struct sony_ta_nvmem *priv =
++		container_of(work, struct sony_ta_nvmem, load_work);
++	struct file *bdev_file;
++	struct address_space *mapping;
++	loff_t bdev_size;
++	size_t read_len, copied = 0;
++	pgoff_t index = 0;
++	u8 *buf;
++
++	cancel_delayed_work(&priv->fallback_work);
++
++	bdev_file = bdev_file_open_by_dev(priv->devt, BLK_OPEN_READ, NULL, NULL);
++	if (IS_ERR(bdev_file)) {
++		dev_err(priv->dev, "failed to open %s read-only: %ld\n",
++			priv->bdev_name, PTR_ERR(bdev_file));
++		goto out_register;
++	}
++
++	bdev_size = bdev_nr_bytes(file_bdev(bdev_file));
++	read_len = min_t(loff_t, bdev_size, SONY_TA_MAX_SIZE);
++	if (read_len < SONY_TA_BLOCK_SIZE) {
++		dev_warn(priv->dev, "%s too small (%zu bytes)\n",
++			 priv->bdev_name, read_len);
++		bdev_fput(bdev_file);
++		goto out_register;
++	}
++
++	buf = vmalloc(read_len);
++	if (!buf) {
++		bdev_fput(bdev_file);
++		goto out_register;
++	}
++
++	mapping = bdev_file->f_mapping;
++	while (copied < read_len) {
++		struct page *page = read_mapping_page(mapping, index, NULL);
++		size_t chunk = min_t(size_t, PAGE_SIZE, read_len - copied);
++		void *kaddr;
++
++		if (IS_ERR(page)) {
++			dev_err(priv->dev, "read error on %s at page %lu: %ld\n",
++				priv->bdev_name, index, PTR_ERR(page));
++			vfree(buf);
++			bdev_fput(bdev_file);
++			goto out_register;
++		}
++
++		kaddr = kmap_local_page(page);
++		memcpy(buf + copied, kaddr, chunk);
++		kunmap_local(kaddr);
++		put_page(page);
++
++		copied += chunk;
++		index++;
++	}
++
++	bdev_fput(bdev_file);
++
++	sony_ta_parse(priv, buf, read_len);
++	vfree(buf);
++
++out_register:
++	sony_ta_register_nvmem(priv);
++	if (priv->nvmem)
++		dev_info(priv->dev,
++			 "loaded factory Trim Area from %s (wlan=%s bt=%s)\n",
++			 priv->bdev_name,
++			 priv->have_wlan ? "ok" : "missing",
++			 priv->have_bt ? "ok" : "missing");
 +}
 +
 +static DEFINE_MUTEX(sony_ta_list_lock);
@@ -308,6 +337,7 @@ index 0000000..cb88664
 +
 +	priv->dev = &pdev->dev;
 +	INIT_WORK(&priv->load_work, sony_ta_load_work);
++	INIT_DELAYED_WORK(&priv->fallback_work, sony_ta_fallback_work);
 +
 +	ret = of_property_read_string(pdev->dev.of_node, "sony,block-device",
 +				      &priv->bdev_name);
@@ -333,6 +363,10 @@ index 0000000..cb88664
 +		mutex_unlock(&sony_ta_list_lock);
 +	}
 +
++	if (!atomic_read(&priv->scheduled))
++		schedule_delayed_work(&priv->fallback_work,
++				      SONY_TA_FALLBACK_DELAY);
++
 +	return 0;
 +}
 +
@@ -352,6 +386,7 @@ index 0000000..cb88664
 +	if (unreg)
 +		class_interface_unregister(&sony_ta_blk_intf);
 +
++	cancel_delayed_work_sync(&priv->fallback_work);
 +	cancel_work_sync(&priv->load_work);
 +	if (priv->nvmem)
 +		nvmem_unregister(priv->nvmem);

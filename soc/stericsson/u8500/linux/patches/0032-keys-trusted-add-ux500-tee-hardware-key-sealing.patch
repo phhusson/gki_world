@@ -22,6 +22,7 @@ DB8500 COPS Trusted Application (tee/cops_ta.ssw):
 
 Signed-off-by: gki_world <gki_world@localhost>
 ---
+
 diff --git a/include/keys/trusted_ux500_tee.h b/include/keys/trusted_ux500_tee.h
 new file mode 100644
 index 0000000..9618748
@@ -106,7 +107,7 @@ index 70041e9..63c0c89 100644
  #endif
 diff --git a/security/keys/trusted-keys/trusted_ux500_tee.c b/security/keys/trusted-keys/trusted_ux500_tee.c
 new file mode 100644
-index 0000000..cf1cfb8
+index 0000000..420975b
 --- /dev/null
 +++ b/security/keys/trusted-keys/trusted_ux500_tee.c
 @@ -0,0 +1,648 @@
@@ -524,8 +525,8 @@ index 0000000..cf1cfb8
 +	int rc;
 +
 +	/*
-+	 * Request synchronous CPU gcm(aes) so AEAD does not contend with the
-+	 * async hardware CRYP block shared with DB8500 ISSW TrustZone.
++	 * Use synchronous CPU gcm(aes) for small (32-128 B) key blobs to
++	 * avoid per-block hardware CRYP1 IRQ overhead (matching trusted_dcp.c).
 +	 */
 +	aead = crypto_alloc_aead("gcm(aes)", 0, CRYPTO_ALG_ASYNC);
 +	if (IS_ERR(aead))
