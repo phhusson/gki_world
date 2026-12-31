@@ -76,12 +76,17 @@ device/fxtec/pro1/linux/build-linux.sh
 #    .bootloader/build-msm8998-linux/boot-linux.img
 ```
 
-The script builds in its own worktree (`.kernel/pro1-v7.3.6`, or
-`KERNEL=/path/to/linux`).  It applies the SoC and device patches
-idempotently, merges the config fragments, builds the kernel and DTB, and
-packages a self-contained `boot-linux.img` with `gkiw-adbd`, `rmtfs`,
-`tqftpserv`, and the WCN3990/MSS firmware from
-`.bootloader/pro1-initramfs.cpio.gz`.
+The script builds in its own worktree (`.kernel/pro1-6.18`, from
+`.kernel/linux-6.18.y`, or `KERNEL=/path/to/linux`).  It applies the shared
+`soc/qcom/linux/patches/0008-firmware-qcom-scm-qseecom-transport.patch` plus
+the SoC and device patches idempotently, copies
+`global/drivers/iio/common/qcom_smgr` and
+`global/drivers/interconnect/qcom/msm8998/msm8998.c` in-tree, builds the 8
+out-of-tree `.ko` modules (`qseecom.ko` + 7 Pro1 drivers from
+`global/drivers/`), merges the config fragments, builds the kernel and DTB,
+and packages a self-contained `boot-linux.img` with `gkiw-adbd`, `rmtfs`,
+`tqftpserv`, `/lib/modules/*.ko` (auto-loaded by `boot.sh`), and the
+WCN3990/MSS firmware from `.bootloader/pro1-initramfs.cpio.gz`.
 
 ## Recovery loop
 
@@ -521,25 +526,40 @@ Blocked / next:
 - **Persistent WiFi & Bluetooth MACs**: `wlan0` = `02:aa:eb:3e:a3:3a`
   (from `/dev/sda2` `persist/wlan_mac.bin`), `hci0` = `02:aa:eb:3e:a3:3b`
   (`wlan_mac + 1` via `gkiw-bt set-addr` / `MGMT_OP_SET_PUBLIC_ADDRESS`).
-- **Betterlife fingerprint sensor via QSEECom (`btlap64`)**:
-  `soc/qcom/msm8998/linux/patches/0025-firmware-qcom-scm-qseecom-app-load.patch`
-  exposes `/dev/qseecom` (`dma_alloc_coherent(..., GFP_DMA32)`).
-  [btl_ops_test.c](../tools/btl_ops_test.c) powers `tlmm 25`, resets
-  `tlmm 7`, monitors `tlmm 126` via GPIO v2 ioctl, loads
-  `vendor_a:/firmware/btlap64.{mdt,b00..b07}` (`app_id=131074`), and
-  verifies live QSEECom commands against `spi_5` (`spi_id=5, speed=8`):
-  - `SPI_PARAMS` (`0xe0`), `GET_CHIPID` (`0xd9` → **`0x5783`**),
-    `CHIP_PARAMS` (`0xdc`, 300-byte `btl_chip_parmas_t` from
-    `libBtlFpHal.so @ 0x381b8`), `INIT_DEV` (`0xd4`) — all `status=0`.
-  - `READ_REG` (`0xcf`): `r36=0x83`, `r37=0x57` (`0x5783`), `r31=0x6d`,
-    `r32=0x33`.
-  - `SET_CAPTURE_MODE` (`0xca`, `0`/`1`/`2`): `r28=0x02`, `r1c=0x00/01/02`,
-    `r10=0x10`; `ADJUST_DACP` (`0xd0`) → **`0x27`**.
-  - `CAPTURE_IMG` (`0xd1`) + `IMG_PREPROCESS` (`0xd2`): `status=0`,
-    `qua=100`, `area=0` (still constant on touch; next step is checking
-    `vendor_a` config XML and decoding `enrol`/`identify` opcodes).
-  - `SET_INT_MODE` (`0xcb`, `1`): `r28=0x01`, `r10=0x00`, `r21=0xc0`,
-    `r22=0x3f`; transitions `irq(126)` `0 → 1` (stays latched high).
+- **Betterlife `BF3582P` fingerprint sensor via mainline `/dev/tee0` (`btlap64`)**:
+  Uses the shared `soc/qcom/linux/patches/0008-firmware-qcom-scm-qseecom-transport.patch`
+  plus `device/fxtec/pro1/linux/patches/0014-firmware-qcom-scm-qseecom-fxtec-pro1.patch`
+  (`fxtec,pro1` allowlist, `GFP_DMA32` `app_start_buf`, and persistent
+  per-listener `GFP_DMA32` buffers with the `0x7000` cap lifted to `0x7e000`),
+  `global/drivers/tee/qseecom/qseecom.ko` (`/dev/tee0` + `/dev/teepriv0`,
+  `QSEECOM_LST_BUF_SIZE=0x7e000`), and `global/drivers/tee/qseecom/qcom_supplicant.c`
+  (`WV_LST_BUF=0x7e000`, `WV_GPFS_OBJ_SZ=0x80000`, GPFS `cmd=0..3` with
+  `/persist/data/` normalization, opt-in `WV_ALLOW_FP_RPMB=1` for RPMB `0x98`).
+  - Registered QSEECom TA app name for `vendor_a:/firmware/btlap64` is **`"fingerprint"`**.
+  - Verified live on `6.18.65` with [btl_3582p_test.c](../tools/btl_3582p_test.c)
+    (`chip_id=0x5783`, `BF3582P`, `60×80` raw grayscale image) and
+    [btl_enroll_test.c](../tools/btl_enroll_test.c) (edge-triggered
+    `GPIO_V2_LINE_FLAG_EDGE_RISING` + `poll()` on `tlmm 126`):
+    - Full 14-sample enroll (`ENROL` `0xc7`, accepting `st=1` while `rem`
+      decrements `14 → 0`) → `END_ENROL(fid=121): ret=0 st=0 r5=121`.
+    - Encrypted template written via GPFS (`95,251 B` + `8,192 B` DB) and
+      committed to RPMB `0x98` (`wc=242/243`).
+    - Across a full reboot with `/tmp/fp_gpfs` restored:
+      `GET_FINGER_IDS: ret=0 st=0 count=1 fid[0]=121` and
+      `IDENTIFY(0xd8)` (`bl_ca_identify_b`, `rsp[5]`) matched **`fid=121`**!
+- **Adreno 540 GPU & fast `fb0` boot on `6.18.65`**:
+  - `soc/qcom/msm8998/linux/patches/0026-clk-qcom-gcc-msm8998-keep-gpu-bimc-snoc-clks.patch`
+    adds `CLK_IGNORE_UNUSED` to `gcc_gpu_bimc_gfx_src_clk` and
+    `gcc_gpu_snoc_dvm_gfx_clk`, fixing SoC resets on `5040000.iommu` / GPU wake.
+  - `soc/qcom/msm8998/linux/patches/0027-drm-msm-skip-load-gpu-for-in-kernel-clients.patch`
+    skips synchronous `load_gpu()` for fbdev clients (`fb0` ready in **`2.051s`** on `6.18.65`).
+  - Verified live: `SMMU_WAKE_OK`, raw `DRM_IOCTL_MSM_GEM_SUBMIT` `CP_MEM_WRITE`
+    (`dst=0xdeadbeef`), and Turnip/Vulkan.
+- **2ndstage dynamic framebuffer probe (`0121`)**:
+  `global/harness/2ndstage/patches/0121-gkiw-simplefb-qcom-sspp.patch` reads
+  live geometry from `qcom,mdp-base = <0x0c901000>` (`VIG0..3`, `RGB0..3`, `DMA0..3`);
+  verified live on Pro1:
+  `simplefb: qcom mdp@0xc901000 pipe+0x4000: 1080x2160 stride=4320 base=0x9d400000 (bpp=4)`.
 
 ## Verified Venus video codec result
 
