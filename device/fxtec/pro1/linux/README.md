@@ -591,17 +591,18 @@ Blocked / next:
     commands transmit while the DSI video engine is still active; zero
     `wait for video done timed out` / `-110` errors on `fb0` blank or
     `s2idle`.
-  - **PSCI OSI cluster power domains enabled**
+  - **PSCI OSI cluster + system power domains enabled**
     (`0017-arm64-dts-qcom-msm8998-psci-osi-domains.patch` +
     `CONFIG_QCOM_STATS=y`): `cpu_pd0..7` → `cluster_pd0`/`cluster_pd1`
-    with `cluster_sleep_0` (`arm,psci-suspend-param = <0x41000003>`)
-    alongside `cprh`. Verified live on `6.18.65`:
+    (`cluster_sleep_0`, `0x41000003`) → `system_pd` (`system_sleep_0`,
+    `0x42000003`) alongside `cprh`. Verified live on `6.18.65`:
     `CPUidle PSCI: Initialized CPU PM domain topology using OSI mode`,
-    `cluster0` `S0` `11010 ms` (`899` usages, `13` rejected), `cluster1`
-    `S0` `11521 ms` (`358` usages, `27` rejected). `qcom_stats` `vlow` /
-    `vmin` remain `Count: 0` (`vlow Client Votes: 0x87838b83`) pending a
-    SoC-level `system_pd` state and active clock/GDSC vote audit
-    (`usb_30_gdsc`, `lpass_core_gdsc`, `mdss`, `bimc_smmu`).
+    `cluster0` `S0` `1962 ms` (`144` usages, `2` rejected), `system_pd`
+    `S0` `6828 → 7920 ms` (`341 → 399` usages, `21 → 22` rejected across
+    a 6 s `s2idle` with `fb0` blanked). `qcom_stats` `vlow`/`vmin` remain
+    `Count: 0` (`vlow Client Votes: 0x8b838b83`); active clocks with `fb0`
+    blanked include `xo_board (7)`, `ln_bb_clk1 (2)`, `ln_bb_clk2 (1)`,
+    `gcc_mss_*`, `gcc_usb30_sleep_clk`, and `gcc_blsp{1,2}_ahb_clk`.
 
 ## Verified Venus video codec result
 
