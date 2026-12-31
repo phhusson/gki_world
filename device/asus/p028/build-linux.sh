@@ -51,6 +51,24 @@ else
 		"$KERNEL/drivers/soc/mediatek/Makefile"
 fi
 
+cp "$ROOT/soc/mediatek/mt8163/audio/mt8163-audio.c" \
+   "$KERNEL/drivers/soc/mediatek/"
+rm -f "$KERNEL/drivers/soc/mediatek/mt8163-mic.c"
+sed -i '/mt8163-mic/d' "$KERNEL/drivers/soc/mediatek/Makefile"
+if ! grep -q SND_MT8163_AUDIO "$KERNEL/drivers/soc/mediatek/Kconfig"; then
+	cat >> "$KERNEL/drivers/soc/mediatek/Kconfig" <<'EOF'
+
+config SND_MT8163_AUDIO
+	bool "MediaTek MT8163 AFE + MT6323 ALSA audio"
+	depends on ARCH_MEDIATEK && SND
+	select SND_PCM
+EOF
+fi
+if ! grep -q mt8163-audio "$KERNEL/drivers/soc/mediatek/Makefile"; then
+	echo 'obj-$(CONFIG_SND_MT8163_AUDIO) += mt8163-audio.o' \
+		>> "$KERNEL/drivers/soc/mediatek/Makefile"
+fi
+
 $KBUILD allnoconfig
 CONF_TMP=$(mktemp -d)
 "$KERNEL/scripts/kconfig/merge_config.sh" -m -O "$CONF_TMP" \
@@ -109,13 +127,6 @@ cp "$ROOT/soc/mediatek/mt8163/input/mt8163-kpd.c" \
 if ! grep -q mt8163-kpd "$KERNEL/drivers/input/keyboard/Makefile"; then
 	echo 'obj-$(CONFIG_INPUT_KEYBOARD) += mt8163-kpd.o' \
 		>> "$KERNEL/drivers/input/keyboard/Makefile"
-fi
-
-cp "$ROOT/soc/mediatek/mt8163/audio/mt8163-mic.c" \
-   "$KERNEL/drivers/soc/mediatek/"
-if ! grep -q mt8163-mic "$KERNEL/drivers/soc/mediatek/Makefile"; then
-	echo 'obj-$(CONFIG_ARCH_MEDIATEK) += mt8163-mic.o' \
-		>> "$KERNEL/drivers/soc/mediatek/Makefile"
 fi
 
 cp "$ROOT/global/drivers/net/wireless/mediatek-consys"/mt6739-wifi*.c \
