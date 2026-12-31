@@ -123,3 +123,10 @@ sources:
       (HMAC-SHA256 with persistent silicon OTP HUK slot 2, ISSW 0x10000004),
       wrapping keys with synchronous CPU AES-256-GCM + authenticated "UXT1"
       header AAD, and generating symmetric keys via COPS_SERVICE_GET_CHALLENGE.
+0033-crypto-ux500-fix-hash1-clock-and-cryp1-issw-sync.patch
+    - Original gki_world fix: fixes DB8500 hash@a03c2000 (HASH1) PRCC6 clock
+      in ste-dbx5x0.dtsi from BIT(2) (Secure HASH0) to BIT(4) (Non-Secure
+      HASH1), adds CRYP1/ISSW SMC synchronization and PRCC6 bits 0..3 clock
+      restore in drivers/tee/ux500/core.c + drivers/crypto/stm32/stm32-cryp.c
+      so ISSW's PCKDIS on shared PRCC6 BIT(1) cannot gate off CRYP1 mid-op,
+      and guards stm32_cryp_irq_read_data() against !cryp->payload_out.

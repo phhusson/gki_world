@@ -1,0 +1,349 @@
+From: gki_world <gki_world@localhost>
+Subject: [PATCH] crypto: ux500: fix HASH1 PRCC6 clock and synchronize CRYP1 with ISSW TEE
+
+Fix two DB8500 hardware crypto bugs verified on NovaThor U8500 silicon:
+
+1. arch/arm/boot/dts/st/ste-dbx5x0.dtsi: hash@a03c2000 (HASH1) used
+   <&prcc_pclk 6 2> (BIT(2) = Secure HASH0) instead of <&prcc_pclk 6 4>
+   (BIT(4) = Non-Secure HASH1), causing stm32-sha1/sha256 to silently
+   return all-zero digests.
+2. drivers/tee/ux500/core.c + drivers/crypto/stm32/stm32-cryp.c:
+   DB8500 CRYP0 (Secure World ISSW) and CRYP1 (Normal World stm32-cryp)
+   share PRCC6 BIT(1) (p6_pclk1). ISSW enables PRCC6 bits 0..3 on SMC
+   entry and unconditionally clears them via PCKDIS on exit, gating off
+   CRYP1 mid-transfer or while runtime-active (causing dropped IMSC/CR
+   writes, 0-IRQ hangs in crypto_gcm_setkey, or spurious MISR_OUT
+   leading to a NULL dereference in memcpy_to_scatterwalk(nbytes=0)).
+   Serialize ISSW SMC calls against active CRYP1 operations, restore
+   PRCC6 bits 0..3 across every SMC call, and guard
+   stm32_cryp_irq_read_data() against !cryp->payload_out.
+
+diff --git a/arch/arm/boot/dts/st/ste-dbx5x0.dtsi b/arch/arm/boot/dts/st/ste-dbx5x0.dtsi
+index 2ed9d38..7f09128 100644
+--- a/arch/arm/boot/dts/st/ste-dbx5x0.dtsi
++++ b/arch/arm/boot/dts/st/ste-dbx5x0.dtsi
+@@ -1226,7 +1226,7 @@
+ 		hash@a03c2000 {
+ 			compatible = "stericsson,ux500-hash";
+ 			reg = <0xa03c2000 0x1000>;
+-			clocks = <&prcc_pclk 6 2>;
++			clocks = <&prcc_pclk 6 4>;
+ 			power-domains = <&pm_domains DOMAIN_VAPE>;
+ 		};
+ 	};
+diff --git a/drivers/crypto/stm32/stm32-cryp.c b/drivers/crypto/stm32/stm32-cryp.c
+index 5e82e8a..8268d92 100644
+--- a/drivers/crypto/stm32/stm32-cryp.c
++++ b/drivers/crypto/stm32/stm32-cryp.c
+@@ -25,6 +25,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/reset.h>
++#include <linux/soc/ux500/tee_sync.h>
+ #include <linux/string.h>
+ 
+ #define DRIVER_NAME             "stm32-cryp"
+@@ -153,6 +154,7 @@ enum stm32_dma_mode {
+ };
+ 
+ struct stm32_cryp_caps {
++	bool			is_ux500;
+ 	bool			aeads_support;
+ 	bool			linear_aes_key;
+ 	bool			kp_mode;
+@@ -228,6 +230,7 @@ struct stm32_cryp {
+ 
+ 	__be32                  last_ctr[4];
+ 	u32                     gcm_ctr;
++	bool                    tee_locked;
+ };
+ 
+ struct stm32_cryp_list {
+@@ -350,6 +353,22 @@ static inline void stm32_cryp_key_read_disable(struct stm32_cryp *cryp)
+ 		       cryp->regs + cryp->caps->cr);
+ }
+ 
++static inline void stm32_cryp_tee_lock(struct stm32_cryp *cryp)
++{
++	if (cryp->caps->is_ux500 && !cryp->tee_locked) {
++		ux500_tee_cryp_begin();
++		cryp->tee_locked = true;
++	}
++}
++
++static inline void stm32_cryp_tee_unlock(struct stm32_cryp *cryp)
++{
++	if (cryp->tee_locked) {
++		cryp->tee_locked = false;
++		ux500_tee_cryp_end();
++	}
++}
++
+ static void stm32_cryp_irq_read_data(struct stm32_cryp *cryp);
+ static void stm32_cryp_irq_write_data(struct stm32_cryp *cryp);
+ static void stm32_cryp_irq_write_gcmccm_header(struct stm32_cryp *cryp);
+@@ -745,6 +764,7 @@ static int stm32_cryp_hw_init(struct stm32_cryp *cryp)
+ 	int ret;
+ 	u32 cfg, hw_mode;
+ 
++	stm32_cryp_tee_lock(cryp);
+ 	pm_runtime_get_sync(cryp->dev);
+ 
+ 	/* Disable interrupt */
+@@ -769,8 +789,10 @@ static int stm32_cryp_hw_init(struct stm32_cryp *cryp)
+ 	}
+ 
+ 	hw_mode = stm32_cryp_get_hw_mode(cryp);
+-	if (hw_mode == CR_AES_UNKNOWN)
+-		return -EINVAL;
++	if (hw_mode == CR_AES_UNKNOWN) {
++		ret = -EINVAL;
++		goto err_unlock;
++	}
+ 
+ 	/* AES ECB/CBC decrypt: run key preparation first */
+ 	if (is_decrypt(cryp) &&
+@@ -792,7 +814,7 @@ static int stm32_cryp_hw_init(struct stm32_cryp *cryp)
+ 		ret = stm32_cryp_wait_busy(cryp);
+ 		if (ret) {
+ 			dev_err(cryp->dev, "Timeout (key preparation)\n");
+-			return ret;
++			goto err_unlock;
+ 		}
+ 
+ 		cfg |= hw_mode | CR_DEC_NOT_ENC;
+@@ -821,7 +843,7 @@ static int stm32_cryp_hw_init(struct stm32_cryp *cryp)
+ 			ret = stm32_cryp_gcm_init(cryp, cfg);
+ 
+ 		if (ret)
+-			return ret;
++			goto err_unlock;
+ 
+ 		break;
+ 
+@@ -840,6 +862,11 @@ static int stm32_cryp_hw_init(struct stm32_cryp *cryp)
+ 	stm32_cryp_enable(cryp);
+ 
+ 	return 0;
++
++err_unlock:
++	pm_runtime_put_autosuspend(cryp->dev);
++	stm32_cryp_tee_unlock(cryp);
++	return ret;
+ }
+ 
+ static void stm32_cryp_finish_req(struct stm32_cryp *cryp, int err)
+@@ -852,6 +879,7 @@ static void stm32_cryp_finish_req(struct stm32_cryp *cryp, int err)
+ 		stm32_cryp_get_iv(cryp);
+ 
+ 	pm_runtime_put_autosuspend(cryp->dev);
++	stm32_cryp_tee_unlock(cryp);
+ 
+ 	if (is_gcm(cryp) || is_ccm(cryp))
+ 		crypto_finalize_aead_request(cryp->engine, cryp->areq, err);
+@@ -1774,6 +1802,8 @@ static int stm32_cryp_cipher_one_req(struct crypto_engine *engine, void *areq)
+ 
+ 	if (ret == -ETIMEDOUT)
+ 		stm32_cryp_finish_req(cryp, ret);
++	else if (ret)
++		stm32_cryp_tee_unlock(cryp);
+ 
+ 	return ret;
+ }
+@@ -1921,6 +1951,11 @@ static void stm32_cryp_irq_read_data(struct stm32_cryp *cryp)
+ {
+ 	u32 block[AES_BLOCK_32];
+ 
++	if (unlikely(!cryp->payload_out)) {
++		dev_warn_ratelimited(cryp->dev, "No more output data expected\n");
++		return;
++	}
++
+ 	readsl(cryp->regs + cryp->caps->dout, block, cryp->hw_blocksize / sizeof(u32));
+ 	memcpy_to_scatterwalk(&cryp->out_walk, block, min_t(size_t, cryp->hw_blocksize,
+ 							    cryp->payload_out));
+@@ -2491,6 +2526,7 @@ static struct aead_engine_alg aead_algs[] = {
+ };
+ 
+ static const struct stm32_cryp_caps ux500_data = {
++	.is_ux500 = true,
+ 	.aeads_support = false,
+ 	.linear_aes_key = true,
+ 	.kp_mode = false,
+diff --git a/drivers/tee/ux500/core.c b/drivers/tee/ux500/core.c
+index e4bf1c3..7970786 100644
+--- a/drivers/tee/ux500/core.c
++++ b/drivers/tee/ux500/core.c
+@@ -24,18 +24,33 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
++#include <linux/soc/ux500/tee_sync.h>
++#include <linux/spinlock.h>
+ #include <linux/stdarg.h>
+ #include <linux/tee_core.h>
+ #include <linux/tee_drv.h>
+ #include <linux/types.h>
+ #include <linux/unaligned.h>
+ #include <linux/uuid.h>
++#include <linux/wait.h>
+ #include <linux/xarray.h>
+ 
+ #define U8500_BOOT_ROM_BASE		0x90000000
+ #define U8500_BOOT_ROM_SIZE		0x00020000
+ #define U8500_SEC_ROM_BRIDGE_OFF	0x00017300
+ 
++/*
++ * DB8500 Periph6 PRCC (0xa03cf000): ISSW enables bits 0..3 (RNG, CRYP0/1,
++ * HASH0, PKA) on entry and unconditionally clears them via PCKDIS on exit.
++ * CRYP1 (Normal World stm32-cryp) shares BIT(1) with CRYP0, so serialize
++ * against in-flight CRYP1 transfers and restore bits 0..3 after every SMC.
++ */
++#define U8500_PRCC6_BASE		0xa03cf000
++#define U8500_PRCC6_SIZE		SZ_4K
++#define U8500_PRCC_PCKEN		0x000
++#define U8500_PRCC_PCKSR		0x010
++#define U8500_PRCC6_ISSW_MASK		0x0000000fU
++
+ #define ISSWAPI_EXECUTE_TA		0x11000001U
+ #define ISSWAPI_CLOSE_TA		0x11000002U
+ #define SEC_ROM_NO_FLAG_MASK		0x0000U
+@@ -90,6 +105,7 @@ struct ux500_issw_op {
+ struct ux500_tee {
+ 	struct device *dev;
+ 	void __iomem *boot_rom_base;
++	void __iomem *prcc6_base;
+ 	struct mutex call_lock;	/* serializes SMC calls into ISSW */
+ 	struct tee_shm_pool *pool;
+ 	struct tee_device *teedev;
+@@ -128,19 +144,92 @@ struct ux500_tee_session {
+ 
+ static struct platform_device *ux500_tee_fallback_pdev;
+ 
++static DEFINE_SPINLOCK(ux500_cryp_sync_lock);
++static DECLARE_WAIT_QUEUE_HEAD(ux500_cryp_sync_wq);
++static unsigned int ux500_cryp_active;
++static bool ux500_tee_in_smc;
++
++void ux500_tee_cryp_begin(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&ux500_cryp_sync_lock, flags);
++	while (ux500_tee_in_smc) {
++		spin_unlock_irqrestore(&ux500_cryp_sync_lock, flags);
++		wait_event(ux500_cryp_sync_wq, !READ_ONCE(ux500_tee_in_smc));
++		spin_lock_irqsave(&ux500_cryp_sync_lock, flags);
++	}
++	ux500_cryp_active++;
++	spin_unlock_irqrestore(&ux500_cryp_sync_lock, flags);
++}
++EXPORT_SYMBOL_GPL(ux500_tee_cryp_begin);
++
++void ux500_tee_cryp_end(void)
++{
++	unsigned long flags;
++	bool wake = false;
++
++	spin_lock_irqsave(&ux500_cryp_sync_lock, flags);
++	if (ux500_cryp_active && --ux500_cryp_active == 0)
++		wake = true;
++	spin_unlock_irqrestore(&ux500_cryp_sync_lock, flags);
++
++	if (wake)
++		wake_up_all(&ux500_cryp_sync_wq);
++}
++EXPORT_SYMBOL_GPL(ux500_tee_cryp_end);
++
++static void ux500_tee_smc_enter(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&ux500_cryp_sync_lock, flags);
++	WRITE_ONCE(ux500_tee_in_smc, true);
++	while (ux500_cryp_active) {
++		spin_unlock_irqrestore(&ux500_cryp_sync_lock, flags);
++		wait_event(ux500_cryp_sync_wq, !READ_ONCE(ux500_cryp_active));
++		spin_lock_irqsave(&ux500_cryp_sync_lock, flags);
++	}
++	spin_unlock_irqrestore(&ux500_cryp_sync_lock, flags);
++}
++
++static void ux500_tee_smc_exit(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&ux500_cryp_sync_lock, flags);
++	WRITE_ONCE(ux500_tee_in_smc, false);
++	spin_unlock_irqrestore(&ux500_cryp_sync_lock, flags);
++	wake_up_all(&ux500_cryp_sync_wq);
++}
++
+ static noinline u32 call_sec_rom_bridge(struct ux500_tee *priv,
+ 					u32 service_id, u32 cfg, ...)
+ {
+ 	typedef u32 (*bridge_func)(u32, u32, va_list);
+ 	bridge_func fn = (bridge_func)((uintptr_t)priv->boot_rom_base +
+ 				       U8500_SEC_ROM_BRIDGE_OFF);
++	u32 saved_pcksr = 0;
+ 	va_list ap;
+ 	u32 ret;
+ 
++	ux500_tee_smc_enter();
++	if (priv->prcc6_base)
++		saved_pcksr = readl(priv->prcc6_base + U8500_PRCC_PCKSR) &
++			      U8500_PRCC6_ISSW_MASK;
++
+ 	va_start(ap, cfg);
+ 	ret = fn(service_id, cfg, ap);
+ 	va_end(ap);
+ 
++	if (priv->prcc6_base && saved_pcksr) {
++		writel(saved_pcksr, priv->prcc6_base + U8500_PRCC_PCKEN);
++		while ((readl(priv->prcc6_base + U8500_PRCC_PCKSR) &
++			saved_pcksr) != saved_pcksr)
++			cpu_relax();
++	}
++	ux500_tee_smc_exit();
++
+ 	return ret;
+ }
+ 
+@@ -758,6 +847,11 @@ static int ux500_tee_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 	}
+ 
++	priv->prcc6_base = devm_ioremap(&pdev->dev, U8500_PRCC6_BASE,
++					U8500_PRCC6_SIZE);
++	if (!priv->prcc6_base)
++		dev_warn(&pdev->dev, "failed to map PRCC6; CRYP1 clock restore disabled\n");
++
+ 	priv->pool = ux500_tee_create_shm_pool();
+ 	if (IS_ERR(priv->pool)) {
+ 		rc = PTR_ERR(priv->pool);
+diff --git a/include/linux/soc/ux500/tee_sync.h b/include/linux/soc/ux500/tee_sync.h
+new file mode 100644
+index 0000000..97f64e7
+--- /dev/null
++++ b/include/linux/soc/ux500/tee_sync.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_SOC_UX500_TEE_SYNC_H
++#define _LINUX_SOC_UX500_TEE_SYNC_H
++
++/*
++ * DB8500 CRYP0 (Secure World ISSW) and CRYP1 (Normal World Linux stm32-cryp)
++ * share the same PRCC6 PCLK gate bit (BIT(1)). ISSW unconditionally writes
++ * PRCC6 PCKDIS on exit from Secure World, so Normal World CRYP1 operations
++ * must not overlap with ISSW SMC calls and PRCC6 clocks must be restored
++ * across SMC transitions.
++ */
++#ifdef CONFIG_UX500_TEE
++void ux500_tee_cryp_begin(void);
++void ux500_tee_cryp_end(void);
++#else
++static inline void ux500_tee_cryp_begin(void) {}
++static inline void ux500_tee_cryp_end(void) {}
++#endif
++
++#endif /* _LINUX_SOC_UX500_TEE_SYNC_H */
