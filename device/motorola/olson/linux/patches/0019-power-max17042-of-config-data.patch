@@ -1,0 +1,69 @@
+diff --git a/drivers/power/supply/max17042_battery.c b/drivers/power/supply/max17042_battery.c
+index ad7e3b5b1..f06ea3f74 100644
+--- a/drivers/power/supply/max17042_battery.c
++++ b/drivers/power/supply/max17042_battery.c
+@@ -936,6 +936,64 @@ max17042_get_of_pdata(struct max17042_chip *chip)
+ 	if (of_property_read_s32(np, "maxim,over-volt", &pdata->vmax))
+ 		pdata->vmax = INT_MAX;
+ 
++	if (of_property_read_bool(np, "maxim,enable-por-init")) {
++		struct max17042_config_data *cfg;
++		u16 val16;
++
++		cfg = devm_kzalloc(dev, sizeof(*cfg), GFP_KERNEL);
++		if (!cfg)
++			return NULL;
++
++		if (!of_property_read_u16_array(np, "maxim,cell-char-tbl",
++						cfg->cell_char_tbl,
++						MAX17042_CHARACTERIZATION_DATA_SIZE)) {
++			if (!of_property_read_u16(np, "maxim,config", &val16))
++				cfg->config = val16;
++			if (!of_property_read_u16(np, "maxim,full-soc-thresh", &val16))
++				cfg->full_soc_thresh = val16;
++			if (!of_property_read_u16(np, "maxim,design-cap", &val16))
++				cfg->design_cap = val16;
++			if (!of_property_read_u16(np, "maxim,ichgt-term", &val16))
++				cfg->ichgt_term = val16;
++			if (!of_property_read_u16(np, "maxim,learn-cfg", &val16))
++				cfg->learn_cfg = val16;
++			if (!of_property_read_u16(np, "maxim,filter-cfg", &val16))
++				cfg->filter_cfg = val16;
++			if (!of_property_read_u16(np, "maxim,relax-cfg", &val16))
++				cfg->relax_cfg = val16;
++			if (!of_property_read_u16(np, "maxim,misc-cfg", &val16))
++				cfg->misc_cfg = val16;
++			if (!of_property_read_u16(np, "maxim,fullcap", &val16))
++				cfg->fullcap = val16;
++			if (!of_property_read_u16(np, "maxim,fullcapnom", &val16))
++				cfg->fullcapnom = val16;
++			if (!of_property_read_u16(np, "maxim,qrtbl00", &val16))
++				cfg->qrtbl00 = val16;
++			if (!of_property_read_u16(np, "maxim,qrtbl10", &val16))
++				cfg->qrtbl10 = val16;
++			if (!of_property_read_u16(np, "maxim,qrtbl20", &val16))
++				cfg->qrtbl20 = val16;
++			if (!of_property_read_u16(np, "maxim,qrtbl30", &val16))
++				cfg->qrtbl30 = val16;
++			if (!of_property_read_u16(np, "maxim,rcomp0", &val16))
++				cfg->rcomp0 = val16;
++			if (!of_property_read_u16(np, "maxim,tcompc0", &val16))
++				cfg->tcompc0 = val16;
++			if (!of_property_read_u16(np, "maxim,vempty", &val16))
++				cfg->vempty = val16;
++			if (!of_property_read_u16(np, "maxim,tgain", &val16))
++				cfg->tgain = val16;
++			if (!of_property_read_u16(np, "maxim,toff", &val16))
++				cfg->toff = val16;
++			if (!of_property_read_u16(np, "maxim,cgain", &val16))
++				cfg->cgain = val16;
++			if (!of_property_read_u16(np, "maxim,valrt-thresh", &val16))
++				cfg->valrt_thresh = val16;
++			pdata->config_data = cfg;
++			pdata->enable_por_init = true;
++		}
++	}
++
+ 	return pdata;
+ }
+ #endif
