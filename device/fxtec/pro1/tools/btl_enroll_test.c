@@ -209,11 +209,11 @@ int main(int argc, char **argv)
 				printf("  [ID %2d] cap pre_st=%d area=%u qua=%u dacp=0x%02x", i, pst, area, qua, dacp);
 				if (pst == 0 && area >= 20) {
 					memset(req, 0, sizeof(req)); memset(rsp, 0, sizeof(rsp));
-					req[0] = 1; req[1] = 0xc9;
+					req[0] = 1; req[1] = 0xd8; req[6] = 0; req[7] = 0;
 					ret = qsend(&sess, req, 64, rsp, 64);
-					printf(" -> IDENTIFY ret=%d st=%u rsp=[%u %u %u %u %u %u %u %u]",
-					       ret, rsp[2], rsp[3], rsp[4], rsp[5], rsp[6],
-					       rsp[7], rsp[8], rsp[9], rsp[10]);
+					printf(" -> IDENTIFY(0xd8) ret=%d st=%u fid=%u%s",
+					       ret, rsp[4], rsp[5],
+					       rsp[5] ? " MATCH!" : "");
 				}
 				printf("\n");
 				usleep(350000);
@@ -225,9 +225,11 @@ int main(int argc, char **argv)
 			int pst = capture_and_preprocess(&sess, irq, 0x32, 0x1e, &area, &qua, &dacp);
 			printf("  [%2d] cap pre_st=%d area=%u qua=%u dacp=0x%02x", i, pst, area, qua, dacp);
 			if (pst == 0 && area >= 20) {
-				uint32_t req[16] = {1, 0xc9, 0, 0, 0, 0, 0}, rsp[16] = {0};
+				uint32_t req[16] = {1, 0xd8, 0, 0, 0, 0, 0, 0}, rsp[16] = {0};
 				int ret = qsend(&sess, req, 64, rsp, 64);
-				printf(" -> IDENTIFY ret=%d st=%u r4=%u matched_fid=%u", ret, rsp[2], rsp[4], rsp[5]);
+				printf(" -> IDENTIFY(0xd8) ret=%d st=%u fid=%u%s",
+				       ret, rsp[4], rsp[5],
+				       rsp[5] ? " MATCH!" : "");
 			}
 			printf("\n");
 			usleep(350000);
