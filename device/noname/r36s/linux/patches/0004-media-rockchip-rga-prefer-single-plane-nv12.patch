@@ -1,0 +1,51 @@
+From: Antigravity <antigravity@local>
+Subject: [PATCH] media: rockchip: rga: fix zero-copy DMABUF import from Hantro VPU
+
+Two issues prevent zero-copy NV12 DMABUF import from Hantro VPU
+(rockchip,px30-vpu-dec) into Rockchip RGA2:
+
+1. Hantro exports single-plane NV12 DMABUFs. Advertising NV12M alongside
+   NV12 causes GStreamer v4l2convert to select 2-plane NM12 and reject
+   1-fd DMABUF imports ("Got 1 dmabuf but needed 2").
+2. Hantro appends hardware motion-vector storage after the NV12 pixels
+   in its capture DMABUFs, so the imported sg_table has more pages than
+   DIV_ROUND_UP(f->size, PAGE_SIZE). fill_descriptors() checked
+   (n_desc > max_desc) -- both an off-by-one overflow and a spurious
+   -EINVAL on oversized DMABUFs. Stop filling RGA MMU descriptors once
+   max_desc (covering f->size) is reached.
+
+diff --git a/drivers/media/platform/rockchip/rga/rga-buf.c b/drivers/media/platform/rockchip/rga/rga-buf.c
+index bb575873f..39876548a 100644
+--- a/drivers/media/platform/rockchip/rga/rga-buf.c
++++ b/drivers/media/platform/rockchip/rga/rga-buf.c
+@@ -26,8 +26,8 @@ static ssize_t fill_descriptors(struct rga_dma_desc *desc, size_t max_desc,
+ 	dma_addr_t addr;
+ 
+ 	for_each_sgtable_dma_page(sgt, &iter, 0) {
+-		if (n_desc > max_desc)
+-			return -EINVAL;
++		if (n_desc >= max_desc)
++			break;
+ 		addr = sg_page_iter_dma_address(&iter);
+ 		tmp->addr = lower_32_bits(addr);
+ 		tmp++;
+diff --git a/drivers/media/platform/rockchip/rga/rga.c b/drivers/media/platform/rockchip/rga/rga.c
+index f956f2fb2..262cc5f2c 100644
+--- a/drivers/media/platform/rockchip/rga/rga.c
++++ b/drivers/media/platform/rockchip/rga/rga.c
+@@ -284,15 +284,6 @@ static struct rga_fmt formats[] = {
+ 		.y_div = 2,
+ 		.x_div = 1,
+ 	},
+-	{
+-		.fourcc = V4L2_PIX_FMT_NV12M,
+-		.color_swap = RGA_COLOR_NONE_SWAP,
+-		.hw_format = RGA_COLOR_FMT_YUV420SP,
+-		.depth = 12,
+-		.uv_factor = 4,
+-		.y_div = 2,
+-		.x_div = 1,
+-	},
+ 	{
+ 		.fourcc = V4L2_PIX_FMT_NV16,
+ 		.color_swap = RGA_COLOR_NONE_SWAP,

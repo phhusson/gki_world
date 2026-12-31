@@ -18,6 +18,13 @@ Mainline Linux `6.18.67` bringup on the R36S handheld game console (Rockchip RK3
   - Verified live on Debian 13 (Mesa `25.0.7`):
     - **OpenGL ES 3.1 (`Panfrost`)**: `kmscube` locked **119.96 FPS** @ 120 Hz.
     - **Vulkan 1.0 (`PanVK`, `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`)**: direct zero-copy `DRM_FORMAT_MOD_LINEAR` dma-buf export → Rockchip VOP KMS scanout (`vkcube-kms`) at locked **119.95 FPS** (`640x480@120Hz`) and **240.13 FPS** (`640x480@240Hz`).
+- **Video Decode & 2D Scaling (`Hantro VPU` → `Rockchip RGA2` → `KMS`)**:
+  - **Hantro VPU** (`ff442000.video-codec`, `rockchip,px30-vpu` + `vpu_mmu`): built-in stateless V4L2 decoder (`/dev/video2`: H.264 / VP8 / MPEG-2) and JPEG encoder (`/dev/video1`).
+  - **Rockchip RGA2** (`ff480000.rga`, HW rev `0x04.00`, `/dev/video0`): 2D hardware scaler & CSC (`PX30_PD_VO`, 300 MHz `SCLK_RGA_CORE`/`ACLK_RGA`).
+  - [0004-media-rockchip-rga-prefer-single-plane-nv12.patch](linux/patches/0004-media-rockchip-rga-prefer-single-plane-nv12.patch) fixes zero-copy `NV12` DMABUF import from Hantro into RGA2 (single-plane `NV12` selection for GStreamer `v4l2convert` and fixing `fill_descriptors()` off-by-one/oversized `sg_table` rejection on Hantro capture buffers with trailing motion-vector storage).
+  - Verified live on Debian 13 (GStreamer `1.26.2`: `v4l2slh264dec ! v4l2convert output-io-mode=dmabuf-import capture-io-mode=dmabuf ! video/x-raw,width=640,height=480,format=BGRx ! kmssink`):
+    - Pure Hantro `1280×720` H.264 High decode: **175.4 FPS** (480 frames in 2.74 s).
+    - Full zero-copy `1280×720` H.264 → RGA2 `640×480 BGRx` → KMS: **60 fps** synced at **~4.4% CPU** with zero warnings, and **109.7 FPS** unlocked (480/480 Hantro VDPU IRQs + 480/480 RGA2 IRQs, VPU/RGA auto-suspend to `off-0` when idle).
 - **Thermal, DVFS & Cooling Zones**:
   - `&tsadc` (`thermal_zone0` `soc-thermal`, `thermal_zone1` `gpu-thermal`), CPUfreq `policy0` (`schedutil`, 7 OPPs `408..1296 MHz` on `vdd_arm` `950..1350 mV`), and passive cooling bindings (`cpufreq-cpu0` + `devfreq-ff400000.gpu`) live-verified via thermal emulation.
 - **Power Management (CPUidle, Suspend-to-RAM, Battery/Charger, Poweroff)**:
