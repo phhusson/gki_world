@@ -505,9 +505,9 @@ Working:
   - Verified live via PMI8998 regmap `0-03`: `STATUS1 (0xc00a)` and
     `EN_CTL1 (0xc046)` transition `0x00/0x00` → `0x82/0x80` during
     `FF_RUMBLE` playback and back to `0x00/0x00` on stop.
-  - Note: automated accelerometer validation is not yet possible because
-    the BMI160 is attached to SLPI (`SNS_SMGR`, service `256`, not yet
-    started without `sensors.qti` / `sns.reg`).
+  - Verified live via `qcom-smgr-accel` (`iio:device2`) on `6.18.65`:
+    `IDLE_PRE std=(0.0,0.0,0.0)`, `VIBRATE span=(25,0,0) std=(8.0,0.0,0.0)`,
+    `IDLE_PST std=(0.0,0.0,0.0)`.
 
 Blocked / next:
 
@@ -560,6 +560,15 @@ Blocked / next:
   live geometry from `qcom,mdp-base = <0x0c901000>` (`VIG0..3`, `RGB0..3`, `DMA0..3`);
   verified live on Pro1:
   `simplefb: qcom mdp@0xc901000 pipe+0x4000: 1080x2160 stride=4320 base=0x9d400000 (bpp=4)`.
+- **Camera end-to-end streaming on `6.18.65`** (all 3 sensors + `camss`
+  `csiphy* -> msm_csid0 -> msm_ispif0 -> msm_vfe0_rdi0 -> /dev/video0`,
+  OOT `.ko` modules, 3 frames each, zero timeouts/errors/SMMU faults):
+  - `s5k4h7 1-0010` (`msm_csiphy2`, `3024x2268 pgAA`, `8582112 B`):
+    `nz=99.9%`, `min=0 max=255 mean=45.11–45.15 std=59.07–59.17`.
+  - `imx363 0-0010` (`msm_csiphy0`, `4032x3024 pRAA`, `15240960 B`):
+    `nz=98.5–99.4%`, `min=0 max=255 mean=26.35–31.64 std=37.73–46.96`.
+  - `gc5025 1-0037` (`msm_csiphy1`, `2592x1944 pRAA`, `6298560 B`):
+    `nz=99.8–99.9%`, `min=0 max=255 mean=33.00–33.51 std=47.11–48.27`.
 
 ## Verified Venus video codec result
 
