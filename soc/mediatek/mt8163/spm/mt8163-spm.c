@@ -137,6 +137,7 @@ struct mt8163_spm {
 	void __iomem *pwrap_base;
 	void __iomem *mcucfg_base;
 	struct clk *scp_clk;
+	bool scp_clk_enabled;
 	int irq;
 
 	void *pcm_buf;
@@ -330,10 +331,34 @@ static int mt8163_spm_enter_dormant(struct mt8163_spm *spm)
 
 static int mt8163_spm_begin(suspend_state_t state)
 {
+	struct mt8163_spm *spm = g_spm;
+	int ret;
+
 	if (state != PM_SUSPEND_MEM)
 		return 0;
 
-	return mt8163_spm_load_firmware(g_spm);
+	ret = mt8163_spm_load_firmware(spm);
+	if (ret)
+		return ret;
+
+	if (spm->scp_clk && !spm->scp_clk_enabled) {
+		ret = clk_prepare_enable(spm->scp_clk);
+		if (ret)
+			return ret;
+		spm->scp_clk_enabled = true;
+	}
+
+	return 0;
+}
+
+static void mt8163_spm_end(void)
+{
+	struct mt8163_spm *spm = g_spm;
+
+	if (spm && spm->scp_clk_enabled) {
+		clk_disable_unprepare(spm->scp_clk);
+		spm->scp_clk_enabled = false;
+	}
 }
 
 static int mt8163_spm_enter(suspend_state_t state)
@@ -508,6 +533,7 @@ static const struct platform_suspend_ops mt8163_spm_suspend_ops = {
 	.valid = suspend_valid_only_mem,
 	.begin = mt8163_spm_begin,
 	.enter = mt8163_spm_enter,
+	.end = mt8163_spm_end,
 };
 
 static int mt8163_spm_status_show(struct seq_file *s, void *unused)
@@ -591,12 +617,12 @@ static int mt8163_spm_probe(struct platform_device *pdev)
 
 	/*
 	 * PCM suspend microcode accesses SCP/MD32 (0x10059034 / 0x100598xx).
-	 * Keep scp_sel enabled so those accesses never hang the bus.
+	 * Gate scp_sel (mpll) on only around deep suspend via begin/end.
 	 */
-	spm->scp_clk = devm_clk_get_optional_enabled(&pdev->dev, "scp");
+	spm->scp_clk = devm_clk_get_optional(&pdev->dev, "scp");
 	if (IS_ERR(spm->scp_clk))
 		return dev_err_probe(&pdev->dev, PTR_ERR(spm->scp_clk),
-				     "failed to enable scp clock\n");
+				     "failed to get scp clock\n");
 
 	spm->pcm_flags = SPM_FLAG_DEFAULT;
 	spm->wake_src = SPM_WAKE_SRC_DEFAULT;

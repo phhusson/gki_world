@@ -1,0 +1,75 @@
+From: gki_world <gki_world@local>
+Subject: [PATCH] drm/panfrost: add mediatek,mt8163-mali and unprepare clock on runtime suspend
+
+MediaTek MT8163 Mali-T720 clocks mfg_sel from mmpll (380 MHz), whose
+mtk_pll_ops powers down the PLL in .unprepare (not .disable).  Add a
+mediatek,mt8163-mali compatible with GPU_PM_RT and use
+clk_prepare_enable/clk_disable_unprepare in Panfrost's runtime PM
+callbacks so mmpll shuts down whenever the GPU is idle.
+---
+diff --git a/drivers/gpu/drm/panfrost/panfrost_device.c b/drivers/gpu/drm/panfrost/panfrost_device.c
+index 04bec2744..f40e9a04d 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_device.c
++++ b/drivers/gpu/drm/panfrost/panfrost_device.c
+@@ -418,12 +418,12 @@ static int panfrost_device_runtime_resume(struct device *dev)
+ 		if (ret)
+ 			return ret;
+ 
+-		ret = clk_enable(pfdev->clock);
++		ret = clk_prepare_enable(pfdev->clock);
+ 		if (ret)
+ 			goto err_clk;
+ 
+ 		if (pfdev->bus_clock) {
+-			ret = clk_enable(pfdev->bus_clock);
++			ret = clk_prepare_enable(pfdev->bus_clock);
+ 			if (ret)
+ 				goto err_bus_clk;
+ 		}
+@@ -436,7 +436,7 @@ static int panfrost_device_runtime_resume(struct device *dev)
+ 
+ err_bus_clk:
+ 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT))
+-		clk_disable(pfdev->clock);
++		clk_disable_unprepare(pfdev->clock);
+ err_clk:
+ 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT))
+ 		reset_control_assert(pfdev->rstc);
+@@ -458,9 +458,9 @@ static int panfrost_device_runtime_suspend(struct device *dev)
+ 
+ 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
+ 		if (pfdev->bus_clock)
+-			clk_disable(pfdev->bus_clock);
++			clk_disable_unprepare(pfdev->bus_clock);
+ 
+-		clk_disable(pfdev->clock);
++		clk_disable_unprepare(pfdev->clock);
+ 		reset_control_assert(pfdev->rstc);
+ 	}
+ 
+diff --git a/drivers/gpu/drm/panfrost/panfrost_drv.c b/drivers/gpu/drm/panfrost/panfrost_drv.c
+index 2d49edaa9..5e1cde852 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_drv.c
++++ b/drivers/gpu/drm/panfrost/panfrost_drv.c
+@@ -890,6 +890,13 @@ static const char * const mediatek_pm_domains[] = { "core0", "core1", "core2",
+  * coupled regulators instead.
+  */
+ static const char * const legacy_supplies[] = { "mali", "sram", NULL };
++static const struct panfrost_compatible mediatek_mt8163_data = {
++	.num_supplies = ARRAY_SIZE(default_supplies) - 1,
++	.supply_names = default_supplies,
++	.num_pm_domains = 1,
++	.pm_features = BIT(GPU_PM_RT),
++};
++
+ static const struct panfrost_compatible mediatek_mt8183_data = {
+ 	.num_supplies = ARRAY_SIZE(legacy_supplies) - 1,
+ 	.supply_names = legacy_supplies,
+@@ -957,6 +964,7 @@ static const struct of_device_id dt_match[] = {
+ 	{ .compatible = "arm,mali-t880", .data = &default_data, },
+ 	{ .compatible = "arm,mali-bifrost", .data = &default_data, },
+ 	{ .compatible = "arm,mali-valhall-jm", .data = &default_data, },
++	{ .compatible = "mediatek,mt8163-mali", .data = &mediatek_mt8163_data },
+ 	{ .compatible = "mediatek,mt8183-mali", .data = &mediatek_mt8183_data },
+ 	{ .compatible = "mediatek,mt8183b-mali", .data = &mediatek_mt8183_b_data },
+ 	{ .compatible = "mediatek,mt8186-mali", .data = &mediatek_mt8186_data },

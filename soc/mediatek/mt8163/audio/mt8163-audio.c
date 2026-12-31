@@ -1268,37 +1268,25 @@ static int mt8163_audio_probe(struct platform_device *pdev)
 	if (IS_ERR(aud->clk_intbus))
 		return PTR_ERR(aud->clk_intbus);
 
-	ret = clk_prepare_enable(aud->clk_infra);
-	if (ret)
-		return ret;
-	if (aud->clk_audio) {
-		ret = clk_prepare_enable(aud->clk_audio);
-		if (ret)
-			goto err_infra;
-	}
-	if (aud->clk_intbus) {
-		ret = clk_prepare_enable(aud->clk_intbus);
-		if (ret)
-			goto err_audio;
-	}
-
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
-		goto err_intbus;
+		return ret;
 
 	if (!dev->pm_domain) {
 		ret = mt8163_audio_spm_power_on(aud);
 		if (ret)
-			goto err_intbus;
+			return ret;
 	}
+
+	platform_set_drvdata(pdev, aud);
 
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
-		goto err_intbus;
+		return ret;
 
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret)
-		goto err_intbus;
+		return ret;
 
 	writel(0x00004000, aud->afe + AUDIO_TOP_CON0);
 	writel(0, aud->afe + AFE_IRQ_MCU_CON);
@@ -1310,12 +1298,12 @@ static int mt8163_audio_probe(struct platform_device *pdev)
 	ret = devm_request_irq(dev, aud->irq, mt8163_afe_irq, 0,
 			       dev_name(dev), aud);
 	if (ret)
-		goto err_intbus;
+		return ret;
 
 	ret = snd_card_new(dev, SNDRV_DEFAULT_IDX1, "mt8163audio",
 			   THIS_MODULE, 0, &card);
 	if (ret)
-		goto err_intbus;
+		return ret;
 
 	strscpy(card->driver, "mt8163-audio", sizeof(card->driver));
 	strscpy(card->shortname, "MT8163 Audio", sizeof(card->shortname));
@@ -1365,8 +1353,6 @@ static int mt8163_audio_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_card;
 
-	platform_set_drvdata(pdev, aud);
-
 	if (aud->jack_det_gpio)
 		schedule_delayed_work(&aud->jack_work, msecs_to_jiffies(200));
 
@@ -1378,8 +1364,29 @@ static int mt8163_audio_probe(struct platform_device *pdev)
 
 err_card:
 	snd_card_free(card);
-err_intbus:
-	clk_disable_unprepare(aud->clk_intbus);
+	return ret;
+}
+
+static int mt8163_audio_runtime_resume(struct device *dev)
+{
+	struct mt8163_audio *aud = dev_get_drvdata(dev);
+	int ret;
+
+	ret = clk_prepare_enable(aud->clk_infra);
+	if (ret)
+		return ret;
+	if (aud->clk_audio) {
+		ret = clk_prepare_enable(aud->clk_audio);
+		if (ret)
+			goto err_infra;
+	}
+	if (aud->clk_intbus) {
+		ret = clk_prepare_enable(aud->clk_intbus);
+		if (ret)
+			goto err_audio;
+	}
+	return 0;
+
 err_audio:
 	clk_disable_unprepare(aud->clk_audio);
 err_infra:
@@ -1387,17 +1394,32 @@ err_infra:
 	return ret;
 }
 
+static int mt8163_audio_runtime_suspend(struct device *dev)
+{
+	struct mt8163_audio *aud = dev_get_drvdata(dev);
+
+	clk_disable_unprepare(aud->clk_intbus);
+	clk_disable_unprepare(aud->clk_audio);
+	clk_disable_unprepare(aud->clk_infra);
+	return 0;
+}
+
+static const struct dev_pm_ops mt8163_audio_pm_ops = {
+	RUNTIME_PM_OPS(mt8163_audio_runtime_suspend,
+		       mt8163_audio_runtime_resume, NULL)
+};
+
 static void mt8163_audio_remove(struct platform_device *pdev)
 {
 	struct mt8163_audio *aud = platform_get_drvdata(pdev);
 
 	cancel_delayed_work_sync(&aud->jack_work);
-	mt8163_dl_teardown(aud);
-	mt8163_ul_teardown(aud);
+	if (pm_runtime_resume_and_get(&pdev->dev) == 0) {
+		mt8163_dl_teardown(aud);
+		mt8163_ul_teardown(aud);
+		pm_runtime_put_sync(&pdev->dev);
+	}
 	snd_card_free(aud->card);
-	clk_disable_unprepare(aud->clk_intbus);
-	clk_disable_unprepare(aud->clk_audio);
-	clk_disable_unprepare(aud->clk_infra);
 }
 
 static const struct of_device_id mt8163_audio_of_match[] = {
@@ -1412,6 +1434,7 @@ static struct platform_driver mt8163_audio_driver = {
 	.driver = {
 		.name = "mt8163-audio",
 		.of_match_table = mt8163_audio_of_match,
+		.pm = pm_ptr(&mt8163_audio_pm_ops),
 	},
 };
 module_platform_driver(mt8163_audio_driver);

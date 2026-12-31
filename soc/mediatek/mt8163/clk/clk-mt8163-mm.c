@@ -5,12 +5,19 @@
 
 #include <dt-bindings/clock/mt8163-clk.h>
 #include <linux/clk-provider.h>
+#include <linux/mfd/syscon.h>
 #include <linux/mod_devicetable.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/regmap.h>
 
 #include "clk-gate.h"
 #include "clk-mtk.h"
+
+struct clk_mt8163_mm {
+	struct clk_hw_onecell_data *clk_data;
+	struct regmap *regmap;
+};
 
 static const struct mtk_gate_regs mm0_cg_regs = {
 	.set_ofs = 0x104,
@@ -35,8 +42,8 @@ static const struct mtk_gate_regs mm1_cg_regs = {
 
 static const struct mtk_gate mm_clks[] = {
 	/* MM0 */
-	GATE_MM0_FLAGS(CLK_MM_SMI_COMMON, "mm_smi_common", "mm_sel", 0, CLK_IS_CRITICAL),
-	GATE_MM0_FLAGS(CLK_MM_SMI_LARB0, "mm_smi_larb0", "mm_sel", 1, CLK_IS_CRITICAL),
+	GATE_MM0_FLAGS(CLK_MM_SMI_COMMON, "mm_smi_common", "mm_sel", 0, CLK_IGNORE_UNUSED),
+	GATE_MM0_FLAGS(CLK_MM_SMI_LARB0, "mm_smi_larb0", "mm_sel", 1, CLK_IGNORE_UNUSED),
 	GATE_MM0(CLK_MM_CAM_MDP, "mm_cam_mdp", "mm_sel", 2),
 	GATE_MM0(CLK_MM_MDP_RDMA, "mm_mdp_rdma", "mm_sel", 3),
 	GATE_MM0(CLK_MM_MDP_RSZ0, "mm_mdp_rsz0", "mm_sel", 4),
@@ -70,16 +77,44 @@ static const struct mtk_gate mm_clks[] = {
 	GATE_MM1(CLK_MM_DPI1_ENGINE, "mm_dpi1_engine", "mm_sel", 9),
 };
 
+static int clk_mt8163_mm_runtime_resume(struct device *dev)
+{
+	struct clk_mt8163_mm *priv = dev_get_drvdata(dev);
+
+	/*
+	 * MMSYS_CG_CON0 resets all clock gates to 1 (gated) when the MM
+	 * MTCMOS domain powers back on.  Ungate SMI_COMMON and SMI_LARB0 so
+	 * display/ISP DMA can reach EMI immediately.
+	 */
+	if (priv && !IS_ERR_OR_NULL(priv->regmap))
+		regmap_write(priv->regmap, mm0_cg_regs.clr_ofs,
+			     BIT(0) | BIT(1));
+	return 0;
+}
+
+static const struct dev_pm_ops clk_mt8163_mm_pm_ops = {
+	RUNTIME_PM_OPS(NULL, clk_mt8163_mm_runtime_resume, NULL)
+};
+
 static int clk_mt8163_mm_probe(struct platform_device *pdev)
 {
+	struct clk_mt8163_mm *priv;
 	struct clk_hw_onecell_data *clk_data;
 	struct device *dev = &pdev->dev;
 	struct device_node *node = dev->parent ? dev->parent->of_node : dev->of_node;
 	int ret;
 
+	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+
 	clk_data = mtk_devm_alloc_clk_data(dev, CLK_MM_NR_CLK);
 	if (!clk_data)
 		return -ENOMEM;
+
+	priv->clk_data = clk_data;
+	priv->regmap = syscon_node_to_regmap(node);
+	platform_set_drvdata(pdev, priv);
 
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
@@ -96,18 +131,17 @@ static int clk_mt8163_mm_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	platform_set_drvdata(pdev, clk_data);
 	return 0;
 }
 
 static void clk_mt8163_mm_remove(struct platform_device *pdev)
 {
-	struct clk_hw_onecell_data *clk_data = platform_get_drvdata(pdev);
+	struct clk_mt8163_mm *priv = platform_get_drvdata(pdev);
 	struct device_node *node = pdev->dev.parent ?
 				   pdev->dev.parent->of_node : pdev->dev.of_node;
 
 	of_clk_del_provider(node);
-	mtk_clk_unregister_gates(mm_clks, ARRAY_SIZE(mm_clks), clk_data);
+	mtk_clk_unregister_gates(mm_clks, ARRAY_SIZE(mm_clks), priv->clk_data);
 }
 
 static const struct platform_device_id clk_mt8163_mm_id_table[] = {
@@ -121,6 +155,7 @@ static struct platform_driver clk_mt8163_mm_drv = {
 	.remove = clk_mt8163_mm_remove,
 	.driver = {
 		.name = "clk-mt8163-mm",
+		.pm = pm_ptr(&clk_mt8163_mm_pm_ops),
 	},
 	.id_table = clk_mt8163_mm_id_table,
 };

@@ -101,6 +101,8 @@ struct mt8163_consys {
 
 	struct mutex pwr_lock;
 	struct mutex stp_lock;
+	struct regulator *vcn33_bt;
+	bool vcn33_bt_on;
 	struct task_struct *rx_thread;
 	int btif_irq;
 	bool powered;
@@ -124,6 +126,26 @@ static struct mt8163_consys *g_consys;
 int mt8163_consys_wifi_power(bool on);
 EXPORT_SYMBOL_GPL(mt8163_consys_wifi_power);
 
+static void consys_vcn33_bt_set(struct mt8163_consys *c, bool on)
+{
+	if (!c->vcn33_bt) {
+		struct regulator *reg = devm_regulator_get_optional(c->dev,
+								    "vcn33_bt");
+
+		if (IS_ERR(reg))
+			return;
+		regulator_set_voltage(reg, 3300000, 3300000);
+		c->vcn33_bt = reg;
+	}
+	if (on && !c->vcn33_bt_on) {
+		if (!regulator_enable(c->vcn33_bt))
+			c->vcn33_bt_on = true;
+	} else if (!on && c->vcn33_bt_on) {
+		regulator_disable(c->vcn33_bt);
+		c->vcn33_bt_on = false;
+	}
+}
+
 static void __maybe_unused consys_pmic_on(struct mt8163_consys *c)
 {
 	static const struct {
@@ -133,13 +155,13 @@ static void __maybe_unused consys_pmic_on(struct mt8163_consys *c)
 	} rails[] = {
 		{ "vcn18", 1800000, 1800000 },
 		{ "vcn28", 2800000, 2800000 },
-		{ "vcn33_bt", 3300000, 3300000 },
 		{ "vcn33_wifi", 3300000, 3300000 },
 	};
 	int i, ret;
 
 	for (i = 0; i < ARRAY_SIZE(rails); i++) {
-		struct regulator *reg = regulator_get_optional(c->dev, rails[i].name);
+		struct regulator *reg = devm_regulator_get_optional(c->dev,
+								    rails[i].name);
 
 		if (IS_ERR(reg)) {
 			dev_warn(c->dev, "regulator %s err=%ld\n",
@@ -150,6 +172,8 @@ static void __maybe_unused consys_pmic_on(struct mt8163_consys *c)
 		ret = regulator_enable(reg);
 		dev_dbg(c->dev, "regulator %s enabled ret=%d\n", rails[i].name, ret);
 	}
+	/* Enable vcn33_bt briefly for WMT RF calibration, then gate until BT opens. */
+	consys_vcn33_bt_set(c, true);
 }
 
 static void consys_btif_init(struct mt8163_consys *c)
@@ -722,6 +746,8 @@ static int consys_power_on(struct mt8163_consys *c)
 	msleep(20);
 
 	c->powered = true;
+	if (!consys_bt_running(c))
+		consys_vcn33_bt_set(c, false);
 	dev_info(c->dev, "MT8163 CONSYS powered and patched!\n");
 #if IS_ENABLED(CONFIG_BT)
 	if (!c->hdev)
@@ -737,13 +763,19 @@ static int consys_func_ctrl(struct mt8163_consys *c, u8 subsys, bool on)
 	int ret;
 
 	mutex_lock(&c->pwr_lock);
+	if (subsys == 0 && on)
+		consys_vcn33_bt_set(c, true);
 	ret = consys_power_on(c);
 	if (ret) {
+		if (subsys == 0 && on)
+			consys_vcn33_bt_set(c, false);
 		mutex_unlock(&c->pwr_lock);
 		return ret;
 	}
 
 	ret = wmt_cmd(c, WMT_OP_FUNC_CTRL, param, 2, evt, sizeof(evt), 3000);
+	if (subsys == 0 && (!on || ret < 5 || evt[4] != 0x00))
+		consys_vcn33_bt_set(c, false);
 	mutex_unlock(&c->pwr_lock);
 	dev_dbg(c->dev, "WMT FUNC_CTRL subsys=%u on=%u ret=%d evt=%*ph\n",
 		subsys, on, ret, max(0, min(ret, 8)), evt);

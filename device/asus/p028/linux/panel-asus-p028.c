@@ -18,6 +18,7 @@
 struct p028_panel {
 	struct drm_panel base;
 	struct mipi_dsi_device *dsi;
+	bool asleep;
 };
 
 static const struct drm_display_mode p028_default_mode = {
@@ -36,11 +37,42 @@ static const struct drm_display_mode p028_default_mode = {
 
 static int p028_panel_prepare(struct drm_panel *panel)
 {
+	struct p028_panel *ctx = container_of(panel, struct p028_panel, base);
+	int ret;
+
+	if (!ctx->asleep)
+		return 0;
+
+	ret = mipi_dsi_dcs_exit_sleep_mode(ctx->dsi);
+	if (ret)
+		dev_warn(&ctx->dsi->dev, "exit_sleep_mode failed: %d\n", ret);
+	msleep(120);
+
+	ret = mipi_dsi_dcs_set_display_on(ctx->dsi);
+	if (ret)
+		dev_warn(&ctx->dsi->dev, "set_display_on failed: %d\n", ret);
+	msleep(20);
+
+	ctx->asleep = false;
 	return 0;
 }
 
 static int p028_panel_unprepare(struct drm_panel *panel)
 {
+	struct p028_panel *ctx = container_of(panel, struct p028_panel, base);
+	int ret;
+
+	ret = mipi_dsi_dcs_set_display_off(ctx->dsi);
+	if (ret)
+		dev_warn(&ctx->dsi->dev, "set_display_off failed: %d\n", ret);
+	msleep(20);
+
+	ret = mipi_dsi_dcs_enter_sleep_mode(ctx->dsi);
+	if (ret)
+		dev_warn(&ctx->dsi->dev, "enter_sleep_mode failed: %d\n", ret);
+	msleep(50);
+
+	ctx->asleep = true;
 	return 0;
 }
 
