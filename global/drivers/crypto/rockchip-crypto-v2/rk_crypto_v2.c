@@ -8,11 +8,15 @@
  *     3DES-EDE (ECB/CBC)
  *   - Hashes (ahash): MD5, SHA-1, SHA-224, SHA-256, SHA-384, SHA-512
  *   - HMACs (ahash): HMAC-MD5, HMAC-SHA1, HMAC-SHA256, HMAC-SHA512
+ *   - MACs (ahash): CMAC-AES (128/192/256)
+ *   - AEAD (aead): GCM-AES (128/192/256, 12-byte IV, AAD=0 HW fast path)
  */
 
 #include <crypto/aes.h>
 #include <crypto/algapi.h>
 #include <crypto/engine.h>
+#include <crypto/gcm.h>
+#include <crypto/internal/aead.h>
 #include <crypto/internal/des.h>
 #include <crypto/internal/hash.h>
 #include <crypto/internal/skcipher.h>
@@ -82,6 +86,10 @@
 #define RK2_BC_CBC			(0x1 << 4)
 #define RK2_BC_CTR			(0x3 << 4)
 #define RK2_BC_XTS			(0x6 << 4)
+#define RK2_BC_CCM			(0x7 << 4)
+#define RK2_BC_GCM			(0x8 << 4)
+#define RK2_BC_CMAC			(0x9 << 4)
+#define RK2_BC_CBC_MAC			(0xa << 4)
 #define RK2_BC_KEY_128			(0x0 << 2)
 #define RK2_BC_KEY_192			(0x1 << 2)
 #define RK2_BC_KEY_256			(0x2 << 2)
@@ -102,8 +110,13 @@
 #define RK2_CH0_IV_0			0x0100
 #define RK2_CH0_KEY_0			0x0180
 #define RK2_CH4_KEY_0			0x01c0
+#define RK2_CH0_PC_LEN_0		0x0280
+#define RK2_CH0_AAD_LEN_0		0x02c0
 #define RK2_CH0_IV_LEN_0		0x0300
+#define RK2_CH0_TAG_0			0x0320
 #define RK2_HASH_DOUT_0			0x03a0
+#define RK2_TAG_VALID			0x03e0
+#define RK2_TAG_IS_VALID		BIT(0)
 #define RK2_HASH_VALID			0x03e4
 #define RK2_HASH_IS_VALID		BIT(0)
 
@@ -1030,6 +1043,501 @@ static struct rk2_hash_alg rk2_hash_algs[] = {
 		     SHA512_BLOCK_SIZE, sizeof(struct sha512_state), RK2_HASH_SHA512),
 };
 
+/* ---------------- CMAC-AES (ahash) ---------------- */
+
+struct rk2_cmac_ctx {
+	struct rk2_crypto_dev *dev;
+	struct crypto_shash *fallback;
+	u8 key[AES_MAX_KEY_SIZE];
+	unsigned int keylen;
+};
+
+struct rk2_cmac_rctx {
+	bool hw_oneshot;
+	struct shash_desc fallback_desc;
+};
+
+static int rk2_cmac_init_tfm(struct crypto_ahash *tfm)
+{
+	struct rk2_cmac_ctx *ctx = crypto_ahash_ctx(tfm);
+
+	ctx->dev = g_rk2_dev;
+	ctx->fallback = crypto_alloc_shash("cmac(aes)", 0,
+					   CRYPTO_ALG_NEED_FALLBACK);
+	if (IS_ERR(ctx->fallback))
+		return PTR_ERR(ctx->fallback);
+
+	crypto_ahash_set_statesize(tfm, crypto_shash_statesize(ctx->fallback));
+	crypto_ahash_set_reqsize(tfm, sizeof(struct rk2_cmac_rctx) +
+				 crypto_shash_descsize(ctx->fallback));
+	return 0;
+}
+
+static void rk2_cmac_exit_tfm(struct crypto_ahash *tfm)
+{
+	struct rk2_cmac_ctx *ctx = crypto_ahash_ctx(tfm);
+
+	crypto_free_shash(ctx->fallback);
+}
+
+static int rk2_cmac_setkey(struct crypto_ahash *tfm, const u8 *key,
+			   unsigned int keylen)
+{
+	struct rk2_cmac_ctx *ctx = crypto_ahash_ctx(tfm);
+
+	if (keylen != AES_KEYSIZE_128 && keylen != AES_KEYSIZE_192 &&
+	    keylen != AES_KEYSIZE_256)
+		return -EINVAL;
+
+	memcpy(ctx->key, key, keylen);
+	ctx->keylen = keylen;
+	return crypto_shash_setkey(ctx->fallback, key, keylen);
+}
+
+static int rk2_cmac_init(struct ahash_request *req)
+{
+	struct rk2_cmac_ctx *ctx = crypto_ahash_ctx(crypto_ahash_reqtfm(req));
+	struct rk2_cmac_rctx *rctx = ahash_request_ctx(req);
+
+	rctx->hw_oneshot = true;
+	rctx->fallback_desc.tfm = ctx->fallback;
+	return crypto_shash_init(&rctx->fallback_desc);
+}
+
+static int rk2_cmac_update(struct ahash_request *req)
+{
+	struct rk2_cmac_rctx *rctx = ahash_request_ctx(req);
+	struct scatter_walk walk;
+	unsigned int rem = req->nbytes;
+	int ret = 0;
+
+	if (!rem)
+		return 0;
+
+	rctx->hw_oneshot = false;
+	scatterwalk_start(&walk, req->src);
+	while (rem) {
+		unsigned int n = scatterwalk_next(&walk, rem);
+
+		ret = crypto_shash_update(&rctx->fallback_desc, walk.addr, n);
+		scatterwalk_done_src(&walk, n);
+		if (ret)
+			break;
+		rem -= n;
+	}
+	return ret;
+}
+
+static int rk2_cmac_final(struct ahash_request *req)
+{
+	struct rk2_cmac_rctx *rctx = ahash_request_ctx(req);
+
+	return crypto_shash_final(&rctx->fallback_desc, req->result);
+}
+
+static int rk2_cmac_export(struct ahash_request *req, void *out)
+{
+	struct rk2_cmac_rctx *rctx = ahash_request_ctx(req);
+
+	rctx->hw_oneshot = false;
+	return crypto_shash_export(&rctx->fallback_desc, out);
+}
+
+static int rk2_cmac_import(struct ahash_request *req, const void *in)
+{
+	struct rk2_cmac_ctx *ctx = crypto_ahash_ctx(crypto_ahash_reqtfm(req));
+	struct rk2_cmac_rctx *rctx = ahash_request_ctx(req);
+
+	rctx->hw_oneshot = false;
+	rctx->fallback_desc.tfm = ctx->fallback;
+	return crypto_shash_import(&rctx->fallback_desc, in);
+}
+
+static int rk2_cmac_do_one(struct crypto_engine *engine, void *areq)
+{
+	struct ahash_request *req = ahash_request_cast(areq);
+	struct rk2_cmac_ctx *ctx = crypto_ahash_ctx(crypto_ahash_reqtfm(req));
+	struct rk2_crypto_dev *rdev = ctx->dev;
+	unsigned int rem = req->nbytes;
+	unsigned int off = 0;
+	bool first = true;
+	u32 bc_ctl, val;
+	int ret;
+
+	bc_ctl = RK2_BC_AES | RK2_BC_CMAC | RK2_BC_ENABLE;
+	if (ctx->keylen == AES_KEYSIZE_128)
+		bc_ctl |= RK2_BC_KEY_128;
+	else if (ctx->keylen == AES_KEYSIZE_192)
+		bc_ctl |= RK2_BC_KEY_192;
+	else
+		bc_ctl |= RK2_BC_KEY_256;
+
+	mutex_lock(&rdev->hw_lock);
+	ret = pm_runtime_resume_and_get(rdev->dev);
+	if (ret < 0)
+		goto out_unlock;
+
+	ret = rk2_sw_reset(rdev, RK2_SW_CC_RESET);
+	if (ret)
+		goto out_pm;
+
+	writel(RK2_WMASK_ALL, rdev->base + RK2_BC_CTL);
+	writel(RK2_TAG_IS_VALID, rdev->base + RK2_TAG_VALID);
+	rk2_write_be_regs(rdev, RK2_CH0_KEY_0, ctx->key, ctx->keylen);
+	writel(RK2_FIFO_BYTESWAP, rdev->base + RK2_FIFO_CTL);
+	writel(RK2_WMASK_ALL | bc_ctl, rdev->base + RK2_BC_CTL);
+
+	while (rem > 0) {
+		unsigned int chunk = min_t(unsigned int, rem, RK2_DMA_BUF_SIZE);
+		bool last = (chunk == rem);
+		u32 user = 0;
+		u32 dctrl = RK2_LLI_DMA_SRC_DONE;
+		u32 dma_ctl;
+
+		scatterwalk_map_and_copy(rdev->src_buf, req->src, off, chunk, 0);
+
+		if (first) {
+			user |= RK2_LLI_USER_CIPHER_START | RK2_LLI_USER_STRING_START;
+			dma_ctl = RK2_DMA_START;
+			first = false;
+		} else {
+			dma_ctl = RK2_DMA_RESTART;
+		}
+		if (last) {
+			user |= RK2_LLI_USER_STRING_LAST;
+			dctrl |= RK2_LLI_DMA_LAST;
+		} else {
+			dctrl |= RK2_LLI_DMA_PAUSE;
+		}
+
+		rdev->lli->src_addr = cpu_to_le32((u32)rdev->src_dma);
+		rdev->lli->src_len = cpu_to_le32(chunk);
+		rdev->lli->dst_addr = 0;
+		rdev->lli->dst_len = 0;
+		rdev->lli->user_define = cpu_to_le32(user);
+		rdev->lli->reserved = 0;
+		rdev->lli->dma_ctrl = cpu_to_le32(dctrl);
+		rdev->lli->next_addr = cpu_to_le32((u32)rdev->lli_dma);
+
+		writel((u32)rdev->lli_dma, rdev->base + RK2_DMA_LLI_ADDR);
+		ret = rk2_dma_run_wait(rdev, dma_ctl);
+		if (ret)
+			goto out_clean;
+
+		off += chunk;
+		rem -= chunk;
+	}
+
+	ret = readl_poll_timeout_atomic(rdev->base + RK2_TAG_VALID, val,
+					val & RK2_TAG_IS_VALID, 10, 50000);
+	if (!ret) {
+		rk2_read_be_regs(rdev, RK2_CH0_TAG_0, req->result, AES_BLOCK_SIZE);
+		writel(RK2_TAG_IS_VALID, rdev->base + RK2_TAG_VALID);
+	}
+
+out_clean:
+	writel(0, rdev->base + RK2_DMA_INT_EN);
+	writel(RK2_WMASK_ALL, rdev->base + RK2_BC_CTL);
+out_pm:
+	pm_runtime_mark_last_busy(rdev->dev);
+	pm_runtime_put_autosuspend(rdev->dev);
+out_unlock:
+	mutex_unlock(&rdev->hw_lock);
+	crypto_finalize_hash_request(engine, req, ret);
+	return 0;
+}
+
+static int rk2_cmac_digest(struct ahash_request *req)
+{
+	struct rk2_cmac_ctx *ctx = crypto_ahash_ctx(crypto_ahash_reqtfm(req));
+	struct rk2_cmac_rctx *rctx = ahash_request_ctx(req);
+
+	if (req->nbytes == 0) {
+		rctx->fallback_desc.tfm = ctx->fallback;
+		return crypto_shash_digest(&rctx->fallback_desc, NULL, 0,
+					   req->result);
+	}
+
+	return crypto_transfer_hash_request_to_engine(ctx->dev->engine, req);
+}
+
+static int rk2_cmac_finup(struct ahash_request *req)
+{
+	struct rk2_cmac_rctx *rctx = ahash_request_ctx(req);
+	int ret;
+
+	if (rctx->hw_oneshot && req->nbytes > 0)
+		return rk2_cmac_digest(req);
+
+	ret = rk2_cmac_update(req);
+	if (ret)
+		return ret;
+	return rk2_cmac_final(req);
+}
+
+static struct ahash_engine_alg rk2_cmac_alg = {
+	.base = {
+		.init = rk2_cmac_init,
+		.update = rk2_cmac_update,
+		.final = rk2_cmac_final,
+		.finup = rk2_cmac_finup,
+		.digest = rk2_cmac_digest,
+		.export = rk2_cmac_export,
+		.import = rk2_cmac_import,
+		.setkey = rk2_cmac_setkey,
+		.init_tfm = rk2_cmac_init_tfm,
+		.exit_tfm = rk2_cmac_exit_tfm,
+		.halg = {
+			.digestsize = AES_BLOCK_SIZE,
+			.statesize = AES_BLOCK_SIZE * 2,
+			.base = {
+				.cra_name = "cmac(aes)",
+				.cra_driver_name = "cmac-aes-px30",
+				.cra_priority = 250,
+				.cra_flags = CRYPTO_ALG_ASYNC | CRYPTO_ALG_NEED_FALLBACK,
+				.cra_blocksize = AES_BLOCK_SIZE,
+				.cra_ctxsize = sizeof(struct rk2_cmac_ctx),
+				.cra_module = THIS_MODULE,
+			},
+		},
+	},
+	.op = {
+		.do_one_request = rk2_cmac_do_one,
+	},
+};
+
+/* ---------------- AEAD: GCM-AES ---------------- */
+
+struct rk2_aead_ctx {
+	struct rk2_crypto_dev *dev;
+	struct crypto_aead *fallback;
+	u8 key[AES_MAX_KEY_SIZE];
+	unsigned int keylen;
+};
+
+struct rk2_aead_rctx {
+	bool decrypt;
+};
+
+static int rk2_gcm_init_tfm(struct crypto_aead *tfm)
+{
+	struct rk2_aead_ctx *ctx = crypto_aead_ctx(tfm);
+
+	ctx->dev = g_rk2_dev;
+	ctx->fallback = crypto_alloc_aead("gcm(aes)", 0,
+					  CRYPTO_ALG_NEED_FALLBACK);
+	if (IS_ERR(ctx->fallback))
+		return PTR_ERR(ctx->fallback);
+
+	crypto_aead_set_reqsize(tfm, max(sizeof(struct rk2_aead_rctx),
+					 sizeof(struct aead_request) +
+					 crypto_aead_reqsize(ctx->fallback)));
+	return 0;
+}
+
+static void rk2_gcm_exit_tfm(struct crypto_aead *tfm)
+{
+	struct rk2_aead_ctx *ctx = crypto_aead_ctx(tfm);
+
+	crypto_free_aead(ctx->fallback);
+}
+
+static int rk2_gcm_setkey(struct crypto_aead *tfm, const u8 *key,
+			  unsigned int keylen)
+{
+	struct rk2_aead_ctx *ctx = crypto_aead_ctx(tfm);
+
+	if (keylen != AES_KEYSIZE_128 && keylen != AES_KEYSIZE_192 &&
+	    keylen != AES_KEYSIZE_256)
+		return -EINVAL;
+
+	memcpy(ctx->key, key, keylen);
+	ctx->keylen = keylen;
+	return crypto_aead_setkey(ctx->fallback, key, keylen);
+}
+
+static int rk2_gcm_setauthsize(struct crypto_aead *tfm, unsigned int authsize)
+{
+	struct rk2_aead_ctx *ctx = crypto_aead_ctx(tfm);
+	int ret;
+
+	ret = crypto_gcm_check_authsize(authsize);
+	if (ret)
+		return ret;
+	return crypto_aead_setauthsize(ctx->fallback, authsize);
+}
+
+static int rk2_gcm_fallback(struct aead_request *req, bool decrypt)
+{
+	struct crypto_aead *tfm = crypto_aead_reqtfm(req);
+	struct rk2_aead_ctx *ctx = crypto_aead_ctx(tfm);
+	struct aead_request *subreq = aead_request_ctx(req);
+
+	aead_request_set_tfm(subreq, ctx->fallback);
+	aead_request_set_callback(subreq, req->base.flags,
+				  req->base.complete, req->base.data);
+	aead_request_set_crypt(subreq, req->src, req->dst,
+			       req->cryptlen, req->iv);
+	aead_request_set_ad(subreq, req->assoclen);
+	return decrypt ? crypto_aead_decrypt(subreq) :
+			 crypto_aead_encrypt(subreq);
+}
+
+static int rk2_gcm_do_one(struct crypto_engine *engine, void *areq)
+{
+	struct aead_request *req = aead_request_cast(areq);
+	struct crypto_aead *tfm = crypto_aead_reqtfm(req);
+	struct rk2_aead_ctx *ctx = crypto_aead_ctx(tfm);
+	struct rk2_aead_rctx *rctx = aead_request_ctx(req);
+	struct rk2_crypto_dev *rdev = ctx->dev;
+	unsigned int authsize = crypto_aead_authsize(tfm);
+	unsigned int textlen = rctx->decrypt ?
+			       req->cryptlen - authsize : req->cryptlen;
+	u8 tag[AES_BLOCK_SIZE], rx_tag[AES_BLOCK_SIZE];
+	u32 bc_ctl, val;
+	int ret;
+
+	bc_ctl = RK2_BC_AES | RK2_BC_GCM | RK2_BC_ENABLE;
+	if (rctx->decrypt)
+		bc_ctl |= RK2_BC_DECRYPT;
+	if (ctx->keylen == AES_KEYSIZE_128)
+		bc_ctl |= RK2_BC_KEY_128;
+	else if (ctx->keylen == AES_KEYSIZE_192)
+		bc_ctl |= RK2_BC_KEY_192;
+	else
+		bc_ctl |= RK2_BC_KEY_256;
+
+	scatterwalk_map_and_copy(rdev->src_buf, req->src, req->assoclen,
+				 textlen, 0);
+	if (rctx->decrypt)
+		scatterwalk_map_and_copy(rx_tag, req->src,
+					 req->assoclen + textlen, authsize, 0);
+
+	mutex_lock(&rdev->hw_lock);
+	ret = pm_runtime_resume_and_get(rdev->dev);
+	if (ret < 0)
+		goto out_unlock;
+
+	ret = rk2_sw_reset(rdev, RK2_SW_CC_RESET);
+	if (ret)
+		goto out_pm;
+
+	writel(RK2_WMASK_ALL, rdev->base + RK2_BC_CTL);
+	writel(RK2_TAG_IS_VALID, rdev->base + RK2_TAG_VALID);
+	rk2_write_be_regs(rdev, RK2_CH0_KEY_0, ctx->key, ctx->keylen);
+	rk2_write_be_regs(rdev, RK2_CH0_IV_0, req->iv, GCM_AES_IV_SIZE);
+	writel(0, rdev->base + RK2_CH0_IV_0 + 12);
+	writel(textlen, rdev->base + RK2_CH0_PC_LEN_0);
+	writel(0, rdev->base + RK2_CH0_PC_LEN_0 + 4);
+	writel(0, rdev->base + RK2_CH0_AAD_LEN_0);
+	writel(0, rdev->base + RK2_CH0_AAD_LEN_0 + 4);
+	writel(GCM_AES_IV_SIZE, rdev->base + RK2_CH0_IV_LEN_0);
+	writel(RK2_FIFO_BYTESWAP, rdev->base + RK2_FIFO_CTL);
+	writel(RK2_WMASK_ALL | bc_ctl, rdev->base + RK2_BC_CTL);
+
+	rdev->lli->src_addr = cpu_to_le32((u32)rdev->src_dma);
+	rdev->lli->src_len = cpu_to_le32(textlen);
+	rdev->lli->dst_addr = cpu_to_le32((u32)rdev->dst_dma);
+	rdev->lli->dst_len = cpu_to_le32(textlen);
+	rdev->lli->user_define = cpu_to_le32(RK2_LLI_USER_CIPHER_START |
+					     RK2_LLI_USER_STRING_START |
+					     RK2_LLI_USER_STRING_LAST);
+	rdev->lli->reserved = 0;
+	rdev->lli->dma_ctrl = cpu_to_le32(RK2_LLI_DMA_DST_DONE |
+					  RK2_LLI_DMA_LAST);
+	rdev->lli->next_addr = 0;
+
+	writel((u32)rdev->lli_dma, rdev->base + RK2_DMA_LLI_ADDR);
+	ret = rk2_dma_run_wait(rdev, RK2_DMA_START);
+	if (!ret)
+		ret = readl_poll_timeout_atomic(rdev->base + RK2_TAG_VALID, val,
+						val & RK2_TAG_IS_VALID, 10, 50000);
+	if (!ret) {
+		rk2_read_be_regs(rdev, RK2_CH0_TAG_0, tag, AES_BLOCK_SIZE);
+		writel(RK2_TAG_IS_VALID, rdev->base + RK2_TAG_VALID);
+	}
+
+	writel(0, rdev->base + RK2_DMA_INT_EN);
+	writel(RK2_WMASK_ALL, rdev->base + RK2_BC_CTL);
+out_pm:
+	pm_runtime_mark_last_busy(rdev->dev);
+	pm_runtime_put_autosuspend(rdev->dev);
+out_unlock:
+	mutex_unlock(&rdev->hw_lock);
+
+	if (!ret) {
+		if (rctx->decrypt && crypto_memneq(tag, rx_tag, authsize)) {
+			ret = -EBADMSG;
+		} else {
+			scatterwalk_map_and_copy(rdev->dst_buf, req->dst,
+						 req->assoclen, textlen, 1);
+			if (!rctx->decrypt)
+				scatterwalk_map_and_copy(tag, req->dst,
+							 req->assoclen + textlen,
+							 authsize, 1);
+		}
+	}
+
+	crypto_finalize_aead_request(engine, req, ret);
+	return 0;
+}
+
+static int rk2_gcm_enqueue(struct aead_request *req, bool decrypt)
+{
+	struct crypto_aead *tfm = crypto_aead_reqtfm(req);
+	struct rk2_aead_ctx *ctx = crypto_aead_ctx(tfm);
+	struct rk2_aead_rctx *rctx = aead_request_ctx(req);
+	unsigned int authsize = crypto_aead_authsize(tfm);
+	unsigned int textlen;
+
+	if (decrypt && req->cryptlen < authsize)
+		return -EINVAL;
+
+	textlen = decrypt ? req->cryptlen - authsize : req->cryptlen;
+
+	/* Hardware fast path: assoclen == 0, non-empty <= 64 KiB payload */
+	if (req->assoclen != 0 || textlen == 0 || textlen > RK2_DMA_BUF_SIZE)
+		return rk2_gcm_fallback(req, decrypt);
+
+	rctx->decrypt = decrypt;
+	return crypto_transfer_aead_request_to_engine(ctx->dev->engine, req);
+}
+
+static int rk2_gcm_encrypt(struct aead_request *req)
+{
+	return rk2_gcm_enqueue(req, false);
+}
+
+static int rk2_gcm_decrypt(struct aead_request *req)
+{
+	return rk2_gcm_enqueue(req, true);
+}
+
+static struct aead_engine_alg rk2_gcm_alg = {
+	.base = {
+		.setkey = rk2_gcm_setkey,
+		.setauthsize = rk2_gcm_setauthsize,
+		.encrypt = rk2_gcm_encrypt,
+		.decrypt = rk2_gcm_decrypt,
+		.init = rk2_gcm_init_tfm,
+		.exit = rk2_gcm_exit_tfm,
+		.ivsize = GCM_AES_IV_SIZE,
+		.maxauthsize = AES_BLOCK_SIZE,
+		.base = {
+			.cra_name = "gcm(aes)",
+			.cra_driver_name = "gcm-aes-px30",
+			.cra_priority = 250,
+			.cra_flags = CRYPTO_ALG_ASYNC | CRYPTO_ALG_NEED_FALLBACK,
+			.cra_blocksize = 1,
+			.cra_ctxsize = sizeof(struct rk2_aead_ctx),
+			.cra_module = THIS_MODULE,
+		},
+	},
+	.op = {
+		.do_one_request = rk2_gcm_do_one,
+	},
+};
+
 /* ---------------- Runtime PM & Platform Probe ---------------- */
 
 static int rk2_crypto_runtime_suspend(struct device *dev)
@@ -1162,6 +1670,18 @@ static int rk2_crypto_probe(struct platform_device *pdev)
 		}
 	}
 
+	ret = crypto_engine_register_ahash(&rk2_cmac_alg);
+	if (ret) {
+		dev_err(dev, "failed to register cmac(aes): %d\n", ret);
+		goto err_cmac;
+	}
+
+	ret = crypto_engine_register_aead(&rk2_gcm_alg);
+	if (ret) {
+		dev_err(dev, "failed to register gcm(aes): %d\n", ret);
+		goto err_gcm;
+	}
+
 	rdev->rng.name = "px30-trng";
 	rdev->rng.read = rk2_trng_read;
 	rdev->rng.quality = 900;
@@ -1172,10 +1692,14 @@ static int rk2_crypto_probe(struct platform_device *pdev)
 	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
 
-	dev_info(dev, "Rockchip Crypto v2 ready (%zu skciphers, %zu hashes, TRNG)\n",
+	dev_info(dev, "Rockchip Crypto v2 ready (%zu skciphers, %zu hashes, CMAC, GCM, TRNG)\n",
 		 ARRAY_SIZE(rk2_cipher_algs), ARRAY_SIZE(rk2_hash_algs));
 	return 0;
 
+err_gcm:
+	crypto_engine_unregister_ahash(&rk2_cmac_alg);
+err_cmac:
+	i = ARRAY_SIZE(rk2_hash_algs);
 err_hashes:
 	while (--i >= 0)
 		crypto_engine_unregister_ahash(&rk2_hash_algs[i].alg);
@@ -1198,6 +1722,8 @@ static void rk2_crypto_remove(struct platform_device *pdev)
 	struct rk2_crypto_dev *rdev = platform_get_drvdata(pdev);
 	int i;
 
+	crypto_engine_unregister_aead(&rk2_gcm_alg);
+	crypto_engine_unregister_ahash(&rk2_cmac_alg);
 	for (i = 0; i < ARRAY_SIZE(rk2_hash_algs); i++)
 		crypto_engine_unregister_ahash(&rk2_hash_algs[i].alg);
 	for (i = 0; i < ARRAY_SIZE(rk2_cipher_algs); i++)
