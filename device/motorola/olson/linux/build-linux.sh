@@ -171,7 +171,7 @@ chmod +x "$R/init" "$R/bin/busybox" "$R/bin/gkiw-adbd" "$R/bin/i2cscan" \
 (cd "$R" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$OUT/initramfs.cpio.gz"
 
-CMDLINE="ignore_loglevel loglevel=8 nokaslr cpuidle.off=1 mitigations=off oops=panic panic=10 watchdog.open_timeout=60 androidboot.serialno=$SERIAL ${EXTRA_CMDLINE:-}"
+CMDLINE="ignore_loglevel loglevel=8 nokaslr mitigations=off oops=panic panic=10 watchdog.open_timeout=60 androidboot.serialno=$SERIAL ${EXTRA_CMDLINE:-}"
 
 # OLSON's boot partition is 64 MiB with AVB disabled. Use header v2 and pad
 # the image so the stock first-stage download overwrites the old AVB footer.
