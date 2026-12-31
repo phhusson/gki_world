@@ -1,48 +1,52 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Minimal MediaTek MT8163 IMGSYS / SENINF / MIPI CSI-2 / IMGO capture
- * bring-up driver for OV2680 (front camera, CSI1/SENINF2) and OV5670.
+ * MediaTek MT8163 V4L2 camera capture driver (IMGSYS / SENINF / CSI0+CSI1 /
+ * CAM_TG1 / IMGO DMA) with 24 MHz CMMCLK provider.
  *
- * Exposes debugfs under /sys/kernel/debug/mt8163-cam/:
- *   - regs:        dump key IMG_CG, SENINF1/2, MIPI_CSI0/1, ISP, LARB2 regs
- *   - capture:     clear DMA buf with 0xaa, run CSI1+SENINF2+TG1+IMGO capture
- *                  for timeout_ms, print stats & status registers
- *   - frame:       raw captured DMA buffer (stride * height bytes)
- *   - dma_addr:    physical DMA address of the coherent capture buffer
- *   - seninf_init: write 1 to run exact libcam.halsensor CSI0/1+NCSI2 init
- *   - width/height/stride/fmt/mux_ctrl/top_mux/timeout_ms: runtime tunables
- *   - reg_bank/reg_off/reg_val: direct register peek/poke into mapped blocks
+ * Exposes one V4L2 capture video device (/dev/video*) per bound MIPI CSI-2
+ * sensor subdevice (e.g. rear OV5670 on port@0 CSI0/SENINF1 2-lane and
+ * front OV2680 on port@1 CSI1/SENINF2 1-lane).  Frames are captured into
+ * vb2-dma-contig buffers via ISP IMGO DMA and completed by the CAM0 IRQ,
+ * delivering standard V4L2_PIX_FMT_SBGGR10 (16-bit LE, 0..1023).
  */
 
-#include <linux/debugfs.h>
+#include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_graph.h>
 #include <linux/platform_device.h>
-#include <linux/seq_file.h>
+#include <linux/pm_runtime.h>
+#include <linux/regmap.h>
+#include <linux/spinlock.h>
 
-#define IMGSYS_BASE		0x15000000
-#define IMGSYS_SIZE		0x1000
-#define LARB2_BASE		0x15001000
-#define LARB2_SIZE		0x1000
-#define ISP_BASE		0x15004000
-#define ISP_SIZE		0x4000
-#define SENINF_BASE		0x15008000
-#define SENINF_SIZE		0x1000
-#define CSI0_BASE		0x10217000
-#define CSI1_BASE		0x10218000
-#define CSI_SIZE		0x100
+#include <media/v4l2-async.h>
+#include <media/v4l2-ctrls.h>
+#include <media/v4l2-device.h>
+#include <media/v4l2-fwnode.h>
+#include <media/v4l2-ioctl.h>
+#include <media/v4l2-subdev.h>
+#include <media/videobuf2-dma-contig.h>
+#include <media/videobuf2-v4l2.h>
+
+#define MT8163_CAM_MAX_PORTS	2
+#define MT8163_CMMCLK_HZ	24000000UL
+
+/* TOPCKGEN CLK_CFG_2 (CAMTG_SEL) */
+#define TOP_CLK_CFG_2_SET	0x0064
+#define TOP_CLK_CFG_2_CLR	0x0068
 
 /* IMGSYS CG */
-#define IMG_CG_CON		0x000
 #define IMG_CG_CLR		0x008
 
 /* ISP / CAM offsets */
-#define CAM_CTL_START		0x000
 #define CAM_CTL_EN1		0x004
-#define CAM_CTL_EN2		0x008
 #define CAM_CTL_DMA_EN		0x00c
 #define CAM_CTL_FMT_SEL		0x010
 #define CAM_CTL_INT_EN		0x020
@@ -65,14 +69,11 @@
 #define TG1_VF_CON		0x414
 #define TG1_SEN_GRAB_PXL	0x418
 #define TG1_SEN_GRAB_LIN	0x41c
-#define TG1_INTER_ST		0x44c
 
-/* CAM_CTL_SW_CTL bits */
 #define ISP_SW_RST_TRIG		BIT(0)
 #define ISP_SW_RST_STATUS	BIT(1)
 #define ISP_HW_RST		BIT(2)
 
-/* CAM_CTL_INT_STATUS bits */
 #define ISP_INT_PASS1_TG1_DON	BIT(10)
 #define ISP_INT_FBC_IMGO_DONE	BIT(28)
 
@@ -81,79 +82,149 @@
 #define SENINF_TOP_MUX_CTRL	0x008
 #define SENINF1_CTRL		0x100
 #define SENINF1_MUX_CTRL	0x120
-#define SENINF1_MUX_SIZE	0x134
+#define SENINF_TG1_PH_CNT	0x200
+#define SENINF_TG1_SEN_CK	0x204
 #define SENINF2_CTRL		0x500
-#define SENINF2_MUX_CTRL	0x520
 
-#define DMA_BUF_SIZE		(4 * 1024 * 1024)
-#define SENTINEL_BYTE		0xaa
+struct mt8163_cam_buf {
+	struct vb2_v4l2_buffer vb;
+	struct list_head list;
+	dma_addr_t dma_addr;
+};
+
+struct mt8163_cam;
+
+struct mt8163_cam_port {
+	struct mt8163_cam *cam;
+	unsigned int id;		/* 0 = CSI0/SENINF1, 1 = CSI1/SENINF2 */
+	unsigned int lanes;
+	struct v4l2_subdev *sd;
+	struct video_device vdev;
+	struct vb2_queue vb2_q;
+	struct mutex lock;
+	struct v4l2_pix_format pix;
+	u32 mbus_code;
+
+	struct list_head queued_bufs;
+	struct mt8163_cam_buf *active_buf;
+	unsigned int sequence;
+	bool streaming;
+};
+
+struct mt8163_cam_asc {
+	struct v4l2_async_connection asc;
+	struct mt8163_cam_port *port;
+};
 
 struct mt8163_cam {
 	struct device *dev;
-	void __iomem *imgsys;
-	void __iomem *larb2;
 	void __iomem *isp;
 	void __iomem *seninf;
+	void __iomem *imgsys;
+	void __iomem *larb2;
 	void __iomem *csi0;
 	void __iomem *csi1;
-	void *dma_cpu;
-	dma_addr_t dma_addr;
-	u32 dma_size;
-	struct dentry *dbg;
+	struct regmap *topckgen;
+	struct clk *clk_cam_mdp;
+	struct clk *clk_univpll_d26;
+	int irq;
 
-	/* Runtime tunables */
-	u32 width;
-	u32 height;
-	u32 stride;
-	u32 fmt;
-	u32 mux_ctrl;
-	u32 top_mux;
-	u32 csi0_lanes;
-	u32 csi1_lanes;
-	u32 timeout_ms;
-	u32 reg_bank;
-	u32 reg_off;
+	struct clk_hw mclk_hw;
+	struct mutex mclk_lock;
+	unsigned int mclk_refcnt;
+
+	struct v4l2_device v4l2_dev;
+	struct v4l2_async_notifier notifier;
+	struct mt8163_cam_port ports[MT8163_CAM_MAX_PORTS];
+
+	struct mutex hw_lock;		/* serializes active streaming port */
+	spinlock_t irq_lock;		/* protects active_port / active_buf */
+	struct mt8163_cam_port *active_port;
 };
 
-static void __iomem *cam_bank_base(struct mt8163_cam *cam, u32 bank, u32 *max_sz)
+/* ---------- 24 MHz CMMCLK provider (GPIO 119 / SENINF_TG1_PH_CNT) ---------- */
+
+static int mt8163_cmmclk_prepare(struct clk_hw *hw)
 {
-	switch (bank) {
-	case 0:
-		*max_sz = ISP_SIZE;
-		return cam->isp;
-	case 1:
-		*max_sz = SENINF_SIZE;
-		return cam->seninf;
-	case 2:
-		*max_sz = IMGSYS_SIZE;
-		return cam->imgsys;
-	case 3:
-		*max_sz = LARB2_SIZE;
-		return cam->larb2;
-	case 4:
-		*max_sz = CSI_SIZE;
-		return cam->csi0;
-	case 5:
-		*max_sz = CSI_SIZE;
-		return cam->csi1;
-	default:
-		*max_sz = 0;
-		return NULL;
+	struct mt8163_cam *cam = container_of(hw, struct mt8163_cam, mclk_hw);
+	int ret;
+
+	mutex_lock(&cam->mclk_lock);
+	if (cam->mclk_refcnt == 0) {
+		ret = clk_prepare_enable(cam->clk_cam_mdp);
+		if (ret)
+			goto err_unlock;
+		ret = clk_prepare_enable(cam->clk_univpll_d26);
+		if (ret) {
+			clk_disable_unprepare(cam->clk_cam_mdp);
+			goto err_unlock;
+		}
+		/* Select univpll_d26 (48 MHz) for CAMTG_SEL and ungate */
+		regmap_write(cam->topckgen, TOP_CLK_CFG_2_CLR, 0x000000ff);
+		regmap_write(cam->topckgen, TOP_CLK_CFG_2_SET, 0x00000001);
+		writel(0xffffffff, cam->imgsys + IMG_CG_CLR);
+		writel(0x00000300, cam->seninf + SENINF_TOP_CTRL);
+		writel(0x00000001, cam->seninf + SENINF1_CTRL);
+		/* 48 MHz / 2 = 24 MHz */
+		writel(0x00010001, cam->seninf + SENINF_TG1_SEN_CK);
+		writel(0xa0000001, cam->seninf + SENINF_TG1_PH_CNT);
+		usleep_range(5000, 6000);
 	}
+	cam->mclk_refcnt++;
+	mutex_unlock(&cam->mclk_lock);
+	return 0;
+
+err_unlock:
+	mutex_unlock(&cam->mclk_lock);
+	return ret;
 }
 
-static void mt8163_cam_init_csi(struct mt8163_cam *cam,
-				void __iomem *ana, u32 sen_off, u32 lanes)
+static void mt8163_cmmclk_unprepare(struct clk_hw *hw)
 {
-	u32 v, r, lane_mask;
+	struct mt8163_cam *cam = container_of(hw, struct mt8163_cam, mclk_hw);
 
-	if (lanes < 1)
-		lanes = 1;
-	if (lanes > 4)
-		lanes = 4;
-	lane_mask = (1u << lanes) - 1u;
+	mutex_lock(&cam->mclk_lock);
+	if (cam->mclk_refcnt > 0 && --cam->mclk_refcnt == 0) {
+		writel(0x00000000, cam->seninf + SENINF_TG1_PH_CNT);
+		clk_disable_unprepare(cam->clk_univpll_d26);
+		clk_disable_unprepare(cam->clk_cam_mdp);
+	}
+	mutex_unlock(&cam->mclk_lock);
+}
 
-	/* Exact sequence from stock libcam.halsensor.so setSeninf{1,2}NCSI2 */
+static int mt8163_cmmclk_is_prepared(struct clk_hw *hw)
+{
+	struct mt8163_cam *cam = container_of(hw, struct mt8163_cam, mclk_hw);
+
+	return cam->mclk_refcnt > 0;
+}
+
+static unsigned long mt8163_cmmclk_recalc_rate(struct clk_hw *hw,
+					       unsigned long parent_rate)
+{
+	return MT8163_CMMCLK_HZ;
+}
+
+static const struct clk_ops mt8163_cmmclk_ops = {
+	.prepare = mt8163_cmmclk_prepare,
+	.unprepare = mt8163_cmmclk_unprepare,
+	.is_prepared = mt8163_cmmclk_is_prepared,
+	.recalc_rate = mt8163_cmmclk_recalc_rate,
+};
+
+/* ---------- CSI / SENINF / ISP hardware programming ---------- */
+
+static void mt8163_cam_init_csi(struct mt8163_cam *cam, unsigned int port_id,
+				unsigned int lanes)
+{
+	void __iomem *ana = (port_id == 0) ? cam->csi0 : cam->csi1;
+	u32 sen_off = (port_id == 0) ? 0x000 : 0x400;
+	u32 lane_mask = (1u << clamp_t(u32, lanes, 1, 4)) - 1u;
+	u32 v, r;
+
+	writel(0xffffffff, cam->imgsys + IMG_CG_CLR);
+
+	/* Exact analog + digital CSI2 init from stock libcam.halsensor.so */
 	v = readl(ana + 0x4c);
 	writel(v & 0xfefbefbe, ana + 0x4c);
 	v = readl(ana + 0x50);
@@ -184,7 +255,7 @@ static void mt8163_cam_init_csi(struct mt8163_cam *cam,
 	writel(readl(cam->seninf + sen_off + 0x3d8) & ~0x1f,
 	       cam->seninf + sen_off + 0x3d8);
 
-	/* Select CSI2 source (SRC_SEL = 0) and enable N-lane CSI2, settle=10 */
+	/* SRC_SEL=0 (CSI2), N-lane enable, settle=10, VC0 enable */
 	writel(0x00000001, cam->seninf + sen_off + 0x100);
 	writel(0x00002d30 | lane_mask, cam->seninf + sen_off + 0x360);
 	writel(0x000a0000, cam->seninf + sen_off + 0x364);
@@ -194,298 +265,775 @@ static void mt8163_cam_init_csi(struct mt8163_cam *cam,
 	writel(0x00000001, cam->seninf + sen_off + 0x3e4);
 }
 
-static int mt8163_cam_regs_show(struct seq_file *m, void *v)
+static void mt8163_cam_isp_stop_locked(struct mt8163_cam *cam)
 {
-	struct mt8163_cam *cam = m->private;
-
-	seq_printf(m, "dma_addr   = %pad (size 0x%x)\n", &cam->dma_addr, cam->dma_size);
-	seq_printf(m, "IMG_CG     = 0x%08x\n", readl(cam->imgsys + IMG_CG_CON));
-	seq_printf(m, "TOP_CTRL   = 0x%08x  TOP_MUX = 0x%08x\n",
-		   readl(cam->seninf + SENINF_TOP_CTRL),
-		   readl(cam->seninf + SENINF_TOP_MUX_CTRL));
-	seq_printf(m, "S1_CTRL    = 0x%08x  S1_MUX  = 0x%08x\n",
-		   readl(cam->seninf + SENINF1_CTRL),
-		   readl(cam->seninf + SENINF1_MUX_CTRL));
-	seq_printf(m, "S2_CTRL    = 0x%08x  S2_MUX  = 0x%08x\n",
-		   readl(cam->seninf + SENINF2_CTRL),
-		   readl(cam->seninf + SENINF2_MUX_CTRL));
-	seq_printf(m, "S1_NCSI2   : 360=%08x 368=%08x 36c=%08x 370=%08x 378=%08x\n",
-		   readl(cam->seninf + 0x360), readl(cam->seninf + 0x368),
-		   readl(cam->seninf + 0x36c), readl(cam->seninf + 0x370),
-		   readl(cam->seninf + 0x378));
-	seq_printf(m, "S2_NCSI2   : 760=%08x 768=%08x 76c=%08x 770=%08x 778=%08x\n",
-		   readl(cam->seninf + 0x760), readl(cam->seninf + 0x768),
-		   readl(cam->seninf + 0x76c), readl(cam->seninf + 0x770),
-		   readl(cam->seninf + 0x778));
-	seq_printf(m, "CSI0+0x30  = 0x%08x  CSI1+0x30 = 0x%08x\n",
-		   readl(cam->csi0 + 0x30), readl(cam->csi1 + 0x30));
-	seq_printf(m, "ISP_EN1    = 0x%08x  EN2     = 0x%08x  DMA_EN = 0x%08x\n",
-		   readl(cam->isp + CAM_CTL_EN1), readl(cam->isp + CAM_CTL_EN2),
-		   readl(cam->isp + CAM_CTL_DMA_EN));
-	seq_printf(m, "ISP_FMT    = 0x%08x  INT_EN  = 0x%08x  INT_ST = 0x%08x  DMA_INT = 0x%08x\n",
-		   readl(cam->isp + CAM_CTL_FMT_SEL), readl(cam->isp + CAM_CTL_INT_EN),
-		   readl(cam->isp + CAM_CTL_INT_STATUS), readl(cam->isp + CAM_CTL_DMA_INT));
-	seq_printf(m, "IMGO_FBC   = 0x%08x  BASE    = 0x%08x  X=%08x Y=%08x S=%08x\n",
-		   readl(cam->isp + IMGO_FBC), readl(cam->isp + IMGO_BASE_ADDR),
-		   readl(cam->isp + IMGO_XSIZE), readl(cam->isp + IMGO_YSIZE),
-		   readl(cam->isp + IMGO_STRIDE));
-	seq_printf(m, "TG1_MODE   = 0x%08x  VF_CON  = 0x%08x  PXL=%08x LIN=%08x\n",
-		   readl(cam->isp + TG1_SEN_MODE), readl(cam->isp + TG1_VF_CON),
-		   readl(cam->isp + TG1_SEN_GRAB_PXL), readl(cam->isp + TG1_SEN_GRAB_LIN));
-	seq_printf(m, "LARB2_000  = 0x%08x  LARB2_380=%08x 384=%08x 388=%08x\n",
-		   readl(cam->larb2 + 0x000), readl(cam->larb2 + 0x380),
-		   readl(cam->larb2 + 0x384), readl(cam->larb2 + 0x388));
-	return 0;
+	writel(0, cam->isp + TG1_VF_CON);
+	writel(0, cam->isp + CAM_CTL_DMA_EN);
+	writel(0, cam->isp + CAM_CTL_EN1);
+	writel(0, cam->isp + CAM_CTL_INT_EN);
 }
-DEFINE_SHOW_ATTRIBUTE(mt8163_cam_regs);
 
-static int mt8163_cam_capture_show(struct seq_file *m, void *v)
+static void mt8163_cam_arm_buf_locked(struct mt8163_cam_port *port,
+				      struct mt8163_cam_buf *buf)
 {
-	struct mt8163_cam *cam = m->private;
-	u32 bytes = cam->stride * cam->height;
-	u32 changed = 0, i;
-	u32 int_st = 0, dma_int = 0;
-	u8 *buf = cam->dma_cpu;
-	unsigned long deadline;
+	struct mt8163_cam *cam = port->cam;
+	u32 width = port->pix.width;
+	u32 height = port->pix.height;
+	u32 stride = port->pix.bytesperline;
+	u32 top_mux = (port->id == 0) ? 0x00003210 : 0x00003201;
+	int i;
 
-	if (!cam->dma_cpu || bytes == 0 || bytes > cam->dma_size)
-		return -EINVAL;
+	port->active_buf = buf;
 
-	/* Ungate IMGSYS and ISP internal clocks */
-	writel(0xffffffff, cam->imgsys + IMG_CG_CLR);
-
-	/* Soft-reset ISP so back-to-back IMGO captures always arm cleanly */
+	/* Soft/hard reset ISP so IMGO arms cleanly on every frame */
 	writel(ISP_SW_RST_TRIG, cam->isp + CAM_CTL_SW_CTL);
 	for (i = 0; i < 100; i++) {
 		if (readl(cam->isp + CAM_CTL_SW_CTL) & ISP_SW_RST_STATUS)
 			break;
-		udelay(10);
+		udelay(5);
 	}
 	writel(ISP_HW_RST, cam->isp + CAM_CTL_SW_CTL);
 	writel(0, cam->isp + CAM_CTL_SW_CTL);
 
+	/* Ungate ISP internal clocks */
 	writel(0x00000080, cam->isp + CAM_CTL_TCM_EN);
 	writel(0x0001ffff, cam->isp + CAM_CTL_CLK_EN);
 
-	/* Ensure coherent buffer is filled with sentinel */
-	memset(buf, SENTINEL_BYTE, bytes);
-	wmb();
-
-	/* Configure SENINF1/2 (CSI2 SRC_SEL=0) -> SENINF1_MUX -> TG1 */
+	/* Route selected SENINF -> SENINF1_MUX -> TG1 */
 	writel(0x00000001, cam->seninf + SENINF1_CTRL);
 	writel(0x00000001, cam->seninf + SENINF2_CTRL);
-	writel(cam->mux_ctrl, cam->seninf + SENINF1_MUX_CTRL);
-	writel(cam->top_mux, cam->seninf + SENINF_TOP_MUX_CTRL);
+	writel(0x9eff0080, cam->seninf + SENINF1_MUX_CTRL);
+	writel(top_mux, cam->seninf + SENINF_TOP_MUX_CTRL);
 
-	/* Configure IMGO DMA to coherent physical address */
-	writel(0, cam->isp + TG1_VF_CON);
-	writel(0, cam->isp + CAM_CTL_DMA_EN);
-	writel(0, cam->isp + CAM_CTL_EN1);
+	/* Program IMGO DMA for 16-bit unpacked 10-bit Bayer */
 	writel(0, cam->isp + IMGO_FBC);
-
-	writel(cam->fmt, cam->isp + CAM_CTL_FMT_SEL);
-	writel((u32)cam->dma_addr, cam->isp + IMGO_BASE_ADDR);
+	writel(0x00000001, cam->isp + CAM_CTL_FMT_SEL);
+	writel((u32)buf->dma_addr, cam->isp + IMGO_BASE_ADDR);
 	writel(0, cam->isp + IMGO_OFST_ADDR);
-	writel(cam->stride - 1, cam->isp + IMGO_XSIZE);
-	writel(cam->height - 1, cam->isp + IMGO_YSIZE);
-	/* BUS_SIZE_EN=1 (bit 19), BUS_SIZE=1 (16-bit, bit 16) + byte stride */
-	writel(0x00090000 | (cam->stride & 0x3fff), cam->isp + IMGO_STRIDE);
+	writel(stride - 1, cam->isp + IMGO_XSIZE);
+	writel(height - 1, cam->isp + IMGO_YSIZE);
+	writel(0x00090000 | (stride & 0x3fff), cam->isp + IMGO_STRIDE);
 	writel(0x08000080, cam->isp + IMGO_CON);
 	writel(0x00400040, cam->isp + IMGO_CON2);
 	writel(0, cam->isp + IMGO_CROP);
 
-	writel(cam->width << 16, cam->isp + TG1_SEN_GRAB_PXL);
-	writel(cam->height << 16, cam->isp + TG1_SEN_GRAB_LIN);
+	/* Program TG1 grab window */
+	writel(width << 16, cam->isp + TG1_SEN_GRAB_PXL);
+	writel(height << 16, cam->isp + TG1_SEN_GRAB_LIN);
 	writel(0x00000005, cam->isp + TG1_SEN_MODE);
-	writel(0xffffffff, cam->isp + CAM_CTL_INT_EN);
-	/* Clear pending read-to-clear status */
+
+	/* Clear stale read-to-clear interrupt status and arm PASS1_TG1_DON */
 	(void)readl(cam->isp + CAM_CTL_INT_STATUS);
 	(void)readl(cam->isp + CAM_CTL_DMA_INT);
+	writel(ISP_INT_PASS1_TG1_DON, cam->isp + CAM_CTL_INT_EN);
 
 	/* Start IMGO DMA + TG1/PAK + VF */
 	writel(0x00000001, cam->isp + CAM_CTL_DMA_EN);
 	writel(0x00001001, cam->isp + CAM_CTL_EN1);
 	writel(0x00001001, cam->isp + TG1_VF_CON);
+}
 
-	deadline = jiffies + msecs_to_jiffies(cam->timeout_ms);
-	while (time_before(jiffies, deadline)) {
-		int_st |= readl(cam->isp + CAM_CTL_INT_STATUS);
-		dma_int |= readl(cam->isp + CAM_CTL_DMA_INT);
-		if (int_st & (ISP_INT_PASS1_TG1_DON | ISP_INT_FBC_IMGO_DONE))
-			break;
-		msleep(10);
+static irqreturn_t mt8163_cam_irq(int irq, void *dev_id)
+{
+	struct mt8163_cam *cam = dev_id;
+	struct mt8163_cam_port *port;
+	struct mt8163_cam_buf *done_buf = NULL, *next_buf = NULL;
+	unsigned long flags;
+	u32 int_st;
+
+	int_st = readl(cam->isp + CAM_CTL_INT_STATUS);
+	(void)readl(cam->isp + CAM_CTL_DMA_INT);
+	if (!int_st)
+		return IRQ_NONE;
+
+	spin_lock_irqsave(&cam->irq_lock, flags);
+	port = cam->active_port;
+	if (port && port->streaming && (int_st & ISP_INT_PASS1_TG1_DON)) {
+		mt8163_cam_isp_stop_locked(cam);
+		done_buf = port->active_buf;
+		port->active_buf = NULL;
+
+		if (done_buf) {
+			done_buf->vb.vb2_buf.timestamp = ktime_get_ns();
+			done_buf->vb.sequence = port->sequence++;
+			done_buf->vb.field = V4L2_FIELD_NONE;
+			vb2_set_plane_payload(&done_buf->vb.vb2_buf, 0,
+					      port->pix.sizeimage);
+		}
+
+		if (!list_empty(&port->queued_bufs)) {
+			next_buf = list_first_entry(&port->queued_bufs,
+						    struct mt8163_cam_buf,
+						    list);
+			list_del(&next_buf->list);
+			mt8163_cam_arm_buf_locked(port, next_buf);
+		}
 	}
+	spin_unlock_irqrestore(&cam->irq_lock, flags);
 
-	/* Stop VF / DMA */
-	writel(0, cam->isp + TG1_VF_CON);
-	writel(0, cam->isp + CAM_CTL_DMA_EN);
-	writel(0, cam->isp + CAM_CTL_EN1);
-	rmb();
+	if (done_buf)
+		vb2_buffer_done(&done_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
 
-	for (i = 0; i < bytes; i++) {
-		if (buf[i] != SENTINEL_BYTE)
-			changed++;
+	return IRQ_HANDLED;
+}
+
+/* ---------- Format helpers ---------- */
+
+static u32 mt8163_mbus_to_pixfmt(u32 code)
+{
+	switch (code) {
+	case MEDIA_BUS_FMT_SRGGB10_1X10:
+		return V4L2_PIX_FMT_SRGGB10;
+	case MEDIA_BUS_FMT_SGRBG10_1X10:
+		return V4L2_PIX_FMT_SGRBG10;
+	case MEDIA_BUS_FMT_SGBRG10_1X10:
+		return V4L2_PIX_FMT_SGBRG10;
+	case MEDIA_BUS_FMT_SBGGR10_1X10:
+	default:
+		return V4L2_PIX_FMT_SBGGR10;
 	}
+}
 
-	seq_printf(m, "bytes=%u changed=%u dma_addr=%pad\n",
-		   bytes, changed, &cam->dma_addr);
-	seq_printf(m, "INT_STATUS=0x%08x DMA_INT=0x%08x IMGO_ERR=0x%08x TG_ST=0x%08x\n",
-		   int_st, dma_int, readl(cam->isp + IMGO_ERR_STAT),
-		   readl(cam->isp + TG1_INTER_ST));
-	seq_printf(m, "S1_368=0x%08x S2_768=0x%08x S1_120=0x%08x S1_SIZE=0x%08x TOP_MUX=0x%08x\n",
-		   readl(cam->seninf + 0x368), readl(cam->seninf + 0x768),
-		   readl(cam->seninf + SENINF1_MUX_CTRL),
-		   readl(cam->seninf + SENINF1_MUX_SIZE),
-		   readl(cam->seninf + SENINF_TOP_MUX_CTRL));
-	seq_printf(m, "first16: %16ph\n", buf);
+static void mt8163_fill_pixfmt(struct v4l2_pix_format *pix, u32 width,
+			       u32 height, u32 pixfmt)
+{
+	pix->width = width;
+	pix->height = height;
+	pix->pixelformat = pixfmt;
+	pix->field = V4L2_FIELD_NONE;
+	pix->bytesperline = width * 2;
+	pix->sizeimage = pix->bytesperline * height;
+	pix->colorspace = V4L2_COLORSPACE_RAW;
+	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	pix->xfer_func = V4L2_XFER_FUNC_NONE;
+}
+
+static int mt8163_port_try_fmt(struct mt8163_cam_port *port,
+			       struct v4l2_pix_format *pix, u32 *out_code)
+{
+	struct v4l2_subdev_format sd_fmt = {
+		.which = V4L2_SUBDEV_FORMAT_TRY,
+		.pad = 0,
+	};
+	int ret;
+
+	sd_fmt.format.width = pix->width;
+	sd_fmt.format.height = pix->height;
+	sd_fmt.format.code = port->mbus_code ? port->mbus_code
+					     : MEDIA_BUS_FMT_SBGGR10_1X10;
+	sd_fmt.format.field = V4L2_FIELD_NONE;
+
+	ret = v4l2_subdev_call_state_try(port->sd, pad, set_fmt, &sd_fmt);
+	if (ret)
+		return ret;
+
+	mt8163_fill_pixfmt(pix, sd_fmt.format.width, sd_fmt.format.height,
+			   mt8163_mbus_to_pixfmt(sd_fmt.format.code));
+	if (out_code)
+		*out_code = sd_fmt.format.code;
 	return 0;
 }
-DEFINE_SHOW_ATTRIBUTE(mt8163_cam_capture);
 
-static ssize_t mt8163_cam_frame_read(struct file *file, char __user *ubuf,
-				     size_t count, loff_t *ppos)
+/* ---------- vb2_ops ---------- */
+
+static int mt8163_vb2_queue_setup(struct vb2_queue *q,
+				  unsigned int *nbuffers,
+				  unsigned int *nplanes,
+				  unsigned int sizes[],
+				  struct device *alloc_devs[])
 {
-	struct mt8163_cam *cam = file->private_data;
-	u32 bytes = min_t(u32, cam->stride * cam->height, cam->dma_size);
+	struct mt8163_cam_port *port = vb2_get_drv_priv(q);
 
-	if (!cam->dma_cpu)
-		return -ENOMEM;
+	if (*nplanes)
+		return sizes[0] < port->pix.sizeimage ? -EINVAL : 0;
 
-	return simple_read_from_buffer(ubuf, count, ppos, cam->dma_cpu, bytes);
+	*nplanes = 1;
+	sizes[0] = port->pix.sizeimage;
+	return 0;
 }
 
-static const struct file_operations mt8163_cam_frame_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = mt8163_cam_frame_read,
-	.llseek = default_llseek,
+static int mt8163_vb2_buf_prepare(struct vb2_buffer *vb)
+{
+	struct mt8163_cam_port *port = vb2_get_drv_priv(vb->vb2_queue);
+	struct mt8163_cam_buf *buf =
+		container_of(to_vb2_v4l2_buffer(vb), struct mt8163_cam_buf, vb);
+
+	if (vb2_plane_size(vb, 0) < port->pix.sizeimage)
+		return -EINVAL;
+
+	buf->dma_addr = vb2_dma_contig_plane_dma_addr(vb, 0);
+	vb2_set_plane_payload(vb, 0, port->pix.sizeimage);
+	return 0;
+}
+
+static void mt8163_vb2_buf_finish(struct vb2_buffer *vb)
+{
+	struct mt8163_cam_port *port = vb2_get_drv_priv(vb->vb2_queue);
+	u64 *p;
+	size_t n, i;
+
+	if (vb->state != VB2_BUF_STATE_DONE)
+		return;
+
+	/*
+	 * MT8163 IMGO FMT_SEL=1 writes low 8 bits in byte 0 and high 2 bits
+	 * in byte 1 [1:0], with packed metadata in byte 1 [7:2].  Mask to
+	 * standard 10-bit little-endian (0..1023) for V4L2_PIX_FMT_S*10.
+	 */
+	p = vb2_plane_vaddr(vb, 0);
+	if (!p)
+		return;
+	n = port->pix.sizeimage / sizeof(u64);
+	for (i = 0; i < n; i++)
+		p[i] &= 0x03ff03ff03ff03ffULL;
+}
+
+static void mt8163_vb2_buf_queue(struct vb2_buffer *vb)
+{
+	struct mt8163_cam_port *port = vb2_get_drv_priv(vb->vb2_queue);
+	struct mt8163_cam *cam = port->cam;
+	struct mt8163_cam_buf *buf =
+		container_of(to_vb2_v4l2_buffer(vb), struct mt8163_cam_buf, vb);
+	unsigned long flags;
+
+	spin_lock_irqsave(&cam->irq_lock, flags);
+	if (port->streaming && !port->active_buf)
+		mt8163_cam_arm_buf_locked(port, buf);
+	else
+		list_add_tail(&buf->list, &port->queued_bufs);
+	spin_unlock_irqrestore(&cam->irq_lock, flags);
+}
+
+static void mt8163_return_all_bufs(struct mt8163_cam_port *port,
+				   enum vb2_buffer_state state)
+{
+	struct mt8163_cam *cam = port->cam;
+	struct mt8163_cam_buf *buf, *tmp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&cam->irq_lock, flags);
+	if (port->active_buf) {
+		vb2_buffer_done(&port->active_buf->vb.vb2_buf, state);
+		port->active_buf = NULL;
+	}
+	list_for_each_entry_safe(buf, tmp, &port->queued_bufs, list) {
+		list_del(&buf->list);
+		vb2_buffer_done(&buf->vb.vb2_buf, state);
+	}
+	spin_unlock_irqrestore(&cam->irq_lock, flags);
+}
+
+static int mt8163_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
+{
+	struct mt8163_cam_port *port = vb2_get_drv_priv(q);
+	struct mt8163_cam *cam = port->cam;
+	struct mt8163_cam_buf *first = NULL;
+	unsigned long flags;
+	int ret;
+
+	mutex_lock(&cam->hw_lock);
+	if (cam->active_port && cam->active_port != port) {
+		mutex_unlock(&cam->hw_lock);
+		mt8163_return_all_bufs(port, VB2_BUF_STATE_QUEUED);
+		return -EBUSY;
+	}
+	cam->active_port = port;
+	mutex_unlock(&cam->hw_lock);
+
+	ret = clk_prepare_enable(cam->clk_cam_mdp);
+	if (ret)
+		goto err_release_port;
+
+	/* Init CSI/SENINF before enabling sensor streaming */
+	mt8163_cam_init_csi(cam, port->id, port->lanes);
+
+	ret = v4l2_subdev_call(port->sd, video, s_stream, 1);
+	if (ret) {
+		dev_err(cam->dev, "port%u s_stream(1) failed: %d\n",
+			port->id, ret);
+		goto err_clk;
+	}
+
+	port->sequence = 0;
+
+	spin_lock_irqsave(&cam->irq_lock, flags);
+	port->streaming = true;
+	if (!list_empty(&port->queued_bufs)) {
+		first = list_first_entry(&port->queued_bufs,
+					 struct mt8163_cam_buf, list);
+		list_del(&first->list);
+		mt8163_cam_arm_buf_locked(port, first);
+	}
+	spin_unlock_irqrestore(&cam->irq_lock, flags);
+
+	return 0;
+
+err_clk:
+	clk_disable_unprepare(cam->clk_cam_mdp);
+err_release_port:
+	mutex_lock(&cam->hw_lock);
+	if (cam->active_port == port)
+		cam->active_port = NULL;
+	mutex_unlock(&cam->hw_lock);
+	mt8163_return_all_bufs(port, VB2_BUF_STATE_QUEUED);
+	return ret;
+}
+
+static void mt8163_vb2_stop_streaming(struct vb2_queue *q)
+{
+	struct mt8163_cam_port *port = vb2_get_drv_priv(q);
+	struct mt8163_cam *cam = port->cam;
+	unsigned long flags;
+
+	spin_lock_irqsave(&cam->irq_lock, flags);
+	port->streaming = false;
+	mt8163_cam_isp_stop_locked(cam);
+	spin_unlock_irqrestore(&cam->irq_lock, flags);
+
+	synchronize_irq(cam->irq);
+
+	v4l2_subdev_call(port->sd, video, s_stream, 0);
+	clk_disable_unprepare(cam->clk_cam_mdp);
+
+	mt8163_return_all_bufs(port, VB2_BUF_STATE_ERROR);
+
+	mutex_lock(&cam->hw_lock);
+	if (cam->active_port == port)
+		cam->active_port = NULL;
+	mutex_unlock(&cam->hw_lock);
+}
+
+static const struct vb2_ops mt8163_vb2_ops = {
+	.queue_setup = mt8163_vb2_queue_setup,
+	.buf_prepare = mt8163_vb2_buf_prepare,
+	.buf_finish = mt8163_vb2_buf_finish,
+	.buf_queue = mt8163_vb2_buf_queue,
+	.start_streaming = mt8163_vb2_start_streaming,
+	.stop_streaming = mt8163_vb2_stop_streaming,
 };
 
-static int seninf_init_set(void *data, u64 val)
-{
-	struct mt8163_cam *cam = data;
+/* ---------- v4l2_ioctl_ops ---------- */
 
-	if (val) {
-		writel(0xffffffff, cam->imgsys + IMG_CG_CLR);
-		mt8163_cam_init_csi(cam, cam->csi0, 0x000, cam->csi0_lanes);
-		mt8163_cam_init_csi(cam, cam->csi1, 0x400, cam->csi1_lanes);
+static int mt8163_vidioc_querycap(struct file *file, void *priv,
+				  struct v4l2_capability *cap)
+{
+	struct mt8163_cam_port *port = video_drvdata(file);
+
+	strscpy(cap->driver, "mt8163-cam", sizeof(cap->driver));
+	snprintf(cap->card, sizeof(cap->card), "mt8163-cam-%s", port->sd->name);
+	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:mt8163-cam-%u",
+		 port->id);
+	return 0;
+}
+
+static int mt8163_vidioc_enum_fmt(struct file *file, void *priv,
+				  struct v4l2_fmtdesc *f)
+{
+	struct mt8163_cam_port *port = video_drvdata(file);
+
+	if (f->index > 0)
+		return -EINVAL;
+	f->pixelformat = port->pix.pixelformat;
+	return 0;
+}
+
+static int mt8163_vidioc_enum_framesizes(struct file *file, void *priv,
+					 struct v4l2_frmsizeenum *fsize)
+{
+	struct mt8163_cam_port *port = video_drvdata(file);
+	struct v4l2_subdev_frame_size_enum fse = {
+		.index = fsize->index,
+		.pad = 0,
+		.code = port->mbus_code,
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+	};
+	struct v4l2_subdev_state *sd_state;
+	int ret;
+
+	if (fsize->pixel_format != port->pix.pixelformat)
+		return -EINVAL;
+
+	sd_state = v4l2_subdev_get_locked_active_state(port->sd);
+	ret = v4l2_subdev_call(port->sd, pad, enum_frame_size, sd_state, &fse);
+	if (sd_state)
+		v4l2_subdev_unlock_state(sd_state);
+	if (ret)
+		return ret;
+
+	fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
+	fsize->discrete.width = fse.max_width;
+	fsize->discrete.height = fse.max_height;
+	return 0;
+}
+
+static int mt8163_vidioc_g_fmt(struct file *file, void *priv,
+			       struct v4l2_format *f)
+{
+	struct mt8163_cam_port *port = video_drvdata(file);
+
+	f->fmt.pix = port->pix;
+	return 0;
+}
+
+static int mt8163_vidioc_try_fmt(struct file *file, void *priv,
+				 struct v4l2_format *f)
+{
+	struct mt8163_cam_port *port = video_drvdata(file);
+
+	return mt8163_port_try_fmt(port, &f->fmt.pix, NULL);
+}
+
+static int mt8163_vidioc_s_fmt(struct file *file, void *priv,
+			       struct v4l2_format *f)
+{
+	struct mt8163_cam_port *port = video_drvdata(file);
+	struct v4l2_subdev_format sd_fmt = {
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+		.pad = 0,
+	};
+	struct v4l2_subdev_state *sd_state;
+	u32 code = port->mbus_code;
+	int ret;
+
+	if (vb2_is_busy(&port->vb2_q))
+		return -EBUSY;
+
+	ret = mt8163_port_try_fmt(port, &f->fmt.pix, &code);
+	if (ret)
+		return ret;
+
+	sd_fmt.format.width = f->fmt.pix.width;
+	sd_fmt.format.height = f->fmt.pix.height;
+	sd_fmt.format.code = code;
+	sd_fmt.format.field = V4L2_FIELD_NONE;
+
+	sd_state = v4l2_subdev_get_locked_active_state(port->sd);
+	ret = v4l2_subdev_call(port->sd, pad, set_fmt, sd_state, &sd_fmt);
+	if (sd_state)
+		v4l2_subdev_unlock_state(sd_state);
+	if (ret)
+		return ret;
+
+	port->mbus_code = sd_fmt.format.code;
+	mt8163_fill_pixfmt(&port->pix, sd_fmt.format.width,
+			   sd_fmt.format.height,
+			   mt8163_mbus_to_pixfmt(sd_fmt.format.code));
+	f->fmt.pix = port->pix;
+	return 0;
+}
+
+static int mt8163_vidioc_enum_input(struct file *file, void *priv,
+				    struct v4l2_input *inp)
+{
+	struct mt8163_cam_port *port = video_drvdata(file);
+
+	if (inp->index > 0)
+		return -EINVAL;
+	inp->type = V4L2_INPUT_TYPE_CAMERA;
+	snprintf(inp->name, sizeof(inp->name), "CSI%u (%s)",
+		 port->id, port->sd->name);
+	return 0;
+}
+
+static int mt8163_vidioc_g_input(struct file *file, void *priv,
+				 unsigned int *i)
+{
+	*i = 0;
+	return 0;
+}
+
+static int mt8163_vidioc_s_input(struct file *file, void *priv,
+				 unsigned int i)
+{
+	return i == 0 ? 0 : -EINVAL;
+}
+
+static const struct v4l2_ioctl_ops mt8163_ioctl_ops = {
+	.vidioc_querycap = mt8163_vidioc_querycap,
+	.vidioc_enum_fmt_vid_cap = mt8163_vidioc_enum_fmt,
+	.vidioc_enum_framesizes = mt8163_vidioc_enum_framesizes,
+	.vidioc_g_fmt_vid_cap = mt8163_vidioc_g_fmt,
+	.vidioc_try_fmt_vid_cap = mt8163_vidioc_try_fmt,
+	.vidioc_s_fmt_vid_cap = mt8163_vidioc_s_fmt,
+	.vidioc_enum_input = mt8163_vidioc_enum_input,
+	.vidioc_g_input = mt8163_vidioc_g_input,
+	.vidioc_s_input = mt8163_vidioc_s_input,
+	.vidioc_reqbufs = vb2_ioctl_reqbufs,
+	.vidioc_querybuf = vb2_ioctl_querybuf,
+	.vidioc_qbuf = vb2_ioctl_qbuf,
+	.vidioc_dqbuf = vb2_ioctl_dqbuf,
+	.vidioc_expbuf = vb2_ioctl_expbuf,
+	.vidioc_create_bufs = vb2_ioctl_create_bufs,
+	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
+	.vidioc_streamon = vb2_ioctl_streamon,
+	.vidioc_streamoff = vb2_ioctl_streamoff,
+};
+
+static const struct v4l2_file_operations mt8163_fops = {
+	.owner = THIS_MODULE,
+	.open = v4l2_fh_open,
+	.release = vb2_fop_release,
+	.read = vb2_fop_read,
+	.poll = vb2_fop_poll,
+	.mmap = vb2_fop_mmap,
+	.unlocked_ioctl = video_ioctl2,
+};
+
+/* ---------- v4l2_async_notifier ---------- */
+
+static int mt8163_cam_async_bound(struct v4l2_async_notifier *notifier,
+				  struct v4l2_subdev *sd,
+				  struct v4l2_async_connection *asc)
+{
+	struct mt8163_cam *cam = container_of(notifier, struct mt8163_cam,
+					      notifier);
+	struct mt8163_cam_asc *cam_asc =
+		container_of(asc, struct mt8163_cam_asc, asc);
+	struct mt8163_cam_port *port = cam_asc->port;
+	struct v4l2_subdev_format sd_fmt = {
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+		.pad = 0,
+	};
+	struct v4l2_subdev_state *sd_state;
+	struct vb2_queue *q;
+	struct video_device *vdev;
+	int ret;
+
+	if (!port)
+		return -ENODEV;
+
+	port->sd = sd;
+
+	/* Query initial active format from sensor */
+	sd_state = v4l2_subdev_get_locked_active_state(sd);
+	ret = v4l2_subdev_call(sd, pad, get_fmt, sd_state, &sd_fmt);
+	if (sd_state)
+		v4l2_subdev_unlock_state(sd_state);
+	if (ret) {
+		sd_fmt.format.width = 1296;
+		sd_fmt.format.height = 972;
+		sd_fmt.format.code = MEDIA_BUS_FMT_SBGGR10_1X10;
 	}
+	port->mbus_code = sd_fmt.format.code;
+	mt8163_fill_pixfmt(&port->pix, sd_fmt.format.width,
+			   sd_fmt.format.height,
+			   mt8163_mbus_to_pixfmt(sd_fmt.format.code));
+
+	/* Initialize vb2 queue */
+	q = &port->vb2_q;
+	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	q->io_modes = VB2_MMAP | VB2_DMABUF | VB2_READ;
+	q->drv_priv = port;
+	q->buf_struct_size = sizeof(struct mt8163_cam_buf);
+	q->ops = &mt8163_vb2_ops;
+	q->mem_ops = &vb2_dma_contig_memops;
+	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+	q->min_queued_buffers = 1;
+	q->lock = &port->lock;
+	q->dev = cam->dev;
+
+	ret = vb2_queue_init(q);
+	if (ret)
+		return ret;
+
+	/* Register /dev/video* for this sensor */
+	vdev = &port->vdev;
+	snprintf(vdev->name, sizeof(vdev->name), "mt8163-csi%u-%s",
+		 port->id, sd->name);
+	vdev->v4l2_dev = &cam->v4l2_dev;
+	vdev->fops = &mt8163_fops;
+	vdev->ioctl_ops = &mt8163_ioctl_ops;
+	vdev->release = video_device_release_empty;
+	vdev->queue = q;
+	vdev->lock = &port->lock;
+	vdev->ctrl_handler = sd->ctrl_handler;
+	vdev->device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING |
+			    V4L2_CAP_READWRITE;
+	video_set_drvdata(vdev, port);
+
+	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
+	if (ret)
+		return ret;
+
+	dev_info(cam->dev, "bound %s on CSI%u (%u lanes) -> /dev/%s (%ux%u)\n",
+		 sd->name, port->id, port->lanes,
+		 video_device_node_name(vdev),
+		 port->pix.width, port->pix.height);
 	return 0;
 }
-DEFINE_DEBUGFS_ATTRIBUTE(seninf_init_fops, NULL, seninf_init_set, "%llu\n");
 
-static int reg_val_get(void *data, u64 *val)
+static void mt8163_cam_async_unbind(struct v4l2_async_notifier *notifier,
+				    struct v4l2_subdev *sd,
+				    struct v4l2_async_connection *asc)
 {
-	struct mt8163_cam *cam = data;
-	u32 max_sz;
-	void __iomem *base = cam_bank_base(cam, cam->reg_bank, &max_sz);
+	struct mt8163_cam *cam = container_of(notifier, struct mt8163_cam,
+					      notifier);
+	int i;
 
-	if (!base || (cam->reg_off & 3) || cam->reg_off >= max_sz)
-		return -EINVAL;
-	*val = readl(base + cam->reg_off);
-	return 0;
+	for (i = 0; i < MT8163_CAM_MAX_PORTS; i++) {
+		if (cam->ports[i].sd == sd) {
+			video_unregister_device(&cam->ports[i].vdev);
+			cam->ports[i].sd = NULL;
+			break;
+		}
+	}
 }
 
-static int reg_val_set(void *data, u64 val)
+static const struct v4l2_async_notifier_operations mt8163_cam_async_ops = {
+	.bound = mt8163_cam_async_bound,
+	.unbind = mt8163_cam_async_unbind,
+};
+
+/* ---------- Platform driver ---------- */
+
+static int mt8163_cam_parse_ports(struct mt8163_cam *cam)
 {
-	struct mt8163_cam *cam = data;
-	u32 max_sz;
-	void __iomem *base = cam_bank_base(cam, cam->reg_bank, &max_sz);
+	struct fwnode_handle *ep = NULL;
+	int found = 0;
 
-	if (!base || (cam->reg_off & 3) || cam->reg_off >= max_sz)
-		return -EINVAL;
-	writel((u32)val, base + cam->reg_off);
-	return 0;
+	fwnode_graph_for_each_endpoint(dev_fwnode(cam->dev), ep) {
+		struct v4l2_fwnode_endpoint vep = {
+			.bus_type = V4L2_MBUS_CSI2_DPHY,
+		};
+		struct mt8163_cam_asc *cam_asc;
+		struct mt8163_cam_port *port;
+		int ret;
+
+		ret = v4l2_fwnode_endpoint_parse(ep, &vep);
+		if (ret || vep.base.port >= MT8163_CAM_MAX_PORTS)
+			continue;
+
+		port = &cam->ports[vep.base.port];
+		port->cam = cam;
+		port->id = vep.base.port;
+		port->lanes = vep.bus.mipi_csi2.num_data_lanes ?: 1;
+		mutex_init(&port->lock);
+		INIT_LIST_HEAD(&port->queued_bufs);
+
+		cam_asc = v4l2_async_nf_add_fwnode_remote(&cam->notifier, ep,
+							  struct mt8163_cam_asc);
+		if (IS_ERR(cam_asc)) {
+			fwnode_handle_put(ep);
+			return PTR_ERR(cam_asc);
+		}
+		cam_asc->port = port;
+		found++;
+	}
+
+	return found;
 }
-DEFINE_DEBUGFS_ATTRIBUTE(reg_val_fops, reg_val_get, reg_val_set, "0x%08llx\n");
 
 static int mt8163_cam_probe(struct platform_device *pdev)
 {
+	struct clk_init_data clk_init = {};
 	struct mt8163_cam *cam;
-	int ret;
+	int ret, nports;
 
 	cam = devm_kzalloc(&pdev->dev, sizeof(*cam), GFP_KERNEL);
 	if (!cam)
 		return -ENOMEM;
 
 	cam->dev = &pdev->dev;
-	cam->width = 1600;
-	cam->height = 1200;
-	cam->stride = 3200;
-	cam->fmt = 0x00000001;
-	cam->mux_ctrl = 0x9eff0080;
-	cam->top_mux = 0x00003201;
-	cam->csi0_lanes = 2;
-	cam->csi1_lanes = 1;
-	cam->timeout_ms = 1000;
+	mutex_init(&cam->mclk_lock);
+	mutex_init(&cam->hw_lock);
+	spin_lock_init(&cam->irq_lock);
 
-	cam->imgsys = devm_ioremap(&pdev->dev, IMGSYS_BASE, IMGSYS_SIZE);
-	cam->larb2 = devm_ioremap(&pdev->dev, LARB2_BASE, LARB2_SIZE);
-	cam->isp = devm_ioremap(&pdev->dev, ISP_BASE, ISP_SIZE);
-	cam->seninf = devm_ioremap(&pdev->dev, SENINF_BASE, SENINF_SIZE);
-	cam->csi0 = devm_ioremap(&pdev->dev, CSI0_BASE, CSI_SIZE);
-	cam->csi1 = devm_ioremap(&pdev->dev, CSI1_BASE, CSI_SIZE);
-	if (!cam->imgsys || !cam->larb2 || !cam->isp ||
-	    !cam->seninf || !cam->csi0 || !cam->csi1)
-		return -ENOMEM;
+	cam->isp = devm_platform_ioremap_resource_byname(pdev, "isp");
+	if (IS_ERR(cam->isp))
+		return PTR_ERR(cam->isp);
+	cam->seninf = devm_platform_ioremap_resource_byname(pdev, "seninf");
+	if (IS_ERR(cam->seninf))
+		return PTR_ERR(cam->seninf);
+	cam->imgsys = devm_platform_ioremap_resource_byname(pdev, "imgsys");
+	if (IS_ERR(cam->imgsys))
+		return PTR_ERR(cam->imgsys);
+	cam->larb2 = devm_platform_ioremap_resource_byname(pdev, "larb2");
+	if (IS_ERR(cam->larb2))
+		return PTR_ERR(cam->larb2);
+	cam->csi0 = devm_platform_ioremap_resource_byname(pdev, "csi0");
+	if (IS_ERR(cam->csi0))
+		return PTR_ERR(cam->csi0);
+	cam->csi1 = devm_platform_ioremap_resource_byname(pdev, "csi1");
+	if (IS_ERR(cam->csi1))
+		return PTR_ERR(cam->csi1);
+
+	cam->topckgen = syscon_regmap_lookup_by_phandle(pdev->dev.of_node,
+							"mediatek,topckgen");
+	if (IS_ERR(cam->topckgen))
+		return PTR_ERR(cam->topckgen);
+
+	cam->clk_cam_mdp = devm_clk_get(&pdev->dev, "cam_mdp");
+	if (IS_ERR(cam->clk_cam_mdp))
+		return PTR_ERR(cam->clk_cam_mdp);
+	cam->clk_univpll_d26 = devm_clk_get(&pdev->dev, "univpll_d26");
+	if (IS_ERR(cam->clk_univpll_d26))
+		return PTR_ERR(cam->clk_univpll_d26);
+
+	cam->irq = platform_get_irq(pdev, 0);
+	if (cam->irq < 0)
+		return cam->irq;
 
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
 
-	{
-		static const u32 try_sizes[] = {
-			DMA_BUF_SIZE, 2 * 1024 * 1024, 1 * 1024 * 1024, 512 * 1024
-		};
-		int i;
+	/* Register 24 MHz CMMCLK provider before sensor subdevs probe */
+	clk_init.name = "cmmclk";
+	clk_init.ops = &mt8163_cmmclk_ops;
+	cam->mclk_hw.init = &clk_init;
+	ret = devm_clk_hw_register(&pdev->dev, &cam->mclk_hw);
+	if (ret)
+		return ret;
+	ret = devm_of_clk_add_hw_provider(&pdev->dev, of_clk_hw_simple_get,
+					  &cam->mclk_hw);
+	if (ret)
+		return ret;
 
-		for (i = 0; i < ARRAY_SIZE(try_sizes); i++) {
-			cam->dma_cpu = dmam_alloc_coherent(&pdev->dev,
-							   try_sizes[i],
-							   &cam->dma_addr,
-							   GFP_KERNEL);
-			if (cam->dma_cpu) {
-				cam->dma_size = try_sizes[i];
-				break;
-			}
-		}
-		if (!cam->dma_cpu)
-			dev_warn(&pdev->dev, "dma coherent alloc failed; capture disabled\n");
+	ret = devm_request_irq(&pdev->dev, cam->irq, mt8163_cam_irq, 0,
+			       dev_name(&pdev->dev), cam);
+	if (ret)
+		return ret;
+
+	ret = v4l2_device_register(&pdev->dev, &cam->v4l2_dev);
+	if (ret)
+		return ret;
+
+	v4l2_async_nf_init(&cam->notifier, &cam->v4l2_dev);
+	cam->notifier.ops = &mt8163_cam_async_ops;
+
+	nports = mt8163_cam_parse_ports(cam);
+	if (nports < 0) {
+		ret = nports;
+		goto err_nf;
 	}
 
-	cam->dbg = debugfs_create_dir("mt8163-cam", NULL);
-	debugfs_create_file("regs", 0444, cam->dbg, cam, &mt8163_cam_regs_fops);
-	debugfs_create_file("capture", 0444, cam->dbg, cam, &mt8163_cam_capture_fops);
-	debugfs_create_file("frame", 0444, cam->dbg, cam, &mt8163_cam_frame_fops);
-	debugfs_create_file("seninf_init", 0200, cam->dbg, cam, &seninf_init_fops);
-	debugfs_create_file("reg_val", 0644, cam->dbg, cam, &reg_val_fops);
-	debugfs_create_x32("reg_bank", 0644, cam->dbg, &cam->reg_bank);
-	debugfs_create_x32("reg_off", 0644, cam->dbg, &cam->reg_off);
-	debugfs_create_u32("width", 0644, cam->dbg, &cam->width);
-	debugfs_create_u32("height", 0644, cam->dbg, &cam->height);
-	debugfs_create_u32("stride", 0644, cam->dbg, &cam->stride);
-	debugfs_create_x32("fmt", 0644, cam->dbg, &cam->fmt);
-	debugfs_create_x32("mux_ctrl", 0644, cam->dbg, &cam->mux_ctrl);
-	debugfs_create_x32("top_mux", 0644, cam->dbg, &cam->top_mux);
-	debugfs_create_u32("csi0_lanes", 0644, cam->dbg, &cam->csi0_lanes);
-	debugfs_create_u32("csi1_lanes", 0644, cam->dbg, &cam->csi1_lanes);
-	debugfs_create_u32("timeout_ms", 0644, cam->dbg, &cam->timeout_ms);
+	ret = v4l2_async_nf_register(&cam->notifier);
+	if (ret)
+		goto err_nf;
 
 	platform_set_drvdata(pdev, cam);
-	dev_info(&pdev->dev, "mt8163-cam debugfs ready, dma_addr=%pad\n",
-		 &cam->dma_addr);
+	dev_info(&pdev->dev, "mt8163 V4L2 camera ready (irq=%d, ports=%d)\n",
+		 cam->irq, nports);
 	return 0;
+
+err_nf:
+	v4l2_async_nf_cleanup(&cam->notifier);
+	v4l2_device_unregister(&cam->v4l2_dev);
+	return ret;
 }
 
 static void mt8163_cam_remove(struct platform_device *pdev)
 {
 	struct mt8163_cam *cam = platform_get_drvdata(pdev);
 
-	debugfs_remove_recursive(cam->dbg);
+	v4l2_async_nf_unregister(&cam->notifier);
+	v4l2_async_nf_cleanup(&cam->notifier);
+	v4l2_device_unregister(&cam->v4l2_dev);
 }
 
 static const struct of_device_id mt8163_cam_of_match[] = {
-	{ .compatible = "mediatek,mt8163-cam-debug" },
+	{ .compatible = "mediatek,mt8163-cam" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, mt8163_cam_of_match);
@@ -500,5 +1048,5 @@ static struct platform_driver mt8163_cam_driver = {
 };
 module_platform_driver(mt8163_cam_driver);
 
-MODULE_DESCRIPTION("Minimal MediaTek MT8163 camera/SENINF/IMGO bring-up driver");
+MODULE_DESCRIPTION("MediaTek MT8163 V4L2 camera capture driver");
 MODULE_LICENSE("GPL");

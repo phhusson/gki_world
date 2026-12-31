@@ -250,6 +250,12 @@
 			bias-pull-up;
 		};
 	};
+
+	cam_mclk_default: cam-mclk-default {
+		pins-mclk {
+			pinmux = <0x7701>; /* GPIO119 / CMMCLK */
+		};
+	};
 };
 
 &i2c0 {
@@ -332,7 +338,7 @@
 
 &i2c1 {
 	status = "okay";
-	clock-frequency = <100000>;
+	clock-frequency = <400000>;
 
 	ext_vproc: regulator@60 {
 		compatible = "silergy,syr827";
@@ -347,15 +353,99 @@
 	};
 };
 
+&ldo_vcama {
+	regulator-min-microvolt = <2800000>;
+	regulator-max-microvolt = <2800000>;
+};
+
+&ldo_vcamd {
+	regulator-min-microvolt = <1200000>;
+	regulator-max-microvolt = <1200000>;
+};
+
 / {
-	cam_debug {
-		compatible = "mediatek,mt8163-cam-debug";
+	cam: camera@15004000 {
+		compatible = "mediatek,mt8163-cam";
+		reg = <0x0 0x15004000 0x0 0x4000>,
+		      <0x0 0x15008000 0x0 0x1000>,
+		      <0x0 0x15000000 0x0 0x1000>,
+		      <0x0 0x15001000 0x0 0x1000>,
+		      <0x0 0x10217000 0x0 0x100>,
+		      <0x0 0x10218000 0x0 0x100>;
+		reg-names = "isp", "seninf", "imgsys", "larb2", "csi0", "csi1";
+		interrupt-parent = <&sysirq>;
+		interrupts = <GIC_SPI 219 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&mmsys CLK_MM_CAM_MDP>,
+			 <&topckgen CLK_TOP_UNIVPLL_D26>;
+		clock-names = "cam_mdp", "univpll_d26";
+		mediatek,topckgen = <&topckgen>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk_default>;
+		#clock-cells = <0>;
+		clock-output-names = "cmmclk";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				cam_csi0_in: endpoint {
+					remote-endpoint = <&ov5670_out>;
+					data-lanes = <1 2>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+				cam_csi1_in: endpoint {
+					remote-endpoint = <&ov2680_out>;
+					data-lanes = <1>;
+				};
+			};
+		};
 	};
 };
 
 &i2c2 {
 	status = "okay";
 	clock-frequency = <100000>;
+
+	ov5670: camera-sensor@10 {
+		compatible = "ovti,ov5670";
+		reg = <0x10>;
+		clocks = <&cam>;
+		avdd-supply = <&ldo_vcama>;
+		dvdd-supply = <&ldo_vcamd>;
+		dovdd-supply = <&ldo_vcamio>;
+		reset-gpios = <&pio 56 1>; /* GPIO56 cam0_pnd, active low */
+
+		port {
+			ov5670_out: endpoint {
+				remote-endpoint = <&cam_csi0_in>;
+				data-lanes = <1 2>;
+				link-frequencies = /bits/ 64 <422400000>;
+			};
+		};
+	};
+
+	ov2680: camera-sensor@36 {
+		compatible = "ovti,ov2680";
+		reg = <0x36>;
+		clocks = <&cam>;
+		clock-names = "xvclk";
+		AVDD-supply = <&ldo_vcama>;
+		DVDD-supply = <&ldo_vcamd>;
+		DOVDD-supply = <&ldo_vcamio>;
+		powerdown-gpios = <&pio 54 1>; /* GPIO54 cam1_pnd, active low */
+
+		port {
+			ov2680_out: endpoint {
+				remote-endpoint = <&cam_csi1_in>;
+				data-lanes = <1>;
+			};
+		};
+	};
 
 	als@1c {
 		compatible = "dynaimage,al3320a";

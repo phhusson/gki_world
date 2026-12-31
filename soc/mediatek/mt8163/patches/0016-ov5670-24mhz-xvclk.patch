@@ -1,0 +1,77 @@
+diff --git a/drivers/media/i2c/ov5670.c b/drivers/media/i2c/ov5670.c
+index 04b3183b7..62daa79a4 100644
+--- a/drivers/media/i2c/ov5670.c
++++ b/drivers/media/i2c/ov5670.c
+@@ -19,6 +19,7 @@
+ #include <media/v4l2-fwnode.h>
+ 
+ #define OV5670_XVCLK_FREQ		19200000
++#define OV5670_XVCLK_FREQ_24M		24000000
+ 
+ #define OV5670_REG_CHIP_ID		0x300a
+ #define OV5670_CHIP_ID			0x005670
+@@ -163,6 +164,24 @@ static const struct ov5670_reg mipi_data_rate_840mbps[] = {
+ 	{0x3031, 0x0a},
+ };
+ 
++static const struct ov5670_reg mipi_data_rate_840mbps_24mhz[] = {
++	{0x0300, 0x04},
++	{0x0301, 0x00},
++	{0x0302, 0x6a},
++	{0x0303, 0x00},
++	{0x0304, 0x03},
++	{0x0305, 0x01},
++	{0x0306, 0x01},
++	{0x030a, 0x00},
++	{0x030b, 0x00},
++	{0x030c, 0x00},
++	{0x030d, 0x1e},
++	{0x030e, 0x00},
++	{0x030f, 0x06},
++	{0x0312, 0x01},
++	{0x3031, 0x0a},
++};
++
+ static const struct ov5670_reg mode_2592x1944_regs[] = {
+ 	{0x3000, 0x00},
+ 	{0x3002, 0x21},
+@@ -1874,6 +1893,7 @@ struct ov5670 {
+ 
+ 	/* xvclk input clock */
+ 	struct clk *xvclk;
++	u32 xvclk_freq;
+ 
+ 	/* Regulators */
+ 	struct regulator_bulk_data supplies[OV5670_NUM_SUPPLIES];
+@@ -2407,7 +2427,15 @@ static int ov5670_start_streaming(struct ov5670 *ov5670)
+ 
+ 	/* Setup PLL */
+ 	link_freq_index = ov5670->cur_mode->link_freq_index;
+-	reg_list = &link_freq_configs[link_freq_index].reg_list;
++	if (ov5670->xvclk_freq == OV5670_XVCLK_FREQ_24M) {
++		static const struct ov5670_reg_list pll_24m = {
++			.num_of_regs = ARRAY_SIZE(mipi_data_rate_840mbps_24mhz),
++			.regs = mipi_data_rate_840mbps_24mhz,
++		};
++		reg_list = &pll_24m;
++	} else {
++		reg_list = &link_freq_configs[link_freq_index].reg_list;
++	}
+ 	ret = ov5670_write_reg_list(ov5670, reg_list);
+ 	if (ret) {
+ 		dev_err(ov5670->dev, "%s failed to set plls\n", __func__);
+@@ -2661,11 +2689,13 @@ static int ov5670_probe(struct i2c_client *client)
+ 				     "error getting clock\n");
+ 
+ 	input_clk = clk_get_rate(ov5670->xvclk);
+-	if (input_clk != OV5670_XVCLK_FREQ) {
++	if (input_clk != OV5670_XVCLK_FREQ &&
++	    input_clk != OV5670_XVCLK_FREQ_24M) {
+ 		dev_err(ov5670->dev,
+ 			"Unsupported clock frequency %u\n", input_clk);
+ 		return -EINVAL;
+ 	}
++	ov5670->xvclk_freq = input_clk;
+ 
+ 	/* Initialize subdev */
+ 	v4l2_i2c_subdev_init(&ov5670->sd, client, &ov5670_subdev_ops);

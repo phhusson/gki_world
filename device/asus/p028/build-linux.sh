@@ -30,6 +30,27 @@ done
 
 KBUILD="make -C $KERNEL ARCH=arm64 CROSS_COMPILE=$CROSS_COMPILE"
 
+cp "$ROOT/soc/mediatek/mt8163/camera/mt8163-cam.c" \
+   "$KERNEL/drivers/soc/mediatek/"
+if ! grep -q VIDEO_MT8163_CAM "$KERNEL/drivers/soc/mediatek/Kconfig"; then
+	sed -i '/^endmenu$/i\
+config VIDEO_MT8163_CAM\
+\tbool "MediaTek MT8163 V4L2 camera capture driver"\
+\tdepends on VIDEO_DEV\
+\tselect VIDEOBUF2_V4L2\
+\tselect VIDEOBUF2_DMA_CONTIG\
+\tselect V4L2_ASYNC\
+\tselect V4L2_FWNODE\
+' "$KERNEL/drivers/soc/mediatek/Kconfig"
+fi
+if ! grep -q mt8163-cam "$KERNEL/drivers/soc/mediatek/Makefile"; then
+	echo 'obj-$(CONFIG_VIDEO_MT8163_CAM) += mt8163-cam.o' \
+		>> "$KERNEL/drivers/soc/mediatek/Makefile"
+else
+	sed -i 's/obj-\$(CONFIG_ARCH_MEDIATEK) += mt8163-cam.o/obj-$(CONFIG_VIDEO_MT8163_CAM) += mt8163-cam.o/' \
+		"$KERNEL/drivers/soc/mediatek/Makefile"
+fi
+
 $KBUILD allnoconfig
 CONF_TMP=$(mktemp -d)
 "$KERNEL/scripts/kconfig/merge_config.sh" -m -O "$CONF_TMP" \
@@ -94,13 +115,6 @@ cp "$ROOT/soc/mediatek/mt8163/audio/mt8163-mic.c" \
    "$KERNEL/drivers/soc/mediatek/"
 if ! grep -q mt8163-mic "$KERNEL/drivers/soc/mediatek/Makefile"; then
 	echo 'obj-$(CONFIG_ARCH_MEDIATEK) += mt8163-mic.o' \
-		>> "$KERNEL/drivers/soc/mediatek/Makefile"
-fi
-
-cp "$ROOT/soc/mediatek/mt8163/camera/mt8163-cam.c" \
-   "$KERNEL/drivers/soc/mediatek/"
-if ! grep -q mt8163-cam "$KERNEL/drivers/soc/mediatek/Makefile"; then
-	echo 'obj-$(CONFIG_ARCH_MEDIATEK) += mt8163-cam.o' \
 		>> "$KERNEL/drivers/soc/mediatek/Makefile"
 fi
 
