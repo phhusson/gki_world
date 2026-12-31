@@ -129,6 +129,13 @@ if ! grep -q mt8163-consys "$KERNEL/drivers/soc/mediatek/Makefile"; then
 		>> "$KERNEL/drivers/soc/mediatek/Makefile"
 fi
 
+cp "$ROOT/soc/mediatek/mt8163/spm/mt8163-spm.c" \
+   "$KERNEL/drivers/soc/mediatek/"
+if ! grep -q mt8163-spm "$KERNEL/drivers/soc/mediatek/Makefile"; then
+	echo 'obj-$(CONFIG_SUSPEND) += mt8163-spm.o' \
+		>> "$KERNEL/drivers/soc/mediatek/Makefile"
+fi
+
 cp "$ROOT/soc/mediatek/mt8163/input/mt8163-kpd.c" \
    "$KERNEL/drivers/input/keyboard/"
 if ! grep -q mt8163-kpd "$KERNEL/drivers/input/keyboard/Makefile"; then

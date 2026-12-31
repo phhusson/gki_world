@@ -1,0 +1,96 @@
+diff --git a/arch/arm64/kernel/psci.c b/arch/arm64/kernel/psci.c
+index fabd732d0..dd03c023d 100644
+--- a/arch/arm64/kernel/psci.c
++++ b/arch/arm64/kernel/psci.c
+@@ -9,6 +9,8 @@
+ #define pr_fmt(fmt) "psci: " fmt
+ 
+ #include <linux/init.h>
++#include <linux/bits.h>
++#include <linux/io.h>
+ #include <linux/of.h>
+ #include <linux/smp.h>
+ #include <linux/delay.h>
+@@ -77,6 +79,74 @@ static void cpu_psci_cpu_die(unsigned int cpu)
+ 	psci_ops.cpu_off(state);
+ }
+ 
++static void mt8163_spm_cpu_power_down(unsigned long cpuid)
++{
++	void __iomem *spm;
++	u32 pwr_off, l1_off, bit, wfi_bit;
++	unsigned long timeout;
++
++	if (cpuid < 1 || cpuid > 3 ||
++	    !of_machine_is_compatible("mediatek,mt8163"))
++		return;
++
++	spm = ioremap(0x10006000, 0x1000);
++	if (!spm)
++		return;
++
++	pwr_off = 0x218 + (cpuid - 1) * 4;
++	l1_off = 0x264 + (cpuid - 1) * 8;
++	bit = BIT(9 + cpuid);      /* CPU1=10, CPU2=11, CPU3=12 */
++	wfi_bit = BIT(16 + cpuid); /* CPU1=17, CPU2=18, CPU3=19 */
++
++	if (!(readl(spm + 0x60c) & bit) && !(readl(spm + 0x610) & bit))
++		goto out;
++
++	writel(0x0b160001, spm + 0x000);
++
++	timeout = jiffies + msecs_to_jiffies(100);
++	while (!(readl(spm + 0x720) & wfi_bit)) {
++		if (time_after(jiffies, timeout)) {
++			pr_warn("mt8163: CPU%lu WFI timeout (sta=0x%08x)\n",
++				cpuid, readl(spm + 0x720));
++			goto out;
++		}
++		cpu_relax();
++	}
++
++	/* MT8163 spm_mtcmos_ctrl_cpuN(STA_POWER_DOWN) sequence */
++	writel(readl(spm + pwr_off) | BIT(1), spm + pwr_off);  /* PWR_ISO */
++	writel(readl(spm + pwr_off) | BIT(5), spm + pwr_off);  /* SRAM_CKISO */
++	writel(readl(spm + pwr_off) & ~BIT(6), spm + pwr_off); /* ~SRAM_ISOINT_B */
++	writel(readl(spm + l1_off) | BIT(0), spm + l1_off);    /* L1_PDN */
++
++	timeout = jiffies + msecs_to_jiffies(100);
++	while (!(readl(spm + l1_off) & BIT(8))) {              /* L1_PDN_ACK */
++		if (time_after(jiffies, timeout)) {
++			pr_warn("mt8163: CPU%lu L1_PDN_ACK timeout\n", cpuid);
++			goto out;
++		}
++		cpu_relax();
++	}
++
++	writel(readl(spm + pwr_off) & ~BIT(0), spm + pwr_off); /* ~PWR_RST_B */
++	writel(readl(spm + pwr_off) | BIT(4), spm + pwr_off);  /* PWR_CLK_DIS */
++	writel(readl(spm + pwr_off) & ~BIT(2), spm + pwr_off); /* ~PWR_ON */
++	writel(readl(spm + pwr_off) & ~BIT(3), spm + pwr_off); /* ~PWR_ON_2ND */
++
++	timeout = jiffies + msecs_to_jiffies(100);
++	while ((readl(spm + 0x60c) & bit) || (readl(spm + 0x610) & bit)) {
++		if (time_after(jiffies, timeout)) {
++			pr_warn("mt8163: CPU%lu MTCMOS power-down timeout\n",
++				cpuid);
++			goto out;
++		}
++		cpu_relax();
++	}
++
++out:
++	iounmap(spm);
++}
++
+ static int cpu_psci_cpu_kill(unsigned int cpu)
+ {
+ 	int err;
+@@ -95,6 +165,7 @@ static int cpu_psci_cpu_kill(unsigned int cpu)
+ 	do {
+ 		err = psci_ops.affinity_info(cpu_logical_map(cpu), 0);
+ 		if (err == PSCI_0_2_AFFINITY_LEVEL_OFF) {
++			mt8163_spm_cpu_power_down(cpu_logical_map(cpu));
+ 			pr_info("CPU%d killed (polled %d ms)\n", cpu,
+ 				jiffies_to_msecs(jiffies - start));
+ 			return 0;
