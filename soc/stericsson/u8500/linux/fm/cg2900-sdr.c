@@ -94,6 +94,8 @@ struct hci_filter {
 #define REG_DDC_FIR_Q   0x0449 /* 22-tap anti-aliased Mode-0 Q */
 #define REG_DDC_SHADOW  0x048a /* shadow of write-only 0x08e0 */
 #define REG_VCO_SHADOW  0x0796 /* shadow of 0x0945 */
+#define REG_NDIV_SHADOW 0x0799 /* shadow of 0x094e */
+#define REG_LNA_SHADOW  0x079a /* shadow of 0x094f */
 #define REG_SCRATCH_I   0x07f1 /* free scratch for selftest */
 #define REG_SCRATCH_Q   0x07f2 /* free scratch for selftest */
 #define REG_DDC_CTRL    0x08e0 /* write-only: 0xac60=Mode0 IQ, 0xac63=FM RX */
@@ -101,7 +103,7 @@ struct hci_filter {
 #define REG_VCO_CAP     0x0945 /* 10-bit 0..1023 (0=823M, 1023=630M) */
 #define REG_PLL_LO      0x094c /* 12-bit LO freq in 50 kHz units */
 #define REG_PLL_NDIV    0x094e /* 4-bit shared VCO-to-LO divider (4..11) */
-#define REG_PLL_NDIV2   0x094f /* secondary divider (7..11) */
+#define REG_LNA_BAND    0x094f /* 4-bit RF LNA/preselector band (7..15, up w/ freq) */
 
 #define SAMPLE_RATE 48000u
 #define MIN_FREQ_KHZ 57450u
@@ -449,15 +451,45 @@ static int wr_reg(int fd, uint16_t addr, uint16_t val)
 }
 
 /*
- * Continuous wideband tuning across 57.45 .. 204.55 MHz (50 kHz grid).
- * For in-band 87.50..108.00 MHz, uses stock CMD_FMR_SP_TUNE_SET_CHANNEL so
- * firmware also optimizes RF front-end tracking, then re-engages DDC Mode 0.
- * For out-of-band frequencies (or forced wideband), programs D:0x094e (N_div),
- * D:0x094c (LO = f_RF + 200 kHz), and binary-searches 10-bit VCO cap D:0x0945
- * until D:0x0944 == 0x0001 (PLL locked).
+ * RF LNA/preselector band code D:0x094f (shadow D:0x079a).
+ * Stock coef.fw (D:0x15d7..0x15db) steps 7..11 upwards across 50..108 MHz;
+ * values 12..15 continue tuning the high-VHF front-end tank above 112 MHz.
  */
-static int fm_tune_freq(int fd, uint32_t freq_khz, int if_offset_khz,
-			bool force_direct, uint16_t *out_ndiv, uint16_t *out_cap)
+static uint16_t select_lna_band(uint32_t freq_khz)
+{
+	if (freq_khz < 74000)
+		return 7;
+	if (freq_khz < 83250)
+		return 8;
+	if (freq_khz < 92500)
+		return 9;
+	if (freq_khz < 101750)
+		return 10;
+	if (freq_khz < 112000)
+		return 11;
+	if (freq_khz < 125000)
+		return 12;
+	if (freq_khz < 140000)
+		return 13;
+	if (freq_khz < 160000)
+		return 14;
+	return 15;
+}
+
+static uint16_t g_last_ndiv = 0;
+static int g_last_cap = 512;
+
+/*
+ * Continuous wideband tuning across 57.45 .. 204.55 MHz (50 kHz grid).
+ * For in-band 87.50..108.00 MHz (unless force_direct), uses stock
+ * CMD_FMR_SP_TUNE_SET_CHANNEL then switches DDC to `ddc_mode` (0xac60 or 0xac63).
+ * For out-of-band frequencies, sets D:0x094e (N_div), D:0x094f (LNA band),
+ * D:0x094c (LO = f_RF + if_offset_khz), and locks 10-bit VCO cap D:0x0945
+ * (fast incremental nudge when staying on the same N_div, else binary search).
+ */
+static int fm_tune_freq_mode(int fd, uint32_t freq_khz, int if_offset_khz,
+			     bool force_direct, uint16_t ddc_mode,
+			     uint16_t *out_ndiv, uint16_t *out_cap)
 {
 	if (freq_khz < MIN_FREQ_KHZ)
 		freq_khz = MIN_FREQ_KHZ;
@@ -471,13 +503,20 @@ static int fm_tune_freq(int fd, uint32_t freq_khz, int if_offset_khz,
 		uint16_t ch = (uint16_t)((freq_khz - 87500) / 50);
 		int e = fm_cmd(fd, CMD_FMR_SP_TUNE_SET_CHANNEL, 1, &ch,
 			       NULL, NULL, IRPT_OP_SUCCEEDED, 1000);
-		wr_reg(fd, REG_DDC_SHADOW, 0xac60);
-		wr_reg(fd, REG_DDC_CTRL, 0xac60);
+		if (ddc_mode != 0xac63) {
+			wr_reg(fd, REG_DDC_SHADOW, ddc_mode);
+			wr_reg(fd, REG_DDC_CTRL, ddc_mode);
+		}
 		if (e == 0) {
+			uint16_t nd = 0, cp = 0;
+			rd_reg(fd, REG_PLL_NDIV, &nd);
+			rd_reg(fd, REG_VCO_CAP, &cp);
+			g_last_ndiv = nd;
+			g_last_cap = cp;
 			if (out_ndiv)
-				rd_reg(fd, REG_PLL_NDIV, out_ndiv);
+				*out_ndiv = nd;
 			if (out_cap)
-				rd_reg(fd, REG_VCO_CAP, out_cap);
+				*out_cap = cp;
 		}
 		return e;
 	}
@@ -488,57 +527,111 @@ static int fm_tune_freq(int fd, uint32_t freq_khz, int if_offset_khz,
 	if (lo_khz < 57450)
 		lo_khz = 57450;
 
-	/* Select N_div in 4..11 putting f_VCO = N_div * f_LO closest to 725 MHz */
-	uint16_t best_n = 7;
-	int32_t best_err = 1000000;
-	for (uint16_t n = 4; n <= 11; n++) {
-		int32_t vco = (int32_t)n * lo_khz;
-		if (vco < 630000 || vco > 822500)
-			continue;
-		int32_t err = abs(vco - 725000);
-		if (err < best_err) {
-			best_err = err;
-			best_n = n;
+	/* Prefer staying on g_last_ndiv if VCO stays comfortably in 638..815 MHz */
+	uint16_t best_n = 0;
+	if (g_last_ndiv >= 4 && g_last_ndiv <= 11) {
+		int32_t v = (int32_t)g_last_ndiv * lo_khz;
+		if (v >= 638000 && v <= 815000)
+			best_n = g_last_ndiv;
+	}
+	if (!best_n) {
+		int32_t best_err = 1000000;
+		for (uint16_t n = 4; n <= 11; n++) {
+			int32_t vco = (int32_t)n * lo_khz;
+			if (vco < 632000 || vco > 821000)
+				continue;
+			int32_t err = abs(vco - 725000);
+			if (err < best_err) {
+				best_err = err;
+				best_n = n;
+			}
 		}
 	}
+	if (!best_n)
+		best_n = 7;
 
-	uint16_t lo_word = (uint16_t)(lo_khz / 50);
-	wr_reg(fd, REG_PLL_NDIV, best_n);
-	wr_reg(fd, REG_PLL_NDIV2, best_n < 7 ? 7 : best_n);
-	wr_reg(fd, REG_PLL_LO, lo_word);
+	bool ndiv_changed = (best_n != g_last_ndiv);
+	uint16_t lna = select_lna_band(freq_khz);
+	if (ndiv_changed) {
+		wr_reg(fd, REG_PLL_NDIV, best_n);
+		wr_reg(fd, REG_NDIV_SHADOW, best_n);
+		g_last_ndiv = best_n;
+	}
+	wr_reg(fd, REG_LNA_BAND, lna);
+	wr_reg(fd, REG_LNA_SHADOW, lna);
+	wr_reg(fd, REG_PLL_LO, (uint16_t)(lo_khz / 50));
+
+	int locked_cap = -1;
+	if (!ndiv_changed) {
+		usleep(1200);
+		uint16_t st = 0;
+		if (rd_reg(fd, REG_PLL_STATUS, &st) == 0 && st == 0x0001) {
+			locked_cap = g_last_cap;
+		} else {
+			int c = g_last_cap;
+			for (int k = 0; k < 4; k++) {
+				if (st & 0x0004)
+					c -= 3;
+				else if (st & 0x0008)
+					c += 3;
+				else
+					break;
+				if (c < 0)
+					c = 0;
+				if (c > 1023)
+					c = 1023;
+				wr_reg(fd, REG_VCO_CAP, (uint16_t)c);
+				wr_reg(fd, REG_VCO_SHADOW, (uint16_t)c);
+				usleep(1200);
+				if (rd_reg(fd, REG_PLL_STATUS, &st) == 0 && st == 0x0001) {
+					locked_cap = c;
+					break;
+				}
+			}
+		}
+	}
 
 	/* Binary search 10-bit VCO cap bank D:0x0945 (0=high VCO, 1023=low VCO) */
-	int lo = 0, hi = 1023, locked_cap = -1;
-	for (int iter = 0; iter < 12 && lo <= hi; iter++) {
-		int mid = (lo + hi) / 2;
-		wr_reg(fd, REG_VCO_CAP, (uint16_t)mid);
-		wr_reg(fd, REG_VCO_SHADOW, (uint16_t)mid);
-		usleep(2000);
-		uint16_t st = 0;
-		if (rd_reg(fd, REG_PLL_STATUS, &st) < 0)
-			return -EIO;
-		if (st == 0x0001) {
-			locked_cap = mid;
-			break;
-		} else if (st & 0x0004) {
-			/* VCO frequency too low -> decrease capacitance */
-			hi = mid - 1;
-		} else if (st & 0x0008) {
-			/* VCO frequency too high -> increase capacitance */
-			lo = mid + 1;
-		} else {
-			/* Unlocked without window flag -> nudge toward mid */
-			hi = mid - 1;
+	if (locked_cap < 0) {
+		int lo = 0, hi = 1023;
+		for (int iter = 0; iter < 12 && lo <= hi; iter++) {
+			int mid = (lo + hi) / 2;
+			wr_reg(fd, REG_VCO_CAP, (uint16_t)mid);
+			wr_reg(fd, REG_VCO_SHADOW, (uint16_t)mid);
+			usleep(1500);
+			uint16_t st = 0;
+			if (rd_reg(fd, REG_PLL_STATUS, &st) < 0)
+				return -EIO;
+			if (st == 0x0001) {
+				locked_cap = mid;
+				break;
+			} else if (st & 0x0004) {
+				hi = mid - 1;
+			} else if (st & 0x0008) {
+				lo = mid + 1;
+			} else {
+				hi = mid - 1;
+			}
 		}
 	}
 
-	wr_reg(fd, REG_DDC_SHADOW, 0xac60);
-	wr_reg(fd, REG_DDC_CTRL, 0xac60);
+	if (locked_cap >= 0)
+		g_last_cap = locked_cap;
+
+	wr_reg(fd, REG_DDC_SHADOW, ddc_mode);
+	wr_reg(fd, REG_DDC_CTRL, ddc_mode);
 	if (out_ndiv)
 		*out_ndiv = best_n;
 	if (out_cap)
 		*out_cap = (uint16_t)(locked_cap >= 0 ? locked_cap : 0xffff);
 	return locked_cap >= 0 ? 0 : -EAGAIN;
+}
+
+static int fm_tune_freq(int fd, uint32_t freq_khz, int if_offset_khz,
+			bool force_direct, uint16_t *out_ndiv, uint16_t *out_cap)
+{
+	return fm_tune_freq_mode(fd, freq_khz, if_offset_khz, force_direct,
+				 0xac60, out_ndiv, out_cap);
 }
 
 /* --- Raw ALSA control & PCM helpers (no libasound dependency) --- */
@@ -992,16 +1085,243 @@ client_done:
 	return 0;
 }
 
+static uint16_t fm_get_rssi(int fd)
+{
+	uint16_t np = 0, r = 0;
+	fm_cmd(fd, CMD_FMR_RP_GET_RSSI, 0, NULL, &np, &r, 0, 0);
+	return r;
+}
+
+/*
+ * Multi-pass wideband RSSI burst hunter across [start_khz .. stop_khz].
+ * Pass 1 learns per-frequency baseline; passes 2..loops report any transient
+ * burst whose RSSI jumps by >= delta_thr above baseline, plus peak-hold summary.
+ */
+static int run_sweep(int fm_fd, uint32_t start_khz, uint32_t stop_khz,
+		     uint32_t step_khz, int loops, int delta_thr, int if_off)
+{
+	if (step_khz < 50)
+		step_khz = 50;
+	if (stop_khz < start_khz)
+		stop_khz = start_khz;
+	size_t n = (size_t)((stop_khz - start_khz) / step_khz) + 1;
+	if (n > 4096)
+		n = 4096;
+
+	uint16_t *base = calloc(n, sizeof(uint16_t));
+	uint16_t *peak = calloc(n, sizeof(uint16_t));
+	uint32_t *hits = calloc(n, sizeof(uint32_t));
+	if (!base || !peak || !hits) {
+		free(base);
+		free(peak);
+		free(hits);
+		return -ENOMEM;
+	}
+
+	wr_reg(fm_fd, REG_DDC_SHADOW, 0xac63);
+	wr_reg(fm_fd, REG_DDC_CTRL, 0xac63);
+
+	struct timespec t0;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	fprintf(stderr, "=== Burst Hunter Sweep: %.2f .. %.2f MHz (step %u kHz, %zu ch, %d pass%s, delta>=%d) ===\n",
+		start_khz / 1000.0, (start_khz + (n - 1) * step_khz) / 1000.0,
+		step_khz, n, loops, loops == 1 ? "" : "es", delta_thr);
+
+	int total_bursts = 0;
+	for (int pass = 0; pass < loops && !g_stop; pass++) {
+		for (size_t i = 0; i < n && !g_stop; i++) {
+			uint32_t f = start_khz + (uint32_t)i * step_khz;
+			if (fm_tune_freq_mode(fm_fd, f, if_off, true, 0xac63, NULL, NULL) < 0)
+				continue;
+			usleep(3500);
+			uint16_t r = fm_get_rssi(fm_fd);
+			if (pass == 0) {
+				base[i] = r;
+				peak[i] = r;
+			} else {
+				if (r > peak[i])
+					peak[i] = r;
+				int delta = (int)r - (int)base[i];
+				if (delta >= delta_thr) {
+					struct timespec now;
+					clock_gettime(CLOCK_MONOTONIC, &now);
+					double dt = (now.tv_sec - t0.tv_sec) +
+						    (now.tv_nsec - t0.tv_nsec) * 1e-9;
+					hits[i]++;
+					total_bursts++;
+					printf("  [%6.1fs] BURST %7.2f MHz : RSSI=%3u (base=%3u, delta=%+4d, hits=%u)\n",
+					       dt, f / 1000.0, r, base[i], delta, hits[i]);
+				} else if (r < base[i]) {
+					/* Slowly track baseline downward if pass 1 caught a burst */
+					base[i] = (uint16_t)((base[i] * 3 + r) / 4);
+				}
+			}
+		}
+		if (pass == 0) {
+			uint64_t sum = 0;
+			uint16_t mn = 65535, mx = 0;
+			for (size_t i = 0; i < n; i++) {
+				sum += base[i];
+				if (base[i] < mn) mn = base[i];
+				if (base[i] > mx) mx = base[i];
+			}
+			fprintf(stderr, "  Baseline pass done: avg=%u min=%u max=%u\n",
+				(unsigned)(sum / n), mn, mx);
+		}
+	}
+
+	/* Print summary: all burst channels + top steady peaks above band avg + 20 */
+	uint64_t sum = 0;
+	for (size_t i = 0; i < n; i++)
+		sum += base[i];
+	uint16_t avg = (uint16_t)(sum / n);
+	printf("\n--- Summary (%d bursts detected, band baseline avg=%u) ---\n", total_bursts, avg);
+	int printed = 0;
+	for (size_t i = 0; i < n; i++) {
+		bool is_burst = hits[i] > 0;
+		bool is_steady = (base[i] >= avg + 25) &&
+				 (i == 0 || base[i] >= base[i - 1]) &&
+				 (i + 1 == n || base[i] > base[i + 1]);
+		if (is_burst || is_steady) {
+			uint32_t f = start_khz + (uint32_t)i * step_khz;
+			printf("  %7.2f MHz | base=%3u peak=%3u delta=%+4d hits=%2u %s\n",
+			       f / 1000.0, base[i], peak[i], (int)peak[i] - (int)base[i],
+			       hits[i], is_burst ? "[BURST]" : "[STEADY]");
+			if (++printed >= 30)
+				break;
+		}
+	}
+	if (printed == 0)
+		printf("  (quiet band; no steady peaks >= %u or bursts >= +%d)\n", avg + 25, delta_thr);
+
+	free(base);
+	free(peak);
+	free(hits);
+	return 0;
+}
+
+/*
+ * Single-frequency real-time stereo (I, Q) squelch/waterfall monitor & recorder.
+ * Computes 2048-frame (~42.7 ms) blocks of complex power, AM modulation depth,
+ * NBFM deviation, and peak offset frequency (Hz). Saves triggered bursts to out_path.
+ */
+static int run_hunt(int pfd, unsigned ch, uint32_t freq_khz, double seconds,
+		    double squelch_db, const char *out_path)
+{
+	int out_fd = -1;
+	if (out_path && out_path[0]) {
+		out_fd = open(out_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+		if (out_fd < 0)
+			perror("open --out");
+	}
+
+	int16_t pcm[4096]; /* 2048 stereo frames = 42.67 ms */
+	pcm_drain(pfd, pcm, 6);
+
+	double floor_db = -99.0;
+	int blocks = (seconds > 0.0) ? (int)ceil(seconds * SAMPLE_RATE / 2048.0) : 0;
+	int bursts = 0;
+	uint64_t saved_frames = 0;
+
+	fprintf(stderr, "=== Live I/Q Hunt @ %.3f MHz (ch=%u, squelch=+%.1f dB, dur=%.1fs%s%s) ===\n",
+		freq_khz / 1000.0, ch, squelch_db, seconds,
+		out_fd >= 0 ? ", rec=" : "", out_fd >= 0 ? out_path : "");
+
+	for (int b = 0; !g_stop && (blocks == 0 || b < blocks); b++) {
+		for (unsigned off = 0; off < 2048; off += 256) {
+			if (pcm_read_frames(pfd, pcm + off * ch, 256) < 0)
+				goto done;
+		}
+		double sum_i = 0, sum_q = 0, pwr = 0, env_sum = 0, env_sq = 0, fm_sq = 0;
+		for (int n = 0; n < 2048; n++) {
+			sum_i += pcm[n * ch];
+			sum_q += (ch >= 2) ? pcm[n * ch + 1] : 0.0;
+		}
+		double mi = sum_i / 2048.0, mq = sum_q / 2048.0;
+		double pi = 0, pq = 0;
+		for (int n = 0; n < 2048; n++) {
+			double vi = pcm[n * ch] - mi;
+			double vq = (ch >= 2 ? pcm[n * ch + 1] : 0.0) - mq;
+			double e2 = vi * vi + vq * vq;
+			pwr += e2;
+			double e = sqrt(e2);
+			env_sum += e;
+			env_sq += e2;
+			if (n > 0) {
+				double re = vi * pi + vq * pq;
+				double im = vq * pi - vi * pq;
+				double f = atan2(im, re) * (SAMPLE_RATE / (2.0 * M_PI));
+				fm_sq += f * f;
+			}
+			pi = vi;
+			pq = vq;
+		}
+		double db = 10.0 * log10(fmax(pwr / (2048.0 * 32768.0 * 32768.0), 1e-12));
+		if (b < 8) {
+			floor_db = (b == 0) ? db : (floor_db * 0.7 + db * 0.3);
+			continue;
+		}
+		if (db < floor_db)
+			floor_db = floor_db * 0.9 + db * 0.1;
+
+		if (db >= floor_db + squelch_db) {
+			double env_mean = env_sum / 2048.0;
+			double env_var = fmax(env_sq / 2048.0 - env_mean * env_mean, 0.0);
+			double am_idx = (env_mean > 1.0) ? sqrt(env_var) / env_mean : 0.0;
+			double fm_rms = sqrt(fm_sq / 2047.0);
+			/* Quick 128-pt complex DFT to locate peak frequency offset in -24..+24 kHz */
+			int best_k = 0;
+			double best_p = 0;
+			for (int k = -64; k < 64; k++) {
+				double re = 0, im = 0, w = 2.0 * M_PI * k / 128.0;
+				for (int n = 0; n < 128; n++) {
+					double xi = pcm[n * ch] - mi;
+					double xq = (ch >= 2 ? pcm[n * ch + 1] : 0.0) - mq;
+					double c = cos(w * n), s = sin(w * n);
+					re += xi * c + xq * s;
+					im += xq * c - xi * s;
+				}
+				double pk = re * re + im * im;
+				if (pk > best_p) {
+					best_p = pk;
+					best_k = k;
+				}
+			}
+			double peak_hz = best_k * (SAMPLE_RATE / 128.0);
+			bursts++;
+			printf("  [%5.2fs] TRIGGER %+5.1f dB (%.1f vs floor %.1f dBFS) | peak=%+6.0f Hz | AM_idx=%.2f FM_rms=%.0f Hz\n",
+			       b * (2048.0 / SAMPLE_RATE), db - floor_db, db, floor_db,
+			       peak_hz, am_idx, fm_rms);
+			if (out_fd >= 0) {
+				convert_and_emit(out_fd, pcm, 2048, ch, "cs16", 1);
+				saved_frames += 2048;
+			}
+		}
+	}
+done:
+	fprintf(stderr, "Hunt finished: floor=%.1f dBFS, triggered_blocks=%d, saved_frames=%llu\n",
+		floor_db, bursts, (unsigned long long)saved_frames);
+	if (out_fd >= 0)
+		close(out_fd);
+	return 0;
+}
+
 static void usage(const char *prog)
 {
 	fprintf(stderr,
 		"Usage: %s [options]\n"
-		"  -f, --freq <freq>      Center freq, e.g. 91.7M, 137.1M, 144.8M (default 91.7M)\n"
-		"  -m, --mode <mode>      iq | rtl_tcp | spectrum | selftest (default iq)\n"
+		"  -f, --freq <freq>      Center/start freq, e.g. 91.7M, 118M, 144.8M (default 91.7M)\n"
+		"  -e, --end <freq>       End freq for sweep mode (default freq + 10M)\n"
+		"  -S, --step <kHz>       Step size in kHz for sweep mode (default 100)\n"
+		"  -l, --loops <N>        Number of passes for sweep burst-hunter (default 5)\n"
+		"  -t, --delta <RSSI>     Burst delta threshold for sweep mode (default 25)\n"
+		"  -q, --squelch <dB>     Trigger threshold above floor for hunt mode (default 4.0)\n"
+		"  -o, --out <file>       Output cs16 file for hunt burst recording\n"
+		"  -m, --mode <mode>      iq | rtl_tcp | spectrum | sweep | hunt | selftest (default iq)\n"
 		"  -F, --format <fmt>     cs16 | cf32 | cu8 for iq mode (default cs16)\n"
 		"  -s, --shift <0..7>     Cobra DSP hardware ash gain shift (default 5 = 32x)\n"
 		"  -a, --antenna <0|1>    0=embedded, 1=headset wire (default 1)\n"
-		"  -n, --seconds <sec>    Capture duration in seconds for iq mode (0=infinite)\n"
+		"  -n, --seconds <sec>    Capture duration in seconds for iq/hunt mode (0=infinite)\n"
 		"  -p, --port <port>      TCP port for rtl_tcp mode (default 1234)\n"
 		"  -b, --bind <ip>        Bind address for rtl_tcp mode (default 0.0.0.0)\n"
 		"  -D, --direct-pll       Force direct VCO/N_div tuning even in 87.5-108 MHz\n"
@@ -1017,7 +1337,13 @@ int main(int argc, char **argv)
 	const char *fw_dir = "/system/etc/firmware";
 	const char *pcm_dev = "/dev/snd/pcmC0D1c";
 	const char *bind_ip = "0.0.0.0";
+	const char *out_path = NULL;
 	uint32_t freq_khz = 91700;
+	uint32_t end_khz = 0;
+	uint32_t step_khz = 100;
+	int loops = 5;
+	int delta_thr = 25;
+	double squelch_db = 4.0;
 	int shift = 5;
 	int antenna = 1;
 	int port = 1234;
@@ -1027,6 +1353,18 @@ int main(int argc, char **argv)
 	for (int i = 1; i < argc; i++) {
 		if ((strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--freq") == 0) && i + 1 < argc)
 			freq_khz = parse_freq_khz(argv[++i]);
+		else if ((strcmp(argv[i], "-e") == 0 || strcmp(argv[i], "--end") == 0) && i + 1 < argc)
+			end_khz = parse_freq_khz(argv[++i]);
+		else if ((strcmp(argv[i], "-S") == 0 || strcmp(argv[i], "--step") == 0) && i + 1 < argc)
+			step_khz = (uint32_t)atoi(argv[++i]);
+		else if ((strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--loops") == 0) && i + 1 < argc)
+			loops = atoi(argv[++i]);
+		else if ((strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--delta") == 0) && i + 1 < argc)
+			delta_thr = atoi(argv[++i]);
+		else if ((strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--squelch") == 0) && i + 1 < argc)
+			squelch_db = atof(argv[++i]);
+		else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) && i + 1 < argc)
+			out_path = argv[++i];
 		else if ((strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--mode") == 0) && i + 1 < argc)
 			mode = argv[++i];
 		else if ((strcmp(argv[i], "-F") == 0 || strcmp(argv[i], "--format") == 0) && i + 1 < argc)
@@ -1052,6 +1390,7 @@ int main(int argc, char **argv)
 			return 1;
 		}
 	}
+	setvbuf(stdout, NULL, _IONBF, 0);
 
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
@@ -1180,6 +1519,12 @@ int main(int argc, char **argv)
 		rc = run_selftest(fm_fd, pfd, ch, shift, swapped);
 	} else if (strcmp(mode, "spectrum") == 0) {
 		run_spectrum(pfd, ch, freq_khz);
+	} else if (strcmp(mode, "sweep") == 0) {
+		if (end_khz == 0)
+			end_khz = freq_khz + 10000;
+		rc = run_sweep(fm_fd, freq_khz, end_khz, step_khz, loops, delta_thr, if_offset_khz);
+	} else if (strcmp(mode, "hunt") == 0) {
+		rc = run_hunt(pfd, ch, freq_khz, seconds > 0.0 ? seconds : 15.0, squelch_db, out_path);
 	} else if (strcmp(mode, "rtl_tcp") == 0) {
 		rc = run_rtl_tcp(fm_fd, pfd, ch, if_offset_khz, bind_ip, port, force_direct);
 	} else {
