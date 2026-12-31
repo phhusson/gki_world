@@ -1,0 +1,212 @@
+diff --git a/drivers/remoteproc/Makefile b/drivers/remoteproc/Makefile
+index 1c7598b84..f5db54c64 100644
+--- a/drivers/remoteproc/Makefile
++++ b/drivers/remoteproc/Makefile
+@@ -27,6 +27,7 @@ obj-$(CONFIG_QCOM_Q6V5_COMMON)		+= qcom_q6v5.o
+ obj-$(CONFIG_QCOM_Q6V5_ADSP)		+= qcom_q6v5_adsp.o
+ obj-$(CONFIG_QCOM_Q6V5_MSS)		+= qcom_q6v5_mss.o
+ obj-$(CONFIG_QCOM_Q6V5_PAS)		+= qcom_q6v5_pas.o
++obj-$(CONFIG_QCOM_Q6V5_PAS)		+= qcom_spss.o
+ obj-$(CONFIG_QCOM_Q6V5_WCSS)		+= qcom_q6v5_wcss.o
+ obj-$(CONFIG_QCOM_SYSMON)		+= qcom_sysmon.o
+ obj-$(CONFIG_QCOM_WCNSS_PIL)		+= qcom_wcnss_pil.o
+diff --git a/drivers/remoteproc/qcom_spss.c b/drivers/remoteproc/qcom_spss.c
+new file mode 100644
+index 000000000..9b7ad845d
+--- /dev/null
++++ b/drivers/remoteproc/qcom_spss.c
+@@ -0,0 +1,175 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Minimal Qualcomm SPSS (Secure Processing Subsystem) PAS remoteproc loader.
++ */
++
++#include <linux/clk.h>
++#include <linux/firmware.h>
++#include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++#include <linux/pm_runtime.h>
++#include <linux/remoteproc.h>
++#include <linux/soc/qcom/mdt_loader.h>
++
++#include "remoteproc_internal.h"
++
++#define SPSS_PAS_ID		14
++
++struct qcom_spss {
++	struct device *dev;
++	struct rproc *rproc;
++	struct clk *xo;
++	phys_addr_t mem_phys;
++	void __iomem *mem_region;
++	size_t mem_size;
++	const char *firmware_name;
++};
++
++static int qcom_spss_load(struct rproc *rproc, const struct firmware *fw)
++{
++	struct qcom_spss *spss = rproc->priv;
++	int ret;
++
++	ret = qcom_mdt_load(spss->dev, fw, spss->firmware_name, SPSS_PAS_ID,
++			    (void __force *)spss->mem_region,
++			    spss->mem_phys, spss->mem_size, NULL);
++	if (ret)
++		dev_err(spss->dev, "failed to load %s: %d\n", spss->firmware_name, ret);
++
++	return ret;
++}
++
++static int qcom_spss_start(struct rproc *rproc)
++{
++	struct qcom_spss *spss = rproc->priv;
++	int ret;
++
++	ret = clk_prepare_enable(spss->xo);
++	if (ret)
++		return ret;
++
++	pm_runtime_get_sync(spss->dev);
++	dev_pm_genpd_set_performance_state(spss->dev, 384); /* TURBO */
++
++	ret = qcom_scm_pas_auth_and_reset(SPSS_PAS_ID);
++	if (ret) {
++		dev_err(spss->dev, "PAS auth_and_reset(%d) failed: %d\n",
++			SPSS_PAS_ID, ret);
++	} else {
++		dev_info(spss->dev, "SPSS started (pas_id=%d)\n", SPSS_PAS_ID);
++	}
++
++	dev_pm_genpd_set_performance_state(spss->dev, 0);
++	pm_runtime_put(spss->dev);
++	clk_disable_unprepare(spss->xo);
++
++	return ret;
++}
++
++static int qcom_spss_stop(struct rproc *rproc)
++{
++	struct qcom_spss *spss = rproc->priv;
++	int ret;
++
++	ret = qcom_scm_pas_shutdown(SPSS_PAS_ID);
++	if (ret)
++		dev_err(spss->dev, "PAS shutdown(%d) failed: %d\n",
++			SPSS_PAS_ID, ret);
++
++	return ret;
++}
++
++static const struct rproc_ops qcom_spss_ops = {
++	.start = qcom_spss_start,
++	.stop = qcom_spss_stop,
++	.load = qcom_spss_load,
++};
++
++static int qcom_spss_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *mem_np;
++	struct resource res;
++	struct qcom_spss *spss;
++	struct rproc *rproc;
++	const char *fw_name = "spss2p.mdt";
++	int ret;
++
++	if (!qcom_scm_is_available())
++		return -EPROBE_DEFER;
++
++	of_property_read_string(dev->of_node, "firmware-name", &fw_name);
++
++	rproc = devm_rproc_alloc(dev, "spss", &qcom_spss_ops, fw_name, sizeof(*spss));
++	if (!rproc)
++		return -ENOMEM;
++
++	rproc->auto_boot = false;
++	rproc->has_iommu = false;
++
++	spss = rproc->priv;
++	spss->dev = dev;
++	spss->rproc = rproc;
++	spss->firmware_name = fw_name;
++
++	spss->xo = devm_clk_get_optional(dev, "xo");
++	if (IS_ERR(spss->xo))
++		return dev_err_probe(dev, PTR_ERR(spss->xo), "failed to get xo clk\n");
++
++	mem_np = of_parse_phandle(dev->of_node, "memory-region", 0);
++	if (!mem_np)
++		return -EINVAL;
++
++	ret = of_address_to_resource(mem_np, 0, &res);
++	of_node_put(mem_np);
++	if (ret)
++		return ret;
++
++	spss->mem_phys = res.start;
++	spss->mem_size = resource_size(&res);
++	spss->mem_region = devm_ioremap_wc(dev, spss->mem_phys, spss->mem_size);
++	if (!spss->mem_region)
++		return -ENOMEM;
++
++	pm_runtime_enable(dev);
++	platform_set_drvdata(pdev, spss);
++
++	ret = devm_rproc_add(dev, rproc);
++	if (ret) {
++		pm_runtime_disable(dev);
++		return ret;
++	}
++
++	dev_info(dev, "SPSS PAS loader ready (fw=%s, mem=%pa+%#zx)\n",
++		 fw_name, &spss->mem_phys, spss->mem_size);
++	return 0;
++}
++
++static void qcom_spss_remove(struct platform_device *pdev)
++{
++	pm_runtime_disable(&pdev->dev);
++}
++
++static const struct of_device_id qcom_spss_of_match[] = {
++	{ .compatible = "qcom,msm8998-spss-pas" },
++	{ },
++};
++MODULE_DEVICE_TABLE(of, qcom_spss_of_match);
++
++static struct platform_driver qcom_spss_driver = {
++	.probe = qcom_spss_probe,
++	.remove = qcom_spss_remove,
++	.driver = {
++		.name = "qcom-spss-pas",
++		.of_match_table = qcom_spss_of_match,
++	},
++};
++module_platform_driver(qcom_spss_driver);
++
++MODULE_DESCRIPTION("Qualcomm SPSS PAS remoteproc loader");
++MODULE_LICENSE("GPL");
+--- a/arch/arm64/boot/dts/qcom/msm8998.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8998.dtsi
+@@ -2242,6 +2242,16 @@
+ 					   <87 326>;
+ 		};
+ 
++		spss_rproc: remoteproc@1d00000 {
++			compatible = "qcom,msm8998-spss-pas";
++			clocks = <&rpmcc RPM_SMD_XO_A_CLK_SRC>;
++			clock-names = "xo";
++			power-domains = <&rpmpd MSM8998_VDDCX>;
++			power-domain-names = "cx";
++			memory-region = <&spss_mem>;
++			firmware-name = "qcom/msm8998/fxtec/spss2p.mdt";
++		};
++
+ 		spmi_bus: spmi@800f000 {
+ 			compatible = "qcom,spmi-pmic-arb";
+ 			reg = <0x0800f000 0x1000>,
