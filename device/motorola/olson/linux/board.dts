@@ -1298,14 +1298,6 @@
 							remote-endpoint = <&usb_1_qmpphy_out>;
 						};
 					};
-
-					port@2 {
-						reg = <2>;
-
-						pm660_typec_sbu_out: endpoint {
-							remote-endpoint = <&usb_c_sbu_mux_ep>;
-						};
-					};
 				};
 			};
 		};
@@ -1336,22 +1328,6 @@
 };
 
 &soc {
-	usb-c-sbu-mux {
-		compatible = "gpio-sbu-mux";
-
-		enable-gpios = <&tlmm 50 GPIO_ACTIVE_HIGH>;
-		select-gpios = <&tlmm 40 GPIO_ACTIVE_HIGH>;
-
-		mode-switch;
-		orientation-switch;
-
-		port {
-			usb_c_sbu_mux_ep: endpoint {
-				remote-endpoint = <&pm660_typec_sbu_out>;
-			};
-		};
-	};
-
 	usb_1_qmpphy: phy@88e8000 {
 		compatible = "qcom,sdm845-qmp-usb3-dp-phy";
 		reg = <0 0x088e8000 0 0x3000>;
