@@ -569,6 +569,19 @@ Blocked / next:
     `nz=98.5–99.4%`, `min=0 max=255 mean=26.35–31.64 std=37.73–46.96`.
   - `gc5025 1-0037` (`msm_csiphy1`, `2592x1944 pRAA`, `6298560 B`):
     `nz=99.8–99.9%`, `min=0 max=255 mean=33.00–33.51 std=47.11–48.27`.
+- **Suspend-resume (`s2idle`) on `6.18.65`**:
+  - With `wlan0` down, **4/4** back-to-back cycles (`3× freeze` including
+    pre-blanked `fb0`, plus `1× mem` with `mem_sleep=[s2idle]`) pass cleanly
+    (`suspend_stats/success=4 fail=0`), woken by `pm8xxx_rtc_alarm` (IRQ 53),
+    with all 3 remoteprocs (`remoteproc0..2`) remaining `running`.
+  - **Known blocker with `wlan0` active**: suspending while `ath10k_snoc`
+    (`18800000.wifi`) is up triggers `err_qdi.c:450:EX:wlan_process` on
+    `4080000.remoteproc`, `wmi command 36865 timeout` / `failed to set PS Mode
+    1 for vdev 0: -11`, and unhandled `16c0000.iommu` faults (`SID=0x1900`,
+    `iova=0x0`), and can hang off USB or drop into EDL.
+  - **Minor panel warning**: `panel-sw43404-boe-fhd-amoled` logs
+    `sending DCS SET_DISPLAY_OFF failed: -110` (`wait for video done timed
+    out`) on `fb0` blank / suspend (non-fatal).
 
 ## Verified Venus video codec result
 
