@@ -27,6 +27,10 @@ if [ -b /dev/sdf14 ]; then
 			esac
 		done
 		echo "gkiw-olson: symlinks done" > /dev/kmsg
+		if [ -f "$FW_DIR/ipa_fws.mdt" ] && [ -e /sys/bus/platform/drivers/ipa/bind ] && [ ! -d /sys/bus/platform/drivers/ipa/1e40000.ipa ]; then
+			echo 1e40000.ipa > /sys/bus/platform/drivers/ipa/bind 2>/dev/null &&
+				echo "gkiw-olson: bound 1e40000.ipa" > /dev/kmsg || true
+		fi
 		if [ -f "$FW_DIR/bdwlan.bin" ]; then
 			mkdir -p /lib/firmware/ath10k/WCN3990/hw1.0
 			ln -sf "$FW_DIR/bdwlan.bin" /lib/firmware/ath10k/WCN3990/hw1.0/board.bin
@@ -48,7 +52,18 @@ if [ -x /bin/rmtfs ] && [ -c /dev/qcom_rmtfs_mem1 ]; then
 	echo "gkiw-olson: started rmtfs" > /dev/kmsg
 fi
 
+# Mount persist (sdb2) read-only early so both tqftpserv (HOB/DHOB) and
+# hexagonrpcd (sensors registry) can read device calibration files.
+mkdir -p /mnt/persist
+[ -b /dev/sdb2 ] && mount -o ro /dev/sdb2 /mnt/persist 2>/dev/null || true
+
 if [ -x /bin/tqftpserv ] && [ -d "$FW_DIR" ]; then
+	mkdir -p /tmp/tftp-rw
+	for f in shob.bin dhob.bin ticf.bin server_check.txt datablock/id_00 mot_rfs/imei_sv; do
+		if [ -f "/mnt/persist/rfs/msm/mpss/$f" ]; then
+			cp -f "/mnt/persist/rfs/msm/mpss/$f" "/tmp/tftp-rw/${f##*/}"
+		fi
+	done
 	/bin/tqftpserv "$FW_DIR" &
 	echo "gkiw-olson: started tqftpserv" > /dev/kmsg
 fi
@@ -56,8 +71,7 @@ fi
 # Prepare hexagonrpcd virtual rootfs from persist (sdb2) and vendor_b (sdf20)
 # so SENSORS_PD on ADSP receives registry/config files immediately on attach.
 if [ -x /bin/hexagonrpcd ]; then
-	mkdir -p /mnt/persist /mnt/vendor_part
-	[ -b /dev/sdb2 ] && mount -o ro /dev/sdb2 /mnt/persist 2>/dev/null || true
+	mkdir -p /mnt/vendor_part
 	if [ -b /dev/sdf20 ]; then
 		mount -o ro /dev/sdf20 /mnt/vendor_part 2>/dev/null || true
 	elif [ -b /dev/sde20 ]; then
