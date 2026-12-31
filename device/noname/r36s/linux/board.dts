@@ -103,6 +103,18 @@
 		regulator-boot-on;
 	};
 
+	vcc5v0_otg: regulator-vcc5v0-otg {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc5v0_otg";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&gpio3 RK_PA4 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-names = "default";
+		pinctrl-0 = <&otg_vbus_drv>;
+		vin-supply = <&otg_switch>;
+	};
+
 	gpio_leds: gpio-leds {
 		compatible = "gpio-leds";
 		pinctrl-names = "default";
@@ -462,6 +474,7 @@
 		vcc6-supply = <&vccsys>;
 		vcc7-supply = <&vccsys>;
 		vcc8-supply = <&vccsys>;
+		vcc9-supply = <&usb_midu>;
 
 		regulators {
 			vdd_logic: DCDC_REG1 {
@@ -630,6 +643,16 @@
 					regulator-suspend-microvolt = <1500000>;
 				};
 			};
+
+			usb_midu: BOOST {
+				regulator-name = "usb_midu";
+				regulator-min-microvolt = <5000000>;
+				regulator-max-microvolt = <5400000>;
+			};
+
+			otg_switch: OTG_SWITCH {
+				regulator-name = "otg_switch";
+			};
 		};
 
 		rk817_charger: charger {
@@ -734,7 +757,12 @@
 };
 
 &usb20_otg {
-	dr_mode = "peripheral";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+	vusb_d-supply = <&vcc_1v0>;
+	vusb_a-supply = <&vcc_1v8>;
+	vbus-supply = <&vcc5v0_otg>;
 	/* Ensure EP1..EP5 all have >= 128 words (512 B) for 2x ACM + FFS ADB. */
 	g-rx-fifo-size = <256>;
 	g-np-tx-fifo-size = <16>;
@@ -799,6 +827,12 @@
 	sdio-card {
 		sdio_det: sdio-det {
 			rockchip,pins = <0 RK_PA2 RK_FUNC_GPIO &pcfg_pull_up>;
+		};
+	};
+
+	usb-otg {
+		otg_vbus_drv: otg-vbus-drv {
+			rockchip,pins = <3 RK_PA4 RK_FUNC_GPIO &pcfg_pull_none>;
 		};
 	};
 };

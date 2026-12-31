@@ -1,0 +1,59 @@
+From: Antigravity <antigravity@local>
+Subject: [PATCH] phy: rockchip: inno-usb2: skip OTG SM when controller uses usb-role-switch
+
+When the attached USB controller manages dual-role switching via
+"usb-role-switch" (for example on USB-C ports without a hardware OTG ID
+pin or Type-C controller), the PHY's internal otg_sm_work / chg_work
+state machine conflicts with host mode: unplugging the host cable drops
+utmi_bvalid and powers off the PHY, and enabling 5 V VBUS in host mode
+triggers BC1.2 charger detection on D+/D-.
+
+Check whether the controller referencing this OTG PHY specifies
+"usb-role-switch"; if so, skip the PHY-internal OTG/charger state machine
+just like USB_DR_MODE_HOST and leave PHY power strictly under controller
+control.
+
+diff --git a/drivers/phy/rockchip/phy-rockchip-inno-usb2.c b/drivers/phy/rockchip/phy-rockchip-inno-usb2.c
+index 8f4c08e59..b941b1fa9 100644
+--- a/drivers/phy/rockchip/phy-rockchip-inno-usb2.c
++++ b/drivers/phy/rockchip/phy-rockchip-inno-usb2.c
+@@ -1280,6 +1280,29 @@ static int rockchip_otg_event(struct notifier_block *nb,
+ 	return NOTIFY_DONE;
+ }
+ 
++static bool rockchip_usb2phy_has_role_switch(struct device_node *phy_np)
++{
++	struct device_node *ctrl;
++	bool found = false;
++
++	for_each_node_with_property(ctrl, "phys") {
++		struct device_node *p;
++		int i = 0;
++
++		if (!of_device_is_available(ctrl))
++			continue;
++		while ((p = of_parse_phandle(ctrl, "phys", i++))) {
++			of_node_put(p);
++			if (p == phy_np) {
++				found = of_property_present(ctrl, "usb-role-switch");
++				of_node_put(ctrl);
++				return found;
++			}
++		}
++	}
++	return false;
++}
++
+ static int rockchip_usb2phy_otg_port_init(struct rockchip_usb2phy *rphy,
+ 					  struct rockchip_usb2phy_port *rport,
+ 					  struct device_node *child_np)
+@@ -1302,6 +1325,9 @@ static int rockchip_usb2phy_otg_port_init(struct rockchip_usb2phy *rphy,
+ 	mutex_init(&rport->mutex);
+ 
+ 	rport->mode = of_usb_get_dr_mode_by_phy(child_np, -1);
++	if (rport->mode == USB_DR_MODE_OTG &&
++	    rockchip_usb2phy_has_role_switch(child_np))
++		rport->mode = USB_DR_MODE_UNKNOWN;
+ 	if (rport->mode == USB_DR_MODE_HOST ||
+ 	    rport->mode == USB_DR_MODE_UNKNOWN) {
+ 		ret = 0;
