@@ -30,6 +30,7 @@
 #include <net/bluetooth/hci_core.h>
 
 #include "hci_uart.h"
+#include "btcg2900.h"
 
 #define CG2900_MANUFACTURER			0x0030
 
@@ -100,7 +101,12 @@ struct btcg2900_dev {
 	struct miscdevice	fm_misc;
 	struct sk_buff_head	fm_rxq;
 	wait_queue_head_t	fm_wq;
+	struct mutex		fm_lock;
+	spinlock_t		fm_rx_lock;
+	unsigned int		fm_raw_users;
+	bool			fm_v4l2_active;
 	bool			fm_registered;
+	struct btcg2900_radio	*radio;
 
 	struct hci_uart		hu;
 	u16			hci_rev;
@@ -109,13 +115,26 @@ struct btcg2900_dev {
 	bool			powered;
 };
 
+static void btcg2900_tx_wakeup(struct btcg2900_dev *bdev);
+
 static int btcg2900_recv_fm(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	struct btcg2900_dev *bdev = hci_get_drvdata(hdev);
+	unsigned long flags;
+	bool to_v4l2;
 
 	if (debug_fm)
 		bt_dev_info(hdev, "FM RX (%u): %*ph", skb->len,
 			    min_t(unsigned int, skb->len, 48), skb->data);
+
+	spin_lock_irqsave(&bdev->fm_rx_lock, flags);
+	to_v4l2 = bdev->fm_v4l2_active && bdev->radio;
+	spin_unlock_irqrestore(&bdev->fm_rx_lock, flags);
+
+	if (to_v4l2) {
+		btcg2900_radio_rx_pkt(bdev->radio, skb);
+		return 0;
+	}
 
 	if (skb_queue_len(&bdev->fm_rxq) >= CG2900_FM_RXQ_MAX) {
 		kfree_skb(skb);
@@ -124,6 +143,102 @@ static int btcg2900_recv_fm(struct hci_dev *hdev, struct sk_buff *skb)
 
 	skb_queue_tail(&bdev->fm_rxq, skb);
 	wake_up_interruptible(&bdev->fm_wq);
+	return 0;
+}
+
+int btcg2900_fm_acquire_v4l2(struct btcg2900_dev *bdev)
+{
+	unsigned long flags;
+	int err = 0;
+
+	mutex_lock(&bdev->fm_lock);
+	if (!bdev->powered) {
+		err = -ENODEV;
+	} else if (bdev->fm_raw_users > 0) {
+		err = -EBUSY;
+	} else {
+		spin_lock_irqsave(&bdev->fm_rx_lock, flags);
+		bdev->fm_v4l2_active = true;
+		spin_unlock_irqrestore(&bdev->fm_rx_lock, flags);
+	}
+	mutex_unlock(&bdev->fm_lock);
+	return err;
+}
+
+void btcg2900_fm_release_v4l2(struct btcg2900_dev *bdev)
+{
+	unsigned long flags;
+
+	mutex_lock(&bdev->fm_lock);
+	spin_lock_irqsave(&bdev->fm_rx_lock, flags);
+	bdev->fm_v4l2_active = false;
+	spin_unlock_irqrestore(&bdev->fm_rx_lock, flags);
+	mutex_unlock(&bdev->fm_lock);
+}
+
+bool btcg2900_is_powered(struct btcg2900_dev *bdev)
+{
+	return READ_ONCE(bdev->powered);
+}
+
+struct device *btcg2900_dev(struct btcg2900_dev *bdev)
+{
+	return &bdev->serdev->dev;
+}
+
+int btcg2900_fm_send_pkt(struct btcg2900_dev *bdev, const u8 *data, size_t len)
+{
+	struct sk_buff *skb;
+	u8 *p;
+
+	if (!bdev->powered)
+		return -ENODEV;
+	if (len == 0 || len > CG2900_FM_MAX_LEN)
+		return -EINVAL;
+
+	skb = bt_skb_alloc(len + 1, GFP_KERNEL);
+	if (!skb)
+		return -ENOMEM;
+
+	p = skb_put(skb, 1 + len);
+	p[0] = CG2900_H4_FM_PKT;
+	memcpy(p + 1, data, len);
+
+	if (debug_fm)
+		bt_dev_info(bdev->hdev, "FM TX (%zu): %*ph", len,
+			    (int)min_t(size_t, len, 48), p + 1);
+
+	hci_skb_pkt_type(skb) = CG2900_H4_FM_PKT;
+	skb_queue_tail(&bdev->txq, skb);
+	btcg2900_tx_wakeup(bdev);
+	return 0;
+}
+
+int btcg2900_hci_vs_cmd(struct btcg2900_dev *bdev, u16 opcode,
+			const u8 *params, u8 plen)
+{
+	struct sk_buff *skb;
+	u8 st, vs_err;
+
+	if (!bdev->powered)
+		return -ENODEV;
+
+	skb = hci_cmd_sync(bdev->hdev, opcode, plen, params,
+			   msecs_to_jiffies(2000));
+	if (IS_ERR(skb))
+		return PTR_ERR(skb);
+
+	st = skb->len >= 1 ? skb->data[0] : 0xff;
+	vs_err = skb->len >= 2 ? skb->data[1] : 0;
+	kfree_skb(skb);
+
+	if (st || vs_err) {
+		bt_dev_err(bdev->hdev,
+			   "HCI VS 0x%04x failed (status=0x%02x vs_err=0x%02x)",
+			   opcode, st, vs_err);
+		return -EIO;
+	}
+
 	return 0;
 }
 
@@ -377,10 +492,13 @@ static int btcg2900_close(struct hci_dev *hdev)
 {
 	struct btcg2900_dev *bdev = hci_get_drvdata(hdev);
 
+	btcg2900_radio_hci_down(bdev->radio);
 	btcg2900_flush(hdev);
 	kfree_skb(bdev->rx_skb);
 	bdev->rx_skb = NULL;
 	btcg2900_power_off(bdev);
+	wake_up_interruptible_all(&bdev->fm_wq);
+	wake_up_interruptible_all(&bdev->gnss_wq);
 
 	return 0;
 }
@@ -799,12 +917,31 @@ static int btcg2900_fm_open(struct inode *inode, struct file *file)
 	struct btcg2900_dev *bdev = container_of(file->private_data,
 						 struct btcg2900_dev,
 						 fm_misc);
+	int err = 0;
 
-	if (!bdev->powered)
-		return -ENODEV;
+	mutex_lock(&bdev->fm_lock);
+	if (!bdev->powered) {
+		err = -ENODEV;
+	} else if (bdev->fm_v4l2_active) {
+		err = -EBUSY;
+	} else {
+		if (bdev->fm_raw_users == 0)
+			skb_queue_purge(&bdev->fm_rxq);
+		bdev->fm_raw_users++;
+		file->private_data = bdev;
+	}
+	mutex_unlock(&bdev->fm_lock);
+	return err;
+}
 
-	file->private_data = bdev;
-	skb_queue_purge(&bdev->fm_rxq);
+static int btcg2900_fm_release(struct inode *inode, struct file *file)
+{
+	struct btcg2900_dev *bdev = file->private_data;
+
+	mutex_lock(&bdev->fm_lock);
+	if (bdev->fm_raw_users > 0)
+		bdev->fm_raw_users--;
+	mutex_unlock(&bdev->fm_lock);
 	return 0;
 }
 
@@ -888,6 +1025,7 @@ static __poll_t btcg2900_fm_poll(struct file *file, poll_table *wait)
 static const struct file_operations btcg2900_fm_fops = {
 	.owner		= THIS_MODULE,
 	.open		= btcg2900_fm_open,
+	.release	= btcg2900_fm_release,
 	.read		= btcg2900_fm_read,
 	.write		= btcg2900_fm_write,
 	.poll		= btcg2900_fm_poll,
@@ -987,6 +1125,8 @@ static int btcg2900_probe(struct serdev_device *serdev)
 	init_waitqueue_head(&bdev->gnss_wq);
 	skb_queue_head_init(&bdev->fm_rxq);
 	init_waitqueue_head(&bdev->fm_wq);
+	mutex_init(&bdev->fm_lock);
+	spin_lock_init(&bdev->fm_rx_lock);
 
 	hdev = hci_alloc_dev();
 	if (!hdev)
@@ -1038,6 +1178,9 @@ static int btcg2900_probe(struct serdev_device *serdev)
 	else
 		dev_warn(&serdev->dev, "Failed to register /dev/cg2900_fm\n");
 
+	if (btcg2900_radio_register(bdev, &bdev->radio))
+		dev_warn(&serdev->dev, "Failed to register CG2900 V4L2 radio\n");
+
 	dev_info(&serdev->dev, "ST-Ericsson CG2900 Bluetooth HCI registered\n");
 	return 0;
 }
@@ -1046,6 +1189,8 @@ static void btcg2900_remove(struct serdev_device *serdev)
 {
 	struct btcg2900_dev *bdev = serdev_device_get_drvdata(serdev);
 
+	btcg2900_radio_unregister(bdev->radio);
+	bdev->radio = NULL;
 	if (bdev->fm_registered) {
 		misc_deregister(&bdev->fm_misc);
 		bdev->fm_registered = false;

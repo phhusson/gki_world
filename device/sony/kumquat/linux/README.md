@@ -373,11 +373,33 @@ Cut 2.2 over `SDI1`) share a combo module:
       ..
       `$GNGGA,220714.000,4845.6722,N,00218.4458,E,1,04,6.50,37.0,M,56.6,M,,*4C`.
 
-## FM Radio (`CG2900` H:4 channel `0x08` -> `/dev/cg2900_fm` + `AB8500 IF1`)
+## FM Radio (V4L2 `/dev/radio0` + raw `/dev/cg2900_fm` + `AB8500 IF1`)
 
-- **Kernel transport (`global/drivers/bluetooth/btcg2900/btcg2900.c`)**:
-  - Multiplexes CG2900 H:4 packet type `0x08` (`[0x08][param_len][payload]`) as
-    misc device `/dev/cg2900_fm` (`read`/`write`/`poll`, optional `debug_fm=1`).
+- **Standard V4L2 Radio driver (`global/drivers/bluetooth/btcg2900/btcg2900_radio.c`)**:
+  - Built into `btcg2900.ko` when `CONFIG_VIDEO_DEV` is enabled; registers
+    `/dev/radio0` (`VFL_TYPE_RADIO`) with `V4L2_CAP_RADIO | V4L2_CAP_TUNER |
+    V4L2_CAP_HW_FREQ_SEEK | V4L2_CAP_RDS_CAPTURE | V4L2_CAP_READWRITE`.
+  - On first `open("/dev/radio0")`, enables the CG2900 FM IP, uploads the 4 PG2
+    Cobra FM firmware/coefficient blobs via `request_firmware()`, powers up RX
+    on the wired 3.5 mm headset antenna, and starts the CG2900 PG2
+    `FM_RX_1 -> PORT_0_I2S` 48 kHz slave stream over HCI VS (`0xFD64`/`0xFD66`/
+    `0xFD68`, toggleable via `fm_i2s_enable=0`); cleanly stops the stream and
+    disables the FM IP on last `close()`.
+  - Supports `VIDIOC_ENUM_FREQ_BANDS` (EU/US `87.5–108 MHz`, Japan `76–90 MHz`,
+    wide `70–108 MHz`), `VIDIOC_G/S_FREQUENCY` (62.5 Hz units, 50 kHz step),
+    `VIDIOC_G/S_TUNER` (RSSI + stereo/mono), `VIDIOC_S_HW_FREQ_SEEK`
+    (bounded/wrap/programmable limits, threshold via `fm_seek_rssi`), V4L2
+    controls (`mute`, `volume`, `de_emphasis`, `rds_reception`), and standard
+    `read()`/`poll()` of 3-byte `struct v4l2_rds_data` blocks.
+  - Verified live on `BX9030V0CX`: **`v4l2-compliance -d /dev/radio0` passes
+    49/49 tests (0 failed, 0 warnings)**; `v4l2-ctl --freq-seek` locks onto
+    live stations; `rds-ctl -d /dev/radio0 --set-freq=104.7 --read-rds` decodes
+    live RDS (`PI: f213`, `PS: EUROPE 1`, `Area Coverage: National`, `TP/DI`).
+- **Raw H:4 channel `0x08` transport (`/dev/cg2900_fm`, `btcg2900_core.c`)**:
+  - Kept alongside `/dev/radio0` for raw Cobra FM VLIW / SDR experiments
+    (`cg2900-sdr`) and `cg2900-fm-ctl`, with strict open-time mutual exclusion
+    (`-EBUSY` in both directions while the other interface is open; optional
+    `debug_fm=1`).
 - **Hardware I2S audio routing (`0025-asoc-ab8500-codec-add-if1-i2s-fm-radio-support.patch`)**:
   - On Xperia U, CG2900's `PORT_0_I2S` FM audio output is wired directly to
     **`AB8500 IF1`** (`DA_DATA1`, `SLOT24`/`SLOT25`). `ab8500-codec` exposes
@@ -387,19 +409,10 @@ Cut 2.2 over `SDI1`) share a combo module:
     `ENMASTGEN | ENFSBITCLK1`, 32 BCLK/frame = 1.536 MHz @ 48 kHz) on PMU and
     gating `ENFSBITCLK1` off on PMD for zero-CPU hardware FM playback.
 - **Standalone tool (`soc/stericsson/u8500/linux/fm/cg2900-fm-ctl.c`)**:
-  - Brings up `hci0`, enables CG2900 FM IP, uploads the 4 PG2 firmware/coeff
-    files (`R2c.2_SoC2v06_{BT_src_coeff_1.1,EXT_src_coeff_1.1,Cobra_FM_SOC2_coef,Cobra_FM_SOC2_prog}.fw`),
-    powers up RX on wired 3.5 mm headset antenna (`87.5..108.0 MHz`, 50 us
-    de-emphasis, stereo blending), scans the band, decodes live RDS (PI, PTY,
-    PS station name, RadioText), configures CG2900 PG2 `PORT_0_I2S` slave ->
-    `FM_RX_1` stream via HCI VS (`0xFD64`/`0xFD66`/`0xFD68`), and routes audio
-    through AB8500 `IF1` (`SLOT24`/`SLOT25`) to the 3.5 mm headset (or
-    loudspeaker with `--speaker`).
-  - Verified live on `BX9030V0CX`: full FM band scan detected **21 live
-    stations** across `89.90..106.70 MHz`; tuned `104.70 MHz` (`RSSI=1675`),
-    decoded live RDS (`PI=0xF213`, `PS="EUROPE 1"`, `RT="Libre Antenne"` /
-    `"Euro 1 Nuit"`), and played live FM audio audibly through the 3.5 mm
-    headset.
+  - Legacy raw `/dev/cg2900_fm` tuner/RDS/AB8500 IF1 helper (still works when
+    `/dev/radio0` is closed); verified live on `BX9030V0CX` with 21 live
+    stations across `89.90..106.70 MHz`, live RDS (`PI=0xF213`, `PS="EUROPE 1"`),
+    and audible 3.5 mm headset playback.
 
 ## Cellular Modem (`DB8500` SHRM + Phonet + `pep-gprs` + ISSW TEE)
 
