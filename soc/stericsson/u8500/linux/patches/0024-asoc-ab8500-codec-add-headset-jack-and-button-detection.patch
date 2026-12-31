@@ -84,7 +84,7 @@ evdev input events and ALSA jack kcontrols.
  };
  
  static inline const char *amic_micbias_str(enum amic_micbias micbias)
-@@ -2071,6 +2116,399 @@
+@@ -2071,6 +2116,400 @@
  	}
  }
  
@@ -210,7 +210,8 @@ evdev input events and ALSA jack kcontrols.
 +{
 +	struct ab8500_codec_drvdata *drvdata =
 +		container_of(work, struct ab8500_codec_drvdata, plug_work.work);
-+	bool use_det21 = (drvdata->det21_irq_f > 0 && drvdata->det21_irq_r > 0);
++	bool use_det21 = (!drvdata->plug_gpio && drvdata->det21_irq_f > 0 &&
++			  drvdata->det21_irq_r > 0);
 +	int gpio_plugged = 0, mv, ret;
 +
 +	mutex_lock(&drvdata->jack_lock);

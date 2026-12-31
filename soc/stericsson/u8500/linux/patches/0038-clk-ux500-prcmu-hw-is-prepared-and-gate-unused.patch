@@ -1,0 +1,149 @@
+From: gki_world <gki_world@local>
+Subject: [PATCH] clk: ux500: report hardware PRCMU clock state to gate unused boot clocks
+
+Add db8500_prcmu_is_clock_enabled() reading the hardware CLKEN/enable bits
+and wire .is_prepared in clk-prcmu.c so clk_disable_unused() gates off
+boot-stuck PRCMU clocks (PRCM_LCDCLK_MGT, PRCM_APEATCLK_MGT,
+PRCM_APETRACECLK_MGT, PRCM_DSIALTCLK_MGT, PRCM_SSPCLK_MGT, and
+PRCM_MSP1CLK_MGT).
+
+Mark PRCMU_RNGCLK and PRCMU_SYSCLK with CLK_IGNORE_UNUSED in
+u8500_of_clk.c: TrustZone/ISSW requires RNGCLK across ApDeepSleep resume,
+and SYSCLK must not be turned off during clk_disable_unused() on battery
+boots without USB VBUS.
+
+Signed-off-by: gki_world <gki_world@local>
+---
+--- a/include/linux/mfd/db8500-prcmu.h
++++ b/include/linux/mfd/db8500-prcmu.h
+@@ -736,6 +736,7 @@
+ void db8500_prcmu_enable_wakeups(u32 wakeups);
+ int db8500_prcmu_set_epod(u16 epod_id, u8 epod_state);
+ int db8500_prcmu_request_clock(u8 clock, bool enable);
++bool db8500_prcmu_is_clock_enabled(u8 clock);
+ void db8500_prcmu_config_abb_event_readout(u32 abb_events);
+ void db8500_prcmu_get_abb_event_buffer(void __iomem **buf);
+ int db8500_prcmu_config_esram0_deep_sleep(u8 state);
+@@ -924,6 +925,11 @@
+ 	return 0;
+ }
+ 
++static inline bool db8500_prcmu_is_clock_enabled(u8 clock)
++{
++	return false;
++}
++
+ static inline int db8500_prcmu_config_esram0_deep_sleep(u8 state)
+ {
+ 	return 0;
+--- a/drivers/mfd/db8500-prcmu.c
++++ b/drivers/mfd/db8500-prcmu.c
+@@ -1842,6 +1842,31 @@
+ 		return -EINVAL;
+ }
+ 
++bool db8500_prcmu_is_clock_enabled(u8 clock)
++{
++	if (clock < PRCMU_NUM_REG_CLOCKS)
++		return !!(readl(prcmu_base + clk_mgt[clock].offset) &
++			  PRCM_CLK_MGT_CLKEN);
++	else if (clock == PRCMU_TIMCLK)
++		return !!(readl(PRCM_TCR) & PRCM_TCR_TENSEL_MASK);
++	else if (clock == PRCMU_DSI0CLK || clock == PRCMU_DSI1CLK) {
++		u8 n = clock - PRCMU_DSI0CLK;
++
++		return ((readl(PRCM_DSI_PLLOUT_SEL) & dsiclk[n].divsel_mask) >>
++			dsiclk[n].divsel_shift) != PRCM_DSI_PLLOUT_SEL_OFF;
++	} else if (clock >= PRCMU_DSI0ESCCLK && clock <= PRCMU_DSI2ESCCLK)
++		return !!(readl(PRCM_DSITVCLK_DIV) &
++			  dsiescclk[clock - PRCMU_DSI0ESCCLK].en);
++	else if (clock == PRCMU_PLLDSI)
++		return !!(readl(PRCM_PLLDSI_ENABLE) &
++			  PRCM_PLLDSI_ENABLE_PRCM_PLLDSI_ENABLE);
++	else if (clock == PRCMU_PLLSOC0 || clock == PRCMU_PLLSOC1 ||
++		 clock == PRCMU_PLLDDR)
++		return true;
++
++	return false;
++}
++
+ static unsigned long pll_rate(void __iomem *reg, unsigned long src_rate,
+ 	int branch)
+ {
+--- a/drivers/clk/ux500/clk-prcmu.c
++++ b/drivers/clk/ux500/clk-prcmu.c
+@@ -46,6 +46,13 @@
+ 		       clk_hw_get_name(hw));
+ }
+ 
++static int clk_prcmu_is_prepared(struct clk_hw *hw)
++{
++	struct clk_prcmu *clk = to_clk_prcmu(hw);
++
++	return db8500_prcmu_is_clock_enabled(clk->cg_sel);
++}
++
+ static unsigned long clk_prcmu_recalc_rate(struct clk_hw *hw,
+ 					   unsigned long parent_rate)
+ {
+@@ -164,6 +171,7 @@
+ static const struct clk_ops clk_prcmu_scalable_ops = {
+ 	.prepare = clk_prcmu_prepare,
+ 	.unprepare = clk_prcmu_unprepare,
++	.is_prepared = clk_prcmu_is_prepared,
+ 	.recalc_rate = clk_prcmu_recalc_rate,
+ 	.determine_rate = clk_prcmu_determine_rate,
+ 	.set_rate = clk_prcmu_set_rate,
+@@ -172,6 +180,7 @@
+ static const struct clk_ops clk_prcmu_gate_ops = {
+ 	.prepare = clk_prcmu_prepare,
+ 	.unprepare = clk_prcmu_unprepare,
++	.is_prepared = clk_prcmu_is_prepared,
+ 	.recalc_rate = clk_prcmu_recalc_rate,
+ };
+ 
+@@ -188,12 +197,14 @@
+ static const struct clk_ops clk_prcmu_opp_gate_ops = {
+ 	.prepare = clk_prcmu_opp_prepare,
+ 	.unprepare = clk_prcmu_opp_unprepare,
++	.is_prepared = clk_prcmu_is_prepared,
+ 	.recalc_rate = clk_prcmu_recalc_rate,
+ };
+ 
+ static const struct clk_ops clk_prcmu_opp_scalable_ops = {
+ 	.prepare = clk_prcmu_opp_prepare,
+ 	.unprepare = clk_prcmu_opp_unprepare,
++	.is_prepared = clk_prcmu_is_prepared,
+ 	.recalc_rate = clk_prcmu_recalc_rate,
+ 	.determine_rate = clk_prcmu_determine_rate,
+ 	.set_rate = clk_prcmu_set_rate,
+@@ -202,6 +213,7 @@
+ static const struct clk_ops clk_prcmu_opp_volt_scalable_ops = {
+ 	.prepare = clk_prcmu_opp_volt_prepare,
+ 	.unprepare = clk_prcmu_opp_volt_unprepare,
++	.is_prepared = clk_prcmu_is_prepared,
+ 	.recalc_rate = clk_prcmu_recalc_rate,
+ 	.determine_rate = clk_prcmu_determine_rate,
+ 	.set_rate = clk_prcmu_set_rate,
+--- a/drivers/clk/ux500/u8500_of_clk.c
++++ b/drivers/clk/ux500/u8500_of_clk.c
+@@ -265,14 +265,17 @@
+ 				       CLK_SET_RATE_GATE);
+ 	u8500_prcmu_hw_clks.hws[PRCMU_SSPCLK] =
+ 		clk_reg_prcmu_gate("sspclk", NULL, PRCMU_SSPCLK, 0);
++	/* TrustZone/ISSW uses the HW RNG across ApDeepSleep resume. */
+ 	u8500_prcmu_hw_clks.hws[PRCMU_RNGCLK] =
+-		clk_reg_prcmu_gate("rngclk", NULL, PRCMU_RNGCLK, 0);
++		clk_reg_prcmu_gate("rngclk", NULL, PRCMU_RNGCLK,
++				   CLK_IGNORE_UNUSED);
+ 	u8500_prcmu_hw_clks.hws[PRCMU_UICCCLK] =
+ 		clk_reg_prcmu_gate("uiccclk", NULL, PRCMU_UICCCLK, 0);
+ 	u8500_prcmu_hw_clks.hws[PRCMU_TIMCLK] =
+ 		clk_reg_prcmu_gate("timclk", NULL, PRCMU_TIMCLK, 0);
+ 	u8500_prcmu_hw_clks.hws[PRCMU_SYSCLK] =
+-		clk_reg_prcmu_gate("ab8500_sysclk", NULL, PRCMU_SYSCLK, 0);
++		clk_reg_prcmu_gate("ab8500_sysclk", NULL, PRCMU_SYSCLK,
++				   CLK_IGNORE_UNUSED);
+ 	u8500_prcmu_hw_clks.hws[PRCMU_SDMMCCLK] =
+ 		clk_reg_prcmu_opp_volt_scalable("sdmmcclk", NULL,
+ 						PRCMU_SDMMCCLK, 100000000,

@@ -141,3 +141,15 @@ sources:
       stericsson,bti-resistance-tolerance properties from the monitored-battery
       DT node in ab8500_bm_of_probe() before falling back to the 7 kOhm default,
       so non-Samsung packs (e.g. Sony BA600 at ~22 kOhm) identify cleanly.
+0037-input-cyttsp-drm-panel-follower.patch
+    - Original gki_world feature: adds drm_panel_follower to cyttsp_core so
+      panels referencing the display put Cypress TTSP into deep sleep, disable
+      its IRQ, assert reset, and release vcpin/vdd regulators on display blank
+      or suspend, and re-power/reinitialize on unblank or resume.
+0038-clk-ux500-prcmu-hw-is-prepared-and-gate-unused.patch
+    - Original gki_world fix: exposes hardware CLKEN/enable state via
+      db8500_prcmu_is_clock_enabled() and wires .is_prepared in clk-prcmu.c so
+      clk_disable_unused() gates off boot-stuck PRCMU clocks (lcdclk, apeatclk,
+      apetraceclk, dsialtclk, sspclk, msp1clk), while marking rngclk (required
+      by TrustZone/ISSW across ApDeepSleep resume) and ab8500_sysclk with
+      CLK_IGNORE_UNUSED.

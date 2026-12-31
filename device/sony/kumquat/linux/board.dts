@@ -532,6 +532,9 @@
 		};
 
 		serial@80007000 {
+			/* Debug console only: use PIO so DMA40 can runtime-suspend. */
+			/delete-property/ dmas;
+			/delete-property/ dma-names;
 			pinctrl-names = "default", "sleep";
 			pinctrl-0 = <&u2rxtx_b_1_default>;
 			pinctrl-1 = <&u2rxtx_b_1_sleep>;
@@ -555,6 +558,7 @@
 				vcpin-supply = <&ab8500_ldo_aux1_reg>;
 				vdd-supply = <&db8500_vsmps2_reg>;
 				reset-gpios = <&gpio2 30 GPIO_ACTIVE_LOW>; /* GPIO94_D7 */
+				panel = <&panel>;
 				touchscreen-size-x = <480>;
 				touchscreen-size-y = <854>;
 				touchscreen-inverted-y;
@@ -870,7 +874,7 @@
 			status = "okay";
 
 			dsi@a0351000 {
-				panel@0 {
+				panel: panel@0 {
 					compatible = "seiko,rb443", "renesas,r61408";
 					reg = <0>;
 					vdd-supply = <&ab8500_ldo_aux1_reg>;
