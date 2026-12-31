@@ -26,16 +26,23 @@ VID_ROCKCHIP = 0x2207
 PID_PX30_MASKROM = 0x330D
 
 # Assembled AArch64 EL3 loader stub (runs at 0x00000000 from MaskROM 0x0472):
+#   - Resets GIC-400 active/pending/enable state and GICC_APR0/NSAPR0 (MaskROM
+#     jumps into 0x0472 from inside its USB OTG SPI 62 ISR without EOIing it,
+#     otherwise leaving GICC_RPR=0 and blocking all non-secure interrupts)
 #   - Arms DesignWare WDT (0xff1e0000, ~21 s) and clears FW_DDR_CON (0xff534040)
 #   - Copies u-boot-dtb.bin -> 0x00400000, BL31 .pmusram -> 0xff020000,
 #     BL31 DRAM -> 0x00040000 (+ BSS zeroing), bl_params_t v2 -> 0x001f0000
 #   - Flushes I-cache and branches to BL31(x0=0x001f0000, x1=0, x2=0, x3=0)
 EL3_LOADER_STUB = struct.pack(
-    "<56I",
-    0x58000640, 0xB9400001, 0x32000421, 0xB9000001,
-    0x58000600, 0x52801FE1, 0xB9000401, 0x52800021,
-    0xB9000001, 0x52800EC1, 0xB9000C01, 0x58000560,
-    0xB900001F, 0xD2802013, 0xA9400660, 0xF9400A62,
+    "<76I",
+    0x58000840, 0xB900001F, 0x12800001, 0x91060002,
+    0x910A0003, 0x910E0004, 0x528000A5, 0xB8004441,
+    0xB8004461, 0xB8004481, 0x710004A5, 0x54FFFF81,
+    0x58000700, 0xB900001F, 0xB900D01F, 0xB900E01F,
+    0x580006C0, 0xB9400001, 0x32000421, 0xB9000001,
+    0x58000680, 0x52801FE1, 0xB9000401, 0x52800021,
+    0xB9000001, 0x52800EC1, 0xB9000C01, 0x580005E0,
+    0xB900001F, 0xD2803013, 0xA9400660, 0xF9400A62,
     0x9400001C, 0xA9418660, 0xF9401662, 0x94000019,
     0xA9430660, 0xA9440E62, 0xAA0103F4, 0x8B020035,
     0x8B030036, 0x94000013, 0xEB1602BF, 0x54000062,
@@ -44,7 +51,8 @@ EL3_LOADER_STUB = struct.pack(
     0xD5033F9F, 0xD5033FDF, 0xF9403664, 0xAA1403E0,
     0xAA1F03E1, 0xAA1F03E2, 0xAA1F03E3, 0xD61F0080,
     0xB40000A2, 0xF8408405, 0xF8008425, 0xF1002042,
-    0x54FFFFA8, 0xD65F03C0, 0xFF2B00BC, 0x00000000,
+    0x54FFFFA8, 0xD65F03C0, 0xFF131000, 0x00000000,
+    0xFF132000, 0x00000000, 0xFF2B00BC, 0x00000000,
     0xFF1E0000, 0x00000000, 0xFF534040, 0x00000000,
 )
 
@@ -111,12 +119,12 @@ def wrap_with_bl31(bl31_elf: str, uboot_bin: bytes) -> bytes:
     params_blob = build_bl_params_v2(params_dst, uboot_dst)
 
     # Image layout in DRAM at 0x00000000:
-    #   0x0000..0x00ff: EL3_LOADER_STUB (224 B)
-    #   0x0100..0x017f: descriptor table (112 B)
-    #   0x0180..0x027f: bl_params_t v2 (256 B)
-    #   0x0280..      : bl31_dram, bl31_pmusram, uboot
-    params_src = 0x0180
-    bl31_src = 0x0280
+    #   0x0000..0x017f: EL3_LOADER_STUB (304 B)
+    #   0x0180..0x01ff: descriptor table (112 B)
+    #   0x0200..0x02ff: bl_params_t v2 (256 B)
+    #   0x0300..      : bl31_dram, bl31_pmusram, uboot
+    params_src = 0x0200
+    bl31_src = 0x0300
     pmu_src = bl31_src + len(bl31_padded)
     uboot_src = pmu_src + len(pmu_padded)
 
@@ -134,7 +142,7 @@ def wrap_with_bl31(bl31_elf: str, uboot_bin: bytes) -> bytes:
 
     out = bytearray(uboot_src + len(uboot_padded))
     out[0 : len(EL3_LOADER_STUB)] = EL3_LOADER_STUB
-    out[0x0100 : 0x0100 + len(desc)] = desc
+    out[0x0180 : 0x0180 + len(desc)] = desc
     out[params_src : params_src + len(params_blob)] = params_blob
     out[bl31_src : bl31_src + len(bl31_padded)] = bl31_padded
     out[pmu_src : pmu_src + len(pmu_padded)] = pmu_padded
