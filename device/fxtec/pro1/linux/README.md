@@ -574,11 +574,17 @@ Blocked / next:
     pre-blanked `fb0`, plus `1× mem` with `mem_sleep=[s2idle]`) pass cleanly
     (`suspend_stats/success=4 fail=0`), woken by `pm8xxx_rtc_alarm` (IRQ 53),
     with all 3 remoteprocs (`remoteproc0..2`) remaining `running`.
-  - **Known blocker with `wlan0` active**: suspending while `ath10k_snoc`
-    (`18800000.wifi`) is up triggers `err_qdi.c:450:EX:wlan_process` on
-    `4080000.remoteproc`, `wmi command 36865 timeout` / `failed to set PS Mode
-    1 for vdev 0: -11`, and unhandled `16c0000.iommu` faults (`SID=0x1900`,
-    `iova=0x0`), and can hang off USB or drop into EDL.
+  - **With `wlan0` connected — fixed**
+    (`0016-ath10k-wcn3990-fix-suspend-teardown.patch`): skipping
+    `ath10k_mac_vif_recalc_txbf()` (`WMI_TLV_VDEV_PARAM_TXBF`) after
+    `WMI_VDEV_DOWN` (alongside skipping pairwise `DISABLE_KEY` and
+    `!arvif->is_started` PS on `ATH10K_BUS_SNOC`, and checking
+    `device_may_wakeup()` in `ath10k_wow_op_suspend()`/`resume()`)
+    eliminates `err_qdi.c:450:EX:wlan_process:PC=b00c06f4` during disconnect
+    and suspend teardown. Verified live on `6.18.65`: **2/2** back-to-back
+    cycles (`freeze` + `mem`, `suc=2 fail=0`) with `wlan0` connected
+    (`192.168.1.185/24`), **0% packet loss** pinging `192.168.1.1` after
+    each resume, and zero `remoteproc2` crashes.
   - **Panel `SET_DISPLAY_OFF` fixed**: moved `boe_bf060y8m_aj0_off()` from
     `.unprepare()` to `.disable()`
     (`0015-drm-panel-boe-bf060y8m-aj0-disable.patch`) so HS `OFF` DCS
