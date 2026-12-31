@@ -596,7 +596,7 @@ static void *scanner_thread(void *arg)
 		if (mode == 1) sc_argv[k++] = "--b1";
 		else if (mode == 2) sc_argv[k++] = "--b8";
 		sc_argv[k++] = "--snaps";
-		sc_argv[k++] = "140";
+		sc_argv[k++] = "160";
 		sc_argv[k] = NULL;
 		run_modem_cmd(sc_argv, 0);
 
@@ -606,7 +606,7 @@ static void *scanner_thread(void *arg)
 		for (int i = 0; i < g_st.ncells; i++)
 			if (g_st.cells[i].rat == UI_RAT_NR) has_nr = 1;
 		snprintf(g_st.status_msg, sizeof(g_st.status_msg),
-			 "SCAN COMPLETE  •  TAP RESCAN");
+			 "SCAN COMPLETE  |  TAP RESCAN");
 		g_st.dirty = 1;
 		pthread_mutex_unlock(&g_st.mtx);
 
@@ -848,6 +848,17 @@ static void render_frame(uint32_t *fb, double now_s)
 	for (int i = 0; i < st.ncells; i++) {
 		if (st.band_filter == 1 && st.cells[i].band != 1) continue;
 		if (st.band_filter == 2 && st.cells[i].band != 8) continue;
+		/* Hide non-OFDM edge hits within 5.5 MHz of a decoded LTE cell on same band */
+		if (st.cells[i].rat == UI_RAT_UMTS) {
+			int near_lte = 0;
+			for (int j = 0; j < st.ncells; j++) {
+				if (st.cells[j].rat == UI_RAT_LTE &&
+				    st.cells[j].band == st.cells[i].band &&
+				    fabs(st.cells[j].freq_mhz - st.cells[i].freq_mhz) < 5.5)
+					near_lte = 1;
+			}
+			if (near_lte) continue;
+		}
 		sorted[nvis++] = st.cells[i];
 		if (st.cells[i].rat == UI_RAT_NR) n_nr++;
 		else if (st.cells[i].rat == UI_RAT_LTE) n_lte++;
@@ -1320,10 +1331,10 @@ int main(void)
 		double now = mono_now();
 		int need = 0;
 		pthread_mutex_lock(&g_st.mtx);
-		need = g_st.dirty || (g_st.scanning && (now - last_draw) >= 0.08);
+		need = g_st.dirty || (g_st.scanning && (now - last_draw) >= 0.25);
 		pthread_mutex_unlock(&g_st.mtx);
 
-		if (need && (now - last_draw) >= 0.04) {
+		if (need && (now - last_draw) >= 0.12) {
 			int bidx = !wl.buf_busy[0] ? 0 : (!wl.buf_busy[1] ? 1 : -1);
 			if (bidx >= 0) {
 				render_frame(wl.pixels[bidx], now);

@@ -1226,7 +1226,12 @@ static int capture_window(int fd, uint32_t band_mask, uint16_t uarfcn,
 		int np = capture_wcdma_snap(fd, buf + (size_t)ok * SNAP_LEN * 2, &fs);
 		if (np == SNAP_LEN) ok++;
 		else if (np < 0) break;
-		if (pace_us > 0) usleep((useconds_t)pace_us);
+		if (pace_us > 0) {
+			/* Pseudo-random jitter (1..5 ms) prevents beat-aliasing with 5ms/20ms sync */
+			uint32_t h = (uint32_t)(s + 1) * 2654435761u;
+			useconds_t j = (useconds_t)(1000 + ((h >> 16) % (uint32_t)(pace_us * 2)));
+			usleep(j);
+		}
 	}
 	stop_rx(fd);
 	return ok;
