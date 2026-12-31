@@ -43,5 +43,5 @@ exec "$ROOT/global/harness/linux/build-setup.sh" \
 	--kernel "$KERNEL" \
 	--dtb "$DTB" \
 	--firmware-yaml "$ROOT/device/asus/p028/firmware.yaml" \
-	--cmdline "console=ttyS0,921600n8 console=tty0 nokaslr regulator_ignore_unused loglevel=7" \
+	--cmdline "console=ttyS0,921600n8 console=tty0 nokaslr loglevel=7" \
 	--out "$OUT"

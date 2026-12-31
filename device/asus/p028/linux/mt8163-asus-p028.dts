@@ -22,7 +22,7 @@
 
 	chosen {
 		stdout-path = "serial0:921600n8";
-		bootargs = "console=ttyS0,921600n8 console=tty0 ignore_loglevel loglevel=8 nokaslr regulator_ignore_unused";
+		bootargs = "console=ttyS0,921600n8 console=tty0 ignore_loglevel loglevel=8 nokaslr";
 	};
 
 	/*
@@ -280,7 +280,8 @@
 		reset-gpios = <&pio 45 1>; /* GPIO_ACTIVE_LOW */
 		touchscreen-size-x = <800>;
 		touchscreen-size-y = <1280>;
-		iovcc-supply = <&ldo_vio18>;
+		vcc-supply = <&ldo_vio28>;
+		iovcc-supply = <&ldo_vgp2>;
 	};
 
 	rt1715@4e {
@@ -558,6 +559,7 @@
 	panel@0 {
 		compatible = "asus,p028-panel";
 		reg = <0>;
+		vddio-supply = <&ldo_vgp3>;
 		backlight = <&backlight>;
 
 		port {
