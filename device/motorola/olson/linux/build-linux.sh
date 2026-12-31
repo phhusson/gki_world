@@ -173,19 +173,26 @@ chmod +x "$R/init" "$R/bin/busybox" "$R/bin/gkiw-adbd" "$R/bin/i2cscan" \
 
 CMDLINE="ignore_loglevel loglevel=8 nokaslr clk_ignore_unused pd_ignore_unused cpuidle.off=1 mitigations=off oops=panic panic=10 watchdog.open_timeout=60 androidboot.serialno=$SERIAL ${EXTRA_CMDLINE:-}"
 
+# OLSON's boot partition is 64 MiB with AVB disabled. Use header v2 and pad
+# the image so the stock first-stage download overwrites the old AVB footer.
 PATH="$ROOT/.bootloader/host/bin:$PATH" \
 GKIW_BOOTIMG_HEADER_SIZE=0 \
 GKIW_BOOTIMG_COMPRESS=gzip \
 GKIW_BOOTIMG_BASE=0x80000000 \
 GKIW_BOOTIMG_PAGESIZE=4096 \
+GKIW_BOOTIMG_HEADER_VERSION=2 \
 GKIW_BOOTIMG_KERNEL_OFFSET=0x08000000 \
 GKIW_BOOTIMG_RAMDISK_OFFSET=0x10000000 \
 GKIW_BOOTIMG_SECOND_OFFSET=0x0f000000 \
 GKIW_BOOTIMG_TAGS_OFFSET=0x00000100 \
+GKIW_BOOTIMG_DTB_OFFSET=0x01f00000 \
+GKIW_BOOTIMG_OS_VERSION=10.0.0 \
+GKIW_BOOTIMG_OS_PATCH_LEVEL=2020-12 \
+GKIW_BOOTIMG_IMAGE_PAD_SIZE=0x4000000 \
 GKIW_BOOTIMG_RAMDISK="$OUT/initramfs.cpio.gz" \
 GKIW_BOOTIMG_SECOND="$OUT/sdm670-motorola-olson.dtb" \
 GKIW_BOOTIMG_CMDLINE="$CMDLINE" \
 	"$ROOT/global/harness/2ndstage/scripts/mkbootimg.sh" \
-	"$OUT/Image" "$OUT/boot-linux.img"
+	"$OUT/Image" "$OUT/boot-linux.img" "$OUT/sdm670-motorola-olson.dtb"
 
 echo "built: $OUT/boot-linux.img"

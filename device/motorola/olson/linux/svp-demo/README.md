@@ -12,11 +12,17 @@ OLSON using the Widevine TA's `OEMCrypto_CopyBuffer` secure-output command
    session with private function `0xffff0002`), which builds the `0x6102a`
    request with the clear input physical address and the CP-owned output SG
    entry at request offset `0x24`.
-4. Queues the same dmabuf to Venus and decodes it in a secure session,
-   printing the secure capture frame size.
+4. Queues the same dmabuf to Venus and decodes it in a secure session.
+5. Exports the decoded NV12 capture buffer and imports it into the MSM DRM
+   framebuffer with `DRM_MODE_FB_SECURE`, then programs the CRTC for scanout.
+   The DPU secure-status bits and `QCOM_SCM_VMID_CP_SEC_DISPLAY` ownership are
+   handled by `0017-drm-msm-secure-svp.patch`.
 
-The output stays CP-owned (VMID 9 bitstream) for Venus; no HLOS cache or CPU
-access is performed on it.
+The output stays CP-owned: VMID 9 for the Venus bitstream, VMID `0xA` for the
+secure pixel buffer, and VMID `0x11` for secure display. The DRM assign path
+transfers each SG entry from CP pixel to CP display and releases it only after
+scanout cleanup; no HLOS cache or CPU mapping is performed on the capture
+buffer.
 
 ## Files
 
@@ -66,5 +72,6 @@ WV_QCOM_GPFS_DIR=/tmp/wv_qcom_gpfs /tmp/qcom-supplicant /dev/teepriv0 &
     /tmp/WidevineTestOnlyKeybox000.bin
 ```
 
-Expected output ends with `oemcrypto_copytosecure=0 rc_out=0x0` and
-`decoded 1 frame(s)` (secure 96x96 NV12, 18432 bytes).
+Expected output includes `oemcrypto_copytosecure=0 rc_out=0x0`, a secure NV12
+framebuffer/CRTC scanout setup, and `decoded 1 frame(s), secure scanout=1`
+(96x96 NV12, 18432 bytes).

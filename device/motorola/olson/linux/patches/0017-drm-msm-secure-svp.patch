@@ -1,0 +1,285 @@
+diff --git a/drivers/gpu/drm/drm_framebuffer.c b/drivers/gpu/drm/drm_framebuffer.c
+index adbb73f00..784b0c6d5 100644
+--- a/drivers/gpu/drm/drm_framebuffer.c
++++ b/drivers/gpu/drm/drm_framebuffer.c
+@@ -266,7 +266,8 @@ drm_internal_framebuffer_create(struct drm_device *dev,
+ 	struct drm_framebuffer *fb;
+ 	int ret;
+ 
+-	if (r->flags & ~(DRM_MODE_FB_INTERLACED | DRM_MODE_FB_MODIFIERS)) {
++	if (r->flags & ~(DRM_MODE_FB_INTERLACED | DRM_MODE_FB_MODIFIERS |
++			 DRM_MODE_FB_SECURE)) {
+ 		drm_dbg_kms(dev, "bad framebuffer flags 0x%08x\n", r->flags);
+ 		return ERR_PTR(-EINVAL);
+ 	}
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c
+index 6ff4902fc..86094876f 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c
+@@ -512,6 +512,35 @@ static void dpu_hw_sspp_setup_sourceaddress(struct dpu_sw_pipe *pipe,
+ 	DPU_REG_WRITE(&ctx->hw, SSPP_SRC_YSTRIDE1, ystride1);
+ }
+ 
++static void dpu_hw_sspp_setup_secure(struct dpu_sw_pipe *pipe, bool enable)
++{
++	struct dpu_hw_sspp *ctx = pipe->sspp;
++	u32 secure, mask;
++
++	if (!ctx)
++		return;
++
++	switch (pipe->multirect_index) {
++	case DPU_SSPP_RECT_SOLO:
++		mask = 0xF;
++		break;
++	case DPU_SSPP_RECT_0:
++		mask = 0x5;
++		break;
++	default:
++		mask = 0xA;
++		break;
++	}
++
++	secure = DPU_REG_READ(&ctx->hw, SSPP_SRC_ADDR_SW_STATUS);
++	if (enable)
++		secure |= mask;
++	else
++		secure &= ~mask;
++	DPU_REG_WRITE(&ctx->hw, SSPP_SRC_ADDR_SW_STATUS, secure);
++	wmb();
++}
++
+ static void dpu_hw_sspp_setup_csc(struct dpu_hw_sspp *ctx,
+ 		const struct dpu_csc_cfg *data)
+ {
+@@ -607,6 +636,7 @@ static void _setup_layer_ops(struct dpu_hw_sspp *c,
+ 	c->ops.setup_format = dpu_hw_sspp_setup_format;
+ 	c->ops.setup_rects = dpu_hw_sspp_setup_rects;
+ 	c->ops.setup_sourceaddress = dpu_hw_sspp_setup_sourceaddress;
++	c->ops.setup_secure_address = dpu_hw_sspp_setup_secure;
+ 	c->ops.setup_solidfill = dpu_hw_sspp_setup_solidfill;
+ 	c->ops.setup_pe = dpu_hw_sspp_setup_pe_config;
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.h
+index bdac5c04b..d487f9d82 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.h
+@@ -213,6 +213,13 @@ struct dpu_hw_sspp_ops {
+ 	void (*setup_sourceaddress)(struct dpu_sw_pipe *ctx,
+ 				    struct dpu_hw_fmt_layout *layout);
+ 
++	/**
++	 * setup_secure_address - enable/disable secure source addressing
++	 * @pipe: Pointer to software pipe context
++	 * @enable: secure framebuffer state
++	 */
++	void (*setup_secure_address)(struct dpu_sw_pipe *pipe, bool enable);
++
+ 	/**
+ 	 * setup_csc - setup color space coversion
+ 	 * @ctx: Pointer to pipe context
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+index 905524cee..235533914 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -1375,6 +1375,10 @@ static void dpu_plane_sspp_update_pipe(struct drm_plane *plane,
+ 	struct drm_plane_state *state = plane->state;
+ 	struct dpu_plane_state *pstate = to_dpu_plane_state(state);
+ 
++	if (state->fb && pipe->sspp->ops.setup_secure_address)
++		pipe->sspp->ops.setup_secure_address(pipe,
++			(state->fb->flags & DRM_MODE_FB_SECURE) != 0);
++
+ 	if (layout && pipe->sspp->ops.setup_sourceaddress) {
+ 		trace_dpu_plane_set_scanout(pipe, layout);
+ 		pipe->sspp->ops.setup_sourceaddress(pipe, layout);
+diff --git a/drivers/gpu/drm/msm/msm_fb.c b/drivers/gpu/drm/msm/msm_fb.c
+index ce1725990..c08959626 100644
+--- a/drivers/gpu/drm/msm/msm_fb.c
++++ b/drivers/gpu/drm/msm/msm_fb.c
+@@ -16,6 +16,9 @@
+ #include "msm_kms.h"
+ #include "msm_gem.h"
+ 
++#include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/scatterlist.h>
++
+ struct msm_framebuffer {
+ 	struct drm_framebuffer base;
+ 	const struct msm_format *format;
+@@ -26,6 +29,7 @@ struct msm_framebuffer {
+ 	/* Framebuffer per-plane address, if pinned, else zero: */
+ 	uint64_t iova[DRM_FORMAT_MAX_PLANES];
+ 	atomic_t prepare_count;
++	bool secure_assigned;
+ };
+ #define to_msm_framebuffer(x) container_of(x, struct msm_framebuffer, base)
+ 
+@@ -74,6 +78,116 @@ void msm_framebuffer_describe(struct drm_framebuffer *fb, struct seq_file *m)
+ }
+ #endif
+ 
++static int msm_framebuffer_secure_sg(struct sg_table *sgt, bool release)
++{
++	struct qcom_scm_vmperm assign_dst = {
++		.vmid = QCOM_SCM_VMID_CP_SEC_DISPLAY,
++		.perm = QCOM_SCM_PERM_RW,
++	};
++	struct qcom_scm_vmperm release_dst = {
++		.vmid = QCOM_SCM_VMID_HLOS,
++		.perm = QCOM_SCM_PERM_RWX,
++	};
++	const struct qcom_scm_vmperm *dst = release ? &release_dst : &assign_dst;
++	unsigned int i;
++	struct scatterlist *sg;
++
++	for_each_sgtable_sg(sgt, sg, i) {
++		phys_addr_t start, end;
++		size_t size;
++		u64 src;
++		int ret;
++
++		if (!sg->length)
++			continue;
++		start = ALIGN_DOWN(sg_phys(sg), PAGE_SIZE);
++		end = ALIGN(sg_phys(sg) + sg->length, PAGE_SIZE);
++		size = end - start;
++		if (!size)
++			continue;
++		if (in_atomic() || irqs_disabled())
++			return -EWOULDBLOCK;
++
++		/* qcom_scm_assign_mem() updates src to the destination VMID.
++		 * Reset it for every SG so each entry starts from its real owner.
++		 */
++		src = release ? BIT(QCOM_SCM_VMID_CP_SEC_DISPLAY) :
++				BIT(QCOM_SCM_VMID_CP_PIXEL);
++		ret = qcom_scm_assign_mem(start, size, &src, dst, 1);
++		if (ret) {
++			if (!release) {
++				/* Roll back only SG entries assigned before this failure. */
++				struct scatterlist *rollback_sg;
++				unsigned int j;
++
++				for_each_sgtable_sg(sgt, rollback_sg, j) {
++					if (j >= i)
++						break;
++					if (!rollback_sg->length)
++						continue;
++					start = ALIGN_DOWN(sg_phys(rollback_sg), PAGE_SIZE);
++					end = ALIGN(sg_phys(rollback_sg) + rollback_sg->length,
++						    PAGE_SIZE);
++					size = end - start;
++					if (!size)
++						continue;
++					src = BIT(QCOM_SCM_VMID_CP_SEC_DISPLAY);
++					qcom_scm_assign_mem(start, size, &src, &release_dst, 1);
++				}
++			}
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
++static int msm_framebuffer_secure_update(struct drm_framebuffer *fb, bool release)
++{
++	int i, j, k, ret = 0;
++
++	for (i = 0; i < fb->format->num_planes; i++) {
++		struct drm_gem_object *obj = fb->obj[i];
++		struct sg_table *sgt;
++
++		if (!obj)
++			continue;
++		for (j = 0; j < i; j++)
++			if (fb->obj[j] == obj)
++				break;
++		if (j < i)
++			continue;
++
++		sgt = to_msm_bo(obj)->sgt;
++		if (!sgt)
++			return -EINVAL;
++		ret = msm_framebuffer_secure_sg(sgt, release);
++		if (ret) {
++			if (!release) {
++				/* Release only earlier, distinct objects that were assigned. */
++				for (j = 0; j < i; j++) {
++					struct drm_gem_object *prev = fb->obj[j];
++					struct sg_table *prev_sgt;
++
++					if (!prev)
++						continue;
++					for (k = 0; k < j; k++)
++						if (fb->obj[k] == prev)
++							break;
++					if (k < j)
++						continue;
++					prev_sgt = to_msm_bo(prev)->sgt;
++					if (prev_sgt)
++						msm_framebuffer_secure_sg(prev_sgt, true);
++				}
++			}
++			return ret;
++		}
++	}
++
++	return ret;
++}
++
+ /* prepare/pin all the fb's bo's for scanout.
+  */
+ int msm_framebuffer_prepare(struct drm_framebuffer *fb, bool needs_dirtyfb)
+@@ -89,13 +203,25 @@ int msm_framebuffer_prepare(struct drm_framebuffer *fb, bool needs_dirtyfb)
+ 	if (atomic_inc_return(&msm_fb->prepare_count) > 1)
+ 		return 0;
+ 
++	if ((fb->flags & DRM_MODE_FB_SECURE) && !msm_fb->secure_assigned) {
++		ret = msm_framebuffer_secure_update(fb, false);
++		if (ret)
++			return ret;
++		msm_fb->secure_assigned = true;
++	}
++
+ 	for (i = 0; i < n; i++) {
+ 		msm_gem_vma_get(fb->obj[i]);
+ 		ret = msm_gem_get_and_pin_iova(fb->obj[i], vm, &msm_fb->iova[i]);
+ 		drm_dbg_state(fb->dev, "FB[%u]: iova[%d]: %08llx (%d)\n",
+ 			      fb->base.id, i, msm_fb->iova[i], ret);
+-		if (ret)
++		if (ret) {
++			if (msm_fb->secure_assigned) {
++				msm_framebuffer_secure_update(fb, true);
++				msm_fb->secure_assigned = false;
++			}
+ 			return ret;
++		}
+ 	}
+ 
+ 	return 0;
+@@ -108,6 +234,11 @@ void msm_framebuffer_cleanup(struct drm_framebuffer *fb, bool needed_dirtyfb)
+ 	struct msm_framebuffer *msm_fb = to_msm_framebuffer(fb);
+ 	int i, n = fb->format->num_planes;
+ 
++	if (msm_fb->secure_assigned) {
++		msm_framebuffer_secure_update(fb, true);
++		msm_fb->secure_assigned = false;
++	}
++
+ 	if (needed_dirtyfb)
+ 		refcount_dec(&msm_fb->dirtyfb);
+ 
+diff --git a/include/uapi/drm/drm_mode.h b/include/uapi/drm/drm_mode.h
+index a122bea25..207f50df7 100644
+--- a/include/uapi/drm/drm_mode.h
++++ b/include/uapi/drm/drm_mode.h
+@@ -665,6 +665,7 @@ struct drm_mode_fb_cmd {
+ 
+ #define DRM_MODE_FB_INTERLACED	(1<<0) /* for interlaced framebuffers */
+ #define DRM_MODE_FB_MODIFIERS	(1<<1) /* enables ->modifier[] */
++#define DRM_MODE_FB_SECURE	(1<<2) /* for secure framebuffers */
+ 
+ /**
+  * struct drm_mode_fb_cmd2 - Frame-buffer metadata.

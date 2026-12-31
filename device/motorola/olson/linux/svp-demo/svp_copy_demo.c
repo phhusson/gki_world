@@ -22,18 +22,24 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <drm/drm.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_mode.h>
+
 #include "wv_driver.h"
+
+#ifndef DRM_MODE_FB_SECURE
+#define DRM_MODE_FB_SECURE (1 << 2)
+#endif
 
 #define MAX_CAP_BUFS 16
 #define V4L2_CID_MPEG_VIDC_VIDEO_SECURE 0x00992001UL
 
-struct mapped_buf {
-	void *ptr;
-	size_t len;
+struct capture_buf {
+	int exp_fd;
 };
 
 static int xioctl(int fd, unsigned long req, void *arg)
@@ -77,7 +83,9 @@ static uint8_t *read_file(const char *path, size_t *out_len)
 	return buf;
 }
 
-static int start_capture(int fd, struct mapped_buf *cap, int *cap_count)
+static int start_capture(int fd, struct capture_buf *cap, int *cap_count,
+			 int *cap_width, int *cap_height, int *cap_pitch,
+			 int *cap_luma_size)
 {
 	struct v4l2_format fmt;
 	struct v4l2_requestbuffers rb;
@@ -97,6 +105,10 @@ static int start_capture(int fd, struct mapped_buf *cap, int *cap_count)
 		perror("S_FMT CAPTURE");
 		return -1;
 	}
+	*cap_width = fmt.fmt.pix_mp.width;
+	*cap_height = fmt.fmt.pix_mp.height;
+	*cap_pitch = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+	*cap_luma_size = *cap_pitch * *cap_height;
 	fprintf(stderr, "CAPTURE fmt: %ux%u stride=%u sizeimage=%u\n",
 		fmt.fmt.pix_mp.width, fmt.fmt.pix_mp.height,
 		fmt.fmt.pix_mp.plane_fmt[0].bytesperline,
@@ -115,6 +127,8 @@ static int start_capture(int fd, struct mapped_buf *cap, int *cap_count)
 	*cap_count = (int)rb.count;
 
 	for (i = 0; i < *cap_count; i++) {
+		struct v4l2_exportbuffer exp;
+
 		memset(&buf, 0, sizeof(buf));
 		memset(planes, 0, sizeof(planes));
 		buf.type = type;
@@ -126,14 +140,16 @@ static int start_capture(int fd, struct mapped_buf *cap, int *cap_count)
 			perror("QUERYBUF CAPTURE");
 			return -1;
 		}
-		cap[i].len = planes[0].length;
-		cap[i].ptr = mmap(NULL, cap[i].len, PROT_READ | PROT_WRITE,
-				  MAP_SHARED, fd, planes[0].m.mem_offset);
-		if (cap[i].ptr == MAP_FAILED) {
-			cap[i].ptr = NULL;
-			perror("mmap CAPTURE");
+		memset(&exp, 0, sizeof(exp));
+		exp.type = type;
+		exp.index = i;
+		exp.plane = 0;
+		exp.flags = O_CLOEXEC;
+		if (xioctl(fd, VIDIOC_EXPBUF, &exp) < 0) {
+			perror("EXPBUF CAPTURE");
 			return -1;
 		}
+		cap[i].exp_fd = exp.fd;
 		if (xioctl(fd, VIDIOC_QBUF, &buf) < 0) {
 			perror("QBUF CAPTURE");
 			return -1;
@@ -153,6 +169,117 @@ static int oemcrypto_copytosecure(const uint8_t *data, uint32_t len,
 	return wv_driver_copy_to_secure(data, len, out_fd, len, 0, rc_out);
 }
 
+static int open_drm(void)
+{
+	int i;
+
+	for (i = 0; i < 8; i++) {
+		char path[64];
+		struct drm_mode_card_res res = { 0 };
+		int fd;
+
+		snprintf(path, sizeof(path), "/dev/dri/card%d", i);
+		fd = open(path, O_RDWR | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) == 0 &&
+		    res.count_crtcs > 0)
+			return fd;
+		close(fd);
+	}
+	return -1;
+}
+
+static int secure_scanout_fb(int card, int dmabuf_fd, int width, int height,
+			     int pitch, int luma_size, uint32_t *fb_id)
+{
+	struct drm_prime_handle prime = { .fd = dmabuf_fd };
+	struct drm_mode_fb_cmd2 fb = { 0 };
+
+	if (ioctl(card, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime) < 0) {
+		perror("PRIME_FD_TO_HANDLE");
+		return -1;
+	}
+
+	fb.width = width;
+	fb.height = height;
+	fb.pixel_format = DRM_FORMAT_NV12;
+	fb.flags = DRM_MODE_FB_MODIFIERS | DRM_MODE_FB_SECURE;
+	fb.handles[0] = fb.handles[1] = prime.handle;
+	fb.pitches[0] = fb.pitches[1] = pitch;
+	fb.offsets[0] = 0;
+	fb.offsets[1] = luma_size;
+	fb.modifier[0] = fb.modifier[1] = DRM_FORMAT_MOD_LINEAR;
+	if (ioctl(card, DRM_IOCTL_MODE_ADDFB2, &fb) < 0) {
+		perror("MODE_ADDFB2");
+		return -1;
+	}
+	*fb_id = fb.fb_id;
+	printf("secure NV12 scanout fb=%u handle=%u dmabuf=%d\n",
+	       fb.fb_id, prime.handle, dmabuf_fd);
+	return 0;
+}
+
+static int set_drm_crtc(int card, uint32_t fb_id)
+{
+	struct drm_mode_card_res res = { 0 };
+	struct drm_mode_get_connector conn = { 0 };
+	struct drm_mode_get_encoder enc = { 0 };
+	struct drm_mode_modeinfo modes[8] = { 0 };
+	struct drm_mode_crtc crtc = { 0 };
+	uint32_t crtcs[8] = { 0 }, conns[8] = { 0 }, encoders[8] = { 0 };
+	uint32_t connector_id = 0, crtc_id = 0;
+	unsigned int i;
+
+	res.crtc_id_ptr = (uint64_t)(uintptr_t)crtcs;
+	res.count_crtcs = 8;
+	res.connector_id_ptr = (uint64_t)(uintptr_t)conns;
+	res.count_connectors = 8;
+	res.encoder_id_ptr = (uint64_t)(uintptr_t)encoders;
+	res.count_encoders = 8;
+	if (ioctl(card, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0)
+		return -1;
+
+	for (i = 0; i < res.count_connectors && i < 8; i++) {
+		memset(&conn, 0, sizeof(conn));
+		memset(modes, 0, sizeof(modes));
+		conn.connector_id = conns[i];
+		conn.count_modes = 8;
+		conn.modes_ptr = (uint64_t)(uintptr_t)modes;
+		if (ioctl(card, DRM_IOCTL_MODE_GETCONNECTOR, &conn) < 0)
+			return -1;
+		if (conn.connection == 1 && conn.count_modes > 0) {
+			connector_id = conn.connector_id;
+			break;
+		}
+	}
+	if (!connector_id)
+		return -1;
+
+	enc.encoder_id = conn.encoder_id;
+	if (ioctl(card, DRM_IOCTL_MODE_GETENCODER, &enc) < 0)
+		return -1;
+	crtc_id = enc.crtc_id;
+	if (!crtc_id && res.count_crtcs)
+		crtc_id = crtcs[0];
+	if (!crtc_id)
+		return -1;
+
+	crtc.crtc_id = crtc_id;
+	crtc.fb_id = fb_id;
+	crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&connector_id;
+	crtc.count_connectors = 1;
+	memcpy(&crtc.mode, &modes[0], sizeof(crtc.mode));
+	crtc.mode_valid = 1;
+	if (ioctl(card, DRM_IOCTL_MODE_SETCRTC, &crtc) < 0) {
+		perror("MODE_SETCRTC");
+		return -1;
+	}
+	printf("secure scanout crtc=%u connector=%u fb=%u\n",
+	       crtc_id, connector_id, fb_id);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *dev, *src_path, *keybox_path;
@@ -160,7 +287,11 @@ int main(int argc, char **argv)
 	size_t bs_len;
 	uint32_t rc_out = 0xdeadbeef;
 	int vfd = -1, exp_fd = -1, cap_count = 0, cap_started = 0;
+	int drm_fd = -1, cap_width = 0, cap_height = 0;
+	int cap_pitch = 0, cap_luma_size = 0;
 	int frames = 0, eos = 0, ret = 1, i, rc;
+	uint32_t fb_id = 0;
+	bool scanout_done = false;
 	struct v4l2_capability cap;
 	struct v4l2_format fmt;
 	struct v4l2_requestbuffers rb;
@@ -169,7 +300,7 @@ int main(int argc, char **argv)
 	struct v4l2_event_subscription sub;
 	struct v4l2_decoder_cmd cmd;
 	struct v4l2_exportbuffer exp;
-	struct mapped_buf capb[MAX_CAP_BUFS];
+	struct capture_buf capb[MAX_CAP_BUFS];
 	enum v4l2_buf_type otype = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 	enum v4l2_buf_type ctype = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	bool inited = false;
@@ -225,6 +356,11 @@ int main(int argc, char **argv)
 	vfd = open(dev, O_RDWR | O_NONBLOCK);
 	if (vfd < 0) {
 		perror(dev);
+		goto out;
+	}
+	drm_fd = open_drm();
+	if (drm_fd < 0) {
+		fprintf(stderr, "no DRM card with CRTCs\n");
 		goto out;
 	}
 	memset(&cap, 0, sizeof(cap));
@@ -325,6 +461,8 @@ int main(int argc, char **argv)
 		perror("DECODER_CMD STOP");
 
 	memset(capb, 0, sizeof(capb));
+	for (i = 0; i < MAX_CAP_BUFS; i++)
+		capb[i].exp_fd = -1;
 	while (!eos) {
 		struct pollfd pfd = { .fd = vfd, .events = POLLIN | POLLPRI };
 		int pr = poll(&pfd, 1, 3000);
@@ -347,8 +485,9 @@ int main(int argc, char **argv)
 			while (xioctl(vfd, VIDIOC_DQEVENT, &ev) == 0) {
 				if (ev.type == V4L2_EVENT_SOURCE_CHANGE &&
 				    !cap_started) {
-					if (start_capture(vfd, capb,
-							  &cap_count) < 0)
+					if (start_capture(vfd, capb, &cap_count,
+							  &cap_width, &cap_height,
+							  &cap_pitch, &cap_luma_size) < 0)
 						goto out;
 					cap_started = 1;
 				} else if (ev.type == V4L2_EVENT_EOS) {
@@ -380,6 +519,16 @@ int main(int argc, char **argv)
 					printf("frame %d: bytes=%u flags=0x%x (secure)\n",
 					       frames, planes[0].bytesused,
 					       buf.flags);
+					if (!scanout_done) {
+						if (secure_scanout_fb(drm_fd,
+						    capb[buf.index].exp_fd, cap_width,
+						    cap_height, cap_pitch,
+						    cap_luma_size, &fb_id) < 0)
+							goto out;
+						if (set_drm_crtc(drm_fd, fb_id) < 0)
+							goto out;
+						scanout_done = true;
+					}
 				}
 				if (buf.flags & V4L2_BUF_FLAG_LAST)
 					eos = 1;
@@ -388,8 +537,9 @@ int main(int argc, char **argv)
 			}
 		}
 	}
-	printf("decoded %d frame(s)\n", frames);
-	ret = frames > 0 ? 0 : 1;
+	printf("decoded %d frame(s), secure scanout=%d\n", frames,
+	       scanout_done);
+	ret = frames > 0 && scanout_done ? 0 : 1;
 
 out:
 	if (vfd >= 0) {
@@ -397,10 +547,12 @@ out:
 		xioctl(vfd, VIDIOC_STREAMOFF, &otype);
 	}
 	for (i = 0; i < cap_count; i++)
-		if (capb[i].ptr)
-			munmap(capb[i].ptr, capb[i].len);
+		if (capb[i].exp_fd >= 0)
+			close(capb[i].exp_fd);
 	if (exp_fd >= 0)
 		close(exp_fd);
+	if (drm_fd >= 0)
+		close(drm_fd);
 	if (vfd >= 0)
 		close(vfd);
 	if (inited)
