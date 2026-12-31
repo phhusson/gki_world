@@ -3,7 +3,7 @@
 
 #include "mt6739-wifi.h"
 
-static int wifi_drv_own(struct mt6739_wifi *w)
+int wifi_drv_own(struct mt6739_wifi *w)
 {
 	int i;
 
@@ -17,6 +17,11 @@ static int wifi_drv_own(struct mt6739_wifi *w)
 	dev_err(w->dev, "DRV_OWN timeout (WHLPCR=%#x WCIR=%#x)\n",
 		readl(w->base + HIF_WHLPCR), readl(w->base + HIF_WCIR));
 	return -ETIMEDOUT;
+}
+
+void wifi_fw_own(struct mt6739_wifi *w)
+{
+	writel(WHLPCR_FW_OWN_REQ_SET, w->base + HIF_WHLPCR);
 }
 
 static int wifi_dma_xfer(struct mt6739_wifi *w, u32 port,

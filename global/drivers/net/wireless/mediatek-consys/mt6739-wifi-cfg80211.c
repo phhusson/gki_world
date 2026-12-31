@@ -1022,6 +1022,12 @@ static int mt6739_wifi_cfg_suspend(struct wiphy *wiphy,
 	if (!w->fw_ready || !wow)
 		return 0;
 
+	/* Ensure 802.11 power save is active while AP sleeps */
+	if (READ_ONCE(w->connected) && w->ps_profile == PS_PROFILE_CAM) {
+		wifi_apply_ps_profile(w, PS_PROFILE_FAST_PS);
+		w->ps_forced = true;
+	}
+
 	/* Offload IPv4 ARP replies to firmware and drop broadcast/multicast */
 	ret = mt6739_wifi_set_ip_addr(w, true);
 	if (ret)
@@ -1036,6 +1042,20 @@ static int mt6739_wifi_cfg_suspend(struct wiphy *wiphy,
 			    &suspend_flag, sizeof(suspend_flag), NULL, 0, 1000);
 	if (ret)
 		dev_warn(w->dev, "SET_SYSTEM_SUSPEND(1) failed: %d\n", ret);
+
+	/*
+	 * Quiesce TX/IRQ and hand HIF ownership to CONSYS firmware (FW_OWN)
+	 * so CONSYS can enter low-power sleep between DTIM beacons while
+	 * still asserting CONN2AP on directed wakeup packets.
+	 */
+	if (w->irq_enabled) {
+		if (w->ndev)
+			netif_device_detach(w->ndev);
+		flush_work(&w->tx_work);
+		disable_irq(w->irq);
+		wifi_fw_own(w);
+		w->fw_owned = true;
+	}
 
 	w->wowlan_enabled = true;
 	if (w->irq > 0 && !enable_irq_wake(w->irq))
@@ -1054,6 +1074,19 @@ static int mt6739_wifi_cfg_resume(struct wiphy *wiphy)
 	if (w->irq_wake_enabled) {
 		disable_irq_wake(w->irq);
 		w->irq_wake_enabled = false;
+	}
+
+	if (w->fw_owned) {
+		ret = wifi_drv_own(w);
+		if (ret)
+			dev_warn(w->dev, "resume DRV_OWN failed: %d\n", ret);
+		w->fw_owned = false;
+		if (w->irq_enabled) {
+			writel(WHLPCR_INT_EN_SET, w->base + HIF_WHLPCR);
+			enable_irq(w->irq);
+		}
+		if (w->ndev)
+			netif_device_attach(w->ndev);
 	}
 
 	if (!w->wowlan_enabled)
@@ -1077,6 +1110,12 @@ static int mt6739_wifi_cfg_resume(struct wiphy *wiphy)
 	ret = mt6739_wifi_set_ip_addr(w, false);
 	if (ret)
 		dev_warn(w->dev, "SET_IP_ADDRESS(clear) failed: %d\n", ret);
+
+	if (w->ps_forced) {
+		w->ps_forced = false;
+		if (READ_ONCE(w->connected))
+			wifi_apply_ps_profile(w, w->ps_profile);
+	}
 
 	return 0;
 }

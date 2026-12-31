@@ -986,6 +986,34 @@ static int mt8163_consys_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static int mt8163_consys_suspend(struct device *dev)
+{
+	struct mt8163_consys *c = dev_get_drvdata(dev);
+
+	if (c->powered && c->btif) {
+		writel(0x01, c->btif + BTIF_SLEEP_EN);
+		writel(0x00, c->btif + BTIF_WAK);
+	}
+	return 0;
+}
+
+static int mt8163_consys_resume(struct device *dev)
+{
+	struct mt8163_consys *c = dev_get_drvdata(dev);
+
+	if (c->powered && c->btif) {
+		writel(0x00, c->btif + BTIF_SLEEP_EN);
+		writel(0x00, c->btif + BTIF_WAK);
+		udelay(80);
+		writel(0x01, c->btif + BTIF_WAK);
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mt8163_consys_pm_ops,
+				mt8163_consys_suspend,
+				mt8163_consys_resume);
+
 static const struct of_device_id mt8163_consys_of_match[] = {
 	{ .compatible = "mediatek,mt8163-consys" },
 	{ }
@@ -997,6 +1025,7 @@ static struct platform_driver mt8163_consys_driver = {
 	.driver = {
 		.name = "mt8163-consys",
 		.of_match_table = mt8163_consys_of_match,
+		.pm = pm_sleep_ptr(&mt8163_consys_pm_ops),
 	},
 };
 builtin_platform_driver(mt8163_consys_driver);

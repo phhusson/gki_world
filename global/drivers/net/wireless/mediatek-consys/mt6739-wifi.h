@@ -499,6 +499,8 @@ struct mt6739_wifi {
 	bool fw_ready;
 	bool wowlan_enabled;
 	bool irq_wake_enabled;
+	bool fw_owned;
+	bool ps_forced;
 	bool enable_5ghz;
 	atomic_t seq;
 	u8 mac_addr[ETH_ALEN];
@@ -517,6 +519,8 @@ extern u32 mt6739_wifi_dma_con_tx;
 extern u32 mt6739_wifi_dma_con_rx;
 
 /* HIF / transport / firmware (mt6739-wifi-hif.c) */
+int wifi_drv_own(struct mt6739_wifi *w);
+void wifi_fw_own(struct mt6739_wifi *w);
 int wifi_send_cmd(struct mt6739_wifi *w, u8 cid, u8 set_query,
 		  const void *payload, u16 pay_len,
 		  void *resp, int resp_max, int timeout_ms);
