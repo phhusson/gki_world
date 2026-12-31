@@ -63,9 +63,9 @@ these SoCs. "Internal storage" means U-Boot can reach the phone's eMMC or UFS;
 | ST-Ericsson U8500 | Sony Xperia U | Yes | Yes | No | No | Verified |
 
 `Yes (eMMC)` on MSM8909 means U-Boot can read and write the eMMC with `mmc`
-commands, and `Yes (UFS)` on SDM710 means U-Boot enables UFS (`CONFIG_UFS_QCOM`),
-but neither has a fastboot flash backend enabled. The other storage entries
-also support `fastboot flash` from the second stage.
+commands, without a fastboot flash backend enabled. The other storage entries
+(including SDM710 multi-LUN UFS) also support `fastboot flash` from the second
+stage.
 
 ### Linux
 

@@ -1,0 +1,36 @@
+diff --git a/drivers/fastboot/fb_block.c b/drivers/fastboot/fb_block.c
+index 68593244ab9..858d194dbba 100644
+--- a/drivers/fastboot/fb_block.c
++++ b/drivers/fastboot/fb_block.c
+@@ -147,12 +148,30 @@ int fastboot_block_get_part_info(const char *part_name,
+ 	}
+ 
+ 	*dev_desc = blk_get_dev(interface, device);
+-	if (!dev_desc) {
++	if (!*dev_desc) {
+ 		fastboot_fail("no such device", response);
+ 		return -ENODEV;
+ 	}
+ 
+ 	ret = part_get_info_by_name(*dev_desc, part_name, part_info);
++	if (ret < 0 && !strcmp(interface, "scsi")) {
++		int dev;
++
++		for (dev = 0; dev < 8; dev++) {
++			struct blk_desc *desc;
++
++			if (dev == device)
++				continue;
++			desc = blk_get_dev(interface, dev);
++			if (!desc)
++				continue;
++			ret = part_get_info_by_name(desc, part_name, part_info);
++			if (ret >= 0) {
++				*dev_desc = desc;
++				break;
++			}
++		}
++	}
+ 	if (ret < 0)
+ 		fastboot_fail("failed to get partition info", response);
+ 
