@@ -16,8 +16,10 @@
 #include <linux/ktime.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/poll.h>
+#include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/serdev.h>
 #include <linux/skbuff.h>
@@ -891,11 +893,61 @@ static const struct file_operations btcg2900_fm_fops = {
 	.poll		= btcg2900_fm_poll,
 };
 
+static bool btcg2900_bdaddr_valid(const bdaddr_t *ba)
+{
+	static const u8 ones[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+
+	return bacmp(ba, BDADDR_ANY) != 0 &&
+	       memcmp(ba->b, ones, sizeof(ones)) != 0;
+}
+
+static int btcg2900_get_bdaddr(struct device *dev, bdaddr_t *out)
+{
+	struct nvmem_cell *cell;
+	bdaddr_t tmp;
+	size_t len = 0;
+	u8 *buf;
+
+	cell = nvmem_cell_get(dev, "bd-address");
+	if (IS_ERR(cell)) {
+		if (PTR_ERR(cell) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+	} else {
+		buf = nvmem_cell_read(cell, &len);
+		nvmem_cell_put(cell);
+		if (!IS_ERR(buf)) {
+			if (len == sizeof(tmp.b)) {
+				memcpy(tmp.b, buf, sizeof(tmp.b));
+				if (btcg2900_bdaddr_valid(&tmp)) {
+					bacpy(out, &tmp);
+					kfree(buf);
+					return 0;
+				}
+			}
+			kfree(buf);
+		}
+	}
+
+	if (!device_property_read_u8_array(dev, "local-bd-address",
+					   tmp.b, sizeof(tmp.b)) &&
+	    btcg2900_bdaddr_valid(&tmp)) {
+		bacpy(out, &tmp);
+		return 0;
+	}
+
+	return -ENOENT;
+}
+
 static int btcg2900_probe(struct serdev_device *serdev)
 {
 	struct btcg2900_dev *bdev;
 	struct hci_dev *hdev;
+	bdaddr_t factory_bdaddr = { };
 	int err;
+
+	err = btcg2900_get_bdaddr(&serdev->dev, &factory_bdaddr);
+	if (err == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 
 	bdev = devm_kzalloc(&serdev->dev, sizeof(*bdev), GFP_KERNEL);
 	if (!bdev)
@@ -954,6 +1006,8 @@ static int btcg2900_probe(struct serdev_device *serdev)
 	hdev->shutdown = btcg2900_shutdown;
 	hdev->send = btcg2900_send_frame;
 	hdev->set_bdaddr = btcg2900_set_bdaddr;
+	if (btcg2900_bdaddr_valid(&factory_bdaddr))
+		bacpy(&hdev->public_addr, &factory_bdaddr);
 	SET_HCIDEV_DEV(hdev, &serdev->dev);
 
 	hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);

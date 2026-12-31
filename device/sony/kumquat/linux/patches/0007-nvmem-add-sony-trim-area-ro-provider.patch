@@ -1,0 +1,377 @@
+From: gki_world <gki_world@localhost>
+Subject: [PATCH] nvmem: add read-only Sony Xperia Trim Area NVMEM provider
+
+Add CONFIG_NVMEM_SONY_TRIM_AREA (sony,trim-area-nvmem), a strictly
+read-only (BLK_OPEN_READ) NVMEM provider that watches block_class for
+the configured Sony Trim Area partition (e.g. mmcblk0p2), validates TA
+blocks (magic 0x3bf8e9c1, valid flag 0xffffffff), and exposes factory
+WLAN MAC (unit 50000 / 0xc350, byte-reversed to IEEE 802 MSB-first) and
+Bluetooth BD_ADDR (unit 50006 / 0xc356, LSB-first bdaddr_t order) as
+root-only fixed NVMEM cells without logging raw addresses.
+
+diff --git a/drivers/nvmem/Kconfig b/drivers/nvmem/Kconfig
+index 11b0987..c6599de 100644
+--- a/drivers/nvmem/Kconfig
++++ b/drivers/nvmem/Kconfig
+@@ -462,6 +462,14 @@ config NVMEM_ZYNQMP
+ 
+ 	  If sure, say yes. If unsure, say no.
+ 
++config NVMEM_SONY_TRIM_AREA
++	tristate "Sony Xperia Trim Area read-only NVMEM support"
++	depends on BLOCK
++	help
++	  Read-only NVMEM provider for Sony Xperia Trim Area (TA) eMMC
++	  partitions. Exposes factory WLAN MAC (unit 50000) and Bluetooth
++	  BD_ADDR (unit 50006) as fixed NVMEM cells.
++
+ config NVMEM_QORIQ_EFUSE
+ 	tristate "NXP QorIQ eFuse support"
+ 	depends on PPC_85xx || COMPILE_TEST
+diff --git a/drivers/nvmem/Makefile b/drivers/nvmem/Makefile
+index 70a4464..5fe433e 100644
+--- a/drivers/nvmem/Makefile
++++ b/drivers/nvmem/Makefile
+@@ -91,5 +91,7 @@ obj-$(CONFIG_NVMEM_VF610_OCOTP)		+= nvmem-vf610-ocotp.o
+ nvmem-vf610-ocotp-y			:= vf610-ocotp.o
+ obj-$(CONFIG_NVMEM_ZYNQMP)		+= nvmem_zynqmp_nvmem.o
+ nvmem_zynqmp_nvmem-y			:= zynqmp_nvmem.o
++obj-$(CONFIG_NVMEM_SONY_TRIM_AREA)	+= nvmem-sony-trim-area.o
++nvmem-sony-trim-area-y			:= sony-trim-area.o
+ obj-$(CONFIG_NVMEM_QORIQ_EFUSE)		+= nvmem-qoriq-efuse.o
+ nvmem-qoriq-efuse-y			:= qoriq-efuse.o
+diff --git a/drivers/nvmem/sony-trim-area.c b/drivers/nvmem/sony-trim-area.c
+new file mode 100644
+index 0000000..cb88664
+--- /dev/null
++++ b/drivers/nvmem/sony-trim-area.c
+@@ -0,0 +1,329 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Read-only NVMEM provider for Sony Xperia Trim Area (TA) partitions.
++ *
++ * Parses factory WLAN MAC (unit 50000 / 0xc350, stored LSB-first) and
++ * Bluetooth BD_ADDR (unit 50006 / 0xc356, stored LSB-first) strictly
++ * read-only from the configured eMMC partition (e.g. mmcblk0p2) and exposes
++ * them as standard fixed NVMEM cells:
++ *   offset 0x00, len 6: WLAN MAC address (IEEE 802 MSB-first)
++ *   offset 0x06, len 6: Bluetooth BD_ADDR (LSB-first bdaddr_t order)
++ */
++
++#include <linux/blkdev.h>
++#include <linux/device.h>
++#include <linux/etherdevice.h>
++#include <linux/fs.h>
++#include <linux/highmem.h>
++#include <linux/list.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/nvmem-provider.h>
++#include <linux/of.h>
++#include <linux/pagemap.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/unaligned.h>
++#include <linux/vmalloc.h>
++#include <linux/workqueue.h>
++
++#define SONY_TA_BLOCK_SIZE	0x20000U
++#define SONY_TA_MAX_SIZE	(2U * 1024U * 1024U)
++#define SONY_TA_MAGIC		0x3bf8e9c1U
++#define SONY_TA_FLAG_VALID	0xffffffffU
++
++#define SONY_TA_UNIT_WLAN_MAC	50000U	/* 0xc350, 6 bytes LSB-first */
++#define SONY_TA_UNIT_BT_BDADDR	50006U	/* 0xc356, 6 bytes LSB-first */
++
++#define SONY_TA_OFF_WLAN_MAC	0U
++#define SONY_TA_OFF_BT_BDADDR	6U
++#define SONY_TA_NVMEM_SIZE	12U
++
++struct sony_ta_nvmem {
++	struct list_head node;
++	struct device *dev;
++	const char *bdev_name;
++	struct work_struct load_work;
++	dev_t devt;
++	atomic_t scheduled;
++	struct nvmem_device *nvmem;
++	u8 data[SONY_TA_NVMEM_SIZE];
++	bool have_wlan;
++	bool have_bt;
++};
++
++static bool sony_ta_bdaddr_valid(const u8 b[6])
++{
++	static const u8 zeros[6] = { 0, 0, 0, 0, 0, 0 };
++	static const u8 ones[6]  = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++
++	return memcmp(b, zeros, 6) != 0 && memcmp(b, ones, 6) != 0;
++}
++
++static int sony_ta_reg_read(void *context, unsigned int offset,
++			    void *val, size_t bytes)
++{
++	struct sony_ta_nvmem *priv = context;
++
++	if (offset + bytes > sizeof(priv->data))
++		return -EINVAL;
++
++	if (offset < SONY_TA_OFF_BT_BDADDR &&
++	    offset + bytes > SONY_TA_OFF_WLAN_MAC && !priv->have_wlan)
++		return -ENOENT;
++
++	if (offset + bytes > SONY_TA_OFF_BT_BDADDR && !priv->have_bt)
++		return -ENOENT;
++
++	memcpy(val, priv->data + offset, bytes);
++	return 0;
++}
++
++static void sony_ta_parse(struct sony_ta_nvmem *priv, const u8 *buf, size_t len)
++{
++	size_t blk;
++
++	for (blk = 0; blk + 16 <= len; blk += SONY_TA_BLOCK_SIZE) {
++		size_t end = min(len, blk + SONY_TA_BLOCK_SIZE);
++		size_t pos;
++
++		if (get_unaligned_le32(buf + blk) != SONY_TA_MAGIC)
++			continue;
++
++		pos = blk + 0x0c;
++		while (pos + 16 <= end) {
++			u32 uid = get_unaligned_le32(buf + pos + 0);
++			u32 sz = get_unaligned_le32(buf + pos + 4);
++			u32 magic = get_unaligned_le32(buf + pos + 8);
++			u32 flags = get_unaligned_le32(buf + pos + 12);
++			const u8 *pl = buf + pos + 16;
++
++			if (magic != SONY_TA_MAGIC)
++				break;
++			if (sz > end - (pos + 16))
++				break;
++
++			if (flags == SONY_TA_FLAG_VALID && sz == 6) {
++				if (uid == SONY_TA_UNIT_WLAN_MAC) {
++					u8 mac[ETH_ALEN];
++					int i;
++
++					for (i = 0; i < ETH_ALEN; i++)
++						mac[i] = pl[ETH_ALEN - 1 - i];
++					if (is_valid_ether_addr(mac)) {
++						memcpy(priv->data + SONY_TA_OFF_WLAN_MAC,
++						       mac, ETH_ALEN);
++						priv->have_wlan = true;
++					}
++				} else if (uid == SONY_TA_UNIT_BT_BDADDR) {
++					if (sony_ta_bdaddr_valid(pl)) {
++						memcpy(priv->data + SONY_TA_OFF_BT_BDADDR,
++						       pl, 6);
++						priv->have_bt = true;
++					}
++				}
++			}
++
++			pos += 16 + ALIGN(sz, 4);
++		}
++	}
++}
++
++static void sony_ta_load_work(struct work_struct *work)
++{
++	struct sony_ta_nvmem *priv =
++		container_of(work, struct sony_ta_nvmem, load_work);
++	struct nvmem_config cfg = { };
++	struct file *bdev_file;
++	struct address_space *mapping;
++	struct nvmem_device *nvmem;
++	loff_t bdev_size;
++	size_t read_len, copied = 0;
++	pgoff_t index = 0;
++	u8 *buf;
++
++	bdev_file = bdev_file_open_by_dev(priv->devt, BLK_OPEN_READ, NULL, NULL);
++	if (IS_ERR(bdev_file)) {
++		dev_err(priv->dev, "failed to open %s read-only: %ld\n",
++			priv->bdev_name, PTR_ERR(bdev_file));
++		return;
++	}
++
++	bdev_size = bdev_nr_bytes(file_bdev(bdev_file));
++	read_len = min_t(loff_t, bdev_size, SONY_TA_MAX_SIZE);
++	if (read_len < SONY_TA_BLOCK_SIZE) {
++		dev_warn(priv->dev, "%s too small (%zu bytes)\n",
++			 priv->bdev_name, read_len);
++		bdev_fput(bdev_file);
++		return;
++	}
++
++	buf = vmalloc(read_len);
++	if (!buf) {
++		bdev_fput(bdev_file);
++		return;
++	}
++
++	mapping = bdev_file->f_mapping;
++	while (copied < read_len) {
++		struct page *page = read_mapping_page(mapping, index, NULL);
++		size_t chunk = min_t(size_t, PAGE_SIZE, read_len - copied);
++		void *kaddr;
++
++		if (IS_ERR(page)) {
++			dev_err(priv->dev, "read error on %s at page %lu: %ld\n",
++				priv->bdev_name, index, PTR_ERR(page));
++			vfree(buf);
++			bdev_fput(bdev_file);
++			return;
++		}
++
++		kaddr = kmap_local_page(page);
++		memcpy(buf + copied, kaddr, chunk);
++		kunmap_local(kaddr);
++		put_page(page);
++
++		copied += chunk;
++		index++;
++	}
++
++	bdev_fput(bdev_file);
++
++	sony_ta_parse(priv, buf, read_len);
++	vfree(buf);
++
++	cfg.dev = priv->dev;
++	cfg.name = "sony-ta";
++	cfg.id = NVMEM_DEVID_NONE;
++	cfg.owner = THIS_MODULE;
++	cfg.type = NVMEM_TYPE_OTP;
++	cfg.read_only = true;
++	cfg.root_only = true;
++	cfg.of_node = priv->dev->of_node;
++	cfg.add_legacy_fixed_of_cells = true;
++	cfg.size = SONY_TA_NVMEM_SIZE;
++	cfg.word_size = 1;
++	cfg.stride = 1;
++	cfg.reg_read = sony_ta_reg_read;
++	cfg.priv = priv;
++
++	nvmem = nvmem_register(&cfg);
++	if (IS_ERR(nvmem)) {
++		dev_err(priv->dev, "failed to register nvmem: %ld\n",
++			PTR_ERR(nvmem));
++		return;
++	}
++	priv->nvmem = nvmem;
++
++	dev_info(priv->dev,
++		 "loaded factory Trim Area from %s (wlan=%s bt=%s)\n",
++		 priv->bdev_name,
++		 priv->have_wlan ? "ok" : "missing",
++		 priv->have_bt ? "ok" : "missing");
++}
++
++static DEFINE_MUTEX(sony_ta_list_lock);
++static LIST_HEAD(sony_ta_list);
++static struct class_interface sony_ta_blk_intf;
++static bool sony_ta_blk_intf_registered;
++
++static int sony_ta_blk_add(struct device *dev)
++{
++	struct sony_ta_nvmem *priv;
++
++	mutex_lock(&sony_ta_list_lock);
++	list_for_each_entry(priv, &sony_ta_list, node) {
++		if (strcmp(dev_name(dev), priv->bdev_name) == 0 &&
++		    !atomic_xchg(&priv->scheduled, 1)) {
++			priv->devt = dev->devt;
++			schedule_work(&priv->load_work);
++		}
++	}
++	mutex_unlock(&sony_ta_list_lock);
++
++	return 0;
++}
++
++static struct class_interface sony_ta_blk_intf = {
++	.class = &block_class,
++	.add_dev = sony_ta_blk_add,
++};
++
++static int sony_ta_probe(struct platform_device *pdev)
++{
++	struct sony_ta_nvmem *priv;
++	int ret;
++
++	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	priv->dev = &pdev->dev;
++	INIT_WORK(&priv->load_work, sony_ta_load_work);
++
++	ret = of_property_read_string(pdev->dev.of_node, "sony,block-device",
++				      &priv->bdev_name);
++	if (ret)
++		priv->bdev_name = "mmcblk0p2";
++
++	platform_set_drvdata(pdev, priv);
++
++	mutex_lock(&sony_ta_list_lock);
++	list_add_tail(&priv->node, &sony_ta_list);
++	if (!sony_ta_blk_intf_registered) {
++		sony_ta_blk_intf_registered = true;
++		mutex_unlock(&sony_ta_list_lock);
++		ret = class_interface_register(&sony_ta_blk_intf);
++		if (ret) {
++			mutex_lock(&sony_ta_list_lock);
++			list_del(&priv->node);
++			sony_ta_blk_intf_registered = false;
++			mutex_unlock(&sony_ta_list_lock);
++			return ret;
++		}
++	} else {
++		mutex_unlock(&sony_ta_list_lock);
++	}
++
++	return 0;
++}
++
++static void sony_ta_remove(struct platform_device *pdev)
++{
++	struct sony_ta_nvmem *priv = platform_get_drvdata(pdev);
++	bool unreg = false;
++
++	mutex_lock(&sony_ta_list_lock);
++	list_del(&priv->node);
++	if (list_empty(&sony_ta_list) && sony_ta_blk_intf_registered) {
++		sony_ta_blk_intf_registered = false;
++		unreg = true;
++	}
++	mutex_unlock(&sony_ta_list_lock);
++
++	if (unreg)
++		class_interface_unregister(&sony_ta_blk_intf);
++
++	cancel_work_sync(&priv->load_work);
++	if (priv->nvmem)
++		nvmem_unregister(priv->nvmem);
++}
++
++static const struct of_device_id sony_ta_of_match[] = {
++	{ .compatible = "sony,trim-area-nvmem" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, sony_ta_of_match);
++
++static struct platform_driver sony_ta_driver = {
++	.probe = sony_ta_probe,
++	.remove = sony_ta_remove,
++	.driver = {
++		.name = "sony-trim-area-nvmem",
++		.of_match_table = sony_ta_of_match,
++	},
++};
++module_platform_driver(sony_ta_driver);
++
++MODULE_DESCRIPTION("Sony Xperia Trim Area read-only NVMEM provider");
++MODULE_LICENSE("GPL");

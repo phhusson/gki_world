@@ -1,0 +1,46 @@
+From: gki_world <gki_world@localhost>
+Subject: [PATCH] wifi: cw1200: read MAC address from OF / NVMEM in SDIO probe
+
+Call of_get_mac_address() in cw1200_sdio_probe() before enabling the
+SDIO function so CW1200 can obtain its permanent factory MAC address
+from DT local-mac-address or nvmem-cells (with clean -EPROBE_DEFER
+support while an NVMEM provider initializes).
+
+diff --git a/drivers/net/wireless/st/cw1200/cw1200_sdio.c b/drivers/net/wireless/st/cw1200/cw1200_sdio.c
+index 5c91c00..594dd43 100644
+--- a/drivers/net/wireless/st/cw1200/cw1200_sdio.c
++++ b/drivers/net/wireless/st/cw1200/cw1200_sdio.c
+@@ -13,6 +13,7 @@
+ #include <linux/mm.h>
+ #include <linux/of.h>
+ #include <linux/of_irq.h>
++#include <linux/of_net.h>
+ #include <linux/mmc/host.h>
+ #include <linux/mmc/sdio_func.h>
+ #include <linux/mmc/card.h>
+@@ -344,14 +345,24 @@ static int cw1200_sdio_probe(struct sdio_func *func,
+ 
+ 	if (func->dev.of_node) {
+ 		struct cw1200_platform_data_sdio *of_pdata;
++		u8 mac[ETH_ALEN];
+ 		u32 ref_clk = 38400;
+-		int irq;
++		int irq, mac_ret;
++
++		mac_ret = of_get_mac_address(func->dev.of_node, mac);
++		if (mac_ret == -EPROBE_DEFER) {
++			kfree(self);
++			return -EPROBE_DEFER;
++		}
+ 
+ 		of_pdata = devm_kzalloc(&func->dev, sizeof(*of_pdata), GFP_KERNEL);
+ 		if (!of_pdata) {
+ 			kfree(self);
+ 			return -ENOMEM;
+ 		}
++		if (!mac_ret)
++			of_pdata->macaddr = devm_kmemdup(&func->dev, mac,
++							 ETH_ALEN, GFP_KERNEL);
+ 		of_property_read_u32(func->dev.of_node, "st,ref-clk", &ref_clk);
+ 		of_pdata->ref_clk = ref_clk;
+ 		of_property_read_string(func->dev.of_node, "st,sdd-file",

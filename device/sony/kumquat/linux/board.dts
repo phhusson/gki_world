@@ -446,6 +446,21 @@
 		links = <&msp1_port &msp3_port>;
 	};
 
+	sony_ta: sony-trim-area {
+		compatible = "sony,trim-area-nvmem";
+		sony,block-device = "mmcblk0p2";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		ta_wlan_mac: wlan-mac@0 {
+			reg = <0x0 0x6>;
+		};
+
+		ta_bt_bdaddr: bt-bdaddr@6 {
+			reg = <0x6 0x6>;
+		};
+	};
+
 	soc {
 		/* DB8500 B2R2 2D blitter/CSC engine (V4L2 mem2mem). */
 		b2r2@80130000 {
@@ -473,6 +488,8 @@
 				enable-gpios = <&gpio0 22 GPIO_ACTIVE_HIGH>; /* GPIO22_AA3: GBF_ENA_RESET */
 				pinctrl-names = "default";
 				pinctrl-0 = <&cg2900_default_mode>;
+				nvmem-cells = <&ta_bt_bdaddr>;
+				nvmem-cell-names = "bd-address";
 			};
 		};
 
@@ -650,6 +667,8 @@
 				interrupts = <9 IRQ_TYPE_EDGE_RISING>;
 				st,ref-clk = <26000>;
 				st,sdd-file = "sdd_22.bin";
+				nvmem-cells = <&ta_wlan_mac>;
+				nvmem-cell-names = "mac-address";
 			};
 		};
 
