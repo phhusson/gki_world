@@ -1,0 +1,175 @@
+--- a/arch/arm/mach-rockchip/Kconfig
++++ b/arch/arm/mach-rockchip/Kconfig
+@@ -6,8 +6,8 @@
+ 	imply OF_UPSTREAM
+ 	select SUPPORT_SPL
+ 	select SUPPORT_TPL
+-	select SPL
+-	select TPL
++	imply SPL
++	imply TPL
+ 	select TPL_HAVE_INIT_STACK if TPL
+ 	imply SPL_SEPARATE_BSS
+ 	imply SPL_SERIAL
+--- a/include/configs/evb_px30.h
++++ b/include/configs/evb_px30.h
+@@ -8,8 +8,23 @@
+ 
+ #include <configs/px30_common.h>
+ 
++/* Cap U-Boot usable DRAM top below pstore (0x1c000000) and gkiw_log (0x1c100000). */
++#undef SDRAM_MAX_SIZE
++#define SDRAM_MAX_SIZE			0x1c000000
++
++/* gkiw sdboot load addresses in Bank 0 (above BL31, below OP-TEE @ 0x08400000). */
++#define GKIW_SDBOOT_FDT_ADDR		0x01e00000UL
++#define GKIW_SDBOOT_FDT_MAX		0x00200000UL
++#define GKIW_SDBOOT_KERNEL_ADDR		0x02000000UL
++#define GKIW_SDBOOT_KERNEL_MAX		0x04000000UL
++#define GKIW_SDBOOT_RAMDISK_ADDR	0x06000000UL
++#define GKIW_SDBOOT_RAMDISK_MAX		0x02000000UL
++
+ #define ROCKCHIP_DEVICE_SETTINGS \
++		"stdin=serial\0" \
+ 		"stdout=serial,vidconsole\0" \
+-		"stderr=serial,vidconsole\0"
++		"stderr=serial,vidconsole\0" \
++		"fdt_high=0x08000000\0" \
++		"initrd_high=0x08000000\0"
+ 
+ #endif
+--- a/arch/arm/mach-rockchip/px30/px30.c
++++ b/arch/arm/mach-rockchip/px30/px30.c
+@@ -6,12 +6,17 @@
+ #define LOG_CATEGORY LOGC_ARCH
+ 
+ #include <clk.h>
++#include <cpu_func.h>
+ #include <dm.h>
++#include <env.h>
+ #include <fdt_support.h>
++#include <gkiw.h>
+ #include <init.h>
+ #include <misc.h>
+ #include <spl.h>
+ #include <asm/armv8/mmu.h>
++#include <asm/system.h>
++#include <asm/arch-rockchip/boot_mode.h>
+ #include <asm/arch-rockchip/bootrom.h>
+ #include <asm/arch-rockchip/grf_px30.h>
+ #include <asm/arch-rockchip/hardware.h>
+@@ -20,6 +25,8 @@
+ #include <asm/arch-rockchip/cru_px30.h>
+ #include <dt-bindings/clock/px30-cru.h>
+ #include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/io.h>
+ 
+ const char * const boot_devices[BROM_LAST_BOOTSOURCE + 1] = {
+ 	[BROM_BOOTSOURCE_EMMC] = "/mmc@ff390000",
+@@ -288,6 +295,20 @@
+ 
+ #endif
+ 
++	/* Arm DesignWare watchdog early (~15-21 s) so any hang before
++	 * initr_watchdog() still cold-resets cleanly back to BootROM. */
++	clrsetbits_le32(&cru->glb_rst_con, 0x3, 0x3);
++	writel(0xff, 0xff1e0004);
++	writel(0x01, 0xff1e0000);
++	writel(0x76, 0xff1e000c);
++
++	/* When booted directly at EL3 (MaskROM USB 0x0472), open DDR firewall
++	 * so non-secure DMA masters (DWC2 USB, SDMMC) can access DRAM. */
++	if (current_el() == 3) {
++		writel(0x0, DDR_FW_BASE + FW_DDR_CON);
++		writel(QOS_PRIORITY_LEVEL(1, 1), SERVICE_CORE_ADDR + QOS_PRIORITY);
++	}
++
+ 	/* Enable PD_VO (default disable at reset) */
+ 	rk_clrreg(PMU_PWRDN_CON, 1 << 13);
+ 
+@@ -503,3 +524,73 @@
+ 
+ 	return 0;
+ }
++
++/*
++ * Keep U-Boot LMB and relocation cleanly separated from Rockchip BL31
++ * (0x00000000..0x00200000), OP-TEE BL32 (0x08400000..0x0a400000), Linux
++ * pstore (0x1c000000..0x1c100000), and gkiw_log (0x1c100000..0x1c120000).
++ */
++int rockchip_dram_init_banksize_fixup(struct bd_info *bd)
++{
++	if (CONFIG_NR_DRAM_BANKS < 2)
++		return 0;
++
++	gd->dram[0].start = 0x00200000;
++	gd->dram[0].size  = 0x08200000; /* 0x00200000..0x08400000 (130 MiB) */
++	gd->dram[1].start = 0x0a400000;
++	gd->dram[1].size  = 0x11c00000; /* 0x0a400000..0x1c000000 (284 MiB) */
++
++	return 0;
++}
++
++#define PX30_USB2PHY_GRF_BASE		0xff2c0000
++#define PX30_USB2PHY_CON0		0x0100
++#define PX30_USB2PHY_CON2		0x0108
++
++int rk_board_late_init(void)
++{
++	/* Ensure PX30_PD_USB (bit 5 in PMU_PWRDN_CON) is powered on. */
++	rk_clrreg(PMU_PWRDN_CON, BIT(5));
++	udelay(100);
++
++	/*
++	 * Un-suspend INNO USB2 OTG PHY and hand UTMI control to DWC2, and
++	 * enable the 480 MHz USB PHY PLL output (same register map as RK3328).
++	 */
++	writel(0xffff0000, PX30_USB2PHY_GRF_BASE + PX30_USB2PHY_CON0);
++	writel(0x00100000, PX30_USB2PHY_GRF_BASE + PX30_USB2PHY_CON2);
++	udelay(2000);
++
++	env_set("board", "gkiw-r36s");
++	if (!env_get("serial#"))
++		env_set("serial#", "rk3326-r36s");
++
++	printf("gki_world 2ndstage ready (board=%s serial=%s)\n",
++	       env_get("board"), env_get("serial#"));
++
++	return 0;
++}
++
++/*
++ * `gkiw fastboot` drops the RK3326 straight into BootROM MaskROM download
++ * mode (USB 2207:330d) for rkdeveloptool recovery without touching hardware.
++ */
++int gkiw_board_fastboot_reset(void)
++{
++	writel(BOOT_BROM_DOWNLOAD, CONFIG_ROCKCHIP_BOOT_MODE_REG);
++	return 0;
++}
++
++/*
++ * Direct CRU cold reset works even before DM/sysreset is initialised, so any
++ * early exception or hang immediately recovers to BootROM / SD boot.
++ */
++void gkiw_board_hang(void)
++{
++	struct px30_cru *cru = (struct px30_cru *)CRU_BASE;
++
++	mdelay(1000);
++	writel(0xfdb9, &cru->glb_srst_fst);
++	while (1)
++		;
++}
+--- a/drivers/ram/rockchip/sdram_px30.c
++++ b/drivers/ram/rockchip/sdram_px30.c
+@@ -728,6 +728,8 @@
+ 	priv->info.base = CFG_SYS_SDRAM_BASE;
+ 	priv->info.size =
+ 		rockchip_sdram_size((phys_addr_t)&priv->pmugrf->os_reg[2]);
++	if (priv->info.size < SZ_512M)
++		priv->info.size = SZ_512M;
+ 
+ 	return 0;
+ }

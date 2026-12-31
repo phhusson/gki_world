@@ -250,6 +250,81 @@ PYELF
 	fi
 	echo "built: $OUTPUT"
 	exit 0
+elif [ "$GKIW_BOOTIMG_FORMAT" = "rockchip-loader" ]; then
+	# Rockchip miniloader (idbloader.img + trust.img) loads uboot.img as a
+	# 2048-byte `LOADER  ` second_loader_hdr followed by the raw U-Boot
+	# payload at loader_load_addr (typically 0x00200000).  Verify-checked
+	# fields: Rockchip MSB-first CRC32 (poly 0x04c10db7, init 0),
+	# SHA-256(payload || load_addr || size || hash_len), and JS hash
+	# (init 0x47c6a7e6) at header offset 64.  The 1 MiB slot is repeated
+	# 4 times (4 MiB total) to match Rockchip's redundant uboot partition.
+	GKIW_BOOTIMG_BASE="$GKIW_BOOTIMG_BASE" \
+	GKIW_BOOTIMG_KERNEL_OFFSET="${GKIW_BOOTIMG_KERNEL_OFFSET:-0x0}" \
+	python3 - "$KERNEL_IMAGE" "$OUTPUT" <<'PYRK'
+import hashlib
+import os
+import struct
+import sys
+
+payload_path, output_path = sys.argv[1], sys.argv[2]
+load_addr = (
+    int(os.environ.get("GKIW_BOOTIMG_BASE", "0x00200000"), 0)
+    + int(os.environ.get("GKIW_BOOTIMG_KERNEL_OFFSET", "0"), 0)
+)
+payload = open(payload_path, "rb").read()
+size = len(payload)
+
+slot_size = 0x100000  # 1 MiB per redundant copy
+hdr_size = 2048
+if hdr_size + size > slot_size:
+    sys.exit(
+        f"mkbootimg: rockchip-loader payload ({size} B) exceeds 1 MiB slot"
+    )
+
+# Rockchip MSB-first CRC32 (polynomial 0x04c10db7, init 0)
+crc_table = []
+for i in range(256):
+    c = i << 24
+    for _ in range(8):
+        c = (((c << 1) ^ 0x04C10DB7) & 0xFFFFFFFF) if (c & 0x80000000) else ((c << 1) & 0xFFFFFFFF)
+    crc_table.append(c)
+
+crc = 0
+for b in payload:
+    crc = ((crc << 8) ^ crc_table[((crc >> 24) ^ b) & 0xFF]) & 0xFFFFFFFF
+
+hash_len = 32
+sha256 = hashlib.sha256(
+    payload + struct.pack("<III", load_addr, size, hash_len)
+).digest()
+
+js_hash = 0x47C6A7E6
+for b in payload:
+    js_hash ^= ((js_hash << 5) + b + (js_hash >> 2)) & 0xFFFFFFFF
+
+hdr = bytearray(hdr_size)
+struct.pack_into(
+    "<8sIIIIII",
+    hdr,
+    0,
+    b"LOADER  ",
+    0,          # version
+    0,          # reserved0
+    load_addr,
+    size,
+    crc,
+    hash_len,
+)
+hdr[32:64] = sha256
+struct.pack_into("<I", hdr, 64, js_hash)
+
+slot = bytes(hdr) + payload + b"\x00" * (slot_size - hdr_size - size)
+with open(output_path, "wb") as out:
+    for _ in range(4):
+        out.write(slot)
+PYRK
+	echo "built: $OUTPUT"
+	exit 0
 elif [ "$GKIW_BOOTIMG_FORMAT" != "android" ]; then
 	echo "mkbootimg: unknown format: $GKIW_BOOTIMG_FORMAT" >&2
 	exit 1

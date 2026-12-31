@@ -1,0 +1,960 @@
+--- a/drivers/video/Kconfig
++++ b/drivers/video/Kconfig
+@@ -1012,6 +1012,18 @@
+ 	  rather requires a SoC-specific glue driver to call it), it
+ 	  can not be enabled from the configuration menu.
+ 
++config VIDEO_ROCKCHIP_PX30_DSI
++	bool "Rockchip PX30/RK3326 VOP-big + MIPI-DSI video driver"
++	depends on VIDEO && ROCKCHIP_PX30
++	imply VIDEO_DAMAGE
++	help
++	  Minimal self-contained video driver for Rockchip PX30/RK3326 boards
++	  with a MIPI-DSI panel attached to VOP-big (0xff460000), DW-MIPI-DSI
++	  (0xff450000), and INNO DSI D-PHY (0xff2e0000).  Reads timings, GPIOs,
++	  and the Rockchip panel-init-sequence blob from the device tree and
++	  scans out a fixed 32-bpp framebuffer for U-Boot vidconsole and Linux
++	  simplefb handoff.
++
+ config VIDEO_SIMPLE
+ 	bool "Simple display driver for preconfigured display"
+ 	imply VIDEO_DAMAGE
+--- a/drivers/video/Makefile
++++ b/drivers/video/Makefile
+@@ -88,6 +88,7 @@
+ obj-$(CONFIG_VIDEO_OMAP3) += omap3_dss.o
+ obj-$(CONFIG_VIDEO_DSI_HOST_SANDBOX) += sandbox_dsi_host.o
+ obj-$(CONFIG_VIDEO_SANDBOX_SDL) += sandbox_sdl.o
++obj-$(CONFIG_VIDEO_ROCKCHIP_PX30_DSI) += px30_dsi_video.o
+ obj-$(CONFIG_VIDEO_SIMPLE) += simplefb.o
+ obj-$(CONFIG_VIDEO_VESA) += vesa.o
+ obj-$(CONFIG_VIDEO_SEPS525) += seps525.o
+--- /dev/null
++++ b/drivers/video/px30_dsi_video.c
+@@ -0,0 +1,926 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Minimal Rockchip PX30 / RK3326 VOP-big + DW-MIPI-DSI + INNO D-PHY display
++ * driver and PWM1 backlight hook for gki_world 2ndstage U-Boot.
++ *
++ * Register maps verified against Linux 6.18:
++ *   - drivers/gpu/drm/rockchip/rockchip_vop_reg.[ch] (px30_vop_big, VOP v2.6)
++ *   - drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi.c (HWVER 1.30a)
++ *   - drivers/gpu/drm/rockchip/dw-mipi-dsi-rockchip.c (px30_chip_data)
++ *   - drivers/phy/rockchip/phy-rockchip-inno-dsidphy.c (max_1ghz)
++ *   - drivers/clk/rockchip/clk-px30.c
++ */
++
++#include <clk.h>
++#include <cpu_func.h>
++#include <div64.h>
++#include <dm.h>
++#include <dm/device_compat.h>
++#include <dm/ofnode.h>
++#include <errno.h>
++#include <fdtdec.h>
++#include <gkiw.h>
++#include <log.h>
++#include <mipi_dsi.h>
++#include <video.h>
++#include <asm/cache.h>
++#include <asm/gpio.h>
++#include <asm/io.h>
++#include <asm/arch-rockchip/cru_px30.h>
++#include <asm/arch-rockchip/hardware.h>
++#include <asm/arch-rockchip/pwm.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/iopoll.h>
++#include <linux/math64.h>
++#include <linux/sizes.h>
++
++/* SoC physical bases (PX30 / RK3326) */
++#define PX30_PMU_BASE			0xff000000UL
++#define PX30_PMU_PWRDN_CON		(PX30_PMU_BASE + 0x18)
++#define PX30_PMU_PWRDN_ST		(PX30_PMU_BASE + 0x20)
++#define PX30_PMU_PD_VO_BIT		BIT(13)
++
++#define PX30_PMUGRF_BASE		0xff010000UL
++#define PX30_PMUGRF_GPIO0CL_IOMUX	(PX30_PMUGRF_BASE + 0x08)
++
++#define PX30_GRF_BASE			0xff140000UL
++#define PX30_GRF_PD_VO_CON1		(PX30_GRF_BASE + 0x0438)
++#define PX30_DSI_LCDC_SEL		BIT(0)
++#define PX30_DSI_TURNDISABLE		BIT(5)
++#define PX30_DSI_FORCERXMODE		BIT(6)
++#define PX30_DSI_FORCETXSTOPMODE	(0xfUL << 7)
++
++#define PX30_CRU_BASE			0xff2b0000UL
++#define PX30_PMUCRU_BASE		0xff2bc000UL
++
++#define PX30_DPHY_BASE			0xff2e0000UL
++#define PX30_DSI_BASE			0xff450000UL
++#define PX30_VOPB_BASE			0xff460000UL
++#define PX30_PWM1_BASE			0xff200010UL
++
++/* CRU soft reset IDs (px30-cru.h) */
++#define PX30_SRST_VOPB_H		52
++#define PX30_SRST_MIPIDSI_HOST_P	61
++#define PX30_SRST_MIPIDSIPHY_P		62
++
++/* VOP-big (VOP v2.6) registers */
++#define PX30_REG_CFG_DONE		0x000
++#define PX30_DSP_BG			0x008
++#define PX30_SYS_CTRL2			0x018
++#define PX30_DSP_CTRL0			0x020
++#define PX30_DSP_CTRL2			0x028
++#define PX30_VOP_STATUS			0x02c
++#define PX30_INTR_EN			0x034
++#define PX30_INTR_CLEAR			0x038
++#define PX30_WIN0_CTRL0			0x050
++#define PX30_WIN0_VIR			0x05c
++#define PX30_WIN0_YRGB_MST0		0x060
++#define PX30_WIN0_ACT_INFO		0x068
++#define PX30_WIN0_DSP_INFO		0x06c
++#define PX30_WIN0_DSP_ST		0x070
++#define PX30_WIN0_SCL_FACTOR_YRGB	0x074
++#define PX30_WIN0_ALPHA_CTRL		0x080
++#define PX30_WIN1_CTRL0			0x090
++#define PX30_HWC_CTRL0			0x0e0
++#define PX30_DSP_HTOTAL_HS_END		0x100
++#define PX30_DSP_HACT_ST_END		0x104
++#define PX30_DSP_VTOTAL_VS_END		0x108
++#define PX30_DSP_VACT_ST_END		0x10c
++#define PX30_WIN2_CTRL0			0x190
++
++/* Synopsys DW-MIPI-DSI registers */
++#define HWVER_131			0x31333100
++#define DSI_VERSION			0x00
++#define DSI_VERSION_MASK		GENMASK(31, 8)
++#define DSI_PWR_UP			0x04
++#define DSI_CLKMGR_CFG			0x08
++#define DSI_DPI_VCID			0x0c
++#define DSI_DPI_COLOR_CODING		0x10
++#define DSI_DPI_CFG_POL			0x14
++#define DSI_DPI_LP_CMD_TIM		0x18
++#define DSI_PCKHDL_CFG			0x2c
++#define DSI_MODE_CFG			0x34
++#define DSI_VID_MODE_CFG		0x38
++#define DSI_VID_PKT_SIZE		0x3c
++#define DSI_VID_NUM_CHUNKS		0x40
++#define DSI_VID_NULL_SIZE		0x44
++#define DSI_VID_HSA_TIME		0x48
++#define DSI_VID_HBP_TIME		0x4c
++#define DSI_VID_HLINE_TIME		0x50
++#define DSI_VID_VSA_LINES		0x54
++#define DSI_VID_VBP_LINES		0x58
++#define DSI_VID_VFP_LINES		0x5c
++#define DSI_VID_VACTIVE_LINES		0x60
++#define DSI_CMD_MODE_CFG		0x68
++#define DSI_GEN_HDR			0x6c
++#define DSI_GEN_PLD_DATA		0x70
++#define DSI_CMD_PKT_STATUS		0x74
++#define DSI_TO_CNT_CFG			0x78
++#define DSI_BTA_TO_CNT			0x8c
++#define DSI_LPCLK_CTRL			0x94
++#define DSI_PHY_TMR_LPCLK_CFG		0x98
++#define DSI_PHY_TMR_CFG			0x9c
++#define DSI_PHY_RSTZ			0xa0
++#define DSI_PHY_IF_CFG			0xa4
++#define DSI_PHY_STATUS			0xb0
++#define DSI_PHY_TST_CTRL0		0xb4
++#define DSI_INT_ST0			0xbc
++#define DSI_INT_ST1			0xc0
++#define DSI_INT_MSK0			0xc4
++#define DSI_INT_MSK1			0xc8
++#define DSI_PHY_TMR_RD_CFG		0xf4
++
++#define DPI_COLOR_CODING_24BIT		0x5
++#define HSYNC_ACTIVE_LOW		BIT(2)
++#define VSYNC_ACTIVE_LOW		BIT(1)
++
++#define CRC_RX_EN			BIT(4)
++#define ECC_RX_EN			BIT(3)
++#define BTA_EN				BIT(2)
++#define EOTP_TX_EN			BIT(0)
++
++#define ENABLE_VIDEO_MODE		0
++#define ENABLE_CMD_MODE			BIT(0)
++
++#define ENABLE_LOW_POWER		(0x3f << 8)
++#define VID_MODE_TYPE_NON_BURST_PULSE	0x0
++#define VID_MODE_TYPE_NON_BURST_EVENT	0x1
++#define VID_MODE_TYPE_BURST		0x2
++
++#define CMD_MODE_ALL_LP			(BIT(24) | BIT(19) | BIT(18) | \
++					 BIT(17) | BIT(16) | BIT(14) | \
++					 BIT(13) | BIT(12) | BIT(11) | \
++					 BIT(10) | BIT(9) | BIT(8))
++
++#define GEN_PLD_W_FULL			BIT(3)
++#define GEN_PLD_W_EMPTY			BIT(2)
++#define GEN_CMD_FULL			BIT(1)
++#define GEN_CMD_EMPTY			BIT(0)
++
++#define PHY_TXREQUESTCLKHS		BIT(0)
++#define AUTO_CLKLANE_CTRL		BIT(1)
++
++#define PHY_ENFORCEPLL			BIT(3)
++#define PHY_ENABLECLK			BIT(2)
++#define PHY_UNRSTZ			BIT(1)
++#define PHY_UNSHUTDOWNZ			BIT(0)
++
++#define PHY_STOP_STATE_CLK_LANE		BIT(2)
++#define PHY_LOCK			BIT(0)
++
++/* INNO MIPI DSI D-PHY (max 1 GHz variant on PX30/RK3326) */
++#define INNO_UPDATE(x, h, l)		(((x) << (l)) & GENMASK((h), (l)))
++#define INNO_PHY_REG(first, second)	(((((first) & 0x7) << 5) | ((second) & 0x1f)) << 2)
++
++enum {
++	INNO_PART_ANALOG = 0,
++	INNO_PART_DIGITAL,
++	INNO_PART_CLK_LANE,
++	INNO_PART_DATA0_LANE,
++	INNO_PART_DATA1_LANE,
++	INNO_PART_DATA2_LANE,
++	INNO_PART_DATA3_LANE,
++	INNO_PART_LVDS,
++};
++
++struct inno_dphy_timing {
++	unsigned long rate;
++	u8 lpx;
++	u8 hs_prepare;
++	u8 clk_hs_zero;
++	u8 data_hs_zero;
++	u8 hs_trail;
++};
++
++static const struct inno_dphy_timing inno_timing_1ghz[] = {
++	{  110000000, 0x0, 0x20, 0x16, 0x02, 0x22 },
++	{  150000000, 0x0, 0x06, 0x16, 0x03, 0x45 },
++	{  200000000, 0x0, 0x18, 0x17, 0x04, 0x0b },
++	{  250000000, 0x0, 0x05, 0x17, 0x05, 0x16 },
++	{  300000000, 0x0, 0x51, 0x18, 0x06, 0x2c },
++	{  400000000, 0x0, 0x64, 0x19, 0x07, 0x33 },
++	{  500000000, 0x0, 0x20, 0x1b, 0x07, 0x4e },
++	{  600000000, 0x0, 0x6a, 0x1d, 0x08, 0x3a },
++	{  700000000, 0x0, 0x3e, 0x1e, 0x08, 0x6a },
++	{  800000000, 0x0, 0x21, 0x1f, 0x09, 0x29 },
++	{ 1000000000, 0x0, 0x09, 0x20, 0x09, 0x27 },
++};
++
++struct hstt_entry {
++	u16 max_mbps;
++	u8 clk_lp2hs;
++	u8 clk_hs2lp;
++	u8 data_lp2hs;
++	u8 data_hs2lp;
++};
++
++static const struct hstt_entry hstt_table[] = {
++	{   90, 32, 20, 26, 13 }, {  100, 35, 23, 28, 14 },
++	{  110, 32, 22, 26, 13 }, {  130, 31, 20, 27, 13 },
++	{  140, 33, 22, 26, 14 }, {  150, 33, 21, 26, 14 },
++	{  170, 32, 20, 27, 13 }, {  180, 36, 23, 30, 15 },
++	{  200, 40, 22, 33, 15 }, {  220, 40, 22, 33, 15 },
++	{  240, 44, 24, 36, 16 }, {  250, 48, 24, 38, 17 },
++	{  270, 48, 24, 38, 17 }, {  300, 50, 27, 41, 18 },
++	{  330, 56, 28, 45, 18 }, {  360, 59, 28, 48, 19 },
++	{  400, 61, 30, 50, 20 }, {  450, 67, 31, 55, 21 },
++	{  500, 73, 31, 59, 22 }, {  550, 79, 36, 63, 24 },
++	{  600, 83, 37, 68, 25 }, {  650, 90, 38, 73, 27 },
++	{  700, 95, 40, 77, 28 }, {  750, 102, 40, 84, 28 },
++	{  800, 106, 42, 87, 30 }, {  850, 113, 44, 93, 31 },
++	{  900, 118, 47, 98, 32 }, {  950, 124, 47, 102, 34 },
++	{ 1000, 130, 49, 107, 35 },
++};
++
++static u32 bl_period_ns = 25000;
++
++int gkiw_board_backlight(int level_1024)
++{
++	struct px30_cru *cru = (struct px30_cru *)PX30_CRU_BASE;
++	void __iomem *pwm = (void __iomem *)PX30_PWM1_BASE;
++	u32 con, div, period, duty, ctrl;
++	u64 pwm_clk_hz;
++
++	if (level_1024 < 0)
++		level_1024 = 0;
++	if (level_1024 > 1023)
++		level_1024 = 1023;
++
++	/* Ungate SCLK_PWM0 (gate 12 bit 5) and PCLK_PWM0 (gate 14 bit 15). */
++	rk_clrreg(&cru->clkgate_con[12], BIT(5));
++	rk_clrreg(&cru->clkgate_con[14], BIT(15));
++
++	/* Mux GPIO0_C0 (bits [1:0]) to PWM1 (func 1). */
++	writel((0x3 << 16) | 0x1, PX30_PMUGRF_GPIO0CL_IOMUX);
++
++	if (level_1024 == 0) {
++		writel(0, pwm + 0x0c);
++		return 0;
++	}
++
++	con = readl(&cru->clksel_con[52]);
++	div = (con & 0x7f) + 1;
++	pwm_clk_hz = ((con & BIT(7)) ? 24000000ULL : 1200000000ULL);
++	do_div(pwm_clk_hz, div);
++
++	period = div_u64(pwm_clk_hz * bl_period_ns, 1000000000ULL);
++	if (period < 2)
++		period = 2500;
++	duty = div_u64((u64)period * level_1024, 1023);
++	if (duty < 1)
++		duty = 1;
++
++	ctrl = readl(pwm + 0x0c);
++	writel(ctrl | PWM_LOCK, pwm + 0x0c);
++	writel(period, pwm + 0x04);
++	writel(duty, pwm + 0x08);
++	writel(PWM_OUTPUT_LEFT | PWM_LP_DISABLE | PWM_DUTY_POSTIVE |
++	       PWM_INACTIVE_NEGATIVE | PWM_CONTINUOUS | RK_PWM_ENABLE,
++	       pwm + 0x0c);
++
++	return 0;
++}
++
++static void px30_cru_reset_pulse(u32 srst_id)
++{
++	struct px30_cru *cru = (struct px30_cru *)PX30_CRU_BASE;
++	u32 reg = srst_id / 16;
++	u32 bit = srst_id % 16;
++
++	rk_setreg(&cru->softrst_con[reg], BIT(bit));
++	udelay(20);
++	rk_clrreg(&cru->softrst_con[reg], BIT(bit));
++	udelay(20);
++}
++
++static void inno_update_bits(u8 first, u8 second, u8 mask, u8 val)
++{
++	void __iomem *reg = (void __iomem *)(PX30_DPHY_BASE +
++					     INNO_PHY_REG(first, second));
++	u32 v = readl(reg);
++
++	v = (v & ~mask) | (val & mask);
++	writel(v, reg);
++}
++
++static unsigned long inno_calc_pll(unsigned long target_hz,
++				   u8 *out_prediv, u16 *out_fbdiv)
++{
++	const unsigned long fref = 24000000UL / 2; /* 12 MHz */
++	unsigned long best_rate = 0;
++	unsigned long min_delta = ULONG_MAX;
++	u8 prediv, best_prediv = 1;
++	u16 fbdiv, best_fbdiv = 20;
++
++	if (target_hz > 1000000000UL)
++		target_hz = 1000000000UL;
++
++	/* 5 MHz <= fref / prediv <= 40 MHz => prediv in [1..2] */
++	for (prediv = 1; prediv <= 2; prediv++) {
++		u64 tmp = (u64)target_hz * prediv;
++		unsigned long rate, delta;
++
++		fbdiv = DIV_ROUND_UP_ULL(tmp, fref);
++		if (fbdiv == 15)
++			fbdiv = 16;
++		if (fbdiv < 12 || fbdiv > 511)
++			continue;
++
++		rate = div_u64((u64)fbdiv * fref, prediv);
++		delta = (rate >= target_hz) ? (rate - target_hz) : (target_hz - rate);
++		if (delta < min_delta) {
++			min_delta = delta;
++			best_rate = rate;
++			best_prediv = prediv;
++			best_fbdiv = fbdiv;
++			if (!delta)
++				break;
++		}
++	}
++
++	*out_prediv = best_prediv;
++	*out_fbdiv = best_fbdiv;
++	return best_rate;
++}
++
++static void inno_dphy_power_on(unsigned long hs_clk_hz, u8 prediv, u16 fbdiv)
++{
++	const u64 psec_per_sec = 1000000000000ULL;
++	u32 txbyteclkhs, t_txbyteclkhs, esc_div, txclkesc, t_txclkesc;
++	u32 ui_ps, lpx_ps, hs_exit_ps, clk_post_ps;
++	u32 lpx, hs_exit, clk_post, clk_pre, ta_go, ta_sure, ta_wait;
++	u32 hs_prepare, hs_trail, clk_hs_zero, data_hs_zero;
++	unsigned int i;
++
++	/* Bandgap on + power work enable */
++	inno_update_bits(INNO_PART_ANALOG, 0x00, BIT(7), 0);
++	inno_update_bits(INNO_PART_ANALOG, 0x00, GENMASK(1, 0), 1);
++
++	/* Select MIPI mode */
++	inno_update_bits(INNO_PART_LVDS, 0x03, GENMASK(2, 0), BIT(0));
++
++	/* Configure PLL prediv & fbdiv */
++	inno_update_bits(INNO_PART_ANALOG, 0x03, GENMASK(4, 0), prediv & 0x1f);
++	inno_update_bits(INNO_PART_ANALOG, 0x03, BIT(5), ((fbdiv >> 8) & 1) << 5);
++	inno_update_bits(INNO_PART_ANALOG, 0x04, 0xff, fbdiv & 0xff);
++
++	/* Power on LDO and PLL */
++	inno_update_bits(INNO_PART_ANALOG, 0x01, BIT(1) | BIT(0), 0);
++
++	/* Reset analog & digital logic */
++	inno_update_bits(INNO_PART_ANALOG, 0x01, BIT(2), BIT(2));
++	udelay(2);
++	inno_update_bits(INNO_PART_ANALOG, 0x01, BIT(2), 0);
++
++	inno_update_bits(INNO_PART_DIGITAL, 0x00, BIT(0), 0);
++	udelay(2);
++	inno_update_bits(INNO_PART_DIGITAL, 0x00, BIT(0), BIT(0));
++
++	txbyteclkhs = hs_clk_hz / 8;
++	t_txbyteclkhs = div_u64(psec_per_sec, txbyteclkhs);
++	esc_div = DIV_ROUND_UP(txbyteclkhs, 20000000);
++	txclkesc = txbyteclkhs / esc_div;
++	t_txclkesc = div_u64(psec_per_sec, txclkesc);
++
++	/* Standard MIPI D-PHY default timings (picoseconds) */
++	ui_ps = DIV_ROUND_UP_ULL(psec_per_sec, hs_clk_hz);
++	lpx_ps = 50000;
++	hs_exit_ps = 100000;
++	clk_post_ps = 60000 + 52 * ui_ps;
++
++	hs_exit = DIV_ROUND_UP(hs_exit_ps, t_txbyteclkhs);
++	clk_post = DIV_ROUND_UP(clk_post_ps, t_txbyteclkhs);
++	clk_pre = 1; /* DIV_ROUND_UP(8 UI, 8) */
++	ta_go = DIV_ROUND_UP(4 * lpx_ps, t_txclkesc);
++	ta_sure = DIV_ROUND_UP(lpx_ps, t_txclkesc);
++	ta_wait = DIV_ROUND_UP(5 * lpx_ps, t_txclkesc);
++
++	lpx = DIV_ROUND_UP(lpx_ps, t_txbyteclkhs);
++	if (lpx >= 2)
++		lpx -= 2;
++
++	for (i = 0; i < ARRAY_SIZE(inno_timing_1ghz); i++) {
++		if (hs_clk_hz <= inno_timing_1ghz[i].rate)
++			break;
++	}
++	if (i == ARRAY_SIZE(inno_timing_1ghz))
++		i--;
++
++	hs_prepare = inno_timing_1ghz[i].hs_prepare;
++	hs_trail = inno_timing_1ghz[i].hs_trail;
++	clk_hs_zero = inno_timing_1ghz[i].clk_hs_zero;
++	data_hs_zero = inno_timing_1ghz[i].data_hs_zero;
++
++	for (i = INNO_PART_CLK_LANE; i <= INNO_PART_DATA3_LANE; i++) {
++		u32 hs_zero = (i == INNO_PART_CLK_LANE) ? clk_hs_zero : data_hs_zero;
++
++		inno_update_bits(i, 0x05, GENMASK(5, 0), lpx);
++		inno_update_bits(i, 0x06, GENMASK(6, 0), hs_prepare);
++		inno_update_bits(i, 0x07, GENMASK(5, 0), hs_zero);
++		inno_update_bits(i, 0x08, GENMASK(6, 0), hs_trail);
++		inno_update_bits(i, 0x09, GENMASK(4, 0), hs_exit);
++		inno_update_bits(i, 0x0a, GENMASK(3, 0), clk_post);
++		inno_update_bits(i, 0x0e, GENMASK(3, 0), clk_pre);
++		inno_update_bits(i, 0x0c, GENMASK(1, 0), 0x3); /* wakeup=0x3ff */
++		inno_update_bits(i, 0x0d, 0xff, 0xff);
++		inno_update_bits(i, 0x10, GENMASK(5, 0), ta_go);
++		inno_update_bits(i, 0x11, GENMASK(5, 0), ta_sure);
++		inno_update_bits(i, 0x12, GENMASK(5, 0), ta_wait);
++	}
++
++	/* Enable clock lane and all 4 data lanes on analog side */
++	inno_update_bits(INNO_PART_ANALOG, 0x00, GENMASK(6, 2), GENMASK(6, 2));
++}
++
++static inline void dsi_wr(u32 reg, u32 val)
++{
++	writel(val, (void __iomem *)(PX30_DSI_BASE + reg));
++}
++
++static inline u32 dsi_rd(u32 reg)
++{
++	return readl((void __iomem *)(PX30_DSI_BASE + reg));
++}
++
++static u32 dsi_hcomponent_lbcc(u32 hcomponent, u32 lane_mbps,
++			       u32 pclk_khz, u32 lanes, u32 dsi_flags)
++{
++	static const u32 min_lbcc[4] = { 10, 5, 4, 3 };
++	u64 num;
++	u32 lbcc, min_v;
++
++	if (dsi_flags & MIPI_DSI_MODE_VIDEO_BURST)
++		num = (u64)hcomponent * lane_mbps * 1000ULL;
++	else
++		num = (u64)hcomponent * pclk_khz * 24ULL / lanes;
++
++	lbcc = DIV_ROUND_UP_ULL(num, 8ULL * pclk_khz);
++	min_v = (lanes >= 1 && lanes <= 4) ? min_lbcc[lanes - 1] : 3;
++	return (lbcc < min_v) ? min_v : lbcc;
++}
++
++static int dsi_send_lp_packet(u8 type, const u8 *payload, u16 len)
++{
++	u32 val, hdr;
++	int ret;
++
++	dsi_wr(DSI_LPCLK_CTRL, 0);
++	dsi_wr(DSI_CMD_MODE_CFG, CMD_MODE_ALL_LP);
++
++	if (type == 0x29 || type == 0x39) {
++		const u8 *p = payload;
++		u16 rem = len;
++
++		while (rem) {
++			u32 word = 0;
++			u16 chunk = rem < 4 ? rem : 4;
++
++			memcpy(&word, p, chunk);
++			dsi_wr(DSI_GEN_PLD_DATA, word);
++			p += chunk;
++			rem -= chunk;
++
++			ret = readl_poll_timeout((void __iomem *)(PX30_DSI_BASE + DSI_CMD_PKT_STATUS),
++						 val, !(val & GEN_PLD_W_FULL), 50000);
++			if (ret)
++				return ret;
++		}
++		hdr = type | ((len & 0xff) << 8) | (((len >> 8) & 0xff) << 16);
++	} else {
++		u8 d0 = len >= 1 ? payload[0] : 0;
++		u8 d1 = len >= 2 ? payload[1] : 0;
++
++		hdr = type | ((u32)d0 << 8) | ((u32)d1 << 16);
++	}
++
++	ret = readl_poll_timeout((void __iomem *)(PX30_DSI_BASE + DSI_CMD_PKT_STATUS),
++				 val, !(val & GEN_CMD_FULL), 50000);
++	if (ret)
++		return ret;
++
++	dsi_wr(DSI_GEN_HDR, hdr);
++
++	ret = readl_poll_timeout((void __iomem *)(PX30_DSI_BASE + DSI_CMD_PKT_STATUS),
++				 val, (val & (GEN_CMD_EMPTY | GEN_PLD_W_EMPTY)) ==
++				 (GEN_CMD_EMPTY | GEN_PLD_W_EMPTY), 50000);
++	return ret;
++}
++
++static int dsi_send_init_seq(const u8 *seq, int seq_len)
++{
++	int off = 0, count = 0, ret;
++
++	while (off + 3 <= seq_len) {
++		u8 type = seq[off];
++		u8 delay_ms = seq[off + 1];
++		u8 len = seq[off + 2];
++
++		off += 3;
++		if (off + len > seq_len) {
++			log_err("px30-dsi: truncated panel-init-sequence at cmd %d\n", count);
++			return -EINVAL;
++		}
++
++		ret = dsi_send_lp_packet(type, seq + off, len);
++		if (ret) {
++			log_err("px30-dsi: cmd %d (type=0x%02x reg=0x%02x) timeout: %d\n",
++				count, type, len ? seq[off] : 0, ret);
++			return ret;
++		}
++
++		if (delay_ms)
++			mdelay(delay_ms);
++
++		off += len;
++		count++;
++	}
++
++	return 0;
++}
++
++static u32 dsi_vid_mode_val(u32 dsi_flags)
++{
++	u32 val = ENABLE_LOW_POWER;
++
++	if (dsi_flags & MIPI_DSI_MODE_VIDEO_BURST)
++		val |= VID_MODE_TYPE_BURST;
++	else if (dsi_flags & MIPI_DSI_MODE_VIDEO_SYNC_PULSE)
++		val |= VID_MODE_TYPE_NON_BURST_PULSE;
++	else
++		val |= VID_MODE_TYPE_NON_BURST_EVENT;
++
++	return val;
++}
++
++static int dsi_host_pre_enable(const struct display_timing *t, u32 lanes,
++			       u32 dsi_flags, u32 *out_lane_mbps)
++{
++	u32 pclk_khz = DIV_ROUND_UP(t->pixelclock.typ, 1000);
++	unsigned long target_hz, actual_hz;
++	u8 prediv;
++	u16 fbdiv;
++	u32 lane_mbps, esc_div, pol = 0, pckhdl, hwver, val;
++	u32 htotal = t->hactive.typ + t->hfront_porch.typ +
++		     t->hsync_len.typ + t->hback_porch.typ;
++	unsigned int i;
++	int ret;
++
++	/* Target 1.25x raw video bandwidth per lane for burst mode headroom. */
++	target_hz = (unsigned long)pclk_khz * (24 / lanes) * 1000UL * 10 / 8;
++	actual_hz = inno_calc_pll(target_hz, &prediv, &fbdiv);
++	if (!actual_hz)
++		return -EINVAL;
++	lane_mbps = DIV_ROUND_UP(actual_hz, 1000000UL);
++	*out_lane_mbps = lane_mbps;
++
++	esc_div = (lane_mbps >> 3) / 20 + 1;
++
++	/* Route DSI to VOP-big and clear force-stop/rx/turn-disable in GRF. */
++	writel(((PX30_DSI_LCDC_SEL | PX30_DSI_TURNDISABLE |
++		 PX30_DSI_FORCERXMODE | PX30_DSI_FORCETXSTOPMODE) << 16) | 0,
++	       (void __iomem *)PX30_GRF_PD_VO_CON1);
++
++	dsi_wr(DSI_PWR_UP, 0);
++	dsi_wr(DSI_CLKMGR_CFG, (10 << 8) | (esc_div & 0xff));
++
++	if (t->flags & DISPLAY_FLAGS_VSYNC_LOW)
++		pol |= VSYNC_ACTIVE_LOW;
++	if (t->flags & DISPLAY_FLAGS_HSYNC_LOW)
++		pol |= HSYNC_ACTIVE_LOW;
++
++	dsi_wr(DSI_DPI_VCID, 0);
++	dsi_wr(DSI_DPI_COLOR_CODING, DPI_COLOR_CODING_24BIT);
++	dsi_wr(DSI_DPI_CFG_POL, pol);
++	dsi_wr(DSI_DPI_LP_CMD_TIM, (4 << 16) | 4);
++
++	pckhdl = CRC_RX_EN | ECC_RX_EN | BTA_EN | EOTP_TX_EN;
++	if (dsi_flags & MIPI_DSI_MODE_EOT_PACKET)
++		pckhdl &= ~EOTP_TX_EN;
++	dsi_wr(DSI_PCKHDL_CFG, pckhdl);
++
++	dsi_wr(DSI_VID_MODE_CFG, dsi_vid_mode_val(dsi_flags));
++	dsi_wr(DSI_VID_PKT_SIZE, t->hactive.typ & 0x3fff);
++	dsi_wr(DSI_VID_NUM_CHUNKS, 0);
++	dsi_wr(DSI_VID_NULL_SIZE, 0);
++
++	dsi_wr(DSI_VID_HLINE_TIME,
++	       dsi_hcomponent_lbcc(htotal, lane_mbps, pclk_khz, lanes, dsi_flags));
++	dsi_wr(DSI_VID_HSA_TIME,
++	       dsi_hcomponent_lbcc(t->hsync_len.typ, lane_mbps, pclk_khz, lanes, dsi_flags));
++	dsi_wr(DSI_VID_HBP_TIME,
++	       dsi_hcomponent_lbcc(t->hback_porch.typ, lane_mbps, pclk_khz, lanes, dsi_flags));
++
++	dsi_wr(DSI_VID_VACTIVE_LINES, t->vactive.typ);
++	dsi_wr(DSI_VID_VSA_LINES, t->vsync_len.typ);
++	dsi_wr(DSI_VID_VFP_LINES, t->vfront_porch.typ);
++	dsi_wr(DSI_VID_VBP_LINES, t->vback_porch.typ);
++
++	dsi_wr(DSI_TO_CNT_CFG, (1000 << 16) | 1000);
++	dsi_wr(DSI_BTA_TO_CNT, 0xd00);
++	dsi_wr(DSI_MODE_CFG, ENABLE_CMD_MODE);
++
++	/* Reset DSI PHY interface state */
++	dsi_wr(DSI_PHY_RSTZ, 0);
++	dsi_wr(DSI_PHY_TST_CTRL0, 0);
++	dsi_wr(DSI_PHY_TST_CTRL0, 1);
++	dsi_wr(DSI_PHY_TST_CTRL0, 0);
++
++	for (i = 0; i < ARRAY_SIZE(hstt_table); i++) {
++		if (lane_mbps < hstt_table[i].max_mbps)
++			break;
++	}
++	if (i == ARRAY_SIZE(hstt_table))
++		i--;
++
++	hwver = dsi_rd(DSI_VERSION) & DSI_VERSION_MASK;
++	if (hwver >= HWVER_131) {
++		dsi_wr(DSI_PHY_TMR_CFG,
++		       ((u32)hstt_table[i].data_hs2lp << 16) |
++		       hstt_table[i].data_lp2hs);
++		dsi_wr(DSI_PHY_TMR_RD_CFG, 10000);
++	} else {
++		dsi_wr(DSI_PHY_TMR_CFG,
++		       ((u32)hstt_table[i].data_hs2lp << 24) |
++		       ((u32)hstt_table[i].data_lp2hs << 16) |
++		       10000);
++	}
++	dsi_wr(DSI_PHY_TMR_LPCLK_CFG,
++	       ((u32)hstt_table[i].clk_hs2lp << 16) | hstt_table[i].clk_lp2hs);
++
++	dsi_wr(DSI_PHY_IF_CFG, (0x20 << 8) | ((lanes - 1) & 0x3));
++
++	/* Clear and mask DSI interrupts */
++	(void)dsi_rd(DSI_INT_ST0);
++	(void)dsi_rd(DSI_INT_ST1);
++	dsi_wr(DSI_INT_MSK0, 0);
++	dsi_wr(DSI_INT_MSK1, 0);
++
++	/* Power on INNO DSI D-PHY and wait for PLL lock + clk stop state */
++	inno_dphy_power_on(actual_hz, prediv, fbdiv);
++
++	dsi_wr(DSI_PHY_RSTZ, PHY_ENFORCEPLL | PHY_ENABLECLK |
++	       PHY_UNRSTZ | PHY_UNSHUTDOWNZ);
++
++	ret = readl_poll_timeout((void __iomem *)(PX30_DSI_BASE + DSI_PHY_STATUS),
++				 val, val & PHY_LOCK, 200000);
++	if (ret) {
++		log_err("px30-dsi: D-PHY lock timeout (status=0x%x)\n", val);
++		return ret;
++	}
++
++	ret = readl_poll_timeout((void __iomem *)(PX30_DSI_BASE + DSI_PHY_STATUS),
++				 val, val & PHY_STOP_STATE_CLK_LANE, 200000);
++	if (ret) {
++		log_err("px30-dsi: D-PHY clk stop state timeout (status=0x%x)\n", val);
++		return ret;
++	}
++
++	/* Enter command mode for panel init sequence */
++	dsi_wr(DSI_PWR_UP, 0);
++	dsi_wr(DSI_MODE_CFG, ENABLE_CMD_MODE);
++	dsi_wr(DSI_LPCLK_CTRL, 0);
++	dsi_wr(DSI_PWR_UP, 1);
++
++	return 0;
++}
++
++static void dsi_host_enable_video(u32 dsi_flags)
++{
++	u32 lpclk = PHY_TXREQUESTCLKHS;
++
++	if (dsi_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)
++		lpclk |= AUTO_CLKLANE_CTRL;
++
++	dsi_wr(DSI_PWR_UP, 0);
++	dsi_wr(DSI_MODE_CFG, ENABLE_VIDEO_MODE);
++	dsi_wr(DSI_VID_MODE_CFG, dsi_vid_mode_val(dsi_flags));
++	dsi_wr(DSI_LPCLK_CTRL, lpclk);
++	dsi_wr(DSI_PWR_UP, 1);
++}
++
++static void vopb_enable(const struct display_timing *t, phys_addr_t fb_base)
++{
++	void __iomem *vop = (void __iomem *)PX30_VOPB_BASE;
++	u32 hactive = t->hactive.typ;
++	u32 vactive = t->vactive.typ;
++	u32 htotal = hactive + t->hfront_porch.typ + t->hsync_len.typ + t->hback_porch.typ;
++	u32 vtotal = vactive + t->vfront_porch.typ + t->vsync_len.typ + t->vback_porch.typ;
++	u32 hact_st = t->hsync_len.typ + t->hback_porch.typ;
++	u32 hact_end = hact_st + hactive;
++	u32 vact_st = t->vsync_len.typ + t->vback_porch.typ;
++	u32 vact_end = vact_st + vactive;
++	u32 pin_pol = 0, ctrl0, ctrl2, sys2;
++
++	if (t->flags & DISPLAY_FLAGS_HSYNC_HIGH)
++		pin_pol |= BIT(0);
++	if (t->flags & DISPLAY_FLAGS_VSYNC_HIGH)
++		pin_pol |= BIT(1);
++
++	/* Mask & clear interrupts, disable unused windows */
++	writel(0, vop + PX30_INTR_EN);
++	writel(0xffff, vop + PX30_INTR_CLEAR);
++	writel(0, vop + PX30_WIN1_CTRL0);
++	writel(0, vop + PX30_WIN2_CTRL0);
++	writel(0, vop + PX30_HWC_CTRL0);
++
++	writel(0, vop + PX30_DSP_BG);
++
++	/* Select MIPI output (clear rgb_en, set mipi_en & mipi_dclk_pol=1) */
++	ctrl0 = readl(vop + PX30_DSP_CTRL0);
++	ctrl0 &= ~(BIT(0) | GENMASK(28, 24));
++	ctrl0 |= BIT(24) | BIT(25) | ((pin_pol & 0x7) << 26);
++	writel(ctrl0, vop + PX30_DSP_CTRL0);
++
++	/* Output mode P888 (0), unblank (clear bit 14), no dither (clear bit 8) */
++	ctrl2 = readl(vop + PX30_DSP_CTRL2);
++	ctrl2 &= ~(GENMASK(19, 16) | BIT(14) | BIT(8));
++	writel(ctrl2, vop + PX30_DSP_CTRL2);
++
++	/* Display timings */
++	writel((htotal << 16) | t->hsync_len.typ, vop + PX30_DSP_HTOTAL_HS_END);
++	writel((hact_st << 16) | hact_end, vop + PX30_DSP_HACT_ST_END);
++	writel((vtotal << 16) | t->vsync_len.typ, vop + PX30_DSP_VTOTAL_VS_END);
++	writel((vact_st << 16) | vact_end, vop + PX30_DSP_VACT_ST_END);
++
++	/* WIN0: 32-bpp XRGB8888 (format=0, rb_swap=0), 1:1 scale */
++	writel(hactive, vop + PX30_WIN0_VIR);
++	writel((u32)fb_base, vop + PX30_WIN0_YRGB_MST0);
++	writel(((vactive - 1) << 16) | (hactive - 1), vop + PX30_WIN0_ACT_INFO);
++	writel(((vactive - 1) << 16) | (hactive - 1), vop + PX30_WIN0_DSP_INFO);
++	writel((vact_st << 16) | hact_st, vop + PX30_WIN0_DSP_ST);
++	writel(0x10001000, vop + PX30_WIN0_SCL_FACTOR_YRGB);
++	writel(0, vop + PX30_WIN0_ALPHA_CTRL);
++	writel(BIT(0), vop + PX30_WIN0_CTRL0);
++
++	/* Leave standby */
++	sys2 = readl(vop + PX30_SYS_CTRL2);
++	sys2 &= ~BIT(1);
++	writel(sys2, vop + PX30_SYS_CTRL2);
++
++	/* Commit shadow registers */
++	writel(1, vop + PX30_REG_CFG_DONE);
++}
++
++static int px30_dsi_video_probe(struct udevice *dev)
++{
++	struct video_uc_plat *plat = dev_get_uclass_plat(dev);
++	struct video_priv *uc_priv = dev_get_uclass_priv(dev);
++	struct px30_cru *cru = (struct px30_cru *)PX30_CRU_BASE;
++	struct px30_pmucru *pmucru = (struct px30_pmucru *)PX30_PMUCRU_BASE;
++	struct ofnode_phandle_args args;
++	struct display_timing t;
++	struct gpio_desc enable_gpio, reset_gpio;
++	struct clk dclk;
++	const u8 *init_seq;
++	fdt_addr_t fb_base;
++	fdt_size_t fb_size;
++	u32 lanes = 4, dsi_flags = 0xa03;
++	u32 prep_ms = 20, rst_ms = 20, init_ms = 20, en_ms = 120;
++	u32 bl_default = 800, lane_mbps = 0, val;
++	ulong actual_dclk;
++	int init_seq_len = 0, ret;
++
++	ret = dev_read_phandle_with_args(dev, "memory-region", NULL, 0, 0, &args);
++	if (ret) {
++		log_err("px30-dsi: missing memory-region: %d\n", ret);
++		return ret;
++	}
++	fb_base = ofnode_get_addr_size(args.node, "reg", &fb_size);
++	if (fb_base == FDT_ADDR_T_NONE || !fb_size) {
++		log_err("px30-dsi: invalid framebuffer memory-region\n");
++		return -EINVAL;
++	}
++
++	ret = ofnode_decode_display_timing(dev_ofnode(dev), 0, &t);
++	if (ret) {
++		log_err("px30-dsi: failed to decode display-timings: %d\n", ret);
++		return ret;
++	}
++
++	if ((u64)t.hactive.typ * t.vactive.typ * 4 > fb_size) {
++		log_err("px30-dsi: framebuffer too small for %ux%u@32bpp\n",
++			t.hactive.typ, t.vactive.typ);
++		return -ENOMEM;
++	}
++
++	dev_read_u32(dev, "dsi-lanes", &lanes);
++	dev_read_u32(dev, "dsi-flags", &dsi_flags);
++	dev_read_u32(dev, "prepare-delay-ms", &prep_ms);
++	dev_read_u32(dev, "reset-delay-ms", &rst_ms);
++	dev_read_u32(dev, "init-delay-ms", &init_ms);
++	dev_read_u32(dev, "enable-delay-ms", &en_ms);
++	dev_read_u32(dev, "backlight-period-ns", &bl_period_ns);
++	dev_read_u32(dev, "backlight-default-level", &bl_default);
++
++	init_seq = ofnode_get_property(dev_ofnode(dev), "panel-init-sequence",
++				       &init_seq_len);
++
++	/* Ensure PD_VO is powered on */
++	rk_clrreg(PX30_PMU_PWRDN_CON, PX30_PMU_PD_VO_BIT);
++	ret = readl_poll_timeout((void __iomem *)PX30_PMU_PWRDN_ST,
++				 val, !(val & PX30_PMU_PD_VO_BIT), 10000);
++	if (ret) {
++		log_err("px30-dsi: PD_VO power-on timeout\n");
++		return ret;
++	}
++
++	/* Ungate VO, VOPB, MIPI-DSI, D-PHY, and D-PHY ref clocks */
++	rk_clrreg(&cru->clkgate_con[2], GENMASK(13, 0));
++	rk_clrreg(&cru->clkgate_con[3], GENMASK(9, 0));
++	rk_clrreg(&cru->clkgate_con[16], BIT(4));
++	rk_clrreg(&pmucru->pmu_clkgate_con[1], BIT(10));
++	/* Select xin24m (0) for SCLK_MIPIDSIPHY_REF */
++	rk_clrreg(&pmucru->pmu_clksel_con[2], BIT(7));
++
++	/* Program exact pixel clock on DCLK_VOPB via px30 CRU driver */
++	ret = clk_get_by_index(dev, 0, &dclk);
++	if (ret) {
++		log_err("px30-dsi: missing DCLK_VOPB clock: %d\n", ret);
++		return ret;
++	}
++	actual_dclk = clk_set_rate(&dclk, t.pixelclock.typ);
++	if (IS_ERR_VALUE(actual_dclk)) {
++		log_err("px30-dsi: failed to set DCLK_VOPB=%u: %ld\n",
++			t.pixelclock.typ, (long)actual_dclk);
++		return (int)actual_dclk;
++	}
++
++	/* Reset VOP-big AHB, DSI host APB, and D-PHY APB cleanly */
++	px30_cru_reset_pulse(PX30_SRST_VOPB_H);
++	px30_cru_reset_pulse(PX30_SRST_MIPIDSI_HOST_P);
++	px30_cru_reset_pulse(PX30_SRST_MIPIDSIPHY_P);
++
++	/* Clear framebuffer and flush to DRAM before enabling VOP DMA */
++	memset((void *)(uintptr_t)fb_base, 0, t.hactive.typ * t.vactive.typ * 4);
++	flush_dcache_range(fb_base,
++			   ALIGN(fb_base + t.hactive.typ * t.vactive.typ * 4,
++				 ARCH_DMA_MINALIGN));
++
++	/* Power on panel regulator and toggle panel reset */
++	gpio_request_by_name(dev, "enable-gpios", 0, &enable_gpio, GPIOD_IS_OUT);
++	gpio_request_by_name(dev, "reset-gpios", 0, &reset_gpio, GPIOD_IS_OUT);
++
++	if (dm_gpio_is_valid(&enable_gpio)) {
++		dm_gpio_set_value(&enable_gpio, 1);
++		if (prep_ms)
++			mdelay(prep_ms);
++	}
++	if (dm_gpio_is_valid(&reset_gpio)) {
++		dm_gpio_set_value(&reset_gpio, 1); /* asserted (active-low -> 0V) */
++		if (rst_ms)
++			mdelay(rst_ms);
++		dm_gpio_set_value(&reset_gpio, 0); /* deasserted (active-low -> 1.8V) */
++		if (init_ms)
++			mdelay(init_ms);
++	}
++
++	/* Bring up INNO D-PHY + DW-MIPI-DSI in LP command mode */
++	ret = dsi_host_pre_enable(&t, lanes, dsi_flags, &lane_mbps);
++	if (ret)
++		return ret;
++
++	/* Send panel initialization DCS sequence */
++	if (init_seq && init_seq_len > 0) {
++		ret = dsi_send_init_seq(init_seq, init_seq_len);
++		if (ret)
++			return ret;
++	}
++
++	/* Start VOP-big scanout, then switch DW-MIPI-DSI to HS video mode */
++	vopb_enable(&t, fb_base);
++	dsi_host_enable_video(dsi_flags);
++
++	if (en_ms)
++		mdelay(en_ms);
++
++	gkiw_board_backlight(bl_default);
++
++	plat->base = fb_base;
++	plat->size = fb_size;
++	uc_priv->xsize = t.hactive.typ;
++	uc_priv->ysize = t.vactive.typ;
++	uc_priv->line_length = t.hactive.typ * 4;
++	uc_priv->bpix = VIDEO_BPP32;
++	uc_priv->format = VIDEO_X8R8G8B8;
++	video_set_flush_dcache(dev, true);
++
++	printf("px30-dsi: %ux%u@%luHz %u-lane %uMbps fb=0x%llx phy=0x%x vop=0x%x\n",
++	       t.hactive.typ, t.vactive.typ, actual_dclk, lanes, lane_mbps,
++	       (unsigned long long)fb_base, dsi_rd(DSI_PHY_STATUS),
++	       readl((void __iomem *)(PX30_VOPB_BASE + PX30_VOP_STATUS)));
++
++	return 0;
++}
++
++static const struct udevice_id px30_dsi_video_ids[] = {
++	{ .compatible = "rockchip,px30-vop-dsi-video" },
++	{ }
++};
++
++U_BOOT_DRIVER(px30_dsi_video) = {
++	.name = "px30_dsi_video",
++	.id = UCLASS_VIDEO,
++	.of_match = px30_dsi_video_ids,
++	.probe = px30_dsi_video_probe,
++};
