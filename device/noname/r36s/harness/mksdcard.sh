@@ -21,7 +21,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
 STOCK=${STOCK:-$HOME/tmp/R36S/sdcard}
 UBOOT=${UBOOT:-$ROOT/.bootloader/build-r36s/gkiw-2ndstage-r36s-uboot.img}
-OUT=${OUT:-$ROOT/.bootloader/out/gameconsole-r36s/r36s-2ndstage-sdcard.img}
+OUT=${OUT:-$ROOT/.bootloader/out/noname-r36s/r36s-2ndstage-sdcard.img}
 SIZE_MB=${SIZE_MB:-96}
 
 while [ $# -gt 0 ]; do

@@ -1,4 +1,4 @@
-# R36S (`gameconsole/r36s`, Rockchip RK3326) second-stage bootloader
+# R36S (`noname/r36s`, Rockchip RK3326) second-stage bootloader
 
 Development U-Boot second stage for the R36S handheld game console (Rockchip
 RK3326 / K36 `rf3536k3ka` variant), loaded from microSD by Rockchip's stock
@@ -59,24 +59,24 @@ and INNO DSI D-PHY (`0xff2e0000`):
 
 ```sh
 global/harness/2ndstage/scripts/build.sh \
-    --soc device/gameconsole/r36s/harness/2ndstage.conf
+    --soc device/noname/r36s/harness/2ndstage.conf
 ```
 
 2. Assemble the bootable SD card image (combining stock `idbloader.img` and
    `trust.img` from a stock dump with the newly built `gkiw-2ndstage-r36s-uboot.img`):
 
 ```sh
-device/gameconsole/r36s/harness/mksdcard.sh \
+device/noname/r36s/harness/mksdcard.sh \
     --stock ~/tmp/R36S/sdcard
 ```
 
-This writes `.bootloader/out/gameconsole-r36s/r36s-2ndstage-sdcard.img`.
+This writes `.bootloader/out/noname-r36s/r36s-2ndstage-sdcard.img`.
 
 ## Flashing & testing
 
 - **Write to microSD**:
   ```sh
-  sudo dd if=.bootloader/out/gameconsole-r36s/r36s-2ndstage-sdcard.img \
+  sudo dd if=.bootloader/out/noname-r36s/r36s-2ndstage-sdcard.img \
       of=/dev/sdX bs=4M status=progress conv=fsync
   ```
 - **Boot & connect via USB-C OTG port** (not the DC charging port):
