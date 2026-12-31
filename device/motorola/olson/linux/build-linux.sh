@@ -62,7 +62,7 @@ mkdir -p "$R/bin" "$R/sbin" "$R/usr/bin" "$R/usr/sbin" "$R/lib" "$R/usr/lib" \
 	"$R/etc/gkiw" "$R/lib/firmware" "$R/lib/modules" "$R/tmp" "$R/run" "$R/var/run" "$R/mnt"
 cp "$QSEECOM_DIR/qseecom.ko" "$R/lib/modules/qseecom.ko"
 
-"$CC" -static -O2 -s -o "$R/init" "$ROOT/global/harness/linux/init.c"
+"$CC" -static -O2 -s -DGKIW_WDT_TIMEOUT=30 -o "$R/init" "$ROOT/global/harness/linux/init.c"
 "$CC" -static -O2 -s -o "$R/bin/gkiw-adbd" "$ROOT/global/harness/linux/adbd.c"
 "$CC" -static -O2 -s -o "$R/bin/i2cscan" "$ROOT/global/harness/linux/i2cscan.c"
 "$CC" -static -O2 -s -o "$R/bin/rmtfs" "$ROOT/soc/qcom/rmtfs.c"
