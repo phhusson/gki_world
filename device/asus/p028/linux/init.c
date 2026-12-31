@@ -548,9 +548,9 @@ int main(void)
 			if (petter == 0) {
 				int k;
 
-				for (k = 0; k < 20; k++) {
+				for (k = 0; k < 8; k++) {
 					wdt_pet();
-					sleep(2);
+					sleep(5);
 				}
 				_exit(0);
 			}
@@ -575,6 +575,10 @@ int main(void)
 					waitpid(sh, NULL, 0);
 			}
 			wdt_pet();
+			if (petter > 0) {
+				kill(petter, SIGTERM);
+				waitpid(petter, NULL, 0);
+			}
 			setenv("GKIW_ADBD_SERIAL", "p028-wifi", 1);
 			setenv("GKIW_ADBD_SHELL", "/bin/sh", 1);
 			setenv("PATH", "/bin:/sbin:/usr/bin:/usr/sbin", 1);
@@ -607,8 +611,10 @@ int main(void)
 	if (udc[0]) {
 		if (setup_usb_gadget(udc)) {
 			log_msg("gkiw-p028: USB gadget bound (adb)\n");
-			for (;;)
-				waitpid(-1, NULL, 0), sleep(1);
+			for (;;) {
+				if (waitpid(-1, NULL, 0) < 0 && errno == ECHILD)
+					sleep(60);
+			}
 		}
 		log_msg("gkiw-p028: USB gadget bound (acm fallback)\n");
 	}

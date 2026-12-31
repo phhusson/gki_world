@@ -44,6 +44,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -790,6 +791,104 @@ static const char *tcp_control_path(void)
 	return (p && *p) ? p : TCP_CONTROL_PATH;
 }
 
+static volatile sig_atomic_t tcp_recheck;
+static int tcp_inotify_fd = -1;
+static int sig_pipe[2] = { -1, -1 };
+
+static void wake_sig_pipe(void)
+{
+	if (sig_pipe[1] >= 0) {
+		char b = 1;
+		ssize_t r = write(sig_pipe[1], &b, 1);
+		(void)r;
+	}
+}
+
+static void tcp_recheck_sig(int sig)
+{
+	(void)sig;
+	tcp_recheck = 1;
+	wake_sig_pipe();
+}
+
+static void child_exit_sig(int sig)
+{
+	(void)sig;
+	wake_sig_pipe();
+}
+
+static void tcp_pid_path(char *buf, size_t sz)
+{
+	snprintf(buf, sz, "%s.pid", tcp_control_path());
+}
+
+static void tcp_write_pid(void)
+{
+	char path[160], buf[32];
+	int fd, n;
+
+	mkdir("/run", 0755);
+	tcp_pid_path(path, sizeof(path));
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0)
+		return;
+	n = snprintf(buf, sizeof(buf), "%d\n", (int)getpid());
+	if (write(fd, buf, (size_t)n) < 0) {
+		/* best-effort */
+	}
+	close(fd);
+}
+
+static void tcp_notify_daemon(void)
+{
+	char path[160], buf[32];
+	ssize_t n;
+	long pid;
+	int fd;
+
+	tcp_pid_path(path, sizeof(path));
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return;
+	buf[n] = '\0';
+	pid = strtol(buf, NULL, 10);
+	if (pid > 1)
+		kill((pid_t)pid, SIGUSR2);
+}
+
+static void tcp_init_inotify(void)
+{
+	char dir[160];
+	const char *path = tcp_control_path();
+	const char *slash = strrchr(path, '/');
+	int fd;
+
+	fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	if (fd < 0)
+		return;
+	if (slash && slash > path) {
+		size_t len = (size_t)(slash - path);
+
+		if (len >= sizeof(dir))
+			len = sizeof(dir) - 1;
+		memcpy(dir, path, len);
+		dir[len] = '\0';
+	} else {
+		strcpy(dir, ".");
+	}
+	mkdir(dir, 0755);
+	if (inotify_add_watch(fd, dir, IN_MOVED_TO | IN_CLOSE_WRITE |
+				       IN_CREATE | IN_DELETE) < 0) {
+		close(fd);
+		return;
+	}
+	tcp_inotify_fd = fd;
+}
+
 static int tcp_desired_port(void)
 {
 	int p;
@@ -828,6 +927,8 @@ static void tcp_write_control_port(int port)
 	close(fd);
 	if (rename(tmp, path))
 		logmsg("tcp: rename %s: %s\n", path, strerror(errno));
+	else
+		tcp_notify_daemon();
 }
 
 static int tcp_open_listener(int port)
@@ -864,15 +965,19 @@ static void tcp_update_listener(void)
 {
 	static time_t last_check;
 	time_t now = time(NULL);
+	bool force = tcp_recheck != 0;
 	int want, nfd;
 
-	if (now == last_check)
+	tcp_recheck = 0;
+	if (!force && now == last_check && (!tcp_retry_at || now < tcp_retry_at))
 		return;
 	last_check = now;
 	want = tcp_desired_port();
-	if (want == tcp_bound_port)
+	if (want == tcp_bound_port) {
+		tcp_retry_at = 0;
 		return;
-	if (now < tcp_retry_at)
+	}
+	if (!force && now < tcp_retry_at)
 		return;
 	if (want <= 0) {
 		if (tcp_client_fd >= 0)
@@ -881,6 +986,7 @@ static void tcp_update_listener(void)
 			close(tcp_listen_fd);
 		tcp_listen_fd = -1;
 		tcp_bound_port = 0;
+		tcp_retry_at = 0;
 		logmsg("tcp: listener disabled\n");
 		return;
 	}
@@ -894,6 +1000,7 @@ static void tcp_update_listener(void)
 		close(tcp_listen_fd);
 	tcp_listen_fd = nfd;
 	tcp_bound_port = want;
+	tcp_retry_at = 0;
 }
 
 static void tcp_accept_clients(void)
@@ -2232,6 +2339,8 @@ int main(int argc, char **argv)
 	 * watchdog thread sends it when the packet deadline passes.
 	 * Must be installed before the watchdog thread starts. */
 	ep_wr_main_thread = pthread_self();
+	if (pipe2(sig_pipe, O_NONBLOCK | O_CLOEXEC) < 0)
+		sig_pipe[0] = sig_pipe[1] = -1;
 	{
 		struct sigaction sa;
 		sigset_t set;
@@ -2241,8 +2350,14 @@ int main(int argc, char **argv)
 		sigemptyset(&sa.sa_mask);
 		sa.sa_flags = 0;	/* no SA_RESTART: break syscalls */
 		sigaction(SIGUSR1, &sa, NULL);
+		sa.sa_handler = tcp_recheck_sig;
+		sigaction(SIGUSR2, &sa, NULL);
+		sa.sa_handler = child_exit_sig;
+		sigaction(SIGCHLD, &sa, NULL);
 		sigemptyset(&set);
 		sigaddset(&set, SIGUSR1);
+		sigaddset(&set, SIGUSR2);
+		sigaddset(&set, SIGCHLD);
 		pthread_sigmask(SIG_UNBLOCK, &set, NULL);
 	}
 	{
@@ -2273,6 +2388,9 @@ int main(int argc, char **argv)
 		ext_fds = true;
 		enabled = false;
 		ep0_fd = ep_out_fd = ep_in_fd = -1;
+		tcp_write_pid();
+		tcp_init_inotify();
+		tcp_recheck = 1;
 		tcp_update_listener();
 		logmsg("ready tcp (serial=%s)\n",
 		       getenv("GKIW_ADBD_SERIAL") ?
@@ -2344,9 +2462,10 @@ int main(int argc, char **argv)
 	}
 
 	for (;;) {
-		struct pollfd pfds[4 + MAX_SERVICES * 3];
+		struct pollfd pfds[6 + MAX_SERVICES * 3];
 		struct service *svcmap[sizeof(pfds) / sizeof(pfds[0])];
 		int nfds = 0, pfd_ep0 = -1, pfd_epout = -1, pfd_listen = -1;
+		int pfd_inotify = -1, pfd_sig = -1;
 		int ret, j;
 
 		memset(svcmap, 0, sizeof(svcmap));
@@ -2385,6 +2504,18 @@ int main(int argc, char **argv)
 			pfds[nfds].events = POLLIN;
 			pfd_listen = nfds++;
 			pfds[pfd_listen].revents = 0;
+		}
+		if (tcp_mode && tcp_inotify_fd >= 0) {
+			pfds[nfds].fd = tcp_inotify_fd;
+			pfds[nfds].events = POLLIN;
+			pfd_inotify = nfds++;
+			pfds[pfd_inotify].revents = 0;
+		}
+		if (sig_pipe[0] >= 0) {
+			pfds[nfds].fd = sig_pipe[0];
+			pfds[nfds].events = POLLIN;
+			pfd_sig = nfds++;
+			pfds[pfd_sig].revents = 0;
 		}
 
 		if (enabled && (ext_fds ? ep_out_fd >= 0 : ep_pipe[0] >= 0)) {
@@ -2427,20 +2558,34 @@ int main(int argc, char **argv)
 			}
 		}
 
-		/* Avoid idle 10 Hz timer wakeups: TCP mode still checks
-		 * tcp_control_path() once per second, USB mode only
-		 * needs a 1 s tick while waiting for CNXN, and a short
-		 * poll only while a service is at EOF waiting to be
-		 * reaped. */
+		/* Sleep indefinitely when idle: USB wakes on ep0/ep_pipe/
+		 * service fds/SIGCHLD; TCP wakes on listen/client/inotify/
+		 * SIGUSR2 (or a slow 30 s fallback if CONFIG_INOTIFY_USER is
+		 * unavailable).  Short timeouts apply only while waiting for
+		 * CNXN, retrying a failed bind, or reaping an EOF child. */
 		{
-			int poll_ms = (tcp_mode || (enabled && !got_cnx)) ?
-				      1000 : 5000;
+			int poll_ms = -1;
+
+			if (enabled && !got_cnx)
+				poll_ms = 1000;
+			else if (!tcp_mode && enabled && !ext_fds &&
+				 (ep_out_fd < 0 || ep_in_fd < 0))
+				poll_ms = 1000;
+			else if (tcp_mode && tcp_retry_at > 0)
+				poll_ms = 5000;
+			else if (tcp_mode && tcp_inotify_fd < 0)
+				poll_ms = 30000;
 
 			for (i = 0; i < MAX_SERVICES; i++) {
-				if (services[i].used && services[i].pid > 0 &&
-				    services[i].out_eof) {
-					poll_ms = 50;
+				if (!services[i].used || services[i].kind == SVC_SYNC)
+					continue;
+				if (services[i].child_exited) {
+					poll_ms = 0;
 					break;
+				}
+				if (services[i].pid > 0 &&
+				    (services[i].out_eof || services[i].err_eof)) {
+					poll_ms = 50;
 				}
 			}
 			ret = poll(pfds, nfds, poll_ms);
@@ -2450,6 +2595,26 @@ int main(int argc, char **argv)
 				continue;
 			logmsg("poll: %s\n", strerror(errno));
 			continue;
+		}
+
+		/* Signal wakeup pipe (SIGCHLD / SIGUSR2) */
+		if (pfd_sig >= 0 && (pfds[pfd_sig].revents & POLLIN)) {
+			char sbuf[64];
+
+			while (read(sig_pipe[0], sbuf, sizeof(sbuf)) > 0) {
+				/* drain */
+			}
+		}
+
+		/* TCP control-file watch */
+		if (pfd_inotify >= 0 &&
+		    (pfds[pfd_inotify].revents & POLLIN)) {
+			char ibuf[512];
+
+			while (read(tcp_inotify_fd, ibuf, sizeof(ibuf)) > 0) {
+				/* drain */
+			}
+			tcp_recheck = 1;
 		}
 
 		/* TCP listener */
