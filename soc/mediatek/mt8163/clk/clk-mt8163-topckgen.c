@@ -164,6 +164,12 @@ static const struct mtk_mux top_muxes[] = {
 };
 
 static const struct mtk_clk_desc top_desc = {
+	/*
+	 * Reserve space up to CLK_TOP_NR_CLK (sparse IDs in top_divs/top_muxes):
+	 * mtk_clk_simple_probe() sums all num_* fields, and only accesses
+	 * mcd->clks when non-NULL.
+	 */
+	.num_clks = CLK_TOP_NR_CLK,
 	.factor_clks = top_divs,
 	.num_factor_clks = ARRAY_SIZE(top_divs),
 	.mux_clks = top_muxes,
