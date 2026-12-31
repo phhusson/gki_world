@@ -1,0 +1,64 @@
+From: Antigravity <antigravity@local>
+Subject: [PATCH] crypto: rockchip: wire rk_crypto_v2 into Kconfig and Kbuild
+
+Wire the shared Rockchip Crypto v2 accelerator & TRNG driver
+(global/drivers/crypto/rockchip-crypto-v2/rk_crypto_v2.c) into
+drivers/crypto/Kconfig and drivers/crypto/rockchip/Makefile.
+
+diff --git a/drivers/crypto/Kconfig b/drivers/crypto/Kconfig
+index b8c379d80..ab35fce1b 100644
+--- a/drivers/crypto/Kconfig
++++ b/drivers/crypto/Kconfig
+@@ -715,6 +715,31 @@ config CRYPTO_DEV_ROCKCHIP_DEBUG
+ 	  This will create /sys/kernel/debug/rk3288_crypto/stats for displaying
+ 	  the number of requests per algorithm and other internal stats.
+ 
++config CRYPTO_DEV_ROCKCHIP_V2
++	tristate "Rockchip Crypto v2 accelerator & TRNG driver (PX30/RK3326)"
++	depends on OF && ARCH_ROCKCHIP
++	depends on PM
++	select CRYPTO_ECB
++	select CRYPTO_CBC
++	select CRYPTO_CTR
++	select CRYPTO_XTS
++	select CRYPTO_DES
++	select CRYPTO_AES
++	select CRYPTO_ENGINE
++	select CRYPTO_LIB_DES
++	select CRYPTO_MD5
++	select CRYPTO_SHA1
++	select CRYPTO_SHA256
++	select CRYPTO_SHA512
++	select CRYPTO_HASH
++	select CRYPTO_SKCIPHER
++	select HW_RANDOM
++	help
++	  Hardware cryptographic accelerator and TRNG driver for Rockchip
++	  Crypto v2 (PX30/RK3326), supporting AES (ECB/CBC/CTR/XTS),
++	  DES/3DES (ECB/CBC), MD5/SHA1/SHA224/SHA256/SHA384/SHA512, and
++	  the integrated 256-bit oscillator-ring TRNG.
++
+ config CRYPTO_DEV_TEGRA
+ 	tristate "Enable Tegra Security Engine"
+ 	depends on TEGRA_HOST1X
+diff --git a/drivers/crypto/Makefile b/drivers/crypto/Makefile
+index 170e10b18..89fe01349 100644
+--- a/drivers/crypto/Makefile
++++ b/drivers/crypto/Makefile
+@@ -30,6 +30,7 @@ obj-$(CONFIG_CRYPTO_DEV_PPC4XX) += amcc/
+ obj-$(CONFIG_CRYPTO_DEV_QCE) += qce/
+ obj-$(CONFIG_CRYPTO_DEV_QCOM_RNG) += qcom-rng.o
+ obj-$(CONFIG_CRYPTO_DEV_ROCKCHIP) += rockchip/
++obj-$(CONFIG_CRYPTO_DEV_ROCKCHIP_V2) += rockchip/
+ obj-$(CONFIG_CRYPTO_DEV_S5P) += s5p-sss.o
+ obj-$(CONFIG_CRYPTO_DEV_SA2UL) += sa2ul.o
+ obj-$(CONFIG_CRYPTO_DEV_SAHARA) += sahara.o
+diff --git a/drivers/crypto/rockchip/Makefile b/drivers/crypto/rockchip/Makefile
+index 785277aca..d3ef8874a 100644
+--- a/drivers/crypto/rockchip/Makefile
++++ b/drivers/crypto/rockchip/Makefile
+@@ -3,3 +3,4 @@ obj-$(CONFIG_CRYPTO_DEV_ROCKCHIP) += rk_crypto.o
+ rk_crypto-objs := rk3288_crypto.o \
+ 		  rk3288_crypto_skcipher.o \
+ 		  rk3288_crypto_ahash.o
++obj-$(CONFIG_CRYPTO_DEV_ROCKCHIP_V2) += rk_crypto_v2.o

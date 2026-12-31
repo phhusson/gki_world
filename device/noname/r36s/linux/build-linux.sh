@@ -44,6 +44,10 @@ fi
 
 KBUILD="make -C $KERNEL ARCH=arm64 CROSS_COMPILE=$CROSS_COMPILE"
 
+# Sync shared standalone drivers from global/drivers/.
+cp "$ROOT/global/drivers/crypto/rockchip-crypto-v2/rk_crypto_v2.c" \
+	"$KERNEL/drivers/crypto/rockchip/rk_crypto_v2.c"
+
 # Install board DTS into kernel tree.
 DTS_DIR=$KERNEL/arch/arm64/boot/dts/rockchip
 cp "$DEV/linux/board.dts" "$DTS_DIR/rk3326-noname-r36s.dts"

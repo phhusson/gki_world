@@ -25,6 +25,11 @@ Mainline Linux `6.18.67` bringup on the R36S handheld game console (Rockchip RK3
   - Verified live on Debian 13 (GStreamer `1.26.2`: `v4l2slh264dec ! v4l2convert output-io-mode=dmabuf-import capture-io-mode=dmabuf ! video/x-raw,width=640,height=480,format=BGRx ! kmssink`):
     - Pure Hantro `1280×720` H.264 High decode: **175.4 FPS** (480 frames in 2.74 s).
     - Full zero-copy `1280×720` H.264 → RGA2 `640×480 BGRx` → KMS: **60 fps** synced at **~4.4% CPU** with zero warnings, and **109.7 FPS** unlocked (480/480 Hantro VDPU IRQs + 480/480 RGA2 IRQs, VPU/RGA auto-suspend to `off-0` when idle).
+- **Hardware Crypto v2 & TRNG (`ff0b0000.crypto`)**:
+  - Shared driver [global/drivers/crypto/rockchip-crypto-v2/rk_crypto_v2.c](../../../global/drivers/crypto/rockchip-crypto-v2/rk_crypto_v2.c) (wired via [0005-crypto-rockchip-wire-rk-crypto-v2.patch](linux/patches/0005-crypto-rockchip-wire-rk-crypto-v2.patch)), IRQ-driven LLI DMA engine + runtime PM autosuspend (all 4 crypto clocks gate `suspended` when idle).
+  - **TRNG (`/dev/hwrng`, `px30-trng`, quality `900`)**: integrated 256-bit oscillator ring at `+0x0400`.
+  - **14 hardware algorithms** — 8 skciphers (`ecb/cbc/ctr/xts(aes)`, `ecb/cbc(des)`, `ecb/cbc(des3_ede)`) and 6 hashes (`md5`, `sha1`, `sha224`, `sha256`, `sha384`, `sha512`) — **14/14 passed** Linux `6.18` `CONFIG_CRYPTO_SELFTESTS_FULL` fuzzing (**17,110 hardware IRQs**, 0 warnings), with `CONFIG_CRYPTO_SELFTESTS=y` active at boot.
+  - Measured `AF_ALG` hardware throughput on silicon: **SHA-1 265 MB/s**, **SHA-256 250 MB/s**, **MD5 103 MB/s**, **SHA-512 62 MB/s**, **AES-128 ECB/CBC/CTR ~31–32 MB/s**.
 - **Thermal, DVFS & Cooling Zones**:
   - `&tsadc` (`thermal_zone0` `soc-thermal`, `thermal_zone1` `gpu-thermal`), CPUfreq `policy0` (`schedutil`, 7 OPPs `408..1296 MHz` on `vdd_arm` `950..1350 mV`), and passive cooling bindings (`cpufreq-cpu0` + `devfreq-ff400000.gpu`) live-verified via thermal emulation.
 - **Power Management (CPUidle, Suspend-to-RAM, Battery/Charger, Poweroff)**:
