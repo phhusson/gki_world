@@ -1,0 +1,181 @@
+diff --git a/drivers/input/touchscreen/edt-ft5x06.c b/drivers/input/touchscreen/edt-ft5x06.c
+index 4efdb467b..01c4eaa57 100644
+--- a/drivers/input/touchscreen/edt-ft5x06.c
++++ b/drivers/input/touchscreen/edt-ft5x06.c
+@@ -33,6 +33,7 @@
+ #include <linux/uaccess.h>
+ 
+ #include <linux/unaligned.h>
++#include <drm/drm_panel.h>
+ 
+ #define WORK_REGISTER_THRESHOLD		0x00
+ #define WORK_REGISTER_REPORT_RATE	0x08
+@@ -126,6 +127,10 @@ struct edt_ft5x06_ts_data {
+ 
+ 	struct mutex mutex;
+ 	bool factory_mode;
++	bool suspended;
++	bool is_panel_follower;
++	bool panel_prepared;
++	struct drm_panel_follower panel_follower;
+ 	enum edt_pmode suspend_mode;
+ 	int threshold;
+ 	int gain;
+@@ -1132,10 +1137,43 @@ static void edt_ft5x06_disable_regulators(void *arg)
+ {
+ 	struct edt_ft5x06_ts_data *data = arg;
+ 
++	if (data->suspended && data->suspend_mode == EDT_PMODE_POWEROFF)
++		return;
++
+ 	regulator_disable(data->vcc);
+ 	regulator_disable(data->iovcc);
+ }
+ 
++static int edt_ft5x06_ts_suspend_locked(struct edt_ft5x06_ts_data *tsdata);
++static int edt_ft5x06_ts_resume_locked(struct edt_ft5x06_ts_data *tsdata);
++
++#if IS_REACHABLE(CONFIG_DRM_PANEL)
++static int edt_ft5x06_panel_prepared(struct drm_panel_follower *follower)
++{
++	struct edt_ft5x06_ts_data *tsdata =
++		container_of(follower, struct edt_ft5x06_ts_data, panel_follower);
++
++	guard(mutex)(&tsdata->mutex);
++	tsdata->panel_prepared = true;
++	return edt_ft5x06_ts_resume_locked(tsdata);
++}
++
++static int edt_ft5x06_panel_unpreparing(struct drm_panel_follower *follower)
++{
++	struct edt_ft5x06_ts_data *tsdata =
++		container_of(follower, struct edt_ft5x06_ts_data, panel_follower);
++
++	guard(mutex)(&tsdata->mutex);
++	tsdata->panel_prepared = false;
++	return edt_ft5x06_ts_suspend_locked(tsdata);
++}
++
++static const struct drm_panel_follower_funcs edt_ft5x06_panel_follower_funcs = {
++	.panel_prepared = edt_ft5x06_panel_prepared,
++	.panel_unpreparing = edt_ft5x06_panel_unpreparing,
++};
++#endif
++
+ static int edt_ft5x06_ts_probe(struct i2c_client *client)
+ {
+ 	const struct i2c_device_id *id = i2c_client_get_device_id(client);
+@@ -1348,6 +1386,21 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
+ 	if (error)
+ 		return error;
+ 
++#if IS_REACHABLE(CONFIG_DRM_PANEL)
++	if (drm_is_panel_follower(&client->dev)) {
++		tsdata->is_panel_follower = true;
++		tsdata->panel_follower.funcs = &edt_ft5x06_panel_follower_funcs;
++		error = devm_drm_panel_add_follower(&client->dev,
++						    &tsdata->panel_follower);
++		if (error)
++			return error;
++
++		guard(mutex)(&tsdata->mutex);
++		if (!tsdata->panel_prepared)
++			edt_ft5x06_ts_suspend_locked(tsdata);
++	}
++#endif
++
+ 	edt_ft5x06_ts_prepare_debugfs(tsdata);
+ 
+ 	dev_dbg(&client->dev,
+@@ -1366,17 +1419,13 @@ static void edt_ft5x06_ts_remove(struct i2c_client *client)
+ 	edt_ft5x06_ts_teardown_debugfs(tsdata);
+ }
+ 
+-static int edt_ft5x06_ts_suspend(struct device *dev)
++static int edt_ft5x06_ts_suspend_locked(struct edt_ft5x06_ts_data *tsdata)
+ {
+-	struct i2c_client *client = to_i2c_client(dev);
+-	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
++	struct device *dev = &tsdata->client->dev;
+ 	struct gpio_desc *reset_gpio = tsdata->reset_gpio;
+ 	int ret;
+ 
+-	if (device_may_wakeup(dev))
+-		return 0;
+-
+-	if (tsdata->suspend_mode == EDT_PMODE_NOT_SUPPORTED)
++	if (tsdata->suspended || tsdata->suspend_mode == EDT_PMODE_NOT_SUPPORTED)
+ 		return 0;
+ 
+ 	/* Enter hibernate mode. */
+@@ -1385,8 +1434,10 @@ static int edt_ft5x06_ts_suspend(struct device *dev)
+ 	if (ret)
+ 		dev_warn(dev, "Failed to set hibernate mode\n");
+ 
+-	if (tsdata->suspend_mode == EDT_PMODE_HIBERNATE)
++	if (tsdata->suspend_mode == EDT_PMODE_HIBERNATE) {
++		tsdata->suspended = true;
+ 		return 0;
++	}
+ 
+ 	/*
+ 	 * Power-off according the datasheet. Cut the power may leaf the irq
+@@ -1406,19 +1457,16 @@ static int edt_ft5x06_ts_suspend(struct device *dev)
+ 	if (ret)
+ 		dev_warn(dev, "Failed to disable iovcc\n");
+ 
++	tsdata->suspended = true;
+ 	return 0;
+ }
+ 
+-static int edt_ft5x06_ts_resume(struct device *dev)
++static int edt_ft5x06_ts_resume_locked(struct edt_ft5x06_ts_data *tsdata)
+ {
+-	struct i2c_client *client = to_i2c_client(dev);
+-	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
++	struct device *dev = &tsdata->client->dev;
+ 	int ret = 0;
+ 
+-	if (device_may_wakeup(dev))
+-		return 0;
+-
+-	if (tsdata->suspend_mode == EDT_PMODE_NOT_SUPPORTED)
++	if (!tsdata->suspended || tsdata->suspend_mode == EDT_PMODE_NOT_SUPPORTED)
+ 		return 0;
+ 
+ 	if (tsdata->suspend_mode == EDT_PMODE_POWEROFF) {
+@@ -1468,9 +1516,34 @@ static int edt_ft5x06_ts_resume(struct device *dev)
+ 		gpiod_set_value_cansleep(wake_gpio, 1);
+ 	}
+ 
++	tsdata->suspended = false;
+ 	return ret;
+ }
+ 
++static int edt_ft5x06_ts_suspend(struct device *dev)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
++
++	if (device_may_wakeup(dev) || tsdata->is_panel_follower)
++		return 0;
++
++	guard(mutex)(&tsdata->mutex);
++	return edt_ft5x06_ts_suspend_locked(tsdata);
++}
++
++static int edt_ft5x06_ts_resume(struct device *dev)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
++
++	if (device_may_wakeup(dev) || tsdata->is_panel_follower)
++		return 0;
++
++	guard(mutex)(&tsdata->mutex);
++	return edt_ft5x06_ts_resume_locked(tsdata);
++}
++
+ static DEFINE_SIMPLE_DEV_PM_OPS(edt_ft5x06_ts_pm_ops,
+ 				edt_ft5x06_ts_suspend, edt_ft5x06_ts_resume);
+ 
