@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <linux/gpio.h>
 #include <linux/types.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -90,6 +91,36 @@ static int list_fids(struct qsee_tee_session *s)
 	return ret;
 }
 
+static int wait_irq(int fd, int timeout_ms)
+{
+	struct gpio_v2_line_event ev;
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+
+	/* If the line is already asserted, drain any stale event and return. */
+	if (get_irq(fd) > 0) {
+		while (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN))
+			if (read(fd, &ev, sizeof(ev)) <= 0)
+				break;
+		return 1;
+	}
+
+	if (poll(&pfd, 1, timeout_ms) > 0 && (pfd.revents & POLLIN)) {
+		if (read(fd, &ev, sizeof(ev)) > 0)
+			return 1;
+	}
+	return get_irq(fd) > 0;
+}
+
+static void drain_irq(int fd)
+{
+	struct gpio_v2_line_event ev;
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+
+	while (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN))
+		if (read(fd, &ev, sizeof(ev)) <= 0)
+			break;
+}
+
 static int capture_and_preprocess(struct qsee_tee_session *s, int irq,
 				  uint32_t min_area, uint32_t min_qua,
 				  uint32_t *out_area, uint32_t *out_qua,
@@ -97,21 +128,22 @@ static int capture_and_preprocess(struct qsee_tee_session *s, int irq,
 {
 	uint32_t req[16] = {0}, rsp[16] = {0};
 	uint32_t dacp = 0x7b;
-	int w;
 
+	drain_irq(irq);
 	req[0] = 1; req[1] = 0xca; req[3] = dacp;
 	qsend(s, req, 64, rsp, 64);
-	for (w = 0; w < 20 && get_irq(irq) == 0; w++) usleep(5000);
+	wait_irq(irq, 100);
 
 	memset(req, 0, sizeof(req)); memset(rsp, 0, sizeof(rsp));
 	req[0] = 1; req[1] = 0xd1; req[3] = 1; req[4] = dacp; req[6] = 1;
 	if (qsend(s, req, 64, rsp, 64) < 0) return -1;
 	uint32_t new_dacp = rsp[5] ? rsp[5] : dacp;
 
+	drain_irq(irq);
 	memset(req, 0, sizeof(req)); memset(rsp, 0, sizeof(rsp));
 	req[0] = 1; req[1] = 0xca; req[3] = new_dacp;
 	qsend(s, req, 64, rsp, 64);
-	for (w = 0; w < 20 && get_irq(irq) == 0; w++) usleep(5000);
+	wait_irq(irq, 100);
 
 	memset(req, 0, sizeof(req)); memset(rsp, 0, sizeof(rsp));
 	req[0] = 1; req[1] = 0xd1; req[3] = 0; req[4] = new_dacp; req[6] = 1;
@@ -140,7 +172,7 @@ int main(int argc, char **argv)
 	int gfd = open("/dev/gpiochip0", O_RDWR);
 	int pwr = req_line(gfd, 25, GPIO_V2_LINE_FLAG_OUTPUT, 1, "btl_pwr");
 	int rst = req_line(gfd, 7, GPIO_V2_LINE_FLAG_OUTPUT, 0, "btl_rst");
-	int irq = req_line(gfd, 126, GPIO_V2_LINE_FLAG_INPUT, 0, "btl_irq");
+	int irq = req_line(gfd, 126, GPIO_V2_LINE_FLAG_INPUT | GPIO_V2_LINE_FLAG_EDGE_RISING, 0, "btl_irq");
 	if (pwr < 0 || rst < 0 || irq < 0) return 1;
 
 	usleep(20000);
