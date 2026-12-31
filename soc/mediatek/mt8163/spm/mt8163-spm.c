@@ -20,6 +20,7 @@
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/psci.h>
 #include <linux/seq_file.h>
@@ -563,9 +564,21 @@ static int mt8163_spm_probe(struct platform_device *pdev)
 	if (ret)
 		dev_warn(&pdev->dev, "dma_coerce_mask failed (%d)\n", ret);
 
-	spm->base = devm_platform_ioremap_resource(pdev, 0);
-	if (IS_ERR(spm->base))
-		return PTR_ERR(spm->base);
+	if (platform_get_resource(pdev, IORESOURCE_MEM, 0)) {
+		spm->base = devm_platform_ioremap_resource(pdev, 0);
+		if (IS_ERR(spm->base))
+			return PTR_ERR(spm->base);
+	} else {
+		struct resource res;
+
+		ret = of_address_to_resource(pdev->dev.of_node->parent, 0, &res);
+		if (ret)
+			return ret;
+		spm->base = devm_ioremap(&pdev->dev, res.start,
+					 resource_size(&res));
+		if (!spm->base)
+			return -ENOMEM;
+	}
 
 	spm->wdt_base = devm_ioremap(&pdev->dev, MT8163_TOPRGU_BASE,
 				     MT8163_TOPRGU_SIZE);

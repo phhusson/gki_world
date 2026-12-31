@@ -11,6 +11,7 @@
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/phy/phy.h>
+#include <dt-bindings/power/mt8163-power.h>
 
 / {
 	compatible = "mediatek,mt8163";
@@ -175,13 +176,75 @@
 			reg = <0x0 0x10005000 0x0 0x1000>;
 		};
 
-		spm: spm@10006000 {
-			compatible = "mediatek,mt8163-spm";
+		scpsys: syscon@10006000 {
+			compatible = "syscon", "simple-mfd";
 			reg = <0x0 0x10006000 0x0 0x1000>;
-			clocks = <&topckgen CLK_TOP_SCP_SEL>;
-			clock-names = "scp";
-			interrupt-parent = <&sysirq>;
-			interrupts = <GIC_SPI 163 IRQ_TYPE_LEVEL_LOW>;
+
+			spm_power: power-controller {
+				compatible = "mediatek,mt8163-power-controller";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				#power-domain-cells = <1>;
+
+				power-domain@MT8163_POWER_DOMAIN_MM {
+					reg = <MT8163_POWER_DOMAIN_MM>;
+					clocks = <&topckgen CLK_TOP_MM_SEL>;
+					clock-names = "mm";
+					#address-cells = <1>;
+					#size-cells = <0>;
+					#power-domain-cells = <1>;
+					mediatek,infracfg = <&infracfg>;
+
+					power-domain@MT8163_POWER_DOMAIN_ISP {
+						reg = <MT8163_POWER_DOMAIN_ISP>;
+						clocks = <&topckgen CLK_TOP_MM_SEL>;
+						clock-names = "mm";
+						#power-domain-cells = <0>;
+					};
+				};
+
+				power-domain@MT8163_POWER_DOMAIN_VDEC {
+					reg = <MT8163_POWER_DOMAIN_VDEC>;
+					clocks = <&topckgen CLK_TOP_MM_SEL>;
+					clock-names = "mm";
+					#power-domain-cells = <0>;
+				};
+
+				power-domain@MT8163_POWER_DOMAIN_VENC {
+					reg = <MT8163_POWER_DOMAIN_VENC>;
+					clocks = <&topckgen CLK_TOP_MM_SEL>;
+					clock-names = "mm";
+					#power-domain-cells = <0>;
+				};
+
+				power-domain@MT8163_POWER_DOMAIN_AUDIO {
+					reg = <MT8163_POWER_DOMAIN_AUDIO>;
+					#power-domain-cells = <0>;
+				};
+
+				power-domain@MT8163_POWER_DOMAIN_MFG_ASYNC {
+					reg = <MT8163_POWER_DOMAIN_MFG_ASYNC>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+					#power-domain-cells = <1>;
+					mediatek,infracfg = <&infracfg>;
+
+					power-domain@MT8163_POWER_DOMAIN_MFG {
+						reg = <MT8163_POWER_DOMAIN_MFG>;
+						clocks = <&topckgen CLK_TOP_MFG_SEL>;
+						clock-names = "mfg";
+						#power-domain-cells = <0>;
+					};
+				};
+			};
+
+			spm: spm {
+				compatible = "mediatek,mt8163-spm";
+				clocks = <&topckgen CLK_TOP_SCP_SEL>;
+				clock-names = "scp";
+				interrupt-parent = <&sysirq>;
+				interrupts = <GIC_SPI 163 IRQ_TYPE_LEVEL_LOW>;
+			};
 		};
 
 		pio: pinctrl@10005000 {
@@ -618,6 +681,7 @@
 				 <&topckgen CLK_TOP_AUDIO_SEL>,
 				 <&topckgen CLK_TOP_AUD_INTBUS_SEL>;
 			clock-names = "infra_audio", "audio_sel", "aud_intbus_sel";
+			power-domains = <&spm_power MT8163_POWER_DOMAIN_AUDIO>;
 			status = "disabled";
 		};
 
@@ -677,6 +741,7 @@
 			interrupt-names = "job", "mmu", "gpu";
 			clocks = <&topckgen CLK_TOP_MFG_SEL>;
 			clock-names = "core";
+			power-domains = <&spm_power MT8163_POWER_DOMAIN_MFG>;
 			status = "disabled";
 		};
 
@@ -684,6 +749,7 @@
 			compatible = "mediatek,mt8163-mmsys", "syscon";
 			reg = <0x0 0x14000000 0x0 0x1000>;
 			#clock-cells = <1>;
+			power-domains = <&spm_power MT8163_POWER_DOMAIN_MM>;
 			status = "disabled";
 		};
 
@@ -693,6 +759,7 @@
 			interrupt-parent = <&sysirq>;
 			interrupts = <GIC_SPI 184 IRQ_TYPE_LEVEL_LOW>;
 			clocks = <&mmsys CLK_MM_DISP_OVL0>;
+			power-domains = <&spm_power MT8163_POWER_DOMAIN_MM>;
 			status = "disabled";
 		};
 
@@ -702,6 +769,7 @@
 			interrupt-parent = <&sysirq>;
 			interrupts = <GIC_SPI 186 IRQ_TYPE_LEVEL_LOW>;
 			clocks = <&mmsys CLK_MM_DISP_RDMA0>;
+			power-domains = <&spm_power MT8163_POWER_DOMAIN_MM>;
 			status = "disabled";
 		};
 

@@ -541,9 +541,13 @@ static int mt8163_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 	cam->active_port = port;
 	mutex_unlock(&cam->hw_lock);
 
-	ret = clk_prepare_enable(cam->clk_cam_mdp);
+	ret = pm_runtime_resume_and_get(cam->dev);
 	if (ret)
 		goto err_release_port;
+
+	ret = clk_prepare_enable(cam->clk_cam_mdp);
+	if (ret)
+		goto err_pm;
 
 	/* Init CSI/SENINF before enabling sensor streaming */
 	mt8163_cam_init_csi(cam, port->id, port->lanes);
@@ -571,6 +575,8 @@ static int mt8163_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 
 err_clk:
 	clk_disable_unprepare(cam->clk_cam_mdp);
+err_pm:
+	pm_runtime_put(cam->dev);
 err_release_port:
 	mutex_lock(&cam->hw_lock);
 	if (cam->active_port == port)
@@ -595,6 +601,7 @@ static void mt8163_vb2_stop_streaming(struct vb2_queue *q)
 
 	v4l2_subdev_call(port->sd, video, s_stream, 0);
 	clk_disable_unprepare(cam->clk_cam_mdp);
+	pm_runtime_put(cam->dev);
 
 	mt8163_return_all_bufs(port, VB2_BUF_STATE_ERROR);
 
@@ -975,6 +982,15 @@ static int mt8163_cam_probe(struct platform_device *pdev)
 		return cam->irq;
 
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+
+	/*
+	 * Enable runtime PM before registering cmmclk so CCF automatically
+	 * powers on the ISP domain around cmmclk prepare/unprepare without
+	 * lock-ordering hazards against clk_prepare_lock.
+	 */
+	ret = devm_pm_runtime_enable(&pdev->dev);
 	if (ret)
 		return ret;
 

@@ -21,6 +21,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
@@ -708,6 +709,10 @@ static int mt8163_pcm_open(struct snd_pcm_substream *substream)
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	int ret;
 
+	ret = pm_runtime_resume_and_get(aud->dev);
+	if (ret < 0)
+		return ret;
+
 	if (!aud->pmic)
 		aud->pmic = mt8163_audio_find_pmic();
 
@@ -722,9 +727,16 @@ static int mt8163_pcm_open(struct snd_pcm_substream *substream)
 	ret = snd_pcm_hw_constraint_step(runtime, 0,
 					 SNDRV_PCM_HW_PARAM_BUFFER_BYTES, 64);
 	if (ret < 0)
-		return ret;
-	return snd_pcm_hw_constraint_step(runtime, 0,
-					  SNDRV_PCM_HW_PARAM_PERIOD_BYTES, 64);
+		goto err_pm;
+	ret = snd_pcm_hw_constraint_step(runtime, 0,
+					 SNDRV_PCM_HW_PARAM_PERIOD_BYTES, 64);
+	if (ret < 0)
+		goto err_pm;
+	return 0;
+
+err_pm:
+	pm_runtime_put(aud->dev);
+	return ret;
 }
 
 static int mt8163_pcm_close(struct snd_pcm_substream *substream)
@@ -738,6 +750,7 @@ static int mt8163_pcm_close(struct snd_pcm_substream *substream)
 		mt8163_ul_teardown(aud);
 		aud->ul_substream = NULL;
 	}
+	pm_runtime_put(aud->dev);
 	return 0;
 }
 
@@ -1273,13 +1286,24 @@ static int mt8163_audio_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_intbus;
 
-	ret = mt8163_audio_spm_power_on(aud);
+	if (!dev->pm_domain) {
+		ret = mt8163_audio_spm_power_on(aud);
+		if (ret)
+			goto err_intbus;
+	}
+
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		goto err_intbus;
+
+	ret = pm_runtime_resume_and_get(dev);
 	if (ret)
 		goto err_intbus;
 
 	writel(0x00004000, aud->afe + AUDIO_TOP_CON0);
 	writel(0, aud->afe + AFE_IRQ_MCU_CON);
 	writel(0x7f, aud->afe + AFE_IRQ_MCU_CLR);
+	pm_runtime_put(dev);
 
 	aud->pmic = mt8163_audio_find_pmic();
 

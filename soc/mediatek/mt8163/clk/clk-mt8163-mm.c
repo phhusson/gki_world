@@ -7,6 +7,7 @@
 #include <linux/clk-provider.h>
 #include <linux/mod_devicetable.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 
 #include "clk-gate.h"
 #include "clk-mtk.h"
@@ -79,6 +80,10 @@ static int clk_mt8163_mm_probe(struct platform_device *pdev)
 	clk_data = mtk_devm_alloc_clk_data(dev, CLK_MM_NR_CLK);
 	if (!clk_data)
 		return -ENOMEM;
+
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		return ret;
 
 	ret = mtk_clk_register_gates(dev, node, mm_clks, ARRAY_SIZE(mm_clks),
 				     clk_data);

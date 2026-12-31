@@ -1,0 +1,22 @@
+diff --git a/drivers/soc/mediatek/mtk-mmsys.c b/drivers/soc/mediatek/mtk-mmsys.c
+--- a/drivers/soc/mediatek/mtk-mmsys.c
++++ b/drivers/soc/mediatek/mtk-mmsys.c
+@@ -10,6 +10,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/reset-controller.h>
+ #include <linux/soc/mediatek/mtk-mmsys.h>
+ 
+@@ -433,6 +434,10 @@
+ 
+ 	platform_set_drvdata(pdev, mmsys);
+ 
++	ret = devm_pm_runtime_enable(dev);
++	if (ret)
++		return ret;
++
+ 	if (mmsys->data->clk_driver) {
+ 		clks = platform_device_register_data(&pdev->dev, mmsys->data->clk_driver,
+ 						     PLATFORM_DEVID_AUTO, NULL, 0);
