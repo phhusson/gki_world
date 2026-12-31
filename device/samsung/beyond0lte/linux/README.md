@@ -1627,8 +1627,16 @@ Verified live on SM-G970F (`RF8M40550Q`, `beyond0lte-6.18`):
   - Wired `CMU_FSYS0A` USBDP gates in `exynos9820_core_clk_names`, cleared
     `LINKCTRL_FORCE_RXELECIDLE`, and added vendor Exynos9820 `GUSB3PIPECTL` /
     `DWC3_LLUCTL` / `DWC3_LSKIPFREQ` setup after `dwc3_core_soft_reset()`.
-  - Kingston DataTraveler Duo (`0951:173c`) enumerated at `5000M` on both
-    `CC1` (**78.1 MB/s**) and `CC2` (**77.0 MB/s**), 0 errors.
+  - **Host mode:** Kingston DataTraveler Duo (`0951:173c`) enumerated at
+    `5000M` on both `CC1` (**78.1 MB/s**) and `CC2` (**77.0 MB/s**), 0 errors.
+  - **Gadget mode (`5000M` USB 3.0 ADB):** Hardware SuperSpeed peripheral
+    mode works on both orientations once `global/harness/linux/adbd.c` provides
+    `FUNCTIONFS_HAS_SS_DESC` (`1024 B` bulk endpoints + `USB_DT_SS_ENDPOINT_COMP`
+    descriptors; without SS descriptors `composite.c` reported
+    `bNumConfigurations = 0` at `USB_SPEED_SUPER`). Verified live on SM-G970F
+    with bit-exact 16 MiB random roundtrips over `5000M` USB 3.0 ADB (`bcdUSB 3.20`,
+    `state=configured`): **`CC1` (`port=0`) 57.0 MB/s pull** and **`CC2` (`port=1`)
+    58.6 MB/s pull**.
 - **Boot watchdog fix:**
   - Disabled `&watchdog_cl0` in `board.dts` so `s3c2410_wdt` does not stop
     2ndstage's 60s boot watchdog on probe.
