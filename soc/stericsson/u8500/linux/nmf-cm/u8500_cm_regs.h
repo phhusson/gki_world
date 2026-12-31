@@ -20,9 +20,10 @@
 #define U8500_CR_BASE			(U8500_PER6_BASE + 0x8000)
 
 /*
- * Reserved hwmem SDRAM window in board.dts: 0x0a100000..0x0e800000 (71 MiB).
- * Carve 2 MiB SVA code + 2 MiB SIA code + 8 MiB shared data = 12 MiB from start.
+ * MMDSP external SDRAM base alignment requirement (SDRAM_DATA_SPACE_SPLIT).
+ * NMF SDRAM code/data segments are allocated dynamically from CMA via
+ * dma_alloc_wc() instead of a fixed physical carveout.
  */
-#define U8500_CM_SDRAM_BASE		0x0a100000
+#define U8500_CM_SDRAM_ALIGN		0x40000
 
 #endif /* U8500_CM_REGS_H */

@@ -113,3 +113,29 @@ index 40a605d20..dd588ee3b 100644
  	const struct cyttsp_bus_ops *bus_ops;
  	struct cyttsp_bootloader_data bl_data;
  	struct cyttsp_sysinfo_data sysinfo_data;
+diff --git a/drivers/input/touchscreen/cyttsp_spi.c b/drivers/input/touchscreen/cyttsp_spi.c
+index 7539c93c0..0a7c1f9c2 100644
+--- a/drivers/input/touchscreen/cyttsp_spi.c
++++ b/drivers/input/touchscreen/cyttsp_spi.c
+@@ -169,12 +169,21 @@ static const struct of_device_id cyttsp_of_spi_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, cyttsp_of_spi_match);
+ 
++static const struct spi_device_id cyttsp_spi_id[] = {
++	{ "cy8ctma340", 0 },
++	{ "cy8ctst341", 0 },
++	{ CY_SPI_NAME, 0 },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(spi, cyttsp_spi_id);
++
+ static struct spi_driver cyttsp_spi_driver = {
+ 	.driver = {
+ 		.name	= CY_SPI_NAME,
+ 		.pm	= pm_sleep_ptr(&cyttsp_pm_ops),
+ 		.of_match_table = cyttsp_of_spi_match,
+ 	},
++	.id_table = cyttsp_spi_id,
+ 	.probe  = cyttsp_spi_probe,
+ };
+ 

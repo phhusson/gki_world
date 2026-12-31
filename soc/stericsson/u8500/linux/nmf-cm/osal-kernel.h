@@ -47,6 +47,7 @@ struct mpcConfig {
 };
 
 struct OsalEnvironment {
+	struct device *dev;
 	struct mpcConfig mpc[NB_MPC];
 	int hsem_irq;
 	struct tasklet_struct hsem_tasklet;

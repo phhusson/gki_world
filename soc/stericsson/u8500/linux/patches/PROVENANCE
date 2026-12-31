@@ -14,10 +14,9 @@ sources:
       - 0008-pinctrl-nomadik-db8500-add-spi3_b_2-3-pin-group.patch
       - 0009-usb-musb-ux500-forbid-runtime-autosuspend.patch
       - 0010-asoc-ab8500-codec-wire-pwm-vibra-supply.patch
-      - 0011-bluetooth-add-stericsson-cg2900-serdev-driver.patch
       - 0012-asoc-ab8500-codec-keep-clk32kout2-enabled.patch
       - 0013-mfd-db8500-prcmu-fix-mb0-prekernel-ack-and-ac-sleep-wake-req.patch
-      - 0014-soc-ux500-add-u8500-shrm-and-issw-tee-drivers.patch
+      - 0014-soc-ux500-add-u8500-shrm-driver.patch
       - 0015-power-supply-ab8500-chargalg-add-charge-behaviour-inhibit.patch
       - 0016-clk-ux500-make-sgaclk-scalable-and-fix-div25-overflow.patch
       - 0017-drm-lima-devfreq-skip-opp-regulator-for-switch-supply.patch
@@ -137,3 +136,8 @@ sources:
       (1 or 2) and CONFIG_INPUT_FF_MEMLESS=y, registers "ab8500-vibra" as a
       standard Linux EV_FF/FF_RUMBLE input device backed by AB8500 PWMGEN1/2
       and a DAPM "Vibra FF Supply" route to "Main Supply".
+0036-power-supply-ab8500-bmdata-read-bti-resistance-from-of.patch
+    - Original gki_world fix: reads optional stericsson,bti-resistance-ohm and
+      stericsson,bti-resistance-tolerance properties from the monitored-battery
+      DT node in ab8500_bm_of_probe() before falling back to the 7 kOhm default,
+      so non-Samsung packs (e.g. Sony BA600 at ~22 kOhm) identify cleanly.

@@ -45,13 +45,13 @@
 	 * 2ndstage U-Boot's fdt_fixup_memory_banks() rewrites only the first
 	 * /memory node (memory@0) to its two DRAM banks (0x00000000..0x05f00000
 	 * and 0x0e800000..0x1fe00000), leaving additional memory nodes intact.
-	 * Reclaim the three verified free DRAM gaps (92 MiB total; Linux
+	 * Reclaim the three verified free DRAM gaps (104 MiB total; Linux
 	 * memblock_add() merges them cleanly with memory@0 regardless of what
 	 * the bootloader writes into memory@0):
 	 *   - 0x05f00000..0x06000000 (1 MiB):  dead S1Boot RAM (stock mem=96M@0)
 	 *   - 0x08000000..0x0a000000 (32 MiB): between modem & ISSW (stock mem=32M@128M)
-	 *   - 0x0ad00000..0x0e800000 (59 MiB): unused tail of stock hwmem=71M@161M
-	 *                                      above u8500_cm NMF SDRAM
+	 *   - 0x0a100000..0x0e800000 (71 MiB): stock hwmem=71M@161M (u8500_cm NMF
+	 *                                      SDRAM now allocates from CMA)
 	 */
 	memory@5f00000 {
 		device_type = "memory";
@@ -63,16 +63,16 @@
 		reg = <0x08000000 0x02000000>;
 	};
 
-	memory@ad00000 {
+	memory@a100000 {
 		device_type = "memory";
-		reg = <0x0ad00000 0x03b00000>;
+		reg = <0x0a100000 0x04700000>;
 	};
 
 	reserved-memory {
 		/*
 		 * ste-db8500.dtsi reserves ram@17f00000 for Snowball/Mop500
 		 * ISSW, but on Sony kumquat S1Boot places ISSW at 0x0a000000
-		 * (covered by issw_hwmem@a000000 below) and 0x17f00000..0x18000000
+		 * (covered by issw@a000000 below) and 0x17f00000..0x18000000
 		 * is ordinary System RAM.
 		 */
 		/delete-node/ ram@17f00000;
@@ -81,14 +81,14 @@
 		 * ste-db8500.dtsi already reserves the modem windows at
 		 * 0x06000000..0x08000000 (32 MiB).
 		 *
-		 * Reserve ISSW (1 MiB) + u8500_cm NMF SDRAM (12 MiB) at
-		 * 0x0a000000..0x0ad00000, plus a shared 96 MiB reusable
-		 * default CMA pool for SIA camera capture, SVA H.264 decode,
-		 * B2R2, and DRM/MCDE so RAM returns to Linux when media
-		 * pipelines are idle.
+		 * Reserve TrustZone ISSW (1 MiB) at 0x0a000000..0x0a100000,
+		 * plus a shared 96 MiB reusable default CMA pool for u8500_cm
+		 * NMF SDRAM, SIA camera capture, SVA H.264 decode, B2R2, and
+		 * DRM/MCDE so RAM returns to Linux when media pipelines are
+		 * idle.
 		 */
-		issw_hwmem@a000000 {
-			reg = <0x0a000000 0x00d00000>;
+		issw@a000000 {
+			reg = <0x0a000000 0x00100000>;
 			no-map;
 		};
 
@@ -177,6 +177,9 @@
 		constant-charge-voltage-max-microvolt = <4200000>;
 		charge-term-current-microamp = <64000>;
 		factory-internal-resistance-micro-ohms = <165000>;
+		/* Sony BA600 Type 1 BTI identification resistor (~22 kOhm). */
+		stericsson,bti-resistance-ohm = <22000>;
+		stericsson,bti-resistance-tolerance = <20>;
 		resistance-temp-table = <40 73>, <30 82>, <20 100>,
 					<10 139>, <0 197>,
 					<(-10) 270>, <(-20) 361>;
@@ -493,6 +496,10 @@
 	};
 
 	soc {
+		pmu {
+			interrupt-affinity = <&CPU0>;
+		};
+
 		/* DB8500 B2R2 2D blitter/CSC engine (V4L2 mem2mem). */
 		b2r2@80130000 {
 			compatible = "stericsson,db8500-b2r2";

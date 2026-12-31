@@ -429,7 +429,7 @@ The integrated ST-Ericsson/Renesas DB8500 cellular modem (loaded by S1Boot from
     and `PRCM_HOSTACCESS_REQ_WAKE_REQ` (bit 16) and reinitializes
     `mb0_transfer.ac_wake_work` so subsequent `prcmu_ac_wake_req()` calls wake
     the modem reliably with zero timeouts.
-- **SHRM Modem IPC (`0014-soc-ux500-add-u8500-shrm-and-issw-tee-drivers.patch`, `CONFIG_UX500_SHRM=y`)**:
+- **SHRM Modem IPC (`0014-soc-ux500-add-u8500-shrm-driver.patch`, `CONFIG_UX500_SHRM=y`)**:
   - `device/sony/kumquat/linux/board.dts` defines `shrm@b7c00040`
     (`compatible = "stericsson,u8500-shrm"`, GOP regs `0xb7c00040`, 512 KiB SHM
     FIFO window `0x06f80000`, 5 GIC SPIs `83/78/76/79/77`, 3 PRCMU IRQs
@@ -852,7 +852,7 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     programs wakeup masks after `db8500_irq_init()`, and clears both
     `PRCM_HOSTACCESS_REQ_HOSTACCESS_REQ` and `PRCM_HOSTACCESS_REQ_WAKE_REQ`
     (with `reinit_completion()`) in `prcmu_ac_sleep_req()`/`prcmu_ac_wake_req()`.
-14. **`0014-soc-ux500-add-u8500-shrm-and-issw-tee-drivers.patch`**:
+14. **`0014-soc-ux500-add-u8500-shrm-driver.patch`**:
     Adds mainline `u8500_shrm.c` (`stericsson,u8500-shrm`: `shrm0` Phonet
     netdev with `PN_PIPE` `SRC_OBJ` rewrite, `/dev/rpc`, `/dev/modemaudio`,
     `/dev/sec`, `NETLINK_SHRM`).
@@ -912,7 +912,7 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     Adds `IF1 Headset Playback Switch` / `IF1 Speaker Playback Switch` DAPM
     routing and 16-bit I2S master clock setup on AB8500 `IF1` (`DA_DATA1`,
     `SLOT24`/`SLOT25`) for zero-CPU hardware CG2900 FM radio playback, plus
-    `Digital Interface IF1 To IF0 Loopback Switch`.
+    `IF1 To IF0 Loopback Switch`.
 25. **`0026-cpuidle-ux500-coupled-apidle-and-status-counters.patch`**:
     Enables `ARCH_NEEDS_CPU_IDLE_COUPLED` for `ARM_U8500_CPUIDLE` and converts
     `ApIdle` (`PRCMU_AP_IDLE = 0x05`, ARM retention, `VAPE` on) into a proper

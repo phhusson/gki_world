@@ -1,17 +1,5 @@
-From: gki_world
-Subject: [PATCH] drm/mcde: add runtime and system sleep PM support
-
-Previously mcde_drv.c kept mcde->vana and mcde->mcde_clk enabled for the
-entire lifetime of the driver while mcde_display.c only toggled mcde->epod.
-Wire pm_runtime_enable/resume_and_get/put_sync so EPOD, VANA and mcde_clk
-are all gated together when the CRTC is disabled, and wire system sleep
-suspend/resume via drm_mode_config_helper_suspend/resume +
-pm_runtime_force_suspend/resume so mem suspend turns off DSS EPOD even if
-the display was not blanked beforehand.
----
-diff -ruN a/drivers/gpu/drm/mcde/mcde_display.c b/drivers/gpu/drm/mcde/mcde_display.c
---- a/drivers/gpu/drm/mcde/mcde_display.c	2026-12-29 10:02:50.194323389 +0100
-+++ b/drivers/gpu/drm/mcde/mcde_display.c	2026-12-29 10:02:50.197089413 +0100
+--- a/drivers/gpu/drm/mcde/mcde_display.c
++++ b/drivers/gpu/drm/mcde/mcde_display.c
 @@ -7,6 +7,7 @@
  #include <linux/clk.h>
  #include <linux/delay.h>
@@ -42,7 +30,7 @@ diff -ruN a/drivers/gpu/drm/mcde/mcde_display.c b/drivers/gpu/drm/mcde/mcde_disp
  			return;
  		}
  		dev_info(mcde->dev, "LCD FIFO A clk rate %lu Hz\n",
-@@ -1267,7 +1269,7 @@
+@@ -1267,11 +1269,17 @@
  	struct drm_device *drm = crtc->dev;
  	struct mcde *mcde = to_mcde(drm);
  	struct drm_pending_vblank_event *event;
@@ -51,7 +39,18 @@ diff -ruN a/drivers/gpu/drm/mcde/mcde_display.c b/drivers/gpu/drm/mcde/mcde_disp
  
  	drm_crtc_vblank_off(crtc);
  
-@@ -1290,10 +1292,7 @@
+-	mcde_disable_fifo(mcde, MCDE_FIFO_A, true);
++	/*
++	 * On DSI command-mode TE-synced panels, the panel bridge has already
++	 * disabled TE output before crtc->atomic_disable(), so waiting for
++	 * FIFO A FLOEN to drain on TE always times out before runtime PM
++	 * powers down MCDE right below.
++	 */
++	mcde_disable_fifo(mcde, MCDE_FIFO_A, mcde->dpi_output);
+ 
+ 	for (i = 0; i < MCDE_NUM_PLANES; i++)
+ 		mcde_disable_overlay(mcde, i, i);
+@@ -1290,10 +1298,7 @@
  		spin_unlock_irq(&crtc->dev->event_lock);
  	}
  
@@ -63,9 +62,8 @@ diff -ruN a/drivers/gpu/drm/mcde/mcde_display.c b/drivers/gpu/drm/mcde/mcde_disp
  
  	dev_info(drm->dev, "MCDE display is disabled\n");
  }
-diff -ruN a/drivers/gpu/drm/mcde/mcde_drv.c b/drivers/gpu/drm/mcde/mcde_drv.c
---- a/drivers/gpu/drm/mcde/mcde_drv.c	2026-12-29 10:02:50.194375686 +0100
-+++ b/drivers/gpu/drm/mcde/mcde_drv.c	2026-12-29 10:02:50.196204313 +0100
+--- a/drivers/gpu/drm/mcde/mcde_drv.c
++++ b/drivers/gpu/drm/mcde/mcde_drv.c
 @@ -61,6 +61,7 @@
  #include <linux/module.h>
  #include <linux/of_platform.h>

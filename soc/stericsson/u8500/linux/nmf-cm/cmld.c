@@ -12,6 +12,7 @@
 
 #include <linux/cdev.h>
 #include <linux/clk.h>
+#include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -1186,6 +1187,11 @@ static int cmld_probe(struct platform_device *pdev)
 	void __iomem *htim_base = NULL;
 	t_nmf_hw_mapping_desc nmfHwMappingDesc;
 	t_nmf_config_desc nmfConfigDesc = { cfgCommunicationLocationInSDRAM ? COMS_IN_SDRAM : COMS_IN_ESRAM };
+
+	osalEnv.dev = &pdev->dev;
+	err = dma_coerce_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+	if (err)
+		return err;
 
 	osalEnv.mpc[SVA].interrupt0 = platform_get_irq_byname(pdev, "sva");
 	osalEnv.mpc[SVA].interrupt1 = platform_get_irq_byname(pdev, "sva2");

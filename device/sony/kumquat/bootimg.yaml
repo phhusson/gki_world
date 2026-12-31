@@ -35,8 +35,9 @@ secondstage:
 # Linux Android v0 image loaded by the 2ndstage U-Boot fastboot.  U-Boot
 # relocates near the top of Bank 0 (~0x05f00000), keeping low RAM
 # 0x00008000..0x05800000 free for Linux zImage, DTB, and initramfs while
-# avoiding the modem (0x06000000..0x08000000), ISSW (0x0a000000..0x0a100000),
-# and hwmem/MCDE framebuffer (0x0a100000..0x0e800000).
+# avoiding the modem (0x06000000..0x08000000) and ISSW (0x0a000000..0x0a100000).
+# Linux reclaims the stock 71 MiB hwmem window (0x0a100000..0x0e800000) and
+# allocates u8500_cm NMF SDRAM + SIA/SVA/B2R2/MCDE buffers from reusable CMA.
 layout:
   base: 0x00000000
   kernel_addr: 0x00008000
@@ -58,8 +59,6 @@ reserved_memory:
   modem_size: 0x02000000      # mtrace 15M + mshared 1M + modem 16M
   issw: 0x0a000000
   issw_size: 0x00100000       # 1 MiB secure world
-  hwmem: 0x0a100000
-  hwmem_size: 0x04700000      # 71 MiB hwmem / display pool
   pstore: 0x1fe00000
   pstore_size: 0x00100000     # 1 MiB ramoops
   secondstage_log: 0x1ff00000

@@ -1,0 +1,49 @@
+From: gki_world <gki_world@local>
+Subject: [PATCH] power: supply: ab8500_bmdata: read BTI resistance from monitored-battery DT
+
+power_supply_get_battery_info() only populates bti_resistance_ohm and
+bti_resistance_tolerance for hardcoded Samsung SDI battery compatibles,
+leaving generic simple-battery DT nodes at -EINVAL so ab8500_bm_of_probe()
+always falls back to 7 kOhm +/- 20%. On packs with a different BTI ID
+resistor (such as Sony Xperia U BA600 at ~22 kOhm), ab8500-btemp warns
+"Battery identified as unknown" on every boot.
+
+Read optional stericsson,bti-resistance-ohm and
+stericsson,bti-resistance-tolerance properties from the monitored-battery
+DT node before falling back to the 7 kOhm default.
+
+Signed-off-by: gki_world <gki_world@local>
+---
+--- a/drivers/power/supply/ab8500_bmdata.c
++++ b/drivers/power/supply/ab8500_bmdata.c
+@@ -207,6 +207,30 @@
+ 		bi->resist_table_size = ARRAY_SIZE(temp_to_batres_tbl_thermistor);
+ 	}
+ 
++	/* Read optional BTI ID resistor spec from monitored-battery DT node */
++	if (bi->bti_resistance_ohm < 0 ||
++	    bi->bti_resistance_tolerance < 0) {
++		struct device_node *np = dev->of_node ? dev->of_node :
++			(dev->parent ? dev->parent->of_node : NULL);
++		struct device_node *bat_np = of_parse_phandle(np, "monitored-battery", 0);
++
++		if (bat_np) {
++			u32 val;
++
++			if (bi->bti_resistance_ohm < 0 &&
++			    !of_property_read_u32(bat_np,
++						  "stericsson,bti-resistance-ohm",
++						  &val))
++				bi->bti_resistance_ohm = val;
++			if (bi->bti_resistance_tolerance < 0 &&
++			    !of_property_read_u32(bat_np,
++						  "stericsson,bti-resistance-tolerance",
++						  &val))
++				bi->bti_resistance_tolerance = val;
++			of_node_put(bat_np);
++		}
++	}
++
+ 	/* The default battery is emulated by a resistor at 7K */
+ 	if (bi->bti_resistance_ohm < 0 ||
+ 	    bi->bti_resistance_tolerance < 0) {

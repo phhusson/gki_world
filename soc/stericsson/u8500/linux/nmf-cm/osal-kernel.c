@@ -5,6 +5,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/mfd/db8500-prcmu.h>
@@ -32,7 +33,6 @@ void __iomem *prcmu_tcdm_base;
 int remapRegions(void)
 {
 	unsigned i;
-	phys_addr_t sdram_cur = U8500_CM_SDRAM_BASE;
 
 	for (i = 0; i < NB_MPC; i++) {
 		osalEnv.mpc[i].base.data = ioremap((phys_addr_t)(uintptr_t)osalEnv.mpc[i].base_phys, ONE_MB);
@@ -54,39 +54,62 @@ int remapRegions(void)
 		return -ENOMEM;
 	}
 
-	/* Carve write-combined uncached code/data buffers from reserved hwmem window */
+	/* Allocate write-combined NMF SDRAM code/data segments dynamically from CMA */
 	for (i = 0; i < NB_MPC; i++) {
-		osalEnv.mpc[i].sdram_code_phys = sdram_cur;
-		osalEnv.mpc[i].sdram_code.data = ioremap_wc(sdram_cur, osalEnv.mpc[i].sdram_code.size);
+		dma_addr_t dma_addr;
+
+		osalEnv.mpc[i].sdram_code.data = dma_alloc_wc(osalEnv.dev,
+							      osalEnv.mpc[i].sdram_code.size,
+							      &dma_addr, GFP_KERNEL);
 		if (!osalEnv.mpc[i].sdram_code.data) {
-			pr_err("%s: could not map SDRAM Code for %s\n", __func__, osalEnv.mpc[i].name);
+			dev_err(osalEnv.dev, "could not allocate %lu KiB SDRAM Code for %s\n",
+				osalEnv.mpc[i].sdram_code.size / ONE_KB, osalEnv.mpc[i].name);
 			return -ENOMEM;
 		}
-		memset_io(osalEnv.mpc[i].sdram_code.data, 0, osalEnv.mpc[i].sdram_code.size);
-		sdram_cur += osalEnv.mpc[i].sdram_code.size;
+		if (dma_addr & (U8500_CM_SDRAM_ALIGN - 1)) {
+			dev_err(osalEnv.dev, "SDRAM Code for %s misaligned: %pad\n",
+				osalEnv.mpc[i].name, &dma_addr);
+			osalEnv.mpc[i].sdram_code_phys = (u32)dma_addr;
+			return -ENOMEM;
+		}
+		osalEnv.mpc[i].sdram_code_phys = (u32)dma_addr;
+		memset(osalEnv.mpc[i].sdram_code.data, 0, osalEnv.mpc[i].sdram_code.size);
 
 		if (osalEnv.mpc[i].sdram_data.size == 0) {
 			osalEnv.mpc[i].sdram_data_phys = osalEnv.mpc[0].sdram_data_phys;
 			osalEnv.mpc[i].sdram_data.data = osalEnv.mpc[0].sdram_data.data;
 			osalEnv.mpc[i].sdram_data.size = osalEnv.mpc[0].sdram_data.size;
 		} else {
-			osalEnv.mpc[i].sdram_data_phys = sdram_cur;
-			osalEnv.mpc[i].sdram_data.data = ioremap_wc(sdram_cur, osalEnv.mpc[i].sdram_data.size);
+			osalEnv.mpc[i].sdram_data.data = dma_alloc_wc(osalEnv.dev,
+								      osalEnv.mpc[i].sdram_data.size,
+								      &dma_addr, GFP_KERNEL);
 			if (!osalEnv.mpc[i].sdram_data.data) {
-				pr_err("%s: could not map SDRAM Data for %s\n", __func__, osalEnv.mpc[i].name);
+				dev_err(osalEnv.dev, "could not allocate %lu KiB SDRAM Data for %s\n",
+					osalEnv.mpc[i].sdram_data.size / ONE_KB, osalEnv.mpc[i].name);
 				return -ENOMEM;
 			}
-			memset_io(osalEnv.mpc[i].sdram_data.data, 0, osalEnv.mpc[i].sdram_data.size);
-			sdram_cur += osalEnv.mpc[i].sdram_data.size;
+			if (dma_addr & (U8500_CM_SDRAM_ALIGN - 1)) {
+				dev_err(osalEnv.dev, "SDRAM Data for %s misaligned: %pad\n",
+					osalEnv.mpc[i].name, &dma_addr);
+				osalEnv.mpc[i].sdram_data_phys = (u32)dma_addr;
+				return -ENOMEM;
+			}
+			osalEnv.mpc[i].sdram_data_phys = (u32)dma_addr;
+			memset(osalEnv.mpc[i].sdram_data.data, 0, osalEnv.mpc[i].sdram_data.size);
 		}
 	}
+
+	dev_info(osalEnv.dev, "NMF SDRAM via CMA: sva_code=0x%08x (%luK) sia_code=0x%08x (%luK) data=0x%08x (%luK)\n",
+		 osalEnv.mpc[SVA].sdram_code_phys, osalEnv.mpc[SVA].sdram_code.size / ONE_KB,
+		 osalEnv.mpc[SIA].sdram_code_phys, osalEnv.mpc[SIA].sdram_code.size / ONE_KB,
+		 osalEnv.mpc[SVA].sdram_data_phys, osalEnv.mpc[SVA].sdram_data.size / ONE_KB);
 
 	return 0;
 }
 
 void unmapRegions(void)
 {
-	void __iomem *data0 = osalEnv.mpc[0].sdram_data.data;
+	void *data0 = osalEnv.mpc[0].sdram_data.data;
 	unsigned i;
 
 	for (i = 0; i < NB_MPC; i++) {
@@ -95,13 +118,19 @@ void unmapRegions(void)
 			osalEnv.mpc[i].base.data = NULL;
 		}
 		if (osalEnv.mpc[i].sdram_code.data) {
-			iounmap(osalEnv.mpc[i].sdram_code.data);
+			dma_free_wc(osalEnv.dev, osalEnv.mpc[i].sdram_code.size,
+				    osalEnv.mpc[i].sdram_code.data,
+				    (dma_addr_t)osalEnv.mpc[i].sdram_code_phys);
 			osalEnv.mpc[i].sdram_code.data = NULL;
+			osalEnv.mpc[i].sdram_code_phys = 0;
 		}
 		if (osalEnv.mpc[i].sdram_data.data) {
 			if (i == 0 || osalEnv.mpc[i].sdram_data.data != data0)
-				iounmap(osalEnv.mpc[i].sdram_data.data);
+				dma_free_wc(osalEnv.dev, osalEnv.mpc[i].sdram_data.size,
+					    osalEnv.mpc[i].sdram_data.data,
+					    (dma_addr_t)osalEnv.mpc[i].sdram_data_phys);
 			osalEnv.mpc[i].sdram_data.data = NULL;
+			osalEnv.mpc[i].sdram_data_phys = 0;
 		}
 	}
 
