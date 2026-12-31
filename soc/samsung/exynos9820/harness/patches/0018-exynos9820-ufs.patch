@@ -546,17 +546,6 @@
 +&ufs_0 {
 +	status = "okay";
 +};
---- a/drivers/fastboot/fb_block.c
-+++ b/drivers/fastboot/fb_block.c
-@@ -147,7 +147,7 @@
- 	}
- 
- 	*dev_desc = blk_get_dev(interface, device);
--	if (!dev_desc) {
-+	if (!*dev_desc) {
- 		fastboot_fail("no such device", response);
- 		return -ENODEV;
- 	}
 --- a/drivers/fastboot/fb_getvar.c
 +++ b/drivers/fastboot/fb_getvar.c
 @@ -371,8 +371,12 @@
