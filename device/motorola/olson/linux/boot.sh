@@ -154,4 +154,11 @@ for r in /sys/class/remoteproc/remoteproc*; do
 	esac
 done
 
+# Reduce idle schedutil -> qcom_icc_bcm_voter_commit (apps_rsc) churn.
+for p in /sys/devices/system/cpu/cpufreq/policy*; do
+	if [ -w "$p/schedutil/rate_limit_us" ]; then
+		echo 50000 > "$p/schedutil/rate_limit_us" 2>/dev/null || true
+	fi
+done
+
 echo "gkiw-olson: boot hook done" > /dev/kmsg
