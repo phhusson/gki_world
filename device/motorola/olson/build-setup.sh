@@ -67,7 +67,7 @@ cp "$CONF_TMP/.config" "$KERNEL/.config"
 rm -rf "$CONF_TMP"
 $KBUILD olddefconfig
 
-$KBUILD -j"$JOBS" Image qcom/sdm670-motorola-olson.dtb
+$KBUILD -j"$JOBS" Image qcom/sdm670-motorola-olson.dtb modules_prepare
 
 if [ -z "$DTB" ]; then
 	DTB="$KERNEL/arch/arm64/boot/dts/qcom/sdm670-motorola-olson.dtb"
