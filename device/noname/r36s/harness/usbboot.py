@@ -5,8 +5,13 @@
 #
 # Sends stage-1 DDR init (extracted from stock idbloader.img, with offset 0
 # restored from "RK33" to ARM64 `b +4`) via vendor control request 0x0471,
-# then sends u-boot-dtb.bin (or any raw AArch64 stage-2 binary) directly into
-# DRAM at 0x00000000 via 0x0472 — bypassing rkdeveloptool's RKBoot RC4 quirks.
+# then sends stage-2 via 0x0472 to DRAM at 0x00000000.
+#
+# When an open-source TF-A BL31 ELF (.bootloader/build-r36s/bl31.elf) is
+# present, wraps BL31 + u-boot-dtb.bin behind a 224-byte AArch64 EL3 loader
+# stub that installs BL31's DRAM + PMUSRAM segments, hands off bl_params_t v2
+# (BL33 = U-Boot @ 0x00400000 in EL2h, no proprietary TEE), and boots U-Boot
+# at EL2 with full 4-core PSCI 1.1.
 
 import argparse
 import ctypes
@@ -19,6 +24,126 @@ import time
 
 VID_ROCKCHIP = 0x2207
 PID_PX30_MASKROM = 0x330D
+
+# Assembled AArch64 EL3 loader stub (runs at 0x00000000 from MaskROM 0x0472):
+#   - Arms DesignWare WDT (0xff1e0000, ~21 s) and clears FW_DDR_CON (0xff534040)
+#   - Copies u-boot-dtb.bin -> 0x00400000, BL31 .pmusram -> 0xff020000,
+#     BL31 DRAM -> 0x00040000 (+ BSS zeroing), bl_params_t v2 -> 0x001f0000
+#   - Flushes I-cache and branches to BL31(x0=0x001f0000, x1=0, x2=0, x3=0)
+EL3_LOADER_STUB = struct.pack(
+    "<56I",
+    0x58000640, 0xB9400001, 0x32000421, 0xB9000001,
+    0x58000600, 0x52801FE1, 0xB9000401, 0x52800021,
+    0xB9000001, 0x52800EC1, 0xB9000C01, 0x58000560,
+    0xB900001F, 0xD2802013, 0xA9400660, 0xF9400A62,
+    0x9400001C, 0xA9418660, 0xF9401662, 0x94000019,
+    0xA9430660, 0xA9440E62, 0xAA0103F4, 0x8B020035,
+    0x8B030036, 0x94000013, 0xEB1602BF, 0x54000062,
+    0xF80086BF, 0x17FFFFFD, 0xA9450660, 0xF9403262,
+    0xAA0103F4, 0x9400000B, 0xD5033F9F, 0xD508751F,
+    0xD5033F9F, 0xD5033FDF, 0xF9403664, 0xAA1403E0,
+    0xAA1F03E1, 0xAA1F03E2, 0xAA1F03E3, 0xD61F0080,
+    0xB40000A2, 0xF8408405, 0xF8008425, 0xF1002042,
+    0x54FFFFA8, 0xD65F03C0, 0xFF2B00BC, 0x00000000,
+    0xFF1E0000, 0x00000000, 0xFF534040, 0x00000000,
+)
+
+
+def align8(n: int) -> int:
+    return (n + 7) & ~7
+
+
+def parse_elf64_loads(elf_path: str):
+    data = open(elf_path, "rb").read()
+    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        sys.exit(f"usbboot: {elf_path} is not a little-endian ELF64")
+    e_entry, e_phoff = struct.unpack_from("<QQ", data, 24)
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+    segs = []
+    for i in range(e_phnum):
+        p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, _ = (
+            struct.unpack_from("<IIQQQQQQ", data, e_phoff + i * e_phentsize)
+        )
+        if p_type == 1 and p_filesz > 0:  # PT_LOAD
+            segs.append((p_paddr, data[p_offset : p_offset + p_filesz], p_memsz))
+    return e_entry, segs
+
+
+def build_bl_params_v2(params_dst: int, bl33_entry: int) -> bytes:
+    """Build TF-A v2 bl_params_t (BL32 absent, BL33 = AArch64 EL2h)."""
+    # Layout at params_dst:
+    #   +0x00 (16 B): bl_params_t
+    #   +0x10 (32 B): bl_params_node_t (BL32, pc=0)
+    #   +0x30 (32 B): bl_params_node_t (BL33, pc=bl33_entry)
+    #   +0x50 (88 B): entry_point_info_t (BL32)
+    #   +0xa8 (88 B): entry_point_info_t (BL33)
+    node32 = params_dst + 0x10
+    node33 = params_dst + 0x30
+    ep32 = params_dst + 0x50
+    ep33 = params_dst + 0xA8
+
+    bl_params = struct.pack("<BBHIQ", 5, 2, 16, 0, node32)
+    n32 = struct.pack("<IIQQQ", 4, 0, 0, ep32, node33)
+    n33 = struct.pack("<IIQQQ", 5, 0, 0, ep33, 0)
+    # entry_point_info_t: param_header(8) + pc(8) + spsr(4) + pad(4) + args(64)
+    e32 = struct.pack("<BBHIQII8Q", 1, 2, 88, 0, 0, 0, 0, *([0] * 8))
+    e33 = struct.pack("<BBHIQII8Q", 1, 2, 88, 1, bl33_entry, 0x3C9, 0, *([0] * 8))
+    blob = bl_params + n32 + n33 + e32 + e33
+    assert len(blob) == 0x100
+    return blob
+
+
+def wrap_with_bl31(bl31_elf: str, uboot_bin: bytes) -> bytes:
+    entry, segs = parse_elf64_loads(bl31_elf)
+    dram_seg = next((s for s in segs if s[0] < 0x10000000), None)
+    pmu_seg = next((s for s in segs if s[0] >= 0xFF000000), None)
+    if not dram_seg or not pmu_seg:
+        sys.exit(f"usbboot: unexpected ELF segments in {bl31_elf}")
+
+    bl31_dst, bl31_data, bl31_memsz = dram_seg
+    pmu_dst, pmu_data, _ = pmu_seg
+    uboot_dst = 0x00400000
+    params_dst = 0x001F0000
+
+    bl31_padded = bl31_data.ljust(align8(len(bl31_data)), b"\x00")
+    pmu_padded = pmu_data.ljust(align8(len(pmu_data)), b"\x00")
+    uboot_padded = uboot_bin.ljust(align8(len(uboot_bin)), b"\x00")
+    params_blob = build_bl_params_v2(params_dst, uboot_dst)
+
+    # Image layout in DRAM at 0x00000000:
+    #   0x0000..0x00ff: EL3_LOADER_STUB (224 B)
+    #   0x0100..0x017f: descriptor table (112 B)
+    #   0x0180..0x027f: bl_params_t v2 (256 B)
+    #   0x0280..      : bl31_dram, bl31_pmusram, uboot
+    params_src = 0x0180
+    bl31_src = 0x0280
+    pmu_src = bl31_src + len(bl31_padded)
+    uboot_src = pmu_src + len(pmu_padded)
+
+    if bl31_src + len(bl31_padded) > bl31_dst:
+        sys.exit("usbboot: BL31 payload overlaps BL31 load address")
+
+    desc = struct.pack(
+        "<14Q",
+        uboot_src, uboot_dst, len(uboot_padded),
+        pmu_src, pmu_dst, len(pmu_padded),
+        bl31_src, bl31_dst, len(bl31_padded), align8(bl31_memsz),
+        params_src, params_dst, len(params_blob),
+        entry,
+    )
+
+    out = bytearray(uboot_src + len(uboot_padded))
+    out[0 : len(EL3_LOADER_STUB)] = EL3_LOADER_STUB
+    out[0x0100 : 0x0100 + len(desc)] = desc
+    out[params_src : params_src + len(params_blob)] = params_blob
+    out[bl31_src : bl31_src + len(bl31_padded)] = bl31_padded
+    out[pmu_src : pmu_src + len(pmu_padded)] = pmu_padded
+    out[uboot_src : uboot_src + len(uboot_padded)] = uboot_padded
+    print(
+        f"BL31 wrapped: entry=0x{entry:x} dram=0x{bl31_dst:x}({len(bl31_data)}B) "
+        f"pmu=0x{pmu_dst:x}({len(pmu_data)}B) u-boot=0x{uboot_dst:x}({len(uboot_bin)}B)"
+    )
+    return bytes(out)
 
 
 def rc4_rk(data: bytes) -> bytes:
@@ -138,6 +263,7 @@ class LibUSB:
 
 def main():
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../.."))
+    default_bl31 = os.path.join(root, ".bootloader/build-r36s/bl31.elf")
     ap = argparse.ArgumentParser(description="Boot R36S/RK3326 over MaskROM USB")
     ap.add_argument(
         "--stock",
@@ -149,10 +275,23 @@ def main():
         default=os.path.join(root, ".bootloader/build-r36s/u-boot-dtb.bin"),
         help="Raw AArch64 stage-2 payload for 0x0472 (default: u-boot-dtb.bin)",
     )
+    ap.add_argument(
+        "--bl31",
+        default=default_bl31 if os.path.exists(default_bl31) else None,
+        help="Optional open-source TF-A bl31.elf to boot before stage-2 (drops to EL2 + PSCI)",
+    )
+    ap.add_argument(
+        "--no-bl31",
+        action="store_true",
+        help="Boot stage-2 directly at EL3 without BL31",
+    )
     args = ap.parse_args()
 
     ddr = rc4_rk(extract_ddr_from_stock(args.stock))
-    stage2 = rc4_rk(open(args.stage2, "rb").read())
+    raw_stage2 = open(args.stage2, "rb").read()
+    if args.bl31 and not args.no_bl31:
+        raw_stage2 = wrap_with_bl31(args.bl31, raw_stage2)
+    stage2 = rc4_rk(raw_stage2)
     print(f"471 (DDR, RC4):    {len(ddr)} bytes (crc16=0x{crc16_ccitt(ddr):04x})")
     print(f"472 (stage2, RC4): {len(stage2)} bytes (crc16=0x{crc16_ccitt(stage2):04x})")
 

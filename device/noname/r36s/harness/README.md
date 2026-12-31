@@ -1,9 +1,9 @@
 # R36S (`noname/r36s`, Rockchip RK3326) second-stage bootloader
 
 Development U-Boot second stage for the R36S handheld game console (Rockchip
-RK3326 / K36 `rf3536k3ka` variant), loaded from microSD by Rockchip's stock
-first stage (`idbloader.img` DDR V2.08 + miniloader + `trust.img` BL31 v2.3 /
-OP-TEE) at `0x00200000` in AArch64 EL2.
+RK3326 / K36 `rf3536k3ka` variant), running at AArch64 EL2 under upstream
+open-source Trusted Firmware-A (`PLAT=px30`, PSCI 1.1, **no proprietary BL31
+or OP-TEE**). Only the tiny 10 KiB DDR init blob is reused from stock.
 
 ## SD card layout
 
@@ -14,7 +14,7 @@ Matches the stock R36S SD card contract (decoded from `~/tmp/R36S/sdcard`):
 | Protective MBR + GPT | `0..33` | `0x000000` | 17 KiB | Valid primary GPT (and backup at end of image) |
 | `idbloader.img` | `64` | `0x008000` | ~524 KiB | Stock DDR V2.08 + Rockchip miniloader |
 | `uboot.img` | `16384` | `0x800000` | 4 MiB | 4× 1 MiB Rockchip `LOADER  ` slots (`gki_world` 2ndstage) |
-| `trust.img` | `24576` | `0xc00000` | 4 MiB | 2× 2 MiB stock `BL3X` slots (BL31 v2.3 + OP-TEE) |
+| `trust.img` | `24576` | `0xc00000` | 4 MiB | 2× 2 MiB `BL3X` slots carrying upstream OSS TF-A BL31 (no OP-TEE) |
 | Partition 1 (`boot`) | `32768` | `0x1000000` | 64 MiB | FAT32 partition (`BOOT`) for `/2ndstage/` payloads |
 
 ## Memory map
@@ -55,19 +55,31 @@ and INNO DSI D-PHY (`0xff2e0000`):
 
 ## Building
 
-1. Build the 2ndstage U-Boot and Rockchip `LOADER  ` image:
+1. Build upstream open-source TF-A BL31 (`PLAT=px30`, PSCI 1.1, no OP-TEE):
+
+```sh
+soc/rockchip/rk3326/harness/build-bl31.sh
+```
+
+2. Build the 2ndstage U-Boot and Rockchip `LOADER  ` image:
 
 ```sh
 global/harness/2ndstage/scripts/build.sh \
     --soc device/noname/r36s/harness/2ndstage.conf
 ```
 
-2. Assemble the bootable SD card image (combining stock `idbloader.img` and
-   `trust.img` from a stock dump with the newly built `gkiw-2ndstage-r36s-uboot.img`):
+3. Assemble the bootable SD card image (combining stock `idbloader.img` with
+   OSS TF-A `bl31.elf` packed into `trust.img` and `gkiw-2ndstage-r36s-uboot.img`):
 
 ```sh
 device/noname/r36s/harness/mksdcard.sh \
     --stock ~/tmp/R36S/sdcard
+```
+
+Or boot directly over MaskROM USB (`2207:330d`) with OSS TF-A BL31 + EL2 U-Boot:
+
+```sh
+device/noname/r36s/harness/usbboot.py
 ```
 
 This writes `.bootloader/out/noname-r36s/r36s-2ndstage-sdcard.img`.

@@ -9,18 +9,19 @@
 #   sectors     0..33     Protective MBR + Primary GPT
 #   sector         64     idbloader.img (stock DDR init + Rockchip miniloader)
 #   sector      16384     uboot.img     (4x 1 MiB gki_world 2ndstage LOADER)
-#   sector      24576     trust.img     (2x 2 MiB stock BL31 + OP-TEE)
+#   sector      24576     trust.img     (2x 2 MiB OSS TF-A BL31, no proprietary TEE)
 #   sector      32768..   GPT part 1    ("boot", FAT32, for /2ndstage payloads)
 #
 # Usage:
 #   mksdcard.sh [--stock <stock-sdcard.img>] [--uboot <uboot.img>]
-#               [--out <sdcard.img>] [--size-mb <MiB>]
+#               [--bl31 <bl31.elf>] [--out <sdcard.img>] [--size-mb <MiB>]
 
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
 STOCK=${STOCK:-$HOME/tmp/R36S/sdcard}
 UBOOT=${UBOOT:-$ROOT/.bootloader/build-r36s/gkiw-2ndstage-r36s-uboot.img}
+BL31=${BL31:-$ROOT/.bootloader/build-r36s/bl31.elf}
 OUT=${OUT:-$ROOT/.bootloader/out/noname-r36s/r36s-2ndstage-sdcard.img}
 SIZE_MB=${SIZE_MB:-96}
 
@@ -28,6 +29,7 @@ while [ $# -gt 0 ]; do
 	case "$1" in
 	--stock) STOCK=$2; shift 2 ;;
 	--uboot) UBOOT=$2; shift 2 ;;
+	--bl31) BL31=$2; shift 2 ;;
 	--out) OUT=$2; shift 2 ;;
 	--size-mb) SIZE_MB=$2; shift 2 ;;
 	-h|--help)
@@ -56,7 +58,7 @@ PART1_SECTORS=$((PART1_END - PART1_START + 1))
 truncate -s "$((PART1_SECTORS * 512))" "$FAT_TMP"
 mkfs.vfat -F 32 -n BOOT "$FAT_TMP" >/dev/null
 
-python3 - "$STOCK" "$UBOOT" "$FAT_TMP" "$OUT" "$TOTAL_SECTORS" "$PART1_START" "$PART1_END" <<'PY'
+python3 - "$STOCK" "$UBOOT" "$BL31" "$FAT_TMP" "$OUT" "$TOTAL_SECTORS" "$PART1_START" "$PART1_END" <<'PY'
 import hashlib
 import os
 import struct
@@ -64,10 +66,10 @@ import sys
 import uuid
 import zlib
 
-stock_path, uboot_path, fat_path, out_path = sys.argv[1:5]
-total_sectors = int(sys.argv[5])
-part1_start = int(sys.argv[6])
-part1_end = int(sys.argv[7])
+stock_path, uboot_path, bl31_path, fat_path, out_path = sys.argv[1:6]
+total_sectors = int(sys.argv[6])
+part1_start = int(sys.argv[7])
+part1_end = int(sys.argv[8])
 
 def rc4_rk(data):
     key = bytes([0x7c,0x4e,0x03,0x04,0x55,0x05,0x09,0x07,0x2d,0x2c,0x7b,0x38,0x17,0x0d,0x17,0x11])
@@ -103,7 +105,48 @@ def rk_jshash(data):
         h ^= ((h << 5) + b + (h >> 2)) & 0xFFFFFFFF
     return h
 
-# 1. Extract and verify idbloader.img and trust.img from stock dump.
+def pack_oss_trust_img(bl31_elf: str) -> bytes:
+    """Pack an upstream TF-A bl31.elf into Rockchip's BL3X trust.img format (2x 2 MiB slots, no BL32/OP-TEE)."""
+    raw = open(bl31_elf, "rb").read()
+    if raw[:4] != b"\x7fELF" or raw[4] != 2 or raw[5] != 1:
+        sys.exit(f"mksdcard: {bl31_elf} is not an ELF64 little-endian binary")
+    _, e_phoff = struct.unpack_from("<QQ", raw, 24)
+    e_phentsize, e_phnum = struct.unpack_from("<HH", raw, 54)
+    comps = []
+    for i in range(e_phnum):
+        p_type, _, p_offset, _, p_paddr, p_filesz, _, _ = struct.unpack_from(
+            "<IIQQQQQQ", raw, e_phoff + i * e_phentsize
+        )
+        if p_type == 1 and p_filesz > 0:
+            seg = raw[p_offset : p_offset + p_filesz]
+            # Pad each component to 512-byte sectors (Rockchip BL3X stores sector counts).
+            padded = seg.ljust(((len(seg) + 511) // 512) * 512, b"\x00")
+            comps.append((p_paddr, padded))
+    if not comps or len(comps) > 11:
+        sys.exit(f"mksdcard: unexpected PT_LOAD count ({len(comps)}) in {bl31_elf}")
+
+    slot = bytearray(2 * 1024 * 1024)
+    # trust_header: magic='BL3X', version=0x100, flags=0x33 (SHA-256), size=(comp_num << 16) | 0x0110
+    struct.pack_into("<4sIII", slot, 0, b"BL3X", 0x100, 0x33, (len(comps) << 16) | 0x0110)
+
+    off_sec = 4  # payload starts at byte 2048 (sector 4)
+    for idx, (load_addr, padded) in enumerate(comps):
+        sz_sec = len(padded) // 512
+        sha = hashlib.sha256(padded).digest()
+        # component_data[idx] @ 0x320 + idx*48: sha256(32) + load_addr(4) + size_sec(4) + res(8)
+        slot[0x320 + idx * 48 : 0x320 + idx * 48 + 32] = sha
+        struct.pack_into("<II", slot, 0x320 + idx * 48 + 32, load_addr & 0xFFFFFFFF, sz_sec)
+        # component_info[idx] @ 0x540 + idx*16: id='BL31' + off_sec(4) + size_sec(4) + res(4)
+        struct.pack_into("<4sIII", slot, 0x540 + idx * 16, b"BL31", off_sec, sz_sec, 0)
+        slot[off_sec * 512 : (off_sec + sz_sec) * 512] = padded
+        off_sec += sz_sec
+
+    if off_sec * 512 > len(slot):
+        sys.exit("mksdcard: BL31 exceeds 2 MiB trust.img slot")
+    return bytes(slot) + bytes(slot)  # 2x redundant 2 MiB slots
+
+
+# 1. Extract idbloader.img from stock dump, and pack OSS TF-A BL31 trust.img.
 with open(stock_path, "rb") as sf:
     sf.seek(64 * 512)
     idb_sec0 = rc4_rk(sf.read(512))
@@ -117,10 +160,16 @@ with open(stock_path, "rb") as sf:
     sf.seek(64 * 512)
     idbloader = sf.read(idb_bytes)
 
-    sf.seek(24576 * 512)
-    trust = sf.read(4 * 1024 * 1024)
+if os.path.isfile(bl31_path):
+    trust = pack_oss_trust_img(bl31_path)
+    trust_desc = f"OSS TF-A BL31 ({os.path.basename(bl31_path)}, no OP-TEE)"
+else:
+    with open(stock_path, "rb") as sf:
+        sf.seek(24576 * 512)
+        trust = sf.read(4 * 1024 * 1024)
     if trust[:4] != b"BL3X":
         sys.exit(f"mksdcard: invalid BL3X trust.img magic in {stock_path}: {trust[:4]!r}")
+    trust_desc = "stock trust.img"
 
 # 2. Load and verify our 2ndstage uboot.img (Rockchip LOADER format).
 uboot = open(uboot_path, "rb").read()
@@ -208,7 +257,7 @@ with open(out_path, "wb") as out:
 
 print(f"idbloader: {len(idbloader)} B @ sector 64 (0x8000)")
 print(f"uboot.img: {len(uboot)} B (payload {l_size} B @ 0x{l_load:08x}) @ sector 16384 (0x800000)")
-print(f"trust.img: {len(trust)} B @ sector 24576 (0xc00000)")
+print(f"trust.img: {len(trust)} B ({trust_desc}) @ sector 24576 (0xc00000)")
 print(f"boot FAT32: {(part1_end - part1_start + 1) * 512 // (1024*1024)} MiB @ sector {part1_start}..{part1_end}")
 print(f"built SD card image: {out_path} ({total_sectors * 512 // (1024*1024)} MiB)")
 PY

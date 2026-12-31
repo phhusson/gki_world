@@ -88,7 +88,7 @@
  	/* Enable PD_VO (default disable at reset) */
  	rk_clrreg(PMU_PWRDN_CON, 1 << 13);
  
-@@ -503,3 +524,80 @@
+@@ -503,3 +524,91 @@
  
  	return 0;
  }
@@ -140,8 +140,19 @@
 +
 +	rk817_battery_init();
 +
-+	printf("gki_world 2ndstage ready (board=%s serial=%s)\n",
-+	       env_get("board"), env_get("serial#"));
++	{
++		unsigned int el = current_el();
++		u32 psci_ver = 0;
++
++		if (el < 3) {
++			register unsigned long x0 asm("x0") = 0x84000000UL;
++			asm volatile("smc #0" : "+r"(x0) :: "x1", "x2", "x3", "memory");
++			psci_ver = (u32)x0;
++		}
++		printf("gki_world 2ndstage ready (board=%s serial=%s EL=%u PSCI=%u.%u)\n",
++		       env_get("board"), env_get("serial#"), el,
++		       psci_ver >> 16, psci_ver & 0xffff);
++	}
 +
 +	return 0;
 +}
