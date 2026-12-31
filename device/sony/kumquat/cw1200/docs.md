@@ -138,6 +138,23 @@ Writing `0x0ABC00B4` alone does not retune the VCO; firmware immediately calls `
 2. Set bit 13 (`0x2000`) of **`0x0ABC00B8`**, wait `120 µs` (if settling flag `*(u8 *)0x0400649C != 0`).
 3. Cut 2.2 2.4 GHz post-pulse (`band == 0`): clear bit 6 (`0x40`) of **`0x0ABC0084`** and bit 9 (`0x200`) of **`0x0ABC0050`**, wait `10 µs`, set both bits back, wait `10 µs`.
 
+### Live-Measured VCO/PLL Lock Width & Status Readback (`BX9030V0CX`)
+Probed directly over SDIO AHB (`cw1200_dump.ko`, receive-only, no firmware running, 26 MHz TCXO):
+
+| Register | Live Meaning |
+| --- | --- |
+| `0x0ABC00C8[7:0]` | **8-bit VCO Capacitor Bank Code** (`0xFF` = max C / lowest freq, `0x00` = min C / highest freq) |
+| `0x0ABC00C8[13:8]` | VCO coarse band / amplitude trim (`0x31`→`0x24` in 2.4 GHz, `0x45`→`0x34` in 5 GHz) |
+| `0x0ABC00CC` | PLL lock status (`0x00000001` in 2.4 GHz, `0x00040004` in 5 GHz) |
+| `0x0ABC00E8[31:16]` | **Hardware VCO Frequency Counter** (`f_RF ≈ cnt * 26/20` MHz in `band=0`; `cnt * 26/16` MHz in `band=1`) |
+| `0x0ABC00E8[15:0]` | Adjacent binary-search cap-bank trial codes (`cap+1`, `cap`) |
+
+- **2.4 GHz mode (`band = 0`, `0x0ABC00AC = 0x03FB30FB`, `0x0ABC00B0 = 0x0035723D`, `0x0ABC00B8 = 0x00202412`):**
+  - Continuous VCO lock from **`2163 MHz`** (`cap=0xFF`, `cnt=0x0680`) to **`2753 MHz`** (`cap=0x00`, `cnt=0x0846`) — **`590 MHz` continuous span** (covers 2.2 GHz S-band, 2.3 GHz, 2.4 GHz ISM/Wi-Fi/BLE/Zigbee, and 2.5–2.7 GHz LTE).
+- **5 GHz mode (`band = 1`, ROM `0xFFF147C4`: `0x0ABC00AC = 0x03FB71FB`, `0x0ABC00B0 = 0x0035823D`, `0x0ABC00B8 = 0x00202029`):**
+  - Continuous VCO lock from **`4477 MHz`** (`cap=0xFF`, `cnt=0x0AC3`) to **`6359 MHz`** (`cap=0x00`, `cnt=0x0F49`) — **`1,882 MHz` continuous span** (covers 4.9 GHz, all 5 GHz Wi-Fi/FPV, and up to 6.35 GHz Wi-Fi 6E).
+  - Note: Xperia U's `sdd_22.bin` leaves all 5 GHz calibration IEs (`0x43`, `0x45`, `0x47`) zeroed and the PCB has only a 2.4 GHz RF front-end/antenna path.
+
 ---
 
 ## 5. AFE Baseband Sample Capture Engine (`0x0ABB8180..0x0ABB82C0`) — SDR Primitive
@@ -167,10 +184,24 @@ The CW1200 AFE/DFE contains a **hardware 64-sample baseband capture RAM** used i
 | `[31:22]` | `0xFFC00000` | Synchronous block averaging count (`0` = single 64-sample snapshot, up to `1023` blocks; sample scaling shift computed at `0xFFF15E6C`) |
 
 ### Capture Sequence (`0xFFF15FD4` + `0xFFF15F7C` / `0xFFF2461A`)
-1. Configure mux (`0x0ABB81A8`) and capture parameters in `0x0ABB81AC` (with bits `[21:16] = 0x3F` for 64 samples).
-2. Trigger capture by writing `*(u32 *)0x0ABB81AC = cfg | 0x100`.
+1. Configure mux (`0x0ABB81A8`, bit 1 enables capture; live-tested `2`, `6`, `10`, `14` all update the buffer) and capture parameters in `0x0ABB81AC` (with bits `[21:16] = 0x3F` for 64 samples).
+2. Trigger capture by writing `*(u32 *)0x0ABB81AC = cfg | 0x100` (e.g. `0x003F0100` for single-shot 64-sample snapshot).
 3. Poll `*(u32 *)0x0ABB81AC & 0x8000` until clear.
-4. Read 64 words from `0x0ABB81C4 + 4*i` (`i = 0..63`); sign-extend 12-bit two's-complement (`val > (0x7FF << shift) ? val - (0x1000 << shift) : val`, right-shifted by averaging scale).
+4. Read 64 words from `0x0ABB81C4 + 4*i` (`i = 0..63`); live samples are **22-bit sign-extended two's complement** (`0x000000..0x3FFFFF`, i.e. 12-bit signed ADC samples before averaging shift: `v = (w & (1<<21)) ? w - (1<<22) : w`).
+
+### Live-Verified RX ADC & Front-End Controls (`BX9030V0CX`)
+- **`0x0ABB8004 = 0x00198600`** enables the AFE RX ADC clock/path.
+- **RF FSM State Tables (`0x0ABC0034..0x0ABC0098`):** 4 parallel per-state banks (`Bank A: 0x34..0x4C`, `Bank B: 0x50..0x68`, `Bank C: 0x6C..0x80`, `Bank D: 0x84..0x98`) indexed by the hardware RF FSM (or forced to State 0 via `0x0ABC0004 |= 2`, `0x0ABC0008 = 0x8000`, `0x0ABC0028 = 0x09001F01`, `0x0ABD0000 = 0x4000`).
+  - **`0x0ABC0050` bit 16 (`0x00010000`):** RX ADC mute/reset (`1` = exact `0` output, `0` = active RX ADC).
+  - **`0x0ABC0050` bit 21 (`0x00200000`):** RX DC-offset servo (`0` = rails ADC to `+2031`/`-2032`, `1` = settles near `0`).
+  - **`0x0ABC0034` bit 10 (`0x00000400`)** (and corresponding Bank A state entries `0x0ABC0038..0x0ABC004C`): **~18 dB RX gain step** (`0x1FFF`/`0x04FF` → `~10` LSB RMS; `0x00FF` → `~80` LSB RMS with the Sigma-Delta ADC's shaped quantization-noise hump clearly visible at 64-pt FFT bins 19–22).
+- **Hardware I/Q DC Accumulator (`0x0ABB80F0`, ROM `0xFFF146A8`):** Write `(1 << (16 + log2_N)) | 0x9` to `0x0ABB80F0`, poll bit 4 (`0x10`) until set, then read 23-bit signed accumulators from `0x0ABB810C` (`I`) and `0x0ABB8110` (`Q`).
+- **PAC RX Enable & Hardware RSSI / 11-Bin RPI Histogram (`0x09C00600` & `0x0ABC8000`, ROM `0xFFF0F86C` & `0xFFF14008..0xFFF14090`):**
+  - Setting **`*(u32 *)0x09C00600 |= 1`** asserts `PAC RX_EN` (status bit 19 rises, `0x09C00600 = 0x000C0001`), advancing the RF FSM into RX mode and clocking the Digital PHY & RSSI engine.
+  - **`0x0ABC8010`:** Instantaneous RSSI (poll bit 16 until clear, read `[7:0]`).
+  - **`0x0ABC8014 / 0x0ABC8018 / 0x0ABC801C / 0x0ABC8020`:** Hardware averaged RSSI (`0x0ABC801C` = duration, `0x0ABC8014 = 1` start, poll `0x0ABC8018` bit 0, read `0x0ABC8020`).
+  - **`0x0ABC8024 / 0x0ABC8028 / 0x0ABC802C` + `0x0ABC8074..0x0ABC809C`:** Hardware **11-bin 802.11k RPI/RSSI histogram** using the signed dBm bin thresholds at `0x0ABC8030..0x0ABC8070` (reset defaults `-87, -82, -77, -72, -67, -62, -57 dBm`, etc.).
+- **Note on bare-AHB vs firmware-initialized RX:** Over bare AHB without loading the 80-entry RX AGC table (`0x0AB80400`/`0x0AB80800`) and full `sdd_22.bin` FEM switch setup (`IE 0xEA`/`0xEB` → `0x0AA80000`), short 64-sample (`~1.6 µs`) snapshots show live RX ADC + analog baseband noise (`~80` LSB RMS) without catching strong OTA Wi-Fi spikes. Also note that mainline Linux `cw1200_sdio_disconnect()` unsubscribes SDIO IRQs before calling `cw1200_core_release()`, which causes a hang/watchdog reboot if `cw1200_wlan_sdio` is unbound via sysfs.
 
 ### Related AFE Calibration & AuxADC Registers (`0x0ABB8000..0x0ABB86FF`)
 - **TX / RX IQ & DC-Offset Compensation:**
