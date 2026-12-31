@@ -1,0 +1,36 @@
+diff --git a/drivers/mfd/sec-irq.c b/drivers/mfd/sec-irq.c
+--- a/drivers/mfd/sec-irq.c
++++ b/drivers/mfd/sec-irq.c
+@@ -415,10 +415,10 @@ int sec_irq_init(struct sec_pmic_dev *sec_pmic)
+ 	case S2MPU05:
+ 		sec_irq_chip = &s2mpu05_irq_chip;
+ 		break;
+ 	case S2MPS19X:
+-		sec_irq_chip = &s2mps19_irq_chip;
++		sec_irq_chip = &s2mps19_irq_chip_pmic;
+ 		break;
+ 	case S2MPS20X:
+-		sec_irq_chip = &s2mps20_irq_chip;
++		sec_irq_chip = &s2mps20_irq_chip_pmic;
+ 		break;
+ 	default:
+ 		return dev_err_probe(sec_pmic->dev, -EINVAL,
+diff --git a/drivers/rtc/rtc-s5m.c b/drivers/rtc/rtc-s5m.c
+--- a/drivers/rtc/rtc-s5m.c
++++ b/drivers/rtc/rtc-s5m.c
+@@ -18,6 +18,7 @@
+ #include <linux/mfd/samsung/irq.h>
+ #include <linux/mfd/samsung/rtc.h>
+ #include <linux/mfd/samsung/s2mps14.h>
++#include <linux/mfd/samsung/s2mps19.h>
+ 
+ /*
+  * Maximum number of retries for checking changes in UDR field
+@@ -740,6 +741,7 @@ static int s5m_rtc_probe(struct platform_device *pdev)
+ 					     "Failed to allocate regmap\n");
+ 	} else if (device_type == S2MPS19X) {
+ 		info->regs = &s2mps19_rtc_regs;
++		alarm_irq = S2MPS19_IRQ_RTCA0;
+ 	} else if (device_type == S2MPG10) {
+ 		info->regs = &s2mpg10_rtc_regs;
+ 		alarm_irq = S2MPG10_IRQ_RTCA0;

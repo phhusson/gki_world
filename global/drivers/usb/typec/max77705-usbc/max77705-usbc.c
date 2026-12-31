@@ -870,8 +870,10 @@ static void max77705_usbc_read_vdm_resp(struct max77705_usbc *usbc, u8 id,
 				 caps, usbc->dp_pin_assignment,
 				 !!(usbc->dp_pin_assignment & 0x04),
 				 !!(usbc->dp_pin_assignment & 0x08));
-			if (usbc->dp_pin_assignment)
+			if (usbc->dp_pin_assignment) {
+				usbc->dp_configured = false;
 				max77705_usbc_send_dp_enter_mode(usbc);
+			}
 		}
 		break;
 	case MAX77705_VDM_ID_ENTER_MODE:
