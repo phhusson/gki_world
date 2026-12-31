@@ -81,6 +81,18 @@ if [ -b /dev/sda2 ]; then
 				fi
 			fi
 		fi
+		if [ ! -f /lib/firmware/sns.reg ] && [ -r /mnt/persist/sensors/sns.reg ]; then
+			cp /mnt/persist/sensors/sns.reg /lib/firmware/sns.reg
+			for r in /sys/class/remoteproc/remoteproc*; do
+				[ -e "$r/name" ] || continue
+				if [ "$(cat "$r/name" 2>/dev/null)" = "slpi" ]; then
+					echo stop > "$r/state" 2>/dev/null || true
+					sleep 1
+					echo start > "$r/state" 2>/dev/null || true
+					break
+				fi
+			done
+		fi
 		umount /mnt/persist 2>/dev/null || true
 	fi
 fi

@@ -202,7 +202,8 @@ if [ -f "$FW_INITRAMFS" ]; then
 		'lib/firmware/qcom/msm8998/fxtec/wlanmdsp.mbn' \
 		'lib/firmware/qcom/msm8998/fxtec/modemuw.jsn' \
 		'lib/firmware/qcom/msm8998/fxtec/modemr.jsn' \
-		'lib/firmware/qcom/msm8998/fxtec/ipa_fws.*' 2>/dev/null)
+		'lib/firmware/qcom/msm8998/fxtec/ipa_fws.*' \
+		'lib/firmware/sns.reg' 2>/dev/null)
 fi
 if [ -f "$HOME/tmp/firmware-pro1/sns.reg" ]; then
 	mkdir -p "$R/lib/firmware/qcom/msm8998/fxtec"
