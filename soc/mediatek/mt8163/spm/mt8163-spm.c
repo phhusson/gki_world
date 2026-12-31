@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * MediaTek MT8163 System Power Manager (SPM) suspend-to-RAM ("deep") and
- * Deep Idle ("dpidle" cpuidle) driver.
+ * MediaTek MT8163 System Power Manager (SPM) suspend-to-RAM ("deep"),
+ * Deep Idle ("dpidle"), and Screen-On Deep Idle ("SODI") cpuidle driver.
  *
- * Drives the MT8163 SPM PCM sequencer (0x10006000) with the stock suspend
- * microcode ("mt8163_spm_suspend.bin") for:
- *  - Full S3 deep suspend via ATF PSCI CPU_SUSPEND(0x02010000)
- *  - Active unfrozen Deep Idle (LPDDR3 Self-Refresh + PLL gating in WFI mode)
- *    via cpuidle when CPU1-3 are offline and display/GPU/USB/bus masters are idle
+ * Drives the MT8163 SPM PCM sequencer (0x10006000) with:
+ *  - Stock suspend microcode ("mt8163_spm_suspend.bin") for full S3 deep
+ *    suspend via ATF PSCI CPU_SUSPEND(0x02010000) and active unfrozen
+ *    Deep Idle (LPDDR3 Self-Refresh + PLL gating in WFI mode)
+ *  - Stock SODI microcode ("mt8163_spm_sodi.bin") for Screen-On Deep Idle
+ *    in WFI mode when display is active and CPU1-3 + non-display masters are
+ *    idle (PMIC wrap phase 2, unmasked DISP_REQ handshake)
  *  - Hardware DCM and DRAMC/DDRPHY dynamic clock gating (mt_dcm_init)
  */
 
@@ -134,6 +136,8 @@
 #define SPM_CPU123_PWR_MASK		0x00001c00U /* bits 10..12: CA7_CPU1..3 */
 /* DISP(3), MFG(4), ISP(5), VDEC(7), VENC(21), MFG_ASYNC(23), AUDIO(24) */
 #define SPM_DPIDLE_SUBSYS_PWR_MASK	0x01a000b8U
+#define SPM_DISP_PWR_BIT		BIT(3)
+#define SPM_SODI_SUBSYS_PWR_MASK	(SPM_DPIDLE_SUBSYS_PWR_MASK & ~SPM_DISP_PWR_BIT)
 
 /* PCM_FLAGS bits */
 #define SPM_FLAG_CPU_PDN_DIS		BIT(0)
@@ -141,6 +145,13 @@
 #define SPM_FLAG_DDRPHY_PDN_DIS		BIT(2)
 #define SPM_FLAG_DEFAULT		0x01000038U /* full S3 deep sleep */
 #define SPM_DPIDLE_FLAGS_DEFAULT	(SPM_FLAG_DEFAULT | SPM_FLAG_CPU_PDN_DIS)
+/*
+ * Stock MT8163 SODI flags (spm_go_to_sodi with infra_gce off and
+ * mempll_pwr_mode=0 so PCM skips MD32/SCP 0x100598xx handshakes) plus
+ * CPU_PDN_DIS for WFI-mode entry:
+ *   BIT(24) | BIT(13) | BIT(12) | BIT(9) | BIT(7) | BIT(0)
+ */
+#define SPM_SODI_FLAGS_DEFAULT		0x01003281U
 
 /*
  * Default wakeup sources: PCM_TIMER(0), SPM_MERGE(1), KP(2), CONN2AP(5),
@@ -148,6 +159,8 @@
  * ALL_MD32(28).
  */
 #define SPM_WAKE_SRC_DEFAULT		0x1000c4e7U
+/* Stock SODI wake_src (0x0150c4f6 & ~BIT(24)) | PCM_TIMER(0) */
+#define SPM_SODI_WAKE_SRC_DEFAULT	0x0050c4f7U
 
 /* TOPRGU watchdog registers */
 #define WDT_MODE			0x000
@@ -169,6 +182,7 @@
 #define MT8163_PSCI_CLUSTER_PDN		0x02010000U
 
 #define MT8163_SPM_FW_NAME		"mt8163_spm_suspend.bin"
+#define MT8163_SPM_SODI_FW_NAME		"mt8163_spm_sodi.bin"
 #define MT8163_SPM_FW_MAX_BYTES		8192
 
 /* Arch timer runs at 13 MHz on MT8163 */
@@ -214,6 +228,12 @@ struct mt8163_spm {
 	u32 pcm_words;
 	bool fw_loaded;
 
+	void *sodi_buf;
+	dma_addr_t sodi_dma;
+	u32 sodi_words;
+	bool sodi_fw_loaded;
+	bool sodi_fw_missing;
+
 	u32 pcm_flags;
 	u32 wake_src;
 	u32 timer_sec;
@@ -225,6 +245,14 @@ struct mt8163_spm {
 	u64 dpidle_count;
 	u64 dpidle_total_ticks;
 	struct mt8163_spm_wake_status last_dpidle;
+
+	u32 sodi_enable;
+	u32 sodi_flags;
+	u32 sodi_wake_src;
+	u64 sodi_count;
+	u64 sodi_total_ticks;
+	struct mt8163_spm_wake_status last_sodi;
+
 	struct delayed_work dpidle_prep_work;
 
 	u64 suspend_count;
@@ -292,9 +320,9 @@ static int mt8163_spm_hw_init(struct mt8163_spm *spm)
 	return 0;
 }
 
-static void mt8163_spm_load_pwrap_phase1(struct mt8163_spm *spm)
+static void mt8163_spm_load_pwrap_phase(struct mt8163_spm *spm, bool is_sodi)
 {
-	/* Stock MT8163 PMIC_WRAP_PHASE_SUSPEND/DEEPIDLE command table (MT6323) */
+	/* Stock MT8163 PMIC_WRAP_PHASE_SUSPEND/DEEPIDLE (phase 1) */
 	static const u32 phase1[8][2] = {
 		{ 0x04b4, 0x0001 },
 		{ 0x04b4, 0x0000 },
@@ -305,14 +333,26 @@ static void mt8163_spm_load_pwrap_phase1(struct mt8163_spm *spm)
 		{ 0x04b0, 0x0002 },
 		{ 0x04b0, 0x0000 },
 	};
+	/* Stock MT8163 PMIC_WRAP_PHASE_SODI (phase 2) */
+	static const u32 phase2[8][2] = {
+		{ 0x04b0, 0x0002 },
+		{ 0x04b0, 0x0000 },
+		{ 0x04fc, 0x0002 },
+		{ 0x04fc, 0x0000 },
+		{ 0x0220, 0x0048 },
+		{ 0x0220, 0x0038 },
+		{ 0x0a62, 0x0100 },
+		{ 0x0a62, 0x0000 },
+	};
+	const u32 (*tbl)[2] = is_sodi ? phase2 : phase1;
 	int i;
 
 	if (!spm->pwrap_base)
 		return;
 
 	for (i = 0; i < 8; i++) {
-		writel(phase1[i][0], spm->pwrap_base + PWRAP_DVFS_ADR0 + i * 8);
-		writel(phase1[i][1], spm->pwrap_base + PWRAP_DVFS_WDATA0 + i * 8);
+		writel(tbl[i][0], spm->pwrap_base + PWRAP_DVFS_ADR0 + i * 8);
+		writel(tbl[i][1], spm->pwrap_base + PWRAP_DVFS_WDATA0 + i * 8);
 	}
 	wmb();
 }
@@ -365,62 +405,90 @@ static void mt8163_dcm_enable(struct mt8163_spm *spm)
 		writel(val | BIT(31), spm->infracfg_base + DFS_MEM_DCM_CTRL);
 }
 
-static int mt8163_spm_load_firmware_locked(struct mt8163_spm *spm)
+static int mt8163_spm_load_fw_buf_locked(struct mt8163_spm *spm,
+					 const char *name,
+					 void **buf, dma_addr_t *dma,
+					 u32 *words, bool *loaded)
 {
 	const struct firmware *fw;
 	int ret;
 
-	if (spm->fw_loaded)
+	if (*loaded)
 		return 0;
 
-	ret = request_firmware(&fw, MT8163_SPM_FW_NAME, &spm->pdev->dev);
+	ret = request_firmware(&fw, name, &spm->pdev->dev);
 	if (ret) {
-		pr_err("failed to load %s (%d)\n", MT8163_SPM_FW_NAME, ret);
+		pr_err("failed to load %s (%d)\n", name, ret);
 		return ret;
 	}
 
 	if (fw->size == 0 || (fw->size % 4) != 0 ||
 	    fw->size > MT8163_SPM_FW_MAX_BYTES) {
-		pr_err("invalid firmware size %zu\n", fw->size);
+		pr_err("invalid firmware %s size %zu\n", name, fw->size);
 		release_firmware(fw);
 		return -EINVAL;
 	}
 
-	if (!spm->pcm_buf) {
-		spm->pcm_buf = dma_alloc_coherent(&spm->pdev->dev,
-						  MT8163_SPM_FW_MAX_BYTES,
-						  &spm->pcm_dma, GFP_KERNEL);
-		if (!spm->pcm_buf) {
+	if (!*buf) {
+		*buf = dma_alloc_coherent(&spm->pdev->dev,
+					  MT8163_SPM_FW_MAX_BYTES,
+					  dma, GFP_KERNEL);
+		if (!*buf) {
 			release_firmware(fw);
 			return -ENOMEM;
 		}
-		if (spm->pcm_dma > U32_MAX) {
-			pr_err("PCM DMA addr %pad exceeds 32-bit\n",
-			       &spm->pcm_dma);
+		if (*dma > U32_MAX) {
+			pr_err("PCM DMA addr %pad exceeds 32-bit\n", dma);
 			dma_free_coherent(&spm->pdev->dev,
 					  MT8163_SPM_FW_MAX_BYTES,
-					  spm->pcm_buf, spm->pcm_dma);
-			spm->pcm_buf = NULL;
+					  *buf, *dma);
+			*buf = NULL;
 			release_firmware(fw);
 			return -EOVERFLOW;
 		}
 	}
 
-	memcpy(spm->pcm_buf, fw->data, fw->size);
+	memcpy(*buf, fw->data, fw->size);
 	wmb();
-	spm->pcm_words = fw->size / 4;
-	WRITE_ONCE(spm->fw_loaded, true);
+	*words = fw->size / 4;
+	WRITE_ONCE(*loaded, true);
 	release_firmware(fw);
 
-	pr_info("loaded %s (%u words @ dma %pad)\n",
-		MT8163_SPM_FW_NAME, spm->pcm_words, &spm->pcm_dma);
+	pr_info("loaded %s (%u words @ dma %pad)\n", name, *words, dma);
 	return 0;
 }
 
-static void mt8163_spm_program_pcm(struct mt8163_spm *spm, u32 flags,
-				   u32 wake_src, u32 timer_val,
+static int mt8163_spm_load_firmware_locked(struct mt8163_spm *spm)
+{
+	return mt8163_spm_load_fw_buf_locked(spm, MT8163_SPM_FW_NAME,
+					     &spm->pcm_buf, &spm->pcm_dma,
+					     &spm->pcm_words, &spm->fw_loaded);
+}
+
+static int mt8163_spm_load_sodi_firmware_locked(struct mt8163_spm *spm)
+{
+	int ret;
+
+	if (spm->sodi_fw_loaded)
+		return 0;
+	if (spm->sodi_fw_missing)
+		return -ENOENT;
+
+	ret = mt8163_spm_load_fw_buf_locked(spm, MT8163_SPM_SODI_FW_NAME,
+					    &spm->sodi_buf, &spm->sodi_dma,
+					    &spm->sodi_words,
+					    &spm->sodi_fw_loaded);
+	if (ret == -ENOENT)
+		spm->sodi_fw_missing = true;
+	return ret;
+}
+
+static void mt8163_spm_program_pcm(struct mt8163_spm *spm, bool is_sodi,
+				   u32 flags, u32 wake_src, u32 timer_val,
 				   u32 wdt_margin_ticks, u32 wdt_mode_bits)
 {
+	dma_addr_t fw_dma = is_sodi ? spm->sodi_dma : spm->pcm_dma;
+	u32 fw_words = is_sodi ? spm->sodi_words : spm->pcm_words;
 	u32 con0, con1;
 	int i;
 
@@ -429,8 +497,8 @@ static void mt8163_spm_program_pcm(struct mt8163_spm *spm, u32 flags,
 	spm_write(spm, SPM_PCM_CON1, con1 | SPM_PROJECT_CODE | 0x5c48);
 
 	/* __spm_kick_im_to_fetch */
-	spm_write(spm, SPM_PCM_IM_PTR, lower_32_bits(spm->pcm_dma));
-	spm_write(spm, SPM_PCM_IM_LEN, spm->pcm_words - 1);
+	spm_write(spm, SPM_PCM_IM_PTR, lower_32_bits(fw_dma));
+	spm_write(spm, SPM_PCM_IM_LEN, fw_words - 1);
 	con0 = spm_read(spm, SPM_PCM_CON0) & ~0x3U;
 	spm_write(spm, SPM_PCM_CON0, con0 | SPM_PROJECT_CODE | 0x2);
 	spm_write(spm, SPM_PCM_CON0, con0 | SPM_PROJECT_CODE | 0x0);
@@ -443,19 +511,33 @@ static void mt8163_spm_program_pcm(struct mt8163_spm *spm, u32 flags,
 	spm_write(spm, SPM_PCM_PWR_IO_EN, 0x800000);
 	spm_write(spm, SPM_PCM_PWR_IO_EN, 0x0);
 
-	/* __spm_init_event_vector (pcm_suspend_v00.04_mt8163_20151222_v8) */
-	spm_write(spm, SPM_PCM_EVENT_VECTOR0, 0x0000002b);
-	spm_write(spm, SPM_PCM_EVENT_VECTOR1, 0x003b002c);
-	spm_write(spm, SPM_PCM_EVENT_VECTOR2, 0x007f003e);
-	spm_write(spm, SPM_PCM_EVENT_VECTOR3, 0x00c7003f);
+	/* __spm_init_event_vector */
+	if (is_sodi) {
+		/* pcm_sodi_v00.04_mt8163_20151224 */
+		spm_write(spm, SPM_PCM_EVENT_VECTOR0, 0x0090003e);
+		spm_write(spm, SPM_PCM_EVENT_VECTOR1, 0x00ac003f);
+		spm_write(spm, SPM_PCM_EVENT_VECTOR2, 0x0000003e);
+		spm_write(spm, SPM_PCM_EVENT_VECTOR3, 0x003a003f);
+	} else {
+		/* pcm_suspend_v00.04_mt8163_20151222_v8 */
+		spm_write(spm, SPM_PCM_EVENT_VECTOR0, 0x0000002b);
+		spm_write(spm, SPM_PCM_EVENT_VECTOR1, 0x003b002c);
+		spm_write(spm, SPM_PCM_EVENT_VECTOR2, 0x007f003e);
+		spm_write(spm, SPM_PCM_EVENT_VECTOR3, 0x00c7003f);
+	}
 	spm_write(spm, SPM_PCM_EVENT_VECTOR4, 0x0);
 	spm_write(spm, SPM_PCM_EVENT_VECTOR5, 0x0);
 	spm_write(spm, SPM_PCM_EVENT_VECTOR6, 0x0);
 	spm_write(spm, SPM_PCM_EVENT_VECTOR7, 0x0);
 
-	/* __spm_set_power_control */
+	/*
+	 * __spm_set_power_control:
+	 * SODI clears BIT(17) (disp_req_mask=1) so DISP_RDMA0's DDREN
+	 * handshake directly drives SPM DRAM self-refresh entry/exit.
+	 */
 	spm_write(spm, SPM_AP_STANBY_CON,
-		  (spm_read(spm, SPM_AP_STANBY_CON) & BIT(25)) | 0x00a30010);
+		  (spm_read(spm, SPM_AP_STANBY_CON) & BIT(25)) |
+		  (is_sodi ? 0x00a10010U : 0x00a30010U));
 	spm_write(spm, SPM_PCM_SRC_REQ, 0x0);
 	spm_write(spm, SPM_SLEEP_TWAM_CON, 0x1f);
 	for (i = 0; i < 8; i++)
@@ -486,7 +568,10 @@ static void mt8163_spm_program_pcm(struct mt8163_spm *spm, u32 flags,
 	spm_write(spm, SPM_CLK_CON, spm_read(spm, SPM_CLK_CON) & ~BIT(14));
 	spm_write(spm, SPM_PCM_FLAGS, flags);
 	spm_write(spm, SPM_PCM_RSV_CON, 0x0);
-	spm_write(spm, SPM_CLK_CON, spm_read(spm, SPM_CLK_CON) | BIT(5));
+	if (is_sodi)
+		spm_write(spm, SPM_CLK_CON, spm_read(spm, SPM_CLK_CON) & ~BIT(5));
+	else
+		spm_write(spm, SPM_CLK_CON, spm_read(spm, SPM_CLK_CON) | BIT(5));
 	spm_write(spm, SPM_PCM_PWR_IO_EN, 0x81);
 	con0 = spm_read(spm, SPM_PCM_CON0) & ~0x3U;
 	spm_write(spm, SPM_PCM_CON0, con0 | SPM_PROJECT_CODE | 0x1);
@@ -629,7 +714,7 @@ static int mt8163_spm_enter(suspend_state_t state)
 		}
 	}
 
-	mt8163_spm_load_pwrap_phase1(spm);
+	mt8163_spm_load_pwrap_phase(spm, false);
 	spm_write(spm, SPM_POWERON_CONFIG_EN, SPM_PROJECT_CODE | 0x1);
 	spm_write(spm, SPM_CLK_SETTLE, 0x80);
 
@@ -638,7 +723,7 @@ static int mt8163_spm_enter(suspend_state_t state)
 		goto restore_wdt;
 
 	timer_val = spm->timer_sec ? spm->timer_sec * 32768U : 0x0a8c0000U;
-	mt8163_spm_program_pcm(spm, flags, spm->wake_src, timer_val,
+	mt8163_spm_program_pcm(spm, false, flags, spm->wake_src, timer_val,
 			       0xf0000U, 0x100U);
 
 	/* Enter WFI (Mode 1) or PSCI cluster power-down (Mode 2) */
@@ -694,20 +779,27 @@ static void mt8163_spm_dpidle_prep_work(struct work_struct *work)
 {
 	struct mt8163_spm *spm =
 		container_of(work, struct mt8163_spm, dpidle_prep_work.work);
-	bool want = READ_ONCE(spm->dpidle_enable) && num_online_cpus() == 1;
+	bool want_dpidle = READ_ONCE(spm->dpidle_enable);
+	bool want_sodi = READ_ONCE(spm->sodi_enable);
+	bool want = (want_dpidle || want_sodi) && num_online_cpus() == 1;
 	int ret;
 
 	mutex_lock(&spm->scp_lock);
-	if (want && !spm->dpidle_scp_held) {
-		ret = mt8163_spm_load_firmware_locked(spm);
-		if (ret)
+	if (want) {
+		if (want_dpidle)
+			mt8163_spm_load_firmware_locked(spm);
+		if (want_sodi)
+			mt8163_spm_load_sodi_firmware_locked(spm);
+		if (!spm->fw_loaded && !spm->sodi_fw_loaded)
 			goto out_unlock;
-		if (spm->scp_clk) {
-			ret = clk_prepare_enable(spm->scp_clk);
-			if (ret)
-				goto out_unlock;
+		if (!spm->dpidle_scp_held) {
+			if (spm->scp_clk) {
+				ret = clk_prepare_enable(spm->scp_clk);
+				if (ret)
+					goto out_unlock;
+			}
+			spm->dpidle_scp_held = true;
 		}
-		spm->dpidle_scp_held = true;
 		WRITE_ONCE(spm->dpidle_ready, true);
 	} else if (!want && spm->dpidle_scp_held) {
 		WRITE_ONCE(spm->dpidle_ready, false);
@@ -736,15 +828,28 @@ static int mt8163_spm_cpu_offline(unsigned int cpu)
 {
 	struct mt8163_spm *spm = g_spm;
 
-	if (spm && READ_ONCE(spm->dpidle_enable))
+	if (spm && (READ_ONCE(spm->dpidle_enable) || READ_ONCE(spm->sodi_enable)))
 		mod_delayed_work(system_wq, &spm->dpidle_prep_work,
 				 msecs_to_jiffies(50));
 	return 0;
 }
 
+static bool mt8163_spm_infra_cg_idle(struct mt8163_spm *spm)
+{
+	u32 cg0, cg1;
+
+	if (!spm->infracfg_base)
+		return true;
+
+	cg0 = readl(spm->infracfg_base + INFRA_CG0_STA);
+	cg1 = readl(spm->infracfg_base + INFRA_CG1_STA);
+	return (cg0 & INFRA_CG0_DPIDLE_MASK) == INFRA_CG0_DPIDLE_MASK &&
+	       (cg1 & INFRA_CG1_DPIDLE_MASK) == INFRA_CG1_DPIDLE_MASK;
+}
+
 static bool mt8163_spm_dpidle_hw_idle(struct mt8163_spm *spm)
 {
-	u32 pwr, pwr2, cg0, cg1;
+	u32 pwr, pwr2;
 
 	pwr = spm_read(spm, SPM_PWR_STATUS);
 	pwr2 = spm_read(spm, SPM_PWR_STATUS_2ND);
@@ -752,15 +857,22 @@ static bool mt8163_spm_dpidle_hw_idle(struct mt8163_spm *spm)
 	    (pwr2 & (SPM_CPU123_PWR_MASK | SPM_DPIDLE_SUBSYS_PWR_MASK)))
 		return false;
 
-	if (spm->infracfg_base) {
-		cg0 = readl(spm->infracfg_base + INFRA_CG0_STA);
-		cg1 = readl(spm->infracfg_base + INFRA_CG1_STA);
-		if ((cg0 & INFRA_CG0_DPIDLE_MASK) != INFRA_CG0_DPIDLE_MASK ||
-		    (cg1 & INFRA_CG1_DPIDLE_MASK) != INFRA_CG1_DPIDLE_MASK)
-			return false;
-	}
+	return mt8163_spm_infra_cg_idle(spm);
+}
 
-	return true;
+static bool mt8163_spm_sodi_hw_idle(struct mt8163_spm *spm)
+{
+	u32 pwr, pwr2;
+
+	pwr = spm_read(spm, SPM_PWR_STATUS);
+	pwr2 = spm_read(spm, SPM_PWR_STATUS_2ND);
+	if (!(pwr & SPM_DISP_PWR_BIT))
+		return false;
+	if ((pwr & (SPM_CPU123_PWR_MASK | SPM_SODI_SUBSYS_PWR_MASK)) ||
+	    (pwr2 & (SPM_CPU123_PWR_MASK | SPM_SODI_SUBSYS_PWR_MASK)))
+		return false;
+
+	return mt8163_spm_infra_cg_idle(spm);
 }
 
 static u64 mt8163_spm_next_arch_timer_us(void)
@@ -804,16 +916,23 @@ static int mt8163_spm_enter_dpidle(struct cpuidle_device *dev,
 	u64 sleep_us, cntp_ctl, cntp_tval, cntv_ctl, cntv_tval;
 	u32 gic_en[GICD_NUM_WORDS];
 	u32 timer_val, axi;
-	bool uart_asleep = false;
+	bool uart_asleep = false, is_sodi = false;
 	int i;
 
 	if (!spm || dev->cpu != 0 || !READ_ONCE(spm->dpidle_ready) ||
-	    !READ_ONCE(spm->fw_loaded) || num_online_cpus() != 1) {
+	    num_online_cpus() != 1) {
 		cpu_do_idle();
 		return 0;
 	}
 
-	if (!mt8163_spm_dpidle_hw_idle(spm)) {
+	if (READ_ONCE(spm->dpidle_enable) && READ_ONCE(spm->fw_loaded) &&
+	    mt8163_spm_dpidle_hw_idle(spm)) {
+		is_sodi = false;
+	} else if (READ_ONCE(spm->sodi_enable) &&
+		   READ_ONCE(spm->sodi_fw_loaded) &&
+		   mt8163_spm_sodi_hw_idle(spm)) {
+		is_sodi = true;
+	} else {
 		cpu_do_idle();
 		return 0;
 	}
@@ -859,7 +978,7 @@ static int mt8163_spm_enter_dpidle(struct cpuidle_device *dev,
 		}
 	}
 
-	mt8163_spm_load_pwrap_phase1(spm);
+	mt8163_spm_load_pwrap_phase(spm, is_sodi);
 	spm_write(spm, SPM_POWERON_CONFIG_EN, SPM_PROJECT_CODE | 0x1);
 	spm_write(spm, SPM_CLK_SETTLE, 0x80);
 
@@ -882,8 +1001,11 @@ static int mt8163_spm_enter_dpidle(struct cpuidle_device *dev,
 	dsb(sy);
 	isb();
 
-	mt8163_spm_program_pcm(spm, spm->dpidle_flags, spm->dpidle_wake_src,
-			       timer_val, 2U * 32768U, 0x300U);
+	mt8163_spm_program_pcm(spm, is_sodi,
+			       is_sodi ? spm->sodi_flags : spm->dpidle_flags,
+			       is_sodi ? spm->sodi_wake_src : spm->dpidle_wake_src,
+			       timer_val, 2U * 32768U,
+			       is_sodi ? 0x100U : 0x300U);
 
 	/* Pause arch timer compare across WFI; CNTPCT continues ticking at 13 MHz */
 	cntp_ctl = read_sysreg(cntp_ctl_el0);
@@ -913,9 +1035,15 @@ static int mt8163_spm_enter_dpidle(struct cpuidle_device *dev,
 		writel(gic_en[i], spm->gicd_base + GICD_ISENABLER + i * 4);
 	dsb(sy);
 
-	mt8163_spm_finish_pcm(spm, &spm->last_dpidle, 0);
-	spm->dpidle_count++;
-	spm->dpidle_total_ticks += spm->last_dpidle.timer_out;
+	if (is_sodi) {
+		mt8163_spm_finish_pcm(spm, &spm->last_sodi, 0);
+		spm->sodi_count++;
+		spm->sodi_total_ticks += spm->last_sodi.timer_out;
+	} else {
+		mt8163_spm_finish_pcm(spm, &spm->last_dpidle, 0);
+		spm->dpidle_count++;
+		spm->dpidle_total_ticks += spm->last_dpidle.timer_out;
+	}
 
 	if (uart_asleep) {
 		writel(readl(spm->uart0_base + UART_SLEEP_REQ) & ~BIT(0),
@@ -969,6 +1097,32 @@ static int mt8163_spm_dpidle_enable_get(void *data, u64 *val)
 DEFINE_DEBUGFS_ATTRIBUTE(mt8163_spm_dpidle_enable_fops,
 			 mt8163_spm_dpidle_enable_get,
 			 mt8163_spm_dpidle_enable_set, "%llu\n");
+
+static int mt8163_spm_sodi_enable_set(void *data, u64 val)
+{
+	struct mt8163_spm *spm = data;
+
+	if (val) {
+		mutex_lock(&spm->scp_lock);
+		spm->sodi_fw_missing = false;
+		mutex_unlock(&spm->scp_lock);
+	}
+	WRITE_ONCE(spm->sodi_enable, val ? 1 : 0);
+	mod_delayed_work(system_wq, &spm->dpidle_prep_work, 0);
+	flush_delayed_work(&spm->dpidle_prep_work);
+	return 0;
+}
+
+static int mt8163_spm_sodi_enable_get(void *data, u64 *val)
+{
+	struct mt8163_spm *spm = data;
+
+	*val = READ_ONCE(spm->sodi_enable);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(mt8163_spm_sodi_enable_fops,
+			 mt8163_spm_sodi_enable_get,
+			 mt8163_spm_sodi_enable_set, "%llu\n");
 #endif /* CONFIG_CPU_IDLE */
 
 static int mt8163_spm_status_show(struct seq_file *s, void *unused)
@@ -1006,6 +1160,18 @@ static int mt8163_spm_status_show(struct seq_file *s, void *unused)
 		   spm->last_dpidle.r12,
 		   spm->last_dpidle.debug_flag,
 		   spm->last_dpidle.timer_out);
+	seq_printf(s, "sodi_fw_loaded: %d (%u words @ %pad)\n",
+		   READ_ONCE(spm->sodi_fw_loaded), spm->sodi_words,
+		   &spm->sodi_dma);
+	seq_printf(s, "sodi_enable: %u\n", READ_ONCE(spm->sodi_enable));
+	seq_printf(s, "sodi_count: %llu (total_ms=%llu)\n",
+		   spm->sodi_count,
+		   div_u64(spm->sodi_total_ticks * 1000ULL, 32768U));
+	seq_printf(s, "sodi_last_r12: 0x%08x (r13=0x%08x dbg=0x%08x timer=%u)\n",
+		   spm->last_sodi.r12,
+		   spm->last_sodi.r13,
+		   spm->last_sodi.debug_flag,
+		   spm->last_sodi.timer_out);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(mt8163_spm_status);
@@ -1090,6 +1256,9 @@ static int mt8163_spm_probe(struct platform_device *pdev)
 	spm->dpidle_enable = 1;
 	spm->dpidle_flags = SPM_DPIDLE_FLAGS_DEFAULT;
 	spm->dpidle_wake_src = SPM_WAKE_SRC_DEFAULT;
+	spm->sodi_enable = 1;
+	spm->sodi_flags = SPM_SODI_FLAGS_DEFAULT;
+	spm->sodi_wake_src = SPM_SODI_WAKE_SRC_DEFAULT;
 
 	ret = mt8163_spm_hw_init(spm);
 	if (ret)
@@ -1144,12 +1313,18 @@ static int mt8163_spm_probe(struct platform_device *pdev)
 				   &spm->dpidle_flags);
 		debugfs_create_x32("dpidle_wake_src", 0644, spm->dbg_dir,
 				   &spm->dpidle_wake_src);
+		debugfs_create_file("sodi_enable", 0644, spm->dbg_dir, spm,
+				    &mt8163_spm_sodi_enable_fops);
+		debugfs_create_x32("sodi_flags", 0644, spm->dbg_dir,
+				   &spm->sodi_flags);
+		debugfs_create_x32("sodi_wake_src", 0644, spm->dbg_dir,
+				   &spm->sodi_wake_src);
 #endif
 		debugfs_create_file("status", 0444, spm->dbg_dir, spm,
 				    &mt8163_spm_status_fops);
 	}
 
-	dev_info(&pdev->dev, "registered MT8163 SPM deep suspend and cpuidle dpidle ops (irq=%d)\n",
+	dev_info(&pdev->dev, "registered MT8163 SPM deep suspend and cpuidle dpidle/sodi ops (irq=%d)\n",
 		 spm->irq);
 	return 0;
 }

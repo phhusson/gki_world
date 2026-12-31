@@ -17,9 +17,10 @@ Mainline Linux `6.18.67` bringup on the Asus ZenPad 10 (`p028` / Z301M, MediaTek
 - **DVFS, Power Domains & Suspend-to-RAM**:
   - CPUFreq (`mediatek-cpufreq` `0015`, `600–1300 MHz`, `FAN53555`/`SYM827` `ext_vproc` `1.15–1.30 V`, `schedutil` with zero same-voltage I2C writes) + thermal (`mtk-thermal` + `auxadc`).
   - `scpsys` MTCMOS power domains (`0019`, `0020`, `mtk-pm-domains`): `DISP/MM`, `MFG`, `VDEC`, `VENC`, `ISP`, and `AUDIO` dynamically power off when idle (`SPM_PWR_STATUS` `0x03effffa` → `0x024fff42` blanked), with Panfrost runtime `mmpll` gating (`0022`) and hardware DCM + DRAMC/DDRPHY dynamic clock gating (`PHYCLKDYNGEN`).
-  - Full S3 `deep` suspend-to-RAM and automatic `cpuidle` `SPM-DPIDLE` ([mt8163-spm.c](../../soc/mediatek/mt8163/spm/mt8163-spm.c)) using `mt8163_spm_suspend.bin`:
-    - `deep` suspend via ATF `PSCI CPU_SUSPEND(0x02010000)` + CPU1–3 MTCMOS hotplug kill (`0018`), waking cleanly on RTC, power key, and Wi-Fi `CONN2AP`.
+  - Full S3 `deep` suspend-to-RAM and automatic `cpuidle` `SPM-DPIDLE` / `SPM-SODI` ([mt8163-spm.c](../../soc/mediatek/mt8163/spm/mt8163-spm.c)):
+    - `deep` suspend via ATF `PSCI CPU_SUSPEND(0x02010000)` + CPU1–3 MTCMOS hotplug kill (`0018`) using `mt8163_spm_suspend.bin`, waking cleanly on RTC, power key, and Wi-Fi `CONN2AP`.
     - `cpuidle` `SPM-DPIDLE` enters WFI-mode LPDDR3 Self-Refresh + PLL gating automatically on CPU0 when CPU1–3 are offlined and display/GPU/USB/bus masters are idle (`<100 mA @ 4.9 V`, `<0.45 W` blanked with Wi-Fi associated, ~9 ms ICMP ping RTT and 0% loss).
+    - `cpuidle` `SPM-SODI` (Screen-On Deep Idle) uses `mt8163_spm_sodi.bin` (`pcm_sodi_v00.04_mt8163_20151224`, PMIC wrap phase 2, `sodi_flags=0x01003281`, unmasked `DISP_REQ` handshake) automatically on CPU0 when CPU1–3 are offlined and the display is active (~99% residency, glitch-free at 60 Hz and 52.6 Hz).
   - Blanked-idle wakeup tuning (`CONFIG_RCU_LAZY`, `CONFIG_CPU_IDLE`, CFS Wi-Fi RX workqueue, event-driven `gkiw-adbd` & `init`): total blanked-idle IRQs reduced from **~200/s** to **10.9/s** across all 4 cores (`arch_timer` **5.4/s**, `11008000.i2c` **0/s**, `gkiw-adbd`/`init` **0 wakeups**).
 
 ## Building & Firmware
@@ -32,4 +33,4 @@ GKIW_WIFI=1 device/asus/p028/build-linux.sh --kernel .kernel/p028-6.18
 device/asus/p028/build-setup.sh --kernel .kernel/p028-6.18
 ```
 
-Firmware blobs are listed in [firmware.yaml](firmware.yaml) (never committed). CONSYS Wi-Fi/BT/FM blobs are extracted from the `system` partition (`vendor/firmware/`). The SPM suspend microcode (`mt8163_spm_suspend.bin`, 3816 bytes, SHA-256 `31f740c4cdacb990d5eadd4f2ec65b494edf378b37b62613b536e84861c7f2a3`) is embedded inside the stock Android `recovery` kernel `Image.gz` at offset `0xac7da8` (`pcm_suspend_v00.04_mt8163_20151222_v8`) and must be staged into `/lib/firmware/mt8163_spm_suspend.bin` to enable `deep` suspend.
+Firmware blobs are listed in [firmware.yaml](firmware.yaml) (never committed). CONSYS Wi-Fi/BT/FM blobs are extracted from the `system` partition (`vendor/firmware/`). The SPM microcode blobs are embedded inside the stock Android `recovery` kernel `Image.gz`: `mt8163_spm_suspend.bin` (3816 bytes at offset `0xac7da8`, `pcm_suspend_v00.04_mt8163_20151222_v8`, SHA-256 `31f740c4cdacb990d5eadd4f2ec65b494edf378b37b62613b536e84861c7f2a3`) for `deep` suspend / `SPM-DPIDLE`, and `mt8163_spm_sodi.bin` (3624 bytes at offset `0xac9ad8`, `pcm_sodi_v00.04_mt8163_20151224`, SHA-256 `e010e855a5a473e11c7fced414aa044056ea382d3efd91f660edbe6bb79c3247`) for `SPM-SODI`.
