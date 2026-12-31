@@ -103,6 +103,7 @@ rm -rf "$OUT/2ndstage" "$OUT/gki_world/$BOARD"
 mkdir -p "$OUT/2ndstage/dtbs" "$OUT/gki_world/$BOARD/lib/modules/$KVER/extra"
 
 # 1. Copy kernel + DTB + cmdline for /2ndstage FAT32 boot.
+mkdir -p "$(dirname "$OUT/2ndstage/dtbs/$DTB_NAME.dtb")"
 cp "$DTB" "$OUT/2ndstage/dtbs/$DTB_NAME.dtb"
 gzip -9 -c "$KERNEL/arch/arm64/boot/Image" > "$OUT/2ndstage/Image.gz"
 printf '%s\n' "$CMDLINE" > "$OUT/2ndstage/cmdline"
