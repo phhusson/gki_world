@@ -186,12 +186,11 @@ for moddir in \
 	cp "$TMP/$modname"/*.ko "$TMP/root/lib/modules/"
 done
 
-# Build u8500-vdec V4L2 M2M H.264 decoder against u8500_cm.ko and u8500-b2r2.ko symbols.
+# Build u8500-vdec V4L2 M2M H.264 decoder against u8500_cm.ko symbols.
 cp -a "$ROOT/global/drivers/media/platform/u8500-vdec" "$TMP/u8500-vdec"
 $KBUILD -j"$JOBS" M="$TMP/u8500-vdec" \
 	U8500_CM_INC="$ROOT/soc/stericsson/u8500/linux/nmf-cm" \
-	U8500_B2R2_INC="$ROOT/global/drivers/media/platform/u8500-b2r2" \
-	KBUILD_EXTRA_SYMBOLS="$TMP/nmf-cm/Module.symvers $TMP/u8500-b2r2/Module.symvers" modules
+	KBUILD_EXTRA_SYMBOLS="$TMP/nmf-cm/Module.symvers" modules
 cp "$TMP/u8500-vdec/u8500-vdec.ko" "$TMP/root/lib/modules/u8500-vdec.ko"
 
 "$CC" -static -O2 -s \
@@ -221,6 +220,9 @@ cp "$TMP/u8500-vdec/u8500-vdec.ko" "$TMP/root/lib/modules/u8500-vdec.ko"
 	-o "$TMP/root/bin/cg2900-gnss" \
 	"$ROOT/soc/stericsson/u8500/linux/gps/cg2900-gnss.c" \
 	"$ROOT/global/tools/gnss/gkiw_gnss_pvt.c" -lm
+"$CC" -static -O2 -Wall -Wextra -std=gnu11 -s \
+	-o "$TMP/root/bin/cg2900-sdr" \
+	"$ROOT/soc/stericsson/u8500/linux/fm/cg2900-sdr.c" -lm
 
 cp "$ALPINE_DIR/bin/busybox" "$TMP/root/bin/busybox"
 cp "$ALPINE_DIR/lib/ld-musl-armhf.so.1" "$TMP/root/lib/ld-musl-armhf.so.1"
