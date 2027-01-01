@@ -144,6 +144,7 @@ Capture result (gkiw-camtest /tmp/frame.raw 0 300):
   FRAME 7: bytesused=2638272 seq=7 non_00=2627754 non_AA=2635988 first=[10 10 10 10 00 10 10 10]
   SAVED 2638272 bytes -> /tmp/frame.raw (gzipped: 1276749 bytes)
   img10 stats: min=58 max=1023 mean=79.50 std=69.66 (black level ~63)
-  Demosaiced (GRBG, rotated 180 deg upright): evidence/ov02c10-capture.png (964x546)
-  Note: raw sensor orientation is upside-down; rotation = <180>; can be added to ov02c10 node.
-  Note: gkiw-camtest triggers a reset shortly after STREAMOFF (or ~20s in some runs) - open follow-up.
+  Verified: adding 0x0800 0x60 also fixed the STREAMOFF reset; 3/3 back-to-back
+  captures (with immediate STREAMOFF, hold=0) succeeded in ~0.6s each with no
+  resets, timeouts, or SMMU faults.
+  Added rotation = <180>; to ov02c10 node in board.dts (raw sensor is upside-down).
