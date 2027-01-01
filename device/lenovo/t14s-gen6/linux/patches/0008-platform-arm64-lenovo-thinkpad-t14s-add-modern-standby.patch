@@ -1,0 +1,86 @@
+diff --git a/drivers/platform/arm64/lenovo-thinkpad-t14s.c b/drivers/platform/arm64/lenovo-thinkpad-t14s.c
+index cf6a1d3b2..257958e39 100644
+--- a/drivers/platform/arm64/lenovo-thinkpad-t14s.c
++++ b/drivers/platform/arm64/lenovo-thinkpad-t14s.c
+@@ -27,7 +27,12 @@
+ 
+ #define T14S_EC_REG_LED		0x0c
+ #define T14S_EC_REG_KBD_BL1	0x0d
++#define T14S_EC_REG_MODERN_STANDBY	0xe0
++#define T14S_EC_MODERN_STANDBY_EXIT	0x01
++#define T14S_EC_MODERN_STANDBY_ENTER	0x02
+ #define T14S_EC_REG_KBD_BL2	0xe1
++#define T14S_EC_REG_DISPLAY_STATE	0xe2
++#define T14S_EC_DISPLAY_ON	BIT(6)
+ #define T14S_EC_KBD_BL1_MASK	GENMASK_U8(7, 6)
+ #define T14S_EC_KBD_BL2_MASK	GENMASK_U8(3, 2)
+ #define T14S_EC_REG_AUD		0x30
+@@ -554,6 +559,7 @@ static int t14s_ec_probe(struct i2c_client *client)
+ 		return -ENOMEM;
+ 
+ 	ec->dev = dev;
++	i2c_set_clientdata(client, ec);
+ 
+ 	ec->regmap = devm_regmap_init(dev, &t14s_ec_regmap_bus,
+ 				      ec, &t14s_ec_regmap_config);
+@@ -593,6 +599,52 @@ static int t14s_ec_probe(struct i2c_client *client)
+ 	return 0;
+ }
+ 
++static int t14s_ec_suspend(struct device *dev)
++{
++	struct t14s_ec *ec = dev_get_drvdata(dev);
++	unsigned int val;
++	int ret;
++
++	/* Mirror DSDT _DSM 11e00d56-... func 0x03 (Screen Off). */
++	ret = regmap_read(ec->regmap, T14S_EC_REG_DISPLAY_STATE, &val);
++	if (!ret && (val & T14S_EC_DISPLAY_ON))
++		regmap_write(ec->regmap, T14S_EC_REG_DISPLAY_STATE,
++			     val & ~T14S_EC_DISPLAY_ON);
++
++	/* Mirror DSDT _DSM 11e00d56-... func 0x07 (Modern Standby Entry). */
++	ret = regmap_write(ec->regmap, T14S_EC_REG_MODERN_STANDBY,
++			   T14S_EC_MODERN_STANDBY_ENTER);
++	if (ret)
++		dev_warn(dev, "Failed to enter EC Modern Standby: %d\n", ret);
++	else
++		dev_info(dev, "Entered EC Modern Standby (0xE0=0x02)\n");
++
++	return 0;
++}
++
++static int t14s_ec_resume(struct device *dev)
++{
++	struct t14s_ec *ec = dev_get_drvdata(dev);
++	unsigned int val;
++	int ret;
++
++	/* Mirror DSDT _DSM 11e00d56-... func 0x08 (Modern Standby Exit). */
++	ret = regmap_write(ec->regmap, T14S_EC_REG_MODERN_STANDBY,
++			   T14S_EC_MODERN_STANDBY_EXIT);
++	if (ret)
++		dev_warn(dev, "Failed to exit EC Modern Standby: %d\n", ret);
++	else
++		dev_info(dev, "Exited EC Modern Standby (0xE0=0x01)\n");
++
++	ret = regmap_read(ec->regmap, 0x00, &val);
++	if (!ret && ((val & 0x06) != 0x06))
++		regmap_write(ec->regmap, 0x00, val | 0x06);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(t14s_ec_pm_ops, t14s_ec_suspend, t14s_ec_resume);
++
+ static const struct of_device_id t14s_ec_of_match[] = {
+ 	{ .compatible = "lenovo,thinkpad-t14s-ec" },
+ 	{}
+@@ -609,6 +661,7 @@ static struct i2c_driver t14s_ec_i2c_driver = {
+ 	.driver = {
+ 		.name = "thinkpad-t14s-ec",
+ 		.of_match_table = t14s_ec_of_match,
++		.pm = pm_sleep_ptr(&t14s_ec_pm_ops),
+ 	},
+ 	.probe = t14s_ec_probe,
+ 	.id_table = t14s_ec_i2c_id_table,

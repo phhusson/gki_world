@@ -426,3 +426,22 @@ Pass 18 (DSDT Modern Standby _DSM & Lenovo ThinkPad EC protocol over I2C7):
                                       set bits 0x06 of EC reg 0x00
   Next step: test sending ECWR(0xE0, 0x02) (and clearing 0xE2 bit 0x40) on I2C
   bus 8 addr 0x28 during s2idle/idle and restore ECWR(0xE0, 0x01) on exit.
+
+Pass 19 (lenovo-thinkpad-t14s EC Modern Standby suspend/resume — power button blinks!):
+  Mainline drivers/platform/arm64/lenovo-thinkpad-t14s.c had zero pm_ops and
+  never touched EC regs 0xE0 (Modern Standby) or 0xE2 (display state).
+  Patch applied:
+    - patches/0008-platform-arm64-lenovo-thinkpad-t14s-add-modern-standby.patch:
+      t14s_ec_suspend: clear bit 6 of 0xE2 (if set), write 0x02 to 0xE0.
+      t14s_ec_resume:  write 0x01 to 0xE0, set bits 0x06 of 0x00 (if unset).
+  Verified on live device (97.28s real s2idle, blanked, wifi/nvme unbound,
+  adsp offline, usb suspended/suspended):
+    - POWER BUTTON BLINKS during s2idle (matching Windows Modern Standby!).
+    - dmesg:
+        [   30.834668] thinkpad-t14s-ec 8-0028: Entered EC Modern Standby (0xE0=0x02)
+        [   30.874702] thinkpad-t14s-ec 8-0028: Exited EC Modern Standby (0xE0=0x01)
+    - t_before=30.60 -> t_after=127.88 (97.28s asleep, woke cleanly, ret=0).
+    - apss: 103 -> 103 (0 delta in s2idle, vs runtime idle)
+    - cdsp: 9 -> 10 (Acc 569017614 -> 2436329632, +97.26s asleep)
+    - adsp: offline (4750 -> 4750)
+    - cxsd: 0, aosd: 0, ddr: 0, ddr_stats LPM (0xd4/0xd3/0x11/0xd0): all 0.
