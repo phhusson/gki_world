@@ -50,11 +50,11 @@ diff --git a/drivers/fastboot/fb_usb.c b/drivers/fastboot/fb_usb.c
 index 00c5f6eb..a339fb9f 100644
 --- a/drivers/fastboot/fb_usb.c
 +++ b/drivers/fastboot/fb_usb.c
-@@ -93,6 +93,7 @@ int fastboot_usb_run(int controller_index, void *buf_addr, u32 buf_size)
+@@ -93,7 +93,8 @@ int fastboot_usb_run(int controller_index, void *buf_addr, u32 buf_size)
  			break;
  		}
  		gkiw_fastboot_poll();
-+		gkiw_board_fastboot_tick();
+ 		gkiw_board_fastboot_tick();
 +		fastboot_usb_poll_timeout();
  		schedule();
  		dm_usb_gadget_handle_interrupts(udc);
