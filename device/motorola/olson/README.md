@@ -75,7 +75,7 @@ Mainline Linux `6.18.67` bringup on `olson` (XT2000-2, `reteu`, SDM710 / `qcom,s
 
 All motion/environment sensors on `olson` live on the ADSP (`remoteproc1`) and use Qualcomm SEE (`SNS_CLIENT_SVC` `400:1` over QRTR), not legacy `SNS_SMGR`/`SNS_REG2`.
 
-This setup uses a pure in-kernel IIO driver (`qcom_ssc`, in `global/drivers/iio/common/qcom_ssc/`) plus a static `hexagonrpcd` binary (no `udev`, `glib`, or `libssc` dependency).
+This setup uses a pure in-kernel IIO driver (`qcom_ssc`, moved to [global/drivers/iio/common/qcom_ssc/](../../global/drivers/iio/common/qcom_ssc/)) plus a static `hexagonrpcd` binary (no `udev`, `glib`, or `libssc` dependency). Subscriptions are strictly **on-demand**: sensors are subscribed only when userspace reads an IIO channel and unsubscribed after an idle timeout (verified `0/0` idle `glink-smem` IRQs before read and after 6 s timeout; active streaming is ~62 IRQs/s).
 
 ### Standard Qualcomm SEE Wire Protocol Notes
 These details are standard across Qualcomm SEE (`sns_std.proto` / `sns_client.proto` on SDM845/SDM670/SDM710/SM8x50+):
@@ -96,3 +96,29 @@ These details are standard across Qualcomm SEE (`sns_std.proto` / `sns_client.pr
 - `qcom-ssc-mag` (`ak0991x_0`): `in_magn_{x,y,z}_raw` (µT)
 - `qcom-ssc-light` (`tmd2725_0/1`): `in_illuminance_raw` (lux)
 - `qcom-ssc-prox` (`tmd2725_0/1`): `in_proximity_raw`
+
+## Power, CPUIdle & Blanked Idle
+
+- **Boot flags**: Dropped `clk_ignore_unused`, `pd_ignore_unused`, and `cpuidle.off=1`.
+- **CPUIdle**: Enabled PSCI CPUidle (`0x40000003`) and cluster sleep (`cluster_sleep_0 = 0x41000013`).
+- **Charger behaviour**: Generic `charge_behaviour` (`auto` / `inhibit-charge` / `force-discharge`) implemented in `qcom_smbx` and exposed at `/sys/class/power_supply/pm660-charger/charge_behaviour`.
+- **Unused DP cleanup**: Removed unused `mdss_dp` node from [board.dts](linux/board.dts).
+- **`schedutil` rate limit**: [boot.sh](linux/boot.sh) raises `schedutil/rate_limit_us` to `50000` (50 ms) to cut idle `apps_rsc` churn (`46 -> 26` IRQs / 5 s with `vtcon1` unbound).
+- **`fbcon` / `vtcon1` finding**: Even with `fb0/blank=4`, a bound `vtcon1` keeps scheduling `drm_fb_helper_damage_work` → `dpu_runtime_resume()` → `rpmhpd_set_performance_state()` + `icc_set_bw()` → `dpu_runtime_suspend()`. Unbinding `vtcon1` drops 5 s IRQ deltas: `apps_rsc` `355 -> 56` (−85%), `IPI1` `479 -> 304` (−37%), `arch_timer` `487 -> 414` (−15%). With `vtcon1` unbound and `fb0/blank=4`, `disp_cc_mdss_ahb_clk` has `enable_count=0` (`prepare_count=2` from the two `dsi_phy` devices), `disp_cc_mdss_mdp_clk` is `0/0`, and `mdss_gdsc` is `off-0`. (`vtcon1` is intentionally left bound in `boot.sh` so the console stays visible.)
+- **Measured blanked idle `ibat`** (`force-discharge`, `vtcon1` unbound, `fb0/blank=4`, `wlan0 down`, `schedutil/rate_limit_us=50000`, `devfreq` poll off, `adsp` on, `qcom_ssc` idle):
+  - Baseline: `-143.3 mA` (~625 mW)
+  - After `mdss_dp` cleanup: `-136.0 mA` (~593 mW)
+  - After on-demand `qcom_ssc` + `vtcon1` unbind + `schedutil` 50 ms: **`-120.8 mA` (~528 mW)** at `4.37 V` (`-117`, `-123`, `-122`, `-121 mA`)
+  - 5 s IRQ deltas at idle: `glink-smem=0/0` (3 s), `apps_rsc=21` (4.2/s), `IPI1=193` (38.6/s), `IPI5=21` (4.2/s), `arch_timer=334` (66.8/s), `dwc3=43` (~8.6/s from 1 s `pet-wdt`).
+
+## GNSS, XTRA3 & Field Mode
+
+- **Zero-dependency QMI_LOC stack** (no `libqmi`/`glib`):
+  - [gkiw-gnss-xtra-raw.c](linux/gkiw-gnss-xtra-raw.c): raw `AF_QIPCRTR` client for `QMI_LOC` (`0x0010`, `node=0 port=86`) supporting UTC time injection (`0x0038`), XTRA3 upload (`0x00a7` — `olson`'s SDM710 modem rejects legacy `0x0035` with `0x005e` `NOT_SUPPORTED` and requires `xtra3grcej.bin` from `path{1,2,3}.xtracloud.net`), validity query (`0x0037`), and NMEA/SV streaming (`0x0021`/`0x0022`).
+  - [gkiw-gnss-agps.sh](linux/gkiw-gnss-agps.sh): started from [boot.sh](linux/boot.sh), syncs clock via `gkiw-ntp`, injects UTC + `xtra3grcej.bin`, writes `/run/gkiw-agps-status` and `/run/gkiw-agps-ready`, and refreshes every 6 hours.
+  - [gkiw-gnss-field.c](linux/gkiw-gnss-field.c): standalone DRM/NMEA field-test UI selecting the largest connected display on `/dev/dri/card1` (inner BOE `1080x2142`), displaying MPSS state, AGPS status, WiFi IP:5555, fix state, SV C/N0 bars, and recent NMEA, logging to `/tmp/gnss-nmea.log`, and stamping `/gkiw-field-heartbeat` every second. Build with `GKIW_FIELD_MODE=1` to drop `/etc/gkiw/field-heartbeat` and `/etc/gkiw/gnss-auto` into the initramfs.
+- **Verified live**:
+  - `gkiw-ntp` synced `CLOCK_REALTIME` (`time.cloudflare.com`, `rtt=11 ms`).
+  - `QMI_LOC_INJECT_UTC_TIME` (`0x0038`) returned `ind_status=0`.
+  - `QMI_LOC_INJECT_XTRA_DATA` (`0x00a7`) uploaded `xtra3grcej.bin` (48,602 bytes, 48/48 parts); validity (`0x0037`) updated from stale `2024-03-06` to `2027-01-01T11:00:00Z` (`duration=168h`).
+  - `gkiw-gnss-field` opened `/dev/dri/card1` cleanly, stamped `/gkiw-field-heartbeat`, and streamed live 1 Hz `$PQWP1..6`/`$PQWM1` NMEA sentences.

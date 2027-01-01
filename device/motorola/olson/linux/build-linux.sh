@@ -80,9 +80,17 @@ cp "$QSEECOM_DIR/qseecom.ko" "$R/lib/modules/qseecom.ko"
 "$CC" -static -O2 -s -o "$R/bin/i2cscan" "$ROOT/global/harness/linux/i2cscan.c"
 "$CC" -static -O2 -s -o "$R/bin/rmtfs" "$ROOT/soc/qcom/rmtfs.c"
 "$CC" -static -O2 -s -o "$R/bin/tqftpserv" "$ROOT/device/freebox/fbx7hd/linux/tqftpserv.c"
+"$CC" -static -O2 -s -o "$R/bin/gkiw-ntp" "$ROOT/global/harness/linux/gkiw-ntp.c"
+"$CC" -static -O2 -s -o "$R/bin/gkiw-gnss-xtra-raw" "$DEV/linux/gkiw-gnss-xtra-raw.c"
+"$CC" -static -O2 -s -I"$ROOT/global/harness/linux" -o "$R/bin/gkiw-gnss-field" "$DEV/linux/gkiw-gnss-field.c"
+cp "$DEV/linux/gkiw-gnss-agps.sh" "$R/bin/gkiw-gnss-agps"
 cp "$ROOT/global/harness/linux/pet-wdt.sh" "$R/bin/pet-wdt"
 cp "$ROOT/global/harness/linux/logcat.sh" "$R/bin/logcat"
 cp "$DEV/linux/boot.sh" "$R/etc/gkiw/boot.sh"
+if [ "${GKIW_FIELD_MODE:-0}" = "1" ]; then
+	: > "$R/etc/gkiw/field-heartbeat"
+	: > "$R/etc/gkiw/gnss-auto"
+fi
 
 cp "$ROOTFS/bin/busybox" "$R/bin/busybox"
 for d in bin sbin usr/bin usr/sbin; do
@@ -179,6 +187,8 @@ fi
 
 chmod +x "$R/init" "$R/bin/busybox" "$R/bin/gkiw-adbd" "$R/bin/i2cscan" \
 	"$R/bin/rmtfs" "$R/bin/tqftpserv" \
+	"$R/bin/gkiw-ntp" "$R/bin/gkiw-gnss-xtra-raw" \
+	"$R/bin/gkiw-gnss-agps" "$R/bin/gkiw-gnss-field" \
 	"$R/bin/pet-wdt" "$R/bin/logcat" "$R/etc/gkiw/boot.sh"
 
 (cd "$R" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \

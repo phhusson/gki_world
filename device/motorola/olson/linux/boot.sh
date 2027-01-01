@@ -161,4 +161,25 @@ for p in /sys/devices/system/cpu/cpufreq/policy*; do
 	fi
 done
 
+# Start AGPS (NTP + QMI_LOC UTC + XTRA3 xtra3grcej.bin) in the background.
+if [ -x /bin/gkiw-gnss-agps ]; then
+	/bin/gkiw-gnss-agps > /tmp/agps.log 2>&1 &
+	echo "gkiw-olson: started gkiw-gnss-agps" > /dev/kmsg
+fi
+
+# Auto-start standalone GNSS field-test display when opted in (e.g. GKIW_FIELD_MODE=1).
+if [ -e /etc/gkiw/gnss-auto ] && [ -x /bin/gkiw-gnss-field ]; then
+	(
+		if [ -x /bin/gkiw-gnss-agps ]; then
+			i=0
+			while [ ! -e /run/gkiw-agps-ready ] && [ "$i" -lt 30 ]; do
+				sleep 1
+				i=$((i + 1))
+			done
+		fi
+		/bin/gkiw-gnss-field > /tmp/gnss-field.log 2>&1
+	) &
+	echo "gkiw-olson: started gkiw-gnss-field" > /dev/kmsg
+fi
+
 echo "gkiw-olson: boot hook done" > /dev/kmsg
