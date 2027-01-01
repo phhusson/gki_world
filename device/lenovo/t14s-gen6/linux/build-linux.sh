@@ -161,6 +161,14 @@ echo a800000.usb > "$G/UDC"
 	done
 ) &
 
+# Allow unused usb_mp host controller stack to runtime-suspend when idle.
+for _d in \
+	/sys/devices/platform/soc@0/a4f8800.usb/a400000.usb/xhci-hcd.*.auto \
+	/sys/devices/platform/soc@0/a4f8800.usb/a400000.usb \
+	/sys/devices/platform/soc@0/a4f8800.usb; do
+	[ -w "$_d/power/control" ] && echo auto > "$_d/power/control"
+done
+
 # Run interactive shell on /dev/ttyGS0 if opened, otherwise stay alive.
 while true; do
 	if [ -c /dev/ttyGS0 ]; then

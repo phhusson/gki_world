@@ -97,3 +97,26 @@ Pass 3 (mmcx/mx blank verification & phy-qcom-edp runtime PM):
   Remaining domain still on while blanked:
     cx (perf 256): a8f8800.usb (gadget), a4f8800.usb (host), 1bf8000.pci (NVMe),
     1c08000.pci (WiFi), plus 100000.clock-controller & a98000.serial (unsupported).
+
+Pass 4 (usb_mp auto-suspend at boot, CONFIG_PM_DEBUG/CONFIG_PM_SLEEP_DEBUG, s2idle pm_test):
+  Changes applied:
+    1. build-linux.sh /init: enable power/control=auto on
+       xhci-hcd.*.auto -> a400000.usb -> a4f8800.usb (usb_mp host).
+    2. config.fragment: enabled CONFIG_PM_DEBUG=y and CONFIG_PM_SLEEP_DEBUG=y.
+  Verified at boot:
+    xhci-hcd.1.auto: auto suspended
+    a400000.usb:     auto suspended (5000ms autosuspend delay)
+    a4f8800.usb:     auto suspended
+    gcc_usb30_mp_gdsc perf vote: 256 -> 0 (PWRSTS_RET_ON)
+    gcc_usb30_mp_master_clk (200 MHz): 0, mock_utmi_clk (19.2 MHz): 0, sleep_clk: 0
+    gcc_sys_noc_usb_axi_clk: 2 -> 1 (only active a8f8800.usb gadget remains)
+  s2idle pm_test results (rtc0 has no wakealarm, so real s2idle needs power-button wake):
+    /sys/power/pm_test: [none] core processors platform devices freezer
+    pm_test=devices:  PASS (suspended ~94 ms, resumed ~500 ms, zero errors)
+    pm_test=platform: PASS (suspended ~386 ms, resumed ~1.32 s)
+      note: WARN in genpd_resume_noirq: "cam_cc_titan_top_gdsc status stuck at 'off'"
+      and ath12k_pci cleanly re-allocated QMI DMA on resume.
+  LPASS idle findings (for future pass):
+    All 5 audio codecs report suspended, yet LPASS_HW_DCODEC=6, LPASS_HW_MACRO=6,
+    fsgen=4, TX_CORE_MCLK=4, WSA/WSA2/RX_CORE_TX_MCLK=1 remain enabled;
+    qcom_stats/adsp woke 515 times in 5s (~103 Hz, 4.19s/5.0s asleep = 84%).
