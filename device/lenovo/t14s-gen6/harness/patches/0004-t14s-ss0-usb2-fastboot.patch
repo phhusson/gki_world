@@ -1,0 +1,112 @@
+--- a/dts/upstream/src/arm64/qcom/x1e78100-lenovo-thinkpad-t14s.dts
++++ b/dts/upstream/src/arm64/qcom/x1e78100-lenovo-thinkpad-t14s.dts
+@@ -57,3 +57,20 @@
+ &pmk8550_pwm {
+ 	status = "okay";
+ };
++
++&usb_1_ss0 {
++	status = "disabled";
++};
++
++&usb_1_ss1_qmpphy {
++	status = "disabled";
++};
++
++&usb_1_ss1 {
++	dr_mode = "peripheral";
++	maximum-speed = "high-speed";
++	phys = <&usb_1_ss1_hsphy>;
++	phy-names = "usb2-phy";
++	qcom,select-utmi-as-pipe-clk;
++	status = "okay";
++};
+--- a/board/qualcomm/default.env
++++ b/board/qualcomm/default.env
+@@ -7,4 +7,4 @@ bootmenu_0=Boot first available device=run do_boot
+ bootmenu_1=Enable fastboot mode=run fastboot
+ bootmenu_2=Reset device=reset
+ menucmd=bootmenu
+-bootcmd=run do_boot
++bootcmd=run fastboot
+--- a/drivers/clk/qcom/clock-x1e80100.c
++++ b/drivers/clk/qcom/clock-x1e80100.c
+@@ -85,4 +85,12 @@ static ulong x1e80100_set_rate(struct clk *clk, ulong rate)
+ 	case GCC_USB30_PRIM_MOCK_UTMI_CLK:
+ 		clk_rcg_set_rate(priv->base, 0x39044, 0, 0);
+ 		return TCXO_DIV2_RATE;
++	case GCC_USB30_SEC_MASTER_CLK:
++		freq = qcom_find_freq(ftbl_gcc_usb30_prim_master_clk_src, rate);
++		clk_rcg_set_rate_mnd(priv->base, 0xa102c,
++				     freq->pre_div, freq->m, freq->n, freq->src, 8);
++		return freq->freq;
++	case GCC_USB30_SEC_MOCK_UTMI_CLK:
++		clk_rcg_set_rate(priv->base, 0xa1044, 0, 0);
++		return TCXO_DIV2_RATE;
+ 	case GCC_PCIE_4_AUX_CLK:
+@@ -158,13 +166,54 @@ static int x1e80100_enable(struct clk *clk)
+ 
+ 	switch (clk->id) {
+ 	case GCC_AGGRE_USB3_PRIM_AXI_CLK:
+ 		qcom_gate_clk_en(priv, GCC_USB30_PRIM_MASTER_CLK);
+-		fallthrough;
++		qcom_gate_clk_en(priv, GCC_USB3_PRIM_PHY_AUX_CLK);
++		qcom_gate_clk_en(priv, GCC_USB3_PRIM_PHY_COM_AUX_CLK);
++		setbits_le32(priv->base + 0x39090, BIT(0));
++		return 0;
++	case GCC_AGGRE_USB_NOC_AXI_CLK:
++		setbits_le32(priv->base + 0x2d034, BIT(0));
++		return 0;
++	case GCC_CFG_NOC_USB_ANOC_NORTH_AHB_CLK:
++		setbits_le32(priv->base + 0x52028, BIT(23));
++		return 0;
++	case GCC_CFG_NOC_USB_ANOC_SOUTH_AHB_CLK:
++		setbits_le32(priv->base + 0x52018, BIT(7));
++		return 0;
++	case GCC_SYS_NOC_USB_AXI_CLK:
++		setbits_le32(priv->base + 0x2d014, BIT(0));
++		return 0;
++	case GCC_CFG_NOC_USB3_SEC_AXI_CLK:
++		setbits_le32(priv->base + 0xa108c, BIT(0));
++		return 0;
++	case GCC_USB30_SEC_MASTER_CLK:
++		setbits_le32(priv->base + 0xa1060, BIT(0));
++		setbits_le32(priv->base + 0xa1064, BIT(0));
++		setbits_le32(priv->base + 0xa1018, BIT(0));
++		return 0;
++	case GCC_AGGRE_USB3_SEC_AXI_CLK:
++		setbits_le32(priv->base + 0xa1060, BIT(0));
++		setbits_le32(priv->base + 0xa1064, BIT(0));
++		setbits_le32(priv->base + 0xa1018, BIT(0));
++		setbits_le32(priv->base + 0xa1090, BIT(0));
++		return 0;
++	case GCC_USB30_SEC_SLEEP_CLK:
++		setbits_le32(priv->base + 0xa1024, BIT(0));
++		return 0;
++	case GCC_USB30_SEC_MOCK_UTMI_CLK:
++		setbits_le32(priv->base + 0xa1028, BIT(0));
++		return 0;
++	case GCC_AGGRE_NOC_USB_NORTH_AXI_CLK:
++		setbits_le32(priv->base + 0x2d17c, BIT(0));
++		return 0;
++	case GCC_AGGRE_NOC_USB_SOUTH_AXI_CLK:
++		setbits_le32(priv->base + 0x2d174, BIT(0));
++		return 0;
+ 	case GCC_USB30_PRIM_MASTER_CLK:
+ 		qcom_gate_clk_en(priv, GCC_USB3_PRIM_PHY_AUX_CLK);
+ 		qcom_gate_clk_en(priv, GCC_USB3_PRIM_PHY_COM_AUX_CLK);
+ 		break;
+ 	case GCC_PCIE_4_PIPE_CLK:
+ 		// GCC_PCIE_4_PIPE_CLK_SRC
+ 		clk_phy_mux_enable(priv->base, 0x6b07c, true);
+ 		break;
+--- a/drivers/clk/qcom/clock-rpmh.c
++++ b/drivers/clk/qcom/clock-rpmh.c
+@@ -51,6 +51,7 @@ static const struct udevice_id qcom_rpmh_clk_ids[] = {
+ 	{ .compatible = "qcom,sa8775p-rpmh-clk", .data = TCXO_DIV2_RATE },
+ 	{ .compatible = "qcom,sc7280-rpmh-clk", .data = TCXO_DIV2_RATE },
+ 	{ .compatible = "qcom,sm8550-rpmh-clk", .data = TCXO_DIV2_RATE },
+ 	{ .compatible = "qcom,sm8650-rpmh-clk", .data = TCXO_DIV2_RATE },
++	{ .compatible = "qcom,x1e80100-rpmh-clk", .data = TCXO_RATE },
+ 	{ }
+ };

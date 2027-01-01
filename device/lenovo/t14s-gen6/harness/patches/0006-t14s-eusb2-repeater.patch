@@ -1,0 +1,139 @@
+--- a/drivers/phy/qcom/phy-qcom-snps-eusb2.c
++++ b/drivers/phy/qcom/phy-qcom-snps-eusb2.c
+@@ -232,7 +232,7 @@ static int qcom_snps_eusb2_usb_init(struct phy *phy)
+ 
+ 	qcom_snps_eusb2_hsphy_write_mask(qcom_snps_eusb2->base, USB_PHY_CFG_CTRL_1,
+ 					 PHY_CFG_PLL_CPBIAS_CNTRL_MASK,
+-					 FIELD_PREP(PHY_CFG_PLL_CPBIAS_CNTRL_MASK, 0x1));
++					 FIELD_PREP(PHY_CFG_PLL_CPBIAS_CNTRL_MASK, 0x0));
+ 
+ 	qcom_snps_eusb2_hsphy_write_mask(qcom_snps_eusb2->base, USB_PHY_CFG_CTRL_4,
+ 					 PHY_CFG_PLL_INT_CNTRL_MASK,
+@@ -283,16 +283,126 @@ static int qcom_snps_eusb2_usb_init(struct phy *phy)
+ 	qcom_snps_eusb2_hsphy_write_mask(qcom_snps_eusb2->base, USB_PHY_HS_PHY_CTRL2,
+ 					 USB2_SUSPEND_N_SEL, 0);
+ 
++	qcom_snps_eusb2_hsphy_write_mask(qcom_snps_eusb2->base, USB_PHY_CFG0,
++					 CMN_CTRL_OVERRIDE_EN, 0);
++
+ 	return 0;
+ }
+ 
++#define T14S_SPMI_CORE		0x0c400000UL
++#define T14S_SPMI_BUS1_CNFG	0x0c432000UL
++#define T14S_SPMI_OBSRVR	0x0c440000UL
++#define T14S_SPMI_CHNLS		0x0c500000UL
++
++#define T14S_SPMI_REG_CMD0	0x00
++#define T14S_SPMI_REG_CONFIG	0x04
++#define T14S_SPMI_REG_STATUS	0x08
++#define T14S_SPMI_REG_WDATA	0x10
++#define T14S_SPMI_REG_RDATA	0x18
++
++#define T14S_SPMI_CMD_WRITE	0x00
++#define T14S_SPMI_CMD_READ	0x01
++
++#define T14S_RPTR_USID		0xa
++#define T14S_RPTR_PID		0xfd
++
++#define EUSB2_RPTR_STATUS	0x08
++#define EUSB2_RPTR_OK		BIT(7)
++#define EUSB2_EN_CTL1		0x46
++#define EUSB2_RPTR_EN		BIT(7)
++#define EUSB2_TUNE_IUSB2	0x51
++#define EUSB2_TUNE_SQUELCH_U	0x54
++#define EUSB2_TUNE_USB2_PREEM	0x57
++#define EUSB2_FORCE_EN_5	0xe8
++#define EUSB2_FORCE_VAL_5	0xed
++
++static int t14s_spmi_v7_read(unsigned int apid, u8 off)
++{
++	uintptr_t ch = T14S_SPMI_OBSRVR + (uintptr_t)apid * 0x20;
++	u32 reg = 0;
++	int timeout = 10000;
++
++	writel(0x0, ch + T14S_SPMI_REG_CONFIG);
++	writel((T14S_SPMI_CMD_READ << 27) | ((u32)off << 4) | 0,
++	       ch + T14S_SPMI_REG_CMD0);
++	while (!reg && timeout--)
++		reg = readl(ch + T14S_SPMI_REG_STATUS);
++	if (reg != 0x1)
++		return -EIO;
++	return readl(ch + T14S_SPMI_REG_RDATA) & 0xff;
++}
++
++static int t14s_spmi_v7_write(unsigned int apid, u8 off, u8 val)
++{
++	uintptr_t ch = T14S_SPMI_CHNLS + (uintptr_t)apid * 0x1000;
++	u32 reg = 0;
++	int timeout = 10000;
++
++	writel(0x0, ch + T14S_SPMI_REG_CONFIG);
++	writel(val, ch + T14S_SPMI_REG_WDATA);
++	writel((T14S_SPMI_CMD_WRITE << 27) | ((u32)off << 4) | 0,
++	       ch + T14S_SPMI_REG_CMD0);
++	while (!reg && timeout--)
++		reg = readl(ch + T14S_SPMI_REG_STATUS);
++	if (reg != 0x1)
++		return -EIO;
++	return 0;
++}
++
++static void t14s_smb2360_eusb2_repeater_init(void)
++{
++	u32 hw_ver = readl(T14S_SPMI_CORE + 0x0);
++	u32 b0_cnt = readl(T14S_SPMI_CORE + 0x4) & 0x7ff;
++	u32 b1_cnt = readl(T14S_SPMI_CORE + 0x8) & 0x7ff;
++	u32 i;
++	int apid = -1;
++	int timeout = 5;
++
++	if (hw_ver < 0x70000000 || hw_ver >= 0x80000000 || b1_cnt == 0)
++		return;
++
++	for (i = b0_cnt; i < b0_cnt + b1_cnt; i++) {
++		u32 periph = readl(T14S_SPMI_CORE + 0x2000 + 4 * i);
++		u8 sid = (periph >> 16) & 0xf;
++		u8 pid = (periph >> 8) & 0xff;
++
++		if (sid == T14S_RPTR_USID && pid == T14S_RPTR_PID) {
++			u32 own = readl(T14S_SPMI_BUS1_CNFG + 4 * (i - b0_cnt)) & 0x7;
++
++			if (own == 0) {
++				apid = i;
++				break;
++			}
++		}
++	}
++
++	if (apid < 0)
++		return;
++
++	t14s_spmi_v7_write(apid, EUSB2_EN_CTL1, EUSB2_RPTR_EN);
++	t14s_spmi_v7_write(apid, EUSB2_TUNE_IUSB2, 0x5);
++	t14s_spmi_v7_write(apid, EUSB2_TUNE_SQUELCH_U, 0x3);
++	t14s_spmi_v7_write(apid, EUSB2_TUNE_USB2_PREEM, 0x2);
++	t14s_spmi_v7_write(apid, EUSB2_FORCE_EN_5, 0x0);
++	t14s_spmi_v7_write(apid, EUSB2_FORCE_VAL_5, 0x0);
++	while (timeout--) {
++		int st = t14s_spmi_v7_read(apid, EUSB2_RPTR_STATUS);
++
++		if (st >= 0 && (st & EUSB2_RPTR_OK))
++			break;
++		udelay(10);
++	}
++}
++
+ static int qcom_snps_eusb2_phy_power_on(struct phy *phy)
+ {
+ 	struct qcom_snps_eusb2_phy_priv *qcom_snps_eusb2 = dev_get_priv(phy->dev);
+ 	int ret;
+ 
+-	/* TODO Repeater */
++	t14s_smb2360_eusb2_repeater_init();
+ 
+ 	clk_prepare_enable(qcom_snps_eusb2->ref_clk);
+ 
++	reset_assert_bulk(&qcom_snps_eusb2->resets);
++	udelay(100);
+ 	ret = reset_deassert_bulk(&qcom_snps_eusb2->resets);

@@ -1,0 +1,53 @@
+--- a/drivers/usb/dwc3/gadget.c
++++ b/drivers/usb/dwc3/gadget.c
+@@ -1454,6 +1454,9 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
+ 
+ 	is_on = !!is_on;
+ 
++	if (!dwc->gadget_driver)
++		return 0;
++
+ 	spin_lock_irqsave(&dwc->lock, flags);
+ 	ret = dwc3_gadget_run_stop(dwc, is_on, false);
+ 	spin_unlock_irqrestore(&dwc->lock, flags);
+--- a/drivers/usb/dwc3/dwc3-generic.c
++++ b/drivers/usb/dwc3/dwc3-generic.c
+@@ -625,7 +625,8 @@ static int dwc3_glue_reset_init(struct udevice *dev,
+ 	else if (ret)
+ 		return ret;
+ 
+-	if (device_is_compatible(dev, "qcom,dwc3")) {
++	if (device_is_compatible(dev, "qcom,dwc3") ||
++	    device_is_compatible(dev, "qcom,snps-dwc3")) {
+ 		reset_assert_bulk(&glue->resets);
+ 		/* We should wait at least 6 sleep clock cycles, that's
+ 		 * (6 / 32764) * 1000000 ~= 200us. But some platforms
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -488,7 +488,7 @@ static void dwc3_phy_setup(struct dwc3 *dwc)
+ 	 * will be '0' when the core is reset. Application needs to set it
+ 	 * to '1' after the core initialization is completed.
+ 	 */
+-	if (dwc->revision > DWC3_REVISION_194A)
++	if (!DWC3_VER_IS_PRIOR(DWC3, 194A))
+ 		reg |= DWC3_GUSB3PIPECTL_SUSPHY;
+ 
+ 	if (dwc->u2ss_inp3_quirk)
+@@ -532,7 +532,7 @@ static void dwc3_phy_setup(struct dwc3 *dwc)
+ 	 * be '0' when the core is reset. Application needs to set it to
+ 	 * '1' after the core initialization is completed.
+ 	 */
+-	if (dwc->revision > DWC3_REVISION_194A)
++	if (!DWC3_VER_IS_PRIOR(DWC3, 194A))
+ 		reg |= DWC3_GUSB2PHYCFG_SUSPHY;
+ 
+ 	if (dwc->dis_u2_susphy_quirk)
+@@ -721,7 +721,7 @@ static int dwc3_core_init(struct dwc3 *dwc)
+ 	 * and falls back to high-speed mode which causes
+ 	 * the device to enter a Connect/Disconnect loop
+ 	 */
+-	if (dwc->revision < DWC3_REVISION_190A)
++	if (DWC3_VER_IS_PRIOR(DWC3, 190A))
+ 		reg |= DWC3_GCTL_U2RSTECN;
+ 
+ 	dwc3_core_num_eps(dwc);
