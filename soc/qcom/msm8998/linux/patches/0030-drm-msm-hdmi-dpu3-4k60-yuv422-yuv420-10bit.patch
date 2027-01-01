@@ -1,0 +1,454 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_3_0_msm8998.h b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_3_0_msm8998.h
+index 67c1463d3..e9d26ab52 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_3_0_msm8998.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_3_0_msm8998.h
+@@ -277,7 +277,7 @@ static const struct dpu_perf_cfg msm8998_perf_data = {
+ 		{.rd_enable = 1, .wr_enable = 1},
+ 		{.rd_enable = 1, .wr_enable = 0}
+ 	},
+-	.clk_inefficiency_factor = 200,
++	.clk_inefficiency_factor = 105,
+ 	.bw_inefficiency_factor = 120,
+ };
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 0a6be69a3..52319220f 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -233,11 +233,26 @@ u32 dpu_encoder_get_drm_fmt(struct dpu_encoder_phys *phys_enc)
+ 	struct dpu_encoder_virt *dpu_enc;
+ 	struct drm_display_info *info;
+ 	struct drm_display_mode *mode;
++	struct drm_connector_state *conn_state;
+ 
+ 	drm_enc = phys_enc->parent;
+ 	dpu_enc = to_dpu_encoder_virt(drm_enc);
+ 	info = &dpu_enc->connector->display_info;
+ 	mode = &phys_enc->cached_mode;
++	conn_state = dpu_enc->connector->state;
++
++	if (dpu_enc->disp_info.intf_type == INTF_HDMI && conn_state) {
++		switch (conn_state->hdmi.output_format) {
++		case DRM_OUTPUT_COLOR_FORMAT_YCBCR420:
++			return conn_state->hdmi.output_bpc == 10 ?
++				DRM_FORMAT_P010 : DRM_FORMAT_YUV420;
++		case DRM_OUTPUT_COLOR_FORMAT_YCBCR422:
++			return conn_state->hdmi.output_bpc == 10 ?
++				DRM_FORMAT_P210 : DRM_FORMAT_NV16;
++		default:
++			break;
++		}
++	}
+ 
+ 	if (drm_mode_is_420_only(info, mode))
+ 		return DRM_FORMAT_YUV420;
+@@ -712,6 +727,12 @@ void dpu_encoder_update_topology(struct drm_encoder *drm_enc,
+ 	} else if (disp_info->intf_type == INTF_DP) {
+ 		if (drm_mode_is_420_only(&connector->display_info, adj_mode))
+ 			topology->num_cdm++;
++	} else if (disp_info->intf_type == INTF_HDMI) {
++		enum drm_output_color_format fmt = conn_state->hdmi.output_format;
++
++		if (fmt == DRM_OUTPUT_COLOR_FORMAT_YCBCR420 ||
++		    fmt == DRM_OUTPUT_COLOR_FORMAT_YCBCR422)
++			topology->num_cdm++;
+ 	}
+ }
+ 
+@@ -746,6 +767,13 @@ bool dpu_encoder_needs_modeset(struct drm_encoder *drm_enc, struct drm_atomic_co
+ 			if (dpu_enc->cur_master->hw_cdm)
+ 				return true;
+ 		}
++	} else if (dpu_enc->disp_info.intf_type == INTF_HDMI) {
++		enum drm_output_color_format fmt = conn_state->hdmi.output_format;
++		bool need_cdm = (fmt == DRM_OUTPUT_COLOR_FORMAT_YCBCR420 ||
++				 fmt == DRM_OUTPUT_COLOR_FORMAT_YCBCR422);
++
++		if (need_cdm != !!dpu_enc->cur_master->hw_cdm)
++			return true;
+ 	}
+ 
+ 	return false;
+@@ -1230,7 +1258,8 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
+ 	dpu_enc->dsc_mask = dsc_mask;
+ 
+ 	if ((dpu_enc->disp_info.intf_type == INTF_WB && conn_state->writeback_job) ||
+-	    dpu_enc->disp_info.intf_type == INTF_DP) {
++	    dpu_enc->disp_info.intf_type == INTF_DP ||
++	    dpu_enc->disp_info.intf_type == INTF_HDMI) {
+ 		struct dpu_hw_blk *hw_cdm = NULL;
+ 
+ 		dpu_rm_get_assigned_resources(&dpu_kms->rm, global_state,
+@@ -2434,6 +2463,9 @@ void dpu_encoder_helper_phys_setup_cdm(struct dpu_encoder_phys *phys_enc,
+ 			  &dpu_fmt->pixel_format);
+ 		if (hw_cdm->ops.bind_pingpong_blk)
+ 			hw_cdm->ops.bind_pingpong_blk(hw_cdm, PINGPONG_NONE);
++		if (phys_enc->hw_mdptop && phys_enc->hw_mdptop->ops.setup_cdm_output)
++			phys_enc->hw_mdptop->ops.setup_cdm_output(phys_enc->hw_mdptop,
++								  false, false);
+ 
+ 		return;
+ 	}
+@@ -2485,6 +2517,10 @@ void dpu_encoder_helper_phys_setup_cdm(struct dpu_encoder_phys *phys_enc,
+ 				  DRMID(phys_enc->parent), ret);
+ 			return;
+ 		}
++		if (phys_enc->hw_mdptop && phys_enc->hw_mdptop->ops.setup_cdm_output)
++			phys_enc->hw_mdptop->ops.setup_cdm_output(phys_enc->hw_mdptop,
++				output_type == CDM_CDWN_OUTPUT_HDMI,
++				output_type == CDM_CDWN_OUTPUT_WB);
+ 	}
+ }
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index 2ac517db5..150d199f9 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -281,7 +281,8 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
+ 
+ 	fmt_fourcc = dpu_encoder_get_drm_fmt(phys_enc);
+ 
+-	if (phys_enc->split_role != ENC_ROLE_SOLO || fmt_fourcc == DRM_FORMAT_YUV420) {
++	if (phys_enc->split_role != ENC_ROLE_SOLO ||
++	    fmt_fourcc == DRM_FORMAT_YUV420 || fmt_fourcc == DRM_FORMAT_P010) {
+ 		mode.hdisplay >>= 1;
+ 		mode.htotal >>= 1;
+ 		mode.hsync_start >>= 1;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_top.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_top.c
+index 1ebd75d4f..ed9eda9c9 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_top.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_top.c
+@@ -226,6 +226,20 @@ static void dpu_hw_intf_audio_select(struct dpu_hw_mdp *mdp)
+ 	DPU_REG_WRITE(c, HDMI_DP_CORE_SELECT, 0x1);
+ }
+ 
++static void dpu_hw_setup_cdm_output(struct dpu_hw_mdp *mdp,
++				    bool intf_en, bool wb_en)
++{
++	struct dpu_hw_blk_reg_map *c = &mdp->hw;
++	u32 out_ctl = 0;
++
++	if (wb_en)
++		out_ctl |= BIT(24);
++	else if (intf_en)
++		out_ctl |= BIT(19);
++
++	DPU_REG_WRITE(c, MDP_OUT_CTL_0, out_ctl);
++}
++
+ static void dpu_hw_dp_phy_intf_sel(struct dpu_hw_mdp *mdp,
+ 				   enum dpu_dp_phy_sel phys[2])
+ {
+@@ -263,10 +277,12 @@ static void _setup_mdp_ops(struct dpu_hw_mdp_ops *ops,
+ 	ops->setup_clk_force_ctrl = dpu_hw_setup_clk_force_ctrl;
+ 	ops->get_danger_status = dpu_hw_get_danger_status;
+ 
+-	if (mdss_rev->core_major_ver < 5)
++	if (mdss_rev->core_major_ver < 5) {
+ 		ops->setup_vsync_source = dpu_hw_setup_vsync_sel;
+-	else if (mdss_rev->core_major_ver < 8)
++		ops->setup_cdm_output = dpu_hw_setup_cdm_output;
++	} else if (mdss_rev->core_major_ver < 8) {
+ 		ops->setup_vsync_source = dpu_hw_setup_wd_timer;
++	}
+ 
+ 	ops->get_safe_status = dpu_hw_get_safe_status;
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_top.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_top.h
+index 80279d87c..626b6ce68 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_top.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_top.h
+@@ -143,6 +143,14 @@ struct dpu_hw_mdp_ops {
+ 	 * @mdp: mdp top context driver
+ 	 */
+ 	void (*intf_audio_select)(struct dpu_hw_mdp *mdp);
++
++	/**
++	 * @setup_cdm_output: route CDM output to HDMI INTF or WB (DPU < 5)
++	 * @mdp: mdp top context driver
++	 * @intf_en: true to route CDM to video interface (HDMI)
++	 * @wb_en: true to route CDM to writeback
++	 */
++	void (*setup_cdm_output)(struct dpu_hw_mdp *mdp, bool intf_en, bool wb_en);
+ };
+ 
+ struct dpu_hw_mdp {
+diff --git a/drivers/gpu/drm/msm/disp/mdp_format.c b/drivers/gpu/drm/msm/disp/mdp_format.c
+index 33da569ea..1a7b063d2 100644
+--- a/drivers/gpu/drm/msm/disp/mdp_format.c
++++ b/drivers/gpu/drm/msm/disp/mdp_format.c
+@@ -519,6 +519,11 @@ static const struct msm_format mdp_formats[] = {
+ 		C1_B_Cb, C2_R_Cr,
+ 		CHROMA_420),
+ 
++	PSEUDO_YUV_FMT_LOOSE(P210,
++		BPC8, BPC8, BPC8,
++		C1_B_Cb, C2_R_Cr,
++		CHROMA_H2V1),
++
+ 	/* 1 plane YUV */
+ 	INTERLEAVED_YUV_FMT(VYUY, 2,
+ 		BPC8, BPC8, BPC8,
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi.c b/drivers/gpu/drm/msm/hdmi/hdmi.c
+index 474006084..3a2c913cb 100644
+--- a/drivers/gpu/drm/msm/hdmi/hdmi.c
++++ b/drivers/gpu/drm/msm/hdmi/hdmi.c
+@@ -24,6 +24,7 @@ void msm_hdmi_set_mode(struct hdmi *hdmi, bool power_on)
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&hdmi->reg_lock, flags);
++	ctrl = hdmi_read(hdmi, REG_HDMI_CTRL) & (BIT(28) | BIT(27) | BIT(24));
+ 	if (power_on) {
+ 		ctrl |= HDMI_CTRL_ENABLE;
+ 		if (!hdmi->connector->display_info.is_hdmi) {
+@@ -34,7 +35,7 @@ void msm_hdmi_set_mode(struct hdmi *hdmi, bool power_on)
+ 			ctrl |= HDMI_CTRL_HDMI;
+ 		}
+ 	} else {
+-		ctrl = HDMI_CTRL_HDMI;
++		ctrl |= HDMI_CTRL_HDMI;
+ 	}
+ 
+ 	hdmi_write(hdmi, REG_HDMI_CTRL, ctrl);
+@@ -189,6 +190,7 @@ int msm_hdmi_modeset_init(struct hdmi *hdmi,
+ 		hdmi->connector = NULL;
+ 		goto fail;
+ 	}
++	hdmi->connector->ycbcr_420_allowed = true;
+ 
+ 	ret = devm_request_irq(dev->dev, hdmi->irq,
+ 			msm_hdmi_irq, IRQF_TRIGGER_HIGH,
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c b/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
+index 186060585..0999ad4d8 100644
+--- a/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
++++ b/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
+@@ -9,10 +9,56 @@
+ #include <drm/drm_edid.h>
+ #include <drm/display/drm_hdmi_helper.h>
+ #include <drm/display/drm_hdmi_state_helper.h>
++#include <drm/display/drm_scdc_helper.h>
++
++#define HDMI_CTRL_SCRAMBLER_EN BIT(28)
++#define HDMI_SCDC_THRESHOLD_HZ 340000000UL
++#define REG_HDMI_CTRL_SW_RESET 0x00000378
+ 
+ #include "msm_kms.h"
+ #include "hdmi.h"
+ 
++static void msm_hdmi_configure_scdc(struct hdmi *hdmi,
++				    struct drm_connector *connector)
++{
++	u32 hdmi_ctrl;
++	bool high_tmds, scramble;
++
++	if (!hdmi->i2c || !connector->display_info.hdmi.scdc.supported) {
++		hdmi_clear_bits(hdmi, REG_HDMI_CTRL, HDMI_CTRL_SCRAMBLER_EN);
++		return;
++	}
++
++	high_tmds = hdmi->pixclock > HDMI_SCDC_THRESHOLD_HZ;
++	/*
++	 * Keep TMDS scrambling disabled for now: setting HDMI_CTRL BIT(28) on
++	 * MSM8998 HDMI TX 0x40000003 does not scramble output on the wire,
++	 * causing sinks to drop channel lock when SCDC[0x20] BIT(0) is set.
++	 * Unscrambled 1:40 clock ratio (SCDC[0x20]=0x02) locks cleanly at 594 MHz.
++	 */
++	scramble = false;
++
++	/* Ensure HDMI_CTRL_ENABLE is set for DDC (msm_hdmi_i2c_xfer requires it) */
++	hdmi_ctrl = hdmi_read(hdmi, REG_HDMI_CTRL);
++	if (!(hdmi_ctrl & HDMI_CTRL_ENABLE))
++		hdmi_write(hdmi, REG_HDMI_CTRL, hdmi_ctrl | HDMI_CTRL_ENABLE);
++
++	drm_scdc_set_high_tmds_clock_ratio(connector, high_tmds);
++	if (scramble)
++		hdmi_update_bits(hdmi, REG_HDMI_CTRL,
++				 HDMI_CTRL_SCRAMBLER_EN, HDMI_CTRL_SCRAMBLER_EN);
++	else
++		hdmi_clear_bits(hdmi, REG_HDMI_CTRL, HDMI_CTRL_SCRAMBLER_EN);
++	drm_scdc_set_scrambling(connector, scramble);
++
++	/* HDMI 2.0 §10.4.1.7: wait 1..100ms before starting TMDS clock */
++	msleep(20);
++
++	dev_info(&hdmi->pdev->dev,
++		 "HDMI SCDC (pre-PHY): tmds=%lu high_ratio=%d scramble=%d\n",
++		 hdmi->pixclock, high_tmds, scramble);
++}
++
+ static int msm_hdmi_power_on(struct drm_bridge *bridge)
+ {
+ 	struct drm_device *dev = bridge->dev;
+@@ -20,10 +66,6 @@ static int msm_hdmi_power_on(struct drm_bridge *bridge)
+ 	struct hdmi *hdmi = hdmi_bridge->hdmi;
+ 	int ret;
+ 
+-	ret = pm_runtime_resume_and_get(&hdmi->pdev->dev);
+-	if (ret)
+-		return ret;
+-
+ 	if (hdmi->extp_clk) {
+ 		DBG("pixclock: %lu", hdmi->pixclock);
+ 		ret = clk_set_rate(hdmi->extp_clk, hdmi->pixclock);
+@@ -33,7 +75,6 @@ static int msm_hdmi_power_on(struct drm_bridge *bridge)
+ 		ret = clk_prepare_enable(hdmi->extp_clk);
+ 		if (ret) {
+ 			DRM_DEV_ERROR(dev->dev, "failed to enable extp clk: %d\n", ret);
+-			pm_runtime_put(&hdmi->pdev->dev);
+ 			return ret;
+ 		}
+ 	}
+@@ -271,7 +312,30 @@ static int msm_hdmi_bridge_write_hdmi_infoframe(struct drm_bridge *bridge,
+ }
+ 
+ static void msm_hdmi_set_timings(struct hdmi *hdmi,
+-				 const struct drm_display_mode *mode);
++				 const struct drm_display_mode *mode,
++				 bool is_420);
++
++static void msm_hdmi_configure_deep_color(struct hdmi *hdmi,
++					  enum drm_output_color_format fmt,
++					  unsigned int bpc)
++{
++	u32 hdmi_ctrl, vbi_pkt;
++
++	/*
++	 * In HDMI 2.0, YCbCr 4:2:2 10/12-bit is always packed into a normal
++	 * 24-bit TMDS stream (no deep-color clock multiplier or 30-bit GCP).
++	 */
++	hdmi_ctrl = hdmi_read(hdmi, REG_HDMI_CTRL);
++	if (bpc == 10 && fmt != DRM_OUTPUT_COLOR_FORMAT_YCBCR422)
++		hdmi_ctrl |= BIT(27) | BIT(24);
++	else
++		hdmi_ctrl &= ~(BIT(27) | BIT(24));
++	hdmi_write(hdmi, REG_HDMI_CTRL, hdmi_ctrl);
++
++	vbi_pkt = hdmi_read(hdmi, REG_HDMI_VBI_PKT_CTRL);
++	vbi_pkt |= BIT(5) | BIT(4);
++	hdmi_write(hdmi, REG_HDMI_VBI_PKT_CTRL, vbi_pkt);
++}
+ 
+ static void msm_hdmi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
+ 					      struct drm_atomic_commit *state)
+@@ -290,32 +354,47 @@ static void msm_hdmi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
+ 	conn_state = drm_atomic_get_new_connector_state(state, connector);
+ 	crtc_state = drm_atomic_get_new_crtc_state(state, conn_state->crtc);
+ 
+-	hdmi->pixclock = conn_state->hdmi.tmds_char_rate;
++	bool is_420 = conn_state->hdmi.output_format == DRM_OUTPUT_COLOR_FORMAT_YCBCR420;
+ 
+-	msm_hdmi_set_timings(hdmi, &crtc_state->adjusted_mode);
++	hdmi->pixclock = conn_state->hdmi.tmds_char_rate;
+ 
+ 	scoped_guard(mutex, &hdmi->state_mutex) {
+ 		if (!hdmi->power_on) {
+-			if (msm_hdmi_phy_resource_enable(phy))
++			if (pm_runtime_resume_and_get(&hdmi->pdev->dev))
++				return;
++
++			msm_hdmi_set_timings(hdmi, &crtc_state->adjusted_mode, is_420);
++			drm_atomic_helper_connector_hdmi_update_infoframes(connector, state);
++			msm_hdmi_configure_scdc(hdmi, connector);
++
++			if (msm_hdmi_phy_resource_enable(phy)) {
++				pm_runtime_put(&hdmi->pdev->dev);
+ 				return;
++			}
+ 
+ 			if (msm_hdmi_power_on(bridge)) {
+ 				msm_hdmi_phy_resource_disable(phy);
++				pm_runtime_put(&hdmi->pdev->dev);
+ 				return;
+ 			}
+ 			hdmi->power_on = true;
++		} else {
++			msm_hdmi_set_timings(hdmi, &crtc_state->adjusted_mode, is_420);
++			drm_atomic_helper_connector_hdmi_update_infoframes(connector, state);
++			msm_hdmi_configure_scdc(hdmi, connector);
+ 		}
+ 	}
+ 
+-	if (connector->display_info.is_hdmi)
+-		msm_hdmi_audio_update(hdmi);
+-
+-	drm_atomic_helper_connector_hdmi_update_infoframes(connector, state);
+-
+ 	msm_hdmi_phy_powerup(phy, hdmi->pixclock);
+ 
+ 	msm_hdmi_set_mode(hdmi, true);
+ 
++	if (connector->display_info.is_hdmi)
++		msm_hdmi_audio_update(hdmi);
++
++	msm_hdmi_configure_deep_color(hdmi, conn_state->hdmi.output_format,
++				      conn_state->hdmi.output_bpc);
++
+ 	if (hdmi->hdcp_ctrl)
+ 		msm_hdmi_hdcp_on(hdmi->hdcp_ctrl);
+ }
+@@ -334,6 +413,12 @@ static void msm_hdmi_bridge_atomic_post_disable(struct drm_bridge *bridge,
+ 
+ 	/* Keep the HDMI enabled if the HPD is enabled */
+ 	mutex_lock(&hdmi->state_mutex);
++	hdmi_clear_bits(hdmi, REG_HDMI_CTRL, HDMI_CTRL_SCRAMBLER_EN);
++	if (hdmi->i2c && hdmi->connector &&
++	    hdmi->connector->display_info.hdmi.scdc.supported) {
++		drm_scdc_set_scrambling(hdmi->connector, false);
++		drm_scdc_set_high_tmds_clock_ratio(hdmi->connector, false);
++	}
+ 	msm_hdmi_set_mode(hdmi, hdmi->hpd_enabled);
+ 
+ 	msm_hdmi_phy_powerdown(phy);
+@@ -345,26 +430,36 @@ static void msm_hdmi_bridge_atomic_post_disable(struct drm_bridge *bridge,
+ 		power_off(bridge);
+ 		msm_hdmi_phy_resource_disable(phy);
+ 	}
++	hdmi_write(hdmi, REG_HDMI_CTRL_SW_RESET, 0x1);
++	udelay(10);
++	hdmi_write(hdmi, REG_HDMI_CTRL_SW_RESET, 0x0);
+ 	mutex_unlock(&hdmi->state_mutex);
+ }
+ 
+ static void msm_hdmi_set_timings(struct hdmi *hdmi,
+-				 const struct drm_display_mode *mode)
++				 const struct drm_display_mode *mode,
++				 bool is_420)
+ {
+-	int hstart, hend, vstart, vend;
++	int htotal, hstart, hend, vstart, vend;
+ 	u32 frame_ctrl;
+ 
++	htotal = mode->htotal;
+ 	hstart = mode->htotal - mode->hsync_start;
+ 	hend   = mode->htotal - mode->hsync_start + mode->hdisplay;
++	if (is_420) {
++		htotal >>= 1;
++		hstart >>= 1;
++		hend   >>= 1;
++	}
+ 
+ 	vstart = mode->vtotal - mode->vsync_start - 1;
+ 	vend   = mode->vtotal - mode->vsync_start + mode->vdisplay - 1;
+ 
+-	DBG("htotal=%d, vtotal=%d, hstart=%d, hend=%d, vstart=%d, vend=%d",
+-			mode->htotal, mode->vtotal, hstart, hend, vstart, vend);
++	DBG("htotal=%d, vtotal=%d, hstart=%d, hend=%d, vstart=%d, vend=%d (420=%d)",
++			htotal, mode->vtotal, hstart, hend, vstart, vend, is_420);
+ 
+ 	hdmi_write(hdmi, REG_HDMI_TOTAL,
+-			HDMI_TOTAL_H_TOTAL(mode->htotal - 1) |
++			HDMI_TOTAL_H_TOTAL(htotal - 1) |
+ 			HDMI_TOTAL_V_TOTAL(mode->vtotal - 1));
+ 
+ 	hdmi_write(hdmi, REG_HDMI_ACTIVE_HSYNC,
+@@ -506,6 +601,10 @@ int msm_hdmi_bridge_init(struct hdmi *hdmi)
+ 		DRM_BRIDGE_OP_HDMI |
+ 		DRM_BRIDGE_OP_HDMI_AUDIO |
+ 		DRM_BRIDGE_OP_EDID;
++	bridge->supported_formats = BIT(DRM_OUTPUT_COLOR_FORMAT_RGB444) |
++				    BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR422) |
++				    BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR420);
++	bridge->max_bpc = 10;
+ 	bridge->hdmi_audio_max_i2s_playback_channels = 8;
+ 	bridge->hdmi_audio_dev = &hdmi->pdev->dev;
+ 	bridge->hdmi_audio_dai_port = -1;
