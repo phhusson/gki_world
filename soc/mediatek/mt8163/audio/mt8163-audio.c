@@ -1331,7 +1331,17 @@ static int mt8163_audio_probe(struct platform_device *pdev)
 
 	if (aud->jack_det_gpio) {
 		ret = snd_jack_new(card, "Headset", SND_JACK_HEADSET,
-				   &aud->jack, true, false);
+				   &aud->jack, false, false);
+		if (ret)
+			goto err_card;
+
+		ret = snd_jack_add_new_kctl(aud->jack, "Headphone",
+					    SND_JACK_HEADPHONE);
+		if (ret)
+			goto err_card;
+
+		ret = snd_jack_add_new_kctl(aud->jack, "Headset Mic",
+					    SND_JACK_MICROPHONE);
 		if (ret)
 			goto err_card;
 

@@ -238,6 +238,11 @@ EOF
 fi
 "$CC" -static -O2 -s -o "$TMP/root/bin/pet" "$ROOT/device/asus/p028/linux/wdt.c"
 ln -sf pet "$TMP/root/bin/wdt-reboot"
+if [ -d "$ROOT/device/asus/p028/linux/initramfs/usr/share/alsa/ucm2" ]; then
+	mkdir -p "$TMP/root/usr/share/alsa/ucm2"
+	cp -a "$ROOT/device/asus/p028/linux/initramfs/usr/share/alsa/ucm2/." \
+		"$TMP/root/usr/share/alsa/ucm2/"
+fi
 chmod +x "$TMP/root/init" "$TMP/root/bin/gkiw-adbd" "$TMP/root/bin/gkiw-i2c" "$TMP/root/bin/gkiw-devmem" "$TMP/root/bin/pet"
 (cd "$TMP/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
 	> "$TMP/initramfs.cpio.gz"
