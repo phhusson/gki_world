@@ -120,3 +120,15 @@ Pass 4 (usb_mp auto-suspend at boot, CONFIG_PM_DEBUG/CONFIG_PM_SLEEP_DEBUG, s2id
     All 5 audio codecs report suspended, yet LPASS_HW_DCODEC=6, LPASS_HW_MACRO=6,
     fsgen=4, TX_CORE_MCLK=4, WSA/WSA2/RX_CORE_TX_MCLK=1 remain enabled;
     qcom_stats/adsp woke 515 times in 5s (~103 Hz, 4.19s/5.0s asleep = 84%).
+
+Pass 5 (fix cam_cc_titan_top_gdsc s2idle resume timeout):
+  Root cause:
+    In board.dts, camcc (ade0000.clock-controller) only listed RPMHPD_MXC and
+    was missing RPMHPD_MMCX (unlike videocc in hamoa.dtsi). During normal
+    runtime dispcc kept mmcx powered, but during s2idle mmcx collapsed so
+    cam_cc_titan_top_gdsc failed to toggle (gdscr=0x40c8000, cfg=0x40c8000).
+  Fix applied:
+    board.dts: added <&rpmhpd RPMHPD_MMCX> and matching rpmhpd_opp_low_svs to camcc.
+  Verified on live device:
+    pm_test=platform (s2idle): PASS, zero warnings/GDSC errors.
+    fb0/blank=4: cam_cc_titan_top_gdsc=off-0, mxc=off-0, mx=off-0, mmcx=off-0.
