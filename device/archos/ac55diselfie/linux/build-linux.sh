@@ -76,6 +76,18 @@ if ! grep -q 'qcom_smgr/' "$KERNEL/drivers/iio/common/Makefile"; then
 		"$KERNEL/drivers/iio/common/Makefile"
 fi
 
+# Shared in-tree driver from global/drivers/gnss/qcom_qmi_loc.
+mkdir -p "$KERNEL/drivers/gnss/qcom_qmi_loc"
+cp "$ROOT"/global/drivers/gnss/qcom_qmi_loc/* \
+   "$KERNEL/drivers/gnss/qcom_qmi_loc/"
+if ! grep -q 'qcom_qmi_loc/Kconfig' "$KERNEL/drivers/gnss/Kconfig"; then
+	sed -i '/endif # GNSS/i source "drivers/gnss/qcom_qmi_loc/Kconfig"' \
+		"$KERNEL/drivers/gnss/Kconfig"
+fi
+if ! grep -q 'qcom_qmi_loc/' "$KERNEL/drivers/gnss/Makefile"; then
+	echo 'obj-y += qcom_qmi_loc/' >> "$KERNEL/drivers/gnss/Makefile"
+fi
+
 $KBUILD defconfig
 CONF_TMP=$(mktemp -d)
 "$KERNEL/scripts/kconfig/merge_config.sh" -m -O "$CONF_TMP" \
