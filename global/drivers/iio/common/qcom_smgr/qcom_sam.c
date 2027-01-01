@@ -7,14 +7,17 @@
  *   - 0x0114 (gravity + linear accel): qcom-sam-gravity, qcom-sam-linaccel
  *   - 0x0112 (9-axis rotation vector): qcom-sam-rot
  *   - 0x012b (6-axis game rot vector): qcom-sam-gamerot
+ *   - 0x012f (event-driven motion):    qcom-sam-motion-wake (KEY_WAKEUP)
  *
  * Each read_raw() uses a 100 ms cache; on miss it sends SAM ENABLE (0x0002),
  * waits for one REPORT_IND (0x0005), and immediately sends DISABLE (0x0003)
- * so the DSP does not stream at idle.
+ * so the DSP does not stream at idle. Motion wakeup is opt-in via
+ * /sys/devices/platform/qcom-sam/power/wakeup.
  */
 
 #include <linux/completion.h>
 #include <linux/iio/iio.h>
+#include <linux/input.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kthread.h>
@@ -22,6 +25,7 @@
 #include <linux/mutex.h>
 #include <linux/net.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/qrtr.h>
 #include <linux/slab.h>
 #include <linux/socket.h>
@@ -31,6 +35,7 @@
 #define SNS_SAM_SVC_ROT_VEC		0x0112 /* 274: 9-axis rot vec (4f+2u8) */
 #define SNS_SAM_SVC_GRAVITY		0x0114 /* 276: grav + lin accel (6f+u8) */
 #define SNS_SAM_SVC_GAME_RV		0x012b /* 299: 6-axis game rv (4f+2u8) */
+#define SNS_SAM_SVC_MOTION		0x012f /* 303: event-driven motion wake */
 
 #define SNS_SAM_MSG_ENABLE		0x0002
 #define SNS_SAM_MSG_DISABLE		0x0003
@@ -82,6 +87,11 @@ struct qcom_sam {
 	struct qcom_sam_svc svc_grav;
 	struct qcom_sam_svc svc_rot;
 	struct qcom_sam_svc svc_game;
+	struct qcom_sam_svc svc_motion;
+
+	struct input_dev *wake_dev;
+	bool motion_armed;
+	u8 motion_inst;
 
 	struct iio_dev *indio_devs[SAM_KIND_COUNT];
 	int vals[SAM_KIND_COUNT][4];
@@ -514,6 +524,37 @@ static void sam_handle_new_server(struct qcom_sam *sam,
 				      qcom_sam_rot_chans,
 				      ARRAY_SIZE(qcom_sam_rot_chans),
 				      &qcom_sam_rot_info);
+	} else if (svc == SNS_SAM_SVC_MOTION) {
+		sam->svc_motion.addr.sq_family = AF_QIPCRTR;
+		sam->svc_motion.addr.sq_node = node;
+		sam->svc_motion.addr.sq_port = port;
+		sam->svc_motion.online = true;
+		dev_info(&sam->pdev->dev, "SNS_SAM_MOTION online at node=%u port=%u\n",
+			 node, port);
+		if (!sam->wake_dev) {
+			struct input_dev *idev;
+			int ret;
+
+			idev = input_allocate_device();
+			if (!idev)
+				return;
+			idev->name = "qcom-sam-motion-wake";
+			idev->dev.parent = &sam->pdev->dev;
+			input_set_capability(idev, EV_KEY, KEY_WAKEUP);
+			ret = input_register_device(idev);
+			if (ret < 0) {
+				input_free_device(idev);
+				dev_warn(&sam->pdev->dev,
+					 "failed to register wake input dev: %d\n",
+					 ret);
+				return;
+			}
+			sam->wake_dev = idev;
+			device_init_wakeup(&sam->pdev->dev, true);
+			device_set_wakeup_enable(&sam->pdev->dev, false);
+			dev_info(&sam->pdev->dev,
+				 "registered opt-in wake input device 'qcom-sam-motion-wake'\n");
+		}
 	}
 }
 
@@ -528,6 +569,10 @@ static void sam_handle_del_server(struct qcom_sam *sam,
 		sam->svc_rot.online = false;
 	else if (svc == SNS_SAM_SVC_GAME_RV)
 		sam->svc_game.online = false;
+	else if (svc == SNS_SAM_SVC_MOTION) {
+		sam->svc_motion.online = false;
+		sam->motion_armed = false;
+	}
 }
 
 static void sam_handle_ind(struct qcom_sam *sam, const struct sockaddr_qrtr *src,
@@ -540,9 +585,23 @@ static void sam_handle_ind(struct qcom_sam *sam, const struct sockaddr_qrtr *src
 	int data_len = 0;
 	int off;
 
-	if (!sam->pending_ind || mid != SNS_SAM_MSG_REPORT_IND)
+	if (mid != SNS_SAM_MSG_REPORT_IND)
 		return;
-	if (src->sq_port != sam->expect_ind_port)
+
+	if (sam->motion_armed && sam->svc_motion.online &&
+	    src->sq_port == sam->svc_motion.addr.sq_port && sam->wake_dev) {
+		dev_info(&sam->pdev->dev,
+			 "motion wake event (port=%u len=%d)\n",
+			 src->sq_port, n);
+		pm_wakeup_event(&sam->pdev->dev, 0);
+		input_report_key(sam->wake_dev, KEY_WAKEUP, 1);
+		input_sync(sam->wake_dev);
+		input_report_key(sam->wake_dev, KEY_WAKEUP, 0);
+		input_sync(sam->wake_dev);
+		return;
+	}
+
+	if (!sam->pending_ind || src->sq_port != sam->expect_ind_port)
 		return;
 
 	for (off = 7; off + 3 <= n && off + 3 <= 7 + tlen; ) {
@@ -596,6 +655,7 @@ static int sam_rx_fn(void *arg)
 	sam_send_lookup(sam, SNS_SAM_SVC_GRAVITY);
 	sam_send_lookup(sam, SNS_SAM_SVC_ROT_VEC);
 	sam_send_lookup(sam, SNS_SAM_SVC_GAME_RV);
+	sam_send_lookup(sam, SNS_SAM_SVC_MOTION);
 
 	while (!kthread_should_stop()) {
 		struct sockaddr_qrtr src = {0};
@@ -655,6 +715,88 @@ static int sam_rx_fn(void *arg)
 	return 0;
 }
 
+static int qcom_sam_suspend(struct device *dev)
+{
+	struct qcom_sam *sam = g_sam;
+	u8 res = 0xff, inst_id = 0xff;
+	int off, tlen, ret;
+	unsigned long timeout;
+
+	if (!sam || !device_may_wakeup(dev) || !sam->svc_motion.online)
+		return 0;
+
+	mutex_lock(&sam->io_lock);
+	reinit_completion(&sam->resp_done);
+	sam->pending_resp = true;
+	sam->expect_resp_mid = SNS_SAM_MSG_ENABLE;
+	ret = sam_send_qmi(sam, &sam->svc_motion.addr, SNS_SAM_MSG_ENABLE,
+			   NULL, 0);
+	if (ret < 0) {
+		sam->pending_resp = false;
+		mutex_unlock(&sam->io_lock);
+		return 0;
+	}
+	timeout = wait_for_completion_timeout(&sam->resp_done,
+					      msecs_to_jiffies(400));
+	sam->pending_resp = false;
+	if (timeout && sam->resp_len >= 7) {
+		tlen = get_unaligned_le16(sam->resp_buf + 5);
+		for (off = 7; off + 3 <= sam->resp_len && off + 3 <= 7 + tlen; ) {
+			u8 t = sam->resp_buf[off];
+			u16 l = get_unaligned_le16(sam->resp_buf + off + 1);
+
+			off += 3;
+			if (off + l > sam->resp_len)
+				break;
+			if (t == 0x02 && l >= 2)
+				res = sam->resp_buf[off];
+			else if (t == 0x10 && l >= 1)
+				inst_id = sam->resp_buf[off];
+			off += l;
+		}
+	}
+	sam->motion_inst = inst_id;
+	sam->motion_armed = true;
+	mutex_unlock(&sam->io_lock);
+	dev_info(dev, "armed SNS_SAM_MOTION wake (res=%u inst=%u)\n",
+		 res, inst_id);
+	return 0;
+}
+
+static int qcom_sam_resume(struct device *dev)
+{
+	struct qcom_sam *sam = g_sam;
+
+	if (!sam || !sam->motion_armed)
+		return 0;
+
+	mutex_lock(&sam->io_lock);
+	sam->motion_armed = false;
+	if (sam->svc_motion.online && sam->motion_inst != 0xff) {
+		u8 tlvs[4];
+
+		tlvs[0] = 0x01;
+		put_unaligned_le16(1, tlvs + 1);
+		tlvs[3] = sam->motion_inst;
+		sam_send_qmi(sam, &sam->svc_motion.addr, SNS_SAM_MSG_DISABLE,
+			     tlvs, 4);
+	}
+	sam->motion_inst = 0xff;
+	mutex_unlock(&sam->io_lock);
+	dev_info(dev, "disarmed SNS_SAM_MOTION wake\n");
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(qcom_sam_pm_ops, qcom_sam_suspend,
+				qcom_sam_resume);
+
+static struct platform_driver qcom_sam_driver = {
+	.driver = {
+		.name = "qcom-sam",
+		.pm = pm_sleep_ptr(&qcom_sam_pm_ops),
+	},
+};
+
 static int __init qcom_sam_init(void)
 {
 	struct qcom_sam *sam;
@@ -670,11 +812,17 @@ static int __init qcom_sam_init(void)
 	sam->svc_grav.svc_id = SNS_SAM_SVC_GRAVITY;
 	sam->svc_rot.svc_id = SNS_SAM_SVC_ROT_VEC;
 	sam->svc_game.svc_id = SNS_SAM_SVC_GAME_RV;
+	sam->svc_motion.svc_id = SNS_SAM_SVC_MOTION;
+	sam->motion_inst = 0xff;
+
+	ret = platform_driver_register(&qcom_sam_driver);
+	if (ret < 0)
+		goto err_free;
 
 	sam->pdev = platform_device_register_simple("qcom-sam", -1, NULL, 0);
 	if (IS_ERR(sam->pdev)) {
 		ret = PTR_ERR(sam->pdev);
-		goto err_free;
+		goto err_drv;
 	}
 
 	ret = sock_create_kern(&init_net, AF_QIPCRTR, SOCK_DGRAM, 0, &sam->sock);
@@ -694,6 +842,8 @@ err_sock:
 	sock_release(sam->sock);
 err_pdev:
 	platform_device_unregister(sam->pdev);
+err_drv:
+	platform_driver_unregister(&qcom_sam_driver);
 err_free:
 	kfree(sam);
 	return ret;
@@ -708,6 +858,8 @@ static void __exit qcom_sam_exit(void)
 		return;
 
 	kthread_stop(sam->thread);
+	if (sam->wake_dev)
+		input_unregister_device(sam->wake_dev);
 	for (i = 0; i < SAM_KIND_COUNT; i++) {
 		if (sam->indio_devs[i]) {
 			iio_device_unregister(sam->indio_devs[i]);
@@ -716,6 +868,7 @@ static void __exit qcom_sam_exit(void)
 	}
 	sock_release(sam->sock);
 	platform_device_unregister(sam->pdev);
+	platform_driver_unregister(&qcom_sam_driver);
 	kfree(sam);
 	g_sam = NULL;
 }
