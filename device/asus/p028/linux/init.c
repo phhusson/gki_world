@@ -611,6 +611,9 @@ int main(void)
 	if (udc[0]) {
 		if (setup_usb_gadget(udc)) {
 			log_msg("gkiw-p028: USB gadget bound (adb)\n");
+			/* Fall back to device role for USB-A-to-C cables without CC Rp */
+			write_file("/sys/class/usb_role/11200000.usb-role-switch/role",
+				   "device\n");
 			for (;;) {
 				if (waitpid(-1, NULL, 0) < 0 && errno == ECHILD)
 					sleep(60);

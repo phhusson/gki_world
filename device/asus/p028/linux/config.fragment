@@ -192,5 +192,11 @@ CONFIG_DEVMEM=y
 CONFIG_PANIC_ON_OOPS=y
 CONFIG_PANIC_TIMEOUT=5
 
-# Keep the 2ndstage watchdog as the recovery path; do not let Linux stop it.
-# CONFIG_MEDIATEK_WATCHDOG is not set
+# Hardware TOPRGU watchdog (keeps 2ndstage WDT petted via kernel worker until
+# userspace takes over /dev/watchdog0, and provides clean hardware reboot) plus
+# MT6323 PMIC RTC_BBPU poweroff.
+CONFIG_WATCHDOG=y
+CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y
+CONFIG_MEDIATEK_WATCHDOG=y
+CONFIG_POWER_RESET=y
+CONFIG_POWER_RESET_MT6323=y
