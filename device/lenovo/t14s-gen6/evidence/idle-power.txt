@@ -70,3 +70,30 @@ Pass 2 (qcom_iris mxc/mmcx fix, pcie5_phy disabled, ASPM powersupersave, CONFIG_
       apss: 0, cxsd: 0, aosd: 0, ddr: 0
       ddr_stats LPM 0xd4/0xd3/0x11/0xd0: all count 0
       ddr_stats OPPs 200-4224 MHz: all count 1, Duration 0
+
+Pass 3 (mmcx/mx blank verification & phy-qcom-edp runtime PM):
+  Finding:
+    With the qcom_iris fix in place, fb0/blank=4 already suspends all 5 mmcx
+    children and turns mmcx to off-0. The only remaining non-cx domain stuck on
+    while blanked was mx, pinned solely by aec5a00.phy (phy-qcom-edp had no
+    runtime PM enabled).
+  Change applied:
+    patches/0004-phy-qcom-edp-enable-runtime-pm.patch:
+      added devm_pm_runtime_enable(dev) before devm_phy_create() in
+      qcom_edp_phy_probe() so phy-core runtime-suspends aec5a00.phy on
+      phy_power_off()/phy_exit().
+  Verified on live device (unblanked -> fb0/blank=4 -> unblanked):
+    unblanked: mx=on (aec5a00.phy active), mmcx=on (perf 64), mxc=off-0
+    blanked:   mx=off-0 (aec5a00.phy suspended), mmcx=off-0 (all 5 children
+               suspended), mxc=off-0, mx_ao=off-0, mmcx_ao=off-0, lmx=off-0,
+               lcx=off-0, gfx=off-0, ebi=off-0, cx_ao=off-0
+    unblanked: mx=on, mmcx=on, zero errors in dmesg
+  power_now (fb0/blank=4): -3988000, -3799000, -4098000, -3741000 uW (~3.91 W avg, min 3.74 W)
+  qcom_stats:
+    adsp: Count 6381, Accumulated Duration 943719597
+    cdsp: Count 3,    Accumulated Duration 782752321
+    apss: 0, cxsd: 0, aosd: 0, ddr: 0
+    ddr_stats LPM 0xd4/0xd3/0x11/0xd0: all count 0
+  Remaining domain still on while blanked:
+    cx (perf 256): a8f8800.usb (gadget), a4f8800.usb (host), 1bf8000.pci (NVMe),
+    1c08000.pci (WiFi), plus 100000.clock-controller & a98000.serial (unsupported).
