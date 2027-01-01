@@ -522,3 +522,35 @@ Pass 22 (PCIe runtime/full-disable A/B, aoss_slp polarity, and both-DSPs-stopped
      before rebinding UDC left USB unenumerated (dmesg: port-1 hs-phy not in L2).
      Always restore power/control=on on a8f8800.usb and a800000.usb before UDC bind.
 
+Pass 23 (qcpep8380.sys disassembly + zero-TCSR boot + QMP bcm/capped):
+  1. qcpep8380.sys disassembly (Machine 0xaa64, ImageBase 0x140000000):
+     - Found PCIe PLIM handshake missing from mainline pcie-qcom.c:
+       - rpmh_pcie_init() (0x217e20) maps 0x3000 bytes per controller from
+         .data table RVA 0x2f2c08..0x2f2d40 (stride 0x18):
+         flag=0: 0x01c20000, 0x01c18000;
+         flag=1 (rpmh_is_pcie_nvme): 0x01bd0000 (pcie3), 0x01c08000 (pcie4),
+         0x01c00000 (pcie5), 0x01bf8000 (pcie6a), 0x01bf0000 (pcie6b).
+       - rpmh_pcie_plim_enable_lockless() (0x21839c..0x2184a0): writes bit 0 of
+         base+0x2c70 = enable, polls byte base+0x2c74 until == (enable ? 0 : 1).
+     - Confirmed ALL 14 {class: ...} QMP templates in qcpep8380.sys (no hidden
+       ones); aoss_slp, cx_mol, ddr_mol, *.mol have 0 hits in qcpep8380.sys.
+     - ARC resources referenced: all 14 cmd-db *.lvl rails + cx.tmr (0x21b08c).
+  2. Temporary RAM-only FIT boot-linux-nopcie-nousbmp.itb (disabled pcie4/6a +
+     PHYs, usb_mp a4f8800.usb + PHYs 88e0000/88e1000/88e2000, and fd3000):
+     - ZERO tcsr_* clocks enabled (tcsr_pcie_*=0, tcsr_usb*=0).
+     - ZERO peripheral GDSCs on (only NCC0/1/2, cx, power-domain-system, cpu PDs).
+     - Baseline (20s, adsp off, cdsp asleep, usb_sec suspended, display blanked):
+       S0 +18,861 ms / 20,020 ms (94.2%), apss 65->108 (+43, ~5.04s),
+       cxsd=0, aosd=0, ddr=0, ddr_stats 0xd4/0xd3/0x11=0.
+     - QMP test (all 24 BCMs timed out — AOP does not ack {class: bcm, ...}):
+       qdss=0, starc=allow(1), perfmode=off, capped=200, aoss_slp=disable all ret=0.
+     - After QMP (44.6s, cdsp +44.6s asleep):
+       S0 +42,089 ms / 44,600 ms (94.4%), apss 108->132 (+24, ~2.04s),
+       cxsd=0, aosd=0, ddr=0, ddr_stats 0xd4/0xd3/0x11=0.
+  Conclusion:
+    Every Linux-controlled peripheral, GDSC, clock, TCSR clkref, DSP, apps_rsc
+    BCM/ARC sleep-set vote, and supported qcpep QMP command has been eliminated.
+    Remaining non-EL1 / unimplemented candidates: PCIe PLIM (0x2c70/0x2c74),
+    cx.tmr / ddr.lvl / xo2.lvl / drv-1, or PSCI/TF-A/AOP firmware veto.
+
+
