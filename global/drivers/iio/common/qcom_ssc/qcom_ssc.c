@@ -25,11 +25,14 @@
 #define SNS_CLIENT_DISABLE_REQ_MSG_ID	10
 #define SNS_SUID_REQ_MSG_ID		512
 #define SNS_STD_SENSOR_CONFIG_MSG_ID	513
+#define SNS_STD_ON_CHANGE_CONFIG_MSG_ID	516
 #define SNS_STD_SENSOR_EVENT_MSG_ID	1025
 #define SNS_PROX_EVENT_MSG_ID		769
+#define SNS_SIG_MOTION_EVENT_MSG_ID	772
 #define SNS_SUID_LOOKUP_VAL		0xababababababababULL
 
-#define SSC_NUM_SENSORS			6
+#define SSC_NUM_SENSORS			11
+#define SSC_MAX_CHANS			4
 #define SSC_IDLE_TIMEOUT_MS		5000
 #define SSC_SAMPLE_WAIT_MS		500
 
@@ -40,6 +43,11 @@ enum ssc_sensor_id {
 	SSC_PRESSURE,
 	SSC_LIGHT,
 	SSC_PROX,
+	SSC_GRAVITY,
+	SSC_ROTV,
+	SSC_TEMP,
+	SSC_PEDOMETER,
+	SSC_SIG_MOTION,
 };
 
 struct ssc_sensor_desc {
@@ -47,15 +55,21 @@ struct ssc_sensor_desc {
 	const char *iio_name;
 	int num_chans;
 	enum iio_chan_type chan_type;
+	bool on_change;
 };
 
 static const struct ssc_sensor_desc ssc_descs[SSC_NUM_SENSORS] = {
-	[SSC_ACCEL]    = { "accel",         "qcom-ssc-accel",    3, IIO_ACCEL },
-	[SSC_GYRO]     = { "gyro",          "qcom-ssc-gyro",     3, IIO_ANGL_VEL },
-	[SSC_MAG]      = { "mag",           "qcom-ssc-mag",      3, IIO_MAGN },
-	[SSC_PRESSURE] = { "pressure",      "qcom-ssc-pressure", 1, IIO_PRESSURE },
-	[SSC_LIGHT]    = { "ambient_light", "qcom-ssc-light",    1, IIO_LIGHT },
-	[SSC_PROX]     = { "proximity",     "qcom-ssc-prox",     1, IIO_PROXIMITY },
+	[SSC_ACCEL]      = { "accel",              "qcom-ssc-accel",      3, IIO_ACCEL,     false },
+	[SSC_GYRO]       = { "gyro",               "qcom-ssc-gyro",       3, IIO_ANGL_VEL,  false },
+	[SSC_MAG]        = { "mag",                "qcom-ssc-mag",        3, IIO_MAGN,      false },
+	[SSC_PRESSURE]   = { "pressure",           "qcom-ssc-pressure",   1, IIO_PRESSURE,  false },
+	[SSC_LIGHT]      = { "ambient_light",      "qcom-ssc-light",      1, IIO_LIGHT,     false },
+	[SSC_PROX]       = { "proximity",          "qcom-ssc-prox",       1, IIO_PROXIMITY, false },
+	[SSC_GRAVITY]    = { "gravity",            "qcom-ssc-gravity",    3, IIO_GRAVITY,   false },
+	[SSC_ROTV]       = { "rotv",               "qcom-ssc-rotv",       4, IIO_ROT,       false },
+	[SSC_TEMP]       = { "sensor_temperature", "qcom-ssc-temp",       1, IIO_TEMP,      false },
+	[SSC_PEDOMETER]  = { "pedometer",          "qcom-ssc-pedometer",  1, IIO_STEPS,     true },
+	[SSC_SIG_MOTION] = { "sig_motion",         "qcom-ssc-sig-motion", 1, IIO_ACTIVITY,  true },
 };
 
 struct ssc_sensor {
@@ -65,11 +79,11 @@ struct ssc_sensor {
 	u64 suid_hi;
 	bool has_suid;
 	bool subscribed;
-	u32 raw_bits[3];
+	u32 raw_bits[SSC_MAX_CHANS];
 	struct completion sample_done;
 	struct delayed_work idle_work;
 	struct iio_dev *indio_dev;
-	struct iio_chan_spec chans[3];
+	struct iio_chan_spec chans[SSC_MAX_CHANS];
 };
 
 struct qcom_ssc {
@@ -249,20 +263,28 @@ static void ssc_query_all_suids(struct qcom_ssc *ssc)
 /* Caller must hold ssc->lock. */
 static int ssc_subscribe_locked(struct qcom_ssc *ssc, struct ssc_sensor *s)
 {
-	u8 cfg[16];
-	size_t cl = pb_tag(cfg, 1, 5);
-	const u32 rate_10hz_f32 = 0x41200000U; /* 10.0f */
+	const struct ssc_sensor_desc *d = &ssc_descs[s->id];
 	int ret;
 
 	if (s->subscribed || !ssc->svc_ready || !s->has_suid)
 		return 0;
-	memcpy(cfg + cl, &rate_10hz_f32, 4);
-	cl += 4;
-	ret = ssc_send_req(ssc, s->suid_lo, s->suid_hi,
-			   SNS_STD_SENSOR_CONFIG_MSG_ID, cfg, cl);
+
+	if (d->on_change) {
+		ret = ssc_send_req(ssc, s->suid_lo, s->suid_hi,
+				   SNS_STD_ON_CHANGE_CONFIG_MSG_ID, NULL, 0);
+	} else {
+		u8 cfg[16];
+		size_t cl = pb_tag(cfg, 1, 5);
+		const u32 rate_10hz_f32 = 0x41200000U; /* 10.0f */
+
+		memcpy(cfg + cl, &rate_10hz_f32, 4);
+		cl += 4;
+		ret = ssc_send_req(ssc, s->suid_lo, s->suid_hi,
+				   SNS_STD_SENSOR_CONFIG_MSG_ID, cfg, cl);
+	}
 	if (ret >= 0) {
 		s->subscribed = true;
-		pr_debug("qcom_ssc: subscribed %s\n", ssc_descs[s->id].iio_name);
+		pr_debug("qcom_ssc: subscribed %s\n", d->iio_name);
 	}
 	return ret;
 }
@@ -300,7 +322,7 @@ static int ssc_read_raw(struct iio_dev *indio_dev,
 
 	if (mask != IIO_CHAN_INFO_RAW)
 		return -EINVAL;
-	if (idx < 0 || idx >= 3)
+	if (idx < 0 || idx >= SSC_MAX_CHANS)
 		return -EINVAL;
 
 	mutex_lock(&ssc->lock);
@@ -352,6 +374,12 @@ static int ssc_register_iio(struct ssc_sensor *s)
 		if (d->num_chans == 3) {
 			s->chans[i].modified = 1;
 			s->chans[i].channel2 = IIO_MOD_X + i;
+		} else if (d->num_chans == 4) {
+			static const int qmods[4] = {
+				IIO_MOD_X, IIO_MOD_Y, IIO_MOD_Z, IIO_MOD_Q,
+			};
+			s->chans[i].modified = 1;
+			s->chans[i].channel2 = qmods[i];
 		}
 	}
 
@@ -425,7 +453,8 @@ static void ssc_handle_ind(struct qcom_ssc *ssc, const u8 *buf, size_t len)
 
 						memcpy(&emid, buf + j + 1, 4);
 						if (emid == SNS_STD_SENSOR_EVENT_MSG_ID ||
-						    emid == SNS_PROX_EVENT_MSG_ID) {
+						    emid == SNS_PROX_EVENT_MSG_ID ||
+						    emid == SNS_SIG_MOTION_EVENT_MSG_ID) {
 							is_meas = true;
 							break;
 						}
@@ -434,7 +463,32 @@ static void ssc_handle_ind(struct qcom_ssc *ssc, const u8 *buf, size_t len)
 				if (!is_meas)
 					return;
 
-				if (d->num_chans == 3) {
+				if (d->num_chans == 4) {
+					/* Quaternion: 4 unpacked floats 0x0d <f32> */
+					for (j = j + 5; j + 20 <= len; j++) {
+						if (buf[j] == 0x0d && buf[j + 5] == 0x0d &&
+						    buf[j + 10] == 0x0d && buf[j + 15] == 0x0d) {
+							mutex_lock(&ssc->lock);
+							memcpy(&s->raw_bits[0], buf + j + 1, 4);
+							memcpy(&s->raw_bits[1], buf + j + 6, 4);
+							memcpy(&s->raw_bits[2], buf + j + 11, 4);
+							memcpy(&s->raw_bits[3], buf + j + 16, 4);
+							complete_all(&s->sample_done);
+							mutex_unlock(&ssc->lock);
+							return;
+						}
+					}
+					/* Fallback: packed float32[4] 0x0a 0x10 <16 bytes> */
+					for (j = i + 18; j + 18 <= len; j++) {
+						if (buf[j] == 0x0a && buf[j + 1] == 16) {
+							mutex_lock(&ssc->lock);
+							memcpy(s->raw_bits, buf + j + 2, 16);
+							complete_all(&s->sample_done);
+							mutex_unlock(&ssc->lock);
+							return;
+						}
+					}
+				} else if (d->num_chans == 3) {
 					/* Unpacked repeated float: 0x0d <f32> 0x0d <f32> 0x0d <f32> */
 					for (j = j + 5; j + 15 <= len; j++) {
 						if (buf[j] == 0x0d && buf[j + 5] == 0x0d &&

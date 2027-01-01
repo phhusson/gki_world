@@ -97,6 +97,11 @@ These details are standard across Qualcomm SEE (`sns_std.proto` / `sns_client.pr
 - `qcom-ssc-mag` (`ak0991x_0`): `in_magn_{x,y,z}_raw` (µT)
 - `qcom-ssc-light` (`tmd2725_0/1`): `in_illuminance_raw` (lux)
 - `qcom-ssc-prox` (`tmd2725_0/1`): `in_proximity_raw`
+- `qcom-ssc-gravity`: `in_gravity_{x,y,z}_raw` (m/s², verified live `0.385, 0.102, 9.799`)
+- `qcom-ssc-rotv`: `in_rot_{x,y,z,q}_raw` (unit quaternion, verified live `0.010, -0.018, 0.242, 0.970`)
+- `qcom-ssc-temp` (`sensor_temperature`): `in_temp_raw` (registered on-demand)
+- `qcom-ssc-pedometer`: `in_steps_raw` (registered on-change, `msg_id=516`)
+- `qcom-ssc-sig-motion`: `in_activity_raw` (registered on-change, `msg_id=516`)
 
 ## Power, CPUIdle & Blanked Idle
 
