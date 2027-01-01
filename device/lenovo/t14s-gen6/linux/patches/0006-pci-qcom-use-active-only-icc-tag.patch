@@ -1,0 +1,26 @@
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+index 559aa8590..3561291a2 100644
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -35,6 +35,8 @@
+ #include <linux/types.h>
+ #include <linux/units.h>
+ 
++#include <dt-bindings/interconnect/qcom,icc.h>
++
+ #include "../../pci.h"
+ #include "../pci-host-common.h"
+ #include "pcie-designware.h"
+@@ -1537,6 +1539,12 @@ static int qcom_pcie_icc_init(struct qcom_pcie *pcie)
+ 	 * Set an initial peak bandwidth corresponding to single-lane Gen 1
+ 	 * for the pcie-mem path.
+ 	 */
++	/*
++	 * Keep PCIe-MEM bandwidth votes active-only so sleep-set votes do not
++	 * hold DDR/CX/AOSS awake during system sleep.
++	 */
++	icc_set_tag(pcie->icc_mem, QCOM_ICC_TAG_ACTIVE_ONLY);
++
+ 	ret = icc_set_bw(pcie->icc_mem, 0, QCOM_PCIE_LINK_SPEED_TO_BW(1));
+ 	if (ret) {
+ 		dev_err(pci->dev, "Failed to set bandwidth for PCIe-MEM interconnect path: %d\n",

@@ -254,3 +254,28 @@ Pass 11 (fw_devlink.sync_state=timeout — unlock genpd stay_on!):
       apss: Count 350, Accumulated Duration 525352328 (~27.36s in APSS sleep!)
       cxsd: 0, aosd: 0, ddr: 0, ddr_stats LPM: all 0
       power_now: -3667000 uW
+
+Pass 12 (Windows qcpep inspection + pcie-qcom ACTIVE_ONLY ICC tag + qmp-pcie PHY runtime PM):
+  Windows qcpep.wd8380.inf / qcpep8380.sys findings:
+    - Uses separate RSC_DRV_PCIE and /icb/arbiter/pcie, with explicit sleep-set
+      invalidation (rpmh_invalidate_sleep_command) for PCIe clients.
+    - Manages L1SS / PLIM power limits via RPMh (rpmh_pcie_init,
+      rpmh_pcie_plim_enable_lockless, PCIE_FORCE_WAKE_CMD,
+      PCIE_PLIM_ENABLE_DISABLE_CMD, ExecutePCIeL1ssExceptions).
+    - INF sets DisableSystemLPM=0x2, DisableClusterLpm=0x0,
+      DisableBWMonBusDCVS=0x0, SelectivelyEnableDdrPerfMode=0x1 (2600 MHz).
+  Changes applied:
+    - patches/0006-pci-qcom-use-active-only-icc-tag.patch:
+      call icc_set_tag(pcie->icc_mem, QCOM_ICC_TAG_ACTIVE_ONLY) in qcom_pcie_icc_init().
+    - patches/0007-phy-qcom-qmp-pcie-enable-runtime-pm.patch:
+      call devm_pm_runtime_enable(dev) before devm_phy_create() in qmp_pcie_probe().
+  Verified on live device (6.18.67-gkiw-t14s-dirty):
+    - Both 1c08000.pci and 1bf8000.pci now show tag 3 (QCOM_ICC_TAG_ACTIVE_ONLY)
+      in interconnect_summary instead of tag 7 (ALWAYS).
+    - Both 1c0e000.phy and 1bfc000.phy report control=auto status=active
+      instead of unsupported.
+    - Clean boot with zero PCIe/PHY/ICC errors in dmesg; mx, mxc, mmcx, mmcx_ao,
+      cx_ao, gcc_ufs_phy_gdsc, gcc_ufs_mem_phy_gdsc all off-0 when blanked & unbound.
+    - 20s blanked & unbound (ath12k_pci + nvme + UDC):
+      apss: 155 -> 159 (Acc 216303863 -> 229691710, ~697 ms)
+      cxsd: 0, aosd: 0, ddr: 0
