@@ -33,6 +33,7 @@
 #include <linux/psci.h>
 #include <linux/seq_file.h>
 #include <linux/smp.h>
+#include <linux/spinlock.h>
 #include <linux/suspend.h>
 #include <linux/workqueue.h>
 
@@ -77,9 +78,13 @@
 #define GICD_ISENABLER			0x100
 #define GICD_ICENABLER			0x180
 #define GICD_ISPENDR			0x200
+#define GICD_ITARGETSR			0x800
 #define GICD_NUM_WORDS			9
+#define SPM_IRQ0_INTID			195U
 #define SPM_IRQ0_GICD_WORD		6 /* INTID 32 + 163 = 195 -> word 6, bit 3 */
 #define SPM_IRQ0_GICD_BIT		BIT(3)
+#define SPM_IRQ0_TARGET_OFF		(GICD_ITARGETSR + (SPM_IRQ0_INTID & ~3U))
+#define SPM_IRQ0_TARGET_SHIFT		((SPM_IRQ0_INTID & 3U) * 8U)
 
 /* UART0 sleep handshake registers */
 #define UART_SLEEP_REQ			0x0b4
@@ -175,6 +180,8 @@
 
 /* MCUCFG registers (0x10200000) */
 #define MCUCFG_MP0_AXI_CONFIG		0x02c
+#define MCUCFG_CPU_STANDBYWFI		0x064
+#define MCUCFG_STANDBYWFI_SHIFT		24
 #define MCUCFG_INTPOL_BASE		0x620
 #define MCUCFG_INTPOL_REGS		8
 
@@ -252,6 +259,13 @@ struct mt8163_spm {
 	u64 sodi_count;
 	u64 sodi_total_ticks;
 	struct mt8163_spm_wake_status last_sodi;
+
+	raw_spinlock_t idle_lock;
+	u32 idle_mask;
+	u64 next_cval[4];
+	u64 dpidle_wfi_abort;
+	u64 dpidle_gic_abort;
+	u32 prep_retries;
 
 	struct delayed_work dpidle_prep_work;
 
@@ -408,7 +422,8 @@ static void mt8163_dcm_enable(struct mt8163_spm *spm)
 static int mt8163_spm_load_fw_buf_locked(struct mt8163_spm *spm,
 					 const char *name,
 					 void **buf, dma_addr_t *dma,
-					 u32 *words, bool *loaded)
+					 u32 *words, bool *loaded,
+					 bool quiet)
 {
 	const struct firmware *fw;
 	int ret;
@@ -416,9 +431,11 @@ static int mt8163_spm_load_fw_buf_locked(struct mt8163_spm *spm,
 	if (*loaded)
 		return 0;
 
-	ret = request_firmware(&fw, name, &spm->pdev->dev);
+	ret = quiet ? firmware_request_nowarn(&fw, name, &spm->pdev->dev) :
+		      request_firmware(&fw, name, &spm->pdev->dev);
 	if (ret) {
-		pr_err("failed to load %s (%d)\n", name, ret);
+		if (!quiet)
+			pr_err("failed to load %s (%d)\n", name, ret);
 		return ret;
 	}
 
@@ -458,14 +475,16 @@ static int mt8163_spm_load_fw_buf_locked(struct mt8163_spm *spm,
 	return 0;
 }
 
-static int mt8163_spm_load_firmware_locked(struct mt8163_spm *spm)
+static int mt8163_spm_load_firmware_locked(struct mt8163_spm *spm, bool quiet)
 {
 	return mt8163_spm_load_fw_buf_locked(spm, MT8163_SPM_FW_NAME,
 					     &spm->pcm_buf, &spm->pcm_dma,
-					     &spm->pcm_words, &spm->fw_loaded);
+					     &spm->pcm_words, &spm->fw_loaded,
+					     quiet);
 }
 
-static int mt8163_spm_load_sodi_firmware_locked(struct mt8163_spm *spm)
+static int mt8163_spm_load_sodi_firmware_locked(struct mt8163_spm *spm,
+						bool quiet)
 {
 	int ret;
 
@@ -477,7 +496,7 @@ static int mt8163_spm_load_sodi_firmware_locked(struct mt8163_spm *spm)
 	ret = mt8163_spm_load_fw_buf_locked(spm, MT8163_SPM_SODI_FW_NAME,
 					    &spm->sodi_buf, &spm->sodi_dma,
 					    &spm->sodi_words,
-					    &spm->sodi_fw_loaded);
+					    &spm->sodi_fw_loaded, quiet);
 	if (ret == -ENOENT)
 		spm->sodi_fw_missing = true;
 	return ret;
@@ -650,7 +669,7 @@ static int mt8163_spm_begin(suspend_state_t state)
 		return 0;
 
 	mutex_lock(&spm->scp_lock);
-	ret = mt8163_spm_load_firmware_locked(spm);
+	ret = mt8163_spm_load_firmware_locked(spm, false);
 	if (ret)
 		goto out_unlock;
 
@@ -781,17 +800,25 @@ static void mt8163_spm_dpidle_prep_work(struct work_struct *work)
 		container_of(work, struct mt8163_spm, dpidle_prep_work.work);
 	bool want_dpidle = READ_ONCE(spm->dpidle_enable);
 	bool want_sodi = READ_ONCE(spm->sodi_enable);
-	bool want = (want_dpidle || want_sodi) && num_online_cpus() == 1;
+	bool want = want_dpidle || want_sodi;
 	int ret;
 
 	mutex_lock(&spm->scp_lock);
 	if (want) {
 		if (want_dpidle)
-			mt8163_spm_load_firmware_locked(spm);
+			mt8163_spm_load_firmware_locked(spm, true);
 		if (want_sodi)
-			mt8163_spm_load_sodi_firmware_locked(spm);
-		if (!spm->fw_loaded && !spm->sodi_fw_loaded)
+			mt8163_spm_load_sodi_firmware_locked(spm, true);
+		if (!spm->fw_loaded && !spm->sodi_fw_loaded) {
+			if (spm->prep_retries < 5) {
+				spm->prep_retries++;
+				spm->sodi_fw_missing = false;
+				mod_delayed_work(system_wq,
+						 &spm->dpidle_prep_work,
+						 msecs_to_jiffies(2000));
+			}
 			goto out_unlock;
+		}
 		if (!spm->dpidle_scp_held) {
 			if (spm->scp_clk) {
 				ret = clk_prepare_enable(spm->scp_clk);
@@ -803,8 +830,8 @@ static void mt8163_spm_dpidle_prep_work(struct work_struct *work)
 		WRITE_ONCE(spm->dpidle_ready, true);
 	} else if (!want && spm->dpidle_scp_held) {
 		WRITE_ONCE(spm->dpidle_ready, false);
-		/* Ensure CPU0 has exited any in-flight dpidle before gating scp_clk */
-		smp_call_function_single(0, mt8163_spm_noop, NULL, 1);
+		/* Ensure all CPUs have exited any in-flight dpidle before gating scp_clk */
+		on_each_cpu(mt8163_spm_noop, NULL, 1);
 		if (spm->scp_clk)
 			clk_disable_unprepare(spm->scp_clk);
 		spm->dpidle_scp_held = false;
@@ -816,10 +843,18 @@ out_unlock:
 static int mt8163_spm_cpu_online(unsigned int cpu)
 {
 	struct mt8163_spm *spm = g_spm;
+	unsigned long flags;
 
 	if (spm) {
 		WRITE_ONCE(spm->dpidle_ready, false);
-		mod_delayed_work(system_wq, &spm->dpidle_prep_work, 0);
+		raw_spin_lock_irqsave(&spm->idle_lock, flags);
+		if (cpu < 4) {
+			spm->idle_mask &= ~BIT(cpu);
+			spm->next_cval[cpu] = U64_MAX;
+		}
+		raw_spin_unlock_irqrestore(&spm->idle_lock, flags);
+		mod_delayed_work(system_wq, &spm->dpidle_prep_work,
+				 msecs_to_jiffies(50));
 	}
 	return 0;
 }
@@ -827,10 +862,20 @@ static int mt8163_spm_cpu_online(unsigned int cpu)
 static int mt8163_spm_cpu_offline(unsigned int cpu)
 {
 	struct mt8163_spm *spm = g_spm;
+	unsigned long flags;
 
-	if (spm && (READ_ONCE(spm->dpidle_enable) || READ_ONCE(spm->sodi_enable)))
-		mod_delayed_work(system_wq, &spm->dpidle_prep_work,
-				 msecs_to_jiffies(50));
+	if (spm) {
+		WRITE_ONCE(spm->dpidle_ready, false);
+		raw_spin_lock_irqsave(&spm->idle_lock, flags);
+		if (cpu < 4) {
+			spm->idle_mask &= ~BIT(cpu);
+			spm->next_cval[cpu] = U64_MAX;
+		}
+		raw_spin_unlock_irqrestore(&spm->idle_lock, flags);
+		if (READ_ONCE(spm->dpidle_enable) || READ_ONCE(spm->sodi_enable))
+			mod_delayed_work(system_wq, &spm->dpidle_prep_work,
+					 msecs_to_jiffies(50));
+	}
 	return 0;
 }
 
@@ -853,8 +898,8 @@ static bool mt8163_spm_dpidle_hw_idle(struct mt8163_spm *spm)
 
 	pwr = spm_read(spm, SPM_PWR_STATUS);
 	pwr2 = spm_read(spm, SPM_PWR_STATUS_2ND);
-	if ((pwr & (SPM_CPU123_PWR_MASK | SPM_DPIDLE_SUBSYS_PWR_MASK)) ||
-	    (pwr2 & (SPM_CPU123_PWR_MASK | SPM_DPIDLE_SUBSYS_PWR_MASK)))
+	if ((pwr & SPM_DPIDLE_SUBSYS_PWR_MASK) ||
+	    (pwr2 & SPM_DPIDLE_SUBSYS_PWR_MASK))
 		return false;
 
 	return mt8163_spm_infra_cg_idle(spm);
@@ -868,14 +913,14 @@ static bool mt8163_spm_sodi_hw_idle(struct mt8163_spm *spm)
 	pwr2 = spm_read(spm, SPM_PWR_STATUS_2ND);
 	if (!(pwr & SPM_DISP_PWR_BIT))
 		return false;
-	if ((pwr & (SPM_CPU123_PWR_MASK | SPM_SODI_SUBSYS_PWR_MASK)) ||
-	    (pwr2 & (SPM_CPU123_PWR_MASK | SPM_SODI_SUBSYS_PWR_MASK)))
+	if ((pwr & SPM_SODI_SUBSYS_PWR_MASK) ||
+	    (pwr2 & SPM_SODI_SUBSYS_PWR_MASK))
 		return false;
 
 	return mt8163_spm_infra_cg_idle(spm);
 }
 
-static u64 mt8163_spm_next_arch_timer_us(void)
+static u64 mt8163_spm_next_cval(u64 now)
 {
 	u64 ctl, min_ticks = U64_MAX;
 	s32 tval;
@@ -897,9 +942,9 @@ static u64 mt8163_spm_next_arch_timer_us(void)
 	}
 
 	if (min_ticks == U64_MAX)
-		return MT8163_DPIDLE_MAX_MS * 1000ULL;
+		return U64_MAX;
 
-	return div_u64(min_ticks * 1000000ULL, MT8163_ARCH_TIMER_HZ);
+	return now + min_ticks;
 }
 
 static int mt8163_spm_enter_wfi(struct cpuidle_device *dev,
@@ -913,16 +958,45 @@ static int mt8163_spm_enter_dpidle(struct cpuidle_device *dev,
 				   struct cpuidle_driver *drv, int index)
 {
 	struct mt8163_spm *spm = g_spm;
-	u64 sleep_us, cntp_ctl, cntp_tval, cntv_ctl, cntv_tval;
+	unsigned int cpu = dev->cpu;
+	u64 now, my_cval, min_cval, sleep_us, margin_us;
+	u64 cntp_ctl, cntp_cval, cntv_ctl, cntv_cval;
 	u32 gic_en[GICD_NUM_WORDS];
-	u32 timer_val, axi;
-	bool uart_asleep = false, is_sodi = false;
+	u32 online_mask, others_mask, saved_target, new_target;
+	u32 timer_val, axi, ppi_en, ppi_pend;
+	bool uart_asleep = false, is_sodi = false, entered = false;
 	int i;
 
-	if (!spm || dev->cpu != 0 || !READ_ONCE(spm->dpidle_ready) ||
-	    num_online_cpus() != 1) {
+	if (!spm || cpu >= 4 || !READ_ONCE(spm->dpidle_ready)) {
 		cpu_do_idle();
 		return 0;
+	}
+
+	/* Bail early if this CPU has a pending SGI/PPI or expired timer */
+	ppi_en = readl(spm->gicd_base + GICD_ISENABLER);
+	ppi_pend = readl(spm->gicd_base + GICD_ISPENDR);
+	if (ppi_en & ppi_pend) {
+		cpu_do_idle();
+		return 0;
+	}
+
+	now = read_sysreg(cntpct_el0);
+	my_cval = mt8163_spm_next_cval(now);
+	if (my_cval == 0) {
+		cpu_do_idle();
+		return 0;
+	}
+
+	raw_spin_lock(&spm->idle_lock);
+	spm->next_cval[cpu] = my_cval;
+	spm->idle_mask |= BIT(cpu);
+
+	online_mask = cpumask_bits(cpu_online_mask)[0] & 0xfU;
+	if (!READ_ONCE(spm->dpidle_ready) ||
+	    (spm->idle_mask & online_mask) != online_mask) {
+		raw_spin_unlock(&spm->idle_lock);
+		cpu_do_idle();
+		goto out_clear_idle;
 	}
 
 	if (READ_ONCE(spm->dpidle_enable) && READ_ONCE(spm->fw_loaded) &&
@@ -933,16 +1007,38 @@ static int mt8163_spm_enter_dpidle(struct cpuidle_device *dev,
 		   mt8163_spm_sodi_hw_idle(spm)) {
 		is_sodi = true;
 	} else {
+		raw_spin_unlock(&spm->idle_lock);
 		cpu_do_idle();
-		return 0;
+		goto out_clear_idle;
 	}
 
-	sleep_us = mt8163_spm_next_arch_timer_us();
-	if (sleep_us < MT8163_DPIDLE_MIN_US) {
-		cpu_do_idle();
-		return 0;
+	/* Find earliest arch_timer deadline across all online CPUs */
+	now = read_sysreg(cntpct_el0);
+	min_cval = U64_MAX;
+	for (i = 0; i < 4; i++) {
+		if (online_mask & BIT(i))
+			min_cval = min(min_cval, spm->next_cval[i]);
 	}
-	sleep_us = min_t(u64, sleep_us - MT8163_DPIDLE_MARGIN_US,
+	if (min_cval == U64_MAX) {
+		sleep_us = MT8163_DPIDLE_MAX_MS * 1000ULL;
+	} else if (min_cval <= now) {
+		sleep_us = 0;
+	} else {
+		sleep_us = div_u64((min_cval - now) * 1000000ULL,
+				   MT8163_ARCH_TIMER_HZ);
+	}
+
+	others_mask = online_mask & ~BIT(cpu);
+	margin_us = others_mask ?
+		max_t(u64, 1000ULL, sleep_us / 100ULL) :
+		MT8163_DPIDLE_MARGIN_US;
+
+	if (sleep_us < MT8163_DPIDLE_MIN_US || sleep_us <= margin_us) {
+		raw_spin_unlock(&spm->idle_lock);
+		cpu_do_idle();
+		goto out_clear_idle;
+	}
+	sleep_us = min_t(u64, sleep_us - margin_us,
 			 MT8163_DPIDLE_MAX_MS * 1000ULL);
 	timer_val = max_t(u32, (u32)div_u64(sleep_us * 32768ULL, 1000000U), 32U);
 
@@ -952,13 +1048,52 @@ static int mt8163_spm_enter_dpidle(struct cpuidle_device *dev,
 		u32 pend = readl(spm->gicd_base + GICD_ISPENDR + i * 4);
 
 		if (en & pend) {
+			spm->dpidle_gic_abort++;
+			raw_spin_unlock(&spm->idle_lock);
 			cpu_do_idle();
-			return 0;
+			goto out_clear_idle;
 		}
 		gic_en[i] = en;
 	}
 
-	/* Request UART0 idle handshake; fall back to WFI if TX is busy */
+	/*
+	 * Mask all GIC interrupts (this CPU's SGIs/PPIs and all shared SPIs)
+	 * before checking peer STANDBYWFI so no SPI can wake a peer while
+	 * DRAM is in Self-Refresh.
+	 */
+	for (i = 0; i < GICD_NUM_WORDS; i++)
+		writel(0xffffffffU, spm->gicd_base + GICD_ICENABLER + i * 4);
+	dsb(sy);
+	isb();
+
+	for (i = 0; i < GICD_NUM_WORDS; i++) {
+		if (gic_en[i] & readl(spm->gicd_base + GICD_ISPENDR + i * 4)) {
+			spm->dpidle_gic_abort++;
+			goto abort_restore_gic;
+		}
+	}
+
+	/* Confirm all other online CPUs are physically parked in WFI */
+	if (others_mask) {
+		bool peers_wfi = false;
+
+		for (i = 0; i < 40; i++) {
+			u32 st = readl(spm->mcucfg_base + MCUCFG_CPU_STANDBYWFI) >>
+				 MCUCFG_STANDBYWFI_SHIFT;
+
+			if ((st & others_mask) == others_mask) {
+				peers_wfi = true;
+				break;
+			}
+			udelay(1);
+		}
+		if (!peers_wfi) {
+			spm->dpidle_wfi_abort++;
+			goto abort_restore_gic;
+		}
+	}
+
+	/* Request UART0 idle handshake; abort if TX is busy */
 	if (spm->uart0_base) {
 		writel(readl(spm->uart0_base + UART_SLEEP_REQ) | BIT(0),
 		       spm->uart0_base + UART_SLEEP_REQ);
@@ -973,8 +1108,7 @@ static int mt8163_spm_enter_dpidle(struct cpuidle_device *dev,
 		if (!uart_asleep) {
 			writel(readl(spm->uart0_base + UART_SLEEP_REQ) & ~BIT(0),
 			       spm->uart0_base + UART_SLEEP_REQ);
-			cpu_do_idle();
-			return 0;
+			goto abort_restore_gic;
 		}
 	}
 
@@ -982,20 +1116,24 @@ static int mt8163_spm_enter_dpidle(struct cpuidle_device *dev,
 	spm_write(spm, SPM_POWERON_CONFIG_EN, SPM_PROJECT_CODE | 0x1);
 	spm_write(spm, SPM_CLK_SETTLE, 0x80);
 
-	if (mt8163_spm_reset_pcm(spm)) {
-		if (uart_asleep)
-			writel(readl(spm->uart0_base + UART_SLEEP_REQ) & ~BIT(0),
-			       spm->uart0_base + UART_SLEEP_REQ);
-		cpu_do_idle();
-		return 0;
+	if (mt8163_spm_reset_pcm(spm))
+		goto abort_restore_uart;
+
+	if (others_mask) {
+		u32 st = readl(spm->mcucfg_base + MCUCFG_CPU_STANDBYWFI) >>
+			 MCUCFG_STANDBYWFI_SHIFT;
+
+		if ((st & others_mask) != others_mask) {
+			spm->dpidle_wfi_abort++;
+			goto abort_restore_uart;
+		}
 	}
 
-	/*
-	 * Mask all GIC interrupts except SPM_IRQ0 (SPI 163 / INTID 195) so no
-	 * non-SPM IRQ can prematurely break WFI while DRAM is in Self-Refresh.
-	 */
-	for (i = 0; i < GICD_NUM_WORDS; i++)
-		writel(0xffffffffU, spm->gicd_base + GICD_ICENABLER + i * 4);
+	/* Route SPM_IRQ0 (INTID 195) exclusively to this CPU and unmask it */
+	saved_target = readl(spm->gicd_base + SPM_IRQ0_TARGET_OFF);
+	new_target = (saved_target & ~(0xffU << SPM_IRQ0_TARGET_SHIFT)) |
+		     (BIT(cpu) << SPM_IRQ0_TARGET_SHIFT);
+	writel(new_target, spm->gicd_base + SPM_IRQ0_TARGET_OFF);
 	writel(SPM_IRQ0_GICD_BIT,
 	       spm->gicd_base + GICD_ISENABLER + SPM_IRQ0_GICD_WORD * 4);
 	dsb(sy);
@@ -1005,13 +1143,13 @@ static int mt8163_spm_enter_dpidle(struct cpuidle_device *dev,
 			       is_sodi ? spm->sodi_flags : spm->dpidle_flags,
 			       is_sodi ? spm->sodi_wake_src : spm->dpidle_wake_src,
 			       timer_val, 2U * 32768U,
-			       is_sodi ? 0x100U : 0x300U);
+			       0x100U);
 
-	/* Pause arch timer compare across WFI; CNTPCT continues ticking at 13 MHz */
+	/* Pause this CPU's arch timer compare across WFI; preserve exact CVAL */
 	cntp_ctl = read_sysreg(cntp_ctl_el0);
-	cntp_tval = read_sysreg(cntp_tval_el0);
+	cntp_cval = read_sysreg(cntp_cval_el0);
 	cntv_ctl = read_sysreg(cntv_ctl_el0);
-	cntv_tval = read_sysreg(cntv_tval_el0);
+	cntv_cval = read_sysreg(cntv_cval_el0);
 	write_sysreg(0, cntp_ctl_el0);
 	write_sysreg(0, cntv_ctl_el0);
 	isb();
@@ -1025,15 +1163,11 @@ static int mt8163_spm_enter_dpidle(struct cpuidle_device *dev,
 	writel(axi & ~0x10, spm->mcucfg_base + MCUCFG_MP0_AXI_CONFIG);
 	dsb(sy);
 
-	write_sysreg(cntp_tval, cntp_tval_el0);
+	write_sysreg(cntp_cval, cntp_cval_el0);
 	write_sysreg(cntp_ctl, cntp_ctl_el0);
-	write_sysreg(cntv_tval, cntv_tval_el0);
+	write_sysreg(cntv_cval, cntv_cval_el0);
 	write_sysreg(cntv_ctl, cntv_ctl_el0);
 	isb();
-
-	for (i = 0; i < GICD_NUM_WORDS; i++)
-		writel(gic_en[i], spm->gicd_base + GICD_ISENABLER + i * 4);
-	dsb(sy);
 
 	if (is_sodi) {
 		mt8163_spm_finish_pcm(spm, &spm->last_sodi, 0);
@@ -1045,6 +1179,10 @@ static int mt8163_spm_enter_dpidle(struct cpuidle_device *dev,
 		spm->dpidle_total_ticks += spm->last_dpidle.timer_out;
 	}
 
+	writel(SPM_IRQ0_GICD_BIT,
+	       spm->gicd_base + GICD_ICENABLER + SPM_IRQ0_GICD_WORD * 4);
+	writel(saved_target, spm->gicd_base + SPM_IRQ0_TARGET_OFF);
+
 	if (uart_asleep) {
 		writel(readl(spm->uart0_base + UART_SLEEP_REQ) & ~BIT(0),
 		       spm->uart0_base + UART_SLEEP_REQ);
@@ -1052,7 +1190,35 @@ static int mt8163_spm_enter_dpidle(struct cpuidle_device *dev,
 	}
 
 	mt8163_dcm_enable(spm);
-	return index;
+
+	for (i = 0; i < GICD_NUM_WORDS; i++)
+		writel(gic_en[i], spm->gicd_base + GICD_ISENABLER + i * 4);
+	dsb(sy);
+
+	entered = true;
+	goto out_unlock;
+
+abort_restore_uart:
+	if (uart_asleep) {
+		writel(readl(spm->uart0_base + UART_SLEEP_REQ) & ~BIT(0),
+		       spm->uart0_base + UART_SLEEP_REQ);
+		dsb(sy);
+	}
+abort_restore_gic:
+	for (i = 0; i < GICD_NUM_WORDS; i++)
+		writel(gic_en[i], spm->gicd_base + GICD_ISENABLER + i * 4);
+	dsb(sy);
+	raw_spin_unlock(&spm->idle_lock);
+	cpu_do_idle();
+	goto out_clear_idle;
+
+out_clear_idle:
+	raw_spin_lock(&spm->idle_lock);
+out_unlock:
+	spm->idle_mask &= ~BIT(cpu);
+	spm->next_cval[cpu] = U64_MAX;
+	raw_spin_unlock(&spm->idle_lock);
+	return entered ? index : 0;
 }
 
 static struct cpuidle_driver mt8163_spm_idle_driver = {
@@ -1153,9 +1319,11 @@ static int mt8163_spm_status_show(struct seq_file *s, void *unused)
 		   READ_ONCE(spm->dpidle_enable),
 		   READ_ONCE(spm->dpidle_ready),
 		   spm->dpidle_scp_held);
-	seq_printf(s, "dpidle_count: %llu (total_ms=%llu)\n",
+	seq_printf(s, "dpidle_count: %llu (total_ms=%llu wfi_abort=%llu gic_abort=%llu)\n",
 		   spm->dpidle_count,
-		   div_u64(spm->dpidle_total_ticks * 1000ULL, 32768U));
+		   div_u64(spm->dpidle_total_ticks * 1000ULL, 32768U),
+		   spm->dpidle_wfi_abort,
+		   spm->dpidle_gic_abort);
 	seq_printf(s, "dpidle_last_r12: 0x%08x (dbg=0x%08x timer=%u)\n",
 		   spm->last_dpidle.r12,
 		   spm->last_dpidle.debug_flag,
@@ -1199,6 +1367,9 @@ static int mt8163_spm_probe(struct platform_device *pdev)
 
 	spm->pdev = pdev;
 	mutex_init(&spm->scp_lock);
+	raw_spin_lock_init(&spm->idle_lock);
+	for (ret = 0; ret < 4; ret++)
+		spm->next_cval[ret] = U64_MAX;
 	ret = dma_coerce_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
 	if (ret)
 		dev_warn(&pdev->dev, "dma_coerce_mask failed (%d)\n", ret);
@@ -1293,6 +1464,8 @@ static int mt8163_spm_probe(struct platform_device *pdev)
 						mt8163_spm_cpu_offline);
 		if (ret < 0)
 			dev_warn(&pdev->dev, "cpuhp setup failed (%d)\n", ret);
+		mod_delayed_work(system_wq, &spm->dpidle_prep_work,
+				 msecs_to_jiffies(2000));
 	}
 #endif
 
