@@ -45,7 +45,17 @@ if [ -d "$KERNEL/.git" ]; then
 			continue
 		fi
 		echo "applying $(basename "$p")"
-		git -C "$KERNEL" apply "$p"
+		if ! git -C "$KERNEL" apply "$p"; then
+			# Handle stale CI-cached kernel trees where an older 0018 patch
+			# already modified qcom_smbx.c before 0009 was extracted.
+			if [ "$(basename "$p")" = "0009-power-qcom-smbx-charge-behaviour.patch" ]; then
+				echo "resetting stale drivers/power/supply/qcom_smbx.c and retrying $(basename "$p")"
+				git -C "$KERNEL" checkout -- drivers/power/supply/qcom_smbx.c
+				git -C "$KERNEL" apply "$p"
+			else
+				exit 1
+			fi
+		fi
 	done
 fi
 
@@ -60,6 +70,30 @@ fi
 if ! grep -q 'qcom_ssc/' "$KERNEL/drivers/iio/common/Makefile"; then
 	sed -i '/ms_sensors\//a obj-y += qcom_ssc/' \
 		"$KERNEL/drivers/iio/common/Makefile"
+fi
+
+# Shared in-tree driver from global/drivers/gnss/qcom_qmi_loc.
+mkdir -p "$KERNEL/drivers/gnss/qcom_qmi_loc"
+cp "$ROOT"/global/drivers/gnss/qcom_qmi_loc/* \
+   "$KERNEL/drivers/gnss/qcom_qmi_loc/"
+if ! grep -q 'qcom_qmi_loc/Kconfig' "$KERNEL/drivers/gnss/Kconfig"; then
+	sed -i '/endif # GNSS/i source "drivers/gnss/qcom_qmi_loc/Kconfig"' \
+		"$KERNEL/drivers/gnss/Kconfig"
+fi
+if ! grep -q 'qcom_qmi_loc/' "$KERNEL/drivers/gnss/Makefile"; then
+	echo 'obj-y += qcom_qmi_loc/' >> "$KERNEL/drivers/gnss/Makefile"
+fi
+
+# Shared in-tree driver from global/drivers/nfc/st21nfc_nci.
+mkdir -p "$KERNEL/drivers/nfc/st21nfc_nci"
+cp "$ROOT"/global/drivers/nfc/st21nfc_nci/* \
+   "$KERNEL/drivers/nfc/st21nfc_nci/"
+if ! grep -q 'st21nfc_nci/Kconfig' "$KERNEL/drivers/nfc/Kconfig"; then
+	sed -i '/st-nci\/Kconfig/a source "drivers/nfc/st21nfc_nci/Kconfig"' \
+		"$KERNEL/drivers/nfc/Kconfig"
+fi
+if ! grep -q 'st21nfc_nci/' "$KERNEL/drivers/nfc/Makefile"; then
+	echo 'obj-y += st21nfc_nci/' >> "$KERNEL/drivers/nfc/Makefile"
 fi
 
 DTS_DIR=$KERNEL/arch/arm64/boot/dts/qcom
