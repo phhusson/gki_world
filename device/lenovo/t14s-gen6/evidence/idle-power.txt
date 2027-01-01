@@ -461,3 +461,64 @@ Pass 20 (N42ET99W.Cap exact PSCI state table + SS1/SS2/SS3 test):
       governor picks S1 over S2 because of the shorter min_residency.
     - Updated board.dts to use N42ET99W.Cap's exact 0x0200c354 (9500us) alone
       on &system_pd (and kept 0x02008254 defined in domain-idle-states).
+
+Pass 21 (qcom_aoss prevent_aoss_sleep fix + qcpep QMP commands):
+  Bug found in mainline drivers/soc/qcom/qcom_aoss.c:501:
+    - "{class: aoss_slp, res: sleep: %s}" (missing comma/val) -> fixed to
+      "{class: aoss_slp, res: sleep, val: %s}"
+      (patches/0009-soc-qcom-aoss-fix-prevent-aoss-sleep-format.patch).
+  All qcpep8380.sys QMP commands tested via temporary qmp_raw (reverted):
+    - {class: clock, res: qdss, val: 0}            -> ret=0
+    - {class: ddr, starc: allow, val: 1}           -> ret=0
+    - {class: ddr, perfmode: off}                  -> ret=0
+    - {class: ddr, res: fixed, val: 0}             -> ret=0
+    - {class: aoss_slp, res: sleep, val: disable}  -> ret=0
+    - {class: cx_mol, res: cx, val: off}           -> ret=0
+    - {class: ddr_mol, res: ddr, val: off}         -> ret=0
+  Results (blanked, wifi/nvme unbound, usb suspended, power_now):
+    - power_now: -4.815 W (USB active) -> -3.496 W to -3.807 W (USB suspended).
+    - ddr_stats 0xd0 populated (count: 1, Duration: 1164992860 = ~60.68s,
+      which equals the sum of DDR active frequencies 200..4224 MHz:
+      21209600+79623168+383503360+635886080+44770304 = 1164992512).
+    - ddr_stats 0xd4/0xd3/0x11 and qcom_stats/{cxsd,aosd,ddr}: all still 0.
+    - Note: sending {class: image, res: load_state, name: ..., val: off}
+      for adsp/spss/slpi/modem/wpss triggered a reset to fastboot.
+
+Pass 22 (PCIe runtime/full-disable A/B, aoss_slp polarity, and both-DSPs-stopped):
+  1. PCIe runtime PM + USB suspend (idle_exp2, PCIe enabled, adsp off, blanked):
+     - Setting power/control=auto on 0004:* and 0006:* suspended both root ports
+       (gcc_pcie_4_gdsc=off-0, gcc_pcie_6a_gdsc=off-0), though qcom_pcie_runtime_suspend()
+       skips qcom_pcie_host_deinit() while dw_pcie_link_up() is true, leaving
+       gcc_pcie_{4,6}_phy_gdsc, pipe clocks, and tcsr_pcie_*_clkref_en enabled.
+     - With a8f8800.usb/a800000.usb and a8f8800.usb also suspended (off-0):
+       - aoss_slp=enable (20s):  apss 1778->1826 (+48, ~4.21s), cxsd=0, aosd=0, ddr=0.
+       - aoss_slp=disable (20s): apss 1826->1832 (+6,  ~0.70s), cxsd=0, aosd=0, ddr=0.
+     - ddr_stats 0xd0 jumped from 1164992860 (~60.7s) to 10559314148 (~550s, uptime ~564s),
+       confirming 0xd0 is active-time accumulator updated on freqsync, not DDR LPM.
+  2. Temporary RAM-only no-PCIe DTB (pcie4/pcie6a/phy4/phy6a disabled via fdtput,
+     all 4 tcsr_pcie_*_clkref_en=0, zero peripheral GDSCs on):
+     - aoss_slp polarity confirmed: in nopcie.log, aoss_slp=enable dropped apss sleep
+       from 10.61s/20s (baseline) to 1.70s/20s (prevent_aoss_sleep=1 blocks sleep).
+     - nopcie4 (25s, zero PCIe, zero USB/sec, zero display, adsp off, cdsp asleep,
+       aoss_slp=disable):
+       - ONLY NCC0/1/2, cx, power-domain-system, and cpu cluster PDs remained on.
+       - power-domain-system S0 (0x0200c354): +23,550 ms / 25,030 ms (218 entries,
+         ~108 ms avg residency >> 9.5 ms min_residency).
+       - apss: 436->470 (+34, ~3.71s), cdsp: +25.03s asleep,
+         cxsd=0, aosd=0, ddr=0, ddr_stats 0xd4/0xd3/0x11=0.
+     - nopcie5 (20s each, zero PCIe, zero USB, zero display):
+       - Both adsp+cdsp stopped: S0 +18,993 ms (177 entries), apss 532->533 (+1, ~82 ms),
+         cxsd=0, aosd=0, ddr=0.
+       - adsp running (waking ~100 Hz, 25117->27120), cdsp stopped: S0 +18,848 ms
+         (186 entries), apss 561->584 (+23, ~2.56s), cxsd=0, aosd=0, ddr=0.
+  3. Remaining visible suspects after ruling out all Linux peripherals/GDSCs/ADSP/CDSP:
+     - tcsr_usb2_1_clkref_en=1, tcsr_usb3_mp0_clkref_en=1, tcsr_usb3_mp1_clkref_en=1
+       remain enabled even when a4f8800.usb (usb_mp) is suspended.
+     - power-domain-system enters S0 (0x0200c354) ~95% of the time (~107 ms avg),
+       yet qcom_stats/apss only counts a small fraction (1/177 when both DSPs stopped),
+       and cxsd/aosd/ddr remain 0 -> veto/demotion below APSS/DDR sleep happens
+       outside Linux peripheral GDSCs (PSCI/TF-A, AOP/QMP, another RPMh DRV, or TCSR).
+  4. Note on USB restore: autosuspend_delay_ms=0 without restoring power/control=on
+     before rebinding UDC left USB unenumerated (dmesg: port-1 hs-phy not in L2).
+     Always restore power/control=on on a8f8800.usb and a800000.usb before UDC bind.
+
