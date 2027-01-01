@@ -1,30 +1,42 @@
 diff --git a/drivers/input/touchscreen/goodix.c b/drivers/input/touchscreen/goodix.c
+index 03efc0c79..462fd0c81 100644
 --- a/drivers/input/touchscreen/goodix.c
 +++ b/drivers/input/touchscreen/goodix.c
-@@ -517,6 +517,22 @@
- static irqreturn_t goodix_ts_irq_handler(int irq, void *dev_id)
+@@ -99,6 +99,7 @@ static const struct goodix_chip_id goodix_chip_ids[] = {
+ 	{ .id = "1151", .data = &gt1x_chip_data },
+ 	{ .id = "1158", .data = &gt1x_chip_data },
+ 	{ .id = "5663", .data = &gt1x_chip_data },
++	{ .id = "5668", .data = &gt1x_chip_data },
+ 	{ .id = "5688", .data = &gt1x_chip_data },
+ 	{ .id = "917S", .data = &gt1x_chip_data },
+ 	{ .id = "9286", .data = &gt1x_chip_data },
+@@ -517,6 +518,24 @@ static irqreturn_t goodix_ts_irq_handler(int irq, void *dev_id)
  {
  	struct goodix_ts_data *ts = dev_id;
-+	u8 gest = 0;
-+
+ 
 +	if (ts->gesture_mode) {
-+		if (!goodix_i2c_read(ts->client, GOODIX_REG_GESTURE, &gest, 1)) {
-+			dev_info(&ts->client->dev, "gesture event: 0x%02x\n", gest);
-+			if (gest == GOODIX_GESTURE_DOUBLE_TAP) {
-+				pm_wakeup_event(&ts->client->dev, 0);
-+				input_report_key(ts->input_dev, KEY_WAKEUP, 1);
-+				input_sync(ts->input_dev);
-+				input_report_key(ts->input_dev, KEY_WAKEUP, 0);
-+				input_sync(ts->input_dev);
-+			}
-+			goodix_i2c_write_u8(ts->client, GOODIX_REG_GESTURE, 0);
++		/* Ignore spurious edge replayed immediately when re-enabling IRQ. */
++		if (time_before(jiffies, ts->gesture_arm_jiffies + msecs_to_jiffies(100))) {
++			dev_info(&ts->client->dev, "dt2w: ignoring arm-time IRQ\n");
++			return IRQ_HANDLED;
 +		}
++		/*
++		 * Do NOT touch I2C here: parent QUP I2C adapter may be
++		 * suspended/clock-gated. Just signal wakeup and mask IRQ
++		 * until goodix_resume() runs with I2C awake.
++		 */
++		dev_info(&ts->client->dev, "dt2w: wakeup IRQ fired\n");
++		pm_wakeup_event(&ts->client->dev, 0);
++		disable_irq_nosync(irq);
++		ts->gesture_irq_pending = true;
 +		return IRQ_HANDLED;
 +	}
- 
++
  	goodix_process_events(ts);
  	goodix_i2c_write_u8(ts->client, GOODIX_READ_COOR_ADDR, 0);
-@@ -1225,5 +1241,9 @@
+ 
+@@ -1223,6 +1242,10 @@ static int goodix_configure_dev(struct goodix_ts_data *ts)
+ 
  	input_set_drvdata(ts->input_dev, ts);
  
 +	input_set_capability(ts->input_dev, EV_KEY, KEY_WAKEUP);
@@ -34,7 +46,7 @@ diff --git a/drivers/input/touchscreen/goodix.c b/drivers/input/touchscreen/good
  	if (!ts->client->irq) {
  		error = input_setup_polling(ts->input_dev, goodix_ts_work_i2c_poll);
  		if (error) {
-@@ -1434,6 +1455,24 @@
+@@ -1434,6 +1457,45 @@ static int goodix_suspend(struct device *dev)
  	if (ts->load_cfg_from_disk)
  		wait_for_completion(&ts->firmware_loading_complete);
  
@@ -43,46 +55,110 @@ diff --git a/drivers/input/touchscreen/goodix.c b/drivers/input/touchscreen/good
 +			GOODIX_CMD_GESTURE, 0x00, 0x100 - GOODIX_CMD_GESTURE
 +		};
 +
++		dev_info(dev, "dt2w: entering gesture mode (gpiod_int=%d)\n",
++			 !!ts->gpiod_int);
 +		error = goodix_i2c_write_u8(ts->client, GOODIX_REG_COMMAND_CHECK,
 +					    GOODIX_CMD_GESTURE);
 +		if (!error)
 +			error = goodix_i2c_write(ts->client, GOODIX_REG_COMMAND,
 +						 gest_cmd, sizeof(gest_cmd));
 +		if (!error) {
++			int pin_val = -1;
++
++			/*
++			 * Mask IRQ while GT5668 transitions into "GEST" mode
++			 * and clear its ACK byte so no spurious edge fires.
++			 */
++			disable_irq(ts->client->irq);
++			msleep(60);
 +			goodix_i2c_write_u8(ts->client, GOODIX_REG_GESTURE, 0);
++			goodix_i2c_write_u8(ts->client, GOODIX_READ_COOR_ADDR, 0);
++			if (ts->gpiod_int)
++				pin_val = gpiod_get_value_cansleep(ts->gpiod_int);
++			irq_set_irqchip_state(ts->client->irq,
++					      IRQCHIP_STATE_PENDING, false);
 +			ts->gesture_mode = true;
-+			enable_irq_wake(ts->client->irq);
++			ts->gesture_irq_pending = false;
++			ts->gesture_arm_jiffies = jiffies;
++			error = enable_irq_wake(ts->client->irq);
++			enable_irq(ts->client->irq);
++			dev_info(dev, "dt2w: gesture mode ON (enable_irq_wake=%d int=%d)\n",
++				 error, pin_val);
 +			return 0;
 +		}
++		dev_warn(dev, "dt2w: failed to enter gesture mode (%d)\n", error);
 +	}
 +
  	/* We need gpio pins to suspend/resume */
  	if (ts->irq_pin_access_method == IRQ_PIN_ACCESS_NONE) {
  		goodix_disable_irq(ts);
-@@ -1479,6 +1516,19 @@
+@@ -1479,6 +1541,65 @@ static int goodix_resume(struct device *dev)
  	u8 config_ver;
  	int error;
  
 +	if (ts->gesture_mode) {
-+		static const u8 exit_cmd[3] = { 0x00, 0x00, 0x00 };
++		u8 gest = 0;
++		u8 id[4] = {0};
 +
++		dev_info(dev, "dt2w: resuming from gesture mode (pending=%d)\n",
++			 ts->gesture_irq_pending);
 +		disable_irq_wake(ts->client->irq);
 +		ts->gesture_mode = false;
-+		goodix_i2c_write_u8(ts->client, GOODIX_REG_COMMAND_CHECK, 0);
-+		goodix_i2c_write(ts->client, GOODIX_REG_COMMAND,
-+				 exit_cmd, sizeof(exit_cmd));
-+		goodix_i2c_write_u8(ts->client, GOODIX_REG_GESTURE, 0);
-+		goodix_i2c_write_u8(ts->client, GOODIX_READ_COOR_ADDR, 0);
++		if (ts->gesture_irq_pending) {
++			int tries;
++
++			for (tries = 0; tries < 3; tries++) {
++				if (!goodix_i2c_read(ts->client, GOODIX_REG_GESTURE,
++						     &gest, 1))
++					break;
++				usleep_range(10000, 15000);
++			}
++			dev_info(dev, "dt2w: resume read 0x814b=0x%02x (tries=%d)\n",
++				 gest, tries + 1);
++			if (gest == GOODIX_GESTURE_DOUBLE_TAP) {
++				input_report_key(ts->input_dev, KEY_WAKEUP, 1);
++				input_sync(ts->input_dev);
++				input_report_key(ts->input_dev, KEY_WAKEUP, 0);
++				input_sync(ts->input_dev);
++			}
++			ts->gesture_irq_pending = false;
++			enable_irq(ts->client->irq);
++		}
++		/*
++		 * Wake GT5668 I2C engine before MISCTL soft reset (0x4180 = 0x01)
++		 * so the chip cleanly returns from "GEST" to normal "5668" mode.
++		 */
++		if (ts->gpiod_int) {
++			disable_irq(ts->client->irq);
++			gpiod_direction_output(ts->gpiod_int, 1);
++			usleep_range(5000, 6000);
++			gpiod_direction_input(ts->gpiod_int);
++			msleep(20);
++			irq_set_irqchip_state(ts->client->irq,
++					      IRQCHIP_STATE_PENDING, false);
++			enable_irq(ts->client->irq);
++		}
++		for (int i = 0; i < 3; i++) {
++			if (!goodix_i2c_read(ts->client, GOODIX_REG_ID,
++					     id, sizeof(id)))
++				break;
++			usleep_range(10000, 15000);
++		}
++		goodix_i2c_write_u8(ts->client, GOODIX_REG_MISCTL_SWRST, 0x01);
++		msleep(120);
++		error = goodix_i2c_read(ts->client, GOODIX_REG_ID, id, sizeof(id));
++		if (error) {
++			usleep_range(20000, 30000);
++			error = goodix_i2c_read(ts->client, GOODIX_REG_ID, id, sizeof(id));
++		}
++		dev_info(dev, "dt2w: resumed id=%.4s (err=%d)\n", id, error);
 +		return 0;
 +	}
 +
  	if (ts->irq_pin_access_method == IRQ_PIN_ACCESS_NONE) {
  		goodix_enable_irq(ts);
  		return 0;
-diff --git a/drivers/input/touchscreen/goodix.h b/drivers/input/touchscreen/goodix.h
---- a/drivers/input/touchscreen/goodix.h
-+++ b/drivers/input/touchscreen/goodix.h
-@@ -28,6 +28,10 @@
+@@ -1545,6 +1666,7 @@ -29,6 +29,10 @@
  
  #define GOODIX_REG_COMMAND			0x8040
  #define GOODIX_CMD_SCREEN_OFF			0x05
@@ -93,11 +169,13 @@ diff --git a/drivers/input/touchscreen/goodix.h b/drivers/input/touchscreen/good
  
  #define GOODIX_REG_SW_WDT			0x8041
  
-@@ -91,6 +95,7 @@
+@@ -94,6 +98,9 @@ struct goodix_ts_data {
  	bool reset_controller_at_probe;
  	bool load_cfg_from_disk;
  	int pen_input_registered;
 +	bool gesture_mode;
++	bool gesture_irq_pending;
++	unsigned long gesture_arm_jiffies;
  	struct completion firmware_loading_complete;
  	unsigned long irq_flags;
  	enum goodix_irq_pin_access_method irq_pin_access_method;
