@@ -100,17 +100,7 @@ jobs:
             python3 python3-pip python3-pyelftools python3-setuptools \
             rsync swig uuid-dev xz-utils zstd
 
-      - name: Cache U-Boot and Linux sources
-        uses: actions/cache@v6
-        with:
-          path: |
-            .bootloader/u-boot
-            .kernel/${{ inputs.kernel-ref }}
-          key: ${{ inputs.target }}-sources-v1-${{ inputs.kernel-ref }}-${{ hashFiles(format('device/{0}/harness/2ndstage.conf', inputs.target), format('device/{0}/build-linux.sh', inputs.target), format('device/{0}/linux/build-linux.sh', inputs.target)) }}
-          restore-keys: |
-            ${{ inputs.target }}-sources-v1-${{ inputs.kernel-ref }}-
-
-      - name: Fetch Linux kernel if cache missed
+      - name: Fetch Linux kernel
         env:
           KERNEL_REF: ${{ inputs.kernel-ref }}
         run: |
