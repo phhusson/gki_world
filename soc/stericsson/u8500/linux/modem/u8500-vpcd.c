@@ -364,21 +364,50 @@ static int uicc_sap_send_apdu(int fd, const uint8_t *capdu, size_t clen,
 	return uicc_extract_apdu_sb(rx, n, rapdu, rcap);
 }
 
+static int uicc_card_status(int fd)
+{
+	uint8_t tid = next_tid();
+	uint8_t req[4] = { tid, UICC_CARD_REQ, 0xC5, 0x00 };
+	uint8_t rx[64];
+	int n;
+
+	if (pn_send(fd, PN_UICC, req, sizeof(req)) < 0)
+		return -1;
+	n = pn_wait(fd, PN_UICC, tid, UICC_CARD_RESP, rx, sizeof(rx), 3000);
+	if (n < 16 || rx[3] != 0x00)
+		return -1;
+	return rx[15];
+}
+
 static int uicc_enter_sap_mode(int fd, int *powered)
 {
 	uint8_t atr[64];
+	uint8_t rx[64];
+	int st = uicc_card_status(fd);
 
-	/* Check if SAP mode is already active from an earlier session */
-	if (uicc_sap_get_atr(fd, atr, sizeof(atr)) > 0) {
-		printf("u8500-vpcd: UICC already in SAP mode (powered)\n");
-		*powered = 1;
-		return 0;
+	printf("u8500-vpcd: UICC card status=0x%02x\n", st & 0xff);
+
+	/*
+	 * Card states seen in UICC_CARD_REQ(0xC5):
+	 *   0x20 = attached to internal modem host (fresh boot)
+	 *   0x22 = disconnected / SAP mode (may belong to a prior Phonet obj)
+	 *   0x23 = disconnected / inactive
+	 *
+	 * Always re-claim ownership on this socket's Phonet object: if the card
+	 * is not in 0x20, reconnect to the modem (0x31) first, then cleanly
+	 * disconnect (0x32) and power on in SAP mode (0x53 / POWERON).
+	 */
+	if (st != 0x20) {
+		uint8_t tid = next_tid();
+		uint8_t conn[4] = { tid, UICC_CONNECTOR_REQ, UICC_CONNECTOR_CONNECT, 0x00 };
+		pn_send(fd, PN_UICC, conn, sizeof(conn));
+		(void)pn_wait(fd, PN_UICC, tid, UICC_CONNECTOR_RESP, rx, sizeof(rx), 3000);
+		usleep(500000);
 	}
 
 	/* Disconnect SIM from internal modem host */
 	uint8_t tid = next_tid();
 	uint8_t disconn[4] = { tid, UICC_CONNECTOR_REQ, UICC_CONNECTOR_DISCONNECT, 0x00 };
-	uint8_t rx[64];
 	int n;
 
 	pn_send(fd, PN_UICC, disconn, sizeof(disconn));
@@ -387,13 +416,12 @@ static int uicc_enter_sap_mode(int fd, int *powered)
 		printf("u8500-vpcd: SIM disconnected from modem, waiting for UICC_CARD_IND...\n");
 		(void)pn_wait(fd, PN_UICC, -1, UICC_CARD_IND, rx, sizeof(rx), 3000);
 	} else {
-		printf("u8500-vpcd: UICC_CONNECTOR_DISCONNECT resp n=%d status=0x%02x (already disconnected?)\n",
+		printf("u8500-vpcd: UICC_CONNECTOR_DISCONNECT resp n=%d status=0x%02x\n",
 		       n, n >= 4 ? rx[3] : 0xff);
 	}
 
-	/* Power on card in SAP mode and verify ATR */
+	/* Power on card in SAP mode (or cold reset if already powered on) */
 	if (uicc_sap_ctrl(fd, UICC_SAP_POWERON, 1) < 0) {
-		/* Might already be powered on; try cold reset */
 		if (uicc_sap_ctrl(fd, UICC_SAP_COLDRESET, 1) < 0)
 			return -1;
 	}
@@ -473,23 +501,21 @@ static void serve_client(int cfd, int pnfd, int *powered)
 				break;
 			case VPCD_CTRL_ON:
 				printf("vpcd CTRL: POWER_ON\n");
-				if (!*powered) {
-					if (uicc_sap_ctrl(pnfd, UICC_SAP_POWERON, 1) == 0)
-						*powered = 1;
-				} else {
-					/* Fresh cold reset for new client session */
-					(void)uicc_sap_ctrl(pnfd, UICC_SAP_COLDRESET, 1);
+				if (*powered) {
+					(void)uicc_sap_ctrl(pnfd, UICC_SAP_POWEROFF, 0);
+					*powered = 0;
 				}
+				if (uicc_sap_ctrl(pnfd, UICC_SAP_POWERON, 1) == 0)
+					*powered = 1;
 				break;
 			case VPCD_CTRL_RESET:
 				printf("vpcd CTRL: RESET\n");
 				if (*powered) {
-					if (uicc_sap_ctrl(pnfd, UICC_SAP_COLDRESET, 1) < 0)
-						(void)uicc_sap_ctrl(pnfd, UICC_SAP_WARMRESET, 1);
-				} else {
-					if (uicc_sap_ctrl(pnfd, UICC_SAP_POWERON, 1) == 0)
-						*powered = 1;
+					(void)uicc_sap_ctrl(pnfd, UICC_SAP_POWEROFF, 0);
+					*powered = 0;
 				}
+				if (uicc_sap_ctrl(pnfd, UICC_SAP_POWERON, 1) == 0)
+					*powered = 1;
 				break;
 			case VPCD_CTRL_ATR: {
 				if (!*powered) {
