@@ -91,6 +91,50 @@
 		gpio = <&pio 73 0>; /* usb_bus_on_num_gpio, active high */
 		enable-active-high;
 	};
+
+	/*
+	 * Stock Asus Z301M (P028) 4680 mAh 4.35 V Li-Po cell OCV curve
+	 * (25 C profile battery_profile_t2 from stock kernel).
+	 */
+	battery: battery {
+		compatible = "simple-battery";
+		charge-full-design-microamp-hours = <4680000>;
+		voltage-min-design-microvolt = <3400000>;
+		voltage-max-design-microvolt = <4350000>;
+		constant-charge-current-max-microamp = <1500000>;
+		constant-charge-voltage-max-microvolt = <4350000>;
+		ocv-capacity-celsius = <25>;
+		ocv-capacity-table-0 = <4341000 100>,
+				       <4275000 95>,
+				       <4221000 90>,
+				       <4167000 85>,
+				       <4112000 80>,
+				       <4068000 75>,
+				       <3996000 70>,
+				       <3957000 65>,
+				       <3932000 60>,
+				       <3877000 55>,
+				       <3844000 50>,
+				       <3821000 45>,
+				       <3803000 40>,
+				       <3787000 35>,
+				       <3775000 30>,
+				       <3757000 25>,
+				       <3741000 20>,
+				       <3719000 15>,
+				       <3685000 10>,
+				       <3674000 5>,
+				       <3556000 2>,
+				       <3482000 1>,
+				       <3366000 0>;
+	};
+
+	mt6323_battery: battery-monitor {
+		compatible = "mediatek,mt6323-battery";
+		mediatek,pmic = <&pmic>;
+		mediatek,charger-supply-name = "bq25890-charger-0";
+		monitored-battery = <&battery>;
+	};
 };
 
 &uart0 {

@@ -136,6 +136,13 @@ if ! grep -q mt8163-spm "$KERNEL/drivers/soc/mediatek/Makefile"; then
 		>> "$KERNEL/drivers/soc/mediatek/Makefile"
 fi
 
+cp "$ROOT/soc/mediatek/mt8163/power/mt6323-battery.c" \
+   "$KERNEL/drivers/power/supply/"
+if ! grep -q mt6323-battery "$KERNEL/drivers/power/supply/Makefile"; then
+	echo 'obj-$(CONFIG_POWER_SUPPLY) += mt6323-battery.o' \
+		>> "$KERNEL/drivers/power/supply/Makefile"
+fi
+
 cp "$ROOT/soc/mediatek/mt8163/input/mt8163-kpd.c" \
    "$KERNEL/drivers/input/keyboard/"
 if ! grep -q mt8163-kpd "$KERNEL/drivers/input/keyboard/Makefile"; then
