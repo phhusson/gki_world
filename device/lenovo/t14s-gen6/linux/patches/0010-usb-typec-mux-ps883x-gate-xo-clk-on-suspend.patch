@@ -1,0 +1,38 @@
+diff --git a/drivers/usb/typec/mux/ps883x.c b/drivers/usb/typec/mux/ps883x.c
+index f1f65d4e5..ba78257be 100644
+--- a/drivers/usb/typec/mux/ps883x.c
++++ b/drivers/usb/typec/mux/ps883x.c
+@@ -446,6 +446,25 @@ static void ps883x_retimer_remove(struct i2c_client *client)
+ 	typec_switch_put(retimer->typec_switch);
+ }
+ 
++static int ps883x_retimer_suspend(struct device *dev)
++{
++	struct ps883x_retimer *retimer = dev_get_drvdata(dev);
++
++	clk_disable_unprepare(retimer->xo_clk);
++	return 0;
++}
++
++static int ps883x_retimer_resume(struct device *dev)
++{
++	struct ps883x_retimer *retimer = dev_get_drvdata(dev);
++
++	return clk_prepare_enable(retimer->xo_clk);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(ps883x_retimer_pm_ops,
++				ps883x_retimer_suspend,
++				ps883x_retimer_resume);
++
+ static const struct of_device_id ps883x_retimer_of_table[] = {
+ 	{ .compatible = "parade,ps8830" },
+ 	{ }
+@@ -456,6 +475,7 @@ static struct i2c_driver ps883x_retimer_driver = {
+ 	.driver = {
+ 		.name = "ps883x_retimer",
+ 		.of_match_table = ps883x_retimer_of_table,
++		.pm = pm_sleep_ptr(&ps883x_retimer_pm_ops),
+ 	},
+ 	.probe		= ps883x_retimer_probe,
+ 	.remove		= ps883x_retimer_remove,

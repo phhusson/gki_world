@@ -605,6 +605,20 @@ Pass 26 (DSDT PEP0 deep scan -> ps8830 retimers hold RPMH_RF_CLK3/4 enabled):
   Takeaway: ps8830 retimers keep 38.4 MHz RF XO buffers clk3/clk4 on unconditionally,
   worth fixing later for lower idle power, but still not the sole blocker to ddr > 0.
 
+Pass 27 (PSCI OSI check, bi_tcxo audit, ps883x suspend fix, clean FIT rebuild):
+  - Added patches/0010-usb-typec-mux-ps883x-gate-xo-clk-on-suspend.patch:
+    gates retimer->xo_clk (clk3/clk4 38.4 MHz RF XO buffers) across system
+    suspend/resume via DEFINE_SIMPLE_DEV_PM_OPS.
+  - Reverted CONFIG_PM_ADVANCED_DEBUG=y and verified qcom_aoss has no temporary
+    qmp_raw debugfs file (only patch 0009's prevent_aoss_sleep format fix).
+  - Rebuilt clean boot-linux.itb (35,370,103 bytes) and verified boot:
+    - psci: PSCIv1.1, SMC Calling Convention v1.3, OSI mode supported.
+    - CPUidle PSCI: Initialized CPU PM domain topology using OSI mode.
+    - bi_tcxo / bi-tcxo-div2-clk children are only expected disp_cc/gcc_gpll0/
+      pcie/usb/tcsr_*_clkref_en (all already tested at 0 in Pass 23).
+  Next: ground-truth Windows Modern Standby via powercfg /sleepstudy.
+
+
 
 
 
