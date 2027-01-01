@@ -125,24 +125,19 @@ _start:
 	ret
 
 /*
- * void jump_to_uboot(uint64_t entry, uint64_t dtb, uint64_t entry_len,
- *                    uint64_t fb_base)
+ * void jump_to_uboot(uint64_t entry, uint64_t dtb, uint64_t entry_len)
  *
  * Cleans D-cache for U-Boot and DTB, disables interrupts and MMU/D-cache
  * at EL1 (or EL2), invalidates I-cache, and branches to U-Boot with the
  * ARM64 Linux boot protocol: x0 = dtb, x1 = x2 = x3 = 0.
- *
- * If fb_base != 0, paints a small colored progress strip at the top-left of
- * the GOP framebuffer (blue before MMU off, green after MMU off).
  */
 	.globl	jump_to_uboot
 jump_to_uboot:
 	msr	daifset, #0xf
 
-	/* Save entry (x19), dtb (x20), fb_base (x21) */
+	/* Save entry (x19), dtb (x20) */
 	mov	x19, x0
 	mov	x20, x1
-	mov	x21, x3
 
 	/* Clean + invalidate D-cache for U-Boot payload range */
 	add	x4, x19, x2
@@ -162,17 +157,6 @@ jump_to_uboot:
 
 	dsb	sy
 
-	/* Blue strip (0x0000ff): ExitBootServices + cache clean done */
-	cbz	x21, 7f
-	movz	w7, #0x00ff
-	mov	x8, x21
-	mov	x9, #4096
-8:	str	w7, [x8], #4
-	subs	x9, x9, #1
-	b.ne	8b
-	dc	civac, x21
-	dsb	sy
-7:
 	/* Turn off MMU and D-cache at current exception level (EL1 or EL2) */
 	mrs	x5, CurrentEL
 	lsr	x5, x5, #2
@@ -200,101 +184,11 @@ jump_to_uboot:
 	dsb	sy
 	isb
 
-	/* Green strip (0x00ff00): MMU/D-cache/I-cache off, jumping to U-Boot */
-	cbz	x21, 9f
-	movz	w7, #0xff00
-	add	x8, x21, #0x10000
-	mov	x9, #4096
-10:	str	w7, [x8], #4
-	subs	x9, x9, #1
-	b.ne	10b
-	dsb	sy
-9:
-	/* Minimal EL1 exception handler: ESR barcode at slot 5 */
-	adrp	x10, stub_vectors
-	add	x10, x10, :lo12:stub_vectors
-	msr	vbar_el1, x10
-	isb
-
 	mov	x0, x20				/* x0 = DTB */
 	mov	x1, xzr
 	mov	x2, xzr
 	mov	x3, xzr
 	br	x19
-
-/*
- * Minimal EL1 exception vectors (2 KiB aligned).
- * On fault: draw a 32-bit ESR_EL1 barcode at slot 5 (0xe4050000).
- */
-	.section .text.vectors, "ax"
-	.align	11
-stub_vectors:
-	/* Current EL with SP0 */
-	b	stub_fault
-	.align	7
-	b	stub_fault
-	.align	7
-	b	stub_fault
-	.align	7
-	b	stub_fault
-	/* Current EL with SPx */
-	.align	7
-	b	stub_fault
-	.align	7
-	b	stub_fault
-	.align	7
-	b	stub_fault
-	.align	7
-	b	stub_fault
-	/* Lower EL AArch64 */
-	.align	7
-	b	stub_fault
-	.align	7
-	b	stub_fault
-	.align	7
-	b	stub_fault
-	.align	7
-	b	stub_fault
-	/* Lower EL AArch32 */
-	.align	7
-	b	stub_fault
-	.align	7
-	b	stub_fault
-	.align	7
-	b	stub_fault
-	.align	7
-	b	stub_fault
-
-stub_fault:
-	add	x10, x21, #0x50000		/* slot 5 */
-	/* Leading 64-pixel YELLOW marker */
-	movz	w11, #0xff00
-	movk	w11, #0x00ff, lsl #16
-	mov	x12, #64
-20:	str	w11, [x10], #4
-	subs	x12, x12, #1
-	b.ne	20b
-
-	/* Read ESR_EL1 and draw bits 31..0 (16 px each = 512 px total) */
-	mrs	x13, esr_el1
-	mov	x14, #32
-21:	lsr	w15, w13, #31
-	lsl	w13, w13, #1
-	tst	w15, #1
-	movz	w11, #0x0000
-	movk	w11, #0x00ff, lsl #16		/* RED = 0 */
-	beq	22f
-	movz	w11, #0xffff
-	movk	w11, #0x00ff, lsl #16		/* WHITE = 1 */
-22:	mov	x12, #16
-23:	str	w11, [x10], #4
-	subs	x12, x12, #1
-	b.ne	23b
-	subs	x14, x14, #1
-	b.ne	21b
-	dsb	sy
-24:	wfi
-	b	24b
 
 /*
  * Embedded payloads: u-boot-nodtb.bin and DTB.

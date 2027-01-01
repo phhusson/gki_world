@@ -167,8 +167,7 @@ extern uint8_t uboot_payload_end[];
 extern uint8_t dtb_payload_start[];
 extern uint8_t dtb_payload_end[];
 
-extern void jump_to_uboot(uint64_t entry, uint64_t dtb, uint64_t entry_len,
-			  uint64_t fb_base);
+extern void jump_to_uboot(uint64_t entry, uint64_t dtb, uint64_t entry_len);
 
 static void put_ascii(efi_simple_text_out_t *out, const char *s)
 {
@@ -594,12 +593,11 @@ efi_status_t efi_main(efi_handle_t image_handle, efi_system_table_t *st)
 	efi_uintn_t map_size = 0, map_key = 0, desc_size = 0;
 	uint32_t desc_ver = 0;
 	efi_memory_desc_t *map = NULL;
-	efi_phys_addr_t fb_base = 0;
 	uint64_t best_ram_base = 0, best_ram_size = 0;
 	int scanned = 0;
 	int attempt;
 
-	put_ascii(out, "\ngki_world UEFI -> U-Boot stub [v48] (ThinkPad T14s Gen 6, X1E78100)\n");
+	put_ascii(out, "\ngki_world UEFI -> U-Boot stub (ThinkPad T14s Gen 6, X1E78100)\n");
 	put_ascii(out, "CurrentEL: ");
 	put_dec(out, read_current_el());
 	put_ascii(out, "\nU-Boot payload: ");
@@ -643,10 +641,6 @@ efi_status_t efi_main(efi_handle_t image_handle, efi_system_table_t *st)
 	put_hex64(out, uboot_addr);
 	put_ascii(out, "  DTB @ ");
 	put_hex64(out, dtb_addr);
-	put_ascii(out, "\nuboot[0]=");
-	put_hex64(out, *(const uint32_t *)uboot_addr);
-	put_ascii(out, "  uboot[0x60]=");
-	put_hex64(out, *(const uint32_t *)(uboot_addr + 0x60));
 	put_ascii(out, "\n");
 
 	/* Query GOP framebuffer and inject simple-framebuffer into DTB */
@@ -656,7 +650,6 @@ efi_status_t efi_main(efi_handle_t image_handle, efi_system_table_t *st)
 		efi_gop_mode_info_t *i = m->info;
 		const char *fmt = (i->pixel_format == 0) ? "x8b8g8r8" : "x8r8g8b8";
 		uint32_t stride = i->pixels_per_scan_line * 4;
-		fb_base = m->frame_buffer_base;
 
 		put_ascii(out, "GOP fb @ ");
 		put_hex64(out, m->frame_buffer_base);
@@ -754,7 +747,6 @@ efi_status_t efi_main(efi_handle_t image_handle, efi_system_table_t *st)
 						      best_ram_base,
 						      best_ram_size);
 
-			bs->stall(3000000);
 			/* Re-fetch map_key after ConOut writes */
 			continue;
 		}
@@ -772,6 +764,6 @@ efi_status_t efi_main(efi_handle_t image_handle, efi_system_table_t *st)
 		return status;
 	}
 
-	jump_to_uboot(uboot_addr, dtb_addr, uboot_pages << 12, fb_base);
+	jump_to_uboot(uboot_addr, dtb_addr, uboot_pages << 12);
 	return EFI_SUCCESS;
 }
