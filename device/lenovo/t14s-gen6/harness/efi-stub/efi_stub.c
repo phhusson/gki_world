@@ -111,6 +111,11 @@ typedef struct {
 } efi_boot_services_t;
 
 typedef struct {
+	efi_guid_t vendor_guid;
+	void *vendor_table;
+} efi_config_table_t;
+
+typedef struct {
 	efi_table_hdr_t hdr;
 	efi_char16_t *firmware_vendor;
 	uint32_t firmware_revision;
@@ -122,7 +127,51 @@ typedef struct {
 	efi_simple_text_out_t *std_err;
 	void *runtime_services;
 	efi_boot_services_t *boot_services;
+	efi_uintn_t number_of_table_entries;
+	efi_config_table_t *configuration_table;
 } efi_system_table_t;
+
+typedef struct __attribute__((packed)) {
+	char signature[8];
+	uint8_t checksum;
+	char oem_id[6];
+	uint8_t revision;
+	uint32_t rsdt_address;
+	uint32_t length;
+	uint64_t xsdt_address;
+	uint8_t ext_checksum;
+	uint8_t reserved[3];
+} acpi_rsdp_t;
+
+typedef struct __attribute__((packed)) {
+	char signature[4];
+	uint32_t length;
+	uint8_t revision;
+	uint8_t checksum;
+	char oem_id[6];
+	char oem_table_id[8];
+	uint32_t oem_revision;
+	uint32_t creator_id;
+	uint32_t creator_revision;
+} acpi_sdt_hdr_t;
+
+/* 8868e871-e4f1-11d3-bc22-0080c73c8881 */
+static const efi_guid_t acpi20_guid = {
+	0x8868e871, 0xe4f1, 0x11d3,
+	{ 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81 }
+};
+
+static int guid_eq(const efi_guid_t *a, const efi_guid_t *b)
+{
+	int i;
+
+	if (a->data1 != b->data1 || a->data2 != b->data2 || a->data3 != b->data3)
+		return 0;
+	for (i = 0; i < 8; i++)
+		if (a->data4[i] != b->data4[i])
+			return 0;
+	return 1;
+}
 
 typedef struct {
 	uint32_t red_mask;
@@ -682,6 +731,99 @@ efi_status_t efi_main(efi_handle_t image_handle, efi_system_table_t *st)
 		}
 	} else {
 		put_ascii(out, "WARN: GOP not available\n");
+	}
+
+	/*
+	 * Copy key ACPI tables (DSDT, IORT, SSDT, FACP, APIC, CSRT, PPTT) into
+	 * low mapped DRAM @ 0xae100000 (right after ramoops@ae000000) so U-Boot
+	 * can read them via `oem pstore` without faulting on unmapped UEFI memory.
+	 */
+	{
+		efi_uintn_t ti;
+		const acpi_rsdp_t *rsdp = NULL;
+		uint64_t copy_cur = 0xae100000ULL;
+		uint64_t copy_end = 0xae200000ULL;
+
+		for (ti = 0; ti < st->number_of_table_entries; ti++) {
+			if (guid_eq(&st->configuration_table[ti].vendor_guid, &acpi20_guid)) {
+				rsdp = (const acpi_rsdp_t *)st->configuration_table[ti].vendor_table;
+				break;
+			}
+		}
+		if (rsdp && rsdp->xsdt_address) {
+			const acpi_sdt_hdr_t *xsdt = (const acpi_sdt_hdr_t *)(uintptr_t)rsdp->xsdt_address;
+			uint32_t entries = (xsdt->length > sizeof(*xsdt)) ?
+					   ((xsdt->length - sizeof(*xsdt)) / 8) : 0;
+			const uint64_t *ptrs = (const uint64_t *)((const uint8_t *)xsdt + sizeof(*xsdt));
+			uint32_t recs[64 * 4];
+			uint32_t nrecs = 0;
+			uint32_t k;
+			size_t choff;
+
+			for (k = 0; k < entries && nrecs < 62; k++) {
+				uint64_t taddr = ptrs[k];
+				const acpi_sdt_hdr_t *h;
+				uint64_t out_addr;
+				uint32_t is_facp;
+
+				if (!taddr)
+					continue;
+				h = (const acpi_sdt_hdr_t *)(uintptr_t)taddr;
+				out_addr = taddr;
+				is_facp = (h->signature[0] == 'F' && h->signature[1] == 'A' &&
+					   h->signature[2] == 'C' && h->signature[3] == 'P');
+				if (h->length <= (copy_end - copy_cur) &&
+				    (is_facp ||
+				     (h->signature[0] == 'I' && h->signature[1] == 'O' &&
+				      h->signature[2] == 'R' && h->signature[3] == 'T') ||
+				     (h->signature[0] == 'S' && h->signature[1] == 'S' &&
+				      h->signature[2] == 'D' && h->signature[3] == 'T') ||
+				     (h->signature[0] == 'A' && h->signature[1] == 'P' &&
+				      h->signature[2] == 'I' && h->signature[3] == 'C'))) {
+					mem_copy((void *)(uintptr_t)copy_cur, h, h->length);
+					out_addr = copy_cur;
+					copy_cur = (copy_cur + h->length + 15ULL) & ~15ULL;
+				}
+				recs[nrecs * 4 + 0] = be32(*(const uint32_t *)h->signature);
+				recs[nrecs * 4 + 1] = be32((uint32_t)(out_addr >> 32));
+				recs[nrecs * 4 + 2] = be32((uint32_t)(out_addr & 0xffffffff));
+				recs[nrecs * 4 + 3] = be32(h->length);
+				nrecs++;
+
+				if (is_facp && nrecs < 63) {
+					uint64_t dsdt_addr = 0;
+
+					if (h->length >= 148)
+						dsdt_addr = *(const uint64_t *)((const uint8_t *)h + 140);
+					if (!dsdt_addr && h->length >= 44)
+						dsdt_addr = *(const uint32_t *)((const uint8_t *)h + 40);
+					if (dsdt_addr) {
+						const acpi_sdt_hdr_t *dh = (const acpi_sdt_hdr_t *)(uintptr_t)dsdt_addr;
+						uint64_t dsdt_out = dsdt_addr;
+
+						if (dh->length <= (copy_end - copy_cur)) {
+							mem_copy((void *)(uintptr_t)copy_cur, dh, dh->length);
+							dsdt_out = copy_cur;
+							copy_cur = (copy_cur + dh->length + 15ULL) & ~15ULL;
+						}
+						recs[nrecs * 4 + 0] = be32(*(const uint32_t *)dh->signature);
+						recs[nrecs * 4 + 1] = be32((uint32_t)(dsdt_out >> 32));
+						recs[nrecs * 4 + 2] = be32((uint32_t)(dsdt_out & 0xffffffff));
+						recs[nrecs * 4 + 3] = be32(dh->length);
+						nrecs++;
+					}
+				}
+			}
+			if (nrecs && fdt_find_root_child((uint8_t *)dtb_addr, "chosen", &choff) == 0) {
+				fdt_append_prop((uint8_t *)dtb_addr, dtb_max, &choff,
+						"gkiw-acpi", recs, nrecs * 16);
+				put_ascii(out, "Copied ACPI tables -> 0xae100000.. ");
+				put_hex64(out, copy_cur);
+				put_ascii(out, " (entries=");
+				put_dec(out, nrecs);
+				put_ascii(out, ")\n");
+			}
+		}
 	}
 
 	/* Get memory map, find largest conventional RAM region, exit boot services */

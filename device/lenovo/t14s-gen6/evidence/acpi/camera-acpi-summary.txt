@@ -1,0 +1,45 @@
+ThinkPad T14s Gen 6 (21N1, X1E78100) Camera Hardware Summary
+Extracted from UEFI ACPI (DSDT/IORT) + Windows DriverStore (read-only).
+
+1. Sensors (from Windows DriverStore)
+   - RGB front camera (\_SB.CAMF, qccamfrontsensor_extension8380 / CAMF_RES_QRD.bin):
+     * Sensor: ovti,ov02c10 (com.qti.sensormodule.ov02c10.bin, tuned: lvi_ov02c10 / chicony_ov02c10)
+     * Regulators (pm8010, qcom,pmic-id = "m"):
+       - LDO7_M (vreg_l7m_2p8): 2,800,000 uV (avdd)
+       - LDO4_M (vreg_l4m_1p8): 1,800,000 uV (dovdd)
+       - LDO2_M (vreg_l2m_1p2): 1,200,000 uV (dvdd)
+     * Clock: cam_cc_mclk4_clk = 19,200,000 Hz; cam_cc_cpas_ahb_clk = 80 MHz
+     * Power domain: cam_cc_titan_top_gdsc
+     * TLMM GPIOs:
+       - gpio235 / gpio236: aon_cci (function 1, bias 1, drive 3)
+       - gpio237: reset-gpios (GPIO_ACTIVE_LOW, output)
+       - gpio100: cam_aon (MCLK4)
+   - Aux / IR camera (\_SB.CAMI, qccamauxsensor_extension8380 / CAMI_RES_QRD.bin):
+     * Sensor: st_vd55g0 (com.qti.sensormodule.st_vd55g0.bin, mclk0, LDO1_M/LDO3_M/LDO5_M)
+
+2. ACPI MMIO & GIC Interrupts (GIC_SPI = ACPI_IRQ - 32)
+   - \_SB.CAMP (QCOM0C32):
+     * 0x0AC13000 (0x1000)
+     * 0x0AC19000 (0xC000)
+     * 0x0AC15000 (0x1000) - cci0, IRQ 0x1EC -> GIC_SPI 460
+     * 0x0AC16000 (0x1000) - cci1, IRQ 0x1EB -> GIC_SPI 459
+     * CPAS IRQ 0x12F -> GIC_SPI 271
+     * GPIOs: 0x63 (99), 0x6E (110)
+   - \_SB.MPCS.HBUF (QCOM0C98, CSIPHY):
+     * 0x0ACE4000 (0x2000) - csiphy0, IRQ 0x1FD -> GIC_SPI 477
+     * 0x0ACE6000 (0x2000) - csiphy1, IRQ 0x1FE -> GIC_SPI 478
+     * 0x0ACE8000 (0x2000) - csiphy2, IRQ 0x1FF -> GIC_SPI 479
+     * 0x0ACEC000 (0x2000) - csiphy4, IRQ 0x09A -> GIC_SPI 122
+     * 0x0ACF6000/0x0ACF7000/0x0ACF8000 (0x400) - csitpg0/1/2
+   - \_SB.VFE0.HBUF (QCOM0C25):
+     * IRQs: 0x1E8 (456), 0x13F (287), 0x1EF (463), 0x1F1 (465), 0x1F3 (467),
+             0x1F5 (469), 0x1F0 (464), 0x1F2 (466), 0x1F4 (468), 0x2D1 (689),
+             0x31C (764), 0x31D (765)
+   - \_SB.SISP (QCOM0CCC):
+     * 0x0ACCA000 (0x4000), IRQs: 0x188 (360), 0x187 (359)
+
+3. IORT SMMU Stream IDs (Output Reference 0x30 -> apps_smmu)
+   - 0x1800, 0x1820, 0x1840, 0x1860 (0x01030026..0x01030023)
+   - 0x1880, 0x1883, 0x1884, 0x1885 (0x1B030000..0x1B0B0000)
+   - 0x18A0 (0x01030000)
+   - 0x18E0 (0x02030000, \_SB.JPGE)
