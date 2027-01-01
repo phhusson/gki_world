@@ -618,6 +618,27 @@ Pass 27 (PSCI OSI check, bi_tcxo audit, ps883x suspend fix, clean FIT rebuild):
       pcie/usb/tcsr_*_clkref_en (all already tested at 0 in Pass 23).
   Next: ground-truth Windows Modern Standby via powercfg /sleepstudy.
 
+Pass 28 (Windows powercfg /sleepstudy ground-truth):
+  Parsed /home/phh/sleepstudy-report.html (THINKPAD-QC 21N10008FR N42ET99W 2.29):
+    - Battery Modern Standby sessions (Type=2, OnAc=False):
+      - ID=48 (32.54h): SW=99.97% HW=99.96%  910 mWh ->  28.0 mW avg
+      - ID=57 (13.32h): SW=99.95% HW=99.94%  360 mWh ->  27.0 mW avg
+      - ID=71 (23.11h): SW=99.97% HW=99.96%  590 mWh ->  25.5 mW avg
+      - ID=81 (24.98h): SW=99.97% HW=99.96%  590 mWh ->  23.6 mW avg
+      - Short sessions (ID=34/62/79, 0.45-0.99h): SW=98.25-99.21% HW=98.22-99.20% (162-277 mW)
+    - AC-connected Modern Standby sessions (Type=2, OnAc=True):
+      - ID=8  (43.5m):  SW=65.4%  HW=64.3%
+      - ID=10 (58.7m):  SW=92.5%  HW=91.2%
+    - FX Devices appearing in sleep sessions:
+      - \_SB.PCI6.RP1.NVME, \_SB.PCI4, \_SB.SCM0, \_SB.UR15 (QUP_1_SE_6, 0xA98000, BT UART14).
+  Takeaway:
+    - Hardware is unequivocally capable of 99.96% HW DRIPS at 23.6-28.0 mW
+      (vs our current Linux blanked/suspended floor of ~3,500 mW -> ~150x gap!),
+      and achieves 64-91% HW DRIPS even on AC.
+    - Next Linux target: check \_SB.UR15 (a98000.serial / hci0 BT) runtime PM &
+      genpd/clock state — we haven't disabled/unbound BT UART14 in our clean idle tests.
+
+
 
 
 
