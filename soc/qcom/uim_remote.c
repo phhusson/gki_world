@@ -184,12 +184,12 @@ static int qmi_send_apdu_rsp(int fd, const struct sockaddr_qrtr *svc,
 	uint8_t tlvs[2048];
 	size_t off = 0;
 
-	/* TLV 0x01: u8 status (0=OK, 1=FAIL), u8 slot (Wait: 2 bytes confirmed live) */
+	/* TLV 0x01: u16 apdu_status (0=OK, 1=FAIL) -> { 0x00, 0x00 } */
 	tlvs[off++] = 0x01;
 	tlvs[off++] = 0x02;
 	tlvs[off++] = 0x00;
 	tlvs[off++] = (uint8_t)status;
-	tlvs[off++] = (uint8_t)slot;
+	tlvs[off++] = 0x00;
 
 	/* TLV 0x02: u32 slot (confirmed live: matches APDU_IND TLV 0x01) */
 	tlvs[off++] = 0x02;
@@ -464,6 +464,18 @@ static int run_vpcd_bridge(int qfd, const struct sockaddr_qrtr *svc,
 			int rlen = vpcd_transact(vfd, cmd, cmd_len, rsp, sizeof(rsp));
 			if (rlen >= 0) {
 				hexdump("APDU R<-", rsp, (size_t)rlen);
+				if (rlen == 2 && (rsp[0] == 0x61 || rsp[0] == 0x9f)) {
+					uint8_t get_rsp[5] = {
+						cmd[0], 0xc0, 0x00, 0x00, rsp[1]
+					};
+					hexdump("APDU GET_RSP C->", get_rsp, sizeof(get_rsp));
+					rlen = vpcd_transact(vfd, get_rsp, sizeof(get_rsp),
+							     rsp, sizeof(rsp));
+					if (rlen >= 0)
+						hexdump("APDU GET_RSP R<-", rsp, (size_t)rlen);
+				}
+			}
+			if (rlen >= 0) {
 				qmi_send_apdu_rsp(qfd, svc, slot, 0, apdu_id, rsp, (size_t)rlen);
 			} else {
 				qmi_send_apdu_rsp(qfd, svc, slot, 1, apdu_id, NULL, 0);
