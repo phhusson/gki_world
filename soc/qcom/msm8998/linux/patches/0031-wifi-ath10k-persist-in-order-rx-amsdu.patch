@@ -1,0 +1,81 @@
+diff --git a/drivers/net/wireless/ath/ath10k/htt.h b/drivers/net/wireless/ath/ath10k/htt.h
+index 603f6de62..86984bfdf 100644
+--- a/drivers/net/wireless/ath/ath10k/htt.h
++++ b/drivers/net/wireless/ath/ath10k/htt.h
+@@ -1890,6 +1890,13 @@ struct ath10k_htt {
+ 	struct sk_buff_head rx_in_ord_compl_q;
+ 	struct sk_buff_head tx_fetch_ind_q;
+ 
++	/* Stash for in-order A-MSDUs split across multiple HTT indications */
++	struct sk_buff_head rx_amsdu_in_ord_q;
++	u16 rx_amsdu_in_ord_peer_id;
++	u8 rx_amsdu_in_ord_tid;
++	u8 rx_amsdu_in_ord_vdev_id;
++	bool rx_amsdu_in_ord_frag;
++
+ 	/* rx_status template */
+ 	struct ieee80211_rx_status rx_status;
+ 
+diff --git a/drivers/net/wireless/ath/ath10k/htt_rx.c b/drivers/net/wireless/ath/ath10k/htt_rx.c
+index e4162d2fa..b635c6323 100644
+--- a/drivers/net/wireless/ath/ath10k/htt_rx.c
++++ b/drivers/net/wireless/ath/ath10k/htt_rx.c
+@@ -296,6 +296,7 @@ void ath10k_htt_rx_free(struct ath10k_htt *htt)
+ 	skb_queue_purge(&htt->rx_msdus_q);
+ 	skb_queue_purge(&htt->rx_in_ord_compl_q);
+ 	skb_queue_purge(&htt->tx_fetch_ind_q);
++	skb_queue_purge(&htt->rx_amsdu_in_ord_q);
+ 
+ 	spin_lock_bh(&htt->rx_ring.lock);
+ 	ath10k_htt_rx_ring_free(htt);
+@@ -844,6 +845,7 @@ int ath10k_htt_rx_alloc(struct ath10k_htt *htt)
+ 	skb_queue_head_init(&htt->rx_msdus_q);
+ 	skb_queue_head_init(&htt->rx_in_ord_compl_q);
+ 	skb_queue_head_init(&htt->tx_fetch_ind_q);
++	skb_queue_head_init(&htt->rx_amsdu_in_ord_q);
+ 	atomic_set(&htt->num_mpdus_ready, 0);
+ 
+ 	ath10k_dbg(ar, ATH10K_DBG_BOOT, "htt rx ring size %d fill_level %d\n",
+@@ -3318,8 +3320,24 @@ static int ath10k_htt_rx_in_ord_ind(struct ath10k *ar, struct sk_buff *skb)
+ 	/* Offloaded frames are very different and need to be handled
+ 	 * separately.
+ 	 */
+-	if (offload)
++	if (offload) {
+ 		ath10k_htt_rx_h_rx_offload(ar, &list);
++	} else if (!skb_queue_empty(&htt->rx_amsdu_in_ord_q)) {
++		if (peer_id == htt->rx_amsdu_in_ord_peer_id &&
++		    tid == htt->rx_amsdu_in_ord_tid &&
++		    vdev_id == htt->rx_amsdu_in_ord_vdev_id &&
++		    frag == htt->rx_amsdu_in_ord_frag) {
++			skb_queue_splice_init(&htt->rx_amsdu_in_ord_q, &list);
++		} else {
++			ath10k_dbg(ar, ATH10K_DBG_HTT,
++				   "dropping stale stashed amsdu (peer %u/%u tid %u/%u vdev %u/%u frag %u/%u)\n",
++				   htt->rx_amsdu_in_ord_peer_id, peer_id,
++				   htt->rx_amsdu_in_ord_tid, tid,
++				   htt->rx_amsdu_in_ord_vdev_id, vdev_id,
++				   htt->rx_amsdu_in_ord_frag, frag);
++			skb_queue_purge(&htt->rx_amsdu_in_ord_q);
++		}
++	}
+ 
+ 	while (!skb_queue_empty(&list)) {
+ 		__skb_queue_head_init(&amsdu);
+@@ -3339,6 +3357,16 @@ static int ath10k_htt_rx_in_ord_ind(struct ath10k *ar, struct sk_buff *skb)
+ 			ath10k_htt_rx_h_enqueue(ar, &amsdu, status);
+ 			break;
+ 		case -EAGAIN:
++			if (!offload &&
++			    skb_queue_len(&list) <= htt->rx_ring.size) {
++				skb_queue_splice_tail_init(&list,
++							   &htt->rx_amsdu_in_ord_q);
++				htt->rx_amsdu_in_ord_peer_id = peer_id;
++				htt->rx_amsdu_in_ord_tid = tid;
++				htt->rx_amsdu_in_ord_vdev_id = vdev_id;
++				htt->rx_amsdu_in_ord_frag = frag;
++				return 0;
++			}
+ 			fallthrough;
+ 		default:
+ 			/* Should not happen. */
