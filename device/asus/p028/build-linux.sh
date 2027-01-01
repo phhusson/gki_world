@@ -150,6 +150,14 @@ if ! grep -q mt8163-consys "$KERNEL/drivers/soc/mediatek/Makefile"; then
 		>> "$KERNEL/drivers/soc/mediatek/Makefile"
 fi
 
+cp "$ROOT/global/drivers/gnss/ugnss/ugnss.c" \
+   "$ROOT/global/drivers/gnss/ugnss/ugnss.h" \
+   "$KERNEL/drivers/gnss/"
+if ! grep -q 'ugnss.o' "$KERNEL/drivers/gnss/Makefile"; then
+	echo 'obj-$(CONFIG_GNSS) += ugnss.o' \
+		>> "$KERNEL/drivers/gnss/Makefile"
+fi
+
 cp "$ROOT/soc/mediatek/mt8163/spm/mt8163-spm.c" \
    "$KERNEL/drivers/soc/mediatek/"
 if ! grep -q mt8163-spm "$KERNEL/drivers/soc/mediatek/Makefile"; then
@@ -211,6 +219,14 @@ mkdir -p "$TMP/root/dev" "$TMP/root/proc" "$TMP/root/sys" \
 	"$ROOT/global/harness/linux/gkiw-gpio.c"
 "$CC" -static -O2 -s -o "$TMP/root/bin/gkiw-devmem" \
 	"$ROOT/device/asus/p028/linux/devmem.c"
+"$CC" -static -O2 -s -o "$TMP/root/bin/mt8163-extract-dsp-fw" \
+	"$ROOT/soc/mediatek/mt8163/gnss/extract-dsp-fw.c"
+"$CC" -static -O2 -s \
+	-I"$ROOT/global/tools/gnss" \
+	-I"$ROOT/global/drivers/gnss/ugnss" \
+	-o "$TMP/root/bin/mtk-gnss" \
+	"$ROOT/soc/mediatek/mt6739/gnss/mtk-gnss.c" \
+	"$ROOT/global/tools/gnss/gkiw_gnss_pvt.c" -lm
 if [ -x "$ROOT/.bootloader/alpine-root/bin/busybox" ]; then
 	cp "$ROOT/.bootloader/alpine-root/bin/busybox" "$TMP/root/bin/busybox"
 	cp -a "$ROOT/.bootloader/alpine-root/lib/ld-musl-aarch64.so.1" \

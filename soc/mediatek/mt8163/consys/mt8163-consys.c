@@ -12,16 +12,24 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/firmware.h>
+#include <linux/fs.h>
+#include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/kfifo.h>
 #include <linux/kthread.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/poll.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 #if IS_ENABLED(CONFIG_BT)
 #include <net/bluetooth/bluetooth.h>
@@ -119,6 +127,15 @@ struct mt8163_consys {
 	int wmt_rx_len;
 	u8 wmt_expected_op;
 	bool wmt_waiting;
+
+	/* GNSS (/dev/stpgps, STP_TYPE_GPS) */
+	struct mutex gps_lock;
+	struct miscdevice gps_miscdev;
+	struct gpio_desc *gps_lna_gpio;
+	bool gps_on;
+	spinlock_t gps_rx_lock;
+	wait_queue_head_t gps_rx_wq;
+	DECLARE_KFIFO(gps_rx_fifo, u8, 16384);
 };
 
 static struct mt8163_consys *g_consys;
@@ -256,7 +273,7 @@ static int btif_rx_byte(struct mt8163_consys *c, u8 *out, int timeout_ms,
 		}
 		if (fast)
 			usleep_range(50, 150);
-		else if (consys_bt_running(c))
+		else if (consys_bt_running(c) || c->gps_on)
 			usleep_range(1000, 2000);
 		else
 			return -ETIMEDOUT;
@@ -310,11 +327,12 @@ static int consys_rx_thread_fn(void *arg)
 				writel(0, c->btif + BTIF_IER);
 				if (kthread_should_stop())
 					break;
-			} else if (!c->wmt_waiting && !consys_bt_running(c)) {
+			} else if (!c->wmt_waiting && !consys_bt_running(c) && !c->gps_on) {
 				wait_event_timeout(c->rx_wq,
 						   kthread_should_stop() ||
 						   c->wmt_waiting ||
 						   consys_bt_running(c) ||
+						   c->gps_on ||
 						   (readl(c->btif + BTIF_LSR) &
 						    BTIF_LSR_DR),
 						   msecs_to_jiffies(1000));
@@ -358,6 +376,13 @@ static int consys_rx_thread_fn(void *arg)
 				dev_dbg(c->dev, "WMT async evt len=%u: %*ph\n",
 					len, min_t(int, len, 16), buf);
 			}
+		} else if (type == STP_TYPE_GPS) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&c->gps_rx_lock, flags);
+			kfifo_in(&c->gps_rx_fifo, buf, len);
+			spin_unlock_irqrestore(&c->gps_rx_lock, flags);
+			wake_up_interruptible(&c->gps_rx_wq);
 #if IS_ENABLED(CONFIG_BT)
 		} else if (type == STP_TYPE_BT && c->hdev && len > 1) {
 			struct sk_buff *skb;
@@ -904,6 +929,187 @@ static void consys_hci_reg_work_fn(struct work_struct *work)
 }
 #endif
 
+/* ===================== /dev/stpgps (STP_TYPE_GPS) ===================== */
+
+#define COMBO_IOC_GPS_HWVER		6
+#define COMBO_IOC_GPS_IC_HW_VERSION	7
+#define COMBO_IOC_GPS_IC_FW_VERSION	8
+#define COMBO_IOC_D1_EFUSE_GET		9
+#define COMBO_IOC_RTC_FLAG		10
+#define COMBO_IOC_CO_CLOCK_FLAG		11
+#define COMBO_IOC_TRIGGER_WMT_ASSERT	12
+#define COMBO_IOC_WMT_STATUS		13
+#define COMBO_IOC_TAKE_GPS_WAKELOCK	14
+#define COMBO_IOC_GIVE_GPS_WAKELOCK	15
+#define COMBO_IOC_GET_GPS_LNA_PIN	16
+
+static int stpgps_open(struct inode *inode, struct file *file)
+{
+	struct mt8163_consys *c = container_of(file->private_data,
+					       struct mt8163_consys,
+					       gps_miscdev);
+	unsigned long flags;
+	int ret = 0;
+
+	file->private_data = c;
+
+	mutex_lock(&c->gps_lock);
+	if (!c->gps_on) {
+		spin_lock_irqsave(&c->gps_rx_lock, flags);
+		kfifo_reset(&c->gps_rx_fifo);
+		spin_unlock_irqrestore(&c->gps_rx_lock, flags);
+
+		if (c->gps_lna_gpio)
+			gpiod_set_value_cansleep(c->gps_lna_gpio, 1);
+
+		ret = consys_func_ctrl(c, STP_TYPE_GPS, true);
+		if (ret) {
+			if (c->gps_lna_gpio)
+				gpiod_set_value_cansleep(c->gps_lna_gpio, 0);
+			dev_err(c->dev, "stpgps: WMT GPS power-on failed: %d\n", ret);
+		} else {
+			c->gps_on = true;
+			wake_up(&c->rx_wq);
+			dev_info(c->dev, "stpgps: GPS powered on%s\n",
+				 c->gps_lna_gpio ? " (LNA enabled)" : "");
+		}
+	}
+	mutex_unlock(&c->gps_lock);
+	return ret;
+}
+
+static int stpgps_release(struct inode *inode, struct file *file)
+{
+	struct mt8163_consys *c = file->private_data;
+
+	mutex_lock(&c->gps_lock);
+	if (c->gps_on) {
+		consys_func_ctrl(c, STP_TYPE_GPS, false);
+		if (c->gps_lna_gpio)
+			gpiod_set_value_cansleep(c->gps_lna_gpio, 0);
+		c->gps_on = false;
+		wake_up_interruptible(&c->gps_rx_wq);
+		dev_info(c->dev, "stpgps: GPS powered off\n");
+	}
+	mutex_unlock(&c->gps_lock);
+	return 0;
+}
+
+static ssize_t stpgps_read(struct file *file, char __user *buf,
+			   size_t count, loff_t *ppos)
+{
+	struct mt8163_consys *c = file->private_data;
+	unsigned int copied = 0;
+	u8 tmp[1024];
+	unsigned long flags;
+	int ret;
+
+	if (!count)
+		return 0;
+
+	if (kfifo_is_empty(&c->gps_rx_fifo)) {
+		if (file->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+		ret = wait_event_interruptible(c->gps_rx_wq,
+					       !kfifo_is_empty(&c->gps_rx_fifo) ||
+					       !c->gps_on);
+		if (ret)
+			return ret;
+		if (!c->gps_on && kfifo_is_empty(&c->gps_rx_fifo))
+			return 0;
+	}
+
+	spin_lock_irqsave(&c->gps_rx_lock, flags);
+	copied = kfifo_out(&c->gps_rx_fifo, tmp, min_t(size_t, count, sizeof(tmp)));
+	spin_unlock_irqrestore(&c->gps_rx_lock, flags);
+
+	if (copied && copy_to_user(buf, tmp, copied))
+		return -EFAULT;
+	return copied;
+}
+
+static ssize_t stpgps_write(struct file *file, const char __user *buf,
+			    size_t count, loff_t *ppos)
+{
+	struct mt8163_consys *c = file->private_data;
+	u8 kbuf[1024];
+	size_t sent = 0;
+	int ret;
+
+	if (!count)
+		return 0;
+
+	while (sent < count) {
+		size_t chunk = min_t(size_t, count - sent, sizeof(kbuf));
+
+		if (copy_from_user(kbuf, buf + sent, chunk))
+			return sent ? sent : -EFAULT;
+		ret = stp_send_pkt(c, STP_TYPE_GPS, kbuf, chunk);
+		if (ret)
+			return sent ? sent : ret;
+		sent += chunk;
+	}
+	return sent;
+}
+
+static __poll_t stpgps_poll(struct file *file, poll_table *wait)
+{
+	struct mt8163_consys *c = file->private_data;
+	__poll_t mask = EPOLLOUT | EPOLLWRNORM;
+
+	poll_wait(file, &c->gps_rx_wq, wait);
+	if (!kfifo_is_empty(&c->gps_rx_fifo))
+		mask |= EPOLLIN | EPOLLRDNORM;
+	return mask;
+}
+
+static long stpgps_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	u32 val;
+
+	switch (cmd) {
+	case COMBO_IOC_GPS_HWVER:
+	case COMBO_IOC_GPS_IC_HW_VERSION:
+	case COMBO_IOC_GPS_IC_FW_VERSION:
+		val = 0x8a00;
+		if (copy_to_user((void __user *)arg, &val, sizeof(val)))
+			return -EFAULT;
+		return 0;
+	case COMBO_IOC_RTC_FLAG:
+	case COMBO_IOC_CO_CLOCK_FLAG:
+	case COMBO_IOC_D1_EFUSE_GET:
+	case COMBO_IOC_TRIGGER_WMT_ASSERT:
+	case COMBO_IOC_WMT_STATUS:
+	case COMBO_IOC_TAKE_GPS_WAKELOCK:
+	case COMBO_IOC_GIVE_GPS_WAKELOCK:
+		return 0;
+	case COMBO_IOC_GET_GPS_LNA_PIN:
+		val = 118;
+		if (copy_to_user((void __user *)arg, &val, sizeof(val)))
+			return -EFAULT;
+		return 0;
+	default:
+		return 0;
+	}
+}
+
+static long stpgps_compat_ioctl(struct file *file, unsigned int cmd,
+				unsigned long arg)
+{
+	return stpgps_ioctl(file, cmd, (unsigned long)compat_ptr(arg));
+}
+
+static const struct file_operations stpgps_fops = {
+	.owner		= THIS_MODULE,
+	.open		= stpgps_open,
+	.release	= stpgps_release,
+	.read		= stpgps_read,
+	.write		= stpgps_write,
+	.poll		= stpgps_poll,
+	.unlocked_ioctl	= stpgps_ioctl,
+	.compat_ioctl	= stpgps_compat_ioctl,
+};
+
 static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
 			  const char *buf, size_t count)
 {
@@ -963,8 +1169,12 @@ static int mt8163_consys_probe(struct platform_device *pdev)
 	c->dev = &pdev->dev;
 	mutex_init(&c->pwr_lock);
 	mutex_init(&c->stp_lock);
+	mutex_init(&c->gps_lock);
+	spin_lock_init(&c->gps_rx_lock);
 	init_completion(&c->wmt_done);
 	init_waitqueue_head(&c->rx_wq);
+	init_waitqueue_head(&c->gps_rx_wq);
+	INIT_KFIFO(c->gps_rx_fifo);
 
 	c->mcu = devm_ioremap(&pdev->dev, CONSYS_MCU_BASE, 0x1000);
 	c->wifi = devm_ioremap(&pdev->dev, CONSYS_WIFI_BASE, 0x100);
@@ -1008,6 +1218,24 @@ static int mt8163_consys_probe(struct platform_device *pdev)
 	ret = sysfs_create_groups(&pdev->dev.kobj, consys_groups);
 	if (ret)
 		return ret;
+
+	c->gps_lna_gpio = devm_gpiod_get_optional(&pdev->dev, "gps-lna",
+						  GPIOD_OUT_LOW);
+	if (IS_ERR(c->gps_lna_gpio)) {
+		dev_warn(&pdev->dev, "gps-lna gpio err=%ld\n",
+			 PTR_ERR(c->gps_lna_gpio));
+		c->gps_lna_gpio = NULL;
+	}
+
+	c->gps_miscdev.minor = MISC_DYNAMIC_MINOR;
+	c->gps_miscdev.name = "stpgps";
+	c->gps_miscdev.fops = &stpgps_fops;
+	c->gps_miscdev.parent = &pdev->dev;
+	ret = misc_register(&c->gps_miscdev);
+	if (ret)
+		dev_warn(&pdev->dev, "failed to register /dev/stpgps: %d\n", ret);
+	else
+		dev_info(&pdev->dev, "registered GNSS char device /dev/stpgps\n");
 
 #if IS_ENABLED(CONFIG_BT)
 	INIT_DELAYED_WORK(&c->hci_reg_work, consys_hci_reg_work_fn);

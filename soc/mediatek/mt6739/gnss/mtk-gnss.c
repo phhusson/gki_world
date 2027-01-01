@@ -32,6 +32,19 @@
 #include <unistd.h>
 
 #include "gkiw_gnss_pvt.h"
+#if defined(__has_include) && __has_include("ugnss.h")
+#include "ugnss.h"
+#else
+#include <linux/types.h>
+#define UGNSS_TYPE_NMEA		0
+struct ugnss_create {
+	__u32 type;
+	__u32 flags;
+};
+#define UGNSS_IOCTL_MAGIC	'G'
+#define UGNSS_IOCTL_CREATE	_IOW(UGNSS_IOCTL_MAGIC, 0x01, struct ugnss_create)
+#define UGNSS_IOCTL_GET_ID	_IOR(UGNSS_IOCTL_MAGIC, 0x02, __u32)
+#endif
 
 /* /dev/stpgps ioctls (matching mt6739-consys.c / vendor gps_drv) */
 #define COMBO_IOC_GPS_IC_HW_VERSION 7
@@ -291,6 +304,8 @@ static inline bool solve_pvt_wls(const pvt_obs_t *obs, int nobs, double gps_tow,
     return gkiw_solve_pvt_wls(obs, nobs, gps_tow, &g_iono, sol);
 }
 
+static int g_ugnss_fd = -1;
+
 static void nmea_emit(const char *fmt, ...) {
     char body[256];
     va_list ap;
@@ -298,6 +313,17 @@ static void nmea_emit(const char *fmt, ...) {
     vsnprintf(body, sizeof(body), fmt, ap);
     va_end(ap);
     gkiw_nmea_emit_stream(stdout, "%s", body);
+    if (g_ugnss_fd >= 0) {
+        char line[300];
+        uint8_t csum = 0;
+        for (const char *p = body; *p; p++)
+            csum ^= (uint8_t)*p;
+        int n = snprintf(line, sizeof(line), "$%s*%02X\r\n", body, csum);
+        if (n > 0) {
+            ssize_t wr = write(g_ugnss_fd, line, (size_t)n);
+            (void)wr;
+        }
+    }
 }
 
 /* =========================================================================
@@ -341,6 +367,8 @@ typedef struct {
     bool valid;
 } dsp_agc_t;
 
+static bool g_b58_override = false;
+
 static int dsp_boot(int fd, dsp_rx_buf_t *rx, const char *fw_path) {
     FILE *f = fopen(fw_path, "rb");
     if (!f) {
@@ -350,14 +378,22 @@ static int dsp_boot(int fd, dsp_rx_buf_t *rx, const char *fw_path) {
     uint8_t fw[65536];
     size_t fw_len = fread(fw, 1, sizeof(fw), f);
     fclose(f);
-    if (fw_len != 61440 && fw_len != 63612) {
-        fprintf(stderr, "ERROR: unexpected DSP firmware size %zu (expected 61440 or 63612)\n", fw_len);
+    if (fw_len != 45056 && fw_len != 61440 && fw_len != 63612) {
+        fprintf(stderr, "ERROR: unexpected DSP firmware size %zu (expected 45056, 61440, or 63612)\n", fw_len);
         return -EINVAL;
     }
 
     uint8_t boot_cfg[sizeof(DSP_BOOT_CFG)];
     memcpy(boot_cfg, DSP_BOOT_CFG, sizeof(boot_cfg));
-    if (fw_len == 63612) {
+    if (fw_len == 45056) {
+        /* MT8163 / MT6735M (MT6582_DSP_0050_0010) header (wcnt=0x5800, key=0x007b, 33 chunks) */
+        static const uint8_t mt8163_hdr[10] = {
+            0x00, 0x58, 0x00, 0x80, 0x04, 0x80, 0x7b, 0x00, 0x21, 0x00,
+        };
+        memcpy(boot_cfg + 14, mt8163_hdr, sizeof(mt8163_hdr));
+        if (!g_b58_override)
+            boot_cfg[58] = 0x05; /* MT8163/MT6735M default from vendor libmnl.so */
+    } else if (fw_len == 63612) {
         /* MT6765_DSP_0015_0134 header (wcnt=0x7c3e, sum=0x000c, 46 chunks) */
         static const uint8_t mt6765_hdr[10] = {
             0x3e, 0x7c, 0x00, 0x80, 0x04, 0x80, 0x0c, 0x00, 0x2e, 0x00,
@@ -652,6 +688,7 @@ static void usage(const char *prog) {
         "  --utc <epoch>     Inject UTC Unix timestamp (default: system clock)\n"
         "  --pos <lat,lon>   Optional approximate position for visibility/Doppler aiding\n"
         "  --b58 <hex>       DSP_BOOT_CFG[58] constellation mask (default: 0x07 = G+R+E+C)\n"
+        "  --ugnss           Expose NMEA stream via /dev/ugnss -> /dev/gnssN\n"
         "  --duration <sec>  Run duration in seconds (default: 0 = forever)\n",
         prog);
 }
@@ -662,6 +699,7 @@ int main(int argc, char **argv) {
     const char *rinex_path = NULL;
     int64_t utc_inject     = 0;
     int duration_sec       = 0;
+    bool use_ugnss         = false;
     bool have_approx_pos   = false;
     double approx_lat = 0.0, approx_lon = 0.0, approx_alt = 100.0;
 
@@ -671,7 +709,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--rinex") && i + 1 < argc) rinex_path = argv[++i];
         else if (!strcmp(argv[i], "--utc") && i + 1 < argc) utc_inject = strtoll(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--duration") && i + 1 < argc) duration_sec = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--b58") && i + 1 < argc) DSP_BOOT_CFG[58] = (uint8_t)strtol(argv[++i], NULL, 0);
+        else if (!strcmp(argv[i], "--ugnss")) use_ugnss = true;
+        else if (!strcmp(argv[i], "--b58") && i + 1 < argc) {
+            DSP_BOOT_CFG[58] = (uint8_t)strtol(argv[++i], NULL, 0);
+            g_b58_override = true;
+        }
         else if (!strcmp(argv[i], "--pos") && i + 1 < argc) {
             if (sscanf(argv[++i], "%lf,%lf", &approx_lat, &approx_lon) == 2)
                 have_approx_pos = true;
@@ -769,6 +811,26 @@ int main(int argc, char **argv) {
         sv_sched[n_sched * 2 + 1] = 0x10; /* GLONASS */
         n_sched++;
     }
+    /* Optional /dev/ugnss virtual Linux GNSS device (/dev/gnssN) */
+    if (use_ugnss) {
+        int ufd = open("/dev/ugnss", O_RDWR | O_NONBLOCK);
+        if (ufd < 0) {
+            fprintf(stderr, "WARN: open(/dev/ugnss) failed: %s (continuing stdout-only)\n",
+                    strerror(errno));
+        } else {
+            struct ugnss_create uc = { .type = UGNSS_TYPE_NMEA, .flags = 0 };
+            __u32 gid = 0;
+            if (ioctl(ufd, UGNSS_IOCTL_CREATE, &uc) < 0) {
+                fprintf(stderr, "WARN: UGNSS_IOCTL_CREATE failed: %s\n", strerror(errno));
+                close(ufd);
+            } else {
+                ioctl(ufd, UGNSS_IOCTL_GET_ID, &gid);
+                g_ugnss_fd = ufd;
+                fprintf(stderr, "[UGNSS] Registered /dev/gnss%u (type=NMEA)\n", gid);
+            }
+        }
+    }
+
     /* Open /dev/stpgps & boot CONSYS GPS DSP */
     int fd = open(dev_path, O_RDWR);
     if (fd < 0) {
@@ -1312,6 +1374,10 @@ int main(int argc, char **argv) {
     const uint8_t stop_cmd[2] = { 0x04, 0x00 };
     dsp_send_frame(fd, 0xfe05, stop_cmd, sizeof(stop_cmd));
     close(fd);
+    if (g_ugnss_fd >= 0) {
+        close(g_ugnss_fd);
+        g_ugnss_fd = -1;
+    }
     fprintf(stderr, "[GNSS] Stopped cleanly after %d epochs.\n", epochs);
     return 0;
 }
