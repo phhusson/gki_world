@@ -37,9 +37,18 @@
 #else
 #include <linux/types.h>
 #define UGNSS_TYPE_NMEA		0
+#define UGNSS_EV_OPEN		1
+#define UGNSS_EV_CLOSE		2
+#define UGNSS_EV_WRITE		3
+#define UGNSS_WRITE_MAX		1024
 struct ugnss_create {
 	__u32 type;
 	__u32 flags;
+};
+struct ugnss_event {
+	__u32 type;
+	__u32 len;
+	__u8  data[UGNSS_WRITE_MAX];
 };
 #define UGNSS_IOCTL_MAGIC	'G'
 #define UGNSS_IOCTL_CREATE	_IOW(UGNSS_IOCTL_MAGIC, 0x01, struct ugnss_create)
@@ -306,6 +315,19 @@ static inline bool solve_pvt_wls(const pvt_obs_t *obs, int nobs, double gps_tow,
 
 static int g_ugnss_fd = -1;
 
+static void ugnss_drain_events(int ufd, bool always_on, bool *want_on) {
+    struct ugnss_event ev;
+    for (;;) {
+        ssize_t n = read(ufd, &ev, sizeof(ev));
+        if (n != (ssize_t)sizeof(ev))
+            break;
+        if (ev.type == UGNSS_EV_OPEN)
+            *want_on = true;
+        else if (ev.type == UGNSS_EV_CLOSE && !always_on)
+            *want_on = false;
+    }
+}
+
 static void nmea_emit(const char *fmt, ...) {
     char body[256];
     va_list ap;
@@ -313,17 +335,8 @@ static void nmea_emit(const char *fmt, ...) {
     vsnprintf(body, sizeof(body), fmt, ap);
     va_end(ap);
     gkiw_nmea_emit_stream(stdout, "%s", body);
-    if (g_ugnss_fd >= 0) {
-        char line[300];
-        uint8_t csum = 0;
-        for (const char *p = body; *p; p++)
-            csum ^= (uint8_t)*p;
-        int n = snprintf(line, sizeof(line), "$%s*%02X\r\n", body, csum);
-        if (n > 0) {
-            ssize_t wr = write(g_ugnss_fd, line, (size_t)n);
-            (void)wr;
-        }
-    }
+    if (g_ugnss_fd >= 0)
+        gkiw_nmea_emit_fd(g_ugnss_fd, "%s", body);
 }
 
 /* =========================================================================
@@ -688,9 +701,36 @@ static void usage(const char *prog) {
         "  --utc <epoch>     Inject UTC Unix timestamp (default: system clock)\n"
         "  --pos <lat,lon>   Optional approximate position for visibility/Doppler aiding\n"
         "  --b58 <hex>       DSP_BOOT_CFG[58] constellation mask (default: 0x07 = G+R+E+C)\n"
-        "  --ugnss           Expose NMEA stream via /dev/ugnss -> /dev/gnssN\n"
+        "  --ugnss           Expose NMEA stream via /dev/ugnss -> /dev/gnssN (on-demand power)\n"
+        "  --always-on       With --ugnss, keep /dev/stpgps active even when /dev/gnssN is closed\n"
         "  --duration <sec>  Run duration in seconds (default: 0 = forever)\n",
         prog);
+}
+
+static int dsp_open_and_boot(const char *dev_path, const char *fw_path, dsp_rx_buf_t *rx) {
+    int fd = open(dev_path, O_RDWR);
+    if (fd < 0) {
+        fprintf(stderr, "ERROR: open(%s) failed: %s\n", dev_path, strerror(errno));
+        return -1;
+    }
+
+    uint32_t hw_ver = 0, fw_ver = 0;
+    ioctl(fd, COMBO_IOC_GPS_IC_HW_VERSION, &hw_ver);
+    ioctl(fd, COMBO_IOC_GPS_IC_FW_VERSION, &fw_ver);
+    fprintf(stderr, "[DSP] Opened %s (hw_ver=0x%x fw_ver=0x%x)\n", dev_path, hw_ver, fw_ver);
+
+    rx->len = 0;
+    if (dsp_boot(fd, rx, fw_path) < 0) {
+        close(fd);
+        return -2;
+    }
+    return fd;
+}
+
+static void dsp_stop_and_close(int fd) {
+    const uint8_t stop_cmd[2] = { 0x04, 0x00 };
+    dsp_send_frame(fd, 0xfe05, stop_cmd, sizeof(stop_cmd));
+    close(fd);
 }
 
 int main(int argc, char **argv) {
@@ -700,6 +740,7 @@ int main(int argc, char **argv) {
     int64_t utc_inject     = 0;
     int duration_sec       = 0;
     bool use_ugnss         = false;
+    bool always_on         = false;
     bool have_approx_pos   = false;
     double approx_lat = 0.0, approx_lon = 0.0, approx_alt = 100.0;
 
@@ -710,6 +751,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--utc") && i + 1 < argc) utc_inject = strtoll(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--duration") && i + 1 < argc) duration_sec = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ugnss")) use_ugnss = true;
+        else if (!strcmp(argv[i], "--always-on")) always_on = true;
         else if (!strcmp(argv[i], "--b58") && i + 1 < argc) {
             DSP_BOOT_CFG[58] = (uint8_t)strtol(argv[++i], NULL, 0);
             g_b58_override = true;
@@ -815,44 +857,31 @@ int main(int argc, char **argv) {
     if (use_ugnss) {
         int ufd = open("/dev/ugnss", O_RDWR | O_NONBLOCK);
         if (ufd < 0) {
-            fprintf(stderr, "WARN: open(/dev/ugnss) failed: %s (continuing stdout-only)\n",
-                    strerror(errno));
-        } else {
-            struct ugnss_create uc = { .type = UGNSS_TYPE_NMEA, .flags = 0 };
-            __u32 gid = 0;
-            if (ioctl(ufd, UGNSS_IOCTL_CREATE, &uc) < 0) {
-                fprintf(stderr, "WARN: UGNSS_IOCTL_CREATE failed: %s\n", strerror(errno));
-                close(ufd);
-            } else {
-                ioctl(ufd, UGNSS_IOCTL_GET_ID, &gid);
-                g_ugnss_fd = ufd;
-                fprintf(stderr, "[UGNSS] Registered /dev/gnss%u (type=NMEA)\n", gid);
-            }
+            fprintf(stderr, "ERROR: open(/dev/ugnss) failed: %s\n", strerror(errno));
+            return 1;
         }
+        struct ugnss_create uc = { .type = UGNSS_TYPE_NMEA, .flags = 0 };
+        __u32 gid = 0;
+        if (ioctl(ufd, UGNSS_IOCTL_CREATE, &uc) < 0) {
+            fprintf(stderr, "ERROR: UGNSS_IOCTL_CREATE failed: %s\n", strerror(errno));
+            close(ufd);
+            return 1;
+        }
+        ioctl(ufd, UGNSS_IOCTL_GET_ID, &gid);
+        g_ugnss_fd = ufd;
+        fprintf(stderr, "[UGNSS] Registered /dev/gnss%u (type=NMEA, %s)\n",
+                gid, always_on ? "always-on" : "on-demand");
     }
 
-    /* Open /dev/stpgps & boot CONSYS GPS DSP */
-    int fd = open(dev_path, O_RDWR);
-    if (fd < 0) {
-        fprintf(stderr, "ERROR: open(%s) failed: %s\n", dev_path, strerror(errno));
-        return 1;
-    }
-
-    uint32_t hw_ver = 0, fw_ver = 0;
-    ioctl(fd, COMBO_IOC_GPS_IC_HW_VERSION, &hw_ver);
-    ioctl(fd, COMBO_IOC_GPS_IC_FW_VERSION, &fw_ver);
-    fprintf(stderr, "[DSP] Opened %s (hw_ver=0x%x fw_ver=0x%x)\n", dev_path, hw_ver, fw_ver);
-
+    int fd = -1;
     dsp_rx_buf_t rx = { .len = 0 };
-    if (dsp_boot(fd, &rx, fw_path) < 0) {
-        close(fd);
-        return 2;
-    }
+    bool want_on = (!use_ugnss || always_on);
 
     /* Main 1 Hz GNSS measurement & navigation loop */
     uint16_t next_tick_ms = 0x03f3;
     uint8_t clk_seq = 0;
     int epochs = 0;
+    int session_epochs = 0;
     int last_sched_ep = -1000;
     dsp_ch_meas_t last_meas[MAX_CHANNELS];
     int last_n_meas = 0;
@@ -865,8 +894,40 @@ int main(int argc, char **argv) {
     }
 
     while (!g_stop && (duration_sec <= 0 || epochs < duration_sec)) {
+        if (g_ugnss_fd >= 0)
+            ugnss_drain_events(g_ugnss_fd, always_on, &want_on);
+
+        if (!want_on) {
+            if (fd >= 0) {
+                fprintf(stderr, "[UGNSS] No consumers -> powering off %s\n", dev_path);
+                dsp_stop_and_close(fd);
+                fd = -1;
+            }
+            struct pollfd upfd = { .fd = g_ugnss_fd, .events = POLLIN };
+            poll(&upfd, 1, 1000);
+            continue;
+        }
+
+        if (fd < 0) {
+            int rc = dsp_open_and_boot(dev_path, fw_path, &rx);
+            if (rc < 0) {
+                if (!use_ugnss) {
+                    if (g_ugnss_fd >= 0) close(g_ugnss_fd);
+                    return -rc;
+                }
+                sleep(1);
+                continue;
+            }
+            fd = rc;
+            next_tick_ms = 0x03f3;
+            clk_seq = 0;
+            session_epochs = 0;
+            last_sched_ep = -1000;
+            last_n_meas = 0;
+        }
+
         /* Continuously refresh 0xfe03 with zenith-weighted random sampling across all 4 constellations */
-        if (sol.valid && (last_sched_ep < 0 || (epochs - last_sched_ep) >= 60)) {
+        if (sol.valid && (last_sched_ep < 0 || (session_epochs - last_sched_ep) >= 60)) {
             uint8_t new_sched[46 * 2];
             int vg = 0, vr = 0, ve = 0, vc = 0;
             int n_new = build_weighted_schedule(
@@ -883,12 +944,12 @@ int main(int argc, char **argv) {
                 dsp_send_frame(fd, 0xfe03, fe03, (size_t)(2 + n_new * 2));
                 memcpy(sv_sched, new_sched, (size_t)n_new * 2);
                 n_sched = n_new;
-                last_sched_ep = epochs;
+                last_sched_ep = session_epochs;
                 fprintf(stderr, "[SCHED] Selected %d SVs (weighted random; visible G=%d R=%d E=%d C=%d, pinned=%d)\n",
                         n_new, vg, vr, ve, vc, last_n_meas);
             }
         }
-        dsp_send_epoch_cmd(fd, next_tick_ms, clk_seq++, sv_sched, n_sched, (epochs == 0));
+        dsp_send_epoch_cmd(fd, next_tick_ms, clk_seq++, sv_sched, n_sched, (session_epochs == 0));
         next_tick_ms = (uint16_t)(next_tick_ms + 1000);
 
         dsp_ch_meas_t meas[MAX_CHANNELS];
@@ -899,12 +960,21 @@ int main(int argc, char **argv) {
         struct timespec t0, now;
         clock_gettime(CLOCK_MONOTONIC, &t0);
         while (!g_stop) {
+            if (g_ugnss_fd >= 0) {
+                ugnss_drain_events(g_ugnss_fd, always_on, &want_on);
+                if (!want_on)
+                    break;
+            }
             clock_gettime(CLOCK_MONOTONIC, &now);
             int elapsed = (int)((now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000);
             if (elapsed >= 1500) break;
 
+            int slice = 1500 - elapsed;
+            if (g_ugnss_fd >= 0 && slice > 200)
+                slice = 200;
+
             dsp_frame_t f;
-            int r = dsp_recv_frame(fd, &rx, &f, 1500 - elapsed);
+            int r = dsp_recv_frame(fd, &rx, &f, slice);
             if (r <= 0) continue;
 
             if (f.msg_id == 0xfe28 && f.pay_len >= 6) {
@@ -1000,6 +1070,9 @@ int main(int argc, char **argv) {
                 break; /* End of 1 Hz DSP epoch burst */
             }
         }
+
+        if (!want_on)
+            continue;
 
         /* Current UTC time for NMEA & orbit propagation */
         time_t now_t = time(NULL);
@@ -1368,12 +1441,12 @@ int main(int argc, char **argv) {
                 epochs + 1, n_meas, n_gps_trk, n_glo_trk, n_gal_trk, n_bds_trk, epo_count,
                 agc.agc_i1, agc.agc_q1, agc.agc_i2, agc.agc_q2, sol.valid ? 1 : 0);
         epochs++;
+        session_epochs++;
     }
 
     /* Cleanly stop CONSYS GPS DSP */
-    const uint8_t stop_cmd[2] = { 0x04, 0x00 };
-    dsp_send_frame(fd, 0xfe05, stop_cmd, sizeof(stop_cmd));
-    close(fd);
+    if (fd >= 0)
+        dsp_stop_and_close(fd);
     if (g_ugnss_fd >= 0) {
         close(g_ugnss_fd);
         g_ugnss_fd = -1;
