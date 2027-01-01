@@ -1,14 +1,16 @@
 diff --git a/drivers/clk/qcom/clk-smd-rpm.c b/drivers/clk/qcom/clk-smd-rpm.c
-index 103db984a..465c8842e 100644
+index 103db984a..40a16c879 100644
 --- a/drivers/clk/qcom/clk-smd-rpm.c
 +++ b/drivers/clk/qcom/clk-smd-rpm.c
-@@ -1388,6 +1388,29 @@ static int rpm_smd_clk_probe(struct platform_device *pdev)
+@@ -1388,6 +1388,50 @@ static int rpm_smd_clk_probe(struct platform_device *pdev)
  			goto err;
  	}
  
 +	/*
-+	 * CE1 and IPA are non-suppressible in RPM; drop their handoff votes
-+	 * so ClockRPM releases /xo/cxo when no consumer keeps them enabled.
++	 * Drop handoff votes that would otherwise keep /xo/cxo pinned in
++	 * RPM sleep set (preventing sleep_enter_deep_sleep / MPM wake):
++	 *  - CE1, IPA, and MISC(1) qdss_clk: drop ACTIVE & SLEEP.
++	 *  - AGGR, BUS(0) pcnoc_clk, and all desc->icc_clks: drop SLEEP only.
 +	 */
 +	for (i = 0; i < num_clks; i++) {
 +		const struct clk_smd_rpm *r = rpm_smd_clks[i];
@@ -19,12 +21,31 @@ index 103db984a..465c8842e 100644
 +
 +		if (!r || r->active_only)
 +			continue;
-+		if (r->rpm_res_type != QCOM_SMD_RPM_CE_CLK &&
-+		    r->rpm_res_type != QCOM_SMD_RPM_IPA_CLK)
++		zero.key = cpu_to_le32(r->rpm_key);
++		if (r->rpm_res_type == QCOM_SMD_RPM_CE_CLK ||
++		    r->rpm_res_type == QCOM_SMD_RPM_IPA_CLK ||
++		    (r->rpm_res_type == QCOM_SMD_RPM_MISC_CLK && r->rpm_clk_id == 1)) {
++			qcom_rpm_smd_write(rpmcc_smd_rpm, QCOM_SMD_RPM_ACTIVE_STATE,
++					   r->rpm_res_type, r->rpm_clk_id, &zero, sizeof(zero));
++			qcom_rpm_smd_write(rpmcc_smd_rpm, QCOM_SMD_RPM_SLEEP_STATE,
++					   r->rpm_res_type, r->rpm_clk_id, &zero, sizeof(zero));
++		} else if (r->rpm_res_type == QCOM_SMD_RPM_AGGR_CLK ||
++			   (r->rpm_res_type == QCOM_SMD_RPM_BUS_CLK && r->rpm_clk_id == 0)) {
++			qcom_rpm_smd_write(rpmcc_smd_rpm, QCOM_SMD_RPM_SLEEP_STATE,
++					   r->rpm_res_type, r->rpm_clk_id, &zero, sizeof(zero));
++		}
++	}
++
++	for (i = 0; i < desc->num_icc_clks; i++) {
++		const struct clk_smd_rpm *r = desc->icc_clks[i];
++		struct clk_smd_rpm_req zero = {
++			.nbytes = cpu_to_le32(sizeof(u32)),
++			.value = 0,
++		};
++
++		if (!r || r->active_only)
 +			continue;
 +		zero.key = cpu_to_le32(r->rpm_key);
-+		qcom_rpm_smd_write(rpmcc_smd_rpm, QCOM_SMD_RPM_ACTIVE_STATE,
-+				   r->rpm_res_type, r->rpm_clk_id, &zero, sizeof(zero));
 +		qcom_rpm_smd_write(rpmcc_smd_rpm, QCOM_SMD_RPM_SLEEP_STATE,
 +				   r->rpm_res_type, r->rpm_clk_id, &zero, sizeof(zero));
 +	}
