@@ -150,3 +150,22 @@ Pass 6 (real s2idle suspend/resume — 482s):
     enters APSS/CXSD/AOSD/DDR LPM. Mainline hamoa.dtsi has no system-wide idle
     state (power-domain-system has /* TODO: system-wide idle states */), and
     ADSP keeps waking ~100 Hz throughout s2idle (LPASS clocks left enabled).
+
+Pass 7 (add system_drips from DSDT SYSM._LPI to power-domain-system):
+  Source:
+    device/lenovo/t14s-gen6/evidence/acpi/DSDT.dsl (SYSM._LPI, lines 60760-60868):
+      platform.SS1:   0x02000154 (min-res=7500 us, exit=500 us)
+      platform.SS2:   0x02000254 (min-res=8000 us, exit=3000 us)
+      platform.DRIPS: 0x4200c354 (min-res=9000 us, exit=5000 us, ctx_loss=0x20)
+  Change applied:
+    board.dts: added system_drips (0x4200c354, entry=2200 us, exit=5000 us,
+    min-res=9000 us) to /cpus/domain-idle-states and attached to &system_pd.
+    (Testing SS1+SS2+DRIPS together stayed in SS2; attaching DRIPS alone
+    enabled APSS collapse.)
+  Verified on live device (fb0/blank=4, ~25s idle):
+    power-domain-system/idle_states:
+      S0: 20312 ms, Usage 587, Rejected 20, Above 352, Below 0
+    qcom_stats:
+      apss: Count 98, Accumulated Duration 98178768 (~5.11s in APSS sleep!)
+      cxsd: 0, aosd: 0, ddr: 0 (blocked by active cx/USB/PCIe/ADSP)
+    power_now (blanked): -4315000, -4555000, -4687000 uW
