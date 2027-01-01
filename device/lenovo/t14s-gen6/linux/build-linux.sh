@@ -171,6 +171,20 @@ done
 
 printf '%s\n' "$SERIAL" > "$R/etc/gkiw/serial"
 
+# Bundle optional X1E80100 / T14s Gen 6 firmware (zstd-compressed) if present on host.
+FW_T14S=${FW_T14S:-/lib/firmware/qcom/x1e80100/LENOVO/21N1}
+if [ -d "$FW_T14S" ]; then
+	mkdir -p "$R/lib/firmware/qcom/x1e80100/LENOVO/21N1"
+	for f in adsp_dtbs.elf.zst adspr.jsn adsps.jsn adspua.jsn battmgr.jsn \
+		cdsp_dtbs.elf.zst cdspr.jsn qcadsp8380.mbn.zst qccdsp8380.mbn.zst \
+		qcdxkmsuc8380.mbn.zst; do
+		[ -f "$FW_T14S/$f" ] && cp -L "$FW_T14S/$f" "$R/lib/firmware/qcom/x1e80100/LENOVO/21N1/"
+	done
+	for f in gen70500_gmu.bin.zst gen70500_sqe.fw.zst; do
+		[ -f "/lib/firmware/qcom/$f" ] && cp -L "/lib/firmware/qcom/$f" "$R/lib/firmware/qcom/"
+	done
+fi
+
 (cd "$R" && find . | cpio -o -H newc --quiet | gzip -9 > "$OUT/initramfs.cpio.gz")
 ls -lh "$OUT/initramfs.cpio.gz"
 
