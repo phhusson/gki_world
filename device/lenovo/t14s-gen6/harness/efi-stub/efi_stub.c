@@ -167,7 +167,8 @@ extern uint8_t uboot_payload_end[];
 extern uint8_t dtb_payload_start[];
 extern uint8_t dtb_payload_end[];
 
-extern void jump_to_uboot(uint64_t entry, uint64_t dtb, uint64_t entry_len);
+extern void jump_to_uboot(uint64_t entry, uint64_t dtb, uint64_t entry_len,
+			  uint64_t fb_base);
 
 static void put_ascii(efi_simple_text_out_t *out, const char *s)
 {
@@ -593,11 +594,12 @@ efi_status_t efi_main(efi_handle_t image_handle, efi_system_table_t *st)
 	efi_uintn_t map_size = 0, map_key = 0, desc_size = 0;
 	uint32_t desc_ver = 0;
 	efi_memory_desc_t *map = NULL;
+	efi_phys_addr_t fb_base = 0;
 	uint64_t best_ram_base = 0, best_ram_size = 0;
 	int scanned = 0;
 	int attempt;
 
-	put_ascii(out, "\ngki_world UEFI -> U-Boot stub (ThinkPad T14s Gen 6, X1E78100)\n");
+	put_ascii(out, "\ngki_world UEFI -> U-Boot stub [v48] (ThinkPad T14s Gen 6, X1E78100)\n");
 	put_ascii(out, "CurrentEL: ");
 	put_dec(out, read_current_el());
 	put_ascii(out, "\nU-Boot payload: ");
@@ -641,6 +643,10 @@ efi_status_t efi_main(efi_handle_t image_handle, efi_system_table_t *st)
 	put_hex64(out, uboot_addr);
 	put_ascii(out, "  DTB @ ");
 	put_hex64(out, dtb_addr);
+	put_ascii(out, "\nuboot[0]=");
+	put_hex64(out, *(const uint32_t *)uboot_addr);
+	put_ascii(out, "  uboot[0x60]=");
+	put_hex64(out, *(const uint32_t *)(uboot_addr + 0x60));
 	put_ascii(out, "\n");
 
 	/* Query GOP framebuffer and inject simple-framebuffer into DTB */
@@ -650,6 +656,7 @@ efi_status_t efi_main(efi_handle_t image_handle, efi_system_table_t *st)
 		efi_gop_mode_info_t *i = m->info;
 		const char *fmt = (i->pixel_format == 0) ? "x8b8g8r8" : "x8r8g8b8";
 		uint32_t stride = i->pixels_per_scan_line * 4;
+		fb_base = m->frame_buffer_base;
 
 		put_ascii(out, "GOP fb @ ");
 		put_hex64(out, m->frame_buffer_base);
@@ -707,6 +714,10 @@ efi_status_t efi_main(efi_handle_t image_handle, efi_system_table_t *st)
 			efi_uintn_t off;
 			int printed = 0;
 
+			uint64_t banks[64];
+			int nbanks = 0;
+			int j;
+
 			scanned = 1;
 			put_ascii(out, "RAM regions (conv >= 64MiB):\n");
 			for (off = 0; off + desc_size <= map_size; off += desc_size) {
@@ -716,6 +727,11 @@ efi_status_t efi_main(efi_handle_t image_handle, efi_system_table_t *st)
 
 				if (d->type != EFI_CONVENTIONAL_MEMORY)
 					continue;
+				if (sz >= 0x1000000ULL && nbanks < 32) {
+					banks[nbanks * 2] = d->physical_start;
+					banks[nbanks * 2 + 1] = sz;
+					nbanks++;
+				}
 				if (sz >= 0x4000000ULL && printed < 8) {
 					put_ascii(out, "  ");
 					put_hex64(out, d->physical_start);
@@ -736,6 +752,31 @@ efi_status_t efi_main(efi_handle_t image_handle, efi_system_table_t *st)
 					best_ram_size = sz;
 				}
 			}
+			/* Store full conventional RAM map in /chosen/gkiw-memmap for U-Boot inspection */
+			{
+				size_t choff;
+
+				if (fdt_find_root_child((uint8_t *)dtb_addr, "chosen", &choff) == 0) {
+					uint32_t be_banks[64];
+
+					for (j = 0; j < nbanks * 2; j++)
+						be_banks[j] = be32((uint32_t)(banks[j] >> 32));
+					/* Store pairs of (base_hi, base_lo, size_hi, size_lo) */
+					{
+						uint32_t quads[128];
+
+						for (j = 0; j < nbanks; j++) {
+							quads[j * 4 + 0] = be32((uint32_t)(banks[j * 2] >> 32));
+							quads[j * 4 + 1] = be32((uint32_t)(banks[j * 2] & 0xffffffff));
+							quads[j * 4 + 2] = be32((uint32_t)(banks[j * 2 + 1] >> 32));
+							quads[j * 4 + 3] = be32((uint32_t)(banks[j * 2 + 1] & 0xffffffff));
+						}
+						fdt_append_prop((uint8_t *)dtb_addr, dtb_max, &choff,
+								"gkiw-memmap", quads, nbanks * 16);
+					}
+					(void)be_banks;
+				}
+			}
 			put_ascii(out, "Chosen /memory: ");
 			put_hex64(out, best_ram_base);
 			put_ascii(out, " size=");
@@ -747,6 +788,7 @@ efi_status_t efi_main(efi_handle_t image_handle, efi_system_table_t *st)
 						      best_ram_base,
 						      best_ram_size);
 
+			bs->stall(3000000);
 			/* Re-fetch map_key after ConOut writes */
 			continue;
 		}
@@ -764,6 +806,6 @@ efi_status_t efi_main(efi_handle_t image_handle, efi_system_table_t *st)
 		return status;
 	}
 
-	jump_to_uboot(uboot_addr, dtb_addr, uboot_pages << 12);
+	jump_to_uboot(uboot_addr, dtb_addr, uboot_pages << 12, fb_base);
 	return EFI_SUCCESS;
 }
