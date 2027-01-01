@@ -44,6 +44,19 @@ beyond0lte, Exynos9820 + S6E3FA7 1080x2280 command-mode OLED):
     brightness=0 never writes 0x51 0x00 (which disables AOR dimming and
     drives the OLED into blinding ~5.8 W full-white HBM).
 
+  - Add automatic on-demand command-mode PSR (Panel Self-Refresh):
+    - exynos9820_drm_decon.c: protect trigger arming with trig_lock, track
+      vblank_enabled/trig_armed, arm HW_TRIG_EN on decon_atomic_flush() and
+      decon_enable_vblank(), and disarm HW_TRIG_EN on FRAME_DONE once
+      vblank_enabled is cleared by drm_vblank_disable_and_save() (after
+      drm.vblankoffdelay) and SHADOW_REG_UPDATE_REQ == 0.
+    - exynos_drm_fb.c: wire .dirty = drm_atomic_helper_dirtyfb on
+      exynos_drm_fb_funcs so dirtyfb wakes DECON out of PSR.
+    - exynos_drm_fbdev.c: use FB_GEN_DEFAULT_DEFERRED_DMAMEM_OPS and wire
+      exynos_drm_fbdev_dirty() -> fb->funcs->dirty() so fbdev writes and
+      fbcon updates automatically wake DECON out of PSR and return to
+      zero-DMA idle.
+
 ---
 diff --git a/include/drm/bridge/samsung-dsim.h b/include/drm/bridge/samsung-dsim.h
 index 607732ab..957616a8 100644
@@ -268,7 +281,7 @@ index 53713dea..3020f9d1 100644
  	pm_runtime_enable(dev);
  
 diff --git a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
-index fb978a8f..2d3e5e1b 100644
+index fb978a8f..14f58f16 100644
 --- a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
 +++ b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
 @@ -26,6 +26,7 @@
@@ -279,15 +292,18 @@ index fb978a8f..2d3e5e1b 100644
  #include <linux/platform_device.h>
  #include <linux/pm_runtime.h>
  
-@@ -107,6 +108,7 @@ struct exynos9820_decon {
+@@ -107,6 +108,10 @@ struct exynos9820_decon {
  	bool enabled;
  	/* the scanout is armed on the first flush, not on enable */
  	bool started;
 +	bool paused;
++	spinlock_t trig_lock;
++	bool vblank_enabled;
++	bool trig_armed;
  	int irq;
  	int te_irq;
  	unsigned long te_count;
-@@ -117,6 +119,7 @@ struct exynos9820_decon {
+@@ -117,6 +122,7 @@ struct exynos9820_decon {
  
  	/* DSC encoders used for the attached panel, 0 when uncompressed */
  	unsigned int dsc_count;
@@ -295,7 +311,7 @@ index fb978a8f..2d3e5e1b 100644
  };
  
  static bool keep_decon;
-@@ -1086,12 +1089,16 @@ static const struct drm_dsc_config *decon_get_dsc(struct exynos9820_decon *decon
+@@ -1086,12 +1092,16 @@ static const struct drm_dsc_config *decon_get_dsc(struct exynos9820_decon *decon
  	struct drm_bridge *bridge;
  
  	if (!decon->bridge) {
@@ -314,36 +330,93 @@ index fb978a8f..2d3e5e1b 100644
  
  		if (devm_add_action_or_reset(decon->dev, decon_put_bridge, bridge))
  			return NULL;
-@@ -1451,6 +1458,7 @@ static void decon_atomic_disable(struct exynos_drm_crtc *crtc)
+@@ -1246,6 +1256,16 @@ static void decon_set_trigger(struct exynos9820_decon *decon, bool enable)
+ 	decon_write_mask(decon, DECON_HW_SW_TRIG_CONTROL, val, mask);
+ }
+ 
++static void decon_arm_trigger_locked(struct exynos9820_decon *decon,
++				     bool enable)
++{
++	if (sw_trig || decon->paused)
++		return;
++
++	decon_set_trigger(decon, enable);
++	decon->trig_armed = enable;
++}
++
+ static void decon_shadow_update(struct exynos9820_decon *decon)
+ {
+ 	writel(DECON_SHADOW_REG_UPDATE_REQ_GLOBAL,
+@@ -1451,6 +1471,9 @@ static void decon_atomic_disable(struct exynos_drm_crtc *crtc)
  	disable_irq(decon->irq);
  	decon->enabled = false;
  	decon->started = false;
++	decon->vblank_enabled = false;
++	decon->trig_armed = false;
 +	decon->cur_vrefresh = 0;
  
  	decon_stop(decon);
  	pm_runtime_put(decon->dev);
-@@ -1471,13 +1479,13 @@ static int decon_enable_vblank(struct exynos_drm_crtc *crtc)
+@@ -1459,6 +1482,7 @@ static void decon_atomic_disable(struct exynos_drm_crtc *crtc)
+ static int decon_enable_vblank(struct exynos_drm_crtc *crtc)
+ {
+ 	struct exynos9820_decon *decon = crtc->ctx;
++	unsigned long flags;
+ 
+ 	if (!decon->enabled)
+ 		return -EPERM;
+@@ -1466,18 +1490,30 @@ static int decon_enable_vblank(struct exynos_drm_crtc *crtc)
+ 	decon_write_mask(decon, DECON_INTERRUPT_ENABLE,
+ 			 DECON_FRAME_DONE_INT_EN, DECON_FRAME_DONE_INT_EN);
+ 
++	spin_lock_irqsave(&decon->trig_lock, flags);
++	decon->vblank_enabled = true;
++	if (decon->started)
++		decon_arm_trigger_locked(decon, true);
++	spin_unlock_irqrestore(&decon->trig_lock, flags);
++
+ 	return 0;
+ }
  
  static void decon_disable_vblank(struct exynos_drm_crtc *crtc)
  {
--	struct exynos9820_decon *decon = crtc->ctx;
--
+ 	struct exynos9820_decon *decon = crtc->ctx;
++	unsigned long flags;
+ 
 -	if (!decon->enabled)
 -		return;
 -
 -	decon_write_mask(decon, DECON_INTERRUPT_ENABLE, 0,
 -			 DECON_FRAME_DONE_INT_EN);
 +	/*
-+	 * Keep DECON_FRAME_DONE_INT_EN unmasked while DECON is enabled:
-+	 * on Exynos9820 command-mode DECON, HW_TRIG_EN self-clears on every
-+	 * frame start and decon_irq() re-arms it on FRAME_DONE.  Masking the
-+	 * IRQ here would stop trigger re-arming once vblank refcount drops to
-+	 * zero.  decon_atomic_disable() masks all interrupts on CRTC off.
++	 * Keep DECON_FRAME_DONE_INT_EN unmasked while DECON is enabled so any
++	 * in-flight frame finishes and fires decon_irq(); clearing
++	 * vblank_enabled lets decon_irq() disarm HW_TRIG_EN on the next
++	 * FRAME_DONE, entering zero-DMA command-mode PSR automatically when
++	 * unblanked and idle.
 +	 */
++	spin_lock_irqsave(&decon->trig_lock, flags);
++	decon->vblank_enabled = false;
++	spin_unlock_irqrestore(&decon->trig_lock, flags);
  }
  
  static void decon_update_plane(struct exynos_drm_crtc *crtc,
-@@ -1615,6 +1623,14 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
+@@ -1605,7 +1641,13 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
+ 				 DECON_GLOBAL_CONTROL_DECON_EN_F,
+ 				 DECON_GLOBAL_CONTROL_DECON_EN |
+ 				 DECON_GLOBAL_CONTROL_DECON_EN_F);
+-		decon_set_trigger(decon, true);
++		{
++			unsigned long flags;
++
++			spin_lock_irqsave(&decon->trig_lock, flags);
++			decon_arm_trigger_locked(decon, true);
++			spin_unlock_irqrestore(&decon->trig_lock, flags);
++		}
+ 		writel(req, decon->regs + DECON_SHADOW_REG_UPDATE_REQ);
+ 
+ 		if (readl_poll_timeout(decon->regs + DECON_GLOBAL_CONTROL, val,
+@@ -1615,6 +1657,14 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
  
  		decon->started = true;
  		exynos_crtc_handle_event(crtc);
@@ -358,9 +431,22 @@ index fb978a8f..2d3e5e1b 100644
  		return;
  	}
  
-@@ -1655,6 +1671,17 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
+@@ -1654,7 +1704,30 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
+ 		decon->win_dirty = 0;
  	}
  
++	/*
++	 * Always arm at least one frame trigger on flush so new flips and
++	 * dirtyfb/fbcon updates wake DECON out of command-mode PSR.
++	 */
++	{
++		unsigned long flags;
++
++		spin_lock_irqsave(&decon->trig_lock, flags);
++		decon_arm_trigger_locked(decon, true);
++		spin_unlock_irqrestore(&decon->trig_lock, flags);
++	}
++
  	exynos_crtc_handle_event(crtc);
 +
 +	{
@@ -376,7 +462,7 @@ index fb978a8f..2d3e5e1b 100644
  }
  
  static enum drm_mode_status decon_mode_valid(struct exynos_drm_crtc *crtc,
-@@ -1701,9 +1728,26 @@ static enum drm_mode_status decon_mode_valid(struct exynos_drm_crtc *crtc,
+@@ -1701,9 +1774,26 @@ static enum drm_mode_status decon_mode_valid(struct exynos_drm_crtc *crtc,
  	return MODE_OK;
  }
  
@@ -403,30 +489,59 @@ index fb978a8f..2d3e5e1b 100644
  	.enable_vblank		= decon_enable_vblank,
  	.disable_vblank		= decon_disable_vblank,
  	.update_plane		= decon_update_plane,
-@@ -1803,7 +1847,7 @@ static irqreturn_t decon_irq(int irq, void *data)
- 		 * exactly one frame is sent after a takeover modeset).
- 		 * In sw_trig mode the TE handler/kick owns re-arming.
+@@ -1796,15 +1886,24 @@ static irqreturn_t decon_irq(int irq, void *data)
+ 	writel(status, decon->regs + DECON_INTERRUPT_PENDING);
+ 
+ 	if (status & DECON_FRAME_DONE_INT_PEND) {
++		unsigned long flags;
++
+ 		/*
+-		 * The HW trigger EN bit self-clears when a frame starts,
+-		 * so re-arm it for the next TE (S-Boot's trig reads back
+-		 * 0x1001 continuously while frames flow; without this
+-		 * exactly one frame is sent after a takeover modeset).
+-		 * In sw_trig mode the TE handler/kick owns re-arming.
++		 * On-demand command-mode PSR: HW_TRIG_EN self-clears on each
++		 * frame start.  Re-arm only while vblank is actively enabled
++		 * or a shadow update is pending; otherwise disarm the trigger
++		 * so DECON stops redundant DMA and the panel self-refreshes
++		 * from its GRAM until the next atomic_flush()/enable_vblank().
  		 */
 -		if (!sw_trig)
-+		if (!sw_trig && !decon->paused)
- 			decon_set_trigger(decon, true);
+-			decon_set_trigger(decon, true);
++		spin_lock_irqsave(&decon->trig_lock, flags);
++		if (!sw_trig && !decon->paused) {
++			bool keep = decon->vblank_enabled ||
++				    readl(decon->regs +
++					  DECON_SHADOW_REG_UPDATE_REQ);
++
++			decon_arm_trigger_locked(decon, keep);
++		}
++		spin_unlock_irqrestore(&decon->trig_lock, flags);
  		drm_crtc_handle_vblank(&decon->crtc->base);
  	}
-@@ -2021,6 +2065,32 @@ static int decon_timer_get(void *data, u64 *val)
+ 
+@@ -2021,6 +2120,38 @@ static int decon_timer_get(void *data, u64 *val)
  DEFINE_DEBUGFS_ATTRIBUTE(decon_timer_fops, decon_timer_get, decon_timer_set,
  			 "%llu\n");
  
 +static int decon_pause_set(void *data, u64 val)
 +{
 +	struct exynos9820_decon *decon = data;
++	unsigned long flags;
 +
 +	if (val) {
++		spin_lock_irqsave(&decon->trig_lock, flags);
 +		decon->paused = true;
 +		decon_set_trigger(decon, false);
++		decon->trig_armed = false;
++		spin_unlock_irqrestore(&decon->trig_lock, flags);
 +		msleep(25);
 +	} else {
++		spin_lock_irqsave(&decon->trig_lock, flags);
 +		decon->paused = false;
-+		decon_set_trigger(decon, true);
++		decon_arm_trigger_locked(decon, true);
++		spin_unlock_irqrestore(&decon->trig_lock, flags);
 +	}
 +	return 0;
 +}
@@ -445,7 +560,12 @@ index fb978a8f..2d3e5e1b 100644
  static int decon_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -2108,6 +2178,7 @@ static int decon_probe(struct platform_device *pdev)
+@@ -2104,10 +2235,12 @@ static int decon_probe(struct platform_device *pdev)
+ 	decon->te_irq = -ENOENT;
+ 
+ 	platform_set_drvdata(pdev, decon);
++	spin_lock_init(&decon->trig_lock);
+ 	decon->eint_base = devm_ioremap(dev, 0x10830000, 0x1000);
  	debugfs_create_file("decon_regs", 0444, NULL, decon, &decon_regs_fops);
  	debugfs_create_file("decon_kick", 0200, NULL, decon, &decon_kick_fops);
  	debugfs_create_file("decon_timer", 0600, NULL, decon, &decon_timer_fops);
@@ -453,6 +573,69 @@ index fb978a8f..2d3e5e1b 100644
  	ret = devm_pm_runtime_enable(dev);
  	if (ret)
  		return ret;
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_fb.c b/drivers/gpu/drm/exynos/exynos_drm_fb.c
+index ddd73e7f2..f8d63193f 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_fb.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_fb.c
+@@ -11,6 +11,7 @@
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_crtc.h>
++#include <drm/drm_damage_helper.h>
+ #include <drm/drm_framebuffer.h>
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_gem_framebuffer_helper.h>
+@@ -52,6 +53,7 @@ static int check_fb_gem_memory_type(struct drm_device *drm_dev,
+ static const struct drm_framebuffer_funcs exynos_drm_fb_funcs = {
+ 	.destroy	= drm_gem_fb_destroy,
+ 	.create_handle	= drm_gem_fb_create_handle,
++	.dirty		= drm_atomic_helper_dirtyfb,
+ };
+ 
+ struct drm_framebuffer *
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_fbdev.c b/drivers/gpu/drm/exynos/exynos_drm_fbdev.c
+index b0bd06979..e7c295404 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_fbdev.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_fbdev.c
+@@ -46,11 +46,15 @@ static void exynos_drm_fb_destroy(struct fb_info *info)
+ 	kfree(fb_helper);
+ }
+ 
++FB_GEN_DEFAULT_DEFERRED_DMAMEM_OPS(exynos_drm_fb,
++				   drm_fb_helper_damage_range,
++				   drm_fb_helper_damage_area);
++
+ static const struct fb_ops exynos_drm_fb_ops = {
+ 	.owner		= THIS_MODULE,
+-	__FB_DEFAULT_DMAMEM_OPS_RDWR,
++	__FB_DEFAULT_DEFERRED_OPS_RDWR(exynos_drm_fb),
+ 	DRM_FB_HELPER_DEFAULT_OPS,
+-	__FB_DEFAULT_DMAMEM_OPS_DRAW,
++	__FB_DEFAULT_DEFERRED_OPS_DRAW(exynos_drm_fb),
+ 	.fb_mmap        = exynos_drm_fb_mmap,
+ 	.fb_destroy	= exynos_drm_fb_destroy,
+ };
+@@ -79,7 +83,20 @@ static int exynos_drm_fbdev_update(struct drm_fb_helper *helper,
+ 	return 0;
+ }
+ 
++static int exynos_drm_fbdev_dirty(struct drm_fb_helper *helper,
++				  struct drm_clip_rect *clip)
++{
++	if (!(clip->x1 < clip->x2 && clip->y1 < clip->y2))
++		return 0;
++
++	if (helper->fb && helper->fb->funcs->dirty)
++		return helper->fb->funcs->dirty(helper->fb, NULL, 0, 0, clip, 1);
++
++	return 0;
++}
++
+ static const struct drm_fb_helper_funcs exynos_drm_fbdev_helper_funcs = {
++	.fb_dirty = exynos_drm_fbdev_dirty,
+ };
+ 
+ int exynos_drm_fbdev_driver_fbdev_probe(struct drm_fb_helper *helper,
 diff --git a/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c b/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c
 index 0e13bc04..0f73e2c1 100644
 --- a/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c
