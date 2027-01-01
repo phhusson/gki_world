@@ -279,3 +279,37 @@ Pass 12 (Windows qcpep inspection + pcie-qcom ACTIVE_ONLY ICC tag + qmp-pcie PHY
     - 20s blanked & unbound (ath12k_pci + nvme + UDC):
       apss: 155 -> 159 (Acc 216303863 -> 229691710, ~697 ms)
       cxsd: 0, aosd: 0, ddr: 0
+
+Pass 13 (deep audit + untether test + dwc3-qcom-legacy ACTIVE_ONLY discovery):
+  Audit while blanked (tethered):
+    - ZERO non-USB tag 7 (ALWAYS) interconnect votes remain anywhere on the SoC.
+    - Only other non-zero ICC votes: 240b{34,54,64}00.pmu (all tag 3 ACTIVE_ONLY).
+    - Enabled clocks remaining: LPASS_HW_DCODEC(6), LPASS_HW_MACRO(6),
+      fsgen(4), LPASS_CLK_ID_{WSA2,WSA,RX}_CORE_TX_MCLK(1), TX_CORE_MCLK(4),
+      pcie{4,6a}_pipe_clk (125 MHz) / pipediv2_clk (62.5 MHz),
+      gcc_usb30_sec_sleep_clk(1).
+    - qcom_stats/adsp: Count 189801, adsp_island: Count 0.
+    - Blanked + wifi/nvme unbound + adsp=offline + qcom_aoss prevent_*=0 (20s):
+      apss: 448 -> 566 (Acc 796874285 -> 1051890351, ~13.28s in APSS sleep!)
+      cdsp: 11 -> 11 (Acc 3469911640 -> 3854257954, ~20.02s asleep)
+      cxsd/aosd/ddr/ddr_stats LPM: all 0.
+  Physical untether test (45s blanked, wifi/nvme unbound, adsp=offline,
+  a8f8800.usb + a800000.usb power/control=auto):
+    - Even while PHYSICALLY UNPLUGGED for 45s, a8f8800.usb (dwc3-qcom-legacy)
+      and a800000.usb (dwc3) NEVER runtime-suspended (stayed active/active),
+      keeping gcc_usb30_sec_gdsc ON and the only remaining tag 7 (ALWAYS) vote
+      (240 MB/s avg / 700 MB/s peak) permanently active in the RPMh sleep set!
+    - apss: 529 -> 612, cxsd/aosd/ddr/ddr_stats LPM: all 0.
+  dwc3-qcom-legacy QCOM_ICC_TAG_ACTIVE_ONLY experiment (reverted):
+    - Confirmed a8f8800.usb binds to dwc3-qcom-legacy.c (not dwc3-qcom.c).
+    - Setting icc_path_ddr/icc_path_apps to QCOM_ICC_TAG_ACTIVE_ONLY dropped
+      a8f8800.usb from tag 7 to tag 3 (leaving ae00000.display-subsystem as the
+      only tag 7 vote on the SoC).
+    - However, at t=20s (even with display ON), the SoC immediately reset to
+      fastboot (missing pstore region) — proving usb-ddr cannot be dropped from
+      the RPMh sleep set while the USB DMA engine is active. Reverted both
+      dwc3-qcom.c and dwc3-qcom-legacy.c; rebuilt and booted clean image.
+  Next real fix:
+    - Make dwc3-qcom-legacy / dwc3 actually runtime-suspend and call
+      dwc3_qcom_interconnect_disable() when physically unplugged (instead of
+      dropping usb-ddr out of the sleep set while tethered/active).
