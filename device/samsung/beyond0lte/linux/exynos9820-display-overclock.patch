@@ -1,40 +1,194 @@
 From: The GKI World contributors
-Subject: [PATCH] drm/exynos9820: add display overclock D-PHY rows (up to 2.91 Gbps/lane), DSIM rate override, DECON pause, and live S6E3FA7 DCS debugfs
+Subject: [PATCH] drm/exynos9820: add seamless multi-Hz DRM modes (45-85 Hz), hardware D-PHY shadow PLL hopping, and overclock primitives
 
-Add the display overclocking primitives verified on Samsung Galaxy S10e
-(SM-G970F / beyond0lte, Exynos9820 + S6E3FA7 1080x2280 command-mode OLED):
+Add seamless full-width multi-Hz DRM modes (45/48/50/60/68/78/85 Hz),
+Exynos9820 hardware D-PHY shadow PLL frequency hopping, and display
+overclocking primitives verified on Samsung Galaxy S10e (SM-G970F /
+beyond0lte, Exynos9820 + S6E3FA7 1080x2280 command-mode OLED):
 
 - phy-exynos9820-dsim.c:
-  - Add vendor dsim_reg.c < 1500 Mbps timing rows (1176, 1248, 1300, 1397.5,
-    1488.5 Mbps/lane, PLL S=2, HSTX_CLK_SEL=1, SKEWCAL_EN=0).
-  - Add >= 1500 Mbps HS mode (PLL P=2, S=1, K=0 so F_hs = F_vco = 13*M Mbps,
-    HSTX_CLK_SEL=0 switching timing counters to HS byte-clock units, and
-    MC_DESKEW_CON0 SKEWCAL_EN=1 with skewcal_override module param) with rows
-    from 1508 up to 2912 Mbps/lane (up to 11.65 Gbps aggregate).
-  - Keep hs_prepare=8, hs_zero=15, hs_trail=7 for >= 1924 Mbps/lane (vendor's
-    >= 1920 Mbps jump to hs_prepare>=9 / hs_trail>=8 stalls the DSIM SFR TX
-    FIFO on S6E3FA7; keeping (8, 15, 7) runs with zero DSI errors up to
-    2704 Mbps/lane reliably and 2912 Mbps/lane peak, ~170 FPS uncompressed).
-  - Add /sys/kernel/debug/dphy_pll_sdw for live Exynos9820 hardware D-PHY
-    shadow PLL frequency hopping (DSIM_PHY_PLL_CON2 bit 15 USE_SDW,
-    PLL_CON8 PLL_STB_CNT, M/K).
-- samsung-dsim.c: add burst_clk_override and underrun_lp_ref_override module
-  parameters for testing higher DSI HS link rates without editing the DTB,
-  and /sys/kernel/debug/dsim_sdw_upd (DSIM_OPTION_SUITE 0x010C bit 0) to
-  latch D-PHY shadow PLL updates on the next LP-11 frame boundary.
-- exynos9820_drm_decon.c: add /sys/kernel/debug/decon_pause to temporarily
-  mask HW trigger re-arming during live DCS writes/reads, and fix Linux 6.18
-  of_graph_get_remote_node() + of_drm_find_bridge() lookup in decon_get_dsc().
-- panel-samsung-s6e3fa7-beyond0.c: add /sys/kernel/debug/s6e3fa7_dcs for live
-  DCS reads/writes (e.g. 0xFD[0] coarse RC oscillator bank latched via 0xFE[0]
-  bit 7 0xB0->0x30 for full-width 84.6-95 Hz overclocking).
+  - Add vendor dsim_reg.c < 1500 Mbps timing rows (1176-1488.5 Mbps/lane) and
+    >= 1500 Mbps HS mode (P=2, S=1, HSTX_CLK_SEL=0, SKEWCAL_EN=1, rows up to
+    2912 Mbps/lane keeping hs_prepare=8, hs_zero=15, hs_trail=7 above 1920 Mbps).
+  - Support live hardware shadow PLL updates via phy_configure() while powered
+    (DSIM_PHY_PLL_CON2 bit 15 USE_SDW, PLL_CON8 PLL_STB_CNT=900, M=120..270
+    spanning 780-1755 Mbps/lane on stock S=2 boot) plus /sys/kernel/debug/dphy_pll_sdw.
+- samsung-dsim.c / include/drm/bridge/samsung-dsim.h:
+  - Add seamless refresh-rate fastset in samsung_dsim_atomic_check() (clears
+    mode_changed on refresh-rate-only switches with identical geometry so DRM
+    skips panel disable/reset/enable).
+  - Add samsung_dsim_set_hs_clk_shadow() (latches shadow PLL via
+    DSIM_OPTION_SUITE 0x010C bit 0 across one frame boundary),
+    samsung_dsim_register_vrefresh_cb(), samsung_dsim_update_vrefresh(),
+    burst_clk_override/underrun_lp_ref_override params, and dsim_sdw_upd debugfs.
+- exynos9820_drm_decon.c:
+  - Trigger samsung_dsim_update_vrefresh() and drm_calc_timestamping_constants()
+    on vrefresh changes in decon_atomic_flush(), add /sys/kernel/debug/decon_pause,
+    and fix Linux 6.18 of_graph_get_remote_node() lookup in decon_get_dsc().
+- panel-samsung-s6e3fa7-beyond0.c:
+  - Expose 7 full-width 1080x2280 modes (60 preferred, 85, 78, 68, 50, 48, 45 Hz)
+    using 0xFD[0] coarse oscillator bank + 0xFE[0] bit-7 latch (and VFP=0x45 for
+    exact 50.01 Hz) with FFC frozen (0xC5[0]=0x08).
+  - Pair each mode with a DDR-self-refresh-optimal D-PHY rate (~27 Mbps/Hz,
+    below the ~28.5 Mbps/Hz S6E3FA7 GRAM write-FIFO limit: 1209/1300/1352/1625/
+    1755 Mbps) and order PLL vs oscillator changes by direction so burst_clk/f_OSC
+    never exceeds 28.5 during transitions.
+  - Add /sys/kernel/debug/s6e3fa7_dcs for live DCS testing.
 
 ---
+diff --git a/include/drm/bridge/samsung-dsim.h b/include/drm/bridge/samsung-dsim.h
+index 607732ab..957616a8 100644
+--- a/include/drm/bridge/samsung-dsim.h
++++ b/include/drm/bridge/samsung-dsim.h
+@@ -169,6 +169,10 @@ struct samsung_dsim {
+ 	const struct samsung_dsim_driver_data *driver_data;
+ 	const struct samsung_dsim_plat_data *plat_data;
+ 
++	int (*vrefresh_cb)(void *ctx, unsigned int vrefresh);
++	void *vrefresh_ctx;
++	unsigned int cur_vrefresh;
++
+ 	void *priv;
+ };
+ 
+@@ -177,5 +181,12 @@ extern void samsung_dsim_remove(struct platform_device *pdev);
+ extern const struct dev_pm_ops samsung_dsim_pm_ops;
+ 
+ const struct drm_dsc_config *samsung_dsim_get_dsc(struct drm_bridge *bridge);
++void samsung_dsim_register_vrefresh_cb(struct mipi_dsi_host *host,
++				       int (*cb)(void *ctx, unsigned int vrefresh),
++				       void *ctx);
++int samsung_dsim_set_hs_clk_shadow(struct mipi_dsi_host *host,
++				   unsigned long hs_clk_hz);
++void samsung_dsim_update_vrefresh(struct drm_bridge *bridge,
++				  unsigned int vrefresh);
+ 
+ #endif /* __SAMSUNG_DSIM__ */
 diff --git a/drivers/gpu/drm/bridge/samsung-dsim.c b/drivers/gpu/drm/bridge/samsung-dsim.c
-index 1111111..2222222 100644
+index 53713dea..3020f9d1 100644
 --- a/drivers/gpu/drm/bridge/samsung-dsim.c
 +++ b/drivers/gpu/drm/bridge/samsung-dsim.c
-@@ -2662,6 +2662,11 @@ static int samsung_dsim_of_read_u32(const struct device_node *np,
+@@ -2240,6 +2240,7 @@ static void samsung_dsim_atomic_disable(struct drm_bridge *bridge,
+ 	if (!keep_dsim)
+ 		samsung_dsim_set_display_enable(dsi, false);
+ 	dsi->state &= ~DSIM_STATE_VIDOUT_AVAILABLE;
++	dsi->cur_vrefresh = 0;
+ }
+ 
+ static void samsung_dsim_atomic_post_disable(struct drm_bridge *bridge,
+@@ -2362,6 +2363,34 @@ static int samsung_dsim_atomic_check(struct drm_bridge *bridge,
+ 		}
+ 	}
+ 
++	/*
++	 * Seamless refresh-rate switching (fastset): when the panel registers
++	 * a vrefresh callback and only the pixel clock / refresh rate changes
++	 * on an already-active CRTC with identical geometry, clear
++	 * mode_changed so DRM skips the disable/reset/enable blank cycle.
++	 */
++	if (dsi->vrefresh_cb && crtc_state->mode_changed &&
++	    !crtc_state->active_changed && !crtc_state->connectors_changed) {
++		const struct drm_crtc_state *old_crtc_state =
++			drm_atomic_get_old_crtc_state(crtc_state->state,
++						      crtc_state->crtc);
++		const struct drm_display_mode *om = &old_crtc_state->mode;
++		const struct drm_display_mode *nm = &crtc_state->mode;
++
++		if (old_crtc_state && old_crtc_state->active &&
++		    crtc_state->active &&
++		    om->hdisplay == nm->hdisplay &&
++		    om->vdisplay == nm->vdisplay &&
++		    om->hsync_start == nm->hsync_start &&
++		    om->hsync_end == nm->hsync_end &&
++		    om->htotal == nm->htotal &&
++		    om->vsync_start == nm->vsync_start &&
++		    om->vsync_end == nm->vsync_end &&
++		    om->vtotal == nm->vtotal) {
++			crtc_state->mode_changed = false;
++		}
++	}
++
+ 	return 0;
+ }
+ 
+@@ -2645,6 +2674,76 @@ const struct drm_dsc_config *samsung_dsim_get_dsc(struct drm_bridge *bridge)
+ }
+ EXPORT_SYMBOL_GPL(samsung_dsim_get_dsc);
+ 
++void samsung_dsim_register_vrefresh_cb(struct mipi_dsi_host *host,
++				       int (*cb)(void *ctx, unsigned int vrefresh),
++				       void *ctx)
++{
++	struct samsung_dsim *dsi = host_to_dsi(host);
++
++	dsi->vrefresh_cb = cb;
++	dsi->vrefresh_ctx = ctx;
++}
++EXPORT_SYMBOL_GPL(samsung_dsim_register_vrefresh_cb);
++
++int samsung_dsim_set_hs_clk_shadow(struct mipi_dsi_host *host,
++				   unsigned long hs_clk_hz)
++{
++	struct samsung_dsim *dsi = host_to_dsi(host);
++	union phy_configure_opts opts = {};
++	u32 reg;
++	int ret;
++
++	if (!dsi->driver_data->has_external_phy || !dsi->phy_powered)
++		return -ENODEV;
++
++	if (dsi->hs_clock == hs_clk_hz)
++		return 0;
++
++	opts.mipi_dphy.lanes = dsi->lanes;
++	opts.mipi_dphy.hs_clk_rate = hs_clk_hz;
++	ret = phy_configure(dsi->phy, &opts);
++	if (ret)
++		return ret;
++
++	reg = readl(dsi->reg_base + 0x010c);
++	writel(reg | BIT(0), dsi->reg_base + 0x010c);
++
++	/* Allow at least one frame boundary (>= 44.5 Hz = 22.5 ms) to latch */
++	msleep(25);
++
++	reg = readl(dsi->reg_base + 0x010c);
++	writel(reg & ~BIT(0), dsi->reg_base + 0x010c);
++
++	memset(&opts, 0, sizeof(opts));
++	opts.mipi_dphy.lanes = 0;
++	phy_configure(dsi->phy, &opts);
++
++	dsi->hs_clock = hs_clk_hz;
++	dev_info(dsi->dev, "dsim: shadow PLL hopped to %lu bps\n", hs_clk_hz);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(samsung_dsim_set_hs_clk_shadow);
++
++void samsung_dsim_update_vrefresh(struct drm_bridge *bridge,
++				  unsigned int vrefresh)
++{
++	struct samsung_dsim *dsi;
++	int ret;
++
++	if (!bridge || bridge->funcs != &samsung_dsim_bridge_funcs || !vrefresh)
++		return;
++
++	dsi = bridge_to_dsi(bridge);
++	if (!dsi->vrefresh_cb || vrefresh == dsi->cur_vrefresh ||
++	    !(dsi->state & DSIM_STATE_VIDOUT_AVAILABLE))
++		return;
++
++	ret = dsi->vrefresh_cb(dsi->vrefresh_ctx, vrefresh);
++	if (!ret)
++		dsi->cur_vrefresh = vrefresh;
++}
++EXPORT_SYMBOL_GPL(samsung_dsim_update_vrefresh);
++
+ static const struct mipi_dsi_host_ops samsung_dsim_ops = {
+ 	.attach = samsung_dsim_host_attach,
+ 	.detach = samsung_dsim_host_detach,
+@@ -2662,6 +2761,11 @@ static int samsung_dsim_of_read_u32(const struct device_node *np,
  	return ret;
  }
  
@@ -46,7 +200,7 @@ index 1111111..2222222 100644
  static int samsung_dsim_parse_dt(struct samsung_dsim *dsi)
  {
  	struct device *dev = dsi->dev;
-@@ -2687,6 +2692,8 @@ static int samsung_dsim_parse_dt(struct samsung_dsim *dsi)
+@@ -2687,6 +2791,8 @@ static int samsung_dsim_parse_dt(struct samsung_dsim *dsi)
  		dev_dbg(dev, "Using pixel clock for HS clock frequency\n");
  		dsi->burst_clk_rate = 0;
  	}
@@ -55,7 +209,7 @@ index 1111111..2222222 100644
  
  	ret = samsung_dsim_of_read_u32(node, "samsung,esc-clock-frequency",
  				       &dsi->esc_clk_rate, 0);
-@@ -2700,6 +2707,8 @@ static int samsung_dsim_parse_dt(struct samsung_dsim *dsi)
+@@ -2700,6 +2806,8 @@ static int samsung_dsim_parse_dt(struct samsung_dsim *dsi)
  	 * never completes the first frame.
  	 */
  	of_property_read_u32(node, "cmd_underrun_lp_ref", &dsi->underrun_lp_ref);
@@ -64,7 +218,7 @@ index 1111111..2222222 100644
  
  	endpoint = of_graph_get_endpoint_by_regs(node, 1, -1);
  	nr_lanes = of_property_count_u32_elems(endpoint, "data-lanes");
-@@ -2801,6 +2810,30 @@ static const struct file_operations dsim_hsclk_fops = {
+@@ -2792,6 +2900,30 @@ static const struct file_operations dsim_hsclk_fops = {
  	.llseek = noop_llseek,
  };
  
@@ -95,7 +249,7 @@ index 1111111..2222222 100644
  static int dsim_underrun_set(void *data, u64 val)
  {
  	struct samsung_dsim *dsi = data;
-@@ -2896,6 +2929,8 @@ int samsung_dsim_probe(struct platform_device *pdev)
+@@ -2888,6 +3020,8 @@ int samsung_dsim_probe(struct platform_device *pdev)
  	debugfs_create_file("dsim_hsclk", 0200, NULL, dsi, &dsim_hsclk_fops);
  	debugfs_create_file("dsim_underrun", 0600, NULL, dsi,
  			    &dsim_underrun_fops);
@@ -105,10 +259,10 @@ index 1111111..2222222 100644
  	pm_runtime_enable(dev);
  
 diff --git a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
-index 1111111..2222222 100644
+index fb978a8f..6df4c43a 100644
 --- a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
 +++ b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
-@@ -25,6 +25,7 @@
+@@ -26,6 +26,7 @@
  #include <linux/gpio/consumer.h>
  #include <linux/module.h>
  #include <linux/of.h>
@@ -124,7 +278,15 @@ index 1111111..2222222 100644
  	int irq;
  	int te_irq;
  	unsigned long te_count;
-@@ -1087,12 +1089,16 @@ static const struct drm_dsc_config *decon_get_dsc(struct exynos9820_decon *decon
+@@ -117,6 +119,7 @@ struct exynos9820_decon {
+ 
+ 	/* DSC encoders used for the attached panel, 0 when uncompressed */
+ 	unsigned int dsc_count;
++	unsigned int cur_vrefresh;
+ };
+ 
+ static bool keep_decon;
+@@ -1086,12 +1089,16 @@ static const struct drm_dsc_config *decon_get_dsc(struct exynos9820_decon *decon
  	struct drm_bridge *bridge;
  
  	if (!decon->bridge) {
@@ -143,7 +305,48 @@ index 1111111..2222222 100644
  
  		if (devm_add_action_or_reset(decon->dev, decon_put_bridge, bridge))
  			return NULL;
-@@ -1809,7 +1815,7 @@ static irqreturn_t decon_irq(int irq, void *data)
+@@ -1451,6 +1458,7 @@ static void decon_atomic_disable(struct exynos_drm_crtc *crtc)
+ 	disable_irq(decon->irq);
+ 	decon->enabled = false;
+ 	decon->started = false;
++	decon->cur_vrefresh = 0;
+ 
+ 	decon_stop(decon);
+ 	pm_runtime_put(decon->dev);
+@@ -1615,6 +1623,14 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
+ 
+ 		decon->started = true;
+ 		exynos_crtc_handle_event(crtc);
++		{
++			unsigned int vr = drm_mode_vrefresh(&crtc->base.state->mode);
++
++			if (vr && vr != decon->cur_vrefresh) {
++				decon->cur_vrefresh = vr;
++				samsung_dsim_update_vrefresh(decon->bridge, vr);
++			}
++		}
+ 		return;
+ 	}
+ 
+@@ -1655,6 +1671,17 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
+ 	}
+ 
+ 	exynos_crtc_handle_event(crtc);
++
++	{
++		unsigned int vr = drm_mode_vrefresh(&crtc->base.state->mode);
++
++		if (vr && vr != decon->cur_vrefresh) {
++			decon->cur_vrefresh = vr;
++			drm_calc_timestamping_constants(
++				&crtc->base, &crtc->base.state->adjusted_mode);
++			samsung_dsim_update_vrefresh(decon->bridge, vr);
++		}
++	}
+ }
+ 
+ static enum drm_mode_status decon_mode_valid(struct exynos_drm_crtc *crtc,
+@@ -1803,7 +1830,7 @@ static irqreturn_t decon_irq(int irq, void *data)
  		 * exactly one frame is sent after a takeover modeset).
  		 * In sw_trig mode the TE handler/kick owns re-arming.
  		 */
@@ -152,7 +355,7 @@ index 1111111..2222222 100644
  			decon_set_trigger(decon, true);
  		drm_crtc_handle_vblank(&decon->crtc->base);
  	}
-@@ -2027,6 +2033,32 @@ static int decon_timer_get(void *data, u64 *val)
+@@ -2021,6 +2048,32 @@ static int decon_timer_get(void *data, u64 *val)
  DEFINE_DEBUGFS_ATTRIBUTE(decon_timer_fops, decon_timer_get, decon_timer_set,
  			 "%llu\n");
  
@@ -185,7 +388,7 @@ index 1111111..2222222 100644
  static int decon_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -2114,6 +2145,7 @@ static int decon_probe(struct platform_device *pdev)
+@@ -2108,6 +2161,7 @@ static int decon_probe(struct platform_device *pdev)
  	debugfs_create_file("decon_regs", 0444, NULL, decon, &decon_regs_fops);
  	debugfs_create_file("decon_kick", 0200, NULL, decon, &decon_kick_fops);
  	debugfs_create_file("decon_timer", 0600, NULL, decon, &decon_timer_fops);
@@ -194,10 +397,10 @@ index 1111111..2222222 100644
  	if (ret)
  		return ret;
 diff --git a/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c b/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c
-index 1111111..2222222 100644
+index 0e13bc04..a8dcc657 100644
 --- a/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c
 +++ b/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c
-@@ -14,6 +14,7 @@
+@@ -13,6 +13,7 @@
   */
  
  #include <linux/backlight.h>
@@ -205,16 +408,247 @@ index 1111111..2222222 100644
  #include <linux/delay.h>
  #include <linux/gpio/consumer.h>
  #include <linux/gkiw_mark.h>
-@@ -43,6 +44,8 @@ struct s6e3fa7 {
+@@ -20,6 +21,7 @@
+ #include <linux/of.h>
+ #include <linux/regulator/consumer.h>
+ 
++#include <drm/bridge/samsung-dsim.h>
+ #include <drm/drm_mipi_dsi.h>
+ #include <drm/drm_modes.h>
+ #include <drm/drm_panel.h>
+@@ -43,6 +45,9 @@ struct s6e3fa7 {
  
  	/* A sysfs brightness write can race the panel being off. */
  	bool prepared;
++	unsigned int cur_vrefresh;
 +	struct dentry *dbg_dcs;
 +	char dbg_res[512];
  };
  
  /*
-@@ -387,6 +390,126 @@ static const struct backlight_ops s6e3fa7_bl_ops = {
+@@ -85,6 +90,8 @@ S6E3FA7_SEQ(seq_key1_on, 0x9f, 0xa5, 0xa5);
+ S6E3FA7_SEQ(seq_key1_off, 0x9f, 0x5a, 0x5a);
+ S6E3FA7_SEQ(seq_key2_on, 0xf0, 0x5a, 0x5a);
+ S6E3FA7_SEQ(seq_key2_off, 0xf0, 0xa5, 0xa5);
++S6E3FA7_SEQ(seq_key3_on, 0xfc, 0x5a, 0x5a);
++S6E3FA7_SEQ(seq_key3_off, 0xfc, 0xa5, 0xa5);
+ 
+ S6E3FA7_SEQ(seq_te_on, 0x35, 0x00);
+ S6E3FA7_SEQ(seq_err_fg, 0xed, 0x4c);
+@@ -279,6 +286,7 @@ static int s6e3fa7_unprepare(struct drm_panel *panel)
+ 	struct s6e3fa7 *priv = to_s6e3fa7(panel);
+ 
+ 	priv->prepared = false;
++	priv->cur_vrefresh = 0;
+ 
+ 	if (keep_panel)
+ 		return 0;
+@@ -340,26 +348,188 @@ static int s6e3fa7_disable(struct drm_panel *panel)
+ 	return 0;
+ }
+ 
++struct s6e3fa7_mode {
++	struct drm_display_mode mode;
++	u8 fd0;			/* 0xFD[0] coarse RC oscillator bank */
++	u8 vfp;			/* 0xF2[1] vertical front porch (stock 0x10) */
++	unsigned long hs_clk_hz;/* target S=2 shadow-PLL HS rate (~27 Mbps/Hz) */
++};
++
++#define S6E3FA7_TIMING(hz) \
++	.clock = (1080 + 2 + 2 + 2) * (2280 + 3 + 1 + 15) * (hz) / 1000, \
++	.hdisplay = 1080, \
++	.hsync_start = 1080 + 2, \
++	.hsync_end = 1080 + 2 + 2, \
++	.htotal = 1080 + 2 + 2 + 2, \
++	.vdisplay = 2280, \
++	.vsync_start = 2280 + 3, \
++	.vsync_end = 2280 + 3 + 1, \
++	.vtotal = 2280 + 3 + 1 + 15, \
++	.width_mm = 62, \
++	.height_mm = 132
++
++/*
++ * Verified full-width 1080x2280 modes (100% stock HTotal/VBP, zero X-shift).
++ * D-PHY rates target ~27 Mbps/Hz (safely below the ~28.5 Mbps/Hz S6E3FA7 GRAM
++ * write-FIFO limit) to maximize DDR self-refresh idle time between frames.
++ */
++static const struct s6e3fa7_mode s6e3fa7_modes[] = {
++	{
++		.mode = {
++			S6E3FA7_TIMING(60),
++			.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
++		},
++		.fd0 = 0x1c, .vfp = 0x10, .hs_clk_hz = 1625000000UL,
++	},
++	{
++		.mode = { S6E3FA7_TIMING(85), .type = DRM_MODE_TYPE_DRIVER },
++		.fd0 = 0x3f, .vfp = 0x10, .hs_clk_hz = 1755000000UL,
++	},
++	{
++		.mode = { S6E3FA7_TIMING(78), .type = DRM_MODE_TYPE_DRIVER },
++		.fd0 = 0x35, .vfp = 0x10, .hs_clk_hz = 1755000000UL,
++	},
++	{
++		.mode = { S6E3FA7_TIMING(68), .type = DRM_MODE_TYPE_DRIVER },
++		.fd0 = 0x1f, .vfp = 0x10, .hs_clk_hz = 1755000000UL,
++	},
++	{
++		.mode = { S6E3FA7_TIMING(50), .type = DRM_MODE_TYPE_DRIVER },
++		.fd0 = 0x18, .vfp = 0x45, .hs_clk_hz = 1352000000UL,
++	},
++	{
++		.mode = { S6E3FA7_TIMING(48), .type = DRM_MODE_TYPE_DRIVER },
++		.fd0 = 0x02, .vfp = 0x10, .hs_clk_hz = 1300000000UL,
++	},
++	{
++		.mode = { S6E3FA7_TIMING(45), .type = DRM_MODE_TYPE_DRIVER },
++		.fd0 = 0x00, .vfp = 0x10, .hs_clk_hz = 1209000000UL,
++	},
++};
++
++static int s6e3fa7_latch_osc(struct s6e3fa7 *priv, u8 fd0, u8 vfp)
++{
++	struct mipi_dsi_device *dsi = priv->dsi;
++	const u8 gpara0[2] = { 0xb0, 0x00 };
++	const u8 gpara1[2] = { 0xb0, 0x01 };
++	const u8 ffc_off[2] = { 0xc5, 0x08 };
++	const u8 vfp_cmd[2] = { 0xf2, vfp };
++	const u8 fd_cmd[2] = { 0xfd, fd0 };
++	const u8 fe_hi[2] = { 0xfe, 0xb0 };
++	const u8 fe_lo[2] = { 0xfe, 0x30 };
++	int ret;
++
++	ret = s6e3fa7_write(dsi, seq_key1_on, sizeof(seq_key1_on));
++	if (ret)
++		return ret;
++	ret = s6e3fa7_write(dsi, seq_key2_on, sizeof(seq_key2_on));
++	if (ret)
++		return ret;
++	ret = s6e3fa7_write(dsi, seq_key3_on, sizeof(seq_key3_on));
++	if (ret)
++		return ret;
++
++	/* Freeze FFC so fine-trim DAC stays locked at calibrated steps */
++	ret = s6e3fa7_write(dsi, gpara0, sizeof(gpara0));
++	if (!ret)
++		ret = s6e3fa7_write(dsi, ffc_off, sizeof(ffc_off));
++	if (!ret)
++		ret = s6e3fa7_write(dsi, gpara1, sizeof(gpara1));
++	if (!ret)
++		ret = s6e3fa7_write(dsi, vfp_cmd, sizeof(vfp_cmd));
++	if (!ret)
++		ret = s6e3fa7_write(dsi, gpara0, sizeof(gpara0));
++	if (!ret)
++		ret = s6e3fa7_write(dsi, fd_cmd, sizeof(fd_cmd));
++	if (!ret)
++		ret = s6e3fa7_write(dsi, gpara0, sizeof(gpara0));
++	if (!ret)
++		ret = s6e3fa7_write(dsi, fe_hi, sizeof(fe_hi));
++	if (!ret)
++		ret = s6e3fa7_write(dsi, gpara0, sizeof(gpara0));
++	if (!ret)
++		ret = s6e3fa7_write(dsi, fe_lo, sizeof(fe_lo));
++
++	s6e3fa7_write(dsi, seq_key3_off, sizeof(seq_key3_off));
++	s6e3fa7_write(dsi, seq_key2_off, sizeof(seq_key2_off));
++	s6e3fa7_write(dsi, seq_key1_off, sizeof(seq_key1_off));
++	return ret;
++}
++
++static int s6e3fa7_apply_vrefresh(void *ctx, unsigned int vrefresh)
++{
++	struct s6e3fa7 *priv = ctx;
++	const struct s6e3fa7_mode *m = NULL;
++	unsigned int i;
++	bool going_down;
++	int ret;
++
++	if (!priv->prepared)
++		return -ENODEV;
++
++	for (i = 0; i < ARRAY_SIZE(s6e3fa7_modes); i++) {
++		if (drm_mode_vrefresh(&s6e3fa7_modes[i].mode) == vrefresh) {
++			m = &s6e3fa7_modes[i];
++			break;
++		}
++	}
++	if (!m)
++		return -EINVAL;
++
++	going_down = priv->cur_vrefresh && vrefresh < priv->cur_vrefresh;
++
++	/*
++	 * Preserve burst_clk / f_OSC <= 28.5 Mbps/Hz during transitions:
++	 * going down -> lower D-PHY PLL first, then lower panel f_OSC;
++	 * going up   -> raise panel f_OSC first, then raise D-PHY PLL.
++	 */
++	if (going_down) {
++		ret = samsung_dsim_set_hs_clk_shadow(priv->dsi->host,
++						     m->hs_clk_hz);
++		if (ret)
++			return ret;
++		ret = s6e3fa7_latch_osc(priv, m->fd0, m->vfp);
++		if (ret)
++			return ret;
++	} else {
++		ret = s6e3fa7_latch_osc(priv, m->fd0, m->vfp);
++		if (ret)
++			return ret;
++		ret = samsung_dsim_set_hs_clk_shadow(priv->dsi->host,
++						     m->hs_clk_hz);
++		if (ret)
++			return ret;
++	}
++
++	priv->cur_vrefresh = vrefresh;
++	dev_info(&priv->dsi->dev,
++		 "panel: switched to %u Hz (fd0=%#02x vfp=%#02x hs=%lu Mbps)\n",
++		 vrefresh, m->fd0, m->vfp, m->hs_clk_hz / 1000000UL);
++	return 0;
++}
++
+ static int s6e3fa7_get_modes(struct drm_panel *panel,
+ 			     struct drm_connector *connector)
+ {
+-	/* 1080x2280 at 60 Hz, porches from the vendor's s6e3fa7_beyond0 node. */
+-	static const struct drm_display_mode mode = {
+-		.clock = (1080 + 2 + 2 + 2) * (2280 + 3 + 1 + 15) * 60 / 1000,
+-		.hdisplay = 1080,
+-		.hsync_start = 1080 + 2,
+-		.hsync_end = 1080 + 2 + 2,
+-		.htotal = 1080 + 2 + 2 + 2,
+-		.vdisplay = 2280,
+-		.vsync_start = 2280 + 3,
+-		.vsync_end = 2280 + 3 + 1,
+-		.vtotal = 2280 + 3 + 1 + 15,
+-		.width_mm = 62,
+-		.height_mm = 132,
+-		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+-	};
++	unsigned int i;
++	int count = 0;
++
++	for (i = 0; i < ARRAY_SIZE(s6e3fa7_modes); i++) {
++		struct drm_display_mode *mode;
++
++		mode = drm_mode_duplicate(connector->dev,
++					  &s6e3fa7_modes[i].mode);
++		if (!mode)
++			return -ENOMEM;
++
++		drm_mode_set_name(mode);
++		drm_mode_probed_add(connector, mode);
++		count++;
++	}
+ 
+-	return drm_connector_helper_get_modes_fixed(connector, &mode);
++	connector->display_info.width_mm = 62;
++	connector->display_info.height_mm = 132;
++	return count;
+ }
+ 
+ static const struct drm_panel_funcs s6e3fa7_panel_funcs = {
+@@ -383,6 +553,126 @@ static const struct backlight_ops s6e3fa7_bl_ops = {
  	.update_status = s6e3fa7_bl_update_status,
  };
  
@@ -341,27 +775,31 @@ index 1111111..2222222 100644
  static int s6e3fa7_probe(struct mipi_dsi_device *dsi)
  {
  	static const struct backlight_properties props = {
-@@ -466,6 +581,9 @@ static int s6e3fa7_probe(struct mipi_dsi_device *dsi)
+@@ -456,6 +746,12 @@ static int s6e3fa7_probe(struct mipi_dsi_device *dsi)
  		return dev_err_probe(dev, ret, "Failed to attach to DSI host\n");
  	}
  
++	samsung_dsim_register_vrefresh_cb(dsi->host, s6e3fa7_apply_vrefresh,
++					  priv);
++
 +	priv->dbg_dcs = debugfs_create_file("s6e3fa7_dcs", 0644, NULL, priv,
 +					    &s6e3fa7_dbg_dcs_fops);
 +
  	return 0;
  }
  
-@@ -474,6 +592,8 @@ static void s6e3fa7_remove(struct mipi_dsi_device *dsi)
+@@ -464,6 +760,9 @@ static void s6e3fa7_remove(struct mipi_dsi_device *dsi)
  	struct s6e3fa7 *priv = mipi_dsi_get_drvdata(dsi);
  	int ret;
  
 +	debugfs_remove(priv->dbg_dcs);
++	samsung_dsim_register_vrefresh_cb(dsi->host, NULL, NULL);
 +
  	ret = mipi_dsi_detach(dsi);
  	if (ret < 0)
  		dev_err(&dsi->dev, "Failed to detach from DSI host: %d\n", ret);
 diff --git a/drivers/phy/samsung/phy-exynos9820-dsim.c b/drivers/phy/samsung/phy-exynos9820-dsim.c
-index 7eea9dd..462f13c 100644
+index 7eea9dd5..1fd897c6 100644
 --- a/drivers/phy/samsung/phy-exynos9820-dsim.c
 +++ b/drivers/phy/samsung/phy-exynos9820-dsim.c
 @@ -20,6 +20,7 @@
@@ -380,7 +818,7 @@ index 7eea9dd..462f13c 100644
  
  #define DSIM_PHY_BIAS_CON(i)			(0x0000 + 4 * (i))
  
-@@ -66,6 +68,7 @@
+@@ -71,6 +73,7 @@
  #define DSIM_PHY_PMS_K(x)			(((x) & 0xffff) << 0)
  #define DSIM_PHY_PMS_K_MASK			(0xffff << 0)
  #define DSIM_PHY_PLL_CON2			DSIM_PHY_PLL_CON(2)
@@ -388,7 +826,7 @@ index 7eea9dd..462f13c 100644
  #define DSIM_PHY_PMS_M(x)			(((x) & 0x3ff) << 0)
  #define DSIM_PHY_PMS_M_MASK			(0x3ff << 0)
  #define DSIM_PHY_PLL_CON3			DSIM_PHY_PLL_CON(3)
-@@ -80,6 +83,9 @@
+@@ -86,6 +89,9 @@
  #define DSIM_PHY_PLL_CON7			DSIM_PHY_PLL_CON(7)
  #define DSIM_PHY_PLL_LOCK_CNT(x)		(((x) & 0xffff) << 0)
  #define DSIM_PHY_PLL_LOCK_CNT_MASK		(0xffff << 0)
@@ -407,7 +845,7 @@ index 7eea9dd..462f13c 100644
  
  #define DSIM_PHY_MD_GNR_CON(n, i)		(0x0400 + 0x100 * (n) + 4 * (i))
  #define DSIM_PHY_MD_ANA_CON(n, i)		(0x0408 + 0x100 * (n) + 4 * (i))
-@@ -196,8 +198,278 @@ static const struct exynos9820_dsim_phy_timing exynos9820_dsim_phy_timings[] = {
+@@ -196,8 +204,278 @@ static const struct exynos9820_dsim_phy_timing exynos9820_dsim_phy_timings[] = {
  		.ulps_exit = 0x1a9,
  		.pll_p = 2, .pll_m = 176, .pll_s = 2, .pll_k = 0xd89e,
  	},
@@ -686,7 +1124,7 @@ index 7eea9dd..462f13c 100644
  /* Dithering parameters, taken from the vendor device tree property. */
  #define EXYNOS9820_DSIM_PHY_DITHER_MFR	13
  #define EXYNOS9820_DSIM_PHY_DITHER_MRR	3
-@@ -335,23 +607,35 @@ static void exynos9820_dsim_phy_const_blocks(struct exynos9820_dsim_phy *phy)
+@@ -335,23 +613,35 @@ static void exynos9820_dsim_phy_const_blocks(struct exynos9820_dsim_phy *phy)
  static void exynos9820_dsim_phy_set_timing(struct exynos9820_dsim_phy *phy)
  {
  	const struct exynos9820_dsim_phy_timing *t = phy->timing;
@@ -728,7 +1166,7 @@ index 7eea9dd..462f13c 100644
  	exynos9820_dsim_phy_update(phy, DSIM_PHY_MC_TIME_CON1,
  				   DSIM_PHY_TCLK_PREPARE(t->clk_prepare) |
  				   DSIM_PHY_TCLK_ZERO(t->clk_zero), 0xffff);
-@@ -367,8 +651,7 @@ static void exynos9820_dsim_phy_set_timing(struct exynos9820_dsim_phy *phy)
+@@ -367,8 +657,7 @@ static void exynos9820_dsim_phy_set_timing(struct exynos9820_dsim_phy *phy)
  					   DSIM_PHY_ULPS_EXIT(t->ulps_exit),
  					   0x3ff);
  		exynos9820_dsim_phy_update(phy, DSIM_PHY_MD_TIME_CON0(i),
@@ -738,7 +1176,55 @@ index 7eea9dd..462f13c 100644
  					   DSIM_PHY_HSTX_CLK_SEL | (0xff << 4));
  		exynos9820_dsim_phy_update(phy, DSIM_PHY_MD_TIME_CON1(i),
  					   DSIM_PHY_THS_PREPARE(t->hs_prepare) |
-@@ -645,6 +934,102 @@ static const struct phy_ops exynos9820_dsim_phy_ops = {
+@@ -450,14 +739,40 @@ static int exynos9820_dsim_phy_configure(struct phy *_phy,
+ 	unsigned int i;
+ 	int ret;
+ 
+-	/*
+-	 * The registers below are written from .power_on, so a
+-	 * configuration accepted while the PHY is running would be
+-	 * stored and never reach the hardware.
+-	 */
+ 	if (phy->powered) {
+-		dev_err(phy->dev, "already powered, cannot reconfigure\n");
+-		return -EBUSY;
++		u32 m, k = 0;
++
++		if (cfg->lanes == 0) {
++			exynos9820_dsim_phy_update(phy, DSIM_PHY_PLL_CON2, 0,
++						   DSIM_PHY_PLL_CON2_USE_SDW);
++			return 0;
++		}
++		if (cfg->hs_clk_rate < 780000000UL ||
++		    cfg->hs_clk_rate > 1755000000UL)
++			return -EINVAL;
++
++		if (cfg->hs_clk_rate == 1143000000UL) {
++			m = 176;
++			k = 0xd89e;
++		} else {
++			m = clamp_t(u32,
++				    DIV_ROUND_CLOSEST(cfg->hs_clk_rate,
++						      6500000UL),
++				    120, 270);
++		}
++		exynos9820_dsim_phy_update(phy, DSIM_PHY_PLL_CON2,
++					   DSIM_PHY_PLL_CON2_USE_SDW,
++					   DSIM_PHY_PLL_CON2_USE_SDW);
++		exynos9820_dsim_phy_update(phy, DSIM_PHY_PLL_CON8,
++					   DSIM_PHY_PLL_STB_CNT(900),
++					   DSIM_PHY_PLL_STB_CNT_MASK);
++		exynos9820_dsim_phy_update(phy, DSIM_PHY_PLL_CON2,
++					   DSIM_PHY_PMS_M(m),
++					   DSIM_PHY_PMS_M_MASK);
++		exynos9820_dsim_phy_update(phy, DSIM_PHY_PLL_CON1,
++					   DSIM_PHY_PMS_K(k),
++					   DSIM_PHY_PMS_K_MASK);
++		return 0;
+ 	}
+ 
+ 	ret = exynos9820_dsim_phy_validate(_phy, PHY_MODE_MIPI_DPHY, 0, opts);
+@@ -664,6 +979,102 @@ static const struct phy_ops exynos9820_dsim_phy_ops = {
  	.owner = THIS_MODULE,
  };
  
@@ -841,7 +1327,7 @@ index 7eea9dd..462f13c 100644
  static int exynos9820_dsim_phy_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -699,6 +1084,8 @@ static int exynos9820_dsim_phy_probe(struct platform_device *pdev)
+@@ -719,6 +1130,8 @@ static int exynos9820_dsim_phy_probe(struct platform_device *pdev)
  	phy_set_drvdata(generic_phy, phy);
  	platform_set_drvdata(pdev, phy);
  
