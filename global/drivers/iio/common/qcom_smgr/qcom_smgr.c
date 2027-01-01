@@ -645,11 +645,10 @@ static int smgr_thread(void *data)
 		ret = kernel_recvmsg(smgr->sock, &msg, &iv, 1,
 				     SNS_SMGR_RX_BUF_SIZE, MSG_DONTWAIT);
 		if (ret == -EAGAIN || ret == -EWOULDBLOCK) {
-			wait_event_interruptible_timeout(
+			wait_event_interruptible(
 				*sk_sleep(smgr->sock->sk),
 				!skb_queue_empty(&smgr->sock->sk->sk_receive_queue) ||
-				kthread_should_stop(),
-				msecs_to_jiffies(50));
+				kthread_should_stop());
 			continue;
 		}
 		if (ret == -ERESTARTSYS)
