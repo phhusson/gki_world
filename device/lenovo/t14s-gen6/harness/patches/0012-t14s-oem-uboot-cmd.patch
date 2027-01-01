@@ -1,0 +1,399 @@
+diff --git a/drivers/fastboot/fb_command.c b/drivers/fastboot/fb_command.c
+index 63b0f570..11c2820f 100644
+--- a/drivers/fastboot/fb_command.c
++++ b/drivers/fastboot/fb_command.c
+@@ -13,11 +13,15 @@
+ #include <fb_mmc.h>
+ #include <fb_nand.h>
+ #include <fb_spi_flash.h>
++#include <fs.h>
++#include <mapmem.h>
+ #include <memalign.h>
+ #include <part.h>
+ #include <stdlib.h>
++#include <usb.h>
+ #include <video_console.h>
+ #include <vsprintf.h>
++#include <linux/ctype.h>
+ #include <linux/printk.h>
+ #if CONFIG_IS_ENABLED(FASTBOOT_CMD_FLASHING)
+ #include <avb_verify.h>
+@@ -56,6 +60,12 @@ static void oem_partconf(char *, char *);
+ static void oem_bootbus(char *, char *);
+ static void oem_console(char *, char *);
+ static void oem_board(char *, char *);
++static void oem_uboot_cmd(char *, char *);
++static void oem_uboot_cmd_next(char *);
++#if CONFIG_IS_ENABLED(FASTBOOT_CMD_OEM_PSTORE)
++static void oem_pstore(char *, char *);
++static void oem_pstore_next(char *response);
++#endif
+ static void run_ucmd(char *, char *);
+ static void run_acmd(char *, char *);
+ #if CONFIG_IS_ENABLED(FASTBOOT_CMD_FLASHING)
+@@ -188,6 +198,14 @@ static const struct fastboot_command commands[FASTBOOT_COMMAND_COUNT] = {
+ 		.command = "oem board",
+ 		.dispatch = CONFIG_IS_ENABLED(FASTBOOT_OEM_BOARD, (oem_board), (NULL))
+ 	},
++	[FASTBOOT_COMMAND_OEM_UBOOT_CMD] = {
++		.command = "oem uboot-cmd",
++		.dispatch = oem_uboot_cmd
++	},
++	[FASTBOOT_COMMAND_OEM_PSTORE] = {
++		.command = "oem pstore",
++		.dispatch = CONFIG_IS_ENABLED(FASTBOOT_CMD_OEM_PSTORE, (oem_pstore), (NULL))
++	},
+ 	[FASTBOOT_COMMAND_UCMD] = {
+ 		.command = "UCmd",
+ 		.dispatch = CONFIG_IS_ENABLED(FASTBOOT_UUU_SUPPORT, (run_ucmd), (NULL))
+@@ -273,6 +291,15 @@ void fastboot_multiresponse(int cmd, char *response)
+ 			break;
+ 		}
+ 		fallthrough;
++	case FASTBOOT_COMMAND_OEM_UBOOT_CMD:
++		oem_uboot_cmd_next(response);
++		break;
++	case FASTBOOT_COMMAND_OEM_PSTORE:
++		if (CONFIG_IS_ENABLED(FASTBOOT_CMD_OEM_PSTORE)) {
++			oem_pstore_next(response);
++			break;
++		}
++		fallthrough;
+ 	default:
+ 		fastboot_fail("Unknown multiresponse command", response);
+ 		break;
+@@ -456,11 +483,143 @@ void fastboot_data_complete(char *response)
+  * Writes the previously downloaded image to the partition indicated by
+  * cmd_parameter. Writes to response.
+  */
++
++static bool fastboot_fs_flash_write(const char *cmd, void *download_buffer,
++				    u32 download_bytes, char *response)
++{
++#if CONFIG_IS_ENABLED(FAT_WRITE) || CONFIG_IS_ENABLED(EXT4_WRITE)
++	const char *ifname, *p, *dev_start, *part_start, *colon;
++	char devpart[64], path[128], subdir[128];
++	char sep;
++	bool part_is_num = true;
++	size_t dev_len, part_len, path_len;
++	loff_t actwrite = 0;
++	int ret;
++
++	if (!cmd)
++		return false;
++
++	if (!strncmp(cmd, "usb", 3)) {
++		ifname = "usb";
++		p = cmd + 3;
++	} else if (!strncmp(cmd, "mmc", 3)) {
++		ifname = "mmc";
++		p = cmd + 3;
++	} else if (!strncmp(cmd, "scsi", 4)) {
++		ifname = "scsi";
++		p = cmd + 4;
++	} else {
++		return false;
++	}
++
++	dev_start = p;
++	while (isdigit((unsigned char)*p))
++		p++;
++	dev_len = p - dev_start;
++	if (!dev_len || (*p != ':' && *p != '#'))
++		return false;
++
++	sep = *p++;
++	part_start = p;
++	colon = strchr(part_start, ':');
++	if (!colon || colon == part_start)
++		return false;
++
++	part_len = colon - part_start;
++	for (p = part_start; p < colon; p++) {
++		if (!isdigit((unsigned char)*p)) {
++			part_is_num = false;
++			break;
++		}
++	}
++
++	p = colon + 1;
++	while (*p == '/')
++		p++;
++	if (!*p) {
++		fastboot_fail("empty filesystem path", response);
++		return true;
++	}
++
++	if (dev_len + 1 + part_len >= sizeof(devpart)) {
++		fastboot_fail("device:part too long", response);
++		return true;
++	}
++	snprintf(devpart, sizeof(devpart), "%.*s%c%.*s",
++		 (int)dev_len, dev_start,
++		 (sep == '#' && part_is_num) ? ':' : sep,
++		 (int)part_len, part_start);
++
++	path_len = strlen(p);
++	if (path_len + 2 > sizeof(path) || p[path_len - 1] == '/') {
++		fastboot_fail("invalid filesystem path", response);
++		return true;
++	}
++	snprintf(path, sizeof(path), "/%s", p);
++
++	if (!strcmp(ifname, "usb") && !usb_started) {
++		if (run_command("usb start", 0)) {
++			fastboot_fail("usb start failed", response);
++			return true;
++		}
++	}
++
++	for (p = path + 1; *p; p++) {
++		if (*p != '/')
++			continue;
++		snprintf(subdir, sizeof(subdir), "%.*s", (int)(p - path), path);
++		if (fs_set_blk_dev(ifname, devpart, FS_TYPE_ANY)) {
++			fastboot_fail("cannot mount filesystem", response);
++			return true;
++		}
++		if (!fs_exists(subdir)) {
++			if (fs_set_blk_dev(ifname, devpart, FS_TYPE_ANY)) {
++				fastboot_fail("cannot mount filesystem", response);
++				return true;
++			}
++			ret = fs_mkdir(subdir);
++			if (ret && ret != -EEXIST) {
++				printf("gkiw: fastboot flash mkdir %s failed (%d)\n",
++				       subdir, ret);
++				fastboot_fail("mkdir failed", response);
++				return true;
++			}
++		}
++	}
++
++	if (fs_set_blk_dev(ifname, devpart, FS_TYPE_ANY)) {
++		fastboot_fail("cannot mount filesystem", response);
++		return true;
++	}
++
++	ret = fs_write(path, map_to_sysmem(download_buffer), 0,
++		       download_bytes, &actwrite);
++	if (ret < 0 || actwrite != download_bytes) {
++		printf("gkiw: fastboot flash %s %s:%s failed (ret=%d written=%llu/%u)\n",
++		       ifname, devpart, path, ret,
++		       (unsigned long long)actwrite, download_bytes);
++		fastboot_fail("filesystem write failed", response);
++		return true;
++	}
++
++	printf("gkiw: fastboot flash %s %s:%s (%u bytes)\n",
++	       ifname, devpart, path, download_bytes);
++	fastboot_okay(NULL, response);
++	return true;
++#else
++	return false;
++#endif
++}
++
+ static void __maybe_unused flash(char *cmd_parameter, char *response)
+ {
+ 	if (flashing_refuse_if_locked(response))
+ 		return;
+ 
++	if (fastboot_fs_flash_write(cmd_parameter, fastboot_buf_addr,
++				    image_size, response))
++		return;
++
+ 	if (CONFIG_IS_ENABLED(FASTBOOT_FLASH_BLOCK))
+ 		fastboot_block_flash_write(cmd_parameter, fastboot_buf_addr,
+ 					   image_size, response);
+@@ -741,6 +900,162 @@ static void __maybe_unused oem_board(char *cmd_parameter, char *response)
+ 	fastboot_oem_board(cmd_parameter, (void *)fastboot_buf_addr, image_size, response);
+ }
+ 
++
++#define UBOOT_CMD_OUT_SIZE	16384
++#define UBOOT_CMD_CHUNK		58
++
++static char uboot_cmd_out[UBOOT_CMD_OUT_SIZE];
++static size_t uboot_cmd_len;
++static size_t uboot_cmd_off;
++static bool uboot_cmd_active;
++
++static void oem_uboot_cmd(char *cmd_parameter, char *response)
++{
++	char cmd[160];
++	char line[128];
++	size_t len = 0;
++	int n, i;
++
++	if (!cmd_parameter || !*cmd_parameter) {
++		fastboot_fail("missing command", response);
++		return;
++	}
++
++	snprintf(cmd, sizeof(cmd), "%s", cmd_parameter);
++
++	console_record_reset();
++	run_command(cmd, 0);
++
++	uboot_cmd_out[0] = '\0';
++	while (!console_record_isempty()) {
++		n = console_record_readline(line, sizeof(line));
++		if (n <= 0)
++			break;
++		while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
++			line[--n] = '\0';
++		if (!n)
++			continue;
++		if (len && len + 1 < sizeof(uboot_cmd_out))
++			uboot_cmd_out[len++] = '|';
++		for (i = 0; i < n && len + 1 < sizeof(uboot_cmd_out); i++) {
++			unsigned char c = line[i];
++
++			uboot_cmd_out[len++] = (c >= 0x20 && c < 0x7f) ? c : '.';
++		}
++		uboot_cmd_out[len] = '\0';
++	}
++	if (!len)
++		strcpy(uboot_cmd_out, "ok");
++
++	uboot_cmd_len = strlen(uboot_cmd_out);
++	uboot_cmd_off = 0;
++	uboot_cmd_active = true;
++	fastboot_response(FASTBOOT_MULTIRESPONSE_START, response, NULL);
++}
++
++static void oem_uboot_cmd_next(char *response)
++{
++	size_t n;
++
++	if (!uboot_cmd_active || uboot_cmd_off >= uboot_cmd_len) {
++		uboot_cmd_active = false;
++		fastboot_okay(NULL, response);
++		return;
++	}
++
++	n = uboot_cmd_len - uboot_cmd_off;
++	if (n > UBOOT_CMD_CHUNK)
++		n = UBOOT_CMD_CHUNK;
++
++	fastboot_response("INFO", response, "%.*s", (int)n,
++			  uboot_cmd_out + uboot_cmd_off);
++	uboot_cmd_off += n;
++}
++
++#if CONFIG_IS_ENABLED(FASTBOOT_CMD_OEM_PSTORE)
++#define GKIW_PSTORE_CHUNK	24
++
++static ulong gkiw_pstore_addr;
++static ulong gkiw_pstore_size;
++static ulong gkiw_pstore_offset;
++static bool gkiw_pstore_active;
++
++/**
++ * oem_pstore() - Start streaming a RAM region to the host
++ *
++ * @cmd_parameter: "<addr>:<size>" in hex
++ * @response: Pointer to fastboot response buffer
++ *
++ * The actual data is sent by oem_pstore_next(), which the fastboot
++ * multiresponse machinery calls until the region is exhausted.
++ */
++static void oem_pstore(char *cmd_parameter, char *response)
++{
++	char *end;
++	ulong addr, size;
++
++	if (!cmd_parameter) {
++		fastboot_fail("missing pstore region", response);
++		return;
++	}
++
++	addr = hextoul(cmd_parameter, &end);
++	if (end == cmd_parameter || *end != ':') {
++		fastboot_fail("expected oem pstore:<addr>:<size>", response);
++		return;
++	}
++
++	size = hextoul(end + 1, NULL);
++	if (!size) {
++		fastboot_fail("empty pstore region", response);
++		return;
++	}
++
++	gkiw_pstore_addr = addr;
++	gkiw_pstore_size = size;
++	gkiw_pstore_offset = 0;
++	gkiw_pstore_active = true;
++
++	fastboot_response(FASTBOOT_MULTIRESPONSE_START, response, NULL);
++}
++
++/**
++ * oem_pstore_next() - Send the next chunk of the pstore region
++ *
++ * @response: Pointer to fastboot response buffer
++ */
++static void oem_pstore_next(char *response)
++{
++	const u8 *base;
++	char hex[2 * GKIW_PSTORE_CHUNK + 1];
++	ulong n, i;
++
++	if (!gkiw_pstore_active) {
++		fastboot_fail("no pstore request", response);
++		return;
++	}
++
++	n = gkiw_pstore_size - gkiw_pstore_offset;
++	if (n > GKIW_PSTORE_CHUNK)
++		n = GKIW_PSTORE_CHUNK;
++
++	if (!n) {
++		gkiw_pstore_active = false;
++		fastboot_okay(NULL, response);
++		return;
++	}
++
++	base = (const u8 *)gkiw_pstore_addr + gkiw_pstore_offset;
++	for (i = 0; i < n; i++)
++		sprintf(hex + 2 * i, "%02x", base[i]);
++	hex[2 * n] = '\0';
++
++	fastboot_response("INFO", response, "%08lx:%s",
++			  gkiw_pstore_offset, hex);
++	gkiw_pstore_offset += n;
++}
++#endif
++
+ #if CONFIG_IS_ENABLED(FASTBOOT_CMD_FLASHING)
+ /**
+  * flashing_flash_dev() - block device of the fastboot flash back end
+diff --git a/include/fastboot.h b/include/fastboot.h
+index f3aa6fcc..acd0eba3 100644
+--- a/include/fastboot.h
++++ b/include/fastboot.h
+@@ -51,6 +51,8 @@ enum {
+ 	FASTBOOT_COMMAND_OEM_RUN,
+ 	FASTBOOT_COMMAND_OEM_CONSOLE,
+ 	FASTBOOT_COMMAND_OEM_BOARD,
++	FASTBOOT_COMMAND_OEM_PSTORE,
++	FASTBOOT_COMMAND_OEM_UBOOT_CMD,
+ 	FASTBOOT_COMMAND_ACMD,
+ 	FASTBOOT_COMMAND_UCMD,
+ 	FASTBOOT_COMMAND_FLASHING_LOCK,
+@@ -161,6 +163,14 @@ int fastboot_usb_run(int controller_index, void *buf_addr, u32 buf_size);
+  */
+ void fastboot_boot(void);
+ 
++/**
++ * fastboot_preboot() - Hook called immediately before booting a downloaded image
++ *
++ * Boards may implement this to arm a watchdog or perform other last-minute
++ * setup. The default implementation does nothing.
++ */
++void fastboot_preboot(void);
++
+ /**
+  * fastboot_handle_boot() - Shared implementation of system reaction to
+  * fastboot commands

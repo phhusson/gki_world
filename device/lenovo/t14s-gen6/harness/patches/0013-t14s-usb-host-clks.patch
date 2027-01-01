@@ -1,0 +1,126 @@
+diff --git a/drivers/clk/qcom/clock-x1e80100.c b/drivers/clk/qcom/clock-x1e80100.c
+index bed3b2b8..0564fc0b 100644
+--- a/drivers/clk/qcom/clock-x1e80100.c
++++ b/drivers/clk/qcom/clock-x1e80100.c
+@@ -88,6 +88,30 @@ static ulong x1e80100_set_rate(struct clk *clk, ulong rate)
+ 	case GCC_USB30_PRIM_MOCK_UTMI_CLK:
+ 		clk_rcg_set_rate(priv->base, 0x39044, 0, 0);
+ 		return TCXO_DIV2_RATE;
++	case GCC_USB30_SEC_MASTER_CLK:
++		freq = qcom_find_freq(ftbl_gcc_usb30_prim_master_clk_src, rate);
++		clk_rcg_set_rate_mnd(priv->base, 0xa102c,
++				     freq->pre_div, freq->m, freq->n, freq->src, 8);
++		return freq->freq;
++	case GCC_USB30_SEC_MOCK_UTMI_CLK:
++		clk_rcg_set_rate(priv->base, 0xa1044, 0, 0);
++		return TCXO_DIV2_RATE;
++	case GCC_USB20_MASTER_CLK:
++		freq = qcom_find_freq(ftbl_gcc_usb30_prim_master_clk_src, rate);
++		clk_rcg_set_rate_mnd(priv->base, 0x2902c,
++				     freq->pre_div, freq->m, freq->n, freq->src, 8);
++		return freq->freq;
++	case GCC_USB20_MOCK_UTMI_CLK:
++		clk_rcg_set_rate(priv->base, 0x29158, 0, 0);
++		return TCXO_DIV2_RATE;
++	case GCC_USB30_MP_MASTER_CLK:
++		freq = qcom_find_freq(ftbl_gcc_usb30_prim_master_clk_src, rate);
++		clk_rcg_set_rate_mnd(priv->base, 0x1702c,
++				     freq->pre_div, freq->m, freq->n, freq->src, 8);
++		return freq->freq;
++	case GCC_USB30_MP_MOCK_UTMI_CLK:
++		clk_rcg_set_rate(priv->base, 0x17158, 0, 0);
++		return TCXO_DIV2_RATE;
+ 	case GCC_PCIE_4_AUX_CLK:
+ 		freq = qcom_find_freq(ftbl_gcc_pcie_0_aux_clk_src, rate);
+ 		clk_rcg_set_rate_mnd(priv->base, 0x6b080,
+@@ -159,7 +183,89 @@ static int x1e80100_enable(struct clk *clk)
+ 	switch (clk->id) {
+ 	case GCC_AGGRE_USB3_PRIM_AXI_CLK:
+ 		qcom_gate_clk_en(priv, GCC_USB30_PRIM_MASTER_CLK);
+-		fallthrough;
++		qcom_gate_clk_en(priv, GCC_USB3_PRIM_PHY_AUX_CLK);
++		qcom_gate_clk_en(priv, GCC_USB3_PRIM_PHY_COM_AUX_CLK);
++		setbits_le32(priv->base + 0x39090, BIT(0));
++		return 0;
++	case GCC_AGGRE_USB_NOC_AXI_CLK:
++		setbits_le32(priv->base + 0x2d034, BIT(0));
++		return 0;
++	case GCC_CFG_NOC_USB_ANOC_NORTH_AHB_CLK:
++		setbits_le32(priv->base + 0x52028, BIT(23));
++		return 0;
++	case GCC_CFG_NOC_USB_ANOC_SOUTH_AHB_CLK:
++		setbits_le32(priv->base + 0x52018, BIT(7));
++		return 0;
++	case GCC_SYS_NOC_USB_AXI_CLK:
++		setbits_le32(priv->base + 0x2d014, BIT(0));
++		return 0;
++	case GCC_CFG_NOC_USB3_SEC_AXI_CLK:
++		setbits_le32(priv->base + 0xa108c, BIT(0));
++		return 0;
++	case GCC_USB30_SEC_MASTER_CLK:
++		setbits_le32(priv->base + 0xa1060, BIT(0));
++		setbits_le32(priv->base + 0xa1064, BIT(0));
++		setbits_le32(priv->base + 0xa1018, BIT(0));
++		return 0;
++	case GCC_AGGRE_USB3_SEC_AXI_CLK:
++		setbits_le32(priv->base + 0xa1060, BIT(0));
++		setbits_le32(priv->base + 0xa1064, BIT(0));
++		setbits_le32(priv->base + 0xa1018, BIT(0));
++		setbits_le32(priv->base + 0xa1090, BIT(0));
++		return 0;
++	case GCC_USB30_SEC_SLEEP_CLK:
++		setbits_le32(priv->base + 0xa1024, BIT(0));
++		return 0;
++	case GCC_USB30_SEC_MOCK_UTMI_CLK:
++		setbits_le32(priv->base + 0xa1028, BIT(0));
++		return 0;
++	case GCC_CFG_NOC_USB2_PRIM_AXI_CLK:
++		setbits_le32(priv->base + 0x29288, BIT(0));
++		return 0;
++	case GCC_AGGRE_USB2_PRIM_AXI_CLK:
++		setbits_le32(priv->base + 0x2928c, BIT(0));
++		return 0;
++	case GCC_USB20_MASTER_CLK:
++		setbits_le32(priv->base + 0x29018, BIT(0));
++		return 0;
++	case GCC_USB20_SLEEP_CLK:
++		setbits_le32(priv->base + 0x29024, BIT(0));
++		return 0;
++	case GCC_USB20_MOCK_UTMI_CLK:
++		setbits_le32(priv->base + 0x29028, BIT(0));
++		return 0;
++	case GCC_CFG_NOC_USB3_MP_AXI_CLK:
++		setbits_le32(priv->base + 0x173cc, BIT(0));
++		return 0;
++	case GCC_AGGRE_USB3_MP_AXI_CLK:
++		setbits_le32(priv->base + 0x17288, BIT(0));
++		setbits_le32(priv->base + 0x1728c, BIT(0));
++		setbits_le32(priv->base + 0x17018, BIT(0));
++		setbits_le32(priv->base + 0x173d0, BIT(0));
++		return 0;
++	case GCC_USB30_MP_MASTER_CLK:
++		setbits_le32(priv->base + 0x17288, BIT(0));
++		setbits_le32(priv->base + 0x1728c, BIT(0));
++		setbits_le32(priv->base + 0x17018, BIT(0));
++		return 0;
++	case GCC_USB30_MP_SLEEP_CLK:
++		setbits_le32(priv->base + 0x17024, BIT(0));
++		return 0;
++	case GCC_USB30_MP_MOCK_UTMI_CLK:
++		setbits_le32(priv->base + 0x17028, BIT(0));
++		return 0;
++	case GCC_USB3_MP_PHY_AUX_CLK:
++		setbits_le32(priv->base + 0x17288, BIT(0));
++		return 0;
++	case GCC_USB3_MP_PHY_COM_AUX_CLK:
++		setbits_le32(priv->base + 0x1728c, BIT(0));
++		return 0;
++	case GCC_AGGRE_NOC_USB_NORTH_AXI_CLK:
++		setbits_le32(priv->base + 0x2d17c, BIT(0));
++		return 0;
++	case GCC_AGGRE_NOC_USB_SOUTH_AXI_CLK:
++		setbits_le32(priv->base + 0x2d174, BIT(0));
++		return 0;
+ 	case GCC_USB30_PRIM_MASTER_CLK:
+ 		qcom_gate_clk_en(priv, GCC_USB3_PRIM_PHY_AUX_CLK);
+ 		qcom_gate_clk_en(priv, GCC_USB3_PRIM_PHY_COM_AUX_CLK);

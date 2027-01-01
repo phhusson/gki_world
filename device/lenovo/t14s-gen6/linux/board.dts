@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Lenovo ThinkPad T14s Gen 6 (21N1, X1E78100, LCD) - gki_world bringup DTS.
+ *
+ * Designed for safe RAM-only fastboot bringup alongside Windows:
+ *   - All PCIe controllers disabled (internal NVMe is never touched)
+ *   - usb_1_ss1 (user-adjacent USB-C) forced to high-speed peripheral mode
+ *     so gkiw-adbd / USB ACM enumerates on the same fastboot cable
+ *   - eDP display & PWM backlight left enabled for console output
+ */
+
+/dts-v1/;
+
+#include "x1e78100-lenovo-thinkpad-t14s.dts"
+
+/ {
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		bootargs = "console=tty0 loglevel=7 ignore_loglevel clk_ignore_unused pd_ignore_unused sbsa_gwdt.timeout=120";
+
+		framebuffer@e4800000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0 0xe4800000 0x0 0x470000>;
+			width = <1360>;
+			height = <855>;
+			stride = <5440>;
+			format = "x8r8g8b8";
+			status = "okay";
+		};
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		ramoops@ae000000 {
+			compatible = "ramoops";
+			reg = <0x0 0xae000000 0x0 0x00100000>;
+			record-size = <0x10000>;
+			console-size = <0x80000>;
+			pmsg-size = <0x20000>;
+			ftrace-size = <0x0>;
+			ecc-size = <16>;
+			no-map;
+		};
+	};
+};
+
+/* Disable display/backlight probe temporarily to keep UEFI GOP backlight alive. */
+&mdss {
+	status = "disabled";
+};
+
+&mdss_dp3 {
+	status = "disabled";
+};
+
+&pmk8550_pwm {
+	status = "disabled";
+};
+
+/ {
+	backlight {
+		status = "disabled";
+	};
+
+	regulator-edp-bl {
+		status = "disabled";
+	};
+};
+
+/* Never touch internal NVMe/PCIe while bringing up alongside Windows. */
+&pcie3 {
+	status = "disabled";
+};
+
+&pcie4 {
+	status = "disabled";
+};
+
+&pcie5 {
+	status = "disabled";
+};
+
+&pcie6a {
+	status = "disabled";
+};
+
+/* Force ss1 (user-adjacent USB-C) into HS peripheral mode for gkiw-adbd. */
+&usb_1_ss0 {
+	status = "disabled";
+};
+
+&usb_1_ss0_qmpphy {
+	status = "disabled";
+};
+
+&usb_1_ss1_qmpphy {
+	status = "disabled";
+};
+
+&usb_1_ss1 {
+	dr_mode = "peripheral";
+	qcom,select-utmi-as-pipe-clk;
+};
+
+&usb_1_ss1_dwc3 {
+	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
+	phys = <&usb_1_ss1_hsphy>;
+	phy-names = "usb2-phy";
+	/delete-property/ snps,usb3_lpm_capable;
+	/delete-property/ snps,dis-u1-entry-quirk;
+	/delete-property/ snps,dis-u2-entry-quirk;
+};
+
+&usb_2 {
+	status = "disabled";
+};
+
+/* Keep usb_mp in HS host mode so Linux can write dmesg to the FAT32 USB stick. */
+&usb_mp_qmpphy0 {
+	status = "disabled";
+};
+
+&usb_mp_qmpphy1 {
+	status = "disabled";
+};
+
+&usb_mp {
+	dr_mode = "host";
+	qcom,select-utmi-as-pipe-clk;
+	status = "okay";
+};
+
+&usb_mp_dwc3 {
+	dr_mode = "host";
+	maximum-speed = "high-speed";
+	phys = <&usb_mp_hsphy0>, <&usb_mp_hsphy1>;
+	phy-names = "usb2-0", "usb2-1";
+	/delete-property/ snps,usb3_lpm_capable;
+	/delete-property/ snps,dis-u1-entry-quirk;
+	/delete-property/ snps,dis-u2-entry-quirk;
+};
