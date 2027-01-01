@@ -219,6 +219,43 @@ if [ -d "$FW_QCA_BT" ]; then
 	done
 fi
 
+# Bundle regulatory database if present on host.
+for f in /lib/firmware/regulatory.db /lib/firmware/regulatory.db.p7s; do
+	[ -f "$f" ] && cp -L "$f" "$R/lib/firmware/"
+done
+
+# Bundle wpa_supplicant / wpa_cli / wpa_passphrase + libs from alpine-wifi-aarch64.
+WIFI_ROOT=${WIFI_ROOT:-$ROOT/.bootloader/alpine-wifi-aarch64}
+if [ -x "$WIFI_ROOT/sbin/wpa_supplicant" ]; then
+	cp -a "$WIFI_ROOT/sbin/wpa_supplicant" "$WIFI_ROOT/sbin/wpa_cli" "$WIFI_ROOT/sbin/wpa_passphrase" "$R/sbin/"
+	cp -a "$WIFI_ROOT"/usr/lib/*.so* "$R/usr/lib/"
+	mkdir -p "$R/usr/share/udhcpc"
+	cat > "$R/usr/share/udhcpc/default.script" <<'DHCPEOF'
+#!/bin/sh
+case "$1" in
+	deconfig)
+		ip addr flush dev "$interface"
+		;;
+	bound|renew)
+		ip addr add "$ip/${mask:-24}" dev "$interface" 2>/dev/null || ip addr replace "$ip/${mask:-24}" dev "$interface"
+		if [ -n "$router" ]; then
+			ip route del default dev "$interface" 2>/dev/null || true
+			for i in $router; do
+				ip route add default via "$i" dev "$interface"
+			done
+		fi
+		if [ -n "$dns" ]; then
+			: > /etc/resolv.conf
+			for i in $dns; do
+				echo "nameserver $i" >> /etc/resolv.conf
+			done
+		fi
+		;;
+esac
+DHCPEOF
+	chmod 755 "$R/usr/share/udhcpc/default.script"
+fi
+
 (cd "$R" && find . | cpio -o -H newc --quiet | gzip -9 > "$OUT/initramfs.cpio.gz")
 ls -lh "$OUT/initramfs.cpio.gz"
 
