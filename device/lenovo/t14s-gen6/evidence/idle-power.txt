@@ -169,3 +169,22 @@ Pass 7 (add system_drips from DSDT SYSM._LPI to power-domain-system):
       apss: Count 98, Accumulated Duration 98178768 (~5.11s in APSS sleep!)
       cxsd: 0, aosd: 0, ddr: 0 (blocked by active cx/USB/PCIe/ADSP)
     power_now (blanked): -4315000, -4555000, -4687000 uW
+
+Pass 8 (ADSP stop test + WiFi/NVMe/UDC unbind test):
+  1. ADSP isolation (CONFIG_RPMSG_CHAR=y, CONFIG_RPMSG_CTRL=y):
+     - PMIC_LOGS_ADSP_APPS (/dev/rpmsg0) and sleepmonglink-apps-adsp (/dev/rpmsg1)
+       bound cleanly to rpmsg_chrdev; silent without requests.
+     - Stopped remoteproc0 (adsp=offline) for >15s with fb0/blank=4:
+       apss: Count 309, Accumulated Duration 494560344 (~25.76s)
+       cxsd: 0, aosd: 0, ddr: 0, ddr_stats LPM: all 0
+       -> ADSP is NOT what blocks cxsd/aosd/ddr.
+  2. WiFi + NVMe + USB gadget UDC unbind (22s, fb0/blank=4):
+     - Unbound ath12k_pci (0004:01:00.0), nvme (0006:01:00.0), and a800000.usb UDC.
+     - power_now dropped to -3309000 uW (3.31 W! -2.09 W from 5.40 W baseline).
+     - gcc_usb30_sec_gdsc perf vote dropped 256 -> 0.
+     - gcc_pcie_4_gdsc and gcc_pcie_6a_gdsc STAYED on at perf 256 (holding cx=256)
+       because pcie-qcom keeps the root complexes powered while links are up.
+     - apss: Count 212, Accumulated Duration 294243476 (~15.32s)
+     - cxsd: 0, aosd: 0, ddr: 0, ddr_stats LPM: all 0
+     - Note: PCIe root complex runtime PM / L1ss + link power-down (and/or testing
+       without pcie4/pcie6a) is the remaining blocker for cx collapse / cxsd / aosd / ddr.
