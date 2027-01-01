@@ -1,0 +1,13 @@
+diff --git a/drivers/irqchip/irq-qcom-mpm.c b/drivers/irqchip/irq-qcom-mpm.c
+index 181320528..6a6ce4e77 100644
+--- a/drivers/irqchip/irq-qcom-mpm.c
++++ b/drivers/irqchip/irq-qcom-mpm.c
+@@ -416,7 +416,7 @@ static int qcom_mpm_probe(struct platform_device *pdev, struct device_node *pare
+ 		return irq;
+ 
+ 	genpd = &priv->genpd;
+-	genpd->flags = GENPD_FLAG_IRQ_SAFE;
++	genpd->flags = GENPD_FLAG_IRQ_SAFE | GENPD_FLAG_RPM_ALWAYS_ON;
+ 	genpd->power_off = mpm_pd_power_off;
+ 
+ 	genpd->name = devm_kasprintf(dev, GFP_KERNEL, "%s", dev_name(dev));
