@@ -1,0 +1,30 @@
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Fri, 01 Jan 2027 18:47:30 +0100
+Subject: [PATCH] drm/msm/hdmi: phy-8998: return -ETIMEDOUT on PLL/PHY wait timeout
+
+hdmi_8998_pll_lock_status() and hdmi_8998_phy_ready_status() return 0
+on timeout, so returning ret in hdmi_8998_pll_prepare() masked failures
+as success. Return -ETIMEDOUT instead.
+---
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi_phy_8998.c b/drivers/gpu/drm/msm/hdmi/hdmi_phy_8998.c
+index 05c3ffad8..d9426e296 100644
+--- a/drivers/gpu/drm/msm/hdmi/hdmi_phy_8998.c
++++ b/drivers/gpu/drm/msm/hdmi/hdmi_phy_8998.c
+@@ -618,7 +618,7 @@ static int hdmi_8998_pll_prepare(struct clk_hw *hw)
+ 
+ 	ret = hdmi_8998_pll_lock_status(pll);
+ 	if (!ret)
+-		return ret;
++		return -ETIMEDOUT;
+ 
+ 	for (i = 0; i < HDMI_NUM_TX_CHANNEL; i++) {
+ 		hdmi_tx_chan_write(pll, i,
+@@ -630,7 +630,7 @@ static int hdmi_8998_pll_prepare(struct clk_hw *hw)
+ 
+ 	ret = hdmi_8998_phy_ready_status(phy);
+ 	if (!ret)
+-		return ret;
++		return -ETIMEDOUT;
+ 
+ 	/* Restart the retiming buffer */
+ 	hdmi_phy_write(phy, REG_HDMI_8998_PHY_CFG, 0x58);
