@@ -35,6 +35,11 @@ beyond0lte, Exynos9820 + S6E3FA7 1080x2280 command-mode OLED):
     never exceeds 28.5 during transitions.
   - Add /sys/kernel/debug/s6e3fa7_dcs for live DCS testing.
 
+  - Fix DRM client exit / fbdev restore stall: reject active CRTC with zero
+    enabled planes in decon_atomic_check() (DECON halts if triggered with
+    DECON_DATA_PATH_CONTROL_0 == 0) and keep DECON_FRAME_DONE_INT_EN unmasked
+    in decon_disable_vblank() so decon_irq() continues re-arming HW_TRIG_EN.
+
 ---
 diff --git a/include/drm/bridge/samsung-dsim.h b/include/drm/bridge/samsung-dsim.h
 index 607732ab..957616a8 100644
@@ -259,7 +264,7 @@ index 53713dea..3020f9d1 100644
  	pm_runtime_enable(dev);
  
 diff --git a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
-index fb978a8f..6df4c43a 100644
+index fb978a8f..2d3e5e1b 100644
 --- a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
 +++ b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
 @@ -26,6 +26,7 @@
@@ -313,6 +318,27 @@ index fb978a8f..6df4c43a 100644
  
  	decon_stop(decon);
  	pm_runtime_put(decon->dev);
+@@ -1471,13 +1479,13 @@ static int decon_enable_vblank(struct exynos_drm_crtc *crtc)
+ 
+ static void decon_disable_vblank(struct exynos_drm_crtc *crtc)
+ {
+-	struct exynos9820_decon *decon = crtc->ctx;
+-
+-	if (!decon->enabled)
+-		return;
+-
+-	decon_write_mask(decon, DECON_INTERRUPT_ENABLE, 0,
+-			 DECON_FRAME_DONE_INT_EN);
++	/*
++	 * Keep DECON_FRAME_DONE_INT_EN unmasked while DECON is enabled:
++	 * on Exynos9820 command-mode DECON, HW_TRIG_EN self-clears on every
++	 * frame start and decon_irq() re-arms it on FRAME_DONE.  Masking the
++	 * IRQ here would stop trigger re-arming once vblank refcount drops to
++	 * zero.  decon_atomic_disable() masks all interrupts on CRTC off.
++	 */
+ }
+ 
+ static void decon_update_plane(struct exynos_drm_crtc *crtc,
 @@ -1615,6 +1623,14 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
  
  		decon->started = true;
@@ -346,7 +372,34 @@ index fb978a8f..6df4c43a 100644
  }
  
  static enum drm_mode_status decon_mode_valid(struct exynos_drm_crtc *crtc,
-@@ -1803,7 +1830,7 @@ static irqreturn_t decon_irq(int irq, void *data)
+@@ -1701,9 +1728,26 @@ static enum drm_mode_status decon_mode_valid(struct exynos_drm_crtc *crtc,
+ 	return MODE_OK;
+ }
+ 
++static int decon_atomic_check(struct exynos_drm_crtc *crtc,
++			      struct drm_crtc_state *state)
++{
++	/*
++	 * Exynos9820 command-mode DECON stalls (IDLE=1, RUN=0, FRAME_DONE
++	 * stops firing) if triggered with zero enabled windows
++	 * (DECON_DATA_PATH_CONTROL_0 == 0).  Rejecting an active CRTC with no
++	 * planes lets atomic_remove_fb() cleanly disable the CRTC instead of
++	 * wedging DECON when a DRM client exits.
++	 */
++	if (state->active && !state->plane_mask)
++		return -EINVAL;
++
++	return 0;
++}
++
+ static const struct exynos_drm_crtc_ops decon_crtc_ops = {
+ 	.atomic_enable		= decon_atomic_enable,
+ 	.atomic_disable		= decon_atomic_disable,
++	.atomic_check		= decon_atomic_check,
+ 	.enable_vblank		= decon_enable_vblank,
+ 	.disable_vblank		= decon_disable_vblank,
+ 	.update_plane		= decon_update_plane,
+@@ -1803,7 +1847,7 @@ static irqreturn_t decon_irq(int irq, void *data)
  		 * exactly one frame is sent after a takeover modeset).
  		 * In sw_trig mode the TE handler/kick owns re-arming.
  		 */
@@ -355,7 +408,7 @@ index fb978a8f..6df4c43a 100644
  			decon_set_trigger(decon, true);
  		drm_crtc_handle_vblank(&decon->crtc->base);
  	}
-@@ -2021,6 +2048,32 @@ static int decon_timer_get(void *data, u64 *val)
+@@ -2021,6 +2065,32 @@ static int decon_timer_get(void *data, u64 *val)
  DEFINE_DEBUGFS_ATTRIBUTE(decon_timer_fops, decon_timer_get, decon_timer_set,
  			 "%llu\n");
  
@@ -388,7 +441,7 @@ index fb978a8f..6df4c43a 100644
  static int decon_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -2108,6 +2161,7 @@ static int decon_probe(struct platform_device *pdev)
+@@ -2108,6 +2178,7 @@ static int decon_probe(struct platform_device *pdev)
  	debugfs_create_file("decon_regs", 0444, NULL, decon, &decon_regs_fops);
  	debugfs_create_file("decon_kick", 0200, NULL, decon, &decon_kick_fops);
  	debugfs_create_file("decon_timer", 0600, NULL, decon, &decon_timer_fops);
