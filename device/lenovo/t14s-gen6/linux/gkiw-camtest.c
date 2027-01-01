@@ -74,12 +74,24 @@ static int set_sd_fmt(const char *dev, uint32_t pad, uint32_t w, uint32_t h, uin
 
 int main(int argc, char **argv) {
     const char *out_path = (argc > 1) ? argv[1] : "/tmp/frame.raw";
-    int csid_idx = (argc > 2) ? atoi(argv[2]) : 0; /* 0 = csid0/vfe0, 3 = csid3/vfe3 */
+    int csid_idx = (argc > 2) ? atoi(argv[2]) : 0; /* 0 = csid0/vfe0, 1 = csid1/vfe1 */
     int hold_sec = (argc > 3) ? atoi(argv[3]) : 0;
-    const uint32_t W = 1928, H = 1092, CODE = MEDIA_BUS_FMT_SGRBG10_1X10;
+    const char *mode = (argc > 4) ? argv[4] : "rgb";
 
+    int is_ir = (strncmp(mode, "ir", 2) == 0);
+    int csiphy_idx = is_ir ? (mode[2] ? atoi(mode + 2) : 2) : 4;
+    const uint32_t W = is_ir ? 640 : 1928;
+    const uint32_t H = is_ir ? 600 : 1092;
+    const uint32_t CODE = is_ir ? MEDIA_BUS_FMT_Y8_1X8 : MEDIA_BUS_FMT_SGRBG10_1X10;
+    const uint32_t PIXFMT = is_ir ? V4L2_PIX_FMT_GREY : V4L2_PIX_FMT_SGRBG10P;
+    const char *sensor_dev = is_ir ? "/dev/v4l-subdev25" : "/dev/v4l-subdev26";
+
+    char csiphy_name[32], csiphy_dev[32];
     char csid_name[32], vfe_rdi_name[32], vid_name[32], vid_dev[32];
     char csid_dev[32], vfe_dev[32];
+    snprintf(csiphy_name, sizeof(csiphy_name), "msm_csiphy%d", csiphy_idx);
+    snprintf(csiphy_dev, sizeof(csiphy_dev), "/dev/v4l-subdev%d",
+             (csiphy_idx == 4) ? 3 : csiphy_idx);
     snprintf(csid_name, sizeof(csid_name), "msm_csid%d", csid_idx);
     snprintf(vfe_rdi_name, sizeof(vfe_rdi_name), "msm_vfe%d_rdi0", csid_idx);
     snprintf(vid_name, sizeof(vid_name), "msm_vfe%d_video0", csid_idx);
@@ -90,30 +102,35 @@ int main(int argc, char **argv) {
     int mfd = open("/dev/media0", O_RDWR);
     if (mfd < 0) { perror("open /dev/media0"); return 1; }
 
-    /* Reset any previously enabled csiphy4 -> csid* links so we can switch pipelines cleanly. */
-    for (int j = 0; j < 5; j++) {
-        char cn[32], vn[32];
-        snprintf(cn, sizeof(cn), "msm_csid%d", j);
-        snprintf(vn, sizeof(vn), "msm_vfe%d_rdi0", j);
-        if (j != csid_idx) {
-            set_link(mfd, "msm_csiphy4", 1, cn, 0, 0);
-            if (j < 4) set_link(mfd, cn, 1, vn, 0, 0);
+    /* Reset previously enabled csiphy -> csid* links so we can switch pipelines cleanly. */
+    const int phys[] = {0, 1, 2, 4};
+    for (int p = 0; p < 4; p++) {
+        char pn[32];
+        snprintf(pn, sizeof(pn), "msm_csiphy%d", phys[p]);
+        for (int j = 0; j < 5; j++) {
+            char cn[32], vn[32];
+            snprintf(cn, sizeof(cn), "msm_csid%d", j);
+            snprintf(vn, sizeof(vn), "msm_vfe%d_rdi0", j);
+            if (!(phys[p] == csiphy_idx && j == csid_idx))
+                set_link(mfd, pn, 1, cn, 0, 0);
+            if (p == 0 && j != csid_idx && j < 4)
+                set_link(mfd, cn, 1, vn, 0, 0);
         }
     }
-    if (set_link(mfd, "msm_csiphy4", 1, csid_name, 0, MEDIA_LNK_FL_ENABLED) < 0) return 1;
+    if (set_link(mfd, csiphy_name, 1, csid_name, 0, MEDIA_LNK_FL_ENABLED) < 0) return 1;
     if (set_link(mfd, csid_name, 1, vfe_rdi_name, 0, MEDIA_LNK_FL_ENABLED) < 0) return 1;
     /* vfe*_rdi0 -> vfe*_video0 is typically immutable & already enabled. */
     set_link(mfd, vfe_rdi_name, 1, vid_name, 0, MEDIA_LNK_FL_ENABLED);
     close(mfd);
 
     /* Configure formats along pipeline */
-    set_sd_fmt("/dev/v4l-subdev25", 0, W, H, CODE); /* ov02c10 1-0036 */
-    set_sd_fmt("/dev/v4l-subdev3",  0, W, H, CODE); /* msm_csiphy4 sink */
-    set_sd_fmt("/dev/v4l-subdev3",  1, W, H, CODE); /* msm_csiphy4 src */
-    set_sd_fmt(csid_dev, 0, W, H, CODE);
-    set_sd_fmt(csid_dev, 1, W, H, CODE);
-    set_sd_fmt(vfe_dev,  0, W, H, CODE);
-    set_sd_fmt(vfe_dev,  1, W, H, CODE);
+    set_sd_fmt(sensor_dev, 0, W, H, CODE);
+    set_sd_fmt(csiphy_dev, 0, W, H, CODE);
+    set_sd_fmt(csiphy_dev, 1, W, H, CODE);
+    set_sd_fmt(csid_dev,   0, W, H, CODE);
+    set_sd_fmt(csid_dev,   1, W, H, CODE);
+    set_sd_fmt(vfe_dev,    0, W, H, CODE);
+    set_sd_fmt(vfe_dev,    1, W, H, CODE);
 
     int vfd = open(vid_dev, O_RDWR);
     if (vfd < 0) { perror("open video"); return 1; }
@@ -123,12 +140,12 @@ int main(int argc, char **argv) {
     vfmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     vfmt.fmt.pix_mp.width = W;
     vfmt.fmt.pix_mp.height = H;
-    vfmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_SGRBG10P;
+    vfmt.fmt.pix_mp.pixelformat = PIXFMT;
     vfmt.fmt.pix_mp.field = V4L2_FIELD_NONE;
     vfmt.fmt.pix_mp.num_planes = 1;
     if (xioctl(vfd, VIDIOC_S_FMT, &vfmt) < 0) {
-        fprintf(stderr, "S_FMT SGRBG10P failed: %s, trying SGRBG10\n", strerror(errno));
-        vfmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_SGRBG10;
+        fprintf(stderr, "S_FMT 0x%x failed: %s, trying fallback\n", PIXFMT, strerror(errno));
+        vfmt.fmt.pix_mp.pixelformat = is_ir ? V4L2_PIX_FMT_Y10P : V4L2_PIX_FMT_SGRBG10;
         if (xioctl(vfd, VIDIOC_S_FMT, &vfmt) < 0) {
             perror("VIDIOC_S_FMT");
             return 1;

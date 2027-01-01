@@ -186,6 +186,29 @@
 			bias-disable;
 		};
 	};
+
+	cam_ir_default: cam-ir-default-state {
+		mclk-pins {
+			pins = "gpio96";
+			function = "cam_mclk";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		cci-pins {
+			pins = "gpio101", "gpio102";
+			function = "cci_i2c";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+
+		reset-n-pins {
+			pins = "gpio109";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
 };
 
 &apps_rsc {
@@ -193,16 +216,34 @@
 		compatible = "qcom,pm8010-rpmh-regulators";
 		qcom,pmic-id = "m";
 
+		vreg_l1m_1p15: ldo1 {
+			regulator-name = "vreg_l1m_1p15";
+			regulator-min-microvolt = <1144000>;
+			regulator-max-microvolt = <1152000>;
+		};
+
 		vreg_l2m_1p2: ldo2 {
 			regulator-name = "vreg_l2m_1p2";
 			regulator-min-microvolt = <1200000>;
 			regulator-max-microvolt = <1200000>;
 		};
 
+		vreg_l3m_1p8: ldo3 {
+			regulator-name = "vreg_l3m_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
 		vreg_l4m_1p8: ldo4 {
 			regulator-name = "vreg_l4m_1p8";
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
+		};
+
+		vreg_l5m_2p8: ldo5 {
+			regulator-name = "vreg_l5m_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
 		};
 
 		vreg_l7m_2p8: ldo7 {
@@ -226,6 +267,70 @@
 		#clock-cells = <1>;
 		#reset-cells = <1>;
 		#power-domain-cells = <1>;
+	};
+
+	cci0: cci@ac15000 {
+		compatible = "qcom,msm8996-cci";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		reg = <0x0 0x0ac15000 0x0 0x1000>;
+		interrupts = <GIC_SPI 460 IRQ_TYPE_EDGE_RISING>;
+		power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
+		clocks = <&camcc CAM_CC_CAMNOC_AXI_RT_CLK>,
+			 <&camcc CAM_CC_SLOW_AHB_CLK_SRC>,
+			 <&camcc CAM_CC_CPAS_AHB_CLK>,
+			 <&camcc CAM_CC_CPAS_FAST_AHB_CLK>,
+			 <&camcc CAM_CC_CORE_AHB_CLK>,
+			 <&camcc CAM_CC_CCI_0_CLK>,
+			 <&camcc CAM_CC_CCI_0_CLK_SRC>;
+		clock-names = "camnoc_axi",
+			      "slow_ahb_src",
+			      "cpas_ahb",
+			      "cpas_fast_ahb",
+			      "core_ahb",
+			      "cci",
+			      "cci_src";
+		assigned-clocks = <&camcc CAM_CC_CCI_0_CLK_SRC>,
+				  <&camcc CAM_CC_CPAS_AHB_CLK>;
+		assigned-clock-rates = <37500000>, <80000000>;
+		status = "okay";
+
+		cci0_i2c0: i2c-bus@0 {
+			reg = <0>;
+			clock-frequency = <400000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			vd55g0: camera@10 {
+				compatible = "st,vd55g0";
+				reg = <0x10>;
+				reset-gpios = <&tlmm 109 GPIO_ACTIVE_LOW>;
+				pinctrl-0 = <&cam_ir_default>;
+				pinctrl-names = "default";
+				clocks = <&camcc CAM_CC_MCLK0_CLK>;
+				assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
+				assigned-clock-rates = <24000000>;
+				vcore-supply = <&vreg_l1m_1p15>;
+				vddio-supply = <&vreg_l3m_1p8>;
+				vana-supply = <&vreg_l5m_2p8>;
+
+				port {
+					vd55g0_ep: endpoint {
+						clock-lanes = <0>;
+						data-lanes = <1>;
+						link-frequencies = /bits/ 64 <600000000>;
+						remote-endpoint = <&csiphy0_ep>;
+					};
+				};
+			};
+		};
+
+		cci0_i2c1: i2c-bus@1 {
+			reg = <1>;
+			clock-frequency = <400000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
 	};
 
 	cci1: cci@ac16000 {
@@ -442,6 +547,16 @@
 		ports {
 			#address-cells = <1>;
 			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				csiphy0_ep: endpoint {
+					clock-lanes = <7>;
+					data-lanes = <0>;
+					remote-endpoint = <&vd55g0_ep>;
+				};
+			};
 
 			port@4 {
 				reg = <4>;

@@ -1,0 +1,39 @@
+ThinkPad T14s Gen 6 (21N1, X1E78100) IR Camera Bringup (ST VD55G0)
+Date: 2027-01-01
+
+Hardware wiring (verified from CAMI_RES_QRD.bin + live probe/capture):
+  Sensor: STMicroelectronics VD55G0 (MODEL_ID=0x53354730, REVISION=0x1111 Cut 1)
+  CCI bus: cci0_i2c0 (0x0ac15000, GIC_SPI 460, gpio101/gpio102 cci_i2c)
+  I2C address: 0x10
+  Regulators (pm8010):
+    - LDO1_M (vcore): 1144000-1152000 uV (8 mV step)
+    - LDO3_M (vddio): 1800000 uV
+    - LDO5_M (vana):  2800000 uV
+  Clock: cam_cc_mclk0_clk @ 24,000,000 Hz (gpio96 cam_mclk)
+  Reset: gpio109 (GPIO_ACTIVE_LOW)
+  CSI-2: msm_csiphy0 (port@0, clock-lanes=<7>, data-lanes=<0>), 1 lane, 600 MHz link freq
+
+Driver:
+  Added STMicroelectronics GPL-2.0 vd55g0.c + vd55g0_patches.h (with lowercase
+  vcore/vddio/vana supply names) via patches/0002-media-i2c-add-vd55g0.patch
+  and enabled CONFIG_VIDEO_VD55G0=y.
+
+Subdevs:
+  v4l-subdev25: vd55g0 0-0010
+  v4l-subdev26: ov02c10 3-0036
+  v4l-subdev0:  msm_csiphy0
+  v4l-subdev3:  msm_csiphy4
+
+Live capture verification (back-to-back RGB + IR, immediate STREAMOFF):
+  RGB (csiphy4 -> csid0 -> vfe0, /dev/video0):
+    1928x1092 fourcc=pgAA bpl=2416 size=2638272
+    FRAME 7: bytesused=2638272 seq=7 non_00=2635989 non_AA=2635500 first=[11 11 12 11 4e 11 11 11]
+  IR (csiphy0 -> csid1 -> vfe1, /dev/video4):
+    640x600 fourcc=GREY bpl=640 size=384000
+    FRAME 7: bytesused=384000 seq=7 non_00=383999 non_AA=383994 first=[12 13 12 12 12 11 10 12]
+    IR frame stats: min=3 max=255 mean=18.81 std=16.66 (p99=43, p100=255)
+    Orientation: upright (no rotation needed; ceiling lamp visible at top-right).
+    Zero SMMU faults, zero errors, zero resets.
+
+Note: IR flood illuminator LED (\_SB.FLSH / QCOM0C27) is not yet enabled, so
+ambient light alone is dim outside bright IR sources.
