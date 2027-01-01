@@ -1,0 +1,28 @@
+diff --git a/drivers/cpuidle/cpuidle-psci-domain.c b/drivers/cpuidle/cpuidle-psci-domain.c
+index b9e4ad7d4..d76719a8b 100644
+--- a/drivers/cpuidle/cpuidle-psci-domain.c
++++ b/drivers/cpuidle/cpuidle-psci-domain.c
+@@ -12,6 +12,7 @@
+ #include <linux/cpu.h>
+ #include <linux/device.h>
+ #include <linux/kernel.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+@@ -162,8 +163,13 @@ static int psci_cpuidle_domain_probe(struct platform_device *pdev)
+ 
+ 	/* let's try to enable OSI. */
+ 	ret = psci_set_osi_mode(use_osi);
+-	if (ret)
+-		goto remove_pd;
++	if (ret) {
++		if (use_osi && ret == -EOPNOTSUPP &&
++		    of_machine_is_compatible("qcom,msm8937"))
++			pr_warn("SET_SUSPEND_MODE unsupported; assuming implicit OSI on msm8937\n");
++		else
++			goto remove_pd;
++	}
+ 
+ 	pr_info("Initialized CPU PM domain topology using %s mode\n",
+ 		use_osi ? "OSI" : "PC");

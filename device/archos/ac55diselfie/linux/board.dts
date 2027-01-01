@@ -885,6 +885,24 @@
 
 / {
 	cpus {
+		domain-idle-states {
+			cluster_gdhs: cluster-gdhs {
+				compatible = "domain-idle-state";
+				arm,psci-suspend-param = <0x41000043>;
+				entry-latency-us = <350>;
+				exit-latency-us = <350>;
+				min-residency-us = <1500>;
+			};
+
+			cluster_pc: cluster-pc {
+				compatible = "domain-idle-state";
+				arm,psci-suspend-param = <0x41000053>;
+				entry-latency-us = <700>;
+				exit-latency-us = <1000>;
+				min-residency-us = <6500>;
+			};
+		};
+
 		idle-states {
 			entry-method = "psci";
 
@@ -899,54 +917,122 @@
 			};
 		};
 	};
+
+	psci {
+		cluster_pd0: power-domain-cluster0 {
+			#power-domain-cells = <0>;
+			domain-idle-states = <&cluster_gdhs>, <&cluster_pc>;
+		};
+
+		cluster_pd1: power-domain-cluster1 {
+			#power-domain-cells = <0>;
+			domain-idle-states = <&cluster_gdhs>, <&cluster_pc>;
+		};
+
+		cpu_pd0: power-domain-cpu0 {
+			#power-domain-cells = <0>;
+			power-domains = <&cluster_pd0>;
+			domain-idle-states = <&cpu_sleep_0>;
+		};
+
+		cpu_pd1: power-domain-cpu1 {
+			#power-domain-cells = <0>;
+			power-domains = <&cluster_pd0>;
+			domain-idle-states = <&cpu_sleep_0>;
+		};
+
+		cpu_pd2: power-domain-cpu2 {
+			#power-domain-cells = <0>;
+			power-domains = <&cluster_pd0>;
+			domain-idle-states = <&cpu_sleep_0>;
+		};
+
+		cpu_pd3: power-domain-cpu3 {
+			#power-domain-cells = <0>;
+			power-domains = <&cluster_pd0>;
+			domain-idle-states = <&cpu_sleep_0>;
+		};
+
+		cpu_pd4: power-domain-cpu4 {
+			#power-domain-cells = <0>;
+			power-domains = <&cluster_pd1>;
+			domain-idle-states = <&cpu_sleep_0>;
+		};
+
+		cpu_pd5: power-domain-cpu5 {
+			#power-domain-cells = <0>;
+			power-domains = <&cluster_pd1>;
+			domain-idle-states = <&cpu_sleep_0>;
+		};
+
+		cpu_pd6: power-domain-cpu6 {
+			#power-domain-cells = <0>;
+			power-domains = <&cluster_pd1>;
+			domain-idle-states = <&cpu_sleep_0>;
+		};
+
+		cpu_pd7: power-domain-cpu7 {
+			#power-domain-cells = <0>;
+			power-domains = <&cluster_pd1>;
+			domain-idle-states = <&cpu_sleep_0>;
+		};
+	};
 };
 
 &cpu0 {
 	clocks = <&apcs0>;
 	clock-names = "cpu";
-	cpu-idle-states = <&cpu_sleep_0>;
+	power-domains = <&cpu_pd0>;
+	power-domain-names = "psci";
 };
 
 &cpu1 {
 	clocks = <&apcs0>;
 	clock-names = "cpu";
-	cpu-idle-states = <&cpu_sleep_0>;
+	power-domains = <&cpu_pd1>;
+	power-domain-names = "psci";
 };
 
 &cpu2 {
 	clocks = <&apcs0>;
 	clock-names = "cpu";
-	cpu-idle-states = <&cpu_sleep_0>;
+	power-domains = <&cpu_pd2>;
+	power-domain-names = "psci";
 };
 
 &cpu3 {
 	clocks = <&apcs0>;
 	clock-names = "cpu";
-	cpu-idle-states = <&cpu_sleep_0>;
+	power-domains = <&cpu_pd3>;
+	power-domain-names = "psci";
 };
 
 &cpu4 {
 	clocks = <&apcs1>;
 	clock-names = "cpu";
-	cpu-idle-states = <&cpu_sleep_0>;
+	power-domains = <&cpu_pd4>;
+	power-domain-names = "psci";
 };
 
 &cpu5 {
 	clocks = <&apcs1>;
 	clock-names = "cpu";
-	cpu-idle-states = <&cpu_sleep_0>;
+	power-domains = <&cpu_pd5>;
+	power-domain-names = "psci";
 };
 
 &cpu6 {
 	clocks = <&apcs1>;
 	clock-names = "cpu";
-	cpu-idle-states = <&cpu_sleep_0>;
+	power-domains = <&cpu_pd6>;
+	power-domain-names = "psci";
 };
 
 &cpu7 {
 	clocks = <&apcs1>;
 	clock-names = "cpu";
-	cpu-idle-states = <&cpu_sleep_0>;
+	power-domains = <&cpu_pd7>;
+	power-domain-names = "psci";
 };
 
 &apcs1 {
