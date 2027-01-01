@@ -1,0 +1,36 @@
+ThinkPad T14s Gen 6 (21N1, X1E78100) Idle Power Audit
+Date: 2027-01-01
+
+Changes applied:
+  1. config.fragment: enabled CONFIG_QCOM_ICC_BWMON=y (was =m), binding all four
+     BWMON PMUs (24091000.pmu, 240b3400.pmu, 240b5400.pmu, 240b6400.pmu) and
+     clearing all qnoc-x1e80100 sync_state() blockers.
+  2. board.dts: dropped clk_ignore_unused and pd_ignore_unused from bootargs.
+
+Before (discharging, backlight 2048/4095, WiFi down, 77% @ 12.324 V):
+  cmdline: console=tty0 loglevel=7 ignore_loglevel clk_ignore_unused pd_ignore_unused sbsa_gwdt.timeout=120
+  sync_state() pending:
+    - gcc-x1e80100 100000.clock-controller (3d6a000.gmu)
+    - gpucc-x1e80100 3d90000.clock-controller (3d6a000.gmu)
+    - qnoc-x1e80100 interconnect-1 (24091000.pmu)
+    - qnoc-x1e80100 26400000.interconnect (240b3400.pmu, 240b5400.pmu, 240b6400.pmu)
+  power_now: -5385000, -5449000, -5363000 uW (~5.40 W avg)
+
+After (discharging, backlight 2048/4095, WiFi down):
+  cmdline: console=tty0 loglevel=7 ignore_loglevel sbsa_gwdt.timeout=120
+  bwmon bound: 24091000.pmu, 240b3400.pmu, 240b5400.pmu, 240b6400.pmu -> qcom-bwmon
+  sync_state() pending:
+    - gcc-x1e80100 / gpucc-x1e80100 (3d6a000.gmu, child-managed by adreno 3d00000.gpu)
+  power_now (bl=2048): -4906000, -4809000, -4867000, -4846000, -4941000 uW (~4.87 W avg, -0.53 W)
+  power_now (bl=0):    -4751000, -4696000, -4577000 uW (~4.58 W settling)
+
+Runtime PM status:
+  3d00000.gpu:         auto / suspended
+  3d6a000.gmu:         auto / suspended
+  aa00000.video-codec: auto / suspended
+  acb7000.isp:         auto / suspended
+  0004:01:00.0 (WiFi): on / active (8.0 GT/s x2)
+  0006:01:00.0 (NVMe): on / active (16.0 GT/s x4)
+  pcie_aspm policy:    [default]
+  cpuidle cpu0:        WFI + cpu-sleep-0 (98.8% in cpu-sleep-0)
+  cpufreq:             schedutil, min=710400 kHz, idle ~806-998 MHz
