@@ -8,6 +8,7 @@
  *   - 0x0114 (gravity + linear accel): qcom-sam-gravity, qcom-sam-linaccel
  *   - 0x0112 (9-axis rotation vector): qcom-sam-rot
  *   - 0x012b (6-axis game rot vector): qcom-sam-gamerot
+ *   - 0x0125 (step counter/pedometer): qcom-sam-steps (IIO_STEPS)
  *   - 0x012f (event-driven motion):    qcom-sam-motion-wake (KEY_WAKEUP)
  *
  * Each read_raw() uses a 100 ms cache; on miss it sends SAM ENABLE (0x0002),
@@ -36,11 +37,13 @@
 #define SNS_SAM_SVC_MAG			0x0111 /* 273: filtered/cal mag (3f+u8) */
 #define SNS_SAM_SVC_ROT_VEC		0x0112 /* 274: 9-axis rot vec (4f+2u8) */
 #define SNS_SAM_SVC_GRAVITY		0x0114 /* 276: grav + lin accel (6f+u8) */
+#define SNS_SAM_SVC_PED			0x0125 /* 293: step counter/pedometer */
 #define SNS_SAM_SVC_GAME_RV		0x012b /* 299: 6-axis game rv (4f+2u8) */
 #define SNS_SAM_SVC_MOTION		0x012f /* 303: event-driven motion wake */
 
 #define SNS_SAM_MSG_ENABLE		0x0002
 #define SNS_SAM_MSG_DISABLE		0x0003
+#define SNS_SAM_MSG_GET_REPORT		0x0004
 #define SNS_SAM_MSG_REPORT_IND		0x0005
 
 #define SNS_SAM_PERIOD_Q16		0x00000ccd /* ~0.05 s (20 Hz) */
@@ -56,6 +59,7 @@ enum qcom_sam_kind {
 	SAM_KIND_MAG,
 	SAM_KIND_ROT_VEC,
 	SAM_KIND_GAME_RV,
+	SAM_KIND_STEPS,
 	SAM_KIND_COUNT,
 };
 
@@ -91,7 +95,11 @@ struct qcom_sam {
 	struct qcom_sam_svc svc_mag;
 	struct qcom_sam_svc svc_rot;
 	struct qcom_sam_svc svc_game;
+	struct qcom_sam_svc svc_ped;
 	struct qcom_sam_svc svc_motion;
+
+	bool ped_enabled;
+	u8 ped_inst;
 
 	struct input_dev *wake_dev;
 	bool motion_armed;
@@ -420,12 +428,183 @@ static int qcom_sam_read_raw_multi(struct iio_dev *indio_dev,
 	return ret;
 }
 
+static int sam_ped_set_enable(struct qcom_sam *sam, bool enable)
+{
+	u8 tlvs[16];
+	u8 res = 0xff, inst_id = 0xff;
+	int off, tlen, ret;
+	unsigned long timeout;
+
+	if (!sam->svc_ped.online)
+		return -ENODEV;
+
+	if (!enable) {
+		if (!sam->ped_enabled)
+			return 0;
+		if (sam->ped_inst != 0xff) {
+			tlvs[0] = 0x01;
+			put_unaligned_le16(1, tlvs + 1);
+			tlvs[3] = sam->ped_inst;
+			sam_send_qmi(sam, &sam->svc_ped.addr,
+				     SNS_SAM_MSG_DISABLE, tlvs, 4);
+		}
+		sam->ped_enabled = false;
+		sam->ped_inst = 0xff;
+		return 0;
+	}
+
+	if (sam->ped_enabled)
+		return 0;
+
+	/* TLV 0x01: report_period = 0; TLV 0x11: step_count_threshold = 0 */
+	tlvs[0] = 0x01;
+	put_unaligned_le16(4, tlvs + 1);
+	put_unaligned_le32(0, tlvs + 3);
+	tlvs[7] = 0x11;
+	put_unaligned_le16(4, tlvs + 8);
+	put_unaligned_le32(0, tlvs + 10);
+
+	reinit_completion(&sam->resp_done);
+	sam->pending_resp = true;
+	sam->expect_resp_mid = SNS_SAM_MSG_ENABLE;
+	ret = sam_send_qmi(sam, &sam->svc_ped.addr, SNS_SAM_MSG_ENABLE,
+			   tlvs, 14);
+	if (ret < 0) {
+		sam->pending_resp = false;
+		return ret;
+	}
+	timeout = wait_for_completion_timeout(&sam->resp_done,
+					      msecs_to_jiffies(500));
+	sam->pending_resp = false;
+	if (!timeout || sam->resp_len < 7)
+		return -ETIMEDOUT;
+
+	tlen = get_unaligned_le16(sam->resp_buf + 5);
+	for (off = 7; off + 3 <= sam->resp_len && off + 3 <= 7 + tlen; ) {
+		u8 t = sam->resp_buf[off];
+		u16 l = get_unaligned_le16(sam->resp_buf + off + 1);
+
+		off += 3;
+		if (off + l > sam->resp_len)
+			break;
+		if (t == 0x02 && l >= 2)
+			res = sam->resp_buf[off];
+		else if (t == 0x10 && l >= 1)
+			inst_id = sam->resp_buf[off];
+		off += l;
+	}
+	if (res != 0 || inst_id == 0xff)
+		return -EIO;
+
+	sam->ped_inst = inst_id;
+	sam->ped_enabled = true;
+	return 0;
+}
+
+static int sam_ped_get_steps(struct qcom_sam *sam, int *steps)
+{
+	u8 tlvs[4];
+	int off, tlen, ret;
+	unsigned long timeout;
+
+	if (!sam->ped_enabled || sam->ped_inst == 0xff) {
+		*steps = 0;
+		return 0;
+	}
+	if (!sam->svc_ped.online)
+		return -ENODEV;
+
+	tlvs[0] = 0x01;
+	put_unaligned_le16(1, tlvs + 1);
+	tlvs[3] = sam->ped_inst;
+
+	reinit_completion(&sam->resp_done);
+	sam->pending_resp = true;
+	sam->expect_resp_mid = SNS_SAM_MSG_GET_REPORT;
+	ret = sam_send_qmi(sam, &sam->svc_ped.addr, SNS_SAM_MSG_GET_REPORT,
+			   tlvs, 4);
+	if (ret < 0) {
+		sam->pending_resp = false;
+		return ret;
+	}
+	timeout = wait_for_completion_timeout(&sam->resp_done,
+					      msecs_to_jiffies(500));
+	sam->pending_resp = false;
+	if (!timeout || sam->resp_len < 7)
+		return -ETIMEDOUT;
+
+	tlen = get_unaligned_le16(sam->resp_buf + 5);
+	for (off = 7; off + 3 <= sam->resp_len && off + 3 <= 7 + tlen; ) {
+		u8 t = sam->resp_buf[off];
+		u16 l = get_unaligned_le16(sam->resp_buf + off + 1);
+
+		off += 3;
+		if (off + l > sam->resp_len)
+			break;
+		if (t == 0x12 && l >= 6) {
+			/* QMI wire layout: u8 event, u8 conf, u32 step_count */
+			*steps = (int)get_unaligned_le32(sam->resp_buf + off + 2);
+			return 0;
+		}
+		off += l;
+	}
+	return -EIO;
+}
+
+static int qcom_sam_steps_read_raw(struct iio_dev *indio_dev,
+				   struct iio_chan_spec const *chan,
+				   int *val, int *val2, long mask)
+{
+	struct qcom_sam_dev *sdev = iio_priv(indio_dev);
+	struct qcom_sam *sam = sdev->sam;
+	int ret = 0;
+
+	switch (mask) {
+	case IIO_CHAN_INFO_ENABLE:
+		mutex_lock(&sam->io_lock);
+		*val = sam->ped_enabled ? 1 : 0;
+		mutex_unlock(&sam->io_lock);
+		return IIO_VAL_INT;
+
+	case IIO_CHAN_INFO_PROCESSED:
+		mutex_lock(&sam->io_lock);
+		ret = sam_ped_get_steps(sam, val);
+		mutex_unlock(&sam->io_lock);
+		return ret ? ret : IIO_VAL_INT;
+
+	default:
+		return -EINVAL;
+	}
+}
+
+static int qcom_sam_steps_write_raw(struct iio_dev *indio_dev,
+				    struct iio_chan_spec const *chan,
+				    int val, int val2, long mask)
+{
+	struct qcom_sam_dev *sdev = iio_priv(indio_dev);
+	struct qcom_sam *sam = sdev->sam;
+	int ret;
+
+	if (mask != IIO_CHAN_INFO_ENABLE)
+		return -EINVAL;
+
+	mutex_lock(&sam->io_lock);
+	ret = sam_ped_set_enable(sam, !!val);
+	mutex_unlock(&sam->io_lock);
+	return ret;
+}
+
 static const struct iio_info qcom_sam_vec_info = {
 	.read_raw = qcom_sam_read_raw,
 };
 
 static const struct iio_info qcom_sam_rot_info = {
 	.read_raw_multi = qcom_sam_read_raw_multi,
+};
+
+static const struct iio_info qcom_sam_steps_info = {
+	.read_raw = qcom_sam_steps_read_raw,
+	.write_raw = qcom_sam_steps_write_raw,
 };
 
 #define SAM_VEC_CHAN(_type, _mod, _idx) {				\
@@ -462,6 +641,14 @@ static const struct iio_chan_spec qcom_sam_rot_chans[] = {
 		.channel2 = IIO_MOD_QUATERNION,
 		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
 		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
+	},
+};
+
+static const struct iio_chan_spec qcom_sam_steps_chans[] = {
+	{
+		.type = IIO_STEPS,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED) |
+				      BIT(IIO_CHAN_INFO_ENABLE),
 	},
 };
 
@@ -558,6 +745,17 @@ static void sam_handle_new_server(struct qcom_sam *sam,
 				      qcom_sam_rot_chans,
 				      ARRAY_SIZE(qcom_sam_rot_chans),
 				      &qcom_sam_rot_info);
+	} else if (svc == SNS_SAM_SVC_PED) {
+		sam->svc_ped.addr.sq_family = AF_QIPCRTR;
+		sam->svc_ped.addr.sq_node = node;
+		sam->svc_ped.addr.sq_port = port;
+		sam->svc_ped.online = true;
+		dev_info(&sam->pdev->dev, "SNS_SAM_PED online at node=%u port=%u\n",
+			 node, port);
+		qcom_sam_register_iio(sam, SAM_KIND_STEPS, "qcom-sam-steps",
+				      qcom_sam_steps_chans,
+				      ARRAY_SIZE(qcom_sam_steps_chans),
+				      &qcom_sam_steps_info);
 	} else if (svc == SNS_SAM_SVC_MOTION) {
 		sam->svc_motion.addr.sq_family = AF_QIPCRTR;
 		sam->svc_motion.addr.sq_node = node;
@@ -605,7 +803,11 @@ static void sam_handle_del_server(struct qcom_sam *sam,
 		sam->svc_rot.online = false;
 	else if (svc == SNS_SAM_SVC_GAME_RV)
 		sam->svc_game.online = false;
-	else if (svc == SNS_SAM_SVC_MOTION) {
+	else if (svc == SNS_SAM_SVC_PED) {
+		sam->svc_ped.online = false;
+		sam->ped_enabled = false;
+		sam->ped_inst = 0xff;
+	} else if (svc == SNS_SAM_SVC_MOTION) {
 		sam->svc_motion.online = false;
 		sam->motion_armed = false;
 	}
@@ -692,6 +894,7 @@ static int sam_rx_fn(void *arg)
 	sam_send_lookup(sam, SNS_SAM_SVC_MAG);
 	sam_send_lookup(sam, SNS_SAM_SVC_ROT_VEC);
 	sam_send_lookup(sam, SNS_SAM_SVC_GAME_RV);
+	sam_send_lookup(sam, SNS_SAM_SVC_PED);
 	sam_send_lookup(sam, SNS_SAM_SVC_MOTION);
 
 	while (!kthread_should_stop()) {
@@ -850,7 +1053,9 @@ static int __init qcom_sam_init(void)
 	sam->svc_mag.svc_id = SNS_SAM_SVC_MAG;
 	sam->svc_rot.svc_id = SNS_SAM_SVC_ROT_VEC;
 	sam->svc_game.svc_id = SNS_SAM_SVC_GAME_RV;
+	sam->svc_ped.svc_id = SNS_SAM_SVC_PED;
 	sam->svc_motion.svc_id = SNS_SAM_SVC_MOTION;
+	sam->ped_inst = 0xff;
 	sam->motion_inst = 0xff;
 
 	ret = platform_driver_register(&qcom_sam_driver);
@@ -895,6 +1100,11 @@ static void __exit qcom_sam_exit(void)
 	if (!sam)
 		return;
 
+	if (sam->ped_enabled) {
+		mutex_lock(&sam->io_lock);
+		sam_ped_set_enable(sam, false);
+		mutex_unlock(&sam->io_lock);
+	}
 	kthread_stop(sam->thread);
 	if (sam->wake_dev)
 		input_unregister_device(sam->wake_dev);
