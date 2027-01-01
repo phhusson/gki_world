@@ -1039,10 +1039,13 @@
  */
 &soc {
 	pd_isppre: power-domain@15862500 {
-		compatible = "samsung,exynos9820-pd";
+		compatible = "samsung,exynos9820-pd-isppre";
 		reg = <0x15862500 0x20>;
 		#power-domain-cells = <0>;
 		label = "ISPPRE";
+		samsung,need-smc = <0x17010204>;
+		samsung,tzpc-save;
+		samsung,no-stay-on;
 	};
 
 	/* The 3AA/ISP live in ISPHQ and ISPLP (vendor need_smc 0x17710204
@@ -1052,6 +1055,9 @@
 		reg = <0x15862400 0x20>;
 		#power-domain-cells = <0>;
 		label = "ISPHQ";
+		samsung,need-smc = <0x17710204>;
+		samsung,tzpc-save;
+		samsung,no-stay-on;
 	};
 
 	/* pd_isplp is defined in exynos9820.dtsi with samsung,need-smc = <0x17410204>. */

@@ -348,9 +348,15 @@ static int exynos_csis_start(struct exynos_csis *csis)
 			 csis->buf_size, &csis->buf_phys);
 	}
 
-	ret = exynos_csis_phy_power(csis, true);
-	if (ret)
+	ret = pm_runtime_resume_and_get(csis->dev);
+	if (ret < 0)
 		return ret;
+
+	ret = exynos_csis_phy_power(csis, true);
+	if (ret) {
+		pm_runtime_put_sync(csis->dev);
+		return ret;
+	}
 
 	u32 width = csis->cfg_width ? csis->cfg_width : CSIS_DEFAULT_WIDTH;
 	u32 height = csis->cfg_height ? csis->cfg_height : CSIS_DEFAULT_HEIGHT;
@@ -362,8 +368,11 @@ static int exynos_csis_start(struct exynos_csis *csis)
 
 	/* Bring the receiver out of reset before programming it. */
 	ret = exynos_csis_reset(csis);
-	if (ret)
+	if (ret) {
+		exynos_csis_phy_power(csis, false);
+		pm_runtime_put_sync(csis->dev);
 		return ret;
+	}
 
 	/* Mask the supported interrupt sources. */
 	csis_write(csis, CSIS_REG_INT_MSK0, otf ? CSIS_INT_FS_CH0 : CSIS_INT_MASK0);
@@ -479,6 +488,7 @@ static void exynos_csis_stop(struct exynos_csis *csis)
 
 	exynos_csis_phy_power(csis, false);
 	csis->streaming = false;
+	pm_runtime_put_sync(csis->dev);
 }
 
 static irqreturn_t exynos_csis_irq(int irq, void *data)
@@ -686,7 +696,11 @@ static ssize_t regs_show(struct device *dev, struct device_attribute *attr,
 			 char *buf)
 {
 	struct exynos_csis *csis = dev_get_drvdata(dev);
-	int pos = 0;
+	int pos = 0, ret;
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
 
 	pos += sysfs_emit_at(buf, pos,
 			     "version=0x%08x cmn=0x%08x phy=0x%08x\n",
@@ -719,6 +733,7 @@ static ssize_t regs_show(struct device *dev, struct device_attribute *attr,
 			     readl(csis->dma + CSIS_DMA_REG_CTRL),
 			     readl(csis->dma + CSIS_DMA_REG_SRAM_SPLIT));
 
+	pm_runtime_put_sync(dev);
 	return pos;
 }
 static DEVICE_ATTR_RO(regs);
@@ -801,18 +816,10 @@ static const struct attribute_group exynos_csis_attr_group = {
 static int exynos_csis_runtime_resume(struct device *dev)
 {
 	struct exynos_csis *csis = dev_get_drvdata(dev);
-	int ret;
 
-	ret = clk_prepare_enable(csis->bus_clk);
-	if (ret)
-		return ret;
-
-	if (csis->cis_clk) {
-		ret = clk_prepare_enable(csis->cis_clk);
-		if (ret)
-			clk_disable_unprepare(csis->bus_clk);
-	}
-	return ret;
+	if (csis->cis_clk)
+		return clk_prepare_enable(csis->cis_clk);
+	return 0;
 }
 
 static int exynos_csis_runtime_suspend(struct device *dev)
@@ -821,7 +828,6 @@ static int exynos_csis_runtime_suspend(struct device *dev)
 
 	if (csis->cis_clk)
 		clk_disable_unprepare(csis->cis_clk);
-	clk_disable_unprepare(csis->bus_clk);
 	return 0;
 }
 
@@ -898,7 +904,12 @@ static int exynos_csis_probe(struct platform_device *pdev)
 	csis->cfg_vc1_height = 684;
 	csis->cfg_speed = CSIS_DEFAULT_SPEED;
 
-	csis->bus_clk = devm_clk_get_optional(dev, "bus");
+	/*
+	 * Keep CMU_TOP's ISPPRE bus clock in HW-auto-gate mode across
+	 * pd_isppre power cycles so the PMU Q-Channel power-down handshake
+	 * never stalls with ISPPRE_STATES=0x15.
+	 */
+	csis->bus_clk = devm_clk_get_optional_enabled(dev, "bus");
 	if (IS_ERR(csis->bus_clk))
 		return dev_err_probe(dev, PTR_ERR(csis->bus_clk),
 				     "failed to get bus clock\n");
@@ -911,6 +922,8 @@ static int exynos_csis_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, csis);
 
 	pm_runtime_set_suspended(dev);
+	pm_runtime_set_autosuspend_delay(dev, 100);
+	pm_runtime_use_autosuspend(dev);
 	pm_runtime_enable(dev);
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret) {
@@ -966,7 +979,9 @@ static int exynos_csis_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_unregister;
 
-	/* Keep ISPPRE and the CSIS clocks on for the capture path. */
+	/* Release probe ref so ISPPRE and CSIS clocks power off when idle. */
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
 	return 0;
 
 err_unregister:
@@ -978,6 +993,7 @@ err_media:
 err_power:
 	pm_runtime_put_sync(dev);
 err_pm:
+	pm_runtime_dont_use_autosuspend(dev);
 	pm_runtime_disable(dev);
 	return ret;
 }
@@ -999,7 +1015,7 @@ static void exynos_csis_remove(struct platform_device *pdev)
 	v4l2_async_unregister_subdev(&csis->sd);
 	v4l2_subdev_cleanup(&csis->sd);
 	media_entity_cleanup(&csis->sd.entity);
-	pm_runtime_put_sync(csis->dev);
+	pm_runtime_dont_use_autosuspend(csis->dev);
 	pm_runtime_disable(csis->dev);
 	mutex_destroy(&csis->lock);
 }
