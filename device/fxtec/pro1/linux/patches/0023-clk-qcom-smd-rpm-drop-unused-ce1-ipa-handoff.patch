@@ -1,8 +1,8 @@
 diff --git a/drivers/clk/qcom/clk-smd-rpm.c b/drivers/clk/qcom/clk-smd-rpm.c
-index 103db984a..40a16c879 100644
+index 103db984a..11960ddfc 100644
 --- a/drivers/clk/qcom/clk-smd-rpm.c
 +++ b/drivers/clk/qcom/clk-smd-rpm.c
-@@ -1388,6 +1388,50 @@ static int rpm_smd_clk_probe(struct platform_device *pdev)
+@@ -1388,6 +1388,60 @@ static int rpm_smd_clk_probe(struct platform_device *pdev)
  			goto err;
  	}
  
@@ -48,6 +48,16 @@ index 103db984a..40a16c879 100644
 +		zero.key = cpu_to_le32(r->rpm_key);
 +		qcom_rpm_smd_write(rpmcc_smd_rpm, QCOM_SMD_RPM_SLEEP_STATE,
 +				   r->rpm_res_type, r->rpm_clk_id, &zero, sizeof(zero));
++		if (r->rpm_res_type == QCOM_SMD_RPM_MEM_CLK && r->rpm_clk_id == 0) {
++			struct clk_smd_rpm_req cap = {
++				.key = cpu_to_le32(r->rpm_key),
++				.nbytes = cpu_to_le32(sizeof(u32)),
++				.value = cpu_to_le32(1555200),
++			};
++
++			qcom_rpm_smd_write(rpmcc_smd_rpm, QCOM_SMD_RPM_ACTIVE_STATE,
++					   r->rpm_res_type, r->rpm_clk_id, &cap, sizeof(cap));
++		}
 +	}
 +
  	for (i = 0; i < num_clks; i++) {

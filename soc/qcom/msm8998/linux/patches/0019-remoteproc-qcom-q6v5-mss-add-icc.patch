@@ -59,7 +59,19 @@ index 2f71ed2fe..cf72ce231 100644
  
  	return 0;
  }
-@@ -2153,6 +2175,19 @@ static int q6v5_probe(struct platform_device *pdev)
+@@ -1789,6 +1811,11 @@ static void qcom_msa_handover(struct qcom_q6v5 *q6v5)
+ {
+ 	struct q6v5 *qproc = container_of(q6v5, struct q6v5, q6v5);
+ 
++	if (qproc->imem_path)
++		icc_set_bw(qproc->imem_path, 0, 0);
++	if (qproc->icc_path)
++		icc_set_bw(qproc->icc_path, 0, 0);
++
+ 	q6v5_clk_disable(qproc->dev, qproc->proxy_clks,
+ 			 qproc->proxy_clk_count);
+ 	q6v5_regulator_disable(qproc, qproc->proxy_regs,
+@@ -2153,6 +2180,19 @@ static int q6v5_probe(struct platform_device *pdev)
  		return ret;
  	qproc->active_clk_count = ret;
  
