@@ -1,0 +1,28 @@
+ThinkPad T14s Gen 6 (21N1, X1E78100) Hardware Video Decode (qcom-iris)
+Date: 2027-01-01
+
+Configuration:
+  board.dts: &iris { firmware-name = "qcom/x1e80100/LENOVO/21N1/qcvss8380.mbn"; status = "okay"; };
+  config.fragment: CONFIG_VIDEO_QCOM_IRIS=y, CONFIG_SM_VIDEOCC_8550=y
+  build-linux.sh: bundle qcvss8380.mbn.zst and /bin/gkiw-vdec-test
+
+Devices:
+  /dev/video16: qcom-iris-decoder (platform:aa00000.video-codec:de, IOMMU group 5)
+  /dev/video17: qcom-iris-encoder
+
+Supported formats (gkiw-vdec-test /dev/video16):
+  OUTPUT (coded): H264, HEVC, VP90
+  CAPTURE (raw):  NV12 (Y/UV 4:2:0)
+
+Live H.264 decode verification (320x240 baseline, 5259 bytes, 0.25s @ 25fps):
+  SOURCE_CHANGE: 384x256 NV12 bpl=384 size=147456
+  CAPTURE STREAMON OK (8 bufs)
+  DECODED FRAME 0: bytesused=147456 non_00=147456 non_AA=108192 first=[10 10 10 10] flags=0x4009
+  DECODED FRAME 1: bytesused=147456 non_00=147456 non_AA=108159 first=[10 10 10 10] flags=0x4011
+  DECODED FRAME 2: bytesused=147456 non_00=147456 non_AA=108137 first=[10 10 10 10] flags=0x4011
+  DECODED FRAME 3: bytesused=147456 non_00=147456 non_AA=108157 first=[10 10 10 10] flags=0x4011
+  DECODED FRAME 4: bytesused=147456 non_00=147456 non_AA=108151 first=[10 10 10 10] flags=0x4011
+  DECODED FRAME 5: bytesused=147456 non_00=147456 non_AA=108170 first=[10 10 10 10] flags=0x4011
+  DECODED FRAME 6: bytesused=147456 non_00=147456 non_AA=108155 first=[10 10 10 10] flags=0x4011
+  DECODED FRAME 7: bytesused=0 non_00=0 non_AA=0 first=[aa aa aa aa] flags=0x104001 (V4L2_BUF_FLAG_LAST EOS)
+  Zero SMMU faults, zero errors.

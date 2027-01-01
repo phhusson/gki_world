@@ -76,6 +76,7 @@ mkdir -p "$R/bin" "$R/sbin" "$R/usr/bin" "$R/usr/sbin" "$R/lib" "$R/usr/lib" \
 "$CC" -static -O2 -s -o "$R/bin/i2cscan" "$ROOT/global/harness/linux/i2cscan.c"
 "$CC" -static -O2 -s -o "$R/bin/gkiw-drmtest" "$ROOT/global/harness/linux/gkiw-drmtest.c"
 "$CC" -static -O2 -s -o "$R/bin/gkiw-camtest" "$DEV/linux/gkiw-camtest.c"
+"$CC" -static -O2 -s -o "$R/bin/gkiw-vdec-test" "$DEV/linux/gkiw-vdec-test.c"
 
 cat > "$R/init" <<'INITEOF'
 #!/bin/sh
@@ -192,7 +193,8 @@ if [ -d "$FW_T14S" ]; then
 	mkdir -p "$R/lib/firmware/qcom/x1e80100/LENOVO/21N1"
 	for f in adsp_dtbs.elf.zst adspr.jsn adsps.jsn adspua.jsn battmgr.jsn \
 		cdsp_dtbs.elf.zst cdspr.jsn qcadsp8380.mbn.zst qccdsp8380.mbn.zst \
-		qcdxkmsuc8380.mbn.zst X1E80100-LENOVO-Thinkpad-T14s-tplg.bin.zst; do
+		qcdxkmsuc8380.mbn.zst qcvss8380.mbn.zst \
+		X1E80100-LENOVO-Thinkpad-T14s-tplg.bin.zst; do
 		[ -f "$FW_T14S/$f" ] && cp -L "$FW_T14S/$f" "$R/lib/firmware/qcom/x1e80100/LENOVO/21N1/"
 	done
 	if [ -f "$FW_T14S/X1E80100-LENOVO-Thinkpad-T14s-tplg.bin.zst" ]; then
