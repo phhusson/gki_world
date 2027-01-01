@@ -8,9 +8,9 @@
 #   device/freebox/fbx7hd/linux/build-linux.sh [--kernel <dir>]
 #
 # Environment:
-#   KERNEL         kernel checkout (default: .kernel/fbx7hd-v7.3.6, a git
-#                  worktree of .kernel/v7.3.6 so other ports' local changes
-#                  never leak into this build)
+#   KERNEL         kernel checkout (default: .kernel/fbx7hd-6.18, a git
+#                  worktree of .kernel/linux-6.18.y so other ports' local
+#                  changes never leak into this build)
 #   JOBS           parallel build jobs
 #   CROSS_COMPILE  default: aarch64-linux-gnu-
 #   SERIAL         USB serial for androidboot.serialno (default 2369662923)
@@ -30,7 +30,7 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
 DEV=$ROOT/device/freebox/fbx7hd
-KERNEL=${KERNEL:-$ROOT/.kernel/fbx7hd-v7.3.6}
+KERNEL=${KERNEL:-$ROOT/.kernel/fbx7hd-6.18}
 OUT=$ROOT/.bootloader/build-fbx7hd-linux
 JOBS=${JOBS:-$(nproc)}
 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
@@ -48,8 +48,8 @@ while [ $# -gt 0 ]; do
 done
 
 if [ ! -f "$KERNEL/Makefile" ]; then
-	echo "creating kernel worktree $KERNEL from .kernel/v7.3.6"
-	git -C "$ROOT/.kernel/v7.3.6" worktree add --detach "$KERNEL" v7.3.6
+	echo "creating kernel worktree $KERNEL from .kernel/linux-6.18.y"
+	git -C "$ROOT/.kernel/linux-6.18.y" worktree add --detach "$KERNEL" HEAD
 fi
 
 KBUILD="make -C $KERNEL ARCH=arm64 CROSS_COMPILE=$CROSS_COMPILE"
@@ -238,6 +238,9 @@ cp "$KERNEL/arch/arm64/boot/dts/qcom/$DTB_NAME.dtb" "$OUT/"
 GPU_CMDLINE=
 case " $DTS_DEFINES " in
 *" FBX_GPU "*) GPU_CMDLINE="msm.separate_gpu_kms=1" ;;
+esac
+case " $DTS_DEFINES " in
+*" FBX_HDMI "*) GPU_CMDLINE="${GPU_CMDLINE:+$GPU_CMDLINE }msm.dpu_use_virtual_planes=1" ;;
 esac
 CMDLINE="ignore_loglevel loglevel=8 nokaslr clk_ignore_unused pd_ignore_unused oops=panic panic=10 watchdog.open_timeout=60 androidboot.serialno=$SERIAL $GPU_CMDLINE ${EXTRA_CMDLINE:-}"
 
