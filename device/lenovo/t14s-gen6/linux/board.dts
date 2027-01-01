@@ -382,19 +382,19 @@
 			      "vfe_lite_ahb",
 			      "vfe_lite_csid";
 
-		interrupts = <GIC_SPI 463 IRQ_TYPE_EDGE_RISING>,
-			     <GIC_SPI 465 IRQ_TYPE_EDGE_RISING>,
-			     <GIC_SPI 467 IRQ_TYPE_EDGE_RISING>,
-			     <GIC_SPI 469 IRQ_TYPE_EDGE_RISING>,
+		interrupts = <GIC_SPI 464 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 466 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 468 IRQ_TYPE_EDGE_RISING>,
 			     <GIC_SPI 689 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 765 IRQ_TYPE_EDGE_RISING>,
 			     <GIC_SPI 477 IRQ_TYPE_EDGE_RISING>,
 			     <GIC_SPI 478 IRQ_TYPE_EDGE_RISING>,
 			     <GIC_SPI 479 IRQ_TYPE_EDGE_RISING>,
 			     <GIC_SPI 122 IRQ_TYPE_EDGE_RISING>,
-			     <GIC_SPI 464 IRQ_TYPE_EDGE_RISING>,
-			     <GIC_SPI 466 IRQ_TYPE_EDGE_RISING>,
-			     <GIC_SPI 764 IRQ_TYPE_EDGE_RISING>,
-			     <GIC_SPI 765 IRQ_TYPE_EDGE_RISING>;
+			     <GIC_SPI 463 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 465 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 469 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 764 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "csid0",
 				  "csid1",
 				  "csid2",
@@ -422,7 +422,9 @@
 				     "sf_mnoc",
 				     "sf_icp_mnoc";
 
-		iommus = <&apps_smmu 0x1800 0x60>;
+		iommus = <&apps_smmu 0x0800 0x60>,
+			 <&apps_smmu 0x1800 0x60>,
+			 <&apps_smmu 0x18a0 0x0>;
 
 		power-domains = <&camcc CAM_CC_IFE_0_GDSC>,
 				<&camcc CAM_CC_IFE_1_GDSC>,
@@ -444,7 +446,8 @@
 				reg = <4>;
 
 				csiphy4_ep: endpoint {
-					data-lanes = <1 2>;
+					clock-lanes = <7>;
+					data-lanes = <0 1>;
 					remote-endpoint = <&ov02c10_ep>;
 				};
 			};

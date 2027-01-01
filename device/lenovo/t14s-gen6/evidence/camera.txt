@@ -128,3 +128,22 @@ ia|v4l"
 [    5.928762] ALSA: Control name 'stream0.vol_ctrl0 MultiMedia1 Playback Volume' truncated to 'stream0.vol_ctrl0 MultiMedia1 Playback Volu'
 [    5.930160] ALSA: Control name 'stream1.vol_ctrl1 MultiMedia2 Playback Volume' truncated to 'stream1.vol_ctrl1 MultiMedia2 Playback Volu'
 ~ # echo __OK_END__
+
+=== LIVE FRAME CAPTURE (2027-01-01) ===
+Root causes fixed for live capture:
+1. board.dts: swapped csid* (GIC_SPI 464, 466, 468, 689) and vfe* (GIC_SPI 463, 465, 469) IRQs
+   so CSID0/CSID1 reset ACK fires.
+2. board.dts: set csiphy4_ep to clock-lanes = <7>; data-lanes = <0 1>; (matches X1E80100 wiring).
+3. board.dts: added missing SMMU Stream IDs from IORT.dsl (\_SB.GPU0.AVS0):
+   iommus = <&apps_smmu 0x0800 0x60>, <&apps_smmu 0x1800 0x60>, <&apps_smmu 0x18a0 0x0>;
+   (Without 0x0800 0x60, VFE0 WM24 fired BUF_DONE at 30 fps but wrote all zeros.)
+
+Capture result (gkiw-camtest /tmp/frame.raw 0 300):
+  VID /dev/video0: 1928x1092 fourcc=pgAA bpl=2416 size=2638272
+  FRAME 0: bytesused=2638272 seq=0 non_00=2627807 non_AA=2635872 first=[10 10 10 10 44 10 10 10]
+  FRAME 7: bytesused=2638272 seq=7 non_00=2627754 non_AA=2635988 first=[10 10 10 10 00 10 10 10]
+  SAVED 2638272 bytes -> /tmp/frame.raw (gzipped: 1276749 bytes)
+  img10 stats: min=58 max=1023 mean=79.50 std=69.66 (black level ~63)
+  Demosaiced (GRBG, rotated 180 deg upright): evidence/ov02c10-capture.png (964x546)
+  Note: raw sensor orientation is upside-down; rotation = <180>; can be added to ov02c10 node.
+  Note: gkiw-camtest triggers a reset shortly after STREAMOFF (or ~20s in some runs) - open follow-up.

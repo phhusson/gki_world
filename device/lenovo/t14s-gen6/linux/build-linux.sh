@@ -75,6 +75,7 @@ mkdir -p "$R/bin" "$R/sbin" "$R/usr/bin" "$R/usr/sbin" "$R/lib" "$R/usr/lib" \
 "$CC" -static -O2 -s -o "$R/bin/gkiw-adbd" "$ROOT/global/harness/linux/adbd.c"
 "$CC" -static -O2 -s -o "$R/bin/i2cscan" "$ROOT/global/harness/linux/i2cscan.c"
 "$CC" -static -O2 -s -o "$R/bin/gkiw-drmtest" "$ROOT/global/harness/linux/gkiw-drmtest.c"
+"$CC" -static -O2 -s -o "$R/bin/gkiw-camtest" "$DEV/linux/gkiw-camtest.c"
 
 cat > "$R/init" <<'INITEOF'
 #!/bin/sh
@@ -106,11 +107,25 @@ ln -sf "$G/functions/acm.gs0" "$G/configs/c.1/acm.gs0"
 sleep 1
 echo a800000.usb > "$G/UDC"
 
-# Keep petting the SBSA watchdog while Linux is alive.
+# Host-pet SBSA watchdog: auto-pet during first 45s of boot, then only while
+# /dev/ttyGS0 or /tmp/gkiw-pet has been touched/active within the last 120s.
+# If the host stops talking or the tty wedges, the SoC resets back to fastboot.
 (
 	exec 3>/dev/watchdog
+	boot_t=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+	touch /tmp/gkiw-pet
 	while true; do
-		printf '1' >&3
+		now=$(date +%s)
+		up=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 999)
+		last_pet=$(stat -c %Y /tmp/gkiw-pet 2>/dev/null || echo 0)
+		last_tty=$(stat -c %X /dev/ttyGS0 2>/dev/null || echo 0)
+		last_ttym=$(stat -c %Y /dev/ttyGS0 2>/dev/null || echo 0)
+		last=$last_pet
+		[ "$last_tty" -gt "$last" ] && last=$last_tty
+		[ "$last_ttym" -gt "$last" ] && last=$last_ttym
+		if [ $((up - boot_t)) -lt 45 ] || [ $((now - last)) -lt 120 ]; then
+			printf '1' >&3
+		fi
 		sleep 5
 	done
 ) &
