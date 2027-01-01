@@ -40,6 +40,10 @@ beyond0lte, Exynos9820 + S6E3FA7 1080x2280 command-mode OLED):
     DECON_DATA_PATH_CONTROL_0 == 0) and keep DECON_FRAME_DONE_INT_EN unmasked
     in decon_disable_vblank() so decon_irq() continues re-arming HW_TRIG_EN.
 
+  - Fix s6e3fa7_set_brightness() safety bug: clamp 0x51 to [1, 255] so
+    brightness=0 never writes 0x51 0x00 (which disables AOR dimming and
+    drives the OLED into blinding ~5.8 W full-white HBM).
+
 ---
 diff --git a/include/drm/bridge/samsung-dsim.h b/include/drm/bridge/samsung-dsim.h
 index 607732ab..957616a8 100644
@@ -450,7 +454,7 @@ index fb978a8f..2d3e5e1b 100644
  	if (ret)
  		return ret;
 diff --git a/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c b/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c
-index 0e13bc04..a8dcc657 100644
+index 0e13bc04..0f73e2c1 100644
 --- a/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c
 +++ b/drivers/gpu/drm/panel/panel-samsung-s6e3fa7-beyond0.c
 @@ -13,6 +13,7 @@
@@ -488,7 +492,20 @@ index 0e13bc04..a8dcc657 100644
  
  S6E3FA7_SEQ(seq_te_on, 0x35, 0x00);
  S6E3FA7_SEQ(seq_err_fg, 0xed, 0x4c);
-@@ -279,6 +286,7 @@ static int s6e3fa7_unprepare(struct drm_panel *panel)
+@@ -109,7 +116,11 @@ S6E3FA7_SEQ(seq_scaler, 0xba, 0x01, 0x7b, 0x10, 0x3c);
+ 
+ static int s6e3fa7_set_brightness(struct s6e3fa7 *priv, int brightness)
+ {
+-	u8 buf[2] = { 0x51, clamp_t(int, brightness, 0, 255) };
++	/*
++	 * Never write 0x51 0x00 to S6E3FA7: zero disables AOR dimming on this
++	 * DDIC and forces the panel into blinding full-white HBM (~5.8 W).
++	 */
++	u8 buf[2] = { 0x51, clamp_t(int, brightness, 1, 255) };
+ 
+ 	if (!priv->prepared)
+ 		return 0;
+@@ -279,6 +290,7 @@ static int s6e3fa7_unprepare(struct drm_panel *panel)
  	struct s6e3fa7 *priv = to_s6e3fa7(panel);
  
  	priv->prepared = false;
@@ -496,7 +513,7 @@ index 0e13bc04..a8dcc657 100644
  
  	if (keep_panel)
  		return 0;
-@@ -340,26 +348,188 @@ static int s6e3fa7_disable(struct drm_panel *panel)
+@@ -340,26 +352,188 @@ static int s6e3fa7_disable(struct drm_panel *panel)
  	return 0;
  }
  
@@ -683,7 +700,8 @@ index 0e13bc04..a8dcc657 100644
 +
 +	for (i = 0; i < ARRAY_SIZE(s6e3fa7_modes); i++) {
 +		struct drm_display_mode *mode;
-+
+ 
+-	return drm_connector_helper_get_modes_fixed(connector, &mode);
 +		mode = drm_mode_duplicate(connector->dev,
 +					  &s6e3fa7_modes[i].mode);
 +		if (!mode)
@@ -693,15 +711,14 @@ index 0e13bc04..a8dcc657 100644
 +		drm_mode_probed_add(connector, mode);
 +		count++;
 +	}
- 
--	return drm_connector_helper_get_modes_fixed(connector, &mode);
++
 +	connector->display_info.width_mm = 62;
 +	connector->display_info.height_mm = 132;
 +	return count;
  }
  
  static const struct drm_panel_funcs s6e3fa7_panel_funcs = {
-@@ -383,6 +553,126 @@ static const struct backlight_ops s6e3fa7_bl_ops = {
+@@ -383,6 +557,126 @@ static const struct backlight_ops s6e3fa7_bl_ops = {
  	.update_status = s6e3fa7_bl_update_status,
  };
  
@@ -828,7 +845,7 @@ index 0e13bc04..a8dcc657 100644
  static int s6e3fa7_probe(struct mipi_dsi_device *dsi)
  {
  	static const struct backlight_properties props = {
-@@ -456,6 +746,12 @@ static int s6e3fa7_probe(struct mipi_dsi_device *dsi)
+@@ -456,6 +750,12 @@ static int s6e3fa7_probe(struct mipi_dsi_device *dsi)
  		return dev_err_probe(dev, ret, "Failed to attach to DSI host\n");
  	}
  
@@ -841,7 +858,7 @@ index 0e13bc04..a8dcc657 100644
  	return 0;
  }
  
-@@ -464,6 +760,9 @@ static void s6e3fa7_remove(struct mipi_dsi_device *dsi)
+@@ -464,6 +764,9 @@ static void s6e3fa7_remove(struct mipi_dsi_device *dsi)
  	struct s6e3fa7 *priv = mipi_dsi_get_drvdata(dsi);
  	int ret;
  

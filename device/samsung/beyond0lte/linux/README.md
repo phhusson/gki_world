@@ -610,9 +610,11 @@ secondary cores (`cpu7`–`cpu1`) with zero lockups or dmesg errors.
 
 ### Bus & memory devfreq (`MIF` / `INT`) & CORE PPC bandwidth monitor
 
-`exynos9820-bus-devfreq.patch` (`CONFIG_ARM_EXYNOS_BUS_DEVFREQ=y`,
-`CONFIG_DEVFREQ_GOV_PASSIVE=y`, `CONFIG_DEVFREQ_EVENT_EXYNOS9820_PPC=y`) wires
-up LPDDR4X memory interface (`bus-mif`, `EXYNOS9820_CLK_ACPM_DVFS_MIF`),
+`exynos9820-bus-devfreq.patch` + `exynos9820-acpm-dvfs-clk.patch`
+(`CONFIG_EXYNOS_ACPM_CLK=y`, `CONFIG_ARM_EXYNOS_BUS_DEVFREQ=y`,
+`CONFIG_DEVFREQ_GOV_PASSIVE=y`, `CONFIG_DEVFREQ_EVENT_EXYNOS9820_PPC=y`) wire
+up ACPM DVFS clocks (`exynos-acpm-dvfs.c` + `clk-acpm.c` on Linux 6.18),
+LPDDR4X memory interface (`bus-mif`, `EXYNOS9820_CLK_ACPM_DVFS_MIF`),
 internal bus fabric (`bus-int`, `EXYNOS9820_CLK_ACPM_DVFS_INT`), and the 10
 CORE PPC hardware memory-port monitors:
 
@@ -1804,6 +1806,13 @@ Verified live on SM-G970F (`RF8M40550Q`, `beyond0lte-6.18`):
       - `samsung_dsim_atomic_check()` clears `crtc_state->mode_changed` on refresh-rate-only switches with identical geometry (true DRM fastset — skips panel disable/reset/enable), `decon_atomic_flush()` updates `drm_calc_timestamping_constants()` and triggers `samsung_dsim_update_vrefresh()`, and `panel-samsung-s6e3fa7-beyond0.c` orders D-PHY shadow PLL hop (`phy_configure()` while powered + `DSIM_OPTION_SUITE` bit 0) vs `0xFD[0]`/`0xFE[0]` latch by direction (going down: lower PLL first; going up: raise `f_OSC` first).
       - Visually verified live via standard `DRM_IOCTL_MODE_SETCRTC` across all 7 modes (`60 → 85 → 78 → 68 → 50 → 48 → 45 → 85 Hz`): `59.74 / 84.67 / 77.66 / 68.64 / 49.95 / 47.87 / 44.44 FPS` measured, `11–13 ms` switch without PLL hop, `40–54 ms` with PLL hop, zero blinks, zero `decon_stop`, `reg 0x05 = 0x00`.
       - **DRM client exit / fbdev restore stall fix (`exynos9820_drm_decon.c`)**: `decon_atomic_check()` rejects an active CRTC with zero enabled planes (`-EINVAL`, preventing `atomic_remove_fb()` from triggering DECON with `DECON_DATA_PATH_CONTROL_0 == 0`, which wedged DECON in `IDLE=1, RUN=0`), and `decon_disable_vblank()` leaves `DECON_FRAME_DONE_INT_EN` unmasked while enabled so `decon_irq()` keeps re-arming `DECON_HW_TRIG_EN`. Verified across back-to-back `drm_modes_test` exit → `fbdev` restore → reopen cycles with continuous 60 Hz IRQs in between, zero DRM warnings, and `reg 0x05 = 0x00`.
+      - **`s6e3fa7_set_brightness(0)` HBM safety fix (`panel-samsung-s6e3fa7-beyond0.c`)**: writing `0x51 0x00` to `S6E3FA7` disables AOR dimming and drives the OLED into blinding full-white HBM (`~5.8 W` / `1.4 A`). Clamped `0x51` to `[1, 255]` (`brightness = 0` now stays dim and cool).
+      - **Unblanked auto-self-refresh, PSR, and blanked idle power (`BL=10`, black `/dev/fb0`, `125 mA` USB clamp on `max77705-charger`, `max170xx_battery`, `bus-mif` + `bus-int` active, `reg 0x05 = 0x00`)**:
+        - `60 Hz @ 1143 Mbps` (stock, `simple_ondemand` → `mif=845 MHz`, `int=400 MHz`, `irps=60.9%`): **`1519 mW`** (`-355.9 mA`)
+        - `60 Hz @ 1625 Mbps` (`M=250`, `simple_ondemand` → `mif=546 MHz`, `int=200 MHz`, `irps=70.0%`): **`1198 mW`** (`-280.4 mA`, **`-321 mW`** vs stock; fixed `mif=546 MHz`: `1001 mW`, fixed `mif=421 MHz`: `1040 mW` vs `1056 mW` at `1143 Mbps`)
+        - `60 Hz @ 1755 Mbps` (`M=270`, `simple_ondemand` → `mif=546 MHz`, `int=200 MHz`, `irps=71.6%`): **`1061 mW`** (`-248.9 mA`, **`-458 mW`** vs stock)
+        - **Unblanked PSR** (`decon_pause=1`, 0 Hz DMA, `irps=0.6%`): **`895 mW`** (`-209.7 mA`, **`-624 mW`** vs stock; fixed `mif=421 MHz`: `933 mW`, fixed `mif=546 MHz`: `969 mW`)
+        - **Real DRM DPMS-off blanked** (`DRM_IOCTL_MODE_SETCRTC` off → `decon_stop` + panel/PHY/DSIM power-off): **`702 mW`** (`-163.7 mA`, `simple_ondemand` `mif=421 MHz`, `int=100 MHz`), **`598 mW`** (`-139.2 mA`, fixed `mif=421 MHz`), with clean unblank back to `60 Hz @ 1625 Mbps`.
     - **True full-width oscillator overclock (`0xFD[0]` + `0xFE[0]` bit-7 latch)**:
       - Under L1+L2+L3 test keys (`9f a5 a5; f0 5a 5a; fc 5a 5a`), **`0xFD[0]`** (bits `[5:0]`, stock `0x1c`) controls the DDIC's internal RC oscillator coarse bank and latches when pulsing **`0xFE[0]` bit 7 (`0xB0 → 0x30`)**.
       - Because `0xF2` stays 100% untouched stock (`23 10 08 25 ...`), all horizontal/vertical/LTPS timings scale uniformly with zero X-shift (visually verified full `1080x2280` with 4-edge border pattern).
