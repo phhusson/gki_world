@@ -1,0 +1,38 @@
+From: gki_world <gki_world@local>
+Subject: [PATCH] i2c: mt65xx: do not steal vbus-supply from child I2C devices
+
+of_get_regulator() falls back to of_get_child_regulator() when a supply
+property is absent on the device itself. Calling
+devm_regulator_get_optional(&pdev->dev, "vbus") unconditionally causes
+i2c-mt65xx to steal vbus-supply from child USB Type-C / TCPCI devices on
+the I2C bus (e.g. rt1715@4e), creating a probe-deferral cycle when that
+VBUS regulator depends on a sibling charger on the same bus.
+
+Only request the bus regulator when the I2C controller node itself
+defines vbus-supply.
+---
+diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
+index e30baf200..5d3768c10 100644
+--- a/drivers/i2c/busses/i2c-mt65xx.c
++++ b/drivers/i2c/busses/i2c-mt65xx.c
+@@ -1403,12 +1403,14 @@ static int mtk_i2c_probe(struct platform_device *pdev)
+ 	i2c->adap.quirks = i2c->dev_comp->quirks;
+ 	i2c->adap.timeout = 2 * HZ;
+ 	i2c->adap.retries = 1;
+-	i2c->adap.bus_regulator = devm_regulator_get_optional(&pdev->dev, "vbus");
+-	if (IS_ERR(i2c->adap.bus_regulator)) {
+-		if (PTR_ERR(i2c->adap.bus_regulator) == -ENODEV)
+-			i2c->adap.bus_regulator = NULL;
+-		else
+-			return PTR_ERR(i2c->adap.bus_regulator);
++	if (of_property_present(pdev->dev.of_node, "vbus-supply")) {
++		i2c->adap.bus_regulator = devm_regulator_get_optional(&pdev->dev, "vbus");
++		if (IS_ERR(i2c->adap.bus_regulator)) {
++			if (PTR_ERR(i2c->adap.bus_regulator) == -ENODEV)
++				i2c->adap.bus_regulator = NULL;
++			else
++				return PTR_ERR(i2c->adap.bus_regulator);
++		}
+ 	}
+ 
+ 	ret = mtk_i2c_parse_dt(pdev->dev.of_node, i2c);

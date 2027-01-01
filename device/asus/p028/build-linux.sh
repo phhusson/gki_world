@@ -32,66 +32,37 @@ done
 
 KBUILD="make -C $KERNEL ARCH=arm64 CROSS_COMPILE=$CROSS_COMPILE"
 
-cp "$ROOT/soc/mediatek/mt8163/camera/mt8163-cam.c" \
-   "$KERNEL/drivers/soc/mediatek/"
-if ! grep -q VIDEO_MT8163_CAM "$KERNEL/drivers/soc/mediatek/Kconfig"; then
-	sed -i '/^endmenu$/i\
-config VIDEO_MT8163_CAM\
-\tbool "MediaTek MT8163 V4L2 camera capture driver"\
-\tdepends on VIDEO_DEV && MEDIA_CONTROLLER\
-\tselect VIDEOBUF2_V4L2\
-\tselect VIDEOBUF2_DMA_CONTIG\
-\tselect V4L2_ASYNC\
-\tselect V4L2_FWNODE\
-' "$KERNEL/drivers/soc/mediatek/Kconfig"
-fi
-if ! grep -q mt8163-cam "$KERNEL/drivers/soc/mediatek/Makefile"; then
-	echo 'obj-$(CONFIG_VIDEO_MT8163_CAM) += mt8163-cam.o' \
-		>> "$KERNEL/drivers/soc/mediatek/Makefile"
-else
-	sed -i 's/obj-\$(CONFIG_ARCH_MEDIATEK) += mt8163-cam.o/obj-$(CONFIG_VIDEO_MT8163_CAM) += mt8163-cam.o/' \
-		"$KERNEL/drivers/soc/mediatek/Makefile"
-fi
+# Stage out-of-tree drivers that ship their own Kconfig/Makefile before
+# merge_config so Kconfig symbols resolve cleanly.
+stage_driver_dir() {
+	src=$1
+	dst_rel=$2
+	parent_rel=$(dirname "$dst_rel")
+	sub=$(basename "$dst_rel")
+	mkdir -p "$KERNEL/$dst_rel"
+	cp "$src"/*.c "$src"/Kconfig "$src"/Makefile "$KERNEL/$dst_rel/"
+	for h in "$src"/*.h; do
+		[ -e "$h" ] && cp "$h" "$KERNEL/$dst_rel/"
+	done
+	if ! grep -q "$dst_rel/Kconfig" "$KERNEL/$parent_rel/Kconfig"; then
+		if grep -q '^endmenu$' "$KERNEL/$parent_rel/Kconfig"; then
+			sed -i '/^endmenu$/i\source "'"$dst_rel"'/Kconfig"' \
+				"$KERNEL/$parent_rel/Kconfig"
+		else
+			echo "source \"$dst_rel/Kconfig\"" >> "$KERNEL/$parent_rel/Kconfig"
+		fi
+	fi
+	if ! grep -q "$sub/" "$KERNEL/$parent_rel/Makefile"; then
+		echo "obj-y += $sub/" >> "$KERNEL/$parent_rel/Makefile"
+	fi
+}
 
-rm -rf "$KERNEL/drivers/media/platform/mediatek/mt8163-vdec"
-sed -i '/mt8163-vdec/d' "$KERNEL/drivers/media/platform/mediatek/Makefile"
-mkdir -p "$KERNEL/drivers/media/platform/mediatek/mediatek-vdec"
-cp "$ROOT/global/drivers/media/platform/mediatek-vdec"/mtk-vdec*.c \
-   "$ROOT/global/drivers/media/platform/mediatek-vdec/mtk-vdec.h" \
-   "$ROOT/global/drivers/media/platform/mediatek-vdec/Kconfig" \
-   "$ROOT/global/drivers/media/platform/mediatek-vdec/Makefile" \
-   "$KERNEL/drivers/media/platform/mediatek/mediatek-vdec/"
-if ! grep -q 'mediatek-vdec/Kconfig' "$KERNEL/drivers/media/platform/mediatek/Kconfig"; then
-	echo 'source "drivers/media/platform/mediatek/mediatek-vdec/Kconfig"' \
-		>> "$KERNEL/drivers/media/platform/mediatek/Kconfig"
-fi
-if ! grep -q mediatek-vdec "$KERNEL/drivers/media/platform/mediatek/Makefile"; then
-	echo 'obj-$(CONFIG_VIDEO_MEDIATEK_VDEC) += mediatek-vdec/' \
-		>> "$KERNEL/drivers/media/platform/mediatek/Makefile"
-fi
-
-cp "$ROOT/soc/mediatek/mt8163/audio/mt8163-audio.c" \
-   "$KERNEL/drivers/soc/mediatek/"
-rm -f "$KERNEL/drivers/soc/mediatek/mt8163-mic.c"
-sed -i '/mt8163-mic/d' "$KERNEL/drivers/soc/mediatek/Makefile"
-if ! grep -q SND_MT8163_AUDIO "$KERNEL/drivers/soc/mediatek/Kconfig"; then
-	cat >> "$KERNEL/drivers/soc/mediatek/Kconfig" <<'EOF'
-
-config SND_MT8163_AUDIO
-	bool "MediaTek MT8163 AFE + MT6323 ALSA audio"
-	depends on ARCH_MEDIATEK && SND
-	select SND_PCM
-	select SND_JACK
-	select SND_JACK_INPUT_DEV
-EOF
-elif ! grep -q SND_JACK "$KERNEL/drivers/soc/mediatek/Kconfig"; then
-	sed -i '/select SND_PCM/a\\tselect SND_JACK\n\tselect SND_JACK_INPUT_DEV' \
-		"$KERNEL/drivers/soc/mediatek/Kconfig"
-fi
-if ! grep -q mt8163-audio "$KERNEL/drivers/soc/mediatek/Makefile"; then
-	echo 'obj-$(CONFIG_SND_MT8163_AUDIO) += mt8163-audio.o' \
-		>> "$KERNEL/drivers/soc/mediatek/Makefile"
-fi
+stage_driver_dir "$ROOT/soc/mediatek/mt8163/camera" drivers/soc/mediatek/mt8163-cam
+stage_driver_dir "$ROOT/soc/mediatek/mt8163/audio" drivers/soc/mediatek/mt8163-audio
+stage_driver_dir "$ROOT/soc/mediatek/mt8163/consys" drivers/soc/mediatek/mt8163-consys
+stage_driver_dir "$ROOT/soc/mediatek/mt8163/spm" drivers/soc/mediatek/mt8163-spm
+stage_driver_dir "$ROOT/soc/mediatek/mt8163/power" drivers/power/supply/mt6323-battery
+stage_driver_dir "$ROOT/global/drivers/media/platform/mediatek-vdec" drivers/media/platform/mediatek/mediatek-vdec
 
 $KBUILD allnoconfig
 CONF_TMP=$(mktemp -d)
@@ -143,33 +114,12 @@ if ! grep -q panel-asus-p028 "$KERNEL/drivers/gpu/drm/panel/Makefile"; then
 		>> "$KERNEL/drivers/gpu/drm/panel/Makefile"
 fi
 
-cp "$ROOT/soc/mediatek/mt8163/consys/mt8163-consys.c" \
-   "$KERNEL/drivers/soc/mediatek/"
-if ! grep -q mt8163-consys "$KERNEL/drivers/soc/mediatek/Makefile"; then
-	echo 'obj-$(CONFIG_ARCH_MEDIATEK) += mt8163-consys.o' \
-		>> "$KERNEL/drivers/soc/mediatek/Makefile"
-fi
-
 cp "$ROOT/global/drivers/gnss/ugnss/ugnss.c" \
    "$ROOT/global/drivers/gnss/ugnss/ugnss.h" \
    "$KERNEL/drivers/gnss/"
 if ! grep -q 'ugnss.o' "$KERNEL/drivers/gnss/Makefile"; then
 	echo 'obj-$(CONFIG_GNSS) += ugnss.o' \
 		>> "$KERNEL/drivers/gnss/Makefile"
-fi
-
-cp "$ROOT/soc/mediatek/mt8163/spm/mt8163-spm.c" \
-   "$KERNEL/drivers/soc/mediatek/"
-if ! grep -q mt8163-spm "$KERNEL/drivers/soc/mediatek/Makefile"; then
-	echo 'obj-$(CONFIG_SUSPEND) += mt8163-spm.o' \
-		>> "$KERNEL/drivers/soc/mediatek/Makefile"
-fi
-
-cp "$ROOT/soc/mediatek/mt8163/power/mt6323-battery.c" \
-   "$KERNEL/drivers/power/supply/"
-if ! grep -q mt6323-battery "$KERNEL/drivers/power/supply/Makefile"; then
-	echo 'obj-$(CONFIG_POWER_SUPPLY) += mt6323-battery.o' \
-		>> "$KERNEL/drivers/power/supply/Makefile"
 fi
 
 rm -f "$KERNEL/drivers/input/keyboard/mt8163-kpd.c"

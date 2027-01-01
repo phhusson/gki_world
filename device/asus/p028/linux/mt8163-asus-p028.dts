@@ -81,6 +81,8 @@
 		regulator-max-microvolt = <5000000>;
 		gpio = <&pio 5 0>; /* pg_otg_en_soc_gpio, active high */
 		enable-active-high;
+		startup-delay-us = <20000>;
+		vin-supply = <&usb_otg_vbus>;
 	};
 
 	usb_bus_vbus: regulator-usb-bus-vbus {
@@ -90,6 +92,7 @@
 		regulator-max-microvolt = <5000000>;
 		gpio = <&pio 73 0>; /* usb_bus_on_num_gpio, active high */
 		enable-active-high;
+		vin-supply = <&pg_otg_en>;
 	};
 
 	/*
@@ -196,7 +199,7 @@
 };
 
 &cpu0 {
-	proc-supply = <&ext_vproc>;
+	cpu-supply = <&ext_vproc>;
 };
 
 / {
@@ -317,6 +320,33 @@
 			pinmux = <0x7701>; /* GPIO119 / CMMCLK */
 		};
 	};
+
+	mmc0_pins_default: mmc0-pins-default {
+		pins-cmd-dat {
+			pinmux = <0x7f01>, /* GPIO127 MSDC0_DAT7 */
+				 <0x8001>, /* GPIO128 MSDC0_DAT6 */
+				 <0x8101>, /* GPIO129 MSDC0_DAT5 */
+				 <0x8201>, /* GPIO130 MSDC0_DAT4 */
+				 <0x8301>, /* GPIO131 MSDC0_RSTB */
+				 <0x8401>, /* GPIO132 MSDC0_CMD */
+				 <0x8501>, /* GPIO133 MSDC0_CLK */
+				 <0x8601>, /* GPIO134 MSDC0_DAT3 */
+				 <0x8701>, /* GPIO135 MSDC0_DAT2 */
+				 <0x8801>, /* GPIO136 MSDC0_DAT1 */
+				 <0x8901>; /* GPIO137 MSDC0_DAT0 */
+		};
+	};
+
+	mmc1_pins_default: mmc1-pins-default {
+		pins-cmd-dat {
+			pinmux = <0x7901>, /* GPIO121 MSDC1_CMD */
+				 <0x7a01>, /* GPIO122 MSDC1_CLK */
+				 <0x7b01>, /* GPIO123 MSDC1_DAT0 */
+				 <0x7c01>, /* GPIO124 MSDC1_DAT1 */
+				 <0x7d01>, /* GPIO125 MSDC1_DAT2 */
+				 <0x7e01>; /* GPIO126 MSDC1_DAT3 */
+		};
+	};
 };
 
 &i2c0 {
@@ -342,11 +372,11 @@
 		pinctrl-0 = <&usbc_int_default>;
 		interrupt-parent = <&pio>;
 		interrupts = <16 IRQ_TYPE_LEVEL_LOW>; /* EINT16 = GPIO48 */
-		/* Do not reference charger@6b's child usb_otg_vbus here: it causes a
-		 * fw_devlink cycle that defers 11007000.i2c itself. Use the top-level
-		 * fixed regulators for GPIO 5 (pg_otg_en) and GPIO 73 (usb_bus_on).
+		/* Chain usb_bus_vbus -> pg_otg_en (+20ms) -> charger@6b usb_otg_vbus.
+		 * Mark usb_bus_vbus as a post-init provider to break the i2c0 cycle.
 		 */
 		vbus-supply = <&usb_bus_vbus>;
+		post-init-providers = <&usb_bus_vbus>;
 
 		connector {
 			compatible = "usb-c-connector";
@@ -519,6 +549,9 @@
 
 &mmc0 {
 	status = "okay";
+	pinctrl-names = "default", "state_uhs";
+	pinctrl-0 = <&mmc0_pins_default>;
+	pinctrl-1 = <&mmc0_pins_default>;
 	bus-width = <8>;
 	max-frequency = <52000000>;
 	cap-mmc-highspeed;
@@ -529,6 +562,9 @@
 
 &mmc1 {
 	status = "okay";
+	pinctrl-names = "default", "state_uhs";
+	pinctrl-0 = <&mmc1_pins_default>;
+	pinctrl-1 = <&mmc1_pins_default>;
 	bus-width = <4>;
 	max-frequency = <50000000>;
 	cap-sd-highspeed;
