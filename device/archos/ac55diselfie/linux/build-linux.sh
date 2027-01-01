@@ -290,6 +290,11 @@ SH
 	"$ROOT/device/archos/ac55diselfie/linux/fm_audio_bridge.c"
 
 mkdir -p "$TMP/root/etc/gkiw"
+if [ -d "$ROOT/device/archos/ac55diselfie/linux/initramfs/usr/share/alsa/ucm2" ]; then
+	mkdir -p "$TMP/root/usr/share/alsa/ucm2"
+	cp -a "$ROOT/device/archos/ac55diselfie/linux/initramfs/usr/share/alsa/ucm2/." \
+		"$TMP/root/usr/share/alsa/ucm2/"
+fi
 echo 5555 > "$TMP/root/etc/gkiw/adb-tcp"
 : > "$TMP/root/etc/gkiw/field-heartbeat"
 cat > "$TMP/root/etc/gkiw/boot.sh" <<'SH'

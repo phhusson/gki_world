@@ -120,9 +120,18 @@ if [ -n "$KCFG_SRC" ]; then
 	cp -f "$KCFG_SRC" "$SETUP_OUT/2ndstage/Image.gz-config"
 fi
 
-# Include firmware.yaml and gkiw-install in the board tarball for downstream installers.
+# Include firmware.yaml, ALSA UCM2 profiles, distro overlay, and gkiw-install
+# in the board tarball for downstream installers.
 if [ -f "$ROOT/device/$TARGET/firmware.yaml" ]; then
 	cp -f "$ROOT/device/$TARGET/firmware.yaml" "$SETUP_OUT/gki_world/$BOARD/firmware.yaml"
+fi
+if [ -d "$ROOT/device/$TARGET/linux/initramfs/usr/share/alsa/ucm2" ]; then
+	mkdir -p "$SETUP_OUT/gki_world/$BOARD/usr/share/alsa/ucm2"
+	cp -a "$ROOT/device/$TARGET/linux/initramfs/usr/share/alsa/ucm2/." \
+		"$SETUP_OUT/gki_world/$BOARD/usr/share/alsa/ucm2/"
+fi
+if [ -d "$ROOT/device/$TARGET/linux/overlay" ]; then
+	cp -a "$ROOT/device/$TARGET/linux/overlay/." "$SETUP_OUT/gki_world/$BOARD/"
 fi
 if [ -f "$ROOT/global/harness/linux/gkiw-install" ]; then
 	mkdir -p "$SETUP_OUT/gki_world/$BOARD/usr/bin"
