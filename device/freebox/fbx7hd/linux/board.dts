@@ -717,6 +717,13 @@
 &mdss {
 	resets = <&mmcc MDSS_BCR>;
 	status = "okay";
+
+	secure_display_cb: secure-display-cb {
+		compatible = "qcom,mdss-secure-cb";
+		iommus = <&mmss_smmu 1>;
+		qcom,iommu-vmid = <0x0a>; /* QCOM_SCM_VMID_CP_PIXEL */
+		qcom,iommu-no-buffer-assign;
+	};
 };
 
 &mdss_mdp {

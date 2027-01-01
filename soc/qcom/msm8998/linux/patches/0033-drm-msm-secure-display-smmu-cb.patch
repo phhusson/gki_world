@@ -1,0 +1,330 @@
+diff --git a/drivers/gpu/drm/msm/msm_fb.c b/drivers/gpu/drm/msm/msm_fb.c
+--- a/drivers/gpu/drm/msm/msm_fb.c
++++ b/drivers/gpu/drm/msm/msm_fb.c
+@@ -17,7 +17,10 @@
+ #include "msm_gem.h"
+ 
+ #include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/iommu.h>
++#include <linux/of_platform.h>
+ #include <linux/scatterlist.h>
++#include <drm/drm_mm.h>
+ 
+ struct msm_framebuffer {
+ 	struct drm_framebuffer base;
+@@ -30,9 +33,51 @@
+ 	uint64_t iova[DRM_FORMAT_MAX_PLANES];
+ 	atomic_t prepare_count;
+ 	bool secure_assigned;
++	struct iommu_domain *secure_domain;
++	struct drm_mm_node secure_node[DRM_FORMAT_MAX_PLANES];
++	bool secure_mapped[DRM_FORMAT_MAX_PLANES];
+ };
+ #define to_msm_framebuffer(x) container_of(x, struct msm_framebuffer, base)
+ 
++static DEFINE_MUTEX(msm_sec_mm_lock);
++static struct drm_mm msm_sec_mm;
++static bool msm_sec_mm_init;
++static struct iommu_domain *msm_sec_domain;
++
++static struct iommu_domain *msm_framebuffer_get_sec_domain(struct drm_device *dev)
++{
++	struct device *parent = dev->dev ? dev->dev->parent : NULL;
++	struct device_node *child;
++	struct platform_device *pdev;
++	struct iommu_domain *domain;
++
++	if (msm_sec_domain)
++		return msm_sec_domain;
++	if (!parent || !parent->of_node)
++		return NULL;
++
++	child = of_get_compatible_child(parent->of_node, "qcom,mdss-secure-cb");
++	if (!child)
++		return NULL;
++	pdev = of_find_device_by_node(child);
++	of_node_put(child);
++	if (!pdev)
++		return NULL;
++
++	domain = iommu_get_domain_for_dev(&pdev->dev);
++	if (!domain) {
++		put_device(&pdev->dev);
++		return NULL;
++	}
++	if (!msm_sec_mm_init) {
++		drm_mm_init(&msm_sec_mm, 0x10000000, 0x40000000);
++		msm_sec_mm_init = true;
++	}
++	msm_sec_domain = domain;
++	dev_info(dev->dev, "secure display cb=%s ready\n", dev_name(&pdev->dev));
++	return msm_sec_domain;
++}
++
+ static struct drm_framebuffer *msm_framebuffer_init(struct drm_device *dev,
+ 		const struct drm_format_info *info,
+ 		const struct drm_mode_fb_cmd2 *mode_cmd, struct drm_gem_object **bos);
+@@ -82,7 +127,7 @@
+ {
+ 	struct qcom_scm_vmperm assign_dst = {
+ 		.vmid = QCOM_SCM_VMID_CP_SEC_DISPLAY,
+-		.perm = QCOM_SCM_PERM_RW,
++		.perm = QCOM_SCM_PERM_READ,
+ 	};
+ 	struct qcom_scm_vmperm release_dst = {
+ 		.vmid = QCOM_SCM_VMID_HLOS,
+@@ -188,6 +233,107 @@
+ 	return ret;
+ }
+ 
++static int msm_framebuffer_sec_map(struct drm_framebuffer *fb,
++				   struct iommu_domain *domain)
++{
++	struct msm_framebuffer *msm_fb = to_msm_framebuffer(fb);
++	int i, j, n = fb->format->num_planes;
++
++	for (i = 0; i < n; i++) {
++		struct drm_gem_object *obj = fb->obj[i];
++		struct sg_table *sgt;
++		struct scatterlist *sg;
++		unsigned int k;
++		size_t total = 0, mapped = 0;
++		u64 iova;
++		int ret;
++
++		if (!obj)
++			continue;
++		for (j = 0; j < i; j++) {
++			if (fb->obj[j] == obj) {
++				msm_fb->iova[i] = msm_fb->iova[j];
++				break;
++			}
++		}
++		if (j < i)
++			continue;
++
++		sgt = to_msm_bo(obj)->sgt;
++		if (!sgt)
++			return -EINVAL;
++		for_each_sgtable_sg(sgt, sg, k) {
++			phys_addr_t start = ALIGN_DOWN(sg_phys(sg), PAGE_SIZE);
++			phys_addr_t end = ALIGN(sg_phys(sg) + sg->length, PAGE_SIZE);
++
++			total += end - start;
++		}
++		if (!total)
++			return -EINVAL;
++
++		mutex_lock(&msm_sec_mm_lock);
++		ret = drm_mm_insert_node_generic(&msm_sec_mm,
++						 &msm_fb->secure_node[i],
++						 total, PAGE_SIZE, 0, 0);
++		mutex_unlock(&msm_sec_mm_lock);
++		if (ret)
++			return ret;
++
++		iova = msm_fb->secure_node[i].start;
++		for_each_sgtable_sg(sgt, sg, k) {
++			phys_addr_t start = ALIGN_DOWN(sg_phys(sg), PAGE_SIZE);
++			phys_addr_t end = ALIGN(sg_phys(sg) + sg->length, PAGE_SIZE);
++			size_t sz = end - start;
++			size_t off;
++
++			if (!sz)
++				continue;
++			for (off = 0; off < sz; off += PAGE_SIZE) {
++				ret = iommu_map(domain, iova + mapped,
++						start + off, PAGE_SIZE,
++						IOMMU_READ, GFP_KERNEL);
++				if (ret) {
++					if (mapped)
++						iommu_unmap(domain, iova, mapped);
++					mutex_lock(&msm_sec_mm_lock);
++					drm_mm_remove_node(&msm_fb->secure_node[i]);
++					mutex_unlock(&msm_sec_mm_lock);
++					return ret;
++				}
++				mapped += PAGE_SIZE;
++			}
++		}
++		msm_fb->secure_mapped[i] = true;
++		msm_fb->iova[i] = iova;
++		dev_info(fb->dev->dev,
++			 "FB[%u]: secure iova[%d]=%#llx size=%#zx\n",
++			 fb->base.id, i, iova, mapped);
++	}
++	msm_fb->secure_domain = domain;
++	return 0;
++}
++
++static void msm_framebuffer_sec_unmap(struct drm_framebuffer *fb)
++{
++	struct msm_framebuffer *msm_fb = to_msm_framebuffer(fb);
++	int i, n = fb->format->num_planes;
++
++	if (!msm_fb->secure_domain)
++		return;
++	for (i = 0; i < n; i++) {
++		if (!msm_fb->secure_mapped[i])
++			continue;
++		iommu_unmap(msm_fb->secure_domain,
++			    msm_fb->secure_node[i].start,
++			    msm_fb->secure_node[i].size);
++		mutex_lock(&msm_sec_mm_lock);
++		drm_mm_remove_node(&msm_fb->secure_node[i]);
++		mutex_unlock(&msm_sec_mm_lock);
++		msm_fb->secure_mapped[i] = false;
++	}
++	msm_fb->secure_domain = NULL;
++}
++
+ /* prepare/pin all the fb's bo's for scanout.
+  */
+ int msm_framebuffer_prepare(struct drm_framebuffer *fb, bool needs_dirtyfb)
+@@ -195,6 +341,7 @@
+ 	struct msm_drm_private *priv = fb->dev->dev_private;
+ 	struct drm_gpuvm *vm = priv->kms->vm;
+ 	struct msm_framebuffer *msm_fb = to_msm_framebuffer(fb);
++	struct iommu_domain *sec_domain;
+ 	int ret, i, n = fb->format->num_planes;
+ 
+ 	if (needs_dirtyfb)
+@@ -204,9 +351,21 @@
+ 		return 0;
+ 
+ 	if ((fb->flags & DRM_MODE_FB_SECURE) && !msm_fb->secure_assigned) {
++		sec_domain = msm_framebuffer_get_sec_domain(fb->dev);
++		if (sec_domain) {
++			ret = msm_framebuffer_sec_map(fb, sec_domain);
++			if (ret) {
++				msm_framebuffer_sec_unmap(fb);
++				atomic_dec(&msm_fb->prepare_count);
++			}
++			return ret;
++		}
++
+ 		ret = msm_framebuffer_secure_update(fb, false);
+-		if (ret)
++		if (ret) {
++			atomic_dec(&msm_fb->prepare_count);
+ 			return ret;
++		}
+ 		msm_fb->secure_assigned = true;
+ 	}
+ 
+@@ -220,6 +379,7 @@
+ 				msm_framebuffer_secure_update(fb, true);
+ 				msm_fb->secure_assigned = false;
+ 			}
++			atomic_dec(&msm_fb->prepare_count);
+ 			return ret;
+ 		}
+ 	}
+@@ -234,17 +394,27 @@
+ 	struct msm_framebuffer *msm_fb = to_msm_framebuffer(fb);
+ 	int i, n = fb->format->num_planes;
+ 
+-	if (msm_fb->secure_assigned) {
+-		msm_framebuffer_secure_update(fb, true);
+-		msm_fb->secure_assigned = false;
+-	}
+-
+ 	if (needed_dirtyfb)
+ 		refcount_dec(&msm_fb->dirtyfb);
+ 
+ 	if (atomic_dec_return(&msm_fb->prepare_count))
+ 		return;
+ 
++	if (msm_fb->secure_domain) {
++		msm_framebuffer_sec_unmap(fb);
++		if (msm_fb->secure_assigned) {
++			msm_framebuffer_secure_update(fb, true);
++			msm_fb->secure_assigned = false;
++		}
++		memset(msm_fb->iova, 0, sizeof(msm_fb->iova));
++		return;
++	}
++
++	if (msm_fb->secure_assigned) {
++		msm_framebuffer_secure_update(fb, true);
++		msm_fb->secure_assigned = false;
++	}
++
+ 	memset(msm_fb->iova, 0, sizeof(msm_fb->iova));
+ 
+ 	for (i = 0; i < n; i++) {
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.h b/drivers/iommu/arm/arm-smmu/arm-smmu.h
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.h
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.h
+@@ -383,6 +383,7 @@
+ 	struct arm_smmu_cfg		cfg;
+ 	enum arm_smmu_domain_stage	stage;
+ 	int				secure_vmid;
++	bool				secure_skip_dma_assign;
+ 	struct mutex			init_mutex; /* Protects smmu pointer */
+ 	spinlock_t			cb_lock; /* Serialises ATS1* ops and TLB syncs */
+ 	struct iommu_domain		domain;
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+@@ -379,6 +379,7 @@
+ 	{ .compatible = "qcom,adreno-gmu" },
+ 	{ .compatible = "qcom,mdp4" },
+ 	{ .compatible = "qcom,mdss" },
++	{ .compatible = "qcom,msm8998-mdss" },
+ 	{ .compatible = "qcom,qcm2290-mdss" },
+ 	{ .compatible = "qcom,sar2130p-mdss" },
+ 	{ .compatible = "qcom,sc7180-mdss" },
+@@ -508,6 +509,12 @@
+ 				    phys_addr_t paddr, size_t size)
+ {
+ 	/*
++	 * Display secure CB shares CP_PIXEL buffers already owned by Venus.
++	 */
++	if (smmu_domain->secure_skip_dma_assign)
++		return 0;
++
++	/*
+ 	 * Secure DMA buffers are owned exclusively by the CP VMID.  This
+ 	 * includes the bitstream CB now that Widevine decrypts CENC directly
+ 	 * into a CP-owned lowmem buffer; only the SMMU page tables remain
+@@ -525,6 +532,9 @@
+ static void qcom_smmu_secure_dma_unmap_phys(struct arm_smmu_domain *smmu_domain,
+ 					    phys_addr_t paddr, size_t size)
+ {
++	if (smmu_domain->secure_skip_dma_assign)
++		return;
++
+ 	qcom_smmu_secure_unassign(smmu_domain, paddr, size,
+ 				  qcom_smmu_secure_dma_shared(smmu_domain));
+ }
+@@ -537,8 +547,9 @@
+ 	bool shared;
+ 	unsigned int i;
+ 
+-	if (smmu_domain->secure_vmid < 0 || !ops ||
+-	    in_atomic() || irqs_disabled())
++	if (smmu_domain->secure_vmid < 0 ||
++	    smmu_domain->secure_skip_dma_assign ||
++	    !ops || in_atomic() || irqs_disabled())
+ 		return;
+ 
+ 	shared = qcom_smmu_secure_dma_shared(smmu_domain);
+@@ -588,10 +599,15 @@
+ 		if (vmid > 0xff)
+ 			return -EINVAL;
+ 		smmu_domain->secure_vmid = vmid;
++		smmu_domain->secure_skip_dma_assign =
++			of_property_read_bool(dev->of_node,
++					      "qcom,iommu-no-buffer-assign");
+ 		pgtbl_cfg->alloc = qcom_smmu_secure_pt_alloc;
+ 		pgtbl_cfg->free = qcom_smmu_secure_pt_free;
+-		dev_info(smmu->dev, "secure context for %s with vmid %u\n",
+-			 dev_name(dev), vmid);
++		dev_info(smmu->dev, "secure context for %s with vmid %u%s\n",
++			 dev_name(dev), vmid,
++			 smmu_domain->secure_skip_dma_assign ?
++			 " (no-buf-assign)" : "");
+ 	}
+ 
+ 	return 0;
