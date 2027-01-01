@@ -193,6 +193,14 @@ if [ -d "$FW_ATH12K" ]; then
 	done
 fi
 
+FW_QCA_BT=${FW_QCA_BT:-/lib/firmware/qca}
+if [ -d "$FW_QCA_BT" ]; then
+	mkdir -p "$R/lib/firmware/qca"
+	for f in "$FW_QCA_BT"/hmtbtfw20.tlv.zst "$FW_QCA_BT"/hmtnv20*.zst; do
+		[ -f "$f" ] && cp -L "$f" "$R/lib/firmware/qca/"
+	done
+fi
+
 (cd "$R" && find . | cpio -o -H newc --quiet | gzip -9 > "$OUT/initramfs.cpio.gz")
 ls -lh "$OUT/initramfs.cpio.gz"
 

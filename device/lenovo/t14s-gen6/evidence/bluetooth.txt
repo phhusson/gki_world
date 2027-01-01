@@ -1,0 +1,72 @@
+echo "=== BT CLASS ==="
+=== BT CLASS ===
+~ # ls -la /sys/class/bluetooth
+total 0
+drwxr-xr-x    2 0        0                0 Jan  1 15:45 [1;34m.[m
+drwxr-xr-x   76 0        0                0 Jan  1 15:44 [1;34m..[m
+lrwxrwxrwx    1 0        0                0 Jan  1 15:45 [1;36mhci0[m -> [1;34m../../devices/platform/soc@0/ac0000.geniqup/a98000.serial/a98000.serial:0/a98000.serial:0.0/serial0/serial0-0/bluetooth/hci0[m
+~ # for h in /sys/class/bluetooth/*; do echo "$h: $(ls $h)"; done
+/sys/class/bluetooth/hci0: device
+power
+reset
+rfkill0
+subsystem
+uevent
+~ # echo "=== RFKILL ==="
+=== RFKILL ===
+~ # for r in /sys/class/rfkill/*; do echo "$(basename $r): name=$(cat $r/name 2>
+/dev/null) type=$(cat $r/type 2>/dev/null) state=$(cat $r/state 2>/dev/null)"; d
+one
+rfkill0: name=hci0 type=bluetooth state=1
+rfkill1: name=phy0 type=wlan state=1
+~ # echo "=== NET ==="
+=== NET ===
+~ # ls -la /sys/class/net
+total 0
+drwxr-xr-x    2 0        0                0 Jan  1 15:45 [1;34m.[m
+drwxr-xr-x   76 0        0                0 Jan  1 15:44 [1;34m..[m
+lrwxrwxrwx    1 0        0                0 Jan  1 15:45 [1;36mlo[m -> [1;34m../../devices/virtual/net/lo[m
+lrwxrwxrwx    1 0        0                0 Jan  1 15:45 [1;36mwlan0[m -> [1;34m../../devices/platform/soc@0/1c08000.pci/pci0004:00/0004:00:00.0/0004:01:00.0/net/wlan0[m
+~ # echo "=== DMESG ==="
+=== DMESG ===
+~ # dmesg | grep -iE "a98000|uart14|serial0|bluetooth|hci0|btqca|qca|wcn7850|hmt
+bt|hmtnv"
+[    0.080365] Bluetooth: Core ver 2.22
+[    0.080450] NET: Registered PF_BLUETOOTH protocol family
+[    0.080496] Bluetooth: HCI device and connection manager initialized
+[    0.080580] Bluetooth: HCI socket layer initialized
+[    0.080626] Bluetooth: L2CAP socket layer initialized
+[    0.080676] Bluetooth: SCO socket layer initialized
+[    0.169157] Bluetooth: HCI UART driver ver 2.3
+[    0.169241] Bluetooth: HCI UART protocol H4 registered
+[    0.169367] Bluetooth: HCI UART protocol QCA registered
+[    0.288203] a98000.serial: ttyHS1 at MMIO 0xa98000 (irq = 178, base_baud = 0) is a MSM
+[    0.289166] serial serial0: tty port ttyHS1 registered
+[    0.290216] hci_uart_qca serial0-0: supply vddio not found, using dummy regulator
+[    0.290845] hci_uart_qca serial0-0: supply vddaon not found, using dummy regulator
+[    0.291489] hci_uart_qca serial0-0: supply vdddig not found, using dummy regulator
+[    0.292126] hci_uart_qca serial0-0: supply vddrfa0p8 not found, using dummy regulator
+[    0.292731] hci_uart_qca serial0-0: supply vddrfa1p2 not found, using dummy regulator
+[    0.293372] hci_uart_qca serial0-0: supply vddrfa1p9 not found, using dummy regulator
+[    0.295302] Bluetooth: hci0: setting up wcn7850
+[    0.361027] Bluetooth: hci0: Frame reassembly failed (-84)
+[    0.375524] remoteproc remoteproc0: Booting fw image qcom/x1e80100/LENOVO/21N1/qcadsp8380.mbn, size 22043064
+[    0.410203] Bluetooth: hci0: QCA Product ID   :0x00000019
+[    0.420128] Bluetooth: hci0: QCA SOC Version  :0x40170200
+[    0.420132] Bluetooth: hci0: QCA ROM Version  :0x00000200
+[    0.431303] Bluetooth: hci0: QCA Patch Version:0x000043fb
+[    0.477823] Bluetooth: hci0: QCA controller version 0x02000200
+[    0.482575] Bluetooth: hci0: QCA Downloading qca/hmtbtfw20.tlv
+[    0.790302] ath12k_pci 0004:01:00.0: Hardware name: wcn7850 hw2.0
+[    1.394276] ath12k_pci 0004:01:00.0: fw_version 0x1103006c fw_build_timestamp 2026-03-06 09:10 fw_build_id QC_IMAGE_VERSION_STRING=WLAN.HMT.1.1.c7-00108-QCAHMTSWPL_V1.0_V2.0_SILICONZ_UPSTREAM-3
+[    1.672074] Bluetooth: hci0: QCA Downloading qca/hmtnv20.b112
+[    2.028457] Bluetooth: hci0: QCA setup on UART is completed
+~ # echo "=== POWER ==="
+=== POWER ===
+~ # cat /sys/class/power_supply/qcom-battmgr-bat/status /sys/class/power_supply/
+qcom-battmgr-bat/power_now /sys/class/power_supply/qcom-battmgr-bat/voltage_now 
+2>/dev/null
+Charging
+5009000
+13253000
+~ # echo __OK_END__

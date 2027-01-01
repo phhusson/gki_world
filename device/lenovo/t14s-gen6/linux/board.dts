@@ -14,6 +14,10 @@
 #include "x1e78100-lenovo-thinkpad-t14s.dts"
 
 / {
+	aliases {
+		serial1 = &uart14;
+	};
+
 	/*
 	 * Extra RAM banks from UEFI memory map (exported via /chosen/gkiw-memmap).
 	 * Kept in a separate node so U-Boot's fdt_fixup_memory_banks() leaves the
@@ -136,4 +140,26 @@
 	/delete-property/ snps,usb3_lpm_capable;
 	/delete-property/ snps,dis-u1-entry-quirk;
 	/delete-property/ snps,dis-u2-entry-quirk;
+};
+
+/* WCN7850 Bluetooth over QUP UART14 (serdev, hci_qca). */
+&uart14 {
+	status = "okay";
+
+	bluetooth {
+		compatible = "qcom,wcn7850-bt";
+		max-speed = <3200000>;
+		enable-gpios = <&tlmm 116 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&wcn_bt_en>;
+		pinctrl-names = "default";
+	};
+};
+
+&tlmm {
+	wcn_bt_en: wcn-bt-en-state {
+		pins = "gpio116";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
 };
