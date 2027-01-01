@@ -388,3 +388,24 @@ Pass 16 (live hardware SLEEP_TCS dump + zeroing all 25 cmd-db BCM & ARC votes):
     to be zeroed in hardware. The remaining blocker to cxsd/aosd/ddr is outside
     APSS's BCM/ARC sleep-set votes (e.g. non-APSS RPMh DRV/master such as
     pcie_drv/cpucp/aop/spss/turing, VRM rails, or PDC/RSC trigger config).
+
+Pass 17 (PDC/RSC + VRM regulator audit + system_drips 0x0200c354 test):
+  PDC / RSC:
+    - hamoa.dtsi maps apps_rsc (drv-2) to &system_pd with CONTROL_TCS=0
+      (rpmh_rsc_write_next_wakeup() returns early on x1e80100).
+    - power-domain-system enters S0 cleanly (2715 times, 210.2s total).
+    - qcom-pdc.c runs with pdc_x1e_quirk=true; all active PDC IRQs (24,26,28,30
+      thermal-sensor; 162..170 dp/dm/ss_phy; 184 q6v5 wdog) have 0 hits.
+    - Direct EL1 read of drv-0 (0x175002a0) trapped immediately (XPU/TZ-protected).
+  VRM regulator audit (blanked):
+    - Only normal PMIC rails remain enabled:
+      vreg_s1f_0p7 (USB/PCIe PHYs), vreg_s5j_1p2 (PHYs/audio/touchscreen),
+      vreg_s4c_1p8 (USB HS PHY/retimers/audio/kbd), vreg_bob1 (audio/retimers/mux).
+    - cmd-db internal rails (vrm.aoss, vrm.soc, vrm.xob, vrm.xob1, vrm.cx,
+      vrm.mx, vrm.mxc, vrm.mmcx, vrm.ebi, vrm.vddq) are owned by AOP/ARC.
+  system_drips = 0x0200c354 (matching sm8750 domain_ss3; reverted to 0x4200c354):
+    - 20s clean idle (blanked, wifi/nvme unbound, adsp offline, usb suspended):
+      apss: 56 -> 112 (Acc 64620549 -> 277166809, ~11.07s in APSS sleep, 0 rejected)
+      cdsp: 9 -> 10 (Acc 363466011 -> 747355486, ~20.0s asleep)
+      adsp: offline (3753 -> 3753)
+      cxsd: 0, aosd: 0, ddr: 0, ddr_stats LPM (0xd4/0xd3/0x11/0xd0): all 0.
