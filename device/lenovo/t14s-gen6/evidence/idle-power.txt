@@ -553,4 +553,26 @@ Pass 23 (qcpep8380.sys disassembly + zero-TCSR boot + QMP bcm/capped):
     Remaining non-EL1 / unimplemented candidates: PCIe PLIM (0x2c70/0x2c74),
     cx.tmr / ddr.lvl / xo2.lvl / drv-1, or PSCI/TF-A/AOP firmware veto.
 
+Pass 24 (live PCIe PLIM 0x2c70/0x2c74 test + drv-1/drv-2 check):
+  1. Built temporary RAM-only boot-linux-devmem.itb (normal PCIe-enabled DTB +
+     static gkiw-devmem helper in initramfs).
+  2. Live hardware PLIM registers match qcpep8380.sys bit-for-bit:
+     - Bootloader default:
+       - PCIE4  (0x01c08000): 0x1c0ac70=0x00000000, 0x1c0ac74=0x0000a001
+       - PCIE6A (0x01bf8000): 0x1bfac70=0x00000000, 0x1bfac74=0x0000e001
+     - After writing 1 to 0x2c70 (enable PLIM):
+       - PCIE4:  0x1c0ac70=0x00000001, 0x1c0ac74=0x00008202 (byte 0 != 1)
+       - PCIE6A: 0x1bfac70=0x00000001, 0x1bfac74=0x0000c202 (byte 0 != 1)
+     - Both stayed enabled across suspend/idle.
+  3. 25s clean idle with PLIM=1, ath12k_pci & nvme unbound, pci4=suspended,
+     pci6=suspended, sec=suspended, adsp off, cdsp asleep (+25.02s), blanked:
+     - apss: 457 -> 457 (0 delta), cxsd=0, aosd=0, ddr=0,
+       ddr_stats 0xd4/0xd3/0x11/0xd0: all 0.
+     - Conclusion: PLIM=1 on pcie4/pcie6a works on hardware, but is not alone
+       sufficient to unblock ddr > 0.
+  4. apps_rsc DRV probes:
+     - drv-2 (0x1752000c DRV_PRNT_CHLD_CONFIG): readable -> 0x800c8104.
+     - drv-1 (0x1751000c): Bus error (XPU/TZ-protected, same as drv-0).
+
+
 
