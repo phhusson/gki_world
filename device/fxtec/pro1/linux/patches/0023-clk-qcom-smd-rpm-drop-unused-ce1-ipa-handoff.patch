@@ -1,8 +1,43 @@
 diff --git a/drivers/clk/qcom/clk-smd-rpm.c b/drivers/clk/qcom/clk-smd-rpm.c
-index 103db984a..40a16c879 100644
+index 103db984a..fbecf7b9c 100644
 --- a/drivers/clk/qcom/clk-smd-rpm.c
 +++ b/drivers/clk/qcom/clk-smd-rpm.c
-@@ -1388,6 +1388,50 @@ static int rpm_smd_clk_probe(struct platform_device *pdev)
+@@ -15,6 +15,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/soc/qcom/smd-rpm.h>
++#include <linux/workqueue.h>
+ 
+ #include <dt-bindings/clock/qcom,rpmcc.h>
+ 
+@@ -1337,6 +1338,26 @@ static void rpm_smd_unregister_icc(void *data)
+ 	platform_device_unregister(icc_pdev);
+ }
+ 
++static void rpm_bimc_handoff_release(struct work_struct *work)
++{
++	struct clk_smd_rpm_req req = {
++		.key = cpu_to_le32(clk_smd_rpm_bimc_clk.rpm_key),
++		.nbytes = cpu_to_le32(sizeof(u32)),
++		.value = cpu_to_le32(1555200),
++	};
++	int ret;
++
++	ret = qcom_rpm_smd_write(rpmcc_smd_rpm, QCOM_SMD_RPM_ACTIVE_STATE,
++				 clk_smd_rpm_bimc_clk.rpm_res_type,
++				 clk_smd_rpm_bimc_clk.rpm_clk_id,
++				 &req, sizeof(req));
++	if (ret)
++		pr_warn("clk-smd-rpm: failed to release bimc handoff (%d)\n", ret);
++	else
++		pr_info("clk-smd-rpm: released bimc handoff to 1555200 kHz\n");
++}
++static DECLARE_DELAYED_WORK(rpm_bimc_handoff_work, rpm_bimc_handoff_release);
++
+ static int rpm_smd_clk_probe(struct platform_device *pdev)
+ {
+ 	int ret;
+@@ -1388,6 +1409,50 @@ static int rpm_smd_clk_probe(struct platform_device *pdev)
  			goto err;
  	}
  
@@ -53,3 +88,18 @@ index 103db984a..40a16c879 100644
  	for (i = 0; i < num_clks; i++) {
  		if (!rpm_smd_clks[i])
  			continue;
+@@ -1415,6 +1480,14 @@ static int rpm_smd_clk_probe(struct platform_device *pdev)
+ 			goto err;
+ 	}
+ 
++	/*
++	 * Release APSS's INT_MAX BIMC boot handoff vote on MSM8998 once boot
++	 * settles so mpss/ipa/icc_sync_state() finish at 1804800 kHz, while
++	 * avoiding the 1804800 kHz (GPLL1-on) vmin-exit hang on 0x146000.
++	 */
++	if (desc == &rpm_clk_msm8998)
++		schedule_delayed_work(&rpm_bimc_handoff_work, 30 * HZ);
++
+ 	return 0;
+ err:
+ 	dev_err(&pdev->dev, "Error registering SMD clock driver (%d)\n", ret);
