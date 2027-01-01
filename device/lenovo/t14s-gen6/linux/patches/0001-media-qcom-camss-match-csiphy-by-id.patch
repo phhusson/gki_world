@@ -1,0 +1,23 @@
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index 0fb43cb63..517d8c924 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -3967,7 +3967,17 @@ static int camss_subdev_notifier_bound(struct v4l2_async_notifier *async,
+ 	struct camss_async_subdev *csd =
+ 		container_of(asd, struct camss_async_subdev, asd);
+ 	u8 id = csd->interface.csiphy_id;
+-	struct csiphy_device *csiphy = &camss->csiphy[id];
++	struct csiphy_device *csiphy = NULL;
++	unsigned int i;
++
++	for (i = 0; i < camss->res->csiphy_num; i++) {
++		if (camss->csiphy[i].id == id) {
++			csiphy = &camss->csiphy[i];
++			break;
++		}
++	}
++	if (!csiphy)
++		return -ENODEV;
+ 
+ 	csiphy->cfg.csi2 = &csd->interface.csi2;
+ 	subdev->host_priv = csiphy;

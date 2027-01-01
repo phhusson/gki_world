@@ -12,6 +12,7 @@
 /dts-v1/;
 
 #include "x1e78100-lenovo-thinkpad-t14s.dts"
+#include <dt-bindings/clock/qcom,x1e80100-camcc.h>
 
 / {
 	aliases {
@@ -161,5 +162,292 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
+	};
+
+	cam_rgb_default: cam-rgb-default-state {
+		mclk-pins {
+			pins = "gpio100";
+			function = "cam_aon";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		cci-pins {
+			pins = "gpio235", "gpio236";
+			function = "aon_cci";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+
+		reset-n-pins {
+			pins = "gpio237";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+};
+
+&apps_rsc {
+	regulators-pm8010 {
+		compatible = "qcom,pm8010-rpmh-regulators";
+		qcom,pmic-id = "m";
+
+		vreg_l2m_1p2: ldo2 {
+			regulator-name = "vreg_l2m_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+		};
+
+		vreg_l4m_1p8: ldo4 {
+			regulator-name = "vreg_l4m_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		vreg_l7m_2p8: ldo7 {
+			regulator-name = "vreg_l7m_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+		};
+	};
+};
+
+&soc {
+	camcc: clock-controller@ade0000 {
+		compatible = "qcom,x1e80100-camcc";
+		reg = <0x0 0x0ade0000 0x0 0x20000>;
+		clocks = <&gcc GCC_CAMERA_AHB_CLK>,
+			 <&bi_tcxo_div2>,
+			 <&bi_tcxo_div2>,
+			 <&sleep_clk>;
+		power-domains = <&rpmhpd RPMHPD_MXC>;
+		required-opps = <&rpmhpd_opp_low_svs>;
+		#clock-cells = <1>;
+		#reset-cells = <1>;
+		#power-domain-cells = <1>;
+	};
+
+	cci1: cci@ac16000 {
+		compatible = "qcom,msm8996-cci";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		reg = <0x0 0x0ac16000 0x0 0x1000>;
+		interrupts = <GIC_SPI 271 IRQ_TYPE_EDGE_RISING>;
+		power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
+		clocks = <&camcc CAM_CC_CAMNOC_AXI_RT_CLK>,
+			 <&camcc CAM_CC_SLOW_AHB_CLK_SRC>,
+			 <&camcc CAM_CC_CPAS_AHB_CLK>,
+			 <&camcc CAM_CC_CPAS_FAST_AHB_CLK>,
+			 <&camcc CAM_CC_CORE_AHB_CLK>,
+			 <&camcc CAM_CC_CCI_1_CLK>,
+			 <&camcc CAM_CC_CCI_1_CLK_SRC>;
+		clock-names = "camnoc_axi",
+			      "slow_ahb_src",
+			      "cpas_ahb",
+			      "cpas_fast_ahb",
+			      "core_ahb",
+			      "cci",
+			      "cci_src";
+		assigned-clocks = <&camcc CAM_CC_CCI_1_CLK_SRC>,
+				  <&camcc CAM_CC_CPAS_AHB_CLK>;
+		assigned-clock-rates = <37500000>, <80000000>;
+		status = "okay";
+
+		cci1_i2c0: i2c-bus@0 {
+			reg = <0>;
+			clock-frequency = <400000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		cci1_i2c1: i2c-bus@1 {
+			reg = <1>;
+			clock-frequency = <400000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			ov02c10: camera@36 {
+				compatible = "ovti,ov02c10";
+				reg = <0x36>;
+				reset-gpios = <&tlmm 237 GPIO_ACTIVE_LOW>;
+				pinctrl-0 = <&cam_rgb_default>;
+				pinctrl-names = "default";
+				clocks = <&camcc CAM_CC_MCLK4_CLK>;
+				assigned-clocks = <&camcc CAM_CC_MCLK4_CLK>;
+				assigned-clock-rates = <19200000>;
+				orientation = <0>;
+				avdd-supply = <&vreg_l7m_2p8>;
+				dvdd-supply = <&vreg_l2m_1p2>;
+				dovdd-supply = <&vreg_l4m_1p8>;
+
+				port {
+					ov02c10_ep: endpoint {
+						data-lanes = <1 2>;
+						link-frequencies = /bits/ 64 <400000000>;
+						remote-endpoint = <&csiphy4_ep>;
+					};
+				};
+			};
+		};
+	};
+
+	camss: isp@acb7000 {
+		compatible = "qcom,x1e80100-camss";
+		reg = <0x0 0x0acb7000 0x0 0x2000>,
+		      <0x0 0x0acb9000 0x0 0x2000>,
+		      <0x0 0x0acbb000 0x0 0x2000>,
+		      <0x0 0x0acc6000 0x0 0x1000>,
+		      <0x0 0x0acca000 0x0 0x1000>,
+		      <0x0 0x0acb6000 0x0 0x1000>,
+		      <0x0 0x0ace4000 0x0 0x2000>,
+		      <0x0 0x0ace6000 0x0 0x2000>,
+		      <0x0 0x0ace8000 0x0 0x2000>,
+		      <0x0 0x0acec000 0x0 0x2000>,
+		      <0x0 0x0acf6000 0x0 0x1000>,
+		      <0x0 0x0acf7000 0x0 0x1000>,
+		      <0x0 0x0acf8000 0x0 0x1000>,
+		      <0x0 0x0ac62000 0x0 0xf000>,
+		      <0x0 0x0ac71000 0x0 0xf000>,
+		      <0x0 0x0acc7000 0x0 0x2000>,
+		      <0x0 0x0accb000 0x0 0x2000>;
+		reg-names = "csid0",
+			    "csid1",
+			    "csid2",
+			    "csid_lite0",
+			    "csid_lite1",
+			    "csid_wrapper",
+			    "csiphy0",
+			    "csiphy1",
+			    "csiphy2",
+			    "csiphy4",
+			    "csitpg0",
+			    "csitpg1",
+			    "csitpg2",
+			    "vfe0",
+			    "vfe1",
+			    "vfe_lite0",
+			    "vfe_lite1";
+
+		clocks = <&camcc CAM_CC_CAMNOC_AXI_RT_CLK>,
+			 <&camcc CAM_CC_CAMNOC_AXI_NRT_CLK>,
+			 <&camcc CAM_CC_CPAS_AHB_CLK>,
+			 <&camcc CAM_CC_CPAS_FAST_AHB_CLK>,
+			 <&camcc CAM_CC_CPAS_IFE_0_CLK>,
+			 <&camcc CAM_CC_CPAS_IFE_1_CLK>,
+			 <&camcc CAM_CC_CPAS_IFE_LITE_CLK>,
+			 <&camcc CAM_CC_CSID_CLK>,
+			 <&camcc CAM_CC_CSID_CSIPHY_RX_CLK>,
+			 <&camcc CAM_CC_CSIPHY0_CLK>,
+			 <&camcc CAM_CC_CSI0PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSIPHY1_CLK>,
+			 <&camcc CAM_CC_CSI1PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSIPHY2_CLK>,
+			 <&camcc CAM_CC_CSI2PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSIPHY4_CLK>,
+			 <&camcc CAM_CC_CSI4PHYTIMER_CLK>,
+			 <&gcc GCC_CAMERA_HF_AXI_CLK>,
+			 <&gcc GCC_CAMERA_SF_AXI_CLK>,
+			 <&camcc CAM_CC_IFE_0_CLK>,
+			 <&camcc CAM_CC_IFE_0_FAST_AHB_CLK>,
+			 <&camcc CAM_CC_IFE_1_CLK>,
+			 <&camcc CAM_CC_IFE_1_FAST_AHB_CLK>,
+			 <&camcc CAM_CC_IFE_LITE_CLK>,
+			 <&camcc CAM_CC_IFE_LITE_AHB_CLK>,
+			 <&camcc CAM_CC_IFE_LITE_CSID_CLK>;
+		clock-names = "camnoc_rt_axi",
+			      "camnoc_nrt_axi",
+			      "cpas_ahb",
+			      "cpas_fast_ahb",
+			      "cpas_vfe0",
+			      "cpas_vfe1",
+			      "cpas_vfe_lite",
+			      "csid",
+			      "csid_csiphy_rx",
+			      "csiphy0",
+			      "csiphy0_timer",
+			      "csiphy1",
+			      "csiphy1_timer",
+			      "csiphy2",
+			      "csiphy2_timer",
+			      "csiphy4",
+			      "csiphy4_timer",
+			      "gcc_axi_hf",
+			      "gcc_axi_sf",
+			      "vfe0",
+			      "vfe0_fast_ahb",
+			      "vfe1",
+			      "vfe1_fast_ahb",
+			      "vfe_lite",
+			      "vfe_lite_ahb",
+			      "vfe_lite_csid";
+
+		interrupts = <GIC_SPI 463 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 465 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 467 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 469 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 689 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 477 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 478 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 479 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 122 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 464 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 466 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 764 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 765 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "csid0",
+				  "csid1",
+				  "csid2",
+				  "csid_lite0",
+				  "csid_lite1",
+				  "csiphy0",
+				  "csiphy1",
+				  "csiphy2",
+				  "csiphy4",
+				  "vfe0",
+				  "vfe1",
+				  "vfe_lite0",
+				  "vfe_lite1";
+
+		interconnects = <&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+				 &config_noc SLAVE_CAMERA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
+				<&mmss_noc MASTER_CAMNOC_HF QCOM_ICC_TAG_ALWAYS
+				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,
+				<&mmss_noc MASTER_CAMNOC_SF QCOM_ICC_TAG_ALWAYS
+				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,
+				<&mmss_noc MASTER_CAMNOC_ICP QCOM_ICC_TAG_ALWAYS
+				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>;
+		interconnect-names = "ahb",
+				     "hf_mnoc",
+				     "sf_mnoc",
+				     "sf_icp_mnoc";
+
+		iommus = <&apps_smmu 0x1800 0x60>;
+
+		power-domains = <&camcc CAM_CC_IFE_0_GDSC>,
+				<&camcc CAM_CC_IFE_1_GDSC>,
+				<&camcc CAM_CC_TITAN_TOP_GDSC>;
+		power-domain-names = "ife0",
+				     "ife1",
+				     "top";
+
+		vdd-csiphy-0p8-supply = <&vreg_l3c_0p8>;
+		vdd-csiphy-1p2-supply = <&vreg_l1c_1p2>;
+
+		status = "okay";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@4 {
+				reg = <4>;
+
+				csiphy4_ep: endpoint {
+					data-lanes = <1 2>;
+					remote-endpoint = <&ov02c10_ep>;
+				};
+			};
+		};
 	};
 };
