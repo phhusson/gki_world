@@ -208,3 +208,28 @@ Pass 9 (temporary DTB test with pcie4/pcie6a disabled + UDC unbound, 22s blanked
     - Next lever for cxsd/aosd/ddr: gcc_pcie_* / gcc_ufs_* / gcc_usb* GDSCs left
       on at boot and/or a98000.serial + 100000.clock-controller (unsupported RPM),
       and DDR/AOSS firmware state (qcom_aoss prevent_* / RPMh active-only votes).
+
+Pass 10 (pcie-qcom runtime PM + UFS/AOSS check):
+  Change applied:
+    patches/0005-pci-qcom-add-runtime-pm.patch:
+      added RUNTIME_PM_OPS(qcom_pcie_runtime_suspend, qcom_pcie_runtime_resume, NULL)
+      to drivers/pci/controller/dwc/pcie-qcom.c (lowers icc_mem BW, disables icc_cpu,
+      drops OPP/cx vote to 0; deinits host only when !dw_pcie_link_up to avoid NVMe
+      L2/L3 powerdown or MSI config-space faults). Added pm_runtime_suspended() guards
+      in qcom_pcie_{suspend,resume}_noirq() and autosuspend release at end of probe.
+  Verified on live device:
+    - Unbind ath12k_pci + nvme, control=auto:
+      1bf8000.pci: auto / suspended, gcc_pcie_6a_gdsc perf 256 -> 0
+      1c08000.pci: auto / suspended, gcc_pcie_4_gdsc  perf 256 -> 0
+      apss: Count 75, cxsd/aosd/ddr: 0 (cx=256 held by active USB-C gadget cable)
+    - Rebind ath12k_pci + nvme:
+      1bf8000.pci: auto / active, gcc_pcie_6a_gdsc perf 0 -> 256, nvme0n1p1-p4 back
+      1c08000.pci: auto / active, gcc_pcie_4_gdsc  perf 0 -> 256, wlan0 back
+      Zero errors or warnings in dmesg.
+  UFS/AOSS check:
+    - Laptop is NVMe-only (no UFS hardware). Removing FORCE_MEM_CORE_ON from
+      gcc_ufs_phy_ice_core_clk/axi_clk and forcing state_synced=1 on gcc/gpucc
+      still left gcc_ufs_phy_gdsc and gcc_ufs_mem_phy_gdsc on (devices/sub_domains
+      empty, total_idle_time: 0 ms, zero gdsc_poll_status warnings).
+    - qcom_aoss exposes write-only controls (ddr_frequency_mhz, prevent_aoss_sleep,
+      prevent_cx_collapse, prevent_ddr_collapse) in /sys/kernel/debug/qcom_aoss/.
