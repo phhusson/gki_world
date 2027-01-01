@@ -29,6 +29,7 @@ fi
 
 # Create a clean detached worktree for R36S if not already present.
 if [ ! -d "$KERNEL" ]; then
+	git -C "$BASE_KERNEL" worktree prune
 	git -C "$BASE_KERNEL" worktree add --detach "$KERNEL" HEAD
 fi
 
