@@ -210,6 +210,8 @@ cp "$TMP/u8500-vdec/u8500-vdec.ko" "$TMP/root/lib/modules/u8500-vdec.ko"
 	"$ROOT/global/harness/linux/gkiw-i2c.c"
 "$CC" -static -O2 -Wall -Wextra -s -o "$TMP/root/bin/u8500-modem-data" \
 	"$ROOT/soc/stericsson/u8500/linux/modem/u8500-modem-data.c"
+"$CC" -static -O2 -Wall -Wextra -s -o "$TMP/root/bin/u8500-vpcd" \
+	"$ROOT/soc/stericsson/u8500/linux/modem/u8500-vpcd.c"
 "$CC" -static -O2 -Wall -Wextra -s -pthread \
 	-I"$ROOT/soc/stericsson/u8500/linux/nmf-cm" \
 	-o "$TMP/root/bin/sia-grab" \
