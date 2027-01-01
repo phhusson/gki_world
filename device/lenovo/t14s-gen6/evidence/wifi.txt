@@ -1,0 +1,70 @@
+echo "=== PCI ==="
+=== PCI ===
+~ # for d in /sys/bus/pci/devices/*; do echo "$(basename $d): vendor=$(cat $d/ve
+ndor 2>/dev/null) device=$(cat $d/device 2>/dev/null) class=$(cat $d/class 2>/de
+v/null) drv=$(basename $(readlink $d/driver 2>/dev/null) 2>/dev/null)"; done
+0004:00:00.0: vendor=0x17cb device=0x0111 class=0x060400 drv=
+0004:01:00.0: vendor=0x17cb device=0x1107 class=0x028000 drv=ath12k_pci
+~ # echo "=== NET ==="
+=== NET ===
+~ # ls -la /sys/class/net
+total 0
+drwxr-xr-x    2 0        0                0 Jan  1 15:37 [1;34m.[m
+drwxr-xr-x   75 0        0                0 Jan  1 15:37 [1;34m..[m
+lrwxrwxrwx    1 0        0                0 Jan  1 15:37 [1;36mlo[m -> [1;34m../../devices/virtual/net/lo[m
+lrwxrwxrwx    1 0        0                0 Jan  1 15:37 [1;36mwlan0[m -> [1;34m../../devices/platform/soc@0/1c08000.pci/pci0004:00/0004:00:00.0/0004:01:00.0/net/wlan0[m
+~ # echo "wlan0 mac=$(cat /sys/class/net/wlan0/address) operstate=$(cat /sys/cla
+ss/net/wlan0/operstate) rfkill=$(cat /sys/class/rfkill/rfkill0/state)"
+wlan0 mac=44:fa:66:39:86:3d operstate=down rfkill=1
+~ # ip link set wlan0 up 2>&1 || ifconfig wlan0 up 2>&1
+~ # sleep 1
+~ # echo "after up: flags=$(cat /sys/class/net/wlan0/flags) operstate=$(cat /sys
+/class/net/wlan0/operstate)"
+after up: flags=0x1003 operstate=down
+~ # echo "=== DMESG ==="
+=== DMESG ===
+~ # dmesg | grep -iE "pcie|pci 00|mhi|ath12k|wcn7850|wlan|ieee80211|rfkill|pwrse
+q"
+[    0.395534] qcom-pcie 1c08000.pci: supply vdda not found, using dummy regulator
+[    0.397443] qcom-pcie 1c08000.pci: supply vddpe-3v3 not found, using dummy regulator
+[    0.405230] qcom-pcie 1c08000.pci: host bridge /soc@0/pci@1c08000 ranges:
+[    0.412090] qcom-pcie 1c08000.pci:       IO 0x007c200000..0x007c2fffff -> 0x0000000000
+[    0.414715] qcom-pcie 1c08000.pci:      MEM 0x007c300000..0x007dffffff -> 0x007c300000
+[    0.530202] qcom-pcie 1c08000.pci: iATU: unroll T, 8 ob, 8 ib, align 4K, limit 1024G
+[    0.732456] qcom-pcie 1c08000.pci: PCIe Gen.3 x2 link up
+[    0.732815] qcom-pcie 1c08000.pci: PCI host bridge to bus 0004:00
+[    0.732894] pci 0004:00:00.0: [17cb:0111] type 01 class 0x060400 PCIe Root Port
+[    0.732909] pci 0004:00:00.0: BAR 0 [mem 0x00000000-0x00000fff]
+[    0.732914] pci 0004:00:00.0: PCI bridge to [bus 01-ff]
+[    0.732920] pci 0004:00:00.0:   bridge window [io  0x0000-0x0fff]
+[    0.732924] pci 0004:00:00.0:   bridge window [mem 0x00000000-0x000fffff]
+[    0.732930] pci 0004:00:00.0:   bridge window [mem 0x00000000-0x000fffff 64bit pref]
+[    0.732969] pci 0004:00:00.0: PME# supported from D0 D3hot D3cold
+[    0.736266] pci 0004:01:00.0: [17cb:1107] type 00 class 0x028000 PCIe Endpoint
+[    0.736497] pci 0004:01:00.0: BAR 0 [mem 0x00000000-0x001fffff 64bit]
+[    0.736944] pci 0004:01:00.0: PME# supported from D0 D3hot D3cold
+[    0.744509] pci 0004:01:00.0: ASPM: default states L1
+[    0.744622] pci 0004:00:00.0: bridge window [mem 0x7c400000-0x7c5fffff]: assigned
+[    0.744628] pci 0004:00:00.0: BAR 0 [mem 0x7c300000-0x7c300fff]: assigned
+[    0.744636] pci 0004:01:00.0: BAR 0 [mem 0x7c400000-0x7c5fffff 64bit]: assigned
+[    0.744682] pci 0004:00:00.0: PCI bridge to [bus 01-ff]
+[    0.744686] pci 0004:00:00.0:   bridge window [mem 0x7c400000-0x7c5fffff]
+[    0.745613] ath12k_pci 0004:01:00.0: BAR 0 [mem 0x7c400000-0x7c5fffff 64bit]: assigned
+[    0.745678] ath12k_pci 0004:01:00.0: enabling device (0000 -> 0002)
+[    0.749463] ath12k_pci 0004:01:00.0: MSI vectors: 16
+[    0.749479] ath12k_pci 0004:01:00.0: Hardware name: wcn7850 hw2.0
+[    0.811408] mhi mhi0: Requested to power ON
+[    0.811429] mhi mhi0: Power on setup success
+[    0.946273] mhi mhi0: Wait for device to enter SBL or Mission mode
+[    1.355920] ath12k_pci 0004:01:00.0: qmi dma allocation failed (7274496 B type 1), will try later with small size
+[    1.388226] ath12k_pci 0004:01:00.0: chip_id 0x2 chip_family 0x4 board_id 0xff soc_id 0x40170200
+[    1.391403] ath12k_pci 0004:01:00.0: fw_version 0x1103006c fw_build_timestamp 2026-03-06 09:10 fw_build_id QC_IMAGE_VERSION_STRING=WLAN.HMT.1.1.c7-00108-QCAHMTSWPL_V1.0_V2.0_SILICONZ_UPSTREAM-3
+~ # echo "=== POWER ==="
+=== POWER ===
+~ # cat /sys/class/power_supply/qcom-battmgr-bat/status /sys/class/power_supply/
+qcom-battmgr-bat/power_now /sys/class/power_supply/qcom-battmgr-bat/voltage_now 
+2>/dev/null
+Charging
+5949000
+13251000
+~ # echo __OK_END__

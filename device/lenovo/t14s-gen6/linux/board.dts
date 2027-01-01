@@ -3,7 +3,7 @@
  * Lenovo ThinkPad T14s Gen 6 (21N1, X1E78100, LCD) - gki_world bringup DTS.
  *
  * Designed for safe RAM-only fastboot bringup alongside Windows:
- *   - All PCIe controllers disabled (internal NVMe is never touched)
+ *   - Only pcie4 (WCN7850 WiFi) enabled; pcie3/pcie5/pcie6a (internal NVMe/WWAN) disabled
  *   - usb_1_ss1 (user-adjacent USB-C) forced to high-speed peripheral mode
  *     so gkiw-adbd / USB ACM enumerates on the same fastboot cable
  *   - eDP display & PWM backlight left enabled for console output
@@ -61,7 +61,7 @@
 	};
 };
 
-/* Never touch internal NVMe/PCIe while bringing up alongside Windows. */
+/* Never touch internal NVMe/WWAN while bringing up alongside Windows. */
 &mdss_dp0 {
 	status = "disabled";
 };
@@ -70,10 +70,6 @@
 	status = "disabled";
 };
 &pcie3 {
-	status = "disabled";
-};
-
-&pcie4 {
 	status = "disabled";
 };
 

@@ -185,6 +185,14 @@ if [ -d "$FW_T14S" ]; then
 	done
 fi
 
+FW_ATH12K=${FW_ATH12K:-/lib/firmware/ath12k/WCN7850/hw2.0}
+if [ -d "$FW_ATH12K" ]; then
+	mkdir -p "$R/lib/firmware/ath12k/WCN7850/hw2.0"
+	for f in amss.bin.zst board-2.bin.zst m3.bin.zst; do
+		[ -f "$FW_ATH12K/$f" ] && cp -L "$FW_ATH12K/$f" "$R/lib/firmware/ath12k/WCN7850/hw2.0/"
+	done
+fi
+
 (cd "$R" && find . | cpio -o -H newc --quiet | gzip -9 > "$OUT/initramfs.cpio.gz")
 ls -lh "$OUT/initramfs.cpio.gz"
 
