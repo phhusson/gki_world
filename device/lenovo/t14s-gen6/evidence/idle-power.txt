@@ -445,3 +445,19 @@ Pass 19 (lenovo-thinkpad-t14s EC Modern Standby suspend/resume — power button 
     - cdsp: 9 -> 10 (Acc 569017614 -> 2436329632, +97.26s asleep)
     - adsp: offline (4750 -> 4750)
     - cxsd: 0, aosd: 0, ddr: 0, ddr_stats LPM (0xd4/0xd3/0x11/0xd0): all 0.
+
+Pass 20 (N42ET99W.Cap exact PSCI state table + SS1/SS2/SS3 test):
+  Extracted PSCI state table from N42ET99W.Cap @ 0x7ab7b0..0x7ab8c4:
+    - Cluster: CL2=0x01000024 (4000us), CL4=0x01000044 (5000us), CL5=0x01000054 (6000us)
+    - System:  SS1=0x02000154 (7000us), SS2=0x02008254 (8000us), SS3=0x0200c354 (9500us)
+    - Note: 0x4200c354 has 0 hits in N42ET99W.Cap and qcpep8380.sys.
+  Test with all 3 attached to &system_pd (20s clean idle, adsp off, usb susp):
+    - S0 (SS1=0x02000154):    51 ms,   6 entries
+    - S1 (SS2=0x02008254): 36510 ms, 718 entries
+    - S2 (SS3=0x0200c354):     0 ms,   1 entry
+    - apss: 0 -> 0, cxsd: 0, aosd: 0, ddr: 0, ddr_stats LPM: all 0.
+  Takeaway:
+    - SS2 (0x02008254) does NOT enter qcom_stats/apss sleep, and genpd's
+      governor picks S1 over S2 because of the shorter min_residency.
+    - Updated board.dts to use N42ET99W.Cap's exact 0x0200c354 (9500us) alone
+      on &system_pd (and kept 0x02008254 defined in domain-idle-states).
