@@ -256,7 +256,13 @@ static int fb_open_drm_path(struct fb_ctx *fb, const char *path)
 		.set_connectors_ptr = (uintptr_t)&best_conn, .count_connectors = 1,
 		.mode = best_mode, .mode_valid = 1,
 	};
-	ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &crtc);
+	if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &crtc) < 0)
+		fprintf(stderr, "DRM_IOCTL_MODE_SETCRTC failed: %s\n", strerror(errno));
+	else
+		fprintf(stderr, "DRM %s: conn=%u crtc=%u fb=%u %ux%u pitch=%u\n",
+			path, best_conn, best_crtc, fcmd.fb_id,
+			best_mode.hdisplay, best_mode.vdisplay, creq.pitch);
+	fflush(stderr);
 
 	fb->is_drm = 1;
 	fb->fd = fd;
@@ -410,6 +416,18 @@ static void render(struct fb_ctx *fb, const struct gnss_state *st)
 		if (y + 18 > fb->h - 12) break;
 		draw_str(fb, 24, y, st->lines[idx], COL_TEXT, COL_BG, 1);
 		y += 18;
+	}
+	if (fb->is_drm) {
+		struct drm_mode_fb_dirty_cmd dcmd = { .fb_id = fb->fb_id };
+		if (ioctl(fb->fd, DRM_IOCTL_MODE_DIRTYFB, &dcmd) < 0 && errno != ENOSYS) {
+			struct drm_mode_crtc crtc = {
+				.crtc_id = fb->crtc_id,
+				.fb_id = fb->fb_id,
+				.set_connectors_ptr = (uintptr_t)&fb->conn_id,
+				.count_connectors = 1,
+			};
+			(void)ioctl(fb->fd, DRM_IOCTL_MODE_SETCRTC, &crtc);
+		}
 	}
 }
 
