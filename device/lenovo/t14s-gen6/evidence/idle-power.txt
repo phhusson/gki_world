@@ -313,3 +313,33 @@ Pass 13 (deep audit + untether test + dwc3-qcom-legacy ACTIVE_ONLY discovery):
     - Make dwc3-qcom-legacy / dwc3 actually runtime-suspend and call
       dwc3_qcom_interconnect_disable() when physically unplugged (instead of
       dropping usb-ddr out of the sleep set while tethered/active).
+
+Pass 14 (PM_ADVANCED_DEBUG root cause of dwc3 non-suspend + zero tag 7 test):
+  Root cause why a8f8800.usb/a800000.usb never runtime-suspended while unplugged:
+    - With CONFIG_PM_ADVANCED_DEBUG=y, while configfs gadget g1 (acm.gs0 + ffs.adb)
+      is bound to a800000.usb:
+        a8f8800.usb: runtime_usage=1, runtime_active_kids=1, forbidden
+        a800000.usb: runtime_usage=18, runtime_active_kids=0, forbidden
+    - dwc3_qcom_vbus_override_enable(qcom, true) forces SW_SESSVLD_SEL |
+      UTMI_OTG_VBUS_VALID | LANE0_PWR_PRESENT, so physical unplug never fires
+      dwc3_gadget_disconnect_interrupt and queued gadget requests keep
+      pm_runtime_get(dwc->dev) held (QUEUE_SIZE=16 + extra + pm_runtime_forbid).
+    - When UDC is explicitly unbound (echo "" > /sys/kernel/config/usb_gadget/g1/UDC):
+        a800000.usb runtime_usage drops 18 -> 1 (only pm_runtime_forbid remains).
+    - Setting power/control=auto on both a8f8800.usb and a800000.usb then drops
+      both to suspended (usage=0, kids=0), sets a8f8800.usb ICC votes to 0/0
+      (both tag 3 and tag 7), and drops gcc_usb30_sec_gdsc to off-0!
+  Ultimate clean state test (20s blanked, wifi/nvme unbound, adsp=offline,
+  a8f8800.usb + a800000.usb suspended/suspended):
+    - ZERO non-zero tag 7 (ALWAYS) ICC votes anywhere on the SoC!
+    - Remaining ICC votes (all tag 3 ACTIVE_ONLY):
+      1bf8000.pci (0/1, 0/7876500), 1c08000.pci (0/1, 0/1969000),
+      24091000.pmu (0/2188000), 240b{34,54,64}00.pmu (0/4800000).
+    - Only GENPD domains on:
+      NCC0_0, NCC1_1, NCC2_2, gcc_pcie_4_gdsc, gcc_pcie_4_phy_gdsc,
+      gcc_pcie_6a_gdsc, gcc_pcie_6_phy_gdsc, cx, power-domain-system,
+      power-domain-cpu-cluster2, power-domain-cpu11.
+    - apss: 515 -> 553 (Acc 891183945 -> 956486110, ~3.40s)
+    - cdsp: 10 -> 10 (Acc 2847735882 -> 3231994323, ~20.01s asleep)
+    - adsp: offline (17476 -> 17476)
+    - cxsd: 0, aosd: 0, ddr: 0, ddr_stats LPM (0xd4/0xd3/0x11/0xd0): all 0.
