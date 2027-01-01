@@ -88,6 +88,18 @@ if ! grep -q 'qcom_qmi_loc/' "$KERNEL/drivers/gnss/Makefile"; then
 	echo 'obj-y += qcom_qmi_loc/' >> "$KERNEL/drivers/gnss/Makefile"
 fi
 
+# Shared in-tree driver from global/drivers/thermal/qcom_ts.
+mkdir -p "$KERNEL/drivers/thermal/qcom_ts"
+cp "$ROOT"/global/drivers/thermal/qcom_ts/* \
+   "$KERNEL/drivers/thermal/qcom_ts/"
+if ! grep -q 'qcom_ts/Kconfig' "$KERNEL/drivers/thermal/Kconfig"; then
+	sed -i '/endif # THERMAL/i source "drivers/thermal/qcom_ts/Kconfig"' \
+		"$KERNEL/drivers/thermal/Kconfig"
+fi
+if ! grep -q 'qcom_ts/' "$KERNEL/drivers/thermal/Makefile"; then
+	echo 'obj-y += qcom_ts/' >> "$KERNEL/drivers/thermal/Makefile"
+fi
+
 $KBUILD defconfig
 CONF_TMP=$(mktemp -d)
 "$KERNEL/scripts/kconfig/merge_config.sh" -m -O "$CONF_TMP" \

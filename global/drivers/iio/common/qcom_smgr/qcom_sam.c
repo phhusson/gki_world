@@ -4,6 +4,7 @@
  *
  * Discovers fused DSP algorithms over QRTR on the ADSP/SLPI Sensor Core and
  * exposes them as strictly on-demand Linux IIO devices:
+ *   - 0x0111 (filtered/cal mag):       qcom-sam-mag
  *   - 0x0114 (gravity + linear accel): qcom-sam-gravity, qcom-sam-linaccel
  *   - 0x0112 (9-axis rotation vector): qcom-sam-rot
  *   - 0x012b (6-axis game rot vector): qcom-sam-gamerot
@@ -32,6 +33,7 @@
 #include <linux/unaligned.h>
 #include <net/sock.h>
 
+#define SNS_SAM_SVC_MAG			0x0111 /* 273: filtered/cal mag (3f+u8) */
 #define SNS_SAM_SVC_ROT_VEC		0x0112 /* 274: 9-axis rot vec (4f+2u8) */
 #define SNS_SAM_SVC_GRAVITY		0x0114 /* 276: grav + lin accel (6f+u8) */
 #define SNS_SAM_SVC_GAME_RV		0x012b /* 299: 6-axis game rv (4f+2u8) */
@@ -51,6 +53,7 @@
 enum qcom_sam_kind {
 	SAM_KIND_GRAVITY = 0,
 	SAM_KIND_LINACCEL,
+	SAM_KIND_MAG,
 	SAM_KIND_ROT_VEC,
 	SAM_KIND_GAME_RV,
 	SAM_KIND_COUNT,
@@ -85,6 +88,7 @@ struct qcom_sam {
 	int ind_len;
 
 	struct qcom_sam_svc svc_grav;
+	struct qcom_sam_svc svc_mag;
 	struct qcom_sam_svc svc_rot;
 	struct qcom_sam_svc svc_game;
 	struct qcom_sam_svc svc_motion;
@@ -300,6 +304,19 @@ static int sam_refresh_kind(struct qcom_sam *sam, enum qcom_sam_kind kind)
 		sam->last_jiffies[SAM_KIND_LINACCEL] = jiffies;
 		return 0;
 
+	case SAM_KIND_MAG:
+		ret = sam_enable_once(sam, &sam->svc_mag, data, &len);
+		if (ret < 0)
+			return ret;
+		if (len < 12)
+			return -EIO;
+		for (int i = 0; i < 3; i++)
+			sam->vals[SAM_KIND_MAG][i] =
+				f32_to_scaled(get_unaligned_le32(data + i * 4),
+					      SNS_SAM_SCALE_VEC);
+		sam->last_jiffies[SAM_KIND_MAG] = jiffies;
+		return 0;
+
 	case SAM_KIND_ROT_VEC:
 		ret = sam_enable_once(sam, &sam->svc_rot, data, &len);
 		if (ret < 0)
@@ -432,6 +449,12 @@ static const struct iio_chan_spec qcom_sam_linaccel_chans[] = {
 	SAM_VEC_CHAN(IIO_ACCEL, IIO_MOD_Z, 2),
 };
 
+static const struct iio_chan_spec qcom_sam_mag_chans[] = {
+	SAM_VEC_CHAN(IIO_MAGN, IIO_MOD_X, 0),
+	SAM_VEC_CHAN(IIO_MAGN, IIO_MOD_Y, 1),
+	SAM_VEC_CHAN(IIO_MAGN, IIO_MOD_Z, 2),
+};
+
 static const struct iio_chan_spec qcom_sam_rot_chans[] = {
 	{
 		.type = IIO_ROT,
@@ -502,6 +525,17 @@ static void sam_handle_new_server(struct qcom_sam *sam,
 				      qcom_sam_linaccel_chans,
 				      ARRAY_SIZE(qcom_sam_linaccel_chans),
 				      &qcom_sam_vec_info);
+	} else if (svc == SNS_SAM_SVC_MAG) {
+		sam->svc_mag.addr.sq_family = AF_QIPCRTR;
+		sam->svc_mag.addr.sq_node = node;
+		sam->svc_mag.addr.sq_port = port;
+		sam->svc_mag.online = true;
+		dev_info(&sam->pdev->dev, "SNS_SAM_MAG online at node=%u port=%u\n",
+			 node, port);
+		qcom_sam_register_iio(sam, SAM_KIND_MAG, "qcom-sam-mag",
+				      qcom_sam_mag_chans,
+				      ARRAY_SIZE(qcom_sam_mag_chans),
+				      &qcom_sam_vec_info);
 	} else if (svc == SNS_SAM_SVC_ROT_VEC) {
 		sam->svc_rot.addr.sq_family = AF_QIPCRTR;
 		sam->svc_rot.addr.sq_node = node;
@@ -565,6 +599,8 @@ static void sam_handle_del_server(struct qcom_sam *sam,
 
 	if (svc == SNS_SAM_SVC_GRAVITY)
 		sam->svc_grav.online = false;
+	else if (svc == SNS_SAM_SVC_MAG)
+		sam->svc_mag.online = false;
 	else if (svc == SNS_SAM_SVC_ROT_VEC)
 		sam->svc_rot.online = false;
 	else if (svc == SNS_SAM_SVC_GAME_RV)
@@ -653,6 +689,7 @@ static int sam_rx_fn(void *arg)
 
 	kernel_getsockname(sam->sock, (struct sockaddr *)&sam->local);
 	sam_send_lookup(sam, SNS_SAM_SVC_GRAVITY);
+	sam_send_lookup(sam, SNS_SAM_SVC_MAG);
 	sam_send_lookup(sam, SNS_SAM_SVC_ROT_VEC);
 	sam_send_lookup(sam, SNS_SAM_SVC_GAME_RV);
 	sam_send_lookup(sam, SNS_SAM_SVC_MOTION);
@@ -810,6 +847,7 @@ static int __init qcom_sam_init(void)
 	init_completion(&sam->resp_done);
 	init_completion(&sam->ind_done);
 	sam->svc_grav.svc_id = SNS_SAM_SVC_GRAVITY;
+	sam->svc_mag.svc_id = SNS_SAM_SVC_MAG;
 	sam->svc_rot.svc_id = SNS_SAM_SVC_ROT_VEC;
 	sam->svc_game.svc_id = SNS_SAM_SVC_GAME_RV;
 	sam->svc_motion.svc_id = SNS_SAM_SVC_MOTION;
