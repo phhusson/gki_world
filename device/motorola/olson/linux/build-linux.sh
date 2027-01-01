@@ -43,6 +43,18 @@ if ! grep -q 'qcom_qmi_loc/' "$KERNEL/drivers/gnss/Makefile"; then
 	echo 'obj-y += qcom_qmi_loc/' >> "$KERNEL/drivers/gnss/Makefile"
 fi
 
+# Shared in-tree driver from global/drivers/nfc/st21nfc_nci.
+mkdir -p "$KERNEL/drivers/nfc/st21nfc_nci"
+cp "$ROOT"/global/drivers/nfc/st21nfc_nci/* \
+   "$KERNEL/drivers/nfc/st21nfc_nci/"
+if ! grep -q 'st21nfc_nci/Kconfig' "$KERNEL/drivers/nfc/Kconfig"; then
+	sed -i '/st-nci\/Kconfig/a source "drivers/nfc/st21nfc_nci/Kconfig"' \
+		"$KERNEL/drivers/nfc/Kconfig"
+fi
+if ! grep -q 'st21nfc_nci/' "$KERNEL/drivers/nfc/Makefile"; then
+	echo 'obj-y += st21nfc_nci/' >> "$KERNEL/drivers/nfc/Makefile"
+fi
+
 # Install board DTS into kernel tree.
 DTS_DIR=$KERNEL/arch/arm64/boot/dts/qcom
 cp "$DEV/linux/board.dts" "$DTS_DIR/sdm670-motorola-olson.dts"
