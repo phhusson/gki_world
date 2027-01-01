@@ -201,13 +201,13 @@
 						clock-names = "mm";
 						#power-domain-cells = <0>;
 					};
-				};
 
-				power-domain@MT8163_POWER_DOMAIN_VDEC {
-					reg = <MT8163_POWER_DOMAIN_VDEC>;
-					clocks = <&topckgen CLK_TOP_MM_SEL>;
-					clock-names = "mm";
-					#power-domain-cells = <0>;
+					power-domain@MT8163_POWER_DOMAIN_VDEC {
+						reg = <MT8163_POWER_DOMAIN_VDEC>;
+						clocks = <&topckgen CLK_TOP_MM_SEL>;
+						clock-names = "mm";
+						#power-domain-cells = <0>;
+					};
 				};
 
 				power-domain@MT8163_POWER_DOMAIN_VENC {
@@ -856,6 +856,26 @@
 			clock-output-names = "mipi_tx0_pll";
 			#clock-cells = <0>;
 			#phy-cells = <0>;
+			status = "disabled";
+		};
+
+		vdecsys: clock-controller@16000000 {
+			compatible = "mediatek,mt8163-vdecsys", "syscon";
+			reg = <0x0 0x16000000 0x0 0x1000>;
+			#clock-cells = <1>;
+			status = "disabled";
+		};
+
+		vdec: video-codec@16020000 {
+			compatible = "mediatek,mt8163-vcodec-dec";
+			reg = <0x0 0x16020000 0x0 0x10000>;
+			interrupt-parent = <&sysirq>;
+			interrupts = <GIC_SPI 212 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&vdecsys CLK_VDEC_CKEN>,
+				 <&vdecsys CLK_VDEC_LARB_CKEN>,
+				 <&mmsys CLK_MM_SMI_COMMON>;
+			clock-names = "vdec", "larb", "smi_common";
+			power-domains = <&spm_power MT8163_POWER_DOMAIN_VDEC>;
 			status = "disabled";
 		};
 	};

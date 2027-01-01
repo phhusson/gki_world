@@ -53,6 +53,33 @@ else
 		"$KERNEL/drivers/soc/mediatek/Makefile"
 fi
 
+mkdir -p "$KERNEL/drivers/media/platform/mediatek/mt8163-vdec"
+cp "$ROOT/soc/mediatek/mt8163/vdec"/mt8163-vdec*.c \
+   "$ROOT/soc/mediatek/mt8163/vdec/mt8163-vdec.h" \
+   "$KERNEL/drivers/media/platform/mediatek/mt8163-vdec/"
+cat > "$KERNEL/drivers/media/platform/mediatek/mt8163-vdec/Makefile" <<'EOF'
+# SPDX-License-Identifier: GPL-2.0-only
+mt8163-vdec-y := mt8163-vdec-core.o mt8163-vdec-h264.o mt8163-vdec-hevc.o
+obj-$(CONFIG_VIDEO_MT8163_VDEC) += mt8163-vdec.o
+EOF
+if ! grep -q VIDEO_MT8163_VDEC "$KERNEL/drivers/media/platform/mediatek/Kconfig"; then
+	cat >> "$KERNEL/drivers/media/platform/mediatek/Kconfig" <<'EOF'
+
+config VIDEO_MT8163_VDEC
+	bool "MediaTek MT8163 V4L2 stateless video decoder"
+	depends on ARCH_MEDIATEK && VIDEO_DEV
+	select MEDIA_CONTROLLER
+	select MEDIA_CONTROLLER_REQUEST_API
+	select V4L2_MEM2MEM_DEV
+	select V4L2_H264
+	select VIDEOBUF2_DMA_CONTIG
+EOF
+fi
+if ! grep -q mt8163-vdec "$KERNEL/drivers/media/platform/mediatek/Makefile"; then
+	echo 'obj-$(CONFIG_VIDEO_MT8163_VDEC) += mt8163-vdec/' \
+		>> "$KERNEL/drivers/media/platform/mediatek/Makefile"
+fi
+
 cp "$ROOT/soc/mediatek/mt8163/audio/mt8163-audio.c" \
    "$KERNEL/drivers/soc/mediatek/"
 rm -f "$KERNEL/drivers/soc/mediatek/mt8163-mic.c"
@@ -112,7 +139,11 @@ obj-$(CONFIG_COMMON_CLK_MEDIATEK) += clk-mt8163-apmixedsys.o
 obj-$(CONFIG_COMMON_CLK_MEDIATEK) += clk-mt8163-topckgen.o
 obj-$(CONFIG_COMMON_CLK_MEDIATEK) += clk-mt8163-infracfg.o
 obj-$(CONFIG_COMMON_CLK_MEDIATEK) += clk-mt8163-mm.o
+obj-$(CONFIG_COMMON_CLK_MEDIATEK) += clk-mt8163-vdec.o
 EOF
+elif ! grep -q clk-mt8163-vdec "$KERNEL/drivers/clk/mediatek/Makefile"; then
+	echo 'obj-$(CONFIG_COMMON_CLK_MEDIATEK) += clk-mt8163-vdec.o' \
+		>> "$KERNEL/drivers/clk/mediatek/Makefile"
 fi
 
 cp "$ROOT/device/asus/p028/linux/panel-asus-p028.c" \
