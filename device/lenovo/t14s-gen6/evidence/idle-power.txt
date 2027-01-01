@@ -409,3 +409,20 @@ Pass 17 (PDC/RSC + VRM regulator audit + system_drips 0x0200c354 test):
       cdsp: 9 -> 10 (Acc 363466011 -> 747355486, ~20.0s asleep)
       adsp: offline (3753 -> 3753)
       cxsd: 0, aosd: 0, ddr: 0, ddr_stats LPM (0xd4/0xd3/0x11/0xd0): all 0.
+
+Pass 18 (DSDT Modern Standby _DSM & Lenovo ThinkPad EC protocol over I2C7):
+  Found Microsoft Low Power S0 Idle _DSM UUID 11e00d56-ce64-47ce-837b-1f898f9aa461
+  in device/lenovo/t14s-gen6/evidence/acpi/DSDT.dsl (lines 6138-6260):
+    - No PNP0C09 / S3 _PTS / _WAK — pure Modern Standby (S0ix/DRIPS) design.
+    - EC bus: \_SB.I2C7 (QUP_0_SE_6, b98000.i2c, 400 kHz), slave addr 0x28 (8-0028).
+    - Protocol (lines 63430-63543):
+        ECRD(reg):      write [0x02, reg, 0x00, 0x01], read 1 byte
+        ECWR(reg, val): write [0x03, reg, 0x00, 0x01, val]
+    - _DSM functions:
+        0x03 (Screen Off):            clear bit 0x40 of EC reg 0xE2
+        0x04 (Screen On):             ECWS(0xE0, 0x01, 3), set bits 0x06 of reg 0x00
+        0x07 (Modern Standby Entry):  DYTC(0x001FC001) + ECWS(0xE0, 0x02, 3)
+        0x08 (Modern Standby Exit):   ECWS(0xE0, 0x01, 3) + DYTC(0x000FC001) +
+                                      set bits 0x06 of EC reg 0x00
+  Next step: test sending ECWR(0xE0, 0x02) (and clearing 0xE2 bit 0x40) on I2C
+  bus 8 addr 0x28 during s2idle/idle and restore ECWR(0xE0, 0x01) on exit.
