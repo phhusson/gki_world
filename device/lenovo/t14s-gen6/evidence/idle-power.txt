@@ -343,3 +343,20 @@ Pass 14 (PM_ADVANCED_DEBUG root cause of dwc3 non-suspend + zero tag 7 test):
     - cdsp: 10 -> 10 (Acc 2847735882 -> 3231994323, ~20.01s asleep)
     - adsp: offline (17476 -> 17476)
     - cxsd: 0, aosd: 0, ddr: 0, ddr_stats LPM (0xd4/0xd3/0x11/0xd0): all 0.
+
+Pass 15 (clean-state real s2idle test):
+  Setup:
+    - Display blanked, wifi/nvme unbound, adsp stopped, USB suspended/suspended,
+      zero tag 7 (ALWAYS) ICC votes anywhere on the SoC, echo freeze > /sys/power/state.
+    - Power button stayed solid during sleep; woke cleanly after 23.26s
+      (t_before=260.42 -> t_after=283.68; monotonic dmesg paused: 260.44 -> 261.16).
+  Results:
+    - apss: 895 -> 895 (0 delta during s2idle, vs +38 entries in runtime idle!)
+    - cdsp: 10 -> 10 (Acc 4982968345 -> 5429469462, +23.26s asleep)
+    - adsp: offline (17476 -> 17476)
+    - cxsd: 0, aosd: 0, ddr: 0, ddr_stats LPM (0xd4/0xd3/0x11/0xd0): all 0.
+  Notable dmesg lines:
+    - dwc3-qcom-legacy a8f8800.usb: port-1 HS-PHY not in L2 (both times USB suspended)
+    - clk_unregister: unregistering prepared clock: LPASS_HW_DCODEC / LPASS_HW_MACRO
+      (when adsp stopped)
+    - i2c_hid_of 5-0015: i2c_hid_get_input: incomplete report (31/511) on resume
