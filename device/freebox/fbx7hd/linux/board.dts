@@ -636,6 +636,45 @@
 };
 #endif
 
+#if defined(FBX_HDMI) && defined(FBX_RPM_REGULATORS)
+/*
+ * Display subsystem and native HDMI output (DPU1 INTF_3 -> hdmi-tx@c9a0000
+ * -> hdmi-phy@c9a0600, hardware HPD/DDC/CEC on TLMM GPIO 31..34).
+ *
+ * Enable GPIO for the HDMI DDC / TDP158 path: on real fbx7hd it's actually
+ * TLMM GPIO17; GPIO133 is used on the refrit carrier board.
+ */
+&tlmm {
+	hdmi-en-hog {
+		gpio-hog;
+		gpios = <133 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "hdmi-en";
+	};
+};
+
+&mdss {
+	resets = <&mmcc MDSS_BCR>;
+	status = "okay";
+};
+
+&mdss_mdp {
+	status = "okay";
+};
+
+&mdss_hdmi_phy {
+	vddio-supply = <&vreg_l12a_1p8>;
+	vcca-supply = <&vreg_l1a_0p875>;
+	status = "okay";
+};
+
+&mdss_hdmi {
+	core-vdda-supply = <&vreg_l12a_1p8>;
+	core-vcc-supply = <&vreg_s4a_1p8>;
+	status = "okay";
+};
+#endif
+
 #ifdef FBX_I2C
 /*
  * BLSP I2C buses (PIO mode, no BAM DMA).
