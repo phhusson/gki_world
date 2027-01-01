@@ -12,7 +12,10 @@ Upgrade DB8500 temperature sensing and temperature-aware OPP scaling:
      critical trip) on probe and resume, serialize IRQ/PM paths with a
      mutex, expose a read-only `status` sysfs attribute, and notify
      db8500-prcmu via db8500_prcmu_thermal_update() on temperature changes
-     (restoring factory voltage margin before suspend).
+     (restoring factory voltage margin before suspend), drop IRQF_NO_SUSPEND
+     and mask both hotmon IRQs + widen hotmon to [0, 110] C across suspend
+     so 1 C die cooldown never triggers spurious WAKEUP_BIT_HOTMON_LOW
+     wakeups from ApDeepSleep (hardware hotdog=95 C remains armed).
 
 2. drivers/mfd/db8500-prcmu.c & include/linux/mfd/db8500-prcmu.h:
    - Export db8500_prcmu_config_hotdog() and db8500_prcmu_thermal_update().
@@ -32,7 +35,7 @@ Upgrade DB8500 temperature sensing and temperature-aware OPP scaling:
 
 --- a/drivers/thermal/db8500_thermal.c
 +++ b/drivers/thermal/db8500_thermal.c
-@@ -12,50 +12,32 @@
+@@ -12,50 +12,34 @@
  #include <linux/interrupt.h>
  #include <linux/mfd/db8500-prcmu.h>
  #include <linux/module.h>
@@ -89,6 +92,8 @@ Upgrade DB8500 temperature sensing and temperature-aware OPP scaling:
 -	unsigned long interpolated_temp;
 -	unsigned int cur_index;
 +	struct mutex lock;
++	int low_irq;
++	int high_irq;
 +	int cur_temp_c;
 +	int search_lo;
 +	int search_hi;
@@ -100,7 +105,7 @@ Upgrade DB8500 temperature sensing and temperature-aware OPP scaling:
  };
  
  /* Callback to get current temperature */
-@@ -63,12 +45,7 @@
+@@ -63,12 +47,7 @@
  {
  	struct db8500_thermal_zone *th = thermal_zone_device_priv(tz);
  
@@ -114,7 +119,7 @@ Upgrade DB8500 temperature sensing and temperature-aware OPP scaling:
  
  	return 0;
  }
-@@ -77,48 +54,103 @@
+@@ -77,48 +56,103 @@
  	.get_temp = db8500_thermal_get_temp,
  };
  
@@ -163,14 +168,7 @@ Upgrade DB8500 temperature sensing and temperature-aware OPP scaling:
 -	unsigned int idx = th->cur_index;
 -	unsigned long next_low, next_high;
 +	int cur, mid;
- 
--	if (idx == 0)
--		/* Meaningless for thermal management, ignoring it */
--		return IRQ_HANDLED;
--
--	if (idx == 1) {
--		next_high = db8500_thermal_points[0];
--		next_low = PRCMU_DEFAULT_LOW_TEMP;
++
 +	if (high_irq)
 +		th->irqs_high++;
 +	else
@@ -201,7 +199,14 @@ Upgrade DB8500 temperature sensing and temperature-aware OPP scaling:
 +		}
 +		return;
 +	}
-+
+ 
+-	if (idx == 0)
+-		/* Meaningless for thermal management, ignoring it */
+-		return IRQ_HANDLED;
+-
+-	if (idx == 1) {
+-		next_high = db8500_thermal_points[0];
+-		next_low = PRCMU_DEFAULT_LOW_TEMP;
 +	cur = READ_ONCE(th->cur_temp_c);
 +	if (high_irq) {
 +		if (cur >= PRCMU_MAX_TEMP_C)
@@ -227,14 +232,14 @@ Upgrade DB8500 temperature sensing and temperature-aware OPP scaling:
 +	dev_dbg(th->dev, "PRCMU temp=%d C window=[%d, %d]\n",
 +		cur, th->cur_low_c, th->cur_high_c);
 +}
- 
--	thermal_zone_device_update(th->tz, THERMAL_EVENT_UNSPECIFIED);
++
 +static irqreturn_t prcmu_low_irq_handler(int irq, void *irq_data)
 +{
 +	struct db8500_thermal_zone *th = irq_data;
 +	bool notify;
 +	int temp_c;
-+
+ 
+-	thermal_zone_device_update(th->tz, THERMAL_EVENT_UNSPECIFIED);
 +	mutex_lock(&th->lock);
 +	db8500_thermal_step_locked(th, false);
 +	notify = !th->acquiring;
@@ -248,7 +253,7 @@ Upgrade DB8500 temperature sensing and temperature-aware OPP scaling:
  
  	return IRQ_HANDLED;
  }
-@@ -126,28 +158,41 @@
+@@ -126,28 +160,41 @@
  static irqreturn_t prcmu_high_irq_handler(int irq, void *irq_data)
  {
  	struct db8500_thermal_zone *th = irq_data;
@@ -307,7 +312,7 @@ Upgrade DB8500 temperature sensing and temperature-aware OPP scaling:
  static int db8500_thermal_probe(struct platform_device *pdev)
  {
  	struct db8500_thermal_zone *th = NULL;
-@@ -159,6 +204,13 @@
+@@ -159,13 +206,21 @@
  		return -ENOMEM;
  
  	th->dev = dev;
@@ -321,7 +326,28 @@ Upgrade DB8500 temperature sensing and temperature-aware OPP scaling:
  
  	low_irq = platform_get_irq_byname(pdev, "IRQ_HOTMON_LOW");
  	if (low_irq < 0)
-@@ -190,13 +242,17 @@
+ 		return low_irq;
++	th->low_irq = low_irq;
+ 
+ 	ret = devm_request_threaded_irq(dev, low_irq, NULL,
+-		prcmu_low_irq_handler, IRQF_NO_SUSPEND | IRQF_ONESHOT,
++		prcmu_low_irq_handler, IRQF_ONESHOT,
+ 		"dbx500_temp_low", th);
+ 	if (ret < 0) {
+ 		dev_err(dev, "failed to allocate temp low irq\n");
+@@ -175,9 +230,10 @@
+ 	high_irq = platform_get_irq_byname(pdev, "IRQ_HOTMON_HIGH");
+ 	if (high_irq < 0)
+ 		return high_irq;
++	th->high_irq = high_irq;
+ 
+ 	ret = devm_request_threaded_irq(dev, high_irq, NULL,
+-		prcmu_high_irq_handler, IRQF_NO_SUSPEND | IRQF_ONESHOT,
++		prcmu_high_irq_handler, IRQF_ONESHOT,
+ 		"dbx500_temp_high", th);
+ 	if (ret < 0) {
+ 		dev_err(dev, "failed to allocate temp high irq\n");
+@@ -190,36 +246,58 @@
  		dev_err(dev, "register thermal zone sensor failed\n");
  		return PTR_ERR(th->tz);
  	}
@@ -344,24 +370,35 @@ Upgrade DB8500 temperature sensing and temperature-aware OPP scaling:
  
  	return 0;
  }
-@@ -204,7 +260,14 @@
- static int db8500_thermal_suspend(struct platform_device *pdev,
- 		pm_message_t state)
+ 
+-static int db8500_thermal_suspend(struct platform_device *pdev,
+-		pm_message_t state)
++static int db8500_thermal_suspend(struct device *dev)
  {
-+	struct db8500_thermal_zone *th = platform_get_drvdata(pdev);
++	struct db8500_thermal_zone *th = dev_get_drvdata(dev);
 +
 +	/* Restore full factory AVS margin across suspend/resume */
 +	db8500_prcmu_thermal_update(PRCMU_HOTDOG_TEMP_C);
 +
++	disable_irq(th->low_irq);
++	disable_irq(th->high_irq);
++
 +	mutex_lock(&th->lock);
  	db8500_prcmu_stop_temp_sense();
++	db8500_prcmu_config_hotmon(PRCMU_MIN_TEMP_C, PRCMU_MAX_TEMP_C);
 +	mutex_unlock(&th->lock);
  
  	return 0;
  }
-@@ -213,9 +276,10 @@
+ 
+-static int db8500_thermal_resume(struct platform_device *pdev)
++static int db8500_thermal_resume(struct device *dev)
  {
- 	struct db8500_thermal_zone *th = platform_get_drvdata(pdev);
+-	struct db8500_thermal_zone *th = platform_get_drvdata(pdev);
++	struct db8500_thermal_zone *th = dev_get_drvdata(dev);
++
++	enable_irq(th->low_irq);
++	enable_irq(th->high_irq);
  
 -	/* Resume and start measuring at the lowest point */
 -	db8500_thermal_update_config(th, 0, PRCMU_DEFAULT_LOW_TEMP,
@@ -373,6 +410,26 @@ Upgrade DB8500 temperature sensing and temperature-aware OPP scaling:
  
  	return 0;
  }
+ 
++static DEFINE_SIMPLE_DEV_PM_OPS(db8500_thermal_pm_ops,
++				db8500_thermal_suspend,
++				db8500_thermal_resume);
++
+ static const struct of_device_id db8500_thermal_match[] = {
+ 	{ .compatible = "stericsson,db8500-thermal" },
+ 	{},
+@@ -230,10 +308,9 @@
+ 	.driver = {
+ 		.name = "db8500-thermal",
+ 		.of_match_table = db8500_thermal_match,
++		.pm = pm_sleep_ptr(&db8500_thermal_pm_ops),
+ 	},
+ 	.probe = db8500_thermal_probe,
+-	.suspend = db8500_thermal_suspend,
+-	.resume = db8500_thermal_resume,
+ };
+ 
+ module_platform_driver(db8500_thermal_driver);
 --- a/drivers/mfd/db8500-prcmu.c
 +++ b/drivers/mfd/db8500-prcmu.c
 @@ -801,6 +801,8 @@

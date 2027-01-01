@@ -1,0 +1,255 @@
+From: gki_world <gki_world@localhost>
+Subject: [PATCH] power: supply: ab8500_fg: add opt-in suspend_cc Coulomb Counter measurement
+
+Expose an opt-in /sys/battery/suspend_cc sysfs attribute (default 0,
+preserving upstream suspend behavior when unset) that keeps the AB8500
+hardware Coulomb Counter running across ApDeepSleep (CC_PWR_UP_ENA |
+CC_DEEP_SLEEP_ENA, 4 Hz) using the NCOV_ACCU accumulator (1..255 samples,
+up to 63.75 s per hardware window).
+
+When set to N (1..255):
+- ab8500_fg_suspend() masks NCONV_ACCU so the counter does not wake the
+  AP, clears NCOV_ACCU_CTRL (0x0C:0x11), programs NCOV_ACCU = N, enables
+  the CC in deep-sleep mode, and records boot-time start and VBAT.
+- ab8500_fg_resume() issues a clean 0->1 rising edge on RD_NCONV_ACCU_REQ
+  (0x0C:0x11) to latch the last completed N-sample hardware accumulation
+  window, computes charge (nAh), average current (uA), and average power
+  (uW/mW), logs the summary to dmesg, and re-enables NCONV_ACCU.
+
+--- a/drivers/power/supply/ab8500_fg.c
++++ b/drivers/power/supply/ab8500_fg.c
+@@ -196,6 +196,17 @@
+ 	struct device *dev;
+ 	struct list_head node;
+ 	int irq;
++	int nconv_irq;
++	u8 suspend_cc_ncov;
++	bool suspend_cc_active;
++	time64_t suspend_cc_start_s;
++	u32 suspend_cc_sleep_s;
++	u32 suspend_cc_raw;
++	u16 suspend_cc_samples;
++	int suspend_cc_vbat_uv;
++	s64 suspend_cc_charge_nah;
++	s64 suspend_cc_avg_ua;
++	s64 suspend_cc_power_uw;
+ 	int vbat_uv;
+ 	int vbat_nom_uv;
+ 	int inst_curr_ua;
+@@ -2498,12 +2509,121 @@
+ 	return count;
+ }
+ 
++struct ab8500_cc_snap {
++	u8 rtc_cc;
++	u8 ctrl;
++	u16 smpl_cnv;
++	u8 ncov;
++	u8 ncov_ctrl;
++	u32 ncov_raw;
++};
++
++static s32 ab8500_cc_signext_ncov(u32 raw)
++{
++	/* AB8500 NCOV_ACCU is 21-bit two's complement (bit 20 = sign) */
++	if (raw & 0x100000U)
++		return (s32)(raw | 0xFFE00000U);
++	return (s32)raw;
++}
++
++static void ab8500_fg_read_cc_snap(struct ab8500_fg *di,
++				   struct ab8500_cc_snap *s,
++				   bool req_ncov)
++{
++	u8 cl = 0, ch = 0;
++	u8 nl = 0, nm = 0, nh = 0;
++
++	memset(s, 0, sizeof(*s));
++	mutex_lock(&di->cc_lock);
++	abx500_get_register_interruptible(di->dev, AB8500_RTC,
++		AB8500_RTC_CC_CONF_REG, &s->rtc_cc);
++	abx500_mask_and_set_register_interruptible(di->dev,
++		AB8500_GAS_GAUGE, AB8500_GASG_CC_CTRL_REG,
++		READ_REQ, READ_REQ);
++	if (req_ncov) {
++		/* Guarantee a clean 0->1 rising edge on RD_NCONV_ACCU_REQ */
++		abx500_set_register_interruptible(di->dev, AB8500_GAS_GAUGE,
++			AB8500_GASG_CC_NCOV_ACCU_CTRL, 0x00);
++		usleep_range(100, 150);
++		abx500_set_register_interruptible(di->dev, AB8500_GAS_GAUGE,
++			AB8500_GASG_CC_NCOV_ACCU_CTRL, RD_NCONV_ACCU_REQ);
++	}
++	usleep_range(200, 300);
++	abx500_get_register_interruptible(di->dev, AB8500_GAS_GAUGE,
++		AB8500_GASG_CC_CTRL_REG, &s->ctrl);
++	abx500_get_register_interruptible(di->dev, AB8500_GAS_GAUGE,
++		AB8500_GASG_CC_SMPL_CNVL_REG, &cl);
++	abx500_get_register_interruptible(di->dev, AB8500_GAS_GAUGE,
++		AB8500_GASG_CC_SMPL_CNVH_REG, &ch);
++	abx500_get_register_interruptible(di->dev, AB8500_GAS_GAUGE,
++		AB8500_GASG_CC_NCOV_ACCU, &s->ncov);
++	abx500_get_register_interruptible(di->dev, AB8500_GAS_GAUGE,
++		AB8500_GASG_CC_NCOV_ACCU_CTRL, &s->ncov_ctrl);
++	abx500_get_register_interruptible(di->dev, AB8500_GAS_GAUGE,
++		AB8500_GASG_CC_NCOV_ACCU_LOW, &nl);
++	abx500_get_register_interruptible(di->dev, AB8500_GAS_GAUGE,
++		AB8500_GASG_CC_NCOV_ACCU_MED, &nm);
++	abx500_get_register_interruptible(di->dev, AB8500_GAS_GAUGE,
++		AB8500_GASG_CC_NCOV_ACCU_HIGH, &nh);
++	if (req_ncov)
++		abx500_set_register_interruptible(di->dev, AB8500_GAS_GAUGE,
++			AB8500_GASG_CC_NCOV_ACCU_CTRL, 0x00);
++	mutex_unlock(&di->cc_lock);
++
++	s->smpl_cnv = (u16)cl | ((u16)ch << 8);
++	s->ncov_raw = (u32)nl | ((u32)nm << 8) | ((u32)nh << 16);
++}
++
++static ssize_t suspend_cc_show(struct ab8500_fg *di, char *buf)
++{
++	struct ab8500_cc_snap s;
++	unsigned int ms = (unsigned int)di->suspend_cc_samples * 250;
++	s64 p_abs = di->suspend_cc_power_uw < 0 ? -di->suspend_cc_power_uw :
++						  di->suspend_cc_power_uw;
++	s32 rem;
++	s64 mw = div_s64_rem(p_abs, 1000, &rem);
++
++	ab8500_fg_read_cc_snap(di, &s, true);
++
++	return sysfs_emit(buf,
++			  "ncov=%u sleep_s=%u samples=%u window_ms=%u raw=0x%06x charge_nah=%lld avg_ua=%lld vbat_uv=%d power_mw=%s%lld.%03d\n"
++			  "live: fg_en=%d rtc_cc=0x%02x ctrl=0x%02x cnv=0x%04x ncov=%u ncov_ctrl=0x%02x ncov_raw=0x%06x\n",
++			  di->suspend_cc_ncov, di->suspend_cc_sleep_s,
++			  di->suspend_cc_samples, ms, di->suspend_cc_raw,
++			  di->suspend_cc_charge_nah, di->suspend_cc_avg_ua,
++			  di->suspend_cc_vbat_uv,
++			  di->suspend_cc_power_uw < 0 ? "-" : "",
++			  mw, rem,
++			  di->flags.fg_enabled ? 1 : 0,
++			  s.rtc_cc, s.ctrl, s.smpl_cnv,
++			  s.ncov, s.ncov_ctrl, s.ncov_raw);
++}
++
++static ssize_t suspend_cc_store(struct ab8500_fg *di, const char *buf,
++				size_t count)
++{
++	unsigned int val;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &val);
++	if (ret)
++		return ret;
++	if (val > 255)
++		return -EINVAL;
++
++	di->suspend_cc_ncov = (u8)val;
++	return count;
++}
++
+ static struct ab8500_fg_sysfs_entry charge_full_attr =
+ 	__ATTR(charge_full, 0644, charge_full_show, charge_full_store);
+ 
+ static struct ab8500_fg_sysfs_entry charge_now_attr =
+ 	__ATTR(charge_now, 0644, charge_now_show, charge_now_store);
+ 
++static struct ab8500_fg_sysfs_entry suspend_cc_attr =
++	__ATTR(suspend_cc, 0644, suspend_cc_show, suspend_cc_store);
++
+ static ssize_t
+ ab8500_fg_show(struct kobject *kobj, struct attribute *attr, char *buf)
+ {
+@@ -2542,6 +2662,7 @@
+ static struct attribute *ab8500_fg_attrs[] = {
+ 	&charge_full_attr.attr,
+ 	&charge_now_attr.attr,
++	&suspend_cc_attr.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(ab8500_fg);
+@@ -2983,6 +3104,45 @@
+ {
+ 	struct ab8500_fg *di = dev_get_drvdata(dev);
+ 
++	if (di->suspend_cc_active) {
++		struct ab8500_cc_snap post;
++		time64_t now_s = ktime_get_boottime_seconds();
++		s32 accu;
++		u16 samples;
++
++		ab8500_fg_read_cc_snap(di, &post, true);
++
++		if (di->nconv_irq >= 0)
++			enable_irq(di->nconv_irq);
++		di->suspend_cc_active = false;
++
++		di->suspend_cc_sleep_s = (now_s >= di->suspend_cc_start_s) ?
++					 (u32)(now_s - di->suspend_cc_start_s) : 0;
++		samples = post.ncov;
++		accu = ab8500_cc_signext_ncov(post.ncov_raw);
++
++		di->suspend_cc_raw = post.ncov_raw;
++		di->suspend_cc_samples = samples;
++		di->suspend_cc_charge_nah = div_s64((s64)accu * QLSB_NANO_AMP_HOURS_X10 * 10,
++						    di->bm->fg_res);
++		if (samples > 0) {
++			di->suspend_cc_avg_ua = div_s64((s64)accu * QLSB_NANO_AMP_HOURS_X10 * 144,
++							(s64)di->bm->fg_res * samples);
++			di->suspend_cc_power_uw = div_s64(-di->suspend_cc_avg_ua *
++							  (s64)di->suspend_cc_vbat_uv,
++							  1000000);
++		} else {
++			di->suspend_cc_avg_ua = 0;
++			di->suspend_cc_power_uw = 0;
++		}
++		dev_info(dev,
++			 "suspend CC: sleep=%us ncov=%u (%u ms) rtc_cc=0x%02x ncov_ctrl=0x%02x raw=0x%06x accu=%d charge=%lld nAh avg=%lld uA vbat=%d mV power=%lld uW\n",
++			 di->suspend_cc_sleep_s, samples, (unsigned int)samples * 250,
++			 post.rtc_cc, post.ncov_ctrl, post.ncov_raw, accu,
++			 di->suspend_cc_charge_nah, di->suspend_cc_avg_ua,
++			 di->suspend_cc_vbat_uv / 1000, di->suspend_cc_power_uw);
++	}
++
+ 	/*
+ 	 * Change state if we're not charging. If we're charging we will wake
+ 	 * up on the FG IRQ
+@@ -3006,6 +3166,32 @@
+ 	flush_delayed_work(&di->fg_low_bat_work);
+ 	flush_delayed_work(&di->fg_check_hw_failure_work);
+ 
++	if (di->suspend_cc_ncov > 0) {
++		if (di->nconv_irq >= 0)
++			disable_irq(di->nconv_irq);
++		mutex_lock(&di->cc_lock);
++		abx500_set_register_interruptible(di->dev, AB8500_RTC,
++			AB8500_RTC_CC_CONF_REG, 0x00);
++		abx500_set_register_interruptible(di->dev, AB8500_GAS_GAUGE,
++			AB8500_GASG_CC_NCOV_ACCU_CTRL, 0x00);
++		abx500_set_register_interruptible(di->dev, AB8500_GAS_GAUGE,
++			AB8500_GASG_CC_NCOV_ACCU, di->suspend_cc_ncov);
++		abx500_set_register_interruptible(di->dev, AB8500_RTC,
++			AB8500_RTC_CC_CONF_REG, ab8500_fg_cc_config(di));
++		di->flags.fg_enabled = true;
++		mutex_unlock(&di->cc_lock);
++
++		di->suspend_cc_start_s = ktime_get_boottime_seconds();
++		di->suspend_cc_vbat_uv = ab8500_fg_bat_voltage(di);
++		di->suspend_cc_active = true;
++		dev_info(dev,
++			 "suspend CC armed: ncov=%u (%u ms) vbat=%d mV\n",
++			 di->suspend_cc_ncov,
++			 (unsigned int)di->suspend_cc_ncov * 250,
++			 di->suspend_cc_vbat_uv / 1000);
++		return 0;
++	}
++
+ 	/*
+ 	 * If the FG is enabled we will disable it before going to suspend
+ 	 * only if we're not charging
+@@ -3216,6 +3402,7 @@
+ 			ab8500_fg_irq[i].name, irq, ret);
+ 	}
+ 
++	di->nconv_irq = platform_get_irq_byname(pdev, "NCONV_ACCU");
+ 	di->irq = platform_get_irq_byname(pdev, "CCEOC");
+ 	disable_irq(di->irq);
+ 	di->nbr_cceoc_irq_cnt = 0;
