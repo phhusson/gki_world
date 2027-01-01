@@ -34,3 +34,39 @@ Runtime PM status:
   pcie_aspm policy:    [default]
   cpuidle cpu0:        WFI + cpu-sleep-0 (98.8% in cpu-sleep-0)
   cpufreq:             schedutil, min=710400 kHz, idle ~806-998 MHz
+
+Pass 2 (qcom_iris mxc/mmcx fix, pcie5_phy disabled, ASPM powersupersave, CONFIG_QCOM_STATS=y):
+  Changes applied:
+    1. patches/0003-media-qcom-iris-drop-dev-link-on-for-opp-pds.patch:
+       removed PD_FLAG_DEV_LINK_ON from iris_opp_pd_data in iris_probe.c so the
+       genpd:2/3:aa00000.video-codec links no longer stay RPM-active at probe
+       while aa00000.video-codec itself is suspended.
+    2. board.dts: disabled unused &pcie5_phy (gcc_pcie_5_phy_gdsc is PWRSTS_OFF_ON)
+       and added pcie_aspm.policy=powersupersave to bootargs.
+    3. config.fragment: enabled CONFIG_QCOM_STATS=y for /sys/kernel/debug/qcom_stats/*.
+
+  pm_genpd_summary changes:
+    genpd:2:aa00000.video-codec: active -> suspended
+    genpd:3:aa00000.video-codec: active -> suspended
+    mxc:                         on     -> off-0
+    gcc_pcie_5_phy_gdsc:         on     -> off-0
+    (gcc_ufs_phy_gdsc / gcc_ufs_mem_phy_gdsc remain on; USB GDSCs are PWRSTS_RET_ON)
+
+  PCIe ASPM:
+    policy:       [powersupersave]
+    0004:01:00.0: l1_aspm=1 l1_1_aspm=1 l1_2_aspm=1 (WCN7850 WiFi)
+    0006:01:00.0: l1_aspm=1 l1_1_aspm=1 l1_2_aspm=1 (NVMe)
+
+  Iris regression check:
+    gkiw-vdec-test opened Iris Decoder (H264/HEVC/VP90 -> NV12) cleanly;
+    after 5s autosuspend, genpd:2/3 returned to suspended and mxc to off-0.
+
+  Power & qcom_stats (discharging, WiFi down):
+    power_now (bl=2048):    -5341000, -4988000, -4852000 uW (~4.85-5.0 W settled)
+    power_now (fb0/blank=4): -4692000, -4691000, -4498000, -4301000, -4191000 uW (ramping down)
+    qcom_stats:
+      adsp: Count 10000, Accumulated Duration 1493721644
+      cdsp: Count 2,     Accumulated Duration 1456524057
+      apss: 0, cxsd: 0, aosd: 0, ddr: 0
+      ddr_stats LPM 0xd4/0xd3/0x11/0xd0: all count 0
+      ddr_stats OPPs 200-4224 MHz: all count 1, Duration 0
