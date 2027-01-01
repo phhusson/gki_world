@@ -132,3 +132,21 @@ Pass 5 (fix cam_cc_titan_top_gdsc s2idle resume timeout):
   Verified on live device:
     pm_test=platform (s2idle): PASS, zero warnings/GDSC errors.
     fb0/blank=4: cam_cc_titan_top_gdsc=off-0, mxc=off-0, mx=off-0, mmcx=off-0.
+
+Pass 6 (real s2idle suspend/resume — 482s):
+  Suspend/resume cycle:
+    Timekeeping suspended for 482.073 seconds (8 min), zero errors/warnings.
+    PM: Triggering wakeup from IRQ 205 (hid-over-i2c, msmgpio 3 — touchpad/keyboard).
+    suspend: devices 61.6 ms, late 89.7 ms, noirq 18.2 ms.
+    resume:  noirq 19.3 ms, early 525.2 ms, devices 298.5 ms.
+  qcom_stats after 482s in s2idle:
+    apss: 0, cxsd: 0, aosd: 0, ddr: 0
+    ddr_stats LPM 0xd4/0xd3/0x11/0xd0: all count 0
+    ddr_stats OPPs 200-4224 MHz: all count 1, Duration 0
+    adsp: 10825 -> 72830 (+62005 wakeups over ~482s+idle = ~100 Hz continuously even in s2idle!)
+    cdsp: 3 -> 3 (remained asleep throughout)
+  Key conclusion:
+    Even in full 8-minute s2idle with all non-cx domains off-0, X1E80100 never
+    enters APSS/CXSD/AOSD/DDR LPM. Mainline hamoa.dtsi has no system-wide idle
+    state (power-domain-system has /* TODO: system-wide idle states */), and
+    ADSP keeps waking ~100 Hz throughout s2idle (LPASS clocks left enabled).
