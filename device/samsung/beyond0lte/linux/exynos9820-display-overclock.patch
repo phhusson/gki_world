@@ -15,8 +15,13 @@ Add the display overclocking primitives verified on Samsung Galaxy S10e
     >= 1920 Mbps jump to hs_prepare>=9 / hs_trail>=8 stalls the DSIM SFR TX
     FIFO on S6E3FA7; keeping (8, 15, 7) runs with zero DSI errors up to
     2704 Mbps/lane reliably and 2912 Mbps/lane peak, ~170 FPS uncompressed).
+  - Add /sys/kernel/debug/dphy_pll_sdw for live Exynos9820 hardware D-PHY
+    shadow PLL frequency hopping (DSIM_PHY_PLL_CON2 bit 15 USE_SDW,
+    PLL_CON8 PLL_STB_CNT, M/K).
 - samsung-dsim.c: add burst_clk_override and underrun_lp_ref_override module
-  parameters for testing higher DSI HS link rates without editing the DTB.
+  parameters for testing higher DSI HS link rates without editing the DTB,
+  and /sys/kernel/debug/dsim_sdw_upd (DSIM_OPTION_SUITE 0x010C bit 0) to
+  latch D-PHY shadow PLL updates on the next LP-11 frame boundary.
 - exynos9820_drm_decon.c: add /sys/kernel/debug/decon_pause to temporarily
   mask HW trigger re-arming during live DCS writes/reads, and fix Linux 6.18
   of_graph_get_remote_node() + of_drm_find_bridge() lookup in decon_get_dsc().
@@ -59,6 +64,46 @@ index 1111111..2222222 100644
  
  	endpoint = of_graph_get_endpoint_by_regs(node, 1, -1);
  	nr_lanes = of_property_count_u32_elems(endpoint, "data-lanes");
+@@ -2801,6 +2810,30 @@ static const struct file_operations dsim_hsclk_fops = {
+ 	.llseek = noop_llseek,
+ };
+ 
++static int dsim_sdw_upd_set(void *data, u64 val)
++{
++	struct samsung_dsim *dsi = data;
++	u32 reg = readl(dsi->reg_base + 0x010c);
++
++	if (val)
++		reg |= BIT(0);
++	else
++		reg &= ~BIT(0);
++	writel(reg, dsi->reg_base + 0x010c);
++	return 0;
++}
++
++static int dsim_sdw_upd_get(void *data, u64 *val)
++{
++	struct samsung_dsim *dsi = data;
++
++	*val = readl(dsi->reg_base + 0x010c);
++	return 0;
++}
++
++DEFINE_DEBUGFS_ATTRIBUTE(dsim_sdw_upd_fops, dsim_sdw_upd_get,
++			 dsim_sdw_upd_set, "%#llx\n");
++
+ static int dsim_underrun_set(void *data, u64 val)
+ {
+ 	struct samsung_dsim *dsi = data;
+@@ -2896,6 +2929,8 @@ int samsung_dsim_probe(struct platform_device *pdev)
+ 	debugfs_create_file("dsim_hsclk", 0200, NULL, dsi, &dsim_hsclk_fops);
+ 	debugfs_create_file("dsim_underrun", 0600, NULL, dsi,
+ 			    &dsim_underrun_fops);
++	debugfs_create_file("dsim_sdw_upd", 0600, NULL, dsi,
++			    &dsim_sdw_upd_fops);
+ 
+ 	pm_runtime_enable(dev);
+ 
 diff --git a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
 index 1111111..2222222 100644
 --- a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
@@ -319,7 +364,41 @@ diff --git a/drivers/phy/samsung/phy-exynos9820-dsim.c b/drivers/phy/samsung/phy
 index 7eea9dd..462f13c 100644
 --- a/drivers/phy/samsung/phy-exynos9820-dsim.c
 +++ b/drivers/phy/samsung/phy-exynos9820-dsim.c
-@@ -113,6 +113,8 @@
+@@ -20,6 +20,7 @@
+ 
+ #include <linux/bits.h>
+ #include <linux/clk.h>
++#include <linux/debugfs.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/mfd/syscon.h>
+@@ -29,6 +30,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/pm_runtime.h>
++#include <linux/seq_file.h>
+ 
+ #define DSIM_PHY_BIAS_CON(i)			(0x0000 + 4 * (i))
+ 
+@@ -66,6 +68,7 @@
+ #define DSIM_PHY_PMS_K(x)			(((x) & 0xffff) << 0)
+ #define DSIM_PHY_PMS_K_MASK			(0xffff << 0)
+ #define DSIM_PHY_PLL_CON2			DSIM_PHY_PLL_CON(2)
++#define DSIM_PHY_PLL_CON2_USE_SDW		BIT(15)
+ #define DSIM_PHY_PMS_M(x)			(((x) & 0x3ff) << 0)
+ #define DSIM_PHY_PMS_M_MASK			(0x3ff << 0)
+ #define DSIM_PHY_PLL_CON3			DSIM_PHY_PLL_CON(3)
+@@ -80,6 +83,9 @@
+ #define DSIM_PHY_PLL_CON7			DSIM_PHY_PLL_CON(7)
+ #define DSIM_PHY_PLL_LOCK_CNT(x)		(((x) & 0xffff) << 0)
+ #define DSIM_PHY_PLL_LOCK_CNT_MASK		(0xffff << 0)
++#define DSIM_PHY_PLL_CON8			DSIM_PHY_PLL_CON(8)
++#define DSIM_PHY_PLL_STB_CNT(x)			(((x) & 0xffff) << 0)
++#define DSIM_PHY_PLL_STB_CNT_MASK		(0xffff << 0)
+ /*
+  * The PLL's own lock bit.  On this SoC the DSI host's LINK_STATUS register
+  * stays zero even on a working link (measured on the S10+ port), so the
+@@ -113,6 +119,8 @@
  #define DSIM_PHY_TCLK_POST(x)			(((x) & 0xff) << 0)
  #define DSIM_PHY_MC_TIME_CON4			0x0340
  #define DSIM_PHY_ULPS_EXIT(x)			(((x) & 0x3ff) << 0)
@@ -659,3 +738,115 @@ index 7eea9dd..462f13c 100644
  					   DSIM_PHY_HSTX_CLK_SEL | (0xff << 4));
  		exynos9820_dsim_phy_update(phy, DSIM_PHY_MD_TIME_CON1(i),
  					   DSIM_PHY_THS_PREPARE(t->hs_prepare) |
+@@ -645,6 +934,102 @@ static const struct phy_ops exynos9820_dsim_phy_ops = {
+ 	.owner = THIS_MODULE,
+ };
+ 
++static int dphy_pll_sdw_show(struct seq_file *s, void *unused)
++{
++	struct exynos9820_dsim_phy *phy = s->private;
++	unsigned int i;
++
++	for (i = 0; i <= 8; i++)
++		seq_printf(s, "PLL_CON%u=%#x%s", i,
++			   readl(phy->regs + DSIM_PHY_PLL_CON(i)),
++			   (i % 4 == 3 || i == 8) ? "\n" : " ");
++	seq_printf(s, "PLL_STAT0=%#x MC_TIME=%#x/%#x/%#x/%#x/%#x DESKEW=%#x\n",
++		   readl(phy->regs + DSIM_PHY_PLL_STAT0),
++		   readl(phy->regs + DSIM_PHY_MC_TIME_CON0),
++		   readl(phy->regs + DSIM_PHY_MC_TIME_CON1),
++		   readl(phy->regs + DSIM_PHY_MC_TIME_CON2),
++		   readl(phy->regs + DSIM_PHY_MC_TIME_CON3),
++		   readl(phy->regs + DSIM_PHY_MC_TIME_CON4),
++		   readl(phy->regs + DSIM_PHY_MC_DESKEW_CON0));
++	seq_printf(s, "MD0_TIME=%#x/%#x/%#x/%#x/%#x\n",
++		   readl(phy->regs + DSIM_PHY_MD_TIME_CON0(0)),
++		   readl(phy->regs + DSIM_PHY_MD_TIME_CON1(0)),
++		   readl(phy->regs + DSIM_PHY_MD_TIME_CON2(0)),
++		   readl(phy->regs + DSIM_PHY_MD_TIME_CON3(0)),
++		   readl(phy->regs + DSIM_PHY_MD_TIME_CON4(0)));
++	return 0;
++}
++
++static int dphy_pll_sdw_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, dphy_pll_sdw_show, inode->i_private);
++}
++
++static ssize_t dphy_pll_sdw_write(struct file *file, const char __user *ubuf,
++				  size_t len, loff_t *ppos)
++{
++	struct exynos9820_dsim_phy *phy =
++		((struct seq_file *)file->private_data)->private;
++	char buf[64];
++	u32 m, k = 0, stb = 900, s_val;
++	unsigned long rate;
++
++	if (len >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	buf[len] = '\0';
++
++	if (!strncmp(buf, "off", 3)) {
++		exynos9820_dsim_phy_update(phy, DSIM_PHY_PLL_CON2, 0,
++					   DSIM_PHY_PLL_CON2_USE_SDW);
++		return len;
++	}
++	if (sscanf(buf, "s %u", &s_val) == 1) {
++		exynos9820_dsim_phy_update(phy, DSIM_PHY_PLL_CON0,
++					   DSIM_PHY_PMS_S(s_val),
++					   DSIM_PHY_PMS_S_MASK);
++		return len;
++	}
++	if (sscanf(buf, "timing %lu", &rate) == 1) {
++		unsigned int i;
++
++		for (i = 0; i < ARRAY_SIZE(exynos9820_dsim_phy_timings); i++) {
++			if (exynos9820_dsim_phy_timings[i].hs_clk_rate == rate) {
++				phy->timing = &exynos9820_dsim_phy_timings[i];
++				exynos9820_dsim_phy_set_timing(phy);
++				return len;
++			}
++		}
++		return -EINVAL;
++	}
++	if (sscanf(buf, "%u %x %u", &m, &k, &stb) >= 1) {
++		exynos9820_dsim_phy_update(phy, DSIM_PHY_PLL_CON2,
++					   DSIM_PHY_PLL_CON2_USE_SDW,
++					   DSIM_PHY_PLL_CON2_USE_SDW);
++		exynos9820_dsim_phy_update(phy, DSIM_PHY_PLL_CON8,
++					   DSIM_PHY_PLL_STB_CNT(stb),
++					   DSIM_PHY_PLL_STB_CNT_MASK);
++		exynos9820_dsim_phy_update(phy, DSIM_PHY_PLL_CON2,
++					   DSIM_PHY_PMS_M(m),
++					   DSIM_PHY_PMS_M_MASK);
++		exynos9820_dsim_phy_update(phy, DSIM_PHY_PLL_CON1,
++					   DSIM_PHY_PMS_K(k),
++					   DSIM_PHY_PMS_K_MASK);
++		return len;
++	}
++	return -EINVAL;
++}
++
++static const struct file_operations dphy_pll_sdw_fops = {
++	.owner = THIS_MODULE,
++	.open = dphy_pll_sdw_open,
++	.read = seq_read,
++	.write = dphy_pll_sdw_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
+ static int exynos9820_dsim_phy_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -699,6 +1084,8 @@ static int exynos9820_dsim_phy_probe(struct platform_device *pdev)
+ 	phy_set_drvdata(generic_phy, phy);
+ 	platform_set_drvdata(pdev, phy);
+ 
++	debugfs_create_file("dphy_pll_sdw", 0600, NULL, phy, &dphy_pll_sdw_fops);
++
+ 	ret = devm_pm_runtime_enable(dev);
+ 	if (ret)
+ 		return ret;
